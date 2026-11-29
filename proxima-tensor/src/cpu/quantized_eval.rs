@@ -702,7 +702,7 @@ pub(super) fn effective_step_outputs(
     Ok((root, effective_outputs))
 }
 
-/// The shapes, planning outputs and leaf formats [`prepare_step`] hands its binder for these
+/// The shapes, planning outputs and leaf formats `prepare_step` hands its binder for these
 /// blocks: the key a memoizing binder sees on every configured evaluation, derived once here.
 ///
 /// # Errors
