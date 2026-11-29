@@ -1623,6 +1623,7 @@ fn round_batched_matmul_op(round_count: u32) -> BoundOp {
         reduce_admits_tree,
         reduce_folds_as_tree,
         kind,
+        ..
     } = gathered_matmul_op(4, 8, 16, 256);
     let BoundOpKind::Reduce {
         element_body,

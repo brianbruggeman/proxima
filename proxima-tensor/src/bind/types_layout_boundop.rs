@@ -227,6 +227,19 @@ pub struct BoundOp {
     /// `TreeReduce`, and the device has a tree width and is not serial-only. Written by `lower`;
     /// stale if `extents` change after `lower` ran. `false` is the serial fold, the reference order.
     pub reduce_folds_as_tree: bool,
+    /// Output rows one group folds against the shared activation in the packed int8 staged
+    /// matvec, e.g. `Some(4)` for a bit-run block format on a device with many multiprocessors.
+    /// `None` when the op is not that matvec (or `lower` has not run). Written by `lower`; stale
+    /// if `extents` change after `lower` ran.
+    pub staged_matvec_rows: Option<u32>,
+    /// Whether the matvec's activation is quantized into group memory by every group, `false`
+    /// when a global scratch pre-pass holds it or an already-quantized activation is read in place.
+    /// Meaningless while `staged_matvec_rows` is `None`. Written by `lower`; `false` until then.
+    pub staged_matvec_in_group_memory: bool,
+    /// Whether each output row reads the activation row of its own gather slot instead of one
+    /// activation shared by every row. Meaningless while `staged_matvec_rows` is `None`. Written
+    /// by `lower`; `false` until then.
+    pub staged_matvec_per_gather_slot: bool,
 }
 
 /// The resolved counterpart of [`Op`]'s `Elementwise`/`Reduce` variants —
@@ -798,6 +811,9 @@ impl BoundOp {
             kind,
             reduce_admits_tree: false,
             reduce_folds_as_tree: false,
+            staged_matvec_rows: None,
+            staged_matvec_in_group_memory: false,
+            staged_matvec_per_gather_slot: false,
         }
     }
 
@@ -1262,6 +1278,9 @@ impl BoundOp {
         BoundOp {
             reduce_admits_tree: self.reduce_admits_tree,
             reduce_folds_as_tree: self.reduce_folds_as_tree,
+            staged_matvec_rows: self.staged_matvec_rows,
+            staged_matvec_in_group_memory: self.staged_matvec_in_group_memory,
+            staged_matvec_per_gather_slot: self.staged_matvec_per_gather_slot,
             ..BoundOp::new(self.node, self.dtype, extents, kind)
         }
     }

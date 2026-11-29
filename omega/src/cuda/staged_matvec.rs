@@ -774,3 +774,261 @@ fn push_write(source: &mut String, resolved: &BoundOp, output_rank: usize, rows:
     }
     source.push_str("        }\n    }\n");
 }
+
+#[cfg(test)]
+#[allow(clippy::expect_used)] // a fixture that fails to bind is the test failing
+mod tests {
+    use proxima_numeric::int8_dot::int8_dot_shape;
+    use proxima_tensor::{AxisTerm, Extent, IndexMap, Op, Reduce, append, bind, infer, map};
+
+    use super::*;
+    use crate::cuda::executes_on;
+    use crate::fixture_format::reading_packed;
+    use crate::lowering::lower;
+
+    const MULTIPROCESSORS: u32 = 108;
+
+    fn float_input(program: &mut Vec<Op>, shape: &[u32]) -> NodeId {
+        let shape = shape.iter().map(|extent| Extent::Static(*extent)).collect();
+        append(
+            program,
+            Op::Input {
+                dtype: DType::FLOAT32,
+                shape,
+                name: None,
+            },
+        )
+    }
+
+    fn sum_of_products(
+        program: &mut Vec<Op>,
+        operands: Vec<(NodeId, IndexMap)>,
+        rank: u16,
+        out: &[u16],
+    ) -> BoundOp {
+        let all: Vec<u16> = (0..rank).collect();
+        let product = append(
+            program,
+            Op::Elementwise {
+                dtype: DType::FLOAT32,
+                body: ScalarOp::Multiply,
+                operands,
+                name: None,
+            },
+        );
+        append(
+            program,
+            Op::Reduce(Reduce {
+                dtype: DType::FLOAT32,
+                body: ScalarOp::Add,
+                init: ReduceInit::Zero,
+                operand: product,
+                in_map: IndexMap::Affine(map::projection(rank, &all)),
+                out_map: IndexMap::Affine(map::projection(rank, out)),
+                keep: Keep::Reduce,
+                name: None,
+            }),
+        );
+        let shapes = infer(program, &[]).expect("fixture infers");
+        let last = NodeId((program.len() - 1) as u32);
+        bind(program, &shapes, &[last], NumericPolicy::default())
+            .expect("fixture binds")
+            .into_iter()
+            .next()
+            .expect("one bound op")
+    }
+
+    fn matvec(rows: u32, depth: u32, weight_first: bool) -> BoundOp {
+        let mut program = Vec::new();
+        let weight = float_input(&mut program, &[rows, depth]);
+        let activation = float_input(&mut program, &[depth]);
+        let weight_map = IndexMap::Affine(map::projection(2, &[0, 1]));
+        let activation_map = IndexMap::Affine(map::projection(2, &[1]));
+        let operands = if weight_first {
+            vec![(weight, weight_map), (activation, activation_map)]
+        } else {
+            vec![(activation, activation_map), (weight, weight_map)]
+        };
+        sum_of_products(&mut program, operands, 2, &[0])
+    }
+
+    fn stacked(experts: u32, rows: u32, depth: u32, slots: u32, per_slot: bool) -> BoundOp {
+        let mut program = Vec::new();
+        let weight = float_input(&mut program, &[experts, rows, depth]);
+        let ids = append(
+            &mut program,
+            Op::Input {
+                dtype: DType::INT32,
+                shape: vec![Extent::Static(slots)],
+                name: None,
+            },
+        );
+        let activation = float_input(
+            &mut program,
+            &if per_slot {
+                vec![slots, depth]
+            } else {
+                vec![depth]
+            },
+        );
+        let activation_axes: &[u16] = if per_slot { &[0, 2] } else { &[2] };
+        let axis = |dim: u16| map::AxisIndex {
+            terms: vec![AxisTerm::projection(dim)].into(),
+            offset: 0,
+            len: None,
+        };
+        let gathered = IndexMap::Computed {
+            indices: ids,
+            index_map: map::projection(3, &[0]),
+            base: map::IndexPattern {
+                iter_rank: 3,
+                axes: vec![map::AxisIndex::default(), axis(1), axis(2)],
+            },
+            gathered_dim: 0,
+        };
+        let operands = vec![
+            (weight, gathered),
+            (
+                activation,
+                IndexMap::Affine(map::projection(3, activation_axes)),
+            ),
+        ];
+        sum_of_products(&mut program, operands, 3, &[0, 1])
+    }
+
+    fn dot_formats() -> Vec<Codec> {
+        Codec::ALL
+            .into_iter()
+            .filter(|format| !format.is_quantized_activation())
+            .filter(|format| {
+                format
+                    .block_layout()
+                    .is_some_and(|layout| int8_dot_shape(&layout).is_some())
+            })
+            .collect()
+    }
+
+    fn activation_formats() -> Vec<Codec> {
+        Codec::ALL
+            .into_iter()
+            .filter(Codec::is_quantized_activation)
+            .collect()
+    }
+
+    fn cases() -> Vec<BoundOp> {
+        let mut ops = Vec::new();
+        for format in dot_formats() {
+            for (rows, depth) in [
+                (0, 64),
+                (1, 256),
+                (8, 64),
+                (8, 1024),
+                (200, 2048),
+                (4, 8192),
+                (3, 40960),
+            ] {
+                for weight_first in [true, false] {
+                    let dense = matvec(rows, depth, weight_first);
+                    let slot = usize::from(!weight_first);
+                    ops.push(reading_packed(
+                        dense.clone(),
+                        dense.operands()[slot].0,
+                        format,
+                    ));
+                    for activation in activation_formats() {
+                        let held = reading_packed(dense.clone(), dense.operands()[slot].0, format);
+                        ops.push(reading_packed(
+                            held.clone(),
+                            held.operands()[1 - slot].0,
+                            activation,
+                        ));
+                    }
+                }
+            }
+            for (slots, depth, per_slot) in [
+                (8, 1024, false),
+                (8, 1024, true),
+                (8, 4096, false),
+                (8, 4096, true),
+            ] {
+                let dense = stacked(32, 64, depth, slots, per_slot);
+                let weight = reading_packed(dense.clone(), dense.operands()[0].0, format);
+                ops.push(weight.clone());
+                for activation in activation_formats() {
+                    ops.push(reading_packed(
+                        weight.clone(),
+                        weight.operands()[1].0,
+                        activation,
+                    ));
+                }
+            }
+        }
+        ops
+    }
+
+    #[test]
+    fn lowered_staged_matvec_schedule_equals_the_cuda_plan_over_every_packed_format() {
+        let policy = NumericPolicy::default().with_activation_quantization(true);
+        let (mut admitted, mut declined, mut in_group, mut scratch, mut per_slot) = (0, 0, 0, 0, 0);
+        let mut compared = 0;
+        for device in [
+            EmitDevice {
+                multiprocessors: MULTIPROCESSORS,
+            },
+            EmitDevice::default(),
+        ] {
+            let grant = executes_on(&Target::CUDA, device);
+            for op in cases() {
+                let mut lowered = [op.clone()];
+                lower(&mut lowered, policy, &grant);
+                let [lowered] = lowered;
+                let quantized: Vec<Option<Codec>> = op.operand_formats().collect();
+                let plan =
+                    staged_matvec_plan(Target::CUDA, &lowered, &quantized, policy, device, &grant);
+                compared += 1;
+                match plan {
+                    Some(plan) => {
+                        admitted += 1;
+                        in_group += usize::from(plan.rows_in_shared());
+                        scratch += usize::from(plan.scratch);
+                        per_slot += usize::from(plan.activation_per_slot);
+                        assert_eq!(
+                            lowered.staged_matvec_rows,
+                            u32::try_from(plan.rows).ok(),
+                            "{:?}",
+                            op.operands()
+                        );
+                        assert_eq!(
+                            lowered.staged_matvec_in_group_memory,
+                            plan.rows_in_shared(),
+                            "{:?}",
+                            op.operands()
+                        );
+                        assert_eq!(
+                            lowered.staged_matvec_per_gather_slot,
+                            plan.activation_per_slot,
+                            "{:?}",
+                            op.operands()
+                        );
+                    }
+                    None => {
+                        declined += 1;
+                        assert_eq!(lowered.staged_matvec_rows, None, "{:?}", op.operands());
+                        assert!(
+                            !lowered.staged_matvec_in_group_memory
+                                && !lowered.staged_matvec_per_gather_slot
+                        );
+                    }
+                }
+            }
+        }
+        assert!(
+            admitted > 0 && declined > 0 && in_group > 0 && scratch > 0 && per_slot > 0,
+            "{admitted} {declined} {in_group} {scratch} {per_slot}"
+        );
+        assert_eq!(compared, admitted + declined);
+        std::eprintln!(
+            "staged schedule cases compared: {compared} admitted {admitted} declined {declined} in_group {in_group} scratch {scratch} per_slot {per_slot}"
+        );
+    }
+}

@@ -2,11 +2,15 @@ use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
 
 use proxima_numeric::DType;
+use proxima_numeric::block_layout::BlockLayout;
 pub use proxima_numeric::codec::Codec;
+use proxima_numeric::int8_dot::{Int8DotShape, int8_dot_shape};
+use proxima_numeric::run_plan::run_admits;
 use proxima_numeric::{NumericPolicy, NumericRewrite, admit};
 use proxima_tensor::Op;
 use proxima_tensor::{
-    BoundOp, BoundOpKind, Executes, Keep, NodeId, ReduceLimits, ScalarOp, gathered_operand_count,
+    BoundOp, BoundOpKind, Executes, Keep, Layout, NodeId, ReduceInit, ReduceLimits, ScalarOp,
+    StepArg, gathered_operand_count, granted_limits, is_int8_run_layout,
 };
 
 /// What buffer index `n` in `Kernel::bindings` is for, in dispatch order:
@@ -174,7 +178,232 @@ pub fn lower(ops: &mut [BoundOp], policy: NumericPolicy, executes: &Executes) {
         let admits = reduce_shape_is_cooperative(op) && fold_length_admits(op, limits.as_ref());
         op.reduce_admits_tree = admits;
         op.reduce_folds_as_tree = admits && granted && tree_width_admits(limits.as_ref());
+        let staged = staged_matvec_schedule(op, policy, executes);
+        op.staged_matvec_rows = staged.map(|(rows, _, _)| rows);
+        op.staged_matvec_in_group_memory = staged.is_some_and(|(_, in_group, _)| in_group);
+        op.staged_matvec_per_gather_slot = staged.is_some_and(|(_, _, per_slot)| per_slot);
     }
+}
+
+/// Warps in one group of the staged matvec; the group's rows are this many times the rows per warp.
+const STAGED_WARPS: u64 = 8;
+/// Groups per multiprocessor a small output should still launch so the device stays fed.
+const TARGET_WAVES: u64 = 3;
+/// A radix decode spends enough ALU per weight that fewer rows per warp lets more groups overlap.
+const RADIX_ROWS_PER_WARP: u32 = 2;
+const LINEAR_ROWS_PER_WARP: u32 = 4;
+/// Elements a packed operand must decode in one run for a gathered weight to stay on the lean path.
+const GATHER_RUN_ELEMENTS: u16 = 8;
+const BYTES_PER_SCALE: u64 = 4;
+const DOT_GROUP_ELEMENTS: u64 = 32;
+const ACTIVATION_FLOAT_BITS: usize = 32;
+
+fn preferred_rows_per_warp(shape: Int8DotShape) -> u32 {
+    match shape {
+        Int8DotShape::Radix { .. } => RADIX_ROWS_PER_WARP,
+        _ => LINEAR_ROWS_PER_WARP,
+    }
+}
+
+fn wave_filled_rows(preferred: u32, output_total: u64, multiprocessors: u32) -> u32 {
+    let wanted = u64::from(multiprocessors) * TARGET_WAVES;
+    let groups = |rows: u32| output_total.div_ceil(STAGED_WARPS * u64::from(rows));
+    (1..=preferred)
+        .rev()
+        .find(|rows| groups(*rows) >= wanted)
+        .unwrap_or(1)
+}
+
+fn reduced_run_is_contiguous(layout: &Layout, reduce_dims: &[u16], reduce_extents: &[u64]) -> bool {
+    let mut expected = 1i64;
+    for (dim, extent) in reduce_dims.iter().zip(reduce_extents).rev() {
+        if layout.stride(*dim) != expected {
+            return false;
+        }
+        expected *= i64::try_from(*extent).unwrap_or(i64::MAX);
+    }
+    layout.base.rem_euclid(4) == 0
+}
+
+fn packed_reduction_in_order(layout: &Layout, output_axes: &[u16], resolved: &BoundOp) -> bool {
+    let mut expected = 1i64;
+    (0..resolved.extents.len())
+        .filter(|axis| !output_axes.contains(&(*axis as u16)) && layout.stride(*axis as u16) != 0)
+        .rev()
+        .all(|axis| {
+            let matches = layout.stride(axis as u16) == expected;
+            expected *= resolved.extents[axis] as i64;
+            matches
+        })
+}
+
+fn activation_follows_gather(
+    resolved: &BoundOp,
+    varying_axes: &[u16],
+    weight_slot: usize,
+    activation: &Layout,
+    held: Option<&BlockLayout>,
+) -> bool {
+    let (Some(held), Some((_, _, Some(lookup), _))) = (held, resolved.operands().get(weight_slot))
+    else {
+        return false;
+    };
+    let block_elements = i64::from(held.elements);
+    varying_axes.iter().all(|axis| {
+        let stride = activation.stride(*axis);
+        lookup.index_layout.stride(*axis) != 0 && stride > 0 && stride % block_elements == 0
+    })
+}
+
+fn lean_gather_admits(
+    resolved: &BoundOp,
+    weight_only: &[Option<Codec>],
+    output_axes: &[u16],
+) -> bool {
+    let gathered: Vec<usize> = gather_slots(resolved)
+        .into_iter()
+        .enumerate()
+        .filter_map(|(index, slot)| slot.map(|_| index))
+        .collect();
+    match gathered.as_slice() {
+        [] => true,
+        [index] => {
+            weight_only
+                .get(*index)
+                .copied()
+                .flatten()
+                .is_some_and(|format| run_admits(&format, GATHER_RUN_ELEMENTS))
+                && gather_is_reduction_invariant(resolved, output_axes)
+        }
+        _ => false,
+    }
+}
+
+/// The packed int8 staged matvec's schedule for `op`, when the op, the numeric policy and the
+/// device's facts admit it: `(rows per warp, activation staged in group memory, activation per
+/// gather slot)`. The activation stages in group memory when its int8 codes and scales fit
+/// `executes.stage_budget_bytes`; a longer one is quantized by a pre-pass into global scratch,
+/// and an activation a `BlockQuantize` already produced is read in place.
+fn staged_matvec_schedule(
+    op: &BoundOp,
+    policy: NumericPolicy,
+    executes: &Executes,
+) -> Option<(u32, bool, bool)> {
+    let limits = granted_limits(policy, executes)?;
+    let budget = executes.stage_budget_bytes?;
+    if !op.dtype.is_float() || op.dtype.bits() != ACTIVATION_FLOAT_BITS {
+        return None;
+    }
+    let BoundOpKind::Reduce {
+        reduce_op: ScalarOp::Add,
+        init: ReduceInit::Zero,
+        keep: Keep::Reduce,
+        output_axes,
+        epilogue_broadcast_axes,
+        operands,
+        ..
+    } = &op.kind
+    else {
+        return None;
+    };
+    let [only_step] = op.element_body().steps.as_slice() else {
+        return None;
+    };
+    let is_product = only_step.op == ScalarOp::Multiply
+        && only_step.args == [StepArg::Operand(0), StepArg::Operand(1)];
+    let formats: Vec<Option<Codec>> = op.operand_formats().collect();
+    let readable = |activation: &Codec| activation.block_layout().filter(is_int8_run_layout);
+    let (weight_slot, activation_slot, codec, external) = match formats.as_slice() {
+        [Some(codec), None] => (0, 1, *codec, None),
+        [None, Some(codec)] => (1, 0, *codec, None),
+        [Some(codec), Some(activation)]
+            if activation.is_quantized_activation() && !codec.is_quantized_activation() =>
+        {
+            (0, 1, *codec, Some(readable(activation)?))
+        }
+        [Some(activation), Some(codec)]
+            if activation.is_quantized_activation() && !codec.is_quantized_activation() =>
+        {
+            (1, 0, *codec, Some(readable(activation)?))
+        }
+        _ => return None,
+    };
+    let weight_layout = codec.block_layout()?;
+    let shape = int8_dot_shape(&weight_layout)?;
+    let elements = u64::from(weight_layout.elements);
+    let reduce_dims = reduction_dims(op, output_axes);
+    if reduce_dims.is_empty() {
+        return None;
+    }
+    let reduce_extents: Vec<u64> = reduce_dims
+        .iter()
+        .map(|dim| op.extents.get(usize::from(*dim)).copied())
+        .collect::<Option<_>>()?;
+    let reduction: u64 = reduce_extents.iter().product();
+    let (_, activation_layout, _, _) = operands.get(activation_slot)?;
+    let varying_axes: Vec<u16> = output_axes
+        .iter()
+        .copied()
+        .filter(|axis| activation_layout.stride(*axis) != 0 && op.extents[usize::from(*axis)] != 1)
+        .collect();
+    let shared_by_every_row = varying_axes.is_empty();
+    let per_slot = !shared_by_every_row
+        && activation_follows_gather(
+            op,
+            &varying_axes,
+            weight_slot,
+            activation_layout,
+            external.as_ref(),
+        );
+    let contiguous = reduced_run_is_contiguous(activation_layout, &reduce_dims, &reduce_extents);
+    let readable_activation = external.is_none() || (contiguous && activation_layout.base == 0);
+    let weight_only: Vec<Option<Codec>> = formats
+        .iter()
+        .enumerate()
+        .map(|(slot, format)| {
+            if slot == activation_slot {
+                None
+            } else {
+                *format
+            }
+        })
+        .collect();
+    let output_total: u64 = output_axes
+        .iter()
+        .map(|axis| op.extents[usize::from(*axis)])
+        .product();
+    let gather = gather_slots(op).get(weight_slot).copied().flatten();
+    let gather_served = if gather_count(op) == 0 {
+        true
+    } else {
+        gather.is_some() && lean_gather_admits(op, &weight_only, output_axes)
+    };
+    let flat_rows = weight_only
+        .iter()
+        .zip(op.operands())
+        .filter(|(format, _)| format.is_some())
+        .all(|(_, (_, layout, _, _))| packed_reduction_in_order(layout, output_axes, op));
+    let stageable = reduction > 0
+        && output_total <= limits.output_total_max
+        && reduction <= limits.max_reduction
+        && reduction.is_multiple_of(elements);
+    (is_product
+        && stageable
+        && (shared_by_every_row || per_slot)
+        && epilogue_broadcast_axes.is_empty()
+        && readable_activation
+        && gather_served
+        && flat_rows)
+        .then(|| {
+            let staged_bytes = reduction + reduction / DOT_GROUP_ELEMENTS * BYTES_PER_SCALE;
+            let in_group = external.is_none() && staged_bytes <= budget;
+            let rows = wave_filled_rows(
+                preferred_rows_per_warp(shape),
+                output_total,
+                executes.multiprocessors.unwrap_or(0),
+            );
+            (rows, in_group, per_slot)
+        })
 }
 
 fn tree_width_admits(limits: Option<&ReduceLimits>) -> bool {

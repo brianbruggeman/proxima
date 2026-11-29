@@ -8283,7 +8283,10 @@ mod bound_graph_golden {
         let text = alloc::format!("{bound:?}|{outputs:?}")
             .replace(", planes: Paired", "")
             .replace(", reduce_admits_tree: false", "")
-            .replace(", reduce_folds_as_tree: false", "");
+            .replace(", reduce_folds_as_tree: false", "")
+            .replace(", staged_matvec_rows: None", "")
+            .replace(", staged_matvec_in_group_memory: false", "")
+            .replace(", staged_matvec_per_gather_slot: false", "");
         text.bytes().fold(FNV_OFFSET, |hash, byte| {
             (hash ^ u64::from(byte)).wrapping_mul(FNV_PRIME)
         })
