@@ -63,6 +63,7 @@ std = [
     "proxima-telemetry/std",
     "proxima-telemetry/emit",
     "flate2",
+    "dep:omega",
 ]
 # split from `std` the same way proxima-tensor splits `tensor-bgpool`
 # (proxima-tensor/Cargo.toml:45): `dep:prime` pulls in OS threads, so it
