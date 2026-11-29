@@ -75,15 +75,15 @@ fn cuda_source(layout: FloatLayout) -> String {
 }
 
 fn wgsl_wide() -> HardwareScalar {
-    HardwareScalar::widest(&Wgsl).expect("the wgsl dialect spells one wide row")
+    HardwareScalar::widest(&Wgsl::default()).expect("the wgsl dialect spells one wide row")
 }
 
 fn wgsl_load(layout: FloatLayout, name: &str) -> String {
-    render::load(&Wgsl, wgsl_wide(), layout, name).expect("the layout renders a wgsl load")
+    render::load(&Wgsl::default(), wgsl_wide(), layout, name).expect("the layout renders a wgsl load")
 }
 
 fn wgsl_store(layout: FloatLayout, name: &str) -> String {
-    render::store(&Wgsl, wgsl_wide(), layout, name).expect("the layout renders a wgsl store")
+    render::store(&Wgsl::default(), wgsl_wide(), layout, name).expect("the layout renders a wgsl store")
 }
 
 fn wgsl_source(layout: FloatLayout) -> String {
@@ -155,12 +155,12 @@ fn wgsl_render_refuses_a_code_wider_than_its_word_and_an_integer_needing_a_wider
         let expected = Err(Refusal::CodeWiderThanWord {
             width: layout.width(),
         });
-        let loaded = render::load(&Wgsl, wgsl_wide(), *layout, "probe");
-        let stored = render::store(&Wgsl, wgsl_wide(), *layout, "probe");
+        let loaded = render::load(&Wgsl::default(), wgsl_wide(), *layout, "probe");
+        let stored = render::store(&Wgsl::default(), wgsl_wide(), *layout, "probe");
         assert_eq!(loaded, expected, "{name}");
         assert_eq!(stored, expected, "{name}");
     }
-    let refused = render::load(&Wgsl, wgsl_wide(), word_wide[0].0, "probe");
+    let refused = render::load(&Wgsl::default(), wgsl_wide(), word_wide[0].0, "probe");
     assert!(
         matches!(refused, Err(Refusal::NoIntegerOfWidth { .. })),
         "{refused:?}"

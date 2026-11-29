@@ -38,9 +38,7 @@ pub use block::{
 };
 pub use dialect::{Dialect, Intrinsic};
 pub use dot::dot_tile;
-#[cfg(test)]
-pub(crate) use hardware::HARDWARE;
 pub(crate) use hardware::HARDWARE_COUNT;
-pub use hardware::HardwareScalar;
+pub use hardware::{HardwareScalar, hardware_facts};
 pub use layout::{load, store, store_nan_branch, unpack};
 pub use refusal::Refusal;

@@ -30,6 +30,9 @@ pub enum Intrinsic {
 pub trait Dialect {
     /// The type name of a hardware scalar, or `None` when the dialect does not spell that row.
     fn scalar(&self, scalar: HardwareScalar) -> Option<Cow<'static, str>>;
+    /// The row a layout without a narrower row is computed in: stated once by the dialect, and
+    /// always a row [`Dialect::scalar`] spells.
+    fn word(&self) -> HardwareScalar;
     /// A literal of `scalar` from its `digits`.
     fn literal(&self, scalar: HardwareScalar, digits: &str) -> String;
     /// The unsigned integer type that is `bytes` wide, or `None` when the dialect has none.

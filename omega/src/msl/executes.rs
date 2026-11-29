@@ -1,6 +1,8 @@
 use proxima_tensor::{Executes, Form, ReduceLimits};
 
 use super::EmitKnobs;
+use super::dialect::Msl;
+use crate::render::hardware_facts;
 
 #[cfg(feature = "metal-tiled-gemm")]
 use super::with_contraction_grants;
@@ -26,7 +28,10 @@ use super::with_contraction_grants;
 /// carries one [`EmitKnobs`] lowers under facts that agree with what its emitters read.
 #[must_use]
 pub fn executes_for(knobs: &EmitKnobs) -> Executes {
+    let (rows, word) = hardware_facts(&Msl);
     let granted = Executes::BASE
+        .with_hardware_rows(rows)
+        .with_word_layout(word)
         .with(Form::ElementwiseTwin)
         .with(Form::ReduceEpilogue)
         .with(Form::ReduceBroadcastEpilogue)
@@ -78,7 +83,10 @@ pub fn executes() -> Executes {
 
 #[cfg(test)]
 mod tests {
+    use proxima_numeric::float_layout::HARDWARE;
+
     use super::*;
+    use crate::msl::layout_render::{SCALAR_SPELLINGS, WORD};
 
     #[test]
     fn metal_packed_row_geometry_facts_follow_the_knobs_the_plan_renders_under() {
@@ -97,6 +105,26 @@ mod tests {
             u32::try_from(crate::sized::PACKED_ROW_SCALAR_RUN).ok()
         );
         assert_eq!(executes(), executes_for(&EmitKnobs::default()));
+    }
+
+    #[test]
+    fn metal_hardware_rows_are_the_rows_its_scalar_table_spells_and_its_word_is_one_of_them() {
+        let spelled = SCALAR_SPELLINGS
+            .iter()
+            .enumerate()
+            .filter(|(_, spelling)| spelling.is_some())
+            .fold(0_u32, |mask, (index, _)| mask | (1 << index));
+
+        let granted = executes();
+
+        assert_ne!(spelled, 0, "metal spells at least one row");
+        assert_eq!(granted.hardware_rows, spelled);
+        assert_eq!(granted.word_layout, Some(HARDWARE[WORD.index()]));
+        assert!(SCALAR_SPELLINGS[WORD.index()].is_some());
+        assert_eq!(
+            granted.hardware_rows & (1 << WORD.index()),
+            1 << WORD.index()
+        );
     }
 
     #[test]

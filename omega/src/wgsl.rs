@@ -93,11 +93,12 @@
 //! 4-byte stride for `i32`), and every consumer here only ever reads it, so
 //! there is nothing `uniform`'s extra guarantees would buy.
 
+use alloc::borrow::Cow;
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 
-use proxima_numeric::DType;
+use proxima_numeric::{DType, FloatLayout};
 use proxima_tensor::{BoundOp, BoundOpKind, BoundOperand, ComposedBody, Keep, NodeId, ScalarOp};
 
 use crate::backend::wgpu::dialect::Wgsl;
@@ -191,7 +192,8 @@ pub struct WgslCaps {
 pub fn emit_wgsl(resolved: &BoundOp, caps: WgslCaps) -> Result<WgslKernel, EmitError> {
     validate(resolved)?;
     let entry = entry_name(resolved);
-    let element_type = type_token(resolved.node, resolved.dtype, caps)?;
+    let element_type = type_token(resolved.node, resolved.dtype, &dialect_of(caps))?;
+    let element_type = element_type.as_ref();
     let quantized = resolved.operand_formats().collect::<Vec<_>>();
     // `reduce_is_cooperative` is true only when `caps.subgroup_size` is
     // `Some`, but re-deriving that rather than `.expect()`-ing it keeps this
@@ -380,19 +382,25 @@ fn cooperative_identity_token(node: NodeId, op: ScalarOp) -> Result<&'static str
     }
 }
 
-/// `f16` where the layout's fields equal binary16's and the adapter offers `shader-f16`, `f32` for
-/// every other layout (buffers speak `array<f32>`; the layout codec narrows at the host boundary).
-fn type_token(node: NodeId, dtype: DType, caps: WgslCaps) -> Result<&'static str, EmitError> {
+/// The dialect of an adapter with `caps`: the one place the narrow-float capability is read.
+fn dialect_of(caps: WgslCaps) -> Wgsl {
+    Wgsl::with_narrow_float(caps.shader_f16)
+}
+
+/// The spelling of the row the layout's fields equal when `dialect` spells it, an error when only
+/// the narrow-float extension would, and `f32` for every other layout (buffers speak
+/// `array<f32>`; the layout codec narrows at the host boundary).
+fn type_token(node: NodeId, dtype: DType, dialect: &Wgsl) -> Result<Cow<'static, str>, EmitError> {
     match dtype {
         DType::Layout(layout) if layout.width() <= 32 => {
-            match crate::msl::layout_render::hardware_type(&layout) {
-                Some("half") if caps.shader_f16 => Ok("f16"),
-                Some("half") => Err(EmitError::UnsupportedDType {
+            let row = HardwareScalar::of(&Wgsl::with_narrow_float(true), &layout);
+            match row {
+                Some(row) => dialect.scalar(row).ok_or(EmitError::UnsupportedDType {
                     node,
                     dtype,
                     backend: "wgsl",
                 }),
-                _ => Ok("f32"),
+                None => Ok(Cow::Borrowed("f32")),
             }
         }
         DType::Layout(_) => Err(EmitError::UnsupportedDType {
@@ -406,6 +414,12 @@ fn type_token(node: NodeId, dtype: DType, caps: WgslCaps) -> Result<&'static str
             backend: "wgsl",
         }),
     }
+}
+
+/// The hardware facts of an adapter with `caps`: the rows its dialect spells, the same dialect
+/// value [`type_token`] renders from.
+pub(crate) fn hardware_facts_for(caps: WgslCaps) -> (u32, Option<FloatLayout>) {
+    render::hardware_facts(&dialect_of(caps))
 }
 
 /// Whether operand reads/output writes for `element_type` need a cast — true
@@ -753,19 +767,21 @@ fn preamble(
     push_packed_accessors(source, quantized)?;
     source.push_str(uniforms_struct);
     source.push('\n');
-    let wide = HardwareScalar::widest(&Wgsl).ok_or(EmitError::WgslLayoutRefused {
+    let wide = HardwareScalar::widest(&Wgsl::default()).ok_or(EmitError::WgslLayoutRefused {
         refusal: Refusal::NoWideScalar,
     })?;
-    let word = Wgsl
+    let word = Wgsl::default()
         .unsigned(wide.bytes())
         .ok_or(EmitError::WgslLayoutRefused {
             refusal: Refusal::NoIntegerOfWidth {
                 bytes: wide.bytes(),
             },
         })?;
-    let dense = Wgsl.scalar(wide).ok_or(EmitError::WgslLayoutRefused {
-        refusal: Refusal::NoWideScalar,
-    })?;
+    let dense = Wgsl::default()
+        .scalar(wide)
+        .ok_or(EmitError::WgslLayoutRefused {
+            refusal: Refusal::NoWideScalar,
+        })?;
     for index in 0..operand_count {
         // a packed operand buffer is raw bytes reinterpreted as words; the dialect byte_at splits them
         let element = if quantized.get(index).copied().flatten().is_some() {
@@ -822,7 +838,7 @@ fn push_packed_accessors(
     source: &mut String,
     quantized: &[Option<Codec>],
 ) -> Result<(), EmitError> {
-    let dialect = Wgsl;
+    let dialect = Wgsl::default();
     let wide = HardwareScalar::widest(&dialect).ok_or(EmitError::WgslLayoutRefused {
         refusal: Refusal::NoWideScalar,
     })?;
@@ -1166,7 +1182,7 @@ fn wgsl_operand_read(index: usize, offset_expr: &str, codec: Option<Codec>) -> S
     match codec {
         None => format!("in{index}[{offset_expr}]"),
         Some(codec) => render::read(
-            &Wgsl,
+            &Wgsl::default(),
             &codec,
             &format!("in{index}"),
             &format!("u32({offset_expr})"),
@@ -1939,6 +1955,23 @@ mod tests {
     use super::*;
     use crate::fixture_format::reading_packed;
 
+    #[test]
+    fn wgsl_hardware_rows_are_the_word_wide_rows_without_the_narrow_float_extension() {
+        let spelled = HardwareScalar::rows()
+            .filter(|row| Wgsl::default().scalar(*row).is_some())
+            .fold(0_u32, |mask, row| mask | (1 << row.index()));
+
+        let (rows, word) = hardware_facts_for(WgslCaps::default());
+
+        assert_ne!(spelled, 0, "wgsl spells its word row");
+        assert_eq!(rows, spelled);
+        assert_eq!(word, Some(Wgsl::default().word().layout()));
+        assert_eq!(
+            crate::wgpu_driver::executes_for_caps(&WgslCaps::default()).hardware_rows,
+            spelled
+        );
+    }
+
     fn lowered(mut op: BoundOp, caps: WgslCaps, policy: NumericPolicy) -> BoundOp {
         let executes = crate::wgpu_driver::executes_for_caps(&caps);
         crate::lowering::lower(core::slice::from_mut(&mut op), policy, &executes);
@@ -2018,7 +2051,7 @@ mod tests {
             shader_f16: true,
             ..WgslCaps::default()
         };
-        let own = type_token(op.node, op.dtype, caps)
+        let own = type_token(op.node, op.dtype, &dialect_of(caps))
             .expect("the op's own dtype renders under these caps");
         let kernel =
             emit_wgsl(&op, caps).expect("an operand of another dtype than the op's own emits");
@@ -2149,6 +2182,19 @@ mod tests {
         assert!(
             kernel.source.contains("out[gid] = f32("),
             "output write must cast f16 back up to f32"
+        );
+        let without = hardware_facts_for(WgslCaps::default());
+        let with = hardware_facts_for(caps);
+        assert_eq!(with, render::hardware_facts(&dialect_of(caps)));
+        assert_eq!(
+            (with.0 & !without.0).count_ones(),
+            1,
+            "the extension adds one row"
+        );
+        assert_eq!(with.0 & without.0, without.0);
+        assert_eq!(
+            crate::wgpu_driver::executes_for_caps(&caps).hardware_rows,
+            with.0
         );
     }
 

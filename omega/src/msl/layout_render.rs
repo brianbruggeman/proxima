@@ -31,6 +31,10 @@ pub(crate) const SCALAR_SPELLINGS: [Option<(&str, Option<&str>)>; HARDWARE_COUNT
     Some(("bfloat", None)),
 ];
 
+/// The row of [`SCALAR_SPELLINGS`] Metal computes every layout without a narrower row in: the
+/// first, `float`. Stated once as a position beside the table it indexes.
+pub(crate) const WORD: HardwareScalar = HardwareScalar::row(0);
+
 /// A Metal scalar type a [`FloatLayout`] equals field by field: its name and the bytes one
 /// element occupies. The vector and `simdgroup` 8x8 spellings derive from the name.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

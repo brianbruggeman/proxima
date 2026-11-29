@@ -134,7 +134,7 @@ mod tests {
     #[cfg(feature = "wgpu-backend")]
     #[test]
     fn wgsl_four_lanes_are_a_vec4_dot() {
-        let wgsl = Wgsl;
+        let wgsl = Wgsl::default();
         let row = wide(&wgsl);
         let name = wgsl.scalar(row).expect("wgsl spells the wide row");
 

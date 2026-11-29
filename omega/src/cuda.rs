@@ -85,7 +85,7 @@ use crate::lowering::{
     gather_slots, lower, operand_dtype, packed_reduction_in_order, program_operand_dtypes,
     reduction_dims,
 };
-use crate::render::{Dialect, HardwareScalar};
+use crate::render::{Dialect, HardwareScalar, hardware_facts};
 use target::Target;
 
 mod block_dot;
@@ -4766,8 +4766,11 @@ pub fn executes(target: &Target) -> Executes {
     } else {
         base
     };
+    let (rows, word) = hardware_facts(&Cuda { target: *target });
     forms
         .with_memory(DeviceMemory::Separate)
+        .with_hardware_rows(rows)
+        .with_word_layout(word)
         .with_wave_width(u32::try_from(target.wave).ok())
         .with_stage_budget_bytes(Some(STAGE_BUDGET_BYTES))
 }
@@ -4877,6 +4880,27 @@ mod tests {
     #[cfg(feature = "metal-attn-split-decode")]
     use crate::msl::{CachedAttentionForm, cached_attention_form};
     use proxima_tensor::test_support::Lcg;
+
+    #[test]
+    fn cuda_and_hip_hardware_rows_are_the_rows_the_dialect_spells_and_the_word_is_its_wide_row() {
+        for target in [Target::CUDA, Target::HIP] {
+            let dialect = Cuda { target };
+            let spelled = HardwareScalar::rows()
+                .filter(|row| dialect.token(*row).is_some())
+                .fold(0_u32, |mask, row| mask | (1 << row.index()));
+
+            let granted = executes(&target);
+
+            assert_ne!(spelled, 0, "the dialect spells at least one row");
+            assert_eq!(granted.hardware_rows, spelled);
+            assert_eq!(granted.word_layout, Some(dialect.word().layout()));
+            assert!(dialect.token(dialect.word()).is_some());
+            assert_eq!(
+                executes_on(&target, EmitDevice::default()).hardware_rows,
+                spelled
+            );
+        }
+    }
 
     fn attention_kind(
         operand_count: u32,

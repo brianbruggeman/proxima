@@ -9,10 +9,13 @@ use alloc::borrow::Cow;
 use alloc::format;
 use alloc::string::String;
 
-use crate::render::{Dialect, HardwareScalar, Intrinsic};
+use crate::render::{Dialect, HARDWARE_COUNT, HardwareScalar, Intrinsic};
 
 /// The width in bits of the one float and the integers WGSL computes in.
 pub(crate) const WORD_BITS: u8 = 32;
+
+/// The row of the hardware table WGSL computes in: the first, the one `WORD_BITS` wide.
+const WORD: HardwareScalar = HardwareScalar::row(0);
 
 fn derived(prefix: &str, bits: u32) -> Cow<'static, str> {
     Cow::Owned(format!("{prefix}{bits}"))
@@ -23,14 +26,32 @@ fn integer(prefix: &str, bytes: u8) -> Option<Cow<'static, str>> {
     (bits == u32::from(WORD_BITS)).then(|| derived(prefix, bits))
 }
 
-/// The WGSL dialect.
+/// The rows WGSL spells, indexed like `HARDWARE`: `None` has no spelling, `Some(false)` is always
+/// spelled, `Some(true)` is spelled only when the adapter enables the narrow-float extension.
+const SCALAR_SPELLINGS: [Option<bool>; HARDWARE_COUNT] = [Some(false), None, Some(true), None];
+
+/// The WGSL dialect; `narrow_float` is whether the adapter enables the narrow-float extension.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct Wgsl;
+pub struct Wgsl {
+    narrow_float: bool,
+}
+
+impl Wgsl {
+    /// The dialect of an adapter that does (`true`) or does not enable the narrow-float extension.
+    #[must_use]
+    pub const fn with_narrow_float(narrow_float: bool) -> Self {
+        Self { narrow_float }
+    }
+}
 
 impl Dialect for Wgsl {
     fn scalar(&self, scalar: HardwareScalar) -> Option<Cow<'static, str>> {
-        let width = scalar.layout().width();
-        (width == WORD_BITS).then(|| derived("f", u32::from(width)))
+        let gated = SCALAR_SPELLINGS[scalar.index()]?;
+        (self.narrow_float || !gated).then(|| derived("f", u32::from(scalar.layout().width())))
+    }
+
+    fn word(&self) -> HardwareScalar {
+        WORD
     }
 
     fn literal(&self, _scalar: HardwareScalar, digits: &str) -> String {

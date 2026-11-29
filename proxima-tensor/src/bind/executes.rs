@@ -1,3 +1,5 @@
+use proxima_numeric::float_layout::{FloatLayout, HARDWARE};
+
 use super::{BoundOp, BoundOpKind};
 use crate::op::Keep;
 
@@ -350,6 +352,12 @@ pub struct Executes {
     /// Weights one lane reads per step in a packed matvec's scalar fold, e.g. `Some(4)`;
     /// `None` when the backend has no scalar fold or does not know the run.
     pub packed_scalar_run: Option<u32>,
+    /// Bit `index` is set when the device computes in row `index` of the shared hardware table
+    /// (`proxima_numeric::float_layout::HARDWARE`); `0` for a device that has not said.
+    pub hardware_rows: u32,
+    /// The row a layout without a narrower row is computed in; `None` when the device has not
+    /// said, so a neutral value never reads as a device that confirmed one.
+    pub word_layout: Option<FloatLayout>,
 }
 
 impl Executes {
@@ -384,6 +392,8 @@ impl Executes {
         packed_rows_ksplit: None,
         packed_lane_run_bytes: None,
         packed_scalar_run: None,
+        hardware_rows: 0,
+        word_layout: None,
     };
 
     /// The unfused algebra only.
@@ -401,6 +411,8 @@ impl Executes {
         packed_rows_ksplit: None,
         packed_lane_run_bytes: None,
         packed_scalar_run: None,
+        hardware_rows: 0,
+        word_layout: None,
     };
 
     #[must_use]
@@ -419,6 +431,8 @@ impl Executes {
             packed_rows_ksplit: self.packed_rows_ksplit,
             packed_lane_run_bytes: self.packed_lane_run_bytes,
             packed_scalar_run: self.packed_scalar_run,
+            hardware_rows: self.hardware_rows,
+            word_layout: self.word_layout,
         }
     }
 
@@ -438,6 +452,8 @@ impl Executes {
             packed_rows_ksplit: self.packed_rows_ksplit,
             packed_lane_run_bytes: self.packed_lane_run_bytes,
             packed_scalar_run: self.packed_scalar_run,
+            hardware_rows: self.hardware_rows,
+            word_layout: self.word_layout,
         }
     }
 
@@ -458,6 +474,8 @@ impl Executes {
             packed_rows_ksplit: self.packed_rows_ksplit,
             packed_lane_run_bytes: self.packed_lane_run_bytes,
             packed_scalar_run: self.packed_scalar_run,
+            hardware_rows: self.hardware_rows,
+            word_layout: self.word_layout,
         }
     }
 
@@ -479,6 +497,8 @@ impl Executes {
             packed_rows_ksplit: self.packed_rows_ksplit,
             packed_lane_run_bytes: self.packed_lane_run_bytes,
             packed_scalar_run: self.packed_scalar_run,
+            hardware_rows: self.hardware_rows,
+            word_layout: self.word_layout,
         }
     }
 
@@ -499,6 +519,8 @@ impl Executes {
             packed_rows_ksplit: self.packed_rows_ksplit,
             packed_lane_run_bytes: self.packed_lane_run_bytes,
             packed_scalar_run: self.packed_scalar_run,
+            hardware_rows: self.hardware_rows,
+            word_layout: self.word_layout,
         }
     }
 
@@ -574,6 +596,43 @@ impl Executes {
         }
     }
 
+    /// Sets the rows of the hardware table the device computes in, one bit per row.
+    #[must_use]
+    pub const fn with_hardware_rows(self, rows: u32) -> Self {
+        Self {
+            hardware_rows: rows,
+            ..self
+        }
+    }
+
+    /// Sets the row a layout without a narrower row is computed in; `None` leaves it unknown.
+    #[must_use]
+    pub const fn with_word_layout(self, word: Option<FloatLayout>) -> Self {
+        Self {
+            word_layout: word,
+            ..self
+        }
+    }
+
+    /// The first hardware row equal in format to `layout` that the device computes in, or `None`
+    /// when it has none; the row, not `layout`, so a spelling of the same format differing only in
+    /// a bias override answers with the table's own.
+    #[must_use]
+    pub fn computes_in(&self, layout: &FloatLayout) -> Option<FloatLayout> {
+        HARDWARE
+            .iter()
+            .enumerate()
+            .find(|(index, row)| (self.hardware_rows >> index) & 1 == 1 && row.same_format(layout))
+            .map(|(_, row)| *row)
+    }
+
+    /// Whether `layout` is the row a layout without a narrower row is computed in.
+    #[must_use]
+    pub fn is_word(&self, layout: &FloatLayout) -> bool {
+        self.word_layout
+            .is_some_and(|word| word.same_format(layout))
+    }
+
     /// Grants [`Form::Int8DotReduce`] with the given bounds.
     #[must_use]
     pub const fn with_int8_dot(self, limits: ActivationLimits) -> Self {
@@ -591,6 +650,8 @@ impl Executes {
             packed_rows_ksplit: self.packed_rows_ksplit,
             packed_lane_run_bytes: self.packed_lane_run_bytes,
             packed_scalar_run: self.packed_scalar_run,
+            hardware_rows: self.hardware_rows,
+            word_layout: self.word_layout,
         }
     }
 
@@ -649,6 +710,11 @@ impl Executes {
             },
             packed_scalar_run: match (self.packed_scalar_run, other.packed_scalar_run) {
                 (Some(left), Some(right)) => Some(if left < right { left } else { right }),
+                _ => None,
+            },
+            hardware_rows: self.hardware_rows & other.hardware_rows,
+            word_layout: match (self.word_layout, other.word_layout) {
+                (Some(left), Some(right)) if left.is_identity_of(&right) => Some(left),
                 _ => None,
             },
         }
@@ -787,6 +853,46 @@ mod tests {
         assert_eq!(unknown.packed_k_split_max, None);
         assert_eq!(unknown.packed_scalar_run, None);
         assert_eq!(wide.with(Form::Reduce).packed_rows_ksplit, Some(4));
+    }
+
+    #[test]
+    fn executes_hardware_facts_default_empty_and_intersect_by_mask_and_word_equality() {
+        let (first, second, third) = (HARDWARE[0], HARDWARE[1], HARDWARE[2]);
+        let wide = Executes::BASE
+            .with_hardware_rows(0b011)
+            .with_word_layout(Some(first));
+        let narrow = Executes::BASE
+            .with_hardware_rows(0b110)
+            .with_word_layout(Some(first));
+        let other_word = narrow.with_word_layout(Some(third));
+        assert_eq!(Executes::CPU.hardware_rows, 0);
+        assert_eq!(Executes::CPU.word_layout, None);
+        assert_ne!(Executes::BASE, wide);
+        assert_eq!(wide.intersect(narrow).hardware_rows, 0b010);
+        assert_eq!(wide.intersect(narrow).word_layout, Some(first));
+        assert_eq!(wide.intersect(other_word).word_layout, None);
+        assert_eq!(wide.intersect(Executes::BASE).word_layout, None);
+        assert_eq!(wide.with(Form::Reduce).hardware_rows, wide.hardware_rows);
+        assert_ne!(first, second);
+    }
+
+    #[test]
+    fn executes_computes_in_answers_the_table_row_for_a_row_the_device_has() {
+        let row = HARDWARE[1];
+        let spelled = FloatLayout {
+            bias_override: Some(row.bias()),
+            ..row
+        };
+        let device = Executes::BASE
+            .with_hardware_rows(0b010)
+            .with_word_layout(Some(HARDWARE[0]));
+        assert_ne!(spelled, row);
+        assert_eq!(device.computes_in(&spelled), Some(row));
+        assert_eq!(device.computes_in(&HARDWARE[2]), None);
+        assert_eq!(Executes::BASE.computes_in(&row), None);
+        assert!(device.is_word(&HARDWARE[0]));
+        assert!(!device.is_word(&row));
+        assert!(!Executes::BASE.is_word(&HARDWARE[0]));
     }
 
     use crate::op::{Extent, NodeId, Op, Reduce, ReduceInit, ScalarOp, append};

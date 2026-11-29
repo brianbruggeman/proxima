@@ -1400,7 +1400,7 @@ mod tests {
 
     #[cfg(feature = "wgpu-backend")]
     fn wgsl_renders() -> (usize, usize) {
-        (assert_all_render(&Wgsl), 1)
+        (assert_all_render(&Wgsl::default()), 1)
     }
 
     #[cfg(not(feature = "wgpu-backend"))]
@@ -1424,7 +1424,7 @@ mod tests {
     fn wgsl_text_validates_in_naga_for_every_format() {
         let mut failures = Vec::new();
         let mut validated = 0;
-        for (format, result) in renders(&Wgsl) {
+        for (format, result) in renders(&Wgsl::default()) {
             let text = result.expect("every format renders in wgsl");
             let source = format!(
                 "@group(0) @binding(0) var<storage, read> buffer: array<u32>;\n{text}\n@compute @workgroup_size(1)\nfn main() {{}}\n"
@@ -1510,7 +1510,7 @@ mod tests {
         let mut validated = 0;
         for count in RUN_COUNTS {
             for format in NumericFormat::every().filter(|format| run_admits(format, count)) {
-                let text = run_text(&Wgsl, &format, count).expect("an admitted run renders");
+                let text = run_text(&Wgsl::default(), &format, count).expect("an admitted run renders");
                 let source = format!(
                     "@group(0) @binding(0) var<storage, read> buffer: array<u32>;\n{text}\n@compute @workgroup_size(1)\nfn main() {{}}\n"
                 );
@@ -1528,7 +1528,7 @@ mod tests {
 
         assert!(validated > 0);
         assert_eq!(
-            assert_run_renders_iff_admitted(&Wgsl),
+            assert_run_renders_iff_admitted(&Wgsl::default()),
             assert_run_renders_iff_admitted(&Msl)
         );
     }
@@ -1675,7 +1675,7 @@ mod tests {
         std::println!("compared lanes {compared}");
         assert!(compared > 0);
         #[cfg(feature = "wgpu-backend")]
-        assert!(assert_hoisted_reads_match(&Wgsl) > 0);
+        assert!(assert_hoisted_reads_match(&Wgsl::default()) > 0);
     }
 
     #[test]

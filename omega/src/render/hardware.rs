@@ -4,60 +4,44 @@
 //! property, never spelled here. A dialect names a row ([`crate::render::Dialect::scalar`]); this
 //! table only says which layouts have one.
 
-use proxima_numeric::float_layout::{FloatLayout, NAMED_LAYOUTS, SignEncoding, Specials};
+use proxima_numeric::float_layout::{FloatLayout, HARDWARE};
+
+pub(crate) use proxima_numeric::float_layout::HARDWARE_COUNT;
 
 use super::dialect::Dialect;
 
-const fn is_hardware(layout: &FloatLayout) -> bool {
-    layout.is_float()
-        && layout.accumulates_in_place()
-        && layout.bias_override.is_none()
-        && matches!(layout.specials, Specials::InfinityOnOverflow)
-        && matches!(layout.sign, SignEncoding::Magnitude)
+const _: () = assert!(HARDWARE_COUNT <= u32::BITS as usize);
+
+/// The facts a device carries about the hardware table: bit `index` of the mask is set when
+/// `dialect` spells that row, and the word is the row `dialect` computes a layout without a
+/// narrower row in. Feeds `Executes::with_hardware_rows` and `Executes::with_word_layout`.
+#[must_use]
+pub fn hardware_facts<D: Dialect>(dialect: &D) -> (u32, Option<FloatLayout>) {
+    let rows = HardwareScalar::all(dialect).fold(0_u32, |mask, row| mask | (1 << row.index()));
+    (rows, Some(dialect.word().layout()))
 }
-
-const fn hardware_count() -> usize {
-    let mut count = 0;
-    let mut index = 0;
-    while index < NAMED_LAYOUTS.len() {
-        if is_hardware(&NAMED_LAYOUTS[index].0) {
-            count += 1;
-        }
-        index += 1;
-    }
-    count
-}
-
-/// How many layouts the table holds; a dialect's spelling table is sized by it.
-pub(crate) const HARDWARE_COUNT: usize = hardware_count();
-
-const fn hardware_table() -> [FloatLayout; HARDWARE_COUNT] {
-    let mut table = [NAMED_LAYOUTS[0].0; HARDWARE_COUNT];
-    let mut filled = 0;
-    let mut index = 0;
-    while index < NAMED_LAYOUTS.len() {
-        if is_hardware(&NAMED_LAYOUTS[index].0) {
-            table[filled] = NAMED_LAYOUTS[index].0;
-            filled += 1;
-        }
-        index += 1;
-    }
-    table
-}
-
-/// The hardware layouts, in `NAMED_LAYOUTS` order.
-pub(crate) const HARDWARE: [FloatLayout; HARDWARE_COUNT] = hardware_table();
 
 /// One row of `HARDWARE`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct HardwareScalar(u8);
 
 impl HardwareScalar {
+    /// The row at `index` of `HARDWARE`; a dialect states its word through it, as a constant, so
+    /// an index past the table fails the build and never a run.
+    #[must_use]
+    pub(crate) const fn row(index: u8) -> Self {
+        assert!((index as usize) < HARDWARE_COUNT);
+        Self(index)
+    }
+
+    /// Every row of the table, in table order.
+    pub(crate) fn rows() -> impl Iterator<Item = Self> {
+        (0..HARDWARE_COUNT).filter_map(|index| u8::try_from(index).ok().map(Self))
+    }
+
     /// Every row `dialect` spells, in table order.
     pub fn all<D: Dialect>(dialect: &D) -> impl Iterator<Item = Self> {
-        (0..HARDWARE_COUNT)
-            .filter_map(|index| u8::try_from(index).ok().map(Self))
-            .filter(|row| dialect.scalar(*row).is_some())
+        Self::rows().filter(|row| dialect.scalar(*row).is_some())
     }
 
     /// The widest row `dialect` spells: the scalar every layout without a narrower row is

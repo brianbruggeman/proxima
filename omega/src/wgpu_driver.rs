@@ -55,7 +55,7 @@ use crate::bind_plan::Bound;
 use crate::config::{ResourceConstraints, RuntimeConfig};
 use crate::error::EmitError;
 use crate::lowering::{Binding, Codec, gather_count, reduction_dims};
-use crate::wgsl::{WgslCaps, WgslKernel, emit_wgsl};
+use crate::wgsl::{WgslCaps, WgslKernel, emit_wgsl, hardware_facts_for};
 use proxima_tensor::bind::LeafFormats;
 
 /// How many adapter/device/queue triples [`acquire_device`] built — one per
@@ -241,7 +241,10 @@ pub fn executes() -> Executes {
 /// zero, so only the tree width and the force flag gate a fold.
 #[must_use]
 pub fn executes_for_caps(caps: &WgslCaps) -> Executes {
+    let (rows, word) = hardware_facts_for(*caps);
     executes()
+        .with_hardware_rows(rows)
+        .with_word_layout(word)
         .with_reduce(ReduceLimits {
             tree_width: caps.subgroup_size,
             min_fold_len: 0,

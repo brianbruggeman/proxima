@@ -488,6 +488,50 @@ macro_rules! named_layouts_array {
 
 named_layout_table!(named_layouts_array!());
 
+/// Whether a layout is a hardware scalar row: a float that accumulates in place, spells no bias
+/// override, saturates to infinity on overflow and stores its sign as a magnitude bit.
+#[must_use]
+pub const fn is_hardware(layout: &FloatLayout) -> bool {
+    layout.is_float()
+        && layout.accumulates_in_place()
+        && layout.bias_override.is_none()
+        && matches!(layout.specials, Specials::InfinityOnOverflow)
+        && matches!(layout.sign, SignEncoding::Magnitude)
+}
+
+const fn hardware_count() -> usize {
+    let mut count = 0;
+    let mut index = 0;
+    while index < NAMED_LAYOUTS.len() {
+        if is_hardware(&NAMED_LAYOUTS[index].0) {
+            count += 1;
+        }
+        index += 1;
+    }
+    count
+}
+
+/// How many layouts the hardware table holds; a dialect's spelling table is sized by it.
+pub const HARDWARE_COUNT: usize = hardware_count();
+
+const fn hardware_table() -> [FloatLayout; HARDWARE_COUNT] {
+    let mut table = [NAMED_LAYOUTS[0].0; HARDWARE_COUNT];
+    let mut filled = 0;
+    let mut index = 0;
+    while index < NAMED_LAYOUTS.len() {
+        if is_hardware(&NAMED_LAYOUTS[index].0) {
+            table[filled] = NAMED_LAYOUTS[index].0;
+            filled += 1;
+        }
+        index += 1;
+    }
+    table
+}
+
+/// The hardware layouts, in `NAMED_LAYOUTS` order: the rows a device scalar type can equal field
+/// by field.
+pub const HARDWARE: [FloatLayout; HARDWARE_COUNT] = hardware_table();
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -17,14 +17,14 @@ use alloc::vec::Vec;
 use std::path::PathBuf;
 
 use proxima_numeric::float_layout::{
-    FloatLayout, NAMED_LAYOUTS, NanPolicy, SignEncoding, Specials,
+    FloatLayout, HARDWARE, NAMED_LAYOUTS, NanPolicy, SignEncoding, Specials,
 };
 
 use super::dialect::Msl;
 use super::layout_render::{
     field_store_nan_branch_msl, hardware_stage_type, layout_load_msl, layout_store_msl, layout_unpack_msl,
 };
-use crate::render::{self, HARDWARE, HardwareScalar, Refusal};
+use crate::render::{self, HardwareScalar, Refusal};
 
 const NO_FLAT_ADDRESS: &str = "none";
 

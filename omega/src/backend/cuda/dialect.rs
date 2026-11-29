@@ -37,7 +37,7 @@ pub struct Cuda {
 impl Cuda {
     fn class(row: HardwareScalar) -> Option<Class> {
         SCALAR_SPELLINGS[row.index()]?;
-        let wide = HardwareScalar::widest(&Msl)?;
+        let wide = Msl.word();
         if row == wide {
             Some(Class::Wide)
         } else if row.layout().exponent_bits == wide.layout().exponent_bits {
@@ -61,6 +61,10 @@ impl Cuda {
 impl Dialect for Cuda {
     fn scalar(&self, scalar: HardwareScalar) -> Option<Cow<'static, str>> {
         self.token(scalar).map(Cow::Borrowed)
+    }
+
+    fn word(&self) -> HardwareScalar {
+        Msl.word()
     }
 
     fn literal(&self, scalar: HardwareScalar, digits: &str) -> String {

@@ -9,7 +9,7 @@ use alloc::borrow::Cow;
 use alloc::format;
 use alloc::string::String;
 
-use super::layout_render::SCALAR_SPELLINGS;
+use super::layout_render::{SCALAR_SPELLINGS, WORD};
 use crate::render::{Dialect, HardwareScalar, Intrinsic};
 
 /// The Metal dialect.
@@ -19,6 +19,10 @@ pub struct Msl;
 impl Dialect for Msl {
     fn scalar(&self, scalar: HardwareScalar) -> Option<Cow<'static, str>> {
         SCALAR_SPELLINGS[scalar.index()].map(|(name, _)| Cow::Borrowed(name))
+    }
+
+    fn word(&self) -> HardwareScalar {
+        WORD
     }
 
     fn literal(&self, scalar: HardwareScalar, digits: &str) -> String {

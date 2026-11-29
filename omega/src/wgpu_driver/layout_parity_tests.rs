@@ -1,7 +1,7 @@
 //! Executes the WGSL the render steps produce on a real wgpu device and compares every result with
 //! the host codec, bit for bit.
 //!
-//! Teaching pointer: `render::{load, store, unpack}(&Wgsl, ..)` render the steps and
+//! Teaching pointer: `render::{load, store, unpack}(&Wgsl::default(), ..)` render the steps and
 //! `proxima_numeric::float_layout_codec::{decode, encode}` is the CPU algorithm they must equal.
 //! The naga tests under `backend::wgpu` prove the text validates; these prove it computes.
 //!
@@ -65,12 +65,12 @@ struct Spelling {
 }
 
 fn wide_row() -> HardwareScalar {
-    HardwareScalar::widest(&Wgsl).expect("the wgsl dialect spells one hardware row")
+    HardwareScalar::widest(&Wgsl::default()).expect("the wgsl dialect spells one hardware row")
 }
 
 fn spelling(row: HardwareScalar) -> Spelling {
     Spelling {
-        word: Wgsl
+        word: Wgsl::default()
             .unsigned(row.bytes())
             .expect("the widest row's width has a wgsl unsigned integer")
             .into_owned(),
@@ -278,13 +278,14 @@ fn wgsl_load_equals_the_host_decode_bit_for_bit_for_every_code() {
     let mut differing: Vec<(&str, u32)> = Vec::new();
 
     for (layout, name) in NAMED_LAYOUTS.iter() {
-        let Ok(function) = render::load(&Wgsl, wide, *layout, "probe_load") else {
+        let Ok(function) = render::load(&Wgsl::default(), wide, *layout, "probe_load") else {
             continue;
         };
         let codes = codes_for(layout);
         let body = format!(
             "data[id.x] = {};",
-            Wgsl.to_bits(wide, "probe_load(data[id.x])")
+            Wgsl::default()
+                .to_bits(wide, "probe_load(data[id.x])")
                 .expect("wgsl spells its wide row's unsigned word")
         );
         let source = module_source(
@@ -317,13 +318,14 @@ fn wgsl_store_equals_the_host_encode_bit_for_bit_on_boundaries_and_ties() {
     let mut differing: Vec<(&str, u32)> = Vec::new();
 
     for (layout, name) in NAMED_LAYOUTS.iter() {
-        let Ok(function) = render::store(&Wgsl, wide, *layout, "probe_store") else {
+        let Ok(function) = render::store(&Wgsl::default(), wide, *layout, "probe_store") else {
             continue;
         };
         let inputs = store_inputs(layout, &codes_for(layout));
         let body = format!(
             "data[id.x] = probe_store({});",
-            Wgsl.to_scalar(wide, "data[id.x]")
+            Wgsl::default()
+                .to_scalar(wide, "data[id.x]")
                 .expect("wgsl spells its wide row")
         );
         let source = module_source(
@@ -359,7 +361,7 @@ fn wgsl_unpack_equals_the_host_decode_for_every_packed_element() {
     let mut differing: Vec<(&str, u32)> = Vec::new();
 
     for (layout, name) in NAMED_LAYOUTS.iter() {
-        let Ok(function) = render::unpack(&Wgsl, wide, *layout, "probe_unpack") else {
+        let Ok(function) = render::unpack(&Wgsl::default(), wide, *layout, "probe_unpack") else {
             continue;
         };
         let width = u32::from(layout.width());
@@ -373,7 +375,8 @@ fn wgsl_unpack_equals_the_host_decode_for_every_packed_element() {
         );
         let body = format!(
             "data[id.x] = {};",
-            Wgsl.to_bits(wide, "probe_unpack(id.x)")
+            Wgsl::default()
+                .to_bits(wide, "probe_unpack(id.x)")
                 .expect("wgsl spells its wide row's unsigned word")
         );
         let source = module_source(&spelling, &declarations, &function, &body);
