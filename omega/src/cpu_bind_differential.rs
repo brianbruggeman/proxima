@@ -18,6 +18,8 @@ use proxima_tensor::{
 
 use crate::bind_plan::{BindConfig, bind_and_lower, binding_policy};
 
+mod axis_classifier;
+
 struct Fixture {
     name: String,
     program: Vec<Op>,
