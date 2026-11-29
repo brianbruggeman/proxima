@@ -22,7 +22,7 @@ pub(crate) fn level_element(
         return None;
     }
     let wide = HardwareScalar::widest(dialect)?;
-    let float = dialect.scalar(wide)?;
+    let scalar = dialect.scalar(wide)?;
     let uint = dialect.unsigned(4)?;
     let binding = if matches!(format.levels, LevelTable::SignedGrid { .. }) {
         "raw_code"
@@ -31,7 +31,7 @@ pub(crate) fn level_element(
     };
     let (mut body, code) = assemble(dialect, &layout.element, "index", binding)?;
     let access = dialect.function(
-        &float,
+        &scalar,
         &format!("{name}_code"),
         &dialect.parameter(&uint, "code"),
     );
@@ -45,8 +45,8 @@ pub(crate) fn level_element(
                 .join(", ");
             let storage = dialect.constant_storage()?;
             let count = values.len();
-            let value = dialect.cast(&float, &format!("{name}_levels[code]"));
-            body.push_str(&format!("    {float} raw = {name}_code({code});\n"));
+            let value = dialect.cast(&scalar, &format!("{name}_levels[code]"));
+            body.push_str(&format!("    {scalar} raw = {name}_code({code});\n"));
             format!(
                 "\n{storage} {char_type} {name}_levels[{count}] = {{ {entries} }};\n{access} {{\n    return {value};\n}}\n"
             )
@@ -57,10 +57,10 @@ pub(crate) fn level_element(
             let int = dialect.signed(4)?;
             let code_value = dialect.cast(&int, "code");
             let value = dialect.cast(
-                &float,
+                &scalar,
                 &format!("(({zero_point}) + ({step}) * {code_value})"),
             );
-            body.push_str(&format!("    {float} raw = {name}_code({code});\n"));
+            body.push_str(&format!("    {scalar} raw = {name}_code({code});\n"));
             format!("\n{access} {{\n    return {value};\n}}\n")
         }
         LevelTable::SignedGrid {
@@ -84,14 +84,16 @@ pub(crate) fn level_element(
             let count = grid.len();
             body.push_str(&format!("    {uint} magnitude = ({name}_grid[{code}] >> (8u * (index % {lanes}u))) & 0xFFu;\n"));
             body.push_str(&plane_read(dialect, sign, "index", "negative")?);
-            let magnitude = dialect.cast(&float, "magnitude");
+            let magnitude = dialect.cast(&scalar, "magnitude");
             let unit = if *unit_shift == 0 {
                 String::new()
             } else {
-                format!(" * {:e}f", 0.5f32.powi(i32::from(*unit_shift)))
+                let value = (0..*unit_shift).fold(1.0, |value, _| value * 0.5);
+                let literal = dialect.literal(wide, &format!("{value:e}"));
+                format!(" * {literal}")
             };
             body.push_str(&format!(
-                "    {float} raw = negative != 0u ? -{magnitude}{unit} : {magnitude}{unit};\n"
+                "    {scalar} raw = negative != 0u ? -{magnitude}{unit} : {magnitude}{unit};\n"
             ));
             format!("\n{storage} {uint} {name}_grid[{count}] = {{\n    {entries}\n}};\n")
         }
@@ -110,7 +112,7 @@ pub(crate) fn level_element(
         })
         .collect::<Vec<_>>()
         .join(" | ");
-    body.push_str(&format!("    {float} scale = {scale_name}({scale});\n"));
+    body.push_str(&format!("    {scalar} scale = {scale_name}({scale});\n"));
     let scale = if let Some(sub) = &layout.sub {
         let decoder = format!("{name}_sub_scale_code");
         helpers.push_str(&load(dialect, wide, sub.scale.code, &decoder).ok()?);
@@ -118,13 +120,15 @@ pub(crate) fn level_element(
         body.push_str(&format!("    {uint} sub_block = index / {span}u;\n"));
         let (read, code) = assemble(dialect, &sub.scale, "sub_block", "sub_scale_raw")?;
         body.push_str(&read);
-        body.push_str(&format!("    {float} sub_scale_raw = {decoder}({code});\n"));
+        body.push_str(&format!("    {scalar} sub_scale_raw = {decoder}({code});\n"));
         let multiplier = if sub.scale_multiplier == 1 {
             "sub_scale_raw".to_string()
         } else {
-            format!("({}.0f * sub_scale_raw)", sub.scale_multiplier)
+            let factor = dialect.literal(wide, &format!("{}.0", sub.scale_multiplier));
+            format!("({factor} * sub_scale_raw)")
         };
-        body.push_str(&format!("    {float} sub_scale = {multiplier} - {}.0f;\n    {float} effective_scale = scale * sub_scale;\n", sub.scale.bias));
+        let bias = dialect.literal(wide, &format!("{}.0", sub.scale.bias));
+        body.push_str(&format!("    {scalar} sub_scale = {multiplier} - {bias};\n    {scalar} effective_scale = scale * sub_scale;\n"));
         "effective_scale"
     } else {
         "scale"
@@ -134,9 +138,9 @@ pub(crate) fn level_element(
         dialect.byte_buffer("block")?,
         dialect.parameter(&uint, "index")
     );
-    let head = dialect.function(&float, name, &parameters);
+    let head = dialect.function(&scalar, name, &parameters);
     Some(format!(
-        "{helpers}\n{head} {{\n{body}    {float} value = raw * {scale};\n    return value;\n}}\n"
+        "{helpers}\n{head} {{\n{body}    {scalar} value = raw * {scale};\n    return value;\n}}\n"
     ))
 }
 
