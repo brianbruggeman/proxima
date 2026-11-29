@@ -1,1 +1,6 @@
 decode_f32 = ["ssm_alpha.weight", "ssm_beta.weight"]
+
+[[alias]]
+kind = "rename"
+leaf = "ssm_dt"
+from = "ssm_dt.bias"
