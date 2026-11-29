@@ -24,6 +24,14 @@ session**, `git rev-parse HEAD` on the checkout returns this exact SHA, so
 the checkout has not drifted since ROW 193). Not vendored, not fetched by
 this script -- clone/checkout it yourself first.
 
+The fixture harnesses (`dequant_fixtures`, `quantize_oracle`, `quantize_rows`) were run at
+`f1ea2062` (the checkout's HEAD when they were last regenerated) against the out-of-tree ggml-base
+build at `~/.cache/proxima/llama-ggml-build`; the in-tree `build/bin` dylib is stale (it aborts on q1_0).
+
+The reference build for every committed fixture is that one: llama.cpp f1ea2062, clang -O3 on aarch64, out-of-tree ggml-base.
+llama.cpp's own x86 build of the same SHA writes different bytes on 5 of 26 interop rows (q2_k x2, q4_k gaussian, q5_k x2) and on the granite q4_K fixture, because gcc on x86 does not contract the same expressions.
+`proxima-numeric`'s encoder therefore pins the aarch64 build's expression (`fused::fma`, correctly rounded on every host) rather than following whichever build the host has.
+
 ## Build (already built on this host; flags recorded from `CMakeCache.txt`)
 
 ```sh
