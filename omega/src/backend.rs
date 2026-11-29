@@ -1260,7 +1260,7 @@ fn fill_candidate_identity(
             measurement.kernel_identities = rocm.kernel_identities();
         }
     }
-    let _ = (plan, config, program, symbols, named, outputs);
+    let _ = (plan, config, program, symbols, named, outputs, measurement);
     Ok(())
 }
 
