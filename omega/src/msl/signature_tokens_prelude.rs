@@ -207,7 +207,7 @@ pub(super) fn grid_threads_with_schedule(
             } else if let Some(block) = packed_row_block(resolved, quantized, knobs) {
                 // one simdgroup per `codec_rows_per_simdgroup(block.codec)`
                 // feature rows, times the split-K factor, tiled again by
-                // `ceil(token_total / PACKED_ROW_ACTIVATION_GROUP)` once
+                // `ceil(token_total / activation_rows_per_fold)` once
                 // `block.token_axes` folds more than one activation row per
                 // streamed weight row -- `token_total == 1` collapses that
                 // factor to `1`, the byte-identical single-row shape.

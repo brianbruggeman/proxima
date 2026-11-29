@@ -240,6 +240,12 @@ pub struct BoundOp {
     /// activation shared by every row. Meaningless while `staged_matvec_rows` is `None`. Written
     /// by `lower`; `false` until then.
     pub staged_matvec_per_gather_slot: bool,
+    /// Activation (token) rows one fold of the packed-row matvec reads against a single streamed
+    /// weight row, e.g. `Some(2)` for a two-row verify step: the smallest power of two holding the
+    /// op's token rows, capped at the device's `activation_rows_per_fold`. `None` when the op is
+    /// not a two-operand reduce with one packed operand, or the device states no limit (or
+    /// `lower` has not run). Written by `lower`; stale if `extents` change after `lower` ran.
+    pub activation_rows_per_fold: Option<u32>,
 }
 
 /// The resolved counterpart of [`Op`]'s `Elementwise`/`Reduce` variants —
@@ -814,6 +820,7 @@ impl BoundOp {
             staged_matvec_rows: None,
             staged_matvec_in_group_memory: false,
             staged_matvec_per_gather_slot: false,
+            activation_rows_per_fold: None,
         }
     }
 
@@ -1281,6 +1288,7 @@ impl BoundOp {
             staged_matvec_rows: self.staged_matvec_rows,
             staged_matvec_in_group_memory: self.staged_matvec_in_group_memory,
             staged_matvec_per_gather_slot: self.staged_matvec_per_gather_slot,
+            activation_rows_per_fold: self.activation_rows_per_fold,
             ..BoundOp::new(self.node, self.dtype, extents, kind)
         }
     }

@@ -333,6 +333,10 @@ pub struct Executes {
     /// Bytes of operand a kernel may stage in group (shared or threadgroup) memory,
     /// e.g. `Some(4096)` on CUDA.
     pub stage_budget_bytes: Option<u64>,
+    /// Most activation (token) rows one fold of a packed matvec may read against a single
+    /// streamed weight row, e.g. `Some(8)`; a power of two. `None` when the backend folds no
+    /// activation rows together or its probe does not know the limit.
+    pub activation_rows_per_fold: Option<u32>,
 }
 
 impl Executes {
@@ -362,6 +366,7 @@ impl Executes {
         wave_width: None,
         multiprocessors: None,
         stage_budget_bytes: None,
+        activation_rows_per_fold: None,
     };
 
     /// The unfused algebra only.
@@ -374,6 +379,7 @@ impl Executes {
         wave_width: None,
         multiprocessors: None,
         stage_budget_bytes: None,
+        activation_rows_per_fold: None,
     };
 
     #[must_use]
@@ -387,6 +393,7 @@ impl Executes {
             wave_width: self.wave_width,
             multiprocessors: self.multiprocessors,
             stage_budget_bytes: self.stage_budget_bytes,
+            activation_rows_per_fold: self.activation_rows_per_fold,
         }
     }
 
@@ -401,6 +408,7 @@ impl Executes {
             wave_width: self.wave_width,
             multiprocessors: self.multiprocessors,
             stage_budget_bytes: self.stage_budget_bytes,
+            activation_rows_per_fold: self.activation_rows_per_fold,
         }
     }
 
@@ -416,6 +424,7 @@ impl Executes {
             wave_width: self.wave_width,
             multiprocessors: self.multiprocessors,
             stage_budget_bytes: self.stage_budget_bytes,
+            activation_rows_per_fold: self.activation_rows_per_fold,
         }
     }
 
@@ -432,6 +441,7 @@ impl Executes {
             wave_width: self.wave_width,
             multiprocessors: self.multiprocessors,
             stage_budget_bytes: self.stage_budget_bytes,
+            activation_rows_per_fold: self.activation_rows_per_fold,
         }
     }
 
@@ -447,6 +457,7 @@ impl Executes {
             wave_width: self.wave_width,
             multiprocessors: self.multiprocessors,
             stage_budget_bytes: self.stage_budget_bytes,
+            activation_rows_per_fold: self.activation_rows_per_fold,
         }
     }
 
@@ -477,6 +488,15 @@ impl Executes {
         }
     }
 
+    /// Sets the most activation rows one packed-matvec fold may read at once; `None` leaves it unknown.
+    #[must_use]
+    pub const fn with_activation_rows_per_fold(self, rows: Option<u32>) -> Self {
+        Self {
+            activation_rows_per_fold: rows,
+            ..self
+        }
+    }
+
     /// Grants [`Form::Int8DotReduce`] with the given bounds.
     #[must_use]
     pub const fn with_int8_dot(self, limits: ActivationLimits) -> Self {
@@ -489,6 +509,7 @@ impl Executes {
             wave_width: self.wave_width,
             multiprocessors: self.multiprocessors,
             stage_budget_bytes: self.stage_budget_bytes,
+            activation_rows_per_fold: self.activation_rows_per_fold,
         }
     }
 
@@ -523,6 +544,13 @@ impl Executes {
                 _ => None,
             },
             stage_budget_bytes: match (self.stage_budget_bytes, other.stage_budget_bytes) {
+                (Some(left), Some(right)) => Some(if left < right { left } else { right }),
+                _ => None,
+            },
+            activation_rows_per_fold: match (
+                self.activation_rows_per_fold,
+                other.activation_rows_per_fold,
+            ) {
                 (Some(left), Some(right)) => Some(if left < right { left } else { right }),
                 _ => None,
             },
@@ -622,8 +650,12 @@ mod tests {
             .with_stage_budget_bytes(Some(4096));
         let narrow = Executes::BASE
             .with_wave_width(Some(32))
-            .with_stage_budget_bytes(Some(2048));
+            .with_stage_budget_bytes(Some(2048))
+            .with_activation_rows_per_fold(Some(4));
+        let wide = wide.with_activation_rows_per_fold(Some(8));
         let both = wide.intersect(narrow);
+        assert_eq!(Executes::CPU.activation_rows_per_fold, None);
+        assert_eq!(both.activation_rows_per_fold, Some(4));
         assert_eq!(Executes::CPU.wave_width, None);
         assert_eq!(Executes::CPU.multiprocessors, None);
         assert_eq!(Executes::CPU.stage_budget_bytes, None);

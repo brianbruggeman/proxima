@@ -678,6 +678,7 @@ fn key_source_dispatch(
     knobs: &EmitKnobs,
 ) -> (String, String, (Vec<Binding>, GridSpec)) {
     let policy = NumericPolicy::default();
+    let bound = &lowered(bound, policy);
     let key = kernel_cache_key_with_knobs(bound, policy, knobs).expect("cache key builds");
     let source = emit_with_knobs(bound, policy, knobs)
         .expect("kernel emits")
@@ -9429,8 +9430,12 @@ fn the_merge_splice_has_no_scalar_gid_to_widen_in_a_tile_form_kernel() {
 }
 
 #[test]
-fn packed_row_activation_cap_is_the_smallest_power_of_two_holding_the_tokens_up_to_the_group() {
-    let group = crate::sized::PACKED_ROW_ACTIVATION_GROUP;
+fn lowered_activation_rows_are_the_smallest_power_of_two_holding_the_tokens_up_to_the_group() {
+    let group = u64::from(
+        executes()
+            .activation_rows_per_fold
+            .expect("metal facts state the activation rows per fold"),
+    );
     let cases: [(u64, u64); 9] = [
         (0, 1),
         (1, 1),
@@ -9445,7 +9450,10 @@ fn packed_row_activation_cap_is_the_smallest_power_of_two_holding_the_tokens_up_
 
     for (token_total, expected_cap) in cases {
         assert_eq!(
-            packed_row_activation_cap(token_total),
+            u64::from(crate::lowering::activation_rows_for(
+                token_total,
+                group as u32
+            )),
             expected_cap.min(group),
             "token_total {token_total} must fold {expected_cap} rows per streamed weight row \
              (bounded by the group {group})"

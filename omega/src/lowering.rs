@@ -13,6 +13,8 @@ use proxima_tensor::{
     StepArg, gathered_operand_count, granted_limits, is_int8_run_layout,
 };
 
+pub(crate) mod token_split;
+
 /// What buffer index `n` in `Kernel::bindings` is for, in dispatch order:
 /// index `0..operands.len()` are inputs, then one `Indices` buffer per
 /// gathered operand (in operand order), then the output, then the uniforms
@@ -182,7 +184,45 @@ pub fn lower(ops: &mut [BoundOp], policy: NumericPolicy, executes: &Executes) {
         op.staged_matvec_rows = staged.map(|(rows, _, _)| rows);
         op.staged_matvec_in_group_memory = staged.is_some_and(|(_, in_group, _)| in_group);
         op.staged_matvec_per_gather_slot = staged.is_some_and(|(_, _, per_slot)| per_slot);
+        op.activation_rows_per_fold = executes
+            .activation_rows_per_fold
+            .and_then(|limit| packed_row_activation_rows(op, limit));
     }
+}
+
+/// Activation rows one fold of a packed-row matvec reads against a streamed weight row: the
+/// smallest power of two that holds `token_total`, capped at the device's `limit`. A fixed cap
+/// makes a 2-row verify forward compute and load the full group's 8 rows, six of them clamped
+/// duplicates -- the E2B checkpoint width 2 measured 97.8 ms/step at cap 8 against 61.5 at cap 2.
+pub(crate) fn activation_rows_for(token_total: u64, limit: u32) -> u32 {
+    let rows = token_total.max(1).next_power_of_two().min(u64::from(limit));
+    u32::try_from(rows).unwrap_or(limit)
+}
+
+/// The rows per fold for every two-operand `Reduce` with exactly one packed operand. A backend's
+/// own admission (codec table, block multiples, knobs) narrows which of these ops it serves with a
+/// row-blocked kernel; the value is written for all of them so no backend re-derives it.
+fn packed_row_activation_rows(op: &BoundOp, limit: u32) -> Option<u32> {
+    let BoundOpKind::Reduce {
+        keep: Keep::Reduce,
+        output_axes,
+        out_layout,
+        ..
+    } = &op.kind
+    else {
+        return None;
+    };
+    let formats: Vec<Option<Codec>> = op.operand_formats().collect();
+    let packed: Vec<usize> = formats
+        .iter()
+        .enumerate()
+        .filter_map(|(slot, format)| format.map(|_| slot))
+        .collect();
+    let ([weight], 2) = (packed.as_slice(), formats.len()) else {
+        return None;
+    };
+    let tokens = token_split::packed_row_token_total(op, output_axes, out_layout, *weight);
+    Some(activation_rows_for(tokens, limit))
 }
 
 /// Warps in one group of the staged matvec; the group's rows are this many times the rows per warp.

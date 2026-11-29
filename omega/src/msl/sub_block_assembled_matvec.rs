@@ -555,7 +555,7 @@ fn render(
 /// every token then folds its own run of activations against them in the order the single-row body
 /// folds, so a token's result is its single-row result bit for bit.
 ///
-/// `token_cap` is `packed_row_activation_cap(..)`, the group the dispatch grid and the kernel
+/// `token_cap` is `BoundOp::activation_rows_per_fold`, the group the dispatch grid and the kernel
 /// identity also read. Only layouts with one signed scale byte per sub-block (`Q6_K`) are covered.
 ///
 /// # Errors

@@ -216,8 +216,8 @@ pub(crate) struct MetalOnlyExtras {
     /// `_lr{bytes}` suffix beside `_ks`.
     pub packed_row_lane_run: Option<u8>,
     /// activation rows one simdgroup folds against a streamed weight row,
-    /// `Some(cap)` only when [`crate::msl::packed_row_activation_cap`] chose
-    /// fewer than `PACKED_ROW_ACTIVATION_GROUP` for this op's concrete token
+    /// `Some(cap)` only when `lower` recorded fewer activation rows per fold
+    /// than the device's `activation_rows_per_fold` for this op's concrete token
     /// extent -- the cap is baked into `sumf[cap][rows]`, the unrolled
     /// accumulator init and the dispatch grid, so two ops that differ only in
     /// token extent class must not share a pipeline. Full-group ops fold no

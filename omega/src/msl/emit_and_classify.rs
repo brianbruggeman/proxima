@@ -5,6 +5,9 @@ use proxima_numeric::{LevelFormat, RowBlockShape, row_block_shape};
 
 use super::layout_render::hardware_type;
 use super::*;
+use crate::lowering::token_split::{
+    axes_fold_contiguously, routed_axes_leave_one_token_row, split_token_feature_axes,
+};
 
 /// The tile layout a dense MMA stages its operands in when the config does not name one: bfloat16
 /// tiles exactly when a bfloat16 operand is present AND either every operand is bfloat16 (nothing is
@@ -1985,8 +1988,9 @@ pub(super) fn metal_specialization(
         packed_row_activation_cap: packed_row_block(resolved, &quantized, knobs).and_then(
             |block| {
                 let token_total = packed_row_block_token_total(&block, &resolved.extents);
-                let cap = packed_row_activation_cap(token_total);
-                (token_total > 1 && cap != crate::sized::PACKED_ROW_ACTIVATION_GROUP).then_some(cap)
+                let rows = resolved.activation_rows_per_fold?;
+                (token_total > 1 && Some(rows) != executes().activation_rows_per_fold)
+                    .then_some(u64::from(rows))
             },
         ),
         packed_row_level_stage_words: packed_row_level_stage_words(resolved, &quantized, knobs),
@@ -2209,6 +2213,7 @@ pub(crate) fn kernel_cache_key_with_knobs(
     numeric_policy: NumericPolicy,
     knobs: &EmitKnobs,
 ) -> Result<String, EmitError> {
+    let resolved = &lowered(resolved, numeric_policy);
     let quantized = resolved.operand_formats().collect::<Vec<_>>();
     let grid = grid_spec(resolved, &quantized, numeric_policy, false, knobs)?;
     kernel_cache_key_for_grid(resolved, numeric_policy, knobs, &grid)
@@ -3030,54 +3035,6 @@ pub(crate) struct PackedRowBlock {
     pub(crate) feature_axes: Vec<u16>,
 }
 
-/// The token/feature ownership split `push_packed_row_blocked_body` needs to
-/// decide whether more than one activation row can be folded per streamed
-/// weight row: every output axis partitions into a token group (nonzero
-/// stride on `other`, zero on `weight`) and a feature group (the reverse),
-/// each nesting contiguously in every layout that reads it. `None` when any
-/// of those conditions fails -- the caller then treats every output axis as
-/// a feature axis (`token_axes` empty), which is exactly today's row-blocked
-/// behaviour for an op this split does not apply to.
-pub(super) fn split_token_feature_axes(
-    output_axes: &[u16],
-    weight_layout: &Layout,
-    other_layout: &Layout,
-    out_layout: &Layout,
-    extents: &[u64],
-) -> Option<(Vec<u16>, Vec<u16>)> {
-    let mut token_axes: Vec<u16> = Vec::new();
-    let mut feature_axes: Vec<u16> = Vec::new();
-    for &axis in output_axes {
-        match (
-            weight_layout.stride(axis) == 0,
-            other_layout.stride(axis) == 0,
-        ) {
-            (true, false) => token_axes.push(axis),
-            (false, true) => feature_axes.push(axis),
-            _ => return None,
-        }
-    }
-    if feature_axes.is_empty() {
-        return None;
-    }
-    let reassembled: Vec<u16> = token_axes
-        .iter()
-        .chain(feature_axes.iter())
-        .copied()
-        .collect();
-    if reassembled != output_axes {
-        return None;
-    }
-    let groups_contiguous = axes_fold_contiguously(&token_axes, extents, other_layout)
-        && axes_fold_contiguously(&feature_axes, extents, weight_layout)
-        && axes_fold_contiguously(&token_axes, extents, out_layout)
-        && axes_fold_contiguously(&feature_axes, extents, out_layout);
-    if !groups_contiguous {
-        return None;
-    }
-    Some((token_axes, feature_axes))
-}
-
 /// Product of `block.token_axes`' extents -- `1` when empty (no distinct
 /// token axis, or the split did not apply), matching an ordinary product
 /// over zero terms. [`push_packed_row_blocked_body`]'s own branch on
@@ -3163,29 +3120,6 @@ pub enum PackedRowBlockRejection {
     /// row-blocked kernel, the codec's `tiled_decode` block for the tiled
     /// and expert-grouped GEMM.
     ExtentNotBlockMultiple { extent: u64 },
-}
-
-/// Whether `dims` (given OUTERMOST-first, i.e. `dims.last()` is the
-/// fastest/innermost axis — the same convention [`reduction_dims`]'s own
-/// callers already use) is one contiguous nested block in `layout`: each
-/// outer axis's stride equals the extent of every axis nested inside it
-/// times that inner axis's own stride. A single dim (or empty) trivially
-/// passes (`windows(2)` yields nothing to check).
-///
-/// The one identity two independent folds both lean on: `classify_packed_row_block`'s
-/// reduce-dim fold (below) and [`classify_tiled_gemm`]'s token/feature-axis-group
-/// fold both need "a single flat index times the innermost axis's stride
-/// addresses the same memory a full per-axis decomposition would" to be
-/// true, and it is true exactly when this check passes — never a special
-/// case for how many dims fold, or for reduce vs. output axes.
-pub(super) fn axes_fold_contiguously(dims: &[u16], extents: &[u64], layout: &Layout) -> bool {
-    dims.windows(2).all(|window| {
-        let [outer, inner] = window else {
-            return false;
-        };
-        let inner_extent = extents[*inner as usize] as i64;
-        layout.stride(*outer) == inner_extent * layout.stride(*inner)
-    })
 }
 
 /// The one decision [`packed_row_block`] and [`diagnose_packed_row_block`]
@@ -3501,62 +3435,6 @@ pub(super) fn classify_packed_row_block_with(
         token_axes,
         feature_axes,
     })
-}
-
-/// A stacked down projection reads its own activation row per selected expert,
-/// so the selected axis looks like a token axis (the activation varies along it)
-/// even though the route index varies along it too: each (sequence, selected)
-/// pair is one matvec against one expert, not a row group sharing a weight row.
-/// When removing the axes the route index varies along leaves a single token
-/// row (a decode step or a speculative verify), the op is that many single-row
-/// matvecs and takes the single-row body exactly as a shared-activation gate or
-/// up does. Rows that fill the expert-grouped tiles keep the split as
-/// classified, because the tiled path reads its own classification and a
-/// packed-row identity here would replace it.
-fn routed_axes_leave_one_token_row(
-    resolved: &BoundOp,
-    weight: usize,
-    token_axes: Vec<u16>,
-    feature_axes: Vec<u16>,
-    output_axes: &[u16],
-) -> (Vec<u16>, Vec<u16>) {
-    let token_total = |axes: &[u16]| -> u64 {
-        axes.iter()
-            .map(|&axis| resolved.extents[axis as usize])
-            .product()
-    };
-    let weight_layout = &resolved.operands()[weight].1;
-    let routed_rows: Vec<u16> = output_axes
-        .iter()
-        .copied()
-        .filter(|&axis| weight_layout.stride(axis) == 0)
-        .collect();
-    if gather_count(resolved) == 0
-        || token_total(&token_axes) <= 1
-        || !below_tiled_minimum(token_total(&routed_rows))
-    {
-        return (token_axes, feature_axes);
-    }
-    let unrouted: Vec<u16> = token_axes
-        .iter()
-        .copied()
-        .filter(|&axis| expert_route_stride(resolved, weight, axis) == 0)
-        .collect();
-    if token_total(&unrouted) == 1 {
-        (Vec::new(), output_axes.to_vec())
-    } else {
-        (token_axes, feature_axes)
-    }
-}
-
-#[cfg(feature = "metal-tiled-gemm")]
-fn below_tiled_minimum(token_rows: u64) -> bool {
-    token_rows < crate::sized::TILED_GEMM_MIN_TOKENS
-}
-
-#[cfg(not(feature = "metal-tiled-gemm"))]
-fn below_tiled_minimum(_token_rows: u64) -> bool {
-    false
 }
 
 pub(crate) fn packed_row_block(
@@ -3982,16 +3860,6 @@ fn classify_expert_gather(
         route_flat: true,
         compacted: false,
     }))
-}
-
-/// The route index stride of output axis `axis` for the gathered weight
-/// operand `weight`: nonzero when the expert a token names changes along that
-/// axis. Zero for an operand with no gather.
-fn expert_route_stride(resolved: &BoundOp, weight: usize, axis: u16) -> i64 {
-    resolved.operands()[weight]
-        .2
-        .as_ref()
-        .map_or(0, |lookup| lookup.index_layout.stride(axis))
 }
 
 /// The grouped kernel decomposes a flat token into one coordinate per token axis,
@@ -4780,23 +4648,17 @@ pub(super) fn tiled_gemm_threadgroups(
     }
 }
 
-/// Activation rows one simdgroup folds per streamed weight row for an op with
-/// `token_total` activation rows: the smallest power of two that holds them,
-/// capped at `crate::sized::PACKED_ROW_ACTIVATION_GROUP`. A fixed cap makes a
-/// 2-row verify forward compute and load the full group's 8 rows, six of them
-/// clamped duplicates -- the E2B checkpoint width 2 measured 97.8 ms/step at cap 8
-/// against 61.5 at cap 2. The multi-row body, the dispatch grid and the
-/// kernel identity all read this one function so they cannot disagree.
-pub(crate) fn packed_row_activation_cap(token_total: u64) -> u64 {
-    token_total
-        .max(1)
-        .next_power_of_two()
-        .min(crate::sized::PACKED_ROW_ACTIVATION_GROUP)
+/// Activation rows one simdgroup folds per streamed weight row, as `lower` recorded them in
+/// [`BoundOp::activation_rows_per_fold`]. The multi-row body, the dispatch grid and the kernel
+/// identity all read this one value so they cannot disagree. `1` for an op `lower` left
+/// unrecorded: one activation row per fold is always a legal schedule.
+pub(crate) fn recorded_activation_rows(resolved: &BoundOp) -> u64 {
+    u64::from(resolved.activation_rows_per_fold.unwrap_or(1))
 }
 
 /// Single source of truth for the row-blocked packed path's base simdgroup
 /// count (one per [`codec_rows_per_simdgroup`] feature rows, tiled
-/// again by `ceil(token_total / packed_row_activation_cap(token_total))`
+/// again by `ceil(token_total / recorded_activation_rows(resolved))`
 /// once more than one activation row folds per streamed weight row) and its
 /// derived split-K factor -- both [`grid_threads`] and
 /// [`tiled_gemm_threadgroup_width`] need the SAME pair, and
@@ -4824,7 +4686,7 @@ pub(super) fn packed_row_dispatch(
     } else {
         1
     };
-    let token_groups = token_total.div_ceil(packed_row_activation_cap(token_total));
+    let token_groups = token_total.div_ceil(recorded_activation_rows(resolved));
     (base * token_groups, split)
 }
 

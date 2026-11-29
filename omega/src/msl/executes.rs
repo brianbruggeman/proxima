@@ -42,7 +42,10 @@ pub fn executes() -> Executes {
         .with_wave_width(u32::try_from(crate::sized::SIMD_WIDTH).ok())
         .with_stage_budget_bytes(Some(
             crate::sized::PACKED_ROW_LEVEL_STAGE_BUDGET_BYTES as u64,
-        ));
+        ))
+        .with_activation_rows_per_fold(
+            u32::try_from(crate::sized::PACKED_ROW_ACTIVATION_GROUP).ok(),
+        );
     let granted = if cfg!(feature = "metal-moe-mul-mat-id") {
         granted.with(Form::RoundBatchedReduce)
     } else {
@@ -68,6 +71,10 @@ mod tests {
 
         assert_eq!(granted.wave_width, Some(crate::sized::SIMD_WIDTH as u32));
         assert_eq!(granted.multiprocessors, None);
+        assert_eq!(
+            granted.activation_rows_per_fold,
+            Some(crate::sized::PACKED_ROW_ACTIVATION_GROUP as u32)
+        );
         assert_eq!(
             granted.stage_budget_bytes,
             Some(crate::sized::PACKED_ROW_LEVEL_STAGE_BUDGET_BYTES as u64)
