@@ -225,15 +225,15 @@ struct Run {
 }
 
 fn run(case: &Case, slab: &Slab) -> Run {
-    run_with(case, slab, &activation(slab.reduction, case.per_selected_activation))
+    run_with(case, slab, &activation(slab.reduction, case.per_selected_activation), NumericPolicy::default())
 }
 
-fn run_with(case: &Case, slab: &Slab, activation: &[f32]) -> Run {
+fn run_with(case: &Case, slab: &Slab, activation: &[f32], policy: NumericPolicy) -> Run {
     let (program, output) = program(slab.reduction, case.per_selected_activation);
     let route = route();
     let blocks = [QuantizedBlock::Packed { codec: case.codec, bytes: &slab.bytes }, QuantizedBlock::Float32(&route), QuantizedBlock::Float32(activation)];
     let outputs = [output];
-    let plan = omega::plan(&program, &[], &blocks, &outputs, NumericPolicy::default()).expect("metal plans the expert product");
+    let plan = omega::plan(&program, &[], &blocks, &outputs, policy).expect("metal plans the expert product");
     let kernel_keys = plan.kernel_keys().expect("the plan exposes its kernel keys");
     let evaluated = omega::execute_plan(&plan, &blocks).expect("metal runs the expert product");
     Run { output: evaluated.root().to_vec(), kernel_keys }
@@ -246,7 +246,7 @@ fn cooperative(case: &Case, slab: &Slab) -> Run {
 fn cooperative_with(case: &Case, slab: &Slab, activation: &[f32]) -> Run {
     temp_env::with_vars(
         [("PROXIMA_TILED_GEMM_DISABLE", Some(case.disable_token)), ("PROXIMA_PACKED_ROW_DISABLE", Some(case.disable_token))],
-        || run_with(case, slab, activation),
+        || run_with(case, slab, activation, NumericPolicy::default()),
     )
 }
 
@@ -420,20 +420,23 @@ fn half_range_activation(slab: &Slab) -> Vec<f32> {
         .collect()
 }
 
-/// llama b12110 stages the activation tile as `half` with a direct cast (`mul_mm.metal:716,729`), so
-/// a value past 65504 becomes infinity there and in the default grouped kernel. The oracle is the
-/// cooperative kernel fed the activation rounded to the default `activation_tile` format through
-/// `proxima_numeric`; the two must overflow the same elements and agree elsewhere.
+/// llama b12110 casts activations to the narrow tile (`mul_mm.metal:716,729`).
+/// Explicitly permitting and selecting that layout must reproduce the cooperative
+/// kernel on the same rounded activations, including its overflow positions.
 #[test]
-fn iq4_xs_down_projection_activation_past_the_half_range_goes_infinite_like_llama_and_matches_the_cooperative_kernel_on_half_activations() {
+fn explicitly_rounded_expert_activations_match_the_cooperative_kernel_on_rounded_inputs() {
     if std::env::var_os("PROXNUM77_CAPTURE_DIR").is_some() {
         return;
     }
     let case = &CASES[2];
     let slab = read_slab(case);
     let activation = half_range_activation(&slab);
-    let staged = rounded_through(&activation, GroupedGemmFormats::default().activation_tile);
-    let tiled_run = temp_env::with_vars([("PROXIMA_TILED_GEMM_DISABLE", None::<&str>), ("PROXIMA_TILED_GEMM_STAGING", None)], || run_with(case, &slab, &activation));
+    let narrow = GroupedGemmFormats::default().weight_tile;
+    let staged = rounded_through(&activation, narrow);
+    let tiled_run = temp_env::with_vars(
+        [("PROXIMA_TILED_GEMM_DISABLE", None), ("PROXIMA_TILED_GEMM_STAGING", Some(narrow.name().expect("named tile format")))],
+        || run_with(case, &slab, &activation, NumericPolicy::default().with_input_rounding(true)),
+    );
     let cooperative_run = cooperative_with(case, &slab, &staged);
     assert!(grouped_tiled_kernel_ran(&tiled_run.kernel_keys), "the tiled kernel must run: {:?}", tiled_run.kernel_keys);
     let want: Vec<f32> = bits(&cooperative_run.output).iter().map(|word| f32::from_bits(*word)).collect();
@@ -445,18 +448,19 @@ fn iq4_xs_down_projection_activation_past_the_half_range_goes_infinite_like_llam
     assert!(worst <= HALF_RELATIVE_TOLERANCE, "tiled drifted from the half-staged cooperative kernel by {worst:e} of a row's norm");
 }
 
-/// With `PROXIMA_TILED_GEMM_STAGING=float32` the grouped kernel stages the activation in `float`
-/// as it did before matching llama, so the old guarantee holds: finite output past 65504, equal
-/// to the cooperative kernel on the unrounded activation.
+/// Normal serving preserves finite activations outside the narrow tile's range.
 #[test]
-fn iq4_xs_down_projection_activation_past_the_half_range_stays_finite_with_f32_staging_and_matches_the_cooperative_kernel() {
+fn default_expert_activation_staging_matches_the_cooperative_kernel_on_unrounded_inputs() {
     if std::env::var_os("PROXNUM77_CAPTURE_DIR").is_some() {
         return;
     }
     let case = &CASES[2];
     let slab = read_slab(case);
     let activation = half_range_activation(&slab);
-    let tiled_run = temp_env::with_vars([("PROXIMA_TILED_GEMM_DISABLE", None::<&str>), ("PROXIMA_TILED_GEMM_STAGING", Some("float32"))], || run_with(case, &slab, &activation));
+    let tiled_run = temp_env::with_vars(
+        [("PROXIMA_TILED_GEMM_DISABLE", None::<&str>), ("PROXIMA_TILED_GEMM_STAGING", None)],
+        || run_with(case, &slab, &activation, NumericPolicy::default()),
+    );
     let cooperative_run = cooperative_with(case, &slab, &activation);
     assert!(grouped_tiled_kernel_ran(&tiled_run.kernel_keys), "the tiled kernel must run: {:?}", tiled_run.kernel_keys);
     let non_finite = tiled_run.output.iter().filter(|value| !value.is_finite()).count();
