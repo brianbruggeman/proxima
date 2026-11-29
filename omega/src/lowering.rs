@@ -4,8 +4,12 @@ use alloc::vec::Vec;
 use proxima_numeric::DType;
 use proxima_numeric::block_layout::BlockLayout;
 pub use proxima_numeric::codec::Codec;
+use proxima_numeric::float_layout::FloatLayout;
 use proxima_numeric::int8_dot::{Int8DotShape, int8_dot_shape};
-use proxima_numeric::row_block::row_block_shape;
+use proxima_numeric::lane_run::LaneRun;
+use proxima_numeric::row_block::{
+    RowBlockShape, native_field_admitted, one_byte_codes, row_block_shape,
+};
 use proxima_numeric::run_plan::run_admits;
 use proxima_numeric::{NumericPolicy, NumericRewrite, admit};
 use proxima_tensor::Op;
@@ -17,7 +21,7 @@ use proxima_tensor::{
 };
 
 use crate::msl::Q4K_BLOCK_ELEMENTS;
-use crate::msl::layout_render::one_element_float_layout;
+use crate::msl::layout_render::{hardware_stage_type, hardware_type, one_element_float_layout};
 
 pub(crate) mod token_split;
 
@@ -197,7 +201,126 @@ pub fn lower(ops: &mut [BoundOp], policy: NumericPolicy, executes: &Executes) {
             .and_then(|slot| unit_batched_product_contraction(op, slot))
             .map(|facts| contraction_form(&facts, executes));
         op.batched_contraction_form = dense_batched_form(op, executes);
+        let (k_split, k_split_rows, lane_run_bytes) = packed_row_schedule(op, policy, executes);
+        op.packed_row_k_split = k_split;
+        op.packed_row_k_split_rows = k_split_rows;
+        op.packed_row_lane_run_bytes = lane_run_bytes;
     }
+}
+
+/// The weight slot and format of a two-operand `Reduce` with exactly one packed operand.
+fn lone_packed_weight(op: &BoundOp) -> Option<(usize, Codec)> {
+    let formats: Vec<Option<Codec>> = op.operand_formats().collect();
+    match formats[..] {
+        [Some(codec), None] => Some((0, codec)),
+        [None, Some(codec)] => Some((1, codec)),
+        _ => None,
+    }
+}
+
+/// The float layout a lane reads a short scalar run of: a flat scalar format whose layout has a
+/// 16-bit hardware type, the shared predicate of Metal's `scalar_run_read`.
+fn scalar_run_layout(format: &Codec) -> Option<FloatLayout> {
+    let (Some(RowBlockShape::Scalar), Codec::Scalar(layout)) = (row_block_shape(format), *format)
+    else {
+        return None;
+    };
+    hardware_stage_type(&layout)
+        .is_some_and(|row| row.bytes == 2)
+        .then_some(layout)
+}
+
+/// Whether `dtype` is a hardware float wider than the 16-bit scalar-run layouts: the real-float
+/// activations the flat bodies render.
+fn is_full_width_float(dtype: DType) -> bool {
+    let DType::Layout(layout) = dtype else {
+        return false;
+    };
+    hardware_stage_type(&layout).is_some_and(|row| row.bytes > 2)
+}
+
+/// Whether the layout is a whole-byte-code block read one block per lane: the pure checks of the
+/// flat-block form's admission (`one_byte_codes`, and a scale that loads as one native value).
+fn flat_byte_run_admitted(layout: &BlockLayout) -> bool {
+    one_byte_codes(layout).is_ok()
+        && native_field_admitted(&layout.scale).is_ok()
+        && hardware_type(&layout.scale.layout).is_some()
+}
+
+/// The K split and its rows per simdgroup for a packed-row matvec whose lane owns a scalar run:
+/// `k_split_for(K / run, wave width, ceiling)`, `Some` only above 1.
+fn packed_row_k_split(
+    op: &BoundOp,
+    output_axes: &[u16],
+    codec: &Codec,
+    executes: &Executes,
+) -> Option<(u32, u32)> {
+    let layout = scalar_run_layout(codec)?;
+    let run = u64::from(executes.packed_scalar_run?);
+    let whole_bytes = run > 0 && (run * u64::from(layout.width())).is_multiple_of(8);
+    let reduce_dim = *reduction_dims(op, output_axes).last()?;
+    let units = op.extents[usize::from(reduce_dim)].checked_div(run)?;
+    let split = k_split_for(
+        units,
+        u64::from(executes.wave_width?),
+        executes.packed_k_split_max?,
+    );
+    let split = u32::try_from(split).ok().filter(|&split| split > 1)?;
+    whole_bytes.then_some((split, executes.packed_rows_ksplit?))
+}
+
+/// The K split, its rows per simdgroup and the lane-run bytes of a two-operand `Reduce` with one
+/// packed operand, from the weight's own layout, the policy and the device's packed-row knobs.
+/// The body must render a plain float product at one activation row; a lane run additionally
+/// needs both numeric grants, no K split, and a layout `LaneRun::derive` accepts.
+fn packed_row_schedule(
+    op: &BoundOp,
+    policy: NumericPolicy,
+    executes: &Executes,
+) -> (Option<u32>, Option<u32>, Option<u32>) {
+    let BoundOpKind::Reduce {
+        keep: Keep::Reduce,
+        reduce_op,
+        output_axes,
+        out_layout,
+        ..
+    } = &op.kind
+    else {
+        return (None, None, None);
+    };
+    let Some((weight, codec)) = lone_packed_weight(op) else {
+        return (None, None, None);
+    };
+    let tokens = token_split::packed_row_token_total(
+        op,
+        output_axes,
+        out_layout,
+        weight,
+        executes.contraction,
+    );
+    let plain = is_full_width_float(op.dtype)
+        && is_plain_product_reduce(op, *reduce_op, weight, 1 - weight);
+    if tokens > 1 || !plain {
+        return (None, None, None);
+    }
+    if let Some((split, rows)) = packed_row_k_split(op, output_axes, &codec, executes) {
+        return (Some(split), Some(rows), None);
+    }
+    (None, None, packed_row_lane_run(&codec, policy, executes))
+}
+
+/// The lane-run bytes the flat byte-run body renders under: the knob, when both numeric rewrites
+/// it rests on are granted and the layout tiles into whole lane runs.
+fn packed_row_lane_run(codec: &Codec, policy: NumericPolicy, executes: &Executes) -> Option<u32> {
+    let run_bytes = executes.packed_lane_run_bytes.filter(|&bytes| bytes > 0)?;
+    let granted = admit(policy, NumericRewrite::DequantScaleFactoring).is_ok()
+        && admit(policy, NumericRewrite::TreeReduce).is_ok();
+    let layout = codec.block_layout()?;
+    let selectable = granted && flat_byte_run_admitted(&layout);
+    selectable
+        .then(|| LaneRun::derive(&layout, usize::try_from(run_bytes).ok()?))
+        .flatten()
+        .map(|_| run_bytes)
 }
 
 /// The form of the per-matrix contraction of two unpacked operands: the dense-batched reading,

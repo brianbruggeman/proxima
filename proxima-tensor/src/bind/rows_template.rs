@@ -136,6 +136,9 @@ fn skeleton(bound: &BoundOp) -> Option<BoundOp> {
     let mut copy = bound.clone();
     // `lower` rewrites this form from the moved extents after every refit, so it may differ across binds
     copy.batched_contraction_form = None;
+    copy.packed_row_k_split = None;
+    copy.packed_row_k_split_rows = None;
+    copy.packed_row_lane_run_bytes = None;
     visit_integers(&mut copy, true, &mut |value| *value = 0, &mut |value| {
         *value = 0
     })

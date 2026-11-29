@@ -256,6 +256,18 @@ pub struct BoundOp {
     /// `None` when the op is not such a product (or `lower` has not run). Written by `lower`;
     /// stale if `extents` change after `lower` ran.
     pub batched_contraction_form: Option<ContractionForm>,
+    /// Simdgroups that split the reduction of a packed-row matvec whose lanes own scalar runs,
+    /// e.g. `Some(4)`; `Some` only when above 1. `None` when the op is not a two-operand reduce
+    /// with one packed operand, takes no split, or the device states no packed-row knobs (or
+    /// `lower` has not run). Written by `lower`; stale if `extents` change after `lower` ran.
+    pub packed_row_k_split: Option<u32>,
+    /// Rows one simdgroup folds when the reduction is split, e.g. `Some(2)`; `Some` only with a
+    /// `packed_row_k_split`. Written by `lower`; stale if `extents` change after `lower` ran.
+    pub packed_row_k_split_rows: Option<u32>,
+    /// Bytes of a block's low code plane one lane owns in a packed-row matvec, e.g. `Some(8)`;
+    /// `Some` only when a lane run is chosen. `None` when none is, or `lower` has not run.
+    /// Written by `lower`; stale if `extents` change after `lower` ran.
+    pub packed_row_lane_run_bytes: Option<u32>,
 }
 
 /// The resolved counterpart of [`Op`]'s `Elementwise`/`Reduce` variants —
@@ -833,6 +845,9 @@ impl BoundOp {
             activation_rows_per_fold: None,
             contraction_form: None,
             batched_contraction_form: None,
+            packed_row_k_split: None,
+            packed_row_k_split_rows: None,
+            packed_row_lane_run_bytes: None,
         }
     }
 
@@ -1303,6 +1318,9 @@ impl BoundOp {
             activation_rows_per_fold: self.activation_rows_per_fold,
             contraction_form: self.contraction_form,
             batched_contraction_form: self.batched_contraction_form,
+            packed_row_k_split: self.packed_row_k_split,
+            packed_row_k_split_rows: self.packed_row_k_split_rows,
+            packed_row_lane_run_bytes: self.packed_row_lane_run_bytes,
             ..BoundOp::new(self.node, self.dtype, extents, kind)
         }
     }

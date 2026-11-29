@@ -13486,3 +13486,59 @@ mod tiled_gemm_kernel_text_pin {
         assert!(pinned > 0, "no decode class was pinned");
     }
 }
+
+#[cfg(feature = "metal")]
+#[test]
+fn lowered_packed_row_split_and_lane_run_equal_metals_geometry_over_every_packed_format() {
+    let policies = [NumericPolicy::default(), NumericPolicy::llama_relaxed()];
+    let (mut compared, mut split_cases, mut lane_run_cases, mut neither_cases) = (0, 0, 0, 0);
+    for format in Codec::every() {
+        for (tokens, reduction) in [(1, 256), (1, 2048), (8, 2048)] {
+            for (policy, k_split, lane_run) in policies.iter().flat_map(|&policy| {
+                [1u64, 2, 4]
+                    .into_iter()
+                    .flat_map(move |split| [0usize, 8].map(move |run| (policy, split, run)))
+            }) {
+                let knobs = EmitKnobs::default()
+                    .with_packed_k_split(k_split)
+                    .with_packed_rows_ksplit(2)
+                    .with_packed_lane_run_bytes(lane_run);
+                let fixture = packed_row_multi_token_op(tokens, reduction, 64);
+                let weight_node = fixture.operands()[0].0;
+                let mut bound = reading_packed(fixture, weight_node, format);
+                lower(
+                    core::slice::from_mut(&mut bound),
+                    policy,
+                    &executes_for(&knobs),
+                );
+                let quantized = bound.operand_formats().collect::<Vec<_>>();
+                let Some(block) = packed_row_block(&bound, &quantized, &knobs) else {
+                    continue;
+                };
+                let geometry = packed_row_geometry(&bound, &quantized, &block, &knobs);
+                let run = packed_row_lane_run(&bound, &block, policy, &knobs, geometry.k_split);
+                let split = (geometry.k_split > 1).then_some(geometry.k_split as u32);
+                let split_rows = split.map(|_| geometry.rows_per_simdgroup as u32);
+                let run_bytes = run.map(|run| run.run_bytes as u32);
+                let case = format!(
+                    "{format:?} tokens {tokens} k {reduction} split {k_split} run {lane_run} {policy:?}"
+                );
+                assert_eq!(bound.packed_row_k_split, split, "{case}");
+                assert_eq!(bound.packed_row_k_split_rows, split_rows, "{case}");
+                assert_eq!(bound.packed_row_lane_run_bytes, run_bytes, "{case}");
+                compared += 1;
+                match (split, run_bytes) {
+                    (Some(_), _) => split_cases += 1,
+                    (None, Some(_)) => lane_run_cases += 1,
+                    (None, None) => neither_cases += 1,
+                }
+            }
+        }
+    }
+    assert!(split_cases > 0, "no case split K");
+    assert!(lane_run_cases > 0, "no case chose a lane run");
+    assert!(neither_cases > 0, "no case took neither");
+    println!(
+        "PASS lowered packed row geometry equals Metal's: compared {compared}, split {split_cases}, lane run {lane_run_cases}, neither {neither_cases}"
+    );
+}

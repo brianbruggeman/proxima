@@ -341,6 +341,9 @@ fn without_lowered_reduce_fields(mut ops: Vec<BoundOp>) -> Vec<BoundOp> {
         op.reduce_folds_as_tree = false;
         op.contraction_form = None;
         op.batched_contraction_form = None;
+        op.packed_row_k_split = None;
+        op.packed_row_k_split_rows = None;
+        op.packed_row_lane_run_bytes = None;
     }
     ops
 }
