@@ -20,13 +20,16 @@
 
 #![allow(clippy::expect_used)]
 
+use core::ops::ControlFlow;
 use std::fs::File;
 
 use memmap2::Mmap;
 use proxima_gguf::parse_complete;
+use proxima_numeric::NumericFormat;
 
 use crate::LoadedModel;
 use crate::oracle_fixtures::{captured_greedy_run, first_id_divergence};
+use crate::serving::PromptCacheConfig;
 use crate::serving::ServingConfig;
 
 /// The two knobs these arms set are `gpu_layers` and the KV dtype; everything
@@ -121,6 +124,36 @@ fn flint_greedy_parity_metal_reproduces_llama_cpps_captured_ids() {
     );
 }
 
+// The raw prompt has no trailing newline. The reference is RAGD-94's
+// cpu-ids.out. Its bisect-ids.out records the failing Metal prefix 150143,150143.
+fn assert_bicycle_ids(config: ServingConfig<'_>) {
+    let prompt = "Write about two hundred words on the history of the bicycle.";
+    let expected = [799, 1710];
+    let config = ServingConfig {
+        temperature: 0.0,
+        prompt_cache: PromptCacheConfig::off(),
+        ..config
+    };
+    let (ids, text, _) = load_flint()
+        .generate_streaming(prompt, expected.len(), config, &mut |_| {
+            ControlFlow::Continue(())
+        })
+        .expect("serve the raw Flint bicycle prompt");
+    assert_eq!(ids, expected, "Flint bicycle output: {text:?}");
+    assert_eq!(text, " It must");
+}
+
+#[test]
+fn flint_bicycle_cpu_matches_captured_ids() {
+    assert_bicycle_ids(ServingConfig {
+        kv_cache_key_quant: NumericFormat::Float32,
+        kv_cache_value_quant: NumericFormat::Float32,
+        batch_size: 0,
+        ubatch_size: 0,
+        ..config(0)
+    });
+}
+
 /// Speculation must never change greedy output. Both arms pin a binary16 KV cache
 /// explicitly (flint's default), so the speculative arm's verify steps attend several
 /// query rows against that cache through the row-tiled kernel; `verify_steps > 0` is the
@@ -129,10 +162,6 @@ fn flint_greedy_parity_metal_reproduces_llama_cpps_captured_ids() {
 #[cfg(all(feature = "metal", target_os = "macos"))]
 #[test]
 fn speculative_decoding_with_a_binary16_kv_cache_keeps_flint_greedy_ids() {
-    use core::ops::ControlFlow;
-
-    use proxima_numeric::NumericFormat;
-
     use crate::SpeculativeDecodeStats;
     use crate::serving::{SpeculativeConfig, SpeculativeTypeSet};
 
