@@ -6,16 +6,16 @@
 use alloc::collections::BTreeSet;
 use alloc::vec::Vec;
 
-use proxima_numeric::NumericPolicy;
+use proxima_numeric::{DType, FloatLayout, NumericPolicy, NumericRewrite, admit};
 use proxima_tensor::bind::bind_with_fusion_and_packed_leaves;
 use proxima_tensor::{
-    BoundOp, Executes, Form, NodeId, Op, Shapes, TensorError, bind_unfused,
+    BoundOp, BoundOpKind, Executes, Form, Keep, NodeId, Op, ReduceInit, ScalarOp, Shapes, TensorError, bind_unfused, is_product_of,
     correct_packed_matmul_layouts, derive_activation_quantize, prune_dead,
 };
 
 #[cfg(feature = "std")]
 use crate::config::DenseMmaInputLayout;
-use crate::lowering::{Codec, PackedOperands};
+use crate::lowering::{Codec, OperandDtypes, PackedOperands, bound_operand_dtypes};
 
 #[derive(Debug, Clone, Copy)]
 pub struct BindConfig<'a> {
@@ -32,7 +32,16 @@ pub struct BindConfig<'a> {
 pub struct Bound {
     pub resolved: Vec<BoundOp>,
     pub packed: PackedOperands,
+    pub operand_dtypes: OperandDtypes,
     pub policy: NumericPolicy,
+}
+
+impl Bound {
+    /// The input precision contract for a packed routed contraction in this plan.
+    #[must_use]
+    pub fn routed_input(&self, op: &BoundOp) -> Option<(usize, ContractionInput)> {
+        routed_contraction_input(op, &self.packed, &self.operand_dtypes, self.policy)
+    }
 }
 
 impl<'a> BindConfig<'a> {
@@ -209,11 +218,93 @@ pub fn finish_bound(
             executes,
         );
     }
+    let operand_dtypes = bound_operand_dtypes(program, &resolved, &packed);
     Bound {
         resolved,
         packed,
+        operand_dtypes,
         policy,
     }
+}
+
+/// The plain activation in a packed routed weight-times-activation contraction.
+pub fn routed_product_activation(bound: &BoundOp, packed: impl Fn(usize) -> bool) -> Option<usize> {
+    let (BoundOpKind::Reduce {
+        keep: Keep::Reduce,
+        reduce_op: ScalarOp::Add,
+        init: ReduceInit::Zero,
+        element_body,
+        ..
+    } | BoundOpKind::RoundBatchedReduce {
+        keep: Keep::Reduce,
+        reduce_op: ScalarOp::Add,
+        init: ReduceInit::Zero,
+        element_body,
+        ..
+    }) = &bound.kind else {
+        return None;
+    };
+    if !is_product_of(element_body, 0, 1) {
+        return None;
+    }
+    let [(_, _, first_route), (_, _, second_route)] = bound.operands() else {
+        return None;
+    };
+    match (first_route.is_some(), second_route.is_some(), packed(0), packed(1)) {
+        (true, false, true, false) => Some(1),
+        (false, true, false, true) => Some(0),
+        _ => None,
+    }
+}
+
+/// The source layout and conversion permission of a bound contraction's activation.
+#[derive(Debug, Clone, Copy)]
+pub struct ContractionInput {
+    source: FloatLayout,
+    input_rounding: bool,
+}
+
+impl ContractionInput {
+    /// The layout bound for this activation.
+    #[must_use]
+    pub fn source(self) -> FloatLayout {
+        self.source
+    }
+
+    /// Whether a schedule's input format is admitted by the bound numeric policy.
+    #[must_use]
+    pub fn accepts(self, candidate: FloatLayout) -> bool {
+        self.source.is_identity_of(&candidate) || self.input_rounding
+    }
+
+    /// Use an admitted explicit layout, otherwise preserve the activation.
+    #[must_use]
+    pub fn stage(self, requested: Option<FloatLayout>) -> FloatLayout {
+        requested.filter(|layout| self.accepts(*layout)).unwrap_or(self.source)
+    }
+
+    /// Carry through the same contract when a device stores the logical source widened.
+    #[must_use]
+    pub(crate) fn with_storage_layout(self, source: FloatLayout) -> Self {
+        Self { source, ..self }
+    }
+}
+
+/// Read the same bound input contract from a planner's retained producer table and policy.
+/// Direct emit callers without a program fall back to the output dtype for unspecified leaves.
+#[must_use]
+pub fn routed_contraction_input(
+    op: &BoundOp,
+    packed: &PackedOperands,
+    dtypes: &OperandDtypes,
+    policy: NumericPolicy,
+) -> Option<(usize, ContractionInput)> {
+    let slot = routed_product_activation(op, |slot| packed.contains_key(&op.operands()[slot].0))?;
+    let DType::Layout(source) = crate::lowering::operand_dtype(dtypes, op.operands()[slot].0, op.dtype) else {
+        return None;
+    };
+    let input_rounding = admit(policy, NumericRewrite::InputRounding).is_ok();
+    Some((slot, ContractionInput { source, input_rounding }))
 }
 
 /// Runs `derive_activation_quantize` against the grant and folds the held codecs into `packed`.

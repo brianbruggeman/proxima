@@ -2,7 +2,6 @@ use super::*;
 #[cfg(feature = "metal-output-placement")]
 use proxima_numeric::{FormatCodec, NumericError};
 
-use crate::lowering::operand_dtypes;
 
 /// Resolves a program into a reusable [`Plan`]. `blocks` is read for its
 /// CODECS and shapes only — the data is not captured, so the same plan runs
@@ -89,7 +88,7 @@ pub(super) fn plan_with_placed_inputs(
 pub(super) fn plan_from_prepared(
     program: &[Op],
     symbols: &[u64],
-    prepared: Prepared,
+    mut prepared: Prepared,
     numeric_policy: NumericPolicy,
     emit_knobs: EmitKnobs,
     rebind: RebindContext,
@@ -101,15 +100,8 @@ pub(super) fn plan_from_prepared(
     // `prepared`'s own from being two independent computations that could
     // silently drift apart.
     let packed_operands = prepared.packed_operands.clone();
-    let operand_dtypes = operand_dtypes(&prepared.resolved, &packed_operands, |node| {
-        Some(gpu_dtype(
-            program,
-            &prepared.index_nodes,
-            &prepared.resolved,
-            node,
-        ))
-    });
-    let emit_knobs = emit_knobs.with_operand_dtypes(operand_dtypes);
+    let emit_knobs =
+        emit_knobs.with_operand_dtypes(core::mem::take(&mut prepared.operand_dtypes));
     let block_dtypes: Vec<DType> = prepared
         .block_nodes
         .iter()

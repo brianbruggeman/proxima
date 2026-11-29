@@ -5,15 +5,10 @@ use proxima_numeric::DType;
 #[cfg(feature = "cuda")]
 use proxima_numeric::NumericPolicy;
 pub use proxima_numeric::codec::Codec;
-#[cfg(feature = "cuda")]
 use proxima_tensor::Op;
 #[cfg(feature = "cuda")]
 use proxima_tensor::Executes;
-#[cfg(feature = "cuda")]
-use proxima_tensor::bind::narrow_accumulations;
 
-#[cfg(feature = "cuda")]
-use crate::bind_plan::binding_policy;
 use proxima_tensor::{BoundOp, NodeId, ScalarOp, gathered_operand_count};
 
 /// What buffer index `n` in `Kernel::bindings` is for, in dispatch order:
@@ -200,10 +195,27 @@ pub fn operand_dtype(table: &OperandDtypes, node: NodeId, fallback: DType) -> DT
     table.get(&node).copied().unwrap_or(fallback)
 }
 
-/// [`operand_dtypes`] for a bound `program`: each node's dtype as `narrow_accumulations` left it
-/// under the policy the bind ran with ([`binding_policy`] of `numeric_policy` and the grant
-/// `executes`), so a node the bind narrowed is read in the dtype it was rendered in. A node past
-/// the program (a bind-level duplicate) is absent, so it reads in the op's own dtype.
+/// Read host leaves from the program, but consume the actual dtype of every bound producer.
+pub(crate) fn bound_operand_dtypes(
+    program: &[Op],
+    resolved: &[BoundOp],
+    packed: &PackedOperands,
+) -> OperandDtypes {
+    let mut dtypes = operand_dtypes(resolved, packed, |node| {
+        program.get(node.0 as usize).map(Op::dtype)
+    });
+    for bound in resolved {
+        if let Some(dtype) = dtypes.get_mut(&bound.node) {
+            *dtype = bound.dtype;
+        } else if bound.node.0 as usize >= program.len() && !packed.contains_key(&bound.node) {
+            // A bind rewrite may introduce a producer with no source-program node.
+            dtypes.insert(bound.node, bound.dtype);
+        }
+    }
+    dtypes
+}
+
+/// The producer table on a refreshed CUDA bind, where only a replacement ops slice is held.
 #[cfg(feature = "cuda")]
 pub fn program_operand_dtypes(
     program: &[Op],
@@ -212,10 +224,9 @@ pub fn program_operand_dtypes(
     numeric_policy: NumericPolicy,
     executes: &Executes,
 ) -> OperandDtypes {
-    let program = narrow_accumulations(program, binding_policy(numeric_policy, executes));
-    operand_dtypes(resolved, packed_operands, |node| {
-        program.get(node.0 as usize).map(Op::dtype)
-    })
+    let policy = crate::bind_plan::binding_policy(numeric_policy, executes);
+    let program = proxima_tensor::bind::narrow_accumulations(program, policy);
+    bound_operand_dtypes(&program, resolved, packed_operands)
 }
 
 #[cfg(test)]

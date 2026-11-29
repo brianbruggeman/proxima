@@ -720,7 +720,7 @@ pub(super) fn kernel_signature_with_threadgroup_threads(
     epilogue_operand_count: usize,
     gather_count: usize,
     entry: &str,
-    element_type: &str,
+    types: SignatureTypes,
     threadgroup_threads: bool,
 ) {
     push_signature_operands(
@@ -729,7 +729,7 @@ pub(super) fn kernel_signature_with_threadgroup_threads(
         epilogue_operand_count,
         gather_count,
         entry,
-        SignatureTypes::uniform(element_type),
+        types,
         0,
     );
     push_signature_tail(source, threadgroup_threads);

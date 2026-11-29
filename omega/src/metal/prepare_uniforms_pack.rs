@@ -18,6 +18,7 @@ pub(super) struct Prepared {
     /// function's own doc). [`plan`] reuses this instead of recomputing it
     /// a second time against the same `blocks` argument.
     pub(super) packed_operands: PackedOperands,
+    pub(super) operand_dtypes: crate::lowering::OperandDtypes,
     pub(super) resolved: Vec<BoundOp>,
     pub(super) retires: Vec<Vec<NodeId>>,
     /// First position of each wavefront level over `resolved`; empty when the schedule is off or
@@ -239,15 +240,17 @@ fn prepare_bound(
     // reduction over one materializes as its own op: the row-blocked packed kernel
     // admits only a bare weight-times-activation product, and a fused 3-operand body
     // (attn_output's softmax normalization) falls to the per-element generic reduce
-    let mut resolved = {
+    let bound = {
         let no_codecs = crate::lowering::PackedOperands::new();
         let bind_config = crate::bind_plan::BindConfig::new(numeric_policy, allow_fusion, &no_codecs)
             .with_fused_cached_attention(fuse_cached_attention)
             .with_packed_leaves(&packed_operand_nodes);
         #[cfg(feature = "top-fraction-fusion")]
         let bind_config = bind_config.with_top_fraction(crate::sized::SELECTION_TOP_FRACTION_MIN_ROWS);
-        crate::bind_plan::bind_plan(program, &shapes, &effective_outputs, &bind_config, &executes())?.resolved
+        crate::bind_plan::bind_plan(program, &shapes, &effective_outputs, &bind_config, &executes())?
     };
+    let mut resolved = bound.resolved;
+    let mut operand_dtypes = bound.operand_dtypes;
     #[cfg(feature = "instrument")]
     counter!(PREPARE_BIND_TICKS, elapsed_ticks(bind_started));
     // attn_parity followon (2026-09-22): the duplicate-dispatch attribution
@@ -433,6 +436,18 @@ fn prepare_bound(
         }
     }
     let index_nodes = index_node_ids(program);
+    operand_dtypes.retain(|node, _| !packed_operands.contains_key(node));
+    for node in &index_nodes {
+        if let Some(dtype) = operand_dtypes.get_mut(node) {
+            *dtype = gpu_dtype(program, &index_nodes, &resolved, *node);
+        }
+    }
+    #[cfg(feature = "instrument")]
+    for bound in &resolved {
+        if bound.node.0 as usize >= program.len() {
+            operand_dtypes.insert(bound.node, bound.dtype);
+        }
+    }
     let live_block_inputs = live_block_inputs(&block_nodes, &resolved, &effective_outputs);
     #[cfg(feature = "instrument")]
     counter!(PREPARE_RETIRE_TICKS, elapsed_ticks(retire_started));
@@ -443,6 +458,7 @@ fn prepare_bound(
         block_nodes,
         live_block_inputs,
         packed_operands,
+        operand_dtypes,
         resolved,
         retires,
         level_starts,

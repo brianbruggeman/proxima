@@ -452,13 +452,25 @@ pub(super) fn render_reduce(
     push_gather_uniform_fields(&mut source, gather_count, rank_len);
     source.push_str("};\n\n");
 
+    let mut operand_types = [element_type; 2];
+    if let Some(slot) = crate::bind_plan::routed_product_activation(resolved, |slot| quantized[slot].is_some()) {
+        let layout = metal.grouped_gemm_formats.activation_source;
+        let activation = layout_render::hardware_stage_type(&layout)
+            .ok_or(EmitError::UnsupportedDType {
+                node: resolved.operands()[slot].0,
+                dtype: DType::Layout(layout),
+                backend: "metal",
+            })?;
+        operand_types[slot] = activation.scalar;
+    }
+    let signature = SignatureTypes { element_type, operand_types: &operand_types };
     kernel_signature_with_threadgroup_threads(
         &mut source,
         quantized,
         epilogue_operand_count,
         gather_count,
         entry,
-        element_type,
+        signature,
         packed_row_level_stage_words(resolved, quantized, knobs).is_some(),
     );
 

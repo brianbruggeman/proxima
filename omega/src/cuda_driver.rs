@@ -715,6 +715,7 @@ pub struct DevicePlan<R: GpuRuntime = CudarcRuntime> {
     numeric_policy: NumericPolicy,
     activation_storage: Option<NumericFormat>,
     packed_operands: PackedOperands,
+    operand_dtypes: OperandDtypes,
     exact_activations: bool,
     // resident_nodes is sorted; boxed slices keep CudaPlan under clippy's large_enum_variant gap against the cpu plan
     resident_nodes: Box<[NodeId]>,
@@ -1534,7 +1535,7 @@ where
         let unfused = config.is_some_and(|value| !value.allow_fusion);
         let resolve_us = elapsed_micros(plan_started);
         let bind_started = Instant::now();
-        let (resolved, packed_operands, mut micros) = bind_resolved(
+        let (bound, mut micros) = bind_resolved(
             program,
             &shapes,
             outputs,
@@ -1544,13 +1545,8 @@ where
             activation_storage,
             &self.runtime.executes(),
         )?;
-        let operand_dtypes = program_operand_dtypes(
-            program,
-            &resolved,
-            &packed_operands,
-            numeric_policy,
-            &self.runtime.executes(),
-        );
+        let (resolved, packed_operands, operand_dtypes) =
+            (bound.resolved, bound.packed, bound.operand_dtypes);
         let bind_us = elapsed_micros(bind_started);
         let emit_started = Instant::now();
         let (kernels, uniforms) = emit_and_pack(
@@ -1586,6 +1582,7 @@ where
             numeric_policy,
             activation_storage,
             packed_operands,
+            operand_dtypes,
             exact_activations,
             resident_nodes: Box::default(),
             refit_calls: 0,
@@ -2467,7 +2464,7 @@ pub fn probe_bound_graph(
         node: NodeId(0),
         reason: "shape inference failed",
     })?;
-    let (resolved, packed, _) = bind_resolved(
+    let (bound, _) = bind_resolved(
         program,
         &shapes,
         outputs,
@@ -2477,7 +2474,7 @@ pub fn probe_bound_graph(
         activation_storage,
         &plan_grant(),
     )?;
-    Ok((resolved, packed))
+    Ok((bound.resolved, bound.packed))
 }
 
 #[allow(clippy::too_many_arguments)] // one context per argument; a bundle would be a type that only relocates them
@@ -2490,7 +2487,7 @@ fn bind_resolved(
     unfused: bool,
     activation_storage: Option<NumericFormat>,
     grant: &Executes,
-) -> Result<(Vec<BoundOp>, PackedOperands, LowerMicros), CudaDriverError> {
+) -> Result<(crate::bind_plan::Bound, LowerMicros), CudaDriverError> {
     let bind_started = Instant::now();
     let config = BindConfig::new(numeric_policy, !unfused, packed_operands)
         .with_activation_storage(activation_storage);
@@ -2500,13 +2497,12 @@ fn bind_resolved(
             reason: "graph binding failed",
         }
     })?;
-    let (resolved, packed, numeric_policy) = (bound.resolved, bound.packed, bound.policy);
-    validate_resolved(&resolved, numeric_policy, grant)?;
+    validate_resolved(&bound.resolved, bound.policy, grant)?;
     let micros = LowerMicros {
         bind: bind_started.elapsed().as_micros() as u64,
         ..LowerMicros::default()
     };
-    Ok((resolved, packed, micros))
+    Ok((bound, micros))
 }
 
 fn validate_resolved(
@@ -3026,10 +3022,6 @@ where
                     ..LowerMicros::default()
                 };
                 validate_resolved(&resolved, numeric_policy, &self.driver.runtime.executes())?;
-                let prior = PriorKernels {
-                    bound: &previous_bound,
-                    kernels: std::mem::take(&mut self.kernels),
-                };
                 let operand_dtypes = program_operand_dtypes(
                     &self.program,
                     &resolved,
@@ -3037,43 +3029,10 @@ where
                     numeric_policy,
                     &self.driver.runtime.executes(),
                 );
-                let (kernels, uniforms) = emit_and_pack(
-                    self.driver.runtime.emit_target(),
-                    &resolved,
-                    Some(prior),
-                    &self.packed_operands,
-                    numeric_policy,
-                    self.driver.runtime.emit_device(),
-                    &operand_dtypes,
-                    &mut micros,
-                )?;
-                (
-                    "refresh", touched, "none", resolved, kernels, uniforms, micros,
-                )
-            }
-            Err(refused) => {
-                let prior = same_policy.then(|| PriorKernels {
+                let prior = (self.operand_dtypes == operand_dtypes).then(|| PriorKernels {
                     bound: &previous_bound,
                     kernels: std::mem::take(&mut self.kernels),
                 });
-                let (resolved, packed, mut micros) = bind_resolved(
-                    &self.program,
-                    &shapes,
-                    &self.outputs,
-                    &self.packed_operands,
-                    numeric_policy,
-                    false,
-                    self.activation_storage,
-                    &self.driver.runtime.executes(),
-                )?;
-                self.packed_operands = packed;
-                let operand_dtypes = program_operand_dtypes(
-                    &self.program,
-                    &resolved,
-                    &self.packed_operands,
-                    numeric_policy,
-                    &self.driver.runtime.executes(),
-                );
                 let (kernels, uniforms) = emit_and_pack(
                     self.driver.runtime.emit_target(),
                     &resolved,
@@ -3084,6 +3043,40 @@ where
                     &operand_dtypes,
                     &mut micros,
                 )?;
+                self.operand_dtypes = operand_dtypes;
+                (
+                    "refresh", touched, "none", resolved, kernels, uniforms, micros,
+                )
+            }
+            Err(refused) => {
+                let (bound, mut micros) = bind_resolved(
+                    &self.program,
+                    &shapes,
+                    &self.outputs,
+                    &self.packed_operands,
+                    numeric_policy,
+                    false,
+                    self.activation_storage,
+                    &self.driver.runtime.executes(),
+                )?;
+                let (resolved, operand_dtypes) = (bound.resolved, bound.operand_dtypes);
+                self.packed_operands = bound.packed;
+                let prior = (same_policy && self.operand_dtypes == operand_dtypes)
+                    .then(|| PriorKernels {
+                        bound: &previous_bound,
+                        kernels: std::mem::take(&mut self.kernels),
+                    });
+                let (kernels, uniforms) = emit_and_pack(
+                    self.driver.runtime.emit_target(),
+                    &resolved,
+                    prior,
+                    &self.packed_operands,
+                    numeric_policy,
+                    self.driver.runtime.emit_device(),
+                    &operand_dtypes,
+                    &mut micros,
+                )?;
+                self.operand_dtypes = operand_dtypes;
                 ("full", 0, refused, resolved, kernels, uniforms, micros)
             }
         };
@@ -3205,7 +3198,7 @@ where
                 &self.packed_operands,
                 numeric_policy,
                 device,
-                &OperandDtypes::new(),
+                &self.operand_dtypes,
             )
             .map_err(emit_error)?;
             if !kept {
@@ -3220,6 +3213,7 @@ where
                 &self.packed_operands,
                 numeric_policy,
                 device,
+                &self.operand_dtypes,
             )
             .map_err(emit_error)?;
             follow.grid += elapsed_micros(grid_started);
@@ -3272,7 +3266,7 @@ where
                 node: NodeId(0),
                 reason: "shape inference failed",
             })?;
-        let (bound, _, _) = bind_resolved(
+        let (bound, _) = bind_resolved(
             &self.program,
             &shapes,
             &self.outputs,
@@ -3282,7 +3276,7 @@ where
             self.activation_storage,
             &self.driver.runtime.executes(),
         )?;
-        Ok((shapes, bound))
+        Ok((shapes, bound.resolved))
     }
 
     /// Learns the row template when a wide-class plan is first built, by binding at two other

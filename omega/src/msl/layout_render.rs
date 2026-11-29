@@ -17,7 +17,7 @@ use proxima_numeric::block_layout::{BlockLayout, CodeRegion, Coded, Field, Plane
 use proxima_numeric::float_layout::FloatLayout;
 use proxima_numeric::{DType, FormatCodec, LevelFormat, LevelGeometry, LevelTable, NumericFormat};
 
-use crate::render::{self, HARDWARE_COUNT, HardwareScalar, Refusal};
+use crate::render::{self, Dialect, HARDWARE_COUNT, HardwareScalar, Refusal};
 
 use super::dialect::Msl;
 
@@ -84,6 +84,13 @@ impl HardwareType {
 #[must_use]
 pub fn hardware_stage_type(layout: &FloatLayout) -> Option<HardwareType> {
     HardwareScalar::of(&Msl, layout).and_then(HardwareType::from_scalar)
+}
+
+/// The typed layout a device binding token represents.
+pub(super) fn hardware_scalar_layout(token: &str) -> Option<FloatLayout> {
+    HardwareScalar::all(&Msl)
+        .find(|scalar| Msl.scalar(*scalar).is_some_and(|name| name == token))
+        .map(HardwareScalar::layout)
 }
 
 /// The bytes one element of the hardware scalar named `scalar` (`float`, `half`, `bfloat`)

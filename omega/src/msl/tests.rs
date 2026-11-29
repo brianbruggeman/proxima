@@ -10637,9 +10637,9 @@ mod expert_grouped_decode_description {
         "threadgroup float *temp_str = out_tile",
     ];
 
-    fn assert_renders_stages(codec: Codec, knobs: &EmitKnobs, stages: &[&str]) {
+    fn assert_renders_stages(codec: Codec, knobs: &EmitKnobs, policy: NumericPolicy, stages: &[&str]) {
         let (bound, packed) = gathered(codec);
-        let source = emit_with_knobs(&bound, &packed, NumericPolicy::default(), knobs)
+        let source = emit_with_knobs(&bound, &packed, policy, knobs)
             .expect("grouped kernel emits")
             .source;
         for stage in SHARED_STAGES.iter().chain(stages) {
@@ -10651,17 +10651,18 @@ mod expert_grouped_decode_description {
     #[case::iq4_xs(Codec::Iq4Xs)]
     #[case::q5k(Codec::Q5K)]
     async fn explicit_half_staging_renders_the_half_activation_tile_and_mma(#[case] codec: Codec) {
-        let formats = GroupedGemmFormats::with_activation_tile(FloatLayout::F16);
-        assert_eq!(formats.weight_tile, FloatLayout::F16);
-        assert_eq!(formats.activation_tile, FloatLayout::F16);
-        assert_eq!(formats.mma_b, FloatLayout::F16);
-        assert_eq!(formats.accumulator, FloatLayout::BF32);
+        let storage = GroupedGemmFormats::default();
+        let formats = GroupedGemmFormats::with_activation_tile(storage.weight_tile);
+        assert_eq!(formats.activation_tile, storage.weight_tile);
+        assert_eq!(formats.mma_b, formats.activation_tile);
+        assert_eq!(formats.accumulator, storage.accumulator);
         let knobs = EmitKnobs::default()
             .with_coord_index32(false)
-            .with_tiled_gemm_staging(Some(FloatLayout::F16));
+            .with_tiled_gemm_staging(Some(formats.activation_tile));
         assert_renders_stages(
             codec,
             &knobs,
+            NumericPolicy::bit_exact().with_input_rounding(true),
             &[
                 "threadgroup half *act_tile = (threadgroup half *)(tg_shared + ",
                 "threadgroup half4 *a_slot = (threadgroup half4 *)(act_tile",
@@ -10683,6 +10684,7 @@ mod expert_grouped_decode_description {
         assert_renders_stages(
             codec,
             &knobs,
+            NumericPolicy::bit_exact(),
             &[
                 "threadgroup float *act_tile = (threadgroup float *)(tg_shared + ",
                 "threadgroup float4 *a_slot = (threadgroup float4 *)(act_tile",
@@ -10692,16 +10694,43 @@ mod expert_grouped_decode_description {
         );
     }
 
+    #[test]
+    fn grouped_kernel_reads_the_bound_half_producer_and_preserves_the_stage() {
+        let (bound, packed) = gathered(Codec::ALL.into_iter().find(|codec| tiled_decode(*codec).is_some())
+            .expect("one tile decoder"));
+        let node = bound.operands()[1].0;
+        let storage = GroupedGemmFormats::default();
+        let narrow = layout_render::hardware_stage_type(&storage.weight_tile).expect("the tile scalar");
+        let knobs = EmitKnobs::default()
+            .with_operand_dtypes(BTreeMap::from([(node, DType::Layout(storage.weight_tile))]))
+            .with_grouped_gemm_activation_source(Some(storage.activation_source));
+        let rendered = emit_with_knobs(&bound, &packed, NumericPolicy::bit_exact(), &knobs)
+            .expect("the bound activation is usable");
+        assert!(rendered.source.contains(&format!("device const {}* in1", narrow.scalar)));
+        assert!(rendered.source.contains(&format!("device const {} *a_ptr = in1", narrow.scalar)));
+        assert!(rendered.source.contains(&format!("{} mb[2];", narrow.matrix())));
+        let key = kernel_cache_key_with_knobs(&bound, &packed, NumericPolicy::bit_exact(), &knobs)
+            .expect("the bound producer layout keys the pipeline");
+        let wide = kernel_cache_key_with_knobs(
+            &bound,
+            &packed,
+            NumericPolicy::bit_exact(),
+            &EmitKnobs::default(),
+        )
+        .expect("wide control keys the pipeline");
+        assert_ne!(key, wide);
+    }
+
     fn grouped_source(codec: Codec, knobs: &EmitKnobs) -> String {
         let (bound, packed) = gathered(codec);
-        emit_with_knobs(&bound, &packed, NumericPolicy::default(), knobs)
+        emit_with_knobs(&bound, &packed, NumericPolicy::bit_exact().with_input_rounding(true), knobs)
             .expect("grouped kernel emits")
             .source
     }
 
     fn grouped_key(codec: Codec, knobs: &EmitKnobs) -> String {
         let (bound, packed) = gathered(codec);
-        kernel_cache_key_with_knobs(&bound, &packed, NumericPolicy::default(), knobs)
+        kernel_cache_key_with_knobs(&bound, &packed, NumericPolicy::bit_exact().with_input_rounding(true), knobs)
             .expect("grouped kernel keys")
     }
 
@@ -10711,24 +10740,29 @@ mod expert_grouped_decode_description {
             EmitKnobs::default().grouped_gemm_formats(),
             GroupedGemmFormats::default()
         );
+        let config = GroupedGemmFormats::default();
         let source = EmitKnobs::default()
-            .with_grouped_gemm_activation_source(Some(FloatLayout::BF16));
-        assert_eq!(source.grouped_gemm_formats().activation_tile, FloatLayout::BF16);
-        let staged = source.with_tiled_gemm_staging(Some(FloatLayout::F16));
-        assert_eq!(staged.grouped_gemm_formats().activation_tile, FloatLayout::F16);
-        let explicit = staged.with_grouped_gemm_activation_tile(Some(FloatLayout::BF32));
-        assert_eq!(explicit.grouped_gemm_formats().activation_tile, FloatLayout::BF32);
-        assert_eq!(explicit.grouped_gemm_formats().mma_b, FloatLayout::BF32);
+            .with_grouped_gemm_activation_source(Some(config.weight_tile));
+        assert_eq!(source.grouped_gemm_formats().activation_tile, config.weight_tile);
+        let staged = source.with_tiled_gemm_staging(Some(config.activation_source));
+        assert_eq!(staged.grouped_gemm_formats().activation_tile, config.activation_source);
+        let explicit = staged.with_grouped_gemm_activation_tile(Some(config.weight_tile));
+        assert_eq!(explicit.grouped_gemm_formats().activation_tile, config.weight_tile);
+        assert_eq!(explicit.grouped_gemm_formats().mma_b, config.weight_tile);
     }
 
     #[test]
     fn each_renderable_stage_override_changes_the_source_and_the_kernel_key() {
         let base = EmitKnobs::default();
+        let codec = Codec::Q5K;
+        let (bound, _) = gathered(codec);
+        let activation = bound.operands()[1].0;
+        let storage = GroupedGemmFormats::default();
         let overrides: [(&str, EmitKnobs); 3] = [
             (
-                "activation_source",
+                "bound activation producer",
                 base.clone()
-                    .with_grouped_gemm_activation_source(Some(FloatLayout::F16)),
+                    .with_operand_dtypes(BTreeMap::from([(activation, DType::Layout(storage.weight_tile))])),
             ),
             (
                 "activation_tile+mma_b",
@@ -10742,8 +10776,8 @@ mod expert_grouped_decode_description {
                     .with_grouped_gemm_out_tile(Some(FloatLayout::F16)),
             ),
         ];
-        let default_source = grouped_source(Codec::Q5K, &base);
-        let default_key = grouped_key(Codec::Q5K, &base);
+        let default_source = grouped_source(codec, &base);
+        let default_key = grouped_key(codec, &base);
         let mut keys = vec![default_key];
         for (name, knobs) in &overrides {
             assert!(
@@ -10751,11 +10785,11 @@ mod expert_grouped_decode_description {
                 "{name}"
             );
             assert_ne!(
-                grouped_source(Codec::Q5K, knobs),
+                grouped_source(codec, knobs),
                 default_source,
                 "{name} must change the source"
             );
-            keys.push(grouped_key(Codec::Q5K, knobs));
+            keys.push(grouped_key(codec, knobs));
         }
         let distinct: BTreeSet<&String> = keys.iter().collect();
         assert_eq!(

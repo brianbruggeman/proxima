@@ -1951,6 +1951,15 @@ pub(super) fn metal_specialization(
     row_schedule: AttentionRowSchedule,
 ) -> crate::identity::MetalOnlyExtras {
     let quantized = operand_codecs(resolved, packed_operands);
+    let grouped_gemm_formats = crate::bind_plan::routed_contraction_input(
+        resolved, packed_operands, &knobs.operand_dtypes, numeric_policy,
+    )
+    .and_then(|(_, input)| {
+        let token = device_scalar_token(DType::Layout(input.source()))?;
+        let stored = layout_render::hardware_scalar_layout(token)?;
+        Some(knobs.grouped_gemm_formats_for(input.with_storage_layout(stored)))
+    })
+    .unwrap_or_default();
     let reduction_literal = match &resolved.kind {
         BoundOpKind::Reduce { output_axes, .. } => {
             reduction_literal_value(resolved, &quantized, output_axes, knobs)
@@ -2166,10 +2175,7 @@ pub(super) fn metal_specialization(
             BoundOpKind::Reduce { .. } => knobs.tiled_gemm_staging,
             _ => None,
         },
-        grouped_gemm_formats: match &resolved.kind {
-            BoundOpKind::Reduce { .. } => knobs.grouped_gemm_formats(),
-            _ => GroupedGemmFormats::default(),
-        },
+        grouped_gemm_formats,
         wide_grid: matches!(
             grid.grid2d,
             Some(Grid2DSpec {
@@ -3217,6 +3223,8 @@ pub enum PackedRowBlockRejection {
     /// [`EmitKnobs::packed_row_disable`] names the codec: the same-binary A/B control that keeps it on
     /// the generic cooperative kernel.
     RowBlockSwitchedOff,
+    /// The packed row renderer binds its plain activation as a float buffer.
+    NarrowActivation,
     /// The packed operand's stride at the innermost reduce dim is not 1.
     NonUnitWeightStride { stride: i64 },
     /// The flattened extent across every reduce dim is not a whole
@@ -3259,6 +3267,12 @@ pub(super) fn classify_packed_row_block(
     knobs: &EmitKnobs,
 ) -> Result<PackedRowBlock, PackedRowBlockRejection> {
     let block = classify_packed_row_block_with(resolved, quantized, false, row_block_extent_multiple)?;
+    if let Some(slot) = crate::bind_plan::routed_product_activation(resolved, |slot| quantized[slot].is_some())
+        && device_scalar_token(knobs.operand_dtype(resolved.operands()[slot].0, resolved.dtype))
+            != layout_render::hardware_word().map(|word| word.scalar)
+    {
+        return Err(PackedRowBlockRejection::NarrowActivation);
+    }
     if matches!(block.codec, Codec::Levels(_)) && packed_row_block_token_total(&block, &resolved.extents) > 1 {
         return Err(PackedRowBlockRejection::MultiRowBodyMissing);
     }

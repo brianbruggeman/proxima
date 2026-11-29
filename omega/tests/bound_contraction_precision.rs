@@ -1,0 +1,78 @@
+use omega::bind_plan::{BindConfig, bind_plan, routed_contraction_input};
+use omega::{Codec, PackedOperands};
+use proxima_numeric::block_layout::BlockLayout;
+use proxima_numeric::{DType, FloatLayout, NumericPolicy};
+use proxima_tensor::map::{self, IndexMap};
+use proxima_tensor::{Executes, Extent, Keep, NodeId, Op, Reduce, ReduceInit, ScalarOp, spec};
+
+#[test]
+fn routed_contraction_keeps_the_bound_producer_precision() {
+    let input = |dtype, dims: &[u32]| Op::Input {
+        dtype,
+        shape: dims.iter().copied().map(Extent::Static).collect(),
+        name: None,
+    };
+    let packed_layout = BlockLayout::Q5_K;
+    let source = packed_layout.scale.layout;
+    let product_layout = FloatLayout {
+        exponent_bits: 8,
+        mantissa_bits: 23,
+        ..source
+    };
+    let requested = FloatLayout {
+        mantissa_bits: 7,
+        ..product_layout
+    };
+    let output_dtype = DType::Layout(product_layout);
+    let mut program = vec![
+        input(output_dtype, &[3, 16, 8]),
+        input(output_dtype, &[2]),
+        input(DType::Layout(source), &[2, 16]),
+    ];
+    let product = spec::gathered_expert_product(&mut program, NodeId(0), NodeId(1), NodeId(2));
+    let Op::Elementwise { dtype, .. } = &mut program[product.0 as usize] else {
+        panic!("the gathered product is elementwise");
+    };
+    *dtype = output_dtype;
+    let output = NodeId(program.len() as u32);
+    program.push(Op::Reduce(Reduce {
+        dtype: output_dtype,
+        body: ScalarOp::Add,
+        init: ReduceInit::Zero,
+        operand: product,
+        in_map: IndexMap::Affine(map::projection(3, &[0, 1, 2])),
+        out_map: IndexMap::Affine(map::projection(3, &[0, 2])),
+        keep: Keep::Reduce,
+        name: None,
+    }));
+    let shapes = proxima_tensor::infer(&program, &[]).expect("routed product infers");
+    let packed = PackedOperands::from([(NodeId(0), Codec::Block(packed_layout))]);
+    let strict = NumericPolicy::bit_exact();
+    let bound = bind_plan(
+        &program,
+        &shapes,
+        &[output],
+        &BindConfig::new(strict, true, &packed),
+        &Executes::CPU,
+    )
+    .expect("routed product binds");
+    let contraction = bound
+        .resolved
+        .iter()
+        .find(|op| op.node == output)
+        .expect("reduce");
+    let (slot, input) = bound
+        .routed_input(contraction)
+        .expect("plain routed activation");
+    assert_eq!(contraction.operands()[slot].0, NodeId(2));
+    assert_eq!(input.source(), source);
+    assert_eq!(contraction.dtype, output_dtype);
+    assert_eq!(input.stage(None), source);
+    assert!(!input.accepts(requested));
+
+    let rounded = bound.policy.with_input_rounding(true);
+    let (_, input) =
+        routed_contraction_input(contraction, &bound.packed, &bound.operand_dtypes, rounded)
+            .expect("routed input with explicit rounding");
+    assert_eq!(input.stage(Some(requested)), requested);
+}

@@ -330,7 +330,7 @@ pub(crate) fn emit_on_target(
 ) -> Result<CudaKernel, EmitError> {
     validate(resolved)?;
     if let Some(grouped) =
-        grouped_kernel(target, resolved, packed_operands, numeric_policy, device)?
+        grouped_kernel(target, resolved, packed_operands, numeric_policy, device, operand_dtypes)?
     {
         return Ok(grouped);
     }
@@ -359,7 +359,7 @@ pub(crate) fn emit_on_target(
             device,
         ),
     };
-    let operand_types = elementwise_operand_types(target, resolved, operand_dtypes)?;
+    let operand_types = plain_operand_types(target, resolved, &quantized, operand_dtypes)?;
     let entry = format!(
         "{entry}{}",
         operand_type_suffix(target, resolved, &quantized, &operand_types)?
@@ -380,6 +380,7 @@ pub(crate) fn emit_on_target(
                 numeric_policy,
                 device,
                 None,
+                &operand_types,
             )?;
             reduce_path = path;
             rendered
@@ -457,12 +458,13 @@ fn grouped_kernel(
     packed_operands: &PackedOperands,
     numeric_policy: NumericPolicy,
     device: EmitDevice,
+    operand_dtypes: &OperandDtypes,
 ) -> Result<Option<CudaKernel>, EmitError> {
     if !executes(&target).forms.contains(Form::GroupedContraction) {
         return Ok(None);
     }
     let Some(([prepass, mut grouped], words)) =
-        emit_grouped_on_target(target, resolved, packed_operands, numeric_policy, device)?
+        emit_grouped_on_target(target, resolved, packed_operands, numeric_policy, device, operand_dtypes)?
     else {
         return Ok(None);
     };
@@ -490,6 +492,7 @@ pub fn emit_cuda_grouped_on_device(
         packed_operands,
         numeric_policy,
         device,
+        &OperandDtypes::new(),
     )
 }
 
@@ -505,15 +508,33 @@ pub(crate) fn emit_grouped_on_target(
     packed_operands: &PackedOperands,
     numeric_policy: NumericPolicy,
     device: EmitDevice,
+    operand_dtypes: &OperandDtypes,
 ) -> Result<Option<([CudaKernel; 2], usize)>, EmitError> {
     if !target.card_asm || !resolved.launches() {
         return Ok(None);
     }
     validate(resolved)?;
     let quantized = operand_codecs(resolved, packed_operands);
+    let input = crate::bind_plan::routed_contraction_input(
+        resolved, packed_operands, operand_dtypes, numeric_policy,
+    );
     let Some(plan) = grouped_gemm_plan(resolved, &quantized, numeric_policy) else {
         return Ok(None);
     };
+    if let Some((_, input)) = input {
+        // CUDA grouped kernels read f32 storage. Both floating MMA components then
+        // stage through half, and the split cannot recover an overflowing high part.
+        let storage = device_scalar(DType::Layout(input.source()));
+        let staged = target.mma_operand_codec().and_then(|codec| codec.to_dtype());
+        let staging_admitted = matches!(staged, Some(DType::Layout(layout)) if input.accepts(layout));
+        if !storage.is_some_and(|scalar| scalar.class == DeviceClass::Word)
+            || (plan.gemm.int8.is_none() && !staging_admitted)
+        {
+            return Ok(None);
+        }
+    } else if !packed_operands.contains_key(&resolved.operands()[plan.gemm.activation].0) {
+        return Ok(None);
+    }
     let base = entry_name(
         target,
         resolved,
@@ -531,6 +552,7 @@ pub(crate) fn emit_grouped_on_target(
         numeric_policy,
         device,
         Some(&plan),
+        &[],
     )?;
     let prepass = prepass_entry(&entry);
     source.push_str(&prepass_source(
@@ -851,6 +873,7 @@ pub(crate) fn emit_reusing_on_target(
                     packed_operands,
                     numeric_policy,
                     device,
+                    operand_dtypes,
                 )
                 .map_err(|error| (bound.node, error))?
             }
@@ -940,7 +963,7 @@ pub(crate) fn refit_kernel_on_target(
         )?;
         return Ok(false);
     }
-    refit_extent_fields_in_place(target, kernel, new, packed_operands, numeric_policy, device)?;
+    refit_extent_fields_in_place(target, kernel, new, packed_operands, numeric_policy, device, operand_dtypes)?;
     Ok(true)
 }
 
@@ -963,6 +986,7 @@ pub fn refit_grid(
         packed_operands,
         numeric_policy,
         device,
+        &OperandDtypes::new(),
     )
 }
 
@@ -973,8 +997,9 @@ pub(crate) fn refit_grid_on_target(
     packed_operands: &PackedOperands,
     numeric_policy: NumericPolicy,
     device: EmitDevice,
+    operand_dtypes: &OperandDtypes,
 ) -> Result<(), EmitError> {
-    if let Some(grouped) = grouped_kernel(target, new, packed_operands, numeric_policy, device)? {
+    if let Some(grouped) = grouped_kernel(target, new, packed_operands, numeric_policy, device, operand_dtypes)? {
         *kernel = grouped;
         return Ok(());
     }
@@ -1004,6 +1029,7 @@ pub(crate) fn refit_grid_on_target(
             packed_operands,
             numeric_policy,
             device,
+            operand_dtypes,
         ),
     }
 }
@@ -1166,6 +1192,7 @@ fn refit_extent_fields(
     packed_operands: &PackedOperands,
     numeric_policy: NumericPolicy,
     device: EmitDevice,
+    operand_dtypes: &OperandDtypes,
 ) -> Result<CudaKernel, EmitError> {
     refit_extent_fields_in_place(
         target,
@@ -1174,6 +1201,7 @@ fn refit_extent_fields(
         packed_operands,
         numeric_policy,
         device,
+        operand_dtypes,
     )?;
     Ok(kernel)
 }
@@ -1185,8 +1213,9 @@ fn refit_extent_fields_in_place(
     packed_operands: &PackedOperands,
     numeric_policy: NumericPolicy,
     device: EmitDevice,
+    operand_dtypes: &OperandDtypes,
 ) -> Result<(), EmitError> {
-    if let Some(grouped) = grouped_kernel(target, bound, packed_operands, numeric_policy, device)? {
+    if let Some(grouped) = grouped_kernel(target, bound, packed_operands, numeric_policy, device, operand_dtypes)? {
         *kernel = grouped;
         return Ok(());
     }
@@ -2976,12 +3005,21 @@ fn push_gather_base_add(source: &mut String, resolved: &BoundOp, index: usize, i
     }
 }
 
-fn packed_level_name(codec: Codec) -> Option<&'static str> {
-    match codec {
-        Codec::Iq3S => Some("iq3_s_element"),
-        Codec::Iq4Xs => Some("iq4_xs_element"),
-        _ => None,
+fn packed_level_operand(codec: Codec) -> Option<(proxima_numeric::LevelFormat, String)> {
+    use proxima_numeric::{LevelGeometry, LevelTable};
+
+    let Codec::Levels(format) = codec else {
+        return None;
+    };
+    let LevelGeometry::Packed(layout) = format.geometry else {
+        return None;
+    };
+    if layout.sub.is_none()
+        || !matches!(format.levels, LevelTable::Explicit(_) | LevelTable::SignedGrid { sign_table: None, .. })
+    {
+        return None;
     }
+    Some((format, format!("{}_element", codec.name()?)))
 }
 
 fn push_packed_levels(
@@ -2991,17 +3029,11 @@ fn push_packed_levels(
     node: NodeId,
 ) -> Result<(), EmitError> {
     let dialect = Cuda { target };
-    for codec in quantized.iter().copied().flatten() {
-        let Some(name) = packed_level_name(codec) else {
-            continue;
-        };
-        if source.contains(name) {
+    for (format, name) in quantized.iter().copied().flatten().filter_map(packed_level_operand) {
+        if source.contains(&name) {
             continue;
         }
-        let Codec::Levels(format) = codec else {
-            return Err(EmitError::CudaUnsupportedCodec { node });
-        };
-        let helper = crate::render::level_element(&dialect, &format, name)
+        let helper = crate::render::level_element(&dialect, &format, &name)
             .ok_or(EmitError::CudaUnsupportedCodec { node })?;
         source.push_str(&helper);
     }
@@ -3062,8 +3094,8 @@ fn operand_read(
         Some(Codec::BFloat16) => Ok(format!(
             "bf16_element(in{index} + ({offset} / {BFLOAT16_BLOCK_ELEMENTS}) * {BFLOAT16_BLOCK_BYTES}, (unsigned int)({offset} % {BFLOAT16_BLOCK_ELEMENTS}))"
         )),
-        Some(codec @ (Codec::Iq3S | Codec::Iq4Xs)) => {
-            let name = packed_level_name(codec).ok_or(EmitError::CudaUnsupportedCodec { node })?;
+        Some(codec) if packed_level_operand(codec).is_some() => {
+            let (_, name) = packed_level_operand(codec).ok_or(EmitError::CudaUnsupportedCodec { node })?;
             let elements = codec.elements_per_block();
             let bytes = codec.bytes_per_block();
             Ok(format!(
@@ -3100,14 +3132,17 @@ fn operand_read(
 }
 
 /// The device scalar each plain operand's buffer holds: the token of the dtype
-/// `operand_dtypes` records for its producing node, the op's own dtype when none is recorded. Empty
-/// for any op that is not elementwise, which is the only kind that reads mixed-dtype operands.
-fn elementwise_operand_types(
+/// `operand_dtypes` records for its producing node, the op's own dtype when none is recorded.
+/// Elementwise and routed packed reductions can read mixed-dtype plain operands.
+fn plain_operand_types(
     target: Target,
     resolved: &BoundOp,
+    quantized: &[Option<Codec>],
     operand_dtypes: &OperandDtypes,
 ) -> Result<Vec<&'static str>, EmitError> {
-    if !matches!(resolved.kind, BoundOpKind::Elementwise { .. }) {
+    if !matches!(resolved.kind, BoundOpKind::Elementwise { .. })
+        && crate::bind_plan::routed_product_activation(resolved, |slot| quantized[slot].is_some()).is_none()
+    {
         return Ok(Vec::new());
     }
     resolved
@@ -4460,6 +4495,7 @@ fn push_cooperative_reduce_body(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)] // operand storage types travel with the emitted signature
 fn render_reduce(
     target: Target,
     resolved: &BoundOp,
@@ -4468,6 +4504,7 @@ fn render_reduce(
     numeric_policy: NumericPolicy,
     device: EmitDevice,
     grouped: Option<&GroupedGemm>,
+    operand_types: &[&str],
 ) -> Result<(String, &'static str), EmitError> {
     let word_c = word_c(&target)?;
     let BoundOpKind::Reduce {
@@ -4504,13 +4541,13 @@ fn render_reduce(
     let element_type = type_token(target, resolved.node, resolved.dtype)?;
     let epilogue_operand_count = epilogue_operands.len();
 
-    let staged = target
-        .card_asm
+    let uniform_inputs = operand_types.iter().zip(quantized)
+        .all(|(&token, codec)| codec.is_some() || token == element_type);
+    let staged = (target.card_asm && uniform_inputs)
         .then(|| staged_matvec_plan(target, resolved, quantized, numeric_policy, device))
         .flatten()
         .filter(|_| grouped.is_none());
-    let planned = target
-        .card_asm
+    let planned = (target.card_asm && uniform_inputs)
         .then(|| mma_gemm_plan(resolved, quantized, numeric_policy))
         .flatten()
         .filter(|_| staged.is_none() && grouped.is_none());
@@ -4565,7 +4602,7 @@ fn render_reduce(
     push_gather_uniform_fields(&mut source, word_c, gather_count, rank_len);
     source.push_str("};\n\n");
 
-    kernel_signature(
+    kernel_signature_with_operand_types(
         target,
         &mut source,
         quantized,
@@ -4573,6 +4610,7 @@ fn render_reduce(
         gather_count,
         entry,
         element_type,
+        operand_types,
     );
     if route.is_some() {
         source = source.replacen(
@@ -4618,8 +4656,7 @@ fn render_reduce(
         } else {
             "mma-gemm"
         }
-    } else if let Some(tile_index) = target
-        .card_asm
+    } else if let Some(tile_index) = (target.card_asm && uniform_inputs)
         .then(|| row_tile_axis(resolved, quantized, numeric_policy))
         .flatten()
     {
@@ -7485,7 +7522,7 @@ mod tests {
         emit_cuda_grouped_on_device(
             bound,
             &packed,
-            NumericPolicy::llama_relaxed(),
+            NumericPolicy::llama_relaxed().with_input_rounding(true),
             EmitDevice::default(),
         )
         .expect("grouped emit succeeds")
@@ -7622,7 +7659,7 @@ mod tests {
         let bound = stacked_expert_op(8, 128, 512, slots);
         for codec in grouped_codecs() {
             let packed = packed_expert_weight(&bound, codec);
-            let kernel = emit_cuda_with_policy(&bound, &packed, NumericPolicy::llama_relaxed())
+            let kernel = emit_cuda_with_policy(&bound, &packed, NumericPolicy::llama_relaxed().with_input_rounding(true))
                 .expect("emit succeeds");
             let (pair, words) = grouped_pair(&bound, codec).expect("the grouped form is taken");
             assert_eq!(kernel.entry, pair[1].entry);
@@ -8355,6 +8392,7 @@ mod tests {
             NumericPolicy::bit_exact(),
             EmitDevice::default(),
             None,
+            &[],
         )
         .expect_err("an elementwise chain is not a Reduce fold");
         assert!(matches!(
@@ -8392,6 +8430,7 @@ mod tests {
             NumericPolicy::llama_relaxed(),
             EmitDevice::default(),
             None,
+            &[],
         )
         .expect("broadcast emits");
         assert!(source.contains("broadcast_out_strides[2]"));
@@ -8412,6 +8451,7 @@ mod tests {
             NumericPolicy::llama_relaxed(),
             EmitDevice::default(),
             None,
+            &[],
         )
         .expect("hip broadcast emits");
         assert!(hip_source.contains("#define PROXIMA_ALL_LANES 0xffffffffffffffffull"));

@@ -257,6 +257,21 @@ impl EmitKnobs {
         }
     }
 
+    pub(super) fn grouped_gemm_formats_for(
+        &self,
+        input: crate::bind_plan::ContractionInput,
+    ) -> GroupedGemmFormats {
+        let formats = self.grouped_gemm_formats();
+        let tile = input.stage(self.grouped_gemm_activation_tile.or(self.tiled_gemm_staging));
+        let mma_b = self.grouped_gemm_mma_b.map_or(tile, |layout| input.stage(Some(layout)));
+        GroupedGemmFormats {
+            activation_source: input.source(),
+            activation_tile: tile,
+            mma_b,
+            ..formats
+        }
+    }
+
     /// Set the producing-node dtype table elementwise operands are read in.
     #[must_use]
     pub fn with_operand_dtypes(mut self, value: OperandDtypes) -> Self {

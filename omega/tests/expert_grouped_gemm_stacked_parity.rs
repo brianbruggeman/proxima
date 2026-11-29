@@ -275,12 +275,13 @@ fn with_staging_env<T>(formats: &GroupedGemmFormats, body: impl FnOnce() -> T) -
     }
     assert_eq!(
         *formats,
-        GroupedGemmFormats::with_activation_tile(FloatLayout::F16),
+        GroupedGemmFormats::with_activation_tile(GroupedGemmFormats::default().weight_tile),
         "the knob selects the default or the half activation tile"
     );
     let _writing = STAGING_ENV.write().expect("staging env lock");
     // SAFETY: the write lock excludes every other planning thread in this binary
-    unsafe { std::env::set_var("PROXIMA_TILED_GEMM_STAGING", "float16") };
+    let layout = formats.activation_tile.format_name().expect("the tile format has a name");
+    unsafe { std::env::set_var("PROXIMA_TILED_GEMM_STAGING", layout) };
     let result = body();
     unsafe { std::env::remove_var("PROXIMA_TILED_GEMM_STAGING") };
     result
@@ -330,8 +331,9 @@ fn run_with_activation(case: &Case, activation: Vec<f32>, formats: &GroupedGemmF
         &gate,
     );
     let outputs = [output];
+    let policy = NumericPolicy::default().with_input_rounding(formats.activation_tile != formats.activation_source);
     let (kernel_keys, metal) = with_staging_env(formats, || {
-        let plan = omega::plan_named(&program, &[], &named, &outputs, NumericPolicy::default())
+        let plan = omega::plan_named(&program, &[], &named, &outputs, policy)
             .expect("metal plans the stacked q8_0 expert product");
         let kernel_keys = plan.kernel_keys().expect("plan exposes its kernel keys");
         let metal = omega::execute_plan_named(&plan, &named)
@@ -564,7 +566,7 @@ fn half_range_case() -> (Case, Vec<f32>) {
 #[test]
 fn explicit_half_staging_matches_the_half_staged_oracle_including_overflow() {
     let (case, activation) = half_range_case();
-    let formats = GroupedGemmFormats::with_activation_tile(FloatLayout::F16);
+    let formats = GroupedGemmFormats::with_activation_tile(GroupedGemmFormats::default().weight_tile);
     let outputs = run_with_activation(&case, activation, &formats);
     let oracle_non_finite = outputs.oracle.iter().filter(|value| !value.is_finite()).count();
     let metal_non_finite = outputs.metal.iter().filter(|value| !value.is_finite()).count();
@@ -590,7 +592,7 @@ fn explicit_half_staging_matches_the_half_staged_oracle_including_overflow() {
 
 /// Default staging preserves f32 device activations, including captured values above 65504.
 #[test]
-fn default_staging_keeps_the_captured_flint_activations_finite_and_matches_the_f32_oracle() {
+fn default_staging_keeps_the_captured_flint_activations_finite_and_matches_the_oracle() {
     let (case, activation) = half_range_case();
     let formats = GroupedGemmFormats::default();
     let outputs = run_with_activation(&case, activation, &formats);
