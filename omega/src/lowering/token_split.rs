@@ -8,8 +8,8 @@ use super::gather_count;
 /// activation row can be folded per streamed weight row: every output axis partitions into a
 /// token group (nonzero stride on `other`, zero on `weight`) and a feature group (the reverse),
 /// each nesting contiguously in every layout that reads it. `None` when any of those conditions
-/// fails -- the caller then treats every output axis as a feature axis (`token_axes` empty),
-/// which is exactly today's row-blocked behaviour for an op this split does not apply to.
+/// fails -- a decline: the fold reads one token row per streamed weight row, so the caller
+/// does not ask this split which axes are features.
 pub(crate) fn split_token_feature_axes(
     output_axes: &[u16],
     weight_layout: &Layout,
@@ -149,14 +149,15 @@ pub(crate) fn packed_row_token_total(
 ) -> u64 {
     let weight_layout = &resolved.operands()[weight].1;
     let other_layout = &resolved.operands()[1 - weight].1;
-    let (token_axes, feature_axes) = split_token_feature_axes(
+    let Some((token_axes, feature_axes)) = split_token_feature_axes(
         output_axes,
         weight_layout,
         other_layout,
         out_layout,
         &resolved.extents,
-    )
-    .unwrap_or_else(|| (Vec::new(), output_axes.to_vec()));
+    ) else {
+        return 1;
+    };
     let (token_axes, _) =
         routed_axes_leave_one_token_row(resolved, weight, token_axes, feature_axes, output_axes);
     token_axes

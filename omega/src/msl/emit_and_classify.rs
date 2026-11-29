@@ -3395,21 +3395,20 @@ pub(super) fn classify_packed_row_block_with(
     }
     let weight_layout = &resolved.operands()[weight].1;
     let other_layout = &resolved.operands()[other].1;
-    let (candidate_token_axes, candidate_feature_axes) = split_token_feature_axes(
+    let split = split_token_feature_axes(
         output_axes,
         weight_layout,
         other_layout,
         out_layout,
         &resolved.extents,
-    )
-    .unwrap_or_else(|| (Vec::new(), output_axes.to_vec()));
-    let (candidate_token_axes, candidate_feature_axes) = routed_axes_leave_one_token_row(
-        resolved,
-        weight,
-        candidate_token_axes,
-        candidate_feature_axes,
-        output_axes,
     );
+    // a declined split reads one token row; the single-row body walks each output element
+    let (candidate_token_axes, candidate_feature_axes) = match split {
+        Some((token_axes, feature_axes)) => {
+            routed_axes_leave_one_token_row(resolved, weight, token_axes, feature_axes, output_axes)
+        }
+        None => (Vec::new(), output_axes.to_vec()),
+    };
     let gathered_token_total = candidate_token_axes
         .iter()
         .map(|&axis| resolved.extents[axis as usize])

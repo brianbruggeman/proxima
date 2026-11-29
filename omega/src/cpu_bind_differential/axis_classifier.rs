@@ -30,10 +30,9 @@ type ProductBuilder = fn(&mut Vec<Op>, NodeId, NodeId, NodeId) -> NodeId;
 enum Allowed {
     RoutedSelAxisTheActivationDoesNotStride,
     RoutedCollapseBelowTiledMinimum,
-    BDeclinesOnOrdering,
 }
 
-const ALLOW_LIST: [(Allowed, usize); 3] = [
+const ALLOW_LIST: [(Allowed, usize); 2] = [
     (Allowed::RoutedSelAxisTheActivationDoesNotStride, 26),
     (
         Allowed::RoutedCollapseBelowTiledMinimum,
@@ -43,7 +42,6 @@ const ALLOW_LIST: [(Allowed, usize); 3] = [
             0
         },
     ),
-    (Allowed::BDeclinesOnOrdering, 1),
 ];
 
 struct Reading<'op> {
@@ -227,18 +225,22 @@ fn compare_packed_row(
         &bound.extents,
     );
     tally.packed_row += 1;
-    let (split_tokens, split_features) = split
-        .clone()
-        .unwrap_or_else(|| (Vec::new(), reading.output_axes.to_vec()));
-    let (final_tokens, _) = routed_axes_leave_one_token_row(
-        bound,
-        reading.weight,
-        split_tokens.clone(),
-        split_features,
-        reading.output_axes,
-    );
-    let split_roles = packed_row_roles(reading.output_axes, &split_tokens);
-    let final_roles = packed_row_roles(reading.output_axes, &final_tokens);
+    let collapsed = split.clone().map(|(split_tokens, split_features)| {
+        let (final_tokens, _) = routed_axes_leave_one_token_row(
+            bound,
+            reading.weight,
+            split_tokens.clone(),
+            split_features,
+            reading.output_axes,
+        );
+        (split_tokens, final_tokens)
+    });
+    let split_roles = collapsed
+        .as_ref()
+        .map(|(tokens, _)| packed_row_roles(reading.output_axes, tokens));
+    let final_roles = collapsed
+        .as_ref()
+        .map(|(_, tokens)| packed_row_roles(reading.output_axes, tokens));
     println!(
         "axis_classifier op={label} classifier=B split={} roles={split_roles:?} after_routed_collapse={final_roles:?}",
         if split.is_some() { "some" } else { "none" }
@@ -257,7 +259,9 @@ fn compare_packed_row(
         .collect();
     let unstridden_routed = token_set(reading.output_axes, a1_roles).len() != expected.len();
     let line = format!("op={label} A1={a1_roles:?} B={split_roles:?} B_collapsed={final_roles:?}");
-    if split.is_some() && token_set(reading.output_axes, &split_roles) != expected {
+    if let Some(roles) = &split_roles
+        && token_set(reading.output_axes, roles) != expected
+    {
         tally.unlisted.push(format!(
             "B split token set != A1 minus unstrided routed axes: {line}"
         ));
@@ -269,9 +273,16 @@ fn compare_packed_row(
             &line,
         );
     } else if split.is_none() && !a1.token_positions.is_empty() {
-        note(tally, Allowed::BDeclinesOnOrdering, &line);
+        let feature_before_token = a1.feature_positions.iter().min()
+            < a1.token_positions.iter().max()
+            && !a1.feature_positions.is_empty();
+        if !feature_before_token {
+            tally.unlisted.push(format!(
+                "B declined an ordering the ownership reading folds: {line}"
+            ));
+        }
     }
-    if split_tokens != final_tokens {
+    if collapsed.is_some_and(|(split_tokens, final_tokens)| split_tokens != final_tokens) {
         note(tally, Allowed::RoutedCollapseBelowTiledMinimum, &line);
     }
 }
