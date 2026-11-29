@@ -395,11 +395,9 @@ fn staged_matvec_schedule(
         .collect::<Option<_>>()?;
     let reduction: u64 = reduce_extents.iter().product();
     let (_, activation_layout, _, _) = operands.get(activation_slot)?;
-    let varying_axes = axis_ownership(op, weight_slot)?.activation_varying_axes(
-        &op.extents,
-        output_axes,
-        activation_layout,
-    );
+    let varying_axes = axis_ownership(op, weight_slot)?
+        .plain_roles()?
+        .activation_varying_axes(&op.extents, output_axes, activation_layout);
     let shared_by_every_row = varying_axes.is_empty();
     let per_slot = !shared_by_every_row
         && activation_follows_gather(

@@ -16,6 +16,18 @@ pub struct ProductContraction {
     /// the attention heads of `non_causal_attention_heads`. Always empty for a
     /// [`product_contraction`]; filled by [`axis_ownership`].
     pub batch_positions: Vec<usize>,
+    /// Output positions no operand strides over an extent above one: every coordinate along
+    /// them repeats the same reduction. [`axis_ownership`] fills it; [`ProductContraction::plain_roles`]
+    /// is the reading that declines it.
+    pub replicated_positions: Vec<usize>,
+    /// The subset of `feature_positions` the expert route also moves along: the weight owns the
+    /// row, and the route picks the slab it is read from. [`ProductContraction::plain_roles`]
+    /// declines it.
+    pub routed_feature_positions: Vec<usize>,
+    /// Reduced axes the expert route strides: the selected-expert axis of a down projection
+    /// folded with its combine. Each coordinate picks its own expert slab and the per-slab results
+    /// add into one output row. Empty for a dense weight.
+    pub selection_axes: Vec<u16>,
     pub token_total: u64,
     pub reduction_extent: u64,
     pub gathered_operands: usize,
@@ -24,6 +36,16 @@ pub struct ProductContraction {
 }
 
 impl ProductContraction {
+    /// The reading a GPU kernel serves: `None` when the op carries a selection axis, a replicated
+    /// position or a routed feature position, the three roles only the CPU evaluator executes.
+    #[must_use]
+    pub fn plain_roles(self) -> Option<Self> {
+        (self.selection_axes.is_empty()
+            && self.replicated_positions.is_empty()
+            && self.routed_feature_positions.is_empty())
+        .then_some(self)
+    }
+
     /// The one feature position a tiled matmul walks: the last position the weight owns.
     #[must_use]
     pub fn tile_feature(&self) -> Option<usize> {
@@ -109,6 +131,9 @@ struct AxisSplit {
     token_positions: Vec<usize>,
     routed_positions: Vec<usize>,
     batch_positions: Vec<usize>,
+    replicated_positions: Vec<usize>,
+    routed_feature_positions: Vec<usize>,
+    selection_axes: Vec<u16>,
     token_total: u64,
     reduction_extent: u64,
 }
@@ -118,8 +143,8 @@ fn route_stride(route: Option<&Layout>, axis: u16) -> i64 {
 }
 
 /// A position the route moves along is a routed token position; an axis neither operand strides but the route does is a token position too.
-/// A route that moves along any axis outside the token positions would name
-/// several experts for one token, so that shape is refused.
+/// A route that moves along a feature position or a reduced axis names several experts for one
+/// token: those are the routed feature and selection roles, which [`ProductContraction::plain_roles`] declines.
 fn split_axes(
     extents: &[u64],
     output_axes: &[u16],
@@ -131,10 +156,16 @@ fn split_axes(
     let mut token_positions = Vec::new();
     let mut routed_positions = Vec::new();
     let mut batch_positions = Vec::new();
+    let mut replicated_positions = Vec::new();
+    let mut routed_feature_positions = Vec::new();
     for (position, &axis) in output_axes.iter().enumerate() {
         let routed = route_stride(route, axis) != 0;
         match (weight_layout.stride(axis) != 0, activation_layout.stride(axis) != 0, routed) {
             (true, false, false) => feature_positions.push(position),
+            (true, false, true) => {
+                feature_positions.push(position);
+                routed_feature_positions.push(position);
+            }
             (false, true, _) => {
                 token_positions.push(position);
                 if routed {
@@ -147,14 +178,14 @@ fn split_axes(
             }
             (true, true, false) => batch_positions.push(position),
             (false, false, false) if extents[axis as usize] == 1 => batch_positions.push(position),
+            (false, false, false) => replicated_positions.push(position),
             _ => return None,
         }
     }
     let token_axes: Vec<u16> = token_positions.iter().map(|&position| output_axes[position]).collect();
-    let follows_tokens = (0..extents.len() as u16).all(|axis| token_axes.contains(&axis) || route_stride(route, axis) == 0);
-    if !follows_tokens {
-        return None;
-    }
+    let selection_axes: Vec<u16> = (0..extents.len() as u16)
+        .filter(|axis| !output_axes.contains(axis) && route_stride(route, *axis) != 0)
+        .collect();
     let token_total = token_axes.iter().map(|&axis| extents[axis as usize]).product();
     let reduction_extent = (0..extents.len() as u16)
         .filter(|dim| !output_axes.contains(dim))
@@ -165,6 +196,9 @@ fn split_axes(
         token_positions,
         routed_positions,
         batch_positions,
+        replicated_positions,
+        routed_feature_positions,
+        selection_axes,
         token_total,
         reduction_extent,
     })
@@ -245,7 +279,7 @@ fn product_facts(bound: &BoundOp, weight: usize) -> Option<ProductContraction> {
     if !is_plain_product(bound.element_body()) {
         return None;
     }
-    axis_ownership(bound, weight)
+    axis_ownership(bound, weight)?.plain_roles()
 }
 
 /// The one axis-role reading every backend and the CPU derive from: a
@@ -253,7 +287,9 @@ fn product_facts(bound: &BoundOp, weight: usize) -> Option<ProductContraction> {
 /// owns the feature positions. Each output position is a feature position (only
 /// the weight strides it), a token position (only the activation or the expert
 /// route moves along it), or a batch position (both stride it, or neither does
-/// over an extent of one). No reduce-op, init or body check: a caller that needs
+/// over an extent of one), plus the two roles only the CPU evaluator executes: a selection axis (a
+/// reduced axis the expert route strides) and a replicated position (an output position no operand
+/// strides over an extent above one). No reduce-op, init or body check: a caller that needs
 /// a plain product applies that gate itself, as [`product_contraction`] does.
 #[must_use]
 pub fn axis_ownership(bound: &BoundOp, weight: usize) -> Option<ProductContraction> {
@@ -280,6 +316,9 @@ pub fn axis_ownership(bound: &BoundOp, weight: usize) -> Option<ProductContracti
         token_positions: split.token_positions,
         routed_positions: split.routed_positions,
         batch_positions: split.batch_positions,
+        replicated_positions: split.replicated_positions,
+        routed_feature_positions: split.routed_feature_positions,
+        selection_axes: split.selection_axes,
         token_total: split.token_total,
         reduction_extent: split.reduction_extent,
         gathered_operands: gathered_operand_count(bound),
@@ -350,15 +389,34 @@ mod tests {
     }
 
     #[test]
-    fn a_route_moving_along_a_feature_axis_is_refused() {
+    fn a_route_moving_along_a_feature_axis_is_a_routed_feature_position_the_gpu_reading_declines() {
         let route = layout(&[1, 1, 0]);
-        assert!(split_axes(&[8, 4, 32], &[0, 1], &layout(&[32, 0, 1]), &layout(&[0, 0, 1]), Some(&route)).is_none());
+        let split = split_axes(
+            &[8, 4, 32],
+            &[0, 1],
+            &layout(&[32, 0, 1]),
+            &layout(&[0, 0, 1]),
+            Some(&route),
+        )
+        .expect("routed feature");
+        assert_eq!(split.feature_positions, vec![0]);
+        assert_eq!(split.routed_feature_positions, vec![0]);
+        assert!(split.routed_positions.contains(&1));
     }
 
     #[test]
-    fn a_route_moving_along_the_reduction_axis_is_refused() {
+    fn a_route_moving_along_the_reduction_axis_is_a_selection_axis_the_gpu_reading_declines() {
         let route = layout(&[0, 1, 1]);
-        assert!(split_axes(&[8, 4, 32], &[0, 1], &layout(&[32, 0, 1]), &layout(&[0, 0, 1]), Some(&route)).is_none());
+        let split = split_axes(
+            &[8, 4, 32],
+            &[0, 1],
+            &layout(&[32, 0, 1]),
+            &layout(&[0, 0, 1]),
+            Some(&route),
+        )
+        .expect("selection");
+        assert_eq!(split.selection_axes, vec![2]);
+        assert_eq!(split.token_positions, vec![1]);
     }
 
     #[test]
@@ -407,7 +465,10 @@ mod tests {
         let broadcast = split_axes(&[8, 1, 32], &[0, 1], &weight, &activation, None)
             .expect("an extent of one broadcasts");
         assert_eq!(broadcast.batch_positions, vec![1]);
-        assert!(split_axes(&[8, 4, 32], &[0, 1], &weight, &activation, None).is_none());
+        let replicated = split_axes(&[8, 4, 32], &[0, 1], &weight, &activation, None)
+            .expect("an unowned axis above one is replicated");
+        assert_eq!(replicated.replicated_positions, vec![1]);
+        assert!(replicated.batch_positions.is_empty());
     }
 
     #[test]

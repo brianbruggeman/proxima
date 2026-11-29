@@ -7,7 +7,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use proxima_numeric::{DType, NumericPolicy};
-#[cfg(feature = "cuda")]
 use proxima_tensor::axis_ownership;
 use proxima_tensor::spec::{
     elementwise, grouped_gathered_expert_product, input_leaf, non_causal_attention_heads,
@@ -374,6 +373,34 @@ fn gathered_fixtures(dtype: DType, route_dtype: DType) -> Vec<Fixture> {
     fixtures
 }
 
+fn down_fold_fixtures(dtype: DType, route_dtype: DType) -> Vec<Fixture> {
+    [1u32, 4]
+        .into_iter()
+        .map(|sequence| {
+            let mut program = Vec::new();
+            let stack = input(&mut program, dtype, &[4, 16, 8]);
+            let route = input(&mut program, route_dtype, &[sequence, 3]);
+            let activation = input(&mut program, dtype, &[sequence, 3, 16]);
+            let product = slotwise_gathered_expert_product(&mut program, stack, route, activation);
+            reduce_like(
+                &mut program,
+                ScalarOp::Add,
+                ReduceInit::Zero,
+                product,
+                "skio->skio",
+                "so->skio",
+            )
+            .expect("reduce appends");
+            plain(
+                &format!("slotwise down fold with combine s={sequence} sel=3"),
+                program.clone(),
+                &[],
+                vec![root_of(&program)],
+            )
+        })
+        .collect()
+}
+
 fn attention_fixture(dtype: DType) -> Fixture {
     let mut program = Vec::new();
     let leaf = |program: &mut Vec<Op>, name: &str, shape: &[u32]| {
@@ -423,6 +450,7 @@ fn extra_fixtures() -> Vec<Fixture> {
         "dense weight strides an extent-1 axis",
     ));
     fixtures.push(attention_fixture(dtype));
+    fixtures.extend(down_fold_fixtures(dtype, route_dtype));
     for format in block_formats() {
         let block = u32::from(format.elements_per_block());
         let mut program = Vec::new();
@@ -519,6 +547,116 @@ fn every_axis_classifier_assigns_the_same_role_where_it_answers_the_same_questio
     }
 }
 
+struct CpuReading {
+    row_positions: Vec<usize>,
+    leading_total: u64,
+}
+
+fn cpu_quantized_reading(reading: &Reading<'_>) -> Option<CpuReading> {
+    let mut row_positions = Vec::new();
+    let mut leading_total = 1;
+    for (position, &axis) in reading.output_axes.iter().enumerate() {
+        match (
+            reading.strided(reading.weight, axis),
+            reading.strided(1 - reading.weight, axis),
+        ) {
+            (true, false) => row_positions.push(position),
+            (true, true) => return None,
+            (false, _) => leading_total *= reading.op.extents[usize::from(axis)],
+        }
+    }
+    Some(CpuReading {
+        row_positions,
+        leading_total,
+    })
+}
+
+#[test]
+fn the_cpu_quantized_reduce_reads_rows_and_leading_from_the_ownership_reading() {
+    let mut fixtures = all_fixtures();
+    fixtures.extend(extra_fixtures());
+    let (mut both, mut selection, mut replicated, mut ownership_only) = (0, 0, 0, 0);
+    let mut disagreements = Vec::new();
+    for fixture in &fixtures {
+        let shapes = infer(&fixture.program, &fixture.symbols).expect("fixture infers");
+        let formats = leaf_formats(fixture);
+        let config = BindConfig::new(NumericPolicy::bit_exact(), true, &formats)
+            .with_fused_cached_attention(true);
+        let bound = bind_and_lower(
+            &fixture.program,
+            &shapes,
+            &fixture.outputs,
+            &config,
+            &Executes::CPU,
+        )
+        .expect("the shared stage binds the fixture");
+        for (index, op) in bound.resolved.iter().enumerate() {
+            let BoundOpKind::Reduce {
+                keep: Keep::Reduce,
+                output_axes,
+                operands,
+                ..
+            } = &op.kind
+            else {
+                continue;
+            };
+            if operands.len() != 2 {
+                continue;
+            }
+            let weight = weight_slot(op);
+            let reading = Reading {
+                op,
+                output_axes,
+                weight,
+            };
+            let (cpu, owned) = (cpu_quantized_reading(&reading), axis_ownership(op, weight));
+            let label = format!(
+                "{}#{index} cpu={} ownership={}",
+                fixture.name,
+                cpu.is_some(),
+                owned.is_some()
+            );
+            let (Some(cpu), Some(owned)) = (cpu, owned) else {
+                ownership_only += 1;
+                println!(
+                    "axis_classifier cpu one-sided {label} axes={output_axes:?} extents={:?}",
+                    op.extents
+                );
+                continue;
+            };
+            both += 1;
+            selection += usize::from(!owned.selection_axes.is_empty());
+            replicated += usize::from(!owned.replicated_positions.is_empty());
+            let unowned_extent: u64 = owned
+                .replicated_positions
+                .iter()
+                .map(|&position| op.extents[usize::from(output_axes[position])])
+                .product();
+            if cpu.row_positions != owned.feature_positions
+                || cpu.leading_total != owned.token_total * unowned_extent
+            {
+                disagreements.push(format!(
+                    "{label}: cpu rows={:?} leading={} ownership features={:?} token_total={} replicated_extent={unowned_extent}",
+                    cpu.row_positions, cpu.leading_total, owned.feature_positions, owned.token_total
+                ));
+            }
+        }
+    }
+    println!(
+        "axis_classifier cpu companion fixtures={} both={both} selection_axis_ops={selection} replicated_ops={replicated} one_sided={ownership_only}",
+        fixtures.len()
+    );
+    assert!(
+        both > 0 && selection > 0,
+        "the corpus read no selection axis"
+    );
+    assert!(
+        disagreements.is_empty(),
+        "cpu rows/leading disagree with the ownership reading:\n{}",
+        disagreements.join("\n")
+    );
+}
+
 #[cfg(feature = "cuda")]
 #[test]
 fn the_cuda_activation_row_reader_agrees_with_the_ownership_reading_over_the_corpus() {
@@ -553,7 +691,8 @@ fn the_cuda_activation_row_reader_agrees_with_the_ownership_reading_over_the_cor
             }
             two_operand += 1;
             let weight = weight_slot(op);
-            let Some(facts) = axis_ownership(op, weight) else {
+            let Some(facts) = axis_ownership(op, weight).and_then(ProductContraction::plain_roles)
+            else {
                 unowned += 1;
                 continue;
             };

@@ -11644,6 +11644,19 @@ fn gathered_quantized_matmul_program(
     k: u32,
     seq: u32,
 ) -> (Vec<Op>, NodeId) {
+    routed_quantized_program(n_experts, rows, k, seq, 0)
+}
+
+/// [`gathered_quantized_matmul_program`] with the route moving along iteration axis `route_axis`:
+/// `0` is the token axis `s`, `1` is the feature axis `o`, which the weight strides too.
+fn routed_quantized_program(
+    n_experts: u32,
+    rows: u32,
+    k: u32,
+    seq: u32,
+    route_axis: u16,
+) -> (Vec<Op>, NodeId) {
+    let route_extent = [seq, rows][usize::from(route_axis)];
     let mut program = Vec::new();
     let weight = block(
         &mut program,
@@ -11654,12 +11667,12 @@ fn gathered_quantized_matmul_program(
             Extent::Static(k),
         ],
     );
-    let route = block(&mut program, DType::INT32, &[Extent::Static(seq)]);
+    let route = block(&mut program, DType::INT32, &[Extent::Static(route_extent)]);
     let activation = f32_block(&mut program, &[Extent::Static(seq), Extent::Static(k)]);
 
     let gather_map = IndexMap::Computed {
         indices: route,
-        index_map: map::projection(3, &[0]),
+        index_map: map::projection(3, &[route_axis]),
         base: map::IndexPattern {
             iter_rank: 3,
             axes: alloc::vec![
@@ -11717,18 +11730,32 @@ fn gathered_quantized_matmul_program(
 /// mechanism check, not a tolerance check.
 #[test]
 fn evaluate_quantized_gathered_moe_weight_matches_the_routed_experts_own_matmul() {
-    use proxima_gguf::quant::q4_k::{BLOCK_BYTES, QK_K, quantize};
-
-    let n_experts: u32 = 3;
-    let rows: u32 = 4;
-    let blocks_per_row = 1;
-    let k = QK_K as u32 * blocks_per_row as u32;
-    let seq: u32 = 3;
     // token `t` routes to a DIFFERENT expert than its own position (a
     // constant or identity route could not distinguish a working gather
     // from the pre-fix constant-offset read this change closes).
-    let route_data = [2.0f32, 0.0, 1.0];
-    let expert_scales = [1.0f32, 5.0, 20.0];
+    assert_gathered_q4k_matches_routed_experts(0, 3, &[2.0, 0.0, 1.0], &[1.0, 5.0, 20.0]);
+}
+
+/// An output axis the weight strides and the route moves along, with an activation that does not
+/// stride it, is a plain cpu row: the route is read once at the leading coordinate, so every row
+/// comes from the first routed expert's slab.
+#[test]
+fn a_feature_axis_the_route_also_moves_along_is_a_cpu_row_read_from_the_first_routed_slab() {
+    assert_gathered_q4k_matches_routed_experts(1, 1, &[1.0, 0.0, 1.0, 0.0], &[1.0, 10.0]);
+}
+
+fn assert_gathered_q4k_matches_routed_experts(
+    route_axis: u16,
+    seq: u32,
+    route_data: &[f32],
+    expert_scales: &[f32],
+) {
+    use proxima_gguf::quant::q4_k::{BLOCK_BYTES, QK_K, quantize};
+
+    let n_experts = expert_scales.len() as u32;
+    let rows: u32 = 4;
+    let blocks_per_row = 1;
+    let k = QK_K as u32 * blocks_per_row as u32;
 
     let mut expert_blocks: Vec<Vec<u8>> = Vec::new();
     for (expert, &scale) in expert_scales.iter().enumerate() {
@@ -11752,13 +11779,13 @@ fn evaluate_quantized_gathered_moe_weight_matches_the_routed_experts_own_matmul(
         .map(|value| value * 2.0 - 1.0)
         .collect();
 
-    let (program, sum) = gathered_quantized_matmul_program(n_experts, rows, k, seq);
+    let (program, sum) = routed_quantized_program(n_experts, rows, k, seq, route_axis);
     let quantized_blocks = [
         QuantizedBlock::Packed {
             codec: Codec::Q4K,
             bytes: &stacked_weight,
         },
-        QuantizedBlock::Float32(&route_data),
+        QuantizedBlock::Float32(route_data),
         QuantizedBlock::Float32(&activation),
     ];
     let evaluated = evaluate_quantized(&program, &[], &quantized_blocks, &[sum])
@@ -11766,8 +11793,11 @@ fn evaluate_quantized_gathered_moe_weight_matches_the_routed_experts_own_matmul(
     let actual = evaluated.root();
     assert_eq!(actual.len(), seq as usize * rows as usize);
 
-    for (token, &route) in route_data.iter().enumerate() {
-        let expert = route as usize;
+    for token in 0..seq as usize {
+        let expert = match route_axis {
+            0 => route_data[token] as usize,
+            _ => route_data[0] as usize,
+        };
         let activation_row = &activation[token * k as usize..(token + 1) * k as usize];
         // Same codec kernel `run_reduce_quantized`'s per-position loop
         // itself calls for a `Q4K` block (`q4k-int8-dot` default-on

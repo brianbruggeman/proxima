@@ -1,5 +1,5 @@
 use super::*;
-use crate::bind::{BodyStep, BoundOperand, Layout};
+use crate::bind::{BodyStep, BoundOperand, Layout, axis_ownership};
 
 /// One `(node, expert)` key's selection history: `count` since the last
 /// [`snapshot_expert_selection_top_n`] drain, and `ema` -- updated toward
@@ -434,20 +434,20 @@ pub(super) fn run_reduce_quantized<B: Deref<Target = [f32]>>(
         .iter()
         .find(|(node, _, _, _)| *node == weight_node)
         .and_then(|(_, _, gather, _)| gather.clone());
+    // The axis roles are the shared `axis_ownership` reading every GPU backend
+    // lowers from; a read that declines (an axis both operands stride with the
+    // route, or an unreadable operand pair) is the same refusal as a shared axis.
+    let weight_slot = resolved
+        .operands()
+        .iter()
+        .position(|(node, _, _, _)| *node == weight_node)
+        .ok_or_else(shape_error)?;
+    let roles = axis_ownership(resolved, weight_slot).ok_or_else(shared_axis_error)?;
     // A reduced axis the route index varies along (the selected-expert axis of
     // a stacked down projection folded with its combine) is not part of the
     // contraction one expert slab holds: each of its positions picks its own
     // slab, and the per-slab results add into the same output row.
-    let selection_dims: Vec<u16> = axis_shape
-        .reduction_dims
-        .iter()
-        .copied()
-        .filter(|&dim| {
-            weight_gather
-                .as_ref()
-                .is_some_and(|gather| gather.index_layout.stride(dim) != 0)
-        })
-        .collect();
+    let selection_dims: Vec<u16> = roles.selection_axes.clone();
     let selection_extents: Vec<u64> = selection_dims
         .iter()
         .map(|&dim| resolved.extents[dim as usize])
@@ -500,33 +500,30 @@ pub(super) fn run_reduce_quantized<B: Deref<Target = [f32]>>(
     let mut leading_total_u64: u64 = 1;
     let mut leading_axes: Vec<u16> = Vec::new();
     let mut leading_extents: Vec<u64> = Vec::new();
-    for axis in output_axes.as_slice() {
+    for (position, axis) in output_axes.as_slice().iter().enumerate() {
         let extent = resolved.extents[*axis as usize];
-        if weight_layout.stride(*axis) != 0 {
-            if activation_layout.stride(*axis) != 0 {
-                // proxima-debugger: node35 shared-axis diagnostic -- proves
-                // which axis, extent, and operand pair triggered the
-                // conflict before removal per the debugging skill.
-                #[cfg(feature = "instrument")]
-                debug!(
-                    reduce_node = resolved.node.0,
-                    weight_node = weight_node.0,
-                    activation_node = activation_node.0,
-                    axis = *axis,
-                    extent,
-                    weight_gather_present = weight_gather.is_some(),
-                    output_axes_count = output_axes.as_slice().len() as u32,
-                    "run_reduce_quantized shared_axis_error: activation and weight both vary along the same output axis"
-                );
-                return Err(shared_axis_error());
-            }
+        if roles.feature_positions.contains(&position) {
             rows_total *= extent;
-        } else {
-            leading_total_u64 *= extent;
-            if weight_gather.is_some() {
-                leading_axes.push(*axis);
-                leading_extents.push(extent);
-            }
+            continue;
+        }
+        if roles.batch_positions.contains(&position) && weight_layout.stride(*axis) != 0 {
+            #[cfg(feature = "instrument")]
+            debug!(
+                reduce_node = resolved.node.0,
+                weight_node = weight_node.0,
+                activation_node = activation_node.0,
+                axis = *axis,
+                extent,
+                weight_gather_present = weight_gather.is_some(),
+                output_axes_count = output_axes.as_slice().len() as u32,
+                "run_reduce_quantized shared_axis_error: activation and weight both vary along the same output axis"
+            );
+            return Err(shared_axis_error());
+        }
+        leading_total_u64 *= extent;
+        if weight_gather.is_some() {
+            leading_axes.push(*axis);
+            leading_extents.push(extent);
         }
     }
     let rows = usize::try_from(rows_total).map_err(|_| shape_error())?;

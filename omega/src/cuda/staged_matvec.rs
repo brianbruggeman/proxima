@@ -5,7 +5,7 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use proxima_numeric::block_layout::BlockLayout;
-use proxima_tensor::{BoundOp, BoundOpKind, NodeId, axis_ownership};
+use proxima_tensor::{BoundOp, BoundOpKind, NodeId, ProductContraction, axis_ownership};
 
 use super::block_dot::{BlockDot, ChunkTerms, DOT_ELEMENTS, block_dot_i8};
 use super::block_quantize::consumer_missing;
@@ -352,7 +352,9 @@ fn push_activation_row_base(source: &mut String, resolved: &BoundOp, plan: &Stag
     };
     let activation_slot = plan.activation_slot;
     let (_, activation_layout, _, _) = &resolved.operands()[activation_slot];
-    let Some(facts) = axis_ownership(resolved, plan.weight_slot) else {
+    let Some(facts) =
+        axis_ownership(resolved, plan.weight_slot).and_then(ProductContraction::plain_roles)
+    else {
         return;
     };
     source.push_str("        long long act_row_element = 0;\n");
