@@ -203,14 +203,14 @@ pub(crate) struct MetalOnlyExtras {
     /// two distinct pipelines and coexist in the same binary.
     pub packed_row_block_rows_override: Option<usize>,
     /// simdgroups of one threadgroup that split one packed matvec's reduction between them,
-    /// `Some(k)` only when [`crate::msl::packed_row_geometry`] chose `k > 1`. The count is a
+    /// `Some(k)` only when `lower` wrote a split `k > 1` that [`crate::msl::packed_row_geometry`] reads. The count is a
     /// literal in the kernel text, so two ops that differ only in it must not share a pipeline,
     /// and the default `k == 1` folds no token. Carries `(split, rows_per_simdgroup)`: a split
     /// geometry's rows come from `EmitKnobs::packed_rows_ksplit` and are a literal in the kernel
     /// text too (`partial_sums[k][rows]`). Feeds the `_ks{k}r{rows}` suffix.
     pub packed_row_k_split: Option<(u8, u8)>,
     /// bytes of a block's low code plane one lane owns in the lane-run map, `Some(bytes)` only when
-    /// [`crate::msl::packed_row_lane_run`] selected one. The run is a literal in the kernel text
+    /// `lower` wrote one and the flat byte-run body renders it. The run is a literal in the kernel text
     /// (the lane-per-block map, the activation stride), so two ops that differ only in it must not
     /// share a pipeline; off folds no token, keeping every existing key byte-identical. Feeds the
     /// `_lr{bytes}` suffix beside `_ks`.

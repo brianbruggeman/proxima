@@ -6913,6 +6913,7 @@ fn packed_row_nsg2_off_leaves_the_threadgroup_width_unchanged() {
     let bound = matmul_op(4, 256, 5);
     let weight_node = bound.operands()[0].0;
     let bound = reading_packed(bound, weight_node, Codec::Q4K);
+    let bound = lowered(&bound, NumericPolicy::default(), &EmitKnobs::default());
     let quantized = bound.operand_formats().collect::<Vec<_>>();
 
     let block = packed_row_block(&bound, &quantized, &EmitKnobs::default()).expect(
@@ -6937,35 +6938,6 @@ fn packed_row_nsg2_off_leaves_the_threadgroup_width_unchanged() {
 }
 
 #[test]
-fn only_the_whole_unit_bodies_split_k() {
-    let bodies = [
-        (PackedBodySelect::FlatRendered, true),
-        (PackedBodySelect::BlockRendered, true),
-        (PackedBodySelect::Q5KGgmlPort, false),
-        (PackedBodySelect::SubBlockRendered, false),
-        (PackedBodySelect::LevelsRendered, false),
-        (PackedBodySelect::Q4_0Reference, false),
-        (PackedBodySelect::Generic, false),
-    ];
-
-    for (body, expected) in bodies {
-        assert_eq!(body.splits_k(), expected, "{body:?}");
-    }
-}
-
-#[proxima::test]
-#[case::bf16_lane_owns_a_scalar_run(Codec::BFloat16, Some(crate::sized::PACKED_ROW_SCALAR_RUN as u64))]
-#[case::f16_lane_owns_a_scalar_run(Codec::Float16, Some(crate::sized::PACKED_ROW_SCALAR_RUN as u64))]
-#[case::q8_0_lane_owns_a_whole_block(Codec::Q8_0, None)]
-#[case::q4k_lane_owns_a_whole_block(Codec::Q4K, None)]
-async fn only_a_lane_owning_a_scalar_run_has_a_k_split_unit(
-    #[case] codec: Codec,
-    #[case] expected: Option<u64>,
-) {
-    assert_eq!(packed_row_lane_unit(codec), expected, "{codec:?}");
-}
-
-#[test]
 fn a_whole_block_lane_default_geometry_is_unsplit_and_leaves_its_kernel_key_without_a_split_suffix()
 {
     let cases = [(Codec::Q8_0, 2048, 64), (Codec::Q4K, 2048, 64)];
@@ -6974,6 +6946,7 @@ fn a_whole_block_lane_default_geometry_is_unsplit_and_leaves_its_kernel_key_with
         let bound = matmul_op(1, reduction, rows);
         let weight_node = bound.operands()[0].0;
         let bound = reading_packed(bound, weight_node, codec);
+        let bound = lowered(&bound, NumericPolicy::default(), &EmitKnobs::default());
         let quantized = bound.operand_formats().collect::<Vec<_>>();
         let block = packed_row_block(&bound, &quantized, &EmitKnobs::default())
             .expect("fixture takes the row-blocked path");
@@ -7001,12 +6974,12 @@ fn lane_run_fixture() -> BoundOp {
 }
 
 #[test]
-fn a_lane_run_is_selected_only_at_k_split_one_and_only_when_the_policy_admits_both_rewrites() {
-    let bound = lane_run_fixture();
-    let quantized = bound.operand_formats().collect::<Vec<_>>();
+fn a_lane_run_is_selected_only_when_the_policy_admits_both_rewrites() {
+    let fixture = lane_run_fixture();
+    let quantized = fixture.operand_formats().collect::<Vec<_>>();
     let knobs = EmitKnobs::default().with_packed_lane_run_bytes(8);
     let block =
-        packed_row_block(&bound, &quantized, &knobs).expect("fixture takes the row-blocked path");
+        packed_row_block(&fixture, &quantized, &knobs).expect("fixture takes the row-blocked path");
     let expected = LaneRun {
         run_bytes: 8,
         lanes_per_block: 4,
@@ -7015,48 +6988,51 @@ fn a_lane_run_is_selected_only_at_k_split_one_and_only_when_the_policy_admits_bo
     };
 
     let relaxed = NumericPolicy::llama_relaxed();
+    let granted = lowered(&fixture, relaxed, &knobs);
     assert_eq!(
-        packed_row_lane_run(&bound, &block, relaxed, &knobs, 1),
+        flat_lane_run(&granted, &block, &knobs),
         Some(expected),
-        "k_split 1 under llama_relaxed"
+        "llama_relaxed"
     );
+    let refused = lowered(&fixture, NumericPolicy::default(), &knobs);
     assert_eq!(
-        packed_row_lane_run(&bound, &block, relaxed, &knobs, 2),
-        None,
-        "k_split 2 is owned by the K-split slice"
-    );
-    assert_eq!(
-        packed_row_lane_run(&bound, &block, relaxed, &knobs, 4),
-        None,
-        "k_split 4 is owned by the K-split slice"
-    );
-    assert_eq!(
-        packed_row_lane_run(&bound, &block, NumericPolicy::default(), &knobs, 1),
+        flat_lane_run(&refused, &block, &knobs),
         None,
         "bit_exact grants neither rewrite"
     );
     let off = EmitKnobs::default().with_packed_lane_run_bytes(0);
-    assert_eq!(packed_row_lane_run(&bound, &block, relaxed, &off, 1), None, "run_bytes 0 is off");
+    let unset = lowered(&fixture, relaxed, &off);
+    assert_eq!(
+        flat_lane_run(&unset, &block, &off),
+        None,
+        "run_bytes 0 is off"
+    );
 }
 
 #[test]
 fn the_packed_lane_run_knob_alone_selects_the_run_with_no_env() {
-    let bound = lane_run_fixture();
-    let quantized = bound.operand_formats().collect::<Vec<_>>();
+    let fixture = lane_run_fixture();
+    let quantized = fixture.operand_formats().collect::<Vec<_>>();
     let relaxed = NumericPolicy::llama_relaxed();
     let off = EmitKnobs::default().with_packed_lane_run_bytes(0);
     let on = EmitKnobs::default().with_packed_lane_run_bytes(8);
-    let block = packed_row_block(&bound, &quantized, &on).expect("fixture takes the row-blocked path");
+    let block =
+        packed_row_block(&fixture, &quantized, &on).expect("fixture takes the row-blocked path");
 
-    let (off_run, on_run) = temp_env::with_var("PROXIMA_PACKED_LANE_RUN_BYTES", None::<&str>, || {
-        (
-            packed_row_lane_run(&bound, &block, relaxed, &off, 1),
-            packed_row_lane_run(&bound, &block, relaxed, &on, 1),
-        )
-    });
+    let (off_run, on_run) =
+        temp_env::with_var("PROXIMA_PACKED_LANE_RUN_BYTES", None::<&str>, || {
+            (
+                flat_lane_run(&lowered(&fixture, relaxed, &off), &block, &off),
+                flat_lane_run(&lowered(&fixture, relaxed, &on), &block, &on),
+            )
+        });
 
     assert_eq!(off_run, None, "knob 0, no env: the lane-per-block map");
-    assert_eq!(on_run.map(|run| run.run_bytes), Some(8), "the knob alone selects the 8-byte run");
+    assert_eq!(
+        on_run.map(|run| run.run_bytes),
+        Some(8),
+        "the knob alone selects the 8-byte run"
+    );
 }
 
 fn level_staging_of_single_row_matvec(codec: Codec) -> LevelStaging {
@@ -13489,7 +13465,7 @@ mod tiled_gemm_kernel_text_pin {
 
 #[cfg(feature = "metal")]
 #[test]
-fn lowered_packed_row_split_and_lane_run_equal_metals_geometry_over_every_packed_format() {
+fn emitted_packed_row_split_and_lane_run_agree_with_their_keys_over_every_packed_format() {
     let policies = [NumericPolicy::default(), NumericPolicy::llama_relaxed()];
     let (mut compared, mut split_cases, mut lane_run_cases, mut neither_cases) = (0, 0, 0, 0);
     for format in Codec::every() {
@@ -13505,40 +13481,46 @@ fn lowered_packed_row_split_and_lane_run_equal_metals_geometry_over_every_packed
                     .with_packed_lane_run_bytes(lane_run);
                 let fixture = packed_row_multi_token_op(tokens, reduction, 64);
                 let weight_node = fixture.operands()[0].0;
-                let mut bound = reading_packed(fixture, weight_node, format);
-                lower(
-                    core::slice::from_mut(&mut bound),
-                    policy,
-                    &executes_for(&knobs),
-                );
+                let bound = reading_packed(fixture, weight_node, format);
                 let quantized = bound.operand_formats().collect::<Vec<_>>();
-                let Some(block) = packed_row_block(&bound, &quantized, &knobs) else {
+                if packed_row_block(&bound, &quantized, &knobs).is_none() {
                     continue;
-                };
-                let geometry = packed_row_geometry(&bound, &quantized, &block, &knobs);
-                let run = packed_row_lane_run(&bound, &block, policy, &knobs, geometry.k_split);
-                let split = (geometry.k_split > 1).then_some(geometry.k_split as u32);
-                let split_rows = split.map(|_| geometry.rows_per_simdgroup as u32);
-                let run_bytes = run.map(|run| run.run_bytes as u32);
+                }
+                let key = kernel_cache_key_with_knobs(&bound, policy, &knobs).expect("key builds");
+                let source = emit_with_knobs(&bound, policy, &knobs)
+                    .expect("kernel emits")
+                    .source;
                 let case = format!(
                     "{format:?} tokens {tokens} k {reduction} split {k_split} run {lane_run} {policy:?}"
                 );
-                assert_eq!(bound.packed_row_k_split, split, "{case}");
-                assert_eq!(bound.packed_row_k_split_rows, split_rows, "{case}");
-                assert_eq!(bound.packed_row_lane_run_bytes, run_bytes, "{case}");
+                assert_eq!(
+                    key.contains("_ks"),
+                    source.contains("partial_sums"),
+                    "the key's split token and the text's split partials agree: {case}"
+                );
+                assert_eq!(
+                    key.contains("_lr"),
+                    source.contains("sumq * d"),
+                    "the key's lane-run token and the text's run body agree: {case}"
+                );
                 compared += 1;
-                match (split, run_bytes) {
-                    (Some(_), _) => split_cases += 1,
-                    (None, Some(_)) => lane_run_cases += 1,
-                    (None, None) => neither_cases += 1,
+                match (key.contains("_ks"), key.contains("_lr")) {
+                    (true, _) => {
+                        assert!(
+                            scalar_run_read(format).is_some(),
+                            "only a scalar-run lane splits K: {case}"
+                        );
+                        split_cases += 1;
+                    }
+                    (false, true) => lane_run_cases += 1,
+                    (false, false) => neither_cases += 1,
                 }
             }
         }
     }
-    assert!(split_cases > 0, "no case split K");
-    assert!(lane_run_cases > 0, "no case chose a lane run");
-    assert!(neither_cases > 0, "no case took neither");
-    println!(
-        "PASS lowered packed row geometry equals Metal's: compared {compared}, split {split_cases}, lane run {lane_run_cases}, neither {neither_cases}"
+    assert_eq!(
+        (compared, split_cases, lane_run_cases, neither_cases),
+        (456, 16, 6, 434),
+        "the case counts recorded from the pre-slice differential test"
     );
 }

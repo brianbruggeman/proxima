@@ -80,7 +80,7 @@ pub(crate) use crate::lowering::{
 #[cfg(feature = "metal-packed-row-nsg2")]
 use crate::sized::PACKED_ROW_NSG;
 use crate::sized::SIMD_WIDTH;
-use crate::lowering::{is_plain_product_reduce, k_split_for, legacy_super_block_arm};
+use crate::lowering::{is_plain_product_reduce, legacy_super_block_arm};
 use matmul_form::{FlatBlockForm, FlatLaunch, Fold};
 pub use proxima_numeric::lane_run::LaneRun;
 use proxima_numeric::{DType, NumericPolicy, NumericRewrite, admit};

@@ -1987,9 +1987,7 @@ pub(super) fn metal_specialization(
             Some((split, rows))
         }),
         packed_row_lane_run: packed_row_block(resolved, &quantized, knobs).and_then(|block| {
-            let geometry = packed_row_geometry(resolved, &quantized, &block, knobs);
-            let run =
-                packed_row_lane_run(resolved, &block, numeric_policy, knobs, geometry.k_split)?;
+            let run = flat_lane_run(resolved, &block, knobs)?;
             u8::try_from(run.run_bytes).ok()
         }),
         packed_row_activation_cap: packed_row_block(resolved, &quantized, knobs).and_then(
@@ -4791,22 +4789,6 @@ fn level_staging_of(
     )
 }
 
-/// Whether the body `resolved` renders splits K between simdgroups. Evaluated against the
-/// process-wide expert-source switch, the same one the emitter's callers pass as
-/// `expert_source_mode`.
-fn packed_row_body_splits_k(resolved: &BoundOp, block: &PackedRowBlock, knobs: &EmitKnobs) -> bool {
-    let BoundOpKind::Reduce { reduce_op, .. } = &resolved.kind else {
-        return false;
-    };
-    PackedBodySelect::for_op(
-        resolved,
-        *reduce_op,
-        block,
-        knobs.enable_unsafe_metal_expert_sources,
-    )
-    .splits_k()
-}
-
 /// The word count of the level table `resolved`'s packed matvec stages into threadgroup memory,
 /// `None` when it reads its table in place. The one answer the kernel signature, the emitted body
 /// and the kernel identity all read.
@@ -4822,19 +4804,10 @@ pub(super) fn packed_row_level_stage_words(
     }
 }
 
-/// The elements one lane owns per sweep when it owns a short scalar run, the predicate
-/// (`scalar_run_read`) the emitter uses to pick the scalar-run body. `None` for a body whose lane
-/// owns a whole block: measured (PROXNUM-551/553), splitting K there is 1.0-2.2x slower
-/// while the scalar-run router is 2.1x faster, so only the scalar run takes a split.
-pub(super) fn packed_row_lane_unit(codec: Codec) -> Option<u64> {
-    scalar_run_read(codec).map(|_| crate::sized::PACKED_ROW_SCALAR_RUN as u64)
-}
-
-/// The geometry the body selected for this op needs, derived from the selection inputs the
-/// emitter reads. A body that splits K and whose lane owns a scalar run takes
-/// `k_split_for(K / run, SIMD_WIDTH, knobs.packed_k_split)` and, above 1, `knobs.packed_rows_ksplit` rows per
-/// simdgroup; every other body (block-per-lane included), a multi-token fold, and a non-reduce op
-/// keep the codec's rows and a split of 1.
+/// The geometry the body selected for this op needs. The K split and its rows per simdgroup are
+/// the ones `lower` wrote onto `resolved`
+/// (`packed_row_k_split`, `packed_row_k_split_rows`); an op without a split keeps the codec's
+/// rows and a split of 1.
 pub(crate) fn packed_row_geometry(
     resolved: &BoundOp,
     quantized: &[Option<Codec>],
@@ -4847,22 +4820,19 @@ pub(crate) fn packed_row_geometry(
         k_split: 1,
         level_staging: level_staging_of(resolved, quantized, block, rows_per_simdgroup, knobs),
     };
-    let splits = packed_row_block_token_total(block, &resolved.extents) <= 1
-        && quantized[block.weight] == Some(block.codec)
-        && packed_row_body_splits_k(resolved, block, knobs);
-    let Some(unit) = packed_row_lane_unit(block.codec).filter(|&unit| splits && unit > 0) else {
-        return whole;
-    };
-    let units = resolved.extents[block.reduce_dim] / unit;
-    let k_split = k_split_for(units, SIMD_WIDTH, knobs.packed_k_split) as usize;
-    if k_split > 1 {
-        PackedRowGeometry {
-            rows_per_simdgroup: knobs.packed_rows_ksplit,
-            k_split,
-            level_staging: LevelStaging::InPlace,
-        }
-    } else {
-        whole
+    match (
+        resolved.packed_row_k_split,
+        resolved.packed_row_k_split_rows,
+    ) {
+        (Some(split), Some(rows)) => match (usize::try_from(split), usize::try_from(rows)) {
+            (Ok(k_split), Ok(rows_per_simdgroup)) if k_split > 1 => PackedRowGeometry {
+                rows_per_simdgroup,
+                k_split,
+                level_staging: LevelStaging::InPlace,
+            },
+            _ => whole,
+        },
+        _ => whole,
     }
 }
 
@@ -4870,21 +4840,14 @@ pub(crate) fn packed_row_geometry(
 /// answer the emitted body ([`push_packed_row_blocked_body`]) and the kernel identity
 /// ([`metal_specialization`]'s `_lr` token) both read, so the key and the text cannot disagree.
 ///
-/// `Some` only when every condition holds: [`EmitKnobs::packed_lane_run_bytes`] (the env
-/// `PROXIMA_PACKED_LANE_RUN_BYTES` parsed into it by `EmitKnobs::from_env`) names a run; the body is the flat byte-run one the run renders in
-/// ([`PackedBodySelect::FlatRendered`]) at one activation row; [`LaneRun::derive`] accepts the
-/// layout; `policy` admits both [`NumericRewrite::DequantScaleFactoring`] (the scale moves out of
-/// the term) and [`NumericRewrite::TreeReduce`] (the block sum becomes independent partials); and
-/// `k_split == 1`, because splitting K on the run unit is not rendered. No codec is named: the
-/// layout decides.
-pub(crate) fn packed_row_lane_run(
+/// `Some` only when `lower` wrote `packed_row_lane_run_bytes` (the knob, both numeric grants, no K
+/// split, one activation row) and the body Metal selects is the flat byte-run one the run renders
+/// in ([`PackedBodySelect::FlatRendered`]), which `expert_source_mode` can veto.
+pub(super) fn flat_lane_run(
     resolved: &BoundOp,
     block: &PackedRowBlock,
-    policy: NumericPolicy,
     knobs: &EmitKnobs,
-    k_split: usize,
 ) -> Option<LaneRun> {
-    let run_bytes = knobs.packed_lane_run_bytes;
     let BoundOpKind::Reduce { reduce_op, .. } = &resolved.kind else {
         return None;
     };
@@ -4894,16 +4857,8 @@ pub(crate) fn packed_row_lane_run(
         block,
         knobs.enable_unsafe_metal_expert_sources,
     ) == PackedBodySelect::FlatRendered;
-    let admitted = admit(policy, NumericRewrite::DequantScaleFactoring).is_ok()
-        && admit(policy, NumericRewrite::TreeReduce).is_ok();
-    let selectable = run_bytes > 0
-        && flat
-        && admitted
-        && k_split == 1
-        && packed_row_block_token_total(block, &resolved.extents) <= 1;
-    selectable
-        .then(|| LaneRun::derive(&block.codec.block_layout()?, run_bytes))
-        .flatten()
+    let run_bytes = usize::try_from(resolved.packed_row_lane_run_bytes.filter(|_| flat)?).ok()?;
+    LaneRun::derive(&block.codec.block_layout()?, run_bytes)
 }
 
 /// Public diagnostic seam for `classify_dense_batched_gemm` -- same shape

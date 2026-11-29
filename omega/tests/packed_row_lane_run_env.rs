@@ -1,7 +1,7 @@
 //! `PROXIMA_PACKED_LANE_RUN_BYTES` A/B switch on the packed matvec's lane map. Its own binary so the
 //! env mutation below cannot race any other test's emit; every body runs under `temp_env::with_var`.
 //! The key is read through `omega::plan(..).kernel_keys()`, the text from `omega::emit`; both are
-//! public. Teaching pointers: the selection is `msl::packed_row_lane_run`, the render is
+//! public. Teaching pointers: the selection is `lower`'s `packed_row_lane_run_bytes`, the render is
 //! `FlatBlockForm::matvec_msl` under a `LaneRun`, the token is `MetalOnlyExtras::packed_row_lane_run`.
 #![cfg(all(
     feature = "metal",
