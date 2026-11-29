@@ -1937,9 +1937,8 @@ fn the_full_mistral_cached_forward_runs_on_cuda_at_cpu_parity() {
 /// broadcast-reduce epilogue site (RMSNorm's own row-mean-square fold is the
 /// first, already covered by [`the_full_mistral_cached_forward_runs_on_cuda_at_cpu_parity`])
 /// with a narrower per-head reduction extent than the row-wide RMSNorm case.
-/// Needs `reduce-epilogue-fusion` to actually bind a non-identity
-/// `epilogue_broadcast_axes` at all -- run with
-/// `--features cpu,cuda-backend,reduce-epilogue-fusion`.
+/// Needs the `Form::ReduceEpilogue` grant to actually bind a non-identity
+/// `epilogue_broadcast_axes` at all -- the CPU `Executes` grants it.
 #[test]
 fn the_qwen3_gqa_qk_norm_forward_runs_on_cuda_at_cpu_parity() {
     let (program, symbols, roots, owned) = qwen3_gqa_qk_norm_forward_fixture(1, 0);

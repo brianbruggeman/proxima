@@ -5,18 +5,13 @@
 //! three `kv-capacity-bucket` paddings that test sweeps: 0, 1, and 5 rows
 //! past the merged `cached_len + new_count` length.
 //!
-//! With `reduce-epilogue-fusion` compiled into both `proxima-tensor` (via
-//! this crate's own passthrough feature) and `omega`, `bind`'s post-pass
+//! Because the CPU `Executes` grants `Form::ReduceEpilogue`, `bind`'s post-pass
 //! fuses at least one `Reduce`'s elementwise consumer into its epilogue on
 //! this program (`docs/discipline.md`'s own census: 4/layer -- `global_max`,
 //! `residual1`, `ffn_hidden`, `x_next`), so this test also asserts that
 //! actually happened rather than silently passing on an unfused program.
 
-#![cfg(all(
-    feature = "metal",
-    feature = "reduce-epilogue-fusion",
-    target_os = "macos"
-))]
+#![cfg(all(feature = "metal", target_os = "macos"))]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use proxima_tensor::cpu::evaluate_quantized_named_with_scratch;
@@ -60,7 +55,7 @@ fn assert_parity_at_padding(padding: u64) {
         .expect("single-range padded fixture binds");
     assert!(
         epilogued_reduce_count(&resolved) > 0,
-        "padding={padding}: reduce-epilogue-fusion is compiled in but fused nothing on \
+        "padding={padding}: the Form::ReduceEpilogue grant fused nothing on \
          the real single-range program -- either the fixture no longer carries a fusable \
          reduce+elementwise pair or the fusion pass regressed"
     );
@@ -291,7 +286,7 @@ fn the_rmsnorm_broadcast_epilogue_holds_parity_on_a_real_hidden_width() {
         .expect("rmsnorm program binds with fusion");
     assert!(
         epilogued_reduce_count(&resolved) > 0,
-        "reduce-epilogue-fusion is compiled in but fused nothing on the standalone rmsnorm \
+        "the Form::ReduceEpilogue grant fused nothing on the standalone rmsnorm \
          program -- the broadcast-reduce candidate match regressed"
     );
 

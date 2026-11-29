@@ -531,8 +531,8 @@ pub enum BoundOpKind {
         /// `element_body` already uses for "nothing fused into the prologue
         /// either" (`build_reduce_op`'s own default).
         ///
-        /// This module's own fusion rule (`reduce-epilogue-fusion`,
-        /// default-off): an `Elementwise` consumer of this fold absorbs into
+        /// This module's own fusion rule (reduce-epilogue fusion,
+        /// decided by the `Form::ReduceEpilogue` grant): an `Elementwise` consumer of this fold absorbs into
         /// `epilogue_body`/`epilogue_operands` — and the fold's own `node`
         /// is REPLACED by the consumer's `NodeId` (the fused op now answers
         /// for the consumer's own identity, which is exactly what "a

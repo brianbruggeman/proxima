@@ -106,7 +106,7 @@ matrix=(
     "proxima-omega:metal-gathered-packed-row,metal-q4_0-native,metal-horizontal-merge"
     "proxima-tensor:std,instrument"
     "proxima-tensor:std,gated-delta-net-fusion"
-    "proxima-tensor:std,reduce-epilogue-fusion,identity-copy-alias,moe-stacked-combine,epilogue-profile-probe,kv-capacity-bucket"
+    "proxima-tensor:std,identity-copy-alias,moe-stacked-combine,epilogue-profile-probe,kv-capacity-bucket"
     "proxima-model-interop:std,slow-tests"
     "proxima-model-interop:std,host-checkpoints"
     "proxima-model-interop:std,metal,instrument,metal-attn-variants,metal-reduction-literal"

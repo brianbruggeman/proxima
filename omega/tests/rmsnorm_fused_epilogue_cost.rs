@@ -39,12 +39,7 @@
 //! text `omega::msl::emit` produces, never hand-rewritten MSL fed to the GPU
 //! driver itself this slice (the emitter is not touched here).
 
-#![cfg(all(
-    feature = "metal",
-    feature = "reduce-epilogue-fusion",
-    feature = "instrument",
-    target_os = "macos"
-))]
+#![cfg(all(feature = "metal", feature = "instrument", target_os = "macos"))]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::time::Instant;

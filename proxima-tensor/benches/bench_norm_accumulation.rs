@@ -4,9 +4,8 @@
 //! squares widened into an f64 fold, divided by an f64 count and narrowed,
 //! ggml-cpu's `rms_norm_f32` (ops.cpp:3957-3964). Both arms bind through the
 //! same `evaluate_quantized_with_scratch` with a warm pool, so the delta is
-//! the accumulation path alone. Run with and without `--all-features`: with
-//! `reduce-epilogue-fusion` each arm is one fused reduce, without it the f64
-//! arm runs through the island.
+//! the accumulation path alone. Each arm is one fused reduce because the CPU
+//! `Executes` grants `Form::ReduceEpilogue`.
 //!
 //! `CARGO_TARGET_DIR=<scratch> cargo bench -p proxima-tensor --bench bench_norm_accumulation`
 

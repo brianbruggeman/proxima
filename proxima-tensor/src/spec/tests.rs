@@ -8606,14 +8606,10 @@ fn the_rule_census_reconciles_against_the_measured_mistral_forward_split() {
         proxima_numeric::NumericPolicy::default(),
     )
     .expect("the program binds");
-    // `reduce-epilogue-fusion` is a bind-time REWRITE gated only by this
-    // crate feature (`bind::bind_with_fusion`'s own doc: it "runs
-    // unconditionally after this ... gated only by the crate feature"),
-    // not by the `fuse_cached_attention` bool this call passes `false`
-    // for -- so `bound` above already carries the epilogue-fused shape
-    // whenever this feature is compiled in, and every count below that
-    // depends on it must be read per-feature, never pinned to one number.
-    #[cfg(feature = "reduce-epilogue-fusion")]
+    // reduce-epilogue fusion is a bind-time REWRITE gated only by the
+    // backend's `Form::ReduceEpilogue` grant (CPU grants it), not by the
+    // `fuse_cached_attention` bool this call passes `false` for -- so
+    // `bound` above already carries the epilogue-fused shape.
     let epilogued_reduce_count = bound
         .iter()
         .filter(|op| {
@@ -8663,7 +8659,6 @@ fn the_rule_census_reconciles_against_the_measured_mistral_forward_split() {
     // pattern -- the per-round/per-layer shape is not decomposed further
     // here; the fixpoint's own termination (bounded by `resolved.len()`,
     // same function doc) is what this assert now pins.
-    #[cfg(feature = "reduce-epilogue-fusion")]
     assert_eq!(
         epilogued_reduce_count, 257,
         "reduce-epilogue-fusion's fixpoint loop must absorb exactly 257 reduces on this \
@@ -9239,34 +9234,12 @@ fn the_rule_census_reconciles_against_the_measured_mistral_forward_split() {
     // 243/244, ... 2998/2999) -- 2 x 32 = 64 nodes, exactly the delta.
     // Neither node is a requested output, so the rule's own output guard
     // never blocks the fold.
-    #[cfg(all(
-        not(feature = "reduce-epilogue-fusion"),
-        not(feature = "identity-copy-alias")
-    ))]
-    assert_eq!(
-        materialized_elementwise_nodes.len(),
-        547,
-        "the materialized-elementwise set must have exactly 547 members, matching the bound count"
-    );
-    #[cfg(all(
-        not(feature = "reduce-epilogue-fusion"),
-        feature = "identity-copy-alias"
-    ))]
-    assert_eq!(
-        materialized_elementwise_nodes.len(),
-        547 - 64,
-        "483 = 547 unfused elementwise BoundOps minus the 64 identity-copy-alias folds \
-         (2/layer x 32 layers) -- see this assert's own doc above"
-    );
-    // MEASURED (this debug session, `reduce-epilogue-fusion` alone): 290 =
+    // MEASURED (this debug session, reduce-epilogue fusion alone): 290 =
     // 547 - 257, the real fixpoint absorption count from
     // `epilogued_reduce_count`'s own assert above, not the stale 128. Each
     // absorption converts exactly one `Elementwise`-kind consumer into the
     // fused `Reduce`'s own kind, so `elementwise` drops by the same 257.
-    #[cfg(all(
-        feature = "reduce-epilogue-fusion",
-        not(feature = "identity-copy-alias")
-    ))]
+    #[cfg(not(feature = "identity-copy-alias"))]
     assert_eq!(
         materialized_elementwise_nodes.len(),
         547 - 257,
@@ -9282,7 +9255,7 @@ fn the_rule_census_reconciles_against_the_measured_mistral_forward_split() {
     // the 257 epilogue-absorbed reduces/consumers) -- confirmed by
     // 547 - 257 - 64 == 226 and 1195 - 257 - 64 == 874 both landing exactly
     // on the measured totals below, with no remainder to explain.
-    #[cfg(all(feature = "reduce-epilogue-fusion", feature = "identity-copy-alias"))]
+    #[cfg(feature = "identity-copy-alias")]
     assert_eq!(
         materialized_elementwise_nodes.len(),
         547 - 257 - 64,
@@ -9342,37 +9315,14 @@ fn the_rule_census_reconciles_against_the_measured_mistral_forward_split() {
     // `Op::Constant` no `outputs` entry reads (see `constant`'s own
     // count below, 36 not 37) -- previously bound and left as dead
     // weight in `bound`, now never bound at all.
-    #[cfg(all(
-        not(feature = "reduce-epilogue-fusion"),
-        not(feature = "identity-copy-alias")
-    ))]
-    assert_eq!(
-        total, 1195,
-        "total BoundOps must match the measured forward"
-    );
-    // MEASURED (this debug session): 1131 = 1195 - 64, the same 64
-    // identity-copy-alias folds as `materialized_elementwise_nodes`'s own
-    // assert above -- each fold removes one whole `BoundOp` from `bound`.
-    #[cfg(all(
-        not(feature = "reduce-epilogue-fusion"),
-        feature = "identity-copy-alias"
-    ))]
-    assert_eq!(
-        total,
-        1195 - 64,
-        "1131 = 1195 unfused total minus the 64 identity-copy-alias folds (2/layer x 32 layers)"
-    );
-    #[cfg(all(
-        feature = "reduce-epilogue-fusion",
-        not(feature = "identity-copy-alias")
-    ))]
+    #[cfg(not(feature = "identity-copy-alias"))]
     assert_eq!(
         total,
         1195 - 257,
-        "938 = 1195 unfused total minus the 257 reduce-epilogue-fusion fixpoint \
+        "938 = 1195 unfused total minus the 257 reduce-epilogue fixpoint \
          absorptions -- see epilogued_reduce_count's own assert above"
     );
-    #[cfg(all(feature = "reduce-epilogue-fusion", feature = "identity-copy-alias"))]
+    #[cfg(feature = "identity-copy-alias")]
     assert_eq!(
         total,
         1195 - 257 - 64,
@@ -9389,35 +9339,14 @@ fn the_rule_census_reconciles_against_the_measured_mistral_forward_split() {
          unaffected by reduce-epilogue-fusion -- an absorbed reduce keeps its \
          BoundOpKind::Reduce kind, it only gains a non-default epilogue"
     );
-    #[cfg(all(
-        not(feature = "reduce-epilogue-fusion"),
-        not(feature = "identity-copy-alias")
-    ))]
-    assert_eq!(
-        elementwise, 547,
-        "elementwise BoundOps must match the measured forward"
-    );
-    #[cfg(all(
-        not(feature = "reduce-epilogue-fusion"),
-        feature = "identity-copy-alias"
-    ))]
-    assert_eq!(
-        elementwise,
-        547 - 64,
-        "483 = 547 unfused elementwise BoundOps minus the 64 identity-copy-alias folds \
-         (2/layer x 32 layers) -- see materialized_elementwise_nodes's own assert above"
-    );
-    #[cfg(all(
-        feature = "reduce-epilogue-fusion",
-        not(feature = "identity-copy-alias")
-    ))]
+    #[cfg(not(feature = "identity-copy-alias"))]
     assert_eq!(
         elementwise,
         547 - 257,
-        "290 = 547 unfused elementwise BoundOps minus the 257 reduce-epilogue-fusion \
+        "290 = 547 unfused elementwise BoundOps minus the 257 reduce-epilogue \
          fixpoint absorptions -- see epilogued_reduce_count's own assert above"
     );
-    #[cfg(all(feature = "reduce-epilogue-fusion", feature = "identity-copy-alias"))]
+    #[cfg(feature = "identity-copy-alias")]
     assert_eq!(
         elementwise,
         547 - 257 - 64,
@@ -9478,29 +9407,18 @@ fn the_rule_census_reconciles_against_the_measured_mistral_forward_split() {
         // into this fused count too, since `fused` is bound from the
         // identical `program`/`outputs` pair; this literal was simply never
         // updated when that fix landed.
-        #[cfg(not(feature = "reduce-epilogue-fusion"))]
-        assert_eq!(
-            fused.len(),
-            619,
-            "fused total must be 619 on this program -- 1195 unfused (ROW 541 bind_plain \
-             reachable-only) minus 576 BoundOps absorbed across the 32 CachedAttention \
-             fusions (18 each); re-measure via the `rule_census fused_total=` println above \
-             if the fusion rewrite's own absorption count changes"
-        );
         // MEASURED (`rule_census fused_total=458`, identical with
-        // `identity-copy-alias` compiled in or out): reduce-epilogue-fusion
+        // `identity-copy-alias` compiled in or out): reduce-epilogue fusion
         // and CachedAttention fusion overlap here -- CachedAttention already
-        // absorbs many of the same per-layer reduces reduce-epilogue-fusion
+        // absorbs many of the same per-layer reduces reduce-epilogue fusion
         // would also target, so this does NOT decompose as
         // `619 - 257 == 362` (the disjoint-candidate arithmetic that held
         // for the unfused `bound` census above); 458 is taken directly from
         // measurement, not derived.
-        #[cfg(feature = "reduce-epilogue-fusion")]
         assert_eq!(
             fused.len(),
             458,
-            "fused total must be 458 on this program once reduce-epilogue-fusion is \
-             compiled in (identity-copy-alias makes no further difference here) -- \
+            "fused total must be 458 on this program (identity-copy-alias makes no further difference here) -- \
              re-measure via the `rule_census fused_total=` println above if either \
              fusion rewrite's own absorption count changes"
         );
@@ -9580,7 +9498,6 @@ fn paired_gate_up_reduce_removes_one_reduce_per_layer_relative_to_the_baseline()
          two independent reduces collapsing into one paired reduce"
     );
 
-    #[cfg(feature = "reduce-epilogue-fusion")]
     {
         let baseline_epilogued = baseline_bound
             .iter()

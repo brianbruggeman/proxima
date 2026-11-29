@@ -417,10 +417,7 @@ fn topological_order_by_read_sources_moves_a_late_producer_ahead_of_its_consumer
 /// raw-`Op`-shaped census in `reduce_epilogue_candidates` proposed but
 /// that never applied because cached-attention fusion had already
 /// absorbed one side of the pair).
-#[cfg(all(
-    feature = "reduce-epilogue-fusion",
-    feature = "cached-attention-streaming"
-))]
+#[cfg(feature = "cached-attention-streaming")]
 fn count_fused_epilogues(bound: &[BoundOp]) -> usize {
     bound
         .iter()
@@ -461,7 +458,7 @@ fn cached_attention_rewrite_replaces_the_bound_attention_subgraph() {
         25 + widened,
         "fixture cached-attention-only fused bound operation count"
     );
-    // `reduce-epilogue-fusion` is a second, independent bind-time pass
+    // reduce-epilogue fusion (the `Form::ReduceEpilogue` grant) is a second, independent bind-time pass
     // that runs after the cached-attention rewrite this test targets,
     // additionally folding an epilogue-eligible Elementwise into its
     // Reduce whenever the feature is compiled in. Asserting the relation
@@ -470,20 +467,12 @@ fn cached_attention_rewrite_replaces_the_bound_attention_subgraph() {
     // this honest across that feature's on/off states instead of
     // silently asserting the pre-epilogue number under both (the defect
     // this row fixes: `docs/discipline.md` for the mechanism).
-    #[cfg(feature = "reduce-epilogue-fusion")]
     assert_eq!(
         cached_only.len() - rewritten.len(),
         count_fused_epilogues(&rewritten) + widened,
         "every bound op the reduce-epilogue pass removed corresponds to \
          one reduce in the rewritten program that actually carries a \
          fused epilogue"
-    );
-    #[cfg(not(feature = "reduce-epilogue-fusion"))]
-    assert_eq!(
-        rewritten.len(),
-        cached_only.len(),
-        "reduce-epilogue-fusion is compiled out; the cached-attention-only \
-         count is final"
     );
     assert_eq!(
         rewritten
@@ -517,23 +506,12 @@ fn cached_attention_rewrite_replaces_the_bound_attention_subgraph() {
 /// assertion below is the mechanical guard that the count does not
 /// silently drift once this is landed as a real (non-throwaway) test.
 ///
-/// Gated on `reduce-epilogue-fusion` (the feature `bind()` actually
-/// consults before folding a post-reduce tail into its `Reduce`'s
-/// `epilogue_body` -- neither feature is in this crate's own `default`
-/// set, see `Cargo.toml`) AND `cached-attention-streaming` (the rewrite
-/// whose bound subgraph this test counts).
-/// Ungated, this test asserted the FUSED count (28) against whatever
-/// `bind()` produces under the ambient feature set of the invoking
-/// `cargo`/`nextest` command -- silently unfused (37 ops, not even the
-/// pre-fusion baseline of 34, because `edbf2d90`'s slot-discovery fix now
-/// also folds shapes the old literal-slot admission never recognized)
-/// any time `reduce-epilogue-fusion` was not separately requested, which
-/// is every default invocation this crate's own gate script runs.
+/// Gated on `cached-attention-streaming` (the rewrite whose bound subgraph
+/// this test counts). `bind()` folds a post-reduce tail into its `Reduce`'s
+/// `epilogue_body` because the CPU `Executes` grants `Form::ReduceEpilogue`,
+/// so the FUSED count (28) holds under every feature set.
 #[test]
-#[cfg(all(
-    feature = "reduce-epilogue-fusion",
-    feature = "cached-attention-streaming"
-))]
+#[cfg(feature = "cached-attention-streaming")]
 fn row_364_per_layer_bound_op_list() {
     let (program, logits, roots, _duplicate_head_scratch) =
         crate::spec::gqa_single_range_cached_forward_program(
@@ -748,7 +726,7 @@ fn moe_topk_fusion_keeps_the_cached_attention_ops_of_a_moe_decoder() {
 /// raw-`Op` count would suggest, because `BoundOpBuilder` already fuses
 /// several of the unfused chain's `Elementwise` nodes into their
 /// consuming `Reduce` before this matcher ever runs. When
-/// `reduce-epilogue-fusion` is also compiled in, a second independent
+/// the `Form::ReduceEpilogue` grant is present, a second independent
 /// bind-time pass additionally folds 96 epilogue-eligible reduces on top
 /// of that (`619 -> 523`). The expected count below is checked against
 /// `count_fused_epilogues`'s own read of which `rewritten` reduces
@@ -815,20 +793,12 @@ fn single_range_cached_attention_fuses_one_step_per_layer_on_the_real_openchat_s
         619 + widened,
         "openchat-shaped single-range cached-attention-only fused bound operation count"
     );
-    #[cfg(feature = "reduce-epilogue-fusion")]
     assert_eq!(
         cached_only.len() - rewritten.len(),
         count_fused_epilogues(&rewritten) + widened,
         "every bound op the reduce-epilogue pass removed corresponds to \
          one reduce in the rewritten program that actually carries a \
          fused epilogue"
-    );
-    #[cfg(not(feature = "reduce-epilogue-fusion"))]
-    assert_eq!(
-        rewritten.len(),
-        cached_only.len(),
-        "reduce-epilogue-fusion is compiled out; the cached-attention-only \
-         count is final"
     );
     assert_eq!(
         rewritten
@@ -3646,7 +3616,6 @@ fn a_non_equal_mask_chain_declines_and_binds_as_a_reduce() {
     );
 }
 
-#[cfg(feature = "reduce-epilogue-fusion")]
 mod reduce_epilogue_fusion_tests {
     use core::pin::pin;
     use core::task::{Context, Poll, Waker};
@@ -3800,8 +3769,8 @@ mod reduce_epilogue_fusion_tests {
     /// of re-binding internally the way [`crate::cpu::evaluate`] does
     /// ([`crate::cpu::evaluate`]'s own `prepare` calls `bind::bind`
     /// unconditionally, so it can never produce the un-epilogued half of
-    /// this comparison once the `reduce-epilogue-fusion` feature is
-    /// compiled in).
+    /// this comparison, since the CPU `Executes` grants
+    /// `Form::ReduceEpilogue`).
     fn run_resolved(
         program_len: usize,
         resolved: &[BoundOp],
@@ -4026,7 +3995,7 @@ mod reduce_epilogue_fusion_tests {
     /// The real openchat-3.5/Mistral-7B single-range fixture (same
     /// shape as `single_range_cached_attention_fuses_one_step_per_
     /// layer_on_the_real_openchat_shape` above) with BOTH
-    /// `cached-attention-streaming` and `reduce-epilogue-fusion` on.
+    /// `cached-attention-streaming` on and the `Form::ReduceEpilogue` grant.
     /// MEASURED, not derived: printed once via the per-kind buckets
     /// below so a future re-run can diff against this row's own
     /// numbers without re-deriving them from the dispatch census.
@@ -4092,7 +4061,7 @@ mod reduce_epilogue_fusion_tests {
         );
         assert!(
             with_epilogue.len() < attention_only.len(),
-            "reduce-epilogue-fusion must remove at least one bound op vs cached-attention alone"
+            "the Form::ReduceEpilogue grant must remove at least one bound op vs cached-attention alone"
         );
         assert!(
             epilogue_count > 0,
@@ -4121,7 +4090,7 @@ mod reduce_epilogue_fusion_tests {
         assert_eq!(
             with_epilogue.len(),
             458,
-            "reduce-epilogue-fusion's own op count regressed from the measured 458"
+            "the reduce-epilogue fusion's own op count regressed from the measured 458"
         );
     }
 
@@ -4478,7 +4447,7 @@ mod reduce_epilogue_fusion_tests {
 
     /// RMSNorm's broadcast-reduce epilogue, bit-for-bit: `bind_plain`
     /// (no fusion at all — every op materializes standalone, the ground
-    /// truth) against `bind` (`reduce-epilogue-fusion` on) at both a
+    /// truth) against `bind` (the `Form::ReduceEpilogue` grant) at both a
     /// single-token (`[1, 4096]`) and a multi-token (`[7, 4096]`) shape —
     /// real BGE/Mistral hidden width, real-valued input from
     /// [`Lcg`], never the all-ones/all-zeros fixture that hides a
@@ -7651,27 +7620,19 @@ fn only_an_f32_to_f64_widen_folds_into_a_reduce_as_its_accumulator() {
             }
             _ => Vec::new(),
         };
-        if cfg!(feature = "reduce-epilogue-fusion") {
-            assert_eq!(
-                (fold.node, fold.dtype, epilogue_ops.as_slice()),
-                (
-                    island.narrowed,
-                    DType::FLOAT32,
-                    [ScalarOp::Identity, ScalarOp::Divide, ScalarOp::Identity].as_slice()
-                ),
-                "the f64 divide and the narrow merge onto the fold, narrow kept, bound {bound:#?}"
-            );
-        } else {
-            assert!(
-                bound_nodes.contains(&island.sum) && bound_nodes.contains(&island.mean),
-                "unmerged, the f64 sum and mean bind as their own ops, bound {bound:#?}"
-            );
-        }
+        assert_eq!(
+            (fold.node, fold.dtype, epilogue_ops.as_slice()),
+            (
+                island.narrowed,
+                DType::FLOAT32,
+                [ScalarOp::Identity, ScalarOp::Divide, ScalarOp::Identity].as_slice()
+            ),
+            "the f64 divide and the narrow merge onto the fold, narrow kept, bound {bound:#?}"
+        );
         assert!(!bound_nodes.contains(&island.input));
     }
 }
 
-#[cfg(feature = "reduce-epilogue-fusion")]
 fn mean_of_rows(dtype: DType) -> (Vec<Op>, NodeId) {
     use crate::op::{Extent, Keep, Reduce, ReduceInit, append};
 
@@ -7722,7 +7683,6 @@ fn mean_of_rows(dtype: DType) -> (Vec<Op>, NodeId) {
     (program, mean)
 }
 
-#[cfg(feature = "reduce-epilogue-fusion")]
 #[test]
 fn half_precision_reduce_epilogues_still_merge_and_f64_ones_never_do() {
     for (dtype, merged) in [
@@ -7807,15 +7767,10 @@ fn a_narrowing_policy_binds_the_f64_island_as_one_f32_chain() {
     assert_eq!(accumulators(&gpu), [DType::FLOAT32], "{gpu:#?}");
     assert!(cpu.iter().any(|op| op.dtype == DType::FLOAT64), "{cpu:#?}");
     assert!(gpu.iter().all(|op| op.dtype == DType::FLOAT32), "{gpu:#?}");
-    let widened_extra = if cfg!(feature = "reduce-epilogue-fusion") {
-        0
-    } else {
-        1
-    };
     assert_eq!(
         cpu.len(),
-        gpu.len() + widened_extra,
-        "merged, the widened island binds as many ops as the narrowed one; unmerged the f64 divide is one more, cpu {cpu:#?} gpu {gpu:#?}"
+        gpu.len(),
+        "merged, the widened island binds as many ops as the narrowed one, cpu {cpu:#?} gpu {gpu:#?}"
     );
 }
 
@@ -8856,13 +8811,10 @@ mod bound_graph_golden {
     }
 
     /// The grant decides the form: a grant holding `Form::ReduceEpilogue`
-    /// folds the reduce epilogue when the crate compiles the pass in
-    /// (`reduce-epilogue-fusion`), and that bound graph has its own goldens.
-    /// Every golden above binds under a grant WITHOUT the form, so it is
-    /// the same bound graph whether or not the feature is on. The fused
-    /// goldens exist only where the pass does. Constants recorded from the
-    /// `actual (...)` half of `assert_golden`'s own failure message.
-    #[cfg(feature = "reduce-epilogue-fusion")]
+    /// folds the reduce epilogue, and that bound graph has its own goldens.
+    /// Every golden above binds under a grant WITHOUT the form. Constants
+    /// recorded from the `actual (...)` half of `assert_golden`'s own
+    /// failure message.
     mod reduce_epilogue_granted {
         use super::*;
 

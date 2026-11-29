@@ -51,15 +51,6 @@ moe-stacked-experts = ["proxima-tensor/moe-stacked-experts"]
 # `bind_with_top_fraction`, so a rank-count top-fraction mask at or above
 # `selection.top_fraction_min_rows` lowers to the selection kernel instead of the plain expression.
 top-fraction-fusion = ["proxima-tensor/top-fraction-fusion"]
-# Default-off passthrough to `proxima-tensor/reduce-epilogue-fusion` (the
-# `BoundOpKind::Reduce::epilogue_body`/`epilogue_operands` bind-time fusion
-# pass) -- same shape as `cached-attention-streaming` above. `crate::msl`'s
-# reduce renderers read `epilogue_body`/`epilogue_operands` unconditionally
-# (those fields exist on `BoundOpKind::Reduce` regardless of this feature),
-# so this flag's only effect is whether `proxima-tensor::bind` ever produces
-# a non-identity one; `wgsl`/`cuda` reject a non-identity epilogue with
-# `EmitError::UnsupportedOpKind`/`CudaUnsupportedOpKind` until they render it.
-reduce-epilogue-fusion = ["proxima-tensor/reduce-epilogue-fusion"]
 # Default-off passthrough to `proxima-tensor/identity-copy-alias` (drops
 # pure-copy identity dispatches by redirecting readers at the source buffer)
 # -- same disciplined-component firewall as `gated-delta-net-fusion`/
@@ -138,14 +129,6 @@ metal-core = ["alloc"]
 # instead of a build-time feature (cargo could not express "metal without
 # it"), so both arms are reachable from one build -- see that type's own doc
 # for the current default and rationale.
-# `reduce-epilogue-fusion` joins per the owner's less-work rule: the fusion
-# rewrite folds 3 of the 4 epilogued reduces per layer into their reduce
-# (`BoundOpKind::Reduce::epilogue_body`) on the real openchat cached-decode
-# oracle -- `emit_calls` 616 -> 520, `barriers` 419 -> 323, `generated_text`
-# identical ("Here is a simple Python function that returns"), `plan_hits`
-# unchanged at 5. Same less-work rule as `cached-attention-streaming` above:
-# output identical, real reduction in work, ships default-on without waiting
-# on a wall-clock delta.
 # `metal-packed-row-nsg2` joins per ROW 311's quiet llama-diff bake-off: 2
 # simdgroups/threadgroup (matching llama.cpp's `N_SG_Q4_K=2`) halves the
 # packed-row matvec threadgroup count at every shape (`packed_row_nsg_factor`
@@ -200,7 +183,6 @@ metal = [
     "metal-wide-cooperative-reduce",
     "metal-plan-stable-buffers",
     "cached-attention-streaming",
-    "reduce-epilogue-fusion",
     "metal-packed-row-nsg2",
     "metal-tiled-gemm",
     "metal-grouped-gemm",

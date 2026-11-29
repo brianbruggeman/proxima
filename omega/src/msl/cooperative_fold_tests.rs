@@ -112,10 +112,7 @@ fn bit_exact_policy_keeps_the_serial_fold_and_never_batches() {
     );
 }
 
-#[cfg(all(
-    feature = "reduce-epilogue-fusion",
-    feature = "metal-wide-cooperative-reduce"
-))]
+#[cfg(feature = "metal-wide-cooperative-reduce")]
 pub(super) mod normalization_rows {
     use super::*;
 

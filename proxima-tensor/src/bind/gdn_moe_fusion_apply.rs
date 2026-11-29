@@ -81,14 +81,10 @@ pub fn bind_without_reduce_epilogue_fusion(
 /// [`BoundOpKind::CachedAttention`] at all; passing `false` leaves the plain
 /// elementwise/reduce chain `bind_plain` already produces.
 ///
-/// `reduce-epilogue-fusion` (the `BoundOpKind::Reduce::epilogue_body`/
-/// `epilogue_operands` rewrite) runs unconditionally after this, gated only
-/// by the crate feature — it has no per-call capability bool of its own
-/// because, unlike cached-attention, every renderer this crate ships either
-/// renders the epilogue or rejects it at bind time (see this module's own
-/// `reduce_epilogue_fusion`, private and feature-gated); there is no third
-/// "silently ignore it" caller to protect the way `fuse_cached_attention: false`
-/// protects wgpu/cuda from a fused kind they cannot render at all.
+/// Reduce-epilogue fusion (the `BoundOpKind::Reduce::epilogue_body`/
+/// `epilogue_operands` rewrite) runs after this, gated only by the
+/// backend's [`Form::ReduceEpilogue`] grant in `executes` (CPU grants it);
+/// a backend that must not fuse epilogues withholds the form.
 ///
 /// `numeric_policy` is the [`NumericPolicy`] every bit-changing rewrite this
 /// function fires must clear via [`admit`] before it runs. The three
@@ -231,7 +227,6 @@ pub fn bind_with_fusion_and_leaf_formats(
     } else {
         apply_moe_round_group_fusion(built, program, shapes)?
     };
-    #[cfg(feature = "reduce-epilogue-fusion")]
     let built = {
         admit(numeric_policy, NumericRewrite::ReduceEpilogueFusion)?;
         #[cfg(feature = "std")]

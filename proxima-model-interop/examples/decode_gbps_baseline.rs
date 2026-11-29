@@ -269,7 +269,6 @@ fn print_capture_binary() {
         instrument = cfg!(feature = "instrument"),
         identity_copy_alias = cfg!(feature = "identity-copy-alias"),
         metal_output_placement = cfg!(feature = "metal-output-placement"),
-        reduce_epilogue_fusion = cfg!(feature = "reduce-epilogue-fusion"),
         "capture_binary"
     );
 }

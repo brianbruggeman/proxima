@@ -5652,7 +5652,6 @@ mod tests {
 
         type DialectEmitter = fn(&BoundOp) -> Result<CudaKernel, EmitError>;
         let dialects: [(&str, DialectEmitter); 2] = [("cuda", emit_cuda), ("hip", emit_hip)];
-        #[cfg(feature = "reduce-epilogue-fusion")]
         let ops = {
             let mut ops = ops;
             ops.push(("broadcast", row_sum_plus_bias_op(4, 16)));
@@ -6101,7 +6100,6 @@ mod tests {
         assert_ne!(small.grid.threads(), large.grid.threads());
     }
 
-    #[cfg(feature = "reduce-epilogue-fusion")]
     #[test]
     fn emit_text_equal_across_kv_extents() {
         let short = emit_cuda(&row_sum_plus_bias_op(4, 8)).expect("emit succeeds");
@@ -6116,7 +6114,6 @@ mod tests {
             (elementwise_tanh_op(4), elementwise_tanh_op(4096)),
             (scan_op(8), scan_op(64)),
         ];
-        #[cfg(feature = "reduce-epilogue-fusion")]
         let pairs = pairs
             .into_iter()
             .chain([(row_sum_plus_bias_op(4, 8), row_sum_plus_bias_op(4, 16))])
@@ -8557,7 +8554,6 @@ mod tests {
     /// rejecting outright -- no CUDA toolchain on this host means this
     /// asserts source STRUCTURE only (the module doc's own "No CUDA
     /// toolchain" note), never numeric parity.
-    #[cfg(feature = "reduce-epilogue-fusion")]
     fn row_sum_plus_bias_op(rows: u32, cols: u32) -> BoundOp {
         let mut program = Vec::new();
         let lhs = append(
@@ -8616,7 +8612,6 @@ mod tests {
     }
 
     #[test]
-    #[cfg(feature = "reduce-epilogue-fusion")]
     fn a_fused_reduce_plus_bias_epilogue_renders_the_epilogue_write_in_cuda_c() {
         let bound = row_sum_plus_bias_op(4, 8);
         let BoundOpKind::Reduce {
@@ -8657,7 +8652,6 @@ mod tests {
     }
 
     #[test]
-    #[cfg(feature = "reduce-epilogue-fusion")]
     fn a_fused_reduce_epilogue_gives_a_distinct_entry_name_from_the_bare_reduce() {
         let fused = row_sum_plus_bias_op(4, 8);
         let bare = matmul_reduce_op(4, 8, ScalarOp::Add);

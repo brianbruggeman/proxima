@@ -6,17 +6,12 @@
 //! ROW 294: the wgsl emitter renders this fused epilogue now instead of
 //! rejecting it).
 //!
-//! With `reduce-epilogue-fusion` compiled into both `proxima-tensor` (via
-//! this crate's own passthrough feature) and `omega`, `bind`'s post-pass
+//! Because the CPU `Executes` grants `Form::ReduceEpilogue`, `bind`'s post-pass
 //! fuses at least one `Reduce`'s elementwise consumer into its epilogue on
 //! this program -- so this test also asserts that actually happened rather
 //! than silently passing on an unfused program.
 
-#![cfg(all(
-    feature = "cpu",
-    feature = "wgpu-backend",
-    feature = "reduce-epilogue-fusion"
-))]
+#![cfg(all(feature = "cpu", feature = "wgpu-backend"))]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use omega::backend::{Engine, GpuDriver, execute_plan_named, plan_named};
@@ -65,7 +60,7 @@ fn the_fused_epilogue_holds_parity_on_wgpu_against_cpu() {
         .expect("single-range fixture binds");
     assert!(
         epilogued_reduce_count(&resolved) > 0,
-        "reduce-epilogue-fusion is compiled in but fused nothing on the real \
+        "the Form::ReduceEpilogue grant fused nothing on the real \
          single-range program -- either the fixture no longer carries a fusable \
          reduce+elementwise pair or the fusion pass regressed"
     );

@@ -8,11 +8,7 @@
 //! `[1, 1536]` hidden norms, `[1, 8, 256]` per-head Q norm, `[1, 1, 256]` K
 //! norm, and `[1, 8, 512]` global-layer Q norm.
 
-#![cfg(all(
-    feature = "metal",
-    feature = "reduce-epilogue-fusion",
-    target_os = "macos"
-))]
+#![cfg(all(feature = "metal", target_os = "macos"))]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use proxima_tensor::test_support::Lcg;

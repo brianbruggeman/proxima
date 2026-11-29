@@ -343,7 +343,6 @@ pub(super) fn topological_order_by_read_sources(nodes: Vec<BoundOp>) -> Vec<Boun
 /// [`BoundOpKind`] a consumer's epilogue can ever absorb (`out_scatter`'s own
 /// doc: a scatter's destination is data-dependent, never a plain identity or
 /// broadcast projection a consumer could read through).
-#[cfg(feature = "reduce-epilogue-fusion")]
 pub(super) fn is_epilogue_fusable_reduce(bound: &BoundOp) -> bool {
     matches!(
         bound.kind,
@@ -359,7 +358,6 @@ pub(super) fn is_epilogue_fusable_reduce(bound: &BoundOp) -> bool {
 /// [`is_epilogue_fusable_reduce`] node — [`find_epilogue_source`]'s own
 /// lookup table, sized once per [`reduce_epilogue_fusion`] pass rather than
 /// re-scanned per candidate.
-#[cfg(feature = "reduce-epilogue-fusion")]
 pub(super) fn reduce_epilogue_source_flags(resolved: &[BoundOp]) -> Vec<bool> {
     let node_count = resolved
         .iter()
@@ -391,7 +389,6 @@ pub(super) fn reduce_epilogue_source_flags(resolved: &[BoundOp]) -> Vec<bool> {
 /// deduped to their distinct source [`NodeId`]s before folding into the
 /// per-source total, so N reads of the same source by one consumer count as
 /// the one reference that consumer actually is.
-#[cfg(feature = "reduce-epilogue-fusion")]
 pub(super) fn resolved_reference_counts(resolved: &[BoundOp]) -> BTreeMap<NodeId, u32> {
     let mut counts = BTreeMap::new();
     for bound in resolved {
@@ -429,7 +426,6 @@ pub(super) fn resolved_reference_counts(resolved: &[BoundOp]) -> BTreeMap<NodeId
 /// projection) — that is ONE logical read repeated, not two. Two slots
 /// naming the same reduce through DIFFERENT [`Layout`]s is the real
 /// conflict this declines (see below).
-#[cfg(feature = "reduce-epilogue-fusion")]
 pub(super) fn find_epilogue_source(consumer: &BoundOp, reduce_flags: &[bool]) -> Option<NodeId> {
     let BoundOpKind::Elementwise { operands, .. } = &consumer.kind else {
         return None;
@@ -474,7 +470,6 @@ pub(super) fn find_epilogue_source(consumer: &BoundOp, reduce_flags: &[bool]) ->
 /// through two different [`Layout`]s is excluded (the same conflict
 /// [`find_epilogue_source`] declines); a gathered operand disqualifies the
 /// whole consumer. Gated by [`NumericRewrite::WidenedReduceEpilogueFusion`].
-#[cfg(feature = "reduce-epilogue-fusion")]
 pub(super) fn find_epilogue_sources(consumer: &BoundOp, reduce_flags: &[bool]) -> Vec<NodeId> {
     let BoundOpKind::Elementwise { operands, .. } = &consumer.kind else {
         return Vec::new();
@@ -509,7 +504,6 @@ pub(super) fn find_epilogue_sources(consumer: &BoundOp, reduce_flags: &[bool]) -
 /// immaterial here — [`compose_reduce_epilogue`] widens correctly either way
 /// from the two [`BoundOp`]s' own recorded extents, never from a name or
 /// shape special-cased in this match.
-#[cfg(feature = "reduce-epilogue-fusion")]
 pub(super) fn reduce_epilogue_candidates(
     resolved: &[BoundOp],
     outputs: &[NodeId],
@@ -568,7 +562,6 @@ pub(super) fn reduce_epilogue_candidates(
 /// opens with the narrowing identity. The divide merges only when that narrow
 /// is its sole reader, so no f64 epilogue is ever left without its narrow:
 /// nothing else in f64 has a kernel.
-#[cfg(feature = "reduce-epilogue-fusion")]
 pub(super) fn admits_epilogue_dtypes(
     consumer: &BoundOp,
     source: &BoundOp,
@@ -614,7 +607,6 @@ pub(super) fn admits_epilogue_dtypes(
     }
 }
 
-#[cfg(feature = "reduce-epilogue-fusion")]
 fn source_slots(operands: &BoundOperands, source: NodeId) -> Vec<u16> {
     operands
         .iter()
@@ -624,13 +616,11 @@ fn source_slots(operands: &BoundOperands, source: NodeId) -> Vec<u16> {
         .collect()
 }
 
-#[cfg(feature = "reduce-epilogue-fusion")]
 fn reads_any(args: &[StepArg], slots: &[u16]) -> bool {
     args.iter()
         .any(|arg| matches!(arg, StepArg::Operand(slot) if slots.contains(slot)))
 }
 
-#[cfg(feature = "reduce-epilogue-fusion")]
 fn divides_source(body: &ComposedBody, operands: &BoundOperands, source: NodeId) -> bool {
     let slots = source_slots(operands, source);
     matches!(body.steps.as_slice(), [step] if step.op == ScalarOp::Divide
@@ -638,7 +628,6 @@ fn divides_source(body: &ComposedBody, operands: &BoundOperands, source: NodeId)
             if slots.contains(slot) && !reads_any(core::slice::from_ref(divisor), &slots)))
 }
 
-#[cfg(feature = "reduce-epilogue-fusion")]
 fn opens_with_narrow(body: &ComposedBody, operands: &BoundOperands, source: NodeId) -> bool {
     let slots = source_slots(operands, source);
     body.steps
@@ -651,7 +640,6 @@ fn opens_with_narrow(body: &ComposedBody, operands: &BoundOperands, source: Node
             .all(|step| !reads_any(&step.args, &slots))
 }
 
-#[cfg(feature = "reduce-epilogue-fusion")]
 fn reduce_epilogue_is_identity_leaf(body: &ComposedBody, operands: &BoundOperands) -> bool {
     operands.is_empty()
         && matches!(body.steps.as_slice(), [step] if step.op == ScalarOp::Identity
@@ -659,7 +647,7 @@ fn reduce_epilogue_is_identity_leaf(body: &ComposedBody, operands: &BoundOperand
 }
 
 /// The bind-time rewrite [`bind_with_fusion`] runs whenever
-/// `reduce-epilogue-fusion` is compiled in: every
+/// the backend's `Executes` grants `Form::ReduceEpilogue`: every
 /// [`reduce_epilogue_candidates`] match becomes one merged [`BoundOp`] whose
 /// `node` is the CONSUMER's id (see [`BoundOpKind::Reduce::epilogue_body`]'s
 /// own doc for why), replacing both the standalone reduce and the standalone
@@ -675,7 +663,6 @@ fn reduce_epilogue_is_identity_leaf(body: &ComposedBody, operands: &BoundOperand
 /// all with the feature compiled in against data it cannot render — the same
 /// capability contract `fuse_cached_attention: false` already gives
 /// wgpu/cuda for `CachedAttention`.
-#[cfg(feature = "reduce-epilogue-fusion")]
 pub(super) fn reduce_epilogue_fusion(
     resolved: Vec<BoundOp>,
     outputs: &[NodeId],
@@ -691,7 +678,6 @@ pub(super) fn reduce_epilogue_fusion(
     fuse_epilogues_to_fixpoint(narrowed, outputs, program, numeric_policy, widened, false)
 }
 
-#[cfg(feature = "reduce-epilogue-fusion")]
 fn fuse_epilogues_to_fixpoint(
     mut resolved: Vec<BoundOp>,
     outputs: &[NodeId],
@@ -856,7 +842,6 @@ pub(super) fn metal_buffer_binding_count(
 /// RMSNorm-style `x * inv_rms` tail needs); `None` for anything else (a
 /// shape this rule was never meant to admit — e.g. a consumer that reads a
 /// PARTIAL sub-broadcast of the reduced axes).
-#[cfg(feature = "reduce-epilogue-fusion")]
 pub(super) fn epilogue_broadcast_axes_for(
     output_axes: &[u16],
     reduce_extents: &[u64],
@@ -886,7 +871,6 @@ pub(super) fn epilogue_broadcast_axes_for(
 /// same-SHAPE but reversed/offset read (`coeff: -1`) has the right rank and
 /// element count but the WRONG stride, so [`epilogue_broadcast_axes_for`]'s
 /// shape-only check alone would wrongly admit it.
-#[cfg(feature = "reduce-epilogue-fusion")]
 pub(super) fn reads_reduce_output_identically(
     consumer_layout: &Layout,
     out_layout: &Layout,
@@ -928,7 +912,6 @@ pub(super) fn reads_reduce_output_identically(
 /// walks `full_rank` coordinates; a PLAIN one walks `output_axes`'s own
 /// coordinates, so [`compose_reduce_epilogue`] extends an inner operand only
 /// for a consumer that spans `full_rank`.
-#[cfg(feature = "reduce-epilogue-fusion")]
 pub(super) fn broadcast_extend_operand(
     layout: &Layout,
     output_axes: &[u16],
@@ -966,7 +949,6 @@ pub(super) fn broadcast_extend_operand(
 /// [`Layout`] an executor reads is expressed in the SAME coordinate space
 /// `consumer` itself walks, so [`crate::cpu::apply_body`] never needs to know
 /// which round produced them.
-#[cfg(feature = "reduce-epilogue-fusion")]
 pub(super) fn compose_reduce_epilogue(
     output_axes: &[u16],
     full_rank: usize,

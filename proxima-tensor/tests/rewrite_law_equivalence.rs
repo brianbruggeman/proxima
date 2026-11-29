@@ -37,6 +37,20 @@ use std::sync::Mutex;
 /// between independent tests sharing one process-wide switch).
 static EPILOGUE_TOGGLE_LOCK: Mutex<()> = Mutex::new(());
 
+const WITHHOLD_REDUCE_EPILOGUE_ENV: &str = "PROXIMA_DISABLE_REDUCE_EPILOGUE_FUSION";
+
+/// Builds the static arena with bind-time reduce-epilogue fusion withheld
+/// (`withhold`) or granted. The withheld bind leaves the `Reduce` plus its
+/// consumers as separate ops, so the execution-time arena rewrites (`Clip`
+/// epilogue, layer-norm cluster) are the ones that fuse them.
+fn arena_bound(program: &[Op], root: NodeId, withhold: bool) -> cpu::StaticArena {
+    let value = withhold.then_some("1");
+    temp_env::with_var(WITHHOLD_REDUCE_EPILOGUE_ENV, value, || {
+        build_static_arena(program, &[], &[root])
+    })
+    .expect("arena builds")
+}
+
 fn identity(rank: u16) -> IndexMap {
     IndexMap::Affine(map::projection(rank, &(0..rank).collect::<Vec<u16>>()))
 }
@@ -151,22 +165,11 @@ proptest! {
     /// merely fell through to the same scalar path on both arms would pass
     /// vacuously.
     ///
-    /// Excluded under `reduce-epilogue-fusion`: `bind::bind`'s own resolved-
-    /// op candidate match (`bind.rs`'s `reduce_epilogue_candidates`) now
-    /// absorbs this EXACT `matmul + bias + clip` shape into ONE
-    /// `BoundOpKind::Reduce` at BIND time (the composed-body-drop fix this
-    /// module's own doc names), so the separate `Reduce`/`Elementwise` pair
-    /// this test's `cpu::epilogue_fuse_totals` counter looks for no longer
-    /// exists in `resolved` — correctly, not vacuously: `evaluate_named`'s
-    /// `fused`/`unfused` arms both read the SAME already-fused `resolved`
-    /// regardless of `set_epilogue_fuse_enabled`, so `hits == 0` here is the
-    /// bind-time mechanism superseding the execution-time one, proven
-    /// bit-identical by this module's own `bind::tests::reduce_epilogue_
-    /// fusion_tests` instead.
-    #[cfg_attr(
-        feature = "reduce-epilogue-fusion",
-        ignore = "superseded by bind-time reduce-epilogue-fusion for this shape"
-    )]
+    /// The arms differ in the bind, not in a runtime toggle: the "unfused"
+    /// arm binds with `Form::ReduceEpilogue` withheld (so the separate
+    /// `Reduce`/`Elementwise` pair survives and the arena `Clip` epilogue
+    /// fires, `hits > 0`), the "fused" arm binds with the grant (CPU), which
+    /// absorbs the shape into ONE `BoundOpKind::Reduce` at BIND time.
     #[test]
     fn law1_clip_epilogue_fused_matches_unfused_bit_identical(
         m in 1u32..9,
@@ -184,16 +187,16 @@ proptest! {
 
         cpu::epilogue_fuse_reset();
         cpu::set_epilogue_fuse_enabled(true);
-        let fused = evaluate_named(&program, &[], &[("lhs", &lhs), ("rhs", &rhs), ("bias", &bias)], &[root])
-            .expect("fused clip epilogue evaluates");
+        let mut unfused_arena = arena_bound(&program, root, true);
+        let unfused = evaluate_named_with_arena(&mut unfused_arena, &[("lhs", &lhs), ("rhs", &rhs), ("bias", &bias)])
+            .expect("unfused clip epilogue evaluates");
         let (hits, _elements, _nanos) = cpu::epilogue_fuse_totals();
 
-        cpu::set_epilogue_fuse_enabled(false);
-        let unfused = evaluate_named(&program, &[], &[("lhs", &lhs), ("rhs", &rhs), ("bias", &bias)], &[root])
-            .expect("unfused clip epilogue evaluates");
-        cpu::set_epilogue_fuse_enabled(true);
+        let mut fused_arena = arena_bound(&program, root, false);
+        let fused = evaluate_named_with_arena(&mut fused_arena, &[("lhs", &lhs), ("rhs", &rhs), ("bias", &bias)])
+            .expect("fused clip epilogue evaluates");
 
-        prop_assert!(hits > 0, "Clip epilogue admission never engaged for m={} k={} n={} (N==0 tripwire)", m, k, n);
+        prop_assert!(hits > 0, "Clip epilogue admission never engaged on the withheld bind for m={} k={} n={} (N==0 tripwire)", m, k, n);
         prop_assert_eq!(
             fused.root().to_vec(),
             unfused.root().to_vec(),
@@ -420,17 +423,12 @@ proptest! {
     /// (there is no fused/unfused pair to compare at a shape that never
     /// fuses); named as a residual instead.
     ///
-    /// Excluded under `reduce-epilogue-fusion`: LayerNorm's own `centered =
-    /// x - mean` / scale-shift tail is exactly the "broadcast-reduce"
-    /// epilogue shape (`bind.rs`'s `BoundOpKind::Reduce::epilogue_broadcast_
-    /// axes`) — `bind::bind` now absorbs the WHOLE cluster into ONE fold at
-    /// BIND time, so `cpu.rs`'s own `layer_norm_cluster_plan` (an
-    /// EXECUTION-time, two-separate-`BoundOp` detector) has nothing left to
-    /// find; see `law1`'s own doc for the identical interaction.
-    #[cfg_attr(
-        feature = "reduce-epilogue-fusion",
-        ignore = "superseded by bind-time reduce-epilogue-fusion for this shape"
-    )]
+    /// LayerNorm's own `centered = x - mean` / scale-shift tail is the
+    /// "broadcast-reduce" epilogue shape, so a bind that grants
+    /// `Form::ReduceEpilogue` absorbs the whole cluster into ONE fold; the
+    /// "unfused" arm withholds the grant so `layer_norm_cluster_plan` (an
+    /// EXECUTION-time detector) fires there (`cluster_hits > 0`); see
+    /// `law1`'s own doc for the same arm construction.
     #[test]
     fn law2_layer_norm_cluster_fused_matches_unfused_within_rtol(
         rows in 1u32..6,
@@ -445,16 +443,16 @@ proptest! {
 
         cpu::layer_norm_cluster_reset();
         cpu::set_epilogue_fuse_enabled(true);
-        let fused = evaluate_named(&program, &[], &[("x", &x), ("gamma", &gamma), ("beta", &beta)], &[root])
-            .expect("cluster-fused layer norm evaluates");
+        let mut unfused_arena = arena_bound(&program, root, true);
+        let unfused = evaluate_named_with_arena(&mut unfused_arena, &[("x", &x), ("gamma", &gamma), ("beta", &beta)])
+            .expect("unfused layer norm evaluates");
         let (cluster_hits, _elements, _nanos) = cpu::layer_norm_cluster_totals();
 
-        cpu::set_epilogue_fuse_enabled(false);
-        let unfused = evaluate_named(&program, &[], &[("x", &x), ("gamma", &gamma), ("beta", &beta)], &[root])
-            .expect("unfused layer norm evaluates");
-        cpu::set_epilogue_fuse_enabled(true);
+        let mut fused_arena = arena_bound(&program, root, false);
+        let fused = evaluate_named_with_arena(&mut fused_arena, &[("x", &x), ("gamma", &gamma), ("beta", &beta)])
+            .expect("fused layer norm evaluates");
 
-        prop_assert!(cluster_hits > 0, "layer_norm_cluster_plan never engaged for rows={} hidden={} (N==0 tripwire)", rows, hidden);
+        prop_assert!(cluster_hits > 0, "layer_norm_cluster_plan never engaged on the withheld bind for rows={} hidden={} (N==0 tripwire)", rows, hidden);
 
         // `atol + rtol * |unfused|` (the standard combined bound, e.g.
         // `numpy.allclose`'s own formula) rather than a bare relative
@@ -926,17 +924,10 @@ fn evaluate_retirement_clip_epilogue_arena_matches_the_packed_loop() {
 }
 
 fn assert_arena_rewrite_fired(hits: u64, rewrite: &str) {
-    if cfg!(feature = "reduce-epilogue-fusion") {
-        assert_eq!(
-            hits, 0,
-            "{rewrite} is fused at bind time under reduce-epilogue-fusion, so the arena rewrite has nothing left to fire on"
-        );
-    } else {
-        assert!(
-            hits > 0,
-            "{rewrite} never fired, so no fire position was exercised"
-        );
-    }
+    assert_eq!(
+        hits, 0,
+        "{rewrite} is fused at bind time, so the arena rewrite has nothing left to fire on"
+    );
 }
 
 #[test]

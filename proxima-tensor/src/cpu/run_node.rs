@@ -416,8 +416,8 @@ pub(super) fn run_round_batched_reduce<B: Deref<Target = [f32]> + Sync>(
 /// the same `out_layout` addressing this reads back. A no-op for every other
 /// `BoundOpKind` and for the untouched default epilogue (`ComposedBody::leaf
 /// (ScalarOp::Identity)` over zero operands — [`bind::BoundOpBuilder`]'s own
-/// convention when `reduce-epilogue-fusion` never fired or is not compiled
-/// in), so this never costs a scan over `output` on a plain reduce.
+/// convention when reduce-epilogue fusion never fired or the `Form::ReduceEpilogue`
+/// grant was withheld), so this never costs a scan over `output` on a plain reduce.
 pub(super) fn apply_reduce_epilogue<B: Deref<Target = [f32]>>(
     resolved: &BoundOp,
     buffers: &[Option<B>],

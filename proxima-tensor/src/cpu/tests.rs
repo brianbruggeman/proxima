@@ -581,7 +581,7 @@ fn plan_trace_named_reports_fusion_flip_when_an_intermediate_becomes_an_output()
 /// `run_reduce` directly -- bypassing `run_node_into`'s own
 /// `apply_reduce_epilogue` call entirely -- so `g` silently came back as
 /// raw `z`, never sigmoided.
-#[cfg(all(feature = "reduce-epilogue-fusion", target_arch = "aarch64"))]
+#[cfg(target_arch = "aarch64")]
 fn reduce_with_sigmoid_epilogue_program() -> (Vec<Op>, NodeId, NodeId) {
     let mut program = Vec::new();
     let x = append(
@@ -674,7 +674,7 @@ fn reduce_with_sigmoid_epilogue_program() -> (Vec<Op>, NodeId, NodeId) {
 }
 
 #[test]
-#[cfg(all(feature = "reduce-epilogue-fusion", target_arch = "aarch64"))]
+#[cfg(target_arch = "aarch64")]
 fn a_reduce_with_a_sigmoid_epilogue_is_not_stranded_by_width_tile_packing() {
     let (program, z, g) = reduce_with_sigmoid_epilogue_program();
     let mut lcg = Lcg(0x5eed);
@@ -717,7 +717,6 @@ fn a_reduce_with_a_sigmoid_epilogue_is_not_stranded_by_width_tile_packing() {
 /// divide onto that fused reduce in two rounds. The second round must keep
 /// the bias addressed by the output coordinate, so every column reads its
 /// own bias.
-#[cfg(feature = "reduce-epilogue-fusion")]
 fn dense_bias_divide_program() -> (Vec<Op>, NodeId) {
     let mut program = Vec::new();
     let mut input = |name: &str, shape: &[u32]| {
@@ -811,7 +810,6 @@ fn dense_bias_divide_program() -> (Vec<Op>, NodeId) {
 /// Expected values are hand-derived: with `w[k][c] = (k + 1) * (c + 1)` each
 /// row folds to `(c + 1) * (x0 + 2 * x1 + 3 * x2)`, then `+ bias[c]`, then `/ 2`.
 #[test]
-#[cfg(feature = "reduce-epilogue-fusion")]
 fn a_second_plain_epilogue_keeps_the_first_epilogues_per_column_operand() {
     let (program, halved) = dense_bias_divide_program();
     let x_data = [
@@ -834,7 +832,6 @@ fn a_second_plain_epilogue_keeps_the_first_epilogues_per_column_operand() {
     assert_eq!(actual, &expected);
 }
 
-#[cfg(feature = "reduce-epilogue-fusion")]
 fn epilogue_parity_input(program: &mut Vec<Op>, dtype: DType, name: &str, shape: &[u32]) -> NodeId {
     let shape = shape.iter().map(|&extent| Extent::Static(extent)).collect();
     append(
@@ -850,7 +847,6 @@ fn epilogue_parity_input(program: &mut Vec<Op>, dtype: DType, name: &str, shape:
 /// `out = reduce(x * w) + bias + residual` over ragged `[3, 5, 11]` rows
 /// with a 7-deep fold: the plain epilogue, a per-column bias and a full
 /// residual operand.
-#[cfg(feature = "reduce-epilogue-fusion")]
 fn bias_residual_program(dtype: DType, dims: [u32; 4]) -> (Vec<Op>, Vec<NodeId>, NodeId) {
     let [batch, rows, depth, width] = dims;
     let mut program = Vec::new();
@@ -913,7 +909,6 @@ fn bias_residual_program(dtype: DType, dims: [u32; 4]) -> (Vec<Op>, Vec<NodeId>,
 /// A softmax denominator over ragged `[3, 5, 13]` scores: `exp(x)` is
 /// folded to a per-row sum and then divides itself, so the divide fuses as a
 /// broadcast epilogue over the fold's own `[3, 5]` space.
-#[cfg(feature = "reduce-epilogue-fusion")]
 fn softmax_sum_program(dtype: DType) -> (Vec<Op>, Vec<NodeId>, NodeId) {
     let mut program = Vec::new();
     let x = epilogue_parity_input(&mut program, dtype, "x", &[3, 5, 13]);
@@ -956,16 +951,13 @@ fn softmax_sum_program(dtype: DType) -> (Vec<Op>, Vec<NodeId>, NodeId) {
 
 /// The dtype the run buffers hold, read off the element type the buffers are
 /// inferred to carry (pinned by the executor's slice bound) rather than spelled.
-#[cfg(feature = "reduce-epilogue-fusion")]
 fn buffer_dtype<Value: Element>(_buffers: &[Option<Vec<Value>>]) -> DType {
     Value::DTYPE
 }
 
-#[cfg(feature = "reduce-epilogue-fusion")]
 type ParityProgram = (Vec<Op>, Vec<NodeId>, NodeId);
 
 /// What one fused-vs-unfused comparison expects of the program it binds.
-#[cfg(feature = "reduce-epilogue-fusion")]
 struct EpilogueParity {
     label: &'static str,
     build: fn(DType) -> ParityProgram,
@@ -978,7 +970,6 @@ struct EpilogueParity {
     all_nonzero: bool,
 }
 
-#[cfg(feature = "reduce-epilogue-fusion")]
 fn assert_fused_epilogue_matches_unfused(case: &EpilogueParity) {
     let EpilogueParity {
         label,
@@ -1106,7 +1097,6 @@ fn assert_fused_epilogue_matches_unfused(case: &EpilogueParity) {
 /// `exp(reduce(x over its last axis) + bias)` where `bias` varies over the
 /// leading axis only: the fold reduces the LAST full axis, and the bias has
 /// stride `0` along the epilogue's own last axis.
-#[cfg(feature = "reduce-epilogue-fusion")]
 fn row_sum_exp_program(dtype: DType) -> (Vec<Op>, Vec<NodeId>, NodeId) {
     let mut program = Vec::new();
     let x = epilogue_parity_input(&mut program, dtype, "x", &[3, 5, 7]);
@@ -1151,7 +1141,6 @@ fn row_sum_exp_program(dtype: DType) -> (Vec<Op>, Vec<NodeId>, NodeId) {
 /// A fold over the MIDDLE axis whose `out_map` swaps the kept axes, so the
 /// output is `[7, 3]` and the epilogue's own axes are not in source order:
 /// `reduce(x) + bias[7] + residual[7, 3]`.
-#[cfg(feature = "reduce-epilogue-fusion")]
 fn permuted_out_map_program(dtype: DType) -> (Vec<Op>, Vec<NodeId>, NodeId) {
     let mut program = Vec::new();
     let x = epilogue_parity_input(&mut program, dtype, "x", &[3, 5, 7]);
@@ -1197,7 +1186,6 @@ fn permuted_out_map_program(dtype: DType) -> (Vec<Op>, Vec<NodeId>, NodeId) {
     (program, vec![x, bias, residual], out)
 }
 
-#[cfg(feature = "reduce-epilogue-fusion")]
 fn epilogue_parity_cases() -> Vec<EpilogueParity> {
     let exact = NumericPolicy::bit_exact();
     vec![
@@ -1261,7 +1249,6 @@ fn epilogue_parity_cases() -> Vec<EpilogueParity> {
 }
 
 #[test]
-#[cfg(feature = "reduce-epilogue-fusion")]
 fn a_fused_reduce_epilogue_is_bit_identical_to_the_unfused_chain_for_every_addressing_shape() {
     let cases = epilogue_parity_cases();
     assert!(cases.len() >= 7, "every addressing shape is exercised");
@@ -12950,9 +12937,8 @@ fn evaluate_quantized_two_layers_does_not_underflow_live_now() {
 /// time" }` node `6540` hit on the real qwen35moe checkpoint
 /// (`docs/discipline.md`). This hand-builds ONE `Reduce` `BoundOp` with a
 /// quantized `epilogue_operands` entry directly (bypassing `bind::bind`,
-/// which only ever produces this shape when the `reduce-epilogue-fusion`
-/// feature is compiled in — not this crate's default set) so the fix is
-/// exercised without that feature: first proves the pre-fix error still
+/// which only produces this shape when the `Form::ReduceEpilogue` grant
+/// is present) so the fix is exercised without that grant: first proves the pre-fix error still
 /// reproduces mechanically against the unwidened buffer table, then proves
 /// `materialize_quantized_weights_read_by_non_primary_operands` closes it
 /// and the fused evaluation matches a hand-computed Float32 reference.
