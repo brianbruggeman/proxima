@@ -33,7 +33,9 @@ use proxima_core::kv_carry::{
 };
 use proxima_primitives::sync::blocking::Mutex;
 
-use crate::bind_plan::{BindConfig, bind_lowered, bind_plan, configured_policy, finish_bound};
+use crate::bind_plan::{
+    BindConfig, Bound, bind_lowered, bind_plan, configured_policy, finish_bound,
+};
 use crate::config::{ResourceConstraints, RuntimeConfig};
 use crate::cuda::target::Target;
 use crate::cuda::{
@@ -44,7 +46,7 @@ use crate::cuda_kernel_cache::{
     CacheKey, decode_binary_entry, decode_entry, encode_binary_entry, encode_entry, header_digest,
 };
 use crate::cuda_ptx_store::PtxStore;
-use crate::derived_quantize::{ActivationRefusal, validate_storage};
+use crate::derived_quantize::ActivationRefusal;
 use crate::kernel_cache_config::KernelCacheConfig;
 use crate::lowering::{Binding, Codec, OperandDtypes, gather_count, program_operand_dtypes};
 use crate::msl::layout_render::{hardware_stage_type, hardware_word};
@@ -787,12 +789,64 @@ fn kv_encode(target: Target, format: &NumericFormat) -> Option<KvEncode> {
 /// plan is built from one. Not a `RuntimeConfig`: the config-less entry points
 /// plan with fusion enabled, which `RuntimeConfig::default()` (fusion off) would
 /// silently change.
-struct PlanPolicy<'config> {
+#[derive(Clone, Copy)]
+pub(crate) struct PlanPolicy<'config> {
     /// A descriptor's block activation format (`activation_storage`); `None` keeps the default pair.
-    activation_storage: Option<NumericFormat>,
+    pub(crate) activation_storage: Option<NumericFormat>,
+    pub(crate) numeric_policy: NumericPolicy,
+    pub(crate) exact_activations: bool,
+    pub(crate) config: Option<&'config RuntimeConfig>,
+}
+
+impl<'config> PlanPolicy<'config> {
+    /// The policy of [`CudaDriver::plan`]: fusion on, default activation pair.
+    pub(crate) fn named(numeric_policy: NumericPolicy) -> Self {
+        Self {
+            activation_storage: None,
+            numeric_policy,
+            exact_activations: true,
+            config: None,
+        }
+    }
+
+    /// The policy of [`CudaDriver::plan_with_config`] under `facts`, the runtime's grant.
+    pub(crate) fn configured(config: &'config RuntimeConfig, facts: &Executes) -> Self {
+        Self {
+            activation_storage: None,
+            numeric_policy: configured_policy(config.numeric, config.dense_mma_input_layout, facts),
+            exact_activations: config.exact_activations,
+            config: Some(config),
+        }
+    }
+}
+
+/// The one probe-free bind sequence CUDA and HIP plan through: [`bind_lowered`] under the
+/// runtime's `facts`. `plan_cuda_blocks` (the entry and the public planners) and
+/// [`probe_bound_graph`] both call it.
+#[allow(clippy::too_many_arguments)] // one context per argument; a bundle would be a type that only relocates them
+pub(crate) fn bind_cuda_lowered(
+    facts: &Executes,
+    program: &[Op],
+    symbols: &[u64],
+    blocks: &[QuantizedBlock<'_>],
+    outputs: &[NodeId],
     numeric_policy: NumericPolicy,
-    exact_activations: bool,
-    config: Option<&'config RuntimeConfig>,
+    activation_storage: Option<NumericFormat>,
+    allow_fusion: bool,
+    check_shapes: impl FnOnce(&Shapes) -> Result<(), CudaDriverError>,
+) -> Result<(Bound, Shapes, Vec<NodeId>, LeafFormats), CudaDriverError> {
+    let no_formats = LeafFormats::none();
+    let bind_config = BindConfig::new(numeric_policy, allow_fusion, &no_formats)
+        .with_activation_storage(activation_storage);
+    bind_lowered(
+        program,
+        symbols,
+        blocks,
+        outputs,
+        &bind_config,
+        facts,
+        check_shapes,
+    )
 }
 
 impl<R: GpuRuntime> CudaF32Arena<R>
@@ -1407,12 +1461,7 @@ where
         numeric_policy: NumericPolicy,
         named: &[(&str, QuantizedBlock<'_>)],
     ) -> Result<DevicePlan<R>, CudaDriverError> {
-        let policy = PlanPolicy {
-            activation_storage: None,
-            numeric_policy,
-            exact_activations: true,
-            config: None,
-        };
+        let policy = PlanPolicy::named(numeric_policy);
         self.plan_with_options(program, symbols, outputs, named, policy)
     }
 
@@ -1467,16 +1516,7 @@ where
         named: &[(&str, QuantizedBlock<'_>)],
         config: &RuntimeConfig,
     ) -> Result<DevicePlan<R>, CudaDriverError> {
-        let policy = PlanPolicy {
-            activation_storage: None,
-            numeric_policy: configured_policy(
-                config.numeric,
-                config.dense_mma_input_layout,
-                &self.runtime.executes(),
-            ),
-            exact_activations: config.exact_activations,
-            config: Some(config),
-        };
+        let policy = PlanPolicy::configured(config, &self.runtime.executes());
         self.plan_with_options(program, symbols, outputs, named, policy)
     }
 
@@ -1488,41 +1528,32 @@ where
         named: &[(&str, QuantizedBlock<'_>)],
         policy: PlanPolicy<'_>,
     ) -> Result<DevicePlan<R>, CudaDriverError> {
+        crate::backend::plan_cuda_blocks(self, program, symbols, outputs, named, policy)
+    }
+
+    /// Validates a program the entry already bound and lowered under this runtime's grant
+    /// ([`bind_cuda_lowered`]), then emits, packs and assembles the plan: the driver only renders
+    /// and runs.
+    pub(crate) fn plan_lowered(
+        &self,
+        program: &[Op],
+        symbols: &[u64],
+        blocks: &[QuantizedBlock<'_>],
+        policy: PlanPolicy<'_>,
+        (bound, shapes, outputs, leaf_formats): (Bound, Shapes, Vec<NodeId>, LeafFormats),
+    ) -> Result<DevicePlan<R>, CudaDriverError> {
         let PlanPolicy {
             activation_storage,
             numeric_policy,
             exact_activations,
             config,
         } = policy;
-        validate_storage(activation_storage)?;
         let plan_started = Instant::now();
-        let blocks = resolve_named_blocks(program, named).map_err(|_| {
-            CudaDriverError::UnsupportedGraph {
-                node: NodeId(0),
-                reason: "named input resolution failed",
-            }
-        })?;
         let block_nodes = block_node_ids(program);
-        let unfused = config.is_some_and(|value| !value.allow_fusion);
-        let resolve_us = elapsed_micros(plan_started);
-        let bind_started = Instant::now();
-        let grant = self.runtime.executes();
-        let no_formats = LeafFormats::none();
-        let bind_config = BindConfig::new(numeric_policy, !unfused, &no_formats)
-            .with_activation_storage(activation_storage);
-        let (bound, shapes, outputs, leaf_formats) = bind_lowered(
-            program,
-            symbols,
-            &blocks,
-            outputs,
-            &bind_config,
-            &grant,
-            |shapes| check_planned_block_shapes(config.is_some(), &block_nodes, &blocks, shapes),
-        )?;
-        validate_resolved(&bound.resolved, bound.policy, &grant)?;
+        validate_resolved(&bound.resolved, bound.policy, &self.runtime.executes())?;
         let outputs = outputs.as_slice();
         let (resolved, operand_dtypes) = (bound.resolved, bound.operand_dtypes);
-        let bind_us = elapsed_micros(bind_started);
+        let bind_us = elapsed_micros(plan_started);
         let mut micros = LowerMicros {
             bind: bind_us,
             ..LowerMicros::default()
@@ -1576,7 +1607,7 @@ where
             carry: Box::default(),
         };
         if config.is_some() {
-            plan.validate_resources(&blocks, None)?;
+            plan.validate_resources(blocks, None)?;
             for kernel in &plan.kernels {
                 self.runtime.build_function(kernel)?;
             }
@@ -1584,7 +1615,6 @@ where
             plan.learn_rows_at_build(symbols, numeric_policy);
         }
         proxima_telemetry::debug!(
-            resolve_us = resolve_us,
             bind_us = bind_us,
             emit_us = emit_us,
             assemble_us = elapsed_micros(assemble_started),
@@ -2436,17 +2466,22 @@ pub fn probe_bound_graph(
             reason: "named input resolution failed",
         })?;
     let grant = plan_grant();
-    let no_formats = LeafFormats::none();
-    let config = BindConfig::new(numeric_policy, true, &no_formats)
-        .with_activation_storage(activation_storage);
-    let (bound, ..) = bind_lowered(program, symbols, &blocks, outputs, &config, &grant, |_| {
-        Ok::<(), CudaDriverError>(())
-    })?;
+    let (bound, ..) = bind_cuda_lowered(
+        &grant,
+        program,
+        symbols,
+        &blocks,
+        outputs,
+        numeric_policy,
+        activation_storage,
+        true,
+        |_| Ok(()),
+    )?;
     validate_resolved(&bound.resolved, bound.policy, &grant)?;
     Ok(bound.resolved)
 }
 
-fn check_planned_block_shapes(
+pub(crate) fn check_planned_block_shapes(
     configured: bool,
     block_nodes: &[NodeId],
     blocks: &[QuantizedBlock<'_>],
@@ -8200,7 +8235,9 @@ mod bind_lowered_tests {
         Extent, NodeId, Op, QuantizedBlock, ReduceInit, ScalarOp, TensorError, append, infer,
     };
 
-    use super::{BindConfig, Codec, CudaDriverError, LeafFormats, bind_lowered, bind_plan};
+    use super::{
+        BindConfig, Codec, CudaDriverError, LeafFormats, bind_cuda_lowered, bind_lowered, bind_plan,
+    };
     use crate::cuda::{executes, target::Target};
 
     const PACKED_WEIGHT_ELEMENTS: usize = 256;
@@ -8319,6 +8356,7 @@ mod bind_lowered_tests {
         let fixtures = fixtures();
         assert!(!fixtures.is_empty(), "no fixtures compared nothing");
         let mut compared = 0;
+        let mut entry_compared = 0;
         let mut packed_compared = 0;
         let mut tree_folds = 0;
         for target in [Target::CUDA, Target::HIP] {
@@ -8382,6 +8420,27 @@ mod bind_lowered_tests {
                             "{name} {codec:?} under {policy:?}"
                         );
                         assert_eq!(bound.operand_dtypes, inline.operand_dtypes, "{name} dtypes");
+                        let (entry, ..) = bind_cuda_lowered(
+                            &facts,
+                            program,
+                            &[],
+                            &blocks,
+                            &[],
+                            policy,
+                            None,
+                            true,
+                            |_| Ok(()),
+                        )
+                        .expect("entry sequence succeeds where the shared stage did");
+                        assert_eq!(
+                            entry.resolved, inline.resolved,
+                            "{name} {codec:?} entry sequence under {policy:?}"
+                        );
+                        assert_eq!(
+                            entry.operand_dtypes, inline.operand_dtypes,
+                            "{name} entry dtypes"
+                        );
+                        entry_compared += 1;
                         if codec.is_some() {
                             packed_compared += 1;
                         }
@@ -8400,6 +8459,10 @@ mod bind_lowered_tests {
         assert!(
             compared >= 2 * policies.len() * 3,
             "dense fixtures were not all compared"
+        );
+        assert_eq!(
+            entry_compared, compared,
+            "every shared comparison also ran through the entry sequence"
         );
         assert!(
             packed_compared > 0,

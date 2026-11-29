@@ -98,17 +98,25 @@ use crate::bind_plan::{BindConfig, bind_lowered, configured_policy};
 use crate::lowering::Codec;
 #[cfg(feature = "wgpu-backend")]
 use proxima_tensor::bind::LeafFormats;
+#[cfg(feature = "cuda-driver")]
+use proxima_tensor::block_node_ids;
 #[cfg(feature = "cpu")]
 use proxima_tensor::config::TensorExecutionConfig;
 #[cfg(feature = "cpu")]
 use proxima_tensor::cpu::{
     BufferPools, cpu_tensor_reserved_bytes, evaluate_quantized_named_with_config,
 };
-#[cfg(any(feature = "cpu", feature = "wgpu-backend"))]
+#[cfg(any(feature = "cpu", feature = "wgpu-backend", feature = "cuda-driver"))]
 use proxima_tensor::resolve_named_blocks;
 
 #[cfg(feature = "cuda-driver")]
-use crate::cuda_driver::{CudaDriver, CudaDriverError};
+use crate::cuda_driver::{
+    CudaDriver, CudaDriverError, PlanPolicy, bind_cuda_lowered, check_planned_block_shapes,
+};
+#[cfg(feature = "cuda-driver")]
+use crate::derived_quantize::validate_storage;
+#[cfg(feature = "cuda-driver")]
+use crate::gpu_runtime::GpuRuntime;
 #[cfg(all(feature = "metal", target_os = "macos"))]
 use crate::metal::{self, MetalError};
 #[cfg(feature = "wgpu-backend")]
@@ -1047,11 +1055,14 @@ fn plan_configured_gpu(
             }
         }
         #[cfg(feature = "cuda-driver")]
-        GpuDriver::Cuda => Ok(Plan::Cuda(Box::new(
-            cuda_driver()?
-                .plan_with_config(program, symbols, outputs, named, config)
-                .map_err(map_cuda_configuration_error)?,
-        ))),
+        GpuDriver::Cuda => {
+            let driver = cuda_driver()?;
+            let policy = PlanPolicy::configured(config, &driver.runtime().executes());
+            Ok(Plan::Cuda(Box::new(
+                plan_cuda_blocks(driver, program, symbols, outputs, named, policy)
+                    .map_err(map_cuda_configuration_error)?,
+            )))
+        }
         #[cfg(feature = "cuda-driver")]
         GpuDriver::Hip { wave, .. } => Ok(Plan::Rocm(plan_hip(
             config, wave, program, symbols, named, outputs,
@@ -2417,6 +2428,45 @@ fn execute_plan_named_wgpu(
     Ok(evaluated)
 }
 
+/// The CUDA/HIP planning sequence both the entry and `CudaDriver`'s public planners run: read the
+/// facts from the opened driver's runtime, bind and lower against them
+/// ([`bind_cuda_lowered`], which runs `bind_lowered`), then hand the lowered program to the
+/// driver's `plan_lowered`, which validates, renders and runs.
+#[cfg(feature = "cuda-driver")]
+pub(crate) fn plan_cuda_blocks<R: GpuRuntime>(
+    driver: &CudaDriver<R>,
+    program: &[Op],
+    symbols: &[u64],
+    outputs: &[NodeId],
+    named: &[(&str, QuantizedBlock<'_>)],
+    policy: PlanPolicy<'_>,
+) -> Result<crate::cuda_driver::DevicePlan<R>, CudaDriverError>
+where
+    CudaDriverError: From<R::Error> + From<R::BuildError>,
+{
+    validate_storage(policy.activation_storage)?;
+    let blocks =
+        resolve_named_blocks(program, named).map_err(|_| CudaDriverError::UnsupportedGraph {
+            node: NodeId(0),
+            reason: "named input resolution failed",
+        })?;
+    let block_nodes = block_node_ids(program);
+    let facts = driver.runtime().executes();
+    let allow_fusion = policy.config.is_none_or(|value| value.allow_fusion);
+    let lowered = bind_cuda_lowered(
+        &facts,
+        program,
+        symbols,
+        &blocks,
+        outputs,
+        policy.numeric_policy,
+        policy.activation_storage,
+        allow_fusion,
+        |shapes| check_planned_block_shapes(policy.config.is_some(), &block_nodes, &blocks, shapes),
+    )?;
+    driver.plan_lowered(program, symbols, &blocks, policy, lowered)
+}
+
 /// Opens the ROCm device (a missing runtime stays the typed `Hip` error) and plans on the shared executor.
 #[cfg(feature = "cuda-driver")]
 fn plan_hip(
@@ -2428,8 +2478,8 @@ fn plan_hip(
     outputs: &[NodeId],
 ) -> Result<Box<crate::backend::hip::runtime::HipPlan>, BackendError> {
     let driver = crate::backend::hip::shared::shared_driver(config, wave)?;
-    let plan = driver
-        .plan_with_config(program, symbols, outputs, named, config)
+    let policy = PlanPolicy::configured(config, &driver.runtime().executes());
+    let plan = plan_cuda_blocks(&driver, program, symbols, outputs, named, policy)
         .map_err(map_cuda_configuration_error)?;
     Ok(Box::new(plan))
 }
@@ -2450,7 +2500,8 @@ fn plan_named_hip(
         ..RuntimeConfig::default()
     };
     let driver = crate::backend::hip::shared::shared_driver(&config, wave)?;
-    let plan = driver.plan(program, symbols, outputs, numeric_policy, named)?;
+    let policy = PlanPolicy::named(numeric_policy);
+    let plan = plan_cuda_blocks(&driver, program, symbols, outputs, named, policy)?;
     Ok(Plan::Rocm(Box::new(plan)))
 }
 
@@ -2466,7 +2517,8 @@ fn plan_named_cuda(
     let driver = cuda_driver()?;
     let driver_us = started.elapsed().as_micros() as u64;
     let planned = Instant::now();
-    let plan = driver.plan(program, symbols, outputs, numeric_policy, named)?;
+    let policy = PlanPolicy::named(numeric_policy);
+    let plan = plan_cuda_blocks(driver, program, symbols, outputs, named, policy)?;
     proxima_telemetry::debug!(
         driver_us = driver_us,
         plan_us = planned.elapsed().as_micros() as u64,
