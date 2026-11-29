@@ -8,6 +8,8 @@
 #![cfg(all(feature = "metal", target_os = "macos"))]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+mod fixture_format;
+
 use std::collections::BTreeSet;
 use std::mem::MaybeUninit;
 
@@ -155,11 +157,10 @@ fn cell(builder: Builder, format: NumericFormat, cached_len: u64, head_dim: u32)
     assert!(!attention.is_empty(), "zero CachedAttention ops would compare nothing");
     let mut entries = Vec::new();
     for bound in &attention {
-        let mut packed = omega::PackedOperands::new();
-        for index in [2, 3, 6] {
-            packed.insert(bound.operands()[index].0, format);
-        }
-        let kernel = omega::emit(bound, &packed, policy).expect("a narrow scalar cache emits in every form");
+        let packed = [2, 3, 6].into_iter().fold((*bound).clone(), |described, index| {
+            fixture_format::reading_packed(described, bound.operands()[index].0, format)
+        });
+        let kernel = omega::emit(&packed, policy).expect("a narrow scalar cache emits in every form");
         assert!(!kernel.entry.ends_with("_ds"), "the cell must not pass through the decode split: {}", kernel.entry);
         assert!(kernel.source.contains("omega_kv_scalar_"), "the narrow cache is read through the rendered load");
         entries.push(kernel.entry.clone());
@@ -230,11 +231,10 @@ fn a_single_range_cache_shared_with_the_new_rows_is_refused_when_packed() {
         .collect();
     assert!(!attention.is_empty(), "zero CachedAttention ops would compare nothing");
     for bound in attention {
-        let mut packed = omega::PackedOperands::new();
-        for index in [2, 3, 6] {
-            packed.insert(bound.operands()[index].0, NumericFormat::Float16);
-        }
-        let error = omega::emit(bound, &packed, policy).expect_err("a packed node also bound as the new rows is refused");
+        let packed = [2, 3, 6].into_iter().fold((*bound).clone(), |described, index| {
+            fixture_format::reading_packed(described, bound.operands()[index].0, NumericFormat::Float16)
+        });
+        let error = omega::emit(&packed, policy).expect_err("a packed node also bound as the new rows is refused");
         assert!(matches!(error, omega::EmitError::CachedAttentionKvCodecNotSupported { .. }), "{error:?}");
     }
 }

@@ -146,7 +146,13 @@ mod support;
 use std::process::ExitCode;
 
 #[cfg(all(feature = "metal", target_os = "macos"))]
+#[path = "../tests/fixture_format/mod.rs"]
+mod fixture_format;
+
+#[cfg(all(feature = "metal", target_os = "macos"))]
 mod ladder {
+    use super::fixture_format;
+
 
     use core::ffi::c_void;
     use core::ptr::NonNull;
@@ -2973,8 +2979,8 @@ kernel void q6k_matvec_l3_shape(
         k: u32,
         weight_dtype: DType,
     ) -> (Vec<Op>, Vec<NodeId>) {
-        // Weight nodes declared BEFORE `activation` -- `packed_operands_of`
-        // (`omega/src/metal.rs:574`) zips `block_nodes` (program declaration
+        // Weight nodes declared BEFORE `activation` -- the bind
+        // (`LeafFormats::from_blocks`, which stamps each operand's format) zips `block_nodes` (program declaration
         // order) against the caller's own `blocks` slice POSITIONALLY, and
         // [`run_head_arm`] binds every weight's block before `activation`'s
         // (the SAME convention [`multi_tensor_matmul_program`] declares in).
@@ -3483,7 +3489,7 @@ kernel void q6k_matvec_l3_shape(
             bound
                 .operands()
                 .iter()
-                .all(|(_, _, gather)| gather.is_none()),
+                .all(|(_, _, gather, _)| gather.is_none()),
             "gather-free operands expected for ROW 344's own head program"
         );
 
@@ -3503,10 +3509,10 @@ kernel void q6k_matvec_l3_shape(
         );
         push_gathered_extent_row(&mut bytes, &bound.extents, output_axes, output_rank_len);
         push_gathered_extent_row(&mut bytes, &bound.extents, &reduce_axes, reduce_rank_len);
-        for (_, layout, _) in bound.operands() {
+        for (_, layout, _, _) in bound.operands() {
             push_i64(&mut bytes, layout.base);
         }
-        for (_, layout, _) in bound.operands() {
+        for (_, layout, _, _) in bound.operands() {
             push_i64_row(&mut bytes, &layout.strides, rank_len);
         }
         push_i64(&mut bytes, out_layout.base);
@@ -3607,15 +3613,17 @@ kernel void q6k_matvec_l3_shape(
         // packed-row fast path entirely (a from-scratch reproduction measured
         // ~1.24s/token instead of ~17ms -- this call is what `run_shape_arm`/
         // `run_head_arm` get for free through `omega::metal::plan`).
-        let packed_node_set: BTreeSet<NodeId> = [NodeId(0)].into_iter().collect();
-        correct_packed_matmul_layouts(&mut bound_ops, &packed_node_set);
+        bound_ops = bound_ops
+            .into_iter()
+            .map(|op| fixture_format::reading_packed(op, weight_node, codec))
+            .collect();
+        correct_packed_matmul_layouts(&mut bound_ops);
         let bound = bound_ops
             .into_iter()
             .find(|op| op.node == sums[0])
             .expect("the head sum's own fused reduce is present in the bound program");
 
-        let packed_operands: omega::PackedOperands = BTreeMap::from([(weight_node, codec)]);
-        let kernel = omega::emit(&bound, &packed_operands, production_policy)
+        let kernel = omega::emit(&bound, production_policy)
             .expect("production reduce fold emits an MSL kernel");
 
         let weight_index = kernel

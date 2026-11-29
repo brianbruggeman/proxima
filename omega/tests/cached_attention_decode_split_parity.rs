@@ -19,6 +19,8 @@
 ))]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+mod fixture_format;
+
 use half::{bf16, f16};
 use proxima_numeric::{FormatCodec, NumericFormat};
 use proxima_tensor::cpu::QuantizedBlock;
@@ -186,13 +188,14 @@ fn parity_cell(cached_len: u64, head_dim: u32, half_kv: bool) -> f32 {
         "head_dim {head_dim} cached_len {cached_len}: zero CachedAttention ops would compare nothing"
     );
     for bound in &attention {
-        let mut packed = omega::PackedOperands::new();
-        if half_kv {
-            for index in [2, 3, 6] {
-                packed.insert(bound.operands()[index].0, omega::Codec::Float16);
-            }
-        }
-        let kernel = omega::emit(bound, &packed, policy).expect("the bound attention op emits");
+        let described = if half_kv {
+            [2, 3, 6].into_iter().fold((*bound).clone(), |described, index| {
+                fixture_format::reading_packed(described, bound.operands()[index].0, omega::Codec::Float16)
+            })
+        } else {
+            (*bound).clone()
+        };
+        let kernel = omega::emit(&described, policy).expect("the bound attention op emits");
         assert_eq!(
             kernel.source.contains("device const ushort* in2"),
             half_kv,
@@ -385,11 +388,10 @@ fn card_06_bf16_decode_selects_source_and_declines_mixed_cache_codecs() {
         .iter()
         .find(|bound| matches!(bound.kind, BoundOpKind::CachedAttention { .. }))
         .expect("the fixture contains a cached attention operation");
-    let bf16 = [2, 3, 6]
-        .into_iter()
-        .map(|index| (attention.operands()[index].0, omega::Codec::BFloat16))
-        .collect::<omega::PackedOperands>();
-    let emitted = omega::emit(attention, &bf16, policy).expect("BF16 decode source emits");
+    let bf16 = [2, 3, 6].into_iter().fold(attention.clone(), |described, index| {
+        fixture_format::reading_packed(described, attention.operands()[index].0, omega::Codec::BFloat16)
+    });
+    let emitted = omega::emit(&bf16, policy).expect("BF16 decode source emits");
     assert!(
         emitted.entry.ends_with("_ds"),
         "selected source is decode split"
@@ -400,13 +402,15 @@ fn card_06_bf16_decode_selects_source_and_declines_mixed_cache_codecs() {
     assert!(emitted.source.contains("float4(kr4_new[index])"));
 
     let mixed = [
-        (attention.operands()[2].0, omega::Codec::BFloat16),
-        (attention.operands()[3].0, omega::Codec::BFloat16),
-        (attention.operands()[6].0, omega::Codec::Float16),
+        (2, omega::Codec::BFloat16),
+        (3, omega::Codec::BFloat16),
+        (6, omega::Codec::Float16),
     ]
     .into_iter()
-    .collect::<omega::PackedOperands>();
-    let error = omega::emit(attention, &mixed, policy)
+    .fold(attention.clone(), |described, (index, format)| {
+        fixture_format::reading_packed(described, attention.operands()[index].0, format)
+    });
+    let error = omega::emit(&mixed, policy)
         .expect_err("mixed BF16 and F16 cache operands must decline");
     assert!(matches!(
         error,
@@ -476,11 +480,10 @@ fn card_09_bf8_decode_matches_golden_vectors_and_declines_mixed_cache_codecs() {
         .iter()
         .find(|bound| matches!(bound.kind, BoundOpKind::CachedAttention { .. }))
         .expect("the fixture contains a cached attention operation");
-    let bf8 = [2, 3, 6]
-        .into_iter()
-        .map(|index| (attention.operands()[index].0, omega::Codec::BFloat8))
-        .collect::<omega::PackedOperands>();
-    let emitted = omega::emit(attention, &bf8, policy).expect("BF8 decode source emits");
+    let bf8 = [2, 3, 6].into_iter().fold(attention.clone(), |described, index| {
+        fixture_format::reading_packed(described, attention.operands()[index].0, omega::Codec::BFloat8)
+    });
+    let emitted = omega::emit(&bf8, policy).expect("BF8 decode source emits");
     assert!(
         emitted.entry.ends_with("_ds"),
         "selected source is decode split"
@@ -491,13 +494,15 @@ fn card_09_bf8_decode_matches_golden_vectors_and_declines_mixed_cache_codecs() {
     assert!(!emitted.source.contains("omega_bf8x4_to_float4"), "no format-named helper remains");
 
     let mixed = [
-        (attention.operands()[2].0, omega::Codec::BFloat8),
-        (attention.operands()[3].0, omega::Codec::BFloat8),
-        (attention.operands()[6].0, omega::Codec::Float16),
+        (2, omega::Codec::BFloat8),
+        (3, omega::Codec::BFloat8),
+        (6, omega::Codec::Float16),
     ]
     .into_iter()
-    .collect::<omega::PackedOperands>();
-    let error = omega::emit(attention, &mixed, policy)
+    .fold(attention.clone(), |described, (index, format)| {
+        fixture_format::reading_packed(described, attention.operands()[index].0, format)
+    });
+    let error = omega::emit(&mixed, policy)
         .expect_err("mixed BF8 and F16 cache operands must decline");
     assert!(matches!(
         error,
@@ -718,12 +723,12 @@ fn block_cell(format: NumericFormat, value_format: NumericFormat, cached_len: u6
         .collect();
     assert!(!attention.is_empty(), "zero CachedAttention ops would compare nothing");
     for bound in &attention {
-        let mut packed = omega::PackedOperands::new();
-        for index in [2, 3] {
-            packed.insert(bound.operands()[index].0, format);
-        }
-        packed.insert(bound.operands()[6].0, value_format);
-        let kernel = omega::emit(bound, &packed, policy).expect("a cached K and V in these layouts emit");
+        let described = [(2, format), (3, format), (6, value_format)]
+            .into_iter()
+            .fold((*bound).clone(), |described, (index, format)| {
+                fixture_format::reading_packed(described, bound.operands()[index].0, format)
+            });
+        let kernel = omega::emit(&described, policy).expect("a cached K and V in these layouts emit");
         assert_eq!(
             kernel.source.contains("omega_value_block_"),
             value_is_block,
@@ -956,12 +961,11 @@ fn cached_attention_emits_a_scalar_layout_no_cache_read_ever_named() {
         .find(|bound| matches!(bound.kind, BoundOpKind::CachedAttention { .. }))
         .expect("the fixture contains a cached attention operation");
     let e4m3 = NumericFormat::Scalar(proxima_numeric::float_layout::FloatLayout::E4M3FN);
-    let mut packed = omega::PackedOperands::new();
-    for index in [2, 3, 6] {
-        packed.insert(attention.operands()[index].0, e4m3);
-    }
+    let packed = [2, 3, 6].into_iter().fold(attention.clone(), |described, index| {
+        fixture_format::reading_packed(described, attention.operands()[index].0, e4m3)
+    });
 
-    let kernel = omega::emit(attention, &packed, policy).expect("an 8-bit scalar layout emits");
+    let kernel = omega::emit(&packed, policy).expect("an 8-bit scalar layout emits");
 
     assert!(kernel.entry.ends_with("_ds"), "{}", kernel.entry);
     assert!(kernel.source.contains("device const uchar* in2"), "the cache binds as 8-bit codes");
@@ -1133,13 +1137,13 @@ fn cached_attention_declines_a_scalar_k_beside_a_block_v_instead_of_reading_it_a
         .iter()
         .find(|bound| matches!(bound.kind, BoundOpKind::CachedAttention { .. }))
         .expect("the fixture contains a cached attention operation");
-    let mut mixed_with_block_value = omega::PackedOperands::new();
-    for index in [2, 3] {
-        mixed_with_block_value.insert(attention.operands()[index].0, NumericFormat::Float16);
-    }
-    mixed_with_block_value.insert(attention.operands()[6].0, NumericFormat::Q4_0);
+    let scalar_k = [2, 3].into_iter().fold(attention.clone(), |described, index| {
+        fixture_format::reading_packed(described, attention.operands()[index].0, NumericFormat::Float16)
+    });
+    let mixed_with_block_value =
+        fixture_format::reading_packed(scalar_k, attention.operands()[6].0, NumericFormat::Q4_0);
 
-    let error = omega::emit(attention, &mixed_with_block_value, policy)
+    let error = omega::emit(&mixed_with_block_value, policy)
         .expect_err("a scalar K beside a block V has no read path");
 
     assert!(matches!(error, omega::EmitError::CachedAttentionKvCodecNotSupported { .. }), "{error:?}");

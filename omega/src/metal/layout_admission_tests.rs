@@ -1,8 +1,7 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 
-use proxima_numeric::codec::Codec;
 use proxima_numeric::float_layout::{FloatLayout, NanPolicy, SignEncoding, Specials};
-use proxima_numeric::{DType, NumericPolicy};
+use proxima_numeric::{DType, NumericFormat, NumericPolicy};
 use proxima_tensor::{
     AxisTerm, Extent, IndexMap, NodeId, Op, ScalarOp, TensorError, append, bind, infer, map,
 };
@@ -10,8 +9,9 @@ use proxima_tensor::{
 use super::configured::prospective_input_capacity;
 use super::pipeline_buffers_upload::allocation_capacity;
 use super::prepare_uniforms_pack::{device_element_bytes, reject_unsupported_gpu_dtype};
-use super::{MetalError, packed_operands_of};
+use super::{MetalError, bind_refusal};
 use crate::msl::emit;
+use proxima_tensor::bind::LeafFormats;
 use proxima_tensor::cpu::QuantizedBlock;
 
 const E4M3_FROM_FIELDS: FloatLayout = FloatLayout {
@@ -98,7 +98,7 @@ fn emitted_source(program: &[Op]) -> String {
         .into_iter()
         .next()
         .expect("one bound op");
-    emit(&bound, &BTreeMap::new(), NumericPolicy::default())
+    emit(&bound, NumericPolicy::default())
         .expect("the layout operand emits")
         .source
 }
@@ -204,65 +204,50 @@ fn float_layout_admit_buffer_bytes_derive_from_layout_fields() {
 /// A `QuantizedBlock::Packed` whose codec has no Metal unpack kernel must be a
 /// typed refusal, never a silent read of packed bytes as `f32` elements.
 ///
-/// Before this check, `packed_operands_of` simply left such an operand off the
-/// packed table, so `reject_unsupported_gpu_dtype` saw an ordinary float node
-/// and the kernel decoded bytes as floats -- a flint-shaped checkpoint served
-/// garbage ids with no error anywhere. `Iq4Xs`/`Iq3S` now have unpack kernels;
-/// `Iq4Nl` still does not, and is the codec this test pins the refusal on.
+/// The bind stamps the format each block declares on its operand and admits it when a renderer
+/// spells it (`bind_plan::admit_formats`); a refusal reaches the caller as this typed
+/// `UnsupportedPackedCodec` (`bind_refusal`), never as packed bytes read as `f32` elements.
+/// Asserted for every format a renderer spells (`render::lowers`), none picked by name.
 #[test]
-fn a_packed_codec_without_a_metal_unpack_kernel_is_refused_by_name() {
-    let nodes = [NodeId(1), NodeId(2)];
-    let q4k_bytes = vec![0u8; proxima_gguf::quant::q4_k::BLOCK_BYTES];
-    let iq4_xs_bytes = vec![0u8; proxima_gguf::quant::iq4_xs::BLOCK_BYTES];
-    let iq4_nl_bytes = vec![0u8; proxima_gguf::quant::iq4_nl::BLOCK_BYTES];
-
-    let accepted = packed_operands_of(
-        &[nodes[0], nodes[1]],
-        &[
-            QuantizedBlock::Packed {
-                codec: Codec::Q4K,
-                bytes: &q4k_bytes,
-            },
-            QuantizedBlock::Packed {
-                codec: Codec::Iq4Xs,
-                bytes: &iq4_xs_bytes,
-            },
-        ],
-    )
-    .expect("both codecs have unpack kernels");
+fn every_lowerable_packed_codec_stays_packed_on_device() {
+    let program = negate_program(DType::Layout(E4M3_FROM_FIELDS));
+    let leaf = NodeId(0);
     assert_eq!(
-        accepted.get(&nodes[1]),
-        Some(&Codec::Iq4Xs),
-        "the iq4_xs operand stays packed on device"
+        LeafFormats::from_blocks(&program, &[QuantizedBlock::Float32(&[])]).get(leaf),
+        None,
+        "a Float32 carrier legitimately has no format"
     );
 
-    let refusal = packed_operands_of(
-        &nodes,
-        &[
-            QuantizedBlock::Float32(&[]),
-            QuantizedBlock::Packed {
-                codec: Codec::Iq4Nl,
-                bytes: &iq4_nl_bytes,
+    let mut exercised = 0;
+    for format in NumericFormat::ALL.into_iter().filter(crate::render::lowers) {
+        let bytes = vec![0u8; usize::from(format.packed_bytes())];
+        let formats = LeafFormats::from_blocks(
+            &program,
+            &[QuantizedBlock::Packed {
+                codec: format,
+                bytes: &bytes,
+            }],
+        );
+        assert_eq!(
+            formats.get(leaf),
+            Some(format),
+            "{format:?}: the operand stays packed on device"
+        );
+
+        let refusal = bind_refusal(
+            TensorError::NotLowerable {
+                node: leaf,
+                reason: crate::bind_plan::UNRENDERABLE_FORMAT,
             },
-        ],
-    )
-    .expect_err("iq4_nl has no Metal unpack kernel");
-    assert!(
-        matches!(
-            refusal,
-            MetalError::UnsupportedPackedCodec {
-                node,
-                codec: "iq4_nl",
-            } if node == nodes[1]
-        ),
-        "the refusal names the node and codec, got {refusal:?}"
-    );
-
-    // the non-quantized carrier is not a refusal: a Float32 block is exactly
-    // what "no codec" means
-    packed_operands_of(&[nodes[0]], &[QuantizedBlock::Float32(&[])]).expect(
-        "a Float32 carrier legitimately has no codec; only a PACKED block without a kernel is refused",
-    );
+            &formats,
+        );
+        assert!(
+            matches!(refusal, MetalError::UnsupportedPackedCodec { node, .. } if node == leaf),
+            "{format:?}: {refusal:?}"
+        );
+        exercised += 1;
+    }
+    assert!(exercised > 0, "no lowerable format exercised the admission");
 }
 
 #[test]

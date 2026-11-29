@@ -12,7 +12,10 @@
 //!
 //! Allocation: none; scratch is on the stack.
 
-use crate::block_layout::{BlockLayout, Coded, SubBlocks};
+use crate::block_layout::{BlockLayout, Coded, SubBlocks, SubFit, SubSearch};
+use core::ops::{Add, Div, Mul, Neg, Sub};
+
+use crate::fit_scalar::FitOps;
 use crate::block_codec::{MAX_SUB_COUNT, MAX_SUB_ELEMENTS};
 use crate::encode::{cursors_of, format_of, put_bits_at, put_code};
 use crate::encode_rule::{EncodeRule, SubRule};
@@ -34,7 +37,7 @@ fn put_sub_code(coded: &Coded, index: usize, code: u32, block: &mut [u8]) {
 }
 
 /// Stores a float field of the block (the scale or the min) and returns what the decoder reads back.
-fn put_float(layout: FloatLayout, offset: usize, value: f32, block: &mut [u8]) -> f32 {
+pub(crate) fn put_float(layout: FloatLayout, offset: usize, value: f32, block: &mut [u8]) -> f32 {
     let code = encode(value, layout);
     let bytes = usize::from(layout.width() / 8);
     block[offset..offset + bytes].copy_from_slice(&code.to_le_bytes()[..bytes]);
@@ -108,6 +111,101 @@ fn fit_block<const SUB: usize>(
         let shift = dmin * min_code as f32;
         for (value, code) in inputs[index].iter().zip(chunks[index].iter_mut()) {
             *code = nearest_even((value + shift) / step).clamp(rule.lowest, rule.highest) as u8;
+        }
+    }
+    let mut cursors = cursors_of(layout);
+    for &code in codes.iter().take(input.len()) {
+        put_code(layout, &mut cursors, u32::from(code), block);
+    }
+    Ok(())
+}
+
+/// The count of positive sub-block scale levels: the bias of an offset-binary scale, else half the
+/// range of a two's-complement one.
+fn scale_levels(coded: &Coded) -> i32 {
+    if coded.bias > 0 {
+        return i32::from(coded.bias);
+    }
+    let bits = u32::from(coded.low.bits) + coded.high.as_ref().map_or(0, |high| u32::from(high.bits));
+    1 << (bits - 1)
+}
+
+/// Encodes one block of a layout whose sub-blocks carry signed codes under their own scale and no
+/// min (Q3_K, Q6_K): ggml's `quantize_row_q3_K_ref` (ggml-quants.c:1229) and
+/// `quantize_row_q6_K_ref` (:1869), with the fit of `search.kind`.
+///
+/// The peak-signed sub-block scale maps to the most negative scale code, the block scale stores
+/// through `store` (which writes the float field and returns what the decoder reads back), and every
+/// element is requantized against that read-back scale. `store(block, byte_offset, value)` is the
+/// caller's, so this function never names the element type.
+///
+/// # Errors
+/// [`NumericError::NonFinite`] for a NaN or infinite element, [`NumericError::UnsupportedEncode`]
+/// when the layout has no sub-blocks or they exceed the stack scratch.
+pub(crate) fn encode_symmetric<Real>(
+    layout: &BlockLayout,
+    search: &SubSearch,
+    ops: &FitOps<Real>,
+    input: &[Real],
+    block: &mut [u8],
+    store: impl Fn(&mut [u8], usize, Real) -> Real,
+) -> Result<(), NumericError>
+where
+    Real: Copy
+        + PartialOrd
+        + From<i16>
+        + Add<Output = Real>
+        + Sub<Output = Real>
+        + Mul<Output = Real>
+        + Div<Output = Real>
+        + Neg<Output = Real>,
+{
+    let Some(sub) = &layout.sub else {
+        return Err(unsupported(layout, "a signed fit without sub-blocks"));
+    };
+    if input.iter().any(|value| !(ops.is_number)(value)) {
+        return Err(NumericError::NonFinite { format: format_of(layout) });
+    }
+    let count = usize::from(sub.count);
+    let size = input.len().checked_div(count).unwrap_or(0);
+    if size == 0 || count > MAX_SUB_COUNT || size > MAX_SUB_ELEMENTS {
+        return Err(unsupported(layout, "a sub-block shape the signed fit does not hold"));
+    }
+    let nmax = i32::from(layout.element.bias);
+    let zero = Real::from(0);
+    let mut codes = [0u8; MAX_SUB_ELEMENTS * MAX_SUB_COUNT];
+    let mut scales = [zero; MAX_SUB_COUNT];
+    let (mut max_scale, mut max_abs) = (zero, zero);
+    for (index, group) in input.chunks(size).enumerate().take(count) {
+        let scale = ops.fit_symmetric(search, nmax, group, &mut codes[index * size..(index + 1) * size]);
+        scales[index] = scale;
+        if (ops.magnitude)(scale) > max_abs {
+            max_abs = (ops.magnitude)(scale);
+            max_scale = scale;
+        }
+    }
+    block.fill(0);
+    let tiny = match search.kind {
+        SubFit::SymmetricScan => max_abs < ops.group_max_eps,
+        SubFit::SymmetricRefine | SubFit::MinMax => max_abs == zero,
+    };
+    if tiny && search.kind == SubFit::SymmetricScan {
+        return Ok(());
+    }
+    if !tiny {
+        let levels = scale_levels(&sub.scale);
+        let iscale = -Real::from(levels as i16) / max_scale;
+        let stored = store(block, usize::from(layout.scale.byte_offset), Real::from(1) / iscale);
+        for (index, scale) in scales.iter().enumerate().take(count) {
+            let level = (ops.nearest)(iscale * *scale).clamp(-levels, levels - 1);
+            put_sub_code(&sub.scale, index, (level + i32::from(sub.scale.bias)) as u32, block);
+            let step = stored * Real::from(level as i16);
+            if step == zero {
+                continue;
+            }
+            for (code, &value) in codes[index * size..(index + 1) * size].iter_mut().zip(&input[index * size..]) {
+                *code = ((ops.nearest)(value / step).clamp(-nmax, nmax - 1) + nmax) as u8;
+            }
         }
     }
     let mut cursors = cursors_of(layout);

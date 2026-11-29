@@ -22,7 +22,7 @@ fn identity_copy_source(bound: &BoundOp, program: &[Op]) -> Option<(NodeId, i64)
     let BoundOpKind::Elementwise { body, operands } = &bound.kind else {
         return None;
     };
-    let [(source, source_layout, source_lookup)] = operands.as_slice() else {
+    let [(source, source_layout, source_lookup, _)] = operands.as_slice() else {
         return None;
     };
     let is_identity_body = matches!(
@@ -42,7 +42,7 @@ fn identity_copy_source(bound: &BoundOp, program: &[Op]) -> Option<(NodeId, i64)
 }
 
 fn rewrite_read_sources(
-    operands: &mut [(NodeId, Layout, Option<Lookup>)],
+    operands: &mut [BoundOperand],
     alias_of: &BTreeMap<NodeId, (NodeId, i64)>,
 ) {
     for entry in operands.iter_mut() {
@@ -86,11 +86,11 @@ pub(super) fn apply_identity_copy_alias(
 
     let mut lookup_blocked: BTreeSet<NodeId> = BTreeSet::new();
     for bound in &built {
-        for (node, _, lookup) in bound.all_read_sources() {
+        for (node, _, lookup, _) in bound.all_read_sources() {
             if lookup.is_some() && immediate.contains_key(node) {
                 lookup_blocked.insert(*node);
             }
-            // this pass only rewrites the `(NodeId, Layout, Option<Lookup>)`
+            // this pass only rewrites the `BoundOperand`
             // triples themselves, never a `Lookup`'s own `indices` field --
             // an identity a gather elsewhere reads its INDEX values from
             // must keep existing as its own `BoundOp` or that gather's
@@ -178,6 +178,8 @@ mod tests {
             node: NodeId(node),
             dtype: DType::FLOAT32,
             extents: alloc::vec![4],
+            reduce_admits_tree: false,
+            reduce_folds_as_tree: false,
             kind: BoundOpKind::Elementwise {
                 body: ComposedBody::leaf(ScalarOp::Identity),
                 operands: alloc::vec![(
@@ -186,6 +188,7 @@ mod tests {
                         base: 0,
                         strides: smallvec::smallvec![1]
                     },
+                    None,
                     None
                 )],
             },
@@ -197,6 +200,8 @@ mod tests {
             node: NodeId(node),
             dtype: DType::FLOAT32,
             extents: alloc::vec![4],
+            reduce_admits_tree: false,
+            reduce_folds_as_tree: false,
             kind: BoundOpKind::Elementwise {
                 body: ComposedBody::leaf(ScalarOp::Add),
                 operands: alloc::vec![
@@ -206,6 +211,7 @@ mod tests {
                             base: 0,
                             strides: smallvec::smallvec![1]
                         },
+                        None,
                         None
                     ),
                     (
@@ -214,6 +220,7 @@ mod tests {
                             base: 0,
                             strides: smallvec::smallvec![1]
                         },
+                        None,
                         None
                     ),
                 ],

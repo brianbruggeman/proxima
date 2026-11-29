@@ -9,9 +9,11 @@ pub fn bind_unfused(
     shapes: &Shapes,
     outputs: &[NodeId],
     numeric_policy: NumericPolicy,
+    leaf_formats: &LeafFormats,
 ) -> Result<Vec<BoundOp>, TensorError> {
     let narrowed = narrow_accumulations(program, numeric_policy);
-    bind_plain_with_fusion(&narrowed, shapes, outputs, numeric_policy, false)
+    let built = bind_plain_with_fusion(&narrowed, shapes, outputs, numeric_policy, false)?;
+    Ok(stamp_formats(built, leaf_formats))
 }
 
 /// Binds for the CPU reference executor: [`bind_with_fusion`] with cached-attention fusion on, which
@@ -26,29 +28,22 @@ pub fn bind(
     bind_with_fusion(program, shapes, outputs, true, numeric_policy)
 }
 
-/// [`bind`] for a caller that binds some of `program`'s `Op::Input` leaves as
-/// packed (quantized) blocks: `packed_leaves` names them so
-/// [`BoundOpBuilder`] materializes a composed activation feeding a reduction
-/// over one, instead of leaving the CPU's packed-reduce path a body its
-/// admission contract refuses (a bare weight-times-activation product).
-///
-/// The quantized evaluators are the callers -- [`crate::cpu`]'s pooled and
-/// arena paths both know which nodes they bound packed bytes for, and nothing
-/// in `program` itself says so.
-pub fn bind_with_packed_leaves(
+/// [`bind`] with each packed leaf's format stamped on every operand that reads it:
+/// see [`LeafFormats`], which only [`LeafFormats::from_blocks`] fills.
+pub fn bind_with_leaf_formats(
     program: &[Op],
     shapes: &Shapes,
     outputs: &[NodeId],
-    packed_leaves: &BTreeSet<NodeId>,
+    leaf_formats: &LeafFormats,
     numeric_policy: NumericPolicy,
 ) -> Result<Vec<BoundOp>, TensorError> {
-    bind_with_fusion_and_packed_leaves(
+    bind_with_fusion_and_leaf_formats(
         program,
         shapes,
         outputs,
         true,
         numeric_policy,
-        packed_leaves,
+        leaf_formats,
         &Executes::CPU,
     )
 }
@@ -133,26 +128,25 @@ pub fn bind_with_fusion_for(
     numeric_policy: NumericPolicy,
     executes: &Executes,
 ) -> Result<Vec<BoundOp>, TensorError> {
-    bind_with_fusion_and_packed_leaves(
+    bind_with_fusion_and_leaf_formats(
         program,
         shapes,
         outputs,
         fuse_cached_attention,
         numeric_policy,
-        &BTreeSet::new(),
+        &LeafFormats::none(),
         executes,
     )
 }
 
-/// [`bind_with_fusion_for`] carrying the caller's packed-leaf set -- see
-/// [`bind_with_packed_leaves`].
-pub fn bind_with_fusion_and_packed_leaves(
+/// [`bind_with_fusion_for`] carrying the leaf formats; its last step is `stamp_formats`.
+pub fn bind_with_fusion_and_leaf_formats(
     program: &[Op],
     shapes: &Shapes,
     outputs: &[NodeId],
     fuse_cached_attention: bool,
     numeric_policy: NumericPolicy,
-    packed_leaves: &BTreeSet<NodeId>,
+    leaf_formats: &LeafFormats,
     executes: &Executes,
 ) -> Result<Vec<BoundOp>, TensorError> {
     let narrowed = narrow_accumulations(program, numeric_policy);
@@ -169,13 +163,13 @@ pub fn bind_with_fusion_and_packed_leaves(
     #[cfg(feature = "std")]
     let fuse_cached_attention =
         fuse_cached_attention && env::var_os("PROXIMA_DISABLE_CACHED_ATTENTION_FUSION").is_none();
-    let built = bind_cached_attention_fusion_with_packed_leaves(
+    let built = bind_cached_attention_fusion_with_leaf_formats(
         program,
         shapes,
         outputs,
         fuse_cached_attention,
         numeric_policy,
-        packed_leaves,
+        leaf_formats,
         executes,
     )?;
     #[cfg(feature = "instrument")]
@@ -205,7 +199,7 @@ pub fn bind_with_fusion_and_packed_leaves(
             outputs,
             fuse_cached_attention,
             (numeric_policy, executes),
-            packed_leaves,
+            leaf_formats,
         )?
     };
     #[cfg(feature = "std")]
@@ -223,7 +217,7 @@ pub fn bind_with_fusion_and_packed_leaves(
             outputs,
             fuse_cached_attention,
             (numeric_policy, executes),
-            packed_leaves,
+            leaf_formats,
         )?
     };
     #[cfg(feature = "std")]
@@ -276,7 +270,7 @@ pub fn bind_with_fusion_and_packed_leaves(
     } else {
         apply_identity_copy_alias(built, outputs, program)
     };
-    Ok(built)
+    Ok(stamp_formats(built, leaf_formats))
 }
 
 /// Binary [`Op::Elementwise`] lookup, gated on this crate's own
@@ -684,13 +678,13 @@ pub(super) fn gated_delta_net_candidates(
             // extents fully determine a natural layout whether or not a
             // repeat was actually present.
             if bind_natural {
-                operands.push((source, natural_layout(shapes.of(source)), None));
+                operands.push((source, natural_layout(shapes.of(source)), None, None));
                 continue;
             }
-            let Some((_, layout, lookup)) = resolved
+            let Some((_, layout, lookup, _)) = resolved
                 .iter()
                 .flat_map(|bound| bound.operands().iter())
-                .find(|(node, _, _)| *node == source)
+                .find(|(node, _, _, _)| *node == source)
             else {
                 operands.clear();
                 break;
@@ -699,7 +693,7 @@ pub(super) fn gated_delta_net_candidates(
                 operands.clear();
                 break;
             }
-            operands.push((source, layout.clone(), None));
+            operands.push((source, layout.clone(), None, None));
         }
         if operands.len() != source_nodes.len() {
             continue;
@@ -823,6 +817,8 @@ pub(super) fn gated_delta_net_candidates(
                 inv_sqrt_key_dim: found.inv_sqrt_key_dim,
                 state_out: found.state_out,
             },
+            reduce_admits_tree: false,
+            reduce_folds_as_tree: false,
         };
         candidates.push((fused, found.absorbed));
     }
@@ -1354,17 +1350,17 @@ pub(super) fn moe_topk_candidates(
         let sources = core::iter::once(found.scores).chain(found.weight_scores);
         let mut operands = Vec::with_capacity(2);
         for source in sources {
-            let Some((_, layout, lookup)) = resolved
+            let Some((_, layout, lookup, _)) = resolved
                 .iter()
                 .flat_map(|bound| bound.operands().iter())
-                .find(|(node, _, _)| *node == source)
+                .find(|(node, _, _, _)| *node == source)
             else {
                 break;
             };
             if lookup.is_some() || layout.strides.iter().any(|stride| *stride < 0) {
                 break;
             }
-            operands.push((source, layout.clone(), None));
+            operands.push((source, layout.clone(), None, None));
         }
         if operands.len() != 1 + usize::from(found.weight_scores.is_some()) {
             continue;
@@ -1384,6 +1380,8 @@ pub(super) fn moe_topk_candidates(
                 weight_total: found.weight_total,
                 stacked: found.stacked,
             },
+            reduce_admits_tree: false,
+            reduce_folds_as_tree: false,
         };
         candidates.push((fused, found.absorbed));
     }
@@ -1405,7 +1403,7 @@ pub(super) fn apply_moe_topk_fusion(
     outputs: &[NodeId],
     fuse_cached_attention: bool,
     target: (NumericPolicy, &Executes),
-    packed_leaves: &BTreeSet<NodeId>,
+    leaf_formats: &LeafFormats,
 ) -> Result<Vec<BoundOp>, TensorError> {
     let (numeric_policy, executes) = target;
     let initial_candidates = moe_topk_candidates(program, shapes, &built, outputs);
@@ -1431,7 +1429,7 @@ pub(super) fn apply_moe_topk_fusion(
         // the stacks are planned as outputs so the bind's chain fusion stops at
         // them; otherwise it folds a stack into whatever elementwise op reads it
         // and that op keeps reading the stack's inner nodes after they are absorbed
-        let sources = operands.iter().map(|(source, _, _)| *source).chain(
+        let sources = operands.iter().map(|(source, _, _, _)| *source).chain(
             stacked
                 .iter()
                 .flat_map(|(routes, weights)| [*routes, *weights]),
@@ -1444,13 +1442,13 @@ pub(super) fn apply_moe_topk_fusion(
     }
     // a plain rebind drops every `CachedAttention` spliced into `built`, and
     // only that fused op's runtime bound masks the zero-padded kv bucket
-    let rebuilt = bind_cached_attention_fusion_with_packed_leaves(
+    let rebuilt = bind_cached_attention_fusion_with_leaf_formats(
         program,
         shapes,
         &planning_outputs,
         fuse_cached_attention,
         numeric_policy,
-        packed_leaves,
+        leaf_formats,
         executes,
     )?;
     let candidates = moe_topk_candidates(program, shapes, &rebuilt, outputs);
@@ -1490,7 +1488,7 @@ pub(super) fn apply_gated_delta_net_fusion(
     outputs: &[NodeId],
     fuse_cached_attention: bool,
     target: (NumericPolicy, &Executes),
-    packed_leaves: &BTreeSet<NodeId>,
+    leaf_formats: &LeafFormats,
 ) -> Result<Vec<BoundOp>, TensorError> {
     let (numeric_policy, executes) = target;
     let initial_candidates = gated_delta_net_candidates(program, shapes, &built, outputs);
@@ -1513,7 +1511,7 @@ pub(super) fn apply_gated_delta_net_fusion(
         if !planning_outputs.contains(&fused.node) {
             planning_outputs.push(fused.node);
         }
-        for (source, _, _) in operands {
+        for (source, _, _, _) in operands {
             if !planning_outputs.contains(source) {
                 planning_outputs.push(*source);
             }
@@ -1525,13 +1523,13 @@ pub(super) fn apply_gated_delta_net_fusion(
     // full-attention/gated-delta-net model (recurrent-routed) loses all of its
     // cached-attention fusion the moment this feature is compiled in
     // (row 565: `built` measured 9-10 `CachedAttention` ops, `rebuilt` measured 0).
-    let rebuilt = bind_cached_attention_fusion_with_packed_leaves(
+    let rebuilt = bind_cached_attention_fusion_with_leaf_formats(
         program,
         shapes,
         &planning_outputs,
         fuse_cached_attention,
         numeric_policy,
-        packed_leaves,
+        leaf_formats,
         executes,
     )?;
     let candidates = gated_delta_net_candidates(program, shapes, &rebuilt, outputs);

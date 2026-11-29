@@ -2,6 +2,7 @@ use super::*;
 #[cfg(feature = "metal-output-placement")]
 use proxima_numeric::{FormatCodec, NumericError};
 
+use crate::identity::description_fingerprint;
 
 /// Resolves a program into a reusable [`Plan`]. `blocks` is read for its
 /// CODECS and shapes only — the data is not captured, so the same plan runs
@@ -99,7 +100,6 @@ pub(super) fn plan_from_prepared(
     // against `blocks` a second time is what keeps this field and
     // `prepared`'s own from being two independent computations that could
     // silently drift apart.
-    let packed_operands = prepared.packed_operands.clone();
     let emit_knobs =
         emit_knobs.with_operand_dtypes(core::mem::take(&mut prepared.operand_dtypes));
     let block_dtypes: Vec<DType> = prepared
@@ -107,7 +107,7 @@ pub(super) fn plan_from_prepared(
         .iter()
         .map(|node| gpu_dtype(program, &prepared.index_nodes, &prepared.resolved, *node))
         .collect();
-    let hazard_node_bytes = hazard_node_bytes(&prepared, &packed_operands, &block_dtypes);
+    let hazard_node_bytes = hazard_node_bytes(&prepared, &block_dtypes);
     Plan {
         configured_constraints: None,
         configured_input_contract: Vec::new(),
@@ -115,7 +115,6 @@ pub(super) fn plan_from_prepared(
         scoped_resource_rows: RefCell::new(Vec::new()),
         program: program.to_vec(),
         prepared,
-        packed_operands,
         block_dtypes,
         hazard_node_bytes,
         resident_nodes: BTreeSet::new(),
@@ -199,7 +198,6 @@ pub(super) fn execute_plan_inner(
         plan.scoped_resource_rows.borrow_mut().clear();
     }
     let prepared = &plan.prepared;
-    let packed_operands = &plan.packed_operands;
 
     // Partitioned routed programs may retain the same named expert input at
     // more than one dense position. Alias the staged descriptor by name at
@@ -380,7 +378,7 @@ pub(super) fn execute_plan_inner(
         }
     }
     for (position, bound) in prepared.resolved.iter().enumerate() {
-        if bound.all_read_sources().any(|(source, _, lookup)| {
+        if bound.all_read_sources().any(|(source, _, lookup, _)| {
             *source == NodeId(22)
                 || lookup
                     .as_ref()
@@ -408,7 +406,7 @@ pub(super) fn execute_plan_inner(
             operands = ?bound
                 .operands()
                 .iter()
-                .map(|(node, _, lookup)| (
+                .map(|(node, _, lookup, _)| (
                     *node,
                     lookup.is_some(),
                     plan.program.get(node.0 as usize).and_then(Op::name)
@@ -432,7 +430,6 @@ pub(super) fn execute_plan_inner(
             &encoder,
             &mut device_buffers,
             bound,
-            packed_operands,
             None,
             None,
             None,
@@ -617,7 +614,7 @@ pub(super) fn expert_buffers_for<'a>(
         bound
             .operands()
             .iter()
-            .any(|(operand, _, _lookup)| *operand == *node)
+            .any(|(operand, _, _lookup, _)| *operand == *node)
             .then_some((*node, buffers))
     });
     let Some((first_node, first_buffers)) = matched.next() else {
@@ -631,7 +628,7 @@ pub(super) fn expert_buffers_for<'a>(
             bound_operands = ?bound
                 .operands()
                 .iter()
-                .map(|(node, _, lookup)| (*node, lookup.is_some()))
+                .map(|(node, _, lookup, _)| (*node, lookup.is_some()))
                 .collect::<Vec<_>>(),
             "expert_source_bound_operands"
         );
@@ -820,30 +817,11 @@ pub(super) fn expert_source_signature(source: &proxima_tensor::cpu::ExpertSource
         signature = signature.wrapping_mul(1099511628211);
     };
     for entry in source.entries() {
-        let codec = match entry.block {
-            QuantizedBlock::Packed {
-                codec: Codec::Q2K,
-                bytes: _,
-            } => 1_u64,
-            QuantizedBlock::Packed {
-                codec: Codec::Q3K,
-                bytes: _,
-            } => 2_u64,
-            QuantizedBlock::Packed {
-                codec: Codec::Q4K,
-                bytes: _,
-            } => 3_u64,
-            QuantizedBlock::Packed {
-                codec: Codec::Q5K,
-                bytes: _,
-            } => 4_u64,
-            QuantizedBlock::Packed {
-                codec: Codec::Q6K,
-                bytes: _,
-            } => 5_u64,
-            _ => 0,
-        };
-        mix(codec);
+        let format_fingerprint = entry
+            .block
+            .format()
+            .map_or_else(String::new, |format| description_fingerprint(&format));
+        format_fingerprint.bytes().for_each(|byte| mix(u64::from(byte)));
         mix(entry.out_dim as u64);
         mix(entry.in_dim as u64);
         mix(entry.epoch);
@@ -1918,7 +1896,6 @@ impl HazardState {
 /// [`hazard_region`] widens to the rest of its buffer rather than guess.
 pub(super) fn hazard_node_bytes(
     prepared: &Prepared,
-    packed_operands: &PackedOperands,
     block_dtypes: &[DType],
 ) -> Vec<usize> {
     let mut bytes: Vec<usize> = Vec::new();
@@ -1935,10 +1912,10 @@ pub(super) fn hazard_node_bytes(
             .of(*node)
             .iter()
             .fold(1_u64, |count, extent| count.saturating_mul(*extent));
-        let node_bytes = match packed_operands.get(node) {
+        let node_bytes = match prepared.formats.get(*node) {
             Some(codec) => elements
-                .div_ceil(crate::msl::codec_block_elements(*codec) as u64)
-                .saturating_mul(crate::msl::codec_block_bytes(*codec) as u64),
+                .div_ceil(crate::msl::codec_block_elements(codec) as u64)
+                .saturating_mul(crate::msl::codec_block_bytes(codec) as u64),
             None => elements.saturating_mul(device_element_bytes(*dtype) as u64),
         };
         note(*node, usize::try_from(node_bytes).unwrap_or(usize::MAX));
@@ -2271,7 +2248,7 @@ pub(super) fn bound_weight_family(bound: &BoundOp, program: &[Op]) -> Option<Str
     bound
         .operands()
         .iter()
-        .find_map(|(source, _, _)| program[source.0 as usize].name())
+        .find_map(|(source, _, _, _)| program[source.0 as usize].name())
         .map(weight_family)
 }
 
@@ -2284,7 +2261,6 @@ pub(super) fn bound_weight_family(bound: &BoundOp, program: &[Op]) -> Option<Str
 pub(super) fn validate_kind_filter(
     filter: &KindFilter,
     prepared: &Prepared,
-    packed_operands: &PackedOperands,
     program: &[Op],
 ) -> Result<(), MetalError> {
     let total = prepared.resolved.len();
@@ -2293,7 +2269,7 @@ pub(super) fn validate_kind_filter(
         .iter()
         .filter(|bound| {
             !filter.matches(
-                classify_kind(bound, packed_operands),
+                classify_kind(bound),
                 bound_weight_family(bound, program).as_deref(),
             )
         })

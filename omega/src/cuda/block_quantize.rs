@@ -75,7 +75,7 @@ fn servable_layout(resolved: &BoundOp) -> Result<(&BlockLayout, ScaleArithmetic)
     };
     let dense_source = operands
         .first()
-        .is_some_and(|(_, layout, _)| layout.base == 0 && layout.strides.last() == Some(&1));
+        .is_some_and(|(_, layout, _, _)| layout.base == 0 && layout.strides.last() == Some(&1));
     match (
         producer_missing(layout).is_ok(),
         layout.block_bytes % 4 == 0,

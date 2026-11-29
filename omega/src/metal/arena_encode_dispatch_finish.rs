@@ -153,9 +153,7 @@ pub(super) fn extra_output_nodes(bound: &BoundOp) -> impl Iterator<Item = (NodeI
         _ => None,
     };
     let twin = match &bound.kind {
-        BoundOpKind::ElementwiseTwin { twin_node, .. } => {
-            Some((*twin_node, bound.output_len()))
-        }
+        BoundOpKind::ElementwiseTwin { twin_node, .. } => Some((*twin_node, bound.output_len())),
         _ => None,
     };
     bound
@@ -309,8 +307,12 @@ pub(super) fn arena_allocations(
 /// every op, so both stay plan-owned ([`attention_scratch_buffer`]).
 #[cfg(feature = "metal-plan-stable-buffers")]
 fn arena_scratch_bytes(plan: &Plan, bound: &BoundOp) -> Option<usize> {
-    let decode = matches!(bound.kind, BoundOpKind::CachedAttention { query_rows: 1, .. });
-    let shared = scratch_is_shared_with_schedule(bound, plan.numeric_policy, plan.attention_row_schedule);
+    let decode = matches!(
+        bound.kind,
+        BoundOpKind::CachedAttention { query_rows: 1, .. }
+    );
+    let shared =
+        scratch_is_shared_with_schedule(bound, plan.numeric_policy, plan.attention_row_schedule);
     (decode && !shared)
         .then(|| {
             cached_attention_scratch_len_with_schedule(
@@ -445,12 +447,12 @@ pub(super) fn build_buffer_arena(
         &found.releases,
         &group_of,
     ))
-        .filter(|layout| {
-            layout
-                .slot_bytes
-                .iter()
-                .all(|bytes| *bytes <= device.maxBufferLength())
-        });
+    .filter(|layout| {
+        layout
+            .slot_bytes
+            .iter()
+            .all(|bytes| *bytes <= device.maxBufferLength())
+    });
     let was_packed = packed.is_some();
     if !was_packed && concurrent {
         // whole-slot reuse leans on the buffer tracker, which does not see a scratch write
@@ -875,10 +877,14 @@ pub(super) fn cached_attention_scratch_len_with_schedule(
         .product::<u64>()
         .checked_div(*head_dim)?;
     #[cfg(feature = "metal-attn-split-rows")]
-    let form = crate::msl::cached_attention_form_with_schedule(&bound.kind, numeric_policy, schedule);
+    let form =
+        crate::msl::cached_attention_form_with_schedule(&bound.kind, numeric_policy, schedule);
     // a single-split row-tiled form writes the normalized rows straight to the output and has no merge dispatch, so it holds no scratch
     #[cfg(feature = "metal-attn-split-rows")]
-    if matches!(form, Some(crate::msl::CachedAttentionForm::TwoRangeRowTiled { splits: 1, .. })) {
+    if matches!(
+        form,
+        Some(crate::msl::CachedAttentionForm::TwoRangeRowTiled { splits: 1, .. })
+    ) {
         return None;
     }
     #[cfg(feature = "metal-attn-split-rows")]
@@ -1059,14 +1065,12 @@ pub(super) fn attention_scratch_buffer(
 fn resolve_route_prepass(
     device: &ProtocolObject<dyn MTLDevice>,
     bound: &BoundOp,
-    packed_operands: &PackedOperands,
     numeric_policy: NumericPolicy,
     cache_key: &str,
     math_mode: MathMode,
     knobs: &EmitKnobs,
 ) -> Result<Option<ResolvedPrepass>, MetalError> {
-    let Some(([count, place], words)) =
-        crate::msl::route_prepass(bound, packed_operands, numeric_policy, knobs)?
+    let Some(([count, place], words)) = crate::msl::route_prepass(bound, numeric_policy, knobs)?
     else {
         return Ok(None);
     };
@@ -1082,10 +1086,9 @@ fn resolve_route_prepass(
         place: place_pipeline,
         grid: count.grid,
         words,
-        indirect_offset: crate::msl::route_compaction_indirect_offset(bound, packed_operands, knobs),
+        indirect_offset: crate::msl::route_compaction_indirect_offset(bound, knobs),
     }))
 }
-
 
 /// One position's `(pipeline, bindings, grid, merge)`: the per-`bound` body
 /// of [`resolve_steps`], extracted so [`Plan::refit_symbols`] re-resolves
@@ -1097,25 +1100,18 @@ pub(super) fn resolve_step(
     plan: &Plan,
     bound: &BoundOp,
 ) -> Result<ResolvedStep, MetalError> {
-    let packed_operands = &plan.packed_operands;
     let numeric_policy = plan.numeric_policy;
     let knobs = &plan.emit_knobs;
     let configured_dense_mma_input_layout = plan.dense_mma_input_layout;
     let math_mode = plan.math_mode;
     let attention_mma_selection = plan.attention_mma_selection;
     let attention_row_schedule = plan.attention_row_schedule;
-    let (bindings, grid) = kernel_dispatch_shape_with_schedule(
-        bound,
-        packed_operands,
-        numeric_policy,
-        attention_row_schedule,
-        knobs,
-    )?;
+    let (bindings, grid) =
+        kernel_dispatch_shape_with_schedule(bound, numeric_policy, attention_row_schedule, knobs)?;
     let dense_mma_input_layout = configured_dense_mma_input_layout
-        .unwrap_or_else(|| crate::msl::default_dense_mma_input_layout(bound, packed_operands, numeric_policy));
+        .unwrap_or_else(|| crate::msl::default_dense_mma_input_layout(bound, numeric_policy));
     let mut cache_key = crate::msl::kernel_cache_key_for_grid_with_layout(
         bound,
-        packed_operands,
         numeric_policy,
         knobs,
         &grid,
@@ -1138,7 +1134,7 @@ pub(super) fn resolve_step(
     {
         crate::msl::debug_tiled_gemm_classification(
             bound,
-            &crate::identity::operand_codecs(bound, packed_operands),
+            &bound.operand_formats().collect::<Vec<_>>(),
             numeric_policy,
             *reduce_op,
             *init,
@@ -1153,7 +1149,6 @@ pub(super) fn resolve_step(
     let pipeline = pipeline_for(
         device,
         bound,
-        packed_operands,
         &cache_key,
         math_mode,
         numeric_policy,
@@ -1184,15 +1179,8 @@ pub(super) fn resolve_step(
         }
         None => None,
     };
-    let prepass = resolve_route_prepass(
-        device,
-        bound,
-        packed_operands,
-        numeric_policy,
-        &cache_key,
-        math_mode,
-        knobs,
-    )?;
+    let prepass =
+        resolve_route_prepass(device, bound, numeric_policy, &cache_key, math_mode, knobs)?;
     #[cfg(feature = "metal-moe-mul-mat-id")]
     let round_group = match &bound.kind {
         BoundOpKind::RoundBatchedReduce { .. } => Some(ensure_round_group_resolved(device, bound)?),
@@ -1280,9 +1268,7 @@ fn refit_steps(
     }
     patches
         .iter()
-        .map(|(position, bound)| {
-            resolve_step(device, plan, bound).map(|step| (*position, step))
-        })
+        .map(|(position, bound)| resolve_step(device, plan, bound).map(|step| (*position, step)))
         .collect::<Result<Vec<_>, _>>()
         .map(Some)
 }
@@ -1457,16 +1443,8 @@ pub(super) fn resolve_steps(
 /// gathered weight: this diagnostic's blit substitution has no gather-aware
 /// ABI.
 #[cfg(feature = "instrument")]
-pub(super) fn is_packed_multi_token_projection(
-    bound: &BoundOp,
-    packed_operands: &PackedOperands,
-    knobs: &EmitKnobs,
-) -> bool {
-    let quantized: Vec<Option<Codec>> = bound
-        .operands()
-        .iter()
-        .map(|(node, _, _)| packed_operands.get(node).copied())
-        .collect();
+pub(super) fn is_packed_multi_token_projection(bound: &BoundOp, knobs: &EmitKnobs) -> bool {
+    let quantized: Vec<Option<Codec>> = bound.operand_formats().collect();
     let Some(block) = crate::msl::packed_row_block(bound, &quantized, knobs) else {
         return false;
     };
@@ -1487,7 +1465,6 @@ pub(super) fn is_packed_multi_token_projection(
 #[allow(clippy::too_many_arguments)]
 fn capture_dispatch(
     bound: &BoundOp,
-    packed_operands: &PackedOperands,
     pipeline: &Retained<ProtocolObject<dyn MTLComputePipelineState>>,
     grid: GridSpec,
     bindings: &[Binding],
@@ -1503,7 +1480,7 @@ fn capture_dispatch(
     let route_prepass_only = wanted.trim() == "route-prepass";
     let matched = wanted.trim() == "all"
         || (route_prepass_only && prepass.is_some())
-        || (output_only && is_packed_multi_token_projection(bound, packed_operands, &crate::msl::ambient_knobs()))
+        || (output_only && is_packed_multi_token_projection(bound, &crate::msl::ambient_knobs()))
         || wanted
             .split(',')
             .filter_map(|token| token.trim().parse::<u32>().ok())
@@ -1527,10 +1504,8 @@ fn capture_dispatch(
     let operand_records: Vec<String> = bound
         .operands()
         .iter()
-        .map(|(node, layout, _lookup)| {
-            let codec = packed_operands
-                .get(node)
-                .map_or("unpacked".to_string(), |codec| format!("{codec:?}"));
+        .map(|(node, layout, _lookup, format)| {
+            let codec = format.map_or("unpacked".to_string(), |codec| format!("{codec:?}"));
             format!(
                 "({}, {:?}, {:?}, {codec})",
                 node.0, layout.strides, bound.dtype
@@ -1694,7 +1669,8 @@ fn capture_dispatch(
             .map(|owner| owner.0);
         let route_prepass_dispatches = ROUTE_PREPASS_DISPATCHES
             * u64::from(
-                crate::msl::route_prepass_active(bound, packed_operands, &crate::msl::ambient_knobs()) && prepass_owner.is_none(),
+                crate::msl::route_prepass_active(bound, &crate::msl::ambient_knobs())
+                    && prepass_owner.is_none(),
             );
         let captured_prepass = prepass.and_then(|(resolved_prepass, compaction, _)| {
             live_buffers.push((bindings.len(), compaction.clone(), 0));
@@ -1704,7 +1680,7 @@ fn capture_dispatch(
                 grid: resolved_prepass.grid,
             })
         });
-        let missing_prepass = (crate::msl::route_prepass_active(bound, packed_operands, &crate::msl::ambient_knobs()) && prepass.is_none()).then(|| {
+        let missing_prepass = (crate::msl::route_prepass_active(bound, &crate::msl::ambient_knobs()) && prepass.is_none()).then(|| {
             "a compacted grouped gemm needs its route prepass, which this capture call did not receive".to_string()
         });
         let extras_reason =
@@ -1721,10 +1697,8 @@ fn capture_dispatch(
         let live_operands = bound
             .operands()
             .iter()
-            .map(|(node, _layout, _lookup)| {
-                let codec = packed_operands
-                    .get(node)
-                    .map_or("unpacked".to_string(), |codec| format!("{codec:?}"));
+            .map(|(node, _layout, _lookup, format)| {
+                let codec = format.map_or("unpacked".to_string(), |codec| format!("{codec:?}"));
                 (node.0, codec)
             })
             .collect();
@@ -1800,7 +1774,8 @@ fn output_snapshot(
     offset: usize,
 ) -> Option<(CaptureCopy, OutputSource)> {
     let elements = bound.output_len().max(1);
-    let bytes = (elements * device_element_bytes(bound.dtype)).min(buffer.length().saturating_sub(offset));
+    let bytes =
+        (elements * device_element_bytes(bound.dtype)).min(buffer.length().saturating_sub(offset));
     let destination = buffer
         .device()
         .newBufferWithLength_options(bytes.max(4), MTLResourceOptions::StorageModeShared)?;
@@ -1873,7 +1848,10 @@ fn encode_capture_copy(
         encoder.setBuffer_offset_atIndex(Some(&copy.source), copy.source_offset, 0);
         encoder.setBuffer_offset_atIndex(Some(&copy.destination), 0, 1);
     }
-    let width = pipeline.maxTotalThreadsPerThreadgroup().min(copy.bytes).max(1);
+    let width = pipeline
+        .maxTotalThreadsPerThreadgroup()
+        .min(copy.bytes)
+        .max(1);
     encoder.dispatchThreads_threadsPerThreadgroup(
         MTLSize {
             width: copy.bytes,
@@ -2025,7 +2003,8 @@ pub(super) fn flush_pending_capture_dumps() {
             let offset = &snapshot.map_or(*read_offset, |source| source.offset);
             // step in the name: without it, a later step silently overwrites
             // an earlier step's dump of the same node.
-            let elements_note = snapshot.map_or(String::new(), |source| format!("_n{}", source.elements));
+            let elements_note =
+                snapshot.map_or(String::new(), |source| format!("_n{}", source.elements));
             let path = dir.join(format!(
                 "node{node}_step{step}_buf{index}_off{offset}_len{length}{elements_note}.bin"
             ));
@@ -2068,12 +2047,15 @@ pub(super) fn flush_pending_capture_dumps() {
             }
             uniforms_note = format!("node{node}_step{step}_uniforms_len{uniforms_len}.bin");
         }
-        let output_note = entry.output_source.as_ref().map_or(String::new(), |source| {
-            format!(
-                "output_binding={}\noutput_elements={}\n",
-                source.binding, source.elements
-            )
-        });
+        let output_note = entry
+            .output_source
+            .as_ref()
+            .map_or(String::new(), |source| {
+                format!(
+                    "output_binding={}\noutput_elements={}\n",
+                    source.binding, source.elements
+                )
+            });
         let meta = format!(
             "{}\nstep={}\nentry={}\nmsl_sha256={}\ndispatch={}\ngrid={:?}\nthreadgroup={:?}\ndtype={}\nextents={}\nbuffers=[{}]\nuniforms={uniforms_note}\n{output_note}",
             entry.bound_op_line,
@@ -3061,11 +3043,19 @@ impl CapturedDispatch {
     ///
     /// As [`Self::time_gpu_ns`], plus [`MetalError::CompileFailed`] when no
     /// buffer is bound at `bindings.len()`.
-    pub fn time_gpu_ns_indirect(&self, batch: usize, indirect_offset: usize) -> Result<f64, MetalError> {
+    pub fn time_gpu_ns_indirect(
+        &self,
+        batch: usize,
+        indirect_offset: usize,
+    ) -> Result<f64, MetalError> {
         self.time_gpu_ns_launch(batch, Some(indirect_offset))
     }
 
-    fn time_gpu_ns_launch(&self, batch: usize, indirect_offset: Option<usize>) -> Result<f64, MetalError> {
+    fn time_gpu_ns_launch(
+        &self,
+        batch: usize,
+        indirect_offset: Option<usize>,
+    ) -> Result<f64, MetalError> {
         let arguments = match indirect_offset {
             Some(_) => Some(
                 self.buffers
@@ -3073,7 +3063,8 @@ impl CapturedDispatch {
                     .find(|(index, _, _)| *index == self.bindings.len())
                     .map(|(_, buffer, offset)| (buffer.clone(), *offset))
                     .ok_or_else(|| MetalError::CompileFailed {
-                        log: "captured dispatch has no compaction buffer for an indirect launch".to_string(),
+                        log: "captured dispatch has no compaction buffer for an indirect launch"
+                            .to_string(),
                     })?,
             ),
             None => None,
@@ -3849,7 +3840,6 @@ pub(super) fn encode_op(
     encoder: &ProtocolObject<dyn MTLComputeCommandEncoder>,
     device_buffers: &mut BTreeMap<NodeId, DeviceBuffer>,
     bound: &BoundOp,
-    packed_operands: &PackedOperands,
     placement: Option<(&MetalBuffer, usize)>,
     // row 555: the fused `GatedDeltaNet` op's `state_out` is a SECOND output
     // node absorbed into this bound op's own identity (`bound.node` is the
@@ -3894,7 +3884,7 @@ pub(super) fn encode_op(
     route_compactions: Option<&mut RouteCompactions>,
 ) -> Result<Option<(MetalBuffer, usize)>, MetalError> {
     let dense_mma_input_layout = resolved.map_or_else(
-        || crate::msl::default_dense_mma_input_layout(bound, packed_operands, numeric_policy),
+        || crate::msl::default_dense_mma_input_layout(bound, numeric_policy),
         |step| step.dense_mma_input_layout,
     );
     let expert_source_node = match expert_buffers {
@@ -3902,7 +3892,7 @@ pub(super) fn encode_op(
         Some(expert_buffers) => bound
             .operands()
             .iter()
-            .any(|(node, _, _lookup)| *node == expert_buffers.node)
+            .any(|(node, _, _lookup, _)| *node == expert_buffers.node)
             .then_some(expert_buffers.node)
             .ok_or(MetalError::ExpertSourceUnsupported {
                 node: expert_buffers.node,
@@ -3954,195 +3944,179 @@ pub(super) fn encode_op(
     let owned_bindings: Vec<Binding>;
     let owned_merge: Option<ResolvedMergeStep>;
     let owned_prepass: Option<ResolvedPrepass>;
-    let (pipeline, bindings, grid, merge, prepass) =
-        if let Some(step) = resolved.filter(|_| expert_buffers.is_none()) {
-            (
-                step.pipeline.clone(),
-                step.bindings.as_slice(),
-                step.grid,
-                step.merge.as_ref(),
-                step.prepass.as_ref(),
-            )
-        } else if let Some(source_node) = expert_source_node {
-            let (binding_identity, grid) =
-                kernel_dispatch_shape(bound, packed_operands, numeric_policy, knobs)?;
-            let mut cache_key = crate::msl::kernel_cache_key_for_grid_with_layout(
-                bound,
-                packed_operands,
-                numeric_policy,
-                knobs,
-                &grid,
-                dense_mma_input_layout,
-                attention_row_schedule,
-            )?;
-            cache_key.push(math_mode.cache_token());
-            cache_key.push_str(attention_mma_selection.cache_token_for(bound));
-            cache_key.push_str(&attention_row_schedule.cache_token_for(bound, numeric_policy));
-            let uniform_codec = expert_buffers.and_then(|buffers| {
-                let mut codecs = buffers
-                    .descriptor_records
-                    .iter()
-                    .filter(|descriptor| descriptor.byte_length != 0)
-                    .map(|descriptor| descriptor.codec);
-                let first = codecs.next()?;
-                (packed_operands.get(&source_node) == Some(&first)
-                    && codecs.all(|codec| codec == first))
-                .then_some(first)
-            });
-            if let Some(codec) = uniform_codec {
-                cache_key.push_str("_uniform_expert_");
-                cache_key.push_str(&crate::msl::codec_cache_key(codec));
-                trace!(codec = ?codec, node = ?source_node, "expert lowering mode uniform");
-            } else {
-                cache_key.push_str("_mixed_expert");
-                trace!(node = ?source_node, "expert lowering mode mixed");
-            }
-            cache_key.push_str(&format!("_{binding_identity:?}"));
-            let shared_device = MetalDevice::current()?;
-            let kernel = shared_device.mixed_kernel(&cache_key);
-            let kernel = match kernel {
-                Some(kernel) => kernel,
-                None => {
-                    let kernel = if let Some(codec) = uniform_codec {
-                        crate::msl::emit_with_uniform_expert_source(
-                            bound,
-                            packed_operands,
-                            numeric_policy,
-                            knobs,
-                            source_node,
-                            codec,
-                        )?
-                    } else {
-                        crate::msl::emit_with_expert_sources(
-                            bound,
-                            packed_operands,
-                            numeric_policy,
-                            knobs,
-                            source_node,
-                        )?
-                    };
-                    shared_device.insert_mixed_kernel(&cache_key, &kernel);
-                    kernel
-                }
-            };
-            let pipeline = pipeline_for_kernel(device, &kernel, &cache_key, math_mode)?;
-            // the cache key omits the grid, so a hit's kernel carries the row count of the call that rendered it
-            let expert_grid = crate::msl::expert_source_grid(
-                bound,
-                packed_operands,
-                numeric_policy,
-                knobs,
-                source_node,
-                uniform_codec,
-            )?;
-            owned_bindings = kernel.bindings;
-            if crate::msl::route_prepass_active(bound, packed_operands, knobs) {
-                return Err(MetalError::ExpertSourceUnsupported {
-                    node: source_node,
-                    reason: "a compacted grouped gemm has no expert-source lowering",
-                });
-            }
-            owned_prepass = None;
-            (
-                pipeline,
-                owned_bindings.as_slice(),
-                expert_grid,
-                None,
-                owned_prepass.as_ref(),
-            )
+    let (pipeline, bindings, grid, merge, prepass) = if let Some(step) =
+        resolved.filter(|_| expert_buffers.is_none())
+    {
+        (
+            step.pipeline.clone(),
+            step.bindings.as_slice(),
+            step.grid,
+            step.merge.as_ref(),
+            step.prepass.as_ref(),
+        )
+    } else if let Some(source_node) = expert_source_node {
+        let (binding_identity, grid) = kernel_dispatch_shape(bound, numeric_policy, knobs)?;
+        let mut cache_key = crate::msl::kernel_cache_key_for_grid_with_layout(
+            bound,
+            numeric_policy,
+            knobs,
+            &grid,
+            dense_mma_input_layout,
+            attention_row_schedule,
+        )?;
+        cache_key.push(math_mode.cache_token());
+        cache_key.push_str(attention_mma_selection.cache_token_for(bound));
+        cache_key.push_str(&attention_row_schedule.cache_token_for(bound, numeric_policy));
+        let uniform_codec = expert_buffers.and_then(|buffers| {
+            let mut codecs = buffers
+                .descriptor_records
+                .iter()
+                .filter(|descriptor| descriptor.byte_length != 0)
+                .map(|descriptor| descriptor.codec);
+            let first = codecs.next()?;
+            (bound
+                .operands()
+                .iter()
+                .any(|(node, _, _, format)| *node == source_node && *format == Some(first))
+                && codecs.all(|codec| codec == first))
+            .then_some(first)
+        });
+        if let Some(codec) = uniform_codec {
+            cache_key.push_str("_uniform_expert_");
+            cache_key.push_str(&crate::msl::codec_cache_key(codec));
+            trace!(codec = ?codec, node = ?source_node, "expert lowering mode uniform");
         } else {
-            // `kernel_cache_key`/`kernel_dispatch_shape` are the cheap halves of
-            // `emit`'s work -- structural fingerprint, bindings, grid -- with no
-            // MSL body text rendered. On a pipeline-cache HIT (the steady-decode
-            // case, `plan_hits`/`gpu_exec`'s own row) `emit` itself is never
-            // called; only a genuine miss inside `pipeline_for` pays for the
-            // full render + compile.
-            let (bindings, grid) = kernel_dispatch_shape_with_schedule(
-                bound,
-                packed_operands,
-                numeric_policy,
-                attention_row_schedule,
-                knobs,
-            )?;
-            let mut cache_key = crate::msl::kernel_cache_key_for_grid_with_layout(
-                bound,
-                packed_operands,
-                numeric_policy,
-                knobs,
-                &grid,
-                dense_mma_input_layout,
-                attention_row_schedule,
-            )?;
-            cache_key.push(math_mode.cache_token());
-            cache_key.push_str(attention_mma_selection.cache_token_for(bound));
-            cache_key.push_str(&attention_row_schedule.cache_token_for(bound, numeric_policy));
-            #[cfg(feature = "instrument")]
-            {
-                counter!(EMIT_CALLS, 1);
-                counter!(EMIT_TICKS, elapsed_ticks(emit_started));
+            cache_key.push_str("_mixed_expert");
+            trace!(node = ?source_node, "expert lowering mode mixed");
+        }
+        cache_key.push_str(&format!("_{binding_identity:?}"));
+        let shared_device = MetalDevice::current()?;
+        let kernel = shared_device.mixed_kernel(&cache_key);
+        let kernel = match kernel {
+            Some(kernel) => kernel,
+            None => {
+                let kernel = if let Some(codec) = uniform_codec {
+                    crate::msl::emit_with_uniform_expert_source(
+                        bound,
+                        numeric_policy,
+                        knobs,
+                        source_node,
+                        codec,
+                    )?
+                } else {
+                    crate::msl::emit_with_expert_sources(bound, numeric_policy, knobs, source_node)?
+                };
+                shared_device.insert_mixed_kernel(&cache_key, &kernel);
+                kernel
             }
-            #[cfg(feature = "instrument")]
-            let pipeline_started = read_ticks();
-            let pipeline = pipeline_for(
-                device,
-                bound,
-                packed_operands,
-                &cache_key,
-                math_mode,
-                numeric_policy,
-                knobs,
-                dense_mma_input_layout,
-                attention_mma_selection,
-                attention_row_schedule,
-            )?;
-            #[cfg(feature = "instrument")]
-            {
-                counter!(PIPELINE_LOOKUP_CALLS, 1);
-                counter!(PIPELINE_LOOKUP_TICKS, elapsed_ticks(pipeline_started));
-            }
-            // This cold path (`resolved: None`: `execute_plan`, the
-            // `*_op_timed` diagnostics) has no `Plan` to own a scratch buffer
-            // or a resolved merge pipeline -- it resolves both itself, here,
-            // exactly like `pipeline_for`/`kernel_dispatch_shape` just above,
-            // rather than caching them plan-side. `None` (every non-
-            // `CachedAttention` op, or a `CachedAttention` op under a policy
-            // that withholds `ContextSplitMerge`) costs nothing extra: `emit_
-            // cached_attention_merge` returns `None` before rendering anything.
-            owned_merge = match crate::msl::emit_cached_attention_merge_with_schedule(
-                bound,
-                numeric_policy,
-                attention_row_schedule,
-            )? {
-                Some(merge_kernel) => {
-                    let merge_cache_key = merge_pipeline_key(&cache_key, &merge_kernel);
-                    let merge_pipeline =
-                        pipeline_for_kernel(device, &merge_kernel, &merge_cache_key, math_mode)?;
-                    Some(ResolvedMergeStep {
-                        pipeline: merge_pipeline,
-                        bindings: merge_kernel.bindings,
-                        grid: merge_kernel.grid,
-                    })
-                }
-                None => None,
-            };
-            owned_prepass = resolve_route_prepass(
-                device,
-                bound,
-                packed_operands,
-                numeric_policy,
-                &cache_key,
-                math_mode,
-                knobs,
-            )?;
-            owned_bindings = bindings;
-            (
-                pipeline,
-                owned_bindings.as_slice(),
-                grid,
-                owned_merge.as_ref(),
-                owned_prepass.as_ref(),
-            )
         };
+        let pipeline = pipeline_for_kernel(device, &kernel, &cache_key, math_mode)?;
+        // the cache key omits the grid, so a hit's kernel carries the row count of the call that rendered it
+        let expert_grid = crate::msl::expert_source_grid(
+            bound,
+            numeric_policy,
+            knobs,
+            source_node,
+            uniform_codec,
+        )?;
+        owned_bindings = kernel.bindings;
+        if crate::msl::route_prepass_active(bound, knobs) {
+            return Err(MetalError::ExpertSourceUnsupported {
+                node: source_node,
+                reason: "a compacted grouped gemm has no expert-source lowering",
+            });
+        }
+        owned_prepass = None;
+        (
+            pipeline,
+            owned_bindings.as_slice(),
+            expert_grid,
+            None,
+            owned_prepass.as_ref(),
+        )
+    } else {
+        // `kernel_cache_key`/`kernel_dispatch_shape` are the cheap halves of
+        // `emit`'s work -- structural fingerprint, bindings, grid -- with no
+        // MSL body text rendered. On a pipeline-cache HIT (the steady-decode
+        // case, `plan_hits`/`gpu_exec`'s own row) `emit` itself is never
+        // called; only a genuine miss inside `pipeline_for` pays for the
+        // full render + compile.
+        let (bindings, grid) = kernel_dispatch_shape_with_schedule(
+            bound,
+            numeric_policy,
+            attention_row_schedule,
+            knobs,
+        )?;
+        let mut cache_key = crate::msl::kernel_cache_key_for_grid_with_layout(
+            bound,
+            numeric_policy,
+            knobs,
+            &grid,
+            dense_mma_input_layout,
+            attention_row_schedule,
+        )?;
+        cache_key.push(math_mode.cache_token());
+        cache_key.push_str(attention_mma_selection.cache_token_for(bound));
+        cache_key.push_str(&attention_row_schedule.cache_token_for(bound, numeric_policy));
+        #[cfg(feature = "instrument")]
+        {
+            counter!(EMIT_CALLS, 1);
+            counter!(EMIT_TICKS, elapsed_ticks(emit_started));
+        }
+        #[cfg(feature = "instrument")]
+        let pipeline_started = read_ticks();
+        let pipeline = pipeline_for(
+            device,
+            bound,
+            &cache_key,
+            math_mode,
+            numeric_policy,
+            knobs,
+            dense_mma_input_layout,
+            attention_mma_selection,
+            attention_row_schedule,
+        )?;
+        #[cfg(feature = "instrument")]
+        {
+            counter!(PIPELINE_LOOKUP_CALLS, 1);
+            counter!(PIPELINE_LOOKUP_TICKS, elapsed_ticks(pipeline_started));
+        }
+        // This cold path (`resolved: None`: `execute_plan`, the
+        // `*_op_timed` diagnostics) has no `Plan` to own a scratch buffer
+        // or a resolved merge pipeline -- it resolves both itself, here,
+        // exactly like `pipeline_for`/`kernel_dispatch_shape` just above,
+        // rather than caching them plan-side. `None` (every non-
+        // `CachedAttention` op, or a `CachedAttention` op under a policy
+        // that withholds `ContextSplitMerge`) costs nothing extra: `emit_
+        // cached_attention_merge` returns `None` before rendering anything.
+        owned_merge = match crate::msl::emit_cached_attention_merge_with_schedule(
+            bound,
+            numeric_policy,
+            attention_row_schedule,
+        )? {
+            Some(merge_kernel) => {
+                let merge_cache_key = merge_pipeline_key(&cache_key, &merge_kernel);
+                let merge_pipeline =
+                    pipeline_for_kernel(device, &merge_kernel, &merge_cache_key, math_mode)?;
+                Some(ResolvedMergeStep {
+                    pipeline: merge_pipeline,
+                    bindings: merge_kernel.bindings,
+                    grid: merge_kernel.grid,
+                })
+            }
+            None => None,
+        };
+        owned_prepass =
+            resolve_route_prepass(device, bound, numeric_policy, &cache_key, math_mode, knobs)?;
+        owned_bindings = bindings;
+        (
+            pipeline,
+            owned_bindings.as_slice(),
+            grid,
+            owned_merge.as_ref(),
+            owned_prepass.as_ref(),
+        )
+    };
     #[cfg(feature = "instrument")]
     let op_setup_started = read_ticks();
     // A `RoundBatchedReduce` dispatch never uses the generic placement/fresh
@@ -4175,10 +4149,7 @@ pub(super) fn encode_op(
         Some(group) => (group.output_buffer.clone(), 0),
         _ => match placement {
             Some((buffer, offset)) => (buffer.clone(), offset),
-            None => (
-                allocate_buffer(device, bound.output_len(), bound.dtype)?,
-                0,
-            ),
+            None => (allocate_buffer(device, bound.output_len(), bound.dtype)?, 0),
         },
     };
     // `Some` only from `execute_plan_with_placements` (a `Plan`-owned,
@@ -4420,7 +4391,7 @@ pub(super) fn encode_op(
             let output_pointer = hazard_region(&output, output_offset, hazard_output_bytes(bound));
             let shared_key = route_compactions
                 .as_ref()
-                .and_then(|_| crate::msl::route_compaction_key(bound, packed_operands, knobs));
+                .and_then(|_| crate::msl::route_compaction_key(bound, knobs));
             let (compaction, owner, reused) = match (route_compactions, shared_key) {
                 (Some(cache), Some(key)) => {
                     let ((compaction, owner), reused) = shared_or_encode(cache, key, || {
@@ -4478,7 +4449,6 @@ pub(super) fn encode_op(
     #[cfg(feature = "instrument")]
     let capture_copy = capture_dispatch(
         bound,
-        packed_operands,
         &pipeline,
         grid,
         bindings,
@@ -4575,7 +4545,6 @@ pub(super) fn encode_op(
         #[cfg(feature = "instrument")]
         let merge_capture_copy = capture_dispatch(
             bound,
-            packed_operands,
             &merge.pipeline,
             merge.grid,
             &merge.bindings,
@@ -4731,7 +4700,7 @@ pub(super) fn check_gather_fault(
     let lookup = bound
         .operands()
         .iter()
-        .filter_map(|(_, _, gather)| gather.as_ref())
+        .filter_map(|(_, _, gather, _)| gather.as_ref())
         .nth(slot)
         .ok_or_else(|| MetalError::CompileFailed {
             log: format!(
@@ -4791,7 +4760,12 @@ pub(super) fn read_back(
     match device_scalar_token(dtype) {
         Some("half") => Ok(read_back_half(buffer, byte_offset, element_count)),
         Some(_) => Ok(read_back_as_device_f32(buffer, byte_offset, element_count)),
-        None => Err(EmitError::UnsupportedDType { node, dtype, backend: "metal" }.into()),
+        None => Err(EmitError::UnsupportedDType {
+            node,
+            dtype,
+            backend: "metal",
+        }
+        .into()),
     }
 }
 
@@ -5054,14 +5028,13 @@ pub(super) mod operand_tensor_bytes_tests {
     use core::slice;
 
     use objc2_metal::MTLBuffer;
+    use proxima_numeric::{DType, NumericFormat};
     use proxima_tensor::{AlignedBuffer, Extent, Op, infer};
-    use proxima_numeric::{DType};
 
     use super::{
-        BTreeSet, Codec, NodeId, PackedOperands, device_and_queue, element_count,
-        operand_tensor_bytes, page_size, register_checkpoint_mapping, upload_packed_bytes_in,
+        BTreeSet, Codec, NodeId, device_and_queue, element_count, operand_tensor_bytes, page_size,
+        register_checkpoint_mapping, upload_packed_bytes_in,
     };
-    use crate::msl::{Q4K_BLOCK_BYTES, Q5K_BLOCK_BYTES};
 
     /// One `Op::Input` program, so `operand_tensor_bytes` can be exercised
     /// against a real [`proxima_tensor::Shapes`] the same way [`plan`]
@@ -5077,55 +5050,48 @@ pub(super) mod operand_tensor_bytes_tests {
         (program, shapes)
     }
 
-    #[test]
-    fn q4k_operand_reports_rows_times_k_times_144_over_256() {
-        let (program, shapes) = single_input_shapes(2 * 256);
-        let mut packed_operands = PackedOperands::new();
-        packed_operands.insert(NodeId(0), Codec::Q4K);
-
-        let bytes = operand_tensor_bytes(
-            &program,
-            &BTreeSet::new(),
-            &shapes,
-            &packed_operands,
-            NodeId(0),
-            None,
-        );
-
-        assert_eq!(bytes, 2 * Q4K_BLOCK_BYTES as u64);
+    /// Every packed format whose block is non-empty: the scenario's precondition for the
+    /// whole-block byte count below.
+    fn block_formats() -> impl Iterator<Item = Codec> {
+        NumericFormat::ALL
+            .into_iter()
+            .filter(|format| format.packed_elements() > 0 && format.packed_bytes() > 0)
     }
 
     #[test]
-    fn q5k_operand_reports_rows_times_k_times_176_over_256() {
-        let (program, shapes) = single_input_shapes(3 * 256);
-        let mut packed_operands = PackedOperands::new();
-        packed_operands.insert(NodeId(0), Codec::Q5K);
+    fn every_packed_format_reports_whole_blocks_times_its_block_bytes() {
+        let mut exercised = 0;
+        for format in block_formats() {
+            let block_elements = u64::from(format.packed_elements());
+            let blocks = 3_u64;
+            let (program, shapes) = single_input_shapes((blocks * block_elements) as u32);
+            let bytes = operand_tensor_bytes(
+                &program,
+                &BTreeSet::new(),
+                &shapes,
+                NodeId(0),
+                Some(format),
+                None,
+            );
 
-        let bytes = operand_tensor_bytes(
-            &program,
-            &BTreeSet::new(),
-            &shapes,
-            &packed_operands,
-            NodeId(0),
-            None,
+            assert_eq!(
+                bytes,
+                blocks * u64::from(format.packed_bytes()),
+                "{format:?}"
+            );
+            exercised += 1;
+        }
+        assert!(
+            exercised > 0,
+            "no packed format exercised the block byte count"
         );
-
-        assert_eq!(bytes, 3 * Q5K_BLOCK_BYTES as u64);
     }
 
     #[test]
     fn f32_operand_reports_element_count_times_4() {
         let (program, shapes) = single_input_shapes(4096);
-        let packed_operands = PackedOperands::new();
-
-        let bytes = operand_tensor_bytes(
-            &program,
-            &BTreeSet::new(),
-            &shapes,
-            &packed_operands,
-            NodeId(0),
-            None,
-        );
+        let bytes =
+            operand_tensor_bytes(&program, &BTreeSet::new(), &shapes, NodeId(0), None, None);
 
         assert_eq!(bytes, 4096 * 4);
     }
@@ -5138,7 +5104,7 @@ pub(super) mod operand_tensor_bytes_tests {
     /// ~7x the whole 256-expert stack (`proxima-tensor/docs/discipline.md`
     /// ROW 543/544).
     #[test]
-    fn gathered_q4k_operand_reports_selected_rows_not_the_whole_stack() {
+    fn gathered_packed_operand_reports_selected_rows_not_the_whole_stack() {
         const EXPERT_COUNT: u32 = 256;
         const ROW_ELEMENTS: u32 = 512;
         const SELECTED: u32 = 8;
@@ -5160,9 +5126,6 @@ pub(super) mod operand_tensor_bytes_tests {
         let shapes = infer(&program, &[]).expect("weight+routes program infers");
         let _ = &mut program;
 
-        let mut packed_operands = PackedOperands::new();
-        packed_operands.insert(weight_node, Codec::Q4K);
-
         let lookup = proxima_tensor::Lookup {
             indices: routes_node,
             index_layout: proxima_tensor::Layout {
@@ -5173,20 +5136,33 @@ pub(super) mod operand_tensor_bytes_tests {
             extent: EXPERT_COUNT as u64,
         };
 
-        let bytes = operand_tensor_bytes(
-            &program,
-            &BTreeSet::new(),
-            &shapes,
-            &packed_operands,
-            weight_node,
-            Some(&lookup),
-        );
+        // the scenario's precondition: a row is whole blocks of the format
+        let mut exercised = 0;
+        for format in block_formats()
+            .filter(|format| u64::from(ROW_ELEMENTS) % u64::from(format.packed_elements()) == 0)
+        {
+            let bytes = operand_tensor_bytes(
+                &program,
+                &BTreeSet::new(),
+                &shapes,
+                weight_node,
+                Some(format),
+                Some(&lookup),
+            );
 
-        assert_eq!(
-            bytes,
-            SELECTED as u64 * ROW_ELEMENTS as u64 * Q4K_BLOCK_BYTES as u64 / 256,
-            "must report exactly the {SELECTED} selected rows, not the full \
-             {EXPERT_COUNT}-expert stack"
+            assert_eq!(
+                bytes,
+                SELECTED as u64
+                    * (ROW_ELEMENTS as u64 / u64::from(format.packed_elements()))
+                    * u64::from(format.packed_bytes()),
+                "{format:?}: must report exactly the {SELECTED} selected rows, not the full \
+                 {EXPERT_COUNT}-expert stack"
+            );
+            exercised += 1;
+        }
+        assert!(
+            exercised > 0,
+            "no packed format exercised the gathered byte count"
         );
     }
 
@@ -5218,55 +5194,66 @@ pub(super) mod operand_tensor_bytes_tests {
             unsafe { slice::from_raw_parts(mapping.as_ptr().cast::<u8>(), mapping.len() * 4) };
         register_checkpoint_mapping(mapping_bytes);
 
-        // a one-block Q4_K tensor starting at byte 144 (one block in) --
-        // nonzero AND not page-aligned, so it can only reach the GPU
-        // through `checkpoint_mapping_offset`, never the plain no-copy path.
-        let tensor_offset = Q4K_BLOCK_BYTES;
-        let tensor_bytes = &mapping_bytes[tensor_offset..tensor_offset + Q4K_BLOCK_BYTES];
+        // a one-block tensor starting one block in -- nonzero AND not page-aligned, so it can
+        // only reach the GPU through `checkpoint_mapping_offset`, never the plain no-copy path.
+        // The scenario applies to every format whose two blocks fit inside the mapping and whose
+        // block offset the view alignment admits (`checkpoint_mapping_offset` declines the rest).
+        let alignment = crate::metal::pipeline_buffers_upload::MAPPING_VIEW_OFFSET_ALIGNMENT;
+        let mut exercised = 0;
+        for format in block_formats().filter(|format| {
+            let block_bytes = format.packed_bytes() as usize;
+            2 * block_bytes <= mapping_bytes.len() && block_bytes.is_multiple_of(alignment)
+        }) {
+            let block_bytes = format.packed_bytes() as usize;
+            let tensor_offset = block_bytes;
+            let tensor_bytes = &mapping_bytes[tensor_offset..tensor_offset + block_bytes];
 
-        let (buffer, bound_offset) =
-            upload_packed_bytes_in(None, &device, tensor_bytes, None)
+            let (buffer, bound_offset) = upload_packed_bytes_in(None, &device, tensor_bytes, None)
                 .expect("checkpoint-mapping upload");
 
-        assert_eq!(
-            bound_offset, tensor_offset,
-            "checkpoint_mapping_offset must report this tensor's own byte offset"
-        );
-        let bound_buffer_bytes = buffer.length();
-        assert!(
-            bound_buffer_bytes > tensor_bytes.len(),
-            "the bound buffer spans the whole mapping ({bound_buffer_bytes} bytes), \
-             not this one tensor ({} bytes) -- this IS defect 1",
-            tensor_bytes.len()
-        );
+            assert_eq!(
+                bound_offset, tensor_offset,
+                "{format:?}: checkpoint_mapping_offset must report this tensor's own byte offset"
+            );
+            let bound_buffer_bytes = buffer.length();
+            assert!(
+                bound_buffer_bytes > tensor_bytes.len(),
+                "the bound buffer spans the whole mapping ({bound_buffer_bytes} bytes), \
+                 not this one tensor ({} bytes) -- this IS defect 1",
+                tensor_bytes.len()
+            );
 
-        let (program, shapes) = single_input_shapes(256);
-        let mut packed_operands = PackedOperands::new();
-        packed_operands.insert(NodeId(0), Codec::Q4K);
-        let operand_bytes = operand_tensor_bytes(
-            &program,
-            &BTreeSet::new(),
-            &shapes,
-            &packed_operands,
-            NodeId(0),
-            None,
-        );
-        assert_eq!(
-            operand_bytes,
-            tensor_bytes.len() as u64,
-            "operand_tensor_bytes must report the TENSOR's own length regardless of \
-             which shared buffer or offset backs it"
-        );
-        assert_ne!(
-            operand_bytes, bound_buffer_bytes as u64,
-            "the fix's whole point: operand bytes and bound buffer bytes now differ"
+            let (program, shapes) = single_input_shapes(u32::from(format.packed_elements()));
+            let operand_bytes = operand_tensor_bytes(
+                &program,
+                &BTreeSet::new(),
+                &shapes,
+                NodeId(0),
+                Some(format),
+                None,
+            );
+            assert_eq!(
+                operand_bytes,
+                tensor_bytes.len() as u64,
+                "{format:?}: operand_tensor_bytes must report the TENSOR's own length regardless of \
+                 which shared buffer or offset backs it"
+            );
+            assert_ne!(
+                operand_bytes, bound_buffer_bytes as u64,
+                "the fix's whole point: operand bytes and bound buffer bytes now differ"
+            );
+            let _ = element_count(shapes.of(NodeId(0)));
+            exercised += 1;
+        }
+        assert!(
+            exercised > 0,
+            "no packed format exercised the mapping-offset case"
         );
 
         // leave no mapping registered for whichever test this thread runs
         // next -- `CHECKPOINT_MAPPING` is thread-local, but the default
         // std test harness reuses threads across tests in the same binary.
         super::CHECKPOINT_MAPPING.with(|cell| *cell.borrow_mut() = None);
-        let _ = element_count(shapes.of(NodeId(0)));
     }
 }
 
@@ -5308,8 +5295,8 @@ pub(super) mod uniform_cache_tests {
 
         // touch key 0 -- a cache hit that must refresh its tick, protecting
         // it from the eviction the next insert triggers.
-        let (touch, reuses_on_touch) = super::UNIFORM_BUFFER_REUSES
-            .scoped(|| upload_uniforms(&device, &blob(0)));
+        let (touch, reuses_on_touch) =
+            super::UNIFORM_BUFFER_REUSES.scoped(|| upload_uniforms(&device, &blob(0)));
         touch.expect("touch key 0");
         assert_eq!(reuses_on_touch, 1, "touching key 0 must be a cache hit");
 
@@ -5323,16 +5310,16 @@ pub(super) mod uniform_cache_tests {
             "cache must stay bounded at capacity after eviction"
         );
 
-        let (key_zero, reuses_on_key_zero) = super::UNIFORM_BUFFER_REUSES
-            .scoped(|| upload_uniforms(&device, &blob(0)));
+        let (key_zero, reuses_on_key_zero) =
+            super::UNIFORM_BUFFER_REUSES.scoped(|| upload_uniforms(&device, &blob(0)));
         key_zero.expect("key 0 must still be resident");
         assert_eq!(
             reuses_on_key_zero, 1,
             "key 0 (touched) must have survived the eviction"
         );
 
-        let (key_one, reuses_on_key_one) = super::UNIFORM_BUFFER_REUSES
-            .scoped(|| upload_uniforms(&device, &blob(1)));
+        let (key_one, reuses_on_key_one) =
+            super::UNIFORM_BUFFER_REUSES.scoped(|| upload_uniforms(&device, &blob(1)));
         key_one.expect("key 1 re-upload after eviction");
         assert_eq!(
             reuses_on_key_one, 0,
@@ -5371,13 +5358,13 @@ pub(super) mod uniform_cache_tests {
         };
         reset_uniform_cache_for_test();
 
-        let (first, reuses_on_first) = super::UNIFORM_BUFFER_REUSES
-            .scoped(|| upload_uniforms(&device, &blob(0)));
+        let (first, reuses_on_first) =
+            super::UNIFORM_BUFFER_REUSES.scoped(|| upload_uniforms(&device, &blob(0)));
         first.expect("first upload is a miss");
         assert_eq!(reuses_on_first, 0, "a fresh blob must not count as a reuse");
 
-        let (second, reuses_on_second) = super::UNIFORM_BUFFER_REUSES
-            .scoped(|| upload_uniforms(&device, &blob(0)));
+        let (second, reuses_on_second) =
+            super::UNIFORM_BUFFER_REUSES.scoped(|| upload_uniforms(&device, &blob(0)));
         second.expect("second upload of the same bytes is a hit");
         assert_eq!(
             reuses_on_second, 1,
@@ -5397,8 +5384,10 @@ pub(super) mod arena_tests {
     use objc2::rc::Weak;
     use objc2::runtime::{NSObjectProtocol, ProtocolObject};
     use objc2_metal::{MTLBuffer, MTLCommandBuffer, MTLCommandBufferStatus, MTLDevice};
-    use proxima_tensor::{Extent, IndexMap, NodeId, Op, QuantizedBlock, ScalarOp, append, cpu, projection};
     use proxima_numeric::{DType, NumericPolicy};
+    use proxima_tensor::{
+        Extent, IndexMap, NodeId, Op, QuantizedBlock, ScalarOp, append, cpu, projection,
+    };
 
     use super::{
         DispatchType, allocate_placed_buffer, arena_placement, device_and_queue, execute_plan,
@@ -5678,8 +5667,8 @@ pub(super) mod arena_tests {
     }
 
     #[test]
-    fn a_released_plan_holds_no_caller_buffer_and_the_buffer_frees_when_metal_drops_its_command_buffers(
-    ) {
+    fn a_released_plan_holds_no_caller_buffer_and_the_buffer_frees_when_metal_drops_its_command_buffers()
+     {
         let (program, [stage_zero, stage_one, stage_two]) = three_stage_chain(4, 4);
         let a = [1.0f32, 2.0, 3.0, 4.0];
         let b = [10.0f32, 20.0, 30.0, 40.0];
@@ -5721,7 +5710,10 @@ pub(super) mod arena_tests {
         resolved_plan.release_caller_buffers();
 
         assert!(
-            !resolved_plan.device_buffers.borrow().contains_key(&stage_two),
+            !resolved_plan
+                .device_buffers
+                .borrow()
+                .contains_key(&stage_two),
             "the released plan must hold no entry for the caller-placed node"
         );
         assert!(
@@ -6209,10 +6201,18 @@ pub(super) mod arena_tests {
         let stage_zero_bound = &resolved_plan.prepared.resolved[position_of(stage_zero)];
         let stage_two_bound = &resolved_plan.prepared.resolved[position_of(stage_two)];
         assert_eq!(
-            super::pack_uniforms(stage_zero_bound, NumericPolicy::default(), &EmitKnobs::default())
-                .expect("packs uniforms"),
-            super::pack_uniforms(stage_two_bound, NumericPolicy::default(), &EmitKnobs::default())
-                .expect("packs uniforms"),
+            super::pack_uniforms(
+                stage_zero_bound,
+                NumericPolicy::default(),
+                &EmitKnobs::default()
+            )
+            .expect("packs uniforms"),
+            super::pack_uniforms(
+                stage_two_bound,
+                NumericPolicy::default(),
+                &EmitKnobs::default()
+            )
+            .expect("packs uniforms"),
             "degenerate gate: the two ops must genuinely pack identical uniform bytes"
         );
 
@@ -6247,8 +6247,11 @@ pub(super) mod arena_tests {
 pub(super) mod block_node_attribution_tests {
     use alloc::vec;
 
-    use proxima_tensor::{Extent, IndexMap, Keep, NodeId, Op, QuantizedBlock, Reduce, ReduceInit, ScalarOp, TensorError, append, projection};
     use proxima_numeric::{DType, NumericPolicy};
+    use proxima_tensor::{
+        Extent, IndexMap, Keep, NodeId, Op, QuantizedBlock, Reduce, ReduceInit, ScalarOp,
+        TensorError, append, projection,
+    };
 
     use super::{MetalError, plan};
 
@@ -6316,8 +6319,8 @@ pub(super) mod block_node_attribution_tests {
     /// 327 -- and the mismatch only becomes visible at the SECOND pair
     /// (weight node, activation's Float32 block: declared 8x16=128 elements
     /// vs. the 256 actually handed). Before the fix that second pair was
-    /// never reached with a useful diagnostic: `packed_operands_of` and
-    /// `reject_unsupported_gpu_dtype` ran first and rejected the weight node
+    /// never reached with a useful diagnostic: the bind's format stamping
+    /// (`LeafFormats::from_blocks`) and `reject_unsupported_gpu_dtype` ran first and rejected the weight node
     /// with `NotLowerable` (a dtype complaint, not an ordering one).
     #[test]
     fn weight_first_blocks_against_activation_first_program_names_the_true_node() {
@@ -6399,14 +6402,16 @@ pub(super) mod block_node_attribution_tests {
 pub(super) mod hazard_tracker_tests {
     use std::collections::BTreeMap;
 
-    use proxima_tensor::{Extent, IndexMap, Keep, Op, Reduce, ReduceInit, ScalarOp, append, bind, infer, projection};
-    use proxima_numeric::{NumericPolicy};
+    use proxima_numeric::NumericPolicy;
+    use proxima_tensor::{
+        Extent, IndexMap, Keep, Op, Reduce, ReduceInit, ScalarOp, append, bind, infer, projection,
+    };
 
     #[cfg(feature = "instrument")]
     use super::record_hazard_class;
     use super::{
-        Binding, DeviceBuffer, HazardClass, HazardTracker, MetalError, NodeId, PackedOperands,
-        Region, hazard_step, kernel_dispatch_shape, resolve_hazard_inputs,
+        Binding, DeviceBuffer, HazardClass, HazardTracker, MetalError, NodeId, Region, hazard_step,
+        kernel_dispatch_shape, resolve_hazard_inputs,
     };
 
     /// The placed-cache shape: op A writes one row at byte `[64, 80)` of a
@@ -6427,7 +6432,11 @@ pub(super) mod hazard_tracker_tests {
             HazardClass::Raw,
             "the read covers the written row, so it is a RAW hazard"
         );
-        assert!(hazard_step(&mut hazards, &[whole_read], &[Region::new("out", 0, 128)]));
+        assert!(hazard_step(
+            &mut hazards,
+            &[whole_read],
+            &[Region::new("out", 0, 128)]
+        ));
     }
 
     /// Two packed ranges of one arena slot: `[0, 64)` written, `[64, 128)` read.
@@ -6437,7 +6446,11 @@ pub(super) mod hazard_tracker_tests {
     fn disjoint_ranges_of_one_buffer_need_no_barrier() {
         let mut hazards: HazardTracker<Region<&str>> = HazardTracker::new();
 
-        assert!(!hazard_step(&mut hazards, &[], &[Region::new("slot", 0, 64)]));
+        assert!(!hazard_step(
+            &mut hazards,
+            &[],
+            &[Region::new("slot", 0, 64)]
+        ));
         assert!(!hazard_step(
             &mut hazards,
             &[Region::new("slot", 64, 64)],
@@ -6754,7 +6767,11 @@ pub(super) mod hazard_tracker_tests {
     fn two_ops_writing_disjoint_extra_outputs_share_no_barrier() {
         let mut hazards: HazardTracker<&str> = HazardTracker::new();
 
-        assert!(!hazard_step(&mut hazards, &["x"], &["rope_q", "rope_q_twin"]));
+        assert!(!hazard_step(
+            &mut hazards,
+            &["x"],
+            &["rope_q", "rope_q_twin"]
+        ));
         assert!(
             !hazard_step(&mut hazards, &["x"], &["rope_k", "rope_k_twin"]),
             "disjoint primary and extra outputs, shared read-only input: no hazard"
@@ -6798,11 +6815,8 @@ pub(super) mod hazard_tracker_tests {
     /// away by ordinary elementwise fusion before the reduce-epilogue fold
     /// ever runs. Returns the plan's dispatched `BoundOp`s in plan order,
     /// `y`'s own node, the fused reduce's own node (the surviving `consumer`
-    /// NodeId), and `PackedOperands::new()` (no packed/quantized operand
-    /// here, so an empty table is exactly right -- same as [`emit`]'s own
-    /// doctest).
-    fn epilogue_reads_sibling_output_fixture()
-    -> (Vec<super::BoundOp>, NodeId, NodeId, PackedOperands) {
+    /// NodeId); no operand here is packed.
+    fn epilogue_reads_sibling_output_fixture() -> (Vec<super::BoundOp>, NodeId, NodeId) {
         let mut program = Vec::new();
         let raw = append(
             &mut program,
@@ -6892,12 +6906,12 @@ pub(super) mod hazard_tracker_tests {
             matches!(
                 fused.kind,
                 super::BoundOpKind::Reduce { ref epilogue_operands, .. }
-                    if epilogue_operands.iter().any(|(node, _, _)| *node == y)
+                    if epilogue_operands.iter().any(|(node, _, _, _)| *node == y)
             ),
             "degenerate gate: the fused reduce's epilogue must read `y`, not just `weights`, got {:?}",
             fused.kind
         );
-        (resolved, y, consumer, PackedOperands::new())
+        (resolved, y, consumer)
     }
 
     /// The exact case the deleted per-op forward scan's own comment worried
@@ -6909,8 +6923,7 @@ pub(super) mod hazard_tracker_tests {
     /// O(1) lookup cannot retire `y` early.
     #[test]
     fn last_reader_table_protects_a_fused_epilogues_sibling_read() {
-        let (resolved, y_node, fused_node, _packed_operands) =
-            epilogue_reads_sibling_output_fixture();
+        let (resolved, y_node, fused_node) = epilogue_reads_sibling_output_fixture();
         let node_count = resolved
             .iter()
             .map(|bound| bound.node.0)
@@ -6954,15 +6967,17 @@ pub(super) mod hazard_tracker_tests {
     /// barrier again.
     #[test]
     fn hazard_walk_over_bindings_matches_the_decode_shaped_fixtures_expected_trace() {
-        let (resolved, y_node, fused_node, packed_operands) =
-            epilogue_reads_sibling_output_fixture();
+        let (resolved, y_node, fused_node) = epilogue_reads_sibling_output_fixture();
         let mut hazards: HazardTracker<NodeId> = HazardTracker::new();
 
         let mut barrier_by_node = std::collections::BTreeMap::new();
         for bound in &resolved {
-            let (bindings, _grid) =
-                kernel_dispatch_shape(bound, &packed_operands, NumericPolicy::default(), &crate::EmitKnobs::default())
-                    .expect("fixture ops emit a shape");
+            let (bindings, _grid) = kernel_dispatch_shape(
+                bound,
+                NumericPolicy::default(),
+                &crate::EmitKnobs::default(),
+            )
+            .expect("fixture ops emit a shape");
             let reads: Vec<NodeId> = hazard_read_nodes(&bindings).collect();
             let write = hazard_write_node(&bindings).expect("every bound op writes one node");
             barrier_by_node.insert(bound.node, hazard_step(&mut hazards, &reads, &[write]));
@@ -7176,13 +7191,13 @@ pub(super) mod horizontal_merge_grouping_tests {
 pub(super) mod attention_scratch_len_tests {
     use alloc::vec;
 
-    use proxima_tensor::{BoundOpKind, CachedAttentionArithmetic, Layout, NodeId};
     use proxima_numeric::{DType, NumericPolicy};
+    use proxima_tensor::{BoundOpKind, CachedAttentionArithmetic, Layout, NodeId};
 
     #[cfg(all(feature = "metal-attn-variants", feature = "metal-attn-split-rows"))]
-    use crate::msl::AttentionRowSchedule;
-    #[cfg(all(feature = "metal-attn-variants", feature = "metal-attn-split-rows"))]
     use crate::EmitKnobs;
+    #[cfg(all(feature = "metal-attn-variants", feature = "metal-attn-split-rows"))]
+    use crate::msl::AttentionRowSchedule;
 
     use super::{BoundOp, cached_attention_scratch_len};
     #[cfg(all(feature = "metal-attn-variants", feature = "metal-attn-split-rows"))]
@@ -7210,6 +7225,7 @@ pub(super) mod attention_scratch_len_tests {
                         strides: vec![1].into(),
                     },
                     None,
+                    None,
                 )
             })
             .collect();
@@ -7230,8 +7246,11 @@ pub(super) mod attention_scratch_len_tests {
                 cached_lower_inclusive: i64::MIN,
                 new_upper_inclusive: 0,
                 arithmetic: CachedAttentionArithmetic::OnlineF32,
-                attention_sink: false, planes: proxima_tensor::bind::ScorePlanes::Paired,
+                attention_sink: false,
+                planes: proxima_tensor::bind::ScorePlanes::Paired,
             },
+            reduce_admits_tree: false,
+            reduce_folds_as_tree: false,
         }
     }
 
@@ -7258,6 +7277,7 @@ pub(super) mod attention_scratch_len_tests {
                 base: 0,
                 strides: vec![1].into(),
             },
+            None,
             None,
         ));
         bound.node = NodeId(9);
@@ -7347,6 +7367,7 @@ pub(super) mod attention_scratch_len_tests {
                         strides: vec![1].into(),
                     },
                     None,
+                    None,
                 )
             })
             .collect();
@@ -7367,8 +7388,11 @@ pub(super) mod attention_scratch_len_tests {
                 cached_lower_inclusive: if head_dim == 256 { -511 } else { i64::MIN },
                 new_upper_inclusive: 0,
                 arithmetic: CachedAttentionArithmetic::OnlineF32,
-                attention_sink: false, planes: proxima_tensor::bind::ScorePlanes::Paired,
+                attention_sink: false,
+                planes: proxima_tensor::bind::ScorePlanes::Paired,
             },
+            reduce_admits_tree: false,
+            reduce_folds_as_tree: false,
         }
     }
 
@@ -7439,13 +7463,9 @@ pub(super) mod attention_scratch_len_tests {
         let expected_scratch = 8 * 8 * 2 * selected_splits * (2 + 128);
         assert_eq!(selected_scratch, expected_scratch);
 
-        let partial_uniforms = pack_uniforms_with_schedule(
-            &bound,
-            policy,
-            &EmitKnobs::default(),
-            selected_schedule,
-        )
-        .expect("selected row-tiled partial uniforms pack");
+        let partial_uniforms =
+            pack_uniforms_with_schedule(&bound, policy, &EmitKnobs::default(), selected_schedule)
+                .expect("selected row-tiled partial uniforms pack");
         let merge_uniforms =
             pack_cached_attention_merge_uniforms_with_schedule(&bound, policy, selected_schedule)
                 .expect("selected row-tiled merge uniforms pack");
@@ -7543,8 +7563,8 @@ pub(super) mod attention_scratch_len_tests {
 pub(super) mod plan_query_rows_tests {
     use alloc::vec;
 
+    use proxima_numeric::DType;
     use proxima_tensor::{BoundOpKind, Layout, NodeId};
-    use proxima_numeric::{DType};
 
     use super::{ARENA_TRANSIENT_CAP, BoundOp, plan_bind_row_count};
 
@@ -7698,8 +7718,11 @@ pub(super) mod plan_query_rows_tests {
                         strides: vec![1].into(),
                     },
                     None,
+                    None,
                 )],
             },
+            reduce_admits_tree: false,
+            reduce_folds_as_tree: false,
         };
         // decode: exactly one new token, wholly unrelated to EXPERT_COUNT.
         let query_rows = plan_bind_row_count(&[1, 0]);
@@ -7741,9 +7764,9 @@ pub(super) mod expert_payload_descriptor_tests {
         pack_expert_payload_descriptors, reject_non_reducing_expert_staging,
         selected_expert_arena_descriptors, selected_expert_payloads,
     };
+    use proxima_numeric::DType;
     use proxima_tensor::cpu::{ExpertEntry, ExpertPayloadSpan, ExpertSource, QuantizedBlock};
     use proxima_tensor::{ComposedBody, Layout, Lookup, NodeId, ScalarOp};
-    use proxima_numeric::{DType};
 
     #[test]
     fn live_input_mask_filters_dead_expert_blocks_and_keeps_requested_roots() {
@@ -7768,8 +7791,11 @@ pub(super) mod expert_payload_descriptor_tests {
                         element_stride: 1,
                         extent: 16,
                     }),
+                    None,
                 )],
             },
+            reduce_admits_tree: false,
+            reduce_folds_as_tree: false,
         }];
 
         assert_eq!(
@@ -8273,12 +8299,12 @@ mod extra_output_slot_tests {
     use alloc::vec;
     use alloc::vec::Vec;
 
+    use proxima_numeric::{DType, NumericPolicy};
     use proxima_tensor::spec::{RopePairing, fused_rope_pair, input_leaf};
     use proxima_tensor::{BoundOpKind, Extent, Layout, NodeId, bind, fuse_twin_elementwise, infer};
-    use proxima_numeric::{DType, NumericPolicy};
 
     use super::{BoundOp, extra_output_slots};
-    use crate::{PackedOperands, emit};
+    use crate::emit;
 
     const TOP_K: u64 = 8;
     const EXPERT_COUNT: u64 = 32;
@@ -8334,6 +8360,7 @@ mod extra_output_slot_tests {
                         strides: vec![1].into(),
                     },
                     None,
+                    None,
                 )],
                 weighting: proxima_tensor::MoeWeighting::ShiftedExponential,
                 expert_count: EXPERT_COUNT,
@@ -8343,6 +8370,8 @@ mod extra_output_slot_tests {
                 weight_total: NodeId(300),
                 stacked: stacked.then_some((NodeId(400), NodeId(401))),
             },
+            reduce_admits_tree: false,
+            reduce_folds_as_tree: false,
         }
     }
 
@@ -8362,8 +8391,7 @@ mod extra_output_slot_tests {
     #[test]
     fn extra_output_slot_of_a_twin_is_the_buffer_its_kernel_declares() {
         let twin = rope_twin();
-        let kernel =
-            emit(&twin, &PackedOperands::new(), NumericPolicy::default()).expect("a twin renders");
+        let kernel = emit(&twin, NumericPolicy::default()).expect("a twin renders");
 
         let slots: Vec<(usize, NodeId, usize)> =
             extra_output_slots(&twin, kernel.bindings.len()).collect();
@@ -8384,8 +8412,7 @@ mod extra_output_slot_tests {
     #[test]
     fn extra_output_slot_of_a_top_k_is_the_buffer_its_kernel_declares_for_every_extra() {
         let router = router_top_k(false);
-        let kernel = emit(&router, &PackedOperands::new(), NumericPolicy::default())
-            .expect("a router renders");
+        let kernel = emit(&router, NumericPolicy::default()).expect("a router renders");
 
         let slots: Vec<(usize, NodeId, usize)> =
             extra_output_slots(&router, kernel.bindings.len()).collect();
@@ -8426,8 +8453,7 @@ mod extra_output_slot_tests {
     #[test]
     fn extra_output_slot_of_a_stacked_top_k_ends_on_the_stack_pair_the_kernel_declares() {
         let router = router_top_k(true);
-        let kernel = emit(&router, &PackedOperands::new(), NumericPolicy::default())
-            .expect("a router renders");
+        let kernel = emit(&router, NumericPolicy::default()).expect("a router renders");
 
         let slots: Vec<(usize, NodeId, usize)> =
             extra_output_slots(&router, kernel.bindings.len()).collect();
@@ -8464,8 +8490,8 @@ mod route_fault_decode_tests {
     use alloc::vec;
 
     use objc2_metal::MTLBuffer;
+    use proxima_numeric::DType;
     use proxima_tensor::{BoundOpKind, NodeId};
-    use proxima_numeric::{DType};
 
     use super::{
         BoundOp, MetalError, allocate_fault_buffer, check_gather_fault, device_and_queue,
@@ -8485,6 +8511,8 @@ mod route_fault_decode_tests {
             dtype: DType::FLOAT32,
             extents: vec![1],
             kind: BoundOpKind::Iota,
+            reduce_admits_tree: false,
+            reduce_folds_as_tree: false,
         };
         check_gather_fault(&bound, &buffer, 1).err()
     }
@@ -8533,10 +8561,10 @@ mod shared_route_compaction_tests {
     type Key = (NodeId, i64, i64, u64, u64);
 
     fn layer_keys(layers: u32) -> Vec<Key> {
-        let (bound, packed) = stacked_moe_layers(layers, 1000, 32, 8, 128, 64);
+        let bound = stacked_moe_layers(layers, 1000, 32, 8, 128, 64);
         bound
             .iter()
-            .filter_map(|op| route_compaction_key(op, &packed, &crate::EmitKnobs::default()))
+            .filter_map(|op| route_compaction_key(op, &crate::EmitKnobs::default()))
             .collect()
     }
 
@@ -8652,7 +8680,7 @@ mod shared_route_compaction_tests {
 pub(super) mod narrowed_buffer_parity_tests {
     use super::{CapturedDispatch, device_and_queue, shared_buffer_from};
     use crate::GridSpec;
-        use half::{bf16, f16};
+    use half::{bf16, f16};
     use objc2_foundation::NSString;
     use objc2_metal::{MTLCompileOptions, MTLDevice, MTLLibrary};
     use proxima_numeric::{FormatCodec, NumericFormat};
@@ -8667,8 +8695,22 @@ pub(super) mod narrowed_buffer_parity_tests {
     /// zeros, signed zero, ordinary values, f16 subnormals, f16 overflow, a large outlier, infinities and nan
     fn cache_row() -> Vec<f32> {
         vec![
-            0.0, -0.0, 1.0, -1.5, 2.718_281_7, 0.1, 6.0e-8, -2.5e-5, 448.0, 65504.0, 70000.0,
-            3.0e38, f32::INFINITY, f32::NEG_INFINITY, f32::NAN, -0.007_812_5,
+            0.0,
+            -0.0,
+            1.0,
+            -1.5,
+            2.718_281_7,
+            0.1,
+            6.0e-8,
+            -2.5e-5,
+            448.0,
+            65504.0,
+            70000.0,
+            3.0e38,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            f32::NAN,
+            -0.007_812_5,
         ]
     }
 
@@ -8695,7 +8737,10 @@ pub(super) mod narrowed_buffer_parity_tests {
         let pipeline = device
             .newComputePipelineStateWithFunction_error(&function)
             .expect("probe pipeline builds");
-        let bytes: Vec<u8> = values.iter().flat_map(|value| value.to_le_bytes()).collect();
+        let bytes: Vec<u8> = values
+            .iter()
+            .flat_map(|value| value.to_le_bytes())
+            .collect();
         let buffer = shared_buffer_from(&device, &bytes).expect("f32 row uploads");
         CapturedDispatch {
             step: 0,
@@ -8706,7 +8751,12 @@ pub(super) mod narrowed_buffer_parity_tests {
             operands: Vec::new(),
             chunk_index: 0,
             extents: Vec::new(),
-            grid: GridSpec { threads: 1, threadgroup_width: None, depth: 1, grid2d: None },
+            grid: GridSpec {
+                threads: 1,
+                threadgroup_width: None,
+                depth: 1,
+                grid2d: None,
+            },
             bindings: Vec::new(),
             unreplayable: None,
             route_prepass_dispatches: 0,
@@ -8733,21 +8783,38 @@ pub(super) mod narrowed_buffer_parity_tests {
     #[test]
     fn narrowed_buffers_match_per_value_encoding_and_the_format_codec_for_every_cache_format() {
         let row = cache_row();
-        assert_eq!(CACHE_FORMATS.len(), 3, "the parity loop must visit every cache format");
+        assert_eq!(
+            CACHE_FORMATS.len(),
+            3,
+            "the parity loop must visit every cache format"
+        );
         for format in &CACHE_FORMATS {
             let narrowed = dispatch_over(&row)
                 .with_narrowed_buffers(&[0], *format)
                 .expect("a cache format narrows");
-            let actual = narrowed.bound_buffer_bytes_at(0).expect("binding 0 is bound");
-            let expected: Vec<u8> = row.iter().flat_map(|value| removed_arm_bytes(format, *value)).collect();
-            assert_eq!(actual, expected, "{format:?} against the removed per-value closures");
-            assert_eq!(actual, encoded_bytes(&row, format), "{format:?} against the format codec");
+            let actual = narrowed
+                .bound_buffer_bytes_at(0)
+                .expect("binding 0 is bound");
+            let expected: Vec<u8> = row
+                .iter()
+                .flat_map(|value| removed_arm_bytes(format, *value))
+                .collect();
+            assert_eq!(
+                actual, expected,
+                "{format:?} against the removed per-value closures"
+            );
+            assert_eq!(
+                actual,
+                encoded_bytes(&row, format),
+                "{format:?} against the format codec"
+            );
         }
     }
 
     #[test]
     fn narrowing_an_unbound_binding_is_refused() {
-        let unbound = dispatch_over(&cache_row()).with_narrowed_buffers(&[7], NumericFormat::Float16);
+        let unbound =
+            dispatch_over(&cache_row()).with_narrowed_buffers(&[7], NumericFormat::Float16);
         assert!(unbound.is_err(), "binding 7 is not bound in this record");
     }
 }

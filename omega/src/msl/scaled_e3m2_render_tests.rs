@@ -1,4 +1,9 @@
 use proxima_numeric::float_layout::FloatLayout;
+#[cfg(all(
+    feature = "std",
+    any(all(feature = "metal", target_os = "macos"), feature = "wgpu-backend")
+))]
+use proxima_tensor::QuantizedBlock;
 
 #[cfg(feature = "metal-tiled-gemm")]
 use super::golden_support::{e3m2_kernel_source, full_matvec_source};
@@ -163,9 +168,9 @@ fn scaled_e3m2_bind_maps_a_packed_operand_to_its_codec_and_a_float_operand_to_no
         bytes: &packed_bytes,
     };
 
-    assert_eq!(codec_from_quantized_block(&packed), Some(Codec::Fp6E3M2));
+    assert_eq!(crate::render::packed_format(&packed), Some(Codec::Fp6E3M2));
     assert_eq!(
-        codec_from_quantized_block(&QuantizedBlock::Float32(&activation)),
+        crate::render::packed_format(&QuantizedBlock::Float32(&activation)),
         None
     );
 }

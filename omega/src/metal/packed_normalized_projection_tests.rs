@@ -165,11 +165,7 @@ fn a_normalized_attention_output_reduce_binds_as_a_bare_packed_product() {
         "the softmax normalization must materialize ahead of the packed weight reduce, \
          not fuse into it as a third operand"
     );
-    let quantized: Vec<Option<Codec>> = bound
-        .operands()
-        .iter()
-        .map(|(node, _, _)| prepared.packed_operands.get(node).copied())
-        .collect();
+    let quantized: Vec<Option<Codec>> = bound.operand_formats().collect();
     assert!(
         crate::msl::packed_row_block(bound, &quantized, &crate::EmitKnobs::default()).is_some(),
         "a bare Q8_0 weight times one activation over three folded reduce axes takes the row-blocked kernel"

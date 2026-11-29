@@ -8,10 +8,16 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+#[cfg(feature = "metal-tiled-gemm")]
+mod fixture_format;
+
 use std::process::Command;
 
-use proxima_tensor::{AxisTerm, Extent, IndexMap, Keep, NodeId, Op, Reduce, ReduceInit, ScalarOp, append, bind, infer, map};
 use proxima_numeric::{DType, NumericPolicy};
+use proxima_tensor::{
+    AxisTerm, Extent, IndexMap, Keep, NodeId, Op, Reduce, ReduceInit, ScalarOp, append, bind,
+    infer, map,
+};
 #[cfg(feature = "cached-attention-streaming")]
 use proxima_tensor::{BoundOp, BoundOpKind, Layout};
 
@@ -51,12 +57,7 @@ fn elementwise_tanh_kernel() -> omega::Kernel {
         NumericPolicy::default(),
     )
     .expect("elementwise lowers");
-    omega::emit(
-        &nests[0],
-        &std::collections::BTreeMap::new(),
-        proxima_numeric::NumericPolicy::default(),
-    )
-    .expect("elementwise emits")
+    omega::emit(&nests[0], proxima_numeric::NumericPolicy::default()).expect("elementwise emits")
 }
 
 /// `Erf` has no `metal_stdlib` counterpart (verified against the real
@@ -90,12 +91,7 @@ fn elementwise_erf_kernel() -> omega::Kernel {
         NumericPolicy::default(),
     )
     .expect("erf lowers");
-    omega::emit(
-        &nests[0],
-        &std::collections::BTreeMap::new(),
-        proxima_numeric::NumericPolicy::default(),
-    )
-    .expect("erf emits")
+    omega::emit(&nests[0], proxima_numeric::NumericPolicy::default()).expect("erf emits")
 }
 
 fn fused_matmul_kernel() -> omega::Kernel {
@@ -149,12 +145,7 @@ fn fused_matmul_kernel() -> omega::Kernel {
         NumericPolicy::default(),
     )
     .expect("matmul lowers");
-    omega::emit(
-        &nests[0],
-        &std::collections::BTreeMap::new(),
-        proxima_numeric::NumericPolicy::default(),
-    )
-    .expect("matmul emits")
+    omega::emit(&nests[0], proxima_numeric::NumericPolicy::default()).expect("matmul emits")
 }
 
 /// `simdgroup_matrix`-tiled Q4_K GEMM (ROW 107) -- exactly
@@ -221,10 +212,9 @@ fn tiled_gemm_q4k_kernel() -> omega::Kernel {
     )
     .expect("tiled gemm lowers");
     let weight_node = nests[0].operands()[0].0;
-    let mut q4k = std::collections::BTreeMap::new();
-    q4k.insert(weight_node, omega::Codec::Q4K);
-    let kernel = omega::emit(&nests[0], &q4k, proxima_numeric::NumericPolicy::default())
-        .expect("tiled gemm emits");
+    let q4k = fixture_format::reading_packed(nests[0].clone(), weight_node, omega::Codec::Q4K);
+    let kernel =
+        omega::emit(&q4k, proxima_numeric::NumericPolicy::default()).expect("tiled gemm emits");
     assert!(
         kernel.source.contains("simdgroup_multiply_accumulate"),
         "fixture must actually take the tiled GEMM path for this gate to mean anything:\n{}",
@@ -264,12 +254,7 @@ fn cumsum_kernel() -> omega::Kernel {
         NumericPolicy::default(),
     )
     .expect("cumsum lowers");
-    omega::emit(
-        &nests[0],
-        &std::collections::BTreeMap::new(),
-        proxima_numeric::NumericPolicy::default(),
-    )
-    .expect("cumsum emits")
+    omega::emit(&nests[0], proxima_numeric::NumericPolicy::default()).expect("cumsum emits")
 }
 
 /// `table[ids[s], d]`: a standalone elementwise gather.
@@ -324,12 +309,8 @@ fn embedding_lookup_kernel() -> omega::Kernel {
         NumericPolicy::default(),
     )
     .expect("embedding lookup lowers");
-    omega::emit(
-        &nests[0],
-        &std::collections::BTreeMap::new(),
-        proxima_numeric::NumericPolicy::default(),
-    )
-    .expect("embedding lookup emits")
+    omega::emit(&nests[0], proxima_numeric::NumericPolicy::default())
+        .expect("embedding lookup emits")
 }
 
 /// `sum_k table[ids[i], k] * weight[k, j]`: a gather fused into a reduction.
@@ -406,12 +387,8 @@ fn embedding_matmul_kernel() -> omega::Kernel {
         NumericPolicy::default(),
     )
     .expect("embedding matmul lowers");
-    omega::emit(
-        &nests[0],
-        &std::collections::BTreeMap::new(),
-        proxima_numeric::NumericPolicy::default(),
-    )
-    .expect("embedding matmul emits")
+    omega::emit(&nests[0], proxima_numeric::NumericPolicy::default())
+        .expect("embedding matmul emits")
 }
 
 /// `Op::Iota` standing alone: a leaf with no operands, so this is the
@@ -435,12 +412,7 @@ fn iota_kernel() -> omega::Kernel {
         NumericPolicy::default(),
     )
     .expect("iota lowers");
-    omega::emit(
-        &nests[0],
-        &std::collections::BTreeMap::new(),
-        proxima_numeric::NumericPolicy::default(),
-    )
-    .expect("iota emits")
+    omega::emit(&nests[0], proxima_numeric::NumericPolicy::default()).expect("iota emits")
 }
 
 #[cfg(feature = "cached-attention-streaming")]
@@ -453,6 +425,7 @@ fn cached_attention_kernel() -> omega::Kernel {
                     base: 0,
                     strides: vec![1].into(),
                 },
+                None,
                 None,
             )
         })
@@ -473,16 +446,14 @@ fn cached_attention_kernel() -> omega::Kernel {
             scale: 0.5,
             cached_lower_inclusive: i64::MIN,
             new_upper_inclusive: 0,
-                arithmetic: proxima_tensor::CachedAttentionArithmetic::OnlineF32,
-                attention_sink: false, planes: proxima_tensor::bind::ScorePlanes::Paired,
+            arithmetic: proxima_tensor::CachedAttentionArithmetic::OnlineF32,
+            attention_sink: false,
+            planes: proxima_tensor::bind::ScorePlanes::Paired,
         },
+        reduce_admits_tree: false,
+        reduce_folds_as_tree: false,
     };
-    omega::emit(
-        &bound,
-        &std::collections::BTreeMap::new(),
-        proxima_numeric::NumericPolicy::default(),
-    )
-    .expect("cached attention emits")
+    omega::emit(&bound, proxima_numeric::NumericPolicy::default()).expect("cached attention emits")
 }
 
 #[test]

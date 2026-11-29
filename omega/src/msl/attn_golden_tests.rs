@@ -43,6 +43,7 @@ pub fn attention_op(
                             strides: vec![1_i64].into(),
                         },
                         None,
+                        None,
                     )
                 })
                 .collect(),
@@ -56,9 +57,12 @@ pub fn attention_op(
             scale: 1.0,
             cached_lower_inclusive,
             new_upper_inclusive: 0,
-                arithmetic: proxima_tensor::CachedAttentionArithmetic::OnlineF32,
-                attention_sink: false, planes: proxima_tensor::bind::ScorePlanes::Paired,
+            arithmetic: proxima_tensor::CachedAttentionArithmetic::OnlineF32,
+            attention_sink: false,
+            planes: proxima_tensor::bind::ScorePlanes::Paired,
         },
+        reduce_admits_tree: false,
+        reduce_folds_as_tree: false,
     }
 }
 
@@ -194,7 +198,7 @@ fn split_preamble(source: &str) -> (&str, &str) {
 /// The shared preamble every golden kernel renders under, stored once so the
 /// per-case goldens stay a few kilobytes of kernel text each.
 pub fn preamble_of(op: &BoundOp, policy: NumericPolicy) -> String {
-    let kernel = emit(op, &PackedOperands::new(), policy).expect("the golden fixture emits");
+    let kernel = emit(op, policy).expect("the golden fixture emits");
     split_preamble(&kernel.source).0.to_string()
 }
 
@@ -202,7 +206,7 @@ pub fn preamble_of(op: &BoundOp, policy: NumericPolicy) -> String {
 /// marker line so one file pins both. Each is rendered without its preamble;
 /// [`preamble_of`] pins that separately and the merge's is asserted equal.
 pub fn rendered(op: &BoundOp, policy: NumericPolicy) -> String {
-    let kernel = emit(op, &PackedOperands::new(), policy).expect("the golden fixture emits");
+    let kernel = emit(op, policy).expect("the golden fixture emits");
     let preamble = split_preamble(&kernel.source).0.to_string();
     let mut text = split_preamble(&kernel.source).1.to_string();
     if let Some(merge) =
@@ -235,9 +239,9 @@ pub fn softmax_weights_op(cached_key_rows: u64) -> BoundOp {
         extents: vec![1, cached_key_rows, 1, 8],
         kind: BoundOpKind::CachedSoftmaxWeights {
             operands: vec![
-                (NodeId(0), layout(&[8, 1]), None),
-                (NodeId(1), layout(&[1]), None),
-                (NodeId(2), layout(&[0, 1]), None),
+                (NodeId(0), layout(&[8, 1]), None, None),
+                (NodeId(1), layout(&[1]), None, None),
+                (NodeId(2), layout(&[0, 1]), None, None),
             ],
             cached_weight_sum: NodeId(11),
             new_weight_sum: NodeId(12),
@@ -248,6 +252,8 @@ pub fn softmax_weights_op(cached_key_rows: u64) -> BoundOp {
             attention_rows: 8,
             head_dim: 256,
         },
+        reduce_admits_tree: false,
+        reduce_folds_as_tree: false,
     }
 }
 
@@ -262,7 +268,7 @@ pub fn softmax_weights_golden_cases() -> Vec<(&'static str, BoundOp)> {
 
 #[cfg(feature = "metal-wide-cooperative-reduce")]
 pub fn softmax_weights_rendered(op: &BoundOp) -> String {
-    let kernel = emit(op, &PackedOperands::new(), NumericPolicy::bit_exact())
-        .expect("the softmax weights golden fixture emits");
+    let kernel =
+        emit(op, NumericPolicy::bit_exact()).expect("the softmax weights golden fixture emits");
     split_preamble(&kernel.source).1.to_string()
 }

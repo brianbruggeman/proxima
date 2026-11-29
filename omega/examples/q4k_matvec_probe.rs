@@ -88,6 +88,14 @@ fn run() {
         (program, sum)
     }
 
+    /// The Q4_K weight block this probe describes; every bind reads its own description.
+    pub(crate) fn q4k_block(bytes: &[u8]) -> QuantizedBlock<'_> {
+        QuantizedBlock::Packed {
+            codec: Codec::Q4K,
+            bytes,
+        }
+    }
+
     fn measure(rows: u32, k: u32, runs: usize) -> (f64, f64) {
         let blocks_per_row = k as usize / QK_K;
         let weight_f32 = random_vec(17, rows as usize * k as usize);
@@ -100,13 +108,7 @@ fn run() {
         }
         let activation = random_vec(13, k as usize);
         let (program, sum) = matvec_program(rows, k);
-        let blocks = [
-            QuantizedBlock::Packed {
-                codec: Codec::Q4K,
-                bytes: &packed,
-            },
-            QuantizedBlock::Float32(&activation),
-        ];
+        let blocks = [q4k_block(&packed), QuantizedBlock::Float32(&activation)];
 
         // plan ONCE, execute per iteration -- the serving-loop shape. This
         // is what takes `infer`/`bind`/codec-resolution out of the timed
@@ -143,13 +145,20 @@ fn run() {
     // rows*k floats of intermediate for a rows*k/2-byte weight, which would
     // dominate everything else here.
     {
-        use proxima_tensor::{bind, infer};
+        use proxima_tensor::bind::{LeafFormats, bind_with_leaf_formats};
+        use proxima_tensor::infer;
         let (program, sum) = matvec_program(4096, 4096);
         let shapes = infer(&program, &[]).expect("probe program infers");
-        let nests = bind(
+        let dense = Vec::new();
+        let leaf_formats = LeafFormats::from_blocks(
+            &program,
+            &[q4k_block(&[]), QuantizedBlock::from(dense.as_slice())],
+        );
+        let nests = bind_with_leaf_formats(
             &program,
             &shapes,
             &[sum],
+            &leaf_formats,
             proxima_numeric::NumericPolicy::default(),
         )
         .expect("probe program binds");
@@ -159,7 +168,6 @@ fn run() {
         );
         let kernel = omega::emit(
             &nests[0],
-            &std::collections::BTreeMap::new(),
             proxima_numeric::NumericPolicy::default(),
         )
         .expect("probe kernel emits");

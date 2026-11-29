@@ -37,11 +37,14 @@ fn main() -> anyhow::Result<()> {
 }
 
 #[cfg(all(feature = "metal", feature = "metal-tiled-gemm", target_os = "macos"))]
+#[path = "../tests/fixture_format/mod.rs"]
+mod fixture_format;
+
+#[cfg(all(feature = "metal", feature = "metal-tiled-gemm", target_os = "macos"))]
 fn run() -> anyhow::Result<()> {
     use anyhow::Context;
     use core::ffi::c_void;
     use core::ptr::NonNull;
-    use std::collections::BTreeMap;
     use std::io::{Read, Seek, SeekFrom};
 
     use objc2::rc::Retained;
@@ -691,7 +694,6 @@ fn run() -> anyhow::Result<()> {
             .into_iter()
             .find(|op| op.node == sum)
             .context("family A fused reduce present")?;
-        let packed_operands = omega::PackedOperands::new();
         let uniform_bytes = omega::metal::pack_uniforms_for(&bound, NumericPolicy::llama_relaxed())
             .context("family A uniforms pack")?;
 
@@ -701,7 +703,7 @@ fn run() -> anyhow::Result<()> {
                 ("PROXIMA_TILED_GEMM_DIRECT_STORE", Some("0")),
             ],
             || {
-                omega::emit(&bound, &packed_operands, NumericPolicy::llama_relaxed())
+                omega::emit(&bound, NumericPolicy::llama_relaxed())
                     .context("family A new-copyout kernel emits")
             },
         )?;
@@ -772,7 +774,6 @@ fn run() -> anyhow::Result<()> {
             .into_iter()
             .find(|op| op.node == sum)
             .context("family B fused reduce present")?;
-        let packed_operands = omega::PackedOperands::new();
         let uniform_bytes = omega::metal::pack_uniforms_for(&bound, NumericPolicy::llama_relaxed())
             .context("family B uniforms pack")?;
 
@@ -790,7 +791,7 @@ fn run() -> anyhow::Result<()> {
                     ("PROXIMA_TILED_GEMM_DIRECT_STORE", dstore_env),
                 ],
                 || {
-                    omega::emit(&bound, &packed_operands, NumericPolicy::llama_relaxed())
+                    omega::emit(&bound, NumericPolicy::llama_relaxed())
                         .context("family B new-copyout kernel emits")
                 },
             )?;
@@ -855,15 +856,15 @@ fn run() -> anyhow::Result<()> {
         let shapes = infer(&program, &[]).context("gate program infers")?;
         let mut bound_ops =
             bind(&program, &shapes, &[gate_node], numeric_policy).context("gate program binds")?;
-        let packed_node_set: std::collections::BTreeSet<NodeId> =
-            [weight_node].into_iter().collect();
-        correct_packed_matmul_layouts(&mut bound_ops, &packed_node_set);
+        bound_ops = bound_ops
+            .into_iter()
+            .map(|op| fixture_format::reading_packed(op, weight_node, omega::Codec::Q4_0))
+            .collect();
+        correct_packed_matmul_layouts(&mut bound_ops);
         let bound = bound_ops
             .into_iter()
             .find(|op| op.node == gate_node)
             .context("gate fused reduce present")?;
-        let packed_operands: omega::PackedOperands =
-            BTreeMap::from([(weight_node, omega::Codec::Q4_0)]);
         let uniform_bytes = omega::metal::pack_uniforms_for(&bound, numeric_policy)
             .context("Q4_0 uniforms pack")?;
 
@@ -871,7 +872,7 @@ fn run() -> anyhow::Result<()> {
         // reconstruct byte-identical to GOLDEN_COPYOUT_TAIL, captured at
         // this exact shape before the copy-out rewrite (ROW C4.13) landed --
         let kernel_base = temp_env::with_var("PROXIMA_TILED_GEMM_DIRECT_STORE", Some("0"), || {
-            omega::emit(&bound, &packed_operands, numeric_policy).context("Q4_0 base kernel emits")
+            omega::emit(&bound, numeric_policy).context("Q4_0 base kernel emits")
         })?;
         let (reconstructed_old, base_params) = render_old_copyout(&kernel_base.source)?;
         // Only the copy-out TAIL (from the last threadgroup barrier onward)
@@ -907,7 +908,7 @@ fn run() -> anyhow::Result<()> {
                     ("PROXIMA_TILED_GEMM_DIRECT_STORE", dstore_env),
                 ],
                 || {
-                    omega::emit(&bound, &packed_operands, numeric_policy)
+                    omega::emit(&bound, numeric_policy)
                         .context("Q4_0 new-copyout kernel emits")
                 },
             )?;

@@ -1,5 +1,5 @@
 use super::*;
-use crate::bind::{BodyStep, Layout, Lookup};
+use crate::bind::{BodyStep, BoundOperand, Layout};
 
 /// One `(node, expert)` key's selection history: `count` since the last
 /// [`snapshot_expert_selection_top_n`] drain, and `ema` -- updated toward
@@ -163,7 +163,7 @@ fn operand_through_identities(steps: &[BodyStep], arg: &StepArg) -> Option<(usiz
 /// slice, so a view on it would be dropped and must reject.
 fn is_bare_weight_activation_product(
     steps: &[BodyStep],
-    operands: &[(NodeId, Layout, Option<Lookup>)],
+    operands: &[BoundOperand],
     weight_node: NodeId,
 ) -> bool {
     let Some((product, views)) = steps.split_last() else {
@@ -178,7 +178,7 @@ fn is_bare_weight_activation_product(
     ) else {
         return false;
     };
-    let node_at = |index: usize| operands.get(index).map(|(node, _, _)| *node);
+    let node_at = |index: usize| operands.get(index).map(|(node, _, _, _)| *node);
     let weight_is_left = node_at(left_index) == Some(weight_node);
     let weight_is_right = node_at(right_index) == Some(weight_node);
     let activation_viewed = if weight_is_left {
@@ -323,7 +323,7 @@ pub(super) fn packed_reduce_activation_operand(
     }
     operands
         .iter()
-        .map(|(node, _, _)| *node)
+        .map(|(node, _, _, _)| *node)
         .find(|node| *node != weight_node)
         .ok_or(TensorError::NotLowerable {
             node: resolved.node,
@@ -368,7 +368,7 @@ pub(super) fn run_reduce_quantized<B: Deref<Target = [f32]>>(
     weight_node: NodeId,
     expert_source: Option<ExpertSource<'_>>,
     session: Option<&MatmulSession<'_>>,
-    exact_activations: bool,
+    executes: Executes,
     output: &mut [f32],
 ) -> Result<(), TensorError> {
     // proxima-debugger diagnostic: whole-function timer, once per matmul
@@ -432,8 +432,8 @@ pub(super) fn run_reduce_quantized<B: Deref<Target = [f32]>>(
     let weight_gather = resolved
         .operands()
         .iter()
-        .find(|(node, _, _)| *node == weight_node)
-        .and_then(|(_, _, gather)| gather.clone());
+        .find(|(node, _, _, _)| *node == weight_node)
+        .and_then(|(_, _, gather, _)| gather.clone());
     // A reduced axis the route index varies along (the selected-expert axis of
     // a stacked down projection folded with its combine) is not part of the
     // contraction one expert slab holds: each of its positions picks its own
@@ -466,14 +466,14 @@ pub(super) fn run_reduce_quantized<B: Deref<Target = [f32]>>(
     let weight_layout = resolved
         .operands()
         .iter()
-        .find(|(node, _, _)| *node == weight_node)
-        .map(|(_, layout, _)| layout)
+        .find(|(node, _, _, _)| *node == weight_node)
+        .map(|(_, layout, _, _)| layout)
         .ok_or_else(shape_error)?;
     let activation_layout = resolved
         .operands()
         .iter()
-        .find(|(node, _, _)| *node == activation_node)
-        .map(|(_, layout, _)| layout)
+        .find(|(node, _, _, _)| *node == activation_node)
+        .map(|(_, layout, _, _)| layout)
         .ok_or_else(shape_error)?;
 
     // Every output axis the packed weight varies over (nonzero stride) is
@@ -691,6 +691,10 @@ pub(super) fn run_reduce_quantized<B: Deref<Target = [f32]>>(
 
     #[cfg(feature = "instrument")]
     counter!(instrument::MATMUL_REDUCE_QUANTIZED_CALLS, 1);
+    let quantized_dot = executes.forms.contains(Form::ActivationQuantizedDot);
+    let fused_dot = executes.forms.contains(Form::FusedDecodeDot);
+    #[cfg(target_arch = "x86_64")]
+    let tiled_packed = executes.forms.contains(Form::PositionTiledPacked);
 
     // `Q4_K` (216 of 225 matmul weights in a real forward, 40.37e9 of
     // 42.66e9 macs) folds every position into one `matmul_q4k_q8k_f32_impl`
@@ -706,7 +710,7 @@ pub(super) fn run_reduce_quantized<B: Deref<Target = [f32]>>(
     // slab swap) routes a gathered node into the per-position loop below,
     // which resolves the gather itself.
     #[cfg(feature = "q4k-int8-dot")]
-    if !exact_activations
+    if quantized_dot
         && weight_gather.is_none()
         && let QuantizedBlock::Packed {
             codec: Codec::Q4K,
@@ -759,7 +763,7 @@ pub(super) fn run_reduce_quantized<B: Deref<Target = [f32]>>(
     // codec-specific. Gated the same way the `Q4_K` arm above is -- a
     // gathered weight cannot use this single-flat-matrix wide fold.
     #[cfg(feature = "q5k-int8-dot")]
-    if !exact_activations
+    if quantized_dot
         && weight_gather.is_none()
         && let QuantizedBlock::Packed {
             codec: Codec::Q5K,
@@ -789,7 +793,7 @@ pub(super) fn run_reduce_quantized<B: Deref<Target = [f32]>>(
     // `matmul_q6k_q8k_f32_impl` in place of `matmul_q4k_q8k_f32_impl`. Gated
     // the same way the `Q4_K` arm above is.
     #[cfg(feature = "q6k-int8-dot")]
-    if !exact_activations
+    if quantized_dot
         && weight_gather.is_none()
         && let QuantizedBlock::Packed {
             codec: Codec::Q6K,
@@ -815,7 +819,7 @@ pub(super) fn run_reduce_quantized<B: Deref<Target = [f32]>>(
         return Ok(());
     }
 
-    if !exact_activations
+    if quantized_dot
         && weight_gather.is_none()
         && let QuantizedBlock::Packed {
             codec: codec @ (Codec::Q8_0 | Codec::Q5_0),
@@ -840,7 +844,8 @@ pub(super) fn run_reduce_quantized<B: Deref<Target = [f32]>>(
     }
 
     #[cfg(target_arch = "x86_64")]
-    if exact_activations
+    if !quantized_dot
+        && tiled_packed
         && leading_total > 1
         && weight_gather.is_none()
         && let QuantizedBlock::Packed { codec, bytes: _ } = weight_block
@@ -876,8 +881,22 @@ pub(super) fn run_reduce_quantized<B: Deref<Target = [f32]>>(
         Vec::new()
     };
 
+    // one ungathered weight under every position: the first position's call decodes each weight
+    // row once and folds it against all positions (the fold per position and row is unchanged),
+    // and the later positions take their rows from that result. The loop below still runs for
+    // every position, so every counter it records is recorded exactly as before.
+    let wide_positions = weight_gather.is_none()
+        && leading_total > 1
+        && selection_total == 1
+        && fused_dot
+        && !quantized_dot
+        && activation.len() == leading_total * k
+        && matches!(weight_block, QuantizedBlock::Packed { .. });
+    let mut wide = None;
+
     #[cfg(feature = "instrument")]
     counter!(instrument::MATMUL_POSITION_LOOP_ITERS, leading_total as u64);
+    let mut plan_slot = None;
     let mut selection_coordinate = vec![0u64; selection_dims.len()];
     for step in 0..leading_total * selection_total {
         let position = step / selection_total;
@@ -996,6 +1015,23 @@ pub(super) fn run_reduce_quantized<B: Deref<Target = [f32]>>(
         #[cfg(feature = "instrument")]
         let diag_call_started = instrument::read_ticks();
         let result = match dispatch_block {
+            _ if wide_positions => {
+                if wide.is_none() {
+                    let QuantizedBlock::Packed { codec, bytes: _ } = dispatch_block else {
+                        return Err(shape_error());
+                    };
+                    wide = Some(fused_decode_rows(
+                        plan_for(&mut plan_slot, &codec)?,
+                        weights,
+                        rows,
+                        activation,
+                        leading_total,
+                    )?);
+                }
+                // nothing allocates per position: `Vec::new` holds no heap, and the rows are
+                // copied from `wide` into the output after the counters below
+                Vec::new()
+            }
             QuantizedBlock::Int32(_) => {
                 unreachable!("integer index blocks never enter quantized dispatch")
             }
@@ -1006,67 +1042,103 @@ pub(super) fn run_reduce_quantized<B: Deref<Target = [f32]>>(
                 });
             }
             QuantizedBlock::Packed {
-                codec: Codec::Q4K,
+                codec: codec @ Codec::Q4K,
                 bytes: _,
-            } => {
-                // reachable when `exact_activations` is set (the wide fold
+            } if fused_dot || (cfg!(feature = "q4k-int8-dot") && quantized_dot) => {
+                // reachable when `ActivationQuantizedDot` is declined (the wide fold
                 // above declines whenever it is) or a gathered/MoE weight
                 // routes here directly; otherwise unreachable when
                 // `q4k-int8-dot` is on, since the wide fold above already
                 // handled and returned for every non-gathered `Q4K` weight.
                 #[cfg(feature = "q4k-int8-dot")]
                 {
-                    if exact_activations {
-                        matmul_q4k_f32(weights, rows, activation_row)?
+                    if !quantized_dot {
+                        fused_decode_rows(
+                        plan_for(&mut plan_slot, &codec)?,
+                        weights,
+                        rows,
+                        activation_row,
+                        1,
+                    )?
                     } else {
                         matmul_q4k_q8k_f32_impl(weights, rows, activation_row, 1, session)?
                     }
                 }
                 #[cfg(not(feature = "q4k-int8-dot"))]
                 {
-                    matmul_q4k_f32(weights, rows, activation_row)?
+                    fused_decode_rows(
+                        plan_for(&mut plan_slot, &codec)?,
+                        weights,
+                        rows,
+                        activation_row,
+                        1,
+                    )?
                 }
             }
             QuantizedBlock::Packed {
-                codec: Codec::Q5K,
+                codec: codec @ Codec::Q5K,
                 bytes: _,
-            } => {
+            } if fused_dot || (cfg!(feature = "q5k-int8-dot") && quantized_dot) => {
                 // same shape as the `Q4K` arm above.
                 #[cfg(feature = "q5k-int8-dot")]
                 {
-                    if exact_activations {
-                        matmul_q5k_f32(weights, rows, activation_row)?
+                    if !quantized_dot {
+                        fused_decode_rows(
+                        plan_for(&mut plan_slot, &codec)?,
+                        weights,
+                        rows,
+                        activation_row,
+                        1,
+                    )?
                     } else {
                         matmul_q5k_q8k_f32_impl(weights, rows, activation_row, 1, session)?
                     }
                 }
                 #[cfg(not(feature = "q5k-int8-dot"))]
                 {
-                    matmul_q5k_f32(weights, rows, activation_row)?
+                    fused_decode_rows(
+                        plan_for(&mut plan_slot, &codec)?,
+                        weights,
+                        rows,
+                        activation_row,
+                        1,
+                    )?
                 }
             }
             QuantizedBlock::Packed {
-                codec: Codec::Q6K,
+                codec: codec @ Codec::Q6K,
                 bytes: _,
-            } => {
+            } if fused_dot || (cfg!(feature = "q6k-int8-dot") && quantized_dot) => {
                 // same shape as the `Q4K` arm above.
                 #[cfg(feature = "q6k-int8-dot")]
                 {
-                    if exact_activations {
-                        matmul_q6k_f32(weights, rows, activation_row)?
+                    if !quantized_dot {
+                        fused_decode_rows(
+                        plan_for(&mut plan_slot, &codec)?,
+                        weights,
+                        rows,
+                        activation_row,
+                        1,
+                    )?
                     } else {
                         matmul_q6k_q8k_f32_impl(weights, rows, activation_row, 1, session)?
                     }
                 }
                 #[cfg(not(feature = "q6k-int8-dot"))]
                 {
-                    matmul_q6k_f32(weights, rows, activation_row)?
+                    fused_decode_rows(
+                        plan_for(&mut plan_slot, &codec)?,
+                        weights,
+                        rows,
+                        activation_row,
+                        1,
+                    )?
                 }
             }
             QuantizedBlock::Packed {
                 codec: codec @ (Codec::Q8_0 | Codec::Q5_0),
                 bytes: _,
-            } if !exact_activations => matmul_q8_0_activation_impl(
+            } if quantized_dot => matmul_q8_0_activation_impl(
                 weights,
                 rows,
                 activation_row,
@@ -1075,13 +1147,7 @@ pub(super) fn run_reduce_quantized<B: Deref<Target = [f32]>>(
                 activation_dot_for(codec),
                 None,
             )?,
-            // No `q3k-int8-dot` kernel exists yet -- `dot_q3k_f32`'s
-            // dequantize-then-fold path is `Q3_K`'s only codec path,
-            // unconditionally, unlike `Q4K`/`Q5K`/`Q6K` above which fall
-            // back to this same shape only when their own int8-dot feature
-            // is off.
-            QuantizedBlock::Packed { .. } => {
-                let kernel = dispatch_block.matmul_f32_kernel().ok_or_else(shape_error)?;
+            QuantizedBlock::Packed { codec, .. } => {
                 #[cfg(feature = "instrument")]
                 if let Some(expert_index) = selected_expert_index
                     && let QuantizedBlock::Packed { codec, .. } = dispatch_block
@@ -1096,7 +1162,41 @@ pub(super) fn run_reduce_quantized<B: Deref<Target = [f32]>>(
                         "cpu dispatched the selected packed brain-float expert span"
                     );
                 }
-                kernel(weights, rows, activation_row)?
+                if fused_dot {
+                    fused_decode_rows(
+                        plan_for(&mut plan_slot, &codec)?,
+                        weights,
+                        rows,
+                        activation_row,
+                        1,
+                    )?
+                } else {
+                    if rows == 0 || !weights.len().is_multiple_of(rows) {
+                        return Err(shape_error());
+                    }
+                    let mut decoded = vec![0.0; activation_row.len()];
+                    let block_elements = usize::from(codec.packed_elements());
+                    let step = (fused_decode_step_blocks(block_elements.max(1)) * block_elements).max(1);
+                    weights
+                        .chunks_exact(weights.len() / rows)
+                        .map(|row_weights| {
+                            dispatch_block
+                                .dequantize(row_weights, &mut decoded)
+                                .ok_or_else(shape_error)?
+                                .map_err(|_| shape_error())?;
+                            Ok(decoded.chunks(step).zip(activation_row.chunks(step)).fold(
+                                0.0,
+                                |acc, (weight, input)| {
+                                    dot_fold_fused_multiply_add(
+                                        weight,
+                                        input,
+                                        DotFold { len: weight.len(), init: acc, seeded: true },
+                                    )
+                                },
+                            ))
+                        })
+                        .collect::<Result<Vec<_>, TensorError>>()?
+                }
             }
         };
         #[cfg(feature = "instrument")]
@@ -1190,7 +1290,13 @@ pub(super) fn run_reduce_quantized<B: Deref<Target = [f32]>>(
             }
         }
         let output_row = &mut output[position * rows..(position + 1) * rows];
-        if selection == 0 {
+        if let Some(all) = wide.as_ref().filter(|_| wide_positions) {
+            // the one wide call's rows go straight to the output; `result` is empty here
+            output_row.copy_from_slice(
+                all.get(position * rows..(position + 1) * rows)
+                    .ok_or_else(shape_error)?,
+            );
+        } else if selection == 0 {
             output_row.copy_from_slice(&result);
         } else {
             output_row
@@ -1228,7 +1334,7 @@ pub(super) fn run_reduce_with_quantized_weights<B: Deref<Target = [f32]>>(
     quantized_weights: &BTreeMap<NodeId, QuantizedBlock>,
     expert_sources: Option<&BTreeMap<NodeId, ExpertSource<'_>>>,
     session: Option<&MatmulSession<'_>>,
-    exact_activations: bool,
+    executes: Executes,
     output: &mut [f32],
     numeric_policy: NumericPolicy,
 ) -> Result<(), TensorError> {
@@ -1255,7 +1361,7 @@ pub(super) fn run_reduce_with_quantized_weights<B: Deref<Target = [f32]>>(
             weight_node,
             expert_source,
             session,
-            exact_activations,
+            executes,
             output,
         );
     }
@@ -1504,7 +1610,7 @@ pub(super) fn run_reduce_planned<B: Deref<Target = [f32]>>(
     let strides: Vec<i64> = resolved
         .operands()
         .iter()
-        .map(|(_, view, _)| last_output_dim.map_or(0, |dim| view.stride(dim)))
+        .map(|(_, view, _, _)| last_output_dim.map_or(0, |dim| view.stride(dim)))
         .collect();
     let mut running: Vec<i64> = vec![0; raw.len()];
     let mut gather_cursors: Vec<Option<GatherCursor>> = (0..raw.len()).map(|_| None).collect();
@@ -1569,7 +1675,7 @@ pub(super) fn run_reduce_planned<B: Deref<Target = [f32]>>(
                 resolved
                     .operands()
                     .iter()
-                    .map(|(_, view, _)| view.stride(dim))
+                    .map(|(_, view, _, _)| view.stride(dim))
                     .collect()
             })
             .collect()
@@ -2731,7 +2837,7 @@ pub(super) fn run_scan<B: Deref<Target = [f32]>>(
     let strides: Vec<i64> = resolved
         .operands()
         .iter()
-        .map(|(_, view, _)| view.stride(innermost_dim))
+        .map(|(_, view, _, _)| view.stride(innermost_dim))
         .collect();
     let mut running: Vec<i64> = vec![0; raw.len()];
     let mut gather_cursors: Vec<Option<GatherCursor>> = (0..raw.len()).map(|_| None).collect();
@@ -3068,7 +3174,7 @@ pub(super) fn eval_body_shape(
 /// because every [`OperandSpan`] is built with `stride as usize`, and a
 /// negative value would wrap.
 pub(super) fn operand_is_affine(resolved: &BoundOp, strides: &[i64], index: u16) -> bool {
-    let (_, _, gather) = &resolved.operands()[index as usize];
+    let (_, _, gather, _) = &resolved.operands()[index as usize];
     gather.is_none() && strides[index as usize] >= 0
 }
 

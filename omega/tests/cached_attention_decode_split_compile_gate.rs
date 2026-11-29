@@ -14,9 +14,9 @@
 
 use std::process::Command;
 
-use omega::{Kernel, PackedOperands};
-use proxima_tensor::{BoundOp, BoundOpKind, Layout, NodeId};
+use omega::Kernel;
 use proxima_numeric::{DType, NumericPolicy};
+use proxima_tensor::{BoundOp, BoundOpKind, Layout, NodeId};
 
 fn decode_attention(head_dim: u64, cached_key_rows: u64, lower: i64) -> BoundOp {
     let layout = Layout {
@@ -29,7 +29,7 @@ fn decode_attention(head_dim: u64, cached_key_rows: u64, lower: i64) -> BoundOp 
         extents: vec![1, 1, 8, head_dim],
         kind: BoundOpKind::CachedAttention {
             operands: (0..9)
-                .map(|index| (NodeId(index), layout.clone(), None))
+                .map(|index| (NodeId(index), layout.clone(), None, None))
                 .collect(),
             query_rows: 1,
             cached_key_rows,
@@ -41,9 +41,12 @@ fn decode_attention(head_dim: u64, cached_key_rows: u64, lower: i64) -> BoundOp 
             scale: 1.0,
             cached_lower_inclusive: lower,
             new_upper_inclusive: 0,
-        arithmetic: proxima_tensor::CachedAttentionArithmetic::OnlineF32,
-        attention_sink: false, planes: proxima_tensor::bind::ScorePlanes::Paired,
+            arithmetic: proxima_tensor::CachedAttentionArithmetic::OnlineF32,
+            attention_sink: false,
+            planes: proxima_tensor::bind::ScorePlanes::Paired,
         },
+        reduce_admits_tree: false,
+        reduce_folds_as_tree: false,
     }
 }
 
@@ -82,8 +85,7 @@ fn the_decode_split_partial_compiles_with_the_metal_toolchain() {
         for cached_key_rows in [31_u64, 32, 512, 2048, 4096] {
             let op = decode_attention(head_dim, cached_key_rows, lower);
             let label = format!("{shape} head_dim {head_dim} cached {cached_key_rows}");
-            let partial =
-                omega::emit(&op, &PackedOperands::new(), policy).expect("the partial emits");
+            let partial = omega::emit(&op, policy).expect("the partial emits");
             assert!(partial.entry.ends_with("_ds"), "{label}: {}", partial.entry);
             compile(&label, &partial);
             partials += 1;
@@ -127,7 +129,7 @@ fn every_lane_layout_and_load_batch_the_sweep_reaches_compiles() {
         (64, 512, i64::MIN),
     ] {
         let op = decode_attention(head_dim, cached_key_rows, lower);
-        let base = omega::emit(&op, &PackedOperands::new(), policy).expect("the partial emits");
+        let base = omega::emit(&op, policy).expect("the partial emits");
         for lanes in [8_u64, 16, 32] {
             for batch in [1_u64, 2, 4] {
                 let kernel = with_constant(

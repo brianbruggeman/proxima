@@ -9,7 +9,7 @@ use conflaguration::{Settings, Validate};
     target_os = "macos"
 ))]
 use omega::{
-    AttentionDecomposition, AttentionKvStorage, AttentionSimdgroupCount, AttentionTileHeight, AttentionVariant,
+    AttentionDecomposition, AttentionSimdgroupCount, AttentionTileHeight, AttentionVariant,
 };
 #[cfg(all(feature = "metal", target_os = "macos"))]
 use omega::{DispatchType, MathMode};
@@ -581,7 +581,7 @@ impl ServingSettings {
             ))]
             attention_variant: {
                 let variant = AttentionVariant {
-                    kv_storage: AttentionKvStorage::Bound,
+                    kv_storage: None,
                     simdgroup_count: self.attention_simdgroup_count,
                     tile_height: self.attention_tile_height.as_tile_height(),
                     decomposition: self.attention_decomposition,
@@ -1982,7 +1982,7 @@ mod serving_attention_variant_tests {
         let lowered = flash_where_admitted_variant();
 
         let expected = AttentionVariant {
-            kv_storage: AttentionKvStorage::Bound,
+            kv_storage: None,
             decomposition: AttentionDecomposition::FlashWhereAdmitted,
             ..AttentionVariant::default()
         };

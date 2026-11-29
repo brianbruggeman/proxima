@@ -77,7 +77,7 @@ async fn the_metal_renderer_emits_a_one_end_aligned_query_over_n_new_keys(
     };
     assert_eq!((*query_rows, *new_key_rows), (rows, rows), "the unshifted op is the N-query prefill");
     let one = end_aligned(full, lower);
-    let kernel = omega::emit(&one, &omega::PackedOperands::new(), production_numeric_policy())
+    let kernel = omega::emit(&one, production_numeric_policy())
         .expect("the renderer must accept query_rows = 1 over new_key_rows = N");
     eprintln!("end-aligned rows {rows} head_dim {head_dim}: entry {}", kernel.entry);
 }

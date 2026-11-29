@@ -169,7 +169,7 @@ fn assert_sink_kernels(fixture: &Fixture, cached_len: u64) -> usize {
         .collect();
     assert_eq!(attention.len(), LAYERS as usize, "cached_len {cached_len}: one fused op per layer");
     for bound in &attention {
-        let kernel = omega::emit(bound, &omega::PackedOperands::new(), policy)
+        let kernel = omega::emit(bound, policy)
             .expect("the bound sink attention op emits");
         assert!(
             kernel.entry.ends_with("_ds_sk"),
@@ -253,7 +253,7 @@ fn a_sinkless_program_keeps_the_pre_sink_decode_split_kernel() {
         .iter()
         .filter(|bound| matches!(bound.kind, BoundOpKind::CachedAttention { .. }))
     {
-        let kernel = omega::emit(bound, &omega::PackedOperands::new(), policy)
+        let kernel = omega::emit(bound, policy)
             .expect("the bound attention op emits");
         assert!(kernel.entry.ends_with("_ds"), "got {}", kernel.entry);
         assert!(!kernel.source.contains("in9"), "a sink-less op renders no sink term");

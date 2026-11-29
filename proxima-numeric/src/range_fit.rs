@@ -5,12 +5,15 @@
 //! `quantize_row_q4_1_ref`, which [`crate::block_codec`] runs without this module; with
 //! `nstep > 0` the scale and the offset are refitted by weighted least squares over `nstep + 1`
 //! candidate inverse scales and the best error wins. The arithmetic follows the C statement by
-//! statement in `f32` (no fused multiply-add), so the result is bit-equal to the incumbent's.
+//! statement: a multiply-add the incumbent's build contracts is [`fused::fma`], and the sums its
+//! vectorizer splits into a multiply and an in-order add are [`fused::accumulate`], so the result is
+//! bit-equal to the incumbent's.
 //!
 //! Teaching pointer: a k-quant sub-block is this fit run per 32 (or 16) elements; the two-level
 //! rule that then quantizes the sub-block scales is a separate card.
 
 use crate::encode_rule::{FitError, FitWeighting, RangeFit};
+use crate::fused;
 
 /// ggml `nearest_int` (ggml-quants.c:630-635): round half to even by adding `1.5 * 2^23` so the
 /// integer lands in the low mantissa bits. The C asserts `|value| <= 4194303`; here the input
@@ -54,7 +57,7 @@ pub fn fit_range<const ELEMENTS: usize>(
 ) -> (f32, f32) {
     let mut sum_squares = 0.0f32;
     for &value in input {
-        sum_squares += value * value;
+        sum_squares = fused::fma(value, value, sum_squares);
     }
     let root = libm::sqrtf(sum_squares / ELEMENTS as f32);
     let mut low = input[0];
@@ -70,7 +73,7 @@ pub fn fit_range<const ELEMENTS: usize>(
         }
         let weight = weight_of(fit, root, value);
         sum_w += weight;
-        sum_x += weight * value;
+        sum_x = fused::fma(weight, value, sum_x);
     }
     if low > 0.0 {
         low = 0.0;
@@ -86,37 +89,37 @@ pub fn fit_range<const ELEMENTS: usize>(
     for (code, &value) in codes.iter_mut().zip(input) {
         let level = nearest_even(iscale * (value - low)).clamp(0, nmax);
         *code = level as u8;
-        let diff = scale * level as f32 + low - value;
-        best_error += weight_of(fit, root, value) * error_of(fit, diff);
+        let diff = fused::fma(scale, level as f32, low) - value;
+        best_error = fused::accumulate(best_error, weight_of(fit, root, value), error_of(fit, diff));
     }
     if fit.nstep < 1 {
         return (scale, low);
     }
     let mut trial = [0u8; ELEMENTS];
     for step in 0..=fit.nstep {
-        iscale = (fit.rmin + fit.rdelta * step as f32 + levels) / (high - low);
+        iscale = (fused::fma(fit.rdelta, step as f32, fit.rmin) + levels) / (high - low);
         let (mut sum_l, mut sum_l2, mut sum_xl) = (0.0f32, 0.0f32, 0.0f32);
         for (slot, &value) in trial.iter_mut().zip(input) {
             let level = nearest_even(iscale * (value - low)).clamp(0, nmax);
             *slot = level as u8;
             let weight = weight_of(fit, root, value);
             let level = level as f32;
-            sum_l += weight * level;
-            sum_l2 += weight * level * level;
-            sum_xl += weight * level * value;
+            sum_l = fused::accumulate(sum_l, weight, level);
+            sum_l2 = fused::accumulate(sum_l2, weight * level, level);
+            sum_xl = fused::accumulate(sum_xl, weight * level, value);
         }
-        let determinant = sum_w * sum_l2 - sum_l * sum_l;
+        let determinant = fused::fma(sum_w, sum_l2, -(sum_l * sum_l));
         if determinant > 0.0 {
-            let mut this_scale = (sum_w * sum_xl - sum_x * sum_l) / determinant;
-            let mut this_offset = (sum_l2 * sum_x - sum_l * sum_xl) / determinant;
+            let mut this_scale = fused::fma(sum_w, sum_xl, -(sum_x * sum_l)) / determinant;
+            let mut this_offset = fused::fma(sum_l2, sum_x, -(sum_l * sum_xl)) / determinant;
             if this_offset > 0.0 {
                 this_offset = 0.0;
                 this_scale = sum_xl / sum_l2;
             }
             let mut error = 0.0f32;
             for (&slot, &value) in trial.iter().zip(input) {
-                let diff = this_scale * slot as f32 + this_offset - value;
-                error += weight_of(fit, root, value) * error_of(fit, diff);
+                let diff = fused::fma(this_scale, slot as f32, this_offset) - value;
+                error = fused::fma(weight_of(fit, root, value), error_of(fit, diff), error);
             }
             if error < best_error {
                 *codes = trial;
@@ -163,34 +166,36 @@ mod tests {
         }
     }
 
-    /// (case, bits of ggml's scale, bits of ggml's `*the_min`, codes) from `raw/harness.c`
-    /// (`cc -O0 -ffp-contract=off`, ggml-quants.c b12110 make_qkx2_quants verbatim).
+    /// (case, bits of ggml's scale, bits of ggml's `*the_min`, codes) from `scripts/llama_reference/quantize_oracle.sh` (llama.cpp f1ea2062's `make_qkx2_quants` verbatim, `-O3 -ffp-contract=on`: the shipped library's build, whose vectorized sums are [`fused::accumulate`]; an
+    /// earlier build that included the whole file fused them and put q4k_sub0/3/5/6 and `positive` one last bit off the library's own `quantize_row_q4_K_ref`).
     const ORACLE: &[(&str, u32, u32, [u8; 32])] = &[
     ("q4k_sub0", 0x3ef102a4, 0x40327a91, [0,2,5,7,10,12,15,0,3,5,8,10,12,15,0,3,5,8,10,13,15,1,3,5,8,10,13,15,1,3,6,8]),
-    ("q4k_sub1", 0x3eeea046, 0x4015973e, [10,12,15,0,2,5,7,10,12,15,0,3,5,8,10,13,15,0,3,5,8,10,13,15,1,3,6,8,11,13,15,1]),
-    ("q4k_sub2", 0x3f1122ae, 0x4036979e, [4,6,8,10,12,14,2,4,6,8,10,12,14,2,4,6,8,10,12,14,2,4,6,8,10,12,0,2,4,6,8,10]),
-    ("q4k_sub3", 0x3ef1ed93, 0x40282824, [14,0,2,5,7,10,12,15,0,3,5,7,10,12,15,0,3,5,8,10,13,15,1,3,5,8,10,13,15,1,3,6]),
-    ("q4k_sub4", 0x3eeb7941, 0x40053627, [7,10,12,15,0,2,5,7,10,12,15,0,3,5,8,10,13,15,0,3,5,8,10,13,15,0,3,5,8,10,13,15]),
-    ("q4k_sub5", 0x3f10e8e2, 0x402eae44, [2,4,6,8,10,12,14,2,4,6,8,10,12,0,2,4,6,8,10,12,0,2,4,6,8,10,12,0,2,4,6,9]),
-    ("q4k_sub6", 0x3ef1b924, 0x401dbe71, [12,14,0,2,5,7,10,12,15,0,3,5,7,10,12,15,0,3,5,8,10,13,15,1,3,5,8,10,13,15,1,3]),
-    ("q4k_sub7", 0x3ee8b592, 0x3fef330c, [5,7,10,12,15,0,2,5,7,10,12,15,0,2,5,7,10,13,15,0,3,5,8,10,13,15,0,3,5,8,10,13]),
+    ("q4k_sub1", 0x3eeea048, 0x40159741, [10,12,15,0,2,5,7,10,12,15,0,3,5,8,10,13,15,0,3,5,8,10,13,15,1,3,6,8,11,13,15,1]),
+    ("q4k_sub2", 0x3f1122ae, 0x403697a1, [4,6,8,10,12,14,2,4,6,8,10,12,14,2,4,6,8,10,12,14,2,4,6,8,10,12,0,2,4,6,8,10]),
+    ("q4k_sub3", 0x3ef1ed97, 0x40282827, [14,0,2,5,7,10,12,15,0,3,5,7,10,12,15,0,3,5,8,10,13,15,1,3,5,8,10,13,15,1,3,6]),
+    ("q4k_sub4", 0x3eeb7940, 0x40053626, [7,10,12,15,0,2,5,7,10,12,15,0,3,5,8,10,13,15,0,3,5,8,10,13,15,0,3,5,8,10,13,15]),
+    ("q4k_sub5", 0x3f10e8e1, 0x402eae42, [2,4,6,8,10,12,14,2,4,6,8,10,12,0,2,4,6,8,10,12,0,2,4,6,8,10,12,0,2,4,6,9]),
+    ("q4k_sub6", 0x3ef1b923, 0x401dbe6f, [12,14,0,2,5,7,10,12,15,0,3,5,7,10,12,15,0,3,5,8,10,13,15,1,3,5,8,10,13,15,1,3]),
+    ("q4k_sub7", 0x3ee8b595, 0x3fef3313, [5,7,10,12,15,0,2,5,7,10,12,15,0,2,5,7,10,13,15,0,3,5,8,10,13,15,0,3,5,8,10,13]),
     ("positive", 0x3e0ff0c1, 0x80000000, [1,6,11,2,7,12,2,7,12,3,8,12,3,8,13,4,8,13,4,9,14,4,9,14,5,10,15,5,10,15,6,11]),
     ("constant", 0x3d088889, 0x80000000, [15,15,15,15,15,15,15,15,15,15,15,15,15,15,15,15,15,15,15,15,15,15,15,15,15,15,15,15,15,15,15,15]),
-    ("q2k_abs_mad", 0x4004daef, 0x3fa48b94, [0,1,1,2,2,3,0,0,1,1,2,2,3,0,0,1,1,2,3,3,0,0,1,1,2,3,0,0,0,1,2,2]),
+    ("q2k_abs_mad", 0x4004daf0, 0x3fa48b94, [0,1,1,2,2,3,0,0,1,1,2,2,3,0,0,1,1,2,3,3,0,0,1,1,2,3,0,0,0,1,2,2]),
     ("q5k_uniform", 0x3e6e0f0a, 0x402a0a37, [29,0,5,10,15,20,25,30,0,5,10,15,20,25,30,1,6,11,16,21,26,31,1,6,11,16,21,26,31,2,7,12]),
     ("plain_nstep0", 0x3ef66666, 0x400c0000, [7,9,12,14,0,2,5,7,10,12,14,0,3,5,7,10,12,15,0,3,5,8,10,12,15,1,3,5,8,10,13,15]),
     ];
 
     #[test]
     fn make_qkx2_quants_oracle_scale_min_and_codes_are_bit_equal() {
+        let mut differences = std::vec::Vec::new();
         for &(name, scale_bits, min_bits, expected) in ORACLE {
             let (block, nmax, fit) = case(name);
             let mut codes = [0u8; 32];
             let (scale, offset) = fit_range(&fit, nmax, &block, &mut codes);
-            assert_eq!(scale.to_bits(), scale_bits, "{name} scale {scale}");
-            assert_eq!((-offset).to_bits(), min_bits, "{name} min {}", -offset);
-            assert_eq!(codes, expected, "{name} codes");
+            if (scale.to_bits(), (-offset).to_bits(), codes) != (scale_bits, min_bits, expected) {
+                differences.push(std::format!("{name}: scale {:#010x} want {scale_bits:#010x}, min {:#010x} want {min_bits:#010x}, codes equal {}", scale.to_bits(), (-offset).to_bits(), codes == expected));
+            }
         }
+        assert!(differences.is_empty(), "{} of {} oracle rows differ:\n{}", differences.len(), ORACLE.len(), differences.join("\n"));
     }
 
     #[test]

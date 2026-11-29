@@ -60,12 +60,12 @@ pub fn coalesce_dims(resolved: &BoundOp) -> Option<BoundOp> {
     let (operands, output_fold) = coalescible_layouts(resolved)?;
     let layouts: SmallVec<[&Layout; 8]> = operands
         .iter()
-        .map(|(_, layout, _)| layout)
+        .map(|(_, layout, _, _)| layout)
         .chain(output_fold.map(|(layout, _, _)| layout))
         .chain(
             output_fold
                 .into_iter()
-                .flat_map(|(_, _, epilogue)| epilogue.iter().map(|(_, layout, _)| layout)),
+                .flat_map(|(_, _, epilogue)| epilogue.iter().map(|(_, layout, _, _)| layout)),
         )
         .collect();
     let output_axes = output_fold.map(|(_, axes, _)| axes);
@@ -78,7 +78,7 @@ pub fn coalesce_dims(resolved: &BoundOp) -> Option<BoundOp> {
 }
 
 /// One bound operand: source node, layout, optional gather.
-type Operand = (NodeId, Layout, Option<Lookup>);
+type Operand = BoundOperand;
 
 /// The fold's `(out_layout, output_axes, epilogue_operands)` triple.
 type FoldView<'a> = (&'a Layout, &'a [u16], &'a [Operand]);
@@ -89,7 +89,7 @@ type FoldView<'a> = (&'a Layout, &'a [u16], &'a [Operand]);
 fn coalescible_layouts(resolved: &BoundOp) -> Option<(&[Operand], Option<FoldView<'_>>)> {
     match &resolved.kind {
         BoundOpKind::Elementwise { operands, .. }
-            if operands.iter().all(|(_, _, gather)| gather.is_none()) =>
+            if operands.iter().all(|(_, _, gather, _)| gather.is_none()) =>
         {
             Some((operands, None))
         }
@@ -102,10 +102,10 @@ fn coalescible_layouts(resolved: &BoundOp) -> Option<(&[Operand], Option<FoldVie
             epilogue_operands,
             epilogue_broadcast_axes,
             ..
-        } if operands.iter().all(|(_, _, gather)| gather.is_none())
+        } if operands.iter().all(|(_, _, gather, _)| gather.is_none())
             && epilogue_operands
                 .iter()
-                .all(|(_, _, gather)| gather.is_none())
+                .all(|(_, _, gather, _)| gather.is_none())
             && epilogue_broadcast_axes.is_empty() =>
         {
             Some((
@@ -276,7 +276,7 @@ fn rewrite_layouts(
     groups: &[AxisGroup],
     layout_count: usize,
 ) {
-    for (slot, (_, layout, _)) in operands.iter_mut().enumerate() {
+    for (slot, (_, layout, _, _)) in operands.iter_mut().enumerate() {
         layout.strides = groups.iter().map(|group| group.strides[slot]).collect();
     }
     if let Some(layout) = out_layout {
@@ -297,7 +297,7 @@ fn rewrite_epilogue_layouts(
     first_slot: usize,
 ) {
     let kept_groups = remap_output_axes(output_axes, groups);
-    for (offset, (_, layout, _)) in epilogue_operands.iter_mut().enumerate() {
+    for (offset, (_, layout, _, _)) in epilogue_operands.iter_mut().enumerate() {
         layout.strides = kept_groups
             .iter()
             .map(|&group| groups[group as usize].strides[first_slot + offset])

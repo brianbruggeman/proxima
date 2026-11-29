@@ -1,16 +1,7 @@
 use super::*;
 
-#[cfg(target_arch = "x86_64")]
-use super::dequant_x86::{
-    dequantize_block_q4_k, dequantize_block_q5_0, dequantize_block_q6_k, dequantize_block_q8_0,
-};
-#[cfg(not(target_arch = "x86_64"))]
-use proxima_gguf::quant::{
-    q4_k::dequantize_block as dequantize_block_q4_k,
-    q5_0::dequantize_block as dequantize_block_q5_0,
-    q6_k::dequantize_block as dequantize_block_q6_k,
-    q8_0::dequantize_block as dequantize_block_q8_0,
-};
+use proxima_numeric::decode_plan::{LaneOps, decode_payload};
+use proxima_numeric::{DecodePlan, NumericFormat, decode_blocks, float_layout_codec};
 
 /// The reduction-dim fast path's fold state, bundled for the same reason
 /// [`OperandSpan`] and `ScanState` are: keeps `reduce_dot_binary` under
@@ -375,8 +366,8 @@ pub(super) fn neon_tile_decision(
     }
     let index_a = a as usize;
     let index_b = b as usize;
-    let (_, _, gather_a) = &resolved.operands()[index_a];
-    let (_, _, gather_b) = &resolved.operands()[index_b];
+    let (_, _, gather_a, _) = &resolved.operands()[index_a];
+    let (_, _, gather_b, _) = &resolved.operands()[index_b];
     if gather_a.is_some() || gather_b.is_some() {
         return Err("gathered");
     }
@@ -906,7 +897,7 @@ pub(super) fn elementwise_rows_are_flat(
         .operands()
         .iter()
         .enumerate()
-        .all(|(index, (_, view, _))| {
+        .all(|(index, (_, view, _, _))| {
             let unit = strides[index].saturating_mul(inner_len as i64);
             axes_flat_chain(resolved, outer_axes, view, unit).is_some()
         })
@@ -945,8 +936,8 @@ pub(super) fn conv_gemm_tile_plan(context: &ConvGemmContext) -> Option<ConvGemmT
     let operands = resolved.operands();
     let index_a = operand_a as usize;
     let index_b = operand_b as usize;
-    let (_, view_a, gather_a) = &operands[index_a];
-    let (_, view_b, gather_b) = &operands[index_b];
+    let (_, view_a, gather_a, _) = &operands[index_a];
+    let (_, view_b, gather_b, _) = &operands[index_b];
     if gather_a.is_some() || gather_b.is_some() {
         return None;
     }
@@ -1214,1674 +1205,224 @@ pub(super) const Q4K_BLOCK_ELEMENTS: usize = proxima_gguf::quant::q4_k::QK_K;
 /// dot) actually runs.
 pub(super) const Q5K_BLOCK_BYTES: usize = proxima_gguf::quant::q5_k::BLOCK_BYTES;
 
-/// Packed bytes per `Q3_K` super-block — same reasoning as
-/// [`Q5K_BLOCK_BYTES`]; `Q3_K` shares the same 256-element `QK_K` super-block
-/// shape ([`Q4K_BLOCK_ELEMENTS`]) as `Q4_K`/`Q5_K`/`Q6_K`, only its packed
-/// byte count differs (no per-sub-block min, a 6-bit scale-only field).
-pub(super) const Q3K_BLOCK_BYTES: usize = proxima_gguf::quant::q3_k::BLOCK_BYTES;
-
-/// Packed bytes per `Q2_K` super-block — same reasoning as
-/// [`Q5K_BLOCK_BYTES`].
-pub(super) const Q2K_BLOCK_BYTES: usize = proxima_gguf::quant::q2_k::BLOCK_BYTES;
-
 /// Packed bytes per `Q6_K` super-block — same reasoning as
 /// [`Q5K_BLOCK_BYTES`].
 pub(super) const Q6K_BLOCK_BYTES: usize = proxima_gguf::quant::q6_k::BLOCK_BYTES;
 
-/// One output row of a `Q4_K`-quantized-weight x `f32`-activation dot
-/// product — the scalar counterpart [`reject_non_float32`]'s quantized-weight
-/// exemption documents. `weight_row` is one packed weight row's raw bytes
-/// (a whole number of `Q4_K` super-blocks, [`Q4K_BLOCK_BYTES`] each — not a
-/// [`KStridedTile`], which only ever addresses `f32` data, never the packed
-/// `u8` bytes a quantized row is stored as); `activation` is the matching
-/// `f32` slice, `Q4K_BLOCK_ELEMENTS` (256) wide per block.
-///
-/// Dequantizes one super-block at a time into a reused stack buffer
-/// (`[f32; 256]`, never a per-row or per-matrix allocation) via
-/// [`proxima_gguf::quant::q4_k::dequantize_block`] — the crate's own tested
-/// `Q4_K` codec, ported bit-for-bit from `ggml-quants.c` and proven against
-/// real GGUF weights — then folds it against the matching activation slice.
-/// This reads [`Q4K_BLOCK_BYTES`] (144) bytes per 256 weights from memory
-/// rather than the 1024 bytes a pre-expanded `f32` row would cost, which is
-/// the whole point: the weight matrix is never materialized as `f32`, only
-/// one super-block at a time is. It stops short of ggml's own register-level
-/// int4 `vec_dot` (masking/shifting nibbles straight into a SIMD multiply,
-/// no `f32` intermediate at all, not even a 256-element one) — see this
-/// function's caller for exactly what is and is not NEON-accelerated.
+/// Widest block the stack scratch of [`fused_decode_rows`] holds; the widest block any format
+/// describes is one 256-element super-block.
+const FUSED_DECODE_SCRATCH_ELEMENTS: usize = Q4K_BLOCK_ELEMENTS;
+
+/// Whole blocks one fold step of [`fused_decode_rows`] decodes: a block at least a fold's lane
+/// count wide folds alone, a narrower block (a scalar element, two packed nibbles) is batched
+/// until the scratch is full so the fold sees a vector rather than one element.
+pub(super) const fn fused_decode_step_blocks(block_elements: usize) -> usize {
+    if block_elements >= DOT_LANES {
+        1
+    } else {
+        FUSED_DECODE_SCRATCH_ELEMENTS / block_elements
+    }
+}
+
+/// One output row of a weight x activation dot, for any `format` that describes its blocks:
+/// `decode_step` (bound once for the whole weight by [`fused_decode_rows`]) writes a step of the
+/// weight into stack scratch, then the step is folded against the matching activation slice with
+/// [`dot_fold_fused_multiply_add`]. This is `Form::FusedDecodeDot`'s one kernel: the format and
+/// the bound lowering arrive as parameters and no format has its own copy.
 ///
 /// # Errors
-/// [`TensorError::QuantizedShapeMismatch`] if `weight_row.len()` is not a
-/// whole multiple of [`Q4K_BLOCK_BYTES`], or `activation.len()` does not
-/// equal the row's block count times [`Q4K_BLOCK_ELEMENTS`].
-pub(super) fn dot_q4k_f32(weight_row: &[u8], activation: &[f32]) -> Result<f32, TensorError> {
-    if !weight_row.len().is_multiple_of(Q4K_BLOCK_BYTES) {
+/// [`TensorError::QuantizedShapeMismatch`] if the format describes no block or one wider than the
+/// scratch, `weight_row.len()` is not a whole number of blocks, `activation.len()` is not the
+/// row's decoded element count, or a block does not decode.
+fn fused_decode_row_positions(
+    plan: &DecodePlan,
+    decode_step: &impl Fn(&[u8], &mut [f32]) -> Result<(), proxima_numeric::NumericError>,
+    step_blocks: usize,
+    weight_row: &[u8],
+    activation: &[f32],
+    positions: usize,
+    accs: &mut [f32],
+) -> Result<(), TensorError> {
+    let format = plan.format();
+    let block_bytes = usize::from(format.packed_bytes());
+    let block_elements = usize::from(format.packed_elements());
+    if block_bytes == 0 || block_elements == 0 || block_elements > FUSED_DECODE_SCRATCH_ELEMENTS {
         return Err(TensorError::QuantizedShapeMismatch {
-            reason: "weight row length is not a whole multiple of the q4_k block size",
+            reason: "the format's block does not fit the fused decode scratch",
         });
     }
-    let block_count = weight_row.len() / Q4K_BLOCK_BYTES;
-    if activation.len() != block_count * Q4K_BLOCK_ELEMENTS {
+    if !weight_row.len().is_multiple_of(block_bytes) {
+        return Err(TensorError::QuantizedShapeMismatch {
+            reason: "weight row length is not a whole multiple of the format's block size",
+        });
+    }
+    let row_elements = weight_row.len() / block_bytes * block_elements;
+    if positions == 0 || accs.len() != positions || activation.len() != positions * row_elements {
         return Err(TensorError::QuantizedShapeMismatch {
             reason: "activation length does not match the weight row's decoded element count",
         });
     }
-
-    let mut scratch = [0.0f32; Q4K_BLOCK_ELEMENTS];
-    let mut acc = 0.0f32;
-    for (block, activation_chunk) in weight_row
-        .as_chunks::<Q4K_BLOCK_BYTES>()
-        .0
-        .iter()
-        .zip(activation.as_chunks::<Q4K_BLOCK_ELEMENTS>().0)
-    {
-        dequantize_block_q4_k(block, &mut scratch);
-        // `DOT_LANES` (8) independent partial sums instead of one serial
-        // mul_add chain -- reuses the same fold `reduce_dot_binary` already
-        // uses for every f32 GEMM contraction (ROW 12, discipline.md);
-        // `Q4K_BLOCK_ELEMENTS` (256) is a whole multiple of `DOT_LANES` so
-        // every block folds with zero remainder.
-        acc = dot_fold_fused_multiply_add(
-            &scratch,
-            activation_chunk,
-            DotFold {
-                len: Q4K_BLOCK_ELEMENTS,
-                init: acc,
-                seeded: true,
-            },
-        );
+    let mut scratch = [0.0; FUSED_DECODE_SCRATCH_ELEMENTS];
+    accs.fill(0.0);
+    for (step, bytes) in weight_row.chunks(step_blocks * block_bytes).enumerate() {
+        let start = step * step_blocks * block_elements;
+        let len = bytes.len() / block_bytes * block_elements;
+        let decoded = &mut scratch[..len];
+        decode_step(bytes, decoded).map_err(|_cause| TensorError::QuantizedShapeMismatch {
+            reason: "a weight block does not decode to the format's element count",
+        })?;
+        // the decoded step is folded against every position before the next step is decoded: the
+        // weight is decoded once, and each position's accumulator sees the same fold order
+        for (position, acc) in accs.iter_mut().enumerate() {
+            let chunk = &activation[position * row_elements + start..][..len];
+            *acc = dot_fold_fused_multiply_add(
+                decoded,
+                chunk,
+                DotFold {
+                    len,
+                    init: *acc,
+                    seeded: true,
+                },
+            );
+        }
     }
-    Ok(acc)
+    Ok(())
 }
 
-/// A full `Q4_K`-quantized weight matrix (`rows` x `k`, row-major packed
-/// bytes) times one `f32` activation vector (`k` wide) — batch-1 decode's
-/// actual shape, the case the module docs measure at 4.00 bytes/mac. Each
-/// output row is independent, so this is the scalar fallback
-/// `reject_non_float32`'s quantized-weight exemption routes to when no
-/// NEON tile plan claims the node; see `dot_q4k_f32` for the per-row
-/// kernel and exactly what it does and does not materialize.
+/// The plan `format` lowers to, built into `slot` the first time and reused while the format stays
+/// the same: one lowering per eval, not one per position or per block.
 ///
 /// # Errors
-/// Propagates `dot_q4k_f32`'s [`TensorError::QuantizedShapeMismatch`] for
-/// the first row that fails its shape check, or reports the same error if
-/// `weights.len()` is not a whole multiple of `rows`.
-pub fn matmul_q4k_f32(
+/// [`TensorError::QuantizedShapeMismatch`] when the format's description cannot address its block.
+pub(super) fn plan_for<'slot>(
+    slot: &'slot mut Option<DecodePlan>,
+    format: &NumericFormat,
+) -> Result<&'slot DecodePlan, TensorError> {
+    let unplannable = || TensorError::QuantizedShapeMismatch {
+        reason: "the format's description cannot lower to a decode plan",
+    };
+    if slot.as_ref().is_none_or(|plan| plan.format() != format) {
+        *slot = Some(DecodePlan::new(format, |_| true).map_err(|_cause| unplannable())?);
+    }
+    slot.as_ref().ok_or_else(unplannable)
+}
+
+/// A full `rows` x `k` weight lowered by `plan`, times `positions` activation vectors laid
+/// end to end: each weight row is decoded step by step into stack scratch through
+/// [`proxima_numeric::decode_plan::decode_block`] (or
+/// [`proxima_numeric::decode_plan::decode_payload`] for blocks narrower than a fold's lanes), and
+/// each decoded step is folded against every position with `dot_fold_fused_multiply_add` before
+/// the next step is decoded. Rows run through `matmul_rows_threaded`'s pool dispatch when the
+/// work clears `quantized_matmul_workers`. The result is position-major: value
+/// `position * rows + row`. This is `Form::FusedDecodeDot`'s one kernel: the plan arrives as a
+/// parameter and no format has its own copy.
+///
+/// # Errors
+/// [`TensorError::QuantizedShapeMismatch`] on zero rows or positions, a weight length that is not
+/// a whole multiple of `rows`, an activation whose length is not `positions` rows' decoded
+/// element count, a block wider than the scratch, or a block that does not decode.
+pub fn fused_decode_rows(
+    plan: &DecodePlan,
     weights: &[u8],
     rows: usize,
     activation: &[f32],
+    positions: usize,
 ) -> Result<Vec<f32>, TensorError> {
-    matmul_quantized_dispatch(
-        weights,
-        rows,
-        activation,
-        "matmul_q4k_f32 called with zero rows",
-        "weight byte length is not a whole multiple of the row count",
-        dot_q4k_f32,
-    )
-}
-
-/// Shared dispatch shape behind `matmul_q4k_f32`/`matmul_q5k_f32`/
-/// `matmul_q6k_f32`: validate `rows`/`weights.len()`, then route the
-/// per-row work either through [`matmul_rows_threaded`] (pool dispatch) or
-/// a sequential `chunks_exact` fold, depending on
-/// [`quantized_matmul_workers`]'s call. The three codecs differ only in
-/// which per-row kernel (`dot_row`) they fold with and which `&'static str`
-/// reasons their shape errors carry — both isolated as parameters so this
-/// is the only copy of the dispatch logic itself.
-///
-/// # Errors
-/// [`TensorError::QuantizedShapeMismatch`] with `zero_rows_reason` if
-/// `rows == 0`, with `row_length_reason` if `weights.len()` is not a whole
-/// multiple of `rows`, or whatever `dot_row` itself reports for the first
-/// row that fails its own shape check.
-pub(super) fn matmul_quantized_dispatch<Row>(
-    weights: &[u8],
-    rows: usize,
-    activation: &[f32],
-    zero_rows_reason: &'static str,
-    row_length_reason: &'static str,
-    dot_row: Row,
-) -> Result<Vec<f32>, TensorError>
-where
-    Row: Fn(&[u8], &[f32]) -> Result<f32, TensorError> + Sync,
-{
     if rows == 0 {
         return Err(TensorError::QuantizedShapeMismatch {
-            reason: zero_rows_reason,
+            reason: "decode dot called with zero rows",
         });
     }
-    if !weights.len().is_multiple_of(rows) {
+    if positions == 0 || !weights.len().is_multiple_of(rows) || !activation.len().is_multiple_of(positions) {
         return Err(TensorError::QuantizedShapeMismatch {
-            reason: row_length_reason,
+            reason: "weight byte length is not a whole multiple of the row count",
         });
     }
     let row_bytes = weights.len() / rows;
-    match quantized_matmul_workers(rows, activation.len()) {
-        // No shared cohort session at this call site — `matmul_quantized_dispatch`
-        // backs the dequantize-then-fold codecs (`matmul_q4k_f32`/`q5k_f32`/
-        // `q6k_f32`), called standalone by non-matmul consumers and tests, not
-        // through `evaluate_quantized`'s per-forward session.
-        Some(workers) => {
-            matmul_rows_threaded(rows, 1, workers, None, activation.len(), |row, slot| {
-                let start = row * row_bytes;
-                slot[0] = dot_row(&weights[start..start + row_bytes], activation)?;
-                Ok(())
-            })
+    let contraction = activation.len() / positions;
+    let format = plan.format();
+    let block_bytes = usize::from(format.packed_bytes());
+    let block_elements = usize::from(format.packed_elements());
+    if block_bytes == 0 || block_elements == 0 || block_elements > FUSED_DECODE_SCRATCH_ELEMENTS {
+        return Err(TensorError::QuantizedShapeMismatch {
+            reason: "the format's block does not fit the fused decode scratch",
+        });
+    }
+    let step_blocks = fused_decode_step_blocks(block_elements);
+    // the lowering is bound once for the whole weight: one code table, reused by every row and
+    // every position, not one build per row
+    let ops = LaneOps {
+        decode: float_layout_codec::decode,
+        from_int: |value: i32| value as _,
+        mul_add: proxima_numeric::fused::mul_add,
+        min_term: proxima_numeric::fused::min_term,
+        scaled_sub: proxima_numeric::fused::scaled_sub,
+    };
+    let executor = plan.executor(&ops);
+    let decode_step = |bytes: &[u8], decoded: &mut [f32]| {
+        match (&executor, step_blocks) {
+            (Some(executor), 1) => executor.decode_block(bytes, decoded),
+            (None, _) => decode_blocks(format, bytes, decoded).map(|_blocks| ()),
+            (Some(_), _) => decode_payload(plan, bytes, decoded, &ops).map(|_blocks| ()),
         }
-        None => weights
-            .chunks_exact(row_bytes)
-            .map(|weight_row| dot_row(weight_row, activation))
-            .collect(),
+    };
+    let by_row = match quantized_matmul_workers(rows, contraction) {
+        Some(workers) => matmul_rows_threaded(rows, positions, workers, None, contraction, |row, slot| {
+            let row_weights = &weights[row * row_bytes..(row + 1) * row_bytes];
+            fused_decode_row_positions(
+                plan,
+                &decode_step,
+                step_blocks,
+                row_weights,
+                activation,
+                positions,
+                slot,
+            )
+        })?,
+        None => {
+            let mut by_row = vec![0.0; rows * positions];
+            for (row_weights, slot) in weights
+                .chunks_exact(row_bytes)
+                .zip(by_row.chunks_exact_mut(positions))
+            {
+                fused_decode_row_positions(
+                    plan,
+                    &decode_step,
+                    step_blocks,
+                    row_weights,
+                    activation,
+                    positions,
+                    slot,
+                )?;
+            }
+            by_row
+        }
+    };
+    if positions == 1 {
+        return Ok(by_row);
     }
+    // the rows are computed row-major (one slot of `positions` per row); the evaluator wants
+    // position-major
+    let mut by_position = vec![0.0; rows * positions];
+    for (row, slot) in by_row.chunks_exact(positions).enumerate() {
+        for (position, value) in slot.iter().enumerate() {
+            by_position[position * rows + row] = *value;
+        }
+    }
+    Ok(by_position)
 }
 
-/// [`dot_q4k_f32`]'s mechanism applied to `Q5_K`: dequantizes one
-/// super-block at a time into a reused stack buffer via
-/// [`proxima_gguf::quant::q5_k::dequantize_block`], then folds against the
-/// matching activation slice with the same [`dot_fold_fused_multiply_add`]
-/// fold. This is [`Codec::Q5K`]'s codec path whenever
-/// `q5k-int8-dot` is off, and stays the codec path for non-matmul
-/// consumers regardless.
-///
-/// # Errors
-/// [`TensorError::QuantizedShapeMismatch`] if `weight_row.len()` is not a
-/// whole multiple of [`Q5K_BLOCK_BYTES`], or `activation.len()` does not
-/// equal the row's block count times [`Q4K_BLOCK_ELEMENTS`].
-pub(super) fn dot_q5k_f32(weight_row: &[u8], activation: &[f32]) -> Result<f32, TensorError> {
-    if !weight_row.len().is_multiple_of(Q5K_BLOCK_BYTES) {
-        return Err(TensorError::QuantizedShapeMismatch {
-            reason: "weight row length is not a whole multiple of the q5_k block size",
-        });
-    }
-    let block_count = weight_row.len() / Q5K_BLOCK_BYTES;
-    if activation.len() != block_count * Q4K_BLOCK_ELEMENTS {
-        return Err(TensorError::QuantizedShapeMismatch {
-            reason: "activation length does not match the weight row's decoded element count",
-        });
-    }
-
-    let mut scratch = [0.0f32; Q4K_BLOCK_ELEMENTS];
-    let mut acc = 0.0f32;
-    for (block, activation_chunk) in weight_row
-        .as_chunks::<Q5K_BLOCK_BYTES>()
-        .0
-        .iter()
-        .zip(activation.as_chunks::<Q4K_BLOCK_ELEMENTS>().0)
-    {
-        proxima_gguf::quant::q5_k::dequantize_block(block, &mut scratch);
-        acc = dot_fold_fused_multiply_add(
-            &scratch,
-            activation_chunk,
-            DotFold {
-                len: Q4K_BLOCK_ELEMENTS,
-                init: acc,
-                seeded: true,
-            },
-        );
-    }
-    Ok(acc)
-}
-
-/// A full `Q5_K`-quantized weight matrix (`rows` x `k`) times one `f32`
-/// activation vector — `dot_q5k_f32`'s per-row kernel, one row at a time
-/// (no `matmul_q4k_f32`-style thread split; `Q5_K` has not yet earned that
-/// on its own bench).
-///
-/// # Errors
-/// Propagates `dot_q5k_f32`'s [`TensorError::QuantizedShapeMismatch`], or
-/// reports the same error if `weights.len()` is not a whole multiple of
-/// `rows`.
-pub fn matmul_q5k_f32(
-    weights: &[u8],
-    rows: usize,
-    activation: &[f32],
-) -> Result<Vec<f32>, TensorError> {
-    // proxima-debugger diagnostic: was ALWAYS sequential -- unlike
-    // `matmul_q4k_f32`/`matmul_q4k_q8k_f32`, it never called
-    // `quantized_matmul_workers`, so it was invisible to every other
-    // `MATMUL_*` counter. Now routed through the same
-    // `matmul_quantized_dispatch` pool dispatch as `matmul_q4k_f32`; timer
-    // kept as a whole-function wrap so this counter stays comparable to the
-    // pre-fix baseline it was built to measure.
-    #[cfg(feature = "instrument")]
-    let diag_q5k_started = instrument::read_ticks();
-    let result = matmul_quantized_dispatch(
-        weights,
-        rows,
-        activation,
-        "matmul_q5k_f32 called with zero rows",
-        "weight byte length is not a whole multiple of the row count",
-        dot_q5k_f32,
-    );
-    #[cfg(feature = "instrument")]
-    {
-        counter!(instrument::MATMUL_Q5K_F32_CALLS, 1);
-        counter!(
-            instrument::MATMUL_Q5K_F32_TICKS,
-            instrument::elapsed_ticks(diag_q5k_started)
-        );
-    }
-    result
-}
-
-/// [`dot_q4k_f32`]'s mechanism applied to `Q3_K`: dequantizes one
-/// super-block at a time into a reused stack buffer via
-/// [`proxima_gguf::quant::q3_k::dequantize_block`], then folds against the
-/// matching activation slice with the same [`dot_fold_fused_multiply_add`]
-/// fold. `Q3_K` has no packed int8-dot kernel yet (no `q3k-int8-dot`
-/// feature), so this dequantize-then-fold path is its only codec path,
-/// unconditionally.
-///
-/// # Errors
-/// [`TensorError::QuantizedShapeMismatch`] if `weight_row.len()` is not a
-/// whole multiple of [`Q3K_BLOCK_BYTES`], or `activation.len()` does not
-/// equal the row's block count times [`Q4K_BLOCK_ELEMENTS`].
-pub(super) fn dot_q3k_f32(weight_row: &[u8], activation: &[f32]) -> Result<f32, TensorError> {
-    if !weight_row.len().is_multiple_of(Q3K_BLOCK_BYTES) {
-        return Err(TensorError::QuantizedShapeMismatch {
-            reason: "weight row length is not a whole multiple of the q3_k block size",
-        });
-    }
-    let block_count = weight_row.len() / Q3K_BLOCK_BYTES;
-    if activation.len() != block_count * Q4K_BLOCK_ELEMENTS {
-        return Err(TensorError::QuantizedShapeMismatch {
-            reason: "activation length does not match the weight row's decoded element count",
-        });
-    }
-
-    let mut scratch = [0.0f32; Q4K_BLOCK_ELEMENTS];
-    let mut acc = 0.0f32;
-    for (block, activation_chunk) in weight_row
-        .as_chunks::<Q3K_BLOCK_BYTES>()
-        .0
-        .iter()
-        .zip(activation.as_chunks::<Q4K_BLOCK_ELEMENTS>().0)
-    {
-        proxima_gguf::quant::q3_k::dequantize_block(block, &mut scratch);
-        acc = dot_fold_fused_multiply_add(
-            &scratch,
-            activation_chunk,
-            DotFold {
-                len: Q4K_BLOCK_ELEMENTS,
-                init: acc,
-                seeded: true,
-            },
-        );
-    }
-    Ok(acc)
-}
-
-/// A full `Q3_K`-quantized weight matrix (`rows` x `k`) times one `f32`
-/// activation vector — `dot_q3k_f32`'s per-row kernel through the shared
-/// `matmul_quantized_dispatch` pool dispatch, same shape as
-/// [`matmul_q5k_f32`].
-///
-/// # Errors
-/// Propagates `dot_q3k_f32`'s [`TensorError::QuantizedShapeMismatch`], or
-/// reports the same error if `weights.len()` is not a whole multiple of
-/// `rows`.
-pub fn matmul_q3k_f32(
-    weights: &[u8],
-    rows: usize,
-    activation: &[f32],
-) -> Result<Vec<f32>, TensorError> {
-    matmul_quantized_dispatch(
-        weights,
-        rows,
-        activation,
-        "matmul_q3k_f32 called with zero rows",
-        "weight byte length is not a whole multiple of the row count",
-        dot_q3k_f32,
-    )
-}
-
-/// [`dot_q4k_f32`]'s mechanism applied to `Q2_K`: dequantizes one
-/// super-block at a time via [`proxima_gguf::quant::q2_k::dequantize_block`],
-/// then folds against the matching activation slice. `Q2_K`'s super-block
-/// shares the same 256-element width as every other k-quant, so this reuses
-/// [`Q4K_BLOCK_ELEMENTS`] for the activation chunk width -- same shape
-/// [`dot_q3k_f32`]/[`dot_q6k_f32`] already share.
-///
-/// # Errors
-/// [`TensorError::QuantizedShapeMismatch`] if `weight_row.len()` is not a
-/// whole multiple of [`Q2K_BLOCK_BYTES`], or `activation.len()` does not
-/// equal the row's block count times [`Q4K_BLOCK_ELEMENTS`].
-pub(super) fn dot_q2k_f32(weight_row: &[u8], activation: &[f32]) -> Result<f32, TensorError> {
-    if !weight_row.len().is_multiple_of(Q2K_BLOCK_BYTES) {
-        return Err(TensorError::QuantizedShapeMismatch {
-            reason: "weight row length is not a whole multiple of the q2_k block size",
-        });
-    }
-    let block_count = weight_row.len() / Q2K_BLOCK_BYTES;
-    if activation.len() != block_count * Q4K_BLOCK_ELEMENTS {
-        return Err(TensorError::QuantizedShapeMismatch {
-            reason: "activation length does not match the weight row's decoded element count",
-        });
-    }
-
-    let mut scratch = [0.0f32; Q4K_BLOCK_ELEMENTS];
-    let mut acc = 0.0f32;
-    for (block, activation_chunk) in weight_row
-        .as_chunks::<Q2K_BLOCK_BYTES>()
-        .0
-        .iter()
-        .zip(activation.as_chunks::<Q4K_BLOCK_ELEMENTS>().0)
-    {
-        proxima_gguf::quant::q2_k::dequantize_block(block, &mut scratch);
-        acc = dot_fold_fused_multiply_add(
-            &scratch,
-            activation_chunk,
-            DotFold {
-                len: Q4K_BLOCK_ELEMENTS,
-                init: acc,
-                seeded: true,
-            },
-        );
-    }
-    Ok(acc)
-}
-
-/// A full `Q2_K`-quantized weight matrix (`rows` x `k`) times one `f32`
-/// activation vector — `dot_q2k_f32`'s per-row kernel through the shared
-/// `matmul_quantized_dispatch` pool dispatch, same shape as
-/// [`matmul_q3k_f32`]. No `q2k-int8-dot` kernel exists yet, unconditionally
-/// -- same reasoning as [`matmul_q3k_f32`]'s own doc.
-///
-/// # Errors
-/// Propagates `dot_q2k_f32`'s [`TensorError::QuantizedShapeMismatch`], or
-/// reports the same error if `weights.len()` is not a whole multiple of
-/// `rows`.
-pub fn matmul_q2k_f32(
-    weights: &[u8],
-    rows: usize,
-    activation: &[f32],
-) -> Result<Vec<f32>, TensorError> {
-    matmul_quantized_dispatch(
-        weights,
-        rows,
-        activation,
-        "matmul_q2k_f32 called with zero rows",
-        "weight byte length is not a whole multiple of the row count",
-        dot_q2k_f32,
-    )
-}
-
-/// [`dot_q4k_f32`]'s mechanism applied to `Q6_K`: dequantizes one
-/// super-block at a time via [`proxima_gguf::quant::q6_k::dequantize_block`],
-/// then folds against the matching activation slice. [`Codec::Q6K`]'s
-/// codec path whenever `q6k-int8-dot` is off.
-///
-/// # Errors
-/// [`TensorError::QuantizedShapeMismatch`] if `weight_row.len()` is not a
-/// whole multiple of [`Q6K_BLOCK_BYTES`], or `activation.len()` does not
-/// equal the row's block count times [`Q4K_BLOCK_ELEMENTS`].
-pub(super) fn dot_q6k_f32(weight_row: &[u8], activation: &[f32]) -> Result<f32, TensorError> {
-    if !weight_row.len().is_multiple_of(Q6K_BLOCK_BYTES) {
-        return Err(TensorError::QuantizedShapeMismatch {
-            reason: "weight row length is not a whole multiple of the q6_k block size",
-        });
-    }
-    let block_count = weight_row.len() / Q6K_BLOCK_BYTES;
-    if activation.len() != block_count * Q4K_BLOCK_ELEMENTS {
-        return Err(TensorError::QuantizedShapeMismatch {
-            reason: "activation length does not match the weight row's decoded element count",
-        });
-    }
-
-    let mut scratch = [0.0f32; Q4K_BLOCK_ELEMENTS];
-    let mut acc = 0.0f32;
-    for (block, activation_chunk) in weight_row
-        .as_chunks::<Q6K_BLOCK_BYTES>()
-        .0
-        .iter()
-        .zip(activation.as_chunks::<Q4K_BLOCK_ELEMENTS>().0)
-    {
-        dequantize_block_q6_k(block, &mut scratch);
-        acc = dot_fold_fused_multiply_add(
-            &scratch,
-            activation_chunk,
-            DotFold {
-                len: Q4K_BLOCK_ELEMENTS,
-                init: acc,
-                seeded: true,
-            },
-        );
-    }
-    Ok(acc)
-}
-
-/// A full `Q6_K`-quantized weight matrix (`rows` x `k`) times one `f32`
-/// activation vector — `dot_q6k_f32`'s per-row kernel.
-///
-/// # Errors
-/// Propagates `dot_q6k_f32`'s [`TensorError::QuantizedShapeMismatch`], or
-/// reports the same error if `weights.len()` is not a whole multiple of
-/// `rows`.
-pub fn matmul_q6k_f32(
-    weights: &[u8],
-    rows: usize,
-    activation: &[f32],
-) -> Result<Vec<f32>, TensorError> {
-    // proxima-debugger diagnostic: see the matching note on
-    // `matmul_q5k_f32` -- same was-always-sequential shape, now routed
-    // through the same `matmul_quantized_dispatch` pool dispatch, same
-    // whole-function timer for baseline comparability.
-    #[cfg(feature = "instrument")]
-    let diag_q6k_started = instrument::read_ticks();
-    let result = matmul_quantized_dispatch(
-        weights,
-        rows,
-        activation,
-        "matmul_q6k_f32 called with zero rows",
-        "weight byte length is not a whole multiple of the row count",
-        dot_q6k_f32,
-    );
-    #[cfg(feature = "instrument")]
-    {
-        counter!(instrument::MATMUL_Q6K_F32_CALLS, 1);
-        counter!(
-            instrument::MATMUL_Q6K_F32_TICKS,
-            instrument::elapsed_ticks(diag_q6k_started)
-        );
-    }
-    result
-}
-
-/// Packed bytes per `Q8_0` block -- needed unconditionally, same reasoning
-/// as [`Q5K_BLOCK_BYTES`].
+#[cfg(target_arch = "x86_64")]
 pub(super) const Q8_0_BLOCK_BYTES: usize = proxima_gguf::quant::q8_0::BLOCK_BYTES;
 
-/// Decoded `f32` elements per `Q8_0` block (`QK8_0`, 32) -- unlike the
-/// `Q4_K`/`Q5_K`/`Q6_K` family, `Q8_0` has no shared super-block constant
-/// with them; see [`Codec::Q8_0`]'s own doc for why this codec's
-/// much smaller block is the one that fits the key/value context cache's
-/// row width.
+#[cfg(target_arch = "x86_64")]
 pub(super) const Q8_0_BLOCK_ELEMENTS: usize = proxima_gguf::quant::q8_0::QK8_0;
 
-/// [`dot_q4k_f32`]'s mechanism applied to `Q8_0`: dequantizes one 32-element
-/// block at a time into a reused stack buffer via
-/// [`proxima_gguf::quant::q8_0::dequantize_block`], then folds against the
-/// matching activation slice with the same [`dot_fold_fused_multiply_add`]
-/// fold. `Q8_0`'s block carries no sub-block scale structure at all -- one
-/// `f16` delta per 32 elements -- so this is a direct port of `q8_0.rs`'s
-/// own `dequantize_block`, not a variant of the K-quant super-block
-/// unpacking `dot_q4k_f32`/`dot_q5k_f32`/`dot_q6k_f32` share.
-///
-/// # Errors
-/// [`TensorError::QuantizedShapeMismatch`] if `weight_row.len()` is not a
-/// whole multiple of [`Q8_0_BLOCK_BYTES`], or `activation.len()` does not
-/// equal the row's block count times [`Q8_0_BLOCK_ELEMENTS`].
-pub(super) fn dot_q8_0_f32(weight_row: &[u8], activation: &[f32]) -> Result<f32, TensorError> {
-    if !weight_row.len().is_multiple_of(Q8_0_BLOCK_BYTES) {
-        return Err(TensorError::QuantizedShapeMismatch {
-            reason: "weight row length is not a whole multiple of the q8_0 block size",
-        });
-    }
-    let block_count = weight_row.len() / Q8_0_BLOCK_BYTES;
-    if activation.len() != block_count * Q8_0_BLOCK_ELEMENTS {
-        return Err(TensorError::QuantizedShapeMismatch {
-            reason: "activation length does not match the weight row's decoded element count",
-        });
-    }
-
-    let mut scratch = [0.0f32; Q8_0_BLOCK_ELEMENTS];
-    let mut acc = 0.0f32;
-    for (block, activation_chunk) in weight_row
-        .as_chunks::<Q8_0_BLOCK_BYTES>()
-        .0
-        .iter()
-        .zip(activation.as_chunks::<Q8_0_BLOCK_ELEMENTS>().0)
-    {
-        dequantize_block_q8_0(block, &mut scratch);
-        acc = dot_fold_fused_multiply_add(
-            &scratch,
-            activation_chunk,
-            DotFold {
-                len: Q8_0_BLOCK_ELEMENTS,
-                init: acc,
-                seeded: true,
-            },
-        );
-    }
-    Ok(acc)
-}
-
-/// A full `Q8_0`-quantized weight matrix (`rows` x `k`) times one `f32`
-/// activation vector -- `dot_q8_0_f32`'s per-row kernel, the scalar
-/// dequantize-then-fold path only (no packed int8-dot wide fold the way
-/// `Q4_K`/`Q5_K`/`Q6_K` earn under their own `*-int8-dot` features): this is
-/// the growable key/value context cache's storage codec, appended one call's
-/// worth of new rows at a time, so the wide per-call fold those weight
-/// codecs use (streamed once, reused across every batch position) does not
-/// apply the same way here -- the cache itself IS the thing growing between
-/// calls.
-///
-/// # Errors
-/// Propagates `dot_q8_0_f32`'s [`TensorError::QuantizedShapeMismatch`], or
-/// reports the same error if `weights.len()` is not a whole multiple of
-/// `rows`.
-pub fn matmul_q8_0_f32(
-    weights: &[u8],
-    rows: usize,
-    activation: &[f32],
-) -> Result<Vec<f32>, TensorError> {
-    matmul_quantized_dispatch(
-        weights,
-        rows,
-        activation,
-        "matmul_q8_0_f32 called with zero rows",
-        "weight byte length is not a whole multiple of the row count",
-        dot_q8_0_f32,
-    )
-}
-
-/// Packed bytes per `Q4_0` block -- needed unconditionally, same reasoning
-/// as [`Q8_0_BLOCK_BYTES`].
-pub(super) const Q4_0_BLOCK_BYTES: usize = proxima_gguf::quant::q4_0::BLOCK_BYTES;
-
-/// Decoded `f32` elements per `Q4_0` block (`QK4_0`, 32) -- the same flat
-/// 32-element shape as [`Codec::Q8_0`], not [`Q4K_BLOCK_ELEMENTS`]'s
-/// 256-wide super-block; see [`Codec::Q4_0`]'s own doc.
-pub(super) const Q4_0_BLOCK_ELEMENTS: usize = proxima_gguf::quant::q4_0::QK4_0;
-
-/// [`dot_q8_0_f32`]'s mechanism applied to `Q4_0`: dequantizes one
-/// 32-element block at a time into a reused stack buffer via
-/// [`proxima_gguf::quant::q4_0::dequantize_block`], then folds against the
-/// matching activation slice with the same [`dot_fold_fused_multiply_add`]
-/// fold. `Q4_0` has no shared super-block with the K-quant family and no
-/// `dot_fn_for` entry (see that function's own doc) -- this scalar
-/// dequantize-then-fold path is the only one this codec takes on the CPU
-/// backend.
-///
-/// # Errors
-/// [`TensorError::QuantizedShapeMismatch`] if `weight_row.len()` is not a
-/// whole multiple of [`Q4_0_BLOCK_BYTES`], or `activation.len()` does not
-/// equal the row's block count times [`Q4_0_BLOCK_ELEMENTS`].
-pub(super) fn dot_q4_0_f32(weight_row: &[u8], activation: &[f32]) -> Result<f32, TensorError> {
-    if !weight_row.len().is_multiple_of(Q4_0_BLOCK_BYTES) {
-        return Err(TensorError::QuantizedShapeMismatch {
-            reason: "weight row length is not a whole multiple of the q4_0 block size",
-        });
-    }
-    let block_count = weight_row.len() / Q4_0_BLOCK_BYTES;
-    if activation.len() != block_count * Q4_0_BLOCK_ELEMENTS {
-        return Err(TensorError::QuantizedShapeMismatch {
-            reason: "activation length does not match the weight row's decoded element count",
-        });
-    }
-
-    let mut scratch = [0.0f32; Q4_0_BLOCK_ELEMENTS];
-    let mut acc = 0.0f32;
-    for (block, activation_chunk) in weight_row
-        .as_chunks::<Q4_0_BLOCK_BYTES>()
-        .0
-        .iter()
-        .zip(activation.as_chunks::<Q4_0_BLOCK_ELEMENTS>().0)
-    {
-        proxima_gguf::quant::q4_0::dequantize_block(block, &mut scratch);
-        acc = dot_fold_fused_multiply_add(
-            &scratch,
-            activation_chunk,
-            DotFold {
-                len: Q4_0_BLOCK_ELEMENTS,
-                init: acc,
-                seeded: true,
-            },
-        );
-    }
-    Ok(acc)
-}
-
-/// A full `Q4_0`-quantized weight matrix (`rows` x `k`) times one `f32`
-/// activation vector -- `dot_q4_0_f32`'s per-row kernel, same scalar
-/// dequantize-then-fold shape as [`matmul_q8_0_f32`] (no packed int8-dot
-/// wide fold exists for this codec either).
-///
-/// # Errors
-/// Propagates `dot_q4_0_f32`'s [`TensorError::QuantizedShapeMismatch`], or
-/// reports the same error if `weights.len()` is not a whole multiple of
-/// `rows`.
-pub fn matmul_q4_0_f32(
-    weights: &[u8],
-    rows: usize,
-    activation: &[f32],
-) -> Result<Vec<f32>, TensorError> {
-    matmul_quantized_dispatch(
-        weights,
-        rows,
-        activation,
-        "matmul_q4_0_f32 called with zero rows",
-        "weight byte length is not a whole multiple of the row count",
-        dot_q4_0_f32,
-    )
-}
-
-/// Packed bytes per `Q5_1` block -- needed unconditionally, same reasoning
-/// as [`Q4_0_BLOCK_BYTES`].
-pub(super) const Q5_1_BLOCK_BYTES: usize = proxima_gguf::quant::q5_1::BLOCK_BYTES;
-
-/// Decoded `f32` elements per `Q5_1` block (`QK5_1`, 32) -- the same flat
-/// 32-element shape as [`Codec::Q4_0`]/[`Codec::Q8_0`];
-/// see [`Codec::Q5_1`]'s own doc.
-pub(super) const Q5_1_BLOCK_ELEMENTS: usize = proxima_gguf::quant::q5_1::QK5_1;
-
-/// [`dot_q4_0_f32`]'s mechanism applied to `Q5_1`: dequantizes one
-/// 32-element block at a time into a reused stack buffer via
-/// [`proxima_gguf::quant::q5_1::dequantize_block`], then folds against the
-/// matching activation slice with the same [`dot_fold_fused_multiply_add`]
-/// fold. `Q5_1` has no shared super-block with the K-quant family and no
-/// `dot_fn_for` entry -- this plain scalar dequantize-then-fold path is the
-/// only one this codec takes on the CPU backend (no int8-dot fast path
-/// exists for it, same as `Q4_0`/`Q8_0`).
-///
-/// # Errors
-/// [`TensorError::QuantizedShapeMismatch`] if `weight_row.len()` is not a
-/// whole multiple of [`Q5_1_BLOCK_BYTES`], or `activation.len()` does not
-/// equal the row's block count times [`Q5_1_BLOCK_ELEMENTS`].
-pub(super) fn dot_q5_1_f32(weight_row: &[u8], activation: &[f32]) -> Result<f32, TensorError> {
-    if !weight_row.len().is_multiple_of(Q5_1_BLOCK_BYTES) {
-        return Err(TensorError::QuantizedShapeMismatch {
-            reason: "weight row length is not a whole multiple of the q5_1 block size",
-        });
-    }
-    let block_count = weight_row.len() / Q5_1_BLOCK_BYTES;
-    if activation.len() != block_count * Q5_1_BLOCK_ELEMENTS {
-        return Err(TensorError::QuantizedShapeMismatch {
-            reason: "activation length does not match the weight row's decoded element count",
-        });
-    }
-
-    let mut scratch = [0.0f32; Q5_1_BLOCK_ELEMENTS];
-    let mut acc = 0.0f32;
-    for (block, activation_chunk) in weight_row
-        .as_chunks::<Q5_1_BLOCK_BYTES>()
-        .0
-        .iter()
-        .zip(activation.as_chunks::<Q5_1_BLOCK_ELEMENTS>().0)
-    {
-        proxima_gguf::quant::q5_1::dequantize_block(block, &mut scratch);
-        acc = dot_fold_fused_multiply_add(
-            &scratch,
-            activation_chunk,
-            DotFold {
-                len: Q5_1_BLOCK_ELEMENTS,
-                init: acc,
-                seeded: true,
-            },
-        );
-    }
-    Ok(acc)
-}
-
-/// A full `Q5_1`-quantized weight matrix (`rows` x `k`) times one `f32`
-/// activation vector -- `dot_q5_1_f32`'s per-row kernel, same scalar
-/// dequantize-then-fold shape as [`matmul_q4_0_f32`] (no packed int8-dot
-/// wide fold exists for this codec either).
-///
-/// # Errors
-/// Propagates `dot_q5_1_f32`'s [`TensorError::QuantizedShapeMismatch`], or
-/// reports the same error if `weights.len()` is not a whole multiple of
-/// `rows`.
-pub fn matmul_q5_1_f32(
-    weights: &[u8],
-    rows: usize,
-    activation: &[f32],
-) -> Result<Vec<f32>, TensorError> {
-    matmul_quantized_dispatch(
-        weights,
-        rows,
-        activation,
-        "matmul_q5_1_f32 called with zero rows",
-        "weight byte length is not a whole multiple of the row count",
-        dot_q5_1_f32,
-    )
-}
-
-/// Packed bytes per `Q5_0` block -- needed unconditionally, same reasoning
-/// as [`Q4_0_BLOCK_BYTES`].
+#[cfg(target_arch = "x86_64")]
 pub(super) const Q5_0_BLOCK_BYTES: usize = proxima_gguf::quant::q5_0::BLOCK_BYTES;
 
-/// Decoded `f32` elements per `Q5_0` block (`QK5_0`, 32) -- the same flat
-/// 32-element shape as [`Codec::Q4_0`]/[`Codec::Q5_1`];
-/// see [`Codec::Q5_0`]'s own doc.
+#[cfg(target_arch = "x86_64")]
 pub(super) const Q5_0_BLOCK_ELEMENTS: usize = proxima_gguf::quant::q5_0::QK5_0;
-
-/// [`dot_q5_1_f32`]'s mechanism applied to `Q5_0`: dequantizes one
-/// 32-element block at a time into a reused stack buffer via
-/// [`proxima_gguf::quant::q5_0::dequantize_block`], then folds against the
-/// matching activation slice with the same [`dot_fold_fused_multiply_add`]
-/// fold. `Q5_0` has no shared super-block with the K-quant family and no
-/// `dot_fn_for` entry -- this plain scalar dequantize-then-fold path is the
-/// only one this codec takes on the CPU backend (no int8-dot fast path
-/// exists for it, same as `Q4_0`/`Q5_1`).
-///
-/// # Errors
-/// [`TensorError::QuantizedShapeMismatch`] if `weight_row.len()` is not a
-/// whole multiple of [`Q5_0_BLOCK_BYTES`], or `activation.len()` does not
-/// equal the row's block count times [`Q5_0_BLOCK_ELEMENTS`].
-pub(super) fn dot_q5_0_f32(weight_row: &[u8], activation: &[f32]) -> Result<f32, TensorError> {
-    if !weight_row.len().is_multiple_of(Q5_0_BLOCK_BYTES) {
-        return Err(TensorError::QuantizedShapeMismatch {
-            reason: "weight row length is not a whole multiple of the q5_0 block size",
-        });
-    }
-    let block_count = weight_row.len() / Q5_0_BLOCK_BYTES;
-    if activation.len() != block_count * Q5_0_BLOCK_ELEMENTS {
-        return Err(TensorError::QuantizedShapeMismatch {
-            reason: "activation length does not match the weight row's decoded element count",
-        });
-    }
-
-    let mut scratch = [0.0f32; Q5_0_BLOCK_ELEMENTS];
-    let mut acc = 0.0f32;
-    for (block, activation_chunk) in weight_row
-        .as_chunks::<Q5_0_BLOCK_BYTES>()
-        .0
-        .iter()
-        .zip(activation.as_chunks::<Q5_0_BLOCK_ELEMENTS>().0)
-    {
-        dequantize_block_q5_0(block, &mut scratch);
-        acc = dot_fold_fused_multiply_add(
-            &scratch,
-            activation_chunk,
-            DotFold {
-                len: Q5_0_BLOCK_ELEMENTS,
-                init: acc,
-                seeded: true,
-            },
-        );
-    }
-    Ok(acc)
-}
-
-/// A full `Q5_0`-quantized weight matrix (`rows` x `k`) times one `f32`
-/// activation vector -- `dot_q5_0_f32`'s per-row kernel, same scalar
-/// dequantize-then-fold shape as [`matmul_q5_1_f32`] (no packed int8-dot
-/// wide fold exists for this codec either).
-///
-/// # Errors
-/// Propagates `dot_q5_0_f32`'s [`TensorError::QuantizedShapeMismatch`], or
-/// reports the same error if `weights.len()` is not a whole multiple of
-/// `rows`.
-pub fn matmul_q5_0_f32(
-    weights: &[u8],
-    rows: usize,
-    activation: &[f32],
-) -> Result<Vec<f32>, TensorError> {
-    matmul_quantized_dispatch(
-        weights,
-        rows,
-        activation,
-        "matmul_q5_0_f32 called with zero rows",
-        "weight byte length is not a whole multiple of the row count",
-        dot_q5_0_f32,
-    )
-}
-
-/// Widest block among the linear scalar codecs routed through
-/// [`dot_linear_layout_f32`] (`Q1_0`/`PQ2_0` at 128 elements).
-const LINEAR_LAYOUT_MAX_ELEMENTS: usize = 128;
-
-/// [`dot_q5_0_f32`]'s mechanism for the 1- and 2-bit scalar codecs: each
-/// block is decoded by [`proxima_gguf::quant::block_layout::dequantize_block`]
-/// from the codec's own [`proxima_numeric::block_layout::BlockLayout`], then folded against the matching
-/// activation slice.
-fn dot_linear_layout_f32(
-    layout: &proxima_numeric::block_layout::BlockLayout,
-    weight_row: &[u8],
-    activation: &[f32],
-) -> Result<f32, TensorError> {
-    let block_bytes = usize::from(layout.block_bytes);
-    let block_elements = usize::from(layout.elements);
-    if !weight_row.len().is_multiple_of(block_bytes) {
-        return Err(TensorError::QuantizedShapeMismatch {
-            reason: "weight row length is not a whole multiple of the codec block size",
-        });
-    }
-    if activation.len() != weight_row.len() / block_bytes * block_elements {
-        return Err(TensorError::QuantizedShapeMismatch {
-            reason: "activation length does not match the weight row's decoded element count",
-        });
-    }
-    let mut scratch = [0.0f32; LINEAR_LAYOUT_MAX_ELEMENTS];
-    let decoded = &mut scratch[..block_elements];
-    let mut acc = 0.0f32;
-    for (block, activation_chunk) in weight_row
-        .chunks_exact(block_bytes)
-        .zip(activation.chunks_exact(block_elements))
-    {
-        proxima_gguf::quant::block_layout::dequantize_block(layout, block, decoded).map_err(
-            |_cause| TensorError::QuantizedShapeMismatch {
-                reason: "a weight block does not decode to the layout's element count",
-            },
-        )?;
-        acc = dot_fold_fused_multiply_add(
-            decoded,
-            activation_chunk,
-            DotFold {
-                len: block_elements,
-                init: acc,
-                seeded: true,
-            },
-        );
-    }
-    Ok(acc)
-}
-
-/// A full `Q1_0` weight matrix (`rows` x `k`) times one `f32` activation vector.
-///
-/// # Errors
-/// [`TensorError::QuantizedShapeMismatch`] on a row length that is not a whole
-/// number of blocks, an activation of the wrong length, or zero rows.
-pub fn matmul_q1_0_f32(
-    weights: &[u8],
-    rows: usize,
-    activation: &[f32],
-) -> Result<Vec<f32>, TensorError> {
-    matmul_quantized_dispatch(
-        weights,
-        rows,
-        activation,
-        "matmul_q1_0_f32 called with zero rows",
-        "weight byte length is not a whole multiple of the row count",
-        |row, activation_row| {
-            dot_linear_layout_f32(
-                &proxima_numeric::block_layout::BlockLayout::Q1_0,
-                row,
-                activation_row,
-            )
-        },
-    )
-}
-
-/// A full `Q2_0` (group 64) weight matrix times one `f32` activation vector.
-///
-/// # Errors
-/// As [`matmul_q1_0_f32`].
-pub fn matmul_q2_0_f32(
-    weights: &[u8],
-    rows: usize,
-    activation: &[f32],
-) -> Result<Vec<f32>, TensorError> {
-    matmul_quantized_dispatch(
-        weights,
-        rows,
-        activation,
-        "matmul_q2_0_f32 called with zero rows",
-        "weight byte length is not a whole multiple of the row count",
-        |row, activation_row| {
-            dot_linear_layout_f32(
-                &proxima_numeric::block_layout::BlockLayout::Q2_0,
-                row,
-                activation_row,
-            )
-        },
-    )
-}
-
-/// A full `PQ2_0` (group 128) weight matrix times one `f32` activation vector.
-///
-/// # Errors
-/// As [`matmul_q1_0_f32`].
-pub fn matmul_pq2_0_f32(
-    weights: &[u8],
-    rows: usize,
-    activation: &[f32],
-) -> Result<Vec<f32>, TensorError> {
-    matmul_quantized_dispatch(
-        weights,
-        rows,
-        activation,
-        "matmul_pq2_0_f32 called with zero rows",
-        "weight byte length is not a whole multiple of the row count",
-        |row, activation_row| {
-            dot_linear_layout_f32(
-                &proxima_numeric::block_layout::BlockLayout::PQ2_0,
-                row,
-                activation_row,
-            )
-        },
-    )
-}
-
-/// [`dot_linear_layout_f32`]'s fold for `PTQ1_0`, decoding each block with the scalar
-/// [`proxima_gguf::quant::ptq1_0::dequantize_block`] because the generic layout walker's
-/// per-element radix lookup costs a region scan per weight.
-fn dot_ptq1_0_f32(weight_row: &[u8], activation: &[f32]) -> Result<f32, TensorError> {
-    let (blocks, remainder) = weight_row.as_chunks::<{ ptq1_0::BLOCK_BYTES }>();
-    if !remainder.is_empty() {
-        return Err(TensorError::QuantizedShapeMismatch {
-            reason: "weight row length is not a whole multiple of the codec block size",
-        });
-    }
-    if activation.len() != blocks.len() * ptq1_0::QK_PTQ1_0 {
-        return Err(TensorError::QuantizedShapeMismatch {
-            reason: "activation length does not match the weight row's decoded element count",
-        });
-    }
-    let mut decoded = [0.0f32; ptq1_0::QK_PTQ1_0];
-    let mut acc = 0.0f32;
-    for (block, activation_chunk) in blocks
-        .iter()
-        .zip(activation.as_chunks::<{ ptq1_0::QK_PTQ1_0 }>().0.iter())
-    {
-        ptq1_0::dequantize_block(block, &mut decoded);
-        acc = dot_fold_fused_multiply_add(
-            &decoded,
-            activation_chunk,
-            DotFold {
-                len: ptq1_0::QK_PTQ1_0,
-                init: acc,
-                seeded: true,
-            },
-        );
-    }
-    Ok(acc)
-}
-
-/// A full `PTQ1_0` (group 128 ternary) weight matrix times one `f32` activation vector.
-///
-/// # Errors
-/// As [`matmul_q1_0_f32`].
-pub fn matmul_ptq1_0_f32(
-    weights: &[u8],
-    rows: usize,
-    activation: &[f32],
-) -> Result<Vec<f32>, TensorError> {
-    matmul_quantized_dispatch(
-        weights,
-        rows,
-        activation,
-        "matmul_ptq1_0_f32 called with zero rows",
-        "weight byte length is not a whole multiple of the row count",
-        dot_ptq1_0_f32,
-    )
-}
-
-/// Packed bytes per `IQ4_NL` block -- byte-identical to
-/// [`Q4_0_BLOCK_BYTES`], kept as its own named constant rather than reused
-/// since the two codecs decode differently (fixed recenter vs codebook
-/// lookup) and a future divergence in either's block size should not
-/// silently couple to the other's constant.
-pub(super) const IQ4_NL_BLOCK_BYTES: usize = proxima_gguf::quant::iq4_nl::BLOCK_BYTES;
-
-/// Decoded `f32` elements per `IQ4_NL` block (`QK4_NL`, 32) -- the same flat
-/// 32-element shape as [`Codec::Q4_0`]; see
-/// [`Codec::Iq4Nl`]'s own doc.
-pub(super) const IQ4_NL_BLOCK_ELEMENTS: usize = proxima_gguf::quant::iq4_nl::QK4_NL;
-
-/// [`dot_q4_0_f32`]'s mechanism applied to `IQ4_NL`: dequantizes one
-/// 32-element block at a time into a reused stack buffer via
-/// [`proxima_gguf::quant::iq4_nl::dequantize_block`], then folds against the
-/// matching activation slice with the same [`dot_fold_fused_multiply_add`]
-/// fold. No `dot_fn_for` entry exists for this codec (no shared int8-wide
-/// fold path); this plain scalar dequantize-then-fold path is the only one
-/// this codec takes on the CPU backend.
-///
-/// # Errors
-/// [`TensorError::QuantizedShapeMismatch`] if `weight_row.len()` is not a
-/// whole multiple of [`IQ4_NL_BLOCK_BYTES`], or `activation.len()` does not
-/// equal the row's block count times [`IQ4_NL_BLOCK_ELEMENTS`].
-pub(super) fn dot_iq4_nl_f32(weight_row: &[u8], activation: &[f32]) -> Result<f32, TensorError> {
-    if !weight_row.len().is_multiple_of(IQ4_NL_BLOCK_BYTES) {
-        return Err(TensorError::QuantizedShapeMismatch {
-            reason: "weight row length is not a whole multiple of the iq4_nl block size",
-        });
-    }
-    let block_count = weight_row.len() / IQ4_NL_BLOCK_BYTES;
-    if activation.len() != block_count * IQ4_NL_BLOCK_ELEMENTS {
-        return Err(TensorError::QuantizedShapeMismatch {
-            reason: "activation length does not match the weight row's decoded element count",
-        });
-    }
-
-    let mut scratch = [0.0f32; IQ4_NL_BLOCK_ELEMENTS];
-    let mut acc = 0.0f32;
-    for (block, activation_chunk) in weight_row
-        .as_chunks::<IQ4_NL_BLOCK_BYTES>()
-        .0
-        .iter()
-        .zip(activation.as_chunks::<IQ4_NL_BLOCK_ELEMENTS>().0)
-    {
-        proxima_gguf::quant::iq4_nl::dequantize_block(block, &mut scratch);
-        acc = dot_fold_fused_multiply_add(
-            &scratch,
-            activation_chunk,
-            DotFold {
-                len: IQ4_NL_BLOCK_ELEMENTS,
-                init: acc,
-                seeded: true,
-            },
-        );
-    }
-    Ok(acc)
-}
-
-/// A full `IQ4_NL`-quantized weight matrix (`rows` x `k`) times one `f32`
-/// activation vector -- `dot_iq4_nl_f32`'s per-row kernel, same scalar
-/// dequantize-then-fold shape as [`matmul_q4_0_f32`] (no packed int8-dot
-/// wide fold exists for this codec either).
-///
-/// # Errors
-/// Propagates `dot_iq4_nl_f32`'s [`TensorError::QuantizedShapeMismatch`],
-/// or reports the same error if `weights.len()` is not a whole multiple of
-/// `rows`.
-pub fn matmul_iq4_nl_f32(
-    weights: &[u8],
-    rows: usize,
-    activation: &[f32],
-) -> Result<Vec<f32>, TensorError> {
-    matmul_quantized_dispatch(
-        weights,
-        rows,
-        activation,
-        "matmul_iq4_nl_f32 called with zero rows",
-        "weight byte length is not a whole multiple of the row count",
-        dot_iq4_nl_f32,
-    )
-}
-
-/// Packed bytes per `IQ2_XS` super-block -- 74 bytes for 256 elements
-/// ([`Codec::Iq2Xs`]'s own doc).
-pub(super) const IQ2_XS_BLOCK_BYTES: usize = proxima_gguf::quant::iq2_xs::BLOCK_BYTES;
-
-/// Decoded `f32` elements per `IQ2_XS` super-block (`QK_K`, 256) -- the same
-/// super-block width as the K-quant family, unlike `Q4_0`/`Q8_0`'s 32.
-pub(super) const IQ2_XS_BLOCK_ELEMENTS: usize = proxima_gguf::quant::iq2_xs::QK_K;
-
-/// [`dot_q4_0_f32`]'s mechanism applied to `IQ2_XS`: dequantizes one
-/// 256-element super-block at a time into a reused stack buffer via
-/// [`proxima_gguf::quant::iq2_xs::dequantize_block`], then folds against the
-/// matching activation slice with the same [`dot_fold_fused_multiply_add`]
-/// fold. No `dot_fn_for` entry exists for this codec (no shared int8-wide
-/// fold path); this plain scalar dequantize-then-fold path is the only one
-/// this codec takes on the CPU backend.
-///
-/// # Errors
-/// [`TensorError::QuantizedShapeMismatch`] if `weight_row.len()` is not a
-/// whole multiple of [`IQ2_XS_BLOCK_BYTES`], or `activation.len()` does not
-/// equal the row's block count times [`IQ2_XS_BLOCK_ELEMENTS`].
-pub(super) fn dot_iq2_xs_f32(weight_row: &[u8], activation: &[f32]) -> Result<f32, TensorError> {
-    if !weight_row.len().is_multiple_of(IQ2_XS_BLOCK_BYTES) {
-        return Err(TensorError::QuantizedShapeMismatch {
-            reason: "weight row length is not a whole multiple of the iq2_xs block size",
-        });
-    }
-    let block_count = weight_row.len() / IQ2_XS_BLOCK_BYTES;
-    if activation.len() != block_count * IQ2_XS_BLOCK_ELEMENTS {
-        return Err(TensorError::QuantizedShapeMismatch {
-            reason: "activation length does not match the weight row's decoded element count",
-        });
-    }
-
-    let mut scratch = [0.0f32; IQ2_XS_BLOCK_ELEMENTS];
-    let mut acc = 0.0f32;
-    for (block, activation_chunk) in weight_row
-        .as_chunks::<IQ2_XS_BLOCK_BYTES>()
-        .0
-        .iter()
-        .zip(activation.as_chunks::<IQ2_XS_BLOCK_ELEMENTS>().0)
-    {
-        proxima_gguf::quant::iq2_xs::dequantize_block(block, &mut scratch);
-        acc = dot_fold_fused_multiply_add(
-            &scratch,
-            activation_chunk,
-            DotFold {
-                len: IQ2_XS_BLOCK_ELEMENTS,
-                init: acc,
-                seeded: true,
-            },
-        );
-    }
-    Ok(acc)
-}
-
-/// A full `IQ2_XS`-quantized weight matrix (`rows` x `k`) times one `f32`
-/// activation vector -- `dot_iq2_xs_f32`'s per-row kernel, same scalar
-/// dequantize-then-fold shape as [`matmul_q4_0_f32`] (no packed int8-dot
-/// wide fold exists for this codec either).
-///
-/// # Errors
-/// Propagates `dot_iq2_xs_f32`'s [`TensorError::QuantizedShapeMismatch`],
-/// or reports the same error if `weights.len()` is not a whole multiple of
-/// `rows`.
-pub fn matmul_iq2_xs_f32(
-    weights: &[u8],
-    rows: usize,
-    activation: &[f32],
-) -> Result<Vec<f32>, TensorError> {
-    matmul_quantized_dispatch(
-        weights,
-        rows,
-        activation,
-        "matmul_iq2_xs_f32 called with zero rows",
-        "weight byte length is not a whole multiple of the row count",
-        dot_iq2_xs_f32,
-    )
-}
-
-/// Packed bytes per `IQ3_XXS` super-block -- 98 bytes for 256 elements
-/// ([`Codec::Iq3Xxs`]'s own doc).
-pub(super) const IQ3_XXS_BLOCK_BYTES: usize = proxima_gguf::quant::iq3_xxs::BLOCK_BYTES;
-
-/// Decoded `f32` elements per `IQ3_XXS` super-block (`QK_K`, 256) -- same
-/// super-block width as [`IQ2_XS_BLOCK_ELEMENTS`].
-pub(super) const IQ3_XXS_BLOCK_ELEMENTS: usize = proxima_gguf::quant::iq3_xxs::QK_K;
-
-/// [`dot_iq2_xs_f32`]'s mechanism applied to `IQ3_XXS`: dequantizes one
-/// 256-element super-block at a time into a reused stack buffer via
-/// [`proxima_gguf::quant::iq3_xxs::dequantize_block`], then folds against
-/// the matching activation slice with the same
-/// [`dot_fold_fused_multiply_add`] fold. No `dot_fn_for` entry exists for
-/// this codec either; this plain scalar dequantize-then-fold path is the
-/// only one this codec takes on the CPU backend.
-///
-/// # Errors
-/// [`TensorError::QuantizedShapeMismatch`] if `weight_row.len()` is not a
-/// whole multiple of [`IQ3_XXS_BLOCK_BYTES`], or `activation.len()` does
-/// not equal the row's block count times [`IQ3_XXS_BLOCK_ELEMENTS`].
-pub(super) fn dot_iq3_xxs_f32(weight_row: &[u8], activation: &[f32]) -> Result<f32, TensorError> {
-    if !weight_row.len().is_multiple_of(IQ3_XXS_BLOCK_BYTES) {
-        return Err(TensorError::QuantizedShapeMismatch {
-            reason: "weight row length is not a whole multiple of the iq3_xxs block size",
-        });
-    }
-    let block_count = weight_row.len() / IQ3_XXS_BLOCK_BYTES;
-    if activation.len() != block_count * IQ3_XXS_BLOCK_ELEMENTS {
-        return Err(TensorError::QuantizedShapeMismatch {
-            reason: "activation length does not match the weight row's decoded element count",
-        });
-    }
-
-    let mut scratch = [0.0f32; IQ3_XXS_BLOCK_ELEMENTS];
-    let mut acc = 0.0f32;
-    for (block, activation_chunk) in weight_row
-        .as_chunks::<IQ3_XXS_BLOCK_BYTES>()
-        .0
-        .iter()
-        .zip(activation.as_chunks::<IQ3_XXS_BLOCK_ELEMENTS>().0)
-    {
-        proxima_gguf::quant::iq3_xxs::dequantize_block(block, &mut scratch);
-        acc = dot_fold_fused_multiply_add(
-            &scratch,
-            activation_chunk,
-            DotFold {
-                len: IQ3_XXS_BLOCK_ELEMENTS,
-                init: acc,
-                seeded: true,
-            },
-        );
-    }
-    Ok(acc)
-}
-
-/// A full `IQ3_XXS`-quantized weight matrix (`rows` x `k`) times one `f32`
-/// activation vector -- `dot_iq3_xxs_f32`'s per-row kernel, same scalar
-/// dequantize-then-fold shape as [`matmul_q4_0_f32`] (no packed int8-dot
-/// wide fold exists for this codec either).
-///
-/// # Errors
-/// Propagates `dot_iq3_xxs_f32`'s [`TensorError::QuantizedShapeMismatch`],
-/// or reports the same error if `weights.len()` is not a whole multiple of
-/// `rows`.
-pub fn matmul_iq3_xxs_f32(
-    weights: &[u8],
-    rows: usize,
-    activation: &[f32],
-) -> Result<Vec<f32>, TensorError> {
-    matmul_quantized_dispatch(
-        weights,
-        rows,
-        activation,
-        "matmul_iq3_xxs_f32 called with zero rows",
-        "weight byte length is not a whole multiple of the row count",
-        dot_iq3_xxs_f32,
-    )
-}
-
-/// Bytes per `IQ4_XS` super-block -- 136 bytes for 256 elements
-/// ([`Codec::Iq4Xs`]'s own doc).
-pub(super) const IQ4_XS_BLOCK_BYTES: usize = proxima_gguf::quant::iq4_xs::BLOCK_BYTES;
-
-/// Decoded `f32` elements per `IQ4_XS` super-block (`QK_K`, 256).
-pub(super) const IQ4_XS_BLOCK_ELEMENTS: usize = proxima_gguf::quant::iq4_xs::QK_K;
-
-/// [`dot_iq3_xxs_f32`]'s mechanism applied to `IQ4_XS`: dequantizes one
-/// 256-element super-block at a time into a reused stack buffer via
-/// [`proxima_gguf::quant::iq4_xs::dequantize_block`], then folds against the
-/// matching activation slice with the same [`dot_fold_fused_multiply_add`]
-/// fold. No `dot_fn_for` entry exists for this codec either.
-///
-/// # Errors
-/// [`TensorError::QuantizedShapeMismatch`] if `weight_row.len()` is not a
-/// whole multiple of [`IQ4_XS_BLOCK_BYTES`], or `activation.len()` does not
-/// equal the row's block count times [`IQ4_XS_BLOCK_ELEMENTS`].
-pub(super) fn dot_iq4_xs_f32(weight_row: &[u8], activation: &[f32]) -> Result<f32, TensorError> {
-    if !weight_row.len().is_multiple_of(IQ4_XS_BLOCK_BYTES) {
-        return Err(TensorError::QuantizedShapeMismatch {
-            reason: "weight row length is not a whole multiple of the iq4_xs block size",
-        });
-    }
-    let block_count = weight_row.len() / IQ4_XS_BLOCK_BYTES;
-    if activation.len() != block_count * IQ4_XS_BLOCK_ELEMENTS {
-        return Err(TensorError::QuantizedShapeMismatch {
-            reason: "activation length does not match the weight row's decoded element count",
-        });
-    }
-
-    let mut scratch = [0.0f32; IQ4_XS_BLOCK_ELEMENTS];
-    let mut acc = 0.0f32;
-    for (block, activation_chunk) in weight_row
-        .as_chunks::<IQ4_XS_BLOCK_BYTES>()
-        .0
-        .iter()
-        .zip(activation.as_chunks::<IQ4_XS_BLOCK_ELEMENTS>().0)
-    {
-        proxima_gguf::quant::iq4_xs::dequantize_block(block, &mut scratch);
-        acc = dot_fold_fused_multiply_add(
-            &scratch,
-            activation_chunk,
-            DotFold {
-                len: IQ4_XS_BLOCK_ELEMENTS,
-                init: acc,
-                seeded: true,
-            },
-        );
-    }
-    Ok(acc)
-}
-
-/// A full `IQ4_XS`-quantized weight matrix (`rows` x `k`) times one `f32`
-/// activation vector -- `dot_iq4_xs_f32`'s per-row kernel.
-///
-/// # Errors
-/// Propagates `dot_iq4_xs_f32`'s [`TensorError::QuantizedShapeMismatch`],
-/// or reports the same error if `weights.len()` is not a whole multiple of
-/// `rows`.
-pub fn matmul_iq4_xs_f32(
-    weights: &[u8],
-    rows: usize,
-    activation: &[f32],
-) -> Result<Vec<f32>, TensorError> {
-    matmul_quantized_dispatch(
-        weights,
-        rows,
-        activation,
-        "matmul_iq4_xs_f32 called with zero rows",
-        "weight byte length is not a whole multiple of the row count",
-        dot_iq4_xs_f32,
-    )
-}
-
-/// Bytes per `IQ3_S` super-block -- 110 bytes for 256 elements
-/// ([`Codec::Iq3S`]'s own doc).
-pub(super) const IQ3_S_BLOCK_BYTES: usize = proxima_gguf::quant::iq3_s::BLOCK_BYTES;
-
-/// Decoded `f32` elements per `IQ3_S` super-block (`QK_K`, 256).
-pub(super) const IQ3_S_BLOCK_ELEMENTS: usize = proxima_gguf::quant::iq3_s::QK_K;
-
-/// [`dot_iq3_xxs_f32`]'s mechanism applied to `IQ3_S`: dequantizes one
-/// 256-element super-block at a time into a reused stack buffer via
-/// [`proxima_gguf::quant::iq3_s::dequantize_block`], then folds against the
-/// matching activation slice with the same [`dot_fold_fused_multiply_add`]
-/// fold. No `dot_fn_for` entry exists for this codec either.
-///
-/// # Errors
-/// [`TensorError::QuantizedShapeMismatch`] if `weight_row.len()` is not a
-/// whole multiple of [`IQ3_S_BLOCK_BYTES`], or `activation.len()` does not
-/// equal the row's block count times [`IQ3_S_BLOCK_ELEMENTS`].
-pub(super) fn dot_iq3_s_f32(weight_row: &[u8], activation: &[f32]) -> Result<f32, TensorError> {
-    if !weight_row.len().is_multiple_of(IQ3_S_BLOCK_BYTES) {
-        return Err(TensorError::QuantizedShapeMismatch {
-            reason: "weight row length is not a whole multiple of the iq3_s block size",
-        });
-    }
-    let block_count = weight_row.len() / IQ3_S_BLOCK_BYTES;
-    if activation.len() != block_count * IQ3_S_BLOCK_ELEMENTS {
-        return Err(TensorError::QuantizedShapeMismatch {
-            reason: "activation length does not match the weight row's decoded element count",
-        });
-    }
-
-    let mut scratch = [0.0f32; IQ3_S_BLOCK_ELEMENTS];
-    let mut acc = 0.0f32;
-    for (block, activation_chunk) in weight_row
-        .as_chunks::<IQ3_S_BLOCK_BYTES>()
-        .0
-        .iter()
-        .zip(activation.as_chunks::<IQ3_S_BLOCK_ELEMENTS>().0)
-    {
-        proxima_gguf::quant::iq3_s::dequantize_block(block, &mut scratch);
-        acc = dot_fold_fused_multiply_add(
-            &scratch,
-            activation_chunk,
-            DotFold {
-                len: IQ3_S_BLOCK_ELEMENTS,
-                init: acc,
-                seeded: true,
-            },
-        );
-    }
-    Ok(acc)
-}
-
-/// A full `IQ3_S`-quantized weight matrix (`rows` x `k`) times one `f32`
-/// activation vector -- `dot_iq3_s_f32`'s per-row kernel.
-///
-/// # Errors
-/// Propagates `dot_iq3_s_f32`'s [`TensorError::QuantizedShapeMismatch`],
-/// or reports the same error if `weights.len()` is not a whole multiple of
-/// `rows`.
-pub fn matmul_iq3_s_f32(
-    weights: &[u8],
-    rows: usize,
-    activation: &[f32],
-) -> Result<Vec<f32>, TensorError> {
-    matmul_quantized_dispatch(
-        weights,
-        rows,
-        activation,
-        "matmul_iq3_s_f32 called with zero rows",
-        "weight byte length is not a whole multiple of the row count",
-        dot_iq3_s_f32,
-    )
-}
-
-/// Bytes per half-precision element -- both [`Codec::Float16`]
-/// and [`Codec::BFloat16`] are 2-byte formats
-/// ([`DType::size_bytes`] agrees for both).
-pub(super) const HALF_PRECISION_ELEMENT_BYTES: usize = 2;
-
-/// Elements converted per stack-buffer chunk in [`dot_f16_f32`]/
-/// [`dot_bf16_f32`] -- reuses [`Q4K_BLOCK_ELEMENTS`] (256) for the same
-/// cache/register-friendly width the K-quant kernels beside this one were
-/// already measured at, not because these two unrelated formats share any
-/// structural need to agree on it. A structural axis sizing a stack array,
-/// not a runtime tunable -- same reasoning as `sized.rs`'s own
-/// `DOT_LANES`/`WIDTH_TILE_ROWS`.
-pub(super) const HALF_PRECISION_DOT_CHUNK: usize = Q4K_BLOCK_ELEMENTS;
-
-/// One output row of a half-precision-weight x `f32`-activation dot
-/// product -- composes two EXISTING primitives rather than shipping a new
-/// kernel (guiding-principles §1's pipe question, answered by writing the
-/// expression instead of a paragraph): [`Convert::<f16, f32>`]'s
-/// [`SimdConvert::convert_slice`] widens one stack-buffer chunk of packed
-/// bytes to `f32`, then [`dot_fold_fused_multiply_add`] folds it against
-/// the activation slice -- the exact fold every other codec's dequantize
-/// step already reuses. No half-precision-specific SIMD dot was written:
-/// unlike `Q4_K`/`Q5_K`/`Q6_K`'s packed nibbles, an `f16` element carries no
-/// block or scale structure to unpack, so the composed form is not a
-/// stand-in for a missing fused kernel -- it is the whole job. Byte pairs
-/// are widened to `f16` by hand (`u16::from_le_bytes` then `f16::from_bits`)
-/// rather than an unsafe transmute of `&[u8]` to `&[f16]`. because a
-/// `weight_row` sub-slice's 2-byte alignment relative to its backing
-/// allocation is not a language guarantee.
-///
-/// # Errors
-/// [`TensorError::QuantizedShapeMismatch`] if `weight_row.len()` is not a
-/// whole multiple of [`HALF_PRECISION_ELEMENT_BYTES`], or `activation.len()`
-/// does not equal the row's decoded element count.
-pub(super) fn dot_f16_f32(weight_row: &[u8], activation: &[f32]) -> Result<f32, TensorError> {
-    if !weight_row
-        .len()
-        .is_multiple_of(HALF_PRECISION_ELEMENT_BYTES)
-    {
-        return Err(TensorError::QuantizedShapeMismatch {
-            reason: "f16 weight row length is not a whole multiple of 2 bytes",
-        });
-    }
-    let element_count = weight_row.len() / HALF_PRECISION_ELEMENT_BYTES;
-    if activation.len() != element_count {
-        return Err(TensorError::QuantizedShapeMismatch {
-            reason: "activation length does not match the f16 weight row's element count",
-        });
-    }
-
-    let converter = Convert::<f16, f32>::new();
-    let mut half_scratch = [f16::from_bits(0); HALF_PRECISION_DOT_CHUNK];
-    let mut wide_scratch = [0.0f32; HALF_PRECISION_DOT_CHUNK];
-    let mut acc = 0.0f32;
-    let byte_chunk_len = HALF_PRECISION_DOT_CHUNK * HALF_PRECISION_ELEMENT_BYTES;
-    for (byte_chunk, activation_chunk) in weight_row
-        .chunks(byte_chunk_len)
-        .zip(activation.chunks(HALF_PRECISION_DOT_CHUNK))
-    {
-        let chunk_len = activation_chunk.len();
-        for (slot, bytes) in half_scratch[..chunk_len]
-            .iter_mut()
-            .zip(byte_chunk.as_chunks::<HALF_PRECISION_ELEMENT_BYTES>().0)
-        {
-            *slot = f16::from_bits(u16::from_le_bytes([bytes[0], bytes[1]]));
-        }
-        converter.convert_slice(&half_scratch[..chunk_len], &mut wide_scratch[..chunk_len]);
-        acc = dot_fold_fused_multiply_add(
-            &wide_scratch[..chunk_len],
-            activation_chunk,
-            DotFold {
-                len: chunk_len,
-                init: acc,
-                seeded: true,
-            },
-        );
-    }
-    Ok(acc)
-}
-
-/// [`dot_f16_f32`]'s mechanism applied to `bfloat16` -- same composed
-/// convert-then-fold shape, [`Convert::<bf16, f32>`] in place of
-/// `Convert<f16, f32>`. See that function's doc for why no new kernel was
-/// written.
-///
-/// # Errors
-/// Same shape as [`dot_f16_f32`]'s.
-pub(super) fn dot_bf16_f32(weight_row: &[u8], activation: &[f32]) -> Result<f32, TensorError> {
-    if !weight_row
-        .len()
-        .is_multiple_of(HALF_PRECISION_ELEMENT_BYTES)
-    {
-        return Err(TensorError::QuantizedShapeMismatch {
-            reason: "bf16 weight row length is not a whole multiple of 2 bytes",
-        });
-    }
-    let element_count = weight_row.len() / HALF_PRECISION_ELEMENT_BYTES;
-    if activation.len() != element_count {
-        return Err(TensorError::QuantizedShapeMismatch {
-            reason: "activation length does not match the bf16 weight row's element count",
-        });
-    }
-
-    let converter = Convert::<bf16, f32>::new();
-    let mut half_scratch = [bf16::from_bits(0); HALF_PRECISION_DOT_CHUNK];
-    let mut wide_scratch = [0.0f32; HALF_PRECISION_DOT_CHUNK];
-    let mut acc = 0.0f32;
-    let byte_chunk_len = HALF_PRECISION_DOT_CHUNK * HALF_PRECISION_ELEMENT_BYTES;
-    for (byte_chunk, activation_chunk) in weight_row
-        .chunks(byte_chunk_len)
-        .zip(activation.chunks(HALF_PRECISION_DOT_CHUNK))
-    {
-        let chunk_len = activation_chunk.len();
-        for (slot, bytes) in half_scratch[..chunk_len]
-            .iter_mut()
-            .zip(byte_chunk.as_chunks::<HALF_PRECISION_ELEMENT_BYTES>().0)
-        {
-            *slot = bf16::from_bits(u16::from_le_bytes([bytes[0], bytes[1]]));
-        }
-        converter.convert_slice(&half_scratch[..chunk_len], &mut wide_scratch[..chunk_len]);
-        acc = dot_fold_fused_multiply_add(
-            &wide_scratch[..chunk_len],
-            activation_chunk,
-            DotFold {
-                len: chunk_len,
-                init: acc,
-                seeded: true,
-            },
-        );
-    }
-    Ok(acc)
-}
-
-/// A full `Float16`-weight matrix (`rows` x `k`, row-major raw bytes) times
-/// one `f32` activation vector -- `dot_f16_f32`'s per-row kernel driven
-/// through the same `matmul_quantized_dispatch` every other codec shares.
-///
-/// # Errors
-/// Propagates `dot_f16_f32`'s [`TensorError::QuantizedShapeMismatch`] for
-/// the first row that fails its shape check, or reports the same error if
-/// `weights.len()` is not a whole multiple of `rows`.
-pub fn matmul_f16_f32(
-    weights: &[u8],
-    rows: usize,
-    activation: &[f32],
-) -> Result<Vec<f32>, TensorError> {
-    matmul_quantized_dispatch(
-        weights,
-        rows,
-        activation,
-        "matmul_f16_f32 called with zero rows",
-        "weight byte length is not a whole multiple of the row count",
-        dot_f16_f32,
-    )
-}
-
-/// [`matmul_f16_f32`]'s `bfloat16` counterpart.
-///
-/// # Errors
-/// Same shape as [`matmul_f16_f32`]'s.
-pub fn matmul_bf16_f32(
-    weights: &[u8],
-    rows: usize,
-    activation: &[f32],
-) -> Result<Vec<f32>, TensorError> {
-    matmul_quantized_dispatch(
-        weights,
-        rows,
-        activation,
-        "matmul_bf16_f32 called with zero rows",
-        "weight byte length is not a whole multiple of the row count",
-        dot_bf16_f32,
-    )
-}
-
-pub fn matmul_bf8_e5m2_f32(
-    weights: &[u8],
-    rows: usize,
-    activation: &[f32],
-) -> Result<Vec<f32>, TensorError> {
-    matmul_quantized_dispatch(
-        weights,
-        rows,
-        activation,
-        "matmul_bf8_e5m2_f32 called with zero rows",
-        "weight byte length is not a whole multiple of the row count",
-        |weight_row, activation_row| {
-            if weight_row.len() != activation_row.len() {
-                return Err(TensorError::QuantizedShapeMismatch {
-                    reason: "activation length does not match the bf8_e5m2 weight row's element count",
-                });
-            }
-            Ok(weight_row.iter().zip(activation_row).fold(
-                0.0f32,
-                |accumulator, (&weight, &input)| {
-                    proxima_gguf::quant::bf8_e5m2::decode(weight).mul_add(input, accumulator)
-                },
-            ))
-        },
-    )
-}
-
-pub(super) const FP6_E3M2_BLOCK_BYTES: usize = proxima_gguf::quant::scaled_float::BLOCK_BYTES;
-
-pub(super) const FP6_E3M2_BLOCK_ELEMENTS: usize = proxima_gguf::quant::scaled_float::BLOCK_ELEMENTS;
-
-pub(super) fn dot_fp6_e3m2_f32(weight_row: &[u8], activation: &[f32]) -> Result<f32, TensorError> {
-    if !weight_row.len().is_multiple_of(FP6_E3M2_BLOCK_BYTES) {
-        return Err(TensorError::QuantizedShapeMismatch {
-            reason: "weight row length is not a whole multiple of the fp6_e3m2 block size",
-        });
-    }
-    if activation.len() != weight_row.len() / FP6_E3M2_BLOCK_BYTES * FP6_E3M2_BLOCK_ELEMENTS {
-        return Err(TensorError::QuantizedShapeMismatch {
-            reason: "activation length does not match the fp6_e3m2 weight row's decoded element count",
-        });
-    }
-    let mut scratch = [0.0f32; FP6_E3M2_BLOCK_ELEMENTS];
-    weight_row
-        .as_chunks::<FP6_E3M2_BLOCK_BYTES>()
-        .0
-        .iter()
-        .zip(activation.as_chunks::<FP6_E3M2_BLOCK_ELEMENTS>().0)
-        .try_fold(0.0f32, |acc, (block, activation_chunk)| {
-            proxima_gguf::quant::scaled_float::dequantize_block(
-                block,
-                proxima_numeric::float_layout::FloatLayout::E3M2,
-                &mut scratch,
-            )
-            .map_err(|_| TensorError::QuantizedShapeMismatch {
-                reason: "fp6_e3m2 block decode rejected the e3m2 layout",
-            })?;
-            Ok(dot_fold_fused_multiply_add(
-                &scratch,
-                activation_chunk,
-                DotFold {
-                    len: FP6_E3M2_BLOCK_ELEMENTS,
-                    init: acc,
-                    seeded: true,
-                },
-            ))
-        })
-}
-
-/// `Codec::Fp6E3M2` weight matrix (`rows` x `k`) times one `f32` activation vector: each
-/// 26-byte block is decoded by [`proxima_gguf::quant::scaled_float::dequantize_block`] (the
-/// same decode `dequantize_fp6_e3m2` uses) into a stack buffer, then folded like
-/// [`matmul_q4_0_f32`].
-///
-/// # Errors
-/// [`TensorError::QuantizedShapeMismatch`] on zero rows, a weight length that is not a whole
-/// multiple of `rows` or of the block size, or an activation of the wrong length.
-pub fn matmul_fp6_e3m2_f32(
-    weights: &[u8],
-    rows: usize,
-    activation: &[f32],
-) -> Result<Vec<f32>, TensorError> {
-    matmul_quantized_dispatch(
-        weights,
-        rows,
-        activation,
-        "matmul_fp6_e3m2_f32 called with zero rows",
-        "weight byte length is not a whole multiple of the row count",
-        dot_fp6_e3m2_f32,
-    )
-}
-
-pub fn matmul_bf4_e2m1_f32(
-    weights: &[u8],
-    rows: usize,
-    activation: &[f32],
-) -> Result<Vec<f32>, TensorError> {
-    matmul_quantized_dispatch(
-        weights,
-        rows,
-        activation,
-        "matmul_bf4_e2m1_f32 called with zero rows",
-        "weight byte length is not a whole multiple of the row count",
-        |weight_row, activation_row| {
-            if weight_row.len().saturating_mul(2) != activation_row.len() {
-                return Err(TensorError::QuantizedShapeMismatch {
-                    reason: "activation length does not match the bf4_e2m1 weight row's element count",
-                });
-            }
-            Ok(activation_row
-                .iter()
-                .enumerate()
-                .fold(0.0f32, |accumulator, (index, &input)| {
-                    let packed = weight_row[index / 2];
-                    let nibble = (packed >> (4 * (index % 2))) & 0x0f;
-                    proxima_gguf::quant::bf4_e2m1::decode(nibble).mul_add(input, accumulator)
-                }))
-        },
-    )
-}
 
 #[cfg(all(test, target_arch = "x86_64"))]
 mod fold_tests {

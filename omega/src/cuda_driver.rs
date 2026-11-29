@@ -37,8 +37,8 @@ use crate::bind_plan::{BindConfig, bind_plan, configured_policy, finish_bound};
 use crate::config::{ResourceConstraints, RuntimeConfig};
 use crate::cuda::target::Target;
 use crate::cuda::{
-    CudaGridSpec, CudaKernel, DeviceClass, EmitDevice, cuda_cached_attention_class, device_scalar,
-    executes as cuda_executes, word_scalar,
+    CudaGridSpec, CudaKernel, DeviceClass, EmitDevice, conversion_headers,
+    cuda_cached_attention_class, device_scalar, executes as cuda_executes, word_scalar,
 };
 use crate::cuda_kernel_cache::{
     CacheKey, decode_binary_entry, decode_entry, encode_binary_entry, encode_entry, header_digest,
@@ -46,19 +46,18 @@ use crate::cuda_kernel_cache::{
 use crate::cuda_ptx_store::PtxStore;
 use crate::derived_quantize::{ActivationRefusal, validate_storage};
 use crate::kernel_cache_config::KernelCacheConfig;
-use crate::lowering::{
-    Binding, Codec, OperandDtypes, PackedOperands, gather_count, program_operand_dtypes,
-};
+use crate::lowering::{Binding, Codec, OperandDtypes, gather_count, program_operand_dtypes};
 use crate::msl::layout_render::{hardware_stage_type, hardware_word};
+use crate::render::carried_format;
 use crate::resident_identity::{ResidentIdentity, ResidentLedger, ResidentRefusal};
 use proxima_numeric::NumericFormat;
 use proxima_numeric::float_layout::NAMED_LAYOUTS;
 use proxima_numeric::{DType, Numeric, NumericError, NumericPolicy, NumericRewrite, admit};
 use proxima_tensor::bind::{
-    RefreshRefusal, RowTemplate, SymbolsTemplate, apply_row_template, apply_symbols_template,
-    changed_nodes, kv_read_only_by_fused_attention, refit_cached_attention_at, refresh_bound_ops,
-    refresh_cached_attention, row_template, rows_enumerable, symbols_shapes_template,
-    touched_positions, touches_changed,
+    LeafFormats, RefreshRefusal, RowTemplate, SymbolsTemplate, apply_row_template,
+    apply_symbols_template, changed_nodes, kv_read_only_by_fused_attention,
+    refit_cached_attention_at, refresh_bound_ops, refresh_cached_attention, row_template,
+    rows_enumerable, symbols_shapes_template, touched_positions, touches_changed,
 };
 use proxima_tensor::{
     BoundOp, BoundOpKind, Evaluated, Executes, NodeId, Op, QuantizedBlock, Shapes, block_node_ids,
@@ -714,7 +713,7 @@ pub struct DevicePlan<R: GpuRuntime = CudarcRuntime> {
     arena: Box<CudaF32Arena<R>>,
     numeric_policy: NumericPolicy,
     activation_storage: Option<NumericFormat>,
-    packed_operands: PackedOperands,
+    leaf_formats: LeafFormats,
     operand_dtypes: OperandDtypes,
     exact_activations: bool,
     // resident_nodes is sorted; boxed slices keep CudaPlan under clippy's large_enum_variant gap against the cpu plan
@@ -1491,11 +1490,7 @@ where
             }
         })?;
         let block_nodes = block_node_ids(program);
-        let packed_operands: PackedOperands = block_nodes
-            .iter()
-            .zip(blocks.iter())
-            .filter_map(|(node, block)| packed_codec(block).map(|codec| (*node, codec)))
-            .collect();
+        let leaf_formats = LeafFormats::from_blocks(program, &blocks);
         let shapes = infer(program, symbols).map_err(|_| CudaDriverError::UnsupportedGraph {
             node: NodeId(0),
             reason: "shape inference failed",
@@ -1539,24 +1534,23 @@ where
             program,
             &shapes,
             outputs,
-            &packed_operands,
+            &leaf_formats,
             numeric_policy,
             unfused,
             activation_storage,
             &self.runtime.executes(),
         )?;
-        let (resolved, packed_operands, operand_dtypes) =
-            (bound.resolved, bound.packed, bound.operand_dtypes);
+        let (resolved, operand_dtypes) = (bound.resolved, bound.operand_dtypes);
         let bind_us = elapsed_micros(bind_started);
         let emit_started = Instant::now();
         let (kernels, uniforms) = emit_and_pack(
             self.runtime.emit_target(),
             &resolved,
             None,
-            &packed_operands,
             numeric_policy,
             self.runtime.emit_device(),
             &operand_dtypes,
+            &self.runtime.executes(),
             &mut micros,
         )?;
         let emit_us = elapsed_micros(emit_started);
@@ -1581,7 +1575,7 @@ where
             arena: Box::new(self.new_arena()),
             numeric_policy,
             activation_storage,
-            packed_operands,
+            leaf_formats,
             operand_dtypes,
             exact_activations,
             resident_nodes: Box::default(),
@@ -2450,16 +2444,13 @@ pub fn probe_bound_graph(
     named: &[(&str, QuantizedBlock<'_>)],
     numeric_policy: NumericPolicy,
     activation_storage: Option<NumericFormat>,
-) -> Result<(Vec<BoundOp>, PackedOperands), CudaDriverError> {
-    let packed_operands: PackedOperands = program
-        .iter()
-        .enumerate()
-        .filter_map(|(index, op)| {
-            let name = op.name().filter(|_| matches!(op, Op::Input { .. }))?;
-            let (_, block) = named.iter().find(|(candidate, _)| *candidate == name)?;
-            packed_codec(block).map(|codec| (NodeId(index as u32), codec))
-        })
-        .collect();
+) -> Result<Vec<BoundOp>, CudaDriverError> {
+    let blocks =
+        resolve_named_blocks(program, named).map_err(|_| CudaDriverError::UnsupportedGraph {
+            node: NodeId(0),
+            reason: "named input resolution failed",
+        })?;
+    let leaf_formats = LeafFormats::from_blocks(program, &blocks);
     let shapes = infer(program, symbols).map_err(|_| CudaDriverError::UnsupportedGraph {
         node: NodeId(0),
         reason: "shape inference failed",
@@ -2468,13 +2459,13 @@ pub fn probe_bound_graph(
         program,
         &shapes,
         outputs,
-        &packed_operands,
+        &leaf_formats,
         numeric_policy,
         false,
         activation_storage,
         &plan_grant(),
     )?;
-    Ok((bound.resolved, bound.packed))
+    Ok(bound.resolved)
 }
 
 #[allow(clippy::too_many_arguments)] // one context per argument; a bundle would be a type that only relocates them
@@ -2482,21 +2473,22 @@ fn bind_resolved(
     program: &[Op],
     shapes: &Shapes,
     outputs: &[NodeId],
-    packed_operands: &PackedOperands,
+    formats: &LeafFormats,
     numeric_policy: NumericPolicy,
     unfused: bool,
     activation_storage: Option<NumericFormat>,
     grant: &Executes,
 ) -> Result<(crate::bind_plan::Bound, LowerMicros), CudaDriverError> {
     let bind_started = Instant::now();
-    let config = BindConfig::new(numeric_policy, !unfused, packed_operands)
+    let config = BindConfig::new(numeric_policy, !unfused, formats)
         .with_activation_storage(activation_storage);
-    let bound = bind_plan(program, shapes, outputs, &config, grant).map_err(|_| {
+    let mut bound = bind_plan(program, shapes, outputs, &config, grant).map_err(|_| {
         CudaDriverError::UnsupportedGraph {
             node: NodeId(0),
             reason: "graph binding failed",
         }
     })?;
+    crate::lowering::lower(&mut bound.resolved, bound.policy, grant);
     validate_resolved(&bound.resolved, bound.policy, grant)?;
     let micros = LowerMicros {
         bind: bind_started.elapsed().as_micros() as u64,
@@ -2521,10 +2513,10 @@ fn emit_and_pack(
     target: Target,
     resolved: &[BoundOp],
     prior: Option<PriorKernels<'_>>,
-    packed_operands: &PackedOperands,
     numeric_policy: NumericPolicy,
     device: EmitDevice,
     operand_dtypes: &OperandDtypes,
+    grant: &Executes,
     micros: &mut LowerMicros,
 ) -> Result<(Vec<CudaKernel>, Vec<Vec<u8>>), CudaDriverError> {
     let emit_started = Instant::now();
@@ -2535,10 +2527,10 @@ fn emit_and_pack(
         prior_bound,
         prior_kernels,
         resolved,
-        packed_operands,
         numeric_policy,
         device,
         operand_dtypes,
+        grant,
     )
     .map_err(|(node, error)| CudaDriverError::Emit {
         node,
@@ -2631,11 +2623,11 @@ fn refresh_bound_resolved(
     program: &[Op],
     outputs: &[NodeId],
     shapes: &Shapes,
-    packed_operands: &PackedOperands,
+    formats: &LeafFormats,
     numeric_policy: NumericPolicy,
     activation_storage: Option<NumericFormat>,
     grant: &Executes,
-) -> Result<(Vec<BoundOp>, PackedOperands, usize), RefreshRefusal> {
+) -> Result<(Vec<BoundOp>, usize), RefreshRefusal> {
     let changed: BTreeSet<NodeId> = (0..program.len())
         .map(|position| NodeId(position as u32))
         .filter(|node| previous_shapes.of(*node) != shapes.of(*node))
@@ -2656,10 +2648,12 @@ fn refresh_bound_resolved(
         1,
         numeric_policy,
     )?;
-    let config = BindConfig::new(numeric_policy, true, packed_operands)
-        .with_activation_storage(activation_storage);
+    let config =
+        BindConfig::new(numeric_policy, true, formats).with_activation_storage(activation_storage);
     let finished = finish_bound(refreshed, program, shapes, &config, grant);
-    Ok((finished.resolved, finished.packed, touched))
+    let mut resolved = finished.resolved;
+    crate::lowering::lower(&mut resolved, numeric_policy, grant);
+    Ok((resolved, touched))
 }
 
 fn cuda_admits(executes: &Executes, bound: &BoundOp, numeric_policy: NumericPolicy) -> bool {
@@ -2719,7 +2713,6 @@ fn cuda_integer_dtype(dtype: DType) -> bool {
     )
 }
 
-const CUDA_REQUIRED_HEADER: &str = "cuda_fp16.h";
 const CUDA_SYSTEM_INCLUDE_DIRS: [&str; 2] = ["/usr/local/cuda/include", "/opt/cuda/include"];
 
 fn cuda_include_candidates(system_dirs: &[&str]) -> Vec<std::path::PathBuf> {
@@ -2766,23 +2759,48 @@ fn elapsed_micros(started: Instant) -> u64 {
 /// `CUDA_PATH/include`, `CUDA_HOME/include`, `/usr/local/cuda/include`,
 /// `/opt/cuda/include`; the first one that contains the header wins.
 fn cuda_header_dir(source: &str) -> Result<Option<PathBuf>, CudaDriverError> {
-    if !source.contains(CUDA_REQUIRED_HEADER) {
+    let headers = cuda_headers_named(source, Target::CUDA);
+    let Some(first) = headers.first() else {
         return Ok(None);
+    };
+    let dir = resolve_cuda_include_dir(first, &CUDA_SYSTEM_INCLUDE_DIRS)?;
+    match headers.iter().find(|header| !dir.join(header).is_file()) {
+        Some(missing) => Err(CudaDriverError::CudaHeaderNotFound {
+            header: (*missing).to_owned(),
+            tried: dir.display().to_string(),
+        }),
+        None => Ok(Some(dir)),
     }
-    resolve_cuda_include_dir(CUDA_REQUIRED_HEADER, &CUDA_SYSTEM_INCLUDE_DIRS).map(Some)
+}
+
+/// the target's conversion headers `source` includes; the include path is needed exactly
+/// when this is non-empty.
+fn cuda_headers_named(source: &str, target: Target) -> Vec<&'static str> {
+    conversion_headers(target)
+        .into_iter()
+        .map(|(_, header)| header)
+        .filter(|header| source.contains(header))
+        .collect()
 }
 
 fn cuda_header_bytes(header_dir: Option<&Path>) -> Result<Option<Vec<u8>>, CudaDriverError> {
     let Some(dir) = header_dir else {
         return Ok(None);
     };
-    let path = dir.join(CUDA_REQUIRED_HEADER);
-    std::fs::read(&path)
-        .map(Some)
-        .map_err(|error| CudaDriverError::CudaHeaderUnreadable {
-            path: path.display().to_string(),
-            error: error.to_string(),
-        })
+    let mut bytes = Vec::new();
+    for (_, header) in conversion_headers(Target::CUDA) {
+        let path = dir.join(header);
+        if !path.is_file() {
+            continue;
+        }
+        let contents =
+            std::fs::read(&path).map_err(|error| CudaDriverError::CudaHeaderUnreadable {
+                path: path.display().to_string(),
+                error: error.to_string(),
+            })?;
+        bytes.extend_from_slice(&contents);
+    }
+    Ok(Some(bytes))
 }
 
 fn nvrtc_options(header_dir: Option<&Path>) -> CompileOptions {
@@ -3007,7 +3025,7 @@ where
                 &self.program,
                 &self.outputs,
                 &shapes,
-                &self.packed_operands,
+                &self.leaf_formats,
                 numeric_policy,
                 self.activation_storage,
                 &self.driver.runtime.executes(),
@@ -3015,8 +3033,7 @@ where
             .map_err(refresh_refusal_name)
         };
         let (bind_path, touched, refused, resolved, kernels, uniforms, micros) = match refresh {
-            Ok((resolved, packed, touched)) => {
-                self.packed_operands = packed;
+            Ok((resolved, touched)) => {
                 let mut micros = LowerMicros {
                     bind: refresh_started.elapsed().as_micros() as u64,
                     ..LowerMicros::default()
@@ -3025,7 +3042,6 @@ where
                 let operand_dtypes = program_operand_dtypes(
                     &self.program,
                     &resolved,
-                    &self.packed_operands,
                     numeric_policy,
                     &self.driver.runtime.executes(),
                 );
@@ -3037,10 +3053,10 @@ where
                     self.driver.runtime.emit_target(),
                     &resolved,
                     prior,
-                    &self.packed_operands,
                     numeric_policy,
                     self.driver.runtime.emit_device(),
                     &operand_dtypes,
+                    &self.driver.runtime.executes(),
                     &mut micros,
                 )?;
                 self.operand_dtypes = operand_dtypes;
@@ -3053,14 +3069,13 @@ where
                     &self.program,
                     &shapes,
                     &self.outputs,
-                    &self.packed_operands,
+                    &self.leaf_formats,
                     numeric_policy,
                     false,
                     self.activation_storage,
                     &self.driver.runtime.executes(),
                 )?;
                 let (resolved, operand_dtypes) = (bound.resolved, bound.operand_dtypes);
-                self.packed_operands = bound.packed;
                 let prior = (same_policy && self.operand_dtypes == operand_dtypes)
                     .then(|| PriorKernels {
                         bound: &previous_bound,
@@ -3070,10 +3085,10 @@ where
                     self.driver.runtime.emit_target(),
                     &resolved,
                     prior,
-                    &self.packed_operands,
                     numeric_policy,
                     self.driver.runtime.emit_device(),
                     &operand_dtypes,
+                    &self.driver.runtime.executes(),
                     &mut micros,
                 )?;
                 self.operand_dtypes = operand_dtypes;
@@ -3188,6 +3203,7 @@ where
             error: error.to_string(),
         };
         let device = self.driver.runtime.emit_device();
+        let grant = self.driver.runtime.executes();
         let grid_started = Instant::now();
         if matches!(next.kind, BoundOpKind::CachedAttention { .. }) {
             let kept = crate::cuda::refit_kernel_on_target(
@@ -3195,10 +3211,10 @@ where
                 &self.resolved[position],
                 next,
                 &mut self.kernels[position],
-                &self.packed_operands,
                 numeric_policy,
                 device,
                 &self.operand_dtypes,
+                &grant,
             )
             .map_err(emit_error)?;
             if !kept {
@@ -3210,10 +3226,10 @@ where
                 self.driver.runtime.emit_target(),
                 &mut self.kernels[position],
                 next,
-                &self.packed_operands,
                 numeric_policy,
                 device,
                 &self.operand_dtypes,
+                &grant,
             )
             .map_err(emit_error)?;
             follow.grid += elapsed_micros(grid_started);
@@ -3270,7 +3286,7 @@ where
             &self.program,
             &shapes,
             &self.outputs,
-            &self.packed_operands,
+            &self.leaf_formats,
             numeric_policy,
             false,
             self.activation_storage,
@@ -3422,8 +3438,8 @@ where
         numeric_policy: NumericPolicy,
     ) -> Result<bool, CudaDriverError> {
         let device = self.driver.runtime.emit_device();
-        let packed = &self.packed_operands;
         let target = self.driver.runtime.emit_target();
+        let grant = self.driver.runtime.executes();
         if between.len() != previous.len() || previous.len() != self.resolved.len() {
             return Ok(false);
         }
@@ -3435,9 +3451,9 @@ where
                         target,
                         other,
                         current,
-                        packed,
                         numeric_policy,
                         device,
+                        &grant,
                     )
             };
             let first = same_plan(&previous[position]);
@@ -3475,17 +3491,16 @@ where
         let operand_dtypes = program_operand_dtypes(
             &self.program,
             core::slice::from_ref(previous),
-            &self.packed_operands,
             numeric_policy,
             &self.driver.runtime.executes(),
         );
         let before = crate::cuda::emit_on_target(
             self.driver.runtime.emit_target(),
             previous,
-            &self.packed_operands,
             numeric_policy,
             self.driver.runtime.emit_device(),
             &operand_dtypes,
+            &self.driver.runtime.executes(),
         )
         .map_err(|error| CudaDriverError::Emit {
             node: previous.node,
@@ -3531,7 +3546,6 @@ where
             let operand_dtypes = program_operand_dtypes(
                 &self.program,
                 core::slice::from_ref(&self.resolved[position]),
-                &self.packed_operands,
                 numeric_policy,
                 &self.driver.runtime.executes(),
             );
@@ -3540,10 +3554,10 @@ where
                 &previous,
                 &self.resolved[position],
                 &mut self.kernels[position],
-                &self.packed_operands,
                 numeric_policy,
                 self.driver.runtime.emit_device(),
                 &operand_dtypes,
+                &self.driver.runtime.executes(),
             )
             .map_err(|error| CudaDriverError::Emit {
                 node: previous.node,
@@ -4348,13 +4362,13 @@ where
             weight_name: bound
                 .operands()
                 .iter()
-                .find_map(|(source, _, _)| self.program[source.0 as usize].name())
+                .find_map(|(source, _, _, _)| self.program[source.0 as usize].name())
                 .map(str::to_owned),
             operand_count: bound.operands().len(),
             packed_codec: bound
                 .operands()
                 .iter()
-                .find_map(|(source, _, _)| self.packed_operands.get(source).copied()),
+                .find_map(|(_, _, _, format)| *format),
             packed_kernel_variant: reduce_path,
             packed_row_block_rejection: None,
         })
@@ -4365,7 +4379,7 @@ where
         bound
             .operands()
             .iter()
-            .filter_map(|(source, _, _)| self.arena.buffers.get(source))
+            .filter_map(|(source, _, _, _)| self.arena.buffers.get(source))
             .map(|buffer| match buffer {
                 CudaGraphBuffer::Bytes(values) => R::len(values.as_ref()) as u64,
                 plain => buffer_bytes(plain),
@@ -4466,13 +4480,13 @@ where
                         .upload_float_input(&mut self.arena, node, input_dtype, &widened)?;
                 }
                 other => {
-                    let Some(codec) = packed_codec(other) else {
+                    let Some(codec) = carried_format(other) else {
                         return Err(CudaDriverError::UnsupportedGraph {
                             node,
                             reason: "unsupported input codec",
                         });
                     };
-                    if self.packed_operands.get(&node).copied() != Some(codec) {
+                    if self.leaf_formats.get(node) != Some(codec) {
                         return Err(CudaDriverError::UnsupportedGraph {
                             node,
                             reason: "input codec differs from planned codec",
@@ -4947,66 +4961,12 @@ where
     }
 }
 
-// `Q5_1` is excluded here the same way `Iq4Nl`/`Iq2Xs`/`Iq3Xxs` are --
-// no CUDA unpack kernel exists for any of them yet, so all stay routed through
-// `None`. Every unsupported codec is named so a new `Codec` variant forces a
-// decision here instead of slipping through a wildcard.
-fn packed_codec(block: &QuantizedBlock<'_>) -> Option<Codec> {
-    crate::msl::codec_from_quantized_block(block)?;
-    let (QuantizedBlock::Packed { codec, .. } | QuantizedBlock::PackedStrided { codec, .. }) =
-        block
-    else {
-        return None;
-    };
-    match *codec {
-        Codec::Q2K
-        | Codec::Q3K
-        | Codec::Q4K
-        | Codec::Q5K
-        | Codec::Q6K
-        | Codec::Q8_0
-        | Codec::Q4_0
-        | Codec::Q5_0
-        | Codec::Q1_0
-        | Codec::Q2_0
-        | Codec::Pq2_0
-        | Codec::Ptq1_0
-        | Codec::Iq3S
-        | Codec::Iq4Xs
-        | Codec::Float16
-        | Codec::BFloat16 => Some(*codec),
-        Codec::Q5_1
-        | Codec::Q4_1
-        | Codec::Q8_1
-        | Codec::Q8_1Grouped
-        | Codec::Q8K
-        | Codec::Iq1S
-        | Codec::Iq1M
-        | Codec::Iq2Xxs
-        | Codec::Iq2Xs
-        | Codec::Iq2S
-        | Codec::Iq3Xxs
-        | Codec::Iq4Nl
-        | Codec::Tq10
-        | Codec::Tq20
-        | Codec::Mxfp4
-        | Codec::Nvfp4
-        | Codec::BFloat8
-        | Codec::Bf8E5M2
-        | Codec::Bf4E2M1
-        | Codec::Fp6E3M2 => None,
-        // the list above is the whole wire set as of this commit; a format added later is
-        // reported as having no CUDA packed kernel rather than silently admitted
-        _ => None,
-    }
-}
-
 fn packed_bytes<'a>(block: &QuantizedBlock<'a>) -> &'a [u8] {
     match block {
         QuantizedBlock::Float32(_)
         | QuantizedBlock::Int32(_)
         | QuantizedBlock::PackedStrided { .. } => &[],
-        QuantizedBlock::Packed { bytes, .. } => packed_codec(block).map_or(&[], |_| bytes),
+        QuantizedBlock::Packed { bytes, .. } => bytes,
     }
 }
 
@@ -5135,14 +5095,15 @@ mod tests {
     use super::PoolSchedule;
     use super::{
         CudaDriver, CudaDriverError, CudaFunction, PRECOMPILED_ADD_ONE_PTX, add_one_kernel,
-        cached_ptx, launch_blocks, packed_bytes, packed_codec, resolve_cuda_include_dir, store_ptx,
-        validate_cuda_dtype,
+        block_address, block_length, cached_ptx, cuda_header_dir, cuda_headers_named,
+        launch_blocks, packed_bytes, resolve_cuda_include_dir, store_ptx, validate_cuda_dtype,
     };
     use crate::cuda::CudaGridSpec;
+    use crate::cuda::conversion_headers;
+    use crate::cuda::target::Target;
     use crate::cuda_kernel_cache::CacheKey;
     use crate::cuda_ptx_store::PtxStore;
     use crate::gpu_runtime::GpuRuntime;
-    use crate::lowering::Codec;
     use cudarc::driver::{LaunchConfig, PushKernelArg};
     use cudarc::nvrtc::{CompileOptions, Ptx};
     use proxima_numeric::block_layout::BlockLayout;
@@ -5154,72 +5115,48 @@ mod tests {
 
     const KERNEL_CACHE_DIR_VAR: &str = "PROXIMA_CUDA_KERNEL_CACHE_DIR";
 
-    const CUDA_UNPACKABLE: [Codec; 16] = [
-        Codec::Q5_1,
-        Codec::Q4_1,
-        Codec::Q8_1,
-        Codec::Q8_1Grouped,
-        Codec::Q8K,
-        Codec::Iq1S,
-        Codec::Iq1M,
-        Codec::Iq2Xxs,
-        Codec::Iq2Xs,
-        Codec::Iq2S,
-        Codec::Iq3Xxs,
-        Codec::Iq4Nl,
-        Codec::Tq10,
-        Codec::Tq20,
-        Codec::Mxfp4,
-        Codec::Nvfp4,
-    ];
-
-    const CODECS_WITH_CUDA_KERNEL: [Codec; 16] = [
-        Codec::Q2K,
-        Codec::Q3K,
-        Codec::Q4K,
-        Codec::Q5K,
-        Codec::Q6K,
-        Codec::Q8_0,
-        Codec::Q4_0,
-        Codec::Q5_0,
-        Codec::Q1_0,
-        Codec::Q2_0,
-        Codec::Pq2_0,
-        Codec::Ptq1_0,
-        Codec::Iq3S,
-        Codec::Iq4Xs,
-        Codec::Float16,
-        Codec::BFloat16,
-    ];
-
     #[test]
-    fn codecs_with_a_cuda_unpack_kernel_keep_their_bytes() {
+    fn every_numeric_format_binds_with_its_bytes() {
         let weights = [0x5au8; 64];
 
-        for codec in CODECS_WITH_CUDA_KERNEL {
+        for codec in proxima_numeric::NumericFormat::ALL {
             let block = QuantizedBlock::Packed {
                 codec,
                 bytes: &weights,
             };
 
-            assert_eq!(packed_codec(&block), Some(codec), "{codec:?}");
+            assert_eq!(
+                crate::render::packed_format(&block),
+                Some(codec),
+                "{codec:?}"
+            );
             assert_eq!(packed_bytes(&block), &weights, "{codec:?}");
         }
     }
 
     #[test]
-    fn codecs_without_a_cuda_unpack_kernel_bind_nothing() {
+    fn a_packed_blocks_resident_identity_is_its_bytes_pointer_and_length() {
         let weights = [0x5au8; 64];
+        let mut checked = 0;
 
-        for codec in CUDA_UNPACKABLE {
+        for codec in proxima_numeric::NumericFormat::ALL {
             let block = QuantizedBlock::Packed {
                 codec,
                 bytes: &weights,
             };
+            let identity = (block_address(&block), block_length(&block));
+            let carried = crate::render::carried_format(&block);
 
-            assert_eq!(packed_codec(&block), None, "{codec:?}");
-            assert!(packed_bytes(&block).is_empty(), "{codec:?}");
+            assert_eq!(
+                identity,
+                (weights.as_ptr() as usize, weights.len()),
+                "{codec:?}"
+            );
+            assert_eq!(carried, Some(codec), "{codec:?}");
+            checked += 1;
         }
+
+        assert!(checked > 0);
     }
 
     const QUANTIZE_ROWS: usize = 3;
@@ -5246,17 +5183,20 @@ mod tests {
             dtype: DType::UINT8,
             extents: vec![QUANTIZE_ROWS as u64, bytes],
             kind: BoundOpKind::BlockQuantize {
-                operands: vec![(NodeId(0), proxima_tensor::Layout { base: 0, strides }, None)],
+                operands: vec![(
+                    NodeId(0),
+                    proxima_tensor::Layout { base: 0, strides },
+                    None,
+                    None,
+                )],
                 layout: Box::new(layout),
                 arithmetic,
             },
+            reduce_admits_tree: false,
+            reduce_folds_as_tree: false,
         };
-        let kernel = crate::cuda::emit_cuda_with_policy(
-            &bound,
-            &Default::default(),
-            NumericPolicy::default(),
-        )
-        .expect("a q8_1 run layout emits a quantize kernel");
+        let kernel = crate::cuda::emit_cuda_with_policy(&bound, NumericPolicy::default())
+            .expect("a q8_1 run layout emits a quantize kernel");
         let groups = (values.len() / 32) as i64;
         let words = driver
             .launch_f32(&kernel, &[values], &groups.to_le_bytes())
@@ -5546,6 +5486,8 @@ mod tests {
             dtype: DType::FLOAT16,
             extents: vec![1],
             kind: BoundOpKind::Constant { value: 0.0 },
+            reduce_admits_tree: false,
+            reduce_folds_as_tree: false,
         };
 
         assert!(
@@ -5574,6 +5516,8 @@ mod tests {
                 dtype,
                 extents: vec![1],
                 kind: BoundOpKind::Constant { value: 0.0 },
+                reduce_admits_tree: false,
+                reduce_folds_as_tree: false,
             };
 
             assert!(
@@ -5821,6 +5765,49 @@ mod tests {
         include
     }
 
+    #[test]
+    fn a_source_including_one_conversion_header_names_exactly_that_header() {
+        let headers = conversion_headers(Target::CUDA);
+        assert!(
+            headers.len() >= 2,
+            "the cuda target has two conversion headers"
+        );
+        for (_, header) in headers {
+            let source =
+                format!("#include <{header}>\nextern \"C\" __global__ void probe() {{}}\n");
+            assert_eq!(cuda_headers_named(&source, Target::CUDA), vec![header]);
+        }
+    }
+
+    #[test]
+    fn a_source_with_no_conversion_header_needs_no_include_dir() {
+        let source = "extern \"C\" __global__ void probe() {}\n";
+        assert!(cuda_headers_named(source, Target::CUDA).is_empty());
+        assert!(cuda_header_dir(source).expect("no header needed").is_none());
+    }
+
+    #[test]
+    fn every_conversion_header_alone_resolves_the_dir_holding_it() {
+        for (_, header) in conversion_headers(Target::CUDA) {
+            let root = tempfile::tempdir().expect("tempdir");
+            let include = root.path().join("include");
+            std::fs::create_dir_all(&include).expect("create include dir");
+            std::fs::write(include.join(header), b"// header").expect("write header");
+            temp_env::with_vars(
+                [
+                    ("PROXIMA_CUDA_INCLUDE_PATH", Some(include.as_os_str())),
+                    ("CUDA_PATH", None),
+                    ("CUDA_HOME", None),
+                ],
+                || {
+                    let source = format!("#include <{header}>\n");
+                    let dir = cuda_header_dir(&source).expect("resolves");
+                    assert_eq!(dir, Some(include.clone()));
+                },
+            );
+        }
+    }
+
     fn resolve(system: &[&str]) -> Result<std::path::PathBuf, CudaDriverError> {
         resolve_cuda_include_dir("cuda_fp16.h", system)
     }
@@ -5949,10 +5936,7 @@ mod tests {
             .map_err(|error| format!("bind: {error:?}"))?;
         let kernels = bound
             .iter()
-            .map(|op| {
-                crate::cuda::emit_cuda(op, &Default::default())
-                    .map_err(|error| format!("emit: {error:?}"))
-            })
+            .map(|op| crate::cuda::emit_cuda(op).map_err(|error| format!("emit: {error:?}")))
             .collect::<Result<Vec<_>, _>>()?;
         Ok((bound, kernels, vec![sum]))
     }
@@ -7379,10 +7363,10 @@ mod recording_runtime {
             let cuda = crate::cuda::emit_on_target(
                 Target::CUDA,
                 &plan.resolved[position],
-                &plan.packed_operands,
                 policy,
                 device,
                 &OperandDtypes::new(),
+                &crate::cuda::executes(&Target::CUDA),
             )
             .expect("the op emits as CUDA too");
             cuda.source != plan.kernels[position].source

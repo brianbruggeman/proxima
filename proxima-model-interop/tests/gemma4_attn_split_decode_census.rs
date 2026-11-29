@@ -17,7 +17,6 @@
 use std::fs::File;
 
 use memmap2::Mmap;
-use omega::PackedOperands;
 use proxima_gguf::parse_complete;
 use proxima_model_interop::{KvLayout, bind_checkpoint_with_kv_layout, bind_symbols, symbols};
 use proxima_tensor::bind::{BoundOpKind, prune_dead};
@@ -127,7 +126,7 @@ async fn gemma4_e2b_decode_binds_35_cached_attention_ops_and_no_softmax_weights_
                 "bucket {bucket} node {}: the K and V planes the kernel streams are f32, which is the byte count the split kernel moves",
                 bound.node.0
             );
-            let kernel = omega::emit(bound, &PackedOperands::new(), policy)
+            let kernel = omega::emit(bound, policy)
                 .expect("the bound decode attention op emits");
             assert!(
                 kernel.entry.ends_with("_ds"),

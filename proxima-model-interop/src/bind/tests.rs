@@ -1,5 +1,7 @@
 use alloc::string::ToString;
 
+#[cfg(feature = "std")]
+use proxima_gguf::quant::{q4_k, q8_0};
 use proxima_gguf::{GgmlType as WireType, GgufModel, TensorPayload, write_complete};
 
 use super::*;
@@ -11,7 +13,7 @@ fn dims(values: &[u64]) -> arrayvec::ArrayVec<u64, { proxima_gguf::tensor::MAX_D
 
 #[cfg(feature = "std")]
 #[test]
-fn bf8_refuses_ggml_layout_and_cpu_packed_decode() {
+fn bf8_has_no_ggml_wire_type_but_its_own_byte_length() {
     let codec = Codec::BFloat8;
     assert!(as_block(codec, &[0x3c]).is_none());
     assert!(matches!(
@@ -20,27 +22,28 @@ fn bf8_refuses_ggml_layout_and_cpu_packed_decode() {
             codec: "float8_e5m2"
         })
     ));
-    assert!(matches!(
-        codec_byte_len_for(codec, 1),
-        Err(InteropError::UnsupportedCodec {
-            codec: "float8_e5m2"
-        })
-    ));
+    assert_eq!(codec_byte_len_for(codec, 1).expect("one byte per element"), 1);
 }
 
 #[cfg(feature = "std")]
 #[test]
-fn scalar_brain_float_codecs_refuse_ggml_block_layout_and_cpu_packed_decode() {
+fn scalar_brain_float_codecs_have_no_ggml_wire_type_but_their_own_byte_length() {
     for codec in [Codec::Bf8E5M2, Codec::Bf4E2M1] {
         assert!(as_block(codec, &[0x3c]).is_none());
         assert!(matches!(
             codec_to_ggml_type(codec),
             Err(InteropError::UnsupportedCodec { codec: unsupported }) if unsupported == super::super::error::codec_name(codec)
         ));
-        assert!(matches!(
-            codec_byte_len_for(codec, 1),
-            Err(InteropError::UnsupportedCodec { codec: unsupported }) if unsupported == super::super::error::codec_name(codec)
-        ));
+        for elements in [1, 2, 3, 4] {
+            let outcome = codec_byte_len_for(codec, elements);
+            match codec.packed_len(elements) {
+                Some(bytes) => assert_eq!(outcome.expect("a whole number of storage units"), bytes),
+                None => assert!(matches!(
+                    outcome,
+                    Err(InteropError::Numeric(proxima_numeric::NumericError::InvalidGeometry { .. }))
+                )),
+            }
+        }
     }
 }
 
@@ -689,8 +692,8 @@ fn unknown_name_errors_instead_of_panicking() {
 }
 
 #[test]
-fn unrepresentable_ggml_type_errors_instead_of_misreading_bytes() {
-    let data = [0u8; 17]; // one MXFP4 block; registered, but no decoder is implemented
+fn mxfp4_tensor_decodes_through_the_shared_block_decoder() {
+    let data = [0u8; 17]; // one MXFP4 block of zero codes under a zero scale
     let model = GgufModel {
         version: 3,
         metadata: Vec::new(),
@@ -704,11 +707,10 @@ fn unrepresentable_ggml_type_errors_instead_of_misreading_bytes() {
     let file_bytes = write_complete(&model).expect("writes mxfp4 gguf");
     let parsed = proxima_gguf::parse_complete(&file_bytes).expect("parses mxfp4 gguf");
 
-    let outcome = gguf_tensor_as_f32(&parsed, &file_bytes, "blk.0.attn_q.weight");
-    assert!(matches!(
-        outcome,
-        Err(InteropError::UnrepresentableGgmlType { .. })
-    ));
+    let decoded = gguf_tensor_as_f32(&parsed, &file_bytes, "blk.0.attn_q.weight")
+        .expect("mxfp4 decodes through decode_blocks");
+    assert_eq!(decoded.len(), 32);
+    assert!(decoded.iter().all(|value| *value == 0.0));
 }
 
 /// [`architecture_from_metadata`] against a synthetic checkpoint whose
@@ -1389,15 +1391,12 @@ fn weight_precision_rule_to_unencodable_target_names_the_typed_error() {
         "recoded".to_string(),
         &mut state,
     )
-    .expect_err("iq1_s has no proxima_gguf::quant encoder");
-    // `Codec` now recognizes `Iq1S` (`codec_from_ggml_type` is 1:1 over
-    // every `GgmlType` a `Codec` names), so the rejection moves one level
-    // deeper than `UnsupportedWeightPrecisionTarget` -- into
-    // `quantize_to_kind`'s own `UnsupportedCodec` arm, exactly the shape
-    // `codec_from_ggml_type`'s own doc already predicted for `Q5_1`/`Q5_0`.
+    .expect_err("iq1_s has no encode_blocks encoder");
+    // the format's own encoder refuses: `encode_blocks` reports
+    // `UnsupportedEncode`, which `quantize_to_kind` passes through.
     assert!(matches!(
         error,
-        InteropError::Quant(QuantError::UnsupportedCodec { codec }) if codec == "iq1_s"
+        InteropError::Numeric(NumericError::UnsupportedEncode { .. })
     ));
 }
 
@@ -1564,7 +1563,7 @@ fn weight_precision_config_and_builder_surfaces_agree() {
 
     let rules = [WeightPrecisionRule {
         pattern: NamePattern::Suffix("_exps.weight"),
-        target: GgmlType::Q8_0,
+        target: WireType::Q8_0,
     }];
 
     let via_builder = ServingConfig::default().with_weight_precision(&rules);

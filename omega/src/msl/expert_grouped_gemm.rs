@@ -3,7 +3,7 @@ use proxima_numeric::float_layout::FloatLayout;
 use super::*;
 
 /// A fused epilogue: the composed body and the operands it reads.
-pub(super) type GroupedEpilogue<'a> = (&'a ComposedBody, &'a [(NodeId, Layout, Option<Lookup>)]);
+pub(super) type GroupedEpilogue<'a> = (&'a ComposedBody, &'a [BoundOperand]);
 
 /// Token axes the expert-grouped kernel decomposes a flat token index into:
 /// `[sequence]` for one top-k slot per dispatch, `[sequence, selected]` for the
@@ -1072,7 +1072,7 @@ fn push_grouped_writeback(
     stages: &GroupedStages,
     element_type: &str,
     epilogue_body: &ComposedBody,
-    epilogue_operands: &[(NodeId, Layout, Option<Lookup>)],
+    epilogue_operands: &[BoundOperand],
 ) {
     let out_scalar = stages.out_tile.scalar;
     let output_axes = &geometry.output_axes;
@@ -1276,10 +1276,9 @@ fn grouped_row_tiles(resolved: &BoundOp, block: &TiledGemmBlock) -> u64 {
 ))]
 pub(crate) fn route_compaction_indirect_offset(
     resolved: &BoundOp,
-    packed_operands: &PackedOperands,
     knobs: &EmitKnobs,
 ) -> Option<usize> {
-    let quantized = operand_codecs(resolved, packed_operands);
+    let quantized = resolved.operand_formats().collect::<Vec<_>>();
     let block = grouped_block(resolved, &quantized, knobs)?;
     let slot = grouped_row_tiles(resolved, &block).checked_sub(1)?;
     Some(4 * (1 + 3 * slot as usize))
@@ -1622,15 +1621,14 @@ fn push_prepass_offsets(source: &mut String) {
 ))]
 pub(crate) fn route_prepass(
     resolved: &BoundOp,
-    packed_operands: &PackedOperands,
     numeric_policy: NumericPolicy,
     knobs: &EmitKnobs,
 ) -> Result<Option<([Kernel; 2], usize)>, EmitError> {
-    if !route_prepass_active(resolved, packed_operands, knobs) {
+    if !route_prepass_active(resolved, knobs) {
         return Ok(None);
     }
-    let kernel = emit(resolved, packed_operands, numeric_policy)?;
-    let quantized = operand_codecs(resolved, packed_operands);
+    let kernel = emit(resolved, numeric_policy)?;
+    let quantized = resolved.operand_formats().collect::<Vec<_>>();
     let Some(block) = grouped_block(resolved, &quantized, knobs) else {
         return Ok(None);
     };
@@ -1678,8 +1676,8 @@ fn grouped_block(resolved: &BoundOp, quantized: &[Option<Codec>], knobs: &EmitKn
     feature = "metal-grouped-gemm",
     any(test, all(feature = "metal", target_os = "macos"))
 ))]
-pub(crate) fn route_prepass_active(resolved: &BoundOp, packed_operands: &PackedOperands, knobs: &EmitKnobs) -> bool {
-    let quantized = operand_codecs(resolved, packed_operands);
+pub(crate) fn route_prepass_active(resolved: &BoundOp, knobs: &EmitKnobs) -> bool {
+    let quantized = resolved.operand_formats().collect::<Vec<_>>();
     grouped_block(resolved, &quantized, knobs).is_some()
 }
 
@@ -1690,7 +1688,6 @@ pub(crate) fn route_prepass_active(resolved: &BoundOp, packed_operands: &PackedO
 ))]
 pub(crate) fn route_compaction_indirect_offset(
     _resolved: &BoundOp,
-    _packed_operands: &PackedOperands,
     _knobs: &EmitKnobs,
 ) -> Option<usize> {
     None
@@ -1703,7 +1700,6 @@ pub(crate) fn route_compaction_indirect_offset(
 ))]
 pub(crate) fn route_prepass(
     _resolved: &BoundOp,
-    _packed_operands: &PackedOperands,
     _numeric_policy: NumericPolicy,
     _knobs: &EmitKnobs,
 ) -> Result<Option<([Kernel; 2], usize)>, EmitError> {
@@ -1717,7 +1713,6 @@ pub(crate) fn route_prepass(
 ))]
 pub(crate) fn route_prepass_active(
     _resolved: &BoundOp,
-    _packed_operands: &PackedOperands,
     _knobs: &EmitKnobs,
 ) -> bool {
     false
@@ -1732,10 +1727,9 @@ pub(crate) fn route_prepass_active(
 #[cfg(all(feature = "metal-grouped-gemm", any(test, all(feature = "metal", target_os = "macos"))))]
 pub(crate) fn route_compaction_key(
     resolved: &BoundOp,
-    packed_operands: &PackedOperands,
     knobs: &EmitKnobs,
 ) -> Option<(NodeId, i64, i64, u64, u64)> {
-    let quantized = operand_codecs(resolved, packed_operands);
+    let quantized = resolved.operand_formats().collect::<Vec<_>>();
     let block = grouped_block(resolved, &quantized, knobs)?;
     let lookup = resolved.operands()[block.weight].2.as_ref()?;
     let innermost_axis = *block.token_axes.last()?;
@@ -1751,7 +1745,6 @@ pub(crate) fn route_compaction_key(
 #[cfg(all(not(feature = "metal-grouped-gemm"), any(test, all(feature = "metal", target_os = "macos"))))]
 pub(crate) fn route_compaction_key(
     _resolved: &BoundOp,
-    _packed_operands: &PackedOperands,
     _knobs: &EmitKnobs,
 ) -> Option<(NodeId, i64, i64, u64, u64)> {
     None

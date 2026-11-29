@@ -57,9 +57,8 @@ mod imp {
         MTLComputeCommandEncoder, MTLComputePipelineState, MTLCreateSystemDefaultDevice, MTLDevice,
         MTLLibrary, MTLMathMode, MTLResourceOptions, MTLSize,
     };
-    use omega::PackedOperands;
-    use proxima_tensor::{BoundOp, BoundOpKind, CachedAttentionArithmetic, Layout, NodeId};
     use proxima_numeric::{DType, NumericPolicy};
+    use proxima_tensor::{BoundOp, BoundOpKind, CachedAttentionArithmetic, Layout, NodeId};
 
     const HEADS: usize = 8;
     const SIMD_WIDTH: u64 = 32;
@@ -107,7 +106,7 @@ mod imp {
                 extents: vec![1, 1, HEADS as u64, self.head_dim as u64],
                 kind: BoundOpKind::CachedAttention {
                     operands: (0..9)
-                        .map(|index| (NodeId(index), layout.clone(), None))
+                        .map(|index| (NodeId(index), layout.clone(), None, None))
                         .collect(),
                     query_rows: 1,
                     cached_key_rows: self.compiled_cached_rows as u64,
@@ -120,8 +119,11 @@ mod imp {
                     cached_lower_inclusive: self.lower,
                     new_upper_inclusive: 0,
                     arithmetic: CachedAttentionArithmetic::OnlineF32,
-                    attention_sink: false, planes: proxima_tensor::bind::ScorePlanes::Paired,
+                    attention_sink: false,
+                    planes: proxima_tensor::bind::ScorePlanes::Paired,
                 },
+                reduce_admits_tree: false,
+                reduce_folds_as_tree: false,
             }
         }
     }
@@ -409,7 +411,7 @@ mod imp {
     pub fn run() {
         let shape = Shape::from_env();
         let op = shape.op();
-        let kernel = omega::emit(&op, &PackedOperands::new(), NumericPolicy::llama_relaxed())
+        let kernel = omega::emit(&op, NumericPolicy::llama_relaxed())
             .expect("the decode split kernel emits");
         assert!(
             kernel.entry.ends_with("_ds"),

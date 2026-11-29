@@ -1,7 +1,8 @@
 use omega::bind_plan::{BindConfig, bind_plan, routed_contraction_input};
-use omega::{Codec, PackedOperands};
 use proxima_numeric::block_layout::BlockLayout;
-use proxima_numeric::{DType, FloatLayout, NumericPolicy};
+use proxima_numeric::{DType, FloatLayout, NumericFormat, NumericPolicy};
+use proxima_tensor::QuantizedBlock;
+use proxima_tensor::bind::LeafFormats;
 use proxima_tensor::map::{self, IndexMap};
 use proxima_tensor::{Executes, Extent, Keep, NodeId, Op, Reduce, ReduceInit, ScalarOp, spec};
 
@@ -46,13 +47,17 @@ fn routed_contraction_keeps_the_bound_producer_precision() {
         name: None,
     }));
     let shapes = proxima_tensor::infer(&program, &[]).expect("routed product infers");
-    let packed = PackedOperands::from([(NodeId(0), Codec::Block(packed_layout))]);
+    let blocks = [QuantizedBlock::Packed {
+        codec: NumericFormat::Q5K,
+        bytes: &[],
+    }];
+    let formats = LeafFormats::from_blocks(&program, &blocks);
     let strict = NumericPolicy::bit_exact();
     let bound = bind_plan(
         &program,
         &shapes,
         &[output],
-        &BindConfig::new(strict, true, &packed),
+        &BindConfig::new(strict, true, &formats),
         &Executes::CPU,
     )
     .expect("routed product binds");
@@ -72,7 +77,7 @@ fn routed_contraction_keeps_the_bound_producer_precision() {
 
     let rounded = bound.policy.with_input_rounding(true);
     let (_, input) =
-        routed_contraction_input(contraction, &bound.packed, &bound.operand_dtypes, rounded)
+        routed_contraction_input(contraction, &bound.operand_dtypes, rounded)
             .expect("routed input with explicit rounding");
     assert_eq!(input.stage(Some(requested)), requested);
 }

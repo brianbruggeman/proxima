@@ -9,7 +9,7 @@ use proxima_numeric::float_layout_codec;
 pub type BufferPools = (Vec<Vec<f32>>, Vec<Vec<f64>>);
 
 /// [`evaluate`]'s counterpart for a program with one `Q4_K`-quantized weight
-/// operand — the entry point that actually reaches [`matmul_q4k_f32`], which
+/// operand — the entry point that actually reaches the fused decode path, which
 /// [`evaluate`]/[`evaluate_parallel`] cannot: their `blocks: &[&[f32]]`
 /// parameter is f32-only by construction, so neither has anywhere to put a
 /// packed byte buffer. This function is that seam: [`Codec::Q4K`]
@@ -53,7 +53,7 @@ pub fn evaluate_quantized(
 
 /// [`evaluate_quantized`] with the CPU's `Q4_K`/`Q5_K`/`Q6_K` dots run
 /// through their exact dequantize-then-fold kernels
-/// ([`matmul_q4k_f32`]/`matmul_q5k_f32`/`matmul_q6k_f32`) rather than the
+/// (the one fused decode path, [`fused_decode_rows`]) rather than the
 /// `q{4,5,6}k-int8-dot` activation-quantized fast path those features
 /// default on. Exists so a cross-backend parity harness (Metal's kernels
 /// are exact against an f64 dequant reference) can compare against a CPU
@@ -261,7 +261,7 @@ pub(super) fn materialize_quantized_weights_read_by_non_primary_operands(
 /// a multi-position one, whose reshape no longer folds into the reduce, does.
 fn lone_operand_row_shape(computed: &BoundOp, declared: &[u64]) -> Option<(usize, usize)> {
     let lone = matches!(computed.kind, BoundOpKind::Elementwise { .. })
-        && matches!(computed.operands(), [(_, _, None)]);
+        && matches!(computed.operands(), [(_, _, None, _)]);
     match declared {
         [contraction, rows]
             if lone && reads_declared_axes_in_order(computed) && *contraction > 1 && *rows > 1 =>
@@ -277,7 +277,7 @@ fn lone_operand_row_shape(computed: &BoundOp, declared: &[u64]) -> Option<(usize
 /// transposes the leaf (the fused short-conv projection's input-by-output views) was
 /// declared in stored order, which the packed bytes already match.
 fn reads_declared_axes_in_order(computed: &BoundOp) -> bool {
-    let [(_, layout, None)] = computed.operands() else {
+    let [(_, layout, None, _)] = computed.operands() else {
         return false;
     };
     (0..computed.extents.len() as u16)
@@ -295,7 +295,7 @@ pub(super) fn non_primary_operand_reads<'resolved>(
         .iter()
         .filter(|computed| packed_gather_read(computed, Some(quantized_weights)).is_none())
         .flat_map(|computed| {
-            let sources: &[(NodeId, bind::Layout, Option<bind::Lookup>)] = match &computed.kind {
+            let sources: &[bind::BoundOperand] = match &computed.kind {
                 BoundOpKind::Elementwise { .. } | BoundOpKind::ElementwiseTwin { .. } => {
                     computed.operands()
                 }
@@ -460,7 +460,7 @@ pub fn evaluate_quantized_with_scratch_impl_with_fusion(
         (pools, validated_weight_nodes),
         expert_sources,
         (
-            exact_activations,
+            cpu_executes(exact_activations),
             fuse_cached_attention,
             true,
             NumericPolicy::bit_exact(),
@@ -493,7 +493,7 @@ pub fn evaluate_quantized_named_with_kernel_policy<'block>(
         scratch,
         expert_sources,
         (
-            exact_activations,
+            cpu_executes(exact_activations),
             true,
             true,
             NumericPolicy::bit_exact(),
@@ -522,7 +522,7 @@ pub fn evaluate_quantized_named_with_config<'block>(
         scratch,
         expert_sources,
         (
-            config.exact_activations,
+            cpu_executes(config.exact_activations),
             true,
             config.allow_fusion,
             config.numeric,
@@ -573,12 +573,12 @@ pub(super) struct StepInputs<'call> {
     quantized_weights: BTreeMap<NodeId, QuantizedBlock<'call>>,
 }
 
-fn evaluate_quantized_with_policy(
+pub(super) fn evaluate_quantized_with_policy(
     inputs: (&[Op], &[u64], &[QuantizedBlock<'_>], &[NodeId]),
     scratch: (&mut BufferPools, &mut Option<BTreeSet<NodeId>>),
     expert_sources: Option<&BTreeMap<NodeId, ExpertSource<'_>>>,
     options: (
-        bool,
+        Executes,
         bool,
         bool,
         NumericPolicy,
@@ -589,7 +589,7 @@ fn evaluate_quantized_with_policy(
     let (program, symbols, blocks, outputs) = inputs;
     let (pools, validated_weight_nodes) = scratch;
     let (
-        exact_activations,
+        executes,
         fuse_cached_attention,
         allow_fusion,
         numeric_policy,
@@ -645,7 +645,7 @@ fn evaluate_quantized_with_policy(
         inputs,
         pools,
         expert_sources,
-        (exact_activations, max_host_tensor_bytes),
+        (executes, max_host_tensor_bytes),
         #[cfg(feature = "instrument")]
         setup_ticks,
     )
@@ -740,7 +740,7 @@ pub(super) fn prepare_step(
         &shapes,
         &planning_outputs,
         options,
-        &quantized_weight_nodes,
+        &bind::LeafFormats::from_block_map(quantized_weights),
     )?;
     Ok(assemble_step(
         program,
@@ -751,47 +751,25 @@ pub(super) fn prepare_step(
     ))
 }
 
-/// The `Op::Input` nodes this step binds as packed (quantized) blocks -- the set
-/// [`BoundOpBuilder::packed_leaves`] needs so a composed activation feeding a
-/// packed reduction materializes instead of reaching
-/// `packed_reduce_activation_operand`'s refusal.
-///
-/// `blocks` is the per-`block_node_ids` slice the caller already validated
-/// length-exactly; a `Float32`/`Int32` carrier is not packed and stays out.
-#[must_use]
-pub(super) fn packed_leaf_nodes(program: &[Op], blocks: &[QuantizedBlock<'_>]) -> BTreeSet<NodeId> {
-    block_node_ids(program)
-        .into_iter()
-        .zip(blocks)
-        .filter(|(_, block)| {
-            matches!(
-                block,
-                QuantizedBlock::Packed { .. } | QuantizedBlock::PackedStrided { .. }
-            )
-        })
-        .map(|(node, _)| node)
-        .collect()
-}
-
 pub(super) fn bind_step_ops(
     program: &[Op],
     shapes: &shape::Shapes,
     planning_outputs: &[NodeId],
     options: StepOptions,
-    packed_leaves: &BTreeSet<NodeId>,
+    leaf_formats: &bind::LeafFormats,
 ) -> Result<Vec<BoundOp>, TensorError> {
     if options.allow_fusion {
-        bind::bind_with_fusion_and_packed_leaves(
+        bind::bind_with_fusion_and_leaf_formats(
             program,
             shapes,
             planning_outputs,
             options.fuse_cached_attention,
             options.numeric_policy,
-            packed_leaves,
+            leaf_formats,
             &Executes::CPU,
         )
     } else {
-        bind::bind_unfused(program, shapes, planning_outputs, options.numeric_policy)
+        bind::bind_unfused(program, shapes, planning_outputs, options.numeric_policy, leaf_formats)
     }
 }
 
@@ -803,9 +781,8 @@ pub(super) fn assemble_step(
     numeric_policy: NumericPolicy,
 ) -> StepPrepared {
     let (shapes, root, effective_outputs, planning_outputs) = request;
-    let quantized_weight_nodes: BTreeSet<NodeId> = quantized_weights.keys().copied().collect();
     let mut resolved = unadjusted.clone();
-    bind::correct_materialized_packed_matmul_layouts(&mut resolved, &quantized_weight_nodes);
+    bind::correct_materialized_packed_matmul_layouts(&mut resolved);
     let remaining_weights: BTreeMap<NodeId, QuantizedBlock> = quantized_weights
         .iter()
         .map(|(node, block)| (*node, *block))
@@ -900,11 +877,11 @@ pub(super) fn run_prepared_step(
     inputs: StepInputs<'_>,
     pools: &mut BufferPools,
     expert_sources: Option<&BTreeMap<NodeId, ExpertSource<'_>>>,
-    mode: (bool, Option<u64>),
+    mode: (Executes, Option<u64>),
     #[cfg(feature = "instrument")] setup_ticks: u64,
 ) -> Result<Evaluated, TensorError> {
     let (free_buffers, wide_pool) = pools;
-    let (exact_activations, max_host_tensor_bytes) = mode;
+    let (executes, max_host_tensor_bytes) = mode;
     let StepInputs {
         mut buffers,
         quantized_weights,
@@ -1006,7 +983,7 @@ pub(super) fn run_prepared_step(
     let mut position = 0usize;
     while position < resolved.len() {
         #[cfg(feature = "cohort-staged-graph")]
-        if !exact_activations
+        if executes.forms.contains(Form::ActivationQuantizedDot)
             && activation_layouts.is_empty()
             && let Some(session_ref) = session.as_ref()
         {
@@ -1121,7 +1098,7 @@ pub(super) fn run_prepared_step(
                     Some(&quantized_weights),
                     expert_sources,
                     session.as_ref(),
-                    exact_activations,
+                    executes,
                     &mut output,
                     Some(&mut gdn_state),
                     Some(&mut moe_topk_extra),
@@ -1205,7 +1182,7 @@ pub(super) fn run_prepared_step(
                     computed
                         .operands()
                         .iter()
-                        .map(|(node, _, _)| {
+                        .map(|(node, _, _, _)| {
                             let buffer = buffers[node.0 as usize].as_deref();
                             (
                                 *node,
@@ -1445,19 +1422,19 @@ pub fn cpu_tensor_reserved_bytes(
     } else {
         outputs.to_vec()
     };
-    let packed_leaves = packed_leaf_nodes(program, &blocks);
+    let leaf_formats = bind::LeafFormats::from_blocks(program, &blocks);
     let resolved = if config.allow_fusion {
-        bind::bind_with_fusion_and_packed_leaves(
+        bind::bind_with_fusion_and_leaf_formats(
             program,
             &shapes,
             &effective_outputs,
             true,
             config.numeric,
-            &packed_leaves,
+            &leaf_formats,
             &Executes::CPU,
         )?
     } else {
-        bind::bind_unfused(program, &shapes, &effective_outputs, config.numeric)?
+        bind::bind_unfused(program, &shapes, &effective_outputs, config.numeric, &leaf_formats)?
     };
     cpu_tensor_envelope(
         program,
@@ -1489,19 +1466,19 @@ fn validate_host_tensor_budget(
             return Err(TensorError::UnknownOutput(*output));
         }
     }
-    let packed_leaves = packed_leaf_nodes(program, blocks);
+    let leaf_formats = bind::LeafFormats::from_blocks(program, blocks);
     let resolved = if allow_fusion {
-        bind::bind_with_fusion_and_packed_leaves(
+        bind::bind_with_fusion_and_leaf_formats(
             program,
             shapes,
             &effective_outputs,
             true,
             numeric_policy,
-            &packed_leaves,
+            &leaf_formats,
             &Executes::CPU,
         )?
     } else {
-        bind::bind_unfused(program, shapes, &effective_outputs, numeric_policy)?
+        bind::bind_unfused(program, shapes, &effective_outputs, numeric_policy, &leaf_formats)?
     };
     let minimum = cpu_tensor_envelope(program, shapes, blocks, &effective_outputs, &resolved, &[])?;
     if minimum > limit {
@@ -1587,11 +1564,11 @@ fn cpu_tensor_envelope(
     let mut maximum_workspace = 0_u64;
     for bound in resolved {
         let distinct_reduce_sources = matches!(&bound.kind, BoundOpKind::Reduce { .. })
-            && bound.operands().first().is_some_and(|(first_node, _, _)| {
+            && bound.operands().first().is_some_and(|(first_node, _, _, _)| {
                 bound
                     .operands()
                     .iter()
-                    .any(|(node, _, _)| node != first_node)
+                    .any(|(node, _, _, _)| node != first_node)
             });
         if distinct_reduce_sources {
             return Err(TensorError::NotLowerable {
@@ -1603,7 +1580,7 @@ fn cpu_tensor_envelope(
             || bound
                 .operands()
                 .iter()
-                .any(|(_, _, lookup)| lookup.is_some())
+                .any(|(_, _, lookup, _)| lookup.is_some())
         {
             return Err(TensorError::NotLowerable {
                 node: bound.node,
@@ -1657,7 +1634,7 @@ fn cpu_tensor_envelope(
                 if out_scatter.is_some()
                     || epilogue_operands
                         .iter()
-                        .any(|(_, _, lookup)| lookup.is_some())
+                        .any(|(_, _, lookup, _)| lookup.is_some())
                 {
                     return Err(TensorError::NotLowerable {
                         node: bound.node,
@@ -2030,7 +2007,7 @@ pub(super) fn evaluate_pooled(
                 let mut output = take_or_allocate(free_buffers, computed.output_len());
                 #[cfg(feature = "instrument")]
                 drop(alloc_site_guard);
-                run_node_into(computed, &buffers, None, None, None, false, &mut output)?;
+                run_node_into(computed, &buffers, None, None, None, cpu_executes(false), &mut output)?;
                 #[cfg(feature = "instrument")]
                 record_bound_op_operand_access(computed, &buffers);
                 Some(output)
@@ -2461,7 +2438,7 @@ pub(super) fn evaluate_node_parallel<B: Deref<Target = [f32]> + Sync>(
                 None,
                 None,
                 None,
-                false,
+                cpu_executes(false),
                 &mut output,
                 Some(&mut gdn_state),
                 Some(&mut moe_topk_extra),
@@ -2556,7 +2533,7 @@ pub(super) fn run_chunks_threaded<B: Deref<Target = [f32]> + Sync>(
     if chunks.len() < 2 {
         return match (chunks.first(), slices.into_iter().next()) {
             (Some(chunk), Some(slice)) => {
-                run_node_into(chunk, buffers, None, None, None, false, slice)
+                run_node_into(chunk, buffers, None, None, None, cpu_executes(false), slice)
             }
             _ => Ok(()),
         };
@@ -2739,7 +2716,7 @@ pub(super) fn claim_and_run<B: Deref<Target = [f32]> + Sync>(
         let chunk_start = instrument::read_ticks();
         #[cfg(feature = "instrument")]
         let cpu_start = instrument::thread_cpu_nanos();
-        let outcome = run_node_into(chunk, chunk_buffers, None, None, None, false, chunk_output);
+        let outcome = run_node_into(chunk, chunk_buffers, None, None, None, cpu_executes(false), chunk_output);
         #[cfg(feature = "instrument")]
         {
             let chunk_ticks = instrument::elapsed_ticks(chunk_start);

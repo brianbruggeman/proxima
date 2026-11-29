@@ -55,15 +55,16 @@ mod imp {
     type MetalBuffer = Retained<ProtocolObject<dyn MTLBuffer>>;
     type ChainOutputs = HashMap<u32, MetalBuffer>;
 
-    // `Kernel`/`PackedOperands`/`emit` renamed on import: this file's own
+    // `Kernel`/`emit` renamed on import (a bound operand carries its own format, stamped at
+    // bind from `LeafFormats::from_blocks`, so no packed-operand map is passed to `emit`): this file's own
     // hand-parsed `GridSpec`/`Binding` (read from `<node>.grid.txt` text,
     // `struct GridSpec`/`enum Binding` above) share a name with `omega`'s own
     // types of the same purpose -- the library path below never constructs
     // `omega::Binding`/`omega::GridSpec` by name, only reads fields off the
     // `Kernel` value `omega_emit` returns, so no alias is needed for those two.
-    use omega::{PackedOperands, emit as omega_emit};
-    use proxima_tensor::{BoundOp, BoundOpKind, Layout, NodeId};
+    use omega::emit as omega_emit;
     use proxima_numeric::{DType, NumericPolicy};
+    use proxima_tensor::{BoundOp, BoundOpKind, Layout, NodeId};
 
     // the OFF chain's dispatch order is read from `<nodes_dir>/manifest.txt`
     // (`attn_node_dump`'s emission order = the production plan's node order
@@ -592,6 +593,7 @@ mod imp {
                             strides: vec![attention_rows as i64, 1].into(),
                         },
                         None,
+                        None,
                     ),
                     (
                         NodeId(order[5]),
@@ -600,6 +602,7 @@ mod imp {
                             strides: vec![1i64].into(),
                         },
                         None,
+                        None,
                     ),
                     (
                         NodeId(new_value_id),
@@ -607,6 +610,7 @@ mod imp {
                             base: 0,
                             strides: vec![0i64, 1].into(),
                         },
+                        None,
                         None,
                     ),
                 ],
@@ -619,13 +623,11 @@ mod imp {
                 attention_rows: attention_rows as u64,
                 head_dim: head_dim as u64,
             },
+            reduce_admits_tree: false,
+            reduce_folds_as_tree: false,
         };
-        let kernel = omega_emit(
-            &bound_op,
-            &PackedOperands::new(),
-            NumericPolicy::llama_relaxed(),
-        )
-        .unwrap_or_else(|error| panic!("omega::emit(CachedSoftmaxWeights) failed: {error:?}"));
+        let kernel = omega_emit(&bound_op, NumericPolicy::llama_relaxed())
+            .unwrap_or_else(|error| panic!("omega::emit(CachedSoftmaxWeights) failed: {error:?}"));
         if let Ok(dump_dir) = std::env::var("SOFTMAX_DUMP_DIR") {
             let _ = std::fs::write(
                 format!("{dump_dir}/{ctx_label}_dispatched.metal"),
@@ -1437,6 +1439,7 @@ kernel void k_softmax_fused(
                                 strides: vec![group_count as i64, 1].into(),
                             },
                             None,
+                            None,
                         ),
                         (
                             NodeId(order[5]),
@@ -1445,6 +1448,7 @@ kernel void k_softmax_fused(
                                 strides: vec![1i64].into(),
                             },
                             None,
+                            None,
                         ),
                         (
                             NodeId(in127_id),
@@ -1452,6 +1456,7 @@ kernel void k_softmax_fused(
                                 base: 0,
                                 strides: vec![0i64, 1].into(),
                             },
+                            None,
                             None,
                         ),
                     ],
@@ -1464,13 +1469,13 @@ kernel void k_softmax_fused(
                     attention_rows: group_count as u64,
                     head_dim: dim_count as u64,
                 },
+                reduce_admits_tree: false,
+                reduce_folds_as_tree: false,
             };
-            let kernel = omega_emit(
-                &bound_op,
-                &PackedOperands::new(),
-                NumericPolicy::llama_relaxed(),
-            )
-            .unwrap_or_else(|error| panic!("omega::emit(CachedSoftmaxWeights) failed: {error:?}"));
+            let kernel =
+                omega_emit(&bound_op, NumericPolicy::llama_relaxed()).unwrap_or_else(|error| {
+                    panic!("omega::emit(CachedSoftmaxWeights) failed: {error:?}")
+                });
             let library = compile_library(device, &kernel.source, math_mode);
             let pipeline = pipeline_from_library(device, &library, &kernel.entry);
             let uniforms = shared_buffer(device, &(kernel.grid.threads as i64).to_le_bytes());

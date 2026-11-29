@@ -5,7 +5,7 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use proxima_numeric::block_layout::BlockLayout;
-use proxima_tensor::{BoundOp, BoundOpKind, Keep, Layout, NodeId, ReduceInit, ScalarOp, StepArg};
+use proxima_tensor::{BoundOp, BoundOpKind, Executes, Keep, Layout, NodeId, ReduceInit, ScalarOp, StepArg, granted_limits};
 use proxima_numeric::{DType, NumericPolicy};
 
 use super::block_dot::{BlockDot, ChunkTerms, DOT_ELEMENTS, block_dot_i8};
@@ -132,7 +132,7 @@ fn activation_follows_gather(
     activation: &Layout,
     held: Option<&BlockLayout>,
 ) -> bool {
-    let (Some(held), Some((_, _, Some(lookup)))) = (held, resolved.operands().get(weight_slot)) else {
+    let (Some(held), Some((_, _, Some(lookup), _))) = (held, resolved.operands().get(weight_slot)) else {
         return false;
     };
     let block_elements = i64::from(held.elements);
@@ -148,8 +148,10 @@ pub(super) fn staged_matvec_plan(
     quantized: &[Option<Codec>],
     numeric_policy: NumericPolicy,
     device: EmitDevice,
+    grant: &Executes,
 ) -> Option<StagedMatvec> {
-    if !numeric_policy.activation_quantization || resolved.dtype != DType::FLOAT32 {
+    let limits = granted_limits(numeric_policy, grant)?;
+    if resolved.dtype != DType::FLOAT32 {
         return None;
     }
     let BoundOpKind::Reduce {
@@ -190,7 +192,7 @@ pub(super) fn staged_matvec_plan(
         .map(|dim| resolved.extents.get(usize::from(*dim)).copied())
         .collect::<Option<_>>()?;
     let reduction: u64 = reduce_extents.iter().product();
-    let (_, activation_layout, _) = operands.get(activation_slot)?;
+    let (_, activation_layout, _, _) = operands.get(activation_slot)?;
     let varying_axes = varying_activation_axes(resolved, output_axes, activation_layout);
     let shared_by_every_row = varying_axes.is_empty();
     let activation_per_slot = !shared_by_every_row
@@ -210,8 +212,8 @@ pub(super) fn staged_matvec_plan(
         gather.is_some() && lean_gather_admissible(resolved, &weight_only)
     };
     let stageable = reduction > 0
-        && output_total <= u64::from(u32::MAX)
-        && reduction <= MAX_STAGED_REDUCTION
+        && output_total <= limits.output_total_max
+        && reduction <= limits.max_reduction
         && reduction.is_multiple_of(dot.elements as u64);
     (is_product
         && stageable
@@ -385,7 +387,7 @@ fn push_stage(source: &mut String, plan: &StagedMatvec) {
 fn push_row_setup(source: &mut String, resolved: &BoundOp, plan: &StagedMatvec, output_axes: &[u16]) {
     let rows = plan.rows;
     let weight_slot = plan.weight_slot;
-    let (_, weight_layout, _) = &resolved.operands()[weight_slot];
+    let (_, weight_layout, _, _) = &resolved.operands()[weight_slot];
     for index in 0..output_axes.len() {
         source.push_str(&format!("    long long coord{index}_rows[{rows}];\n"));
     }
@@ -450,7 +452,7 @@ fn push_activation_row_base(source: &mut String, resolved: &BoundOp, plan: &Stag
         return;
     };
     let activation_slot = plan.activation_slot;
-    let (_, activation_layout, _) = &resolved.operands()[activation_slot];
+    let (_, activation_layout, _, _) = &resolved.operands()[activation_slot];
     source.push_str("        long long act_row_element = 0;\n");
     for (index, axis) in varying_activation_axes(resolved, output_axes, activation_layout)
         .iter()
@@ -696,7 +698,7 @@ pub(super) fn staged_prepass(
         expected: "kernel signature",
         found: "source without an extern entry",
     })?;
-    let (activation_node, _, _) = &resolved.operands()[plan.activation_slot];
+    let (activation_node, _, _, _) = &resolved.operands()[plan.activation_slot];
     let activation_slot = plan.activation_slot;
     let body = if plan.contiguous_activation { contiguous_prepass_body(plan) } else { strided_prepass_body(plan) };
     let source = format!(

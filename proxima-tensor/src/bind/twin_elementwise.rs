@@ -4,7 +4,7 @@ type OperandKey = (NodeId, i64, Vec<i64>);
 
 type SiblingKey = (Vec<u64>, Vec<OperandKey>);
 
-fn operand_key(operand: &(NodeId, Layout, Option<Lookup>)) -> OperandKey {
+fn operand_key(operand: &BoundOperand) -> OperandKey {
     (operand.0, operand.1.base, operand.1.strides.to_vec())
 }
 
@@ -19,7 +19,7 @@ fn sibling_key(bound: &BoundOp, index_nodes: &BTreeSet<NodeId>) -> Option<Siblin
     };
     if operands.len() < 2
         || index_nodes.contains(&bound.node)
-        || operands.iter().any(|(_, _, lookup)| lookup.is_some())
+        || operands.iter().any(|(_, _, lookup, _)| lookup.is_some())
     {
         return None;
     }
@@ -90,6 +90,8 @@ fn merge_siblings(first: &BoundOp, second: &BoundOp) -> Option<BoundOp> {
             twin_node: second.node,
             twin_body,
         },
+        reduce_admits_tree: false,
+        reduce_folds_as_tree: false,
     })
 }
 
@@ -176,6 +178,8 @@ impl BoundOp {
                 body: body.clone(),
                 operands: operands.clone(),
             },
+            reduce_admits_tree: false,
+            reduce_folds_as_tree: false,
         };
         Some((half(self.node, body), half(*twin_node, twin_body)))
     }

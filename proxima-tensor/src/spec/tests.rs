@@ -3045,7 +3045,13 @@ fn matmul_q4k_active(weights: &[u8], rows: usize, activation: &[f32]) -> alloc::
     }
     #[cfg(not(feature = "q4k-int8-dot"))]
     {
-        crate::cpu::matmul_q4k_f32(weights, rows, activation).expect("packed q4k matmul evaluates")
+        let format = proxima_gguf::types::GgmlType::Q4_K
+            .numeric_format()
+            .expect("the wire type names a packed format");
+        let plan = proxima_numeric::DecodePlan::new(&format, |_| true)
+            .expect("the wire type lowers to a plan");
+        crate::cpu::fused_decode_rows(&plan, weights, rows, activation, 1)
+            .expect("packed q4k matmul evaluates")
     }
 }
 
@@ -8687,7 +8693,7 @@ fn the_rule_census_reconciles_against_the_measured_mistral_forward_split() {
                 let operands = op.operands();
                 let is_two_operand = operands
                     .first()
-                    .is_some_and(|(first, _, _)| operands.iter().any(|(node, _, _)| node != first));
+                    .is_some_and(|(first, _, _, _)| operands.iter().any(|(node, _, _, _)| node != first));
                 if is_two_operand {
                     reduce_two_operand += 1;
                 } else {
@@ -16488,7 +16494,7 @@ mod gemma4_synthetic_parity {
                     alloc::vec![count as i64 * rows_per_query, rows_per_query, 1],
                     alloc::vec![(KV_HEADS * HEAD_DIM) as i64, 0, 1],
                 ];
-                for ((_, layout, _), expected_strides) in operands.iter().zip(&expected) {
+                for ((_, layout, _, _), expected_strides) in operands.iter().zip(&expected) {
                     assert_eq!(layout.strides.to_vec(), *expected_strides);
                 }
             }

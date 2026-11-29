@@ -33,20 +33,21 @@ use proxima_gguf::MetadataValue;
 use proxima_gguf::pipe::ParsedGguf;
 #[cfg(feature = "std")]
 use proxima_gguf::quant::QuantError;
-use proxima_gguf::quant::dispatch;
-#[cfg(feature = "std")]
-use proxima_gguf::quant::{bf16, f16};
-#[cfg(feature = "std")]
-use proxima_gguf::quant::{q2_k, q4_0};
-#[cfg(feature = "std")]
-use proxima_gguf::quant::{q3_k, q4_k, q5_k, q6_k, q8_0};
 #[cfg(feature = "std")]
 use proxima_gguf::restack::{discover_experts, plan_stack, restack_into};
 use proxima_gguf::tensor::TensorInfo;
+#[cfg(feature = "std")]
 use proxima_gguf::types::GgmlType;
 #[cfg(feature = "std")]
 use proxima_tensor::op::Op;
 use proxima_tensor::spec::{ModelDescriptor, RecurrenceConfig, RopePairing};
+
+use proxima_numeric::NumericError;
+#[cfg(feature = "std")]
+use proxima_numeric::NumericFormat;
+use proxima_numeric::decode::decode_blocks;
+#[cfg(feature = "std")]
+use proxima_numeric::encode::encode_blocks;
 
 use crate::error::InteropError;
 #[cfg(all(feature = "std", feature = "instrument"))]
@@ -76,37 +77,17 @@ pub fn gguf_tensor_as_f32(
     let data = &file_bytes[range.start as usize..range.end as usize];
     let element_count = tensor.element_count() as usize;
 
-    match tensor.ggml_type {
-        GgmlType::F32 => Ok(reinterpret_f32(data)),
-        other if other.is_quantized() => {
-            let mut output = vec![0.0f32; element_count];
-            dispatch::dequantize(other, data, &mut output).map_err(|error| match error {
-                proxima_gguf::quant::QuantError::UnsupportedCodec { .. } => {
-                    InteropError::UnrepresentableGgmlType {
-                        tensor: tensor.name.clone(),
-                        ggml_type: other,
-                    }
-                }
-                other => InteropError::Quant(other),
-            })?;
-            Ok(output)
-        }
-        // The quantize pipe's `Bf16` preset (`crate::quantize`) writes real
-        // GGUF tensors at these two types -- unreachable from a real
-        // llama.cpp-produced checkpoint (this module's own doc, "no GGUF
-        // checkpoint this crate has evaluated stores F16/Bf16 weights"),
-        // but a genuinely valid GGUF byte layout this reader must not
-        // reject just because no prior fixture happened to exercise it.
-        GgmlType::F16 | GgmlType::Bf16 => {
-            let mut output = vec![0.0f32; element_count];
-            dispatch::dequantize(tensor.ggml_type, data, &mut output)?;
-            Ok(output)
-        }
-        other => Err(InteropError::UnrepresentableGgmlType {
-            tensor: tensor.name.clone(),
-            ggml_type: other,
-        }),
-    }
+    let unrepresentable = || InteropError::UnrepresentableGgmlType {
+        tensor: tensor.name.clone(),
+        ggml_type: tensor.ggml_type,
+    };
+    let format = tensor.ggml_type.numeric_format().ok_or_else(unrepresentable)?;
+    let mut output = vec![0.0f32; element_count];
+    decode_blocks(&format, data, &mut output).map_err(|error| match error {
+        NumericError::NoDecoder { .. } => unrepresentable(),
+        other => InteropError::Numeric(other),
+    })?;
+    Ok(output)
 }
 
 /// Zero-copy counterpart to [`gguf_tensor_as_f32`] for a k-quant tensor, or
@@ -147,7 +128,7 @@ pub fn gguf_tensor_as_f32(
 /// for a 2D projection weight (see `transpose_out_in_to_in_out` in this
 /// crate's real-forward-pass test): a packed [`proxima_tensor::cpu::QuantizedBlock`]
 /// bypasses the interpreter's strided operand machinery entirely -- the
-/// `proxima_tensor::cpu::matmul_q4k_f32` family walks `weights` as `rows`
+/// fused decode path walks `weights` as `rows`
 /// contiguous per-row byte chunks and dot-products each row against the
 /// activation directly, so it only ever needs GGUF's native on-disk
 /// row-major `[out, in]` layout, the layout this function hands through
@@ -337,6 +318,7 @@ pub(crate) fn checkpoint_qkv_biases(
     Ok(any)
 }
 
+#[cfg(feature = "std")]
 pub(crate) fn reinterpret_f32(data: &[u8]) -> Vec<f32> {
     data.as_chunks::<4>()
         .0
@@ -1447,28 +1429,20 @@ pub(crate) fn codec_to_ggml_type(codec: Codec) -> Result<GgmlType, InteropError>
     })
 }
 
-/// Whether [`recode_tensor`] can encode `target`. The ticket's own list: the
-/// eight shipped block/float encoders plus `F32` (an identity encode). A
-/// target outside this set must surface as
-/// [`InteropError::UnsupportedWeightPrecisionTarget`] at the bind, never as a
-/// silent no-op, so config lowering and the allocator consult this before
-/// emitting a rule.
+/// Whether [`recode_tensor`] can encode `format`: one zero block of
+/// `elements_per_block()` through [`proxima_numeric::encode::encode_blocks`],
+/// so the format's own encoder answers and no list is kept. Only
+/// [`NumericError::UnsupportedEncode`] means "no encoder"; a format that
+/// encodes but rejects this probe for another reason still has an encoder.
+/// Config lowering and the allocator consult this before emitting a rule.
 #[cfg(feature = "std")]
 #[must_use]
-pub fn target_has_encoder(target: GgmlType) -> bool {
-    matches!(
-        codec_from_ggml_type(target),
-        Some(
-            Codec::Float32
-                | Codec::Q8_0
-                | Codec::Q4K
-                | Codec::Q5K
-                | Codec::Q6K
-                | Codec::Q3K
-                | Codec::Q4_0
-                | Codec::Float16
-                | Codec::BFloat16
-        )
+pub fn target_has_encoder(format: &NumericFormat) -> bool {
+    let values = vec![0.0; usize::from(format.elements_per_block())];
+    let mut out = vec![0_u8; usize::from(format.bytes_per_block())];
+    !matches!(
+        encode_blocks(format, &values, &mut out),
+        Err(NumericError::UnsupportedEncode { .. })
     )
 }
 
@@ -1483,8 +1457,12 @@ pub(crate) fn codec_byte_len_for(
     codec: Codec,
     element_count: usize,
 ) -> Result<usize, InteropError> {
-    let layout = codec_to_ggml_type(codec)?.wire_shape();
-    Ok((element_count as u64 / layout.block_elements * layout.block_bytes) as usize)
+    codec.packed_len(element_count).ok_or(InteropError::Numeric(
+        NumericError::InvalidGeometry {
+            format: crate::error::codec_name(codec),
+            reason: "element count is not a whole number of blocks",
+        },
+    ))
 }
 
 /// A learned 1-D scale (RMSNorm weight) or any other non-matmul dense leaf.
@@ -1682,9 +1660,9 @@ fn bind_dense_with<'file>(
 /// raw-packed `F32` operand binds as a plain buffer,
 /// `proxima_tensor::cpu::evaluate_quantized_with_scratch`'s own `QuantizedBlock::Float32`
 /// arm, never entering `run_reduce_quantized`'s bypass) nor the GPU driver
-/// (`omega::metal.rs`'s own `packed_operands_of` explicitly excludes
-/// `QuantizedBlock::Float32` from the node set `correct_packed_matmul_layouts`
-/// corrects) has any mechanism that rewrites a packed `F32` matmul operand's
+/// (the format stamped on each bound operand at bind from
+/// `LeafFormats::from_blocks` carries no packed codec for
+/// `QuantizedBlock::Float32`, so `correct_packed_matmul_layouts` never corrects it) has any mechanism that rewrites a packed `F32` matmul operand's
 /// `Layout` from GGUF's native `[out, in]` to the `[in, out]` every consuming
 /// `IndexMap` declares. So `F32` always takes the dequantize-then-transpose
 /// path (`transpose_out_in_to_in_out`) instead, the same as any other
@@ -2009,89 +1987,16 @@ fn emit_weight_recoded(
     );
 }
 
-/// [`recode_tensor`]'s encode dispatch -- one arm per
-/// [`Codec`] variant, each backed by a real
-/// [`proxima_gguf::quant`] `quantize` function. Takes [`Codec`]
-/// rather than [`GgmlType`] so every arm is a codec [`proxima_gguf::quant`]
-/// actually ships an encoder for -- the type itself rules out the
-/// no-encoder case [`codec_from_ggml_type`] already filtered,
-/// instead of this function re-deciding it with an unreachable arm.
+/// [`recode_tensor`]'s encode: the format's own encoder in
+/// [`proxima_numeric::encode::encode_blocks`], so no format is named here.
+/// A format with no encoder surfaces as [`NumericError::UnsupportedEncode`].
 #[cfg(feature = "std")]
 pub(crate) fn quantize_to_kind(
     kind: Codec,
     decoded: &[f32],
     output: &mut [u8],
-) -> Result<(), QuantError> {
-    match kind {
-        Codec::Float32 => write_f32_le(decoded, output),
-        Codec::Q8_0 => q8_0::quantize(decoded, output),
-        Codec::Q4K => q4_k::quantize(decoded, output),
-        Codec::Q5K => q5_k::quantize(decoded, output),
-        Codec::Q6K => q6_k::quantize(decoded, output),
-        Codec::Q3K => q3_k::quantize(decoded, output),
-        Codec::Q4_0 => q4_0::quantize(decoded, output),
-        Codec::Float16 => f16::quantize(decoded, output),
-        Codec::BFloat16 => bf16::quantize(decoded, output),
-        Codec::Q2K => q2_k::quantize(decoded, output),
-        // `proxima_gguf::quant::q5_1` ships `dequantize`/`dequantize_block`
-        // only -- see `Codec::Q5_1`'s own doc. Reachable only via
-        // `recode_tensor`'s `weight_precision` TARGET direction (the
-        // load-time packed check never calls this function); errors instead
-        // of silently mis-encoding.
-        Codec::Q5_1 => Err(QuantError::UnsupportedCodec { codec: "q5_1" }),
-        // `proxima_gguf::quant::q5_0` ships `dequantize`/`dequantize_block`
-        // only -- see `Codec::Q5_0`'s own doc. Same reasoning as
-        // `Codec::Q5_1`'s arm just above.
-        Codec::Q5_0 => Err(QuantError::UnsupportedCodec { codec: "q5_0" }),
-        // None of these 18 ship a `proxima_gguf::quant` encoder (or, for
-        // most, a decoder either) -- recognized identity-wise (GPU select,
-        // sidecar wire tag) but not a `recode_tensor` target/source yet.
-        Codec::Q4_1 => Err(QuantError::UnsupportedCodec { codec: "q4_1" }),
-        Codec::Q8_1 => Err(QuantError::UnsupportedCodec { codec: "q8_1" }),
-        Codec::Q8_1Grouped => Err(QuantError::UnsupportedCodec {
-            codec: "q8_1_grouped",
-        }),
-        Codec::Q8K => Err(QuantError::UnsupportedCodec { codec: "q8_k" }),
-        Codec::Iq1S => Err(QuantError::UnsupportedCodec { codec: "iq1_s" }),
-        Codec::Iq1M => Err(QuantError::UnsupportedCodec { codec: "iq1_m" }),
-        Codec::Iq2Xxs => Err(QuantError::UnsupportedCodec { codec: "iq2_xxs" }),
-        Codec::Iq2Xs => Err(QuantError::UnsupportedCodec { codec: "iq2_xs" }),
-        Codec::Iq2S => Err(QuantError::UnsupportedCodec { codec: "iq2_s" }),
-        Codec::Iq3Xxs => Err(QuantError::UnsupportedCodec { codec: "iq3_xxs" }),
-        Codec::Iq3S => Err(QuantError::UnsupportedCodec { codec: "iq3_s" }),
-        Codec::Iq4Nl => Err(QuantError::UnsupportedCodec { codec: "iq4_nl" }),
-        Codec::Iq4Xs => Err(QuantError::UnsupportedCodec { codec: "iq4_xs" }),
-        Codec::Tq10 => Err(QuantError::UnsupportedCodec { codec: "tq1_0" }),
-        Codec::Tq20 => Err(QuantError::UnsupportedCodec { codec: "tq2_0" }),
-        Codec::Mxfp4 => Err(QuantError::UnsupportedCodec { codec: "mxfp4" }),
-        Codec::Nvfp4 => Err(QuantError::UnsupportedCodec { codec: "nvfp4" }),
-        Codec::Q1_0 => Err(QuantError::UnsupportedCodec { codec: "q1_0" }),
-        Codec::Q2_0 => Err(QuantError::UnsupportedCodec { codec: "q2_0" }),
-        Codec::Pq2_0 => Err(QuantError::UnsupportedCodec { codec: "pq2_0" }),
-        Codec::Ptq1_0 => Err(QuantError::UnsupportedCodec { codec: "ptq1_0" }),
-        Codec::BFloat8 => Err(QuantError::UnsupportedCodec { codec: "bf8" }),
-        Codec::Bf8E5M2 => Err(QuantError::UnsupportedCodec { codec: "bf8_e5m2" }),
-        Codec::Bf4E2M1 => Err(QuantError::UnsupportedCodec { codec: "bf4_e2m1" }),
-        Codec::Fp6E3M2 => Err(QuantError::UnsupportedCodec { codec: "fp6_e3m2" }),
-        _ => Err(QuantError::UnsupportedCodec {
-            codec: codec_name_suffix(kind),
-        }),
-    }
-}
-
-#[cfg(feature = "std")]
-fn write_f32_le(decoded: &[f32], output: &mut [u8]) -> Result<(), QuantError> {
-    if output.len() != decoded.len() * 4 {
-        return Err(QuantError::OutputSizeMismatch {
-            found: output.len(),
-            expected: decoded.len() * 4,
-        });
-    }
-    let (chunks, _) = output.as_chunks_mut::<4>();
-    for (chunk, value) in chunks.iter_mut().zip(decoded) {
-        *chunk = value.to_le_bytes();
-    }
-    Ok(())
+) -> Result<(), NumericError> {
+    encode_blocks(&kind, decoded, output).map(|_| ())
 }
 
 /// Binds `gate_name`/`up_name` (`blk.{layer}.ffn_gate.weight`/
@@ -3111,7 +3016,11 @@ mod moe_memory_shape {
 
         let activation: alloc::vec::Vec<f32> =
             expert_values(999).into_iter().take(IN_DIM).collect();
-        let gathered = proxima_tensor::cpu::matmul_q4k_f32(expert_slice, OUT_DIM, &activation)
+        let format = proxima_gguf::types::GgmlType::Q4_K
+            .numeric_format()
+            .expect("the wire type names a packed format");
+        let plan = proxima_numeric::DecodePlan::new(&format, |_| true).expect("the format lowers to a plan");
+        let gathered = proxima_tensor::cpu::fused_decode_rows(&plan, expert_slice, OUT_DIM, &activation, 1)
             .expect("packed q4_k matmul evaluates over the gathered expert slice");
 
         let mut dequantized = alloc::vec![0.0f32; OUT_DIM * IN_DIM];
@@ -3400,7 +3309,7 @@ mod real_qwen3moe_file {
     #[ignore = "depends on a host-local qwen3moe 30B-A3B gguf checkout outside this repo"]
     fn real_qwen3moe_30b_layer_zero_packed_expert_gather_matches_the_dequantized_reference() {
         use proxima_gguf::quant::{q4_k, q6_k};
-        use proxima_tensor::cpu::{matmul_q4k_f32, matmul_q6k_f32};
+        use proxima_tensor::cpu::fused_decode_rows;
 
         let model_path = crate::test_support::qwen3moe_30b_gguf_path();
         crate::test_support::require_fixture(&model_path, Some("PROXIMA_QWEN3MOE_GGUF"));
@@ -3531,12 +3440,14 @@ mod real_qwen3moe_file {
             };
 
             let activation = probe_activation(in_dim);
-            let gathered = if is_q6k {
-                matmul_q6k_f32(expert_bytes, out_dim, &activation)
+            let wire = if is_q6k {
+                proxima_gguf::types::GgmlType::Q6_K
             } else {
-                matmul_q4k_f32(expert_bytes, out_dim, &activation)
-            }
-            .unwrap_or_else(|error| {
+                proxima_gguf::types::GgmlType::Q4_K
+            };
+            let format = wire.numeric_format().expect("the wire type names a packed format");
+            let plan = proxima_numeric::DecodePlan::new(&format, |_| true).expect("the format lowers to a plan");
+            let gathered = fused_decode_rows(&plan, expert_bytes, out_dim, &activation, 1).unwrap_or_else(|error| {
                 panic!("{projection} packed matmul must evaluate, got {error:?}")
             });
 
@@ -5896,8 +5807,13 @@ mod real_mixtral_file {
         let activation: Vec<f32> = (0..embedding)
             .map(|index| ((index % 7) as f32) - 3.0)
             .collect();
-        let ours = proxima_tensor::cpu::matmul_f16_f32(router_bytes, expert_count, &activation)
-            .expect("matmul_f16_f32 runs against the real router bytes");
+        let router_format = proxima_gguf::types::GgmlType::F16
+            .numeric_format()
+            .expect("the wire type names a packed format");
+        let router_plan =
+            proxima_numeric::DecodePlan::new(&router_format, |_| true).expect("the format lowers to a plan");
+        let ours = proxima_tensor::cpu::fused_decode_rows(&router_plan, router_bytes, expert_count, &activation, 1)
+            .expect("the fused decode dot runs against the real router bytes");
 
         let mut expected = alloc::vec![0.0f32; expert_count];
         for (expert_index, logit) in expected.iter_mut().enumerate() {

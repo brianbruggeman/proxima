@@ -47,7 +47,7 @@ fn tile_gate_open(op: &BoundOp) -> bool {
     let strides: Vec<i64> = op
         .operands()
         .iter()
-        .map(|(_, view, _)| axes.last_output_dim.map_or(0, |dim| view.stride(dim)))
+        .map(|(_, view, _, _)| axes.last_output_dim.map_or(0, |dim| view.stride(dim)))
         .collect();
     let flat = vec![1i64; op.operands().len()];
     let shape = body_shape(op.element_body());
@@ -70,7 +70,7 @@ fn tile_gate_open(op: &BoundOp) -> bool {
 /// A reduce-invariant scalar: every stride zero and no gather, so it reads
 /// one element at every iteration point.
 fn is_invariant_scalar(resolved: &BoundOp, operand: u16) -> bool {
-    let (_, view, gather) = &resolved.operands()[operand as usize];
+    let (_, view, gather, _) = &resolved.operands()[operand as usize];
     gather.is_none() && view.strides.iter().all(|&stride| stride == 0)
 }
 

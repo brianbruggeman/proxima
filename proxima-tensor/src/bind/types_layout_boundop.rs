@@ -55,7 +55,9 @@ pub struct Lookup {
     pub extent: u64,
 }
 
-pub(super) type BoundOperands = Vec<(NodeId, Layout, Option<Lookup>)>;
+pub type BoundOperand = (NodeId, Layout, Option<Lookup>, Option<NumericFormat>);
+
+pub(super) type BoundOperands = Vec<BoundOperand>;
 
 /// [`attention_score_sources`]'s own return shape: the rotary even/odd
 /// query+key sources, plus `Some((query_pass_grouped, key_pass))` only when
@@ -195,6 +197,11 @@ pub const fn decode_split_shape_fits(
 /// *how* to execute it: [`cpu`](crate::cpu) interprets an `BoundOp` with nested
 /// loops; a GPU backend could instead emit kernel source from the same
 /// descriptor. Neither backend's shape belongs in this module.
+///
+/// It also carries the reduce schedule `lower` picked (`reduce_admits_tree`,
+/// `reduce_folds_as_tree`), so an emitter, classifier or identity key reads one
+/// recorded decision instead of re-deriving it. Both default to `false`, the
+/// serial fold in the reference order, until `lower` writes them.
 #[derive(Debug, Clone, PartialEq)]
 pub struct BoundOp {
     /// The program op this one answers for: its position in the `Vec<Op>`, and the id other bound
@@ -212,6 +219,14 @@ pub struct BoundOp {
     /// `Keep::Reduce` reduce, which walks the full pre-reduction space.
     pub extents: Vec<u64>,
     pub kind: BoundOpKind,
+    /// Whether this op's shape and the device's fold-length limits admit a tree fold (a
+    /// policy-free fact). Written by `lower`; stale if `extents` change after `lower` ran.
+    /// `false` until `lower` runs.
+    pub reduce_admits_tree: bool,
+    /// Whether the reduce is lowered as a tree: it is admitted, the numeric policy grants
+    /// `TreeReduce`, and the device has a tree width and is not serial-only. Written by `lower`;
+    /// stale if `extents` change after `lower` ran. `false` is the serial fold, the reference order.
+    pub reduce_folds_as_tree: bool,
 }
 
 /// The resolved counterpart of [`Op`]'s `Elementwise`/`Reduce` variants —
@@ -558,11 +573,11 @@ pub enum BoundOpKind {
     /// [`BoundOpKind::Reduce`] rather than an `Option<u32>` field on it, so
     /// every backend match is forced to handle or explicitly decline this
     /// shape at compile time instead of silently falling through a `Reduce`
-    /// catch-all and rendering round 0 only. `extents` carries one extra
-    /// trailing axis of size `round_count` (the round axis), and a renderer
-    /// that understands it folds `thread_position_in_grid.z` into that
-    /// axis's own stride-addressed read/write the same way every other
-    /// iteration axis already resolves. Every other field mirrors
+    /// catch-all and rendering round 0 only. `extents` are round 0's own
+    /// (the round axis is not an extent; `round_count` carries it), and a
+    /// renderer that understands it folds `thread_position_in_grid.z` into
+    /// a per-round route and output selection. `lower` schedules it from
+    /// those extents like a `Reduce`. Every other field mirrors
     /// [`BoundOpKind::Reduce`]'s own doc exactly — see that variant for what
     /// each one means.
     RoundBatchedReduce {
@@ -804,7 +819,12 @@ impl BoundOp {
                 query_groups,
                 head_dim,
                 ..
-            } => *query_rows as usize * *kv_heads as usize * *query_groups as usize * *head_dim as usize,
+            } => {
+                *query_rows as usize
+                    * *kv_heads as usize
+                    * *query_groups as usize
+                    * *head_dim as usize
+            }
             BoundOpKind::Reduce {
                 keep: Keep::Reduce,
                 output_axes,
@@ -836,7 +856,9 @@ impl BoundOp {
     }
 
     fn axes_product(&self, axes: &[u16]) -> usize {
-        axes.iter().map(|axis| self.extents[*axis as usize] as usize).product()
+        axes.iter()
+            .map(|axis| self.extents[*axis as usize] as usize)
+            .product()
     }
 
     /// Whether an executor launches anything for this op. A zero-extent op is
@@ -853,7 +875,7 @@ impl BoundOp {
 impl BoundOp {
     /// Every `(node, layout, lookup)` operand of this op, whichever kind it is; a leaf has none.
     #[must_use]
-    pub fn operands(&self) -> &[(NodeId, Layout, Option<Lookup>)] {
+    pub fn operands(&self) -> &[BoundOperand] {
         match &self.kind {
             BoundOpKind::CachedAttention { operands, .. }
             | BoundOpKind::CachedSoftmaxWeights { operands, .. }
@@ -886,8 +908,8 @@ impl BoundOp {
     /// program (`cpu::tests::evaluate_quantized_two_layers_does_not_
     /// underflow_live_now`) hit the moment the CPU evaluator started
     /// actually reading `epilogue_operands` (`cpu::apply_reduce_epilogue`).
-    pub fn all_read_sources(&self) -> impl Iterator<Item = &(NodeId, Layout, Option<Lookup>)> {
-        let epilogue: &[(NodeId, Layout, Option<Lookup>)] = match &self.kind {
+    pub fn all_read_sources(&self) -> impl Iterator<Item = &BoundOperand> {
+        let epilogue: &[BoundOperand] = match &self.kind {
             BoundOpKind::Reduce {
                 epilogue_operands, ..
             }
@@ -906,6 +928,54 @@ impl BoundOp {
             | BoundOpKind::Constant { .. } => &[],
         };
         self.operands().iter().chain(epilogue.iter())
+    }
+
+    pub(super) fn read_sources_mut(&mut self) -> impl Iterator<Item = &mut BoundOperand> {
+        let (operands, epilogue): (Option<&mut BoundOperands>, Option<&mut BoundOperands>) =
+            match &mut self.kind {
+                BoundOpKind::Reduce {
+                    operands,
+                    epilogue_operands,
+                    ..
+                }
+                | BoundOpKind::RoundBatchedReduce {
+                    operands,
+                    epilogue_operands,
+                    ..
+                } => (Some(operands), Some(epilogue_operands)),
+                BoundOpKind::CachedAttention { operands, .. }
+                | BoundOpKind::CachedSoftmaxWeights { operands, .. }
+                | BoundOpKind::GatedDeltaNet { operands, .. }
+                | BoundOpKind::MoeTopK { operands, .. }
+                | BoundOpKind::TopFractionSelect { operands, .. }
+                | BoundOpKind::Elementwise { operands, .. }
+                | BoundOpKind::ElementwiseTwin { operands, .. }
+                | BoundOpKind::BlockQuantize { operands, .. } => (Some(operands), None),
+                BoundOpKind::Iota | BoundOpKind::Constant { .. } => (None, None),
+            };
+        operands
+            .into_iter()
+            .flatten()
+            .chain(epilogue.into_iter().flatten())
+    }
+
+    /// This op with every operand reading `source` stripped to a raw read (format `None`): the
+    /// expert-source emit's mixed-codec form, where no single format describes the gathered
+    /// payloads. It only removes a format the bind stamped; no caller can supply one.
+    #[must_use]
+    pub fn without_source_format(mut self, source: NodeId) -> Self {
+        for operand in self
+            .read_sources_mut()
+            .filter(|operand| operand.0 == source)
+        {
+            operand.3 = None;
+        }
+        self
+    }
+
+    /// The format each operand of [`Self::operands`] reads, in order: `Some` only for a packed leaf.
+    pub fn operand_formats(&self) -> impl Iterator<Item = Option<NumericFormat>> + '_ {
+        self.operands().iter().map(|operand| operand.3)
     }
 
     /// The composed body applied per step to build one combined value from
@@ -1055,7 +1125,9 @@ impl BoundOp {
             // reads) that splitting it across workers is not worth the
             // bookkeeping; `None` here just means a caller runs it as one
             // chunk, the same as any other unsplittable op.
-            BoundOpKind::Iota | BoundOpKind::Constant { .. } | BoundOpKind::BlockQuantize { .. } => None,
+            BoundOpKind::Iota
+            | BoundOpKind::Constant { .. }
+            | BoundOpKind::BlockQuantize { .. } => None,
         }
     }
 
@@ -1178,6 +1250,8 @@ impl BoundOp {
             dtype: self.dtype,
             extents,
             kind,
+            reduce_admits_tree: self.reduce_admits_tree,
+            reduce_folds_as_tree: self.reduce_folds_as_tree,
         }
     }
 }
@@ -1189,7 +1263,7 @@ pub(super) fn rebase_operands(
 ) -> BoundOperands {
     operands
         .iter()
-        .map(|(node, layout, lookup)| {
+        .map(|(node, layout, lookup, format)| {
             let rebased_lookup = lookup.as_ref().map(|lookup| Lookup {
                 indices: lookup.indices,
                 index_layout: rebase_layout(&lookup.index_layout, split_axis, chunk_start),
@@ -1200,6 +1274,7 @@ pub(super) fn rebase_operands(
                 *node,
                 rebase_layout(layout, split_axis, chunk_start),
                 rebased_lookup,
+                *format,
             )
         })
         .collect()
@@ -1266,7 +1341,11 @@ mod output_len_tests {
         let mut program = Vec::new();
         let source = append(
             &mut program,
-            Op::Input { dtype: DType::FLOAT32, shape: vec![Extent::Static(4), Extent::Static(8)], name: None },
+            Op::Input {
+                dtype: DType::FLOAT32,
+                shape: vec![Extent::Static(4), Extent::Static(8)],
+                name: None,
+            },
         );
         let folded = append(
             &mut program,
@@ -1291,7 +1370,10 @@ mod output_len_tests {
     fn scatter_target(extent: u64) -> Lookup {
         Lookup {
             indices: NodeId(0),
-            index_layout: Layout { base: 0, strides: Default::default() },
+            index_layout: Layout {
+                base: 0,
+                strides: Default::default(),
+            },
             element_stride: 1,
             extent,
         }
@@ -1299,25 +1381,54 @@ mod output_len_tests {
 
     fn round_batched(reduce: BoundOp) -> BoundOp {
         let BoundOpKind::Reduce {
-            element_body, reduce_op, init, keep, operands, output_axes, out_layout, out_scatter, epilogue_body,
-            epilogue_operands, epilogue_broadcast_axes, ..
+            element_body,
+            reduce_op,
+            init,
+            keep,
+            operands,
+            output_axes,
+            out_layout,
+            out_scatter,
+            epilogue_body,
+            epilogue_operands,
+            epilogue_broadcast_axes,
+            ..
         } = reduce.kind
         else {
             panic!("the fixture is a reduce");
         };
         BoundOp {
             kind: BoundOpKind::RoundBatchedReduce {
-                element_body, reduce_op, init, keep, operands, output_axes, out_layout, out_scatter, epilogue_body,
-                epilogue_operands, epilogue_broadcast_axes, round_count: 2,
-                round_routes: vec![NodeId(0), NodeId(0)], round_outputs: vec![NodeId(1), NodeId(1)],
+                element_body,
+                reduce_op,
+                init,
+                keep,
+                operands,
+                output_axes,
+                out_layout,
+                out_scatter,
+                epilogue_body,
+                epilogue_operands,
+                epilogue_broadcast_axes,
+                round_count: 2,
+                round_routes: vec![NodeId(0), NodeId(0)],
+                round_outputs: vec![NodeId(1), NodeId(1)],
             },
             ..reduce
         }
     }
 
     fn set_reduce(bound: &mut BoundOp, scatter: Option<Lookup>, broadcast: &[u16]) {
-        if let BoundOpKind::Reduce { out_scatter, epilogue_broadcast_axes, .. }
-        | BoundOpKind::RoundBatchedReduce { out_scatter, epilogue_broadcast_axes, .. } = &mut bound.kind
+        if let BoundOpKind::Reduce {
+            out_scatter,
+            epilogue_broadcast_axes,
+            ..
+        }
+        | BoundOpKind::RoundBatchedReduce {
+            out_scatter,
+            epilogue_broadcast_axes,
+            ..
+        } = &mut bound.kind
         {
             *out_scatter = scatter;
             epilogue_broadcast_axes.clear();
@@ -1342,7 +1453,11 @@ mod output_len_tests {
     fn scattered_fold_carries_the_scatter_target_extent_not_the_dropped_axis() {
         let mut fold = bound_sum(Keep::Reduce);
         set_reduce(&mut fold, Some(scatter_target(16)), &[]);
-        assert_eq!(fold.output_len(), 4 * 16, "output_axes excludes the scattered axis; its width is out_scatter.extent");
+        assert_eq!(
+            fold.output_len(),
+            4 * 16,
+            "output_axes excludes the scattered axis; its width is out_scatter.extent"
+        );
     }
 
     #[test]
@@ -1362,11 +1477,23 @@ mod output_len_tests {
             dtype: DType::FLOAT32,
             extents: vec![2, 3, 4, 8],
             kind: BoundOpKind::CachedAttention {
-                operands: Vec::new(), query_rows: 2, cached_key_rows: 5, new_key_rows: 2, kv_heads: 3, query_groups: 4,
-                head_dim: 8, rotary_dim: 8, scale: 1.0, cached_lower_inclusive: i64::MIN, new_upper_inclusive: 0,
-                arithmetic: crate::bind::CachedAttentionArithmetic::OnlineF32, attention_sink: false,
+                operands: Vec::new(),
+                query_rows: 2,
+                cached_key_rows: 5,
+                new_key_rows: 2,
+                kv_heads: 3,
+                query_groups: 4,
+                head_dim: 8,
+                rotary_dim: 8,
+                scale: 1.0,
+                cached_lower_inclusive: i64::MIN,
+                new_upper_inclusive: 0,
+                arithmetic: crate::bind::CachedAttentionArithmetic::OnlineF32,
+                attention_sink: false,
                 planes: crate::bind::ScorePlanes::Paired,
             },
+            reduce_admits_tree: false,
+            reduce_folds_as_tree: false,
         };
         assert_eq!(attention.output_len(), 2 * 3 * 4 * 8);
     }
@@ -1381,12 +1508,27 @@ mod output_len_tests {
             dtype: DType::UINT8,
             extents: vec![3, bytes],
             kind: BoundOpKind::BlockQuantize {
-                operands: vec![(NodeId(0), Layout { base: 0, strides: [blocks_per_row as i64 * i64::from(layout.elements), 1].into_iter().collect() }, None)],
+                operands: vec![(
+                    NodeId(0),
+                    Layout {
+                        base: 0,
+                        strides: [blocks_per_row as i64 * i64::from(layout.elements), 1]
+                            .into_iter()
+                            .collect(),
+                    },
+                    None,
+                    None,
+                )],
                 layout: Box::new(layout),
                 arithmetic: ScaleArithmetic::Quotient,
             },
+            reduce_admits_tree: false,
+            reduce_folds_as_tree: false,
         };
-        assert_eq!(quantize.output_len(), 3 * 4 * usize::from(layout.block_bytes));
+        assert_eq!(
+            quantize.output_len(),
+            3 * 4 * usize::from(layout.block_bytes)
+        );
         assert!(quantize.launches());
     }
 

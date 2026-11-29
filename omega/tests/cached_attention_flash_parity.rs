@@ -187,7 +187,7 @@ fn logits_with_qk_operand(
         .expect("metal plans the flint-shaped prefill");
     plan.set_flash_qk_operand(qk_operand);
     plan.set_attention_variant(omega::AttentionVariant {
-        kv_storage: omega::AttentionKvStorage::F16,
+        kv_storage: blocks.iter().find_map(|(_, block)| block.format()),
         decomposition,
         ..omega::AttentionVariant::default()
     })

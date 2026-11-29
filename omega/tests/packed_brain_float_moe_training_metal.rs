@@ -3,6 +3,8 @@
 
 extern crate moe_test_json as pilot_json;
 
+mod fixture_format;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
 use std::fs;
@@ -10,7 +12,7 @@ use std::fs;
 use moe_test_json as serde_json;
 use proxima_numeric::FloatLayout;
 use omega::backend::{Engine, GpuDriver, Plan, execute_plan_named, plan_named};
-use omega::{Codec, PackedOperands, emit};
+use omega::{Codec, emit};
 use proxima_autograd::adjoint::{Differentiated, GatheredContribution, differentiate};
 use proxima_autograd::optimizer::{AdamConfig, AdamOperands, adam_step, step_input};
 use proxima_autograd::sparse::dedupe_and_sum_rows;
@@ -319,22 +321,19 @@ fn assert_msl_reads_packed_bytes(fixture: &Fixture, differentiated: &Differentia
         NumericPolicy::default(),
     )
     .expect("the packed product binds for MSL source inspection");
-    proxima_tensor::correct_packed_matmul_layouts(
-        &mut bound,
-        &BTreeSet::from([fixture.expert_stack]),
-    );
+    bound = bound
+        .into_iter()
+        .map(|op| fixture_format::reading_packed(op, fixture.expert_stack, codec))
+        .collect();
+    proxima_tensor::correct_packed_matmul_layouts(&mut bound);
     let resolved = bound
         .iter()
         .find(|bound_op| bound_op.node == fixture.product)
         .expect("the gathered product has a bound MSL operation");
-    let packed_operands: PackedOperands = [(fixture.expert_stack, codec)].into_iter().collect();
-    let kernel = emit(resolved, &packed_operands, NumericPolicy::default())
+    let kernel = emit(resolved, NumericPolicy::default())
         .expect("the packed gathered product emits MSL");
-    let decoder = match codec {
-        Codec::Bf8E5M2 => "bf8_e5m2_element(in0 +",
-        Codec::Bf4E2M1 => "bf4_e2m1_element(in0 +",
-        _ => panic!("fixture only uses BF8 E5M2 and BF4 E2M1"),
-    };
+    assert!(matches!(codec, Codec::Bf8E5M2 | Codec::Bf4E2M1), "fixture only uses BF8 E5M2 and BF4 E2M1");
+    let decoder = "packed_element_0(in0,";
     assert!(
         kernel.source.contains("device const uchar* in0"),
         "Metal must bind the original packed byte span as uchar input:\n{}",
@@ -1275,8 +1274,6 @@ fn run_pilot_batch(
             .expect("CPU evaluates the pilot packed batch")
         }
         Engine::Gpu => {
-            let packed_operands: PackedOperands =
-                [(fixture.expert_stack, codec)].into_iter().collect();
             let shapes = proxima_tensor::infer(&differentiated.program, &[])
                 .expect("pilot graph shapes infer");
             let mut bound = proxima_tensor::bind(
@@ -1286,21 +1283,19 @@ fn run_pilot_batch(
                 NumericPolicy::default(),
             )
             .expect("pilot packed product binds");
-            proxima_tensor::correct_packed_matmul_layouts(
-                &mut bound,
-                &BTreeSet::from([fixture.expert_stack]),
-            );
+            bound = bound
+                .into_iter()
+                .map(|op| fixture_format::reading_packed(op, fixture.expert_stack, codec))
+                .collect();
+            proxima_tensor::correct_packed_matmul_layouts(&mut bound);
             let resolved = bound
                 .iter()
                 .find(|item| item.node == fixture.packed_gather)
                 .expect("packed pilot gather binds");
-            let kernel = emit(resolved, &packed_operands, NumericPolicy::default())
+            let kernel = emit(resolved, NumericPolicy::default())
                 .expect("pilot packed kernel emits");
-            let decoder = match codec {
-                Codec::Bf8E5M2 => "bf8_e5m2_element(in0 +",
-                Codec::Bf4E2M1 => "bf4_e2m1_element(in0 +",
-                _ => panic!("pilot uses BF8/BF4"),
-            };
+            assert!(matches!(codec, Codec::Bf8E5M2 | Codec::Bf4E2M1), "pilot uses BF8/BF4");
+            let decoder = "packed_element_0(in0,";
             assert!(
                 kernel.source.contains(decoder),
                 "Metal source reads codec bytes directly"
@@ -1401,7 +1396,6 @@ fn plan_pilot_metal(
 ) -> Plan {
     let (routes, activations, targets) = pilot_batch_arrays(token_ids, target_ids, routes);
     let named = pilot_named_blocks(codec, packed_bytes, &routes, &activations, &targets);
-    let packed_operands: PackedOperands = [(fixture.expert_stack, codec)].into_iter().collect();
     let shapes = proxima_tensor::infer(&differentiated.program, &[])
         .expect("64-step pilot graph shapes infer");
     let mut bound = proxima_tensor::bind(
@@ -1411,21 +1405,19 @@ fn plan_pilot_metal(
         NumericPolicy::default(),
     )
     .expect("64-step pilot packed product binds");
-    proxima_tensor::correct_packed_matmul_layouts(
-        &mut bound,
-        &BTreeSet::from([fixture.expert_stack]),
-    );
+    bound = bound
+        .into_iter()
+        .map(|op| fixture_format::reading_packed(op, fixture.expert_stack, codec))
+        .collect();
+    proxima_tensor::correct_packed_matmul_layouts(&mut bound);
     let resolved = bound
         .iter()
         .find(|item| item.node == fixture.packed_gather)
         .expect("64-step packed gather binds");
-    let kernel = emit(resolved, &packed_operands, NumericPolicy::default())
+    let kernel = emit(resolved, NumericPolicy::default())
         .expect("64-step packed kernel emits");
-    let decoder = match codec {
-        Codec::Bf8E5M2 => "bf8_e5m2_element(in0 +",
-        Codec::Bf4E2M1 => "bf4_e2m1_element(in0 +",
-        _ => panic!("64-step pilot uses BF8/BF4"),
-    };
+    assert!(matches!(codec, Codec::Bf8E5M2 | Codec::Bf4E2M1), "64-step pilot uses BF8/BF4");
+    let decoder = "packed_element_0(in0,";
     assert!(
         kernel.source.contains(decoder),
         "Metal decodes packed bytes directly"

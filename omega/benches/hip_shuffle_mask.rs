@@ -17,7 +17,6 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 #[cfg(feature = "cuda")]
-use std::collections::BTreeMap;
 #[cfg(feature = "cuda")]
 use std::hint::black_box;
 
@@ -73,7 +72,6 @@ fn bench_hip_reduce_emission(criterion: &mut Criterion) {
     let mut group = criterion.benchmark_group("hip_reduce_emission");
     let (program, root) = reduce_program(1, 4096);
     let shapes = infer(&program, &[]).expect("the reduce infers");
-    let packed = BTreeMap::new();
 
     for (label, toml) in [
         (
@@ -94,7 +92,6 @@ fn bench_hip_reduce_emission(criterion: &mut Criterion) {
         let kernel = emit_hip_at_wave(
             wave,
             &bound[0],
-            &packed,
             policy,
             EmitDevice::default(),
             &OperandDtypes::new(),
@@ -128,7 +125,6 @@ fn bench_hip_reduce_emission(criterion: &mut Criterion) {
                     let emitted = emit_hip_at_wave(
                         wave,
                         &bound[0],
-                        &packed,
                         policy,
                         EmitDevice::default(),
                         &OperandDtypes::new(),

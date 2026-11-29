@@ -6,8 +6,12 @@
 #![cfg(feature = "cuda")]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+use std::collections::BTreeSet;
+
+use omega::cuda::executes;
+use omega::cuda::target::Target;
 use omega::msl::Codec;
-use omega::{CudaKernel, EmitDevice, PackedOperands, emit_cuda_reusing, emit_cuda_with_policy};
+use omega::{CudaKernel, EmitDevice, emit_cuda_reusing, emit_cuda_with_policy};
 use proxima_tensor::spec::{
     Activation, AttentionScoreScale, EmbeddingScale, ExpertGatingFunc, FfnCombination,
     KeySourceKind, LayerAttentionConfig, LayerFfnConfig, LayerKind, LayerSchedule,
@@ -16,6 +20,9 @@ use proxima_tensor::spec::{
 };
 use proxima_tensor::{BoundOp, NodeId, Op, bind_with_fusion, infer, prune_dead};
 use proxima_numeric::{NumericPolicy};
+
+#[path = "../../omega/tests/fixture_format/mod.rs"]
+mod fixture_format;
 
 const VOCAB: u32 = 6;
 const EMBEDDING: u32 = 16;
@@ -140,10 +147,17 @@ fn bound_at(program: &[Op], logits: NodeId, kv_length: u64) -> Vec<BoundOp> {
     prune_dead(bound, &[logits])
 }
 
-fn fresh_kernels(bound: &[BoundOp], packed: &PackedOperands) -> Vec<CudaKernel> {
+fn stamped(bound: Vec<BoundOp>, nodes: &BTreeSet<NodeId>, packed: Codec) -> Vec<BoundOp> {
+    bound
+        .into_iter()
+        .map(|op| nodes.iter().fold(op, |held, node| fixture_format::reading_packed(held, *node, packed)))
+        .collect()
+}
+
+fn fresh_kernels(bound: &[BoundOp]) -> Vec<CudaKernel> {
     bound
         .iter()
-        .map(|op| emit_cuda_with_policy(op, packed, narrowed_policy()))
+        .map(|op| emit_cuda_with_policy(op, narrowed_policy()))
         .collect::<Result<_, _>>()
         .expect("every bound op of the decode program emits cuda source")
 }
@@ -151,22 +165,21 @@ fn fresh_kernels(bound: &[BoundOp], packed: &PackedOperands) -> Vec<CudaKernel> 
 #[test]
 fn reused_cuda_source_equals_a_fresh_emit_for_every_op_across_kv_lengths() {
     let (program, logits) = decode_program();
-    let packed = PackedOperands::new();
     let before = bound_at(&program, logits, 6);
     let after = bound_at(&program, logits, 7);
-    let previous_kernels = fresh_kernels(&before, &packed);
+    let previous_kernels = fresh_kernels(&before);
 
     let (reused_kernels, reused_count) = emit_cuda_reusing(
         &before,
         previous_kernels,
         &after,
-        &packed,
         narrowed_policy(),
         EmitDevice::default(),
+        &executes(&Target::CUDA),
     )
     .expect("the reuse path emits the decode program");
 
-    let fresh = fresh_kernels(&after, &packed);
+    let fresh = fresh_kernels(&after);
     assert_eq!(reused_kernels.len(), fresh.len(), "one kernel per bound op");
     assert_eq!(
         reused_kernels, fresh,
@@ -183,45 +196,61 @@ fn reused_cuda_source_equals_a_fresh_emit_for_every_op_across_kv_lengths() {
 #[test]
 fn ops_reading_packed_operands_re_emit_when_their_extents_change() {
     let (program, logits) = decode_program();
-    let before = bound_at(&program, logits, 6);
-    let after = bound_at(&program, logits, 7);
-    let packed: PackedOperands = before
+    let plain_before = bound_at(&program, logits, 6);
+    let plain_after = bound_at(&program, logits, 7);
+    let packed: BTreeSet<NodeId> = plain_before
         .iter()
-        .zip(&after)
+        .zip(&plain_after)
         .filter(|(old, new)| old.extents != new.extents)
-        .flat_map(|(_, new)| new.all_read_sources().map(|(node, _, _)| *node))
-        .map(|node| (node, Codec::Q4_0))
+        .flat_map(|(_, new)| new.all_read_sources().map(|(node, _, _, _)| *node))
         .collect();
     assert!(!packed.is_empty(), "kv growth changed some op's extents");
-    let previous_kernels = fresh_kernels(&before, &packed);
+    let mut exercised = 0usize;
+    for format in Codec::ALL.iter().copied().filter(|format| !matches!(format, Codec::Scalar(_))) {
+        let before = stamped(plain_before.clone(), &packed, format);
+        let after = stamped(plain_after.clone(), &packed, format);
+        // the scenario needs a format the cuda emitter admits for these reads
+        if !after.iter().chain(&before).all(|op| emit_cuda_with_policy(op, narrowed_policy()).is_ok()) {
+            continue;
+        }
+        let previous_kernels = fresh_kernels(&before);
 
-    let (reused_kernels, reused_count) = emit_cuda_reusing(
-        &before,
-        previous_kernels,
-        &after,
-        &packed,
-        narrowed_policy(),
-        EmitDevice::default(),
-    )
-    .expect("the reuse path emits the decode program");
+        let (reused_kernels, reused_count) = emit_cuda_reusing(
+            &before,
+            previous_kernels,
+            &after,
+            narrowed_policy(),
+            EmitDevice::default(),
+            &executes(&Target::CUDA),
+        )
+        .expect("the reuse path emits the decode program");
 
-    assert_eq!(reused_kernels, fresh_kernels(&after, &packed));
-    assert!(
-        reused_count < after.len(),
-        "ops reading a packed operand at changed extents must be re-emitted"
-    );
+        assert_eq!(reused_kernels, fresh_kernels(&after), "format {format:?}");
+        assert!(
+            reused_count < after.len(),
+            "ops reading a packed operand at changed extents must be re-emitted ({format:?})"
+        );
+        exercised += 1;
+    }
+    println!("packed formats exercised={exercised}");
+    assert!(exercised > 0, "the cuda emitter admits at least one packed format");
 }
 
 #[test]
 fn nothing_is_reused_when_the_previous_binding_is_empty() {
     let (program, logits) = decode_program();
-    let packed = PackedOperands::new();
     let after = bound_at(&program, logits, 7);
 
-    let (kernels, reused_count) =
-        emit_cuda_reusing(&[], Vec::new(), &after, &packed, narrowed_policy(), EmitDevice::default())
-            .expect("a cold emit succeeds");
+    let (kernels, reused_count) = emit_cuda_reusing(
+        &[],
+        Vec::new(),
+        &after,
+        narrowed_policy(),
+        EmitDevice::default(),
+        &executes(&Target::CUDA),
+    )
+    .expect("a cold emit succeeds");
 
     assert_eq!(reused_count, 0);
-    assert_eq!(kernels, fresh_kernels(&after, &packed));
+    assert_eq!(kernels, fresh_kernels(&after));
 }

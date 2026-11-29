@@ -46,9 +46,9 @@ pub(super) fn render_cached_softmax_weights(
         });
     }
     let [
-        (_, cached_layout, cached_lookup),
-        (_, new_layout, new_lookup),
-        (_, value_layout, value_lookup),
+        (_, cached_layout, cached_lookup, _),
+        (_, new_layout, new_lookup, _),
+        (_, value_layout, value_lookup, _),
     ] = operands.as_slice()
     else {
         return Err(EmitError::CachedSoftmaxWeightsNotSupported {
@@ -278,9 +278,9 @@ fn render_cached_softmax_weights_rows(
         node: resolved.node,
     };
     let [
-        (_, cached_layout, cached_lookup),
-        (_, new_layout, new_lookup),
-        (_, value_layout, value_lookup),
+        (_, cached_layout, cached_lookup, _),
+        (_, new_layout, new_lookup, _),
+        (_, value_layout, value_lookup, _),
     ] = operands.as_slice()
     else {
         return Err(unsupported());

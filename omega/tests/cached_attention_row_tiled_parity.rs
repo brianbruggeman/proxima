@@ -35,6 +35,8 @@
 ))]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+mod fixture_format;
+
 use core::pin::pin;
 use core::task::{Context, Poll, Waker};
 
@@ -52,6 +54,19 @@ use support::{
     as_packed_named_blocks, attention_probe_roots, packed_named_block, production_numeric_policy,
     sampled_attention_against_device,
 };
+
+/// A refused storage selection names both formats through `NumericFormat::name`: the selector spelling `selected` and plain dense buffers.
+fn assert_storage_mismatch(error: omega::EmitError, selected: &str) {
+    let expected_selected = omega::Codec::from_name(selected).and_then(|format| format.name());
+    let expected_bound = omega::Codec::default().name();
+    match error {
+        omega::EmitError::CachedAttentionVariantStorageMismatch { selected: got_selected, bound } => {
+            assert_eq!(Some(got_selected), expected_selected);
+            assert_eq!(Some(bound), expected_bound);
+        }
+        other => panic!("expected a storage mismatch, got {other:?}"),
+    }
+}
 
 const VERIFY_ROWS: [usize; 4] = [2, 5, 17, 49];
 const CACHED_LENGTHS: [usize; 6] = [31, 33, 199, 511, 1099, 2047];
@@ -149,7 +164,7 @@ fn one_cell(label: &str, geometry: Geometry, rows: usize, cached_len: usize) -> 
         "{cell}: the sliding and the global layer must both fuse"
     );
     for bound in &attention {
-        let kernel = omega::emit(bound, &omega::PackedOperands::new(), policy)
+        let kernel = omega::emit(bound, policy)
             .expect("the bound attention op emits");
         assert!(
             kernel.entry.ends_with("_rt"),
@@ -293,7 +308,7 @@ fn rows_under_one_fragment_of_a_two_group_head_hold_one_dispatch_parity_with_the
             .iter()
             .filter(|bound| matches!(bound.kind, BoundOpKind::CachedAttention { .. }))
         {
-            let kernel = omega::emit(bound, &omega::PackedOperands::new(), policy)
+            let kernel = omega::emit(bound, policy)
                 .expect("the bound attention op emits");
             assert!(!kernel.entry.ends_with("_rt"), "{cell}: {}", kernel.entry);
         }
@@ -476,9 +491,10 @@ fn card_10_bf16_row_selects_the_bf16_source_and_declines_mixed_cache_codecs() {
     for bound in attention {
         let packed = [2, 3, 6]
             .into_iter()
-            .map(|index| (bound.operands()[index].0, omega::Codec::BFloat16))
-            .collect::<omega::PackedOperands>();
-        let emitted = omega::emit(bound, &packed, policy).expect("BF16 row source emits");
+            .fold((*bound).clone(), |described, index| {
+                fixture_format::reading_packed(described, bound.operands()[index].0, omega::Codec::BFloat16)
+            });
+        let emitted = omega::emit(&packed, policy).expect("BF16 row source emits");
         assert!(
             emitted.entry.ends_with("_rt"),
             "row-tiled entry: {}",
@@ -500,13 +516,15 @@ fn card_10_bf16_row_selects_the_bf16_source_and_declines_mixed_cache_codecs() {
         assert!(!emitted.source.contains("simdgroup_half8x8 weights["));
 
         let mixed = [
-            (bound.operands()[2].0, omega::Codec::BFloat16),
-            (bound.operands()[3].0, omega::Codec::BFloat16),
-            (bound.operands()[6].0, omega::Codec::Float16),
+            (2, omega::Codec::BFloat16),
+            (3, omega::Codec::BFloat16),
+            (6, omega::Codec::Float16),
         ]
         .into_iter()
-        .collect::<omega::PackedOperands>();
-        let error = omega::emit(bound, &mixed, policy).expect_err("mixed cached codecs decline");
+        .fold((*bound).clone(), |described, (index, format)| {
+            fixture_format::reading_packed(described, bound.operands()[index].0, format)
+        });
+        let error = omega::emit(&mixed, policy).expect_err("mixed cached codecs decline");
         assert!(matches!(
             error,
             omega::EmitError::CachedAttentionKvCodecNotSupported { .. }
@@ -719,9 +737,10 @@ fn card_11_bf8_row_selects_the_bf8_source_and_declines_mixed_cache_codecs() {
     for bound in attention {
         let packed = [2, 3, 6]
             .into_iter()
-            .map(|index| (bound.operands()[index].0, omega::Codec::BFloat8))
-            .collect::<omega::PackedOperands>();
-        let emitted = omega::emit(bound, &packed, policy).expect("BF8 row source emits");
+            .fold((*bound).clone(), |described, index| {
+                fixture_format::reading_packed(described, bound.operands()[index].0, omega::Codec::BFloat8)
+            });
+        let emitted = omega::emit(&packed, policy).expect("BF8 row source emits");
         assert!(
             emitted.entry.ends_with("_rt"),
             "row-tiled entry: {}",
@@ -748,13 +767,15 @@ fn card_11_bf8_row_selects_the_bf8_source_and_declines_mixed_cache_codecs() {
         assert!(!emitted.source.contains("simdgroup_half8x8 weights["));
 
         let mixed = [
-            (bound.operands()[2].0, omega::Codec::BFloat8),
-            (bound.operands()[3].0, omega::Codec::BFloat8),
-            (bound.operands()[6].0, omega::Codec::BFloat16),
+            (2, omega::Codec::BFloat8),
+            (3, omega::Codec::BFloat8),
+            (6, omega::Codec::BFloat16),
         ]
         .into_iter()
-        .collect::<omega::PackedOperands>();
-        let error = omega::emit(bound, &mixed, policy).expect_err("mixed cache codecs decline");
+        .fold((*bound).clone(), |described, (index, format)| {
+            fixture_format::reading_packed(described, bound.operands()[index].0, format)
+        });
+        let error = omega::emit(&mixed, policy).expect_err("mixed cache codecs decline");
         assert!(matches!(
             error,
             omega::EmitError::CachedAttentionKvCodecNotSupported { .. }
@@ -774,27 +795,28 @@ fn card_13_mma_precision_selects_f32_and_f16_for_each_cache_storage() {
         .last()
         .expect("the fixture includes a global row-tiled attention operation");
 
-    for (storage, codec, type_token, loader_token) in [
-        (omega::AttentionKvStorage::F32, None, "float* in2", None),
+    for (codec, type_token, loader_token) in [
+        (None, "float* in2", None),
         (
-            omega::AttentionKvStorage::Bf16,
             Some(omega::Codec::BFloat16),
             "ushort* in2",
             Some("omega_cache_load_matrix"),
         ),
         (
-            omega::AttentionKvStorage::Bf8,
             Some(omega::Codec::BFloat8),
             "uchar* in2",
             Some("omega_cache_load_matrix"),
         ),
     ] {
-        let packed = codec.map_or_else(omega::PackedOperands::new, |codec| {
-            [2, 3, 6]
-                .into_iter()
-                .map(|index| (row_op.operands()[index].0, codec))
-                .collect()
-        });
+        let storage = Some(codec.unwrap_or_default());
+        let packed = codec.map_or_else(
+            || row_op.clone(),
+            |codec| {
+                [2, 3, 6].into_iter().fold(row_op.clone(), |described, index| {
+                    fixture_format::reading_packed(described, row_op.operands()[index].0, codec)
+                })
+            },
+        );
         for (precision, fragment, conversion) in [
             (
                 omega::AttentionMmaPrecision::F32,
@@ -812,7 +834,7 @@ fn card_13_mma_precision_selects_f32_and_f16_for_each_cache_storage() {
                 mma_precision: precision,
                 ..omega::AttentionVariant::default()
             };
-            let emitted = omega::emit_with_attention_variant(row_op, &packed, policy, variant)
+            let emitted = omega::emit_with_attention_variant(&packed, policy, variant)
                 .expect("the selected row-tiled MMA variant emits");
             assert!(emitted.source.contains(type_token));
             if let Some(loader_token) = loader_token {
@@ -839,9 +861,7 @@ fn card_13_mma_precision_selects_f32_and_f16_for_each_cache_storage() {
         .find(|bound| matches!(bound.kind, BoundOpKind::CachedAttention { .. }))
         .expect("the fixture includes decode attention");
     let error = omega::emit_with_attention_variant(
-        &decode_op,
-        &omega::PackedOperands::new(),
-        policy,
+        &decode_op,        policy,
         omega::AttentionVariant {
             mma_precision: omega::AttentionMmaPrecision::F16,
             ..omega::AttentionVariant::default()
@@ -853,22 +873,14 @@ fn card_13_mma_precision_selects_f32_and_f16_for_each_cache_storage() {
         omega::EmitError::CachedAttentionMmaPrecisionNotSupported { .. }
     ));
     let unsupported_storage = omega::emit_with_attention_variant(
-        row_op,
-        &omega::PackedOperands::new(),
-        policy,
+        row_op,        policy,
         omega::AttentionVariant {
-            kv_storage: omega::AttentionKvStorage::Bf8,
+            kv_storage: omega::Codec::from_name("bf8"),
             ..omega::AttentionVariant::default()
         },
     )
     .expect_err("unimplemented storage selection declines instead of being ignored");
-    assert!(matches!(
-        unsupported_storage,
-        omega::EmitError::CachedAttentionVariantStorageMismatch {
-            selected: "bf8",
-            bound: "f32"
-        }
-    ));
+    assert_storage_mismatch(unsupported_storage, "bf8");
 }
 
 #[test]
@@ -924,16 +936,10 @@ fn card_13_mma_precision_f16_exact_fixture_preserves_attention_output_bits() {
         omega::plan_named(&fixture.program, &fixture.symbols, &named, &roots, policy)
             .expect("the explicit F32 MMA plan builds");
     let plan_storage_mismatch = f32_plan.set_attention_variant(omega::AttentionVariant {
-        kv_storage: omega::AttentionKvStorage::Bf8,
+        kv_storage: omega::Codec::from_name("bf8"),
         ..omega::AttentionVariant::default()
     });
-    assert!(matches!(
-        plan_storage_mismatch,
-        Err(omega::EmitError::CachedAttentionVariantStorageMismatch {
-            selected: "bf8",
-            bound: "f32"
-        })
-    ));
+    assert_storage_mismatch(plan_storage_mismatch.expect_err("a bf8 selection against dense buffers is refused"), "bf8");
     f32_plan
         .set_attention_variant(omega::AttentionVariant {
             mma_precision: omega::AttentionMmaPrecision::F32,

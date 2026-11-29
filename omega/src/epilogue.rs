@@ -19,7 +19,7 @@ use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 
-use proxima_tensor::{ComposedBody, Layout, Lookup, NodeId, ScalarOp, StepArg};
+use proxima_tensor::{BoundOperand, ComposedBody, ScalarOp, StepArg};
 #[cfg(any(feature = "cuda", feature = "metal-wide-cooperative-reduce"))]
 use proxima_tensor::{BoundOp, BoundOpKind};
 
@@ -164,10 +164,10 @@ pub(crate) fn broadcast_reduce_takes_block(
 /// loaded once before it. A gathered operand's address depends on an index buffer this does
 /// not follow.
 pub(crate) fn epilogue_operand_is_loop_invariant(
-    operand: &(NodeId, Layout, Option<Lookup>),
+    operand: &BoundOperand,
     reduce_dims: &[u16],
 ) -> bool {
-    let (_, layout, lookup) = operand;
+    let (_, layout, lookup, _) = operand;
     lookup.is_none() && reduce_dims.iter().all(|&dim| layout.stride(dim) == 0)
 }
 
@@ -175,28 +175,33 @@ pub(crate) fn epilogue_operand_is_loop_invariant(
 mod tests {
     use alloc::vec;
 
+    use proxima_tensor::{Layout, Lookup, NodeId};
+
     use super::*;
 
-    fn operand(strides: &[i64], lookup: Option<Lookup>) -> (NodeId, Layout, Option<Lookup>) {
+    fn operand(strides: &[i64], lookup: Option<Lookup>) -> BoundOperand {
         let layout = Layout {
             base: 0,
             strides: strides.to_vec().into(),
         };
-        (NodeId(0), layout, lookup)
+        (NodeId(0), layout, lookup, None)
     }
 
+    #[cfg(any(feature = "cuda", feature = "metal-wide-cooperative-reduce"))]
     #[test]
     fn a_hidden_width_row_takes_the_next_power_of_two_of_a_quarter() {
         assert_eq!(reduce_block_width(1536, 4, 32, 1024), 512);
         assert_eq!(reduce_block_width(4096, 4, 32, 1024), 1024);
     }
 
+    #[cfg(any(feature = "cuda", feature = "metal-wide-cooperative-reduce"))]
     #[test]
     fn a_short_row_is_held_to_one_simd_group() {
         assert_eq!(reduce_block_width(7, 4, 32, 1024), 32);
         assert_eq!(reduce_block_width(0, 4, 32, 1024), 32);
     }
 
+    #[cfg(any(feature = "cuda", feature = "metal-wide-cooperative-reduce"))]
     #[test]
     fn a_long_row_is_held_to_the_cap() {
         assert_eq!(reduce_block_width(1 << 20, 4, 32, 256), 256);

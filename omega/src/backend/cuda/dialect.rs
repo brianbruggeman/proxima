@@ -59,10 +59,6 @@ impl Cuda {
 }
 
 impl Dialect for Cuda {
-    fn constant_storage(&self) -> Option<&'static str> {
-        Some("static __device__ __constant__")
-    }
-
     fn scalar(&self, scalar: HardwareScalar) -> Option<Cow<'static, str>> {
         self.token(scalar).map(Cow::Borrowed)
     }
@@ -139,8 +135,13 @@ impl Dialect for Cuda {
             Intrinsic::Clamp => "clamp",
             Intrinsic::Min => "min",
             Intrinsic::Abs => "fabs",
+            Intrinsic::Fma => "fma",
         };
         format!("{name}({})", args.join(", "))
+    }
+
+    fn dot(&self, _row: HardwareScalar, _left: &[&str], _right: &[&str]) -> Option<String> {
+        None
     }
 
     fn function(&self, returns: &str, name: &str, parameters: &str) -> String {
@@ -160,6 +161,11 @@ impl Dialect for Cuda {
         format!("{buffer}[{index}]")
     }
 
+    fn load(&self, buffer: &str, byte_index: &str, bytes: u8) -> Option<String> {
+        let word = self.unsigned(bytes)?;
+        Some(format!("*(const {word} *)({buffer} + ({byte_index}))"))
+    }
+
     fn declare(&self, ty: &str, name: &str, value: &str) -> String {
         format!("{ty} {name} = {value};")
     }
@@ -170,5 +176,13 @@ impl Dialect for Cuda {
 
     fn branch(&self, condition: &str) -> String {
         format!("if ({condition}) {{")
+    }
+
+    fn table(&self, element: &str, name: &str, entries: &[String]) -> String {
+        format!(
+            "__device__ const {element} {name}[{}] = {{ {} }};",
+            entries.len(),
+            entries.join(", ")
+        )
     }
 }

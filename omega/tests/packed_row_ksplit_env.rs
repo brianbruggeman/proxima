@@ -9,6 +9,8 @@
 ))]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+mod fixture_format;
+
 use std::path::PathBuf;
 
 use omega::Codec;
@@ -66,11 +68,11 @@ fn matvec_program(rows: u32, reduction: u32) -> (Vec<Op>, NodeId) {
 fn emit_op(codec: Codec, rows: u32, reduction: u32) -> Emitted {
     let (program, sum) = matvec_program(rows, reduction);
     let shapes = proxima_tensor::infer(&program, &[]).expect("the synthetic program infers");
-    let packed: omega::PackedOperands = [(NodeId(0), codec)].into_iter().collect();
-    let mut bound = proxima_tensor::bind(&program, &shapes, &[sum], NumericPolicy::default()).expect("binds");
-    proxima_tensor::correct_packed_matmul_layouts(&mut bound, &[NodeId(0)].into_iter().collect());
+    let bound = proxima_tensor::bind(&program, &shapes, &[sum], NumericPolicy::default()).expect("binds");
+    let mut bound: Vec<_> = bound.into_iter().map(|op| fixture_format::reading_packed(op, NodeId(0), codec)).collect();
+    proxima_tensor::correct_packed_matmul_layouts(&mut bound);
     let resolved = bound.iter().find(|op| op.node == sum).expect("the reduce node is bound");
-    let kernel = omega::emit(resolved, &packed, NumericPolicy::default()).expect("emits");
+    let kernel = omega::emit(resolved, NumericPolicy::default()).expect("emits");
     let key = plan_kernel_keys(&program, sum, codec, rows, reduction).join(" ");
     Emitted { key, kernel }
 }

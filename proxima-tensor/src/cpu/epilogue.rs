@@ -1,62 +1,5 @@
 use super::*;
-use proxima_gguf::quant::{QuantError, scaled_float};
-use proxima_numeric::float_layout::FloatLayout;
-
-fn dequantize_bf8_e5m2(
-    bytes: &[u8],
-    output: &mut [f32],
-) -> Result<(), proxima_gguf::quant::QuantError> {
-    if output.len() != bytes.len() {
-        return Err(proxima_gguf::quant::QuantError::OutputSizeMismatch {
-            found: output.len(),
-            expected: bytes.len(),
-        });
-    }
-    for (value, &encoded) in output.iter_mut().zip(bytes) {
-        *value = proxima_gguf::quant::bf8_e5m2::decode(encoded);
-    }
-    Ok(())
-}
-
-fn dequantize_fp6_e3m2(bytes: &[u8], output: &mut [f32]) -> Result<(), QuantError> {
-    let (blocks, remainder) = bytes.as_chunks::<{ scaled_float::BLOCK_BYTES }>();
-    if !remainder.is_empty() {
-        return Err(QuantError::InputNotBlockMultiple {
-            codec: "fp6_e3m2",
-            found: bytes.len(),
-            block_bytes: scaled_float::BLOCK_BYTES,
-        });
-    }
-    let expected = blocks.len() * scaled_float::BLOCK_ELEMENTS;
-    if output.len() != expected {
-        return Err(QuantError::OutputSizeMismatch {
-            found: output.len(),
-            expected,
-        });
-    }
-    blocks
-        .iter()
-        .zip(output.as_chunks_mut::<{ scaled_float::BLOCK_ELEMENTS }>().0)
-        .try_for_each(|(block, out)| scaled_float::dequantize_block(block, FloatLayout::E3M2, out))
-}
-
-fn dequantize_bf4_e2m1(
-    bytes: &[u8],
-    output: &mut [f32],
-) -> Result<(), proxima_gguf::quant::QuantError> {
-    if output.len() != bytes.len() * 2 {
-        return Err(proxima_gguf::quant::QuantError::OutputSizeMismatch {
-            found: output.len(),
-            expected: bytes.len() * 2,
-        });
-    }
-    for (index, value) in output.iter_mut().enumerate() {
-        let packed = bytes[index / 2];
-        let nibble = (packed >> (4 * (index % 2))) & 0x0f;
-        *value = proxima_gguf::quant::bf4_e2m1::decode(nibble);
-    }
-    Ok(())
-}
+use proxima_numeric::decode::decode_blocks;
 
 /// `docs/discipline.md` ROW 184 Phase 3: `epilogue_fuse_plan`'s own
 /// [`EpilogueKind`] classification, walked by a monomorphized loop instead of
@@ -119,7 +62,7 @@ pub(super) fn apply_epilogue_fused_monomorphic<B: Deref<Target = [f32]>>(
         .map_or(1, |suffix| suffix.iter().product::<u64>().max(1));
 
     let read = |slot: usize, column: u64| -> f32 {
-        let (node, layout, _gather) = &operands[slot];
+        let (node, layout, _gather, _) = &operands[slot];
         let mut coordinate = [0u64; bind::MAX_INLINE_RANK];
         if axis < rank {
             coordinate[axis] = column;
@@ -143,7 +86,7 @@ pub(super) fn apply_epilogue_fused_monomorphic<B: Deref<Target = [f32]>>(
     // varying axes at once (see [`EpilogueKind::LayerNorm`]'s own doc).
     let inner_axis = rank.saturating_sub(1);
     let read_inner = |slot: usize, inner: u64| -> f32 {
-        let (node, layout, _gather) = &operands[slot];
+        let (node, layout, _gather, _) = &operands[slot];
         let mut coordinate = [0u64; bind::MAX_INLINE_RANK];
         if inner_axis < rank && inner_axis < bind::MAX_INLINE_RANK {
             coordinate[inner_axis] = inner;
@@ -415,7 +358,7 @@ pub(super) fn layer_norm_cluster_plan(
     let mut consumer_counts: BTreeMap<NodeId, u32> = BTreeMap::new();
     for (index, computed) in resolved.iter().enumerate() {
         node_position.insert(computed.node, index);
-        for (operand, _layout, gather) in computed.operands() {
+        for (operand, _layout, gather, _) in computed.operands() {
             if gather.is_none() {
                 *consumer_counts.entry(*operand).or_insert(0) += 1;
             }
@@ -542,7 +485,7 @@ pub(super) fn layer_norm_cluster_plan(
         if !is_centered_body {
             continue;
         }
-        let [(x_node, x_layout, x_gather), first, second] = e2_operands.as_slice() else {
+        let [(x_node, x_layout, x_gather, _), first, second] = e2_operands.as_slice() else {
             continue;
         };
         // `mean = R1 * reciprocal_n` is a `Multiply` -- `compose_body`'s own
@@ -560,8 +503,8 @@ pub(super) fn layer_norm_cluster_plan(
         // assumed by slot -- `continue` when neither or both operands are
         // scalar rather than guessing which is which.
         let (
-            (r1_node, r1_layout_in_e2, r1_gather),
-            (reciprocal_n_node, reciprocal_n_layout, reciprocal_n_gather),
+            (r1_node, r1_layout_in_e2, r1_gather, _),
+            (reciprocal_n_node, reciprocal_n_layout, reciprocal_n_gather, _),
         ) = match (
             epilogue_is_scalar_broadcast(&first.1),
             epilogue_is_scalar_broadcast(&second.1),
@@ -655,7 +598,7 @@ pub(super) fn layer_norm_cluster_plan(
         if !is_identity_body || r1_operands.len() != 1 {
             continue;
         }
-        let (r1_x_node, r1_x_layout, r1_x_gather) = &r1_operands[0];
+        let (r1_x_node, r1_x_layout, r1_x_gather, _) = &r1_operands[0];
         if r1_x_gather.is_some() || *r1_x_node != *x_node {
             continue;
         }
@@ -1271,7 +1214,7 @@ pub fn evaluate_named_with_arena_masked(
             None,
             None,
             None,
-            false,
+            cpu_executes(false),
             &mut output,
         )?;
         arena.buffers[node_index] = Some(output);
@@ -1441,8 +1384,8 @@ pub fn arena_named_input<'arena>(arena: &'arena StaticArena, name: &str) -> Opti
 /// the [`Codec`] that names its on-disk layout. [`evaluate`]'s `blocks`
 /// parameter has no way to carry the packed case — a quantized weight has no
 /// legitimate `&[f32]` view to hand through it without dequantizing first,
-/// which would defeat the entire point (see [`matmul_q4k_f32`]'s doc on what
-/// dequantizing first costs). Every variant binds positionally, in the
+/// which would defeat the entire point (the fused decode path folds each
+/// decoded step instead of materialising the whole weight). Every variant binds positionally, in the
 /// same [`Op::Input`] program order [`evaluate`]'s `blocks` already uses --
 /// one binding convention, not one per variant.
 ///
@@ -1450,12 +1393,10 @@ pub fn arena_named_input<'arena>(arena: &'arena StaticArena, name: &str) -> Opti
 /// name for `proxima_numeric::NumericFormat`: one three-arm enum (`Scalar`,
 /// `Block`, `Levels`) whose named formats (`Q4K`, `Q5K`, ...) are associated
 /// constants, not variants. A
-/// real `Packed` only ever carries a codec `codec_to_decodable_ggml_type`
-/// resolves to `Some` -- `gguf_tensor_as_packed_block`/`as_block`
-/// (`proxima-model-interop`) refuse every other format at
-/// construction time, so [`Self::block_layout`]/[`Self::matmul_f32_kernel`]/
-/// [`Self::dequantize_fn`] returning `None` for those is defensive, never a
-/// path a well-formed `Packed` reaches.
+/// real `Packed` carries any format `proxima_numeric::decode::decode_blocks`
+/// decodes -- the one total semantics -- so [`Self::block_layout`] is `Some`
+/// for every packed variant, and `Form::FusedDecodeDot` folds it through the one
+/// [`fused_decode_rows`] kernel.
 #[derive(Debug, Clone, Copy)]
 pub enum QuantizedBlock<'a> {
     Float32(&'a [f32]),
@@ -1478,173 +1419,21 @@ pub enum QuantizedBlock<'a> {
     },
 }
 
+impl QuantizedBlock<'_> {
+    /// The packed format this block holds, or `None` for a dense block: the one
+    /// place a leaf's format is read from, via [`crate::bind::LeafFormats::from_blocks`].
+    #[must_use]
+    pub fn format(&self) -> Option<Codec> {
+        match self {
+            Self::Packed { codec, .. } | Self::PackedStrided { codec, .. } => Some(*codec),
+            Self::Float32(_) | Self::Int32(_) => None,
+        }
+    }
+}
+
 impl<'a> From<&'a [f32]> for QuantizedBlock<'a> {
     fn from(data: &'a [f32]) -> Self {
         Self::Float32(data)
-    }
-}
-
-/// The [`proxima_gguf::GgmlType`] `codec` names, for every `Codec` a
-/// [`QuantizedBlock::Packed`] actually carries -- the single Codec->GgmlType
-/// table [`QuantizedBlock::block_layout`] composes down to instead of
-/// restating [`proxima_gguf::GgmlType::wire_shape`]'s own per-codec byte
-/// constants a second time. `None` for every format this crate's
-/// packed-block construction sites never produce (see [`QuantizedBlock`]'s
-/// own doc). Free function, not an inherent method or a trait -- `Codec` is
-/// `proxima_numeric::codec::Codec`, foreign to this crate (guiding-principles
-/// §20 rules out a blanket impl / newtype to host one).
-#[must_use]
-pub(super) const fn codec_to_decodable_ggml_type(codec: Codec) -> Option<proxima_gguf::GgmlType> {
-    match codec {
-        Codec::Q4K => Some(proxima_gguf::GgmlType::Q4_K),
-        Codec::Q5K => Some(proxima_gguf::GgmlType::Q5_K),
-        Codec::Q3K => Some(proxima_gguf::GgmlType::Q3_K),
-        Codec::Q2K => Some(proxima_gguf::GgmlType::Q2_K),
-        Codec::Q6K => Some(proxima_gguf::GgmlType::Q6_K),
-        Codec::Q8_0 => Some(proxima_gguf::GgmlType::Q8_0),
-        Codec::Q4_0 => Some(proxima_gguf::GgmlType::Q4_0),
-        Codec::Q5_1 => Some(proxima_gguf::GgmlType::Q5_1),
-        Codec::Q5_0 => Some(proxima_gguf::GgmlType::Q5_0),
-        Codec::Q1_0 => Some(proxima_gguf::GgmlType::Q1_0),
-        Codec::Q2_0 => Some(proxima_gguf::GgmlType::Q2_0),
-        Codec::Pq2_0 => Some(proxima_gguf::GgmlType::Pq2_0),
-        Codec::Ptq1_0 => Some(proxima_gguf::GgmlType::Ptq1_0),
-        Codec::Iq4Nl => Some(proxima_gguf::GgmlType::Iq4Nl),
-        Codec::Iq2Xs => Some(proxima_gguf::GgmlType::Iq2Xs),
-        Codec::Iq3Xxs => Some(proxima_gguf::GgmlType::Iq3Xxs),
-        Codec::Iq3S => Some(proxima_gguf::GgmlType::Iq3S),
-        Codec::Iq4Xs => Some(proxima_gguf::GgmlType::Iq4Xs),
-        Codec::Float16 => Some(proxima_gguf::GgmlType::F16),
-        Codec::BFloat16 => Some(proxima_gguf::GgmlType::Bf16),
-        Codec::Bf8E5M2 | Codec::Bf4E2M1 | Codec::Fp6E3M2 => None,
-        Codec::BFloat8 => None,
-        Codec::Q4_1
-        | Codec::Q8_1
-        | Codec::Q8_1Grouped
-        | Codec::Q8K
-        | Codec::Iq1S
-        | Codec::Iq1M
-        | Codec::Iq2Xxs
-        | Codec::Iq2S
-        | Codec::Tq10
-        | Codec::Tq20
-        | Codec::Mxfp4
-        | Codec::Nvfp4 => None,
-        _ => None,
-    }
-}
-
-/// This codec's single-shot `matmul_*_f32` kernel, or `None` for a codec
-/// with no such kernel -- [`Self::Q4K`]/[`Self::Q5K`]/[`Self::Q6K`] included
-/// (their own `run_reduce_quantized` dispatch arm branches on
-/// `exact_activations` and an `-int8-dot` feature into a wider-signature
-/// `_q8k_f32_impl` call this table's uniform `fn(&[u8], usize, &[f32]) ->
-/// ..` cannot carry, so those three stay hand-matched at the call site
-/// instead of flowing through here). Every other decodable codec's dispatch
-/// arm was already exactly one unconditional `matmul_*_f32(weights, rows,
-/// activation_row)` call, so this returns that same function pointer rather
-/// than restating which kernel each codec maps to a second time.
-// clippy wants a `type` alias for the fn-pointer signature; a `type` alias
-// is a new named type, disallowed for this slice (inline it).
-#[allow(clippy::type_complexity)]
-#[must_use]
-pub(super) const fn codec_matmul_f32_kernel(
-    codec: Codec,
-) -> Option<fn(&[u8], usize, &[f32]) -> Result<Vec<f32>, TensorError>> {
-    match codec {
-        Codec::Q3K => Some(matmul_q3k_f32),
-        Codec::Q2K => Some(matmul_q2k_f32),
-        Codec::Q8_0 => Some(matmul_q8_0_f32),
-        Codec::Q4_0 => Some(matmul_q4_0_f32),
-        Codec::Q5_1 => Some(matmul_q5_1_f32),
-        Codec::Q5_0 => Some(matmul_q5_0_f32),
-        Codec::Q1_0 => Some(matmul_q1_0_f32),
-        Codec::Q2_0 => Some(matmul_q2_0_f32),
-        Codec::Pq2_0 => Some(matmul_pq2_0_f32),
-        Codec::Ptq1_0 => Some(matmul_ptq1_0_f32),
-        Codec::Iq4Nl => Some(matmul_iq4_nl_f32),
-        Codec::Iq2Xs => Some(matmul_iq2_xs_f32),
-        Codec::Iq3Xxs => Some(matmul_iq3_xxs_f32),
-        Codec::Iq3S => Some(matmul_iq3_s_f32),
-        Codec::Iq4Xs => Some(matmul_iq4_xs_f32),
-        Codec::Float16 => Some(matmul_f16_f32),
-        Codec::BFloat16 => Some(matmul_bf16_f32),
-        Codec::Bf8E5M2 => Some(matmul_bf8_e5m2_f32),
-        Codec::Bf4E2M1 => Some(matmul_bf4_e2m1_f32),
-        Codec::Fp6E3M2 => Some(matmul_fp6_e3m2_f32),
-        Codec::BFloat8 => None,
-        Codec::Q4K
-        | Codec::Q5K
-        | Codec::Q6K
-        | Codec::Q4_1
-        | Codec::Q8_1
-        | Codec::Q8_1Grouped
-        | Codec::Q8K
-        | Codec::Iq1S
-        | Codec::Iq1M
-        | Codec::Iq2Xxs
-        | Codec::Iq2S
-        | Codec::Tq10
-        | Codec::Tq20
-        | Codec::Mxfp4
-        | Codec::Nvfp4 => None,
-        _ => None,
-    }
-}
-
-/// This codec's single-shot `dequantize` decoder, or `None` when this table
-/// has no row-level decoder. `Q4_0`/`Q5_0`/`Float16`/`BFloat16` have a GGUF
-/// layout but are decoded by [`crate::cpu::run_node::dequantize_row`];
-/// `BFloat8` has no GGUF representation. Every other decodable
-/// codec's dispatch arm was already exactly one unconditional
-/// `xxx::dequantize(row_bytes, output)` call, so this returns that same
-/// function pointer rather than restating which decoder each codec maps to
-/// a second time.
-// clippy wants a `type` alias for the fn-pointer signature; a `type` alias
-// is a new named type, disallowed for this slice (inline it).
-#[allow(clippy::type_complexity)]
-#[must_use]
-pub(super) const fn codec_dequantize_fn(
-    codec: Codec,
-) -> Option<fn(&[u8], &mut [f32]) -> Result<(), proxima_gguf::quant::QuantError>> {
-    match codec {
-        Codec::Q4K => Some(q4_k::dequantize),
-        Codec::Q5K => Some(q5_k::dequantize),
-        Codec::Q3K => Some(q3_k::dequantize),
-        Codec::Q2K => Some(q2_k::dequantize),
-        Codec::Q6K => Some(q6_k::dequantize),
-        Codec::Q8_0 => Some(q8_0::dequantize),
-        Codec::Iq4Nl => Some(iq4_nl::dequantize),
-        Codec::Q5_1 => Some(q5_1::dequantize),
-        Codec::Q1_0 => Some(q1_0::dequantize),
-        Codec::Q2_0 => Some(q2_0::dequantize),
-        Codec::Pq2_0 => Some(pq2_0::dequantize),
-        Codec::Ptq1_0 => Some(ptq1_0::dequantize),
-        Codec::Iq2Xs => Some(iq2_xs::dequantize),
-        Codec::Iq3Xxs => Some(iq3_xxs::dequantize),
-        Codec::Iq3S => Some(iq3_s::dequantize),
-        Codec::Iq4Xs => Some(iq4_xs::dequantize),
-        Codec::Float16 => Some(gguf_f16::dequantize),
-        Codec::BFloat16 => Some(gguf_bf16::dequantize),
-        Codec::Bf8E5M2 => Some(dequantize_bf8_e5m2),
-        Codec::Bf4E2M1 => Some(dequantize_bf4_e2m1),
-        Codec::Fp6E3M2 => Some(dequantize_fp6_e3m2),
-        Codec::Q4_0
-        | Codec::Q5_0
-        | Codec::BFloat8
-        | Codec::Q4_1
-        | Codec::Q8_1
-        | Codec::Q8_1Grouped
-        | Codec::Q8K
-        | Codec::Iq1S
-        | Codec::Iq1M
-        | Codec::Iq2Xxs
-        | Codec::Iq2S
-        | Codec::Tq10
-        | Codec::Tq20
-        | Codec::Mxfp4
-        | Codec::Nvfp4 => None,
-        _ => None,
     }
 }
 
@@ -2043,8 +1832,7 @@ impl<'a> QuantizedBlock<'a> {
     /// entry -- the one table `run_reduce_quantized`, `build_matmul_stage_plan`,
     /// and `dequantize_row` all compose down to instead of each
     /// hand-matching the same per-codec constants a second and third time.
-    /// Geometry is `NumericFormat::packed_bytes` and `packed_elements`; a
-    /// codec is admitted when it has a ggml type or a matmul kernel.
+    /// Geometry is `NumericFormat::packed_bytes` and `packed_elements`.
     #[must_use]
     pub const fn block_layout(&self) -> Option<(usize, usize)> {
         let (QuantizedBlock::Packed { codec, .. } | QuantizedBlock::PackedStrided { codec, .. }) =
@@ -2052,44 +1840,26 @@ impl<'a> QuantizedBlock<'a> {
         else {
             return None;
         };
-        if codec_to_decodable_ggml_type(*codec).is_none() && codec_matmul_f32_kernel(*codec).is_none() {
+        if codec.packed_bytes() == 0 {
             return None;
         }
         Some((codec.packed_bytes() as usize, codec.packed_elements() as usize))
     }
 
-    /// This codec's single-shot `matmul_*_f32` kernel -- see
-    /// `codec_matmul_f32_kernel` for the full per-codec table and its own
-    /// doc on why `Q4K`/`Q5K`/`Q6K` stay `None` here.
-    // clippy wants a `type` alias for the fn-pointer signature; a `type`
-    // alias is a new named type, disallowed for this slice (inline it).
-    #[allow(clippy::type_complexity)]
-    #[must_use]
-    pub const fn matmul_f32_kernel(
+    /// Decodes `bytes` (whole blocks of this block's format) into `out` through
+    /// [`decode_blocks`], the one total decode; `None` for decoded variants.
+    ///
+    /// # Errors
+    /// [`proxima_numeric::NumericError`] when `bytes`/`out` are not whole blocks.
+    pub fn dequantize(
         &self,
-    ) -> Option<fn(&[u8], usize, &[f32]) -> Result<Vec<f32>, TensorError>> {
+        bytes: &[u8],
+        out: &mut [f32],
+    ) -> Option<Result<usize, proxima_numeric::NumericError>> {
         match self {
             QuantizedBlock::Float32(_) | QuantizedBlock::Int32(_) => None,
             QuantizedBlock::Packed { codec, .. } | QuantizedBlock::PackedStrided { codec, .. } => {
-                codec_matmul_f32_kernel(*codec)
-            }
-        }
-    }
-
-    /// This codec's single-shot `dequantize` decoder -- see
-    /// `codec_dequantize_fn` for the full per-codec table and its own doc
-    /// on which decodable codecs have no row-level decode path.
-    // clippy wants a `type` alias for the fn-pointer signature; a `type`
-    // alias is a new named type, disallowed for this slice (inline it).
-    #[allow(clippy::type_complexity)]
-    #[must_use]
-    pub const fn dequantize_fn(
-        &self,
-    ) -> Option<fn(&[u8], &mut [f32]) -> Result<(), proxima_gguf::quant::QuantError>> {
-        match self {
-            QuantizedBlock::Float32(_) | QuantizedBlock::Int32(_) => None,
-            QuantizedBlock::Packed { codec, .. } | QuantizedBlock::PackedStrided { codec, .. } => {
-                codec_dequantize_fn(*codec)
+                Some(decode_blocks(codec, bytes, out))
             }
         }
     }
@@ -2220,18 +1990,4 @@ mod tests {
         assert!(plain.host_view().packed_bytes().is_none());
     }
 
-    #[test]
-    fn every_ggml_decodable_format_packs_to_its_ggml_wire_shape() {
-        let mut compared = 0_usize;
-        for codec in NumericFormat::ALL {
-            let Some(ggml) = codec_to_decodable_ggml_type(codec) else {
-                continue;
-            };
-            let wire = ggml.wire_shape();
-            let numeric = (u64::from(codec.packed_bytes()), u64::from(codec.packed_elements()));
-            assert_eq!(numeric, (wire.block_bytes, wire.block_elements), "{codec:?} against {ggml:?}");
-            compared += 1;
-        }
-        assert!(compared > 0, "no format resolved to a ggml type");
-    }
 }

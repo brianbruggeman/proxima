@@ -388,7 +388,7 @@ impl FlatBlockForm {
 #[cfg(test)]
 mod tests {
     use proxima_numeric::block_layout::BlockLayout;
-    use proxima_numeric::decode::decode_block;
+    use proxima_numeric::decode::decode_blocks;
     use proxima_numeric::float_layout::FloatLayout;
     use proxima_numeric::format::NumericFormat;
 
@@ -580,7 +580,7 @@ mod tests {
 
     fn decode(format: &NumericFormat, block: &[u8]) -> Vec<f32> {
         let mut values = vec![0.0f32; 32];
-        decode_block(format, block, &mut values).expect("the block decodes");
+        decode_blocks(format, block, &mut values).expect("the block decodes");
         values
     }
 

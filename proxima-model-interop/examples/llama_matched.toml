@@ -11,6 +11,7 @@ gpu_layers = -1
 # MMVQ_MAX_BATCH_SIZE rows, mmq above); its metal backend does not. selected by --backend, no other entry.
 [backend.cuda.numeric_policy]
 activation_quantization = true
+input_rounding = true
 activation_scale_arithmetic = "quotient"
 reciprocal_activation_scale_above_rows = 8
 

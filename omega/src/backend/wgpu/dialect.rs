@@ -70,8 +70,22 @@ impl Dialect for Wgsl {
             Intrinsic::Clamp => "clamp",
             Intrinsic::Min => "min",
             Intrinsic::Abs => "abs",
+            Intrinsic::Fma => "fma",
         };
         format!("{name}({})", args.join(", "))
+    }
+
+    fn dot(&self, row: HardwareScalar, left: &[&str], right: &[&str]) -> Option<String> {
+        let width = left.len();
+        if !(2..=4).contains(&width) || right.len() != width {
+            return None;
+        }
+        let name = self.scalar(row)?;
+        Some(format!(
+            "dot(vec{width}<{name}>({}), vec{width}<{name}>({}))",
+            left.join(", "),
+            right.join(", ")
+        ))
     }
 
     fn function(&self, returns: &str, name: &str, parameters: &str) -> String {
@@ -96,6 +110,14 @@ impl Dialect for Wgsl {
         )
     }
 
+    fn load(&self, buffer: &str, byte_index: &str, bytes: u8) -> Option<String> {
+        let word_bytes = u32::from(WORD_BITS) / u8::BITS;
+        (u32::from(bytes) == word_bytes).then(|| {
+            let suffix = self.unsigned_suffix();
+            format!("{buffer}[({byte_index}) / {word_bytes}{suffix}]")
+        })
+    }
+
     fn declare(&self, ty: &str, name: &str, value: &str) -> String {
         format!("let {name}: {ty} = {value};")
     }
@@ -106,5 +128,13 @@ impl Dialect for Wgsl {
 
     fn branch(&self, condition: &str) -> String {
         format!("if ({condition}) {{")
+    }
+
+    fn table(&self, element: &str, name: &str, entries: &[String]) -> String {
+        let count = entries.len();
+        format!(
+            "var<private> {name}: array<{element}, {count}> = array<{element}, {count}>({});",
+            entries.join(", ")
+        )
     }
 }

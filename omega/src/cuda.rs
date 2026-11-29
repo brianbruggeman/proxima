@@ -30,7 +30,7 @@
 //!
 //! - **Elementwise**, **`Keep::Reduce`** (serial per-output-element fold, plus
 //!   a warp-shuffle cooperative fold for the associative/commutative
-//!   `ScalarOp`s — see `reduce_is_cooperative`), and **`Keep::Scan`**
+//!   `ScalarOp`s — see `BoundOp::reduce_folds_as_tree`), and **`Keep::Scan`**
 //!   (one thread, serial over every outer line — matching
 //!   `proxima_tensor::cpu::run_scan`'s persistent accumulator, the same shape
 //!   `crate::wgsl::render_scan` takes).
@@ -39,9 +39,9 @@
 //!   `crate::msl`'s own gather-fetch renderer's `atomic_fetch_max` does, so
 //!   `omega::execute`'s driver can turn a nonzero slot into the same
 //!   `TensorError::GatherIndexOutOfRange` the CPU oracle reports.
-//! - **Packed operands**: `Q4_K`/`Q5_K`/`Q6_K`/`Q8_0`/`Q4_0`/`Q5_0` plus
-//!   `Float16`/`BFloat16`, ported from [`crate::msl`]'s own unpack constants
-//!   — see [`Q4K_UNPACK_CUDA`] and its siblings.
+//! - **Packed operands**: every format [`crate::render::element`] spells, read through
+//!   `packed_element_{k}`; a reduce decodes runs of eight through [`crate::render::run`]
+//!   for any format [`crate::render::run_admits`] admits.
 //! - **`f32`/`f16`** (`type_token`) — `f16` needs `<cuda_fp16.h>`'s
 //!   `__half`, this module's one CUDA-specific preamble line MSL's `half`
 //!   needed no analogue for.
@@ -62,10 +62,10 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use proxima_numeric::block_layout::BlockLayout;
-use proxima_numeric::{DType, FloatLayout, NumericPolicy, NumericRewrite, ScaleArithmetic, admit};
+use proxima_numeric::{DType, FloatLayout, NumericPolicy, ScaleArithmetic};
 use proxima_tensor::{
-    ActivationLimits, BoundOp, BoundOpKind, ComposedBody, DeviceMemory, Executes, Form, Keep,
-    Layout, Lookup, NodeId, Op, ReduceInit, Refusal, ScalarOp, ScorePlanes, StepArg,
+    ActivationLimits, BoundOp, BoundOpKind, BoundOperand, ComposedBody, DeviceMemory, Executes,
+    Form, Keep, Layout, Lookup, NodeId, Op, ReduceInit, Refusal, ScalarOp, ScorePlanes,
 };
 
 use crate::backend::cuda::dialect::Cuda;
@@ -79,17 +79,17 @@ use crate::epilogue::{
 };
 use crate::error::EmitError;
 use crate::grid::checked_product;
-use crate::identity::{op_token, operand_codecs, reduce_epilogue_is_identity};
+use crate::identity::{op_token, reduce_epilogue_is_identity};
 use crate::lowering::{
-    Binding, Codec, OperandDtypes, PackedOperands, dispatch_bindings, gather_count,
-    gather_is_reduction_invariant, gather_slots, is_cooperative_reduce_op, operand_dtype,
-    program_operand_dtypes, reduction_dims,
+    Binding, Codec, OperandDtypes, dispatch_bindings, gather_count, gather_is_reduction_invariant,
+    gather_slots, lower, operand_dtype, program_operand_dtypes, reduction_dims,
 };
-use crate::render::HardwareScalar;
+use crate::render::{Dialect, HardwareScalar};
 use target::Target;
 
 mod block_dot;
 mod block_quantize;
+mod device_functions;
 mod grouped_gemm;
 mod int8_gemm;
 pub(crate) mod mma_gemm;
@@ -112,10 +112,10 @@ use grouped_gemm::{
 };
 use int8_gemm::INT8_MMA_INSTRUCTION;
 pub use int8_gemm::is_int8_weight;
-pub use mma_gemm::is_mma_weight;
+pub use mma_gemm::mma_admits;
 use mma_gemm::{
-    GEMM_THREADS, MMA_F16_HELPER, MMA_GEMM_HELPERS, MMA_INSTRUCTION, mma_contraction_grant,
-    mma_gemm_plan, mma_gemm_threads, push_mma_gemm_body, reads_prequantized_activation,
+    GEMM_THREADS, MMA_INSTRUCTION, mma_contraction_grant, mma_gemm_plan, mma_gemm_threads,
+    push_mma_gemm_body, push_mma_runs, reads_prequantized_activation,
 };
 use row_tile::{ROW_TILE, push_row_tiled_cooperative_body, row_tile_axis};
 use split_attention::{
@@ -125,13 +125,6 @@ use staged_matvec::{
     STAGED_THREADS, push_staged_matvec_body, staged_matvec_plan, staged_matvec_threads,
     staged_prepass, staged_prepass_grid, staged_scratch_len, staged_scratch_node,
 };
-
-/// Appended to a Q4_0 matvec's CUDA entry name only when
-/// `NumericPolicy::activation_quantization` is granted and the dp4a
-/// recogniser matches -- the int8-activation body is a different kernel from
-/// the f32 body for the same op, so the two must never share a compiled
-/// module.
-const ACTIVATION_QUANTIZED_MATVEC_TOKEN: &str = "_aq8dp4";
 
 /// Every lane of one NVIDIA warp — fixed at 32 on every CUDA-capable GPU
 /// generation to date, the same "hardware-family fact, never a policy knob"
@@ -221,17 +214,13 @@ pub use crate::grid::{DEFAULT_BLOCK_WIDTH, LaunchGrid as CudaGridSpec};
 ///     &[activated],
 ///     proxima_numeric::NumericPolicy::default(),
 /// )?;
-/// let packed_operands = omega::PackedOperands::new();
-/// let kernel = omega::emit_cuda(&bound_ops[0], &packed_operands)?;
+/// let kernel = omega::emit_cuda(&bound_ops[0])?;
 /// assert!(kernel.source.contains("extern \"C\" __global__"));
 /// assert!(kernel.source.contains("tanhf("));
 /// # Ok::<(), Box<dyn std::error::Error>>(())
 /// ```
-pub fn emit_cuda(
-    resolved: &BoundOp,
-    packed_operands: &PackedOperands,
-) -> Result<CudaKernel, EmitError> {
-    emit_cuda_with_policy(resolved, packed_operands, NumericPolicy::default())
+pub fn emit_cuda(resolved: &BoundOp) -> Result<CudaKernel, EmitError> {
+    emit_cuda_with_policy(resolved, NumericPolicy::default())
 }
 
 /// Device facts that shape emitted launch grids; the default is an unknown device.
@@ -249,72 +238,86 @@ pub struct EmitDevice {
 pub fn emit_cuda_for_program(
     program: &[Op],
     resolved: &BoundOp,
-    packed_operands: &PackedOperands,
     numeric_policy: NumericPolicy,
+    grant: &Executes,
 ) -> Result<CudaKernel, EmitError> {
     let table = program_operand_dtypes(
         program,
         core::slice::from_ref(resolved),
-        packed_operands,
         numeric_policy,
-        &executes(&Target::CUDA),
+        grant,
     );
     emit_cuda_with_operand_dtypes(
         resolved,
-        packed_operands,
         numeric_policy,
         EmitDevice::default(),
         &table,
+        grant,
     )
 }
 
+/// [`emit_cuda_on_device`] for the stock CUDA grant ([`executes`] of [`Target::CUDA`]); a caller
+/// holding a plan's own grant calls [`emit_cuda_with_operand_dtypes`] with it instead.
 pub fn emit_cuda_with_policy(
     resolved: &BoundOp,
-    packed_operands: &PackedOperands,
     numeric_policy: NumericPolicy,
 ) -> Result<CudaKernel, EmitError> {
-    emit_cuda_on_device(
-        resolved,
-        packed_operands,
-        numeric_policy,
-        EmitDevice::default(),
-    )
+    emit_cuda_on_device(resolved, numeric_policy, EmitDevice::default())
 }
 
 /// Emits for a known device: launch grids are shaped to its multiprocessor count.
 pub fn emit_cuda_on_device(
     resolved: &BoundOp,
-    packed_operands: &PackedOperands,
     numeric_policy: NumericPolicy,
     device: EmitDevice,
 ) -> Result<CudaKernel, EmitError> {
     emit_cuda_with_operand_dtypes(
         resolved,
-        packed_operands,
         numeric_policy,
         device,
         &OperandDtypes::new(),
+        &executes(&Target::CUDA),
     )
 }
 
 /// [`emit_cuda_on_device`] reading each elementwise operand in the dtype `operand_dtypes` records
 /// for its producing node (the shared [`OperandDtypes`] table Metal reads too); an absent node
-/// reads in the op's own dtype.
+/// reads in the op's own dtype. `grant` is the plan's own [`Executes`]: every schedule the emitter
+/// takes or declines (tiled, grouped, int8-dot, attention) reads it and nothing else.
 pub fn emit_cuda_with_operand_dtypes(
     resolved: &BoundOp,
-    packed_operands: &PackedOperands,
     numeric_policy: NumericPolicy,
     device: EmitDevice,
     operand_dtypes: &OperandDtypes,
+    grant: &Executes,
 ) -> Result<CudaKernel, EmitError> {
     emit_on_target(
         Target::CUDA,
-        resolved,
-        packed_operands,
+        &lowered(resolved, numeric_policy, grant),
         numeric_policy,
         device,
         operand_dtypes,
+        grant,
     )
+}
+
+/// The op after [`lower`] under `numeric_policy` and `grant`: the public emit entries take ops
+/// that may not have been lowered, so the reduce schedule the renderers read is written here once.
+fn lowered(resolved: &BoundOp, numeric_policy: NumericPolicy, grant: &Executes) -> BoundOp {
+    let mut ops = [resolved.clone()];
+    lower(&mut ops, numeric_policy, grant);
+    let [op] = ops;
+    op
+}
+
+fn lowered_all(
+    resolved: &[BoundOp],
+    numeric_policy: NumericPolicy,
+    grant: &Executes,
+) -> Vec<BoundOp> {
+    let mut ops = resolved.to_vec();
+    lower(&mut ops, numeric_policy, grant);
+    ops
 }
 
 /// [`emit_cuda_with_operand_dtypes`] for an explicit [`Target`] — the one renderer both
@@ -323,20 +326,20 @@ pub fn emit_cuda_with_operand_dtypes(
 pub(crate) fn emit_on_target(
     target: Target,
     resolved: &BoundOp,
-    packed_operands: &PackedOperands,
     numeric_policy: NumericPolicy,
     device: EmitDevice,
     operand_dtypes: &OperandDtypes,
+    grant: &Executes,
 ) -> Result<CudaKernel, EmitError> {
     validate(resolved)?;
     if let Some(grouped) =
-        grouped_kernel(target, resolved, packed_operands, numeric_policy, device, operand_dtypes)?
+        grouped_kernel(target, resolved, numeric_policy, device, operand_dtypes, grant)?
     {
         return Ok(grouped);
     }
-    let quantized = operand_codecs(resolved, packed_operands);
-    reject_unserved_prequantized(target, resolved, &quantized, numeric_policy, device)?;
-    let form_refusal = executes(&target).admit(resolved).err().map(refusal_kind);
+    let quantized = resolved.operand_formats().collect::<Vec<_>>();
+    reject_unserved_prequantized(target, resolved, &quantized, numeric_policy, device, grant)?;
+    let form_refusal = grant.admit(resolved).err().map(refusal_kind);
     let attention_chunks = if target.card_asm {
         split_chunks(&resolved.kind, device)
     } else {
@@ -350,16 +353,9 @@ pub(crate) fn emit_on_target(
             numeric_policy,
             &quantized,
         )?,
-        _ => entry_name(
-            target,
-            resolved,
-            packed_operands,
-            &quantized,
-            numeric_policy,
-            device,
-        ),
+        _ => entry_name(target, resolved, &quantized, numeric_policy, device, grant),
     };
-    let operand_types = plain_operand_types(target, resolved, &quantized, operand_dtypes)?;
+    let operand_types = plain_operand_types(target, resolved, operand_dtypes)?;
     let entry = format!(
         "{entry}{}",
         operand_type_suffix(target, resolved, &quantized, &operand_types)?
@@ -379,6 +375,7 @@ pub(crate) fn emit_on_target(
                 &quantized,
                 numeric_policy,
                 device,
+                grant,
                 None,
                 &operand_types,
             )?;
@@ -428,13 +425,14 @@ pub(crate) fn emit_on_target(
         }
     };
     let (grid, extra_outputs) =
-        extent_fields(target, resolved, &quantized, numeric_policy, device)?;
+        extent_fields(target, resolved, &quantized, numeric_policy, device, grant)?;
     let prologue = prologue_kernels(
         target,
         resolved,
         &quantized,
         numeric_policy,
         device,
+        grant,
         &entry,
         &source,
     )?;
@@ -455,16 +453,16 @@ pub(crate) fn emit_on_target(
 fn grouped_kernel(
     target: Target,
     resolved: &BoundOp,
-    packed_operands: &PackedOperands,
     numeric_policy: NumericPolicy,
     device: EmitDevice,
     operand_dtypes: &OperandDtypes,
+    grant: &Executes,
 ) -> Result<Option<CudaKernel>, EmitError> {
-    if !executes(&target).forms.contains(Form::GroupedContraction) {
+    if !grant.forms.contains(Form::GroupedContraction) {
         return Ok(None);
     }
     let Some(([prepass, mut grouped], words)) =
-        emit_grouped_on_target(target, resolved, packed_operands, numeric_policy, device, operand_dtypes)?
+        emit_grouped_on_target(target, resolved, numeric_policy, device, operand_dtypes, grant)?
     else {
         return Ok(None);
     };
@@ -482,17 +480,17 @@ fn grouped_kernel(
 /// Whatever rendering the grouped kernel returns.
 pub fn emit_cuda_grouped_on_device(
     resolved: &BoundOp,
-    packed_operands: &PackedOperands,
     numeric_policy: NumericPolicy,
     device: EmitDevice,
+    grant: &Executes,
 ) -> Result<Option<([CudaKernel; 2], usize)>, EmitError> {
     emit_grouped_on_target(
         Target::CUDA,
-        resolved,
-        packed_operands,
+        &lowered(resolved, numeric_policy, grant),
         numeric_policy,
         device,
         &OperandDtypes::new(),
+        grant,
     )
 }
 
@@ -505,20 +503,18 @@ pub fn emit_cuda_grouped_on_device(
 pub(crate) fn emit_grouped_on_target(
     target: Target,
     resolved: &BoundOp,
-    packed_operands: &PackedOperands,
     numeric_policy: NumericPolicy,
     device: EmitDevice,
     operand_dtypes: &OperandDtypes,
+    grant: &Executes,
 ) -> Result<Option<([CudaKernel; 2], usize)>, EmitError> {
     if !target.card_asm || !resolved.launches() {
         return Ok(None);
     }
     validate(resolved)?;
-    let quantized = operand_codecs(resolved, packed_operands);
-    let input = crate::bind_plan::routed_contraction_input(
-        resolved, packed_operands, operand_dtypes, numeric_policy,
-    );
-    let Some(plan) = grouped_gemm_plan(resolved, &quantized, numeric_policy) else {
+    let quantized = resolved.operand_formats().collect::<Vec<_>>();
+    let input = crate::bind_plan::routed_contraction_input(resolved, operand_dtypes, numeric_policy);
+    let Some(plan) = grouped_gemm_plan(target, resolved, &quantized, numeric_policy, grant) else {
         return Ok(None);
     };
     if let Some((_, input)) = input {
@@ -532,17 +528,10 @@ pub(crate) fn emit_grouped_on_target(
         {
             return Ok(None);
         }
-    } else if !packed_operands.contains_key(&resolved.operands()[plan.gemm.activation].0) {
+    } else if resolved.operands()[plan.gemm.activation].3.is_none() {
         return Ok(None);
     }
-    let base = entry_name(
-        target,
-        resolved,
-        packed_operands,
-        &quantized,
-        numeric_policy,
-        device,
-    );
+    let base = entry_name(target, resolved, &quantized, numeric_policy, device, grant);
     let entry = grouped_entry(&base);
     let (mut source, reduce_path) = render_reduce(
         target,
@@ -551,6 +540,7 @@ pub(crate) fn emit_grouped_on_target(
         &quantized,
         numeric_policy,
         device,
+        grant,
         Some(&plan),
         &[],
     )?;
@@ -583,13 +573,14 @@ fn reject_unserved_prequantized(
     quantized: &[Option<Codec>],
     numeric_policy: NumericPolicy,
     device: EmitDevice,
+    grant: &Executes,
 ) -> Result<(), EmitError> {
     let staged = target.card_asm
-        && staged_matvec_plan(target, resolved, quantized, numeric_policy, device)
+        && staged_matvec_plan(target, resolved, quantized, numeric_policy, device, grant)
             .is_some_and(|plan| plan.external.is_some());
     let served = staged
         || (target.card_asm
-            && mma_gemm_plan(resolved, quantized, numeric_policy)
+            && mma_gemm_plan(target, resolved, quantized, numeric_policy, grant)
                 .is_some_and(|plan| plan.int8.is_some()));
     if reads_prequantized_activation(quantized) && !served {
         return Err(EmitError::CudaUnsupportedOpKind {
@@ -602,12 +593,14 @@ fn reject_unserved_prequantized(
 
 /// The kernels launched ahead of the op: they are sized by its extents like the grid, so a
 /// reused kernel rebuilds them rather than keeping the previous extents' launch.
+#[allow(clippy::too_many_arguments)] // one context per argument; a bundle would be a type that only relocates them
 fn prologue_kernels(
     target: Target,
     resolved: &BoundOp,
     quantized: &[Option<Codec>],
     numeric_policy: NumericPolicy,
     device: EmitDevice,
+    grant: &Executes,
     entry: &str,
     source: &str,
 ) -> Result<Vec<CudaKernel>, EmitError> {
@@ -615,7 +608,7 @@ fn prologue_kernels(
         return Ok(Vec::new());
     }
     match (
-        staged_matvec_plan(target, resolved, quantized, numeric_policy, device),
+        staged_matvec_plan(target, resolved, quantized, numeric_policy, device, grant),
         split_chunks(&resolved.kind, device),
     ) {
         (Some(plan), _) if plan.scratch => {
@@ -635,6 +628,7 @@ fn extent_fields(
     quantized: &[Option<Codec>],
     numeric_policy: NumericPolicy,
     device: EmitDevice,
+    grant: &Executes,
 ) -> Result<(CudaGridSpec, Vec<(NodeId, usize)>), EmitError> {
     // the bound-op layer owns whether an op dispatches at all; an empty tensor
     // is an idle grid here, never a zero-thread launch the driver would reject
@@ -644,19 +638,19 @@ fn extent_fields(
     if matches!(resolved.kind, BoundOpKind::BlockQuantize { .. }) {
         return Ok((block_quantize_grid(resolved)?, Vec::new()));
     }
-    let cooperative = reduce_is_cooperative(resolved, quantized, numeric_policy);
+    let cooperative = resolved.reduce_folds_as_tree;
     let row_tile = target
         .card_asm
-        .then(|| row_tile_axis(resolved, quantized, numeric_policy))
+        .then(|| row_tile_axis(resolved, quantized))
         .flatten();
     let gemm = target
         .card_asm
-        .then(|| mma_gemm_plan(resolved, quantized, numeric_policy))
+        .then(|| mma_gemm_plan(target, resolved, quantized, numeric_policy, grant))
         .flatten();
     let reduce_width = cooperative_width(target, resolved, quantized);
     let staged = target
         .card_asm
-        .then(|| staged_matvec_plan(target, resolved, quantized, numeric_policy, device))
+        .then(|| staged_matvec_plan(target, resolved, quantized, numeric_policy, device, grant))
         .flatten();
     let kind = resolved.kind.name();
     let grid = if let Some(plan) = staged.as_ref() {
@@ -800,41 +794,42 @@ pub fn emit_cuda_reusing(
     previous_bound: &[BoundOp],
     previous_kernels: Vec<CudaKernel>,
     resolved: &[BoundOp],
-    packed_operands: &PackedOperands,
     numeric_policy: NumericPolicy,
     device: EmitDevice,
+    grant: &Executes,
 ) -> Result<(Vec<CudaKernel>, usize), (NodeId, EmitError)> {
     emit_cuda_reusing_with_operand_dtypes(
         previous_bound,
         previous_kernels,
         resolved,
-        packed_operands,
         numeric_policy,
         device,
         &OperandDtypes::new(),
+        grant,
     )
 }
 
 /// [`emit_cuda_reusing`] reading operands from the shared [`OperandDtypes`] table; the caller owns
 /// the premise that `operand_dtypes` is the same one the previous kernels were emitted under.
+#[allow(clippy::too_many_arguments)] // one context per argument; a bundle would be a type that only relocates them
 pub fn emit_cuda_reusing_with_operand_dtypes(
     previous_bound: &[BoundOp],
     previous_kernels: Vec<CudaKernel>,
     resolved: &[BoundOp],
-    packed_operands: &PackedOperands,
     numeric_policy: NumericPolicy,
     device: EmitDevice,
     operand_dtypes: &OperandDtypes,
+    grant: &Executes,
 ) -> Result<(Vec<CudaKernel>, usize), (NodeId, EmitError)> {
     emit_reusing_on_target(
         Target::CUDA,
-        previous_bound,
+        &lowered_all(previous_bound, numeric_policy, grant),
         previous_kernels,
-        resolved,
-        packed_operands,
+        &lowered_all(resolved, numeric_policy, grant),
         numeric_policy,
         device,
         operand_dtypes,
+        grant,
     )
 }
 
@@ -844,10 +839,10 @@ pub(crate) fn emit_reusing_on_target(
     previous_bound: &[BoundOp],
     previous_kernels: Vec<CudaKernel>,
     resolved: &[BoundOp],
-    packed_operands: &PackedOperands,
     numeric_policy: NumericPolicy,
     device: EmitDevice,
     operand_dtypes: &OperandDtypes,
+    grant: &Executes,
 ) -> Result<(Vec<CudaKernel>, usize), (NodeId, EmitError)> {
     let mut previous: BTreeMap<NodeId, (&BoundOp, Option<CudaKernel>)> = previous_bound
         .iter()
@@ -859,9 +854,7 @@ pub(crate) fn emit_reusing_on_target(
     for bound in resolved {
         let unchanged = previous
             .get_mut(&bound.node)
-            .filter(|(old, _)| {
-                same_emitted_text(target, old, bound, packed_operands, numeric_policy, device)
-            })
+            .filter(|(old, _)| same_emitted_text(target, old, bound, numeric_policy, device, grant))
             .and_then(|(_, kernel)| kernel.take());
         kernels.push(match unchanged {
             Some(kernel) => {
@@ -870,22 +863,15 @@ pub(crate) fn emit_reusing_on_target(
                     target,
                     kernel,
                     bound,
-                    packed_operands,
                     numeric_policy,
                     device,
                     operand_dtypes,
+                    grant,
                 )
                 .map_err(|error| (bound.node, error))?
             }
-            None => emit_on_target(
-                target,
-                bound,
-                packed_operands,
-                numeric_policy,
-                device,
-                operand_dtypes,
-            )
-            .map_err(|error| (bound.node, error))?,
+            None => emit_on_target(target, bound, numeric_policy, device, operand_dtypes, grant)
+                .map_err(|error| (bound.node, error))?,
         });
     }
     Ok((kernels, reused))
@@ -901,18 +887,18 @@ pub fn refit_kernel(
     old: &BoundOp,
     new: &BoundOp,
     kernel: &mut CudaKernel,
-    packed_operands: &PackedOperands,
     numeric_policy: NumericPolicy,
     device: EmitDevice,
+    grant: &Executes,
 ) -> Result<bool, EmitError> {
     refit_kernel_with_operand_dtypes(
         old,
         new,
         kernel,
-        packed_operands,
         numeric_policy,
         device,
         &OperandDtypes::new(),
+        grant,
     )
 }
 
@@ -920,24 +906,25 @@ pub fn refit_kernel(
 ///
 /// # Errors
 /// The emit error of `new` when the text has to be regenerated.
+#[allow(clippy::too_many_arguments)] // one context per argument; a bundle would be a type that only relocates them
 pub fn refit_kernel_with_operand_dtypes(
     old: &BoundOp,
     new: &BoundOp,
     kernel: &mut CudaKernel,
-    packed_operands: &PackedOperands,
     numeric_policy: NumericPolicy,
     device: EmitDevice,
     operand_dtypes: &OperandDtypes,
+    grant: &Executes,
 ) -> Result<bool, EmitError> {
     refit_kernel_on_target(
         Target::CUDA,
-        old,
-        new,
+        &lowered(old, numeric_policy, grant),
+        &lowered(new, numeric_policy, grant),
         kernel,
-        packed_operands,
         numeric_policy,
         device,
         operand_dtypes,
+        grant,
     )
 }
 
@@ -947,23 +934,16 @@ pub(crate) fn refit_kernel_on_target(
     old: &BoundOp,
     new: &BoundOp,
     kernel: &mut CudaKernel,
-    packed_operands: &PackedOperands,
     numeric_policy: NumericPolicy,
     device: EmitDevice,
     operand_dtypes: &OperandDtypes,
+    grant: &Executes,
 ) -> Result<bool, EmitError> {
-    if !same_emitted_text(target, old, new, packed_operands, numeric_policy, device) {
-        *kernel = emit_on_target(
-            target,
-            new,
-            packed_operands,
-            numeric_policy,
-            device,
-            operand_dtypes,
-        )?;
+    if !same_emitted_text(target, old, new, numeric_policy, device, grant) {
+        *kernel = emit_on_target(target, new, numeric_policy, device, operand_dtypes, grant)?;
         return Ok(false);
     }
-    refit_extent_fields_in_place(target, kernel, new, packed_operands, numeric_policy, device, operand_dtypes)?;
+    refit_extent_fields_in_place(target, kernel, new, numeric_policy, device, operand_dtypes, grant)?;
     Ok(true)
 }
 
@@ -975,18 +955,18 @@ pub(crate) fn refit_kernel_on_target(
 pub fn refit_grid(
     kernel: &mut CudaKernel,
     new: &BoundOp,
-    packed_operands: &PackedOperands,
     numeric_policy: NumericPolicy,
     device: EmitDevice,
+    grant: &Executes,
 ) -> Result<(), EmitError> {
     refit_grid_on_target(
         Target::CUDA,
         kernel,
-        new,
-        packed_operands,
+        &lowered(new, numeric_policy, grant),
         numeric_policy,
         device,
         &OperandDtypes::new(),
+        grant,
     )
 }
 
@@ -994,21 +974,21 @@ pub(crate) fn refit_grid_on_target(
     target: Target,
     kernel: &mut CudaKernel,
     new: &BoundOp,
-    packed_operands: &PackedOperands,
     numeric_policy: NumericPolicy,
     device: EmitDevice,
     operand_dtypes: &OperandDtypes,
+    grant: &Executes,
 ) -> Result<(), EmitError> {
-    if let Some(grouped) = grouped_kernel(target, new, packed_operands, numeric_policy, device, operand_dtypes)? {
+    if let Some(grouped) = grouped_kernel(target, new, numeric_policy, device, operand_dtypes, grant)? {
         *kernel = grouped;
         return Ok(());
     }
-    let quantized = operand_codecs(new, packed_operands);
+    let quantized = new.operand_formats().collect::<Vec<_>>();
     let staged = target
         .card_asm
         .then(|| {
             new.launches()
-                .then(|| staged_matvec_plan(target, new, &quantized, numeric_policy, device))
+                .then(|| staged_matvec_plan(target, new, &quantized, numeric_policy, device, grant))
                 .flatten()
         })
         .flatten()
@@ -1016,7 +996,7 @@ pub(crate) fn refit_grid_on_target(
     match (staged, kernel.prologue.as_mut_slice()) {
         (Some(plan), [prepass]) => {
             let (grid, extra_outputs) =
-                extent_fields(target, new, &quantized, numeric_policy, device)?;
+                extent_fields(target, new, &quantized, numeric_policy, device, grant)?;
             prepass.grid = staged_prepass_grid(&plan, new.node)?;
             kernel.grid = grid;
             kernel.extra_outputs = extra_outputs;
@@ -1026,10 +1006,10 @@ pub(crate) fn refit_grid_on_target(
             target,
             kernel,
             new,
-            packed_operands,
             numeric_policy,
             device,
             operand_dtypes,
+            grant,
         ),
     }
 }
@@ -1039,11 +1019,18 @@ pub(crate) fn refit_grid_on_target(
 pub fn same_text_modulo_extents(
     old: &BoundOp,
     new: &BoundOp,
-    packed: &PackedOperands,
     numeric_policy: NumericPolicy,
     device: EmitDevice,
+    grant: &Executes,
 ) -> bool {
-    same_text_modulo_extents_on_target(Target::CUDA, old, new, packed, numeric_policy, device)
+    same_text_modulo_extents_on_target(
+        Target::CUDA,
+        &lowered(old, numeric_policy, grant),
+        &lowered(new, numeric_policy, grant),
+        numeric_policy,
+        device,
+        grant,
+    )
 }
 
 /// [`same_text_modulo_extents`] for an explicit [`Target`].
@@ -1051,13 +1038,13 @@ pub(crate) fn same_text_modulo_extents_on_target(
     target: Target,
     old: &BoundOp,
     new: &BoundOp,
-    packed: &PackedOperands,
     numeric_policy: NumericPolicy,
     device: EmitDevice,
+    grant: &Executes,
 ) -> bool {
     old.dtype == new.dtype
         && project_text_kind(&old.kind) == project_text_kind(&new.kind)
-        && same_text_plan(target, old, new, packed, numeric_policy, device)
+        && same_text_plan(target, old, new, numeric_policy, device, grant)
 }
 
 /// Whether two ops emit the same CUDA C text. Layout stride and base values go
@@ -1068,34 +1055,34 @@ fn same_emitted_text(
     target: Target,
     old: &BoundOp,
     new: &BoundOp,
-    packed: &PackedOperands,
     numeric_policy: NumericPolicy,
     device: EmitDevice,
+    grant: &Executes,
 ) -> bool {
     old.dtype == new.dtype
         && project_text_kind(&old.kind) == project_text_kind(&new.kind)
-        && (old.extents == new.extents || !(reads_packed(old, packed) || reads_packed(new, packed)))
-        && same_text_plan(target, old, new, packed, numeric_policy, device)
+        && (old.extents == new.extents || !(reads_packed(old) || reads_packed(new)))
+        && same_text_plan(target, old, new, numeric_policy, device, grant)
 }
 
 fn same_text_plan(
     target: Target,
     old: &BoundOp,
     new: &BoundOp,
-    packed: &PackedOperands,
     numeric_policy: NumericPolicy,
     device: EmitDevice,
+    grant: &Executes,
 ) -> bool {
-    let old_codecs = operand_codecs(old, packed);
-    let new_codecs = operand_codecs(new, packed);
-    text_plan_token(target, old, &old_codecs, numeric_policy, device)
-        == text_plan_token(target, new, &new_codecs, numeric_policy, device)
+    let old_codecs = old.operand_formats().collect::<Vec<_>>();
+    let new_codecs = new.operand_formats().collect::<Vec<_>>();
+    text_plan_token(target, old, &old_codecs, numeric_policy, device, grant)
+        == text_plan_token(target, new, &new_codecs, numeric_policy, device, grant)
 }
 
-fn reads_packed(resolved: &BoundOp, packed: &PackedOperands) -> bool {
+fn reads_packed(resolved: &BoundOp) -> bool {
     resolved
         .all_read_sources()
-        .any(|(node, _, _)| packed.contains_key(node))
+        .any(|(_, _, _, format)| format.is_some())
 }
 
 /// The kind with every stride and base value replaced by its text-relevant
@@ -1156,8 +1143,8 @@ fn project_text_kind(kind: &BoundOpKind) -> BoundOpKind {
     projected
 }
 
-fn project_operands(operands: &mut [(NodeId, Layout, Option<Lookup>)]) {
-    for (_, layout, gather) in operands {
+fn project_operands(operands: &mut [BoundOperand]) {
+    for (_, layout, gather, _) in operands {
         *layout = text_layout(layout);
         if let Some(lookup) = gather {
             *lookup = text_lookup(lookup);
@@ -1189,19 +1176,19 @@ fn refit_extent_fields(
     target: Target,
     mut kernel: CudaKernel,
     bound: &BoundOp,
-    packed_operands: &PackedOperands,
     numeric_policy: NumericPolicy,
     device: EmitDevice,
     operand_dtypes: &OperandDtypes,
+    grant: &Executes,
 ) -> Result<CudaKernel, EmitError> {
     refit_extent_fields_in_place(
         target,
         &mut kernel,
         bound,
-        packed_operands,
         numeric_policy,
         device,
         operand_dtypes,
+        grant,
     )?;
     Ok(kernel)
 }
@@ -1210,23 +1197,25 @@ fn refit_extent_fields_in_place(
     target: Target,
     kernel: &mut CudaKernel,
     bound: &BoundOp,
-    packed_operands: &PackedOperands,
     numeric_policy: NumericPolicy,
     device: EmitDevice,
     operand_dtypes: &OperandDtypes,
+    grant: &Executes,
 ) -> Result<(), EmitError> {
-    if let Some(grouped) = grouped_kernel(target, bound, packed_operands, numeric_policy, device, operand_dtypes)? {
+    if let Some(grouped) = grouped_kernel(target, bound, numeric_policy, device, operand_dtypes, grant)? {
         *kernel = grouped;
         return Ok(());
     }
-    let quantized = operand_codecs(bound, packed_operands);
-    let (grid, extra_outputs) = extent_fields(target, bound, &quantized, numeric_policy, device)?;
+    let quantized = bound.operand_formats().collect::<Vec<_>>();
+    let (grid, extra_outputs) =
+        extent_fields(target, bound, &quantized, numeric_policy, device, grant)?;
     let prologue = prologue_kernels(
         target,
         bound,
         &quantized,
         numeric_policy,
         device,
+        grant,
         &kernel.entry,
         &kernel.source,
     )?;
@@ -1308,10 +1297,10 @@ pub(crate) fn pack_elementwise_uniforms(resolved: &BoundOp) -> Result<Vec<u8>, E
             resolved.extents.get(slot).copied().unwrap_or(0) as i64,
         );
     }
-    for (_, layout, _) in resolved.operands() {
+    for (_, layout, _, _) in resolved.operands() {
         push_cuda_i64(&mut bytes, layout.base);
     }
-    for (_, layout, _) in resolved.operands() {
+    for (_, layout, _, _) in resolved.operands() {
         for slot in 0..rank_len {
             push_cuda_i64(&mut bytes, layout.strides.get(slot).copied().unwrap_or(0));
         }
@@ -1355,7 +1344,7 @@ fn push_cuda_gather_uniforms(bytes: &mut Vec<u8>, bound: &BoundOp, rank_len: usi
     let gathers: Vec<&Lookup> = bound
         .operands()
         .iter()
-        .filter_map(|(_, _, lookup)| lookup.as_ref())
+        .filter_map(|(_, _, lookup, _)| lookup.as_ref())
         .collect();
     for lookup in &gathers {
         push_cuda_i64(bytes, lookup.index_layout.base);
@@ -1433,19 +1422,19 @@ pub fn pack_cuda_uniforms(resolved: &BoundOp) -> Result<Vec<u8>, EmitError> {
                 .collect();
             push_cuda_i64_row(&mut bytes, &output_extents, output_rank_len);
             push_cuda_i64_row(&mut bytes, &reduction_extents, reduce_rank_len);
-            for (_, layout, _) in resolved.operands() {
+            for (_, layout, _, _) in resolved.operands() {
                 push_cuda_i64(&mut bytes, layout.base);
             }
-            for (_, layout, _) in resolved.operands() {
+            for (_, layout, _, _) in resolved.operands() {
                 push_cuda_i64_row(&mut bytes, &layout.strides, rank_len);
             }
             push_cuda_i64(&mut bytes, out_layout.base);
             push_cuda_i64_row(&mut bytes, &out_layout.strides, rank_len);
             if !epilogue_operands.is_empty() {
-                for (_, layout, _) in epilogue_operands {
+                for (_, layout, _, _) in epilogue_operands {
                     push_cuda_i64(&mut bytes, layout.base);
                 }
-                for (_, layout, _) in epilogue_operands {
+                for (_, layout, _, _) in epilogue_operands {
                     push_cuda_i64_row(&mut bytes, &layout.strides, output_rank_len);
                 }
             }
@@ -1470,10 +1459,10 @@ pub fn pack_cuda_uniforms(resolved: &BoundOp) -> Result<Vec<u8>, EmitError> {
                 resolved.extents.last().copied().unwrap_or(1) as i64,
             );
             push_cuda_extents(&mut bytes, &resolved.extents[..outer_rank], outer_rank_len);
-            for (_, layout, _) in resolved.operands() {
+            for (_, layout, _, _) in resolved.operands() {
                 push_cuda_i64(&mut bytes, layout.base);
             }
-            for (_, layout, _) in resolved.operands() {
+            for (_, layout, _, _) in resolved.operands() {
                 push_cuda_i64_row(&mut bytes, &layout.strides, rank_len);
             }
             push_cuda_i64(&mut bytes, out_layout.base);
@@ -1615,7 +1604,7 @@ fn render_leaf(
     let element_type = type_token(target, resolved.node, resolved.dtype)?;
     let word_c = word_c(&target)?;
     let mut source = String::new();
-    preamble(target, &mut source, element_type);
+    preamble(target, &mut source);
     source.push_str(&format!(
         "struct Uniforms {{ {word_c} total_elements; }};\n\n"
     ));
@@ -1629,7 +1618,7 @@ fn render_leaf(
         None => source.push_str(&format!("    out[gid] = ({element_type})gid;\n")),
     }
     source.push_str("}\n");
-    Ok(source)
+    Ok(finish_translation_unit(target, source))
 }
 
 /// Most threads one block holds: `maxThreadsPerBlock` is 1024 on both every
@@ -1691,7 +1680,7 @@ fn render_moe_topk(target: Target, resolved: &BoundOp, entry: &str) -> Result<St
     let mask = target.lane_mask();
     let word_c = word_c(&target)?;
     let mut source = String::new();
-    preamble(target, &mut source, "float");
+    preamble(target, &mut source);
     source.push_str(&format!("struct Uniforms {{ {word_c} unused; }};\n\n"));
     let weight_scores_parameter = if selected_score {
         "    const float* __restrict__ weight_scores,\n"
@@ -1786,7 +1775,7 @@ fn render_moe_topk(target: Target, resolved: &BoundOp, entry: &str) -> Result<St
          }}\n",
         extras = extra_params.join(", ")
     ));
-    Ok(source)
+    Ok(finish_translation_unit(target, source))
 }
 
 pub(crate) fn cuda_float_literal(value: f32) -> String {
@@ -2018,10 +2007,10 @@ fn lane_major_reduce(resolved: &BoundOp, quantized: &[Option<Codec>]) -> bool {
         && index32_reach_fits(resolved.extents[usize::from(*reduce_dim)])
         && operands
             .iter()
-            .all(|(_, layout, _)| layout.stride(*reduce_dim) != 1)
+            .all(|(_, layout, _, _)| layout.stride(*reduce_dim) != 1)
         && operands
             .iter()
-            .any(|(_, layout, _)| layout.stride(last_output) == 1)
+            .any(|(_, layout, _, _)| layout.stride(last_output) == 1)
 }
 
 fn cooperative_width(target: Target, resolved: &BoundOp, quantized: &[Option<Codec>]) -> u64 {
@@ -2167,37 +2156,6 @@ fn grid_threads(
     }
 }
 
-/// Whether `resolved` is a `Keep::Reduce` fold whose `reduce_op` is
-/// associative and commutative and whose gathered operands (if any) are
-/// invariant over the reduction — the same set `crate::msl::reduce_is_cooperative`
-/// picks for a SIMD-group cooperative fold: `Subtract`/`Divide` are not
-/// associative, so reordering their combination across lanes is wrong, not
-/// merely imprecise.
-fn reduce_is_cooperative(
-    resolved: &BoundOp,
-    _quantized: &[Option<Codec>],
-    numeric_policy: NumericPolicy,
-) -> bool {
-    match &resolved.kind {
-        BoundOpKind::Reduce {
-            keep: Keep::Reduce,
-            reduce_op,
-            output_axes,
-            ..
-        } => {
-            // Bit-exact mode retains the reference accumulation order for
-            // packed dots. Relaxed mode explicitly permits the warp fold;
-            // the packed decode is still deterministic, but its reordered
-            // f32 accumulation is a numeric-policy decision rather than an
-            // unconditional backend rewrite.
-            admit(numeric_policy, NumericRewrite::TreeReduce).is_ok()
-                && gather_is_reduction_invariant(resolved, output_axes)
-                && is_cooperative_reduce_op(*reduce_op)
-        }
-        _ => false,
-    }
-}
-
 /// The `__shfl_down_sync` tree-reduction step for one cooperative
 /// `reduce_op` — CUDA has no single builtin analogous to MSL's `simd_sum`/
 /// `simd_max`, so the combine is a five-step butterfly reduction over
@@ -2251,15 +2209,14 @@ fn shuffle_combine_expr(
 fn entry_name(
     target: Target,
     resolved: &BoundOp,
-    packed_operands: &PackedOperands,
     quantized: &[Option<Codec>],
     numeric_policy: NumericPolicy,
     device: EmitDevice,
+    grant: &Executes,
 ) -> String {
     let identity = crate::identity::kernel_identity(
         target.language,
         resolved,
-        packed_operands,
         crate::identity::MetalOnlyExtras::default(),
         // the cached-attention kernel text (`cuda_cached_attention`) carries no
         // numeric-policy value, so the default never varies this identity string
@@ -2268,7 +2225,7 @@ fn entry_name(
     format!(
         "{identity}{}{}",
         target.entry_token(),
-        text_plan_token(target, resolved, quantized, numeric_policy, device)
+        text_plan_token(target, resolved, quantized, numeric_policy, device, grant)
     )
 }
 
@@ -2280,16 +2237,11 @@ fn text_plan_token(
     quantized: &[Option<Codec>],
     numeric_policy: NumericPolicy,
     device: EmitDevice,
+    grant: &Executes,
 ) -> String {
-    let activation_token =
-        if numeric_policy.activation_quantization && q4_0_matvec(resolved, quantized).is_some() {
-            ACTIVATION_QUANTIZED_MATVEC_TOKEN
-        } else {
-            ""
-        };
     let revision = if let Some(plan) = target
         .card_asm
-        .then(|| staged_matvec_plan(target, resolved, quantized, numeric_policy, device))
+        .then(|| staged_matvec_plan(target, resolved, quantized, numeric_policy, device, grant))
         .flatten()
     {
         let source = match (plan.scratch, plan.external.is_some()) {
@@ -2314,7 +2266,7 @@ fn text_plan_token(
         )
     } else if let Some(plan) = target
         .card_asm
-        .then(|| mma_gemm_plan(resolved, quantized, numeric_policy))
+        .then(|| mma_gemm_plan(target, resolved, quantized, numeric_policy, grant))
         .flatten()
     {
         match &plan.int8 {
@@ -2327,14 +2279,12 @@ fn text_plan_token(
         }
     } else if target
         .card_asm
-        .then(|| row_tile_axis(resolved, quantized, numeric_policy))
+        .then(|| row_tile_axis(resolved, quantized))
         .flatten()
         .is_some()
     {
         format!("_rt{ROW_TILE}_gid64c9")
-    } else if reduce_is_cooperative(resolved, quantized, numeric_policy)
-        && lane_major_reduce(resolved, quantized)
-    {
+    } else if resolved.reduce_folds_as_tree && lane_major_reduce(resolved, quantized) {
         let wave_token = if target.wave == 32 {
             String::new()
         } else {
@@ -2344,14 +2294,13 @@ fn text_plan_token(
     } else {
         String::from("_gid64c8")
     };
-    let lean_gather_token = if reduce_is_cooperative(resolved, quantized, numeric_policy)
-        && lean_gathered_reduce(resolved, quantized)
-    {
-        LEAN_GATHER_TOKEN
-    } else {
-        ""
-    };
-    format!("{activation_token}{revision}{lean_gather_token}")
+    let lean_gather_token =
+        if resolved.reduce_folds_as_tree && lean_gathered_reduce(resolved, quantized) {
+            LEAN_GATHER_TOKEN
+        } else {
+            ""
+        };
+    format!("{revision}{lean_gather_token}")
 }
 
 /// Entry-name token for the cooperative reduce whose lean loop folds the hoisted
@@ -2365,46 +2314,6 @@ const STAGED_GATHER_TOKEN: &str = "_sg1";
 /// Entry-name token for the staged matvec whose rows each read their own slot's quantized
 /// activation, so a module compiled from the shared-activation text is never served for it.
 const STAGED_SLOT_ACTIVATION_TOKEN: &str = "_ss1";
-
-/// The `(weight, activation)` operand slots of a Q4_0-weight matvec that the
-/// int8-activation `dp4a` body can serve: one `Multiply` over exactly two
-/// operands, add-reduced from `Zero`, with no gather and no fused epilogue,
-/// the weight packed as Q4_0 and the activation unpacked and constant across
-/// every output row. Either operand order matches.
-fn q4_0_matvec(resolved: &BoundOp, quantized: &[Option<Codec>]) -> Option<(usize, usize)> {
-    let BoundOpKind::Reduce {
-        reduce_op: ScalarOp::Add,
-        init: ReduceInit::Zero,
-        keep: Keep::Reduce,
-        output_axes,
-        epilogue_body,
-        epilogue_operands,
-        operands,
-        ..
-    } = &resolved.kind
-    else {
-        return None;
-    };
-    let [only_step] = resolved.element_body().steps.as_slice() else {
-        return None;
-    };
-    let is_two_operand_multiply = only_step.op == ScalarOp::Multiply
-        && only_step.args == [StepArg::Operand(0), StepArg::Operand(1)];
-    let (weight_slot, activation_slot) = match quantized {
-        [Some(Codec::Q4_0), None] => (0, 1),
-        [None, Some(Codec::Q4_0)] => (1, 0),
-        _ => return None,
-    };
-    let (_, activation_layout, _) = operands.get(activation_slot)?;
-    let activation_is_broadcast = output_axes
-        .iter()
-        .all(|axis| activation_layout.stride(*axis) == 0);
-    (is_two_operand_multiply
-        && gather_count(resolved) == 0
-        && reduce_epilogue_is_identity(epilogue_body, epilogue_operands)
-        && activation_is_broadcast)
-        .then_some((weight_slot, activation_slot))
-}
 
 fn scalar_op_expr(op: ScalarOp, args: &[&str]) -> String {
     match op {
@@ -2593,7 +2502,7 @@ fn push_epilogue_operand_load(
 
 fn hoisted_broadcast_epilogue(
     epilogue_body: &ComposedBody,
-    epilogue_operands: &[(NodeId, Layout, Option<Lookup>)],
+    epilogue_operands: &[BoundOperand],
     reduce_dims: &[u16],
     unit_reduce: bool,
     rank: usize,
@@ -2664,7 +2573,7 @@ fn hoisted_broadcast_epilogue(
 fn push_reduce_epilogue_write(
     source: &mut String,
     epilogue_body: &ComposedBody,
-    epilogue_operands: &[(NodeId, Layout, Option<Lookup>)],
+    epilogue_operands: &[BoundOperand],
     output_rank: usize,
     element_type: &str,
     indent: &str,
@@ -2720,103 +2629,124 @@ __device__ __forceinline__ float proxima_erf(float x) {
 }
 ";
 
-pub(crate) fn preamble(target: Target, source: &mut String, element_type: &str) {
-    // The packed-codec helpers use the half bit-conversion intrinsics even
-    // when the graph's materialized element type is f32.  Keeping this header
-    // unconditional makes the emitted translation unit self-contained for
-    // NVRTC / hipRTC; only the bfloat header follows the graph's element type.
-    source.push_str(&format!("#include <{}>\n", target.fp16_header));
-    if element_type == target.bfloat_type {
-        source.push_str(&format!("#include <{}>\n", target.bf16_header));
-    }
+/// Marks where a translation unit's conversion includes go. [`resolve_conversion_includes`]
+/// replaces it once the finished text is known, as the MSL path does for its splices.
+pub(crate) const CONVERSION_INCLUDES_MARK: &str = "// proxima-conversion-includes\n";
+
+/// The unit's header: the conversion-include marker and the shared helpers. A kernel with packed operands then calls
+/// [`push_packed_accessors`] (one `packed_element_{k}` per distinct format, via
+/// [`crate::render::element`]) and, for a reduce's chunk schedule, [`push_chunk_runs`]. Every
+/// caller resolves the marker with [`resolve_conversion_includes`] once its kernel text is complete.
+pub(crate) fn preamble(target: Target, source: &mut String) {
+    source.push_str(CONVERSION_INCLUDES_MARK);
     source.push_str(&target.lane_mask_define());
     source.push('\n');
     source.push_str(PROXIMA_ERF_FN_CUDA);
     source.push('\n');
-    source.push_str(Q2K_UNPACK_CUDA);
-    source.push('\n');
-    source.push_str(Q3K_UNPACK_CUDA);
-    source.push('\n');
-    source.push_str(Q4K_UNPACK_CUDA);
-    source.push('\n');
-    source.push_str(Q5K_UNPACK_CUDA);
-    source.push('\n');
-    source.push_str(Q6K_UNPACK_CUDA);
-    source.push('\n');
-    source.push_str(Q8_0_UNPACK_CUDA);
-    source.push('\n');
-    source.push_str(Q4_0_UNPACK_CUDA);
-    source.push('\n');
-    source.push_str(Q5_0_UNPACK_CUDA);
-    source.push('\n');
-    source.push_str(Q1_0_UNPACK_CUDA);
-    source.push('\n');
-    source.push_str(Q2_0_UNPACK_CUDA);
-    source.push('\n');
-    source.push_str(PTQ1_0_UNPACK_CUDA);
-    source.push('\n');
-    source.push_str(BF16_UNPACK_CUDA);
-    source.push('\n');
 }
 
-const Q2K_UNPACK_CUDA: &str = r#"
-__device__ __forceinline__ float q2k_element(const unsigned char *block, unsigned int index) {
-    const unsigned char *scales = block;
-    const unsigned char *qs = block + 16;
-    unsigned short d_bits = (unsigned short)((unsigned int)block[80] | ((unsigned int)block[81] << 8));
-    unsigned short dmin_bits = (unsigned short)((unsigned int)block[82] | ((unsigned int)block[83] << 8));
-    float d = __half2float(__ushort_as_half(d_bits));
-    float dmin = __half2float(__ushort_as_half(dmin_bits));
-    unsigned int chunk = index / 128u;
-    unsigned int within = index % 128u;
-    unsigned int group = within / 32u;
-    unsigned int local = within % 32u;
-    unsigned int sub_block = chunk * 8u + group * 2u + (local >= 16u ? 1u : 0u);
-    unsigned char scale_min = scales[sub_block];
-    float scale = d * (float)(scale_min & 0x0Fu);
-    float minimum = dmin * (float)(scale_min >> 4u);
-    unsigned char level = (qs[chunk * 32u + local] >> (2u * group)) & 0x03u;
-    return scale * (float)level - minimum;
+/// One `(stem, header)` per non-widest hardware row of the dialect: `stem` is the row's type name
+/// without its namespace prefix or width suffix (`half`, `bfloat`), so an identifier that carries
+/// it is the type or one of its conversion intrinsics (`__ushort_as_half`, `__bfloat16_as_ushort`).
+pub(crate) fn conversion_headers(target: Target) -> Vec<(&'static str, &'static str)> {
+    let dialect = Cuda { target };
+    let Some(wide) = HardwareScalar::widest(&dialect) else {
+        return Vec::new();
+    };
+    let mut headers: Vec<(&'static str, &'static str)> = Vec::new();
+    for row in HardwareScalar::all(&dialect).filter(|row| *row != wide) {
+        let Some(token) = dialect.token(row) else {
+            continue;
+        };
+        let header = if token == target.bfloat_type {
+            target.bf16_header
+        } else {
+            target.fp16_header
+        };
+        let stem = token
+            .rsplit('_')
+            .next()
+            .unwrap_or(token)
+            .trim_end_matches(|ch: char| ch.is_ascii_digit());
+        if !headers.iter().any(|(_, known)| *known == header) {
+            headers.push((stem, header));
+        }
+    }
+    headers
 }
-"#;
 
-const Q3K_UNPACK_CUDA: &str = r#"
-__device__ __forceinline__ int q3k_unpack_scale(const unsigned char *scales, unsigned int sub_block) {
-    unsigned char low = (sub_block < 8u) ? (scales[sub_block] & 0x0Fu) : (scales[sub_block - 8u] >> 4u);
-    unsigned char high = (scales[8u + sub_block % 4u] >> (2u * (sub_block / 4u))) & 0x03u;
-    return (int)(low | (high << 4u)) - 32;
+fn names_stem(text: &str, stem: &str) -> bool {
+    text.split(|ch: char| !(ch.is_ascii_alphanumeric() || ch == '_'))
+        .any(|word| word.contains(stem))
 }
-struct q3k_header_cuda { float scale; unsigned char mask; };
-__device__ __forceinline__ q3k_header_cuda q3k_header_for(const unsigned char *block, unsigned int index) {
-    const unsigned char *scales = block + 96;
-    unsigned short d_bits = (unsigned short)((unsigned int)block[108] | ((unsigned int)block[109] << 8));
-    float d = __half2float(__ushort_as_half(d_bits));
-    unsigned int chunk = index / 128u;
-    unsigned int rem = index % 128u;
-    unsigned int j = rem / 32u;
-    unsigned int local32 = rem % 32u;
-    q3k_header_cuda header;
-    header.scale = d * (float)q3k_unpack_scale(scales, 8u * chunk + 2u * j + (local32 < 16u ? 0u : 1u));
-    header.mask = (unsigned char)(1u << (4u * chunk + j));
-    return header;
-}
-__device__ __forceinline__ float q3k_element(const unsigned char *block, unsigned int index) {
-    q3k_header_cuda header = q3k_header_for(block, index);
-    const unsigned char *qs = block + 32;
-    unsigned int chunk = index / 128u;
-    unsigned int rem = index % 128u;
-    unsigned int j = rem / 32u;
-    unsigned int local32 = rem % 32u;
-    unsigned char level = (qs[chunk * 32u + local32] >> (2u * j)) & 0x03u;
-    float correction = (block[local32] & header.mask) != 0u ? 0.0f : 4.0f;
-    return header.scale * ((float)level - correction);
-}
-"#;
 
-const Q2K_BLOCK_BYTES: usize = proxima_gguf::quant::q2_k::BLOCK_BYTES;
-const Q2K_BLOCK_ELEMENTS: usize = proxima_gguf::quant::q2_k::QK_K;
-const Q3K_BLOCK_BYTES: usize = proxima_gguf::quant::q3_k::BLOCK_BYTES;
-const Q3K_BLOCK_ELEMENTS: usize = proxima_gguf::quant::q3_k::QK_K;
+/// Replaces [`CONVERSION_INCLUDES_MARK`] with the include of each conversion header whose type or
+/// intrinsics the finished text after the mark names; a kernel carries only what it uses, so an
+/// E4M3 kernel never includes the bfloat header. Text with no mark is returned unchanged.
+/// Resolves a finished kernel text: drops every `__device__` definition no call reaches
+/// ([`device_functions::resolve_device_functions`]), then includes the conversion headers the rest
+/// names. Every kernel emitter ends here, so no schedule tracks which functions it used.
+pub(crate) fn finish_translation_unit(target: Target, source: String) -> String {
+    resolve_conversion_includes(target, device_functions::resolve_device_functions(source))
+}
+
+pub(crate) fn resolve_conversion_includes(target: Target, source: String) -> String {
+    let Some(at) = source.find(CONVERSION_INCLUDES_MARK) else {
+        return source;
+    };
+    let tail = &source[at + CONVERSION_INCLUDES_MARK.len()..];
+    let includes: String = conversion_headers(target)
+        .into_iter()
+        .filter(|(stem, _)| names_stem(tail, stem))
+        .map(|(_, header)| format!("#include <{header}>\n"))
+        .collect();
+    format!("{}{includes}{tail}", &source[..at])
+}
+
+pub(crate) fn push_packed_accessors(
+    target: Target,
+    source: &mut String,
+    quantized: &[Option<Codec>],
+) -> Result<(), EmitError> {
+    let dialect = Cuda { target };
+    let wide = HardwareScalar::widest(&dialect).ok_or(EmitError::CudaLayoutRefused {
+        refusal: crate::render::Refusal::NoWideScalar,
+    })?;
+    for format in distinct_packed_formats(quantized) {
+        let name = packed_accessor_name(quantized, &format);
+        let accessor = crate::render::element(&dialect, wide, &format, "block", &name)
+            .map_err(|refusal| EmitError::CudaLayoutRefused { refusal })?;
+        source.push_str(&accessor);
+        source.push('\n');
+    }
+    Ok(())
+}
+
+/// The run decoders the eight-wide chunk schedule calls, one `packed_run_{k}` set per distinct
+/// chunk format, rendered by [`crate::render::run`]; no format is named here.
+fn push_chunk_runs(
+    target: Target,
+    source: &mut String,
+    quantized: &[Option<Codec>],
+) -> Result<(), EmitError> {
+    let dialect = Cuda { target };
+    let wide = HardwareScalar::widest(&dialect).ok_or(EmitError::CudaLayoutRefused {
+        refusal: crate::render::Refusal::NoWideScalar,
+    })?;
+    let mut pushed: Vec<Codec> = Vec::new();
+    for (_, format) in chunk_slots(quantized) {
+        if pushed.contains(&format) {
+            continue;
+        }
+        let name = packed_run_name(quantized, &format);
+        let text = crate::render::run(&dialect, wide, &format, "block", &name, CHUNK_RUN)
+            .map_err(|refusal| EmitError::CudaLayoutRefused { refusal })?;
+        source.push_str(&text);
+        source.push('\n');
+        pushed.push(format);
+    }
+    Ok(())
+}
 
 fn kernel_signature(
     target: Target,
@@ -2853,11 +2783,11 @@ fn kernel_signature_with_operand_types(
     operand_types: &[&str],
 ) {
     source.push_str(&format!("extern \"C\" __global__ void {entry}(\n"));
+    let byte_type = Cuda { target }.unsigned(1).unwrap_or_default();
     for (index, &codec) in quantized.iter().enumerate() {
         let binding_type = match codec {
             None => operand_types.get(index).copied().unwrap_or(element_type),
-            Some(Codec::Float16) => "__half",
-            Some(_) => "unsigned char",
+            Some(_) => &byte_type,
         };
         source.push_str(&format!(
             "    const {binding_type}* __restrict__ in{index},\n"
@@ -3005,129 +2935,49 @@ fn push_gather_base_add(source: &mut String, resolved: &BoundOp, index: usize, i
     }
 }
 
-fn packed_level_operand(codec: Codec) -> Option<(proxima_numeric::LevelFormat, String)> {
-    use proxima_numeric::{LevelGeometry, LevelTable};
-
-    let Codec::Levels(format) = codec else {
-        return None;
-    };
-    let LevelGeometry::Packed(layout) = format.geometry else {
-        return None;
-    };
-    if layout.sub.is_none()
-        || !matches!(format.levels, LevelTable::Explicit(_) | LevelTable::SignedGrid { sign_table: None, .. })
-    {
-        return None;
+/// The distinct packed formats of one kernel in first-appearance order: the position of a format
+/// here is the `k` of its `packed_element_{k}` accessor, so no accessor name carries a format name.
+fn distinct_packed_formats(quantized: &[Option<Codec>]) -> Vec<Codec> {
+    let mut formats: Vec<Codec> = Vec::new();
+    for format in quantized.iter().flatten() {
+        if !formats.contains(format) {
+            formats.push(*format);
+        }
     }
-    Some((format, format!("{}_element", codec.name()?)))
+    formats
 }
 
-fn push_packed_levels(
-    target: Target,
-    source: &mut String,
-    quantized: &[Option<Codec>],
-    node: NodeId,
-) -> Result<(), EmitError> {
-    let dialect = Cuda { target };
-    for (format, name) in quantized.iter().copied().flatten().filter_map(packed_level_operand) {
-        if source.contains(&name) {
-            continue;
-        }
-        let helper = crate::render::level_element(&dialect, &format, &name)
-            .ok_or(EmitError::CudaUnsupportedCodec { node })?;
-        source.push_str(&helper);
-    }
-    Ok(())
+fn packed_position(quantized: &[Option<Codec>], format: &Codec) -> usize {
+    distinct_packed_formats(quantized)
+        .iter()
+        .position(|candidate| candidate == format)
+        .unwrap_or_default()
+}
+
+fn packed_accessor_name(quantized: &[Option<Codec>], format: &Codec) -> String {
+    format!("packed_element_{}", packed_position(quantized, format))
+}
+
+fn packed_run_name(quantized: &[Option<Codec>], format: &Codec) -> String {
+    format!("packed_run_{}", packed_position(quantized, format))
 }
 
 /// How operand `index` is READ, given the element-offset expression the
 /// caller already computed — the CUDA counterpart of
 /// `crate::msl::operand_read`, same per-element-only scope (no row-blocked
-/// header amortization; see the module doc).
-fn operand_read(
-    node: NodeId,
-    index: usize,
-    offset: &str,
-    codec: Option<Codec>,
-) -> Result<String, EmitError> {
-    match codec {
-        None => Ok(format!("in{index}[{offset}]")),
-        Some(Codec::Q2K) => Ok(format!(
-            "q2k_element(in{index} + ({offset} / {Q2K_BLOCK_ELEMENTS}) * {Q2K_BLOCK_BYTES}, (unsigned int)({offset} % {Q2K_BLOCK_ELEMENTS}))"
-        )),
-        Some(Codec::Q3K) => Ok(format!(
-            "q3k_element(in{index} + ({offset} / {Q3K_BLOCK_ELEMENTS}) * {Q3K_BLOCK_BYTES}, (unsigned int)({offset} % {Q3K_BLOCK_ELEMENTS}))"
-        )),
-        Some(Codec::Q4K) => Ok(format!(
-            "q4k_element(in{index} + ({offset} / {Q4K_BLOCK_ELEMENTS}) * {Q4K_BLOCK_BYTES}, (unsigned int)({offset} % {Q4K_BLOCK_ELEMENTS}))"
-        )),
-        Some(Codec::Q5K) => Ok(format!(
-            "q5k_element(in{index} + ({offset} / {Q4K_BLOCK_ELEMENTS}) * {Q5K_BLOCK_BYTES}, (unsigned int)({offset} % {Q4K_BLOCK_ELEMENTS}))"
-        )),
-        Some(Codec::Q6K) => Ok(format!(
-            "q6k_element(in{index} + ({offset} / {Q4K_BLOCK_ELEMENTS}) * {Q6K_BLOCK_BYTES}, (unsigned int)({offset} % {Q4K_BLOCK_ELEMENTS}))"
-        )),
-        Some(Codec::Q8_0) => Ok(format!(
-            "q8_0_element(in{index} + ({offset} / {Q8_0_BLOCK_ELEMENTS}) * {Q8_0_BLOCK_BYTES}, (unsigned int)({offset} % {Q8_0_BLOCK_ELEMENTS}))"
-        )),
-        Some(Codec::Q4_0) => Ok(format!(
-            "q4_0_element(in{index} + ({offset} / {Q4_0_BLOCK_ELEMENTS}) * {Q4_0_BLOCK_BYTES}, (unsigned int)({offset} % {Q4_0_BLOCK_ELEMENTS}))"
-        )),
-        Some(Codec::Q5_0) => Ok(format!(
-            "q5_0_element(in{index} + ({offset} / {Q5_0_BLOCK_ELEMENTS}) * {Q5_0_BLOCK_BYTES}, (unsigned int)({offset} % {Q5_0_BLOCK_ELEMENTS}))"
-        )),
-        Some(Codec::Q1_0) => Ok(format!(
-            "q1_0_element(in{index} + ({offset} / {Q1_0_BLOCK_ELEMENTS}) * {Q1_0_BLOCK_BYTES}, (unsigned int)({offset} % {Q1_0_BLOCK_ELEMENTS}))"
-        )),
-        Some(Codec::Q2_0) => Ok(format!(
-            "q2_0_element(in{index} + ({offset} / {Q2_0_BLOCK_ELEMENTS}) * {Q2_0_BLOCK_BYTES}, (unsigned int)({offset} % {Q2_0_BLOCK_ELEMENTS}))"
-        )),
-        Some(Codec::Pq2_0) => Ok(format!(
-            "q2_0_element(in{index} + ({offset} / {PQ2_0_BLOCK_ELEMENTS}) * {PQ2_0_BLOCK_BYTES}, (unsigned int)({offset} % {PQ2_0_BLOCK_ELEMENTS}))"
-        )),
-        Some(Codec::Ptq1_0) => Ok(format!(
-            "ptq1_0_element(in{index} + ({offset} / {PTQ1_0_BLOCK_ELEMENTS}) * {PTQ1_0_BLOCK_BYTES}, (unsigned int)({offset} % {PTQ1_0_BLOCK_ELEMENTS}))"
-        )),
-        // `__half` converts implicitly to `float` in CUDA C++, the same
-        // "already a valid narrow-float buffer" shape MSL's `half` takes.
-        Some(Codec::Float16) => Ok(format!("in{index}[{offset}]")),
-        Some(Codec::BFloat16) => Ok(format!(
-            "bf16_element(in{index} + ({offset} / {BFLOAT16_BLOCK_ELEMENTS}) * {BFLOAT16_BLOCK_BYTES}, (unsigned int)({offset} % {BFLOAT16_BLOCK_ELEMENTS}))"
-        )),
-        Some(codec) if packed_level_operand(codec).is_some() => {
-            let (_, name) = packed_level_operand(codec).ok_or(EmitError::CudaUnsupportedCodec { node })?;
-            let elements = codec.elements_per_block();
-            let bytes = codec.bytes_per_block();
-            Ok(format!(
-                "{name}(in{index} + ({offset} / {elements}) * {bytes}, (unsigned int)({offset} % {elements}))"
-            ))
-        }
-        // a future codec must choose here; no silent raw read of packed bytes
-        Some(
-            Codec::Q5_1
-            | Codec::Q4_1
-            | Codec::Q8_1
-            | Codec::Q8_1Grouped
-            | Codec::Q8K
-            | Codec::Iq1S
-            | Codec::Iq1M
-            | Codec::Iq2Xxs
-            | Codec::Iq2Xs
-            | Codec::Iq2S
-            | Codec::Iq3Xxs
-            | Codec::Iq4Nl
-            | Codec::Tq10
-            | Codec::Tq20
-            | Codec::Mxfp4
-            | Codec::Nvfp4
-            | Codec::BFloat8
-            | Codec::Bf8E5M2
-            | Codec::Bf4E2M1
-            | Codec::Fp6E3M2,
-        ) => Err(EmitError::CudaUnsupportedCodec { node }),
-        // the list above is the whole wire set as of this commit; a format added later lands
-        // here rather than being read as raw bytes, and `omega::msl` makes the same choice
-        _ => Err(EmitError::CudaUnsupportedCodec { node }),
+/// header amortization; see the module doc). A packed operand is read through
+/// [`crate::render::read`] over the accessor [`crate::render::element`] rendered
+/// in [`preamble`]; no format is named here.
+fn operand_read(target: Target, quantized: &[Option<Codec>], index: usize, offset: &str) -> String {
+    match quantized.get(index).copied().flatten() {
+        None => format!("in{index}[{offset}]"),
+        Some(format) => crate::render::read(
+            &Cuda { target },
+            &format,
+            &format!("in{index}"),
+            offset,
+            &packed_accessor_name(quantized, &format),
+        ),
     }
 }
 
@@ -3137,18 +2987,17 @@ fn operand_read(
 fn plain_operand_types(
     target: Target,
     resolved: &BoundOp,
-    quantized: &[Option<Codec>],
     operand_dtypes: &OperandDtypes,
 ) -> Result<Vec<&'static str>, EmitError> {
     if !matches!(resolved.kind, BoundOpKind::Elementwise { .. })
-        && crate::bind_plan::routed_product_activation(resolved, |slot| quantized[slot].is_some()).is_none()
+        && crate::bind_plan::routed_product_activation(resolved).is_none()
     {
         return Ok(Vec::new());
     }
     resolved
         .operands()
         .iter()
-        .map(|(node, _, _)| {
+        .map(|(node, _, _, _)| {
             type_token(
                 target,
                 *node,
@@ -3200,8 +3049,8 @@ fn render_elementwise(
     let element_type = type_token(target, resolved.node, resolved.dtype)?;
 
     let mut source = String::new();
-    preamble(target, &mut source, element_type);
-    push_packed_levels(target, &mut source, quantized, resolved.node)?;
+    preamble(target, &mut source);
+    push_packed_accessors(target, &mut source, quantized)?;
 
     source.push_str("struct Uniforms {\n");
     source.push_str(&format!("    {word_c} total_elements;\n"));
@@ -3261,7 +3110,7 @@ fn render_elementwise(
         operand_count.max(1)
     ));
     for (index, &codec) in quantized.iter().enumerate() {
-        let read = operand_read(resolved.node, index, &format!("off{index}"), codec)?;
+        let read = operand_read(target, quantized, index, &format!("off{index}"));
         let read = match operand_types.get(index) {
             Some(token) if codec.is_none() && *token != element_type => {
                 format!("({element_type}){read}")
@@ -3274,7 +3123,7 @@ fn render_elementwise(
     let result = push_body_steps(&mut source, resolved.element_body(), "    ", element_type);
     source.push_str(&format!("    out[gid] = {result};\n"));
     source.push_str("}\n");
-    Ok(source)
+    Ok(finish_translation_unit(target, source))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3371,7 +3220,7 @@ fn flat_packed_rows(resolved: &BoundOp, quantized: &[Option<Codec>]) -> bool {
             .iter()
             .zip(resolved.operands())
             .filter(|(codec, _)| codec.is_some())
-            .all(|(_, (_, layout, _))| packed_reduction_in_order(layout, output_axes, resolved))
+            .all(|(_, (_, layout, _, _))| packed_reduction_in_order(layout, output_axes, resolved))
 }
 
 // mirrors `crate::msl::elementwise_reduce_core::push_serial_reduce_body`'s
@@ -3384,6 +3233,7 @@ fn flat_packed_rows(resolved: &BoundOp, quantized: &[Option<Codec>]) -> bool {
     reason = "the parameters mirror the Metal twin's renderer inputs field for field, and bundling them into a struct would only relocate the count"
 )]
 fn push_serial_reduce_body(
+    target: Target,
     source: &mut String,
     resolved: &BoundOp,
     reduce_op: ScalarOp,
@@ -3401,7 +3251,7 @@ fn push_serial_reduce_body(
     quantized: &[Option<Codec>],
     element_type: &str,
     epilogue_body: &ComposedBody,
-    epilogue_operands: &[(NodeId, Layout, Option<Lookup>)],
+    epilogue_operands: &[BoundOperand],
     is_broadcast_epilogue: bool,
 ) -> Result<(), EmitError> {
     source.push_str("    if (gid >= u.output_total) { return; }\n");
@@ -3456,7 +3306,7 @@ fn push_serial_reduce_body(
 
     for (index, gather_slot) in gather_slots.iter().enumerate() {
         if let Some(codec) = quantized[index] {
-            let (_, layout, _) = &resolved.operands()[index];
+            let (_, layout, _, _) = &resolved.operands()[index];
             push_packed_matmul_offset(source, index, layout, output_axes, resolved, "        ");
             let _ = codec;
         } else {
@@ -3484,10 +3334,10 @@ fn push_serial_reduce_body(
         "        {element_type} scratch[{}];\n",
         operand_count.max(1)
     ));
-    for (index, &codec) in quantized.iter().enumerate() {
+    for index in 0..quantized.len() {
         source.push_str(&format!(
             "        scratch[{index}] = {};\n",
-            operand_read(resolved.node, index, &format!("off{index}"), codec)?
+            operand_read(target, quantized, index, &format!("off{index}"))
         ));
     }
     let value_expr = push_body_steps(source, resolved.element_body(), "        ", element_type);
@@ -3619,59 +3469,85 @@ fn push_reduction_coord_carry(source: &mut String, reduce_rank: usize) {
     }
 }
 
-/// A packed codec whose device helpers decode eight consecutive elements at
-/// once (`<name>_chunk8`), bit-identical to eight `<name>_element` calls.
-#[derive(Debug, Clone, Copy)]
-struct ChunkCodec {
-    name: &'static str,
-    block_elements: usize,
-    block_bytes: usize,
+const CHUNK_RUN: u16 = 8;
+
+/// A packed operand takes the eight-wide chunk schedule when [`crate::render::run`] can decode a
+/// run of eight of its format: a description predicate, never a name.
+pub(crate) fn chunk_admits(format: &Codec) -> bool {
+    crate::render::run_admits(format, CHUNK_RUN)
 }
 
-fn chunk_codec(codec: Codec) -> Option<ChunkCodec> {
-    let (name, block_elements, block_bytes) = match codec {
-        Codec::Q4_0 => ("q4_0", Q4_0_BLOCK_ELEMENTS, Q4_0_BLOCK_BYTES),
-        Codec::Q8_0 => ("q8_0", Q8_0_BLOCK_ELEMENTS, Q8_0_BLOCK_BYTES),
-        Codec::Q6K => ("q6k", Q4K_BLOCK_ELEMENTS, Q6K_BLOCK_BYTES),
-        Codec::Q4K => ("q4k", Q4K_BLOCK_ELEMENTS, Q4K_BLOCK_BYTES),
-        Codec::Q1_0 => ("q1_0", Q1_0_BLOCK_ELEMENTS, Q1_0_BLOCK_BYTES),
-        Codec::Q2_0 => ("q2_0", Q2_0_BLOCK_ELEMENTS, Q2_0_BLOCK_BYTES),
-        Codec::Pq2_0 => ("q2_0", PQ2_0_BLOCK_ELEMENTS, PQ2_0_BLOCK_BYTES),
-        _ => return None,
-    };
-    Some(ChunkCodec {
-        name,
-        block_elements,
-        block_bytes,
-    })
-}
-
-fn chunk_slots(quantized: &[Option<Codec>]) -> Vec<(usize, ChunkCodec)> {
+fn chunk_slots(quantized: &[Option<Codec>]) -> Vec<(usize, Codec)> {
     quantized
         .iter()
         .enumerate()
-        .filter_map(|(index, codec)| Some((index, chunk_codec((*codec)?)?)))
+        .filter_map(|(index, codec)| (*codec).filter(chunk_admits).map(|format| (index, format)))
         .collect()
 }
 
-fn push_chunk_decode(source: &mut String, index: usize, spec: ChunkCodec) {
-    let ChunkCodec {
-        name,
-        block_elements,
-        block_bytes,
-    } = spec;
-    source.push_str(&format!("        float {name}_chunk{index}[8];\n"));
+pub(crate) fn chunk_array_name(index: usize) -> String {
+    format!("packed_chunk{index}")
+}
+
+/// Statements that fill `out[0..8]` from the run of eight elements starting at element `offset`
+/// (a multiple of eight) of packed operand `index`: the scale and min are decoded once and each
+/// lane is [`crate::render::run`]'s `_lane`, bit-identical to [`crate::render::element`].
+#[allow(clippy::too_many_arguments)] // one context per argument; a bundle would be a type that only relocates them
+fn push_run_decode(
+    target: Target,
+    source: &mut String,
+    quantized: &[Option<Codec>],
+    index: usize,
+    format: &Codec,
+    offset: &str,
+    out: &str,
+    indent: &str,
+) {
+    let dialect = Cuda { target };
+    let name = packed_run_name(quantized, format);
+    let text = crate::render::run_call(
+        &dialect,
+        format,
+        &format!("in{index}"),
+        offset,
+        &name,
+        CHUNK_RUN,
+        out,
+    );
+    for line in text.lines() {
+        source.push_str(&format!("{indent}{line}\n"));
+    }
+}
+
+pub(crate) fn push_chunk_decode(
+    target: Target,
+    source: &mut String,
+    quantized: &[Option<Codec>],
+    index: usize,
+    format: &Codec,
+) {
+    let chunk = chunk_array_name(index);
+    source.push_str(&format!("        float {chunk}[8];\n"));
     source.push_str(&format!(
-        "        if ((off{index} & 7) == 0 && chunk + 8 <= u.reduction_total) {{\n\
-         \x20           {name}_chunk8(in{index} + (off{index} / {block_elements}) * {block_bytes}, \
-         (unsigned int)(off{index} % {block_elements}), {name}_chunk{index});\n\
-         \x20       }} else {{\n\
+        "        if ((off{index} & 7) == 0 && chunk + 8 <= u.reduction_total) {{\n"
+    ));
+    push_run_decode(
+        target,
+        source,
+        quantized,
+        index,
+        format,
+        &format!("off{index}"),
+        &chunk,
+        "            ",
+    );
+    source.push_str(&format!(
+        "        }} else {{\n\
          \x20           for (int slot = 0; slot < 8 && chunk + slot < u.reduction_total; slot++) {{\n\
-         \x20               long long element = off{index} + slot;\n\
-         \x20               {name}_chunk{index}[slot] = {name}_element(in{index} + (element / {block_elements}) * {block_bytes}, \
-         (unsigned int)(element % {block_elements}));\n\
+         \x20               {chunk}[slot] = {};\n\
          \x20           }}\n\
-         \x20       }}\n"
+         \x20       }}\n",
+        operand_read(target, quantized, index, &format!("(off{index} + slot)"))
     ));
 }
 
@@ -3797,13 +3673,13 @@ fn push_lean_chunk_loops(
     rank: usize,
     reduce_dim: u16,
     quantized: &[Option<Codec>],
-    chunk_slots: &[(usize, ChunkCodec)],
+    chunk_slots: &[(usize, Codec)],
     element_type: &str,
 ) -> Result<(), EmitError> {
     let span = target.wave as usize * 8;
     for (index, &codec) in quantized.iter().enumerate() {
         if codec.is_some() {
-            let (_, layout, _) = &resolved.operands()[index];
+            let (_, layout, _, _) = &resolved.operands()[index];
             push_packed_row_base(source, index, layout, output_axes, resolved);
         } else {
             push_plain_row_base(source, index, rank, reduce_dim);
@@ -3844,18 +3720,22 @@ fn push_lean_chunk_loops(
                 "            const long long chunk{step} = start + {} + (long long)lane * 8;\n",
                 step * span
             ));
-            for &(index, spec) in chunk_slots {
-                let ChunkCodec {
-                    name,
-                    block_elements,
-                    block_bytes,
-                } = spec;
+            for (index, format) in chunk_slots {
+                let out = format!("{}_{step}", chunk_array_name(*index));
                 source.push_str(&format!(
                     "            const long long off{index}_{step} = row{index} + chunk{step};\n\
-                     \x20           float {name}_chunk{index}_{step}[8];\n\
-                     \x20           {name}_chunk8(in{index} + (off{index}_{step} / {block_elements}) * {block_bytes}, \
-                     (unsigned int)(off{index}_{step} % {block_elements}), {name}_chunk{index}_{step});\n"
+                     \x20           float {out}[8];\n"
                 ));
+                push_run_decode(
+                    target,
+                    source,
+                    quantized,
+                    *index,
+                    format,
+                    &format!("off{index}_{step}"),
+                    &out,
+                    "            ",
+                );
             }
             for index in &plain_vectors {
                 source.push_str(&format!(
@@ -3876,6 +3756,7 @@ fn push_lean_chunk_loops(
             source.push_str("                #pragma unroll\n");
             source.push_str("                for (int inner = 0; inner < 8; inner++) {\n");
             push_lean_fold(
+                target,
                 source,
                 resolved,
                 reduce_op,
@@ -3896,12 +3777,13 @@ fn push_lean_chunk_loops(
     if !chunk_slots.is_empty() {
         source.push_str("        long long r = chunk;\n");
     }
-    for &(index, spec) in chunk_slots {
+    for (index, format) in chunk_slots {
         source.push_str(&format!("        long long off{index} = row{index} + r;\n"));
-        push_chunk_decode(source, index, spec);
+        push_chunk_decode(target, source, quantized, *index, format);
     }
     source.push_str("        for (long long inner = 0; inner < 8 && chunk + inner < u.reduction_total; inner++) {\n");
     push_lean_fold(
+        target,
         source,
         resolved,
         reduce_op,
@@ -3918,25 +3800,21 @@ fn push_lean_chunk_loops(
 
 #[allow(clippy::too_many_arguments)]
 fn push_lean_fold(
+    target: Target,
     source: &mut String,
     resolved: &BoundOp,
     reduce_op: ScalarOp,
     quantized: &[Option<Codec>],
-    chunk_slots: &[(usize, ChunkCodec)],
+    chunk_slots: &[(usize, Codec)],
     element_type: &str,
     chunk_var: &str,
     suffix: &str,
     plain_vectors: &[usize],
 ) -> Result<(), EmitError> {
     source.push_str(&format!("            long long r = {chunk_var} + inner;\n"));
-    let chunk_spec = |index: usize| {
-        chunk_slots
-            .iter()
-            .find(|(slot, _)| *slot == index)
-            .map(|(_, spec)| *spec)
-    };
+    let is_chunked = |index: usize| chunk_slots.iter().any(|(slot, _)| *slot == index);
     for (index, &codec) in quantized.iter().enumerate() {
-        if chunk_spec(index).is_some() || plain_vectors.contains(&index) {
+        if is_chunked(index) || plain_vectors.contains(&index) {
             continue;
         }
         if codec.is_some() {
@@ -3953,11 +3831,11 @@ fn push_lean_fold(
         "            {element_type} scratch[{}];\n",
         resolved.operands().len().max(1)
     ));
-    for (index, &codec) in quantized.iter().enumerate() {
-        if let Some(spec) = chunk_spec(index) {
+    for index in 0..quantized.len() {
+        if is_chunked(index) {
             source.push_str(&format!(
-                "            scratch[{index}] = {}_chunk{index}{suffix}[inner];\n",
-                spec.name
+                "            scratch[{index}] = {}{suffix}[inner];\n",
+                chunk_array_name(index)
             ));
             continue;
         }
@@ -3969,7 +3847,7 @@ fn push_lean_fold(
         }
         source.push_str(&format!(
             "            scratch[{index}] = {};\n",
-            operand_read(resolved.node, index, &format!("off{index}"), codec)?
+            operand_read(target, quantized, index, &format!("off{index}"))
         ));
     }
     let value_expr = push_body_steps(
@@ -4084,7 +3962,7 @@ fn push_cooperative_reduce_body(
     quantized: &[Option<Codec>],
     element_type: &str,
     epilogue_body: &ComposedBody,
-    epilogue_operands: &[(NodeId, Layout, Option<Lookup>)],
+    epilogue_operands: &[BoundOperand],
     is_broadcast_epilogue: bool,
 ) -> Result<(), EmitError> {
     let rank_len = rank.max(1);
@@ -4192,12 +4070,7 @@ fn push_cooperative_reduce_body(
     } else {
         Vec::new()
     };
-    let chunk_spec = |index: usize| {
-        chunk_slots
-            .iter()
-            .find(|(slot, _)| *slot == index)
-            .map(|(_, spec)| *spec)
-    };
+    let is_chunked = |index: usize| chunk_slots.iter().any(|(slot, _)| *slot == index);
     let lean = packed_chunked
         && reduce_rank >= 1
         && flat_rows
@@ -4254,11 +4127,18 @@ fn push_cooperative_reduce_body(
             if !chunk_slots.is_empty() {
                 source.push_str("        long long r = chunk;\n");
             }
-            for &(index, spec) in &chunk_slots {
-                let (_, layout, _) = &resolved.operands()[index];
-                push_packed_matmul_offset(source, index, layout, output_axes, resolved, "        ");
-                push_gather_base_add(source, resolved, index, "        ");
-                push_chunk_decode(source, index, spec);
+            for (index, format) in &chunk_slots {
+                let (_, layout, _, _) = &resolved.operands()[*index];
+                push_packed_matmul_offset(
+                    source,
+                    *index,
+                    layout,
+                    output_axes,
+                    resolved,
+                    "        ",
+                );
+                push_gather_base_add(source, resolved, *index, "        ");
+                push_chunk_decode(target, source, quantized, *index, format);
             }
             source.push_str("        for (long long inner = 0; inner < 8 && chunk + inner < u.reduction_total; inner++) {\n");
             source.push_str("            long long r = chunk + inner;\n");
@@ -4279,11 +4159,11 @@ fn push_cooperative_reduce_body(
         }
 
         for (index, &codec) in quantized.iter().enumerate() {
-            if chunk_spec(index).is_some() {
+            if is_chunked(index) {
                 continue;
             }
             if codec.is_some() {
-                let (_, layout, _) = &resolved.operands()[index];
+                let (_, layout, _, _) = &resolved.operands()[index];
                 push_packed_matmul_offset(source, index, layout, output_axes, resolved, "        ");
             } else if unit_fold {
                 let reduce_dim = reduce_dims[0];
@@ -4306,17 +4186,17 @@ fn push_cooperative_reduce_body(
             "        {element_type} scratch[{}];\n",
             operand_count.max(1)
         ));
-        for (index, &codec) in quantized.iter().enumerate() {
-            if let Some(spec) = chunk_spec(index) {
+        for index in 0..quantized.len() {
+            if is_chunked(index) {
                 source.push_str(&format!(
-                    "        scratch[{index}] = {}_chunk{index}[inner];\n",
-                    spec.name
+                    "        scratch[{index}] = {}[inner];\n",
+                    chunk_array_name(index)
                 ));
                 continue;
             }
             source.push_str(&format!(
                 "        scratch[{index}] = {};\n",
-                operand_read(resolved.node, index, &format!("off{index}"), codec)?
+                operand_read(target, quantized, index, &format!("off{index}"))
             ));
         }
         let value_expr = push_body_steps(source, resolved.element_body(), "        ", element_type);
@@ -4495,7 +4375,7 @@ fn push_cooperative_reduce_body(
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)] // operand storage types travel with the emitted signature
+#[allow(clippy::too_many_arguments)] // one context per argument; a bundle would be a type that only relocates them
 fn render_reduce(
     target: Target,
     resolved: &BoundOp,
@@ -4503,6 +4383,7 @@ fn render_reduce(
     quantized: &[Option<Codec>],
     numeric_policy: NumericPolicy,
     device: EmitDevice,
+    grant: &Executes,
     grouped: Option<&GroupedGemm>,
     operand_types: &[&str],
 ) -> Result<(String, &'static str), EmitError> {
@@ -4541,27 +4422,27 @@ fn render_reduce(
     let element_type = type_token(target, resolved.node, resolved.dtype)?;
     let epilogue_operand_count = epilogue_operands.len();
 
-    let uniform_inputs = operand_types.iter().zip(quantized)
+    let uniform_inputs = operand_types
+        .iter()
+        .zip(quantized)
         .all(|(&token, codec)| codec.is_some() || token == element_type);
     let staged = (target.card_asm && uniform_inputs)
-        .then(|| staged_matvec_plan(target, resolved, quantized, numeric_policy, device))
+        .then(|| staged_matvec_plan(target, resolved, quantized, numeric_policy, device, grant))
         .flatten()
         .filter(|_| grouped.is_none());
     let planned = (target.card_asm && uniform_inputs)
-        .then(|| mma_gemm_plan(resolved, quantized, numeric_policy))
+        .then(|| mma_gemm_plan(target, resolved, quantized, numeric_policy, grant))
         .flatten()
         .filter(|_| staged.is_none() && grouped.is_none());
     let gemm = grouped.map(|plan| &plan.gemm).or(planned.as_ref());
     let route = grouped.map(|plan| &plan.route);
     let mut source = String::new();
-    preamble(target, &mut source, element_type);
-    push_packed_levels(target, &mut source, quantized, resolved.node)?;
-    if gemm.is_some() {
+    preamble(target, &mut source);
+    push_packed_accessors(target, &mut source, quantized)?;
+    push_chunk_runs(target, &mut source, quantized)?;
+    if let Some(plan) = gemm {
         source.push_str(MMA_INSTRUCTION);
-        source.push_str(MMA_GEMM_HELPERS);
-        if gemm.is_some_and(|plan| plan.codec == Codec::Float16) {
-            source.push_str(MMA_F16_HELPER);
-        }
+        push_mma_runs(&mut source, plan)?;
     }
     if let Some(int8) = gemm.and_then(|plan| plan.int8.as_ref()) {
         source.push_str(INT8_MMA_INSTRUCTION);
@@ -4657,10 +4538,11 @@ fn render_reduce(
             "mma-gemm"
         }
     } else if let Some(tile_index) = (target.card_asm && uniform_inputs)
-        .then(|| row_tile_axis(resolved, quantized, numeric_policy))
+        .then(|| row_tile_axis(resolved, quantized))
         .flatten()
     {
         push_row_tiled_cooperative_body(
+            target,
             &mut source,
             resolved,
             quantized,
@@ -4668,7 +4550,7 @@ fn render_reduce(
             tile_index,
         )?;
         "row-tile-cooperative"
-    } else if reduce_is_cooperative(resolved, quantized, numeric_policy) {
+    } else if resolved.reduce_folds_as_tree {
         push_cooperative_reduce_body(
             target,
             &mut source,
@@ -4687,6 +4569,7 @@ fn render_reduce(
         "cooperative-reduce"
     } else {
         push_serial_reduce_body(
+            target,
             &mut source,
             resolved,
             *reduce_op,
@@ -4710,7 +4593,7 @@ fn render_reduce(
         "serial-reduce"
     };
     source.push_str("}\n");
-    Ok((source, reduce_path))
+    Ok((finish_translation_unit(target, source), reduce_path))
 }
 
 fn render_scan(
@@ -4741,8 +4624,8 @@ fn render_scan(
     let element_type = type_token(target, resolved.node, resolved.dtype)?;
 
     let mut source = String::new();
-    preamble(target, &mut source, element_type);
-    push_packed_levels(target, &mut source, quantized, resolved.node)?;
+    preamble(target, &mut source);
+    push_packed_accessors(target, &mut source, quantized)?;
 
     source.push_str("struct Uniforms {\n");
     source.push_str(&format!("    {word_c} outer_total;\n"));
@@ -4832,12 +4715,7 @@ fn render_scan(
             ));
             source.push_str(&format!(
                 "            scratch[{index}] = {};\n",
-                operand_read(
-                    resolved.node,
-                    index,
-                    &format!("read_off{index}"),
-                    quantized[index]
-                )?
+                operand_read(target, quantized, index, &format!("read_off{index}"))
             ));
             source.push_str(&format!(
                 "            gather_running{index} += u.gather_index_strides[{slot}][{last_dim}];\n"
@@ -4845,12 +4723,7 @@ fn render_scan(
         } else {
             source.push_str(&format!(
                 "            scratch[{index}] = {};\n",
-                operand_read(
-                    resolved.node,
-                    index,
-                    &format!("running{index}"),
-                    quantized[index]
-                )?
+                operand_read(target, quantized, index, &format!("running{index}"))
             ));
         }
         source.push_str(&format!(
@@ -4878,353 +4751,37 @@ fn render_scan(
     source.push_str("        }\n");
     source.push_str("    }\n");
     source.push_str("}\n");
-    Ok(source)
+    Ok(finish_translation_unit(target, source))
 }
-
-/// CUDA C source for unpacking one element of a `Q4_K` super-block — ports
-/// `crate::msl::Q4K_UNPACK_MSL`'s `q4k_element` exactly (see that constant's
-/// own doc for the bit layout, `get_scale_min_k4`'s two easy-to-get-wrong
-/// details, and the nibble-order gotcha). This module skips the header-
-/// amortized `q4k_header_for`/`q4k_value`/`q4k_run8` trio: those exist only
-/// to feed `crate::msl`'s row-blocked fast path, which has no CUDA port yet
-/// (see the module doc) — every read here goes through the fully generic
-/// per-element accessor.
-pub const Q4K_UNPACK_CUDA: &str = "\
-__device__ __forceinline__ unsigned char q4k_scale(const unsigned char *scales, unsigned int sub_block) {
-    if (sub_block < 4u) { return scales[sub_block] & 63; }
-    return (scales[sub_block + 4u] & 0x0F) | ((scales[sub_block - 4u] >> 6) << 4);
-}
-
-__device__ __forceinline__ unsigned char q4k_min(const unsigned char *scales, unsigned int sub_block) {
-    if (sub_block < 4u) { return scales[sub_block + 4u] & 63; }
-    return (scales[sub_block + 4u] >> 4) | ((scales[sub_block] >> 6) << 4);
-}
-
-__device__ __forceinline__ float q4k_element(const unsigned char *block, unsigned int index) {
-    unsigned short d_bits = (unsigned short)((unsigned int)block[0] | ((unsigned int)block[1] << 8));
-    unsigned short dmin_bits = (unsigned short)((unsigned int)block[2] | ((unsigned int)block[3] << 8));
-    float d = __half2float(__ushort_as_half(d_bits));
-    float dmin = __half2float(__ushort_as_half(dmin_bits));
-
-    const unsigned char *scales = block + 4;
-    const unsigned char *qs = block + 16;
-
-    unsigned int group = index / 64u;
-    unsigned int within = index % 64u;
-    int low_nibble = within < 32u;
-    unsigned int sub_block = 2u * group + (low_nibble ? 0u : 1u);
-    unsigned int byte_index = group * 32u + (within % 32u);
-
-    float scale = d * (float)q4k_scale(scales, sub_block);
-    float minimum = dmin * (float)q4k_min(scales, sub_block);
-    unsigned char nibble = low_nibble ? (qs[byte_index] & 0x0Fu) : (qs[byte_index] >> 4u);
-    return scale * (float)nibble - minimum;
-}
-
-__device__ __forceinline__ void q4k_chunk8(const unsigned char *block, unsigned int index, float *out) {
-    unsigned short d_bits = (unsigned short)((unsigned int)block[0] | ((unsigned int)block[1] << 8));
-    unsigned short dmin_bits = (unsigned short)((unsigned int)block[2] | ((unsigned int)block[3] << 8));
-    float d = __half2float(__ushort_as_half(d_bits));
-    float dmin = __half2float(__ushort_as_half(dmin_bits));
-
-    const unsigned char *scales = block + 4;
-    unsigned int group = index / 64u;
-    unsigned int within = index % 64u;
-    int low_nibble = within < 32u;
-    unsigned int sub_block = 2u * group + (low_nibble ? 0u : 1u);
-    unsigned int byte_index = group * 32u + (within % 32u);
-
-    float scale = d * (float)q4k_scale(scales, sub_block);
-    float minimum = dmin * (float)q4k_min(scales, sub_block);
-    uint2 packed = *(const uint2 *)(block + 16u + byte_index);
-    #pragma unroll
-    for (int slot = 0; slot < 8; slot++) {
-        unsigned int word = slot < 4 ? packed.x : packed.y;
-        unsigned int byte = (word >> (8u * (slot & 3))) & 0xFFu;
-        unsigned int nibble = low_nibble ? (byte & 0x0Fu) : (byte >> 4u);
-        out[slot] = scale * (float)nibble - minimum;
-    }
-}
-";
 
 pub const Q4K_BLOCK_BYTES: usize = proxima_gguf::quant::q4_k::BLOCK_BYTES;
 pub const Q4K_BLOCK_ELEMENTS: usize = proxima_gguf::quant::q4_k::QK_K;
 
-/// CUDA C source for unpacking one element of a `Q6_K` super-block — ports
-/// `crate::msl::Q6K_UNPACK_MSL`'s `q6k_element`/`q6k_value` (see that
-/// constant's own doc for the two-half/four-lane/`qh`-shared bit layout and
-/// why `d` trails the block rather than leading it).
-pub const Q6K_UNPACK_CUDA: &str = "\
-__device__ __forceinline__ float q6k_element(const unsigned char *block, unsigned int index) {
-    unsigned short d_bits = (unsigned short)((unsigned int)block[208] | ((unsigned int)block[209] << 8));
-    float d = __half2float(__ushort_as_half(d_bits));
-
-    unsigned int half_index = index / 128u;
-    unsigned int local = index % 128u;
-    unsigned int l = local % 32u;
-    unsigned int lane = local / 32u;
-    unsigned int sub_block_in_half = l / 16u;
-
-    const unsigned char *ql = block + half_index * 64u;
-    const unsigned char *qh = block + 128u + half_index * 32u;
-    const unsigned char *scales = block + 192u;
-
-    unsigned char ql_byte = (lane % 2u == 0u) ? ql[l] : ql[l + 32u];
-    unsigned char nibble = (lane < 2u) ? (ql_byte & 0x0Fu) : (ql_byte >> 4u);
-    unsigned char high2 = (qh[l] >> (unsigned char)(lane * 2u)) & 0x03u;
-    unsigned char level = nibble | (high2 << 4u);
-
-    unsigned char scale_byte = scales[half_index * 8u + sub_block_in_half + lane * 2u];
-    float scale = (float)(signed char)scale_byte;
-    float quant = (float)level - 32.0f;
-    return d * scale * quant;
-}
-__device__ __forceinline__ void q6k_chunk8(const unsigned char *block, unsigned int index, float *out) {
-    unsigned short d_bits = (unsigned short)((unsigned int)block[208] | ((unsigned int)block[209] << 8));
-    float d = __half2float(__ushort_as_half(d_bits));
-
-    unsigned int half_index = index / 128u;
-    unsigned int local = index % 128u;
-    unsigned int l = local % 32u;
-    unsigned int lane = local / 32u;
-    unsigned int sub_block_in_half = l / 16u;
-
-    const unsigned short *ql_pairs = (const unsigned short *)(block + half_index * 64u + (lane % 2u) * 32u + l);
-    const unsigned short *qh_pairs = (const unsigned short *)(block + 128u + half_index * 32u + l);
-    float scale = (float)(signed char)block[192u + half_index * 8u + sub_block_in_half + lane * 2u];
-    #pragma unroll
-    for (int pair = 0; pair < 4; pair++) {
-        unsigned int ql_word = (unsigned int)ql_pairs[pair];
-        unsigned int qh_word = (unsigned int)qh_pairs[pair];
-        #pragma unroll
-        for (int byte = 0; byte < 2; byte++) {
-            unsigned int ql_byte = (ql_word >> (8u * byte)) & 0xFFu;
-            unsigned int qh_byte = (qh_word >> (8u * byte)) & 0xFFu;
-            unsigned int nibble = (lane < 2u) ? (ql_byte & 0x0Fu) : (ql_byte >> 4u);
-            unsigned int high2 = (qh_byte >> (lane * 2u)) & 0x03u;
-            unsigned int level = nibble | (high2 << 4u);
-            out[2 * pair + byte] = d * scale * ((float)level - 32.0f);
-        }
-    }
-}
-";
-
 pub const Q6K_BLOCK_BYTES: usize = proxima_gguf::quant::q6_k::BLOCK_BYTES;
 
-/// CUDA C source for unpacking one element of a `Q5_K` super-block — ports
-/// `crate::msl::Q5K_UNPACK_MSL`'s `q5k_element`/`q5k_value` (see that
-/// constant's own doc for the `qh` high-bit-plane layout distinct from both
-/// `Q4_K` and `Q6_K`).
-pub const Q5K_UNPACK_CUDA: &str = "\
-__device__ __forceinline__ float q5k_element(const unsigned char *block, unsigned int index) {
-    unsigned short d_bits = (unsigned short)((unsigned int)block[0] | ((unsigned int)block[1] << 8));
-    unsigned short dmin_bits = (unsigned short)((unsigned int)block[2] | ((unsigned int)block[3] << 8));
-    float d = __half2float(__ushort_as_half(d_bits));
-    float dmin = __half2float(__ushort_as_half(dmin_bits));
-    const unsigned char *scales = block + 4;
-    const unsigned char *qh = block + 16;
-    const unsigned char *qs = block + 48;
-
-    unsigned int chunk = index / 64u;
-    unsigned int within = index % 64u;
-    int low = within < 32u;
-    unsigned int sub_block = 2u * chunk + (low ? 0u : 1u);
-    unsigned int offset = within % 32u;
-
-    unsigned char scale = q4k_scale(scales, sub_block);
-    unsigned char minimum = q4k_min(scales, sub_block);
-    unsigned char mask = low ? (unsigned char)(1u << (2u * chunk)) : (unsigned char)(2u << (2u * chunk));
-
-    unsigned char qs_byte = qs[chunk * 32u + offset];
-    unsigned char nibble = low ? (qs_byte & 0x0Fu) : (qs_byte >> 4u);
-    float high = (qh[offset] & mask) != 0u ? 16.0f : 0.0f;
-    return d * (float)scale * ((float)nibble + high) - dmin * (float)minimum;
-}
-";
-
 pub const Q5K_BLOCK_BYTES: usize = proxima_gguf::quant::q5_k::BLOCK_BYTES;
-
-/// CUDA C source for unpacking one element of a `Q8_0` block — ports
-/// `crate::msl::q8_0_unpack_msl`'s `q8_0_element` exactly: a flat 32-element
-/// block, one `f16` scale, no sub-block structure.
-pub const Q8_0_UNPACK_CUDA: &str = "\
-__device__ __forceinline__ float q8_0_element(const unsigned char *block, unsigned int index) {
-    unsigned short d_bits = (unsigned short)((unsigned int)block[0] | ((unsigned int)block[1] << 8));
-    float d = __half2float(__ushort_as_half(d_bits));
-    signed char level = (signed char)block[2u + index];
-    return (float)level * d;
-}
-__device__ __forceinline__ void q8_0_chunk8(const unsigned char *block, unsigned int index, float *out) {
-    unsigned short d_bits = (unsigned short)((unsigned int)block[0] | ((unsigned int)block[1] << 8));
-    float d = __half2float(__ushort_as_half(d_bits));
-    const unsigned short *pairs = (const unsigned short *)(block + 2u + index);
-    #pragma unroll
-    for (int pair = 0; pair < 4; pair++) {
-        unsigned int word = (unsigned int)pairs[pair];
-        out[2 * pair] = (float)((signed char)(word & 0xFFu)) * d;
-        out[2 * pair + 1] = (float)((signed char)(word >> 8u)) * d;
-    }
-}
-";
 
 pub const Q8_0_BLOCK_BYTES: usize = proxima_gguf::quant::q8_0::BLOCK_BYTES;
 pub const Q8_0_BLOCK_ELEMENTS: usize = proxima_gguf::quant::q8_0::QK8_0;
 
-/// CUDA C source for unpacking one element of a `Q4_0` block — ports
-/// `crate::msl::q4_0_unpack_msl`'s `q4_0_element` exactly: llama.cpp's
-/// simplest legacy 4-bit format, `value = (nibble - 8) * d`.
-pub const Q4_0_UNPACK_CUDA: &str = "\
-__device__ __forceinline__ float q4_0_element(const unsigned char *block, unsigned int index) {
-    unsigned short d_bits = (unsigned short)((unsigned int)block[0] | ((unsigned int)block[1] << 8));
-    float d = __half2float(__ushort_as_half(d_bits));
-    unsigned char byte = block[2u + (index % 16u)];
-    int nibble = (index < 16u) ? (int)(byte & 0x0Fu) : (int)(byte >> 4u);
-    return (float)(nibble - 8) * d;
-}
-__device__ __forceinline__ void q4_0_chunk8(const unsigned char *block, unsigned int index, float *out) {
-    const unsigned short *halves = (const unsigned short *)block;
-    float d = __half2float(__ushort_as_half(halves[0]));
-    const unsigned short *pairs = halves + 1u + (index % 16u) / 2u;
-    #pragma unroll
-    for (int pair = 0; pair < 4; pair++) {
-        unsigned int word = (unsigned int)pairs[pair];
-        unsigned int low = word & 0xFFu;
-        unsigned int high = word >> 8u;
-        int low_nibble = (index < 16u) ? (int)(low & 0x0Fu) : (int)(low >> 4u);
-        int high_nibble = (index < 16u) ? (int)(high & 0x0Fu) : (int)(high >> 4u);
-        out[2 * pair] = (float)(low_nibble - 8) * d;
-        out[2 * pair + 1] = (float)(high_nibble - 8) * d;
-    }
-}
-";
-
 pub const Q4_0_BLOCK_BYTES: usize = proxima_gguf::quant::q4_0::BLOCK_BYTES;
 pub const Q4_0_BLOCK_ELEMENTS: usize = proxima_gguf::quant::q4_0::QK4_0;
-
-/// CUDA C source for unpacking one element of a `Q5_0` block — ports
-/// `crate::msl::q5_0_unpack_msl`'s `q5_0_element` exactly: 22-byte block,
-/// `d` f16 at 0, `qh` at 2, `qs` nibbles at 6, `value = (level - 16) * d`.
-pub const Q5_0_UNPACK_CUDA: &str = "\
-__device__ __forceinline__ float q5_0_element(const unsigned char *block, unsigned int index) {
-    unsigned short d_bits = (unsigned short)((unsigned int)block[0] | ((unsigned int)block[1] << 8));
-    float d = __half2float(__ushort_as_half(d_bits));
-    unsigned int qh = (unsigned int)block[2] | ((unsigned int)block[3] << 8) | ((unsigned int)block[4] << 16) | ((unsigned int)block[5] << 24);
-    bool high_half = index >= 16u;
-    unsigned int local = high_half ? (index - 16u) : index;
-    unsigned int byte = (unsigned int)block[6u + local];
-    unsigned int level;
-    if (high_half) {
-        level = (byte >> 4u) | ((qh >> (local + 12u)) & 0x10u);
-    } else {
-        level = (byte & 0x0Fu) | (((qh >> local) << 4u) & 0x10u);
-    }
-    return ((float)level - 16.0f) * d;
-}
-";
 
 pub const Q5_0_BLOCK_BYTES: usize = proxima_gguf::quant::q5_0::BLOCK_BYTES;
 pub const Q5_0_BLOCK_ELEMENTS: usize = proxima_gguf::quant::q5_0::QK5_0;
 
-/// CUDA C source for unpacking one element of a `Q1_0` block (PrismML `dequantize_row_q1_0`):
-/// 18-byte block, `d` f16 at 0, one sign bit per element from byte 2 (LSB first),
-/// `value = bit ? d : -d`.
-pub const Q1_0_UNPACK_CUDA: &str = "\
-__device__ __forceinline__ float q1_0_element(const unsigned char *block, unsigned int index) {
-    unsigned short d_bits = (unsigned short)((unsigned int)block[0] | ((unsigned int)block[1] << 8));
-    float d = __half2float(__ushort_as_half(d_bits));
-    unsigned int bit = ((unsigned int)block[2u + (index >> 3u)] >> (index & 7u)) & 1u;
-    return bit ? d : -d;
-}
-__device__ __forceinline__ void q1_0_chunk8(const unsigned char *block, unsigned int index, float *out) {
-    unsigned short d_bits = (unsigned short)((unsigned int)block[0] | ((unsigned int)block[1] << 8));
-    float d = __half2float(__ushort_as_half(d_bits));
-    unsigned int bits = (unsigned int)block[2u + (index >> 3u)];
-    #pragma unroll
-    for (int slot = 0; slot < 8; slot++) {
-        out[slot] = ((bits >> slot) & 1u) ? d : -d;
-    }
-}
-";
-
 pub const Q1_0_BLOCK_BYTES: usize = proxima_gguf::quant::q1_0::BLOCK_BYTES;
 pub const Q1_0_BLOCK_ELEMENTS: usize = proxima_gguf::quant::q1_0::QK_Q1_0;
-
-/// CUDA C source for unpacking one element of a `Q2_0` or `PQ2_0` block (PrismML
-/// `dequantize_row_q2_0` / `dequantize_row_pq2_0`): `d` f16 at 0, two bits per element from
-/// byte 2 (LSB first), `value = (code - 1) * d`. The two codecs share this body and differ
-/// only in the block stride the caller applies.
-pub const Q2_0_UNPACK_CUDA: &str = "\
-__device__ __forceinline__ float q2_0_element(const unsigned char *block, unsigned int index) {
-    unsigned short d_bits = (unsigned short)((unsigned int)block[0] | ((unsigned int)block[1] << 8));
-    float d = __half2float(__ushort_as_half(d_bits));
-    unsigned int code = ((unsigned int)block[2u + (index >> 2u)] >> ((index & 3u) * 2u)) & 3u;
-    return ((float)code - 1.0f) * d;
-}
-__device__ __forceinline__ void q2_0_chunk8(const unsigned char *block, unsigned int index, float *out) {
-    unsigned short d_bits = (unsigned short)((unsigned int)block[0] | ((unsigned int)block[1] << 8));
-    float d = __half2float(__ushort_as_half(d_bits));
-    unsigned int bits = (unsigned int)*(const unsigned short *)(block + 2u + (index >> 2u));
-    #pragma unroll
-    for (int slot = 0; slot < 8; slot++) {
-        out[slot] = ((float)((bits >> (2u * slot)) & 3u) - 1.0f) * d;
-    }
-}
-";
 
 pub const Q2_0_BLOCK_BYTES: usize = proxima_gguf::quant::q2_0::BLOCK_BYTES;
 pub const Q2_0_BLOCK_ELEMENTS: usize = proxima_gguf::quant::q2_0::QK_Q2_0;
 pub const PQ2_0_BLOCK_BYTES: usize = proxima_gguf::quant::pq2_0::BLOCK_BYTES;
 pub const PQ2_0_BLOCK_ELEMENTS: usize = proxima_gguf::quant::pq2_0::QK_PQ2_0;
 
-/// CUDA C source for unpacking one element of a `PTQ1_0` block (PrismML
-/// `dequantize_row_ptq1_0`): 28-byte block, `qs[24]` then `qh[2]` then `d` f16 at 26. Elements
-/// 0..80 are the five trits of `qs[0..16]` (element `n * 16 + m` is trit `n` of byte `m`),
-/// 80..120 the five trits of `qs[16..24]` (`n * 8 + m`), 120..128 the four trits of `qh`
-/// (`n * 2 + m`). Trit `n` of byte `b` is `((b * 3^n mod 256) * 3 >> 8) - 1`, times `d`.
-pub const PTQ1_0_UNPACK_CUDA: &str = "\
-__device__ __forceinline__ float ptq1_0_element(const unsigned char *block, unsigned int index) {
-    unsigned short d_bits = (unsigned short)((unsigned int)block[26] | ((unsigned int)block[27] << 8));
-    float d = __half2float(__ushort_as_half(d_bits));
-    unsigned int byte_index;
-    unsigned int position;
-    if (index < 80u) {
-        byte_index = index & 15u;
-        position = index >> 4u;
-    } else if (index < 120u) {
-        byte_index = 16u + ((index - 80u) & 7u);
-        position = (index - 80u) >> 3u;
-    } else {
-        byte_index = 24u + ((index - 120u) & 1u);
-        position = (index - 120u) >> 1u;
-    }
-    unsigned int power = position == 0u ? 1u : position == 1u ? 3u : position == 2u ? 9u : position == 3u ? 27u : 81u;
-    unsigned int scaled = ((unsigned int)block[byte_index] * power) & 255u;
-    return (float)((int)((scaled * 3u) >> 8u) - 1) * d;
-}
-";
-
-pub const PTQ1_0_BLOCK_BYTES: usize = proxima_gguf::quant::ptq1_0::BLOCK_BYTES;
-pub const PTQ1_0_BLOCK_ELEMENTS: usize = proxima_gguf::quant::ptq1_0::QK_PTQ1_0;
-
 pub const FLOAT16_BLOCK_BYTES: usize = proxima_gguf::quant::f16::BLOCK_BYTES;
 pub const FLOAT16_BLOCK_ELEMENTS: usize = proxima_gguf::quant::f16::QK_F16;
 pub const BFLOAT16_BLOCK_BYTES: usize = proxima_gguf::quant::bf16::BLOCK_BYTES;
 pub const BFLOAT16_BLOCK_ELEMENTS: usize = proxima_gguf::quant::bf16::QK_BF16;
-
-/// Widens one `bfloat16` element to `float` by shifting it into the high 16
-/// bits of a 32-bit word and reinterpreting — ports
-/// `crate::msl::layout_render`'s `bf16_element` exactly. CUDA's own
-/// `__nv_bfloat16` (`<cuda_bf16.h>`) is a native storage type on modern
-/// architectures, but this crate targets no minimum compute capability yet,
-/// so it stays on the same portable widen-by-shift every `sm_` generation
-/// supports rather than pulling in a second half-precision header.
-pub const BF16_UNPACK_CUDA: &str = "\
-__device__ __forceinline__ float bf16_element(const unsigned char *block, unsigned int index) {
-    (void)index;
-    unsigned int bits = ((unsigned int)block[0] | ((unsigned int)block[1] << 8)) << 16u;
-    return __uint_as_float(bits);
-}
-";
 
 const UNGRANTED_FORM_KIND: &str = "unsupported_form";
 
@@ -5336,24 +4893,21 @@ mod device_scalar_tests;
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use alloc::boxed::Box;
-    use alloc::collections::BTreeMap;
     use alloc::vec;
     use alloc::vec::Vec;
 
+    use crate::fixture_format::reading_packed;
     use proxima_numeric::DType;
+    use proxima_tensor::bind::{LeafFormats, bind_with_leaf_formats};
     use proxima_tensor::{
-        AxisTerm, Extent, IndexMap, Keep, Op, Reduce, ReduceInit, ScalarOp, append, bind, infer,
-        map,
+        AxisTerm, Extent, IndexMap, Keep, Op, QuantizedBlock, Reduce, ReduceInit, ScalarOp, append,
+        bind, block_node_ids, infer, map,
     };
 
     use super::*;
     #[cfg(feature = "metal-attn-split-decode")]
     use crate::msl::{CachedAttentionForm, cached_attention_form};
     use proxima_tensor::test_support::Lcg;
-
-    fn no_packed() -> PackedOperands {
-        BTreeMap::new()
-    }
 
     fn attention_kind(
         operand_count: u32,
@@ -5370,6 +4924,7 @@ mod tests {
                             base: 0,
                             strides: vec![1_i64].into(),
                         },
+                        None,
                         None,
                     )
                 })
@@ -5511,8 +5066,8 @@ mod tests {
 
     #[test]
     fn whole_attention_refusal_on_a_plain_target_names_the_cuda_emitter() {
-        let refusal = emit_hip(&whole_attention_op(1500, 6, 64), &no_packed())
-            .expect_err("hip has no attention body");
+        let refusal =
+            emit_hip(&whole_attention_op(1500, 6, 64)).expect_err("hip has no attention body");
 
         assert!(matches!(
             refusal,
@@ -5526,11 +5081,8 @@ mod tests {
 
     #[test]
     fn whole_attention_kernel_scores_one_head_dim_plane_with_no_odd_reads_and_no_ninth_operand() {
-        let kernel = emit_cuda(
-            &whole_attention_op(ATTENTION_TILE_MIN_ROWS - 1, 6, 64),
-            &no_packed(),
-        )
-        .expect("whole attention emits");
+        let kernel = emit_cuda(&whole_attention_op(ATTENTION_TILE_MIN_ROWS - 1, 6, 64))
+            .expect("whole attention emits");
 
         assert!(
             kernel
@@ -5559,8 +5111,7 @@ mod tests {
 
     #[test]
     fn whole_attention_binds_eight_inputs_with_no_cached_len_slot() {
-        let kernel = emit_cuda(&whole_attention_op(1500, 6, 64), &no_packed())
-            .expect("whole attention emits");
+        let kernel = emit_cuda(&whole_attention_op(1500, 6, 64)).expect("whole attention emits");
 
         let mut expected: Vec<Binding> =
             (0..8).map(|index| Binding::Input(NodeId(index))).collect();
@@ -5570,13 +5121,13 @@ mod tests {
 
     #[test]
     fn whole_and_paired_attention_never_share_an_entry_or_a_source() {
-        let whole = emit_cuda(&whole_attention_op(8, 6, 64), &no_packed()).expect("whole emits");
+        let whole = emit_cuda(&whole_attention_op(8, 6, 64)).expect("whole emits");
         let mut paired_op = whole_attention_op(8, 6, 64);
         let BoundOpKind::CachedAttention { planes, .. } = &mut paired_op.kind else {
             unreachable!("whole_attention_op always builds a CachedAttention kind");
         };
         *planes = ScorePlanes::Paired;
-        let paired = emit_cuda(&paired_op, &no_packed()).expect("paired emits");
+        let paired = emit_cuda(&paired_op).expect("paired emits");
 
         assert!(whole.entry.contains("_wp"), "{}", whole.entry);
         assert!(!paired.entry.contains("_wp"), "{}", paired.entry);
@@ -5587,8 +5138,7 @@ mod tests {
     #[test]
     fn whole_attention_below_the_tile_threshold_stays_one_block_per_vector() {
         let rows = ATTENTION_TILE_MIN_ROWS - 1;
-        let kernel = emit_cuda(&whole_attention_op(rows, 8, 128), &no_packed())
-            .expect("whole attention emits");
+        let kernel = emit_cuda(&whole_attention_op(rows, 8, 128)).expect("whole attention emits");
 
         assert!(!kernel.entry.contains("_tq"), "{}", kernel.entry);
         assert_eq!(kernel.grid.blocks(), rows * 8);
@@ -5623,11 +5173,9 @@ mod tests {
         for (rows, keys, heads, head_dim) in [(1, 1500, 6, 64), (3, 211, 3, 40)] {
             let op = whole_attention_over_keys(rows, keys, heads, head_dim);
 
-            let kernel =
-                emit_cuda_on_device(&op, &no_packed(), NumericPolicy::default(), SPLIT_DEVICE)
-                    .expect("whole attention emits");
-            let unsplit =
-                emit_cuda(&op, &no_packed()).expect("whole attention emits for an unknown device");
+            let kernel = emit_cuda_on_device(&op, NumericPolicy::default(), SPLIT_DEVICE)
+                .expect("whole attention emits");
+            let unsplit = emit_cuda(&op).expect("whole attention emits for an unknown device");
 
             assert_eq!(
                 kernel.prologue.len(),
@@ -5701,7 +5249,7 @@ mod tests {
             ..attention_op_with(kind)
         };
 
-        let kernel = emit_cuda_on_device(&op, &no_packed(), NumericPolicy::default(), SPLIT_DEVICE)
+        let kernel = emit_cuda_on_device(&op, NumericPolicy::default(), SPLIT_DEVICE)
             .expect("paired decode emits");
 
         let partial = &kernel.prologue[0];
@@ -5721,8 +5269,7 @@ mod tests {
     #[test]
     fn whole_attention_above_the_tile_threshold_stages_k_and_v_tiles_once_per_row_tile() {
         let rows = 1500;
-        let kernel = emit_cuda(&whole_attention_op(rows, 6, 64), &no_packed())
-            .expect("whole attention emits");
+        let kernel = emit_cuda(&whole_attention_op(rows, 6, 64)).expect("whole attention emits");
 
         assert!(
             kernel.entry.contains("_wp") && kernel.entry.contains("_tq32"),
@@ -5765,8 +5312,8 @@ mod tests {
     #[test]
     fn whole_attention_off_the_tiled_widths_stays_per_row_above_the_threshold() {
         for head_dim in [132, 38] {
-            let kernel = emit_cuda(&whole_attention_op(64, 6, head_dim), &no_packed())
-                .expect("whole attention emits");
+            let kernel =
+                emit_cuda(&whole_attention_op(64, 6, head_dim)).expect("whole attention emits");
 
             assert!(
                 !kernel.entry.contains("_tq"),
@@ -5777,9 +5324,9 @@ mod tests {
     }
 
     #[test]
-    fn whole_attention_at_an_mma_width_takes_the_tensor_core_body_under_a_quantizing_policy() {
-        let policy = NumericPolicy::bit_exact().with_activation_quantization(true);
-        let kernel = emit_cuda_with_policy(&whole_attention_op(64, 6, 64), &no_packed(), policy)
+    fn whole_attention_at_an_mma_width_takes_the_tensor_core_body_under_input_rounding_alone() {
+        let policy = NumericPolicy::bit_exact().with_input_rounding(true);
+        let kernel = emit_cuda_with_policy(&whole_attention_op(64, 6, 64), policy)
             .expect("whole attention emits");
 
         assert!(kernel.entry.contains("_tq32_mma"), "{}", kernel.entry);
@@ -5787,9 +5334,23 @@ mod tests {
     }
 
     #[test]
+    fn whole_attention_at_an_mma_width_keeps_the_scalar_tiled_body_under_activation_quantization_alone()
+     {
+        let policy = NumericPolicy::bit_exact().with_activation_quantization(true);
+        let kernel = emit_cuda_with_policy(&whole_attention_op(64, 6, 64), policy)
+            .expect("whole attention emits");
+
+        assert!(
+            kernel.entry.contains("_tq32") && !kernel.entry.contains("_mma"),
+            "{}",
+            kernel.entry
+        );
+    }
+
+    #[test]
     fn whole_attention_at_an_mma_width_takes_the_tensor_core_body_under_input_rounding() {
         let policy = NumericPolicy::llama_relaxed().with_input_rounding(true);
-        let kernel = emit_cuda_with_policy(&whole_attention_op(64, 6, 64), &no_packed(), policy)
+        let kernel = emit_cuda_with_policy(&whole_attention_op(64, 6, 64), policy)
             .expect("whole attention emits");
 
         assert!(kernel.entry.contains("_tq32_mma"), "{}", kernel.entry);
@@ -5799,7 +5360,6 @@ mod tests {
     fn whole_attention_at_an_mma_width_keeps_the_scalar_tiled_body_under_plain_llama_relaxed() {
         let kernel = emit_cuda_with_policy(
             &whole_attention_op(64, 6, 64),
-            &no_packed(),
             NumericPolicy::llama_relaxed(),
         )
         .expect("whole attention emits");
@@ -5812,9 +5372,9 @@ mod tests {
     }
 
     #[test]
-    fn whole_attention_off_the_mma_widths_keeps_the_scalar_tiled_body_under_a_quantizing_policy() {
-        let policy = NumericPolicy::bit_exact().with_activation_quantization(true);
-        let kernel = emit_cuda_with_policy(&whole_attention_op(64, 6, 36), &no_packed(), policy)
+    fn whole_attention_off_the_mma_widths_keeps_the_scalar_tiled_body_under_input_rounding() {
+        let policy = NumericPolicy::bit_exact().with_input_rounding(true);
+        let kernel = emit_cuda_with_policy(&whole_attention_op(64, 6, 36), policy)
             .expect("whole attention emits");
 
         assert!(
@@ -5826,12 +5386,9 @@ mod tests {
 
     #[test]
     fn whole_attention_under_the_bit_exact_policy_keeps_the_scalar_tiled_body() {
-        let kernel = emit_cuda_with_policy(
-            &whole_attention_op(64, 6, 64),
-            &no_packed(),
-            NumericPolicy::bit_exact(),
-        )
-        .expect("whole attention emits");
+        let kernel =
+            emit_cuda_with_policy(&whole_attention_op(64, 6, 64), NumericPolicy::bit_exact())
+                .expect("whole attention emits");
 
         assert!(
             kernel.entry.contains("_tq32") && !kernel.entry.contains("_mma"),
@@ -5865,7 +5422,7 @@ mod tests {
             extents: vec![64, 1, 2, 128],
             ..attention_op_with(kind)
         };
-        let kernel = emit_cuda(&op, &no_packed()).expect("paired emits");
+        let kernel = emit_cuda(&op).expect("paired emits");
         assert!(
             kernel.entry.contains("_tq16") && !kernel.entry.contains("_wp"),
             "{}",
@@ -5895,8 +5452,7 @@ mod tests {
 
         for op in [cached, ninth] {
             assert_eq!(cuda_cached_attention_class(&op.kind), None);
-            let refusal =
-                emit_cuda(&op, &no_packed()).expect_err("the renderer reads no cached range");
+            let refusal = emit_cuda(&op).expect_err("the renderer reads no cached range");
             assert!(matches!(
                 refusal,
                 EmitError::CudaUnsupportedOpKind {
@@ -5949,7 +5505,7 @@ mod tests {
     fn partial_rotary_kernel_reads_the_pass_planes_after_the_cached_len_slot() {
         let op = attention_op_with(attention_kind(12, 5, 256, 64));
 
-        let kernel = emit_cuda(&op, &no_packed()).expect("partial rotary two-range form emits");
+        let kernel = emit_cuda(&op).expect("partial rotary two-range form emits");
 
         assert!(kernel.source.contains("pass_query = in9"));
         assert!(kernel.source.contains("pass_cached_key = in10"));
@@ -5966,8 +5522,8 @@ mod tests {
         let full = attention_op_with(attention_kind(9, 32, 256, 256));
         let partial = attention_op_with(attention_kind(12, 32, 256, 64));
 
-        let full_kernel = emit_cuda(&full, &no_packed()).expect("full rotary emits");
-        let partial_kernel = emit_cuda(&partial, &no_packed()).expect("partial rotary emits");
+        let full_kernel = emit_cuda(&full).expect("full rotary emits");
+        let partial_kernel = emit_cuda(&partial).expect("partial rotary emits");
 
         assert_ne!(full_kernel.entry, partial_kernel.entry);
     }
@@ -5978,6 +5534,8 @@ mod tests {
             dtype: DType::FLOAT32,
             extents: vec![1, 1, 8, 256],
             kind,
+            reduce_admits_tree: false,
+            reduce_folds_as_tree: false,
         }
     }
 
@@ -5986,8 +5544,8 @@ mod tests {
         let cached = attention_op_with(attention_kind(9, 5, 256, 256));
         let static_op = attention_op_with(attention_kind(8, 5, 256, 256));
 
-        let cached_kernel = emit_cuda(&cached, &no_packed()).expect("two-range form emits");
-        let static_kernel = emit_cuda(&static_op, &no_packed()).expect("static form emits");
+        let cached_kernel = emit_cuda(&cached).expect("two-range form emits");
+        let static_kernel = emit_cuda(&static_op).expect("static form emits");
 
         let inputs = |count: u32| -> Vec<Binding> {
             (0..count)
@@ -6007,8 +5565,8 @@ mod tests {
         let bucket_32 = attention_op_with(attention_kind(9, 32, 256, 256));
         let bucket_64 = attention_op_with(attention_kind(9, 64, 256, 256));
 
-        let kernel_32 = emit_cuda(&bucket_32, &no_packed()).expect("bucket 32 emits");
-        let kernel_64 = emit_cuda(&bucket_64, &no_packed()).expect("bucket 64 emits");
+        let kernel_32 = emit_cuda(&bucket_32).expect("bucket 32 emits");
+        let kernel_64 = emit_cuda(&bucket_64).expect("bucket 64 emits");
 
         assert_eq!(kernel_32.entry, kernel_64.entry);
         assert_eq!(kernel_32.source, kernel_64.source);
@@ -6019,8 +5577,8 @@ mod tests {
         let head_64 = attention_op_with(attention_kind(9, 32, 64, 64));
         let head_256 = attention_op_with(attention_kind(9, 32, 256, 256));
 
-        let kernel_64 = emit_cuda(&head_64, &no_packed()).expect("head 64 emits");
-        let kernel_256 = emit_cuda(&head_256, &no_packed()).expect("head 256 emits");
+        let kernel_64 = emit_cuda(&head_64).expect("head 64 emits");
+        let kernel_256 = emit_cuda(&head_256).expect("head 256 emits");
 
         assert_ne!(kernel_64.entry, kernel_256.entry);
     }
@@ -6100,7 +5658,7 @@ mod tests {
             ),
         ];
 
-        type DialectEmitter = fn(&BoundOp, &PackedOperands) -> Result<CudaKernel, EmitError>;
+        type DialectEmitter = fn(&BoundOp) -> Result<CudaKernel, EmitError>;
         let dialects: [(&str, DialectEmitter); 2] = [("cuda", emit_cuda), ("hip", emit_hip)];
         #[cfg(feature = "reduce-epilogue-fusion")]
         let ops = {
@@ -6121,7 +5679,7 @@ mod tests {
                 if dialect == "hip" && matches!(op.kind, BoundOpKind::CachedAttention { .. }) {
                     continue;
                 }
-                let kernel = emit(op, &no_packed()).expect("the op emits");
+                let kernel = emit(op).expect("the op emits");
                 let packed = pack_cuda_uniforms(op).expect("the op packs");
                 let words = check_uniform_abi(&kernel, &packed)
                     .unwrap_or_else(|error| panic!("{dialect}/{name}: {error}"));
@@ -6152,8 +5710,8 @@ mod tests {
         let wide = multi_row_attention_op(512);
         let tail = multi_row_attention_op(277);
 
-        let wide_kernel = emit_cuda(&wide, &no_packed()).expect("512 rows emit");
-        let tail_kernel = emit_cuda(&tail, &no_packed()).expect("277 rows emit");
+        let wide_kernel = emit_cuda(&wide).expect("512 rows emit");
+        let tail_kernel = emit_cuda(&tail).expect("277 rows emit");
 
         assert_eq!(wide_kernel.entry, tail_kernel.entry);
         assert_eq!(wide_kernel.source, tail_kernel.source);
@@ -6166,11 +5724,8 @@ mod tests {
 
     #[test]
     fn single_row_kernel_keeps_its_bounds_as_constants() {
-        let kernel = emit_cuda(
-            &attention_op_with(attention_kind(9, 5, 256, 256)),
-            &no_packed(),
-        )
-        .expect("decode form emits");
+        let kernel = emit_cuda(&attention_op_with(attention_kind(9, 5, 256, 256)))
+            .expect("decode form emits");
 
         assert!(
             kernel
@@ -6183,7 +5738,7 @@ mod tests {
     fn cached_bound_source_reads_cached_len_and_rescales_online_softmax() {
         let op = attention_op_with(attention_kind(9, 5, 256, 256));
 
-        let kernel = emit_cuda(&op, &no_packed()).expect("two-range form emits");
+        let kernel = emit_cuda(&op).expect("two-range form emits");
 
         assert!(kernel.source.contains("(long long)in8[0]"));
         assert!(kernel.source.contains("expf(maximum - next_max)"));
@@ -6204,7 +5759,7 @@ mod tests {
     #[test]
     fn cached_attention_gives_each_vector_a_block_of_warps_that_merge_softmax_state() {
         let op = attention_op_with(attention_kind(9, 5, 256, 256));
-        let kernel = emit_cuda(&op, &no_packed()).expect("two-range form emits");
+        let kernel = emit_cuda(&op).expect("two-range form emits");
         let bytes = pack_cuda_uniforms(&op).expect("uniforms pack");
         let vectors = i64::from_le_bytes(bytes.as_slice().try_into().expect("8 bytes")) as u64;
 
@@ -6296,7 +5851,7 @@ mod tests {
             !empty.launches(),
             "zero extent is a valid empty tensor, not a launch"
         );
-        let kernel = emit_cuda(&empty, &no_packed()).expect("emit succeeds");
+        let kernel = emit_cuda(&empty).expect("emit succeeds");
         assert!(
             kernel.grid.is_idle(),
             "an empty tensor is an idle grid, never a zero-thread launch"
@@ -6304,29 +5859,35 @@ mod tests {
         let live = elementwise_tanh_op(8);
         assert_eq!(live.output_len(), 8);
         assert!(live.launches());
-        let live_kernel = emit_cuda(&live, &no_packed()).expect("emit succeeds");
+        let live_kernel = emit_cuda(&live).expect("emit succeeds");
         assert!(!live_kernel.grid.is_idle());
     }
 
     #[test]
     fn zero_extent_staged_matvec_is_idle() {
-        let (bound, weight) = q4_0_matvec_op(0, 64, true);
+        let (bound, _) = q4_0_matvec_op(0, 64, true);
         assert!(
             !bound.launches(),
             "an empty output row set dispatches nothing"
         );
-        let packed = q4_0_packed(weight);
         let policy = NumericPolicy::default().with_activation_quantization(true);
-        let quantized = operand_codecs(&bound, &packed);
-        let plan = staged_matvec_plan(Target::CUDA, &bound, &quantized, policy, EmitDevice::default())
-            .expect("the empty shape still takes the staged plan");
+        let quantized = bound.operand_formats().collect::<Vec<_>>();
+        let plan = staged_matvec_plan(
+            Target::CUDA,
+            &lowered(&bound, policy, &executes(&Target::CUDA)),
+            &quantized,
+            policy,
+            EmitDevice::default(),
+            &executes(&Target::CUDA),
+        )
+        .expect("the empty shape still takes the staged plan");
         assert_eq!(
             staged_matvec_threads(&bound, &plan),
             0,
             "this is the zero the old arm emitted for a live op"
         );
-        let kernel = emit_cuda_with_policy(&bound, &packed, policy)
-            .expect("an empty staged matvec still emits");
+        let kernel =
+            emit_cuda_with_policy(&bound, policy).expect("an empty staged matvec still emits");
         assert!(
             kernel.grid.is_idle(),
             "the staged arm must not emit threads: 0"
@@ -6336,18 +5897,17 @@ mod tests {
     #[test]
     fn refitting_a_live_staged_matvec_onto_an_empty_one_clears_its_launch_and_prologue() {
         let policy = NumericPolicy::default().with_activation_quantization(true);
-        let (live, weight) = q4_0_matvec_op(8, 8192, true);
-        let mut kernel =
-            emit_cuda_with_policy(&live, &q4_0_packed(weight), policy).expect("the live op emits");
+        let (live, _) = q4_0_matvec_op(8, 8192, true);
+        let mut kernel = emit_cuda_with_policy(&live, policy).expect("the live op emits");
         assert!(!kernel.grid.is_idle());
         assert_eq!(kernel.prologue.len(), 1, "the scratch prepass is emitted");
-        let (empty, empty_weight) = q4_0_matvec_op(0, 8192, true);
+        let (empty, _) = q4_0_matvec_op(0, 8192, true);
         refit_grid(
             &mut kernel,
             &empty,
-            &q4_0_packed(empty_weight),
             policy,
             EmitDevice::default(),
+            &executes(&Target::CUDA),
         )
         .expect("the empty refit succeeds");
         assert!(kernel.grid.is_idle());
@@ -6369,7 +5929,7 @@ mod tests {
     #[test]
     fn elementwise_chain_emits_cuda_with_the_expected_shape() {
         let bound = elementwise_tanh_op(8);
-        let kernel = emit_cuda(&bound, &no_packed()).expect("emit succeeds");
+        let kernel = emit_cuda(&bound).expect("emit succeeds");
         assert!(kernel.source.contains("extern \"C\" __global__"));
         assert!(kernel.source.contains("tanhf("));
         assert_eq!(kernel.bindings.len(), 3);
@@ -6401,7 +5961,7 @@ mod tests {
             .expect("leaf binding succeeds")
             .pop()
             .expect("one leaf bound op");
-            let kernel = emit_cuda(&bound, &no_packed()).expect("leaf emits");
+            let kernel = emit_cuda(&bound).expect("leaf emits");
             assert_eq!(
                 kernel.bindings,
                 vec![Binding::Output(NodeId(0)), Binding::Uniforms]
@@ -6429,6 +5989,7 @@ mod tests {
                         strides: vec![expert_count as i64, 1].into(),
                     },
                     None,
+                    None,
                 )],
                 weighting: proxima_tensor::MoeWeighting::ShiftedExponential,
                 expert_count,
@@ -6438,6 +5999,8 @@ mod tests {
                 weight_total: NodeId(300),
                 stacked: stacked.then_some((NodeId(400), NodeId(401))),
             },
+            reduce_admits_tree: false,
+            reduce_folds_as_tree: false,
         }
     }
 
@@ -6445,7 +6008,7 @@ mod tests {
     fn moe_topk_emits_one_block_per_token_with_warp_shuffle_reduction_and_extra_outputs() {
         let bound = moe_top_k_op(32, 8, false);
 
-        let kernel = emit_cuda(&bound, &no_packed()).expect("a 32 expert router emits");
+        let kernel = emit_cuda(&bound).expect("a 32 expert router emits");
 
         assert_eq!(kernel.grid.block_width(), Some(32));
         assert_eq!(kernel.grid.threads(), 5 * 32);
@@ -6473,8 +6036,8 @@ mod tests {
 
     #[test]
     fn moe_topk_pads_a_non_warp_multiple_expert_count_to_whole_warps_and_appends_stacked_outputs() {
-        let kernel = emit_cuda(&moe_top_k_op(40, 6, true), &no_packed())
-            .expect("a 40 expert stacked router emits");
+        let kernel =
+            emit_cuda(&moe_top_k_op(40, 6, true)).expect("a 40 expert stacked router emits");
 
         assert_eq!(kernel.grid.block_width(), Some(64));
         assert_eq!(kernel.grid.threads(), 5 * 64);
@@ -6498,6 +6061,7 @@ mod tests {
                     strides: vec![expert_count as i64, 1].into(),
                 },
                 None,
+                None,
             ));
             *weighting = proxima_tensor::MoeWeighting::SelectedScore;
         }
@@ -6507,8 +6071,8 @@ mod tests {
     #[test]
     fn moe_topk_selected_score_weighting_reads_the_unbiased_scores_and_sums_them_over_the_tied_lanes()
      {
-        let kernel = emit_cuda(&selected_score_top_k_op(256, 6), &no_packed())
-            .expect("a 256 expert sigmoid router emits");
+        let kernel =
+            emit_cuda(&selected_score_top_k_op(256, 6)).expect("a 256 expert sigmoid router emits");
 
         assert_eq!(
             kernel.bindings,
@@ -6526,15 +6090,15 @@ mod tests {
         );
         assert!(kernel.source.contains("warp_weight[warp_id] = lane_weight"));
         assert!(!kernel.source.contains("expf(max_value - max0)"));
-        let softmax = emit_cuda(&moe_top_k_op(256, 6, false), &no_packed())
-            .expect("a 256 expert softmax router emits");
+        let softmax =
+            emit_cuda(&moe_top_k_op(256, 6, false)).expect("a 256 expert softmax router emits");
         assert!(softmax.source.contains("expf(max_value - max0)"));
         assert!(!softmax.source.contains("weight_scores"));
     }
 
     #[test]
     fn moe_topk_wider_than_one_block_is_refused_with_a_typed_error() {
-        let refused = emit_cuda(&moe_top_k_op(1056, 8, false), &no_packed());
+        let refused = emit_cuda(&moe_top_k_op(1056, 8, false));
 
         assert!(
             matches!(refused, Err(EmitError::WideGridUnsupported { node, .. }) if node == NodeId(100)),
@@ -6544,8 +6108,8 @@ mod tests {
 
     #[test]
     fn same_structure_different_extents_yield_identical_source() {
-        let small = emit_cuda(&elementwise_tanh_op(4), &no_packed()).expect("emit succeeds");
-        let large = emit_cuda(&elementwise_tanh_op(4096), &no_packed()).expect("emit succeeds");
+        let small = emit_cuda(&elementwise_tanh_op(4)).expect("emit succeeds");
+        let large = emit_cuda(&elementwise_tanh_op(4096)).expect("emit succeeds");
         assert_eq!(small.source, large.source);
         assert_ne!(small.grid.threads(), large.grid.threads());
     }
@@ -6553,8 +6117,8 @@ mod tests {
     #[cfg(feature = "reduce-epilogue-fusion")]
     #[test]
     fn emit_text_equal_across_kv_extents() {
-        let short = emit_cuda(&row_sum_plus_bias_op(4, 8), &no_packed()).expect("emit succeeds");
-        let long = emit_cuda(&row_sum_plus_bias_op(4, 16), &no_packed()).expect("emit succeeds");
+        let short = emit_cuda(&row_sum_plus_bias_op(4, 8)).expect("emit succeeds");
+        let long = emit_cuda(&row_sum_plus_bias_op(4, 16)).expect("emit succeeds");
         assert_eq!(short.source, long.source);
         assert_eq!(short.entry, long.entry);
     }
@@ -6571,17 +6135,17 @@ mod tests {
             .chain([(row_sum_plus_bias_op(4, 8), row_sum_plus_bias_op(4, 16))])
             .collect::<Vec<_>>();
         for (previous, resolved) in pairs {
-            let previous_kernel = emit_cuda(&previous, &no_packed()).expect("emit succeeds");
+            let previous_kernel = emit_cuda(&previous).expect("emit succeeds");
             let (kernels, reused) = emit_cuda_reusing(
                 core::slice::from_ref(&previous),
                 vec![previous_kernel],
                 core::slice::from_ref(&resolved),
-                &no_packed(),
                 NumericPolicy::default(),
                 EmitDevice::default(),
+                &executes(&Target::CUDA),
             )
             .expect("reuse succeeds");
-            let fresh = emit_cuda(&resolved, &no_packed()).expect("emit succeeds");
+            let fresh = emit_cuda(&resolved).expect("emit succeeds");
             assert_eq!(reused, 1, "extent-only change must reuse the kernel");
             assert_eq!(kernels, vec![fresh]);
         }
@@ -6591,17 +6155,17 @@ mod tests {
     fn reuse_refuses_a_kind_change_at_the_same_node() {
         let previous = matmul_reduce_op(4, 8, ScalarOp::Add);
         let resolved = matmul_reduce_op(4, 8, ScalarOp::Maximum);
-        let previous_kernel = emit_cuda(&previous, &no_packed()).expect("emit succeeds");
+        let previous_kernel = emit_cuda(&previous).expect("emit succeeds");
         let (kernels, reused) = emit_cuda_reusing(
             core::slice::from_ref(&previous),
             vec![previous_kernel],
             core::slice::from_ref(&resolved),
-            &no_packed(),
             NumericPolicy::default(),
             EmitDevice::default(),
+            &executes(&Target::CUDA),
         )
         .expect("reuse succeeds");
-        let fresh = emit_cuda(&resolved, &no_packed()).expect("emit succeeds");
+        let fresh = emit_cuda(&resolved).expect("emit succeeds");
         assert_eq!(reused, 0);
         assert_eq!(kernels, vec![fresh]);
     }
@@ -6690,10 +6254,25 @@ mod tests {
             }),
         );
         let shapes = infer(&program, &[]).expect("infer succeeds");
-        let bound = bind(
+        let dense = Vec::new();
+        let blocks: Vec<QuantizedBlock> = block_node_ids(&program)
+            .iter()
+            .map(|node| {
+                if *node == weight {
+                    QuantizedBlock::Packed {
+                        codec: Codec::Q4_0,
+                        bytes: &[],
+                    }
+                } else {
+                    QuantizedBlock::from(dense.as_slice())
+                }
+            })
+            .collect();
+        let bound = bind_with_leaf_formats(
             &program,
             &shapes,
             &[NodeId((program.len() - 1) as u32)],
+            &LeafFormats::from_blocks(&program, &blocks),
             NumericPolicy::default(),
         )
         .expect("bind succeeds")
@@ -6701,100 +6280,6 @@ mod tests {
         .next()
         .expect("one bound op");
         (bound, weight)
-    }
-
-    fn q4_0_packed(weight: NodeId) -> PackedOperands {
-        let mut packed = PackedOperands::new();
-        packed.insert(weight, Codec::Q4_0);
-        packed
-    }
-
-    #[test]
-    fn q4_0_matvec_recogniser_matches_both_operand_orders() {
-        let (cf0, cf0_weight) = q4_0_matvec_op(8, 64, false);
-        let (c0f, c0f_weight) = q4_0_matvec_op(8, 64, true);
-
-        for (bound, weight) in [(&cf0, cf0_weight), (&c0f, c0f_weight)] {
-            let codecs = operand_codecs(bound, &q4_0_packed(weight));
-            let (weight_slot, activation_slot) =
-                q4_0_matvec(bound, &codecs).expect("a Q4_0 matvec is recognised in either order");
-            assert_eq!(
-                codecs[weight_slot],
-                Some(Codec::Q4_0),
-                "the recognised weight slot is the Q4_0-packed operand"
-            );
-            assert_eq!(
-                codecs[activation_slot], None,
-                "the recognised activation slot is the unpacked operand"
-            );
-        }
-    }
-
-    #[test]
-    fn q4_0_matvec_recogniser_rejects_q6k_two_q4_0_and_gathered_and_non_add() {
-        let (bound, weight) = q4_0_matvec_op(8, 64, true);
-        let q4_0_weight_f32_activation = operand_codecs(&bound, &q4_0_packed(weight));
-
-        let q6k_weight = [Some(Codec::Q6K), None];
-        assert_eq!(
-            q4_0_matvec(&bound, &q6k_weight),
-            None,
-            "Q6_K weight rejected"
-        );
-
-        let two_q4_0 = [Some(Codec::Q4_0), Some(Codec::Q4_0)];
-        assert_eq!(
-            q4_0_matvec(&bound, &two_q4_0),
-            None,
-            "two Q4_0 operands rejected"
-        );
-
-        let mut maximum = bound.clone();
-        if let BoundOpKind::Reduce { reduce_op, .. } = &mut maximum.kind {
-            *reduce_op = ScalarOp::Maximum;
-        }
-        assert_eq!(
-            q4_0_matvec(&maximum, &q4_0_weight_f32_activation),
-            None,
-            "non-Add reduce rejected"
-        );
-
-        let mut gathered = bound.clone();
-        if let BoundOpKind::Reduce { operands, .. } = &mut gathered.kind {
-            let (_, activation_layout, _) = operands[1].clone();
-            operands[1].2 = Some(Lookup {
-                indices: weight,
-                index_layout: activation_layout,
-                element_stride: 1,
-                extent: 1,
-            });
-        }
-        assert_eq!(
-            q4_0_matvec(&gathered, &q4_0_weight_f32_activation),
-            None,
-            "gathered operand rejected"
-        );
-    }
-
-    #[test]
-    fn q4_0_matvec_recogniser_rejects_an_activation_that_varies_across_rows() {
-        let (bound, weight) = q4_0_matvec_op(8, 64, true);
-        let codecs = operand_codecs(&bound, &q4_0_packed(weight));
-        assert_eq!(
-            q4_0_matvec(&bound, &codecs),
-            Some((0, 1)),
-            "control: the broadcast activation matches before the stride is touched"
-        );
-
-        let mut row_strided = bound.clone();
-        if let BoundOpKind::Reduce { operands, .. } = &mut row_strided.kind {
-            operands[1].1.strides[0] = 1;
-        }
-        assert_eq!(
-            q4_0_matvec(&row_strided, &codecs),
-            None,
-            "an activation with a non-zero row stride is not broadcast and is rejected"
-        );
     }
 
     fn activation_vector(k: usize) -> Vec<f32> {
@@ -6853,22 +6338,23 @@ mod tests {
                         strides: vec![width as i64, 1].into(),
                     },
                     None,
+                    None,
                 )],
                 layout: Box::new(layout),
                 arithmetic: ScaleArithmetic::Quotient,
             },
+            reduce_admits_tree: false,
+            reduce_folds_as_tree: false,
         }
     }
 
     #[test]
     fn a_block_quantize_kernel_returns_only_after_its_full_mask_shuffles_on_every_target() {
         let bound = q8_1_quantize_op();
-        let cuda = emit_cuda_with_policy(&bound, &no_packed(), NumericPolicy::default())
-            .expect("cuda emits");
+        let cuda = emit_cuda_with_policy(&bound, NumericPolicy::default()).expect("cuda emits");
         let hip32 = emit_hip_at_wave(
             HipWave::Wave32,
             &bound,
-            &no_packed(),
             NumericPolicy::default(),
             EmitDevice::default(),
             &OperandDtypes::new(),
@@ -6877,7 +6363,6 @@ mod tests {
         let hip64 = emit_hip_at_wave(
             HipWave::Wave64,
             &bound,
-            &no_packed(),
             NumericPolicy::default(),
             EmitDevice::default(),
             &OperandDtypes::new(),
@@ -6908,7 +6393,7 @@ mod tests {
     fn a_block_quantize_kernel_binds_the_lane_mask_it_uses() {
         let bound = q8_1_quantize_op();
 
-        let kernel = emit_cuda_with_policy(&bound, &no_packed(), NumericPolicy::default())
+        let kernel = emit_cuda_with_policy(&bound, NumericPolicy::default())
             .expect("a q8_1 run layout emits a quantize kernel");
 
         assert!(
@@ -6945,13 +6430,11 @@ mod tests {
 
     #[test]
     fn emit_cuda_with_policy_leaves_prologue_empty_for_the_q4_0_matvec_flag_on_and_off() {
-        let (bound, weight) = q4_0_matvec_op(8, 64, true);
-        let packed = q4_0_packed(weight);
-        let flag_off = emit_cuda_with_policy(&bound, &packed, NumericPolicy::default())
+        let (bound, _) = q4_0_matvec_op(8, 64, true);
+        let flag_off = emit_cuda_with_policy(&bound, NumericPolicy::default())
             .expect("q4_0 matvec emits with the flag off");
         let flag_on = emit_cuda_with_policy(
             &bound,
-            &packed,
             NumericPolicy::default().with_activation_quantization(true),
         )
         .expect("q4_0 matvec emits with the flag on");
@@ -6968,24 +6451,28 @@ mod tests {
 
     #[test]
     fn entry_name_is_unchanged_with_the_flag_off_and_differs_with_it_on() {
-        let (bound, weight) = q4_0_matvec_op(8, 64, true);
-        let packed = q4_0_packed(weight);
-        let quantized = operand_codecs(&bound, &packed);
+        let (bound, _) = q4_0_matvec_op(8, 64, true);
+        let quantized = bound.operand_formats().collect::<Vec<_>>();
+        let grant = executes(&Target::CUDA);
         let flag_off = entry_name(
             Target::CUDA,
-            &bound,
-            &packed,
+            &lowered(&bound, NumericPolicy::default(), &grant),
             &quantized,
             NumericPolicy::default(),
             EmitDevice::default(),
+            &grant,
         );
         let flag_on = entry_name(
             Target::CUDA,
-            &bound,
-            &packed,
+            &lowered(
+                &bound,
+                NumericPolicy::default().with_activation_quantization(true),
+                &grant,
+            ),
             &quantized,
             NumericPolicy::default().with_activation_quantization(true),
             EmitDevice::default(),
+            &grant,
         );
 
         assert_eq!(
@@ -6995,7 +6482,6 @@ mod tests {
                 crate::identity::kernel_identity(
                     crate::identity::KernelLanguage::Cuda,
                     &bound,
-                    &packed,
                     crate::identity::MetalOnlyExtras::default(),
                     NumericPolicy::default(),
                 )
@@ -7011,8 +6497,8 @@ mod tests {
     #[test]
     fn associative_reduce_emits_warp_shuffle_cooperative_kernel() {
         let bound = matmul_reduce_op(4, 4096, ScalarOp::Add);
-        let kernel = emit_cuda_with_policy(&bound, &no_packed(), NumericPolicy::llama_relaxed())
-            .expect("emit succeeds");
+        let kernel =
+            emit_cuda_with_policy(&bound, NumericPolicy::llama_relaxed()).expect("emit succeeds");
         assert!(kernel.source.contains("__shfl_down_sync"));
         assert_eq!(kernel.grid.block_width(), Some(WARP_SIZE));
         assert_eq!(kernel.grid.threads(), 4 * WARP_SIZE);
@@ -7021,7 +6507,7 @@ mod tests {
     #[test]
     fn non_associative_reduce_stays_serial() {
         let bound = matmul_reduce_op(4, 8, ScalarOp::Subtract);
-        let kernel = emit_cuda(&bound, &no_packed()).expect("emit succeeds");
+        let kernel = emit_cuda(&bound).expect("emit succeeds");
         assert!(!kernel.source.contains("__shfl_down_sync"));
         assert!(kernel.grid.block_width().is_none());
     }
@@ -7063,7 +6549,7 @@ mod tests {
     #[test]
     fn scan_emits_single_thread_serial_kernel() {
         let bound = scan_op(16);
-        let kernel = emit_cuda(&bound, &no_packed()).expect("emit succeeds");
+        let kernel = emit_cuda(&bound).expect("emit succeeds");
         assert!(kernel.source.contains("if (gid != 0) { return; }"));
         assert_eq!(kernel.grid.threads(), 1);
     }
@@ -7129,7 +6615,7 @@ mod tests {
     #[test]
     fn gather_emits_fault_buffer_and_atomic_exchange_check() {
         let bound = embedding_lookup_op(50_000, 8, 4);
-        let kernel = emit_cuda(&bound, &no_packed()).expect("emit succeeds");
+        let kernel = emit_cuda(&bound).expect("emit succeeds");
         assert!(
             kernel
                 .source
@@ -7153,24 +6639,409 @@ mod tests {
         );
     }
 
+    fn include_lines(source: &str) -> Vec<&str> {
+        source
+            .lines()
+            .filter(|line| line.starts_with("#include <"))
+            .collect()
+    }
+
+    #[test]
+    fn every_lowered_format_kernel_includes_a_conversion_header_iff_it_names_that_header() {
+        let headers = conversion_headers(Target::CUDA);
+        assert_eq!(headers.len(), 2, "one header per conversion family");
+        let mut with_header = 0usize;
+        let mut without_header = 0usize;
+        for format in proxima_numeric::NumericFormat::ALL {
+            if !crate::render::lowers(&format) {
+                continue;
+            }
+            let elements = usize::from(format.packed_elements()).max(1);
+            let bound = packed_elementwise_op(format, 0, elements);
+            let kernel = emit_cuda(&bound).expect("every lowered format emits");
+            let body: String = kernel
+                .source
+                .lines()
+                .filter(|line| !line.starts_with("#include <"))
+                .collect::<Vec<_>>()
+                .join("\n");
+            for (stem, header) in &headers {
+                let included = kernel.source.contains(&format!("#include <{header}>"));
+                assert_eq!(included, names_stem(&body, stem), "{format:?} and {header}");
+            }
+            assert!(
+                !kernel.source.contains(CONVERSION_INCLUDES_MARK),
+                "{format:?} left the mark"
+            );
+            if include_lines(&kernel.source).is_empty() {
+                without_header += 1;
+            } else {
+                with_header += 1;
+            }
+        }
+        assert!(
+            with_header > 0,
+            "no format needed a conversion header, so the include path was not exercised"
+        );
+        assert!(
+            without_header > 0,
+            "every format included a header, so the omit path was not exercised"
+        );
+    }
+
+    fn device_function_names(text: &str) -> Vec<&str> {
+        text.lines()
+            .filter(|line| line.starts_with("__device__"))
+            .filter_map(|line| line.split('(').next()?.split_whitespace().last())
+            .collect()
+    }
+
+    fn undefined_splice_calls(source: &str) -> Vec<String> {
+        let mut known: Vec<&str> = Vec::new();
+        let defined = device_function_names(source);
+        for line in source
+            .lines()
+            .filter(|line| !line.starts_with("__device__"))
+        {
+            for (at, _) in line.match_indices('(') {
+                let name = line[..at]
+                    .rsplit(|ch: char| !(ch.is_ascii_alphanumeric() || ch == '_'))
+                    .next()
+                    .unwrap_or_default();
+                if name.starts_with("packed_") {
+                    known.push(name);
+                }
+            }
+        }
+        let mut missing: Vec<String> = known
+            .into_iter()
+            .filter(|name| !defined.contains(name))
+            .filter(|name| {
+                let call = format!("{name}(");
+                source
+                    .lines()
+                    .any(|line| !line.starts_with("__device__") && line.contains(&call))
+            })
+            .map(str::to_owned)
+            .collect();
+        missing.sort();
+        missing.dedup();
+        missing
+    }
+
+    #[test]
+    fn a_reduce_takes_the_chunk_schedule_for_exactly_the_formats_a_run_of_eight_admits() {
+        let (mut chunked, mut declined) = (0usize, 0usize);
+        for format in proxima_numeric::NumericFormat::ALL {
+            let bound = matmul_reduce_op(4, 256, ScalarOp::Add);
+            let bound = reading_packed(bound.clone(), bound.operands()[0].0, format);
+            let Ok(kernel) = emit_cuda_with_policy(&bound, NumericPolicy::llama_relaxed()) else {
+                continue;
+            };
+            let source = &kernel.source;
+            let chunk_call = source.contains("packed_run_0_lane(");
+            assert_eq!(
+                chunk_call,
+                crate::render::run_admits(&format, 8),
+                "{format:?} chunk schedule"
+            );
+            assert!(
+                !source.contains("_chunk8("),
+                "{format:?} carries a named chunk splice"
+            );
+            let named: Vec<&str> = device_function_names(source)
+                .into_iter()
+                .filter(|name| name.ends_with("_element") && !name.starts_with("packed_element_"))
+                .collect();
+            assert_eq!(
+                named,
+                Vec::<&str>::new(),
+                "{format:?} defines a named element splice"
+            );
+            assert_eq!(
+                undefined_splice_calls(source),
+                Vec::<String>::new(),
+                "{format:?}"
+            );
+            if chunk_call {
+                chunked += 1;
+            } else {
+                declined += 1;
+            }
+        }
+        assert!(
+            chunked >= 6,
+            "the chunk schedule was exercised, saw {chunked}"
+        );
+        assert!(
+            declined > 0,
+            "a format the run declines was exercised, saw {declined}"
+        );
+    }
+
+    #[test]
+    fn a_staged_gemm_kernel_defines_every_splice_function_it_calls() {
+        let bound = dense_expert_free_op(128, 512, 200);
+        let mut checked = 0usize;
+        for codec in grouped_codecs() {
+            let bound = reading_packed(bound.clone(), bound.operands()[0].0, codec);
+            let kernel = emit_cuda_with_policy(&bound, NumericPolicy::llama_relaxed())
+                .expect("emit succeeds");
+            assert!(
+                kernel.entry.contains("_mma"),
+                "{codec:?} takes the staged gemm"
+            );
+            assert_eq!(
+                undefined_splice_calls(&kernel.source),
+                Vec::<String>::new(),
+                "{codec:?}"
+            );
+            checked += 1;
+        }
+        assert!(checked > 0);
+    }
+
+    #[test]
+    fn every_format_either_takes_the_mma_plan_or_is_declined_by_the_predicate_and_none_is_an_error()
+    {
+        let grant = executes(&Target::CUDA);
+        let policy = NumericPolicy::llama_relaxed();
+        let bound = dense_expert_free_op(128, 512, 200);
+        let (mut planned, mut declined) = (0usize, 0usize);
+        for format in Codec::ALL {
+            let bound = reading_packed(bound.clone(), bound.operands()[0].0, format);
+            let quantized = bound.operand_formats().collect::<Vec<_>>();
+            let plan = mma_gemm_plan(
+                Target::CUDA,
+                &lowered(&bound, policy, &grant),
+                &quantized,
+                policy,
+                &grant,
+            );
+            let Some(plan) = plan else {
+                declined += 1;
+                continue;
+            };
+            println!("mma route {format:?}: {:?}", plan.staging);
+            assert!(
+                mma_admits(&format, &grant),
+                "{format:?} took the mma plan without the predicate admitting it"
+            );
+            let kernel = emit_cuda_with_policy(&bound, policy).unwrap_or_else(|error| {
+                panic!("{format:?} took the mma plan and then failed to emit: {error}")
+            });
+            assert!(
+                kernel.entry.contains("_mma"),
+                "{format:?}: {}",
+                kernel.entry
+            );
+            planned += 1;
+        }
+        println!(
+            "mma-admitted formats: {planned} of {}, declined {declined}",
+            Codec::ALL.len()
+        );
+        assert!(
+            planned >= 10,
+            "the mma plan admitted {planned} formats, fewer than the ten named codecs it replaced"
+        );
+    }
+
+    fn word_mentions(text: &str, name: &str) -> usize {
+        let is_word = |byte: u8| byte.is_ascii_alphanumeric() || byte == b'_';
+        text.match_indices(name)
+            .filter(|(at, _)| {
+                let before = at.checked_sub(1).map(|index| text.as_bytes()[index]);
+                let after = text.as_bytes().get(at + name.len()).copied();
+                !before.is_some_and(is_word) && !after.is_some_and(is_word)
+            })
+            .count()
+    }
+
+    fn defined_device_names(text: &str) -> Vec<&str> {
+        text.lines()
+            .filter(|line| line.starts_with("__device__"))
+            .filter_map(|line| line[..line.find(['(', '['])?].split_whitespace().last())
+            .collect()
+    }
+
+    fn uncalled_device_names(text: &str) -> Vec<&str> {
+        defined_device_names(text)
+            .into_iter()
+            .filter(|name| word_mentions(text, name) < 2)
+            .collect()
+    }
+
+    fn undefined_emitted_calls(text: &str) -> Vec<String> {
+        let defined = defined_device_names(text);
+        let mut missing: Vec<String> = Vec::new();
+        for line in text.lines().filter(|line| !line.contains("__global__")) {
+            for (at, _) in line.match_indices('(') {
+                let name = line[..at]
+                    .rsplit(|ch: char| !(ch.is_ascii_alphanumeric() || ch == '_'))
+                    .next()
+                    .unwrap_or_default();
+                let ours = ["packed_", "proxima_", "omega_", "mma_"]
+                    .iter()
+                    .any(|lead| name.starts_with(lead));
+                if ours && !defined.contains(&name) && !missing.iter().any(|known| known == name) {
+                    missing.push(name.to_owned());
+                }
+            }
+        }
+        missing
+    }
+
+    #[test]
+    fn every_int8_emit_snapshot_defines_only_called_device_functions_and_calls_only_defined_ones() {
+        let directory = format!("{}/tests/fixtures/int8_emit", env!("CARGO_MANIFEST_DIR"));
+        let (mut files, mut definitions) = (0usize, 0usize);
+        for entry in std::fs::read_dir(&directory).expect("fixture directory reads") {
+            let path = entry.expect("fixture entry reads").path();
+            let text = std::fs::read_to_string(&path).expect("fixture reads");
+            assert_eq!(
+                uncalled_device_names(&text),
+                Vec::<&str>::new(),
+                "{path:?} defines an uncalled function"
+            );
+            assert_eq!(
+                undefined_emitted_calls(&text),
+                Vec::<String>::new(),
+                "{path:?} calls an undefined function"
+            );
+            files += 1;
+            definitions += defined_device_names(&text).len();
+        }
+        assert_eq!(files, 12, "every int8_emit fixture was checked");
+        assert!(
+            definitions > 0,
+            "the fixtures define device functions, so the check was not vacuous"
+        );
+    }
+
+    #[test]
+    fn a_chunk_schedule_and_an_mma_kernel_per_format_define_only_called_device_functions() {
+        let grant = executes(&Target::CUDA);
+        let policy = NumericPolicy::llama_relaxed();
+        let mma_op = dense_expert_free_op(128, 512, 200);
+        let (mut chunk_kernels, mut mma_kernels, mut definitions) = (0usize, 0usize, 0usize);
+        for format in proxima_numeric::NumericFormat::ALL {
+            let chunk = matmul_reduce_op(4, 256, ScalarOp::Add);
+            let chunk = reading_packed(chunk.clone(), chunk.operands()[0].0, format);
+            if let Ok(kernel) = emit_cuda_with_policy(&chunk, policy) {
+                let source = &kernel.source;
+                assert_eq!(
+                    uncalled_device_names(source),
+                    Vec::<&str>::new(),
+                    "{format:?} chunk kernel"
+                );
+                assert_eq!(
+                    undefined_emitted_calls(source),
+                    Vec::<String>::new(),
+                    "{format:?} chunk kernel"
+                );
+                chunk_kernels += 1;
+                definitions += defined_device_names(source).len();
+            }
+            let staged = reading_packed(mma_op.clone(), mma_op.operands()[0].0, format);
+            let quantized = staged.operand_formats().collect::<Vec<_>>();
+            if mma_gemm_plan(
+                Target::CUDA,
+                &lowered(&staged, policy, &grant),
+                &quantized,
+                policy,
+                &grant,
+            )
+            .is_none()
+            {
+                continue;
+            }
+            let kernel = emit_cuda_with_policy(&staged, policy).expect("a planned format emits");
+            assert_eq!(
+                uncalled_device_names(&kernel.source),
+                Vec::<&str>::new(),
+                "{format:?} mma kernel"
+            );
+            assert_eq!(
+                undefined_emitted_calls(&kernel.source),
+                Vec::<String>::new(),
+                "{format:?} mma kernel"
+            );
+            mma_kernels += 1;
+            definitions += defined_device_names(&kernel.source).len();
+        }
+        assert!(
+            chunk_kernels >= 20,
+            "chunk kernels checked: {chunk_kernels}"
+        );
+        assert!(mma_kernels >= 10, "mma kernels checked: {mma_kernels}");
+        assert!(
+            definitions > 0,
+            "no device function was defined, so the check was vacuous"
+        );
+    }
+
+    #[test]
+    fn a_device_function_only_a_dropped_function_called_is_dropped_with_it() {
+        let source = String::from(
+            "__device__ int outer_lane(int x) {\n    return middle_level(x);\n}\n\n__device__ int middle_level(int x) {\n    return inner_codes(x);\n}\n\n__device__ int inner_codes(int x) {\n    return x;\n}\n\n__device__ const int unused_table[2] = { 1, 2 };\n\n__global__ void entry() {\n    int v = outer_lane(1);\n}\n",
+        );
+        let kept = device_functions::resolve_device_functions(source.clone());
+        assert_eq!(
+            defined_device_names(&kept),
+            ["outer_lane", "middle_level", "inner_codes"]
+        );
+        let dropped =
+            device_functions::resolve_device_functions(source.replace("outer_lane(1)", "1"));
+        assert_eq!(defined_device_names(&dropped), Vec::<&str>::new());
+    }
+
+    #[test]
+    fn the_hip_conversion_headers_differ_from_cuda_and_follow_the_same_rule() {
+        let cuda_text = resolve_conversion_includes(
+            Target::CUDA,
+            format!(
+                "{CONVERSION_INCLUDES_MARK}__half a; {} b;\n",
+                Target::CUDA.bfloat_type
+            ),
+        );
+        let hip_text = resolve_conversion_includes(
+            Target::HIP,
+            format!(
+                "{CONVERSION_INCLUDES_MARK}__half a; {} b;\n",
+                Target::HIP.bfloat_type
+            ),
+        );
+        assert_eq!(include_lines(&cuda_text).len(), 2);
+        assert_eq!(include_lines(&hip_text).len(), 2);
+        assert_ne!(include_lines(&hip_text), include_lines(&cuda_text));
+        let neither = resolve_conversion_includes(
+            Target::HIP,
+            format!("{CONVERSION_INCLUDES_MARK}unsigned int a;\n"),
+        );
+        assert!(include_lines(&neither).is_empty());
+    }
+
     #[test]
     fn q2k_and_q3k_emit_distinct_cuda_unpack_paths() {
-        let (q2_bound, q2_packed) =
-            packed_elementwise_op(Codec::Q2K, Q2K_BLOCK_BYTES, Q2K_BLOCK_ELEMENTS);
-        let (q3_bound, q3_packed) =
-            packed_elementwise_op(Codec::Q3K, Q3K_BLOCK_BYTES, Q3K_BLOCK_ELEMENTS);
-        let q2 = emit_cuda(&q2_bound, &q2_packed).expect("q2k emits");
-        let q3 = emit_cuda(&q3_bound, &q3_packed).expect("q3k emits");
-        assert!(q2.source.contains("q2k_element"));
-        assert!(q3.source.contains("q3k_element"));
+        let q2_bound = packed_elementwise_op(
+            Codec::Q2K,
+            proxima_gguf::quant::q2_k::BLOCK_BYTES,
+            proxima_gguf::quant::q2_k::QK_K,
+        );
+        let q3_bound = packed_elementwise_op(
+            Codec::Q3K,
+            proxima_gguf::quant::q3_k::BLOCK_BYTES,
+            proxima_gguf::quant::q3_k::QK_K,
+        );
+        let q2 = emit_cuda(&q2_bound).expect("q2k emits");
+        let q3 = emit_cuda(&q3_bound).expect("q3k emits");
+        assert!(q2.source.contains("packed_element_0(in0"));
+        assert!(q3.source.contains("packed_element_0(in0"));
         assert_ne!(q2.entry, q3.entry);
     }
 
-    fn packed_elementwise_op(
-        codec: Codec,
-        block_bytes: usize,
-        block_elements: usize,
-    ) -> (BoundOp, PackedOperands) {
+    fn packed_elementwise_op(codec: Codec, block_bytes: usize, block_elements: usize) -> BoundOp {
         let mut program = Vec::new();
         let weight = append(
             &mut program,
@@ -7190,26 +7061,24 @@ mod tests {
             },
         );
         let shapes = infer(&program, &[]).expect("infer succeeds");
-        let bound = bind(
+        let blocks = [QuantizedBlock::Packed { codec, bytes: &[] }];
+        let bound = bind_with_leaf_formats(
             &program,
             &shapes,
             &[NodeId((program.len() - 1) as u32)],
+            &LeafFormats::from_blocks(&program, &blocks),
             proxima_numeric::NumericPolicy::default(),
         )
         .expect("bind succeeds");
-        let bound = bound.into_iter().next().expect("one bound op");
-        let mut packed = BTreeMap::new();
-        packed.insert(bound.operands()[0].0, codec);
         let _ = block_bytes;
-        (bound, packed)
+        bound.into_iter().next().expect("one bound op")
     }
 
     #[test]
     fn q4k_operand_emits_q4k_element_read() {
-        let (bound, packed) =
-            packed_elementwise_op(Codec::Q4K, Q4K_BLOCK_BYTES, Q4K_BLOCK_ELEMENTS);
-        let kernel = emit_cuda(&bound, &packed).expect("emit succeeds");
-        assert!(kernel.source.contains("q4k_element(in0"));
+        let bound = packed_elementwise_op(Codec::Q4K, Q4K_BLOCK_BYTES, Q4K_BLOCK_ELEMENTS);
+        let kernel = emit_cuda(&bound).expect("emit succeeds");
+        assert!(kernel.source.contains("packed_element_0(in0"));
         assert!(kernel.source.contains(&format!("* {Q4K_BLOCK_BYTES}")));
     }
 
@@ -7421,11 +7290,9 @@ mod tests {
     fn a_stacked_q8_0_expert_product_takes_the_staged_dp4a_with_the_gather_base_in_the_row_address()
     {
         let bound = stacked_expert_op(32, 512, 1024, 8);
-        let mut packed = BTreeMap::new();
-        packed.insert(bound.operands()[0].0, Codec::Q8_0);
+        let bound = reading_packed(bound.clone(), bound.operands()[0].0, Codec::Q8_0);
         let kernel = emit_cuda_with_policy(
             &bound,
-            &packed,
             NumericPolicy::default().with_activation_quantization(true),
         )
         .expect("emit succeeds");
@@ -7507,23 +7374,19 @@ mod tests {
         .expect("one bound emitted")
     }
 
-    fn packed_expert_weight(bound: &BoundOp, codec: Codec) -> PackedOperands {
-        let mut packed = PackedOperands::new();
-        packed.insert(bound.operands()[0].0, codec);
-        packed
-    }
-
     fn grouped_codecs() -> impl Iterator<Item = Codec> {
-        Codec::ALL.into_iter().filter(|codec| is_mma_weight(*codec))
+        Codec::ALL
+            .into_iter()
+            .filter(|codec| mma_admits(codec, &executes(&Target::CUDA)))
     }
 
     fn grouped_pair(bound: &BoundOp, codec: Codec) -> Option<([CudaKernel; 2], usize)> {
-        let packed = packed_expert_weight(bound, codec);
+        let bound = &reading_packed(bound.clone(), bound.operands()[0].0, codec);
         emit_cuda_grouped_on_device(
             bound,
-            &packed,
             NumericPolicy::llama_relaxed().with_input_rounding(true),
             EmitDevice::default(),
+            &executes(&Target::CUDA),
         )
         .expect("grouped emit succeeds")
     }
@@ -7584,19 +7447,30 @@ mod tests {
     }
 
     fn int8_grouped_codecs() -> impl Iterator<Item = Codec> {
-        grouped_codecs().filter(|codec| is_int8_weight(Target::CUDA, *codec))
+        grouped_codecs().filter(|codec| {
+            !codec.is_quantized_activation() && is_int8_weight(Target::CUDA, *codec)
+        })
     }
 
     fn int8_grouped_pair(bound: &BoundOp, codec: Codec) -> Option<([CudaKernel; 2], usize)> {
-        let mut packed = packed_expert_weight(bound, codec);
+        let weight_formatted = reading_packed(bound.clone(), bound.operands()[0].0, codec);
         let activation = Codec::ALL
             .into_iter()
             .find(|codec| codec.is_quantized_activation())
             .expect("a quantized activation codec");
-        packed.insert(bound.operands()[1].0, activation);
+        let bound = &reading_packed(
+            weight_formatted.clone(),
+            weight_formatted.operands()[1].0,
+            activation,
+        );
         let policy = NumericPolicy::llama_relaxed().with_activation_quantization(true);
-        emit_cuda_grouped_on_device(bound, &packed, policy, EmitDevice::default())
-            .expect("grouped emit succeeds")
+        emit_cuda_grouped_on_device(
+            bound,
+            policy,
+            EmitDevice::default(),
+            &executes(&Target::CUDA),
+        )
+        .expect("grouped emit succeeds")
     }
 
     #[test]
@@ -7658,8 +7532,8 @@ mod tests {
             + 8;
         let bound = stacked_expert_op(8, 128, 512, slots);
         for codec in grouped_codecs() {
-            let packed = packed_expert_weight(&bound, codec);
-            let kernel = emit_cuda_with_policy(&bound, &packed, NumericPolicy::llama_relaxed().with_input_rounding(true))
+            let bound = reading_packed(bound.clone(), bound.operands()[0].0, codec);
+            let kernel = emit_cuda_with_policy(&bound, NumericPolicy::llama_relaxed().with_input_rounding(true))
                 .expect("emit succeeds");
             let (pair, words) = grouped_pair(&bound, codec).expect("the grouped form is taken");
             assert_eq!(kernel.entry, pair[1].entry);
@@ -7679,8 +7553,8 @@ mod tests {
     fn the_dense_product_keeps_the_tiled_mma_kernel_and_takes_no_grouped_form() {
         let bound = dense_expert_free_op(128, 512, 200);
         for codec in grouped_codecs() {
-            let packed = packed_expert_weight(&bound, codec);
-            let kernel = emit_cuda_with_policy(&bound, &packed, NumericPolicy::llama_relaxed())
+            let bound = reading_packed(bound.clone(), bound.operands()[0].0, codec);
+            let kernel = emit_cuda_with_policy(&bound, NumericPolicy::llama_relaxed())
                 .expect("dense emit succeeds");
             assert!(kernel.entry.contains("_mma"), "{}", kernel.entry);
             assert!(!kernel.entry.contains("_grp1"), "{}", kernel.entry);
@@ -7689,26 +7563,71 @@ mod tests {
     }
 
     #[test]
-    fn a_stored_mma_operand_weight_gemm_rounds_the_activation_once_under_either_rounding_permission()
-     {
+    fn a_stored_mma_operand_weight_gemm_rounds_the_activation_once_only_under_input_rounding() {
         let bound = dense_expert_free_op(128, 512, 200);
         let codec = Target::CUDA
             .mma_operand_codec()
             .expect("the cuda target names its mma operand");
-        let quantized = operand_codecs(&bound, &packed_expert_weight(&bound, codec));
+        let bound = reading_packed(bound.clone(), bound.operands()[0].0, codec);
+        let quantized = bound.operand_formats().collect::<Vec<_>>();
         let single = |policy: NumericPolicy| {
-            mma_gemm_plan(&bound, &quantized, policy)
-                .expect("several-token gemm takes the mma plan")
-                .single_activation
+            mma_gemm_plan(
+                Target::CUDA,
+                &lowered(&bound, policy, &executes(&Target::CUDA)),
+                &quantized,
+                policy,
+                &executes(&Target::CUDA),
+            )
+            .expect("several-token gemm takes the mma plan")
+            .single_activation
         };
 
         assert!(single(
             NumericPolicy::llama_relaxed().with_input_rounding(true)
         ));
-        assert!(single(
+        assert!(!single(
             NumericPolicy::llama_relaxed().with_activation_quantization(true)
         ));
         assert!(!single(NumericPolicy::llama_relaxed()));
+    }
+
+    #[test]
+    fn every_mma_staging_rounds_the_activation_once_exactly_when_input_rounding_is_admitted() {
+        let grant = executes(&Target::CUDA);
+        let base = dense_expert_free_op(128, 512, 200);
+        let (mut planned, mut by_rounding, mut by_quantization) = (0usize, 0usize, 0usize);
+        for format in Codec::ALL {
+            let bound = reading_packed(base.clone(), base.operands()[0].0, format);
+            let quantized = bound.operand_formats().collect::<Vec<_>>();
+            let plan_under = |policy: NumericPolicy| {
+                mma_gemm_plan(
+                    Target::CUDA,
+                    &lowered(&bound, policy, &grant),
+                    &quantized,
+                    policy,
+                    &grant,
+                )
+            };
+            let rounding = NumericPolicy::llama_relaxed().with_input_rounding(true);
+            let quantization = NumericPolicy::llama_relaxed().with_activation_quantization(true);
+            let Some(rounded) = plan_under(rounding) else {
+                continue;
+            };
+            planned += 1;
+            by_rounding += usize::from(rounded.single_activation);
+            if let Some(plan) = plan_under(quantization) {
+                by_quantization += usize::from(plan.single_activation);
+            }
+        }
+        assert!(planned >= 10, "mma plans checked: {planned}");
+        assert_eq!(
+            by_rounding, planned,
+            "input rounding rounds the activation for every staging"
+        );
+        assert_eq!(
+            by_quantization, 0,
+            "activation quantization alone never rounds an mma activation to the plan layout"
+        );
     }
 
     #[test]
@@ -7717,9 +7636,9 @@ mod tests {
         let codec = Target::CUDA
             .mma_operand_codec()
             .expect("the cuda target names its mma operand");
-        let packed = packed_expert_weight(&bound, codec);
-        let kernel = emit_cuda_with_policy(&bound, &packed, NumericPolicy::llama_relaxed())
-            .expect("emit succeeds");
+        let bound = reading_packed(bound.clone(), bound.operands()[0].0, codec);
+        let kernel =
+            emit_cuda_with_policy(&bound, NumericPolicy::llama_relaxed()).expect("emit succeeds");
 
         assert!(kernel.entry.contains("_mma"), "{}", kernel.entry);
         assert!(
@@ -7742,11 +7661,11 @@ mod tests {
         let codec = Target::CUDA
             .mma_operand_codec()
             .expect("the cuda target names its mma operand");
-        let packed = packed_expert_weight(&bound, codec);
+        let bound = reading_packed(bound.clone(), bound.operands()[0].0, codec);
         let rounded = NumericPolicy::llama_relaxed().with_input_rounding(true);
-        let kernel = emit_cuda_with_policy(&bound, &packed, rounded).expect("emit succeeds");
+        let kernel = emit_cuda_with_policy(&bound, rounded).expect("emit succeeds");
         let source = kernel.source.as_str();
-        let load = "(__half2 *)&weight_next";
+        let load = "*(uint4 *)&weight_next";
         let loop_start = source
             .find("for (long long stage_first")
             .expect("the stage loop is emitted");
@@ -7772,8 +7691,8 @@ mod tests {
             "the direct path decodes no in-stage weight"
         );
 
-        let split = emit_cuda_with_policy(&bound, &packed, NumericPolicy::llama_relaxed())
-            .expect("emit succeeds");
+        let split =
+            emit_cuda_with_policy(&bound, NumericPolicy::llama_relaxed()).expect("emit succeeds");
         assert!(
             !split.source.contains("weight_next"),
             "the split high/low activation path loads the weight in-stage"
@@ -7787,9 +7706,9 @@ mod tests {
         let codec = grouped_codecs()
             .find(|codec| Some(*codec) != operand && codec.scale().is_some())
             .expect("a packed mma codec");
-        let packed = packed_expert_weight(&bound, codec);
-        let kernel = emit_cuda_with_policy(&bound, &packed, NumericPolicy::llama_relaxed())
-            .expect("emit succeeds");
+        let bound = reading_packed(bound.clone(), bound.operands()[0].0, codec);
+        let kernel =
+            emit_cuda_with_policy(&bound, NumericPolicy::llama_relaxed()).expect("emit succeeds");
 
         assert!(
             kernel.source.contains("scratch0"),
@@ -7809,12 +7728,8 @@ mod tests {
     fn an_activation_by_constant_product_takes_the_tiled_entry_with_no_packed_operand() {
         for (rows, width, tokens) in [(128, 512, 200), (201, 400, 3000)] {
             let bound = dense_expert_free_op(rows, width, tokens);
-            let kernel = emit_cuda_with_policy(
-                &bound,
-                &PackedOperands::new(),
-                NumericPolicy::llama_relaxed(),
-            )
-            .expect("emit succeeds");
+            let kernel = emit_cuda_with_policy(&bound, NumericPolicy::llama_relaxed())
+                .expect("emit succeeds");
             let case = format!("{rows} features, reduction {width}, {tokens} tokens");
             assert!(kernel.entry.contains("_mma"), "{case}: {}", kernel.entry);
             assert!(
@@ -7838,18 +7753,12 @@ mod tests {
     #[test]
     fn a_reduce_kernel_names_the_path_its_emitter_took() {
         let bound = dense_expert_free_op(128, 512, 200);
-        let tiled = emit_cuda_with_policy(
-            &bound,
-            &PackedOperands::new(),
-            NumericPolicy::llama_relaxed(),
-        )
-        .expect("tiled emit succeeds");
+        let tiled = emit_cuda_with_policy(&bound, NumericPolicy::llama_relaxed())
+            .expect("tiled emit succeeds");
         let exact =
-            emit_cuda_with_policy(&bound, &PackedOperands::new(), NumericPolicy::bit_exact())
-                .expect("exact emit succeeds");
+            emit_cuda_with_policy(&bound, NumericPolicy::bit_exact()).expect("exact emit succeeds");
         let row_sum = emit_cuda_with_policy(
             &matmul_reduce_op(4, 8, ScalarOp::Add),
-            &PackedOperands::new(),
             NumericPolicy::llama_relaxed(),
         )
         .expect("row reduce emits");
@@ -7881,12 +7790,61 @@ mod tests {
         assert_ne!(tiled.reduce_path, row_sum.reduce_path);
     }
 
+    fn emit_under_grant(bound: &BoundOp, policy: NumericPolicy, grant: &Executes) -> CudaKernel {
+        emit_cuda_with_operand_dtypes(
+            bound,
+            policy,
+            EmitDevice::default(),
+            &OperandDtypes::new(),
+            grant,
+        )
+        .expect("emit succeeds")
+    }
+
+    #[test]
+    fn a_grant_without_tiled_contraction_emits_a_non_mma_entry_for_the_same_op() {
+        let bound = dense_expert_free_op(128, 512, 200);
+        let policy = NumericPolicy::llama_relaxed();
+        let granted = emit_under_grant(&bound, policy, &executes(&Target::CUDA));
+        let declined = emit_under_grant(
+            &bound,
+            policy,
+            &executes(&Target::CUDA).without(Form::TiledContraction),
+        );
+
+        assert_eq!(granted.reduce_path, "mma-gemm", "{}", granted.entry);
+        assert!(
+            !declined.reduce_path.starts_with("mma-gemm"),
+            "{}",
+            declined.reduce_path
+        );
+        assert!(!declined.entry.contains("_mma"), "{}", declined.entry);
+        assert!(!declined.source.contains("mma.sync"));
+    }
+
+    #[test]
+    fn a_grant_without_int8_dot_reduce_emits_a_non_staged_entry_under_activation_quantization() {
+        let (bound, _) = q4_0_matvec_op(8, 64, true);
+        let policy = NumericPolicy::default().with_activation_quantization(true);
+        let granted = emit_under_grant(&bound, policy, &executes(&Target::CUDA));
+        let declined = emit_under_grant(
+            &bound,
+            policy,
+            &executes(&Target::CUDA).without(Form::Int8DotReduce),
+        );
+
+        assert_eq!(granted.reduce_path, "staged-matvec", "{}", granted.entry);
+        assert!(granted.source.contains("blockdot_"));
+        assert_ne!(declined.reduce_path, "staged-matvec", "{}", declined.entry);
+        assert!(!declined.entry.contains("_smv"), "{}", declined.entry);
+        assert!(!declined.source.contains("blockdot_"));
+    }
+
     #[test]
     fn an_activation_by_constant_product_under_the_exact_policy_keeps_the_generic_reduce() {
         let bound = dense_expert_free_op(128, 512, 200);
         let kernel =
-            emit_cuda_with_policy(&bound, &PackedOperands::new(), NumericPolicy::bit_exact())
-                .expect("emit succeeds");
+            emit_cuda_with_policy(&bound, NumericPolicy::bit_exact()).expect("emit succeeds");
 
         assert!(!kernel.entry.contains("_mma"), "{}", kernel.entry);
         assert!(
@@ -7900,8 +7858,8 @@ mod tests {
         let bound = stacked_expert_op(8, 128, 512, 8);
         for codec in grouped_codecs() {
             assert!(grouped_pair(&bound, codec).is_none());
-            let packed = packed_expert_weight(&bound, codec);
-            let kernel = emit_cuda_with_policy(&bound, &packed, NumericPolicy::llama_relaxed())
+            let bound = reading_packed(bound.clone(), bound.operands()[0].0, codec);
+            let kernel = emit_cuda_with_policy(&bound, NumericPolicy::llama_relaxed())
                 .expect("emit succeeds");
             assert!(!kernel.entry.contains("_mma"), "{}", kernel.entry);
             assert!(!kernel.entry.contains("_grp1"), "{}", kernel.entry);
@@ -7921,10 +7879,9 @@ mod tests {
     #[test]
     fn a_stacked_q8_0_expert_product_without_the_activation_grant_declines_the_staged_plan() {
         let bound = stacked_expert_op(32, 512, 1024, 8);
-        let mut packed = BTreeMap::new();
-        packed.insert(bound.operands()[0].0, Codec::Q8_0);
-        let kernel = emit_cuda_with_policy(&bound, &packed, NumericPolicy::default())
-            .expect("emit succeeds");
+        let bound = reading_packed(bound.clone(), bound.operands()[0].0, Codec::Q8_0);
+        let kernel =
+            emit_cuda_with_policy(&bound, NumericPolicy::default()).expect("emit succeeds");
         assert!(!kernel.entry.contains("_smv"), "{}", kernel.entry);
         assert!(!kernel.entry.contains("_sg1"), "{}", kernel.entry);
         assert!(!kernel.source.contains("__dp4a"));
@@ -7932,14 +7889,13 @@ mod tests {
 
     fn emit_stacked_down(per_slot: bool, activation: Option<Codec>) -> CudaKernel {
         let bound = stacked_expert_op_with_activation(32, 1024, 512, 8, per_slot);
-        let mut packed = BTreeMap::new();
-        packed.insert(bound.operands()[0].0, Codec::Q8_0);
-        if let Some(codec) = activation {
-            packed.insert(bound.operands()[1].0, codec);
-        }
+        let bound = reading_packed(bound.clone(), bound.operands()[0].0, Codec::Q8_0);
+        let bound = match activation {
+            Some(codec) => reading_packed(bound.clone(), bound.operands()[1].0, codec),
+            None => bound,
+        };
         emit_cuda_with_policy(
             &bound,
-            &packed,
             NumericPolicy::default().with_activation_quantization(true),
         )
         .expect("emit succeeds")
@@ -7991,11 +7947,9 @@ mod tests {
 
     #[test]
     fn a_staged_matvec_without_a_gather_keeps_its_entry_name_and_row_address() {
-        let (bound, weight) = q4_0_matvec_op(8, 64, true);
-        let packed = q4_0_packed(weight);
+        let (bound, _) = q4_0_matvec_op(8, 64, true);
         let kernel = emit_cuda_with_policy(
             &bound,
-            &packed,
             NumericPolicy::default().with_activation_quantization(true),
         )
         .expect("emit succeeds");
@@ -8006,8 +7960,8 @@ mod tests {
     #[test]
     fn reduction_invariant_gathered_reduce_is_cooperative_with_hoisted_fetch() {
         let bound = gathered_reduce_op(16, 64, 4, false);
-        let kernel = emit_cuda_with_policy(&bound, &no_packed(), NumericPolicy::llama_relaxed())
-            .expect("emit succeeds");
+        let kernel =
+            emit_cuda_with_policy(&bound, NumericPolicy::llama_relaxed()).expect("emit succeeds");
         assert_eq!(kernel.grid.block_width(), Some(WARP_SIZE));
         assert_eq!(kernel.grid.threads(), 4 * WARP_SIZE);
         assert!(kernel.source.contains("__shfl_down_sync"));
@@ -8026,8 +7980,8 @@ mod tests {
     #[test]
     fn gathered_reduce_with_nonzero_reduction_stride_stays_serial() {
         let bound = gathered_reduce_op(16, 64, 4, true);
-        let kernel = emit_cuda_with_policy(&bound, &no_packed(), NumericPolicy::llama_relaxed())
-            .expect("emit succeeds");
+        let kernel =
+            emit_cuda_with_policy(&bound, NumericPolicy::llama_relaxed()).expect("emit succeeds");
         assert!(kernel.grid.block_width().is_none());
         assert_eq!(kernel.grid.threads(), 4);
         assert!(!kernel.source.contains("__shfl_down_sync"));
@@ -8036,7 +7990,7 @@ mod tests {
     #[test]
     fn reduction_invariant_gathered_reduce_under_bit_exact_policy_stays_serial() {
         let bound = gathered_reduce_op(16, 64, 4, false);
-        let kernel = emit_cuda(&bound, &no_packed()).expect("emit succeeds");
+        let kernel = emit_cuda(&bound).expect("emit succeeds");
         assert!(kernel.grid.block_width().is_none());
         assert_eq!(kernel.grid.threads(), 4);
         assert!(!kernel.source.contains("__shfl_down_sync"));
@@ -8045,10 +7999,9 @@ mod tests {
     #[test]
     fn q8_0_gathered_reduce_folds_hoisted_gather_base_into_the_lean_row_base() {
         let bound = gathered_reduce_op(16, 64, 4, false);
-        let mut packed = BTreeMap::new();
-        packed.insert(bound.operands()[0].0, Codec::Q8_0);
-        let kernel = emit_cuda_with_policy(&bound, &packed, NumericPolicy::llama_relaxed())
-            .expect("emit succeeds");
+        let bound = reading_packed(bound.clone(), bound.operands()[0].0, Codec::Q8_0);
+        let kernel =
+            emit_cuda_with_policy(&bound, NumericPolicy::llama_relaxed()).expect("emit succeeds");
         let source = &kernel.source;
         assert_eq!(kernel.grid.block_width(), Some(WARP_SIZE));
         let fetch = source
@@ -8058,7 +8011,7 @@ mod tests {
             .find("const long long row0 = u.operand_base[0] + packed_row0 * u.reduction_total + gather_base0;")
             .expect("row base carries the gather base");
         let unrolled = source
-            .find("q8_0_chunk8(in0 + (off0_3 /")
+            .find(&format!("{}_3[8];", chunk_array_name(0)))
             .expect("unrolled lean chunk decode");
         assert!(fetch < row && row < unrolled);
         assert!(
@@ -8076,38 +8029,58 @@ mod tests {
     #[test]
     fn q6k_gathered_reduce_uses_the_lean_loop_with_the_gather_base_in_the_row() {
         let bound = gathered_reduce_op(16, 64, 4, false);
-        let mut packed = BTreeMap::new();
-        packed.insert(bound.operands()[0].0, Codec::Q6K);
-        let kernel = emit_cuda_with_policy(&bound, &packed, NumericPolicy::llama_relaxed())
-            .expect("emit succeeds");
+        let bound = reading_packed(bound.clone(), bound.operands()[0].0, Codec::Q6K);
+        let kernel =
+            emit_cuda_with_policy(&bound, NumericPolicy::llama_relaxed()).expect("emit succeeds");
         assert!(
             kernel
                 .source
                 .contains("packed_row0 * u.reduction_total + gather_base0;")
         );
-        assert!(kernel.source.contains("q6k_chunk8(in0 + (off0_3 /"));
+        assert!(
+            kernel
+                .source
+                .contains(&format!("{}_3[8];", chunk_array_name(0)))
+        );
         assert!(!kernel.source.contains("off0 += gather_base0;"));
     }
 
     #[test]
-    fn a_gathered_reduce_over_an_undecodable_codec_keeps_the_per_chunk_gather_add() {
-        let bound = gathered_reduce_op(16, 64, 4, false);
-        let mut packed = BTreeMap::new();
-        packed.insert(bound.operands()[0].0, Codec::Q5K);
-        let kernel = emit_cuda_with_policy(&bound, &packed, NumericPolicy::llama_relaxed())
-            .expect("emit succeeds");
-        assert!(kernel.source.contains("off0 += gather_base0;"));
-        assert!(!kernel.source.contains("const long long row0 ="));
-        assert!(kernel.entry.ends_with("_gid64c8"), "{}", kernel.entry);
+    fn a_gathered_reduce_over_a_format_a_run_declines_keeps_the_per_chunk_gather_add() {
+        let mut checked = 0usize;
+        for format in proxima_numeric::NumericFormat::ALL
+            .into_iter()
+            .filter(|format| !crate::render::run_admits(format, 8))
+        {
+            let bound = gathered_reduce_op(16, 64, 4, false);
+            let bound = reading_packed(bound.clone(), bound.operands()[0].0, format);
+            let Ok(kernel) = emit_cuda_with_policy(&bound, NumericPolicy::llama_relaxed()) else {
+                continue;
+            };
+            assert!(
+                kernel.source.contains("off0 += gather_base0;"),
+                "{format:?}"
+            );
+            assert!(
+                !kernel.source.contains("const long long row0 ="),
+                "{format:?}"
+            );
+            assert!(
+                kernel.entry.ends_with("_gid64c8"),
+                "{format:?} {}",
+                kernel.entry
+            );
+            checked += 1;
+        }
+        assert!(checked > 0, "a declined format was exercised");
     }
 
     #[test]
     fn an_ungathered_q8_0_reduce_keeps_its_lean_row_base_and_entry_name() {
         let bound = matmul_reduce_op(4, 256, ScalarOp::Add);
-        let mut packed = BTreeMap::new();
-        packed.insert(bound.operands()[0].0, Codec::Q8_0);
-        let kernel = emit_cuda_with_policy(&bound, &packed, NumericPolicy::llama_relaxed())
-            .expect("emit succeeds");
+        let bound = reading_packed(bound.clone(), bound.operands()[0].0, Codec::Q8_0);
+        let kernel =
+            emit_cuda_with_policy(&bound, NumericPolicy::llama_relaxed()).expect("emit succeeds");
         assert!(kernel.source.contains(
             "    const long long row0 = u.operand_base[0] + packed_row0 * u.reduction_total;\n"
         ));
@@ -8118,10 +8091,10 @@ mod tests {
     #[test]
     fn q8_0_chunk_decode_is_absent_without_a_packed_operand() {
         let bound = gathered_reduce_op(16, 64, 4, false);
-        let kernel = emit_cuda_with_policy(&bound, &no_packed(), NumericPolicy::llama_relaxed())
-            .expect("emit succeeds");
-        assert!(!kernel.source.contains("float q8_0_chunk0[8];"));
-        assert!(!kernel.source.contains("q8_0_chunk8(in0"));
+        let kernel =
+            emit_cuda_with_policy(&bound, NumericPolicy::llama_relaxed()).expect("emit succeeds");
+        assert!(!kernel.source.contains("packed_chunk0"));
+        assert!(!kernel.source.contains("packed_run_0"));
     }
 
     #[test]
@@ -8129,7 +8102,7 @@ mod tests {
         let bound = gathered_reduce_op(16, 64, 4, false);
         let kernel =
             temp_env::with_vars([("PROXIMA_CUDA_LOGICAL_PACKED_ADDRESS", Some("1"))], || {
-                emit_cuda_with_policy(&bound, &no_packed(), NumericPolicy::llama_relaxed())
+                emit_cuda_with_policy(&bound, NumericPolicy::llama_relaxed())
             })
             .expect("emit succeeds");
         assert_eq!(kernel.grid.block_width(), Some(WARP_SIZE));
@@ -8139,57 +8112,62 @@ mod tests {
 
     #[test]
     fn q5k_operand_emits_q5k_element_read() {
-        let (bound, packed) =
-            packed_elementwise_op(Codec::Q5K, Q5K_BLOCK_BYTES, Q4K_BLOCK_ELEMENTS);
-        let kernel = emit_cuda(&bound, &packed).expect("emit succeeds");
-        assert!(kernel.source.contains("q5k_element(in0"));
+        let bound = packed_elementwise_op(Codec::Q5K, Q5K_BLOCK_BYTES, Q4K_BLOCK_ELEMENTS);
+        let kernel = emit_cuda(&bound).expect("emit succeeds");
+        assert!(kernel.source.contains("packed_element_0(in0"));
     }
 
     #[test]
     fn q6k_operand_emits_q6k_element_read() {
-        let (bound, packed) =
-            packed_elementwise_op(Codec::Q6K, Q6K_BLOCK_BYTES, Q4K_BLOCK_ELEMENTS);
-        let kernel = emit_cuda(&bound, &packed).expect("emit succeeds");
-        assert!(kernel.source.contains("q6k_element(in0"));
+        let bound = packed_elementwise_op(Codec::Q6K, Q6K_BLOCK_BYTES, Q4K_BLOCK_ELEMENTS);
+        let kernel = emit_cuda(&bound).expect("emit succeeds");
+        assert!(kernel.source.contains("packed_element_0(in0"));
     }
 
     #[test]
     fn q8_0_operand_emits_q8_0_element_read() {
-        let (bound, packed) =
-            packed_elementwise_op(Codec::Q8_0, Q8_0_BLOCK_BYTES, Q8_0_BLOCK_ELEMENTS);
-        let kernel = emit_cuda(&bound, &packed).expect("emit succeeds");
-        assert!(kernel.source.contains("q8_0_element(in0"));
+        let bound = packed_elementwise_op(Codec::Q8_0, Q8_0_BLOCK_BYTES, Q8_0_BLOCK_ELEMENTS);
+        let kernel = emit_cuda(&bound).expect("emit succeeds");
+        assert!(kernel.source.contains("packed_element_0(in0"));
     }
 
     #[test]
     fn q4_0_operand_emits_q4_0_element_read() {
-        let (bound, packed) =
-            packed_elementwise_op(Codec::Q4_0, Q4_0_BLOCK_BYTES, Q4_0_BLOCK_ELEMENTS);
-        let kernel = emit_cuda(&bound, &packed).expect("emit succeeds");
-        assert!(kernel.source.contains("q4_0_element(in0"));
+        let bound = packed_elementwise_op(Codec::Q4_0, Q4_0_BLOCK_BYTES, Q4_0_BLOCK_ELEMENTS);
+        let kernel = emit_cuda(&bound).expect("emit succeeds");
+        assert!(kernel.source.contains("packed_element_0(in0"));
     }
 
     #[test]
     fn bfloat16_operand_emits_bf16_element_read() {
-        let (bound, packed) = packed_elementwise_op(
+        let bound = packed_elementwise_op(
             Codec::BFloat16,
             BFLOAT16_BLOCK_BYTES,
             BFLOAT16_BLOCK_ELEMENTS,
         );
-        let kernel = emit_cuda(&bound, &packed).expect("emit succeeds");
-        assert!(kernel.source.contains("bf16_element(in0"));
+        let kernel = emit_cuda(&bound).expect("emit succeeds");
+        assert!(kernel.source.contains("packed_element_0(in0"));
     }
 
     #[test]
-    fn preamble_always_carries_every_codec_unpack_function() {
-        let bound = elementwise_tanh_op(4);
-        let kernel = emit_cuda(&bound, &no_packed()).expect("emit succeeds");
-        assert!(kernel.source.contains("q4k_element"));
-        assert!(kernel.source.contains("q5k_element"));
-        assert!(kernel.source.contains("q6k_element"));
-        assert!(kernel.source.contains("q8_0_element"));
-        assert!(kernel.source.contains("q4_0_element"));
-        assert!(kernel.source.contains("bf16_element"));
+    fn every_numeric_format_reads_through_a_rendered_accessor_never_a_named_splice() {
+        for format in proxima_numeric::NumericFormat::ALL {
+            let bound = packed_elementwise_op(format, 0, format.packed_elements() as usize);
+            let kernel = emit_cuda(&bound)
+                .unwrap_or_else(|refusal| panic!("{format:?} must emit: {refusal:?}"));
+            assert!(kernel.source.contains("packed_element_0(in0"), "{format:?}");
+            assert!(
+                kernel
+                    .source
+                    .contains("const unsigned char* __restrict__ in0"),
+                "{format:?}"
+            );
+            let named_call = kernel
+                .source
+                .lines()
+                .any(|line| line.contains("_element(in0") && !line.contains("packed_element_"));
+            assert!(!named_call, "{format:?}");
+        }
     }
 
     #[test]
@@ -8226,9 +8204,13 @@ mod tests {
             "the index and operand dtypes share one device scalar"
         );
 
-        let kernel =
-            emit_cuda_for_program(&program, &bound, &no_packed(), NumericPolicy::default())
-                .expect("an index op reading a wide operand is not refused");
+        let kernel = emit_cuda_for_program(
+            &program,
+            &bound,
+            NumericPolicy::default(),
+            &executes(&Target::CUDA),
+        )
+        .expect("an index op reading a wide operand is not refused");
 
         assert!(
             kernel.source.contains("scratch[0] = in0[off0];"),
@@ -8270,7 +8252,7 @@ mod tests {
     #[test]
     fn a_float16_node_pulls_in_the_half_header() {
         let bound = half_width_tanh_op();
-        let kernel = emit_cuda(&bound, &no_packed()).expect("emit succeeds");
+        let kernel = emit_cuda(&bound).expect("emit succeeds");
         assert!(kernel.source.contains("#include <cuda_fp16.h>"));
         assert!(kernel.source.contains("__half"));
     }
@@ -8292,10 +8274,10 @@ mod tests {
 
         let kernel = emit_cuda_with_operand_dtypes(
             &bound,
-            &no_packed(),
             NumericPolicy::default(),
             EmitDevice::default(),
             &table,
+            &executes(&Target::CUDA),
         )
         .expect("a mixed-dtype operand converts instead of being refused");
 
@@ -8321,13 +8303,13 @@ mod tests {
         let table = OperandDtypes::from([(bound.operands()[0].0, elementwise_tanh_op(4).dtype)]);
         let converted = emit_cuda_with_operand_dtypes(
             &bound,
-            &no_packed(),
             NumericPolicy::default(),
             EmitDevice::default(),
             &table,
+            &executes(&Target::CUDA),
         )
         .expect("the converting kernel emits");
-        let plain = emit_cuda(&bound, &no_packed()).expect("the unconverted kernel emits");
+        let plain = emit_cuda(&bound).expect("the unconverted kernel emits");
         assert_ne!(converted.entry, plain.entry);
     }
 
@@ -8337,13 +8319,13 @@ mod tests {
         let table = OperandDtypes::from([(bound.operands()[0].0, bound.dtype)]);
         let kernel = emit_cuda_with_operand_dtypes(
             &bound,
-            &no_packed(),
             NumericPolicy::default(),
             EmitDevice::default(),
             &table,
+            &executes(&Target::CUDA),
         )
         .expect("a same-dtype operand emits");
-        let plain = emit_cuda(&bound, &no_packed()).expect("the plain kernel emits");
+        let plain = emit_cuda(&bound).expect("the plain kernel emits");
         assert_eq!(kernel.source, plain.source);
         assert_eq!(kernel.entry, plain.entry);
     }
@@ -8377,7 +8359,7 @@ mod tests {
         )
         .expect("bind succeeds");
         let bound = bound.into_iter().next().expect("one bound op");
-        let error = emit_cuda(&bound, &no_packed()).expect_err("f64 is rejected");
+        let error = emit_cuda(&bound).expect_err("f64 is rejected");
         assert!(matches!(error, EmitError::UnsupportedDType { .. }));
     }
 
@@ -8391,6 +8373,7 @@ mod tests {
             &[None],
             NumericPolicy::bit_exact(),
             EmitDevice::default(),
+            &executes(&Target::CUDA),
             None,
             &[],
         )
@@ -8424,11 +8407,16 @@ mod tests {
 
         let (source, _) = render_reduce(
             Target::CUDA,
-            &bound,
+            &lowered(
+                &bound,
+                NumericPolicy::llama_relaxed(),
+                &executes(&Target::CUDA),
+            ),
             "entry",
             &[None],
             NumericPolicy::llama_relaxed(),
             EmitDevice::default(),
+            &executes(&Target::CUDA),
             None,
             &[],
         )
@@ -8445,11 +8433,16 @@ mod tests {
 
         let (hip_source, _) = render_reduce(
             Target::HIP,
-            &bound,
+            &lowered(
+                &bound,
+                NumericPolicy::llama_relaxed(),
+                &executes(&Target::HIP),
+            ),
             "entry",
             &[None],
             NumericPolicy::llama_relaxed(),
             EmitDevice::default(),
+            &executes(&Target::HIP),
             None,
             &[],
         )
@@ -8461,7 +8454,7 @@ mod tests {
         );
         assert!(!hip_source.contains("    __shfl_sync(PROXIMA_ALL_LANES, accumulator, 0);\n"));
 
-        let kernel = emit_cuda_with_policy(&bound, &no_packed(), NumericPolicy::llama_relaxed())
+        let kernel = emit_cuda_with_policy(&bound, NumericPolicy::llama_relaxed())
             .expect("broadcast kernel emits");
         assert_eq!(kernel.grid.threads(), 4 * WARP_SIZE);
         let uniforms = pack_cuda_uniforms(&bound).expect("broadcast uniforms pack");
@@ -8486,7 +8479,7 @@ mod tests {
         };
         epilogue_broadcast_axes.push(1);
 
-        let kernel = emit_cuda_with_policy(&bound, &no_packed(), NumericPolicy::llama_relaxed())
+        let kernel = emit_cuda_with_policy(&bound, NumericPolicy::llama_relaxed())
             .expect("broadcast kernel emits");
 
         assert_eq!(
@@ -8521,7 +8514,7 @@ mod tests {
         };
         epilogue_broadcast_axes.push(1);
 
-        let kernel = emit_cuda_with_policy(&bound, &no_packed(), NumericPolicy::llama_relaxed())
+        let kernel = emit_cuda_with_policy(&bound, NumericPolicy::llama_relaxed())
             .expect("broadcast kernel emits");
 
         assert_eq!(kernel.grid.block_width(), Some(WARP_SIZE));
@@ -8538,10 +8531,9 @@ mod tests {
             (Codec::Pq2_0, "q2_0"),
         ] {
             let bound = matmul_reduce_op(4, 256, ScalarOp::Add);
-            let mut packed = BTreeMap::new();
-            packed.insert(bound.operands()[0].0, codec);
+            let bound = reading_packed(bound.clone(), bound.operands()[0].0, codec);
 
-            let kernel = emit_cuda_with_policy(&bound, &packed, NumericPolicy::llama_relaxed())
+            let kernel = emit_cuda_with_policy(&bound, NumericPolicy::llama_relaxed())
                 .expect("emit succeeds");
 
             assert!(
@@ -8551,7 +8543,7 @@ mod tests {
             assert!(
                 kernel
                     .source
-                    .contains(&format!("{name}_chunk8(in0 + (off0_3 /")),
+                    .contains(&format!("{}_3[8];", chunk_array_name(0))),
                 "{name} unrolled chunk decode"
             );
             assert!(
@@ -8669,7 +8661,7 @@ mod tests {
             "the bias consumer must fuse into the reduce's own epilogue"
         );
 
-        let kernel = emit_cuda(&bound, &no_packed()).expect("emit succeeds");
+        let kernel = emit_cuda(&bound).expect("emit succeeds");
         assert!(
             kernel.source.contains("epi_scratch"),
             "fused epilogue must declare its own scratch array: {}",
@@ -8699,24 +8691,23 @@ mod tests {
     fn a_fused_reduce_epilogue_gives_a_distinct_entry_name_from_the_bare_reduce() {
         let fused = row_sum_plus_bias_op(4, 8);
         let bare = matmul_reduce_op(4, 8, ScalarOp::Add);
-        let packed = no_packed();
         let policy = NumericPolicy::default();
         assert_ne!(
             entry_name(
                 Target::CUDA,
                 &fused,
-                &packed,
                 &[],
                 policy,
-                EmitDevice::default()
+                EmitDevice::default(),
+                &executes(&Target::CUDA),
             ),
             entry_name(
                 Target::CUDA,
                 &bare,
-                &packed,
                 &[],
                 policy,
-                EmitDevice::default()
+                EmitDevice::default(),
+                &executes(&Target::CUDA),
             ),
             "a fused epilogue must never collide with the bare reduce's cache key \
              (crate::wgpu_driver::pipeline_for's own caching-by-name hazard)"
@@ -8734,13 +8725,11 @@ mod tests {
         let bound = matmul_reduce_op(4, 256, ScalarOp::Add);
         let weight_node = bound.operands()[0].0;
 
-        let mut q4k = PackedOperands::new();
-        q4k.insert(weight_node, Codec::Q4K);
-        let mut q5k = PackedOperands::new();
-        q5k.insert(weight_node, Codec::Q5K);
+        let q4k = reading_packed(bound.clone(), weight_node, Codec::Q4K);
+        let q5k = reading_packed(bound.clone(), weight_node, Codec::Q5K);
 
-        let kernel_q4k = emit_cuda(&bound, &q4k).expect("q4k emits");
-        let kernel_q5k = emit_cuda(&bound, &q5k).expect("q5k emits");
+        let kernel_q4k = emit_cuda(&q4k).expect("q4k emits");
+        let kernel_q5k = emit_cuda(&q5k).expect("q5k emits");
 
         assert!(kernel_q4k.source.contains("packed_row0"));
         assert!(
@@ -8763,7 +8752,7 @@ mod tests {
     fn a_cooperative_grid_past_a_32_bit_thread_index_is_emitted_with_a_64_bit_gid() {
         let bound = matmul_reduce_op(200_000_000, 4096, ScalarOp::Add);
 
-        let kernel = emit_cuda_with_policy(&bound, &no_packed(), NumericPolicy::llama_relaxed())
+        let kernel = emit_cuda_with_policy(&bound, NumericPolicy::llama_relaxed())
             .expect("200M cooperative rows emit");
 
         assert_eq!(kernel.grid.threads(), 200_000_000 * WARP_SIZE);
@@ -8782,7 +8771,7 @@ mod tests {
     fn a_grid_with_more_blocks_than_the_x_dimension_holds_is_rejected_instead_of_truncated() {
         let bound = matmul_reduce_op(u32::MAX, 4096, ScalarOp::Add);
 
-        let rejected = emit_cuda_with_policy(&bound, &no_packed(), NumericPolicy::llama_relaxed());
+        let rejected = emit_cuda_with_policy(&bound, NumericPolicy::llama_relaxed());
 
         assert!(
             matches!(
@@ -8805,7 +8794,7 @@ mod tests {
 
     #[test]
     fn the_entry_name_carries_the_index_form_so_a_stale_module_cannot_be_served() {
-        let kernel = emit_cuda(&elementwise_tanh_op(8), &no_packed()).expect("emits");
+        let kernel = emit_cuda(&elementwise_tanh_op(8)).expect("emits");
 
         assert!(kernel.entry.ends_with("_gid64c8"), "{}", kernel.entry);
         assert!(
@@ -8927,22 +8916,17 @@ impl HipWave {
 ///     &[activated],
 ///     proxima_numeric::NumericPolicy::default(),
 /// )?;
-/// let packed_operands = omega::PackedOperands::new();
-/// let kernel = omega::cuda::emit_hip(&bound_ops[0], &packed_operands)?;
-/// assert!(kernel.source.contains("#include <hip/hip_fp16.h>"));
+/// let kernel = omega::cuda::emit_hip(&bound_ops[0])?;
+/// assert!(!kernel.source.contains("#include <hip/hip_fp16.h>"));
 /// assert!(kernel.source.contains("extern \"C\" __global__"));
 /// assert!(kernel.source.contains("tanhf("));
 /// assert!(kernel.entry.contains("omega_hip"));
 /// # Ok::<(), Box<dyn std::error::Error>>(())
 /// ```
-pub fn emit_hip(
-    resolved: &BoundOp,
-    packed_operands: &PackedOperands,
-) -> Result<HipKernel, EmitError> {
+pub fn emit_hip(resolved: &BoundOp) -> Result<HipKernel, EmitError> {
     emit_hip_at_wave(
         HipWave::Wave64,
         resolved,
-        packed_operands,
         NumericPolicy::default(),
         EmitDevice::default(),
         &OperandDtypes::new(),
@@ -8961,18 +8945,19 @@ pub fn emit_hip(
 pub fn emit_hip_at_wave(
     wave: HipWave,
     resolved: &BoundOp,
-    packed_operands: &PackedOperands,
     numeric_policy: NumericPolicy,
     device: EmitDevice,
     operand_dtypes: &OperandDtypes,
 ) -> Result<HipKernel, EmitError> {
+    let target = wave.target();
+    let grant = executes(&target);
     emit_on_target(
-        wave.target(),
-        resolved,
-        packed_operands,
+        target,
+        &lowered(resolved, numeric_policy, &grant),
         numeric_policy,
         device,
         operand_dtypes,
+        &grant,
     )
 }
 
@@ -9045,10 +9030,6 @@ mod rocm_tests {
         .remove(0)
     }
 
-    fn no_packed() -> PackedOperands {
-        PackedOperands::new()
-    }
-
     fn emit_hip_under(
         bound: &BoundOp,
         numeric_policy: NumericPolicy,
@@ -9056,7 +9037,6 @@ mod rocm_tests {
         emit_hip_at_wave(
             HipWave::Wave64,
             bound,
-            &no_packed(),
             numeric_policy,
             EmitDevice::default(),
             &OperandDtypes::new(),
@@ -9065,9 +9045,17 @@ mod rocm_tests {
 
     #[test]
     fn emits_hip_headers_and_never_a_nvidia_header() {
-        let kernel = emit_hip(&elementwise_tanh(), &no_packed()).expect("elementwise hip emits");
+        let kernel = emit_hip(&elementwise_tanh()).expect("elementwise hip emits");
 
-        assert!(kernel.source.contains("#include <hip/hip_fp16.h>"));
+        for (stem, header) in conversion_headers(Target::HIP) {
+            let include = format!("#include <{header}>\n");
+            assert!(!header.starts_with("cuda"), "{header}");
+            assert_eq!(
+                kernel.source.contains(&include),
+                names_stem(&kernel.source.replace(&include, ""), stem),
+                "{header}"
+            );
+        }
         assert!(!kernel.source.contains("cuda_fp16.h"));
         assert!(!kernel.source.contains("cuda_runtime.h"));
         assert!(kernel.source.contains("extern \"C\" __global__ void"));
@@ -9077,8 +9065,8 @@ mod rocm_tests {
     #[test]
     fn entry_name_carries_the_dialect_so_a_cuda_module_cannot_be_served() {
         let bound = elementwise_tanh();
-        let hip = emit_hip(&bound, &no_packed()).expect("hip emits");
-        let cuda = emit_cuda(&bound, &no_packed()).expect("cuda emits");
+        let hip = emit_hip(&bound).expect("hip emits");
+        let cuda = emit_cuda(&bound).expect("cuda emits");
 
         assert!(hip.entry.contains("omega_hip"));
         assert!(hip.entry.ends_with("_hip_gid64c8"));
@@ -9094,7 +9082,6 @@ mod rocm_tests {
             let kernel = emit_hip_at_wave(
                 wave,
                 &matmul_reduce(4, 4096),
-                &no_packed(),
                 NumericPolicy::llama_relaxed(),
                 EmitDevice::default(),
                 &OperandDtypes::new(),
@@ -9119,12 +9106,8 @@ mod rocm_tests {
 
     #[test]
     fn cuda_text_carries_no_hip_wave_guard() {
-        let kernel = emit_cuda_with_policy(
-            &matmul_reduce(4, 4096),
-            &no_packed(),
-            NumericPolicy::llama_relaxed(),
-        )
-        .expect("reduce cuda emits");
+        let kernel = emit_cuda_with_policy(&matmul_reduce(4, 4096), NumericPolicy::llama_relaxed())
+            .expect("reduce cuda emits");
 
         assert!(!kernel.source.contains("__AMDGCN_WAVEFRONT_SIZE"));
         assert!(!kernel.source.contains("warpSize"));
@@ -9162,7 +9145,6 @@ mod rocm_tests {
         let kernel = emit_hip_at_wave(
             HipWave::Wave32,
             &bound,
-            &no_packed(),
             NumericPolicy::llama_relaxed(),
             EmitDevice::default(),
             &OperandDtypes::new(),
@@ -9206,7 +9188,6 @@ mod rocm_tests {
             let kernel = emit_hip_at_wave(
                 wave,
                 &bound,
-                &no_packed(),
                 NumericPolicy::llama_relaxed(),
                 EmitDevice::default(),
                 &OperandDtypes::new(),
@@ -9236,7 +9217,7 @@ mod rocm_tests {
     #[test]
     fn the_default_policy_is_bit_exact_so_the_default_emit_stays_serial() {
         let bound = matmul_reduce(4, 4096);
-        let kernel = emit_hip(&bound, &no_packed()).expect("hip emits");
+        let kernel = emit_hip(&bound).expect("hip emits");
 
         assert!(!kernel.source.contains("__shfl_down_sync"));
         assert!(kernel.grid.block_width().is_none());
@@ -9286,7 +9267,7 @@ mod rocm_tests {
             planes: proxima_tensor::bind::ScorePlanes::Paired,
         };
 
-        let error = emit_hip(&attention, &no_packed()).expect_err("attention is refused");
+        let error = emit_hip(&attention).expect_err("attention is refused");
         match error {
             EmitError::CudaUnsupportedOpKind { kind, .. } => {
                 assert_eq!(kind, "cached_attention_on_this_target");
@@ -9316,7 +9297,7 @@ mod rocm_tests {
         };
         let kind = attention.kind.clone();
         assert!(cuda_cached_attention_class(&kind).is_none());
-        match emit_hip(&attention, &no_packed()).expect_err("a sink is refused") {
+        match emit_hip(&attention).expect_err("a sink is refused") {
             EmitError::CudaUnsupportedOpKind { kind, .. } => {
                 assert_eq!(kind, "cached_attention_sink")
             }
@@ -9327,15 +9308,15 @@ mod rocm_tests {
     #[test]
     fn the_two_dialects_never_share_emitted_text_for_one_op() {
         let bound = elementwise_tanh();
-        let hip = emit_hip(&bound, &no_packed()).expect("hip emits");
+        let hip = emit_hip(&bound).expect("hip emits");
         let cuda = Target::CUDA;
         let cuda_kernel = emit_on_target(
             cuda,
             &bound,
-            &no_packed(),
             NumericPolicy::default(),
             EmitDevice::default(),
             &OperandDtypes::new(),
+            &executes(&cuda),
         )
         .expect("cuda emits");
 

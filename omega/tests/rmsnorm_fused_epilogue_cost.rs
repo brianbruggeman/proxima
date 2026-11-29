@@ -314,8 +314,7 @@ fn run_cell(label: &str, seq: u32, dim: u32, fused: bool) {
         if let Some(bound) = resolved.iter().find(|bound| {
             matches!(&bound.kind, BoundOpKind::Reduce { epilogue_operands, .. } if !epilogue_operands.is_empty())
         }) {
-            let packed_operands = Default::default();
-            let kernel = omega::msl::emit(bound, &packed_operands, NumericPolicy::bit_exact())
+            let kernel = omega::msl::emit(bound, NumericPolicy::bit_exact())
                 .expect("fused rmsnorm reduce emits MSL");
             println!("--- ROW 368 fused rmsnorm MSL (entry={}) ---\n{}", kernel.entry, kernel.source);
         }
@@ -491,8 +490,7 @@ fn air_division_count_for_shape(label: &str, seq: u32, dim: u32) {
             matches!(&bound.kind, BoundOpKind::Reduce { epilogue_operands, .. } if !epilogue_operands.is_empty())
         })
         .expect("at least one fused rmsnorm reduce");
-    let packed_operands = Default::default();
-    let kernel = omega::msl::emit(bound, &packed_operands, NumericPolicy::bit_exact())
+    let kernel = omega::msl::emit(bound, NumericPolicy::bit_exact())
         .expect("fused rmsnorm reduce emits MSL");
 
     assert!(

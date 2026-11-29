@@ -14,28 +14,33 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 mod support;
+#[cfg(feature = "cached-attention-streaming")]
+use support::qwen35_partial_rotary_forward_fixture;
 use support::{
     as_named_blocks, qwen3_gqa_qk_norm_forward_fixture, qwen3_gqa_qk_norm_padded_cache_fixture,
-    qwen35_partial_rotary_forward_fixture,
     real_forward_fixture,
 };
 
 use std::env;
 
 use omega::Codec;
-use proxima_gguf::quant::block_layout;
-use proxima_numeric::block_layout::BlockLayout;
 use omega::backend::{
     BackendError, Engine, GpuDriver, Plan, cuda_kernel_identities, execute_plan_named, plan_named,
 };
+use proxima_gguf::quant::block_layout;
+use proxima_numeric::DType;
+use proxima_numeric::block_layout::BlockLayout;
 use proxima_numeric::{EncodeRule, FormatCodec, NumericFormat, NumericPolicy, ScaleArithmetic};
 use proxima_tensor::infer;
 use proxima_tensor::spec::{
-    input_leaf, non_causal_attention_heads, qk_norm_cached_forward_program, rmsnorm, rmsnorm_per_head, count_constant, scalar_constant, scalar_constant_like,
+    count_constant, input_leaf, non_causal_attention_heads, qk_norm_cached_forward_program,
+    rmsnorm, rmsnorm_per_head, scalar_constant, scalar_constant_like,
 };
 use proxima_tensor::test_support::Lcg;
-use proxima_tensor::{Extent, IndexMap, Keep, NodeId, Op, QuantizedBlock, Reduce, ReduceInit, ScalarOp, append, map, projection};
-use proxima_numeric::{DType};
+use proxima_tensor::{
+    Extent, IndexMap, Keep, NodeId, Op, QuantizedBlock, Reduce, ReduceInit, ScalarOp, append, map,
+    projection,
+};
 
 const BATCH: u32 = 4;
 const IN_FEATURES: u32 = 8;
@@ -1197,7 +1202,11 @@ fn packed_batched_program(
         None => (&[1], &[0]),
     };
     let weight_dims: &[u16] = if tokens.is_some() { &[0, 2] } else { &[0, 1] };
-    let all_dims: &[u16] = if tokens.is_some() { &[0, 1, 2] } else { &[0, 1] };
+    let all_dims: &[u16] = if tokens.is_some() {
+        &[0, 1, 2]
+    } else {
+        &[0, 1]
+    };
     let product = append(
         &mut program,
         Op::Elementwise {
@@ -1280,7 +1289,13 @@ fn assert_batched_prefill_parity(
     blocks_per_row: usize,
 ) {
     let k = (block_elements * blocks_per_row) as u32;
-    let packing = Packing { block_bytes, block_elements, quantize, dequantize, to_block };
+    let packing = Packing {
+        block_bytes,
+        block_elements,
+        quantize,
+        dequantize,
+        to_block,
+    };
     assert_prefill_parity(codec_name, rows, k, &BATCHED_TOKEN_COUNTS, Some(packing));
 }
 
@@ -1305,7 +1320,13 @@ fn an_unpacked_contraction_takes_the_tiled_kernel_and_matches_the_cpu_on_cuda() 
     assert_prefill_parity("unpacked ragged", 37, 104, &BATCHED_TOKEN_COUNTS, None);
 }
 
-fn assert_prefill_parity(codec_name: &str, rows: u32, k: u32, token_counts: &[u32], packing: Option<Packing>) {
+fn assert_prefill_parity(
+    codec_name: &str,
+    rows: u32,
+    k: u32,
+    token_counts: &[u32],
+    packing: Option<Packing>,
+) {
     let weight_f32: Vec<f32> = random_vec(37, rows as usize * k as usize)
         .into_iter()
         .map(|value| value * 4.0 - 2.0)
@@ -1320,8 +1341,10 @@ fn assert_prefill_parity(codec_name: &str, rows: u32, k: u32, token_counts: &[u3
             .zip(weight_blocks.chunks_exact_mut(row_bytes))
             .zip(dequantized.chunks_exact_mut(k as usize))
         {
-            (packing.quantize)(row_values, row_blocks).expect("row length is a whole number of blocks");
-            (packing.dequantize)(row_blocks, row_dequantized).expect("a whole number of packed blocks");
+            (packing.quantize)(row_values, row_blocks)
+                .expect("row length is a whole number of blocks");
+            (packing.dequantize)(row_blocks, row_dequantized)
+                .expect("a whole number of packed blocks");
         }
     }
     let reference_weight = QuantizedBlock::from(dequantized.as_slice());
@@ -1348,7 +1371,9 @@ fn assert_prefill_parity(codec_name: &str, rows: u32, k: u32, token_counts: &[u3
         );
         let identities = identities.expect("cuda plan exposes its kernels");
         assert_eq!(
-            identities.iter().any(|identity| identity.contains("_mma") || identity.contains("_rt8")),
+            identities
+                .iter()
+                .any(|identity| identity.contains("_mma") || identity.contains("_rt8")),
             tokens > 1,
             "{codec_name} at {tokens} tokens: kernel choice is wrong: {identities:?}"
         );
@@ -1363,7 +1388,10 @@ fn assert_prefill_parity(codec_name: &str, rows: u32, k: u32, token_counts: &[u3
             Some(tokens),
         );
         assert_eq!(tiled.len(), rows as usize * tokens as usize);
-        let max_magnitude = reference.iter().map(|value| value.abs()).fold(0.0f32, f32::max);
+        let max_magnitude = reference
+            .iter()
+            .map(|value| value.abs())
+            .fold(0.0f32, f32::max);
         let max_diff = tiled
             .iter()
             .zip(&reference)
@@ -1429,7 +1457,10 @@ fn batched_q4k_prefill_matches_the_matvec_and_the_f32_oracle_on_cuda() {
         QK_K,
         quantize,
         dequantize,
-        |bytes| QuantizedBlock::Packed { codec: Codec::Q4K, bytes },
+        |bytes| QuantizedBlock::Packed {
+            codec: Codec::Q4K,
+            bytes,
+        },
         5,
         2,
     );
@@ -1444,7 +1475,10 @@ fn batched_q5k_prefill_matches_the_matvec_and_the_f32_oracle_on_cuda() {
         QK_K,
         quantize,
         dequantize,
-        |bytes| QuantizedBlock::Packed { codec: Codec::Q5K, bytes },
+        |bytes| QuantizedBlock::Packed {
+            codec: Codec::Q5K,
+            bytes,
+        },
         5,
         2,
     );
@@ -1459,7 +1493,10 @@ fn batched_q6k_prefill_matches_the_matvec_and_the_f32_oracle_on_cuda() {
         QK_K,
         quantize,
         dequantize,
-        |bytes| QuantizedBlock::Packed { codec: Codec::Q6K, bytes },
+        |bytes| QuantizedBlock::Packed {
+            codec: Codec::Q6K,
+            bytes,
+        },
         5,
         2,
     );
@@ -1474,7 +1511,10 @@ fn batched_q8_0_prefill_matches_the_matvec_and_the_f32_oracle_on_cuda() {
         QK8_0,
         quantize,
         dequantize,
-        |bytes| QuantizedBlock::Packed { codec: Codec::Q8_0, bytes },
+        |bytes| QuantizedBlock::Packed {
+            codec: Codec::Q8_0,
+            bytes,
+        },
         5,
         9,
     );
@@ -1489,7 +1529,10 @@ fn batched_q4_0_prefill_matches_the_matvec_and_the_f32_oracle_on_cuda() {
         QK4_0,
         quantize,
         dequantize,
-        |bytes| QuantizedBlock::Packed { codec: Codec::Q4_0, bytes },
+        |bytes| QuantizedBlock::Packed {
+            codec: Codec::Q4_0,
+            bytes,
+        },
         5,
         9,
     );
@@ -1504,7 +1547,10 @@ fn batched_q5_0_prefill_matches_the_matvec_and_the_f32_oracle_on_cuda() {
         QK5_0,
         quantize,
         dequantize,
-        |bytes| QuantizedBlock::Packed { codec: Codec::Q5_0, bytes },
+        |bytes| QuantizedBlock::Packed {
+            codec: Codec::Q5_0,
+            bytes,
+        },
         5,
         9,
     );
@@ -1519,7 +1565,10 @@ fn batched_q1_0_prefill_matches_the_matvec_and_the_f32_oracle_on_cuda() {
         QK_Q1_0,
         quantize,
         dequantize,
-        |bytes| QuantizedBlock::Packed { codec: Codec::Q1_0, bytes },
+        |bytes| QuantizedBlock::Packed {
+            codec: Codec::Q1_0,
+            bytes,
+        },
         5,
         5,
     );
@@ -1534,7 +1583,10 @@ fn batched_q2_0_prefill_matches_the_matvec_and_the_f32_oracle_on_cuda() {
         QK_Q2_0,
         quantize,
         dequantize,
-        |bytes| QuantizedBlock::Packed { codec: Codec::Q2_0, bytes },
+        |bytes| QuantizedBlock::Packed {
+            codec: Codec::Q2_0,
+            bytes,
+        },
         5,
         5,
     );
@@ -1549,7 +1601,10 @@ fn batched_pq2_0_prefill_matches_the_matvec_and_the_f32_oracle_on_cuda() {
         QK_PQ2_0,
         quantize,
         dequantize,
-        |bytes| QuantizedBlock::Packed { codec: Codec::Pq2_0, bytes },
+        |bytes| QuantizedBlock::Packed {
+            codec: Codec::Pq2_0,
+            bytes,
+        },
         5,
         5,
     );
@@ -1564,7 +1619,10 @@ fn batched_f16_prefill_matches_the_matvec_and_the_f32_oracle_on_cuda() {
         QK_F16,
         quantize,
         dequantize,
-        |bytes| QuantizedBlock::Packed { codec: Codec::Float16, bytes },
+        |bytes| QuantizedBlock::Packed {
+            codec: Codec::Float16,
+            bytes,
+        },
         5,
         200,
     );
@@ -1596,8 +1654,13 @@ fn on_the_int8_grid(values: &[f32]) -> Vec<f32> {
     values
         .chunks(32)
         .flat_map(|group| {
-            let scale = group.iter().fold(0.0f32, |amax, value| amax.max(value.abs())) / 127.0;
-            group.iter().map(move |value| (value / scale).round() * scale)
+            let scale = group
+                .iter()
+                .fold(0.0f32, |amax, value| amax.max(value.abs()))
+                / 127.0;
+            group
+                .iter()
+                .map(move |value| (value / scale).round() * scale)
         })
         .collect()
 }
@@ -1608,13 +1671,16 @@ fn arbitrary_blocks(layout: &BlockLayout, blocks: usize, seed: u64) -> Vec<u8> {
     let mut lcg = Lcg(seed);
     let block_bytes = usize::from(layout.block_bytes);
     let scale_at = usize::from(layout.scale.byte_offset);
-    let mut bytes: Vec<u8> = (0..blocks * block_bytes).map(|_| (lcg.next_unit() * 256.0) as u8).collect();
+    let mut bytes: Vec<u8> = (0..blocks * block_bytes)
+        .map(|_| (lcg.next_unit() * 256.0) as u8)
+        .collect();
     for block in bytes.chunks_exact_mut(block_bytes) {
         let exponent = 9 + (lcg.next_unit() * 4.0) as u16;
         block[scale_at..scale_at + 2].copy_from_slice(&(exponent << 10).to_le_bytes());
         if let Some(min) = layout.min {
             let min_at = usize::from(min.byte_offset);
-            block[min_at..min_at + 2].copy_from_slice(&((9 + (lcg.next_unit() * 4.0) as u16) << 10).to_le_bytes());
+            block[min_at..min_at + 2]
+                .copy_from_slice(&((9 + (lcg.next_unit() * 4.0) as u16) << 10).to_le_bytes());
         }
     }
     bytes
@@ -1628,37 +1694,72 @@ fn arbitrary_blocks(layout: &BlockLayout, blocks: usize, seed: u64) -> Vec<u8> {
 #[case::q2_0_two_bit_runs(Codec::Q2_0)]
 #[case::q1_0_one_bit_runs(Codec::Q1_0)]
 #[case::q8_0_signed_bytes(Codec::Q8_0)]
-async fn staged_int8_matvec_over_arbitrary_block_bytes_equals_the_block_layout_walker_on_cuda(#[case] codec: Codec) {
+async fn staged_int8_matvec_over_arbitrary_block_bytes_equals_the_block_layout_walker_on_cuda(
+    #[case] codec: Codec,
+) {
     let layout = codec.block_layout().expect("a block codec");
-    assert_eq!(layout.scale.layout.width(), 16, "arbitrary_blocks writes an f16 scale");
+    assert_eq!(
+        layout.scale.layout.width(),
+        16,
+        "arbitrary_blocks writes an f16 scale"
+    );
     let (rows, blocks_per_row) = (40usize, 10usize);
     let k = usize::from(layout.elements) * blocks_per_row;
     let weight = arbitrary_blocks(&layout, rows * blocks_per_row, 41);
-    let activation = on_the_int8_grid(&random_vec(43, k).into_iter().map(|value| value * 4.0 - 2.0).collect::<Vec<_>>());
+    let activation = on_the_int8_grid(
+        &random_vec(43, k)
+            .into_iter()
+            .map(|value| value * 4.0 - 2.0)
+            .collect::<Vec<_>>(),
+    );
     let mut decoded = vec![0.0f32; rows * k];
     block_layout::dequantize(&layout, &weight, &mut decoded).expect("whole blocks");
     let expected: Vec<f64> = decoded
         .chunks_exact(k)
-        .map(|row| row.iter().zip(&activation).map(|(code, value)| f64::from(*code) * f64::from(*value)).sum())
+        .map(|row| {
+            row.iter()
+                .zip(&activation)
+                .map(|(code, value)| f64::from(*code) * f64::from(*value))
+                .sum()
+        })
         .collect();
 
     let (program, sum) = packed_matmul_program(rows as u32, k as u32, DType::UINT8);
     let named = vec![
-        ("weight", QuantizedBlock::Packed { codec, bytes: &weight }),
+        (
+            "weight",
+            QuantizedBlock::Packed {
+                codec,
+                bytes: &weight,
+            },
+        ),
         ("activation", QuantizedBlock::Float32(&activation)),
     ];
     let policy = NumericPolicy::default().with_activation_quantization(true);
-    let mut plan = plan_named(Engine::Gpu, Some(GpuDriver::Cuda), &program, &[], &named, &[sum], policy)
-        .expect("the packed matvec plans on cuda");
+    let mut plan = plan_named(
+        Engine::Gpu,
+        Some(GpuDriver::Cuda),
+        &program,
+        &[],
+        &named,
+        &[sum],
+        policy,
+    )
+    .expect("the packed matvec plans on cuda");
     let identities = cuda_kernel_identities(&plan).expect("a cuda plan");
     assert!(
         identities.iter().any(|identity| identity.contains("_smv")),
         "{codec:?} must lower to the staged dp4a matvec, got {:?}",
-        identities.iter().map(|identity| identity.lines().next()).collect::<Vec<_>>()
+        identities
+            .iter()
+            .map(|identity| identity.lines().next())
+            .collect::<Vec<_>>()
     );
     let actual = execute_plan_named(&mut plan, &named).expect("the matvec runs on cuda");
 
-    let magnitude = expected.iter().fold(0.0f64, |largest, value| largest.max(value.abs()));
+    let magnitude = expected
+        .iter()
+        .fold(0.0f64, |largest, value| largest.max(value.abs()));
     let worst = actual
         .root()
         .iter()
@@ -1666,7 +1767,10 @@ async fn staged_int8_matvec_over_arbitrary_block_bytes_equals_the_block_layout_w
         .map(|(got, want)| (f64::from(*got) - want).abs())
         .fold(0.0f64, f64::max);
     assert_eq!(actual.root().len(), rows, "every row is compared");
-    assert!(worst / magnitude < 1e-5, "{codec:?} staged dp4a disagrees with the walker: worst={worst} magnitude={magnitude}");
+    assert!(
+        worst / magnitude < 1e-5,
+        "{codec:?} staged dp4a disagrees with the walker: worst={worst} magnitude={magnitude}"
+    );
 }
 
 /// `cuda.rs`'s `kernel_signature` declares the OUTPUT pointer itself as
@@ -2909,8 +3013,8 @@ mod resident_weights {
 
     use omega::{Codec, CudaDriver, CudaPlan};
     use proxima_gguf::quant::q4_0::{BLOCK_BYTES, QK4_0, quantize};
-    use proxima_tensor::{QuantizedBlock};
-    use proxima_numeric::{NumericPolicy};
+    use proxima_numeric::NumericPolicy;
+    use proxima_tensor::QuantizedBlock;
 
     use super::{DType, packed_matmul_program, random_vec};
 
@@ -3419,7 +3523,8 @@ fn cuda_partial_rotary_cached_attention_matches_cpu_with_padded_rows() {
         assert!(
             identities
                 .iter()
-                .any(|identity| identity.contains("omega_cuda_cached_attention_") && identity.contains("_r64")),
+                .any(|identity| identity.contains("omega_cuda_cached_attention_")
+                    && identity.contains("_r64")),
             "partial-rotary fused attention absent from the cuda plan: {identities:?}"
         );
         assert!(
@@ -3516,12 +3621,7 @@ fn padded_cache(valid: &[f32], extent: usize) -> Vec<f32> {
     padded
 }
 
-fn appended_rows_plan(
-    program: &[Op],
-    extent: usize,
-    cache: &[f32],
-    row: &[f32],
-) -> Plan {
+fn appended_rows_plan(program: &[Op], extent: usize, cache: &[f32], row: &[f32]) -> Plan {
     appended_rows_plan_with_symbols(program, &[extent as u64], cache, row)
 }
 
@@ -3563,10 +3663,28 @@ async fn appended_rows_stay_on_device_and_drain_equal_to_the_host_append(
     let first_row = appended_row_values(0);
     let policy = NumericPolicy::default();
 
-    let mut host_plan = appended_rows_plan(&program, initial_extent, &padded_cache(&seed, initial_extent), &first_row);
-    let mut carry_plan = appended_rows_plan(&program, initial_extent, &padded_cache(&seed, initial_extent), &first_row);
+    let mut host_plan = appended_rows_plan(
+        &program,
+        initial_extent,
+        &padded_cache(&seed, initial_extent),
+        &first_row,
+    );
+    let mut carry_plan = appended_rows_plan(
+        &program,
+        initial_extent,
+        &padded_cache(&seed, initial_extent),
+        &first_row,
+    );
     assert!(
-        omega::backend::carry_cuda_rows(&mut carry_plan, &[(APPEND_CACHE, APPENDED_ROWS, proxima_numeric::NumericFormat::default())], initial_rows as u64),
+        omega::backend::carry_cuda_rows(
+            &mut carry_plan,
+            &[(
+                APPEND_CACHE,
+                APPENDED_ROWS,
+                proxima_numeric::NumericFormat::default()
+            )],
+            initial_rows as u64
+        ),
         "the cache and row outputs share a row width"
     );
 
@@ -3588,23 +3706,40 @@ async fn appended_rows_stay_on_device_and_drain_equal_to_the_host_append(
             ("cache", QuantizedBlock::Float32(&host_cache_block)),
             ("row", QuantizedBlock::Float32(&row)),
         ];
-        let host_step = execute_plan_named(&mut host_plan, &host_named)
-            .expect("host round trip step executes");
+        let host_step =
+            execute_plan_named(&mut host_plan, &host_named).expect("host round trip step executes");
         let stale: &[f32] = &[];
         let carry_named: Vec<(&str, QuantizedBlock<'_>)> = vec![
-            ("cache", QuantizedBlock::Float32(if step == 0 { &host_cache_block } else { stale })),
+            (
+                "cache",
+                QuantizedBlock::Float32(if step == 0 { &host_cache_block } else { stale }),
+            ),
             ("row", QuantizedBlock::Float32(&row)),
         ];
-        let carry_step = execute_plan_named(&mut carry_plan, &carry_named)
-            .expect("carried step executes");
+        let carry_step =
+            execute_plan_named(&mut carry_plan, &carry_named).expect("carried step executes");
 
         assert_eq!(
-            carry_step.get(APPEND_COLUMN_SUM).expect("carried step returns the column sum").0,
-            host_step.get(APPEND_COLUMN_SUM).expect("host step returns the column sum").0,
+            carry_step
+                .get(APPEND_COLUMN_SUM)
+                .expect("carried step returns the column sum")
+                .0,
+            host_step
+                .get(APPEND_COLUMN_SUM)
+                .expect("host step returns the column sum")
+                .0,
             "step {step}: the reader sees the same cache rows on both paths"
         );
-        assert!(carry_step.get(APPENDED_ROWS).is_none(), "step {step}: appended rows are not read back");
-        host_cache.extend_from_slice(host_step.get(APPENDED_ROWS).expect("host step returns the new row").0);
+        assert!(
+            carry_step.get(APPENDED_ROWS).is_none(),
+            "step {step}: appended rows are not read back"
+        );
+        host_cache.extend_from_slice(
+            host_step
+                .get(APPENDED_ROWS)
+                .expect("host step returns the new row")
+                .0,
+        );
         assert_eq!(
             omega::backend::cuda_carried_host_bytes(&carry_plan),
             Some(first_upload),
@@ -3615,8 +3750,14 @@ async fn appended_rows_stay_on_device_and_drain_equal_to_the_host_append(
     let drained = omega::backend::drain_cuda_appended_rows(&mut carry_plan)
         .expect("drain reads the valid rows from the device");
     assert_eq!(drained.len(), 1);
-    assert_eq!(drained[0].0, APPEND_CACHE, "drained rows are keyed by the cache input");
-    assert_eq!(drained[0].1, host_cache, "drained cache equals the host append");
+    assert_eq!(
+        drained[0].0, APPEND_CACHE,
+        "drained rows are keyed by the cache input"
+    );
+    assert_eq!(
+        drained[0].1, host_cache,
+        "drained cache equals the host append"
+    );
     let drained_bytes = (host_cache.len() * std::mem::size_of::<f32>()) as u64;
     assert_eq!(
         omega::backend::cuda_carried_host_bytes(&carry_plan),
@@ -3626,7 +3767,8 @@ async fn appended_rows_stay_on_device_and_drain_equal_to_the_host_append(
 }
 
 #[proxima::test]
-async fn a_carried_kv_cache_is_copied_to_the_device_once_and_the_second_decode_step_copies_only_its_row() {
+async fn a_carried_kv_cache_is_copied_to_the_device_once_and_the_second_decode_step_copies_only_its_row()
+ {
     const EXTENT: usize = 16;
     const VALID_ROWS: usize = 2;
     let program = appended_rows_program();
@@ -3635,7 +3777,15 @@ async fn a_carried_kv_cache_is_copied_to_the_device_once_and_the_second_decode_s
     let first_row = appended_row_values(0);
     let mut plan = appended_rows_plan(&program, EXTENT, &cache_block, &first_row);
     assert!(
-        omega::backend::carry_cuda_rows(&mut plan, &[(APPEND_CACHE, APPENDED_ROWS, proxima_numeric::NumericFormat::default())], VALID_ROWS as u64),
+        omega::backend::carry_cuda_rows(
+            &mut plan,
+            &[(
+                APPEND_CACHE,
+                APPENDED_ROWS,
+                proxima_numeric::NumericFormat::default()
+            )],
+            VALID_ROWS as u64
+        ),
         "the cache and row outputs share a row width"
     );
     let row_bytes = std::mem::size_of_val(first_row.as_slice()) as u64;
@@ -3657,16 +3807,34 @@ async fn a_carried_kv_cache_is_copied_to_the_device_once_and_the_second_decode_s
     execute_plan_named(&mut plan, &second_named).expect("second decode step executes");
     let second = omega::backend::stage_totals();
 
-    assert_eq!(first.block_copied_bytes, cache_bytes + row_bytes, "the first step uploads the cache once, plus its row");
-    assert_eq!(second.block_copied_bytes, row_bytes, "the second step copies its row and no kv bytes");
-    let timed = [first, second].iter().map(|totals| {
-        totals.block_upload_nanos + totals.encode_dispatch_nanos + totals.gpu_exec_nanos + totals.readback_nanos
-    }).sum::<u64>();
-    assert!(timed > 0, "cuda records its upload, submit, device-wait and readback phases in the shared stage totals");
+    assert_eq!(
+        first.block_copied_bytes,
+        cache_bytes + row_bytes,
+        "the first step uploads the cache once, plus its row"
+    );
+    assert_eq!(
+        second.block_copied_bytes, row_bytes,
+        "the second step copies its row and no kv bytes"
+    );
+    let timed = [first, second]
+        .iter()
+        .map(|totals| {
+            totals.block_upload_nanos
+                + totals.encode_dispatch_nanos
+                + totals.gpu_exec_nanos
+                + totals.readback_nanos
+        })
+        .sum::<u64>();
+    assert!(
+        timed > 0,
+        "cuda records its upload, submit, device-wait and readback phases in the shared stage totals"
+    );
 }
 
 fn appended_row_block(first_row: usize, count: usize) -> Vec<f32> {
-    (first_row..first_row + count).flat_map(appended_row_values).collect()
+    (first_row..first_row + count)
+        .flat_map(appended_row_values)
+        .collect()
 }
 
 #[proxima::test]
@@ -3684,7 +3852,15 @@ async fn seven_rows_into_an_exact_empty_cache_then_single_rows_grow_the_device_c
     let mut host_plan = appended_rows_plan_with_symbols(&program, &symbols, &[], &first_block);
     let mut carry_plan = appended_rows_plan_with_symbols(&program, &symbols, &[], &first_block);
     assert!(
-        omega::backend::carry_cuda_rows(&mut carry_plan, &[(APPEND_CACHE, APPENDED_ROWS, proxima_numeric::NumericFormat::default())], 0),
+        omega::backend::carry_cuda_rows(
+            &mut carry_plan,
+            &[(
+                APPEND_CACHE,
+                APPENDED_ROWS,
+                proxima_numeric::NumericFormat::default()
+            )],
+            0
+        ),
         "the cache and row outputs share a row width"
     );
 
@@ -3699,8 +3875,12 @@ async fn seven_rows_into_an_exact_empty_cache_then_single_rows_grow_the_device_c
                 extent = extent.max((appended_rows + new_rows).next_power_of_two());
             }
             for plan in [&mut host_plan, &mut carry_plan] {
-                let refitted = omega::backend::refit_cuda_symbols(plan, &[extent as u64, new_rows as u64], policy)
-                    .expect("refit to the step's cache extent and row count succeeds");
+                let refitted = omega::backend::refit_cuda_symbols(
+                    plan,
+                    &[extent as u64, new_rows as u64],
+                    policy,
+                )
+                .expect("refit to the step's cache extent and row count succeeds");
                 assert!(refitted, "step {step}: the plan refits in place");
             }
         }
@@ -3709,16 +3889,24 @@ async fn seven_rows_into_an_exact_empty_cache_then_single_rows_grow_the_device_c
             ("cache", QuantizedBlock::Float32(&host_cache_block)),
             ("row", QuantizedBlock::Float32(&block)),
         ];
-        let host_step = execute_plan_named(&mut host_plan, &host_named).expect("host step executes");
+        let host_step =
+            execute_plan_named(&mut host_plan, &host_named).expect("host step executes");
         let stale: &[f32] = &[];
         let carry_named: Vec<(&str, QuantizedBlock<'_>)> = vec![
-            ("cache", QuantizedBlock::Float32(if step == 0 { &host_cache_block } else { stale })),
+            (
+                "cache",
+                QuantizedBlock::Float32(if step == 0 { &host_cache_block } else { stale }),
+            ),
             ("row", QuantizedBlock::Float32(&block)),
         ];
-        let carry_step = execute_plan_named(&mut carry_plan, &carry_named).expect("carried step executes");
+        let carry_step =
+            execute_plan_named(&mut carry_plan, &carry_named).expect("carried step executes");
 
         assert_eq!(
-            carry_step.get(APPEND_COLUMN_SUM).expect("carried column sum").0,
+            carry_step
+                .get(APPEND_COLUMN_SUM)
+                .expect("carried column sum")
+                .0,
             host_step.get(APPEND_COLUMN_SUM).expect("host column sum").0,
             "step {step}: the reader sees the same cache rows on both paths"
         );
@@ -3734,9 +3922,18 @@ async fn seven_rows_into_an_exact_empty_cache_then_single_rows_grow_the_device_c
     let drained = omega::backend::drain_cuda_appended_rows(&mut carry_plan)
         .expect("drain reads the valid rows from the device");
     assert_eq!(drained.len(), 1);
-    assert_eq!(drained[0].0, APPEND_CACHE, "drained rows are keyed by the cache input");
-    assert_eq!(drained[0].1.len(), (FIRST_APPEND_ROWS + STEPS - 1) * APPEND_WIDTH);
-    assert_eq!(drained[0].1, host_cache, "drained cache equals the host append");
+    assert_eq!(
+        drained[0].0, APPEND_CACHE,
+        "drained rows are keyed by the cache input"
+    );
+    assert_eq!(
+        drained[0].1.len(),
+        (FIRST_APPEND_ROWS + STEPS - 1) * APPEND_WIDTH
+    );
+    assert_eq!(
+        drained[0].1, host_cache,
+        "drained cache equals the host append"
+    );
 }
 
 #[test]
@@ -3746,9 +3943,20 @@ fn carry_rows_rejects_a_pair_whose_row_widths_differ() {
     let row = appended_row_values(0);
     let mut plan = appended_rows_plan(&program, 4, &cache, &row);
 
-    let carried = omega::backend::carry_cuda_rows(&mut plan, &[(APPEND_CACHE, APPEND_COLUMN_SUM, proxima_numeric::NumericFormat::default())], 0);
+    let carried = omega::backend::carry_cuda_rows(
+        &mut plan,
+        &[(
+            APPEND_CACHE,
+            APPEND_COLUMN_SUM,
+            proxima_numeric::NumericFormat::default(),
+        )],
+        0,
+    );
 
-    assert!(!carried, "the column sum has row width 1, the cache row width {APPEND_WIDTH}");
+    assert!(
+        !carried,
+        "the column sum has row width 1, the cache row width {APPEND_WIDTH}"
+    );
     assert_eq!(omega::backend::cuda_carried_host_bytes(&plan), Some(0));
 }
 
@@ -3803,12 +4011,21 @@ fn norm_program(rows: u32, width: u32) -> (Vec<Op>, Vec<NodeId>) {
     let busy = append_busy_chain(&mut program);
     let eps_scalar = scalar_constant(&mut program, NORM_EPSILON);
     let inv_width = count_constant(&mut program, width);
-    let gamma = input_leaf(&mut program, DType::FLOAT32, vec![Extent::Static(width)], "gamma");
+    let gamma = input_leaf(
+        &mut program,
+        DType::FLOAT32,
+        vec![Extent::Static(width)],
+        "gamma",
+    );
     let eps_row = input_leaf(&mut program, DType::FLOAT32, vec![Extent::Static(1)], "eps");
     let shape = if rows == 1 {
         vec![Extent::Static(1), Extent::Static(width)]
     } else {
-        vec![Extent::Static(1), Extent::Static(rows), Extent::Static(width)]
+        vec![
+            Extent::Static(1),
+            Extent::Static(rows),
+            Extent::Static(width),
+        ]
     };
     let mut node = input_leaf(&mut program, DType::FLOAT32, shape, "x");
     for _ in 0..NORM_CHAIN {
@@ -3830,7 +4047,9 @@ fn norm_oracle(x: &[f32], gamma: &[f32], width: usize) -> Vec<f64> {
             .flat_map(|row| {
                 let mean_square = row.iter().map(|value| value * value).sum::<f64>() / width as f64;
                 let scale = 1.0 / (mean_square + f64::from(NORM_EPSILON)).sqrt();
-                row.iter().zip(gamma).map(move |(value, weight)| value * scale * f64::from(*weight))
+                row.iter()
+                    .zip(gamma)
+                    .map(move |(value, weight)| value * scale * f64::from(*weight))
             })
             .collect();
     }
@@ -3847,7 +4066,10 @@ async fn rmsnorm_broadcast_epilogue_reduce_matches_the_f64_oracle_on_cuda(
 ) {
     let (program, roots) = norm_program(rows, width);
     let x = random_vec(11, (rows * width) as usize);
-    let gamma: Vec<f32> = random_vec(13, width as usize).iter().map(|value| 1.0 + value * 0.5).collect();
+    let gamma: Vec<f32> = random_vec(13, width as usize)
+        .iter()
+        .map(|value| 1.0 + value * 0.5)
+        .collect();
     let eps = [NORM_EPSILON];
     let busy = random_vec(17, busy_extent() as usize);
     let named: Vec<(&str, QuantizedBlock<'_>)> = vec![
@@ -3869,10 +4091,15 @@ async fn rmsnorm_broadcast_epilogue_reduce_matches_the_f64_oracle_on_cuda(
     let identities = cuda_kernel_identities(&plan).expect("a cuda plan");
     assert!(
         identities.iter().any(|identity| {
-            identity.contains("_reduce_r") && identity.contains("_epi") && identity.contains("square_root")
+            identity.contains("_reduce_r")
+                && identity.contains("_epi")
+                && identity.contains("square_root")
         }),
         "the norm must lower to the broadcast-epilogue reduce, got {:?}",
-        identities.iter().map(|identity| identity.lines().next()).collect::<Vec<_>>()
+        identities
+            .iter()
+            .map(|identity| identity.lines().next())
+            .collect::<Vec<_>>()
     );
     let mut actual = Vec::new();
     for _ in 0..timed_runs(NORM_RUNS) {
@@ -3888,7 +4115,10 @@ async fn rmsnorm_broadcast_epilogue_reduce_matches_the_f64_oracle_on_cuda(
         .zip(&expected)
         .map(|(got, want)| (f64::from(*got) - want).abs() / want.abs().max(1e-3))
         .fold(0.0f64, f64::max);
-    assert!(worst < 1e-5, "cuda rmsnorm disagrees with the f64 oracle: worst relative={worst}");
+    assert!(
+        worst < 1e-5,
+        "cuda rmsnorm disagrees with the f64 oracle: worst relative={worst}"
+    );
 }
 
 const MATVEC_CHAIN: usize = 24;
@@ -3897,11 +4127,23 @@ const MATVEC_RUNS: usize = 8;
 fn matvec_chain_program(rows: u32, k: u32) -> (Vec<Op>, Vec<NodeId>, Vec<String>) {
     let mut program = Vec::new();
     let busy = append_busy_chain(&mut program);
-    let weight = input_leaf(&mut program, DType::UINT8, vec![Extent::Static(rows), Extent::Static(k)], "weight");
-    let names: Vec<String> = (0..MATVEC_CHAIN).map(|index| format!("activation{index}")).collect();
+    let weight = input_leaf(
+        &mut program,
+        DType::UINT8,
+        vec![Extent::Static(rows), Extent::Static(k)],
+        "weight",
+    );
+    let names: Vec<String> = (0..MATVEC_CHAIN)
+        .map(|index| format!("activation{index}"))
+        .collect();
     let mut roots = Vec::new();
     for name in &names {
-        let activation = input_leaf(&mut program, DType::FLOAT32, vec![Extent::Static(k), Extent::Static(1)], name);
+        let activation = input_leaf(
+            &mut program,
+            DType::FLOAT32,
+            vec![Extent::Static(k), Extent::Static(1)],
+            name,
+        );
         let product = append(
             &mut program,
             Op::Elementwise {
@@ -3947,22 +4189,53 @@ async fn staged_matvec_chain_matches_the_f64_oracle_and_reports_event_time_on_cu
     let layout = codec.block_layout().expect("a block codec");
     let weight = arbitrary_blocks(&layout, rows * k / usize::from(layout.elements), 41);
     let activations: Vec<Vec<f32>> = (0..MATVEC_CHAIN)
-        .map(|index| on_the_int8_grid(&random_vec(43 + index as u64, k).iter().map(|value| value * 4.0 - 2.0).collect::<Vec<_>>()))
+        .map(|index| {
+            on_the_int8_grid(
+                &random_vec(43 + index as u64, k)
+                    .iter()
+                    .map(|value| value * 4.0 - 2.0)
+                    .collect::<Vec<_>>(),
+            )
+        })
         .collect();
     let busy = random_vec(17, busy_extent() as usize);
     let (program, roots, names) = matvec_chain_program(rows as u32, k as u32);
     let mut named: Vec<(&str, QuantizedBlock<'_>)> = vec![
         ("busy", QuantizedBlock::Float32(&busy)),
-        ("weight", QuantizedBlock::Packed { codec, bytes: &weight }),
+        (
+            "weight",
+            QuantizedBlock::Packed {
+                codec,
+                bytes: &weight,
+            },
+        ),
     ];
-    named.extend(names.iter().zip(&activations).map(|(name, values)| (name.as_str(), QuantizedBlock::Float32(values))));
+    named.extend(
+        names
+            .iter()
+            .zip(&activations)
+            .map(|(name, values)| (name.as_str(), QuantizedBlock::Float32(values))),
+    );
     let policy = NumericPolicy::default().with_activation_quantization(true);
-    let mut plan = plan_named(Engine::Gpu, Some(GpuDriver::Cuda), &program, &[], &named, &roots, policy)
-        .expect("the matvec chain plans on cuda");
+    let mut plan = plan_named(
+        Engine::Gpu,
+        Some(GpuDriver::Cuda),
+        &program,
+        &[],
+        &named,
+        &roots,
+        policy,
+    )
+    .expect("the matvec chain plans on cuda");
     let actual = (0..timed_runs(MATVEC_RUNS))
         .map(|_| {
-            let evaluated = execute_plan_named(&mut plan, &named).expect("the matvec chain runs on cuda");
-            evaluated.get(roots[0]).expect("the first matvec is a requested output").0.to_vec()
+            let evaluated =
+                execute_plan_named(&mut plan, &named).expect("the matvec chain runs on cuda");
+            evaluated
+                .get(roots[0])
+                .expect("the first matvec is a requested output")
+                .0
+                .to_vec()
         })
         .last()
         .expect("at least one run");
@@ -3971,29 +4244,85 @@ async fn staged_matvec_chain_matches_the_f64_oracle_and_reports_event_time_on_cu
     block_layout::dequantize(&layout, &weight, &mut decoded).expect("whole blocks");
     let expected: Vec<f64> = decoded
         .chunks_exact(k)
-        .map(|row| row.iter().zip(&activations[0]).map(|(code, value)| f64::from(*code) * f64::from(*value)).sum())
+        .map(|row| {
+            row.iter()
+                .zip(&activations[0])
+                .map(|(code, value)| f64::from(*code) * f64::from(*value))
+                .sum()
+        })
         .collect();
-    let magnitude = expected.iter().fold(0.0f64, |largest, value| largest.max(value.abs()));
-    let worst = actual.iter().zip(&expected).map(|(got, want)| (f64::from(*got) - want).abs()).fold(0.0f64, f64::max);
+    let magnitude = expected
+        .iter()
+        .fold(0.0f64, |largest, value| largest.max(value.abs()));
+    let worst = actual
+        .iter()
+        .zip(&expected)
+        .map(|(got, want)| (f64::from(*got) - want).abs())
+        .fold(0.0f64, f64::max);
     assert_eq!(actual.len(), rows, "every row is compared");
-    assert!(worst / magnitude < 1e-5, "{codec:?} {rows}x{k} disagrees with the walker: worst={worst} magnitude={magnitude}");
+    assert!(
+        worst / magnitude < 1e-5,
+        "{codec:?} {rows}x{k} disagrees with the walker: worst={worst} magnitude={magnitude}"
+    );
 }
 
-fn elementwise(program: &mut Vec<Op>, body: ScalarOp, rank: u16, operands: Vec<(NodeId, &[u16])>) -> NodeId {
+fn elementwise(
+    program: &mut Vec<Op>,
+    body: ScalarOp,
+    rank: u16,
+    operands: Vec<(NodeId, &[u16])>,
+) -> NodeId {
     let operands = operands
         .into_iter()
         .map(|(node, axes)| (node, IndexMap::Affine(map::projection(rank, axes))))
         .collect();
-    append(program, Op::Elementwise { dtype: DType::FLOAT32, body, operands, name: None })
+    append(
+        program,
+        Op::Elementwise {
+            dtype: DType::FLOAT32,
+            body,
+            operands,
+            name: None,
+        },
+    )
 }
 
 fn state_update_program(rows: u32, columns: u32, heads: u32) -> (Vec<Op>, NodeId) {
     let mut program = Vec::new();
-    let state = append_input(&mut program, DType::FLOAT32, vec![Extent::Static(rows), Extent::Static(columns), Extent::Static(heads)], "state");
-    let key = append_input(&mut program, DType::FLOAT32, vec![Extent::Static(rows), Extent::Static(heads)], "key");
-    let value = append_input(&mut program, DType::FLOAT32, vec![Extent::Static(columns), Extent::Static(heads)], "value");
-    let decay = append_input(&mut program, DType::FLOAT32, vec![Extent::Static(heads)], "decay");
-    let product = elementwise(&mut program, ScalarOp::Multiply, 3, vec![(state, &[0, 1, 2]), (key, &[0, 2])]);
+    let state = append_input(
+        &mut program,
+        DType::FLOAT32,
+        vec![
+            Extent::Static(rows),
+            Extent::Static(columns),
+            Extent::Static(heads),
+        ],
+        "state",
+    );
+    let key = append_input(
+        &mut program,
+        DType::FLOAT32,
+        vec![Extent::Static(rows), Extent::Static(heads)],
+        "key",
+    );
+    let value = append_input(
+        &mut program,
+        DType::FLOAT32,
+        vec![Extent::Static(columns), Extent::Static(heads)],
+        "value",
+    );
+    let decay = append_input(
+        &mut program,
+        DType::FLOAT32,
+        vec![Extent::Static(heads)],
+        "decay",
+    );
+    let product = elementwise(
+        &mut program,
+        ScalarOp::Multiply,
+        3,
+        vec![(state, &[0, 1, 2]), (key, &[0, 2])],
+    );
     let projected = append(
         &mut program,
         Op::Reduce(Reduce {
@@ -4007,25 +4336,53 @@ fn state_update_program(rows: u32, columns: u32, heads: u32) -> (Vec<Op>, NodeId
             name: Some("projected".into()),
         }),
     );
-    let residual = elementwise(&mut program, ScalarOp::Subtract, 2, vec![(value, &[0, 1]), (projected, &[0, 1])]);
-    let decayed = elementwise(&mut program, ScalarOp::Multiply, 3, vec![(state, &[0, 1, 2]), (decay, &[2])]);
-    let outer = elementwise(&mut program, ScalarOp::Multiply, 3, vec![(key, &[0, 2]), (residual, &[1, 2])]);
-    let next = elementwise(&mut program, ScalarOp::Add, 3, vec![(decayed, &[0, 1, 2]), (outer, &[0, 1, 2])]);
+    let residual = elementwise(
+        &mut program,
+        ScalarOp::Subtract,
+        2,
+        vec![(value, &[0, 1]), (projected, &[0, 1])],
+    );
+    let decayed = elementwise(
+        &mut program,
+        ScalarOp::Multiply,
+        3,
+        vec![(state, &[0, 1, 2]), (decay, &[2])],
+    );
+    let outer = elementwise(
+        &mut program,
+        ScalarOp::Multiply,
+        3,
+        vec![(key, &[0, 2]), (residual, &[1, 2])],
+    );
+    let next = elementwise(
+        &mut program,
+        ScalarOp::Add,
+        3,
+        vec![(decayed, &[0, 1, 2]), (outer, &[0, 1, 2])],
+    );
     (program, next)
 }
 
-fn state_update_oracle(rows: usize, columns: usize, heads: usize, inputs: &[Vec<f32>; 4]) -> Vec<f64> {
+fn state_update_oracle(
+    rows: usize,
+    columns: usize,
+    heads: usize,
+    inputs: &[Vec<f32>; 4],
+) -> Vec<f64> {
     let [state, key, value, decay] = inputs;
     let at = |row: usize, column: usize, head: usize| (row * columns + column) * heads + head;
     let mut next = vec![0.0f64; rows * columns * heads];
     for column in 0..columns {
         for head in 0..heads {
             let projected: f64 = (0..rows)
-                .map(|row| f64::from(state[at(row, column, head)]) * f64::from(key[row * heads + head]))
+                .map(|row| {
+                    f64::from(state[at(row, column, head)]) * f64::from(key[row * heads + head])
+                })
                 .sum();
             let residual = f64::from(value[column * heads + head]) - projected;
             for row in 0..rows {
-                next[at(row, column, head)] = f64::from(state[at(row, column, head)]) * f64::from(decay[head])
+                next[at(row, column, head)] = f64::from(state[at(row, column, head)])
+                    * f64::from(decay[head])
                     + f64::from(key[row * heads + head]) * residual;
             }
         }
@@ -4059,32 +4416,52 @@ async fn broadcast_epilogue_state_update_over_a_strided_reduction_equals_the_f64
         .zip(&inputs)
         .map(|(name, data)| (*name, QuantizedBlock::Float32(data)))
         .collect();
-    let mut plan = plan_named(Engine::Gpu, Some(GpuDriver::Cuda), &program, &[], &named, &[next], NumericPolicy::llama_relaxed())
-        .expect("the state update plans on cuda");
+    let mut plan = plan_named(
+        Engine::Gpu,
+        Some(GpuDriver::Cuda),
+        &program,
+        &[],
+        &named,
+        &[next],
+        NumericPolicy::llama_relaxed(),
+    )
+    .expect("the state update plans on cuda");
     let identities = cuda_kernel_identities(&plan).expect("a cuda plan");
     assert!(
         identities.iter().any(|identity| identity.contains("_lm")),
         "the strided reduction must lower lane-major, got {:?}",
-        identities.iter().map(|identity| identity.lines().next()).collect::<Vec<_>>()
+        identities
+            .iter()
+            .map(|identity| identity.lines().next())
+            .collect::<Vec<_>>()
     );
     let actual = execute_plan_named(&mut plan, &named).expect("the state update runs on cuda");
 
     let expected = state_update_oracle(rows, columns, heads, &inputs);
-    let magnitude = expected.iter().fold(0.0f64, |largest, value| largest.max(value.abs()));
+    let magnitude = expected
+        .iter()
+        .fold(0.0f64, |largest, value| largest.max(value.abs()));
     let worst = actual
         .root()
         .iter()
         .zip(&expected)
         .map(|(got, want)| (f64::from(*got) - want).abs())
         .fold(0.0f64, f64::max);
-    assert_eq!(actual.root().len(), expected.len(), "every state element is compared");
-    assert!(worst / magnitude < 1e-4, "lane-major state update disagrees with the oracle: worst={worst} magnitude={magnitude}");
+    assert_eq!(
+        actual.root().len(),
+        expected.len(),
+        "every state element is compared"
+    );
+    assert!(
+        worst / magnitude < 1e-4,
+        "lane-major state update disagrees with the oracle: worst={worst} magnitude={magnitude}"
+    );
 }
 
 mod pooled_intermediates {
     use omega::CudaDriver;
-    use proxima_tensor::{Extent, NodeId, QuantizedBlock};
     use proxima_numeric::{DType, NumericPolicy};
+    use proxima_tensor::{Extent, NodeId, QuantizedBlock};
 
     use super::{append_input, append_matmul, random_vec};
     use omega::backend::{Engine, execute_plan_named, plan_named};
@@ -4103,7 +4480,12 @@ mod pooled_intermediates {
             "x",
         );
         for link in 0..CHAIN {
-            let weight = append_input(&mut program, DType::FLOAT32, square.clone(), &format!("w{link}"));
+            let weight = append_input(
+                &mut program,
+                DType::FLOAT32,
+                square.clone(),
+                &format!("w{link}"),
+            );
             activation = append_matmul(&mut program, activation, weight, ROWS, WIDTH, WIDTH);
         }
         (program, activation)
@@ -4135,15 +4517,32 @@ mod pooled_intermediates {
                 .map(|(name, values)| (name.as_str(), QuantizedBlock::Float32(values))),
         );
 
-        let mut cpu_plan = plan_named(Engine::Cpu, None, &program, &[], &named, &[root], NumericPolicy::default())
-            .expect("cpu plans the matmul chain");
-        let expected = execute_plan_named(&mut cpu_plan, &named).expect("cpu runs the matmul chain");
+        let mut cpu_plan = plan_named(
+            Engine::Cpu,
+            None,
+            &program,
+            &[],
+            &named,
+            &[root],
+            NumericPolicy::default(),
+        )
+        .expect("cpu plans the matmul chain");
+        let expected =
+            execute_plan_named(&mut cpu_plan, &named).expect("cpu runs the matmul chain");
 
         let driver = CudaDriver::new(0).expect("a real cuda device");
         let mut plan = driver
-            .plan(&program, &[], &[root], NumericPolicy::default().with_flash_narrowing(true), &named)
+            .plan(
+                &program,
+                &[],
+                &[root],
+                NumericPolicy::default().with_flash_narrowing(true),
+                &named,
+            )
             .expect("cuda plans the matmul chain");
-        let actual = plan.execute_named(&named, None).expect("cuda runs the matmul chain");
+        let actual = plan
+            .execute_named(&named, None)
+            .expect("cuda runs the matmul chain");
 
         let inputs = 1 + CHAIN as u64;
         let uniforms_and_unpooled_intermediates = 2 * CHAIN as u64;
@@ -4159,13 +4558,21 @@ mod pooled_intermediates {
             .zip(expected.root())
             .map(|(got, want)| (got - want).abs() / want.abs().max(1e-6))
             .fold(0.0f32, f32::max);
-        assert_eq!(actual.root().len(), (ROWS * WIDTH) as usize, "degenerate gate: output compared");
-        assert!(worst < 1e-4, "pooled chain diverges from cpu: worst relative {worst}");
+        assert_eq!(
+            actual.root().len(),
+            (ROWS * WIDTH) as usize,
+            "degenerate gate: output compared"
+        );
+        assert!(
+            worst < 1e-4,
+            "pooled chain diverges from cpu: worst relative {worst}"
+        );
     }
 
     #[cfg(feature = "instrument")]
     #[test]
-    fn the_op_timed_execute_returns_one_record_per_launched_op_in_plan_order_with_the_same_result() {
+    fn the_op_timed_execute_returns_one_record_per_launched_op_in_plan_order_with_the_same_result()
+    {
         let (program, root) = chain_program();
         let activation = random_vec(7, (ROWS * WIDTH) as usize);
         let weights = weights();
@@ -4180,26 +4587,56 @@ mod pooled_intermediates {
         );
         let driver = CudaDriver::new(0).expect("a real cuda device");
         let mut plan = driver
-            .plan(&program, &[], &[root], NumericPolicy::default().with_flash_narrowing(true), &named)
+            .plan(
+                &program,
+                &[],
+                &[root],
+                NumericPolicy::default().with_flash_narrowing(true),
+                &named,
+            )
             .expect("cuda plans the matmul chain");
-        let untimed = plan.execute_named(&named, None).expect("cuda runs the matmul chain");
+        let untimed = plan
+            .execute_named(&named, None)
+            .expect("cuda runs the matmul chain");
         let launched = plan.kernel_launches().len();
 
         let (timed, timings) = plan
             .execute_named_op_timed(&named, None)
             .expect("cuda runs the matmul chain with per-launch events");
 
-        assert!(launched >= CHAIN, "degenerate gate: the chain must launch at least one kernel per link, got {launched}");
+        assert!(
+            launched >= CHAIN,
+            "degenerate gate: the chain must launch at least one kernel per link, got {launched}"
+        );
         assert_eq!(timings.len(), launched, "one timing record per launched op");
         assert!(
-            timings.windows(2).all(|pair| pair[0].node.0 < pair[1].node.0),
+            timings
+                .windows(2)
+                .all(|pair| pair[0].node.0 < pair[1].node.0),
             "records follow plan order: {:?}",
-            timings.iter().map(|timing| timing.node.0).collect::<Vec<_>>()
+            timings
+                .iter()
+                .map(|timing| timing.node.0)
+                .collect::<Vec<_>>()
         );
-        assert_eq!(timings.last().map(|timing| timing.node), Some(root), "the last launched op is the chain root");
-        assert!(timings.iter().all(|timing| !timing.extents.is_empty()), "every record carries its op extents");
-        assert!(timings.iter().map(|timing| timing.gpu_ns).sum::<u64>() > 0, "events measured some GPU time");
-        assert_eq!(timed.root(), untimed.root(), "timing the launches must not change the result");
+        assert_eq!(
+            timings.last().map(|timing| timing.node),
+            Some(root),
+            "the last launched op is the chain root"
+        );
+        assert!(
+            timings.iter().all(|timing| !timing.extents.is_empty()),
+            "every record carries its op extents"
+        );
+        assert!(
+            timings.iter().map(|timing| timing.gpu_ns).sum::<u64>() > 0,
+            "events measured some GPU time"
+        );
+        assert_eq!(
+            timed.root(),
+            untimed.root(),
+            "timing the launches must not change the result"
+        );
     }
 }
 
@@ -4237,7 +4674,9 @@ fn attention_oracle(
                 let mixed: f64 = weights
                     .iter()
                     .enumerate()
-                    .map(|(key, weight)| weight * f64::from(values[key * heads * head_dim + kv * head_dim + d]))
+                    .map(|(key, weight)| {
+                        weight * f64::from(values[key * heads * head_dim + kv * head_dim + d])
+                    })
                     .sum();
                 out[(row * query_heads + head) * head_dim + d] = mixed / total;
             }
@@ -4261,18 +4700,31 @@ fn attention_uniform_bytes(op: &proxima_tensor::BoundOp) -> Vec<u8> {
     };
     let mut words = vec![(query_rows * kv_heads * query_groups) as i64];
     if *query_rows > 1 {
-        words.extend([*new_key_rows as i64, *new_upper_inclusive, *cached_lower_inclusive]);
+        words.extend([
+            *new_key_rows as i64,
+            *new_upper_inclusive,
+            *cached_lower_inclusive,
+        ]);
     }
     words.iter().flat_map(|word| word.to_ne_bytes()).collect()
 }
 
-fn causal_attention_kind(rows: u64, heads: u64, groups: u64, head_dim: u64) -> proxima_tensor::BoundOpKind {
+fn causal_attention_kind(
+    rows: u64,
+    heads: u64,
+    groups: u64,
+    head_dim: u64,
+) -> proxima_tensor::BoundOpKind {
     proxima_tensor::BoundOpKind::CachedAttention {
         operands: (0..8)
             .map(|index| {
                 (
                     NodeId(index),
-                    proxima_tensor::Layout { base: 0, strides: vec![1_i64].into() },
+                    proxima_tensor::Layout {
+                        base: 0,
+                        strides: vec![1_i64].into(),
+                    },
+                    None,
                     None,
                 )
             })
@@ -4288,7 +4740,8 @@ fn causal_attention_kind(rows: u64, heads: u64, groups: u64, head_dim: u64) -> p
         cached_lower_inclusive: i64::MIN,
         new_upper_inclusive: 0,
         arithmetic: proxima_tensor::CachedAttentionArithmetic::OnlineF32,
-        attention_sink: false, planes: proxima_tensor::bind::ScorePlanes::Paired,
+        attention_sink: false,
+        planes: proxima_tensor::bind::ScorePlanes::Paired,
     }
 }
 
@@ -4322,8 +4775,10 @@ async fn cuda_cached_attention_matches_f64_oracle_with_causal_mask(
         dtype: DType::FLOAT32,
         extents: vec![rows as u64, heads as u64, groups as u64, head_dim as u64],
         kind: causal_attention_kind(rows as u64, heads as u64, groups as u64, head_dim as u64),
+        reduce_admits_tree: false,
+        reduce_folds_as_tree: false,
     };
-    let kernel = omega::emit_cuda(&op, &std::collections::BTreeMap::new()).expect("attention emits");
+    let kernel = omega::emit_cuda(&op).expect("attention emits");
     let driver = omega::CudaDriver::new(0).expect("a real cuda device");
     let mut arena = driver.new_arena();
     let dummy = [0.0_f32];
@@ -4331,12 +4786,22 @@ async fn cuda_cached_attention_matches_f64_oracle_with_causal_mask(
         &planes[0], &planes[1], &dummy, &dummy, &planes[2], &planes[3], &dummy, &planes[4],
     ];
     for (index, values) in order.iter().enumerate() {
-        driver.upload_f32(&mut arena, NodeId(index as u32), op.dtype, values).expect("input uploads");
+        driver
+            .upload_f32(&mut arena, NodeId(index as u32), op.dtype, values)
+            .expect("input uploads");
     }
     driver
-        .launch_f32_persistent_sized(&mut arena, &kernel, op.dtype, &attention_uniform_bytes(&op), rows * query_heads * head_dim)
+        .launch_f32_persistent_sized(
+            &mut arena,
+            &kernel,
+            op.dtype,
+            &attention_uniform_bytes(&op),
+            rows * query_heads * head_dim,
+        )
         .expect("attention launches");
-    let actual = driver.read_f32(&arena, NodeId(8)).expect("output reads back");
+    let actual = driver
+        .read_f32(&arena, NodeId(8))
+        .expect("output reads back");
 
     let expected = attention_oracle(rows, heads, groups, head_dim, &planes);
     let worst = actual
@@ -4346,7 +4811,10 @@ async fn cuda_cached_attention_matches_f64_oracle_with_causal_mask(
         .fold(0.0, f64::max);
     eprintln!("attention parity rows={rows} heads={heads} groups={groups} worst_abs={worst}");
     assert_eq!(actual.len(), expected.len());
-    assert!(worst < 1e-4, "rows={rows}: worst abs error {worst} vs f64 oracle");
+    assert!(
+        worst < 1e-4,
+        "rows={rows}: worst abs error {worst} vs f64 oracle"
+    );
 }
 
 fn decode_attention_kind(
@@ -4370,7 +4838,11 @@ fn decode_attention_kind(
             .map(|index| {
                 (
                     NodeId(index),
-                    proxima_tensor::Layout { base: 0, strides: vec![1_i64].into() },
+                    proxima_tensor::Layout {
+                        base: 0,
+                        strides: vec![1_i64].into(),
+                    },
+                    None,
                     None,
                 )
             })
@@ -4386,7 +4858,8 @@ fn decode_attention_kind(
         cached_lower_inclusive,
         new_upper_inclusive,
         arithmetic: proxima_tensor::CachedAttentionArithmetic::OnlineF32,
-        attention_sink: false, planes: proxima_tensor::bind::ScorePlanes::Paired,
+        attention_sink: false,
+        planes: proxima_tensor::bind::ScorePlanes::Paired,
     }
 }
 
@@ -4398,7 +4871,15 @@ fn decode_attention_oracle(
     planes: &[Vec<f32>; 7],
 ) -> Vec<f64> {
     let pair = head_dim / 2;
-    let [query_low, query_high, cached_low, cached_high, new_low, new_high, cached_values] = planes;
+    let [
+        query_low,
+        query_high,
+        cached_low,
+        cached_high,
+        new_low,
+        new_high,
+        cached_values,
+    ] = planes;
     let scale = 1.0 / (head_dim as f64).sqrt();
     let mut out = vec![0.0; heads * groups * head_dim];
     for head in 0..heads * groups {
@@ -4408,11 +4889,15 @@ fn decode_attention_oracle(
                 .map(|d| {
                     let q = head * pair + d;
                     let (low, high) = if key < cached {
-                        (cached_low[key * heads * pair + kv * pair + d], cached_high[key * heads * pair + kv * pair + d])
+                        (
+                            cached_low[key * heads * pair + kv * pair + d],
+                            cached_high[key * heads * pair + kv * pair + d],
+                        )
                     } else {
                         (new_low[kv * pair + d], new_high[kv * pair + d])
                     };
-                    f64::from(query_low[q]) * f64::from(low) + f64::from(query_high[q]) * f64::from(high)
+                    f64::from(query_low[q]) * f64::from(low)
+                        + f64::from(query_high[q]) * f64::from(high)
                 })
                 .sum::<f64>()
                 * scale
@@ -4464,32 +4949,63 @@ async fn cuda_split_decode_attention_matches_f64_oracle(#[case] cached: usize) {
         dtype: DType::FLOAT32,
         extents: vec![1, heads as u64, groups as u64, head_dim as u64],
         kind: decode_attention_kind(cached as u64, heads as u64, groups as u64, head_dim as u64),
+        reduce_admits_tree: false,
+        reduce_folds_as_tree: false,
     };
-    let packed = std::collections::BTreeMap::new();
-    let device = omega::EmitDevice { multiprocessors: 36 };
-    let kernel = omega::emit_cuda_on_device(&op, &packed, NumericPolicy::default(), device)
+    let device = omega::EmitDevice {
+        multiprocessors: 36,
+    };
+    let kernel = omega::emit_cuda_on_device(&op, NumericPolicy::default(), device)
         .expect("decode attention emits for a known device");
-    let unsplit = omega::emit_cuda(&op, &packed).expect("decode attention emits for an unknown device");
-    assert_eq!(kernel.prologue.len(), 1, "a known device splits the key range");
-    assert!(unsplit.prologue.is_empty(), "an unknown device keeps one block per vector");
+    let unsplit = omega::emit_cuda(&op).expect("decode attention emits for an unknown device");
+    assert_eq!(
+        kernel.prologue.len(),
+        1,
+        "a known device splits the key range"
+    );
+    assert!(
+        unsplit.prologue.is_empty(),
+        "an unknown device keeps one block per vector"
+    );
     let driver = omega::CudaDriver::new(0).expect("a real cuda device");
     let mut arena = driver.new_arena();
     let new_value = &planes[6][cached * heads * head_dim..];
     let bound = [cached as f32];
     let dummy = [0.0_f32];
     let order: [&[f32]; 9] = [
-        &planes[0], &planes[1], &planes[2], &planes[3], &planes[4], &planes[5],
-        &planes[6][..cached.max(1) * heads * head_dim], new_value, &bound,
+        &planes[0],
+        &planes[1],
+        &planes[2],
+        &planes[3],
+        &planes[4],
+        &planes[5],
+        &planes[6][..cached.max(1) * heads * head_dim],
+        new_value,
+        &bound,
     ];
     for (index, values) in order.iter().enumerate() {
-        let values = if values.is_empty() { &dummy[..] } else { values };
-        driver.upload_f32(&mut arena, NodeId(index as u32), op.dtype, values).expect("input uploads");
+        let values = if values.is_empty() {
+            &dummy[..]
+        } else {
+            values
+        };
+        driver
+            .upload_f32(&mut arena, NodeId(index as u32), op.dtype, values)
+            .expect("input uploads");
     }
     let vectors = query_heads as i64;
     driver
-        .launch_f32_persistent_sized(&mut arena, &kernel, op.dtype, &vectors.to_ne_bytes(), query_heads * head_dim)
+        .launch_f32_persistent_sized(
+            &mut arena,
+            &kernel,
+            op.dtype,
+            &vectors.to_ne_bytes(),
+            query_heads * head_dim,
+        )
         .expect("split attention launches");
-    let actual = driver.read_f32(&arena, NodeId(20)).expect("output reads back");
+    let actual = driver
+        .read_f32(&arena, NodeId(20))
+        .expect("output reads back");
 
     let expected = decode_attention_oracle(cached, heads, groups, head_dim, &planes);
     let worst = actual
@@ -4499,7 +5015,10 @@ async fn cuda_split_decode_attention_matches_f64_oracle(#[case] cached: usize) {
         .fold(0.0, f64::max);
     eprintln!("split decode attention cached={cached} worst_abs={worst}");
     assert_eq!(actual.len(), expected.len());
-    assert!(worst < 1e-4, "cached={cached}: worst abs error {worst} vs f64 oracle");
+    assert!(
+        worst < 1e-4,
+        "cached={cached}: worst abs error {worst} vs f64 oracle"
+    );
 }
 
 struct PrefillAttentionShape {
@@ -4514,7 +5033,14 @@ struct PrefillAttentionShape {
 const PREFILL_PLANE_COUNT: usize = 11;
 
 fn prefill_attention_kind(shape: &PrefillAttentionShape) -> proxima_tensor::BoundOpKind {
-    let PrefillAttentionShape { cached, rows, heads, groups, head_dim, rotary_dim } = *shape;
+    let PrefillAttentionShape {
+        cached,
+        rows,
+        heads,
+        groups,
+        head_dim,
+        rotary_dim,
+    } = *shape;
     let proxima_tensor::BoundOpKind::CachedAttention {
         cached_lower_inclusive,
         new_upper_inclusive,
@@ -4525,13 +5051,21 @@ fn prefill_attention_kind(shape: &PrefillAttentionShape) -> proxima_tensor::Boun
         unreachable!("causal_attention_kind builds a CachedAttention kind");
     };
     let base_count = if cached == 0 { 8 } else { 9 };
-    let operand_count = if rotary_dim < head_dim { base_count + 3 } else { base_count };
+    let operand_count = if rotary_dim < head_dim {
+        base_count + 3
+    } else {
+        base_count
+    };
     proxima_tensor::BoundOpKind::CachedAttention {
         operands: (0..operand_count)
             .map(|index| {
                 (
                     NodeId(index),
-                    proxima_tensor::Layout { base: 0, strides: vec![1_i64].into() },
+                    proxima_tensor::Layout {
+                        base: 0,
+                        strides: vec![1_i64].into(),
+                    },
+                    None,
                     None,
                 )
             })
@@ -4547,18 +5081,29 @@ fn prefill_attention_kind(shape: &PrefillAttentionShape) -> proxima_tensor::Boun
         cached_lower_inclusive,
         new_upper_inclusive,
         arithmetic: proxima_tensor::CachedAttentionArithmetic::OnlineF32,
-        attention_sink: false, planes: proxima_tensor::bind::ScorePlanes::Paired,
+        attention_sink: false,
+        planes: proxima_tensor::bind::ScorePlanes::Paired,
     }
 }
 
 fn prefill_attention_planes(shape: &PrefillAttentionShape) -> [Vec<f32>; PREFILL_PLANE_COUNT] {
-    let PrefillAttentionShape { cached, rows, heads, groups, head_dim, rotary_dim } = *shape;
+    let PrefillAttentionShape {
+        cached,
+        rows,
+        heads,
+        groups,
+        head_dim,
+        rotary_dim,
+    } = *shape;
     let pair = rotary_dim / 2;
     let pass = head_dim - rotary_dim;
     let query_heads = heads * groups;
     let kept = cached.max(1);
     let spread = |seed: u64, count: usize| -> Vec<f32> {
-        random_vec(seed, count).into_iter().map(|value| value * 4.0 - 2.0).collect()
+        random_vec(seed, count)
+            .into_iter()
+            .map(|value| value * 4.0 - 2.0)
+            .collect()
     };
     [
         spread(31, rows * query_heads * pair),
@@ -4575,8 +5120,18 @@ fn prefill_attention_planes(shape: &PrefillAttentionShape) -> [Vec<f32>; PREFILL
     ]
 }
 
-fn prefill_attention_oracle(shape: &PrefillAttentionShape, planes: &[Vec<f32>; PREFILL_PLANE_COUNT]) -> Vec<f64> {
-    let PrefillAttentionShape { cached, rows, heads, groups, head_dim, rotary_dim } = *shape;
+fn prefill_attention_oracle(
+    shape: &PrefillAttentionShape,
+    planes: &[Vec<f32>; PREFILL_PLANE_COUNT],
+) -> Vec<f64> {
+    let PrefillAttentionShape {
+        cached,
+        rows,
+        heads,
+        groups,
+        head_dim,
+        rotary_dim,
+    } = *shape;
     let pair = rotary_dim / 2;
     let pass = head_dim - rotary_dim;
     let query_heads = heads * groups;
@@ -4615,7 +5170,10 @@ fn prefill_attention_oracle(shape: &PrefillAttentionShape, planes: &[Vec<f32>; P
                     })
                     .sum();
                 let passed: f64 = (0..pass)
-                    .map(|d| f64::from(query_pass[query_pass_base + d]) * f64::from(key_pass[pass_base + d]))
+                    .map(|d| {
+                        f64::from(query_pass[query_pass_base + d])
+                            * f64::from(key_pass[pass_base + d])
+                    })
                     .sum();
                 (rotated + passed) * scale
             };
@@ -4657,7 +5215,14 @@ fn run_prefill_attention(
     policy: NumericPolicy,
     score_planes: proxima_tensor::bind::ScorePlanes,
 ) -> (Vec<f32>, String, String) {
-    let PrefillAttentionShape { cached, rows, heads, groups, head_dim, rotary_dim } = *shape;
+    let PrefillAttentionShape {
+        cached,
+        rows,
+        heads,
+        groups,
+        head_dim,
+        rotary_dim,
+    } = *shape;
     let query_heads = heads * groups;
     let mut kind = prefill_attention_kind(shape);
     if let proxima_tensor::BoundOpKind::CachedAttention { planes, .. } = &mut kind {
@@ -4668,42 +5233,95 @@ fn run_prefill_attention(
         dtype: DType::FLOAT32,
         extents: vec![rows as u64, heads as u64, groups as u64, head_dim as u64],
         kind,
+        reduce_admits_tree: false,
+        reduce_folds_as_tree: false,
     };
-    let kernel = omega::emit_cuda_with_policy(&op, &std::collections::BTreeMap::new(), policy).expect("attention emits");
+    let kernel = omega::emit_cuda_with_policy(&op, policy).expect("attention emits");
     let driver = omega::CudaDriver::new(0).expect("a real cuda device");
     let mut arena = driver.new_arena();
     let dummy = [0.0_f32];
     let bound = [cached as f32];
-    let [query_low, query_high, cached_low, cached_high, new_low, new_high, cached_values, new_values, query_pass, cached_pass, new_pass] = planes;
+    let [
+        query_low,
+        query_high,
+        cached_low,
+        cached_high,
+        new_low,
+        new_high,
+        cached_values,
+        new_values,
+        query_pass,
+        cached_pass,
+        new_pass,
+    ] = planes;
     let whole_query = join_pair_planes(query_low, query_high, rotary_dim / 2);
     let whole_key = join_pair_planes(new_low, new_high, rotary_dim / 2);
     let mut order: Vec<&[f32]> = if score_planes == proxima_tensor::bind::ScorePlanes::Whole {
-        assert!(cached == 0 && rotary_dim == head_dim, "whole planes carry no cache and no pass-through dims");
-        vec![&whole_query, &dummy, &dummy, &dummy, &whole_key, &dummy, &dummy, new_values]
+        assert!(
+            cached == 0 && rotary_dim == head_dim,
+            "whole planes carry no cache and no pass-through dims"
+        );
+        vec![
+            &whole_query,
+            &dummy,
+            &dummy,
+            &dummy,
+            &whole_key,
+            &dummy,
+            &dummy,
+            new_values,
+        ]
     } else if cached == 0 {
-        vec![query_low, query_high, &dummy, &dummy, new_low, new_high, &dummy, new_values]
+        vec![
+            query_low, query_high, &dummy, &dummy, new_low, new_high, &dummy, new_values,
+        ]
     } else {
-        vec![query_low, query_high, cached_low, cached_high, new_low, new_high, cached_values, new_values]
+        vec![
+            query_low,
+            query_high,
+            cached_low,
+            cached_high,
+            new_low,
+            new_high,
+            cached_values,
+            new_values,
+        ]
     };
     if cached > 0 {
         order.push(&bound);
     }
     if rotary_dim < head_dim {
         let cached_pass_plane: &[f32] = if cached == 0 { &dummy } else { cached_pass };
-        order.extend([query_pass.as_slice(), cached_pass_plane, new_pass.as_slice()]);
+        order.extend([
+            query_pass.as_slice(),
+            cached_pass_plane,
+            new_pass.as_slice(),
+        ]);
     }
     for (index, values) in order.iter().enumerate() {
-        driver.upload_f32(&mut arena, NodeId(index as u32), op.dtype, values).expect("input uploads");
+        driver
+            .upload_f32(&mut arena, NodeId(index as u32), op.dtype, values)
+            .expect("input uploads");
     }
     driver
-        .launch_f32_persistent_sized(&mut arena, &kernel, op.dtype, &attention_uniform_bytes(&op), rows * query_heads * head_dim)
+        .launch_f32_persistent_sized(
+            &mut arena,
+            &kernel,
+            op.dtype,
+            &attention_uniform_bytes(&op),
+            rows * query_heads * head_dim,
+        )
         .expect("attention launches");
-    let actual = driver.read_f32(&arena, NodeId(30)).expect("output reads back");
+    let actual = driver
+        .read_f32(&arena, NodeId(30))
+        .expect("output reads back");
     (actual, kernel.entry.clone(), kernel.source.clone())
 }
 
 fn peak_relative_diff(actual: &[f32], expected: &[f64]) -> f64 {
-    let peak = expected.iter().fold(0.0f64, |largest, value| largest.max(value.abs()));
+    let peak = expected
+        .iter()
+        .fold(0.0f64, |largest, value| largest.max(value.abs()));
     let worst = actual
         .iter()
         .zip(expected)
@@ -4745,27 +5363,70 @@ async fn mma_prefill_attention_matches_the_fp16_rounded_f64_oracle_on_cuda(
     #[case] head_dim: usize,
     #[case] rotary_dim: usize,
 ) {
-    let shape = PrefillAttentionShape { cached, rows, heads, groups, head_dim, rotary_dim };
-    assert_mma_attention_matches_the_rounded_oracle(&shape, proxima_tensor::bind::ScorePlanes::Paired);
+    let shape = PrefillAttentionShape {
+        cached,
+        rows,
+        heads,
+        groups,
+        head_dim,
+        rotary_dim,
+    };
+    assert_mma_attention_matches_the_rounded_oracle(
+        &shape,
+        proxima_tensor::bind::ScorePlanes::Paired,
+    );
 }
 
-fn assert_mma_attention_matches_the_rounded_oracle(shape: &PrefillAttentionShape, score_planes: proxima_tensor::bind::ScorePlanes) {
-    let PrefillAttentionShape { cached, rows, heads, groups, head_dim, rotary_dim } = *shape;
+fn assert_mma_attention_matches_the_rounded_oracle(
+    shape: &PrefillAttentionShape,
+    score_planes: proxima_tensor::bind::ScorePlanes,
+) {
+    let PrefillAttentionShape {
+        cached,
+        rows,
+        heads,
+        groups,
+        head_dim,
+        rotary_dim,
+    } = *shape;
     let planes = prefill_attention_planes(shape);
-    let rounded: [Vec<f32>; PREFILL_PLANE_COUNT] = planes.each_ref().map(|plane| round_through_fp16(plane));
-    let policy = NumericPolicy::bit_exact().with_reassociation(true).with_activation_quantization(true).with_reciprocal_activation_scale_above_rows(llama_reciprocal_above_rows()).with_activation_scale_arithmetic(llama_scale_arithmetic());
+    let rounded: [Vec<f32>; PREFILL_PLANE_COUNT] =
+        planes.each_ref().map(|plane| round_through_fp16(plane));
+    let policy = NumericPolicy::bit_exact()
+        .with_reassociation(true)
+        .with_input_rounding(true)
+        .with_reciprocal_activation_scale_above_rows(llama_reciprocal_above_rows())
+        .with_activation_scale_arithmetic(llama_scale_arithmetic());
 
     let (actual, entry, source) = run_prefill_attention(shape, &planes, policy, score_planes);
-    assert!(entry.contains("_mma16x8x8h"), "policy-on prefill attention did not take the mma kernel: {entry}");
+    assert!(
+        entry.contains("_mma16x8x8h"),
+        "policy-on prefill attention did not take the mma kernel: {entry}"
+    );
     let whole = score_planes == proxima_tensor::bind::ScorePlanes::Whole;
-    assert_eq!(entry.contains("_wp"), whole, "the launched identity must carry the whole-plane token exactly when the planes are whole: {entry}");
-    assert!(source.contains("mma_m16n8k8("), "policy-on prefill attention source carries no mma instruction");
+    assert_eq!(
+        entry.contains("_wp"),
+        whole,
+        "the launched identity must carry the whole-plane token exactly when the planes are whole: {entry}"
+    );
+    assert!(
+        source.contains("mma_m16n8k8("),
+        "policy-on prefill attention source carries no mma instruction"
+    );
 
     let against_rounded = peak_relative_diff(&actual, &prefill_attention_oracle(shape, &rounded));
     let against_unrounded = peak_relative_diff(&actual, &prefill_attention_oracle(shape, &planes));
-    eprintln!("mma attention cached={cached} rows={rows} heads={heads} groups={groups} head_dim={head_dim} rotary={rotary_dim} rounded={against_rounded} unrounded={against_unrounded}");
-    assert!(actual.iter().all(|value| value.is_finite()), "mma attention produced a non-finite value");
-    assert!(against_rounded < 2e-5, "cached={cached} rows={rows} head_dim={head_dim}: {against_rounded} of peak vs the fp16-rounded f64 oracle");
+    eprintln!(
+        "mma attention cached={cached} rows={rows} heads={heads} groups={groups} head_dim={head_dim} rotary={rotary_dim} rounded={against_rounded} unrounded={against_unrounded}"
+    );
+    assert!(
+        actual.iter().all(|value| value.is_finite()),
+        "mma attention produced a non-finite value"
+    );
+    assert!(
+        against_rounded < 2e-5,
+        "cached={cached} rows={rows} head_dim={head_dim}: {against_rounded} of peak vs the fp16-rounded f64 oracle"
+    );
     assert!(
         against_unrounded > 2.0 * against_rounded,
         "degenerate control: output matches the unrounded inputs ({against_unrounded}) as tightly as the rounded ones ({against_rounded})"
@@ -4781,30 +5442,56 @@ async fn whole_plane_attention_takes_the_tensor_core_body_and_matches_the_rounde
     #[case] heads: usize,
     #[case] head_dim: usize,
 ) {
-    let shape = PrefillAttentionShape { cached: 0, rows, heads, groups: 1, head_dim, rotary_dim: head_dim };
-    assert_mma_attention_matches_the_rounded_oracle(&shape, proxima_tensor::bind::ScorePlanes::Whole);
+    let shape = PrefillAttentionShape {
+        cached: 0,
+        rows,
+        heads,
+        groups: 1,
+        head_dim,
+        rotary_dim: head_dim,
+    };
+    assert_mma_attention_matches_the_rounded_oracle(
+        &shape,
+        proxima_tensor::bind::ScorePlanes::Whole,
+    );
 }
 
 #[proxima::test]
 #[case::head_dim_128(128)]
 #[case::head_dim_64(64)]
-async fn exact_policy_keeps_the_f32_prefill_attention_kernel_and_mma_stays_off(#[case] head_dim: usize) {
-    let shape = PrefillAttentionShape { cached: 0, rows: 37, heads: 2, groups: 2, head_dim, rotary_dim: head_dim };
+async fn exact_policy_keeps_the_f32_prefill_attention_kernel_and_mma_stays_off(
+    #[case] head_dim: usize,
+) {
+    let shape = PrefillAttentionShape {
+        cached: 0,
+        rows: 37,
+        heads: 2,
+        groups: 2,
+        head_dim,
+        rotary_dim: head_dim,
+    };
     let op = proxima_tensor::BoundOp {
         node: NodeId(30),
         dtype: DType::FLOAT32,
         extents: vec![37, 2, 2, head_dim as u64],
         kind: prefill_attention_kind(&shape),
+        reduce_admits_tree: false,
+        reduce_folds_as_tree: false,
     };
     let exact = NumericPolicy::bit_exact().with_reassociation(true);
-    let kernel = omega::emit_cuda_with_policy(&op, &std::collections::BTreeMap::new(), exact).expect("exact attention emits");
+    let kernel = omega::emit_cuda_with_policy(&op, exact).expect("exact attention emits");
     assert!(
         !kernel.entry.contains("_mma16x8x8h") && !kernel.source.contains("mma_m16n8k8("),
         "policy-off prefill attention must keep the f32 kernel: {}",
         kernel.entry
     );
     let tiled = kernel.entry.contains("_tq");
-    assert_eq!(tiled, head_dim == 128, "the f32 tiled kernel serves only head_dim 128: {}", kernel.entry);
+    assert_eq!(
+        tiled,
+        head_dim == 128,
+        "the f32 tiled kernel serves only head_dim 128: {}",
+        kernel.entry
+    );
 }
 
 #[proxima::test]
@@ -4813,8 +5500,18 @@ async fn exact_policy_keeps_the_f32_prefill_attention_kernel_and_mma_stays_off(#
 #[case::one_row_past_two_tiles_cached(300, 33)]
 #[case::two_rows_past_two_tiles_cached(300, 34)]
 #[case::full_tile_control(300, 32)]
-async fn tiled_prefill_attention_never_stores_past_the_last_query_row(#[case] cached: usize, #[case] rows: usize) {
-    let shape = PrefillAttentionShape { cached, rows, heads: 1, groups: 2, head_dim: 128, rotary_dim: 128 };
+async fn tiled_prefill_attention_never_stores_past_the_last_query_row(
+    #[case] cached: usize,
+    #[case] rows: usize,
+) {
+    let shape = PrefillAttentionShape {
+        cached,
+        rows,
+        heads: 1,
+        groups: 2,
+        head_dim: 128,
+        rotary_dim: 128,
+    };
     let planes = prefill_attention_planes(&shape);
     let row_width = shape.heads * shape.groups * shape.head_dim;
     let padded_rows = rows.div_ceil(16) * 16 + 16;
@@ -4823,34 +5520,83 @@ async fn tiled_prefill_attention_never_stores_past_the_last_query_row(#[case] ca
         dtype: DType::FLOAT32,
         extents: vec![rows as u64, 1, 2, 128],
         kind: prefill_attention_kind(&shape),
+        reduce_admits_tree: false,
+        reduce_folds_as_tree: false,
     };
     let exact = NumericPolicy::bit_exact().with_reassociation(true);
-    let kernel = omega::emit_cuda_with_policy(&op, &std::collections::BTreeMap::new(), exact).expect("tiled attention emits");
-    assert!(kernel.entry.contains("_tq16"), "exact policy at head_dim 128 and two groups takes the 16-row tiled body: {}", kernel.entry);
+    let kernel = omega::emit_cuda_with_policy(&op, exact).expect("tiled attention emits");
+    assert!(
+        kernel.entry.contains("_tq16"),
+        "exact policy at head_dim 128 and two groups takes the 16-row tiled body: {}",
+        kernel.entry
+    );
     let driver = omega::CudaDriver::new(0).expect("a real cuda device");
     let mut arena = driver.new_arena();
     let dummy = [0.0_f32];
     let bound = [cached as f32];
-    let [query_low, query_high, cached_low, cached_high, new_low, new_high, cached_values, new_values, ..] = &planes;
+    let [
+        query_low,
+        query_high,
+        cached_low,
+        cached_high,
+        new_low,
+        new_high,
+        cached_values,
+        new_values,
+        ..,
+    ] = &planes;
     let order: Vec<&[f32]> = if cached == 0 {
-        vec![query_low, query_high, &dummy, &dummy, new_low, new_high, &dummy, new_values]
+        vec![
+            query_low, query_high, &dummy, &dummy, new_low, new_high, &dummy, new_values,
+        ]
     } else {
-        vec![query_low, query_high, cached_low, cached_high, new_low, new_high, cached_values, new_values, &bound]
+        vec![
+            query_low,
+            query_high,
+            cached_low,
+            cached_high,
+            new_low,
+            new_high,
+            cached_values,
+            new_values,
+            &bound,
+        ]
     };
     for (index, values) in order.iter().enumerate() {
-        driver.upload_f32(&mut arena, NodeId(index as u32), op.dtype, values).expect("input uploads");
+        driver
+            .upload_f32(&mut arena, NodeId(index as u32), op.dtype, values)
+            .expect("input uploads");
     }
 
     driver
-        .launch_f32_persistent_sized(&mut arena, &kernel, op.dtype, &attention_uniform_bytes(&op), padded_rows * row_width)
+        .launch_f32_persistent_sized(
+            &mut arena,
+            &kernel,
+            op.dtype,
+            &attention_uniform_bytes(&op),
+            padded_rows * row_width,
+        )
         .expect("tiled attention launches");
-    let actual = driver.read_f32(&arena, NodeId(30)).expect("output reads back");
+    let actual = driver
+        .read_f32(&arena, NodeId(30))
+        .expect("output reads back");
 
     let (live, past) = actual.split_at(rows * row_width);
-    let stray = past.iter().position(|value| *value != 0.0).map(|index| (index / row_width + rows, past[index]));
-    assert_eq!(stray, None, "rows={rows}: the tiled body stored past query row {} (first stray row, value)", rows - 1);
+    let stray = past
+        .iter()
+        .position(|value| *value != 0.0)
+        .map(|index| (index / row_width + rows, past[index]));
+    assert_eq!(
+        stray,
+        None,
+        "rows={rows}: the tiled body stored past query row {} (first stray row, value)",
+        rows - 1
+    );
     let relative = peak_relative_diff(live, &prefill_attention_oracle(&shape, &planes));
-    assert!(relative < 1e-5, "rows={rows} cached={cached}: live rows are {relative} of peak from the f64 oracle");
+    assert!(
+        relative < 1e-5,
+        "rows={rows} cached={cached}: live rows are {relative} of peak from the f64 oracle"
+    );
 }
 
 const POLICY_PREFILL_TOKENS: usize = 512;
@@ -4893,7 +5639,7 @@ fn run_policy_prefill(
     weight_blocks: &[u8],
     codec: Codec,
     activation: &[f32],
-    activation_quantization: bool,
+    input_rounding: bool,
 ) -> (Vec<f32>, Vec<String>) {
     let (program, root) = packed_batched_program(
         POLICY_PREFILL_FEATURES as u32,
@@ -4902,7 +5648,13 @@ fn run_policy_prefill(
         DType::UINT8,
     );
     let named: Vec<(&str, QuantizedBlock<'_>)> = vec![
-        ("weight", QuantizedBlock::Packed { codec, bytes: weight_blocks }),
+        (
+            "weight",
+            QuantizedBlock::Packed {
+                codec,
+                bytes: weight_blocks,
+            },
+        ),
         ("activation", QuantizedBlock::Float32(activation)),
     ];
     let mut plan = plan_named(
@@ -4914,8 +5666,9 @@ fn run_policy_prefill(
         &[root],
         NumericPolicy::bit_exact()
             .with_reassociation(true)
-            .with_activation_quantization(activation_quantization)
-            .with_reciprocal_activation_scale_above_rows(llama_reciprocal_above_rows()).with_activation_scale_arithmetic(llama_scale_arithmetic()),
+            .with_input_rounding(input_rounding)
+            .with_reciprocal_activation_scale_above_rows(llama_reciprocal_above_rows())
+            .with_activation_scale_arithmetic(llama_scale_arithmetic()),
     )
     .expect("omega::backend plans the policy prefill matmul");
     let identities = cuda_kernel_identities(&plan).expect("cuda plan exposes its kernels");
@@ -4958,7 +5711,9 @@ fn assert_policy_prefill_parity(
 
     let (single, single_identities) = run_policy_prefill(&weight_blocks, codec, &activation, true);
     assert!(
-        single_identities.iter().any(|identity| identity.contains("_mma16x8x8h_")),
+        single_identities
+            .iter()
+            .any(|identity| identity.contains("_mma16x8x8h_")),
         "{codec_name}: policy-on prefill did not take the single-fp16 mma kernel: {single_identities:?}"
     );
     let (split, split_identities) = run_policy_prefill(&weight_blocks, codec, &activation, false);
@@ -4966,13 +5721,19 @@ fn assert_policy_prefill_parity(
         split_identities
             .iter()
             .all(|identity| !identity.contains("_mma16x8x8h_"))
-            && split_identities.iter().any(|identity| identity.contains("_mma16x8x8_")),
+            && split_identities
+                .iter()
+                .any(|identity| identity.contains("_mma16x8x8_")),
         "{codec_name}: policy-off prefill must keep the hi/lo mma kernel: {split_identities:?}"
     );
 
-    let max_magnitude = single.iter().map(|value| value.abs()).fold(0.0f32, f32::max);
+    let max_magnitude = single
+        .iter()
+        .map(|value| value.abs())
+        .fold(0.0f32, f32::max);
     let against_rounded = probed_oracle_max_diff(&single, &dequantized, &rounded, max_magnitude);
-    let against_unrounded = probed_oracle_max_diff(&single, &dequantized, &activation, max_magnitude);
+    let against_unrounded =
+        probed_oracle_max_diff(&single, &dequantized, &activation, max_magnitude);
     assert!(
         single.iter().all(|value| value.is_finite()) && against_rounded < 2e-5,
         "{codec_name}: single-fp16 prefill disagrees with the fp16-rounded f64 oracle by {against_rounded} of peak"
@@ -4981,7 +5742,8 @@ fn assert_policy_prefill_parity(
         against_unrounded > 2.0 * against_rounded,
         "{codec_name}: degenerate control: output matches the unrounded activations ({against_unrounded}) as tightly as the rounded ones ({against_rounded})"
     );
-    let split_against_exact = probed_oracle_max_diff(&split, &dequantized, &activation, max_magnitude);
+    let split_against_exact =
+        probed_oracle_max_diff(&split, &dequantized, &activation, max_magnitude);
     assert!(
         split_against_exact < 1e-5,
         "{codec_name}: policy-off prefill lost f32 activation precision: {split_against_exact} of peak"
@@ -5004,15 +5766,23 @@ fn f16_weight_prefill_takes_the_mma_kernel_and_matches_the_f64_oracle_on_cuda() 
         .map(|value| value * 4.0 - 2.0)
         .collect();
 
-    let (output, identities) = run_policy_prefill(&weight_bytes, Codec::Float16, &activation, false);
+    let (output, identities) =
+        run_policy_prefill(&weight_bytes, Codec::Float16, &activation, false);
 
     assert!(
-        identities.iter().any(|identity| identity.contains("_mma16x8x8_")),
+        identities
+            .iter()
+            .any(|identity| identity.contains("_mma16x8x8_")),
         "f16 weight prefill did not take the mma kernel: {identities:?}"
     );
-    let max_magnitude = output.iter().map(|value| value.abs()).fold(0.0f32, f32::max);
-    let against_stored = probed_oracle_max_diff(&output, &rounded_weight, &activation, max_magnitude);
-    let against_unrounded = probed_oracle_max_diff(&output, &weight_f32, &activation, max_magnitude);
+    let max_magnitude = output
+        .iter()
+        .map(|value| value.abs())
+        .fold(0.0f32, f32::max);
+    let against_stored =
+        probed_oracle_max_diff(&output, &rounded_weight, &activation, max_magnitude);
+    let against_unrounded =
+        probed_oracle_max_diff(&output, &weight_f32, &activation, max_magnitude);
     assert!(
         output.iter().all(|value| value.is_finite()) && against_stored < 1e-5,
         "f16 weight prefill disagrees with the f64 oracle over the stored halves by {against_stored} of peak"
@@ -5026,39 +5796,70 @@ fn f16_weight_prefill_takes_the_mma_kernel_and_matches_the_f64_oracle_on_cuda() 
 #[test]
 fn policy_on_q8_0_prefill_matches_the_fp16_rounded_f64_oracle_on_cuda() {
     use proxima_gguf::quant::q8_0::{BLOCK_BYTES, QK8_0, dequantize, quantize};
-    assert_policy_prefill_parity("q8_0", Codec::Q8_0, BLOCK_BYTES, QK8_0, quantize, dequantize);
+    assert_policy_prefill_parity(
+        "q8_0",
+        Codec::Q8_0,
+        BLOCK_BYTES,
+        QK8_0,
+        quantize,
+        dequantize,
+    );
 }
 
 #[test]
 fn policy_on_q2_0_prefill_matches_the_fp16_rounded_f64_oracle_on_cuda() {
     use proxima_gguf::quant::q2_0::{BLOCK_BYTES, QK_Q2_0, dequantize, quantize};
-    assert_policy_prefill_parity("q2_0", Codec::Q2_0, BLOCK_BYTES, QK_Q2_0, quantize, dequantize);
+    assert_policy_prefill_parity(
+        "q2_0",
+        Codec::Q2_0,
+        BLOCK_BYTES,
+        QK_Q2_0,
+        quantize,
+        dequantize,
+    );
 }
 
 #[proxima::test]
 #[case::rows_and_kv_both_move(&[4, 5], &[9, 12])]
 #[case::kv_alone_moves(&[4, 5], &[4, 11])]
 #[case::kv_shrinks(&[9, 12], &[6, 3])]
-async fn a_plan_refit_across_every_symbol_matches_a_plan_built_there(#[case] built: &[u64], #[case] moved: &[u64]) {
+async fn a_plan_refit_across_every_symbol_matches_a_plan_built_there(
+    #[case] built: &[u64],
+    #[case] moved: &[u64],
+) {
     let program = appended_rows_program_with(Extent::Symbolic(1));
     let policy = NumericPolicy::default();
     let inputs_at = |symbols: &[u64]| {
-        let cache = padded_cache(&appended_row_block(0, symbols[0] as usize), symbols[0] as usize);
+        let cache = padded_cache(
+            &appended_row_block(0, symbols[0] as usize),
+            symbols[0] as usize,
+        );
         let row = appended_row_block(symbols[0] as usize, symbols[1] as usize);
         (cache, row)
     };
     let run = |plan: &mut Plan, symbols: &[u64]| {
         let (cache, row) = inputs_at(symbols);
-        let named: Vec<(&str, QuantizedBlock<'_>)> =
-            vec![("cache", QuantizedBlock::Float32(&cache)), ("row", QuantizedBlock::Float32(&row))];
+        let named: Vec<(&str, QuantizedBlock<'_>)> = vec![
+            ("cache", QuantizedBlock::Float32(&cache)),
+            ("row", QuantizedBlock::Float32(&row)),
+        ];
         let evaluated = execute_plan_named(plan, &named).expect("the plan executes");
-        let sum = evaluated.get(APPEND_COLUMN_SUM).expect("column sum").0.to_vec();
-        let rows = evaluated.get(APPENDED_ROWS).expect("appended rows").0.to_vec();
+        let sum = evaluated
+            .get(APPEND_COLUMN_SUM)
+            .expect("column sum")
+            .0
+            .to_vec();
+        let rows = evaluated
+            .get(APPENDED_ROWS)
+            .expect("appended rows")
+            .0
+            .to_vec();
         (sum, rows)
     };
     let (cache, row) = inputs_at(built);
     let mut refit_plan = appended_rows_plan_with_symbols(&program, built, &cache, &row);
-    let refitted = omega::backend::refit_cuda_symbols(&mut refit_plan, moved, policy).expect("refit succeeds");
+    let refitted =
+        omega::backend::refit_cuda_symbols(&mut refit_plan, moved, policy).expect("refit succeeds");
     assert!(refitted, "the plan refits in place");
 
     let (moved_cache, moved_row) = inputs_at(moved);
@@ -5074,50 +5875,101 @@ fn int8_gemm_program(features: u32, depth: u32, tokens: u32) -> (Vec<Op>, NodeId
 fn int8_gemm_program_over(features: u32, trailing: &[u32], tokens: u32) -> (Vec<Op>, NodeId) {
     let mut program = Vec::new();
     let input = |program: &mut Vec<Op>, dtype, rows, name: &str| {
-        let shape = std::iter::once(rows).chain(trailing.iter().copied()).map(Extent::Static).collect();
-        append(program, Op::Input { dtype, shape, name: Some(name.into()) })
+        let shape = std::iter::once(rows)
+            .chain(trailing.iter().copied())
+            .map(Extent::Static)
+            .collect();
+        append(
+            program,
+            Op::Input {
+                dtype,
+                shape,
+                name: Some(name.into()),
+            },
+        )
     };
     let weight = input(&mut program, DType::UINT8, features, "weight");
     let activation = input(&mut program, DType::FLOAT32, tokens, "activation");
-    let sum = append_int8_gemm_over(&mut program, weight, activation, "int8_prefill_gemm", trailing.len() as u16);
+    let sum = append_int8_gemm_over(
+        &mut program,
+        weight,
+        activation,
+        "int8_prefill_gemm",
+        trailing.len() as u16,
+    );
     (program, sum)
 }
 
 fn llama_reciprocal_above_rows() -> Option<usize> {
-    let table: toml::Table = include_str!("fixtures/llama_numeric_policy.toml").parse().expect("the llama policy fixture is toml");
-    let rows = table["numeric_policy"]["reciprocal_activation_scale_above_rows"].as_integer().expect("the fixture names the row limit");
+    let table: toml::Table = include_str!("fixtures/llama_numeric_policy.toml")
+        .parse()
+        .expect("the llama policy fixture is toml");
+    let rows = table["numeric_policy"]["reciprocal_activation_scale_above_rows"]
+        .as_integer()
+        .expect("the fixture names the row limit");
     Some(usize::try_from(rows).expect("a row limit is a count"))
 }
 
 fn llama_scale_arithmetic() -> ScaleArithmetic {
-    let table: toml::Table = include_str!("fixtures/llama_numeric_policy.toml").parse().expect("the llama policy fixture is toml");
-    table["numeric_policy"]["activation_scale_arithmetic"].clone().try_into().expect("the fixture names the arithmetic")
+    let table: toml::Table = include_str!("fixtures/llama_numeric_policy.toml")
+        .parse()
+        .expect("the llama policy fixture is toml");
+    table["numeric_policy"]["activation_scale_arithmetic"]
+        .clone()
+        .try_into()
+        .expect("the fixture names the arithmetic")
 }
 
 fn llama_policy() -> NumericPolicy {
-    NumericPolicy::bit_exact().with_reciprocal_activation_scale_above_rows(llama_reciprocal_above_rows()).with_activation_scale_arithmetic(llama_scale_arithmetic())
+    NumericPolicy::bit_exact()
+        .with_reciprocal_activation_scale_above_rows(llama_reciprocal_above_rows())
+        .with_activation_scale_arithmetic(llama_scale_arithmetic())
 }
 
-fn fake_quantize_blocks(activation: &[f32], scale_through_fp16: bool, arithmetic: ScaleArithmetic) -> Vec<f32> {
+fn fake_quantize_blocks(
+    activation: &[f32],
+    scale_through_fp16: bool,
+    arithmetic: ScaleArithmetic,
+) -> Vec<f32> {
     let layout = BlockLayout::Q8_1;
-    let rule = EncodeRule { arithmetic, ..layout.encode_rule().expect("q8_1 has a rule") };
-    let codec = FormatCodec::block_with_rule(&layout, rule).expect("q8_1 runs under an integer rule");
+    let rule = EncodeRule {
+        arithmetic,
+        ..layout.encode_rule().expect("q8_1 has a rule")
+    };
+    let codec =
+        FormatCodec::block_with_rule(&layout, rule).expect("q8_1 runs under an integer rule");
     let mut packed = vec![0u8; codec.packed_len(activation.len()).expect("whole blocks")];
-    codec.encode(activation, &mut packed).expect("the host encodes the activation");
+    codec
+        .encode(activation, &mut packed)
+        .expect("the host encodes the activation");
     let codes = layout.run_code_byte(0);
     activation
-        .as_chunks::<32>().0.iter()
+        .as_chunks::<32>()
+        .0
+        .iter()
         .zip(packed.chunks_exact(usize::from(layout.block_bytes)))
         .flat_map(|(group, block)| {
             let step = proxima_numeric::block_codec::fitted_scale(&rule, group);
             // llama.cpp stores the q8_1 scale as half2 ds (ggml-common.h:265, mmq.cuh:41), so the device rounds it to f16
-            let used = if scale_through_fp16 { half::f16::from_f32(step).to_f32() } else { step };
-            block[codes..].iter().map(move |code| f32::from(*code as i8) * used)
+            let used = if scale_through_fp16 {
+                half::f16::from_f32(step).to_f32()
+            } else {
+                step
+            };
+            block[codes..]
+                .iter()
+                .map(move |code| f32::from(*code as i8) * used)
         })
         .collect()
 }
 
-fn gemm_rows_max_over_peak(output: &[f32], weight: &[f32], activation: &[f32], depth: usize, tokens: usize) -> f64 {
+fn gemm_rows_max_over_peak(
+    output: &[f32],
+    weight: &[f32],
+    activation: &[f32],
+    depth: usize,
+    tokens: usize,
+) -> f64 {
     let features = weight.len() / depth;
     let stride = features.div_ceil(256);
     let (mut worst, mut peak) = (0.0f64, 0.0f64);
@@ -5147,7 +5999,10 @@ async fn int8_prefill_gemm_matches_the_fake_quantized_activation_reference_on_cu
 ) {
     use proxima_gguf::quant::pq2_0::{BLOCK_BYTES, QK_PQ2_0, dequantize, quantize};
     let blocks_per_row = depth / QK_PQ2_0;
-    let weight_f32: Vec<f32> = random_vec(53, features * depth).into_iter().map(|value| value * 4.0 - 2.0).collect();
+    let weight_f32: Vec<f32> = random_vec(53, features * depth)
+        .into_iter()
+        .map(|value| value * 4.0 - 2.0)
+        .collect();
     let mut weight_blocks = vec![0u8; features * blocks_per_row * BLOCK_BYTES];
     let mut dequantized = vec![0.0f32; weight_f32.len()];
     for ((row_f32, row_blocks), row_dequantized) in weight_f32
@@ -5158,30 +6013,82 @@ async fn int8_prefill_gemm_matches_the_fake_quantized_activation_reference_on_cu
         quantize(row_f32, row_blocks).expect("row length is a whole number of blocks");
         dequantize(row_blocks, row_dequantized).expect("a whole number of packed blocks");
     }
-    let activation: Vec<f32> = random_vec(59, tokens * depth).into_iter().map(|value| value * 4.0 - 2.0).collect();
+    let activation: Vec<f32> = random_vec(59, tokens * depth)
+        .into_iter()
+        .map(|value| value * 4.0 - 2.0)
+        .collect();
     let (program, root) = int8_gemm_program(features as u32, depth as u32, tokens as u32);
     let named: Vec<(&str, QuantizedBlock<'_>)> = vec![
-        ("weight", QuantizedBlock::Packed { codec: Codec::Pq2_0, bytes: &weight_blocks }),
+        (
+            "weight",
+            QuantizedBlock::Packed {
+                codec: Codec::Pq2_0,
+                bytes: &weight_blocks,
+            },
+        ),
         ("activation", QuantizedBlock::Float32(&activation)),
     ];
-    let policy = NumericPolicy::bit_exact().with_reassociation(true).with_activation_quantization(true).with_reciprocal_activation_scale_above_rows(llama_reciprocal_above_rows()).with_activation_scale_arithmetic(llama_scale_arithmetic());
-    let mut plan = plan_named(Engine::Gpu, Some(GpuDriver::Cuda), &program, &[], &named, &[root], policy)
-        .expect("omega::backend plans the int8 prefill matmul");
+    let policy = NumericPolicy::bit_exact()
+        .with_reassociation(true)
+        .with_activation_quantization(true)
+        .with_reciprocal_activation_scale_above_rows(llama_reciprocal_above_rows())
+        .with_activation_scale_arithmetic(llama_scale_arithmetic());
+    let mut plan = plan_named(
+        Engine::Gpu,
+        Some(GpuDriver::Cuda),
+        &program,
+        &[],
+        &named,
+        &[root],
+        policy,
+    )
+    .expect("omega::backend plans the int8 prefill matmul");
     let identities = cuda_kernel_identities(&plan).expect("cuda plan exposes its kernels");
-    let output = execute_plan_named(&mut plan, &named).expect("omega::backend runs the int8 prefill matmul").root().to_vec();
+    let output = execute_plan_named(&mut plan, &named)
+        .expect("omega::backend runs the int8 prefill matmul")
+        .root()
+        .to_vec();
 
     assert!(
-        identities.iter().any(|identity| identity.contains("_mma8x8x16s8c")),
+        identities
+            .iter()
+            .any(|identity| identity.contains("_mma8x8x16s8c")),
         "the activation-quantized prefill gemm did not take the int8 mma kernel: {identities:?}"
     );
-    let block_scale_reference = gemm_rows_max_over_peak(&output, &dequantized, &fake_quantize_blocks(&activation, true, ScaleArithmetic::for_rows(tokens as u64, llama_policy())), depth, tokens);
-    let f32_scale_reference = gemm_rows_max_over_peak(&output, &dequantized, &fake_quantize_blocks(&activation, false, ScaleArithmetic::for_rows(tokens as u64, llama_policy())), depth, tokens);
+    let block_scale_reference = gemm_rows_max_over_peak(
+        &output,
+        &dequantized,
+        &fake_quantize_blocks(
+            &activation,
+            true,
+            ScaleArithmetic::for_rows(tokens as u64, llama_policy()),
+        ),
+        depth,
+        tokens,
+    );
+    let f32_scale_reference = gemm_rows_max_over_peak(
+        &output,
+        &dequantized,
+        &fake_quantize_blocks(
+            &activation,
+            false,
+            ScaleArithmetic::for_rows(tokens as u64, llama_policy()),
+        ),
+        depth,
+        tokens,
+    );
     let unquantized = gemm_rows_max_over_peak(&output, &dequantized, &activation, depth, tokens);
-    println!("int8 gemm {features}x{depth}x{tokens}: vs fp16-scale fake-quantized {block_scale_reference:.3e}, vs f32-scale fake-quantized {f32_scale_reference:.3e}, vs unquantized {unquantized:.3e}");
-    assert!(output.iter().all(|value| value.is_finite()) && block_scale_reference < 2e-5,
-        "int8 gemm disagrees with the fake-quantized reference by {block_scale_reference} of peak");
-    assert!(unquantized > 2.0 * block_scale_reference,
-        "degenerate control: output matches the unquantized activations ({unquantized}) as tightly as the quantized ones ({block_scale_reference})");
+    println!(
+        "int8 gemm {features}x{depth}x{tokens}: vs fp16-scale fake-quantized {block_scale_reference:.3e}, vs f32-scale fake-quantized {f32_scale_reference:.3e}, vs unquantized {unquantized:.3e}"
+    );
+    assert!(
+        output.iter().all(|value| value.is_finite()) && block_scale_reference < 2e-5,
+        "int8 gemm disagrees with the fake-quantized reference by {block_scale_reference} of peak"
+    );
+    assert!(
+        unquantized > 2.0 * block_scale_reference,
+        "degenerate control: output matches the unquantized activations ({unquantized}) as tightly as the quantized ones ({block_scale_reference})"
+    );
 }
 
 fn assert_derived_matvec_parity(
@@ -5192,7 +6099,15 @@ fn assert_derived_matvec_parity(
     dequantize: fn(&[u8], &mut [f32]) -> Result<(), proxima_gguf::quant::QuantError>,
     shape: [usize; 3],
 ) {
-    assert_derived_parity(codec, block_bytes, block_elements, quantize, dequantize, shape, &[shape[1] as u32]);
+    assert_derived_parity(
+        codec,
+        block_bytes,
+        block_elements,
+        quantize,
+        dequantize,
+        shape,
+        &[shape[1] as u32],
+    );
 }
 
 fn assert_derived_parity(
@@ -5205,9 +6120,16 @@ fn assert_derived_parity(
     trailing: &[u32],
 ) {
     let [features, depth, tokens] = shape;
-    assert_eq!(trailing.iter().product::<u32>() as usize, depth, "the trailing axes are the flat depth");
+    assert_eq!(
+        trailing.iter().product::<u32>() as usize,
+        depth,
+        "the trailing axes are the flat depth"
+    );
     let blocks_per_row = depth / block_elements;
-    let weight_f32: Vec<f32> = random_vec(61, features * depth).into_iter().map(|value| value * 4.0 - 2.0).collect();
+    let weight_f32: Vec<f32> = random_vec(61, features * depth)
+        .into_iter()
+        .map(|value| value * 4.0 - 2.0)
+        .collect();
     let mut weight_blocks = vec![0u8; features * blocks_per_row * block_bytes];
     let mut dequantized = vec![0.0f32; weight_f32.len()];
     for ((row_f32, row_blocks), row_dequantized) in weight_f32
@@ -5218,62 +6140,148 @@ fn assert_derived_parity(
         quantize(row_f32, row_blocks).expect("row length is a whole number of blocks");
         dequantize(row_blocks, row_dequantized).expect("a whole number of packed blocks");
     }
-    let activation: Vec<f32> = random_vec(67, tokens * depth).into_iter().map(|value| value * 4.0 - 2.0).collect();
-    let _ = assert_derived_parity_on(codec, &weight_blocks, &dequantized, &activation, shape, trailing);
+    let activation: Vec<f32> = random_vec(67, tokens * depth)
+        .into_iter()
+        .map(|value| value * 4.0 - 2.0)
+        .collect();
+    let _ = assert_derived_parity_on(
+        codec,
+        &weight_blocks,
+        &dequantized,
+        &activation,
+        shape,
+        trailing,
+    );
 }
 
-fn assert_derived_parity_on(codec: Codec, weight_blocks: &[u8], dequantized: &[f32], activation: &[f32], shape: [usize; 3], trailing: &[u32]) -> Vec<f32> {
+fn assert_derived_parity_on(
+    codec: Codec,
+    weight_blocks: &[u8],
+    dequantized: &[f32],
+    activation: &[f32],
+    shape: [usize; 3],
+    trailing: &[u32],
+) -> Vec<f32> {
     let [features, depth, tokens] = shape;
     let (program, root) = int8_gemm_program_over(features as u32, trailing, tokens as u32);
-    let named: Vec<(&str, QuantizedBlock<'_>)> =
-        vec![("weight", QuantizedBlock::Packed { codec, bytes: weight_blocks }), ("activation", QuantizedBlock::Float32(activation))];
-    let policy = NumericPolicy::bit_exact().with_reassociation(true).with_activation_quantization(true).with_reciprocal_activation_scale_above_rows(llama_reciprocal_above_rows()).with_activation_scale_arithmetic(llama_scale_arithmetic());
-    let mut plan = plan_named(Engine::Gpu, Some(GpuDriver::Cuda), &program, &[], &named, &[root], policy)
-        .expect("omega::backend plans the derived-activation matmul");
+    let named: Vec<(&str, QuantizedBlock<'_>)> = vec![
+        (
+            "weight",
+            QuantizedBlock::Packed {
+                codec,
+                bytes: weight_blocks,
+            },
+        ),
+        ("activation", QuantizedBlock::Float32(activation)),
+    ];
+    let policy = NumericPolicy::bit_exact()
+        .with_reassociation(true)
+        .with_activation_quantization(true)
+        .with_reciprocal_activation_scale_above_rows(llama_reciprocal_above_rows())
+        .with_activation_scale_arithmetic(llama_scale_arithmetic());
+    let mut plan = plan_named(
+        Engine::Gpu,
+        Some(GpuDriver::Cuda),
+        &program,
+        &[],
+        &named,
+        &[root],
+        policy,
+    )
+    .expect("omega::backend plans the derived-activation matmul");
     let identities = cuda_kernel_identities(&plan).expect("cuda plan exposes its kernels");
-    let output = execute_plan_named(&mut plan, &named).expect("omega::backend runs the derived-activation matmul").root().to_vec();
+    let output = execute_plan_named(&mut plan, &named)
+        .expect("omega::backend runs the derived-activation matmul")
+        .root()
+        .to_vec();
 
-    let (served, other) = if tokens == 1 { ("_smv", "_mma8x8x16s8") } else { ("_mma8x8x16s8", "_smv") };
+    let (served, other) = if tokens == 1 {
+        ("_smv", "_mma8x8x16s8")
+    } else {
+        ("_mma8x8x16s8", "_smv")
+    };
     assert!(
-        identities.iter().any(|identity| identity.contains(served)) && identities.iter().all(|identity| !identity.contains(other)),
+        identities.iter().any(|identity| identity.contains(served))
+            && identities.iter().all(|identity| !identity.contains(other)),
         "{codec:?} {features}x{depth}x{tokens} must take {served} and not {other}: {identities:?}"
     );
     if tokens == 1 {
         assert!(
-            identities.iter().any(|identity| identity.contains("_smv") && identity.contains("q_gid64c9")),
+            identities
+                .iter()
+                .any(|identity| identity.contains("_smv") && identity.contains("q_gid64c9")),
             "the one-token matvec must read the derived q8_1 node: {identities:?}"
         );
     }
     assert!(
-        identities.iter().all(|identity| !identity.contains("_prepass") && !identity.contains("_smv8x4g")),
+        identities
+            .iter()
+            .all(|identity| !identity.contains("_prepass") && !identity.contains("_smv8x4g")),
         "the activation must be quantized by the derived node, not an own prologue: {identities:?}"
     );
-    let reference = gemm_rows_max_over_peak(&output, dequantized, &fake_quantize_blocks(activation, true, ScaleArithmetic::for_rows(tokens as u64, llama_policy())), depth, tokens);
+    let reference = gemm_rows_max_over_peak(
+        &output,
+        dequantized,
+        &fake_quantize_blocks(
+            activation,
+            true,
+            ScaleArithmetic::for_rows(tokens as u64, llama_policy()),
+        ),
+        depth,
+        tokens,
+    );
     let unquantized = gemm_rows_max_over_peak(&output, dequantized, activation, depth, tokens);
-    println!("derived matvec {codec:?} {features}x{depth}x{tokens}: vs fp16-scale fake-quantized {reference:.3e}, vs unquantized {unquantized:.3e}");
-    assert!(output.iter().all(|value| value.is_finite()) && reference < 2e-5,
-        "{codec:?} derived-activation matmul disagrees with the fake-quantized reference by {reference} of peak");
-    assert!(unquantized > 2.0 * reference,
-        "degenerate control: output matches the unquantized activations ({unquantized}) as tightly as the quantized ones ({reference})");
+    println!(
+        "derived matvec {codec:?} {features}x{depth}x{tokens}: vs fp16-scale fake-quantized {reference:.3e}, vs unquantized {unquantized:.3e}"
+    );
+    assert!(
+        output.iter().all(|value| value.is_finite()) && reference < 2e-5,
+        "{codec:?} derived-activation matmul disagrees with the fake-quantized reference by {reference} of peak"
+    );
+    assert!(
+        unquantized > 2.0 * reference,
+        "degenerate control: output matches the unquantized activations ({unquantized}) as tightly as the quantized ones ({reference})"
+    );
     output
 }
 
-const QWEN2_MIXED_BLOB: &str = "/var/lib/ollama/blobs/sha256-c5396e06af294bd101b30dce59131a76d2b773e76950acc870eda801d3ab0515";
+const QWEN2_MIXED_BLOB: &str =
+    "/var/lib/ollama/blobs/sha256-c5396e06af294bd101b30dce59131a76d2b773e76950acc870eda801d3ab0515";
 const QWEN2_MIXED_BLOB_BYTES: u64 = 397_807_936;
 
-fn real_k_quant_tensor(ggml_type: proxima_gguf::GgmlType, ordinal: usize) -> (String, Vec<u8>, usize, usize) {
-    let path = proxima_gguf::checkpoint_resolver::require_checkpoint("PROXIMA_QWEN2_MIXED_GGUF", QWEN2_MIXED_BLOB, QWEN2_MIXED_BLOB_BYTES);
-    let bytes = std::fs::read(&path).unwrap_or_else(|error| panic!("read {}: {error}", path.display()));
+fn real_k_quant_tensor(
+    ggml_type: proxima_gguf::GgmlType,
+    ordinal: usize,
+) -> (String, Vec<u8>, usize, usize) {
+    let path = proxima_gguf::checkpoint_resolver::require_checkpoint(
+        "PROXIMA_QWEN2_MIXED_GGUF",
+        QWEN2_MIXED_BLOB,
+        QWEN2_MIXED_BLOB_BYTES,
+    );
+    let bytes =
+        std::fs::read(&path).unwrap_or_else(|error| panic!("read {}: {error}", path.display()));
     let parsed = proxima_gguf::parse_complete(&bytes).expect("the checkpoint's directory parses");
     let tensor = parsed
         .tensors
         .iter()
         .filter(|tensor| tensor.ggml_type == ggml_type)
         .nth(ordinal)
-        .unwrap_or_else(|| panic!("{} carries no {ggml_type:?} tensor number {ordinal}", path.display()));
-    let range = parsed.tensor_data_range(tensor, bytes.len() as u64).expect("the tensor lies inside the file");
+        .unwrap_or_else(|| {
+            panic!(
+                "{} carries no {ggml_type:?} tensor number {ordinal}",
+                path.display()
+            )
+        });
+    let range = parsed
+        .tensor_data_range(tensor, bytes.len() as u64)
+        .expect("the tensor lies inside the file");
     let (depth, features) = (tensor.dims[0] as usize, tensor.dims[1] as usize);
-    (tensor.name.clone(), bytes[range.start as usize..range.end as usize].to_vec(), features, depth)
+    (
+        tensor.name.clone(),
+        bytes[range.start as usize..range.end as usize].to_vec(),
+        features,
+        depth,
+    )
 }
 
 fn real_looking_activation(count: usize) -> Vec<f32> {
@@ -5292,14 +6300,19 @@ fn cpu_q8k_dot_reference(
     output: &[f32],
     shape: [usize; 3],
 ) -> f64 {
-    use proxima_tensor::cpu::{dot_q4k_q8k_portable, dot_q5k_q8k_portable, dot_q6k_q8k_portable, quantize_row_q8k};
+    use proxima_tensor::cpu::{
+        dot_q4k_q8k_portable, dot_q5k_q8k_portable, dot_q6k_q8k_portable, quantize_row_q8k,
+    };
     let [features, depth, tokens] = shape;
-    let block_bytes = codec.block_layout().map_or(1, |layout| usize::from(layout.block_bytes));
+    let block_bytes = codec
+        .block_layout()
+        .map_or(1, |layout| usize::from(layout.block_bytes));
     let row_bytes = depth / 256 * block_bytes;
     let (mut worst, mut peak, mut cpu_error) = (0.0f64, 0.0f64, 0.0f64);
     for token in 0..tokens {
         let mut q8k = vec![0u8; depth / 256 * 292];
-        quantize_row_q8k(&activation[token * depth..][..depth], &mut q8k).expect("a whole number of q8_k blocks");
+        quantize_row_q8k(&activation[token * depth..][..depth], &mut q8k)
+            .expect("a whole number of q8_k blocks");
         for feature in (0..features).step_by(features.div_ceil(256)) {
             let row = &weight_blocks[feature * row_bytes..][..row_bytes];
             let dot = match codec {
@@ -5318,11 +6331,19 @@ fn cpu_q8k_dot_reference(
             cpu_error = cpu_error.max((exact - f64::from(dot)).abs());
         }
     }
-    println!("cpu q8_k dots vs exact f64 unquantized: {:.3e}", cpu_error / peak);
+    println!(
+        "cpu q8_k dots vs exact f64 unquantized: {:.3e}",
+        cpu_error / peak
+    );
     worst / peak
 }
 
-fn assert_real_tensor_parity(ggml_type: proxima_gguf::GgmlType, codec: Codec, ordinal: usize, tokens: usize) {
+fn assert_real_tensor_parity(
+    ggml_type: proxima_gguf::GgmlType,
+    codec: Codec,
+    ordinal: usize,
+    tokens: usize,
+) {
     use proxima_gguf::quant::{q4_k, q5_k, q6_k};
     let (name, blocks, features, depth) = real_k_quant_tensor(ggml_type, ordinal);
     let mut dequantized = vec![0.0f32; features * depth];
@@ -5333,10 +6354,29 @@ fn assert_real_tensor_parity(ggml_type: proxima_gguf::GgmlType, codec: Codec, or
     };
     dequantize(&blocks, &mut dequantized).expect("a whole number of packed blocks");
     let activation = real_looking_activation(tokens * depth);
-    let output = assert_derived_parity_on(codec, &blocks, &dequantized, &activation, [features, depth, tokens], &[depth as u32]);
-    let against_cpu = cpu_q8k_dot_reference(codec, &blocks, &dequantized, &activation, &output, [features, depth, tokens]);
-    println!("real {codec:?} tensor {name} {features}x{depth}x{tokens}: cuda vs cpu q8_k scalar dots {against_cpu:.3e}");
-    assert!(against_cpu < 3e-2, "{name} cuda int8 disagrees with the cpu q8_k reference by {against_cpu} of peak");
+    let output = assert_derived_parity_on(
+        codec,
+        &blocks,
+        &dequantized,
+        &activation,
+        [features, depth, tokens],
+        &[depth as u32],
+    );
+    let against_cpu = cpu_q8k_dot_reference(
+        codec,
+        &blocks,
+        &dequantized,
+        &activation,
+        &output,
+        [features, depth, tokens],
+    );
+    println!(
+        "real {codec:?} tensor {name} {features}x{depth}x{tokens}: cuda vs cpu q8_k scalar dots {against_cpu:.3e}"
+    );
+    assert!(
+        against_cpu < 3e-2,
+        "{name} cuda int8 disagrees with the cpu q8_k reference by {against_cpu} of peak"
+    );
 }
 
 #[proxima::test]
@@ -5359,9 +6399,18 @@ async fn real_qwen2_k_quant_tensors_match_the_references_on_cuda(
 #[case::one_token_wide_reduction(&[300, 8192, 1])]
 #[case::one_token_feature_tail(&[1000, 1024, 1])]
 #[case::several_tokens_take_the_mma_gemm(&[256, 1024, 3])]
-async fn pq2_0_matmul_fed_by_a_derived_node_matches_the_fake_quantized_reference_on_cuda(#[case] shape: &[usize; 3]) {
+async fn pq2_0_matmul_fed_by_a_derived_node_matches_the_fake_quantized_reference_on_cuda(
+    #[case] shape: &[usize; 3],
+) {
     use proxima_gguf::quant::pq2_0::{BLOCK_BYTES, QK_PQ2_0, dequantize, quantize};
-    assert_derived_matvec_parity(Codec::Pq2_0, BLOCK_BYTES, QK_PQ2_0, quantize, dequantize, *shape);
+    assert_derived_matvec_parity(
+        Codec::Pq2_0,
+        BLOCK_BYTES,
+        QK_PQ2_0,
+        quantize,
+        dequantize,
+        *shape,
+    );
 }
 
 #[proxima::test]
@@ -5369,9 +6418,18 @@ async fn pq2_0_matmul_fed_by_a_derived_node_matches_the_fake_quantized_reference
 #[case::one_token_wide_reduction(&[300, 8192, 1])]
 #[case::one_token_feature_tail(&[1000, 1024, 1])]
 #[case::several_tokens_take_the_mma_gemm(&[256, 1024, 3])]
-async fn q8_0_matmul_fed_by_a_derived_node_matches_the_fake_quantized_reference_on_cuda(#[case] shape: &[usize; 3]) {
+async fn q8_0_matmul_fed_by_a_derived_node_matches_the_fake_quantized_reference_on_cuda(
+    #[case] shape: &[usize; 3],
+) {
     use proxima_gguf::quant::q8_0::{BLOCK_BYTES, QK8_0, dequantize, quantize};
-    assert_derived_matvec_parity(Codec::Q8_0, BLOCK_BYTES, QK8_0, quantize, dequantize, *shape);
+    assert_derived_matvec_parity(
+        Codec::Q8_0,
+        BLOCK_BYTES,
+        QK8_0,
+        quantize,
+        dequantize,
+        *shape,
+    );
 }
 
 #[proxima::test]
@@ -5381,7 +6439,15 @@ async fn pq2_0_matmul_over_a_rank_four_activation_is_derived_and_matches_the_fak
     #[case] shape: &[usize; 3],
 ) {
     use proxima_gguf::quant::pq2_0::{BLOCK_BYTES, QK_PQ2_0, dequantize, quantize};
-    assert_derived_parity(Codec::Pq2_0, BLOCK_BYTES, QK_PQ2_0, quantize, dequantize, *shape, &[8, 4, 32]);
+    assert_derived_parity(
+        Codec::Pq2_0,
+        BLOCK_BYTES,
+        QK_PQ2_0,
+        quantize,
+        dequantize,
+        *shape,
+        &[8, 4, 32],
+    );
 }
 
 #[proxima::test]
@@ -5391,7 +6457,15 @@ async fn q8_0_matmul_over_a_rank_four_activation_is_derived_and_matches_the_fake
     #[case] shape: &[usize; 3],
 ) {
     use proxima_gguf::quant::q8_0::{BLOCK_BYTES, QK8_0, dequantize, quantize};
-    assert_derived_parity(Codec::Q8_0, BLOCK_BYTES, QK8_0, quantize, dequantize, *shape, &[8, 4, 32]);
+    assert_derived_parity(
+        Codec::Q8_0,
+        BLOCK_BYTES,
+        QK8_0,
+        quantize,
+        dequantize,
+        *shape,
+        &[8, 4, 32],
+    );
 }
 
 fn packed_weight(
@@ -5404,7 +6478,10 @@ fn packed_weight(
     let [features, depth] = shape;
     let [block_bytes, block_elements] = layout;
     let row_bytes = depth / block_elements * block_bytes;
-    let source: Vec<f32> = random_vec(seed, features * depth).into_iter().map(|value| value * 4.0 - 2.0).collect();
+    let source: Vec<f32> = random_vec(seed, features * depth)
+        .into_iter()
+        .map(|value| value * 4.0 - 2.0)
+        .collect();
     let mut blocks = vec![0u8; features * row_bytes];
     let mut dequantized = vec![0.0f32; source.len()];
     for ((row_source, row_blocks), row_dequantized) in source
@@ -5419,101 +6496,275 @@ fn packed_weight(
 }
 
 fn kernel_entries(identities: &[String]) -> Vec<&str> {
-    identities.iter().filter_map(|identity| identity.lines().next()).collect()
+    identities
+        .iter()
+        .filter_map(|identity| identity.lines().next())
+        .collect()
 }
 
 type MixedReader = (Codec, (Vec<u8>, Vec<f32>));
 
-fn assert_int8_reader_matches(label: &str, output: &[f32], dequantized: &[f32], activation: &[f32], depth: usize, tokens: usize) {
-    let reference = gemm_rows_max_over_peak(output, dequantized, &fake_quantize_blocks(activation, true, ScaleArithmetic::for_rows(tokens as u64, llama_policy())), depth, tokens);
+fn assert_int8_reader_matches(
+    label: &str,
+    output: &[f32],
+    dequantized: &[f32],
+    activation: &[f32],
+    depth: usize,
+    tokens: usize,
+) {
+    let reference = gemm_rows_max_over_peak(
+        output,
+        dequantized,
+        &fake_quantize_blocks(
+            activation,
+            true,
+            ScaleArithmetic::for_rows(tokens as u64, llama_policy()),
+        ),
+        depth,
+        tokens,
+    );
     let unquantized = gemm_rows_max_over_peak(output, dequantized, activation, depth, tokens);
-    println!("{label} int8 reader at {tokens} tokens: vs fp16-scale fake-quantized {reference:.3e}, vs unquantized {unquantized:.3e}");
-    assert!(output.iter().all(|value| value.is_finite()) && reference < 2e-5,
-        "{label} int8 reader disagrees with the fake-quantized reference by {reference} of peak");
-    assert!(unquantized > 2.0 * reference,
-        "degenerate control: {label} output matches the unquantized activations ({unquantized}) as tightly as the quantized ones ({reference})");
+    println!(
+        "{label} int8 reader at {tokens} tokens: vs fp16-scale fake-quantized {reference:.3e}, vs unquantized {unquantized:.3e}"
+    );
+    assert!(
+        output.iter().all(|value| value.is_finite()) && reference < 2e-5,
+        "{label} int8 reader disagrees with the fake-quantized reference by {reference} of peak"
+    );
+    assert!(
+        unquantized > 2.0 * reference,
+        "degenerate control: {label} output matches the unquantized activations ({unquantized}) as tightly as the quantized ones ({reference})"
+    );
 }
 
-fn assert_f32_reader_matches(label: &str, output: &[f32], dequantized: &[f32], activation: &[f32], depth: usize, tokens: usize) {
+fn assert_f32_reader_matches(
+    label: &str,
+    output: &[f32],
+    dequantized: &[f32],
+    activation: &[f32],
+    depth: usize,
+    tokens: usize,
+) {
     let rounded = round_through_fp16(activation);
     let against_rounded = gemm_rows_max_over_peak(output, dequantized, &rounded, depth, tokens);
     let against_exact = gemm_rows_max_over_peak(output, dequantized, activation, depth, tokens);
-    println!("{label} f32 reader at {tokens} tokens: vs fp16-rounded {against_rounded:.3e}, vs exact f32 {against_exact:.3e}");
+    println!(
+        "{label} f32 reader at {tokens} tokens: vs fp16-rounded {against_rounded:.3e}, vs exact f32 {against_exact:.3e}"
+    );
     assert!(output.iter().all(|value| value.is_finite()));
     let (oracle, other) = (against_exact, against_rounded);
-    assert!(oracle < 2e-5, "{label} reader disagrees with its f32-activation oracle by {oracle} of peak");
-    assert!(other > 2.0 * oracle, "degenerate control: {label} output matches the wrong oracle ({other}) as tightly as the right one ({oracle})");
+    assert!(
+        oracle < 2e-5,
+        "{label} reader disagrees with its f32-activation oracle by {oracle} of peak"
+    );
+    assert!(
+        other > 2.0 * oracle,
+        "degenerate control: {label} output matches the wrong oracle ({other}) as tightly as the right one ({oracle})"
+    );
 }
 
-fn assert_mixed_readers_parity(first: MixedReader, second: MixedReader, second_is_int8: bool, tokens: usize) {
+fn assert_mixed_readers_parity(
+    first: MixedReader,
+    second: MixedReader,
+    second_is_int8: bool,
+    tokens: usize,
+) {
     let (features, depth) = (256usize, 512usize);
-    let ((first_codec, (first_blocks, first_dequantized)), (second_codec, (second_blocks, second_dequantized))) = (first, second);
-    let activation: Vec<f32> = random_vec(59, tokens * depth).into_iter().map(|value| value * 4.0 - 2.0).collect();
+    let (
+        (first_codec, (first_blocks, first_dequantized)),
+        (second_codec, (second_blocks, second_dequantized)),
+    ) = (first, second);
+    let activation: Vec<f32> = random_vec(59, tokens * depth)
+        .into_iter()
+        .map(|value| value * 4.0 - 2.0)
+        .collect();
     let mut program = Vec::new();
     let shape = |rows: usize| vec![Extent::Static(rows as u32), Extent::Static(depth as u32)];
     let first_node = append_input(&mut program, DType::UINT8, shape(features), "first_weight");
     let second_node = append_input(&mut program, DType::UINT8, shape(features), "second_weight");
     let activation_node = append_input(&mut program, DType::FLOAT32, shape(tokens), "activation");
-    let first_gemm = append_int8_gemm(&mut program, first_node, activation_node, "first_reader_gemm");
-    let second_gemm = append_int8_gemm(&mut program, second_node, activation_node, "second_reader_gemm");
+    let first_gemm = append_int8_gemm(
+        &mut program,
+        first_node,
+        activation_node,
+        "first_reader_gemm",
+    );
+    let second_gemm = append_int8_gemm(
+        &mut program,
+        second_node,
+        activation_node,
+        "second_reader_gemm",
+    );
     let named: Vec<(&str, QuantizedBlock<'_>)> = vec![
-        ("first_weight", QuantizedBlock::Packed { codec: first_codec, bytes: &first_blocks }),
-        ("second_weight", QuantizedBlock::Packed { codec: second_codec, bytes: &second_blocks }),
+        (
+            "first_weight",
+            QuantizedBlock::Packed {
+                codec: first_codec,
+                bytes: &first_blocks,
+            },
+        ),
+        (
+            "second_weight",
+            QuantizedBlock::Packed {
+                codec: second_codec,
+                bytes: &second_blocks,
+            },
+        ),
         ("activation", QuantizedBlock::Float32(&activation)),
     ];
-    let policy = NumericPolicy::bit_exact().with_reassociation(true).with_activation_quantization(true).with_reciprocal_activation_scale_above_rows(llama_reciprocal_above_rows()).with_activation_scale_arithmetic(llama_scale_arithmetic());
-    let mut plan = plan_named(Engine::Gpu, Some(GpuDriver::Cuda), &program, &[], &named, &[first_gemm, second_gemm], policy)
-        .expect("omega::backend plans the mixed-reader program");
+    let policy = NumericPolicy::bit_exact()
+        .with_reassociation(true)
+        .with_activation_quantization(true)
+        .with_reciprocal_activation_scale_above_rows(llama_reciprocal_above_rows())
+        .with_activation_scale_arithmetic(llama_scale_arithmetic());
+    let mut plan = plan_named(
+        Engine::Gpu,
+        Some(GpuDriver::Cuda),
+        &program,
+        &[],
+        &named,
+        &[first_gemm, second_gemm],
+        policy,
+    )
+    .expect("omega::backend plans the mixed-reader program");
     let identities = cuda_kernel_identities(&plan).expect("cuda plan exposes its kernels");
-    let evaluated = execute_plan_named(&mut plan, &named).expect("omega::backend runs the mixed-reader program");
+    let evaluated = execute_plan_named(&mut plan, &named)
+        .expect("omega::backend runs the mixed-reader program");
     let first_out = evaluated.get(first_gemm).expect("first output").0.to_vec();
-    let second_out = evaluated.get(second_gemm).expect("second output").0.to_vec();
+    let second_out = evaluated
+        .get(second_gemm)
+        .expect("second output")
+        .0
+        .to_vec();
 
     let entries = kernel_entries(&identities);
-    println!("mixed readers {first_codec:?}+{second_codec:?} {features}x{depth}x{tokens}: {entries:?}");
-    let count = |needle: &str| entries.iter().filter(|entry| entry.contains(needle)).count();
-    assert_eq!(count("block_quantize"), 1, "exactly one derived quantize for both readers: {entries:?}");
-    let (int8_form, f32_form) = if tokens == 1 { ("_smv", "_smv") } else { ("_mma8x8x16s8", "a reduce that is not _mma8x8x16s8") };
-    let int8_count = if tokens == 1 { entries.iter().filter(|entry| entry.contains("_smv") && entry.contains('q')).count() } else { count(int8_form) };
-    let expected_int8 = if second_is_int8 { 2 } else { 1 };
-    assert_eq!(int8_count, expected_int8, "{expected_int8} readers take the int8 form {int8_form}: {entries:?}");
-    let plain_matvecs = entries.iter().filter(|entry| entry.contains("_reduce_") && !entry.contains("_smv") && !entry.contains("_mma")).count();
-    let f32_readers = if tokens == 1 { plain_matvecs } else { entries.iter().filter(|entry| entry.contains("_reduce_") && !entry.contains(int8_form)).count() };
-    assert_eq!(f32_readers, 2 - expected_int8, "{} readers keep the f32-activation form {f32_form}: {entries:?}", 2 - expected_int8);
-
-    assert_int8_reader_matches(&format!("{first_codec:?}"), &first_out, &first_dequantized, &activation, depth, tokens);
-    if second_is_int8 {
-        assert_int8_reader_matches(&format!("{second_codec:?}"), &second_out, &second_dequantized, &activation, depth, tokens);
+    println!(
+        "mixed readers {first_codec:?}+{second_codec:?} {features}x{depth}x{tokens}: {entries:?}"
+    );
+    let count = |needle: &str| {
+        entries
+            .iter()
+            .filter(|entry| entry.contains(needle))
+            .count()
+    };
+    assert_eq!(
+        count("block_quantize"),
+        1,
+        "exactly one derived quantize for both readers: {entries:?}"
+    );
+    let (int8_form, f32_form) = if tokens == 1 {
+        ("_smv", "_smv")
     } else {
-        assert_f32_reader_matches(&format!("{second_codec:?}"), &second_out, &second_dequantized, &activation, depth, tokens);
+        ("_mma8x8x16s8", "a reduce that is not _mma8x8x16s8")
+    };
+    let int8_count = if tokens == 1 {
+        entries
+            .iter()
+            .filter(|entry| entry.contains("_smv") && entry.contains('q'))
+            .count()
+    } else {
+        count(int8_form)
+    };
+    let expected_int8 = if second_is_int8 { 2 } else { 1 };
+    assert_eq!(
+        int8_count, expected_int8,
+        "{expected_int8} readers take the int8 form {int8_form}: {entries:?}"
+    );
+    let plain_matvecs = entries
+        .iter()
+        .filter(|entry| {
+            entry.contains("_reduce_") && !entry.contains("_smv") && !entry.contains("_mma")
+        })
+        .count();
+    let f32_readers = if tokens == 1 {
+        plain_matvecs
+    } else {
+        entries
+            .iter()
+            .filter(|entry| entry.contains("_reduce_") && !entry.contains(int8_form))
+            .count()
+    };
+    assert_eq!(
+        f32_readers,
+        2 - expected_int8,
+        "{} readers keep the f32-activation form {f32_form}: {entries:?}",
+        2 - expected_int8
+    );
+
+    assert_int8_reader_matches(
+        &format!("{first_codec:?}"),
+        &first_out,
+        &first_dequantized,
+        &activation,
+        depth,
+        tokens,
+    );
+    if second_is_int8 {
+        assert_int8_reader_matches(
+            &format!("{second_codec:?}"),
+            &second_out,
+            &second_dequantized,
+            &activation,
+            depth,
+            tokens,
+        );
+    } else {
+        assert_f32_reader_matches(
+            &format!("{second_codec:?}"),
+            &second_out,
+            &second_dequantized,
+            &activation,
+            depth,
+            tokens,
+        );
     }
 }
 
 fn q5_0_reader() -> MixedReader {
     use proxima_gguf::quant::q5_0::{BLOCK_BYTES, QK5_0, dequantize, quantize};
-    (Codec::Q5_0, packed_weight(71, [256, 512], [BLOCK_BYTES, QK5_0], quantize, dequantize))
+    (
+        Codec::Q5_0,
+        packed_weight(71, [256, 512], [BLOCK_BYTES, QK5_0], quantize, dequantize),
+    )
 }
 
 fn q4_k_reader() -> MixedReader {
     use proxima_gguf::quant::q4_k::{BLOCK_BYTES, QK_K, dequantize, quantize};
-    (Codec::Q4K, packed_weight(73, [256, 512], [BLOCK_BYTES, QK_K], quantize, dequantize))
+    (
+        Codec::Q4K,
+        packed_weight(73, [256, 512], [BLOCK_BYTES, QK_K], quantize, dequantize),
+    )
 }
 
 fn q8_0_reader() -> MixedReader {
     use proxima_gguf::quant::q8_0::{BLOCK_BYTES, QK8_0, dequantize, quantize};
-    (Codec::Q8_0, packed_weight(53, [256, 512], [BLOCK_BYTES, QK8_0], quantize, dequantize))
+    (
+        Codec::Q8_0,
+        packed_weight(53, [256, 512], [BLOCK_BYTES, QK8_0], quantize, dequantize),
+    )
 }
 
 fn pq2_0_reader() -> MixedReader {
     use proxima_gguf::quant::pq2_0::{BLOCK_BYTES, QK_PQ2_0, dequantize, quantize};
-    (Codec::Pq2_0, packed_weight(53, [256, 512], [BLOCK_BYTES, QK_PQ2_0], quantize, dequantize))
+    (
+        Codec::Pq2_0,
+        packed_weight(
+            53,
+            [256, 512],
+            [BLOCK_BYTES, QK_PQ2_0],
+            quantize,
+            dequantize,
+        ),
+    )
 }
 
 #[proxima::test]
 #[case::one_token(1)]
 #[case::three_tokens(3)]
 #[case::prefill_like(128)]
-async fn pq2_0_reader_and_q3_k_reader_share_one_derived_node_and_only_the_eligible_one_is_int8_on_cuda(#[case] tokens: usize) {
+async fn pq2_0_reader_and_q3_k_reader_share_one_derived_node_and_only_the_eligible_one_is_int8_on_cuda(
+    #[case] tokens: usize,
+) {
     assert_mixed_readers_parity(pq2_0_reader(), q3_k_reader(), false, tokens);
 }
 
@@ -5521,7 +6772,9 @@ async fn pq2_0_reader_and_q3_k_reader_share_one_derived_node_and_only_the_eligib
 #[case::one_token(1)]
 #[case::three_tokens(3)]
 #[case::prefill_like(128)]
-async fn q8_0_reader_and_q3_k_reader_share_one_derived_node_and_only_the_eligible_one_is_int8_on_cuda(#[case] tokens: usize) {
+async fn q8_0_reader_and_q3_k_reader_share_one_derived_node_and_only_the_eligible_one_is_int8_on_cuda(
+    #[case] tokens: usize,
+) {
     assert_mixed_readers_parity(q8_0_reader(), q3_k_reader(), false, tokens);
 }
 
@@ -5529,7 +6782,9 @@ async fn q8_0_reader_and_q3_k_reader_share_one_derived_node_and_only_the_eligibl
 #[case::one_token(1)]
 #[case::three_tokens(3)]
 #[case::prefill_like(128)]
-async fn q8_0_reader_and_q5_0_reader_share_one_derived_node_and_both_are_int8_on_cuda(#[case] tokens: usize) {
+async fn q8_0_reader_and_q5_0_reader_share_one_derived_node_and_both_are_int8_on_cuda(
+    #[case] tokens: usize,
+) {
     assert_mixed_readers_parity(q8_0_reader(), q5_0_reader(), true, tokens);
 }
 
@@ -5537,7 +6792,9 @@ async fn q8_0_reader_and_q5_0_reader_share_one_derived_node_and_both_are_int8_on
 #[case::one_token(1)]
 #[case::three_tokens(3)]
 #[case::prefill_like(128)]
-async fn pq2_0_reader_and_q5_0_reader_share_one_derived_node_and_both_are_int8_on_cuda(#[case] tokens: usize) {
+async fn pq2_0_reader_and_q5_0_reader_share_one_derived_node_and_both_are_int8_on_cuda(
+    #[case] tokens: usize,
+) {
     assert_mixed_readers_parity(pq2_0_reader(), q5_0_reader(), true, tokens);
 }
 
@@ -5550,25 +6807,54 @@ async fn pq2_0_reader_and_q5_0_reader_share_one_derived_node_and_both_are_int8_o
 #[case::three_tokens(&[256, 1024, 3])]
 #[case::prefill_qwen2_hidden(&[256, 896, 128])]
 #[case::prefill_wide(&[200, 1024, 128])]
-async fn q5_0_matmul_fed_by_a_derived_node_matches_the_fake_quantized_reference_on_cuda(#[case] shape: &[usize; 3]) {
+async fn q5_0_matmul_fed_by_a_derived_node_matches_the_fake_quantized_reference_on_cuda(
+    #[case] shape: &[usize; 3],
+) {
     use proxima_gguf::quant::q5_0::{BLOCK_BYTES, QK5_0, dequantize, quantize};
-    assert_derived_matvec_parity(Codec::Q5_0, BLOCK_BYTES, QK5_0, quantize, dequantize, *shape);
+    assert_derived_matvec_parity(
+        Codec::Q5_0,
+        BLOCK_BYTES,
+        QK5_0,
+        quantize,
+        dequantize,
+        *shape,
+    );
 }
 
 #[proxima::test]
 #[case::one_token(&[300, 896, 1])]
 #[case::three_tokens(&[256, 96, 3])]
 #[case::prefill(&[256, 896, 128])]
-async fn q4_0_matmul_fed_by_a_derived_node_matches_the_fake_quantized_reference_on_cuda(#[case] shape: &[usize; 3]) {
+async fn q4_0_matmul_fed_by_a_derived_node_matches_the_fake_quantized_reference_on_cuda(
+    #[case] shape: &[usize; 3],
+) {
     use proxima_gguf::quant::q4_0::{BLOCK_BYTES, QK4_0, dequantize, quantize};
-    assert_derived_matvec_parity(Codec::Q4_0, BLOCK_BYTES, QK4_0, quantize, dequantize, *shape);
+    assert_derived_matvec_parity(
+        Codec::Q4_0,
+        BLOCK_BYTES,
+        QK4_0,
+        quantize,
+        dequantize,
+        *shape,
+    );
 }
 
-fn append_int8_gemm(program: &mut Vec<Op>, weight: NodeId, activation: NodeId, name: &str) -> NodeId {
+fn append_int8_gemm(
+    program: &mut Vec<Op>,
+    weight: NodeId,
+    activation: NodeId,
+    name: &str,
+) -> NodeId {
     append_int8_gemm_over(program, weight, activation, name, 1)
 }
 
-fn append_int8_gemm_over(program: &mut Vec<Op>, weight: NodeId, activation: NodeId, name: &str, trailing: u16) -> NodeId {
+fn append_int8_gemm_over(
+    program: &mut Vec<Op>,
+    weight: NodeId,
+    activation: NodeId,
+    name: &str,
+    trailing: u16,
+) -> NodeId {
     let loops = 2 + trailing;
     let reduced: Vec<u16> = (2..loops).collect();
     let weight_axes = [&[0u16][..], &reduced].concat();
@@ -5581,7 +6867,10 @@ fn append_int8_gemm_over(program: &mut Vec<Op>, weight: NodeId, activation: Node
             body: ScalarOp::Multiply,
             operands: vec![
                 (weight, IndexMap::Affine(projection(loops, &weight_axes))),
-                (activation, IndexMap::Affine(projection(loops, &activation_axes))),
+                (
+                    activation,
+                    IndexMap::Affine(projection(loops, &activation_axes)),
+                ),
             ],
             name: None,
         },
@@ -5647,7 +6936,10 @@ fn append_plus_one(program: &mut Vec<Op>, source: NodeId) -> NodeId {
 fn pq2_weight(seed: u64, features: usize, depth: usize) -> (Vec<u8>, Vec<f32>) {
     use proxima_gguf::quant::pq2_0::{BLOCK_BYTES, QK_PQ2_0, dequantize, quantize};
     let blocks_per_row = depth / QK_PQ2_0;
-    let source: Vec<f32> = random_vec(seed, features * depth).into_iter().map(|value| value * 4.0 - 2.0).collect();
+    let source: Vec<f32> = random_vec(seed, features * depth)
+        .into_iter()
+        .map(|value| value * 4.0 - 2.0)
+        .collect();
     let mut blocks = vec![0u8; features * blocks_per_row * BLOCK_BYTES];
     let mut dequantized = vec![0.0f32; source.len()];
     for ((row_source, row_blocks), row_dequantized) in source
@@ -5676,8 +6968,15 @@ fn exact_gemm(weight: &[f32], activation: &[f32], depth: usize, tokens: usize) -
 }
 
 fn max_over_peak(output: &[f32], reference: &[f64]) -> f64 {
-    let worst = output.iter().zip(reference).map(|(got, want)| (f64::from(*got) - want).abs()).fold(0.0, f64::max);
-    worst / reference.iter().fold(0.0f64, |peak, value| peak.max(value.abs()))
+    let worst = output
+        .iter()
+        .zip(reference)
+        .map(|(got, want)| (f64::from(*got) - want).abs())
+        .fold(0.0, f64::max);
+    worst
+        / reference
+            .iter()
+            .fold(0.0f64, |peak, value| peak.max(value.abs()))
 }
 
 fn run_int8_epilogue_plan(
@@ -5685,19 +6984,39 @@ fn run_int8_epilogue_plan(
     root: NodeId,
     named: &[(&str, QuantizedBlock<'_>)],
 ) -> (Vec<f32>, Vec<String>) {
-    let policy = NumericPolicy::bit_exact().with_reassociation(true).with_activation_quantization(true).with_reciprocal_activation_scale_above_rows(llama_reciprocal_above_rows()).with_activation_scale_arithmetic(llama_scale_arithmetic());
-    let mut plan = plan_named(Engine::Gpu, Some(GpuDriver::Cuda), program, &[], named, &[root], policy)
-        .expect("omega::backend plans the int8 gemm with a fused epilogue");
+    let policy = NumericPolicy::bit_exact()
+        .with_reassociation(true)
+        .with_activation_quantization(true)
+        .with_reciprocal_activation_scale_above_rows(llama_reciprocal_above_rows())
+        .with_activation_scale_arithmetic(llama_scale_arithmetic());
+    let mut plan = plan_named(
+        Engine::Gpu,
+        Some(GpuDriver::Cuda),
+        program,
+        &[],
+        named,
+        &[root],
+        policy,
+    )
+    .expect("omega::backend plans the int8 gemm with a fused epilogue");
     let identities = cuda_kernel_identities(&plan).expect("cuda plan exposes its kernels");
-    let output = execute_plan_named(&mut plan, named).expect("omega::backend runs the fused int8 gemm").root().to_vec();
+    let output = execute_plan_named(&mut plan, named)
+        .expect("omega::backend runs the fused int8 gemm")
+        .root()
+        .to_vec();
     (output, identities)
 }
 
 fn assert_int8_epilogue_kernel(identities: &[String]) {
     assert!(
-        identities.iter().any(|identity| identity.contains("_mma8x8x16s8") && identity.contains("epi")),
+        identities
+            .iter()
+            .any(|identity| identity.contains("_mma8x8x16s8") && identity.contains("epi")),
         "no int8 mma kernel carries the fused epilogue: {:?}",
-        identities.iter().map(|identity| identity.lines().next()).collect::<Vec<_>>()
+        identities
+            .iter()
+            .map(|identity| identity.lines().next())
+            .collect::<Vec<_>>()
     );
 }
 
@@ -5705,37 +7024,68 @@ fn assert_int8_epilogue_kernel(identities: &[String]) {
 fn int8_prefill_gemm_with_a_fused_residual_add_matches_the_fake_quantized_reference_on_cuda() {
     let (features, depth, tokens) = (256usize, 512usize, 77usize);
     let (weight_blocks, dequantized) = pq2_weight(53, features, depth);
-    let activation: Vec<f32> = random_vec(59, tokens * depth).into_iter().map(|value| value * 4.0 - 2.0).collect();
+    let activation: Vec<f32> = random_vec(59, tokens * depth)
+        .into_iter()
+        .map(|value| value * 4.0 - 2.0)
+        .collect();
     let residual = random_vec(61, features * tokens);
     let mut program = Vec::new();
     let shape = |rows: usize| vec![Extent::Static(rows as u32), Extent::Static(depth as u32)];
     let weight = append_input(&mut program, DType::UINT8, shape(features), "weight");
     let activation_node = append_input(&mut program, DType::FLOAT32, shape(tokens), "activation");
-    let residual_node =
-        append_input(&mut program, DType::FLOAT32, vec![Extent::Static(features as u32), Extent::Static(tokens as u32)], "residual");
+    let residual_node = append_input(
+        &mut program,
+        DType::FLOAT32,
+        vec![
+            Extent::Static(features as u32),
+            Extent::Static(tokens as u32),
+        ],
+        "residual",
+    );
     let sum = append_int8_gemm(&mut program, weight, activation_node, "int8_residual_gemm");
     let root = append_binary(&mut program, ScalarOp::Add, sum, residual_node);
     let named: Vec<(&str, QuantizedBlock<'_>)> = vec![
-        ("weight", QuantizedBlock::Packed { codec: Codec::Pq2_0, bytes: &weight_blocks }),
+        (
+            "weight",
+            QuantizedBlock::Packed {
+                codec: Codec::Pq2_0,
+                bytes: &weight_blocks,
+            },
+        ),
         ("activation", QuantizedBlock::Float32(&activation)),
         ("residual", QuantizedBlock::Float32(&residual)),
     ];
     let (output, identities) = run_int8_epilogue_plan(&program, root, &named);
 
     assert_int8_epilogue_kernel(&identities);
-    let reference: Vec<f64> = exact_gemm(&dequantized, &fake_quantize_blocks(&activation, true, ScaleArithmetic::for_rows(tokens as u64, llama_policy())), depth, tokens)
-        .into_iter()
-        .zip(&residual)
-        .map(|(product, addend)| product + f64::from(*addend))
-        .collect();
+    let reference: Vec<f64> = exact_gemm(
+        &dequantized,
+        &fake_quantize_blocks(
+            &activation,
+            true,
+            ScaleArithmetic::for_rows(tokens as u64, llama_policy()),
+        ),
+        depth,
+        tokens,
+    )
+    .into_iter()
+    .zip(&residual)
+    .map(|(product, addend)| product + f64::from(*addend))
+    .collect();
     let unquantized: Vec<f64> = exact_gemm(&dequantized, &activation, depth, tokens)
         .into_iter()
         .zip(&residual)
         .map(|(product, addend)| product + f64::from(*addend))
         .collect();
     let agreement = max_over_peak(&output, &reference);
-    assert!(output.iter().all(|value| value.is_finite()) && agreement < 2e-5, "residual epilogue disagrees by {agreement} of peak");
-    assert!(max_over_peak(&output, &unquantized) > 2.0 * agreement, "degenerate control: output matches the unquantized activations");
+    assert!(
+        output.iter().all(|value| value.is_finite()) && agreement < 2e-5,
+        "residual epilogue disagrees by {agreement} of peak"
+    );
+    assert!(
+        max_over_peak(&output, &unquantized) > 2.0 * agreement,
+        "degenerate control: output matches the unquantized activations"
+    );
 }
 
 #[test]
@@ -5743,7 +7093,10 @@ fn int8_prefill_gemm_with_a_fused_swiglu_matches_the_fake_quantized_reference_on
     let (features, depth, tokens) = (256usize, 512usize, 77usize);
     let (gate_blocks, gate_dequantized) = pq2_weight(53, features, depth);
     let (up_blocks, up_dequantized) = pq2_weight(67, features, depth);
-    let activation: Vec<f32> = random_vec(59, tokens * depth).into_iter().map(|value| value * 4.0 - 2.0).collect();
+    let activation: Vec<f32> = random_vec(59, tokens * depth)
+        .into_iter()
+        .map(|value| value * 4.0 - 2.0)
+        .collect();
     let mut program = Vec::new();
     let shape = |rows: usize| vec![Extent::Static(rows as u32), Extent::Static(depth as u32)];
     let gate_weight = append_input(&mut program, DType::UINT8, shape(features), "gate_weight");
@@ -5758,8 +7111,20 @@ fn int8_prefill_gemm_with_a_fused_swiglu_matches_the_fake_quantized_reference_on
     let silu = append_binary(&mut program, ScalarOp::Multiply, gate, sigmoid);
     let root = append_binary(&mut program, ScalarOp::Multiply, silu, up);
     let named: Vec<(&str, QuantizedBlock<'_>)> = vec![
-        ("gate_weight", QuantizedBlock::Packed { codec: Codec::Pq2_0, bytes: &gate_blocks }),
-        ("up_weight", QuantizedBlock::Packed { codec: Codec::Pq2_0, bytes: &up_blocks }),
+        (
+            "gate_weight",
+            QuantizedBlock::Packed {
+                codec: Codec::Pq2_0,
+                bytes: &gate_blocks,
+            },
+        ),
+        (
+            "up_weight",
+            QuantizedBlock::Packed {
+                codec: Codec::Pq2_0,
+                bytes: &up_blocks,
+            },
+        ),
         ("activation", QuantizedBlock::Float32(&activation)),
     ];
     let (output, identities) = run_int8_epilogue_plan(&program, root, &named);
@@ -5768,11 +7133,28 @@ fn int8_prefill_gemm_with_a_fused_swiglu_matches_the_fake_quantized_reference_on
     let swiglu = |activations: &[f32]| -> Vec<f64> {
         let gates = exact_gemm(&gate_dequantized, activations, depth, tokens);
         let ups = exact_gemm(&up_dequantized, activations, depth, tokens);
-        gates.into_iter().zip(ups).map(|(gate, up)| gate / (1.0 + (-gate).exp()) * up).collect()
+        gates
+            .into_iter()
+            .zip(ups)
+            .map(|(gate, up)| gate / (1.0 + (-gate).exp()) * up)
+            .collect()
     };
-    let agreement = max_over_peak(&output, &swiglu(&fake_quantize_blocks(&activation, true, ScaleArithmetic::Quotient)));
-    assert!(output.iter().all(|value| value.is_finite()) && agreement < 2e-5, "swiglu epilogue disagrees by {agreement} of peak");
-    assert!(max_over_peak(&output, &swiglu(&activation)) > 2.0 * agreement, "degenerate control: output matches the unquantized activations");
+    let agreement = max_over_peak(
+        &output,
+        &swiglu(&fake_quantize_blocks(
+            &activation,
+            true,
+            ScaleArithmetic::Quotient,
+        )),
+    );
+    assert!(
+        output.iter().all(|value| value.is_finite()) && agreement < 2e-5,
+        "swiglu epilogue disagrees by {agreement} of peak"
+    );
+    assert!(
+        max_over_peak(&output, &swiglu(&activation)) > 2.0 * agreement,
+        "degenerate control: output matches the unquantized activations"
+    );
 }
 
 #[test]
@@ -5780,34 +7162,84 @@ fn one_block_quantize_feeds_two_int8_gemms_and_matches_the_fake_quantized_refere
     let (features, depth, tokens) = (256usize, 512usize, 77usize);
     let (gate_blocks, gate_dequantized) = pq2_weight(53, features, depth);
     let (up_blocks, up_dequantized) = pq2_weight(67, features, depth);
-    let activation: Vec<f32> = random_vec(59, tokens * depth).into_iter().map(|value| value * 4.0 - 2.0).collect();
+    let activation: Vec<f32> = random_vec(59, tokens * depth)
+        .into_iter()
+        .map(|value| value * 4.0 - 2.0)
+        .collect();
     let mut program = Vec::new();
     let shape = |rows: usize| vec![Extent::Static(rows as u32), Extent::Static(depth as u32)];
     let gate_weight = append_input(&mut program, DType::UINT8, shape(features), "gate_weight");
     let up_weight = append_input(&mut program, DType::UINT8, shape(features), "up_weight");
     let activation_node = append_input(&mut program, DType::FLOAT32, shape(tokens), "activation");
-    let gate = append_int8_gemm(&mut program, gate_weight, activation_node, "shared_gate_gemm");
+    let gate = append_int8_gemm(
+        &mut program,
+        gate_weight,
+        activation_node,
+        "shared_gate_gemm",
+    );
     let up = append_int8_gemm(&mut program, up_weight, activation_node, "shared_up_gemm");
     let root = append_binary(&mut program, ScalarOp::Add, gate, up);
     let named: Vec<(&str, QuantizedBlock<'_>)> = vec![
-        ("gate_weight", QuantizedBlock::Packed { codec: Codec::Pq2_0, bytes: &gate_blocks }),
-        ("up_weight", QuantizedBlock::Packed { codec: Codec::Pq2_0, bytes: &up_blocks }),
+        (
+            "gate_weight",
+            QuantizedBlock::Packed {
+                codec: Codec::Pq2_0,
+                bytes: &gate_blocks,
+            },
+        ),
+        (
+            "up_weight",
+            QuantizedBlock::Packed {
+                codec: Codec::Pq2_0,
+                bytes: &up_blocks,
+            },
+        ),
         ("activation", QuantizedBlock::Float32(&activation)),
     ];
     let (output, identities) = run_int8_epilogue_plan(&program, root, &named);
 
-    let entries: Vec<&str> = identities.iter().filter_map(|identity| identity.lines().next()).collect();
-    let quantizers = entries.iter().filter(|entry| entry.contains("block_quantize")).count();
-    let gemms = entries.iter().filter(|entry| entry.contains("_mma8x8x16s8")).count();
-    assert_eq!((quantizers, gemms), (1, 2), "one shared quantize node must feed two int8 gemms: {entries:?}");
+    let entries: Vec<&str> = identities
+        .iter()
+        .filter_map(|identity| identity.lines().next())
+        .collect();
+    let quantizers = entries
+        .iter()
+        .filter(|entry| entry.contains("block_quantize"))
+        .count();
+    let gemms = entries
+        .iter()
+        .filter(|entry| entry.contains("_mma8x8x16s8"))
+        .count();
+    assert_eq!(
+        (quantizers, gemms),
+        (1, 2),
+        "one shared quantize node must feed two int8 gemms: {entries:?}"
+    );
     let summed = |activations: &[f32]| -> Vec<f64> {
         let gates = exact_gemm(&gate_dequantized, activations, depth, tokens);
         let ups = exact_gemm(&up_dequantized, activations, depth, tokens);
-        gates.into_iter().zip(ups).map(|(gate, up)| gate + up).collect()
+        gates
+            .into_iter()
+            .zip(ups)
+            .map(|(gate, up)| gate + up)
+            .collect()
     };
-    let agreement = max_over_peak(&output, &summed(&fake_quantize_blocks(&activation, true, ScaleArithmetic::Quotient)));
-    assert!(output.iter().all(|value| value.is_finite()) && agreement < 2e-5, "shared quantize disagrees by {agreement} of peak");
-    assert!(max_over_peak(&output, &summed(&activation)) > 2.0 * agreement, "degenerate control: output matches the unquantized activations");
+    let agreement = max_over_peak(
+        &output,
+        &summed(&fake_quantize_blocks(
+            &activation,
+            true,
+            ScaleArithmetic::Quotient,
+        )),
+    );
+    assert!(
+        output.iter().all(|value| value.is_finite()) && agreement < 2e-5,
+        "shared quantize disagrees by {agreement} of peak"
+    );
+    assert!(
+        max_over_peak(&output, &summed(&activation)) > 2.0 * agreement,
+        "degenerate control: output matches the unquantized activations"
+    );
 }
 
 #[proxima::test]
@@ -5818,7 +7250,9 @@ fn one_block_quantize_feeds_two_int8_gemms_and_matches_the_fake_quantized_refere
 #[case::three_tokens_qwen2_ffn_depth(&[256, 4864, 3])]
 #[case::prefill(&[256, 512, 128])]
 #[case::prefill_qwen2_ffn_depth(&[200, 4864, 128])]
-async fn q4_k_matmul_fed_by_a_derived_node_subtracts_the_min_term_against_the_activation_code_sum_on_cuda(#[case] shape: &[usize; 3]) {
+async fn q4_k_matmul_fed_by_a_derived_node_subtracts_the_min_term_against_the_activation_code_sum_on_cuda(
+    #[case] shape: &[usize; 3],
+) {
     use proxima_gguf::quant::q4_k::{BLOCK_BYTES, QK_K, dequantize, quantize};
     assert_derived_matvec_parity(Codec::Q4K, BLOCK_BYTES, QK_K, quantize, dequantize, *shape);
 }
@@ -5831,7 +7265,9 @@ async fn q4_k_matmul_fed_by_a_derived_node_subtracts_the_min_term_against_the_ac
 #[case::three_tokens_qwen2_ffn_depth(&[256, 4864, 3])]
 #[case::prefill(&[256, 512, 128])]
 #[case::prefill_qwen2_ffn_depth(&[200, 4864, 128])]
-async fn q5_k_matmul_fed_by_a_derived_node_subtracts_the_min_term_against_the_activation_code_sum_on_cuda(#[case] shape: &[usize; 3]) {
+async fn q5_k_matmul_fed_by_a_derived_node_subtracts_the_min_term_against_the_activation_code_sum_on_cuda(
+    #[case] shape: &[usize; 3],
+) {
     use proxima_gguf::quant::q5_k::{BLOCK_BYTES, QK_K, dequantize, quantize};
     assert_derived_matvec_parity(Codec::Q5K, BLOCK_BYTES, QK_K, quantize, dequantize, *shape);
 }
@@ -5844,31 +7280,44 @@ async fn q5_k_matmul_fed_by_a_derived_node_subtracts_the_min_term_against_the_ac
 #[case::three_tokens_qwen2_ffn_depth(&[256, 4864, 3])]
 #[case::prefill(&[256, 512, 128])]
 #[case::prefill_qwen2_ffn_depth(&[200, 4864, 128])]
-async fn q6_k_matmul_fed_by_a_derived_node_folds_two_int8_sub_scales_per_chunk_on_cuda(#[case] shape: &[usize; 3]) {
+async fn q6_k_matmul_fed_by_a_derived_node_folds_two_int8_sub_scales_per_chunk_on_cuda(
+    #[case] shape: &[usize; 3],
+) {
     use proxima_gguf::quant::q6_k::{BLOCK_BYTES, QK_K, dequantize, quantize};
     assert_derived_matvec_parity(Codec::Q6K, BLOCK_BYTES, QK_K, quantize, dequantize, *shape);
 }
 
 fn q5_k_reader() -> MixedReader {
     use proxima_gguf::quant::q5_k::{BLOCK_BYTES, QK_K, dequantize, quantize};
-    (Codec::Q5K, packed_weight(79, [256, 512], [BLOCK_BYTES, QK_K], quantize, dequantize))
+    (
+        Codec::Q5K,
+        packed_weight(79, [256, 512], [BLOCK_BYTES, QK_K], quantize, dequantize),
+    )
 }
 
 fn q6_k_reader() -> MixedReader {
     use proxima_gguf::quant::q6_k::{BLOCK_BYTES, QK_K, dequantize, quantize};
-    (Codec::Q6K, packed_weight(83, [256, 512], [BLOCK_BYTES, QK_K], quantize, dequantize))
+    (
+        Codec::Q6K,
+        packed_weight(83, [256, 512], [BLOCK_BYTES, QK_K], quantize, dequantize),
+    )
 }
 
 fn q3_k_reader() -> MixedReader {
     use proxima_gguf::quant::q3_k::{BLOCK_BYTES, QK_K, dequantize, quantize};
-    (Codec::Q3K, packed_weight(89, [256, 512], [BLOCK_BYTES, QK_K], quantize, dequantize))
+    (
+        Codec::Q3K,
+        packed_weight(89, [256, 512], [BLOCK_BYTES, QK_K], quantize, dequantize),
+    )
 }
 
 #[proxima::test]
 #[case::one_token(1)]
 #[case::three_tokens(3)]
 #[case::prefill_like(128)]
-async fn q4_k_reader_and_q5_0_reader_share_one_derived_node_and_both_are_int8_on_cuda(#[case] tokens: usize) {
+async fn q4_k_reader_and_q5_0_reader_share_one_derived_node_and_both_are_int8_on_cuda(
+    #[case] tokens: usize,
+) {
     assert_mixed_readers_parity(q4_k_reader(), q5_0_reader(), true, tokens);
 }
 
@@ -5876,7 +7325,9 @@ async fn q4_k_reader_and_q5_0_reader_share_one_derived_node_and_both_are_int8_on
 #[case::one_token(1)]
 #[case::three_tokens(3)]
 #[case::prefill_like(128)]
-async fn q5_k_reader_and_q6_k_reader_share_one_derived_node_and_both_are_int8_on_cuda(#[case] tokens: usize) {
+async fn q5_k_reader_and_q6_k_reader_share_one_derived_node_and_both_are_int8_on_cuda(
+    #[case] tokens: usize,
+) {
     assert_mixed_readers_parity(q5_k_reader(), q6_k_reader(), true, tokens);
 }
 
@@ -5884,7 +7335,9 @@ async fn q5_k_reader_and_q6_k_reader_share_one_derived_node_and_both_are_int8_on
 #[case::one_token(1)]
 #[case::three_tokens(3)]
 #[case::prefill_like(128)]
-async fn q6_k_reader_and_q3_k_reader_share_one_derived_node_and_only_the_eligible_one_is_int8_on_cuda(#[case] tokens: usize) {
+async fn q6_k_reader_and_q3_k_reader_share_one_derived_node_and_only_the_eligible_one_is_int8_on_cuda(
+    #[case] tokens: usize,
+) {
     assert_mixed_readers_parity(q6_k_reader(), q3_k_reader(), false, tokens);
 }
 
@@ -5914,7 +7367,12 @@ fn gathered_expert_program_with_activation(
         ],
         "weight",
     );
-    let route = append_input(&mut program, DType::INT32, vec![Extent::Static(seq)], "route");
+    let route = append_input(
+        &mut program,
+        DType::INT32,
+        vec![Extent::Static(seq)],
+        "route",
+    );
     let activation_axes: &[u16] = if shared_activation { &[2] } else { &[0, 2] };
     let activation_shape = if shared_activation {
         vec![Extent::Static(k)]
@@ -5943,7 +7401,10 @@ fn gathered_expert_program_with_activation(
             body: ScalarOp::Multiply,
             operands: vec![
                 (weight, gather_map),
-                (activation, IndexMap::Affine(map::projection(3, activation_axes))),
+                (
+                    activation,
+                    IndexMap::Affine(map::projection(3, activation_axes)),
+                ),
             ],
             name: None,
         },
@@ -6062,7 +7523,10 @@ fn a_strided_fused_gate_up_stack_uploads_and_routes_on_cuda_bit_identically_to_t
             .map(|value| (value * 4.0 - 2.0) * (1.0 + half as f32))
             .collect();
         let mut encoded = vec![0u8; half_bytes];
-        for (row_values, row_blocks) in values.chunks_exact(k).zip(encoded.chunks_exact_mut(half_bytes / rows)) {
+        for (row_values, row_blocks) in values
+            .chunks_exact(k)
+            .zip(encoded.chunks_exact_mut(half_bytes / rows))
+        {
             quantize(row_values, row_blocks).expect("row is one super-block");
         }
         fused.extend_from_slice(&encoded);
@@ -6081,7 +7545,8 @@ fn a_strided_fused_gate_up_stack_uploads_and_routes_on_cuda_bit_identically_to_t
                 fused[start..start + half_bytes].iter().copied()
             })
             .collect();
-        let span = &fused[half * half_bytes..(n_experts - 1) * 2 * half_bytes + (half + 1) * half_bytes];
+        let span =
+            &fused[half * half_bytes..(n_experts - 1) * 2 * half_bytes + (half + 1) * half_bytes];
         let strided = QuantizedBlock::PackedStrided {
             codec: Codec::Q4K,
             bytes: span,
@@ -6096,11 +7561,24 @@ fn a_strided_fused_gate_up_stack_uploads_and_routes_on_cuda_bit_identically_to_t
         let from_view = run_gathered_experts_on_cuda(strided, shape, &route, &activation);
         let from_copy = run_gathered_experts_on_cuda(copied, shape, &route, &activation);
 
-        assert_eq!(from_view.len(), route.len() * rows, "degenerate gate: no outputs");
-        assert!(from_view.iter().any(|value| *value != 0.0), "degenerate gate: all zero");
         assert_eq!(
-            from_view.iter().map(|value| value.to_bits()).collect::<Vec<_>>(),
-            from_copy.iter().map(|value| value.to_bits()).collect::<Vec<_>>(),
+            from_view.len(),
+            route.len() * rows,
+            "degenerate gate: no outputs"
+        );
+        assert!(
+            from_view.iter().any(|value| *value != 0.0),
+            "degenerate gate: all zero"
+        );
+        assert_eq!(
+            from_view
+                .iter()
+                .map(|value| value.to_bits())
+                .collect::<Vec<_>>(),
+            from_copy
+                .iter()
+                .map(|value| value.to_bits())
+                .collect::<Vec<_>>(),
             "half {half}: strided upload differs from the packed copy on cuda"
         );
     }
@@ -6171,8 +7649,15 @@ fn a_stacked_q8_0_expert_product_on_the_lean_gathered_loop_matches_the_f64_oracl
     let output = run_q8_0_expert_stack_relaxed(&packed, &route, &activation)
         .expect("a valid route runs on a real cuda device");
 
-    assert_eq!(output.len(), route.len() * STACKED_ROWS, "one output per (token, row)");
-    let peak = output.iter().map(|value| value.abs()).fold(0.0f32, f32::max);
+    assert_eq!(
+        output.len(),
+        route.len() * STACKED_ROWS,
+        "one output per (token, row)"
+    );
+    let peak = output
+        .iter()
+        .map(|value| value.abs())
+        .fold(0.0f32, f32::max);
     assert!(peak > 0.0, "an all-zero output would make parity vacuous");
     let mut worst = 0.0f64;
     for (token, &expert) in route.iter().enumerate() {
@@ -6208,7 +7693,9 @@ fn an_out_of_range_stacked_q8_0_expert_route_faults_on_the_lean_gathered_loop() 
         .expect_err("an out-of-range expert route must fault on cuda, not clamp");
 
     match error {
-        BackendError::Cuda(omega::CudaDriverError::GatherIndexOutOfRange { index: 999, .. }) => {}
+        BackendError::Cuda(omega::CudaDriverError::GatherIndexOutOfRange {
+            index: 999, ..
+        }) => {}
         other => panic!("expected a cuda GatherIndexOutOfRange at index 999, got {other:?}"),
     }
 }
@@ -6235,35 +7722,65 @@ fn run_q8_0_expert_stack_staged_with_activation(
         shared_activation,
     );
     let named: Vec<(&str, QuantizedBlock<'_>)> = vec![
-        ("weight", QuantizedBlock::Packed { codec: Codec::Q8_0, bytes: packed }),
+        (
+            "weight",
+            QuantizedBlock::Packed {
+                codec: Codec::Q8_0,
+                bytes: packed,
+            },
+        ),
         ("route", QuantizedBlock::Float32(route)),
         ("activation", QuantizedBlock::Float32(activation)),
     ];
     let policy = NumericPolicy::default().with_activation_quantization(true);
-    let mut plan = plan_named(Engine::Gpu, Some(GpuDriver::Cuda), &program, &[], &named, &[sum], policy)
-        .expect("omega::backend plans the stacked q8_0 expert reduce on cuda");
+    let mut plan = plan_named(
+        Engine::Gpu,
+        Some(GpuDriver::Cuda),
+        &program,
+        &[],
+        &named,
+        &[sum],
+        policy,
+    )
+    .expect("omega::backend plans the stacked q8_0 expert reduce on cuda");
     let identities = cuda_kernel_identities(&plan).expect("a cuda plan");
     let result = execute_plan_named(&mut plan, &named).map(|run| run.root().to_vec());
     (identities, result)
 }
 
 #[test]
-fn a_stacked_q8_0_expert_product_on_the_staged_gathered_dp4a_matches_the_int8_grid_oracle_on_cuda() {
+fn a_stacked_q8_0_expert_product_on_the_staged_gathered_dp4a_matches_the_int8_grid_oracle_on_cuda()
+{
     let (packed, stored) = q8_0_expert_stack(721);
     let route = [31.0f32, 0.0, 17.0, 5.0, 22.0, 9.0, 30.0, 12.0];
-    let raw: Vec<f32> = random_vec(722, STACKED_DEPTH).into_iter().map(|value| value * 2.0 - 1.0).collect();
+    let raw: Vec<f32> = random_vec(722, STACKED_DEPTH)
+        .into_iter()
+        .map(|value| value * 2.0 - 1.0)
+        .collect();
     let rounded = on_the_int8_grid(&raw);
 
     let (identities, result) = run_q8_0_expert_stack_staged(&packed, &route, &raw);
     let output = result.expect("a valid route runs on a real cuda device");
 
     assert!(
-        identities.iter().any(|identity| identity.contains("_smv") && identity.contains("_sg1")),
+        identities
+            .iter()
+            .any(|identity| identity.contains("_smv") && identity.contains("_sg1")),
         "the stacked expert product must lower to the gathered staged dp4a matvec, got {:?}",
-        identities.iter().map(|identity| identity.lines().next()).collect::<Vec<_>>()
+        identities
+            .iter()
+            .map(|identity| identity.lines().next())
+            .collect::<Vec<_>>()
     );
-    assert_eq!(output.len(), route.len() * STACKED_ROWS, "one output per (expert slot, row)");
-    let peak = output.iter().map(|value| value.abs()).fold(0.0f32, f32::max);
+    assert_eq!(
+        output.len(),
+        route.len() * STACKED_ROWS,
+        "one output per (expert slot, row)"
+    );
+    let peak = output
+        .iter()
+        .map(|value| value.abs())
+        .fold(0.0f32, f32::max);
     assert!(peak > 0.0, "an all-zero output would make parity vacuous");
     let mut worst = 0.0f64;
     for (slot, &expert) in route.iter().enumerate() {
@@ -6321,16 +7838,29 @@ fn a_stacked_q8_0_expert_product_with_a_per_slot_activation_matches_the_int8_gri
     let rounded = fake_quantize_blocks(&raw, true, ScaleArithmetic::Quotient);
     let slot_row = |slot: usize| rounded[slot * STACKED_DEPTH..(slot + 1) * STACKED_DEPTH].to_vec();
 
-    let (identities, result) = run_q8_0_expert_stack_staged_with_activation(&packed, &route, &raw, false);
+    let (identities, result) =
+        run_q8_0_expert_stack_staged_with_activation(&packed, &route, &raw, false);
     let output = result.expect("a valid route runs on a real cuda device");
 
     assert!(
-        identities.iter().any(|identity| identity.contains("_smv") && identity.contains("_sg1") && identity.contains("_ss1")),
+        identities.iter().any(|identity| identity.contains("_smv")
+            && identity.contains("_sg1")
+            && identity.contains("_ss1")),
         "the per-slot expert product must lower to the per-slot staged dp4a matvec, got {:?}",
-        identities.iter().map(|identity| identity.lines().next()).collect::<Vec<_>>()
+        identities
+            .iter()
+            .map(|identity| identity.lines().next())
+            .collect::<Vec<_>>()
     );
-    assert_eq!(output.len(), route.len() * STACKED_ROWS, "one output per (expert slot, row)");
-    let peak = output.iter().map(|value| value.abs()).fold(0.0f32, f32::max);
+    assert_eq!(
+        output.len(),
+        route.len() * STACKED_ROWS,
+        "one output per (expert slot, row)"
+    );
+    let peak = output
+        .iter()
+        .map(|value| value.abs())
+        .fold(0.0f32, f32::max);
     assert!(peak > 0.0, "an all-zero output would make parity vacuous");
     let worst = stacked_q8_0_worst_error(&output, &stored, &route, slot_row);
     assert!(
@@ -6354,7 +7884,9 @@ fn an_out_of_range_stacked_q8_0_expert_route_faults_on_the_staged_gathered_dp4a(
     let error = result.expect_err("an out-of-range expert route must fault on cuda, not clamp");
 
     match error {
-        BackendError::Cuda(omega::CudaDriverError::GatherIndexOutOfRange { index: 999, .. }) => {}
+        BackendError::Cuda(omega::CudaDriverError::GatherIndexOutOfRange {
+            index: 999, ..
+        }) => {}
         other => panic!("expected a cuda GatherIndexOutOfRange at index 999, got {other:?}"),
     }
 }
@@ -6421,16 +7953,37 @@ fn gathered_activations_above_the_tile_range_stay_finite_on_cuda() {
 /// product with at least the grouped minimum of token rows takes the route prepass and the grouped
 /// kernel, and equals the decode oracle over the same packed blocks.
 #[test]
-fn a_gathered_expert_product_above_the_grouped_minimum_takes_the_grouped_kernel_and_matches_the_decode_oracle_on_cuda() {
+fn a_gathered_expert_product_above_the_grouped_minimum_takes_the_grouped_kernel_and_matches_the_decode_oracle_on_cuda()
+ {
     let (experts, rows, depth) = (8, 128, 512);
-    let tokens = usize::try_from(omega::sized::CUDA_GROUPED_CONTRACTION_MIN_TOKENS).expect("the minimum fits a count") + 16;
-    let route: Vec<_> = (0..tokens).map(|token| ((token * 5 + token / 3) % experts) as _).collect();
-    let activation: Vec<_> = random_vec(731, tokens * depth).into_iter().map(|value| value * 2.0 - 1.0).collect();
-    let inputs = vec![("route".to_string(), route), ("activation".to_string(), activation)];
+    let tokens = usize::try_from(omega::sized::CUDA_GROUPED_CONTRACTION_MIN_TOKENS)
+        .expect("the minimum fits a count")
+        + 16;
+    let route: Vec<_> = (0..tokens)
+        .map(|token| ((token * 5 + token / 3) % experts) as _)
+        .collect();
+    let activation: Vec<_> = random_vec(731, tokens * depth)
+        .into_iter()
+        .map(|value| value * 2.0 - 1.0)
+        .collect();
+    let inputs = vec![
+        ("route".to_string(), route),
+        ("activation".to_string(), activation),
+    ];
     let codecs: Vec<Codec> = Codec::ALL
         .into_iter()
-        .filter(|codec| omega::cuda::is_mma_weight(*codec) && omega::cuda::is_int8_weight(omega::cuda::target::Target::CUDA, *codec))
-        .filter(|codec| codec.block_layout().is_some_and(|layout| depth % usize::from(layout.elements) == 0))
+        .filter(|codec| {
+            omega::cuda::mma_admits(
+                codec,
+                &omega::cuda::executes(&omega::cuda::target::Target::CUDA),
+            ) && !codec.is_quantized_activation()
+                && omega::cuda::is_int8_weight(omega::cuda::target::Target::CUDA, *codec)
+        })
+        .filter(|codec| {
+            codec
+                .block_layout()
+                .is_some_and(|layout| depth % usize::from(layout.elements) == 0)
+        })
         .collect();
     assert!(!codecs.is_empty(), "the decode table accepts block codecs");
     let route = &inputs[0].1;
@@ -6438,23 +7991,47 @@ fn a_gathered_expert_product_above_the_grouped_minimum_takes_the_grouped_kernel_
     let mut table: Vec<(Codec, bool, _, _)> = Vec::new();
     for codec in codecs {
         let layout = codec.block_layout().expect("a block codec");
-        let weight = arbitrary_blocks(&layout, experts * rows * depth / usize::from(layout.elements), 733);
-        let (program, sum) = gathered_expert_program(experts.try_into().unwrap(), rows.try_into().unwrap(), depth.try_into().unwrap(), tokens.try_into().unwrap());
+        let weight = arbitrary_blocks(
+            &layout,
+            experts * rows * depth / usize::from(layout.elements),
+            733,
+        );
+        let (program, sum) = gathered_expert_program(
+            experts.try_into().unwrap(),
+            rows.try_into().unwrap(),
+            depth.try_into().unwrap(),
+            tokens.try_into().unwrap(),
+        );
         let mut named = as_named_blocks(&inputs);
         named.push(("weight", QuantizedBlock::Packed { codec, bytes: &weight }));
         let mut plan = plan_named(Engine::Gpu, Some(GpuDriver::Cuda), &program, &[], &named, &[sum], NumericPolicy::bit_exact().with_reassociation(true).with_input_rounding(true))
             .expect("the gathered expert product plans on cuda");
         let identities = cuda_kernel_identities(&plan).expect("a cuda plan");
-        let entries: Vec<&str> = identities.iter().filter_map(|identity| identity.lines().next()).collect();
-        let planned_grouped = entries.iter().any(|entry| entry.contains("_grp1") && !entry.ends_with("_route_prepass"))
-            && entries.iter().any(|entry| entry.contains("_grp1") && entry.ends_with("_route_prepass"));
-        let actual = execute_plan_named(&mut plan, &named).expect("the grouped product runs on cuda");
-        assert_eq!(actual.root().len(), tokens * rows, "{codec:?}: one output per (token, row)");
+        let entries: Vec<&str> = identities
+            .iter()
+            .filter_map(|identity| identity.lines().next())
+            .collect();
+        let planned_grouped = entries
+            .iter()
+            .any(|entry| entry.contains("_grp1") && !entry.ends_with("_route_prepass"))
+            && entries
+                .iter()
+                .any(|entry| entry.contains("_grp1") && entry.ends_with("_route_prepass"));
+        let actual =
+            execute_plan_named(&mut plan, &named).expect("the grouped product runs on cuda");
+        assert_eq!(
+            actual.root().len(),
+            tokens * rows,
+            "{codec:?}: one output per (token, row)"
+        );
         let mut decoded = vec![Default::default(); experts * rows * depth];
         block_layout::dequantize(&layout, &weight, &mut decoded).expect("whole blocks");
         let exact_at = |token: usize, row: usize| {
             let start = (route[token] as usize * rows + row) * depth;
-            (0..depth).map(|index| decoded[start + index] * activation[token * depth + index]).reduce(|sum, term| sum + term).unwrap_or_default()
+            (0..depth)
+                .map(|index| decoded[start + index] * activation[token * depth + index])
+                .reduce(|sum, term| sum + term)
+                .unwrap_or_default()
         };
         let (mut worst, mut magnitude) = (Default::default(), Default::default());
         for (slot, got) in actual.root().iter().enumerate() {
@@ -6466,50 +8043,118 @@ fn a_gathered_expert_product_above_the_grouped_minimum_takes_the_grouped_kernel_
     }
     let failures: Vec<_> = table
         .iter()
-        .filter(|(_, planned_grouped, worst, magnitude)| !planned_grouped || *magnitude <= 0.0 || worst / magnitude >= 1e-5)
+        .filter(|(_, planned_grouped, worst, magnitude)| {
+            !planned_grouped || *magnitude <= 0.0 || worst / magnitude >= 1e-5
+        })
         .collect();
-    assert!(failures.is_empty(), "grouped kernel disagrees with the decode oracle; failing rows (codec, planned_grouped, worst, magnitude): {failures:?}; whole table: {table:?}");
+    assert!(
+        failures.is_empty(),
+        "grouped kernel disagrees with the decode oracle; failing rows (codec, planned_grouped, worst, magnitude): {failures:?}; whole table: {table:?}"
+    );
 }
 
 /// The grouped form on the int8 tensor-core path: with activation quantization granted the gathered
 /// expert product plans the prepass and the grouped kernel over the q8_1 activation rows, and equals
 /// the decode oracle dotted with the activation quantized to q8_1 by the independent test-side oracle.
 #[test]
-fn a_gathered_expert_product_under_activation_quantization_takes_the_int8_grouped_kernel_and_matches_the_q8_1_oracle_on_cuda() {
+fn a_gathered_expert_product_under_activation_quantization_takes_the_int8_grouped_kernel_and_matches_the_q8_1_oracle_on_cuda()
+ {
     let (experts, rows, depth) = (8, 128, 512);
-    let tokens = usize::try_from(omega::sized::CUDA_GROUPED_CONTRACTION_MIN_TOKENS).expect("the minimum fits a count") + 16;
-    let route: Vec<_> = (0..tokens).map(|token| ((token * 5 + token / 3) % experts) as _).collect();
-    let activation: Vec<_> = random_vec(741, tokens * depth).into_iter().map(|value| value * 2.0 - 1.0).collect();
-    let inputs = vec![("route".to_string(), route), ("activation".to_string(), activation)];
+    let tokens = usize::try_from(omega::sized::CUDA_GROUPED_CONTRACTION_MIN_TOKENS)
+        .expect("the minimum fits a count")
+        + 16;
+    let route: Vec<_> = (0..tokens)
+        .map(|token| ((token * 5 + token / 3) % experts) as _)
+        .collect();
+    let activation: Vec<_> = random_vec(741, tokens * depth)
+        .into_iter()
+        .map(|value| value * 2.0 - 1.0)
+        .collect();
+    let inputs = vec![
+        ("route".to_string(), route),
+        ("activation".to_string(), activation),
+    ];
     let codecs: Vec<Codec> = Codec::ALL
         .into_iter()
-        .filter(|codec| omega::cuda::is_mma_weight(*codec) && omega::cuda::is_int8_weight(omega::cuda::target::Target::CUDA, *codec))
-        .filter(|codec| codec.block_layout().is_some_and(|layout| depth % usize::from(layout.elements) == 0))
+        .filter(|codec| {
+            omega::cuda::mma_admits(
+                codec,
+                &omega::cuda::executes(&omega::cuda::target::Target::CUDA),
+            ) && !codec.is_quantized_activation()
+                && omega::cuda::is_int8_weight(omega::cuda::target::Target::CUDA, *codec)
+        })
+        .filter(|codec| {
+            codec
+                .block_layout()
+                .is_some_and(|layout| depth % usize::from(layout.elements) == 0)
+        })
         .collect();
     assert!(!codecs.is_empty(), "the int8 table accepts block codecs");
     let route = &inputs[0].1;
     let quantized = fake_quantize_blocks(&inputs[1].1, true, ScaleArithmetic::Quotient);
-    let policy = NumericPolicy::bit_exact().with_reassociation(true).with_activation_quantization(true).with_reciprocal_activation_scale_above_rows(llama_reciprocal_above_rows()).with_activation_scale_arithmetic(llama_scale_arithmetic());
+    let policy = NumericPolicy::bit_exact()
+        .with_reassociation(true)
+        .with_activation_quantization(true)
+        .with_reciprocal_activation_scale_above_rows(llama_reciprocal_above_rows())
+        .with_activation_scale_arithmetic(llama_scale_arithmetic());
     let mut table: Vec<(Codec, bool, _, _)> = Vec::new();
     for codec in codecs {
         let layout = codec.block_layout().expect("a block codec");
-        let weight = arbitrary_blocks(&layout, experts * rows * depth / usize::from(layout.elements), 743);
-        let (program, sum) = gathered_expert_program(experts.try_into().unwrap(), rows.try_into().unwrap(), depth.try_into().unwrap(), tokens.try_into().unwrap());
+        let weight = arbitrary_blocks(
+            &layout,
+            experts * rows * depth / usize::from(layout.elements),
+            743,
+        );
+        let (program, sum) = gathered_expert_program(
+            experts.try_into().unwrap(),
+            rows.try_into().unwrap(),
+            depth.try_into().unwrap(),
+            tokens.try_into().unwrap(),
+        );
         let mut named = as_named_blocks(&inputs);
-        named.push(("weight", QuantizedBlock::Packed { codec, bytes: &weight }));
-        let mut plan = plan_named(Engine::Gpu, Some(GpuDriver::Cuda), &program, &[], &named, &[sum], policy)
-            .expect("the gathered expert product plans on cuda");
+        named.push((
+            "weight",
+            QuantizedBlock::Packed {
+                codec,
+                bytes: &weight,
+            },
+        ));
+        let mut plan = plan_named(
+            Engine::Gpu,
+            Some(GpuDriver::Cuda),
+            &program,
+            &[],
+            &named,
+            &[sum],
+            policy,
+        )
+        .expect("the gathered expert product plans on cuda");
         let identities = cuda_kernel_identities(&plan).expect("a cuda plan");
-        let entries: Vec<&str> = identities.iter().filter_map(|identity| identity.lines().next()).collect();
-        let planned_grouped = entries.iter().any(|entry| entry.contains("_grp1") && !entry.ends_with("_route_prepass"))
-            && entries.iter().any(|entry| entry.contains("_grp1") && entry.ends_with("_route_prepass"));
-        let actual = execute_plan_named(&mut plan, &named).expect("the int8 grouped product runs on cuda");
-        assert_eq!(actual.root().len(), tokens * rows, "{codec:?}: one output per (token, row)");
+        let entries: Vec<&str> = identities
+            .iter()
+            .filter_map(|identity| identity.lines().next())
+            .collect();
+        let planned_grouped = entries
+            .iter()
+            .any(|entry| entry.contains("_grp1") && !entry.ends_with("_route_prepass"))
+            && entries
+                .iter()
+                .any(|entry| entry.contains("_grp1") && entry.ends_with("_route_prepass"));
+        let actual =
+            execute_plan_named(&mut plan, &named).expect("the int8 grouped product runs on cuda");
+        assert_eq!(
+            actual.root().len(),
+            tokens * rows,
+            "{codec:?}: one output per (token, row)"
+        );
         let mut decoded = vec![Default::default(); experts * rows * depth];
         block_layout::dequantize(&layout, &weight, &mut decoded).expect("whole blocks");
         let exact_at = |token: usize, row: usize| {
             let start = (route[token] as usize * rows + row) * depth;
-            (0..depth).map(|index| decoded[start + index] * quantized[token * depth + index]).reduce(|sum, term| sum + term).unwrap_or_default()
+            (0..depth)
+                .map(|index| decoded[start + index] * quantized[token * depth + index])
+                .reduce(|sum, term| sum + term)
+                .unwrap_or_default()
         };
         let (mut worst, mut magnitude) = (Default::default(), Default::default());
         for (slot, got) in actual.root().iter().enumerate() {
@@ -6521,9 +8166,14 @@ fn a_gathered_expert_product_under_activation_quantization_takes_the_int8_groupe
     }
     let failures: Vec<_> = table
         .iter()
-        .filter(|(_, planned_grouped, worst, magnitude)| !planned_grouped || *magnitude <= 0.0 || worst / magnitude >= 1e-5)
+        .filter(|(_, planned_grouped, worst, magnitude)| {
+            !planned_grouped || *magnitude <= 0.0 || worst / magnitude >= 1e-5
+        })
         .collect();
-    assert!(failures.is_empty(), "int8 grouped kernel disagrees with the q8_1 oracle; failing rows (codec, planned_grouped, worst, magnitude): {failures:?}; whole table: {table:?}");
+    assert!(
+        failures.is_empty(),
+        "int8 grouped kernel disagrees with the q8_1 oracle; failing rows (codec, planned_grouped, worst, magnitude): {failures:?}; whole table: {table:?}"
+    );
 }
 
 #[test]
@@ -6534,29 +8184,51 @@ fn cuda_cached_attention_reads_every_narrow_scalar_cache_like_the_cpu_over_its_d
         .filter(|format| omega::msl::layout_render::readable_scalar_cache(format).is_some())
         .filter(|format| !format.is_identity_of(&NumericFormat::default()))
         .collect();
-    assert!(!formats.is_empty(), "zero readable narrow formats would compare nothing");
+    assert!(
+        !formats.is_empty(),
+        "zero readable narrow formats would compare nothing"
+    );
     let pack = |format: &NumericFormat, values: &[_]| {
         let codec = FormatCodec::for_format(format).expect("the format resolves a host codec");
-        let mut packed = vec![0u8; codec.packed_len(values.len()).expect("a whole number of codes")];
-        codec.encode(values, &mut packed).expect("the host encodes the cache rows");
+        let mut packed = vec![
+            0u8;
+            codec
+                .packed_len(values.len())
+                .expect("a whole number of codes")
+        ];
+        codec
+            .encode(values, &mut packed)
+            .expect("the host encodes the cache rows");
         let mut slots = vec![std::mem::MaybeUninit::uninit(); values.len()];
-        codec.decode(&packed, &mut slots).expect("the host decodes the cache rows");
+        codec
+            .decode(&packed, &mut slots)
+            .expect("the host decodes the cache rows");
         // decode returned Ok, which initialises every slot of its output
-        let decoded: Vec<_> = slots.iter().map(|slot| unsafe { slot.assume_init() }).collect();
+        let decoded: Vec<_> = slots
+            .iter()
+            .map(|slot| unsafe { slot.assume_init() })
+            .collect();
         (packed, decoded)
     };
     let mut compared = 0_usize;
     for format in &formats {
         for cached_len in [31_u64, 33] {
-            let (_, (program, symbols, roots, owned)) = qwen3_gqa_qk_norm_padded_cache_fixture(cached_len, 64, 0.0);
+            let (_, (program, symbols, roots, owned)) =
+                qwen3_gqa_qk_norm_padded_cache_fixture(cached_len, 64, 0.0);
             let mut decoded = owned.clone();
             let mut packed_leaves: Vec<(String, Vec<u8>)> = Vec::new();
-            for (name, data) in decoded.iter_mut().filter(|(name, _)| name.starts_with("kv_cache.")) {
+            for (name, data) in decoded
+                .iter_mut()
+                .filter(|(name, _)| name.starts_with("kv_cache."))
+            {
                 let (bytes, values) = pack(format, data);
                 *data = values;
                 packed_leaves.push((name.clone(), bytes));
             }
-            assert!(!packed_leaves.is_empty(), "zero kv cache leaves would compare nothing");
+            assert!(
+                !packed_leaves.is_empty(),
+                "zero kv cache leaves would compare nothing"
+            );
             let reference_named = as_named_blocks(&decoded);
             let mut cpu_plan = plan_named(
                 Engine::Cpu,
@@ -6568,11 +8240,15 @@ fn cuda_cached_attention_reads_every_narrow_scalar_cache_like_the_cpu_over_its_d
                 NumericPolicy::default().with_flash_narrowing(true),
             )
             .expect("omega::backend plans the decoded cache on cpu");
-            let cpu = execute_plan_named(&mut cpu_plan, &reference_named).expect("cpu runs the decoded cache");
+            let cpu = execute_plan_named(&mut cpu_plan, &reference_named)
+                .expect("cpu runs the decoded cache");
             let mut narrow_named = as_named_blocks(&owned);
             for (name, block) in &mut narrow_named {
                 if let Some((_, bytes)) = packed_leaves.iter().find(|(leaf, _)| leaf == name) {
-                    *block = QuantizedBlock::Packed { codec: *format, bytes };
+                    *block = QuantizedBlock::Packed {
+                        codec: *format,
+                        bytes,
+                    };
                 }
             }
             let mut cuda_plan = plan_named(
@@ -6585,46 +8261,72 @@ fn cuda_cached_attention_reads_every_narrow_scalar_cache_like_the_cpu_over_its_d
                 NumericPolicy::bit_exact().with_reassociation(true),
             )
             .expect("omega::backend plans the narrow cache on cuda");
-            let identities = cuda_kernel_identities(&cuda_plan).expect("cuda plan exposes its kernels");
+            let identities =
+                cuda_kernel_identities(&cuda_plan).expect("cuda plan exposes its kernels");
             let cuda = match execute_plan_named(&mut cuda_plan, &narrow_named) {
                 Ok(run) => run,
                 Err(error) if format!("{error:?}").contains("unsupported input codec") => {
-                    eprintln!("narrow cache {format:?} cached_len={cached_len}: the driver's input upload refuses this codec");
+                    eprintln!(
+                        "narrow cache {format:?} cached_len={cached_len}: the driver's input upload refuses this codec"
+                    );
                     continue;
                 }
                 Err(error) => panic!("cuda runs the narrow cache: {error:?}"),
             };
-            let max_diff = cpu.root().iter().zip(cuda.root()).map(|(want, got)| (want - got).abs())
+            let max_diff = cpu
+                .root()
+                .iter()
+                .zip(cuda.root())
+                .map(|(want, got)| (want - got).abs())
                 .fold(0.0, |worst, gap| if gap > worst { gap } else { worst });
-            let magnitude = cpu.root().iter().map(|value| value.abs()).fold(0.0, |worst, size| if size > worst { size } else { worst });
+            let magnitude = cpu
+                .root()
+                .iter()
+                .map(|value| value.abs())
+                .fold(0.0, |worst, size| if size > worst { size } else { worst });
             assert!(magnitude > 0.0, "an all-zero reference compares nothing");
             let relative = max_diff / magnitude;
             compared += 1;
             eprintln!("narrow cache {format:?} cached_len={cached_len} relative={relative}");
             assert!(
-                identities.iter().any(|identity| identity.contains("omega_cuda_cached_attention_") && identity.contains("_k")),
+                identities
+                    .iter()
+                    .any(|identity| identity.contains("omega_cuda_cached_attention_")
+                        && identity.contains("_k")),
                 "{format:?}: the narrow-cache attention kernel is absent from the cuda plan: {identities:?}"
             );
-            assert!(relative < 1e-4, "{format:?} cached_len={cached_len}: cuda vs cpu relative={relative}, tolerance 1e-4");
+            assert!(
+                relative < 1e-4,
+                "{format:?} cached_len={cached_len}: cuda vs cpu relative={relative}, tolerance 1e-4"
+            );
         }
     }
-    assert!(compared > 0, "every readable narrow format was refused at upload, so nothing was compared");
+    assert!(
+        compared > 0,
+        "every readable narrow format was refused at upload, so nothing was compared"
+    );
 }
 
 /// A `non_causal_attention_heads` program (an encoder's self-attention, no mask and no rotation):
 /// queries `[rows, heads, head_dim]`, keys and values `[keys, heads, head_dim]`, scaled by 1/8
 /// (whisper's `1 / sqrt(64)`; the kernel reads the scale as data, so the ragged case keeps it).
 fn non_causal_attention_program(rows: u32, keys: u32, heads: u32, head_dim: u32) -> Vec<Op> {
-    let dtype = NumericFormat::host_element().to_dtype().expect("the host element is a scalar dtype");
+    let dtype = NumericFormat::host_element()
+        .to_dtype()
+        .expect("the host element is a scalar dtype");
     let leaf = |program: &mut Vec<Op>, name: &str, count: u32| {
-        let shape = [count, heads, head_dim].iter().map(|&size| Extent::Static(size)).collect();
+        let shape = [count, heads, head_dim]
+            .iter()
+            .map(|&size| Extent::Static(size))
+            .collect();
         input_leaf(program, dtype, shape, name)
     };
     let mut program = Vec::new();
     let query = leaf(&mut program, "q", rows);
     let key = leaf(&mut program, "k", keys);
     let value = leaf(&mut program, "v", keys);
-    let inverse = scalar_constant_like(&mut program, 0.125, query).expect("the attention scale builds");
+    let inverse =
+        scalar_constant_like(&mut program, 0.125, query).expect("the attention scale builds");
     non_causal_attention_heads(&mut program, &[(query, key)], value, inverse, "u", "i", "d")
         .expect("the non-causal attention builds");
     program
@@ -6633,7 +8335,11 @@ fn non_causal_attention_program(rows: u32, keys: u32, heads: u32, head_dim: u32)
 fn assert_whole_attention_parity(rows: u32, keys: u32, heads: u32, head_dim: u32) {
     let identities = whole_attention_parity(rows, keys, heads, head_dim);
     assert!(
-        identities.iter().any(|identity| identity.contains("omega_cuda_cached_attention_static") && identity.contains("_wp") && identity.contains("_tq32")),
+        identities.iter().any(
+            |identity| identity.contains("omega_cuda_cached_attention_static")
+                && identity.contains("_wp")
+                && identity.contains("_tq32")
+        ),
         "{rows} query rows is past the tile threshold, so the whole-plane attention must take the tiled entry, not the per-row one: {identities:?}"
     );
 }
@@ -6642,7 +8348,10 @@ fn assert_whole_attention_split_parity(rows: u32, keys: u32, heads: u32, head_di
     let identities = whole_attention_parity(rows, keys, heads, head_dim);
     assert!(
         identities.iter().any(|identity| {
-            identity.contains("omega_cuda_cached_attention_static") && identity.contains("_wp") && identity.contains("_sk") && !identity.contains("_tq")
+            identity.contains("omega_cuda_cached_attention_static")
+                && identity.contains("_wp")
+                && identity.contains("_sk")
+                && !identity.contains("_tq")
         }),
         "{rows} query rows over {keys} keys is below the tile threshold, so the whole-plane attention must take the split entry: {identities:?}"
     );
@@ -6651,35 +8360,77 @@ fn assert_whole_attention_split_parity(rows: u32, keys: u32, heads: u32, head_di
 fn whole_attention_parity(rows: u32, keys: u32, heads: u32, head_dim: u32) -> Vec<String> {
     let program = non_causal_attention_program(rows, keys, heads, head_dim);
     let owned = vec![
-        ("q".to_string(), random_vec(11, (rows * heads * head_dim) as usize)),
-        ("k".to_string(), random_vec(13, (keys * heads * head_dim) as usize)),
-        ("v".to_string(), random_vec(17, (keys * heads * head_dim) as usize)),
+        (
+            "q".to_string(),
+            random_vec(11, (rows * heads * head_dim) as usize),
+        ),
+        (
+            "k".to_string(),
+            random_vec(13, (keys * heads * head_dim) as usize),
+        ),
+        (
+            "v".to_string(),
+            random_vec(17, (keys * heads * head_dim) as usize),
+        ),
     ];
     let named = as_named_blocks(&owned);
 
-    let mut cpu_plan = plan_named(Engine::Cpu, None, &program, &[], &named, &[], NumericPolicy::bit_exact())
-        .expect("omega::backend plans the unfused attention chain on cpu");
-    let cpu = execute_plan_named(&mut cpu_plan, &named).expect("omega::backend runs the attention chain on cpu");
+    let mut cpu_plan = plan_named(
+        Engine::Cpu,
+        None,
+        &program,
+        &[],
+        &named,
+        &[],
+        NumericPolicy::bit_exact(),
+    )
+    .expect("omega::backend plans the unfused attention chain on cpu");
+    let cpu = execute_plan_named(&mut cpu_plan, &named)
+        .expect("omega::backend runs the attention chain on cpu");
 
     let fused = NumericPolicy::bit_exact().with_reassociation(true);
-    let mut cuda_plan = plan_named(Engine::Gpu, Some(GpuDriver::Cuda), &program, &[], &named, &[], fused)
-        .expect("omega::backend plans the whole attention on cuda");
+    let mut cuda_plan = plan_named(
+        Engine::Gpu,
+        Some(GpuDriver::Cuda),
+        &program,
+        &[],
+        &named,
+        &[],
+        fused,
+    )
+    .expect("omega::backend plans the whole attention on cuda");
     let identities = cuda_kernel_identities(&cuda_plan).expect("cuda plan exposes its kernels");
     let cuda = execute_plan_named(&mut cuda_plan, &named)
         .expect("omega::backend runs the whole attention on a real cuda device");
 
-    let max_diff = cpu.root().iter().zip(cuda.root()).map(|(want, got)| (want - got).abs())
+    let max_diff = cpu
+        .root()
+        .iter()
+        .zip(cuda.root())
+        .map(|(want, got)| (want - got).abs())
         .fold(0.0, |worst, gap| if gap > worst { gap } else { worst });
-    let magnitude = cpu.root().iter().map(|value| value.abs()).fold(0.0, |worst, size| if size > worst { size } else { worst });
+    let magnitude = cpu
+        .root()
+        .iter()
+        .map(|value| value.abs())
+        .fold(0.0, |worst, size| if size > worst { size } else { worst });
     assert!(magnitude > 0.0, "an all-zero reference compares nothing");
     assert_eq!(cuda.root().len(), cpu.root().len());
     let relative = max_diff / magnitude;
-    eprintln!("cuda whole attention rows={rows} keys={keys} heads={heads} head_dim={head_dim}: relative={relative}");
+    eprintln!(
+        "cuda whole attention rows={rows} keys={keys} heads={heads} head_dim={head_dim}: relative={relative}"
+    );
     assert!(
-        identities.iter().any(|identity| identity.contains("omega_cuda_cached_attention_static") && identity.contains("_wp")),
+        identities.iter().any(
+            |identity| identity.contains("omega_cuda_cached_attention_static")
+                && identity.contains("_wp")
+        ),
         "the whole-plane attention kernel is absent from the cuda plan, the chain ran unfused: {identities:?}"
     );
-    assert!(relative < 1e-4, "cuda whole attention vs the cpu chain: relative={relative}, tolerance 1e-4");
+    assert!(
+        relative < 1e-4,
+        "cuda whole attention vs the cpu chain: relative={relative}, tolerance 1e-4"
+    );
     identities
 }
 
@@ -6699,6 +8450,7 @@ fn ragged_few_row_whole_attention_takes_the_split_entry_at_cpu_parity() {
 }
 
 #[test]
-fn ragged_whole_attention_with_unequal_rows_and_a_head_dim_off_the_warp_runs_on_cuda_at_cpu_parity() {
+fn ragged_whole_attention_with_unequal_rows_and_a_head_dim_off_the_warp_runs_on_cuda_at_cpu_parity()
+{
     assert_whole_attention_parity(37, 53, 3, 40);
 }

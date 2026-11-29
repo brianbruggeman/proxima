@@ -26,7 +26,7 @@ use ggml_ffi::*;
 use proxima_gguf::parser::{GgufEvent, GgufParser};
 use proxima_gguf::pipe::ParsedGguf;
 use proxima_gguf::tensor::TensorInfo;
-use proxima_tensor::cpu::matmul_q5k_f32;
+use proxima_tensor::cpu::fused_decode_rows;
 #[cfg(feature = "q5k-int8-dot")]
 use proxima_tensor::cpu::{matmul_q5k_q8k_f32, matmul_q5k_q8k_portable_f32};
 use proxima_tensor::test_support::Lcg;
@@ -216,8 +216,14 @@ fn bench_shape(c: &mut Criterion, label: &str, tensor_name: &str, seed: u64) {
         read_f32(result)
     };
 
-    let ours_dequant =
-        matmul_q5k_f32(&weight_bytes, out_dim, &activation).expect("well-formed real q5_k matmul");
+    let format = tensor
+        .ggml_type
+        .numeric_format()
+        .expect("the tensor's wire type names a packed format");
+    let plan = proxima_numeric::DecodePlan::new(&format, |_| true)
+        .expect("the format lowers to a plan");
+    let ours_dequant = fused_decode_rows(&plan, &weight_bytes, out_dim, &activation, 1)
+        .expect("well-formed real q5_k matmul");
     let diff_dequant = max_abs_diff(&ours_dequant, &ggml_out);
     println!("{label} dequant-then-fold max abs diff (ours vs ggml): {diff_dequant:e}");
     // Same band `bench_q4k_matmul.rs` asserts for its own `Q4_K` dequant
@@ -288,7 +294,7 @@ fn bench_shape(c: &mut Criterion, label: &str, tensor_name: &str, seed: u64) {
     }
 
     c.bench_function(&format!("{label}_proxima_matmul_q5k_f32_dequant_t1"), |b| {
-        b.iter(|| black_box(matmul_q5k_f32(&weight_bytes, out_dim, &activation).unwrap()))
+        b.iter(|| black_box(fused_decode_rows(&plan, &weight_bytes, out_dim, &activation, 1).unwrap()))
     });
 
     let macs = (out_dim as u64) * (in_dim as u64);

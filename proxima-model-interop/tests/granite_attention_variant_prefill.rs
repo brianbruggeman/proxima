@@ -2043,8 +2043,8 @@ async fn perf_granite_simdgroup_count_against_f16_legacy() {
         simdgroup_count: configured.simdgroup_count,
         ..baseline
     };
-    assert_eq!(baseline.kv_storage, omega::AttentionKvStorage::F32);
-    assert_eq!(selected.kv_storage, omega::AttentionKvStorage::F32);
+    assert_eq!(baseline.kv_storage, Some(NumericFormat::default()));
+    assert_eq!(selected.kv_storage, Some(NumericFormat::default()));
     assert_eq!(baseline.mma_precision, omega::AttentionMmaPrecision::F16);
     assert_eq!(selected.mma_precision, omega::AttentionMmaPrecision::F16);
     assert_eq!(baseline.kv_reuse, omega::AttentionKvReuse::Legacy);
@@ -2140,7 +2140,7 @@ async fn perf_granite_rows16_shared_k_f16_vs_f32_mma() {
     let baseline = f16_rows16_shared_k_variant();
     let selected = f32_rows16_shared_k_variant();
     for variant in [baseline, selected] {
-        assert_eq!(variant.kv_storage, omega::AttentionKvStorage::F32);
+        assert_eq!(variant.kv_storage, Some(NumericFormat::default()));
         assert_eq!(variant.kv_reuse, omega::AttentionKvReuse::SharedK);
         assert_eq!(variant.tile_height, omega::AttentionTileHeight::Rows16);
         assert_eq!(
@@ -2168,7 +2168,7 @@ async fn perf_granite_rows16_only_repeat() {
     let baseline = f16_variant();
     let selected = f16_rows16_variant();
     for variant in [baseline, selected] {
-        assert_eq!(variant.kv_storage, omega::AttentionKvStorage::F32);
+        assert_eq!(variant.kv_storage, Some(NumericFormat::default()));
         assert_eq!(variant.mma_precision, omega::AttentionMmaPrecision::F16);
         assert_eq!(variant.kv_reuse, omega::AttentionKvReuse::Legacy);
         assert_eq!(
@@ -2196,7 +2196,7 @@ async fn perf_granite_rows8_vs_rows16_groups4() {
     let baseline = f16_rows8_groups4_variant();
     let selected = f16_rows16_groups4_variant();
     for variant in [baseline, selected] {
-        assert_eq!(variant.kv_storage, omega::AttentionKvStorage::F32);
+        assert_eq!(variant.kv_storage, Some(NumericFormat::default()));
         assert_eq!(variant.mma_precision, omega::AttentionMmaPrecision::F16);
         assert_eq!(variant.kv_reuse, AttentionKvReuse::Legacy);
         assert_eq!(

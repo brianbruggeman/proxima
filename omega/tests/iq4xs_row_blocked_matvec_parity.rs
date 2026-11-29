@@ -196,6 +196,14 @@ fn program(reduction: usize, case: &Case) -> (Vec<Op>, NodeId) {
 struct Run {
     output: Vec<f32>,
     kernel_keys: Vec<String>,
+    /// `_c`, the weight's operand token, the dense activation token, then `B` for the row-blocked body; both tokens come from `omega::operand_format_token`, the function the identity builds the key with.
+    row_blocked_key: String,
+}
+
+impl Run {
+    fn used_row_blocked(&self) -> bool {
+        self.kernel_keys.iter().any(|key| key.contains(&self.row_blocked_key))
+    }
 }
 
 fn run(case: &Case, slab: &Slab, activation: &[f32]) -> Run {
@@ -206,7 +214,8 @@ fn run(case: &Case, slab: &Slab, activation: &[f32]) -> Run {
     let plan = omega::plan(&program, &[], &blocks, &outputs, NumericPolicy::default()).expect("metal plans the expert product");
     let kernel_keys = plan.kernel_keys().expect("the plan exposes its kernel keys");
     let evaluated = omega::execute_plan(&plan, &blocks).expect("metal runs the expert product");
-    Run { output: evaluated.root().to_vec(), kernel_keys }
+    let row_blocked_key = format!("_c{}{}B", omega::operand_format_token(blocks[0].format()), omega::operand_format_token(None));
+    Run { output: evaluated.root().to_vec(), kernel_keys, row_blocked_key }
 }
 
 /// `(reduction of the host-decoded row against the activation, sum of the absolute terms)` per token, selected slot and row.
@@ -245,7 +254,7 @@ fn assert_row_blocked_matches_host_decode(case: &Case) {
     let activation = activation(slab.reduction, case);
     let actual = run(case, &slab, &activation);
     let want = reference(case, &slab, &activation);
-    let row_blocked = actual.kernel_keys.iter().any(|key| key.contains("_cpfB"));
+    let row_blocked = actual.used_row_blocked();
     assert_eq!(
         row_blocked,
         case.variant == Variant::PlainProduct,
@@ -304,9 +313,9 @@ fn iq4xs_row_blocked_matvec_is_no_further_from_the_host_decode_than_the_cooperat
     let activation = activation(slab.reduction, &GATE_BATCH);
     let want = reference(&GATE_BATCH, &slab, &activation);
     let cooperative = temp_env::with_var("PROXIMA_PACKED_ROW_DISABLE", Some("iq4xs"), || run(&GATE_BATCH, &slab, &activation));
-    assert!(cooperative.kernel_keys.iter().all(|key| !key.contains("_cpfB")), "the switch must keep the codec off the row-blocked kernel: {:?}", cooperative.kernel_keys);
+    assert!(!cooperative.used_row_blocked(), "the switch must keep the codec off the row-blocked kernel: {:?}", cooperative.kernel_keys);
     let rendered = temp_env::with_var("PROXIMA_PACKED_ROW_DISABLE", None::<&str>, || run(&GATE_BATCH, &slab, &activation));
-    assert!(rendered.kernel_keys.iter().any(|key| key.contains("_cpfB")), "the row-blocked kernel was never selected: {:?}", rendered.kernel_keys);
+    assert!(rendered.used_row_blocked(), "the row-blocked kernel was never selected: {:?}", rendered.kernel_keys);
     let (rendered_worst, cooperative_worst) = (worst_distance(&rendered.output, &want), worst_distance(&cooperative.output, &want));
     assert!(rendered_worst <= cooperative_worst, "rendered {rendered_worst:e} is further from the f64 reduction than cooperative {cooperative_worst:e}");
 }
@@ -327,7 +336,7 @@ fn iq4xs_gate_row_blocked_matvec_is_bit_identical_across_runs_and_to_the_vendore
     let activation = activation(slab.reduction, &GATE);
     let first = run(&GATE, &slab, &activation);
     let second = run(&GATE, &slab, &activation);
-    assert!(first.kernel_keys.iter().any(|key| key.contains("_cpfB")), "the row-blocked kernel was never selected: {:?}", first.kernel_keys);
+    assert!(first.used_row_blocked(), "the row-blocked kernel was never selected: {:?}", first.kernel_keys);
     let total = GATE.tokens * SELECTED * ROWS;
     assert_eq!(first.output.len(), total, "one f32 per selected expert and row");
     assert_eq!(second.output.len(), total, "one f32 per selected expert and row");

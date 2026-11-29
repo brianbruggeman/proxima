@@ -311,7 +311,7 @@ mod decode_split {
     }
 
     fn kernel_bodies(op: &BoundOp) -> [(&'static str, String); 2] {
-        let partial = emit(op, &PackedOperands::new(), NumericPolicy::llama_relaxed())
+        let partial = emit(op, NumericPolicy::llama_relaxed())
             .expect("the decode split kernel emits")
             .source;
         let merge = render_cached_attention_merge(op, "entry").expect("the merge kernel renders");
@@ -384,7 +384,7 @@ mod decode_split {
             for cached_key_rows in [32_u64, 512, 2048] {
                 for lower in [SLIDING_LOWER, i64::MIN] {
                     let op = attention_op(9, 8, head_dim, cached_key_rows, 1, lower);
-                    let kernel = emit(&op, &PackedOperands::new(), NumericPolicy::llama_relaxed())
+                    let kernel = emit(&op, NumericPolicy::llama_relaxed())
                         .expect("the decode split kernel emits");
                     let label =
                         format!("head_dim {head_dim} cached {cached_key_rows} lower {lower}");
@@ -435,7 +435,7 @@ mod decode_split {
         let split = attention_op(9, 8, 256, 512, 1, SLIDING_LOWER);
         let direct = attention_op(9, 8, 256, 31, 1, SLIDING_LOWER);
 
-        let split_kernel = emit(&split, &PackedOperands::new(), policy).expect("emits");
+        let split_kernel = emit(&split, policy).expect("emits");
         assert!(split_kernel.bindings.contains(&Binding::Scratch));
         assert!(
             !split_kernel
@@ -455,7 +455,7 @@ mod decode_split {
                 .is_some()
         );
 
-        let direct_kernel = emit(&direct, &PackedOperands::new(), policy).expect("emits");
+        let direct_kernel = emit(&direct, policy).expect("emits");
         assert!(
             direct_kernel
                 .bindings
@@ -541,8 +541,8 @@ mod decode_split {
         let wide = attention_op(9, WIDE_HEADS, 256, 512, 1, SLIDING_LOWER);
         let narrow = attention_op(9, 8, 256, 512, 1, SLIDING_LOWER);
 
-        let partial = emit(&wide, &PackedOperands::new(), policy).expect("the wide partial emits");
-        let (_, shape) = kernel_dispatch_shape(&wide, &PackedOperands::new(), policy, &EmitKnobs::default())
+        let partial = emit(&wide, policy).expect("the wide partial emits");
+        let (_, shape) = kernel_dispatch_shape(&wide, policy, &EmitKnobs::default())
             .expect("the wide partial has a dispatch shape");
         assert!(partial.grid.threads > limit, "{}", partial.grid.threads);
         assert_eq!(partial.grid, shape, "emit and the cache-hit shape disagree");
@@ -576,7 +576,7 @@ mod decode_split {
         assert!(merge.source.contains("ulong tg = wide_group_index;"));
         assert!(!merge.source.contains("uint tg [["));
 
-        let narrow_partial = emit(&narrow, &PackedOperands::new(), policy).expect("emits");
+        let narrow_partial = emit(&narrow, policy).expect("emits");
         let narrow_merge = emit_cached_attention_merge(&narrow, policy)
             .expect("emits")
             .expect("capacity 513 needs a merge");
@@ -804,7 +804,7 @@ fn the_scalar_kernel_bounds_the_new_range_by_the_window_only_when_the_window_cut
             Some(CachedAttentionForm::TwoRangeCachedBound),
             "new rows {new_rows}: bit_exact keeps the scalar form"
         );
-        let kernel = emit(&op, &PackedOperands::new(), policy).expect("the scalar kernel emits");
+        let kernel = emit(&op, policy).expect("the scalar kernel emits");
         assert_eq!(
             kernel.source.contains(both_ranges),
             windowed,

@@ -13,7 +13,7 @@ use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
-use proxima_numeric::NumericFormat;
+use proxima_numeric::NumericFormat::{self, Scalar};
 use proxima_numeric::decode_scalar;
 use proxima_numeric::float_layout::{FloatLayout, NanNarrow, NanWiden, SignEncoding, Specials};
 
@@ -183,8 +183,9 @@ fn integer_scales<D: Dialect>(
     let biased = (exponent + i32::from(wide.bias())).clamp(1, ceiling);
     let field = u32::try_from(biased).map_err(|_| Refusal::ScaleUnrepresentable)?;
     let bits = field << wide.mantissa_bits;
-    let value = decode_scalar(&NumericFormat::Scalar(wide), &bits.to_le_bytes())
-        .map_err(|_| Refusal::ScaleUnrepresentable)?;
+    let format: NumericFormat = Scalar(wide);
+    let value =
+        decode_scalar(&format, &bits.to_le_bytes()).map_err(|_| Refusal::ScaleUnrepresentable)?;
     Ok((format!("{value:e}"), format!("{:e}", 1.0 / value)))
 }
 

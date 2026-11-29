@@ -86,7 +86,7 @@ fn single_wide_operand<'wide>(
     let BoundOpKind::Elementwise { operands, .. } = &computed.kind else {
         return None;
     };
-    let [(source, _, None)] = operands.as_slice() else {
+    let [(source, _, None, _)] = operands.as_slice() else {
         return None;
     };
     let data = wide.get(source.0 as usize)?.as_deref()?;
@@ -109,7 +109,7 @@ fn run_wide<B: Deref<Target = [f32]>>(
             Ok(())
         }
         BoundOpKind::Elementwise { operands, .. } => match operands.as_slice() {
-            [(source, _, None)] if wide.get(source.0 as usize).is_some_and(Option::is_none) => {
+            [(source, _, None, _)] if wide.get(source.0 as usize).is_some_and(Option::is_none) => {
                 let narrow = buffers
                     .get(source.0 as usize)
                     .and_then(Option::as_deref)
@@ -138,7 +138,7 @@ fn run_wide<B: Deref<Target = [f32]>>(
         } if reduce_epilogue_is_identity(epilogue_body, epilogue_operands) => {
             let reads_f32 = operands
                 .iter()
-                .any(|(node, _, _)| wide.get(node.0 as usize).is_none_or(Option::is_none));
+                .any(|(node, _, _, _)| wide.get(node.0 as usize).is_none_or(Option::is_none));
             if *accumulator == DType::FLOAT64 && reads_f32 {
                 accumulate_f32_elements_in_f64(computed, element_body, buffers, output)
             } else {
@@ -211,7 +211,7 @@ fn accumulate_f32_elements_in_f64<B: Deref<Target = [f32]>>(
     };
     let sources: Vec<(&[f32], &Layout)> = operands
         .iter()
-        .map(|(node, layout, lookup)| {
+        .map(|(node, layout, lookup, _)| {
             if lookup.is_some() {
                 return Err(not_lowerable("a widened accumulation does not gather"));
             }
@@ -270,7 +270,7 @@ fn squared_rows<'data>(
             if args.as_slice() == [StepArg::Operand(0), StepArg::Operand(1)]
                 && rest.iter().all(|step| step.op == ScalarOp::Identity)
     );
-    let same_operand = matches!(operands.as_slice(), [(left, left_layout, None), (right, right_layout, None)]
+    let same_operand = matches!(operands.as_slice(), [(left, left_layout, None, _), (right, right_layout, None, _)]
         if left == right && left_layout == right_layout);
     let reduced: Vec<usize> = (0..computed.extents.len())
         .filter(|axis| !output_axes.contains(&(*axis as u16)))
@@ -403,7 +403,7 @@ fn run_widened_fold<B: Deref<Target = [f32]>>(
     accumulate_f32_elements_in_f64(computed, element_body, buffers, &mut fold)?;
     let operand_buffers: Vec<&[f32]> = epilogue_operands
         .iter()
-        .map(|(node, _, lookup)| {
+        .map(|(node, _, lookup, _)| {
             if lookup.is_some() {
                 return Err(not_lowerable(
                     "reduce epilogue does not support a gathered operand",
@@ -455,7 +455,7 @@ fn plain_widened_epilogue(
             full_coordinate[axis as usize] = coordinate[index];
         }
         let fold_offset = out_layout.offset_of(&full_coordinate) as usize;
-        for (slot, (_, layout, _)) in epilogue_operands.iter().enumerate() {
+        for (slot, (_, layout, _, _)) in epilogue_operands.iter().enumerate() {
             operand_values[slot] =
                 f64::from(operand_buffers[slot][layout.offset_of(&coordinate) as usize]);
         }
@@ -500,7 +500,7 @@ fn broadcast_widened_epilogue(
     let fold_slot = epilogue_operands.len();
     let row_invariant_operand: Vec<bool> = epilogue_operands
         .iter()
-        .map(|(_, layout, _)| {
+        .map(|(_, layout, _, _)| {
             epilogue_broadcast_axes
                 .iter()
                 .all(|&axis| layout.stride(axis) == 0)
@@ -534,7 +534,7 @@ fn broadcast_widened_epilogue(
         for (index, &axis) in output_axes.iter().enumerate() {
             full_coordinate[axis as usize] = fold_coordinate[index];
         }
-        for (slot, (_, layout, _)) in epilogue_operands.iter().enumerate() {
+        for (slot, (_, layout, _, _)) in epilogue_operands.iter().enumerate() {
             if row_invariant_operand[slot] {
                 operand_values[slot] =
                     f64::from(operand_buffers[slot][layout.offset_of(&full_coordinate) as usize]);

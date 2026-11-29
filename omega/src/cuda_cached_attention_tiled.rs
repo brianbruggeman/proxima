@@ -1,7 +1,7 @@
 use alloc::format;
 use alloc::string::{String, ToString};
 
-use proxima_numeric::NumericPolicy;
+use proxima_numeric::{NumericPolicy, NumericRewrite, admit};
 use proxima_tensor::{BoundOpKind, ScorePlanes};
 
 use crate::cuda::target::Target;
@@ -20,11 +20,11 @@ const MMA_HEAD_DIMS: core::ops::RangeInclusive<u64> = 64..=256;
 const MMA_HEAD_DIM_STEP: u64 = 16;
 
 fn rounds_operands(policy: NumericPolicy) -> bool {
-    policy.activation_quantization || policy.input_rounding
+    admit(policy, NumericRewrite::InputRounding).is_ok()
 }
 
 /// The tensor-core body rounds Q, K and V to half precision, which only a policy that grants
-/// activation quantization or `input_rounding` accepts (see `rounds_operands`); paired and whole-plane ops alike take it
+/// `input_rounding` accepts (see `rounds_operands`); paired and whole-plane ops alike take it
 /// when their head width meets the mma width rule, and otherwise stay on the full-precision
 /// shared-memory body.
 pub(crate) fn cached_attention_uses_mma(kind: &BoundOpKind, numeric_policy: NumericPolicy) -> bool {

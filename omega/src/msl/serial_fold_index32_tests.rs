@@ -1,4 +1,3 @@
-use alloc::collections::BTreeMap;
 use alloc::vec;
 use alloc::vec::Vec;
 
@@ -87,16 +86,14 @@ fn product_fold_op_seeded(extents: &[u32], reduce_axes: &[u16], init: ReduceInit
 
 fn emitted_source(bound: &BoundOp, coord_index32: bool) -> String {
     let knobs = EmitKnobs::default().with_coord_index32(coord_index32);
-    emit_with_knobs(bound, &BTreeMap::new(), NumericPolicy::default(), &knobs)
+    emit_with_knobs(bound, NumericPolicy::default(), &knobs)
         .expect("serial fold emits")
         .source
 }
 
 fn cache_key(bound: &BoundOp) -> String {
     kernel_cache_key_with_knobs(
-        bound,
-        &BTreeMap::new(),
-        NumericPolicy::default(),
+        bound,        NumericPolicy::default(),
         &EmitKnobs::default(),
     )
     .expect("cache key builds")

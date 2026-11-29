@@ -285,12 +285,12 @@ max_width = 256
 broadcast_max_width = 256
 
 [cooperative_reduce]
-# below this many elements in the reduced axis, `msl::reduce_is_cooperative`
-# routes to the one-thread-per-output serial fold (`push_serial_reduce_body`)
+# below this many elements in the reduced axis, `lower` (omega/src/lowering.rs,
+# from `ReduceLimits::min_fold_len`) routes to the one-thread-per-output serial fold (`push_serial_reduce_body`)
 # instead of the `SIMD_WIDTH`(32)-lane cooperative fold
 # (`push_cooperative_reduce_body`) -- see sized::COOPERATIVE_REDUCE_MIN_LEN.
 # 0 disables the threshold entirely -- every reduce that qualifies otherwise
-# (see `reduce_is_cooperative`'s own doc: no gather, an
+# (see `reduce_shape_is_cooperative`'s doc in omega/src/lowering.rs: no gather, an
 # associative/commutative `ScalarOp`) stays cooperative, the routing every
 # build before this key existed used.
 #

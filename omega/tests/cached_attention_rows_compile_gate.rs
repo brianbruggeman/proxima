@@ -10,11 +10,13 @@
 #![cfg(feature = "metal-attn-split-rows")]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+mod fixture_format;
+
 use std::process::Command;
 
-use omega::{Kernel, PackedOperands};
-use proxima_tensor::{BoundOp, BoundOpKind, Layout, NodeId};
+use omega::Kernel;
 use proxima_numeric::{DType, NumericPolicy};
+use proxima_tensor::{BoundOp, BoundOpKind, Layout, NodeId};
 
 fn layout(strides: &[i64]) -> Layout {
     Layout {
@@ -37,7 +39,7 @@ fn row_tiled_attention(
         extents: vec![rows, kv_heads, query_groups, head_dim],
         kind: BoundOpKind::CachedAttention {
             operands: (0..9)
-                .map(|index| (NodeId(index), layout(&[1]), None))
+                .map(|index| (NodeId(index), layout(&[1]), None, None))
                 .collect(),
             query_rows: rows,
             cached_key_rows,
@@ -49,9 +51,12 @@ fn row_tiled_attention(
             scale: 1.0,
             cached_lower_inclusive: lower,
             new_upper_inclusive: 0,
-                arithmetic: proxima_tensor::CachedAttentionArithmetic::OnlineF32,
-                attention_sink: false, planes: proxima_tensor::bind::ScorePlanes::Paired,
+            arithmetic: proxima_tensor::CachedAttentionArithmetic::OnlineF32,
+            attention_sink: false,
+            planes: proxima_tensor::bind::ScorePlanes::Paired,
         },
+        reduce_admits_tree: false,
+        reduce_folds_as_tree: false,
     }
 }
 
@@ -62,9 +67,14 @@ fn k_row_softmax_weights(rows: u64, cached_key_rows: u64) -> BoundOp {
         extents: vec![rows, cached_key_rows, 1, 8],
         kind: BoundOpKind::CachedSoftmaxWeights {
             operands: vec![
-                (NodeId(0), layout(&[cached_key_rows as i64 * 8, 8, 1]), None),
-                (NodeId(1), layout(&[rows as i64 * 8, 8, 1]), None),
-                (NodeId(2), layout(&[256, 0, 1]), None),
+                (
+                    NodeId(0),
+                    layout(&[cached_key_rows as i64 * 8, 8, 1]),
+                    None,
+                    None,
+                ),
+                (NodeId(1), layout(&[rows as i64 * 8, 8, 1]), None, None),
+                (NodeId(2), layout(&[256, 0, 1]), None, None),
             ],
             cached_weight_sum: NodeId(11),
             new_weight_sum: NodeId(12),
@@ -75,6 +85,8 @@ fn k_row_softmax_weights(rows: u64, cached_key_rows: u64) -> BoundOp {
             attention_rows: rows * 8,
             head_dim: 256,
         },
+        reduce_admits_tree: false,
+        reduce_folds_as_tree: false,
     }
 }
 
@@ -122,7 +134,7 @@ fn the_row_tiled_partial_compiles_with_the_metal_toolchain() {
             rows,
             lower,
         );
-        let partial = omega::emit(&op, &PackedOperands::new(), policy).expect("the partial emits");
+        let partial = omega::emit(&op, policy).expect("the partial emits");
         assert!(partial.entry.ends_with("_rt"), "{label}: {}", partial.entry);
         compile(label, &partial);
         compiled += 1;
@@ -141,7 +153,7 @@ fn sink_row_tiled_attention(rows: u64, cached_key_rows: u64, lower: i64) -> Boun
         ..
     } = &mut op.kind
     {
-        operands.push((NodeId(9), layout(&[1]), None));
+        operands.push((NodeId(9), layout(&[1]), None, None));
         *attention_sink = true;
     }
     op
@@ -162,13 +174,25 @@ fn the_sink_row_tiled_partial_compiles_with_the_metal_toolchain_for_each_cache_s
             ("two_row_verify", 2, 1024, i64::MIN),
         ] {
             let op = sink_row_tiled_attention(rows, cached_key_rows, lower);
-            let packed: PackedOperands = codec.map_or_else(PackedOperands::new, |codec| {
-                [2, 3, 6].into_iter().map(|index| (NodeId(index), codec)).collect()
-            });
+            let described = codec.map_or_else(
+                || op.clone(),
+                |codec| {
+                    [2, 3, 6].into_iter().fold(op.clone(), |described, index| {
+                        fixture_format::reading_packed(described, NodeId(index), codec)
+                    })
+                },
+            );
             let label = format!("{shape} cache {storage}");
-            let partial = omega::emit(&op, &packed, policy).expect("the sink partial emits");
-            assert!(partial.entry.ends_with("_rt_sk"), "{label}: {}", partial.entry);
-            assert!(partial.source.contains("in9 [[buffer(9)]]"), "{label}: sink at buffer 9");
+            let partial = omega::emit(&described, policy).expect("the sink partial emits");
+            assert!(
+                partial.entry.ends_with("_rt_sk"),
+                "{label}: {}",
+                partial.entry
+            );
+            assert!(
+                partial.source.contains("in9 [[buffer(9)]]"),
+                "{label}: sink at buffer 9"
+            );
             compile(&label, &partial);
             compiled += 1;
         }
@@ -182,7 +206,7 @@ fn the_k_row_softmax_weights_kernels_compile_with_the_metal_toolchain() {
     for rows in [2_u64, 49] {
         for cached_key_rows in [32_u64, 512, 2048] {
             let op = k_row_softmax_weights(rows, cached_key_rows);
-            let kernel = omega::emit(&op, &PackedOperands::new(), NumericPolicy::bit_exact())
+            let kernel = omega::emit(&op, NumericPolicy::bit_exact())
                 .expect("the K-row softmax weights kernel emits");
             compile(&format!("rows {rows} cached {cached_key_rows}"), &kernel);
             compiled += 1;

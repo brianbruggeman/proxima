@@ -25,7 +25,7 @@ use ggml_ffi::*;
 use proxima_gguf::parser::{GgufEvent, GgufParser};
 use proxima_gguf::pipe::ParsedGguf;
 use proxima_gguf::tensor::TensorInfo;
-use proxima_tensor::cpu::matmul_q4k_f32;
+use proxima_tensor::cpu::fused_decode_rows;
 #[cfg(feature = "q4k-int8-dot")]
 use proxima_tensor::cpu::{matmul_q4k_q8k_f32, matmul_q4k_q8k_portable_f32};
 use proxima_tensor::test_support::Lcg;
@@ -211,8 +211,14 @@ fn bench_shape(c: &mut Criterion, label: &str, tensor_name: &str, seed: u64) {
     let activation: Vec<f32> = (0..in_dim).map(|_| lcg.next_unit() * 0.5).collect();
 
     // --- correctness first ---
-    let ours =
-        matmul_q4k_f32(&weight_bytes, out_dim, &activation).expect("well-formed real q4_k matmul");
+    let format = tensor
+        .ggml_type
+        .numeric_format()
+        .expect("the tensor's wire type names a packed format");
+    let plan = proxima_numeric::DecodePlan::new(&format, |_| true)
+        .expect("the format lowers to a plan");
+    let ours = fused_decode_rows(&plan, &weight_bytes, out_dim, &activation, 1)
+        .expect("well-formed real q4_k matmul");
 
     let ggml_out = unsafe {
         let ctx = ggml_ctx((weight_bytes.len() + activation.len() * 4) / (1024 * 1024) + 64);
@@ -272,7 +278,7 @@ fn bench_shape(c: &mut Criterion, label: &str, tensor_name: &str, seed: u64) {
     }
 
     c.bench_function(&format!("{label}_proxima_matmul_q4k_f32_t1"), |b| {
-        b.iter(|| black_box(matmul_q4k_f32(&weight_bytes, out_dim, &activation).unwrap()))
+        b.iter(|| black_box(fused_decode_rows(&plan, &weight_bytes, out_dim, &activation, 1).unwrap()))
     });
 
     // --- packed int8 arm (feature `q4k-int8-dot`): correctness first,

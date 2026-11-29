@@ -47,36 +47,36 @@ struct Tally {
 }
 
 struct Reader {
-    weight: NodeId,
+    weight_format: NumericFormat,
     activation_slot: usize,
 }
 
-fn reader_of(bound: &BoundOp, program: &[Op], packed: &BTreeMap<NodeId, NumericFormat>, sources: &BTreeMap<NodeId, NodeId>) -> Option<Reader> {
+fn reader_of(bound: &BoundOp, program: &[Op], sources: &BTreeMap<NodeId, NodeId>) -> Option<Reader> {
     let BoundOpKind::Reduce { keep: Keep::Reduce, reduce_op: ScalarOp::Add, operands, .. } = &bound.kind else {
         return None;
     };
-    let is_weight = |node: &NodeId| packed.get(node).is_some_and(|codec| !codec.is_quantized_activation());
-    let mut weights = operands.iter().enumerate().filter(|(_, (node, _, _))| is_weight(node));
-    let (weight_slot, (weight, _, _)) = weights.next()?;
+    let is_weight = |format: &Option<NumericFormat>| format.is_some_and(|codec| !codec.is_quantized_activation());
+    let mut weights = operands.iter().enumerate().filter(|(_, (_, _, _, format))| is_weight(format));
+    let (weight_slot, (_, _, _, weight_format)) = weights.next()?;
     if weights.next().is_some() {
         return None;
     }
-    let reads_f32 = |node: &NodeId| {
+    let reads_f32 = |node: &NodeId, format: &Option<NumericFormat>| {
         sources.contains_key(node)
-            || (!packed.contains_key(node)
+            || (format.is_none()
                 && program.get(node.0 as usize).is_some_and(|op| matches!(op.dtype(), DType::FLOAT32)))
     };
-    let activation_slot = (0..operands.len()).find(|slot| *slot != weight_slot && reads_f32(&operands[*slot].0))?;
-    Some(Reader { weight: *weight, activation_slot })
+    let activation_slot = (0..operands.len()).find(|slot| *slot != weight_slot && reads_f32(&operands[*slot].0, &operands[*slot].3))?;
+    Some(Reader { weight_format: (*weight_format)?, activation_slot })
 }
 
-fn record(phase: &str, bound: &BoundOp, reader: &Reader, shapes: &Shapes, packed: &BTreeMap<NodeId, NumericFormat>, sources: &BTreeMap<NodeId, NodeId>, tally: &mut Tally) {
-    let (read_node, layout, _) = &bound.operands()[reader.activation_slot];
+fn record(phase: &str, bound: &BoundOp, reader: &Reader, shapes: &Shapes, sources: &BTreeMap<NodeId, NodeId>, tally: &mut Tally) {
+    let (read_node, layout, _, read_format) = &bound.operands()[reader.activation_slot];
     let activation = sources.get(read_node).copied().unwrap_or(*read_node);
-    let weight_codec = packed.get(&reader.weight);
+    let weight_codec = Some(reader.weight_format);
     let extent = collapsed_extent(shapes.of(activation));
     let flat = extent.is_some_and(|[tokens, depth]| activation_is_flat(bound, layout, tokens, depth));
-    let derived_held = sources.contains_key(read_node).then(|| packed.get(read_node));
+    let derived_held = sources.contains_key(read_node).then_some(*read_format);
     let extent_text = extent.map_or_else(|| String::from("none"), |[tokens, depth]| format!("[{tokens}, {depth}]"));
     let derived_text = match derived_held {
         Some(held) => format!("yes node{} held={held:?}", read_node.0),
@@ -110,7 +110,7 @@ fn census(
     named: &[(&str, QuantizedBlock<'_>)],
     policy: NumericPolicy,
 ) -> Result<(), CensusError> {
-    let (bound, packed) = probe_bound_graph(program, symbols, outputs, named, policy, None).map_err(failed)?;
+    let bound = probe_bound_graph(program, symbols, outputs, named, policy, None).map_err(failed)?;
     let shapes = infer(program, symbols).map_err(failed)?;
     let sources: BTreeMap<NodeId, NodeId> = bound
         .iter()
@@ -120,8 +120,8 @@ fn census(
     println!("{phase} program_ops={} bound_ops={} symbols={symbols:?}", program.len(), bound.len());
     let mut tally = Tally::default();
     for op in &bound {
-        if let Some(reader) = reader_of(op, program, &packed, &sources) {
-            record(phase, op, &reader, &shapes, &packed, &sources, &mut tally);
+        if let Some(reader) = reader_of(op, program, &sources) {
+            record(phase, op, &reader, &shapes, &sources, &mut tally);
         }
     }
     print_summary(phase, &tally);

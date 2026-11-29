@@ -43,9 +43,8 @@ mod imp {
         MTLComputeCommandEncoder, MTLComputePipelineState, MTLCreateSystemDefaultDevice, MTLDevice,
         MTLLibrary, MTLMathMode, MTLResourceOptions, MTLSize,
     };
-    use omega::PackedOperands;
-    use proxima_tensor::{BoundOp, BoundOpKind, CachedAttentionArithmetic, Layout, NodeId};
     use proxima_numeric::{DType, NumericPolicy};
+    use proxima_tensor::{BoundOp, BoundOpKind, CachedAttentionArithmetic, Layout, NodeId};
 
     const SIMD_WIDTH: u64 = 32;
 
@@ -112,7 +111,7 @@ mod imp {
                 ],
                 kind: BoundOpKind::CachedAttention {
                     operands: (0..9)
-                        .map(|index| (NodeId(index), layout.clone(), None))
+                        .map(|index| (NodeId(index), layout.clone(), None, None))
                         .collect(),
                     query_rows: self.rows as u64,
                     cached_key_rows: self.cached_rows as u64,
@@ -125,8 +124,11 @@ mod imp {
                     cached_lower_inclusive: self.lower,
                     new_upper_inclusive: self.upper,
                     arithmetic: CachedAttentionArithmetic::OnlineF32,
-                    attention_sink: false, planes: proxima_tensor::bind::ScorePlanes::Paired,
+                    attention_sink: false,
+                    planes: proxima_tensor::bind::ScorePlanes::Paired,
                 },
+                reduce_admits_tree: false,
+                reduce_folds_as_tree: false,
             }
         }
     }
@@ -676,12 +678,8 @@ mod imp {
 
     pub fn run() {
         let shape = Shape::from_env();
-        let production = omega::emit(
-            &shape.op(),
-            &PackedOperands::new(),
-            NumericPolicy::llama_relaxed(),
-        )
-        .expect("the attention kernel emits");
+        let production = omega::emit(&shape.op(), NumericPolicy::llama_relaxed())
+            .expect("the attention kernel emits");
         let device = MTLCreateSystemDefaultDevice().expect("a metal device");
         let queue = device.newCommandQueue().expect("a command queue");
         let arms: Vec<Arm> = parse_arms()

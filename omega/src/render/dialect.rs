@@ -18,6 +18,8 @@ pub enum Intrinsic {
     Clamp,
     Min,
     Abs,
+    /// `a * b + c` with one rounding.
+    Fma,
 }
 
 /// The target-language spelling of the render steps: the per-machine spelling every backend
@@ -46,6 +48,8 @@ pub trait Dialect {
     fn to_scalar(&self, row: HardwareScalar, code: &str) -> Option<String>;
     /// Call `op` on `args`.
     fn intrinsic(&self, op: Intrinsic, args: &[&str]) -> String;
+    /// The dialect's own vector dot of `left.len()` lanes (2..=4) in `row`; `None` when it cannot spell one.
+    fn dot(&self, row: HardwareScalar, left: &[&str], right: &[&str]) -> Option<String>;
     /// The head of a device function, without its body.
     fn function(&self, returns: &str, name: &str, parameters: &str) -> String;
     /// One function parameter of type `ty` named `name`.
@@ -54,14 +58,17 @@ pub trait Dialect {
     fn byte_buffer(&self, name: &str) -> Option<String>;
     /// The byte at `index` of the byte buffer `buffer`.
     fn byte_at(&self, buffer: &str, index: &str) -> String;
-    /// Storage qualifier for an immutable device-wide lookup table.
-    fn constant_storage(&self) -> Option<&'static str> {
-        None
-    }
+    /// The little-endian unsigned integer of `bytes` bytes at byte `byte_index` of `buffer`, which
+    /// the caller guarantees is a multiple of `bytes`; `None` when the dialect cannot spell a load
+    /// of that width, and the caller keeps [`Dialect::byte_at`] for those bytes.
+    fn load(&self, buffer: &str, byte_index: &str, bytes: u8) -> Option<String>;
     /// A local declaration statement.
     fn declare(&self, ty: &str, name: &str, value: &str) -> String;
     /// A conditional value.
     fn select(&self, condition: &str, then: &str, otherwise: &str) -> String;
     /// The opening of a conditional block.
     fn branch(&self, condition: &str) -> String;
+    /// A module-scope constant table named `name` of `element` entries, runtime-indexable from
+    /// every function after it; each entry is already a literal of `element`.
+    fn table(&self, element: &str, name: &str, entries: &[String]) -> String;
 }

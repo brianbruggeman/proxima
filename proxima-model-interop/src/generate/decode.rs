@@ -400,7 +400,7 @@ fn attn_fuse_probe_layers(
         .filter_map(
             |(softmax_node, cached_weight_sum, new_weight_sum, new_attended)| {
                 let combine = resolved.iter().find(|bound| {
-                    bound.all_read_sources().any(|(operand, _, _)| {
+                    bound.all_read_sources().any(|(operand, _, _, _)| {
                         *operand == new_attended || *operand == cached_weight_sum
                     })
                 })?;
@@ -459,7 +459,7 @@ fn run_attn_fuse_parity_probe(
         program,
         &shapes,
         roots,
-        &omega::bind_plan::BindConfig::new(runtime.numeric_policy, true, &alloc::collections::BTreeMap::new())
+        &omega::bind_plan::BindConfig::new(runtime.numeric_policy, true, &proxima_tensor::bind::LeafFormats::none())
             .with_fused_cached_attention(true),
         &runtime.bind_grant(),
     )?
@@ -793,7 +793,7 @@ fn write_attn_layer0_failure_report(
         .operands()
         .iter()
         .take(8)
-        .map(|(node, _, _)| *node)
+        .map(|(node, _, _, _)| *node)
         .collect();
     let [
         q_even,
@@ -827,7 +827,7 @@ fn write_attn_layer0_failure_report(
         program,
         &shapes,
         &[attended_node],
-        &omega::bind_plan::BindConfig::new(numeric_policy, false, &alloc::collections::BTreeMap::new()),
+        &omega::bind_plan::BindConfig::new(numeric_policy, false, &proxima_tensor::bind::LeafFormats::none()),
         executes,
     )?
     .resolved;
@@ -853,7 +853,7 @@ fn write_attn_layer0_failure_report(
             // before this fix (the earlier `unfused_op` printout showed
             // node=134 with a single `130` (q_even) operand and no odd-dot
             // term anywhere in the chain).
-            for (operand, _, _) in bound.all_read_sources() {
+            for (operand, _, _, _) in bound.all_read_sources() {
                 stack.push(*operand);
             }
         }
@@ -864,13 +864,12 @@ fn write_attn_layer0_failure_report(
         chain.len(),
         attended_node.0
     ));
-    let packed_operands = omega::PackedOperands::new();
     for node in &chain {
         if let Some(bound) = by_node.get(node) {
             let operand_summary: Vec<String> = bound
                 .operands()
                 .iter()
-                .map(|(operand, layout, _)| {
+                .map(|(operand, layout, _, _)| {
                     format!(
                         "{}@base={},strides={:?}",
                         operand.0, layout.base, layout.strides
@@ -890,7 +889,7 @@ fn write_attn_layer0_failure_report(
                     epilogue_operands, ..
                 } => epilogue_operands
                     .iter()
-                    .map(|(operand, layout, _)| {
+                    .map(|(operand, layout, _, _)| {
                         format!(
                             "{}@base={},strides={:?}",
                             operand.0, layout.base, layout.strides
@@ -899,7 +898,7 @@ fn write_attn_layer0_failure_report(
                     .collect(),
                 _ => Vec::new(),
             };
-            let dispatch = match omega::emit(bound, &packed_operands, numeric_policy) {
+            let dispatch = match omega::emit(bound, numeric_policy) {
                 Ok(kernel) => {
                     // round-4 work item B: nodes 139 (odd-dot fold) and 142
                     // (even-dot fold + epilogue add/select) are the two
@@ -1061,7 +1060,7 @@ fn write_attn_layer0_failure_report(
         head_dim,
         numeric_policy,
     );
-    let fused_dispatch = match omega::emit(fused_bound, &packed_operands, numeric_policy) {
+    let fused_dispatch = match omega::emit(fused_bound, numeric_policy) {
         Ok(kernel) => {
             // rootcause round 3: the production fused kernel's own MSL text,
             // fenced so a shell step can carve it into its own .metal file
@@ -1404,7 +1403,7 @@ fn write_attn_read_source_vectors(
         target_nodes.iter().map(|&id| NodeId(id)).collect();
     for &id in &target_nodes {
         if let Some(bound) = by_node.get(&NodeId(id)) {
-            for (operand, _, _) in bound.all_read_sources() {
+            for (operand, _, _, _) in bound.all_read_sources() {
                 all_nodes.insert(*operand);
             }
         }

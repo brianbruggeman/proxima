@@ -228,7 +228,7 @@ use proxima_tensor::instrument::{
 #[cfg(any(not(feature = "metal-buffer-pool"), test))]
 use proxima_tensor::node_last_reader;
 use proxima_tensor::bind::{RowTemplate, apply_row_template, refresh_cached_attention, row_template, rows_enumerable};
-use proxima_tensor::{BoundOp, BoundOpKind, Evaluated, Keep, Lookup, NodeId, Op, QuantizedBlock, Shapes, TensorError, block_node_ids, correct_packed_matmul_layouts, index_node_ids, infer, node_retirement, op_read_nodes, prune_dead, refit_cached_attention_rows, resolve_named_blocks};
+use proxima_tensor::{BoundOp, BoundOpKind, Evaluated, Keep, Lookup, NodeId, Op, QuantizedBlock, Shapes, TensorError, block_node_ids, index_node_ids, infer, node_retirement, op_read_nodes, prune_dead, refit_cached_attention_rows, resolve_named_blocks};
 use proxima_numeric::{DType, NumericPolicy};
 
 use crate::config::{DenseMmaInputLayout, ResourceConstraints, RuntimeConfig};
@@ -246,7 +246,8 @@ use crate::msl::{
 use crate::sized::ARENA_TRANSIENT_CAP;
 #[cfg(feature = "metal-buffer-pool")]
 use crate::sized::OUTPUT_POOL_MAX_PER_BUCKET;
-use crate::{Binding, Codec, EmitKnobs, GridSpec, Kernel, PackedOperands};
+use crate::{Binding, Codec, EmitKnobs, GridSpec, Kernel};
+use proxima_tensor::bind::LeafFormats;
 
 #[macro_use]
 mod device_buffers_arena_plan;

@@ -219,7 +219,7 @@ fn new_rows_follow(new: u64, next_query_rows: u64, query_rows: u64, new_key_rows
 /// (`cached_attention_candidates` re-appends it after the optional
 /// `cached_len`): query pass, cached key pass, new key pass.
 fn pass_planes_agree(
-    operands: &[(NodeId, Layout, Option<Lookup>)],
+    operands: &[BoundOperand],
     query_rows: u64,
     cached_rows: u64,
     new_rows: u64,

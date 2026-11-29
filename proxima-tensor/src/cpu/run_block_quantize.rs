@@ -7,20 +7,30 @@ pub(super) fn run_block_quantize<B: Deref<Target = [f32]> + Sync>(
     buffers: &[Option<B>],
     output: &mut [f32],
 ) -> Result<(), TensorError> {
-    let BoundOpKind::BlockQuantize { operands, layout, arithmetic } = &resolved.kind else {
+    let BoundOpKind::BlockQuantize {
+        operands,
+        layout,
+        arithmetic,
+    } = &resolved.kind
+    else {
         return Err(TensorError::NotLowerable {
             node: resolved.node,
             reason: "block quantize runner received another bound operation",
         });
     };
-    let (source_node, _, _) = operands.first().ok_or(TensorError::Empty)?;
+    let (source_node, _, _, _) = operands.first().ok_or(TensorError::Empty)?;
     let source = buffer_of(buffers, *source_node)?;
     let mut packed = vec![0u8; output.len()];
-    block_layout_encode::quantize_by_rule(layout, block_layout_encode::CODEC, Some(*arithmetic), source, &mut packed).map_err(|cause| {
-        TensorError::BlockQuantizeLayout {
-            node: resolved.node,
-            cause,
-        }
+    block_layout_encode::quantize_by_rule(
+        layout,
+        block_layout_encode::CODEC,
+        Some(*arithmetic),
+        source,
+        &mut packed,
+    )
+    .map_err(|cause| TensorError::BlockQuantizeLayout {
+        node: resolved.node,
+        cause,
     })?;
     for (slot, byte) in output.iter_mut().zip(&packed) {
         *slot = f32::from(*byte);
@@ -33,14 +43,15 @@ mod tests {
     use super::*;
     use crate::bind::Layout;
     use crate::op::NodeId;
-    use smallvec::SmallVec;
     use crate::test_support::Lcg;
     use proxima_gguf::quant::QuantError;
     use proxima_gguf::quant::block_layout::dequantize;
-    use proxima_numeric::codec::Codec;
+    use proxima_numeric::ScaleArithmetic;
     use proxima_numeric::SignEncoding;
     use proxima_numeric::block_layout::BlockLayout;
-    use proxima_numeric::ScaleArithmetic;
+    use proxima_numeric::codec::Codec;
+    use proxima_numeric::{NumericFormat, decode_blocks, encode_blocks};
+    use smallvec::SmallVec;
 
     const ROWS: u32 = 3;
     const BLOCKS_PER_ROW: u32 = 4;
@@ -54,10 +65,20 @@ mod tests {
             dtype: DType::UINT8,
             extents: vec![u64::from(ROWS), bytes],
             kind: BoundOpKind::BlockQuantize {
-                operands: vec![(NodeId(0), Layout { base: 0, strides: stride }, None)],
+                operands: vec![(
+                    NodeId(0),
+                    Layout {
+                        base: 0,
+                        strides: stride,
+                    },
+                    None,
+                    None,
+                )],
                 layout: Box::new(layout),
                 arithmetic,
             },
+            reduce_admits_tree: false,
+            reduce_folds_as_tree: false,
         }
     }
 
@@ -77,7 +98,11 @@ mod tests {
         encode_under(layout, values, ScaleArithmetic::Quotient)
     }
 
-    fn encode_under(layout: &BlockLayout, values: &[f32], arithmetic: ScaleArithmetic) -> Result<Vec<u8>, TensorError> {
+    fn encode_under(
+        layout: &BlockLayout,
+        values: &[f32],
+        arithmetic: ScaleArithmetic,
+    ) -> Result<Vec<u8>, TensorError> {
         let op = bound(*layout, (values.len() / ROWS as usize) as u32, arithmetic);
         let mut output = vec![0.0; op.extents.iter().product::<u64>() as usize];
         let buffers = [Some(values), None];
@@ -132,7 +157,8 @@ mod tests {
             // end of the range saturates one step short: the error is a whole step, not half
             peak / f32::from(layout.element.bias) + 2.0 * peak * F16_EPSILON
         } else if integer_code(layout) {
-            let reach = block_layout_encode::reach(layout).expect("an encodable layout has a reach");
+            let reach =
+                block_layout_encode::reach(layout).expect("an encodable layout has a reach");
             f32::from(layout.multiplier) * (peak / reach) / 2.0 + 2.0 * peak * F16_EPSILON
         } else {
             // a float element code sits on a geometric grid: the widest step is at the top
@@ -180,7 +206,11 @@ mod tests {
         (0..128)
             .map(|index| {
                 let gaussian = (0..12).map(|_| unit()).sum::<f32>() - 6.0;
-                if matches!(index % 64, 5 | 37) { gaussian * 24.0 } else { gaussian }
+                if matches!(index % 64, 5 | 37) {
+                    gaussian * 24.0
+                } else {
+                    gaussian
+                }
             })
             .collect()
     }
@@ -190,15 +220,16 @@ mod tests {
     /// llama.cpp checkout at f1ea206218210afb913ae2f5d2c51faed35915da) called through dlopen by the
     /// xcheck-enc harness, never from a proxima port.
     const LLAMA_Q8_1_ROW: [u8; 144] = [
-        0xcb, 0x2c, 0x3e, 0xc5, 0xf8, 0xee, 0x07, 0x08, 0xef, 0x81, 0xfb, 0x0f, 0x03, 0xec, 0xe1, 0x10,
-        0xff, 0xfb, 0x08, 0x06, 0x0f, 0x1b, 0x02, 0xf3, 0xf6, 0x03, 0xfe, 0xff, 0x29, 0x06, 0x18, 0x07,
-        0x08, 0xf3, 0x0f, 0xf6, 0x79, 0x33, 0x4c, 0xcf, 0x06, 0x01, 0xfd, 0x04, 0xff, 0x81, 0xf3, 0x03,
-        0xf9, 0xfc, 0x03, 0x03, 0x00, 0x01, 0x04, 0x06, 0x02, 0xfa, 0x08, 0x08, 0x02, 0xfa, 0x00, 0x00,
-        0x0a, 0xfc, 0xfc, 0x00, 0x01, 0x00, 0xfb, 0xf9, 0x9e, 0x2e, 0x11, 0xc9, 0x0b, 0x15, 0xf3, 0xff,
-        0xfe, 0x81, 0xfb, 0xff, 0x04, 0xf5, 0xf0, 0x06, 0xfe, 0x0d, 0xef, 0x0c, 0x06, 0xfe, 0x00, 0x01,
-        0x17, 0x09, 0x06, 0xe5, 0x09, 0xfc, 0xf7, 0x03, 0x09, 0xf3, 0x01, 0x12, 0x58, 0x31, 0x64, 0xce,
-        0x01, 0xf8, 0xf5, 0x06, 0x07, 0x81, 0xff, 0x03, 0x01, 0xfe, 0x03, 0xf8, 0x00, 0x00, 0xfd, 0xff,
-        0xf4, 0x06, 0x00, 0x0c, 0x04, 0xff, 0xf5, 0x08, 0xf9, 0xfc, 0xfb, 0x0b, 0x05, 0xfe, 0xfb, 0xf4,
+        0xcb, 0x2c, 0x3e, 0xc5, 0xf8, 0xee, 0x07, 0x08, 0xef, 0x81, 0xfb, 0x0f, 0x03, 0xec, 0xe1,
+        0x10, 0xff, 0xfb, 0x08, 0x06, 0x0f, 0x1b, 0x02, 0xf3, 0xf6, 0x03, 0xfe, 0xff, 0x29, 0x06,
+        0x18, 0x07, 0x08, 0xf3, 0x0f, 0xf6, 0x79, 0x33, 0x4c, 0xcf, 0x06, 0x01, 0xfd, 0x04, 0xff,
+        0x81, 0xf3, 0x03, 0xf9, 0xfc, 0x03, 0x03, 0x00, 0x01, 0x04, 0x06, 0x02, 0xfa, 0x08, 0x08,
+        0x02, 0xfa, 0x00, 0x00, 0x0a, 0xfc, 0xfc, 0x00, 0x01, 0x00, 0xfb, 0xf9, 0x9e, 0x2e, 0x11,
+        0xc9, 0x0b, 0x15, 0xf3, 0xff, 0xfe, 0x81, 0xfb, 0xff, 0x04, 0xf5, 0xf0, 0x06, 0xfe, 0x0d,
+        0xef, 0x0c, 0x06, 0xfe, 0x00, 0x01, 0x17, 0x09, 0x06, 0xe5, 0x09, 0xfc, 0xf7, 0x03, 0x09,
+        0xf3, 0x01, 0x12, 0x58, 0x31, 0x64, 0xce, 0x01, 0xf8, 0xf5, 0x06, 0x07, 0x81, 0xff, 0x03,
+        0x01, 0xfe, 0x03, 0xf8, 0x00, 0x00, 0xfd, 0xff, 0xf4, 0x06, 0x00, 0x0c, 0x04, 0xff, 0xf5,
+        0x08, 0xf9, 0xfc, 0xfb, 0x0b, 0x05, 0xfe, 0xfb, 0xf4,
     ];
 
     #[test]
@@ -222,8 +253,16 @@ mod tests {
         for (group, block) in packed.chunks(144).enumerate() {
             for run in 0..4 {
                 let single = &runs[(group * 4 + run) * 36..][..36];
-                assert_eq!(&block[run * 4..][..4], &single[..4], "group {group} run {run} scale and sum");
-                assert_eq!(&block[16 + run * 32..][..32], &single[4..], "group {group} run {run} codes");
+                assert_eq!(
+                    &block[run * 4..][..4],
+                    &single[..4],
+                    "group {group} run {run} scale and sum"
+                );
+                assert_eq!(
+                    &block[16 + run * 32..][..32],
+                    &single[4..],
+                    "group {group} run {run} codes"
+                );
             }
         }
     }
@@ -332,7 +371,10 @@ mod tests {
                 &layout,
                 &encode(&layout, &values).expect("an encodable layout encodes"),
             );
-            let twice = decoded(&layout, &encode(&layout, &once).expect("the decoded run encodes"));
+            let twice = decoded(
+                &layout,
+                &encode(&layout, &once).expect("the decoded run encodes"),
+            );
             assert_eq!(once, twice, "{codec:?} drifted on a second pass");
             checked += 1;
         }
@@ -340,29 +382,33 @@ mod tests {
     }
 
     #[test]
-    fn sub_block_layouts_are_a_typed_error() {
-        // TQ1_0 is not here: it has neither a sub-block nor a stored min, and its base-3 packing
-        // encodes through the shared writer now (proxima-numeric pins that split per format)
-        let refused = [BlockLayout::Q6_K];
-        for layout in refused {
-            let error =
-                encode(&layout, &inputs(&layout, 7)).expect_err("sub-block scales are not fitted");
-            assert!(
-                matches!(
-                    error,
-                    TensorError::BlockQuantizeLayout {
-                        cause: QuantError::UnsupportedBlockLayout { .. },
-                        ..
-                    }
-                ),
-                "{error:?}"
-            );
-        }
+    fn a_sub_block_layout_encodes_and_decodes_as_encode_blocks_and_decode_blocks_do() {
+        let layout = BlockLayout::Q6_K;
+        let values = inputs(&layout, 7);
+        let packed = encode(&layout, &values).expect("a sub-block layout encodes");
+        let format = NumericFormat::Block(layout);
+        let mut reference_bytes = vec![0u8; packed.len()];
+        encode_blocks(&format, &values, &mut reference_bytes)
+            .expect("encode_blocks encodes the same values");
+        let mut reference = vec![0.0; values.len()];
+        decode_blocks(&format, &reference_bytes, &mut reference)
+            .expect("decode_blocks decodes the reference bytes");
+        let round_trip = decoded(&layout, &packed);
+        assert_eq!(round_trip.len(), reference.len(), "decoded element count");
+        assert!(
+            round_trip
+                .iter()
+                .zip(&reference)
+                .all(|(got, want)| got.to_bits() == want.to_bits()),
+            "the BlockQuantize round trip differs from encode_blocks then decode_blocks"
+        );
     }
 
     /// proxima-numeric's PROXNUM-193 oracle input: x[j] = ((j * 37 mod 64) - 20) / 16.
     fn oracle_input(count: usize) -> Vec<f32> {
-        (0..count).map(|index| ((index * 37 % 64) as f32 - 20.0) / 16.0).collect()
+        (0..count)
+            .map(|index| ((index * 37 % 64) as f32 - 20.0) / 16.0)
+            .collect()
     }
 
     #[test]
@@ -370,18 +416,30 @@ mod tests {
         for (layout, levels) in [(BlockLayout::Q4_1, 15.0), (BlockLayout::Q5_1, 31.0)] {
             let width = usize::from(layout.elements);
             let values = oracle_input(ROWS as usize * row_width(&layout) as usize);
-            let packed = encode(&layout, &values).expect("a stored-min layout encodes from its description");
+            let packed =
+                encode(&layout, &values).expect("a stored-min layout encodes from its description");
             let back = decoded(&layout, &packed);
 
-            assert_eq!(back.len(), values.len(), "{layout:?}: every element decodes");
-            for (block, (source, restored)) in values.chunks(width).zip(back.chunks(width)).enumerate() {
+            assert_eq!(
+                back.len(),
+                values.len(),
+                "{layout:?}: every element decodes"
+            );
+            for (block, (source, restored)) in
+                values.chunks(width).zip(back.chunks(width)).enumerate()
+            {
                 let low = source.iter().copied().fold(f32::INFINITY, f32::min);
                 let high = source.iter().copied().fold(f32::NEG_INFINITY, f32::max);
                 let step = (high - low) / levels;
                 // d and min are stored as f16, so the half-step bound widens by their rounding
-                let bound = step / 2.0 + step * levels * F16_EPSILON / 2.0 + high.abs().max(low.abs()) * F16_EPSILON;
+                let bound = step / 2.0
+                    + step * levels * F16_EPSILON / 2.0
+                    + high.abs().max(low.abs()) * F16_EPSILON;
                 for (want, got) in source.iter().zip(restored) {
-                    assert!((want - got).abs() <= bound, "{layout:?} block {block}: {want} vs {got}, bound {bound}");
+                    assert!(
+                        (want - got).abs() <= bound,
+                        "{layout:?} block {block}: {want} vs {got}, bound {bound}"
+                    );
                 }
             }
         }
@@ -402,8 +460,22 @@ mod tests {
         ));
     }
 
-    const UNIT_PEAK_TIES: [u32; 6] = [0x3d11_2244, 0x3d31_62c5, 0x3d51_a346, 0x3d71_e3c7, 0x3f30_60c1, 0x3f50_a142];
-    const WIDE_PEAK_TIES: [u32; 6] = [0x3d32_ff98, 0x3d95_2a54, 0x3dd0_d4dc, 0x3e06_3fb2, 0x3e24_14f6, 0x3e41_ea3a];
+    const UNIT_PEAK_TIES: [u32; 6] = [
+        0x3d11_2244,
+        0x3d31_62c5,
+        0x3d51_a346,
+        0x3d71_e3c7,
+        0x3f30_60c1,
+        0x3f50_a142,
+    ];
+    const WIDE_PEAK_TIES: [u32; 6] = [
+        0x3d32_ff98,
+        0x3d95_2a54,
+        0x3dd0_d4dc,
+        0x3e06_3fb2,
+        0x3e24_14f6,
+        0x3e41_ea3a,
+    ];
     const UNIT_RECIPROCAL_CODES: [i8; 6] = [4, 5, 6, 7, 87, 103];
     const UNIT_QUOTIENT_CODES: [i8; 6] = [5, 6, 7, 8, 88, 104];
     const WIDE_RECIPROCAL_CODES: [i8; 6] = [2, 3, 4, 5, 6, 7];
@@ -411,7 +483,10 @@ mod tests {
 
     fn tie_codes(packed: &[u8], group: usize) -> Vec<i8> {
         let block = BlockLayout::Q8_1.block_bytes as usize;
-        packed[group * block + 4..][1..7].iter().map(|byte| *byte as i8).collect()
+        packed[group * block + 4..][1..7]
+            .iter()
+            .map(|byte| *byte as i8)
+            .collect()
     }
 
     #[test]
@@ -425,8 +500,10 @@ mod tests {
                 values[first + lane] = f32::from_bits(*bits);
             }
         }
-        let quotient = encode_under(&layout, &values, ScaleArithmetic::Quotient).expect("q8_1 encodes under the quotient");
-        let reciprocal = encode_under(&layout, &values, ScaleArithmetic::ReciprocalMultiply).expect("q8_1 encodes under the reciprocal");
+        let quotient = encode_under(&layout, &values, ScaleArithmetic::Quotient)
+            .expect("q8_1 encodes under the quotient");
+        let reciprocal = encode_under(&layout, &values, ScaleArithmetic::ReciprocalMultiply)
+            .expect("q8_1 encodes under the reciprocal");
         assert_eq!(tie_codes(&quotient, 0), UNIT_QUOTIENT_CODES);
         assert_eq!(tie_codes(&quotient, 1), WIDE_QUOTIENT_CODES);
         assert_eq!(tie_codes(&reciprocal, 0), UNIT_RECIPROCAL_CODES);
@@ -442,12 +519,19 @@ mod tests {
             values[1 + lane] = f32::from_bits(*bits);
         }
         let own = layout.encode_rule().expect("q8_1 has a rule").arithmetic;
-        let default = ScaleArithmetic::for_rows(u64::from(ROWS), proxima_numeric::NumericPolicy::bit_exact());
+        let default =
+            ScaleArithmetic::for_rows(u64::from(ROWS), proxima_numeric::NumericPolicy::bit_exact());
         assert_eq!(default, own);
         let rule = layout.encode_rule().expect("q8_1 has a rule");
-        let codec = proxima_numeric::FormatCodec::block_with_rule(&layout, rule).expect("q8_1 runs under an integer rule");
+        let codec = proxima_numeric::FormatCodec::block_with_rule(&layout, rule)
+            .expect("q8_1 runs under an integer rule");
         let mut want = vec![0u8; codec.packed_len(values.len()).expect("whole blocks")];
-        codec.encode(&values, &mut want).expect("the codec encodes the groups");
-        assert_eq!(encode_under(&layout, &values, default).expect("q8_1 encodes under the default"), want);
+        codec
+            .encode(&values, &mut want)
+            .expect("the codec encodes the groups");
+        assert_eq!(
+            encode_under(&layout, &values, default).expect("q8_1 encodes under the default"),
+            want
+        );
     }
 }

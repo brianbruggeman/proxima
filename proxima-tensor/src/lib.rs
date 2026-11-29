@@ -230,10 +230,10 @@ pub mod live;
 pub mod lowered;
 #[cfg(any(feature = "std", feature = "alloc"))]
 pub mod map;
-#[cfg(feature = "std")]
-pub mod process_usage;
 #[cfg(any(feature = "std", feature = "alloc"))]
 pub mod op;
+#[cfg(feature = "std")]
+pub mod process_usage;
 /// representation boundary at which completed recurrent states are contrasted.
 ///
 /// the mode is allocation free so serving configuration can retain it without
@@ -277,18 +277,26 @@ pub use align::AlignedBuffer;
 pub use bind::bind_with_top_fraction;
 #[cfg(any(feature = "std", feature = "alloc"))]
 pub use bind::{
-    ActivationLimits, BodyStep, BoundOp, BoundOpBuilder, BoundOpKind, CachedAttentionArithmetic, ComposedBody, ScorePlanes, ContractionLimits, DeviceLimits, DeviceMemory, Executes, Form, FormSet, Layout, Lookup,
-    MoeWeighting, Refusal, StepArg, bind,
-    bind_unfused, bind_with_fusion, bind_with_fusion_for, bind_without_reduce_epilogue_fusion, block_node_ids,
-    correct_packed_matmul_layouts, dead_resolved_nodes, decode_split_shape_fits, fuse_twin_elementwise, index_node_ids,
-    node_last_reader, node_retirement, op_read_nodes, prune_dead, refit_cached_attention_rows, touches_changed,
+    ACTIVATION_GROUP_ELEMENTS, ACTIVATION_REACH, Missing, activation_is_flat, collapsed_extent,
+    derive_activation_quantize, granted_limits, is_derived, is_int8_run_layout, quantize_op,
+    quantize_rule_is_served, repoint, underive_block_quantize,
 };
 #[cfg(any(feature = "std", feature = "alloc"))]
-pub use bind::{ContractionForm, ProductContraction, contraction_form, changed_nodes, dense_batched_contraction, gathered_operand_count, is_product_of, product_contraction, refit_cached_attention_at, touched_positions, unit_batched_product_contraction};
+pub use bind::{
+    ActivationLimits, BodyStep, BoundOp, BoundOpBuilder, BoundOpKind, BoundOperand,
+    CachedAttentionArithmetic, ComposedBody, ContractionLimits, DeviceLimits, DeviceMemory,
+    Executes, Form, FormSet, Layout, Lookup, MoeWeighting, ReduceLimits, Refusal, ScorePlanes,
+    StepArg, bind, bind_unfused, bind_with_fusion, bind_with_fusion_for,
+    bind_without_reduce_epilogue_fusion, block_node_ids, correct_packed_matmul_layouts,
+    dead_resolved_nodes, decode_split_shape_fits, fuse_twin_elementwise, index_node_ids,
+    node_last_reader, node_retirement, op_read_nodes, prune_dead, refit_cached_attention_rows,
+    touches_changed,
+};
 #[cfg(any(feature = "std", feature = "alloc"))]
 pub use bind::{
-    ACTIVATION_GROUP_ELEMENTS, ACTIVATION_REACH, Missing, activation_is_flat, collapsed_extent, derive_activation_quantize, is_derived,
-    is_int8_run_layout, quantize_op, quantize_rule_is_served, repoint, underive_block_quantize,
+    ContractionForm, ProductContraction, changed_nodes, contraction_form,
+    dense_batched_contraction, gathered_operand_count, is_product_of, product_contraction,
+    refit_cached_attention_at, touched_positions, unit_batched_product_contraction,
 };
 #[cfg(feature = "instrument")]
 #[cfg(any(feature = "std", feature = "alloc"))]

@@ -190,6 +190,41 @@ impl<'a> Numeric<'a> {
     }
 }
 
+// a width that is not whole bytes is a dense low-bits-first stream, sized by its storage unit
+fn write_dense_scalars(
+    values: &[f32],
+    layout: &FloatLayout,
+    rounding: Rounding,
+    overflow: Overflow,
+    out: &mut [u8],
+) -> Result<usize, NumericError> {
+    let name = layout.name().unwrap_or("scalar");
+    let Some(expected) = float_layout_codec::stream_bytes(layout, values.len()) else {
+        return Err(NumericError::InputNotElementMultiple {
+            format: name,
+            found: values.len(),
+            elements: float_layout_codec::storage_unit(layout).0,
+        });
+    };
+    if out.len() != expected {
+        return Err(NumericError::OutputSizeMismatch {
+            found: out.len(),
+            expected,
+        });
+    }
+    out.fill(0);
+    let width = u32::from(layout.width());
+    let mut nan_count = 0u64;
+    for (index, value) in values.iter().enumerate() {
+        let code = float_layout_codec::encode_with(*value, *layout, rounding, overflow, &mut nan_count);
+        float_layout_codec::write_bits(out, index * width as usize, width, code);
+    }
+    if nan_count > 0 {
+        return Err(NumericError::NonFinite { format: name });
+    }
+    Ok(values.len() / float_layout_codec::storage_unit(layout).0)
+}
+
 fn write_scalars(
     values: &[f32],
     layout: &FloatLayout,
@@ -198,6 +233,9 @@ fn write_scalars(
     out: &mut [u8],
 ) -> Result<usize, NumericError> {
     float_layout_codec::layout_supported(layout)?;
+    if float_layout_codec::is_dense(layout) {
+        return write_dense_scalars(values, layout, rounding, overflow, out);
+    }
     let bytes = usize::from(layout.width().div_ceil(8));
     let expected = values.len() * bytes;
     if out.len() != expected {

@@ -45,7 +45,11 @@ use crate::float_layout::FloatLayout;
 use crate::float_layout_codec;
 use crate::format::{LevelTable, NumericFormat};
 use crate::format_codec::FormatCodec;
-use crate::two_level::encode_two_level;
+use crate::block_layout::SubFit;
+use crate::fit_scalar::FitOps;
+use crate::fused;
+use crate::range_fit::nearest_even;
+use crate::two_level::{encode_symmetric, encode_two_level, put_float};
 
 const MAX_CODE_BITS: u8 = 12;
 const SUM_BYTES: usize = 2;
@@ -742,7 +746,7 @@ fn encode_scalar_blocks(
 ) -> Result<usize, NumericError> {
     float_layout_codec::encode_slice(layout, values, out)
         .map_err(|fault| fault.into_error(layout, format.name().unwrap_or("unnamed")))?;
-    Ok(values.len())
+    Ok(values.len().checked_div(usize::from(format.packed_elements())).unwrap_or(0))
 }
 
 // the codec writes into the front of a window and takes any value; this entry keeps its contract of an
@@ -788,6 +792,21 @@ pub fn encode_blocks(
         NumericFormat::Scalar(layout) => encode_scalar_blocks(format, layout, values, out),
         NumericFormat::Block(layout) => {
             let (elements, block_bytes, block_count) = packed_geometry(format, values, out)?;
+            if let Some(search) = layout.sub.and_then(|sub| sub.search).filter(|search| search.kind != SubFit::MinMax) {
+                let ops = FitOps {
+                    group_max_eps: 1e-15,
+                    mul_add: fused::fma,
+                    magnitude: libm::fabsf,
+                    nearest: nearest_even,
+                    is_number: |value| value.is_finite(),
+                };
+                for (group, block) in values.chunks(elements).zip(out.chunks_mut(block_bytes)) {
+                    encode_symmetric(layout, &search, &ops, group, block, |block, offset, value| {
+                        put_float(layout.scale.layout, offset, value, block)
+                    })?;
+                }
+                return Ok(block_count);
+            }
             if let Some(rule) = layout.encode_rule().filter(|rule| rule.sub.is_some()) {
                 for (group, block) in values.chunks(elements).zip(out.chunks_mut(block_bytes)) {
                     encode_two_level(layout, &rule, group, block)?;
@@ -806,12 +825,7 @@ pub fn encode_blocks(
         NumericFormat::Levels(levels) => {
             let (elements, block_bytes, block_count) = packed_geometry(format, values, out)?;
             let name = format.name().unwrap_or("levels");
-            let Some(layout) = levels.packing() else {
-                return Err(NumericError::UnsupportedEncode {
-                    format: name,
-                    reason: "a trained codebook needs a search over its table",
-                });
-            };
+            let layout = levels.packing();
             match levels.levels {
                 LevelTable::Linear { .. } => {
                     let shape = linear(&layout).map_err(|reason| NumericError::UnsupportedEncode {
@@ -1128,7 +1142,7 @@ mod tests {
         assert_eq!(
             refused,
             [
-                "q3_k", "q6_k", "iq1_s", "iq1_m",
+                "iq1_s", "iq1_m",
                 "iq2_xxs", "iq2_xs", "iq2_s", "iq3_xxs", "iq3_s", "iq4_xs",
             ],
             "pinned: the formats a shared scale cannot express"
@@ -1138,7 +1152,7 @@ mod tests {
             NumericFormat::ALL.len(),
             "pinned: every format is classified"
         );
-        assert_eq!(encodable.len(), 26, "pinned: formats with an encoder");
+        assert_eq!(encodable.len(), 28, "pinned: formats with an encoder");
     }
 
     fn oracle_block() -> std::vec::Vec<f32> {
@@ -1908,7 +1922,7 @@ mod float_rule_tests {
         for group in values.chunks(64) {
             let block = llama_quantize_block_nvfp4(group);
             let mut ours = [0.0; 64];
-            crate::decode::decode_block(&NumericFormat::Nvfp4, &block, &mut ours).expect("one block decodes");
+            crate::decode::decode_blocks(&NumericFormat::Nvfp4, &block, &mut ours).expect("one block decodes");
             let reference = llama_dequantize_block_nvfp4(&block);
             assert_eq!(ours.to_vec(), reference.to_vec(), "dequantize_row_nvfp4 against the nvfp4 layout's decode");
         }
@@ -1919,7 +1933,7 @@ mod float_rule_tests {
         for group in attention_rows(0xbeef, 16, 32).chunks(32) {
             let block = llama_quantize_block_mxfp4(group);
             let mut ours = [0.0; 32];
-            crate::decode::decode_block(&NumericFormat::Mxfp4, &block, &mut ours).expect("one block decodes");
+            crate::decode::decode_blocks(&NumericFormat::Mxfp4, &block, &mut ours).expect("one block decodes");
             assert_eq!(ours.to_vec(), llama_dequantize_block_mxfp4(&block).to_vec());
         }
     }

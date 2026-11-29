@@ -66,53 +66,34 @@ use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
-pub use crate::lowering::{Binding, Codec, PackedOperands};
-pub(crate) use crate::lowering::{
-    dispatch_bindings, gather_count, gather_is_reduction_invariant, gather_slots,
-    is_cooperative_reduce_op, reduction_dims, with_reduction_dims,
-};
-use proxima_numeric::{DType, NumericPolicy, NumericRewrite, admit};
-#[cfg(test)]
-use proxima_tensor::StepArg;
-use proxima_tensor::{
-    BoundOp, BoundOpKind, ComposedBody, Keep, Layout, Lookup, NodeId, ReduceInit, ScalarOp,
-    is_product_of,
-};
-#[cfg(feature = "metal-tiled-gemm")]
-use proxima_tensor::{
-    ContractionForm, Executes, ProductContraction, contraction_form, dense_batched_contraction,
-    product_contraction,
-};
-// `QuantizedBlock` itself is re-exported from the crate root only behind
-// `std` (see `proxima_tensor::lib`'s own `#[cfg(feature = "std")]` on it),
-// so `codec_from_quantized_block` -- the only user of it in this
-// alloc-tier (`metal-core`) module -- stays gated the same way, further
-// narrowed to the driver features that actually call it
-// (`kernel_types_identity.rs`'s own gate on the function): an alloc-only
-// build, or a std build with none of those drivers compiled in (e.g.
-// x86_64-unknown-linux-gnu with default features), never needed this
-// import and it would otherwise sit unused.
-#[cfg(all(
-    feature = "std",
-    any(
-        all(feature = "metal", target_os = "macos"),
-        feature = "wgpu-backend",
-        feature = "cuda-driver"
-    )
-))]
-use proxima_tensor::QuantizedBlock;
-
 use crate::error::EmitError;
 use crate::grid::checked_product;
 use crate::identity::{
-    MetalOnlyExtras, body_token, init_token, keep_token, op_token, operand_codecs,
-    reduce_epilogue_is_identity, signed_name_part,
+    MetalOnlyExtras, body_token, init_token, keep_token, op_token, reduce_epilogue_is_identity,
+    signed_name_part,
+};
+pub use crate::lowering::{Binding, Codec};
+pub(crate) use crate::lowering::{
+    dispatch_bindings, gather_count, gather_slots, lower,
+    reduction_dims, with_reduction_dims,
 };
 #[cfg(feature = "metal-packed-row-nsg2")]
 use crate::sized::PACKED_ROW_NSG;
 use crate::sized::SIMD_WIDTH;
 pub use matmul_form::LaneRun;
 use matmul_form::{FlatBlockForm, FlatLaunch, Fold};
+use proxima_numeric::{DType, NumericPolicy, NumericRewrite, admit};
+#[cfg(test)]
+use proxima_tensor::StepArg;
+use proxima_tensor::{
+    BoundOp, BoundOpKind, BoundOperand, ComposedBody, Keep, Layout, Lookup, NodeId, ReduceInit,
+    ScalarOp, is_product_of,
+};
+#[cfg(feature = "metal-tiled-gemm")]
+use proxima_tensor::{
+    ContractionForm, Executes, ProductContraction, contraction_form, dense_batched_contraction,
+    product_contraction,
+};
 use sub_block_assembled_matvec::{
     LevelCodes, assembled_multi_row_matvec_msl, level_matvec_msl, level_reads_per_lane,
     level_stage_msl, level_table_rendered,
@@ -152,6 +133,7 @@ mod tiled_gemm_cooperative_scan;
 mod contraction_grant;
 pub mod dialect;
 pub mod encode_render;
+mod executes;
 mod expert_grouped_gemm;
 mod index_narrowing;
 pub mod layout_render;
@@ -180,6 +162,7 @@ pub(crate) use emit_and_classify::kernel_cache_key_for_grid_with_layout;
 pub(crate) use emit_and_classify::validate_attention_variant_storage;
 pub use emit_and_classify::*;
 pub use emit_knobs::{EmitKnobs, ReductionLiteral};
+pub use executes::executes;
 pub use expert_grouped_gemm::GroupedGemmFormats;
 pub use kernel_types_identity::*;
 pub use signature_tokens_prelude::CachedAttentionForm;
@@ -187,9 +170,9 @@ pub use signature_tokens_prelude::context_chunks_for;
 pub(crate) use signature_tokens_prelude::*;
 #[cfg(feature = "metal-attn-variants")]
 pub use signature_tokens_prelude::{
-    AttentionDecomposition, AttentionKvReuse, AttentionKvStorage, AttentionMmaPrecision,
-    AttentionPrefetch, AttentionQueryParallelism, AttentionSimdTopology, AttentionSimdgroupCount,
-    AttentionTileHeight, AttentionVariant,
+    AttentionDecomposition, AttentionKvReuse, AttentionMmaPrecision, AttentionPrefetch,
+    AttentionQueryParallelism, AttentionSimdTopology, AttentionSimdgroupCount, AttentionTileHeight,
+    AttentionVariant,
 };
 pub(crate) use tiled_gemm_tile::TiledGemmTile;
 // plain (non-pub) reexports: `render_cached_attention`/

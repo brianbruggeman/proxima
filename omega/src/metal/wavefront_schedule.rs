@@ -62,7 +62,9 @@ pub(super) fn dependency_csr(
     offsets.push(0);
     for (index, bound) in resolved.iter().enumerate() {
         let mut add = |source: u32, targets: &mut Vec<u32>| {
-            if source != u32::MAX && source as usize != index && stamp[source as usize] != index as u32
+            if source != u32::MAX
+                && source as usize != index
+                && stamp[source as usize] != index as u32
             {
                 stamp[source as usize] = index as u32;
                 targets.push(source);
@@ -111,7 +113,10 @@ pub(super) fn wavefront_levels(offsets: &[u32], targets: &[u32]) -> Vec<u32> {
 /// Stable counting sort by `(level, original index)`: the new order and, per level, the position of
 /// its first op.
 pub(super) fn wavefront_order(levels: &[u32]) -> (Vec<u32>, Vec<u32>) {
-    let level_count = levels.iter().max().map_or(0, |deepest| *deepest as usize + 1);
+    let level_count = levels
+        .iter()
+        .max()
+        .map_or(0, |deepest| *deepest as usize + 1);
     let mut level_starts = vec![0u32; level_count + 1];
     for level in levels {
         level_starts[*level as usize + 1] += 1;
@@ -205,8 +210,16 @@ fn reordered_peak_bytes(
     level_starts: &[u32],
 ) -> Option<usize> {
     let outputs: BTreeSet<NodeId> = effective_outputs.iter().copied().collect();
-    let retires = defer_retires_to_level_end(node_retirement(reordered, effective_outputs), level_starts);
-    let found = arena_allocations(reordered, &retires, &outputs, &BTreeSet::new(), |_| false, |_| None);
+    let retires =
+        defer_retires_to_level_end(node_retirement(reordered, effective_outputs), level_starts);
+    let found = arena_allocations(
+        reordered,
+        &retires,
+        &outputs,
+        &BTreeSet::new(),
+        |_| false,
+        |_| None,
+    );
     Some(peak_live_bytes(&found.allocations, &found.releases))
 }
 
@@ -260,7 +273,10 @@ mod tests {
         tracker.record(&[], [INCOMING]);
         let mut fired = 0;
         for index in order {
-            let mut inputs: Vec<usize> = preds[*index as usize].iter().map(|pred| *pred as usize).collect();
+            let mut inputs: Vec<usize> = preds[*index as usize]
+                .iter()
+                .map(|pred| *pred as usize)
+                .collect();
             if *index == 0 {
                 inputs.push(INCOMING);
             }
@@ -276,7 +292,12 @@ mod tests {
         let levels = wavefront_levels(&offsets, &targets);
         let (order, level_starts) = wavefront_order(&levels);
 
-        assert_eq!(levels, [0, 1, 1, 1, 2, 3, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 7, 8, 9, 12]);
+        assert_eq!(
+            levels,
+            [
+                0, 1, 1, 1, 2, 3, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 7, 8, 9, 12
+            ]
+        );
         assert_eq!(level_starts.len(), 13);
         let identity: Vec<u32> = (0..20).collect();
         assert_eq!(barriers(&identity, &WINDOW_PREDS), 16);
@@ -294,10 +315,19 @@ mod tests {
         sorted.sort_unstable();
         assert_eq!(sorted, (0..20).collect::<Vec<u32>>());
         let slot_of: Vec<usize> = (0..20)
-            .map(|index| order.iter().position(|each| *each == index).expect("every op is placed"))
+            .map(|index| {
+                order
+                    .iter()
+                    .position(|each| *each == index)
+                    .expect("every op is placed")
+            })
             .collect();
         for (index, preds) in WINDOW_PREDS.iter().enumerate() {
-            assert!(preds.iter().all(|pred| slot_of[*pred as usize] < slot_of[index]));
+            assert!(
+                preds
+                    .iter()
+                    .all(|pred| slot_of[*pred as usize] < slot_of[index])
+            );
         }
         assert_eq!(level_starts[0], 0);
         assert!(level_starts.windows(2).all(|pair| pair[0] < pair[1]));
@@ -355,6 +385,7 @@ mod real_fixture_tests {
                         strides: vec![1].into(),
                     },
                     None,
+                    None,
                 )
             })
             .collect();
@@ -375,8 +406,11 @@ mod real_fixture_tests {
                 cached_lower_inclusive: -511,
                 new_upper_inclusive: 0,
                 arithmetic: CachedAttentionArithmetic::OnlineF32,
-                attention_sink: false, planes: proxima_tensor::bind::ScorePlanes::Paired,
+                attention_sink: false,
+                planes: proxima_tensor::bind::ScorePlanes::Paired,
             },
+            reduce_admits_tree: false,
+            reduce_folds_as_tree: false,
         }
     }
 
@@ -448,7 +482,10 @@ mod real_fixture_tests {
         let (program, outputs, _) = program();
         let raw = [0.5f32; 4];
         let weights = [0.25f32; 32];
-        let blocks = [QuantizedBlock::Float32(&raw), QuantizedBlock::Float32(&weights)];
+        let blocks = [
+            QuantizedBlock::Float32(&raw),
+            QuantizedBlock::Float32(&weights),
+        ];
         prepare_with_options(
             &program,
             &[],
@@ -466,9 +503,21 @@ mod real_fixture_tests {
         let (program, outputs, _) = program();
         let raw = [0.5f32; 4];
         let weights = [0.25f32; 32];
-        let blocks = [QuantizedBlock::Float32(&raw), QuantizedBlock::Float32(&weights)];
-        let pre_wavefront = prepare(&program, &[], &blocks, &outputs, NumericPolicy::default(), &[], (true, false), &MetalDiagnostics::default())
-            .expect("the default path prepares");
+        let blocks = [
+            QuantizedBlock::Float32(&raw),
+            QuantizedBlock::Float32(&weights),
+        ];
+        let pre_wavefront = prepare(
+            &program,
+            &[],
+            &blocks,
+            &outputs,
+            NumericPolicy::default(),
+            &[],
+            (true, false),
+            &MetalDiagnostics::default(),
+        )
+        .expect("the default path prepares");
 
         let off = prepared(false, &[]);
 
@@ -483,7 +532,10 @@ mod real_fixture_tests {
         let (program, outputs, _) = program();
         let raw = [0.5f32; 4];
         let weights = [0.25f32; 32];
-        let blocks = [QuantizedBlock::Float32(&raw), QuantizedBlock::Float32(&weights)];
+        let blocks = [
+            QuantizedBlock::Float32(&raw),
+            QuantizedBlock::Float32(&weights),
+        ];
         let plan = |wavefront: bool| {
             plan_with_placed_inputs(
                 &program,
@@ -572,7 +624,10 @@ mod real_fixture_tests {
         let declined = wavefront_schedule(&resolved, &chains, 32, &[], 0);
         let accepted = wavefront_schedule(&resolved, &chains, 32, &[], usize::MAX);
 
-        assert!(declined.is_none(), "a zero cap is below any peak, so program order stands");
+        assert!(
+            declined.is_none(),
+            "a zero cap is below any peak, so program order stands"
+        );
         let (reordered, level_starts) = accepted.expect("an unbounded cap admits the reorder");
         assert_eq!(reordered, resolved);
         assert_eq!(level_starts, [0]);

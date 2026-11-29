@@ -40,318 +40,22 @@ extern "C" __global__ void __launch_bounds__(256) omega_cuda_block_quantize_e128
 #include <cuda_fp16.h>
 #define PROXIMA_ALL_LANES 0xffffffffu
 
-__device__ __forceinline__ float proxima_erf(float x) {
-    float sign = x < 0.0f ? -1.0f : 1.0f;
-    float magnitude = fabsf(x);
-    float t = 1.0f / fmaf(0.3275911f, magnitude, 1.0f);
-    float poly = t * fmaf(fmaf(fmaf(fmaf(1.061405429f, t, -1.453152027f), t, 1.421413741f), t, -0.284496736f), t, 0.254829592f);
-    return sign * fmaf(poly, -expf(-magnitude * magnitude), 1.0f);
-}
 
 
-__device__ __forceinline__ float q2k_element(const unsigned char *block, unsigned int index) {
-    const unsigned char *scales = block;
-    const unsigned char *qs = block + 16;
-    unsigned short d_bits = (unsigned short)((unsigned int)block[80] | ((unsigned int)block[81] << 8));
-    unsigned short dmin_bits = (unsigned short)((unsigned int)block[82] | ((unsigned int)block[83] << 8));
-    float d = __half2float(__ushort_as_half(d_bits));
-    float dmin = __half2float(__ushort_as_half(dmin_bits));
-    unsigned int chunk = index / 128u;
-    unsigned int within = index % 128u;
-    unsigned int group = within / 32u;
-    unsigned int local = within % 32u;
-    unsigned int sub_block = chunk * 8u + group * 2u + (local >= 16u ? 1u : 0u);
-    unsigned char scale_min = scales[sub_block];
-    float scale = d * (float)(scale_min & 0x0Fu);
-    float minimum = dmin * (float)(scale_min >> 4u);
-    unsigned char level = (qs[chunk * 32u + local] >> (2u * group)) & 0x03u;
-    return scale * (float)level - minimum;
-}
 
 
-__device__ __forceinline__ int q3k_unpack_scale(const unsigned char *scales, unsigned int sub_block) {
-    unsigned char low = (sub_block < 8u) ? (scales[sub_block] & 0x0Fu) : (scales[sub_block - 8u] >> 4u);
-    unsigned char high = (scales[8u + sub_block % 4u] >> (2u * (sub_block / 4u))) & 0x03u;
-    return (int)(low | (high << 4u)) - 32;
-}
-struct q3k_header_cuda { float scale; unsigned char mask; };
-__device__ __forceinline__ q3k_header_cuda q3k_header_for(const unsigned char *block, unsigned int index) {
-    const unsigned char *scales = block + 96;
-    unsigned short d_bits = (unsigned short)((unsigned int)block[108] | ((unsigned int)block[109] << 8));
-    float d = __half2float(__ushort_as_half(d_bits));
-    unsigned int chunk = index / 128u;
-    unsigned int rem = index % 128u;
-    unsigned int j = rem / 32u;
-    unsigned int local32 = rem % 32u;
-    q3k_header_cuda header;
-    header.scale = d * (float)q3k_unpack_scale(scales, 8u * chunk + 2u * j + (local32 < 16u ? 0u : 1u));
-    header.mask = (unsigned char)(1u << (4u * chunk + j));
-    return header;
-}
-__device__ __forceinline__ float q3k_element(const unsigned char *block, unsigned int index) {
-    q3k_header_cuda header = q3k_header_for(block, index);
-    const unsigned char *qs = block + 32;
-    unsigned int chunk = index / 128u;
-    unsigned int rem = index % 128u;
-    unsigned int j = rem / 32u;
-    unsigned int local32 = rem % 32u;
-    unsigned char level = (qs[chunk * 32u + local32] >> (2u * j)) & 0x03u;
-    float correction = (block[local32] & header.mask) != 0u ? 0.0f : 4.0f;
-    return header.scale * ((float)level - correction);
-}
 
-__device__ __forceinline__ unsigned char q4k_scale(const unsigned char *scales, unsigned int sub_block) {
-    if (sub_block < 4u) { return scales[sub_block] & 63; }
-    return (scales[sub_block + 4u] & 0x0F) | ((scales[sub_block - 4u] >> 6) << 4);
-}
 
-__device__ __forceinline__ unsigned char q4k_min(const unsigned char *scales, unsigned int sub_block) {
-    if (sub_block < 4u) { return scales[sub_block + 4u] & 63; }
-    return (scales[sub_block + 4u] >> 4) | ((scales[sub_block] >> 6) << 4);
-}
 
-__device__ __forceinline__ float q4k_element(const unsigned char *block, unsigned int index) {
-    unsigned short d_bits = (unsigned short)((unsigned int)block[0] | ((unsigned int)block[1] << 8));
-    unsigned short dmin_bits = (unsigned short)((unsigned int)block[2] | ((unsigned int)block[3] << 8));
-    float d = __half2float(__ushort_as_half(d_bits));
-    float dmin = __half2float(__ushort_as_half(dmin_bits));
 
-    const unsigned char *scales = block + 4;
-    const unsigned char *qs = block + 16;
 
-    unsigned int group = index / 64u;
-    unsigned int within = index % 64u;
-    int low_nibble = within < 32u;
-    unsigned int sub_block = 2u * group + (low_nibble ? 0u : 1u);
-    unsigned int byte_index = group * 32u + (within % 32u);
 
-    float scale = d * (float)q4k_scale(scales, sub_block);
-    float minimum = dmin * (float)q4k_min(scales, sub_block);
-    unsigned char nibble = low_nibble ? (qs[byte_index] & 0x0Fu) : (qs[byte_index] >> 4u);
-    return scale * (float)nibble - minimum;
-}
 
-__device__ __forceinline__ void q4k_chunk8(const unsigned char *block, unsigned int index, float *out) {
-    unsigned short d_bits = (unsigned short)((unsigned int)block[0] | ((unsigned int)block[1] << 8));
-    unsigned short dmin_bits = (unsigned short)((unsigned int)block[2] | ((unsigned int)block[3] << 8));
-    float d = __half2float(__ushort_as_half(d_bits));
-    float dmin = __half2float(__ushort_as_half(dmin_bits));
 
-    const unsigned char *scales = block + 4;
-    unsigned int group = index / 64u;
-    unsigned int within = index % 64u;
-    int low_nibble = within < 32u;
-    unsigned int sub_block = 2u * group + (low_nibble ? 0u : 1u);
-    unsigned int byte_index = group * 32u + (within % 32u);
-
-    float scale = d * (float)q4k_scale(scales, sub_block);
-    float minimum = dmin * (float)q4k_min(scales, sub_block);
-    uint2 packed = *(const uint2 *)(block + 16u + byte_index);
-    #pragma unroll
-    for (int slot = 0; slot < 8; slot++) {
-        unsigned int word = slot < 4 ? packed.x : packed.y;
-        unsigned int byte = (word >> (8u * (slot & 3))) & 0xFFu;
-        unsigned int nibble = low_nibble ? (byte & 0x0Fu) : (byte >> 4u);
-        out[slot] = scale * (float)nibble - minimum;
-    }
-}
-
-__device__ __forceinline__ float q5k_element(const unsigned char *block, unsigned int index) {
-    unsigned short d_bits = (unsigned short)((unsigned int)block[0] | ((unsigned int)block[1] << 8));
-    unsigned short dmin_bits = (unsigned short)((unsigned int)block[2] | ((unsigned int)block[3] << 8));
-    float d = __half2float(__ushort_as_half(d_bits));
-    float dmin = __half2float(__ushort_as_half(dmin_bits));
-    const unsigned char *scales = block + 4;
-    const unsigned char *qh = block + 16;
-    const unsigned char *qs = block + 48;
-
-    unsigned int chunk = index / 64u;
-    unsigned int within = index % 64u;
-    int low = within < 32u;
-    unsigned int sub_block = 2u * chunk + (low ? 0u : 1u);
-    unsigned int offset = within % 32u;
-
-    unsigned char scale = q4k_scale(scales, sub_block);
-    unsigned char minimum = q4k_min(scales, sub_block);
-    unsigned char mask = low ? (unsigned char)(1u << (2u * chunk)) : (unsigned char)(2u << (2u * chunk));
-
-    unsigned char qs_byte = qs[chunk * 32u + offset];
-    unsigned char nibble = low ? (qs_byte & 0x0Fu) : (qs_byte >> 4u);
-    float high = (qh[offset] & mask) != 0u ? 16.0f : 0.0f;
-    return d * (float)scale * ((float)nibble + high) - dmin * (float)minimum;
-}
-
-__device__ __forceinline__ float q6k_element(const unsigned char *block, unsigned int index) {
-    unsigned short d_bits = (unsigned short)((unsigned int)block[208] | ((unsigned int)block[209] << 8));
-    float d = __half2float(__ushort_as_half(d_bits));
-
-    unsigned int half_index = index / 128u;
-    unsigned int local = index % 128u;
-    unsigned int l = local % 32u;
-    unsigned int lane = local / 32u;
-    unsigned int sub_block_in_half = l / 16u;
-
-    const unsigned char *ql = block + half_index * 64u;
-    const unsigned char *qh = block + 128u + half_index * 32u;
-    const unsigned char *scales = block + 192u;
-
-    unsigned char ql_byte = (lane % 2u == 0u) ? ql[l] : ql[l + 32u];
-    unsigned char nibble = (lane < 2u) ? (ql_byte & 0x0Fu) : (ql_byte >> 4u);
-    unsigned char high2 = (qh[l] >> (unsigned char)(lane * 2u)) & 0x03u;
-    unsigned char level = nibble | (high2 << 4u);
-
-    unsigned char scale_byte = scales[half_index * 8u + sub_block_in_half + lane * 2u];
-    float scale = (float)(signed char)scale_byte;
-    float quant = (float)level - 32.0f;
-    return d * scale * quant;
-}
-__device__ __forceinline__ void q6k_chunk8(const unsigned char *block, unsigned int index, float *out) {
-    unsigned short d_bits = (unsigned short)((unsigned int)block[208] | ((unsigned int)block[209] << 8));
-    float d = __half2float(__ushort_as_half(d_bits));
-
-    unsigned int half_index = index / 128u;
-    unsigned int local = index % 128u;
-    unsigned int l = local % 32u;
-    unsigned int lane = local / 32u;
-    unsigned int sub_block_in_half = l / 16u;
-
-    const unsigned short *ql_pairs = (const unsigned short *)(block + half_index * 64u + (lane % 2u) * 32u + l);
-    const unsigned short *qh_pairs = (const unsigned short *)(block + 128u + half_index * 32u + l);
-    float scale = (float)(signed char)block[192u + half_index * 8u + sub_block_in_half + lane * 2u];
-    #pragma unroll
-    for (int pair = 0; pair < 4; pair++) {
-        unsigned int ql_word = (unsigned int)ql_pairs[pair];
-        unsigned int qh_word = (unsigned int)qh_pairs[pair];
-        #pragma unroll
-        for (int byte = 0; byte < 2; byte++) {
-            unsigned int ql_byte = (ql_word >> (8u * byte)) & 0xFFu;
-            unsigned int qh_byte = (qh_word >> (8u * byte)) & 0xFFu;
-            unsigned int nibble = (lane < 2u) ? (ql_byte & 0x0Fu) : (ql_byte >> 4u);
-            unsigned int high2 = (qh_byte >> (lane * 2u)) & 0x03u;
-            unsigned int level = nibble | (high2 << 4u);
-            out[2 * pair + byte] = d * scale * ((float)level - 32.0f);
-        }
-    }
-}
-
-__device__ __forceinline__ float q8_0_element(const unsigned char *block, unsigned int index) {
-    unsigned short d_bits = (unsigned short)((unsigned int)block[0] | ((unsigned int)block[1] << 8));
-    float d = __half2float(__ushort_as_half(d_bits));
-    signed char level = (signed char)block[2u + index];
-    return (float)level * d;
-}
-__device__ __forceinline__ void q8_0_chunk8(const unsigned char *block, unsigned int index, float *out) {
-    unsigned short d_bits = (unsigned short)((unsigned int)block[0] | ((unsigned int)block[1] << 8));
-    float d = __half2float(__ushort_as_half(d_bits));
-    const unsigned short *pairs = (const unsigned short *)(block + 2u + index);
-    #pragma unroll
-    for (int pair = 0; pair < 4; pair++) {
-        unsigned int word = (unsigned int)pairs[pair];
-        out[2 * pair] = (float)((signed char)(word & 0xFFu)) * d;
-        out[2 * pair + 1] = (float)((signed char)(word >> 8u)) * d;
-    }
-}
-
-__device__ __forceinline__ float q4_0_element(const unsigned char *block, unsigned int index) {
-    unsigned short d_bits = (unsigned short)((unsigned int)block[0] | ((unsigned int)block[1] << 8));
-    float d = __half2float(__ushort_as_half(d_bits));
-    unsigned char byte = block[2u + (index % 16u)];
-    int nibble = (index < 16u) ? (int)(byte & 0x0Fu) : (int)(byte >> 4u);
-    return (float)(nibble - 8) * d;
-}
-__device__ __forceinline__ void q4_0_chunk8(const unsigned char *block, unsigned int index, float *out) {
-    const unsigned short *halves = (const unsigned short *)block;
-    float d = __half2float(__ushort_as_half(halves[0]));
-    const unsigned short *pairs = halves + 1u + (index % 16u) / 2u;
-    #pragma unroll
-    for (int pair = 0; pair < 4; pair++) {
-        unsigned int word = (unsigned int)pairs[pair];
-        unsigned int low = word & 0xFFu;
-        unsigned int high = word >> 8u;
-        int low_nibble = (index < 16u) ? (int)(low & 0x0Fu) : (int)(low >> 4u);
-        int high_nibble = (index < 16u) ? (int)(high & 0x0Fu) : (int)(high >> 4u);
-        out[2 * pair] = (float)(low_nibble - 8) * d;
-        out[2 * pair + 1] = (float)(high_nibble - 8) * d;
-    }
-}
-
-__device__ __forceinline__ float q5_0_element(const unsigned char *block, unsigned int index) {
-    unsigned short d_bits = (unsigned short)((unsigned int)block[0] | ((unsigned int)block[1] << 8));
-    float d = __half2float(__ushort_as_half(d_bits));
-    unsigned int qh = (unsigned int)block[2] | ((unsigned int)block[3] << 8) | ((unsigned int)block[4] << 16) | ((unsigned int)block[5] << 24);
-    bool high_half = index >= 16u;
-    unsigned int local = high_half ? (index - 16u) : index;
-    unsigned int byte = (unsigned int)block[6u + local];
-    unsigned int level;
-    if (high_half) {
-        level = (byte >> 4u) | ((qh >> (local + 12u)) & 0x10u);
-    } else {
-        level = (byte & 0x0Fu) | (((qh >> local) << 4u) & 0x10u);
-    }
-    return ((float)level - 16.0f) * d;
-}
-
-__device__ __forceinline__ float q1_0_element(const unsigned char *block, unsigned int index) {
-    unsigned short d_bits = (unsigned short)((unsigned int)block[0] | ((unsigned int)block[1] << 8));
-    float d = __half2float(__ushort_as_half(d_bits));
-    unsigned int bit = ((unsigned int)block[2u + (index >> 3u)] >> (index & 7u)) & 1u;
-    return bit ? d : -d;
-}
-__device__ __forceinline__ void q1_0_chunk8(const unsigned char *block, unsigned int index, float *out) {
-    unsigned short d_bits = (unsigned short)((unsigned int)block[0] | ((unsigned int)block[1] << 8));
-    float d = __half2float(__ushort_as_half(d_bits));
-    unsigned int bits = (unsigned int)block[2u + (index >> 3u)];
-    #pragma unroll
-    for (int slot = 0; slot < 8; slot++) {
-        out[slot] = ((bits >> slot) & 1u) ? d : -d;
-    }
-}
-
-__device__ __forceinline__ float q2_0_element(const unsigned char *block, unsigned int index) {
-    unsigned short d_bits = (unsigned short)((unsigned int)block[0] | ((unsigned int)block[1] << 8));
-    float d = __half2float(__ushort_as_half(d_bits));
-    unsigned int code = ((unsigned int)block[2u + (index >> 2u)] >> ((index & 3u) * 2u)) & 3u;
-    return ((float)code - 1.0f) * d;
-}
-__device__ __forceinline__ void q2_0_chunk8(const unsigned char *block, unsigned int index, float *out) {
-    unsigned short d_bits = (unsigned short)((unsigned int)block[0] | ((unsigned int)block[1] << 8));
-    float d = __half2float(__ushort_as_half(d_bits));
-    unsigned int bits = (unsigned int)*(const unsigned short *)(block + 2u + (index >> 2u));
-    #pragma unroll
-    for (int slot = 0; slot < 8; slot++) {
-        out[slot] = ((float)((bits >> (2u * slot)) & 3u) - 1.0f) * d;
-    }
-}
-
-__device__ __forceinline__ float ptq1_0_element(const unsigned char *block, unsigned int index) {
-    unsigned short d_bits = (unsigned short)((unsigned int)block[26] | ((unsigned int)block[27] << 8));
-    float d = __half2float(__ushort_as_half(d_bits));
-    unsigned int byte_index;
-    unsigned int position;
-    if (index < 80u) {
-        byte_index = index & 15u;
-        position = index >> 4u;
-    } else if (index < 120u) {
-        byte_index = 16u + ((index - 80u) & 7u);
-        position = (index - 80u) >> 3u;
-    } else {
-        byte_index = 24u + ((index - 120u) & 1u);
-        position = (index - 120u) >> 1u;
-    }
-    unsigned int power = position == 0u ? 1u : position == 1u ? 3u : position == 2u ? 9u : position == 3u ? 27u : 81u;
-    unsigned int scaled = ((unsigned int)block[byte_index] * power) & 255u;
-    return (float)((int)((scaled * 3u) >> 8u) - 1) * d;
-}
-
-__device__ __forceinline__ float bf16_element(const unsigned char *block, unsigned int index) {
-    (void)index;
-    unsigned int bits = ((unsigned int)block[0] | ((unsigned int)block[1] << 8)) << 16u;
-    return __uint_as_float(bits);
-}
 
 
 __device__ __forceinline__ float blockdot_e256_b144_c4ur0_at128_m1_z0_s5x10at0_sb1mh0_scale_code(unsigned int code) {
-    return __half2float(__ushort_as_half((unsigned short)code));
+    return (float)__ushort_as_half((unsigned short)code);
 }
 __device__ __forceinline__ float blockdot_e256_b144_c4ur0_at128_m1_z0_s5x10at0_sb1mh0_scale(const unsigned char *block) {
     return blockdot_e256_b144_c4ur0_at128_m1_z0_s5x10at0_sb1mh0_scale_code((unsigned int)*(const unsigned short *)(block + 0u));
@@ -384,7 +88,7 @@ __device__ __forceinline__ int blockdot_e256_b144_c4ur0_at128_m1_z0_s5x10at0_sb1
 }
 
 __device__ __forceinline__ float blockdot_e256_b144_c4ur0_at128_m1_z0_s5x10at0_sb1mh0_min_code(unsigned int code) {
-    return __half2float(__ushort_as_half((unsigned short)code));
+    return (float)__ushort_as_half((unsigned short)code);
 }
 __device__ __forceinline__ float blockdot_e256_b144_c4ur0_at128_m1_z0_s5x10at0_sb1mh0_chunk_min(const unsigned char *block, unsigned int chunk) {
     return -1.0f * blockdot_e256_b144_c4ur0_at128_m1_z0_s5x10at0_sb1mh0_min_code((unsigned int)*(const unsigned short *)(block + 2u)) * (float)blockdot_e256_b144_c4ur0_at128_m1_z0_s5x10at0_sb1mh0_sub_min(block, chunk);
@@ -400,7 +104,7 @@ struct Uniforms {
     long long out_strides[3];
 };
 
-extern "C" __global__ void __launch_bounds__(256) omega_cuda_reduce_r3_ax0_1_n2_multiply_add_zero_wide_cd4_smv8x4q_gid64c9(
+extern "C" __global__ void __launch_bounds__(256) omega_cuda_reduce_r3_ax0_1_n2_multiply_add_zero_wide_cY080df7a738f67e0aY85c28a19efc8f729_smv8x4q_gid64c9(
     const unsigned char* __restrict__ in0,
     const unsigned char* __restrict__ in1,
     float* __restrict__ out,

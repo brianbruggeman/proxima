@@ -3,27 +3,27 @@
 //! the post-bind passes the grant calls for run here. A backend differs only where it drops to
 //! kernel source and binary.
 
-use alloc::collections::BTreeSet;
 use alloc::vec::Vec;
 
 use proxima_numeric::{DType, FloatLayout, NumericPolicy, NumericRewrite, admit};
-use proxima_tensor::bind::bind_with_fusion_and_packed_leaves;
+use proxima_tensor::bind::{LeafFormats, bind_with_fusion_and_leaf_formats};
 use proxima_tensor::{
     BoundOp, BoundOpKind, Executes, Form, Keep, NodeId, Op, ReduceInit, ScalarOp, Shapes, TensorError, bind_unfused, is_product_of,
     correct_packed_matmul_layouts, derive_activation_quantize, prune_dead,
 };
+#[cfg(feature = "std")]
+use proxima_tensor::{QuantizedBlock, infer};
 
 #[cfg(feature = "std")]
 use crate::config::DenseMmaInputLayout;
-use crate::lowering::{Codec, OperandDtypes, PackedOperands, bound_operand_dtypes};
+use crate::lowering::{Codec, OperandDtypes, bound_operand_dtypes};
 
 #[derive(Debug, Clone, Copy)]
 pub struct BindConfig<'a> {
-    pub leaves: Option<&'a BTreeSet<NodeId>>,
     pub numeric: NumericPolicy,
     pub allow_fusion: bool,
     pub fuse_cached_attention: bool,
-    pub packed: &'a PackedOperands,
+    pub formats: &'a LeafFormats,
     pub activation_storage: Option<Codec>,
     pub top_fraction_min_rows: Option<u64>,
 }
@@ -31,7 +31,6 @@ pub struct BindConfig<'a> {
 #[derive(Debug, Clone)]
 pub struct Bound {
     pub resolved: Vec<BoundOp>,
-    pub packed: PackedOperands,
     pub operand_dtypes: OperandDtypes,
     pub policy: NumericPolicy,
 }
@@ -40,20 +39,19 @@ impl Bound {
     /// The input precision contract for a packed routed contraction in this plan.
     #[must_use]
     pub fn routed_input(&self, op: &BoundOp) -> Option<(usize, ContractionInput)> {
-        routed_contraction_input(op, &self.packed, &self.operand_dtypes, self.policy)
+        routed_contraction_input(op, &self.operand_dtypes, self.policy)
     }
 }
 
 impl<'a> BindConfig<'a> {
     /// Fusion follows the reassociation permission unless the caller overrides it.
     #[must_use]
-    pub fn new(numeric: NumericPolicy, allow_fusion: bool, packed: &'a PackedOperands) -> Self {
+    pub fn new(numeric: NumericPolicy, allow_fusion: bool, formats: &'a LeafFormats) -> Self {
         Self {
             numeric,
             allow_fusion,
             fuse_cached_attention: numeric.reassociation,
-            packed,
-            leaves: None,
+            formats,
             activation_storage: None,
             top_fraction_min_rows: None,
         }
@@ -62,12 +60,6 @@ impl<'a> BindConfig<'a> {
     #[must_use]
     pub fn with_fused_cached_attention(mut self, fuse: bool) -> Self {
         self.fuse_cached_attention = fuse;
-        self
-    }
-
-    #[must_use]
-    pub fn with_packed_leaves(mut self, leaves: &'a BTreeSet<NodeId>) -> Self {
-        self.leaves = Some(leaves);
         self
     }
 
@@ -120,8 +112,12 @@ pub fn configured_policy(
 
 /// Binds `program` for `executes` and runs the passes that grant asks for.
 ///
+/// The leaf formats stamp every operand that reads a packed leaf; admission is one check over the
+/// bound operands' formats: a format no dialect spells and no cache layout reads is refused here,
+/// not filtered by a driver.
+///
 /// # Errors
-/// [`TensorError`] when the binder refuses the graph.
+/// [`TensorError`] when the binder refuses the graph or an operand's format lowers nowhere.
 pub fn bind_plan(
     program: &[Op],
     shapes: &Shapes,
@@ -130,8 +126,6 @@ pub fn bind_plan(
     executes: &Executes,
 ) -> Result<Bound, TensorError> {
     let policy = binding_policy(config.numeric, executes);
-    let mut leaves: BTreeSet<NodeId> = config.packed.keys().copied().collect();
-    leaves.extend(config.leaves.into_iter().flatten().copied());
     let bound = if config.allow_fusion {
         let fuse_attention =
             config.fuse_cached_attention && executes.forms.contains(Form::CachedAttention);
@@ -140,13 +134,13 @@ pub fn bind_plan(
             shapes,
             outputs,
             (fuse_attention, policy),
-            &leaves,
             config,
             executes,
         )?
     } else {
-        bind_unfused(program, shapes, outputs, policy)?
+        bind_unfused(program, shapes, outputs, policy, config.formats)?
     };
+    admit_formats(&bound)?;
     Ok(finish_bound(
         prune_dead(bound, outputs),
         program,
@@ -156,12 +150,38 @@ pub fn bind_plan(
     ))
 }
 
+/// The [`TensorError::NotLowerable`] reason [`bind_plan`] gives an operand whose format lowers
+/// nowhere, so a driver can name its own error for it without choosing a format.
+pub const UNRENDERABLE_FORMAT: &str = "the operand's packed format has no renderer";
+
+/// Refuses the first operand whose stamped format neither a dialect renders ([`crate::render::lowers`])
+/// nor a cache layout kernel reads ([`crate::msl::layout_render::cache_read_renders`]).
+fn admit_formats(resolved: &[BoundOp]) -> Result<(), TensorError> {
+    let unreadable = resolved
+        .iter()
+        .flat_map(BoundOp::all_read_sources)
+        .find_map(|(node, _, _, format)| {
+            format
+                .filter(|format| {
+                    !crate::render::lowers(format)
+                        && !crate::msl::layout_render::cache_read_renders(format)
+                })
+                .map(|_| *node)
+        });
+    match unreadable {
+        Some(node) => Err(TensorError::NotLowerable {
+            node,
+            reason: UNRENDERABLE_FORMAT,
+        }),
+        None => Ok(()),
+    }
+}
+
 fn bind_fused(
     program: &[Op],
     shapes: &Shapes,
     outputs: &[NodeId],
     (fuse_attention, policy): (bool, NumericPolicy),
-    leaves: &BTreeSet<NodeId>,
     config: &BindConfig<'_>,
     executes: &Executes,
 ) -> Result<Vec<BoundOp>, TensorError> {
@@ -170,25 +190,23 @@ fn bind_fused(
         .top_fraction_min_rows
         .filter(|_| executes.forms.contains(Form::TopFractionSelect))
     {
-        return proxima_tensor::bind::bind_with_top_fraction_and_packed_leaves(
+        return proxima_tensor::bind::bind_with_top_fraction_and_leaf_formats(
             program,
             shapes,
             outputs,
-            fuse_attention,
-            policy,
+            (fuse_attention, policy),
             min_rows,
-            leaves,
+            config.formats,
             executes,
         );
     }
-    let _ = config;
-    bind_with_fusion_and_packed_leaves(
+    bind_with_fusion_and_leaf_formats(
         program,
         shapes,
         outputs,
         fuse_attention,
         policy,
-        leaves,
+        config.formats,
         executes,
     )
 }
@@ -203,32 +221,27 @@ pub fn finish_bound(
     executes: &Executes,
 ) -> Bound {
     let policy = binding_policy(config.numeric, executes);
-    let mut packed = config.packed.clone();
-    if !packed.is_empty() {
-        correct_packed_matmul_layouts(&mut resolved, &packed.keys().copied().collect());
-    }
+    correct_packed_matmul_layouts(&mut resolved);
     if executes.forms.contains(Form::Int8DotReduce) {
-        resolved = derive_through_tensor_pass(
+        resolved = derive_activation_quantize(
             resolved,
             program,
             shapes,
-            &mut packed,
             policy,
-            config.activation_storage,
             executes,
+            config.activation_storage,
         );
     }
-    let operand_dtypes = bound_operand_dtypes(program, &resolved, &packed);
+    let operand_dtypes = bound_operand_dtypes(program, &resolved);
     Bound {
         resolved,
-        packed,
         operand_dtypes,
         policy,
     }
 }
 
 /// The plain activation in a packed routed weight-times-activation contraction.
-pub fn routed_product_activation(bound: &BoundOp, packed: impl Fn(usize) -> bool) -> Option<usize> {
+pub fn routed_product_activation(bound: &BoundOp) -> Option<usize> {
     let (BoundOpKind::Reduce {
         keep: Keep::Reduce,
         reduce_op: ScalarOp::Add,
@@ -247,10 +260,16 @@ pub fn routed_product_activation(bound: &BoundOp, packed: impl Fn(usize) -> bool
     if !is_product_of(element_body, 0, 1) {
         return None;
     }
-    let [(_, _, first_route), (_, _, second_route)] = bound.operands() else {
+    let [(_, _, first_route, first_format), (_, _, second_route, second_format)] = bound.operands()
+    else {
         return None;
     };
-    match (first_route.is_some(), second_route.is_some(), packed(0), packed(1)) {
+    match (
+        first_route.is_some(),
+        second_route.is_some(),
+        first_format.is_some(),
+        second_format.is_some(),
+    ) {
         (true, false, true, false) => Some(1),
         (false, true, false, true) => Some(0),
         _ => None,
@@ -295,11 +314,10 @@ impl ContractionInput {
 #[must_use]
 pub fn routed_contraction_input(
     op: &BoundOp,
-    packed: &PackedOperands,
     dtypes: &OperandDtypes,
     policy: NumericPolicy,
 ) -> Option<(usize, ContractionInput)> {
-    let slot = routed_product_activation(op, |slot| packed.contains_key(&op.operands()[slot].0))?;
+    let slot = routed_product_activation(op)?;
     let DType::Layout(source) = crate::lowering::operand_dtype(dtypes, op.operands()[slot].0, op.dtype) else {
         return None;
     };
@@ -307,27 +325,53 @@ pub fn routed_contraction_input(
     Some((slot, ContractionInput { source, input_rounding }))
 }
 
-/// Runs `derive_activation_quantize` against the grant and folds the held codecs into `packed`.
-pub(crate) fn derive_through_tensor_pass(
-    resolved: Vec<BoundOp>,
+
+/// The one bind-and-lower stage every backend plans through, returning the lowered [`Bound`],
+/// the inferred shapes, the effective outputs and the leaf formats the bind stamped: [`infer`], run `check_shapes` on the
+/// shapes (a backend's block checks, before any format is stamped), default `outputs` to the
+/// root when empty, stamp [`LeafFormats::from_blocks`], [`bind_plan`] against `facts`, then
+/// [`lower`](crate::lowering::lower) under the bound policy. `config.formats` is replaced by the
+/// blocks' own formats.
+///
+/// # Errors
+/// `check_shapes`' error, or [`TensorError`] from inference, an empty program or the bind.
+#[cfg(feature = "std")]
+pub fn bind_lowered<E: From<TensorError>>(
     program: &[Op],
-    shapes: &Shapes,
-    packed: &mut PackedOperands,
-    policy: NumericPolicy,
-    storage: Option<Codec>,
-    executes: &Executes,
-) -> Vec<BoundOp> {
-    packed.retain(|node, _| (node.0 as usize) < program.len());
-    let (bound, held) =
-        derive_activation_quantize(resolved, program, shapes, packed, policy, executes, storage);
-    packed.extend(held);
-    bound
+    symbols: &[u64],
+    blocks: &[QuantizedBlock<'_>],
+    outputs: &[NodeId],
+    config: &BindConfig<'_>,
+    facts: &Executes,
+    check_shapes: impl FnOnce(&Shapes) -> Result<(), E>,
+) -> Result<(Bound, Shapes, Vec<NodeId>, LeafFormats), E> {
+    let shapes = infer(program, symbols)?;
+    check_shapes(&shapes)?;
+    let leaf_formats = LeafFormats::from_blocks(program, blocks);
+    let root = program
+        .len()
+        .checked_sub(1)
+        .map(|last| NodeId(last as u32))
+        .ok_or(TensorError::Empty)?;
+    let effective = if outputs.is_empty() {
+        alloc::vec![root]
+    } else {
+        outputs.to_vec()
+    };
+    let bind_config = BindConfig {
+        formats: &leaf_formats,
+        ..*config
+    };
+    let mut bound = bind_plan(program, &shapes, &effective, &bind_config, facts)?;
+    crate::lowering::lower(&mut bound.resolved, bound.policy, facts);
+    Ok((bound, shapes, effective, leaf_formats))
 }
 
 #[cfg(all(test, feature = "cuda-driver"))]
 mod tests {
     use super::*;
     use crate::cuda::{executes, target::Target};
+    #[cfg(feature = "cached-attention-streaming")]
     use proxima_tensor::BoundOpKind;
 
     #[test]
@@ -372,7 +416,7 @@ mod tests {
             proxima_tensor::spec::gqa_cached_forward_program(32, 16, 24, 4, 2, 4, 2)
                 .expect("fixture builds");
         let shapes = proxima_tensor::infer(&program, &[1, 6]).expect("infers");
-        let packed = PackedOperands::new();
+        let packed = LeafFormats::none();
         let numeric = NumericPolicy::llama_relaxed();
         for target in [Target::CUDA, Target::HIP] {
             let grant = executes(&target);
@@ -400,7 +444,7 @@ mod tests {
             proxima_tensor::spec::gqa_cached_forward_program(32, 16, 24, 4, 2, 4, 2)
                 .expect("fixture builds");
         let shapes = proxima_tensor::infer(&program, &[1, 6]).expect("infers");
-        let packed = PackedOperands::new();
+        let packed = LeafFormats::none();
         let grant = executes(&Target::CUDA);
         let config = BindConfig::new(NumericPolicy::llama_relaxed(), true, &packed);
         assert!(has_cached_attention(
@@ -414,6 +458,7 @@ mod tests {
         assert_eq!(withheld.top_fraction_min_rows, None);
     }
 
+    #[cfg(feature = "cached-attention-streaming")]
     fn has_cached_attention(bound: &Bound) -> bool {
         bound
             .resolved
@@ -434,7 +479,7 @@ mod wgpu_bind_tests {
             proxima_tensor::spec::gqa_cached_forward_program(32, 16, 24, 4, 2, 4, 2)
                 .expect("fixture builds");
         let shapes = proxima_tensor::infer(&program, &[1, 6]).expect("infers");
-        let packed = PackedOperands::new();
+        let packed = LeafFormats::none();
         let numeric = NumericPolicy::llama_relaxed();
         let narrowed = numeric
             .with_accumulator_narrowing()

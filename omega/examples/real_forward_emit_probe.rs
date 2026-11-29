@@ -72,7 +72,6 @@ fn main() {
     };
     println!("bound ops={}", bound.len());
 
-    let no_packed = BTreeMap::new();
     let mut emitted = 0usize;
     let mut failures: BTreeMap<String, usize> = BTreeMap::new();
     let mut first_failure: Option<String> = None;
@@ -87,7 +86,7 @@ fn main() {
     let mut source_len_max = 0usize;
     let mut tiled_gemm_kernels = 0usize;
     for op in &bound {
-        match omega::emit(op, &no_packed, proxima_numeric::NumericPolicy::default()) {
+        match omega::emit(op, proxima_numeric::NumericPolicy::default()) {
             Ok(kernel) => {
                 emitted += 1;
                 source_len_total += kernel.source.len();

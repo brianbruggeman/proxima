@@ -24,7 +24,12 @@ use proxima_gguf::types::GgmlType;
 use proxima_numeric::codec::Codec;
 use proxima_numeric::{DType, NumericPolicy};
 use proxima_tensor::test_support::Lcg;
+#[cfg(feature = "instrument")]
+use proxima_tensor::BoundOp;
 use proxima_tensor::{Extent, IndexMap, Keep, NodeId, Op, QuantizedBlock, Reduce, ReduceInit, ScalarOp, append, map};
+
+#[cfg(feature = "instrument")]
+mod fixture_format;
 
 const REAL_LLAMA32_F16_GGUF_PATH: &str = "/Users/brianbruggeman/models/Llama-3.2-1B-Instruct/Llama-3.2-1B-Instruct-f16.gguf";
 const TOLERANCE: f64 = 1e-6;
@@ -211,11 +216,13 @@ fn a_negated_f16_product_declines_the_row_blocked_body() {
 
     let (program, sum) = matmul_program(24, HIDDEN as u32, DType::FLOAT16, true);
     let shapes = proxima_tensor::infer(&program, &[]).expect("the synthetic program infers");
-    let mut bound = proxima_tensor::bind(&program, &shapes, &[sum], NumericPolicy::default()).expect("binds");
-    proxima_tensor::correct_packed_matmul_layouts(&mut bound, &[NodeId(0)].into_iter().collect());
+    let quantized = [Some(Codec::Float16), None];
+    let bound = proxima_tensor::bind(&program, &shapes, &[sum], NumericPolicy::default()).expect("binds");
+    let mut bound = reading_packed_weight(bound, &quantized);
+    proxima_tensor::correct_packed_matmul_layouts(&mut bound);
     let resolved = bound.iter().find(|op| op.node == sum).expect("the reduce node is bound");
 
-    let rejection = omega::msl::diagnose_packed_row_block(resolved, &[Some(Codec::Float16), None]);
+    let rejection = omega::msl::diagnose_packed_row_block(resolved, &quantized);
     assert_eq!(rejection, Err(PackedRowBlockRejection::BlockBodyNotRendered));
 }
 
@@ -224,9 +231,24 @@ fn a_negated_f16_product_declines_the_row_blocked_body() {
 fn a_plain_f16_product_at_reduce_2048_takes_the_row_blocked_body() {
     let (program, sum) = matmul_program(24, HIDDEN as u32, DType::FLOAT16, false);
     let shapes = proxima_tensor::infer(&program, &[]).expect("the synthetic program infers");
-    let mut bound = proxima_tensor::bind(&program, &shapes, &[sum], NumericPolicy::default()).expect("binds");
-    proxima_tensor::correct_packed_matmul_layouts(&mut bound, &[NodeId(0)].into_iter().collect());
+    let quantized = [Some(Codec::Float16), None];
+    let bound = proxima_tensor::bind(&program, &shapes, &[sum], NumericPolicy::default()).expect("binds");
+    let mut bound = reading_packed_weight(bound, &quantized);
+    proxima_tensor::correct_packed_matmul_layouts(&mut bound);
     let resolved = bound.iter().find(|op| op.node == sum).expect("the reduce node is bound");
 
-    assert_eq!(omega::msl::diagnose_packed_row_block(resolved, &[Some(Codec::Float16), None]), Ok(()));
+    assert_eq!(omega::msl::diagnose_packed_row_block(resolved, &quantized), Ok(()));
+}
+
+#[cfg(feature = "instrument")]
+fn reading_packed_weight(bound: Vec<BoundOp>, quantized: &[Option<Codec>]) -> Vec<BoundOp> {
+    bound
+        .into_iter()
+        .map(|op| {
+            quantized
+                .iter()
+                .flatten()
+                .fold(op, |held, format| fixture_format::reading_packed(held, NodeId(0), *format))
+        })
+        .collect()
 }

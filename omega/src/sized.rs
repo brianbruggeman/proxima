@@ -125,7 +125,7 @@ pub const DENSE_TILED_MIN_TOKENS: Option<u64> = None;
 pub const SIMD_WIDTH: u64 = 32;
 
 // `COOPERATIVE_REDUCE_MIN_LEN` comes in through the `include!` above --
-// `msl::reduce_is_cooperative`'s routing threshold: a `Keep::Reduce` fold
+// `ReduceLimits::min_fold_len` on Metal (`msl::executes`), read by `lower`: a `Keep::Reduce` fold
 // whose reduced-axis extent is below this many elements takes the serial
 // one-thread-per-output route instead of the SIMD-group cooperative fold,
 // regardless of whether it would otherwise qualify (no gather, an
@@ -142,7 +142,7 @@ pub const SIMD_WIDTH: u64 = 32;
 // row's bake-off used.
 
 // `COOPERATIVE_SERIAL_BELOW_LEN` and `COOPERATIVE_SERIAL_MIN_OUTPUTS` come in
-// through the `include!` above -- `msl::short_fold_prefers_serial`: a fold
+// through the `include!` above -- `ReduceLimits::{serial_below_len, serial_min_outputs}` on Metal (`msl::executes`), read by `lower`: a fold
 // shorter than the first AND producing at least the second many outputs takes
 // the serial body even though it clears `COOPERATIVE_REDUCE_MIN_LEN`. Shape,
 // not length alone, decides because the 8-long MoE combine is 24 lanes idle

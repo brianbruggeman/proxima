@@ -591,20 +591,17 @@ mod tests {
         .filter(|value| value.is_finite() && e8m3_oracle(*value).is_some())
         .take(1024)
         .collect();
-        let mut packed = std::vec![0_u8; values.len() * 2];
+        let mut packed = std::vec![0_u8; values.len() * 12 / 8];
 
         crate::float_layout_codec::encode_slice(&unnamed, &values, &mut packed)
             .expect("e8m3 is a supported layout");
 
-        let decoded: std::vec::Vec<u32> = packed
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .map(|pair| u32::from(u16::from_le_bytes(*pair)))
-            .collect();
+        let mut wide = std::vec![0.0_f32; values.len()];
+        crate::float_layout_codec::decode_slice(&unnamed, &packed, &mut wide).expect("dense twelve-bit stream decodes");
+        let decoded: std::vec::Vec<u32> = wide.iter().map(|value| value.to_bits()).collect();
         let expected: std::vec::Vec<u32> = values
             .iter()
-            .map(|value| crate::float_layout_codec::encode(*value, unnamed))
+            .map(|value| crate::float_layout_codec::decode(crate::float_layout_codec::encode(*value, unnamed), unnamed).to_bits())
             .collect();
         assert_eq!(decoded, expected);
     }

@@ -12,40 +12,33 @@ pub(super) fn bind_cached_attention_fusion(
     fuse_cached_attention: bool,
     numeric_policy: NumericPolicy,
 ) -> Result<Vec<BoundOp>, TensorError> {
-    bind_cached_attention_fusion_with_packed_leaves(
+    bind_cached_attention_fusion_with_leaf_formats(
         program,
         shapes,
         outputs,
         fuse_cached_attention,
         numeric_policy,
-        &BTreeSet::new(),
+        &LeafFormats::none(),
         &Executes::CPU,
     )
 }
 
 /// [`bind_cached_attention_fusion`] with the caller's packed-leaf set, which
 /// [`bind_plain_with_fusion_packed`] hands the builder -- see
-/// [`BoundOpBuilder::packed_leaves`].
-pub(super) fn bind_cached_attention_fusion_with_packed_leaves(
+/// [`BoundOpBuilder::leaf_formats`].
+pub(super) fn bind_cached_attention_fusion_with_leaf_formats(
     program: &[Op],
     shapes: &Shapes,
     outputs: &[NodeId],
     fuse_cached_attention: bool,
     numeric_policy: NumericPolicy,
-    packed_leaves: &BTreeSet<NodeId>,
+    leaf_formats: &LeafFormats,
     executes: &Executes,
 ) -> Result<Vec<BoundOp>, TensorError> {
     #[cfg(not(feature = "cached-attention-streaming"))]
     {
         let _ = (fuse_cached_attention, executes);
-        bind_plain_with_fusion_packed(
-            program,
-            shapes,
-            outputs,
-            numeric_policy,
-            true,
-            packed_leaves,
-        )
+        bind_plain_with_fusion_packed(program, shapes, outputs, numeric_policy, true, leaf_formats)
     }
 
     #[cfg(feature = "cached-attention-streaming")]
@@ -57,7 +50,7 @@ pub(super) fn bind_cached_attention_fusion_with_packed_leaves(
                 outputs,
                 numeric_policy,
                 true,
-                packed_leaves,
+                leaf_formats,
             );
         }
         // only the softmax-weights arm builds its fused ops from resolved reduce operands and
@@ -73,7 +66,7 @@ pub(super) fn bind_cached_attention_fusion_with_packed_leaves(
                 outputs,
                 numeric_policy,
                 true,
-                packed_leaves,
+                leaf_formats,
             )?)
         };
         let discovery_resolved: &[BoundOp] = built.as_deref().unwrap_or(&[]);
@@ -121,7 +114,7 @@ pub(super) fn bind_cached_attention_fusion_with_packed_leaves(
                     outputs,
                     numeric_policy,
                     true,
-                    packed_leaves,
+                    leaf_formats,
                 ),
             };
         }
@@ -152,7 +145,7 @@ pub(super) fn bind_cached_attention_fusion_with_packed_leaves(
                     if !planning_outputs.contains(&fused.node) {
                         planning_outputs.push(fused.node);
                     }
-                    for (source, _, _) in operands {
+                    for (source, _, _, _) in operands {
                         if !planning_outputs.contains(source) {
                             planning_outputs.push(*source);
                         }
@@ -168,7 +161,7 @@ pub(super) fn bind_cached_attention_fusion_with_packed_leaves(
                     if !planning_outputs.contains(&fused.node) {
                         planning_outputs.push(fused.node);
                     }
-                    for (source, _, _) in operands {
+                    for (source, _, _, _) in operands {
                         if !planning_outputs.contains(source) {
                             planning_outputs.push(*source);
                         }
@@ -186,7 +179,7 @@ pub(super) fn bind_cached_attention_fusion_with_packed_leaves(
                     if !planning_outputs.contains(&fused.node) {
                         planning_outputs.push(fused.node);
                     }
-                    for (source, _, _) in operands.iter().chain(epilogue_operands.iter()) {
+                    for (source, _, _, _) in operands.iter().chain(epilogue_operands.iter()) {
                         if !planning_outputs.contains(source) {
                             planning_outputs.push(*source);
                         }
@@ -201,7 +194,7 @@ pub(super) fn bind_cached_attention_fusion_with_packed_leaves(
             &planning_outputs,
             numeric_policy,
             true,
-            packed_leaves,
+            leaf_formats,
         )?;
         let mut candidates = cached_attention_candidates(
             program,
@@ -238,7 +231,7 @@ pub(super) fn bind_cached_attention_fusion_with_packed_leaves(
                     outputs,
                     numeric_policy,
                     true,
-                    packed_leaves,
+                    leaf_formats,
                 ),
             };
         }
@@ -300,7 +293,7 @@ pub(super) fn topological_order_by_read_sources(nodes: Vec<BoundOp>) -> Vec<Boun
     let mut in_degree = vec![0usize; node_count];
     for (index, bound) in nodes.iter().enumerate() {
         let mut producers = BTreeSet::new();
-        for (source, _, lookup) in bound.all_read_sources() {
+        for (source, _, lookup, _) in bound.all_read_sources() {
             producers.insert(*source);
             if let Some(lookup) = lookup {
                 producers.insert(lookup.indices);
@@ -403,7 +396,7 @@ pub(super) fn resolved_reference_counts(resolved: &[BoundOp]) -> BTreeMap<NodeId
     let mut counts = BTreeMap::new();
     for bound in resolved {
         let mut sources_read = BTreeSet::new();
-        for (source, _, gather) in bound.all_read_sources() {
+        for (source, _, gather, _) in bound.all_read_sources() {
             sources_read.insert(*source);
             if let Some(lookup) = gather {
                 sources_read.insert(lookup.indices);
@@ -441,11 +434,11 @@ pub(super) fn find_epilogue_source(consumer: &BoundOp, reduce_flags: &[bool]) ->
     let BoundOpKind::Elementwise { operands, .. } = &consumer.kind else {
         return None;
     };
-    if operands.iter().any(|(_, _, gather)| gather.is_some()) {
+    if operands.iter().any(|(_, _, gather, _)| gather.is_some()) {
         return None; // no renderer/evaluator supports a gathered epilogue read.
     }
     let mut found: Option<(NodeId, &Layout)> = None;
-    for (node, layout, _) in operands {
+    for (node, layout, _, _) in operands {
         if !reduce_flags.get(node.0 as usize).copied().unwrap_or(false) {
             continue;
         }
@@ -486,11 +479,11 @@ pub(super) fn find_epilogue_sources(consumer: &BoundOp, reduce_flags: &[bool]) -
     let BoundOpKind::Elementwise { operands, .. } = &consumer.kind else {
         return Vec::new();
     };
-    if operands.iter().any(|(_, _, gather)| gather.is_some()) {
+    if operands.iter().any(|(_, _, gather, _)| gather.is_some()) {
         return Vec::new();
     }
     let mut seen: Vec<(NodeId, &Layout, bool)> = Vec::new();
-    for (node, layout, _) in operands {
+    for (node, layout, _, _) in operands {
         if !reduce_flags.get(node.0 as usize).copied().unwrap_or(false) {
             continue;
         }
@@ -626,7 +619,7 @@ fn source_slots(operands: &BoundOperands, source: NodeId) -> Vec<u16> {
     operands
         .iter()
         .enumerate()
-        .filter(|(_, (node, _, _))| *node == source)
+        .filter(|(_, (node, _, _, _))| *node == source)
         .map(|(index, _)| index as u16)
         .collect()
 }
@@ -768,9 +761,9 @@ fn fuse_epilogues_to_fixpoint(
             else {
                 continue;
             };
-            let Some((_, source_layout, source_gather)) = consumer_operands
+            let Some((_, source_layout, source_gather, _)) = consumer_operands
                 .iter()
-                .find(|(node, _, _)| *node == source)
+                .find(|(node, _, _, _)| *node == source)
             else {
                 continue;
             };
@@ -818,6 +811,8 @@ fn fuse_epilogues_to_fixpoint(
                     epilogue_broadcast_axes: broadcast_axes,
                     accumulator: *accumulator,
                 },
+                reduce_admits_tree: false,
+                reduce_folds_as_tree: false,
             };
             fused_by_consumer.insert(consumer, fused);
             absorbed.insert(source);
@@ -848,7 +843,7 @@ pub(super) fn metal_buffer_binding_count(
     let gather_count = operands
         .iter()
         .chain(epilogue.iter())
-        .filter(|(_, _, gather)| gather.is_some())
+        .filter(|(_, _, gather, _)| gather.is_some())
         .count();
     operands.len() + epilogue.len() + gather_count + 2 + usize::from(gather_count > 0)
 }
@@ -1001,7 +996,7 @@ pub(super) fn compose_reduce_epilogue(
     let source_indices: Vec<usize> = outer_operands
         .iter()
         .enumerate()
-        .filter(|(_, (node, _, _))| *node == source)
+        .filter(|(_, (node, _, _, _))| *node == source)
         .map(|(index, _)| index)
         .collect();
     if source_indices.is_empty() {
@@ -1023,13 +1018,13 @@ pub(super) fn compose_reduce_epilogue(
         .map(|index| (outer_len + index) as u16)
         .collect();
     let walks_full_rank = consumer.extents.len() == full_rank;
-    for (node, layout, gather) in inner_epilogue_operands {
+    for (node, layout, gather, _) in inner_epilogue_operands {
         let inner_layout = if walks_full_rank {
             broadcast_extend_operand(layout, output_axes, full_rank)
         } else {
             layout.clone()
         };
-        new_operands.push((*node, inner_layout, gather.clone()));
+        new_operands.push((*node, inner_layout, gather.clone(), None));
     }
     let raw_fold_slot = new_operands.len() as u16;
     let inner_step_count = inner_epilogue_body.steps.len() as u16;
@@ -1151,11 +1146,11 @@ pub(super) fn bind_plain_with_fusion(
         outputs,
         numeric_policy,
         allow_fusion,
-        &BTreeSet::new(),
+        &LeafFormats::none(),
     )
 }
 
-/// [`bind_plain_with_fusion`] carrying the caller's [`BoundOpBuilder::packed_leaves`]
+/// [`bind_plain_with_fusion`] carrying the caller's [`BoundOpBuilder::leaf_formats`]
 /// -- the set of `Op::Input` leaves this caller binds as packed blocks.
 pub(super) fn bind_plain_with_fusion_packed(
     program: &[Op],
@@ -1163,13 +1158,13 @@ pub(super) fn bind_plain_with_fusion_packed(
     outputs: &[NodeId],
     numeric_policy: NumericPolicy,
     allow_fusion: bool,
-    packed_leaves: &BTreeSet<NodeId>,
+    leaf_formats: &LeafFormats,
 ) -> Result<Vec<BoundOp>, TensorError> {
     let retires = live::annotate(program, outputs);
     let reachable = live::reachable(program, outputs);
     let building = BoundOpBuilder::new(retires, numeric_policy)
         .with_fusion(allow_fusion)
-        .with_packed_leaves(packed_leaves.clone());
+        .with_leaf_formats(leaf_formats.clone());
     let mut built = Vec::new();
     let mut ready = ReadyBatch::new();
     for (position, expr) in program.iter().enumerate() {
@@ -1260,7 +1255,7 @@ pub(super) fn walk_last_reads<F: FnMut(NodeId, usize)>(resolved: &[BoundOp], mut
 /// every `RoundBatchedReduce` route. The one read set `walk_last_reads` (so
 /// retirement) and a dependency graph over `resolved` both consume.
 pub fn op_read_nodes<F: FnMut(NodeId)>(node: &BoundOp, mut record: F) {
-    for (source, _, gather) in node.all_read_sources() {
+    for (source, _, gather, _) in node.all_read_sources() {
         record(*source);
         if let Some(gather_access) = gather {
             record(gather_access.indices);

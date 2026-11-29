@@ -18,7 +18,6 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use memmap2::Mmap;
-use omega::PackedOperands;
 use proxima_gguf::parse_complete;
 use proxima_model_interop::{bind_checkpoint, bind_symbols};
 use proxima_tensor::spec::LayerCacheRoots;
@@ -65,12 +64,11 @@ fn write_launch_shapes(
         File::create(&path).unwrap_or_else(|error| panic!("create {}: {error}", path.display()));
     writeln!(csv, "index,node,kind,entry,grid_threads,threadgroup_width")
         .expect("write csv header");
-    let packed_operands = PackedOperands::new();
     let numeric_policy = NumericPolicy::llama_relaxed();
     let mut emitted = 0usize;
     let mut errored = 0usize;
     for (index, bound) in program_outputs.0.iter().enumerate() {
-        match omega::emit(bound, &packed_operands, numeric_policy) {
+        match omega::emit(bound, numeric_policy) {
             Ok(kernel) => {
                 emitted += 1;
                 writeln!(

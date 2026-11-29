@@ -132,7 +132,7 @@ impl HobbitSettings {
             .iter()
             .map(|codec| {
                 let target = codec_to_ggml_type(*codec)?;
-                if target_has_encoder(target) {
+                if target_has_encoder(codec) {
                     Ok(target)
                 } else {
                     Err(InteropError::UnsupportedWeightPrecisionTarget {

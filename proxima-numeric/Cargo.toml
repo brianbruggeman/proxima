@@ -13,7 +13,7 @@ serde = { workspace = true, features = ["derive"] }
 thiserror.workspace = true
 
 conflaguration = { workspace = true, features = ["derive"], optional = true }
-libm = { version = "0.2.16", default-features = false }
+libm = { version = "0.2.16", default-features = false, features = ["arch"] }
 half = { version = "2.7.1", default-features = false }
 
 [features]

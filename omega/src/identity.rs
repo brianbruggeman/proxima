@@ -41,10 +41,8 @@ use alloc::vec::Vec;
 
 use proxima_numeric::codec::Codec;
 use proxima_numeric::float_layout::FloatLayout;
-use proxima_tensor::{BoundOp, ComposedBody, Keep, Layout, Lookup, NodeId, ReduceInit, ScalarOp, StepArg};
+use proxima_tensor::{BoundOperand, ComposedBody, Keep, ReduceInit, ScalarOp, StepArg};
 use proxima_numeric::{NumericPolicy};
-
-use crate::lowering::PackedOperands;
 
 /// A proved name for a format or layout: FNV-1a over its `Debug` text, which prints every field of
 /// the description, as 16 hex digits. Two descriptions that differ in any field get different
@@ -56,6 +54,28 @@ pub(crate) fn description_fingerprint(description: &impl core::fmt::Debug) -> St
         .bytes()
         .fold(0xcbf2_9ce4_8422_2325_u64, |state, byte| (state ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3));
     format!("{hash:016x}")
+}
+
+/// Opens a format's identity token: this marker then the 16-hex-digit [`description_fingerprint`],
+/// 17 characters, identifier-safe (the identity is the kernel entry name on every renderer). It
+/// is no character `kernel_identity` appends after the operand tokens ('G'/'M'/'B'/'S'/'E'/'F'/
+/// 'H'/'h', '1'/'N', `_`-led suffixes) nor [`DENSE_OPERAND_TOKEN`], and the fixed length makes
+/// concatenated tokens parse left to right without a delimiter.
+const FORMAT_MARKER: char = 'Y';
+
+/// The token of an operand that carries no packed format (a dense activation).
+const DENSE_OPERAND_TOKEN: &str = "f";
+
+/// One operand's kernel-identity token: `FORMAT_MARKER` then the `description_fingerprint` of
+/// its format, for every format and every renderer in one path, or `DENSE_OPERAND_TOKEN` for
+/// `None`. Public so a test reads the token it expects in a kernel key through this function and
+/// not through a spelling of its own.
+#[must_use]
+pub fn operand_format_token(format: Option<Codec>) -> String {
+    match format {
+        Some(format) => format!("{FORMAT_MARKER}{}", description_fingerprint(&format)),
+        None => String::from(DENSE_OPERAND_TOKEN),
+    }
 }
 
 /// Which renderer is asking [`kernel_identity`] for a fingerprint — selects
@@ -550,25 +570,12 @@ pub(crate) fn init_token(init: ReduceInit) -> &'static str {
 /// did" posture.
 pub(crate) fn reduce_epilogue_is_identity(
     body: &ComposedBody,
-    operands: &[(NodeId, Layout, Option<Lookup>)],
+    operands: &[BoundOperand],
 ) -> bool {
     operands.is_empty()
         && body.steps.len() == 1
         && body.steps[0].op == ScalarOp::Identity
         && body.steps[0].args == [StepArg::Operand(0)]
-}
-
-/// Per-operand packed codec, in operand order — `None` for an operand this
-/// op never binds through `packed_operands` at all.
-pub(crate) fn operand_codecs(
-    resolved: &BoundOp,
-    packed_operands: &PackedOperands,
-) -> Vec<Option<Codec>> {
-    resolved
-        .operands()
-        .iter()
-        .map(|(node, _, _)| packed_operands.get(node).copied())
-        .collect()
 }
 
 pub(crate) fn signed_name_part(value: i64) -> String {
@@ -594,7 +601,7 @@ pub(crate) fn signed_name_part(value: i64) -> String {
 mod gated {
     use alloc::string::ToString;
 
-    use proxima_tensor::{BoundOpKind};
+    use proxima_tensor::{BoundOp, BoundOpKind};
     use proxima_numeric::{DType};
 
     use super::*;
@@ -612,77 +619,12 @@ mod gated {
         }
     }
 
-    /// `codec`'s single-character identity token — every renderer whose body
-    /// text branches on the codec (all three: `crate::msl`'s row-blocked/
-    /// tiled bodies, `crate::wgsl`'s `packed_element_fn`, `crate::cuda`'s
-    /// `packed_element_expr`) needs this in its cache identity, or two
-    /// operands differing only in codec can share one compiled kernel.
+    /// Appends `codec`'s identity token (see [`operand_format_token`]) — every renderer whose body
+    /// text branches on the codec (`crate::msl`'s row-blocked/tiled bodies, `crate::wgsl`'s
+    /// `packed_element_fn`, `crate::cuda`'s `packed_element_expr`) needs this in its cache
+    /// identity, or two operands differing only in codec can share one compiled kernel.
     fn push_codec_token(identity: &mut String, codec: Option<Codec>) {
-        match codec_letter(codec) {
-            Some(letter) => identity.push(letter),
-            None => {
-                let described = codec.map_or_else(String::new, |format| description_fingerprint(&format));
-                identity.push(LETTERLESS_MARKER);
-                identity.push_str(&described);
-            }
-        }
-    }
-
-    /// Opens a letterless codec's token: this marker then the 16-hex-digit
-    /// [`description_fingerprint`], 17 characters, identifier-safe (the identity is the kernel
-    /// entry name on every renderer). 'Y' is in no frozen letter of [`codec_letter`] and no
-    /// character `kernel_identity` appends after the codec tokens ('G'/'M'/'B'/'S'/'E'/'F'/'f'/
-    /// 'H'/'h', '1'/'N', `_`-led suffixes), and the fixed length makes concatenated tokens parse
-    /// left to right without a delimiter.
-    const LETTERLESS_MARKER: char = 'Y';
-
-    /// The frozen single-letter token of a codec that has one, `None` for a codec whose name is its
-    /// whole field description ([`description_fingerprint`]): a letter shared by two formats, or a
-    /// `?` fallback, would let two formats compile to one cached kernel.
-    fn codec_letter(codec: Option<Codec>) -> Option<char> {
-        Some(match codec {
-            // these letters are a frozen kernel-identity contract: every rendered entry
-            // name carries one, and `omega/tests/*` assert on markers like `cFfB1`.
-            Some(Codec::Q2K) => '2',
-            Some(Codec::Q3K) => '3',
-            Some(Codec::Q4K) => '4',
-            Some(Codec::Q5K) => '5',
-            Some(Codec::Q6K) => '6',
-            Some(Codec::Q8_0) => '8',
-            Some(Codec::Q4_0) => '0',
-            Some(Codec::Q5_1) => '1',
-            Some(Codec::Q5_0) => 'z',
-            Some(Codec::Float16) => 'h',
-            Some(Codec::BFloat16) => 'b',
-            Some(Codec::BFloat8) => 'w',
-            Some(Codec::Bf8E5M2) => 'E',
-            Some(Codec::Bf4E2M1) => 'X',
-            Some(Codec::Fp6E3M2) => 'F',
-            Some(Codec::Q4_1) => 'a',
-            Some(Codec::Q8_1) => 'c',
-            Some(Codec::Q8_1Grouped) => 'd',
-            Some(Codec::Q8K) => 'e',
-            Some(Codec::Iq1S) => 'g',
-            Some(Codec::Iq1M) => 'i',
-            Some(Codec::Iq2Xxs) => 'j',
-            Some(Codec::Iq2Xs) => 'k',
-            Some(Codec::Iq2S) => 'l',
-            Some(Codec::Iq3Xxs) => 'm',
-            Some(Codec::Iq3S) => 'n',
-            Some(Codec::Iq4Nl) => 'o',
-            Some(Codec::Iq4Xs) => 'p',
-            Some(Codec::Tq10) => 'q',
-            Some(Codec::Tq20) => 'r',
-            Some(Codec::Mxfp4) => 's',
-            Some(Codec::Nvfp4) => 't',
-            Some(Codec::Q1_0) => 'u',
-            Some(Codec::Q2_0) => 'v',
-            Some(Codec::Pq2_0) => 'W',
-            // 'X' above is Bf4E2M1's frozen letter; sharing it would make the two collide
-            Some(Codec::Ptq1_0) => return None,
-            None => 'f',
-            Some(_) => return None,
-        })
+        identity.push_str(&operand_format_token(codec));
     }
 
     /// The one fingerprint every renderer's pipeline/name cache derives from —
@@ -692,7 +634,6 @@ mod gated {
     pub(crate) fn kernel_identity(
         language: KernelLanguage,
         resolved: &BoundOp,
-        packed_operands: &PackedOperands,
         metal: MetalOnlyExtras,
         numeric_policy: NumericPolicy,
     ) -> String {
@@ -965,7 +906,7 @@ mod gated {
         let gather_bits: String = resolved
             .operands()
             .iter()
-            .map(|(_, _, gather)| if gather.is_some() { '1' } else { '0' })
+            .map(|(_, _, gather, _)| if gather.is_some() { '1' } else { '0' })
             .collect();
         if gather_bits.contains('1') {
             identity.push_str("_g");
@@ -983,7 +924,7 @@ mod gated {
             "_wide"
         });
 
-        let quantized = operand_codecs(resolved, packed_operands);
+        let quantized = resolved.operand_formats().collect::<Vec<_>>();
         if quantized.iter().any(Option::is_some) {
             identity.push_str("_c");
             for codec in &quantized {
@@ -1200,24 +1141,52 @@ mod gated {
         }
 
         #[test]
-        fn a_frozen_letter_is_unchanged_and_a_letterless_codec_is_named_by_its_description() {
-            let expected = format!("Y{}", description_fingerprint(&Codec::Ptq1_0));
-            assert_eq!(token(Codec::Q8_0), "8");
-            assert_eq!(token(Codec::Bf4E2M1), "X");
-            assert_eq!(token(Codec::Ptq1_0), expected);
-            assert_eq!(expected.len(), 17);
+        fn every_format_is_named_by_its_description_fingerprint() {
+            for format in Codec::ALL {
+                let expected = format!("{FORMAT_MARKER}{}", description_fingerprint(&format));
+                assert_eq!(token(format), expected);
+                assert_eq!(expected.len(), 17);
+            }
+            assert_eq!(Codec::ALL.len(), 36);
+        }
+
+        fn with_one_field_changed(format: Codec) -> Codec {
+            match format {
+                Codec::Scalar(mut layout) => {
+                    layout.mantissa_bits = layout.mantissa_bits.wrapping_add(1);
+                    Codec::Scalar(layout)
+                }
+                Codec::Block(mut layout) => {
+                    layout.multiplier = layout.multiplier.wrapping_add(1);
+                    Codec::Block(layout)
+                }
+                Codec::Levels(mut levels) => {
+                    levels.layout.multiplier = levels.layout.multiplier.wrapping_add(1);
+                    Codec::Levels(levels)
+                }
+            }
         }
 
         #[test]
-        fn the_letterless_marker_is_no_frozen_letter() {
-            let frozen: Vec<char> = Codec::ALL
-                .iter()
-                .filter_map(|codec| codec_letter(Some(*codec)))
-                .chain(codec_letter(None))
-                .collect();
+        fn two_formats_differing_in_one_description_field_get_different_tokens() {
+            let originals: Vec<String> = Codec::ALL.iter().map(|format| token(*format)).collect();
+            let mut checked = 0;
+            for format in Codec::ALL {
+                let changed = with_one_field_changed(format);
+                assert_ne!(changed, format, "the edit must change the description");
+                let changed_token = token(changed);
+                assert_ne!(changed_token, token(format));
+                assert!(!originals.contains(&changed_token), "an edited format took a shipped format's token");
+                checked += 1;
+            }
+            assert_eq!(checked, 36);
+            assert_eq!(checked, Codec::ALL.len());
+        }
 
-            assert!(!frozen.is_empty(), "an empty letter table proves nothing");
-            assert!(!frozen.contains(&LETTERLESS_MARKER));
+        #[test]
+        fn a_dense_operand_token_is_not_a_format_token() {
+            assert_eq!(operand_format_token(None), "f");
+            assert!(Codec::ALL.iter().all(|format| token(*format).starts_with(FORMAT_MARKER)));
         }
 
         #[test]
@@ -1241,14 +1210,12 @@ mod gated {
         fn a_full_kernel_identity_for_a_letterless_codec_is_a_c_identifier() {
             let bound = crate::msl::golden_support::matmul_op(4, 256, 5);
             let weight_node = bound.operands()[0].0;
-            let mut packed = PackedOperands::new();
-            packed.insert(weight_node, Codec::Ptq1_0);
+            let bound = crate::fixture_format::reading_packed(bound, weight_node, Codec::Ptq1_0);
 
             for language in [KernelLanguage::Metal, KernelLanguage::Wgsl, KernelLanguage::Cuda, KernelLanguage::Hip] {
                 let identity = kernel_identity(
                     language,
                     &bound,
-                    &packed,
                     MetalOnlyExtras::default(),
                     NumericPolicy::default(),
                 );

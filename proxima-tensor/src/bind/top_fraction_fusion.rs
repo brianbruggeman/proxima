@@ -37,11 +37,11 @@ fn operand_layout(resolved: &[BoundOp], wanted: NodeId) -> Option<Layout> {
     resolved
         .iter()
         .flat_map(BoundOp::all_read_sources)
-        .find(|(node, _, _)| *node == wanted)
-        .filter(|(_, layout, lookup)| {
+        .find(|(node, _, _, _)| *node == wanted)
+        .filter(|(_, layout, lookup, _)| {
             lookup.is_none() && layout.strides.iter().all(|stride| *stride >= 0)
         })
-        .map(|(_, layout, _)| layout.clone())
+        .map(|(_, layout, _, _)| layout.clone())
 }
 
 /// Every `spec::top_fraction_mask` expression in `program` whose score row count is at least
@@ -79,7 +79,7 @@ pub fn top_fraction_candidates(
         let operands = sources
             .into_iter()
             .flatten()
-            .map(|node| operand_layout(resolved, node).map(|layout| (node, layout, None)))
+            .map(|node| operand_layout(resolved, node).map(|layout| (node, layout, None, None)))
             .collect::<Option<Vec<_>>>();
         let Some(operands) = operands.filter(|_| {
             shapes.of(scores).len() == 1
@@ -98,6 +98,8 @@ pub fn top_fraction_candidates(
             node: NodeId(root as u32),
             dtype: DType::FLOAT32,
             extents: alloc::vec![rows],
+            reduce_admits_tree: false,
+            reduce_folds_as_tree: false,
             kind,
         };
         candidates.push((fused, absorbed));
@@ -131,7 +133,7 @@ fn apply_top_fraction_fusion(
         planning_outputs.push(root);
     }
     for (fused, _) in &initial {
-        for (source, _, _) in fused.operands() {
+        for (source, _, _, _) in fused.operands() {
             if !planning_outputs.contains(source) {
                 planning_outputs.push(*source);
             }
@@ -179,38 +181,39 @@ pub fn bind_with_top_fraction(
     numeric_policy: NumericPolicy,
     min_rows: u64,
 ) -> Result<Vec<BoundOp>, TensorError> {
-    bind_with_top_fraction_and_packed_leaves(
+    bind_with_top_fraction_and_leaf_formats(
         program,
         shapes,
         outputs,
-        fuse_cached_attention,
-        numeric_policy,
+        (fuse_cached_attention, numeric_policy),
         min_rows,
-        &BTreeSet::new(),
+        &LeafFormats::none(),
         &Executes::CPU,
     )
 }
 
-/// [`bind_with_top_fraction`] carrying the caller's packed-leaf set, as
-/// [`bind_with_fusion_and_packed_leaves`] does for [`bind_with_fusion`].
-pub fn bind_with_top_fraction_and_packed_leaves(
+/// [`bind_with_top_fraction`] with the leaf formats stamped on every operand, as
+/// [`bind_with_fusion_and_leaf_formats`] does for [`bind_with_fusion`].
+pub fn bind_with_top_fraction_and_leaf_formats(
     program: &[Op],
     shapes: &Shapes,
     outputs: &[NodeId],
-    fuse_cached_attention: bool,
-    numeric_policy: NumericPolicy,
+    (fuse_cached_attention, numeric_policy): (bool, NumericPolicy),
     min_rows: u64,
-    packed_leaves: &BTreeSet<NodeId>,
+    leaf_formats: &LeafFormats,
     executes: &Executes,
 ) -> Result<Vec<BoundOp>, TensorError> {
-    let built = bind_with_fusion_and_packed_leaves(
+    let built = bind_with_fusion_and_leaf_formats(
         program,
         shapes,
         outputs,
         fuse_cached_attention,
         numeric_policy,
-        packed_leaves,
+        leaf_formats,
         executes,
     )?;
-    apply_top_fraction_fusion(built, program, shapes, outputs, min_rows)
+    Ok(stamp_formats(
+        apply_top_fraction_fusion(built, program, shapes, outputs, min_rows)?,
+        leaf_formats,
+    ))
 }

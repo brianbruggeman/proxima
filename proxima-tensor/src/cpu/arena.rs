@@ -793,11 +793,11 @@ pub(super) fn build_static_arena_with_packed(
         buffers[node.0 as usize] = Some(vec![0.0f32; element_count(shapes.of(*node))]);
     }
 
-    let resolved = bind::bind_with_packed_leaves(
+    let resolved = bind::bind_with_leaf_formats(
         program,
         &shapes,
         &effective_outputs,
-        &packed_nodes,
+        &bind::LeafFormats::from_block_map(packed),
         NumericPolicy::bit_exact(),
     )?;
     let dead = dead_resolved_nodes(&resolved, &effective_outputs);
@@ -929,7 +929,7 @@ pub(super) fn build_static_arena_with_packed(
             node: computed.node,
             reason: "static arena has no pre-sized slot for this resolved node -- build_static_arena did not size it",
         })?;
-        run_node_into(computed, &buffers, None, None, None, false, &mut output)?;
+        run_node_into(computed, &buffers, None, None, None, cpu_executes(false), &mut output)?;
         buffers[node_index] = Some(output);
     }
 
@@ -1278,10 +1278,12 @@ fn materialize_packed_inputs(
     for (node, row_shape) in &arena.materialize_packed {
         let block = packed
             .get(node)
-            .ok_or(TensorError::UnboundInputName(format!(
-                "packed node {} named by the plan has no packed operand this call",
-                node.0
-            )))?;
+            .ok_or_else(|| {
+                TensorError::UnboundInputName(format!(
+                    "packed node {} named by the plan has no packed operand this call",
+                    node.0
+                ))
+            })?;
         let slot = arena.buffers[node.0 as usize]
             .as_mut()
             .ok_or(TensorError::NotLowerable {
@@ -1429,7 +1431,7 @@ pub(super) fn run_resolved_nodes_in_arena(
                     quantized,
                     None,
                     session.as_ref(),
-                    false,
+                    cpu_executes(false),
                     &mut output,
                     Some(&mut gdn_state),
                     Some(&mut moe_topk_extra),
@@ -1876,7 +1878,7 @@ where
         outputs.to_vec()
     };
 
-    let packed = packed_operands_of(program, named);
+    let packed = packed_blocks_of(program, named);
     let mut entry = checkout_arena(program, symbols, &effective_outputs, named, &packed)?;
     let arena = &mut entry.arena;
     let run = require_every_input_named(arena, named)
@@ -1923,7 +1925,7 @@ fn require_every_input_named<Operand>(
     }
 }
 
-pub(super) fn packed_operands_of<'operand, Operand>(
+pub(super) fn packed_blocks_of<'operand, Operand>(
     program: &[Op],
     named: &[(&str, Operand)],
 ) -> BTreeMap<NodeId, QuantizedBlock<'operand>>
@@ -2001,7 +2003,7 @@ pub(super) fn is_post_reduce_epilogue(computed: &BoundOp, reduce_nodes: &[bool])
         return false;
     };
     let mut reduce_operand_count = 0usize;
-    for (node, layout, gather) in operands {
+    for (node, layout, gather, _) in operands {
         let is_broadcast = layout.strides.contains(&0);
         if is_broadcast {
             continue;
@@ -2044,7 +2046,7 @@ pub(super) fn is_post_reduce_epilogue_broadcast_reduce(
     };
     let mut primary_slot: Option<usize> = None;
     let mut reduce_slot: Option<usize> = None;
-    for (slot, (node, layout, gather)) in operands.iter().enumerate() {
+    for (slot, (node, layout, gather, _)) in operands.iter().enumerate() {
         let is_broadcast = layout.strides.contains(&0);
         let is_reduce_output =
             gather.is_none() && reduce_nodes.get(node.0 as usize).copied().unwrap_or(false);
@@ -2523,11 +2525,11 @@ pub(super) fn epilogue_is_contiguous_row_major(layout: &bind::Layout, extents: &
 /// two operands disagree on which axis they vary over -- an unsupported shape,
 /// sent back to the unfused path.
 pub(super) fn epilogue_hoist_axis(
-    operands: &[(NodeId, bind::Layout, Option<bind::Lookup>)],
+    operands: &[bind::BoundOperand],
     reduce_slot: usize,
 ) -> Result<Option<usize>, ()> {
     let mut axis: Option<usize> = None;
-    for (slot, (_, layout, _)) in operands.iter().enumerate() {
+    for (slot, (_, layout, _, _)) in operands.iter().enumerate() {
         if slot == reduce_slot {
             continue;
         }
@@ -2598,7 +2600,7 @@ pub(super) fn epilogue_fuse_plan(
     let mut node_position: BTreeMap<NodeId, usize> = BTreeMap::new();
     for (index, computed) in resolved.iter().enumerate() {
         node_position.insert(computed.node, index);
-        for (operand, _layout, gather) in computed.operands() {
+        for (operand, _layout, gather, _) in computed.operands() {
             if gather.is_none() {
                 *consumer_counts.entry(*operand).or_insert(0) += 1;
             }
@@ -2618,7 +2620,7 @@ pub(super) fn epilogue_fuse_plan(
         // element-for-element. A candidate can satisfy at most one — see
         // that function's own doc for why.
         let (reduce_slot, primary_slot) = if is_post_reduce_epilogue(computed, &reduce_nodes) {
-            let Some(reduce_slot) = operands.iter().position(|(node, layout, gather)| {
+            let Some(reduce_slot) = operands.iter().position(|(node, layout, gather, _)| {
                 gather.is_none()
                     && !layout.strides.contains(&0)
                     && reduce_nodes.get(node.0 as usize).copied().unwrap_or(false)
@@ -2750,7 +2752,7 @@ pub(super) fn epilogue_fuse_plan(
             let reciprocal_n_ok = reciprocal_n_slot.is_none_or(|slot| {
                 operands
                     .get(slot)
-                    .is_some_and(|(_, layout, _)| epilogue_is_scalar_broadcast(layout))
+                    .is_some_and(|(_, layout, _, _)| epilogue_is_scalar_broadcast(layout))
             });
             let scalar_slots_ok = reciprocal_n_ok && epilogue_is_scalar_broadcast(&epsilon.1);
             let affine_slots_ok = epilogue_broadcast_operand_matches_last_axis(&gamma.1)

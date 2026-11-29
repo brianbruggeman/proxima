@@ -11,7 +11,6 @@
 use std::fs;
 
 use memmap2::Mmap;
-use omega::PackedOperands;
 use proxima_gguf::parse_complete;
 use proxima_model_interop::{bind_checkpoint, bind_symbols};
 use proxima_tensor::bind::BoundOpKind;
@@ -88,8 +87,7 @@ fn main() {
         .first()
         .expect("the fused gemma4 production plan resolves at least one CachedAttention op");
 
-    let packed_operands = PackedOperands::new();
-    let kernel = omega::emit(first, &packed_operands, numeric_policy)
+    let kernel = omega::emit(first, numeric_policy)
         .unwrap_or_else(|error| panic!("emit node={} failed: {error}", first.node.0));
 
     println!(

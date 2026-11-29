@@ -345,6 +345,10 @@ name = "spec_block"
 required-features = ["config"]
 
 [[example]]
+name = "cpu_decode_dot_timing"
+required-features = ["config"]
+
+[[example]]
 name = "operand_access_table"
 required-features = ["instrument", "config"]
 

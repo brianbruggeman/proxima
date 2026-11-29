@@ -12,6 +12,8 @@
 #![cfg(all(feature = "metal", target_os = "macos"))]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+mod fixture_format;
+
 use proxima_tensor::test_support::Lcg;
 use proxima_tensor::{Extent, IndexMap, Keep, NodeId, Op, QuantizedBlock, Reduce, ReduceInit, ScalarOp, append, projection};
 use proxima_numeric::{DType, NumericPolicy};
@@ -178,18 +180,20 @@ fn default_env_emits_node_94_shape_for_diffing_against_the_capture() {
     let packed = pack_rows(&rows, IN_DIM);
     let (program, sum) = matvec_program(IN_DIM as u32, OUT_ROWS as u32);
     let shapes = proxima_tensor::infer(&program, &[]).expect("the synthetic program infers");
-    let packed_operands: omega::PackedOperands =
-        [(NodeId(0), omega::Codec::Q4_0)].into_iter().collect();
-    let mut bound = proxima_tensor::bind(&program, &shapes, &[sum], NumericPolicy::default())
+    let bound = proxima_tensor::bind(&program, &shapes, &[sum], NumericPolicy::default())
         .expect("the synthetic program binds");
-    proxima_tensor::correct_packed_matmul_layouts(&mut bound, &[NodeId(0)].into_iter().collect());
+    let mut bound: Vec<_> = bound
+        .into_iter()
+        .map(|op| fixture_format::reading_packed(op, NodeId(0), omega::Codec::Q4_0))
+        .collect();
+    proxima_tensor::correct_packed_matmul_layouts(&mut bound);
     let resolved = bound
         .iter()
         .find(|op| op.node == sum)
         .expect("the reduce node is bound");
 
     let source = temp_env::with_var("PROXIMA_PACKED_ROWS", None::<&str>, || {
-        omega::emit(resolved, &packed_operands, NumericPolicy::default())
+        omega::emit(resolved, NumericPolicy::default())
             .expect("the synthetic program emits")
             .source
     });

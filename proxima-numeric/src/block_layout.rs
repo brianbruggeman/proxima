@@ -136,6 +136,7 @@ pub struct SubBlocks {
 /// [`RangeFit`] that [`crate::range_fit::fit_range`] runs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub struct SubSearch {
+    pub kind: SubFit,
     /// `rmin` in tenths: `-10` is `-1.0`.
     pub rmin_tenths: i16,
     /// `rdelta` in tenths: `1` is `0.1`.
@@ -145,10 +146,48 @@ pub struct SubSearch {
     pub weighting: FitWeighting,
 }
 
+/// Which of ggml's sub-block fits a [`SubSearch`] parameterizes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+pub enum SubFit {
+    /// `make_qkx2_quants`: a scale and a min per sub-block (`rmin`, `rdelta`, `nstep`, error,
+    /// weighting apply).
+    MinMax,
+    /// `make_qx_quants` with `x*x` weights (Q6_K): signed codes `-nmax..nmax-1` under one scale,
+    /// the peak-mapped scale refined over `iscale = -(nmax + rdelta*is)/max` for `is` in
+    /// `-nstep..=nstep` (`is != 0`). Only `rdelta_tenths` and `nstep` apply.
+    SymmetricScan,
+    /// `make_q3_quants` with `do_rmse` (Q3_K): signed codes under one scale, refined by up to
+    /// `nstep` passes of single-code swaps weighted by `x*x`. Only `nstep` applies.
+    SymmetricRefine,
+}
+
 impl SubSearch {
+    /// `make_qx_quants(16, 32, ..., rmse_type 1)` from `quantize_row_q6_K_ref` (ggml-quants.c:1869):
+    /// `0.1` steps over `is` in `-9..=9`.
+    pub const Q6_K: Self = Self {
+        kind: SubFit::SymmetricScan,
+        rmin_tenths: 0,
+        rdelta_tenths: 1,
+        nstep: 9,
+        error: FitError::Squared,
+        weighting: FitWeighting::Uniform,
+    };
+
+    /// `make_q3_quants(16, 4, ..., do_rmse)` from `quantize_row_q3_K_ref` (ggml-quants.c:1229):
+    /// five refinement passes.
+    pub const Q3_K: Self = Self {
+        kind: SubFit::SymmetricRefine,
+        rmin_tenths: 0,
+        rdelta_tenths: 0,
+        nstep: 5,
+        error: FitError::Squared,
+        weighting: FitWeighting::Uniform,
+    };
+
     /// `quantize_row_q4_K_ref` (ggml-quants.c:1486): `rmin -1`, `rdelta 0.1`, `nstep 20`, squared
     /// error, `av_x + |x|` weights.
     pub const Q4_K: Self = Self {
+        kind: SubFit::MinMax,
         rmin_tenths: -10,
         rdelta_tenths: 1,
         nstep: 20,
@@ -159,6 +198,7 @@ impl SubSearch {
     /// `quantize_row_q5_K_ref` (ggml-quants.c:1654-1718, call at 1670): `rmin -0.5`, `rdelta 0.1`,
     /// `nstep 15`, squared error, `av_x + |x|` weights.
     pub const Q5_K: Self = Self {
+        kind: SubFit::MinMax,
         rmin_tenths: -5,
         rdelta_tenths: 1,
         nstep: 15,
@@ -169,6 +209,7 @@ impl SubSearch {
     /// `quantize_row_q2_K_ref` (ggml-quants.c:900-968, call at 914): `rmin -0.5`, `rdelta 0.1`,
     /// `nstep 15`, absolute error (`use_mad`), `|x|` weights.
     pub const Q2_K: Self = Self {
+        kind: SubFit::MinMax,
         rmin_tenths: -5,
         rdelta_tenths: 1,
         nstep: 15,
@@ -601,10 +642,10 @@ impl BlockLayout {
         sub: Some(SubBlocks {
             count: 16,
             scale_multiplier: 1,
-            search: None,
+            search: Some(SubSearch::Q3_K),
             scale: coded(
                 FloatLayout::UINT6,
-                plane(4, 768, [digit(4, 8), digit(2, 32), digit(2, 4), NO_DIGIT]),
+                plane(4, 768,[digit(4, 8), digit(2, 32), digit(2, 4), NO_DIGIT]),
                 Some(plane(
                     2,
                     832,
@@ -671,7 +712,7 @@ impl BlockLayout {
         sub: Some(SubBlocks {
             count: 16,
             scale_multiplier: 1,
-            search: None,
+            search: Some(SubSearch::Q6_K),
             scale: coded(
                 FloatLayout::INT8,
                 plane(8, 1536, [digit(16, 8), NO_DIGIT, NO_DIGIT, NO_DIGIT]),

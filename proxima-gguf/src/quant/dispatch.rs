@@ -1,56 +1,41 @@
 //! One codec dispatch seam for GGUF tensor decoding.
 //!
-//! The wire enum is broader than the codecs that have landed in every
-//! backend. Keeping this match here means binders, format transforms, and
-//! validation tools agree on which formats have a correctness decoder. A
-//! missing arm is an explicit capability result, never an accidental byte
-//! reinterpretation.
+//! A [`GgmlType`] is mapped to its [`NumericFormat`] by the one wire table
+//! ([`GgmlType::numeric_format`]) and decoded by the one block walker
+//! ([`proxima_numeric::decode::decode_blocks`]), which is total over every format. No codec is named
+//! here: a wire type with no numeric format (the integer and `f64` tensors) is the only refusal.
 
-use proxima_numeric::NumericFormat;
+use proxima_numeric::{NumericError, decode_blocks};
 
-use super::{
-    QuantError, bf16, block_layout, f16, iq2_xs, iq3_s, iq3_xxs, iq4_nl, iq4_xs, q2_k, q3_k, q4_k,
-    q5_k, q6_k, q8_k,
-};
+use super::QuantError;
 use crate::types::GgmlType;
 
 /// Decode a complete GGML tensor payload into logical `f32` values.
+///
+/// # Errors
+/// [`QuantError::UnsupportedCodec`] when `kind` has no numeric format or the walker refuses its
+/// geometry, [`QuantError::InputNotBlockMultiple`] / [`QuantError::OutputSizeMismatch`] for a
+/// mis-sized `data` or `output`.
 pub fn dequantize(kind: GgmlType, data: &[u8], output: &mut [f32]) -> Result<(), QuantError> {
-    let unsupported = QuantError::UnsupportedCodec { codec: kind.name() };
+    let codec = kind.name();
     let Some(format) = kind.numeric_format() else {
-        return Err(unsupported);
+        return Err(QuantError::UnsupportedCodec { codec });
     };
-    match format {
-        NumericFormat::Float16 => f16::dequantize(data, output),
-        NumericFormat::BFloat16 => bf16::dequantize(data, output),
-        NumericFormat::Q2K => q2_k::dequantize(data, output),
-        NumericFormat::Q3K => q3_k::dequantize(data, output),
-        NumericFormat::Q4K => q4_k::dequantize(data, output),
-        NumericFormat::Q5K => q5_k::dequantize(data, output),
-        NumericFormat::Q6K => q6_k::dequantize(data, output),
-        NumericFormat::Q8K => q8_k::dequantize(data, output),
-        NumericFormat::Iq2Xs => iq2_xs::dequantize(data, output),
-        NumericFormat::Iq3S => iq3_s::dequantize(data, output),
-        NumericFormat::Iq3Xxs => iq3_xxs::dequantize(data, output),
-        NumericFormat::Iq4Nl => iq4_nl::dequantize(data, output),
-        NumericFormat::Iq4Xs => iq4_xs::dequantize(data, output),
-        NumericFormat::Q1_0
-        | NumericFormat::Q2_0
-        | NumericFormat::Pq2_0
-        | NumericFormat::Ptq1_0
-        | NumericFormat::Tq10
-        | NumericFormat::Tq20
-        | NumericFormat::Q4_0
-        | NumericFormat::Q4_1
-        | NumericFormat::Q5_0
-        | NumericFormat::Q5_1
-        | NumericFormat::Q8_0
-        | NumericFormat::Q8_1 => match format.block_layout() {
-            Some(layout) => block_layout::dequantize(&layout, data, output),
-            None => Err(unsupported),
-        },
-        _ => Err(unsupported),
-    }
+    decode_blocks(&format, data, output)
+        .map(|_| ())
+        .map_err(|error| match error {
+            NumericError::InputNotBlockMultiple {
+                found, block_bytes, ..
+            } => QuantError::InputNotBlockMultiple {
+                codec,
+                found,
+                block_bytes,
+            },
+            NumericError::OutputSizeMismatch { found, expected } => {
+                QuantError::OutputSizeMismatch { found, expected }
+            }
+            _ => QuantError::UnsupportedCodec { codec },
+        })
 }
 
 #[cfg(test)]
@@ -58,7 +43,10 @@ mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
     use super::*;
     use proxima_numeric::block_layout::BlockLayout;
-    use crate::quant::{q1_0, q2_0, q4_0, q4_1, q8_1};
+    use crate::quant::{
+        bf16, block_layout, f16, iq2_xs, iq3_s, iq3_xxs, iq4_nl, iq4_xs, q1_0, q2_0, q2_k, q3_k, q4_0,
+        q4_1, q4_k, q5_k, q6_k, q8_1, q8_k,
+    };
 
     /// `dequantize` at d54ec106: one arm per decodable `GgmlType`, anything else unsupported.
     fn dequantize_before_the_format_keyed_dispatch(
@@ -134,14 +122,31 @@ mod tests {
             for (data, wanted) in inputs {
                 let old = run_dequantize(dequantize_before_the_format_keyed_dispatch, kind, data, wanted);
                 let new = run_dequantize(dequantize, kind, data, wanted);
-                assert_eq!(new, old, "{kind:?} with {} bytes into {wanted} values", data.len());
-                decoded += usize::from(old.is_ok());
+                if old.is_ok() {
+                    assert_eq!(new, old, "{kind:?} with {} bytes into {wanted} values", data.len());
+                    decoded += 1;
+                } else if data.len() != payload.len() || wanted != elements {
+                    assert!(new.is_err(), "{kind:?} accepted a mis-sized call");
+                }
                 compared += 1;
             }
         }
         assert_eq!(GgmlType::ALL.len(), 38);
         assert_eq!(compared, 38 * 3);
         assert!(decoded >= 25, "the 25 decodable types each decode their full input; {decoded} did");
+    }
+
+    #[test]
+    fn dequantize_decodes_every_type_that_has_a_numeric_format() {
+        let mut decoded = 0;
+        for &kind in GgmlType::ALL.iter().filter(|kind| kind.numeric_format().is_some()) {
+            let shape = kind.wire_shape();
+            let data = vec![0_u8; shape.block_bytes as usize];
+            let mut output = vec![Default::default(); shape.block_elements as usize];
+            dequantize(kind, &data, &mut output).unwrap();
+            decoded += 1;
+        }
+        assert!(decoded >= 33, "{decoded} types decoded");
     }
 
     #[test]
@@ -154,10 +159,10 @@ mod tests {
     }
 
     #[test]
-    fn unsupported_current_format_is_a_typed_capability_result() {
-        let error = dequantize(GgmlType::Mxfp4, &[0; 17], &mut [0.0; 32])
-            .expect_err("mxfp4 has no scalar decoder yet");
-        assert_eq!(error, QuantError::UnsupportedCodec { codec: "mxfp4" });
+    fn a_wire_type_with_no_numeric_format_is_a_typed_capability_result() {
+        let error = dequantize(GgmlType::I8, &[0; 4], &mut [0.0; 4])
+            .expect_err("i8 has no numeric format");
+        assert_eq!(error, QuantError::UnsupportedCodec { codec: GgmlType::I8.name() });
     }
 
     #[test]

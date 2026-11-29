@@ -306,14 +306,9 @@ fn pipeline_key_audit_enabled() -> bool {
 /// rather than this function's `emit`-driven one), or when the two hashes
 /// agree.
 #[cfg(feature = "instrument")]
-#[expect(
-    clippy::too_many_arguments,
-    reason = "the audit re-emits with exactly the values pipeline_for resolved, which arrive as separate values from its caller"
-)]
 fn audit_pipeline_key_on_hit(
     pipeline: &Retained<ProtocolObject<dyn MTLComputePipelineState>>,
     bound: &BoundOp,
-    packed_operands: &PackedOperands,
     cache_key: &str,
     numeric_policy: NumericPolicy,
     knobs: &EmitKnobs,
@@ -334,7 +329,6 @@ fn audit_pipeline_key_on_hit(
     };
     let kernel = crate::msl::emit_inner_with_mma_selection_and_layout(
         bound,
-        packed_operands,
         numeric_policy,
         knobs,
         false,
@@ -402,7 +396,6 @@ pub(super) fn compile_pipeline(
 pub(super) fn pipeline_for(
     device: &ProtocolObject<dyn MTLDevice>,
     bound: &BoundOp,
-    packed_operands: &PackedOperands,
     cache_key: &str,
     math_mode: MathMode,
     numeric_policy: NumericPolicy,
@@ -435,7 +428,6 @@ pub(super) fn pipeline_for(
         audit_pipeline_key_on_hit(
             &pipeline,
             bound,
-            packed_operands,
             cache_key,
             numeric_policy,
             knobs,
@@ -478,7 +470,6 @@ pub(super) fn pipeline_for(
     let compile_started = read_ticks();
     let kernel = crate::msl::emit_inner_with_mma_selection_and_layout(
         bound,
-        packed_operands,
         numeric_policy,
         knobs,
         false,
@@ -508,12 +499,12 @@ pub(super) fn pipeline_for(
     // compiles into a non-instrument build.
     #[cfg(feature = "instrument")]
     {
-        let quantized = crate::identity::operand_codecs(bound, packed_operands);
+        let quantized = bound.operand_formats().collect::<Vec<_>>();
         if let Some(block) = crate::msl::packed_row_block(bound, &quantized, knobs) {
             let geometry = crate::msl::packed_row_geometry(bound, &quantized, &block, knobs);
             let rows = geometry.rows_per_simdgroup;
             if let Ok((_, grid)) =
-                crate::msl::kernel_dispatch_shape(bound, packed_operands, numeric_policy, knobs)
+                crate::msl::kernel_dispatch_shape(bound, numeric_policy, knobs)
             {
                 let feature_total: u64 = block
                     .feature_axes

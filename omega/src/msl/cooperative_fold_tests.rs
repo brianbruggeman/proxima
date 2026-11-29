@@ -1,8 +1,9 @@
-use alloc::collections::BTreeMap;
 use alloc::vec;
 use alloc::vec::Vec;
 
-use proxima_tensor::{Extent, IndexMap, Keep, Op, Reduce, ReduceInit, ScalarOp, append, bind, infer, map};
+use proxima_tensor::{Extent, IndexMap, Keep, Op, Reduce, ReduceInit, ScalarOp, append, infer, map};
+
+use super::tests::bind;
 use proxima_numeric::{DType};
 
 use super::*;
@@ -54,9 +55,7 @@ fn sum_of_squares_op(width: u32) -> BoundOp {
 #[test]
 fn cooperative_fold_issues_every_slot_load_before_the_first_fold() {
     let source = emit(
-        &sum_of_squares_op(1536),
-        &BTreeMap::new(),
-        NumericPolicy::llama_relaxed(),
+        &sum_of_squares_op(1536),        NumericPolicy::llama_relaxed(),
     )
     .expect("hidden-width sum of squares emits")
     .source;
@@ -79,9 +78,7 @@ fn cooperative_fold_issues_every_slot_load_before_the_first_fold() {
 #[test]
 fn cooperative_fold_keeps_slot_order_so_the_sum_is_the_serial_sum() {
     let source = emit(
-        &sum_of_squares_op(1536),
-        &BTreeMap::new(),
-        NumericPolicy::llama_relaxed(),
+        &sum_of_squares_op(1536),        NumericPolicy::llama_relaxed(),
     )
     .expect("hidden-width sum of squares emits")
     .source;
@@ -101,9 +98,7 @@ fn cooperative_fold_keeps_slot_order_so_the_sum_is_the_serial_sum() {
 #[test]
 fn bit_exact_policy_keeps_the_serial_fold_and_never_batches() {
     let source = emit(
-        &sum_of_squares_op(1536),
-        &BTreeMap::new(),
-        NumericPolicy::bit_exact(),
+        &sum_of_squares_op(1536),        NumericPolicy::bit_exact(),
     )
     .expect("hidden-width sum of squares emits")
     .source;
@@ -219,9 +214,7 @@ pub(super) mod normalization_rows {
 
     fn emitted(width: u32) -> String {
         emit(
-            &rmsnorm_over_row(width),
-            &BTreeMap::new(),
-            NumericPolicy::bit_exact().with_reassociation(true),
+            &rmsnorm_over_row(width),            NumericPolicy::bit_exact().with_reassociation(true),
         )
         .expect("normalization row emits")
         .source
@@ -248,9 +241,7 @@ pub(super) mod normalization_rows {
     #[test]
     fn row_without_tree_reduce_permission_folds_in_order_on_lane_zero() {
         let source = emit(
-            &rmsnorm_over_row(1536),
-            &BTreeMap::new(),
-            NumericPolicy::bit_exact(),
+            &rmsnorm_over_row(1536),            NumericPolicy::bit_exact(),
         )
         .expect("normalization row emits")
         .source;

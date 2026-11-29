@@ -60,9 +60,9 @@ impl Path {
 
     fn key_marker(self) -> &'static str {
         match self {
-            Self::RowBlockedSingle => "cFfB1",
-            Self::RowBlockedMulti => "cFfM1",
-            Self::TiledGemm => "cFfG1",
+            Self::RowBlockedSingle => "B1",
+            Self::RowBlockedMulti => "M1",
+            Self::TiledGemm => "G1",
         }
     }
 }
@@ -83,6 +83,8 @@ struct Reference {
 struct MetalRun {
     values: Vec<f32>,
     kernel_keys: Vec<String>,
+    /// `c` then the weight's and the activation's operand tokens, from `omega::operand_format_token`; the path suffix follows it in a kernel key.
+    operand_tokens: String,
 }
 
 struct Outcome {
@@ -91,6 +93,7 @@ struct Outcome {
     bound: f64,
     compared: usize,
     kernel_keys: Vec<String>,
+    operand_tokens: String,
 }
 
 fn gaussian_shaped(lcg: &mut Lcg) -> f32 {
@@ -273,9 +276,11 @@ fn metal_run(case: Case, packed: &[u8], activation: &[f32]) -> MetalRun {
     let kernel_keys = plan
         .kernel_keys()
         .expect("the plan reports its kernel keys");
+    let operand_tokens = format!("c{}{}", omega::operand_format_token(blocks[0].format()), omega::operand_format_token(None));
     MetalRun {
         values,
         kernel_keys,
+        operand_tokens,
     }
 }
 
@@ -314,6 +319,7 @@ fn compare(case: Case, metal: MetalRun, reference: &[Reference]) -> Outcome {
         bound: dot_rounding_bound(case.depth),
         compared: metal.values.len(),
         kernel_keys: metal.kernel_keys,
+        operand_tokens: metal.operand_tokens,
     }
 }
 
@@ -334,14 +340,11 @@ fn parity_outcome(case: Case, perturb: impl FnOnce(&mut [u8])) -> Outcome {
     perturb(&mut under_test);
     let metal = metal_run(case, &under_test, &activation);
     let outcome = compare(case, metal, &expected);
+    let marker = format!("{}{}", outcome.operand_tokens, case.path.key_marker());
     assert!(
-        outcome
-            .kernel_keys
-            .iter()
-            .any(|key| key.contains(case.path.key_marker())),
-        "degenerate gate: kernel keys {:?} do not carry the {} path marker",
+        outcome.kernel_keys.iter().any(|key| key.contains(&marker)),
+        "degenerate gate: kernel keys {:?} do not carry the {marker} path marker",
         outcome.kernel_keys,
-        case.path.key_marker()
     );
     outcome
 }

@@ -179,6 +179,14 @@ fn expected_output(
 /// the original `5e-3` (the "two-axis feature-group fold defect" this test
 /// exists to catch shows up on the Metal side, so that bound stays as tight
 /// as the measured evidence allows, not loosened along with the CPU one).
+/// The Q4_K weight block both tests below describe; every bind reads its own description.
+fn q4k_block(bytes: &[u8]) -> QuantizedBlock<'_> {
+    QuantizedBlock::Packed {
+        codec: omega::Codec::Q4K,
+        bytes,
+    }
+}
+
 #[test]
 fn metal_takes_the_tiled_path_and_agrees_with_the_independent_reference_on_a_two_axis_feature_group()
  {
@@ -207,36 +215,33 @@ fn metal_takes_the_tiled_path_and_agrees_with_the_independent_reference_on_a_two
 
     let (program, sum) =
         multi_axis_matmul_program(TOKENS as u32, IN_DIM as u32, HEADS as u32, HEAD_DIM as u32);
-    let blocks = [
-        QuantizedBlock::Packed {
-            codec: omega::Codec::Q4K,
-            bytes: &packed,
-        },
-        QuantizedBlock::Float32(&activation),
-    ];
+    let blocks = [q4k_block(&packed), QuantizedBlock::Float32(&activation)];
 
     // the correctness claim is hollow if this shape silently stayed on the
     // row-blocked path -- confirm the emitted kernel source actually took
     // the `simdgroup_matrix`-tiled body, the same call-site-marker technique
     // `real_forward_packed_probe.rs` uses for the row-blocked/generic split.
     let shapes = proxima_tensor::infer(&program, &[]).expect("the synthetic program infers");
-    let packed_operands: omega::PackedOperands =
-        [(NodeId(0), omega::Codec::Q4K)].into_iter().collect();
-    let mut bound = proxima_tensor::bind(
+    let dense = Vec::new();
+    let leaf_formats = proxima_tensor::bind::LeafFormats::from_blocks(
+        &program,
+        &[q4k_block(&[]), QuantizedBlock::from(dense.as_slice())],
+    );
+    let mut bound = proxima_tensor::bind::bind_with_leaf_formats(
         &program,
         &shapes,
         &[sum],
+        &leaf_formats,
         proxima_numeric::NumericPolicy::default(),
     )
     .expect("the synthetic program binds");
-    proxima_tensor::correct_packed_matmul_layouts(&mut bound, &[NodeId(0)].into_iter().collect());
+    proxima_tensor::correct_packed_matmul_layouts(&mut bound);
     let resolved = bound
         .iter()
         .find(|op| op.node == sum)
         .expect("the reduce node is bound");
     let kernel = omega::emit(
         resolved,
-        &packed_operands,
         proxima_numeric::NumericPolicy::default(),
     )
     .expect("the synthetic program emits");
@@ -326,23 +331,26 @@ fn metal_decode_shaped_attention_matmul_stays_on_the_row_blocked_vector_path() {
     let (program, sum) =
         multi_axis_matmul_program(TOKENS as u32, IN_DIM as u32, HEADS as u32, HEAD_DIM as u32);
     let shapes = proxima_tensor::infer(&program, &[]).expect("the synthetic program infers");
-    let packed_operands: omega::PackedOperands =
-        [(NodeId(0), omega::Codec::Q4K)].into_iter().collect();
-    let mut bound = proxima_tensor::bind(
+    let dense = Vec::new();
+    let leaf_formats = proxima_tensor::bind::LeafFormats::from_blocks(
+        &program,
+        &[q4k_block(&[]), QuantizedBlock::from(dense.as_slice())],
+    );
+    let mut bound = proxima_tensor::bind::bind_with_leaf_formats(
         &program,
         &shapes,
         &[sum],
+        &leaf_formats,
         proxima_numeric::NumericPolicy::default(),
     )
     .expect("the synthetic program binds");
-    proxima_tensor::correct_packed_matmul_layouts(&mut bound, &[NodeId(0)].into_iter().collect());
+    proxima_tensor::correct_packed_matmul_layouts(&mut bound);
     let resolved = bound
         .iter()
         .find(|op| op.node == sum)
         .expect("the reduce node is bound");
     let kernel = omega::emit(
         resolved,
-        &packed_operands,
         proxima_numeric::NumericPolicy::default(),
     )
     .expect("the synthetic program emits");
@@ -354,8 +362,8 @@ fn metal_decode_shaped_attention_matmul_stays_on_the_row_blocked_vector_path() {
          and paying tile setup for one column is a pure loss"
     );
     assert!(
-        kernel.source.contains("q4k_run8"),
+        kernel.source.contains("reduced_row0"),
         "decode-shaped attention matmul must take the row-blocked vector path \
-         (kernel source did not contain the row-blocked path's own q4k_run8 call)"
+         (kernel source did not contain the row-blocked path's own `reduced_row0` simd sum)"
     );
 }

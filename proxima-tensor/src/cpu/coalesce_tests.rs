@@ -86,7 +86,7 @@ fn operand_values(lcg: &mut Lcg, len: usize, integers: bool) -> Vec<f32> {
         .collect()
 }
 
-type OperandList = Vec<(NodeId, Layout, Option<Lookup>)>;
+type OperandList = Vec<crate::bind::BoundOperand>;
 type BufferTable = Vec<Option<Vec<f32>>>;
 
 struct Case {
@@ -125,7 +125,7 @@ fn operand_set(
     for index in 0..count {
         let kinds: Vec<AxisKind> = extents.iter().map(|_| pick_axis_kind(lcg)).collect();
         let (layout, len) = build_layout(extents, &kinds);
-        operands.push((NodeId(index as u32), layout, None));
+        operands.push((NodeId(index as u32), layout, None, None));
         buffers.push(Some(operand_values(lcg, len, integers)));
     }
     (operands, buffers)
@@ -149,6 +149,8 @@ fn elementwise_case(seed: u64, integers: bool) -> Case {
             dtype: DType::FLOAT32,
             extents,
             kind: BoundOpKind::Elementwise { body, operands },
+            reduce_admits_tree: false,
+            reduce_folds_as_tree: false,
         },
         buffers,
         output_len,
@@ -238,6 +240,8 @@ fn reduce_case_with(seed: u64, integers: bool, generic: Option<bool>) -> Case {
                 epilogue_broadcast_axes: smallvec![],
                 accumulator: DType::FLOAT32,
             },
+            reduce_admits_tree: false,
+            reduce_folds_as_tree: false,
         },
         buffers,
         output_len,
@@ -260,7 +264,7 @@ fn body_at(case: &Case, body: &ComposedBody, coordinate: &[u64]) -> f32 {
         .op
         .operands()
         .iter()
-        .map(|(node, layout, _)| {
+        .map(|(node, layout, _, _)| {
             let buffer = case.buffers[node.0 as usize]
                 .as_ref()
                 .expect("every operand node has a buffer");
@@ -317,12 +321,24 @@ fn run_executor(case: &Case) -> Vec<f32> {
     let mut output = vec![0.0f32; case.output_len];
     match &case.op.kind {
         BoundOpKind::Elementwise { .. } => {
-            run_elementwise_dispatch(&case.op, &case.buffers, None, &mut output, UNPLANNED_KERNEL_POLICY)
-                .expect("generated elementwise op runs");
+            run_elementwise_dispatch(
+                &case.op,
+                &case.buffers,
+                None,
+                &mut output,
+                UNPLANNED_KERNEL_POLICY,
+            )
+            .expect("generated elementwise op runs");
         }
         _ => {
-            run_reduce(&case.op, &case.buffers, &mut output, None, UNPLANNED_KERNEL_POLICY)
-                .expect("generated reduce op runs");
+            run_reduce(
+                &case.op,
+                &case.buffers,
+                &mut output,
+                None,
+                UNPLANNED_KERNEL_POLICY,
+            )
+            .expect("generated reduce op runs");
         }
     }
     output
@@ -332,12 +348,24 @@ fn run_executor_uncoalesced(case: &Case) -> Vec<f32> {
     let mut output = vec![0.0f32; case.output_len];
     match &case.op.kind {
         BoundOpKind::Elementwise { .. } => {
-            run_elementwise_dispatch_planned(&case.op, &case.buffers, None, &mut output, UNPLANNED_KERNEL_POLICY)
-                .expect("generated elementwise op runs uncoalesced");
+            run_elementwise_dispatch_planned(
+                &case.op,
+                &case.buffers,
+                None,
+                &mut output,
+                UNPLANNED_KERNEL_POLICY,
+            )
+            .expect("generated elementwise op runs uncoalesced");
         }
         _ => {
-            run_reduce_planned(&case.op, &case.buffers, &mut output, None, UNPLANNED_KERNEL_POLICY)
-                .expect("generated reduce op runs uncoalesced");
+            run_reduce_planned(
+                &case.op,
+                &case.buffers,
+                &mut output,
+                None,
+                UNPLANNED_KERNEL_POLICY,
+            )
+            .expect("generated reduce op runs uncoalesced");
         }
     }
     output
@@ -424,7 +452,7 @@ fn plain_elementwise(extents: Vec<u64>, strides: &[&[i64]]) -> BoundOp {
     let operands = strides
         .iter()
         .enumerate()
-        .map(|(index, axis_strides)| (NodeId(index as u32), layout(0, axis_strides), None))
+        .map(|(index, axis_strides)| (NodeId(index as u32), layout(0, axis_strides), None, None))
         .collect();
     BoundOp {
         node: NodeId(strides.len() as u32),
@@ -434,13 +462,15 @@ fn plain_elementwise(extents: Vec<u64>, strides: &[&[i64]]) -> BoundOp {
             body: multiply_body(),
             operands,
         },
+        reduce_admits_tree: false,
+        reduce_folds_as_tree: false,
     }
 }
 
 fn operand_strides(op: &BoundOp) -> Vec<Vec<i64>> {
     op.operands()
         .iter()
-        .map(|(_, layout, _)| layout.strides.to_vec())
+        .map(|(_, layout, _, _)| layout.strides.to_vec())
         .collect()
 }
 
@@ -538,8 +568,8 @@ fn mnk_matmul_fold(m: u64, n: u64, k: u64) -> BoundOp {
             init: ReduceInit::Zero,
             keep: Keep::Reduce,
             operands: vec![
-                (NodeId(0), layout(0, &[k_i, 0, 1]), None),
-                (NodeId(1), layout(0, &[0, 1, n_i]), None),
+                (NodeId(0), layout(0, &[k_i, 0, 1]), None, None),
+                (NodeId(1), layout(0, &[0, 1, n_i]), None, None),
             ],
             output_axes: smallvec![0, 1],
             out_layout: layout(0, &[n_i, 1, 0]),
@@ -549,6 +579,8 @@ fn mnk_matmul_fold(m: u64, n: u64, k: u64) -> BoundOp {
             epilogue_broadcast_axes: smallvec![],
             accumulator: DType::FLOAT32,
         },
+        reduce_admits_tree: false,
+        reduce_folds_as_tree: false,
     }
 }
 
@@ -643,9 +675,9 @@ fn delta_net_state_fold() -> BoundOp {
             init: ReduceInit::Zero,
             keep: Keep::Reduce,
             operands: vec![
-                (NodeId(0), state, None),
-                (NodeId(1), key, None),
-                (NodeId(2), gate, None),
+                (NodeId(0), state, None, None),
+                (NodeId(1), key, None, None),
+                (NodeId(2), gate, None, None),
             ],
             output_axes: smallvec![1, 2, 3],
             out_layout: layout(0, &[0, 16, 2, 1]),
@@ -655,6 +687,8 @@ fn delta_net_state_fold() -> BoundOp {
             epilogue_broadcast_axes: smallvec![],
             accumulator: DType::FLOAT32,
         },
+        reduce_admits_tree: false,
+        reduce_folds_as_tree: false,
     }
 }
 
@@ -722,7 +756,7 @@ fn with_bias_epilogue(op: &mut BoundOp, bias: Layout) {
     {
         *epilogue_body = bias_add_body();
         epilogue_operands.clear();
-        epilogue_operands.push((bias_node, bias, None));
+        epilogue_operands.push((bias_node, bias, None, None));
     }
 }
 
@@ -735,7 +769,7 @@ fn epilogue_strides(op: &BoundOp) -> Vec<Vec<i64>> {
     };
     epilogue_operands
         .iter()
-        .map(|(_, layout, _)| layout.strides.to_vec())
+        .map(|(_, layout, _, _)| layout.strides.to_vec())
         .collect()
 }
 
@@ -744,7 +778,8 @@ fn epilogue_strides(op: &BoundOp) -> Vec<Vec<i64>> {
 fn run_fold_with_epilogue(op: &BoundOp, buffers: &BufferTable, output_len: usize) -> Column {
     let mut output: Column = vec![Default::default(); output_len];
     run_reduce_planned(op, buffers, &mut output, None, UNPLANNED_KERNEL_POLICY).expect("fold runs");
-    apply_reduce_epilogue(op, buffers, &mut output, UNPLANNED_KERNEL_POLICY).expect("epilogue runs");
+    apply_reduce_epilogue(op, buffers, &mut output, UNPLANNED_KERNEL_POLICY)
+        .expect("epilogue runs");
     output
 }
 
@@ -892,8 +927,13 @@ fn vae_conv_fold(rows: u64) -> BoundOp {
     {
         *element_body = multiply_body();
         *operands = vec![
-            (NodeId(0), layout(0, &[4608, 0, 0, 512, 16, 1]), None),
-            (NodeId(1), layout(0, &[0, 73728, 4608, 512, 16, 1]), None),
+            (NodeId(0), layout(0, &[4608, 0, 0, 512, 16, 1]), None, None),
+            (
+                NodeId(1),
+                layout(0, &[0, 73728, 4608, 512, 16, 1]),
+                None,
+                None,
+            ),
         ];
         *output_axes = smallvec![0, 1, 2];
         *out_layout = layout(0, &[512, 16, 1, 0, 0, 0]);
@@ -974,9 +1014,9 @@ proptest! {
 fn contiguous_generic_reduce(reduce_op: ScalarOp, init: ReduceInit) -> Case {
     let mut lcg = Lcg(0x6e17_0003);
     let operands = vec![
-        (NodeId(0), layout(0, &[32, 1]), None),
-        (NodeId(1), layout(0, &[0, 1]), None),
-        (NodeId(2), layout(0, &[32, 1]), None),
+        (NodeId(0), layout(0, &[32, 1]), None, None),
+        (NodeId(1), layout(0, &[0, 1]), None, None),
+        (NodeId(2), layout(0, &[32, 1]), None, None),
     ];
     let op = BoundOp {
         node: NodeId(3),
@@ -996,6 +1036,8 @@ fn contiguous_generic_reduce(reduce_op: ScalarOp, init: ReduceInit) -> Case {
             epilogue_broadcast_axes: smallvec![],
             accumulator: DType::FLOAT32,
         },
+        reduce_admits_tree: false,
+        reduce_folds_as_tree: false,
     };
     Case {
         op,

@@ -11,8 +11,8 @@
 
 use proxima_numeric::tables::{IQ2XS_GRID, IQ3XXS_GRID, KSIGNS_IQ2XS};
 use proxima_numeric::{
-    BlockLayout, LevelFormat, LevelGeometry, LevelTable, NumericError, NumericFormat, Plane,
-    decode_blocks, encode_blocks,
+    BlockLayout, LevelFormat, LevelTable, NumericError, NumericFormat, Plane, decode_blocks,
+    encode_blocks,
 };
 
 const QK_K: usize = 256;
@@ -59,9 +59,7 @@ fn levels_of(format: NumericFormat) -> LevelFormat {
 }
 
 fn layout_of(format: NumericFormat) -> BlockLayout {
-    levels_of(format)
-        .packing()
-        .expect("a described format carries its exact packing")
+    levels_of(format).packing()
 }
 
 fn sign_plane_of(format: NumericFormat) -> Plane {
@@ -110,7 +108,10 @@ fn super_scale_claim(layout: &BlockLayout) -> Claim {
 fn claims_of(format: NumericFormat) -> Vec<Claim> {
     let layout = layout_of(format);
     let sign = sign_plane_of(format);
-    let sub = layout.sub.as_ref().expect("these formats have sub-block scales");
+    let sub = layout
+        .sub
+        .as_ref()
+        .expect("these formats have sub-block scales");
     let mut claims = Vec::new();
     match format {
         NumericFormat::Iq2Xs => {
@@ -224,8 +225,16 @@ fn iq2_xs_addresses_follow_dequantize_row_iq2_xs() {
         // ggml-quants.c:2546-2548: qs[4*ib32 + l] is one u16 per eight elements; grid index
         // qs & 511, sign index qs >> 9
         let word = (2 + 2 * (element / 8)) * 8;
-        assert_eq!(layout.element.low.address(element), word, "grid low of {element}");
-        assert_eq!(high.address(element), word + 8, "grid ninth bit of {element}");
+        assert_eq!(
+            layout.element.low.address(element),
+            word,
+            "grid low of {element}"
+        );
+        assert_eq!(
+            high.address(element),
+            word + 8,
+            "grid ninth bit of {element}"
+        );
         assert_eq!(sign.address(element), word + 9, "sign index of {element}");
     }
     for sub_block in 0..16 {
@@ -235,7 +244,10 @@ fn iq2_xs_addresses_follow_dequantize_row_iq2_xs() {
             (66 + sub_block / 2) * 8 + 4 * (sub_block % 2)
         );
     }
-    assert_eq!((sub.scale.bias, sub.scale_multiplier, sub.count), (-1, 2, 16));
+    assert_eq!(
+        (sub.scale.bias, sub.scale_multiplier, sub.count),
+        (-1, 2, 16)
+    );
 }
 
 #[test]
@@ -250,10 +262,18 @@ fn iq3_xxs_addresses_follow_dequantize_row_iq3_xxs() {
         // of each group, qs advancing 8 per ib32, so one grid byte per four elements
         let (ib32, group, half) = (element / 32, element / 8 % 4, element / 4 % 2);
         let grid_byte = 2 + 8 * ib32 + 2 * group + half;
-        assert_eq!(layout.element.low.address(element), grid_byte * 8, "grid of {element}");
+        assert_eq!(
+            layout.element.low.address(element),
+            grid_byte * 8,
+            "grid of {element}"
+        );
         // ggml-quants.c:2601, 2605: aux32 at scales_and_signs + 4*ib32, sign index at bit 7*l
         let aux_bit = (2 + QK_K / 4 + 4 * ib32) * 8;
-        assert_eq!(sign.address(element), aux_bit + 7 * group, "sign index of {element}");
+        assert_eq!(
+            sign.address(element),
+            aux_bit + 7 * group,
+            "sign index of {element}"
+        );
     }
     for sub_block in 0..8 {
         // ggml-quants.c:2603: aux32 >> 28
@@ -262,7 +282,10 @@ fn iq3_xxs_addresses_follow_dequantize_row_iq3_xxs() {
             (2 + QK_K / 4 + 4 * sub_block) * 8 + 28
         );
     }
-    assert_eq!((sub.scale.bias, sub.scale_multiplier, sub.count), (-1, 2, 8));
+    assert_eq!(
+        (sub.scale.bias, sub.scale_multiplier, sub.count),
+        (-1, 2, 8)
+    );
 }
 
 #[test]
@@ -277,7 +300,10 @@ fn level_maps_are_the_trained_tables_and_the_stated_constants() {
         panic!("iq2_xs is a signed byte grid");
     };
     // dequantize_row_iq2_xs :2544-2545: * 0.25 on (0.5 + nibble) -> 2^-3 on (2 * nibble + 1)
-    assert_eq!((grid, sign_table, unit_shift), (&IQ2XS_GRID[..], Some(&KSIGNS_IQ2XS[..]), 3));
+    assert_eq!(
+        (grid, sign_table, unit_shift),
+        (&IQ2XS_GRID[..], Some(&KSIGNS_IQ2XS[..]), 3)
+    );
 
     let LevelTable::SignedGrid {
         grid,
@@ -338,8 +364,9 @@ fn no_level_table_variant_is_named_after_a_format() {
         if let NumericFormat::Levels(levels) = format {
             level_formats += 1;
             assert!(describes_its_codes(&levels.levels), "{format:?}");
-            assert!(
-                matches!(levels.geometry, LevelGeometry::Packed(_)),
+            assert_eq!(
+                levels.layout.elements,
+                levels.elements(),
                 "{format:?} carries its packing"
             );
         }
@@ -363,22 +390,30 @@ fn control_one_changed_offset_fails_the_member_comparison() {
         for bit in &mut target.bits {
             *bit += shift;
         }
-        assert!(mismatch(format, &claims).is_some(), "{format:?} {plane} moved by {shift}");
+        assert!(
+            mismatch(format, &claims).is_some(),
+            "{format:?} {plane} moved by {shift}"
+        );
     }
     for format in TWO {
-        assert_eq!(mismatch(format, &claims_of(format)), None, "{format:?} untouched");
+        assert_eq!(
+            mismatch(format, &claims_of(format)),
+            None,
+            "{format:?} untouched"
+        );
     }
 }
 
 #[test]
-fn the_crate_describes_these_formats_without_decoding_or_encoding_them() {
+fn the_walker_decodes_these_formats_and_the_crate_does_not_encode_them() {
     let mut values = [0.0_f32; QK_K];
     for format in TWO {
         let mut bytes = vec![0_u8; usize::from(format.bytes_per_block())];
-        assert!(matches!(
+        assert_eq!(
             decode_blocks(&format, &bytes, &mut values),
-            Err(NumericError::NoDecoder { .. })
-        ));
+            Ok(1),
+            "{format:?}"
+        );
         assert!(matches!(
             encode_blocks(&format, &values, &mut bytes),
             Err(NumericError::UnsupportedEncode { .. })
@@ -390,6 +425,6 @@ fn the_crate_describes_these_formats_without_decoding_or_encoding_them() {
 fn block_layout_is_none_for_the_two_but_their_packing_is_kept() {
     for format in TWO {
         assert_eq!(format.block_layout(), None, "{format:?}");
-        assert!(levels_of(format).packing().is_some(), "{format:?}");
+        assert_eq!(levels_of(format).packing(), layout_of(format), "{format:?}");
     }
 }

@@ -20,6 +20,9 @@
 //! so the `no_std` tier is unfused: it mirrors a build that cannot emit an `fma`, never a software
 //! `fma` that would be slower than the mul and add it replaces.
 //!
+//! The encoder does not take this target rule: [`fma`] is one correctly rounded multiply-add on
+//! every host, so the bytes the encoder writes do not depend on the build target.
+//!
 //! Teaching pointer: [`crate::block_codec`] applies [`mul_add`] to every layout with a min, and
 //! `proxima-gguf`'s `q4_1`, `q5_1` dequantizers apply it too; `q2_k`, `q4_k`, `q5_k` compute
 //! [`min_term`] once per sub-block and [`scaled_sub`] per element. The incumbent ports and the
@@ -90,6 +93,34 @@ pub const FUSED: bool = rule::FUSED;
 #[inline(always)]
 pub fn mul_add(factor: f32, scale: f32, min: f32) -> f32 {
     rule::mul_add(factor, scale, min)
+}
+
+/// The encoder's multiply-add: `factor * scale + min` with one rounding on every target and in every
+/// feature tier, where [`mul_add`] is the decode's target rule.
+///
+/// The encode's reference is one build (llama.cpp f1ea2062, clang -O3 on aarch64), whose fused sites
+/// are `fmadd`. A host with no FMA instruction still computes that expression: `libm::fmaf`
+/// (rust-lang/libm, MIT, a port of musl's round-to-odd `fmaf`) is correctly rounded, takes `fmadd`
+/// on aarch64 and `vfmadd` where x86 reports FMA at run time, and is `core`-only, so the `no_std`
+/// tier encodes the same bytes. Encode is offline quantization: a software path costs time, not bytes.
+pub use libm::fmaf as fma;
+
+/// `total + factor * scale`, never fused: the in-order sum of a product that llama.cpp's loop
+/// vectorizer turns into a vector multiply and a scalar add per lane.
+///
+/// `make_qkx2_quants` (ggml-quants.c:799) accumulates `best_error += w * diff` over the whole
+/// sub-block (:833), and `sum_l += w*l`, `sum_l2 += w*l*l`, `sum_xl += w*l*x[i]` (:847-849). The
+/// shipped build vectorizes those loops (`fmul.4s` of the products, then one `fadd` per element in
+/// element order, in `quantize_row_q4_K_ref` of `libggml-base`), so no `fmadd` ever sees them, while
+/// the loops it leaves scalar (`sum_x2`, `sum_x`, the refit's `cur_error`) keep theirs and take
+/// [`mul_add`]. Written with the operators, not with a spelled scalar, so it is the same on every
+/// target, fused or not.
+#[inline(always)]
+pub fn accumulate<Real>(total: Real, factor: Real, scale: Real) -> Real
+where
+    Real: core::ops::Mul<Output = Real> + core::ops::Add<Output = Real>,
+{
+    total + factor * scale
 }
 
 /// The K formats' `m1 = min * sub_min`, once per sub-block, in the form [`scaled_sub`] consumes:
@@ -171,6 +202,68 @@ mod tests {
         if FUSED && cfg!(target_arch = "aarch64") {
             assert_eq!(result.to_bits(), 0xffed_c000);
         }
+    }
+
+    #[test]
+    fn accumulate_rounds_the_product_first_where_mul_add_does_not_on_a_fused_target() {
+        let factor = black_box(1.000_244_1);
+        let total = black_box(-1.000_488_3);
+        let accumulated = accumulate(total, factor, factor);
+        let contracted = mul_add(factor, factor, total);
+        assert_eq!(accumulated.to_bits(), 0);
+        if FUSED {
+            assert_eq!(contracted.to_bits(), 0x3380_0000);
+        }
+    }
+
+    #[test]
+    fn the_encoder_multiply_add_rounds_once_where_the_split_form_rounds_twice() {
+        let factor = black_box(1.000_244_1);
+        let total = black_box(-1.000_488_3);
+        assert_eq!(fma(factor, factor, total).to_bits(), 0x3380_0000);
+        assert_eq!(accumulate(total, factor, factor).to_bits(), 0);
+    }
+
+    #[test]
+    fn the_encoder_multiply_add_equals_the_std_fma_on_ties_subnormals_overflow_nan_and_signed_zero() {
+        let zero = black_box(0.0);
+        let edges = [
+            zero,
+            -zero,
+            1.0,
+            -1.0,
+            0.5,
+            3.0,
+            1.175_494_4e-38,
+            1.0e-45,
+            -1.0e-45,
+            5.6e-45,
+            3.402_823_5e38,
+            -3.402_823_5e38,
+            1.192_092_9e-7,
+            1.0 + 1.192_092_9e-7,
+            16_777_217.0,
+            1.0 / zero,
+            -1.0 / zero,
+            zero / zero,
+            1.000_244_1,
+            -1.000_488_3,
+            5.960_464_5e-8,
+            -5.960_464_5e-8,
+        ];
+        let mut compared = 0;
+        for &factor in &edges {
+            for &scale in &edges {
+                for &min in &edges {
+                    let ours = fma(black_box(factor), black_box(scale), black_box(min));
+                    let reference = factor.mul_add(scale, min);
+                    let both_nan = ours.is_nan() && reference.is_nan();
+                    assert!(both_nan || ours.to_bits() == reference.to_bits(), "{factor} {scale} {min}");
+                    compared += 1;
+                }
+            }
+        }
+        assert_eq!(compared, edges.len().pow(3));
     }
 
     #[test]

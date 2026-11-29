@@ -99,6 +99,8 @@ pub mod error;
 mod grid;
 #[cfg(feature = "alloc")]
 mod identity;
+#[cfg(feature = "alloc")]
+pub use identity::operand_format_token;
 #[cfg(feature = "cuda-driver")]
 pub mod kernel_cache_config;
 #[cfg(feature = "alloc")]
@@ -125,6 +127,8 @@ pub use op_timing::OpGpuTiming;
 #[cfg(all(test, feature = "cuda", feature = "wgpu-backend",))]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod layout_text_tests;
+#[cfg(test)]
+mod fixture_format;
 #[cfg(feature = "alloc")]
 pub mod msl;
 #[cfg(feature = "onnx-door")]
@@ -157,7 +161,7 @@ pub use cuda_driver::CudaPlan;
 pub use cuda_driver::{CudaDeviceSnapshot, CudaDriver, CudaDriverError};
 pub use error::EmitError;
 #[cfg(feature = "alloc")]
-pub use lowering::{OperandDtypes, operand_dtype, operand_dtypes};
+pub use lowering::{OperandDtypes, lower, operand_dtype, operand_dtypes};
 #[cfg(all(feature = "metal", feature = "instrument", target_os = "macos"))]
 pub use metal::{
     CapturedDispatch, execute_plan_timed, flush_gpu_caches, pipeline_cache_keys,
@@ -192,7 +196,7 @@ pub use metal::{
 };
 #[cfg(all(feature = "alloc", feature = "metal-attn-variants"))]
 pub use msl::{
-    AttentionDecomposition, AttentionDispatchManifest, AttentionKvReuse, AttentionKvStorage,
+    AttentionDecomposition, AttentionDispatchManifest, AttentionKvReuse,
     AttentionMmaPrecision, AttentionPrefetch, AttentionQueryParallelism, AttentionSimdTopology,
     AttentionSimdgroupCount, AttentionTileHeight, AttentionVariant, emit_with_attention_variant,
     inspect_attention_variant,
@@ -200,7 +204,7 @@ pub use msl::{
 #[cfg(feature = "alloc")]
 pub use msl::{
     BFLOAT16_BLOCK_BYTES, BFLOAT16_BLOCK_ELEMENTS, Binding, CachedAttentionForm, Codec, EmitKnobs,
-    FLOAT16_BLOCK_BYTES, FLOAT16_BLOCK_ELEMENTS, GridSpec, Kernel, PackedOperands, Q2K_BLOCK_BYTES,
+    FLOAT16_BLOCK_BYTES, FLOAT16_BLOCK_ELEMENTS, GridSpec, Kernel, Q2K_BLOCK_BYTES,
     Q2K_BLOCK_ELEMENTS, Q2K_UNPACK_MSL, Q3K_BLOCK_BYTES, Q3K_PAIR_DOT_MSL, Q3K_UNPACK_MSL,
     Q4_0_BLOCK_BYTES, Q4_0_BLOCK_ELEMENTS, Q4K_BLOCK_BYTES, Q4K_BLOCK_ELEMENTS, Q4K_UNPACK_MSL,
     Q5_0_BLOCK_BYTES, Q5_0_BLOCK_ELEMENTS, Q5_1_BLOCK_BYTES, Q5_1_BLOCK_ELEMENTS, Q5K_BLOCK_BYTES,
@@ -217,7 +221,7 @@ pub use wgpu_driver::{
     plan_named as plan_named_wgpu, probe as probe_wgpu,
 };
 #[cfg(feature = "wgpu-backend")]
-pub use wgsl::{WORKGROUP_SIZE, WgslCaps, WgslKernel, emit_wgsl, emit_wgsl_with_policy};
+pub use wgsl::{WORKGROUP_SIZE, WgslCaps, WgslKernel, emit_wgsl};
 #[cfg(test)]
 #[cfg(feature = "cuda-driver")]
 mod int8_emit_snapshot;

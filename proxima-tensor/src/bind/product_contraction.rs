@@ -36,7 +36,7 @@ pub fn is_product_of(body: &ComposedBody, first: u16, second: u16) -> bool {
 /// How many of the op's operands read through a gather.
 #[must_use]
 pub fn gathered_operand_count(bound: &BoundOp) -> usize {
-    bound.operands().iter().filter(|(_, _, gather)| gather.is_some()).count()
+    bound.operands().iter().filter(|(_, _, gather, _)| gather.is_some()).count()
 }
 
 fn is_plain_product(body: &ComposedBody) -> bool {

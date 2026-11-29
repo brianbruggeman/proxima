@@ -70,9 +70,9 @@
 pub mod cuda;
 #[cfg(feature = "cuda-driver")]
 pub mod hip;
+mod stage_totals;
 #[cfg(feature = "wgpu-backend")]
 pub mod wgpu;
-mod stage_totals;
 pub use stage_totals::{
     StagePhases, StageTotals, record_block_copied, record_pipeline_compile, record_stage_phases,
     stage_totals,
@@ -86,22 +86,25 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::OnceLock;
 use std::time::Instant;
 
+use proxima_numeric::{NumericFormat, NumericPolicy};
 #[cfg(feature = "cpu")]
 use proxima_tensor::cpu::CpuStepPlan;
 use proxima_tensor::cpu::ExpertSource;
 use proxima_tensor::{Evaluated, Executes, NodeId, Op, QuantizedBlock, TensorError};
-use proxima_numeric::{NumericFormat, NumericPolicy};
 
+#[cfg(feature = "wgpu-backend")]
+use crate::bind_plan::{BindConfig, bind_lowered, configured_policy};
 #[cfg(feature = "cpu")]
 use crate::lowering::Codec;
+#[cfg(feature = "wgpu-backend")]
+use proxima_tensor::bind::LeafFormats;
 #[cfg(feature = "cpu")]
 use proxima_tensor::config::TensorExecutionConfig;
 #[cfg(feature = "cpu")]
 use proxima_tensor::cpu::{
-    BufferPools, cpu_tensor_reserved_bytes,
-    evaluate_quantized_named_with_config,
+    BufferPools, cpu_tensor_reserved_bytes, evaluate_quantized_named_with_config,
 };
-#[cfg(feature = "cpu")]
+#[cfg(any(feature = "cpu", feature = "wgpu-backend"))]
 use proxima_tensor::resolve_named_blocks;
 
 #[cfg(feature = "cuda-driver")]
@@ -286,9 +289,11 @@ impl GpuDriver {
             #[cfg(feature = "cuda-driver")]
             GpuDriver::Cuda => crate::cuda::executes(&crate::cuda::target::Target::CUDA),
             #[cfg(feature = "cuda-driver")]
-            GpuDriver::Hip { wave, .. } => crate::cuda::executes(&crate::cuda::target::Target::hip_wave(
-                wave.map_or(crate::cuda::HIP_WAVE64, crate::cuda::HipWave::lanes),
-            )),
+            GpuDriver::Hip { wave, .. } => {
+                crate::cuda::executes(&crate::cuda::target::Target::hip_wave(
+                    wave.map_or(crate::cuda::HIP_WAVE64, crate::cuda::HipWave::lanes),
+                ))
+            }
         }
     }
 
@@ -355,10 +360,16 @@ impl GpuDriver {
         self.admits_kv_cache(key, value)?;
         #[cfg(feature = "cuda")]
         if !matches!(self, GpuDriver::Metal) {
-            let dialect = crate::cuda_encode::CudaEncode { target: crate::cuda::target::Target::CUDA };
+            let dialect = crate::cuda_encode::CudaEncode {
+                target: crate::cuda::target::Target::CUDA,
+            };
             return [key, value].into_iter().try_for_each(|format| {
-                crate::encode_render::encode_kernel_refusal(&dialect, format)
-                    .map_err(|reason| format!("the {} driver cannot encode a {format:?} cache: {reason}", self.name()))
+                crate::encode_render::encode_kernel_refusal(&dialect, format).map_err(|reason| {
+                    format!(
+                        "the {} driver cannot encode a {format:?} cache: {reason}",
+                        self.name()
+                    )
+                })
             });
         }
         Ok(())
@@ -381,7 +392,9 @@ impl GpuDriver {
     /// [`plan_pads_kv`] plus [`GpuDriver::executes`].
     #[must_use]
     pub fn renders_fused_cached_attention(self) -> bool {
-        self.executes().forms.contains(proxima_tensor::Form::CachedAttention)
+        self.executes()
+            .forms
+            .contains(proxima_tensor::Form::CachedAttention)
     }
 
     /// Whether this driver's cached attention reads a K cache stored as `key` and a V cache
@@ -397,8 +410,14 @@ impl GpuDriver {
                 .map_err(|error| error.to_string());
         }
         #[cfg(feature = "cuda")]
-        return crate::cuda_cached_attention::cached_attention_kv_admits(key, value)
-            .map_err(|reason| format!("the {} driver's cached attention does not read this cache: {reason}", self.name()));
+        return crate::cuda_cached_attention::cached_attention_kv_admits(key, value).map_err(
+            |reason| {
+                format!(
+                    "the {} driver's cached attention does not read this cache: {reason}",
+                    self.name()
+                )
+            },
+        );
         #[cfg(not(feature = "cuda"))]
         [key, value]
             .into_iter()
@@ -871,10 +890,7 @@ fn ordered_candidates(
     let candidates = candidates
         .into_iter()
         .chain([(Engine::Gpu, Some(GpuDriver::Cuda))])
-        .chain(
-            auto_hip_driver(config)
-                .map(|driver| (Engine::Gpu, Some(driver))),
-        )
+        .chain(auto_hip_driver(config).map(|driver| (Engine::Gpu, Some(driver))))
         .collect();
     let mut candidates: Vec<_> = candidates;
     let engine = config.engine.parse()?;
@@ -1015,8 +1031,10 @@ fn plan_configured_gpu(
         GpuDriver::Wgpu => {
             #[cfg(feature = "wgpu-backend")]
             {
+                let blocks = resolve_named_blocks(program, named)
+                    .map_err(|error| map_wgpu_configuration_error(error.into()))?;
                 Ok(Plan::Wgpu(Box::new(
-                    wgpu_driver::plan_named_with_config(config, program, symbols, named, outputs)
+                    plan_wgpu_configured(config, program, symbols, &blocks, outputs)
                         .map_err(map_wgpu_configuration_error)?,
                 )))
             }
@@ -1035,7 +1053,9 @@ fn plan_configured_gpu(
                 .map_err(map_cuda_configuration_error)?,
         ))),
         #[cfg(feature = "cuda-driver")]
-        GpuDriver::Hip { wave, .. } => Ok(Plan::Rocm(plan_hip(config, wave, program, symbols, named, outputs)?)),
+        GpuDriver::Hip { wave, .. } => Ok(Plan::Rocm(plan_hip(
+            config, wave, program, symbols, named, outputs,
+        )?)),
     }
 }
 
@@ -1161,9 +1181,17 @@ fn fill_candidate_identity(
     measurement: &mut CandidateMeasurement,
 ) -> Result<(), BackendError> {
     let shapes = proxima_tensor::infer(program, symbols)?;
-    let packed = crate::lowering::PackedOperands::new();
-    let bind_config = crate::bind_plan::BindConfig::new(config.numeric, config.allow_fusion, &packed);
-    let resolved = crate::bind_plan::bind_plan(program, &shapes, outputs, &bind_config, &plan_executes(plan))?.resolved;
+    let formats = proxima_tensor::bind::LeafFormats::none();
+    let bind_config =
+        crate::bind_plan::BindConfig::new(config.numeric, config.allow_fusion, &formats);
+    let resolved = crate::bind_plan::bind_plan(
+        program,
+        &shapes,
+        outputs,
+        &bind_config,
+        &plan_executes(plan),
+    )?
+    .resolved;
     measurement.resolved_op_count = resolved.len();
     measurement.kernel_identities = resolved
         .iter()
@@ -1423,9 +1451,15 @@ pub fn plan_named(
                     plan_named_cuda(_program, _symbols, _named, _outputs, _numeric_policy)
                 }
                 #[cfg(feature = "cuda-driver")]
-                GpuDriver::Hip { wave, device } => {
-                    plan_named_hip(wave, device, _program, _symbols, _named, _outputs, _numeric_policy)
-                }
+                GpuDriver::Hip { wave, device } => plan_named_hip(
+                    wave,
+                    device,
+                    _program,
+                    _symbols,
+                    _named,
+                    _outputs,
+                    _numeric_policy,
+                ),
             }
         }
     }
@@ -1484,10 +1518,15 @@ pub fn execute_plan_named_with_resident_names(
         Plan::Cpu(cpu_plan) => execute_plan_named_cpu(cpu_plan, _named, _expert_sources),
         #[cfg(all(feature = "metal", target_os = "macos"))]
         Plan::Metal(metal_plan) => match _expert_sources {
-            Some(sources) if !sources.is_empty() => Ok(
-                metal::execute_plan_named_with_expert_sources(metal_plan, _named, sources)?,
-            ),
-            _ => execute_plan_named_metal(metal_plan, _named),
+            Some(sources) if !sources.is_empty() => {
+                if let Some(names) = _resident_names {
+                    metal_plan.mark_resident(names);
+                }
+                Ok(metal::execute_plan_named_with_expert_sources(
+                    metal_plan, _named, sources,
+                )?)
+            }
+            _ => execute_plan_named_metal(metal_plan, _named, _resident_names),
         },
         #[cfg(feature = "wgpu-backend")]
         Plan::Wgpu(wgpu_plan) => {
@@ -1737,7 +1776,11 @@ pub fn cuda_refit_counters(plan: &Plan) -> Option<[u64; 5]> {
         #[cfg(feature = "cuda-driver")]
         Plan::Rocm(rocm_plan) => Some(rocm_plan.refit_counters()),
         // only reachable while a variant this arm is not naming exists
-        #[cfg(any(all(feature = "metal", target_os = "macos"), feature = "cpu", feature = "wgpu-backend"))]
+        #[cfg(any(
+            all(feature = "metal", target_os = "macos"),
+            feature = "cpu",
+            feature = "wgpu-backend"
+        ))]
         _ => None,
     }
 }
@@ -1754,7 +1797,11 @@ pub fn cuda_replace_kernel_source(plan: &mut Plan, position: usize, source: Stri
         #[cfg(feature = "cuda-driver")]
         Plan::Rocm(rocm_plan) => rocm_plan.replace_kernel_source(position, source),
         // only reachable while a variant this arm is not naming exists
-        #[cfg(any(all(feature = "metal", target_os = "macos"), feature = "cpu", feature = "wgpu-backend"))]
+        #[cfg(any(
+            all(feature = "metal", target_os = "macos"),
+            feature = "cpu",
+            feature = "wgpu-backend"
+        ))]
         _ => false,
     }
 }
@@ -1767,7 +1814,11 @@ pub fn cuda_kernel_launches(plan: &Plan) -> Option<Vec<String>> {
         #[cfg(feature = "cuda-driver")]
         Plan::Rocm(rocm_plan) => Some(rocm_plan.kernel_launches()),
         // only reachable while a variant this arm is not naming exists
-        #[cfg(any(all(feature = "metal", target_os = "macos"), feature = "cpu", feature = "wgpu-backend"))]
+        #[cfg(any(
+            all(feature = "metal", target_os = "macos"),
+            feature = "cpu",
+            feature = "wgpu-backend"
+        ))]
         _ => None,
     }
 }
@@ -1780,7 +1831,11 @@ pub fn cuda_kernel_identities(plan: &Plan) -> Option<Vec<String>> {
         #[cfg(feature = "cuda-driver")]
         Plan::Rocm(rocm_plan) => Some(rocm_plan.kernel_identities()),
         // only reachable while a variant this arm is not naming exists
-        #[cfg(any(all(feature = "metal", target_os = "macos"), feature = "cpu", feature = "wgpu-backend"))]
+        #[cfg(any(
+            all(feature = "metal", target_os = "macos"),
+            feature = "cpu",
+            feature = "wgpu-backend"
+        ))]
         _ => None,
     }
 }
@@ -2100,8 +2155,11 @@ fn plan_named_cpu(
         validated_weight_nodes: None,
         step: CpuStepPlan::new(),
         exact_activations: false,
-        execution_config: (numeric_policy != NumericPolicy::default())
-            .then(|| TensorExecutionConfig::builder().numeric(numeric_policy).build()),
+        execution_config: (numeric_policy != NumericPolicy::default()).then(|| {
+            TensorExecutionConfig::builder()
+                .numeric(numeric_policy)
+                .build()
+        }),
         input_contract: Vec::new(),
     })))
 }
@@ -2130,7 +2188,9 @@ fn plan_named_cpu_exact(
         outputs: outputs.to_vec(),
         free_buffers: BufferPools::default(),
         validated_weight_nodes: None,
-        step: CpuStepPlan::with_numeric_policy(NumericPolicy::bit_exact().with_flash_narrowing(flash_narrowing)),
+        step: CpuStepPlan::with_numeric_policy(
+            NumericPolicy::bit_exact().with_flash_narrowing(flash_narrowing),
+        ),
         exact_activations: true,
         execution_config: None,
         input_contract: Vec::new(),
@@ -2162,7 +2222,13 @@ pub fn plan_named_exact(
         Engine::Cpu => {
             #[cfg(feature = "cpu")]
             {
-                plan_named_cpu_exact(_program, _symbols, _named, _outputs, _numeric_policy.flash_narrowing)
+                plan_named_cpu_exact(
+                    _program,
+                    _symbols,
+                    _named,
+                    _outputs,
+                    _numeric_policy.flash_narrowing,
+                )
             }
             #[cfg(not(feature = "cpu"))]
             {
@@ -2264,9 +2330,13 @@ fn plan_named_metal(
 
 #[cfg(all(feature = "metal", target_os = "macos"))]
 fn execute_plan_named_metal(
-    plan: &metal::Plan,
+    plan: &mut metal::Plan,
     named: &[(&str, QuantizedBlock<'_>)],
+    resident_names: Option<&BTreeSet<&str>>,
 ) -> Result<Evaluated, BackendError> {
+    if let Some(names) = resident_names {
+        plan.mark_resident(names);
+    }
     let evaluated = metal::execute_plan_named_with_placements(plan, named, &[], &[])
         .map_err(map_metal_configuration_error)?;
     Ok(evaluated)
@@ -2280,9 +2350,61 @@ fn plan_named_wgpu(
     outputs: &[NodeId],
     numeric_policy: NumericPolicy,
 ) -> Result<Plan, BackendError> {
-    let plan =
-        wgpu_driver::plan_named_with_policy(program, symbols, named, outputs, numeric_policy)?;
+    let blocks = resolve_named_blocks(program, named).map_err(WgpuError::from)?;
+    let plan = plan_wgpu_blocks(program, symbols, &blocks, outputs, numeric_policy, None)?;
     Ok(Plan::Wgpu(Box::new(plan)))
+}
+
+/// The WGSL planning sequence both the entry and `wgpu_driver`'s public planners run: probe the
+/// adapter for the device facts, bind and lower against them, then hand the lowered program to
+/// the driver, which only renders and runs.
+#[cfg(feature = "wgpu-backend")]
+pub(crate) fn plan_wgpu_blocks(
+    program: &[Op],
+    symbols: &[u64],
+    blocks: &[QuantizedBlock<'_>],
+    outputs: &[NodeId],
+    numeric_policy: NumericPolicy,
+    config: Option<&RuntimeConfig>,
+) -> Result<wgpu_driver::WgpuPlan, WgpuError> {
+    // the grant has no cached attention or reduce epilogue, so the entry binds the plain algebra
+    let allow_fusion = config.is_none_or(|value| value.allow_fusion);
+    let (adapter, caps) = wgpu_driver::probe_adapter()?;
+    let facts = wgpu_driver::executes_for_caps(&caps);
+    let no_formats = LeafFormats::none();
+    let bind_config = BindConfig::new(numeric_policy, allow_fusion, &no_formats);
+    let lowered = bind_lowered(
+        program,
+        symbols,
+        blocks,
+        outputs,
+        &bind_config,
+        &facts,
+        |shapes| wgpu_driver::check_block_contract(program, blocks, shapes),
+    )?;
+    wgpu_driver::plan_lowered(program, blocks, config, &adapter, caps, lowered)
+}
+
+#[cfg(feature = "wgpu-backend")]
+pub(crate) fn plan_wgpu_configured(
+    config: &RuntimeConfig,
+    program: &[Op],
+    symbols: &[u64],
+    blocks: &[QuantizedBlock<'_>],
+    outputs: &[NodeId],
+) -> Result<wgpu_driver::WgpuPlan, WgpuError> {
+    plan_wgpu_blocks(
+        program,
+        symbols,
+        blocks,
+        outputs,
+        configured_policy(
+            config.numeric,
+            config.dense_mma_input_layout,
+            &wgpu_driver::executes(),
+        ),
+        Some(config),
+    )
 }
 
 #[cfg(feature = "wgpu-backend")]
@@ -2466,7 +2588,9 @@ pub fn execute_plan_named_cuda_op_timed(
             .execute_named_op_timed(named, resident_names)
             .map_err(map_cuda_configuration_error)?),
         #[allow(unreachable_patterns)]
-        _ => Err(BackendError::NotImplemented { backend: "non-cuda" }),
+        _ => Err(BackendError::NotImplemented {
+            backend: "non-cuda",
+        }),
     }
 }
 
@@ -2487,7 +2611,11 @@ pub fn carry_cuda_state(plan: &mut Plan, pairs: &[(NodeId, NodeId)]) -> bool {
 /// `cached_rows` is the valid row count of the host block at the first upload. Returns whether
 /// the plan carries them; every other backend returns `false`.
 #[cfg(feature = "cuda-driver")]
-pub fn carry_cuda_rows(plan: &mut Plan, pairs: &[(NodeId, NodeId, NumericFormat)], cached_rows: u64) -> bool {
+pub fn carry_cuda_rows(
+    plan: &mut Plan,
+    pairs: &[(NodeId, NodeId, NumericFormat)],
+    cached_rows: u64,
+) -> bool {
     match plan {
         Plan::Cuda(cuda_plan) => cuda_plan.carry_rows(pairs, cached_rows),
         #[cfg(feature = "cuda-driver")]
@@ -2509,7 +2637,11 @@ pub fn drain_cuda_appended_rows(plan: &mut Plan) -> Result<Vec<(NodeId, Vec<f32>
         #[cfg(feature = "cuda-driver")]
         Plan::Rocm(rocm_plan) => Ok(rocm_plan.drain_appended_rows()?),
         // only reachable while a variant this arm is not naming exists
-        #[cfg(any(all(feature = "metal", target_os = "macos"), feature = "cpu", feature = "wgpu-backend"))]
+        #[cfg(any(
+            all(feature = "metal", target_os = "macos"),
+            feature = "cpu",
+            feature = "wgpu-backend"
+        ))]
         _ => Ok(Vec::new()),
     }
 }
@@ -2526,7 +2658,11 @@ pub fn accept_cuda_rows(plan: &mut Plan, kept: u64) -> Result<(), BackendError> 
         #[cfg(feature = "cuda-driver")]
         Plan::Rocm(rocm_plan) => rocm_plan.accept_rows(kept)?,
         // only reachable while a variant this arm is not naming exists
-        #[cfg(any(all(feature = "metal", target_os = "macos"), feature = "cpu", feature = "wgpu-backend"))]
+        #[cfg(any(
+            all(feature = "metal", target_os = "macos"),
+            feature = "cpu",
+            feature = "wgpu-backend"
+        ))]
         _ => {}
     }
     Ok(())
@@ -2541,7 +2677,11 @@ pub fn park_cuda_carried(plan: &mut Plan) {
         #[cfg(feature = "cuda-driver")]
         Plan::Rocm(rocm_plan) => rocm_plan.park_carried(),
         // only reachable while a variant this arm is not naming exists
-        #[cfg(any(all(feature = "metal", target_os = "macos"), feature = "cpu", feature = "wgpu-backend"))]
+        #[cfg(any(
+            all(feature = "metal", target_os = "macos"),
+            feature = "cpu",
+            feature = "wgpu-backend"
+        ))]
         _ => {}
     }
 }
@@ -2590,13 +2730,13 @@ mod attention_sink_tests;
 mod tests {
     use std::collections::BTreeMap;
 
-    use proxima_tensor::NodeId;
-    use proxima_tensor::cpu::ExpertSource;
     use proxima_numeric::NumericFormat;
     #[cfg(all(feature = "metal", target_os = "macos"))]
-    use proxima_tensor::{Extent, IndexMap, Op, QuantizedBlock, ScalarOp, append, projection};
-    #[cfg(all(feature = "metal", target_os = "macos"))]
     use proxima_numeric::{DType, NumericPolicy};
+    use proxima_tensor::NodeId;
+    use proxima_tensor::cpu::ExpertSource;
+    #[cfg(all(feature = "metal", target_os = "macos"))]
+    use proxima_tensor::{Extent, IndexMap, Op, QuantizedBlock, ScalarOp, append, projection};
 
     #[cfg(all(feature = "metal", target_os = "macos"))]
     use super::MetalError;
@@ -2621,7 +2761,10 @@ mod tests {
     #[cfg(feature = "cuda-driver")]
     #[test]
     fn cuda_and_hip_admit_what_the_cached_attention_render_reads_and_name_the_refusal() {
-        let hip = GpuDriver::Hip { wave: None, device: 0 };
+        let hip = GpuDriver::Hip {
+            wave: None,
+            device: 0,
+        };
         for driver in [GpuDriver::Cuda, hip] {
             for format in NumericFormat::every() {
                 let reads = format.is_identity_of(&NumericFormat::default())
@@ -2630,7 +2773,10 @@ mod tests {
                 let answer = driver.admits_kv_cache(format, format);
                 assert_eq!(answer.is_ok(), reads, "{} {format:?}", driver.name());
                 if let Err(message) = answer {
-                    assert!(message.contains(driver.name()) && message.contains(&format!("{format:?}")), "{message}");
+                    assert!(
+                        message.contains(driver.name()) && message.contains(&format!("{format:?}")),
+                        "{message}"
+                    );
                 }
             }
         }
@@ -2648,10 +2794,9 @@ mod tests {
     #[cfg(all(feature = "cuda-driver", feature = "cached-attention-streaming"))]
     #[test]
     fn kv_padding_probe_never_builds_a_cuda_plan_for_a_hip_call() {
-        let (program, root, roots) = proxima_tensor::spec::gqa_cached_forward_program(
-            32, 16, 24, 4, 2, 4, 2,
-        )
-        .expect("interleaved fixture builds");
+        let (program, root, roots) =
+            proxima_tensor::spec::gqa_cached_forward_program(32, 16, 24, 4, 2, 4, 2)
+                .expect("interleaved fixture builds");
         let mut outputs = vec![root];
         for cache_roots in &roots {
             outputs.extend_from_slice(&[cache_roots.0, cache_roots.1, cache_roots.2]);
@@ -2689,7 +2834,10 @@ mod tests {
             is_kv_input,
         )
         .expect("the HIP probe infers");
-        assert!(!hip, "HIP's target does not grant CachedAttention, so it cannot pad");
+        assert!(
+            !hip,
+            "HIP's target does not grant CachedAttention, so it cannot pad"
+        );
 
         let cuda_driver = GpuDriver::from_config(&RuntimeConfig {
             engine: String::from("gpu"),
@@ -2712,13 +2860,15 @@ mod tests {
         assert!(cuda, "CUDA grants CachedAttention and the graph fuses");
     }
 
-
     #[test]
     fn renders_fused_cached_attention_follows_the_grant_of_every_driver() {
         let follows_grant = |driver: GpuDriver| {
             assert_eq!(
                 driver.renders_fused_cached_attention(),
-                driver.executes().forms.contains(proxima_tensor::Form::CachedAttention),
+                driver
+                    .executes()
+                    .forms
+                    .contains(proxima_tensor::Form::CachedAttention),
                 "{driver:?}"
             );
         };
@@ -2933,14 +3083,18 @@ mod hip_routing_tests {
     use proxima_tensor::{Extent, IndexMap, NodeId, Op, QuantizedBlock, ScalarOp, projection};
 
     use super::{BackendError, GpuDriver, plan_named_with_config};
+    use crate::backend::hip::error::HipDriverError;
     use crate::config::RuntimeConfig;
     use crate::cuda::HipWave;
     use crate::ffi::hip::HipApi;
-    use crate::backend::hip::error::HipDriverError;
 
     fn negate_program() -> Vec<Op> {
         vec![
-            Op::Input { dtype: DType::FLOAT32, shape: vec![Extent::Static(2)], name: Some("input".into()) },
+            Op::Input {
+                dtype: DType::FLOAT32,
+                shape: vec![Extent::Static(2)],
+                name: Some("input".into()),
+            },
             Op::Elementwise {
                 dtype: DType::FLOAT32,
                 body: ScalarOp::Negate,
@@ -2952,7 +3106,11 @@ mod hip_routing_tests {
 
     #[test]
     fn hip_and_rocm_both_resolve_to_the_hip_driver_with_the_configured_wave() {
-        for (name, wave, expected) in [("hip", 0, None), ("rocm", 32, Some(HipWave::Wave32)), ("hip", 64, Some(HipWave::Wave64))] {
+        for (name, wave, expected) in [
+            ("hip", 0, None),
+            ("rocm", 32, Some(HipWave::Wave32)),
+            ("hip", 64, Some(HipWave::Wave64)),
+        ] {
             let config = RuntimeConfig::builder()
                 .with_engine("gpu")
                 .with_gpu_driver(name)
@@ -2960,7 +3118,8 @@ mod hip_routing_tests {
                 .build()
                 .expect("hip configs validate");
 
-            let driver = super::configured_driver(&config, super::Engine::Gpu).expect("hip resolves");
+            let driver =
+                super::configured_driver(&config, super::Engine::Gpu).expect("hip resolves");
 
             assert_eq!(
                 driver,
@@ -3006,10 +3165,11 @@ mod hip_routing_tests {
         let input = [1.0_f32, 2.0];
         let named = [("input", QuantizedBlock::Float32(&input))];
 
-        let error = match plan_named_with_config(&config, &negate_program(), &[], &named, &[NodeId(1)]) {
-            Ok(_) => panic!("no rocm runtime is installed, so planning must not succeed"),
-            Err(error) => error,
-        };
+        let error =
+            match plan_named_with_config(&config, &negate_program(), &[], &named, &[NodeId(1)]) {
+                Ok(_) => panic!("no rocm runtime is installed, so planning must not succeed"),
+                Err(error) => error,
+            };
 
         match error {
             BackendError::Hip(HipDriverError::RuntimeNotInstalled { tried }) => {

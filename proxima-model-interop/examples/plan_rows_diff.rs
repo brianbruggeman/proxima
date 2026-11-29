@@ -13,7 +13,10 @@ use omega::emit_cuda_with_policy;
 use proxima_gguf::{GgmlType, parse_complete};
 use proxima_model_interop::{Codec, KvLayout, bind_checkpoint_with_kv_layout};
 use proxima_tensor::spec::LayerCacheRoots;
-use proxima_tensor::{BoundOp, NodeId, Op, bind_with_fusion, correct_packed_matmul_layouts, infer, prune_dead};
+use proxima_tensor::bind::{LeafFormats, bind_with_fusion_and_leaf_formats};
+use proxima_tensor::{
+    BoundOp, Executes, NodeId, Op, QuantizedBlock, block_node_ids, correct_packed_matmul_layouts, infer, prune_dead,
+};
 use proxima_numeric::{NumericPolicy};
 
 const ROW_COUNTS: [u64; 5] = [2, 17, 277, 511, 512];
@@ -36,16 +39,24 @@ fn codec_of(ggml_type: GgmlType) -> Option<Codec> {
         .filter(|format| !matches!(format, Codec::Scalar(_)))
 }
 
-fn packed_operands(program: &[Op], tensors: &BTreeMap<String, GgmlType>) -> BTreeMap<NodeId, Codec> {
-    program
+/// The leaf formats of `program`: each input carries the format its checkpoint tensor's type
+/// declares, read through [`LeafFormats::from_blocks`] like every bind (the bytes never matter here).
+fn leaf_formats(program: &[Op], tensors: &BTreeMap<String, GgmlType>) -> LeafFormats {
+    let dense = Vec::new();
+    let blocks: Vec<QuantizedBlock> = block_node_ids(program)
         .iter()
-        .enumerate()
-        .filter_map(|(index, op)| {
-            let name = op.name().filter(|_| matches!(op, Op::Input { .. }))?;
-            let codec = codec_of(*tensors.get(name)?)?;
-            Some((NodeId(index as u32), codec))
+        .map(|node| {
+            let declared = program[node.0 as usize]
+                .name()
+                .and_then(|name| tensors.get(name))
+                .and_then(|ggml_type| codec_of(*ggml_type));
+            match declared {
+                Some(codec) => QuantizedBlock::Packed { codec, bytes: &[] },
+                None => QuantizedBlock::from(dense.as_slice()),
+            }
         })
-        .collect()
+        .collect();
+    LeafFormats::from_blocks(program, &blocks)
 }
 
 struct OpDigest {
@@ -89,11 +100,10 @@ fn text_hash(text: &str) -> u64 {
 
 fn digest(
     resolved: &BoundOp,
-    packed: &BTreeMap<NodeId, Codec>,
     policy: NumericPolicy,
 ) -> Result<OpDigest, DiffError> {
     let (skeleton, numbers) = skeleton_and_numbers(&format!("{resolved:?}"));
-    let kernel = emit_cuda_with_policy(resolved, packed, policy).map_err(failed)?;
+    let kernel = emit_cuda_with_policy(resolved, policy).map_err(failed)?;
     Ok(OpDigest {
         kind: resolved.kind.name().to_owned(),
         skeleton,
@@ -106,22 +116,21 @@ fn digest(
 
 fn print_gemm_operands(
     program: &[Op],
-    packed: &BTreeMap<NodeId, Codec>,
     policy: NumericPolicy,
     resolved: &[BoundOp],
 ) -> Result<(), DiffError> {
     for op in resolved {
-        let kernel = emit_cuda_with_policy(op, packed, policy).map_err(failed)?;
+        let kernel = emit_cuda_with_policy(op, policy).map_err(failed)?;
         if !kernel.entry.contains("mma16x8x8") {
             continue;
         }
         let operands: Vec<String> = op
             .operands()
             .iter()
-            .map(|(node, layout, _)| {
+            .map(|(node, layout, _, format)| {
                 let shape = format!("{:?}", program[node.0 as usize]);
                 let head: String = shape.chars().take(40).collect();
-                format!("node{} codec={:?} layout={layout:?} {head}", node.0, packed.get(node))
+                format!("node{} codec={format:?} layout={layout:?} {head}", node.0)
             })
             .collect();
         println!("gemm entry={} dtype={:?} operands={operands:#?}", kernel.entry, op.dtype);
@@ -133,17 +142,26 @@ fn bind_at(
     program: &[Op],
     symbols: &[u64],
     outputs: &[NodeId],
-    packed: &BTreeMap<NodeId, Codec>,
+    formats: &LeafFormats,
     policy: NumericPolicy,
 ) -> Result<Vec<OpDigest>, DiffError> {
     let shapes = infer(program, symbols).map_err(failed)?;
-    let bound = bind_with_fusion(program, &shapes, outputs, policy.reassociation, policy).map_err(failed)?;
+    let bound = bind_with_fusion_and_leaf_formats(
+        program,
+        &shapes,
+        outputs,
+        policy.reassociation,
+        policy,
+        formats,
+        &Executes::CPU,
+    )
+    .map_err(failed)?;
     let mut resolved = prune_dead(bound, outputs);
-    correct_packed_matmul_layouts(&mut resolved, &packed.keys().copied().collect());
+    correct_packed_matmul_layouts(&mut resolved);
     if env::var_os("PLAN_ROWS_DIFF_GEMM").is_some() && symbols[0] == 512 {
-        print_gemm_operands(program, packed, policy, &resolved)?;
+        print_gemm_operands(program, policy, &resolved)?;
     }
-    resolved.iter().map(|op| digest(op, packed, policy)).collect()
+    resolved.iter().map(|op| digest(op, policy)).collect()
 }
 
 fn affine(values: &[(u64, i128)]) -> bool {
@@ -255,10 +273,12 @@ fn run() -> Result<(), DiffError> {
         parsed.tensors.iter().map(|info| (info.name.clone(), info.ggml_type)).collect();
     let bound = bind_checkpoint_with_kv_layout(&parsed, &mapping, KvLayout::SlidingRing).map_err(failed)?;
     let program = &bound.program;
-    let packed = packed_operands(program, &tensors);
+    let formats = leaf_formats(program, &tensors);
+    let packed_inputs = block_node_ids(program).iter().filter(|node| formats.get(**node).is_some()).count();
     let policy = NumericPolicy::llama_relaxed()
         .with_epilogue_sources(true)
-        .with_activation_quantization(true);
+        .with_activation_quantization(true)
+        .with_input_rounding(true);
     let cache_roots: Vec<NodeId> = bound
         .layer_roots
         .iter()
@@ -269,11 +289,11 @@ fn run() -> Result<(), DiffError> {
         .collect();
     let mut with_logits = cache_roots.clone();
     with_logits.push(bound.logits_root);
-    println!("model={path} program_ops={} packed_inputs={} kv_capacity={capacity}", program.len(), packed.len());
+    println!("model={path} program_ops={} packed_inputs={} kv_capacity={capacity}", program.len(), packed_inputs);
     for (label, outputs) in [("no_logits", &cache_roots), ("with_logits", &with_logits)] {
         let mut per_rows = Vec::new();
         for rows in ROW_COUNTS {
-            let digests = bind_at(program, &[rows, capacity, capacity], outputs, &packed, policy)?;
+            let digests = bind_at(program, &[rows, capacity, capacity], outputs, &formats, policy)?;
             per_rows.push((rows, digests));
         }
         report(label, &compare(label, &per_rows));

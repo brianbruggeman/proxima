@@ -1314,9 +1314,9 @@ pub(crate) fn block_for_format(format: &NumericFormat) -> Option<FormatCodec> {
             Some(rule) if is_float_rule(&rule) => FormatCodec::coded(layout, rule),
             _ => resolve_block(layout),
         },
-        NumericFormat::Levels(levels) => match (levels.packing(), levels.levels) {
-            (Some(layout), LevelTable::Linear { .. }) if levels.levels == layout.levels() => {
-                resolve_block(&layout)
+        NumericFormat::Levels(levels) => match levels.levels {
+            LevelTable::Linear { .. } if levels.levels == levels.layout.levels() => {
+                resolve_block(&levels.layout)
             }
             _ => None,
         },
@@ -1507,9 +1507,9 @@ mod tests {
             NumericFormat::Block(layout) => {
                 layout_is_table_shaped(layout) || layout.encode_rule().is_some_and(|rule| is_float_rule(&rule))
             }
-            NumericFormat::Levels(levels) => match (levels.packing(), levels.levels) {
-                (Some(layout), LevelTable::Linear { .. }) => {
-                    levels.levels == layout.levels() && layout_is_table_shaped(&layout)
+            NumericFormat::Levels(levels) => match levels.levels {
+                LevelTable::Linear { .. } => {
+                    levels.levels == levels.layout.levels() && layout_is_table_shaped(&levels.layout)
                 }
                 _ => false,
             },

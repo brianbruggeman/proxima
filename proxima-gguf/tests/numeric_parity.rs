@@ -25,27 +25,90 @@ struct Case {
 /// Every format with a decoder on both sides. Pinned by count: a new codec must be added here or
 /// the parity claim silently stops covering it.
 const CASES: [Case; 21] = [
-    Case { format: NumericFormat::Float16, wire: GgmlType::F16 },
-    Case { format: NumericFormat::BFloat16, wire: GgmlType::Bf16 },
-    Case { format: NumericFormat::Q2K, wire: GgmlType::Q2_K },
-    Case { format: NumericFormat::Q3K, wire: GgmlType::Q3_K },
-    Case { format: NumericFormat::Q4K, wire: GgmlType::Q4_K },
-    Case { format: NumericFormat::Q5K, wire: GgmlType::Q5_K },
-    Case { format: NumericFormat::Q6K, wire: GgmlType::Q6_K },
-    Case { format: NumericFormat::Q8K, wire: GgmlType::Q8_K },
-    Case { format: NumericFormat::Q4_0, wire: GgmlType::Q4_0 },
-    Case { format: NumericFormat::Q4_1, wire: GgmlType::Q4_1 },
-    Case { format: NumericFormat::Q5_0, wire: GgmlType::Q5_0 },
-    Case { format: NumericFormat::Q5_1, wire: GgmlType::Q5_1 },
-    Case { format: NumericFormat::Q8_0, wire: GgmlType::Q8_0 },
-    Case { format: NumericFormat::Q8_1, wire: GgmlType::Q8_1 },
-    Case { format: NumericFormat::Q1_0, wire: GgmlType::Q1_0 },
-    Case { format: NumericFormat::Q2_0, wire: GgmlType::Q2_0 },
-    Case { format: NumericFormat::Pq2_0, wire: GgmlType::Pq2_0 },
-    Case { format: NumericFormat::Ptq1_0, wire: GgmlType::Ptq1_0 },
-    Case { format: NumericFormat::Tq10, wire: GgmlType::Tq10 },
-    Case { format: NumericFormat::Tq20, wire: GgmlType::Tq20 },
-    Case { format: NumericFormat::Iq4Nl, wire: GgmlType::Iq4Nl },
+    Case {
+        format: NumericFormat::Float16,
+        wire: GgmlType::F16,
+    },
+    Case {
+        format: NumericFormat::BFloat16,
+        wire: GgmlType::Bf16,
+    },
+    Case {
+        format: NumericFormat::Q2K,
+        wire: GgmlType::Q2_K,
+    },
+    Case {
+        format: NumericFormat::Q3K,
+        wire: GgmlType::Q3_K,
+    },
+    Case {
+        format: NumericFormat::Q4K,
+        wire: GgmlType::Q4_K,
+    },
+    Case {
+        format: NumericFormat::Q5K,
+        wire: GgmlType::Q5_K,
+    },
+    Case {
+        format: NumericFormat::Q6K,
+        wire: GgmlType::Q6_K,
+    },
+    Case {
+        format: NumericFormat::Q8K,
+        wire: GgmlType::Q8_K,
+    },
+    Case {
+        format: NumericFormat::Q4_0,
+        wire: GgmlType::Q4_0,
+    },
+    Case {
+        format: NumericFormat::Q4_1,
+        wire: GgmlType::Q4_1,
+    },
+    Case {
+        format: NumericFormat::Q5_0,
+        wire: GgmlType::Q5_0,
+    },
+    Case {
+        format: NumericFormat::Q5_1,
+        wire: GgmlType::Q5_1,
+    },
+    Case {
+        format: NumericFormat::Q8_0,
+        wire: GgmlType::Q8_0,
+    },
+    Case {
+        format: NumericFormat::Q8_1,
+        wire: GgmlType::Q8_1,
+    },
+    Case {
+        format: NumericFormat::Q1_0,
+        wire: GgmlType::Q1_0,
+    },
+    Case {
+        format: NumericFormat::Q2_0,
+        wire: GgmlType::Q2_0,
+    },
+    Case {
+        format: NumericFormat::Pq2_0,
+        wire: GgmlType::Pq2_0,
+    },
+    Case {
+        format: NumericFormat::Ptq1_0,
+        wire: GgmlType::Ptq1_0,
+    },
+    Case {
+        format: NumericFormat::Tq10,
+        wire: GgmlType::Tq10,
+    },
+    Case {
+        format: NumericFormat::Tq20,
+        wire: GgmlType::Tq20,
+    },
+    Case {
+        format: NumericFormat::Iq4Nl,
+        wire: GgmlType::Iq4Nl,
+    },
 ];
 
 /// Deterministic bytes with no `rand` dependency.
@@ -64,7 +127,11 @@ fn bytes(seed: u64, len: usize) -> Vec<u8> {
 
 #[test]
 fn every_format_with_a_gguf_decoder_decodes_identically_through_the_shared_walker() {
-    assert_eq!(CASES.len(), 21, "pinned: formats with a decoder on both sides");
+    assert_eq!(
+        CASES.len(),
+        21,
+        "pinned: formats with a decoder on both sides"
+    );
     let mut checked = 0;
     for case in &CASES {
         let block_bytes = usize::from(case.format.bytes_per_block());
@@ -81,8 +148,14 @@ fn every_format_with_a_gguf_decoder_decodes_identically_through_the_shared_walke
                 .unwrap_or_else(|error| panic!("{:?} must decode: {error}", case.wire));
 
             assert_eq!(
-                shared.iter().map(|value| value.to_bits()).collect::<Vec<_>>(),
-                incumbent.iter().map(|value| value.to_bits()).collect::<Vec<_>>(),
+                shared
+                    .iter()
+                    .map(|value| value.to_bits())
+                    .collect::<Vec<_>>(),
+                incumbent
+                    .iter()
+                    .map(|value| value.to_bits())
+                    .collect::<Vec<_>>(),
                 "seed {seed}: {:?} must be bit-exact with the incumbent",
                 case.format
             );
@@ -99,24 +172,23 @@ fn the_four_undecoded_codebooks_are_named_rather_than_guessed() {
         .filter(|format| !CASES.iter().any(|case| case.format == **format))
         .count();
     assert_eq!(
-        undecoded,
-        15,
+        undecoded, 15,
         "pinned: formats with no walker decoder (5 scalar/float codecs, 6 non-walker block \
          formats, and the codebooks the frontend owns, iq2_xs and iq3_xxs included)"
     );
 }
 
 #[test]
-fn iq2_xs_and_iq3_xxs_are_described_not_walked_so_gguf_alone_decodes_them() {
+fn iq2_xs_and_iq3_xxs_decode_through_the_walker_identically_to_gguf() {
     for format in [NumericFormat::Iq2Xs, NumericFormat::Iq3Xxs] {
         let payload = bytes(1, usize::from(format.bytes_per_block()));
         let mut shared = vec![0.0_f32; usize::from(format.elements_per_block())];
-        assert!(
-            matches!(
-                decode_blocks(&format, &payload, &mut shared),
-                Err(proxima_numeric::NumericError::NoDecoder { .. })
-            ),
-            "{format:?}"
-        );
+        decode_blocks(&format, &payload, &mut shared).expect("the walker decodes the grid");
+        let mut incumbent = shared.clone();
+        let wire = proxima_gguf::GgmlType::from_numeric_format(&format).expect("a wire type");
+        dispatch::dequantize(wire, &payload, &mut incumbent).expect("gguf decodes it");
+        let shared_bits: Vec<u32> = shared.iter().map(|value| value.to_bits()).collect();
+        let incumbent_bits: Vec<u32> = incumbent.iter().map(|value| value.to_bits()).collect();
+        assert_eq!(shared_bits, incumbent_bits, "{format:?}");
     }
 }

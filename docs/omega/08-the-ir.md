@@ -20,7 +20,7 @@ A program is a flat `Vec<Op>`. A reference is a `NodeId`, a position in that vec
 
 Every op carries a `dtype: DType` (`Op::dtype`, `op.rs:331`). `DType` is `Bool` or `Layout(FloatLayout)` (`proxima-numeric/src/dtype.rs:12-15`). A `FloatLayout` (`proxima-numeric/src/float_layout.rs:93`) is the structure of one number: `exponent_bits`, `mantissa_bits`, `specials`, `bias_override`, `sign`, `nan`. An integer is the layout with zero exponent bits (`float_layout.rs:88-90`). So a new element type is a layout constant, not a new variant (`dtype.rs:3-7`). Note the spelling: `DType::FLOAT32` is `FloatLayout::BF32` (`dtype.rs:72`, `float_layout.rs:164`), binary32 with exponent 8 and mantissa 23.
 
-`DType` names only one-number formats. The wider `NumericFormat` also has `Block` (a run of codes under a shared scale, `BlockLayout`) and `Levels` (`proxima-numeric/src/format.rs:251-253`). A quantized weight such as Q4_K is a `NumericFormat`, and no `DType` can say it. Remember this for section 5.
+`DType` names only one-number formats. The wider `NumericFormat` also has `Block` (a run of codes under a shared scale, `BlockLayout`) and `Levels` (`proxima-numeric/src/format.rs:295-297`). A quantized weight such as Q4_K is a `NumericFormat`, and no `DType` can say it. Remember this for section 5.
 
 ## 2. Composition and addressing
 
@@ -59,48 +59,48 @@ Binding fuses the two into one op. The test `matmul_resolves_to_one_fused_op_not
 
 ## 4. Fused forms
 
-`BoundOpKind` (`types_layout_boundop.rs:221`) has 12 variants: the two general ops, two leaves, and eight fused forms. A fused form is a pattern of layers 1-3 collapsed so a backend can write one kernel. Each is still defined by the ops it replaces; that unfused chain is its reference.
+`BoundOpKind` (`types_layout_boundop.rs:236`) has 12 variants: the two general ops, two leaves, and eight fused forms. A fused form is a pattern of layers 1-3 collapsed so a backend can write one kernel. Each is still defined by the ops it replaces; that unfused chain is its reference.
 
 | `BoundOpKind` | in terms of sections 1-3 |
 |---|---|
-| `Elementwise` (`:434`), `Reduce` (`:456`) | the two general ops, with fused bodies. `Reduce` also fuses a prologue (`element_body`) and an epilogue (`epilogue_body`) |
-| `Iota` (`:667`), `Constant` (`:671`) | the two leaves, resolved |
-| `ElementwiseTwin` (`:447`) | two `Elementwise` over one operand list, two outputs, one dispatch |
-| `RoundBatchedReduce` (`:568`) | `round_count` sibling `Reduce`s differing only in the gather index, plus a round axis |
-| `CachedAttention` (`:293`) | score fold, softmax, value fold over a KV cache (softmax is two reduces and three elementwise, `lib.rs:44-45`) |
-| `CachedSoftmaxWeights` (`:637`) | the softmax-normalize stage of that chain alone |
-| `GatedDeltaNet` (`:346`) | one recurrence step, a chain of about twelve ops (`:311-313`) |
-| `MoeTopK` (`:405`) | unrolled rounds of argmax-with-exclusion: `Equal`, `Multiply`, `Reduce(Maximum)` (`:372-377`) |
-| `TopFractionSelect` (`:427`) | `spec::top_fraction_mask`: a 0/1 mask on the `keep_count` highest scores (`:423-426`) |
-| `BlockQuantize` (`:674`) | dense f32 to blocks of a `BlockLayout`; no program op yields it, a backend derives it (`:672-673`) |
+| `Elementwise` (`:449`), `Reduce` (`:471`) | the two general ops, with fused bodies. `Reduce` also fuses a prologue (`element_body`) and an epilogue (`epilogue_body`) |
+| `Iota` (`:682`), `Constant` (`:686`) | the two leaves, resolved |
+| `ElementwiseTwin` (`:462`) | two `Elementwise` over one operand list, two outputs, one dispatch |
+| `RoundBatchedReduce` (`:583`) | `round_count` sibling `Reduce`s differing only in the gather index, plus a round axis |
+| `CachedAttention` (`:308`) | score fold, softmax, value fold over a KV cache (softmax is two reduces and three elementwise, `lib.rs:44-45`) |
+| `CachedSoftmaxWeights` (`:652`) | the softmax-normalize stage of that chain alone |
+| `GatedDeltaNet` (`:361`) | one recurrence step, a chain of about twelve ops (`:326-328`) |
+| `MoeTopK` (`:420`) | unrolled rounds of argmax-with-exclusion: `Equal`, `Multiply`, `Reduce(Maximum)` (`:387-392`) |
+| `TopFractionSelect` (`:442`) | `spec::top_fraction_mask`: a 0/1 mask on the `keep_count` highest scores (`:438-441`) |
+| `BlockQuantize` (`:689`) | dense f32 to blocks of a `BlockLayout`; no program op yields it, a backend derives it (`:687-688`) |
 
-Each fused form's parameters sit on the variant, so a backend admits a form by data and never by a branch; `CachedAttention`'s `planes` and `arithmetic` are the worked case (`types_layout_boundop.rs:124-126`, `:140-142`).
+Each fused form's parameters sit on the variant, so a backend admits a form by data and never by a branch; `CachedAttention`'s `planes` and `arithmetic` are the worked case (`types_layout_boundop.rs:126-128`, `:142-144`).
 
 ## 5. Binding
 
-`BoundOp` (`types_layout_boundop.rs:199-215`) adds what a program leaves open:
+`BoundOp` (`types_layout_boundop.rs:206-230`) adds what a program leaves open:
 
 | field | meaning |
 |---|---|
 | `node: NodeId` | the program op it answers for |
-| `dtype: DType` | its output element type, copied from `Op::dtype` (`:203-208`) |
-| `extents: Vec<u64>` | the resolved iteration space; symbolic extents are now numbers (`:209-213`) |
-| `kind: BoundOpKind` | section 4. Operands are `(NodeId, Layout, Option<Lookup>)` (`:58`): an address, plus gather addressing when the index is computed (`Lookup`, `:51`) |
+| `dtype: DType` | its output element type, copied from `Op::dtype` (`:211-215`) |
+| `extents: Vec<u64>` | the resolved iteration space; symbolic extents are now numbers (`:216-220`) |
+| `kind: BoundOpKind` | section 4. Operands are `BoundOperand` (`:58`), `(NodeId, Layout, Option<Lookup>, Option<NumericFormat>)`: an address, gather addressing when the index is computed (`Lookup`, `:51`), and the format the operand reads |
 
 `bind` builds them from a program and its inferred shapes (`proxima-tensor/src/bind/gdn_moe_fusion_apply.rs:20`; `bind_unfused` at `:7` skips fusion).
 
-**Where each operand's format comes from today.** The output's format is `BoundOp.dtype`. An operand's format is not on the bound op: the operand tuple holds a node, a layout and a lookup, and no format. It is found somewhere else:
+**Where each operand's format comes from.** The output's format is `BoundOp.dtype`. An operand's format is the fourth slot of its `BoundOperand`, read with `operand_formats` (`proxima-tensor/src/bind/types_layout_boundop.rs:977`):
 
-- A float operand: the `dtype` of the `BoundOp` or `Op::Input` that produced it.
-- A quantized weight: bytes that arrive beside the program. The CPU takes `QuantizedBlock::Packed { codec, bytes }` (`proxima-tensor/src/cpu/epilogue.rs:1460-1466`). Omega takes `PackedOperands = BTreeMap<NodeId, Codec>` (`omega/src/lowering.rs:77`). `Codec` is a re-export of `NumericFormat` (`proxima-numeric/src/lib.rs:46-48`).
+- A float operand: its slot is `None`; the `dtype` of the `BoundOp` or `Op::Input` that produced it is its format.
+- A quantized weight: bytes that arrive beside the program as `QuantizedBlock::Packed { codec, bytes }` (`proxima-tensor/src/cpu/epilogue.rs:1460-1466`). The slot holds that `codec`. `Codec` is a re-export of `NumericFormat` (`proxima-numeric/src/lib.rs:46-48`).
 
-That is the gap behind the "no fixed weights" rule. The format exists, keyed by `NodeId` outside the op, so a lowering that needs it gets a side table or picks one in code. Until each bound operand carries its `NumericFormat`, a format cannot reach a kernel as a parameter of the op. `BlockQuantize` is the one kind that carries a layout (`proxima-tensor/src/bind/types_layout_boundop.rs:674`), and its own docs say it has no `NumericFormat` (`:793-794`).
+The slot is stamped once, at bind. Every bind entry ends in `stamp_formats` (`proxima-tensor/src/bind/leaf_formats.rs:65`), which sets each read source to the format its leaf's block declared, and `LeafFormats` is built only from blocks (`from_blocks`, `proxima-tensor/src/bind/leaf_formats.rs:30`), so the bytes and the format cannot disagree. Each omega driver builds it from the blocks it was handed and passes it in `BindConfig` (`omega/src/bind_plan.rs:20`). `bind_plan` (`omega/src/bind_plan.rs:110`) then runs one admission check, `admit_formats` (`omega/src/bind_plan.rs:148`), asking the backend whether it can lower every stamped format. A lowering reads the format off the operand it is lowering, so a format reaches a kernel as a parameter of the op, with no side table and no choice in code. `BlockQuantize` is the one kind that carries a layout (`proxima-tensor/src/bind/types_layout_boundop.rs:689`), and its own docs say it has no `NumericFormat` (`:808-810`).
 
 ## 6. Lowering is a transform into an instruction set
 
 Lowering reads a `BoundOp` and writes text in a target language. Two shared pieces already do this for numeric formats.
 
-**`Dialect`** (`omega/src/render/dialect.rs:28`) spells tokens only: scalar and integer type names, literals, casts, bit reinterpretation, five intrinsics (`Intrinsic`, `omega/src/render/dialect.rs:15`), a function head, a declaration, a select, a branch. Three impls:
+**`Dialect`** (`omega/src/render/dialect.rs:28`) spells tokens only: scalar and integer type names, literals, casts, bit reinterpretation, six intrinsics (`Intrinsic`, `omega/src/render/dialect.rs:15`), a function head, a declaration, a select, a branch. Three impls:
 
 | target | type | impl |
 |---|---|---|
@@ -108,22 +108,28 @@ Lowering reads a `BoundOp` and writes text in a target language. Two shared piec
 | CUDA and HIP | `Cuda` | `omega/src/backend/cuda/dialect.rs:61` (one dialect; only the bfloat name differs, `:1-7`) |
 | WGSL | `Wgsl` | `omega/src/backend/wgpu/dialect.rs:30` |
 
-**`render::load` and `render::store`** (`omega/src/render/layout.rs:354`, `:551`) take a `FloatLayout` and render the function that decodes or encodes its code in integer steps, generic over `D: Dialect`. They are the CPU algorithm in `proxima_numeric::float_layout_codec::{decode, encode}` rendered step for step (`omega/src/render/mod.rs:1-8`). Metal calls them at `omega/src/msl/layout_render.rs:145,155`; CUDA at `omega/src/cuda_layout.rs:28,44`. The only `Wgsl` callers are tests (`omega/src/layout_text_tests.rs:83,87`). `render::Refusal` says why a layout cannot be spelled (`omega/src/render/refusal.rs:5`).
+`Dialect::dot` (`omega/src/render/dialect.rs:52`) spells the dialect's own vector dot of 2 to 4 lanes in a hardware row (Metal and WGSL; CUDA returns `None`), and `render::dot_tile` (`omega/src/render/dot.rs:20`) chunks a run four lanes at a time through it, falling back to the `Intrinsic::Fma` chain, so the Metal q4_K product fold and every other backend lower a `Reduce(Add)` over `Multiply` from one function.
+
+`Dialect::load` (`omega/src/render/dialect.rs:64`) spells one aligned little-endian unsigned load of 1, 2, 4 or 8 bytes (`None` where the dialect cannot, WGSL except 4). The plan that picks each plane's unit width and count from `Plane` and `block_bytes` is `run_plane` (`proxima-numeric/src/run_plan.rs:121`): a plane whose first radix-above-one digit `count` divides is linear in the lane, its unit is the widest load that divides the block-relative byte alignment of every run, is spelled by the dialect's load widths and stays inside the block. `render::run` (`omega/src/render/block.rs:1038`) emits one function per value: `{name}_scale` and `{name}_term` once per run, `{name}_codes_{p}_{k}` (unit `k` of hoisted plane `p`) and `{name}_phase_{p}` (`address(index) % 8`) once per run, then `{name}_level` and `{name}_lane` per lane, which take the units and phases and extract each lane's code by shift and mask. `render::run_call` (`omega/src/render/block.rs:1101`) is the call site the CUDA chunk schedule emits through, built from the same hoisted list (`run_hoisted`, `proxima-numeric/src/run_plan.rs:181`) so the functions and the call cannot disagree. `render::run_levels_call` (`omega/src/render/block.rs:1125`) is the same call split before the scale join: it fills the unscaled `{name}_level` lanes and sets the run's scale and term, for a schedule that applies them outside its multiply (`value = scale * level + term`). The CUDA tensor-core tile reads its weight that way when `level_exact_in` (`proxima-numeric/src/int8_dot.rs:96`) holds for the target's `mma_operand`, through `run_call` and a high/low split when it does not, and by a raw copy when a scalar is the operand itself; `mma_admits` (`omega/src/cuda/mma_gemm.rs:96`) admits a format by `render::run_admits(format, 16)` and the grant, never by name. A plane the plan declines keeps the per-lane byte reads.
+
+**`render::load` and `render::store`** (`omega/src/render/layout.rs:354`, `:551`) take a `FloatLayout` and render the function that decodes or encodes its code in integer steps, generic over `D: Dialect`. They are the CPU algorithm in `proxima_numeric::float_layout_codec::{decode, encode}` rendered step for step (`omega/src/render/mod.rs:1-8`). Metal calls them at `omega/src/msl/layout_render.rs:147,157`; CUDA at `omega/src/cuda_layout.rs:28,44`. The only `Wgsl` callers are tests (`omega/src/layout_text_tests.rs:83,87`). `render::Refusal` says why a layout cannot be spelled (`omega/src/render/refusal.rs:5`).
 
 The common bind records each operand's producer dtype (`omega/src/bind_plan.rs:218`, `omega/src/lowering.rs:204`). A routed contraction exposes that dtype and the numeric policy through `Bound::routed_input` (`omega/src/bind_plan.rs:42`). A schedule can stage the same input layout, or use an explicit conversion when the policy grants input rounding. Metal's grouped GEMM uses its actual buffer layout and respects that contract at staging (`omega/src/msl/emit_and_classify.rs:1955`). CUDA's routed tensor-core schedule declines its half conversion when the contract disallows it (`omega/src/cuda.rs:525`). That guard covers routed packed contractions. Dense contractions keep their existing admission rules.
 
 That is the target shape: a backend is a `Dialect` plus shared steps. Machines differ in facts, not code. Matrix-unit shapes and the formats they accept, wave width, shared-memory size and async copy are device data that the shared lowering reads. The instruction words are the dialect's spelling. If a backend lags its incumbent, the fix is a missing fact or schedule transform in the shared lowering, never a per-backend kernel.
 
+**`lower`** (`omega/src/lowering.rs:176`, re-exported at `omega/src/lib.rs:164`) is the stage between bind and render. For every `BoundOp` it writes `reduce_admits_tree` and `reduce_folds_as_tree` (`proxima-tensor/src/bind/types_layout_boundop.rs:225,229`) from the op's shape, the numeric policy and `Executes::reduce` (`proxima-tensor/src/bind/executes.rs:321`), an `Option<ReduceLimits>` (`proxima-tensor/src/bind/executes.rs:247`); a `RoundBatchedReduce` is scheduled the same way, from its per-round fold (its extents are round 0's own), and the Metal round-zero rebuild (`round_zero_reduce_bound`, `omega/src/msl/emit_and_classify.rs:469`) copies the two fields onto the `Reduce` it renders; the backends read the two fields and none decides the cooperative reduce itself. Each backend supplies the facts: Metal in `executes` (`omega/src/msl/executes.rs:23`), WGSL in `executes_for_caps` (`omega/src/wgpu_driver.rs:243`), CUDA and the CPU executor `None` (no `with_reduce`; `Executes::CPU` sets `reduce: None`). It runs once per bound program, after the last extent rewrite: Metal at `omega/src/metal/prepare_uniforms_pack.rs:444` (and again on rebind at `omega/src/metal/refit_rows.rs:39`), WGSL through the shared `bind_lowered` (`omega/src/bind_plan.rs:239`, its `lower` call at `omega/src/bind_plan.rs:266`, under `bound.policy`), which the entry runs: `plan_wgpu_blocks` (`omega/src/backend.rs:2362`) probes the adapter (`probe_adapter`, `omega/src/wgpu_driver.rs:381`), calls `bind_lowered` at `omega/src/backend.rs:2376` with `executes_for_caps` facts, then hands the lowered program to the driver's `plan_lowered` (`omega/src/wgpu_driver.rs:475`), which only opens the device and renders; `wgpu_driver`'s public planners call the same `plan_wgpu_blocks`, CUDA at `omega/src/cuda_driver.rs:2491,2655`; the public emit entries lower an unlowered op themselves (`omega/src/msl/emit_and_classify.rs:101`, `omega/src/cuda.rs:308,319`). This is the first decision moved into `lower`; every other decision is still made inside each backend.
+
 Not everything has reached that shape yet. The map of debt:
 
 | not yet a transform | where |
 |---|---|
-| `ScalarOp` to text is written three times; `Dialect` has no method for it | `omega/src/wgsl.rs:753`, `omega/src/cuda.rs:2380`, `omega/src/msl/signature_tokens_prelude.rs:632` |
-| each backend's own elementwise body | `omega/src/msl/elementwise_reduce_core.rs:3`, `omega/src/wgsl.rs:1334`, `omega/src/cuda.rs:3114` |
-| each backend's own reduce body | `omega/src/msl/elementwise_reduce_core.rs:325`, `omega/src/wgsl.rs:1425`, `omega/src/cuda.rs:4424` |
+| `ScalarOp` to text is written three times; `Dialect` has no method for it | `omega/src/wgsl.rs:753`, `omega/src/cuda.rs:2277`, `omega/src/msl/signature_tokens_prelude.rs:632` |
+| each backend's own elementwise body | `omega/src/msl/elementwise_reduce_core.rs:5`, `omega/src/wgsl.rs:1334`, `omega/src/cuda.rs:2976` |
+| each backend's own reduce body | `omega/src/msl/elementwise_reduce_core.rs:330`, `omega/src/wgsl.rs:1425`, `omega/src/cuda.rs:4312` |
 | fused forms rendered per backend; WGSL declines them (`UnsupportedOpKind`) | Metal `omega/src/msl/cached_attention_render.rs`, CUDA `omega/src/cuda_cached_attention.rs`, WGSL `omega/src/wgsl.rs:237` |
 | `Plan::Cpu` wraps the proxima-tensor evaluator: `CpuPlan` keeps the program and calls it | `omega/src/backend.rs:581`, `:1324`, `:2188`; evaluator `proxima-tensor/src/cpu/quantized_eval.rs:1883` |
-| per-format kernels inside that evaluator | `proxima-tensor/src/cpu/gemm_dot_quant.rs:1308` (`matmul_q4k_f32`), `proxima-tensor/src/cpu/gemm_q8_0_act.rs:813` |
+| per-format kernels inside that evaluator: `FusedDecodeDot` is now the one `fused_decode_dot` over the format's description; the activation-quantized kernels remain | `proxima-tensor/src/cpu/gemm_dot_quant.rs:1236` (`fused_decode_dot`), `proxima-tensor/src/cpu/gemm_q8_0_act.rs:813` |
 
 Each row is a place where a format or an op is spelled in backend text instead of rendered from the shared pieces. New work does not add a row (`AGENTS.md`, "No bespoke paths").
 

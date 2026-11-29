@@ -5,8 +5,8 @@
 #![cfg(feature = "cuda")]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-use std::collections::BTreeMap;
-
+use omega::cuda::executes;
+use omega::cuda::target::Target;
 use omega::{EmitDevice, emit_cuda_reusing, emit_cuda_with_policy};
 use proxima_tensor::spec::qk_norm_cached_forward_program;
 use proxima_tensor::{BoundOp, NodeId, bind_with_fusion, infer, prune_dead};
@@ -43,16 +43,21 @@ fn reused_kernels_equal_fresh_emit_for_every_op_of_a_real_decode_program() {
     let policy = NumericPolicy::default()
         .with_accumulator_narrowing()
         .with_flash_narrowing(true);
-    let packed = BTreeMap::new();
     let previous = resolved_at(31, policy);
     let resolved = resolved_at(33, policy);
     let previous_kernels = previous
         .iter()
-        .map(|bound| emit_cuda_with_policy(bound, &packed, policy).expect("previous op emits"))
+        .map(|bound| emit_cuda_with_policy(bound, policy).expect("previous op emits"))
         .collect::<Vec<_>>();
-    let (kernels, reused) =
-        emit_cuda_reusing(&previous, previous_kernels, &resolved, &packed, policy, EmitDevice::default())
-            .expect("reuse succeeds");
+    let (kernels, reused) = emit_cuda_reusing(
+        &previous,
+        previous_kernels,
+        &resolved,
+        policy,
+        EmitDevice::default(),
+        &executes(&Target::CUDA),
+    )
+    .expect("reuse succeeds");
     assert!(!resolved.is_empty(), "the decode program has ops");
     assert!(
         previous
@@ -67,7 +72,7 @@ fn reused_kernels_equal_fresh_emit_for_every_op_of_a_real_decode_program() {
         "every op of the decode program reuses its kernel across the extent change"
     );
     for (bound, kernel) in resolved.iter().zip(&kernels) {
-        let fresh = emit_cuda_with_policy(bound, &packed, policy).expect("fresh op emits");
+        let fresh = emit_cuda_with_policy(bound, policy).expect("fresh op emits");
         assert_eq!(
             kernel.source, fresh.source,
             "source for node {:?}",
@@ -90,19 +95,24 @@ fn reused_cooperative_kernels_equal_fresh_emit_across_cached_length_jumps() {
         .with_reassociation(true)
         .with_accumulator_narrowing()
         .with_flash_narrowing(true);
-    let packed = BTreeMap::new();
     for (from, to) in [(8, 3), (3, 6), (0, 1), (1, 7), (31, 2), (2, 33)] {
         let previous = resolved_at(from, policy);
         let resolved = resolved_at(to, policy);
         let previous_kernels = previous
             .iter()
-            .map(|bound| emit_cuda_with_policy(bound, &packed, policy).expect("previous op emits"))
+            .map(|bound| emit_cuda_with_policy(bound, policy).expect("previous op emits"))
             .collect::<Vec<_>>();
-        let (kernels, _) =
-            emit_cuda_reusing(&previous, previous_kernels, &resolved, &packed, policy, EmitDevice::default())
-                .expect("reuse succeeds");
+        let (kernels, _) = emit_cuda_reusing(
+            &previous,
+            previous_kernels,
+            &resolved,
+            policy,
+            EmitDevice::default(),
+            &executes(&Target::CUDA),
+        )
+        .expect("reuse succeeds");
         for (bound, kernel) in resolved.iter().zip(&kernels) {
-            let fresh = emit_cuda_with_policy(bound, &packed, policy).expect("fresh op emits");
+            let fresh = emit_cuda_with_policy(bound, policy).expect("fresh op emits");
             assert!(
                 kernel == &fresh,
                 "reused kernel for node {:?} moving {from} -> {to} differs from a fresh emit",

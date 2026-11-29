@@ -325,7 +325,7 @@ pub(super) fn run_elementwise_range<B: Deref<Target = [f32]>>(
     let strides: Vec<i64> = resolved
         .operands()
         .iter()
-        .map(|(_, view, _)| view.stride(innermost_dim))
+        .map(|(_, view, _, _)| view.stride(innermost_dim))
         .collect();
     let mut running: Vec<i64> = vec![0; raw.len()];
     let mut gather_cursors: Vec<Option<GatherCursor>> = (0..raw.len()).map(|_| None).collect();
@@ -353,7 +353,7 @@ pub(super) fn run_elementwise_range<B: Deref<Target = [f32]>>(
         resolved
             .operands()
             .iter()
-            .map(|(_, view, _)| block_dim.map_or(0, |dim| view.stride(dim)))
+            .map(|(_, view, _, _)| block_dim.map_or(0, |dim| view.stride(dim)))
             .collect()
     } else {
         Vec::new()
@@ -492,7 +492,7 @@ pub(super) fn run_elementwise_range<B: Deref<Target = [f32]>>(
             resolved
                 .operands()
                 .iter()
-                .map(|(_, _, gather)| match (gather, block_dim) {
+                .map(|(_, _, gather, _)| match (gather, block_dim) {
                     (Some(access), Some(dim)) => access.index_layout.stride(dim),
                     _ => 0,
                 })
@@ -878,7 +878,7 @@ pub(super) fn quantized_operand(
     resolved
         .operands()
         .iter()
-        .map(|(node, _, _)| *node)
+        .map(|(node, _, _, _)| *node)
         .find(|node| quantized_weights.contains_key(node))
 }
 
@@ -908,10 +908,10 @@ pub(super) fn quantized_operand(
 #[cfg(any(feature = "instrument", feature = "epilogue-profile-probe"))]
 pub(super) fn reduce_is_gemm_shaped(resolved: &BoundOp) -> bool {
     let operands = resolved.operands();
-    let Some((first_node, _, _)) = operands.first() else {
+    let Some((first_node, _, _, _)) = operands.first() else {
         return false;
     };
-    operands.iter().any(|(node, _, _)| node != first_node)
+    operands.iter().any(|(node, _, _, _)| node != first_node)
 }
 
 #[cfg(any(
@@ -1179,7 +1179,7 @@ pub(super) fn staged_batch_run_end(
 ) -> usize {
     let mut end = start;
     while end < resolved.len() && is_staged_batch_eligible(&resolved[end], quantized_weights) {
-        let reads_from_this_run = resolved[end].all_read_sources().any(|(operand, _, _)| {
+        let reads_from_this_run = resolved[end].all_read_sources().any(|(operand, _, _, _)| {
             resolved[start..end]
                 .iter()
                 .any(|produced| produced.node == *operand)
@@ -1287,7 +1287,7 @@ pub(super) fn build_matmul_stage_plan<'weights>(
     let activation_node = resolved
         .operands()
         .iter()
-        .map(|(node, _, _)| *node)
+        .map(|(node, _, _, _)| *node)
         .find(|node| *node != weight_node)
         .ok_or(TensorError::NotLowerable {
             node: resolved.node,
@@ -1319,14 +1319,14 @@ pub(super) fn build_matmul_stage_plan<'weights>(
     let weight_layout = resolved
         .operands()
         .iter()
-        .find(|(node, _, _)| *node == weight_node)
-        .map(|(_, layout, _)| layout)
+        .find(|(node, _, _, _)| *node == weight_node)
+        .map(|(_, layout, _, _)| layout)
         .ok_or_else(shape_error)?;
     let activation_layout = resolved
         .operands()
         .iter()
-        .find(|(node, _, _)| *node == activation_node)
-        .map(|(_, layout, _)| layout)
+        .find(|(node, _, _, _)| *node == activation_node)
+        .map(|(_, layout, _, _)| layout)
         .ok_or_else(shape_error)?;
 
     // A gathered weight operand (`moe_block.toml`'s `expert_w`) picks a
@@ -1341,7 +1341,7 @@ pub(super) fn build_matmul_stage_plan<'weights>(
     if resolved
         .operands()
         .iter()
-        .any(|(node, _, gather)| *node == weight_node && gather.is_some())
+        .any(|(node, _, gather, _)| *node == weight_node && gather.is_some())
     {
         return Ok(None);
     }
@@ -1631,7 +1631,7 @@ pub(super) fn run_staged_batch(
                         Some(quantized_weights),
                         expert_sources,
                         None,
-                        false,
+                        cpu_executes(false),
                         output,
                     )
                 }

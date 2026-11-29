@@ -2,13 +2,12 @@ use alloc::format;
 use alloc::string::{String, ToString};
 
 use proxima_tensor::{BoundOp, BoundOpKind, Keep};
-use proxima_numeric::{NumericPolicy};
 
 use super::{
-    Codec, EmitError, WARP_SIZE, chunk_codec, cooperative_identity_token, fold_init_tokens, gather_count,
-    flat_packed_rows, operand_read, push_body_steps,
-    push_chunk_decode, push_packed_matmul_offset, push_reduce_epilogue_write, push_reduction_coord_carry,
-    push_reduction_coord_decompose, reduce_is_cooperative, reduction_dims, scalar_op_expr,
+    Codec, EmitError, Target, WARP_SIZE, chunk_admits, chunk_array_name,
+    cooperative_identity_token, flat_packed_rows, fold_init_tokens, gather_count, operand_read,
+    push_body_steps, push_chunk_decode, push_packed_matmul_offset, push_reduce_epilogue_write,
+    push_reduction_coord_carry, push_reduction_coord_decompose, reduction_dims, scalar_op_expr,
     shuffle_combine_expr,
 };
 
@@ -21,11 +20,7 @@ pub(super) const ROW_TILE: usize = 8;
 /// operand varies along, so a decoded weight run serves every row of the tile.
 /// Decided from strides and operand kinds only -- never extents -- so the
 /// emitted text stays extent-independent and a reused kernel stays valid.
-pub(super) fn row_tile_axis(
-    resolved: &BoundOp,
-    quantized: &[Option<Codec>],
-    numeric_policy: NumericPolicy,
-) -> Option<usize> {
+pub(super) fn row_tile_axis(resolved: &BoundOp, quantized: &[Option<Codec>]) -> Option<usize> {
     let BoundOpKind::Reduce {
         keep: Keep::Reduce,
         output_axes,
@@ -40,7 +35,7 @@ pub(super) fn row_tile_axis(
         && quantized.iter().any(Option::is_some)
         && !reduction_dims(resolved, output_axes).is_empty()
         && flat_packed_rows(resolved, quantized)
-        && reduce_is_cooperative(resolved, quantized, numeric_policy);
+        && resolved.reduce_folds_as_tree;
     if !eligible {
         return None;
     }
@@ -50,17 +45,18 @@ pub(super) fn row_tile_axis(
             .iter()
             .zip(operands)
             .filter(|(codec, _)| codec.is_some())
-            .all(|(_, (_, layout, _))| layout.stride(axis) == 0);
+            .all(|(_, (_, layout, _, _))| layout.stride(axis) == 0);
         let unpacked_varies = quantized
             .iter()
             .zip(operands)
             .filter(|(codec, _)| codec.is_none())
-            .any(|(_, (_, layout, _))| layout.stride(axis) != 0);
+            .any(|(_, (_, layout, _, _))| layout.stride(axis) != 0);
         packed_ignores && unpacked_varies && resolved.extents[axis as usize] > 1
     })
 }
 
 pub(super) fn push_row_tiled_cooperative_body(
+    target: Target,
     source: &mut String,
     resolved: &BoundOp,
     quantized: &[Option<Codec>],
@@ -92,7 +88,9 @@ pub(super) fn push_row_tiled_cooperative_body(
     let (init_expr, seeded_init) = fold_init_tokens(*init);
     let identity = cooperative_identity_token(resolved.node, *reduce_op)?;
 
-    source.push_str(&format!("    long long output_index = gid / {WARP_SIZE};\n"));
+    source.push_str(&format!(
+        "    long long output_index = gid / {WARP_SIZE};\n"
+    ));
     source.push_str(&format!(
         "    long long row_extent = u.output_extents[{tile_index}];\n"
     ));
@@ -171,19 +169,13 @@ pub(super) fn push_row_tiled_cooperative_body(
     source.push_str(&format!(
         "    for (long long chunk = (long long)lane * 8; chunk < u.reduction_total; chunk += {WARP_SIZE} * 8) {{\n"
     ));
-    push_reduction_coord_decompose(
-        source,
-        "chunk",
-        reduce_rank,
-        reduce_rank.max(1),
-        "        ",
-    );
+    push_reduction_coord_decompose(source, "chunk", reduce_rank, reduce_rank.max(1), "        ");
     source.push_str("        long long r = chunk;\n");
     for (index, &codec) in quantized.iter().enumerate() {
         let Some(codec) = codec else { continue };
-        let (_, layout, _) = &resolved.operands()[index];
+        let (_, layout, _, _) = &resolved.operands()[index];
         push_packed_matmul_offset(source, index, layout, output_axes, resolved, "        ");
-        push_weight_chunk(source, resolved, index, codec)?;
+        push_weight_chunk(target, source, quantized, index, &codec);
     }
     source.push_str(
         "        for (long long inner = 0; inner < 8 && chunk + inner < u.reduction_total; inner++) {\n",
@@ -215,7 +207,7 @@ pub(super) fn push_row_tiled_cooperative_body(
     ));
     for (index, &codec) in quantized.iter().enumerate() {
         let read = match codec {
-            Some(codec) => format!("{}[inner]", weight_chunk_name(codec, index)),
+            Some(_) => format!("{}[inner]", chunk_array_name(index)),
             None => format!("in{index}[row_off{index}[slot] + reduce_off{index}]"),
         };
         source.push_str(&format!("                scratch[{index}] = {read};\n"));
@@ -254,13 +246,11 @@ pub(super) fn push_row_tiled_cooperative_body(
     source.push_str(&format!(
         "            {element_type} shuffled = __shfl_down_sync(PROXIMA_ALL_LANES, accumulator[slot], shift);\n"
     ));
-    let shuffle_expr = shuffle_combine_expr(
-        resolved.node,
-        *reduce_op,
-        "accumulator[slot]",
-        "shuffled",
-    )?;
-    source.push_str(&format!("            accumulator[slot] = {shuffle_expr};\n"));
+    let shuffle_expr =
+        shuffle_combine_expr(resolved.node, *reduce_op, "accumulator[slot]", "shuffled")?;
+    source.push_str(&format!(
+        "            accumulator[slot] = {shuffle_expr};\n"
+    ));
     source.push_str("        }\n");
     source.push_str("    }\n");
 
@@ -297,36 +287,24 @@ pub(super) fn push_row_tiled_cooperative_body(
     Ok(())
 }
 
-fn weight_chunk_name(codec: Codec, index: usize) -> String {
-    match codec {
-        Codec::Q4_0 => format!("q4_0_chunk{index}"),
-        Codec::Q8_0 => format!("q8_0_chunk{index}"),
-        Codec::Q6K => format!("q6k_chunk{index}"),
-        _ => format!("weight_chunk{index}"),
-    }
-}
-
 fn push_weight_chunk(
+    target: Target,
     source: &mut String,
-    resolved: &BoundOp,
+    quantized: &[Option<Codec>],
     index: usize,
-    codec: Codec,
-) -> Result<(), EmitError> {
-    match codec {
-        Codec::Q4_0 | Codec::Q8_0 | Codec::Q6K => match chunk_codec(codec) {
-            Some(spec) => push_chunk_decode(source, index, spec),
-            None => return Err(EmitError::CudaUnsupportedCodec { node: resolved.node }),
-        },
-        _ => {
-            let read = operand_read(resolved.node, index, &format!("(off{index} + slot)"), Some(codec))?;
-            source.push_str(&format!("        float weight_chunk{index}[8];\n"));
-            source.push_str("        #pragma unroll\n");
-            source.push_str("        for (int slot = 0; slot < 8; slot++) {\n");
-            source.push_str(&format!(
-                "            weight_chunk{index}[slot] = (chunk + slot < u.reduction_total) ? (float)({read}) : 0.0f;\n"
-            ));
-            source.push_str("        }\n");
-        }
+    codec: &Codec,
+) {
+    if chunk_admits(codec) {
+        push_chunk_decode(target, source, quantized, index, codec);
+        return;
     }
-    Ok(())
+    let read = operand_read(target, quantized, index, &format!("(off{index} + slot)"));
+    let chunk = chunk_array_name(index);
+    source.push_str(&format!("        float {chunk}[8];\n"));
+    source.push_str("        #pragma unroll\n");
+    source.push_str("        for (int slot = 0; slot < 8; slot++) {\n");
+    source.push_str(&format!(
+        "            {chunk}[slot] = (chunk + slot < u.reduction_total) ? (float)({read}) : 0.0f;\n"
+    ));
+    source.push_str("        }\n");
 }

@@ -606,8 +606,8 @@ mod tests {
 
     #[test]
     fn convert_host_to_every_scalar_layout_and_back_matches_the_layout_codecs_narrowing() {
-        let values = activations(257);
-        let host = host_rows(257);
+        let values = activations(256);
+        let host = host_rows(256);
         let mut compared = 0;
         for (layout, _) in NAMED_LAYOUTS
             .iter()

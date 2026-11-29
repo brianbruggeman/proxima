@@ -18,7 +18,7 @@
 use std::fs::File;
 
 use memmap2::Mmap;
-use omega::{Binding, PackedOperands};
+use omega::Binding;
 use proxima_gguf::parse_complete;
 use proxima_model_interop::{KvLayout, bind_speculative_verify, bind_symbols, symbols};
 use proxima_tensor::bind::{BoundOpKind, prune_dead};
@@ -122,7 +122,7 @@ async fn gemma4_e2b_verify_binds_35_row_tiled_attention_ops_in_70_dispatches() {
             let BoundOpKind::CachedAttention { head_dim, .. } = &bound.kind else {
                 unreachable!("filtered to CachedAttention above");
             };
-            let kernel = omega::emit(bound, &PackedOperands::new(), policy)
+            let kernel = omega::emit(bound, policy)
                 .expect("the bound verify attention op emits");
             assert!(
                 kernel.entry.ends_with("_rt"),

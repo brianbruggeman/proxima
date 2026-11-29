@@ -26,6 +26,8 @@
 #![cfg_attr(not(feature = "std"), no_std)]
 #![forbid(unsafe_code)]
 #![deny(rustdoc::broken_intra_doc_links, rustdoc::private_intra_doc_links)]
+// an eager `ok_or(f())` ran a linear format-name scan per decoded element; build errors lazily
+#![deny(clippy::or_fun_call)]
 // The wire format constants keep the sidecar's own variant spellings (`Q4K`, `Iq1S`, `Mxfp4`,
 // `Float16`): renaming them to upper case would rewrite 2600 call sites and every on-disk tag
 // spelling for no gain.
@@ -51,6 +53,8 @@ pub mod codec {
 pub mod compare;
 pub mod convert;
 pub mod decode;
+pub mod decode_plan;
+pub mod decode_run;
 pub mod dtype;
 pub mod encode;
 pub mod encode_rule;
@@ -59,6 +63,7 @@ pub mod float_layout;
 pub mod float_layout_codec;
 pub mod flow_match;
 pub mod schedule;
+pub mod fit_scalar;
 pub mod format;
 pub mod format_codec;
 pub mod format_id;
@@ -71,23 +76,26 @@ pub mod numerics;
 pub mod packed_rows;
 pub mod range_fit;
 pub mod rng;
+mod symmetric_fit;
 pub mod row_block;
+pub mod run_plan;
 pub mod sized;
 pub mod tables;
 mod two_level;
 pub mod value;
 
-pub use block_layout::{BlockLayout, Coded, Field, Plane, SubSearch};
+pub use block_layout::{BlockLayout, Coded, Field, Plane, SubFit, SubSearch};
 pub use convert::{Overflow, Rounding, narrow_to_format, narrow_to_layout};
 pub use decode::{decode_block, decode_blocks, decode_scalar, encode_scalar};
+pub use decode_plan::DecodePlan;
 pub use dtype::DType;
 pub use encode::{encode_blocks, reach};
 pub use encode_rule::{CodeClamp, CodeRounding, EncodeRule, ScaleArithmetic, FitError, FitWeighting, RangeFit, ScaleStatistic, StoredMin, SubRule, ScaleRounding};
 pub use error::NumericError;
 pub use float_layout::{FloatLayout, SignEncoding, Specials};
-pub use format::{LevelFormat, LevelGeometry, LevelTable, NumericFormat};
+pub use format::{LevelFormat, LevelTable, NumericFormat};
 pub use format_id::FormatId;
-pub use int8_dot::{Int8DotShape, int8_dot_shape};
+pub use int8_dot::{Int8DotShape, int8_dot_shape, level_exact_in};
 pub use lane::all_lanes_mask;
 pub use numeric::{NumericPolicy, NumericRewrite, admit, dense_matmul_uses_bf16_tiles};
 pub use numerics::Numerics;

@@ -12,6 +12,7 @@ use proxima_numeric::DType;
 use proxima_tensor::NodeId;
 
 use crate::cuda::target::Target;
+use crate::cuda::{CONVERSION_INCLUDES_MARK, resolve_conversion_includes};
 use crate::cuda_layout::layout_store_cuda;
 use crate::encode_render::EncodeDialect;
 
@@ -27,8 +28,10 @@ pub struct CudaEncode {
 impl EncodeDialect for CudaEncode {
     fn prelude(&self) -> String {
         let mut source = String::new();
-        crate::cuda::preamble(self.target, &mut source, self.target.bfloat_type);
-        source
+        crate::cuda::preamble(self.target, &mut source);
+        // the encode body is assembled after the prelude, so the includes resolve in `scalar_store`,
+        // the one function that names a conversion type
+        source.replace(CONVERSION_INCLUDES_MARK, "")
     }
 
     fn storage_token(&self, bytes: usize) -> Option<&'static str> {
@@ -41,7 +44,8 @@ impl EncodeDialect for CudaEncode {
     }
 
     fn scalar_store(&self, layout: FloatLayout, name: &str) -> Option<String> {
-        layout_store_cuda(self.target, layout, name).ok()
+        let store = layout_store_cuda(self.target, layout, name).ok()?;
+        Some(resolve_conversion_includes(self.target, format!("{CONVERSION_INCLUDES_MARK}{store}")))
     }
 
     fn scalar_refusal(&self, layout: &FloatLayout) -> Option<&'static str> {

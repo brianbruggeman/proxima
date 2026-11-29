@@ -50,7 +50,6 @@ use std::fs::File;
 use std::io::Write;
 
 use memmap2::Mmap;
-use omega::PackedOperands;
 use proxima_gguf::parse_complete;
 use proxima_model_interop::{bind_checkpoint, bind_symbols};
 use proxima_tensor::bind::{BoundOp, BoundOpKind};
@@ -139,7 +138,7 @@ fn truncated_debug(kind: &BoundOpKind) -> String {
 }
 
 fn read_sources(bound: &BoundOp) -> Vec<u32> {
-    bound.operands().iter().map(|(node, _, _)| node.0).collect()
+    bound.operands().iter().map(|(node, _, _, _)| node.0).collect()
 }
 
 /// Locates one layer's `(q_reduce_index, wo_reduce_index)` inside a bound
@@ -160,14 +159,14 @@ fn find_layer_span_bounds(
             && bound
                 .operands()
                 .iter()
-                .any(|(node, _, _)| *node == q_weight_node)
+                .any(|(node, _, _, _)| *node == q_weight_node)
     })?;
     let wo_reduce_index = bound_ops.iter().position(|bound| {
         matches!(bound.kind, BoundOpKind::Reduce { .. })
             && bound
                 .operands()
                 .iter()
-                .any(|(node, _, _)| *node == wo_weight_node)
+                .any(|(node, _, _, _)| *node == wo_weight_node)
     })?;
     (wo_reduce_index > q_reduce_index).then_some((q_reduce_index, wo_reduce_index))
 }
@@ -187,7 +186,7 @@ fn is_chain_op(bound: &BoundOp, named: &BTreeMap<NodeId, &str>, fused: bool) -> 
     if fused {
         return matches!(bound.kind, BoundOpKind::CachedAttention { .. });
     }
-    !bound.operands().iter().any(|(node, _, _)| {
+    !bound.operands().iter().any(|(node, _, _, _)| {
         named
             .get(node)
             .is_some_and(|name| is_projection_norm_or_rope_leaf(name))
@@ -312,12 +311,11 @@ fn run_one_bind(
             }
         }
         if !fuse_cached_attention && GRID_CENSUS_LAYERS.contains(&layer) {
-            let packed_operands = PackedOperands::new();
             for (offset, bound) in span.iter().enumerate() {
                 if !is_chain_op(bound, named, false) {
                     continue;
                 }
-                match omega::emit(bound, &packed_operands, numeric_policy) {
+                match omega::emit(bound, numeric_policy) {
                     Ok(kernel) => println!(
                         "grid[{label}] layer={layer} span_offset={offset} \
                          boundop_index={} kind={} threads={} threadgroup_width={:?} depth={}",
@@ -329,7 +327,7 @@ fn run_one_bind(
                     ),
                     Err(error) => println!(
                         "grid[{label}] layer={layer} span_offset={offset} boundop_index={} \
-                         kind={} emit_error={error} (empty PackedOperands -- unquantized-read \
+                         kind={} emit_error={error} (no operand format -- unquantized-read \
                          assumption; a quantized operand here would legitimately fail emit)",
                         q_reduce_index + 1 + offset,
                         bound.kind.name()

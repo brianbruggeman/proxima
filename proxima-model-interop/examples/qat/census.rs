@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 
-use omega::{MetalError, PackedOperands, emit, plan};
+use omega::{MetalError, emit, plan};
 use proxima_tensor::cpu::QuantizedBlock;
 use proxima_tensor::op::{Extent, NodeId, Op};
 use proxima_tensor::{BoundOp, Shapes, TensorError, bind, bind_with_fusion, block_node_ids, infer};
@@ -34,7 +34,7 @@ fn node_ids(count: usize) -> Vec<NodeId> {
 }
 
 fn emit_verdict(bound: &BoundOp) -> Verdict {
-    match emit(bound, &PackedOperands::new(), NumericPolicy::default()) {
+    match emit(bound, NumericPolicy::default()) {
         Ok(_) => Verdict::Accepted,
         Err(error) => Verdict::Rejected(error.to_string()),
     }

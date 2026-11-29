@@ -1308,7 +1308,7 @@ fn axis_reduce_parity_holds_for_every_cooperative_reduce_body() {
 /// real `attended`/`score_even`/`score_odd` decode shapes, 127/128 the
 /// boundary a non-zero threshold would draw, 4096 the `sum_squares` shape
 /// that stays cooperative regardless. Whichever route
-/// `msl::reduce_is_cooperative` picks for a given length (serial below a
+/// `lower` picks (`reduce_folds_as_tree`) for a given length (serial below a
 /// non-zero threshold, cooperative otherwise — this crate compiles ONE
 /// routing per build, so this test cannot see both at once, only whichever
 /// the current binary was built with), the CPU oracle must agree with it —

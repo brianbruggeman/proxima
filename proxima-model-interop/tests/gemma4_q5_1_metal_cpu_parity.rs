@@ -18,13 +18,12 @@
 //! (`QuantizedBlock::Q3K | Q4K | Q5K | Q6K | Q8_0 | Q4_0 | Q5_1 | ... =>
 //! upload_packed_bytes(...)`) uploads `Q5_1`'s raw packed bytes to the GPU
 //! UNCHANGED, the same no-dequant-on-host path every genuinely-supported
-//! packed codec takes. But `omega/src/metal/device_buffers_arena_plan.rs`'s
-//! `packed_operands_of` -- which decides which uploaded nodes the Metal
-//! kernel generator treats as a packed quantized operand needing an unpack
-//! read -- has NO `Q5_1` arm in its match; its own doc says so explicitly:
-//! "decide-only codecs so far (CPU-only, see `proxima_tensor::cpu`) -- no
-//! `Codec`/unpack-kernel entry exists yet, so these fall out of
-//! `packed_operands` exactly like `Float32`". `msl::Codec` itself
+//! packed codec takes. But the format the Metal kernel generator reads off
+//! each bound operand (stamped at bind from `LeafFormats::from_blocks`, in
+//! `proxima-tensor/src/bind/leaf_formats.rs`) decides which operands need an
+//! unpack read, and this test records that `Q5_1` has no unpack-kernel entry
+//! (CPU-only decide codec, see `proxima_tensor::cpu`), so it falls out of
+//! the packed set exactly like `Float32`. `msl::Codec` itself
 //! (`omega/src/msl/kernel_types_identity.rs`) confirms: `Q2K, Q3K, Q4K,
 //! Q5K, Q6K, Q8_0, Q4_0` all have entries; `Q5_1` has none.
 //!
@@ -274,8 +273,8 @@ fn metal_matches_cpu_on_real_q5_1_down_projection_bytes() {
         metal_vs_cpu <= 1e-3,
         "PROVEN (not guessed): metal disagrees with cpu on a Q5_1-quantized weight (real bytes off \
          gemma4's own blk.0.ffn_down.weight) -- omega::msl::Codec has no Q5_1 unpack-kernel \
-         entry (kernel_types_identity.rs), so device_buffers_arena_plan.rs's packed_operands_of \
-         excludes Q5_1 from the packed-operand set the kernel generator special-cases, while \
+         entry (kernel_types_identity.rs), so the format stamped on the bound operand at bind \
+         (LeafFormats::from_blocks) leaves Q5_1 out of what the kernel generator unpacks, while \
          placements_execute_named.rs still uploads Q5_1's raw packed bytes unchanged (the same \
          no-copy path every genuinely-supported codec takes) -- the generated kernel then reads \
          those bytes as literal f32, with no unpack step: relative_error={metal_vs_cpu:e}"

@@ -6351,6 +6351,7 @@ op_profile_kind step=3 kind=cached_attention_merge op_count=35 gpu_ms=0.500 oper
     fn cuda_overlay_carries_both_llama_activation_policy_fields() {
         let policy = merged_settings("cuda").numeric_policy;
         assert!(policy.activation_quantization);
+        assert!(policy.input_rounding, "the cuda overlay grants operand rounding beside activation quantization");
         assert_eq!(policy.reciprocal_activation_scale_above_rows, Some(8));
         assert_eq!(policy.activation_scale_arithmetic, ScaleArithmetic::Quotient);
     }

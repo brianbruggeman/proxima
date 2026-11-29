@@ -29,7 +29,7 @@ use core::ops::Range;
 use memmap2::Mmap;
 use std::sync::Arc;
 
-use proxima_gguf::quant::{bf16, f16, q2_k, q3_k, q4_0, q4_k, q5_0, q5_1, q5_k, q6_k, q8_0};
+use proxima_numeric::decode::decode_blocks;
 use proxima_tensor::NodeId;
 #[cfg(any(test, feature = "gpu"))]
 use proxima_tensor::cpu::ExpertPayloadSpan;
@@ -129,7 +129,8 @@ pub fn encode_expert_copy_into(
             },
         ));
     }
-    quantize_to_kind(codec, rows, output).map_err(InteropError::Quant)
+    quantize_to_kind(codec, rows, output)?;
+    Ok(())
 }
 
 /// Re-encodes one already-packed expert into caller-owned storage.
@@ -152,9 +153,8 @@ pub fn recode_expert_into(
     scratch: &mut [f32],
     output: &mut [u8],
 ) -> Result<usize, InteropError> {
-    let source_layout = crate::bind::codec_to_ggml_type(source_codec)?.wire_shape();
-    let block_bytes = source_layout.block_bytes as usize;
-    let block_elements = source_layout.block_elements as usize;
+    let block_bytes = usize::from(source_codec.bytes_per_block());
+    let block_elements = usize::from(source_codec.elements_per_block());
     if !source_bytes.len().is_multiple_of(block_bytes) {
         return Err(InteropError::Quant(
             proxima_gguf::quant::QuantError::InputNotBlockMultiple {
@@ -182,87 +182,9 @@ pub fn recode_expert_into(
             },
         ));
     }
-    dequantize_expert(source_codec, source_bytes, scratch)?;
+    decode_blocks(&source_codec, source_bytes, scratch)?;
     quantize_to_kind(target_codec, scratch, output)?;
     Ok(target_bytes)
-}
-
-fn dequantize_expert(codec: Codec, source: &[u8], output: &mut [f32]) -> Result<(), InteropError> {
-    match codec {
-        Codec::Float32 => read_f32_le(source, output),
-        Codec::Q2K => q2_k::dequantize(source, output),
-        Codec::Q3K => q3_k::dequantize(source, output),
-        Codec::Q4K => q4_k::dequantize(source, output),
-        Codec::Q5K => q5_k::dequantize(source, output),
-        Codec::Q6K => q6_k::dequantize(source, output),
-        Codec::Q8_0 => q8_0::dequantize(source, output),
-        Codec::Q4_0 => q4_0::dequantize(source, output),
-        Codec::Float16 => f16::dequantize(source, output),
-        Codec::BFloat16 => bf16::dequantize(source, output),
-        Codec::BFloat8 => Err(proxima_gguf::quant::QuantError::UnsupportedCodec { codec: "bf8" }),
-        Codec::Bf8E5M2 => {
-            Err(proxima_gguf::quant::QuantError::UnsupportedCodec { codec: "bf8_e5m2" })
-        }
-        Codec::Bf4E2M1 => {
-            Err(proxima_gguf::quant::QuantError::UnsupportedCodec { codec: "bf4_e2m1" })
-        }
-        Codec::Fp6E3M2 => {
-            Err(proxima_gguf::quant::QuantError::UnsupportedCodec { codec: "fp6_e3m2" })
-        }
-        Codec::Q5_1 => q5_1::dequantize(source, output),
-        Codec::Q5_0 => q5_0::dequantize(source, output),
-        // The 15 newly-recognized codecs with no `proxima_tensor::cpu`
-        // decode variant at all -- `crate::bind::as_block`'s own doc names
-        // the same set. A recode source/target neither this crate's
-        // `proxima_gguf::quant` bindings nor `QuantizedBlock` decode.
-        Codec::Q4_1 => Err(proxima_gguf::quant::QuantError::UnsupportedCodec { codec: "q4_1" }),
-        Codec::Q8_1 => Err(proxima_gguf::quant::QuantError::UnsupportedCodec { codec: "q8_1" }),
-        Codec::Q8_1Grouped => Err(proxima_gguf::quant::QuantError::UnsupportedCodec { codec: "q8_1_grouped" }),
-        Codec::Q8K => Err(proxima_gguf::quant::QuantError::UnsupportedCodec { codec: "q8_k" }),
-        Codec::Iq1S => Err(proxima_gguf::quant::QuantError::UnsupportedCodec { codec: "iq1_s" }),
-        Codec::Iq1M => Err(proxima_gguf::quant::QuantError::UnsupportedCodec { codec: "iq1_m" }),
-        Codec::Iq2Xxs => {
-            Err(proxima_gguf::quant::QuantError::UnsupportedCodec { codec: "iq2_xxs" })
-        }
-        Codec::Iq2S => Err(proxima_gguf::quant::QuantError::UnsupportedCodec { codec: "iq2_s" }),
-        Codec::Iq3S => Err(proxima_gguf::quant::QuantError::UnsupportedCodec { codec: "iq3_s" }),
-        Codec::Iq4Nl => Err(proxima_gguf::quant::QuantError::UnsupportedCodec { codec: "iq4_nl" }),
-        Codec::Iq2Xs => Err(proxima_gguf::quant::QuantError::UnsupportedCodec { codec: "iq2_xs" }),
-        Codec::Iq3Xxs => {
-            Err(proxima_gguf::quant::QuantError::UnsupportedCodec { codec: "iq3_xxs" })
-        }
-        Codec::Iq4Xs => Err(proxima_gguf::quant::QuantError::UnsupportedCodec { codec: "iq4_xs" }),
-        Codec::Tq10 => Err(proxima_gguf::quant::QuantError::UnsupportedCodec { codec: "tq1_0" }),
-        Codec::Tq20 => Err(proxima_gguf::quant::QuantError::UnsupportedCodec { codec: "tq2_0" }),
-        Codec::Mxfp4 => Err(proxima_gguf::quant::QuantError::UnsupportedCodec { codec: "mxfp4" }),
-        Codec::Nvfp4 => Err(proxima_gguf::quant::QuantError::UnsupportedCodec { codec: "nvfp4" }),
-        Codec::Q1_0 => Err(proxima_gguf::quant::QuantError::UnsupportedCodec { codec: "q1_0" }),
-        Codec::Q2_0 => Err(proxima_gguf::quant::QuantError::UnsupportedCodec { codec: "q2_0" }),
-        Codec::Ptq1_0 => {
-            Err(proxima_gguf::quant::QuantError::UnsupportedCodec { codec: "ptq1_0" })
-        }
-        Codec::Pq2_0 => {
-            Err(proxima_gguf::quant::QuantError::UnsupportedCodec { codec: "pq2_0" })
-        }
-        _ => Err(proxima_gguf::quant::QuantError::UnsupportedCodec {
-            codec: codec_name_suffix(codec),
-        }),
-    }
-    .map_err(InteropError::from)
-}
-
-fn read_f32_le(source: &[u8], output: &mut [f32]) -> Result<(), proxima_gguf::quant::QuantError> {
-    if source.len() != output.len() * 4 {
-        return Err(proxima_gguf::quant::QuantError::OutputSizeMismatch {
-            found: output.len(),
-            expected: source.len() / 4,
-        });
-    }
-    let (chunks, _) = source.as_chunks::<4>();
-    for (value, chunk) in output.iter_mut().zip(chunks) {
-        *value = f32::from_le_bytes(*chunk);
-    }
-    Ok(())
 }
 
 /// A dense weight's output and input feature extents, grouped so the paging
@@ -1258,6 +1180,7 @@ impl Drop for StepGuard<'_, '_> {
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
+    use proxima_gguf::quant::{q2_k, q4_k};
     use std::io::Write;
 
     fn q4k_stack_bytes(expert_count: usize) -> Vec<u8> {
@@ -1627,16 +1550,23 @@ mod tests {
     }
 
     #[test]
-    fn unsupported_target_error_names_the_requested_codec() {
-        let decoded = vec![0.0_f32; 32];
-        let mut output = vec![0_u8; 20];
+    fn quantize_to_kind_refuses_exactly_the_formats_the_encode_probe_refuses() {
+        let mut encodable = 0;
+        for format in Codec::ALL {
+            let decoded: Vec<_> = (0..usize::from(format.elements_per_block()))
+                .map(|index| index as f32 * 0.1 - 1.5)
+                .collect();
+            let mut output = vec![0_u8; usize::from(format.bytes_per_block())];
 
-        let error = quantize_to_kind(Codec::Q4_1, &decoded, &mut output)
-            .expect_err("q4_1 has no encoder");
+            let result = quantize_to_kind(format, &decoded, &mut output);
 
-        assert_eq!(
-            error.to_string(),
-            "no dequantizer is registered for GGML codec q4_1"
-        );
+            assert_eq!(
+                result.is_ok(),
+                crate::bind::target_has_encoder(&format),
+                "{format:?}: encode result {result:?} disagrees with the probe"
+            );
+            encodable += usize::from(result.is_ok());
+        }
+        assert!(encodable > 0, "no format encoded");
     }
 }

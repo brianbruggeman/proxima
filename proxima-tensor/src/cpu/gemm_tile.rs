@@ -387,8 +387,8 @@ pub(super) fn width_tile_plan(context: &WidthPathContext) -> Option<WidthTilePla
     };
 
     let operands = context.resolved.operands();
-    let (_, layout_a_raw, gather_a) = &operands[operand_a as usize];
-    let (_, layout_b_raw, gather_b) = &operands[operand_b as usize];
+    let (_, layout_a_raw, gather_a, _) = &operands[operand_a as usize];
+    let (_, layout_b_raw, gather_b, _) = &operands[operand_b as usize];
     if gather_a.is_some() || gather_b.is_some() {
         #[cfg(feature = "instrument")]
         record_decline(
@@ -979,7 +979,7 @@ pub(super) fn width_tile_pack_candidate(resolved: &BoundOp) -> Option<WidthTileP
     let strides: Vec<i64> = resolved
         .operands()
         .iter()
-        .map(|(_, view, _)| last_output_dim.map_or(0, |dim| view.stride(dim)))
+        .map(|(_, view, _, _)| last_output_dim.map_or(0, |dim| view.stride(dim)))
         .collect();
     let context = WidthPathContext {
         resolved,
@@ -1042,7 +1042,7 @@ pub(super) fn build_packed_width_panels(
         let Some(plan) = width_tile_pack_candidate(computed) else {
             continue;
         };
-        let (b_node, _, _) = computed.operands()[plan.b_operand];
+        let (b_node, _, _, _) = computed.operands()[plan.b_operand];
         if !constant_nodes.contains(&b_node) || shapes.of(b_node).len() != 2 {
             continue;
         }

@@ -1657,7 +1657,7 @@ pub(super) unsafe fn dot_q4k_q8k_block_avx2(weight_block: &[u8], q8k_block: &[u8
 }
 
 /// A full `Q4_K`-quantized weight matrix (`rows` x `k`) times one `f32`
-/// activation vector -- [`matmul_q4k_f32`]'s packed-arithmetic sibling.
+/// activation vector -- the packed-arithmetic sibling of the fused decode path.
 /// Quantizes `activation` to `Q8_K` exactly once ([`quantize_row_q8k`],
 /// this function's own doc note on why: hoisted out of the row loop), then
 /// calls [`dot_q4k_q8k`] per row against that one shared quantized buffer.
@@ -2120,7 +2120,7 @@ pub(super) unsafe fn dot_q5k_q8k_block_neon_dotprod(weight_block: &[u8], q8k_blo
 }
 
 /// A full `Q5_K`-quantized weight matrix (`rows` x `k`) times one `f32`
-/// activation vector — [`matmul_q5k_f32`]'s packed-arithmetic sibling,
+/// activation vector — the packed-arithmetic sibling of the fused decode path,
 /// same structure as [`matmul_q4k_q8k_f32`].
 ///
 /// # Errors
@@ -2579,7 +2579,7 @@ pub(super) unsafe fn dot_q6k_q8k_block_neon_dotprod(weight_block: &[u8], q8k_blo
 }
 
 /// A full `Q6_K`-quantized weight matrix (`rows` x `k`) times one `f32`
-/// activation vector — [`matmul_q6k_f32`]'s packed-arithmetic sibling.
+/// activation vector — the packed-arithmetic sibling of the fused decode path.
 ///
 /// # Errors
 /// Propagates [`quantize_row_q8k`]'s and [`dot_q6k_q8k`]'s

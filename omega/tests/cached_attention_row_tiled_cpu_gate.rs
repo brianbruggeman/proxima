@@ -201,7 +201,7 @@ fn the_verify_program_binds_row_tiled_attention_and_the_cpu_oracle_agrees_with_t
         let attention = attention_ops(&resolved);
         assert_eq!(attention.len(), 2, "{cell}: both layers fuse");
         for bound in &attention {
-            let kernel = omega::emit(bound, &omega::PackedOperands::new(), policy)
+            let kernel = omega::emit(bound, policy)
                 .expect("the bound attention op emits");
             assert!(
                 kernel.entry.ends_with("_rt"),
@@ -320,7 +320,7 @@ fn the_kernel_transcription_reproduces_the_cpu_oracle_on_the_programs_own_activa
                 .expect("the oracle output was computed");
             let live = operand(8)[0] as i64;
             let half_dim = (*head_dim / 2) as usize;
-            let kernel = omega::emit(bound, &omega::PackedOperands::new(), policy)
+            let kernel = omega::emit(bound, policy)
                 .expect("the bound attention op emits");
             let width = kernel.grid.threadgroup_width.expect("a fixed width");
             let tile_rows = entry_number(&kernel.entry, "_r");
@@ -406,7 +406,7 @@ fn rows_under_one_fragment_of_a_two_group_head_keep_the_one_dispatch_kernel_and_
     let attention = attention_ops(&resolved);
     assert_eq!(attention.len(), 2, "rows {rows}: both layers fuse");
     for bound in &attention {
-        let kernel = omega::emit(bound, &omega::PackedOperands::new(), policy)
+        let kernel = omega::emit(bound, policy)
             .expect("the bound attention op emits");
         assert!(
             !kernel.entry.ends_with("_rt") && !kernel.entry.ends_with("_ds"),

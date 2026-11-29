@@ -1,0 +1,237 @@
+//! The format matrix: every `NumericFormat::ALL` member through the one omega entry
+//! (`plan_named` / `execute_plan_named`) on each backend, compared bit for bit to its oracle.
+//!
+//! One body (`run_matrix`), one thin case per backend. The program is `Input("weight")` then one
+//! `Elementwise` `Identity` over the weight's element space, so the output is the decoded block.
+//!
+//! Oracles: the llama.cpp fixture (`proxima-numeric/tests/fixtures/llama_dequant/`) whose manifest
+//! name matches the format's `name()`; a format with no fixture is encoded by `FormatCodec` from
+//! the same real values the fixtures were cut from, and expected is `decode_blocks` of those bytes.
+//!
+//! The test prints every row, then asserts, so a failing run's output is the baseline table.
+
+#![cfg(feature = "cpu")]
+// every expect below runs against fixtures this test ships with or data it just built; a failure is the
+// test failing, not a production path
+#![allow(clippy::expect_used)]
+
+use std::fmt::Write as _;
+use std::fs;
+use std::mem::MaybeUninit;
+use std::path::PathBuf;
+
+use omega::backend::{Engine, GpuDriver, execute_plan_named, plan_named};
+use proxima_numeric::{FormatCodec, NumericFormat, NumericPolicy, decode_blocks, encode_blocks};
+use proxima_tensor::{Extent, IndexMap, NodeId, Op, QuantizedBlock, ScalarOp, append, projection};
+
+const ELEMENTS: usize = 1024;
+// the ggml type id of the fixture cut straight from the model's own tensor; its decode is the source values
+const SOURCE_GGML_ID: u32 = 30;
+
+struct Fixture {
+    name: String,
+    ggml_id: u32,
+}
+
+enum Oracle {
+    Llama,
+    Codec,
+    WalkerOnly,
+}
+
+impl Oracle {
+    fn label(&self) -> &'static str {
+        match self {
+            Self::Llama => "llama.cpp",
+            Self::Codec => "codec",
+            Self::WalkerOnly => "walker-only",
+        }
+    }
+}
+
+struct Case {
+    format: NumericFormat,
+    oracle: Oracle,
+    bytes: Vec<u8>,
+    expected_bits: Vec<u32>,
+}
+
+fn fixture_dir() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../proxima-numeric/tests/fixtures/llama_dequant")
+}
+
+fn manifest() -> Vec<Fixture> {
+    let text = fs::read_to_string(fixture_dir().join("manifest.tsv")).expect("manifest.tsv ships with the fixtures");
+    text.lines()
+        .skip(1)
+        .map(|line| {
+            let mut columns = line.split('\t');
+            let name = columns.next().expect("name column").to_string();
+            let ggml_id = columns.next().expect("id column").parse().expect("id is a number");
+            Fixture { name, ggml_id }
+        })
+        .collect()
+}
+
+fn read_fixture(name: &str) -> (Vec<u8>, Vec<u32>) {
+    let bytes = fs::read(fixture_dir().join(format!("{name}.bin"))).expect("fixture block bytes");
+    let text = fs::read_to_string(fixture_dir().join(format!("{name}.expected.txt"))).expect("fixture expected values");
+    let bits = text
+        .lines()
+        .map(|line| u32::from_str_radix(line.trim(), 16).expect("expected line is a hex bit pattern"))
+        .collect();
+    (bytes, bits)
+}
+
+fn decode_bits(format: &NumericFormat, bytes: &[u8]) -> Vec<u32> {
+    let mut out = vec![Default::default(); ELEMENTS];
+    decode_blocks(format, bytes, &mut out).expect("host decode of a well-formed block");
+    out.iter().map(|value| value.to_bits()).collect()
+}
+
+fn format_named(name: &str) -> Option<NumericFormat> {
+    NumericFormat::from_name(&name.to_ascii_lowercase())
+}
+
+fn codec_decode_bits(codec: &FormatCodec, bytes: &[u8]) -> Result<Vec<u32>, String> {
+    let mut slots = vec![MaybeUninit::uninit(); ELEMENTS];
+    codec.decode(bytes, &mut slots).map_err(|error| format!("codec decode: {error}"))?;
+    // decode returned Ok, so it initialised every one of the ELEMENTS slots
+    Ok(slots.iter().map(|slot| unsafe { slot.assume_init() }.to_bits()).collect())
+}
+
+fn build_case(format: NumericFormat, fixtures: &[Fixture]) -> Result<Case, String> {
+    if let Some(fixture) = fixtures.iter().find(|fixture| format_named(&fixture.name) == Some(format)) {
+        let (bytes, expected_bits) = read_fixture(&fixture.name);
+        return Ok(Case { format, oracle: Oracle::Llama, bytes, expected_bits });
+    }
+    let source = fixtures.iter().find(|fixture| fixture.ggml_id == SOURCE_GGML_ID).expect("source fixture in manifest");
+    let (source_bytes, _) = read_fixture(&source.name);
+    let mut values = vec![Default::default(); ELEMENTS];
+    let source_format = format_named(&source.name).expect("source fixture names a format");
+    decode_blocks(&source_format, &source_bytes, &mut values).expect("source decode");
+    if let Some(codec) = FormatCodec::for_format(&format).filter(FormatCodec::can_encode) {
+        let len = codec.packed_len(ELEMENTS).ok_or("1024 elements is not whole blocks")?;
+        let mut bytes = vec![0u8; len];
+        codec.encode(&values, &mut bytes).map_err(|error| format!("encode: {error}"))?;
+        let expected_bits = codec_decode_bits(&codec, &bytes)?;
+        return Ok(Case { format, oracle: Oracle::Codec, bytes, expected_bits });
+    }
+    let len = format.packed_len(ELEMENTS).ok_or("1024 elements is not whole blocks")?;
+    let mut bytes = vec![0u8; len];
+    encode_blocks(&format, &values, &mut bytes).map_err(|error| format!("encode_blocks: {error}"))?;
+    let expected_bits = decode_bits(&format, &bytes);
+    Ok(Case { format, oracle: Oracle::WalkerOnly, bytes, expected_bits })
+}
+
+fn identity_program() -> (Vec<Op>, NodeId) {
+    // the packed leaf and the output both carry the element the walker decodes to
+    let element = NumericFormat::host_element().to_dtype().expect("the host element is a scalar layout");
+    let mut program = Vec::new();
+    let weight = append(
+        &mut program,
+        Op::Input { dtype: element, shape: vec![Extent::Static(ELEMENTS as u32)], name: Some("weight".into()) },
+    );
+    let copy = append(
+        &mut program,
+        Op::Elementwise {
+            dtype: element,
+            body: ScalarOp::Identity,
+            operands: vec![(weight, IndexMap::Affine(projection(1, &[0])))],
+            name: None,
+        },
+    );
+    (program, copy)
+}
+
+fn run_case(engine: Engine, driver: Option<GpuDriver>, case: &Case) -> Result<Vec<u32>, String> {
+    let (program, output) = identity_program();
+    let named = [("weight", QuantizedBlock::Packed { codec: case.format, bytes: &case.bytes })];
+    let mut plan = plan_named(engine, driver, &program, &[], &named, &[output], NumericPolicy::default())
+        .map_err(|error| format!("plan: {error}"))?;
+    let result = execute_plan_named(&mut plan, &named).map_err(|error| format!("execute: {error}"))?;
+    Ok(result.root().iter().map(|value| value.to_bits()).collect())
+}
+
+fn ulp_distance(left: u32, right: u32) -> u32 {
+    let ordered = |bits: u32| if bits >> 31 == 1 { !bits } else { bits | (1 << 31) };
+    ordered(left).abs_diff(ordered(right))
+}
+
+#[derive(Default)]
+struct Tally {
+    run: usize,
+    refused: usize,
+    exact: usize,
+    mismatched: usize,
+}
+
+fn row(name: &str, oracle: &str, result: &str) -> String {
+    format!("| {name:<14} | {oracle:<11} | {result}\n")
+}
+
+fn run_matrix(label: &str, engine: Engine, driver: Option<GpuDriver>) {
+    let fixtures = manifest();
+    let mut table = String::new();
+    let mut tally = Tally::default();
+    for format in NumericFormat::ALL {
+        let name = format.name().expect("every ALL member has a name");
+        let case = match build_case(format, &fixtures) {
+            Ok(case) => case,
+            Err(error) => {
+                tally.refused += 1;
+                let _ = write!(table, "{}", row(name, "-", &format!("NO ORACLE: {error}")));
+                continue;
+            }
+        };
+        tally.run += 1;
+        let result = match run_case(engine, driver, &case) {
+            Err(error) => {
+                tally.refused += 1;
+                format!("REFUSED {error}")
+            }
+            Ok(got) if got == case.expected_bits => {
+                tally.exact += 1;
+                "bit-exact".to_string()
+            }
+            Ok(got) => {
+                tally.mismatched += 1;
+                let differing = got.iter().zip(&case.expected_bits).filter(|(left, right)| left != right).count();
+                let max_ulp = got.iter().zip(&case.expected_bits).map(|(left, right)| ulp_distance(*left, *right)).max().unwrap_or(0);
+                format!("MISMATCH differing={differing}/{} len_got={} max_ulp={max_ulp}", case.expected_bits.len(), got.len())
+            }
+        };
+        let _ = write!(table, "{}", row(name, case.oracle.label(), &result));
+    }
+    println!("== format matrix: {label} ==\n{table}");
+    println!(
+        "== {label}: formats_run={} refused={} bit_exact={} mismatched={} of {} ==",
+        tally.run, tally.refused, tally.exact, tally.mismatched, NumericFormat::ALL.len()
+    );
+    assert_eq!(tally.refused, 0, "{label}: every format must plan and execute; see the table above");
+    assert_eq!(tally.run, NumericFormat::ALL.len(), "{label}: every format must have an oracle and run");
+    assert_eq!(tally.mismatched, 0, "{label}: every format must match its oracle bit for bit");
+}
+
+#[test]
+fn every_format_decodes_bit_exact_on_cpu() {
+    run_matrix("cpu", Engine::Cpu, None);
+}
+
+#[cfg(all(feature = "metal", target_os = "macos"))]
+#[test]
+fn every_format_decodes_bit_exact_on_metal() {
+    run_matrix("metal", Engine::Gpu, Some(GpuDriver::Metal));
+}
+
+#[cfg(feature = "wgpu-backend")]
+#[test]
+fn every_format_decodes_bit_exact_on_wgpu() {
+    run_matrix("wgpu", Engine::Gpu, Some(GpuDriver::Wgpu));
+}
+
+#[cfg(feature = "cuda-driver")]
+#[test]
+fn every_format_decodes_bit_exact_on_cuda() {
+    run_matrix("cuda", Engine::Gpu, Some(GpuDriver::Cuda));
+}

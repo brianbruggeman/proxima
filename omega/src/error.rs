@@ -297,21 +297,10 @@ pub enum EmitError {
     #[error("the cuda layout text was refused: {refusal}")]
     CudaLayoutRefused { refusal: crate::render::Refusal },
 
-    /// `wgsl::emit_wgsl` has no `Q3_K` unpack function -- `crate::msl`'s own
-    /// `Codec::Q3K` is metal-only so far (`wgpu_driver::packed_operands_of`
-    /// already routes a `Codec::Q3K` node to `None` for this same
-    /// reason); this is the typed rejection a caller who somehow threads a
-    /// `Some(Codec::Q3K)` through directly still hits, rather than a
-    /// generated `wgsl` calling a function that does not exist.
+    /// The shared layout render declined a layout the wgsl emitter needed an accessor for.
     #[cfg(feature = "wgpu-backend")]
-    #[error("node {node} reads a Q3_K operand, which the wgsl emitter does not support yet")]
-    UnsupportedCodec { node: NodeId },
-
-    /// The cuda counterpart of [`Self::UnsupportedCodec`] -- same gap,
-    /// same reason.
-    #[cfg(feature = "cuda")]
-    #[error("node {node} reads a Q3_K operand, which the cuda emitter does not support yet")]
-    CudaUnsupportedCodec { node: NodeId },
+    #[error("the wgsl layout text was refused: {refusal}")]
+    WgslLayoutRefused { refusal: crate::render::Refusal },
 
     /// `crate::msl::render_reduce`'s own gate: every reduce renderer except
     /// the tiled `simdgroup_matrix` GEMM path funnels its output write
@@ -348,7 +337,7 @@ pub enum EmitError {
     /// `cooperative_identity_token`/`subgroup_combine_fn` across the cuda and
     /// wgsl backends, and `simd_combine_fn`/`cooperative_identity_token` here
     /// in the metal `msl` backend) reached with a `reduce_op` its own
-    /// caller's `is_cooperative_reduce_op`/`reduce_is_cooperative` gate
+    /// caller's `is_cooperative_reduce_op`/`BoundOp::reduce_admits_tree` gate
     /// should have excluded already -- the same internal-contract class as
     /// [`Self::RenderKindMismatch`], scoped to the op axis instead of the
     /// kind axis, so it earns its own variant rather than overloading that

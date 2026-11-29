@@ -19,4 +19,10 @@ pub enum Refusal {
     /// The dialect has no integer type of this many bytes.
     #[error("the dialect has no {bytes}-byte integer")]
     NoIntegerOfWidth { bytes: u8 },
+    /// The description contradicts itself, so no element address follows from it.
+    #[error("the format description is malformed: {0}")]
+    Malformed(&'static str),
+    /// A run of this many elements would cross a scale run, a sub-block or the packed unit.
+    #[error("a run of {count} elements crosses a scale unit of the format")]
+    RunCrossesScaleUnit { count: u16 },
 }

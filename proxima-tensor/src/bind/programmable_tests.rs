@@ -96,7 +96,7 @@ fn programmable_binding_unfused_chain() {
     let (program, summed, product) = chain();
     let shapes = shape::infer(&program, &[])
         .unwrap_or_else(|error| panic!("chain shapes must resolve: {error}"));
-    let bound = bind_unfused(&program, &shapes, &[product], NumericPolicy::bit_exact())
+    let bound = bind_unfused(&program, &shapes, &[product], NumericPolicy::bit_exact(), &LeafFormats::none())
         .unwrap_or_else(|error| panic!("unfused chain must bind: {error}"));
     assert_eq!(
         bound.iter().map(|bound| bound.node).collect::<Vec<_>>(),
@@ -292,7 +292,7 @@ fn programmable_binding_unfused_projection() {
     );
     let shapes = shape::infer(&program, &[])
         .unwrap_or_else(|error| panic!("projection shapes must resolve: {error}"));
-    let bound = bind_unfused(&program, &shapes, &[output], NumericPolicy::bit_exact())
+    let bound = bind_unfused(&program, &shapes, &[output], NumericPolicy::bit_exact(), &LeafFormats::none())
         .unwrap_or_else(|error| panic!("projection must bind: {error}"));
     assert_eq!(
         bound.iter().map(|bound| bound.node).collect::<Vec<_>>(),
@@ -359,7 +359,7 @@ fn programmable_binding_unreachable_branch() {
     );
     let shapes = shape::infer(&program, &[])
         .unwrap_or_else(|error| panic!("the unused branch must be well formed: {error}"));
-    let bound = bind_unfused(&program, &shapes, &[product], NumericPolicy::bit_exact())
+    let bound = bind_unfused(&program, &shapes, &[product], NumericPolicy::bit_exact(), &LeafFormats::none())
         .unwrap_or_else(|error| panic!("requested reachable graph must bind: {error}"));
     assert!(bound.iter().all(|bound| bound.node != unused));
     assert!(bound.iter().any(|bound| bound.node == product));
@@ -398,7 +398,7 @@ fn programmable_binding_signed_zero_permission() {
     );
     let shapes = shape::infer(&program, &[])
         .unwrap_or_else(|error| panic!("signed zero shapes must resolve: {error}"));
-    let bound = bind_unfused(&program, &shapes, &[output], NumericPolicy::bit_exact())
+    let bound = bind_unfused(&program, &shapes, &[output], NumericPolicy::bit_exact(), &LeafFormats::none())
         .unwrap_or_else(|error| panic!("signed zero graph must bind: {error}"));
     assert_eq!(
         bound

@@ -4,6 +4,7 @@ use proxima_numeric::DType;
 use proxima_numeric::codec::Codec;
 use proxima_numeric::packed_rows::PackedRows;
 use proxima_tensor::map::{self, IndexMap};
+use proxima_tensor::bind::LeafFormats;
 use proxima_tensor::{Extent, ScalarOp, bind_unfused, bind_with_fusion, infer};
 #[cfg(any(
     all(feature = "metal", target_os = "macos"),
@@ -176,7 +177,7 @@ fn config_plan_fusion_false_keeps_chain_nodes() {
     );
     assert_eq!(report[0].resolved_op_count, 2);
     let shapes = infer(&program, &[]).expect("literal shapes");
-    let bound = bind_unfused(&program, &shapes, &outputs, NumericPolicy::bit_exact())
+    let bound = bind_unfused(&program, &shapes, &outputs, NumericPolicy::bit_exact(), &LeafFormats::none())
         .expect("unfused chain");
     assert_eq!(
         bound.iter().map(|bound| bound.node).collect::<Vec<_>>(),

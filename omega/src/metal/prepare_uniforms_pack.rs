@@ -12,12 +12,10 @@ pub(super) struct Prepared {
     /// program or is itself an explicitly requested output. Inputs retained
     /// by the source graph but unreachable from those roots are not uploaded.
     pub(super) live_block_inputs: Vec<bool>,
-    /// The single, ROW-327-fixed attribution of `block_nodes` to codecs --
-    /// computed once here, by [`packed_operands_of`], off blocks already
-    /// checked count- and shape-consistent against `block_nodes` (see this
-    /// function's own doc). [`plan`] reuses this instead of recomputing it
-    /// a second time against the same `blocks` argument.
-    pub(super) packed_operands: PackedOperands,
+    /// The single, ROW-327-fixed attribution of `block_nodes` to formats -- read once by
+    /// [`LeafFormats::from_blocks`] off blocks already checked count- and shape-consistent against
+    /// `block_nodes`. A refit re-binds with these, since a plan keeps no block data.
+    pub(super) formats: LeafFormats,
     pub(super) operand_dtypes: crate::lowering::OperandDtypes,
     pub(super) resolved: Vec<BoundOp>,
     pub(super) retires: Vec<Vec<NodeId>>,
@@ -81,7 +79,12 @@ pub(super) fn prepare(
         symbols,
         blocks,
         outputs,
-        (numeric_policy, fuse_cached_attention, true, wavefront_schedule),
+        (
+            numeric_policy,
+            fuse_cached_attention,
+            true,
+            wavefront_schedule,
+        ),
         placed_input_nodes,
         diagnostics,
     )
@@ -113,7 +116,7 @@ pub(super) fn prepare_with_options(
     // ROW 327: `block_nodes[i]` is the ONLY node `blocks[i]` may be
     // attributed to -- this crate's positional contract, identical to
     // `proxima_tensor::cpu::evaluate`'s (see `execute`'s own doc). Every
-    // classification below (`packed_operands_of`, the dtype gate, per-node
+    // classification below (the operand format stamped at bind, the dtype gate, per-node
     // shape) reads off this ONE pairing; validating it here, before any of
     // them run, is what stops a caller's node/block order mismatch from
     // surfacing as an unrelated downstream rejection -- a Q6_K block bound
@@ -146,9 +149,10 @@ pub(super) fn prepare_with_options(
         })?;
         let found = block.element_count()?;
         let partial_group = match block {
-            QuantizedBlock::Packed { codec: codec @ Codec::Scalar(_), .. } => {
-                usize::from(codec.packed_elements()).saturating_sub(1)
-            }
+            QuantizedBlock::Packed {
+                codec: codec @ Codec::Scalar(_),
+                ..
+            } => usize::from(codec.packed_elements()).saturating_sub(1),
             _ => 0,
         };
         // a scalar stream's last storage unit may hold fewer codes than it has room for
@@ -162,15 +166,20 @@ pub(super) fn prepare_with_options(
         }
     }
 
-    let packed_operands = packed_operands_of(&block_nodes, blocks)?;
+    let formats = LeafFormats::from_blocks(program, blocks);
     prepare_bound(
         program,
         symbols,
         shapes,
         block_nodes,
-        packed_operands,
+        formats,
         outputs,
-        (numeric_policy, fuse_cached_attention, allow_fusion, wavefront),
+        (
+            numeric_policy,
+            fuse_cached_attention,
+            allow_fusion,
+            wavefront,
+        ),
         placed_input_nodes,
         diagnostics,
     )
@@ -186,7 +195,7 @@ fn prepare_bound(
     symbols: &[u64],
     #[allow(unused_mut)] mut shapes: Shapes,
     block_nodes: Vec<NodeId>,
-    packed_operands: PackedOperands,
+    formats: LeafFormats,
     outputs: &[NodeId],
     policy: (NumericPolicy, bool, bool, bool),
     placed_input_nodes: &[NodeId],
@@ -201,14 +210,15 @@ fn prepare_bound(
     // every packed codec's declared dtype is the "these are bytes" marker
     // `reject_unsupported_gpu_dtype`'s own doc already claims as its
     // exemption's rationale, and the set is exactly the codecs
-    // `packed_operands_of` has a kernel for: a packed block with no Metal
-    // decoder is refused by that function (`UnsupportedPackedCodec`) before
-    // this line runs, so it never reaches this rejection as "not float" and
-    // never reaches a kernel as if it were `f32` either. Reads
-    // `packed_operands`'s own keys rather than re-zipping `block_nodes`
-    // against `blocks` a second time, so this set can never disagree with
-    // the codec table above on which nodes are packed.
-    let packed_operand_nodes: BTreeSet<NodeId> = packed_operands.keys().copied().collect();
+    // `LeafFormats::from_blocks` declares: a packed block with no Metal
+    // decoder is refused at bind (`UnsupportedPackedCodec`, via `bind_refusal`), so it never
+    // reaches a kernel as if it were `f32`. Reads the leaf formats' own entries rather than
+    // re-zipping `block_nodes` against `blocks`, so this set cannot disagree with them.
+    let packed_operand_nodes: BTreeSet<NodeId> = block_nodes
+        .iter()
+        .copied()
+        .filter(|node| formats.get(*node).is_some())
+        .collect();
     reject_unsupported_gpu_dtype(program, &packed_operand_nodes)?;
 
     let root = program
@@ -241,13 +251,19 @@ fn prepare_bound(
     // admits only a bare weight-times-activation product, and a fused 3-operand body
     // (attn_output's softmax normalization) falls to the per-element generic reduce
     let bound = {
-        let no_codecs = crate::lowering::PackedOperands::new();
-        let bind_config = crate::bind_plan::BindConfig::new(numeric_policy, allow_fusion, &no_codecs)
-            .with_fused_cached_attention(fuse_cached_attention)
-            .with_packed_leaves(&packed_operand_nodes);
+        let bind_config = crate::bind_plan::BindConfig::new(numeric_policy, allow_fusion, &formats)
+            .with_fused_cached_attention(fuse_cached_attention);
         #[cfg(feature = "top-fraction-fusion")]
-        let bind_config = bind_config.with_top_fraction(crate::sized::SELECTION_TOP_FRACTION_MIN_ROWS);
-        crate::bind_plan::bind_plan(program, &shapes, &effective_outputs, &bind_config, &executes())?
+        let bind_config =
+            bind_config.with_top_fraction(crate::sized::SELECTION_TOP_FRACTION_MIN_ROWS);
+        crate::bind_plan::bind_plan(
+            program,
+            &shapes,
+            &effective_outputs,
+            &bind_config,
+            &executes(),
+        )
+        .map_err(|error| bind_refusal(error, &formats))?
     };
     let mut resolved = bound.resolved;
     let mut operand_dtypes = bound.operand_dtypes;
@@ -334,14 +350,14 @@ fn prepare_bound(
     #[cfg(feature = "instrument")]
     if effective_outputs.iter().any(|output| output.0 == 2)
         && let Some(bound_embedding) = resolved.iter().find(|bound| bound.node.0 == 2)
-        && let Some((source, layout, gather)) = bound_embedding.operands().first()
+        && let Some((source, layout, gather, _)) = bound_embedding.operands().first()
     {
         debug!(
             node = bound_embedding.node.0,
             source = source.0,
             layout_strides = ?layout.strides,
             gather = ?gather,
-            packed_codec = ?packed_operands.get(source),
+            packed_codec = ?formats.get(*source),
             "prepared embedding gather layout"
         );
     }
@@ -391,9 +407,7 @@ fn prepare_bound(
     // never true for a packed `Q4_K`/`Q5_K`/`Q6_K` weight, whose bytes are GGUF's
     // native `[out, in]` regardless of what the declared shape says. Left
     // uncorrected, every quantized matmul reads its weight through the wrong
-    // stride -- see `correct_packed_matmul_layouts`'s own doc (already
-    // codec-agnostic: it takes any `packed_operands` node set).
-    correct_packed_matmul_layouts(&mut resolved, &packed_operands.keys().copied().collect());
+    // stride -- `bind_plan` ran `correct_packed_matmul_layouts` once over the stamped formats.
     // after the placed-output promotion, so each RoPE half already sits next to the reads it shares
     // with its sibling; `fuse_twin_elementwise`'s own doc names the position it keeps.
     #[cfg(feature = "twin-elementwise-fusion")]
@@ -411,16 +425,25 @@ fn prepare_bound(
     let retire_started = read_ticks();
     let mut level_starts = Vec::new();
     if wavefront {
-        let chains = chain_keys(&resolved, numeric_policy, placed_input_nodes, &effective_outputs);
-        let cap_bytes =
-            ARENA_TRANSIENT_CAP.saturating_mul(plan_bind_row_count(symbols) as usize);
-        if let Some((reordered, starts)) =
-            wavefront_schedule(&resolved, &chains, program.len(), &effective_outputs, cap_bytes)
-        {
+        let chains = chain_keys(
+            &resolved,
+            numeric_policy,
+            placed_input_nodes,
+            &effective_outputs,
+        );
+        let cap_bytes = ARENA_TRANSIENT_CAP.saturating_mul(plan_bind_row_count(symbols) as usize);
+        if let Some((reordered, starts)) = wavefront_schedule(
+            &resolved,
+            &chains,
+            program.len(),
+            &effective_outputs,
+            cap_bytes,
+        ) {
             resolved = reordered;
             level_starts = starts;
         }
     }
+    crate::lowering::lower(&mut resolved, numeric_policy, &executes());
     let mut retires = node_retirement(&resolved, &effective_outputs);
     if !level_starts.is_empty() {
         retires = defer_retires_to_level_end(retires, &level_starts);
@@ -436,7 +459,7 @@ fn prepare_bound(
         }
     }
     let index_nodes = index_node_ids(program);
-    operand_dtypes.retain(|node, _| !packed_operands.contains_key(node));
+    operand_dtypes.retain(|node, _| formats.get(*node).is_none());
     for node in &index_nodes {
         if let Some(dtype) = operand_dtypes.get_mut(node) {
             *dtype = gpu_dtype(program, &index_nodes, &resolved, *node);
@@ -457,7 +480,7 @@ fn prepare_bound(
         effective_outputs,
         block_nodes,
         live_block_inputs,
-        packed_operands,
+        formats,
         operand_dtypes,
         resolved,
         retires,
@@ -493,7 +516,7 @@ pub(super) fn live_block_inputs(
 ) -> Vec<bool> {
     let mut live_nodes = BTreeSet::new();
     for bound in resolved {
-        for (source, _, lookup) in bound.all_read_sources() {
+        for (source, _, lookup, _) in bound.all_read_sources() {
             live_nodes.insert(*source);
             if let Some(lookup) = lookup {
                 live_nodes.insert(lookup.indices);
@@ -527,8 +550,8 @@ pub(super) fn live_block_inputs(
 // `half`-typed kernel for a `Float16` node instead of assuming `float`
 // unconditionally (see `msl.rs`'s own dtype doc). A `BFloat16` node clears
 // this gate only via the `packed_nodes` exemption below (it is never a bare
-// `Float32`/`Float16` node itself) -- `packed_operands_of` puts every
-// `BFloat16` block-input node into that set. Any other dtype is still
+// `Float32`/`Float16` node itself) -- the bind's
+// `LeafFormats::from_blocks` stamps every `BFloat16` block-input node into that set. Any other dtype is still
 // rejected exactly as before.
 pub(super) fn reject_unsupported_gpu_dtype(
     program: &[Op],
@@ -625,8 +648,8 @@ pub(super) fn operand_tensor_bytes(
     program: &[Op],
     index_nodes: &BTreeSet<NodeId>,
     shapes: &Shapes,
-    packed_operands: &PackedOperands,
     source: NodeId,
+    format: Option<Codec>,
     lookup: Option<&Lookup>,
 ) -> u64 {
     let elements = match lookup {
@@ -636,10 +659,10 @@ pub(super) fn operand_tensor_bytes(
         }
         None => element_count(shapes.of(source)) as u64,
     };
-    match packed_operands.get(&source) {
+    match format {
         Some(codec) => {
-            elements * crate::msl::codec_block_bytes(*codec) as u64
-                / crate::msl::codec_block_elements(*codec) as u64
+            elements * crate::msl::codec_block_bytes(codec) as u64
+                / crate::msl::codec_block_elements(codec) as u64
         }
         // `source` is always an OPERAND reference here, never a duplicate's
         // own primary node -- `apply_repeat_nodes` copies operands
@@ -720,7 +743,7 @@ pub(super) fn promote_output_placed_nodes(
         // execution time with "operand buffer missing".
         let dependency_index = resolved[current_index]
             .all_read_sources()
-            .filter_map(|(source, _, gather)| {
+            .filter_map(|(source, _, gather, _)| {
                 let mut latest = index_of.get(source).copied();
                 if let Some(lookup) = gather {
                     latest = latest.max(index_of.get(&lookup.indices).copied());
@@ -810,7 +833,7 @@ pub(super) fn push_gather_uniforms(bytes: &mut Vec<u8>, bound: &BoundOp, rank_le
     let ordered: Vec<&Lookup> = bound
         .operands()
         .iter()
-        .filter_map(|(_, _, gather)| gather.as_ref())
+        .filter_map(|(_, _, gather, _)| gather.as_ref())
         .collect();
     if ordered.is_empty() {
         return;
@@ -1410,6 +1433,7 @@ pub(super) mod pack_uniforms_byte_len_tests {
                                 strides: vec![1_i64].into(),
                             },
                             None,
+                            None,
                         )
                     })
                     .collect(),
@@ -1424,8 +1448,11 @@ pub(super) mod pack_uniforms_byte_len_tests {
                 cached_lower_inclusive: -511,
                 new_upper_inclusive: 0,
                 arithmetic: CachedAttentionArithmetic::OnlineF32,
-                attention_sink: false, planes: proxima_tensor::bind::ScorePlanes::Paired,
+                attention_sink: false,
+                planes: proxima_tensor::bind::ScorePlanes::Paired,
             },
+            reduce_admits_tree: false,
+            reduce_folds_as_tree: false,
         };
         let policy = NumericPolicy::llama_relaxed();
 
@@ -1436,7 +1463,10 @@ pub(super) mod pack_uniforms_byte_len_tests {
             .map(|chunk| i64::from_ne_bytes(*chunk))
             .collect();
 
-        assert_eq!(packed.len(), pack_uniforms_byte_len(&bound, policy, &EmitKnobs::default()));
+        assert_eq!(
+            packed.len(),
+            pack_uniforms_byte_len(&bound, policy, &EmitKnobs::default())
+        );
         assert_eq!(
             words,
             vec![8, 4, 17],
@@ -1464,6 +1494,7 @@ pub(super) mod pack_uniforms_byte_len_tests {
                                 strides: vec![1_i64].into(),
                             },
                             None,
+                            None,
                         )
                     })
                     .collect(),
@@ -1478,8 +1509,11 @@ pub(super) mod pack_uniforms_byte_len_tests {
                 cached_lower_inclusive: -511,
                 new_upper_inclusive: 0,
                 arithmetic: CachedAttentionArithmetic::OnlineF32,
-                attention_sink: false, planes: proxima_tensor::bind::ScorePlanes::Paired,
+                attention_sink: false,
+                planes: proxima_tensor::bind::ScorePlanes::Paired,
             },
+            reduce_admits_tree: false,
+            reduce_folds_as_tree: false,
         };
         let policy = NumericPolicy::llama_relaxed();
 
@@ -1490,7 +1524,10 @@ pub(super) mod pack_uniforms_byte_len_tests {
             .map(|chunk| i64::from_ne_bytes(*chunk))
             .collect();
 
-        assert_eq!(packed.len(), pack_uniforms_byte_len(&bound, policy, &EmitKnobs::default()));
+        assert_eq!(
+            packed.len(),
+            pack_uniforms_byte_len(&bound, policy, &EmitKnobs::default())
+        );
         assert_eq!(
             words,
             vec![40, 9],
@@ -1501,7 +1538,8 @@ pub(super) mod pack_uniforms_byte_len_tests {
             unreachable!("the fixture is a CachedAttention");
         };
         *new_key_rows = 4;
-        let decode_words = pack_uniforms(&bound, policy, &EmitKnobs::default()).expect("packs uniforms");
+        let decode_words =
+            pack_uniforms(&bound, policy, &EmitKnobs::default()).expect("packs uniforms");
         assert_ne!(
             decode_words.len(),
             packed.len(),
@@ -1868,10 +1906,10 @@ pub(super) fn pack_elementwise_uniforms(bound: &BoundOp, bytes: &mut Vec<u8>) {
         bound.extents.iter().map(|extent| *extent as i64).product(),
     );
     push_extent_row(bytes, &bound.extents, rank_len);
-    for (_, layout, _) in bound.operands() {
+    for (_, layout, _, _) in bound.operands() {
         push_i64(bytes, layout.base);
     }
-    for (_, layout, _) in bound.operands() {
+    for (_, layout, _, _) in bound.operands() {
         push_i64_row(bytes, &layout.strides, rank_len);
     }
     push_gather_uniforms(bytes, bound, rank_len);
@@ -1928,10 +1966,10 @@ pub(super) fn pack_reduce_uniforms(bound: &BoundOp, bytes: &mut Vec<u8>) -> Resu
     push_i64(bytes, gathered_extent_product(&bound.extents, &reduce_axes));
     push_gathered_extent_row(bytes, &bound.extents, output_axes, output_rank_len);
     push_gathered_extent_row(bytes, &bound.extents, &reduce_axes, reduce_rank_len);
-    for (_, layout, _) in bound.operands() {
+    for (_, layout, _, _) in bound.operands() {
         push_i64(bytes, layout.base);
     }
-    for (_, layout, _) in bound.operands() {
+    for (_, layout, _, _) in bound.operands() {
         push_i64_row(bytes, &layout.strides, rank_len);
     }
     push_i64(bytes, out_layout.base);
@@ -1941,10 +1979,10 @@ pub(super) fn pack_reduce_uniforms(bound: &BoundOp, bytes: &mut Vec<u8>) -> Resu
     // before epilogue fusion existed otherwise), so this must stay
     // conditional on the exact same test.
     if !epilogue_operands.is_empty() {
-        for (_, layout, _) in epilogue_operands {
+        for (_, layout, _, _) in epilogue_operands {
             push_i64(bytes, layout.base);
         }
-        for (_, layout, _) in epilogue_operands {
+        for (_, layout, _, _) in epilogue_operands {
             push_i64_row(bytes, &layout.strides, epilogue_stride_rank_len);
         }
     }
@@ -2000,10 +2038,10 @@ pub(super) fn pack_scan_uniforms(bound: &BoundOp, bytes: &mut Vec<u8>) -> Result
     );
     push_i64(bytes, inner_len);
     push_extent_row(bytes, outer_extents, outer_rank_len);
-    for (_, layout, _) in bound.operands() {
+    for (_, layout, _, _) in bound.operands() {
         push_i64(bytes, layout.base);
     }
-    for (_, layout, _) in bound.operands() {
+    for (_, layout, _, _) in bound.operands() {
         push_i64_row(bytes, &layout.strides, rank_len);
     }
     push_i64(bytes, out_layout.base);
@@ -2066,7 +2104,7 @@ pub(super) fn rebind_at(
         symbols,
         shapes,
         previous.block_nodes.clone(),
-        previous.packed_operands.clone(),
+        previous.formats.clone(),
         &previous.effective_outputs,
         (
             numeric_policy,

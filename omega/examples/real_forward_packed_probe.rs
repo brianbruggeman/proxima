@@ -20,6 +20,9 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+#[path = "../tests/fixture_format/mod.rs"]
+mod fixture_format;
+
 use std::collections::BTreeSet;
 
 use proxima_tensor::spec::gqa_cached_forward_program;
@@ -100,14 +103,8 @@ fn main() {
         })
         .collect();
     // this probe marks every matmul weight `Q4_K` specifically (see the
-    // module doc); `emit`/`diagnose_packed_row_block` need the codec-keyed
-    // map `omega::metal` itself builds in production
-    // (`packed_operands_of`), not the bare node set `correct_packed_matmul_layouts`
-    // still takes (that one stays codec-agnostic).
-    let packed_operands: omega::PackedOperands = q4k_operands
-        .iter()
-        .map(|node| (*node, omega::Codec::Q4K))
-        .collect();
+    // module doc); the format sits on each operand reading a weight, as a bind stamps it
+    // from the weight's block in production.
     println!(
         "matmul weight names={} resolved to q4k_operands={}",
         matmul_weight_names.len(),
@@ -123,7 +120,24 @@ fn main() {
     // ever emits.
     let mut bound =
         bind(&program, &shapes, &roots, NumericPolicy::default()).expect("the real forward binds");
-    correct_packed_matmul_layouts(&mut bound, &q4k_operands);
+    // the weight format is the probe's input, named on the command line (a format name as printed
+    // by `omega::Codec::name`), never spelled here
+    let weight_format_name = std::env::args()
+        .nth(1)
+        .expect("pass the weight format name as the first argument");
+    let weight_format = omega::Codec::ALL
+        .into_iter()
+        .find(|codec| codec.name() == Some(weight_format_name.as_str()))
+        .expect("the first argument names a format");
+    bound = bound
+        .into_iter()
+        .map(|op| {
+            q4k_operands
+                .iter()
+                .fold(op, |described, node| fixture_format::reading_packed(described, *node, weight_format))
+        })
+        .collect();
+    correct_packed_matmul_layouts(&mut bound);
 
     let mut reduce_with_packed_operand = 0usize;
     let mut row_blocked = 0usize;
@@ -150,7 +164,7 @@ fn main() {
         let has_packed_operand = op
             .operands()
             .iter()
-            .any(|(node, _, _)| q4k_operands.contains(node));
+            .any(|(node, _, _, _)| q4k_operands.contains(node));
         if !(is_reduce_keep_reduce && has_packed_operand) {
             continue;
         }
@@ -159,7 +173,7 @@ fn main() {
             let packed_operand_count = op
                 .operands()
                 .iter()
-                .filter(|(node, _, _)| q4k_operands.contains(node))
+                .filter(|(node, _, _, _)| q4k_operands.contains(node))
                 .count();
             println!(
                 "diag node={:?} extents={:?} operand_count={} packed_operand_count={} kind={:?}",
@@ -176,12 +190,12 @@ fn main() {
             let quantized: Vec<Option<omega::Codec>> = op
                 .operands()
                 .iter()
-                .map(|(node, _, _)| packed_operands.get(node).copied())
+                .map(|(_, _, _, format)| *format)
                 .collect();
             let weight_node = op
                 .operands()
                 .iter()
-                .find_map(|(node, _, _)| q4k_operands.contains(node).then_some(*node));
+                .find_map(|(node, _, _, _)| q4k_operands.contains(node).then_some(*node));
             let weight_name = weight_node
                 .and_then(|node| program[node.0 as usize].name())
                 .map(str::to_string)
@@ -199,9 +213,9 @@ fn main() {
                 .and_then(|node| {
                     op.operands()
                         .iter()
-                        .find(|(candidate, _, _)| *candidate == node)
+                        .find(|(candidate, _, _, _)| *candidate == node)
                 })
-                .map(|(_, layout, _)| reduce_dims.iter().map(|&dim| layout.stride(dim)).collect())
+                .map(|(_, layout, _, _)| reduce_dims.iter().map(|&dim| layout.stride(dim)).collect())
                 .unwrap_or_default();
 
             let reason = match omega::msl::diagnose_packed_row_block(op, &quantized) {
@@ -223,7 +237,6 @@ fn main() {
 
         let kernel = omega::emit(
             op,
-            &packed_operands,
             proxima_numeric::NumericPolicy::default(),
         )
         .expect("the real forward's own bound ops emit");

@@ -58,8 +58,8 @@ pub struct BoundOpBuilder {
     /// The binder cannot derive this: packedness is a property of the bytes the
     /// caller binds, not of the program, and [`Self::packed_mapping_subtree`]
     /// only sees the map shape. The quantized evaluator, which does know, passes
-    /// the set through [`crate::bind::bind_with_packed_leaves`].
-    pub(super) packed_leaves: BTreeSet<NodeId>,
+    /// the set through [`crate::bind::bind_with_leaf_formats`].
+    pub(super) leaf_formats: LeafFormats,
 }
 
 impl BoundOpBuilder {
@@ -77,16 +77,16 @@ impl BoundOpBuilder {
             dtypes: RefCell::new(Vec::new()),
             numeric_policy,
             allow_fusion: true,
-            packed_leaves: BTreeSet::new(),
+            leaf_formats: LeafFormats::none(),
         }
     }
 
     /// Declares which of the program's `Op::Input` leaves bind packed bytes --
-    /// see this builder's own `packed_leaves` field for why only the caller can
+    /// see this builder's own `leaf_formats` field for why only the caller can
     /// say.
     #[must_use]
-    pub fn with_packed_leaves(mut self, packed_leaves: BTreeSet<NodeId>) -> Self {
-        self.packed_leaves = packed_leaves;
+    pub fn with_leaf_formats(mut self, leaf_formats: LeafFormats) -> Self {
+        self.leaf_formats = leaf_formats;
         self
     }
 
@@ -173,7 +173,7 @@ impl BoundOpBuilder {
             .push(matches!(expr, Op::Iota { .. }));
         self.dtypes.borrow_mut().push(expr.dtype());
         let packed_mapping = match expr {
-            Op::Input { .. } => self.packed_leaves.contains(&node),
+            Op::Input { .. } => self.leaf_formats.is_packed(node),
             Op::Elementwise { operands, .. } => {
                 let direct = operands
                     .iter()
@@ -217,6 +217,8 @@ impl BoundOpBuilder {
                         dtype: *dtype,
                         extents,
                         kind: BoundOpKind::Iota,
+                        reduce_admits_tree: false,
+                        reduce_folds_as_tree: false,
                     },
                 )?;
             }
@@ -230,6 +232,8 @@ impl BoundOpBuilder {
                         dtype: *dtype,
                         extents,
                         kind: BoundOpKind::Constant { value: *value },
+                        reduce_admits_tree: false,
+                        reduce_folds_as_tree: false,
                     },
                 )?;
             }
@@ -739,6 +743,8 @@ pub(super) fn build_elementwise_op(
             body: composed_body,
             operands: built_operands,
         },
+        reduce_admits_tree: false,
+        reduce_folds_as_tree: false,
     }
 }
 
@@ -799,13 +805,9 @@ pub(super) fn preview_elementwise_buffer_count(
 /// One operand's [`Layout`] (and, for a gather, its [`Lookup`]), built
 /// directly from its [`IndexMap`] — the one place that decides how an
 /// `Affine` vs a `Computed` map turns into what an executor reads.
-pub(super) fn build_operand(
-    node: NodeId,
-    map: &IndexMap,
-    shapes: &Shapes,
-) -> (NodeId, Layout, Option<Lookup>) {
+pub(super) fn build_operand(node: NodeId, map: &IndexMap, shapes: &Shapes) -> BoundOperand {
     match map {
-        IndexMap::Affine(pattern) => (node, layout_of(pattern, shapes.of(node)), None),
+        IndexMap::Affine(pattern) => (node, layout_of(pattern, shapes.of(node)), None, None),
         IndexMap::Computed {
             indices,
             index_map,
@@ -823,7 +825,7 @@ pub(super) fn build_operand(
                 element_stride,
                 extent,
             };
-            (node, layout, Some(lookup))
+            (node, layout, Some(lookup), None)
         }
     }
 }
@@ -881,6 +883,8 @@ pub(super) fn build_reduce_op(
             epilogue_broadcast_axes: SmallVec::new(),
             accumulator: reduce.dtype,
         },
+        reduce_admits_tree: false,
+        reduce_folds_as_tree: false,
     })
 }
 
@@ -1572,7 +1576,7 @@ pub(super) fn step_arg_constant(
 ) -> Option<f32> {
     match arg {
         StepArg::Operand(index) => {
-            let (node, _, _) = state.operands.get(index as usize)?;
+            let (node, _, _, _) = state.operands.get(index as usize)?;
             constant_value.get(node.0 as usize).copied().flatten()
         }
         StepArg::Step(_) => None,

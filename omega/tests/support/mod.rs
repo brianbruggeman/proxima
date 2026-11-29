@@ -658,7 +658,7 @@ pub fn attention_probe_roots(resolved: &[BoundOp], logits: NodeId) -> Vec<NodeId
     for bound in resolved {
         if matches!(bound.kind, BoundOpKind::CachedAttention { .. }) {
             roots.push(bound.node);
-            roots.extend(bound.operands().iter().map(|(node, _, _)| *node));
+            roots.extend(bound.operands().iter().map(|(node, _, _, _)| *node));
         }
     }
     roots.sort_unstable();
@@ -796,7 +796,7 @@ fn cpu_attention_rows(
     *cached_lower_inclusive = cached_lower_inclusive.saturating_add(first as i64);
     *new_upper_inclusive = new_upper_inclusive.saturating_add(first as i64);
     let mut buffers: Vec<Option<Vec<f32>>> = vec![None; program_len];
-    for (node, _, _) in shifted.operands() {
+    for (node, _, _, _) in shifted.operands() {
         let (device_data, _) = device.get(*node).expect("device returned the attention operand");
         let data = overrides
             .iter()

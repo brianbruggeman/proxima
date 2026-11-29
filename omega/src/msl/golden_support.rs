@@ -1,4 +1,3 @@
-use alloc::collections::BTreeMap;
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
@@ -54,21 +53,21 @@ pub fn matmul_op(m: u32, k: u32, n: u32) -> BoundOp {
         }),
     );
     let shapes = infer(&program, &[]).expect("matmul infers");
-    bind(
+    let policy = NumericPolicy::default();
+    let mut ops = bind(
         &program,
         &shapes,
         &[NodeId((program.len() - 1) as u32)],
-        NumericPolicy::default(),
+        policy,
     )
-    .expect("matmul lowers")
-    .into_iter()
-    .next()
-    .expect("one fused bound emitted")
+    .expect("matmul lowers");
+    lower(&mut ops, policy, &executes());
+    ops.into_iter().next().expect("one fused bound emitted")
 }
 
 pub fn e3m2_kernel_source(bound: &BoundOp) -> String {
-    let packed = BTreeMap::from([(bound.operands()[0].0, Codec::Fp6E3M2)]);
-    emit(bound, &packed, NumericPolicy::default())
+    let packed = crate::fixture_format::reading_packed(bound.clone(), bound.operands()[0].0, Codec::Fp6E3M2);
+    emit(&packed, NumericPolicy::default())
         .expect("an e3m2 kernel emits")
         .source
 }

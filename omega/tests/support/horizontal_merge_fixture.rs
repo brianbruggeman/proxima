@@ -154,8 +154,8 @@ pub fn build_fixture() -> Fixture {
     // bytes come from the placement below) -- naming it here is the ONLY way
     // to mark a placed weight `Q4K`-packed rather than the placement path's
     // own `Float32` default (`resolve_named_blocks_with_placed_nodes`'s own
-    // doc): `prepare`'s dtype gate and `packed_operands_of` both key off
-    // this codec tag, not off the placement. `execute_plan_named_with_placements`
+    // doc): `prepare`'s dtype gate and the operand format stamped at bind
+    // both key off this codec tag, not off the placement. `execute_plan_named_with_placements`
     // needs the SAME pairing again on every call (its own `blocks` array is
     // rebuilt fresh, not cached on the `Plan`), so `weight_names` travels in
     // the fixture and `Fixture::named` rebuilds this exact list.

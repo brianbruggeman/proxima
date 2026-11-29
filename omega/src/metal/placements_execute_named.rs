@@ -600,7 +600,6 @@ pub(super) fn execute_plan_with_placements_inner(
     #[cfg(feature = "instrument")]
     let pre_encode_started = read_ticks();
     let prepared = &plan.prepared;
-    let packed_operands = &plan.packed_operands;
     let mut effective_expert_buffers = expert_buffers.clone();
     for (source_node, buffers) in expert_buffers {
         let Some(source_name) = plan.program[source_node.0 as usize].name() else {
@@ -792,7 +791,7 @@ pub(super) fn execute_plan_with_placements_inner(
     let kind_filter = KindFilter::from_env()?;
     #[cfg(feature = "instrument")]
     if let Some(filter) = &kind_filter {
-        validate_kind_filter(filter, prepared, packed_operands, &plan.program)?;
+        validate_kind_filter(filter, prepared, &plan.program)?;
     }
 
     #[cfg(feature = "instrument")]
@@ -878,7 +877,7 @@ pub(super) fn execute_plan_with_placements_inner(
             .resolved
             .iter()
             .enumerate()
-            .filter(|(_, bound)| is_packed_multi_token_projection(bound, packed_operands, &plan.emit_knobs))
+            .filter(|(_, bound)| is_packed_multi_token_projection(bound, &plan.emit_knobs))
             .map(|(position, _)| position + 1)
             .collect::<Vec<usize>>()
     });
@@ -1167,7 +1166,7 @@ pub(super) fn execute_plan_with_placements_inner(
             if output_placed.contains_key(&bound.node) {
                 trace!(position, node = ?bound.node, "output-placed node write");
             }
-            for (operand, _, _) in bound.operands() {
+            for (operand, _, _, _) in bound.operands() {
                 if input_placed.contains_key(operand) {
                     trace!(position, node = ?bound.node, reads = ?operand, "placed-input node read");
                 }
@@ -1209,7 +1208,7 @@ pub(super) fn execute_plan_with_placements_inner(
                     let operand_ids: Vec<String> = dump_bound
                         .operands()
                         .iter()
-                        .map(|(node, layout, _lookup)| format!("{}:{:?}", node.0, layout.strides))
+                        .map(|(node, layout, _lookup, _)| format!("{}:{:?}", node.0, layout.strides))
                         .collect();
                     let output_len = dump_bound.output_len().max(1)
                         * device_element_bytes(dump_bound.dtype);
@@ -1345,7 +1344,7 @@ pub(super) fn execute_plan_with_placements_inner(
                 .position(|node| *node == bound.node)
         {
             let byte_length = bound.output_len().max(1) * device_element_bytes(bound.dtype);
-            let (_, grid) = kernel_dispatch_shape(bound, packed_operands, plan.numeric_policy, &plan.emit_knobs)?;
+            let (_, grid) = kernel_dispatch_shape(bound, plan.numeric_policy, &plan.emit_knobs)?;
             debug!(
                 target_index = target_index as u64,
                 node = bound.node.0 as u64,
@@ -1417,7 +1416,7 @@ pub(super) fn execute_plan_with_placements_inner(
         #[cfg(feature = "instrument")]
         let ablation_skip = match &kind_filter {
             Some(filter) => !filter.matches(
-                classify_kind(bound, packed_operands),
+                classify_kind(bound),
                 bound_weight_family(bound, &plan.program).as_deref(),
             ),
             None => false,
@@ -1506,7 +1505,6 @@ pub(super) fn execute_plan_with_placements_inner(
                     None => {
                         let (bindings, _grid) = kernel_dispatch_shape_with_schedule(
                             bound,
-                            packed_operands,
                             plan.numeric_policy,
                             plan.attention_row_schedule,
                             &plan.emit_knobs,
@@ -1690,7 +1688,6 @@ pub(super) fn execute_plan_with_placements_inner(
                 &encoder,
                 &mut device_buffers,
                 bound,
-                packed_operands,
                 placement,
                 state_out_placement,
                 uniform_buffer,
@@ -2177,10 +2174,10 @@ fn validate_input_placements(
             .ok_or(MetalError::ResourceOverflow {
                 field: "placed_input_elements",
             })?;
-        let required_bytes = match plan.packed_operands.get(node) {
+        let required_bytes = match plan.prepared.formats.get(*node) {
             Some(codec) => {
-                let block_bytes = crate::msl::codec_block_bytes(*codec) as u64;
-                let block_elements = crate::msl::codec_block_elements(*codec) as u64;
+                let block_bytes = crate::msl::codec_block_bytes(codec) as u64;
+                let block_elements = crate::msl::codec_block_elements(codec) as u64;
                 element_count
                     .div_ceil(block_elements)
                     .checked_mul(block_bytes)
@@ -2571,7 +2568,6 @@ pub fn execute_plan_timed(
     plan.reject_bounded_extension()?;
     plan.validate_configured_inputs(blocks)?;
     let prepared = &plan.prepared;
-    let packed_operands = &plan.packed_operands;
 
     let (device, queue) = device_and_queue()?;
 
@@ -2627,7 +2623,6 @@ pub fn execute_plan_timed(
             &encoder,
             &mut device_buffers,
             bound,
-            packed_operands,
             None,
             None,
             None,
@@ -2853,7 +2848,7 @@ pub(super) fn validate_selected_expert_routes(
         bound
             .operands()
             .iter()
-            .map(|(source, layout, lookup)| (
+            .map(|(source, layout, lookup, _)| (
                 *source,
                 layout.clone(),
                 lookup.as_ref().map(|value| (
@@ -2865,7 +2860,7 @@ pub(super) fn validate_selected_expert_routes(
             ))
             .collect::<Vec<_>>()
     );
-    for (source, _, lookup) in bound.all_read_sources() {
+    for (source, _, lookup, _) in bound.all_read_sources() {
         if *source != expert_buffers.node {
             continue;
         }
@@ -2948,7 +2943,6 @@ pub(super) fn validate_selected_expert_routes(
 pub(super) fn evaluate_selected_bound_cpu(
     device_buffers: &BTreeMap<NodeId, DeviceBuffer>,
     prepared: &Prepared,
-    packed_operands: &PackedOperands,
     program: &[Op],
     bound: &BoundOp,
     diagnostics: &MetalDiagnostics,
@@ -2958,14 +2952,14 @@ pub(super) fn evaluate_selected_bound_cpu(
         return Ok(None);
     }
 
-    for (source, _, lookup) in bound.all_read_sources() {
+    for (_, _, lookup, format) in bound.all_read_sources() {
         if lookup.is_some() {
             // Gathered operands require the full source-aware CPU evaluator;
             // this local snapshot intentionally cannot interpret descriptor
             // indexed packed bytes.
             return Ok(None);
         }
-        if packed_operands.contains_key(source) {
+        if format.is_some() {
             // A packed operand likewise has no valid dense snapshot here.
             return Ok(None);
         }
@@ -2973,7 +2967,7 @@ pub(super) fn evaluate_selected_bound_cpu(
 
     let sources: BTreeSet<NodeId> = bound
         .all_read_sources()
-        .map(|(source, _, _)| *source)
+        .map(|(source, _, _, _)| *source)
         .collect();
     let output_elements = element_count(prepared.shapes.of(bound.node));
     let snapshot_elements = sources.iter().try_fold(output_elements, |total, source| {
@@ -3011,8 +3005,7 @@ pub(super) fn evaluate_selected_bound_cpu(
         .map(|buffer| buffer.as_deref())
         .collect();
     let mut output = alloc::vec![0.0; output_elements];
-    let packed_nodes: alloc::vec::Vec<NodeId> = packed_operands.keys().copied().collect();
-    proxima_tensor::evaluate_bound_f32_into(bound, &borrowed_buffers, &packed_nodes, &mut output)?;
+    proxima_tensor::evaluate_bound_f32_into(bound, &borrowed_buffers, &[], &mut output)?;
     Ok(Some(output))
 }
 
@@ -3058,7 +3051,6 @@ pub(super) fn compare_bound_f32(
 pub(super) fn report_bound_operands(
     bound: &BoundOp,
     prepared: &Prepared,
-    packed_operands: &PackedOperands,
     program: &[Op],
     expert_buffers: Option<&ExpertSourceBuffers>,
     device_buffers: Option<&BTreeMap<NodeId, DeviceBuffer>>,
@@ -3073,14 +3065,14 @@ pub(super) fn report_bound_operands(
         }
         coordinate
     });
-    for (operand_index, (source, layout, lookup)) in bound.all_read_sources().enumerate() {
+    for (operand_index, (source, layout, lookup, format)) in bound.all_read_sources().enumerate() {
         eprintln!(
             "metal_bound_operand node={:?} operand={} source={source:?} source_name={:?} source_shape={:?} layout={layout:?} lookup={lookup:?} packed_codec={:?} expert_source={}",
             bound.node,
             operand_index,
             program[source.0 as usize].name(),
             prepared.shapes.of(*source),
-            packed_operands.get(source),
+            format,
             expert_buffers.is_some_and(|buffers| buffers.node == *source),
         );
         if let (Some(device_buffers), Some(coordinate)) =
@@ -3106,7 +3098,7 @@ pub(super) fn report_bound_operands(
         }
     }
     if let Some(expert_buffers) = expert_buffers
-        && let Some((weight_source, weight_layout, Some(lookup))) = bound.all_read_sources().next()
+        && let Some((weight_source, weight_layout, Some(lookup), _)) = bound.all_read_sources().next()
         && let Some((lookup_buffer, lookup_offset)) =
             device_buffers.and_then(|buffers| buffers.get(&lookup.indices))
         && let Ok(route_values) = read_back(
@@ -3124,8 +3116,8 @@ pub(super) fn report_bound_operands(
         && let Some(route) = route_values.first().copied().map(|value| value as usize)
         && let Some(descriptor) = expert_buffers.descriptor_records.get(route)
         && descriptor.codec == Codec::Q2K
-        && let Some((_, _, None)) = bound.all_read_sources().nth(1)
-        && let Some((activation_source, _, _)) = bound.all_read_sources().nth(1)
+        && let Some((_, _, None, _)) = bound.all_read_sources().nth(1)
+        && let Some((activation_source, _, _, _)) = bound.all_read_sources().nth(1)
         && let Some((activation_buffer, activation_offset)) =
             device_buffers.and_then(|buffers| buffers.get(activation_source))
         && let Ok(activation_values) = read_back(

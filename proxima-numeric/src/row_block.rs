@@ -103,7 +103,7 @@ fn plane_in_bytes(plane: &Plane, elements: usize, block_bytes: usize) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{RowBlockShape, row_block_shape};
-    use crate::decode::{decode_block, decode_blocks};
+    use crate::decode::decode_blocks;
     use crate::format::NumericFormat;
 
     const fn block(elements: u16, span_step_bytes: u32, high_plane: bool, min: bool) -> Option<RowBlockShape> {
@@ -212,7 +212,7 @@ mod tests {
             -0.875, 0.1875, -0.75, -0.6875, -0.625, -0.5625, -0.5, -0.4375, -0.375, -0.3125, -0.25, -0.1875, -0.125, 0.9375,
         ];
         let mut decoded = [0.0f32; 32];
-        decode_block(&NumericFormat::Q5_0, &block_bytes, &mut decoded).expect("22 bytes is one Q5_0 block");
+        decode_blocks(&NumericFormat::Q5_0, &block_bytes, &mut decoded).expect("22 bytes is one Q5_0 block");
         assert_eq!(decoded, expected);
     }
 

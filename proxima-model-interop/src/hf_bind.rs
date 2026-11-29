@@ -1285,8 +1285,9 @@ fn hf_bind_rope_weight<'file>(
 /// evaluator (`proxima_tensor::cpu::evaluate_quantized_with_scratch`'s
 /// `QuantizedBlock::Float32` arm binds as a plain buffer, never entering
 /// `run_reduce_quantized`'s byte-native bypass) nor the GPU driver
-/// (`omega::metal.rs`'s own `packed_operands_of` explicitly excludes
-/// `QuantizedBlock::Float32` from `correct_packed_matmul_layouts`'s node set)
+/// (the format stamped on each bound operand at bind from
+/// `LeafFormats::from_blocks` carries no packed codec for
+/// `QuantizedBlock::Float32`, so `correct_packed_matmul_layouts` never corrects it)
 /// has any mechanism that rewrites a packed `F32` operand's layout from
 /// safetensors' native `[out, in]` to the `[in, out]` every consuming
 /// `IndexMap` declares. So `Float32` always takes the dequantize-then-transpose

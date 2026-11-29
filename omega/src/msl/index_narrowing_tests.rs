@@ -1,14 +1,13 @@
-use alloc::collections::BTreeMap;
-
 #[cfg(feature = "metal-grouped-gemm")]
 use crate::epilogue::index32_reach_fits;
+use crate::fixture_format::reading_packed;
 
-#[cfg(feature = "metal-attn-variants")]
-use proxima_numeric::float_layout::FloatLayout;
 use super::tests::embedding_lookup_op;
 #[cfg(feature = "metal-grouped-gemm")]
 use super::tests::gathered_matmul_op;
 use super::*;
+#[cfg(feature = "metal-attn-variants")]
+use proxima_numeric::float_layout::FloatLayout;
 
 const NORM_BASE: &str = include_str!("../../tests/fixtures/index32/norm_epilogue_1536.base.msl");
 const NORM_TIP: &str = include_str!("../../tests/fixtures/index32/norm_epilogue_1536.tip.msl");
@@ -18,9 +17,6 @@ const COMBINE_TIP: &str =
     include_str!("../../tests/fixtures/index32/combine_epilogue_1024.tip.msl");
 const EXPERT_BASE: &str = include_str!("../../tests/fixtures/index32/expert_down_q8_0.base.msl");
 const EXPERT_TIP: &str = include_str!("../../tests/fixtures/index32/expert_down_q8_0.tip.msl");
-const EMBEDDING_BASE: &str =
-    include_str!("../../tests/fixtures/index32/embedding_q6k_1536.base.msl");
-const EMBEDDING_TIP: &str = include_str!("../../tests/fixtures/index32/embedding_q6k_1536.tip.msl");
 const LOOKUP_BASE: &str =
     include_str!("../../tests/fixtures/index32/embedding_lookup_f32.base.msl");
 const LOOKUP_TIP: &str = include_str!("../../tests/fixtures/index32/embedding_lookup_f32.tip.msl");
@@ -46,13 +42,9 @@ fn has_word(text: &str, word: &str) -> bool {
     replace_word(text, word, "") != text
 }
 
-fn emitted(
-    bound: &BoundOp,
-    packed: &BTreeMap<NodeId, Codec>,
-    coord_index32: bool,
-) -> String {
+fn emitted(bound: &BoundOp, coord_index32: bool) -> String {
     let knobs = EmitKnobs::default().with_coord_index32(coord_index32);
-    emit_with_knobs(bound, packed, NumericPolicy::default(), &knobs)
+    emit_with_knobs(bound, NumericPolicy::default(), &knobs)
         .expect("kernel emits")
         .source
 }
@@ -68,7 +60,6 @@ fn dense_knobs(coord_index32: bool) -> EmitKnobs {
 fn emitted_dense(bound: &BoundOp, coord_index32: bool) -> String {
     emit_with_knobs(
         bound,
-        &BTreeMap::new(),
         NumericPolicy::llama_relaxed(),
         &dense_knobs(coord_index32),
     )
@@ -78,22 +69,18 @@ fn emitted_dense(bound: &BoundOp, coord_index32: bool) -> String {
 
 #[cfg(feature = "metal-tiled-gemm")]
 fn dense_cache_key(bound: &BoundOp) -> String {
-    kernel_cache_key_with_knobs(
-        bound,
-        &BTreeMap::new(),
-        NumericPolicy::llama_relaxed(),
-        &dense_knobs(true),
-    )
-    .expect("cache key builds")
-}
-
-fn cache_key(bound: &BoundOp, packed: &BTreeMap<NodeId, Codec>) -> String {
-    kernel_cache_key_with_knobs(bound, packed, NumericPolicy::default(), &EmitKnobs::default())
+    kernel_cache_key_with_knobs(bound, NumericPolicy::llama_relaxed(), &dense_knobs(true))
         .expect("cache key builds")
 }
 
-fn packed_table(bound: &BoundOp, codec: Codec) -> BTreeMap<NodeId, Codec> {
-    BTreeMap::from([(bound.operands()[0].0, codec)])
+fn cache_key(bound: &BoundOp) -> String {
+    kernel_cache_key_with_knobs(bound, NumericPolicy::default(), &EmitKnobs::default())
+        .expect("cache key builds")
+}
+
+/// `bound` with its first operand reading a `codec`-packed leaf.
+fn packed_table(bound: &BoundOp, codec: Codec) -> BoundOp {
+    reading_packed(bound.clone(), bound.operands()[0].0, codec)
 }
 
 #[test]
@@ -121,13 +108,19 @@ fn the_captured_expert_projection_narrows_only_its_two_prologue_divides() {
 }
 
 #[test]
-fn the_captured_gathered_embedding_decodes_its_block_index_in_unsigned_32_bit() {
-    let narrowed = narrow_block_remainders(&narrow_block_decode(EMBEDDING_BASE));
+fn a_packed_read_decodes_its_block_index_in_unsigned_32_bit() {
+    let format = Codec::Q6K;
+    let (elements, bytes) = (format.packed_elements(), format.packed_bytes());
+    let read = crate::render::read(&dialect::Msl, &format, "in0", "off0", "packed_element_0");
 
-    assert_eq!(narrowed, EMBEDDING_TIP);
-    assert!(
-        narrowed
-            .contains("q6k_element(in0 + (long)((uint)off0 / 256u) * 210, ((uint)off0 % 256u))")
+    let narrowed = narrow_packed_read(&read);
+
+    assert_eq!(
+        narrowed,
+        format!(
+            "packed_element_0(in0, (uint)((ulong)((uint)(off0) / {elements}u) * {bytes}u), (uint)((uint)(off0) % {elements}u))"
+        ),
+        "from {read}"
     );
 }
 
@@ -165,12 +158,9 @@ fn the_body_pass_wraps_nested_uniform_reads_and_drops_the_64_bit_literal_suffix(
 
 #[test]
 fn a_block_read_that_is_not_an_offset_decode_is_left_alone() {
-    let source = "float value = in0[(off0 + 3)] + q4_0_element(in1 + (index / 32) * 18, (uint)(index % 32));";
+    let source = "float value = in0[(off0 + 3)] + packed_element_0(in1, (ulong)(((index) / 32u) * 18u), (ulong)((index) % 32u));";
 
-    assert_eq!(
-        narrow_block_remainders(&narrow_block_decode(source)),
-        source
-    );
+    assert_eq!(narrow_packed_read(source), source);
 }
 
 #[cfg(all(
@@ -181,13 +171,11 @@ mod norm_rows {
     use super::super::cooperative_fold_tests::normalization_rows::rmsnorm_over_row;
     use super::*;
 
-    const NO_PACKED: BTreeMap<NodeId, Codec> = BTreeMap::new();
-
     #[test]
     fn a_hidden_width_norm_row_renders_its_index_arithmetic_in_32_bit_under_the_c32_key() {
         let bound = rmsnorm_over_row(1536);
 
-        let source = emitted(&bound, &NO_PACKED, true);
+        let source = emitted(&bound, true);
 
         assert!(!has_word(kernel_body(&source), "long"), "{source}");
         assert!(
@@ -199,14 +187,14 @@ mod norm_rows {
             "{source}"
         );
         assert!(source.contains("    long output_total;"));
-        assert!(cache_key(&bound, &NO_PACKED).contains("_c32"));
+        assert!(cache_key(&bound).contains("_c32"));
     }
 
     #[test]
     fn the_coordinate_override_set_to_zero_restores_the_64_bit_norm_body() {
         let bound = rmsnorm_over_row(1536);
 
-        let source = emitted(&bound, &NO_PACKED, false);
+        let source = emitted(&bound, false);
 
         assert!(
             source.contains("long epi_pre_r = (long)lane + (long)slot * "),
@@ -219,20 +207,17 @@ mod norm_rows {
     fn a_norm_row_exactly_at_the_reach_limit_still_narrows() {
         let bound = rmsnorm_over_row(1 << 30);
 
-        assert!(cache_key(&bound, &NO_PACKED).contains("_c32"));
-        assert!(!has_word(
-            kernel_body(&emitted(&bound, &NO_PACKED, true)),
-            "long"
-        ));
+        assert!(cache_key(&bound).contains("_c32"));
+        assert!(!has_word(kernel_body(&emitted(&bound, true)), "long"));
     }
 
     #[test]
     fn a_norm_row_one_past_the_reach_limit_keeps_the_64_bit_body_and_drops_the_key_bit() {
         let bound = rmsnorm_over_row((1 << 30) + 1);
 
-        let source = emitted(&bound, &NO_PACKED, true);
+        let source = emitted(&bound, true);
 
-        assert!(!cache_key(&bound, &NO_PACKED).contains("_c32"));
+        assert!(!cache_key(&bound).contains("_c32"));
         assert!(
             source.contains("long epi_pre_r = (long)lane + (long)slot * "),
             "{source}"
@@ -245,51 +230,66 @@ mod norm_rows {
 fn a_gathered_f32_lookup_renders_its_offsets_and_fault_check_in_32_bit() {
     let bound = embedding_lookup_op(50_000, 8, 4);
 
-    let source = emitted(&bound, &BTreeMap::new(), true);
+    let source = emitted(&bound, true);
 
     assert!(!has_word(kernel_body(&source), "long"), "{source}");
     assert!(
         source.contains("fetched0 < 0 || fetched0 >= ((int)u.gather_extent[0])"),
         "{source}"
     );
-    assert!(cache_key(&bound, &BTreeMap::new()).contains("_c32"));
+    assert!(cache_key(&bound).contains("_c32"));
 }
 
 #[test]
 fn a_q6_k_embedding_table_past_i32_but_inside_u32_decodes_its_block_in_unsigned_32_bit() {
     let bound = embedding_lookup_op(262_144, 8_960, 1);
-    let packed = packed_table(&bound, Codec::Q6K);
+    let bound = packed_table(&bound, Codec::Q6K);
 
-    let source = emitted(&bound, &packed, true);
+    let source = emitted(&bound, true);
 
+    let geometry = Codec::Q6K;
+    let (elements, bytes) = (geometry.packed_elements(), geometry.packed_bytes());
+    assert!(source.contains("packed_element_0(in0, "), "{source}");
     assert!(
-        source.contains("(long)((uint)off0 / 256u) * 210"),
+        source.contains(&format!("((ulong)((uint)(off0) / {elements}u) * {bytes}u)")),
+        "the block number divides in uint with the format's own geometry\n{source}"
+    );
+    assert!(
+        source.contains(&format!("((uint)(off0) % {elements}u)")),
         "{source}"
     );
-    assert!(source.contains("((uint)off0 % 256u)"), "{source}");
-    assert!(!source.contains("(off0 / 256)"));
-    assert!(cache_key(&bound, &packed).contains("_c32"));
+    assert!(
+        !source.contains(&format!("((off0) / {elements}u)")),
+        "{source}"
+    );
+    assert!(cache_key(&bound).contains("_c32"));
 }
 
 #[test]
 fn a_q6_k_embedding_table_past_u32_keeps_the_64_bit_block_decode() {
     let bound = embedding_lookup_op(524_288, 8_960, 1);
-    let packed = packed_table(&bound, Codec::Q6K);
+    let bound = packed_table(&bound, Codec::Q6K);
 
-    let source = emitted(&bound, &packed, true);
+    let source = emitted(&bound, true);
 
-    assert!(source.contains("(off0 / 256) * 210"), "{source}");
-    assert!(source.contains("(uint)(off0 % 256)"), "{source}");
-    assert!(!cache_key(&bound, &packed).contains("_c32"));
+    let geometry = Codec::Q6K;
+    let (elements, bytes) = (geometry.packed_elements(), geometry.packed_bytes());
+    assert!(source.contains("packed_element_0(in0, "), "{source}");
+    assert!(
+        source.contains(&format!("(((off0) / {elements}u) * {bytes}u)")),
+        "past u32 the block split stays 64-bit\n{source}"
+    );
+    assert!(!source.contains("(uint)(off0)"), "{source}");
+    assert!(!cache_key(&bound).contains("_c32"));
 }
 
 #[cfg(feature = "metal-grouped-gemm")]
 #[test]
 fn a_routed_q8_0_expert_projection_divides_its_flat_row_in_unsigned_32_bit() {
     let bound = gathered_matmul_op(8, 32, 512, 1024);
-    let packed = packed_table(&bound, Codec::Q8_0);
+    let bound = packed_table(&bound, Codec::Q8_0);
 
-    let source = emitted(&bound, &packed, true);
+    let source = emitted(&bound, true);
 
     assert!(
         source.contains("long expert_slot = (long)((uint)group_first / (uint)group_out_extent);"),
@@ -299,22 +299,22 @@ fn a_routed_q8_0_expert_projection_divides_its_flat_row_in_unsigned_32_bit() {
         source.contains("long out_row_base = (long)((uint)group_first % (uint)group_out_extent);"),
         "{source}"
     );
-    assert!(cache_key(&bound, &packed).contains("_c32"));
+    assert!(cache_key(&bound).contains("_c32"));
 }
 
 #[cfg(feature = "metal-grouped-gemm")]
 #[test]
 fn a_routed_expert_projection_one_row_group_inside_u32_still_narrows() {
     let bound = gathered_matmul_op(63, 2, 67_108_864, 1024);
-    let packed = packed_table(&bound, Codec::Q8_0);
+    let bound = packed_table(&bound, Codec::Q8_0);
 
-    let source = emitted(&bound, &packed, true);
+    let source = emitted(&bound, true);
 
     assert!(
         source.contains("(uint)group_first / (uint)group_out_extent"),
         "{source}"
     );
-    assert!(cache_key(&bound, &packed).contains("_c32"));
+    assert!(cache_key(&bound).contains("_c32"));
 }
 
 #[cfg(feature = "metal-grouped-gemm")]
@@ -327,9 +327,9 @@ fn a_routed_expert_projection_with_outputs_past_u32_keeps_the_64_bit_divides() {
     );
     let rows = (u32::MAX / tokens + 1).next_multiple_of(8);
     let bound = gathered_matmul_op(tokens, 2, rows, 1024);
-    let packed = packed_table(&bound, Codec::Q8_0);
+    let bound = packed_table(&bound, Codec::Q8_0);
 
-    let source = emitted(&bound, &packed, true);
+    let source = emitted(&bound, true);
 
     assert!(
         source.contains("long expert_slot = group_first / group_out_extent;"),
@@ -339,7 +339,7 @@ fn a_routed_expert_projection_with_outputs_past_u32_keeps_the_64_bit_divides() {
         source.contains("long out_row_base = group_first % group_out_extent;"),
         "{source}"
     );
-    assert!(!cache_key(&bound, &packed).contains("_c32"));
+    assert!(!cache_key(&bound).contains("_c32"));
 }
 
 #[cfg(feature = "metal-grouped-gemm")]
@@ -349,26 +349,31 @@ fn the_coordinate_override_set_to_zero_restores_every_family_to_the_64_bit_form(
     let embedding = embedding_lookup_op(262_144, 8_960, 1);
     let expert = gathered_matmul_op(8, 32, 512, 1024);
 
-    let lookup_source = emitted(&lookup, &BTreeMap::new(), false);
-    let embedding_source = emitted(&embedding, &packed_table(&embedding, Codec::Q6K), false);
-    let expert_source = emitted(&expert, &packed_table(&expert, Codec::Q8_0), false);
+    let lookup_source = emitted(&lookup, false);
+    let embedding_source = emitted(&packed_table(&embedding, Codec::Q6K), false);
+    let expert_source = emitted(&packed_table(&expert, Codec::Q8_0), false);
 
     assert!(has_word(kernel_body(&lookup_source), "long"));
-    assert!(embedding_source.contains("(off0 / 256) * 210"));
+    assert!(
+        embedding_source.contains(
+            "packed_element_0(in0, (uint)(((off0) / 256u) * 210u), (uint)((off0) % 256u))"
+        )
+    );
     assert!(expert_source.contains("long expert_slot = group_first / group_out_extent;"));
 }
 
 #[cfg(feature = "metal-grouped-gemm")]
 fn first_kernel(source: &str) -> &str {
     let body = kernel_body(source);
-    &body[..body[1..].find("kernel void ").map_or(body.len(), |at| at + 1)]
+    &body[..body[1..]
+        .find("kernel void ")
+        .map_or(body.len(), |at| at + 1)]
 }
 
 #[cfg(feature = "metal-grouped-gemm")]
-fn flint_down(experts: u32, rows: u32, k: u32) -> (BoundOp, BTreeMap<NodeId, Codec>) {
+fn flint_down(experts: u32, rows: u32, k: u32) -> BoundOp {
     let bound = super::tests::stacked_gathered_matmul_op(512, 6, experts, rows, k, true);
-    let packed = packed_table(&bound, Codec::Q8_0);
-    (bound, packed)
+    packed_table(&bound, Codec::Q8_0)
 }
 
 #[cfg(feature = "metal-grouped-gemm")]
@@ -380,7 +385,7 @@ fn the_captured_grouped_down_projection_narrows_to_the_recorded_32_bit_kernel() 
 #[cfg(feature = "metal-grouped-gemm")]
 #[test]
 fn a_grouped_down_projection_renders_the_recorded_fixtures_under_each_coordinate_setting() {
-    let (bound, packed) = flint_down(256, 2048, 512);
+    let bound = flint_down(256, 2048, 512);
 
     // The captured shaders stage activations in the same layout as the weight tile.
     let captured_tile = GroupedGemmFormats::default().weight_tile;
@@ -388,20 +393,20 @@ fn a_grouped_down_projection_renders_the_recorded_fixtures_under_each_coordinate
     let captured_policy = NumericPolicy::bit_exact().with_input_rounding(true);
     for (narrow, recorded) in [(false, GROUPED_BASE), (true, GROUPED_TIP)] {
         let knobs = captured_knobs.clone().with_coord_index32(narrow);
-        let source = emit_with_knobs(&bound, &packed, captured_policy, &knobs)
+        let source = emit_with_knobs(&bound, captured_policy, &knobs)
             .expect("captured precision kernel emits")
             .source;
         assert_eq!(source, recorded);
     }
 
-    let default_base = emitted(&bound, &packed, false);
-    let default_tip = emitted(&bound, &packed, true);
+    let default_base = emitted(&bound, false);
+    let default_tip = emitted(&bound, true);
     let source_layout = GroupedGemmFormats::default().activation_source;
     let source_stage = layout_render::hardware_stage_type(&source_layout)
         .expect("the source layout has a Metal type");
     assert!(default_base.contains(&format!("threadgroup {} *act_tile", source_stage.scalar)));
     assert_eq!(narrow_tiled_gemm(&default_base), default_tip);
-    assert!(cache_key(&bound, &packed).contains("_c32"));
+    assert!(cache_key(&bound).contains("_c32"));
 }
 
 #[cfg(feature = "metal-grouped-gemm")]
@@ -409,7 +414,8 @@ fn a_grouped_down_projection_renders_the_recorded_fixtures_under_each_coordinate
 fn the_grouped_gemm_kernel_drops_every_long_but_its_route_prepass_keeps_them() {
     assert!(!has_word(first_kernel(GROUPED_TIP), "long"));
     assert!(has_word(first_kernel(GROUPED_BASE), "long"));
-    let prepass = |source: &'static str| &source[source.find("_route_prepass(").expect("prepass kernel")..];
+    let prepass =
+        |source: &'static str| &source[source.find("_route_prepass(").expect("prepass kernel")..];
     assert_eq!(prepass(GROUPED_TIP), prepass(GROUPED_BASE));
     assert!(has_word(prepass(GROUPED_TIP), "long"));
 }
@@ -417,19 +423,22 @@ fn the_grouped_gemm_kernel_drops_every_long_but_its_route_prepass_keeps_them() {
 #[cfg(feature = "metal-grouped-gemm")]
 #[test]
 fn a_grouped_weight_stack_past_the_reach_limit_keeps_the_64_bit_kernel() {
-    let (bound, packed) = flint_down(256, 2048, 4096);
+    let bound = flint_down(256, 2048, 4096);
 
-    let source = emitted(&bound, &packed, true);
+    let source = emitted(&bound, true);
 
-    assert_eq!(source, emitted(&bound, &packed, false));
-    assert!(source.contains("long w_elem = u.operand_base[0]"), "{source}");
-    assert!(!cache_key(&bound, &packed).contains("_c32"));
+    assert_eq!(source, emitted(&bound, false));
+    assert!(
+        source.contains("long w_elem = u.operand_base[0]"),
+        "{source}"
+    );
+    assert!(!cache_key(&bound).contains("_c32"));
 }
 
 #[cfg(feature = "metal-grouped-gemm")]
 #[test]
 fn a_grouped_weight_stack_whose_elements_fit_but_whose_q8_0_bytes_do_not_keeps_long() {
-    let (bound, packed) = flint_down(256, 2000, 2048);
+    let bound = flint_down(256, 2000, 2048);
     assert!(
         gathered_reach(
             &bound.operands()[0].1,
@@ -440,8 +449,8 @@ fn a_grouped_weight_stack_whose_elements_fit_but_whose_q8_0_bytes_do_not_keeps_l
         "the element reach must fit for this test to isolate the byte reach"
     );
 
-    assert!(!cache_key(&bound, &packed).contains("_c32"));
-    assert!(emitted(&bound, &packed, true).contains("long w_elem"));
+    assert!(!cache_key(&bound).contains("_c32"));
+    assert!(emitted(&bound, true).contains("long w_elem"));
 }
 
 #[cfg(feature = "metal-tiled-gemm")]
@@ -509,7 +518,7 @@ fn row_tiled_attention_op(
     kv_heads: u64,
     head_dim: u64,
     cached_lower_inclusive: i64,
-) -> (BoundOp, BTreeMap<NodeId, Codec>) {
+) -> BoundOp {
     let bound = BoundOp {
         node: NodeId(10),
         dtype: DType::FLOAT32,
@@ -523,6 +532,7 @@ fn row_tiled_attention_op(
                             base: 0,
                             strides: vec![1_i64].into(),
                         },
+                        None,
                         None,
                     )
                 })
@@ -538,44 +548,46 @@ fn row_tiled_attention_op(
             cached_lower_inclusive,
             new_upper_inclusive: 0,
             arithmetic: proxima_tensor::CachedAttentionArithmetic::OnlineF32,
-            attention_sink: true, planes: proxima_tensor::bind::ScorePlanes::Paired,
+            attention_sink: true,
+            planes: proxima_tensor::bind::ScorePlanes::Paired,
         },
+        reduce_admits_tree: false,
+        reduce_folds_as_tree: false,
     };
-    let packed = [2, 3, 6]
+    [2, 3, 6]
         .into_iter()
-        .map(|index| (bound.operands()[index].0, Codec::Float16))
-        .collect();
-    (bound, packed)
+        .fold(bound.clone(), |described, index| {
+            reading_packed(described, bound.operands()[index].0, Codec::Float16)
+        })
 }
 
 #[cfg(feature = "metal-attn-split-rows")]
-fn full_layer_op() -> (BoundOp, BTreeMap<NodeId, Codec>) {
+fn full_layer_op() -> BoundOp {
     row_tiled_attention_op(512, 2048, 4, 128, i64::MIN)
 }
 
 #[cfg(feature = "metal-attn-split-rows")]
-fn sliding_layer_op() -> (BoundOp, BTreeMap<NodeId, Codec>) {
+fn sliding_layer_op() -> BoundOp {
     row_tiled_attention_op(512, 2048, 1, 256, -511)
 }
 
 #[cfg(feature = "metal-attn-split-rows")]
-fn emitted_attention(bound: &BoundOp, packed: &BTreeMap<NodeId, Codec>, coord_index32: bool) -> String {
+fn emitted_attention(bound: &BoundOp, coord_index32: bool) -> String {
     let knobs = EmitKnobs::default().with_coord_index32(coord_index32);
-    let kernel = emit_with_knobs(bound, packed, NumericPolicy::llama_relaxed(), &knobs)
+    let kernel = emit_with_knobs(bound, NumericPolicy::llama_relaxed(), &knobs)
         .expect("row-tiled attention emits");
-    assert!(kernel.entry.contains("_rt"), "not the row-tiled form: {}", kernel.entry);
+    assert!(
+        kernel.entry.contains("_rt"),
+        "not the row-tiled form: {}",
+        kernel.entry
+    );
     kernel.source
 }
 
 #[cfg(feature = "metal-attn-split-rows")]
-fn attention_cache_key(bound: &BoundOp, packed: &BTreeMap<NodeId, Codec>) -> String {
-    kernel_cache_key_with_knobs(
-        bound,
-        packed,
-        NumericPolicy::llama_relaxed(),
-        &EmitKnobs::default(),
-    )
-    .expect("cache key builds")
+fn attention_cache_key(bound: &BoundOp) -> String {
+    kernel_cache_key_with_knobs(bound, NumericPolicy::llama_relaxed(), &EmitKnobs::default())
+        .expect("cache key builds")
 }
 
 #[cfg(feature = "metal-attn-split-rows")]
@@ -587,27 +599,30 @@ fn the_captured_full_layer_attention_narrows_to_the_recorded_32_bit_kernel() {
 #[cfg(feature = "metal-attn-split-rows")]
 #[test]
 fn the_captured_sliding_layer_attention_narrows_to_the_recorded_32_bit_kernel() {
-    assert_eq!(narrow_row_tiled_attention(SLIDING_LAYER_BASE), SLIDING_LAYER_TIP);
+    assert_eq!(
+        narrow_row_tiled_attention(SLIDING_LAYER_BASE),
+        SLIDING_LAYER_TIP
+    );
 }
 
 #[cfg(feature = "metal-attn-split-rows")]
 #[test]
 fn a_full_layer_attention_renders_the_recorded_fixtures_under_each_coordinate_setting() {
-    let (bound, packed) = full_layer_op();
+    let bound = full_layer_op();
 
-    assert_eq!(emitted_attention(&bound, &packed, false), FULL_LAYER_BASE);
-    assert_eq!(emitted_attention(&bound, &packed, true), FULL_LAYER_TIP);
-    assert!(attention_cache_key(&bound, &packed).contains("_c32"));
+    assert_eq!(emitted_attention(&bound, false), FULL_LAYER_BASE);
+    assert_eq!(emitted_attention(&bound, true), FULL_LAYER_TIP);
+    assert!(attention_cache_key(&bound).contains("_c32"));
 }
 
 #[cfg(feature = "metal-attn-split-rows")]
 #[test]
 fn a_sliding_layer_attention_renders_the_recorded_fixtures_under_each_coordinate_setting() {
-    let (bound, packed) = sliding_layer_op();
+    let bound = sliding_layer_op();
 
-    assert_eq!(emitted_attention(&bound, &packed, false), SLIDING_LAYER_BASE);
-    assert_eq!(emitted_attention(&bound, &packed, true), SLIDING_LAYER_TIP);
-    assert!(attention_cache_key(&bound, &packed).contains("_c32"));
+    assert_eq!(emitted_attention(&bound, false), SLIDING_LAYER_BASE);
+    assert_eq!(emitted_attention(&bound, true), SLIDING_LAYER_TIP);
+    assert!(attention_cache_key(&bound).contains("_c32"));
 }
 
 #[cfg(feature = "metal-attn-split-rows")]
@@ -625,35 +640,38 @@ fn the_narrowed_attention_kernel_drops_every_long_and_the_unbounded_mask_literal
 #[cfg(feature = "metal-attn-split-rows")]
 #[test]
 fn an_attention_cache_past_the_reach_limit_keeps_the_64_bit_kernel() {
-    let (bound, packed) = row_tiled_attention_op(512, 1 << 24, 8, 256, i64::MIN);
+    let bound = row_tiled_attention_op(512, 1 << 24, 8, 256, i64::MIN);
 
-    let source = emitted_attention(&bound, &packed, true);
+    let source = emitted_attention(&bound, true);
 
-    assert_eq!(source, emitted_attention(&bound, &packed, false));
+    assert_eq!(source, emitted_attention(&bound, false));
     assert!(has_word(kernel_body(&source), "long"));
-    assert!(!attention_cache_key(&bound, &packed).contains("_c32"));
+    assert!(!attention_cache_key(&bound).contains("_c32"));
 }
 
 #[cfg(feature = "metal-attn-split-rows")]
 #[test]
 fn a_sliding_window_past_the_reach_limit_keeps_the_64_bit_kernel() {
-    let (bound, packed) = row_tiled_attention_op(512, 2048, 1, 256, -(1 << 31));
+    let bound = row_tiled_attention_op(512, 2048, 1, 256, -(1 << 31));
 
-    let source = emitted_attention(&bound, &packed, true);
+    let source = emitted_attention(&bound, true);
 
-    assert_eq!(source, emitted_attention(&bound, &packed, false));
-    assert!(!attention_cache_key(&bound, &packed).contains("_c32"));
+    assert_eq!(source, emitted_attention(&bound, false));
+    assert!(!attention_cache_key(&bound).contains("_c32"));
 }
 
 #[cfg(feature = "metal-attn-split-rows")]
 #[test]
 fn the_coordinate_override_set_to_zero_restores_the_64_bit_attention_kernel() {
-    let (bound, packed) = full_layer_op();
+    let bound = full_layer_op();
 
-    assert!(has_word(kernel_body(&emitted_attention(&bound, &packed, false)), "long"));
+    assert!(has_word(
+        kernel_body(&emitted_attention(&bound, false)),
+        "long"
+    ));
     assert_ne!(
-        emitted_attention(&bound, &packed, true),
-        emitted_attention(&bound, &packed, false)
+        emitted_attention(&bound, true),
+        emitted_attention(&bound, false)
     );
 }
 
@@ -673,44 +691,47 @@ const FLASH_SLIDING_LAYER_TIP: &str =
 #[cfg(feature = "metal-attn-variants")]
 fn flash_variant() -> AttentionVariant {
     AttentionVariant {
-        kv_storage: AttentionKvStorage::F16,
+        kv_storage: None,
         decomposition: AttentionDecomposition::Flash,
         ..AttentionVariant::default()
     }
 }
 
 #[cfg(feature = "metal-attn-variants")]
-fn emitted_flash(bound: &BoundOp, packed: &BTreeMap<NodeId, Codec>, coord_index32: bool) -> String {
+fn emitted_flash(bound: &BoundOp, coord_index32: bool) -> String {
     let knobs = EmitKnobs::default().with_coord_index32(coord_index32);
     let kernel = emit_with_attention_variant_and_knobs(
         bound,
-        packed,
         NumericPolicy::llama_relaxed(),
         flash_variant(),
         &knobs,
     )
     .expect("flash attention emits");
-    assert!(kernel.entry.contains("_flash"), "not the flash form: {}", kernel.entry);
+    assert!(
+        kernel.entry.contains("_flash"),
+        "not the flash form: {}",
+        kernel.entry
+    );
     kernel.source
 }
 
 /// the key a plan resolves for the flash schedule: the grid and the coordinate bit are both read
 /// under the flash row schedule, the way `resolve_step` computes them.
 #[cfg(feature = "metal-attn-variants")]
-fn flash_cache_key(bound: &BoundOp, packed: &BTreeMap<NodeId, Codec>) -> String {
+fn flash_cache_key(bound: &BoundOp) -> String {
     let policy = NumericPolicy::llama_relaxed();
     let knobs = EmitKnobs::default();
-    let (_, schedule) = AttentionMmaSelection::from_variant(flash_variant()).expect("flash selects");
-    let quantized = operand_codecs(bound, packed);
+    let (_, schedule) =
+        AttentionMmaSelection::from_variant(flash_variant()).expect("flash selects");
+    let quantized = bound.operand_formats().collect::<Vec<_>>();
     let grid = grid_spec_with_tile_height(bound, &quantized, policy, false, schedule, &knobs)
         .expect("flash grid");
     kernel_cache_key_for_grid_with_layout(
         bound,
-        packed,
         policy,
         &knobs,
         &grid,
-        default_dense_mma_input_layout(bound, packed, policy),
+        default_dense_mma_input_layout(bound, policy),
         schedule,
     )
     .expect("cache key builds")
@@ -719,33 +740,39 @@ fn flash_cache_key(bound: &BoundOp, packed: &BTreeMap<NodeId, Codec>) -> String 
 #[cfg(feature = "metal-attn-variants")]
 #[test]
 fn the_captured_flash_full_layer_attention_narrows_to_the_recorded_32_bit_kernel() {
-    assert_eq!(narrow_row_tiled_attention(FLASH_FULL_LAYER_BASE), FLASH_FULL_LAYER_TIP);
+    assert_eq!(
+        narrow_row_tiled_attention(FLASH_FULL_LAYER_BASE),
+        FLASH_FULL_LAYER_TIP
+    );
 }
 
 #[cfg(feature = "metal-attn-variants")]
 #[test]
 fn the_captured_flash_sliding_layer_attention_narrows_to_the_recorded_32_bit_kernel() {
-    assert_eq!(narrow_row_tiled_attention(FLASH_SLIDING_LAYER_BASE), FLASH_SLIDING_LAYER_TIP);
+    assert_eq!(
+        narrow_row_tiled_attention(FLASH_SLIDING_LAYER_BASE),
+        FLASH_SLIDING_LAYER_TIP
+    );
 }
 
 #[cfg(feature = "metal-attn-variants")]
 #[test]
 fn a_flash_full_layer_renders_the_recorded_fixtures_under_each_coordinate_setting() {
-    let (bound, packed) = full_layer_op();
+    let bound = full_layer_op();
 
-    assert_eq!(emitted_flash(&bound, &packed, false), FLASH_FULL_LAYER_BASE);
-    assert_eq!(emitted_flash(&bound, &packed, true), FLASH_FULL_LAYER_TIP);
-    assert!(flash_cache_key(&bound, &packed).contains("_c32"));
+    assert_eq!(emitted_flash(&bound, false), FLASH_FULL_LAYER_BASE);
+    assert_eq!(emitted_flash(&bound, true), FLASH_FULL_LAYER_TIP);
+    assert!(flash_cache_key(&bound).contains("_c32"));
 }
 
 #[cfg(feature = "metal-attn-variants")]
 #[test]
 fn a_flash_sliding_layer_renders_the_recorded_fixtures_under_each_coordinate_setting() {
-    let (bound, packed) = sliding_layer_op();
+    let bound = sliding_layer_op();
 
-    assert_eq!(emitted_flash(&bound, &packed, false), FLASH_SLIDING_LAYER_BASE);
-    assert_eq!(emitted_flash(&bound, &packed, true), FLASH_SLIDING_LAYER_TIP);
-    assert!(flash_cache_key(&bound, &packed).contains("_c32"));
+    assert_eq!(emitted_flash(&bound, false), FLASH_SLIDING_LAYER_BASE);
+    assert_eq!(emitted_flash(&bound, true), FLASH_SLIDING_LAYER_TIP);
+    assert!(flash_cache_key(&bound).contains("_c32"));
 }
 
 #[cfg(feature = "metal-attn-variants")]
@@ -762,25 +789,25 @@ fn the_narrowed_flash_kernel_drops_every_long_and_the_unbounded_mask_literal() {
 #[cfg(feature = "metal-attn-variants")]
 #[test]
 fn a_flash_cache_past_the_reach_limit_keeps_the_64_bit_kernel() {
-    let (bound, packed) = row_tiled_attention_op(512, 1 << 24, 8, 256, i64::MIN);
+    let bound = row_tiled_attention_op(512, 1 << 24, 8, 256, i64::MIN);
 
-    let source = emitted_flash(&bound, &packed, true);
+    let source = emitted_flash(&bound, true);
 
-    assert_eq!(source, emitted_flash(&bound, &packed, false));
+    assert_eq!(source, emitted_flash(&bound, false));
     assert!(has_word(kernel_body(&source), "long"));
-    assert!(!flash_cache_key(&bound, &packed).contains("_c32"));
+    assert!(!flash_cache_key(&bound).contains("_c32"));
 }
 
 #[cfg(feature = "metal-attn-variants")]
 #[test]
 fn a_flash_sliding_window_past_the_reach_limit_keeps_the_64_bit_kernel() {
-    let (bound, packed) = row_tiled_attention_op(512, 2048, 1, 256, -(1 << 31));
+    let bound = row_tiled_attention_op(512, 2048, 1, 256, -(1 << 31));
 
-    let source = emitted_flash(&bound, &packed, true);
+    let source = emitted_flash(&bound, true);
 
-    assert_eq!(source, emitted_flash(&bound, &packed, false));
+    assert_eq!(source, emitted_flash(&bound, false));
     assert!(has_word(kernel_body(&source), "long"));
-    assert!(!flash_cache_key(&bound, &packed).contains("_c32"));
+    assert!(!flash_cache_key(&bound).contains("_c32"));
 }
 
 #[cfg(feature = "metal-grouped-gemm")]
@@ -790,13 +817,17 @@ fn a_grouped_write_back_stores_four_features_as_one_vector_with_a_scalar_tail_fa
         "*(device float4 *)(out + out_offset) = ",
         "float4(out_vals[0], out_vals[1], out_vals[2], out_vals[3]);"
     );
-    let scalar_tail = "out[out_offset + lane_elem * ((int)u.out_strides[2])] = out_vals[lane_elem];";
+    let scalar_tail =
+        "out[out_offset + lane_elem * ((int)u.out_strides[2])] = out_vals[lane_elem];";
     for rows in [2048, 2050] {
-        let (bound, packed) = flint_down(256, rows, 512);
-        let kernel = first_kernel(&emitted(&bound, &packed, true)).to_string();
+        let bound = flint_down(256, rows, 512);
+        let kernel = first_kernel(&emitted(&bound, true)).to_string();
 
         assert!(kernel.contains(vector_store), "rows {rows}");
-        assert!(kernel.contains("o_valid == 4 && ((int)u.out_strides[2]) == 1"), "rows {rows}");
+        assert!(
+            kernel.contains("o_valid == 4 && ((int)u.out_strides[2]) == 1"),
+            "rows {rows}"
+        );
         assert!(kernel.contains(scalar_tail), "rows {rows}");
         assert!(!has_word(&kernel, "long"), "rows {rows}");
     }
@@ -810,30 +841,73 @@ const FLASH_SLIDING_LAYER_F32_QK: &str =
     include_str!("../../tests/fixtures/index32/cached_attention_sliding_layer_flash.f32.base.msl");
 
 #[cfg(feature = "metal-attn-variants")]
-fn emitted_flash_with_qk_operand(
-    bound: &BoundOp,
-    packed: &BTreeMap<NodeId, Codec>,
-    operand: Option<FloatLayout>,
-) -> String {
-    let knobs = EmitKnobs::default().with_coord_index32(false).with_flash_qk_operand(operand);
-    emit_with_attention_variant_and_knobs(bound, packed, NumericPolicy::llama_relaxed(), flash_variant(), &knobs)
-        .expect("flash attention emits")
-        .source
+fn emitted_flash_with_qk_operand(bound: &BoundOp, operand: Option<FloatLayout>) -> String {
+    let knobs = EmitKnobs::default()
+        .with_coord_index32(false)
+        .with_flash_qk_operand(operand);
+    emit_with_attention_variant_and_knobs(
+        bound,
+        NumericPolicy::llama_relaxed(),
+        flash_variant(),
+        &knobs,
+    )
+    .expect("flash attention emits")
+    .source
+}
+
+#[cfg(feature = "metal-attn-variants")]
+fn emitted_flash_binary32_qk(bound: &BoundOp) -> String {
+    emitted_flash_with_qk_operand(bound, Some(FloatLayout::BF32))
+}
+
+/// With `OMEGA_REGENERATE_FLASH_FIXTURES` set, rewrites every flash fixture under `tests/fixtures/index32` from the emitter after a deliberate text change; read `git diff` of that directory. A no-op otherwise.
+/// A fixture's kind is read from its own name: `<layer>_flash.<base|tip>.msl`, or `<layer>_flash.<operand>.base.msl` for the binary32-operand render.
+#[cfg(feature = "metal-attn-variants")]
+#[test]
+fn flash_fixtures_are_rewritten_only_when_regeneration_is_requested() {
+    if std::env::var_os("OMEGA_REGENERATE_FLASH_FIXTURES").is_none() {
+        return;
+    }
+    let directory = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/index32");
+    let (full, sliding) = (full_layer_op(), sliding_layer_op());
+    let mut rewritten = 0;
+    for entry in std::fs::read_dir(&directory).expect("the fixture directory reads") {
+        let path = entry.expect("a fixture entry reads").path();
+        let name = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or_default()
+            .to_string();
+        if !name.contains("_layer_flash.") {
+            continue;
+        }
+        let bound = if name.starts_with("cached_attention_full_layer") {
+            &full
+        } else {
+            &sliding
+        };
+        let parts: Vec<&str> = name.split('.').collect();
+        let source = if parts.len() == 4 {
+            emitted_flash_binary32_qk(bound)
+        } else {
+            emitted_flash(bound, parts[1] == "tip")
+        };
+        std::fs::write(&path, source).expect("fixture rewrites");
+        rewritten += 1;
+    }
+    assert_eq!(rewritten, 6, "six flash fixtures are pinned");
 }
 
 /// Pins the binary32-operand flash render against the checked-in fixtures; numerics parity with legacy at f32 is proven by cached_attention_flash_parity, not by this text.
 #[cfg(feature = "metal-attn-variants")]
 #[test]
 fn a_flash_kernel_with_binary32_qk_operands_renders_its_pinned_text() {
-    let (full, full_packed) = full_layer_op();
-    let (sliding, sliding_packed) = sliding_layer_op();
+    let full = full_layer_op();
+    let sliding = sliding_layer_op();
 
+    assert_eq!(emitted_flash_binary32_qk(&full), FLASH_FULL_LAYER_F32_QK);
     assert_eq!(
-        emitted_flash_with_qk_operand(&full, &full_packed, Some(FloatLayout::BF32)),
-        FLASH_FULL_LAYER_F32_QK
-    );
-    assert_eq!(
-        emitted_flash_with_qk_operand(&sliding, &sliding_packed, Some(FloatLayout::BF32)),
+        emitted_flash_binary32_qk(&sliding),
         FLASH_SLIDING_LAYER_F32_QK
     );
 }
@@ -841,9 +915,9 @@ fn a_flash_kernel_with_binary32_qk_operands_renders_its_pinned_text() {
 #[cfg(feature = "metal-attn-variants")]
 #[test]
 fn a_flash_kernel_defaults_to_qk_operands_in_the_k_cache_layout_with_binary32_accumulators() {
-    let (bound, packed) = full_layer_op();
+    let bound = full_layer_op();
 
-    let source = emitted_flash_with_qk_operand(&bound, &packed, None);
+    let source = emitted_flash_with_qk_operand(&bound, None);
 
     assert!(source.contains("simdgroup_half8x8 qe, qo, kef, kof;"));
     assert!(source.contains("threadgroup half sq["));

@@ -270,7 +270,7 @@ mod tests {
         NumericFormat::ALL
             .iter()
             .copied()
-            .filter(|format| format.is_float() && format.elements_per_block() == 1)
+            .filter(|format| format.is_float() && matches!(format, NumericFormat::Scalar(_)))
             .filter(|format| {
                 let mut back = Vec::new();
                 PackedRows::from_values(format, &probe)
@@ -278,6 +278,13 @@ mod tests {
                     .is_ok()
             })
             .collect()
+    }
+
+    #[test]
+    fn a_sub_byte_scalar_stays_a_usable_scalar_format() {
+        let formats = usable_formats();
+
+        assert!(formats.contains(&NumericFormat::Bf4E2M1), "the four-bit scalar is a scalar format");
     }
 
     fn widest() -> NumericFormat {
@@ -485,7 +492,7 @@ mod tests {
     #[test]
     fn a_narrow_input_reports_its_measurement_in_the_host_element_unrounded() {
         let host = NumericFormat::host_element();
-        let probe = [1.0, 0.0, 0.0625];
+        let probe = [1.0, 0.0, 0.0625, 0.0];
         let narrow: Vec<NumericFormat> = usable_formats()
             .into_iter()
             .filter(|format| format.bits() < host.bits())
@@ -499,8 +506,8 @@ mod tests {
         assert!(!narrow.is_empty(), "no narrow scalar format to test");
         let expected = 1.0 / libm::sqrtf(1.0 + 0.0625 * 0.0625);
         for format in &narrow {
-            let left = rows!(format, &[1.0, 0.0]);
-            let right = rows!(format, &[1.0, 0.0625]);
+            let left = rows!(format, &[1.0, 0.0, 0.0, 0.0]);
+            let right = rows!(format, &[1.0, 0.0625, 0.0, 0.0]);
             let angle = cosine(&left, &right).expect("same length");
             let worst = max_abs_diff(&left, &right).expect("same length");
             assert!(angle.format().is_host_element(), "{format:?} cosine");

@@ -5,11 +5,16 @@
 ))]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+mod fixture_format;
+
 use std::path::PathBuf;
 
 use omega::Codec;
 use proxima_numeric::{DType, NumericPolicy};
 use proxima_tensor::{Extent, IndexMap, Keep, NodeId, Op, Reduce, ReduceInit, ScalarOp, append, projection};
+
+/// Set to rewrite the pinned fixtures from the emitter after a deliberate text change, then read `git diff` of the fixture directory.
+const REGENERATE: &str = "OMEGA_REGENERATE_PACKED_ROW_CODECS";
 
 const TOKENS: u32 = 1;
 const IN_DIM: u32 = 512;
@@ -63,11 +68,11 @@ fn matvec_program(negated: bool) -> (Vec<Op>, NodeId) {
 fn emit_msl(codec: Codec, negated: bool) -> omega::Kernel {
     let (program, sum) = matvec_program(negated);
     let shapes = proxima_tensor::infer(&program, &[]).expect("the synthetic program infers");
-    let packed: omega::PackedOperands = [(NodeId(0), codec)].into_iter().collect();
-    let mut bound = proxima_tensor::bind(&program, &shapes, &[sum], NumericPolicy::default()).expect("binds");
-    proxima_tensor::correct_packed_matmul_layouts(&mut bound, &[NodeId(0)].into_iter().collect());
+    let bound = proxima_tensor::bind(&program, &shapes, &[sum], NumericPolicy::default()).expect("binds");
+    let mut bound: Vec<_> = bound.into_iter().map(|op| fixture_format::reading_packed(op, NodeId(0), codec)).collect();
+    proxima_tensor::correct_packed_matmul_layouts(&mut bound);
     let resolved = bound.iter().find(|op| op.node == sum).expect("the reduce node is bound");
-    omega::emit(resolved, &packed, NumericPolicy::default()).expect("emits")
+    omega::emit(resolved, NumericPolicy::default()).expect("emits")
 }
 
 fn fixture(file_name: &str) -> String {
@@ -126,6 +131,11 @@ const K_SPLIT_MARKER: &str = "partial_sums";
     #[case] row_blocked: bool,
 ) {
     let kernel = emit_msl(codec, negated);
+    if std::env::var_os(REGENERATE).is_some() {
+        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/packed_row_codecs").join(format!("{name}.msl"));
+        std::fs::write(&path, &kernel.source).expect("fixture rewrites");
+        return;
+    }
     let expected = fixture(&format!("{name}.msl"));
 
     if let Some(difference) = first_difference(&kernel.source, &expected) {

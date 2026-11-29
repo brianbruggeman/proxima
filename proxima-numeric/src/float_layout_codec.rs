@@ -760,11 +760,56 @@ pub(crate) const fn element_bytes(layout: &FloatLayout) -> usize {
     layout.width().div_ceil(8) as usize
 }
 
+// a width that is not a whole number of bytes is a dense low-bits-first stream: element i sits at
+// bit i * width and may straddle bytes, exactly the layout `NumericFormat::packed_elements` states
+#[inline(always)]
+pub(crate) const fn is_dense(layout: &FloatLayout) -> bool {
+    !layout.width().is_multiple_of(8)
+}
+
+// the smallest whole-byte run of the stream as (elements, bytes): (2, 1) for four bits, (4, 3) for
+// six, (1, width / 8) for a whole-byte width
+pub(crate) const fn storage_unit(layout: &FloatLayout) -> (usize, usize) {
+    let width = layout.width() as usize;
+    let (mut larger, mut smaller) = (8, width);
+    while smaller != 0 {
+        (larger, smaller) = (smaller, larger % smaller);
+    }
+    (8 / larger, width / larger)
+}
+
+// bytes `count` elements occupy, `None` unless `count` is whole storage units
+pub(crate) const fn stream_bytes(layout: &FloatLayout, count: usize) -> Option<usize> {
+    let (elements, bytes) = storage_unit(layout);
+    if !count.is_multiple_of(elements) {
+        return None;
+    }
+    Some(count / elements * bytes)
+}
+
+#[inline(always)]
+fn read_bits(data: &[u8], bit: usize, width: u32) -> u32 {
+    let mut word = 0u64;
+    for (lane, byte) in data[bit / 8..].iter().take(5).enumerate() {
+        word |= u64::from(*byte) << (8 * lane);
+    }
+    ((word >> (bit % 8)) & ((1u64 << width) - 1)) as u32
+}
+
+#[inline(always)]
+pub(crate) fn write_bits(out: &mut [u8], bit: usize, width: u32, code: u32) {
+    let shifted = (u64::from(code) & ((1u64 << width) - 1)) << (bit % 8);
+    for (lane, byte) in out[bit / 8..].iter_mut().take((bit % 8 + width as usize).div_ceil(8)).enumerate() {
+        *byte |= (shifted >> (8 * lane)) as u8;
+    }
+}
+
 // inline(always) is what turns a literal layout into a compile-time constant
 #[inline(always)]
 fn encode_run(layout: FloatLayout, values: &[f32], out: &mut [u8]) -> Result<(), SliceFault> {
-    let expected = values.len() * element_bytes(&layout);
-    if out.len() != expected {
+    let whole = stream_bytes(&layout, values.len());
+    let expected = whole.unwrap_or_else(|| (values.len() * usize::from(layout.width())).div_ceil(8));
+    if whole != Some(out.len()) {
         return Err(SliceFault::Output {
             found: out.len(),
             expected,
@@ -788,6 +833,18 @@ fn exact_chunks_mut<const WIDTH: usize>(bytes: &mut [u8], count: usize) -> Optio
 // the callers have already tied out.len() to values.len(); a shorter out converts nothing
 #[inline(always)]
 pub(crate) fn encode_body(layout: FloatLayout, values: &[f32], out: &mut [u8]) {
+    if is_dense(&layout) {
+        let width = u32::from(layout.width());
+        let needed = (values.len() * width as usize).div_ceil(8);
+        let Some(window) = out.get_mut(..needed) else {
+            return;
+        };
+        window.fill(0);
+        for (index, value) in values.iter().enumerate() {
+            write_bits(window, index * width as usize, width, encode(*value, layout));
+        }
+        return;
+    }
     let bytes = element_bytes(&layout);
     if layout.is_identity_of(&SOURCE_LAYOUT) {
         let Some(chunks) = exact_chunks_mut::<4>(out, values.len()) else {
@@ -814,14 +871,14 @@ pub(crate) fn encode_body(layout: FloatLayout, values: &[f32], out: &mut [u8]) {
 
 #[inline(always)]
 fn packed_elements(layout: &FloatLayout, data: &[u8]) -> Result<usize, SliceFault> {
-    let bytes = element_bytes(layout);
-    if !data.len().is_multiple_of(bytes) {
+    let (elements, bytes) = storage_unit(layout);
+    if bytes == 0 || !data.len().is_multiple_of(bytes) {
         return Err(SliceFault::NotMultiple {
             found: data.len(),
             block_bytes: bytes,
         });
     }
-    Ok(data.len() / bytes)
+    Ok(data.len() / bytes * elements)
 }
 
 #[inline(always)]
@@ -845,6 +902,16 @@ pub(crate) fn decode_body<Slot>(
     out: &mut [Slot],
     write: impl Fn(&mut Slot, f32) + Copy,
 ) {
+    if is_dense(&layout) {
+        let width = u32::from(layout.width());
+        if data.len() * 8 < out.len() * width as usize {
+            return;
+        }
+        for (index, slot) in out.iter_mut().enumerate() {
+            write(slot, decode(read_bits(data, index * width as usize, width), layout));
+        }
+        return;
+    }
     let bytes = element_bytes(&layout);
     if layout.is_identity_of(&SOURCE_LAYOUT) {
         let Some(chunks) = exact_chunks::<4>(data, out.len()) else {
@@ -978,7 +1045,7 @@ mod tests {
     }
 
     fn encoded(layout: &FloatLayout, values: &[f32]) -> Vec<u8> {
-        let mut out = vec![0u8; values.len() * element_bytes(layout)];
+        let mut out = vec![0u8; stream_bytes(layout, values.len()).expect("whole storage units")];
         encode_slice(layout, values, &mut out).expect("a supported layout encodes");
         out
     }
@@ -1445,7 +1512,10 @@ mod tests {
     #[test]
     fn every_e8m3_code_slice_decodes_to_its_bits_placed_at_the_top_of_an_f32() {
         let e8m3 = unnamed_e8m3();
-        let bytes: Vec<u8> = (0u16..4096).flat_map(u16::to_le_bytes).collect();
+        let mut bytes = vec![0u8; 4096 * 12 / 8];
+        for code in 0..4096_usize {
+            write_bits(&mut bytes, code * 12, 12, code as u32);
+        }
         let mut out = vec![0.0f32; 4096];
 
         decode_body(e8m3, &bytes, &mut out, |slot, value| *slot = value);
@@ -1460,5 +1530,59 @@ mod tests {
         let e8m3 = unnamed_e8m3();
 
         assert!(!truncates_f32(&e8m3, Rounding::TowardZero, Overflow::Format));
+    }
+
+    fn decoded_codes(layout: FloatLayout, codes: &[u32]) -> Vec<u32> {
+        codes.iter().map(|code| decode(*code, layout).to_bits()).collect()
+    }
+
+    #[test]
+    fn a_four_bit_scalar_decodes_two_elements_per_byte_low_nibble_first() {
+        let packed = [0x21_u8, 0x80];
+        let mut out = vec![0.0f32; 4];
+
+        assert!(decode_slice(&FloatLayout::E2M1, &packed, &mut out).is_ok());
+
+        let got: Vec<u32> = out.iter().map(|value| value.to_bits()).collect();
+        assert_eq!(got, decoded_codes(FloatLayout::E2M1, &[0x1, 0x2, 0x0, 0x8]));
+        assert_eq!(storage_unit(&FloatLayout::E2M1), (2, 1));
+    }
+
+    #[test]
+    fn e2m1_code_one_zero_zero_zero_is_negative_zero() {
+        let value = decode(0b1000, FloatLayout::E2M1);
+
+        assert_eq!(value, 0.0);
+        assert!(value.is_sign_negative(), "OCP MX v1.0: sign bit set on a zero magnitude is -0.0");
+    }
+
+    #[test]
+    fn a_six_bit_scalar_straddles_bytes_four_elements_in_three_bytes() {
+        let packed = [0x81_u8, 0x5A, 0xFD];
+        let codes = [0x01_u32, 0x2A, 0x15, 0x3F];
+        let mut out = vec![0.0f32; 4];
+
+        assert!(decode_slice(&FloatLayout::E3M2, &packed, &mut out).is_ok());
+
+        let got: Vec<u32> = out.iter().map(|value| value.to_bits()).collect();
+        assert_eq!(got, decoded_codes(FloatLayout::E3M2, &codes));
+        assert_eq!(storage_unit(&FloatLayout::E3M2), (4, 3));
+    }
+
+    #[test]
+    fn a_six_bit_scalar_encodes_back_to_the_hand_written_bytes() {
+        let values: Vec<f32> = [0x01_u32, 0x2A, 0x15, 0x3F].iter().map(|code| decode(*code, FloatLayout::E3M2)).collect();
+        let mut out = [0u8; 3];
+
+        assert!(encode_slice(&FloatLayout::E3M2, &values, &mut out).is_ok());
+
+        assert_eq!(out, [0x81, 0x5A, 0xFD]);
+    }
+
+    #[test]
+    fn a_dense_stream_that_is_not_whole_units_is_refused() {
+        let mut out = vec![0.0f32; 3];
+
+        assert!(decode_slice(&FloatLayout::E3M2, &[0x81, 0x5A, 0xFD], &mut out).is_err());
     }
 }

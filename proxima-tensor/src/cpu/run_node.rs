@@ -15,7 +15,15 @@ pub(super) fn run_node(
     buffers: &[Option<Vec<f32>>],
 ) -> Result<Vec<f32>, TensorError> {
     let mut output = vec![0.0f32; resolved.output_len()];
-    run_node_into(resolved, buffers, None, None, None, false, &mut output)?;
+    run_node_into(
+        resolved,
+        buffers,
+        None,
+        None,
+        None,
+        cpu_executes(false),
+        &mut output,
+    )?;
     Ok(output)
 }
 
@@ -34,7 +42,7 @@ pub fn evaluate_bound_f32_into(
     packed_operands: &[NodeId],
     output: &mut [f32],
 ) -> Result<(), TensorError> {
-    for (operand, _, lookup) in resolved.all_read_sources() {
+    for (operand, _, lookup, _) in resolved.all_read_sources() {
         if lookup.is_some() {
             return Err(TensorError::BoundF32GatherOperand {
                 node: resolved.node,
@@ -56,7 +64,15 @@ pub fn evaluate_bound_f32_into(
             found: output.len(),
         });
     }
-    run_node_into(resolved, buffers, None, None, None, true, output)
+    run_node_into(
+        resolved,
+        buffers,
+        None,
+        None,
+        None,
+        cpu_executes(true),
+        output,
+    )
 }
 
 /// Runs `resolved`, writing its output into a caller-provided slice instead
@@ -70,7 +86,7 @@ pub(super) fn run_node_into<B: Deref<Target = [f32]> + Sync>(
     quantized_weights: Option<&BTreeMap<NodeId, QuantizedBlock>>,
     expert_sources: Option<&BTreeMap<NodeId, ExpertSource<'_>>>,
     session: Option<&MatmulSession<'_>>,
-    exact_activations: bool,
+    executes: Executes,
     output: &mut [f32],
 ) -> Result<(), TensorError> {
     run_node_into_with_gdn_state(
@@ -79,7 +95,7 @@ pub(super) fn run_node_into<B: Deref<Target = [f32]> + Sync>(
         quantized_weights,
         expert_sources,
         session,
-        exact_activations,
+        executes,
         output,
         None,
         None,
@@ -107,7 +123,7 @@ pub(super) fn run_node_into_with_gdn_state<B: Deref<Target = [f32]> + Sync>(
     quantized_weights: Option<&BTreeMap<NodeId, QuantizedBlock>>,
     expert_sources: Option<&BTreeMap<NodeId, ExpertSource<'_>>>,
     session: Option<&MatmulSession<'_>>,
-    exact_activations: bool,
+    executes: Executes,
     output: &mut [f32],
     gdn_state_sink: Option<&mut Vec<f32>>,
     moe_topk_extra_sink: Option<&mut Vec<f32>>,
@@ -118,7 +134,7 @@ pub(super) fn run_node_into_with_gdn_state<B: Deref<Target = [f32]> + Sync>(
         quantized_weights,
         expert_sources,
         session,
-        exact_activations,
+        executes,
         output,
         gdn_state_sink,
         moe_topk_extra_sink,
@@ -143,7 +159,7 @@ pub(super) fn run_node_into_with_round_sink<B: Deref<Target = [f32]> + Sync>(
     quantized_weights: Option<&BTreeMap<NodeId, QuantizedBlock>>,
     expert_sources: Option<&BTreeMap<NodeId, ExpertSource<'_>>>,
     session: Option<&MatmulSession<'_>>,
-    exact_activations: bool,
+    executes: Executes,
     output: &mut [f32],
     gdn_state_sink: Option<&mut Vec<f32>>,
     moe_topk_extra_sink: Option<&mut Vec<f32>>,
@@ -200,7 +216,9 @@ pub(super) fn run_node_into_with_round_sink<B: Deref<Target = [f32]> + Sync>(
                         run_embedding_gather_quantized(resolved, buffers, &lookup, block, output)
                     }
                 }
-                None => run_elementwise_dispatch(resolved, buffers, session, output, numeric_policy),
+                None => {
+                    run_elementwise_dispatch(resolved, buffers, session, output, numeric_policy)
+                }
             }
         }
         BoundOpKind::Reduce {
@@ -226,7 +244,7 @@ pub(super) fn run_node_into_with_round_sink<B: Deref<Target = [f32]> + Sync>(
                     quantized_weights,
                     expert_sources,
                     session,
-                    exact_activations,
+                    executes,
                     output,
                     numeric_policy,
                 ),
@@ -251,7 +269,7 @@ pub(super) fn run_node_into_with_round_sink<B: Deref<Target = [f32]> + Sync>(
             quantized_weights,
             expert_sources,
             session,
-            exact_activations,
+            executes,
             output,
             round_sink,
             numeric_policy,
@@ -291,7 +309,7 @@ pub(super) fn run_round_batched_reduce<B: Deref<Target = [f32]> + Sync>(
     quantized_weights: Option<&BTreeMap<NodeId, QuantizedBlock>>,
     expert_sources: Option<&BTreeMap<NodeId, ExpertSource<'_>>>,
     session: Option<&MatmulSession<'_>>,
-    exact_activations: bool,
+    executes: Executes,
     output: &mut [f32],
     mut round_sink: Option<&mut Vec<Vec<f32>>>,
     numeric_policy: NumericPolicy,
@@ -317,7 +335,7 @@ pub(super) fn run_round_batched_reduce<B: Deref<Target = [f32]> + Sync>(
     };
     let stack_operand_index = operands
         .iter()
-        .position(|(_, _, lookup)| lookup.is_some())
+        .position(|(_, _, lookup, _)| lookup.is_some())
         .ok_or(TensorError::NotLowerable {
             node: resolved.node,
             reason: "round-batched reduce has no gathered stack operand to re-route per round",
@@ -350,6 +368,8 @@ pub(super) fn run_round_batched_reduce<B: Deref<Target = [f32]> + Sync>(
                 epilogue_broadcast_axes: epilogue_broadcast_axes.clone(),
                 accumulator: resolved.dtype,
             },
+            reduce_admits_tree: false,
+            reduce_folds_as_tree: false,
         };
         if round == 0 {
             run_node_into_with_round_sink(
@@ -358,7 +378,7 @@ pub(super) fn run_round_batched_reduce<B: Deref<Target = [f32]> + Sync>(
                 quantized_weights,
                 expert_sources,
                 session,
-                exact_activations,
+                executes,
                 output,
                 None,
                 None,
@@ -373,7 +393,7 @@ pub(super) fn run_round_batched_reduce<B: Deref<Target = [f32]> + Sync>(
                 quantized_weights,
                 expert_sources,
                 session,
-                exact_activations,
+                executes,
                 &mut round_output,
                 None,
                 None,
@@ -422,7 +442,7 @@ pub(super) fn apply_reduce_epilogue<B: Deref<Target = [f32]>>(
     }
     let operand_buffers: Vec<&[f32]> = epilogue_operands
         .iter()
-        .map(|(node, _, lookup)| {
+        .map(|(node, _, lookup, _)| {
             if lookup.is_some() {
                 return Err(TensorError::NotLowerable {
                     node: resolved.node,
@@ -470,7 +490,7 @@ pub(super) fn apply_plain_reduce_epilogue(
     output_axes: &[u16],
     out_layout: &bind::Layout,
     epilogue_body: &ComposedBody,
-    epilogue_operands: &[(NodeId, bind::Layout, Option<bind::Lookup>)],
+    epilogue_operands: &[bind::BoundOperand],
     operand_buffers: &[&[f32]],
     output: &mut [f32],
     numeric_policy: NumericPolicy,
@@ -489,7 +509,7 @@ pub(super) fn apply_plain_reduce_epilogue(
         .map_or(0, |&axis| out_layout.stride(axis));
     let operand_strides: Vec<i64> = epilogue_operands
         .iter()
-        .map(|(_, layout, _)| last_axis_stride(layout, &extents_local))
+        .map(|(_, layout, _, _)| last_axis_stride(layout, &extents_local))
         .collect();
 
     // the fold wrote `output` in place and each row overwrites it, so a row's
@@ -506,13 +526,17 @@ pub(super) fn apply_plain_reduce_epilogue(
     let mut full_coordinate = vec![0u64; resolved.extents.len()];
 
     for row in 0..odometer_len(&extents_local[..outer_rank]) {
-        unflatten_into(row, &extents_local[..outer_rank], &mut local_coordinate[..outer_rank]);
+        unflatten_into(
+            row,
+            &extents_local[..outer_rank],
+            &mut local_coordinate[..outer_rank],
+        );
         full_coordinate.fill(0);
         for (index, &axis) in output_axes.iter().enumerate() {
             full_coordinate[axis as usize] = local_coordinate[index];
         }
         let base = out_layout.offset_of(&full_coordinate);
-        for (slot, (_, layout, _)) in epilogue_operands.iter().enumerate() {
+        for (slot, (_, layout, _, _)) in epilogue_operands.iter().enumerate() {
             running[slot] = layout.offset_of(&local_coordinate);
         }
         for (position, slot) in fold_row.iter_mut().enumerate() {
@@ -625,7 +649,7 @@ pub(super) fn apply_broadcast_reduce_epilogue(
     output_axes: &[u16],
     out_layout: &bind::Layout,
     epilogue_body: &ComposedBody,
-    epilogue_operands: &[(NodeId, bind::Layout, Option<bind::Lookup>)],
+    epilogue_operands: &[bind::BoundOperand],
     operand_buffers: &[&[f32]],
     output: &mut [f32],
     numeric_policy: NumericPolicy,
@@ -642,7 +666,7 @@ pub(super) fn apply_broadcast_reduce_epilogue(
     let outer_extents = &extents[..extents.len().saturating_sub(1)];
     let mut strides: Vec<i64> = epilogue_operands
         .iter()
-        .map(|(_, layout, _)| last_axis_stride(layout, extents))
+        .map(|(_, layout, _, _)| last_axis_stride(layout, extents))
         .collect();
     strides.push(last_axis_stride(out_layout, extents));
     let (reversed, mut reversed_rows) = reversed_operand_rows(&mut strides, row_len);
@@ -659,8 +683,12 @@ pub(super) fn apply_broadcast_reduce_epilogue(
         return;
     }
     for (row, target) in output[..total].chunks_exact_mut(row_len).enumerate() {
-        unflatten_into(row as u64, outer_extents, &mut coordinate[..outer_extents.len()]);
-        for (slot, (_, layout, _)) in epilogue_operands.iter().enumerate() {
+        unflatten_into(
+            row as u64,
+            outer_extents,
+            &mut coordinate[..outer_extents.len()],
+        );
+        for (slot, (_, layout, _, _)) in epilogue_operands.iter().enumerate() {
             running[slot] = layout.offset_of(&coordinate);
         }
         running[epilogue_operands.len()] = out_layout.offset_of(&coordinate);
@@ -687,7 +715,7 @@ pub(super) fn apply_broadcast_reduce_epilogue(
 /// prologue either".
 pub(super) fn reduce_epilogue_is_identity(
     body: &ComposedBody,
-    operands: &[(NodeId, bind::Layout, Option<bind::Lookup>)],
+    operands: &[bind::BoundOperand],
 ) -> bool {
     operands.is_empty()
         && body.steps.len() == 1
@@ -734,8 +762,11 @@ pub(super) fn run_cached_attention<B: Deref<Target = [f32]> + Sync>(
             || *attention_sink
             || *cached_key_rows != 0
             || rotary_dim != head_dim
-            || matches!(arithmetic, crate::bind::CachedAttentionArithmetic::LlamaFlash { .. })
-            || operands.iter().any(|(_, layout, lookup)| {
+            || matches!(
+                arithmetic,
+                crate::bind::CachedAttentionArithmetic::LlamaFlash { .. }
+            )
+            || operands.iter().any(|(_, layout, lookup, _)| {
                 lookup.is_some() || layout.base != 0 || layout.strides.last().copied() != Some(1)
             })
         {
@@ -796,7 +827,7 @@ pub(super) fn run_cached_attention<B: Deref<Target = [f32]> + Sync>(
     let expected_lengths: &[usize] = if pass_present { &[11, 12] } else { &[8, 9] };
     if !expected_lengths.contains(&operands_before_sink.len())
         || (*attention_sink && sink_operand.is_none())
-        || operands.iter().any(|(_, _, lookup)| lookup.is_some())
+        || operands.iter().any(|(_, _, lookup, _)| lookup.is_some())
     {
         return Err(TensorError::NotLowerable {
             node: resolved.node,
@@ -820,7 +851,7 @@ pub(super) fn run_cached_attention<B: Deref<Target = [f32]> + Sync>(
     // with the eight Q/K/V sources below, since it is a bare rank-0 value
     // rather than a contiguous tensor tail.
     let dynamic_ninth = match cached_len_index.and_then(|index| operands.get(index)) {
-        Some((node, layout, _)) => {
+        Some((node, layout, _, _)) => {
             if layout.base != 0 || !layout.strides.is_empty() {
                 return Err(TensorError::NotLowerable {
                     node: resolved.node,
@@ -871,7 +902,7 @@ pub(super) fn run_cached_attention<B: Deref<Target = [f32]> + Sync>(
         .iter()
         .take(8)
         .enumerate()
-        .map(|(slot, (node, layout, _))| {
+        .map(|(slot, (node, layout, _, _))| {
             if !(2..6).contains(&slot) && layout.base != 0
                 || layout.strides.last().copied() != Some(1)
             {
@@ -974,13 +1005,13 @@ pub(super) fn run_cached_attention<B: Deref<Target = [f32]> + Sync>(
     };
     let cached_key_even = cached_key_even
         .get(..live_pair_len)
-        .ok_or(out_of_range.clone())?;
+        .ok_or_else(|| out_of_range.clone())?;
     let cached_key_odd = cached_key_odd
         .get(..live_pair_len)
-        .ok_or(out_of_range.clone())?;
+        .ok_or_else(|| out_of_range.clone())?;
     let cached_value = cached_value
         .get(..live_value_len)
-        .ok_or(out_of_range.clone())?;
+        .ok_or_else(|| out_of_range.clone())?;
     // The trailing pass-plane triple (`pass_query`, `pass_cached_key`,
     // `pass_new_key` -- `BoundOpKind::CachedAttention`'s own doc) sits right
     // after the base eight and the optional `cached_len` scalar; `pair_dim`
@@ -990,7 +1021,7 @@ pub(super) fn run_cached_attention<B: Deref<Target = [f32]> + Sync>(
         let pass_start = if cached_len_index.is_some() { 9 } else { 8 };
         let pass_dim = (*head_dim - *rotary_dim) as usize;
         let mut pass_sources = operands[pass_start..pass_start + 3].iter().map(
-            |(node, layout, _)| -> Result<&[f32], TensorError> {
+            |(node, layout, _, _)| -> Result<&[f32], TensorError> {
                 if layout.base != 0 || layout.strides.last().copied() != Some(1) {
                     return Err(TensorError::NotLowerable {
                         node: resolved.node,
@@ -1053,7 +1084,7 @@ pub(super) fn run_cached_attention<B: Deref<Target = [f32]> + Sync>(
         planes: *planes,
     };
     let sinks = match sink_operand {
-        Some((node, layout, _)) => {
+        Some((node, layout, _, _)) => {
             if layout.base != 0 || layout.strides.as_slice() != [1] {
                 return Err(TensorError::NotLowerable {
                     node: resolved.node,
@@ -1218,9 +1249,9 @@ pub(super) fn run_cached_softmax_weights<B: Deref<Target = [f32]> + Sync>(
         });
     };
     let [
-        (cached_scores_node, cached_layout, cached_lookup),
-        (new_scores_node, new_layout, new_lookup),
-        (new_value_node, value_layout, value_lookup),
+        (cached_scores_node, cached_layout, cached_lookup, _),
+        (new_scores_node, new_layout, new_lookup, _),
+        (new_value_node, value_layout, value_lookup, _),
     ] = operands.as_slice()
     else {
         return Err(TensorError::NotLowerable {
@@ -1429,7 +1460,7 @@ pub(super) fn run_gated_delta_net<B: Deref<Target = [f32]> + Sync>(
             reason: "gated delta net requires exactly six affine, gather-free operands",
         });
     };
-    for (_, layout, lookup) in [query, key, value, gate, beta, state_in] {
+    for (_, layout, lookup, _) in [query, key, value, gate, beta, state_in] {
         if lookup.is_some() || layout.base != 0 || layout.strides.last().copied() != Some(1) {
             return Err(TensorError::NotLowerable {
                 node: resolved.node,
@@ -1588,8 +1619,8 @@ pub(super) fn run_moe_topk<B: Deref<Target = [f32]> + Sync>(
         });
     };
     let (scores_node, weight_scores_node) = match (weighting, operands.as_slice()) {
-        (MoeWeighting::ShiftedExponential, [(scores, _, None)]) => (*scores, None),
-        (MoeWeighting::SelectedScore, [(scores, _, None), (weight_scores, _, None)]) => {
+        (MoeWeighting::ShiftedExponential, [(scores, _, None, _)]) => (*scores, None),
+        (MoeWeighting::SelectedScore, [(scores, _, None, _), (weight_scores, _, None, _)]) => {
             (*scores, Some(*weight_scores))
         }
         _ => {
@@ -1796,7 +1827,7 @@ impl<'buffers, B: Deref<Target = [f32]> + Sync + From<Vec<f32>>> Interpreter<'bu
                     None,
                     None,
                     None,
-                    false,
+                    cpu_executes(false),
                     &mut output,
                     Some(&mut gdn_state),
                     Some(&mut moe_topk_extra),
@@ -1940,7 +1971,7 @@ pub(super) fn record_bound_op_operand_access<B: Deref<Target = [f32]>>(
     resolved: &BoundOp,
     buffers: &[Option<B>],
 ) {
-    for (source, layout, gather) in resolved.operands() {
+    for (source, layout, gather, _) in resolved.operands() {
         let strides: Vec<i64> = (0..resolved.extents.len() as u16)
             .map(|axis| layout.stride(axis))
             .collect();
@@ -1965,7 +1996,7 @@ pub(super) fn operand_buffers<'a, B: Deref<Target = [f32]>>(
     resolved
         .operands()
         .iter()
-        .map(|(source, _, _)| buffer_of(buffers, *source))
+        .map(|(source, _, _, _)| buffer_of(buffers, *source))
         .collect()
 }
 
@@ -2129,7 +2160,7 @@ pub(super) fn fill_gather_cursors<'a, B: Deref<Target = [f32]>>(
     stride_dim: Option<u16>,
     cursors: &mut [Option<GatherCursor<'a>>],
 ) -> Result<(), TensorError> {
-    for (slot, (source, _, gather)) in cursors.iter_mut().zip(resolved.operands()) {
+    for (slot, (source, _, gather, _)) in cursors.iter_mut().zip(resolved.operands()) {
         #[cfg(not(feature = "instrument"))]
         let _ = source;
         *slot = gather
@@ -2172,7 +2203,7 @@ pub(super) fn fill_gather_cursors_typed<'a>(
     stride_dim: Option<u16>,
     cursors: &mut [Option<GatherCursor<'a, i64>>],
 ) -> Result<(), TensorError> {
-    for (slot, (source, _, gather)) in cursors.iter_mut().zip(resolved.operands()) {
+    for (slot, (source, _, gather, _)) in cursors.iter_mut().zip(resolved.operands()) {
         #[cfg(not(feature = "instrument"))]
         let _ = source;
         *slot = gather
@@ -2212,7 +2243,7 @@ pub(super) fn fill_gather_cursors_typed<'a>(
 /// writing into the caller's reused `running` buffer instead of collecting a
 /// new `Vec` — the per-position counterpart of [`fill_gather_cursors`].
 pub(super) fn fill_running_offsets(resolved: &BoundOp, coordinate: &[u64], running: &mut [i64]) {
-    for (slot, (_, view, _)) in running.iter_mut().zip(resolved.operands()) {
+    for (slot, (_, view, _, _)) in running.iter_mut().zip(resolved.operands()) {
         *slot = view.offset_of(coordinate);
     }
 }
@@ -2234,7 +2265,7 @@ pub(super) fn quantized_gather_operand(resolved: &BoundOp) -> Option<(NodeId, bi
     if body.steps.len() != 1 || body.steps[0].op != ScalarOp::Identity {
         return None;
     }
-    let [(source, layout, Some(lookup))] = resolved.operands() else {
+    let [(source, layout, Some(lookup), _)] = resolved.operands() else {
         return None;
     };
     let [_, slab_extents @ ..] = resolved.extents.as_slice() else {
@@ -2301,9 +2332,9 @@ pub(super) fn quantized_gather_row_is_aligned(
     block: &QuantizedBlock<'_>,
 ) -> bool {
     lookup.element_stride > 0
-        && block.block_layout().is_some_and(|(_, elements)| {
-            elements != 0 && (lookup.element_stride as usize).is_multiple_of(elements)
-        })
+        && block
+            .block_layout()
+            .is_some_and(|(_, elements)| elements != 0)
 }
 
 /// [`quantized_gather_operand`]'s executor: one embedding row per output
@@ -2395,7 +2426,7 @@ pub(super) fn run_embedding_gather_expert_source<B: Deref<Target = [f32]>>(
     let source_node = resolved
         .operands()
         .iter()
-        .find_map(|(node, _, gather)| gather.as_ref().map(|_| *node))
+        .find_map(|(node, _, gather, _)| gather.as_ref().map(|_| *node))
         .unwrap_or(resolved.node);
     for (row, output_row) in output.chunks_exact_mut(dim).enumerate() {
         coordinate[0] = row as u64;
@@ -2470,36 +2501,34 @@ pub(super) fn dequantize_row(
     if let QuantizedBlock::Int32(_) = block {
         unreachable!("integer index blocks never enter quantized dot")
     }
-    // Row-level decode only reaches codecs with a `dequantize` arm below --
-    // `Q4_0`/`Q5_0` do have a `QuantizedBlock::block_layout`
-    // entry, but no per-row dequantize path here, so they stay excluded
-    // rather than silently decoding through the shared table.
-    if matches!(
-        block,
-        QuantizedBlock::Float32(_)
-            | QuantizedBlock::Packed {
-                codec: Codec::Q4_0,
-                bytes: _
-            }
-            | QuantizedBlock::Packed {
-                codec: Codec::Q5_0,
-                bytes: _
-            }
-    ) {
+    if matches!(block, QuantizedBlock::Float32(_)) {
         return Err(unaligned_row());
     }
     let data = block.packed_bytes().ok_or_else(unaligned_row)?;
     let (block_bytes, block_elements) = block.block_layout().ok_or_else(unaligned_row)?;
-    if !dim.is_multiple_of(block_elements) {
+    if block_elements == 0 || output.len() != dim {
         return Err(unaligned_row());
     }
-    let row_bytes = (dim / block_elements) * block_bytes;
-    let start = row_index * row_bytes;
-    let row_bytes_slice = data
-        .get(start..start + row_bytes)
+    // decode the whole blocks the row spans, then take the row's own elements
+    let first_element = row_index * dim;
+    let first_block = first_element / block_elements;
+    let end_block = (first_element + dim).div_ceil(block_elements);
+    let span = data
+        .get(first_block * block_bytes..end_block * block_bytes)
         .ok_or_else(unaligned_row)?;
-    let decode = block.dequantize_fn().ok_or_else(unaligned_row)?;
-    decode(row_bytes_slice, output).map_err(|_| unaligned_row())
+    let offset = first_element - first_block * block_elements;
+    let decoded = if offset == 0 && dim.is_multiple_of(block_elements) {
+        block.dequantize(span, output)
+    } else {
+        let mut spanned = vec![0.0f32; (end_block - first_block) * block_elements];
+        let outcome = block.dequantize(span, &mut spanned);
+        output.copy_from_slice(&spanned[offset..offset + dim]);
+        outcome
+    };
+    decoded
+        .ok_or_else(unaligned_row)?
+        .map(|_| ())
+        .map_err(|_| unaligned_row())
 }
 
 /// A packed weight operand's own logical shape CAN be declared with its
@@ -2537,7 +2566,7 @@ pub(super) fn packed_operand_row_shape(
     operand_index: usize,
 ) -> Option<(usize, usize)> {
     let operands = computed.operands();
-    let (_, weight_layout, _) = operands.get(operand_index)?;
+    let (_, weight_layout, _, _) = operands.get(operand_index)?;
     let shared_axes: Vec<u16> = (0..computed.extents.len() as u16)
         .filter(|&axis| {
             computed.extents[axis as usize] > 1
@@ -2545,7 +2574,7 @@ pub(super) fn packed_operand_row_shape(
                 && operands
                     .iter()
                     .enumerate()
-                    .any(|(other_index, (_, other_layout, _))| {
+                    .any(|(other_index, (_, other_layout, _, _))| {
                         other_index != operand_index && other_layout.stride(axis) != 0
                     })
         })
@@ -2687,7 +2716,7 @@ pub(super) fn run_top_fraction_select<B: Deref<Target = [f32]> + Sync>(
     };
     let mut sources = operands
         .iter()
-        .map(|(node, _, _)| buffer_of(buffers, *node));
+        .map(|(node, _, _, _)| buffer_of(buffers, *node));
     let scores = sources.next().ok_or(TensorError::Empty)??;
     let keep_count = sources.next().ok_or(TensorError::Empty)??;
     let keep_rows = if *has_keep_rows {
@@ -2783,6 +2812,7 @@ mod rank_select_tests {
                             strides: SmallVec::from_slice(&[1]),
                         },
                         None,
+                        None,
                     ),
                     (
                         NodeId(1),
@@ -2791,11 +2821,14 @@ mod rank_select_tests {
                             strides: SmallVec::new(),
                         },
                         None,
+                        None,
                     ),
                 ],
                 rows: 12,
                 has_keep_rows: false,
             },
+            reduce_admits_tree: false,
+            reduce_folds_as_tree: false,
         };
         let mut buffers: Vec<Option<Vec<f32>>> = vec![None; 10];
         buffers[0] = Some(TWELVE_SCORES.to_vec());

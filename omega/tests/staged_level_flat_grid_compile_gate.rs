@@ -9,7 +9,8 @@
 // test fixtures: expect() and unwrap() carry the failure message
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-use std::collections::BTreeMap;
+mod fixture_format;
+
 use std::process::Command;
 
 use omega::msl::Grid2DForm;
@@ -31,7 +32,7 @@ fn input(program: &mut Vec<Op>, shape: &[u32]) -> NodeId {
     )
 }
 
-fn level_matvec(rows: u32, codec: Codec) -> (BoundOp, BTreeMap<NodeId, Codec>) {
+fn level_matvec(rows: u32, codec: Codec) -> BoundOp {
     let mut program = Vec::new();
     let weights = input(&mut program, &[rows, 256]);
     let activation = input(&mut program, &[1, 256]);
@@ -68,7 +69,7 @@ fn level_matvec(rows: u32, codec: Codec) -> (BoundOp, BTreeMap<NodeId, Codec>) {
         .next_back()
         .expect("one bound op");
     let weight = bound.operands()[0].0;
-    (bound, BTreeMap::from([(weight, codec)]))
+    fixture_format::reading_packed(bound, weight, codec)
 }
 
 fn staged_flat_kernels() -> Vec<(String, Kernel)> {
@@ -81,8 +82,8 @@ fn staged_flat_kernels() -> Vec<(String, Kernel)> {
     for (name, codec, stage) in cases {
         for row_count in rows {
             let label = format!("{name} {row_count} rows");
-            let (bound, packed) = level_matvec(row_count, codec);
-            let kernel = omega::emit(&bound, &packed, NumericPolicy::default())
+            let bound = level_matvec(row_count, codec);
+            let kernel = omega::emit(&bound, NumericPolicy::default())
                 .unwrap_or_else(|error| panic!("{label}: emit failed: {error}"));
             assert_eq!(
                 kernel.grid.grid2d.map(|spec| spec.form),

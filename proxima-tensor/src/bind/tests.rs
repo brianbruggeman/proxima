@@ -276,7 +276,8 @@ fn name_reports_the_variant_backends_render_error_messages_with() {
         cached_lower_inclusive: 0,
         new_upper_inclusive: 0,
         arithmetic: CachedAttentionArithmetic::OnlineF32,
-        attention_sink: false, planes: crate::bind::ScorePlanes::Paired,
+        attention_sink: false,
+        planes: crate::bind::ScorePlanes::Paired,
     };
     let elementwise = BoundOpKind::Elementwise {
         body: ComposedBody::leaf(ScalarOp::Identity),
@@ -348,6 +349,8 @@ fn topological_order_by_read_sources_moves_a_late_producer_ahead_of_its_consumer
             body: ComposedBody::leaf(ScalarOp::Identity),
             operands: Vec::new(),
         },
+        reduce_admits_tree: false,
+        reduce_folds_as_tree: false,
     };
     let reader = |node: NodeId, reads: NodeId| BoundOp {
         node,
@@ -362,8 +365,11 @@ fn topological_order_by_read_sources_moves_a_late_producer_ahead_of_its_consumer
                     strides: SmallVec::new(),
                 },
                 None,
+                None
             )],
         },
+        reduce_admits_tree: false,
+        reduce_folds_as_tree: false,
     };
 
     // Pre-fusion order: the fused consumer sits BEFORE its own late-bound
@@ -866,8 +872,14 @@ fn single_range_fusion_declares_an_empty_cached_range_not_a_duplicated_capacity(
     let resolved = bind_plain(&program, &shapes, &outputs, NumericPolicy::bit_exact())
         .expect("plain bind succeeds");
 
-    let candidates =
-        cached_attention_single_range_candidates(&program, &shapes, &resolved, &outputs, NumericPolicy::bit_exact().with_flash_narrowing(true), false);
+    let candidates = cached_attention_single_range_candidates(
+        &program,
+        &shapes,
+        &resolved,
+        &outputs,
+        NumericPolicy::bit_exact().with_flash_narrowing(true),
+        false,
+    );
     assert!(
         !candidates.is_empty(),
         "the fixture must still produce a fusable single-range candidate"
@@ -1187,8 +1199,13 @@ fn qwen35_partial_rotary_cached_attention_fuses_and_matches_the_unfused_layer() 
 
     let unfused = bind_plain(&program, &shapes, &outputs, NumericPolicy::bit_exact())
         .expect("plain bind succeeds");
-    let fused =
-        bind(&program, &shapes, &outputs, NumericPolicy::bit_exact().with_flash_narrowing(true)).expect("fused bind succeeds");
+    let fused = bind(
+        &program,
+        &shapes,
+        &outputs,
+        NumericPolicy::bit_exact().with_flash_narrowing(true),
+    )
+    .expect("fused bind succeeds");
 
     let fused_attention_count = fused
         .iter()
@@ -1283,8 +1300,13 @@ fn qwen35_partial_rotary_cached_attention_fuses_without_pinning_the_attended_tap
         taps.v_new,
     ];
 
-    let fused =
-        bind(&program, &shapes, &outputs, NumericPolicy::bit_exact().with_flash_narrowing(true)).expect("fused bind succeeds");
+    let fused = bind(
+        &program,
+        &shapes,
+        &outputs,
+        NumericPolicy::bit_exact().with_flash_narrowing(true),
+    )
+    .expect("fused bind succeeds");
     let fused_attention_count = fused
         .iter()
         .filter(|bound| matches!(bound.kind, BoundOpKind::CachedAttention { .. }))
@@ -1826,7 +1848,14 @@ fn a_gathered_source_aborts_the_single_range_candidate_entirely() {
     let mut resolved = bind_plain(&program, &shapes, &outputs, NumericPolicy::bit_exact())
         .expect("plain bind succeeds");
 
-    let baseline = cached_attention_single_range_candidates(&program, &shapes, &resolved, &outputs, NumericPolicy::bit_exact().with_flash_narrowing(true), false);
+    let baseline = cached_attention_single_range_candidates(
+        &program,
+        &shapes,
+        &resolved,
+        &outputs,
+        NumericPolicy::bit_exact().with_flash_narrowing(true),
+        false,
+    );
     assert!(
         !baseline.is_empty(),
         "the unpatched fixture must still produce a fusable candidate"
@@ -1851,7 +1880,7 @@ fn a_gathered_source_aborts_the_single_range_candidate_entirely() {
             | BoundOpKind::TopFractionSelect { .. }
             | BoundOpKind::CachedSoftmaxWeights { .. } => continue,
         };
-        for (node, layout, lookup) in operands.iter_mut() {
+        for (node, layout, lookup, _) in operands.iter_mut() {
             if *node == gathered_source {
                 *lookup = Some(Lookup {
                     indices: gathered_source,
@@ -1863,16 +1892,23 @@ fn a_gathered_source_aborts_the_single_range_candidate_entirely() {
         }
     }
 
-    let patched = cached_attention_single_range_candidates(&program, &shapes, &resolved, &outputs, NumericPolicy::bit_exact().with_flash_narrowing(true), false);
+    let patched = cached_attention_single_range_candidates(
+        &program,
+        &shapes,
+        &resolved,
+        &outputs,
+        NumericPolicy::bit_exact().with_flash_narrowing(true),
+        false,
+    );
     assert!(
         patched.is_empty(),
         "a gathered source must abort the candidate, not just shrink its operand list"
     );
 }
 
-use proxima_numeric::DType;
 use crate::map;
 use crate::op::{Extent, append};
+use proxima_numeric::DType;
 
 fn matmul_program() -> (Vec<Op>, NodeId, NodeId, NodeId) {
     let mut program = Vec::new();
@@ -2508,15 +2544,15 @@ fn correct_packed_matmul_layouts_derives_ggml_native_strides_for_a_two_axis_outp
     );
 
     let shapes = shape::infer(&program, &[]).expect("two-axis output group infers");
-    let mut built = bind(
+    let mut built = bind_with_leaf_formats(
         &program,
         &shapes,
         &[terminal(&program)],
+        &packed_leaf_formats(&program, &[weight]),
         NumericPolicy::bit_exact(),
     )
     .expect("two-axis output group binds");
-    let packed: BTreeSet<NodeId> = core::iter::once(weight).collect();
-    correct_packed_matmul_layouts(&mut built, &packed);
+    correct_packed_matmul_layouts(&mut built);
 
     let reduce = built
         .iter()
@@ -2525,7 +2561,7 @@ fn correct_packed_matmul_layouts_derives_ggml_native_strides_for_a_two_axis_outp
     let weight_layout = &reduce
         .operands()
         .iter()
-        .find(|(node, _, _)| *node == weight)
+        .find(|(node, _, _, _)| *node == weight)
         .expect("weight operand present in the reduce")
         .1;
 
@@ -2639,15 +2675,15 @@ fn correct_packed_matmul_layouts_derives_ggml_native_strides_for_a_multi_axis_co
     );
 
     let shapes = shape::infer(&program, &[]).expect("multi-axis contraction group infers");
-    let mut built = bind(
+    let mut built = bind_with_leaf_formats(
         &program,
         &shapes,
         &[terminal(&program)],
+        &packed_leaf_formats(&program, &[weight]),
         NumericPolicy::bit_exact(),
     )
     .expect("multi-axis contraction group binds");
-    let packed: BTreeSet<NodeId> = core::iter::once(weight).collect();
-    correct_packed_matmul_layouts(&mut built, &packed);
+    correct_packed_matmul_layouts(&mut built);
 
     let reduce = built
         .iter()
@@ -2656,7 +2692,7 @@ fn correct_packed_matmul_layouts_derives_ggml_native_strides_for_a_multi_axis_co
     let weight_layout = &reduce
         .operands()
         .iter()
-        .find(|(node, _, _)| *node == weight)
+        .find(|(node, _, _, _)| *node == weight)
         .expect("weight operand present in the reduce")
         .1;
 
@@ -2783,24 +2819,24 @@ fn correct_packed_matmul_layouts_leaves_a_routed_reduced_axis_out_of_the_row_wid
     );
 
     let shapes = shape::infer(&program, &[]).expect("selection fold infers");
-    let mut built = bind(
+    let mut built = bind_with_leaf_formats(
         &program,
         &shapes,
         &[terminal(&program)],
+        &packed_leaf_formats(&program, &[weight]),
         NumericPolicy::bit_exact(),
     )
     .expect("selection fold binds");
-    let packed: BTreeSet<NodeId> = core::iter::once(weight).collect();
-    correct_packed_matmul_layouts(&mut built, &packed);
+    correct_packed_matmul_layouts(&mut built);
 
     let reduce = built
         .iter()
         .find(|op| op.node == sum)
         .expect("reduce emitted");
-    let (_, weight_layout, weight_gather) = reduce
+    let (_, weight_layout, weight_gather, _) = reduce
         .operands()
         .iter()
-        .find(|(node, _, _)| *node == weight)
+        .find(|(node, _, _, _)| *node == weight)
         .expect("weight operand present in the reduce");
 
     assert_eq!(
@@ -3316,7 +3352,11 @@ fn a_computed_index_reached_only_through_a_sibling_map_is_materialized_before_th
         .expect("the indices node must appear as its own BoundOp");
     let gather_position = built
         .iter()
-        .position(|op| op.operands().iter().any(|(_, _, lookup)| lookup.is_some()))
+        .position(|op| {
+            op.operands()
+                .iter()
+                .any(|(_, _, lookup, _)| lookup.is_some())
+        })
         .expect("the gathering node must appear as its own BoundOp");
     assert!(
         indices_position < gather_position,
@@ -3699,7 +3739,7 @@ mod reduce_epilogue_fusion_tests {
         let is_leaf_input =
             |node: &NodeId| matches!(program.get(node.0 as usize), Some(Op::Input { .. }));
         for bound in resolved {
-            for (source, _, gather) in bound.all_read_sources() {
+            for (source, _, gather, _) in bound.all_read_sources() {
                 assert!(
                     live_nodes.contains(source) || is_leaf_input(source),
                     "node {:?} reads {source:?}, which no BoundOp in the resolved list produces \
@@ -4839,11 +4879,11 @@ mod reduce_epilogue_fusion_tests {
             extent: 128,
         };
         let fold_operands = alloc::vec![
-            (NodeId(0), layout.clone(), Some(lookup)),
-            (NodeId(1), layout.clone(), None),
+            (NodeId(0), layout.clone(), Some(lookup), None),
+            (NodeId(1), layout.clone(), None, None),
         ];
         let epilogue_operands = (0..27)
-            .map(|index| (NodeId(index + 3), layout.clone(), None))
+            .map(|index| (NodeId(index + 3), layout.clone(), None, None))
             .collect();
 
         assert_eq!(
@@ -5131,7 +5171,7 @@ mod reduce_epilogue_fusion_tests {
                     } if !epilogue_broadcast_axes.is_empty() => Some(
                         epilogue_operands
                             .iter()
-                            .map(|(source, _, _)| *source)
+                            .map(|(source, _, _, _)| *source)
                             .collect(),
                     ),
                     _ => None,
@@ -7052,16 +7092,26 @@ mod moe_routing_census {
     /// over random logits with a nonzero bias and over exact selection-score ties.
     #[test]
     fn fused_sigmoid_biased_routing_matches_unfused_over_random_scores_and_exact_ties() {
-        for strategy in [MoeProjectionStrategy::PerRoute, MoeProjectionStrategy::Stacked] {
+        for strategy in [
+            MoeProjectionStrategy::PerRoute,
+            MoeProjectionStrategy::Stacked,
+        ] {
             let built = build_routing_program_gated(strategy, ExpertGatingFunc::Sigmoid, true);
-            let bias_node = built.expert_bias.expect("the biased program declares its bias leaf");
+            let bias_node = built
+                .expert_bias
+                .expect("the biased program declares its bias leaf");
             let shapes = shape::infer(&built.program, &[1]).expect("routing program infers");
             let mut outputs = alloc::vec![built.output];
             outputs.extend(built.selected.iter().copied());
             outputs.extend(built.weights.iter().copied());
 
-            let unfused = bind_plain(&built.program, &shapes, &outputs, NumericPolicy::bit_exact())
-                .expect("unfused sigmoid routing program binds");
+            let unfused = bind_plain(
+                &built.program,
+                &shapes,
+                &outputs,
+                NumericPolicy::bit_exact(),
+            )
+            .expect("unfused sigmoid routing program binds");
             let fused = bind_with_fusion(
                 &built.program,
                 &shapes,
@@ -7082,7 +7132,10 @@ mod moe_routing_census {
                 fused_weightings,
                 alloc::vec![MoeWeighting::SelectedScore],
                 "{strategy:?}: the sigmoid+bias routing chain must fuse into one selected-score MoeTopK, got kinds {:?}",
-                fused.iter().map(|bound| bound.kind.name()).collect::<Vec<_>>()
+                fused
+                    .iter()
+                    .map(|bound| bound.kind.name())
+                    .collect::<Vec<_>>()
             );
             assert!(
                 unfused.len() - fused.len() >= 30,
@@ -7268,6 +7321,7 @@ fn top_fraction_select_reports_its_name_and_reads_every_operand() {
                         strides: SmallVec::from_slice(&[1]),
                     },
                     None,
+                    None
                 ),
                 (
                     NodeId(1),
@@ -7276,11 +7330,14 @@ fn top_fraction_select_reports_its_name_and_reads_every_operand() {
                         strides: SmallVec::new(),
                     },
                     None,
+                    None
                 ),
             ],
             rows: 12,
             has_keep_rows: false,
         },
+        reduce_admits_tree: false,
+        reduce_folds_as_tree: false,
     };
 
     assert_eq!(select.kind.name(), "top_fraction_select");
@@ -7392,7 +7449,7 @@ mod top_fraction_fusion_tests {
             );
         };
         assert_eq!((*rows, *has_keep_rows, operands.len()), (12, true, 3));
-        let sources: Vec<NodeId> = operands.iter().map(|(node, _, _)| *node).collect();
+        let sources: Vec<NodeId> = operands.iter().map(|(node, _, _, _)| *node).collect();
         assert_eq!(
             sources,
             [
@@ -7580,7 +7637,7 @@ fn only_an_f32_to_f64_widen_folds_into_a_reduce_as_its_accumulator() {
             .expect("the sum of squares binds as a reduce");
         assert!(
             matches!(fold.kind, BoundOpKind::Reduce { accumulator, ref operands, .. }
-                if accumulator == DType::FLOAT64 && operands.iter().all(|(node, _, _)| *node == island.input)),
+                if accumulator == DType::FLOAT64 && operands.iter().all(|(node, _, _, _)| *node == island.input)),
             "{fold:#?}"
         );
         for op in &bound {
@@ -7844,7 +7901,8 @@ fn the_fused_op_records_which_memory_order_the_rope_pairing_gives_the_head_vecto
         for cache_roots in roots {
             requested.extend_from_slice(&[cache_roots.0, cache_roots.1, cache_roots.2]);
         }
-        let bound = bind(program, &shapes, &requested, NumericPolicy::bit_exact()).expect("fused bind succeeds");
+        let bound = bind(program, &shapes, &requested, NumericPolicy::bit_exact())
+            .expect("fused bind succeeds");
         bound
             .iter()
             .find_map(|op| match op.kind {
@@ -7854,9 +7912,11 @@ fn the_fused_op_records_which_memory_order_the_rope_pairing_gives_the_head_vecto
             .expect("one fused attention")
     };
     let (interleaved_program, interleaved_root, interleaved_roots) =
-        crate::spec::gqa_cached_forward_program(32, 16, 24, 4, 2, 4, 1).expect("interleaved fixture builds");
+        crate::spec::gqa_cached_forward_program(32, 16, 24, 4, 2, 4, 1)
+            .expect("interleaved fixture builds");
     let (split_program, split_root, split_roots) =
-        crate::spec::qk_norm_cached_forward_program(32, 16, 24, 4, 2, 4, 1).expect("split-half fixture builds");
+        crate::spec::qk_norm_cached_forward_program(32, 16, 24, 4, 2, 4, 1)
+            .expect("split-half fixture builds");
     assert_eq!(
         arithmetic_of(&interleaved_program, interleaved_root, &interleaved_roots),
         CachedAttentionArithmetic::LlamaFlash { interleaved: true }
@@ -7872,8 +7932,10 @@ fn the_fused_op_records_which_memory_order_the_rope_pairing_gives_the_head_vecto
 fn the_program_level_kv_padding_probe_agrees_with_the_bound_graph_probe() {
     let is_kv = |name: &str| name.starts_with("kv_cache.");
     let fixtures = [
-        crate::spec::gqa_cached_forward_program(32, 16, 24, 4, 2, 4, 2).expect("interleaved fixture builds"),
-        crate::spec::qk_norm_cached_forward_program(32, 16, 24, 4, 2, 4, 2).expect("split-half fixture builds"),
+        crate::spec::gqa_cached_forward_program(32, 16, 24, 4, 2, 4, 2)
+            .expect("interleaved fixture builds"),
+        crate::spec::qk_norm_cached_forward_program(32, 16, 24, 4, 2, 4, 2)
+            .expect("split-half fixture builds"),
     ];
     for (program, root, roots) in fixtures {
         let shapes = crate::shape::infer(&program, &[1, 6]).expect("fixture infers");
@@ -7882,11 +7944,20 @@ fn the_program_level_kv_padding_probe_agrees_with_the_bound_graph_probe() {
             requested.extend_from_slice(&[cache_roots.0, cache_roots.1, cache_roots.2]);
         }
         let policy = NumericPolicy::bit_exact();
-        let bound = bind_with_fusion(&program, &shapes, &requested, true, policy).expect("fused bind succeeds");
+        let bound = bind_with_fusion(&program, &shapes, &requested, true, policy)
+            .expect("fused bind succeeds");
         let by_graph = kv_read_only_by_fused_attention(&program, &bound, &requested, is_kv);
-        let by_program = kv_read_only_by_fused_attention_in_program(&program, &shapes, &requested, policy, is_kv);
-        assert!(by_graph, "control: the fixture's kv inputs are read only by the fused attention");
-        assert_eq!(by_program, by_graph, "the program-level probe must give the bound graph's answer");
+        let by_program = kv_read_only_by_fused_attention_in_program(
+            &program, &shapes, &requested, policy, is_kv,
+        );
+        assert!(
+            by_graph,
+            "control: the fixture's kv inputs are read only by the fused attention"
+        );
+        assert_eq!(
+            by_program, by_graph,
+            "the program-level probe must give the bound graph's answer"
+        );
         assert!(
             !kv_read_only_by_fused_attention_for_target(
                 &program,
@@ -7905,7 +7976,9 @@ fn the_program_level_kv_padding_probe_agrees_with_the_bound_graph_probe() {
         if let Some(kv_input) = kv_input {
             let mut exposing = requested.clone();
             exposing.push(kv_input);
-            assert!(!kv_read_only_by_fused_attention_in_program(&program, &shapes, &exposing, policy, is_kv));
+            assert!(!kv_read_only_by_fused_attention_in_program(
+                &program, &shapes, &exposing, policy, is_kv
+            ));
         }
     }
 }
@@ -8025,12 +8098,11 @@ fn a_packed_leaf_named_by_the_caller_materializes_its_composed_activation() {
          ({steps} steps, {operands} operands) -- that is the shape the packed kernel refuses"
     );
 
-    let packed = BTreeSet::from([weight]);
-    let materialized = bind_with_packed_leaves(
+    let materialized = bind_with_leaf_formats(
         &program,
         &shapes,
         &[sum],
-        &packed,
+        &packed_leaf_formats(&program, &[weight]),
         NumericPolicy::bit_exact(),
     )
     .expect("a packed-leaf bind succeeds");
@@ -8049,12 +8121,11 @@ fn a_packed_leaf_named_by_the_caller_materializes_its_composed_activation() {
         "materializing the activation costs exactly the op the fused bind had absorbed"
     );
 
-    let inert = BTreeSet::from([sum]);
-    let unchanged = bind_with_packed_leaves(
+    let unchanged = bind_with_leaf_formats(
         &program,
         &shapes,
         &[sum],
-        &inert,
+        &packed_leaf_formats(&program, &[]),
         NumericPolicy::bit_exact(),
     )
     .expect("a bind with a non-input id still succeeds");
@@ -8107,8 +8178,9 @@ mod end_aligned_mask_tests {
     #[test]
     fn end_aligned_local_mask_binds_the_window_and_one_query_row() {
         for window in [Some(SLIDING_WINDOW), None] {
-            let (program, mask) =
-                local_program(|program| causal_mask_end_aligned(program, window).expect("mask builds"));
+            let (program, mask) = local_program(|program| {
+                causal_mask_end_aligned(program, window).expect("mask builds")
+            });
             let shapes = crate::shape::infer(&program, &[4]).expect("N=4 infers");
             assert_eq!(shapes.of(mask), [1, 4], "one query row over the 4 new keys");
             let expected = window.map_or(u64::MAX, u64::from);
@@ -8135,13 +8207,19 @@ mod end_aligned_mask_tests {
     #[test]
     fn end_aligned_cached_mask_yields_the_relative_window_for_the_binder_to_shift() {
         let (program, selected, cached_len) = cached_select_program(|program, cached_len| {
-            causal_mask_cached_end_aligned(program, cached_len, Extent::Symbolic(1), Some(SLIDING_WINDOW))
-                .expect("cached mask builds")
+            causal_mask_cached_end_aligned(
+                program,
+                cached_len,
+                Extent::Symbolic(1),
+                Some(SLIDING_WINDOW),
+            )
+            .expect("cached mask builds")
         });
         let shapes = crate::shape::infer(&program, &[4, 7]).expect("N=4 over 7 cached rows infers");
         assert_eq!(shapes.of(selected), [1, 7]);
-        let found = cached_padding_mask_end_aligned_lower_bound(&program, selected, Some(cached_len))
-            .expect("the end-aligned cached window is recognized");
+        let found =
+            cached_padding_mask_end_aligned_lower_bound(&program, selected, Some(cached_len))
+                .expect("the end-aligned cached window is recognized");
         assert_eq!(found.1, 1 - 512);
         assert!(cached_padding_mask_lower_bound(&program, selected, Some(cached_len)).is_none());
     }
@@ -8149,13 +8227,21 @@ mod end_aligned_mask_tests {
     #[test]
     fn todays_cached_window_mask_still_binds_its_old_lower_bound() {
         let (program, selected, cached_len) = cached_select_program(|program, cached_len| {
-            causal_mask_cached_windowed(program, cached_len, Extent::Symbolic(1), Some(SLIDING_WINDOW))
-                .expect("cached mask builds")
+            causal_mask_cached_windowed(
+                program,
+                cached_len,
+                Extent::Symbolic(1),
+                Some(SLIDING_WINDOW),
+            )
+            .expect("cached mask builds")
         });
         let found = cached_padding_mask_lower_bound(&program, selected, Some(cached_len))
             .expect("today's windowed cached mask is recognized");
         assert_eq!((found.1, found.2), (1 - 512, true));
-        assert!(cached_padding_mask_end_aligned_lower_bound(&program, selected, Some(cached_len)).is_none());
+        assert!(
+            cached_padding_mask_end_aligned_lower_bound(&program, selected, Some(cached_len))
+                .is_none()
+        );
     }
 
     #[test]
@@ -8163,9 +8249,17 @@ mod end_aligned_mask_tests {
         let sliding = 1 - i64::from(SLIDING_WINDOW);
         for (rows, expected_lower, expected_upper) in [(4u64, -508, 3), (600, 88, 599)] {
             let offset = end_aligned_offset(true, rows).expect("a non-empty new range");
-            assert_eq!(shift_lower_bound(sliding, offset), expected_lower, "sliding, N={rows}");
+            assert_eq!(
+                shift_lower_bound(sliding, offset),
+                expected_lower,
+                "sliding, N={rows}"
+            );
             assert_eq!(offset, expected_upper, "new_upper_inclusive, N={rows}");
-            assert_eq!(shift_lower_bound(i64::MIN, offset), i64::MIN, "global, N={rows}");
+            assert_eq!(
+                shift_lower_bound(i64::MIN, offset),
+                i64::MIN,
+                "global, N={rows}"
+            );
         }
         assert_eq!(end_aligned_offset(true, 0), None);
     }
@@ -8186,7 +8280,12 @@ mod bound_graph_golden {
     fn fingerprint(bound: &[BoundOp], outputs: &[NodeId]) -> u64 {
         // the `Paired` plane field is the default every recorded graph has, so its Debug text is
         // dropped: a golden stays byte-identical to its recording, and a `Whole` bind still shows
-        let text = alloc::format!("{bound:?}|{outputs:?}").replace(", planes: Paired", "");
+        // the two reduce-schedule fields are `false` until `lower` writes them, so their Debug text is
+        // dropped the same way: a bind that `lower` has not touched keeps its recorded fingerprint
+        let text = alloc::format!("{bound:?}|{outputs:?}")
+            .replace(", planes: Paired", "")
+            .replace(", reduce_admits_tree: false", "")
+            .replace(", reduce_folds_as_tree: false", "");
         text.bytes().fold(FNV_OFFSET, |hash, byte| {
             (hash ^ u64::from(byte)).wrapping_mul(FNV_PRIME)
         })
@@ -8231,13 +8330,13 @@ mod bound_graph_golden {
         outputs: &[NodeId],
         policy: NumericPolicy,
     ) -> Vec<BoundOp> {
-        bind_with_fusion_and_packed_leaves(
+        bind_with_fusion_and_leaf_formats(
             program,
             shapes,
             outputs,
             true,
             policy,
-            &BTreeSet::new(),
+            &LeafFormats::none(),
             executes,
         )
         .expect("fixture binds under the production fusion path with the given Executes")
@@ -8313,8 +8412,7 @@ mod bound_graph_golden {
     }
 
     fn qwen35_dense_layer() -> (Vec<Op>, Shapes, Vec<NodeId>) {
-        let (program, residual1, taps, _inputs, shapes) =
-            qwen35_partial_rotary_attention_fixture();
+        let (program, residual1, taps, _inputs, shapes) = qwen35_partial_rotary_attention_fixture();
         let outputs = alloc::vec![
             residual1,
             taps.attended,
@@ -8334,8 +8432,9 @@ mod bound_graph_golden {
     /// decode-shaped symbols `[new_count=1, kv_extent=1]` (SWA_WINDOW/2).
     fn gemma4_two_range_decode() -> (Vec<Op>, Shapes, Vec<NodeId>) {
         use crate::spec::{
-            AttentionScoreScale, EmbeddingScale, KeySourceKind, LayerAttentionConfig, LayerFfnConfig,
-            LayerKind, LayerSchedule, RopePairing, RopeTableSel, SharedExpertWidth, ValueSourceKind,
+            AttentionScoreScale, EmbeddingScale, KeySourceKind, LayerAttentionConfig,
+            LayerFfnConfig, LayerKind, LayerSchedule, RopePairing, RopeTableSel, SharedExpertWidth,
+            ValueSourceKind,
         };
         let attention = |mask_window, value_source_kind, cos: &str, sin: &str| LayerSchedule {
             kind: LayerKind::Attention,
@@ -8359,7 +8458,12 @@ mod bound_graph_golden {
             ffn: LayerFfnConfig::exclusive(),
         };
         let schedule = alloc::vec![
-            attention(Some(2), ValueSourceKind::ProjectedV, "rope_cos_swa", "rope_sin_swa"),
+            attention(
+                Some(2),
+                ValueSourceKind::ProjectedV,
+                "rope_cos_swa",
+                "rope_sin_swa"
+            ),
             attention(None, ValueSourceKind::SharedWithKey, "rope_cos", "rope_sin"),
         ];
         let (program, logits, _cache_roots, _moe_sites, _head_repeats) =
@@ -8380,7 +8484,8 @@ mod bound_graph_golden {
                 None,
                 false,
                 SharedExpertWidth::NONE,
-            None,)
+                None,
+            )
             .expect("the gemma4-shaped two-range fixture lowers");
         let shapes = crate::shape::infer(&program, &[1, 1])
             .expect("the gemma4-shaped two-range fixture shape-infers at decode");
@@ -8462,7 +8567,7 @@ mod bound_graph_golden {
     /// Fixture: the granite-shaped moe decoder of
     /// `moe_topk_fusion_keeps_the_cached_attention_ops_of_a_moe_decoder`
     /// (3 layers, 8 experts routed 2). Bind entry:
-    /// `bind_with_fusion_and_packed_leaves`, Metal `Executes`, bit-exact.
+    /// `bind_with_fusion_and_leaf_formats`, Metal `Executes`, bit-exact.
     /// Constants recorded from main bd4a675e.
     #[test]
     fn bound_graph_golden_moe_decoder_is_unchanged() {
@@ -8487,14 +8592,14 @@ mod bound_graph_golden {
                 op_count: 106,
                 cached_attention: 3,
                 moe_topk: 3,
-                fingerprint: 0xa1a1_72d2_a385_7e8a,
+                fingerprint: 0xdae5_d7b2_eddf_bc30,
             },
         );
     }
 
     /// Fixture: a wider moe decoder with qk-norm and 16 experts routed 4
     /// (4 layers), closer to a flint layout than the granite fixture. Bind
-    /// entry: `bind_with_fusion_and_packed_leaves`, Metal `Executes`,
+    /// entry: `bind_with_fusion_and_leaf_formats`, Metal `Executes`,
     /// bit-exact. Constants recorded from main bd4a675e.
     #[test]
     fn bound_graph_golden_moe_decoder_with_qk_norm_and_sixteen_experts_is_unchanged() {
@@ -8509,7 +8614,7 @@ mod bound_graph_golden {
                 op_count: 202,
                 cached_attention: 4,
                 moe_topk: 4,
-                fingerprint: 0x8ee6_2da5_1227_d5cb,
+                fingerprint: 0x0d2e_89d2_7bda_0dcf,
             },
         );
     }
@@ -8517,7 +8622,7 @@ mod bound_graph_golden {
     /// Fixture: the real openchat-3.5/Mistral-7B single-range program of
     /// `single_range_cached_attention_fuses_one_step_per_layer_on_the_real_openchat_shape`
     /// (32 layers, 71-position merged range). Bind entry:
-    /// `bind_with_fusion_and_packed_leaves`, Metal `Executes`, bit-exact.
+    /// `bind_with_fusion_and_leaf_formats`, Metal `Executes`, bit-exact.
     /// Constants recorded from main bd4a675e.
     #[test]
     fn bound_graph_golden_openchat_single_range_is_unchanged() {
@@ -8551,7 +8656,7 @@ mod bound_graph_golden {
                 op_count: 749,
                 cached_attention: 32,
                 moe_topk: 0,
-                fingerprint: 0x5851_41d9_4d15_69a4,
+                fingerprint: 0xf61a_fade_a3e7_c622,
             },
         );
     }
@@ -8560,12 +8665,11 @@ mod bound_graph_golden {
     /// (`qwen35_partial_rotary_attention_fixture`: kv_heads 2, group 8,
     /// head_dim 256, rotary_dim 64, 40 cached keys) with the output pins of
     /// `qwen35_partial_rotary_cached_attention_fuses_and_matches_the_unfused_layer`.
-    /// Bind entry: `bind_with_fusion_and_packed_leaves`, Metal `Executes`,
+    /// Bind entry: `bind_with_fusion_and_leaf_formats`, Metal `Executes`,
     /// bit-exact with flash narrowing. Constants recorded from main bd4a675e.
     #[test]
     fn bound_graph_golden_qwen35_dense_cached_attention_layer_is_unchanged() {
-        let (program, residual1, taps, _inputs, shapes) =
-            qwen35_partial_rotary_attention_fixture();
+        let (program, residual1, taps, _inputs, shapes) = qwen35_partial_rotary_attention_fixture();
         let outputs = alloc::vec![
             residual1,
             taps.attended,
@@ -8589,7 +8693,7 @@ mod bound_graph_golden {
                 op_count: 46,
                 cached_attention: 1,
                 moe_topk: 0,
-                fingerprint: 0x51cf_c22e_065a_5332,
+                fingerprint: 0x9c88_f5eb_fb80_d72c,
             },
         );
     }
@@ -8610,7 +8714,7 @@ mod bound_graph_golden {
                 op_count: 106,
                 cached_attention: 3,
                 moe_topk: 3,
-                fingerprint: 0xa1a1_72d2_a385_7e8a,
+                fingerprint: 0xdae5_d7b2_eddf_bc30,
             },
         );
     }
@@ -8631,7 +8735,7 @@ mod bound_graph_golden {
                 op_count: 202,
                 cached_attention: 4,
                 moe_topk: 4,
-                fingerprint: 0x8ee6_2da5_1227_d5cb,
+                fingerprint: 0x0d2e_89d2_7bda_0dcf,
             },
         );
     }
@@ -8651,7 +8755,7 @@ mod bound_graph_golden {
                 op_count: 749,
                 cached_attention: 32,
                 moe_topk: 0,
-                fingerprint: 0x5851_41d9_4d15_69a4,
+                fingerprint: 0xf61a_fade_a3e7_c622,
             },
         );
     }
@@ -8677,7 +8781,7 @@ mod bound_graph_golden {
                 op_count: 46,
                 cached_attention: 1,
                 moe_topk: 0,
-                fingerprint: 0x51cf_c22e_065a_5332,
+                fingerprint: 0x9c88_f5eb_fb80_d72c,
             },
         );
     }
@@ -8697,7 +8801,7 @@ mod bound_graph_golden {
                 op_count: 104,
                 cached_attention: 2,
                 moe_topk: 2,
-                fingerprint: 0xe1e3_6a6c_30bb_f72b,
+                fingerprint: 0x092a_004f_5c1a_5ea1,
             },
         );
     }
@@ -8719,7 +8823,7 @@ mod bound_graph_golden {
                 op_count: 104,
                 cached_attention: 2,
                 moe_topk: 2,
-                fingerprint: 0xe1e3_6a6c_30bb_f72b,
+                fingerprint: 0x092a_004f_5c1a_5ea1,
             },
         );
     }
@@ -8730,19 +8834,18 @@ mod bound_graph_golden {
         let first = bind_production(&program, &shapes, &outputs, NumericPolicy::bit_exact());
         let second = bind_production(&program, &shapes, &outputs, NumericPolicy::bit_exact());
 
-        assert_eq!(fingerprint(&first, &outputs), fingerprint(&second, &outputs));
+        assert_eq!(
+            fingerprint(&first, &outputs),
+            fingerprint(&second, &outputs)
+        );
     }
 
     #[test]
     fn bound_graph_golden_fingerprint_changes_when_the_pin_set_changes() {
         let (program, shapes, outputs) = moe_decoder(64, 128, 8, 2, false, 2);
         let pinned = bind_production(&program, &shapes, &outputs, NumericPolicy::bit_exact());
-        let logits_only = bind_production(
-            &program,
-            &shapes,
-            &outputs[..1],
-            NumericPolicy::bit_exact(),
-        );
+        let logits_only =
+            bind_production(&program, &shapes, &outputs[..1], NumericPolicy::bit_exact());
 
         assert_ne!(
             fingerprint(&pinned, &outputs),
@@ -8787,12 +8890,17 @@ mod bound_graph_golden {
                 op_count: 73,
                 cached_attention: 3,
                 moe_topk: 3,
-                fingerprint: 0x90a4_5cee_7232_da0e,
+                fingerprint: 0xdb53_0ecd_ceff_5fea,
             };
             let metal = bind_metal_granting_the_epilogue(&program, &shapes, &outputs, policy);
             assert_golden("moe decoder, epilogue granted", &metal, &outputs, &golden);
             let cuda = bind_cuda_granting_the_epilogue(&program, &shapes, &outputs, policy);
-            assert_golden("moe decoder, cuda, epilogue granted", &cuda, &outputs, &golden);
+            assert_golden(
+                "moe decoder, cuda, epilogue granted",
+                &cuda,
+                &outputs,
+                &golden,
+            );
         }
 
         #[test]
@@ -8803,12 +8911,17 @@ mod bound_graph_golden {
                 op_count: 135,
                 cached_attention: 4,
                 moe_topk: 4,
-                fingerprint: 0x05e0_8115_bde4_e2d6,
+                fingerprint: 0xeb35_f70d_3602_3bd4,
             };
             let metal = bind_metal_granting_the_epilogue(&program, &shapes, &outputs, policy);
             assert_golden("16 experts, epilogue granted", &metal, &outputs, &golden);
             let cuda = bind_cuda_granting_the_epilogue(&program, &shapes, &outputs, policy);
-            assert_golden("16 experts, cuda, epilogue granted", &cuda, &outputs, &golden);
+            assert_golden(
+                "16 experts, cuda, epilogue granted",
+                &cuda,
+                &outputs,
+                &golden,
+            );
         }
 
         #[test]
@@ -8819,7 +8932,7 @@ mod bound_graph_golden {
                 op_count: 458,
                 cached_attention: 32,
                 moe_topk: 0,
-                fingerprint: 0xcf7f_242d_c4f6_bb61,
+                fingerprint: 0xaa57_6c8e_3e5a_dd41,
             };
             let metal = bind_metal_granting_the_epilogue(&program, &shapes, &outputs, policy);
             assert_golden("openchat, epilogue granted", &metal, &outputs, &golden);
@@ -8835,12 +8948,17 @@ mod bound_graph_golden {
                 op_count: 38,
                 cached_attention: 1,
                 moe_topk: 0,
-                fingerprint: 0xb3f7_6e28_598f_3b34,
+                fingerprint: 0x663b_11f3_407d_7056,
             };
             let metal = bind_metal_granting_the_epilogue(&program, &shapes, &outputs, policy);
             assert_golden("qwen35 dense, epilogue granted", &metal, &outputs, &golden);
             let cuda = bind_cuda_granting_the_epilogue(&program, &shapes, &outputs, policy);
-            assert_golden("qwen35 dense, cuda, epilogue granted", &cuda, &outputs, &golden);
+            assert_golden(
+                "qwen35 dense, cuda, epilogue granted",
+                &cuda,
+                &outputs,
+                &golden,
+            );
         }
 
         #[test]
@@ -8851,12 +8969,235 @@ mod bound_graph_golden {
                 op_count: 66,
                 cached_attention: 2,
                 moe_topk: 2,
-                fingerprint: 0x3eae_fa8f_6c3f_7d42,
+                fingerprint: 0x1e88_897c_7207_1560,
             };
             let metal = bind_metal_granting_the_epilogue(&program, &shapes, &outputs, policy);
             assert_golden("gemma4, epilogue granted", &metal, &outputs, &golden);
             let cuda = bind_cuda_granting_the_epilogue(&program, &shapes, &outputs, policy);
             assert_golden("gemma4, cuda, epilogue granted", &cuda, &outputs, &golden);
         }
+    }
+}
+
+/// One matmul per format in `NumericFormat::ALL`: a shared dense activation times a
+/// packed weight leaf of that format, reduced over the contraction axis. Returns the
+/// program, each weight's node with its format, and the reduce outputs.
+fn one_packed_weight_per_format() -> (Vec<Op>, Vec<(NodeId, NumericFormat)>, Vec<NodeId>) {
+    const REDUCTION: u32 = 8;
+    const ROWS: u32 = 4;
+    let mut program = Vec::new();
+    let activation = append(
+        &mut program,
+        Op::Input {
+            dtype: DType::FLOAT32,
+            shape: alloc::vec![
+                Extent::Symbolic(0),
+                Extent::Static(ROWS),
+                Extent::Static(REDUCTION)
+            ],
+            name: None,
+        },
+    );
+    let mut weights = Vec::new();
+    let mut sums = Vec::new();
+    for format in NumericFormat::ALL {
+        let weight = append(
+            &mut program,
+            Op::Input {
+                dtype: DType::FLOAT32,
+                shape: alloc::vec![Extent::Static(REDUCTION), Extent::Static(ROWS)],
+                name: None,
+            },
+        );
+        let product = append(
+            &mut program,
+            Op::Elementwise {
+                dtype: DType::FLOAT32,
+                body: ScalarOp::Multiply,
+                operands: alloc::vec![
+                    (activation, IndexMap::Affine(map::projection(3, &[0, 1, 2]))),
+                    (weight, IndexMap::Affine(map::projection(3, &[2, 1]))),
+                ],
+                name: None,
+            },
+        );
+        sums.push(append(
+            &mut program,
+            Op::Reduce(Reduce {
+                dtype: DType::FLOAT32,
+                body: ScalarOp::Add,
+                init: crate::op::ReduceInit::Zero,
+                operand: product,
+                in_map: IndexMap::Affine(map::projection(3, &[0, 1, 2])),
+                out_map: IndexMap::Affine(map::projection(3, &[0, 1])),
+                keep: Keep::Reduce,
+                name: None,
+            }),
+        ));
+        weights.push((weight, format));
+    }
+    (program, weights, sums)
+}
+
+/// The leaf formats of `program` when each of `packed` holds some packed block and every other input
+/// is dense: read through [`LeafFormats::from_blocks`] like every bind, for tests whose subject is
+/// the bind's reaction to a packed leaf, not which format it is.
+fn packed_leaf_formats(program: &[Op], packed: &[NodeId]) -> LeafFormats {
+    let codec = NumericFormat::ALL
+        .into_iter()
+        .find(|format| format.block_layout().is_some())
+        .expect("some format has a block layout");
+    let dense = Vec::new();
+    let blocks: Vec<crate::cpu::QuantizedBlock> = crate::block_node_ids(program)
+        .iter()
+        .map(|node| {
+            if packed.contains(node) {
+                crate::cpu::QuantizedBlock::Packed { codec, bytes: &[] }
+            } else {
+                crate::cpu::QuantizedBlock::from(dense.as_slice())
+            }
+        })
+        .collect();
+    LeafFormats::from_blocks(program, &blocks)
+}
+
+fn blocks_for(weights: &[(NodeId, NumericFormat)]) -> Vec<crate::cpu::QuantizedBlock<'static>> {
+    let mut blocks = alloc::vec![crate::cpu::QuantizedBlock::Float32(&[])];
+    blocks.extend(
+        weights
+            .iter()
+            .map(|(_, format)| crate::cpu::QuantizedBlock::Packed {
+                codec: *format,
+                bytes: &[],
+            }),
+    );
+    blocks
+}
+
+#[test]
+fn every_operand_reading_a_packed_leaf_carries_that_leafs_format_for_every_numeric_format() {
+    let (program, weights, sums) = one_packed_weight_per_format();
+    assert_eq!(weights.len(), NumericFormat::ALL.len());
+    let shapes = crate::shape::infer(&program, &[1]).expect("the fixture infers");
+    let leaves = LeafFormats::from_blocks(&program, &blocks_for(&weights));
+    let bound = bind_with_leaf_formats(
+        &program,
+        &shapes,
+        &sums,
+        &leaves,
+        NumericPolicy::bit_exact(),
+    )
+    .expect("a leaf-formats bind succeeds");
+
+    let mut stamped = 0;
+    for (weight, format) in &weights {
+        let readers: Vec<_> = bound
+            .iter()
+            .flat_map(|op| op.operands())
+            .filter(|operand| operand.0 == *weight)
+            .collect();
+        assert!(
+            !readers.is_empty(),
+            "{format:?}: no bound operand reads its weight"
+        );
+        for operand in readers {
+            assert_eq!(
+                operand.3,
+                Some(*format),
+                "{format:?}: weight operand format"
+            );
+            stamped += 1;
+        }
+    }
+    assert!(
+        stamped >= NumericFormat::ALL.len(),
+        "stamped {stamped} operands"
+    );
+    let activation = NodeId(0);
+    assert!(
+        bound
+            .iter()
+            .flat_map(|op| op.operands())
+            .filter(|operand| operand.0 == activation)
+            .all(|operand| operand.3.is_none()),
+        "a dense leaf's operands keep no format"
+    );
+}
+
+#[test]
+fn operand_formats_equals_the_leaf_map_join_the_omega_side_table_computed() {
+    let (program, weights, sums) = one_packed_weight_per_format();
+    let shapes = crate::shape::infer(&program, &[1]).expect("the fixture infers");
+    let leaves = LeafFormats::from_blocks(&program, &blocks_for(&weights));
+    let leaf_map: BTreeMap<NodeId, NumericFormat> = weights.iter().copied().collect();
+    let entries: [(&str, Vec<BoundOp>); 2] = [
+        (
+            "bind_with_leaf_formats",
+            bind_with_leaf_formats(
+                &program,
+                &shapes,
+                &sums,
+                &leaves,
+                NumericPolicy::bit_exact(),
+            )
+            .expect("bind"),
+        ),
+        (
+            "bind_with_fusion_and_leaf_formats",
+            bind_with_fusion_and_leaf_formats(
+                &program,
+                &shapes,
+                &sums,
+                false,
+                NumericPolicy::bit_exact(),
+                &leaves,
+                &Executes::CPU,
+            )
+            .expect("bind"),
+        ),
+    ];
+    for (entry, bound) in &entries {
+        let mut operands_seen = 0;
+        for op in bound {
+            let joined: Vec<Option<NumericFormat>> = op
+                .operands()
+                .iter()
+                .map(|operand| leaf_map.get(&operand.0).copied())
+                .collect();
+            let stamped: Vec<Option<NumericFormat>> = op.operand_formats().collect();
+            assert_eq!(stamped, joined, "{entry}: node {:?}", op.node);
+            operands_seen += joined.len();
+        }
+        assert!(operands_seen > 0, "{entry}: no operands compared");
+    }
+}
+
+#[test]
+fn an_unfused_bind_over_a_packed_leaf_stamps_the_leafs_format_on_the_reading_operand() {
+    let (program, weights, sums) = one_packed_weight_per_format();
+    let shapes = crate::shape::infer(&program, &[1]).expect("the fixture infers");
+    let leaves = LeafFormats::from_blocks(&program, &blocks_for(&weights));
+    let bound = bind_unfused(
+        &program,
+        &shapes,
+        &sums,
+        NumericPolicy::bit_exact(),
+        &leaves,
+    )
+    .expect("an unfused bind succeeds");
+    for (weight, format) in &weights {
+        let readers: Vec<_> = bound
+            .iter()
+            .flat_map(|op| op.operands())
+            .filter(|operand| operand.0 == *weight)
+            .collect();
+        assert!(
+            !readers.is_empty(),
+            "{format:?}: no operand reads its weight"
+        );
+        assert!(
+            readers.iter().all(|operand| operand.3 == Some(*format)),
+            "{format:?}"
+        );
     }
 }

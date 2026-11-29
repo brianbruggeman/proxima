@@ -40,7 +40,7 @@ fn visit_lookup(lookup: &mut Lookup, unsigned: Unsigned<'_>, signed: Signed<'_>)
 }
 
 fn visit_operands(operands: &mut BoundOperands, unsigned: Unsigned<'_>, signed: Signed<'_>) {
-    for (_, layout, lookup) in operands {
+    for (_, layout, lookup, _) in operands {
         visit_layout(layout, signed);
         if let Some(lookup) = lookup {
             visit_lookup(lookup, unsigned, signed);
@@ -51,7 +51,12 @@ fn visit_operands(operands: &mut BoundOperands, unsigned: Unsigned<'_>, signed: 
 /// Every integer `bound` carries, in a fixed order; `false` for a kind this does not enumerate.
 /// `counts` adds a cached-attention op's row and key counts, which follow its operands' shapes
 /// rather than the row count alone, so only the structural comparison visits them.
-fn visit_integers(bound: &mut BoundOp, counts: bool, unsigned: Unsigned<'_>, signed: Signed<'_>) -> bool {
+fn visit_integers(
+    bound: &mut BoundOp,
+    counts: bool,
+    unsigned: Unsigned<'_>,
+    signed: Signed<'_>,
+) -> bool {
     bound.extents.iter_mut().for_each(&mut *unsigned);
     match &mut bound.kind {
         BoundOpKind::Iota | BoundOpKind::Constant { .. } => true,
@@ -59,7 +64,8 @@ fn visit_integers(bound: &mut BoundOp, counts: bool, unsigned: Unsigned<'_>, sig
             visit_operands(operands, unsigned, signed);
             true
         }
-        BoundOpKind::Elementwise { operands, .. } | BoundOpKind::ElementwiseTwin { operands, .. } => {
+        BoundOpKind::Elementwise { operands, .. }
+        | BoundOpKind::ElementwiseTwin { operands, .. } => {
             visit_operands(operands, unsigned, signed);
             true
         }
@@ -128,7 +134,10 @@ fn integers(bound: &BoundOp) -> Option<Vec<i128>> {
 
 fn skeleton(bound: &BoundOp) -> Option<BoundOp> {
     let mut copy = bound.clone();
-    visit_integers(&mut copy, true, &mut |value| *value = 0, &mut |value| *value = 0).then_some(copy)
+    visit_integers(&mut copy, true, &mut |value| *value = 0, &mut |value| {
+        *value = 0
+    })
+    .then_some(copy)
 }
 
 fn is_attention(bound: &BoundOp) -> bool {
@@ -177,15 +186,27 @@ fn single_symbol_move(base: &[u64], symbols: &[u64]) -> Option<usize> {
     moved.next().is_none().then_some(index)
 }
 
-fn fitted_slopes(base: &[u64], tables: &[Vec<Vec<i128>>], binds: &[(&[u64], &Shapes)]) -> Vec<Option<Vec<Vec<i128>>>> {
+fn fitted_slopes(
+    base: &[u64],
+    tables: &[Vec<Vec<i128>>],
+    binds: &[(&[u64], &Shapes)],
+) -> Vec<Option<Vec<Vec<i128>>>> {
     (0..base.len())
         .map(|symbol| {
-            let at = binds.iter().position(|(symbols, _)| single_symbol_move(base, symbols) == Some(symbol))?;
+            let at = binds
+                .iter()
+                .position(|(symbols, _)| single_symbol_move(base, symbols) == Some(symbol))?;
             let run = i128::from(binds[at].0[symbol]) - i128::from(base[symbol]);
             let slopes = tables[at]
                 .iter()
                 .zip(&tables[0])
-                .map(|(moved, start)| moved.iter().zip(start).map(|(end, begin)| (end - begin) / run).collect())
+                .map(|(moved, start)| {
+                    moved
+                        .iter()
+                        .zip(start)
+                        .map(|(end, begin)| (end - begin) / run)
+                        .collect()
+                })
                 .collect();
             Some(slopes)
         })
@@ -200,14 +221,20 @@ fn fitted_slopes(base: &[u64], tables: &[Vec<Vec<i128>>], binds: &[(&[u64], &Sha
 pub fn symbols_shapes_template(binds: &[(&[u64], &Shapes)]) -> Option<SymbolsTemplate> {
     let (base, base_shapes) = binds.first()?;
     let width = base.len();
-    let shaped = binds
-        .iter()
-        .all(|(symbols, shapes)| symbols.len() == width && shapes.extents().len() == base_shapes.extents().len());
+    let shaped = binds.iter().all(|(symbols, shapes)| {
+        symbols.len() == width && shapes.extents().len() == base_shapes.extents().len()
+    });
     shaped.then_some(())?;
-    let tables: Vec<Vec<Vec<i128>>> = binds.iter().map(|(_, shapes)| node_columns(shapes)).collect();
-    let uniform = tables
+    let tables: Vec<Vec<Vec<i128>>> = binds
         .iter()
-        .all(|table| table.iter().zip(&tables[0]).all(|(column, first)| column.len() == first.len()));
+        .map(|(_, shapes)| node_columns(shapes))
+        .collect();
+    let uniform = tables.iter().all(|table| {
+        table
+            .iter()
+            .zip(&tables[0])
+            .all(|(column, first)| column.len() == first.len())
+    });
     uniform.then_some(())?;
     let slopes = fitted_slopes(base, &tables, binds);
     let varying: Vec<bool> = slopes.iter().map(Option::is_some).collect();
@@ -216,18 +243,23 @@ pub fn symbols_shapes_template(binds: &[(&[u64], &Shapes)]) -> Option<SymbolsTem
             (0..tables[0][node].len())
                 .map(|dim| {
                     let mut fields = alloc::vec![tables[0][node][dim]];
-                    fields.extend(slopes.iter().map(|slope| slope.as_ref().map_or(0, |per_node| per_node[node][dim])));
+                    fields.extend(
+                        slopes
+                            .iter()
+                            .map(|slope| slope.as_ref().map_or(0, |per_node| per_node[node][dim])),
+                    );
                     fields
                 })
                 .collect()
         })
         .collect();
     let template = (base.to_vec(), varying, nodes);
-    let reproduces = binds
-        .iter()
-        .all(|(symbols, shapes)| apply_symbols_template(&template, symbols).as_ref() == Some(*shapes));
+    let reproduces = binds.iter().all(|(symbols, shapes)| {
+        apply_symbols_template(&template, symbols).as_ref() == Some(*shapes)
+    });
     let moved_somewhere = binds.iter().any(|(symbols, _)| symbols != base);
-    let checked_apart = binds.iter().filter(|(symbols, _)| symbols != base).count() > template.1.iter().filter(|varied| **varied).count();
+    let checked_apart = binds.iter().filter(|(symbols, _)| symbols != base).count()
+        > template.1.iter().filter(|varied| **varied).count();
     (reproduces && moved_somewhere && checked_apart).then_some(template)
 }
 
@@ -267,7 +299,9 @@ fn fit(binds: &[(u64, &[BoundOp])], position: usize) -> Option<Fields> {
             same.then(|| integers(&ops[position])).flatten()
         })
         .collect::<Option<_>>()?;
-    let uniform = columns.iter().all(|column| column.len() == columns[0].len());
+    let uniform = columns
+        .iter()
+        .all(|column| column.len() == columns[0].len());
     uniform.then(|| affine_columns(&rows, &columns)).flatten()
 }
 
@@ -293,7 +327,9 @@ fn set_fields(bound: &mut BoundOp, fields: &Fields, delta: i128) -> bool {
     let next = || {
         let current = index.get();
         index.set(current + 1);
-        fields.get(current).map(|(start, slope)| start + slope * delta)
+        fields
+            .get(current)
+            .map(|(start, slope)| start + slope * delta)
     };
     let enumerated = visit_integers(
         bound,
@@ -314,7 +350,11 @@ fn set_fields(bound: &mut BoundOp, fields: &Fields, delta: i128) -> bool {
 /// cached-attention positions the caller refreshes against the new shapes, or `None` when `resolved` is not the
 /// list the template was fitted to.
 #[must_use]
-pub fn apply_row_template(template: &RowTemplate, rows: u64, resolved: &mut [BoundOp]) -> Option<Vec<usize>> {
+pub fn apply_row_template(
+    template: &RowTemplate,
+    rows: u64,
+    resolved: &mut [BoundOp],
+) -> Option<Vec<usize>> {
     let (base_rows, positions) = template;
     (resolved.len() == positions.len()).then_some(())?;
     let delta = i128::from(rows) - i128::from(*base_rows);
@@ -333,11 +373,11 @@ mod tests {
     use alloc::vec;
 
     use super::*;
-    use proxima_numeric::DType;
     use crate::map::{self, IndexMap};
     use crate::op::{Extent, Keep, NodeId, Op, Reduce, ReduceInit, ScalarOp, append};
     use crate::{bind_with_fusion, shape};
-    use proxima_numeric::{NumericPolicy};
+    use proxima_numeric::DType;
+    use proxima_numeric::NumericPolicy;
 
     type Check = Result<(), &'static str>;
 
@@ -348,8 +388,14 @@ mod tests {
             shape,
             name: None,
         };
-        let lhs = append(&mut program, input(vec![Extent::Symbolic(0), Extent::Static(8)]));
-        let rhs = append(&mut program, input(vec![Extent::Static(8), Extent::Static(4)]));
+        let lhs = append(
+            &mut program,
+            input(vec![Extent::Symbolic(0), Extent::Static(8)]),
+        );
+        let rhs = append(
+            &mut program,
+            input(vec![Extent::Static(8), Extent::Static(4)]),
+        );
         let product = append(
             &mut program,
             Op::Elementwise {
@@ -384,8 +430,14 @@ mod tests {
 
     fn bind_at(program: &[Op], output: NodeId, rows: u64) -> Result<Vec<BoundOp>, &'static str> {
         let shapes = shapes_at(program, rows)?;
-        bind_with_fusion(program, &shapes, &[output], true, NumericPolicy::bit_exact())
-            .map_err(|_| "the program binds")
+        bind_with_fusion(
+            program,
+            &shapes,
+            &[output],
+            true,
+            NumericPolicy::bit_exact(),
+        )
+        .map_err(|_| "the program binds")
     }
 
     #[test]
@@ -396,10 +448,12 @@ mod tests {
             bind_at(&program, output, 40)?,
             bind_at(&program, output, 28)?,
         );
-        let template = row_template(&[(16, &base), (40, &next), (28, &between)]).ok_or("every integer is affine in rows")?;
+        let template = row_template(&[(16, &base), (40, &next), (28, &between)])
+            .ok_or("every integer is affine in rows")?;
 
         let mut moved = base.clone();
-        let attention = apply_row_template(&template, 123, &mut moved).ok_or("the template fits these ops")?;
+        let attention =
+            apply_row_template(&template, 123, &mut moved).ok_or("the template fits these ops")?;
 
         assert!(attention.is_empty());
         assert_eq!(moved, bind_at(&program, output, 123)?);
@@ -409,7 +463,10 @@ mod tests {
     #[test]
     fn two_binds_cannot_show_affinity() -> Check {
         let (program, output) = matmul_program();
-        let (base, next) = (bind_at(&program, output, 16)?, bind_at(&program, output, 40)?);
+        let (base, next) = (
+            bind_at(&program, output, 16)?,
+            bind_at(&program, output, 40)?,
+        );
 
         assert_eq!(row_template(&[(16, &base), (40, &next)]), None);
         Ok(())
@@ -418,11 +475,17 @@ mod tests {
     #[test]
     fn a_bind_that_is_not_on_the_line_refuses_the_template() -> Check {
         let (program, output) = matmul_program();
-        let (base, next) = (bind_at(&program, output, 16)?, bind_at(&program, output, 40)?);
+        let (base, next) = (
+            bind_at(&program, output, 16)?,
+            bind_at(&program, output, 40)?,
+        );
         let mut off_line = bind_at(&program, output, 28)?;
         off_line[0].extents[0] += 1;
 
-        assert_eq!(row_template(&[(16, &base), (40, &next), (28, &off_line)]), None);
+        assert_eq!(
+            row_template(&[(16, &base), (40, &next), (28, &off_line)]),
+            None
+        );
         Ok(())
     }
 
@@ -435,7 +498,10 @@ mod tests {
             bind_at(&program, output, 28)?,
         );
 
-        assert_eq!(row_template(&[(16, &base), (40, &next[..next.len() - 1]), (28, &between)]), None);
+        assert_eq!(
+            row_template(&[(16, &base), (40, &next[..next.len() - 1]), (28, &between)]),
+            None
+        );
         Ok(())
     }
 
@@ -446,8 +512,14 @@ mod tests {
             shape,
             name: None,
         };
-        append(&mut program, input(vec![Extent::Symbolic(0), Extent::Static(8)]));
-        append(&mut program, input(vec![Extent::Static(3), Extent::Symbolic(1)]));
+        append(
+            &mut program,
+            input(vec![Extent::Symbolic(0), Extent::Static(8)]),
+        );
+        append(
+            &mut program,
+            input(vec![Extent::Static(3), Extent::Symbolic(1)]),
+        );
         program
     }
 
@@ -459,8 +531,13 @@ mod tests {
     fn a_symbols_template_moves_rows_and_kv_together_to_an_unseen_pair() -> Check {
         let program = two_symbol_program();
         let at = |symbols: &[u64]| shapes_for(&program, symbols);
-        let (base, rows_move, rows_again, kv_move, joint) =
-            (at(&[16, 100])?, at(&[40, 100])?, at(&[28, 100])?, at(&[16, 101])?, at(&[40, 103])?);
+        let (base, rows_move, rows_again, kv_move, joint) = (
+            at(&[16, 100])?,
+            at(&[40, 100])?,
+            at(&[28, 100])?,
+            at(&[16, 101])?,
+            at(&[40, 103])?,
+        );
         let binds: [(&[u64], &Shapes); 5] = [
             (&[16, 100], &base),
             (&[40, 100], &rows_move),
@@ -469,9 +546,11 @@ mod tests {
             (&[40, 103], &joint),
         ];
 
-        let template = symbols_shapes_template(&binds).ok_or("every extent is affine in both symbols")?;
+        let template =
+            symbols_shapes_template(&binds).ok_or("every extent is affine in both symbols")?;
 
-        let moved = apply_symbols_template(&template, &[123, 777]).ok_or("the template evaluates")?;
+        let moved =
+            apply_symbols_template(&template, &[123, 777]).ok_or("the template evaluates")?;
         assert_eq!(moved, at(&[123, 777])?);
         Ok(())
     }
@@ -481,11 +560,18 @@ mod tests {
         let program = two_symbol_program();
         let at = |symbols: &[u64]| shapes_for(&program, symbols);
         let (base, rows_move, rows_again) = (at(&[16, 100])?, at(&[40, 100])?, at(&[28, 100])?);
-        let binds: [(&[u64], &Shapes); 3] = [(&[16, 100], &base), (&[40, 100], &rows_move), (&[28, 100], &rows_again)];
+        let binds: [(&[u64], &Shapes); 3] = [
+            (&[16, 100], &base),
+            (&[40, 100], &rows_move),
+            (&[28, 100], &rows_again),
+        ];
 
         let template = symbols_shapes_template(&binds).ok_or("rows alone is affine")?;
 
-        assert_eq!(apply_symbols_template(&template, &[64, 100]), Some(at(&[64, 100])?));
+        assert_eq!(
+            apply_symbols_template(&template, &[64, 100]),
+            Some(at(&[64, 100])?)
+        );
         assert_eq!(apply_symbols_template(&template, &[64, 101]), None);
         Ok(())
     }
@@ -493,8 +579,13 @@ mod tests {
     #[test]
     fn a_symbols_template_refuses_a_product_of_symbols() -> Check {
         let product = |rows: u64, kv: u64| Shapes::from_extents(vec![vec![rows * kv]]);
-        let (base, rows_move, rows_again, kv_move, joint) =
-            (product(16, 100), product(40, 100), product(28, 100), product(16, 101), product(40, 103));
+        let (base, rows_move, rows_again, kv_move, joint) = (
+            product(16, 100),
+            product(40, 100),
+            product(28, 100),
+            product(16, 101),
+            product(40, 103),
+        );
         let binds: [(&[u64], &Shapes); 5] = [
             (&[16, 100], &base),
             (&[40, 100], &rows_move),
@@ -510,9 +601,15 @@ mod tests {
     #[test]
     fn a_symbols_template_needs_a_bind_that_checks_the_fit() -> Check {
         let program = two_symbol_program();
-        let (base, rows_move) = (shapes_for(&program, &[16, 100])?, shapes_for(&program, &[40, 100])?);
+        let (base, rows_move) = (
+            shapes_for(&program, &[16, 100])?,
+            shapes_for(&program, &[40, 100])?,
+        );
 
-        assert_eq!(symbols_shapes_template(&[(&[16, 100], &base), (&[40, 100], &rows_move)]), None);
+        assert_eq!(
+            symbols_shapes_template(&[(&[16, 100], &base), (&[40, 100], &rows_move)]),
+            None
+        );
         Ok(())
     }
 
@@ -526,7 +623,7 @@ mod tests {
             dtype: DType::INT32,
             extents: vec![rows],
             kind: BoundOpKind::MoeTopK {
-                operands: vec![(NodeId(3), scores, None)],
+                operands: vec![(NodeId(3), scores, None, None)],
                 weighting: super::super::types_layout_boundop::MoeWeighting::ShiftedExponential,
                 expert_count: 64,
                 top_k,
@@ -535,6 +632,8 @@ mod tests {
                 weight_total: NodeId(11),
                 stacked: None,
             },
+            reduce_admits_tree: false,
+            reduce_folds_as_tree: false,
         }
     }
 
@@ -542,10 +641,12 @@ mod tests {
     fn a_template_fitted_at_three_row_counts_reproduces_a_fourth_moe_topk_bind() -> Check {
         let bind = |rows: u64| vec![moe_topk_at(rows, 2, 64)];
         let (base, next, between) = (bind(16), bind(40), bind(28));
-        let template = row_template(&[(16, &base), (40, &next), (28, &between)]).ok_or("moe top-k integers are affine in rows")?;
+        let template = row_template(&[(16, &base), (40, &next), (28, &between)])
+            .ok_or("moe top-k integers are affine in rows")?;
 
         let mut moved = base.clone();
-        let attention = apply_row_template(&template, 123, &mut moved).ok_or("the template fits these ops")?;
+        let attention =
+            apply_row_template(&template, 123, &mut moved).ok_or("the template fits these ops")?;
 
         assert!(attention.is_empty());
         assert_eq!(moved, bind(123));
@@ -554,8 +655,15 @@ mod tests {
 
     #[test]
     fn a_moe_topk_whose_top_k_differs_between_binds_refuses_the_template() {
-        let (base, next, between) = (vec![moe_topk_at(16, 2, 64)], vec![moe_topk_at(40, 3, 64)], vec![moe_topk_at(28, 2, 64)]);
+        let (base, next, between) = (
+            vec![moe_topk_at(16, 2, 64)],
+            vec![moe_topk_at(40, 3, 64)],
+            vec![moe_topk_at(28, 2, 64)],
+        );
 
-        assert_eq!(row_template(&[(16, &base), (40, &next), (28, &between)]), None);
+        assert_eq!(
+            row_template(&[(16, &base), (40, &next), (28, &between)]),
+            None
+        );
     }
 }

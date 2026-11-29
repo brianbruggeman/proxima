@@ -873,7 +873,6 @@ pub struct Plan {
     /// plan that borrowed it could not outlive the caller's buffer.
     pub(super) program: Vec<Op>,
     pub(super) prepared: Prepared,
-    pub(super) packed_operands: PackedOperands,
     pub(super) block_dtypes: Vec<DType>,
     /// [`hazard_node_bytes`]: the byte extent of each node's buffer, which gives every
     /// hazard access its range so overlap is decided per byte, not per buffer offset.
@@ -1304,7 +1303,7 @@ pub(super) fn build_merged_dispatch(
     }
     let weight_node = operands[0].0;
     let activation_node = operands[1].0;
-    if !plan.packed_operands.contains_key(&weight_node) {
+    if operands[0].3.is_none() {
         return Ok(None);
     }
     // A gathered operand's kernel binds a `Binding::Fault` slot
@@ -1336,7 +1335,6 @@ pub(super) fn build_merged_dispatch(
     }
     let mut kernel = crate::msl::emit_with_knobs(
         leader,
-        &plan.packed_operands,
         plan.numeric_policy,
         &plan.emit_knobs,
     )?;
@@ -1374,11 +1372,10 @@ pub(super) fn build_merged_dispatch(
     )?;
     let mut cache_key = crate::msl::kernel_cache_key_for_grid_with_layout(
         leader,
-        &plan.packed_operands,
         plan.numeric_policy,
         &plan.emit_knobs,
         &kernel.grid,
-        crate::msl::default_dense_mma_input_layout(leader, &plan.packed_operands, plan.numeric_policy),
+        crate::msl::default_dense_mma_input_layout(leader, plan.numeric_policy),
         plan.attention_row_schedule,
     )?;
     cache_key.push(plan.math_mode.cache_token());
@@ -1980,7 +1977,6 @@ impl Plan {
         for bound in &self.prepared.resolved {
             crate::msl::validate_attention_variant_storage(
                 bound,
-                &self.packed_operands,
                 variant.kv_storage,
             )?;
         }
@@ -2726,17 +2722,15 @@ impl Plan {
             .map(|bound| {
                 let (_, grid) = crate::msl::kernel_dispatch_shape_with_schedule(
                     bound,
-                    &self.packed_operands,
                     self.numeric_policy,
                     self.attention_row_schedule,
                     &self.emit_knobs,
                 )?;
                 let dense_mma_input_layout = self.dense_mma_input_layout.unwrap_or_else(|| {
-                    crate::msl::default_dense_mma_input_layout(bound, &self.packed_operands, self.numeric_policy)
+                    crate::msl::default_dense_mma_input_layout(bound, self.numeric_policy)
                 });
                 let cache_key = crate::msl::kernel_cache_key_for_grid_with_layout(
                     bound,
-                    &self.packed_operands,
                     self.numeric_policy,
                     &self.emit_knobs,
                     &grid,
@@ -2770,7 +2764,6 @@ impl Plan {
             .map(|bound| {
                 crate::msl::kernel_dispatch_shape_with_schedule(
                     bound,
-                    &self.packed_operands,
                     self.numeric_policy,
                     self.attention_row_schedule,
                     &self.emit_knobs,
@@ -2810,7 +2803,7 @@ impl Plan {
                 let strides = bound
                     .operands()
                     .first()
-                    .map(|(_, layout, _)| layout.strides.iter().copied().collect())
+                    .map(|(_, layout, _, _)| layout.strides.iter().copied().collect())
                     .unwrap_or_default();
                 (
                     bound.node.0,
@@ -2823,61 +2816,22 @@ impl Plan {
     }
 }
 
-/// Which of `block_nodes`' entries carry a codec [`crate::msl::emit`] has an
-/// unpack kernel for, keyed to its [`Codec`] — the single place this crate
-/// decides "packed AND which codec", shared by [`plan`] and [`prepare`] so the
-/// two cannot drift on it. The set is exactly
-/// [`crate::msl::metal_operand_read_decodes`]: this emitter's arm list, not the
-/// driver-neutral [`crate::msl::codec_from_quantized_block`] (which also admits
-/// the four codecs only CUDA unpacks).
-///
-/// # Errors
-/// [`MetalError::UnsupportedPackedCodec`] for a packed block this emitter cannot
-/// read. Leaving such an operand OFF the table is not a refusal: its bytes then
-/// look like `f32` elements to every read and to
-/// `reject_unsupported_gpu_dtype`'s own exemption, which is the silent
-/// wrong-bits upload this check exists for. `Float16` earns a codec slot despite needing
-/// no unpack FUNCTION (see `msl::FLOAT16_BLOCK_BYTES`'s own doc) because its
-/// buffer still needs a non-`float`, non-`uchar` binding type -- `None`
-/// would route it through `Float32`'s plain-array path and bind it as the
-/// kernel's own accumulator type, which is wrong the moment a `Float16`
-/// weight multiplies an `f32` activation.
-pub(super) fn packed_operands_of(
-    block_nodes: &[NodeId],
-    blocks: &[QuantizedBlock<'_>],
-) -> Result<PackedOperands, MetalError> {
-    let mut operands = PackedOperands::new();
-    for (node, block) in block_nodes.iter().zip(blocks.iter()) {
-        let (QuantizedBlock::Packed { codec, .. }
-        | QuantizedBlock::PackedStrided { codec, .. }) = block
-        else {
-            // a non-quantized carrier (`Float32`/`Int32`) has no codec by
-            // definition and stays off this table
-            continue;
-        };
-        // Two different questions, both of which must be yes: some backend
-        // consumes these bytes (`codec_from_quantized_block`, driver-neutral --
-        // CUDA serves four codecs Metal cannot read), and THIS emitter has an
-        // `operand_read` arm for the codec. Leaving an unreadable operand off
-        // the table is not a refusal: its bytes would then look like `f32`
-        // elements to every read and to `reject_unsupported_gpu_dtype`'s own
-        // exemption, which is the silent wrong-bits upload this check exists
-        // for.
-        // A cache in a layout a cached-attention kernel renders a read of is the third way an
-        // operand is readable: that kernel reads it by its description, whatever it is called, and
-        // an operand of any other consumer in such a layout is refused by that consumer's emit.
-        let readable = (crate::msl::codec_from_quantized_block(block).is_some()
-            && crate::msl::metal_operand_read_decodes(*codec))
-            || crate::msl::layout_render::cache_read_renders(codec);
-        if !readable {
-            return Err(MetalError::UnsupportedPackedCodec {
-                node: *node,
-                codec: codec.name().unwrap_or("unnamed"),
-            });
+/// The Metal error for a bind that refused a packed operand's format
+/// ([`crate::bind_plan::UNRENDERABLE_FORMAT`]): the same variant the retired per-driver builder
+/// returned, named with the format the blocks declared. Any other bind error stays a tensor error.
+pub(super) fn bind_refusal(error: TensorError, formats: &LeafFormats) -> MetalError {
+    match error {
+        TensorError::NotLowerable { node, reason } if reason == crate::bind_plan::UNRENDERABLE_FORMAT => {
+            MetalError::UnsupportedPackedCodec {
+                node,
+                codec: formats
+                    .get(node)
+                    .and_then(|format| format.name())
+                    .unwrap_or("unnamed"),
+            }
         }
-        operands.insert(*node, *codec);
+        other => other.into(),
     }
-    Ok(operands)
 }
 
 /// The [`Codec`] one expert-table entry's block carries, restricted to
@@ -2889,7 +2843,7 @@ pub(super) fn packed_operands_of(
 /// from_quantized_block`] itself recognizes, like `Q4_0`/`Q8_0`) is rejected
 /// the same way an unrecognized block always was here.
 fn expert_codec(node: NodeId, block: &QuantizedBlock<'_>) -> Result<Codec, MetalError> {
-    match crate::msl::codec_from_quantized_block(block) {
+    match crate::render::carried_format(block) {
         Some(codec @ (Codec::Q2K | Codec::Q3K | Codec::Q4K | Codec::Q6K)) => Ok(codec),
         _ => Err(MetalError::ExpertSourceUnsupported {
             node,

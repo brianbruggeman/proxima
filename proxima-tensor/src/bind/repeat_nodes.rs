@@ -127,7 +127,11 @@ fn duplicate_bound_op(original: &BoundOp, fresh: &mut u32) -> Option<BoundOp> {
             epilogue_broadcast_axes: epilogue_broadcast_axes.clone(),
             accumulator: *accumulator,
         },
-        BoundOpKind::BlockQuantize { operands, layout, arithmetic } => BoundOpKind::BlockQuantize {
+        BoundOpKind::BlockQuantize {
+            operands,
+            layout,
+            arithmetic,
+        } => BoundOpKind::BlockQuantize {
             operands: operands.clone(),
             layout: layout.clone(),
             arithmetic: *arithmetic,
@@ -155,6 +159,8 @@ fn duplicate_bound_op(original: &BoundOp, fresh: &mut u32) -> Option<BoundOp> {
         dtype: original.dtype,
         extents: original.extents.clone(),
         kind,
+        reduce_admits_tree: original.reduce_admits_tree,
+        reduce_folds_as_tree: original.reduce_folds_as_tree,
     })
 }
 
@@ -237,6 +243,8 @@ mod tests {
             node: NodeId(node),
             dtype: DType::FLOAT32,
             extents: alloc::vec![4],
+            reduce_admits_tree: false,
+            reduce_folds_as_tree: false,
             kind: BoundOpKind::Elementwise {
                 body: ComposedBody::leaf(ScalarOp::Identity),
                 operands: alloc::vec![(
@@ -245,6 +253,7 @@ mod tests {
                         base: 0,
                         strides: smallvec::smallvec![1]
                     },
+                    None,
                     None
                 )],
             },

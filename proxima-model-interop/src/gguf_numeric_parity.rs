@@ -7,6 +7,8 @@
 
 use core::mem::MaybeUninit;
 use std::format;
+use std::fs;
+use std::path::{Path, PathBuf};
 use std::string::String;
 use std::vec;
 use std::vec::Vec;
@@ -15,7 +17,9 @@ use proxima_gguf::GgmlType;
 use proxima_gguf::quant::{QuantError, dispatch, f16, bf16, pq2_0, ptq1_0, q1_0, q2_0, q2_k, q3_k, q4_0, q4_k, q5_0, q5_k, q6_k, q8_0};
 use proxima_numeric::{FormatCodec, NumericFormat};
 
-use crate::bind::quantize_to_kind;
+use proxima_numeric::decode::decode_blocks;
+
+use crate::bind::{quantize_to_kind, target_has_encoder};
 
 type GgufEncode = fn(&[f32], &mut [u8]) -> Result<(), QuantError>;
 
@@ -59,7 +63,13 @@ impl FormatRow {
 }
 
 fn float32_encode(input: &[f32], output: &mut [u8]) -> Result<(), QuantError> {
-    quantize_to_kind(NumericFormat::Float32, input, output)
+    if output.len() != input.len() * 4 {
+        return Err(QuantError::OutputSizeMismatch { found: output.len(), expected: input.len() * 4 });
+    }
+    for (chunk, value) in output.as_chunks_mut::<4>().0.iter_mut().zip(input) {
+        *chunk = value.to_le_bytes();
+    }
+    Ok(())
 }
 
 fn gguf_encoder(format: NumericFormat) -> Option<GgufEncode> {
@@ -176,11 +186,11 @@ fn numeric_decode(codec: &FormatCodec, data: &[u8], elements: usize) -> Vec<f32>
     out.into_iter().map(|slot| unsafe { slot.assume_init() }).collect()
 }
 
-fn first_byte_difference(left: &[u8], right: &[u8]) -> Option<String> {
+fn first_byte_difference(left_name: &str, left: &[u8], right: &[u8]) -> Option<String> {
     if left.len() != right.len() {
-        return Some(format!("length gguf={} numeric={}", left.len(), right.len()));
+        return Some(format!("length {left_name}={} numeric={}", left.len(), right.len()));
     }
-    left.iter().zip(right).position(|(a, b)| a != b).map(|at| format!("byte {at}: gguf={:#04x} numeric={:#04x}", left[at], right[at]))
+    left.iter().zip(right).position(|(a, b)| a != b).map(|at| format!("byte {at}: {left_name}={:#04x} numeric={:#04x}", left[at], right[at]))
 }
 
 fn first_bit_difference(left: &[f32], right: &[f32]) -> Option<String> {
@@ -210,7 +220,7 @@ fn encode_differences(rows: &[FormatRow]) -> (usize, Vec<String>) {
             encode(&values, &mut gguf).expect("gguf encode of a whole-block row");
             let numeric = numeric_encode(codec, &values);
             compared += 1;
-            if let Some(detail) = first_byte_difference(&gguf, &numeric) {
+            if let Some(detail) = first_byte_difference("gguf", &gguf, &numeric) {
                 differences.push(format!("ENCODE {} on {label}: {detail}", row.name));
             }
         }
@@ -290,13 +300,106 @@ fn decode_f32_bits_equal_gguf_dequantize_for_every_format_both_sides_decode() {
 }
 
 #[test]
-fn quantize_to_kind_reports_q5_0_and_q5_1_unsupported_while_numeric_codec_encodes_both() {
+fn quantize_to_kind_encodes_q5_0_and_q5_1_and_decode_round_trips_within_one_step() {
     let values = gaussian_row_with_outliers();
-    let mut out = vec![0u8; 512 / 32 * 22];
+    let peak = values.iter().map(|value| value.abs()).max_by(|left, right| left.total_cmp(right)).expect("row is non-empty");
+    let range = peak * 2.0;
     for format in [NumericFormat::Q5_0, NumericFormat::Q5_1] {
-        let result = quantize_to_kind(format, &values, &mut out);
-        assert!(matches!(result, Err(QuantError::UnsupportedCodec { .. })), "{format:?}: {result:?}");
-        let codec = FormatCodec::for_format(&format).expect("numeric resolves q5 formats");
-        assert!(codec.can_encode(), "{format:?}: FormatCodec resolves but cannot encode");
+        let mut out = vec![0u8; ROW_ELEMENTS / usize::from(format.elements_per_block()) * usize::from(format.bytes_per_block())];
+        quantize_to_kind(format, &values, &mut out).expect("encode_blocks encodes q5 formats");
+        let mut decoded = vec![0.0; ROW_ELEMENTS];
+        decode_blocks(&format, &out, &mut decoded).expect("decode_blocks decodes what encode_blocks wrote");
+        let worst = values.iter().zip(&decoded).map(|(original, back)| (original - back).abs()).max_by(|left, right| left.total_cmp(right)).expect("row is non-empty");
+        assert!(worst <= range / 16.0, "{format:?}: worst round-trip error {worst} exceeds one 5-bit step of range {range}");
+        assert!(worst > 0.0, "{format:?}: lossless round trip means nothing was quantized");
     }
+}
+
+struct ManifestEntry {
+    file: String,
+    kind: String,
+    label: String,
+}
+
+fn llama_manifest() -> Vec<ManifestEntry> {
+    let manifest = fs::read_to_string(llama_fixture_dir().join("manifest.tsv")).expect("manifest.tsv is committed beside the fixtures");
+    manifest
+        .lines()
+        .skip(1)
+        .filter_map(|line| {
+            let mut columns = line.split('\t');
+            let (file, kind, label) = (columns.next()?, columns.next()?, columns.next()?);
+            Some(ManifestEntry { file: file.to_string(), kind: kind.to_string(), label: label.to_string() })
+        })
+        .collect()
+}
+
+fn llama_dir_file(entry: &ManifestEntry) -> Vec<u8> {
+    fs::read(llama_fixture_dir().join(&entry.file)).expect("manifest file is committed")
+}
+
+fn llama_fixture_dir() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/llama_quantize")
+}
+
+fn format_for_llama_type_name(rows: &[FormatRow], name: &str) -> Option<NumericFormat> {
+    rows.iter().map(|row| row.format).find(|format| GgmlType::from_numeric_format(format).is_some_and(|kind| kind.name() == name))
+}
+
+#[test]
+fn generated_rows_equal_the_input_rows_llama_cpp_quantized() {
+    let manifest = llama_manifest();
+    let mut checked = 0;
+    for (label, values) in input_rows() {
+        let entry = manifest.iter().find(|entry| entry.label == label && !entry.file.ends_with(".bin")).expect("manifest lists the input row");
+        let generated: Vec<u8> = values.iter().flat_map(|value| value.to_le_bytes()).collect();
+        assert_eq!(first_byte_difference("llama", &llama_dir_file(entry), &generated), None, "generator drifted from the row llama quantized: {label}");
+        checked += 1;
+    }
+    assert_eq!(checked, 2, "both rows must be checked");
+}
+
+#[test]
+fn quantize_to_kind_bytes_equal_llama_cpp_quantize_chunk_for_every_committed_llama_output() {
+    let rows = format_rows();
+    let bins: Vec<ManifestEntry> = llama_manifest().into_iter().filter(|entry| entry.file.ends_with(".bin")).collect();
+    let mut compared = 0;
+    let mut differences = Vec::new();
+    for entry in &bins {
+        let (kind, label) = (&entry.kind, &entry.label);
+        let format = format_for_llama_type_name(&rows, kind).unwrap_or_else(|| panic!("no numeric format for llama type {kind}"));
+        let (_, values) = input_rows().into_iter().find(|(name, _)| name == label).expect("manifest row is a generated row");
+        let llama = llama_dir_file(entry);
+        let mut lowered = vec![0u8; llama.len()];
+        assert!(target_has_encoder(&format), "{kind}: llama encodes it but the probe refuses");
+        quantize_to_kind(format, &values, &mut lowered).expect("probe accepted this format");
+        compared += 1;
+        let numeric_detail = first_byte_difference("llama", &llama, &lowered);
+        let gguf_status = rows.iter().find(|row| row.format == format).and_then(|row| row.gguf_encode).map_or_else(
+            || String::from("no gguf quantizer"),
+            |encode| {
+                let mut gguf = vec![0u8; llama.len()];
+                encode(&values, &mut gguf).expect("gguf encode of a whole-block row");
+                first_byte_difference("llama", &llama, &gguf).map_or_else(|| String::from("equal"), |detail| format!("differs ({detail})"))
+            },
+        );
+        std::println!("LLAMA-PAIR {kind} on {label}: numeric={} gguf={gguf_status}", numeric_detail.as_deref().unwrap_or("equal"));
+        if let Some(detail) = numeric_detail {
+            differences.push(format!("QUANTIZE {kind} on {label}: {detail}"));
+        }
+    }
+    std::println!("LLAMA-COUNTS compared={compared} bins={} differences={}", bins.len(), differences.len());
+    assert!(compared > 0, "no (format, row) pair was compared");
+    assert_eq!(compared, bins.len(), "every committed llama .bin must be compared");
+    assert!(differences.is_empty(), "quantize_to_kind differs from llama.cpp:\n{}", differences.join("\n"));
+}
+
+#[test]
+fn target_has_encoder_probe_is_true_for_every_format_the_incumbent_or_numeric_encodes() {
+    let rows = format_rows();
+    let encoding: Vec<_> = rows.iter().filter(|row| row.gguf_encode.is_some() || row.numeric_encode()).collect();
+    let refused: Vec<_> = encoding.iter().filter(|row| !target_has_encoder(&row.format)).map(|row| row.name.as_str()).collect();
+    std::println!("PROBE-COUNTS encoding={} refused={refused:?}", encoding.len());
+    assert!(!encoding.is_empty(), "no format was probed");
+    assert!(refused.is_empty(), "encodes but the probe says no: {refused:?}");
 }

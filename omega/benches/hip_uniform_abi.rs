@@ -34,10 +34,10 @@ use omega::cuda::{
     EmitDevice, HipKernel, HipWave, check_uniform_abi, emit_cuda_with_policy, emit_hip_at_wave,
     pack_cuda_uniforms,
 };
-use omega::{OperandDtypes, PackedOperands};
+use omega::OperandDtypes;
 
-fn emit_hip_wave64(op: &BoundOp, empty: &PackedOperands, policy: NumericPolicy) -> HipKernel {
-    emit_hip_at_wave(HipWave::Wave64, op, empty, policy, EmitDevice::default(), &OperandDtypes::new())
+fn emit_hip_wave64(op: &BoundOp, policy: NumericPolicy) -> HipKernel {
+    emit_hip_at_wave(HipWave::Wave64, op, policy, EmitDevice::default(), &OperandDtypes::new())
         .expect("the real matvec emits")
 }
 
@@ -167,15 +167,14 @@ fn hip_uniform_abi(criterion: &mut Criterion) {
     let ops = real_config_ops(&config);
     let mut mismatches = 0_usize;
     for (name, op) in &ops {
-        let empty = PackedOperands::new();
         for (dialect, kernel) in [
             (
                 "cuda",
-                emit_cuda_with_policy(op, &empty, policy).expect("the real matvec emits"),
+                emit_cuda_with_policy(op, policy).expect("the real matvec emits"),
             ),
             (
                 "hip",
-                emit_hip_wave64(op, &empty, policy),
+                emit_hip_wave64(op, policy),
             ),
         ] {
             let host = pack_cuda_uniforms(op).expect("the real matvec packs");
@@ -198,8 +197,7 @@ fn hip_uniform_abi(criterion: &mut Criterion) {
     criterion.bench_function("hip_uniform_abi/emit_and_pack", |bencher| {
         bencher.iter(|| {
             for (_, op) in &ops {
-                let empty = PackedOperands::new();
-                let hip = emit_hip_wave64(op, &empty, policy);
+                let hip = emit_hip_wave64(op, policy);
                 let host = pack_cuda_uniforms(op).expect("the real matvec packs");
                 let words = check_uniform_abi(&hip, &host).expect("the real matvec keeps the contract");
                 std::hint::black_box((hip.source.len(), words, host.len()));

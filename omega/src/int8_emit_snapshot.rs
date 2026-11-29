@@ -6,12 +6,12 @@
 //! a deliberate text change: run the module with `OMEGA_REGENERATE_INT8_EMIT=1` to rewrite them from the emitter;
 //! the tests still catch any other drift.
 
-use proxima_tensor::{BoundOp, BoundOpKind, Extent, IndexMap, Keep, NodeId, Op, Reduce, ReduceInit, ScalarOp, append, bind_with_fusion, correct_packed_matmul_layouts, infer, projection};
+use proxima_tensor::bind::{LeafFormats, bind_with_fusion_and_leaf_formats};
+use proxima_tensor::{BoundOp, BoundOpKind, Executes, Extent, IndexMap, Keep, NodeId, Op, QuantizedBlock, Reduce, ReduceInit, ScalarOp, append, block_node_ids, correct_packed_matmul_layouts, derive_activation_quantize, infer, projection};
 use proxima_numeric::{DType, NumericPolicy, ScaleArithmetic};
 
 use crate::cuda::emit_cuda_with_policy;
-use crate::bind_plan::derive_through_tensor_pass;
-use crate::lowering::{Codec, PackedOperands};
+use crate::lowering::Codec;
 
 const ROWS: u32 = 8;
 const DEPTH: u32 = 512;
@@ -59,23 +59,32 @@ fn default_policy() -> NumericPolicy {
     NumericPolicy::llama_relaxed().with_activation_quantization(true)
 }
 
-fn derived_ops(codec: Codec, tokens: u32, policy: NumericPolicy) -> (Vec<BoundOp>, PackedOperands) {
+fn derived_ops(codec: Codec, tokens: u32, policy: NumericPolicy) -> Vec<BoundOp> {
     let (program, weight, sum) = gemm_program(tokens);
     let shapes = infer(&program, &[]).expect("snapshot program infers");
-    let mut packed = PackedOperands::from([(weight, codec)]);
-    let mut resolved = bind_with_fusion(&program, &shapes, &[sum], policy.reassociation, policy).expect("binds");
-    correct_packed_matmul_layouts(&mut resolved, &packed.keys().copied().collect());
-    let derived = derive_through_tensor_pass(resolved, &program, &shapes, &mut packed, policy, None, &crate::cuda::executes(&crate::cuda::target::Target::CUDA));
-    (derived, packed)
+    let dense = Vec::new();
+    let blocks: Vec<QuantizedBlock> = block_node_ids(&program)
+        .iter()
+        .map(|node| {
+            if *node == weight {
+                QuantizedBlock::Packed { codec, bytes: &[] }
+            } else {
+                QuantizedBlock::from(dense.as_slice())
+            }
+        })
+        .collect();
+    let formats = LeafFormats::from_blocks(&program, &blocks);
+    let mut resolved = bind_with_fusion_and_leaf_formats(&program, &shapes, &[sum], policy.reassociation, policy, &formats, &Executes::CPU).expect("binds");
+    correct_packed_matmul_layouts(&mut resolved);
+    derive_activation_quantize(resolved, &program, &shapes, policy, &crate::cuda::executes(&crate::cuda::target::Target::CUDA), None)
 }
 
 fn emitted_sources(codec: Codec, tokens: u32, policy: NumericPolicy) -> String {
-    let (derived, packed) = derived_ops(codec, tokens, policy);
-    derived.iter().map(|bound| emitted(bound, &packed, policy)).collect()
+    derived_ops(codec, tokens, policy).iter().map(|bound| emitted(bound, policy)).collect()
 }
 
-fn emitted(bound: &BoundOp, packed: &PackedOperands, policy: NumericPolicy) -> String {
-    let kernel = emit_cuda_with_policy(bound, packed, policy).expect("snapshot op emits");
+fn emitted(bound: &BoundOp, policy: NumericPolicy) -> String {
+    let kernel = emit_cuda_with_policy(bound, policy).expect("snapshot op emits");
     let prologue: String = kernel.prologue.iter().map(|stage| stage.source.as_str()).collect();
     format!("{prologue}{}", kernel.source)
 }
@@ -144,7 +153,7 @@ fn quantize_arithmetic(derived: &[BoundOp]) -> ScaleArithmetic {
 #[test]
 fn no_configuration_binds_the_layout_rules_arithmetic() {
     for tokens in [1, TOKENS] {
-        let (derived, _) = derived_ops(k_quant_cases()[0].1, tokens, default_policy());
+        let derived = derived_ops(k_quant_cases()[0].1, tokens, default_policy());
         assert_eq!(quantize_arithmetic(&derived), ScaleArithmetic::InverseOfScale, "{tokens} rows");
         assert_eq!(ScaleArithmetic::for_rows(u64::from(tokens), default_policy()), ScaleArithmetic::InverseOfScale);
     }
@@ -159,10 +168,10 @@ fn the_emitted_quantize_text_follows_the_bound_arithmetic() {
     ];
     for (arithmetic, present, absent) in signatures {
         let policy = default_policy().with_activation_scale_arithmetic(arithmetic);
-        let (derived, packed) = derived_ops(k_quant_cases()[0].1, TOKENS, policy);
+        let derived = derived_ops(k_quant_cases()[0].1, TOKENS, policy);
         assert_eq!(quantize_arithmetic(&derived), arithmetic, "bound arithmetic follows the policy");
         let quantize = derived.iter().find(|bound| matches!(bound.kind, BoundOpKind::BlockQuantize { .. })).expect("quantize op");
-        let text = emitted(quantize, &packed, policy);
+        let text = emitted(quantize, policy);
         assert!(text.contains(present), "{arithmetic:?} text lacks `{present}`");
         assert!(!text.contains(absent), "{arithmetic:?} text carries `{absent}`");
     }

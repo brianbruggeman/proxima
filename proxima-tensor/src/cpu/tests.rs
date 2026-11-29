@@ -231,9 +231,9 @@ fn run_reduce_quantized_rejects_a_composed_body_wider_than_a_bare_weight_activat
             init: ReduceInit::Zero,
             keep: Keep::Reduce,
             operands: alloc::vec![
-                (weight_node, flat_layout(), None),
-                (x_node, flat_layout(), None),
-                (g_node, flat_layout(), None),
+                (weight_node, flat_layout(), None, None),
+                (x_node, flat_layout(), None, None),
+                (g_node, flat_layout(), None, None),
             ],
             output_axes: smallvec::smallvec![0],
             out_layout: flat_layout(),
@@ -243,6 +243,8 @@ fn run_reduce_quantized_rejects_a_composed_body_wider_than_a_bare_weight_activat
             epilogue_broadcast_axes: smallvec::smallvec![],
             accumulator: DType::FLOAT32,
         },
+        reduce_admits_tree: false,
+        reduce_folds_as_tree: false,
     };
     let buffers: Vec<Option<Cow<'_, [f32]>>> = alloc::vec![
         None,
@@ -261,7 +263,7 @@ fn run_reduce_quantized_rejects_a_composed_body_wider_than_a_bare_weight_activat
         weight_node,
         None,
         None,
-        false,
+        cpu_executes(false),
         &mut output,
     )
     .expect_err("a composed body wider than a bare product must be a typed rejection");
@@ -303,6 +305,7 @@ fn two_dim_contraction_reduce(rows: usize, units: usize, joints: usize, opposed:
                         base: 0,
                         strides: weight_strides
                     },
+                    None,
                     None
                 ),
                 (
@@ -311,6 +314,7 @@ fn two_dim_contraction_reduce(rows: usize, units: usize, joints: usize, opposed:
                         base: 0,
                         strides: smallvec::smallvec![0, joints as i64, 1]
                     },
+                    None,
                     None
                 ),
             ],
@@ -325,6 +329,8 @@ fn two_dim_contraction_reduce(rows: usize, units: usize, joints: usize, opposed:
             epilogue_broadcast_axes: smallvec::smallvec![],
             accumulator: DType::FLOAT32,
         },
+        reduce_admits_tree: false,
+        reduce_folds_as_tree: false,
     }
 }
 
@@ -395,7 +401,7 @@ fn run_reduce_quantized_honors_a_weight_whose_contraction_strides_oppose_iterati
         weight_node,
         None,
         None,
-        false,
+        cpu_executes(false),
         &mut output,
     )
     .expect("a permuted-stride packed weight is a lowerable matmul");
@@ -959,11 +965,14 @@ fn buffer_dtype<Value: Element>(_buffers: &[Option<Vec<Value>>]) -> DType {
     Value::DTYPE
 }
 
+#[cfg(feature = "reduce-epilogue-fusion")]
+type ParityProgram = (Vec<Op>, Vec<NodeId>, NodeId);
+
 /// What one fused-vs-unfused comparison expects of the program it binds.
 #[cfg(feature = "reduce-epilogue-fusion")]
 struct EpilogueParity {
     label: &'static str,
-    build: fn(DType) -> (Vec<Op>, Vec<NodeId>, NodeId),
+    build: fn(DType) -> ParityProgram,
     policy: NumericPolicy,
     /// Whether the fused reduce must carry `epilogue_broadcast_axes`.
     broadcast: bool,
@@ -1000,8 +1009,14 @@ fn assert_fused_epilogue_matches_unfused(case: &EpilogueParity) {
         matches!(&op.kind, BoundOpKind::Reduce { epilogue_broadcast_axes, .. }
             if !epilogue_broadcast_axes.is_empty())
     });
-    assert!(has_epilogue(&fused_bound), "{label}: fusion must fold an epilogue onto the reduce");
-    assert!(!has_epilogue(&unfused_bound), "{label}: the unfused bind keeps the chain separate");
+    assert!(
+        has_epilogue(&fused_bound),
+        "{label}: fusion must fold an epilogue onto the reduce"
+    );
+    assert!(
+        !has_epilogue(&unfused_bound),
+        "{label}: the unfused bind keeps the chain separate"
+    );
     assert_eq!(
         has_broadcast_epilogue, broadcast,
         "{label}: the fused reduce must take the expected epilogue path"
@@ -1019,7 +1034,10 @@ fn assert_fused_epilogue_matches_unfused(case: &EpilogueParity) {
                 .product(),
             _ => 0,
         };
-        assert!(len > 0, "{label}: input {position} must have a static, non-empty shape");
+        assert!(
+            len > 0,
+            "{label}: input {position} must have a static, non-empty shape"
+        );
         // small integers in [-4, 4] that shift per row, so `exp` stays finite
         // and a wrong fold offset reads a different value
         let data: Vec<_> = (0..len)
@@ -1040,7 +1058,7 @@ fn assert_fused_epilogue_matches_unfused(case: &EpilogueParity) {
                 None,
                 None,
                 None,
-                false,
+                cpu_executes(false),
                 &mut output,
                 None,
                 None,
@@ -1050,25 +1068,43 @@ fn assert_fused_epilogue_matches_unfused(case: &EpilogueParity) {
             .expect("the node runs");
             run_buffers[op.node.0 as usize] = Some(output);
         }
-        results.push(run_buffers[out.0 as usize].take().expect("the output is in the table"));
+        results.push(
+            run_buffers[out.0 as usize]
+                .take()
+                .expect("the output is in the table"),
+        );
     }
     let (fused, unfused) = (&results[0], &results[1]);
-    assert!(fused.len() > row_len, "{label}: the output spans more than one row");
-    assert!(fused.iter().all(|value| value.is_finite()), "{label}: every output is finite");
+    assert!(
+        fused.len() > row_len,
+        "{label}: the output spans more than one row"
+    );
+    assert!(
+        fused.iter().all(|value| value.is_finite()),
+        "{label}: every output is finite"
+    );
     assert!(
         fused.iter().any(|value| *value != 0.0),
         "{label}: the output is not all zero"
     );
     if all_nonzero {
-        assert!(fused.iter().all(|value| *value != 0.0), "{label}: every output is non-zero");
+        assert!(
+            fused.iter().all(|value| *value != 0.0),
+            "{label}: every output is non-zero"
+        );
     }
     assert!(
-        fused.chunks_exact(row_len).any(|row| row != &fused[..row_len]),
+        fused
+            .chunks_exact(row_len)
+            .any(|row| row != &fused[..row_len]),
         "{label}: rows must differ, or a wrong row offset goes unseen"
     );
     let fused_bits: Vec<_> = fused.iter().map(|value| value.to_bits()).collect();
     let unfused_bits: Vec<_> = unfused.iter().map(|value| value.to_bits()).collect();
-    assert_eq!(fused_bits, unfused_bits, "{label}: fused and unfused outputs must be bit-identical");
+    assert_eq!(
+        fused_bits, unfused_bits,
+        "{label}: fused and unfused outputs must be bit-identical"
+    );
 }
 
 /// `exp(reduce(x over its last axis) + bias)` where `bias` varies over the
@@ -1788,8 +1824,8 @@ fn packed_block<'a>(codec: &str, bytes: &'a [u8]) -> QuantizedBlock<'a> {
 #[case::iq3_xxs_three_super_blocks("iq3_xxs", iq3_xxs::BLOCK_BYTES, iq3_xxs::QK_K, 3)]
 #[case::iq3_s_two_super_blocks("iq3_s", iq3_s::BLOCK_BYTES, iq3_s::QK_K, 2)]
 #[case::iq4_xs_two_super_blocks("iq4_xs", iq4_xs::BLOCK_BYTES, iq4_xs::QK_K, 2)]
-#[case::float16_seven_elements("float16", gguf_f16::BLOCK_BYTES, 1, 7)]
-#[case::bfloat16_two_elements("bfloat16", gguf_bf16::BLOCK_BYTES, 1, 2)]
+#[case::float16_seven_elements("float16", Codec::Float16.packed_bytes() as usize, 1, 7)]
+#[case::bfloat16_two_elements("bfloat16", Codec::BFloat16.packed_bytes() as usize, 1, 2)]
 async fn quantized_block_element_count_multiplies_block_count_by_elements_per_block(
     #[case] codec: &str,
     #[case] block_bytes: usize,
@@ -1820,8 +1856,8 @@ async fn quantized_block_element_count_reports_float32_slice_length_directly() {
 #[case::q6_k("q6_k", q6_k::BLOCK_BYTES)]
 #[case::q8_0("q8_0", q8_0::BLOCK_BYTES)]
 #[case::q4_0("q4_0", q4_0::BLOCK_BYTES)]
-#[case::float16("float16", gguf_f16::BLOCK_BYTES)]
-#[case::bfloat16("bfloat16", gguf_bf16::BLOCK_BYTES)]
+#[case::float16("float16", Codec::Float16.packed_bytes() as usize)]
+#[case::bfloat16("bfloat16", Codec::BFloat16.packed_bytes() as usize)]
 async fn quantized_block_element_count_rejects_a_byte_length_not_a_whole_block_multiple(
     #[case] codec: &'static str,
     #[case] block_bytes: usize,
@@ -2065,6 +2101,31 @@ fn staged_round_supports_variable_width_stages_in_one_round() {
     }
 }
 
+fn wire_format(wire: proxima_gguf::types::GgmlType) -> proxima_numeric::NumericFormat {
+    wire.numeric_format()
+        .expect("the wire type names a packed format")
+}
+
+fn q4_k_format() -> proxima_numeric::NumericFormat {
+    wire_format(proxima_gguf::types::GgmlType::Q4_K)
+}
+
+fn q5_k_format() -> proxima_numeric::NumericFormat {
+    wire_format(proxima_gguf::types::GgmlType::Q5_K)
+}
+
+fn q6_k_format() -> proxima_numeric::NumericFormat {
+    wire_format(proxima_gguf::types::GgmlType::Q6_K)
+}
+
+fn q3_k_format() -> proxima_numeric::NumericFormat {
+    wire_format(proxima_gguf::types::GgmlType::Q3_K)
+}
+
+fn q2_k_format() -> proxima_numeric::NumericFormat {
+    wire_format(proxima_gguf::types::GgmlType::Q2_K)
+}
+
 fn random_vec(seed: u64, count: usize) -> Vec<f32> {
     let mut lcg = Lcg(seed);
     (0..count).map(|_| lcg.next_unit()).collect()
@@ -2083,7 +2144,10 @@ fn exp_approximation_stays_within_the_incumbent_relative_error_over_the_normal_r
             let want = value.exp();
             ((Element::exp_approximation(value) - want) / want).abs()
         })
-        .fold(0.0, |worst, error| if error > worst { error } else { worst });
+        .fold(
+            0.0,
+            |worst, error| if error > worst { error } else { worst },
+        );
 
     assert!(
         worst <= 4.0e-7,
@@ -2099,7 +2163,10 @@ fn exp_approximation_saturates_outside_the_normal_range_and_propagates_nan() {
     let nan = Element::exp_approximation(below / below);
 
     assert_eq!(below, 0.0);
-    assert!(above.is_infinite() && above > 0.0, "overflow gives +inf, got {above}");
+    assert!(
+        above.is_infinite() && above > 0.0,
+        "overflow gives +inf, got {above}"
+    );
     assert!(nan.is_nan(), "NaN in gives NaN out, got {nan}");
 }
 
@@ -2149,8 +2216,11 @@ fn bound_f32_identity(lookup: Option<bind::Lookup>) -> BoundOp {
                     strides: smallvec::smallvec![1],
                 },
                 lookup,
+                None,
             )],
         },
+        reduce_admits_tree: false,
+        reduce_folds_as_tree: false,
     }
 }
 
@@ -2470,6 +2540,7 @@ fn cached_attention_bound_step_runs_online_softmax() {
                     strides: smallvec::smallvec![1],
                 },
                 None,
+                None,
             )
         })
         .collect();
@@ -2490,12 +2561,23 @@ fn cached_attention_bound_step_runs_online_softmax() {
             cached_lower_inclusive: -1,
             new_upper_inclusive: 0,
             arithmetic: crate::bind::CachedAttentionArithmetic::OnlineF32,
-            attention_sink: false, planes: crate::bind::ScorePlanes::Paired,
+            attention_sink: false,
+            planes: crate::bind::ScorePlanes::Paired,
         },
+        reduce_admits_tree: false,
+        reduce_folds_as_tree: false,
     };
     let mut output = vec![0.0; 2];
-    run_node_into(&resolved, &buffers, None, None, None, false, &mut output)
-        .expect("cached attention bound step runs");
+    run_node_into(
+        &resolved,
+        &buffers,
+        None,
+        None,
+        None,
+        cpu_executes(false),
+        &mut output,
+    )
+    .expect("cached attention bound step runs");
     let cached_weight = 1.0f32.exp() / (1.0f32.exp() + 1.0);
     assert!((output[0] - (2.0 * cached_weight + 4.0 * (1.0 - cached_weight))).abs() < 1e-6);
     assert!((output[1] - (3.0 * cached_weight + 5.0 * (1.0 - cached_weight))).abs() < 1e-6);
@@ -2524,14 +2606,14 @@ fn cached_attention_reads_each_key_half_through_its_own_base_of_a_one_row_key() 
     };
     let tail = [1i64];
     let operands = vec![
-        (NodeId(0), layout(0, &tail), None),
-        (NodeId(1), layout(0, &tail), None),
-        (NodeId(2), layout(0, &row_strides), None),
-        (NodeId(2), layout(1, &row_strides), None),
-        (NodeId(3), layout(0, &row_strides), None),
-        (NodeId(3), layout(1, &row_strides), None),
-        (NodeId(4), layout(0, &tail), None),
-        (NodeId(5), layout(0, &tail), None),
+        (NodeId(0), layout(0, &tail), None, None),
+        (NodeId(1), layout(0, &tail), None, None),
+        (NodeId(2), layout(0, &row_strides), None, None),
+        (NodeId(2), layout(1, &row_strides), None, None),
+        (NodeId(3), layout(0, &row_strides), None, None),
+        (NodeId(3), layout(1, &row_strides), None, None),
+        (NodeId(4), layout(0, &tail), None, None),
+        (NodeId(5), layout(0, &tail), None, None),
     ];
     let resolved = BoundOp {
         node: NodeId(6),
@@ -2550,12 +2632,23 @@ fn cached_attention_reads_each_key_half_through_its_own_base_of_a_one_row_key() 
             cached_lower_inclusive: -1,
             new_upper_inclusive: 0,
             arithmetic: crate::bind::CachedAttentionArithmetic::OnlineF32,
-            attention_sink: false, planes: crate::bind::ScorePlanes::Paired,
+            attention_sink: false,
+            planes: crate::bind::ScorePlanes::Paired,
         },
+        reduce_admits_tree: false,
+        reduce_folds_as_tree: false,
     };
     let mut output = vec![0.0; 2];
-    run_node_into(&resolved, &buffers, None, None, None, false, &mut output)
-        .expect("cached attention over one-row keys runs");
+    run_node_into(
+        &resolved,
+        &buffers,
+        None,
+        None,
+        None,
+        cpu_executes(false),
+        &mut output,
+    )
+    .expect("cached attention over one-row keys runs");
     let cached_weight = 1.0f32.exp() / (1.0f32.exp() + 1.0);
     assert!((output[0] - (2.0 * cached_weight + 4.0 * (1.0 - cached_weight))).abs() < 1e-6);
     assert!((output[1] - (3.0 * cached_weight + 5.0 * (1.0 - cached_weight))).abs() < 1e-6);
@@ -2588,6 +2681,7 @@ fn cached_attention_window_bounds_the_new_range_too() {
                     strides: smallvec::smallvec![1],
                 },
                 None,
+                None,
             )
         })
         .collect();
@@ -2608,8 +2702,11 @@ fn cached_attention_window_bounds_the_new_range_too() {
             cached_lower_inclusive,
             new_upper_inclusive: 0,
             arithmetic: crate::bind::CachedAttentionArithmetic::OnlineF32,
-            attention_sink: false, planes: crate::bind::ScorePlanes::Paired,
+            attention_sink: false,
+            planes: crate::bind::ScorePlanes::Paired,
         },
+        reduce_admits_tree: false,
+        reduce_folds_as_tree: false,
     };
 
     let mut windowed = vec![0.0; 6];
@@ -2619,7 +2716,7 @@ fn cached_attention_window_bounds_the_new_range_too() {
         None,
         None,
         None,
-        false,
+        cpu_executes(false),
         &mut windowed,
     )
     .expect("a windowed cached attention step runs");
@@ -2638,7 +2735,7 @@ fn cached_attention_window_bounds_the_new_range_too() {
         None,
         None,
         None,
-        false,
+        cpu_executes(false),
         &mut unwindowed,
     )
     .expect("an unwindowed cached attention step runs");
@@ -2686,6 +2783,7 @@ fn cached_softmax_weights_bound_step_matches_hand_computed_softmax() {
                 strides: smallvec::smallvec![attention_rows as i64, 1],
             },
             None,
+            None,
         ),
         (
             NodeId(1),
@@ -2694,6 +2792,7 @@ fn cached_softmax_weights_bound_step_matches_hand_computed_softmax() {
                 strides: smallvec::smallvec![1],
             },
             None,
+            None,
         ),
         (
             NodeId(2),
@@ -2701,6 +2800,7 @@ fn cached_softmax_weights_bound_step_matches_hand_computed_softmax() {
                 base: 0,
                 strides: smallvec::smallvec![2, 1],
             },
+            None,
             None,
         ),
     ];
@@ -2719,6 +2819,8 @@ fn cached_softmax_weights_bound_step_matches_hand_computed_softmax() {
             attention_rows: attention_rows as u64,
             head_dim: 2,
         },
+        reduce_admits_tree: false,
+        reduce_folds_as_tree: false,
     };
     let mut output = vec![0.0f32; 4];
     let mut extra_sink = Vec::new();
@@ -2795,6 +2897,7 @@ fn cached_softmax_weights_group_max_folds_in_new_scores_when_larger() {
                 strides: smallvec::smallvec![1, 1],
             },
             None,
+            None,
         ),
         (
             NodeId(1),
@@ -2803,6 +2906,7 @@ fn cached_softmax_weights_group_max_folds_in_new_scores_when_larger() {
                 strides: smallvec::smallvec![1],
             },
             None,
+            None,
         ),
         (
             NodeId(2),
@@ -2810,6 +2914,7 @@ fn cached_softmax_weights_group_max_folds_in_new_scores_when_larger() {
                 base: 0,
                 strides: smallvec::smallvec![1, 1],
             },
+            None,
             None,
         ),
     ];
@@ -2828,6 +2933,8 @@ fn cached_softmax_weights_group_max_folds_in_new_scores_when_larger() {
             attention_rows: 1,
             head_dim: 1,
         },
+        reduce_admits_tree: false,
+        reduce_folds_as_tree: false,
     };
     let mut output = vec![0.0f32; 1];
     run_cached_softmax_weights(&resolved, &buffers, &mut output, None)
@@ -2862,6 +2969,7 @@ fn two_row_cached_softmax_weights_op() -> BoundOp {
                         strides: smallvec::smallvec![attention_rows as i64, 1],
                     },
                     None,
+                    None,
                 ),
                 (
                     NodeId(1),
@@ -2870,6 +2978,7 @@ fn two_row_cached_softmax_weights_op() -> BoundOp {
                         strides: smallvec::smallvec![1],
                     },
                     None,
+                    None,
                 ),
                 (
                     NodeId(2),
@@ -2877,6 +2986,7 @@ fn two_row_cached_softmax_weights_op() -> BoundOp {
                         base: 0,
                         strides: smallvec::smallvec![2, 1],
                     },
+                    None,
                     None,
                 ),
             ],
@@ -2889,6 +2999,8 @@ fn two_row_cached_softmax_weights_op() -> BoundOp {
             attention_rows,
             head_dim: 2,
         },
+        reduce_admits_tree: false,
+        reduce_folds_as_tree: false,
     }
 }
 
@@ -3002,6 +3114,7 @@ fn cached_attention_bound_step_scores_the_partial_rotary_pass_plane() {
                     strides: smallvec::smallvec![1],
                 },
                 None,
+                None,
             )
         })
         .collect();
@@ -3022,12 +3135,23 @@ fn cached_attention_bound_step_scores_the_partial_rotary_pass_plane() {
             cached_lower_inclusive: -1,
             new_upper_inclusive: 0,
             arithmetic: crate::bind::CachedAttentionArithmetic::OnlineF32,
-            attention_sink: false, planes: crate::bind::ScorePlanes::Paired,
+            attention_sink: false,
+            planes: crate::bind::ScorePlanes::Paired,
         },
+        reduce_admits_tree: false,
+        reduce_folds_as_tree: false,
     };
     let mut output = vec![0.0; 4];
-    run_node_into(&resolved, &buffers, None, None, None, false, &mut output)
-        .expect("partial-rotary cached attention bound step runs");
+    run_node_into(
+        &resolved,
+        &buffers,
+        None,
+        None,
+        None,
+        cpu_executes(false),
+        &mut output,
+    )
+    .expect("partial-rotary cached attention bound step runs");
     // score_cached = (1*1 + 0*0) + (1*1 + 0*0) = 2; score_new = (1*0 + 0*1) + (1*0 + 0*1) = 0.
     let cached_weight = 1.0 / (1.0 + (-2.0f32).exp());
     let new_weight = 1.0 - cached_weight;
@@ -3064,6 +3188,7 @@ fn scan_width_unary_stride_two_matches_a_running_sum_reference() {
                     strides: smallvec::smallvec![2],
                 },
                 None,
+                None
             )],
             output_axes: smallvec::smallvec![0],
             out_layout: bind::Layout {
@@ -3078,6 +3203,8 @@ fn scan_width_unary_stride_two_matches_a_running_sum_reference() {
             epilogue_broadcast_axes: smallvec::smallvec![],
             accumulator: DType::FLOAT32,
         },
+        reduce_admits_tree: false,
+        reduce_folds_as_tree: false,
     };
 
     let mut actual = vec![0.0f32; k];
@@ -3133,6 +3260,7 @@ fn bound_op_for_gate(
                     strides: smallvec::smallvec![0],
                 },
                 gather,
+                None,
             )
         })
         .collect();
@@ -3141,6 +3269,8 @@ fn bound_op_for_gate(
         dtype: DType::FLOAT32,
         extents: vec![32],
         kind: BoundOpKind::Elementwise { body, operands },
+        reduce_admits_tree: false,
+        reduce_folds_as_tree: false,
     }
 }
 
@@ -3238,7 +3368,8 @@ async fn matmul_q4k_f32_matches_dequantize_then_f32_matmul(#[case] seed: u64) {
     }
 
     let quantized_result =
-        matmul_q4k_f32(&packed, ROWS, &activation).expect("well-formed quantized matmul");
+        fused_decode_rows(&plan_of(&q4_k_format()), &packed, ROWS, &activation, 1)
+            .expect("well-formed quantized matmul");
 
     let mut max_diff = 0.0f32;
     let mut sum_sq_diff = 0.0f64;
@@ -3327,14 +3458,17 @@ fn matmul_q4k_f32_threaded_pool_dispatch_matches_the_sequential_per_row_kernel()
         "test fixture must actually clear the parallel threshold to exercise the pool path"
     );
 
-    let pooled_result =
-        matmul_q4k_f32(&packed, ROWS, &activation).expect("well-formed quantized matmul");
+    let pooled_result = fused_decode_rows(&plan_of(&q4_k_format()), &packed, ROWS, &activation, 1)
+        .expect("well-formed quantized matmul");
 
     let sequential_reference: Vec<f32> = packed
         .as_chunks::<ROW_BYTES>()
         .0
         .iter()
-        .map(|weight_row| dot_q4k_f32(weight_row, &activation).expect("well-formed row"))
+        .map(|weight_row| {
+            fused_decode_rows(&plan_of(&q4_k_format()), weight_row, 1, &activation, 1)
+                .expect("well-formed row")[0]
+        })
         .collect();
 
     assert_eq!(
@@ -3376,14 +3510,17 @@ fn matmul_q5k_f32_threaded_pool_dispatch_matches_the_sequential_per_row_kernel()
         "test fixture must actually clear the parallel threshold to exercise the pool path"
     );
 
-    let pooled_result =
-        matmul_q5k_f32(&packed, ROWS, &activation).expect("well-formed quantized matmul");
+    let pooled_result = fused_decode_rows(&plan_of(&q5_k_format()), &packed, ROWS, &activation, 1)
+        .expect("well-formed quantized matmul");
 
     let sequential_reference: Vec<f32> = packed
         .as_chunks::<ROW_BYTES>()
         .0
         .iter()
-        .map(|weight_row| dot_q5k_f32(weight_row, &activation).expect("well-formed row"))
+        .map(|weight_row| {
+            fused_decode_rows(&plan_of(&q5_k_format()), weight_row, 1, &activation, 1)
+                .expect("well-formed row")[0]
+        })
         .collect();
 
     assert_eq!(
@@ -3422,14 +3559,17 @@ fn matmul_q6k_f32_threaded_pool_dispatch_matches_the_sequential_per_row_kernel()
         "test fixture must actually clear the parallel threshold to exercise the pool path"
     );
 
-    let pooled_result =
-        matmul_q6k_f32(&packed, ROWS, &activation).expect("well-formed quantized matmul");
+    let pooled_result = fused_decode_rows(&plan_of(&q6_k_format()), &packed, ROWS, &activation, 1)
+        .expect("well-formed quantized matmul");
 
     let sequential_reference: Vec<f32> = packed
         .as_chunks::<ROW_BYTES>()
         .0
         .iter()
-        .map(|weight_row| dot_q6k_f32(weight_row, &activation).expect("well-formed row"))
+        .map(|weight_row| {
+            fused_decode_rows(&plan_of(&q6_k_format()), weight_row, 1, &activation, 1)
+                .expect("well-formed row")[0]
+        })
         .collect();
 
     assert_eq!(
@@ -4593,11 +4733,12 @@ fn reject_non_float32_exempts_many_independent_quantized_weights() {
 fn matmul_q4k_f32_rejects_a_row_length_not_a_block_multiple() {
     let weights = vec![0u8; Q4K_BLOCK_BYTES + 1];
     let activation = vec![0.0f32; Q4K_BLOCK_ELEMENTS];
-    let error = matmul_q4k_f32(&weights, 1, &activation).unwrap_err();
+    let error =
+        fused_decode_rows(&plan_of(&q4_k_format()), &weights, 1, &activation, 1).unwrap_err();
     assert_eq!(
         error,
         TensorError::QuantizedShapeMismatch {
-            reason: "weight row length is not a whole multiple of the q4_k block size",
+            reason: "weight row length is not a whole multiple of the format's block size",
         }
     );
 }
@@ -4606,7 +4747,8 @@ fn matmul_q4k_f32_rejects_a_row_length_not_a_block_multiple() {
 fn matmul_q4k_f32_rejects_an_activation_length_mismatch() {
     let weights = vec![0u8; Q4K_BLOCK_BYTES];
     let activation = vec![0.0f32; Q4K_BLOCK_ELEMENTS - 1];
-    let error = matmul_q4k_f32(&weights, 1, &activation).unwrap_err();
+    let error =
+        fused_decode_rows(&plan_of(&q4_k_format()), &weights, 1, &activation, 1).unwrap_err();
     assert_eq!(
         error,
         TensorError::QuantizedShapeMismatch {
@@ -6855,7 +6997,16 @@ fn splitting_an_elementwise_node_and_running_its_chunks_matches_the_unsplit_resu
     let mut remaining = split_output.as_mut_slice();
     for chunk in &chunks {
         let (this_chunk, rest) = remaining.split_at_mut(chunk.output_len());
-        run_node_into(chunk, &buffers, None, None, None, false, this_chunk).expect("chunk runs");
+        run_node_into(
+            chunk,
+            &buffers,
+            None,
+            None,
+            None,
+            cpu_executes(false),
+            this_chunk,
+        )
+        .expect("chunk runs");
         remaining = rest;
     }
 
@@ -6891,7 +7042,16 @@ fn splitting_a_fused_matmul_reduction_and_running_its_chunks_matches_the_unsplit
     let mut remaining = split_output.as_mut_slice();
     for chunk in &chunks {
         let (this_chunk, rest) = remaining.split_at_mut(chunk.output_len());
-        run_node_into(chunk, &buffers, None, None, None, false, this_chunk).expect("chunk runs");
+        run_node_into(
+            chunk,
+            &buffers,
+            None,
+            None,
+            None,
+            cpu_executes(false),
+            this_chunk,
+        )
+        .expect("chunk runs");
         remaining = rest;
     }
 
@@ -8685,12 +8845,7 @@ fn conv_fixture_dtypes() -> (DType, DType) {
 /// signal[ci, 2 * ox + tap]`), so its `ci` stride is `ox_count * taps` while
 /// `tap` strides by 1: the reduction does not coalesce to stride 1 on it, and
 /// does on `weight`. The same structure whisper's conv2 reduce binds.
-fn packed_window_program(
-    out_channels: u32,
-    ox_count: u32,
-    in_channels: u32,
-    taps: u32,
-) -> Vec<Op> {
+fn packed_window_program(out_channels: u32, ox_count: u32, in_channels: u32, taps: u32) -> Vec<Op> {
     let (element, _) = conv_fixture_dtypes();
     let mut program = Vec::new();
     let weight = block(
@@ -8864,7 +9019,10 @@ fn two_leading_axis_program(
     } else {
         &[heads, columns, steps]
     };
-    let right_shape: Vec<Extent> = right_sizes.iter().map(|&size| Extent::Static(size)).collect();
+    let right_shape: Vec<Extent> = right_sizes
+        .iter()
+        .map(|&size| Extent::Static(size))
+        .collect();
     let right = block(&mut program, element, &right_shape);
     let right_axes: &[u16] = if right_by_row {
         &[0, 1, 2, 3]
@@ -8899,7 +9057,10 @@ fn two_leading_axis_program(
                     dtype: element,
                     body: ScalarOp::Multiply,
                     operands: alloc::vec![
-                        (unscaled, IndexMap::Affine(map::projection(4, &[0, 1, 2, 3]))),
+                        (
+                            unscaled,
+                            IndexMap::Affine(map::projection(4, &[0, 1, 2, 3]))
+                        ),
                         (factor, IndexMap::Affine(map::projection(4, &[]))),
                     ],
                     name: None,
@@ -8958,8 +9119,8 @@ fn assert_two_leading_axis_matches_loop(
             }
         }
     }
-    let evaluated = evaluate(&program, &[], &[&left, &right], &[])
-        .expect("two-leading-axis reduce evaluates");
+    let evaluated =
+        evaluate(&program, &[], &[&left, &right], &[]).expect("two-leading-axis reduce evaluates");
     assert_eq!(
         evaluated.shape(),
         &[sizes[0] as u64, sizes[1] as u64, sizes[2] as u64]
@@ -8992,8 +9153,13 @@ fn a_scaled_score_reduce_binds_a_two_step_multiply_body() {
     let program = two_leading_axis_program([3, 37, 53, 40], Some(0.125), false);
     let reduce_node = terminal(&program);
     let shapes = shape::infer(&program, &[]).expect("scaled score program infers");
-    let resolved = bind::bind(&program, &shapes, &[reduce_node], NumericPolicy::bit_exact())
-        .expect("scaled score program binds");
+    let resolved = bind::bind(
+        &program,
+        &shapes,
+        &[reduce_node],
+        NumericPolicy::bit_exact(),
+    )
+    .expect("scaled score program binds");
     let reduce = resolved
         .iter()
         .find(|op| op.node == reduce_node)
@@ -9022,7 +9188,10 @@ fn a_scaled_score_reduce_over_heads_and_rows_fires_the_neon_tile() {
     let program = assert_two_leading_axis_matches_loop([3, 37, 53, 40], Some(0.125), false);
 
     let outcomes = tile_outcomes_of(&program);
-    assert!(!outcomes.is_empty(), "the score reduce never asked the tile");
+    assert!(
+        !outcomes.is_empty(),
+        "the score reduce never asked the tile"
+    );
     assert!(
         outcomes.iter().all(|reason| *reason == "taken"),
         "every head slice must take the tile, got {outcomes:?}"
@@ -9597,8 +9766,14 @@ fn matmul_q4k_f32_agrees_with_dequantize_then_matmul_within_a_measured_tolerance
         expected.push(dot);
     }
 
-    let actual =
-        matmul_q4k_f32(&weight_blocks, rows, &activation).expect("well-formed quantized matmul");
+    let actual = fused_decode_rows(
+        &plan_of(&q4_k_format()),
+        &weight_blocks,
+        rows,
+        &activation,
+        1,
+    )
+    .expect("well-formed quantized matmul");
 
     assert_eq!(actual.len(), expected.len());
     let mut max_error = 0.0f32;
@@ -9641,7 +9816,14 @@ fn matmul_q4k_f32_rejects_an_activation_length_that_does_not_match_the_weight_ro
 
     let weight_blocks = vec![0u8; BLOCK_BYTES];
     let wrong_length_activation = vec![0.0f32; 200];
-    let error = matmul_q4k_f32(&weight_blocks, 1, &wrong_length_activation).unwrap_err();
+    let error = fused_decode_rows(
+        &plan_of(&q4_k_format()),
+        &weight_blocks,
+        1,
+        &wrong_length_activation,
+        1,
+    )
+    .unwrap_err();
     assert!(
         matches!(error, TensorError::QuantizedShapeMismatch { .. }),
         "got {error:?}"
@@ -9788,7 +9970,8 @@ fn matmul_q4k_f32_matches_an_f64_dequant_reference_tighter_than_the_int8_path_on
         }
     }
 
-    let exact = dot_q4k_f32(first_row, &activation).expect("well-formed exact q4_k dot");
+    let exact = fused_decode_rows(&plan_of(&q4_k_format()), first_row, 1, &activation, 1)
+        .expect("well-formed exact q4_k dot")[0];
     let int8 =
         matmul_q4k_q8k_f32(first_row, 1, &activation).expect("well-formed packed int8 matmul")[0];
 
@@ -10370,12 +10553,13 @@ fn quant_dot_rejects_a_malformed_weight_row_on_both_fused_and_unfused() {
 #[cfg(feature = "q4k-int8-dot")]
 #[test]
 fn quant_dot_rejects_a_codec_with_no_int8_dot_kernel() {
-    let weight_row = vec![0u8; Q8_0_BLOCK_BYTES];
+    let rejected = Codec::Q8_0;
+    let weight_row = vec![0u8; usize::from(rejected.packed_bytes())];
     let activation_q8k = vec![0u8; Q8K_BLOCK_BYTES];
 
     let fused_error = block_on(
         QuantDot::Fused(QuantizedBlock::Packed {
-            codec: Codec::Q8_0,
+            codec: rejected,
             bytes: &weight_row,
         })
         .call(&activation_q8k),
@@ -11624,8 +11808,14 @@ fn evaluate_quantized_gathered_moe_weight_matches_the_routed_experts_own_matmul(
         let expected = matmul_q4k_q8k_f32(&expert_blocks[expert], rows as usize, activation_row)
             .expect("the routed expert's own standalone matmul evaluates");
         #[cfg(not(feature = "q4k-int8-dot"))]
-        let expected = matmul_q4k_f32(&expert_blocks[expert], rows as usize, activation_row)
-            .expect("the routed expert's own standalone matmul evaluates");
+        let expected = fused_decode_rows(
+            &plan_of(&q4_k_format()),
+            &expert_blocks[expert],
+            rows as usize,
+            activation_row,
+            1,
+        )
+        .expect("the routed expert's own standalone matmul evaluates");
         let actual_row = &actual[token * rows as usize..(token + 1) * rows as usize];
         assert_eq!(
             actual_row, expected,
@@ -11889,7 +12079,7 @@ fn expert_source_matches_stack_gather() {
         weight_node,
         Some(source),
         None,
-        false,
+        cpu_executes(false),
         &mut via_source,
     )
     .expect("ExpertSource-backed gather evaluates");
@@ -11902,7 +12092,7 @@ fn expert_source_matches_stack_gather() {
         weight_node,
         None,
         None,
-        false,
+        cpu_executes(false),
         &mut via_stack,
     )
     .expect("the plain stack gather evaluates");
@@ -11953,8 +12143,8 @@ fn an_ungathered_reduce_refuses_a_strided_weight() {
             keep: Keep::Reduce,
             accumulator: DType::FLOAT32,
             operands: alloc::vec![
-                (NodeId(0), weight_layout, None),
-                (NodeId(1), activation_layout, None),
+                (NodeId(0), weight_layout, None, None),
+                (NodeId(1), activation_layout, None, None),
             ],
             output_axes: smallvec::smallvec![0],
             out_layout: flat_layout(),
@@ -11963,6 +12153,8 @@ fn an_ungathered_reduce_refuses_a_strided_weight() {
             epilogue_operands: Vec::new(),
             epilogue_broadcast_axes: smallvec::smallvec![],
         },
+        reduce_admits_tree: false,
+        reduce_folds_as_tree: false,
     };
     let buffers: Vec<Option<Cow<'_, [f32]>>> = alloc::vec![None, Some(Cow::Borrowed(x.as_slice()))];
     let mut output = vec![0.0f32; rows];
@@ -11974,7 +12166,7 @@ fn an_ungathered_reduce_refuses_a_strided_weight() {
         NodeId(0),
         None,
         None,
-        false,
+        cpu_executes(false),
         &mut output,
     )
     .expect_err("an ungathered reduce cannot honour a stride");
@@ -12027,7 +12219,7 @@ fn an_expert_source_entry_that_is_strided_is_refused() {
         weight_node,
         Some(ExpertSource::new(&entries)),
         None,
-        false,
+        cpu_executes(false),
         &mut output,
     )
     .expect_err("an expert source entry cannot be strided");
@@ -12120,13 +12312,19 @@ fn expert_source_resolves_each_entry_through_its_own_codec() {
         weight_node,
         Some(source),
         None,
-        false,
+        cpu_executes(false),
         &mut actual,
     )
     .expect("mixed-codec ExpertSource evaluates");
 
-    let expected = matmul_q2k_f32(&expert1_q2k, rows as usize, &activation)
-        .expect("the re-encoded expert's own standalone Q2_K matmul evaluates");
+    let expected = fused_decode_rows(
+        &plan_of(&q2_k_format()),
+        &expert1_q2k,
+        rows as usize,
+        &activation,
+        1,
+    )
+    .expect("the re-encoded expert's own standalone Q2_K matmul evaluates");
     assert_eq!(
         actual, expected,
         "routing to a Q2_K-re-encoded entry must match that entry's own codec, not the \
@@ -12228,7 +12426,7 @@ fn expert_source_instrumentation_attributes_to_the_dispatched_codec() {
         weight_node,
         Some(source),
         None,
-        false,
+        cpu_executes(false),
         &mut actual,
     )
     .expect("mixed-codec ExpertSource evaluates");
@@ -12314,7 +12512,7 @@ fn expert_source_swap_between_evaluations_reads_the_new_entry_cleanly() {
         weight_node,
         Some(ExpertSource::new(&entries_q4k)),
         None,
-        false,
+        cpu_executes(false),
         &mut first,
     )
     .expect("the first (Q4_K) evaluation succeeds");
@@ -12337,7 +12535,7 @@ fn expert_source_swap_between_evaluations_reads_the_new_entry_cleanly() {
         weight_node,
         Some(ExpertSource::new(&entries_swapped)),
         None,
-        false,
+        cpu_executes(false),
         &mut second,
     )
     .expect("the second (Q2_K) evaluation, over a NEW borrowed table, succeeds");
@@ -12347,8 +12545,14 @@ fn expert_source_swap_between_evaluations_reads_the_new_entry_cleanly() {
         "swapping expert 1's own entry between two evaluations must change that expert's \
          own product"
     );
-    let expected_q2k = matmul_q2k_f32(&expert1_q2k, rows as usize, &activation)
-        .expect("the swapped-in expert's own standalone Q2_K matmul evaluates");
+    let expected_q2k = fused_decode_rows(
+        &plan_of(&q2_k_format()),
+        &expert1_q2k,
+        rows as usize,
+        &activation,
+        1,
+    )
+    .expect("the swapped-in expert's own standalone Q2_K matmul evaluates");
     assert_eq!(
         second, expected_q2k,
         "the second evaluation must read the SWAPPED entry's own codec exactly, not a \
@@ -12499,7 +12703,7 @@ fn expert_source_rejects_an_entry_whose_shape_disagrees_with_the_program() {
         weight_node,
         Some(ExpertSource::new(&entries)),
         None,
-        false,
+        cpu_executes(false),
         &mut output,
     )
     .expect_err("a shape-mismatched entry must be rejected, not silently dotted");
@@ -12812,6 +13016,7 @@ fn reduce_epilogue_only_quantized_weight_is_materialized_before_evaluation() {
                     strides: smallvec::smallvec![k as i64, 1],
                 },
                 None,
+                None
             )],
             output_axes: smallvec::smallvec![0],
             out_layout: bind::Layout {
@@ -12832,10 +13037,13 @@ fn reduce_epilogue_only_quantized_weight_is_materialized_before_evaluation() {
                     strides: smallvec::smallvec![1],
                 },
                 None,
+                None
             )],
             epilogue_broadcast_axes: smallvec::smallvec![],
             accumulator: DType::FLOAT32,
         },
+        reduce_admits_tree: false,
+        reduce_folds_as_tree: false,
     };
 
     let quantized_weights: BTreeMap<NodeId, QuantizedBlock> = BTreeMap::from([(
@@ -12855,7 +13063,7 @@ fn reduce_epilogue_only_quantized_weight_is_materialized_before_evaluation() {
         Some(&quantized_weights),
         None,
         None,
-        false,
+        cpu_executes(false),
         &mut output,
     )
     .expect_err(
@@ -12893,7 +13101,7 @@ fn reduce_epilogue_only_quantized_weight_is_materialized_before_evaluation() {
         Some(&quantized_weights),
         None,
         None,
-        false,
+        cpu_executes(false),
         &mut output,
     )
     .expect("evaluation succeeds once the epilogue's quantized operand is materialized");
@@ -13068,10 +13276,14 @@ impl HalfPrecisionKind {
     }
 
     fn dot(self, weight_row: &[u8], activation: &[f32]) -> Result<f32, TensorError> {
-        match self {
-            Self::F16 => dot_f16_f32(weight_row, activation),
-            Self::Bf16 => dot_bf16_f32(weight_row, activation),
-        }
+        fused_decode_rows(
+            &plan_of(&half_precision_codec(self)),
+            weight_row,
+            1,
+            activation,
+            1,
+        )
+        .map(|rows| rows[0])
     }
 
     fn matmul(
@@ -13080,10 +13292,13 @@ impl HalfPrecisionKind {
         rows: usize,
         activation: &[f32],
     ) -> Result<Vec<f32>, TensorError> {
-        match self {
-            Self::F16 => matmul_f16_f32(weights, rows, activation),
-            Self::Bf16 => matmul_bf16_f32(weights, rows, activation),
-        }
+        fused_decode_rows(
+            &plan_of(&half_precision_codec(self)),
+            weights,
+            rows,
+            activation,
+            1,
+        )
     }
 }
 
@@ -13233,6 +13448,68 @@ fn half_precision_projection_program(row_counts: &[u32], width: u32) -> (Vec<Op>
     (program, sums)
 }
 
+/// One call over every position gives each (position, row) the bits the per-position loop gives
+/// it. The kernel decodes a step into its scratch once and then folds that scratch against every
+/// position's activation (`fused_decode_row_positions`), so the weight is decoded once for any
+/// number of positions; this test pins that the fold per (position, row) did not change.
+#[test]
+fn one_call_over_every_position_matches_the_per_position_loop_bit_for_bit() {
+    use proxima_gguf::quant::q4_k::quantize;
+
+    const ROWS: usize = 4;
+    const BLOCKS_PER_ROW: usize = 2;
+    const POSITIONS: usize = 3;
+    const K: usize = BLOCKS_PER_ROW * proxima_gguf::quant::q4_k::QK_K;
+    const ROW_BYTES: usize = BLOCKS_PER_ROW * Q4K_BLOCK_BYTES;
+
+    let weight_values = random_vec(52, ROWS * K);
+    let activations = random_vec(53, POSITIONS * K);
+    let mut packed = vec![0u8; ROWS * ROW_BYTES];
+    for (row_values, row_packed) in weight_values
+        .as_chunks::<K>()
+        .0
+        .iter()
+        .zip(packed.as_chunks_mut::<ROW_BYTES>().0)
+    {
+        quantize(row_values, row_packed).expect("2 whole super-blocks quantize cleanly");
+    }
+    let plan = plan_of(&q4_k_format());
+
+    let mut per_position = Vec::new();
+    for activation in activations.as_chunks::<K>().0 {
+        per_position.extend(
+            fused_decode_rows(&plan, &packed, ROWS, activation, 1).expect("one position evaluates"),
+        );
+    }
+    let wide = fused_decode_rows(&plan, &packed, ROWS, &activations, POSITIONS)
+        .expect("all positions evaluate at once");
+
+    assert_eq!(
+        wide.len(),
+        POSITIONS * ROWS,
+        "position-major: one value per (position, row)"
+    );
+    assert_eq!(per_position.len(), wide.len());
+    assert!(
+        wide.iter()
+            .zip(&per_position)
+            .all(|(left, right)| left.to_bits() == right.to_bits()),
+        "the fold per (position, row) must not change"
+    );
+}
+
+// the one plan a test's format lowers to, built once per call as the kernel's caller does per eval
+fn plan_of(format: &Codec) -> proxima_numeric::DecodePlan {
+    proxima_numeric::DecodePlan::new(format, |_| true).expect("the format lowers to a plan")
+}
+
+fn half_precision_codec(kind: HalfPrecisionKind) -> Codec {
+    match kind {
+        HalfPrecisionKind::F16 => Codec::Float16,
+        HalfPrecisionKind::Bf16 => Codec::BFloat16,
+    }
+}
+
 /// The blocks [`half_precision_projection_program`] binds: the activation,
 /// then each weight's packed bytes under `kind`'s codec.
 fn half_precision_blocks<'bytes>(
@@ -13240,10 +13517,7 @@ fn half_precision_blocks<'bytes>(
     activation: QuantizedBlock<'bytes>,
     weights: &[&'bytes [u8]],
 ) -> Vec<QuantizedBlock<'bytes>> {
-    let codec = match kind {
-        HalfPrecisionKind::F16 => Codec::Float16,
-        HalfPrecisionKind::Bf16 => Codec::BFloat16,
-    };
+    let codec = half_precision_codec(kind);
     let mut blocks = alloc::vec![activation];
     blocks.extend(
         weights
@@ -13586,8 +13860,14 @@ fn matmul_q5k_q8k_f32_agrees_with_dequantize_then_fold_on_real_gguf_bytes() {
         .map(|value| value - 0.5)
         .collect::<Vec<f32>>();
 
-    let expected = matmul_q5k_f32(&weight_bytes, out_dim, &activation)
-        .expect("well-formed dequant reference matmul");
+    let expected = fused_decode_rows(
+        &plan_of(&q5_k_format()),
+        &weight_bytes,
+        out_dim,
+        &activation,
+        1,
+    )
+    .expect("well-formed dequant reference matmul");
     let dispatched = matmul_q5k_q8k_f32(&weight_bytes, out_dim, &activation)
         .expect("well-formed packed int8 matmul");
     let portable = matmul_q5k_q8k_portable_f32(&weight_bytes, out_dim, &activation)
@@ -13657,8 +13937,14 @@ fn matmul_q5k_q8k_f32_agrees_with_dequantize_then_fold_on_real_gguf_bytes_ffn_do
         .map(|value| value - 0.5)
         .collect::<Vec<f32>>();
 
-    let expected = matmul_q5k_f32(&weight_bytes, out_dim, &activation)
-        .expect("well-formed dequant reference matmul");
+    let expected = fused_decode_rows(
+        &plan_of(&q5_k_format()),
+        &weight_bytes,
+        out_dim,
+        &activation,
+        1,
+    )
+    .expect("well-formed dequant reference matmul");
     let dispatched = matmul_q5k_q8k_f32(&weight_bytes, out_dim, &activation)
         .expect("well-formed packed int8 matmul");
     let portable = matmul_q5k_q8k_portable_f32(&weight_bytes, out_dim, &activation)
@@ -13715,8 +14001,14 @@ fn matmul_q6k_q8k_f32_agrees_with_dequantize_then_fold_on_real_gguf_bytes() {
         .map(|value| value - 0.5)
         .collect::<Vec<f32>>();
 
-    let expected = matmul_q6k_f32(&weight_bytes, out_dim, &activation)
-        .expect("well-formed dequant reference matmul");
+    let expected = fused_decode_rows(
+        &plan_of(&q6_k_format()),
+        &weight_bytes,
+        out_dim,
+        &activation,
+        1,
+    )
+    .expect("well-formed dequant reference matmul");
     let dispatched = matmul_q6k_q8k_f32(&weight_bytes, out_dim, &activation)
         .expect("well-formed packed int8 matmul");
     let portable = matmul_q6k_q8k_portable_f32(&weight_bytes, out_dim, &activation)
@@ -14483,7 +14775,8 @@ fn dot_q3k_f32_matches_dequantize_then_f32_matmul_on_a_real_checkpoint_row() {
         .zip(activation.iter())
         .map(|(&weight, &value)| weight * value)
         .sum();
-    let actual = dot_q3k_f32(&row_packed, &activation).expect("well-formed real q3_k row");
+    let actual = fused_decode_rows(&plan_of(&q3_k_format()), &row_packed, 1, &activation, 1)
+        .expect("well-formed real q3_k row")[0];
 
     // A naive linear `sum()` reference and `dot_q3k_f32`'s own 8-lane
     // `dot_fold_fused_multiply_add` fold legitimately disagree at
@@ -14765,8 +15058,8 @@ fn matmul_q2k_f32_matches_naive_dequantize_then_dot_matvec() {
         })
         .collect();
 
-    let got =
-        matmul_q2k_f32(&packed, rows, &activation).expect("well-formed q2_k weight matrix matvec");
+    let got = fused_decode_rows(&plan_of(&q2_k_format()), &packed, rows, &activation, 1)
+        .expect("well-formed q2_k weight matrix matvec");
 
     assert_eq!(got.len(), rows);
     for (row, (&got_value, &expected_value)) in got.iter().zip(expected.iter()).enumerate() {
@@ -14898,7 +15191,7 @@ fn round_batched_reduce_matches_k_sequential_reduces() {
         None,
         None,
         None,
-        false,
+        cpu_executes(false),
         &mut reference0,
     )
     .expect("round0 runs standalone as a plain Reduce");
@@ -14909,7 +15202,7 @@ fn round_batched_reduce_matches_k_sequential_reduces() {
         None,
         None,
         None,
-        false,
+        cpu_executes(false),
         &mut reference1,
     )
     .expect("round1 runs standalone as a plain Reduce");
@@ -14952,6 +15245,8 @@ fn round_batched_reduce_matches_k_sequential_reduces() {
             round_routes: alloc::vec![route0, route1],
             round_outputs: alloc::vec![round0, round1],
         },
+        reduce_admits_tree: false,
+        reduce_folds_as_tree: false,
     };
 
     let mut merged_output = [0.0f32; 1];
@@ -14962,7 +15257,7 @@ fn round_batched_reduce_matches_k_sequential_reduces() {
         None,
         None,
         None,
-        false,
+        cpu_executes(false),
         &mut merged_output,
         None,
         None,
@@ -15237,7 +15532,7 @@ async fn packed_gather_preserves_scaled_rows(#[case] count: u32) {
         scale_op
             .operands()
             .iter()
-            .any(|(source, _, _)| *source == gathered)
+            .any(|(source, _, _, _)| *source == gathered)
     );
     let mut buffers: Vec<Option<Cow<'_, [f32]>>> = vec![None; program.len()];
     buffers[indices.0 as usize] = Some(Cow::Borrowed(selected));
@@ -15419,7 +15714,7 @@ fn packed_gather_preserves_noncanonical_layout_fallback() {
         Some(&weights),
         None,
         None,
-        false,
+        cpu_executes(false),
         &mut output,
     )
     .expect("the ordinary evaluator follows the strided lookup");
@@ -15568,7 +15863,7 @@ fn packed_gather_expert_slab_is_one_definition_for_dispatch_and_materialization(
         Some(&weights),
         None,
         None,
-        false,
+        cpu_executes(false),
         &mut output,
     )
     .expect("the packed executor reads the routed expert straight from the stack");
@@ -15860,9 +16155,19 @@ fn e3m2_f64_dot(weights: &[u8], row: usize, activation: &[f32]) -> (f64, f64) {
         })
 }
 
+fn scaled_e3m2_format() -> proxima_numeric::NumericFormat {
+    proxima_numeric::NumericFormat::from_name("fp6_e3m2").expect("the scaled e3m2 format is named")
+}
+
 fn e3m2_worst_ratio(weights: &[u8], activation: &[f32]) -> f64 {
-    let result = matmul_fp6_e3m2_f32(weights, E3M2_ROWS, activation)
-        .expect("e3m2 matmul over whole blocks evaluates");
+    let result = fused_decode_rows(
+        &plan_of(&scaled_e3m2_format()),
+        weights,
+        E3M2_ROWS,
+        activation,
+        1,
+    )
+    .expect("e3m2 matmul over whole blocks evaluates");
     result
         .iter()
         .enumerate()
@@ -15880,12 +16185,12 @@ fn scaled_e3m2_cpu_dequantize_equals_golden_times_scale_1024x512() {
         codec: Codec::Fp6E3M2,
         bytes: &weights,
     };
-    let dequantize = block
-        .dequantize_fn()
-        .expect("fp6_e3m2 has a single-shot decoder");
     let mut decoded = vec![0.0f32; E3M2_ROWS * E3M2_K];
 
-    dequantize(&weights, &mut decoded).expect("whole blocks decode");
+    block
+        .dequantize(&weights, &mut decoded)
+        .expect("a packed block decodes")
+        .expect("whole blocks decode");
 
     let expected: Vec<f32> = (0..E3M2_ROWS)
         .flat_map(|row| (0..E3M2_K).map(move |column| (row, column)))
@@ -15925,8 +16230,14 @@ fn scaled_e3m2_cpu_matmul_control_perturbed_weight_fails() {
     };
     let perturbed = e3m2_weight_bytes(perturbed_code);
     assert_ne!(intact, perturbed, "the control must change a weight code");
-    let kernel_result = matmul_fp6_e3m2_f32(&perturbed, E3M2_ROWS, &activation)
-        .expect("e3m2 matmul over whole blocks evaluates");
+    let kernel_result = fused_decode_rows(
+        &plan_of(&scaled_e3m2_format()),
+        &perturbed,
+        E3M2_ROWS,
+        &activation,
+        1,
+    )
+    .expect("e3m2 matmul over whole blocks evaluates");
 
     let (exact, magnitude) = e3m2_f64_dot(&intact, 0, &activation);
 
@@ -16711,6 +17022,7 @@ fn end_aligned_attention_output(
                     strides: smallvec::smallvec![1],
                 },
                 None,
+                None,
             )
         })
         .collect();
@@ -16737,12 +17049,23 @@ fn end_aligned_attention_output(
             cached_lower_inclusive: lower,
             new_upper_inclusive: upper,
             arithmetic: crate::bind::CachedAttentionArithmetic::OnlineF32,
-            attention_sink: false, planes: crate::bind::ScorePlanes::Paired,
+            attention_sink: false,
+            planes: crate::bind::ScorePlanes::Paired,
         },
+        reduce_admits_tree: false,
+        reduce_folds_as_tree: false,
     };
     let mut output = vec![0.0; (query_rows * groups * head_dim) as usize];
-    run_node_into(&attention, &buffers, None, None, None, false, &mut output)
-        .expect("a one-range cached attention with query_rows < new_key_rows runs");
+    run_node_into(
+        &attention,
+        &buffers,
+        None,
+        None,
+        None,
+        cpu_executes(false),
+        &mut output,
+    )
+    .expect("a one-range cached attention with query_rows < new_key_rows runs");
     output
 }
 
@@ -17020,8 +17343,8 @@ mod whole_attention_tests {
         let query = leaf(&mut program, "q", [rows, heads, head_dim]);
         let key = leaf(&mut program, "k", [keys, heads, head_dim]);
         let value = leaf(&mut program, "v", [keys, heads, head_dim]);
-        let inv = crate::spec::scalar_constant_like(&mut program, 0.5, query)
-            .expect("the scale builds");
+        let inv =
+            crate::spec::scalar_constant_like(&mut program, 0.5, query).expect("the scale builds");
         crate::spec::non_causal_attention_heads(
             &mut program,
             &[(query, key)],
@@ -17032,14 +17355,24 @@ mod whole_attention_tests {
             "d",
         )
         .expect("the attention builds");
-        Attention { program, query, key, value }
+        Attention {
+            program,
+            query,
+            key,
+            value,
+        }
     }
 
     fn flash_policy() -> NumericPolicy {
         NumericPolicy::bit_exact().with_flash_narrowing(true)
     }
 
-    fn bound(case: &Attention, outputs: &[NodeId], policy: NumericPolicy, executes: &Executes) -> Vec<BoundOp> {
+    fn bound(
+        case: &Attention,
+        outputs: &[NodeId],
+        policy: NumericPolicy,
+        executes: &Executes,
+    ) -> Vec<BoundOp> {
         let shapes = crate::shape::infer(&case.program, &[]).expect("the attention infers");
         bind_with_fusion_for(&case.program, &shapes, outputs, true, policy, executes)
             .expect("the attention binds")
@@ -17060,7 +17393,11 @@ mod whole_attention_tests {
         let case = attention(rows, keys, heads, head_dim);
         let resolved = bound(&case, &[root(&case)], flash_policy(), &Executes::CPU);
         let fused = fused_ops(&resolved);
-        assert_eq!(fused.len(), 1, "the chain binds as one cached attention: {resolved:?}");
+        assert_eq!(
+            fused.len(),
+            1,
+            "the chain binds as one cached attention: {resolved:?}"
+        );
         let BoundOpKind::CachedAttention {
             operands,
             query_rows,
@@ -17081,18 +17418,46 @@ mod whole_attention_tests {
         };
         assert_eq!(*planes, ScorePlanes::Whole);
         assert_eq!(
-            (*query_rows, *cached_key_rows, *new_key_rows, *kv_heads, *query_groups, *bound_head_dim, *rotary_dim),
-            (rows as u64, 0, keys as u64, heads as u64, 1, head_dim as u64, head_dim as u64)
+            (
+                *query_rows,
+                *cached_key_rows,
+                *new_key_rows,
+                *kv_heads,
+                *query_groups,
+                *bound_head_dim,
+                *rotary_dim
+            ),
+            (
+                rows as u64,
+                0,
+                keys as u64,
+                heads as u64,
+                1,
+                head_dim as u64,
+                head_dim as u64
+            )
         );
-        assert_eq!((*cached_lower_inclusive, *new_upper_inclusive, *attention_sink), (i64::MIN, keys as i64, false));
+        assert_eq!(
+            (
+                *cached_lower_inclusive,
+                *new_upper_inclusive,
+                *attention_sink
+            ),
+            (i64::MIN, keys as i64, false)
+        );
         let sources: Vec<NodeId> = operands.iter().map(|operand| operand.0).collect();
         assert_eq!(
             sources,
-            [case.query, case.query, case.key, case.key, case.key, case.key, case.value, case.value],
+            [
+                case.query, case.query, case.key, case.key, case.key, case.key, case.value,
+                case.value
+            ],
             "the odd slots alias the even operands"
         );
         assert!(
-            !resolved.iter().any(|op| matches!(op.kind, BoundOpKind::Reduce { .. })),
+            !resolved
+                .iter()
+                .any(|op| matches!(op.kind, BoundOpKind::Reduce { .. })),
             "the score, softmax and value reduces are absorbed: {resolved:?}"
         );
     }
@@ -17116,9 +17481,13 @@ mod whole_attention_tests {
         let query = draw(rows * heads * head_dim);
         let key = draw(keys * heads * head_dim);
         let value = draw(keys * heads * head_dim);
-        let named = [("q", query.as_slice()), ("k", key.as_slice()), ("v", value.as_slice())];
-        let unfused = evaluate_named(&case.program, &[], &named, &[])
-            .expect("the unfused chain evaluates");
+        let named = [
+            ("q", query.as_slice()),
+            ("k", key.as_slice()),
+            ("v", value.as_slice()),
+        ];
+        let unfused =
+            evaluate_named(&case.program, &[], &named, &[]).expect("the unfused chain evaluates");
 
         let resolved = bound(&case, &[root(&case)], flash_policy(), &Executes::CPU);
         let fused = fused_ops(&resolved);
@@ -17128,8 +17497,16 @@ mod whole_attention_tests {
         buffers[case.key.0 as usize] = Some(key.as_slice());
         buffers[case.value.0 as usize] = Some(value.as_slice());
         let mut output = vec![0.0; unfused.root().len()];
-        run_node_into(fused[0], &buffers, None, None, None, false, &mut output)
-            .expect("the whole-plane step runs");
+        run_node_into(
+            fused[0],
+            &buffers,
+            None,
+            None,
+            None,
+            cpu_executes(false),
+            &mut output,
+        )
+        .expect("the whole-plane step runs");
 
         let worst = output
             .iter()
@@ -17149,16 +17526,27 @@ mod whole_attention_tests {
             .map(|position| NodeId(position as u32))
             .expect("the softmax has a row maximum");
         let resolved = bound(&case, &[root(&case), peak], flash_policy(), &Executes::CPU);
-        assert!(fused_ops(&resolved).is_empty(), "a training-shaped read keeps the chain: {resolved:?}");
+        assert!(
+            fused_ops(&resolved).is_empty(),
+            "a training-shaped read keeps the chain: {resolved:?}"
+        );
     }
 
     #[test]
     fn attention_stays_unfused_without_flash_narrowing_or_without_the_whole_form() {
         let case = attention(3, 5, 3, 4);
-        let exact = bound(&case, &[root(&case)], NumericPolicy::bit_exact(), &Executes::CPU);
+        let exact = bound(
+            &case,
+            &[root(&case)],
+            NumericPolicy::bit_exact(),
+            &Executes::CPU,
+        );
         assert!(fused_ops(&exact).is_empty(), "no flash grant, no fusion");
         let paired_only = Executes::CPU.without(Form::WholeAttention);
         let refused = bound(&case, &[root(&case)], flash_policy(), &paired_only);
-        assert!(fused_ops(&refused).is_empty(), "a backend without the form never binds it");
+        assert!(
+            fused_ops(&refused).is_empty(),
+            "a backend without the form never binds it"
+        );
     }
 }

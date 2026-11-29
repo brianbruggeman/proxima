@@ -4642,7 +4642,7 @@ pub(super) mod memory_fit_gate_tests {
 
         fn refresh_mask(program: &[Op], masks: &[Vec<u64>], bound_op: &BoundOp) -> u64 {
             let mut mask = aggregate(masks, bound_op.node);
-            for (node, _, _) in bound_op.all_read_sources() {
+            for (node, _, _, _) in bound_op.all_read_sources() {
                 mask |= aggregate(masks, *node);
             }
             let widens_past_output = matches!(
@@ -4685,7 +4685,7 @@ pub(super) mod memory_fit_gate_tests {
         /// Which of a mismatched position's own fields actually differ,
         /// coarse-grained to what `BoundOp`'s derived `PartialEq` groups —
         /// `operands()` covers every real operand's `(NodeId, Layout,
-        /// Option<Lookup>)`, `all_read_sources` additionally covers
+        /// Option<Lookup>, Option<NumericFormat>)`, `all_read_sources` additionally covers
         /// `epilogue_operands`, and anything left over once both of those and
         /// `extents` agree must be a kind-specific scalar field (`cached_key_rows`,
         /// `round_count`, `weight_total`, ...) reachable only by destructuring
@@ -4725,7 +4725,7 @@ pub(super) mod memory_fit_gate_tests {
             let strides = bound_op
                 .operands()
                 .first()
-                .map(|(_, layout, _)| layout.strides.iter().copied().collect())
+                .map(|(_, layout, _, _)| layout.strides.iter().copied().collect())
                 .unwrap_or_default();
             (bound_op.kind.name(), bound_op.extents.clone(), strides)
         }

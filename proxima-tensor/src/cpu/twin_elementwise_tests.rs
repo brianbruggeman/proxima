@@ -93,7 +93,7 @@ fn evaluate_twin(bound: &BoundOp, inputs: &BTreeMap<NodeId, &[f32]>) -> (Vec<f32
             coordinate[axis] = remaining % extent;
             remaining /= extent;
         }
-        for (slot, (node, layout, _)) in operands.iter().enumerate() {
+        for (slot, (node, layout, _, _)) in operands.iter().enumerate() {
             let buffer = inputs[node];
             operand_values[slot] = buffer[layout.offset_of(&coordinate) as usize];
         }

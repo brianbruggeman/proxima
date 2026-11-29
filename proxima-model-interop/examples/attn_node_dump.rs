@@ -20,7 +20,6 @@ use std::io::Write;
 #[cfg(all(feature = "metal", target_os = "macos"))]
 use memmap2::Mmap;
 #[cfg(all(feature = "metal", target_os = "macos"))]
-use omega::PackedOperands;
 #[cfg(all(feature = "metal", target_os = "macos"))]
 use proxima_gguf::parse_complete;
 #[cfg(all(feature = "metal", target_os = "macos"))]
@@ -97,8 +96,7 @@ fn dump_node(
     manifest: &mut File,
 ) {
     let node_id = bound.node.0;
-    let packed_operands = PackedOperands::new();
-    let kernel = omega::emit(bound, &packed_operands, numeric_policy)
+    let kernel = omega::emit(bound, numeric_policy)
         .unwrap_or_else(|error| panic!("emit node={node_id} failed: {error}"));
 
     let metal_path = format!("{output_dir}/{node_id}.metal");
@@ -279,8 +277,8 @@ fn main() {
             .flat_map(|bound| {
                 bound
                     .all_read_sources()
-                    .filter(|(node, _, _)| node.0 == *extra_node)
-                    .map(move |(_, layout, lookup)| {
+                    .filter(|(node, _, _, _)| node.0 == *extra_node)
+                    .map(move |(_, layout, lookup, _)| {
                         (
                             bound.node.0,
                             bound.kind.name(),

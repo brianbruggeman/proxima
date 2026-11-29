@@ -21,7 +21,10 @@ impl ActivationStaging {
     /// Fails with `RenderKindMismatch` when `layout` has no Metal hardware type.
     pub(super) fn new(node: NodeId, layout: &FloatLayout) -> Result<Self, EmitError> {
         layout_render::hardware_stage_type(layout)
-            .map(|stage| Self { element: stage.scalar, bytes: stage.bytes })
+            .map(|stage| Self {
+                element: stage.scalar,
+                bytes: stage.bytes,
+            })
             .ok_or(EmitError::RenderKindMismatch {
                 node,
                 expected: "activation staging layout with a metal hardware type",
@@ -72,7 +75,10 @@ impl ActivationStaging {
 /// The Metal type of the tiled weight stage: the dequant target's hardware type.
 /// Fails with `RenderKindMismatch` when `layout` has no Metal hardware type.
 #[cfg(feature = "metal-tiled-gemm")]
-pub(super) fn weight_stage_type(node: NodeId, layout: &FloatLayout) -> Result<layout_render::HardwareType, EmitError> {
+pub(super) fn weight_stage_type(
+    node: NodeId,
+    layout: &FloatLayout,
+) -> Result<layout_render::HardwareType, EmitError> {
     layout_render::hardware_stage_type(layout).ok_or(EmitError::RenderKindMismatch {
         node,
         expected: "weight staging layout with a metal hardware type",
@@ -177,7 +183,7 @@ pub(super) fn push_tiled_gemm_body(
     block: &TiledGemmBlock,
     element_type: &str,
     epilogue_body: &ComposedBody,
-    epilogue_operands: &[(NodeId, Layout, Option<Lookup>)],
+    epilogue_operands: &[BoundOperand],
     metal: &crate::identity::MetalOnlyExtras,
 ) -> Result<(), EmitError> {
     let TiledGemmBlock {
@@ -544,7 +550,7 @@ pub(super) fn push_tiled_gemm_body(
         ));
         source.push_str(&format!(
             "                a_value = {};\n",
-            operand_read(other, "aoff", None)
+            operand_read(&[], other, "aoff", None)
         ));
         source.push_str("            }\n");
         let act_scalar_index = format!("a_col * {block_k} + a_k");
@@ -838,7 +844,9 @@ pub(super) fn push_weight_decode(
 ) {
     let (decode, weight_stage) = stage;
     let element = weight_stage.scalar;
-    source.push_str(&format!("{indent}{element} {out_var}[{DECODE_RUN_ELEMENTS}];\n"));
+    source.push_str(&format!(
+        "{indent}{element} {out_var}[{DECODE_RUN_ELEMENTS}];\n"
+    ));
     source.push_str(&format!(
         "{indent}{};\n",
         decode.call(block_expr, slot_expr, out_var)
@@ -897,10 +905,7 @@ fn push_mm_layout_activation_stage(
     if unit_stride {
         source.push_str("        float4 act_low = *(const device float4 *)(mm_act_ptr);\n");
         source.push_str("        float4 act_high = *(const device float4 *)(mm_act_ptr + 4);\n");
-        source.push_str(&format!(
-            "        mm_act_ptr += {};\n",
-            block.tile.block_k
-        ));
+        source.push_str(&format!("        mm_act_ptr += {};\n", block.tile.block_k));
     } else {
         source.push_str(&format!(
             "        long mm_act_offset = mm_act_base + k0 * u.operand_strides[{other}][{reduce_dim}];\n"
@@ -908,7 +913,7 @@ fn push_mm_layout_activation_stage(
         source.push_str("        float act_scalar[8];\n");
         source.push_str(&format!(
             "        for (int e = 0; e < 8; ++e) {{ long element_offset = mm_act_offset + e * u.operand_strides[{other}][{reduce_dim}]; act_scalar[e] = {}; }}\n",
-            operand_read(other, "element_offset", None)
+            operand_read(&[], other, "element_offset", None)
         ));
         source.push_str(
             "        float4 act_low = float4(act_scalar[0], act_scalar[1], act_scalar[2], act_scalar[3]);\n",
@@ -934,7 +939,10 @@ fn push_mm_layout_activation_stage(
 /// unrolled. `acc[(i % 4) * 2 + i / 4]` is ggml's flat `mc[i]` renamed to the
 /// `[feature][token]` index the write-back reads.
 #[cfg(feature = "metal-tiled-gemm")]
-fn push_mm_layout_multiply(source: &mut String, stages: (&ActivationStaging, &layout_render::HardwareType)) {
+fn push_mm_layout_multiply(
+    source: &mut String,
+    stages: (&ActivationStaging, &layout_render::HardwareType),
+) {
     let (staging, weight_stage) = stages;
     let unroll = "_Pragma(\"clang loop unroll(full)\")";
     source.push_str(&format!(
@@ -1134,7 +1142,12 @@ fn push_wide_weight_stage_body(
 /// 4-at-a-time into one vector store instead of 16 separate scalar
 /// writes.
 #[cfg(feature = "metal-tiled-gemm")]
-fn push_wide_weight_stage_vector_store(source: &mut String, weight_stage: &layout_render::HardwareType, unit: u64, block_k: u64) {
+fn push_wide_weight_stage_vector_store(
+    source: &mut String,
+    weight_stage: &layout_render::HardwareType,
+    unit: u64,
+    block_k: u64,
+) {
     let vector = weight_stage.vector();
     for quad in 0..DECODE_RUN_ELEMENTS / 4 {
         let base = quad * 4;
@@ -1253,7 +1266,7 @@ fn push_tiled_gemm_restage_writeback(
     out_tile_elems: u64,
     element_type: &str,
     epilogue_body: &ComposedBody,
-    epilogue_operands: &[(NodeId, Layout, Option<Lookup>)],
+    epilogue_operands: &[BoundOperand],
     acc_token_major: bool,
 ) {
     let rank_len = rank.max(1);
@@ -1320,7 +1333,9 @@ fn push_tiled_gemm_restage_writeback(
         "    for (long idx = tiitg; idx < {out_tile_elems}; idx += {block_threads}) {{\n"
     ));
     source.push_str(&format!("        long o_row = idx / {half_n};\n"));
-    source.push_str(&format!("        long o_col = col_part * {half_n} + idx % {half_n};\n"));
+    source.push_str(&format!(
+        "        long o_col = col_part * {half_n} + idx % {half_n};\n"
+    ));
     source.push_str(&format!(
         "        long o_feat = row_tile * {block_m} + o_row;\n"
     ));
@@ -1376,7 +1391,7 @@ pub(super) fn push_tiled_gemm_body(
     block: &TiledGemmBlock,
     element_type: &str,
     epilogue_body: &ComposedBody,
-    epilogue_operands: &[(NodeId, Layout, Option<Lookup>)],
+    epilogue_operands: &[BoundOperand],
     metal: &crate::identity::MetalOnlyExtras,
 ) -> Result<(), EmitError> {
     let _ = (
@@ -1411,9 +1426,17 @@ impl TileCast {
     /// binary32 tiles take the decoded float as is; any narrower hardware type converts through its own constructor.
     fn for_stage(stage: layout_render::HardwareType) -> Self {
         if stage.scalar == "float" {
-            return Self { open: String::new(), close: "", zero: "0.0f".into() };
+            return Self {
+                open: String::new(),
+                close: "",
+                zero: "0.0f".into(),
+            };
         }
-        Self { open: format!("{}(", stage.scalar), close: ")", zero: format!("{}(0.0f)", stage.scalar) }
+        Self {
+            open: format!("{}(", stage.scalar),
+            close: ")",
+            zero: format!("{}(0.0f)", stage.scalar),
+        }
     }
 }
 
@@ -1469,10 +1492,16 @@ fn wide_run_plan(
     let element_bytes = width / 8;
     let threads_per_row = block_threads / block_m;
     let run = block_k / threads_per_row;
-    if run != DECODE_RUN_ELEMENTS || run * threads_per_row != block_k || !(run * element_bytes).is_multiple_of(16) {
+    if run != DECODE_RUN_ELEMENTS
+        || run * threads_per_row != block_k
+        || !(run * element_bytes).is_multiple_of(16)
+    {
         return None;
     }
-    let decode_name = format!("omega_dense_run_{}", crate::identity::description_fingerprint(&layout));
+    let decode_name = format!(
+        "omega_dense_run_{}",
+        crate::identity::description_fingerprint(&layout)
+    );
     Some(WideRunPlan {
         element_bytes,
         run,
@@ -1486,8 +1515,17 @@ fn wide_run_plan(
 
 /// Loads a run as `uint4` vectors and decodes each element's code into `w_regs`.
 #[cfg(feature = "metal-tiled-gemm")]
-fn push_wide_weight_decode(source: &mut String, inner: &str, decode_name: &str, run: u64, element_bytes: u64, vectors: u64) {
-    source.push_str(&format!("{inner}uint4 w_vec[{vectors}];\n{inner}{FULL_UNROLL}\n"));
+fn push_wide_weight_decode(
+    source: &mut String,
+    inner: &str,
+    decode_name: &str,
+    run: u64,
+    element_bytes: u64,
+    vectors: u64,
+) {
+    source.push_str(&format!(
+        "{inner}uint4 w_vec[{vectors}];\n{inner}{FULL_UNROLL}\n"
+    ));
     source.push_str(&format!(
         "{inner}for (int vec = 0; vec < {vectors}; ++vec) {{ w_vec[vec] = ((device const uint4 *)w_run)[vec]; }}\n"
     ));
@@ -1496,15 +1534,27 @@ fn push_wide_weight_decode(source: &mut String, inner: &str, decode_name: &str, 
         let word = format!("w_vec[{}][{}]", byte / 16, (byte % 16) / 4);
         let code = match element_bytes {
             4 => word,
-            width => format!("(({word} >> {}u) & {:#x}u)", (byte % 4) * 8, (1u64 << (width * 8)) - 1),
+            width => format!(
+                "(({word} >> {}u) & {:#x}u)",
+                (byte % 4) * 8,
+                (1u64 << (width * 8)) - 1
+            ),
         };
-        source.push_str(&format!("{inner}w_regs[{element}] = {decode_name}({code});\n"));
+        source.push_str(&format!(
+            "{inner}w_regs[{element}] = {decode_name}({code});\n"
+        ));
     }
 }
 
 /// Narrows `w_regs` into the weight tile through the tile cast, one element per store.
 #[cfg(feature = "metal-tiled-gemm")]
-fn push_wide_weight_narrow_store(source: &mut String, indent: &str, run: u64, block_k: u64, tile_cast: &TileCast) {
+fn push_wide_weight_narrow_store(
+    source: &mut String,
+    indent: &str,
+    run: u64,
+    block_k: u64,
+    tile_cast: &TileCast,
+) {
     let TileCast { open, close, .. } = tile_cast;
     source.push_str(&format!("{indent}{FULL_UNROLL}\n"));
     source.push_str(&format!(
@@ -1566,7 +1616,9 @@ fn push_wide_weight_stage(
     } else {
         format!("(device const uchar *)(in{weight} + row_base)")
     };
-    source.push_str(&format!("{indent}device const uchar *w_run = {run_pointer};\n"));
+    source.push_str(&format!(
+        "{indent}device const uchar *w_run = {run_pointer};\n"
+    ));
     if !fast {
         source.push_str(&format!(
             "{indent}if (w_stride == 1 && k0 + w_part_k + {run} <= u.reduction_total && (((ulong)w_run) & 15ul) == 0ul) {{\n"
@@ -1589,7 +1641,12 @@ fn push_wide_weight_stage(
         ));
         let element_read = if byte_buffer {
             let codes = (0..element_bytes)
-                .map(|byte| format!("((uint)in{weight}[w_element * {element_bytes} + {byte}] << {}u)", byte * 8))
+                .map(|byte| {
+                    format!(
+                        "((uint)in{weight}[w_element * {element_bytes} + {byte}] << {}u)",
+                        byte * 8
+                    )
+                })
                 .collect::<Vec<_>>()
                 .join(" | ");
             format!("{decode_name}({codes})")
@@ -1655,15 +1712,26 @@ fn push_wide_activation_stage(
     let vectors = block_n * block_k / lanes;
     let per_row = block_k / lanes;
     if fast {
-        push_fast_activation_stage(source, other, token_axis, block_n, block_k, per_row, tile_stage);
+        push_fast_activation_stage(
+            source, other, token_axis, block_n, block_k, per_row, tile_stage,
+        );
         return;
     }
     let (head, tail) = if vectors == block_threads {
-        ("        {\n            long vec = tiitg;\n".to_string(), "        }\n")
+        (
+            "        {\n            long vec = tiitg;\n".to_string(),
+            "        }\n",
+        )
     } else if vectors < block_threads {
-        (format!("        if (tiitg < {vectors}) {{\n            long vec = tiitg;\n"), "        }\n")
+        (
+            format!("        if (tiitg < {vectors}) {{\n            long vec = tiitg;\n"),
+            "        }\n",
+        )
     } else {
-        (format!("        for (long vec = tiitg; vec < {vectors}; vec += {block_threads}) {{\n"), "        }\n")
+        (
+            format!("        for (long vec = tiitg; vec < {vectors}; vec += {block_threads}) {{\n"),
+            "        }\n",
+        )
     };
     source.push_str(&head);
     source.push_str(&format!(
@@ -1719,6 +1787,7 @@ fn push_wide_activation_stage(
 #[allow(clippy::too_many_arguments)]
 pub(super) fn push_dense_batched_gemm_body(
     source: &mut String,
+    quantized: &[Option<Codec>],
     node: NodeId,
     output_axes: &[u16],
     rank: usize,
@@ -1726,7 +1795,7 @@ pub(super) fn push_dense_batched_gemm_body(
     element_type: &str,
     weight_binding: &str,
     epilogue_body: &ComposedBody,
-    epilogue_operands: &[(NodeId, Layout, Option<Lookup>)],
+    epilogue_operands: &[BoundOperand],
     metal: &crate::identity::MetalOnlyExtras,
 ) -> Result<(), EmitError> {
     // `metal.tiled_gemm_slim_tgmem` (phase 2) IS wired here -- see
@@ -1870,14 +1939,23 @@ pub(super) fn push_dense_batched_gemm_body(
     let bf16_mma = metal
         .dense_mma_input_layout
         .is_some_and(|layout| layout.same_format(&FloatLayout::BF16));
-    let tile_layout = if bf16_mma { FloatLayout::BF16 } else { FloatLayout::BF32 };
-    let tile_stage = layout_render::hardware_stage_type(&tile_layout).ok_or(EmitError::RenderKindMismatch {
-        node,
-        expected: "dense tile layout with a metal hardware type",
-        found: "dense mma input layout",
-    })?;
+    let tile_layout = if bf16_mma {
+        FloatLayout::BF16
+    } else {
+        FloatLayout::BF32
+    };
+    let tile_stage =
+        layout_render::hardware_stage_type(&tile_layout).ok_or(EmitError::RenderKindMismatch {
+            node,
+            expected: "dense tile layout with a metal hardware type",
+            found: "dense mma input layout",
+        })?;
     let tile_cast = TileCast::for_stage(tile_stage);
-    let (dense_value_cast, dense_value_cast_close, dense_zero_literal) = (tile_cast.open.as_str(), tile_cast.close, tile_cast.zero.as_str());
+    let (dense_value_cast, dense_value_cast_close, dense_zero_literal) = (
+        tile_cast.open.as_str(),
+        tile_cast.close,
+        tile_cast.zero.as_str(),
+    );
     let dense_element_type = tile_stage.scalar;
     let dense_simdgroup_type = tile_stage.matrix();
     let slim_tgmem_active = metal.tiled_gemm_slim_tgmem;
@@ -1909,12 +1987,22 @@ pub(super) fn push_dense_batched_gemm_body(
         "    for (int i = 0; i < {mc_count}; ++i) {{ acc[i] = make_filled_simdgroup_matrix<float, 8>(0.0f); }}\n"
     ));
     let k0_counter_type = if grid2d_active { "int" } else { "long" };
-    let wide_weight = wide_run_plan(weight_binding, weight_codec, block_m, block_k, block_threads, &tile_layout, tile_stage.bytes);
+    let wide_weight = wide_run_plan(
+        weight_binding,
+        weight_codec,
+        block_m,
+        block_k,
+        block_threads,
+        &tile_layout,
+        tile_stage.bytes,
+    );
     let act_vectors = block_n * block_k / ACTIVATION_STAGE_LANES;
     let versioned = wide_weight.is_some() && other_codec.is_none() && act_vectors == block_threads;
     let loop_mark = source.len();
     if versioned {
-        source.push_str(&format!("    for (; k0 < u.reduction_total; k0 += {block_k}) {{\n"));
+        source.push_str(&format!(
+            "    for (; k0 < u.reduction_total; k0 += {block_k}) {{\n"
+        ));
     } else {
         source.push_str(&format!(
             "    for ({k0_counter_type} k0 = 0; k0 < u.reduction_total; k0 += {block_k}) {{\n"
@@ -1922,110 +2010,134 @@ pub(super) fn push_dense_batched_gemm_body(
     }
     if let Some(plan) = wide_weight.as_ref() {
         push_wide_weight_stage(
-            source, plan, false, weight, reduce_dim, feature_axis, block_m, block_k, &tile_cast,
+            source,
+            plan,
+            false,
+            weight,
+            reduce_dim,
+            feature_axis,
+            block_m,
+            block_k,
+            &tile_cast,
         );
     } else {
-    source.push_str(&format!(
-        "        for (long w_row = tiitg; w_row < {block_m}; w_row += {block_threads}) {{\n"
-    ));
-    source.push_str(&format!(
-        "            long w_feat = row_tile * {block_m} + w_row;\n"
-    ));
-    source.push_str("            if (w_feat < feature_extent) {\n");
-    source.push_str(&format!(
+        source.push_str(&format!(
+            "        for (long w_row = tiitg; w_row < {block_m}; w_row += {block_threads}) {{\n"
+        ));
+        source.push_str(&format!(
+            "            long w_feat = row_tile * {block_m} + w_row;\n"
+        ));
+        source.push_str("            if (w_feat < feature_extent) {\n");
+        source.push_str(&format!(
         "                long row_base = u.operand_base[{weight}] + dense_weight_batch_base + w_feat * u.operand_strides[{weight}][{feature_axis}] + k0 * u.operand_strides[{weight}][{reduce_dim}];\n"
     ));
-    // Dense reduce extents carry no super-block-multiple guarantee the way
-    // `PackedRowBlock`'s own `Q4K_BLOCK_ELEMENTS` gate gives the packed path
-    // (`push_tiled_gemm_body`'s own doc names that guarantee explicitly) --
-    // a ragged `u.reduction_total` (not a whole multiple of `block_k`) would
-    // otherwise read `w_k` elements past the operand's real reduce extent on
-    // the last `k0` step. Zero-fill out-of-range k, matching the boundary-
-    // tile mask this same function already applies on `feature_extent`/
-    // `token_extent`. Every guarded global load is issued into `w_regs`
-    // before the first threadgroup store, so the loads are independent of one
-    // another instead of each waiting behind the previous store.
-    source.push_str(&format!(
-        "                {dense_element_type} w_regs[{block_k}];\n"
-    ));
-    source.push_str(&format!(
-        "                long w_stride = u.operand_strides[{weight}][{reduce_dim}];\n"
-    ));
-    source.push_str(&format!("                {FULL_UNROLL}\n"));
-    source.push_str(&format!(
-        "                for (int w_k = 0; w_k < {block_k}; ++w_k) {{\n"
-    ));
-    let weight_read = if bf16_mma && weight_codec == Some(Codec::BFloat16) {
-        format!(
-            "as_type<bfloat>(ushort((ushort)in{weight}[((row_base + (long)w_k * w_stride) * 2)] | ((ushort)in{weight}[((row_base + (long)w_k * w_stride) * 2 + 1)] << 8)))"
-        )
-    } else {
-        format!(
-            "{dense_value_cast}{}{dense_value_cast_close}",
-            operand_read(weight, "(row_base + (long)w_k * w_stride)", weight_codec)
-        )
-    };
-    source.push_str(&format!(
+        // Dense reduce extents carry no super-block-multiple guarantee the way
+        // `PackedRowBlock`'s own `Q4K_BLOCK_ELEMENTS` gate gives the packed path
+        // (`push_tiled_gemm_body`'s own doc names that guarantee explicitly) --
+        // a ragged `u.reduction_total` (not a whole multiple of `block_k`) would
+        // otherwise read `w_k` elements past the operand's real reduce extent on
+        // the last `k0` step. Zero-fill out-of-range k, matching the boundary-
+        // tile mask this same function already applies on `feature_extent`/
+        // `token_extent`. Every guarded global load is issued into `w_regs`
+        // before the first threadgroup store, so the loads are independent of one
+        // another instead of each waiting behind the previous store.
+        source.push_str(&format!(
+            "                {dense_element_type} w_regs[{block_k}];\n"
+        ));
+        source.push_str(&format!(
+            "                long w_stride = u.operand_strides[{weight}][{reduce_dim}];\n"
+        ));
+        source.push_str(&format!("                {FULL_UNROLL}\n"));
+        source.push_str(&format!(
+            "                for (int w_k = 0; w_k < {block_k}; ++w_k) {{\n"
+        ));
+        let weight_read = if bf16_mma && weight_codec == Some(Codec::BFloat16) {
+            format!(
+                "as_type<bfloat>(ushort((ushort)in{weight}[((row_base + (long)w_k * w_stride) * 2)] | ((ushort)in{weight}[((row_base + (long)w_k * w_stride) * 2 + 1)] << 8)))"
+            )
+        } else {
+            format!(
+                "{dense_value_cast}{}{dense_value_cast_close}",
+                operand_read(
+                    quantized,
+                    weight,
+                    "(row_base + (long)w_k * w_stride)",
+                    weight_codec
+                )
+            )
+        };
+        source.push_str(&format!(
         "                    w_regs[w_k] = (k0 + w_k < u.reduction_total) ? {weight_read} : {dense_zero_literal};\n"
     ));
-    source.push_str("                }\n");
-    source.push_str(&format!("                {FULL_UNROLL}\n"));
-    source.push_str(&format!(
-        "                for (int w_k = 0; w_k < {block_k}; ++w_k) {{\n"
-    ));
-    source.push_str(&format!(
-        "                    weight_tile[w_row * {block_k} + w_k] = w_regs[w_k];\n"
-    ));
-    source.push_str("                }\n");
-    source.push_str("            } else {\n");
-    let dense_weight_fill_index = format!("w_row * {block_k} + fill_k");
-    source.push_str(&format!(
+        source.push_str("                }\n");
+        source.push_str(&format!("                {FULL_UNROLL}\n"));
+        source.push_str(&format!(
+            "                for (int w_k = 0; w_k < {block_k}; ++w_k) {{\n"
+        ));
+        source.push_str(&format!(
+            "                    weight_tile[w_row * {block_k} + w_k] = w_regs[w_k];\n"
+        ));
+        source.push_str("                }\n");
+        source.push_str("            } else {\n");
+        let dense_weight_fill_index = format!("w_row * {block_k} + fill_k");
+        source.push_str(&format!(
         "                for (long fill_k = 0; fill_k < {block_k}; ++fill_k) {{ weight_tile[{dense_weight_fill_index}] = {dense_zero_literal}; }}\n"
     ));
-    source.push_str("            }\n");
-    source.push_str("        }\n");
+        source.push_str("            }\n");
+        source.push_str("        }\n");
     }
     if other_codec.is_none() {
         push_wide_activation_stage(
-            source, false, other, token_axis, reduce_dim, block_n, block_k, block_threads, tile_stage, &tile_cast,
+            source,
+            false,
+            other,
+            token_axis,
+            reduce_dim,
+            block_n,
+            block_k,
+            block_threads,
+            tile_stage,
+            &tile_cast,
         );
     } else {
-    source.push_str(&format!(
-        "        for (long idx = tiitg; idx < {act_tile_elems}; idx += {block_threads}) {{\n"
-    ));
-    source.push_str(&format!("            long a_col = idx / {block_k};\n"));
-    source.push_str(&format!("            long a_k = idx % {block_k};\n"));
-    source.push_str(&format!(
-        "            long a_tok = col_tile * {block_n} + a_col;\n"
-    ));
-    source.push_str("            long a_k_global = k0 + a_k;\n");
-    let activation_scalar_type = dense_element_type;
-    source.push_str(&format!(
-        "            {activation_scalar_type} a_value = {dense_zero_literal};\n"
-    ));
-    // Same ragged-K guard as the weight tile load above -- `a_k_global` can
-    // reach `u.reduction_total` on the last `k0` step when the dense reduce
-    // extent is not a whole multiple of `block_k`.
-    source.push_str("            if (a_tok < token_extent && a_k_global < u.reduction_total) {\n");
-    source.push_str(&format!(
+        source.push_str(&format!(
+            "        for (long idx = tiitg; idx < {act_tile_elems}; idx += {block_threads}) {{\n"
+        ));
+        source.push_str(&format!("            long a_col = idx / {block_k};\n"));
+        source.push_str(&format!("            long a_k = idx % {block_k};\n"));
+        source.push_str(&format!(
+            "            long a_tok = col_tile * {block_n} + a_col;\n"
+        ));
+        source.push_str("            long a_k_global = k0 + a_k;\n");
+        let activation_scalar_type = dense_element_type;
+        source.push_str(&format!(
+            "            {activation_scalar_type} a_value = {dense_zero_literal};\n"
+        ));
+        // Same ragged-K guard as the weight tile load above -- `a_k_global` can
+        // reach `u.reduction_total` on the last `k0` step when the dense reduce
+        // extent is not a whole multiple of `block_k`.
+        source.push_str(
+            "            if (a_tok < token_extent && a_k_global < u.reduction_total) {\n",
+        );
+        source.push_str(&format!(
         "                long aoff = u.operand_base[{other}] + dense_other_batch_base + a_tok * u.operand_strides[{other}][{token_axis}] + a_k_global * u.operand_strides[{other}][{reduce_dim}];\n"
     ));
-    if bf16_mma && other_codec == Some(Codec::BFloat16) {
-        source.push_str(&format!(
+        if bf16_mma && other_codec == Some(Codec::BFloat16) {
+            source.push_str(&format!(
             "                a_value = as_type<bfloat>(ushort((ushort)in{other}[aoff * 2] | ((ushort)in{other}[aoff * 2 + 1] << 8)));\n"
         ));
-    } else {
+        } else {
+            source.push_str(&format!(
+                "                a_value = {dense_value_cast}{}{dense_value_cast_close};\n",
+                operand_read(quantized, other, "aoff", other_codec)
+            ));
+        }
+        source.push_str("            }\n");
+        let dense_act_index = format!("a_col * {block_k} + a_k");
         source.push_str(&format!(
-            "                a_value = {dense_value_cast}{}{dense_value_cast_close};\n",
-            operand_read(other, "aoff", other_codec)
+            "            act_tile[{dense_act_index}] = a_value;\n"
         ));
-    }
-    source.push_str("            }\n");
-    let dense_act_index = format!("a_col * {block_k} + a_k");
-    source.push_str(&format!(
-        "            act_tile[{dense_act_index}] = a_value;\n"
-    ));
-    source.push_str("        }\n");
+        source.push_str("        }\n");
     }
     let mma_start = source.len();
     source.push_str("        threadgroup_barrier(mem_flags::mem_threadgroup);\n");
@@ -2079,11 +2191,40 @@ pub(super) fn push_dense_batched_gemm_body(
         push_versioned_k_loop_head(
             source,
             plan,
-            &DenseKLoopShape { weight, other, reduce_dim, feature_axis, token_axis, block_m, block_n, block_k, k0_counter_type },
+            &DenseKLoopShape {
+                weight,
+                other,
+                reduce_dim,
+                feature_axis,
+                token_axis,
+                block_m,
+                block_n,
+                block_k,
+                k0_counter_type,
+            },
         );
-        push_wide_weight_stage(source, plan, true, weight, reduce_dim, feature_axis, block_m, block_k, &tile_cast);
+        push_wide_weight_stage(
+            source,
+            plan,
+            true,
+            weight,
+            reduce_dim,
+            feature_axis,
+            block_m,
+            block_k,
+            &tile_cast,
+        );
         push_wide_activation_stage(
-            source, true, other, token_axis, reduce_dim, block_n, block_k, block_threads, tile_stage, &tile_cast,
+            source,
+            true,
+            other,
+            token_axis,
+            reduce_dim,
+            block_n,
+            block_k,
+            block_threads,
+            tile_stage,
+            &tile_cast,
         );
         source.push_str(&mma);
         source.push_str("        }\n    }\n");
@@ -2151,6 +2292,7 @@ pub(super) fn push_dense_batched_gemm_body(
 #[allow(clippy::too_many_arguments)]
 pub(super) fn push_dense_batched_gemm_body(
     source: &mut String,
+    quantized: &[Option<Codec>],
     node: NodeId,
     output_axes: &[u16],
     rank: usize,
@@ -2158,11 +2300,12 @@ pub(super) fn push_dense_batched_gemm_body(
     element_type: &str,
     weight_binding: &str,
     epilogue_body: &ComposedBody,
-    epilogue_operands: &[(NodeId, Layout, Option<Lookup>)],
+    epilogue_operands: &[BoundOperand],
     metal: &crate::identity::MetalOnlyExtras,
 ) -> Result<(), EmitError> {
     let _ = (
         source,
+        quantized,
         output_axes,
         rank,
         block,
@@ -2378,7 +2521,7 @@ pub(super) fn tiled_gemm_threadgroup_width_with_schedule(
     if packed_row_block(resolved, quantized, knobs).is_some() {
         return Some(crate::sized::PACKED_ROW_BLOCK_SIMDGROUPS * SIMD_WIDTH);
     }
-    if !reduce_is_cooperative(resolved) {
+    if !resolved.reduce_admits_tree {
         return None;
     }
     let BoundOpKind::Reduce {
@@ -2400,7 +2543,9 @@ pub(super) fn tiled_gemm_threadgroup_width_with_schedule(
 pub(super) fn push_packed_row_split_preamble(source: &mut String, k_split: usize) {
     let width = SIMD_WIDTH as usize * k_split;
     source.push_str(&format!("    long output_index = (long)gid / {width};\n"));
-    source.push_str(&format!("    uint sgitg = (gid / {SIMD_WIDTH}u) % {k_split}u;\n"));
+    source.push_str(&format!(
+        "    uint sgitg = (gid / {SIMD_WIDTH}u) % {k_split}u;\n"
+    ));
     source.push_str(&format!("    uint lane = gid % {SIMD_WIDTH}u;\n"));
 }
 
@@ -2551,20 +2696,14 @@ pub(super) fn cooperative_reduce_width(
 /// row-blocked path -- `PACKED_ROW_NSG` with either nsg2 feature on, `1`
 /// otherwise. Two functions, not a `cfg!()` branch inline, so a feature-off
 /// build never references `PACKED_ROW_NSG` from code it does not generate.
-#[cfg(any(
-    feature = "metal-packed-row-nsg2",
-    feature = "metal-q4_0-native"
-))]
+#[cfg(any(feature = "metal-packed-row-nsg2", feature = "metal-q4_0-native"))]
 pub(super) fn packed_row_nsg_factor() -> u64 {
     PACKED_ROW_NSG as u64
 }
 
 /// The nsg2-features-off arm: nsg widening never engages, so the factor is
 /// always `1` -- see [`packed_row_nsg_factor`]'s feature-on twin.
-#[cfg(not(any(
-    feature = "metal-packed-row-nsg2",
-    feature = "metal-q4_0-native"
-)))]
+#[cfg(not(any(feature = "metal-packed-row-nsg2", feature = "metal-q4_0-native")))]
 pub(super) fn packed_row_nsg_factor() -> u64 {
     1
 }
@@ -2585,7 +2724,7 @@ pub(super) fn push_cooperative_reduce_body(
     numeric_policy: NumericPolicy,
     element_type: &str,
     epilogue_body: &ComposedBody,
-    epilogue_operands: &[(NodeId, Layout, Option<Lookup>)],
+    epilogue_operands: &[BoundOperand],
     is_broadcast_epilogue: bool,
     knobs: &EmitKnobs,
     expert_source_mode: bool,
@@ -2605,7 +2744,8 @@ pub(super) fn push_cooperative_reduce_body(
     // `output_index` nor `lane` the way the row-blocked path below does, see
     // `kernel_cache_key`'s own comment for why the two are mutually
     // exclusive by construction.
-    if let Some(block) = tiled_gemm_block(resolved, quantized, reduce_op, init, output_axes, knobs) {
+    if let Some(block) = tiled_gemm_block(resolved, quantized, reduce_op, init, output_axes, knobs)
+    {
         if is_expert_grouped(&block) {
             push_expert_grouped_gemm_body(
                 source,
@@ -2646,15 +2786,17 @@ pub(super) fn push_cooperative_reduce_body(
         knobs,
     ) {
         let operand_types = elementwise_operand_types(resolved, knobs)?;
-        let weight_binding = operand_binding_type(quantized[block.weight], operand_types[block.weight]);
+        let weight_binding =
+            operand_binding_type(quantized[block.weight], operand_types[block.weight]);
         push_dense_batched_gemm_body(
             source,
+            quantized,
             resolved.node,
             output_axes,
             rank,
             &block,
             element_type,
-            weight_binding,
+            &weight_binding,
             epilogue_body,
             epilogue_operands,
             metal,
@@ -2839,8 +2981,8 @@ pub(super) fn push_cooperative_reduce_body(
         // practice; forced off here rather than relied upon so a future
         // packed operand slipping past that gate still falls through to the
         // supported loop instead of silently skipping the epilogue write.
-        let tiled =
-            !is_broadcast_epilogue && q4k_super_block_tiled(resolved, quantized, reduce_dims, knobs);
+        let tiled = !is_broadcast_epilogue
+            && q4k_super_block_tiled(resolved, quantized, reduce_dims, knobs);
         if tiled {
             let weight = packed[0];
             for (index, gather_slot) in gather_slots.iter().copied().enumerate().take(operand_count)
@@ -2998,7 +3140,7 @@ pub(super) fn push_cooperative_reduce_body(
             for (index, &codec) in quantized.iter().enumerate() {
                 source.push_str(&format!(
                     "        scratch[{index}] = {};\n",
-                    operand_read(index, &format!("walk{index}"), codec)
+                    operand_read(quantized, index, &format!("walk{index}"), codec)
                 ));
             }
             let value_expr =
@@ -3078,7 +3220,7 @@ pub(super) fn push_cooperative_reduce_body(
     for (index, &codec) in quantized.iter().enumerate() {
         source.push_str(&format!(
             "        scratch[{index}] = {};\n",
-            operand_read(index, &format!("off{index}"), codec)
+            operand_read(quantized, index, &format!("off{index}"), codec)
         ));
     }
     let value_expr = push_body_steps(source, resolved.element_body(), "        ", element_type);
@@ -3148,7 +3290,7 @@ pub(super) fn push_cooperative_reduce_tail(
     element_type: &str,
     output_rank: usize,
     epilogue_body: &ComposedBody,
-    epilogue_operands: &[(NodeId, Layout, Option<Lookup>)],
+    epilogue_operands: &[BoundOperand],
     reduce_dims: &[u16],
     is_broadcast_epilogue: bool,
 ) -> Result<(), EmitError> {
@@ -3322,7 +3464,7 @@ pub(super) fn push_broadcast_epilogue_write(
     reduce_dims: &[u16],
     width: u64,
     epilogue_body: &ComposedBody,
-    epilogue_operands: &[(NodeId, Layout, Option<Lookup>)],
+    epilogue_operands: &[BoundOperand],
     element_type: &str,
     reduced_expr: &str,
 ) {
@@ -3479,7 +3621,12 @@ fn push_batched_accumulate_loop(
         "            bool in_range = (r + slot * {width}) < total_r;\n"
     ));
     for index in 0..operand_count {
-        let read = operand_read(index, &format!("walk{index} + slot * advance{index}"), None);
+        let read = operand_read(
+            &[],
+            index,
+            &format!("walk{index} + slot * advance{index}"),
+            None,
+        );
         source.push_str(&format!(
             "            batch[slot][{index}] = in_range ? {read} : ({element_type})0;\n"
         ));
@@ -3536,7 +3683,7 @@ fn push_batched_accumulate_loop(
 pub(super) fn broadcast_epilogue_prefetch_unroll(
     reduce_dims: &[u16],
     epilogue_body: &ComposedBody,
-    epilogue_operands: &[(NodeId, Layout, Option<Lookup>)],
+    epilogue_operands: &[BoundOperand],
 ) -> Option<u64> {
     let unroll = crate::sized::COOPERATIVE_REDUCE_UNROLL;
     let applies = unroll > 1
@@ -3544,7 +3691,7 @@ pub(super) fn broadcast_epilogue_prefetch_unroll(
         && !reduce_epilogue_is_identity(epilogue_body, epilogue_operands)
         && epilogue_operands
             .iter()
-            .all(|(_, _, lookup)| lookup.is_none());
+            .all(|(_, _, lookup, _)| lookup.is_none());
     if !applies {
         return None;
     }
@@ -3557,10 +3704,7 @@ pub(super) fn broadcast_epilogue_prefetch_unroll(
 /// every operand that varies along the reduce axis and is the first mention of
 /// its data. A later mention of the same data (see [`operand_aliases`]) reads
 /// the first one's `epi_scratch` slot instead of holding a second copy.
-fn prefetch_loaded_operands(
-    reduce_dims: &[u16],
-    epilogue_operands: &[(NodeId, Layout, Option<Lookup>)],
-) -> Vec<usize> {
+fn prefetch_loaded_operands(reduce_dims: &[u16], epilogue_operands: &[BoundOperand]) -> Vec<usize> {
     let aliases = operand_aliases(epilogue_operands);
     (0..epilogue_operands.len())
         .filter(|&index| aliases[index] == index)
@@ -3572,7 +3716,7 @@ fn push_epilogue_scratch_and_invariant_reads(
     source: &mut String,
     rank: usize,
     reduce_dims: &[u16],
-    epilogue_operands: &[(NodeId, Layout, Option<Lookup>)],
+    epilogue_operands: &[BoundOperand],
     element_type: &str,
 ) {
     let operand_count = epilogue_operands.len();
@@ -3648,7 +3792,7 @@ pub(super) fn push_broadcast_epilogue_preload(
     reduce_dims: &[u16],
     width: u64,
     epilogue_body: &ComposedBody,
-    epilogue_operands: &[(NodeId, Layout, Option<Lookup>)],
+    epilogue_operands: &[BoundOperand],
     element_type: &str,
 ) {
     let Some(unroll) =
@@ -3787,14 +3931,7 @@ pub(super) fn render_scan(
     push_gather_uniform_fields(&mut source, gather_count, rank_len);
     source.push_str("};\n\n");
 
-    kernel_signature(
-        &mut source,
-        quantized,
-        0,
-        gather_count,
-        entry,
-        element_type,
-    );
+    kernel_signature(&mut source, quantized, 0, gather_count, entry, element_type);
     source.push_str("    if ((long)gid >= u.outer_total) { return; }\n");
 
     if outer_rank > 0 {
@@ -3863,7 +4000,12 @@ pub(super) fn render_scan(
             ));
             source.push_str(&format!(
                 "        scratch[{index}] = {};\n",
-                operand_read(index, &format!("read_off{index}"), quantized[index])
+                operand_read(
+                    quantized,
+                    index,
+                    &format!("read_off{index}"),
+                    quantized[index]
+                )
             ));
             source.push_str(&format!(
                 "        gather_running{index} += u.gather_index_strides[{slot}][{last_dim}];\n"
@@ -3871,7 +4013,12 @@ pub(super) fn render_scan(
         } else {
             source.push_str(&format!(
                 "        scratch[{index}] = {};\n",
-                operand_read(index, &format!("running{index}"), quantized[index])
+                operand_read(
+                    quantized,
+                    index,
+                    &format!("running{index}"),
+                    quantized[index]
+                )
             ));
         }
         source.push_str(&format!(
@@ -3943,12 +4090,26 @@ struct DenseKLoopShape {
 /// covers the slow steps and the ragged tail.
 #[cfg(feature = "metal-tiled-gemm")]
 fn push_versioned_k_loop_head(source: &mut String, plan: &WideRunPlan, shape: &DenseKLoopShape) {
-    let DenseKLoopShape { weight, other, reduce_dim, feature_axis, token_axis, block_m, block_n, block_k, k0_counter_type } = *shape;
+    let DenseKLoopShape {
+        weight,
+        other,
+        reduce_dim,
+        feature_axis,
+        token_axis,
+        block_m,
+        block_n,
+        block_k,
+        k0_counter_type,
+    } = *shape;
     let element_bytes = plan.element_bytes;
     let weight_origin = if plan.byte_buffer {
-        format!("in{weight} + (u.operand_base[{weight}] + dense_weight_batch_base) * {element_bytes}")
+        format!(
+            "in{weight} + (u.operand_base[{weight}] + dense_weight_batch_base) * {element_bytes}"
+        )
     } else {
-        format!("(device const uchar *)(in{weight} + u.operand_base[{weight}] + dense_weight_batch_base)")
+        format!(
+            "(device const uchar *)(in{weight} + u.operand_base[{weight}] + dense_weight_batch_base)"
+        )
     };
     source.push_str(&format!(
         "    bool w_fast = u.operand_strides[{weight}][{reduce_dim}] == 1 && (row_tile + 1) * {block_m} <= feature_extent && (((ulong)({weight_origin})) & 15ul) == 0ul && ((u.operand_strides[{weight}][{feature_axis}] * {element_bytes}) & 15) == 0;\n"

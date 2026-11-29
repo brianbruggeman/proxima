@@ -237,7 +237,8 @@ fn config(context: usize) -> ServingConfig<'static> {
         ubatch_size: BATCH,
         numeric_policy: defaults
             .numeric_policy
-            .with_activation_quantization(quantization_enabled()),
+            .with_activation_quantization(quantization_enabled())
+            .with_input_rounding(quantization_enabled()),
         prompt_cache: PromptCacheConfig::off(),
         ..defaults
     }

@@ -21,6 +21,7 @@
 
 use proxima_gguf::GgmlType;
 use proxima_gguf::quant::dispatch;
+use proxima_numeric::decode_blocks;
 
 /// One codec, its fixture block bytes, and the incumbent's expected `f32` bit patterns.
 struct Case {
@@ -101,6 +102,30 @@ fn assert_matches_the_incumbent(case: &Case) {
         first_mismatch.map(|index| decoded[index]),
         first_mismatch.map(|index| expected_bits[index]),
     );
+}
+
+#[test]
+fn the_block_walker_matches_the_llama_cpp_reference_for_every_case() {
+    let mut differing = 0;
+    for case in &CASES {
+        let format = case
+            .wire
+            .numeric_format()
+            .expect("the wire type names a format");
+        let mut values = vec![0.0; case.blocks * 256];
+        let blocks = decode_blocks(&format, case.bytes, &mut values).expect("whole blocks decode");
+        assert_eq!(blocks, case.blocks, "{}: block count", case.name);
+        differing += values
+            .iter()
+            .zip(expected(case))
+            .filter(|(ours, theirs)| ours.to_bits() != *theirs)
+            .count();
+    }
+    eprintln!(
+        "walker vs llama.cpp iq vectors: {} cases, {differing} elements differ",
+        CASES.len()
+    );
+    assert_eq!(differing, 0);
 }
 
 #[test]

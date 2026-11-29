@@ -1,4 +1,3 @@
-use alloc::collections::BTreeMap;
 
 use proxima_numeric::float_layout::{
     FloatLayout, NAMED_LAYOUTS, NanPolicy, SignEncoding, Specials,
@@ -70,7 +69,7 @@ fn negate_bound(layout: FloatLayout) -> BoundOp {
 }
 
 fn cuda_source(layout: FloatLayout) -> String {
-    emit_cuda(&negate_bound(layout), &BTreeMap::new())
+    emit_cuda(&negate_bound(layout))
         .expect("a float layout emits CUDA without a typed rejection")
         .source
 }
@@ -92,7 +91,7 @@ fn wgsl_source(layout: FloatLayout) -> String {
         shader_f16: true,
         ..WgslCaps::default()
     };
-    emit_wgsl(&negate_bound(layout), caps, &BTreeMap::new())
+    emit_wgsl(&negate_bound(layout), caps)
         .expect("a float layout emits WGSL without a typed rejection")
         .source
 }
@@ -128,8 +127,8 @@ fn e4m3fn_lowerers_reserve_only_the_top_nan_code() {
 fn cuda_and_wgsl_refuse_layouts_wider_than_the_generic_codec() {
     let wide = negate_bound(FloatLayout::F64);
 
-    assert!(emit_cuda(&wide, &BTreeMap::new()).is_err());
-    assert!(emit_wgsl(&wide, WgslCaps::default(), &BTreeMap::new()).is_err());
+    assert!(emit_cuda(&wide).is_err());
+    assert!(emit_wgsl(&wide, WgslCaps::default()).is_err());
 }
 
 #[test]
@@ -278,9 +277,7 @@ fn float_layout_cuda_native_types_chosen_by_fields() {
 fn float_layout_wgsl_native_types_chosen_by_fields() {
     let without_f16 = emit_wgsl(
         &negate_bound(BINARY16_BY_FIELDS),
-        WgslCaps::default(),
-        &BTreeMap::new(),
-    );
+        WgslCaps::default(),    );
 
     assert!(wgsl_source(BINARY16_BY_FIELDS).starts_with("enable f16;\n"));
     assert!(!wgsl_source(BRAIN16_BY_FIELDS).contains("enable f16"));

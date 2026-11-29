@@ -14,6 +14,8 @@
 #![cfg(all(feature = "metal", feature = "metal-grouped-gemm", target_os = "macos"))]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+mod fixture_format;
+
 use omega::MetalError;
 use omega::msl::GroupedGemmFormats;
 use proxima_gguf::quant::q8_0::{BLOCK_BYTES, QK8_0, dequantize, quantize};
@@ -654,10 +656,10 @@ mod iq4_xs_binding_origin {
     fn emitted_source(shape: &Shape) -> String {
         let (program, output) = program(shape, false);
         let shapes = proxima_tensor::infer(&program, &[]).expect("the program infers");
-        let packed: omega::PackedOperands = [(NodeId(0), Codec::Iq4Xs)].into_iter().collect();
         let bound = proxima_tensor::bind(&program, &shapes, &[output], NumericPolicy::default()).expect("the program binds");
+        let bound: Vec<_> = bound.into_iter().map(|op| fixture_format::reading_packed(op, NodeId(0), Codec::Iq4Xs)).collect();
         let resolved = bound.iter().find(|op| op.node == output).expect("the reduce node is bound");
-        omega::emit(resolved, &packed, NumericPolicy::default()).expect("the grouped kernel emits").source
+        omega::emit(resolved, NumericPolicy::default()).expect("the grouped kernel emits").source
     }
 
     fn assert_source_has_both_tile_loops(source: &str) {

@@ -11,13 +11,17 @@
 // test fixtures: expect() and unwrap() carry the failure message
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-use std::collections::BTreeMap;
+mod fixture_format;
+
 use std::process::Command;
 
 use omega::msl::Grid2DForm;
 use omega::{Codec, Kernel};
-use proxima_tensor::{BoundOp, BoundOpKind, Extent, IndexMap, Keep, Layout, NodeId, Op, Reduce, ReduceInit, ScalarOp, append, bind, infer, map};
 use proxima_numeric::{DType, NumericPolicy};
+use proxima_tensor::{
+    BoundOp, BoundOpKind, Extent, IndexMap, Keep, Layout, NodeId, Op, Reduce, ReduceInit, ScalarOp,
+    append, bind, infer, map,
+};
 
 fn terminal(program: &[Op]) -> NodeId {
     NodeId((program.len() - 1) as u32)
@@ -72,14 +76,9 @@ fn bound_of(program: &[Op]) -> BoundOp {
     .expect("one bound op")
 }
 
-fn emit_flat(
-    label: &str,
-    bound: &BoundOp,
-    packed: &BTreeMap<NodeId, Codec>,
-    policy: NumericPolicy,
-) -> Kernel {
-    let kernel = omega::emit(bound, packed, policy)
-        .unwrap_or_else(|error| panic!("{label}: emit failed: {error}"));
+fn emit_flat(label: &str, bound: &BoundOp, policy: NumericPolicy) -> Kernel {
+    let kernel =
+        omega::emit(bound, policy).unwrap_or_else(|error| panic!("{label}: emit failed: {error}"));
     assert!(
         kernel.grid.threads > u64::from(u32::MAX),
         "{label}: the fixture must pass u32::MAX threads, got {}",
@@ -99,10 +98,12 @@ fn position_only(kind: BoundOpKind) -> BoundOp {
         dtype: DType::FLOAT32,
         extents: vec![70_000, 70_000],
         kind,
+        reduce_admits_tree: false,
+        reduce_folds_as_tree: false,
     }
 }
 
-fn layouts(count: u32) -> Vec<(NodeId, Layout, Option<proxima_tensor::Lookup>)> {
+fn layouts(count: u32) -> Vec<proxima_tensor::BoundOperand> {
     (0..count)
         .map(|index| {
             (
@@ -111,6 +112,7 @@ fn layouts(count: u32) -> Vec<(NodeId, Layout, Option<proxima_tensor::Lookup>)> 
                     base: 0,
                     strides: vec![1].into(),
                 },
+                None,
                 None,
             )
         })
@@ -137,7 +139,7 @@ fn elementwise_tanh_2d() -> BoundOp {
 /// keeps it off the packed tiled GEMM with `PROXIMA_TILED_GEMM_DISABLE=f16`
 /// and off the dense tiled GEMM with `PROXIMA_TILED_GEMM_DENSE=0`, scoped to
 /// this emit so the dense batched-scores fixture keeps the dense flat form.
-fn per_layer_projection() -> (BoundOp, BTreeMap<NodeId, Codec>) {
+fn per_layer_projection() -> BoundOp {
     let mut program = Vec::new();
     let weights = input(&mut program, DType::FLOAT16, &[8960, 1536]);
     let activations = input(&mut program, DType::FLOAT32, &[1873, 1536]);
@@ -163,7 +165,7 @@ fn per_layer_projection() -> (BoundOp, BTreeMap<NodeId, Codec>) {
     );
     let bound = bound_of(&program);
     let weight = bound.operands()[0].0;
-    (bound, BTreeMap::from([(weight, Codec::Float16)]))
+    fixture_format::reading_packed(bound, weight, Codec::Float16)
 }
 
 fn serial_maximum_over_a_pair() -> BoundOp {
@@ -194,7 +196,7 @@ fn scan_over_lines() -> BoundOp {
     bound_of(&program)
 }
 
-fn tiled_q4k_gemm() -> (BoundOp, BTreeMap<NodeId, Codec>) {
+fn tiled_q4k_gemm() -> BoundOp {
     let mut program = Vec::new();
     let lhs = input(&mut program, DType::FLOAT32, &[300_000, 256]);
     let rhs = input(&mut program, DType::FLOAT32, &[256, 4_000_000]);
@@ -220,10 +222,10 @@ fn tiled_q4k_gemm() -> (BoundOp, BTreeMap<NodeId, Codec>) {
     );
     let bound = bound_of(&program);
     let weight = bound.operands()[0].0;
-    (bound, BTreeMap::from([(weight, Codec::Q4K)]))
+    fixture_format::reading_packed(bound, weight, Codec::Q4K)
 }
 
-fn packed_row_q4k_matvec(rows: u32) -> (BoundOp, BTreeMap<NodeId, Codec>) {
+fn packed_row_q4k_matvec(rows: u32) -> BoundOp {
     let mut program = Vec::new();
     let weights = input(&mut program, DType::FLOAT32, &[rows, 256]);
     let activation = input(&mut program, DType::FLOAT32, &[1, 256]);
@@ -249,7 +251,7 @@ fn packed_row_q4k_matvec(rows: u32) -> (BoundOp, BTreeMap<NodeId, Codec>) {
     );
     let bound = bound_of(&program);
     let weight = bound.operands()[0].0;
-    (bound, BTreeMap::from([(weight, Codec::Q4K)]))
+    fixture_format::reading_packed(bound, weight, Codec::Q4K)
 }
 
 fn dense_batched_scores() -> BoundOp {
@@ -296,6 +298,8 @@ fn gated_delta_net() -> BoundOp {
             inv_sqrt_key_dim: 0.5,
             state_out: NodeId(7),
         },
+        reduce_admits_tree: false,
+        reduce_folds_as_tree: false,
     }
 }
 
@@ -318,6 +322,7 @@ fn cached_softmax_weights() -> BoundOp {
                     strides: stride.into(),
                 },
                 None,
+                None,
             )
         })
         .collect();
@@ -336,6 +341,8 @@ fn cached_softmax_weights() -> BoundOp {
             attention_rows,
             head_dim,
         },
+        reduce_admits_tree: false,
+        reduce_folds_as_tree: false,
     }
 }
 
@@ -356,9 +363,12 @@ fn cached_attention(query_groups: u64, new_key_rows: u64) -> BoundOp {
             scale: 0.5,
             cached_lower_inclusive: i64::MIN,
             new_upper_inclusive: 0,
-                arithmetic: proxima_tensor::CachedAttentionArithmetic::OnlineF32,
-                attention_sink: false, planes: proxima_tensor::bind::ScorePlanes::Paired,
+            arithmetic: proxima_tensor::CachedAttentionArithmetic::OnlineF32,
+            attention_sink: false,
+            planes: proxima_tensor::bind::ScorePlanes::Paired,
         },
+        reduce_admits_tree: false,
+        reduce_folds_as_tree: false,
     }
 }
 
@@ -417,6 +427,7 @@ fn round_batched_gathered_matmul(round_count: u32) -> BoundOp {
         dtype,
         extents,
         kind,
+        ..
     } = gathered;
     let BoundOpKind::Reduce {
         element_body,
@@ -437,7 +448,7 @@ fn round_batched_gathered_matmul(round_count: u32) -> BoundOp {
     };
     let route_node = operands
         .iter()
-        .find_map(|(_, _, lookup)| lookup.as_ref().map(|lookup| lookup.indices))
+        .find_map(|(_, _, lookup, _)| lookup.as_ref().map(|lookup| lookup.indices))
         .expect("the gathered operand names its route");
     let mut wide_extents = extents;
     wide_extents[0] = 20_000_000;
@@ -462,38 +473,33 @@ fn round_batched_gathered_matmul(round_count: u32) -> BoundOp {
             round_routes: vec![route_node; round_count as usize],
             round_outputs: vec![node; round_count as usize],
         },
+        reduce_admits_tree: false,
+        reduce_folds_as_tree: false,
     }
 }
 
 fn flat_kernels() -> Vec<(&'static str, Kernel)> {
-    let none = BTreeMap::new();
     let default_policy = NumericPolicy::default();
-    let (projection, projection_codecs) = per_layer_projection();
-    let (tiled, tiled_codecs) = tiled_q4k_gemm();
-    let (packed_even, packed_even_codecs) = packed_row_q4k_matvec(4_000_000_000);
-    let (packed_odd, packed_odd_codecs) = packed_row_q4k_matvec(4_000_000_004);
+    let projection = per_layer_projection();
+    let tiled = tiled_q4k_gemm();
+    let packed_even = packed_row_q4k_matvec(4_000_000_000);
+    let packed_odd = packed_row_q4k_matvec(4_000_000_004);
     let kernels = vec![
         (
             "iota",
-            emit_flat(
-                "iota",
-                &position_only(BoundOpKind::Iota),
-                &none,
-                default_policy,
-            ),
+            emit_flat("iota", &position_only(BoundOpKind::Iota), default_policy),
         ),
         (
             "constant",
             emit_flat(
                 "constant",
                 &position_only(BoundOpKind::Constant { value: 1.5 }),
-                &none,
                 default_policy,
             ),
         ),
         (
             "elementwise",
-            emit_flat("elementwise", &elementwise_tanh_2d(), &none, default_policy),
+            emit_flat("elementwise", &elementwise_tanh_2d(), default_policy),
         ),
         (
             "cooperative reduce",
@@ -501,7 +507,6 @@ fn flat_kernels() -> Vec<(&'static str, Kernel)> {
                 emit_flat(
                     "cooperative reduce",
                     &projection,
-                    &projection_codecs,
                     NumericPolicy::llama_relaxed(),
                 )
             }),
@@ -511,73 +516,54 @@ fn flat_kernels() -> Vec<(&'static str, Kernel)> {
             emit_flat(
                 "serial reduce",
                 &serial_maximum_over_a_pair(),
-                &none,
                 default_policy,
             ),
         ),
         (
             "scan",
-            emit_flat("scan", &scan_over_lines(), &none, default_policy),
+            emit_flat("scan", &scan_over_lines(), default_policy),
         ),
         (
             "tiled gemm",
-            emit_flat("tiled gemm", &tiled, &tiled_codecs, default_policy),
+            emit_flat("tiled gemm", &tiled, default_policy),
         ),
         (
             "dense batched gemm",
             emit_flat(
                 "dense batched gemm",
                 &dense_batched_scores(),
-                &none,
                 default_policy,
             ),
         ),
         (
             "gated delta net",
-            emit_flat("gated delta net", &gated_delta_net(), &none, default_policy),
+            emit_flat("gated delta net", &gated_delta_net(), default_policy),
         ),
         (
             "cached softmax weights",
             emit_flat(
                 "cached softmax weights",
                 &cached_softmax_weights(),
-                &none,
                 default_policy,
             ),
         ),
         (
             "packed row-blocked, groups divide the pinned width",
-            emit_flat(
-                "packed row even",
-                &packed_even,
-                &packed_even_codecs,
-                default_policy,
-            ),
+            emit_flat("packed row even", &packed_even, default_policy),
         ),
         (
             "packed row-blocked, odd group count falls back to one simdgroup",
-            emit_flat(
-                "packed row odd",
-                &packed_odd,
-                &packed_odd_codecs,
-                default_policy,
-            ),
+            emit_flat("packed row odd", &packed_odd, default_policy),
         ),
         (
             "cached attention, per-query-head grid",
-            emit_flat(
-                "cached attention",
-                &cached_attention(1, 8),
-                &none,
-                default_policy,
-            ),
+            emit_flat("cached attention", &cached_attention(1, 8), default_policy),
         ),
         (
             "cached attention, four query groups sharing a threadgroup",
             emit_flat(
                 "cached attention groups",
                 &cached_attention(4, 1_000_000),
-                &none,
                 default_policy,
             ),
         ),
@@ -590,7 +576,6 @@ fn flat_kernels() -> Vec<(&'static str, Kernel)> {
             emit_flat(
                 "round-batched reduce",
                 &round_batched_gathered_matmul(3),
-                &none,
                 default_policy,
             ),
         ));
@@ -662,14 +647,14 @@ fn launch_width(label: &str, kernel: &Kernel) -> u64 {
 #[test]
 fn the_packed_row_fixtures_take_the_launch_widths_their_labels_name() {
     let default_policy = NumericPolicy::default();
-    let (even, even_codecs) = packed_row_q4k_matvec(4_000_000_000);
-    let (odd, odd_codecs) = packed_row_q4k_matvec(4_000_000_004);
+    let even = packed_row_q4k_matvec(4_000_000_000);
+    let odd = packed_row_q4k_matvec(4_000_000_004);
 
     let (even_kernel, odd_kernel) =
         temp_env::with_var("PROXIMA_TILED_GEMM_GRID2D", Some("0"), || {
             (
-                emit_flat("packed row even", &even, &even_codecs, default_policy),
-                emit_flat("packed row odd", &odd, &odd_codecs, default_policy),
+                emit_flat("packed row even", &even, default_policy),
+                emit_flat("packed row odd", &odd, default_policy),
             )
         });
 

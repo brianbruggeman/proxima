@@ -35,6 +35,8 @@
 ))]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+mod fixture_format;
+
 use proxima_tensor::{Extent, IndexMap, Keep, NodeId, Op, Reduce, ReduceInit, ScalarOp, append, projection};
 use proxima_numeric::{DType, NumericPolicy};
 
@@ -134,22 +136,28 @@ fn single_activation_row_q4k_matvec_emits_byte_identical_msl_to_the_pre_fold_bod
 
     let (program, sum) = matmul_program(TOKENS as u32, IN_DIM as u32, OUT_ROWS as u32);
     let shapes = proxima_tensor::infer(&program, &[]).expect("the synthetic program infers");
-    let packed_operands: omega::PackedOperands =
-        [(NodeId(0), omega::Codec::Q4K)].into_iter().collect();
-    let mut bound = proxima_tensor::bind(&program, &shapes, &[sum], NumericPolicy::default())
+    let bound = proxima_tensor::bind(&program, &shapes, &[sum], NumericPolicy::default())
         .expect("the synthetic program binds");
-    proxima_tensor::correct_packed_matmul_layouts(&mut bound, &[NodeId(0)].into_iter().collect());
+    let mut bound: Vec<_> = bound
+        .into_iter()
+        .map(|op| fixture_format::reading_packed(op, NodeId(0), omega::Codec::Q4K))
+        .collect();
+    proxima_tensor::correct_packed_matmul_layouts(&mut bound);
     let resolved = bound
         .iter()
         .find(|op| op.node == sum)
         .expect("the reduce node is bound");
     let kernel = omega::emit(
         resolved,
-        &packed_operands,
         proxima_numeric::NumericPolicy::default(),
     )
     .expect("the synthetic program emits");
 
+    if std::env::var_os("OMEGA_REGENERATE_PACKED_ROW_S1").is_some() {
+        let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/packed_row_blocked_s1_q4k.msl");
+        std::fs::write(&path, &kernel.source).expect("fixture rewrites");
+        return;
+    }
     let expected = include_str!("fixtures/packed_row_blocked_s1_q4k.msl");
     assert_eq!(
         kernel.source, expected,

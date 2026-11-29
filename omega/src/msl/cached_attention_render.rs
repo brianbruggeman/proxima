@@ -1,3 +1,9 @@
+#[cfg(any(
+    test,
+    feature = "test-support",
+    all(feature = "metal", target_os = "macos")
+))]
+use super::signature_tokens_prelude::resolve_preamble_splices;
 use proxima_numeric::float_layout::FloatLayout;
 use proxima_tensor::bind::ScorePlanes;
 
@@ -93,8 +99,8 @@ const CACHED_KV_OPERANDS: [usize; 3] = [2, 3, 6];
 /// Classifies a cached attention bind's operand codecs: `None` when every
 /// operand is a plain buffer (every kernel form reads this), or a uniform
 /// Float16/BFloat16/BFloat8 cache triple (the decode split and the row-tiled kernel read all three), an
-/// error for any other packing. `quantized` is `operand_codecs`'
-/// answer; entries past its end count as plain, so a hand-built bind with no
+/// error for any other packing. `quantized` is the op's
+/// `operand_formats()`; entries past its end count as plain, so a hand-built bind with no
 /// packed operands passes `&[]`.
 pub(super) fn cached_attention_kv_codec(
     node: NodeId,
@@ -1062,7 +1068,7 @@ pub(crate) fn emit_cached_attention_merge_with_schedule(
         })
         .unwrap_or(0);
     let grid = merge_grid(resolved.node, total_elements)?;
-    let source = widen_for_grid(resolved.node, source, grid.grid2d)?;
+    let source = resolve_preamble_splices(widen_for_grid(resolved.node, source, grid.grid2d)?);
     Ok(Some(Kernel {
         source,
         entry,

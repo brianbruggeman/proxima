@@ -2,23 +2,24 @@ use std::collections::BTreeSet;
 
 use super::attn_golden_tests::{attention_op, attention_rows_op};
 #[cfg(feature = "metal-attn-variants")]
-use super::cached_attention_flash_tiled::{flash_admission, flash_admission_within, flash_threadgroup_bytes_within};
+use super::cached_attention_flash_tiled::{
+    flash_admission, flash_admission_within, flash_threadgroup_bytes_within,
+};
 #[cfg(feature = "metal-attn-variants")]
 use super::flash_refusal::FlashRefusal;
 use super::*;
+use crate::fixture_format::reading_packed;
 
 /// emits with the 64-bit index text, which the kernel-structure assertions below read; the 32-bit
 /// narrowing of the same kernel is pinned by `index_narrowing_tests`.
 #[cfg(feature = "metal-attn-variants")]
 fn emit_variant_wide(
     op: &BoundOp,
-    packed: &PackedOperands,
     policy: NumericPolicy,
     variant: AttentionVariant,
 ) -> Result<Kernel, EmitError> {
     emit_with_attention_variant_and_knobs(
         op,
-        packed,
         policy,
         variant,
         &EmitKnobs::default().with_coord_index32(false),
@@ -28,25 +29,19 @@ fn emit_variant_wide(
 #[cfg(feature = "metal-attn-variants")]
 fn inspect_variant_wide(
     op: &BoundOp,
-    packed: &PackedOperands,
     policy: NumericPolicy,
     variant: AttentionVariant,
 ) -> Result<AttentionDispatchManifest, EmitError> {
     inspect_attention_variant_and_knobs(
         op,
-        packed,
         policy,
         variant,
         &EmitKnobs::default().with_coord_index32(false),
     )
 }
 
-fn emit_wide(
-    op: &BoundOp,
-    packed: &PackedOperands,
-    policy: NumericPolicy,
-) -> Result<Kernel, EmitError> {
-    emit_with_knobs(op, packed, policy, &EmitKnobs::default().with_coord_index32(false))
+fn emit_wide(op: &BoundOp, policy: NumericPolicy) -> Result<Kernel, EmitError> {
+    emit_with_knobs(op, policy, &EmitKnobs::default().with_coord_index32(false))
 }
 
 #[cfg(feature = "metal-attn-variants")]
@@ -55,7 +50,7 @@ fn card_12_variant_config_defaults_preserve_the_legacy_axes() {
     assert_eq!(
         AttentionVariant::default(),
         AttentionVariant {
-            kv_storage: AttentionKvStorage::F32,
+            kv_storage: Some(Codec::default()),
             mma_precision: AttentionMmaPrecision::Legacy,
             kv_reuse: AttentionKvReuse::Legacy,
             tile_height: AttentionTileHeight::Legacy,
@@ -72,7 +67,7 @@ fn card_12_variant_config_defaults_preserve_the_legacy_axes() {
 #[test]
 fn card_12_variant_config_stores_each_axis_independently() {
     let selected = AttentionVariant {
-        kv_storage: AttentionKvStorage::Bf8,
+        kv_storage: Codec::ALL.first().copied(),
         mma_precision: AttentionMmaPrecision::F16,
         kv_reuse: AttentionKvReuse::SharedK,
         tile_height: AttentionTileHeight::Rows8,
@@ -85,7 +80,8 @@ fn card_12_variant_config_stores_each_axis_independently() {
     let root_export: crate::AttentionVariant = selected;
     assert_eq!(root_export, selected);
     assert_eq!(selected.decomposition, AttentionDecomposition::Flash);
-    assert_eq!(selected.kv_storage, AttentionKvStorage::Bf8);
+    assert_eq!(selected.kv_storage, Codec::ALL.first().copied());
+    assert_ne!(selected.kv_storage, AttentionVariant::default().kv_storage);
     assert_eq!(selected.mma_precision, AttentionMmaPrecision::F16);
     assert_eq!(selected.kv_reuse, AttentionKvReuse::SharedK);
     assert_eq!(selected.tile_height, AttentionTileHeight::Rows8);
@@ -100,7 +96,7 @@ fn card_12_variant_config_stores_each_axis_independently() {
         ..AttentionVariant::default()
     };
     assert_eq!(prefetch_only.prefetch, AttentionPrefetch::NextBlock);
-    assert_eq!(prefetch_only.kv_storage, AttentionKvStorage::F32);
+    assert_eq!(prefetch_only.kv_storage, Some(Codec::default()));
     assert_eq!(prefetch_only.mma_precision, AttentionMmaPrecision::Legacy);
     assert_eq!(prefetch_only.kv_reuse, AttentionKvReuse::Legacy);
     assert_eq!(prefetch_only.tile_height, AttentionTileHeight::Legacy);
@@ -344,8 +340,8 @@ fn the_declared_arrays_stay_inside_the_budget_at_every_admitted_shape() {
             declared <= THREADGROUP_BUDGET,
             "groups {groups} head_dim {head_dim}: {declared} bytes declared"
         );
-        let kernel = emit_wide(&op, &PackedOperands::new(), NumericPolicy::llama_relaxed())
-            .expect("the row-tiled kernel emits");
+        let kernel =
+            emit_wide(&op, NumericPolicy::llama_relaxed()).expect("the row-tiled kernel emits");
         for declaration in [
             format!("constexpr long tile_rows = {rows};"),
             format!("constexpr long block = {block};"),
@@ -520,7 +516,7 @@ fn the_kernel_source_carries_the_tile_decode_the_band_and_the_interleaved_store(
         for rows in VERIFY_ROWS {
             for capacity in CAPACITIES {
                 let op = build(capacity, rows);
-                let kernel = emit_wide(&op, &PackedOperands::new(), NumericPolicy::llama_relaxed())
+                let kernel = emit_wide(&op, NumericPolicy::llama_relaxed())
                     .expect("the row-tiled kernel emits");
                 let cell = format!("{label} rows {rows} cached {capacity}");
 
@@ -598,7 +594,7 @@ fn the_split_binds_scratch_and_the_merge_runs_one_threadgroup_per_row_and_head()
             for (capacity, (_, splits, _)) in CAPACITIES.iter().zip(per_capacity) {
                 let op = build(*capacity, *rows);
                 let cell = format!("rows {rows} cached {capacity}");
-                let kernel = emit(&op, &PackedOperands::new(), policy).expect("emits");
+                let kernel = emit(&op, policy).expect("emits");
                 let merge = emit_cached_attention_merge(&op, policy).expect("the merge emits");
 
                 if *splits > 1 {
@@ -649,8 +645,8 @@ fn a_launch_past_u32_threads_takes_the_flat_form_through_the_one_grid_decision()
     *kv_heads = 1 << 25;
     wide.extents = vec![2, 1 << 25, 8, 256];
 
-    let kernel = emit(&wide, &PackedOperands::new(), policy).expect("the wide partial emits");
-    let (_, shape) = kernel_dispatch_shape(&wide, &PackedOperands::new(), policy, &EmitKnobs::default())
+    let kernel = emit(&wide, policy).expect("the wide partial emits");
+    let (_, shape) = kernel_dispatch_shape(&wide, policy, &EmitKnobs::default())
         .expect("the wide partial has a dispatch shape");
 
     assert!(kernel.grid.threads > limit, "{}", kernel.grid.threads);
@@ -669,7 +665,8 @@ fn the_decode_split_baseline_bakes_the_new_key_count() {
     assert!(source.contains("constexpr int new_key_rows = 5;"));
 
     let decode = attention_op(9, 8, 256, 512, 1, SLIDING_LOWER);
-    let source = render_cached_attention_decode_split(&decode, "entry", (None, None)).expect("renders");
+    let source =
+        render_cached_attention_decode_split(&decode, "entry", (None, None)).expect("renders");
     assert!(source.contains("constexpr int new_key_rows = 1;"));
 }
 
@@ -677,8 +674,7 @@ fn the_decode_split_baseline_bakes_the_new_key_count() {
 fn the_row_tiled_kernel_declines_a_half_precision_op() {
     let mut op = sliding_op(512, 5);
     op.dtype = DType::FLOAT16;
-    let error = emit(&op, &PackedOperands::new(), NumericPolicy::llama_relaxed())
-        .expect_err("the MMA fragments are f32");
+    let error = emit(&op, NumericPolicy::llama_relaxed()).expect_err("the MMA fragments are f32");
     assert_eq!(
         error,
         EmitError::UnsupportedDType {
@@ -864,9 +860,14 @@ fn softmax_weights_rows_op(rows: u64, cached_key_rows: u64) -> BoundOp {
         extents: vec![rows, cached_key_rows, 1, 8],
         kind: BoundOpKind::CachedSoftmaxWeights {
             operands: vec![
-                (NodeId(0), layout(&[cached_key_rows as i64 * 8, 8, 1]), None),
-                (NodeId(1), layout(&[rows as i64 * 8, 8, 1]), None),
-                (NodeId(2), layout(&[256, 0, 1]), None),
+                (
+                    NodeId(0),
+                    layout(&[cached_key_rows as i64 * 8, 8, 1]),
+                    None,
+                    None,
+                ),
+                (NodeId(1), layout(&[rows as i64 * 8, 8, 1]), None, None),
+                (NodeId(2), layout(&[256, 0, 1]), None, None),
             ],
             cached_weight_sum: NodeId(11),
             new_weight_sum: NodeId(12),
@@ -877,6 +878,8 @@ fn softmax_weights_rows_op(rows: u64, cached_key_rows: u64) -> BoundOp {
             attention_rows: rows * 8,
             head_dim: 256,
         },
+        reduce_admits_tree: false,
+        reduce_folds_as_tree: false,
     }
 }
 
@@ -888,7 +891,7 @@ fn the_k_row_softmax_weights_kernel_folds_the_new_range_in_key_order() {
     for rows in VERIFY_ROWS {
         for cached_key_rows in CAPACITIES {
             let op = softmax_weights_rows_op(rows, cached_key_rows);
-            let kernel = emit(&op, &PackedOperands::new(), NumericPolicy::bit_exact())
+            let kernel = emit(&op, NumericPolicy::bit_exact())
                 .expect("the K-row softmax weights kernel emits");
             let cell = format!("rows {rows} cached {cached_key_rows}");
             assert!(
@@ -936,7 +939,7 @@ fn the_k_row_softmax_weights_kernel_rejects_a_layout_not_collapsed_to_the_row_ax
     };
     operands[1].1.strides = vec![8, 1].into();
 
-    let error = emit(&op, &PackedOperands::new(), NumericPolicy::bit_exact())
+    let error = emit(&op, NumericPolicy::bit_exact())
         .expect_err("a two-axis new-score layout cannot address the K-row kernel");
     assert_eq!(
         error,
@@ -969,34 +972,34 @@ fn the_one_row_softmax_weights_kernel_is_unchanged_with_the_rows_feature_on() {
     }
 }
 
-fn packed_operands_at(op: &BoundOp, indices: &[usize], codec: Codec) -> PackedOperands {
-    indices
-        .iter()
-        .map(|&index| (op.operands()[index].0, codec))
-        .collect()
+fn reading_cache_at(op: &BoundOp, indices: &[usize], codec: Codec) -> BoundOp {
+    indices.iter().fold(op.clone(), |described, &index| {
+        reading_packed(described, op.operands()[index].0, codec)
+    })
 }
 
 #[test]
 fn a_float16_cached_kv_makes_the_decode_split_read_half_pointers_for_the_cached_triple_only() {
     let op = attention_op(9, 8, 256, 512, 1, SLIDING_LOWER);
     let policy = NumericPolicy::llama_relaxed();
-    let packed = packed_operands_at(&op, &[2, 3, 6], Codec::Float16);
+    let packed_op = reading_cache_at(&op, &[2, 3, 6], Codec::Float16);
 
-    let half = emit(&op, &packed, policy).expect("a Float16 cached K/V emits on the decode split");
-    let plain = emit(&op, &PackedOperands::new(), policy).expect("the plain decode split emits");
+    let half = emit(&packed_op, policy).expect("a Float16 cached K/V emits on the decode split");
+    let plain = emit(&op, policy).expect("the plain decode split emits");
 
     for index in [2, 3, 6] {
         assert!(
-            half.source
-                .contains(&format!("device const ushort* in{index} [[buffer({index})]]")),
+            half.source.contains(&format!(
+                "device const ushort* in{index} [[buffer({index})]]"
+            )),
             "cached operand {index} must bind as 16-bit codes"
         );
     }
     for index in [0, 1, 4, 5, 7, 8] {
         assert!(
-            !half
-                .source
-                .contains(&format!("device const ushort* in{index} [[buffer({index})]]")),
+            !half.source.contains(&format!(
+                "device const ushort* in{index} [[buffer({index})]]"
+            )),
             "operand {index} keeps the op's own element type"
         );
     }
@@ -1012,9 +1015,9 @@ fn a_float16_cached_kv_makes_the_decode_split_read_half_pointers_for_the_cached_
 #[test]
 fn the_row_tiled_form_reads_a_float16_cached_kv_through_half_pointers() {
     let op = sliding_op(512, 5);
-    let packed = packed_operands_at(&op, &[2, 3, 6], Codec::Float16);
+    let packed_op = reading_cache_at(&op, &[2, 3, 6], Codec::Float16);
 
-    let kernel = emit(&op, &packed, NumericPolicy::llama_relaxed())
+    let kernel = emit(&packed_op, NumericPolicy::llama_relaxed())
         .expect("the MMA row-tiled kernel reads a Float16 K/V cache");
 
     assert!(kernel.source.contains("device const half*"));
@@ -1029,10 +1032,14 @@ fn a_partly_packed_or_misplaced_codec_is_declined_on_the_decode_split() {
         ("only the K even plane", vec![2], Codec::Float16),
         ("the query plane", vec![0], Codec::Float16),
         ("the new V rows", vec![7], Codec::Float16),
-        ("a cached triple in a layout with no readable block", vec![2, 3, 6], Codec::Q4K),
+        (
+            "a cached triple in a layout with no readable block",
+            vec![2, 3, 6],
+            Codec::Q4K,
+        ),
     ] {
-        let packed = packed_operands_at(&op, &indices, codec);
-        let error = emit(&op, &packed, policy).expect_err(label);
+        let packed_op = reading_cache_at(&op, &indices, codec);
+        let error = emit(&packed_op, policy).expect_err(label);
         assert!(
             matches!(error, EmitError::CachedAttentionKvCodecNotSupported { .. }),
             "{label}: {error:?}"
@@ -1044,7 +1051,7 @@ fn row_tiled_source(op: &BoundOp) -> String {
     let relaxed = NumericPolicy::bit_exact()
         .with_contraction(true)
         .with_reassociation(true);
-    emit_wide(op, &PackedOperands::new(), relaxed)
+    emit_wide(op, relaxed)
         .expect("the row-tiled kernel emits")
         .source
 }
@@ -1263,11 +1270,9 @@ fn rendered_with_operands(op: &BoundOp, half_operands: bool) -> String {
 #[test]
 fn card_14_k_reuse_stages_each_k_fragment_and_preserves_row_masks() {
     let operation = attention_rows_op(9, 8, 256, 512, 971, SLIDING_LOWER);
-    let packed_operands = PackedOperands::new();
     let policy = NumericPolicy::llama_relaxed();
     let legacy = emit_with_attention_variant(
         &operation,
-        &packed_operands,
         policy,
         AttentionVariant {
             mma_precision: AttentionMmaPrecision::F32,
@@ -1277,7 +1282,6 @@ fn card_14_k_reuse_stages_each_k_fragment_and_preserves_row_masks() {
     .expect("the legacy K reuse source emits");
     let shared_k = emit_with_attention_variant(
         &operation,
-        &packed_operands,
         policy,
         AttentionVariant {
             mma_precision: AttentionMmaPrecision::F32,
@@ -1288,7 +1292,6 @@ fn card_14_k_reuse_stages_each_k_fragment_and_preserves_row_masks() {
     .expect("the shared K source emits");
     let shared_k_f16 = emit_with_attention_variant(
         &operation,
-        &packed_operands,
         policy,
         AttentionVariant {
             mma_precision: AttentionMmaPrecision::F16,
@@ -1372,13 +1375,10 @@ fn card_14_k_reuse_stages_each_k_fragment_and_preserves_row_masks() {
 #[test]
 fn shared_k_variant_falls_back_for_single_query_row_dispatch() {
     let operation = attention_rows_op(9, 8, 256, 512, 1, SLIDING_LOWER);
-    let packed_operands = PackedOperands::new();
     let policy = NumericPolicy::llama_relaxed();
-    let legacy = emit(&operation, &packed_operands, policy)
-        .expect("the one-query-row legacy operation emits");
+    let legacy = emit(&operation, policy).expect("the one-query-row legacy operation emits");
     let selected = emit_with_attention_variant(
         &operation,
-        &packed_operands,
         policy,
         AttentionVariant {
             kv_reuse: AttentionKvReuse::SharedK,
@@ -1388,7 +1388,6 @@ fn shared_k_variant_falls_back_for_single_query_row_dispatch() {
     .expect("SharedK falls back when row-tiled MMA cannot serve one query row");
     let manifest = inspect_attention_variant(
         &operation,
-        &packed_operands,
         policy,
         AttentionVariant {
             kv_reuse: AttentionKvReuse::SharedK,
@@ -1446,11 +1445,9 @@ fn card_14_k_reuse_declines_when_staging_exceeds_threadgroup_budget() {
 #[test]
 fn card_15_v_reuse_stages_v_for_distinct_query_owners() {
     let operation = attention_rows_op(9, 2, 64, 512, 8, SLIDING_LOWER);
-    let packed_operands = PackedOperands::new();
     let policy = NumericPolicy::llama_relaxed();
     let shared_k = emit_with_attention_variant(
         &operation,
-        &packed_operands,
         policy,
         AttentionVariant {
             mma_precision: AttentionMmaPrecision::F32,
@@ -1461,7 +1458,6 @@ fn card_15_v_reuse_stages_v_for_distinct_query_owners() {
     .expect("the K-only control emits");
     let shared_kv = emit_with_attention_variant(
         &operation,
-        &packed_operands,
         policy,
         AttentionVariant {
             mma_precision: AttentionMmaPrecision::F32,
@@ -1472,7 +1468,6 @@ fn card_15_v_reuse_stages_v_for_distinct_query_owners() {
     .expect("the shared K/V source emits");
     let shared_kv_f16 = emit_with_attention_variant(
         &operation,
-        &packed_operands,
         policy,
         AttentionVariant {
             mma_precision: AttentionMmaPrecision::F16,
@@ -1700,8 +1695,7 @@ fn the_two_settings_differ_only_by_the_operand_type_and_the_narrowing_overloads(
 #[test]
 fn the_default_sizing_renders_the_float_setting() {
     let op = attention_rows_op(9, 2, 64, 512, 1000, GLOBAL_LOWER);
-    let kernel = emit(&op, &PackedOperands::new(), NumericPolicy::llama_relaxed())
-        .expect("the row-tiled kernel emits");
+    let kernel = emit(&op, NumericPolicy::llama_relaxed()).expect("the row-tiled kernel emits");
     assert!(
         kernel
             .source
@@ -1731,12 +1725,10 @@ fn card_16_tile_height_selects_rows16_and_declines_nonintegral_rows4() {
     );
 
     let captured_shape = attention_rows_op(9, 2, 64, 512, 1000, SLIDING_LOWER);
-    let packed = PackedOperands::new();
     let policy = NumericPolicy::llama_relaxed();
-    let legacy = emit(&captured_shape, &packed, policy).expect("legacy shape emits");
+    let legacy = emit(&captured_shape, policy).expect("legacy shape emits");
     let rows16 = emit_with_attention_variant(
         &captured_shape,
-        &packed,
         policy,
         AttentionVariant {
             tile_height: AttentionTileHeight::Rows16,
@@ -1750,7 +1742,6 @@ fn card_16_tile_height_selects_rows16_and_declines_nonintegral_rows4() {
 
     let rows4_error = emit_with_attention_variant(
         &captured_shape,
-        &packed,
         policy,
         AttentionVariant {
             tile_height: AttentionTileHeight::Rows4,
@@ -1780,7 +1771,6 @@ fn card_16_tile_height_declines_the_exact_threadgroup_memory_overflow() {
     );
     let error = emit_with_attention_variant(
         &shape,
-        &PackedOperands::new(),
         NumericPolicy::llama_relaxed(),
         AttentionVariant {
             tile_height: AttentionTileHeight::Rows16,
@@ -1821,11 +1811,9 @@ fn card_17_query_parallelism_assigns_each_granite_query_block_once() {
             .any(|line| { line.contains("extents=[1000, 8, 2, 64]") })
     );
     let op = card_17_granite_attention(1000);
-    let packed = PackedOperands::new();
     let policy = NumericPolicy::llama_relaxed();
     let legacy = emit_with_attention_variant(
         &op,
-        &packed,
         policy,
         AttentionVariant {
             kv_reuse: AttentionKvReuse::SharedKv,
@@ -1836,7 +1824,6 @@ fn card_17_query_parallelism_assigns_each_granite_query_block_once() {
     .expect("the shared K/V legacy-row control emits");
     let parallel = emit_with_attention_variant(
         &op,
-        &packed,
         policy,
         AttentionVariant {
             kv_reuse: AttentionKvReuse::SharedKv,
@@ -1896,9 +1883,8 @@ fn card_17_query_parallelism_assigns_each_granite_query_block_once() {
 #[test]
 fn card_17_query_parallelism_declines_one_row_and_legacy_keeps_decode_split() {
     let op = attention_op(9, 2, 64, 32, 1, SLIDING_LOWER);
-    let packed = PackedOperands::new();
     let policy = NumericPolicy::llama_relaxed();
-    let legacy = emit(&op, &packed, policy).expect("one-row legacy decode emits");
+    let legacy = emit(&op, policy).expect("one-row legacy decode emits");
     assert!(
         legacy.entry.ends_with("_ds"),
         "legacy decode entry: {}",
@@ -1906,7 +1892,6 @@ fn card_17_query_parallelism_declines_one_row_and_legacy_keeps_decode_split() {
     );
     let error = emit_with_attention_variant(
         &op,
-        &packed,
         policy,
         AttentionVariant {
             query_parallelism: AttentionQueryParallelism::SimdgroupRows,
@@ -1929,7 +1914,6 @@ fn card_17_query_parallelism_declines_one_row_and_legacy_keeps_decode_split() {
 fn explicit_simdgroup_count_rejects_a_non_row_tiled_shape() {
     let error = emit_with_attention_variant(
         &card_17_granite_attention(1),
-        &PackedOperands::new(),
         NumericPolicy::llama_relaxed(),
         AttentionVariant {
             simdgroup_count: AttentionSimdgroupCount::Groups4,
@@ -2010,11 +1994,9 @@ fn explicit_simdgroup_count_updates_merge_admission_at_one_split() {
         selected_schedule,
     ));
 
-    let legacy_kernel =
-        emit(&operation, &PackedOperands::new(), policy).expect("legacy two-split partial emits");
-    let selected_kernel =
-        emit_with_attention_variant(&operation, &PackedOperands::new(), policy, selected)
-            .expect("selected one-split row-tiled dispatch emits");
+    let legacy_kernel = emit(&operation, policy).expect("legacy two-split partial emits");
+    let selected_kernel = emit_with_attention_variant(&operation, policy, selected)
+        .expect("selected one-split row-tiled dispatch emits");
     assert!(legacy_kernel.bindings.contains(&Binding::Scratch));
     assert!(
         selected_kernel
@@ -2039,7 +2021,6 @@ fn card_18_prefetch_stages_the_next_kv_block_in_f16_operands() {
     let op = card_17_granite_attention(1000);
     let parallel = emit_with_attention_variant(
         &op,
-        &PackedOperands::new(),
         NumericPolicy::llama_relaxed(),
         AttentionVariant {
             kv_reuse: AttentionKvReuse::SharedKv,
@@ -2081,7 +2062,6 @@ fn card_18_prefetch_stages_the_next_kv_block_in_f16_operands() {
 
     let f32_error = emit_with_attention_variant(
         &op,
-        &PackedOperands::new(),
         NumericPolicy::llama_relaxed(),
         AttentionVariant {
             kv_reuse: AttentionKvReuse::SharedKv,
@@ -2108,7 +2088,6 @@ fn card_18_prefetch_guards_a_partial_final_cached_block() {
     let op = attention_rows_op(9, 2, 64, 520, 1000, SLIDING_LOWER);
     let kernel = emit_variant_wide(
         &op,
-        &PackedOperands::new(),
         NumericPolicy::llama_relaxed(),
         AttentionVariant {
             tile_height: AttentionTileHeight::Rows8,
@@ -2149,11 +2128,9 @@ fn card_19_simd_topology_assigns_each_granite_query_head_once() {
             .any(|line| { line.contains("extents=[1000, 8, 2, 64]") })
     );
     let op = card_17_granite_attention(1000);
-    let packed = PackedOperands::new();
     let policy = NumericPolicy::llama_relaxed();
     let per_head = emit_variant_wide(
         &op,
-        &packed,
         policy,
         AttentionVariant {
             kv_reuse: AttentionKvReuse::SharedKv,
@@ -2166,7 +2143,6 @@ fn card_19_simd_topology_assigns_each_granite_query_head_once() {
     .expect("per-head topology emits for Granite GQA");
     let grouped = emit_variant_wide(
         &op,
-        &packed,
         policy,
         AttentionVariant {
             kv_reuse: AttentionKvReuse::SharedKv,
@@ -2246,7 +2222,6 @@ fn card_19_simd_topology_declines_an_insufficient_head_width() {
     let op = attention_rows_op(9, 2, 48, 512, 1000, SLIDING_LOWER);
     let error = emit_with_attention_variant(
         &op,
-        &PackedOperands::new(),
         NumericPolicy::llama_relaxed(),
         AttentionVariant {
             tile_height: AttentionTileHeight::Rows8,
@@ -2278,14 +2253,9 @@ fn card_20_dispatch_matrix_exposes_legacy_and_eight_one_factor_flips() {
     );
     let operation = card_17_granite_attention(1000);
     let policy = NumericPolicy::llama_relaxed();
-    let legacy = inspect_attention_variant(
-        &operation,
-        &PackedOperands::new(),
-        policy,
-        AttentionVariant::default(),
-    )
-    .expect("the legacy Granite dispatch has an inspectable manifest");
-    let pre_variant = emit(&operation, &PackedOperands::new(), policy)
+    let legacy = inspect_attention_variant(&operation, policy, AttentionVariant::default())
+        .expect("the legacy Granite dispatch has an inspectable manifest");
+    let pre_variant = emit(&operation, policy)
         .expect("the captured Granite operation emits through the base path");
     assert_eq!(legacy.kernel.source, pre_variant.source);
     assert_eq!(legacy.kernel.entry, pre_variant.entry);
@@ -2309,16 +2279,12 @@ fn card_20_dispatch_matrix_exposes_legacy_and_eight_one_factor_flips() {
         query_parallelism: AttentionQueryParallelism::SimdgroupRows,
         ..AttentionVariant::default()
     };
-    let matrix_base = inspect_attention_variant(
-        &operation,
-        &PackedOperands::new(),
-        policy,
-        matrix_base_variant,
-    )
-    .expect("the F16 shared-K/V schedule admits prefetch");
+    let matrix_base = inspect_attention_variant(&operation, policy, matrix_base_variant)
+        .expect("the F16 shared-K/V schedule admits prefetch");
+    let narrowed_cache = Some(Codec::BFloat16);
     let flips = [
         AttentionVariant {
-            kv_storage: AttentionKvStorage::Bf16,
+            kv_storage: narrowed_cache,
             ..matrix_base_variant
         },
         AttentionVariant {
@@ -2351,19 +2317,20 @@ fn card_20_dispatch_matrix_exposes_legacy_and_eight_one_factor_flips() {
         },
     ];
     for selected in flips {
-        let mut packed_operands = PackedOperands::new();
-        let codec = match selected.kv_storage {
-            AttentionKvStorage::Bound | AttentionKvStorage::F32 => None,
-            AttentionKvStorage::F16 => Some(Codec::Float16),
-            AttentionKvStorage::Bf16 => Some(Codec::BFloat16),
-            AttentionKvStorage::Bf8 => Some(Codec::BFloat8),
-        };
-        if let Some(codec) = codec {
-            for operand_index in [2, 3, 6] {
-                packed_operands.insert(NodeId(operand_index), codec);
-            }
-        }
-        let manifest = inspect_attention_variant(&operation, &packed_operands, policy, selected)
+        let codec = selected
+            .kv_storage
+            .filter(|storage| *storage != Codec::default());
+        let described = codec.map_or_else(
+            || operation.clone(),
+            |codec| {
+                [2, 3, 6]
+                    .into_iter()
+                    .fold(operation.clone(), |described, operand_index| {
+                        reading_packed(described, NodeId(operand_index), codec)
+                    })
+            },
+        );
+        let manifest = inspect_attention_variant(&described, policy, selected)
             .expect("each axis admits a standalone captured-shape dispatch");
         let changed_axes = usize::from(selected.kv_storage != matrix_base.variant.kv_storage)
             + usize::from(selected.mma_precision != matrix_base.variant.mma_precision)
@@ -2377,8 +2344,8 @@ fn card_20_dispatch_matrix_exposes_legacy_and_eight_one_factor_flips() {
         assert_eq!(manifest.variant, selected);
         assert_eq!(manifest.accumulator, DType::FLOAT32);
         assert_ne!(manifest.dispatch_identity, matrix_base.dispatch_identity);
-        if selected.kv_storage == AttentionKvStorage::Bf16 {
-            assert_eq!(manifest.cache_codec, Some(Codec::BFloat16));
+        if selected.kv_storage == narrowed_cache {
+            assert_eq!(manifest.cache_codec, narrowed_cache);
         }
     }
 }
@@ -2387,23 +2354,24 @@ fn card_20_dispatch_matrix_exposes_legacy_and_eight_one_factor_flips() {
 #[test]
 fn card_20_dispatch_matrix_refuses_a_cache_storage_mismatch() {
     let operation = card_17_granite_attention(1000);
+    let selected_format = Codec::from_name("bf16");
     let error = inspect_attention_variant(
         &operation,
-        &PackedOperands::new(),
         NumericPolicy::llama_relaxed(),
         AttentionVariant {
-            kv_storage: AttentionKvStorage::Bf16,
+            kv_storage: selected_format,
             ..AttentionVariant::default()
         },
     )
     .expect_err("a BF16 selector cannot describe plain F32 cache buffers");
-    assert!(matches!(
-        error,
-        EmitError::CachedAttentionVariantStorageMismatch {
-            selected: "bf16",
-            bound: "f32",
-        }
-    ));
+    let EmitError::CachedAttentionVariantStorageMismatch { selected, bound } = error else {
+        panic!("expected a storage mismatch, got {error:?}");
+    };
+    assert_eq!(
+        Some(selected),
+        selected_format.and_then(|format| format.name())
+    );
+    assert_eq!(Some(bound), Codec::default().name());
 }
 
 #[cfg(feature = "metal-attn-variants")]
@@ -2412,27 +2380,24 @@ fn card_61_bound_storage_follows_the_cache_codec_and_the_manifest_reports_it() {
     let operation = card_17_granite_attention(1000);
     let policy = NumericPolicy::llama_relaxed();
     let bound = AttentionVariant {
-        kv_storage: AttentionKvStorage::Bound,
+        kv_storage: None,
         ..AttentionVariant::default()
     };
-    let plain = inspect_attention_variant(&operation, &PackedOperands::new(), policy, bound)
+    let plain = inspect_attention_variant(&operation, policy, bound)
         .expect("a bound selection admits plain F32 cache buffers");
-    assert_eq!(plain.variant.kv_storage, AttentionKvStorage::F32);
+    assert_eq!(plain.variant.kv_storage, Some(Codec::default()));
     assert_eq!(plain.cache_codec, None);
 
-    for (codec, storage) in [
-        (Codec::Float16, AttentionKvStorage::F16),
-        (Codec::BFloat16, AttentionKvStorage::Bf16),
-        (Codec::BFloat8, AttentionKvStorage::Bf8),
-    ] {
-        let mut packed_operands = PackedOperands::new();
-        for operand_index in [2, 3, 6] {
-            packed_operands.insert(NodeId(operand_index), codec);
-        }
-        let manifest = inspect_attention_variant(&operation, &packed_operands, policy, bound)
+    for codec in [Codec::Float16, Codec::BFloat16, Codec::BFloat8] {
+        let described = [2, 3, 6]
+            .into_iter()
+            .fold(operation.clone(), |described, operand_index| {
+                reading_packed(described, NodeId(operand_index), codec)
+            });
+        let manifest = inspect_attention_variant(&described, policy, bound)
             .expect("a bound selection admits whatever codec the cache carries");
         assert_eq!(manifest.cache_codec, Some(codec));
-        assert_eq!(manifest.variant.kv_storage, storage);
+        assert_eq!(manifest.variant.kv_storage, Some(codec));
     }
 }
 
@@ -2440,12 +2405,14 @@ fn card_61_bound_storage_follows_the_cache_codec_and_the_manifest_reports_it() {
 #[test]
 fn card_21_cross_axis_admits_the_selected_granite_composition() {
     let operation = card_17_granite_attention(1000);
-    let mut packed_operands = PackedOperands::new();
-    for operand_index in [2, 3, 6] {
-        packed_operands.insert(NodeId(operand_index), Codec::BFloat16);
-    }
+    let cache_format = Codec::BFloat16;
+    let operation = [2, 3, 6]
+        .into_iter()
+        .fold(operation, |described, operand_index| {
+            reading_packed(described, NodeId(operand_index), cache_format)
+        });
     let selected = AttentionVariant {
-        kv_storage: AttentionKvStorage::Bf16,
+        kv_storage: Some(cache_format),
         mma_precision: AttentionMmaPrecision::F16,
         kv_reuse: AttentionKvReuse::SharedK,
         tile_height: AttentionTileHeight::Rows8,
@@ -2455,13 +2422,8 @@ fn card_21_cross_axis_admits_the_selected_granite_composition() {
         prefetch: AttentionPrefetch::Off,
         decomposition: AttentionDecomposition::Legacy,
     };
-    let manifest = inspect_attention_variant(
-        &operation,
-        &packed_operands,
-        NumericPolicy::llama_relaxed(),
-        selected,
-    )
-    .expect("the selected attention composition fits");
+    let manifest = inspect_attention_variant(&operation, NumericPolicy::llama_relaxed(), selected)
+        .expect("the selected attention composition fits");
 
     assert_eq!(manifest.variant, selected);
     assert_eq!(manifest.cache_codec, Some(Codec::BFloat16));
@@ -2488,16 +2450,17 @@ fn card_21_cross_axis_admits_the_selected_granite_composition() {
 #[test]
 fn card_21_cross_axis_reports_exact_prefetch_budget_decline() {
     let operation = card_17_granite_attention(1000);
-    let mut packed_operands = PackedOperands::new();
-    for operand_index in [2, 3, 6] {
-        packed_operands.insert(NodeId(operand_index), Codec::BFloat16);
-    }
+    let cache_format = Codec::BFloat16;
+    let operation = [2, 3, 6]
+        .into_iter()
+        .fold(operation, |described, operand_index| {
+            reading_packed(described, NodeId(operand_index), cache_format)
+        });
     let error = inspect_attention_variant(
         &operation,
-        &packed_operands,
         NumericPolicy::llama_relaxed(),
         AttentionVariant {
-            kv_storage: AttentionKvStorage::Bf16,
+            kv_storage: Some(cache_format),
             mma_precision: AttentionMmaPrecision::F32,
             kv_reuse: AttentionKvReuse::SharedKv,
             tile_height: AttentionTileHeight::Rows8,
@@ -2526,16 +2489,10 @@ fn card_21_cross_axis_reports_exact_prefetch_budget_decline() {
 fn explicit_four_simdgroup_dispatch_preserves_row_and_key_tiles() {
     let operation = card_17_granite_attention(1000);
     let policy = NumericPolicy::llama_relaxed();
-    let baseline = inspect_variant_wide(
-        &operation,
-        &PackedOperands::new(),
-        policy,
-        AttentionVariant::default(),
-    )
-    .expect("legacy row-tiled dispatch is available");
+    let baseline = inspect_variant_wide(&operation, policy, AttentionVariant::default())
+        .expect("legacy row-tiled dispatch is available");
     let selected = inspect_variant_wide(
         &operation,
-        &PackedOperands::new(),
         policy,
         AttentionVariant {
             simdgroup_count: AttentionSimdgroupCount::Groups4,
@@ -2595,7 +2552,6 @@ fn explicit_four_simdgroup_dispatch_preserves_row_and_key_tiles() {
 
     let composed = inspect_variant_wide(
         &operation,
-        &PackedOperands::new(),
         policy,
         AttentionVariant {
             mma_precision: AttentionMmaPrecision::F16,
@@ -2671,8 +2627,8 @@ fn the_f16_cache_row_tiled_cached_phase_carries_no_runtime_mode_test() {
             attention_rows_op(9, 8, 128, 2048, 512, GLOBAL_LOWER),
         ),
     ] {
-        let packed = packed_operands_at(&op, &[2, 3, 6], Codec::Float16);
-        let source = emit_wide(&op, &packed, NumericPolicy::llama_relaxed())
+        let packed_op = reading_cache_at(&op, &[2, 3, 6], Codec::Float16);
+        let source = emit_wide(&packed_op, NumericPolicy::llama_relaxed())
             .expect("the row-tiled kernel reads a Float16 cache")
             .source;
         let (cached, new_rows) = step_phases(&source);
@@ -2682,7 +2638,8 @@ fn the_f16_cache_row_tiled_cached_phase_carries_no_runtime_mode_test() {
             "{label}: the cached phase must hold no runtime mode test"
         );
         assert!(
-            cached.contains("(device const half*)in2") && cached.contains("(device const half*)in6"),
+            cached.contains("(device const half*)in2")
+                && cached.contains("(device const half*)in6"),
             "{label}: the cached phase loads K and V through half pointers"
         );
         assert!(
@@ -2713,12 +2670,24 @@ fn an_f32_cache_row_tiled_kernel_splits_into_the_same_two_phases() {
 #[test]
 fn a_step_loop_template_missing_either_marker_is_a_loud_emit_error() {
     for (label, source, marker) in [
-        ("no begin marker", "    //@STEP_BODY_END@\n", "STEP_BODY_BEGIN"),
-        ("no end marker", "    //@STEP_BODY_BEGIN@\n", "STEP_BODY_END"),
-        ("neither marker", "kernel void entry() {}\n", "STEP_BODY_BEGIN"),
+        (
+            "no begin marker",
+            "    //@STEP_BODY_END@\n",
+            "STEP_BODY_BEGIN",
+        ),
+        (
+            "no end marker",
+            "    //@STEP_BODY_BEGIN@\n",
+            "STEP_BODY_END",
+        ),
+        (
+            "neither marker",
+            "kernel void entry() {}\n",
+            "STEP_BODY_BEGIN",
+        ),
     ] {
-        let error = cached_attention_row_tiled::split_step_loop(NodeId(7), source)
-            .expect_err(label);
+        let error =
+            cached_attention_row_tiled::split_step_loop(NodeId(7), source).expect_err(label);
 
         assert_eq!(
             error,
@@ -2747,18 +2716,24 @@ fn row_tile_class(op: &BoundOp) -> (u64, u64) {
 fn two_row_counts_in_one_tile_class_share_one_key_and_byte_identical_source() {
     assert_default_sizing();
     let policy = NumericPolicy::llama_relaxed();
-    let packed = PackedOperands::new();
     for (groups, head_dim, lower) in [(8_u64, 256_u64, SLIDING_LOWER), (8, 512, GLOBAL_LOWER)] {
         let chunk = attention_rows_op(9, groups, head_dim, 4224, 512, lower);
         let tail = attention_rows_op(9, groups, head_dim, 4224, 485, lower);
-        assert_eq!(row_tile_class(&chunk), row_tile_class(&tail), "same tile class");
+        assert_eq!(
+            row_tile_class(&chunk),
+            row_tile_class(&tail),
+            "same tile class"
+        );
 
-        let chunk_key = kernel_cache_key(&chunk, &packed, policy).expect("chunk key");
-        let tail_key = kernel_cache_key(&tail, &packed, policy).expect("tail key");
+        let chunk_key = kernel_cache_key(&chunk, policy).expect("chunk key");
+        let tail_key = kernel_cache_key(&tail, policy).expect("tail key");
         assert_eq!(chunk_key, tail_key, "groups {groups} head_dim {head_dim}");
-        let chunk_source = emit(&chunk, &packed, policy).expect("chunk emits").source;
-        let tail_source = emit(&tail, &packed, policy).expect("tail emits").source;
-        assert_eq!(chunk_source, tail_source, "groups {groups} head_dim {head_dim}");
+        let chunk_source = emit(&chunk, policy).expect("chunk emits").source;
+        let tail_source = emit(&tail, policy).expect("tail emits").source;
+        assert_eq!(
+            chunk_source, tail_source,
+            "groups {groups} head_dim {head_dim}"
+        );
     }
 }
 
@@ -2766,21 +2741,22 @@ fn two_row_counts_in_one_tile_class_share_one_key_and_byte_identical_source() {
 fn the_cached_lower_bound_stays_in_the_key() {
     assert_default_sizing();
     let policy = NumericPolicy::llama_relaxed();
-    let packed = PackedOperands::new();
     let sliding = attention_rows_op(9, 8, 256, 4224, 512, SLIDING_LOWER);
     let global = attention_rows_op(9, 8, 256, 4224, 512, GLOBAL_LOWER);
 
-    let sliding_key = kernel_cache_key(&sliding, &packed, policy).expect("sliding key");
-    let global_key = kernel_cache_key(&global, &packed, policy).expect("global key");
+    let sliding_key = kernel_cache_key(&sliding, policy).expect("sliding key");
+    let global_key = kernel_cache_key(&global, policy).expect("global key");
 
-    assert_ne!(sliding_key, global_key, "the cached lower bound is a compiled constexpr");
+    assert_ne!(
+        sliding_key, global_key,
+        "the cached lower bound is a compiled constexpr"
+    );
 }
 
 #[test]
 fn two_tile_classes_get_different_keys_and_different_source() {
     assert_default_sizing();
     let policy = NumericPolicy::llama_relaxed();
-    let packed = PackedOperands::new();
     let (groups, head_dim, tall_rows, short_rows) = [(8_u64, 256_u64), (2, 64), (8, 512), (8, 128)]
         .into_iter()
         .find_map(|(groups, head_dim)| {
@@ -2798,14 +2774,18 @@ fn two_tile_classes_get_different_keys_and_different_source() {
         .expect("some shape straddles a tile class within these row counts");
     let tall = attention_rows_op(9, groups, head_dim, 512, tall_rows, SLIDING_LOWER);
     let short = attention_rows_op(9, groups, head_dim, 512, short_rows, SLIDING_LOWER);
-    assert_ne!(row_tile_class(&tall), row_tile_class(&short), "fixture must straddle a tile class");
+    assert_ne!(
+        row_tile_class(&tall),
+        row_tile_class(&short),
+        "fixture must straddle a tile class"
+    );
 
-    let tall_key = kernel_cache_key(&tall, &packed, policy).expect("tall key");
-    let short_key = kernel_cache_key(&short, &packed, policy).expect("short key");
+    let tall_key = kernel_cache_key(&tall, policy).expect("tall key");
+    let short_key = kernel_cache_key(&short, policy).expect("short key");
 
     assert_ne!(tall_key, short_key);
-    let tall_source = emit(&tall, &packed, policy).expect("tall emits").source;
-    let short_source = emit(&short, &packed, policy).expect("short emits").source;
+    let tall_source = emit(&tall, policy).expect("tall emits").source;
+    let short_source = emit(&short, policy).expect("short emits").source;
     assert_ne!(tall_source, short_source);
 }
 
@@ -2846,19 +2826,15 @@ fn flash_op(
 #[cfg(feature = "metal-attn-variants")]
 fn flash_f16_variant(decomposition: AttentionDecomposition) -> AttentionVariant {
     AttentionVariant {
-        kv_storage: AttentionKvStorage::F16,
+        kv_storage: None,
         decomposition,
         ..AttentionVariant::default()
     }
 }
 
 #[cfg(feature = "metal-attn-variants")]
-fn f16_cache_operands(op: &BoundOp) -> PackedOperands {
-    let mut packed = PackedOperands::new();
-    for index in [2, 3, 6] {
-        packed.insert(op.operands()[index].0, Codec::Float16);
-    }
-    packed
+fn f16_cache_operands(op: &BoundOp) -> BoundOp {
+    reading_cache_at(op, &[2, 3, 6], Codec::Float16)
 }
 
 #[cfg(feature = "metal-attn-variants")]
@@ -2868,19 +2844,41 @@ fn flash_decomposition_emits_the_flash_kernel_for_the_full_layer_shape() {
     let packed = f16_cache_operands(&op);
 
     let flash = emit_variant_wide(
-        &op,
         &packed,
         NumericPolicy::llama_relaxed(),
         flash_f16_variant(AttentionDecomposition::Flash),
     )
     .expect("the flash kernel emits for a sinked full-attention 8-group head-128 op");
 
-    assert!(flash.source.contains("flash_block<half, false, true>(in2, in3, in6,"));
-    assert!(flash.source.contains("flash_block<half, false, false>(in2, in3, in6,"));
-    assert!(flash.source.contains("flash_block<float, false, true>(in4, in5, in7,"));
-    assert!(flash.source.contains("flash_block<float, false, false>(in4, in5, in7,"));
-    assert!(flash.source.contains("constant constexpr int nsg = 4, block = 64, nq = 2, no = 4,"));
-    assert!(!flash.source.contains('@'), "every flash placeholder is substituted");
+    assert!(
+        flash
+            .source
+            .contains("flash_block<half, false, true>(in2, in3, in6,")
+    );
+    assert!(
+        flash
+            .source
+            .contains("flash_block<half, false, false>(in2, in3, in6,")
+    );
+    assert!(
+        flash
+            .source
+            .contains("flash_block<float, false, true>(in4, in5, in7,")
+    );
+    assert!(
+        flash
+            .source
+            .contains("flash_block<float, false, false>(in4, in5, in7,")
+    );
+    assert!(
+        flash
+            .source
+            .contains("constant constexpr int nsg = 4, block = 64, nq = 2, no = 4,")
+    );
+    assert!(
+        !flash.source.contains('@'),
+        "every flash placeholder is substituted"
+    );
 }
 
 #[cfg(feature = "metal-attn-variants")]
@@ -2890,7 +2888,6 @@ fn legacy_decomposition_emits_no_flash_body_for_the_same_op() {
     let packed = f16_cache_operands(&op);
 
     let legacy = emit_variant_wide(
-        &op,
         &packed,
         NumericPolicy::llama_relaxed(),
         flash_f16_variant(AttentionDecomposition::Legacy),
@@ -2898,7 +2895,11 @@ fn legacy_decomposition_emits_no_flash_body_for_the_same_op() {
     .expect("the legacy row-tiled kernel emits for the same op");
 
     assert!(!legacy.source.contains("flash_block"));
-    assert!(legacy.source.contains("constexpr long tile_rows = 2; constexpr long simdgroups = 2;"));
+    assert!(
+        legacy
+            .source
+            .contains("constexpr long tile_rows = 2; constexpr long simdgroups = 2;")
+    );
 }
 
 #[cfg(feature = "metal-attn-variants")]
@@ -2908,14 +2909,17 @@ fn flash_decomposition_emits_head_dim_512_reading_q_from_device() {
     let packed = f16_cache_operands(&op);
 
     let emitted = emit_variant_wide(
-        &op,
         &packed,
         NumericPolicy::llama_relaxed(),
         flash_f16_variant(AttentionDecomposition::Flash),
     )
     .expect("flash emits at head dim 512");
 
-    assert!(emitted.source.contains("device const float* qe_base = in0 + qbase;"));
+    assert!(
+        emitted
+            .source
+            .contains("device const float* qe_base = in0 + qbase;")
+    );
     assert!(!emitted.source.contains("sq["));
 }
 
@@ -2925,7 +2929,10 @@ fn flash_decomposition_refuses_a_head_whose_tiles_overflow_the_budget() {
     let op = flash_full_layer_op(512);
 
     assert_eq!(flash_admission_within(&op.kind, 20_480), Ok(()));
-    assert_eq!(flash_admission_within(&op.kind, 20_479), Err(FlashRefusal::ThreadgroupBytes));
+    assert_eq!(
+        flash_admission_within(&op.kind, 20_479),
+        Err(FlashRefusal::ThreadgroupBytes)
+    );
 }
 
 #[test]
@@ -2939,28 +2946,102 @@ fn flash_sized_keys_equal_the_constants_they_replaced() {
 #[test]
 fn flash_admission_table_names_the_condition_each_shape_fails() {
     let cases: [(&str, BoundOp, Result<(), FlashRefusal>); 14] = [
-        ("harness_flint_d128_g8_q512_c2048", flash_op(8, 128, 2048, 512, i64::MIN), Ok(())),
-        ("groups_16", flash_op(16, 128, 2048, 512, i64::MIN), Err(FlashRefusal::QueryGroups)),
-        ("groups_2", flash_op(2, 128, 2048, 512, i64::MIN), Err(FlashRefusal::QueryGroups)),
-        ("q485_tail_rows_are_admitted", flash_op(8, 128, 2048, 485, i64::MIN), Ok(())),
-        ("flint_last_chunk_q487_c3584", flash_op(8, 128, 3584, 487, i64::MIN), Ok(())),
-        ("cached_2000_is_whole_tiles_not_whole_blocks", flash_op(8, 128, 2000, 512, i64::MIN), Ok(())),
-        ("cached_2003_partial_tile_is_loaded_row_limited", flash_op(8, 128, 2003, 512, i64::MIN), Ok(())),
-        ("flint_sliding_ring_c513_middle_chunk_q512", flash_op(8, 128, 513, 512, -512), Ok(())),
-        ("flint_sliding_ring_c513_last_chunk_q485", flash_op(8, 128, 513, 485, -512), Ok(())),
-        ("sliding_window_is_admitted", flash_op(8, 128, 2048, 512, SLIDING_LOWER), Ok(())),
-        ("flint_window_513_tail_rows", flash_op(8, 128, 3584, 487, -512), Ok(())),
-        ("d256_fits_at_the_128_key_block", flash_op(8, 256, 2048, 512, i64::MIN), Ok(())),
-        ("d512_reads_q_from_device", flash_op(8, 512, 2048, 512, i64::MIN), Ok(())),
-        ("d96_is_no_flint_shape", flash_op(8, 96, 2048, 512, i64::MIN), Err(FlashRefusal::HeadDim)),
+        (
+            "harness_flint_d128_g8_q512_c2048",
+            flash_op(8, 128, 2048, 512, i64::MIN),
+            Ok(()),
+        ),
+        (
+            "groups_16",
+            flash_op(16, 128, 2048, 512, i64::MIN),
+            Err(FlashRefusal::QueryGroups),
+        ),
+        (
+            "groups_2",
+            flash_op(2, 128, 2048, 512, i64::MIN),
+            Err(FlashRefusal::QueryGroups),
+        ),
+        (
+            "q485_tail_rows_are_admitted",
+            flash_op(8, 128, 2048, 485, i64::MIN),
+            Ok(()),
+        ),
+        (
+            "flint_last_chunk_q487_c3584",
+            flash_op(8, 128, 3584, 487, i64::MIN),
+            Ok(()),
+        ),
+        (
+            "cached_2000_is_whole_tiles_not_whole_blocks",
+            flash_op(8, 128, 2000, 512, i64::MIN),
+            Ok(()),
+        ),
+        (
+            "cached_2003_partial_tile_is_loaded_row_limited",
+            flash_op(8, 128, 2003, 512, i64::MIN),
+            Ok(()),
+        ),
+        (
+            "flint_sliding_ring_c513_middle_chunk_q512",
+            flash_op(8, 128, 513, 512, -512),
+            Ok(()),
+        ),
+        (
+            "flint_sliding_ring_c513_last_chunk_q485",
+            flash_op(8, 128, 513, 485, -512),
+            Ok(()),
+        ),
+        (
+            "sliding_window_is_admitted",
+            flash_op(8, 128, 2048, 512, SLIDING_LOWER),
+            Ok(()),
+        ),
+        (
+            "flint_window_513_tail_rows",
+            flash_op(8, 128, 3584, 487, -512),
+            Ok(()),
+        ),
+        (
+            "d256_fits_at_the_128_key_block",
+            flash_op(8, 256, 2048, 512, i64::MIN),
+            Ok(()),
+        ),
+        (
+            "d512_reads_q_from_device",
+            flash_op(8, 512, 2048, 512, i64::MIN),
+            Ok(()),
+        ),
+        (
+            "d96_is_no_flint_shape",
+            flash_op(8, 96, 2048, 512, i64::MIN),
+            Err(FlashRefusal::HeadDim),
+        ),
     ];
 
     for (name, op, expected) in cases {
         assert_eq!(flash_admission(&op.kind), expected, "{name}");
     }
-    assert_eq!(flash_threadgroup_bytes_within(128, crate::sized::CACHED_ATTENTION_THREADGROUP_MEMORY_BYTES), 10_752);
-    assert_eq!(flash_threadgroup_bytes_within(256, crate::sized::CACHED_ATTENTION_THREADGROUP_MEMORY_BYTES), 20_992);
-    assert_eq!(flash_threadgroup_bytes_within(512, crate::sized::CACHED_ATTENTION_THREADGROUP_MEMORY_BYTES), 20_480);
+    assert_eq!(
+        flash_threadgroup_bytes_within(
+            128,
+            crate::sized::CACHED_ATTENTION_THREADGROUP_MEMORY_BYTES
+        ),
+        10_752
+    );
+    assert_eq!(
+        flash_threadgroup_bytes_within(
+            256,
+            crate::sized::CACHED_ATTENTION_THREADGROUP_MEMORY_BYTES
+        ),
+        20_992
+    );
+    assert_eq!(
+        flash_threadgroup_bytes_within(
+            512,
+            crate::sized::CACHED_ATTENTION_THREADGROUP_MEMORY_BYTES
+        ),
+        20_480
+    );
 }
 
 #[cfg(feature = "metal-attn-variants")]
@@ -3024,17 +3105,22 @@ fn flash_cache_key_follows_the_row_tile_alignment_legacy_resolves() {
     assert_eq!(alignment(2), 1, "a two-row verify keeps one unit per tile");
     assert_eq!(token(512), token(485), "one alignment, one key");
     assert!(token(512).contains("_a2"), "{}", token(512));
-    assert!(matches!(flash_admission(&op(2).kind), Err(FlashRefusal::LegacySplits { .. })), "a one-unit tile is a split op, which flash refuses");
+    assert!(
+        matches!(
+            flash_admission(&op(2).kind),
+            Err(FlashRefusal::LegacySplits { .. })
+        ),
+        "a one-unit tile is a split op, which flash refuses"
+    );
 }
 
 #[cfg(feature = "metal-attn-variants")]
 #[test]
 fn selecting_flash_for_a_refused_shape_reports_the_named_refusal() {
     let op = flash_op(16, 128, 2048, 512, i64::MIN);
-    let (_, schedule) = AttentionMmaSelection::from_variant(flash_f16_variant(
-        AttentionDecomposition::Flash,
-    ))
-    .expect("the flash variant maps to a schedule");
+    let (_, schedule) =
+        AttentionMmaSelection::from_variant(flash_f16_variant(AttentionDecomposition::Flash))
+            .expect("the flash variant maps to a schedule");
 
     let outcome = validate_decomposition_selection(&op, schedule);
 
@@ -3052,38 +3138,54 @@ fn selecting_flash_for_a_refused_shape_reports_the_named_refusal() {
 fn flash_where_admitted_gives_flash_to_an_admitted_op_and_legacy_to_a_refused_one() {
     let admitted = flash_full_layer_op(128);
     let refused = flash_op(16, 128, 2048, 512, i64::MIN);
-    assert_eq!(flash_admission(&refused.kind), Err(FlashRefusal::QueryGroups));
+    assert_eq!(
+        flash_admission(&refused.kind),
+        Err(FlashRefusal::QueryGroups)
+    );
     let variant = flash_f16_variant(AttentionDecomposition::FlashWhereAdmitted);
-    let (_, schedule) = AttentionMmaSelection::from_variant(variant).expect("the variant maps to a schedule");
+    let (_, schedule) =
+        AttentionMmaSelection::from_variant(variant).expect("the variant maps to a schedule");
 
     assert!(schedule.for_op(&admitted.kind).is_flash());
     assert!(!schedule.for_op(&refused.kind).is_flash());
-    let flash = emit_variant_wide(&admitted, &f16_cache_operands(&admitted), NumericPolicy::llama_relaxed(), variant)
-        .expect("an admitted op emits the flash kernel");
-    let legacy = emit_variant_wide(&refused, &f16_cache_operands(&refused), NumericPolicy::llama_relaxed(), variant)
-        .expect("a refused op keeps legacy instead of failing the run");
+    let flash = emit_variant_wide(
+        &f16_cache_operands(&admitted),
+        NumericPolicy::llama_relaxed(),
+        variant,
+    )
+    .expect("an admitted op emits the flash kernel");
+    let legacy = emit_variant_wide(
+        &f16_cache_operands(&refused),
+        NumericPolicy::llama_relaxed(),
+        variant,
+    )
+    .expect("a refused op keeps legacy instead of failing the run");
     assert!(flash.source.contains("flash_block<half, false, true>"));
     assert!(flash.source.contains("flash_block<half, false, false>"));
     assert!(!legacy.source.contains("flash_block"));
-    assert!(emit_variant_wide(
-        &refused,
-        &f16_cache_operands(&refused),
-        NumericPolicy::llama_relaxed(),
-        flash_f16_variant(AttentionDecomposition::Flash),
-    )
-    .is_err());
+    assert!(
+        emit_variant_wide(
+            &f16_cache_operands(&refused),
+            NumericPolicy::llama_relaxed(),
+            flash_f16_variant(AttentionDecomposition::Flash),
+        )
+        .is_err()
+    );
 }
 
 #[cfg(feature = "metal-attn-variants")]
 #[test]
 fn flash_is_off_by_default_even_for_an_admitted_op() {
     let admitted = flash_full_layer_op(128);
-    assert_eq!(AttentionVariant::default().decomposition, AttentionDecomposition::Legacy);
-    let (_, schedule) = AttentionMmaSelection::from_variant(AttentionVariant::default()).expect("default maps");
+    assert_eq!(
+        AttentionVariant::default().decomposition,
+        AttentionDecomposition::Legacy
+    );
+    let (_, schedule) =
+        AttentionMmaSelection::from_variant(AttentionVariant::default()).expect("default maps");
 
     assert!(!schedule.for_op(&admitted.kind).is_flash());
     let kernel = emit_variant_wide(
-        &admitted,
         &f16_cache_operands(&admitted),
         NumericPolicy::llama_relaxed(),
         flash_f16_variant(AttentionDecomposition::Legacy),
@@ -3099,7 +3201,12 @@ fn flash_admission_refuses_an_op_legacy_splits_and_admits_one_it_runs_whole() {
     let Err(FlashRefusal::LegacySplits { splits }) = flash_admission(&split.kind) else {
         panic!("q8 over 2048 cached keys at d128 g8 kv4 must refuse on Legacy's splits");
     };
-    assert!(splits > 1, "the refusal names the split count Legacy resolves, got {splits}");
-    assert_eq!(flash_admission(&flash_op(8, 128, 2048, 512, i64::MIN).kind), Ok(()));
+    assert!(
+        splits > 1,
+        "the refusal names the split count Legacy resolves, got {splits}"
+    );
+    assert_eq!(
+        flash_admission(&flash_op(8, 128, 2048, 512, i64::MIN).kind),
+        Ok(())
+    );
 }
-

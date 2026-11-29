@@ -124,7 +124,8 @@ fn config(gpu_layers: i32) -> ServingConfig<'static> {
     ServingConfig {
         gpu_layers,
         numeric_policy: base_policy
-            .with_activation_quantization(activation_quantization || llama_arithmetic),
+            .with_activation_quantization(activation_quantization || llama_arithmetic)
+            .with_input_rounding(llama_arithmetic),
         exact_activations: defaults.exact_activations && !llama_arithmetic,
         ..defaults
     }

@@ -193,30 +193,24 @@ async fn dense_cpu_tq1_0_forward_produces_a_deterministic_token_sequence(#[case]
 
 // --- the codecs this crate's bind path cannot run at all ---
 
-/// [`GgmlType::Mxfp4`]/[`GgmlType::Iq1S`] have no decoder anywhere in
-/// `proxima_gguf::quant::dispatch::dequantize` (`tq1_0` left this list when it
-/// became a `BlockLayout`; they fall through its `other` arm to
-/// `QuantError::UnsupportedCodec`) -- `bind::gguf_tensor_as_f32`'s own `match`
-/// names every one of them as `InteropError::UnrepresentableGgmlType` rather
-/// than misreading a codec it has no decoder for. `bind::bind_dense`/
-/// `bind::bind_matmul_weight`/`bind::bind_program_leaves` now propagate that
-/// `Err` with `?` instead of `.unwrap_or_else(|error| panic!(...))`, so
-/// `LoadedModel::load` returns it through its own documented `Result`
-/// rather than aborting the process on untrusted input.
+/// [`GgmlType::Mxfp4`]/[`GgmlType::Iq1S`] decode through
+/// `proxima_numeric::decode::decode_blocks`, the one host decoder every
+/// format's own geometry drives, so `bind::gguf_tensor_as_f32` no longer
+/// refuses them and `LoadedModel::load` accepts the checkpoint.
 #[proxima::test]
 #[case::mxfp4(GgmlType::Mxfp4)]
 #[case::iq1_s(GgmlType::Iq1S)]
-async fn dense_cpu_unrepresentable_codec_load_returns_a_typed_error(#[case] codec: GgmlType) {
+async fn dense_cpu_formerly_unrepresentable_codec_loads_through_the_shared_decoder(
+    #[case] codec: GgmlType,
+) {
     let file_bytes = support::checkpoint_bytes(codec);
     let parsed =
         proxima_gguf::parse_complete(&file_bytes).expect("parses the synthetic checkpoint");
     let outcome = LoadedModel::load(&parsed, &file_bytes);
-    let error = outcome
-        .err()
-        .expect("loading an unrepresentable codec must return Err, not Ok");
     assert!(
-        matches!(error, InteropError::UnrepresentableGgmlType { ggml_type, .. } if ggml_type == codec),
-        "a {codec:?} checkpoint's load must fail with UnrepresentableGgmlType naming {codec:?}: {error:?}"
+        outcome.is_ok(),
+        "a {codec:?} checkpoint must load through decode_blocks: {:?}",
+        outcome.err()
     );
 }
 

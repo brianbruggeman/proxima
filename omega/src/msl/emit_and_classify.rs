@@ -1,3 +1,4 @@
+use super::signature_tokens_prelude::{resolve_preamble_splices, splice_declares};
 use alloc::borrow::ToOwned;
 use proxima_numeric::float_layout::FloatLayout;
 use proxima_numeric::{LevelFormat, RowBlockShape, row_block_shape};
@@ -12,10 +13,9 @@ use super::*;
 /// read the bfloat16 operand through its layout and keep the other operand unrounded.
 pub(crate) fn default_dense_mma_input_layout(
     resolved: &BoundOp,
-    packed_operands: &PackedOperands,
     numeric_policy: NumericPolicy,
 ) -> FloatLayout {
-    let codecs = operand_codecs(resolved, packed_operands);
+    let codecs = resolved.operand_formats().collect::<Vec<_>>();
     let all_bf16 = codecs.iter().all(|codec| *codec == Some(Codec::BFloat16));
     let has_bf16 = codecs.contains(&Some(Codec::BFloat16));
     if proxima_numeric::dense_matmul_uses_bf16_tiles(numeric_policy, has_bf16, all_bf16) {
@@ -73,25 +73,19 @@ pub(crate) fn ambient_knobs() -> EmitKnobs {
 
 /// Emits `resolved` under the process-ambient knobs (`ambient_knobs`). Compose
 /// [`emit_with_knobs`] instead when two configurations must coexist in one process.
-pub fn emit(
-    resolved: &BoundOp,
-    packed_operands: &PackedOperands,
-    numeric_policy: NumericPolicy,
-) -> Result<Kernel, EmitError> {
-    emit_with_knobs(resolved, packed_operands, numeric_policy, &ambient_knobs())
+pub fn emit(resolved: &BoundOp, numeric_policy: NumericPolicy) -> Result<Kernel, EmitError> {
+    emit_with_knobs(resolved, numeric_policy, &ambient_knobs())
 }
 
 /// [`emit`] under explicit [`EmitKnobs`]: the render reads no environment for the switches the
 /// record carries, so the same op can render under two records side by side.
 pub fn emit_with_knobs(
     resolved: &BoundOp,
-    packed_operands: &PackedOperands,
     numeric_policy: NumericPolicy,
     knobs: &EmitKnobs,
 ) -> Result<Kernel, EmitError> {
     emit_inner_with_mma_selection(
-        resolved,
-        packed_operands,
+        &lowered(resolved, numeric_policy),
         numeric_policy,
         knobs,
         false,
@@ -99,32 +93,34 @@ pub fn emit_with_knobs(
     )
 }
 
+/// The op after [`lower`] under `numeric_policy` and Metal's [`executes`]: the public emit entries
+/// take ops that may not have been lowered, so the reduce schedule the renderers read is written
+/// here once.
+pub(crate) fn lowered(resolved: &BoundOp, numeric_policy: NumericPolicy) -> BoundOp {
+    let mut ops = [resolved.clone()];
+    lower(&mut ops, numeric_policy, &executes());
+    let [op] = ops;
+    op
+}
+
 #[cfg(feature = "metal-attn-variants")]
 pub fn emit_with_attention_variant(
     resolved: &BoundOp,
-    packed_operands: &PackedOperands,
     numeric_policy: NumericPolicy,
     variant: AttentionVariant,
 ) -> Result<Kernel, EmitError> {
-    emit_with_attention_variant_and_knobs(
-        resolved,
-        packed_operands,
-        numeric_policy,
-        variant,
-        &EmitKnobs::default(),
-    )
+    emit_with_attention_variant_and_knobs(resolved, numeric_policy, variant, &EmitKnobs::default())
 }
 
 /// [`emit_with_attention_variant`] under explicit [`EmitKnobs`], the way [`emit_with_knobs`] is to [`emit`].
 #[cfg(feature = "metal-attn-variants")]
 pub(crate) fn emit_with_attention_variant_and_knobs(
     resolved: &BoundOp,
-    packed_operands: &PackedOperands,
     numeric_policy: NumericPolicy,
     variant: AttentionVariant,
     knobs: &EmitKnobs,
 ) -> Result<Kernel, EmitError> {
-    validate_attention_variant_storage(resolved, packed_operands, variant.kv_storage)?;
+    validate_attention_variant_storage(resolved, variant.kv_storage)?;
     let (mma_selection, row_schedule) =
         AttentionMmaSelection::from_variant(variant).map_err(|(axis, value)| {
             EmitError::CachedAttentionVariantAxisNotSupported { axis, value }
@@ -143,8 +139,7 @@ pub(crate) fn emit_with_attention_variant_and_knobs(
     #[cfg(feature = "metal-attn-split-rows")]
     validate_decomposition_selection(resolved, row_schedule)?;
     emit_inner_with_mma_selection(
-        resolved,
-        packed_operands,
+        &lowered(resolved, numeric_policy),
         numeric_policy,
         knobs,
         false,
@@ -158,35 +153,21 @@ pub(crate) fn emit_with_attention_variant_and_knobs(
 #[cfg(feature = "metal-attn-variants")]
 pub fn inspect_attention_variant(
     resolved: &BoundOp,
-    packed_operands: &PackedOperands,
     numeric_policy: NumericPolicy,
     variant: AttentionVariant,
 ) -> Result<AttentionDispatchManifest, EmitError> {
-    inspect_attention_variant_and_knobs(
-        resolved,
-        packed_operands,
-        numeric_policy,
-        variant,
-        &EmitKnobs::default(),
-    )
+    inspect_attention_variant_and_knobs(resolved, numeric_policy, variant, &EmitKnobs::default())
 }
 
 #[cfg(feature = "metal-attn-variants")]
 pub(crate) fn inspect_attention_variant_and_knobs(
     resolved: &BoundOp,
-    packed_operands: &PackedOperands,
     numeric_policy: NumericPolicy,
     variant: AttentionVariant,
     knobs: &EmitKnobs,
 ) -> Result<AttentionDispatchManifest, EmitError> {
-    let kernel = emit_with_attention_variant_and_knobs(
-        resolved,
-        packed_operands,
-        numeric_policy,
-        variant,
-        knobs,
-    )?;
-    let quantized = operand_codecs(resolved, packed_operands);
+    let kernel = emit_with_attention_variant_and_knobs(resolved, numeric_policy, variant, knobs)?;
+    let quantized = resolved.operand_formats().collect::<Vec<_>>();
     let cache_codec = cached_attention_kv_codec(resolved.node, &quantized)?;
     let (mma_selection, selected_schedule) =
         AttentionMmaSelection::from_variant(variant).map_err(|(axis, value)| {
@@ -200,13 +181,8 @@ pub(crate) fn inspect_attention_variant_and_knobs(
             value: "dispatch manifests require a supported cached-attention form",
         })?;
     let mut effective_variant = variant;
-    if variant.kv_storage == AttentionKvStorage::Bound {
-        effective_variant.kv_storage = match cache_codec {
-            Some(Codec::BFloat16) => AttentionKvStorage::Bf16,
-            Some(Codec::BFloat8) => AttentionKvStorage::Bf8,
-            Some(Codec::Float16) => AttentionKvStorage::F16,
-            _ => AttentionKvStorage::F32,
-        };
+    if variant.kv_storage.is_none() {
+        effective_variant.kv_storage = Some(cache_codec.unwrap_or_default());
     }
     if selected_schedule.has_shared_k() && !row_schedule.has_shared_k() {
         effective_variant.kv_reuse = AttentionKvReuse::Legacy;
@@ -248,52 +224,24 @@ impl AttentionDispatchManifest {
 #[cfg(feature = "metal-attn-variants")]
 pub(crate) fn validate_attention_variant_storage(
     resolved: &BoundOp,
-    packed_operands: &PackedOperands,
-    storage: AttentionKvStorage,
+    storage: Option<Codec>,
 ) -> Result<(), EmitError> {
     if !matches!(resolved.kind, BoundOpKind::CachedAttention { .. }) {
         return Ok(());
     }
-    let quantized = operand_codecs(resolved, packed_operands);
+    let quantized = resolved.operand_formats().collect::<Vec<_>>();
     let codec = cached_attention_kv_codec(resolved.node, &quantized)?;
-    let selected_storage = match storage {
-        AttentionKvStorage::Bound => return Ok(()),
-        AttentionKvStorage::F32 => "f32",
-        AttentionKvStorage::F16 => "f16",
-        AttentionKvStorage::Bf16 => "bf16",
-        AttentionKvStorage::Bf8 => "bf8",
+    let Some(selected) = storage else {
+        return Ok(());
     };
-    let bound_storage = match codec {
-        None => "f32",
-        Some(Codec::BFloat16) => "bf16",
-        Some(Codec::BFloat8) => "bf8",
-        Some(Codec::Float16) => "f16",
-        Some(_) => "unsupported packed storage",
-    };
-    if selected_storage != bound_storage {
+    let bound = codec.unwrap_or_default();
+    if selected != bound {
         return Err(EmitError::CachedAttentionVariantStorageMismatch {
-            selected: selected_storage,
-            bound: bound_storage,
+            selected: selected.name().unwrap_or("unnamed format"),
+            bound: bound.name().unwrap_or("unnamed format"),
         });
     }
     Ok(())
-}
-
-pub(super) fn emit_inner(
-    resolved: &BoundOp,
-    packed_operands: &PackedOperands,
-    numeric_policy: NumericPolicy,
-    knobs: &EmitKnobs,
-    expert_source_mode: bool,
-) -> Result<Kernel, EmitError> {
-    emit_inner_with_mma_selection(
-        resolved,
-        packed_operands,
-        numeric_policy,
-        knobs,
-        expert_source_mode,
-        AttentionKernelChoice::legacy(),
-    )
 }
 
 /// The attention kernel-selection pair that travels together through emit, pipeline
@@ -315,7 +263,6 @@ impl AttentionKernelChoice {
 
 pub(crate) fn emit_inner_with_mma_selection(
     resolved: &BoundOp,
-    packed_operands: &PackedOperands,
     numeric_policy: NumericPolicy,
     knobs: &EmitKnobs,
     expert_source_mode: bool,
@@ -323,18 +270,38 @@ pub(crate) fn emit_inner_with_mma_selection(
 ) -> Result<Kernel, EmitError> {
     emit_inner_with_mma_selection_and_layout(
         resolved,
-        packed_operands,
         numeric_policy,
         knobs,
         expert_source_mode,
         attention,
-        default_dense_mma_input_layout(resolved, packed_operands, numeric_policy),
+        default_dense_mma_input_layout(resolved, numeric_policy),
     )
 }
 
 pub(crate) fn emit_inner_with_mma_selection_and_layout(
     resolved: &BoundOp,
-    packed_operands: &PackedOperands,
+    numeric_policy: NumericPolicy,
+    knobs: &EmitKnobs,
+    expert_source_mode: bool,
+    attention: AttentionKernelChoice,
+    dense_mma_input_layout: FloatLayout,
+) -> Result<Kernel, EmitError> {
+    let mut kernel = emit_with_unresolved_splices(
+        resolved,
+        numeric_policy,
+        knobs,
+        expert_source_mode,
+        attention,
+        dense_mma_input_layout,
+    )?;
+    kernel.source = resolve_preamble_splices(core::mem::take(&mut kernel.source));
+    Ok(kernel)
+}
+
+/// The emitted kernel with its preamble splice mark still in place, for a caller that rewrites the
+/// body before [`resolve_preamble_splices`] decides which splices the finished kernel calls.
+pub(crate) fn emit_with_unresolved_splices(
+    resolved: &BoundOp,
     numeric_policy: NumericPolicy,
     knobs: &EmitKnobs,
     expert_source_mode: bool,
@@ -357,7 +324,7 @@ pub(crate) fn emit_inner_with_mma_selection_and_layout(
             entry.push_str(&flash_qk_token(knobs.flash_qk_operand));
         }
     }
-    let quantized = operand_codecs(resolved, packed_operands);
+    let quantized = resolved.operand_formats().collect::<Vec<_>>();
     let grid = grid_spec_with_tile_height(
         resolved,
         &quantized,
@@ -368,7 +335,6 @@ pub(crate) fn emit_inner_with_mma_selection_and_layout(
     )?;
     let extras = metal_specialization(
         resolved,
-        packed_operands,
         numeric_policy,
         knobs,
         &grid,
@@ -376,8 +342,8 @@ pub(crate) fn emit_inner_with_mma_selection_and_layout(
         row_schedule,
     );
     let source = match &resolved.kind {
-        BoundOpKind::CachedAttention { .. } => cached_attention_kv_codecs(resolved.node, &quantized)
-            .and_then(|cached_kv_codecs| {
+        BoundOpKind::CachedAttention { .. } => {
+            cached_attention_kv_codecs(resolved.node, &quantized).and_then(|cached_kv_codecs| {
                 render_cached_attention_with_mma_selection(
                     resolved,
                     &entry,
@@ -387,7 +353,8 @@ pub(crate) fn emit_inner_with_mma_selection_and_layout(
                     row_schedule,
                     knobs.flash_qk_operand,
                 )
-            }),
+            })
+        }
         BoundOpKind::CachedSoftmaxWeights { .. } => {
             render_cached_softmax_weights(resolved, &entry, knobs)
         }
@@ -410,7 +377,8 @@ pub(crate) fn emit_inner_with_mma_selection_and_layout(
         } => render_scan(resolved, &entry, &quantized),
         // `moe_round_group_candidates`'s own round-merged fold: round 0's
         // body is rendered by the EXISTING `render_reduce` (bit-exact by
-        // construction, `round_zero_reduce_bound`'s own doc), then spliced
+        // construction, `round_zero_reduce_bound`'s own doc; it copies the
+        // reduce schedule `lower` already wrote on the batched op), then spliced
         // (`splice_round_batched_reduce_base_table`) to walk
         // `thread_position_in_grid.z` into a per-round `RoundBase` offset
         // instead of reading round 0's own route/output `k` times.
@@ -520,6 +488,8 @@ pub(crate) fn round_zero_reduce_bound(resolved: &BoundOp) -> BoundOp {
         node: resolved.node,
         dtype: resolved.dtype,
         extents: resolved.extents.clone(),
+        reduce_admits_tree: resolved.reduce_admits_tree,
+        reduce_folds_as_tree: resolved.reduce_folds_as_tree,
         kind: BoundOpKind::Reduce {
             element_body: element_body.clone(),
             reduce_op: *reduce_op,
@@ -565,7 +535,7 @@ pub(crate) fn splice_round_batched_reduce_base_table(
     let gather_slot = round_zero
         .operands()
         .iter()
-        .position(|(_, _, lookup)| lookup.is_some())
+        .position(|(_, _, lookup, _)| lookup.is_some())
         .and_then(|index| gather_slots(&round_zero)[index])
         .ok_or(EmitError::RenderKindMismatch {
             node: resolved.node,
@@ -720,19 +690,11 @@ fn reduce_round_count(_resolved: &BoundOp) -> Option<u64> {
 /// consume, while ordinary [`emit`] callers remain byte-for-byte unchanged.
 pub fn emit_with_expert_sources(
     resolved: &BoundOp,
-    packed_operands: &PackedOperands,
     numeric_policy: NumericPolicy,
     knobs: &EmitKnobs,
     source_node: NodeId,
 ) -> Result<Kernel, EmitError> {
-    emit_with_expert_sources_mode(
-        resolved,
-        packed_operands,
-        numeric_policy,
-        knobs,
-        source_node,
-        None,
-    )
+    emit_with_expert_sources_mode(resolved, numeric_policy, knobs, source_node, None)
 }
 
 /// Emits a substituted expert kernel while retaining the bound operand's
@@ -740,20 +702,12 @@ pub fn emit_with_expert_sources(
 /// same codec; mixed selections must use [`emit_with_expert_sources`].
 pub fn emit_with_uniform_expert_source(
     resolved: &BoundOp,
-    packed_operands: &PackedOperands,
     numeric_policy: NumericPolicy,
     knobs: &EmitKnobs,
     source_node: NodeId,
     codec: Codec,
 ) -> Result<Kernel, EmitError> {
-    emit_with_expert_sources_mode(
-        resolved,
-        packed_operands,
-        numeric_policy,
-        knobs,
-        source_node,
-        Some(codec),
-    )
+    emit_with_expert_sources_mode(resolved, numeric_policy, knobs, source_node, Some(codec))
 }
 
 /// The launch grid [`emit_with_expert_sources`] / [`emit_with_uniform_expert_source`] render for `resolved`, without rendering.
@@ -764,17 +718,16 @@ pub fn emit_with_uniform_expert_source(
 /// `validate`'s structural rejection and `grid_threads`' unlaunchable grid.
 pub fn expert_source_grid(
     resolved: &BoundOp,
-    packed_operands: &PackedOperands,
     numeric_policy: NumericPolicy,
     knobs: &EmitKnobs,
     source_node: NodeId,
     uniform_codec: Option<Codec>,
 ) -> Result<GridSpec, EmitError> {
     validate(resolved)?;
-    let source_packed_operands = expert_source_packed_operands(packed_operands, source_node, uniform_codec);
-    let quantized = operand_codecs(resolved, &source_packed_operands);
+    let described = expert_source_described(resolved, source_node, uniform_codec, numeric_policy);
+    let quantized = described.operand_formats().collect::<Vec<_>>();
     grid_spec_with_tile_height(
-        resolved,
+        &lowered(resolved, numeric_policy),
         &quantized,
         numeric_policy,
         uniform_codec.is_none(),
@@ -783,23 +736,23 @@ pub fn expert_source_grid(
     )
 }
 
-fn expert_source_packed_operands(
-    packed_operands: &PackedOperands,
+fn expert_source_described(
+    resolved: &BoundOp,
     source_node: NodeId,
     uniform_codec: Option<Codec>,
-) -> PackedOperands {
-    let mut source_packed_operands = packed_operands.clone();
-    if let Some(codec) = uniform_codec {
-        source_packed_operands.insert(source_node, codec);
-    } else {
-        source_packed_operands.remove(&source_node);
-    }
-    source_packed_operands
+    numeric_policy: NumericPolicy,
+) -> BoundOp {
+    // a uniform source keeps the format the bind stamped (the driver offers one only when every
+    // descriptor and the bound operand agree); a mixed source is a raw read
+    let described = match uniform_codec {
+        Some(_) => resolved.clone(),
+        None => resolved.clone().without_source_format(source_node),
+    };
+    lowered(&described, numeric_policy)
 }
 
 pub(super) fn emit_with_expert_sources_mode(
     resolved: &BoundOp,
-    packed_operands: &PackedOperands,
     numeric_policy: NumericPolicy,
     knobs: &EmitKnobs,
     source_node: NodeId,
@@ -811,28 +764,29 @@ pub(super) fn emit_with_expert_sources_mode(
     // and would interpret a low-copy Q2_K expert as Q4_K. Rendering the source
     // operand as scalar first leaves every read visible to the descriptor-aware
     // replacement below, whose codec tag selects the decoder at runtime.
-    let source_packed_operands = expert_source_packed_operands(packed_operands, source_node, uniform_codec);
-    let mut kernel = emit_inner(
-        resolved,
-        &source_packed_operands,
+    let described = expert_source_described(resolved, source_node, uniform_codec, numeric_policy);
+    let mut kernel = emit_with_unresolved_splices(
+        &described,
         numeric_policy,
         knobs,
         uniform_codec.is_none(),
+        AttentionKernelChoice::legacy(),
+        default_dense_mma_input_layout(&described, numeric_policy),
     )?;
     // Replace the gathered weight read with the descriptor-aware form. The
     // ordinary emitter remains unchanged; this opt-in path is selected only
     // when a residency table is supplied for this operand.
-    if let Some((weight_index, (_, _, Some(_)))) = resolved
+    if let Some((weight_index, (_, _, Some(_), _))) = resolved
         .operands()
         .iter()
         .enumerate()
-        .find(|(_, (node, _, _lookup))| *node == source_node)
+        .find(|(_, (node, _, _lookup, _))| *node == source_node)
     {
         let gather_slot = resolved
             .operands()
             .iter()
             .take(weight_index)
-            .filter(|(_, _, lookup)| lookup.is_some())
+            .filter(|(_, _, lookup, _)| lookup.is_some())
             .count();
         let row_block_source = kernel.source.contains("long weight_base[");
         let offset = format!("off{weight_index}");
@@ -840,9 +794,13 @@ pub(super) fn emit_with_expert_sources_mode(
         // source operand is stripped above) and `uniform_codec` on the uniform path. Take it from
         // the same operands the render used, so no hand list can fall behind the codecs a source
         // may carry (a Q3_K uniform source with its packed rows off kept its raw reads).
-        let base_codec = source_packed_operands.get(&source_node).copied();
+        let base_codec = uniform_codec;
+        let quantized = described.operand_formats().collect::<Vec<_>>();
         if let Some(codec) = uniform_codec
-            && !kernel.source.contains(&format!("uniform_expert_element_from_offset_{}(", codec_cache_key(codec)))
+            && !splice_declares(&format!(
+                "uniform_expert_element_from_offset_{}(",
+                codec_cache_key(codec)
+            ))
         {
             return Err(EmitError::RenderKindMismatch {
                 node: resolved.node,
@@ -863,7 +821,7 @@ pub(super) fn emit_with_expert_sources_mode(
             } else {
                 format!("u.gather_element_stride[{gather_slot}]")
             };
-            let old = operand_read(weight_index, offset_name, codec);
+            let old = operand_read(&quantized, weight_index, offset_name, codec);
             let replacement = if offset_name == format!("walk{weight_index}") {
                 format!(
                     "mixed_expert_element_from_local(expert_base{weight_index}, expert_codec{weight_index}, {offset_name})"
@@ -1081,6 +1039,7 @@ pub(super) fn emit_with_expert_sources_mode(
     kernel.source.insert_str(adjusted_body_start, &parameters);
     kernel.bindings.push(payload_binding);
     kernel.bindings.push(descriptor_binding);
+    kernel.source = resolve_preamble_splices(core::mem::take(&mut kernel.source));
     Ok(kernel)
 }
 
@@ -1299,7 +1258,9 @@ pub(super) fn packed_row_block_shape_token(
     else {
         return 'S';
     };
-    if let Some(block) = tiled_gemm_block(resolved, quantized, *reduce_op, *init, output_axes, knobs) {
+    if let Some(block) =
+        tiled_gemm_block(resolved, quantized, *reduce_op, *init, output_axes, knobs)
+    {
         expert_group_shape_token(&block)
     } else if let Some(block) = packed_row_block(resolved, quantized, knobs) {
         if packed_row_block_token_total(&block, &resolved.extents) > 1 {
@@ -1525,7 +1486,14 @@ fn multi_row_generic_arm_current(
         return None;
     };
     if fast_q4k_active(resolved, quantized, &block, *reduce_op, expert_source_mode)
-        || fast_q4_0_active(resolved, quantized, &block, *reduce_op, knobs, expert_source_mode)
+        || fast_q4_0_active(
+            resolved,
+            quantized,
+            &block,
+            *reduce_op,
+            knobs,
+            expert_source_mode,
+        )
         || fast_q6k_active(resolved, quantized, &block, *reduce_op, expert_source_mode)
     {
         return None;
@@ -1646,7 +1614,14 @@ pub(super) fn coord_index32_active(
     else {
         return index_family(resolved, quantized, numeric_policy, knobs, row_schedule).is_some_and(
             |family| {
-                index_family_fits(resolved, quantized, numeric_policy, knobs, row_schedule, family)
+                index_family_fits(
+                    resolved,
+                    quantized,
+                    numeric_policy,
+                    knobs,
+                    row_schedule,
+                    family,
+                )
             },
         );
     };
@@ -1664,7 +1639,14 @@ pub(super) fn coord_index32_active(
     {
         return index_family(resolved, quantized, numeric_policy, knobs, row_schedule).is_some_and(
             |family| {
-                index_family_fits(resolved, quantized, numeric_policy, knobs, row_schedule, family)
+                index_family_fits(
+                    resolved,
+                    quantized,
+                    numeric_policy,
+                    knobs,
+                    row_schedule,
+                    family,
+                )
             },
         );
     }
@@ -1943,16 +1925,15 @@ fn serial_fold_extents_value(
 /// is also the only source [`kernel_identity`]'s own key text renders from.
 pub(super) fn metal_specialization(
     resolved: &BoundOp,
-    packed_operands: &PackedOperands,
     numeric_policy: NumericPolicy,
     knobs: &EmitKnobs,
     grid: &GridSpec,
     dense_mma_input_layout: FloatLayout,
     row_schedule: AttentionRowSchedule,
 ) -> crate::identity::MetalOnlyExtras {
-    let quantized = operand_codecs(resolved, packed_operands);
+    let quantized = resolved.operand_formats().collect::<Vec<_>>();
     let grouped_gemm_formats = crate::bind_plan::routed_contraction_input(
-        resolved, packed_operands, &knobs.operand_dtypes, numeric_policy,
+        resolved, &knobs.operand_dtypes, numeric_policy,
     )
     .and_then(|(_, input)| {
         let token = device_scalar_token(DType::Layout(input.source()))?;
@@ -1977,29 +1958,36 @@ pub(super) fn metal_specialization(
         operand_aliases: operand_alias_cache_token(resolved),
         numeric_policy_token: Some(crate::identity::numeric_policy_cache_token(numeric_policy)),
         merged_z: None,
-        packed_row_block_rows_override: packed_row_block(resolved, &quantized, knobs).and_then(|block| {
-            let geometry = packed_row_geometry(resolved, &quantized, &block, knobs);
-            let rows = geometry.rows_per_simdgroup;
-            // a split geometry's rows are its own default, never an override
-            (geometry.k_split == 1 && rows != codec_rows_per_simdgroup_default(block.codec))
-                .then_some(rows)
-        }),
+        packed_row_block_rows_override: packed_row_block(resolved, &quantized, knobs).and_then(
+            |block| {
+                let geometry = packed_row_geometry(resolved, &quantized, &block, knobs);
+                let rows = geometry.rows_per_simdgroup;
+                // a split geometry's rows are its own default, never an override
+                (geometry.k_split == 1 && rows != codec_rows_per_simdgroup_default(block.codec))
+                    .then_some(rows)
+            },
+        ),
         packed_row_k_split: packed_row_block(resolved, &quantized, knobs).and_then(|block| {
             let geometry = packed_row_geometry(resolved, &quantized, &block, knobs);
-            let split = u8::try_from(geometry.k_split).ok().filter(|&split| split > 1)?;
+            let split = u8::try_from(geometry.k_split)
+                .ok()
+                .filter(|&split| split > 1)?;
             let rows = u8::try_from(geometry.rows_per_simdgroup).ok()?;
             Some((split, rows))
         }),
         packed_row_lane_run: packed_row_block(resolved, &quantized, knobs).and_then(|block| {
             let geometry = packed_row_geometry(resolved, &quantized, &block, knobs);
-            let run = packed_row_lane_run(resolved, &block, numeric_policy, knobs, geometry.k_split)?;
+            let run =
+                packed_row_lane_run(resolved, &block, numeric_policy, knobs, geometry.k_split)?;
             u8::try_from(run.run_bytes).ok()
         }),
-        packed_row_activation_cap: packed_row_block(resolved, &quantized, knobs).and_then(|block| {
-            let token_total = packed_row_block_token_total(&block, &resolved.extents);
-            let cap = packed_row_activation_cap(token_total);
-            (token_total > 1 && cap != crate::sized::PACKED_ROW_ACTIVATION_GROUP).then_some(cap)
-        }),
+        packed_row_activation_cap: packed_row_block(resolved, &quantized, knobs).and_then(
+            |block| {
+                let token_total = packed_row_block_token_total(&block, &resolved.extents);
+                let cap = packed_row_activation_cap(token_total);
+                (token_total > 1 && cap != crate::sized::PACKED_ROW_ACTIVATION_GROUP).then_some(cap)
+            },
+        ),
         packed_row_level_stage_words: packed_row_level_stage_words(resolved, &quantized, knobs),
         q4_0_multi_row_hoist: q4_0_multi_row_hoist_active(resolved, &quantized, knobs),
         q4_0_multi_row_pair_lane: q4_0_multi_row_pair_lane_active(resolved, &quantized, knobs),
@@ -2030,7 +2018,9 @@ pub(super) fn metal_specialization(
                 init,
                 output_axes,
                 ..
-            } => tiled_gemm_q4_0_active(resolved, &quantized, *reduce_op, *init, output_axes, knobs),
+            } => {
+                tiled_gemm_q4_0_active(resolved, &quantized, *reduce_op, *init, output_axes, knobs)
+            }
             _ => false,
         },
         reduction_literal,
@@ -2067,7 +2057,14 @@ pub(super) fn metal_specialization(
                 init,
                 output_axes,
                 ..
-            } => wide_activation_load_active(resolved, &quantized, *reduce_op, *init, output_axes, knobs),
+            } => wide_activation_load_active(
+                resolved,
+                &quantized,
+                *reduce_op,
+                *init,
+                output_axes,
+                knobs,
+            ),
             _ => false,
         },
         tiled_gemm_slim_tgmem: match &resolved.kind {
@@ -2114,7 +2111,14 @@ pub(super) fn metal_specialization(
                 init,
                 output_axes,
                 ..
-            } => wide_weight_stage_active(resolved, &quantized, *reduce_op, *init, output_axes, knobs),
+            } => wide_weight_stage_active(
+                resolved,
+                &quantized,
+                *reduce_op,
+                *init,
+                output_axes,
+                knobs,
+            ),
             _ => false,
         },
         tiled_gemm_grid2d: match &resolved.kind {
@@ -2193,22 +2197,20 @@ pub(super) fn metal_specialization(
 )]
 pub(crate) fn kernel_cache_key(
     resolved: &BoundOp,
-    packed_operands: &PackedOperands,
     numeric_policy: NumericPolicy,
 ) -> Result<String, EmitError> {
-    kernel_cache_key_with_knobs(resolved, packed_operands, numeric_policy, &ambient_knobs())
+    kernel_cache_key_with_knobs(resolved, numeric_policy, &ambient_knobs())
 }
 
 #[cfg(test)]
 pub(crate) fn kernel_cache_key_with_knobs(
     resolved: &BoundOp,
-    packed_operands: &PackedOperands,
     numeric_policy: NumericPolicy,
     knobs: &EmitKnobs,
 ) -> Result<String, EmitError> {
-    let quantized = operand_codecs(resolved, packed_operands);
+    let quantized = resolved.operand_formats().collect::<Vec<_>>();
     let grid = grid_spec(resolved, &quantized, numeric_policy, false, knobs)?;
-    kernel_cache_key_for_grid(resolved, packed_operands, numeric_policy, knobs, &grid)
+    kernel_cache_key_for_grid(resolved, numeric_policy, knobs, &grid)
 }
 
 /// [`kernel_cache_key`] for a caller that already holds this op's
@@ -2219,18 +2221,16 @@ pub(crate) fn kernel_cache_key_with_knobs(
 #[cfg(test)]
 pub(crate) fn kernel_cache_key_for_grid(
     resolved: &BoundOp,
-    packed_operands: &PackedOperands,
     numeric_policy: NumericPolicy,
     knobs: &EmitKnobs,
     grid: &GridSpec,
 ) -> Result<String, EmitError> {
     kernel_cache_key_for_grid_with_layout(
         resolved,
-        packed_operands,
         numeric_policy,
         knobs,
         grid,
-        default_dense_mma_input_layout(resolved, packed_operands, numeric_policy),
+        default_dense_mma_input_layout(resolved, numeric_policy),
         AttentionRowSchedule::legacy(),
     )
 }
@@ -2238,7 +2238,6 @@ pub(crate) fn kernel_cache_key_for_grid(
 #[cfg(any(test, all(feature = "metal", target_os = "macos")))]
 pub(crate) fn kernel_cache_key_for_grid_with_layout(
     resolved: &BoundOp,
-    packed_operands: &PackedOperands,
     numeric_policy: NumericPolicy,
     knobs: &EmitKnobs,
     grid: &GridSpec,
@@ -2257,10 +2256,8 @@ pub(crate) fn kernel_cache_key_for_grid_with_layout(
     let mut identity = crate::identity::kernel_identity(
         crate::identity::KernelLanguage::Metal,
         resolved,
-        packed_operands,
         metal_specialization(
             resolved,
-            packed_operands,
             numeric_policy,
             knobs,
             grid,
@@ -2271,12 +2268,12 @@ pub(crate) fn kernel_cache_key_for_grid_with_layout(
     );
     // the flash QK operand changes the rendered source, so it keys the pipeline as it does the entry name
     #[cfg(feature = "metal-attn-split-rows")]
-    if matches!(resolved.kind, BoundOpKind::CachedAttention { .. }) && row_schedule.for_op(&resolved.kind).is_flash() {
+    if matches!(resolved.kind, BoundOpKind::CachedAttention { .. })
+        && row_schedule.for_op(&resolved.kind).is_flash()
+    {
         identity.push_str(&flash_qk_token(knobs.flash_qk_operand));
     }
-    if let Some((_, _, _, _, experts)) =
-        crate::msl::route_compaction_key(resolved, packed_operands, knobs)
-    {
+    if let Some((_, _, _, _, experts)) = crate::msl::route_compaction_key(resolved, knobs) {
         // the token count is a uniform read (`token_extent`), not source, so only the expert count keys the kernel
         identity.push_str("_route");
         identity.push_str(&experts.to_string());
@@ -2304,13 +2301,11 @@ pub(crate) fn kernel_cache_key_for_grid_with_layout(
 )]
 pub(crate) fn kernel_dispatch_shape(
     resolved: &BoundOp,
-    packed_operands: &PackedOperands,
     numeric_policy: NumericPolicy,
     knobs: &EmitKnobs,
 ) -> Result<(Vec<Binding>, GridSpec), EmitError> {
     kernel_dispatch_shape_with_schedule(
         resolved,
-        packed_operands,
         numeric_policy,
         AttentionRowSchedule::legacy(),
         knobs,
@@ -2320,20 +2315,20 @@ pub(crate) fn kernel_dispatch_shape(
 #[cfg(feature = "metal-core")]
 pub(crate) fn kernel_dispatch_shape_with_schedule(
     resolved: &BoundOp,
-    packed_operands: &PackedOperands,
     numeric_policy: NumericPolicy,
     schedule: AttentionRowSchedule,
     knobs: &EmitKnobs,
 ) -> Result<(Vec<Binding>, GridSpec), EmitError> {
     validate(resolved)?;
-    let quantized = operand_codecs(resolved, packed_operands);
+    let quantized = resolved.operand_formats().collect::<Vec<_>>();
     let is_split_cached_attention =
         cached_attention_form_with_schedule(&resolved.kind, numeric_policy, schedule)
             .is_some_and(CachedAttentionForm::needs_merge);
     // `kernel_dispatch_shape` has no expert-source caller (it never took
     // `expert_source_mode` before this parameter existed either) -- `false`
     // reproduces that pre-existing scope exactly.
-    let grid = grid_spec_with_tile_height(resolved, &quantized, numeric_policy, false, schedule, knobs)?;
+    let grid =
+        grid_spec_with_tile_height(resolved, &quantized, numeric_policy, false, schedule, knobs)?;
     Ok((
         if is_split_cached_attention {
             split_bindings_with_scratch(resolved)
@@ -2388,7 +2383,13 @@ pub(crate) fn grid_spec_with_tile_height(
     knobs: &EmitKnobs,
 ) -> Result<GridSpec, EmitError> {
     let threads = if schedule == AttentionRowSchedule::legacy() {
-        grid_threads(resolved, quantized, numeric_policy, expert_source_mode, knobs)?
+        grid_threads(
+            resolved,
+            quantized,
+            numeric_policy,
+            expert_source_mode,
+            knobs,
+        )?
     } else {
         grid_threads_with_schedule(
             resolved,
@@ -2402,7 +2403,13 @@ pub(crate) fn grid_spec_with_tile_height(
     let threadgroup_width = if schedule == AttentionRowSchedule::legacy() {
         tiled_gemm_threadgroup_width(resolved, quantized, numeric_policy, knobs)
     } else {
-        tiled_gemm_threadgroup_width_with_schedule(resolved, quantized, numeric_policy, schedule, knobs)
+        tiled_gemm_threadgroup_width_with_schedule(
+            resolved,
+            quantized,
+            numeric_policy,
+            schedule,
+            knobs,
+        )
     };
     Ok(GridSpec {
         threads,
@@ -2423,62 +2430,6 @@ pub(crate) fn grid_spec_with_tile_height(
 // `SIMD_WIDTH` moved to `crate::sized::SIMD_WIDTH` (the build-time floor's
 // only configuration surface) -- imported at the top of this file.
 
-/// Whether `resolved` is a `Keep::Reduce` fold whose `reduce_op` is
-/// associative and commutative (`Add`, `Multiply`, `Maximum`, `Minimum`) with
-/// a gather whose index lookup is invariant across every reduction axis, AND
-/// whose reduced-axis extent meets
-/// [`crate::sized::COOPERATIVE_REDUCE_MIN_LEN`] — the set [`render_reduce`]
-/// emits a SIMD-group cooperative loop for instead of the one-thread-per-
-/// output serial fold. `Subtract`/`Divide` are not associative, so
-/// reordering their combination across lanes is not imprecise, it is wrong —
-/// they and every other `ScalarOp` stay on the serial path. A gather is
-/// admitted only when its index lookup is constant over every reduced axis;
-/// the fetched index is then broadcast once per simdgroup and the existing
-/// lane-0 fault reporting remains sufficient.
-///
-/// The length gate exists because a cooperative reduce always launches
-/// `SIMD_WIDTH`(32) lanes per output regardless of how many elements each
-/// output folds — a 34-long attention reduce pays a full `simd_sum` combine
-/// for 34 elements of real work across 32 mostly-idle lanes. `min_len == 0`
-/// (the sentinel, not a real length any reduce can be shorter than) makes
-/// this check vacuous, so every op that clears the op/gather gate above
-/// stays cooperative — the routing every build before this key existed used,
-/// and the `omega-runtime.toml` default: that "mostly-idle lanes" framing
-/// turned out to predict the wrong direction on real hardware (that file's
-/// own `[cooperative_reduce]` doc has the measured numbers) — these
-/// reduces are memory-latency-bound, and the serial route's 32x-fewer
-/// threads hides less load latency than the idle lanes cost, so routing
-/// short reduces off cooperative made them slower, not faster.
-pub(super) fn reduce_is_cooperative(resolved: &BoundOp) -> bool {
-    match &resolved.kind {
-        BoundOpKind::Reduce {
-            keep: Keep::Reduce,
-            reduce_op,
-            output_axes,
-            ..
-        } => {
-            if !is_cooperative_reduce_op(*reduce_op)
-                || !gather_is_reduction_invariant(resolved, output_axes)
-            {
-                return false;
-            }
-            let length = reduction_len(resolved, output_axes);
-            meets_cooperative_min_len(length)
-                && !short_fold_prefers_serial(length, output_count(resolved, output_axes))
-        }
-        _ => false,
-    }
-}
-
-/// The cooperative renderer is a tree reduction across SIMD lanes.  That is
-/// the [`NumericRewrite::TreeReduce`] rewrite, so a bit-exact plan must keep
-/// the serial renderer even when the shape itself is eligible.  Keeping the
-/// policy gate beside the structural gate prevents dispatch geometry and the
-/// emitted body from selecting different fold orders.
-pub(super) fn reduce_is_cooperative_for_policy(resolved: &BoundOp, policy: NumericPolicy) -> bool {
-    reduce_is_cooperative(resolved) && admit(policy, NumericRewrite::TreeReduce).is_ok()
-}
-
 /// Whether `resolved` carries a broadcast-reduce epilogue (RMSNorm-shaped
 /// `x * inv_rms`) -- the one write tail only [`push_cooperative_reduce_tail`]
 /// renders (`render_reduce`'s own doc on `is_broadcast_epilogue`).
@@ -2498,7 +2449,7 @@ pub(super) fn reduce_has_broadcast_epilogue(resolved: &BoundOp) -> bool {
 /// only needed by the one sub-branch that DOES (the generic per-lane
 /// `simd_sum` walk `push_cooperative_reduce_body` falls back to). Gating
 /// entry to the whole function on that permission -- what a bare
-/// [`reduce_is_cooperative_for_policy`] call here would do -- strands every
+/// [`BoundOp::reduce_folds_as_tree`] read here would do -- strands every
 /// specialized decoder behind a policy check they never needed, sending a
 /// bit-exact default policy (every fixture and the default runtime) to
 /// [`push_serial_reduce_body`], which renders none of them: this is the
@@ -2525,9 +2476,19 @@ pub(super) fn reduce_is_cooperative_dispatch(
     // the dense tile launch (`tiled_gemm_grid2d_spec`, `grid_threads`,
     // `tiled_gemm_threadgroup_width`) is chosen by `classify_dense_batched_gemm`
     // alone, which never reads the generic fold's length rules; asking
-    // `reduce_is_cooperative` here would render the serial body into a tile
+    // `reduce_admits_tree` here would render the serial body into a tile
     // launch and leave every output past the first `gid` row unwritten
-    if dense_batched_gemm_block(resolved, quantized, policy, reduce_op, init, output_axes, knobs).is_some() {
+    if dense_batched_gemm_block(
+        resolved,
+        quantized,
+        policy,
+        reduce_op,
+        init,
+        output_axes,
+        knobs,
+    )
+    .is_some()
+    {
         return true;
     }
     // `emit_with_expert_sources_mode`'s string substitution hunts for the
@@ -2543,9 +2504,9 @@ pub(super) fn reduce_is_cooperative_dispatch(
         || tiled_gemm_block(resolved, quantized, reduce_op, init, output_axes, knobs).is_some()
         || packed_row_block_admitted(resolved, quantized, knobs)
     {
-        reduce_is_cooperative(resolved)
+        resolved.reduce_admits_tree
     } else {
-        reduce_is_cooperative_for_policy(resolved, policy)
+        resolved.reduce_folds_as_tree
     }
 }
 
@@ -2558,7 +2519,11 @@ pub(super) fn reduce_is_cooperative_dispatch(
 /// without this, a declined grouped-expert reduce silently fell back to
 /// `reduce-cooperative` with no record of which of the seven
 /// [`classify_packed_row_block`] conditions gave up on it.
-pub(super) fn packed_row_block_admitted(resolved: &BoundOp, quantized: &[Option<Codec>], knobs: &EmitKnobs) -> bool {
+pub(super) fn packed_row_block_admitted(
+    resolved: &BoundOp,
+    quantized: &[Option<Codec>],
+    knobs: &EmitKnobs,
+) -> bool {
     // The experimental mixed-source path must use the descriptor-aware
     // element reader; row-block pointer hoisting has a separate address ABI.
     if knobs.enable_unsafe_metal_expert_sources {
@@ -2610,7 +2575,7 @@ pub(crate) fn debug_tiled_gemm_classification(
     init: ReduceInit,
     output_axes: &[u16],
     epilogue_body: &ComposedBody,
-    epilogue_operands: &[(NodeId, Layout, Option<Lookup>)],
+    epilogue_operands: &[BoundOperand],
     epilogue_broadcast_axes: &[u16],
     cache_key: &str,
     knobs: &EmitKnobs,
@@ -2740,7 +2705,7 @@ pub(crate) fn debug_tiled_gemm_classification(
                 let operand_strides: Vec<Vec<i64>> = resolved
                     .operands()
                     .iter()
-                    .map(|(_, layout, _)| {
+                    .map(|(_, layout, _, _)| {
                         (0..resolved.extents.len() as u16)
                             .map(|axis| layout.stride(axis))
                             .collect()
@@ -2749,7 +2714,7 @@ pub(crate) fn debug_tiled_gemm_classification(
                 let operand_nodes: Vec<u32> = resolved
                     .operands()
                     .iter()
-                    .map(|(node, _, _)| node.0)
+                    .map(|(node, _, _, _)| node.0)
                     .collect();
                 proxima_telemetry::debug!(
                     node = resolved.node.0,
@@ -2776,45 +2741,6 @@ pub(crate) fn debug_tiled_gemm_classification(
             }
         }
     }
-}
-
-/// `length >= COOPERATIVE_REDUCE_MIN_LEN`, factored out so clippy's
-/// `absurd_extreme_comparisons` lint has one site to allow rather than every
-/// call site: at the `omega-runtime.toml` default (0, `u64::MIN`) the
-/// comparison IS always true, and that is the intended behavior (see
-/// `reduce_is_cooperative`'s own doc) -- a config-driven threshold cannot be
-/// assumed non-degenerate by the linter, but `OMEGA_COOPERATIVE_REDUCE_MIN_
-/// LEN` overriding it to a real value at build time makes this a genuine
-/// runtime-varying comparison, not dead code.
-#[allow(clippy::absurd_extreme_comparisons)]
-pub(super) fn meets_cooperative_min_len(length: u64) -> bool {
-    length >= crate::sized::COOPERATIVE_REDUCE_MIN_LEN
-}
-
-/// A fold shorter than [`crate::sized::COOPERATIVE_SERIAL_BELOW_LEN`] leaves
-/// lanes of its 32-lane group idle, and that only costs when there are enough
-/// outputs for the idle lanes to be the bottleneck: at
-/// [`crate::sized::COOPERATIVE_SERIAL_MIN_OUTPUTS`] or more outputs the
-/// one-thread-per-output body keeps the machine full, while below it the
-/// cooperative body's extra threads hide load latency. Length and output count
-/// decide together because neither alone separates a prefill-width combine
-/// (8 long, a million outputs) from a decode-width one (8 long, a thousand).
-/// Zero in either key disables the rule.
-// the generated keys can be zero (the disabling sentinel), which makes one comparison vacuous
-#[allow(clippy::absurd_extreme_comparisons)]
-pub(super) fn short_fold_prefers_serial(length: u64, outputs: u64) -> bool {
-    crate::sized::COOPERATIVE_SERIAL_MIN_OUTPUTS != 0
-        && length < crate::sized::COOPERATIVE_SERIAL_BELOW_LEN
-        && outputs >= crate::sized::COOPERATIVE_SERIAL_MIN_OUTPUTS
-}
-
-/// Number of outputs the fold produces: the product of the extents of
-/// `output_axes`.
-pub(super) fn output_count(resolved: &BoundOp, output_axes: &[u16]) -> u64 {
-    output_axes
-        .iter()
-        .map(|&dim| resolved.extents[dim as usize])
-        .product()
 }
 
 /// Total element count one output folds over: the product of the extents of
@@ -2978,7 +2904,11 @@ pub(super) fn split_bindings_with_scratch(resolved: &BoundOp) -> Vec<Binding> {
 /// output, and needs its own (smaller) `Uniforms` blob -- no operand inputs,
 /// no gather, no fault buffer, since the merge is pure scratch-to-output
 /// rescale-and-copy.
-#[cfg(any(test, feature = "test-support", all(feature = "metal", target_os = "macos")))]
+#[cfg(any(
+    test,
+    feature = "test-support",
+    all(feature = "metal", target_os = "macos")
+))]
 pub(super) fn merge_bindings(resolved: &BoundOp) -> Vec<Binding> {
     alloc::vec![
         Binding::Scratch,
@@ -3267,7 +3197,7 @@ pub(super) fn classify_packed_row_block(
     knobs: &EmitKnobs,
 ) -> Result<PackedRowBlock, PackedRowBlockRejection> {
     let block = classify_packed_row_block_with(resolved, quantized, false, row_block_extent_multiple)?;
-    if let Some(slot) = crate::bind_plan::routed_product_activation(resolved, |slot| quantized[slot].is_some())
+    if let Some(slot) = crate::bind_plan::routed_product_activation(resolved)
         && device_scalar_token(knobs.operand_dtype(resolved.operands()[slot].0, resolved.dtype))
             != layout_render::hardware_word().map(|word| word.scalar)
     {
@@ -3329,21 +3259,37 @@ pub(super) fn row_block_extent_multiple(codec: Codec) -> Option<usize> {
     }
 }
 
-/// The codecs whose row-blocked body still addresses one 256-element super-block span per step
-/// (the K-quant bodies, and `Q8_0`, `Q4_0` and fp6 through their super-element readers), so their
-/// reduce extent must be a multiple of 256. This list only shrinks: a format the layout-rendered
-/// block body serves is decided by [`block_rendered_elements`], never added here.
-pub(super) const fn legacy_super_block_arm(codec: Codec) -> bool {
-    matches!(
-        codec,
-        Codec::Q3K
-            | Codec::Q4K
-            | Codec::Q5K
-            | Codec::Q6K
-            | Codec::Q8_0
-            | Codec::Q4_0
-            | Codec::Fp6E3M2
-    )
+/// Whether `codec`'s row-blocked body addresses one 256-element super-block span per step, so its
+/// reduce extent must be a multiple of 256. Decided by the block layout's super-block geometry,
+/// never by a format name: the sub-blocked K-quant family (one 256-element block of sub-blocks) and
+/// the flat scaled blocks the super-element readers serve (`Q8_0`'s signed byte run, `Q4_0`'s
+/// nibbles, fp6's straddling fields, eight 32-element blocks per span). A format the layout-rendered
+/// block body serves is [`block_rendered_elements`]'s to admit, never this arm.
+pub(super) fn legacy_super_block_arm(codec: Codec) -> bool {
+    let Codec::Block(layout) = codec else {
+        return false;
+    };
+    let elements = usize::from(layout.elements);
+    if elements == 0 || !Q4K_BLOCK_ELEMENTS.is_multiple_of(elements) {
+        return false;
+    }
+    // the sub-blocked K-quant super-block: `row_block_shape` refuses it and the generic arm reads
+    // it one sub-block at a time.
+    if layout.sub.is_some() {
+        return true;
+    }
+    // a flat block the super-element readers serve: 32 elements, no min, no high plane, no run
+    // scales, codes starting right after the scale, and either an integer code (the plain block,
+    // or the signed byte run) or a code `row_block_shape` cannot plane-read (the straddling fp6
+    // fields). the plane body reads the other flat blocks one block at a time.
+    let codes_after_scale = layout.element.low.base_bits
+        == u32::from(layout.scale.byte_offset) * 8 + u32::from(layout.scale.layout.width());
+    elements == 32
+        && layout.scale_runs.is_none()
+        && layout.min.is_none()
+        && layout.element.high.is_none()
+        && codes_after_scale
+        && (layout.element.code.is_integer() || row_block_shape(&codec).is_none())
 }
 
 /// The block elements of a codec the layout-rendered `CodeRead::Planes` body serves: a unit-scale
@@ -3372,7 +3318,8 @@ pub(super) fn block_rendered_elements(codec: Codec) -> Option<usize> {
 /// 16-bit type. The run pointer is cast to that type, so `Float16` (bound `half`) and `BFloat16`
 /// (bound `uchar`) take one arm. A scalar this does not name stays on the cooperative kernel.
 pub(super) fn scalar_run_read(codec: Codec) -> Option<FloatLayout> {
-    let (Some(RowBlockShape::Scalar), Codec::Scalar(layout)) = (row_block_shape(&codec), codec) else {
+    let (Some(RowBlockShape::Scalar), Codec::Scalar(layout)) = (row_block_shape(&codec), codec)
+    else {
         return None;
     };
     matches!(hardware_type(&layout), Some("half" | "bfloat")).then_some(layout)
@@ -3381,7 +3328,10 @@ pub(super) fn scalar_run_read(codec: Codec) -> Option<FloatLayout> {
 /// Whether the block body renders the op: a plain-product reduce over real f32 activations.
 /// Evaluated by `classify_packed_row_block` (admission) and
 /// `PackedBodySelect::select` (emission), so a codec is admitted exactly where emission renders it.
-pub(super) const fn block_codec_row_body_rendered(plain_product_reduce: bool, real_float: bool) -> bool {
+pub(super) const fn block_codec_row_body_rendered(
+    plain_product_reduce: bool,
+    real_float: bool,
+) -> bool {
     plain_product_reduce && real_float
 }
 
@@ -3389,9 +3339,7 @@ pub(super) const fn block_codec_row_body_rendered(plain_product_reduce: bool, re
 /// its packed layout. Decided by the properties `level_matvec_msl` covers (an explicit ladder or a signed
 /// grid with a per-element sign plane, sub-block scales, no block min) and never by a format name, so a refusal there is a refusal here.
 const fn level_row_block_elements(format: &LevelFormat) -> Option<usize> {
-    let Some(layout) = format.packing() else {
-        return None;
-    };
+    let layout = format.packing();
     let ladder = level_table_rendered(&format.levels);
     let scaled_sub_blocks = matches!(layout.sub, Some(sub) if sub.min.is_none());
     if ladder && scaled_sub_blocks && layout.min.is_none() && layout.scale_runs.is_none() {
@@ -3440,7 +3388,7 @@ pub(super) fn classify_packed_row_block_with(
     admit_gathered_rows: bool,
     extent_multiple: fn(Codec) -> Option<usize>,
 ) -> Result<PackedRowBlock, PackedRowBlockRejection> {
-    if !reduce_is_cooperative(resolved) {
+    if !resolved.reduce_admits_tree {
         return Err(PackedRowBlockRejection::NotCooperativeReduce);
     }
     let BoundOpKind::Reduce {
@@ -3827,12 +3775,16 @@ pub(super) fn classify_tiled_gemm(
         // only an explicit off falls back) which the row-blocked
         // `Q4_0` tests rely on, and `EmitKnobs::tiled_gemm_disable`, the same
         // control for any codec.
-        if (codec == Codec::Q4_0 && !knobs.tiled_gemm_q4_0) || tiled_gemm_codec_disabled(knobs, codec) {
+        if (codec == Codec::Q4_0 && !knobs.tiled_gemm_q4_0)
+            || tiled_gemm_codec_disabled(knobs, codec)
+        {
             return Err(TiledGemmRejection::CodecSwitchedOff {
                 codec: codec.name().unwrap_or("unnamed"),
             });
         }
-        if !scalar_weight_admitted(codec, knobs) || (gathered.is_some() && scalar_weight_widens(codec, knobs)) {
+        if !scalar_weight_admitted(codec, knobs)
+            || (gathered.is_some() && scalar_weight_widens(codec, knobs))
+        {
             return Err(TiledGemmRejection::ScalarWeightNotWidened {
                 codec: codec.name().unwrap_or("unnamed"),
             });
@@ -3858,7 +3810,8 @@ pub(super) fn classify_tiled_gemm(
         // limit" was this fold, not yet written).
         let weight_layout = &resolved.operands()[weight].1;
         let other_layout = &resolved.operands()[other].1;
-        let (contraction, token_axes, feature_axes) = split_tiled_axes(resolved, weight, output_axes)?;
+        let (contraction, token_axes, feature_axes) =
+            split_tiled_axes(resolved, weight, output_axes)?;
         if token_axes.is_empty() || feature_axes.is_empty() {
             return Err(TiledGemmRejection::AxisOwnershipAmbiguous);
         }
@@ -3925,7 +3878,9 @@ pub(super) fn classify_tiled_gemm(
                 return Err(TiledGemmRejection::GatheredActivationNotUnitStride);
             }
         }
-        if contraction_form(&contraction, &with_contraction_grants(Executes::BASE)) == ContractionForm::Rowwise {
+        if contraction_form(&contraction, &with_contraction_grants(Executes::BASE))
+            == ContractionForm::Rowwise
+        {
             return Err(TiledGemmRejection::TokenExtentBelowMinimum {
                 token_extent: contraction.token_total,
                 min_tokens: crate::sized::TILED_GEMM_MIN_TOKENS,
@@ -3951,9 +3906,10 @@ pub(super) fn classify_tiled_gemm(
         // An expert-grouped launch cuts its token axis by the route, not by
         // `N`, so it keeps the configured tile; every dense matmul takes the
         // tile its own output shape can hold.
-        let weight_bytes = layout_render::hardware_stage_type(&knobs.grouped_gemm_formats().dequant_out)
-            .ok_or(TiledGemmRejection::WeightStageHasNoHardwareType)?
-            .bytes;
+        let weight_bytes =
+            layout_render::hardware_stage_type(&knobs.grouped_gemm_formats().dequant_out)
+                .ok_or(TiledGemmRejection::WeightStageHasNoHardwareType)?
+                .bytes;
         let tile = if gathered.is_some() {
             TiledGemmTile::CONFIGURED
         } else {
@@ -3979,8 +3935,14 @@ fn split_tiled_axes(
     weight: usize,
     output_axes: &[u16],
 ) -> Result<(ProductContraction, Vec<u16>, Vec<u16>), TiledGemmRejection> {
-    let contraction = product_contraction(resolved, weight).ok_or(TiledGemmRejection::AxisOwnershipAmbiguous)?;
-    let axes_at = |positions: &[usize]| -> Vec<u16> { positions.iter().map(|&position| output_axes[position]).collect() };
+    let contraction =
+        product_contraction(resolved, weight).ok_or(TiledGemmRejection::AxisOwnershipAmbiguous)?;
+    let axes_at = |positions: &[usize]| -> Vec<u16> {
+        positions
+            .iter()
+            .map(|&position| output_axes[position])
+            .collect()
+    };
     let token_axes = axes_at(&contraction.token_positions);
     let feature_axes = axes_at(&contraction.feature_positions);
     Ok((contraction, token_axes, feature_axes))
@@ -4112,7 +4074,11 @@ fn tiled_gemm_dense_weight_block(
 /// The z extent of an expert-grouped tiled dispatch: one slice per expert the
 /// gathered weight can name; a single slice when the route is compacted, since
 /// the tiles then carry the expert. `None` for every other op.
-pub(super) fn expert_group_depth(resolved: &BoundOp, quantized: &[Option<Codec>], knobs: &EmitKnobs) -> Option<u64> {
+pub(super) fn expert_group_depth(
+    resolved: &BoundOp,
+    quantized: &[Option<Codec>],
+    knobs: &EmitKnobs,
+) -> Option<u64> {
     #[cfg(not(feature = "metal-tiled-gemm"))]
     {
         let _ = (resolved, quantized, knobs);
@@ -4260,7 +4226,7 @@ pub(super) fn direct_store_active(
     init: ReduceInit,
     output_axes: &[u16],
     epilogue_body: &ComposedBody,
-    epilogue_operands: &[(NodeId, Layout, Option<Lookup>)],
+    epilogue_operands: &[BoundOperand],
     knobs: &EmitKnobs,
 ) -> bool {
     if !knobs.tiled_gemm_direct_store {
@@ -4269,7 +4235,8 @@ pub(super) fn direct_store_active(
     if !crate::identity::reduce_epilogue_is_identity(epilogue_body, epilogue_operands) {
         return false;
     }
-    tiled_gemm_dense_weight_block(resolved, quantized, reduce_op, init, output_axes, knobs).is_some()
+    tiled_gemm_dense_weight_block(resolved, quantized, reduce_op, init, output_axes, knobs)
+        .is_some()
         || dense_batched_gemm_block(
             resolved,
             quantized,
@@ -4300,7 +4267,8 @@ pub(super) fn wide_weight_stage_active(
     if !knobs.tiled_gemm_wide_weight_stage {
         return false;
     }
-    tiled_gemm_dense_weight_block(resolved, quantized, reduce_op, init, output_axes, knobs).is_some()
+    tiled_gemm_dense_weight_block(resolved, quantized, reduce_op, init, output_axes, knobs)
+        .is_some()
 }
 
 #[cfg(not(feature = "metal-tiled-gemm"))]
@@ -4333,7 +4301,8 @@ pub(super) fn tiled_gemm_grid2d_active(
     if !knobs.tiled_gemm_grid2d {
         return false;
     }
-    tiled_gemm_dense_weight_block(resolved, quantized, reduce_op, init, output_axes, knobs).is_some()
+    tiled_gemm_dense_weight_block(resolved, quantized, reduce_op, init, output_axes, knobs)
+        .is_some()
         || dense_batched_gemm_block(
             resolved,
             quantized,
@@ -4475,46 +4444,47 @@ pub(super) fn tiled_gemm_grid2d_spec(
     ) {
         return Ok(None);
     }
-    let (feature_extent, token_extent, tile) =
-        if let Some(block) = tiled_gemm_block(resolved, quantized, reduce_op, init, output_axes, knobs) {
-            (
-                block
-                    .feature_axes
-                    .iter()
-                    .map(|&axis| resolved.extents[axis as usize])
-                    .product::<u64>(),
-                block
-                    .token_axes
-                    .iter()
-                    .map(|&axis| resolved.extents[axis as usize])
-                    .product::<u64>(),
-                block.tile,
-            )
-        } else if let Some(block) = dense_batched_gemm_block(
-            resolved,
-            quantized,
-            numeric_policy,
-            reduce_op,
-            init,
-            output_axes,
-            knobs,
-        ) {
-            (
-                block
-                    .feature_axes
-                    .iter()
-                    .map(|&axis| resolved.extents[axis as usize])
-                    .product::<u64>(),
-                block
-                    .token_axes
-                    .iter()
-                    .map(|&axis| resolved.extents[axis as usize])
-                    .product::<u64>(),
-                TiledGemmTile::CONFIGURED,
-            )
-        } else {
-            return Ok(None);
-        };
+    let (feature_extent, token_extent, tile) = if let Some(block) =
+        tiled_gemm_block(resolved, quantized, reduce_op, init, output_axes, knobs)
+    {
+        (
+            block
+                .feature_axes
+                .iter()
+                .map(|&axis| resolved.extents[axis as usize])
+                .product::<u64>(),
+            block
+                .token_axes
+                .iter()
+                .map(|&axis| resolved.extents[axis as usize])
+                .product::<u64>(),
+            block.tile,
+        )
+    } else if let Some(block) = dense_batched_gemm_block(
+        resolved,
+        quantized,
+        numeric_policy,
+        reduce_op,
+        init,
+        output_axes,
+        knobs,
+    ) {
+        (
+            block
+                .feature_axes
+                .iter()
+                .map(|&axis| resolved.extents[axis as usize])
+                .product::<u64>(),
+            block
+                .token_axes
+                .iter()
+                .map(|&axis| resolved.extents[axis as usize])
+                .product::<u64>(),
+            TiledGemmTile::CONFIGURED,
+        )
+    } else {
+        return Ok(None);
+    };
     let (row_tiles, col_tiles) = tile.tiles(feature_extent, token_extent);
     Ok(Some(Grid2DSpec {
         form: Grid2DForm::TileCoordinates,
@@ -4621,10 +4591,21 @@ pub(super) fn grid2d_for(
     let threadgroup_width = if schedule == AttentionRowSchedule::legacy() {
         tiled_gemm_threadgroup_width(resolved, quantized, numeric_policy, knobs)
     } else {
-        tiled_gemm_threadgroup_width_with_schedule(resolved, quantized, numeric_policy, schedule, knobs)
+        tiled_gemm_threadgroup_width_with_schedule(
+            resolved,
+            quantized,
+            numeric_policy,
+            schedule,
+            knobs,
+        )
     };
-    let width_is_neutral =
-        pinned_width_is_shape_neutral(resolved, quantized, numeric_policy, expert_source_mode, knobs);
+    let width_is_neutral = pinned_width_is_shape_neutral(
+        resolved,
+        quantized,
+        numeric_policy,
+        expert_source_mode,
+        knobs,
+    );
     flat_grid2d(resolved.node, threads, threadgroup_width, width_is_neutral).map(Some)
 }
 
@@ -4691,7 +4672,8 @@ pub(super) fn tiled_decode_codec_of(
     output_axes: &[u16],
     knobs: &EmitKnobs,
 ) -> Option<Codec> {
-    tiled_gemm_block(resolved, quantized, reduce_op, init, output_axes, knobs).map(|block| block.codec)
+    tiled_gemm_block(resolved, quantized, reduce_op, init, output_axes, knobs)
+        .map(|block| block.codec)
 }
 
 #[cfg(not(feature = "metal-tiled-gemm"))]
@@ -4716,7 +4698,7 @@ pub(super) fn direct_store_active(
     _init: ReduceInit,
     _output_axes: &[u16],
     _epilogue_body: &ComposedBody,
-    _epilogue_operands: &[(NodeId, Layout, Option<Lookup>)],
+    _epilogue_operands: &[BoundOperand],
     _knobs: &EmitKnobs,
 ) -> bool {
     false
@@ -4737,7 +4719,15 @@ pub fn diagnose_tiled_gemm_block(
     init: ReduceInit,
     output_axes: &[u16],
 ) -> Result<(), TiledGemmRejection> {
-    classify_tiled_gemm(resolved, quantized, reduce_op, init, output_axes, &ambient_knobs()).map(drop)
+    classify_tiled_gemm(
+        resolved,
+        quantized,
+        reduce_op,
+        init,
+        output_axes,
+        &ambient_knobs(),
+    )
+    .map(drop)
 }
 
 /// Public diagnostic seam: which condition, if any, rejected `resolved`
@@ -4854,7 +4844,9 @@ pub(crate) struct PackedRowGeometry {
 pub(crate) enum LevelStaging {
     InPlace,
     /// `words` 32-bit words copied into threadgroup memory before the first read
-    Workgroup { words: usize },
+    Workgroup {
+        words: usize,
+    },
 }
 
 const LEVEL_STAGING_WORD_BYTES: usize = 4;
@@ -4886,7 +4878,8 @@ impl LevelStaging {
         let words = table_bytes / LEVEL_STAGING_WORD_BYTES;
         let whole_words = table_bytes > 0 && table_bytes.is_multiple_of(LEVEL_STAGING_WORD_BYTES);
         let fits = table_bytes + other_workgroup_bytes <= budget_bytes;
-        let amortised = workgroup_threads > 0 && reads_per_lane >= words.div_ceil(workgroup_threads);
+        let amortised =
+            workgroup_threads > 0 && reads_per_lane >= words.div_ceil(workgroup_threads);
         if whole_words && fits && amortised {
             Self::Workgroup { words }
         } else {
@@ -4904,7 +4897,13 @@ fn level_staging_of(
     rows_per_simdgroup: usize,
     knobs: &EmitKnobs,
 ) -> LevelStaging {
-    let BoundOpKind::Reduce { reduce_op, init, output_axes, .. } = &resolved.kind else {
+    let BoundOpKind::Reduce {
+        reduce_op,
+        init,
+        output_axes,
+        ..
+    } = &resolved.kind
+    else {
         return LevelStaging::InPlace;
     };
     let Codec::Levels(format) = block.codec else {
@@ -4916,13 +4915,24 @@ fn level_staging_of(
     }
     let single_row = packed_row_block_token_total(block, &resolved.extents) <= 1
         && quantized[block.weight] == Some(block.codec);
-    let selected = PackedBodySelect::for_op(resolved, *reduce_op, block, knobs.enable_unsafe_metal_expert_sources);
-    let Some(layout) = format.packing().filter(|_| single_row && selected == PackedBodySelect::LevelsRendered) else {
+    let selected = PackedBodySelect::for_op(
+        resolved,
+        *reduce_op,
+        block,
+        knobs.enable_unsafe_metal_expert_sources,
+    );
+    if !(single_row && selected == PackedBodySelect::LevelsRendered) {
         return LevelStaging::InPlace;
+    }
+    let layout = format.packing();
+    let codes = LevelCodes {
+        table: &format.levels,
+        element_fn: codec_element_fn_name(block.codec),
+        staged: false,
     };
-    let codes = LevelCodes { table: &format.levels, element_fn: codec_element_fn_name(block.codec), staged: false };
     let (simdgroups, lanes) = (packed_row_nsg_factor() as usize, SIMD_WIDTH as usize);
-    let launch = SubBlockMatvecGeometry::for_levels(&format.levels, rows_per_simdgroup, simdgroups, lanes);
+    let launch =
+        SubBlockMatvecGeometry::for_levels(&format.levels, rows_per_simdgroup, simdgroups, lanes);
     let Ok(reads_per_lane) = level_reads_per_lane(&layout, &codes, &launch) else {
         return LevelStaging::InPlace;
     };
@@ -5040,15 +5050,22 @@ pub(crate) fn packed_row_lane_run(
     let BoundOpKind::Reduce { reduce_op, .. } = &resolved.kind else {
         return None;
     };
-    let flat = PackedBodySelect::for_op(resolved, *reduce_op, block, knobs.enable_unsafe_metal_expert_sources)
-        == PackedBodySelect::FlatRendered;
-    let admitted = admit(policy, NumericRewrite::DequantScaleFactoring).is_ok() && admit(policy, NumericRewrite::TreeReduce).is_ok();
+    let flat = PackedBodySelect::for_op(
+        resolved,
+        *reduce_op,
+        block,
+        knobs.enable_unsafe_metal_expert_sources,
+    ) == PackedBodySelect::FlatRendered;
+    let admitted = admit(policy, NumericRewrite::DequantScaleFactoring).is_ok()
+        && admit(policy, NumericRewrite::TreeReduce).is_ok();
     let selectable = run_bytes > 0
         && flat
         && admitted
         && k_split == 1
         && packed_row_block_token_total(block, &resolved.extents) <= 1;
-    selectable.then(|| LaneRun::derive(&block.codec.block_layout()?, run_bytes)).flatten()
+    selectable
+        .then(|| LaneRun::derive(&block.codec.block_layout()?, run_bytes))
+        .flatten()
 }
 
 /// Public diagnostic seam for `classify_dense_batched_gemm` -- same shape
@@ -5109,7 +5126,10 @@ pub enum DenseBatchedGemmRejection {
     TokenExtentBelowMinimum { token_extent: u64, min_tokens: u64 },
     /// The tile grid (row tiles x column tiles x batch depth) holds fewer threadgroups than
     /// `crate::sized::DENSE_TILED_MIN_THREADGROUPS`: too few to occupy the device.
-    GridBelowMinimum { threadgroups: u64, min_threadgroups: u64 },
+    GridBelowMinimum {
+        threadgroups: u64,
+        min_threadgroups: u64,
+    },
 }
 
 /// The dense (unquantized) counterpart to [`TiledGemmBlock`]: two DENSE
@@ -5314,11 +5334,10 @@ pub(super) fn classify_dense_batched_gemm(
 #[cfg(all(feature = "metal", target_os = "macos"))]
 pub(crate) fn has_dense_bf16_mma_candidate(
     resolved: &BoundOp,
-    packed_operands: &PackedOperands,
     numeric_policy: NumericPolicy,
     knobs: &EmitKnobs,
 ) -> bool {
-    let quantized = operand_codecs(resolved, packed_operands);
+    let quantized = resolved.operand_formats().collect::<Vec<_>>();
     if !quantized.contains(&Some(Codec::BFloat16)) {
         return false;
     }

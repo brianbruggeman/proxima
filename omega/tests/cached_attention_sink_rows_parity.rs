@@ -163,7 +163,7 @@ fn assert_sink_kernels(fixture: &Fixture, cell: &str) {
         .collect();
     assert_eq!(attention.len(), LAYERS as usize, "{cell}: one fused op per layer");
     for bound in &attention {
-        let kernel = omega::emit(bound, &omega::PackedOperands::new(), policy)
+        let kernel = omega::emit(bound, policy)
             .expect("the bound sink attention op emits");
         assert!(
             kernel.entry.ends_with("_rt_sk"),
@@ -200,7 +200,7 @@ fn sampled_metal_vs_cpu(fixture: &Fixture, negate_sinks: bool) -> (usize, f32) {
         .filter(|bound| matches!(bound.kind, BoundOpKind::CachedAttention { .. }))
     {
         let overrides: Vec<(NodeId, Vec<f32>)> = if negate_sinks {
-            let (sink_node, _, _) = bound.operands().last().expect("a sink op carries its sink operand");
+            let (sink_node, _, _, _) = bound.operands().last().expect("a sink op carries its sink operand");
             let (sinks, _) = device.get(*sink_node).expect("device returned the sinks");
             vec![(*sink_node, sinks.iter().map(|value| -value).collect())]
         } else {
@@ -273,7 +273,7 @@ fn a_sinkless_program_keeps_the_pre_sink_row_tiled_kernel() {
         .iter()
         .filter(|bound| matches!(bound.kind, BoundOpKind::CachedAttention { .. }))
     {
-        let kernel = omega::emit(bound, &omega::PackedOperands::new(), policy)
+        let kernel = omega::emit(bound, policy)
             .expect("the bound attention op emits");
         assert!(kernel.entry.ends_with("_rt"), "got {}", kernel.entry);
         assert!(!kernel.source.contains("in9"), "a sink-less op renders no sink term");

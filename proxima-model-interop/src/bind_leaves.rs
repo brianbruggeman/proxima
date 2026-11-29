@@ -1219,23 +1219,29 @@ mod tests {
         output.chunks(q4_k::QK_K).map(|row| row[0]).collect()
     }
 
-    /// A Q4_1 payload built by the one proxima-numeric encoder: the format and
-    /// the values come from the numeric crate, never a per-codec fixture.
-    fn q4_1_rows(rows: usize, row_len: usize, row_value: impl Fn(usize) -> f32) -> Vec<u8> {
+    /// A payload of `ggml_type` built by the one proxima-numeric encoder: the
+    /// format is the type's own and the values come from the numeric crate,
+    /// never a per-codec fixture.
+    fn encoded_rows(
+        ggml_type: GgmlType,
+        rows: usize,
+        row_len: usize,
+        row_value: impl Fn(usize) -> f32,
+    ) -> Vec<u8> {
         let mut flat = vec![0.0f32; rows * row_len];
         for row in 0..rows {
             flat[row * row_len..(row + 1) * row_len].fill(row_value(row));
         }
-        let format = NumericFormat::Q4_1;
-        let mut encoded = vec![0u8; format.packed_len(flat.len()).expect("whole Q4_1 blocks")];
-        encode_blocks(&format, &flat, &mut encoded).expect("encodes Q4_1");
+        let format = ggml_type.numeric_format().expect("a type with a numeric format");
+        let mut encoded = vec![0u8; format.packed_len(flat.len()).expect("whole blocks")];
+        encode_blocks(&format, &flat, &mut encoded).expect("encodes the format");
         encoded
     }
 
     #[test]
     fn a_codec_without_a_packed_kernel_binds_through_the_numeric_decoder() {
         let (row_len, rows) = (256_usize, 768_usize);
-        let fused = q4_1_rows(rows, row_len, |row| (row % 17) as f32 - 8.0);
+        let fused = encoded_rows(GgmlType::Q4_1, rows, row_len, |row| (row % 17) as f32 - 8.0);
         let bytes = gguf(&[(
             "blk.0.shortconv.in_proj.weight",
             &[row_len as u64, rows as u64],
@@ -1279,9 +1285,8 @@ mod tests {
     }
 
     #[test]
-    fn a_codec_without_a_packed_kernel_that_has_no_decoder_is_still_refused() {
-        let block_bytes = GgmlType::Mxfp4.wire_shape().block_bytes as usize;
-        let payload = vec![0u8; 3 * block_bytes];
+    fn a_format_the_model_admits_binds_through_the_numeric_decoder_whatever_its_block_shape() {
+        let payload = encoded_rows(GgmlType::Mxfp4, 3, 32, |row| (row + 1) as _);
         let bytes = gguf(&[(
             "blk.0.shortconv.in_proj.weight",
             &[32, 3],
@@ -1300,12 +1305,44 @@ mod tests {
             ..BindingProfile::default()
         };
 
+        let weights = bind(&bytes, &program, &profile).expect("every admitted format decodes");
+
+        let format = GgmlType::Mxfp4.numeric_format().expect("Mxfp4 has a numeric format");
+        let (name, decoded) = &weights.owned()[0];
+        let mut expected = vec![Default::default(); decoded.len()];
+        decode_blocks(&format, &payload[..payload.len() / 3], &mut expected)
+            .expect("the numeric crate's own walker reads the same bytes");
+        assert_eq!(name, "blk.0.shortconv.in_proj.weight.b");
+        assert_eq!(decoded, &expected);
+    }
+
+    #[test]
+    fn an_integer_index_tensor_has_no_numeric_format_and_is_refused() {
+        let payload: Vec<u8> = (0..3i32).flat_map(i32::to_le_bytes).collect();
+        let bytes = gguf(&[(
+            "blk.0.shortconv.in_proj.weight",
+            &[3, 1],
+            GgmlType::I32,
+            &payload,
+        )]);
+        let mut program = Vec::new();
+        input(&mut program, "blk.0.shortconv.in_proj.weight.b", &[3]);
+        let profile = BindingProfile {
+            aliases: vec![TensorAlias::Part {
+                leaf: "shortconv.in_proj.weight.b".into(),
+                from: "shortconv.in_proj.weight".into(),
+                part: 0,
+                of: 1,
+            }],
+            ..BindingProfile::default()
+        };
+
         let refused = bind(&bytes, &program, &profile);
 
         match refused {
             Err(InteropError::UnrepresentableGgmlType { tensor, ggml_type }) => {
                 assert_eq!(tensor, "blk.0.shortconv.in_proj.weight");
-                assert_eq!(ggml_type, GgmlType::Mxfp4);
+                assert_eq!(ggml_type, GgmlType::I32);
             }
             other => panic!("expected the refusal to survive, got {:?}", other.err()),
         }

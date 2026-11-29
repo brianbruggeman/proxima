@@ -43,6 +43,19 @@ pub enum Form {
     /// grants it only when its renderer executes that score; [`Self::CachedAttention`] alone
     /// says only that the RoPE-paired decoder form renders.
     WholeAttention,
+    /// A packed weight dotted against a block-quantized copy of the activation, so the dot runs
+    /// over integer codes (the q8_0 and q8_K activation kernels). It changes the arithmetic, not
+    /// just the schedule: the unfused chain it replaces is `decode_blocks` of the weight against the
+    /// f32 activation, which is also what a policy that wants exact activations selects.
+    ActivationQuantizedDot,
+    /// One packed weight row decoded block by block and folded against the f32 activation inside
+    /// one kernel, never materializing the decoded row. The unfused chain is `decode_blocks` of the
+    /// row followed by the dense dot.
+    FusedDecodeDot,
+    /// Several activation positions folded against each decoded weight tile, so a tile is decoded
+    /// once and reused. Its per-output arithmetic order equals the single-position fused dot; the
+    /// unfused chain is the per-position loop.
+    PositionTiledPacked,
 }
 
 impl Form {
@@ -227,6 +240,62 @@ impl ContractionLimits {
     }
 }
 
+/// Device facts the cooperative-reduce decision reads, carried in [`Executes`] so plan
+/// identity hashes them. A zero in a threshold disables that gate, so a value of zeros is
+/// "no extra gate".
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct ReduceLimits {
+    /// Lane count of one cooperative tree fold, `Some(32)` for a 32-wide subgroup;
+    /// `None` when the device confirms no fixed width, which keeps every fold serial.
+    pub tree_width: Option<u32>,
+    /// Shortest fold length that may fold as a tree, `2` on Apple GPUs; `0` admits any length.
+    pub min_fold_len: u64,
+    /// A fold shorter than this prefers the serial body when it also has at least
+    /// `serial_min_outputs` outputs, `32` on Apple GPUs.
+    pub serial_below_len: u64,
+    /// Output count from which a short fold prefers the serial body, `65536` on Apple
+    /// GPUs; `0` disables the short-fold serial rule.
+    pub serial_min_outputs: u64,
+    /// Forces every fold serial, the correctness diagnostic; `false` in normal use.
+    pub serial_only: bool,
+}
+
+impl ReduceLimits {
+    /// The stricter of two limits: the narrower tree, the longer minimum fold, the
+    /// wider serial window, and serial when either forces it.
+    #[must_use]
+    pub const fn intersect(self, other: Self) -> Self {
+        Self {
+            tree_width: match (self.tree_width, other.tree_width) {
+                (Some(left), Some(right)) => Some(if left < right { left } else { right }),
+                _ => None,
+            },
+            min_fold_len: if self.min_fold_len > other.min_fold_len {
+                self.min_fold_len
+            } else {
+                other.min_fold_len
+            },
+            serial_below_len: if self.serial_below_len > other.serial_below_len {
+                self.serial_below_len
+            } else {
+                other.serial_below_len
+            },
+            serial_min_outputs: match (self.serial_min_outputs, other.serial_min_outputs) {
+                (0, right) => right,
+                (left, 0) => left,
+                (left, right) => {
+                    if left < right {
+                        left
+                    } else {
+                        right
+                    }
+                }
+            },
+            serial_only: self.serial_only || other.serial_only,
+        }
+    }
+}
+
 /// What one backend renders, as a value.
 ///
 /// Composes the same subset shape as `proxima_numeric::NumericPolicy::grants`
@@ -247,6 +316,9 @@ pub struct Executes {
     /// Minimum token rows for [`Form::TiledContraction`] and [`Form::GroupedContraction`];
     /// `None` when the backend renders neither.
     pub contraction: Option<ContractionLimits>,
+    /// What the cooperative-reduce decision reads; `None` adds no gate beyond the op and
+    /// numeric policy, so a neutral value never reads as a device that confirmed a width.
+    pub reduce: Option<ReduceLimits>,
 }
 
 impl Executes {
@@ -264,10 +336,14 @@ impl Executes {
             .with(Form::GatedDeltaNet)
             .with(Form::MoeTopK)
             .with(Form::TopFractionSelect)
-            .with(Form::WholeAttention),
+            .with(Form::WholeAttention)
+            .with(Form::ActivationQuantizedDot)
+            .with(Form::FusedDecodeDot)
+            .with(Form::PositionTiledPacked),
         limits: DeviceLimits::UNIFIED,
         activation: None,
         contraction: None,
+        reduce: None,
     };
 
     /// The unfused algebra only.
@@ -276,6 +352,7 @@ impl Executes {
         limits: DeviceLimits::UNIFIED,
         activation: None,
         contraction: None,
+        reduce: None,
     };
 
     #[must_use]
@@ -285,6 +362,7 @@ impl Executes {
             limits: self.limits,
             activation: self.activation,
             contraction: self.contraction,
+            reduce: self.reduce,
         }
     }
 
@@ -295,6 +373,7 @@ impl Executes {
             limits: self.limits,
             activation: self.activation,
             contraction: self.contraction,
+            reduce: self.reduce,
         }
     }
 
@@ -306,6 +385,7 @@ impl Executes {
             limits: DeviceLimits { memory },
             activation: self.activation,
             contraction: self.contraction,
+            reduce: self.reduce,
         }
     }
 
@@ -318,6 +398,19 @@ impl Executes {
             limits: self.limits,
             activation: self.activation,
             contraction: Some(limits),
+            reduce: self.reduce,
+        }
+    }
+
+    /// Sets the device facts the cooperative-reduce decision reads.
+    #[must_use]
+    pub const fn with_reduce(self, limits: ReduceLimits) -> Self {
+        Self {
+            forms: self.forms,
+            limits: self.limits,
+            activation: self.activation,
+            contraction: self.contraction,
+            reduce: Some(limits),
         }
     }
 
@@ -329,6 +422,7 @@ impl Executes {
             limits: self.limits,
             activation: Some(limits),
             contraction: self.contraction,
+            reduce: self.reduce,
         }
     }
 
@@ -347,6 +441,10 @@ impl Executes {
                 _ => None,
             },
             contraction: match (self.contraction, other.contraction) {
+                (Some(left), Some(right)) => Some(left.intersect(right)),
+                _ => None,
+            },
+            reduce: match (self.reduce, other.reduce) {
                 (Some(left), Some(right)) => Some(left.intersect(right)),
                 _ => None,
             },
@@ -383,8 +481,12 @@ fn form_of(kind: &BoundOpKind) -> Form {
         BoundOpKind::TopFractionSelect { .. } => Form::TopFractionSelect,
         BoundOpKind::Elementwise { .. } => Form::Elementwise,
         BoundOpKind::ElementwiseTwin { .. } => Form::ElementwiseTwin,
-        BoundOpKind::Reduce { keep: Keep::Reduce, .. } => Form::Reduce,
-        BoundOpKind::Reduce { keep: Keep::Scan, .. } => Form::Scan,
+        BoundOpKind::Reduce {
+            keep: Keep::Reduce, ..
+        } => Form::Reduce,
+        BoundOpKind::Reduce {
+            keep: Keep::Scan, ..
+        } => Form::Scan,
         BoundOpKind::RoundBatchedReduce { .. } => Form::RoundBatchedReduce,
         BoundOpKind::Iota => Form::Iota,
         BoundOpKind::Constant { .. } => Form::Constant,
@@ -402,6 +504,37 @@ mod tests {
     use super::*;
     use crate::bind::bind;
     use crate::map::{self, IndexMap};
+
+    const APPLE_REDUCE: ReduceLimits = ReduceLimits {
+        tree_width: Some(32),
+        min_fold_len: 2,
+        serial_below_len: 32,
+        serial_min_outputs: 65536,
+        serial_only: false,
+    };
+
+    #[test]
+    fn executes_reduce_facts_default_to_none_and_separate_identity() {
+        assert_eq!(Executes::BASE.reduce, None);
+        assert_eq!(Executes::CPU.reduce, None);
+        assert_ne!(Executes::BASE, Executes::BASE.with_reduce(APPLE_REDUCE));
+    }
+
+    #[test]
+    fn executes_reduce_intersect_takes_narrower_tree_and_keeps_zero_as_disabled() {
+        let narrow = ReduceLimits {
+            tree_width: Some(16),
+            serial_min_outputs: 0,
+            serial_only: true,
+            ..APPLE_REDUCE
+        };
+        let both = APPLE_REDUCE.intersect(narrow);
+        assert_eq!(both.tree_width, Some(16));
+        assert_eq!(both.serial_min_outputs, 65536);
+        assert!(both.serial_only);
+        let none = Executes::BASE.intersect(Executes::BASE.with_reduce(APPLE_REDUCE));
+        assert_eq!(none.reduce, None);
+    }
     use crate::op::{Extent, NodeId, Op, Reduce, ReduceInit, ScalarOp, append};
     use crate::shape::infer;
 
@@ -411,6 +544,8 @@ mod tests {
             dtype: DType::FLOAT32,
             extents: Vec::new(),
             kind,
+            reduce_admits_tree: false,
+            reduce_folds_as_tree: false,
         }
     }
 
@@ -526,7 +661,10 @@ mod tests {
             (Form::Reduce, bound_reduce(Keep::Reduce)),
             (Form::Scan, bound_reduce(Keep::Scan)),
             (Form::Iota, scalar_op(BoundOpKind::Iota)),
-            (Form::Constant, scalar_op(BoundOpKind::Constant { value: 0.5 })),
+            (
+                Form::Constant,
+                scalar_op(BoundOpKind::Constant { value: 0.5 }),
+            ),
             (Form::CachedAttention, cached_attention()),
         ]
     }
@@ -534,11 +672,16 @@ mod tests {
     #[test]
     fn form_set_grants_a_subset_and_names_what_is_missing() {
         let have = FormSet::BASE.with(Form::MoeTopK);
-        let want = FormSet::EMPTY.with(Form::MoeTopK).with(Form::CachedAttention);
+        let want = FormSet::EMPTY
+            .with(Form::MoeTopK)
+            .with(Form::CachedAttention);
 
         assert!(have.grants(FormSet::BASE));
         assert!(!have.grants(want));
-        assert_eq!(have.missing(want), FormSet::EMPTY.with(Form::CachedAttention));
+        assert_eq!(
+            have.missing(want),
+            FormSet::EMPTY.with(Form::CachedAttention)
+        );
         assert!(have.missing(FormSet::BASE).is_empty());
     }
 
@@ -554,7 +697,11 @@ mod tests {
     #[test]
     fn cpu_admits_every_constructible_kind_and_holds_every_form() {
         for (form, op) in constructible_ops() {
-            assert_eq!(form_of(&op.kind), form, "{form:?} fixture maps to its own form");
+            assert_eq!(
+                form_of(&op.kind),
+                form,
+                "{form:?} fixture maps to its own form"
+            );
             assert_eq!(Executes::CPU.admit(&op), Ok(()), "{form:?}");
         }
         for form in [
@@ -595,7 +742,9 @@ mod tests {
         assert_eq!(Executes::CPU.memory(), DeviceMemory::Unified);
         assert_eq!(Executes::BASE.memory(), DeviceMemory::Unified);
 
-        let discrete = Executes::BASE.with(Form::MoeTopK).with_memory(DeviceMemory::Separate);
+        let discrete = Executes::BASE
+            .with(Form::MoeTopK)
+            .with_memory(DeviceMemory::Separate);
         assert_eq!(discrete.memory(), DeviceMemory::Separate);
         assert!(discrete.forms.contains(Form::MoeTopK));
         assert_ne!(discrete, Executes::BASE.with(Form::MoeTopK));

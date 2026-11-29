@@ -564,7 +564,7 @@ mod harness {
 
     /// The stream's shapes, independent of any timing: iteration-space extents and the codec of each operand.
     fn write_shapes_csv(directory: &str, dispatches: &[CapturedDispatch]) {
-        let mut table = String::from("index,node,kernel,extents,operand_codecs\n");
+        let mut table = String::from("index,node,kernel,extents,operand_formats\n");
         for (index, dispatch) in dispatches.iter().enumerate() {
             let extents: Vec<String> = dispatch.extents.iter().map(u64::to_string).collect();
             let codecs: Vec<String> = dispatch

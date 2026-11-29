@@ -48,7 +48,7 @@ fn twin_kernel(head_dim: u32, pairing: RopePairing) -> (BoundOp, Kernel) {
     let mut fused = fuse_twin_elementwise(bound, &program);
     assert_eq!(fused.len(), 1, "the rope pair fuses to one op");
     let twin = fused.remove(0);
-    let kernel = emit(&twin, &PackedOperands::new(), NumericPolicy::default())
+    let kernel = emit(&twin, NumericPolicy::default())
         .expect("a twin elementwise renders");
     (twin, kernel)
 }
@@ -132,7 +132,7 @@ async fn one_kernel_reads_each_operand_once_and_stores_two_outputs(
 async fn a_plain_elementwise_kernel_declares_no_extra_output() {
     let (bound, _) = rope_ops(8, RopePairing::SplitHalf { pairs: PAIRS });
 
-    let kernel = emit(&bound[0], &PackedOperands::new(), NumericPolicy::default())
+    let kernel = emit(&bound[0], NumericPolicy::default())
         .expect("a plain elementwise renders");
 
     assert!(!kernel.source.contains("extra_out0"));
@@ -144,9 +144,9 @@ async fn the_twin_entry_name_differs_from_both_plain_halves_it_replaces() {
     let (twin, kernel) = twin_kernel(8, RopePairing::SplitHalf { pairs: PAIRS });
     let (primary, secondary) = twin.twin_halves().expect("a twin splits");
 
-    let primary_kernel = emit(&primary, &PackedOperands::new(), NumericPolicy::default())
+    let primary_kernel = emit(&primary, NumericPolicy::default())
         .expect("the plain primary renders");
-    let secondary_kernel = emit(&secondary, &PackedOperands::new(), NumericPolicy::default())
+    let secondary_kernel = emit(&secondary, NumericPolicy::default())
         .expect("the plain secondary renders");
 
     assert_ne!(kernel.entry, primary_kernel.entry);

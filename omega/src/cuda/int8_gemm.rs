@@ -11,7 +11,6 @@ use alloc::string::String;
 
 use proxima_numeric::block_layout::BlockLayout;
 use proxima_tensor::{BoundOp, BoundOpKind, Layout};
-use proxima_numeric::{NumericPolicy};
 
 use super::block_dot::{BlockDot, ChunkTerms, DOT_ELEMENTS, block_dot_i8};
 use super::block_quantize::consumer_missing;
@@ -26,6 +25,9 @@ const INT8_THREADS: u64 = 256;
 const ROW_PAD: usize = 16;
 
 pub(super) const INT8_MMA_INSTRUCTION: &str = r#"
+__device__ __forceinline__ float mma_half_scale(const unsigned char *bytes) {
+    return __half2float(__ushort_as_half((unsigned short)((unsigned int)bytes[0] | ((unsigned int)bytes[1] << 8))));
+}
 __device__ __forceinline__ void mma_s8(int *acc, int fragment_a, int fragment_b) {
     asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%0,%1};"
         : "+r"(acc[0]), "+r"(acc[1]) : "r"(fragment_a), "r"(fragment_b));
@@ -54,12 +56,11 @@ pub(super) fn int8_gemm_plan(
     target: Target,
     resolved: &BoundOp,
     codec: Codec,
-    numeric_policy: NumericPolicy,
     activation_layout: &Layout,
     output_axes: &[u16],
     prequantized: Option<Codec>,
 ) -> Option<Int8Gemm> {
-    if !numeric_policy.activation_quantization || activation_layout.base != 0 {
+    if activation_layout.base != 0 {
         return None;
     }
     let activation = prequantized?.block_layout()?;

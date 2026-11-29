@@ -17,10 +17,6 @@ use crate::render::{Dialect, HardwareScalar, Intrinsic};
 pub struct Msl;
 
 impl Dialect for Msl {
-    fn constant_storage(&self) -> Option<&'static str> {
-        Some("constant")
-    }
-
     fn scalar(&self, scalar: HardwareScalar) -> Option<Cow<'static, str>> {
         SCALAR_SPELLINGS[scalar.index()].map(|(name, _)| Cow::Borrowed(name))
     }
@@ -79,8 +75,22 @@ impl Dialect for Msl {
             Intrinsic::Clamp => "clamp",
             Intrinsic::Min => "min",
             Intrinsic::Abs => "fabs",
+            Intrinsic::Fma => "fma",
         };
         format!("{name}({})", args.join(", "))
+    }
+
+    fn dot(&self, row: HardwareScalar, left: &[&str], right: &[&str]) -> Option<String> {
+        let width = left.len();
+        if !(2..=4).contains(&width) || right.len() != width {
+            return None;
+        }
+        let name = self.scalar(row)?;
+        Some(format!(
+            "dot({name}{width}({}), {name}{width}({}))",
+            left.join(", "),
+            right.join(", ")
+        ))
     }
 
     fn function(&self, returns: &str, name: &str, parameters: &str) -> String {
@@ -100,6 +110,13 @@ impl Dialect for Msl {
         format!("{buffer}[{index}]")
     }
 
+    fn load(&self, buffer: &str, byte_index: &str, bytes: u8) -> Option<String> {
+        let word = self.unsigned(bytes)?;
+        Some(format!(
+            "*(device const {word} *)({buffer} + ({byte_index}))"
+        ))
+    }
+
     fn declare(&self, ty: &str, name: &str, value: &str) -> String {
         format!("{ty} {name} = {value};")
     }
@@ -110,5 +127,13 @@ impl Dialect for Msl {
 
     fn branch(&self, condition: &str) -> String {
         format!("if ({condition}) {{")
+    }
+
+    fn table(&self, element: &str, name: &str, entries: &[String]) -> String {
+        format!(
+            "constant {element} {name}[{}] = {{ {} }};",
+            entries.len(),
+            entries.join(", ")
+        )
     }
 }

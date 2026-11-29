@@ -30,7 +30,7 @@
 //! every codec [`crate::wgsl`] renders an unpack body for -- `Q4_K`, `Q5_K`,
 //! `Q6_K`, `Q8_0`, `Q4_0`, `Float16`, `BFloat16` -- uploads as its RAW PACKED
 //! bytes and is decoded on the device, never dequantized on the host. That
-//! set is exactly what `packed_operands_of` resolves to a [`Codec`] at plan
+//! set is exactly what [`LeafFormats::from_blocks`] resolves to a [`Codec`] at plan
 //! time; any other codec (`Q3_K`, `Q2_K`, `Q5_1`, the IQ family -- CPU decode
 //! paths with no WGSL kernel) is rejected with [`WgpuError::UnsupportedBlock`].
 
@@ -47,15 +47,16 @@ use proxima_numeric::{DType, NumericPolicy};
 use proxima_telemetry::counter;
 use proxima_telemetry::metric::Counter;
 use proxima_tensor::{
-    BoundOp, BoundOpKind, Evaluated, Executes, Keep, Lookup, NodeId, Op, QuantizedBlock, Shapes,
-    TensorError, infer, resolve_named_blocks,
+    BoundOp, BoundOpKind, Evaluated, Executes, Keep, Lookup, NodeId, Op, QuantizedBlock,
+    ReduceLimits, Shapes, TensorError, resolve_named_blocks,
 };
 
-use crate::bind_plan::{BindConfig, bind_plan, configured_policy};
+use crate::bind_plan::Bound;
 use crate::config::{ResourceConstraints, RuntimeConfig};
 use crate::error::EmitError;
-use crate::lowering::{Binding, Codec, PackedOperands, gather_count, reduction_dims};
-use crate::wgsl::{WgslCaps, WgslKernel, emit_wgsl_with_policy};
+use crate::lowering::{Binding, Codec, gather_count, reduction_dims};
+use crate::wgsl::{WgslCaps, WgslKernel, emit_wgsl};
+use proxima_tensor::bind::LeafFormats;
 
 /// How many adapter/device/queue triples [`acquire_device`] built — one per
 /// [`WgpuPlan`]. A caller seeing this climb with the call count, rather than
@@ -157,7 +158,9 @@ static INSTANCE: OnceLock<wgpu::Instance> = OnceLock::new();
 
 // process-wide: each Instance::new makes the vulkan loader dlopen the ICD, which takes static TLS that dlclose never returns
 fn shared_instance() -> wgpu::Instance {
-    INSTANCE.get_or_init(|| wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle())).clone()
+    INSTANCE
+        .get_or_init(|| wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle()))
+        .clone()
 }
 
 /// Probe the adapter selected by the same high-performance policy as the
@@ -218,22 +221,13 @@ pub struct WgpuPlan {
     /// `crate::wgsl`'s own "f16 compute" doc for why this is never a silent
     /// `f32` fallback).
     caps: WgslCaps,
-    /// Which packed codec each block-bound node's bytes are — derived once,
-    /// at plan time, from the concrete [`QuantizedBlock`] variant the caller
-    /// planned against (see `packed_operands_of`), the same "codec is a
-    /// property of the weight, decided once" stance `crate::metal::plan`
-    /// takes for its own `Plan::packed_operands` field. Threaded into every
-    /// [`emit_wgsl`] call so the pipeline cache (keyed by [`WgslKernel::entry`],
-    /// which does not itself encode a codec choice) can never reuse a kernel
-    /// compiled for one codec against a node now holding another.
-    packed_operands: PackedOperands,
-    numeric_policy: NumericPolicy,
+    /// Which packed format each block-bound node's bytes are, read once at plan time from the
+    /// blocks the caller planned against ([`LeafFormats::from_blocks`]); bind stamps it on every
+    /// operand, so [`emit_wgsl`] reads it off the op. Kept for the upload size checks.
+    leaf_formats: LeafFormats,
 }
 
-/// Which packed codec each of `block_nodes`' [`QuantizedBlock`] carries —
-/// the WGSL driver's counterpart of `crate::metal::packed_operands_of`.
-/// `Float32` maps to `None` (no codec, a plain `array<f32>` operand).
-/// What the wgpu renderer executes: the unfused algebra, since `crate::wgsl::emit_wgsl_with_policy`
+/// What the wgpu renderer executes: the unfused algebra, since `crate::wgsl::emit_wgsl`
 /// returns `UnsupportedOpKind` for every fused kind (`wgsl.rs:232-279`). Composes
 /// [`Executes::BASE`], the value `crate::cuda::executes` and `crate::metal::executes` extend.
 /// `crate::bind_plan::bind_plan` binds with it, so no form-gated fusion runs.
@@ -242,42 +236,18 @@ pub fn executes() -> Executes {
     Executes::BASE
 }
 
-fn packed_operands_of(block_nodes: &[NodeId], blocks: &[QuantizedBlock<'_>]) -> PackedOperands {
-    block_nodes
-        .iter()
-        .zip(blocks.iter())
-        .filter_map(
-            |(node, block)| match crate::msl::codec_from_quantized_block(block) {
-                Some(
-                    codec @ (Codec::Q4K
-                    | Codec::Q5K
-                    | Codec::Q6K
-                    | Codec::Q8_0
-                    | Codec::Q4_0
-                    | Codec::Float16
-                    | Codec::BFloat16),
-                ) => Some((*node, codec)),
-                // `Codec::Q3K` exists (Metal has a real unpack kernel for
-                // it) but `crate::wgsl` does not -- `None` here routes a `Q3_K`
-                // node through `execute_plan`'s existing
-                // `WgpuError::UnsupportedBlock` path, the same "codec has no
-                // wgpu entry" rejection `emit_wgsl`'s own
-                // `EmitError::UnsupportedCodec` raises for a caller who
-                // reaches it directly.
-                //
-                // `Q2K`/`Q5_1`/`Q5_0` take the same `None` route as `Q3K` above
-                // -- no wgpu unpack entry exists for any of them yet, the same
-                // "decode-only so far" reasoning `Iq4Nl`/`Iq2Xs`/`Iq3Xxs` (and
-                // `Float32`/`Int32`, which have no `Codec` at all) already
-                // take through `codec_from_quantized_block`'s own `None`. The
-                // remaining formats join them for the identical reason: no
-                // `crate::wgsl` unpack entry exists for any of them, and a
-                // `Codec` is an open `NumericFormat` value, so one wildcard
-                // names them all.
-                _ => None,
-            },
-        )
-        .collect()
+/// [`executes`] with the reduce facts of an acquired device: the tree width the adapter
+/// confirmed and whether reductions are forced serial. The serial-window thresholds are
+/// zero, so only the tree width and the force flag gate a fold.
+#[must_use]
+pub fn executes_for_caps(caps: &WgslCaps) -> Executes {
+    executes().with_reduce(ReduceLimits {
+        tree_width: caps.subgroup_size,
+        min_fold_len: 0,
+        serial_below_len: 0,
+        serial_min_outputs: 0,
+        serial_only: caps.force_serial_reductions,
+    })
 }
 
 fn block_node_ids(program: &[Op]) -> Vec<NodeId> {
@@ -329,14 +299,13 @@ fn packed_block_bytes_slice<'a>(
 }
 
 /// The exact packed byte length `elements` elements of `codec` occupy —
-/// `crate::msl::codec_block_bytes`/`codec_block_elements`'s own product,
+/// the format block bytes over its block elements,
 /// rounded up to a whole block: a partial trailing block is never legal
 /// GGUF, so `div_ceil` (not plain division) is what makes an off-by-one
 /// undersized upload a hard [`TensorError::InputSizeMismatch`] instead of a
 /// kernel silently reading past the buffer's end.
 fn packed_expected_bytes(codec: Codec, elements: usize) -> usize {
-    elements.div_ceil(crate::msl::codec_block_elements(codec))
-        * crate::msl::codec_block_bytes(codec)
+    elements.div_ceil(usize::from(codec.packed_elements())) * usize::from(codec.packed_bytes())
 }
 
 fn block_codec_name(block: &QuantizedBlock<'_>) -> &'static str {
@@ -344,148 +313,7 @@ fn block_codec_name(block: &QuantizedBlock<'_>) -> &'static str {
         QuantizedBlock::Float32(_) => "float32",
         QuantizedBlock::Int32(_) => "int32",
         QuantizedBlock::PackedStrided { .. } => "packed_strided",
-        QuantizedBlock::Packed {
-            codec: Codec::Q2K,
-            bytes: _,
-        } => "q2_k",
-        QuantizedBlock::Packed {
-            codec: Codec::Q3K,
-            bytes: _,
-        } => "q3_k",
-        QuantizedBlock::Packed {
-            codec: Codec::Q4K,
-            bytes: _,
-        } => "q4_k",
-        QuantizedBlock::Packed {
-            codec: Codec::Q5K,
-            bytes: _,
-        } => "q5_k",
-        QuantizedBlock::Packed {
-            codec: Codec::Q6K,
-            bytes: _,
-        } => "q6_k",
-        QuantizedBlock::Packed {
-            codec: Codec::Q8_0,
-            bytes: _,
-        } => "q8_0",
-        QuantizedBlock::Packed {
-            codec: Codec::Q4_0,
-            bytes: _,
-        } => "q4_0",
-        QuantizedBlock::Packed {
-            codec: Codec::Q5_1,
-            bytes: _,
-        } => "q5_1",
-        QuantizedBlock::Packed {
-            codec: Codec::Iq4Nl,
-            bytes: _,
-        } => "iq4_nl",
-        QuantizedBlock::Packed {
-            codec: Codec::Iq2Xs,
-            bytes: _,
-        } => "iq2_xs",
-        QuantizedBlock::Packed {
-            codec: Codec::Iq3Xxs,
-            bytes: _,
-        } => "iq3_xxs",
-        QuantizedBlock::Packed {
-            codec: Codec::Float16,
-            bytes: _,
-        } => "float16",
-        QuantizedBlock::Packed {
-            codec: Codec::BFloat16,
-            bytes: _,
-        } => "bfloat16",
-        QuantizedBlock::Packed {
-            codec: Codec::Q5_0,
-            bytes: _,
-        } => "q5_0",
-        QuantizedBlock::Packed {
-            codec: Codec::Q4_1,
-            bytes: _,
-        } => "q4_1",
-        QuantizedBlock::Packed {
-            codec: Codec::Q8_1,
-            bytes: _,
-        } => "q8_1",
-        QuantizedBlock::Packed {
-            codec: Codec::Q8K,
-            bytes: _,
-        } => "q8_k",
-        QuantizedBlock::Packed {
-            codec: Codec::Iq1S,
-            bytes: _,
-        } => "iq1_s",
-        QuantizedBlock::Packed {
-            codec: Codec::Iq1M,
-            bytes: _,
-        } => "iq1_m",
-        QuantizedBlock::Packed {
-            codec: Codec::Iq2Xxs,
-            bytes: _,
-        } => "iq2_xxs",
-        QuantizedBlock::Packed {
-            codec: Codec::Iq2S,
-            bytes: _,
-        } => "iq2_s",
-        QuantizedBlock::Packed {
-            codec: Codec::Iq3S,
-            bytes: _,
-        } => "iq3_s",
-        QuantizedBlock::Packed {
-            codec: Codec::Iq4Xs,
-            bytes: _,
-        } => "iq4_xs",
-        QuantizedBlock::Packed {
-            codec: Codec::Tq10,
-            bytes: _,
-        } => "tq1_0",
-        QuantizedBlock::Packed {
-            codec: Codec::Tq20,
-            bytes: _,
-        } => "tq2_0",
-        QuantizedBlock::Packed {
-            codec: Codec::Mxfp4,
-            bytes: _,
-        } => "mxfp4",
-        QuantizedBlock::Packed {
-            codec: Codec::Nvfp4,
-            bytes: _,
-        } => "nvfp4",
-        QuantizedBlock::Packed {
-            codec: Codec::Q1_0,
-            bytes: _,
-        } => "q1_0",
-        QuantizedBlock::Packed {
-            codec: Codec::Q2_0,
-            bytes: _,
-        } => "q2_0",
-        QuantizedBlock::Packed {
-            codec: Codec::BFloat8,
-            bytes: _,
-        } => "bfloat8",
-        QuantizedBlock::Packed {
-            codec: Codec::Bf8E5M2,
-            bytes: _,
-        } => "bf8_e5m2",
-        QuantizedBlock::Packed {
-            codec: Codec::Bf4E2M1,
-            bytes: _,
-        } => "bf4_e2m1",
-        QuantizedBlock::Packed {
-            codec: Codec::Fp6E3M2,
-            bytes: _,
-        } => "fp6_e3m2",
-        QuantizedBlock::Packed {
-            codec: Codec::Pq2_0,
-            bytes: _,
-        } => "pq2_0",
-        QuantizedBlock::Packed {
-            codec: Codec::Ptq1_0,
-            bytes: _,
-        } => "ptq1_0",
-        // a `Codec` is an open `NumericFormat` value; a format with no name above is reported generically
-        QuantizedBlock::Packed { .. } => "packed",
+        QuantizedBlock::Packed { codec, .. } => codec.name().unwrap_or("packed"),
     }
 }
 
@@ -496,21 +324,25 @@ fn block_codec_name(block: &QuantizedBlock<'_>) -> &'static str {
 /// same physical device `crate::metal` drives directly; on a Linux host it
 /// resolves to Vulkan (the RTX 2070 this crate's `wgpu_parity` suite runs
 /// against).
+#[cfg(test)]
 fn acquire_device() -> Result<(wgpu::Device, wgpu::Queue, WgslCaps, String), WgpuError> {
+    let (adapter, caps) = probe_adapter()?;
+    let (device, queue, identity) = open_device(&adapter)?;
+    Ok((device, queue, caps, identity))
+}
+
+// request every capability the adapter actually offers that `emit_wgsl`
+// knows how to use — requesting an unsupported feature is a hard error
+// at `request_device`, so this is gated on `adapter.features()` first,
+// never requested blind.
+fn requested_features(adapter: &wgpu::Adapter) -> wgpu::Features {
+    adapter.features() & (wgpu::Features::SHADER_F16 | wgpu::Features::SUBGROUP)
+}
+
+/// Opens the one device a plan owns, from the adapter `probe_adapter` selected.
+fn open_device(adapter: &wgpu::Adapter) -> Result<(wgpu::Device, wgpu::Queue, String), WgpuError> {
     counter!(DEVICE_ACQUISITIONS, 1);
-    let instance = shared_instance();
-    let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-        power_preference: wgpu::PowerPreference::HighPerformance,
-        ..Default::default()
-    }))
-    .map_err(|_| WgpuError::NoAdapter)?;
-    // request every capability the adapter actually offers that `emit_wgsl`
-    // knows how to use — requesting an unsupported feature is a hard error
-    // at `request_device`, so this is gated on `adapter.features()` first,
-    // never requested blind.
-    let adapter_features = adapter.features();
-    let requested_features =
-        adapter_features & (wgpu::Features::SHADER_F16 | wgpu::Features::SUBGROUP);
+    let requested_features = requested_features(adapter);
     let adapter_info = adapter.get_info();
     // this driver owns its device exclusively (see the struct doc's "no
     // thread-local cache" stance) and never shares it with a swapchain, so
@@ -531,6 +363,30 @@ fn acquire_device() -> Result<(wgpu::Device, wgpu::Queue, WgslCaps, String), Wgp
         ..Default::default()
     }))
     .map_err(|error| WgpuError::NoDevice(error.to_string()))?;
+    Ok((
+        device,
+        queue,
+        format!(
+            "{}:{:?}:{:?}",
+            adapter_info.name, adapter_info.backend, adapter_info.device_type
+        ),
+    ))
+}
+
+/// Selects the adapter and derives the device facts before any device exists, so bind
+/// and lower take them as data. The caps come from the feature set `open_device`
+/// requests; wgpu-core stores `desc.required_features` as the device's features
+/// (`wgpu-core-30.0.1/src/device/resource.rs:554`), filtered only under
+/// `STRICT_WEBGPU_COMPLIANCE` (`instance.rs:1384`), which `shared_instance` never sets.
+pub(crate) fn probe_adapter() -> Result<(wgpu::Adapter, WgslCaps), WgpuError> {
+    let instance = shared_instance();
+    let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+        power_preference: wgpu::PowerPreference::HighPerformance,
+        ..Default::default()
+    }))
+    .map_err(|_| WgpuError::NoAdapter)?;
+    let features = requested_features(&adapter);
+    let adapter_info = adapter.get_info();
     // a fixed, NONZERO subgroup width is required to bake `@workgroup_size`
     // to it (see `crate::wgsl::WgslCaps::subgroup_size`'s own doc) -- a
     // heterogeneous adapter (min != max) never takes the cooperative path,
@@ -540,29 +396,21 @@ fn acquire_device() -> Result<(wgpu::Device, wgpu::Queue, WgslCaps, String), Wgp
     // `@workgroup_size(0)`, which every backend's shader validator rejects
     // outright -- that is a hard compile failure, not a named skip, so it is
     // caught here instead of being handed to the emitter.
-    let subgroup_size = (device.features().contains(wgpu::Features::SUBGROUP)
+    let subgroup_size = (features.contains(wgpu::Features::SUBGROUP)
         && adapter_info.subgroup_min_size == adapter_info.subgroup_max_size
         && adapter_info.subgroup_min_size > 0)
         .then_some(adapter_info.subgroup_min_size);
     let caps = WgslCaps {
-        shader_f16: device.features().contains(wgpu::Features::SHADER_F16),
+        shader_f16: features.contains(wgpu::Features::SHADER_F16),
         subgroup_size,
         force_serial_reductions: std::env::var_os("PROXIMA_WGPU_SERIAL_REDUCE").is_some(),
     };
-    Ok((
-        device,
-        queue,
-        caps,
-        format!(
-            "{}:{:?}:{:?}",
-            adapter_info.name, adapter_info.backend, adapter_info.device_type
-        ),
-    ))
+    Ok((adapter, caps))
 }
 
 /// Resolves a program into a reusable [`WgpuPlan`], acquiring a device.
-/// `blocks` decides each block-bound node's packed codec (see
-/// `packed_operands_of`) — the same positional shape `crate::metal::plan`
+/// `blocks` decides each block-bound node's packed codec (stamped
+/// on the bound operand by `LeafFormats::from_blocks`) — the same positional shape `crate::metal::plan`
 /// takes, not just a shape-inference input.
 ///
 /// # Errors
@@ -584,27 +432,22 @@ pub fn plan_with_policy(
     outputs: &[NodeId],
     numeric_policy: NumericPolicy,
 ) -> Result<WgpuPlan, WgpuError> {
-    plan_with_options(program, symbols, blocks, outputs, numeric_policy, None)
+    crate::backend::plan_wgpu_blocks(program, symbols, blocks, outputs, numeric_policy, None)
 }
 
-fn plan_with_options(
+// ROW 327 (mirrors `crate::metal::prepare`'s own fix): `block_nodes[i]`
+// is the ONLY node `blocks[i]` may be attributed to -- this crate's
+// positional contract, identical to `crate::metal::execute`'s own doc.
+// Validating that pairing BEFORE the bind stamps each block's format
+// (`LeafFormats::from_blocks`) is what stops a caller's node/block order
+// mismatch from surfacing as an unrelated downstream rejection
+// (`WgpuError::UnsupportedBlock` naming the wrong node) instead of the
+// precise, node-carrying `InputCountMismatch`/`InputSizeMismatch`.
+pub(crate) fn check_block_contract(
     program: &[Op],
-    symbols: &[u64],
     blocks: &[QuantizedBlock<'_>],
-    outputs: &[NodeId],
-    numeric_policy: NumericPolicy,
-    config: Option<&RuntimeConfig>,
-) -> Result<WgpuPlan, WgpuError> {
-    let shapes = infer(program, symbols)?;
-
-    // ROW 327 (mirrors `crate::metal::prepare`'s own fix): `block_nodes[i]`
-    // is the ONLY node `blocks[i]` may be attributed to -- this crate's
-    // positional contract, identical to `crate::metal::execute`'s own doc.
-    // Validating that pairing here, BEFORE `packed_operands_of` classifies
-    // each block by codec, is what stops a caller's node/block order
-    // mismatch from surfacing as an unrelated downstream rejection
-    // (`WgpuError::UnsupportedBlock` naming the wrong node) instead of the
-    // precise, node-carrying `InputCountMismatch`/`InputSizeMismatch` below.
+    shapes: &Shapes,
+) -> Result<(), WgpuError> {
     let block_nodes = block_node_ids(program);
     if blocks.len() != block_nodes.len() {
         return Err(TensorError::InputCountMismatch {
@@ -626,31 +469,20 @@ fn plan_with_options(
             .into());
         }
     }
+    Ok(())
+}
 
-    let packed_operands = packed_operands_of(&block_nodes, blocks);
-    let root = program
-        .len()
-        .checked_sub(1)
-        .map(|last| NodeId(last as u32))
-        .ok_or(TensorError::Empty)?;
-    let effective_outputs = if outputs.is_empty() {
-        alloc::vec![root]
-    } else {
-        outputs.to_vec()
-    };
-    // the grant has no cached attention or reduce epilogue, so the entry binds the plain algebra
-    let no_codecs = PackedOperands::new();
-    let allow_fusion = config.is_none_or(|value| value.allow_fusion);
-    let bind_config = BindConfig::new(numeric_policy, allow_fusion, &no_codecs);
-    let resolved = bind_plan(
-        program,
-        &shapes,
-        &effective_outputs,
-        &bind_config,
-        &executes(),
-    )?
-    .resolved;
-    let (device, queue, caps, device_identity) = acquire_device()?;
+pub(crate) fn plan_lowered(
+    program: &[Op],
+    blocks: &[QuantizedBlock<'_>],
+    config: Option<&RuntimeConfig>,
+    adapter: &wgpu::Adapter,
+    caps: WgslCaps,
+    (bound, shapes, effective_outputs, leaf_formats): (Bound, Shapes, Vec<NodeId>, LeafFormats),
+) -> Result<WgpuPlan, WgpuError> {
+    let resolved = bound.resolved;
+    let block_nodes = block_node_ids(program);
+    let (device, queue, device_identity) = open_device(adapter)?;
     let mut plan = WgpuPlan {
         resource_rows: Vec::new(),
         device_identity,
@@ -674,18 +506,12 @@ fn plan_with_options(
         output_buffers: BTreeMap::new(),
         buffer_allocations: 0,
         caps,
-        packed_operands,
-        numeric_policy,
+        leaf_formats,
     };
     if config.is_some() {
         plan.validate_resources()?;
         for bound in &plan.resolved {
-            let kernel = emit_wgsl_with_policy(
-                bound,
-                plan.caps,
-                &plan.packed_operands,
-                plan.numeric_policy,
-            )?;
+            let kernel = emit_wgsl(bound, plan.caps)?;
             let needed = kernel.bindings.len() as u32;
             let limit = plan.device.limits().max_storage_buffers_per_shader_stage;
             if needed > limit {
@@ -719,14 +545,7 @@ pub fn plan_named_with_config(
     outputs: &[NodeId],
 ) -> Result<WgpuPlan, WgpuError> {
     let blocks = resolve_named_blocks(program, named)?;
-    plan_with_options(
-        program,
-        symbols,
-        &blocks,
-        outputs,
-        configured_policy(config.numeric, config.dense_mma_input_layout, &executes()),
-        Some(config),
-    )
+    crate::backend::plan_wgpu_configured(config, program, symbols, &blocks, outputs)
 }
 
 /// [`plan`] against a name-keyed block set.
@@ -770,10 +589,10 @@ impl WgpuPlan {
         };
         for node in &self.block_nodes {
             let elements = checked_elements(self.shapes.of(*node))?;
-            let requested = if let Some(codec) = self.packed_operands.get(node) {
+            let requested = if let Some(codec) = self.leaf_formats.get(*node) {
                 elements
-                    .div_ceil(crate::msl::codec_block_elements(*codec) as u64)
-                    .checked_mul(crate::msl::codec_block_bytes(*codec) as u64)
+                    .div_ceil(u64::from(codec.packed_elements()))
+                    .checked_mul(u64::from(codec.packed_bytes()))
                     .ok_or(WgpuError::ResourceOverflow)?
             } else {
                 checked_f32_bytes(elements)?
@@ -811,7 +630,7 @@ impl WgpuPlan {
                 }
                 None => add(requested)?,
             }
-            let uniform_bytes = (pack_uniforms(bound, &self.packed_operands)?.len() as u64).max(4);
+            let uniform_bytes = (pack_uniforms(bound)?.len() as u64).max(4);
             uniform_host_bytes = uniform_host_bytes.max(uniform_bytes);
             add(uniform_bytes)?;
             if self.configured {
@@ -905,12 +724,7 @@ impl WgpuPlan {
         self.resolved
             .iter()
             .map(|bound| {
-                let kernel = emit_wgsl_with_policy(
-                    bound,
-                    self.caps,
-                    &self.packed_operands,
-                    self.numeric_policy,
-                )?;
+                let kernel = emit_wgsl(bound, self.caps)?;
                 Ok(format!("{}\n{}", kernel.entry, kernel.source))
             })
             .collect()
@@ -1020,7 +834,7 @@ fn push_gather_uniforms(bytes: &mut Vec<u8>, bound: &BoundOp, rank_len: usize) {
     let ordered: Vec<&Lookup> = bound
         .operands()
         .iter()
-        .filter_map(|(_, _, gather)| gather.as_ref())
+        .filter_map(|(_, _, gather, _)| gather.as_ref())
         .collect();
     if ordered.is_empty() {
         return;
@@ -1059,10 +873,9 @@ fn push_gather_uniforms(bytes: &mut Vec<u8>, bound: &BoundOp, rank_len: usize) {
 fn push_packed_row_uniforms(
     bytes: &mut Vec<u8>,
     bound: &BoundOp,
-    packed_operands: &PackedOperands,
     contraction_axes: impl Fn(usize) -> Vec<u16>,
 ) {
-    let quantized = crate::identity::operand_codecs(bound, packed_operands);
+    let quantized = bound.operand_formats().collect::<Vec<_>>();
     if !quantized.iter().any(Option::is_some) {
         return;
     }
@@ -1085,29 +898,26 @@ fn push_packed_row_uniforms(
 /// Mirrors `crate::metal::pack_elementwise_uniforms`, narrowed to `i32` (see
 /// `crate::wgsl`'s own doc on why WGSL fields are `i32` rather than `long`)
 /// and with no gather fields (v1 has no gather).
-fn pack_elementwise_uniforms(bound: &BoundOp, packed_operands: &PackedOperands) -> Vec<u8> {
+fn pack_elementwise_uniforms(bound: &BoundOp) -> Vec<u8> {
     let rank_len = bound.extents.len().max(1);
     let extents: Vec<i64> = bound.extents.iter().map(|extent| *extent as i64).collect();
     let mut bytes = Vec::new();
     push_i32(&mut bytes, extents.iter().product::<i64>() as i32);
     push_i32_row(&mut bytes, &extents, rank_len);
-    for (_, layout, _) in bound.operands() {
+    for (_, layout, _, _) in bound.operands() {
         push_i32(&mut bytes, layout.base as i32);
     }
-    for (_, layout, _) in bound.operands() {
+    for (_, layout, _, _) in bound.operands() {
         push_i32_row(&mut bytes, &layout.strides, rank_len);
     }
-    push_packed_row_uniforms(&mut bytes, bound, packed_operands, |index| {
+    push_packed_row_uniforms(&mut bytes, bound, |index| {
         crate::wgsl::packed_contraction_axes_elementwise(bound, index)
     });
     push_gather_uniforms(&mut bytes, bound, rank_len);
     bytes
 }
 
-fn pack_reduce_uniforms(
-    bound: &BoundOp,
-    packed_operands: &PackedOperands,
-) -> Result<Vec<u8>, EmitError> {
+fn pack_reduce_uniforms(bound: &BoundOp) -> Result<Vec<u8>, EmitError> {
     let BoundOpKind::Reduce {
         output_axes,
         out_layout,
@@ -1147,13 +957,13 @@ fn pack_reduce_uniforms(
     push_i32(&mut bytes, reduction_extents.iter().product::<i64>() as i32);
     push_i32_row(&mut bytes, &output_extents, output_rank_len);
     push_i32_row(&mut bytes, &reduction_extents, reduce_rank_len);
-    for (_, layout, _) in bound.operands() {
+    for (_, layout, _, _) in bound.operands() {
         push_i32(&mut bytes, layout.base as i32);
     }
-    for (_, layout, _) in bound.operands() {
+    for (_, layout, _, _) in bound.operands() {
         push_i32_row(&mut bytes, &layout.strides, rank_len);
     }
-    push_packed_row_uniforms(&mut bytes, bound, packed_operands, |_index| {
+    push_packed_row_uniforms(&mut bytes, bound, |_index| {
         crate::wgsl::packed_contraction_axes_reduce(bound, output_axes.as_slice())
     });
     push_i32(&mut bytes, out_layout.base as i32);
@@ -1172,10 +982,10 @@ fn pack_reduce_uniforms(
     // otherwise), so this must stay conditional on the exact same test --
     // mirrors `crate::metal::pack_reduce_uniforms`'s own epilogue block.
     if !epilogue_operands.is_empty() {
-        for (_, layout, _) in epilogue_operands {
+        for (_, layout, _, _) in epilogue_operands {
             push_i32(&mut bytes, layout.base as i32);
         }
-        for (_, layout, _) in epilogue_operands {
+        for (_, layout, _, _) in epilogue_operands {
             push_i32_row(&mut bytes, &layout.strides, output_rank_len);
         }
     }
@@ -1206,10 +1016,10 @@ fn pack_scan_uniforms(bound: &BoundOp) -> Result<Vec<u8>, EmitError> {
     push_i32(&mut bytes, outer_extents.iter().product::<i64>() as i32);
     push_i32(&mut bytes, inner_len as i32);
     push_i32_row(&mut bytes, &outer_extents, outer_rank_len);
-    for (_, layout, _) in bound.operands() {
+    for (_, layout, _, _) in bound.operands() {
         push_i32(&mut bytes, layout.base as i32);
     }
-    for (_, layout, _) in bound.operands() {
+    for (_, layout, _, _) in bound.operands() {
         push_i32_row(&mut bytes, &layout.strides, rank_len);
     }
     push_i32(&mut bytes, out_layout.base as i32);
@@ -1230,12 +1040,12 @@ fn pack_leaf_uniforms(bound: &BoundOp) -> Vec<u8> {
     bytes
 }
 
-fn pack_uniforms(bound: &BoundOp, packed_operands: &PackedOperands) -> Result<Vec<u8>, EmitError> {
+fn pack_uniforms(bound: &BoundOp) -> Result<Vec<u8>, EmitError> {
     match &bound.kind {
-        BoundOpKind::Elementwise { .. } => Ok(pack_elementwise_uniforms(bound, packed_operands)),
+        BoundOpKind::Elementwise { .. } => Ok(pack_elementwise_uniforms(bound)),
         BoundOpKind::Reduce {
             keep: Keep::Reduce, ..
-        } => pack_reduce_uniforms(bound, packed_operands),
+        } => pack_reduce_uniforms(bound),
         BoundOpKind::Reduce {
             keep: Keep::Scan, ..
         } => pack_scan_uniforms(bound),
@@ -1467,7 +1277,7 @@ pub fn execute_plan(
         let (found, expected) = match block {
             QuantizedBlock::Float32(data) => (data.len(), elements),
             _ => {
-                let Some(codec) = plan.packed_operands.get(node).copied() else {
+                let Some(codec) = plan.leaf_formats.get(*node) else {
                     return Err(WgpuError::UnsupportedBlock {
                         node: *node,
                         codec: block_codec_name(block),
@@ -1584,8 +1394,7 @@ pub fn execute_plan(
     let storage_buffer_limit = plan.device.limits().max_storage_buffers_per_shader_stage;
     let max_workgroups_per_dimension = plan.device.limits().max_compute_workgroups_per_dimension;
     for bound in &plan.resolved {
-        let kernel =
-            emit_wgsl_with_policy(bound, plan.caps, &plan.packed_operands, plan.numeric_policy)?;
+        let kernel = emit_wgsl(bound, plan.caps)?;
         // pre-validate against the device's real limit BEFORE
         // `pipeline_for` reaches `create_compute_pipeline` -- the binding
         // count is fully known here (every `Binding` is a `var<storage,
@@ -1601,7 +1410,7 @@ pub fn execute_plan(
                 limit: storage_buffer_limit,
             });
         }
-        let uniform_bytes = pack_uniforms(bound, &plan.packed_operands)?;
+        let uniform_bytes = pack_uniforms(bound)?;
         let uniform_buffer = create_payload_buffer(
             &plan.device,
             &wgpu::BufferDescriptor {
@@ -1718,7 +1527,7 @@ pub fn execute_plan(
             let extents: Vec<u64> = bound
                 .operands()
                 .iter()
-                .filter_map(|(_, _, gather)| gather.as_ref().map(|lookup| lookup.extent))
+                .filter_map(|(_, _, gather, _)| gather.as_ref().map(|lookup| lookup.extent))
                 .collect();
             pending_faults.push((bound.node, buffer, extents));
         }
@@ -1891,7 +1700,7 @@ mod tests {
     use alloc::vec;
 
     use proxima_numeric::DType;
-    use proxima_tensor::{Extent, IndexMap, ScalarOp, append, bind, map};
+    use proxima_tensor::{Extent, IndexMap, ScalarOp, append, bind, infer, map};
 
     use super::*;
 
@@ -1928,8 +1737,8 @@ mod tests {
     #[test]
     fn pack_reduce_uniforms_rejects_an_elementwise_bound_op() {
         let bound = elementwise_tanh_op(8);
-        let error = pack_reduce_uniforms(&bound, &PackedOperands::new())
-            .expect_err("an elementwise chain is not a Reduce fold");
+        let error =
+            pack_reduce_uniforms(&bound).expect_err("an elementwise chain is not a Reduce fold");
         assert!(matches!(
             error,
             EmitError::RenderKindMismatch {
@@ -2131,5 +1940,207 @@ mod block_node_attribution_tests {
             }
             Err(error) => panic!("declaration-ordered blocks must plan: {error:?}"),
         }
+    }
+}
+
+/// The shared bind-and-lower stage must hand WGSL exactly the ops its own inline sequence
+/// (infer, bind under the caller's policy, lower under the caller's policy) produced.
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod bind_lowered_tests {
+    use alloc::vec;
+
+    use proxima_numeric::{DType, NumericPolicy};
+    use proxima_tensor::spec::{elementwise, non_causal_attention_halves, reduce_like};
+    use proxima_tensor::{
+        Extent, NodeId, Op, QuantizedBlock, ReduceInit, ScalarOp, TensorError, append, infer,
+    };
+
+    use super::{Codec, LeafFormats, WgpuError, WgslCaps, executes_for_caps};
+    use crate::bind_plan::{BindConfig, bind_lowered, bind_plan};
+
+    const Q4K_BLOCK_BYTES: usize = 144;
+    const Q4K_BLOCK_ELEMENTS: usize = 256;
+
+    fn float_input(program: &mut Vec<Op>, extents: &[u32]) -> NodeId {
+        append(
+            program,
+            Op::Input {
+                dtype: DType::FLOAT32,
+                shape: extents
+                    .iter()
+                    .map(|extent| Extent::Static(*extent))
+                    .collect(),
+                name: None,
+            },
+        )
+    }
+
+    fn matmul_program(tokens: u32, out_dim: u32, in_dim: u32) -> Vec<Op> {
+        let mut program = Vec::new();
+        let activation = float_input(&mut program, &[tokens, in_dim]);
+        let weight = float_input(&mut program, &[out_dim, in_dim]);
+        let product = elementwise(
+            &mut program,
+            DType::FLOAT32,
+            ScalarOp::Multiply,
+            &[(weight, "ok->tok"), (activation, "tk->tok")],
+        )
+        .expect("product appends");
+        reduce_like(
+            &mut program,
+            ScalarOp::Add,
+            ReduceInit::Zero,
+            product,
+            "tok->tok",
+            "to->tok",
+        )
+        .expect("reduce appends");
+        program
+    }
+
+    fn long_sum_program() -> Vec<Op> {
+        let mut program = Vec::new();
+        let rows = float_input(&mut program, &[4, 4096]);
+        reduce_like(
+            &mut program,
+            ScalarOp::Add,
+            ReduceInit::Zero,
+            rows,
+            "rk->rk",
+            "r->rk",
+        )
+        .expect("reduce appends");
+        program
+    }
+
+    fn attention_program() -> Vec<Op> {
+        let mut program = Vec::new();
+        let q_even = float_input(&mut program, &[2, 1, 4]);
+        let q_odd = float_input(&mut program, &[2, 1, 4]);
+        let k_even = float_input(&mut program, &[8, 1, 4]);
+        let k_odd = float_input(&mut program, &[8, 1, 4]);
+        let v = float_input(&mut program, &[8, 1, 4]);
+        let scale = append(
+            &mut program,
+            Op::Constant {
+                dtype: DType::FLOAT32,
+                shape: Vec::new(),
+                value: 0.5,
+            },
+        );
+        non_causal_attention_halves(&mut program, q_even, q_odd, k_even, k_odd, v, scale)
+            .expect("attention appends");
+        program
+    }
+
+    fn input_elements(program: &[Op]) -> Vec<usize> {
+        let shapes = infer(program, &[]).expect("fixture infers");
+        program
+            .iter()
+            .enumerate()
+            .filter(|(_, op)| matches!(op, Op::Input { .. }))
+            .map(|(position, _)| {
+                shapes.of(NodeId(position as u32)).iter().product::<u64>() as usize
+            })
+            .collect()
+    }
+
+    fn fixtures() -> Vec<(&'static str, Vec<Op>, Option<usize>)> {
+        vec![
+            ("dense matmul", matmul_program(16, 16, 16), None),
+            ("q4_K matmul", matmul_program(4, 4, 256), Some(1)),
+            ("long reduce", long_sum_program(), None),
+            ("attention", attention_program(), None),
+        ]
+    }
+
+    #[test]
+    fn the_shared_stage_lowers_wgsl_ops_exactly_as_the_inline_sequence_did() {
+        let caps = WgslCaps {
+            shader_f16: false,
+            subgroup_size: Some(32),
+            force_serial_reductions: false,
+        };
+        let facts = executes_for_caps(&caps);
+        let policies = [
+            NumericPolicy::default(),
+            NumericPolicy::bit_exact(),
+            NumericPolicy::llama_relaxed(),
+        ];
+        let fixtures = fixtures();
+        assert!(!fixtures.is_empty(), "no fixtures compared nothing");
+        let mut compared = 0;
+        let mut tree_folds = 0;
+        for (name, program, packed_input) in &fixtures {
+            let counts = input_elements(program);
+            let floats: Vec<Vec<f32>> = counts.iter().map(|count| vec![0.0; *count]).collect();
+            let packed = vec![
+                0u8;
+                counts
+                    .last()
+                    .map_or(0, |count| count / Q4K_BLOCK_ELEMENTS * Q4K_BLOCK_BYTES)
+            ];
+            let blocks: Vec<QuantizedBlock<'_>> = floats
+                .iter()
+                .enumerate()
+                .map(|(index, data)| match packed_input {
+                    Some(position) if *position == index => QuantizedBlock::Packed {
+                        codec: Codec::Q4K,
+                        bytes: &packed,
+                    },
+                    _ => QuantizedBlock::Float32(data),
+                })
+                .collect();
+            for policy in policies {
+                let shapes = infer(program, &[]).expect("fixture infers");
+                let root = NodeId((program.len() - 1) as u32);
+                let formats = LeafFormats::from_blocks(program, &blocks);
+                let config = BindConfig::new(policy, true, &formats);
+                let mut inline = bind_plan(program, &shapes, &[root], &config, &facts)
+                    .expect("inline bind succeeds")
+                    .resolved;
+                crate::lowering::lower(&mut inline, policy, &facts);
+                let no_formats = LeafFormats::none();
+                let shared_config = BindConfig::new(policy, true, &no_formats);
+                let (bound, ..) = bind_lowered::<TensorError>(
+                    program,
+                    &[],
+                    &blocks,
+                    &[],
+                    &shared_config,
+                    &facts,
+                    |_| Ok(()),
+                )
+                .expect("shared stage succeeds");
+                assert_eq!(bound.resolved, inline, "{name} under {policy:?}");
+                if policy == NumericPolicy::llama_relaxed() {
+                    tree_folds += bound
+                        .resolved
+                        .iter()
+                        .filter(|op| op.reduce_folds_as_tree)
+                        .count();
+                }
+                compared += 1;
+            }
+        }
+        assert_eq!(compared, fixtures.len() * policies.len());
+        assert!(
+            tree_folds > 0,
+            "no fixture folded as a tree under llama_relaxed, so the lowered field was never compared"
+        );
+    }
+
+    #[test]
+    fn a_failing_shape_check_runs_before_the_bind_and_its_error_is_returned() {
+        let program = matmul_program(4, 4, 4);
+        let no_formats = LeafFormats::none();
+        let config = BindConfig::new(NumericPolicy::default(), true, &no_formats);
+        let facts = executes_for_caps(&WgslCaps::default());
+        let error = bind_lowered::<WgpuError>(&program, &[], &[], &[], &config, &facts, |_| {
+            Err(WgpuError::ResourceOverflow)
+        })
+        .expect_err("the check refuses");
+        assert!(matches!(error, WgpuError::ResourceOverflow));
     }
 }

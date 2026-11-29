@@ -13,6 +13,7 @@
 
 use crate::block_layout::{BlockLayout, Coded, Field, Plane};
 use crate::float_layout::{FloatLayout, SignEncoding};
+use crate::format::{LevelTable, NumericFormat};
 
 /// Elements one int8 dot step covers: eight `dp4a` words.
 pub const INT8_DOT_ELEMENTS: usize = 32;
@@ -72,6 +73,86 @@ pub fn int8_dot_shape(layout: &BlockLayout) -> Option<Int8DotShape> {
     bit_run_shape(layout)
         .or_else(|| nibble_split_shape(layout))
         .or_else(|| sub_block_shape(layout))
+}
+
+/// Whether every level of `format` (`multiplier * code - bias`, the integer a block's scale
+/// multiplies) is a number a float of `operand` holds exactly, so an engine whose multiplicand is
+/// `operand` can take the levels unscaled and apply the scale and min term outside the multiply.
+///
+/// The bound is the operand's own significand: a level of magnitude at most
+/// `2^(mantissa_bits + 1)` is exact (2048 for a binary16 operand). A format with a table of levels,
+/// an operand that is not a float, and a code that is not an integer answer `false`, which sends
+/// the caller to the decoded value instead of declining the format.
+///
+/// A [`NumericFormat::Levels`] format is read from its [`LevelTable`], never from its code: every
+/// level the table can produce is `numerator * 2^-shift` (shift 0 for a ladder or an explicit
+/// table), and the level is exact when `|numerator| <= 2^(mantissa_bits + 1)` and the operand's
+/// exponent range holds `2^-shift` as a normal number (an operand with no exponent field holds
+/// none). The power of two is not folded into the run's scale: the rendered `{name}_level` already
+/// returns `numerator * 2^-shift`, which the operand holds exactly, so the scale is still applied
+/// once per run. A delta grid's level is `lane + 2^-delta_shift`, so its numerator is
+/// `lane * 2^delta_shift + 1` in magnitude.
+#[must_use]
+pub fn level_exact_in(format: &NumericFormat, operand: &NumericFormat) -> bool {
+    match (format, operand) {
+        (NumericFormat::Block(layout), NumericFormat::Scalar(float)) => layout_levels_exact_in(layout, float),
+        (NumericFormat::Levels(levels), NumericFormat::Scalar(float)) => table_levels_exact_in(&levels.levels, float),
+        _ => false,
+    }
+}
+
+const LANE_BYTE_BITS: usize = 8;
+const LANE_MASK: u64 = 0xff;
+
+fn grid_peak(grid: impl Iterator<Item = u64>, lanes: usize) -> Option<u32> {
+    grid.flat_map(|entry| (0..lanes).map(move |lane| u32::from((entry >> (LANE_BYTE_BITS * lane) & LANE_MASK) as u8)))
+        .max()
+}
+
+/// `(largest numerator magnitude, shift)` of every level `table` can produce, or `None` for a table
+/// with no level.
+fn table_extent(table: &LevelTable) -> Option<(u32, u8)> {
+    match table {
+        LevelTable::Linear { count, zero_point, step } => {
+            let last = i32::from(*zero_point) + i32::from(*step) * (i32::from(*count) - 1);
+            (*count > 0).then(|| (i32::from(*zero_point).unsigned_abs().max(last.unsigned_abs()), 0))
+        }
+        LevelTable::Explicit(values) => values.iter().map(|value| u32::from(value.unsigned_abs())).max().map(|peak| (peak, 0)),
+        LevelTable::SignedGrid { grid, lanes, unit_shift, .. } => {
+            let peak = grid_peak(grid.iter().map(|entry| u64::from(*entry)), usize::from(*lanes))?;
+            Some((peak, *unit_shift))
+        }
+        LevelTable::SignedGrid64 { grid, unit_shift, .. } => Some((grid_peak(grid.iter().copied(), LANE_BYTE_BITS)?, *unit_shift)),
+        LevelTable::DeltaGrid { grid, delta_shift, .. } => {
+            let lane = grid
+                .iter()
+                .flat_map(|entry| (0..LANE_BYTE_BITS).map(move |lane| u32::from(((entry >> (LANE_BYTE_BITS * lane)) as u8 as i8).unsigned_abs())))
+                .max()?;
+            Some((lane.checked_shl(u32::from(*delta_shift))?.checked_add(1)?, *delta_shift))
+        }
+    }
+}
+
+fn table_levels_exact_in(table: &LevelTable, operand: &FloatLayout) -> bool {
+    let limit = 1u32 << (u32::from(operand.mantissa_bits) + 1);
+    let holds_shift = |shift: u8| shift == 0 || operand.lowest_exponent().checked_add(shift.into()).is_some_and(|floor| floor <= 0);
+    table_extent(table).is_some_and(|(numerator, shift)| numerator <= limit && holds_shift(shift))
+}
+
+const LEVEL_CODE_BITS_LIMIT: usize = 16;
+
+fn layout_levels_exact_in(layout: &BlockLayout, operand: &FloatLayout) -> bool {
+    let element = &layout.element;
+    let bits = usize::from(element.low.bits) + element.high.map_or(usize::MIN, |plane| usize::from(plane.bits));
+    let limit = 1i32 << (u32::from(operand.mantissa_bits) + 1);
+    let integer_code = element.code.is_integer() && element.packed_radix <= 1;
+    integer_code
+        && (1..=LEVEL_CODE_BITS_LIMIT).contains(&bits)
+        && (0..1i32 << bits).all(|raw| {
+            signed_code(element.code, raw, bits)
+                .map(|code| i32::from(layout.multiplier) * code - i32::from(element.bias))
+                .is_some_and(|level| level.abs() <= limit)
+        })
 }
 
 fn bit_run_shape(layout: &BlockLayout) -> Option<Int8DotShape> {
@@ -348,9 +429,65 @@ fn sub_code_addressable(coded: &Coded, count: usize) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{Int8DotShape, int8_dot_shape};
+    use super::{Int8DotShape, int8_dot_shape, level_exact_in};
     use crate::block_layout::BlockLayout;
-    use crate::format::NumericFormat;
+    use crate::format::{LevelTable, NumericFormat};
+
+    /// A level is exact when it fits the operand's significand, so a wider-mantissa operand holds
+    /// every level a narrower one does, and only block and level-table formats have levels to hold.
+    #[test]
+    fn level_exactness_grows_with_the_operand_mantissa_and_only_blocks_and_level_tables_have_levels() {
+        let operands: Vec<_> = NumericFormat::ALL
+            .iter()
+            .filter_map(|format| match format {
+                NumericFormat::Scalar(layout) => Some((layout.mantissa_bits, *format)),
+                _ => None,
+            })
+            .collect();
+        let mut exact_pairs = 0usize;
+        for format in NumericFormat::ALL {
+            for (narrow_bits, narrow) in &operands {
+                let exact = level_exact_in(&format, narrow);
+                exact_pairs += usize::from(exact);
+                assert!(!exact || matches!(format, NumericFormat::Block(_) | NumericFormat::Levels(_)), "{format:?} has no levels");
+                for (wide_bits, wide) in operands.iter().filter(|(bits, _)| bits >= narrow_bits) {
+                    assert!(!exact || level_exact_in(&format, wide), "{format:?} fits {narrow:?} but not {wide:?} ({wide_bits} bits)");
+                }
+            }
+        }
+        assert!(exact_pairs > 0, "no block format fit any scalar operand");
+    }
+
+    /// A ladder or explicit table is exact in an operand exactly when every level its own `level` map
+    /// yields fits the operand significand; the grids are judged by their byte numerators and decline
+    /// when a magnitude passes the significand or the operand cannot hold `2^-shift`.
+    #[test]
+    fn level_table_formats_are_exact_by_the_levels_their_table_yields() {
+        let operands: Vec<_> = NumericFormat::ALL.iter().filter_map(|format| match format {
+            NumericFormat::Scalar(layout) => Some((layout.mantissa_bits, *format)),
+            _ => None,
+        }).collect();
+        let (mut ladders, mut qualifying, mut declining) = (0usize, Vec::new(), 0usize);
+        for (format, name) in NumericFormat::ALL.iter().zip(NumericFormat::NAMES) {
+            let NumericFormat::Levels(levels) = format else { continue };
+            let exact_somewhere = operands.iter().any(|(_, operand)| level_exact_in(format, operand));
+            if exact_somewhere { qualifying.push(name) } else { declining += 1 }
+            let codes = match levels.levels {
+                LevelTable::Linear { count, .. } => u32::from(count),
+                LevelTable::Explicit(values) => values.len() as u32,
+                _ => continue,
+            };
+            let peak = (0..codes).filter_map(|code| levels.levels.level(code, 0, &[])).fold(0.0, |peak, level| level.abs().max(peak));
+            for (mantissa_bits, operand) in &operands {
+                let limit = 1u32 << (u32::from(*mantissa_bits) + 1);
+                assert_eq!(level_exact_in(format, operand), peak <= limit as _, "{name} against {operand:?}: peak level {peak}");
+            }
+            ladders += 1;
+        }
+        println!("level-table formats exact in some scalar operand: {qualifying:?}; declining everywhere: {declining}");
+        assert!(ladders > 0, "no ladder or explicit table was checked");
+        assert!(!qualifying.is_empty(), "no level-table format qualifies for the level route");
+    }
 
     /// Q4_0: `element.low` is the 4-bit `nibbles(16, 16)` plane (base 16 bits, digits `(16, 8)`
     /// then `(2, 4)`, the nibble-split address map), `element.high` none, `min` and `sub` none, 32

@@ -59,10 +59,13 @@ fn pack_low_bits_first(codes: &[u32], width: u32) -> Vec<u8> {
 
 fn host_decode(layout: &FloatLayout, codes: &[u32]) -> Vec<f32> {
     let codec = FormatCodec::scalar(layout).expect("an unnamed scalar of at most 32 bits has a host codec");
-    let one_code_per_byte: Vec<u8> = codes.iter().map(|code| *code as u8).collect();
-    let mut decoded = vec![MaybeUninit::<f32>::uninit(); codes.len()];
-    codec.decode(&one_code_per_byte, &mut decoded).expect("host decode of every code");
-    decoded.iter().map(|slot| unsafe { slot.assume_init() }).collect()
+    // the host codec decodes whole element groups: pad a partial last group with zero codes and drop the padding after
+    let mut padded = codes.to_vec();
+    padded.resize(codes.len().next_multiple_of(8), 0);
+    let dense_stream = pack_bit_stream_low_bits_first(&padded, u32::from(layout.width()));
+    let mut decoded = vec![MaybeUninit::<f32>::uninit(); padded.len()];
+    codec.decode(&dense_stream, &mut decoded).expect("host decode of every code");
+    decoded.iter().take(codes.len()).map(|slot| unsafe { slot.assume_init() }).collect()
 }
 
 fn metal_decode(format: NumericFormat, bytes: &[u8], elements: usize) -> Result<Vec<f32>, omega::MetalError> {

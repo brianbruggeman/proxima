@@ -1,0 +1,33 @@
+# A weight x activation product summed over the reduction axis: the node pair the CPU evaluator
+# lowers to one quantized dot per output element. Driven by `examples/cpu_decode_dot_timing.rs`.
+
+[[node]]
+op = "input"
+id = "weight"
+dtype = "float32"
+shape = [4, 4096]
+
+[[node]]
+op = "input"
+id = "activation"
+dtype = "float32"
+shape = [3, 4096]
+
+[[node]]
+op = "elementwise"
+id = "product"
+dtype = "float32"
+body = "multiply"
+inputs = ["weight", "activation"]
+maps = ["fi->tfi", "ti->tfi"]
+
+[[node]]
+op = "reduce"
+id = "dot"
+dtype = "float32"
+body = "add"
+init = "zero"
+input = "product"
+in_map = "tfi->tfi"
+out_map = "tf->tfi"
+keep = "reduce"

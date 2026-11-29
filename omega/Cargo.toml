@@ -609,6 +609,10 @@ name = "cuda_smoke"
 required-features = ["cuda-driver"]
 
 [[example]]
+name = "packed_matvec_timing"
+required-features = ["cpu"]
+
+[[example]]
 name = "wgpu_smoke"
 required-features = ["wgpu-backend"]
 

@@ -823,7 +823,7 @@ mod harness {
         let mut csv = File::create(path).expect("create dispatch manifest");
         writeln!(
             csv,
-            "index,step,chunk_index,node,class,kind,entry,grid_threads,operand_codecs,extents,group,cold_ns,warm_ns,marginal_ns"
+            "index,step,chunk_index,node,class,kind,entry,grid_threads,operand_formats,extents,group,cold_ns,warm_ns,marginal_ns"
         )
         .expect("write manifest header");
         for (index, (dispatch, class)) in dispatches.iter().zip(classes).enumerate() {
@@ -1495,7 +1495,6 @@ mod tests {
 #[cfg(all(test, feature = "metal", target_os = "macos"))]
 mod real_program_names {
     use memmap2::Mmap;
-    use omega::PackedOperands;
     use proxima_gguf::parse_complete;
     use proxima_model_interop::{bind_checkpoint, bind_symbols};
     use proxima_tensor::spec::LayerCacheRoots;
@@ -1539,15 +1538,14 @@ mod real_program_names {
         let bound_ops = bind_with_fusion(&bound_program.program, &shapes, &outputs, fused, policy)
             .expect("bind with fusion");
         let bound_ops = prune_dead(bound_ops, &outputs);
-        let packed = PackedOperands::new();
         bound_ops
             .iter()
             .map(|bound| {
-                let kernel = omega::emit(bound, &packed, policy).expect("emit kernel");
+                let kernel = omega::emit(bound, policy).expect("emit kernel");
                 let operands = bound
                     .operands()
                     .iter()
-                    .map(|(node, _layout, _lookup)| (node.0, "unpacked".to_string()))
+                    .map(|(node, _layout, _lookup, _format)| (node.0, "unpacked".to_string()))
                     .collect();
                 (
                     bound.node.0,

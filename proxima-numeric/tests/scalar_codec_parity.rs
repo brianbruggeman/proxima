@@ -431,27 +431,51 @@ fn respelled(layout: &FloatLayout) -> FloatLayout {
     FloatLayout { bias_override: Some(layout.bias()), ..*layout }
 }
 
-fn layout_bytes(layout: &FloatLayout) -> usize {
-    usize::from(layout.width().div_ceil(8))
+// bytes `count` elements occupy as a dense low-bits-first stream
+fn stream_len(layout: &FloatLayout, count: usize) -> usize {
+    (count * usize::from(layout.width())).div_ceil(8)
+}
+
+fn pack_codes(layout: &FloatLayout, codes: &[u32]) -> Vec<u8> {
+    let width = usize::from(layout.width());
+    let mut out = vec![0u8; stream_len(layout, codes.len())];
+    for (index, code) in codes.iter().enumerate() {
+        for bit in (0..width).filter(|bit| code >> bit & 1 == 1) {
+            let position = index * width + bit;
+            out[position / 8] |= 1 << (position % 8);
+        }
+    }
+    out
+}
+
+fn unpack_code(packed: &[u8], layout: &FloatLayout, index: usize) -> u32 {
+    let width = usize::from(layout.width());
+    (0..width)
+        .map(|bit| index * width + bit)
+        .enumerate()
+        .fold(0, |code, (bit, position)| code | u32::from(packed[position / 8] >> (position % 8) & 1) << bit)
 }
 
 fn slice_encode(layout: &FloatLayout, values: &[f32]) -> Vec<u8> {
     let codec = FormatCodec::scalar(layout).expect("a supported layout resolves");
-    let mut out = vec![0u8; values.len() * layout_bytes(layout)];
+    let mut out = vec![0u8; stream_len(layout, values.len())];
     codec.encode(values, &mut out).expect("output sized to the element count");
     out
 }
 
 fn slice_decode(layout: &FloatLayout, packed: &[u8]) -> Vec<u32> {
     let codec = FormatCodec::scalar(layout).expect("a supported layout resolves");
-    let mut slots = vec![MaybeUninit::<f32>::uninit(); packed.len() / layout_bytes(layout)];
+    let mut slots = vec![MaybeUninit::<f32>::uninit(); packed.len() * 8 / usize::from(layout.width())];
     codec.decode(packed, &mut slots).expect("slots sized to the element count");
     // SAFETY: decode initialises every slot when it returns Ok.
     slots.iter().map(|slot| unsafe { slot.assume_init() }.to_bits()).collect()
 }
 
 fn stride_sweep() -> Vec<f32> {
-    (0..=u32::MAX).step_by(STRIDE).map(f32::from_bits).collect()
+    // a whole number of four-element units, so every dense width packs to whole bytes
+    let mut values: Vec<_> = (0..=u32::MAX).step_by(STRIDE).map(f32::from_bits).collect();
+    values.truncate(values.len() / 4 * 4);
+    values
 }
 
 fn code_mask(layout: &FloatLayout) -> u32 {
@@ -500,7 +524,7 @@ fn slice_encode_equals_per_element_encode_for_every_supported_named_layout_and_i
                 .iter()
                 .enumerate()
                 .filter(|(index, value)| {
-                    code_at(&packed, layout_bytes(&spelling), *index) != encode_one(**value, spelling)
+                    unpack_code(&packed, &spelling, *index) != encode_one(**value, spelling)
                 })
                 .count();
             assert_eq!(mismatched, 0, "{name} encode, respelled={}", spelling != *layout);
@@ -523,7 +547,7 @@ fn slice_decode_equals_per_element_decode_for_every_supported_named_layout_and_i
         } else {
             (0..=u32::MAX).step_by(STRIDE).map(|code| code & mask).collect()
         };
-        let packed: Vec<u8> = codes.iter().flat_map(|code| code.to_le_bytes()[..layout_bytes(layout)].to_vec()).collect();
+        let packed = pack_codes(layout, &codes);
         for spelling in [*layout, respelled(layout)] {
             let decoded = slice_decode(&spelling, &packed);
             let mismatched = codes

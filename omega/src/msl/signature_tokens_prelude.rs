@@ -1,8 +1,9 @@
 #[cfg(feature = "metal-attn-split-rows")]
-use super::cached_attention_flash_tiled::{
-    FLASH_SIMDGROUPS, flash_admission,
-};
+use super::cached_attention_flash_tiled::{FLASH_SIMDGROUPS, flash_admission};
+use super::dialect::Msl;
 use super::*;
+use crate::render::{self, Dialect, HardwareScalar};
+use alloc::borrow::Cow;
 use proxima_numeric::block_layout::BlockLayout;
 use proxima_numeric::float_layout::FloatLayout;
 use proxima_tensor::bind::ScorePlanes;
@@ -222,7 +223,7 @@ pub(super) fn grid_threads_with_schedule(
                 // one cooperative-reduce threadgroup per output element,
                 // `cooperative_reduce_width` lanes wide (SIMD_WIDTH with
                 // `metal-wide-cooperative-reduce` off, matching
-                // `reduce_is_cooperative`'s prior doc byte-for-byte) — see
+                // the width every build before that feature used) — see
                 // that function's own doc for the scaling policy.
                 let lanes = with_reduction_dims(resolved, output_axes, |reduce_dims| {
                     cooperative_reduce_width(resolved, quantized, reduce_dims, knobs)
@@ -250,7 +251,13 @@ pub(super) fn grid_threads_with_schedule(
         #[cfg(feature = "metal-moe-mul-mat-id")]
         BoundOpKind::RoundBatchedReduce { .. } => {
             let round_zero = round_zero_reduce_bound(resolved);
-            return grid_threads(&round_zero, quantized, numeric_policy, expert_source_mode, knobs);
+            return grid_threads(
+                &round_zero,
+                quantized,
+                numeric_policy,
+                expert_source_mode,
+                knobs,
+            );
         }
         #[cfg(not(feature = "metal-moe-mul-mat-id"))]
         BoundOpKind::RoundBatchedReduce { .. } => {
@@ -358,7 +365,12 @@ pub(super) fn entry_name_with_knobs(
     numeric_policy: NumericPolicy,
     knobs: &EmitKnobs,
 ) -> String {
-    entry_name_with_schedule(resolved, numeric_policy, knobs, AttentionRowSchedule::legacy())
+    entry_name_with_schedule(
+        resolved,
+        numeric_policy,
+        knobs,
+        AttentionRowSchedule::legacy(),
+    )
 }
 
 pub(super) fn entry_name_with_schedule(
@@ -473,7 +485,11 @@ pub(super) fn entry_name_with_schedule(
                     "omega_cached_attention_q{query_rows}_c{cached_key_rows}_n{new_key_rows}_h{kv_heads}_g{query_groups}_d{head_dim}_s{:08x}_l{}_u{upper_token}{}",
                     scale.to_bits(),
                     signed_name_part(*cached_lower_inclusive),
-                    if *planes == ScorePlanes::Whole { "_wp" } else { "" },
+                    if *planes == ScorePlanes::Whole {
+                        "_wp"
+                    } else {
+                        ""
+                    },
                 )
             }
         }
@@ -578,7 +594,11 @@ pub(super) fn entry_name_with_schedule(
         } => format!(
             "omega_moe_topk_e{expert_count}_k{top_k}{}{}",
             if stacked.is_some() { "_stacked" } else { "" },
-            if weighting.reads_weight_scores() { "_selected" } else { "" }
+            if weighting.reads_weight_scores() {
+                "_selected"
+            } else {
+                ""
+            }
         ),
         BoundOpKind::TopFractionSelect {
             rows,
@@ -620,7 +640,7 @@ pub(super) fn entry_name_with_schedule(
     let gather_bits: String = resolved
         .operands()
         .iter()
-        .map(|(_, _, gather)| if gather.is_some() { '1' } else { '0' })
+        .map(|(_, _, gather, _)| if gather.is_some() { '1' } else { '0' })
         .collect();
     if gather_bits.contains('1') {
         format!("{base}_g{gather_bits}")
@@ -745,7 +765,10 @@ pub(super) struct SignatureTypes<'a> {
 
 impl<'a> SignatureTypes<'a> {
     pub(super) fn uniform(element_type: &'a str) -> Self {
-        Self { element_type, operand_types: &[] }
+        Self {
+            element_type,
+            operand_types: &[],
+        }
     }
 }
 
@@ -776,13 +799,21 @@ pub(super) fn kernel_signature_with_extra_outputs(
 const STAGE_SCALAR_PARAMETERS: &str = "    uint stage_tid [[thread_position_in_threadgroup]],\n    uint stage_threads [[threads_per_threadgroup]]";
 #[cfg(any(
     test,
-    all(feature = "metal-horizontal-merge", feature = "metal", target_os = "macos"),
+    all(
+        feature = "metal-horizontal-merge",
+        feature = "metal",
+        target_os = "macos"
+    ),
     feature = "metal-moe-mul-mat-id"
 ))]
 const STAGE_VECTOR_PARAMETERS: &str = "    uint3 stage_tid3 [[thread_position_in_threadgroup]],\n    uint3 stage_threads3 [[threads_per_threadgroup]]";
 #[cfg(any(
     test,
-    all(feature = "metal-horizontal-merge", feature = "metal", target_os = "macos"),
+    all(
+        feature = "metal-horizontal-merge",
+        feature = "metal",
+        target_os = "macos"
+    ),
     feature = "metal-moe-mul-mat-id"
 ))]
 const STAGE_FLATTEN: &str = "\n    uint stage_tid = stage_tid3.x + stage_threads3.x * (stage_tid3.y + stage_threads3.y * stage_tid3.z);\n    uint stage_threads = stage_threads3.x * stage_threads3.y * stage_threads3.z;";
@@ -803,14 +834,21 @@ fn push_signature_tail(source: &mut String, threadgroup_threads: bool) {
 /// is left untouched. Call after the splice has rewritten `gid`.
 #[cfg(any(
     test,
-    all(feature = "metal-horizontal-merge", feature = "metal", target_os = "macos"),
+    all(
+        feature = "metal-horizontal-merge",
+        feature = "metal",
+        target_os = "macos"
+    ),
     feature = "metal-moe-mul-mat-id"
 ))]
 pub(super) fn widen_stage_parameters(source: &mut String) {
     let Some(start) = source.find(STAGE_SCALAR_PARAMETERS) else {
         return;
     };
-    source.replace_range(start..start + STAGE_SCALAR_PARAMETERS.len(), STAGE_VECTOR_PARAMETERS);
+    source.replace_range(
+        start..start + STAGE_SCALAR_PARAMETERS.len(),
+        STAGE_VECTOR_PARAMETERS,
+    );
     // the merge splices land their preamble right after the `{`, before its newline, so the
     // anchor is `)\n{` and the flatten carries its own leading newline
     let Some(terminator) = source[start..].find(")\n{") else {
@@ -820,14 +858,13 @@ pub(super) fn widen_stage_parameters(source: &mut String) {
 }
 
 /// The MSL element type an operand's buffer binds as: the producer's own float width for a plain
-/// operand (`plain_type`), `half` for `Float16` (its bytes already are valid `half` elements), and
-/// raw `uchar` bytes for every other packed codec. [`push_signature_operands`] declares the
+/// operand (`plain_type`), and the dialect's one-byte unsigned type for every packed format
+/// (`render::element` decodes the bytes, so no format binds as its own element type). [`push_signature_operands`] declares the
 /// buffer with this and the dense stager reads it back, so the two cannot disagree.
-pub(super) fn operand_binding_type(codec: Option<Codec>, plain_type: &str) -> &str {
+pub(super) fn operand_binding_type<'a>(codec: Option<Codec>, plain_type: &'a str) -> Cow<'a, str> {
     match codec {
-        None => plain_type,
-        Some(Codec::Float16) => "half",
-        Some(_) => "uchar",
+        None => Cow::Borrowed(plain_type),
+        Some(_) => Msl.unsigned(1).unwrap_or(Cow::Borrowed(plain_type)),
     }
 }
 
@@ -840,7 +877,10 @@ fn push_signature_operands(
     types: SignatureTypes,
     extra_outputs: usize,
 ) {
-    let SignatureTypes { element_type, operand_types } = types;
+    let SignatureTypes {
+        element_type,
+        operand_types,
+    } = types;
     let operand_count = quantized.len();
     source.push_str(&format!("kernel void {entry}(\n"));
     for (index, &codec) in quantized.iter().enumerate() {
@@ -852,8 +892,10 @@ fn push_signature_operands(
         // `element_type`: its bytes ARE valid `half` elements already, so it
         // binds as `half` directly rather than `uchar` -- see
         // `FLOAT16_BLOCK_BYTES`'s own doc.
-        let binding_type =
-            operand_binding_type(codec, operand_types.get(index).copied().unwrap_or(element_type));
+        let binding_type = operand_binding_type(
+            codec,
+            operand_types.get(index).copied().unwrap_or(element_type),
+        );
         source.push_str(&format!(
             "    device const {binding_type}* in{index} [[buffer({index})]],\n"
         ));
@@ -1039,96 +1081,123 @@ inline float proxima_erf(float x) {
 }
 ";
 
+/// Marks where a kernel's per-format splices go. [`resolve_preamble_splices`] replaces it once the
+/// whole kernel is written, so a kernel carries only the splices its own body calls.
+const PREAMBLE_SPLICES_MARK: &str = "// preamble splices\n";
+
+/// Brackets one rendered packed accessor so [`resolve_preamble_splices`] can drop it when the finished kernel never reads through it.
+const ACCESSOR_BEGIN: &str = "// packed accessor ";
+const ACCESSOR_END: &str = "// end packed accessor\n";
+
 pub(super) fn preamble(source: &mut String) {
     source.push_str("#include <metal_stdlib>\n");
     source.push_str("using namespace metal;\n\n");
     source.push_str(PROXIMA_ERF_FN);
     source.push('\n');
-    source.push_str(Q2K_UNPACK_MSL);
-    source.push('\n');
-    // the two `IQ` codecs the captured sliding-pattern checkpoint stores its
-    // routed experts in; spliced unconditionally for the same reason `Q2K_UNPACK_MSL`
-    // is -- an unused `static inline` costs nothing in the compiled AIR.
-    source.push_str(&scaled_float_render::iq4_xs_unpack_msl());
-    source.push('\n');
-    source.push_str(&scaled_float_render::iq3_s_unpack_msl());
-    source.push('\n');
-    // emitted unconditionally, the same way `PROXIMA_ERF_FN` is: a
-    // `static inline` the kernel never calls costs nothing in the compiled
-    // AIR, and making it conditional would mean threading "does this kernel
-    // read a packed operand" into the preamble for no gain.
-    source.push_str(Q3K_UNPACK_MSL);
-    source.push('\n');
-    // structural, not feature-gated: `Q3K_PAIR_DOT_MSL` is always a real
-    // Rust symbol (unlike `Q5K_PAIR_DOT_MSL`'s `#[cfg]`), so this splice is
-    // unconditional the same way `Q4K_UNPACK_MSL`'s own splice below is --
-    // `push_packed_row_blocked_body`'s `plain_product` check decides
-    // whether the KERNEL calls it, not whether it compiles into the AIR.
-    source.push_str(Q3K_PAIR_DOT_MSL);
-    source.push('\n');
-    source.push_str(Q4K_UNPACK_MSL);
-    source.push('\n');
-    // feature-gated, unlike the constants around it: `Q4K_MASK_FMA_MSL`
-    // does not exist as a Rust symbol at all without `metal-q4k-mask-fma`
-    // (see its own doc), so this splice is the one place in `preamble`
-    // that must itself be `#[cfg]`'d rather than relying on "unused static
-    // inline costs nothing" the way the codec preambles around it do.
-    #[cfg(feature = "metal-q4k-mask-fma")]
-    {
-        source.push_str(Q4K_MASK_FMA_MSL);
-        source.push('\n');
-    }
-    source.push_str(Q5K_UNPACK_MSL);
-    source.push('\n');
-    // unconditional, same posture as `Q4K_UNPACK_MSL` above: an unused
-    // `static inline` the kernel never calls costs nothing in the compiled
-    // AIR, and the selector is now the codec's own layout
-    // ([`Codec::supports_pair_dot`]), not a cargo feature.
-    source.push_str(Q5K_PAIR_DOT_MSL);
-    source.push('\n');
-    source.push_str(Q6K_UNPACK_MSL);
-    source.push('\n');
-    source.push_str(Q6K_PAIR_DOT_MSL);
-    source.push('\n');
-    // The mixed selector calls the Q2_K, Q4_K, and Q6_K element decoders,
-    // so it follows all three declarations in the generated translation unit.
-    source.push_str(MIXED_EXPERT_READ_MSL);
-    source.push('\n');
-    source.push_str(UNIFORM_EXPERT_READ_MSL);
-    source.push('\n');
-    source.push_str(&scaled_float_render::q8_0_unpack_msl());
-    source.push('\n');
-    source.push_str(&scaled_float_render::q4_0_unpack_msl());
-    source.push('\n');
-    source.push_str(&layout_render::block_super_element_msl(&BlockLayout::Q4_0, "q4_0"));
-    source.push('\n');
-    source.push_str(Q4_0_PAIR_DOT_MSL);
-    source.push('\n');
-    source.push_str(Q4_0_RUN8_MSL);
-    source.push('\n');
-    source.push_str(&scaled_float_render::q5_1_unpack_msl());
-    source.push('\n');
-    source.push_str(&scaled_float_render::q5_0_unpack_msl());
-    source.push('\n');
-    push_flat_float_accessors(source);
+    source.push_str(PREAMBLE_SPLICES_MARK);
 }
 
-fn push_flat_float_accessors(source: &mut String) {
-    let accessors = [
-        (FloatLayout::BF16, "bf16_element"),
-        (FloatLayout::E5M2_SATURATING, "bf8_e5m2_element"),
-        (FloatLayout::E2M1, "bf4_e2m1_element"),
+/// Every per-format splice a schedule may call by name, in declaration order (a later one may call
+/// an earlier one).
+fn splice_chunks() -> Vec<String> {
+    let mut chunks = alloc::vec![
+        String::from(Q2K_UNPACK_MSL),
+        scaled_float_render::iq4_xs_unpack_msl(),
+        scaled_float_render::iq3_s_unpack_msl(),
+        String::from(Q3K_UNPACK_MSL),
+        String::from(Q3K_PAIR_DOT_MSL),
+        String::from(Q4K_UNPACK_MSL),
     ];
-    for (layout, name) in accessors {
-        if let Some(accessor) = layout_render::layout_unpack_msl(layout, name) {
-            source.push_str(&accessor);
-            source.push('\n');
+    #[cfg(feature = "metal-q4k-mask-fma")]
+    chunks.push(String::from(Q4K_MASK_FMA_MSL));
+    chunks.extend([
+        String::from(Q5K_UNPACK_MSL),
+        String::from(Q5K_PAIR_DOT_MSL),
+        String::from(Q6K_UNPACK_MSL),
+        String::from(Q6K_PAIR_DOT_MSL),
+        String::from(MIXED_EXPERT_READ_MSL),
+        String::from(UNIFORM_EXPERT_READ_MSL),
+        scaled_float_render::q8_0_unpack_msl(),
+        scaled_float_render::q4_0_unpack_msl(),
+        layout_render::block_super_element_msl(&BlockLayout::Q4_0, "q4_0"),
+        String::from(Q4_0_PAIR_DOT_MSL),
+        String::from(Q4_0_RUN8_MSL),
+        scaled_float_render::q5_1_unpack_msl(),
+        scaled_float_render::q5_0_unpack_msl(),
+    ]);
+    chunks
+}
+
+/// Whether some per-format splice declares text containing `needle`.
+pub(super) fn splice_declares(needle: &str) -> bool {
+    splice_chunks().iter().any(|chunk| chunk.contains(needle))
+}
+
+/// The names a splice chunk declares: the identifier before the first `(`, `[`, `=`, `;` or `{` of
+/// each top-level `static inline` / `inline` / `constant` / `struct` line.
+fn declared_names(chunk: &str) -> Vec<&str> {
+    chunk
+        .lines()
+        .filter(|line| {
+            ["static inline ", "inline ", "constant ", "struct "]
+                .iter()
+                .any(|lead| line.starts_with(lead))
+        })
+        .filter_map(|line| {
+            let end = line.find(['(', '[', '=', ';', '{']).unwrap_or(line.len());
+            line[..end]
+                .split_whitespace()
+                .last()
+                .map(|name| name.trim_start_matches(['*', '&']))
+        })
+        .filter(|name| !name.is_empty())
+        .collect()
+}
+
+fn mentions(text: &str, name: &str) -> bool {
+    let is_word = |byte: u8| byte.is_ascii_alphanumeric() || byte == b'_';
+    text.match_indices(name).any(|(at, _)| {
+        let before = at.checked_sub(1).map(|index| text.as_bytes()[index]);
+        let after = text.as_bytes().get(at + name.len()).copied();
+        !before.is_some_and(is_word) && !after.is_some_and(is_word)
+    })
+}
+
+/// Replaces [`PREAMBLE_SPLICES_MARK`] with the splices the finished kernel calls, directly or
+/// through another included splice. Walks the chunks last to first so a splice that calls an
+/// earlier one pulls it in.
+pub(super) fn resolve_preamble_splices(source: String) -> String {
+    let source = resolve_packed_accessors(source);
+    let Some(at) = source.find(PREAMBLE_SPLICES_MARK) else {
+        return source;
+    };
+    let mut needed = String::from(&source[at + PREAMBLE_SPLICES_MARK.len()..]);
+    let mut kept: Vec<String> = Vec::new();
+    for chunk in splice_chunks().into_iter().rev() {
+        if declared_names(&chunk)
+            .iter()
+            .any(|name| mentions(&needed, name))
+        {
+            needed.push_str(&chunk);
+            kept.push(chunk);
         }
     }
+    let mut spliced = String::with_capacity(source.len());
+    spliced.push_str(&source[..at]);
+    for chunk in kept.iter().rev() {
+        spliced.push_str(chunk);
+        spliced.push('\n');
+    }
+    spliced.push_str(&source[at + PREAMBLE_SPLICES_MARK.len()..]);
+    spliced
 }
 
 /// Splices the [`tiled_decode`] description of `tiled_decode_codec` after the scaled-float decoders it calls. `Some(codec)` only from [`render_reduce`]'s own call site, and only when [`tiled_decode_codec_of`] finds the op on the tiled or expert-grouped GEMM path. Unlike the codec decoders in [`preamble`], which are cheap `static inline`s the compiler drops when unused, a description's `msl` is text only that stager calls: splicing all of them everywhere would grow every kernel's source and shift pipeline-cache identity for every unrelated kernel.
-pub(super) fn push_tiled_decode(source: &mut String, tiled_decode_codec: Option<Codec>, target: FloatLayout) {
+pub(super) fn push_tiled_decode(
+    source: &mut String,
+    tiled_decode_codec: Option<Codec>,
+    target: FloatLayout,
+) {
     if let Some(decode) = tiled_decode_codec.and_then(tiled_decode) {
         source.push_str(&decode.msl(target));
         source.push('\n');
@@ -1143,156 +1212,84 @@ pub(super) fn push_tiled_decode(source: &mut String, tiled_decode_codec: Option<
 /// `(n / 256) * 144`. The uniforms stay in elements either way — only the
 /// read shape changes, which is the entire point of unpacking at the read
 /// instead of materializing a dequantized tensor first.
-pub(super) fn operand_read(index: usize, offset: &str, codec: Option<Codec>) -> String {
+pub(super) fn operand_read(
+    quantized: &[Option<Codec>],
+    index: usize,
+    offset: &str,
+    codec: Option<Codec>,
+) -> String {
     match codec {
         None => format!("in{index}[{offset}]"),
-        Some(Codec::Q2K) => format!(
-            "q2k_element(in{index} + ({offset} / {Q2K_BLOCK_ELEMENTS}) * {Q2K_BLOCK_BYTES}, (uint)({offset} % {Q2K_BLOCK_ELEMENTS}))"
-        ),
-        Some(Codec::Q3K) => format!(
-            "q3k_element(in{index} + ({offset} / {Q4K_BLOCK_ELEMENTS}) * {Q3K_BLOCK_BYTES}, (uint)({offset} % {Q4K_BLOCK_ELEMENTS}))"
-        ),
-        Some(Codec::Q4K) => format!(
-            "q4k_element(in{index} + ({offset} / {Q4K_BLOCK_ELEMENTS}) * {Q4K_BLOCK_BYTES}, (uint)({offset} % {Q4K_BLOCK_ELEMENTS}))"
-        ),
-        Some(Codec::Q5K) => format!(
-            "q5k_element(in{index} + ({offset} / {Q4K_BLOCK_ELEMENTS}) * {Q5K_BLOCK_BYTES}, (uint)({offset} % {Q4K_BLOCK_ELEMENTS}))"
-        ),
-        Some(Codec::Q6K) => format!(
-            "q6k_element(in{index} + ({offset} / {Q4K_BLOCK_ELEMENTS}) * {Q6K_BLOCK_BYTES}, (uint)({offset} % {Q4K_BLOCK_ELEMENTS}))"
-        ),
-        // `Q8_0`'s block is 32 elements, not 256 -- its own
-        // [`Q8_0_BLOCK_ELEMENTS`], never [`Q4K_BLOCK_ELEMENTS`].
-        Some(Codec::Q8_0) => format!(
-            "q8_0_element(in{index} + ({offset} / {Q8_0_BLOCK_ELEMENTS}) * {Q8_0_BLOCK_BYTES}, (uint)({offset} % {Q8_0_BLOCK_ELEMENTS}))"
-        ),
-        // `Q4_0`'s block is 32 elements, not 256 -- its own
-        // [`Q4_0_BLOCK_ELEMENTS`], never [`Q4K_BLOCK_ELEMENTS`].
-        Some(Codec::Q4_0) => format!(
-            "q4_0_element(in{index} + ({offset} / {Q4_0_BLOCK_ELEMENTS}) * {Q4_0_BLOCK_BYTES}, (uint)({offset} % {Q4_0_BLOCK_ELEMENTS}))"
-        ),
-        // `Q5_1`'s block is 32 elements, not 256 -- its own
-        // [`Q5_1_BLOCK_ELEMENTS`], never [`Q4K_BLOCK_ELEMENTS`].
-        Some(Codec::Q5_1) => format!(
-            "q5_1_element(in{index} + ({offset} / {Q5_1_BLOCK_ELEMENTS}) * {Q5_1_BLOCK_BYTES}, (uint)({offset} % {Q5_1_BLOCK_ELEMENTS}))"
-        ),
-        // `Q5_0`'s block is 32 elements, not 256 -- its own
-        // [`Q5_0_BLOCK_ELEMENTS`], never [`Q4K_BLOCK_ELEMENTS`].
-        Some(Codec::Q5_0) => format!(
-            "q5_0_element(in{index} + ({offset} / {Q5_0_BLOCK_ELEMENTS}) * {Q5_0_BLOCK_BYTES}, (uint)({offset} % {Q5_0_BLOCK_ELEMENTS}))"
-        ),
-        // `Float16`'s buffer already binds as `device const half*`
-        // (`kernel_signature`'s own match), so reading it is a plain index
-        // exactly like a `None` operand -- MSL implicitly promotes the
-        // resulting `half` to `float` wherever the body assigns it into a
-        // `float` scratch slot, no cast needed.
-        Some(Codec::Float16) => format!("in{index}[{offset}]"),
-        // `BFloat16`'s block is 1 element, 2 bytes -- its own
-        // [`BFLOAT16_BLOCK_ELEMENTS`]/[`BFLOAT16_BLOCK_BYTES`], never
-        // [`Q4K_BLOCK_ELEMENTS`].
-        Some(Codec::BFloat16) => format!(
-            "bf16_element(in{index} + ({offset} / {BFLOAT16_BLOCK_ELEMENTS}) * {BFLOAT16_BLOCK_BYTES}, (uint)({offset} % {BFLOAT16_BLOCK_ELEMENTS}))"
-        ),
-        // `BFloat8` (plain E5M2) and `Bf8E5M2` (saturating E5M2) differ only in
-        // how overflow ENCODES; the two decode all 256 codes to identical f32
-        // bits, so one flat accessor reads both
-        Some(Codec::Bf8E5M2 | Codec::BFloat8) => {
-            format!("bf8_e5m2_element(in{index} + {offset}, 0u)")
-        }
-        Some(Codec::Bf4E2M1) => {
-            format!("bf4_e2m1_element(in{index} + ({offset} / 2), (uint)({offset} % 2))")
-        }
-        Some(Codec::Fp6E3M2) => format!(
-            "scaled_e3m2_element(in{index} + ({offset} / {FP6_E3M2_ELEMENTS}) * {FP6_E3M2_BYTES}, (uint)({offset} % {FP6_E3M2_ELEMENTS}))"
-        ),
-        // both `IQ` codecs the captured sliding-pattern checkpoint stores routed experts in,
-        // decoded by the `*_element` helpers `preamble` splices
-        Some(Codec::Iq4Xs) => format!(
-            "iq4_xs_element(in{index} + ({offset} / {IQ4_XS_BLOCK_ELEMENTS}) * {IQ4_XS_BLOCK_BYTES}, (uint)({offset} % {IQ4_XS_BLOCK_ELEMENTS}))"
-        ),
-        Some(Codec::Iq3S) => format!(
-            "iq3_s_element(in{index} + ({offset} / {IQ3_S_BLOCK_ELEMENTS}) * {IQ3_S_BLOCK_BYTES}, (uint)({offset} % {IQ3_S_BLOCK_ELEMENTS}))"
-        ),
-        // No Metal unpack kernel exists for these names (the 19 below plus
-        // `Float16`, whose buffer binds as `half` and never takes a per-element
-        // decode). `PackedOperands` reaches this emitter only through
-        // `metal_operand_read_decodes`, which admits exactly the codecs with
-        // an arm above, so this arm is unreachable by construction; kept
-        // exhaustive so a future codec forces a decision here rather than
-        // slipping through (that is how `Q1_0`/`Q2_0`/`Pq2_0`/`Ptq1_0` were
-        // found: the old driver-neutral admission list claimed them, this
-        // match did not, and the fall-through read packed bytes as `f32`).
-        Some(
-            Codec::Q4_1
-            | Codec::Q8_1
-            | Codec::Q8_1Grouped
-            | Codec::Q8K
-            | Codec::Iq1S
-            | Codec::Iq1M
-            | Codec::Iq2Xxs
-            | Codec::Iq2Xs
-            | Codec::Iq2S
-            | Codec::Iq3Xxs
-            | Codec::Iq4Nl
-            | Codec::Tq10
-            | Codec::Tq20
-            | Codec::Mxfp4
-            | Codec::Nvfp4
-            | Codec::Q1_0
-            | Codec::Q2_0
-            | Codec::Pq2_0
-            | Codec::Ptq1_0,
-        ) => format!("in{index}[{offset}]"),
-        // an unnamed scalar reads through the accessor `push_scaled_float_decoders` renders
-        // from its own layout, split as the named flat accessors above split theirs
-        Some(unnamed) if unnamed_scalar_layout(unnamed).is_some() => format!(
-            "{}(in{index} + ({offset} / {}) * {}, (uint)({offset} % {}))",
-            unnamed_scalar_accessor_name(unnamed),
-            codec_block_elements(unnamed),
-            codec_block_bytes(unnamed),
-            codec_block_elements(unnamed),
-        ),
-        _ => format!("in{index}[{offset}]"),
+        Some(format) => packed_read(quantized, &format, &format!("in{index}"), offset),
     }
 }
 
-/// [`operand_read`]'s block-origin sibling: same per-codec element decoder,
-/// same `(offset / block_elements, offset % block_elements)` split, but
-/// addressed from a caller-supplied block-ORIGIN pointer expression
-/// (`block_origin`, e.g. `wblk0` -- the packed weight's own base already
-/// advanced past `operand_base`'s whole blocks) plus a RELATIVE index
-/// expression (`relative`, e.g. `weight_base[q] + k`) instead of
-/// [`operand_read`]'s single absolute-offset-from-`in{index}` form. Exists
-/// so `push_packed_row_multi_row_body`'s index32 experiment can narrow
-/// `relative` to `uint` while `block_origin` stays a full-width pointer --
-/// one generic change keyed on the codec's own packing parameters
-/// (`codec_element_fn_name`, [`codec_block_elements`], [`codec_block_bytes`]),
-/// never a per-codec special case in the render site. Codec-required
-/// (unlike `operand_read`'s `Option<Codec>`): this form only makes sense for
-/// a genuinely packed operand, so the caller (already inside the packed-row
-/// weight-decode path) always has a concrete [`Codec`] in hand.
+/// The distinct packed formats of a kernel's operands in first-appearance order: position `k` is
+/// the format whose accessor is [`packed_accessor_name`]`(k)`.
+pub(super) fn distinct_packed_formats(quantized: &[Option<Codec>]) -> Vec<Codec> {
+    let mut distinct: Vec<Codec> = Vec::new();
+    for format in quantized.iter().flatten() {
+        if !distinct.contains(format) {
+            distinct.push(*format);
+        }
+    }
+    distinct
+}
+
+fn packed_accessor_name(position: usize) -> String {
+    format!("packed_element_{position}")
+}
+
+/// Reads element `offset` of the packed tensor in `buffer` through the accessor
+/// [`render_packed_accessors`] rendered for `format`, split by [`render::read`] and never by hand.
+fn packed_read(quantized: &[Option<Codec>], format: &Codec, buffer: &str, offset: &str) -> String {
+    let position = distinct_packed_formats(quantized)
+        .iter()
+        .position(|candidate| candidate == format)
+        .unwrap_or(0);
+    render::read(
+        &Msl,
+        format,
+        buffer,
+        offset,
+        &packed_accessor_name(position),
+    )
+}
+
+/// One accessor per distinct packed format of the kernel, rendered by [`render::element`]. A format
+/// the walker refuses is skipped: admission ([`render::lowers`]) already refused its operand, so
+/// no read of it is ever emitted.
+pub(super) fn render_packed_accessors(source: &mut String, quantized: &[Option<Codec>]) {
+    let Some(wide) = HardwareScalar::widest(&Msl) else {
+        return;
+    };
+    for (position, format) in distinct_packed_formats(quantized).iter().enumerate() {
+        let name = packed_accessor_name(position);
+        if let Ok(accessor) = render::element(&Msl, wide, format, "buffer", &name) {
+            source.push_str(&format!("{ACCESSOR_BEGIN}{name}\n"));
+            source.push_str(&accessor);
+            source.push('\n');
+            source.push_str(ACCESSOR_END);
+        }
+    }
+}
+
+/// [`operand_read`]'s block-origin sibling: the same accessor and the same [`render::read`] split,
+/// addressed from a caller-supplied block-ORIGIN pointer expression (`block_origin`, e.g. `wblk0`)
+/// plus a RELATIVE index expression (`relative`), so the packed-row multi-row body can narrow
+/// `relative` while `block_origin` stays a full-width pointer.
 pub(super) fn operand_read_from_block_origin(
+    quantized: &[Option<Codec>],
     block_origin: &str,
     relative: &str,
     codec: Codec,
 ) -> String {
-    let block_elements = codec_block_elements(codec);
-    let block_bytes = codec_block_bytes(codec);
-    let element_fn = codec_element_fn_name(codec);
-    format!(
-        "{element_fn}({block_origin} + (ulong)(({relative}) / {block_elements}) * {block_bytes}, (uint)(({relative}) % {block_elements}))"
-    )
+    packed_read(quantized, &codec, block_origin, relative)
 }
 
-/// The element-decoder function name [`operand_read`]'s own `Some(codec)`
-/// match calls for each codec it handles via a block-relative read -- pulled
-/// out so [`operand_read_from_block_origin`] can reuse the SAME name table
-/// without re-deriving it. Total over every [`Codec`] `operand_read` accepts
-/// as `Some`; the remaining 18 (no Metal unpack kernel exists for them,
-/// [`operand_read`]'s own doc) are unreachable by construction here too --
-/// `multi_row_index32_active`'s admission only ever calls this for a codec
-/// `classify_packed_row_block` already whitelisted (`Q3_K`/`Q4_K`/`Q5_K`/
-/// `Q6_K`/`Q8_0`/`Q4_0`), so the fallback name is dead code, never rendered.
+/// The element-decoder name the fused packed-row schedules call for the formats they were written
+/// for (`Q3_K`/`Q4_K`/`Q5_K`/`Q6_K`/`Q8_0`/`Q4_0` and the flat floats): the splices
+/// [`preamble`] still renders for them. The per-element path never calls this.
 pub(super) fn codec_element_fn_name(codec: Codec) -> &'static str {
     match codec {
         Codec::Q2K => "q2k_element",
@@ -1304,32 +1301,9 @@ pub(super) fn codec_element_fn_name(codec: Codec) -> &'static str {
         Codec::Q4_0 => "q4_0_element",
         Codec::Q5_1 => "q5_1_element",
         Codec::Q5_0 => "q5_0_element",
-        Codec::BFloat16 => "bf16_element",
-        Codec::Bf8E5M2 | Codec::BFloat8 => "bf8_e5m2_element",
-        Codec::Bf4E2M1 => "bf4_e2m1_element",
         Codec::Fp6E3M2 => "scaled_e3m2_element",
         Codec::Iq4Xs => "iq4_xs_element",
         Codec::Iq3S => "iq3_s_element",
-        Codec::Float16
-        | Codec::Q4_1
-        | Codec::Q8_1
-        | Codec::Q8_1Grouped
-        | Codec::Q8K
-        | Codec::Iq1S
-        | Codec::Iq1M
-        | Codec::Iq2Xxs
-        | Codec::Iq2Xs
-        | Codec::Iq2S
-        | Codec::Iq3Xxs
-        | Codec::Iq4Nl
-        | Codec::Tq10
-        | Codec::Tq20
-        | Codec::Mxfp4
-        | Codec::Nvfp4
-        | Codec::Q1_0
-        | Codec::Q2_0
-        | Codec::Pq2_0
-        | Codec::Ptq1_0 => "unreachable_element_fn",
         _ => "unreachable_element_fn",
     }
 }
@@ -1910,8 +1884,11 @@ pub(crate) fn cached_attention_merge_needed_with_schedule(
 #[cfg(feature = "metal-attn-variants")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct AttentionVariant {
-    /// Cached K/V byte representation, independent of MMA operand precision.
-    pub kv_storage: AttentionKvStorage,
+    /// Cached K/V byte representation, independent of MMA operand precision. `None` follows whatever format the
+    /// cache is bound with, selects nothing and validates nothing; a manifest reports the format it resolved to.
+    /// `Some(format)` requests that storage and is refused unless the bound cache is exactly that format, binary32
+    /// standing for plain dense buffers. Spell a selector through `NumericFormat::from_name`.
+    pub kv_storage: Option<proxima_numeric::NumericFormat>,
     /// Q/K/V matrix operand precision; `Legacy` follows the sized rule.
     pub mma_precision: AttentionMmaPrecision,
     /// Whether row-tiled query vectors share decoded cached K/V fragments.
@@ -1951,7 +1928,7 @@ pub enum AttentionDecomposition {
 impl Default for AttentionVariant {
     fn default() -> Self {
         Self {
-            kv_storage: AttentionKvStorage::F32,
+            kv_storage: Some(proxima_numeric::NumericFormat::default()),
             mma_precision: AttentionMmaPrecision::Legacy,
             kv_reuse: AttentionKvReuse::Legacy,
             tile_height: AttentionTileHeight::Legacy,
@@ -1962,20 +1939,6 @@ impl Default for AttentionVariant {
             decomposition: AttentionDecomposition::Legacy,
         }
     }
-}
-
-/// Cached K/V representation selected independently from matrix arithmetic.
-#[cfg(feature = "metal-attn-variants")]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum AttentionKvStorage {
-    /// Follows whatever codec the cache is bound with, the way a plan with no variant does; selects nothing and
-    /// validates nothing. A caller that changes other axes without naming a storage uses this, so its selection
-    /// cannot disagree with the cache. A manifest reports the storage it resolved to.
-    Bound,
-    F32,
-    F16,
-    Bf16,
-    Bf8,
 }
 
 /// MMA operand selection, where `Legacy` uses the build's sized rule.
@@ -2682,7 +2645,11 @@ fn decode_split_entry_name(
     let Some(CachedAttentionForm::TwoRangeDecodeSplit { .. }) = form else {
         return None;
     };
-    let plane_token = if *planes == ScorePlanes::Whole { "_wp" } else { "" };
+    let plane_token = if *planes == ScorePlanes::Whole {
+        "_wp"
+    } else {
+        ""
+    };
     Some(format!(
         "omega_cached_attention_q{query_rows}_h{kv_heads}_g{query_groups}_d{head_dim}_s{:08x}_l{}_u{upper_token}_x{}_e{}_k{}_ds{}{plane_token}",
         scale.to_bits(),
@@ -2718,7 +2685,11 @@ fn row_tiled_entry_name(
     else {
         return None;
     };
-    let plane_token = if *planes == ScorePlanes::Whole { "_wp" } else { "" };
+    let plane_token = if *planes == ScorePlanes::Whole {
+        "_wp"
+    } else {
+        ""
+    };
     let alignment = if flash {
         format!("_a{}", flash_row_alignment(kind))
     } else {
@@ -3613,4 +3584,29 @@ pub(crate) fn cached_attention_per_query_head_grid(
     context_length: u64,
 ) -> bool {
     dynamic_cached_len && context_length < crate::sized::ATTENTION_SPLIT_KEYS_PER_SPLIT_AT_SCALE
+}
+
+/// Removes the bracket lines of every packed accessor and drops the accessor itself when the rest
+/// of the kernel never names it: a kernel carries only the accessors its body reads through.
+fn resolve_packed_accessors(source: String) -> String {
+    let mut resolved = String::with_capacity(source.len());
+    let mut rest = source.as_str();
+    while let Some(begin) = rest.find(ACCESSOR_BEGIN) {
+        let after_begin = &rest[begin + ACCESSOR_BEGIN.len()..];
+        let (Some(name_end), Some(end)) = (after_begin.find('\n'), after_begin.find(ACCESSOR_END))
+        else {
+            break;
+        };
+        let name = &after_begin[..name_end];
+        let body = &after_begin[name_end + 1..end];
+        let tail = &after_begin[end + ACCESSOR_END.len()..];
+        resolved.push_str(&rest[..begin]);
+        let used = mentions(&resolved, name) || mentions(tail, name);
+        if used {
+            resolved.push_str(body);
+        }
+        rest = tail;
+    }
+    resolved.push_str(rest);
+    resolved
 }

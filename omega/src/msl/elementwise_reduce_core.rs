@@ -1,4 +1,9 @@
+#[cfg(not(feature = "metal-q4k-mask-fma"))]
+use super::dialect::Msl;
 use super::*;
+use crate::render::HardwareScalar;
+#[cfg(not(feature = "metal-q4k-mask-fma"))]
+use crate::render;
 
 pub(super) fn render_elementwise(
     resolved: &BoundOp,
@@ -43,7 +48,10 @@ pub(super) fn render_elementwise(
         0,
         gather_count,
         entry,
-        SignatureTypes { element_type, operand_types: &operand_types },
+        SignatureTypes {
+            element_type,
+            operand_types: &operand_types,
+        },
         usize::from(twin_body.is_some()),
     );
     source.push_str("    if ((long)gid >= u.total_elements) { return; }\n");
@@ -92,7 +100,7 @@ pub(super) fn render_elementwise(
         operand_count.max(1)
     ));
     for (index, &codec) in quantized.iter().enumerate() {
-        let read = operand_read(index, &format!("off{index}"), codec);
+        let read = operand_read(quantized, index, &format!("off{index}"), codec);
         // a plain operand of another float width converts explicitly: half(float) rounds to nearest even
         let read = if codec.is_none() && operand_types[index] != element_type {
             format!("({element_type}){read}")
@@ -195,8 +203,8 @@ pub(super) fn elementwise_coordinate_dims(resolved: &BoundOp, gather_count: usiz
         resolved
             .operands()
             .iter()
-            .filter(|(_, layout, _)| !dense_layout(layout, &resolved.extents))
-            .flat_map(|(_, layout, _)| {
+            .filter(|(_, layout, _, _)| !dense_layout(layout, &resolved.extents))
+            .flat_map(|(_, layout, _, _)| {
                 layout
                     .strides
                     .iter()
@@ -289,7 +297,7 @@ pub(super) fn elementwise_addressing_cache_token(
         }
     }
     token.push_str("_d");
-    for (_, layout, _) in resolved.operands() {
+    for (_, layout, _, _) in resolved.operands() {
         token.push(if dense_layout(layout, &resolved.extents) {
             '1'
         } else {
@@ -383,7 +391,8 @@ pub(super) fn render_reduce(
                 expert_source_mode,
                 knobs,
             )
-            || tiled_gemm_block(resolved, quantized, *reduce_op, *init, output_axes, knobs).is_some()
+            || tiled_gemm_block(resolved, quantized, *reduce_op, *init, output_axes, knobs)
+                .is_some()
             || packed_row_block(resolved, quantized, knobs).is_some()
         {
             return Err(EmitError::EpilogueNotSupported {
@@ -453,7 +462,7 @@ pub(super) fn render_reduce(
     source.push_str("};\n\n");
 
     let mut operand_types = [element_type; 2];
-    if let Some(slot) = crate::bind_plan::routed_product_activation(resolved, |slot| quantized[slot].is_some()) {
+    if let Some(slot) = crate::bind_plan::routed_product_activation(resolved) {
         let layout = metal.grouped_gemm_formats.activation_source;
         let activation = layout_render::hardware_stage_type(&layout)
             .ok_or(EmitError::UnsupportedDType {
@@ -517,13 +526,7 @@ pub(super) fn render_reduce(
     }
     source.push_str("}\n");
     if !expert_source_mode {
-        push_grouped_route_prepass_if_compacted(
-            &mut source,
-            resolved,
-            quantized,
-            entry,
-            knobs,
-        )?;
+        push_grouped_route_prepass_if_compacted(&mut source, resolved, quantized, entry, knobs)?;
     }
     Ok(source)
 }
@@ -546,7 +549,7 @@ pub(super) fn render_reduce(
 pub(super) fn push_reduce_epilogue_write(
     source: &mut String,
     epilogue_body: &ComposedBody,
-    epilogue_operands: &[(NodeId, Layout, Option<Lookup>)],
+    epilogue_operands: &[BoundOperand],
     output_rank: usize,
     element_type: &str,
     indent: &str,
@@ -575,7 +578,7 @@ pub(super) fn push_reduce_epilogue_write(
 pub(super) fn push_reduce_epilogue_value(
     source: &mut String,
     epilogue_body: &ComposedBody,
-    epilogue_operands: &[(NodeId, Layout, Option<Lookup>)],
+    epilogue_operands: &[BoundOperand],
     output_rank: usize,
     element_type: &str,
     indent: &str,
@@ -654,13 +657,13 @@ pub(super) fn push_epilogue_operand_reads(
 /// (`Lookup` present) is never treated as invariant: its effective address
 /// depends on an index buffer this analysis does not follow.
 pub(super) fn epilogue_operand_is_loop_invariant(
-    epilogue_operands: &[(NodeId, Layout, Option<Lookup>)],
+    epilogue_operands: &[BoundOperand],
     reduce_dims: &[u16],
     operand_index: usize,
 ) -> bool {
-    epilogue_operands
-        .get(operand_index)
-        .is_some_and(|operand| crate::epilogue::epilogue_operand_is_loop_invariant(operand, reduce_dims))
+    epilogue_operands.get(operand_index).is_some_and(|operand| {
+        crate::epilogue::epilogue_operand_is_loop_invariant(operand, reduce_dims)
+    })
 }
 
 /// [`push_body_steps`]'s counterpart for [`BoundOpKind::Reduce::
@@ -724,7 +727,7 @@ pub(super) fn push_serial_reduce_body(
     quantized: &[Option<Codec>],
     element_type: &str,
     epilogue_body: &ComposedBody,
-    epilogue_operands: &[(NodeId, Layout, Option<Lookup>)],
+    epilogue_operands: &[BoundOperand],
     metal: &MetalOnlyExtras,
 ) -> Result<(), EmitError> {
     let narrow = metal.coord_index32;
@@ -898,7 +901,7 @@ pub(super) fn push_ordered_reduce_fold(
     for (index, &codec) in quantized.iter().enumerate() {
         source.push_str(&format!(
             "{body_indent}scratch[{index}] = {};\n",
-            operand_read(index, &format!("off{index}"), codec)
+            operand_read(quantized, index, &format!("off{index}"), codec)
         ));
     }
     let value_expr = push_body_steps(source, resolved.element_body(), &body_indent, element_type);
@@ -983,7 +986,9 @@ pub(super) fn push_static_reduce_fold(
     }
     let last = reduce_extents.len().saturating_sub(1);
     for index in 0..operand_count {
-        source.push_str(&format!("{level_indent}long off{index} = run{index}_{last};\n"));
+        source.push_str(&format!(
+            "{level_indent}long off{index} = run{index}_{last};\n"
+        ));
     }
     source.push_str(&format!(
         "{level_indent}{element_type} scratch[{}];\n",
@@ -992,11 +997,13 @@ pub(super) fn push_static_reduce_fold(
     for (index, &codec) in quantized.iter().enumerate() {
         source.push_str(&format!(
             "{level_indent}scratch[{index}] = {};\n",
-            operand_read(index, &format!("off{index}"), codec)
+            operand_read(quantized, index, &format!("off{index}"), codec)
         ));
     }
     let value_expr = push_body_steps(source, resolved.element_body(), &level_indent, element_type);
-    source.push_str(&format!("{level_indent}{element_type} value = {value_expr};\n"));
+    source.push_str(&format!(
+        "{level_indent}{element_type} value = {value_expr};\n"
+    ));
     let combine_expr = scalar_op_expr(*reduce_op, &["accumulator", "value"]);
     source.push_str(&format!("{level_indent}accumulator = {combine_expr};\n"));
     for (level, dim) in reduce_dims.iter().enumerate().rev() {
@@ -1032,7 +1039,7 @@ pub(super) fn push_static_reduce_fold(
 /// threadgroup. The row-blocked packed path widens this multiple via
 /// [`crate::sized::PACKED_ROW_BLOCK_SIMDGROUPS`]; every other cooperative
 /// reduce stays at exactly one simdgroup per threadgroup.
-/// Gather is out of scope here: [`reduce_is_cooperative`] never selects this
+/// Gather is out of scope here: [`reduce_is_cooperative_dispatch`] never selects this
 /// path when the op gathers, so operand offsets are read straight off
 /// `operand_base`/`operand_strides` with no fetch/fault machinery.
 /// See [`PackedRowBlock`]. Emits the whole body for the row-blocked packed
@@ -1071,7 +1078,10 @@ pub(super) fn is_plain_product_reduce(
 /// other level-codec op runs on the cooperative kernel. `expert_source_mode` is not an input here:
 /// that mode removes the packed operand before classification (`emit_with_expert_sources_mode`)
 /// and the env knob is refused in `packed_row_block_admitted`.
-pub(super) const fn level_codec_row_body_rendered(plain_product_reduce: bool, real_float: bool) -> bool {
+pub(super) const fn level_codec_row_body_rendered(
+    plain_product_reduce: bool,
+    real_float: bool,
+) -> bool {
     plain_product_reduce && real_float && cfg!(feature = "metal")
 }
 
@@ -1131,6 +1141,7 @@ pub(super) fn push_q4k_product_reduce_body(
     sub: usize,
     run: usize,
     element_type: &str,
+    row: HardwareScalar,
 ) {
     source.push_str(&format!("            {element_type} raw_acc = 0;\n"));
     source.push_str(&format!("            {element_type} act_sum = 0;\n"));
@@ -1145,8 +1156,10 @@ pub(super) fn push_q4k_product_reduce_body(
     source.push_str(&format!(
         "                q4k_run8(blk, slot + (uint)(c * {run}), levels);\n"
     ));
-    source.push_str("                raw_acc += dot(float4(levels[0], levels[1], levels[2], levels[3]), float4(acts[c * 8 + 0], acts[c * 8 + 1], acts[c * 8 + 2], acts[c * 8 + 3]));\n");
-    source.push_str("                raw_acc += dot(float4(levels[4], levels[5], levels[6], levels[7]), float4(acts[c * 8 + 4], acts[c * 8 + 5], acts[c * 8 + 6], acts[c * 8 + 7]));\n");
+    let acts = format!("(acts + c * {run})");
+    for line in render::dot_tile(&Msl, row, "levels", &acts, run, "raw_acc").lines() {
+        source.push_str(&format!("                {line}\n"));
+    }
     source.push_str("                act_sum += acts[c * 8 + 0] + acts[c * 8 + 1] + acts[c * 8 + 2] + acts[c * 8 + 3] + acts[c * 8 + 4] + acts[c * 8 + 5] + acts[c * 8 + 6] + acts[c * 8 + 7];\n");
     source.push_str("            }\n");
     source
@@ -1159,6 +1172,7 @@ pub(super) fn push_q4k_product_reduce_body(
     sub: usize,
     run: usize,
     element_type: &str,
+    _row: HardwareScalar,
 ) {
     source.push_str(&format!("            {element_type} raw_acc = 0;\n"));
     source.push_str(&format!("            {element_type} act_sum = 0;\n"));
@@ -1235,7 +1249,7 @@ pub(super) fn push_packed_row_combine_and_write(
     direct_axis: Option<u16>,
     element_type: &str,
     epilogue_body: &ComposedBody,
-    epilogue_operands: &[(NodeId, Layout, Option<Lookup>)],
+    epilogue_operands: &[BoundOperand],
 ) -> Result<(), EmitError> {
     if k_split > 1 {
         return push_packed_row_split_fold(
@@ -1315,7 +1329,7 @@ fn push_packed_row_split_fold(
     output_axes: &[u16],
     element_type: &str,
     epilogue_body: &ComposedBody,
-    epilogue_operands: &[(NodeId, Layout, Option<Lookup>)],
+    epilogue_operands: &[BoundOperand],
 ) -> Result<(), EmitError> {
     let combine_fn = simd_combine_fn(node, reduce_op)?;
     let store = "partial_sums[sgitg][q]";
@@ -1329,13 +1343,17 @@ fn push_packed_row_split_fold(
     source.push_str(&format!(
         "        {element_type} reduced = {combine_fn}(sumf[q]);\n"
     ));
-    source.push_str(&format!("        if (lane == 0u) {{ {store} = reduced; }}\n"));
+    source.push_str(&format!(
+        "        if (lane == 0u) {{ {store} = reduced; }}\n"
+    ));
     source.push_str("    }\n");
     source.push_str("    threadgroup_barrier(mem_flags::mem_threadgroup);\n");
     source.push_str("    if (sgitg == 0u && lane == 0u) {\n");
     source.push_str(&format!("        for (int q = 0; q < {rows}; ++q) {{\n"));
     source.push_str(&format!("            {element_type} total = {first};\n"));
-    source.push_str(&format!("            for (uint s = 1u; s < {bound}; ++s) {{\n"));
+    source.push_str(&format!(
+        "            for (uint s = 1u; s < {bound}; ++s) {{\n"
+    ));
     let combine_expr = scalar_op_expr(reduce_op, &["total", next]);
     source.push_str(&format!("                total = {combine_expr};\n"));
     source.push_str("            }\n");
@@ -1392,7 +1410,7 @@ pub(super) fn push_packed_row_multi_row_body(
     element_type: &str,
     block: &PackedRowBlock,
     epilogue_body: &ComposedBody,
-    epilogue_operands: &[(NodeId, Layout, Option<Lookup>)],
+    epilogue_operands: &[BoundOperand],
     knobs: &EmitKnobs,
     expert_source_mode: bool,
     metal: &MetalOnlyExtras,
@@ -1588,8 +1606,14 @@ pub(super) fn push_packed_row_multi_row_body(
     // `push_packed_row_multi_row_q4_0_body`'s own doc for what it changes.
     // Delegates to [`fast_q4_0_active`] for the same reason `fast_q4k` now
     // delegates to [`fast_q4k_active`].
-    let fast_q4_0 =
-        fast_q4_0_active(resolved, quantized, block, reduce_op, knobs, expert_source_mode);
+    let fast_q4_0 = fast_q4_0_active(
+        resolved,
+        quantized,
+        block,
+        reduce_op,
+        knobs,
+        expert_source_mode,
+    );
     let fast_q6k = fast_q6k_active(resolved, quantized, block, reduce_op, expert_source_mode);
     if fast_q4k {
         push_packed_row_multi_row_q4k_body(
@@ -1654,6 +1678,7 @@ pub(super) fn push_packed_row_multi_row_body(
     } else if unroll_active && !weight_gathered {
         push_packed_row_multi_row_unroll_body(
             source,
+            quantized,
             resolved,
             reduce_op,
             weight,
@@ -1699,9 +1724,14 @@ pub(super) fn push_packed_row_multi_row_body(
             // index, never the raw `in{weight}` + absolute-offset form
             // (`multi_row_index32_active`'s own doc).
             let decode = if index32_active {
-                operand_read_from_block_origin("wblk0", "(weight_base[q] + k)", block.codec)
+                operand_read_from_block_origin(
+                    quantized,
+                    "wblk0",
+                    "(weight_base[q] + k)",
+                    block.codec,
+                )
             } else {
-                operand_read(weight, "(weight_base[q] + k)", quantized[weight])
+                operand_read(quantized, weight, "(weight_base[q] + k)", quantized[weight])
             };
             source.push_str(&format!("            scratch[{weight}] = {decode};\n"));
         }
@@ -1714,6 +1744,7 @@ pub(super) fn push_packed_row_multi_row_body(
             source.push_str(&format!(
                 "                scratch[{weight}] = {};\n",
                 operand_read(
+                    quantized,
                     weight,
                     "(weight_base[q] + weight_expert_base[s] + k)",
                     quantized[weight]
@@ -1723,6 +1754,7 @@ pub(super) fn push_packed_row_multi_row_body(
         source.push_str(&format!(
             "                scratch[{other}] = {};\n",
             operand_read(
+                quantized,
                 other,
                 "(other_base[s] + k * other_stride)",
                 quantized[other]
@@ -1772,7 +1804,7 @@ struct MultiRowEpilogue<'a> {
     token_axes: &'a [u16],
     feature_axes: &'a [u16],
     epilogue_body: &'a ComposedBody,
-    epilogue_operands: &'a [(NodeId, Layout, Option<Lookup>)],
+    epilogue_operands: &'a [BoundOperand],
 }
 
 /// Renders [`push_packed_row_multi_row_body`]'s write-back: every `(token,
@@ -2109,7 +2141,7 @@ pub(super) fn push_packed_row_multi_row_q4_0_body(
     source.push_str(&format!("            for (int s = 0; s < {cap}; ++s) {{\n"));
     source.push_str(&format!(
         "                scratch[{other}] = {};\n",
-        operand_read(other, "(other_base[s] + k * other_stride)", None)
+        operand_read(&[], other, "(other_base[s] + k * other_stride)", None)
     ));
     let value_expr = push_body_steps(
         source,
@@ -2138,6 +2170,7 @@ pub(super) fn push_packed_row_multi_row_q4_0_body(
 #[allow(clippy::too_many_arguments)]
 pub(super) fn push_packed_row_multi_row_unroll_body(
     source: &mut String,
+    quantized: &[Option<Codec>],
     resolved: &BoundOp,
     reduce_op: ScalarOp,
     weight: usize,
@@ -2177,10 +2210,18 @@ pub(super) fn push_packed_row_multi_row_unroll_body(
             operand_count.max(1)
         ));
         let weight_decode = match (index32_active, weight_codec) {
-            (true, Some(codec)) => {
-                operand_read_from_block_origin("wblk0", &format!("(weight_base[{q}] + k)"), codec)
-            }
-            _ => operand_read(weight, &format!("(weight_base[{q}] + k)"), weight_codec),
+            (true, Some(codec)) => operand_read_from_block_origin(
+                quantized,
+                "wblk0",
+                &format!("(weight_base[{q}] + k)"),
+                codec,
+            ),
+            _ => operand_read(
+                quantized,
+                weight,
+                &format!("(weight_base[{q}] + k)"),
+                weight_codec,
+            ),
         };
         source.push_str(&format!(
             "            scratch[{weight}] = {weight_decode};\n"
@@ -2190,6 +2231,7 @@ pub(super) fn push_packed_row_multi_row_unroll_body(
             source.push_str(&format!(
                 "                scratch[{other}] = {};\n",
                 operand_read(
+                    quantized,
                     other,
                     &format!("(other_base[{s}] + k * other_stride)"),
                     other_codec
@@ -2487,6 +2529,7 @@ pub(super) fn push_packed_row_group_bases(
     )
 )]
 pub(crate) const PACKED_ROW_BODY_MARKERS: &[&str] = &[
+    "q2k_element(blk",
     "q3k_pair_dot(blk",
     "q3k_element(blk",
     "q4k_pair_dot(blk",
@@ -2533,6 +2576,7 @@ pub(crate) const PACKED_ROW_BODY_MARKERS: &[&str] = &[
     // single-row arm above), so it needs its own, distinct marker text.
     "q4_0_element(in",
     "q8_0_element(in",
+    "q2k_element(in",
     "scaled_e3m2_super_element(blk",
     "scaled_e3m2_quad_dot(blk",
     "scaled_e3m2_element(in",
@@ -2587,7 +2631,7 @@ fn push_packed_row_lane_parallel_tail(
     direct_axis: Option<u16>,
     element_type: &str,
     epilogue_body: &ComposedBody,
-    epilogue_operands: &[(NodeId, Layout, Option<Lookup>)],
+    epilogue_operands: &[BoundOperand],
 ) {
     let rank_len = rank.max(1);
     let plain_direct_axis =
@@ -2655,6 +2699,6 @@ pub(super) fn elementwise_operand_types(
     resolved
         .operands()
         .iter()
-        .map(|(node, _, _)| type_token(*node, knobs.operand_dtype(*node, resolved.dtype)))
+        .map(|(node, _, _, _)| type_token(*node, knobs.operand_dtype(*node, resolved.dtype)))
         .collect()
 }

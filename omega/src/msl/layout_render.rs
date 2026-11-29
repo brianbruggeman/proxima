@@ -15,7 +15,7 @@ use alloc::vec::Vec;
 
 use proxima_numeric::block_layout::{BlockLayout, CodeRegion, Coded, Field, Plane};
 use proxima_numeric::float_layout::FloatLayout;
-use proxima_numeric::{DType, FormatCodec, LevelFormat, LevelGeometry, LevelTable, NumericFormat};
+use proxima_numeric::{DType, FormatCodec, LevelFormat, LevelTable, NumericFormat};
 
 use crate::render::{self, Dialect, HARDWARE_COUNT, HardwareScalar, Refusal};
 
@@ -37,6 +37,7 @@ pub(crate) const SCALAR_SPELLINGS: [Option<(&str, Option<&str>)>; HARDWARE_COUNT
 pub struct HardwareType {
     pub scalar: &'static str,
     pub bytes: u64,
+    pub row: HardwareScalar,
     zero_suffix: Option<&'static str>,
 }
 
@@ -45,6 +46,7 @@ impl HardwareType {
         SCALAR_SPELLINGS[scalar.index()].map(|(name, zero_suffix)| Self {
             scalar: name,
             bytes: u64::from(scalar.bytes()),
+            row: scalar,
             zero_suffix,
         })
     }
@@ -642,7 +644,7 @@ pub fn block_unpack_msl(layout: &BlockLayout, name: &str) -> String {
 /// four-wide body enters the translation unit.
 #[must_use]
 pub fn block_element_msl(layout: &BlockLayout, name: &str) -> String {
-    element_msl(layout, name)
+    element_msl(layout, Codes::Affine, name)
 }
 
 /// Renders `static inline float {prefix}_super_element(superblock, index)`: the row-blocked matvec's
@@ -686,9 +688,8 @@ pub fn level_block_element_msl(
     format: &LevelFormat,
     name: &str,
 ) -> Result<String, LevelRenderRefusal> {
-    renderable_level_layout(format)?;
-    render::level_element(&Msl, format, name)
-        .ok_or(LevelRenderRefusal("a level or plane outside the scalar renderer"))
+    let layout = renderable_level_layout(format)?;
+    Ok(element_msl(layout, Codes::Levels(&format.levels), name))
 }
 
 /// Renders the tiled decode contract `function(device const uchar *block, uint slot, thread half
@@ -830,7 +831,7 @@ fn per_element_run_msl(
     run: u64,
     (head, scale): (&str, &str),
 ) -> String {
-    let raw = raw_level_msl(layout, levels, name);
+    let raw = raw_level_msl(layout, Codes::Levels(levels), name);
     format!(
         "\nstatic inline void {function}(device const uchar *block, uint slot, thread half *out) {{\n{head}    for (uint run = 0u; run < {run}u; ++run) {{\n        uint index = slot + run;\n{raw}        out[run] = (half)(raw * {scale});\n    }}\n}}\n"
     )
@@ -1050,9 +1051,7 @@ fn sub_scale_product(scale_multiplier: i16) -> String {
 }
 
 fn renderable_level_layout(format: &LevelFormat) -> Result<&BlockLayout, LevelRenderRefusal> {
-    let LevelGeometry::Packed(layout) = &format.geometry else {
-        return Err(LevelRenderRefusal("codebook geometry has no plane walk"));
-    };
+    let layout = &format.layout;
     if layout.scale_runs.is_some() || layout.min.is_some() {
         return Err(LevelRenderRefusal("scale runs or a block min"));
     }
@@ -1078,16 +1077,60 @@ fn renderable_level_layout(format: &LevelFormat) -> Result<&BlockLayout, LevelRe
     Ok(layout)
 }
 
-/// The statements that bind `float raw` inside a staged decode run.
-fn raw_level_msl(layout: &BlockLayout, levels: &LevelTable, name: &str) -> String {
+#[derive(Clone, Copy)]
+enum Codes<'a> {
+    Affine,
+    Levels(&'a LevelTable),
+}
+
+fn level_table_msl(levels: &LevelTable, name: &str) -> String {
     match levels {
-        LevelTable::SignedGrid {
+        LevelTable::Linear {
+            zero_point, step, ..
+        } => format!(
+            "\nstatic inline float {name}_code(uint code) {{\n    return (float)(({zero_point}) + ({step}) * (int)code);\n}}\n"
+        ),
+        LevelTable::Explicit(values) => {
+            let entries = values
+                .iter()
+                .map(i8::to_string)
+                .collect::<Vec<_>>()
+                .join(", ");
+            format!(
+                "\nconstant char {name}_levels[{}] = {{ {entries} }};\nstatic inline float {name}_code(uint code) {{\n    return (float){name}_levels[code];\n}}\n",
+                values.len()
+            )
+        }
+        LevelTable::SignedGrid { grid, .. } => {
+            let rows = grid
+                .chunks(8)
+                .map(|row| {
+                    row.iter()
+                        .map(|entry| format!("{entry:#010x}u"))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                })
+                .collect::<Vec<_>>()
+                .join(",\n    ");
+            format!(
+                "\nconstant uint {name}_grid[{}] = {{\n    {rows}\n}};\n",
+                grid.len()
+            )
+        }
+        LevelTable::SignedGrid64 { .. } | LevelTable::DeltaGrid { .. } => String::new(),
+    }
+}
+
+/// The statements that bind `float raw` (the element's level) for `codes`.
+fn raw_level_msl(layout: &BlockLayout, codes: Codes<'_>, name: &str) -> String {
+    match codes {
+        Codes::Levels(LevelTable::SignedGrid {
             lanes,
             sign,
             unit_shift,
             ..
-        } => signed_grid_raw_msl(&layout.element, name, *lanes, sign, *unit_shift),
-        _ => {
+        }) => signed_grid_raw_msl(&layout.element, name, *lanes, sign, *unit_shift),
+        Codes::Affine | Codes::Levels(_) => {
             coded_expression(&layout.element, "index", "raw", &format!("{name}_code"))
         }
     }
@@ -1116,8 +1159,11 @@ fn signed_grid_raw_msl(
     text
 }
 
-fn element_msl(layout: &BlockLayout, name: &str) -> String {
-    let mut helpers = layout_load_msl(layout.element.code, &format!("{name}_code"));
+fn element_msl(layout: &BlockLayout, codes: Codes<'_>, name: &str) -> String {
+    let mut helpers = match codes {
+        Codes::Affine => layout_load_msl(layout.element.code, &format!("{name}_code")),
+        Codes::Levels(levels) => level_table_msl(levels, name),
+    };
     helpers.push_str(&layout_load_msl(
         layout.scale.layout,
         &format!("{name}_scale"),
@@ -1125,7 +1171,7 @@ fn element_msl(layout: &BlockLayout, name: &str) -> String {
     if let Some(min) = &layout.min {
         helpers.push_str(&layout_load_msl(min.layout, &format!("{name}_min")));
     }
-    let mut body = coded_expression(&layout.element, "index", "raw", &format!("{name}_code"));
+    let mut body = raw_level_msl(layout, codes, name);
     body.push_str(&scale_expression(layout, "scale", &format!("{name}_scale")));
     let mut scale = "scale".to_string();
     if let Some(sub) = &layout.sub {
@@ -1148,10 +1194,13 @@ fn element_msl(layout: &BlockLayout, name: &str) -> String {
         ));
         scale = "effective_scale".to_string();
     }
-    body.push_str(&format!(
-        "    float value = (({}.0f * raw) - {}.0f) * {scale};\n",
-        layout.multiplier, layout.element.bias
-    ));
+    match codes {
+        Codes::Affine => body.push_str(&format!(
+            "    float value = (({}.0f * raw) - {}.0f) * {scale};\n",
+            layout.multiplier, layout.element.bias
+        )),
+        Codes::Levels(_) => body.push_str(&format!("    float value = raw * {scale};\n")),
+    }
     if let Some(min) = &layout.min {
         body.push_str(&field_expression(min, "minimum", &format!("{name}_min")));
         let mut minimum = "minimum".to_string();

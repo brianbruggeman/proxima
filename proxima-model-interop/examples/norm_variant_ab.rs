@@ -53,15 +53,19 @@ use sha2::{Digest, Sha256};
 
 #[cfg(feature = "metal-attn-variants")]
 use omega::{
-    AttentionDispatchManifest, AttentionKvReuse, AttentionKvStorage, AttentionMmaPrecision,
-    AttentionPrefetch, AttentionQueryParallelism, AttentionSimdTopology, AttentionTileHeight,
-    AttentionVariant, PackedOperands, inspect_attention_variant,
+    AttentionDispatchManifest, AttentionKvReuse, AttentionMmaPrecision, AttentionPrefetch,
+    AttentionQueryParallelism, AttentionSimdTopology, AttentionTileHeight, AttentionVariant,
+    inspect_attention_variant,
 };
 
 #[cfg(feature = "metal-attn-variants")]
-use proxima_tensor::{BoundOp, BoundOpKind, Layout, NodeId};
+#[path = "../../omega/tests/fixture_format/mod.rs"]
+mod fixture_format;
+
 #[cfg(all(feature = "metal", target_os = "macos"))]
 use proxima_numeric::{DType, NumericPolicy};
+#[cfg(feature = "metal-attn-variants")]
+use proxima_tensor::{BoundOp, BoundOpKind, Layout, NodeId};
 
 #[cfg(feature = "metal-attn-variants")]
 fn parse_attention_variant(value: &str) -> Result<AttentionVariant, String> {
@@ -75,10 +79,11 @@ fn parse_attention_variant(value: &str) -> Result<AttentionVariant, String> {
             return Err(format!("duplicate attention variant field `{name}`"));
         }
         match (name, selected_value) {
-            ("kv_storage", "f32") => selected.kv_storage = AttentionKvStorage::F32,
-            ("kv_storage", "f16") => selected.kv_storage = AttentionKvStorage::F16,
-            ("kv_storage", "bf16") => selected.kv_storage = AttentionKvStorage::Bf16,
-            ("kv_storage", "bf8") => selected.kv_storage = AttentionKvStorage::Bf8,
+            ("kv_storage", _) => {
+                let format = omega::Codec::from_name(selected_value)
+                    .ok_or_else(|| format!("invalid kv_storage `{selected_value}`"))?;
+                selected.kv_storage = Some(format);
+            }
             ("mma_precision", "legacy") => selected.mma_precision = AttentionMmaPrecision::Legacy,
             ("mma_precision", "f32") => selected.mma_precision = AttentionMmaPrecision::F32,
             ("mma_precision", "f16") => selected.mma_precision = AttentionMmaPrecision::F16,
@@ -105,7 +110,6 @@ fn parse_attention_variant(value: &str) -> Result<AttentionVariant, String> {
             }
             ("prefetch", "off") => selected.prefetch = AttentionPrefetch::Off,
             ("prefetch", "next_block") => selected.prefetch = AttentionPrefetch::NextBlock,
-            ("kv_storage", _) => return Err(format!("invalid kv_storage `{selected_value}`")),
             ("mma_precision", _) => {
                 return Err(format!("invalid mma_precision `{selected_value}`"));
             }
@@ -154,6 +158,7 @@ fn granite_dispatch_manifest(
                             strides: vec![1_i64].into(),
                         },
                         None,
+                        None,
                     )
                 })
                 .collect(),
@@ -167,29 +172,25 @@ fn granite_dispatch_manifest(
             scale: 1.0,
             cached_lower_inclusive: -511,
             new_upper_inclusive: 0,
-                arithmetic: proxima_tensor::CachedAttentionArithmetic::OnlineF32,
-                attention_sink: false, planes: proxima_tensor::bind::ScorePlanes::Paired,
+            arithmetic: proxima_tensor::CachedAttentionArithmetic::OnlineF32,
+            attention_sink: false,
+            planes: proxima_tensor::bind::ScorePlanes::Paired,
         },
+        reduce_admits_tree: false,
+        reduce_folds_as_tree: false,
     };
-    let mut packed_operands = PackedOperands::new();
-    let codec = match variant.kv_storage {
-        AttentionKvStorage::Bound | AttentionKvStorage::F32 => None,
-        AttentionKvStorage::F16 => Some(omega::Codec::Float16),
-        AttentionKvStorage::Bf16 => Some(omega::Codec::BFloat16),
-        AttentionKvStorage::Bf8 => Some(omega::Codec::BFloat8),
-    };
-    if let Some(codec) = codec {
-        for operand_index in [2, 3, 6] {
-            packed_operands.insert(NodeId(operand_index), codec);
-        }
-    }
-    inspect_attention_variant(
-        &operation,
-        &packed_operands,
-        NumericPolicy::llama_relaxed(),
-        variant,
-    )
-    .map_err(|error| error.to_string())
+    let codec = variant
+        .kv_storage
+        .filter(|storage| *storage != omega::Codec::default());
+    let operation = codec.map_or(operation.clone(), |codec| {
+        [2, 3, 6]
+            .into_iter()
+            .fold(operation, |described, operand_index| {
+                fixture_format::reading_packed(described, NodeId(operand_index), codec)
+            })
+    });
+    inspect_attention_variant(&operation, NumericPolicy::llama_relaxed(), variant)
+        .map_err(|error| error.to_string())
 }
 
 #[cfg(feature = "metal-attn-variants")]
@@ -225,13 +226,9 @@ fn describe_attention_variant(variant: AttentionVariant) -> Result<(), String> {
 
 #[cfg(feature = "metal-attn-variants")]
 fn attention_variant_labels(variant: AttentionVariant) -> [&'static str; 7] {
-    let kv_storage = match variant.kv_storage {
-        AttentionKvStorage::Bound => "bound",
-        AttentionKvStorage::F32 => "f32",
-        AttentionKvStorage::F16 => "f16",
-        AttentionKvStorage::Bf16 => "bf16",
-        AttentionKvStorage::Bf8 => "bf8",
-    };
+    let kv_storage = variant
+        .kv_storage
+        .map_or("bound", |format| format.name().unwrap_or("unnamed"));
     let mma_precision = match variant.mma_precision {
         AttentionMmaPrecision::Legacy => "legacy",
         AttentionMmaPrecision::F32 => "f32",
@@ -304,10 +301,14 @@ mod attention_variant_tests {
             "kv_storage=bf16,mma_precision=f16,kv_reuse=shared_k,tile_height=rows_8,query_parallelism=simdgroup_rows,simd_topology=per_head,prefetch=off",
         )
         .expect("the seven-axis Granite selection parses");
+        let storage_label = selected
+            .kv_storage
+            .and_then(|format| format.name())
+            .expect("the selected storage is a named format");
         assert_eq!(
             attention_variant_labels(selected),
             [
-                "bf16",
+                storage_label,
                 "f16",
                 "shared_k",
                 "rows_8",
@@ -375,8 +376,8 @@ mod harness {
     use memmap2::{Mmap, MmapOptions};
     use omega::CapturedDispatch;
     use proxima_gguf::parse_complete;
-    use proxima_numeric::NumericFormat;
     use proxima_model_interop::{GPU_LAYERS_ALL, LoadedModel, ServingConfig, TokenEvent};
+    use proxima_numeric::NumericFormat;
     use proxima_numeric::NumericPolicy;
 
     use super::attention_reference;

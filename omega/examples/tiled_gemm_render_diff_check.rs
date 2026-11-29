@@ -23,9 +23,13 @@ fn main() -> anyhow::Result<()> {
 }
 
 #[cfg(all(feature = "metal", feature = "metal-tiled-gemm", target_os = "macos"))]
+#[path = "../tests/fixture_format/mod.rs"]
+mod fixture_format;
+
+#[cfg(all(feature = "metal", feature = "metal-tiled-gemm", target_os = "macos"))]
 fn run() -> anyhow::Result<()> {
     use anyhow::Context;
-    use std::collections::{BTreeMap, BTreeSet};
+    use std::collections::BTreeMap;
 
     use proxima_tensor::{Extent, IndexMap, Keep, NodeId, Op, Reduce, ReduceInit, ScalarOp, append, bind, correct_packed_matmul_layouts, infer, projection};
     use proxima_numeric::{DType, NumericPolicy};
@@ -140,8 +144,26 @@ fn run() -> anyhow::Result<()> {
     let q4_shapes = infer(&q4_program, &[]).context("q4 program infers")?;
     let mut q4_bound_ops =
         bind(&q4_program, &q4_shapes, &[q4_gate], numeric_policy).context("q4 program binds")?;
-    let q4_packed_set: BTreeSet<NodeId> = [q4_weight].into_iter().collect();
-    correct_packed_matmul_layouts(&mut q4_bound_ops, &q4_packed_set);
+    // the swept formats are the probe's input: format names as printed by `omega::Codec::name`,
+    // one per argument, never spelled here
+    let codecs: Vec<(String, omega::Codec)> = std::env::args()
+        .skip(1)
+        .map(|name| {
+            let codec = omega::Codec::ALL
+                .into_iter()
+                .find(|codec| codec.name() == Some(name.as_str()))
+                .with_context(|| format!("{name} names no format"))?;
+            Ok((name, codec))
+        })
+        .collect::<anyhow::Result<_>>()?;
+    anyhow::ensure!(!codecs.is_empty(), "name at least one weight format as an argument");
+    // layout correction only needs the weight operand to read a packed leaf; every swept codec
+    // below re-describes it
+    q4_bound_ops = q4_bound_ops
+        .into_iter()
+        .map(|op| fixture_format::reading_packed(op, q4_weight, codecs[0].1))
+        .collect();
+    correct_packed_matmul_layouts(&mut q4_bound_ops);
     let q4_bound = q4_bound_ops
         .into_iter()
         .find(|op| op.node == q4_gate)
@@ -156,9 +178,7 @@ fn run() -> anyhow::Result<()> {
         .into_iter()
         .find(|op| op.node == dense_sum)
         .context("dense sum bound op present")?;
-    let dense_packed_operands: omega::PackedOperands = std::collections::BTreeMap::new();
 
-    let codecs = [("q4_0", omega::Codec::Q4_0), ("q4k", omega::Codec::Q4K)];
     let mut renders: BTreeMap<String, String> = BTreeMap::new();
     for wide_weight_stage in ["0", "1"] {
         for direct_store in ["0", "1"] {
@@ -170,10 +190,10 @@ fn run() -> anyhow::Result<()> {
                 ),
                 ("PROXIMA_TILED_GEMM_DIRECT_STORE", Some(direct_store)),
             ];
-            for (codec_label, codec) in codecs {
-                let packed: omega::PackedOperands = BTreeMap::from([(q4_weight, codec)]);
+            for (codec_label, codec) in codecs.iter().cloned() {
+                let described = fixture_format::reading_packed(q4_bound.clone(), q4_weight, codec);
                 let source = temp_env::with_vars(env, || -> anyhow::Result<String> {
-                    Ok(omega::emit(&q4_bound, &packed, numeric_policy)
+                    Ok(omega::emit(&described, numeric_policy)
                         .context("tiled kernel emits")?
                         .source)
                 })?;
@@ -181,7 +201,7 @@ fn run() -> anyhow::Result<()> {
             }
             let dense_source = temp_env::with_vars(env, || -> anyhow::Result<String> {
                 Ok(
-                    omega::emit(&dense_bound, &dense_packed_operands, numeric_policy)
+                    omega::emit(&dense_bound, numeric_policy)
                         .context("dense kernel emits")?
                         .source,
                 )
@@ -207,7 +227,7 @@ fn run() -> anyhow::Result<()> {
         );
         Ok(())
     };
-    for codec_label in ["q4_0", "q4k"] {
+    for (codec_label, _) in &codecs {
         differ(
             &format!("{codec_label}_wws0_dstore0"),
             &format!("{codec_label}_wws1_dstore0"),
@@ -223,8 +243,9 @@ fn run() -> anyhow::Result<()> {
     }
     differ("dense_wws0_dstore0", "dense_wws0_dstore1")?;
     anyhow::ensure!(
-        renders.len() == 12,
-        "expected 12 renders, produced {}",
+        renders.len() == 4 * codecs.len() + 4,
+        "expected {} renders, produced {}",
+        4 * codecs.len() + 4,
         renders.len()
     );
     Ok(())

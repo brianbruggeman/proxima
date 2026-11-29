@@ -36,9 +36,10 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-use std::collections::BTreeMap;
+mod fixture_format;
 
-use omega::msl::{Codec, PackedOperands, emit};
+
+use omega::msl::{Codec, emit};
 use proxima_tensor::{BoundOp, Extent, IndexMap, Keep, NodeId, Op, Reduce, ReduceInit, ScalarOp, append, bind, infer, map};
 use proxima_numeric::{DType, NumericPolicy};
 
@@ -271,10 +272,9 @@ fn assert_census_cell(m: u32) {
     let mut failures = Vec::new();
     for family in WEIGHT_FAMILIES {
         let (bound, weight_node) = matmul_op(m, family.in_dim, family.out_dim);
-        let mut packed_operands: PackedOperands = BTreeMap::new();
-        packed_operands.insert(weight_node, family.codec);
+        let bound = fixture_format::reading_packed(bound, weight_node, family.codec);
 
-        let kernel = emit(&bound, &packed_operands, NumericPolicy::default())
+        let kernel = emit(&bound, NumericPolicy::default())
             .unwrap_or_else(|error| panic!("{}: emit failed: {error:?}", family.name));
         let expected_marker = if m == 1 {
             codec_marker(family.codec)

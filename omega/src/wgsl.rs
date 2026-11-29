@@ -60,14 +60,12 @@
 //!
 //! # Packed operands (elementwise and `Keep::Reduce` only)
 //!
-//! An operand named in the caller's [`crate::msl::PackedOperands`] table
+//! An operand whose bound format is `Some` (stamped from its block at bind)
 //! binds as raw bytes (`array<u32>`, word-addressed — WGSL storage has no
 //! byte-addressable type) instead of `array<f32>`, and every read goes
-//! through the matching [`crate::msl::Codec`] unpack function
-//! `packed_codec_functions_wgsl` generates for that operand — a word-based
-//! port of `crate::msl`'s own five packed-codec unpack functions plus
-//! `BFloat16`/`Float16`, specialized per operand index because WGSL rejects a
-//! storage-address-space function parameter (see that function's own doc).
+//! through the accessor [`crate::render::element`] renders for that operand
+//! (`packed_element_{index}` over the module-scope `in{index}` binding, since WGSL rejects a
+//! storage-address-space function parameter).
 //! `crate::wgpu_driver`'s upload path uploads the codec's raw packed bytes
 //! unchanged rather than dequantizing on the host. `Keep::Scan` does not take
 //! this path (same boundary as gather, see [`EmitError::UnsupportedOpKind`]).
@@ -99,16 +97,17 @@ use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 
-use proxima_numeric::{DType, NumericPolicy, NumericRewrite, admit};
-use proxima_tensor::{BoundOp, BoundOpKind, ComposedBody, Keep, Layout, Lookup, NodeId, ScalarOp};
+use proxima_numeric::DType;
+use proxima_tensor::{BoundOp, BoundOpKind, BoundOperand, ComposedBody, Keep, NodeId, ScalarOp};
 
+use crate::backend::wgpu::dialect::Wgsl;
 use crate::error::EmitError;
 use crate::grid::checked_product;
-use crate::identity::{op_token, operand_codecs, reduce_epilogue_is_identity};
+use crate::identity::{op_token, reduce_epilogue_is_identity};
 use crate::lowering::{
-    Binding, Codec, PackedOperands, dispatch_bindings, gather_count, gather_slots,
-    is_cooperative_reduce_op, reduction_dims,
+    Binding, Codec, dispatch_bindings, gather_count, gather_slots, reduction_dims,
 };
+use crate::render::{self, Dialect, HardwareScalar, Refusal};
 
 /// Threads per workgroup every v1 WGSL kernel dispatches with. See
 /// [`crate::sized::WORKGROUP_SIZE`] and `omega-runtime.toml`'s `[wgsl]`.
@@ -180,39 +179,24 @@ pub struct WgslCaps {
 /// [`EmitError::ArityMismatch`]/[`EmitError::ReductionBodyIsSelect`]/
 /// [`EmitError::EmptyScan`] for the same structural failures
 /// [`crate::msl::emit`] rejects.
-pub fn emit_wgsl(
-    resolved: &BoundOp,
-    caps: WgslCaps,
-    packed_operands: &PackedOperands,
-) -> Result<WgslKernel, EmitError> {
-    emit_wgsl_with_policy(resolved, caps, packed_operands, NumericPolicy::default())
-}
-
-/// Emits one bound operation with explicit numerical permissions.
+///
+/// The reduce schedule is read from [`BoundOp::reduce_folds_as_tree`], which
+/// [`crate::lowering::lower`] wrote from the numeric policy and the device's
+/// [`crate::wgpu_driver::executes_for_caps`]; run `lower` on `resolved` first.
 ///
 /// An elementwise operand of another dtype than the op's own needs no table here: every operand
 /// buffer is `array<f32>` whatever its producer computed in, so `read_cast` converts it to the
 /// op's scalar on read (the shared [`crate::lowering::OperandDtypes`] table would only ever say
 /// `f32`).
-pub fn emit_wgsl_with_policy(
-    resolved: &BoundOp,
-    caps: WgslCaps,
-    packed_operands: &PackedOperands,
-    numeric_policy: NumericPolicy,
-) -> Result<WgslKernel, EmitError> {
-    validate(resolved, packed_operands)?;
-    let entry = entry_name(resolved, packed_operands);
+pub fn emit_wgsl(resolved: &BoundOp, caps: WgslCaps) -> Result<WgslKernel, EmitError> {
+    validate(resolved)?;
+    let entry = entry_name(resolved);
     let element_type = type_token(resolved.node, resolved.dtype, caps)?;
-    let quantized = operand_codecs(resolved, packed_operands);
-    if quantized.contains(&Some(Codec::Q3K)) {
-        return Err(EmitError::UnsupportedCodec {
-            node: resolved.node,
-        });
-    }
+    let quantized = resolved.operand_formats().collect::<Vec<_>>();
     // `reduce_is_cooperative` is true only when `caps.subgroup_size` is
     // `Some`, but re-deriving that rather than `.expect()`-ing it keeps this
     // call site panic-free.
-    let cooperative_width = if reduce_is_cooperative(resolved, caps, numeric_policy) {
+    let cooperative_width = if reduce_is_cooperative(resolved) {
         caps.subgroup_size
     } else {
         None
@@ -232,8 +216,8 @@ pub fn emit_wgsl_with_policy(
         BoundOpKind::Reduce {
             keep: Keep::Scan, ..
         } => render_scan(resolved, &entry, element_type)?,
-        BoundOpKind::Iota => render_iota(resolved, &entry),
-        BoundOpKind::Constant { value } => render_constant(resolved, &entry, *value),
+        BoundOpKind::Iota => render_iota(resolved, &entry)?,
+        BoundOpKind::Constant { value } => render_constant(resolved, &entry, *value)?,
         BoundOpKind::CachedAttention { .. } => {
             return Err(EmitError::UnsupportedOpKind {
                 node: resolved.node,
@@ -311,33 +295,25 @@ pub fn emit_wgsl_with_policy(
 
 /// Whether `resolved` takes the SIMD-group-cooperative reduce path instead
 /// of the one-thread-per-output serial fold — the WGSL counterpart of
-/// `crate::msl::reduce_is_cooperative`: a `Keep::Reduce` fold, associative
-/// reduce op ([`is_cooperative_reduce_op`]), no gathered operand (a
+/// `crate::msl::reduce_is_cooperative_dispatch`: a `Keep::Reduce` fold, associative
+/// reduce op, policy and device width all decided by `lower`
+/// ([`BoundOp::reduce_folds_as_tree`]); the two gates left here are limits of
+/// what this renderer can spell: no broadcast epilogue, and no gathered operand (a
 /// cooperative lane striding through the reduction would need its own
-/// fault-slot contribution, which this pass does not implement — default to
-/// serial when unsure), AND the device confirmed a fixed subgroup width
-/// (`caps.subgroup_size`).
-fn reduce_is_cooperative(
-    resolved: &BoundOp,
-    caps: WgslCaps,
-    numeric_policy: NumericPolicy,
-) -> bool {
-    caps.subgroup_size.is_some()
-        && match &resolved.kind {
-            BoundOpKind::Reduce {
-                keep: Keep::Reduce,
-                reduce_op,
-                epilogue_broadcast_axes,
-                ..
-            } => {
-                admit(numeric_policy, NumericRewrite::TreeReduce).is_ok()
-                    && !caps.force_serial_reductions
-                    && epilogue_broadcast_axes.is_empty()
-                    && gather_count(resolved) == 0
-                    && is_cooperative_reduce_op(*reduce_op)
-            }
-            _ => false,
+/// fault-slot contribution, which this pass does not implement).
+fn reduce_is_cooperative(resolved: &BoundOp) -> bool {
+    match &resolved.kind {
+        BoundOpKind::Reduce {
+            keep: Keep::Reduce,
+            epilogue_broadcast_axes,
+            ..
+        } => {
+            resolved.reduce_folds_as_tree
+                && epilogue_broadcast_axes.is_empty()
+                && gather_count(resolved) == 0
         }
+        _ => false,
+    }
 }
 
 /// The WGSL subgroup builtin that combines one lane's private accumulator
@@ -404,7 +380,6 @@ fn cooperative_identity_token(node: NodeId, op: ScalarOp) -> Result<&'static str
     }
 }
 
-
 /// `f16` where the layout's fields equal binary16's and the adapter offers `shader-f16`, `f32` for
 /// every other layout (buffers speak `array<f32>`; the layout codec narrows at the host boundary).
 fn type_token(node: NodeId, dtype: DType, caps: WgslCaps) -> Result<&'static str, EmitError> {
@@ -412,12 +387,24 @@ fn type_token(node: NodeId, dtype: DType, caps: WgslCaps) -> Result<&'static str
         DType::Layout(layout) if layout.width() <= 32 => {
             match crate::msl::layout_render::hardware_type(&layout) {
                 Some("half") if caps.shader_f16 => Ok("f16"),
-                Some("half") => Err(EmitError::UnsupportedDType { node, dtype, backend: "wgsl" }),
+                Some("half") => Err(EmitError::UnsupportedDType {
+                    node,
+                    dtype,
+                    backend: "wgsl",
+                }),
                 _ => Ok("f32"),
             }
         }
-        DType::Layout(_) => Err(EmitError::UnsupportedDType { node, dtype, backend: "wgsl" }),
-        other => Err(EmitError::UnsupportedDType { node, dtype: other, backend: "wgsl" }),
+        DType::Layout(_) => Err(EmitError::UnsupportedDType {
+            node,
+            dtype,
+            backend: "wgsl",
+        }),
+        other => Err(EmitError::UnsupportedDType {
+            node,
+            dtype: other,
+            backend: "wgsl",
+        }),
     }
 }
 
@@ -460,7 +447,7 @@ fn validate_body(node: NodeId, body: &ComposedBody) -> Result<(), EmitError> {
     Ok(())
 }
 
-fn validate(resolved: &BoundOp, packed_operands: &PackedOperands) -> Result<(), EmitError> {
+fn validate(resolved: &BoundOp) -> Result<(), EmitError> {
     validate_body(resolved.node, resolved.element_body())?;
     if let BoundOpKind::Reduce {
         reduce_op,
@@ -505,13 +492,13 @@ fn validate(resolved: &BoundOp, packed_operands: &PackedOperands) -> Result<(), 
             // there both need their own running-offset tracking
             // `crate::msl::render_scan` carries and this module's v1 has not
             // ported yet, see the module doc.
-            for (node, _, gather) in resolved.operands() {
+            for (_, _, gather, format) in resolved.operands() {
                 if gather.is_some() {
                     return Err(EmitError::GatherNotSupported {
                         node: resolved.node,
                     });
                 }
-                if packed_operands.contains_key(node) {
+                if format.is_some() {
                     return Err(EmitError::UnsupportedOpKind {
                         node: resolved.node,
                         kind: "scan over a packed operand",
@@ -585,11 +572,10 @@ fn grid_threads(resolved: &BoundOp) -> Result<u64, EmitError> {
 /// covers that it did not before: dtype width class and per-operand packed
 /// codec — this census's own finding, `crate::wgsl`'s `packed_element_fn`
 /// renders a different body per codec but this name never said so.
-fn entry_name(resolved: &BoundOp, packed_operands: &PackedOperands) -> String {
+fn entry_name(resolved: &BoundOp) -> String {
     crate::identity::kernel_identity(
         crate::identity::KernelLanguage::Wgsl,
         resolved,
-        packed_operands,
         crate::identity::MetalOnlyExtras::default(),
         // Wgpu has no `BoundOpKind::CachedAttention` renderer either (same
         // `fuse_cached_attention: false` call in `wgpu_driver.rs`), so a
@@ -613,142 +599,6 @@ fn proxima_erf(x: f32) -> f32 {
     return sign * fma(poly, -exp(-magnitude * magnitude), 1.0);
 }
 ";
-
-/// `f16_bits_to_f32`, shared by every packed operand: WGSL's core
-/// `unpack2x16float` built-in decodes an f16 scale directly from its raw
-/// bits, no `enable f16;` extension needed (unlike [`WgslCaps::shader_f16`]'s
-/// compute path) since `unpack2x16float` is baseline WGSL.
-const F16_BITS_TO_F32_WGSL: &str = "\
-fn f16_bits_to_f32(bits: u32) -> f32 {
-    return unpack2x16float(bits).x;
-}
-";
-
-/// Word-based ports of `crate::msl`'s five packed-codec unpack functions
-/// (`Q4K_UNPACK_MSL`/`Q5K_UNPACK_MSL`/`Q6K_UNPACK_MSL`/`Q8_0_UNPACK_MSL`/
-/// `q4_0_unpack_msl`) plus the `bf16_element` accessor and a `Float16` reader,
-/// specialized to operand index `op` (`in{op}` is the only storage buffer
-/// this generated text touches) — WGSL rejects a `ptr<storage, ...>`
-/// function PARAMETER outright (naga: "pointer ... can't be passed into
-/// functions", confirmed against this crate's own wgpu 30 dependency), so
-/// unlike `crate::msl`'s one `device const uchar*`-parameterized function per
-/// codec, each packed operand gets its own specialized copy that indexes
-/// `in{op}` directly. Bytes: every read goes through `read_u8_{op}`
-/// (`word = byte_offset / 4`, `shift = (byte_offset % 4) * 8`) since WGSL
-/// storage has no byte-addressable type.
-///
-/// Bit-for-bit the same arithmetic as the MSL source; see each MSL
-/// constant's own doc for the GGUF layout each codec ports.
-fn packed_codec_functions_wgsl(op: usize) -> String {
-    format!(
-        "\
-fn read_u8_{op}(byte_offset: i32) -> u32 {{
-    let word = in{op}[byte_offset / 4];
-    let shift = u32(byte_offset % 4) * 8u;
-    return (word >> shift) & 0xFFu;
-}}
-
-fn read_u16le_{op}(byte_offset: i32) -> u32 {{
-    return read_u8_{op}(byte_offset) | (read_u8_{op}(byte_offset + 1) << 8u);
-}}
-
-fn q4k_scale_min_{op}(scales_offset: i32, sub_block: i32) -> vec2<u32> {{
-    if (sub_block < 4) {{
-        let scale = read_u8_{op}(scales_offset + sub_block) & 63u;
-        let minimum = read_u8_{op}(scales_offset + sub_block + 4) & 63u;
-        return vec2<u32>(scale, minimum);
-    }}
-    let scale = (read_u8_{op}(scales_offset + sub_block + 4) & 0x0Fu) \
-        | ((read_u8_{op}(scales_offset + sub_block - 4) >> 6u) << 4u);
-    let minimum = (read_u8_{op}(scales_offset + sub_block + 4) >> 4u) \
-        | ((read_u8_{op}(scales_offset + sub_block) >> 6u) << 4u);
-    return vec2<u32>(scale, minimum);
-}}
-
-fn q4k_element_{op}(block_offset: i32, index: i32) -> f32 {{
-    let d = f16_bits_to_f32(read_u16le_{op}(block_offset));
-    let dmin = f16_bits_to_f32(read_u16le_{op}(block_offset + 2));
-    let scales_offset = block_offset + 4;
-    let qs_offset = block_offset + 16;
-    let group = index / 64;
-    let within = index % 64;
-    let low_nibble = within < 32;
-    let sub_block = 2 * group + select(1, 0, low_nibble);
-    let byte_index = group * 32 + (within % 32);
-    let scale_min = q4k_scale_min_{op}(scales_offset, sub_block);
-    let scale = d * f32(scale_min.x);
-    let minimum = dmin * f32(scale_min.y);
-    let byte = read_u8_{op}(qs_offset + byte_index);
-    let nibble = select(byte >> 4u, byte & 0x0Fu, low_nibble);
-    return scale * f32(nibble) - minimum;
-}}
-
-fn q5k_element_{op}(block_offset: i32, index: i32) -> f32 {{
-    let d = f16_bits_to_f32(read_u16le_{op}(block_offset));
-    let dmin = f16_bits_to_f32(read_u16le_{op}(block_offset + 2));
-    let scales_offset = block_offset + 4;
-    let qh_offset = block_offset + 16;
-    let qs_offset = block_offset + 48;
-    let chunk = index / 64;
-    let within = index % 64;
-    let low = within < 32;
-    let sub_block = 2 * chunk + select(1, 0, low);
-    let offset = within % 32;
-    let scale_min = q4k_scale_min_{op}(scales_offset, sub_block);
-    let scale = d * f32(scale_min.x);
-    let minimum = dmin * f32(scale_min.y);
-    let mask = select(2u << u32(2 * chunk), 1u << u32(2 * chunk), low);
-    let qs_byte = read_u8_{op}(qs_offset + chunk * 32 + offset);
-    let nibble = select(qs_byte >> 4u, qs_byte & 0x0Fu, low);
-    let qh_byte = read_u8_{op}(qh_offset + offset);
-    let high = select(0.0, 16.0, (qh_byte & mask) != 0u);
-    return scale * (f32(nibble) + high) - minimum;
-}}
-
-fn q6k_element_{op}(block_offset: i32, index: i32) -> f32 {{
-    let d = f16_bits_to_f32(read_u16le_{op}(block_offset + 208));
-    let half_index = index / 128;
-    let local = index % 128;
-    let l = local % 32;
-    let lane = local / 32;
-    let sub_block_in_half = l / 16;
-    let ql_offset = block_offset + half_index * 64;
-    let qh_offset = block_offset + 128 + half_index * 32;
-    let scales_offset = block_offset + 192;
-    let ql_byte = select(read_u8_{op}(ql_offset + l + 32), read_u8_{op}(ql_offset + l), lane % 2 == 0);
-    let nibble = select(ql_byte >> 4u, ql_byte & 0x0Fu, lane < 2);
-    let high2 = (read_u8_{op}(qh_offset + l) >> u32(lane * 2)) & 0x03u;
-    let level = nibble | (high2 << 4u);
-    let scale_byte = read_u8_{op}(scales_offset + half_index * 8 + sub_block_in_half + lane * 2);
-    let scale = f32(bitcast<i32>(scale_byte << 24u) >> 24);
-    let quant = f32(level) - 32.0;
-    return d * scale * quant;
-}}
-
-fn q8_0_element_{op}(block_offset: i32, index: i32) -> f32 {{
-    let d = f16_bits_to_f32(read_u16le_{op}(block_offset));
-    let byte = read_u8_{op}(block_offset + 2 + index);
-    let level = bitcast<i32>(byte << 24u) >> 24;
-    return f32(level) * d;
-}}
-
-fn q4_0_element_{op}(block_offset: i32, index: i32) -> f32 {{
-    let d = f16_bits_to_f32(read_u16le_{op}(block_offset));
-    let byte = read_u8_{op}(block_offset + 2 + (index % 16));
-    let nibble = select(i32(byte >> 4u), i32(byte & 0x0Fu), index < 16);
-    return f32(nibble - 8) * d;
-}}
-
-fn f16_element_{op}(block_offset: i32, index: i32) -> f32 {{
-    return f16_bits_to_f32(read_u16le_{op}(block_offset));
-}}
-
-fn bf16_element_{op}(block_offset: i32, index: i32) -> f32 {{
-    return bitcast<f32>(read_u16le_{op}(block_offset) << 16u);
-}}
-"
-    )
-}
 
 fn scalar_op_expr(op: ScalarOp, args: &[&str]) -> String {
     match op {
@@ -845,7 +695,7 @@ fn push_epilogue_body_steps(
 fn push_reduce_epilogue_write(
     source: &mut String,
     epilogue_body: &ComposedBody,
-    epilogue_operands: &[(NodeId, Layout, Option<Lookup>)],
+    epilogue_operands: &[BoundOperand],
     output_rank: usize,
     element_type: &str,
     indent: &str,
@@ -892,7 +742,7 @@ fn preamble(
     quantized: &[Option<Codec>],
     element_type: &str,
     uniforms_struct: &str,
-) {
+) -> Result<(), EmitError> {
     // `enable` directives are WGSL module-scope items that MUST precede
     // every other declaration -- see the module doc's "f16 compute" section.
     if element_type == "f16" {
@@ -900,31 +750,30 @@ fn preamble(
     }
     source.push_str(PROXIMA_ERF_FN_WGSL);
     source.push('\n');
-    if quantized.iter().any(Option::is_some) {
-        source.push_str(F16_BITS_TO_F32_WGSL);
-        source.push('\n');
-    }
-    // one specialized copy of the codec-unpack functions per packed operand
-    // index -- see `packed_codec_functions_wgsl`'s own doc for why WGSL
-    // cannot take one function parameterized over which `in{n}` to read.
-    for (index, codec) in quantized.iter().enumerate() {
-        if codec.is_some() {
-            source.push_str(&packed_codec_functions_wgsl(index));
-            source.push('\n');
-        }
-    }
+    push_packed_accessors(source, quantized)?;
     source.push_str(uniforms_struct);
     source.push('\n');
+    let wide = HardwareScalar::widest(&Wgsl).ok_or(EmitError::WgslLayoutRefused {
+        refusal: Refusal::NoWideScalar,
+    })?;
+    let word = Wgsl
+        .unsigned(wide.bytes())
+        .ok_or(EmitError::WgslLayoutRefused {
+            refusal: Refusal::NoIntegerOfWidth {
+                bytes: wide.bytes(),
+            },
+        })?;
+    let dense = Wgsl.scalar(wide).ok_or(EmitError::WgslLayoutRefused {
+        refusal: Refusal::NoWideScalar,
+    })?;
     for index in 0..operand_count {
-        // a packed operand's buffer is raw BYTES reinterpreted as `u32`
-        // words (`read_u8_{n}`/`read_u16le_{n}` split a byte/word offset
-        // back out at the read) -- see `packed_codec_functions_wgsl`'s
-        // own doc.
-        let binding_type = if quantized.get(index).copied().flatten().is_some() {
-            "array<u32>"
+        // a packed operand buffer is raw bytes reinterpreted as words; the dialect byte_at splits them
+        let element = if quantized.get(index).copied().flatten().is_some() {
+            &word
         } else {
-            "array<f32>"
+            &dense
         };
+        let binding_type = format!("array<{element}>");
         source.push_str(&format!(
             "@group(0) @binding({index}) var<storage, read> in{index}: {binding_type};\n"
         ));
@@ -963,6 +812,34 @@ fn preamble(
         ));
     }
     source.push('\n');
+    Ok(())
+}
+
+/// One accessor per packed operand, rendered by the shared [`crate::render::element`] over the
+/// operand's module-scope `in{index}` binding (WGSL cannot pass a storage pointer to a function, so
+/// the buffer is named, not a parameter). [`wgsl_operand_read`] calls it through [`crate::render::read`].
+fn push_packed_accessors(
+    source: &mut String,
+    quantized: &[Option<Codec>],
+) -> Result<(), EmitError> {
+    let dialect = Wgsl;
+    let wide = HardwareScalar::widest(&dialect).ok_or(EmitError::WgslLayoutRefused {
+        refusal: Refusal::NoWideScalar,
+    })?;
+    for (index, format) in quantized.iter().enumerate() {
+        let Some(format) = format else { continue };
+        let accessor = render::element(
+            &dialect,
+            wide,
+            format,
+            &format!("in{index}"),
+            &format!("packed_element_{index}"),
+        )
+        .map_err(|refusal| EmitError::WgslLayoutRefused { refusal })?;
+        source.push_str(&accessor);
+        source.push('\n');
+    }
+    Ok(())
 }
 
 /// Declares the `Uniforms` fields `push_packed_physical_offset`'s runtime
@@ -970,7 +847,7 @@ fn preamble(
 /// `crate::wgpu_driver::pack_reduce_uniforms`/`pack_elementwise_uniforms`
 /// via `packed_row_shape`. Declared only when at least one operand is
 /// packed (`entry_name`'s own kernel identity already varies on that, via
-/// `operand_codecs` — see that function's own doc on why two operands
+/// the operand formats (`BoundOp::operand_formats`) — see why two operands
 /// differing only in codec cannot share a compiled kernel), so a
 /// packed-free kernel's `Uniforms` struct, and its shared pipeline-cache
 /// identity, are byte-for-byte what they were before this fix.
@@ -1110,21 +987,6 @@ fn cooperative_kernel_signature(source: &mut String, entry: &str, width: u32) {
     ));
 }
 
-fn codec_function_name(node: NodeId, codec: Codec) -> Result<&'static str, EmitError> {
-    match codec {
-        Codec::Q2K | Codec::Q3K => Err(EmitError::UnsupportedCodec { node }),
-        Codec::Q4K => Ok("q4k_element"),
-        Codec::Q5K => Ok("q5k_element"),
-        Codec::Q6K => Ok("q6k_element"),
-        Codec::Q8_0 => Ok("q8_0_element"),
-        Codec::Q4_0 => Ok("q4_0_element"),
-        Codec::Float16 => Ok("f16_element"),
-        Codec::BFloat16 => Ok("bf16_element"),
-        // a `Codec` is a `NumericFormat` value, an open set: only the formats above have a WGSL unpack function, every other format is unsupported here
-        _ => Err(EmitError::UnsupportedCodec { node }),
-    }
-}
-
 /// A packed weight operand's own logical shape CAN be declared with its
 /// contraction axis (or axes — `wo`'s own `"ugdo->sugdo"` contracts THREE,
 /// `u`,`g`,`d`, at once) declared FIRST (`spec.rs`'s `"ihd->shdi"`-style GQA
@@ -1182,7 +1044,7 @@ pub(crate) fn packed_row_shape(
     contraction_axes: &[u16],
 ) -> (i64, i64) {
     let no_conversion = (1, 1);
-    let Some((_, layout, _)) = resolved.operands().get(operand_index) else {
+    let Some((_, layout, _, _)) = resolved.operands().get(operand_index) else {
         return no_conversion;
     };
     if contraction_axes.is_empty() {
@@ -1257,7 +1119,7 @@ pub(crate) fn packed_contraction_axes_elementwise(
     operand_index: usize,
 ) -> Vec<u16> {
     let operands = resolved.operands();
-    let Some((_, weight_layout, _)) = operands.get(operand_index) else {
+    let Some((_, weight_layout, _, _)) = operands.get(operand_index) else {
         return Vec::new();
     };
     (0..resolved.extents.len() as u16)
@@ -1267,7 +1129,7 @@ pub(crate) fn packed_contraction_axes_elementwise(
                 && operands
                     .iter()
                     .enumerate()
-                    .any(|(other_index, (_, other_layout, _))| {
+                    .any(|(other_index, (_, other_layout, _, _))| {
                         other_index != operand_index && other_layout.stride(axis) != 0
                     })
         })
@@ -1309,25 +1171,18 @@ fn push_packed_physical_offset(source: &mut String, indent: &str, index: usize) 
 /// caller already computed — the WGSL counterpart of `crate::msl::operand_read`.
 /// A plain operand is a direct index; a packed operand's element offset
 /// splits into a super-block (`offset / block_elements`, scaled to a byte
-/// offset by `block_bytes`) and a position inside it (`offset % block_elements`),
-/// the same split the `_{index}`-suffixed `*_element` function
-/// `packed_codec_functions_wgsl` generated for this operand expects.
-fn wgsl_operand_read(
-    node: NodeId,
-    index: usize,
-    offset_expr: &str,
-    codec: Option<Codec>,
-) -> Result<String, EmitError> {
+/// offset by `block_bytes`) and a position inside it (`offset % block_elements`);
+/// [`crate::render::read`] writes that split for the accessor [`push_packed_accessors`] rendered.
+fn wgsl_operand_read(index: usize, offset_expr: &str, codec: Option<Codec>) -> String {
     match codec {
-        None => Ok(format!("in{index}[{offset_expr}]")),
-        Some(codec) => {
-            let elements = crate::msl::codec_block_elements(codec);
-            let bytes = crate::msl::codec_block_bytes(codec);
-            let function = codec_function_name(node, codec)?;
-            Ok(format!(
-                "{function}_{index}(({offset_expr} / {elements}) * {bytes}, {offset_expr} % {elements})"
-            ))
-        }
+        None => format!("in{index}[{offset_expr}]"),
+        Some(codec) => render::read(
+            &Wgsl,
+            &codec,
+            &format!("in{index}"),
+            &format!("u32({offset_expr})"),
+            &format!("packed_element_{index}"),
+        ),
     }
 }
 
@@ -1364,7 +1219,7 @@ fn render_elementwise(
         quantized,
         element_type,
         &uniforms,
-    );
+    )?;
     kernel_signature(&mut source, entry);
     source.push_str("    if (gid >= u.total_elements) { return; }\n");
 
@@ -1410,7 +1265,7 @@ fn render_elementwise(
         } else {
             format!("off{index}")
         };
-        let expr = wgsl_operand_read(resolved.node, index, &offset_expr, codec)?;
+        let expr = wgsl_operand_read(index, &offset_expr, codec);
         let read = read_cast(element_type, &expr);
         source.push_str(&format!("    scratch[{index}] = {read};\n"));
     }
@@ -1508,7 +1363,7 @@ fn render_reduce(
         quantized,
         element_type,
         &uniforms,
-    );
+    )?;
     kernel_signature(&mut source, entry);
     source.push_str("    if (gid >= u.output_total) { return; }\n");
 
@@ -1589,7 +1444,7 @@ fn render_reduce(
         } else {
             format!("off{index}")
         };
-        let expr = wgsl_operand_read(resolved.node, index, &offset_expr, codec)?;
+        let expr = wgsl_operand_read(index, &offset_expr, codec);
         let read = read_cast(element_type, &expr);
         source.push_str(&format!("        scratch[{index}] = {read};\n"));
     }
@@ -1723,7 +1578,7 @@ fn render_reduce_cooperative(
         quantized,
         element_type,
         &uniforms,
-    );
+    )?;
     cooperative_kernel_signature(&mut source, entry, width);
 
     source.push_str(&format!("    let output_index: i32 = gid / {width};\n"));
@@ -1828,7 +1683,7 @@ fn render_reduce_cooperative(
         } else {
             format!("off{index}")
         };
-        let expr = wgsl_operand_read(resolved.node, index, &offset_expr, codec)?;
+        let expr = wgsl_operand_read(index, &offset_expr, codec);
         let read = read_cast(element_type, &expr);
         source.push_str(&format!("        scratch[{index}] = {read};\n"));
     }
@@ -1921,18 +1776,18 @@ fn wgsl_literal(value: f32) -> String {
 /// `crate::msl::render_iota`. No operand buffers, no body; every kernel
 /// already computes `gid`, so there is nothing to derive beyond widening it
 /// to the output buffer's `f32`.
-fn render_iota(resolved: &BoundOp, entry: &str) -> String {
+fn render_iota(resolved: &BoundOp, entry: &str) -> Result<String, EmitError> {
     let mut uniforms = String::new();
     uniforms.push_str("struct Uniforms {\n    total_elements: i32,\n};\n");
 
     let mut source = String::new();
-    preamble(&mut source, 0, 0, 0, &[], "f32", &uniforms);
+    preamble(&mut source, 0, 0, 0, &[], "f32", &uniforms)?;
     kernel_signature(&mut source, entry);
     source.push_str("    if (gid >= u.total_elements) { return; }\n");
     source.push_str("    out[gid] = f32(gid);\n");
     source.push_str("}\n");
     let _ = resolved;
-    source
+    Ok(source)
 }
 
 /// [`BoundOpKind::Constant`]'s kernel: every output element is the same
@@ -1942,19 +1797,19 @@ fn render_iota(resolved: &BoundOp, entry: &str) -> String {
 /// of the node's own dtype (see the module doc's "f16 here is COMPUTE only"
 /// note), so this writes the literal directly with no `element_type` cast to
 /// thread through.
-fn render_constant(resolved: &BoundOp, entry: &str, value: f32) -> String {
+fn render_constant(resolved: &BoundOp, entry: &str, value: f32) -> Result<String, EmitError> {
     let mut uniforms = String::new();
     uniforms.push_str("struct Uniforms {\n    total_elements: i32,\n};\n");
 
     let mut source = String::new();
-    preamble(&mut source, 0, 0, 0, &[], "f32", &uniforms);
+    preamble(&mut source, 0, 0, 0, &[], "f32", &uniforms)?;
     kernel_signature(&mut source, entry);
     source.push_str("    if (gid >= u.total_elements) { return; }\n");
     let literal = wgsl_literal(value);
     source.push_str(&format!("    out[gid] = {literal};\n"));
     source.push_str("}\n");
     let _ = resolved;
-    source
+    Ok(source)
 }
 
 fn render_scan(resolved: &BoundOp, entry: &str, element_type: &str) -> Result<String, EmitError> {
@@ -1999,7 +1854,7 @@ fn render_scan(resolved: &BoundOp, entry: &str, element_type: &str) -> Result<St
         &alloc::vec![None; operand_count],
         element_type,
         &uniforms,
-    );
+    )?;
     kernel_signature(&mut source, entry);
     // `crate::msl`'s own `push_serial_reduce_body`/`run_scan` (the CPU
     // oracle) carry ONE accumulator across every outer line, not one per
@@ -2089,10 +1944,17 @@ mod tests {
     use alloc::vec;
     use alloc::vec::Vec;
 
+    use proxima_numeric::{DType, NumericPolicy};
     use proxima_tensor::{Extent, IndexMap, Op, ScalarOp, append, bind, infer, map};
-    use proxima_numeric::{DType};
 
     use super::*;
+    use crate::fixture_format::reading_packed;
+
+    fn lowered(mut op: BoundOp, caps: WgslCaps, policy: NumericPolicy) -> BoundOp {
+        let executes = crate::wgpu_driver::executes_for_caps(&caps);
+        crate::lowering::lower(core::slice::from_mut(&mut op), policy, &executes);
+        op
+    }
 
     fn elementwise_tanh_op(extent: u32) -> BoundOp {
         let mut program = Vec::new();
@@ -2127,8 +1989,7 @@ mod tests {
     #[test]
     fn elementwise_tanh_emits_wgsl_with_the_expected_shape() {
         let bound = elementwise_tanh_op(8);
-        let kernel =
-            emit_wgsl(&bound, WgslCaps::default(), &PackedOperands::new()).expect("emit succeeds");
+        let kernel = emit_wgsl(&bound, WgslCaps::default()).expect("emit succeeds");
         assert!(kernel.source.contains("@compute"));
         assert!(kernel.source.contains("tanh("));
         assert_eq!(kernel.bindings.len(), 3);
@@ -2170,9 +2031,8 @@ mod tests {
         };
         let own = type_token(op.node, op.dtype, caps)
             .expect("the op's own dtype renders under these caps");
-        let kernel =
-            emit_wgsl_with_policy(&op, caps, &PackedOperands::new(), NumericPolicy::default())
-                .expect("an operand of another dtype than the op's own emits");
+        let kernel = emit_wgsl(&op, caps)
+            .expect("an operand of another dtype than the op's own emits");
         assert!(
             kernel.source.contains(&format!("scratch[0] = {own}(")),
             "the operand read is converted to the op's scalar: {}",
@@ -2182,18 +2042,9 @@ mod tests {
 
     #[test]
     fn same_structure_different_extents_yield_identical_source() {
-        let small = emit_wgsl(
-            &elementwise_tanh_op(4),
-            WgslCaps::default(),
-            &PackedOperands::new(),
-        )
-        .expect("emit succeeds");
-        let large = emit_wgsl(
-            &elementwise_tanh_op(4096),
-            WgslCaps::default(),
-            &PackedOperands::new(),
-        )
-        .expect("emit succeeds");
+        let small = emit_wgsl(&elementwise_tanh_op(4), WgslCaps::default()).expect("emit succeeds");
+        let large =
+            emit_wgsl(&elementwise_tanh_op(4096), WgslCaps::default()).expect("emit succeeds");
         assert_eq!(small.source, large.source);
         assert_ne!(small.threads, large.threads);
     }
@@ -2227,8 +2078,7 @@ mod tests {
         )
         .expect("bind succeeds");
         let bound = bound.into_iter().next().expect("one bound op");
-        let kernel =
-            emit_wgsl(&bound, WgslCaps::default(), &PackedOperands::new()).expect("emit succeeds");
+        let kernel = emit_wgsl(&bound, WgslCaps::default()).expect("emit succeeds");
         assert!(kernel.source.contains("fn proxima_erf"));
         assert!(kernel.source.contains("proxima_erf(scratch[0])"));
     }
@@ -2262,8 +2112,8 @@ mod tests {
         )
         .expect("bind succeeds");
         let bound = bound.into_iter().next().expect("one bound op");
-        let error = emit_wgsl(&bound, WgslCaps::default(), &PackedOperands::new())
-            .expect_err("f16 is rejected without shader_f16");
+        let error =
+            emit_wgsl(&bound, WgslCaps::default()).expect_err("f16 is rejected without shader_f16");
         assert!(matches!(error, EmitError::UnsupportedDType { .. }));
     }
 
@@ -2300,8 +2150,7 @@ mod tests {
             shader_f16: true,
             ..WgslCaps::default()
         };
-        let kernel = emit_wgsl(&bound, caps, &PackedOperands::new())
-            .expect("f16 emits when shader_f16 is set");
+        let kernel = emit_wgsl(&bound, caps).expect("f16 emits when shader_f16 is set");
         assert!(kernel.source.starts_with("enable f16;\n"));
         assert!(kernel.source.contains("tanh("));
         assert!(
@@ -2343,8 +2192,8 @@ mod tests {
         )
         .expect("bind succeeds");
         let bound = bound.into_iter().next().expect("one bound op");
-        let kernel = emit_wgsl(&bound, WgslCaps::default(), &PackedOperands::new())
-            .expect("bf16 collapses to f32 unconditionally");
+        let kernel =
+            emit_wgsl(&bound, WgslCaps::default()).expect("bf16 collapses to f32 unconditionally");
         assert!(!kernel.source.contains("enable f16"));
         assert!(kernel.source.contains("var scratch: array<f32, 1>"));
     }
@@ -2417,11 +2266,9 @@ mod tests {
             subgroup_size: Some(32),
             ..WgslCaps::default()
         };
-        let kernel = emit_wgsl_with_policy(
-            &bound,
+        let kernel = emit_wgsl(
+            &lowered(bound.clone(), caps, NumericPolicy::llama_relaxed()),
             caps,
-            &PackedOperands::new(),
-            NumericPolicy::llama_relaxed(),
         )
         .expect("cooperative reduce emits");
         assert!(kernel.source.contains("@workgroup_size(32)"));
@@ -2441,13 +2288,8 @@ mod tests {
         // one whole subgroup dispatched per output element (m * n = 12).
         assert_eq!(kernel.threads, 12 * 32);
 
-        let exact = emit_wgsl_with_policy(
-            &bound,
-            caps,
-            &PackedOperands::new(),
-            NumericPolicy::bit_exact(),
-        )
-        .expect("bit-exact reduce emits");
+        let exact = emit_wgsl(&lowered(bound, caps, NumericPolicy::bit_exact()), caps)
+            .expect("bit-exact reduce emits");
         assert!(!exact.source.contains("subgroupShuffleDown"));
         assert_eq!(exact.workgroup_size, WORKGROUP_SIZE);
     }
@@ -2455,8 +2297,9 @@ mod tests {
     #[test]
     fn without_a_confirmed_subgroup_width_the_same_reduce_stays_serial() {
         let bound = matmul_reduce_op(4, 37, 3);
-        let kernel = emit_wgsl(&bound, WgslCaps::default(), &PackedOperands::new())
-            .expect("serial reduce emits");
+        let caps = WgslCaps::default();
+        let bound = lowered(bound, caps, NumericPolicy::llama_relaxed());
+        let kernel = emit_wgsl(&bound, caps).expect("serial reduce emits");
         assert!(!kernel.source.contains("subgroupAdd"));
         assert!(kernel.source.contains("@workgroup_size(64)"));
         assert_eq!(kernel.workgroup_size, WORKGROUP_SIZE);
@@ -2476,13 +2319,11 @@ mod tests {
         let bound = matmul_reduce_op(4, 256, 5);
         let weight_node = bound.operands()[0].0;
 
-        let mut q4k = PackedOperands::new();
-        q4k.insert(weight_node, Codec::Q4K);
-        let mut q5k = PackedOperands::new();
-        q5k.insert(weight_node, Codec::Q5K);
+        let q4k = reading_packed(bound.clone(), weight_node, Codec::Q4K);
+        let q5k = reading_packed(bound.clone(), weight_node, Codec::Q5K);
 
-        let kernel_q4k = emit_wgsl(&bound, WgslCaps::default(), &q4k).expect("q4k emits");
-        let kernel_q5k = emit_wgsl(&bound, WgslCaps::default(), &q5k).expect("q5k emits");
+        let kernel_q4k = emit_wgsl(&q4k, WgslCaps::default()).expect("q4k emits");
+        let kernel_q5k = emit_wgsl(&q5k, WgslCaps::default()).expect("q5k emits");
 
         assert_ne!(
             kernel_q4k.source, kernel_q5k.source,
@@ -2514,8 +2355,7 @@ mod tests {
         )
         .expect("bind succeeds");
         let bound = bound.into_iter().next().expect("one bound op");
-        let kernel =
-            emit_wgsl(&bound, WgslCaps::default(), &PackedOperands::new()).expect("iota emits");
+        let kernel = emit_wgsl(&bound, WgslCaps::default()).expect("iota emits");
         assert!(kernel.source.contains("out[gid] = f32(gid);"));
         assert_eq!(
             kernel.bindings.len(),
@@ -2545,8 +2385,7 @@ mod tests {
         )
         .expect("bind succeeds");
         let bound = bound.into_iter().next().expect("one bound op");
-        let kernel =
-            emit_wgsl(&bound, WgslCaps::default(), &PackedOperands::new()).expect("constant emits");
+        let kernel = emit_wgsl(&bound, WgslCaps::default()).expect("constant emits");
         assert!(kernel.source.contains("out[gid] = -1000000000.0;"));
         assert_eq!(
             kernel.bindings.len(),
@@ -2651,8 +2490,7 @@ mod tests {
     fn a_grid_the_i32_gid_can_index_is_emitted() {
         let bound = matmul_reduce_op(40_000, 4, 50_000);
 
-        let kernel = emit_wgsl(&bound, WgslCaps::default(), &PackedOperands::new())
-            .expect("2e9 threads fit an i32 gid");
+        let kernel = emit_wgsl(&bound, WgslCaps::default()).expect("2e9 threads fit an i32 gid");
 
         assert_eq!(kernel.threads, 40_000 * 50_000);
         assert!(kernel.threads <= i32::MAX as u64);
@@ -2662,7 +2500,7 @@ mod tests {
     fn a_grid_past_the_i32_gid_is_rejected_because_wgsl_has_no_wider_integer() {
         let bound = matmul_reduce_op(70_000, 4, 70_000);
 
-        let rejected = emit_wgsl(&bound, WgslCaps::default(), &PackedOperands::new());
+        let rejected = emit_wgsl(&bound, WgslCaps::default());
 
         assert!(
             matches!(
@@ -2681,9 +2519,11 @@ mod tests {
             dtype: DType::FLOAT32,
             extents: vec![u64::from(u32::MAX), u64::from(u32::MAX), 8],
             kind: BoundOpKind::Iota,
+            reduce_admits_tree: false,
+            reduce_folds_as_tree: false,
         };
 
-        let rejected = emit_wgsl(&bound, WgslCaps::default(), &PackedOperands::new());
+        let rejected = emit_wgsl(&bound, WgslCaps::default());
 
         assert!(
             matches!(
@@ -2702,12 +2542,8 @@ mod tests {
         let padded_past = elementwise_tanh_op(i32::MAX as u32);
         let padded_exactly_to_the_limit = elementwise_tanh_op(i32::MAX as u32 + 1 - WORKGROUP_SIZE);
 
-        let rejected = emit_wgsl(&padded_past, WgslCaps::default(), &PackedOperands::new());
-        let accepted = emit_wgsl(
-            &padded_exactly_to_the_limit,
-            WgslCaps::default(),
-            &PackedOperands::new(),
-        );
+        let rejected = emit_wgsl(&padded_past, WgslCaps::default());
+        let accepted = emit_wgsl(&padded_exactly_to_the_limit, WgslCaps::default());
 
         assert!(
             matches!(rejected, Err(EmitError::GridExceedsThreadIndex { threads, .. }) if threads == i32::MAX as u64),

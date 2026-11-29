@@ -73,7 +73,7 @@ fn router_plan_source(layout: Option<DenseMmaInputLayout>) -> (String, Option<Fl
     )
     .expect("the router plans");
     let bound = plan.prepared.resolved.first().expect("one fused router op");
-    let source = crate::msl::emit(bound, &plan.packed_operands, plan.numeric_policy)
+    let source = crate::msl::emit(bound, plan.numeric_policy)
         .expect("router emits")
         .source;
     (source, plan.dense_mma_input_layout)
@@ -129,7 +129,7 @@ fn named_router_source_under_env_layout(layout: &str) -> String {
     )
     .expect("the router plans through the serving entry point");
     let bound = plan.prepared.resolved.first().expect("one fused router op");
-    crate::msl::emit(bound, &plan.packed_operands, plan.numeric_policy)
+    crate::msl::emit(bound, plan.numeric_policy)
         .expect("router emits")
         .source
 }

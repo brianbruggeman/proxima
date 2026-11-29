@@ -127,7 +127,7 @@ fn operand_reaches(resolved: &BoundOp) -> Vec<Option<u64>> {
     let mut reaches: Vec<Option<u64>> = resolved
         .operands()
         .iter()
-        .map(|(_, layout, lookup)| gathered_reach(layout, lookup.as_ref(), &resolved.extents))
+        .map(|(_, layout, lookup, _)| gathered_reach(layout, lookup.as_ref(), &resolved.extents))
         .collect();
     if let BoundOpKind::Reduce {
         out_layout,
@@ -137,7 +137,7 @@ fn operand_reaches(resolved: &BoundOp) -> Vec<Option<u64>> {
     {
         reaches.push(layout_reach(out_layout, &resolved.extents));
         reaches.extend(
-            epilogue_operands.iter().map(|(_, layout, lookup)| {
+            epilogue_operands.iter().map(|(_, layout, lookup, _)| {
                 gathered_reach(layout, lookup.as_ref(), &resolved.extents)
             }),
         );
@@ -220,7 +220,7 @@ fn block_decode_reach_fits(resolved: &BoundOp, quantized: &[Option<Codec>]) -> b
         .operands()
         .iter()
         .zip(quantized)
-        .all(|((_, layout, lookup), codec)| {
+        .all(|((_, layout, lookup, _), codec)| {
             let non_negative = layout.base >= 0
                 && layout.strides.iter().all(|stride| *stride >= 0)
                 && lookup
@@ -388,20 +388,28 @@ pub(super) fn narrow_expert_prologue(source: &str) -> String {
         )
 }
 
-pub(super) fn narrow_block_decode(source: &str) -> String {
+/// Narrows the block split [`crate::render::read`] writes (`(((offN) / Eu) * Bu)` for the byte base,
+/// `((offN) % Eu)` for the index) to unsigned 32-bit arithmetic: the block number is divided in
+/// `uint` and widened before it multiplies the block bytes.
+pub(super) fn narrow_packed_read(source: &str) -> String {
+    narrow_packed_pass(&narrow_packed_pass(source, true), false)
+}
+
+fn narrow_packed_pass(source: &str, is_base: bool) -> String {
+    let needle = if is_base { "(((off" } else { "((off" };
     let mut output = String::with_capacity(source.len());
     let mut rest = source;
-    while let Some(found) = rest.find("(off") {
+    while let Some(found) = rest.find(needle) {
         let (before, tail) = rest.split_at(found);
         output.push_str(before);
-        match block_decode_read(tail) {
-            Some((wide, narrow)) => {
+        match packed_read_split(&tail[needle.len()..], is_base) {
+            Some((consumed, narrow)) => {
                 output.push_str(&narrow);
-                rest = &tail[wide..];
+                rest = &tail[needle.len() + consumed..];
             }
             None => {
-                output.push_str("(off");
-                rest = &tail[4..];
+                output.push_str(needle);
+                rest = &tail[needle.len()..];
             }
         }
     }
@@ -409,59 +417,31 @@ pub(super) fn narrow_block_decode(source: &str) -> String {
     output
 }
 
-fn block_decode_read(tail: &str) -> Option<(usize, String)> {
-    let digits = tail[4..].bytes().take_while(u8::is_ascii_digit).count();
-    let name = &tail[1..4 + digits];
-    let after_name = &tail[4 + digits..];
-    let divisor_text = after_name.strip_prefix(" / ")?;
-    let divisor_len = divisor_text.bytes().take_while(u8::is_ascii_digit).count();
-    let divisor = &divisor_text[..divisor_len];
-    let closing = divisor_text[divisor_len..].strip_prefix(") * ")?;
-    let size_len = closing.bytes().take_while(u8::is_ascii_digit).count();
-    let size = &closing[..size_len];
-    let consumed = 4 + digits + 3 + divisor_len + 4 + size_len;
-    Some((
-        consumed,
-        format!("(long)((uint){name} / {divisor}u) * {size}"),
-    ))
-}
-
-pub(super) fn narrow_block_remainders(source: &str) -> String {
-    let mut output = String::with_capacity(source.len());
-    let mut rest = source;
-    while let Some(found) = rest.find("(uint)(off") {
-        let (before, tail) = rest.split_at(found);
-        output.push_str(before);
-        let digits = tail[10..].bytes().take_while(u8::is_ascii_digit).count();
-        let after_name = &tail[10 + digits..];
-        let parsed = after_name.strip_prefix(" % ").and_then(|divisor_text| {
-            let length = divisor_text.bytes().take_while(u8::is_ascii_digit).count();
-            divisor_text[length..].strip_prefix(')').map(|_| length)
-        });
-        match parsed {
-            Some(length) => {
-                let divisor = &after_name[3..3 + length];
-                output.push_str(&format!(
-                    "((uint)off{} % {divisor}u)",
-                    &tail[10..10 + digits]
-                ));
-                rest = &after_name[3 + length + 1..];
-            }
-            None => {
-                output.push_str("(uint)(off");
-                rest = &tail[10..];
-            }
-        }
+fn packed_read_split(after_off: &str, is_base: bool) -> Option<(usize, String)> {
+    let digits = after_off.bytes().take_while(u8::is_ascii_digit).count();
+    let name = &after_off[..digits];
+    let operator = if is_base { ") / " } else { ") % " };
+    let after_name = after_off[digits..].strip_prefix(operator)?;
+    let divisor_len = after_name.bytes().take_while(u8::is_ascii_digit).count();
+    let divisor = &after_name[..divisor_len];
+    let after_divisor = after_name[divisor_len..].strip_prefix("u)")?;
+    let head = digits + operator.len() + divisor_len + "u)".len();
+    if !is_base {
+        return Some((head, format!("((uint)(off{name}) % {divisor}u)")));
     }
-    output.push_str(rest);
-    output
+    let after_times = after_divisor.strip_prefix(" * ")?;
+    let size_len = after_times.bytes().take_while(u8::is_ascii_digit).count();
+    let size = &after_times[..size_len];
+    after_times[size_len..].strip_prefix("u)")?;
+    let consumed = head + " * ".len() + size_len + "u)".len();
+    Some((consumed, format!("((ulong)((uint)(off{name}) / {divisor}u) * {size}u)")))
 }
 
 pub(super) fn apply_index_family(family: IndexFamily, source: String) -> String {
     match family {
         IndexFamily::Body => narrow_body_to_int32(&source),
         IndexFamily::ExpertPrologue => narrow_expert_prologue(&source),
-        IndexFamily::BlockDecode => narrow_block_remainders(&narrow_block_decode(&source)),
+        IndexFamily::BlockDecode => narrow_packed_read(&source),
         IndexFamily::TiledGemm => narrow_tiled_gemm(&source),
         IndexFamily::RowTiledAttention => narrow_row_tiled_attention(&source),
     }

@@ -87,9 +87,7 @@ fn levels_of(format: NumericFormat) -> LevelFormat {
 }
 
 fn layout_of(format: NumericFormat) -> BlockLayout {
-    levels_of(format)
-        .packing()
-        .expect("a described format carries its exact packing")
+    levels_of(format).packing()
 }
 
 fn sign_plane_of(format: NumericFormat) -> Plane {
@@ -335,14 +333,15 @@ fn control_one_changed_offset_fails_the_member_comparison() {
 }
 
 #[test]
-fn the_crate_describes_these_formats_without_decoding_or_encoding_them() {
+fn the_walker_decodes_these_formats_and_the_crate_does_not_encode_them() {
     let mut values = [0.0_f32; QK_K];
     for format in [NumericFormat::Iq4Xs, NumericFormat::Iq3S] {
         let mut bytes = vec![0_u8; usize::from(format.bytes_per_block())];
-        assert!(matches!(
+        assert_eq!(
             decode_blocks(&format, &bytes, &mut values),
-            Err(NumericError::NoDecoder { .. })
-        ));
+            Ok(1),
+            "{format:?}"
+        );
         assert!(matches!(
             encode_blocks(&format, &values, &mut bytes),
             Err(NumericError::UnsupportedEncode { .. })
@@ -377,8 +376,9 @@ fn control_formats_with_a_trained_level_table_report_no_block_layout() {
         NumericFormat::Iq3S,
     ] {
         assert_eq!(format.block_layout(), None, "{format:?}");
-        assert!(
-            levels_of(format).packing().is_some(),
+        assert_eq!(
+            levels_of(format).packing(),
+            layout_of(format),
             "{format:?} keeps its packing"
         );
     }

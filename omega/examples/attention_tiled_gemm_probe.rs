@@ -32,6 +32,9 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+#[path = "../tests/fixture_format/mod.rs"]
+mod fixture_format;
+
 use std::collections::BTreeSet;
 
 use proxima_tensor::spec::gqa_cached_forward_program;
@@ -109,16 +112,18 @@ fn main() {
         })
         .collect();
 
-    #[cfg(feature = "instrument")]
-    let packed_operands: omega::PackedOperands = q4k_operands
-        .iter()
-        .map(|node| (*node, omega::Codec::Q4K))
-        .collect();
-
     // MIRRORS `metal::prepare` exactly, same as `real_forward_packed_probe.rs`.
     let mut bound =
         bind(&program, &shapes, &roots, NumericPolicy::default()).expect("the real forward binds");
-    correct_packed_matmul_layouts(&mut bound, &q4k_operands);
+    bound = bound
+        .into_iter()
+        .map(|op| {
+            q4k_operands
+                .iter()
+                .fold(op, |described, node| fixture_format::reading_packed(described, *node, omega::Codec::Q4K))
+        })
+        .collect();
+    correct_packed_matmul_layouts(&mut bound);
 
     #[cfg(feature = "instrument")]
     let mut rejection_table: std::collections::BTreeMap<
@@ -146,8 +151,8 @@ fn main() {
             continue;
         }
 
-        let (node_a, _, _) = operands[0];
-        let (node_b, _, _) = operands[1];
+        let (node_a, _, _, _) = operands[0];
+        let (node_b, _, _, _) = operands[1];
         let packed_a = q4k_operands.contains(&node_a);
         let packed_b = q4k_operands.contains(&node_b);
 
@@ -190,7 +195,7 @@ fn main() {
         {
             let quantized: Vec<Option<omega::Codec>> = operands
                 .iter()
-                .map(|(node, _, _)| packed_operands.get(node).copied())
+                .map(|(_, _, _, format)| *format)
                 .collect();
             let packed_reason = match omega::msl::diagnose_packed_row_block(op, &quantized) {
                 Ok(()) => "PASS (row-blocked)".to_string(),

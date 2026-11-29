@@ -111,7 +111,10 @@ fn matmul_bf16_f32_on_real_mlp_gate_biases_bytes_matches_an_independent_bf16_dec
         .map(|index| ((index % 7) as f32 - 3.0) * 0.5)
         .collect();
 
-    let actual = proxima_tensor::cpu::matmul_bf16_f32(&weight_bytes, rows, &activation)
+    let format = entry.dtype.format().expect("the tensor dtype names its format");
+    let plan = proxima_numeric::DecodePlan::new(&format, |_| true)
+        .expect("the tensor's format lowers to a decode plan");
+    let actual = proxima_tensor::cpu::fused_decode_rows(&plan, &weight_bytes, rows, &activation, 1)
         .expect("well-formed real bf16 matmul");
 
     // Independent reference: decode the SAME real bytes by hand

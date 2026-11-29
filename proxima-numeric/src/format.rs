@@ -24,6 +24,7 @@
 //! the config spelling, and [`crate::decode`] the one place a format becomes numbers.
 
 use crate::block_layout::{BlockLayout, Field, Plane};
+use crate::decode::bits_at;
 use crate::dtype::DType;
 use crate::float_layout::FloatLayout;
 use crate::float_layout_codec::SOURCE_LAYOUT;
@@ -81,32 +82,86 @@ pub enum LevelTable {
     },
 }
 
+/// Byte `lane` of a grid entry, lane 0 in the low byte.
+const fn lane_byte(entry: u64, lane: usize) -> u8 {
+    (entry >> (8 * lane)) as u8
+}
+
+/// Whether element `index` is negated: a set bit of the one-bit `sign` plane, or bit `index % 8`
+/// of the table row the plane's index names. `None` when that index is outside the table.
+fn sign_negates(sign: &Plane, table: Option<&[u8]>, index: usize, block: &[u8]) -> Option<bool> {
+    let raw = bits_at(block, sign.address(index), sign.bits);
+    match table {
+        None => Some(raw != 0),
+        Some(rows) => rows
+            .get(raw as usize)
+            .map(|row| (row >> (index % 8)) & 1 == 1),
+    }
+}
+
+/// `numerator * 2^-shift`, negated when `negative`: a division by a power of two, exact in any
+/// binary float, so the caller's float type is inferred and never named here.
+fn dyadic<Out>(numerator: i16, negative: bool, shift: u8) -> Option<Out>
+where
+    Out: From<i16> + From<u16> + core::ops::Div<Output = Out> + core::ops::Neg<Output = Out>,
+{
+    let divisor = Out::from(1_u16.checked_shl(u32::from(shift))?);
+    let magnitude = Out::from(numerator) / divisor;
+    Some(if negative { -magnitude } else { magnitude })
+}
+
 impl LevelTable {
-    /// The level a code stands for, for the arithmetic arms; `None` for a codebook.
+    /// The value `code` stands for at element `index` of `block`, before the block's scale: the
+    /// one value map every `Levels` format is decoded through. A grid reads its lane, sign and
+    /// delta from `block` through the table's own planes, so no arm is a refusal; `None` only
+    /// for a code the table does not name.
     #[must_use]
-    pub const fn level(&self, code: u32) -> Option<f32> {
+    pub fn level(&self, code: u32, index: usize, block: &[u8]) -> Option<f32> {
+        let entry = code as usize;
         match self {
             Self::Linear {
                 count,
                 zero_point,
                 step,
+            } => (code < u32::from(*count))
+                .then(|| (i32::from(*zero_point) + i32::from(*step) * code as i32) as _),
+            Self::Explicit(values) => values.get(entry).map(|level| (*level).into()),
+            Self::SignedGrid {
+                grid,
+                lanes,
+                sign,
+                sign_table,
+                unit_shift,
             } => {
-                if code < *count as u32 {
-                    Some((*zero_point as i32 + *step as i32 * code as i32) as f32)
-                } else {
-                    None
-                }
+                let lane = lane_byte(u64::from(*grid.get(entry)?), index % usize::from(*lanes));
+                let negative = sign_negates(sign, *sign_table, index, block)?;
+                dyadic(i16::from(lane), negative, *unit_shift)
             }
-            Self::Explicit(values) => {
-                if (code as usize) < values.len() {
-                    Some(values[code as usize] as f32)
-                } else {
-                    None
-                }
+            Self::SignedGrid64 {
+                grid,
+                sign,
+                sign_table,
+                unit_shift,
+            } => {
+                let lane = lane_byte(*grid.get(entry)?, index % 8);
+                let negative = sign_negates(sign, *sign_table, index, block)?;
+                dyadic(i16::from(lane), negative, *unit_shift)
             }
-            Self::SignedGrid { .. }
-            | Self::SignedGrid64 { .. }
-            | Self::DeltaGrid { .. } => None,
+            Self::DeltaGrid {
+                grid,
+                delta,
+                delta_shift,
+            } => {
+                let lane = lane_byte(*grid.get(entry)?, index % 8) as i8;
+                let sign = if bits_at(block, delta.address(index), delta.bits) != 0 {
+                    -1
+                } else {
+                    1
+                };
+                let unit = 1_i16.checked_shl(u32::from(*delta_shift))?;
+                let numerator = i16::from(lane).checked_mul(unit)?.checked_add(sign)?;
+                dyadic(numerator, false, *delta_shift)
+            }
         }
     }
 
@@ -127,41 +182,24 @@ impl LevelTable {
     }
 }
 
-/// Where a level-set format's codes live.
-///
-/// Every named format is `Packed`: each carries its exact packing as a [`BlockLayout`]. `Codebook`
-/// is the shape-only arm for a format whose code address is not an affine map of the element
-/// index; no named format uses it today.
-#[expect(
-    clippy::large_enum_variant,
-    reason = "the packed arm is a const block layout description, never heap-allocated and \
-              always reached by reference"
-)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum LevelGeometry {
-    /// An affine code map: the block layout is the exact packing.
-    Packed(BlockLayout),
-    /// A trained codebook: block shape only, because the code address is not affine.
-    Codebook { elements: u16, bytes: u16, scale: Field },
-}
-
-/// A level-set format: block geometry plus the code -> level map.
+/// A level-set format: the exact packing of its codes plus the code -> level map. A format whose
+/// code address a layout cannot describe is not a format of this model.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct LevelFormat {
-    /// Where the codes live.
-    pub geometry: LevelGeometry,
+    /// Where the codes, scales and sub-block terms live.
+    pub layout: BlockLayout,
     /// What a code means.
     pub levels: LevelTable,
 }
 
 impl LevelFormat {
-    /// A level format projected from a [`BlockLayout`]: the geometry is the layout's, the level
+    /// A level format projected from a [`BlockLayout`]: the packing is the layout's, the level
     /// map decides what a code is worth. One source for both, so a packing fix cannot leave the
     /// level-set spelling behind.
     #[must_use]
     pub const fn from_layout(layout: &BlockLayout, levels: LevelTable) -> Self {
         Self {
-            geometry: LevelGeometry::Packed(*layout),
+            layout: *layout,
             levels,
         }
     }
@@ -169,37 +207,25 @@ impl LevelFormat {
     /// Elements one block covers.
     #[must_use]
     pub const fn elements(&self) -> u16 {
-        match &self.geometry {
-            LevelGeometry::Packed(layout) => layout.elements,
-            LevelGeometry::Codebook { elements, .. } => *elements,
-        }
+        self.layout.elements
     }
 
     /// Bytes one block occupies, scale included.
     #[must_use]
     pub const fn bytes(&self) -> u16 {
-        match &self.geometry {
-            LevelGeometry::Packed(layout) => layout.block_bytes,
-            LevelGeometry::Codebook { bytes, .. } => *bytes,
-        }
+        self.layout.block_bytes
     }
 
     /// The block scale and where it lives.
     #[must_use]
     pub const fn scale(&self) -> Field {
-        match &self.geometry {
-            LevelGeometry::Packed(layout) => layout.scale,
-            LevelGeometry::Codebook { scale, .. } => *scale,
-        }
+        self.layout.scale
     }
 
-    /// The exact packing, for the affine formats.
+    /// The exact packing.
     #[must_use]
-    pub const fn packing(&self) -> Option<BlockLayout> {
-        match &self.geometry {
-            LevelGeometry::Packed(layout) => Some(*layout),
-            LevelGeometry::Codebook { .. } => None,
-        }
+    pub const fn packing(&self) -> BlockLayout {
+        self.layout
     }
 
     /// The linear ladder a block layout's own affine code map describes.
@@ -290,24 +316,18 @@ const fn byte_gcd(width: u16) -> u16 {
 }
 
 impl NumericFormat {
-    /// Elements one block covers; 1 for a scalar.
+    /// Elements one block covers: the scalar's smallest whole-byte storage unit, so 1 for a
+    /// byte-aligned scalar and 2 for a four-bit one; the same definition as [`Self::packed_elements`].
     #[must_use]
     pub const fn elements_per_block(&self) -> u16 {
-        match self {
-            Self::Scalar(_) => 1,
-            Self::Block(layout) => layout.elements,
-            Self::Levels(levels) => levels.elements(),
-        }
+        self.packed_elements()
     }
 
-    /// Bytes one block occupies; whole bytes of the scalar for a scalar format.
+    /// Bytes one block occupies; the sibling of [`Self::elements_per_block`], the same definition
+    /// as [`Self::packed_bytes`].
     #[must_use]
     pub const fn bytes_per_block(&self) -> u16 {
-        match self {
-            Self::Scalar(layout) => layout.width().div_ceil(8) as u16,
-            Self::Block(layout) => layout.block_bytes,
-            Self::Levels(levels) => levels.bytes(),
-        }
+        self.packed_bytes()
     }
 
     /// Bytes `elements` values occupy packed in this format, `None` unless `elements` is a whole
@@ -382,21 +402,22 @@ impl NumericFormat {
         match self {
             Self::Scalar(_) => None,
             Self::Block(layout) => Some(*layout),
-            Self::Levels(levels) => match levels.packing() {
-                Some(layout) => match (levels.levels, LevelFormat::ladder(&layout)) {
-                    (
-                        LevelTable::Linear { count, zero_point, step },
-                        LevelTable::Linear {
-                            count: own_count,
-                            zero_point: own_zero_point,
-                            step: own_step,
-                        },
-                    ) if count == own_count && zero_point == own_zero_point && step == own_step => {
-                        Some(layout)
-                    }
-                    _ => None,
-                },
-                None => None,
+            Self::Levels(levels) => match (levels.levels, LevelFormat::ladder(&levels.layout)) {
+                (
+                    LevelTable::Linear {
+                        count,
+                        zero_point,
+                        step,
+                    },
+                    LevelTable::Linear {
+                        count: own_count,
+                        zero_point: own_zero_point,
+                        step: own_step,
+                    },
+                ) if count == own_count && zero_point == own_zero_point && step == own_step => {
+                    Some(levels.layout)
+                }
+                _ => None,
             },
         }
     }
@@ -407,10 +428,7 @@ impl NumericFormat {
         match self {
             Self::Scalar(layout) => Some(*layout),
             Self::Block(layout) => Some(layout.element.code),
-            Self::Levels(levels) => match &levels.geometry {
-                LevelGeometry::Packed(layout) => Some(layout.element.code),
-                LevelGeometry::Codebook { .. } => None,
-            },
+            Self::Levels(levels) => Some(levels.layout.element.code),
         }
     }
 
@@ -427,7 +445,8 @@ impl NumericFormat {
             && layout.scale.layout == FloatLayout::F16
             && layout.min.is_none()
             && layout.sub.is_none()
-            && (0..layout.runs()).all(|run| layout.run_code_byte(run) >= layout.run_scale_byte(run) + 4)
+            && (0..layout.runs())
+                .all(|run| layout.run_code_byte(run) >= layout.run_scale_byte(run) + 4)
     }
 
     /// Elements that share the smallest whole-byte storage unit: 2 for a four-bit scalar (two
@@ -551,7 +570,9 @@ impl NumericFormat {
 
     /// Every named format, wire-tagged first then untagged.
     pub fn every() -> impl Iterator<Item = Self> {
-        Self::ALL.into_iter().chain(Self::UNTAGGED.into_iter().map(|(format, _)| format))
+        Self::ALL
+            .into_iter()
+            .chain(Self::UNTAGGED.into_iter().map(|(format, _)| format))
     }
 
     /// The `Debug` spelling of a named format, wire-tagged or untagged; `None` for a layout this
@@ -647,13 +668,15 @@ impl NumericFormat {
     pub const BOOL_NAME: &'static str = "bool";
 
     /// Spellings [`Self::from_name`] also accepts, beside [`Self::NAMES`]: the ggml / llama.cpp
-    /// `--cache-type-k` short names for the three scalar types they spell differently. The
-    /// block types (`q8_0`, `q4_0`, `iq4_nl`, ...) already share their ggml spelling in
+    /// `--cache-type-k` short names for the three scalar types they spell differently, and `bf8`,
+    /// the short spelling of the 8-bit brain float the cached-attention K/V selector has always
+    /// taken. The block types (`q8_0`, `q4_0`, `iq4_nl`, ...) already share their ggml spelling in
     /// [`Self::NAMES`]. [`Self::name`] never returns these.
-    pub const ALIASES: [(&'static str, Self); 3] = [
+    pub const ALIASES: [(&'static str, Self); 4] = [
         ("f32", Self::Float32),
         ("f16", Self::Float16),
         ("bf16", Self::BFloat16),
+        ("bf8", Self::BFloat8),
     ];
 
     /// The format a name denotes: a canonical name from [`Self::NAMES`], `bool`, a name in
@@ -930,7 +953,9 @@ impl NumericFormat {
 enum Spelling {
     Name(alloc::string::String),
     // boxed because the 592-byte block variant would size every spelling; config load is cold
-    Block { block: alloc::boxed::Box<BlockLayout> },
+    Block {
+        block: alloc::boxed::Box<BlockLayout>,
+    },
     Scalar(FloatLayout),
 }
 
@@ -945,12 +970,18 @@ impl serde::Serialize for NumericFormat {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         // a name that resolves to a different format (a scalar layout's own name can equal a block
         // format's) is not this format's spelling, so the description is written instead
-        let spelled = self.name().filter(|name| NumericFormat::from_name(name) == Some(*self));
+        let spelled = self
+            .name()
+            .filter(|name| NumericFormat::from_name(name) == Some(*self));
         match (spelled, self) {
             (Some(name), _) => serializer.serialize_str(name),
             (None, Self::Scalar(layout)) => serde::Serialize::serialize(layout, serializer),
-            (None, Self::Block(layout)) => serde::Serialize::serialize(&BlockSpelling { block: layout }, serializer),
-            (None, Self::Levels(_)) => Err(serde::ser::Error::custom("an unnamed level format has no description spelling")),
+            (None, Self::Block(layout)) => {
+                serde::Serialize::serialize(&BlockSpelling { block: layout }, serializer)
+            }
+            (None, Self::Levels(_)) => Err(serde::ser::Error::custom(
+                "an unnamed level format has no description spelling",
+            )),
         }
     }
 }
@@ -1031,9 +1062,14 @@ mod tests {
 
     #[test]
     fn the_quantized_activation_shape_selects_exactly_the_two_q8_1_layouts_among_all_formats() {
-        let selected: Vec<NumericFormat> =
-            NumericFormat::ALL.into_iter().filter(NumericFormat::is_quantized_activation).collect();
-        assert_eq!(selected, vec![NumericFormat::Q8_1, NumericFormat::Q8_1Grouped]);
+        let selected: Vec<NumericFormat> = NumericFormat::ALL
+            .into_iter()
+            .filter(NumericFormat::is_quantized_activation)
+            .collect();
+        assert_eq!(
+            selected,
+            vec![NumericFormat::Q8_1, NumericFormat::Q8_1Grouped]
+        );
         assert!(!NumericFormat::Mxfp4.is_quantized_activation());
         assert!(!NumericFormat::Q8_0.is_quantized_activation());
     }
@@ -1047,13 +1083,19 @@ mod tests {
 
     #[test]
     fn element_count_inverts_packed_len_for_every_format_on_whole_blocks() {
-        let formats = NumericFormat::ALL.into_iter().chain(NumericFormat::UNTAGGED.map(|(format, _)| format));
+        let formats = NumericFormat::ALL
+            .into_iter()
+            .chain(NumericFormat::UNTAGGED.map(|(format, _)| format));
         for format in formats {
             let block = usize::from(format.packed_elements());
             for blocks in [0_usize, 1, 7, 64] {
                 let elements = blocks * block;
                 let bytes = format.packed_len(elements).expect("whole blocks pack");
-                assert_eq!(format.element_count(bytes), Some(elements), "{format:?} at {blocks} blocks");
+                assert_eq!(
+                    format.element_count(bytes),
+                    Some(elements),
+                    "{format:?} at {blocks} blocks"
+                );
             }
         }
     }
@@ -1095,7 +1137,10 @@ mod tests {
             );
         }
         assert_eq!(std::format!("{:?}", NumericFormat::Float32), "Float32");
-        assert_eq!(NumericFormat::Float32, DType::FLOAT32.format().expect("f32 is numeric"));
+        assert_eq!(
+            NumericFormat::Float32,
+            DType::FLOAT32.format().expect("f32 is numeric")
+        );
     }
 
     #[test]
@@ -1134,14 +1179,15 @@ mod tests {
 
     #[test]
     fn every_float_layout_constant_is_reachable_as_a_scalar_format() {
-        assert_eq!(FLOAT_LAYOUT_CONSTANTS.len(), 30, "pinned: declared float layouts");
+        assert_eq!(
+            FLOAT_LAYOUT_CONSTANTS.len(),
+            30,
+            "pinned: declared float layouts"
+        );
         for layout in FLOAT_LAYOUT_CONSTANTS {
             let format = NumericFormat::Scalar(layout);
-            assert_eq!(format.elements_per_block(), 1);
-            assert_eq!(
-                usize::from(format.bytes_per_block()),
-                usize::from(layout.width().div_ceil(8))
-            );
+            assert_eq!(format.elements_per_block(), format.packed_elements());
+            assert_eq!(format.bytes_per_block(), format.packed_bytes());
         }
     }
 
@@ -1159,11 +1205,19 @@ mod tests {
 
     #[test]
     fn the_format_table_is_total_pinned_and_ordered_by_wire_tag() {
-        assert_eq!(NumericFormat::ALL.len(), 36, "pinned: every codec is one format");
+        assert_eq!(
+            NumericFormat::ALL.len(),
+            36,
+            "pinned: every codec is one format"
+        );
         assert_eq!(NumericFormat::NAMES.len(), NumericFormat::ALL.len());
 
         for (index, format) in NumericFormat::ALL.iter().enumerate() {
-            assert_eq!(format.tag(), Some(index as u8), "{format:?} carries tag {index}");
+            assert_eq!(
+                format.tag(),
+                Some(index as u8),
+                "{format:?} carries tag {index}"
+            );
             assert_eq!(NumericFormat::from_tag(index as u8), Some(*format));
         }
         assert_eq!(NumericFormat::from_tag(36), None);
@@ -1184,7 +1238,11 @@ mod tests {
             ("iq4_nl", NumericFormat::Iq4Nl),
         ];
         for (spelling, expected) in cases {
-            assert_eq!(NumericFormat::from_name(spelling), Some(expected), "{spelling}");
+            assert_eq!(
+                NumericFormat::from_name(spelling),
+                Some(expected),
+                "{spelling}"
+            );
         }
     }
 
@@ -1192,13 +1250,23 @@ mod tests {
     fn aliases_never_come_back_from_name_and_every_pre_existing_name_still_resolves() {
         for (alias, format) in NumericFormat::ALIASES {
             assert_ne!(format.name(), Some(alias), "{alias} must stay an alias");
-            assert!(!NumericFormat::NAMES.contains(&alias), "{alias} duplicates a canonical name");
+            assert!(
+                !NumericFormat::NAMES.contains(&alias),
+                "{alias} duplicates a canonical name"
+            );
         }
         for (index, name) in NumericFormat::NAMES.iter().enumerate() {
-            assert_eq!(NumericFormat::from_name(name), Some(NumericFormat::ALL[index]), "{name}");
+            assert_eq!(
+                NumericFormat::from_name(name),
+                Some(NumericFormat::ALL[index]),
+                "{name}"
+            );
         }
         assert_eq!(NumericFormat::from_name("bool"), Some(NumericFormat::Bool));
-        assert_eq!(NumericFormat::from_name("float32"), Some(NumericFormat::Float32));
+        assert_eq!(
+            NumericFormat::from_name("float32"),
+            Some(NumericFormat::Float32)
+        );
         assert_eq!(NumericFormat::from_name("q9_9"), None);
     }
 
@@ -1218,7 +1286,16 @@ mod tests {
 
     /// The element widths of the PROXNUM-109 sweep as (exponent bits, mantissa bits): none has a name.
     #[cfg(feature = "config")]
-    const SWEEP_ELEMENT_SPLITS: [(u8, u8); 8] = [(2, 1), (3, 0), (1, 2), (3, 2), (2, 3), (4, 1), (4, 3), (5, 2)];
+    const SWEEP_ELEMENT_SPLITS: [(u8, u8); 8] = [
+        (2, 1),
+        (3, 0),
+        (1, 2),
+        (3, 2),
+        (2, 3),
+        (4, 1),
+        (4, 3),
+        (5, 2),
+    ];
 
     #[cfg(feature = "config")]
     fn sweep_element(exponent_bits: u8, mantissa_bits: u8) -> NumericFormat {
@@ -1238,7 +1315,8 @@ mod tests {
         for (exponent_bits, mantissa_bits) in SWEEP_ELEMENT_SPLITS {
             let format = sweep_element(exponent_bits, mantissa_bits);
             let encoded = serde_json::to_string(&format).expect("a scalar description serializes");
-            let decoded: NumericFormat = serde_json::from_str(&encoded).expect("its description deserializes");
+            let decoded: NumericFormat =
+                serde_json::from_str(&encoded).expect("its description deserializes");
             assert_eq!(decoded, format, "{encoded}");
         }
     }
@@ -1265,7 +1343,8 @@ mod tests {
         let format = NumericFormat::Block(layout);
         assert_eq!(format.name(), None);
         let encoded = serde_json::to_string(&format).expect("a block description serializes");
-        let decoded: NumericFormat = serde_json::from_str(&encoded).expect("its description deserializes");
+        let decoded: NumericFormat =
+            serde_json::from_str(&encoded).expect("its description deserializes");
         assert_eq!(decoded, format);
     }
 
@@ -1279,7 +1358,8 @@ mod tests {
     #[cfg(feature = "config")]
     #[test]
     fn deserializing_an_unknown_name_fails_naming_the_input() {
-        let error = serde_json::from_str::<NumericFormat>("\"q9_9\"").expect_err("q9_9 is not a format");
+        let error =
+            serde_json::from_str::<NumericFormat>("\"q9_9\"").expect_err("q9_9 is not a format");
         assert!(error.to_string().contains("q9_9"), "{error}");
     }
 
@@ -1370,24 +1450,30 @@ mod tests {
         let NumericFormat::Levels(q1) = NumericFormat::Q1_0 else {
             panic!("q1_0 is a level format");
         };
-        assert_eq!(q1.levels.level(0), Some(-1.0));
-        assert_eq!(q1.levels.level(1), Some(1.0));
-        assert_eq!(q1.levels.level(2), None, "q1_0 has two levels");
+        assert_eq!(q1.levels.level(0, 0, &[]), Some(-1.0));
+        assert_eq!(q1.levels.level(1, 0, &[]), Some(1.0));
+        assert_eq!(q1.levels.level(2, 0, &[]), None, "q1_0 has two levels");
 
         let NumericFormat::Levels(q2) = NumericFormat::Q2_0 else {
             panic!("q2_0 is a level format");
         };
         assert_eq!(
-            (0..4).map(|code| q2.levels.level(code)).collect::<std::vec::Vec<_>>(),
+            (0..4)
+                .map(|code| q2.levels.level(code, 0, &[]))
+                .collect::<std::vec::Vec<_>>(),
             std::vec![Some(-1.0), Some(0.0), Some(1.0), Some(2.0)]
         );
 
         let NumericFormat::Levels(iq4) = NumericFormat::Iq4Nl else {
             panic!("iq4_nl is a level format");
         };
-        assert_eq!(iq4.levels.level(0), Some(-127.0));
-        assert_eq!(iq4.levels.level(15), Some(113.0));
-        assert_ne!(iq4.levels.level(8), Some(0.0), "the ladder is non-linear");
+        assert_eq!(iq4.levels.level(0, 0, &[]), Some(-127.0));
+        assert_eq!(iq4.levels.level(15, 0, &[]), Some(113.0));
+        assert_ne!(
+            iq4.levels.level(8, 0, &[]),
+            Some(0.0),
+            "the ladder is non-linear"
+        );
     }
 
     #[test]
@@ -1418,7 +1504,11 @@ mod tests {
         for (dtype, format) in twins {
             assert_eq!(dtype.numeric_format(), format, "{dtype:?}");
             assert_eq!(format.to_dtype(), Some(dtype), "{dtype:?}");
-            assert_eq!(format.size_bytes(), dtype.size_bytes(), "{dtype:?} size_bytes");
+            assert_eq!(
+                format.size_bytes(),
+                dtype.size_bytes(),
+                "{dtype:?} size_bytes"
+            );
             assert_eq!(format.bits(), dtype.bits(), "{dtype:?} bits");
             assert_eq!(format.is_float(), dtype.is_float(), "{dtype:?} is_float");
             assert_eq!(
@@ -1426,7 +1516,11 @@ mod tests {
                 dtype.accumulates_in_place(),
                 "{dtype:?} accumulates_in_place"
             );
-            assert_eq!(format.is_integer(), dtype.is_integer(), "{dtype:?} is_integer");
+            assert_eq!(
+                format.is_integer(),
+                dtype.is_integer(),
+                "{dtype:?} is_integer"
+            );
             assert_eq!(
                 format.is_signed_integer(),
                 dtype.is_signed_integer(),
@@ -1441,11 +1535,7 @@ mod tests {
         let NumericFormat::Levels(mut levels) = NumericFormat::Bool else {
             panic!("bool is a level format");
         };
-        let LevelGeometry::Packed(mut layout) = levels.geometry else {
-            panic!("bool is a packed ladder");
-        };
-        layout.element.low.base_bits = 7;
-        levels.geometry = LevelGeometry::Packed(layout);
+        levels.layout.element.low.base_bits = 7;
         let shifted = NumericFormat::Levels(levels);
 
         assert!(NumericFormat::Bool.is_bool() && !shifted.is_bool());
@@ -1488,7 +1578,11 @@ mod tests {
         let mut padded = [9.0_f32; 1];
         crate::decode_blocks(&NumericFormat::Bool, &[0b11_u8], &mut padded)
             .expect("a bool byte decodes as one block");
-        assert_eq!(padded, [1.0], "the code is bit 0; the seven padding bits are not read");
+        assert_eq!(
+            padded,
+            [1.0],
+            "the code is bit 0; the seven padding bits are not read"
+        );
     }
 
     #[test]
@@ -1584,8 +1678,10 @@ mod workspace_tests {
             let name = entry.file_name();
             let name = name.to_string_lossy();
             if path.is_dir() {
-                if matches!(name.as_ref(), "target" | ".git" | "node_modules" | "proxima-numeric")
-                {
+                if matches!(
+                    name.as_ref(),
+                    "target" | ".git" | "node_modules" | "proxima-numeric"
+                ) {
                     continue;
                 }
                 rust_files(&path, found);

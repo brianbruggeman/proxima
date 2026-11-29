@@ -15,10 +15,35 @@
 //! arithmetic. The per-format routines in `proxima-gguf::quant::*` are the incumbents this walker
 //! is checked against bit for bit.
 
-use crate::block_layout::{BlockLayout, Coded, Field, Plane};
+use crate::block_layout::{BlockLayout, Coded, Plane};
+#[cfg(test)]
+use crate::block_layout::{Field, PlaneCursor};
 use crate::error::NumericError;
+use crate::float_layout::FloatLayout;
 use crate::float_layout_codec;
-use crate::format::{LevelFormat, LevelGeometry, LevelTable, NumericFormat};
+use crate::decode_plan::{
+    DecodePlan, LaneOps, decode_block as decode_planned_block,
+};
+#[cfg(test)]
+use crate::decode_plan::{affine_with, field_with};
+use crate::format::{LevelTable, NumericFormat};
+#[cfg(test)]
+use crate::fused;
+
+// The host's one element operations: the shared codec and the shared fused rule. The element type
+// is inferred from those function items, so the call site's output slice fixes it and no scalar
+// is spelled here.
+macro_rules! host_ops {
+    () => {
+        LaneOps {
+            decode: float_layout_codec::decode,
+            from_int: |value: i32| value as _,
+            mul_add: crate::fused::mul_add,
+            min_term: crate::fused::min_term,
+            scaled_sub: crate::fused::scaled_sub,
+        }
+    };
+}
 
 /// Decode one scalar of `format` from the first `bytes_per_block` bytes of `bytes`.
 ///
@@ -88,41 +113,29 @@ pub fn encode_scalar(
 ///
 /// # Errors
 /// [`NumericError::BlockSizeMismatch`], [`NumericError::OutputSizeMismatch`],
-/// [`NumericError::NoDecoder`] for a codebook format, [`NumericError::LevelOutOfTable`] for a code
+/// [`NumericError::LevelOutOfTable`] for a code
 /// outside the ladder, and [`NumericError::WidthUnsupported`] / [`NumericError::LayoutUnsupported`]
 /// for a scalar outside the codec's domain.
-pub fn decode_block(
+pub fn decode_block<Real, Decode, FromInt, MulAdd, MinTerm, ScaledSub>(
     format: &NumericFormat,
     block: &[u8],
-    out: &mut [f32],
-) -> Result<(), NumericError> {
-    let expected_bytes = usize::from(format.bytes_per_block());
-    if block.len() != expected_bytes {
-        return Err(NumericError::BlockSizeMismatch {
-            format: format_name(format),
-            found: block.len(),
-            expected: expected_bytes,
-        });
-    }
-    let expected_values = usize::from(format.elements_per_block());
-    if out.len() != expected_values {
-        return Err(NumericError::OutputSizeMismatch {
-            found: out.len(),
-            expected: expected_values,
-        });
-    }
-    match format {
-        NumericFormat::Scalar(layout) => {
-            float_layout_codec::layout_supported(layout)?;
-            out[0] = float_layout_codec::decode(le_code(block), *layout);
-            Ok(())
-        }
-        NumericFormat::Block(layout) => {
-            decode_layout_block(layout, block, out);
-            Ok(())
-        }
-        NumericFormat::Levels(levels) => decode_levels_block(levels, format_name(format), block, out),
-    }
+    out: &mut [Real],
+    ops: &LaneOps<Decode, FromInt, MulAdd, MinTerm, ScaledSub>,
+) -> Result<(), NumericError>
+where
+    Real: Copy
+        + core::ops::Mul<Output = Real>
+        + core::ops::Sub<Output = Real>
+        + core::ops::Neg<Output = Real>
+        + core::ops::Div<Output = Real>,
+    Decode: Fn(u32, FloatLayout) -> Real,
+    FromInt: Fn(i32) -> Real,
+    MulAdd: Fn(Real, Real, Real) -> Real,
+    MinTerm: Fn(Real, Real) -> Real,
+    ScaledSub: Fn(Real, Real, Real) -> Real,
+{
+    let plan = DecodePlan::new(format, |_| true)?;
+    decode_planned_block(&plan, block, out, ops)
 }
 
 /// Decode a whole payload of `format` into caller-owned storage. Returns the block count.
@@ -140,9 +153,9 @@ pub fn decode_blocks(
     if let NumericFormat::Scalar(layout) = format {
         float_layout_codec::decode_slice(layout, data, out)
             .map_err(|fault| fault.into_error(layout, format_name(format)))?;
-        return Ok(out.len());
+        return Ok(out.len().checked_div(usize::from(format.packed_elements())).unwrap_or(0));
     }
-    geometry_fits(format)?;
+    let plan = DecodePlan::new(format, |_| true)?;
     let block_bytes = usize::from(format.bytes_per_block());
     if block_bytes == 0 || !data.len().is_multiple_of(block_bytes) {
         return Err(NumericError::InputNotBlockMultiple {
@@ -160,34 +173,32 @@ pub fn decode_blocks(
             expected,
         });
     }
+    let ops = host_ops!();
     for (block, chunk) in data
         .chunks_exact(block_bytes)
         .zip(out.chunks_exact_mut(elements))
     {
-        decode_block(format, block, chunk)?;
+        decode_planned_block(&plan, block, chunk, &ops)?;
     }
     Ok(block_count)
 }
 
 /// The name an error carries. Cold by construction: every caller is an error arm.
-fn format_name(format: &NumericFormat) -> &'static str {
+pub(crate) fn format_name(format: &NumericFormat) -> &'static str {
     format.name().unwrap_or("unnamed")
 }
 
-fn le_code(bytes: &[u8]) -> u32 {
-    bytes
-        .iter()
-        .enumerate()
-        .fold(0u32, |code, (byte, value)| {
-            code | (u32::from(*value) << (8 * byte))
-        })
+pub(crate) fn le_code(bytes: &[u8]) -> u32 {
+    bytes.iter().enumerate().fold(0u32, |code, (byte, value)| {
+        code | (u32::from(*value) << (8 * byte))
+    })
 }
 
-const MAX_SUB_BLOCKS: usize = 32;
+pub(crate) const MAX_SUB_BLOCKS: usize = 32;
 
 /// The bits at `bit_address`, `bits` wide, little-endian within the byte run it spans. Unlike a
 /// single-byte read this spans byte boundaries, which is what a six-bit field needs.
-fn bits_at(block: &[u8], bit_address: usize, bits: u8) -> u32 {
+pub(crate) fn bits_at(block: &[u8], bit_address: usize, bits: u8) -> u32 {
     let mut value = 0u32;
     let mut read = 0u32;
     while read < u32::from(bits) {
@@ -208,7 +219,7 @@ const fn mask(bits: u8) -> u32 {
 }
 
 /// `code` assembled from the coded's planes at element `index`.
-fn code_at(coded: &Coded, index: usize, block: &[u8]) -> u32 {
+pub(crate) fn code_at(coded: &Coded, index: usize, block: &[u8]) -> u32 {
     if coded.packed_radix > 1 {
         return packed_radix_code(coded, index, block);
     }
@@ -219,7 +230,7 @@ fn code_at(coded: &Coded, index: usize, block: &[u8]) -> u32 {
     }
 }
 
-fn packed_radix_code(coded: &Coded, index: usize, block: &[u8]) -> u32 {
+pub(crate) fn packed_radix_code(coded: &Coded, index: usize, block: &[u8]) -> u32 {
     let mut region_index = 0;
     while region_index < usize::from(coded.region_count) {
         let region = &coded.regions[region_index];
@@ -255,132 +266,154 @@ fn packed_radix_code(coded: &Coded, index: usize, block: &[u8]) -> u32 {
     0
 }
 
-fn field_value(field: &Field, block: &[u8]) -> f32 {
-    if field.layout.width() == 0 {
-        return 1.0;
-    }
-    let offset = usize::from(field.byte_offset);
-    let bytes = usize::from(field.layout.width()).div_ceil(8);
-    float_layout_codec::decode(le_code(&block[offset..offset + bytes]), field.layout)
+/// A scattered field's code: piece `j` at `pieces.address(j)`, low bits first.
+pub(crate) fn pieces_code(pieces: &Plane, width: usize, block: &[u8]) -> u32 {
+    let piece_bits = usize::from(pieces.bits);
+    (0..width / piece_bits).fold(0, |code, piece| {
+        code | (bits_at(block, pieces.address(piece), pieces.bits) << (piece * piece_bits))
+    })
 }
 
-fn sub_value(coded: &Coded, multiplier: i16, sub_block: usize, block: &[u8]) -> f32 {
-    float_layout_codec::decode(code_at(coded, sub_block, block), coded.code) * f32::from(multiplier)
-        - f32::from(coded.bias)
+/// The K-format shape: a per-sub-block min the dequantizer subtracts (`scale * code - min * sub_min`),
+/// which llama.cpp's compiler contracts through [`fused::scaled_sub`] and [`fused::min_term`].
+pub(crate) fn subtracts_min(layout: &BlockLayout) -> bool {
+    layout.min_multiplier < 0 && layout.sub.is_some_and(|sub| sub.min.is_some())
 }
 
+#[cfg(test)]
 struct Terms {
     scales: [f32; MAX_SUB_BLOCKS],
     mins: [f32; MAX_SUB_BLOCKS],
 }
 
+#[cfg(test)]
 fn terms(layout: &BlockLayout, block: &[u8]) -> Terms {
-    let scale = field_value(&layout.scale, block);
-    let min = layout.min.map(|field| field_value(&field, block));
+    let ops = host_ops!();
+    let scale = field_with(&ops, &layout.scale, block);
+    let min = layout.min.map(|field| field_with(&ops, &field, block));
     let mut terms = Terms {
         scales: [scale; MAX_SUB_BLOCKS],
         mins: [min.unwrap_or(0.0); MAX_SUB_BLOCKS],
     };
     if layout.scale_runs.is_some() {
-        for (run, scale_slot) in terms.scales.iter_mut().enumerate().take(usize::from(layout.runs())) {
+        for (run, scale_slot) in terms
+            .scales
+            .iter_mut()
+            .enumerate()
+            .take(usize::from(layout.runs()))
+        {
             let field = Field {
                 byte_offset: layout.run_scale_byte(run as u16) as u16,
                 ..layout.scale
             };
-            *scale_slot = field_value(&field, block);
+            *scale_slot = field_with(&ops, &field, block);
         }
     }
     if let Some(sub) = &layout.sub {
         for sub_block in 0..usize::from(sub.count).min(MAX_SUB_BLOCKS) {
-            terms.scales[sub_block] = scale * sub_value(&sub.scale, sub.scale_multiplier, sub_block, block);
+            let scale_code = code_at(&sub.scale, sub_block, block);
+            terms.scales[sub_block] =
+                scale * affine_with(&ops, &sub.scale, sub.scale_multiplier, scale_code);
             if let (Some(offset), Some(coded)) = (min, &sub.min) {
-                terms.mins[sub_block] = offset * sub_value(coded, 1, sub_block, block);
+                let sub_min = affine_with(&ops, coded, 1, code_at(coded, sub_block, block));
+                terms.mins[sub_block] = if subtracts_min(layout) {
+                    fused::min_term(offset, sub_min)
+                } else {
+                    offset * sub_min
+                };
             }
         }
     }
     terms
 }
 
-/// One `Block` format's block: codes through their own layout, scaled and biased.
-fn decode_layout_block(layout: &BlockLayout, block: &[u8], out: &mut [f32]) {
-    let terms = terms(layout, block);
-    let span = layout
-        .sub
-        .map_or(usize::from(layout.run_elements()), |sub| {
-            usize::from(layout.elements / sub.count)
-        });
-    let element = &layout.element;
-    let mut low = element.low.cursor();
-    let mut high = element.high.map(|plane| (plane, plane.cursor()));
-    let (multiplier, bias) = (f32::from(layout.multiplier), f32::from(element.bias));
-    let min_multiplier = f32::from(layout.min_multiplier);
-    for (index, slot) in out.iter_mut().enumerate() {
-        let code = if element.packed_radix > 1 {
-            float_layout_codec::decode(packed_radix_code(element, index, block), element.code)
-        } else {
-            let mut raw = bits_at(block, low.address(), element.low.bits);
-            low.advance();
-            if let Some((plane, cursor)) = high.as_mut() {
-                raw |= bits_at(block, cursor.address(), plane.bits) << element.low.bits;
-                cursor.advance();
-            }
-            float_layout_codec::decode(raw, element.code)
-        };
-        let sub_block = index / span;
-        let value = (code * multiplier - bias) * terms.scales[sub_block];
-        *slot = if layout.min.is_some() {
-            value + min_multiplier * terms.mins[sub_block]
-        } else {
-            value
-        };
+/// What a code is worth before the block's scale: the layout's own affine map, or a level table.
+#[cfg(test)]
+#[derive(Clone, Copy)]
+pub(crate) enum ValueMap<'table> {
+    Affine,
+    Levels(&'table LevelTable),
+}
+
+/// Walks a [`Coded`]'s planes element by element, one cursor per plane.
+#[cfg(test)]
+struct CodeCursor<'coded> {
+    coded: &'coded Coded,
+    low: PlaneCursor,
+    high: Option<PlaneCursor>,
+}
+
+#[cfg(test)]
+impl<'coded> CodeCursor<'coded> {
+    fn new(coded: &'coded Coded) -> Self {
+        Self {
+            coded,
+            low: coded.low.cursor(),
+            high: coded.high.map(|plane| plane.cursor()),
+        }
+    }
+
+    fn next_code(&mut self, index: usize, block: &[u8]) -> u32 {
+        if self.coded.packed_radix > 1 {
+            return packed_radix_code(self.coded, index, block);
+        }
+        let mut raw = bits_at(block, self.low.address(), self.coded.low.bits);
+        self.low.advance();
+        if let (Some(cursor), Some(plane)) = (self.high.as_mut(), &self.coded.high) {
+            raw |= bits_at(block, cursor.address(), plane.bits) << self.coded.low.bits;
+            cursor.advance();
+        }
+        raw
     }
 }
 
-/// One `Levels` format's block: codes through an explicit level table, scaled by the block scale.
-fn decode_levels_block(
-    levels: &LevelFormat,
-    name: &'static str,
+/// The one walker: `value(i) = base(code(i), i) * scale(i) + min(i)`. A `Block` format and a
+/// `Levels` format differ only in `map`. A code the table does not name is a typed error.
+#[cfg(test)]
+pub(crate) fn walk(
+    format: &NumericFormat,
+    layout: &BlockLayout,
+    map: ValueMap,
     block: &[u8],
     out: &mut [f32],
 ) -> Result<(), NumericError> {
-    match levels.levels {
-        LevelTable::Linear { .. } | LevelTable::Explicit(_) => {
-            let Some(packing) = levels.packing() else {
-                return Err(NumericError::NoDecoder { format: name });
-            };
-            // this walker scales by the block scale alone; a ladder under sub-block scales
-            // (IQ4_XS) is described, not decoded, here
-            if packing.sub.is_some() || packing.scale.pieces.is_some() {
-                return Err(NumericError::NoDecoder { format: name });
+    let ops = host_ops!();
+    let terms = terms(layout, block);
+    let span = layout
+        .sub
+        .map_or_else(
+            || usize::from(layout.run_elements()),
+            |sub| usize::from(layout.elements / sub.count),
+        );
+    let mut codes = CodeCursor::new(&layout.element);
+    for (index, slot) in out.iter_mut().enumerate() {
+        let code = codes.next_code(index, block);
+        let base = match map {
+            ValueMap::Affine => affine_with(&ops, &layout.element, layout.multiplier, code),
+            ValueMap::Levels(table) => {
+                table
+                    .level(code, index, block)
+                    .ok_or_else(|| NumericError::LevelOutOfTable {
+                        format: format_name(format),
+                        code,
+                    })?
             }
-            let codes = &packing.element;
-            let scale = field_value(&packing.scale, block);
-            let mut low = codes.low.cursor();
-            let mut high = codes.high.map(|plane| (plane, plane.cursor()));
-            for (index, slot) in out.iter_mut().enumerate() {
-                let code = if codes.packed_radix > 1 {
-                    packed_radix_code(codes, index, block)
+        };
+        let sub_block = index / span;
+        let scale = terms.scales[sub_block];
+        *slot = match layout.min {
+            None => base * scale,
+            Some(_) => {
+                let term = f32::from(layout.min_multiplier.unsigned_abs()) * terms.mins[sub_block];
+                if subtracts_min(layout) {
+                    fused::scaled_sub(scale, base, term)
                 } else {
-                    let mut raw = bits_at(block, low.address(), codes.low.bits);
-                    low.advance();
-                    if let Some((plane, cursor)) = high.as_mut() {
-                        raw |= bits_at(block, cursor.address(), plane.bits) << codes.low.bits;
-                        cursor.advance();
-                    }
-                    raw
-                };
-                let level = levels
-                    .levels
-                    .level(code)
-                    .ok_or(NumericError::LevelOutOfTable { format: name, code })?;
-                *slot = level * scale;
+                    fused::mul_add(base, scale, term)
+                }
             }
-            Ok(())
-        }
-        LevelTable::SignedGrid { .. }
-        | LevelTable::SignedGrid64 { .. }
-        | LevelTable::DeltaGrid { .. } => Err(NumericError::NoDecoder { format: name }),
+        };
     }
+    Ok(())
 }
 
 /// The furthest bit a plane reaches across `elements` indexes, for the structural check that a
@@ -416,11 +449,13 @@ pub(crate) fn geometry_fits(format: &NumericFormat) -> Result<(), NumericError> 
             block_geometry_fits(layout).map_err(unsound)?;
             code_layouts_supported(layout)
         }
-        NumericFormat::Levels(levels) => match &levels.geometry {
-            LevelGeometry::Packed(layout) => {
+        NumericFormat::Levels(levels) => {
+            {
+                let layout = &levels.layout;
                 block_geometry_fits(layout).map_err(unsound)?;
                 code_layouts_supported(layout)?;
                 let coded = &layout.element;
+                let bits_in_block = usize::from(layout.block_bytes) * 8;
                 // a packed-radix code names `radix` values regardless of its storage plane width
                 // (`LevelFormat::ladder` derives the count the same way), every other code names
                 // the full width of its planes
@@ -436,11 +471,11 @@ pub(crate) fn geometry_fits(format: &NumericFormat) -> Result<(), NumericError> 
                     LevelTable::Linear { count, .. } if usize::from(count) != code_space => {
                         Err(unsound("a linear ladder whose count is not its code space"))
                     }
-                    LevelTable::Explicit(values) if values.len() != code_space => {
-                        Err(unsound("an explicit ladder whose length is not its code space"))
-                    }
+                    LevelTable::Explicit(values) if values.len() != code_space => Err(unsound(
+                        "an explicit ladder whose length is not its code space",
+                    )),
                     LevelTable::SignedGrid { grid, lanes, .. }
-                        if grid.len() != code_space || lanes == 0 =>
+                        if grid.len() != code_space || lanes == 0 || lanes > 4 =>
                     {
                         Err(unsound("a signed grid whose length is not its code space"))
                     }
@@ -449,24 +484,25 @@ pub(crate) fn geometry_fits(format: &NumericFormat) -> Result<(), NumericError> 
                     {
                         Err(unsound("a byte grid whose length is not its code space"))
                     }
+                    LevelTable::SignedGrid {
+                        sign, sign_table, ..
+                    }
+                    | LevelTable::SignedGrid64 {
+                        sign, sign_table, ..
+                    } if sign_table.is_some_and(|signs| signs.len() < 1 << sign.bits)
+                        || plane_span(&sign, usize::from(layout.elements)) > bits_in_block =>
+                    {
+                        Err(unsound("a sign plane the block or its table cannot hold"))
+                    }
+                    LevelTable::DeltaGrid { delta, .. }
+                        if plane_span(&delta, usize::from(layout.elements)) > bits_in_block =>
+                    {
+                        Err(unsound("a delta plane outside the block"))
+                    }
                     _ => Ok(()),
                 }
             }
-            LevelGeometry::Codebook {
-                elements,
-                bytes,
-                scale,
-            } => {
-                let bits = usize::from(*bytes) * 8;
-                if *elements == 0 || *bytes == 0 {
-                    return Err(unsound("a codebook block with no elements or bytes"));
-                }
-                if usize::from(scale.byte_offset) * 8 + usize::from(scale.layout.width()) > bits {
-                    return Err(unsound("a codebook scale outside its block"));
-                }
-                float_layout_codec::layout_supported(&scale.layout)
-            }
-        },
+        }
     }
 }
 
@@ -549,7 +585,11 @@ fn block_geometry_fits(layout: &BlockLayout) -> Result<(), &'static str> {
     }
     if element.packed_radix > 1 {
         let mut covered = 0usize;
-        for region in element.regions.iter().take(usize::from(element.region_count)) {
+        for region in element
+            .regions
+            .iter()
+            .take(usize::from(element.region_count))
+        {
             if usize::from(region.start) != covered || region.elements == 0 {
                 return Err("packed-radix regions that do not tile the block");
             }
@@ -621,7 +661,11 @@ mod tests {
 
     #[test]
     fn every_executable_scalar_layout_round_trips_its_own_codes_bit_exactly() {
-        assert_eq!(EXECUTABLE_LAYOUTS.len(), 24, "pinned: executed scalar layouts");
+        assert_eq!(
+            EXECUTABLE_LAYOUTS.len(),
+            24,
+            "pinned: executed scalar layouts"
+        );
         let mut tiny_formats = 0;
         for layout in EXECUTABLE_LAYOUTS {
             if layout.width() > 32 {
@@ -695,25 +739,50 @@ mod tests {
         // 1 + 2^-8 is exactly halfway between bf16's 1.0 and its next level 1.0078125.
         let value = 1.0 + f64::from_bits(0) as f32 * 0.0 + 2.0f32.powi(-8);
         assert_eq!(
-            narrow_to_layout(value, FloatLayout::BF16, Rounding::NearestTiesEven, Overflow::Format),
+            narrow_to_layout(
+                value,
+                FloatLayout::BF16,
+                Rounding::NearestTiesEven,
+                Overflow::Format
+            ),
             Ok(1.0)
         );
         assert_eq!(
-            narrow_to_layout(value, FloatLayout::BF16, Rounding::AwayFromZero, Overflow::Format),
+            narrow_to_layout(
+                value,
+                FloatLayout::BF16,
+                Rounding::AwayFromZero,
+                Overflow::Format
+            ),
             Ok(1.007_812_5)
         );
         assert_eq!(
-            narrow_to_layout(value, FloatLayout::BF16, Rounding::TowardZero, Overflow::Format),
+            narrow_to_layout(
+                value,
+                FloatLayout::BF16,
+                Rounding::TowardZero,
+                Overflow::Format
+            ),
             Ok(1.0)
         );
 
         // 1000.0 overflows e5m2's 57344? No: 1000 is in range; use 1e6.
         assert_eq!(
-            narrow_to_layout(1.0e6, FloatLayout::E5M2, Rounding::NearestTiesEven, Overflow::Format),
+            narrow_to_layout(
+                1.0e6,
+                FloatLayout::E5M2,
+                Rounding::NearestTiesEven,
+                Overflow::Format
+            ),
             Ok(f32::INFINITY)
         );
         assert_eq!(
-            narrow_to_layout(1.0e6, FloatLayout::E5M2, Rounding::NearestTiesEven, Overflow::Saturate),
+            narrow_to_layout(
+                1.0e6,
+                FloatLayout::E5M2,
+                Rounding::NearestTiesEven,
+                Overflow::Saturate
+            ),
             Ok(FloatLayout::E5M2.max_normal())
         );
     }
@@ -751,24 +820,25 @@ mod tests {
                             <= bits,
                         "{format:?} scale escapes its block"
                     );
-                    if let Some(packing) = levels.packing() {
-                        let codes = &packing.element;
+                    let codes = &levels.packing().element;
+                    assert!(
+                        plane_span(&codes.low, usize::from(levels.elements())) <= bits,
+                        "{format:?} low plane escapes its block"
+                    );
+                    if let Some(high) = &codes.high {
                         assert!(
-                            plane_span(&codes.low, usize::from(levels.elements())) <= bits,
-                            "{format:?} low plane escapes its block"
+                            plane_span(high, usize::from(levels.elements())) <= bits,
+                            "{format:?} high plane escapes its block"
                         );
-                        if let Some(high) = &codes.high {
-                            assert!(
-                                plane_span(high, usize::from(levels.elements())) <= bits,
-                                "{format:?} high plane escapes its block"
-                            );
-                        }
                     }
                     checked += 1;
                 }
             }
         }
-        assert_eq!(checked, 31, "pinned: non-scalar formats with a checked block");
+        assert_eq!(
+            checked, 31,
+            "pinned: non-scalar formats with a checked block"
+        );
     }
 
     fn assert_block_inside(layout: &BlockLayout, bits: usize, format: NumericFormat) {
@@ -789,7 +859,12 @@ mod tests {
             );
         }
         if let Some(sub) = &layout.sub {
-            for region in sub.scale.regions.iter().take(usize::from(sub.scale.region_count)) {
+            for region in sub
+                .scale
+                .regions
+                .iter()
+                .take(usize::from(sub.scale.region_count))
+            {
                 assert!(
                     plane_span(&region.source, usize::from(sub.count)) <= bits,
                     "{format:?} sub-block region escapes its block"
@@ -808,12 +883,8 @@ mod tests {
             count: 4,
             stride_bytes: 64,
         });
-        let error = decode_blocks(
-            &NumericFormat::Block(lying),
-            &[0_u8; 144],
-            &mut [0.0; 128],
-        )
-        .expect_err("a scale run outside the block is unsound");
+        let error = decode_blocks(&NumericFormat::Block(lying), &[0_u8; 144], &mut [0.0; 128])
+            .expect_err("a scale run outside the block is unsound");
         assert!(
             matches!(error, NumericError::InvalidGeometry { .. }),
             "{error:?}"
@@ -840,12 +911,45 @@ mod tests {
         );
     }
 
+    /// A deterministic block: splitmix bytes, so every code, sign, delta and scale field is
+    /// exercised, including the pieces of a scattered scale.
+    fn deterministic_block(format: &NumericFormat, seed: u64) -> std::vec::Vec<u8> {
+        let mut generator = SplitMix(seed);
+        (0..format.bytes_per_block())
+            .map(|_| generator.next() as u8)
+            .collect()
+    }
+
     #[test]
-    fn a_codebook_without_its_table_refuses_rather_than_guessing() {
-        let mut out = [0.0_f32; 256];
-        assert_eq!(
-            decode_blocks(&NumericFormat::Iq1S, &[0_u8; 50], &mut out),
-            Err(NumericError::NoDecoder { format: "iq1_s" })
+    fn every_format_the_model_names_decodes_a_block() {
+        let mut decoded = 0;
+        for format in NumericFormat::every() {
+            let block = deterministic_block(&format, 0x5eed + decoded as u64);
+            let mut out = std::vec![0.0; usize::from(format.elements_per_block())];
+            decode_blocks(&format, &block, &mut out)
+                .unwrap_or_else(|error| panic!("{format:?} must decode a block: {error:?}"));
+            decoded += 1;
+        }
+        assert_eq!(decoded, NumericFormat::every().count());
+        assert_eq!(decoded, 38, "pinned: 36 wire-tagged formats and 2 untagged");
+    }
+
+    #[test]
+    fn a_level_format_reads_every_scattered_scale_piece_and_sub_block_scale() {
+        let format = NumericFormat::Iq1M;
+        let zero = std::vec![0_u8; usize::from(format.bytes_per_block())];
+        let mut quiet = std::vec![0.0; usize::from(format.elements_per_block())];
+        decode_blocks(&format, &zero, &mut quiet).expect("iq1_m decodes a zero block");
+        assert!(
+            quiet.iter().all(|value| *value == 0.0),
+            "a zero scale scales everything to zero"
+        );
+        let block = deterministic_block(&format, 7);
+        let mut loud = std::vec![0.0; usize::from(format.elements_per_block())];
+        decode_blocks(&format, &block, &mut loud).expect("iq1_m decodes a random block");
+        assert!(
+            loud.iter().any(|value| *value != 0.0),
+            "pieces assemble a non-zero scale"
         );
     }
 
@@ -856,7 +960,7 @@ mod tests {
         block[..2].copy_from_slice(&(scale as u16).to_le_bytes());
         block[2] = 0xf0;
         let mut out = [0.0_f32; 32];
-        decode_block(&NumericFormat::Q4_0, &block, &mut out).expect("q4_0 decodes");
+        decode_blocks(&NumericFormat::Q4_0, &block, &mut out).expect("q4_0 decodes");
         assert_eq!(out[0], -4.0, "low nibble 0 is level -8 at 0.5 scale");
         assert_eq!(out[16], 3.5, "high nibble 15 is level 7 at 0.5 scale");
     }
@@ -872,7 +976,7 @@ mod tests {
         block[..2].copy_from_slice(&0x3c00_u16.to_le_bytes());
         block[2..5].copy_from_slice(&[0x00, 0xf3, 0xb1]);
         let mut out = [0.0_f32; 32];
-        decode_block(&NumericFormat::Fp6E3M2, &block, &mut out).expect("one fp6 block decodes");
+        decode_blocks(&NumericFormat::Fp6E3M2, &block, &mut out).expect("one fp6 block decodes");
         assert_eq!(&out[..5], &[0.0, 1.0, 28.0, -1.0, 0.0]);
         assert_eq!(out[5..], [0.0; 27]);
     }
@@ -886,9 +990,12 @@ mod tests {
         block[0] = 127;
         block[1] = 0x20;
         let mut out = [0.0_f32; 32];
-        decode_block(&NumericFormat::Mxfp4, &block, &mut out).expect("one mxfp4 block decodes");
+        decode_blocks(&NumericFormat::Mxfp4, &block, &mut out).expect("one mxfp4 block decodes");
         assert_eq!(out[0], 0.0, "low nibble of the first byte is level 0");
-        assert_eq!(out[16], 1.0, "high nibble of the first byte is code 2, i.e. 1.0");
+        assert_eq!(
+            out[16], 1.0,
+            "high nibble of the first byte is code 2, i.e. 1.0"
+        );
         assert_eq!(out[1], 0.0);
     }
 
@@ -903,10 +1010,16 @@ mod tests {
         block[4] = 0x20;
         block[12] = 0x02;
         let mut out = [0.0_f32; 64];
-        decode_block(&NumericFormat::Nvfp4, &block, &mut out).expect("one nvfp4 block decodes");
+        decode_blocks(&NumericFormat::Nvfp4, &block, &mut out).expect("one nvfp4 block decodes");
         assert_eq!(out[0], 0.0);
-        assert_eq!(out[8], 1.0, "high nibble of byte 0 is element 8 of the first run");
-        assert_eq!(out[16], 1.0, "byte 8 starts the second run, so its low nibble is element 16");
+        assert_eq!(
+            out[8], 1.0,
+            "high nibble of byte 0 is element 8 of the first run"
+        );
+        assert_eq!(
+            out[16], 1.0,
+            "byte 8 starts the second run, so its low nibble is element 16"
+        );
         assert_eq!(out[24], 0.0);
     }
 
@@ -986,7 +1099,11 @@ mod tests {
                 reason: "a scale-run count that does not divide the element count",
             })
         );
-        assert_eq!(lying.runs(), 1, "the accessor stays total for a caller-built layout");
+        assert_eq!(
+            lying.runs(),
+            1,
+            "the accessor stays total for a caller-built layout"
+        );
     }
 
     #[test]
@@ -997,7 +1114,10 @@ mod tests {
 
     #[test]
     fn the_saturating_bf8_policy_never_stores_an_infinity() {
-        assert_eq!(FloatLayout::E5M2_SATURATING.specials, Specials::SaturateOnOverflow);
+        assert_eq!(
+            FloatLayout::E5M2_SATURATING.specials,
+            Specials::SaturateOnOverflow
+        );
         assert_eq!(
             narrow_to_scalar(f32::INFINITY, FloatLayout::E5M2_SATURATING),
             FloatLayout::E5M2_SATURATING.max_normal()

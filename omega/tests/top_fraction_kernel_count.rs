@@ -2,7 +2,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use omega::sized::SELECTION_TOP_FRACTION_MIN_ROWS;
-use omega::{Binding, PackedOperands, emit};
+use omega::{Binding, emit};
 use proxima_tensor::spec::{input_leaf, top_fraction_mask};
 use proxima_tensor::{BoundOp, Extent, bind_with_fusion, bind_with_top_fraction, infer};
 use proxima_numeric::{DType, NumericPolicy};
@@ -36,7 +36,7 @@ fn selection_kernels(bound: &[BoundOp]) -> Vec<omega::Kernel> {
     bound
         .iter()
         .map(|bound_op| {
-            emit(bound_op, &PackedOperands::new(), NumericPolicy::default())
+            emit(bound_op, NumericPolicy::default())
                 .expect("bound op emits")
         })
         .filter(|kernel| kernel.entry.starts_with("omega_top_fraction_select_"))

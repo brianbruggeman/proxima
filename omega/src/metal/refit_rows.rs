@@ -35,6 +35,8 @@ pub(super) fn refit_rows(plan: &mut Plan, symbols: &[u64]) -> Result<bool, Metal
         };
         next[position] = patched;
     }
+    let policy = crate::bind_plan::binding_policy(plan.rebind.numeric_policy, &executes());
+    crate::lowering::lower(&mut next, policy, &executes());
     let patches: Vec<(usize, BoundOp)> = next
         .into_iter()
         .enumerate()
@@ -128,7 +130,9 @@ fn learn_template(plan: &Plan, symbols: &[u64], rows: u64) -> Result<bool, Metal
 fn probe_rows(bound: u64, capacity: u64) -> Option<u64> {
     [bound / 2, bound.saturating_sub(1), bound.saturating_add(1)]
         .into_iter()
-        .find(|candidate| *candidate >= ROW_CLASS_MIN && *candidate <= capacity && *candidate != bound)
+        .find(|candidate| {
+            *candidate >= ROW_CLASS_MIN && *candidate <= capacity && *candidate != bound
+        })
 }
 
 /// Fits and remembers `plan`'s row template without moving the plan, so the first

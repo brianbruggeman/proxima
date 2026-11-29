@@ -13,7 +13,7 @@ use crate::msl::layout_render::readable_scalar_cache;
 use crate::cuda::mma_gemm::MMA_INSTRUCTION;
 use crate::cuda::target::Target;
 use crate::cuda::{
-    CudaAttentionClass, cuda_cached_attention_class, cuda_float_literal, preamble, type_token,
+    CudaAttentionClass, cuda_cached_attention_class, cuda_float_literal, finish_translation_unit, preamble, type_token,
     word_c,
 };
 use crate::cuda_cached_attention_mma::{MMA_ATTENTION_BODY, MMA_ATTENTION_HELPERS};
@@ -222,17 +222,8 @@ pub(crate) fn render_attention(
         )
     };
     let mut source = String::new();
-    let header_element = if reads.narrow() {
-        crate::cuda::target::Target::CUDA.bfloat_type
-    } else {
-        reads.compute
-    };
     let word_c = word_c(&crate::cuda::target::Target::CUDA)?;
-    preamble(
-        crate::cuda::target::Target::CUDA,
-        &mut source,
-        header_element,
-    );
+    preamble(crate::cuda::target::Target::CUDA, &mut source);
     source.push_str(&cache_helpers(crate::cuda::target::Target::CUDA, &reads)?);
     source.push_str(helpers);
     let runtime_bounds = cached_attention_runtime_bounds(&resolved.kind);
@@ -275,7 +266,7 @@ pub(crate) fn render_attention(
         scale = cuda_float_literal(*scale),
     ));
     source.push_str(tail);
-    Ok(source)
+    Ok(finish_translation_unit(crate::cuda::target::Target::CUDA, source))
 }
 
 fn per_row_body(planes: ScorePlanes) -> String {
@@ -407,12 +398,6 @@ pub(crate) struct KvReads {
     compute: &'static str,
     key: CacheRead,
     value: CacheRead,
-}
-
-impl KvReads {
-    fn narrow(&self) -> bool {
-        self.key.format.is_some() || self.value.format.is_some()
-    }
 }
 
 fn cache_read(format: Option<&Codec>, compute: &'static str) -> Option<CacheRead> {

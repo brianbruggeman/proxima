@@ -13,7 +13,6 @@
 ))]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-use omega::PackedOperands;
 use proxima_tensor::{BoundOpKind, bind};
 
 mod support;
@@ -32,7 +31,7 @@ fn dump_qwen35_partial_rotary_op_text() {
         .find(|bound| matches!(bound.kind, BoundOpKind::CachedAttention { .. }))
         .expect("the qwen35 chain fuses into a CachedAttention op");
 
-    let kernel = omega::emit(fused, &PackedOperands::new(), policy)
+    let kernel = omega::emit(fused, policy)
         .unwrap_or_else(|error| panic!("emit failed: {error}"));
 
     // default gate must never depend on a caller-supplied env var (guiding

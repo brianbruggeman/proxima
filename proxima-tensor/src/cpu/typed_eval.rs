@@ -1176,7 +1176,7 @@ where
             }
             buffers_in[node.node.0 as usize] = Some(Cow::Owned(output));
         } else {
-            for (source, _, _) in node.operands() {
+            for (source, _, _, _) in node.operands() {
                 let needs_widening = buffers_out[source.0 as usize].is_none()
                     && buffers_in[source.0 as usize].is_some();
                 if needs_widening {
@@ -1324,7 +1324,7 @@ pub(super) fn typed_operand_buffers<'a, T: Element>(
     resolved
         .operands()
         .iter()
-        .map(|(source, _, _)| {
+        .map(|(source, _, _, _)| {
             buffers[source.0 as usize]
                 .as_deref()
                 .ok_or(TensorError::NotLowerable {
@@ -1370,7 +1370,7 @@ pub(super) fn run_elementwise_typed<T: Element>(
     let strides: Vec<i64> = resolved
         .operands()
         .iter()
-        .map(|(_, view, _)| view.stride(innermost_dim))
+        .map(|(_, view, _, _)| view.stride(innermost_dim))
         .collect();
     let mut running: Vec<i64> = vec![0; raw.len()];
     let mut gather_cursors: Vec<Option<GatherCursor<'_, i64>>> =
@@ -1487,7 +1487,7 @@ pub(super) fn run_reduce_typed<T: Element>(
     let has_gather = resolved
         .operands()
         .iter()
-        .any(|(_, _, lookup)| lookup.is_some());
+        .any(|(_, _, lookup, _)| lookup.is_some());
     if !has_gather && TypeId::of::<T>() == TypeId::of::<f32>() {
         let buffers_f32: Vec<Option<&[f32]>> = buffers
             .iter()
@@ -1559,7 +1559,7 @@ pub(super) fn run_reduce_generic<T: Element>(
     let strides: Vec<i64> = resolved
         .operands()
         .iter()
-        .map(|(_, view, _)| last_output_dim.map_or(0, |dim| view.stride(dim)))
+        .map(|(_, view, _, _)| last_output_dim.map_or(0, |dim| view.stride(dim)))
         .collect();
     let mut running: Vec<i64> = vec![0; raw.len()];
     let mut gather_cursors: Vec<Option<GatherCursor<'_, i64>>> =
@@ -1649,7 +1649,7 @@ pub(super) fn run_scan_typed<T: Element>(
     let has_gather = resolved
         .operands()
         .iter()
-        .any(|(_, _, lookup)| lookup.is_some());
+        .any(|(_, _, lookup, _)| lookup.is_some());
     if !has_gather && TypeId::of::<T>() == TypeId::of::<f32>() {
         let buffers_f32: Vec<Option<&[f32]>> = buffers
             .iter()
@@ -1696,7 +1696,7 @@ pub(super) fn run_scan_generic<T: Element>(
     let strides: Vec<i64> = resolved
         .operands()
         .iter()
-        .map(|(_, view, _)| view.stride(innermost_dim))
+        .map(|(_, view, _, _)| view.stride(innermost_dim))
         .collect();
     let mut running: Vec<i64> = vec![0; raw.len()];
     let mut gather_cursors: Vec<Option<GatherCursor<'_, i64>>> =

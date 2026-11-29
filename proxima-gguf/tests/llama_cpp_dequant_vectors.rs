@@ -23,7 +23,7 @@
 use std::mem::MaybeUninit;
 
 use proxima_gguf::quant::{QuantError, q2_k, q3_k, q4_0, q4_1, q4_k, q5_0, q5_1, q5_k, q6_k, q8_0};
-use proxima_numeric::{FormatCodec, NumericFormat};
+use proxima_numeric::{FormatCodec, NumericFormat, decode_blocks};
 
 const VECTORS: &[u8] = include_bytes!("data/llama_cpp_dequant_vectors.bin");
 const PLAIN_RECORDS: usize = 64;
@@ -58,7 +58,11 @@ fn take_u64(cursor: &mut &[u8]) -> u64 {
 
 fn section(wanted: &str) -> Section<'static> {
     let mut cursor = VECTORS;
-    assert_eq!(take(&mut cursor, 4), b"LCDV", "the vector file starts with its magic");
+    assert_eq!(
+        take(&mut cursor, 4),
+        b"LCDV",
+        "the vector file starts with its magic"
+    );
     assert_eq!(take_u32(&mut cursor), 1, "the vector file is version 1");
     for _ in 0..take_u32(&mut cursor) {
         let name_length = usize::from(take(&mut cursor, 1)[0]);
@@ -83,7 +87,11 @@ fn section(wanted: &str) -> Section<'static> {
 fn fnv1a(output: &[f32], canonical: bool) -> u64 {
     let mut hash = 0xcbf2_9ce4_8422_2325u64;
     for value in output {
-        let bits = if canonical && value.is_nan() { CANON_NAN } else { value.to_bits() };
+        let bits = if canonical && value.is_nan() {
+            CANON_NAN
+        } else {
+            value.to_bits()
+        };
         for byte in bits.to_le_bytes() {
             hash ^= u64::from(byte);
             hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
@@ -94,14 +102,23 @@ fn fnv1a(output: &[f32], canonical: bool) -> u64 {
 
 fn decode_with_codec(codec: &FormatCodec, block: &[u8], elements: usize) -> Vec<f32> {
     let mut slots = vec![MaybeUninit::<f32>::uninit(); elements];
-    codec.decode(block, &mut slots).expect("the codec decodes one whole block");
+    codec
+        .decode(block, &mut slots)
+        .expect("the codec decodes one whole block");
     // decode returned ok, which initialises every slot
-    slots.into_iter().map(|slot| unsafe { slot.assume_init() }).collect()
+    slots
+        .into_iter()
+        .map(|slot| unsafe { slot.assume_init() })
+        .collect()
 }
 
 fn check(name: &str, format: &NumericFormat, port: PortFn, combos: usize) {
     let section = section(name);
-    assert_eq!(section.records.len(), PLAIN_RECORDS + combos, "{name}: record count");
+    assert_eq!(
+        section.records.len(),
+        PLAIN_RECORDS + combos,
+        "{name}: record count"
+    );
     // the layout codec resolves the five legacy block formats only; the K formats have no codec
     // and are checked through the gguf port alone
     let codec = FormatCodec::for_format(format);
@@ -113,18 +130,34 @@ fn check(name: &str, format: &NumericFormat, port: PortFn, combos: usize) {
         port(record.block, &mut ported).expect("the port decodes one whole block");
         let mut outputs = vec![("gguf port", ported)];
         if let Some(active) = &codec {
-            outputs.push(("codec", decode_with_codec(active, record.block, section.elements)));
+            outputs.push((
+                "codec",
+                decode_with_codec(active, record.block, section.elements),
+            ));
         }
+        let mut walked = outputs[0].1.clone();
+        decode_blocks(format, record.block, &mut walked)
+            .expect("the walker decodes one whole block");
+        outputs.push(("walker", walked));
         for (who, output) in &outputs {
             if fnv1a(output, true) != record.hash_canon {
-                failures.push(format!("{name} record {index} special={special}: {who} H_canon differs from llama.cpp"));
+                failures.push(format!(
+                    "{name} record {index} special={special}: {who} H_canon differs from llama.cpp"
+                ));
             }
             if exact_nan_bits && fnv1a(output, false) != record.hash_all {
-                failures.push(format!("{name} record {index} special={special}: {who} H_all differs from llama.cpp"));
+                failures.push(format!(
+                    "{name} record {index} special={special}: {who} H_all differs from llama.cpp"
+                ));
             }
         }
     }
-    assert!(failures.is_empty(), "{} mismatches, first {:?}", failures.len(), &failures[..failures.len().min(8)]);
+    assert!(
+        failures.is_empty(),
+        "{} mismatches, first {:?}",
+        failures.len(),
+        &failures[..failures.len().min(8)]
+    );
 }
 
 #[proxima::test]

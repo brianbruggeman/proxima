@@ -1,13 +1,14 @@
 #![cfg(all(feature = "metal", target_os = "macos"))]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+mod fixture_format;
+
 use omega::emit;
 use proxima_numeric::codec::Codec as PrimitiveCodec;
 use proxima_tensor::cpu::{QuantizedBlock, evaluate_quantized};
 use proxima_tensor::spec::{gathered_expert_product, input_leaf};
 use proxima_tensor::{Extent, IndexMap, Keep, NodeId, Op, Reduce, ReduceInit, ScalarOp, append, bind, infer, map};
 use proxima_numeric::{DType, NumericPolicy};
-use std::collections::{BTreeMap, BTreeSet};
 
 const BF8_BYTES: [u8; 12] = [
     0x3c, 0x38, 0xbc, 0x40, 0x3e, 0xb8, 0xc0, 0x3e, 0x38, 0xb8, 0x40, 0xbe,
@@ -93,17 +94,17 @@ fn cpu_reference(codec: PrimitiveCodec, bytes: &[u8]) -> Vec<f32> {
 
 fn assert_direct_packed_kernel(codec: PrimitiveCodec, program: &[Op], output: NodeId) -> String {
     let shapes = infer(program, &[]).expect("MoE fixture infers");
-    let mut bound = bind(program, &shapes, &[output], NumericPolicy::default())
+    let bound = bind(program, &shapes, &[output], NumericPolicy::default())
         .expect("MoE fixture binds")
         .into_iter()
         .find(|operation| operation.node == output)
         .expect("root reduce binds");
-    let packed_nodes = BTreeSet::from([NodeId(0)]);
-    proxima_tensor::correct_packed_matmul_layouts(core::slice::from_mut(&mut bound), &packed_nodes);
+    let mut bound = fixture_format::reading_packed(bound, NodeId(0), codec);
+    proxima_tensor::correct_packed_matmul_layouts(core::slice::from_mut(&mut bound));
     let packed_layout = &bound
         .operands()
         .iter()
-        .find(|(node, _, _)| *node == NodeId(0))
+        .find(|(node, _, _, _)| *node == NodeId(0))
         .expect("packed weight remains a reduce operand")
         .1;
     assert_eq!(
@@ -111,8 +112,7 @@ fn assert_direct_packed_kernel(codec: PrimitiveCodec, program: &[Op], output: No
         &[0_i64, 1, 3],
         "native [out,in] storage maps p = expert_base + output * in_dim + input"
     );
-    let packed_operands = BTreeMap::from([(NodeId(0), codec)]);
-    let kernel = emit(&bound, &packed_operands, NumericPolicy::default())
+    let kernel = emit(&bound, NumericPolicy::default())
         .expect("packed gather kernel emits");
     assert!(
         kernel.source.contains("device const uchar* in0"),
@@ -122,11 +122,8 @@ fn assert_direct_packed_kernel(codec: PrimitiveCodec, program: &[Op], output: No
         !kernel.source.contains("device const float* in0"),
         "packed weights must not be widened into an FP32 input buffer"
     );
-    let decoder = match codec {
-        PrimitiveCodec::Bf8E5M2 => "bf8_e5m2_element(in0 +",
-        PrimitiveCodec::Bf4E2M1 => "bf4_e2m1_element(in0 +",
-        _ => panic!("fixture only accepts BF8 and BF4 codecs"),
-    };
+    assert!(matches!(codec, PrimitiveCodec::Bf8E5M2 | PrimitiveCodec::Bf4E2M1), "fixture only accepts BF8 and BF4 codecs");
+    let decoder = "packed_element_0(in0,";
     assert!(
         kernel.source.contains(decoder),
         "kernel must decode from the packed input at its computed offset"

@@ -1079,10 +1079,7 @@ fn level_element_refuses_a_signed_grid_whose_sign_is_a_table_index() {
 fn control_one_changed_sub_scale_bias_changes_the_rendered_iq4_xs_element() {
     let format = level_format_of(NumericFormat::Iq4Xs);
     let mut changed = format;
-    let proxima_numeric::LevelGeometry::Packed(layout) = &mut changed.geometry else {
-        panic!("iq4_xs is a packed level format");
-    };
-    let sub = layout.sub.as_mut().expect("iq4_xs has sub-blocks");
+    let sub = changed.layout.sub.as_mut().expect("iq4_xs has sub-blocks");
     sub.scale.bias = 31;
 
     let original =
@@ -1183,10 +1180,7 @@ fn iq4_xs_guarded_decode_keeps_the_runtime_alignment_select() {
 #[test]
 fn a_block_size_that_is_not_a_word_multiple_has_no_word_decode_and_keeps_the_guarded_one() {
     let mut format = level_format_of(NumericFormat::Iq4Xs);
-    let proxima_numeric::LevelGeometry::Packed(layout) = &mut format.geometry else {
-        panic!("iq4_xs is a packed level format");
-    };
-    layout.block_bytes += 1;
+    format.layout.block_bytes += 1;
 
     let words = super::layout_render::level_run_word_decode_msl(
         &format,

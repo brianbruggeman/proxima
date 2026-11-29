@@ -10,7 +10,8 @@ use proxima_gguf::parse_complete;
 use proxima_numeric::codec::Codec;
 use proxima_tensor::cpu::QuantizedBlock;
 use proxima_tensor::spec::LayerCacheRoots;
-use proxima_tensor::{NodeId, Op, bind_with_fusion, infer};
+use proxima_tensor::bind::{LeafFormats, bind_with_fusion_and_leaf_formats};
+use proxima_tensor::{Executes, NodeId, Op, block_node_ids, infer};
 use proxima_numeric::{NumericPolicy};
 
 use crate::bind::BoundWeights;
@@ -30,7 +31,7 @@ struct Census {
     past_u32_kinds: BTreeMap<(&'static str, Vec<u64>), usize>,
 }
 
-fn packed_codecs(program: &[Op], weights: &BoundWeights<'_>) -> BTreeMap<NodeId, Codec> {
+fn leaf_formats(program: &[Op], weights: &BoundWeights<'_>) -> LeafFormats {
     let mut by_name: BTreeMap<&str, Codec> = BTreeMap::new();
     for (name, block) in &weights.packed {
         if let QuantizedBlock::Packed { codec, .. } = block {
@@ -40,28 +41,42 @@ fn packed_codecs(program: &[Op], weights: &BoundWeights<'_>) -> BTreeMap<NodeId,
     for (name, _, codec) in &weights.packed_owned {
         by_name.insert(name.as_str(), *codec);
     }
-    program
+    let dense = Vec::new();
+    let blocks: Vec<QuantizedBlock<'_>> = block_node_ids(program)
         .iter()
-        .enumerate()
-        .filter_map(|(index, op)| {
-            let codec = by_name.get(op.name()?)?;
-            Some((NodeId(index as u32), *codec))
+        .map(|node| {
+            program[node.0 as usize]
+                .name()
+                .and_then(|name| by_name.get(name))
+                .map_or_else(
+                    || QuantizedBlock::from(dense.as_slice()),
+                    |codec| QuantizedBlock::Packed { codec: *codec, bytes: &[] },
+                )
         })
-        .collect()
+        .collect();
+    LeafFormats::from_blocks(program, &blocks)
 }
 
 fn census(
     program: &[Op],
     roots: &[NodeId],
-    codecs: &BTreeMap<NodeId, Codec>,
+    formats: &LeafFormats,
     rows: u64,
     cached: u64,
     fuse_cached_attention: bool,
 ) -> Census {
     let policy = NumericPolicy::llama_relaxed();
     let shapes = infer(program, &[rows, cached]).expect("the real program infers at this shape");
-    let resolved = bind_with_fusion(program, &shapes, roots, fuse_cached_attention, policy)
-        .expect("the real program binds at this shape");
+    let resolved = bind_with_fusion_and_leaf_formats(
+        program,
+        &shapes,
+        roots,
+        fuse_cached_attention,
+        policy,
+        formats,
+        &Executes::CPU,
+    )
+    .expect("the real program binds at this shape");
     let mut tally = Census {
         dispatches: 0,
         past_u32: 0,
@@ -72,7 +87,7 @@ fn census(
         past_u32_kinds: BTreeMap::new(),
     };
     for bound in &resolved {
-        let kernel = omega::emit(bound, codecs, policy).unwrap_or_else(|error| {
+        let kernel = omega::emit(bound, policy).unwrap_or_else(|error| {
             panic!(
                 "rows={rows} cached={cached}: node {} ({}) failed to emit: {error}",
                 bound.node.0,
@@ -131,9 +146,9 @@ fn every_dispatch_of_the_real_gemma4_e2b_prefill_fits_32_bits_or_takes_a_2d_form
     let bytes: &[u8] = &mapping;
     let parsed = parse_complete(bytes).expect("parse the real gemma4-E2B header");
     let bound = bind_checkpoint(&parsed, bytes).expect("bind the real gemma4-E2B program");
-    let codecs = packed_codecs(&bound.program, &bound.weights);
+    let formats = leaf_formats(&bound.program, &bound.weights);
     assert!(
-        !codecs.is_empty(),
+        block_node_ids(&bound.program).iter().any(|node| formats.get(*node).is_some()),
         "no packed weight was attributed a codec: the census would emit dense kernels"
     );
     let kv_inputs = bound
@@ -157,7 +172,7 @@ fn every_dispatch_of_the_real_gemma4_e2b_prefill_fits_32_bits_or_takes_a_2d_form
         let control = census(
             &bound.program,
             &roots,
-            &codecs,
+            &formats,
             512,
             0,
             fuse_cached_attention,
@@ -177,7 +192,7 @@ fn every_dispatch_of_the_real_gemma4_e2b_prefill_fits_32_bits_or_takes_a_2d_form
                 let tally = census(
                     &bound.program,
                     &roots,
-                    &codecs,
+                    &formats,
                     rows,
                     cached,
                     fuse_cached_attention,
@@ -202,7 +217,7 @@ fn every_dispatch_of_the_real_gemma4_e2b_prefill_fits_32_bits_or_takes_a_2d_form
             let tally = census(
                 &bound.program,
                 &roots,
-                &codecs,
+                &formats,
                 rows,
                 cached,
                 fuse_cached_attention,

@@ -177,22 +177,20 @@ use proxima_telemetry::debug;
 
 use half::{bf16, f16};
 
-// aliased against `half::{bf16, f16}` above: these are the per-codec on-disk
-// modules `QuantizedBlock::element_count` composes down to, not the scalar
-// float types.
+// the per-codec on-disk modules the tests name
+#[cfg(test)]
 use proxima_gguf::quant::{
-    bf16 as gguf_bf16, f16 as gguf_f16, iq2_xs, iq3_s, iq3_xxs, iq4_nl, iq4_xs, pq2_0, ptq1_0,
-    q1_0, q2_0, q2_k, q3_k, q4_k, q5_1, q5_k, q6_k, q8_0,
+    iq2_xs, iq3_s, iq3_xxs, iq4_nl, iq4_xs, q4_k, q5_1, q5_k, q6_k, q8_0,
 };
 
 use crate::bind::{
-    self, BoundOp, BoundOpKind, ComposedBody, Executes, MoeWeighting, ReadyBatch, StepArg,
+    self, BoundOp, BoundOpKind, ComposedBody, Executes, Form, MoeWeighting, ReadyBatch, StepArg,
     block_node_ids, dead_resolved_nodes, index_node_ids, node_retirement, push_indices_node,
     read_nodes,
 };
 #[cfg(feature = "config")]
 use crate::config::TensorExecutionConfig;
-use crate::convert::{Convert, SimdConvert};
+use crate::convert::Convert;
 use crate::error::TensorError;
 #[cfg(feature = "instrument")]
 use crate::instrument;
@@ -278,6 +276,17 @@ pub use step_plan::{CpuStepPlan, probe_kv_padding, probe_kv_padding_for};
 pub use typed_eval::*;
 use width_kernels::*;
 
+/// The CPU grant for one evaluation: every fused schedule, minus the activation-quantized dot
+/// when the caller asked for exact activations. Declining a form only reroutes to the generic
+/// `decode_blocks` + dense path.
+pub(super) const fn cpu_executes(exact_activations: bool) -> Executes {
+    if exact_activations {
+        Executes::CPU.without(Form::ActivationQuantizedDot)
+    } else {
+        Executes::CPU
+    }
+}
+
 #[cfg(feature = "test-support")]
 #[doc(hidden)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
@@ -286,6 +295,10 @@ pub mod probes;
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests;
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod fused_schedule_tests;
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]

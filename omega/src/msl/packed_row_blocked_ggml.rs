@@ -129,7 +129,7 @@ pub(super) fn push_packed_row_blocked_body(
     element_type: &str,
     block: &PackedRowBlock,
     epilogue_body: &ComposedBody,
-    epilogue_operands: &[(NodeId, Layout, Option<Lookup>)],
+    epilogue_operands: &[BoundOperand],
     knobs: &EmitKnobs,
     expert_source_mode: bool,
     geometry: PackedRowGeometry,
@@ -177,7 +177,11 @@ pub(super) fn push_packed_row_blocked_body(
     let rank_len = rank.max(1);
     let operand_count = resolved.operands().len();
     if let (LevelStaging::Workgroup { words }, Codec::Levels(format)) = (level_staging, codec) {
-        source.push_str(&level_stage_msl(&format.levels, codec_element_fn_name(codec), words));
+        source.push_str(&level_stage_msl(
+            &format.levels,
+            codec_element_fn_name(codec),
+            words,
+        ));
     }
     // seeded on lane 0 only, exactly as the general cooperative path does:
     // the true seed folds in once and every other lane starts at the
@@ -268,7 +272,8 @@ pub(super) fn push_packed_row_blocked_body(
         // `Int32`/`UInt32`/`Bool`/`Int8`/`UInt8` (every dtype `type_token`
         // happens to lower to the same MSL `float` storage type) and would
         // have run the scale/minimum float algebra below on integer data.
-        let plain_product = packed_row_plain_product(resolved, reduce_op, block, expert_source_mode);
+        let plain_product =
+            packed_row_plain_product(resolved, reduce_op, block, expert_source_mode);
         // With `metal`: the ggml-geometry bodies. `Q4_K` and `Q6_K` are RENDERED from their
         // `BlockLayout`s ([`sub_block_matvec_msl`]) at the launch geometry their
         // `SubBlockMatvecGeometry` constructor names; `Q5_K` keeps
@@ -319,9 +324,7 @@ pub(super) fn push_packed_row_blocked_body(
                 })?;
             let (simdgroups, lanes) = (packed_row_nsg_factor() as usize, SIMD_WIDTH as usize);
             let geometry = match codec {
-                Codec::Q6K => {
-                    SubBlockMatvecGeometry::decode_signed_scales(rows, simdgroups, lanes)
-                }
+                Codec::Q6K => SubBlockMatvecGeometry::decode_signed_scales(rows, simdgroups, lanes),
                 _ => SubBlockMatvecGeometry::decode(rows, simdgroups, lanes),
             };
             let reduction_bound = packed_row_reduction_bound_token(metal);
@@ -345,9 +348,11 @@ pub(super) fn push_packed_row_blocked_body(
                     node: resolved.node,
                     codec: "no block layout",
                 })?;
-            let form = FlatBlockForm::plan(&layout).map_err(|refusal| EmitError::PackedCodecNotSupported {
-                node: resolved.node,
-                codec: refusal.0,
+            let form = FlatBlockForm::plan(&layout).map_err(|refusal| {
+                EmitError::PackedCodecNotSupported {
+                    node: resolved.node,
+                    codec: refusal.0,
+                }
             })?;
             let reduction_bound = packed_row_reduction_bound_token(metal);
             let launch = FlatLaunch {
@@ -370,23 +375,30 @@ pub(super) fn push_packed_row_blocked_body(
                     })?,
             );
         } else if packed_body == PackedBodySelect::BlockRendered {
-            let refused = |refusal: sub_block_matvec::SubBlockMatvecRefusal| EmitError::PackedCodecNotSupported {
-                node: resolved.node,
-                codec: refusal.0,
+            let refused = |refusal: sub_block_matvec::SubBlockMatvecRefusal| {
+                EmitError::PackedCodecNotSupported {
+                    node: resolved.node,
+                    codec: refusal.0,
+                }
             };
             let (form, fold) = match scalar_run_read(codec) {
                 Some(scalar) => (
-                    FlatBlockForm::plan_scalar(scalar, crate::sized::PACKED_ROW_SCALAR_RUN).map_err(refused)?,
+                    FlatBlockForm::plan_scalar(scalar, crate::sized::PACKED_ROW_SCALAR_RUN)
+                        .map_err(refused)?,
                     Fold::Plain,
                 ),
                 None => {
-                    let layout = codec
-                        .block_layout()
-                        .ok_or(EmitError::PackedCodecNotSupported {
-                            node: resolved.node,
-                            codec: "no block layout",
-                        })?;
-                    (FlatBlockForm::plan_planes(&layout).map_err(refused)?, Fold::ScaleEachTerm)
+                    let layout =
+                        codec
+                            .block_layout()
+                            .ok_or(EmitError::PackedCodecNotSupported {
+                                node: resolved.node,
+                                codec: "no block layout",
+                            })?;
+                    (
+                        FlatBlockForm::plan_planes(&layout).map_err(refused)?,
+                        Fold::ScaleEachTerm,
+                    )
                 }
             };
             let reduction_bound = packed_row_reduction_bound_token(metal);
@@ -399,7 +411,11 @@ pub(super) fn push_packed_row_blocked_body(
                 other_stride_is_one,
                 lane_run: None,
             };
-            source.push_str(&form.matvec_msl(&launch, &reduction_bound, element_type, fold).map_err(refused)?);
+            source.push_str(
+                &form
+                    .matvec_msl(&launch, &reduction_bound, element_type, fold)
+                    .map_err(refused)?,
+            );
         } else if packed_body == PackedBodySelect::LevelsRendered {
             let Codec::Levels(format) = codec else {
                 return Err(EmitError::PackedCodecNotSupported {
@@ -407,17 +423,15 @@ pub(super) fn push_packed_row_blocked_body(
                     codec: "not a level format",
                 });
             };
-            let layout = format.packing().ok_or(EmitError::PackedCodecNotSupported {
-                node: resolved.node,
-                codec: "no block layout",
-            })?;
+            let layout = format.packing();
             let codes = LevelCodes {
                 table: &format.levels,
                 element_fn: codec_element_fn_name(codec),
                 staged: matches!(level_staging, LevelStaging::Workgroup { .. }),
             };
             let (simdgroups, lanes) = (packed_row_nsg_factor() as usize, SIMD_WIDTH as usize);
-            let geometry = SubBlockMatvecGeometry::for_levels(&format.levels, rows, simdgroups, lanes);
+            let geometry =
+                SubBlockMatvecGeometry::for_levels(&format.levels, rows, simdgroups, lanes);
             let reduction_bound = packed_row_reduction_bound_token(metal);
             let body = level_matvec_msl(
                 &layout,
@@ -608,7 +622,13 @@ pub(super) fn push_packed_row_blocked_body(
                         // fused with the accumulate -- see
                         // `push_q4k_product_reduce_body`'s own doc.
                         push_q4k_header_decode(source);
-                        push_q4k_product_reduce_body(source, sub, run, element_type);
+                        let word = crate::msl::layout_render::hardware_word().ok_or(
+                            EmitError::PackedCodecNotSupported {
+                                node: resolved.node,
+                                codec: "no wide hardware row",
+                            },
+                        )?;
+                        push_q4k_product_reduce_body(source, sub, run, element_type, word.row);
                     } else {
                         // the per-element dequant below reads `hdr`, which only
                         // the scale-deferred arm above declared
@@ -882,7 +902,7 @@ pub(super) fn push_packed_row_blocked_body(
                     });
                 }
                 // Unreachable by construction (see `operand_read`'s doc on
-                // `PackedOperands`'s closed population), kept exhaustive.
+                // the operand formats' closed population), kept exhaustive.
                 Codec::Q4_1
                 | Codec::Q8_1
                 | Codec::Q8_1Grouped

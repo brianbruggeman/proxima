@@ -32,8 +32,8 @@ use crate::op::Extent;
 /// that is not a `Reduce` (a packed weight only ever reaches this crate as
 /// one operand of a `Multiply`-then-`Add` fold -- see
 /// `proxima-model-interop::bind_matmul_weight`'s own doc).
-pub fn correct_packed_matmul_layouts(resolved: &mut [BoundOp], packed_operands: &BTreeSet<NodeId>) {
-    correct_materialized_packed_matmul_layouts(resolved, packed_operands);
+pub fn correct_packed_matmul_layouts(resolved: &mut [BoundOp]) {
+    correct_materialized_packed_matmul_layouts(resolved);
     for bound in resolved.iter_mut() {
         let extents = bound.extents.clone();
         let BoundOpKind::Reduce {
@@ -44,8 +44,8 @@ pub fn correct_packed_matmul_layouts(resolved: &mut [BoundOp], packed_operands: 
         else {
             continue;
         };
-        for (node, layout, _lookup) in operands.iter_mut() {
-            if packed_operands.contains(node) {
+        for (_, layout, _lookup, format) in operands.iter_mut() {
+            if format.is_some() {
                 *layout = native_packed_layout(&extents, output_axes.as_slice(), layout);
             }
         }
@@ -53,10 +53,7 @@ pub fn correct_packed_matmul_layouts(resolved: &mut [BoundOp], packed_operands: 
 }
 
 /// Preserve native packed addressing when a product materializes before its fold.
-pub fn correct_materialized_packed_matmul_layouts(
-    resolved: &mut [BoundOp],
-    packed_operands: &BTreeSet<NodeId>,
-) {
+pub fn correct_materialized_packed_matmul_layouts(resolved: &mut [BoundOp]) {
     let contractions: BTreeMap<_, _> = resolved
         .iter()
         .filter_map(|bound| {
@@ -69,7 +66,7 @@ pub fn correct_materialized_packed_matmul_layouts(
             else {
                 return None;
             };
-            let [(producer, layout, None)] = operands.as_slice() else {
+            let [(producer, layout, None, _)] = operands.as_slice() else {
                 return None;
             };
             if body.steps.len() != 1
@@ -93,8 +90,8 @@ pub fn correct_materialized_packed_matmul_layouts(
         let BoundOpKind::Elementwise { operands, .. } = &mut bound.kind else {
             continue;
         };
-        for (node, layout, _) in operands {
-            if packed_operands.contains(node) {
+        for (_, layout, _, format) in operands {
+            if format.is_some() {
                 *layout = native_packed_layout(extents, output_axes, layout);
             }
         }
@@ -162,7 +159,7 @@ pub(super) fn native_packed_layout(
 /// operands, gather index nodes, and a reduce's scatter index node.
 pub(crate) fn read_nodes(computed: &BoundOp) -> BTreeSet<NodeId> {
     let mut reads = BTreeSet::new();
-    for (operand, _layout, lookup) in computed.all_read_sources() {
+    for (operand, _layout, lookup, _) in computed.all_read_sources() {
         reads.insert(*operand);
         if let Some(lookup) = lookup {
             reads.insert(lookup.indices);
@@ -381,8 +378,8 @@ pub(super) fn find_operand_layout(reader: &BoundOp, source: NodeId) -> Option<La
     reader
         .operands()
         .iter()
-        .find(|(node, _, _)| *node == source)
-        .map(|(_, layout, _)| layout.clone())
+        .find(|(node, _, _, _)| *node == source)
+        .map(|(_, layout, _, _)| layout.clone())
 }
 
 /// [`find_operand_layout`]'s own reader's [`Layout`] for `source`, collapsed
@@ -537,7 +534,7 @@ pub(super) fn term_operand<'a>(
     program: &[Op],
     term: NodeId,
     source: NodeId,
-) -> Option<&'a (NodeId, Layout, Option<Lookup>)> {
+) -> Option<&'a BoundOperand> {
     let product = reduced_source(program, term, ScalarOp::Add, ReduceInit::Zero);
     resolved
         .iter()
@@ -1532,6 +1529,7 @@ pub(super) fn cached_attention_candidates(
                         strides: SmallVec::new(),
                     },
                     None,
+                    None,
                 ));
                 continue;
             }
@@ -1542,7 +1540,7 @@ pub(super) fn cached_attention_candidates(
                     .get(source)
                     .copied(),
             };
-            let Some((_, layout, lookup)) = entry else {
+            let Some((_, layout, lookup, _)) = entry else {
                 #[cfg(feature = "instrument")]
                 debug!(
                     node = output.0,
@@ -1565,7 +1563,7 @@ pub(super) fn cached_attention_candidates(
                 operands.clear();
                 break;
             }
-            operands.push((*source, layout.clone(), None));
+            operands.push((*source, layout.clone(), None, None));
         }
         if operands.len() != source_nodes.len() {
             continue;
@@ -1869,7 +1867,7 @@ pub(super) fn cached_attention_candidates(
                 ?query_strides,
                 ?key_strides,
                 ?value_strides,
-                got = ?operands[..8].iter().map(|(_, layout, _)| layout.strides.clone()).collect::<Vec<_>>(),
+                got = ?operands[..8].iter().map(|(_, layout, _, _)| layout.strides.clone()).collect::<Vec<_>>(),
                 "cached_attention decline -- the base 8 operands do not carry the fused kernel's assumed GEMM strides"
             );
             continue;
@@ -2024,9 +2022,9 @@ pub(super) fn cached_attention_candidates(
                 extents: softmax_node.extents.clone(),
                 kind: BoundOpKind::CachedSoftmaxWeights {
                     operands: vec![
-                        (cached_score_parts[0], cached_scores_layout, None),
-                        (new_masked, new_scores_layout, None),
-                        (new_value, new_value_layout, None),
+                        (cached_score_parts[0], cached_scores_layout, None, None),
+                        (new_masked, new_scores_layout, None, None),
+                        (new_value, new_value_layout, None, None),
                     ],
                     cached_weight_sum: sum_parts[0],
                     new_weight_sum: sum_parts[1],
@@ -2037,6 +2035,8 @@ pub(super) fn cached_attention_candidates(
                     attention_rows,
                     head_dim: total_head_dim,
                 },
+                reduce_admits_tree: false,
+                reduce_folds_as_tree: false,
             };
 
             // 166's own real operand/statement order (verified against the
@@ -2048,9 +2048,9 @@ pub(super) fn cached_attention_candidates(
             // 164] — 162's own result is the implicit slot at index 3
             // (`BoundOpKind::Reduce::epilogue_body`'s own doc).
             let epilogue_operands: BoundOperands = vec![
-                (sum_parts[0], sum_a_layout, None),
-                (sum_parts[1], sum_b_layout, None),
-                (attended_parts[1], attended_layout, None),
+                (sum_parts[0], sum_a_layout, None, None),
+                (sum_parts[1], sum_b_layout, None, None),
+                (attended_parts[1], attended_layout, None, None),
             ];
             let epilogue_body = ComposedBody {
                 steps: vec![
@@ -2090,6 +2090,8 @@ pub(super) fn cached_attention_candidates(
                     epilogue_broadcast_axes: SmallVec::new(),
                     accumulator: DType::FLOAT32,
                 },
+                reduce_admits_tree: false,
+                reduce_folds_as_tree: false,
             };
 
             // absorbed = {151, 152, 156, 157, 158, 164} for the softmax op
@@ -2113,7 +2115,7 @@ pub(super) fn cached_attention_candidates(
                     epilogue_operands, ..
                 } = &max_bound.kind
             {
-                for (node, _, _) in epilogue_operands {
+                for (node, _, _, _) in epilogue_operands {
                     softmax_absorbed.insert(*node);
                 }
             }
@@ -2165,7 +2167,7 @@ pub(super) fn cached_attention_candidates(
                     stage = "pass_strides",
                     ?pass_query_strides,
                     ?pass_key_strides,
-                    got = ?operands[8..11].iter().map(|(_, layout, _)| layout.strides.clone()).collect::<Vec<_>>(),
+                    got = ?operands[8..11].iter().map(|(_, layout, _, _)| layout.strides.clone()).collect::<Vec<_>>(),
                     ?cached_key_pass_shape,
                     ?new_key_pass_shape,
                     "cached_attention decline -- the pass-plane operands do not carry the fused kernel's assumed strides"
@@ -2256,6 +2258,7 @@ pub(super) fn cached_attention_candidates(
                     strides: SmallVec::new(),
                 },
                 None,
+                None,
             ));
         }
         if let Some(pass_operands) = pass_operands {
@@ -2268,6 +2271,7 @@ pub(super) fn cached_attention_candidates(
                     base: 0,
                     strides: SmallVec::from_slice(&[1]),
                 },
+                None,
                 None,
             ));
         }
@@ -2301,6 +2305,8 @@ pub(super) fn cached_attention_candidates(
                 attention_sink: attention_sink.is_some(),
                 planes: ScorePlanes::Paired,
             },
+            reduce_admits_tree: false,
+            reduce_folds_as_tree: false,
         };
         #[cfg(feature = "instrument")]
         debug!(
@@ -2418,6 +2424,7 @@ pub(super) fn cached_attention_single_range_candidates(
                         strides: SmallVec::new(),
                     },
                     None,
+                    None,
                 ));
                 continue;
             }
@@ -2428,7 +2435,7 @@ pub(super) fn cached_attention_single_range_candidates(
                     .get(&source)
                     .copied(),
             };
-            let Some((_, layout, lookup)) = entry else {
+            let Some((_, layout, lookup, _)) = entry else {
                 operands.clear();
                 break;
             };
@@ -2436,7 +2443,7 @@ pub(super) fn cached_attention_single_range_candidates(
                 operands.clear();
                 break;
             }
-            operands.push((source, layout.clone(), None));
+            operands.push((source, layout.clone(), None, None));
         }
         if operands.len() != source_nodes.len() {
             continue;
@@ -2484,6 +2491,7 @@ pub(super) fn cached_attention_single_range_candidates(
                     base: 0,
                     strides: SmallVec::new(),
                 },
+                None,
                 None,
             )
         });
@@ -2596,6 +2604,8 @@ pub(super) fn cached_attention_single_range_candidates(
                 attention_sink: false,
                 planes: ScorePlanes::Paired,
             },
+            reduce_admits_tree: false,
+            reduce_folds_as_tree: false,
         };
         candidates.push((fused, absorbed));
     }
@@ -2749,15 +2759,19 @@ pub(super) fn cached_attention_non_causal_candidates(
                     2..=5 => term_operand(resolved, program, tail.scores, source),
                     _ => term_operand(resolved, program, attended, source),
                 };
-                let iteration = if slot < 2 { query_iteration } else { key_iteration };
+                let iteration = if slot < 2 {
+                    query_iteration
+                } else {
+                    key_iteration
+                };
                 match entry {
-                    Some((_, layout, None)) if reads_whole_plane(layout, natural, iteration) => {
+                    Some((_, layout, None, _)) if reads_whole_plane(layout, natural, iteration) => {
                         layout.clone()
                     }
                     _ => break,
                 }
             };
-            operands.push((source, layout, None));
+            operands.push((source, layout, None, None));
         }
         if operands.len() != source_nodes.len() {
             continue;
@@ -2782,7 +2796,8 @@ pub(super) fn cached_attention_non_causal_candidates(
         // a shared constant (the scale every layer reads) may stay; any other reader outside the
         // chain means the intermediates are needed elsewhere, so fusing would only duplicate them
         let kept_by_others = dependencies.iter().any(|node| {
-            !absorbed.contains(node) && !matches!(program.get(node.0 as usize), Some(Op::Constant { .. }))
+            !absorbed.contains(node)
+                && !matches!(program.get(node.0 as usize), Some(Op::Constant { .. }))
         });
         if absorbed.is_empty() || kept_by_others {
             continue;
@@ -2810,6 +2825,8 @@ pub(super) fn cached_attention_non_causal_candidates(
                 attention_sink: false,
                 planes: ScorePlanes::Whole,
             },
+            reduce_admits_tree: false,
+            reduce_folds_as_tree: false,
         };
         candidates.push((fused, absorbed));
     }
@@ -2822,9 +2839,7 @@ pub(super) fn cached_attention_non_causal_candidates(
 /// to eleven sources this way, and the scan it replaces walked every operand
 /// of every resolved op per source per candidate.
 #[cfg(feature = "cached-attention-streaming")]
-fn first_reader_operands(
-    resolved: &[BoundOp],
-) -> BTreeMap<NodeId, &(NodeId, Layout, Option<Lookup>)> {
+fn first_reader_operands(resolved: &[BoundOp]) -> BTreeMap<NodeId, &BoundOperand> {
     let mut first = BTreeMap::new();
     for operand in resolved.iter().flat_map(|bound| bound.operands().iter()) {
         first.entry(operand.0).or_insert(operand);
@@ -2973,7 +2988,7 @@ pub fn kv_read_only_by_fused_attention(
         .iter()
         .filter(|bound| !is_fused(bound))
         .flat_map(BoundOp::all_read_sources)
-        .any(|(node, _, _)| kv_nodes.contains(node));
+        .any(|(node, _, _, _)| kv_nodes.contains(node));
     let kv_is_output = outputs.iter().any(|node| kv_nodes.contains(node));
     !kv_nodes.is_empty() && fused_readers > 0 && !other_reader && !kv_is_output
 }
@@ -3110,10 +3125,12 @@ mod kv_padding_tests {
             dtype: DType::FLOAT32,
             extents: vec![1],
             kind,
+            reduce_admits_tree: false,
+            reduce_folds_as_tree: false,
         }
     }
 
-    fn operands_over(nodes: &[u32]) -> Vec<(NodeId, Layout, Option<Lookup>)> {
+    fn operands_over(nodes: &[u32]) -> Vec<BoundOperand> {
         nodes
             .iter()
             .map(|index| {
@@ -3121,7 +3138,7 @@ mod kv_padding_tests {
                     base: 0,
                     strides: vec![1_i64].into(),
                 };
-                (NodeId(*index), layout, None)
+                (NodeId(*index), layout, None, None)
             })
             .collect()
     }

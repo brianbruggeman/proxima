@@ -22,7 +22,6 @@ pub(super) fn execute_op_timed(
     queue: &ProtocolObject<dyn MTLCommandQueue>,
     device_buffers: &mut BTreeMap<NodeId, DeviceBuffer>,
     prepared: &Prepared,
-    packed_operands: &PackedOperands,
     program: &[Op],
     position: usize,
     bound: &BoundOp,
@@ -47,7 +46,6 @@ pub(super) fn execute_op_timed(
     let bounded_cpu = evaluate_selected_bound_cpu(
         device_buffers,
         prepared,
-        packed_operands,
         program,
         bound,
         diagnostics,
@@ -60,13 +58,13 @@ pub(super) fn execute_op_timed(
     let operand_bytes: u64 = bound
         .operands()
         .iter()
-        .map(|(source, _, lookup)| {
+        .map(|(source, _, lookup, format)| {
             operand_tensor_bytes(
                 program,
                 &prepared.index_nodes,
                 &prepared.shapes,
-                packed_operands,
                 *source,
+                *format,
                 lookup.as_ref(),
             )
         })
@@ -74,7 +72,7 @@ pub(super) fn execute_op_timed(
     let bound_buffer_bytes: u64 = bound
         .operands()
         .iter()
-        .map(|(source, _, _)| {
+        .map(|(source, _, _, _)| {
             device_buffers
                 .get(source)
                 .map(|(buffer, _offset)| buffer.length() as u64)
@@ -84,15 +82,15 @@ pub(super) fn execute_op_timed(
     let weight_name = bound
         .operands()
         .iter()
-        .find_map(|(source, _, _)| program[source.0 as usize].name())
+        .find_map(|(source, _, _, _)| program[source.0 as usize].name())
         .map(ToString::to_string);
-    let kind = classify_kind(bound, packed_operands);
-    let packed_kernel_variant = classify_packed_kernel_variant(bound, packed_operands);
-    let packed_row_block_rejection = diagnose_kind(bound, packed_operands);
+    let kind = classify_kind(bound);
+    let packed_kernel_variant = classify_packed_kernel_variant(bound);
+    let packed_row_block_rejection = diagnose_kind(bound);
     let packed_codec = bound
         .operands()
         .iter()
-        .find_map(|(source, _, _)| packed_operands.get(source).copied());
+        .find_map(|(_, _, _, format)| *format);
 
     let command_buffer = new_labeled_command_buffer(queue, "omega.single.execute_op_timed", diagnostics)
         .ok_or_else(|| MetalError::CompileFailed {
@@ -108,7 +106,6 @@ pub(super) fn execute_op_timed(
         &encoder,
         device_buffers,
         bound,
-        packed_operands,
         placement,
         state_out_placement,
         plan_uniform,
@@ -168,7 +165,6 @@ pub(super) fn execute_op_timed(
         report_bound_operands(
             bound,
             prepared,
-            packed_operands,
             program,
             expert_buffers,
             Some(device_buffers),
@@ -211,7 +207,6 @@ pub(super) fn execute_op_timed(
             report_bound_operands(
                 bound,
                 prepared,
-                packed_operands,
                 program,
                 expert_buffers,
                 Some(device_buffers),
@@ -276,7 +271,6 @@ pub(super) fn execute_op_timed(
                 report_bound_operands(
                     bound,
                     prepared,
-                    packed_operands,
                     program,
                     expert_buffers,
                     Some(device_buffers),
@@ -302,7 +296,7 @@ pub(super) fn execute_op_timed(
         extents = ?bound.extents,
         gpu_ns = gpu_ns,
         operand_bytes = operand_bytes,
-        dense_gemm = %diagnose_dense_kind(bound, packed_operands, numeric_policy),
+        dense_gemm = %diagnose_dense_kind(bound, numeric_policy),
         packed_row = ?packed_row_block_rejection,
         "metal op timed"
     );
@@ -384,7 +378,6 @@ pub(super) fn execute_plan_op_timed_inner(
     plan.reject_encoded_outputs()?;
     plan.validate_configured_inputs(blocks)?;
     let prepared = &plan.prepared;
-    let packed_operands = &plan.packed_operands;
     let selected_bound = plan.diagnostics.metal_compare_bound_node;
     if let Some(node) = selected_bound
         && !prepared.resolved.iter().any(|bound| bound.node == node)
@@ -477,7 +470,6 @@ pub(super) fn execute_plan_op_timed_inner(
             &queue,
             &mut device_buffers,
             prepared,
-            packed_operands,
             &plan.program,
             position,
             bound,
@@ -559,7 +551,6 @@ pub fn execute_plan_with_placements_op_timed(
     plan.reject_encoded_outputs()?;
     plan.validate_configured_inputs(blocks)?;
     let prepared = &plan.prepared;
-    let packed_operands = &plan.packed_operands;
     let input_placed: BTreeMap<NodeId, (&PlacedBuffer, usize)> = input_placements
         .iter()
         .map(|(node, buffer, offset)| (*node, (*buffer, *offset)))
@@ -653,7 +644,6 @@ pub fn execute_plan_with_placements_op_timed(
             &queue,
             &mut device_buffers,
             prepared,
-            packed_operands,
             &plan.program,
             position,
             bound,
@@ -810,7 +800,6 @@ pub fn execute_plan_with_placements_dispatch_timed(
     plan.reject_encoded_outputs()?;
     plan.validate_configured_inputs(blocks)?;
     let prepared = &plan.prepared;
-    let packed_operands = &plan.packed_operands;
     let input_placed: BTreeMap<NodeId, (&PlacedBuffer, usize)> = input_placements
         .iter()
         .map(|(node, buffer, offset)| (*node, (*buffer, *offset)))
@@ -892,7 +881,7 @@ pub fn execute_plan_with_placements_dispatch_timed(
             .iter()
             .map(|bound| OpGpuTiming {
                 node: bound.node,
-                kind: classify_kind(bound, packed_operands),
+                kind: classify_kind(bound),
                 extents: bound.extents.clone(),
                 output_axes: match &bound.kind {
                     BoundOpKind::Reduce { output_axes, .. } => output_axes.to_vec(),
@@ -904,7 +893,7 @@ pub fn execute_plan_with_placements_dispatch_timed(
                 weight_name: None,
                 operand_count: bound.operands().len(),
                 packed_codec: None,
-                packed_kernel_variant: classify_packed_kernel_variant(bound, packed_operands),
+                packed_kernel_variant: classify_packed_kernel_variant(bound),
                 packed_row_block_rejection: None,
             })
             .collect();
@@ -1016,7 +1005,7 @@ pub fn execute_plan_with_placements_dispatch_timed(
         {
             crate::msl::debug_tiled_gemm_classification(
                 bound,
-                &crate::identity::operand_codecs(bound, packed_operands),
+                &bound.operand_formats().collect::<Vec<_>>(),
                 plan.numeric_policy,
                 *reduce_op,
                 *init,
@@ -1050,13 +1039,13 @@ pub fn execute_plan_with_placements_dispatch_timed(
         let operand_bytes: u64 = bound
             .operands()
             .iter()
-            .map(|(source, _, lookup)| {
+            .map(|(source, _, lookup, format)| {
                 operand_tensor_bytes(
                     &plan.program,
                     &prepared.index_nodes,
                     &prepared.shapes,
-                    packed_operands,
                     *source,
+                    *format,
                     lookup.as_ref(),
                 )
             })
@@ -1064,7 +1053,7 @@ pub fn execute_plan_with_placements_dispatch_timed(
         let bound_buffer_bytes: u64 = bound
             .operands()
             .iter()
-            .map(|(source, _, _)| {
+            .map(|(source, _, _, _)| {
                 device_buffers
                     .get(source)
                     .map(|(buffer, _offset)| buffer.length() as u64)
@@ -1074,21 +1063,21 @@ pub fn execute_plan_with_placements_dispatch_timed(
         let weight_name = bound
             .operands()
             .iter()
-            .find_map(|(source, _, _)| plan.program[source.0 as usize].name())
+            .find_map(|(source, _, _, _)| plan.program[source.0 as usize].name())
             .map(ToString::to_string);
         let packed_codec = bound
             .operands()
             .iter()
-            .find_map(|(source, _, _)| packed_operands.get(source).copied());
+            .find_map(|(_, _, _, format)| *format);
         metas.push((
             bound.node,
-            classify_kind(bound, packed_operands),
+            classify_kind(bound),
             operand_bytes,
             bound_buffer_bytes,
             weight_name,
             bound.operands().len(),
             packed_codec,
-            classify_packed_kernel_variant(bound, packed_operands),
+            classify_packed_kernel_variant(bound),
         ));
 
         let encoder = match &shared_encoder {
@@ -1161,7 +1150,6 @@ pub fn execute_plan_with_placements_dispatch_timed(
             &encoder,
             &mut device_buffers,
             bound,
-            packed_operands,
             placement,
             state_out_placement,
             uniform_buffer,
@@ -1421,7 +1409,7 @@ pub fn execute_plan_named_with_placements_dispatch_timed(
 /// place that decides which of the four a given `Reduce` gets and none of
 /// that decision is exposed as its own accessor.
 #[cfg(feature = "instrument")]
-pub(super) fn classify_kind(bound: &BoundOp, packed_operands: &PackedOperands) -> &'static str {
+pub(super) fn classify_kind(bound: &BoundOp) -> &'static str {
     match &bound.kind {
         // `BoundOpKind::name()` is the one place these four (plus
         // `keep::scan fold` below) are spelled -- this arm never restates
@@ -1443,7 +1431,7 @@ pub(super) fn classify_kind(bound: &BoundOp, packed_operands: &PackedOperands) -
         } => bound.kind.name(),
         BoundOpKind::Reduce {
             keep: Keep::Reduce, ..
-        } => match emit(bound, packed_operands, NumericPolicy::llama_relaxed()) {
+        } => match emit(bound, NumericPolicy::llama_relaxed()) {
             // Checked BEFORE the row-blocked arm below: ROW 113's
             // weight-staging fix made `push_tiled_gemm_body` call
             // `q4k_run8`/`q4k_header_for` too (the same amortized decode
@@ -1485,9 +1473,8 @@ pub(super) fn classify_kind(bound: &BoundOp, packed_operands: &PackedOperands) -
 #[cfg(feature = "instrument")]
 pub(super) fn classify_packed_kernel_variant(
     bound: &BoundOp,
-    packed_operands: &PackedOperands,
 ) -> &'static str {
-    let Ok(kernel) = emit(bound, packed_operands, NumericPolicy::default()) else {
+    let Ok(kernel) = emit(bound, NumericPolicy::default()) else {
         return "unclassified";
     };
     if kernel.source.contains("q4k_pair_dot(blk") {
@@ -1525,7 +1512,6 @@ pub(super) mod classify_kind_packed_row_marker_tests {
     //! `Add`-reduce over a `Multiply` body) and the per-element scalar
     //! fallback arm (any other reduce op) -- for all four K-quant codecs.
 
-    use alloc::collections::BTreeMap;
     use alloc::vec;
 
     use proxima_tensor::{AxisIndex, AxisTerm, BoundOp, Extent, IndexMap, IndexPattern, Op, Reduce, ReduceInit, ScalarOp, append, bind, bind_with_fusion, infer, map};
@@ -1539,7 +1525,8 @@ pub(super) mod classify_kind_packed_row_marker_tests {
 
     use super::classify_kind;
     use crate::msl::{diagnose_packed_row_block, emit};
-    use crate::{Codec, PackedOperands};
+    use crate::Codec;
+    use crate::fixture_format::reading_packed;
 
     /// The last node `program` builds -- see `msl::tests::terminal`'s own
     /// doc (ROW 541, `proxima-tensor/docs/discipline.md`): every fixture
@@ -1605,10 +1592,9 @@ pub(super) mod classify_kind_packed_row_marker_tests {
         .expect("one fused bound emitted")
     }
 
-    fn packed_operands_for(bound: &BoundOp, codec: Codec) -> PackedOperands {
-        let mut codecs = BTreeMap::new();
-        codecs.insert(bound.operands()[0].0, codec);
-        codecs
+    fn reading_weight(bound: BoundOp, codec: Codec) -> BoundOp {
+        let weight = bound.operands()[0].0;
+        reading_packed(bound, weight, codec)
     }
 
     #[test]
@@ -1618,9 +1604,9 @@ pub(super) mod classify_kind_packed_row_marker_tests {
             // `plain_product` pair-dot arm (`push_packed_row_blocked_body`'s
             // own `plain_product` gate) for every codec that supports it.
             let bound = matmul_op_with_reduce(4, 256, 5, ScalarOp::Add);
-            let packed_operands = packed_operands_for(&bound, codec);
+            let bound = reading_weight(bound, codec);
             assert_eq!(
-                classify_kind(&bound, &packed_operands),
+                classify_kind(&bound),
                 "reduce-packed-row-blocked",
                 "{codec:?} plain-product row-blocked dispatch must classify as \
                  reduce-packed-row-blocked, not fall through to reduce-cooperative"
@@ -1634,9 +1620,9 @@ pub(super) mod classify_kind_packed_row_marker_tests {
             // A non-Add reduce op takes `push_packed_row_blocked_body`'s
             // per-element scalar fallback arm instead of the pair-dot arm.
             let bound = matmul_op_with_reduce(4, 256, 5, ScalarOp::Maximum);
-            let packed_operands = packed_operands_for(&bound, codec);
+            let bound = reading_weight(bound, codec);
             assert_eq!(
-                classify_kind(&bound, &packed_operands),
+                classify_kind(&bound),
                 "reduce-packed-row-blocked",
                 "{codec:?} per-element scalar row-blocked dispatch must classify as \
                  reduce-packed-row-blocked, not fall through to reduce-cooperative"
@@ -1658,9 +1644,9 @@ pub(super) mod classify_kind_packed_row_marker_tests {
     fn q4_0_and_q8_0_single_row_dispatch_classifies_as_packed_row_blocked() {
         for codec in [Codec::Q4_0, Codec::Q8_0] {
             let bound = matmul_op_with_reduce(1, 256, 5, ScalarOp::Add);
-            let packed_operands = packed_operands_for(&bound, codec);
+            let bound = reading_weight(bound, codec);
             assert_eq!(
-                classify_kind(&bound, &packed_operands),
+                classify_kind(&bound),
                 "reduce-packed-row-blocked",
                 "{codec:?} single-row packed-row dispatch must classify as \
                  reduce-packed-row-blocked, not fall through to reduce-cooperative"
@@ -1678,9 +1664,9 @@ pub(super) mod classify_kind_packed_row_marker_tests {
     fn q4_0_and_q8_0_multi_row_dispatch_classifies_as_packed_row_blocked() {
         for codec in [Codec::Q4_0, Codec::Q8_0] {
             let bound = matmul_op_with_reduce(4, 256, 5, ScalarOp::Add);
-            let packed_operands = packed_operands_for(&bound, codec);
+            let bound = reading_weight(bound, codec);
             assert_eq!(
-                classify_kind(&bound, &packed_operands),
+                classify_kind(&bound),
                 "reduce-packed-row-blocked",
                 "{codec:?} multi-row packed-row dispatch must classify as \
                  reduce-packed-row-blocked, not fall through to reduce-cooperative"
@@ -1752,15 +1738,15 @@ pub(super) mod classify_kind_packed_row_marker_tests {
     #[test]
     fn q4_0_two_token_index32_dispatch_classifies_as_packed_row_blocked() {
         let bound = multi_token_matmul(2, 6144, 1536);
-        let packed_operands = packed_operands_for(&bound, Codec::Q4_0);
-        let kernel = emit(&bound, &packed_operands, NumericPolicy::llama_relaxed())
+        let bound = reading_weight(bound, Codec::Q4_0);
+        let kernel = emit(&bound, NumericPolicy::llama_relaxed())
             .expect("two-token q4_0 matmul emits");
         assert!(
             kernel.source.contains("device const uchar *wblk0 = in0"),
             "precondition: default index32 must render the block-origin read"
         );
         assert_eq!(
-            classify_kind(&bound, &packed_operands),
+            classify_kind(&bound),
             "reduce-packed-row-blocked",
             "block-origin multi-row dispatch must classify as reduce-packed-row-blocked, \
              not fall through to reduce-cooperative"
@@ -1995,10 +1981,11 @@ pub(super) mod classify_kind_packed_row_marker_tests {
             bind_with_fusion(&program, &shapes, &[root], true, NumericPolicy::default())
                 .expect("the routed-expert-shaped grouped ffn binds");
 
-        let mut packed_operands: PackedOperands = BTreeMap::new();
-        packed_operands.insert(expert_w_gate_node, Codec::Q4K);
-        packed_operands.insert(expert_w_up_node, Codec::Q4K);
-        packed_operands.insert(expert_w_down_node, Codec::Q4K);
+        resolved = [expert_w_gate_node, expert_w_up_node, expert_w_down_node]
+            .into_iter()
+            .fold(resolved, |ops, node| {
+                ops.into_iter().map(|op| reading_packed(op, node, Codec::Q4K)).collect()
+            });
 
         // `bind_with_fusion`'s own `layout_of` assumes every operand is
         // row-major in its DECLARED axis order -- wrong for a packed Q4_K
@@ -2008,10 +1995,7 @@ pub(super) mod classify_kind_packed_row_marker_tests {
         // `resolved`; skipping it here made every one of gate/up/down
         // decline with `NonUnitWeightStride` against the UNCORRECTED
         // declared-shape layout, not against the real production layout.
-        proxima_tensor::correct_packed_matmul_layouts(
-            &mut resolved,
-            &packed_operands.keys().copied().collect(),
-        );
+        proxima_tensor::correct_packed_matmul_layouts(&mut resolved);
 
         let mut expert_reduce_kinds = Vec::new();
         for bound in &resolved {
@@ -2022,19 +2006,15 @@ pub(super) mod classify_kind_packed_row_marker_tests {
                     ..
                 }
             ) {
-                let kind = classify_kind(bound, &packed_operands);
+                let kind = classify_kind(bound);
                 proxima_telemetry::debug!(kind = %kind, name = ?bound.kind.name(), "classify_kind");
-                let touches_expert_weight = bound.operands().iter().any(|(node, _, _)| {
+                let touches_expert_weight = bound.operands().iter().any(|(node, _, _, _)| {
                     *node == expert_w_gate_node
                         || *node == expert_w_up_node
                         || *node == expert_w_down_node
                 });
                 if touches_expert_weight {
-                    let quantized: Vec<Option<Codec>> = bound
-                        .operands()
-                        .iter()
-                        .map(|(node, _, _)| packed_operands.get(node).copied())
-                        .collect();
+                    let quantized: Vec<Option<Codec>> = bound.operand_formats().collect();
                     let verdict = diagnose_packed_row_block(bound, &quantized);
                     proxima_telemetry::debug!(node = ?bound.node, kind = %kind, verdict = ?verdict, "diagnose_packed_row_block");
                     expert_reduce_kinds.push(kind);
@@ -2126,18 +2106,14 @@ pub(super) mod classify_kind_packed_row_marker_tests {
             let mut resolved =
                 bind_with_fusion(&program, &shapes, &[root], true, NumericPolicy::default())
                     .expect("the stacked block binds");
-            let mut packed_operands: PackedOperands = BTreeMap::new();
-            for node in [gate_node, up_node, down_node] {
-                packed_operands.insert(node, Codec::Q8_0);
-            }
-            proxima_tensor::correct_packed_matmul_layouts(
-                &mut resolved,
-                &packed_operands.keys().copied().collect(),
-            );
+            resolved = [gate_node, up_node, down_node].into_iter().fold(resolved, |ops, node| {
+                ops.into_iter().map(|op| reading_packed(op, node, Codec::Q8_0)).collect()
+            });
+            proxima_tensor::correct_packed_matmul_layouts(&mut resolved);
 
             let mut expert_reduce_kinds = Vec::new();
             for bound in &resolved {
-                let touches_expert_weight = bound.operands().iter().any(|(node, _, _)| {
+                let touches_expert_weight = bound.operands().iter().any(|(node, _, _, _)| {
                     *node == gate_node || *node == up_node || *node == down_node
                 });
                 if !touches_expert_weight {
@@ -2147,7 +2123,7 @@ pub(super) mod classify_kind_packed_row_marker_tests {
                     proxima_tensor::BoundOpKind::Reduce {
                         keep: proxima_tensor::Keep::Reduce,
                         ..
-                    } => expert_reduce_kinds.push(classify_kind(bound, &packed_operands)),
+                    } => expert_reduce_kinds.push(classify_kind(bound)),
                     proxima_tensor::BoundOpKind::Elementwise { .. } => panic!(
                         "{sequence} tokens: an unfused elementwise op (node {:?}, extents {:?}) \
                          still reads an expert weight stack",
@@ -2263,23 +2239,21 @@ pub(super) mod classify_kind_packed_row_marker_tests {
             bind_with_fusion(&program, &shapes, &[root], true, NumericPolicy::default())
                 .expect("the routed-expert-shaped ffn binds");
 
-        let mut packed_operands: PackedOperands = BTreeMap::new();
-        packed_operands.insert(expert_w_gate_node, Codec::Q4K);
-        packed_operands.insert(expert_w_up_node, Codec::Q4K);
-        packed_operands.insert(expert_w_down_node, Codec::Q4K);
+        resolved = [expert_w_gate_node, expert_w_up_node, expert_w_down_node]
+            .into_iter()
+            .fold(resolved, |ops, node| {
+                ops.into_iter().map(|op| reading_packed(op, node, Codec::Q4K)).collect()
+            });
 
         // `omega::metal::prepare` (`metal.rs:6530`) always runs this
         // correction before `emit`/`classify_kind` ever see `resolved` --
         // production's own layout, not the declared-shape layout every
         // packed weight would otherwise wrongly decline against.
-        proxima_tensor::correct_packed_matmul_layouts(
-            &mut resolved,
-            &packed_operands.keys().copied().collect(),
-        );
+        proxima_tensor::correct_packed_matmul_layouts(&mut resolved);
 
         let mut expert_reduce_kinds = Vec::new();
         for bound in &resolved {
-            let touches_expert_weight = bound.operands().iter().any(|(node, _, _)| {
+            let touches_expert_weight = bound.operands().iter().any(|(node, _, _, _)| {
                 *node == expert_w_gate_node
                     || *node == expert_w_up_node
                     || *node == expert_w_down_node
@@ -2292,7 +2266,7 @@ pub(super) mod classify_kind_packed_row_marker_tests {
                     keep: proxima_tensor::Keep::Reduce,
                     ..
                 } => {
-                    let kind = classify_kind(bound, &packed_operands);
+                    let kind = classify_kind(bound);
                     expert_reduce_kinds.push(kind);
                 }
                 proxima_tensor::BoundOpKind::Elementwise { .. } => {
@@ -2336,7 +2310,6 @@ pub(super) mod classify_kind_packed_row_marker_tests {
 #[cfg(feature = "instrument")]
 pub(super) fn diagnose_dense_kind(
     bound: &BoundOp,
-    packed_operands: &PackedOperands,
     numeric_policy: NumericPolicy,
 ) -> String {
     let BoundOpKind::Reduce {
@@ -2348,11 +2321,7 @@ pub(super) fn diagnose_dense_kind(
     else {
         return "NotReduce".to_string();
     };
-    let quantized: Vec<Option<Codec>> = bound
-        .operands()
-        .iter()
-        .map(|(node, _, _)| packed_operands.get(node).copied())
-        .collect();
+    let quantized: Vec<Option<Codec>> = bound.operand_formats().collect();
     match diagnose_dense_batched_gemm_block(
         bound,
         &quantized,
@@ -2373,7 +2342,7 @@ pub(super) fn diagnose_dense_kind(
 /// (or would take) the row-blocked path; `Some(<debug of the rejection>)`
 /// names the exact gate that rejected it.
 #[cfg(feature = "instrument")]
-pub(super) fn diagnose_kind(bound: &BoundOp, packed_operands: &PackedOperands) -> Option<String> {
+pub(super) fn diagnose_kind(bound: &BoundOp) -> Option<String> {
     let BoundOpKind::Reduce {
         keep: Keep::Reduce,
         output_axes,
@@ -2382,18 +2351,14 @@ pub(super) fn diagnose_kind(bound: &BoundOp, packed_operands: &PackedOperands) -
     else {
         return None;
     };
-    let quantized: Vec<Option<Codec>> = bound
-        .operands()
-        .iter()
-        .map(|(node, _, _)| packed_operands.get(node).copied())
-        .collect();
+    let quantized: Vec<Option<Codec>> = bound.operand_formats().collect();
     Some(match diagnose_packed_row_block(bound, &quantized) {
         Ok(()) => "PASS".to_string(),
         Err(rejection) => {
             let operand_layouts: Vec<_> = bound
                 .operands()
                 .iter()
-                .map(|(_, layout, _)| layout)
+                .map(|(_, layout, _, _)| layout)
                 .collect();
             format!(
                 "{rejection:?}; extents={:?}; output_axes={output_axes:?}; operand_layouts={operand_layouts:?}",

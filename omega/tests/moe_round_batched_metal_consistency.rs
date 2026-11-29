@@ -479,7 +479,7 @@ fn round_batched_launch_forms(fixture: &RoutesFirstProgram) -> Vec<&'static str>
         .iter()
         .filter(|op| matches!(op.kind, BoundOpKind::RoundBatchedReduce { .. }))
         .map(|op| {
-            let kernel = omega::emit(op, &omega::PackedOperands::new(), NumericPolicy::default())
+            let kernel = omega::emit(op, NumericPolicy::default())
                 .expect("round-batched reduce emits");
             match kernel.grid.grid2d {
                 Some(_) => "flat",

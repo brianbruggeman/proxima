@@ -49,11 +49,14 @@ fn main() -> anyhow::Result<()> {
 }
 
 #[cfg(all(feature = "metal", feature = "metal-tiled-gemm", target_os = "macos"))]
+#[path = "../tests/fixture_format/mod.rs"]
+mod fixture_format;
+
+#[cfg(all(feature = "metal", feature = "metal-tiled-gemm", target_os = "macos"))]
 fn run() -> anyhow::Result<()> {
     use anyhow::Context;
     use core::ffi::c_void;
     use core::ptr::NonNull;
-    use std::collections::BTreeSet;
     use std::io::{Read, Seek, SeekFrom};
 
     use objc2::rc::Retained;
@@ -382,16 +385,16 @@ fn run() -> anyhow::Result<()> {
     let shapes = infer(&program, &[]).context("gate program infers")?;
     let mut bound_ops =
         bind(&program, &shapes, &[gate_node], numeric_policy).context("gate program binds")?;
-    let packed_node_set: BTreeSet<NodeId> = [weight_node].into_iter().collect();
-    correct_packed_matmul_layouts(&mut bound_ops, &packed_node_set);
+    bound_ops = bound_ops
+        .into_iter()
+        .map(|op| fixture_format::reading_packed(op, weight_node, omega::Codec::Q4_0))
+        .collect();
+    correct_packed_matmul_layouts(&mut bound_ops);
     let bound = bound_ops
         .into_iter()
         .find(|op| op.node == gate_node)
         .context("gate's own fused reduce is present in the bound program")?;
-    let packed_operands: omega::PackedOperands =
-        std::collections::BTreeMap::from([(weight_node, omega::Codec::Q4_0)]);
-    let kernel =
-        omega::emit(&bound, &packed_operands, numeric_policy).context("production kernel emits")?;
+    let kernel = omega::emit(&bound, numeric_policy).context("production kernel emits")?;
     let uniform_bytes = omega::metal::pack_uniforms_for(&bound, numeric_policy)
         .context("production uniforms pack")?;
 
@@ -504,7 +507,7 @@ fn run() -> anyhow::Result<()> {
     // hand-edited copy of `source_a`.
     let source_a_wide: anyhow::Result<String> =
         temp_env::with_var("PROXIMA_TILED_GEMM_WIDE_WEIGHT_STAGE", Some("1"), || {
-            Ok(omega::emit(&bound, &packed_operands, numeric_policy)
+            Ok(omega::emit(&bound, numeric_policy)
                 .context("wide-weight-stage kernel emits")?
                 .source)
         });
@@ -521,7 +524,7 @@ fn run() -> anyhow::Result<()> {
             ("PROXIMA_TILED_GEMM_DIRECT_STORE", Some("1")),
         ],
         || {
-            Ok(omega::emit(&bound, &packed_operands, numeric_policy)
+            Ok(omega::emit(&bound, numeric_policy)
                 .context("wide-weight-stage + direct-store kernel emits")?
                 .source)
         },

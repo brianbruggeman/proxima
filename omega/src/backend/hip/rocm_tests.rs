@@ -1,4 +1,3 @@
-use std::collections::BTreeMap;
 
 use super::binding::{bind_ordinal, release_after_bind};
 use super::buffer::{offset_pointer, window_end};
@@ -347,7 +346,6 @@ fn hiprtc_compiles_the_emitted_wave32_and_wave64_masks() {
     let shapes = infer(&program, &[]).expect("the reduce infers");
     let bound = bind(&program, &shapes, &[root], NumericPolicy::llama_relaxed())
         .expect("the reduce binds under the reassociation policy");
-    let packed = BTreeMap::new();
     let device = match HipDevice::open(0) {
         Ok(device) => device,
         Err(HipDriverError::RuntimeNotInstalled { tried }) => {
@@ -360,7 +358,6 @@ fn hiprtc_compiles_the_emitted_wave32_and_wave64_masks() {
         let kernel = emit_hip_at_wave(
             wave,
             &bound[0],
-            &packed,
             NumericPolicy::llama_relaxed(),
             EmitDevice::default(),
             &OperandDtypes::new(),

@@ -29,7 +29,12 @@ fn main() -> anyhow::Result<()> {
 }
 
 #[cfg(all(feature = "metal", feature = "metal-tiled-gemm", target_os = "macos"))]
+#[path = "../tests/fixture_format/mod.rs"]
+mod fixture_format;
+
+#[cfg(all(feature = "metal", feature = "metal-tiled-gemm", target_os = "macos"))]
 mod ladder {
+    use super::fixture_format;
     use core::ffi::c_void;
     use core::ptr::NonNull;
     use std::collections::BTreeSet;
@@ -189,15 +194,16 @@ mod ladder {
         let shapes = infer(&program, &[]).context("matmul program infers")?;
         let mut bound_ops =
             bind(&program, &shapes, &[sum_node], policy).context("matmul program binds")?;
-        let packed_nodes: BTreeSet<NodeId> = [weight_node].into_iter().collect();
-        correct_packed_matmul_layouts(&mut bound_ops, &packed_nodes);
+        bound_ops = bound_ops
+            .into_iter()
+            .map(|op| fixture_format::reading_packed(op, weight_node, omega::Codec::Q4_0))
+            .collect();
+        correct_packed_matmul_layouts(&mut bound_ops);
         let bound = bound_ops
             .into_iter()
             .find(|op| op.node == sum_node)
             .context("the fused reduce is in the bound program")?;
-        let packed: omega::PackedOperands =
-            std::collections::BTreeMap::from([(weight_node, omega::Codec::Q4_0)]);
-        let kernel = omega::emit(&bound, &packed, policy).context("production kernel emits")?;
+        let kernel = omega::emit(&bound, policy).context("production kernel emits")?;
         let uniforms = omega::metal::pack_uniforms_for(&bound, policy).context("uniforms pack")?;
         let spec = kernel
             .grid

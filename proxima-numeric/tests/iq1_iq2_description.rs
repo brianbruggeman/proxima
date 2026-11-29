@@ -11,12 +11,10 @@
 //! Nothing here decodes: this file checks that the description says where each member lives and
 //! that the generic walker refuses to read it.
 
-use proxima_numeric::tables::{
-    IQ1S_GRID, IQ2S_GRID, IQ2XXS_GRID, KMASK_IQ2XS, KSIGNS_IQ2XS,
-};
+use proxima_numeric::tables::{IQ1S_GRID, IQ2S_GRID, IQ2XXS_GRID, KMASK_IQ2XS, KSIGNS_IQ2XS};
 use proxima_numeric::{
-    BlockLayout, LevelFormat, LevelGeometry, LevelTable, NumericError, NumericFormat, Plane,
-    decode_blocks, encode_blocks,
+    BlockLayout, LevelFormat, LevelTable, NumericError, NumericFormat, Plane, decode_blocks,
+    encode_blocks,
 };
 
 const QK_K: usize = 256;
@@ -83,9 +81,7 @@ fn levels_of(format: NumericFormat) -> LevelFormat {
 }
 
 fn layout_of(format: NumericFormat) -> BlockLayout {
-    levels_of(format)
-        .packing()
-        .expect("a described format carries its exact packing")
+    levels_of(format).packing()
 }
 
 /// The bit addresses `plane` reads over the element indexes `0, step, 2*step, ...` below `limit`.
@@ -115,9 +111,11 @@ fn claim(
 
 fn scale_bits(layout: &BlockLayout) -> Vec<usize> {
     match layout.scale.pieces {
-        Some(pieces) => {
-            plane_bits(&pieces, usize::from(layout.scale.layout.width()) / usize::from(pieces.bits), 1)
-        }
+        Some(pieces) => plane_bits(
+            &pieces,
+            usize::from(layout.scale.layout.width()) / usize::from(pieces.bits),
+            1,
+        ),
         None => {
             let start = usize::from(layout.scale.byte_offset) * 8;
             (start..start + usize::from(layout.scale.layout.width())).collect()
@@ -126,8 +124,17 @@ fn scale_bits(layout: &BlockLayout) -> Vec<usize> {
 }
 
 fn sub_scale_claim(layout: &BlockLayout, member: &'static str) -> Claim {
-    let sub = layout.sub.as_ref().expect("these formats have sub-block scales");
-    claim("sub-block scale", member, &sub.scale.low, usize::from(sub.count), 1)
+    let sub = layout
+        .sub
+        .as_ref()
+        .expect("these formats have sub-block scales");
+    claim(
+        "sub-block scale",
+        member,
+        &sub.scale.low,
+        usize::from(sub.count),
+        1,
+    )
 }
 
 /// Every plane the format's description names, with the ggml member it must live in.
@@ -165,7 +172,11 @@ fn claims_of(format: NumericFormat) -> Vec<Claim> {
     }
     claims.push(Claim {
         plane: "super scale",
-        member: if format == NumericFormat::Iq1M { "scales" } else { "d" },
+        member: if format == NumericFormat::Iq1M {
+            "scales"
+        } else {
+            "d"
+        },
         bits: scale_bits(&layout),
     });
     claims
@@ -299,8 +310,16 @@ fn iq2_xxs_addresses_follow_dequantize_row_iq2_xxs() {
         // bytes aux8[l], then aux32[1] with the 7-bit sign index at bit 7*l
         let record = 2 + 8 * (element / 32);
         let lane = element % 32 / 8;
-        assert_eq!(layout.element.low.address(element), (record + lane) * 8, "grid of {element}");
-        assert_eq!(sign.address(element), (record + 4) * 8 + 7 * lane, "sign of {element}");
+        assert_eq!(
+            layout.element.low.address(element),
+            (record + lane) * 8,
+            "grid of {element}"
+        );
+        assert_eq!(
+            sign.address(element),
+            (record + 4) * 8 + 7 * lane,
+            "sign of {element}"
+        );
     }
     for sub_block in 0..8 {
         // ggml-quants.c:2517: aux32[1] >> 28
@@ -326,9 +345,21 @@ fn iq2_s_addresses_follow_dequantize_row_iq2_s() {
         // ggml-quants.c:2570-2577: qs[l] low byte, qh[ib32] bits 2*l, signs[l] at qs + 32
         let group = element / 8;
         let (ib32, lane) = (group / 4, group % 4);
-        assert_eq!(layout.element.low.address(element), (2 + group) * 8, "qs of {element}");
-        assert_eq!(high.address(element), (66 + ib32) * 8 + 2 * lane, "qh of {element}");
-        assert_eq!(sign.address(element), (34 + group) * 8 + element % 8, "sign of {element}");
+        assert_eq!(
+            layout.element.low.address(element),
+            (2 + group) * 8,
+            "qs of {element}"
+        );
+        assert_eq!(
+            high.address(element),
+            (66 + ib32) * 8 + 2 * lane,
+            "qh of {element}"
+        );
+        assert_eq!(
+            sign.address(element),
+            (34 + group) * 8 + element % 8,
+            "sign of {element}"
+        );
     }
     for sub_block in 0..16 {
         // ggml-quants.c:2573-2574: scales[ib32] low nibble then high, per 16 elements
@@ -355,12 +386,23 @@ fn iq1_s_addresses_follow_dequantize_row_iq1_s() {
         let group = element / 8;
         let (ib, lane) = (group / 4, group % 4);
         let word = (34 + 2 * ib) * 8;
-        assert_eq!(layout.element.low.address(element), (2 + group) * 8, "qs of {element}");
-        assert_eq!(high.address(element), word + 3 * lane, "qh index of {element}");
+        assert_eq!(
+            layout.element.low.address(element),
+            (2 + group) * 8,
+            "qs of {element}"
+        );
+        assert_eq!(
+            high.address(element),
+            word + 3 * lane,
+            "qh index of {element}"
+        );
         assert_eq!(delta.address(element), word + 15, "delta of {element}");
     }
     for sub_block in 0..8 {
-        assert_eq!(sub.scale.low.address(sub_block), (34 + 2 * sub_block) * 8 + 12);
+        assert_eq!(
+            sub.scale.low.address(sub_block),
+            (34 + 2 * sub_block) * 8 + 12
+        );
     }
     assert_eq!((sub.scale.bias, sub.scale_multiplier), (-1, 2));
 }
@@ -380,7 +422,11 @@ fn iq1_m_addresses_follow_dequantize_row_iq1_m() {
         let group = element / 8;
         let (ib, lane) = (group / 4, group % 4);
         let nibble = (32 + 2 * ib + lane / 2) * 8 + 4 * (lane % 2);
-        assert_eq!(layout.element.low.address(element), group * 8, "qs of {element}");
+        assert_eq!(
+            layout.element.low.address(element),
+            group * 8,
+            "qs of {element}"
+        );
         assert_eq!(high.address(element), nibble, "qh index of {element}");
         assert_eq!(delta.address(element), nibble + 3, "delta of {element}");
     }
@@ -393,7 +439,10 @@ fn iq1_m_addresses_follow_dequantize_row_iq1_m() {
         );
     }
     // ggml-quants.c:2703: the f16 super-scale is the top nibble of each of sc[0..4], low nibble first
-    let pieces = layout.scale.pieces.expect("iq1_m's super-scale is scattered");
+    let pieces = layout
+        .scale
+        .pieces
+        .expect("iq1_m's super-scale is scattered");
     for piece in 0..4 {
         assert_eq!(pieces.address(piece), (48 + 2 * piece) * 8 + 12);
     }
@@ -411,7 +460,10 @@ fn level_maps_are_the_trained_tables_and_the_stated_constants() {
     else {
         panic!("iq2_xxs is a signed byte grid");
     };
-    assert_eq!((grid, sign_table, unit_shift), (&IQ2XXS_GRID[..], Some(&KSIGNS_IQ2XS[..]), 3));
+    assert_eq!(
+        (grid, sign_table, unit_shift),
+        (&IQ2XXS_GRID[..], Some(&KSIGNS_IQ2XS[..]), 3)
+    );
     let LevelTable::SignedGrid64 {
         grid,
         sign_table,
@@ -437,7 +489,10 @@ fn level_maps_are_the_trained_tables_and_the_stated_constants() {
 
 #[test]
 fn grid_tables_are_verbatim_at_their_ends() {
-    assert_eq!((IQ2XXS_GRID.len(), IQ2S_GRID.len(), IQ1S_GRID.len()), (256, 1024, 2048));
+    assert_eq!(
+        (IQ2XXS_GRID.len(), IQ2S_GRID.len(), IQ1S_GRID.len()),
+        (256, 1024, 2048)
+    );
     // ggml-common.h:561 and :624, :759 and :1014, :1136 and :1647
     assert_eq!(IQ2XXS_GRID[0], 0x0808_0808_0808_0808);
     assert_eq!(IQ2XXS_GRID[255], 0x2b2b_2b19_0808_1908);
@@ -480,22 +535,18 @@ fn describes_its_codes(table: &LevelTable) -> bool {
 #[test]
 fn no_format_in_all_is_external() {
     let mut level_formats = 0;
-    let mut codebook_only = 0;
     for format in NumericFormat::ALL {
         if let NumericFormat::Levels(levels) = format {
             level_formats += 1;
             assert!(describes_its_codes(&levels.levels), "{format:?}");
-            if matches!(levels.geometry, LevelGeometry::Codebook { .. }) {
-                codebook_only += 1;
-            }
         }
     }
     assert!(level_formats > 0, "no level format in ALL");
-    assert_eq!(codebook_only, 0);
     for format in FOUR {
-        assert!(
-            levels_of(format).packing().is_some(),
-            "{format:?} carries a packing, not just a block shape"
+        assert_eq!(
+            levels_of(format).packing().elements,
+            levels_of(format).elements(),
+            "{format:?} carries its packing"
         );
     }
 }
@@ -517,21 +568,25 @@ fn control_one_changed_offset_fails_the_member_comparison() {
         for bit in &mut target.bits {
             *bit += shift;
         }
-        assert!(mismatch(format, &claims).is_some(), "{format:?} {plane} moved by {shift}");
+        assert!(
+            mismatch(format, &claims).is_some(),
+            "{format:?} {plane} moved by {shift}"
+        );
     }
     let untouched = claims_of(NumericFormat::Iq2S);
     assert_eq!(mismatch(NumericFormat::Iq2S, &untouched), None);
 }
 
 #[test]
-fn the_crate_describes_these_formats_without_decoding_or_encoding_them() {
+fn the_walker_decodes_these_formats_and_the_crate_does_not_encode_them() {
     let mut values = [0.0_f32; QK_K];
     for format in FOUR {
         let mut bytes = vec![0_u8; usize::from(format.bytes_per_block())];
-        assert!(matches!(
+        assert_eq!(
             decode_blocks(&format, &bytes, &mut values),
-            Err(NumericError::NoDecoder { .. })
-        ));
+            Ok(1),
+            "{format:?}"
+        );
         assert!(matches!(
             encode_blocks(&format, &values, &mut bytes),
             Err(NumericError::UnsupportedEncode { .. })
@@ -543,6 +598,6 @@ fn the_crate_describes_these_formats_without_decoding_or_encoding_them() {
 fn block_layout_is_none_for_the_four_but_their_packing_is_kept() {
     for format in FOUR {
         assert_eq!(format.block_layout(), None, "{format:?}");
-        assert!(levels_of(format).packing().is_some(), "{format:?}");
+        assert_eq!(levels_of(format).packing(), layout_of(format), "{format:?}");
     }
 }

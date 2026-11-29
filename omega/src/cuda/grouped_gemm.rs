@@ -14,8 +14,9 @@ use proxima_numeric::NumericPolicy;
 use proxima_tensor::{BoundOp, BoundOpKind, ContractionForm, Executes, product_contraction};
 
 use super::mma_gemm::{
-    GEMM_THREADS, MmaGemm, gemm_tiles, grouped_contraction_grant, mma_gemm_plan_for, weight_slot,
+    GEMM_THREADS, MmaGemm, gemm_tiles, mma_gemm_plan_for, weight_slot,
 };
+use super::target::Target;
 use super::{Codec, CudaGridSpec, CudaKernel, EmitError, gather_slots};
 use crate::lowering::Binding;
 use crate::route_compaction::{
@@ -46,17 +47,18 @@ pub(super) fn prepass_entry(entry: &str) -> String {
 /// `Some` when the grouped emitter plans this op: a gathered weight whose route follows the token
 /// axes, at least `grouped_min_tokens` routed rows, and a codec the tensor-core body decodes.
 pub(super) fn grouped_gemm_plan(
+    target: Target,
     resolved: &BoundOp,
     quantized: &[Option<Codec>],
     numeric_policy: NumericPolicy,
+    grant: &Executes,
 ) -> Option<GroupedGemm> {
     let [first, second] = quantized else {
         return None;
     };
     let (weight, _, _) = weight_slot(*first, *second)?;
     let contraction = product_contraction(resolved, weight)?;
-    let grant = grouped_contraction_grant(Executes::BASE);
-    let gemm = mma_gemm_plan_for(resolved, quantized, numeric_policy, &grant, ContractionForm::Grouped)?;
+    let gemm = mma_gemm_plan_for(target, resolved, quantized, numeric_policy, grant, ContractionForm::Grouped)?;
     let lookup = resolved.operands()[weight].2.as_ref()?;
     let slot = gather_slots(resolved)[weight]?;
     Some(GroupedGemm {

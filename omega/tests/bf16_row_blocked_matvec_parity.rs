@@ -141,7 +141,8 @@ fn bf16_router_row_blocked_matvec_matches_the_host_decode() {
     let got = evaluated.root().to_vec();
     let want = reference(&router, &activation);
 
-    assert!(kernel_keys.iter().any(|key| key.contains("_cbfB1")), "the row-blocked kernel was never selected (`B` is the packed_row_block_shape token after the codec tokens `bf`): {kernel_keys:?}");
+    let row_blocked_key = format!("_c{}{}B1", omega::operand_format_token(blocks[0].format()), omega::operand_format_token(None));
+    assert!(kernel_keys.iter().any(|key| key.contains(&row_blocked_key)), "the row-blocked kernel was never selected (`B` is the packed_row_block_shape token after the operand tokens): {kernel_keys:?}");
     assert_eq!(got.len(), want.len(), "one f32 per router row");
     assert!(got.iter().all(|value| value.is_finite()), "a non-finite output would pass the tolerance comparison vacuously");
     let wrong = out_of_tolerance(&got, &want, 0);

@@ -212,7 +212,7 @@ pub struct Kernel {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct GridSpec {
     pub threads: u64,
-    /// `Some(SIMD_WIDTH)` for a cooperative reduce (see `reduce_is_cooperative`):
+    /// `Some(SIMD_WIDTH)` for a cooperative reduce (see `reduce_is_cooperative_dispatch`):
     /// the driver must dispatch threadgroups exactly this wide so every
     /// SIMD-group boundary lands on an output-element boundary (`gid / SIMD_WIDTH`
     /// is only a valid output index under that alignment — see
@@ -336,10 +336,9 @@ pub struct Grid2DSpec {
 ///     proxima_numeric::NumericPolicy::default(),
 /// )?;
 ///
-/// // no packed (quantized/half-precision) operand in this program, so an
-/// // empty codec table is exactly right -- see `PackedOperands`'s own doc.
-/// let packed_operands = omega::PackedOperands::new();
-/// let kernel = omega::emit(&bound_ops[0], &packed_operands, proxima_numeric::NumericPolicy::default())?;
+/// // no packed (quantized/half-precision) operand in this program: every bound operand's
+/// // format is `None`, which is what `bind` stamps for a dense leaf.
+/// let kernel = omega::emit(&bound_ops[0], proxima_numeric::NumericPolicy::default())?;
 /// assert!(kernel.source.contains("kernel void"));
 /// assert!(kernel.source.contains("tanh("));
 /// assert_eq!(kernel.bindings.len(), 3); // one input, one output, uniforms
@@ -1307,135 +1306,6 @@ pub const BFLOAT16_BLOCK_BYTES: usize = proxima_gguf::quant::bf16::BLOCK_BYTES;
 /// from `proxima_gguf::quant::bf16::QK_BF16`.
 pub const BFLOAT16_BLOCK_ELEMENTS: usize = proxima_gguf::quant::bf16::QK_BF16;
 
-/// The [`Codec`] a raw [`QuantizedBlock`] carries, if any — the one place
-/// every driver (`cuda_driver::packed_codec`, `wgpu_driver::
-/// packed_operands_of`, `metal::device_buffers_arena_plan::
-/// packed_operands_of`) asks "is this operand packed, and under which
-/// codec." Each driver still decides its OWN supported subset (not every
-/// backend has an unpack kernel for every codec this returns `Some` for) —
-/// this only answers whether `Codec` has a variant for the block at all.
-/// `None` for the two non-quantized carriers ([`QuantizedBlock::Float32`]/
-/// `Int32`) and for the codecs with no `Codec`/unpack-kernel entry anywhere
-/// yet ([`Codec::Iq4Nl`]/`Iq2Xs`/`Iq3Xxs`) — decode-only, CPU-side
-/// so far (see `proxima_tensor::cpu`). Free function, not an inherent
-/// method: `Codec` is `proxima_numeric::codec::Codec`, foreign to this crate
-/// (guiding-principles §20 rules out a blanket impl / newtype to host one).
-// arm-only-used: every real caller (`wgpu_driver::packed_operands_of`, `metal::device_buffers_arena_plan::
-// packed_operands_of`, this doc's own list) lives behind a driver feature
-// that is off in a default x86_64 build (`wgpu-backend` is
-// non-default; `metal` additionally requires `target_os = "macos"`) --
-// without this the function is genuinely dead there, not merely unused in
-// one crate's tests.
-#[cfg(all(
-    feature = "std",
-    any(
-        all(feature = "metal", target_os = "macos"),
-        feature = "wgpu-backend",
-        feature = "cuda-driver"
-    )
-))]
-pub(crate) fn codec_from_quantized_block(block: &QuantizedBlock<'_>) -> Option<Codec> {
-    let (QuantizedBlock::Packed { codec, .. } | QuantizedBlock::PackedStrided { codec, .. }) =
-        block
-    else {
-        return None;
-    };
-    // Driver-NEUTRAL: a codec is listed here when some backend can consume its
-    // packed bytes, not when Metal can. CUDA serves `Q1_0`/`Q2_0`/`Pq2_0`/
-    // `Ptq1_0` (`cuda.rs`'s `*_UNPACK_CUDA` splices) which Metal has no
-    // `operand_read` arm for, so a Metal-only list here silently withdrew four
-    // CUDA capabilities (`cuda_driver::tests::codecs_with_a_cuda_unpack_kernel_keep_their_bytes`
-    // measured that). Each driver narrows to its own set: Metal in
-    // `packed_operands_of` (via [`crate::msl::metal_operand_read_decodes`]),
-    // CUDA in `cuda_driver::packed_codec`'s own second match.
-    match *codec {
-        Codec::Q2K
-        | Codec::Q3K
-        | Codec::Q4K
-        | Codec::Q5K
-        | Codec::Q6K
-        | Codec::Q8_0
-        | Codec::Q4_0
-        | Codec::Q5_1
-        | Codec::Q5_0
-        | Codec::Q1_0
-        | Codec::Q2_0
-        | Codec::Pq2_0
-        | Codec::Ptq1_0
-        | Codec::Float16
-        | Codec::BFloat16
-        | Codec::BFloat8
-        | Codec::Bf8E5M2
-        | Codec::Bf4E2M1
-        | Codec::Fp6E3M2
-        | Codec::Iq4Xs
-        | Codec::Iq3S => Some(*codec),
-        unnamed => unnamed_scalar_layout(unnamed).map(|_| unnamed),
-    }
-}
-
-/// The layout of a scalar format that has no frozen name and whose elements have a flat address
-/// (width fills whole bytes or divides a byte) -- exactly the layouts
-/// [`layout_render::layout_unpack_msl`] renders an accessor for. Admission follows renderability,
-/// not a name list: a new split needs no arm anywhere.
-#[must_use]
-pub(crate) fn unnamed_scalar_layout(codec: Codec) -> Option<FloatLayout> {
-    let Codec::Scalar(layout) = codec else {
-        return None;
-    };
-    let width = layout.width();
-    let flat = width != 0 && width <= 32 && (width % 8 == 0 || width <= 16);
-    if flat && codec_cache_token(codec) == UNRECOGNISED_TOKEN {
-        Some(layout)
-    } else {
-        None
-    }
-}
-
-/// The helper name an unnamed scalar's flat accessor is rendered under, keyed by description so two
-/// splits never share one.
-pub(crate) fn unnamed_scalar_accessor_name(codec: Codec) -> String {
-    format!("{}_element", codec_cache_key(codec))
-}
-
-/// Whether Metal's `operand_read` decodes `codec` from packed bytes -- the one
-/// list that decides what a Metal kernel may read.
-///
-/// Metal-only by construction, and separate from
-/// [`codec_from_quantized_block`] on purpose: that accessor answers "does any
-/// backend consume these bytes", while this answers "can the MSL emitted from
-/// this crate". Every codec `operand_read` has an arm for is `true`; a packed
-/// block whose codec is `false` is refused at plan time
-/// (`MetalError::UnsupportedPackedCodec`) rather than read as `f32` elements.
-// gated exactly like its only caller (`omega::metal`, which `lib.rs` compiles
-// only for a metal feature on a macos target); under `--features std,cuda` this
-// list is genuinely unreachable, and `-D warnings` is right to say so
-#[cfg(all(feature = "metal", target_os = "macos"))]
-#[must_use]
-pub(crate) fn metal_operand_read_decodes(codec: Codec) -> bool {
-    unnamed_scalar_layout(codec).is_some()
-        || matches!(
-            codec,
-            Codec::Q2K
-            | Codec::Q3K
-            | Codec::Q4K
-            | Codec::Q5K
-            | Codec::Q6K
-            | Codec::Q8_0
-            | Codec::Q4_0
-            | Codec::Q5_1
-            | Codec::Q5_0
-            | Codec::Float16
-            | Codec::BFloat16
-            | Codec::BFloat8
-            | Codec::Bf8E5M2
-            | Codec::Bf4E2M1
-            | Codec::Fp6E3M2
-            | Codec::Iq4Xs
-            | Codec::Iq3S
-    )
-}
-
 /// What [`codec_cache_token`] returns for a format it has no frozen spelling for.
 const UNRECOGNISED_TOKEN: &str = "unrecognised";
 
@@ -1470,8 +1340,8 @@ pub(crate) const fn codec_cache_token(codec: Codec) -> &'static str {
         Codec::Fp6E3M2 => "fp6_e3m2",
         Codec::Iq3S => "iq3s",
         Codec::Iq4Xs => "iq4xs",
-        // No Metal unpack kernel exists for any of these 20 -- `PackedOperands`
-        // is only ever populated via `codec_from_quantized_block`
+        // No Metal unpack kernel exists for any of these 20 -- an operand's format
+        // is only ever stamped from `packed_format`
         // (this module's own fn), which maps exactly the 16 codecs above, so
         // these arms are unreachable by construction. Exhaustive anyway:
         // `Codec` is `#[non_exhaustive]`-free and foreign here, so a new
@@ -2302,7 +2172,7 @@ pub(super) fn packed_row_reduction_bound_token(metal: &MetalOnlyExtras) -> Strin
 /// batched loads made a 26B prefill norm kernel's step cost rise by 1.4% with
 /// no change in its own kernel time, so the fold keeps its duplicate load.
 #[must_use]
-pub(crate) fn operand_aliases(operands: &[(NodeId, Layout, Option<Lookup>)]) -> Vec<usize> {
+pub(crate) fn operand_aliases(operands: &[BoundOperand]) -> Vec<usize> {
     operands
         .iter()
         .enumerate()
@@ -2422,7 +2292,9 @@ mod row_block_step_bytes_tests {
             .filter(|codec| block_rendered_elements(*codec).is_none())
             .collect();
 
+        let q2k = NumericFormat::ALL.iter().copied().find(|format| format.debug_name() == Some("Q2K")).expect("q2_k is a named format");
         for required in [
+            q2k,
             NumericFormat::Q3K,
             NumericFormat::Q4K,
             NumericFormat::Q5K,

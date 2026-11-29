@@ -15,6 +15,9 @@
 #![allow(clippy::expect_used)] // a failed emit in a bench is a broken setup, not a sample
 
 #[cfg(all(feature = "std", feature = "cuda"))]
+#[path = "../tests/fixture_format/mod.rs"]
+mod fixture_format;
+
 mod bench {
     use std::time::Duration;
 
@@ -23,7 +26,8 @@ mod bench {
     use proxima_tensor::{
         Extent, IndexMap, Keep, NodeId, Op, Reduce, ReduceInit, ScalarOp, append, bind, infer, projection,
     };
-    use omega::{Codec, PackedOperands, config::RuntimeConfig, emit_cuda_with_policy};
+    use super::fixture_format;
+    use omega::{Codec, config::RuntimeConfig, emit_cuda_with_policy};
 
     const SHAPES: [(u32, u32, &str); 3] = [
         (6144, 2048, "flint_ffn_up_gate"),
@@ -85,7 +89,7 @@ mod bench {
         rows: u32,
         k: u32,
         policy: NumericPolicy,
-    ) -> (proxima_tensor::BoundOp, PackedOperands) {
+    ) -> proxima_tensor::BoundOp {
         let (program, root) = q4_0_matvec_program(rows, k);
         let shapes = infer(&program, &[]).expect("the matvec shape infers");
         let bound = bind(&program, &shapes, &[root], policy)
@@ -93,9 +97,8 @@ mod bench {
             .into_iter()
             .next()
             .expect("one bound matvec");
-        let mut packed = PackedOperands::new();
-        packed.insert(bound.operands()[0].0, Codec::Q4_0);
-        (bound, packed)
+        let weight = bound.operands()[0].0;
+        fixture_format::reading_packed(bound, weight, Codec::Q4_0)
     }
 
     pub(crate) fn bench_staged_matvec_emit(criterion: &mut Criterion) {
@@ -112,12 +115,12 @@ mod bench {
         println!("criterion_sample_size={sample_size} (criterion's floor is 10)");
 
         for (rows, k, label) in SHAPES {
-            let (live, packed) = staged_matvec(rows, k, policy);
-            let kernel = emit_cuda_with_policy(&live, &packed, policy).expect("the staged matvec emits");
+            let live = staged_matvec(rows, k, policy);
+            let kernel = emit_cuda_with_policy(&live, policy).expect("the staged matvec emits");
             assert!(!kernel.grid.is_idle(), "{label} must launch");
-            let (empty, empty_packed) = staged_matvec(0, k, policy);
+            let empty = staged_matvec(0, k, policy);
             let empty_kernel =
-                emit_cuda_with_policy(&empty, &empty_packed, policy).expect("the empty shape emits");
+                emit_cuda_with_policy(&empty, policy).expect("the empty shape emits");
             assert!(empty_kernel.grid.is_idle(), "{label} empty shape is idle");
             println!(
                 "shape={label} rows={rows} k={k} threads={} blocks={} source_bytes={} idle_threads={}",
@@ -136,7 +139,7 @@ mod bench {
             emit_group.bench_function("live", |bencher| {
                 bencher.iter(|| {
                     std::hint::black_box(
-                        emit_cuda_with_policy(&live, &packed, policy)
+                        emit_cuda_with_policy(&live, policy)
                             .expect("the staged matvec emits"),
                     )
                 });
@@ -144,7 +147,7 @@ mod bench {
             emit_group.bench_function("idle", |bencher| {
                 bencher.iter(|| {
                     std::hint::black_box(
-                        emit_cuda_with_policy(&empty, &empty_packed, policy)
+                        emit_cuda_with_policy(&empty, policy)
                             .expect("the empty staged matvec emits"),
                     )
                 });

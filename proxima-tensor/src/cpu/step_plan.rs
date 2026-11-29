@@ -100,7 +100,7 @@ impl CpuStepPlan {
             inputs,
             scratch,
             expert_sources,
-            (exact_activations, None),
+            (cpu_executes(exact_activations), None),
             #[cfg(feature = "instrument")]
             0,
         )

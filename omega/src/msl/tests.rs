@@ -1,20 +1,38 @@
+#[cfg(feature = "metal")]
 use alloc::collections::BTreeSet;
 use alloc::vec;
 use alloc::vec::Vec;
 
-#[cfg(feature = "metal-grouped-gemm")]
+use crate::fixture_format::reading_packed;
+use proxima_numeric::DType;
+#[cfg(feature = "metal")]
 use proxima_tensor::correct_packed_matmul_layouts;
 #[cfg(feature = "metal-grouped-gemm")]
 use proxima_tensor::spec::{
     Activation, ExpertGatingFunc, MoeFfnSpec, MoeProjectionStrategy, MoeRouter, append_moe_ffn,
     input_leaf, scalar_constant,
 };
-use proxima_tensor::{AxisTerm, Extent, IndexMap, Keep, Op, Reduce, ReduceInit, ScalarOp, append, bind, infer, map};
-use proxima_numeric::{DType};
+use proxima_tensor::{
+    AxisTerm, Extent, IndexMap, Keep, Op, Reduce, ReduceInit, ScalarOp, TensorError, append, infer,
+    map,
+};
 
 use proxima_numeric::float_layout::FloatLayout;
 
 use super::*;
+
+/// `proxima_tensor::bind` followed by [`lower`] under the same policy and Metal's [`executes`]:
+/// the classifiers read the reduce schedule `lower` wrote, so every fixture op carries it.
+pub(crate) fn bind(
+    program: &[Op],
+    shapes: &proxima_tensor::Shapes,
+    outputs: &[NodeId],
+    numeric_policy: NumericPolicy,
+) -> Result<Vec<BoundOp>, TensorError> {
+    let mut ops = proxima_tensor::bind(program, shapes, outputs, numeric_policy)?;
+    lower(&mut ops, numeric_policy, &executes());
+    Ok(ops)
+}
 
 /// The last node `program` builds -- what every fixture in this module
 /// treats as "the answer" by construction (`proxima_tensor::op`'s own
@@ -52,31 +70,45 @@ fn plain_and_saturating_e5m2_decode_every_code_alike_so_one_accessor_reads_both(
                 != decode(code, FloatLayout::E5M2_SATURATING).to_bits()
         })
         .collect();
-    assert_eq!(differing, Vec::<u32>::new(), "the layouts differ only in how overflow encodes");
+    assert_eq!(
+        differing,
+        Vec::<u32>::new(),
+        "the layouts differ only in how overflow encodes"
+    );
 
-    let plain = signature_tokens_prelude::operand_read(0, "index", Some(Codec::BFloat8));
-    let saturating = signature_tokens_prelude::operand_read(0, "index", Some(Codec::Bf8E5M2));
-    assert_eq!(plain, saturating);
-    assert_eq!(plain, "bf8_e5m2_element(in0 + index, 0u)");
+    let read_of = |codec: Codec| {
+        signature_tokens_prelude::operand_read(&[Some(codec)], 0, "index", Some(codec))
+    };
+    assert_eq!(read_of(Codec::BFloat8), read_of(Codec::Bf8E5M2));
+    assert!(read_of(Codec::BFloat8).starts_with("packed_element_0(in0, "));
 }
 
 #[test]
 fn brain_float_scalar_codecs_read_packed_bytes_directly() {
-    let bf8_read =
-        signature_tokens_prelude::operand_read(0, "native_packed_index", Some(Codec::Bf8E5M2));
-    assert_eq!(bf8_read, "bf8_e5m2_element(in0 + native_packed_index, 0u)");
+    let bf8_read = signature_tokens_prelude::operand_read(
+        &[Some(Codec::Bf8E5M2)],
+        0,
+        "native_packed_index",
+        Some(Codec::Bf8E5M2),
+    );
+    assert!(bf8_read.starts_with("packed_element_0(in0, "), "{bf8_read}");
+    let mut bf8_preamble = String::new();
+    signature_tokens_prelude::render_packed_accessors(&mut bf8_preamble, &[Some(Codec::Bf8E5M2)]);
+    assert!(bf8_preamble.contains("packed_element_0("), "{bf8_preamble}");
     let bf8_accessor =
         layout_render::layout_unpack_msl(FloatLayout::E5M2_SATURATING, "bf8_e5m2_element")
             .expect("an eight-bit layout has a flat accessor");
     assert!(bf8_accessor.contains("bf8_e5m2_element(device const uchar *payload, uint index)"));
     assert!(bf8_accessor.contains("payload[offset + 0u]"));
 
-    let bf4_read =
-        signature_tokens_prelude::operand_read(0, "native_packed_index", Some(Codec::Bf4E2M1));
-    assert_eq!(
-        bf4_read,
-        "bf4_e2m1_element(in0 + (native_packed_index / 2), (uint)(native_packed_index % 2))"
+    let bf4_read = signature_tokens_prelude::operand_read(
+        &[Some(Codec::Bf4E2M1)],
+        0,
+        "native_packed_index",
+        Some(Codec::Bf4E2M1),
     );
+    assert!(bf4_read.starts_with("packed_element_0(in0, "), "{bf4_read}");
+    assert!(bf4_read.contains("native_packed_index"), "{bf4_read}");
     let bf4_accessor = layout_render::layout_unpack_msl(FloatLayout::E2M1, "bf4_e2m1_element")
         .expect("a four-bit layout has a flat accessor");
     assert!(bf4_accessor.contains("uint bit = index * 4u;"));
@@ -125,8 +157,13 @@ fn elementwise_broadcast_decodes_omitted_axes_before_selected_axes() {
     .into_iter()
     .find(|candidate| candidate.node == equal)
     .expect("broadcast elementwise bound op");
-    let source = render_elementwise(&bound, "broadcast_test", &[None, None], &EmitKnobs::default())
-        .expect("broadcast elementwise renders");
+    let source = render_elementwise(
+        &bound,
+        "broadcast_test",
+        &[None, None],
+        &EmitKnobs::default(),
+    )
+    .expect("broadcast elementwise renders");
     let divide_axis_one = "remaining /= (uint)u.extents[1];";
     let assign_axis_zero = "coord[0] = remaining;";
     let divide_position = source
@@ -188,23 +225,20 @@ fn broadcast_over_trailing_axes(leading_extent: u32) -> BoundOp {
 
 #[test]
 fn elementwise_outermost_modulo_elision_changes_the_kernel_cache_key() {
-    let empty = BTreeMap::new();
     let unit_leading = broadcast_over_trailing_axes(1);
     let wide_leading = broadcast_over_trailing_axes(2);
 
-    let unit_source = emit(&unit_leading, &empty, NumericPolicy::default())
+    let unit_source = emit(&unit_leading, NumericPolicy::default())
         .expect("unit-leading plane scale emits")
         .source;
-    let wide_source = emit(&wide_leading, &empty, NumericPolicy::default())
+    let wide_source = emit(&wide_leading, NumericPolicy::default())
         .expect("wide-leading plane scale emits")
         .source;
 
     assert_ne!(unit_source, wide_source);
     assert_ne!(
-        kernel_cache_key(&unit_leading, &empty, NumericPolicy::default())
-            .expect("cache key builds"),
-        kernel_cache_key(&wide_leading, &empty, NumericPolicy::default())
-            .expect("cache key builds"),
+        kernel_cache_key(&unit_leading, NumericPolicy::default()).expect("cache key builds"),
+        kernel_cache_key(&wide_leading, NumericPolicy::default()).expect("cache key builds"),
         "two sources that differ on whether axis 1 is reduced modulo its extent must not share a pipeline"
     );
 }
@@ -251,8 +285,13 @@ fn elementwise_unit_leading_axis_is_never_decoded() {
     .into_iter()
     .find(|candidate| candidate.node == scaled)
     .expect("hidden-width scale bound op");
-    let source = render_elementwise(&bound, "unit_axis_test", &[None, None], &EmitKnobs::default())
-        .expect("hidden-width scale renders");
+    let source = render_elementwise(
+        &bound,
+        "unit_axis_test",
+        &[None, None],
+        &EmitKnobs::default(),
+    )
+    .expect("hidden-width scale renders");
     assert!(source.contains("coord[1] = remaining;"));
     assert!(!source.contains("u.extents[0]"));
     assert!(!source.contains("remaining /="));
@@ -262,8 +301,13 @@ fn elementwise_unit_leading_axis_is_never_decoded() {
 fn a_large_elementwise_grid_decodes_its_thread_index_without_an_integer_divide() {
     let prefill_wide = broadcast_over_trailing_axes(64);
 
-    let source = render_elementwise(&prefill_wide, "wide_scale", &[None, None], &EmitKnobs::default())
-        .expect("a 98,304-element plane scale renders");
+    let source = render_elementwise(
+        &prefill_wide,
+        "wide_scale",
+        &[None, None],
+        &EmitKnobs::default(),
+    )
+    .expect("a 98,304-element plane scale renders");
 
     assert!(source.contains("inline uint divmod_reciprocal("));
     assert!(
@@ -292,18 +336,19 @@ fn a_small_elementwise_grid_keeps_the_integer_decode() {
 
 #[test]
 fn the_reciprocal_decode_is_part_of_the_pipeline_identity() {
-    let empty = BTreeMap::new();
     let small = broadcast_over_trailing_axes(2);
     let wide = broadcast_over_trailing_axes(64);
 
-    let small_token = elementwise_addressing_cache_token(&small, &EmitKnobs::default()).expect("elementwise has a token");
-    let wide_token = elementwise_addressing_cache_token(&wide, &EmitKnobs::default()).expect("elementwise has a token");
+    let small_token = elementwise_addressing_cache_token(&small, &EmitKnobs::default())
+        .expect("elementwise has a token");
+    let wide_token = elementwise_addressing_cache_token(&wide, &EmitKnobs::default())
+        .expect("elementwise has a token");
 
     assert!(wide_token.starts_with("_ear"), "wide token {wide_token}");
     assert!(small_token.starts_with("_ea4"), "small token {small_token}");
     assert_ne!(
-        kernel_cache_key(&small, &empty, NumericPolicy::default()).expect("cache key builds"),
-        kernel_cache_key(&wide, &empty, NumericPolicy::default()).expect("cache key builds"),
+        kernel_cache_key(&small, NumericPolicy::default()).expect("cache key builds"),
+        kernel_cache_key(&wide, NumericPolicy::default()).expect("cache key builds"),
         "two sources that decode differently must not share a pipeline"
     );
 }
@@ -339,7 +384,7 @@ fn the_reciprocal_decode_equals_integer_division_for_every_numerator_up_to_its_c
     assert_eq!(checked, divisors.len() as u64 * (u64::from(ceiling) + 1));
 }
 
-fn elementwise_tanh_op(extent: u32) -> BoundOp {
+pub(crate) fn elementwise_tanh_op(extent: u32) -> BoundOp {
     let mut program = Vec::new();
     let source = append(
         &mut program,
@@ -484,33 +529,68 @@ fn render_split_combine(rows: usize, k_split: usize) -> String {
 #[proxima::test]
 #[case::two_simdgroups(2)]
 #[case::four_simdgroups(4)]
-async fn split_combine_declares_partials_one_barrier_and_a_fixed_order_fold(#[case] k_split: usize) {
+async fn split_combine_declares_partials_one_barrier_and_a_fixed_order_fold(
+    #[case] k_split: usize,
+) {
     let rows = 4;
 
     let source = render_split_combine(rows, k_split);
 
     let declaration = format!("threadgroup float partial_sums[{k_split}][{rows}];");
     assert!(source.contains(&declaration), "{source}");
-    assert!(source.contains("if (lane == 0u) { partial_sums[sgitg][q] = reduced; }"), "{source}");
-    assert_eq!(source.matches("threadgroup_barrier(mem_flags::mem_threadgroup);").count(), 1, "{source}");
-    let barrier_at = source.find("threadgroup_barrier(").expect("barrier is emitted");
-    let writer_at = source.find("if (sgitg == 0u && lane == 0u) {").expect("simdgroup 0 writes the output");
-    assert!(barrier_at < writer_at, "every simdgroup must reach the barrier before simdgroup 0 folds:\n{source}");
-    assert!(source.contains("float total = partial_sums[0][q];"), "{source}");
-    assert!(source.contains(&format!("for (uint s = 1u; s < {k_split}u; ++s) {{")), "{source}");
-    assert!(source.contains("total = (total + partial_sums[s][q]);"), "{source}");
-    assert!(!source.contains("atomic"), "the fold is deterministic, never atomic:\n{source}");
+    assert!(
+        source.contains("if (lane == 0u) { partial_sums[sgitg][q] = reduced; }"),
+        "{source}"
+    );
+    assert_eq!(
+        source
+            .matches("threadgroup_barrier(mem_flags::mem_threadgroup);")
+            .count(),
+        1,
+        "{source}"
+    );
+    let barrier_at = source
+        .find("threadgroup_barrier(")
+        .expect("barrier is emitted");
+    let writer_at = source
+        .find("if (sgitg == 0u && lane == 0u) {")
+        .expect("simdgroup 0 writes the output");
+    assert!(
+        barrier_at < writer_at,
+        "every simdgroup must reach the barrier before simdgroup 0 folds:\n{source}"
+    );
+    assert!(
+        source.contains("float total = partial_sums[0][q];"),
+        "{source}"
+    );
+    assert!(
+        source.contains(&format!("for (uint s = 1u; s < {k_split}u; ++s) {{")),
+        "{source}"
+    );
+    assert!(
+        source.contains("total = (total + partial_sums[s][q]);"),
+        "{source}"
+    );
+    assert!(
+        !source.contains("atomic"),
+        "the fold is deterministic, never atomic:\n{source}"
+    );
 }
 
 #[test]
 fn split_combine_barrier_is_not_nested_inside_a_branch() {
     let source = render_split_combine(2, 2);
 
-    let before_barrier = &source[..source.find("threadgroup_barrier(").expect("barrier is emitted")];
+    let before_barrier = &source[..source
+        .find("threadgroup_barrier(")
+        .expect("barrier is emitted")];
     let opened = before_barrier.matches('{').count();
     let closed = before_barrier.matches('}').count();
 
-    assert_eq!(opened, closed, "the barrier sits at kernel-body depth, outside every branch:\n{source}");
+    assert_eq!(
+        opened, closed,
+        "the barrier sits at kernel-body depth, outside every branch:\n{source}"
+    );
 }
 
 #[test]
@@ -567,7 +647,10 @@ fn split_combine_fold_equals_the_sequential_sum_in_the_fixed_order() {
         [3.0, 4.0, 5.0, 6.0],
         [1.0e-3, 2.0e-3, 3.0e-3, 4.0e-3],
     ];
-    let simdgroup_sums: Vec<f32> = lane_partials.iter().map(|lanes| lanes.iter().sum::<f32>()).collect();
+    let simdgroup_sums: Vec<f32> = lane_partials
+        .iter()
+        .map(|lanes| lanes.iter().sum::<f32>())
+        .collect();
 
     let mut partial_sums = [0.0_f32; 4];
     for (sgitg, partial) in simdgroup_sums.iter().enumerate() {
@@ -578,8 +661,10 @@ fn split_combine_fold_equals_the_sequential_sum_in_the_fixed_order() {
         total += partial;
     }
 
-    let sequential = ((simdgroup_sums[0] + simdgroup_sums[1]) + simdgroup_sums[2]) + simdgroup_sums[3];
-    let reversed = ((simdgroup_sums[3] + simdgroup_sums[2]) + simdgroup_sums[1]) + simdgroup_sums[0];
+    let sequential =
+        ((simdgroup_sums[0] + simdgroup_sums[1]) + simdgroup_sums[2]) + simdgroup_sums[3];
+    let reversed =
+        ((simdgroup_sums[3] + simdgroup_sums[2]) + simdgroup_sums[1]) + simdgroup_sums[0];
     assert_eq!(total.to_bits(), sequential.to_bits());
     assert_ne!(
         total.to_bits(),
@@ -595,15 +680,15 @@ fn split_combine_fold_equals_the_sequential_sum_in_the_fixed_order() {
 #[cfg(feature = "metal-core")]
 fn key_source_dispatch(
     bound: &BoundOp,
-    codecs: &BTreeMap<NodeId, Codec>,
     knobs: &EmitKnobs,
 ) -> (String, String, (Vec<Binding>, GridSpec)) {
     let policy = NumericPolicy::default();
-    let key = kernel_cache_key_with_knobs(bound, codecs, policy, knobs).expect("cache key builds");
-    let source = emit_with_knobs(bound, codecs, policy, knobs)
+    let key = kernel_cache_key_with_knobs(bound, policy, knobs).expect("cache key builds");
+    let source = emit_with_knobs(bound, policy, knobs)
         .expect("kernel emits")
         .source;
-    let dispatch = kernel_dispatch_shape(bound, codecs, policy, &EmitKnobs::default()).expect("dispatch shape resolves");
+    let dispatch = kernel_dispatch_shape(bound, policy, &EmitKnobs::default())
+        .expect("dispatch shape resolves");
     (key, source, dispatch)
 }
 
@@ -730,7 +815,7 @@ pub(super) fn stacked_gathered_matmul_op(
 /// along `selected` (a reduced axis), the activation is one `[sequence,
 /// selected, reduction]` row per selected expert, and the output is
 /// `[sequence, rows]`.
-fn selection_folded_matmul_op(
+pub(crate) fn selection_folded_matmul_op(
     sequence: u32,
     selected: u32,
     experts: u32,
@@ -845,12 +930,11 @@ async fn a_route_that_moves_along_a_reduced_axis_renders_the_serial_body_fetchin
 ) {
     let bound = selection_folded_matmul_op(sequence, 8, 32, 128, 256);
     let weight_node = bound.operands()[0].0;
-    let mut packed = BTreeMap::new();
-    packed.insert(weight_node, Codec::Q8_0);
+    let bound = reading_packed(bound, weight_node, Codec::Q8_0);
 
-    assert!(!reduce_is_cooperative(&bound), "{sequence} tokens");
+    assert!(!bound.reduce_admits_tree, "{sequence} tokens");
 
-    let kernel = emit(&bound, &packed, NumericPolicy::default()).expect("selection fold emits");
+    let kernel = emit(&bound, NumericPolicy::default()).expect("selection fold emits");
     let loop_start = kernel
         .source
         .find("for (long r = 0; r < u.reduction_total; r++)")
@@ -966,7 +1050,7 @@ pub(crate) fn stacked_moe_layers(
     selected: u32,
     embedding: u32,
     hidden: u32,
-) -> (Vec<BoundOp>, PackedOperands) {
+) -> Vec<BoundOp> {
     let mut program = Vec::new();
     let mut leaf = |shape: Vec<u32>, name: &str| {
         input_leaf(
@@ -1019,26 +1103,38 @@ pub(crate) fn stacked_moe_layers(
         hidden_states = output;
     }
     let shapes = infer(&program, &[]).expect("stacked routed ffn infers");
-    let mut bound = bind(
+    let dense = Vec::new();
+    let blocks: Vec<proxima_tensor::QuantizedBlock> = proxima_tensor::block_node_ids(&program)
+        .iter()
+        .map(|node| {
+            if weights.contains(node) {
+                proxima_tensor::QuantizedBlock::Packed {
+                    codec: Codec::Q8_0,
+                    bytes: &[],
+                }
+            } else {
+                proxima_tensor::QuantizedBlock::from(dense.as_slice())
+            }
+        })
+        .collect();
+    let mut bound = proxima_tensor::bind::bind_with_leaf_formats(
         &program,
         &shapes,
         &[hidden_states],
+        &proxima_tensor::bind::LeafFormats::from_blocks(&program, &blocks),
         NumericPolicy::default(),
     )
     .expect("stacked routed ffn binds");
-    correct_packed_matmul_layouts(&mut bound, &weights.iter().copied().collect());
-    let packed = weights
-        .into_iter()
-        .map(|weight| (weight, Codec::Q8_0))
-        .collect();
-    (bound, packed)
+    correct_packed_matmul_layouts(&mut bound);
+    lower(&mut bound, NumericPolicy::default(), &executes());
+    bound
 }
 
 #[expect(
     dead_code,
     reason = "fixture retained for the rejected physical-axis permutation case"
 )]
-fn permuted_reduction_matmul_op() -> BoundOp {
+fn permuted_reduction_matmul_op(weight_format: Codec) -> BoundOp {
     let mut program = Vec::new();
     let gated = append(
         &mut program,
@@ -1074,16 +1170,30 @@ fn permuted_reduction_matmul_op() -> BoundOp {
     )
     .expect("permuted reduce builds");
     let shapes = infer(&program, &[]).expect("permuted reduction matmul infers");
-    let mut resolved = bind(
+    let dense = Vec::new();
+    let blocks: Vec<proxima_tensor::QuantizedBlock> = proxima_tensor::block_node_ids(&program)
+        .iter()
+        .map(|node| {
+            if *node == weight {
+                proxima_tensor::QuantizedBlock::Packed {
+                    codec: weight_format,
+                    bytes: &[],
+                }
+            } else {
+                proxima_tensor::QuantizedBlock::from(dense.as_slice())
+            }
+        })
+        .collect();
+    let mut resolved = proxima_tensor::bind::bind_with_leaf_formats(
         &program,
         &shapes,
         &[terminal(&program)],
+        &proxima_tensor::bind::LeafFormats::from_blocks(&program, &blocks),
         NumericPolicy::default(),
     )
     .expect("permuted reduction matmul lowers");
-    let mut packed = BTreeSet::new();
-    packed.insert(weight);
-    proxima_tensor::correct_packed_matmul_layouts(&mut resolved, &packed);
+    proxima_tensor::correct_packed_matmul_layouts(&mut resolved);
+    lower(&mut resolved, NumericPolicy::default(), &executes());
     resolved
         .into_iter()
         .next()
@@ -1099,6 +1209,7 @@ fn cached_attention_op() -> BoundOp {
                     base: 0,
                     strides: vec![1].into(),
                 },
+                None,
                 None,
             )
         })
@@ -1119,9 +1230,12 @@ fn cached_attention_op() -> BoundOp {
             scale: 0.5,
             cached_lower_inclusive: i64::MIN,
             new_upper_inclusive: 0,
-                arithmetic: proxima_tensor::CachedAttentionArithmetic::OnlineF32,
-                attention_sink: false, planes: proxima_tensor::bind::ScorePlanes::Paired,
+            arithmetic: proxima_tensor::CachedAttentionArithmetic::OnlineF32,
+            attention_sink: false,
+            planes: proxima_tensor::bind::ScorePlanes::Paired,
         },
+        reduce_admits_tree: false,
+        reduce_folds_as_tree: false,
     }
 }
 
@@ -1150,6 +1264,7 @@ fn cached_attention_op_dynamic(cached_key_rows: u64, new_key_rows: u64) -> Bound
                     strides: vec![1].into(),
                 },
                 None,
+                None,
             )
         })
         .collect();
@@ -1169,9 +1284,12 @@ fn cached_attention_op_dynamic(cached_key_rows: u64, new_key_rows: u64) -> Bound
             scale: 0.5,
             cached_lower_inclusive: i64::MIN,
             new_upper_inclusive: 0,
-                arithmetic: proxima_tensor::CachedAttentionArithmetic::OnlineF32,
-                attention_sink: false, planes: proxima_tensor::bind::ScorePlanes::Paired,
+            arithmetic: proxima_tensor::CachedAttentionArithmetic::OnlineF32,
+            attention_sink: false,
+            planes: proxima_tensor::bind::ScorePlanes::Paired,
         },
+        reduce_admits_tree: false,
+        reduce_folds_as_tree: false,
     }
 }
 
@@ -1179,7 +1297,7 @@ fn cached_attention_op_dynamic(cached_key_rows: u64, new_key_rows: u64) -> Bound
 /// test can hold the fused `weight * activation` body fixed and vary only
 /// `reduce_op` — the one axis [`is_plain_product_reduce`] gates on beyond
 /// the body shape itself.
-fn matmul_op_with_reduce(m: u32, k: u32, n: u32, reduce_op: ScalarOp) -> BoundOp {
+pub(crate) fn matmul_op_with_reduce(m: u32, k: u32, n: u32, reduce_op: ScalarOp) -> BoundOp {
     let mut program = Vec::new();
     let lhs = append(
         &mut program,
@@ -1235,26 +1353,36 @@ fn matmul_op_with_reduce(m: u32, k: u32, n: u32, reduce_op: ScalarOp) -> BoundOp
     .expect("one fused bound emitted")
 }
 
+/// `op` with its first operand reading a Q4_K-packed leaf: the K-quant shape the row-blocked
+/// fixtures describe.
+fn q4k_row(op: BoundOp) -> BoundOp {
+    let weight_node = op.operands()[0].0;
+    reading_packed(op, weight_node, Codec::Q4K)
+}
+
 #[test]
 fn q4k_row_blocked_matmul_uses_paired_nibble_decode() {
     // 256 == Q4K_BLOCK_ELEMENTS exactly: one super-block, so
     // packed_row_block matches and this is the real matmul shape the
     // the paired decode path exists for (`docs/discipline.md` ROW 257).
     let bound = matmul_op(4, 256, 5);
-    let weight_node = bound.operands()[0].0;
-    let mut q4k = BTreeMap::new();
-    q4k.insert(weight_node, Codec::Q4K);
+    let bound = q4k_row(bound);
 
     assert!(
-        packed_row_block(&bound, &operand_codecs(&bound, &q4k), &EmitKnobs::default()).is_some(),
+        packed_row_block(
+            &bound,
+            &bound.operand_formats().collect::<Vec<_>>(),
+            &EmitKnobs::default()
+        )
+        .is_some(),
         "test fixture must actually take the row-blocked path for this assertion to mean anything"
     );
 
-    let source = emit(&bound, &q4k, NumericPolicy::default())
+    let source = emit(&bound, NumericPolicy::default())
         .expect("emits")
         .source;
     assert!(
-        source.contains("q4k_pair_dot"),
+        source.contains("blk_ptr[q] = in0 + "),
         "Add-reduce over a plain weight*activation body must take the paired decode path:\n{source}"
     );
     assert!(
@@ -1271,12 +1399,12 @@ fn q4k_row_blocked_matmul_uses_paired_nibble_decode() {
 /// `PIPELINE_CACHE` entry with the unmerged N=1 kernel.
 #[cfg(feature = "metal-horizontal-merge")]
 mod horizontal_merge_base_table_splice_tests {
-    use alloc::collections::BTreeMap;
 
     use proxima_numeric::NumericPolicy;
 
     use super::super::{Codec, EmitError, emit, splice_horizontal_merge_base_table};
     use super::matmul_op;
+    use crate::fixture_format::reading_packed;
     use crate::identity::{KernelLanguage, MetalOnlyExtras, kernel_identity};
 
     /// The exact literal `splice_horizontal_merge_base_table` inserts --
@@ -1290,18 +1418,42 @@ mod horizontal_merge_base_table_splice_tests {
     /// and Metal accepts only one vector width, so the stage attributes widen with it and the
     /// copy still reads the flattened scalars.
     #[test]
-    fn a_merged_staged_level_kernel_widens_its_stage_attributes_with_the_grid_id() -> Result<(), EmitError> {
+    fn a_merged_staged_level_kernel_widens_its_stage_attributes_with_the_grid_id()
+    -> Result<(), EmitError> {
         let bound = super::matmul_op_with_reduce(4, 2048, 1, proxima_tensor::ScalarOp::Add);
-        let packed = BTreeMap::from([(bound.operands()[0].0, Codec::Iq3S)]);
-        let mut merged = emit(&bound, &packed, NumericPolicy::default()).expect("staged level kernel emits");
-        assert!(merged.source.contains("uint stage_tid [[thread_position_in_threadgroup]]"), "{}", merged.source);
+        let bound = reading_packed(bound.clone(), bound.operands()[0].0, Codec::Iq3S);
+        let mut merged = emit(&bound, NumericPolicy::default()).expect("staged level kernel emits");
+        assert!(
+            merged
+                .source
+                .contains("uint stage_tid [[thread_position_in_threadgroup]]"),
+            "{}",
+            merged.source
+        );
 
-        splice_horizontal_merge_base_table(&mut merged, bound.node, 0, "uchar", 1, "float", "float")?;
+        splice_horizontal_merge_base_table(
+            &mut merged,
+            bound.node,
+            0,
+            "uchar",
+            1,
+            "float",
+            "float",
+        )?;
 
         let source = &merged.source;
-        assert!(source.contains("uint3 merge_gid [[thread_position_in_grid]]"), "{source}");
-        assert!(source.contains("uint3 stage_tid3 [[thread_position_in_threadgroup]]"), "{source}");
-        assert!(source.contains("uint3 stage_threads3 [[threads_per_threadgroup]]"), "{source}");
+        assert!(
+            source.contains("uint3 merge_gid [[thread_position_in_grid]]"),
+            "{source}"
+        );
+        assert!(
+            source.contains("uint3 stage_tid3 [[thread_position_in_threadgroup]]"),
+            "{source}"
+        );
+        assert!(
+            source.contains("uint3 stage_threads3 [[threads_per_threadgroup]]"),
+            "{source}"
+        );
         assert!(!source.contains("uint stage_tid [["), "{source}");
         assert!(source.contains("    uint stage_tid = stage_tid3.x + stage_threads3.x * (stage_tid3.y + stage_threads3.y * stage_tid3.z);\n"), "{source}");
         Ok(())
@@ -1312,14 +1464,30 @@ mod horizontal_merge_base_table_splice_tests {
     #[cfg(target_os = "macos")]
     #[test]
     fn a_merged_staged_level_kernel_compiles_with_the_metal_toolchain() -> Result<(), EmitError> {
-        let cases = [(Codec::Iq3S, "iq3_s_element_stage"), (Codec::Iq4Xs, "iq4_xs_element_stage")];
+        let cases = [
+            (Codec::Iq3S, "iq3_s_element_stage"),
+            (Codec::Iq4Xs, "iq4_xs_element_stage"),
+        ];
         let mut compiled = 0usize;
         for (codec, stage) in cases {
             let bound = super::matmul_op_with_reduce(4, 2048, 1, proxima_tensor::ScalarOp::Add);
-            let packed = BTreeMap::from([(bound.operands()[0].0, codec)]);
-            let mut merged = emit(&bound, &packed, NumericPolicy::default()).expect("staged level kernel emits");
-            splice_horizontal_merge_base_table(&mut merged, bound.node, 0, "uchar", 1, "float", "float")?;
-            assert!(merged.source.contains(stage), "{codec:?}: {}", merged.source);
+            let bound = reading_packed(bound.clone(), bound.operands()[0].0, codec);
+            let mut merged =
+                emit(&bound, NumericPolicy::default()).expect("staged level kernel emits");
+            splice_horizontal_merge_base_table(
+                &mut merged,
+                bound.node,
+                0,
+                "uchar",
+                1,
+                "float",
+                "float",
+            )?;
+            assert!(
+                merged.source.contains(stage),
+                "{codec:?}: {}",
+                merged.source
+            );
 
             let directory = tempfile::tempdir().expect("tempdir");
             let metal_path = directory.path().join("kernel.metal");
@@ -1332,10 +1500,18 @@ mod horizontal_merge_base_table_splice_tests {
                 .output()
                 .expect("metal toolchain is a red gate, not a skip");
 
-            assert!(output.status.success(), "{codec:?}: merged kernel failed to compile:\n{}\n{}", merged.source, String::from_utf8_lossy(&output.stderr));
+            assert!(
+                output.status.success(),
+                "{codec:?}: merged kernel failed to compile:\n{}\n{}",
+                merged.source,
+                String::from_utf8_lossy(&output.stderr)
+            );
             compiled += 1;
         }
-        assert_eq!(compiled, 2, "compiled {compiled} merged staged kernels, expected 2");
+        assert_eq!(
+            compiled, 2,
+            "compiled {compiled} merged staged kernels, expected 2"
+        );
         Ok(())
     }
 
@@ -1344,10 +1520,9 @@ mod horizontal_merge_base_table_splice_tests {
     -> Result<(), EmitError> {
         let bound = matmul_op(4, 256, 5);
         let weight_node = bound.operands()[0].0;
-        let mut q4k = BTreeMap::new();
-        q4k.insert(weight_node, Codec::Q4K);
+        let bound = reading_packed(bound, weight_node, Codec::Q4K);
 
-        let unmerged = emit(&bound, &q4k, NumericPolicy::default()).expect("unmerged emits");
+        let unmerged = emit(&bound, NumericPolicy::default()).expect("unmerged emits");
         let mut merged = unmerged.clone();
         splice_horizontal_merge_base_table(
             &mut merged,
@@ -1413,8 +1588,7 @@ mod horizontal_merge_base_table_splice_tests {
     fn merged_identity_carries_a_z8_suffix_the_unmerged_identity_never_carries() {
         let bound = matmul_op(4, 256, 5);
         let weight_node = bound.operands()[0].0;
-        let mut q4k = BTreeMap::new();
-        q4k.insert(weight_node, Codec::Q4K);
+        let bound = reading_packed(bound, weight_node, Codec::Q4K);
         let policy = NumericPolicy::default();
 
         let unmerged_extras = MetalOnlyExtras::default();
@@ -1425,9 +1599,8 @@ mod horizontal_merge_base_table_splice_tests {
         };
 
         let unmerged_identity =
-            kernel_identity(KernelLanguage::Metal, &bound, &q4k, unmerged_extras, policy);
-        let merged_identity =
-            kernel_identity(KernelLanguage::Metal, &bound, &q4k, merged_extras, policy);
+            kernel_identity(KernelLanguage::Metal, &bound, unmerged_extras, policy);
+        let merged_identity = kernel_identity(KernelLanguage::Metal, &bound, merged_extras, policy);
 
         assert!(
             merged_identity.contains("_z8"),
@@ -1456,6 +1629,8 @@ fn round_batched_matmul_op(round_count: u32) -> BoundOp {
         node,
         dtype,
         extents,
+        reduce_admits_tree,
+        reduce_folds_as_tree,
         kind,
     } = gathered_matmul_op(4, 8, 16, 256);
     let BoundOpKind::Reduce {
@@ -1477,12 +1652,14 @@ fn round_batched_matmul_op(round_count: u32) -> BoundOp {
     };
     let route_node = operands
         .iter()
-        .find_map(|(_, _, lookup)| lookup.as_ref().map(|lookup| lookup.indices))
+        .find_map(|(_, _, lookup, _)| lookup.as_ref().map(|lookup| lookup.indices))
         .expect("gathered_matmul_op's own product operand gathers a route");
     BoundOp {
         node,
         dtype,
         extents,
+        reduce_admits_tree,
+        reduce_folds_as_tree,
         kind: BoundOpKind::RoundBatchedReduce {
             element_body,
             reduce_op,
@@ -1513,7 +1690,6 @@ fn round_batched_matmul_op(round_count: u32) -> BoundOp {
 /// remain untouched, never renamed.
 #[cfg(feature = "metal-moe-mul-mat-id")]
 mod round_batched_reduce_base_table_splice_tests {
-    use alloc::collections::BTreeMap;
 
     use proxima_numeric::NumericPolicy;
 
@@ -1522,6 +1698,7 @@ mod round_batched_reduce_base_table_splice_tests {
         splice_round_batched_reduce_base_table,
     };
     use super::round_batched_matmul_op;
+    use crate::fixture_format::reading_packed;
     use proxima_tensor::{BoundOpKind, NodeId};
 
     const STRUCT_DECL: &str = "struct RoundBase { ulong output_base; };\n";
@@ -1530,12 +1707,11 @@ mod round_batched_reduce_base_table_splice_tests {
     fn round_batched_kernel_text_differs_from_round_zero_only_by_the_round_base_preamble()
     -> Result<(), EmitError> {
         let round_batched = round_batched_matmul_op(4);
+        let weight_node = round_batched.operands()[0].0;
+        let round_batched = reading_packed(round_batched, weight_node, Codec::Q4K);
         let round_zero = round_zero_reduce_bound(&round_batched);
-        let weight_node = round_zero.operands()[0].0;
-        let mut q4k = BTreeMap::new();
-        q4k.insert(weight_node, Codec::Q4K);
 
-        let unspliced = emit(&round_zero, &q4k, NumericPolicy::default()).expect("round 0 emits");
+        let unspliced = emit(&round_zero, NumericPolicy::default()).expect("round 0 emits");
         let mut spliced = unspliced.clone();
         splice_round_batched_reduce_base_table(&mut spliced, &round_batched)?;
 
@@ -1614,10 +1790,9 @@ mod round_batched_reduce_base_table_splice_tests {
         round_routes.truncate(1);
         round_routes.extend(later_routes.iter().copied());
         let weight_node = round_zero_reduce_bound(&round_batched).operands()[0].0;
-        let mut q4k = BTreeMap::new();
-        q4k.insert(weight_node, Codec::Q4K);
+        let round_batched = reading_packed(round_batched, weight_node, Codec::Q4K);
 
-        let kernel = emit(&round_batched, &q4k, NumericPolicy::default())?;
+        let kernel = emit(&round_batched, NumericPolicy::default())?;
 
         let route_slots_start = kernel.bindings.len() - later_routes.len();
         let expected_tail: Vec<Binding> = later_routes
@@ -1676,19 +1851,23 @@ mod round_batched_reduce_base_table_splice_tests {
 fn q5k_row_blocked_matmul_uses_paired_nibble_decode() {
     let bound = matmul_op(4, 256, 5);
     let weight_node = bound.operands()[0].0;
-    let mut q5k = BTreeMap::new();
-    q5k.insert(weight_node, Codec::Q5K);
+    let bound = reading_packed(bound, weight_node, Codec::Q5K);
 
     assert!(
-        packed_row_block(&bound, &operand_codecs(&bound, &q5k), &EmitKnobs::default()).is_some(),
+        packed_row_block(
+            &bound,
+            &bound.operand_formats().collect::<Vec<_>>(),
+            &EmitKnobs::default()
+        )
+        .is_some(),
         "test fixture must actually take the row-blocked path for this assertion to mean anything"
     );
 
-    let source = emit(&bound, &q5k, NumericPolicy::default())
+    let source = emit(&bound, NumericPolicy::default())
         .expect("emits")
         .source;
     assert!(
-        source.contains("q5k_pair_dot"),
+        source.contains("blk_ptr[q] = in0 + "),
         "Add-reduce over a plain weight*activation body must take the paired decode path by default:\n{source}"
     );
     assert!(
@@ -1711,19 +1890,23 @@ fn q5k_row_blocked_matmul_uses_paired_nibble_decode() {
 fn q6k_row_blocked_matmul_uses_paired_nibble_decode() {
     let bound = matmul_op(4, 256, 5);
     let weight_node = bound.operands()[0].0;
-    let mut q6k = BTreeMap::new();
-    q6k.insert(weight_node, Codec::Q6K);
+    let bound = reading_packed(bound, weight_node, Codec::Q6K);
 
     assert!(
-        packed_row_block(&bound, &operand_codecs(&bound, &q6k), &EmitKnobs::default()).is_some(),
+        packed_row_block(
+            &bound,
+            &bound.operand_formats().collect::<Vec<_>>(),
+            &EmitKnobs::default()
+        )
+        .is_some(),
         "test fixture must actually take the row-blocked path for this assertion to mean anything"
     );
 
-    let source = emit(&bound, &q6k, NumericPolicy::default())
+    let source = emit(&bound, NumericPolicy::default())
         .expect("emits")
         .source;
     assert!(
-        source.contains("q6k_pair_dot"),
+        source.contains("blk_ptr[q] = in0 + "),
         "Add-reduce over a plain weight*activation body must take the paired decode path by default:\n{source}"
     );
     assert!(
@@ -1736,23 +1919,22 @@ fn q6k_row_blocked_matmul_uses_paired_nibble_decode() {
 fn one_token_gathered_q4k_matmul_uses_row_blocked_gather_body() {
     let bound = gathered_matmul_op(1, 3, 4, 256);
     let weight_node = bound.operands()[0].0;
-    let mut q4k = BTreeMap::new();
-    q4k.insert(weight_node, Codec::Q4K);
-    let codecs = operand_codecs(&bound, &q4k);
+    let bound = reading_packed(bound, weight_node, Codec::Q4K);
+    let codecs = bound.operand_formats().collect::<Vec<_>>();
 
     assert!(
         classify_packed_row_block(&bound, &codecs, &EmitKnobs::default()).is_ok(),
         "one routed activation row selects one expert before the row-blocked reduction"
     );
 
-    let source = emit(&bound, &q4k, NumericPolicy::default())
+    let source = emit(&bound, NumericPolicy::default())
         .expect("gathered q4k matmul emits")
         .source;
     assert!(
         source.contains("gather_idx0")
             && source.contains("weight_base[q] += fetched0 * u.gather_element_stride[0]")
-            && source.contains("q4k_pair_dot"),
-        "the row-blocked body must select the routed expert slab before its paired q4k decode:\n{source}"
+            && source.contains("blk_ptr[q] = in0 + "),
+        "the row-blocked body must select the routed expert slab before its block decode:\n{source}"
     );
 }
 
@@ -1760,11 +1942,9 @@ fn one_token_gathered_q4k_matmul_uses_row_blocked_gather_body() {
 fn expert_source_uses_descriptor_codec_instead_of_checkpoint_codec() {
     let bound = gathered_matmul_op(1, 3, 4, 256);
     let weight_node = bound.operands()[0].0;
-    let mut q4k = BTreeMap::new();
-    q4k.insert(weight_node, Codec::Q4K);
+    let bound = reading_packed(bound, weight_node, Codec::Q4K);
     let kernel = emit_with_expert_sources(
         &bound,
-        &q4k,
         NumericPolicy::default(),
         &EmitKnobs::default(),
         weight_node,
@@ -1794,11 +1974,9 @@ fn expert_source_uses_descriptor_codec_instead_of_checkpoint_codec() {
 fn uniform_expert_source_retains_packed_row_decoder() {
     let bound = gathered_matmul_op(1, 3, 4, 256);
     let weight_node = bound.operands()[0].0;
-    let mut q4k = BTreeMap::new();
-    q4k.insert(weight_node, Codec::Q4K);
+    let bound = reading_packed(bound, weight_node, Codec::Q4K);
     let kernel = emit_with_uniform_expert_source(
         &bound,
-        &q4k,
         NumericPolicy::default(),
         &EmitKnobs::default(),
         weight_node,
@@ -1834,11 +2012,15 @@ fn flattened_selected_axis_gathered_q4k_matmul_is_not_row_blocked_without_featur
     let flattened_sequence_selected = 2;
     let bound = gathered_matmul_op(flattened_sequence_selected, 3, 4, 256);
     let weight_node = bound.operands()[0].0;
-    let mut q4k = BTreeMap::new();
-    q4k.insert(weight_node, Codec::Q4K);
+    let bound = reading_packed(bound, weight_node, Codec::Q4K);
 
     assert_eq!(
-        classify_packed_row_block(&bound, &operand_codecs(&bound, &q4k), &EmitKnobs::default()).err(),
+        classify_packed_row_block(
+            &bound,
+            &bound.operand_formats().collect::<Vec<_>>(),
+            &EmitKnobs::default()
+        )
+        .err(),
         Some(PackedRowBlockRejection::GatheredOperand),
         "flattened selected rows may route to different expert slabs, so the packed multi-row body must not share one weight row"
     );
@@ -1846,19 +2028,19 @@ fn flattened_selected_axis_gathered_q4k_matmul_is_not_row_blocked_without_featur
 
 #[cfg(feature = "metal-gathered-packed-row")]
 #[test]
-fn flattened_selected_axis_below_the_tiled_minimum_adds_each_rows_expert_base_in_the_single_row_body() {
+fn flattened_selected_axis_below_the_tiled_minimum_adds_each_rows_expert_base_in_the_single_row_body()
+ {
     let bound = gathered_matmul_op(2, 3, 4, 256);
     let weight_node = bound.operands()[0].0;
-    let mut q4k = BTreeMap::new();
-    q4k.insert(weight_node, Codec::Q4K);
-    let codecs = operand_codecs(&bound, &q4k);
+    let bound = reading_packed(bound, weight_node, Codec::Q4K);
+    let codecs = bound.operand_formats().collect::<Vec<_>>();
 
     assert!(
         classify_packed_row_block(&bound, &codecs, &EmitKnobs::default()).is_ok(),
         "the opt-in gathered packed-row body must admit multiple selected rows"
     );
 
-    let source = emit(&bound, &q4k, NumericPolicy::default())
+    let source = emit(&bound, NumericPolicy::default())
         .expect("emits gathered packed-row source")
         .source;
     // two selected rows sit below the tiled minimum, so
@@ -1896,17 +2078,28 @@ fn routed_rows_at_the_tiled_minimum_gather_expert_base_once_per_token_when_tiled
     let rows = 4u32;
     let bound = gathered_matmul_op(selected, 3, rows, 256);
     let weight_node = bound.operands()[0].0;
-    let mut q4k = BTreeMap::new();
-    q4k.insert(weight_node, Codec::Q4K);
+    let bound = reading_packed(bound, weight_node, Codec::Q4K);
     let knobs = EmitKnobs::default().with_tiled_gemm_disable(vec![String::from("q4k")]);
 
-    let block = classify_packed_row_block(&bound, &operand_codecs(&bound, &q4k), &knobs)
-        .expect("routed rows at the tiled minimum classify as a multi-row packed block");
-    let feature_total: u64 = block.feature_axes.iter().map(|&axis| bound.extents[axis as usize]).product();
-    assert_eq!(packed_row_block_token_total(&block, &bound.extents), u64::from(selected));
-    assert_eq!(feature_total, u64::from(rows), "one weight row per d_out per token slot");
+    let block =
+        classify_packed_row_block(&bound, &bound.operand_formats().collect::<Vec<_>>(), &knobs)
+            .expect("routed rows at the tiled minimum classify as a multi-row packed block");
+    let feature_total: u64 = block
+        .feature_axes
+        .iter()
+        .map(|&axis| bound.extents[axis as usize])
+        .product();
+    assert_eq!(
+        packed_row_block_token_total(&block, &bound.extents),
+        u64::from(selected)
+    );
+    assert_eq!(
+        feature_total,
+        u64::from(rows),
+        "one weight row per d_out per token slot"
+    );
 
-    let source = emit_with_knobs(&bound, &q4k, NumericPolicy::default(), &knobs)
+    let source = emit_with_knobs(&bound, NumericPolicy::default(), &knobs)
         .expect("emits the multi-row gathered packed-row source")
         .source;
     assert!(
@@ -1936,7 +2129,8 @@ fn routed_rows_at_the_tiled_minimum_gather_expert_base_once_per_token_when_tiled
 /// [`routed_rows_at_the_tiled_minimum_gather_expert_base_once_per_token_when_tiled_is_off`].
 #[cfg(feature = "metal-gathered-packed-row")]
 #[test]
-fn routed_rows_below_the_tiled_minimum_read_each_selected_experts_slab_once_as_single_row_matvecs() {
+fn routed_rows_below_the_tiled_minimum_read_each_selected_experts_slab_once_as_single_row_matvecs()
+{
     let selected = 8u32;
     let experts = 16u32;
     let rows = 512u32;
@@ -1944,11 +2138,13 @@ fn routed_rows_below_the_tiled_minimum_read_each_selected_experts_slab_once_as_s
 
     let gathered = gathered_matmul_op(selected, experts, rows, k);
     let gathered_weight = gathered.operands()[0].0;
-    let mut gathered_codecs = BTreeMap::new();
-    gathered_codecs.insert(gathered_weight, Codec::Q4K);
-    let gathered_block =
-        classify_packed_row_block(&gathered, &operand_codecs(&gathered, &gathered_codecs), &EmitKnobs::default())
-            .expect("the gathered decode matvec shape classifies as packed-row");
+    let gathered = reading_packed(gathered, gathered_weight, Codec::Q4K);
+    let gathered_block = classify_packed_row_block(
+        &gathered,
+        &gathered.operand_formats().collect::<Vec<_>>(),
+        &EmitKnobs::default(),
+    )
+    .expect("the gathered decode matvec shape classifies as packed-row");
     let gathered_feature_total: u64 = gathered_block
         .feature_axes
         .iter()
@@ -1976,12 +2172,13 @@ fn routed_rows_below_the_tiled_minimum_read_each_selected_experts_slab_once_as_s
 
     let dense = matmul_op(1, k, rows);
     let dense_weight = dense.operands()[0].0;
-    let mut dense_codecs = BTreeMap::new();
-    dense_codecs.insert(dense_weight, Codec::Q4K);
-    let dense_block = classify_packed_row_block(&dense, &operand_codecs(&dense, &dense_codecs), &EmitKnobs::default())
-        .expect(
-            "the dense decode matvec of the identical [rows, k] shape classifies as packed-row",
-        );
+    let dense = reading_packed(dense, dense_weight, Codec::Q4K);
+    let dense_block = classify_packed_row_block(
+        &dense,
+        &dense.operand_formats().collect::<Vec<_>>(),
+        &EmitKnobs::default(),
+    )
+    .expect("the dense decode matvec of the identical [rows, k] shape classifies as packed-row");
     let dense_feature_total: u64 = dense_block
         .feature_axes
         .iter()
@@ -2020,19 +2217,28 @@ fn routed_rows_below_the_tiled_minimum_read_each_selected_experts_slab_once_as_s
 fn q4_0_codec_takes_the_row_blocked_path_at_a_256_extent() {
     let bound = matmul_op(4, 256, 5);
     let weight_node = bound.operands()[0].0;
-    let mut q4_0 = BTreeMap::new();
-    q4_0.insert(weight_node, Codec::Q4_0);
+    let bound = reading_packed(bound, weight_node, Codec::Q4_0);
 
     assert!(
-        classify_packed_row_block(&bound, &operand_codecs(&bound, &q4_0), &EmitKnobs::default()).is_ok(),
+        classify_packed_row_block(
+            &bound,
+            &bound.operand_formats().collect::<Vec<_>>(),
+            &EmitKnobs::default()
+        )
+        .is_ok(),
         "Q4_0 must be admitted by codec now that block_super_element_msl emulates its super-block read"
     );
     assert!(
-        packed_row_block(&bound, &operand_codecs(&bound, &q4_0), &EmitKnobs::default()).is_some(),
+        packed_row_block(
+            &bound,
+            &bound.operand_formats().collect::<Vec<_>>(),
+            &EmitKnobs::default()
+        )
+        .is_some(),
         "packed_row_block must agree with classify_packed_row_block's own admission"
     );
 
-    let source = emit(&bound, &q4_0, NumericPolicy::default())
+    let source = emit(&bound, NumericPolicy::default())
         .expect("emits")
         .source;
     // `metal-q4_0-native` (part of `metal`) takes priority over the batched
@@ -2082,10 +2288,9 @@ fn q4_0_codec_takes_the_row_blocked_path_at_a_256_extent() {
 fn q4_0_codec_falls_back_to_per_element_for_a_non_plain_product_reduce() {
     let bound = matmul_op_with_reduce(4, 256, 5, ScalarOp::Maximum);
     let weight_node = bound.operands()[0].0;
-    let mut q4_0 = BTreeMap::new();
-    q4_0.insert(weight_node, Codec::Q4_0);
+    let bound = reading_packed(bound, weight_node, Codec::Q4_0);
 
-    let source = emit(&bound, &q4_0, NumericPolicy::default())
+    let source = emit(&bound, NumericPolicy::default())
         .expect("emits")
         .source;
     assert!(
@@ -2102,32 +2307,40 @@ fn q4_0_codec_falls_back_to_per_element_for_a_non_plain_product_reduce() {
 /// closes, proven for BOTH half-precision codecs at once: a half-precision
 /// weight is not a K-quant, so an op the scalar run body does not render (a
 /// `Maximum` reduce) must reject via `BlockBodyNotRendered` and render through
-/// the generic per-element accessor -- `Float16`'s direct `half` index,
-/// `BFloat16`'s `bf16_element` widen -- never the row-blocked path's
+/// the generic per-element accessor -- the kernel's rendered `packed_element_0` accessor for the format -- never the row-blocked path's
 /// `q4k_run8`/`q5k_value`/`q6k_value` calls.
 #[proxima::test]
-#[case::float16(Codec::Float16, "in0[")]
-#[case::bfloat16(Codec::BFloat16, "bf16_element(")]
+#[case::float16(Codec::Float16, "packed_element_0(in0, ")]
+#[case::bfloat16(Codec::BFloat16, "packed_element_0(in0, ")]
 async fn half_precision_codec_outside_the_run_body_never_takes_a_k_quant_row_blocked_path(
     #[case] codec: Codec,
     #[case] expected_read: &str,
 ) {
     let bound = matmul_op_with_reduce(4, 256, 5, ScalarOp::Maximum);
     let weight_node = bound.operands()[0].0;
-    let mut operands = BTreeMap::new();
-    operands.insert(weight_node, codec);
+    let bound = reading_packed(bound, weight_node, codec);
 
     assert_eq!(
-        classify_packed_row_block(&bound, &operand_codecs(&bound, &operands), &EmitKnobs::default()).err(),
+        classify_packed_row_block(
+            &bound,
+            &bound.operand_formats().collect::<Vec<_>>(),
+            &EmitKnobs::default()
+        )
+        .err(),
         Some(PackedRowBlockRejection::BlockBodyNotRendered),
         "{codec:?} at a non-plain-product reduce must be rejected by the run body's own gate"
     );
     assert!(
-        packed_row_block(&bound, &operand_codecs(&bound, &operands), &EmitKnobs::default()).is_none(),
+        packed_row_block(
+            &bound,
+            &bound.operand_formats().collect::<Vec<_>>(),
+            &EmitKnobs::default()
+        )
+        .is_none(),
         "packed_row_block must agree with classify_packed_row_block's own rejection"
     );
 
-    let source = emit(&bound, &operands, NumericPolicy::default())
+    let source = emit(&bound, NumericPolicy::default())
         .expect("emits")
         .source;
     assert!(
@@ -2151,15 +2364,19 @@ fn q4k_row_blocked_non_add_reduce_keeps_the_per_element_path() {
     // per element exactly as before this landing.
     let bound = matmul_op_with_reduce(4, 256, 5, ScalarOp::Maximum);
     let weight_node = bound.operands()[0].0;
-    let mut q4k = BTreeMap::new();
-    q4k.insert(weight_node, Codec::Q4K);
+    let bound = reading_packed(bound, weight_node, Codec::Q4K);
 
     assert!(
-        packed_row_block(&bound, &operand_codecs(&bound, &q4k), &EmitKnobs::default()).is_some(),
+        packed_row_block(
+            &bound,
+            &bound.operand_formats().collect::<Vec<_>>(),
+            &EmitKnobs::default()
+        )
+        .is_some(),
         "test fixture must actually take the row-blocked path for this assertion to mean anything"
     );
 
-    let source = emit(&bound, &q4k, NumericPolicy::default())
+    let source = emit(&bound, NumericPolicy::default())
         .expect("emits")
         .source;
     assert!(
@@ -2382,7 +2599,12 @@ fn multi_head_matmul_op(seq: u32, heads: u32, head_dim: u32, embed: u32) -> Boun
 /// the exact shape `classify_dense_batched_gemm` classifies as one row
 /// axis, one column axis, one batch axis.
 #[cfg(feature = "metal-tiled-gemm")]
-pub(super) fn dense_batched_score_shaped_op(token: u32, feature: u32, batch: u32, reduce_len: u32) -> BoundOp {
+pub(super) fn dense_batched_score_shaped_op(
+    token: u32,
+    feature: u32,
+    batch: u32,
+    reduce_len: u32,
+) -> BoundOp {
     dense_batched_score_shaped_op_with_operand_order(token, feature, batch, reduce_len, false)
 }
 
@@ -2483,7 +2705,6 @@ fn dense_batched_restage_msl_dump_for_the_real_weather_score_shape() {
     let bound = dense_batched_score_shaped_op(563, 576, 8, 128);
     let source = emit_with_knobs(
         &bound,
-        &BTreeMap::new(),
         NumericPolicy::llama_relaxed(),
         &EmitKnobs::default().with_tiled_gemm_dense(true),
     )
@@ -2511,7 +2732,6 @@ fn dense_weight_staging_loads_a_register_array_before_the_tile_stores() {
 
     let source = emit_with_knobs(
         &bound,
-        &BTreeMap::new(),
         NumericPolicy::llama_relaxed(),
         &EmitKnobs::default()
             .with_tiled_gemm_dense(true)
@@ -2529,9 +2749,12 @@ fn dense_weight_staging_loads_a_register_array_before_the_tile_stores() {
         source.contains(&format!("float w_regs[{}];", block_k / 2)),
         "{source}"
     );
-    assert!(source.contains(
-        "w_regs[w_k] = (k0 + w_part_k + w_k < u.reduction_total) ? in0[w_element] : 0.0f;"
-    ), "the partial-k guard stays per load\n{source}");
+    assert!(
+        source.contains(
+            "w_regs[w_k] = (k0 + w_part_k + w_k < u.reduction_total) ? in0[w_element] : 0.0f;"
+        ),
+        "the partial-k guard stays per load\n{source}"
+    );
     assert!(source.contains(&format!(
         "weight_tile[w_row * {block_k} + w_part_k + w_k] = w_regs[w_k];"
     )));
@@ -2539,11 +2762,15 @@ fn dense_weight_staging_loads_a_register_array_before_the_tile_stores() {
         !source.contains("long w_off = row_base"),
         "the serial per-element staging is gone"
     );
-    let guarded_loop = &source[source.rfind("for (; k0 < ").expect("the guarded k-loop renders")..];
+    let guarded_loop = &source[source
+        .rfind("for (; k0 < ")
+        .expect("the guarded k-loop renders")..];
     let loads = guarded_loop
         .find("w_regs[w_k] = (k0")
         .expect("register loads render");
-    let stores = guarded_loop.find("= w_regs[w_k];").expect("tile stores render");
+    let stores = guarded_loop
+        .find("= w_regs[w_k];")
+        .expect("tile stores render");
     assert!(
         loads < stores,
         "all loads are issued before the first tile store"
@@ -2563,10 +2790,9 @@ fn dense_weight_staging_loads_a_register_array_before_the_tile_stores() {
 #[test]
 fn dense_weight_staging_uses_every_thread_and_wide_loads_for_the_router_shape() {
     let bound = dense_batched_score_shaped_op_with_operand_order(512, 256, 1, 2048, true);
-    let packed = BTreeMap::from([(bound.operands()[1].0, Codec::BFloat16)]);
+    let bound = reading_packed(bound.clone(), bound.operands()[1].0, Codec::BFloat16);
     let source = emit_with_knobs(
         &bound,
-        &packed,
         NumericPolicy::llama_relaxed(),
         &EmitKnobs::default().with_tiled_gemm_dense(true),
     )
@@ -2578,7 +2804,9 @@ fn dense_weight_staging_uses_every_thread_and_wide_loads_for_the_router_shape() 
     assert_eq!(threads / block_m, 2, "two threads share a weight row");
     assert!(source.contains("long w_row = tiitg / 2;"), "{source}");
     assert!(
-        !source.contains(&format!("for (long w_row = tiitg; w_row < {block_m}; w_row += {threads})")),
+        !source.contains(&format!(
+            "for (long w_row = tiitg; w_row < {block_m}; w_row += {threads})"
+        )),
         "no thread idles through a strided row loop\n{source}"
     );
     assert!(source.contains("uint4 w_vec[2];"), "{source}");
@@ -2591,22 +2819,39 @@ fn dense_weight_staging_uses_every_thread_and_wide_loads_for_the_router_shape() 
         crate::identity::description_fingerprint(&FloatLayout::BF16)
     );
     assert!(
-        source.contains(&format!("w_regs[0] = {decode}(((w_vec[0][0] >> 0u) & 0xffffu));")),
+        source.contains(&format!(
+            "w_regs[0] = {decode}(((w_vec[0][0] >> 0u) & 0xffffu));"
+        )),
         "{source}"
     );
     assert!(
-        source.contains(&format!("w_regs[1] = {decode}(((w_vec[0][0] >> 16u) & 0xffffu));")),
+        source.contains(&format!(
+            "w_regs[1] = {decode}(((w_vec[0][0] >> 16u) & 0xffffu));"
+        )),
         "the second element of a word shifts, in the codec's k order\n{source}"
     );
     assert!(
         source.contains(&layout_render::layout_load_msl(FloatLayout::BF16, &decode)),
         "the decode is the layout renderer's text, spliced once\n{source}"
     );
-    assert_eq!(source.matches(&format!("static inline float {decode}(")).count(), 1);
-    assert!(!source.contains("bf16_element(in1"), "no hand-listed accessor in the stage\n{source}");
-    assert!(source.contains("float2x4 a_value = *((device const float2x4 *)("), "{source}");
+    assert_eq!(
+        source
+            .matches(&format!("static inline float {decode}("))
+            .count(),
+        1
+    );
     assert!(
-        source.contains(&format!("{decode}(((uint)in1[w_element * 2 + 0] << 0u) | ((uint)in1[w_element * 2 + 1] << 8u))")),
+        !source.contains("bf16_element(in1"),
+        "no hand-listed accessor in the stage\n{source}"
+    );
+    assert!(
+        source.contains("float2x4 a_value = *((device const float2x4 *)("),
+        "{source}"
+    );
+    assert!(
+        source.contains(&format!(
+            "{decode}(((uint)in1[w_element * 2 + 0] << 0u) | ((uint)in1[w_element * 2 + 1] << 8u))"
+        )),
         "the guarded per-element read assembles the code and decodes it the same way\n{source}"
     );
     if let Ok(dir) = std::env::var("PROXIMA_STAGE_DUMP_DIR") {
@@ -2616,16 +2861,15 @@ fn dense_weight_staging_uses_every_thread_and_wide_loads_for_the_router_shape() 
 }
 
 /// The wide stage is derived from the weight's numeric description, so a second one-element float
-/// codec takes it with no new rule: f16 binds as typed `half` (no byte assembly), is two bytes,
+/// codec takes it with no new rule: f16 binds as bytes like every packed operand, is two bytes,
 /// and decodes through the helper rendered from its own layout, distinct from bf16's.
 #[cfg(feature = "metal-tiled-gemm")]
 #[test]
 fn dense_weight_staging_wide_path_is_derived_for_an_f16_weight_too() {
     let bound = dense_batched_score_shaped_op_with_operand_order(512, 256, 1, 2048, true);
-    let packed = BTreeMap::from([(bound.operands()[1].0, Codec::Float16)]);
+    let bound = reading_packed(bound.clone(), bound.operands()[1].0, Codec::Float16);
     let source = emit_with_knobs(
         &bound,
-        &packed,
         NumericPolicy::llama_relaxed(),
         &EmitKnobs::default().with_tiled_gemm_dense(true),
     )
@@ -2641,21 +2885,35 @@ fn dense_weight_staging_wide_path_is_derived_for_an_f16_weight_too() {
         crate::identity::description_fingerprint(&FloatLayout::BF16)
     );
     assert_ne!(decode, bf16_decode, "each layout renders its own helper");
-    assert!(source.contains("device const half* in1"), "f16 binds as typed half\n{source}");
+    assert!(
+        source.contains("device const uchar* in1"),
+        "every packed operand binds bytes\n{source}"
+    );
     assert!(source.contains("uint4 w_vec[2];"), "{source}");
     assert!(
-        source.contains("device const uchar *w_run = (device const uchar *)(in1 + row_base);"),
-        "a typed binding is addressed by element, then viewed as bytes\n{source}"
+        source.contains(&format!(
+            "device const uchar *w_run = in1 + row_base * {};",
+            FloatLayout::F16.width() / 8
+        )),
+        "a byte binding is addressed in bytes, two per f16 element\n{source}"
     );
     assert!(
-        source.contains(&format!("w_regs[15] = {decode}(((w_vec[1][3] >> 16u) & 0xffffu));")),
+        source.contains(&format!(
+            "w_regs[15] = {decode}(((w_vec[1][3] >> 16u) & 0xffffu));"
+        )),
         "{source}"
     );
     assert!(
         source.contains(&layout_render::layout_load_msl(FloatLayout::F16, &decode)),
         "{source}"
     );
-    assert!(source.contains("? in1[w_element] : 0.0f;"), "typed fallback reads the element\n{source}");
+    assert!(
+        source.contains(&format!(
+            "((uint)in1[w_element * {} + 0] << 0u)",
+            FloatLayout::F16.width() / 8
+        )),
+        "the fallback assembles the code from bytes\n{source}"
+    );
 }
 
 /// Coordinator-required proof (2026-09-27 mid-task addition, updated when
@@ -2670,8 +2928,6 @@ fn dense_weight_staging_wide_path_is_derived_for_an_f16_weight_too() {
 #[cfg(feature = "metal-tiled-gemm")]
 #[test]
 fn dense_batched_gemm_admission_is_switch_gated() {
-    use alloc::collections::BTreeMap;
-
     let shapes: &[(u32, u32, u32, u32)] = &[
         (510, 512, 8, 128),
         (TILED_ADMITTED_TOKENS, 32, TILED_ADMITTED_BATCH, 128),
@@ -2683,7 +2939,7 @@ fn dense_batched_gemm_admission_is_switch_gated() {
             .iter()
             .filter(|&&(token, feature, batch, reduce_len)| {
                 let bound = dense_batched_score_shaped_op(token, feature, batch, reduce_len);
-                let codecs = operand_codecs(&bound, &BTreeMap::new());
+                let codecs = bound.operand_formats().collect::<Vec<_>>();
                 let BoundOpKind::Reduce {
                     reduce_op,
                     init,
@@ -2748,8 +3004,6 @@ fn dense_batched_gemm_admission_is_switch_gated() {
 #[cfg(feature = "metal-tiled-gemm")]
 #[test]
 fn dense_batched_gemm_grid_spec_matches_tiled_shape() {
-    use alloc::collections::BTreeMap;
-
     let cases: &[(&str, u32, u32, u32, u32)] = &[
         ("node139_score", 510, 512, 8, 128),
         ("node162_value", 510, 256, 8, 512),
@@ -2759,7 +3013,7 @@ fn dense_batched_gemm_grid_spec_matches_tiled_shape() {
     {
         for &(name, token, feature, batch, reduce_len) in cases {
             let bound = dense_batched_score_shaped_op(token, feature, batch, reduce_len);
-            let codecs = operand_codecs(&bound, &BTreeMap::new());
+            let codecs = bound.operand_formats().collect::<Vec<_>>();
             let BoundOpKind::Reduce {
                 reduce_op,
                 init,
@@ -2789,9 +3043,14 @@ fn dense_batched_gemm_grid_spec_matches_tiled_shape() {
             let cooperative_fallback_threads =
                 u64::from(feature) * u64::from(token) * u64::from(batch) * SIMD_WIDTH;
 
-            let grid_threads_total =
-                grid_threads(&bound, &codecs, NumericPolicy::llama_relaxed(), false, &knobs)
-                    .unwrap_or_else(|err| panic!("{name}: grid_threads must not error: {err:?}"));
+            let grid_threads_total = grid_threads(
+                &bound,
+                &codecs,
+                NumericPolicy::llama_relaxed(),
+                false,
+                &knobs,
+            )
+            .unwrap_or_else(|err| panic!("{name}: grid_threads must not error: {err:?}"));
             assert_eq!(
                 grid_threads_total, expected_threads,
                 "{name}: grid_threads must dispatch the tiled-gemm x-count ({row_tiles} row \
@@ -2800,12 +3059,10 @@ fn dense_batched_gemm_grid_spec_matches_tiled_shape() {
                  {cooperative_fallback_threads})"
             );
 
-            let packed_operands = PackedOperands::new();
-            let (_, grid) =
-                kernel_dispatch_shape(&bound, &packed_operands, NumericPolicy::llama_relaxed(), &knobs)
-                    .unwrap_or_else(|err| {
-                        panic!("{name}: kernel_dispatch_shape must not error: {err:?}")
-                    });
+            let (_, grid) = kernel_dispatch_shape(&bound, NumericPolicy::llama_relaxed(), &knobs)
+                .unwrap_or_else(|err| {
+                    panic!("{name}: kernel_dispatch_shape must not error: {err:?}")
+                });
             assert_eq!(
                 grid.threads, expected_threads,
                 "{name}: GridSpec.threads mismatch"
@@ -2901,13 +3158,14 @@ fn programmable_tiled_float_storage_codec_pairs_admit_with_both_rewrites() {
 fn programmable_tiled_f16_renderer_uses_existing_float_tiles() {
     let bound = dense_batched_score_shaped_op(TILED_ADMITTED_TOKENS, 5, TILED_ADMITTED_BATCH, 16);
     let operands = bound.operands();
-    let packed = BTreeMap::from([
-        (operands[0].0, Codec::Float16),
-        (operands[1].0, Codec::Float16),
-    ]);
+    let (first, second) = (operands[0].0, operands[1].0);
+    let bound = reading_packed(
+        reading_packed(bound.clone(), first, Codec::Float16),
+        second,
+        Codec::Float16,
+    );
 
-    let kernel =
-        emit(&bound, &packed, NumericPolicy::llama_relaxed()).expect("F16 tiled kernel emits");
+    let kernel = emit(&bound, NumericPolicy::llama_relaxed()).expect("F16 tiled kernel emits");
 
     assert!(
         kernel.source.contains("threadgroup float *weight_tile")
@@ -2918,8 +3176,23 @@ fn programmable_tiled_f16_renderer_uses_existing_float_tiles() {
             || kernel.source.contains("threadgroup float act_tile[")
     );
     assert!(!kernel.source.contains("threadgroup half"));
-    assert!(kernel.source.contains("in0[w_element]"));
-    assert!(kernel.source.contains("in1[aoff]"));
+    assert!(
+        kernel.source.contains("device const uchar* in0"),
+        "{}",
+        kernel.source
+    );
+    assert!(
+        kernel
+            .source
+            .contains("((uint)in0[w_element * 2 + 0] << 0u)"),
+        "{}",
+        kernel.source
+    );
+    assert!(
+        kernel.source.contains("packed_element_0(in1, "),
+        "{}",
+        kernel.source
+    );
 }
 
 #[cfg(feature = "metal-tiled-gemm")]
@@ -2972,21 +3245,26 @@ fn programmable_tiled_ragged_k_and_feature_tail_keep_bounds_masks() {
         (crate::sized::TILED_GEMM_BLOCK_K + 3) as u32,
     );
     let operands = bound.operands();
-    let packed = BTreeMap::from([
-        (operands[0].0, Codec::BFloat16),
-        (operands[1].0, Codec::Float16),
-    ]);
+    let (first, second) = (operands[0].0, operands[1].0);
+    let bound = reading_packed(
+        reading_packed(bound.clone(), first, Codec::BFloat16),
+        second,
+        Codec::Float16,
+    );
 
     let kernel = emit(
         &bound,
-        &packed,
         NumericPolicy::llama_relaxed().with_input_rounding(true),
     )
     .expect("ragged float-storage dense emits");
 
     assert!(kernel.source.contains("simdgroup_bfloat8x8"));
     assert!(!kernel.source.contains("bf16_element(in"));
-    assert!(kernel.source.contains("k0 + w_part_k + w_k < u.reduction_total"));
+    assert!(
+        kernel
+            .source
+            .contains("k0 + w_part_k + w_k < u.reduction_total")
+    );
     assert!(kernel.source.contains("a_k_global < u.reduction_total"));
     assert!(kernel.source.contains("if (w_feat < feature_extent)"));
     assert!(
@@ -3025,7 +3303,7 @@ fn programmable_tiled_numeric_policy_requires_both_rewrites() {
             classify_dense_batched_gemm(&bound, &[None, None], policy, reduce_op, init, output_axes, &EmitKnobs::default()),
             Err(DenseBatchedGemmRejection::NumericPolicyDenied(denied)) if denied == rewrite
         ));
-        let kernel = emit(&bound, &BTreeMap::new(), policy).expect("policy fallback emits");
+        let kernel = emit(&bound, policy).expect("policy fallback emits");
         assert!(!kernel.source.contains("weight_tile"));
     }
     assert!(
@@ -3098,20 +3376,21 @@ fn programmable_tiled_numeric_policy_requires_both_rewrites() {
 #[test]
 fn programmable_tiled_grid_emit_and_cache_follow_one_admission() {
     let bound = dense_batched_score_shaped_op(TILED_ADMITTED_TOKENS, 5, TILED_ADMITTED_BATCH, 16);
-    let packed = BTreeMap::from([
-        (bound.operands()[0].0, Codec::BFloat16),
-        (bound.operands()[1].0, Codec::Float16),
-    ]);
+    let (first, second) = (bound.operands()[0].0, bound.operands()[1].0);
+    let bound = reading_packed(
+        reading_packed(bound.clone(), first, Codec::BFloat16),
+        second,
+        Codec::Float16,
+    );
 
     let admitted_policy = NumericPolicy::llama_relaxed().with_input_rounding(true);
-    let admitted = emit(&bound, &packed, admitted_policy).expect("admitted emits");
+    let admitted = emit(&bound, admitted_policy).expect("admitted emits");
     assert!(admitted.source.contains("simdgroup_bfloat8x8"));
     assert!(admitted.source.contains("as_type<bfloat>"));
     assert!(!admitted.source.contains("bf16_element(in"));
     assert_eq!(admitted.grid.depth, u64::from(TILED_ADMITTED_BATCH));
     let admitted_extras = metal_specialization(
         &bound,
-        &packed,
         admitted_policy,
         &ambient_knobs(),
         &admitted.grid,
@@ -3120,10 +3399,9 @@ fn programmable_tiled_grid_emit_and_cache_follow_one_admission() {
     );
     assert!(admitted_extras.dense_batched_gemm_axes.is_some());
     let admitted_key =
-        kernel_cache_key(&bound, &packed, admitted_policy).expect("admitted identity resolves");
+        kernel_cache_key(&bound, admitted_policy).expect("admitted identity resolves");
     let f32_layout_key = kernel_cache_key_for_grid_with_layout(
         &bound,
-        &packed,
         admitted_policy,
         &ambient_knobs(),
         &admitted.grid,
@@ -3132,11 +3410,11 @@ fn programmable_tiled_grid_emit_and_cache_follow_one_admission() {
     )
     .expect("explicit F32 identity resolves");
     assert_ne!(admitted_key, f32_layout_key);
-    let plain_key = kernel_cache_key(&bound, &BTreeMap::new(), NumericPolicy::llama_relaxed())
-        .expect("plain identity resolves");
+    let plain_key =
+        kernel_cache_key(&bound, NumericPolicy::llama_relaxed()).expect("plain identity resolves");
     assert_ne!(admitted_key, plain_key);
 
-    let denied = emit(&bound, &packed, NumericPolicy::bit_exact()).expect("denied fallback emits");
+    let denied = emit(&bound, NumericPolicy::bit_exact()).expect("denied fallback emits");
     assert!(!denied.source.contains("weight_tile"));
     assert_eq!(denied.grid.depth, 1);
     assert!(
@@ -3147,7 +3425,6 @@ fn programmable_tiled_grid_emit_and_cache_follow_one_admission() {
     );
     let denied_extras = metal_specialization(
         &bound,
-        &packed,
         NumericPolicy::bit_exact(),
         &ambient_knobs(),
         &denied.grid,
@@ -3155,8 +3432,8 @@ fn programmable_tiled_grid_emit_and_cache_follow_one_admission() {
         AttentionRowSchedule::legacy(),
     );
     assert!(denied_extras.dense_batched_gemm_axes.is_none());
-    let denied_key = kernel_cache_key(&bound, &packed, NumericPolicy::bit_exact())
-        .expect("denied identity resolves");
+    let denied_key =
+        kernel_cache_key(&bound, NumericPolicy::bit_exact()).expect("denied identity resolves");
     assert_ne!(admitted_key, denied_key);
 }
 #[cfg(feature = "metal-tiled-gemm")]
@@ -3212,31 +3489,35 @@ fn programmable_tiled_classifier_follows_ownership_for_reversed_operand_order() 
 #[test]
 fn programmable_tiled_cache_key_role_suffix_separates_operand_order() {
     for same_codecs in [true, false] {
-        let original = dense_batched_score_shaped_op(TILED_ADMITTED_TOKENS, 5, TILED_ADMITTED_BATCH, 16);
-        let reversed =
-            dense_batched_score_shaped_op_with_operand_order(TILED_ADMITTED_TOKENS, 5, TILED_ADMITTED_BATCH, 16, true);
+        let original =
+            dense_batched_score_shaped_op(TILED_ADMITTED_TOKENS, 5, TILED_ADMITTED_BATCH, 16);
+        let reversed = dense_batched_score_shaped_op_with_operand_order(
+            TILED_ADMITTED_TOKENS,
+            5,
+            TILED_ADMITTED_BATCH,
+            16,
+            true,
+        );
         let packed_for = |bound: &BoundOp| {
             if same_codecs {
-                BTreeMap::from([
-                    (bound.operands()[0].0, Codec::BFloat16),
-                    (bound.operands()[1].0, Codec::BFloat16),
-                ])
+                let (first, second) = (bound.operands()[0].0, bound.operands()[1].0);
+                reading_packed(
+                    reading_packed(bound.clone(), first, Codec::BFloat16),
+                    second,
+                    Codec::BFloat16,
+                )
             } else {
-                BTreeMap::new()
+                bound.clone()
             }
         };
         let policy = NumericPolicy::llama_relaxed();
-        let original_packed = packed_for(&original);
-        let reversed_packed = packed_for(&reversed);
+        let original = packed_for(&original);
+        let reversed = packed_for(&reversed);
         let wide = EmitKnobs::default().with_coord_index32(false);
-        let original_kernel =
-            emit_with_knobs(&original, &original_packed, policy, &wide).expect("original emits");
-        let reversed_kernel =
-            emit_with_knobs(&reversed, &reversed_packed, policy, &wide).expect("reversed emits");
-        let original_key =
-            kernel_cache_key(&original, &original_packed, policy).expect("original identity");
-        let reversed_key =
-            kernel_cache_key(&reversed, &reversed_packed, policy).expect("reversed identity");
+        let original_kernel = emit_with_knobs(&original, policy, &wide).expect("original emits");
+        let reversed_kernel = emit_with_knobs(&reversed, policy, &wide).expect("reversed emits");
+        let original_key = kernel_cache_key(&original, policy).expect("original identity");
+        let reversed_key = kernel_cache_key(&reversed, policy).expect("reversed identity");
 
         let original_role = original_key.rfind("_w").expect("weight role suffix exists");
         let reversed_role = reversed_key.rfind("_w").expect("weight role suffix exists");
@@ -3249,7 +3530,7 @@ fn programmable_tiled_cache_key_role_suffix_separates_operand_order() {
         assert_ne!(original_kernel.source, reversed_kernel.source);
         let codec = same_codecs.then_some(Codec::BFloat16);
         let read = |index: usize, offset: &str| {
-            signature_tokens_prelude::operand_read(index, offset, codec)
+            signature_tokens_prelude::operand_read(&[codec, codec], index, offset, codec)
         };
         let weight_offset = "w_element";
         let activation_offset = "aoff + (long)lane * a_stride";
@@ -3362,16 +3643,21 @@ fn dense_admission_is_derived_from_the_description_and_admits_fp8() {
         .is_ok()
     };
     for codec in [Codec::Float8E4M3Fn, Codec::Float16, Codec::BFloat16] {
-        assert!(admitted(codec), "{codec:?} is a one-element whole-byte float");
+        assert!(
+            admitted(codec),
+            "{codec:?} is a one-element whole-byte float"
+        );
     }
     for codec in [Codec::Bf4E2M1, Codec::Q4K, Codec::Q8_0] {
-        assert!(!admitted(codec), "{codec:?} has no one-element whole-byte float layout");
+        assert!(
+            !admitted(codec),
+            "{codec:?} has no one-element whole-byte float layout"
+        );
     }
 
-    let packed = BTreeMap::from([(bound.operands()[1].0, Codec::Float8E4M3Fn)]);
+    let bound = reading_packed(bound.clone(), bound.operands()[1].0, Codec::Float8E4M3Fn);
     let source = emit_with_knobs(
         &bound,
-        &packed,
         NumericPolicy::llama_relaxed(),
         &EmitKnobs::default().with_tiled_gemm_dense(true),
     )
@@ -3384,12 +3670,18 @@ fn dense_admission_is_derived_from_the_description_and_admits_fp8() {
     assert!(source.contains("device const uchar* in1"), "{source}");
     assert!(source.contains("uint4 w_vec[1];"), "{source}");
     assert!(
-        source.contains(&format!("w_regs[15] = {decode}(((w_vec[0][3] >> 24u) & 0xff));"))
-            || source.contains(&format!("w_regs[15] = {decode}(((w_vec[0][3] >> 24u) & 0xffu));")),
+        source.contains(&format!(
+            "w_regs[15] = {decode}(((w_vec[0][3] >> 24u) & 0xff));"
+        )) || source.contains(&format!(
+            "w_regs[15] = {decode}(((w_vec[0][3] >> 24u) & 0xffu));"
+        )),
         "{source}"
     );
     assert!(
-        source.contains(&layout_render::layout_load_msl(FloatLayout::E4M3FN, &decode)),
+        source.contains(&layout_render::layout_load_msl(
+            FloatLayout::E4M3FN,
+            &decode
+        )),
         "{source}"
     );
 }
@@ -3513,10 +3805,9 @@ fn tiled_gemm_never_triggers_without_the_metal_tiled_gemm_feature() {
     // invisible in the build that does not opt into it.
     let bound = tiled_gemm_op(16, 256, 4);
     let weight_node = bound.operands()[0].0;
-    let mut q4k = BTreeMap::new();
-    q4k.insert(weight_node, Codec::Q4K);
+    let bound = reading_packed(bound, weight_node, Codec::Q4K);
 
-    let source = emit(&bound, &q4k, NumericPolicy::default())
+    let source = emit(&bound, NumericPolicy::default())
         .expect("emits")
         .source;
     assert!(
@@ -3539,13 +3830,12 @@ fn decode_shape_stays_on_the_row_blocked_path_with_tiled_gemm_compiled_in() {
     // correctness requirement ROW 107 states.
     let bound = tiled_gemm_op(1, 256, 4096);
     let weight_node = bound.operands()[0].0;
-    let mut q4k = BTreeMap::new();
-    q4k.insert(weight_node, Codec::Q4K);
+    let bound = reading_packed(bound, weight_node, Codec::Q4K);
 
     assert!(
         tiled_gemm_block(
             &bound,
-            &operand_codecs(&bound, &q4k),
+            &bound.operand_formats().collect::<Vec<_>>(),
             ScalarOp::Add,
             ReduceInit::Zero,
             &[1, 0],
@@ -3554,7 +3844,7 @@ fn decode_shape_stays_on_the_row_blocked_path_with_tiled_gemm_compiled_in() {
         .is_none(),
         "one token must never clear TILED_GEMM_MIN_TOKENS"
     );
-    let source = emit(&bound, &q4k, NumericPolicy::default())
+    let source = emit(&bound, NumericPolicy::default())
         .expect("emits")
         .source;
     assert!(
@@ -3576,14 +3866,13 @@ fn decode_shape_stays_on_the_row_blocked_path_with_tiled_gemm_compiled_in() {
 fn multi_row_unroll_decode_shape_keeps_current_key_source_grid_and_width() {
     let bound = packed_row_multi_token_op(1, 256, 256);
     let weight_node = bound.operands()[0].0;
-    let mut q4_0 = BTreeMap::new();
-    q4_0.insert(weight_node, Codec::Q4_0);
+    let bound = reading_packed(bound, weight_node, Codec::Q4_0);
 
     let (baseline_key, baseline_source, baseline_dispatch) =
-        key_source_dispatch(&bound, &q4_0, &EmitKnobs::default().with_multi_row_unroll(false));
+        key_source_dispatch(&bound, &EmitKnobs::default().with_multi_row_unroll(false));
 
     let (shared_key, shared_source, shared_dispatch) =
-        key_source_dispatch(&bound, &q4_0, &EmitKnobs::default().with_multi_row_unroll(true));
+        key_source_dispatch(&bound, &EmitKnobs::default().with_multi_row_unroll(true));
 
     assert!(
         !baseline_key.contains("_u"),
@@ -3617,11 +3906,10 @@ fn multi_row_unroll_decode_shape_keeps_current_key_source_grid_and_width() {
 fn reduction_literal_default_is_none_and_key_carries_no_rl_token() {
     let bound = matmul_op(4, 6144, 3);
     let weight_node = bound.operands()[0].0;
-    let mut q4_0 = BTreeMap::new();
-    q4_0.insert(weight_node, Codec::Q4_0);
+    let bound = reading_packed(bound, weight_node, Codec::Q4_0);
 
     let key = temp_env::with_var("PROXIMA_REDUCTION_LITERAL", None::<&str>, || {
-        kernel_cache_key(&bound, &q4_0, NumericPolicy::default()).expect("matmul_op emits")
+        kernel_cache_key(&bound, NumericPolicy::default()).expect("matmul_op emits")
     });
     assert!(
         !key.contains("_rl"),
@@ -3641,11 +3929,10 @@ fn reduction_literal_default_is_none_and_key_carries_no_rl_token() {
 fn reduction_literal_is_none_for_a_non_block_multiple_extent() {
     let bound = matmul_op(4, 288, 3);
     let weight_node = bound.operands()[0].0;
-    let mut q4_0 = BTreeMap::new();
-    q4_0.insert(weight_node, Codec::Q4_0);
+    let bound = reading_packed(bound, weight_node, Codec::Q4_0);
 
     let key = temp_env::with_var("PROXIMA_REDUCTION_LITERAL", Some("1"), || {
-        kernel_cache_key(&bound, &q4_0, NumericPolicy::default()).expect("matmul_op emits")
+        kernel_cache_key(&bound, NumericPolicy::default()).expect("matmul_op emits")
     });
     assert!(
         !key.contains("_rl"),
@@ -3666,11 +3953,10 @@ fn reduction_literal_some_at_the_minimum_and_a_wide_boundary() {
     for k in [256u32, 12288u32] {
         let bound = matmul_op(4, k, 3);
         let weight_node = bound.operands()[0].0;
-        let mut q4_0 = BTreeMap::new();
-        q4_0.insert(weight_node, Codec::Q4_0);
+        let bound = reading_packed(bound, weight_node, Codec::Q4_0);
 
         let key = temp_env::with_var("PROXIMA_REDUCTION_LITERAL", Some("1"), || {
-            kernel_cache_key(&bound, &q4_0, NumericPolicy::default()).expect("matmul_op emits")
+            kernel_cache_key(&bound, NumericPolicy::default()).expect("matmul_op emits")
         });
         assert!(
             key.contains(&format!("_rl{k}")),
@@ -3691,11 +3977,10 @@ fn reduction_literal_some_at_the_minimum_and_a_wide_boundary() {
 fn reduction_literal_decode_mode_is_none_for_a_multi_token_op() {
     let bound = packed_row_multi_token_op(27, 6144, 256);
     let weight_node = bound.operands()[0].0;
-    let mut q4_0 = BTreeMap::new();
-    q4_0.insert(weight_node, Codec::Q4_0);
+    let bound = reading_packed(bound, weight_node, Codec::Q4_0);
 
     let key = temp_env::with_var("PROXIMA_REDUCTION_LITERAL", Some("decode"), || {
-        kernel_cache_key(&bound, &q4_0, NumericPolicy::default()).expect("multi-token op emits")
+        kernel_cache_key(&bound, NumericPolicy::default()).expect("multi-token op emits")
     });
     assert!(
         !key.contains("_rl"),
@@ -3711,11 +3996,10 @@ fn reduction_literal_decode_mode_is_none_for_a_multi_token_op() {
 fn reduction_literal_decode_mode_is_some_for_a_single_token_op() {
     let bound = packed_row_multi_token_op(1, 6144, 256);
     let weight_node = bound.operands()[0].0;
-    let mut q4_0 = BTreeMap::new();
-    q4_0.insert(weight_node, Codec::Q4_0);
+    let bound = reading_packed(bound, weight_node, Codec::Q4_0);
 
     let key = temp_env::with_var("PROXIMA_REDUCTION_LITERAL", Some("decode"), || {
-        kernel_cache_key(&bound, &q4_0, NumericPolicy::default()).expect("single-token op emits")
+        kernel_cache_key(&bound, NumericPolicy::default()).expect("single-token op emits")
     });
     assert!(
         key.contains("_rl6144"),
@@ -3733,14 +4017,13 @@ fn reduction_literal_decode_mode_is_some_for_a_single_token_op() {
 fn multi_row_unroll_27_token_shape_gets_u_suffix_with_unchanged_geometry() {
     let bound = packed_row_multi_token_op(27, 256, 256);
     let weight_node = bound.operands()[0].0;
-    let mut q4_0 = BTreeMap::new();
-    q4_0.insert(weight_node, Codec::Q4_0);
+    let bound = reading_packed(bound, weight_node, Codec::Q4_0);
 
     let (_, _, baseline_dispatch) =
-        key_source_dispatch(&bound, &q4_0, &EmitKnobs::default().with_multi_row_unroll(false));
+        key_source_dispatch(&bound, &EmitKnobs::default().with_multi_row_unroll(false));
 
     let (shared_key, _, shared_dispatch) =
-        key_source_dispatch(&bound, &q4_0, &EmitKnobs::default().with_multi_row_unroll(true));
+        key_source_dispatch(&bound, &EmitKnobs::default().with_multi_row_unroll(true));
 
     assert!(
         shared_key.contains("_u"),
@@ -3764,21 +4047,20 @@ fn multi_row_unroll_27_token_shape_gets_u_suffix_with_unchanged_geometry() {
 fn multi_row_index32_decode_shape_keeps_current_key_source_grid_and_width() {
     let bound = packed_row_multi_token_op(1, 256, 256);
     let weight_node = bound.operands()[0].0;
-    let mut q4_0 = BTreeMap::new();
-    q4_0.insert(weight_node, Codec::Q4_0);
+    let bound = reading_packed(bound, weight_node, Codec::Q4_0);
 
     let baseline_knobs = EmitKnobs::default()
         .with_multi_row_unroll(false)
         .with_multi_row_index32(false);
     let (baseline_key, baseline_source, baseline_dispatch) =
-        key_source_dispatch(&bound, &q4_0, &baseline_knobs);
+        key_source_dispatch(&bound, &baseline_knobs);
 
     for (label, unroll) in [("index32 alone", false), ("unroll+index32", true)] {
         let shared_knobs = EmitKnobs::default()
             .with_multi_row_unroll(unroll)
             .with_multi_row_index32(true);
         let (shared_key, shared_source, shared_dispatch) =
-            key_source_dispatch(&bound, &q4_0, &shared_knobs);
+            key_source_dispatch(&bound, &shared_knobs);
 
         assert!(
             !baseline_key.contains("_i32"),
@@ -3814,19 +4096,18 @@ fn multi_row_index32_decode_shape_keeps_current_key_source_grid_and_width() {
 fn multi_row_index32_27_token_shape_gets_i32_suffix_with_unchanged_geometry() {
     let bound = packed_row_multi_token_op(27, 256, 256);
     let weight_node = bound.operands()[0].0;
-    let mut q4_0 = BTreeMap::new();
-    q4_0.insert(weight_node, Codec::Q4_0);
+    let bound = reading_packed(bound, weight_node, Codec::Q4_0);
 
     let baseline_knobs = EmitKnobs::default()
         .with_multi_row_unroll(false)
         .with_multi_row_index32(false);
-    let (_, _, baseline_dispatch) = key_source_dispatch(&bound, &q4_0, &baseline_knobs);
+    let (_, _, baseline_dispatch) = key_source_dispatch(&bound, &baseline_knobs);
 
     for (unroll, expected_suffix) in [(false, "_i32"), (true, "_u_i32")] {
         let shared_knobs = EmitKnobs::default()
             .with_multi_row_unroll(unroll)
             .with_multi_row_index32(true);
-        let (shared_key, _, shared_dispatch) = key_source_dispatch(&bound, &q4_0, &shared_knobs);
+        let (shared_key, _, shared_dispatch) = key_source_dispatch(&bound, &shared_knobs);
 
         assert!(
             shared_key.contains(expected_suffix),
@@ -3858,14 +4139,13 @@ fn multi_row_index32_27_token_shape_gets_i32_suffix_with_unchanged_geometry() {
 fn multi_row_index32_oversized_shape_not_admitted() {
     let bound = packed_row_multi_token_op(27, 65792, 65536);
     let weight_node = bound.operands()[0].0;
-    let mut q4_0 = BTreeMap::new();
-    q4_0.insert(weight_node, Codec::Q4_0);
+    let bound = reading_packed(bound, weight_node, Codec::Q4_0);
 
     let (baseline_key, baseline_source, baseline_dispatch) =
-        key_source_dispatch(&bound, &q4_0, &EmitKnobs::default().with_multi_row_index32(false));
+        key_source_dispatch(&bound, &EmitKnobs::default().with_multi_row_index32(false));
 
     let (shared_key, shared_source, shared_dispatch) =
-        key_source_dispatch(&bound, &q4_0, &EmitKnobs::default().with_multi_row_index32(true));
+        key_source_dispatch(&bound, &EmitKnobs::default().with_multi_row_index32(true));
 
     assert!(
         !shared_key.contains("_i32"),
@@ -3903,28 +4183,27 @@ fn multi_row_index32_oversized_shape_not_admitted() {
 #[test]
 fn coord_index32_generic_reduce_source_differs_only_in_coordinate_lines() {
     let bound = matmul_op(4, 65536, 5);
-    let empty_codecs = BTreeMap::new();
 
     // `coord_index32` defaults ON, so the "baseline" this test means -- the
     // wide, non-narrowed coordinate decomposition -- is pinned explicitly.
     let wide_knobs = EmitKnobs::default().with_coord_index32(false);
     let narrow_knobs = EmitKnobs::default().with_coord_index32(true);
     let policy = NumericPolicy::llama_relaxed();
-    let baseline_key = kernel_cache_key_with_knobs(&bound, &empty_codecs, policy, &wide_knobs)
-        .expect("baseline cache key");
-    let baseline_source = emit_with_knobs(&bound, &empty_codecs, policy, &wide_knobs)
+    let baseline_key =
+        kernel_cache_key_with_knobs(&bound, policy, &wide_knobs).expect("baseline cache key");
+    let baseline_source = emit_with_knobs(&bound, policy, &wide_knobs)
         .expect("baseline emits")
         .source;
-    let baseline_dispatch =
-        kernel_dispatch_shape(&bound, &empty_codecs, policy, &EmitKnobs::default()).expect("baseline dispatch shape");
+    let baseline_dispatch = kernel_dispatch_shape(&bound, policy, &EmitKnobs::default())
+        .expect("baseline dispatch shape");
 
-    let shared_key = kernel_cache_key_with_knobs(&bound, &empty_codecs, policy, &narrow_knobs)
+    let shared_key = kernel_cache_key_with_knobs(&bound, policy, &narrow_knobs)
         .expect("coord-index32 cache key");
-    let shared_source = emit_with_knobs(&bound, &empty_codecs, policy, &narrow_knobs)
+    let shared_source = emit_with_knobs(&bound, policy, &narrow_knobs)
         .expect("coord-index32 emits")
         .source;
-    let shared_dispatch =
-        kernel_dispatch_shape(&bound, &empty_codecs, policy, &EmitKnobs::default()).expect("coord-index32 dispatch shape");
+    let shared_dispatch = kernel_dispatch_shape(&bound, policy, &EmitKnobs::default())
+        .expect("coord-index32 dispatch shape");
 
     assert!(
         shared_key.contains("_c32") && !baseline_key.contains("_c32"),
@@ -3986,11 +4265,9 @@ fn coord_index32_generic_reduce_source_differs_only_in_coordinate_lines() {
 #[test]
 fn coord_index32_single_token_shape_is_admitted_with_same_narrowing() {
     let bound = matmul_op(4, 4096, 1);
-    let empty_codecs = BTreeMap::new();
 
     let shared_key = kernel_cache_key_with_knobs(
         &bound,
-        &empty_codecs,
         NumericPolicy::llama_relaxed(),
         &EmitKnobs::default().with_coord_index32(true),
     )
@@ -4011,13 +4288,12 @@ fn many_token_matmul_takes_the_tiled_gemm_path() {
     // proves the path is taken at all.
     let bound = tiled_gemm_op(TILED_ADMITTED_TOKENS, 256, 4);
     let weight_node = bound.operands()[0].0;
-    let mut q4k = BTreeMap::new();
-    q4k.insert(weight_node, Codec::Q4K);
+    let bound = reading_packed(bound, weight_node, Codec::Q4K);
 
     assert!(
         tiled_gemm_block(
             &bound,
-            &operand_codecs(&bound, &q4k),
+            &bound.operand_formats().collect::<Vec<_>>(),
             ScalarOp::Add,
             ReduceInit::Zero,
             &[1, 0],
@@ -4026,7 +4302,7 @@ fn many_token_matmul_takes_the_tiled_gemm_path() {
         .is_some(),
         "TILED_GEMM_MIN_TOKENS tokens must clear TILED_GEMM_MIN_TOKENS"
     );
-    let source = emit(&bound, &q4k, NumericPolicy::default())
+    let source = emit(&bound, NumericPolicy::default())
         .expect("emits")
         .source;
     assert!(
@@ -4124,12 +4400,10 @@ fn real_shaped_tiled_gemm_op(
 #[test]
 fn wide_weight_stage_msl_dump_for_the_real_q4_0_shape() {
     let (bound, weight_node) = real_shaped_tiled_gemm_op(510, 1536, 6144);
-    let mut q4_0 = BTreeMap::new();
-    q4_0.insert(weight_node, Codec::Q4_0);
+    let bound = reading_packed(bound, weight_node, Codec::Q4_0);
 
     let off_source = emit_with_knobs(
         &bound,
-        &q4_0,
         NumericPolicy::default(),
         &EmitKnobs::default().with_tiled_gemm_wide_weight_stage(false),
     )
@@ -4137,7 +4411,6 @@ fn wide_weight_stage_msl_dump_for_the_real_q4_0_shape() {
     .source;
     let on_source = emit_with_knobs(
         &bound,
-        &q4_0,
         NumericPolicy::default(),
         &EmitKnobs::default().with_tiled_gemm_wide_weight_stage(true),
     )
@@ -4168,16 +4441,17 @@ fn wide_weight_stage_msl_dump_for_the_real_q4_0_shape() {
 #[test]
 fn staging_switches_default_on_render_unless_explicitly_disabled() {
     let (bound, weight_node) = real_shaped_tiled_gemm_op(TILED_ADMITTED_TOKENS, 256, 4);
-    let mut q4k = BTreeMap::new();
-    q4k.insert(weight_node, Codec::Q4K);
+    let bound = reading_packed(bound, weight_node, Codec::Q4K);
     let policy = NumericPolicy::default();
 
     let all_off = EmitKnobs::default()
         .with_tiled_gemm_wide_act_load(false)
         .with_tiled_gemm_slim_tgmem(false)
         .with_tiled_gemm_mm_layout(false);
-    let off_source = emit_with_knobs(&bound, &q4k, policy, &all_off).expect("emits").source;
-    let off_key = kernel_cache_key_with_knobs(&bound, &q4k, policy, &all_off).expect("cache key derives");
+    let off_source = emit_with_knobs(&bound, policy, &all_off)
+        .expect("emits")
+        .source;
+    let off_key = kernel_cache_key_with_knobs(&bound, policy, &all_off).expect("cache key derives");
     for marker in ["act_tile_interior", "tg_shared"] {
         assert!(
             !off_source.contains(marker),
@@ -4206,12 +4480,15 @@ fn staging_switches_default_on_render_unless_explicitly_disabled() {
     for (name, set_named, set_other, marker) in cases {
         let isolated = set_other(EmitKnobs::default().with_tiled_gemm_mm_layout(false), false);
         let on_knobs = set_named(isolated.clone(), true);
-        let on_source = emit_with_knobs(&bound, &q4k, policy, &on_knobs).expect("emits").source;
+        let on_source = emit_with_knobs(&bound, policy, &on_knobs)
+            .expect("emits")
+            .source;
         assert!(
             on_source.contains(marker),
             "{name}=on must actually render its new code path (missing {marker:?}):\n{on_source}"
         );
-        let on_key = kernel_cache_key_with_knobs(&bound, &q4k, policy, &on_knobs).expect("cache key derives");
+        let on_key =
+            kernel_cache_key_with_knobs(&bound, policy, &on_knobs).expect("cache key derives");
         assert_ne!(
             on_key, off_key,
             "{name}=on must render under a DIFFERENT cache key than the off baseline, or the two \
@@ -4226,7 +4503,9 @@ fn staging_switches_default_on_render_unless_explicitly_disabled() {
         );
 
         let zero_knobs = set_named(isolated, false);
-        let zero_source = emit_with_knobs(&bound, &q4k, policy, &zero_knobs).expect("emits").source;
+        let zero_source = emit_with_knobs(&bound, policy, &zero_knobs)
+            .expect("emits")
+            .source;
         assert_eq!(
             zero_source, off_source,
             "{name}=off must be byte-identical to the all-off baseline"
@@ -4244,7 +4523,7 @@ async fn codec_without_a_tiled_decode_description_never_takes_the_tiled_gemm_pat
 ) {
     let bound = tiled_gemm_op(TILED_ADMITTED_TOKENS, 256, 4);
     let weight_node = bound.operands()[0].0;
-    let packed = BTreeMap::from([(weight_node, codec)]);
+    let bound = reading_packed(bound, weight_node, codec);
 
     assert_eq!(
         tiled_decode(codec),
@@ -4254,7 +4533,7 @@ async fn codec_without_a_tiled_decode_description_never_takes_the_tiled_gemm_pat
     assert_eq!(
         classify_tiled_gemm(
             &bound,
-            &operand_codecs(&bound, &packed),
+            &bound.operand_formats().collect::<Vec<_>>(),
             ScalarOp::Add,
             ReduceInit::Zero,
             &[1, 0],
@@ -4266,7 +4545,7 @@ async fn codec_without_a_tiled_decode_description_never_takes_the_tiled_gemm_pat
         )),
         "a {codec:?} weight has no decode description and must be rejected by codec"
     );
-    let source = emit(&bound, &packed, NumericPolicy::default())
+    let source = emit(&bound, NumericPolicy::default())
         .expect("emits")
         .source;
     assert!(
@@ -4285,12 +4564,10 @@ async fn codec_without_a_tiled_decode_description_never_takes_the_tiled_gemm_pat
 fn wide_weight_stage_emits_wide_decode_and_vector_stores_when_switch_on() {
     let bound = tiled_gemm_op(TILED_ADMITTED_TOKENS, 256, 4);
     let weight_node = bound.operands()[0].0;
-    let mut q4k = BTreeMap::new();
-    q4k.insert(weight_node, Codec::Q4K);
+    let bound = reading_packed(bound, weight_node, Codec::Q4K);
 
     let off_source = emit_with_knobs(
         &bound,
-        &q4k,
         NumericPolicy::default(),
         &EmitKnobs::default().with_tiled_gemm_wide_weight_stage(false),
     )
@@ -4303,7 +4580,6 @@ fn wide_weight_stage_emits_wide_decode_and_vector_stores_when_switch_on() {
 
     let on_source = emit_with_knobs(
         &bound,
-        &q4k,
         NumericPolicy::default(),
         &EmitKnobs::default().with_tiled_gemm_mm_layout(false),
     )
@@ -4330,12 +4606,10 @@ fn wide_weight_stage_emits_wide_decode_and_vector_stores_when_switch_on() {
 fn wide_weight_stage_emits_the_described_q4_0_decode_when_switch_on() {
     let bound = tiled_gemm_op(TILED_ADMITTED_TOKENS, 256, 4);
     let weight_node = bound.operands()[0].0;
-    let mut q4_0 = BTreeMap::new();
-    q4_0.insert(weight_node, Codec::Q4_0);
+    let bound = reading_packed(bound, weight_node, Codec::Q4_0);
 
     let on_source = emit_with_knobs(
         &bound,
-        &q4_0,
         NumericPolicy::default(),
         &EmitKnobs::default()
             .with_tiled_gemm_wide_weight_stage(true)
@@ -4366,14 +4640,15 @@ fn wide_weight_stage_unset_stages_tiled_q4_0_through_the_cursor_decoder_and_pack
  {
     let tiled_bound = tiled_gemm_op(TILED_ADMITTED_TOKENS, 256, 4);
     let tiled_weight = tiled_bound.operands()[0].0;
-    let mut tiled_q4_0 = BTreeMap::new();
-    tiled_q4_0.insert(tiled_weight, Codec::Q4_0);
+    let tiled_bound = reading_packed(tiled_bound, tiled_weight, Codec::Q4_0);
     let render = |wide_weight_stage: Option<bool>| {
         let base = EmitKnobs::default()
             .with_tiled_gemm_q4_0(true)
             .with_tiled_gemm_mm_layout(false);
-        let knobs = wide_weight_stage.map_or(base.clone(), |value| base.with_tiled_gemm_wide_weight_stage(value));
-        emit_with_knobs(&tiled_bound, &tiled_q4_0, NumericPolicy::default(), &knobs)
+        let knobs = wide_weight_stage.map_or(base.clone(), |value| {
+            base.with_tiled_gemm_wide_weight_stage(value)
+        });
+        emit_with_knobs(&tiled_bound, NumericPolicy::default(), &knobs)
             .expect("emits")
             .source
     };
@@ -4398,11 +4673,9 @@ fn wide_weight_stage_unset_stages_tiled_q4_0_through_the_cursor_decoder_and_pack
 
     let packed_row_bound = tiled_gemm_op(1, 256, 4);
     let packed_row_weight = packed_row_bound.operands()[0].0;
-    let mut packed_row_q4_0 = BTreeMap::new();
-    packed_row_q4_0.insert(packed_row_weight, Codec::Q4_0);
+    let packed_row_bound = reading_packed(packed_row_bound, packed_row_weight, Codec::Q4_0);
     let unset_source = emit_with_knobs(
         &packed_row_bound,
-        &packed_row_q4_0,
         NumericPolicy::default(),
         &EmitKnobs::default(),
     )
@@ -4410,7 +4683,6 @@ fn wide_weight_stage_unset_stages_tiled_q4_0_through_the_cursor_decoder_and_pack
     .source;
     let disabled_source = emit_with_knobs(
         &packed_row_bound,
-        &packed_row_q4_0,
         NumericPolicy::default(),
         &EmitKnobs::default().with_tiled_gemm_wide_weight_stage(false),
     )
@@ -4436,21 +4708,25 @@ fn wide_weight_stage_unset_stages_tiled_q4_0_through_the_cursor_decoder_and_pack
 #[test]
 fn mm_layout_default_on_renders_unless_explicitly_disabled_or_the_weight_stage_is_off() {
     let (bound, weight_node) = real_shaped_tiled_gemm_op(TILED_ADMITTED_TOKENS, 1536, 128);
-    let q4_0 = BTreeMap::from([(weight_node, Codec::Q4_0)]);
-    let render = |mm_layout: Option<bool>, weight_stage: Option<bool>, packed: &BTreeMap<NodeId, Codec>| {
-        let with_layout = mm_layout.map_or(EmitKnobs::default(), |value| EmitKnobs::default().with_tiled_gemm_mm_layout(value));
-        let knobs = weight_stage.map_or(with_layout.clone(), |value| with_layout.with_tiled_gemm_wide_weight_stage(value));
-        let source = emit_with_knobs(&bound, packed, NumericPolicy::default(), &knobs)
+    let bound = reading_packed(bound, weight_node, Codec::Q4_0);
+    let render = |mm_layout: Option<bool>, weight_stage: Option<bool>| {
+        let with_layout = mm_layout.map_or(EmitKnobs::default(), |value| {
+            EmitKnobs::default().with_tiled_gemm_mm_layout(value)
+        });
+        let knobs = weight_stage.map_or(with_layout.clone(), |value| {
+            with_layout.with_tiled_gemm_wide_weight_stage(value)
+        });
+        let source = emit_with_knobs(&bound, NumericPolicy::default(), &knobs)
             .expect("emits")
             .source;
-        let key = kernel_cache_key_with_knobs(&bound, packed, NumericPolicy::default(), &knobs)
+        let key = kernel_cache_key_with_knobs(&bound, NumericPolicy::default(), &knobs)
             .expect("cache key derives");
         (source, key)
     };
 
-    let (unset_source, unset_key) = render(None, None, &q4_0);
-    let (enabled_source, enabled_key) = render(Some(true), None, &q4_0);
-    let (disabled_source, disabled_key) = render(Some(false), None, &q4_0);
+    let (unset_source, unset_key) = render(None, None);
+    let (enabled_source, enabled_key) = render(Some(true), None);
+    let (disabled_source, disabled_key) = render(Some(false), None);
     assert_eq!(
         unset_source, enabled_source,
         "unset must render exactly what explicit \"1\" renders"
@@ -4474,7 +4750,7 @@ fn mm_layout_default_on_renders_unless_explicitly_disabled_or_the_weight_stage_i
         "an explicit \"0\" must keep the row-major tile:\n{disabled_source}"
     );
 
-    let (without_stage, _) = render(None, Some(false), &q4_0);
+    let (without_stage, _) = render(None, Some(false));
     assert!(
         !without_stage.contains("mm_weight_store"),
         "without the wide weight stage the mm layout has no schedule to ride and must not render:\n{without_stage}"
@@ -4490,11 +4766,10 @@ fn mm_layout_default_on_renders_unless_explicitly_disabled_or_the_weight_stage_i
 #[test]
 fn mm_layout_loads_fragments_untransposed_and_stores_the_accumulators_transposed() {
     let (bound, weight_node) = real_shaped_tiled_gemm_op(TILED_ADMITTED_TOKENS, 1536, 128);
-    let q4_0 = BTreeMap::from([(weight_node, Codec::Q4_0)]);
+    let bound = reading_packed(bound, weight_node, Codec::Q4_0);
     let render = |mm_layout: bool| {
         emit_with_knobs(
             &bound,
-            &q4_0,
             NumericPolicy::default(),
             &EmitKnobs::default().with_tiled_gemm_mm_layout(mm_layout),
         )
@@ -4540,20 +4815,24 @@ fn mm_layout_loads_fragments_untransposed_and_stores_the_accumulators_transposed
 #[test]
 fn mm_layout_reads_a_unit_stride_activation_at_k0_and_a_strided_one_through_the_accessor() {
     let (unit_bound, unit_weight) = real_shaped_tiled_gemm_op(TILED_ADMITTED_TOKENS, 1536, 128);
-    let unit_codecs = BTreeMap::from([(unit_weight, Codec::Q4K)]);
+    let unit_bound = reading_packed(unit_bound, unit_weight, Codec::Q4K);
     let strided_bound = tiled_gemm_op(TILED_ADMITTED_TOKENS, 256, TILED_FULL_TILE_FEATURES);
-    let strided_codecs = BTreeMap::from([(strided_bound.operands()[0].0, Codec::Q4K)]);
-    let render = |bound: &BoundOp, codecs: &BTreeMap<NodeId, Codec>, wide_activation: bool| {
+    let strided_bound = reading_packed(
+        strided_bound.clone(),
+        strided_bound.operands()[0].0,
+        Codec::Q4K,
+    );
+    let render = |bound: &BoundOp, wide_activation: bool| {
         let knobs = EmitKnobs::default()
             .with_tiled_gemm_mm_layout(true)
             .with_tiled_gemm_wide_act_load(wide_activation)
             .with_coord_index32(false);
-        emit_with_knobs(bound, codecs, NumericPolicy::default(), &knobs)
+        emit_with_knobs(bound, NumericPolicy::default(), &knobs)
             .expect("emits")
             .source
     };
 
-    let unit_stride = render(&unit_bound, &unit_codecs, true);
+    let unit_stride = render(&unit_bound, true);
     assert!(
         unit_stride.contains("device const float *mm_act_ptr = in"),
         "{unit_stride}"
@@ -4565,13 +4844,10 @@ fn mm_layout_reads_a_unit_stride_activation_at_k0_and_a_strided_one_through_the_
     );
 
     for (label, source) in [
-        (
-            "wide activation load off",
-            render(&unit_bound, &unit_codecs, false),
-        ),
+        ("wide activation load off", render(&unit_bound, false)),
         (
             "activation K axis not contiguous",
-            render(&strided_bound, &strided_codecs, true),
+            render(&strided_bound, true),
         ),
     ] {
         assert!(
@@ -4595,8 +4871,8 @@ fn mm_layout_reads_a_unit_stride_activation_at_k0_and_a_strided_one_through_the_
 #[test]
 fn mm_layout_decodes_before_the_first_barrier_and_ends_the_loop_on_the_multiplies() {
     let (bound, weight_node) = real_shaped_tiled_gemm_op(TILED_ADMITTED_TOKENS, 1536, 128);
-    let q4_0 = BTreeMap::from([(weight_node, Codec::Q4_0)]);
-    let source = emit(&bound, &q4_0, NumericPolicy::default())
+    let bound = reading_packed(bound, weight_node, Codec::Q4_0);
+    let source = emit(&bound, NumericPolicy::default())
         .expect("emits")
         .source;
     let position = |needle: &str, from: usize| {
@@ -4646,27 +4922,22 @@ fn mm_layout_decodes_before_the_first_barrier_and_ends_the_loop_on_the_multiplie
 #[test]
 fn dynamic_tgmem_kernel_argument_and_launch_length_always_agree() {
     let (packed, weight_node) = real_shaped_tiled_gemm_op(TILED_ADMITTED_TOKENS, 1536, 128);
-    let q4_0 = BTreeMap::from([(weight_node, Codec::Q4_0)]);
-    let q4k = BTreeMap::from([(weight_node, Codec::Q4K)]);
+    let q4_0 = reading_packed(packed.clone(), weight_node, Codec::Q4_0);
+    let q4k = reading_packed(packed.clone(), weight_node, Codec::Q4K);
     let dense = dense_batched_score_shaped_op(510, 512, 8, 128);
-    let render = |bound: &BoundOp,
-                  codecs: &BTreeMap<NodeId, Codec>,
-                  lever: bool,
-                  slim: bool,
-                  grid2d: bool| {
+    let render = |bound: &BoundOp, lever: bool, slim: bool, grid2d: bool| {
         let knobs = EmitKnobs::default()
             .with_tiled_gemm_dynamic_tgmem(lever)
             .with_tiled_gemm_slim_tgmem(slim)
             .with_tiled_gemm_grid2d(grid2d)
             .with_tiled_gemm_dense(true);
-        let kernel = emit_with_knobs(bound, codecs, NumericPolicy::default(), &knobs).expect("emits");
+        let kernel = emit_with_knobs(bound, NumericPolicy::default(), &knobs).expect("emits");
         let bytes = kernel.grid.grid2d.map_or(0, |spec| spec.threadgroup_bytes);
         (kernel.source.contains("[[threadgroup(0)]]"), bytes)
     };
-    let none = BTreeMap::new();
 
-    for (label, codecs) in [("q4_0", &q4_0), ("q4k", &q4k)] {
-        let (declared, bytes) = render(&packed, codecs, true, true, true);
+    for (label, formatted) in [("q4_0", &q4_0), ("q4k", &q4k)] {
+        let (declared, bytes) = render(formatted, true, true, true);
         assert!(declared, "{label}: the default declares the argument");
         assert_eq!(
             bytes,
@@ -4680,15 +4951,9 @@ fn dynamic_tgmem_kernel_argument_and_launch_length_always_agree() {
         );
 
         for (reason, off) in [
-            ("lever off", render(&packed, codecs, false, true, true)),
-            (
-                "slim store off",
-                render(&packed, codecs, true, false, true),
-            ),
-            (
-                "grid launch off",
-                render(&packed, codecs, true, true, false),
-            ),
+            ("lever off", render(formatted, false, true, true)),
+            ("slim store off", render(formatted, true, false, true)),
+            ("grid launch off", render(formatted, true, true, false)),
         ] {
             assert_eq!(
                 off,
@@ -4698,7 +4963,7 @@ fn dynamic_tgmem_kernel_argument_and_launch_length_always_agree() {
         }
     }
 
-    let (declared, bytes) = render(&dense, &none, true, true, true);
+    let (declared, bytes) = render(&dense, true, true, true);
     assert_eq!(
         (declared, bytes),
         (false, 0),
@@ -4717,7 +4982,7 @@ fn wide_weight_stage_never_applies_to_the_dense_batched_gemm_path() {
         .with_tiled_gemm_dense(true)
         .with_tiled_gemm_wide_weight_stage(true);
     let bound = dense_batched_score_shaped_op(510, 512, 8, 128);
-    let codecs = operand_codecs(&bound, &BTreeMap::new());
+    let codecs = bound.operand_formats().collect::<Vec<_>>();
     let BoundOpKind::Reduce {
         reduce_op,
         init,
@@ -4748,18 +5013,17 @@ fn wide_weight_stage_never_applies_to_the_dense_batched_gemm_path() {
 fn grid2d_kernel_attribute_form_and_dispatched_grid_always_agree() {
     let tiled_bound = tiled_gemm_op(510, 1536, 128);
     let tiled_weight = tiled_bound.operands()[0].0;
-    let mut tiled_q4_0 = BTreeMap::new();
-    tiled_q4_0.insert(tiled_weight, Codec::Q4_0);
+    let tiled_bound = reading_packed(tiled_bound, tiled_weight, Codec::Q4_0);
 
     let dense_bound = dense_batched_score_shaped_op(510, 512, 8, 128);
 
     for grid2d_env in [false, true] {
         let knobs = EmitKnobs::default().with_tiled_gemm_grid2d(grid2d_env);
         {
-            let tiled_kernel = emit_with_knobs(&tiled_bound, &tiled_q4_0, NumericPolicy::default(), &knobs)
+            let tiled_kernel = emit_with_knobs(&tiled_bound, NumericPolicy::default(), &knobs)
                 .expect("tiled emits");
             let (_, tiled_grid) =
-                kernel_dispatch_shape(&tiled_bound, &tiled_q4_0, NumericPolicy::default(), &knobs)
+                kernel_dispatch_shape(&tiled_bound, NumericPolicy::default(), &knobs)
                     .expect("tiled dispatch shape");
             let tiled_2d_attrs = tiled_kernel
                 .source
@@ -4788,10 +5052,10 @@ fn grid2d_kernel_attribute_form_and_dispatched_grid_always_agree() {
                 );
             }
 
-            let dense_kernel = emit_with_knobs(&dense_bound, &BTreeMap::new(), NumericPolicy::default(), &knobs)
+            let dense_kernel = emit_with_knobs(&dense_bound, NumericPolicy::default(), &knobs)
                 .expect("dense emits");
             let (_, dense_grid) =
-                kernel_dispatch_shape(&dense_bound, &BTreeMap::new(), NumericPolicy::default(), &knobs)
+                kernel_dispatch_shape(&dense_bound, NumericPolicy::default(), &knobs)
                     .expect("dense dispatch shape");
             let dense_2d_attrs = dense_kernel
                 .source
@@ -4817,14 +5081,13 @@ fn grid2d_kernel_attribute_form_and_dispatched_grid_always_agree() {
 fn q4_0_never_takes_the_tiled_gemm_path_with_the_switch_explicitly_off() {
     let bound = tiled_gemm_op(TILED_ADMITTED_TOKENS, 256, 4);
     let weight_node = bound.operands()[0].0;
-    let mut q4_0 = BTreeMap::new();
-    q4_0.insert(weight_node, Codec::Q4_0);
+    let bound = reading_packed(bound, weight_node, Codec::Q4_0);
     let knobs = EmitKnobs::default().with_tiled_gemm_q4_0(false);
 
     assert!(
         tiled_gemm_block(
             &bound,
-            &operand_codecs(&bound, &q4_0),
+            &bound.operand_formats().collect::<Vec<_>>(),
             ScalarOp::Add,
             ReduceInit::Zero,
             &[1, 0],
@@ -4834,7 +5097,7 @@ fn q4_0_never_takes_the_tiled_gemm_path_with_the_switch_explicitly_off() {
         "a Q4_0 weight must never take the tiled GEMM path with the switch explicitly off"
     );
 
-    let off_source = emit_with_knobs(&bound, &q4_0, NumericPolicy::default(), &knobs)
+    let off_source = emit_with_knobs(&bound, NumericPolicy::default(), &knobs)
         .expect("emits")
         .source;
     assert!(
@@ -4850,14 +5113,13 @@ fn q4_0_never_takes_the_tiled_gemm_path_with_the_switch_explicitly_off() {
 fn q4_0_takes_the_tiled_gemm_path_by_default() {
     let bound = tiled_gemm_op(TILED_ADMITTED_TOKENS, 256, 4);
     let weight_node = bound.operands()[0].0;
-    let mut q4_0 = BTreeMap::new();
-    q4_0.insert(weight_node, Codec::Q4_0);
+    let bound = reading_packed(bound, weight_node, Codec::Q4_0);
     let default_knobs = EmitKnobs::default();
 
     assert!(
         tiled_gemm_block(
             &bound,
-            &operand_codecs(&bound, &q4_0),
+            &bound.operand_formats().collect::<Vec<_>>(),
             ScalarOp::Add,
             ReduceInit::Zero,
             &[1, 0],
@@ -4866,7 +5128,7 @@ fn q4_0_takes_the_tiled_gemm_path_by_default() {
         .is_some(),
         "a Q4_0 weight must take the tiled GEMM path with the default knobs"
     );
-    let unset_source = emit_with_knobs(&bound, &q4_0, NumericPolicy::default(), &default_knobs)
+    let unset_source = emit_with_knobs(&bound, NumericPolicy::default(), &default_knobs)
         .expect("emits")
         .source;
     assert!(
@@ -4875,7 +5137,6 @@ fn q4_0_takes_the_tiled_gemm_path_by_default() {
     );
     let on_source = emit_with_knobs(
         &bound,
-        &q4_0,
         NumericPolicy::default(),
         &EmitKnobs::default().with_tiled_gemm_q4_0(true),
     )
@@ -4900,8 +5161,7 @@ fn q4_0_takes_the_tiled_gemm_path_by_default() {
 fn q4_0_takes_the_tiled_gemm_path_with_the_switch_on() {
     let bound = tiled_gemm_op(TILED_ADMITTED_TOKENS, 256, 4);
     let weight_node = bound.operands()[0].0;
-    let mut q4_0 = BTreeMap::new();
-    q4_0.insert(weight_node, Codec::Q4_0);
+    let bound = reading_packed(bound, weight_node, Codec::Q4_0);
 
     let knobs = EmitKnobs::default()
         .with_tiled_gemm_q4_0(true)
@@ -4909,7 +5169,7 @@ fn q4_0_takes_the_tiled_gemm_path_with_the_switch_on() {
     assert!(
         tiled_gemm_block(
             &bound,
-            &operand_codecs(&bound, &q4_0),
+            &bound.operand_formats().collect::<Vec<_>>(),
             ScalarOp::Add,
             ReduceInit::Zero,
             &[1, 0],
@@ -4918,7 +5178,7 @@ fn q4_0_takes_the_tiled_gemm_path_with_the_switch_on() {
         .is_some(),
         "a Q4_0 weight must take the tiled GEMM path with the switch on"
     );
-    let source = emit_with_knobs(&bound, &q4_0, NumericPolicy::default(), &knobs)
+    let source = emit_with_knobs(&bound, NumericPolicy::default(), &knobs)
         .expect("emits")
         .source;
     assert!(
@@ -4955,10 +5215,9 @@ fn q4_0_takes_the_tiled_gemm_path_with_the_switch_on() {
 #[cfg(feature = "metal-tiled-gemm")]
 #[test]
 fn q4_0_broadcast_epilogue_declines_tiled_gemm_admission_without_erroring() {
-    let mut bound = tiled_gemm_op(TILED_ADMITTED_TOKENS, 256, 4);
+    let bound = tiled_gemm_op(TILED_ADMITTED_TOKENS, 256, 4);
     let weight_node = bound.operands()[0].0;
-    let mut q4_0 = BTreeMap::new();
-    q4_0.insert(weight_node, Codec::Q4_0);
+    let mut bound = reading_packed(bound, weight_node, Codec::Q4_0);
 
     let BoundOpKind::Reduce {
         output_axes,
@@ -4970,9 +5229,16 @@ fn q4_0_broadcast_epilogue_declines_tiled_gemm_admission_without_erroring() {
     };
     *epilogue_broadcast_axes = output_axes.clone();
 
-    let codecs = operand_codecs(&bound, &q4_0);
+    let codecs = bound.operand_formats().collect::<Vec<_>>();
     let knobs = EmitKnobs::default().with_tiled_gemm_q4_0(true);
-    let admission = classify_tiled_gemm(&bound, &codecs, ScalarOp::Add, ReduceInit::Zero, &[1, 0], &knobs);
+    let admission = classify_tiled_gemm(
+        &bound,
+        &codecs,
+        ScalarOp::Add,
+        ReduceInit::Zero,
+        &[1, 0],
+        &knobs,
+    );
     assert!(
         matches!(
             admission,
@@ -4981,7 +5247,7 @@ fn q4_0_broadcast_epilogue_declines_tiled_gemm_admission_without_erroring() {
         "a broadcast-reduce epilogue must decline tiled-GEMM admission naming that gate, \
          not error later at render time"
     );
-    let key = kernel_cache_key_with_knobs(&bound, &q4_0, NumericPolicy::default(), &knobs)
+    let key = kernel_cache_key_with_knobs(&bound, NumericPolicy::default(), &knobs)
         .expect("an admission decline must fall back, never error, at cache-key time");
     assert!(
         !key.contains("_tgq0"),
@@ -5040,20 +5306,32 @@ fn classify_tiled_gemm_admits_todays_real_sized_block_k_for_both_codecs() {
     let bound = tiled_gemm_op(TILED_ADMITTED_TOKENS, 256, 4);
     let weight_node = bound.operands()[0].0;
 
-    let mut q4k = BTreeMap::new();
-    q4k.insert(weight_node, Codec::Q4K);
-    let codecs = operand_codecs(&bound, &q4k);
+    let bound = reading_packed(bound, weight_node, Codec::Q4K);
+    let codecs = bound.operand_formats().collect::<Vec<_>>();
     let knobs = EmitKnobs::default().with_tiled_gemm_q4_0(true);
-    let admission = classify_tiled_gemm(&bound, &codecs, ScalarOp::Add, ReduceInit::Zero, &[1, 0], &knobs);
+    let admission = classify_tiled_gemm(
+        &bound,
+        &codecs,
+        ScalarOp::Add,
+        ReduceInit::Zero,
+        &[1, 0],
+        &knobs,
+    );
     assert!(
         admission.is_ok(),
         "today's build-time TILED_GEMM_BLOCK_K must stay chunk-aligned for Q4_K"
     );
 
-    let mut q4_0 = BTreeMap::new();
-    q4_0.insert(weight_node, Codec::Q4_0);
-    let codecs = operand_codecs(&bound, &q4_0);
-    let admission = classify_tiled_gemm(&bound, &codecs, ScalarOp::Add, ReduceInit::Zero, &[1, 0], &knobs);
+    let bound = reading_packed(bound, weight_node, Codec::Q4_0);
+    let codecs = bound.operand_formats().collect::<Vec<_>>();
+    let admission = classify_tiled_gemm(
+        &bound,
+        &codecs,
+        ScalarOp::Add,
+        ReduceInit::Zero,
+        &[1, 0],
+        &knobs,
+    );
     assert!(
         admission.is_ok(),
         "today's build-time TILED_GEMM_BLOCK_K must stay chunk-aligned for Q4_0"
@@ -5075,10 +5353,9 @@ fn multi_head_shaped_matmul_stays_on_the_row_blocked_path_regardless_of_token_co
     // shapes it should.
     let bound = multi_head_matmul_op(32, 8, 128, 4096);
     let weight_node = bound.operands()[1].0;
-    let mut q4k = BTreeMap::new();
-    q4k.insert(weight_node, Codec::Q4K);
+    let bound = reading_packed(bound, weight_node, Codec::Q4K);
 
-    let codecs = operand_codecs(&bound, &q4k);
+    let codecs = bound.operand_formats().collect::<Vec<_>>();
     assert!(
         packed_row_block(&bound, &codecs, &EmitKnobs::default()).is_some(),
         "test fixture must actually clear the row-blocked gate for this assertion to mean anything"
@@ -5093,10 +5370,18 @@ fn multi_head_shaped_matmul_stays_on_the_row_blocked_path_regardless_of_token_co
         panic!("multi_head_matmul_op always builds a Keep::Reduce fold")
     };
     assert!(
-        tiled_gemm_block(&bound, &codecs, *reduce_op, *init, output_axes, &EmitKnobs::default()).is_none(),
+        tiled_gemm_block(
+            &bound,
+            &codecs,
+            *reduce_op,
+            *init,
+            output_axes,
+            &EmitKnobs::default()
+        )
+        .is_none(),
         "a 3-output-axis matmul must never take the 2-D tiled GEMM path"
     );
-    let source = emit(&bound, &q4k, NumericPolicy::default())
+    let source = emit(&bound, NumericPolicy::default())
         .expect("emits")
         .source;
     assert!(
@@ -5202,7 +5487,7 @@ pub(super) fn embedding_lookup_op(vocab: u32, dim: u32, seq: u32) -> BoundOp {
 #[test]
 fn a_gather_op_emits_an_indices_binding_and_the_fetch_uniforms() {
     let bound = embedding_lookup_op(50_000, 8, 4);
-    let kernel = emit(&bound, &BTreeMap::new(), NumericPolicy::default()).expect("gather emits");
+    let kernel = emit(&bound, NumericPolicy::default()).expect("gather emits");
 
     assert_eq!(
         kernel.entry, "omega_elementwise_r2_n1_identity_g1",
@@ -5237,7 +5522,6 @@ fn expert_source_emission_appends_payload_and_descriptor_bindings() {
     let bound = embedding_lookup_op(50_000, 8, 4);
     let kernel = emit_with_expert_sources(
         &bound,
-        &BTreeMap::new(),
         NumericPolicy::default(),
         &EmitKnobs::default(),
         bound.operands()[0].0,
@@ -5326,11 +5610,9 @@ fn routed_q4k_reduce_kernel() -> Kernel {
     .into_iter()
     .find(|bound| matches!(bound.kind, BoundOpKind::Reduce { .. }))
     .expect("reduction bound op exists");
-    let mut packed = BTreeMap::new();
-    packed.insert(bound.operands()[0].0, Codec::Q4K);
+    let bound = reading_packed(bound.clone(), bound.operands()[0].0, Codec::Q4K);
     emit_with_expert_sources(
         &bound,
-        &packed,
         NumericPolicy::default(),
         &EmitKnobs::default(),
         bound.operands()[0].0,
@@ -5387,7 +5669,7 @@ fn expert_codec_declared_once_when_both_substitution_markers_fire() {
 #[test]
 fn a_gather_kernel_binds_and_declares_the_fault_buffer() {
     let bound = embedding_lookup_op(50_000, 8, 4);
-    let kernel = emit(&bound, &BTreeMap::new(), NumericPolicy::default()).expect("gather emits");
+    let kernel = emit(&bound, NumericPolicy::default()).expect("gather emits");
 
     assert!(
         kernel.bindings.contains(&Binding::Fault),
@@ -5410,8 +5692,7 @@ fn a_gather_kernel_binds_and_declares_the_fault_buffer() {
 #[test]
 fn a_gather_free_op_names_and_binds_exactly_as_before_gather_existed() {
     let bound = elementwise_tanh_op(10);
-    let kernel = emit(&bound, &BTreeMap::new(), NumericPolicy::default())
-        .expect("gather-free elementwise emits");
+    let kernel = emit(&bound, NumericPolicy::default()).expect("gather-free elementwise emits");
     assert!(
         !kernel.entry.contains("_g"),
         "a gather-free kernel's name must not grow a gather suffix"
@@ -5435,8 +5716,7 @@ fn a_gather_free_op_names_and_binds_exactly_as_before_gather_existed() {
 #[test]
 fn elementwise_op_emits_one_input_one_output_and_a_matching_grid() {
     let bound = elementwise_tanh_op(10);
-    let kernel =
-        emit(&bound, &BTreeMap::new(), NumericPolicy::default()).expect("elementwise emits");
+    let kernel = emit(&bound, NumericPolicy::default()).expect("elementwise emits");
 
     assert_eq!(kernel.entry, "omega_elementwise_r1_n1_tanh");
     assert_eq!(
@@ -5521,20 +5801,19 @@ fn distinct_output_rank_at_same_total_rank_yields_distinct_cache_keys_and_source
         "same operand count"
     );
 
-    let empty = BTreeMap::new();
-    let key_two_axes = kernel_cache_key(&keeps_two_axes, &empty, NumericPolicy::default())
-        .expect("cache key builds");
-    let key_one_axis = kernel_cache_key(&keeps_one_axis, &empty, NumericPolicy::default())
-        .expect("cache key builds");
+    let key_two_axes =
+        kernel_cache_key(&keeps_two_axes, NumericPolicy::default()).expect("cache key builds");
+    let key_one_axis =
+        kernel_cache_key(&keeps_one_axis, NumericPolicy::default()).expect("cache key builds");
     assert_ne!(
         key_two_axes, key_one_axis,
         "a coarser key would let a 1-output-axis fold hit the 2-output-axis pipeline"
     );
 
-    let source_two_axes = emit(&keeps_two_axes, &empty, NumericPolicy::default())
+    let source_two_axes = emit(&keeps_two_axes, NumericPolicy::default())
         .expect("emits")
         .source;
-    let source_one_axis = emit(&keeps_one_axis, &empty, NumericPolicy::default())
+    let source_one_axis = emit(&keeps_one_axis, NumericPolicy::default())
         .expect("emits")
         .source;
     assert_ne!(
@@ -5553,23 +5832,17 @@ fn distinct_output_rank_at_same_total_rank_yields_distinct_cache_keys_and_source
 /// silent about it.
 #[test]
 fn every_axis_that_changes_emitted_source_also_changes_kernel_cache_key() {
-    let empty = BTreeMap::new();
-
     // reduce op.
     let add = matmul_op_with_reduce(4, 8, 5, ScalarOp::Add);
     let max = matmul_op_with_reduce(4, 8, 5, ScalarOp::Maximum);
     assert_ne!(
-        emit(&add, &empty, NumericPolicy::default())
-            .expect("emits")
-            .source,
-        emit(&max, &empty, NumericPolicy::default())
-            .expect("emits")
-            .source,
+        emit(&add, NumericPolicy::default()).expect("emits").source,
+        emit(&max, NumericPolicy::default()).expect("emits").source,
         "reduce op must change the emitted body"
     );
     assert_ne!(
-        kernel_cache_key(&add, &empty, NumericPolicy::default()).expect("cache key builds"),
-        kernel_cache_key(&max, &empty, NumericPolicy::default()).expect("cache key builds"),
+        kernel_cache_key(&add, NumericPolicy::default()).expect("cache key builds"),
+        kernel_cache_key(&max, NumericPolicy::default()).expect("cache key builds"),
         "reduce op must change the identity"
     );
 
@@ -5633,17 +5906,17 @@ fn every_axis_that_changes_emitted_source_also_changes_kernel_cache_key() {
     .next()
     .expect("one bound emitted");
     assert_ne!(
-        emit(&f32_bound, &empty, NumericPolicy::default())
+        emit(&f32_bound, NumericPolicy::default())
             .expect("emits")
             .source,
-        emit(&f16_bound, &empty, NumericPolicy::default())
+        emit(&f16_bound, NumericPolicy::default())
             .expect("emits")
             .source,
         "dtype must change the emitted body (half vs. float declarations)"
     );
     assert_ne!(
-        kernel_cache_key(&f32_bound, &empty, NumericPolicy::default()).expect("cache key builds"),
-        kernel_cache_key(&f16_bound, &empty, NumericPolicy::default()).expect("cache key builds"),
+        kernel_cache_key(&f32_bound, NumericPolicy::default()).expect("cache key builds"),
+        kernel_cache_key(&f16_bound, NumericPolicy::default()).expect("cache key builds"),
         "dtype must change the identity"
     );
 
@@ -5651,24 +5924,24 @@ fn every_axis_that_changes_emitted_source_also_changes_kernel_cache_key() {
     // here it was ALREADY correct for Metal).
     let bound = matmul_op(4, 256, 5);
     let weight_node = bound.operands()[0].0;
-    let mut q4k = BTreeMap::new();
-    q4k.insert(weight_node, Codec::Q4K);
-    let mut q5k = BTreeMap::new();
-    q5k.insert(weight_node, Codec::Q5K);
+    let bound_q4k = reading_packed(bound.clone(), weight_node, Codec::Q4K);
+    let bound_q5k = reading_packed(bound, weight_node, Codec::Q5K);
     assert_ne!(
-        emit(&bound, &q4k, NumericPolicy::default())
+        emit(&bound_q4k, NumericPolicy::default())
             .expect("emits")
             .source,
-        emit(&bound, &q5k, NumericPolicy::default())
+        emit(&bound_q5k, NumericPolicy::default())
             .expect("emits")
             .source,
         "packed codec must change the emitted body"
     );
     assert_ne!(
-        kernel_cache_key(&bound, &q4k, NumericPolicy::default()).expect("cache key builds"),
-        kernel_cache_key(&bound, &q5k, NumericPolicy::default()).expect("cache key builds"),
+        kernel_cache_key(&bound_q4k, NumericPolicy::default()).expect("cache key builds"),
+        kernel_cache_key(&bound_q5k, NumericPolicy::default()).expect("cache key builds"),
         "packed codec must change the identity"
     );
+
+    let bound = bound_q5k;
 
     // numeric policy -- folded into `kernel_cache_key` directly now
     // (never embedded in `emit`'s own source text, so no source-side
@@ -5677,26 +5950,22 @@ fn every_axis_that_changes_emitted_source_also_changes_kernel_cache_key() {
     // kernels compiling the SAME `MathMode` under different
     // `NumericPolicy`s could share one PIPELINE_CACHE entry.
     assert_ne!(
-        kernel_cache_key(&bound, &q4k, NumericPolicy::bit_exact()).expect("cache key builds"),
-        kernel_cache_key(
-            &bound,
-            &q4k,
-            NumericPolicy::bit_exact().with_contraction(true)
-        )
-        .expect("cache key builds"),
+        kernel_cache_key(&bound, NumericPolicy::bit_exact()).expect("cache key builds"),
+        kernel_cache_key(&bound, NumericPolicy::bit_exact().with_contraction(true))
+            .expect("cache key builds"),
         "numeric policy must change the identity, or a bit_exact- and a \
          contraction-only-compiled kernel could share one PIPELINE_CACHE \
          entry even though both compile MathMode::Safe or MathMode::Relaxed"
     );
     assert_ne!(
-        kernel_cache_key(&bound, &q4k, NumericPolicy::bit_exact()).expect("cache key builds"),
-        kernel_cache_key(&bound, &q4k, NumericPolicy::llama_relaxed()).expect("cache key builds"),
+        kernel_cache_key(&bound, NumericPolicy::bit_exact()).expect("cache key builds"),
+        kernel_cache_key(&bound, NumericPolicy::llama_relaxed()).expect("cache key builds"),
         "numeric policy must change the identity, or a bit_exact- and a \
          llama_relaxed-compiled kernel could share one PIPELINE_CACHE entry"
     );
     assert_ne!(
-        kernel_cache_key(&bound, &q4k, NumericPolicy::llama_relaxed()).expect("cache key builds"),
-        kernel_cache_key(&bound, &q4k, NumericPolicy::fast()).expect("cache key builds"),
+        kernel_cache_key(&bound, NumericPolicy::llama_relaxed()).expect("cache key builds"),
+        kernel_cache_key(&bound, NumericPolicy::fast()).expect("cache key builds"),
         "numeric policy must change the identity, or a llama_relaxed- and a \
          fast-compiled kernel could share one PIPELINE_CACHE entry"
     );
@@ -5708,8 +5977,8 @@ fn every_axis_that_changes_emitted_source_also_changes_kernel_cache_key() {
         let narrow = single_axis_sum_op(34);
         let wide = single_axis_sum_op(4096);
         assert_ne!(
-            kernel_cache_key(&narrow, &empty, NumericPolicy::default()).expect("cache key builds"),
-            kernel_cache_key(&wide, &empty, NumericPolicy::default()).expect("cache key builds"),
+            kernel_cache_key(&narrow, NumericPolicy::default()).expect("cache key builds"),
+            kernel_cache_key(&wide, NumericPolicy::default()).expect("cache key builds"),
             "two cooperative reduces at different widths must never share a pipeline \
              (ROW 290: a stale narrower kernel silently drops reduction terms)"
         );
@@ -5731,28 +6000,25 @@ fn every_axis_that_changes_emitted_source_also_changes_kernel_cache_key() {
 fn distinct_output_axis_set_at_the_same_output_rank_yields_distinct_cache_keys_and_source() {
     let keeps_first_and_second = rank3_identity_sum_op(&[0, 1]);
     let keeps_first_and_third = rank3_identity_sum_op(&[0, 2]);
-    let empty = BTreeMap::new();
 
     assert_eq!(
         keeps_first_and_second.extents.len(),
         keeps_first_and_third.extents.len(),
         "same total rank"
     );
-    let key_first_second =
-        kernel_cache_key(&keeps_first_and_second, &empty, NumericPolicy::default())
-            .expect("cache key builds");
-    let key_first_third =
-        kernel_cache_key(&keeps_first_and_third, &empty, NumericPolicy::default())
-            .expect("cache key builds");
+    let key_first_second = kernel_cache_key(&keeps_first_and_second, NumericPolicy::default())
+        .expect("cache key builds");
+    let key_first_third = kernel_cache_key(&keeps_first_and_third, NumericPolicy::default())
+        .expect("cache key builds");
     assert_ne!(
         key_first_second, key_first_third,
         "output_axes.len() alone cannot tell {{0,1}} from {{0,2}}"
     );
 
-    let source_first_second = emit(&keeps_first_and_second, &empty, NumericPolicy::default())
+    let source_first_second = emit(&keeps_first_and_second, NumericPolicy::default())
         .expect("emits")
         .source;
-    let source_first_third = emit(&keeps_first_and_third, &empty, NumericPolicy::default())
+    let source_first_third = emit(&keeps_first_and_third, NumericPolicy::default())
         .expect("emits")
         .source;
     assert_ne!(
@@ -5765,21 +6031,20 @@ fn distinct_output_axis_set_at_the_same_output_rank_yields_distinct_cache_keys_a
 fn output_axis_order_at_the_same_axis_set_yields_distinct_cache_keys_and_source() {
     let ascending = rank3_identity_sum_op(&[0, 1]);
     let descending = rank3_identity_sum_op(&[1, 0]);
-    let empty = BTreeMap::new();
 
     let key_ascending =
-        kernel_cache_key(&ascending, &empty, NumericPolicy::default()).expect("cache key builds");
+        kernel_cache_key(&ascending, NumericPolicy::default()).expect("cache key builds");
     let key_descending =
-        kernel_cache_key(&descending, &empty, NumericPolicy::default()).expect("cache key builds");
+        kernel_cache_key(&descending, NumericPolicy::default()).expect("cache key builds");
     assert_ne!(
         key_ascending, key_descending,
         "the SEQUENCE order of output_axes selects which u.output_extents slot each dim reads"
     );
 
-    let source_ascending = emit(&ascending, &empty, NumericPolicy::default())
+    let source_ascending = emit(&ascending, NumericPolicy::default())
         .expect("emits")
         .source;
-    let source_descending = emit(&descending, &empty, NumericPolicy::default())
+    let source_descending = emit(&descending, NumericPolicy::default())
         .expect("emits")
         .source;
     assert_ne!(
@@ -5793,24 +6058,20 @@ fn distinct_packed_codec_on_the_same_shape_yields_distinct_cache_keys_and_source
     let bound = matmul_op(4, 256, 5);
     let weight_node = bound.operands()[0].0;
 
-    let mut q4k = BTreeMap::new();
-    q4k.insert(weight_node, Codec::Q4K);
-    let mut q6k = BTreeMap::new();
-    q6k.insert(weight_node, Codec::Q6K);
+    let bound_q4k = reading_packed(bound.clone(), weight_node, Codec::Q4K);
+    let bound_q6k = reading_packed(bound, weight_node, Codec::Q6K);
 
-    let key_q4k =
-        kernel_cache_key(&bound, &q4k, NumericPolicy::default()).expect("cache key builds");
-    let key_q6k =
-        kernel_cache_key(&bound, &q6k, NumericPolicy::default()).expect("cache key builds");
+    let key_q4k = kernel_cache_key(&bound_q4k, NumericPolicy::default()).expect("cache key builds");
+    let key_q6k = kernel_cache_key(&bound_q6k, NumericPolicy::default()).expect("cache key builds");
     assert_ne!(
         key_q4k, key_q6k,
         "entry_name alone cannot see which codec an operand reads through"
     );
 
-    let source_q4k = emit(&bound, &q4k, NumericPolicy::default())
+    let source_q4k = emit(&bound_q4k, NumericPolicy::default())
         .expect("emits")
         .source;
-    let source_q6k = emit(&bound, &q6k, NumericPolicy::default())
+    let source_q6k = emit(&bound_q6k, NumericPolicy::default())
         .expect("emits")
         .source;
     assert_ne!(
@@ -5881,20 +6142,17 @@ fn distinct_dtype_on_the_same_shape_yields_distinct_cache_keys_and_source() {
     .next()
     .expect("one bound emitted");
 
-    let empty = BTreeMap::new();
-    let key_f32 =
-        kernel_cache_key(&f32_bound, &empty, NumericPolicy::default()).expect("cache key builds");
-    let key_f16 =
-        kernel_cache_key(&f16_bound, &empty, NumericPolicy::default()).expect("cache key builds");
+    let key_f32 = kernel_cache_key(&f32_bound, NumericPolicy::default()).expect("cache key builds");
+    let key_f16 = kernel_cache_key(&f16_bound, NumericPolicy::default()).expect("cache key builds");
     assert_ne!(
         key_f32, key_f16,
         "entry_name does not encode dtype on its own"
     );
 
-    let source_f32 = emit(&f32_bound, &empty, NumericPolicy::default())
+    let source_f32 = emit(&f32_bound, NumericPolicy::default())
         .expect("emits")
         .source;
-    let source_f16 = emit(&f16_bound, &empty, NumericPolicy::default())
+    let source_f16 = emit(&f16_bound, NumericPolicy::default())
         .expect("emits")
         .source;
     assert_ne!(
@@ -5907,11 +6165,10 @@ fn distinct_dtype_on_the_same_shape_yields_distinct_cache_keys_and_source() {
 fn same_structure_different_extents_share_one_cache_key() {
     let small = elementwise_tanh_op(4);
     let large = elementwise_tanh_op(4096);
-    let empty = BTreeMap::new();
 
     assert_eq!(
-        kernel_cache_key(&small, &empty, NumericPolicy::default()).expect("cache key builds"),
-        kernel_cache_key(&large, &empty, NumericPolicy::default()).expect("cache key builds"),
+        kernel_cache_key(&small, NumericPolicy::default()).expect("cache key builds"),
+        kernel_cache_key(&large, NumericPolicy::default()).expect("cache key builds"),
         "a cache keyed on structure must still hit across concrete extents"
     );
 }
@@ -5923,7 +6180,7 @@ fn fused_matmul_op_emits_two_inputs_a_reduction_loop_and_a_row_by_col_grid() {
         matches!(bound.kind, BoundOpKind::Reduce { .. }),
         "the elementwise op must have fused into the reduce"
     );
-    let kernel = emit(&bound, &BTreeMap::new(), NumericPolicy::default()).expect("matmul emits");
+    let kernel = emit(&bound, NumericPolicy::default()).expect("matmul emits");
 
     assert_eq!(kernel.entry, "omega_reduce_r3_o2_n2_multiply_add_zero");
     assert_eq!(kernel.bindings.len(), 4, "two inputs, one output, uniforms");
@@ -5939,8 +6196,8 @@ fn fused_matmul_op_emits_two_inputs_a_reduction_loop_and_a_row_by_col_grid() {
     assert!(kernel.source.contains("(accumulator + value)"));
     // `NumericPolicy::default()` is `bit_exact()` -- "bit-parity with
     // `cpu::evaluate`" (`NumericPolicy::bit_exact`'s own doc). `simd_sum`
-    // is the cross-lane TREE reduction (`reduce_is_cooperative_for_
-    // policy`'s own doc): a real reordering of this Add-fold versus the
+    // is the cross-lane TREE reduction (`BoundOp::reduce_folds_as_tree`'s
+    // own doc): a real reordering of this Add-fold versus the
     // left-to-right serial accumulate `cpu::evaluate` performs, so it
     // needs `NumericRewrite::TreeReduce`'s `reassociation` permission,
     // which `bit_exact` withholds by construction -- this plain
@@ -5970,10 +6227,10 @@ fn fused_matmul_op_emits_two_inputs_a_reduction_loop_and_a_row_by_col_grid() {
 }
 
 /// A single 1-D input folded fully to a scalar via `Add` — the plain
-/// shape [`reduce_is_cooperative`]'s length gate reasons about, without
+/// shape the reduce length gate in `lower` reasons about, without
 /// `matmul_op`'s fused elementwise-multiply step muddying which reduce
 /// length is under test.
-fn single_axis_sum_op(reduce_len: u32) -> BoundOp {
+pub(crate) fn single_axis_sum_op(reduce_len: u32) -> BoundOp {
     let mut program = Vec::new();
     let source = append(
         &mut program,
@@ -6009,7 +6266,7 @@ fn single_axis_sum_op(reduce_len: u32) -> BoundOp {
     .expect("one bound emitted")
 }
 
-fn rowwise_sum_op(outputs: u32, reduce_len: u32) -> BoundOp {
+pub(crate) fn rowwise_sum_op(outputs: u32, reduce_len: u32) -> BoundOp {
     let mut program = Vec::new();
     let source = append(
         &mut program,
@@ -6065,13 +6322,12 @@ async fn short_folds_route_on_output_count_and_length_together(
     let bound = rowwise_sum_op(outputs, reduce_len);
 
     assert_eq!(
-        reduce_is_cooperative(&bound),
+        bound.reduce_admits_tree,
         expected_cooperative,
         "outputs={outputs} reduce_len={reduce_len}"
     );
 
-    let kernel =
-        emit(&bound, &BTreeMap::new(), NumericPolicy::llama_relaxed()).expect("row-wise sum emits");
+    let kernel = emit(&bound, NumericPolicy::llama_relaxed()).expect("row-wise sum emits");
     assert_eq!(
         kernel.source.contains("simd_sum(accumulator)"),
         expected_cooperative,
@@ -6098,10 +6354,14 @@ async fn short_folds_route_on_output_count_and_length_together(
 #[case::sum_squares_4096(4096)]
 async fn reduce_routes_on_reduced_axis_length_against_min_len(#[case] reduce_len: u32) {
     let bound = single_axis_sum_op(reduce_len);
-    let structurally_cooperative = meets_cooperative_min_len(u64::from(reduce_len));
+    let min_fold_len = executes()
+        .reduce
+        .expect("metal facts carry reduce limits")
+        .min_fold_len;
+    let structurally_cooperative = u64::from(reduce_len) >= min_fold_len;
 
     assert_eq!(
-        reduce_is_cooperative(&bound),
+        bound.reduce_admits_tree,
         structurally_cooperative,
         "reduce_len={reduce_len} vs COOPERATIVE_REDUCE_MIN_LEN={}",
         crate::sized::COOPERATIVE_REDUCE_MIN_LEN
@@ -6111,9 +6371,9 @@ async fn reduce_routes_on_reduced_axis_length_against_min_len(#[case] reduce_len
         (NumericPolicy::default(), false),
         (NumericPolicy::llama_relaxed(), structurally_cooperative),
     ] {
-        let kernel = emit(&bound, &BTreeMap::new(), policy).expect("single-axis sum emits");
+        let kernel = emit(&bound, policy).expect("single-axis sum emits");
         assert_eq!(
-            reduce_is_cooperative_for_policy(&bound, policy),
+            lowered(&bound, policy).reduce_folds_as_tree,
             expected_cooperative,
             "policy gate must agree with the structural route"
         );
@@ -6128,8 +6388,7 @@ async fn reduce_routes_on_reduced_axis_length_against_min_len(#[case] reduce_len
 #[test]
 fn cached_attention_emits_one_online_softmax_dispatch() {
     let bound = cached_attention_op();
-    let kernel =
-        emit(&bound, &BTreeMap::new(), NumericPolicy::default()).expect("cached attention emits");
+    let kernel = emit(&bound, NumericPolicy::default()).expect("cached attention emits");
 
     let BoundOpKind::CachedAttention {
         cached_key_rows,
@@ -6217,8 +6476,7 @@ fn cached_attention_at_one_chunk_never_emits_context_chunk_machinery() {
         return;
     }
 
-    let kernel =
-        emit(&bound, &BTreeMap::new(), NumericPolicy::default()).expect("cached attention emits");
+    let kernel = emit(&bound, NumericPolicy::default()).expect("cached attention emits");
     assert!(!kernel.source.contains("context_chunks"));
     assert!(!kernel.source.contains("long chunk ="));
     assert!(!kernel.source.contains("shared_m["));
@@ -6228,7 +6486,7 @@ fn cached_attention_at_one_chunk_never_emits_context_chunk_machinery() {
 #[test]
 fn cumsum_op_emits_a_scan_kernel_with_one_thread_per_line() {
     let bound = cumsum_op(8);
-    let kernel = emit(&bound, &BTreeMap::new(), NumericPolicy::default()).expect("cumsum emits");
+    let kernel = emit(&bound, NumericPolicy::default()).expect("cumsum emits");
 
     assert_eq!(kernel.entry, "omega_scan_r1_o1_n1_identity_add_zero");
     assert!(kernel.source.contains("inner_len"));
@@ -6242,10 +6500,8 @@ fn cumsum_op_emits_a_scan_kernel_with_one_thread_per_line() {
 #[test]
 fn emit_is_deterministic_byte_equal() {
     let bound = matmul_op(4, 3, 5);
-    let first =
-        emit(&bound, &BTreeMap::new(), NumericPolicy::default()).expect("first emit succeeds");
-    let second =
-        emit(&bound, &BTreeMap::new(), NumericPolicy::default()).expect("second emit succeeds");
+    let first = emit(&bound, NumericPolicy::default()).expect("first emit succeeds");
+    let second = emit(&bound, NumericPolicy::default()).expect("second emit succeeds");
     assert_eq!(first, second);
 }
 
@@ -6254,10 +6510,8 @@ fn same_structure_different_extents_yield_identical_source_but_different_grid() 
     let small = elementwise_tanh_op(4);
     let large = elementwise_tanh_op(4096);
 
-    let small_kernel =
-        emit(&small, &BTreeMap::new(), NumericPolicy::default()).expect("small emits");
-    let large_kernel =
-        emit(&large, &BTreeMap::new(), NumericPolicy::default()).expect("large emits");
+    let small_kernel = emit(&small, NumericPolicy::default()).expect("small emits");
+    let large_kernel = emit(&large, NumericPolicy::default()).expect("large emits");
 
     assert_eq!(small_kernel.source, large_kernel.source);
     assert_eq!(small_kernel.entry, large_kernel.entry);
@@ -6271,8 +6525,7 @@ fn an_arity_mismatched_op_is_rejected() {
         body.steps[0].op = ScalarOp::Add; // arity 2, but the step still carries 1 arg
     }
 
-    let error = emit(&bound, &BTreeMap::new(), NumericPolicy::default())
-        .expect_err("mismatched arity is rejected");
+    let error = emit(&bound, NumericPolicy::default()).expect_err("mismatched arity is rejected");
     assert!(matches!(error, EmitError::ArityMismatch { .. }), "{error}");
 }
 
@@ -6283,8 +6536,8 @@ fn a_select_reduction_body_is_rejected() {
         *reduce_op = ScalarOp::Select;
     }
 
-    let error = emit(&bound, &BTreeMap::new(), NumericPolicy::default())
-        .expect_err("select reduction body is rejected");
+    let error =
+        emit(&bound, NumericPolicy::default()).expect_err("select reduction body is rejected");
     assert!(
         matches!(error, EmitError::ReductionBodyIsSelect { .. }),
         "{error}"
@@ -6299,8 +6552,7 @@ fn a_keep_scan_over_zero_axes_is_rejected() {
         output_axes.clear();
     }
 
-    let error = emit(&bound, &BTreeMap::new(), NumericPolicy::default())
-        .expect_err("an empty scan is rejected");
+    let error = emit(&bound, NumericPolicy::default()).expect_err("an empty scan is rejected");
     assert!(matches!(error, EmitError::EmptyScan { .. }), "{error}");
 }
 
@@ -6461,10 +6713,16 @@ fn push_packed_row_blocked_body_rejects_a_non_k_quant_codec() {
         &MetalOnlyExtras::default(),
     )
     .expect_err("F16 from an expert source has no row-blocked body: the scalar run body excludes expert sources");
-    assert!(matches!(
-        error,
-        EmitError::NonKQuantCodec { codec: "float16", .. }
-    ), "{error:?}");
+    assert!(
+        matches!(
+            error,
+            EmitError::NonKQuantCodec {
+                codec: "float16",
+                ..
+            }
+        ),
+        "{error:?}"
+    );
 }
 
 /// [`classify_packed_row_block`] now admits [`Codec::Q8_0`]
@@ -6591,17 +6849,21 @@ fn push_packed_row_blocked_body_emits_a_q4_0_row_blocked_kernel() {
 fn packed_row_nsg2_doubles_the_threadgroup_width_for_a_packed_row_blocked_matmul() {
     let bound = matmul_op(4, 256, 5);
     let weight_node = bound.operands()[0].0;
-    let mut q4k = BTreeMap::new();
-    q4k.insert(weight_node, Codec::Q4K);
-    let quantized = operand_codecs(&bound, &q4k);
+    let bound = reading_packed(bound, weight_node, Codec::Q4K);
+    let quantized = bound.operand_formats().collect::<Vec<_>>();
 
     assert!(
         packed_row_block(&bound, &quantized, &EmitKnobs::default()).is_some(),
         "test fixture must actually take the row-blocked path for this assertion to mean anything"
     );
 
-    let width = tiled_gemm_threadgroup_width(&bound, &quantized, NumericPolicy::default(), &EmitKnobs::default())
-        .expect("a packed row-blocked reduce always has a threadgroup width");
+    let width = tiled_gemm_threadgroup_width(
+        &bound,
+        &quantized,
+        NumericPolicy::default(),
+        &EmitKnobs::default(),
+    )
+    .expect("a packed row-blocked reduce always has a threadgroup width");
     assert_eq!(
         width,
         SIMD_WIDTH * 2,
@@ -6620,17 +6882,21 @@ fn packed_row_nsg2_doubles_the_threadgroup_width_for_a_packed_row_blocked_matmul
 fn ggml_port_doubles_the_threadgroup_width_for_a_packed_row_blocked_matmul() {
     let bound = matmul_op(4, 256, 5);
     let weight_node = bound.operands()[0].0;
-    let mut q4k = BTreeMap::new();
-    q4k.insert(weight_node, Codec::Q4K);
-    let quantized = operand_codecs(&bound, &q4k);
+    let bound = reading_packed(bound, weight_node, Codec::Q4K);
+    let quantized = bound.operand_formats().collect::<Vec<_>>();
 
     assert!(
         packed_row_block(&bound, &quantized, &EmitKnobs::default()).is_some(),
         "test fixture must actually take the row-blocked path for this assertion to mean anything"
     );
 
-    let width = tiled_gemm_threadgroup_width(&bound, &quantized, NumericPolicy::default(), &EmitKnobs::default())
-        .expect("a packed row-blocked reduce always has a threadgroup width");
+    let width = tiled_gemm_threadgroup_width(
+        &bound,
+        &quantized,
+        NumericPolicy::default(),
+        &EmitKnobs::default(),
+    )
+    .expect("a packed row-blocked reduce always has a threadgroup width");
     assert_eq!(
         width,
         SIMD_WIDTH * 2,
@@ -6651,9 +6917,8 @@ fn ggml_port_doubles_the_threadgroup_width_for_a_packed_row_blocked_matmul() {
 fn packed_row_nsg2_off_leaves_the_threadgroup_width_unchanged() {
     let bound = matmul_op(4, 256, 5);
     let weight_node = bound.operands()[0].0;
-    let mut q4k = BTreeMap::new();
-    q4k.insert(weight_node, Codec::Q4K);
-    let quantized = operand_codecs(&bound, &q4k);
+    let bound = reading_packed(bound, weight_node, Codec::Q4K);
+    let quantized = bound.operand_formats().collect::<Vec<_>>();
 
     let block = packed_row_block(&bound, &quantized, &EmitKnobs::default()).expect(
         "test fixture must actually take the row-blocked path for this assertion to mean anything",
@@ -6662,8 +6927,13 @@ fn packed_row_nsg2_off_leaves_the_threadgroup_width_unchanged() {
     let (_base, split) = packed_row_dispatch(&bound, &quantized, &block, &EmitKnobs::default());
     let expected_width = SIMD_WIDTH * split * packed_row_nsg_factor();
 
-    let width = tiled_gemm_threadgroup_width(&bound, &quantized, NumericPolicy::default(), &EmitKnobs::default())
-        .expect("a packed row-blocked reduce always has a threadgroup width");
+    let width = tiled_gemm_threadgroup_width(
+        &bound,
+        &quantized,
+        NumericPolicy::default(),
+        &EmitKnobs::default(),
+    )
+    .expect("a packed row-blocked reduce always has a threadgroup width");
     assert_eq!(
         width, expected_width,
         "without either nsg2 feature the packed row-blocked path's width must match \
@@ -6690,7 +6960,10 @@ async fn k_split_for_holds_units_over_lanes_to_a_power_of_two(
 ) {
     let split = k_split_for(units, 32, max);
 
-    assert_eq!(split, expected, "{units} units over 32 lanes with max {max}");
+    assert_eq!(
+        split, expected,
+        "{units} units over 32 lanes with max {max}"
+    );
 }
 
 #[test]
@@ -6723,18 +6996,20 @@ async fn only_a_lane_owning_a_scalar_run_has_a_k_split_unit(
 }
 
 #[test]
-fn a_whole_block_lane_default_geometry_is_unsplit_and_leaves_its_kernel_key_without_a_split_suffix() {
+fn a_whole_block_lane_default_geometry_is_unsplit_and_leaves_its_kernel_key_without_a_split_suffix()
+{
     let cases = [(Codec::Q8_0, 2048, 64), (Codec::Q4K, 2048, 64)];
 
     for (codec, reduction, rows) in cases {
         let bound = matmul_op(1, reduction, rows);
         let weight_node = bound.operands()[0].0;
-        let packed = BTreeMap::from([(weight_node, codec)]);
-        let quantized = operand_codecs(&bound, &packed);
-        let block = packed_row_block(&bound, &quantized, &EmitKnobs::default()).expect("fixture takes the row-blocked path");
+        let bound = reading_packed(bound, weight_node, codec);
+        let quantized = bound.operand_formats().collect::<Vec<_>>();
+        let block = packed_row_block(&bound, &quantized, &EmitKnobs::default())
+            .expect("fixture takes the row-blocked path");
 
         let geometry = packed_row_geometry(&bound, &quantized, &block, &EmitKnobs::default());
-        let key = kernel_cache_key(&bound, &packed, NumericPolicy::default()).expect("key");
+        let key = kernel_cache_key(&bound, NumericPolicy::default()).expect("key");
 
         assert_eq!(
             geometry,
@@ -6753,29 +7028,56 @@ fn a_whole_block_lane_default_geometry_is_unsplit_and_leaves_its_kernel_key_with
 #[test]
 fn a_lane_run_is_selected_only_at_k_split_one_and_only_when_the_policy_admits_both_rewrites() {
     let bound = matmul_op(1, 2048, 64);
-    let packed = BTreeMap::from([(bound.operands()[0].0, Codec::Q8_0)]);
-    let quantized = operand_codecs(&bound, &packed);
+    let bound = reading_packed(bound.clone(), bound.operands()[0].0, Codec::Q8_0);
+    let quantized = bound.operand_formats().collect::<Vec<_>>();
     let knobs = EmitKnobs::default();
-    let block = packed_row_block(&bound, &quantized, &knobs).expect("fixture takes the row-blocked path");
-    let expected = LaneRun { run_bytes: 8, lanes_per_block: 4, elements: 8, lane_stride: 8 };
+    let block =
+        packed_row_block(&bound, &quantized, &knobs).expect("fixture takes the row-blocked path");
+    let expected = LaneRun {
+        run_bytes: 8,
+        lanes_per_block: 4,
+        elements: 8,
+        lane_stride: 8,
+    };
 
     temp_env::with_var("PROXIMA_PACKED_LANE_RUN_BYTES", Some("8"), || {
         let relaxed = NumericPolicy::llama_relaxed();
-        assert_eq!(packed_row_lane_run(&bound, &block, relaxed, &knobs, 1), Some(expected), "k_split 1 under llama_relaxed");
-        assert_eq!(packed_row_lane_run(&bound, &block, relaxed, &knobs, 2), None, "k_split 2 is owned by the K-split slice");
-        assert_eq!(packed_row_lane_run(&bound, &block, relaxed, &knobs, 4), None, "k_split 4 is owned by the K-split slice");
-        assert_eq!(packed_row_lane_run(&bound, &block, NumericPolicy::default(), &knobs, 1), None, "bit_exact grants neither rewrite");
+        assert_eq!(
+            packed_row_lane_run(&bound, &block, relaxed, &knobs, 1),
+            Some(expected),
+            "k_split 1 under llama_relaxed"
+        );
+        assert_eq!(
+            packed_row_lane_run(&bound, &block, relaxed, &knobs, 2),
+            None,
+            "k_split 2 is owned by the K-split slice"
+        );
+        assert_eq!(
+            packed_row_lane_run(&bound, &block, relaxed, &knobs, 4),
+            None,
+            "k_split 4 is owned by the K-split slice"
+        );
+        assert_eq!(
+            packed_row_lane_run(&bound, &block, NumericPolicy::default(), &knobs, 1),
+            None,
+            "bit_exact grants neither rewrite"
+        );
     });
     temp_env::with_var("PROXIMA_PACKED_LANE_RUN_BYTES", Some("0"), || {
-        assert_eq!(packed_row_lane_run(&bound, &block, NumericPolicy::llama_relaxed(), &knobs, 1), None, "run_bytes 0 is off");
+        assert_eq!(
+            packed_row_lane_run(&bound, &block, NumericPolicy::llama_relaxed(), &knobs, 1),
+            None,
+            "run_bytes 0 is off"
+        );
     });
 }
 
 fn level_staging_of_single_row_matvec(codec: Codec) -> LevelStaging {
     let bound = matmul_op_with_reduce(4, 2048, 1, ScalarOp::Add);
-    let packed = BTreeMap::from([(bound.operands()[0].0, codec)]);
-    let quantized = operand_codecs(&bound, &packed);
-    let block = packed_row_block(&bound, &quantized, &EmitKnobs::default()).expect("fixture takes the row-blocked path");
+    let bound = reading_packed(bound.clone(), bound.operands()[0].0, codec);
+    let quantized = bound.operand_formats().collect::<Vec<_>>();
+    let block = packed_row_block(&bound, &quantized, &EmitKnobs::default())
+        .expect("fixture takes the row-blocked path");
 
     packed_row_geometry(&bound, &quantized, &block, &EmitKnobs::default()).level_staging
 }
@@ -6804,12 +7106,16 @@ fn iq4_xs_row_blocked_geometry_stages_its_four_word_ladder() {
 /// folds `_lst512`, IQ4_XS `_lst4`, and a body that stages nothing folds no `_lst`.
 #[test]
 fn a_staged_kernel_key_names_its_word_count_and_an_unstaged_key_does_not() {
-    let cases = [(Codec::Iq3S, Some("_lst512")), (Codec::Iq4Xs, Some("_lst4")), (Codec::Q8_0, None)];
+    let cases = [
+        (Codec::Iq3S, Some("_lst512")),
+        (Codec::Iq4Xs, Some("_lst4")),
+        (Codec::Q8_0, None),
+    ];
 
     for (codec, token) in cases {
         let bound = matmul_op_with_reduce(4, 2048, 1, ScalarOp::Add);
-        let packed = BTreeMap::from([(bound.operands()[0].0, codec)]);
-        let key = kernel_cache_key(&bound, &packed, NumericPolicy::default()).expect("key");
+        let bound = reading_packed(bound.clone(), bound.operands()[0].0, codec);
+        let key = kernel_cache_key(&bound, NumericPolicy::default()).expect("key");
 
         match token {
             Some(token) => assert!(key.contains(token), "{codec:?}: {key}"),
@@ -6829,8 +7135,14 @@ fn widening_the_stage_parameters_declares_vector_attributes_and_flattens_them_in
 
     widen_stage_parameters(&mut source);
 
-    assert!(source.contains("uint3 stage_tid3 [[thread_position_in_threadgroup]]"), "{source}");
-    assert!(source.contains("uint3 stage_threads3 [[threads_per_threadgroup]]"), "{source}");
+    assert!(
+        source.contains("uint3 stage_tid3 [[thread_position_in_threadgroup]]"),
+        "{source}"
+    );
+    assert!(
+        source.contains("uint3 stage_threads3 [[threads_per_threadgroup]]"),
+        "{source}"
+    );
     assert!(!source.contains("uint stage_tid [["), "{source}");
     assert!(source.contains(")\n{\n    uint stage_tid = stage_tid3.x + stage_threads3.x * (stage_tid3.y + stage_threads3.y * stage_tid3.z);\n    uint stage_threads = stage_threads3.x * stage_threads3.y * stage_threads3.z;\n    uint gid"), "{source}");
 }
@@ -6850,14 +7162,24 @@ fn widening_a_source_without_stage_parameters_leaves_it_untouched() {
 #[test]
 fn bodies_without_a_lane_divergent_table_stay_in_place() {
     for codec in [Codec::Q8_0, Codec::Q4K] {
-        assert_eq!(level_staging_of_single_row_matvec(codec), LevelStaging::InPlace, "{codec:?}");
+        assert_eq!(
+            level_staging_of_single_row_matvec(codec),
+            LevelStaging::InPlace,
+            "{codec:?}"
+        );
     }
     let Codec::Levels(ternary) = Codec::Tq20 else {
         panic!("Tq20 is a level format");
     };
     assert_eq!(ternary.levels.table_bytes(), 0);
     assert_eq!(
-        LevelStaging::decide(ternary.levels.table_bytes(), 0, 32, 32, STAGING_BUDGET_BYTES),
+        LevelStaging::decide(
+            ternary.levels.table_bytes(),
+            0,
+            32,
+            32,
+            STAGING_BUDGET_BYTES
+        ),
         LevelStaging::InPlace
     );
 }
@@ -6866,8 +7188,14 @@ fn bodies_without_a_lane_divergent_table_stay_in_place() {
 /// threadgroup memory is 33048 > 32768. Both stay in place; 2048 B with none stages.
 #[test]
 fn a_table_over_the_threadgroup_budget_stays_in_place() {
-    assert_eq!(LevelStaging::decide(40000, 0, 1 << 20, 32, STAGING_BUDGET_BYTES), LevelStaging::InPlace);
-    assert_eq!(LevelStaging::decide(2048, 31000, 32, 32, STAGING_BUDGET_BYTES), LevelStaging::InPlace);
+    assert_eq!(
+        LevelStaging::decide(40000, 0, 1 << 20, 32, STAGING_BUDGET_BYTES),
+        LevelStaging::InPlace
+    );
+    assert_eq!(
+        LevelStaging::decide(2048, 31000, 32, 32, STAGING_BUDGET_BYTES),
+        LevelStaging::InPlace
+    );
     assert_eq!(
         LevelStaging::decide(2048, 0, 32, 32, STAGING_BUDGET_BYTES),
         LevelStaging::Workgroup { words: 512 }
@@ -6877,13 +7205,19 @@ fn a_table_over_the_threadgroup_budget_stays_in_place() {
 /// By hand: 2050 B is not a whole number of 4-byte words, so the word copy cannot cover it.
 #[test]
 fn a_table_that_is_not_whole_words_stays_in_place() {
-    assert_eq!(LevelStaging::decide(2050, 0, 1 << 20, 32, STAGING_BUDGET_BYTES), LevelStaging::InPlace);
+    assert_eq!(
+        LevelStaging::decide(2050, 0, 1 << 20, 32, STAGING_BUDGET_BYTES),
+        LevelStaging::InPlace
+    );
 }
 
 /// By hand: 512 words over 32 threads is 16 per thread; 4 reads per lane do not repay it, 16 do.
 #[test]
 fn reads_that_do_not_cover_the_copy_share_stay_in_place() {
-    assert_eq!(LevelStaging::decide(2048, 0, 4, 32, STAGING_BUDGET_BYTES), LevelStaging::InPlace);
+    assert_eq!(
+        LevelStaging::decide(2048, 0, 4, 32, STAGING_BUDGET_BYTES),
+        LevelStaging::InPlace
+    );
     assert_eq!(
         LevelStaging::decide(2048, 0, 16, 32, STAGING_BUDGET_BYTES),
         LevelStaging::Workgroup { words: 512 }
@@ -7060,9 +7394,8 @@ fn cached_attention_two_dispatch_form_is_inert_under_bit_exact() {
     // (`llama_relaxed()` below) -- `AttentionBlockMisaligned`'s own doc.
     *head_dim = 8;
     *rotary_dim = 8;
-    let packed_operands = PackedOperands::new();
 
-    let bit_exact_kernel = emit(&bound, &packed_operands, NumericPolicy::bit_exact())
+    let bit_exact_kernel = emit(&bound, NumericPolicy::bit_exact())
         .expect("bit_exact() still renders the single-dispatch kernel");
     assert!(
         !bit_exact_kernel.source.contains("attn_scratch"),
@@ -7089,7 +7422,7 @@ fn cached_attention_two_dispatch_form_is_inert_under_bit_exact() {
         "bit_exact() must not need a merge dispatch at all"
     );
 
-    let relaxed_kernel = emit(&bound, &packed_operands, NumericPolicy::llama_relaxed())
+    let relaxed_kernel = emit(&bound, NumericPolicy::llama_relaxed())
         .expect("llama_relaxed() renders the split kernel");
     assert!(
         relaxed_kernel.source.contains("attn_scratch"),
@@ -7150,11 +7483,9 @@ fn forty_key_plan_uses_the_per_query_head_grid_with_no_merge_under_either_policy
     };
     *head_dim = 8;
     *rotary_dim = 8;
-    let packed_operands = PackedOperands::new();
 
     for policy in [NumericPolicy::bit_exact(), NumericPolicy::llama_relaxed()] {
-        let kernel =
-            emit(&bound, &packed_operands, policy).expect("a 40-key context always renders");
+        let kernel = emit(&bound, policy).expect("a 40-key context always renders");
         assert!(
             !kernel.source.contains("attn_scratch"),
             "a 40-key context must never engage the scratch hop under {policy:?}"
@@ -7215,11 +7546,20 @@ fn per_query_head_grid_narrows_threadgroup_width_without_changing_total_threads(
     *new_key_rows = 256;
 
     let quantized: Vec<Option<Codec>> = Vec::new();
-    let narrow_width =
-        tiled_gemm_threadgroup_width(&narrow, &quantized, NumericPolicy::bit_exact(), &EmitKnobs::default())
-            .expect("a CachedAttention op always has a threadgroup width");
-    let wide_width = tiled_gemm_threadgroup_width(&wide, &quantized, NumericPolicy::bit_exact(), &EmitKnobs::default())
-        .expect("a CachedAttention op always has a threadgroup width");
+    let narrow_width = tiled_gemm_threadgroup_width(
+        &narrow,
+        &quantized,
+        NumericPolicy::bit_exact(),
+        &EmitKnobs::default(),
+    )
+    .expect("a CachedAttention op always has a threadgroup width");
+    let wide_width = tiled_gemm_threadgroup_width(
+        &wide,
+        &quantized,
+        NumericPolicy::bit_exact(),
+        &EmitKnobs::default(),
+    )
+    .expect("a CachedAttention op always has a threadgroup width");
     assert_eq!(
         wide_width,
         4 * narrow_width,
@@ -7227,10 +7567,22 @@ fn per_query_head_grid_narrows_threadgroup_width_without_changing_total_threads(
          (4x the below-the-knee width): narrow={narrow_width} wide={wide_width}"
     );
 
-    let narrow_threads = grid_threads(&narrow, &quantized, NumericPolicy::bit_exact(), false, &EmitKnobs::default())
-        .expect("a CachedAttention op always has a thread count");
-    let wide_threads = grid_threads(&wide, &quantized, NumericPolicy::bit_exact(), false, &EmitKnobs::default())
-        .expect("a CachedAttention op always has a thread count");
+    let narrow_threads = grid_threads(
+        &narrow,
+        &quantized,
+        NumericPolicy::bit_exact(),
+        false,
+        &EmitKnobs::default(),
+    )
+    .expect("a CachedAttention op always has a thread count");
+    let wide_threads = grid_threads(
+        &wide,
+        &quantized,
+        NumericPolicy::bit_exact(),
+        false,
+        &EmitKnobs::default(),
+    )
+    .expect("a CachedAttention op always has a thread count");
     assert_eq!(
         narrow_threads, wide_threads,
         "total dispatched threads must be identical across the knee -- only the \
@@ -7673,6 +8025,7 @@ fn cached_softmax_weights_op(attention_rows: u64, cached_key_rows: u64, head_dim
                 strides: vec![attention_rows as i64, 1].into(),
             },
             None,
+            None,
         ),
         (
             NodeId(1),
@@ -7681,6 +8034,7 @@ fn cached_softmax_weights_op(attention_rows: u64, cached_key_rows: u64, head_dim
                 strides: vec![1].into(),
             },
             None,
+            None,
         ),
         (
             NodeId(2),
@@ -7688,6 +8042,7 @@ fn cached_softmax_weights_op(attention_rows: u64, cached_key_rows: u64, head_dim
                 base: 0,
                 strides: vec![head_dim as i64, 1].into(),
             },
+            None,
             None,
         ),
     ];
@@ -7706,6 +8061,8 @@ fn cached_softmax_weights_op(attention_rows: u64, cached_key_rows: u64, head_dim
             attention_rows,
             head_dim,
         },
+        reduce_admits_tree: false,
+        reduce_folds_as_tree: false,
     }
 }
 
@@ -7743,18 +8100,12 @@ fn cached_softmax_weights_render_is_deterministic_and_width_dependent() {
         &knobs,
     )
     .expect("narrow shape renders (second construction)");
-    let wide_text_a = render_cached_softmax_weights(
-        &wide_a,
-        "omega_cached_softmax_weights_c512_a8_d256",
-        &knobs,
-    )
-    .expect("wide shape renders");
-    let wide_text_b = render_cached_softmax_weights(
-        &wide_b,
-        "omega_cached_softmax_weights_c512_a8_d256",
-        &knobs,
-    )
-    .expect("wide shape renders (second construction)");
+    let wide_text_a =
+        render_cached_softmax_weights(&wide_a, "omega_cached_softmax_weights_c512_a8_d256", &knobs)
+            .expect("wide shape renders");
+    let wide_text_b =
+        render_cached_softmax_weights(&wide_b, "omega_cached_softmax_weights_c512_a8_d256", &knobs)
+            .expect("wide shape renders (second construction)");
 
     assert_eq!(
         narrow_text_a, narrow_text_b,
@@ -7797,12 +8148,9 @@ fn cached_softmax_weights_render_is_deterministic_and_width_dependent() {
 fn softmax_runtime_rows_default_off_is_byte_identical_to_the_literal_bound_emit() {
     let narrow = cached_softmax_weights_op(8, 32, 256);
     let knobs = EmitKnobs::default();
-    let text = render_cached_softmax_weights(
-        &narrow,
-        "omega_cached_softmax_weights_c32_a8_d256",
-        &knobs,
-    )
-    .expect("narrow shape renders with the switch off");
+    let text =
+        render_cached_softmax_weights(&narrow, "omega_cached_softmax_weights_c32_a8_d256", &knobs)
+            .expect("narrow shape renders with the switch off");
     let expected_tail = "struct Uniforms { long total_elements; };\n\n\
 kernel void omega_cached_softmax_weights_c32_a8_d256(\n\
 \tdevice const float* cached_scores [[buffer(0)]],\n\
@@ -7866,13 +8214,8 @@ kernel void omega_cached_softmax_weights_c32_a8_d256(\n\
         entry, "omega_cached_softmax_weights_c32_a8_d256",
         "switch-off entry name must keep the c{{n}} token"
     );
-    let key = kernel_cache_key_with_knobs(
-        &narrow,
-        &BTreeMap::new(),
-        NumericPolicy::default(),
-        &knobs,
-    )
-    .expect("cache key computes with the switch off");
+    let key = kernel_cache_key_with_knobs(&narrow, NumericPolicy::default(), &knobs)
+        .expect("cache key computes with the switch off");
     assert!(
         key.contains("_c32_"),
         "switch-off cache key must keep the c{{n}} token: {key}"
@@ -7903,22 +8246,12 @@ fn softmax_runtime_rows_on_changes_only_the_bound_and_the_name() {
     )
     .expect("switch-off renders");
     let on_entry = entry_name_with_knobs(&narrow, NumericPolicy::bit_exact(), &on_knobs);
-    let on_text = render_cached_softmax_weights(&narrow, &on_entry, &on_knobs)
-        .expect("switch-on renders");
-    let on_key = kernel_cache_key_with_knobs(
-        &narrow,
-        &BTreeMap::new(),
-        NumericPolicy::default(),
-        &on_knobs,
-    )
-    .expect("switch-on cache key computes");
-    let off_key = kernel_cache_key_with_knobs(
-        &narrow,
-        &BTreeMap::new(),
-        NumericPolicy::default(),
-        &off_knobs,
-    )
-    .expect("switch-off cache key computes");
+    let on_text =
+        render_cached_softmax_weights(&narrow, &on_entry, &on_knobs).expect("switch-on renders");
+    let on_key = kernel_cache_key_with_knobs(&narrow, NumericPolicy::default(), &on_knobs)
+        .expect("switch-on cache key computes");
+    let off_key = kernel_cache_key_with_knobs(&narrow, NumericPolicy::default(), &off_knobs)
+        .expect("switch-off cache key computes");
     assert_ne!(
         off_key, on_key,
         "two sources that differ by the runtime-rows switch must not share a pipeline key"
@@ -7996,7 +8329,6 @@ fn softmax_runtime_rows_on_changes_only_the_bound_and_the_name() {
 #[test]
 fn cached_attention_emit_and_key_do_not_depend_on_any_emit_knob() {
     let attention = cached_attention_op();
-    let packed = BTreeMap::new();
     let policy = NumericPolicy::default();
     let default_knobs = EmitKnobs::default();
     let moved_knobs = emit_knobs::every_knob_moved_by_the_builder();
@@ -8005,13 +8337,13 @@ fn cached_attention_emit_and_key_do_not_depend_on_any_emit_knob() {
         "the control record must differ from the default or this test proves nothing"
     );
 
-    let default_kernel = emit_with_knobs(&attention, &packed, policy, &default_knobs)
+    let default_kernel = emit_with_knobs(&attention, policy, &default_knobs)
         .expect("attention emits under the default knobs");
-    let moved_kernel = emit_with_knobs(&attention, &packed, policy, &moved_knobs)
+    let moved_kernel = emit_with_knobs(&attention, policy, &moved_knobs)
         .expect("attention emits under every knob moved");
-    let default_key = kernel_cache_key_with_knobs(&attention, &packed, policy, &default_knobs)
+    let default_key = kernel_cache_key_with_knobs(&attention, policy, &default_knobs)
         .expect("attention key under the default knobs");
-    let moved_key = kernel_cache_key_with_knobs(&attention, &packed, policy, &moved_knobs)
+    let moved_key = kernel_cache_key_with_knobs(&attention, policy, &moved_knobs)
         .expect("attention key under every knob moved");
 
     assert_eq!(default_kernel.source, moved_kernel.source);
@@ -8025,13 +8357,16 @@ fn cached_attention_emit_and_key_do_not_depend_on_any_emit_knob() {
 /// the pipeline cache key all follow. Each case below is a real op whose grid
 /// is past `u32::MAX`, built without allocating a byte of tensor data.
 mod flat_grid_form {
-    use alloc::collections::BTreeMap;
 
     use proxima_numeric::NumericPolicy;
 
     use super::*;
 
-    #[cfg(any(target_os = "macos", feature = "metal-wide-cooperative-reduce", feature = "metal-tiled-gemm"))]
+    #[cfg(any(
+        target_os = "macos",
+        feature = "metal-wide-cooperative-reduce",
+        feature = "metal-tiled-gemm"
+    ))]
     const FLAT_MARKER: &str = "ulong wide_group_index";
     #[cfg(feature = "metal-wide-cooperative-reduce")]
     const LINEAR_SIGNATURE: &str = "uint gid [[thread_position_in_grid]]";
@@ -8041,7 +8376,6 @@ mod flat_grid_form {
         label: &'static str,
         bound: BoundOp,
         narrow: BoundOp,
-        packed: BTreeMap<NodeId, Codec>,
         policy: NumericPolicy,
     }
 
@@ -8125,11 +8459,7 @@ mod flat_grid_form {
     /// stands the shape with a BF16 weight, which has none and stays a
     /// cooperative reduce at `wide_cooperative_reduce_width(k)` lanes.
     #[cfg(feature = "metal-wide-cooperative-reduce")]
-    fn per_layer_projection_op(
-        rows: u32,
-        reduction: u32,
-        features: u32,
-    ) -> (BoundOp, BTreeMap<NodeId, Codec>) {
+    fn per_layer_projection_op(rows: u32, reduction: u32, features: u32) -> BoundOp {
         let mut program = Vec::new();
         let weights = append(
             &mut program,
@@ -8173,18 +8503,33 @@ mod flat_grid_form {
             }),
         );
         let shapes = infer(&program, &[]).expect("projection infers");
-        let bound = bind(
+        let dense = Vec::new();
+        let blocks: Vec<proxima_tensor::QuantizedBlock> = proxima_tensor::block_node_ids(&program)
+            .iter()
+            .map(|node| {
+                if *node == weights {
+                    proxima_tensor::QuantizedBlock::Packed {
+                        codec: Codec::BFloat16,
+                        bytes: &[],
+                    }
+                } else {
+                    proxima_tensor::QuantizedBlock::from(dense.as_slice())
+                }
+            })
+            .collect();
+        let mut bound = proxima_tensor::bind::bind_with_leaf_formats(
             &program,
             &shapes,
             &[terminal(&program)],
+            &proxima_tensor::bind::LeafFormats::from_blocks(&program, &blocks),
             NumericPolicy::default(),
         )
-        .expect("projection lowers")
-        .into_iter()
-        .next()
-        .expect("one fused bound emitted");
-        let weight_node = bound.operands()[0].0;
-        (bound, BTreeMap::from([(weight_node, Codec::BFloat16)]))
+        .expect("projection lowers");
+        lower(&mut bound, NumericPolicy::default(), &executes());
+        bound
+            .into_iter()
+            .next()
+            .expect("one fused bound emitted")
     }
 
     #[cfg(feature = "metal-wide-cooperative-reduce")]
@@ -8198,7 +8543,6 @@ mod flat_grid_form {
             label,
             bound,
             narrow,
-            packed: BTreeMap::new(),
             policy,
         }
     }
@@ -8213,6 +8557,7 @@ mod flat_grid_form {
                         base: 0,
                         strides: vec![1].into(),
                     },
+                    None,
                     None,
                 )
             })
@@ -8233,6 +8578,8 @@ mod flat_grid_form {
                 inv_sqrt_key_dim: 0.5,
                 state_out: NodeId(7),
             },
+            reduce_admits_tree: false,
+            reduce_folds_as_tree: false,
         }
     }
 
@@ -8250,6 +8597,8 @@ mod flat_grid_form {
             dtype: DType::FLOAT32,
             extents: vec![extent, extent],
             kind,
+            reduce_admits_tree: false,
+            reduce_folds_as_tree: false,
         }
     }
 
@@ -8261,15 +8610,13 @@ mod flat_grid_form {
     fn flat_cases() -> Vec<FlatCase> {
         let packed_row = packed_row_multi_token_op(1, 256, 4_000_000_000);
         let packed_narrow = packed_row_multi_token_op(1, 256, 64);
-        let packed_weight = packed_row.operands()[0].0;
-        let (projection, projection_codecs) = per_layer_projection_op(1873, 1536, 8960);
-        let (projection_narrow, _) = per_layer_projection_op(2, 1536, 64);
-        vec![
+        let projection = per_layer_projection_op(1873, 1536, 8960);
+        let projection_narrow = per_layer_projection_op(2, 1536, 64);
+        let cases = vec![
             FlatCase {
                 label: "cooperative reduce: per_layer_model_proj at 1873 rows, 256 lanes",
                 bound: projection,
                 narrow: projection_narrow,
-                packed: projection_codecs,
                 policy: NumericPolicy::bit_exact().with_reassociation(true),
             },
             unpacked(
@@ -8304,9 +8651,8 @@ mod flat_grid_form {
             ),
             FlatCase {
                 label: "packed row-blocked Q4_K matvec with 4e9 output rows",
-                bound: packed_row,
-                narrow: packed_narrow,
-                packed: BTreeMap::from([(packed_weight, Codec::Q4K)]),
+                bound: q4k_row(packed_row),
+                narrow: q4k_row(packed_narrow),
                 policy: NumericPolicy::default(),
             },
             unpacked(
@@ -8327,7 +8673,15 @@ mod flat_grid_form {
                 gated_delta_net_op(4),
                 NumericPolicy::default(),
             ),
-        ]
+        ];
+        cases
+            .into_iter()
+            .map(|case| FlatCase {
+                bound: lowered(&case.bound, case.policy),
+                narrow: lowered(&case.narrow, case.policy),
+                ..case
+            })
+            .collect()
     }
 
     #[cfg(feature = "metal-wide-cooperative-reduce")]
@@ -8342,9 +8696,9 @@ mod flat_grid_form {
         );
 
         for case in &cases {
-            let kernel = emit(&case.bound, &case.packed, case.policy)
+            let kernel = emit(&case.bound, case.policy)
                 .unwrap_or_else(|error| panic!("{}: emit failed: {error}", case.label));
-            let (_, shape) = kernel_dispatch_shape(&case.bound, &case.packed, case.policy, &EmitKnobs::default())
+            let (_, shape) = kernel_dispatch_shape(&case.bound, case.policy, &EmitKnobs::default())
                 .unwrap_or_else(|error| panic!("{}: dispatch shape failed: {error}", case.label));
 
             assert!(
@@ -8404,7 +8758,7 @@ mod flat_grid_form {
                 case.label
             );
 
-            let narrow = emit(&case.narrow, &case.packed, case.policy).unwrap_or_else(|error| {
+            let narrow = emit(&case.narrow, case.policy).unwrap_or_else(|error| {
                 panic!("{}: narrow sibling emit failed: {error}", case.label)
             });
             assert_eq!(
@@ -8454,12 +8808,11 @@ mod flat_grid_form {
     #[test]
     fn the_flat_form_gets_its_own_pipeline_identity_and_the_linear_sibling_keeps_its_own() {
         for case in flat_cases() {
-            let wide_key = kernel_cache_key(&case.bound, &case.packed, case.policy)
+            let wide_key = kernel_cache_key(&case.bound, case.policy)
                 .unwrap_or_else(|error| panic!("{}: cache key failed: {error}", case.label));
-            let narrow_key = kernel_cache_key(&case.narrow, &case.packed, case.policy)
-                .unwrap_or_else(|error| {
-                    panic!("{}: sibling cache key failed: {error}", case.label)
-                });
+            let narrow_key = kernel_cache_key(&case.narrow, case.policy).unwrap_or_else(|error| {
+                panic!("{}: sibling cache key failed: {error}", case.label)
+            });
 
             assert!(wide_key.contains("_wg"), "{}: {wide_key}", case.label);
             assert!(!narrow_key.contains("_wg"), "{}: {narrow_key}", case.label);
@@ -8469,14 +8822,10 @@ mod flat_grid_form {
     #[cfg(feature = "metal-wide-cooperative-reduce")]
     #[test]
     fn a_grid_that_fits_a_32_bit_thread_index_keeps_the_linear_form() {
-        let (bound, packed) = per_layer_projection_op(1872, 1536, 8960);
+        let bound = per_layer_projection_op(1872, 1536, 8960);
 
-        let kernel = emit(
-            &bound,
-            &packed,
-            NumericPolicy::bit_exact().with_reassociation(true),
-        )
-        .expect("emits");
+        let kernel =
+            emit(&bound, NumericPolicy::bit_exact().with_reassociation(true)).expect("emits");
 
         assert_eq!(
             kernel.grid.threads,
@@ -8497,9 +8846,12 @@ mod flat_grid_form {
             dtype: DType::FLOAT32,
             extents: vec![u64::from(u32::MAX), u64::from(u32::MAX), 8],
             kind: BoundOpKind::Iota,
+            reduce_admits_tree: false,
+            reduce_folds_as_tree: false,
         };
 
-        let overflow = kernel_dispatch_shape(&bound, &BTreeMap::new(), NumericPolicy::default(), &EmitKnobs::default());
+        let overflow =
+            kernel_dispatch_shape(&bound, NumericPolicy::default(), &EmitKnobs::default());
 
         assert!(
             matches!(
@@ -8518,9 +8870,12 @@ mod flat_grid_form {
             dtype: DType::FLOAT32,
             extents: vec![u64::from(u32::MAX), u64::from(u32::MAX)],
             kind: BoundOpKind::Iota,
+            reduce_admits_tree: false,
+            reduce_folds_as_tree: false,
         };
 
-        let rejected = kernel_dispatch_shape(&bound, &BTreeMap::new(), NumericPolicy::default(), &EmitKnobs::default());
+        let rejected =
+            kernel_dispatch_shape(&bound, NumericPolicy::default(), &EmitKnobs::default());
 
         assert!(
             matches!(rejected, Err(EmitError::GridExceedsThreadIndex { .. })),
@@ -8584,9 +8939,9 @@ mod flat_grid_form {
     #[cfg(feature = "metal-wide-cooperative-reduce")]
     #[test]
     fn expert_source_substitution_refuses_the_flat_form() {
-        let (bound, packed) = per_layer_projection_op(1873, 1536, 8960);
+        let bound = per_layer_projection_op(1873, 1536, 8960);
 
-        let codecs = operand_codecs(&bound, &packed);
+        let codecs = bound.operand_formats().collect::<Vec<_>>();
         let threads = grid_threads(
             &bound,
             &codecs,
@@ -8619,7 +8974,7 @@ mod flat_grid_form {
         bound.extents[0] = 20_000_000;
         bound.extents[1] = 1_000;
 
-        let kernel = emit(&bound, &BTreeMap::new(), NumericPolicy::default()).expect("emits");
+        let kernel = emit(&bound, NumericPolicy::default()).expect("emits");
 
         assert_eq!(
             kernel.grid.grid2d.map(|spec| spec.form),
@@ -8641,12 +8996,13 @@ mod flat_grid_form {
         let wide = tiled_gemm_op(300_000, 1536, 4_000_000);
         let narrow = tiled_gemm_op(510, 1536, 128);
         let weight = wide.operands()[0].0;
-        let packed = BTreeMap::from([(weight, Codec::Q4_0)]);
+        let [wide, narrow] = [wide, narrow].map(|op| reading_packed(op, weight, Codec::Q4_0));
 
         let knobs = EmitKnobs::default().with_tiled_gemm_grid2d(false);
         {
-            let kernel = emit_with_knobs(&wide, &packed, NumericPolicy::default(), &knobs).expect("wide tiled emits");
-            let sibling = emit_with_knobs(&narrow, &packed, NumericPolicy::default(), &knobs)
+            let kernel =
+                emit_with_knobs(&wide, NumericPolicy::default(), &knobs).expect("wide tiled emits");
+            let sibling = emit_with_knobs(&narrow, NumericPolicy::default(), &knobs)
                 .expect("narrow tiled emits");
 
             assert!(kernel.grid.threads > u64::from(u32::MAX));
@@ -8679,11 +9035,12 @@ mod flat_grid_form {
     fn the_tile_coordinate_form_needs_no_widening_however_wide_the_grid() {
         let wide = tiled_gemm_op(300_000, 1536, 4_000_000);
         let weight = wide.operands()[0].0;
-        let packed = BTreeMap::from([(weight, Codec::Q4_0)]);
+        let wide = reading_packed(wide, weight, Codec::Q4_0);
 
         let knobs = EmitKnobs::default().with_tiled_gemm_grid2d(true);
         {
-            let kernel = emit_with_knobs(&wide, &packed, NumericPolicy::default(), &knobs).expect("wide tiled emits");
+            let kernel =
+                emit_with_knobs(&wide, NumericPolicy::default(), &knobs).expect("wide tiled emits");
 
             assert!(kernel.grid.threads > u64::from(u32::MAX));
             let spec = kernel
@@ -8703,7 +9060,7 @@ mod flat_grid_form {
 
         let knobs = EmitKnobs::default().with_tiled_gemm_grid2d(false);
         {
-            let kernel = emit_with_knobs(&bound, &BTreeMap::new(), NumericPolicy::llama_relaxed(), &knobs)
+            let kernel = emit_with_knobs(&bound, NumericPolicy::llama_relaxed(), &knobs)
                 .expect("dense batched emits");
 
             assert!(kernel.grid.threads > u64::from(u32::MAX));
@@ -8733,8 +9090,8 @@ mod flat_grid_form {
         let knobs = EmitKnobs::default().with_tiled_gemm_grid2d(false);
 
         {
-            let kernel = emit_with_knobs(&bound, &BTreeMap::new(), NumericPolicy::llama_relaxed(), &knobs)
-                .expect("emits");
+            let kernel =
+                emit_with_knobs(&bound, NumericPolicy::llama_relaxed(), &knobs).expect("emits");
 
             assert!(
                 kernel.grid.threads <= u64::from(u32::MAX),
@@ -8771,7 +9128,7 @@ mod flat_grid_form {
         };
         *query_groups = 3;
 
-        let refused = emit(&bound, &BTreeMap::new(), NumericPolicy::default());
+        let refused = emit(&bound, NumericPolicy::default());
 
         assert!(
             matches!(refused, Err(EmitError::WideGridUnsupported { .. })),
@@ -8885,7 +9242,7 @@ mod flat_grid_form {
         };
         *query_groups = 4;
 
-        let kernel = emit(&bound, &BTreeMap::new(), NumericPolicy::default()).expect("emits");
+        let kernel = emit(&bound, NumericPolicy::default()).expect("emits");
         let spec = kernel
             .grid
             .grid2d
@@ -8913,7 +9270,7 @@ mod flat_grid_form {
         bound.extents[0] = 20_000_000;
         bound.extents[1] = 1_000;
 
-        let kernel = emit(&bound, &BTreeMap::new(), NumericPolicy::default()).expect("emits");
+        let kernel = emit(&bound, NumericPolicy::default()).expect("emits");
 
         assert_compiles_with_the_metal_toolchain("round-batched reduce", &kernel.source);
     }
@@ -8923,14 +9280,13 @@ mod flat_grid_form {
     fn a_round_batched_reduce_within_the_thread_index_compiles() {
         let bound = round_batched_matmul_op(3);
 
-        let kernel = emit(&bound, &BTreeMap::new(), NumericPolicy::default()).expect("emits");
+        let kernel = emit(&bound, NumericPolicy::default()).expect("emits");
 
         assert_compiles_with_the_metal_toolchain(
             "round-batched reduce, scalar gid",
             &kernel.source,
         );
     }
-
 }
 
 /// What one encode of a decode-shaped op costs in heap allocations, counted
@@ -8954,14 +9310,12 @@ mod encode_allocation_budget {
     struct EncodeCase {
         label: &'static str,
         bound: BoundOp,
-        packed: PackedOperands,
         base_allocations: usize,
     }
 
-    fn packed_weight(bound: &BoundOp, codec: Codec) -> PackedOperands {
-        let mut packed = PackedOperands::new();
-        packed.insert(bound.operands()[0].0, codec);
-        packed
+    fn packed_weight(bound: BoundOp, codec: Codec) -> BoundOp {
+        let weight = bound.operands()[0].0;
+        reading_packed(bound, weight, codec)
     }
 
     fn encode_cases() -> Vec<EncodeCase> {
@@ -8971,44 +9325,37 @@ mod encode_allocation_budget {
         vec![
             EncodeCase {
                 label: "q4k_matvec_decode",
-                packed: packed_weight(&q4k_matvec, Codec::Q4K),
-                bound: q4k_matvec,
+                bound: packed_weight(q4k_matvec, Codec::Q4K),
                 base_allocations: BASE_Q4K_MATVEC,
             },
             EncodeCase {
                 label: "q6k_matvec_decode",
-                packed: packed_weight(&q6k_matvec, Codec::Q6K),
-                bound: q6k_matvec,
+                bound: packed_weight(q6k_matvec, Codec::Q6K),
                 base_allocations: BASE_Q6K_MATVEC,
             },
             EncodeCase {
                 label: "tiled_gemm_prefill",
-                packed: packed_weight(&tiled, Codec::Q4K),
-                bound: tiled,
+                bound: packed_weight(tiled, Codec::Q4K),
                 base_allocations: BASE_TILED_GEMM,
             },
             EncodeCase {
                 label: "f32_matmul",
                 bound: matmul_op(1, 256, 5),
-                packed: PackedOperands::new(),
                 base_allocations: BASE_F32_MATMUL,
             },
             EncodeCase {
                 label: "elementwise_tanh",
                 bound: elementwise_tanh_op(4096),
-                packed: PackedOperands::new(),
                 base_allocations: BASE_ELEMENTWISE,
             },
             EncodeCase {
                 label: "cached_attention",
                 bound: cached_attention_op_dynamic(64, 1),
-                packed: PackedOperands::new(),
                 base_allocations: BASE_CACHED_ATTENTION,
             },
             EncodeCase {
                 label: "cached_softmax_weights",
                 bound: cached_softmax_weights_op(4, 64, 64),
-                packed: PackedOperands::new(),
                 base_allocations: BASE_CACHED_SOFTMAX,
             },
         ]
@@ -9025,16 +9372,10 @@ mod encode_allocation_budget {
     fn encode_pair(case: &EncodeCase) -> usize {
         let policy = NumericPolicy::default();
         let before = allocations();
-        let (_, grid) = kernel_dispatch_shape(&case.bound, &case.packed, policy, &EmitKnobs::default())
+        let (_, grid) = kernel_dispatch_shape(&case.bound, policy, &EmitKnobs::default())
             .expect("the fixture's grid is describable");
-        let key = kernel_cache_key_for_grid(
-            &case.bound,
-            &case.packed,
-            policy,
-            &EmitKnobs::default(),
-            &grid,
-        )
-        .expect("the fixture has a cache key");
+        let key = kernel_cache_key_for_grid(&case.bound, policy, &EmitKnobs::default(), &grid)
+            .expect("the fixture has a cache key");
         let count = allocations() - before;
         core::hint::black_box(key);
         count
@@ -9076,11 +9417,12 @@ mod encode_allocation_budget {
 fn the_merge_splice_has_no_scalar_gid_to_widen_in_a_tile_form_kernel() {
     let bound = tiled_gemm_op(510, 1536, 128);
     let weight = bound.operands()[0].0;
-    let packed = BTreeMap::from([(weight, Codec::Q4_0)]);
+    let bound = reading_packed(bound, weight, Codec::Q4_0);
 
     let knobs = EmitKnobs::default().with_tiled_gemm_grid2d(true);
     {
-        let mut kernel = emit_with_knobs(&bound, &packed, NumericPolicy::default(), &knobs).expect("tiled emits");
+        let mut kernel =
+            emit_with_knobs(&bound, NumericPolicy::default(), &knobs).expect("tiled emits");
         assert_eq!(
             kernel.grid.grid2d.map(|spec| spec.form),
             Some(Grid2DForm::TileCoordinates),
@@ -9152,13 +9494,12 @@ fn q6k_multi_row_kernel_decodes_each_super_block_once_for_the_token_group() {
         let accumulator_decl = format!("float sumf[{accumulator_cap}][{rows}];");
         let bound = packed_row_multi_token_op(tokens, 1536, 1024);
         let weight_node = bound.operands()[0].0;
-        let mut q6k = BTreeMap::new();
-        q6k.insert(weight_node, Codec::Q6K);
+        let bound = reading_packed(bound, weight_node, Codec::Q6K);
 
         let knobs = EmitKnobs::default();
-        let key = kernel_cache_key_with_knobs(&bound, &q6k, NumericPolicy::default(), &knobs)
+        let key = kernel_cache_key_with_knobs(&bound, NumericPolicy::default(), &knobs)
             .expect("q6k multi-row cache key");
-        let source = emit_with_knobs(&bound, &q6k, NumericPolicy::default(), &knobs)
+        let source = emit_with_knobs(&bound, NumericPolicy::default(), &knobs)
             .expect("q6k multi-row emits")
             .source;
 
@@ -9206,11 +9547,9 @@ fn multi_row_kernel_folds_only_the_activation_rows_the_op_has() {
     for (tokens, cap_suffix, accumulator_decl, token_groups) in cases {
         let bound = packed_row_multi_token_op(tokens, 256, 256);
         let weight_node = bound.operands()[0].0;
-        let mut q4_0 = BTreeMap::new();
-        q4_0.insert(weight_node, Codec::Q4_0);
+        let bound = reading_packed(bound, weight_node, Codec::Q4_0);
 
-        let (key, source, (_, grid)) =
-            key_source_dispatch(&bound, &q4_0, &EmitKnobs::default());
+        let (key, source, (_, grid)) = key_source_dispatch(&bound, &EmitKnobs::default());
         let threads = grid.threads;
 
         match cap_suffix {
@@ -9246,9 +9585,12 @@ fn top_fraction_select_op(rows: u64, has_keep_rows: bool) -> BoundOp {
         base: 0,
         strides: Vec::<i64>::new().into(),
     };
-    let mut operands = vec![(NodeId(0), vector(), None), (NodeId(1), scalar(), None)];
+    let mut operands = vec![
+        (NodeId(0), vector(), None, None),
+        (NodeId(1), scalar(), None, None),
+    ];
     if has_keep_rows {
-        operands.push((NodeId(2), vector(), None));
+        operands.push((NodeId(2), vector(), None, None));
     }
     BoundOp {
         node: NodeId(9),
@@ -9259,6 +9601,8 @@ fn top_fraction_select_op(rows: u64, has_keep_rows: bool) -> BoundOp {
             rows,
             has_keep_rows,
         },
+        reduce_admits_tree: false,
+        reduce_folds_as_tree: false,
     }
 }
 
@@ -9284,12 +9628,7 @@ fn rank_select_entry_and_grid_follow_rows_and_keep_flag() {
 #[test]
 fn rank_select_render_emits_kernel_entry_bindings_and_grid() {
     let policy = NumericPolicy::default();
-    let kernel = emit(
-        &top_fraction_select_op(12, false),
-        &PackedOperands::new(),
-        policy,
-    )
-    .expect("selection kernel emits");
+    let kernel = emit(&top_fraction_select_op(12, false), policy).expect("selection kernel emits");
     assert_eq!(kernel.entry, "omega_top_fraction_select_r12_k0");
     assert_eq!(kernel.bindings.len(), 4);
     assert_eq!(kernel.grid.threads, 1024);
@@ -9298,12 +9637,7 @@ fn rank_select_render_emits_kernel_entry_bindings_and_grid() {
 #[test]
 fn rank_select_render_declares_four_passes() {
     let policy = NumericPolicy::default();
-    let kernel = emit(
-        &top_fraction_select_op(12, false),
-        &PackedOperands::new(),
-        policy,
-    )
-    .expect("selection kernel emits");
+    let kernel = emit(&top_fraction_select_op(12, false), policy).expect("selection kernel emits");
     assert!(kernel.source.contains("constexpr uint ROWS = 12u"));
     assert_eq!(
         kernel.source.matches("simd_prefix_exclusive_sum").count(),
@@ -9317,12 +9651,7 @@ fn rank_select_render_declares_four_passes() {
         4
     );
     assert!(!kernel.source.contains("keep_rows"));
-    let unioned = emit(
-        &top_fraction_select_op(12, true),
-        &PackedOperands::new(),
-        policy,
-    )
-    .expect("union kernel emits");
+    let unioned = emit(&top_fraction_select_op(12, true), policy).expect("union kernel emits");
     assert!(
         unioned
             .source
@@ -9341,21 +9670,16 @@ mod expert_grouped_gemm {
     const REDUCTION: u32 = 512;
     const OUTPUT_AXES: [u16; 2] = [0, 1];
 
-    fn gathered_q8_0(tokens: u32) -> (BoundOp, BTreeMap<NodeId, Codec>) {
+    fn gathered_q8_0(tokens: u32) -> BoundOp {
         let bound = gathered_matmul_op(tokens, EXPERTS, ROWS, REDUCTION);
         let weight_node = bound.operands()[0].0;
-        let mut packed = BTreeMap::new();
-        packed.insert(weight_node, Codec::Q8_0);
-        (bound, packed)
+        reading_packed(bound, weight_node, Codec::Q8_0)
     }
 
-    fn classify(
-        bound: &BoundOp,
-        packed: &BTreeMap<NodeId, Codec>,
-    ) -> Result<TiledGemmBlock, TiledGemmRejection> {
+    fn classify(bound: &BoundOp) -> Result<TiledGemmBlock, TiledGemmRejection> {
         classify_tiled_gemm(
             bound,
-            &operand_codecs(bound, packed),
+            &bound.operand_formats().collect::<Vec<_>>(),
             ScalarOp::Add,
             ReduceInit::Zero,
             &OUTPUT_AXES,
@@ -9365,9 +9689,9 @@ mod expert_grouped_gemm {
 
     #[test]
     fn a_q8_0_expert_gather_at_prefill_width_is_admitted_as_expert_grouped() {
-        let (bound, packed) = gathered_q8_0(TOKENS);
+        let bound = gathered_q8_0(TOKENS);
 
-        let block = classify(&bound, &packed).expect("gathered q8_0 at prefill width admits");
+        let block = classify(&bound).expect("gathered q8_0 at prefill width admits");
 
         assert_eq!(
             block.gathered,
@@ -9384,9 +9708,9 @@ mod expert_grouped_gemm {
 
     #[test]
     fn expert_grouped_dispatch_launches_the_grid_its_route_mode_names() {
-        let (bound, packed) = gathered_q8_0(TOKENS);
+        let bound = gathered_q8_0(TOKENS);
 
-        let kernel = emit(&bound, &packed, NumericPolicy::default()).expect("grouped kernel emits");
+        let kernel = emit(&bound, NumericPolicy::default()).expect("grouped kernel emits");
 
         let row_tiles = u64::from(ROWS).div_ceil(GROUPED_TILE_ROWS);
         let (depth, token_tiles) = if crate::sized::GROUPED_GEMM_ROUTE_COMPACTED {
@@ -9408,16 +9732,15 @@ mod expert_grouped_gemm {
 
     #[test]
     fn the_rendered_kernel_ranks_tokens_by_prefix_sum_and_reports_a_bad_route() {
-        let (bound, packed) = gathered_q8_0(TOKENS);
+        let bound = gathered_q8_0(TOKENS);
 
         let source = emit_with_knobs(
             &bound,
-            &packed,
             NumericPolicy::default(),
             &EmitKnobs::default().with_coord_index32(false),
         )
-            .expect("grouped kernel emits")
-            .source;
+        .expect("grouped kernel emits")
+        .source;
 
         assert!(
             source.contains("uint3 grouped_gid [[thread_position_in_grid]]"),
@@ -9451,11 +9774,14 @@ mod expert_grouped_gemm {
 
     fn emitted_source(rows: u32) -> String {
         let bound = gathered_matmul_op(TOKENS, EXPERTS, rows, REDUCTION);
-        let mut packed = BTreeMap::new();
-        packed.insert(bound.operands()[0].0, Codec::Q8_0);
-        emit_with_knobs(&bound, &packed, NumericPolicy::default(), &EmitKnobs::default().with_coord_index32(false))
-            .expect("grouped kernel emits")
-            .source
+        let bound = reading_packed(bound.clone(), bound.operands()[0].0, Codec::Q8_0);
+        emit_with_knobs(
+            &bound,
+            NumericPolicy::default(),
+            &EmitKnobs::default().with_coord_index32(false),
+        )
+        .expect("grouped kernel emits")
+        .source
     }
 
     /// An op with more row tiles than `GROUPED_GEMM_COMPACTED_MAX_ROW_TILES`
@@ -9472,7 +9798,10 @@ mod expert_grouped_gemm {
         let step_entries = 128 * crate::sized::GROUPED_GEMM_SCAN_AHEAD;
 
         let capacity = format!("threadgroup int tile_token[{}];", 32 + step_entries);
-        assert!(source.contains(&capacity), "{capacity} missing from {source}");
+        assert!(
+            source.contains(&capacity),
+            "{capacity} missing from {source}"
+        );
         assert!(
             source.contains("threadgroup uint scan_counts[4];"),
             "{source}"
@@ -9485,9 +9814,7 @@ mod expert_grouped_gemm {
             "{source}"
         );
         assert!(
-            source.contains(
-                "long a_tok = (long)tile_token[min(a_row, (long)tile_count - 1)];",
-            ),
+            source.contains("long a_tok = (long)tile_token[min(a_row, (long)tile_count - 1)];",),
             "{source}"
         );
         assert!(
@@ -9505,7 +9832,11 @@ mod expert_grouped_gemm {
 
         assert!(!source.contains("tile_token"), "{source}");
         assert!(!source.contains("scan_counts"), "{source}");
-        assert_eq!(source.matches("threadgroup uchar tg_shared[8192];").count(), 1, "{source}");
+        assert_eq!(
+            source.matches("threadgroup uchar tg_shared[8192];").count(),
+            1,
+            "{source}"
+        );
         let gemm = source
             .split("_route_prepass")
             .next()
@@ -9518,9 +9849,7 @@ mod expert_grouped_gemm {
             "tg_shared is the only threadgroup array\n{gemm}"
         );
         assert!(
-            source.contains(
-                "long a_tok = (long)tile_list[min(a_row, (long)tile_count - 1)];",
-            ),
+            source.contains("long a_tok = (long)tile_list[min(a_row, (long)tile_count - 1)];",),
             "{source}"
         );
         assert!(
@@ -9531,9 +9860,9 @@ mod expert_grouped_gemm {
 
     #[test]
     fn a_scan_step_pays_one_barrier_pair_and_fetches_each_route_entry_once() {
-        let (bound, packed) = gathered_q8_0(TOKENS);
+        let bound = gathered_q8_0(TOKENS);
 
-        let source = emit(&bound, &packed, NumericPolicy::default())
+        let source = emit(&bound, NumericPolicy::default())
             .expect("grouped kernel emits")
             .source;
 
@@ -9556,10 +9885,10 @@ mod expert_grouped_gemm {
     }
     #[test]
     fn the_pipeline_identity_names_the_expert_grouped_body() {
-        let (bound, packed) = gathered_q8_0(TOKENS);
+        let bound = gathered_q8_0(TOKENS);
 
         let identity =
-            kernel_cache_key(&bound, &packed, NumericPolicy::default()).expect("identity resolves");
+            kernel_cache_key(&bound, NumericPolicy::default()).expect("identity resolves");
 
         assert!(identity.contains("_g10"), "{identity}");
         // `metal-gathered-packed-row` admits the gathered op as a packed row block too, so
@@ -9578,10 +9907,9 @@ mod expert_grouped_gemm {
     async fn a_codec_without_a_decode_description_is_rejected_by_name(#[case] codec: Codec) {
         let bound = gathered_matmul_op(TOKENS, EXPERTS, ROWS, REDUCTION);
         let weight_node = bound.operands()[0].0;
-        let mut packed = BTreeMap::new();
-        packed.insert(weight_node, codec);
+        let bound = reading_packed(bound, weight_node, codec);
 
-        let rejection = classify(&bound, &packed)
+        let rejection = classify(&bound)
             .err()
             .expect("an undescribed codec has no grouped path");
 
@@ -9599,12 +9927,12 @@ mod expert_grouped_gemm {
     ) {
         let bound = gathered_matmul_op(TOKENS, EXPERTS, ROWS, REDUCTION);
         let codec = widened_scalar_codec();
-        let packed = BTreeMap::from([(bound.operands()[0].0, codec)]);
+        let bound = reading_packed(bound.clone(), bound.operands()[0].0, codec);
         let knobs = EmitKnobs::default().with_grouped_gemm_dequant_out(dequant_out);
 
         let rejection = classify_tiled_gemm(
             &bound,
-            &operand_codecs(&bound, &packed),
+            &bound.operand_formats().collect::<Vec<_>>(),
             ScalarOp::Add,
             ReduceInit::Zero,
             &OUTPUT_AXES,
@@ -9615,15 +9943,17 @@ mod expert_grouped_gemm {
 
         assert_eq!(
             rejection,
-            TiledGemmRejection::ScalarWeightNotWidened { codec: codec.name().unwrap_or("unnamed") }
+            TiledGemmRejection::ScalarWeightNotWidened {
+                codec: codec.name().unwrap_or("unnamed")
+            }
         );
     }
 
     #[test]
     fn below_the_tiled_token_minimum_the_gather_stays_on_the_dense_kernel() {
-        let (bound, packed) = gathered_q8_0(crate::sized::TILED_GEMM_MIN_TOKENS as u32 - 1);
+        let bound = gathered_q8_0(crate::sized::TILED_GEMM_MIN_TOKENS as u32 - 1);
 
-        let rejection = classify(&bound, &packed)
+        let rejection = classify(&bound)
             .err()
             .expect("a short prefill is not grouped");
 
@@ -9639,10 +9969,7 @@ mod expert_grouped_gemm {
     const SELECTED: u32 = 8;
     const STACKED_OUTPUT_AXES: [u16; 3] = [0, 1, 2];
 
-    fn stacked_q8_0(
-        sequence: u32,
-        activation_per_selected: bool,
-    ) -> (BoundOp, BTreeMap<NodeId, Codec>) {
+    fn stacked_q8_0(sequence: u32, activation_per_selected: bool) -> BoundOp {
         let bound = stacked_gathered_matmul_op(
             sequence,
             SELECTED,
@@ -9652,18 +9979,13 @@ mod expert_grouped_gemm {
             activation_per_selected,
         );
         let weight_node = bound.operands()[0].0;
-        let mut packed = BTreeMap::new();
-        packed.insert(weight_node, Codec::Q8_0);
-        (bound, packed)
+        reading_packed(bound, weight_node, Codec::Q8_0)
     }
 
-    fn classify_stacked(
-        bound: &BoundOp,
-        packed: &BTreeMap<NodeId, Codec>,
-    ) -> Result<TiledGemmBlock, TiledGemmRejection> {
+    fn classify_stacked(bound: &BoundOp) -> Result<TiledGemmBlock, TiledGemmRejection> {
         classify_tiled_gemm(
             bound,
-            &operand_codecs(bound, packed),
+            &bound.operand_formats().collect::<Vec<_>>(),
             ScalarOp::Add,
             ReduceInit::Zero,
             &STACKED_OUTPUT_AXES,
@@ -9673,9 +9995,9 @@ mod expert_grouped_gemm {
 
     #[test]
     fn a_stacked_gate_over_sequence_and_selected_axes_is_one_expert_grouped_op() {
-        let (bound, packed) = stacked_q8_0(crate::sized::TILED_GEMM_MIN_TOKENS as u32, false);
+        let bound = stacked_q8_0(crate::sized::TILED_GEMM_MIN_TOKENS as u32, false);
 
-        let block = classify_stacked(&bound, &packed).expect("stacked gate admits");
+        let block = classify_stacked(&bound).expect("stacked gate admits");
 
         assert_eq!(
             block.gathered,
@@ -9691,9 +10013,9 @@ mod expert_grouped_gemm {
 
     #[test]
     fn a_stacked_down_whose_activation_differs_per_selected_expert_is_admitted_too() {
-        let (bound, packed) = stacked_q8_0(crate::sized::TILED_GEMM_MIN_TOKENS as u32, true);
+        let bound = stacked_q8_0(crate::sized::TILED_GEMM_MIN_TOKENS as u32, true);
 
-        let block = classify_stacked(&bound, &packed).expect("stacked down admits");
+        let block = classify_stacked(&bound).expect("stacked down admits");
 
         assert_eq!(block.token_axes, vec![0, 1]);
         assert_eq!(block.feature_axes, vec![2]);
@@ -9701,10 +10023,14 @@ mod expert_grouped_gemm {
 
     #[test]
     fn the_stacked_op_renders_one_kernel_that_decomposes_the_flat_token_into_both_axes() {
-        let (bound, packed) = stacked_q8_0(TOKENS, false);
+        let bound = stacked_q8_0(TOKENS, false);
 
-        let kernel = emit_with_knobs(&bound, &packed, NumericPolicy::default(), &EmitKnobs::default().with_coord_index32(false))
-            .expect("stacked kernel emits");
+        let kernel = emit_with_knobs(
+            &bound,
+            NumericPolicy::default(),
+            &EmitKnobs::default().with_coord_index32(false),
+        )
+        .expect("stacked kernel emits");
 
         let depth = if crate::sized::GROUPED_GEMM_ROUTE_COMPACTED {
             1
@@ -9731,13 +10057,13 @@ mod expert_grouped_gemm {
 
     #[test]
     fn the_stacked_pipeline_identity_differs_from_the_single_axis_one() {
-        let (stacked, stacked_packed) = stacked_q8_0(TOKENS, false);
-        let (single, single_packed) = gathered_q8_0(TOKENS);
+        let stacked = stacked_q8_0(TOKENS, false);
+        let single = gathered_q8_0(TOKENS);
 
-        let stacked_key = kernel_cache_key(&stacked, &stacked_packed, NumericPolicy::default())
+        let stacked_key = kernel_cache_key(&stacked, NumericPolicy::default())
             .expect("stacked identity resolves");
-        let single_key = kernel_cache_key(&single, &single_packed, NumericPolicy::default())
-            .expect("single identity resolves");
+        let single_key =
+            kernel_cache_key(&single, NumericPolicy::default()).expect("single identity resolves");
 
         assert!(stacked_key.contains("F1_w128"), "{stacked_key}");
         assert_ne!(stacked_key, single_key);
@@ -9745,9 +10071,9 @@ mod expert_grouped_gemm {
 
     #[test]
     fn a_stacked_decode_step_stays_below_the_tiled_minimum_and_keeps_the_matvec() {
-        let (bound, packed) = stacked_q8_0(1, false);
+        let bound = stacked_q8_0(1, false);
 
-        let rejection = classify_stacked(&bound, &packed)
+        let rejection = classify_stacked(&bound)
             .err()
             .expect("eight slots of one token are not a prefill");
 
@@ -9760,20 +10086,21 @@ mod expert_grouped_gemm {
         );
     }
 
-    fn packed_row_block_of(
-        bound: &BoundOp,
-        packed: &BTreeMap<NodeId, Codec>,
-    ) -> Result<PackedRowBlock, PackedRowBlockRejection> {
-        classify_packed_row_block(bound, &operand_codecs(bound, packed), &EmitKnobs::default())
+    fn packed_row_block_of(bound: &BoundOp) -> Result<PackedRowBlock, PackedRowBlockRejection> {
+        classify_packed_row_block(
+            bound,
+            &bound.operand_formats().collect::<Vec<_>>(),
+            &EmitKnobs::default(),
+        )
     }
 
     #[cfg(not(feature = "metal-gathered-packed-row"))]
     #[test]
     fn routed_rows_below_the_tiled_minimum_are_single_row_matvecs_each_on_its_own_expert() {
         for tokens in [2, 3, 4, crate::sized::TILED_GEMM_MIN_TOKENS as u32 - 1] {
-            let (bound, packed) = gathered_q8_0(tokens);
+            let bound = gathered_q8_0(tokens);
 
-            let block = packed_row_block_of(&bound, &packed)
+            let block = packed_row_block_of(&bound)
                 .expect("a verify-width routed projection takes the packed matvec");
 
             assert!(
@@ -9788,10 +10115,10 @@ mod expert_grouped_gemm {
     #[cfg(not(feature = "metal-gathered-packed-row"))]
     #[test]
     fn routed_rows_at_the_tiled_minimum_still_refuse_the_shared_weight_row_body() {
-        let (bound, packed) = gathered_q8_0(crate::sized::TILED_GEMM_MIN_TOKENS as u32);
+        let bound = gathered_q8_0(crate::sized::TILED_GEMM_MIN_TOKENS as u32);
 
         assert_eq!(
-            packed_row_block_of(&bound, &packed).err(),
+            packed_row_block_of(&bound).err(),
             Some(PackedRowBlockRejection::GatheredOperand)
         );
     }
@@ -9799,9 +10126,9 @@ mod expert_grouped_gemm {
     #[test]
     fn a_stacked_down_below_the_tiled_minimum_is_single_row_matvecs_at_every_width() {
         for sequence in [1, 2, 3, 4] {
-            let (bound, packed) = stacked_q8_0(sequence, true);
+            let bound = stacked_q8_0(sequence, true);
 
-            let block = packed_row_block_of(&bound, &packed)
+            let block = packed_row_block_of(&bound)
                 .expect("a stacked down at decode or verify width takes the packed matvec");
 
             assert!(
@@ -9821,9 +10148,9 @@ mod expert_grouped_gemm {
     fn a_stacked_gate_and_down_whose_slots_fill_the_tiles_keep_the_tiled_classification() {
         let filling_sequence = (crate::sized::TILED_GEMM_MIN_TOKENS as u32).div_ceil(SELECTED);
         for activation_per_selected in [false, true] {
-            let (bound, packed) = stacked_q8_0(filling_sequence, activation_per_selected);
+            let bound = stacked_q8_0(filling_sequence, activation_per_selected);
 
-            let block = classify_stacked(&bound, &packed).expect("slots that fill the tiles admit");
+            let block = classify_stacked(&bound).expect("slots that fill the tiles admit");
 
             assert_eq!(block.token_axes, vec![0, 1]);
             assert_eq!(block.feature_axes, vec![2]);
@@ -9837,18 +10164,18 @@ mod epilogue_operand_reuse {
     const ROWS: u32 = 8;
     const REDUCTION: u32 = 256;
 
-    fn gate_operand(node: u32) -> (NodeId, Layout, Option<Lookup>) {
+    fn gate_operand(node: u32) -> BoundOperand {
         let layout = Layout {
             base: 0,
             strides: vec![0_i64, 1].into(),
         };
-        (NodeId(node), layout, None)
+        (NodeId(node), layout, None, None)
     }
 
     /// A decode-shaped packed matvec whose epilogue is `sum * (gate * gate + gate)`:
     /// the gate vector is mentioned three times, the way a fused `gelu`/`silu`
     /// mentions it once per use. `gate_nodes` names the source of each mention.
-    fn matvec_with_gated_epilogue(gate_nodes: [u32; 3]) -> (BoundOp, PackedOperands) {
+    fn matvec_with_gated_epilogue(gate_nodes: [u32; 3]) -> BoundOp {
         let mut bound = packed_row_multi_token_op(1, REDUCTION, ROWS);
         let weight_node = bound.operands()[0].0;
         let BoundOpKind::Reduce {
@@ -9876,9 +10203,7 @@ mod epilogue_operand_reuse {
                 },
             ],
         };
-        let mut packed = BTreeMap::new();
-        packed.insert(weight_node, Codec::Q4_0);
-        (bound, packed)
+        reading_packed(bound, weight_node, Codec::Q4_0)
     }
 
     #[test]
@@ -9904,9 +10229,9 @@ mod epilogue_operand_reuse {
 
     #[test]
     fn a_repeated_epilogue_operand_is_loaded_from_device_memory_once() {
-        let (bound, packed) = matvec_with_gated_epilogue([7, 7, 7]);
+        let bound = matvec_with_gated_epilogue([7, 7, 7]);
 
-        let source = emit(&bound, &packed, NumericPolicy::default())
+        let source = emit(&bound, NumericPolicy::default())
             .expect("emits")
             .source;
 
@@ -9928,9 +10253,9 @@ mod epilogue_operand_reuse {
 
     #[test]
     fn distinct_epilogue_operands_each_keep_their_own_load() {
-        let (bound, packed) = matvec_with_gated_epilogue([7, 8, 9]);
+        let bound = matvec_with_gated_epilogue([7, 8, 9]);
 
-        let source = emit(&bound, &packed, NumericPolicy::default())
+        let source = emit(&bound, NumericPolicy::default())
             .expect("emits")
             .source;
 
@@ -9942,12 +10267,12 @@ mod epilogue_operand_reuse {
 
     #[test]
     fn the_repeat_pattern_is_part_of_the_pipeline_identity() {
-        let (repeated, packed) = matvec_with_gated_epilogue([7, 7, 7]);
-        let (distinct, _) = matvec_with_gated_epilogue([7, 8, 9]);
+        let repeated = matvec_with_gated_epilogue([7, 7, 7]);
+        let distinct = matvec_with_gated_epilogue([7, 8, 9]);
         let policy = NumericPolicy::default();
 
-        let repeated_key = kernel_cache_key(&repeated, &packed, policy).expect("keys");
-        let distinct_key = kernel_cache_key(&distinct, &packed, policy).expect("keys");
+        let repeated_key = kernel_cache_key(&repeated, policy).expect("keys");
+        let distinct_key = kernel_cache_key(&distinct, policy).expect("keys");
 
         assert_ne!(
             repeated_key, distinct_key,
@@ -10012,7 +10337,7 @@ mod epilogue_operand_reuse {
         let bound = sum_of_squares_op(4, 1536);
         assert_eq!(bound.operands().len(), 2, "bind keeps one slot per mention");
 
-        let source = emit(&bound, &BTreeMap::new(), NumericPolicy::llama_relaxed())
+        let source = emit(&bound, NumericPolicy::llama_relaxed())
             .expect("emits")
             .source;
 
@@ -10025,12 +10350,13 @@ mod epilogue_operand_reuse {
 
     #[test]
     fn a_round_batched_reduce_carries_its_epilogue_repeats_in_its_identity() {
-        let (reduce, _) = matvec_with_gated_epilogue([7, 7, 7]);
+        let reduce = matvec_with_gated_epilogue([7, 7, 7]);
         let BoundOp {
             node,
             dtype,
             extents,
             kind,
+            ..
         } = reduce;
         let BoundOpKind::Reduce {
             element_body,
@@ -10069,6 +10395,8 @@ mod epilogue_operand_reuse {
                 round_routes: vec![node; 2],
                 round_outputs: vec![node; 2],
             },
+            reduce_admits_tree: false,
+            reduce_folds_as_tree: false,
         };
 
         assert_eq!(
@@ -10079,9 +10407,9 @@ mod epilogue_operand_reuse {
 
     #[test]
     fn a_fused_epilogue_finishes_each_row_of_the_simdgroup_on_its_own_lane() {
-        let (bound, packed) = matvec_with_gated_epilogue([7, 8, 9]);
+        let bound = matvec_with_gated_epilogue([7, 8, 9]);
 
-        let source = emit(&bound, &packed, NumericPolicy::default())
+        let source = emit(&bound, NumericPolicy::default())
             .expect("emits")
             .source;
 
@@ -10103,10 +10431,9 @@ mod epilogue_operand_reuse {
     fn a_plain_matvec_finishes_each_row_of_the_simdgroup_on_its_own_lane() {
         let bound = packed_row_multi_token_op(1, REDUCTION, ROWS);
         let weight_node = bound.operands()[0].0;
-        let mut packed = BTreeMap::new();
-        packed.insert(weight_node, Codec::Q4_0);
+        let bound = reading_packed(bound, weight_node, Codec::Q4_0);
 
-        let source = emit(&bound, &packed, NumericPolicy::default())
+        let source = emit(&bound, NumericPolicy::default())
             .expect("emits")
             .source;
 
@@ -10156,8 +10483,8 @@ mod tiled_decode_description {
 
     fn dense_source(codec: Codec, schedule: &EmitKnobs) -> String {
         let bound = tiled_gemm_op(TILED_ADMITTED_TOKENS, 256, TILED_FULL_TILE_FEATURES);
-        let packed = BTreeMap::from([(bound.operands()[0].0, codec)]);
-        emit_with_knobs(&bound, &packed, NumericPolicy::default(), schedule)
+        let bound = reading_packed(bound.clone(), bound.operands()[0].0, codec);
+        emit_with_knobs(&bound, NumericPolicy::default(), schedule)
             .unwrap_or_else(|error| panic!("{codec:?} emits a tiled kernel: {error}"))
             .source
     }
@@ -10209,7 +10536,10 @@ mod tiled_decode_description {
             );
             let expected_functions = 1 + usize::from(decode.has_word_variant());
             assert_eq!(
-                decode.msl(default_dequant_target()).matches("static inline void").count(),
+                decode
+                    .msl(default_dequant_target())
+                    .matches("static inline void")
+                    .count(),
                 expected_functions,
                 "{codec:?}: a description's msl defines its own function and, when the layout proves word alignment, its `_words` twin"
             );
@@ -10247,7 +10577,10 @@ mod tiled_decode_description {
         let codec = widened_scalar_codec();
 
         assert_eq!(tiled_gemm_codec_chunk_width(codec), STAGED_K_STEP_ELEMENTS);
-        assert!(tiled_gemm_block_k_chunk_aligned(STAGED_K_STEP_ELEMENTS, tiled_gemm_codec_chunk_width(codec)));
+        assert!(tiled_gemm_block_k_chunk_aligned(
+            STAGED_K_STEP_ELEMENTS,
+            tiled_gemm_codec_chunk_width(codec)
+        ));
     }
 
     #[test]
@@ -10291,10 +10624,10 @@ mod tiled_decode_description {
         #[case] codec: Codec,
     ) {
         let bound = tiled_gemm_op(TILED_ADMITTED_TOKENS, 256, TILED_FULL_TILE_FEATURES);
-        let packed = BTreeMap::from([(bound.operands()[0].0, codec)]);
+        let bound = reading_packed(bound.clone(), bound.operands()[0].0, codec);
         let block = tiled_gemm_block(
             &bound,
-            &operand_codecs(&bound, &packed),
+            &bound.operand_formats().collect::<Vec<_>>(),
             ScalarOp::Add,
             ReduceInit::Zero,
             &[1, 0],
@@ -10408,11 +10741,11 @@ mod tiled_decode_description {
     }
 
     #[test]
-    fn a_float16_weight_binds_as_half_and_is_viewed_as_bytes_for_the_cursor() {
+    fn a_float16_weight_binds_bytes_and_the_cursor_views_them_without_a_typed_cast() {
         let source = dense_source(Codec::Float16, &default_schedule());
 
         assert!(
-            source.contains("device const half* in0 [[buffer(0)]]"),
+            source.contains("device const uchar* in0 [[buffer(0)]]"),
             "{source}"
         );
         assert!(
@@ -10431,10 +10764,17 @@ mod tiled_decode_description {
         #[case] reduction: u32,
     ) {
         let bound = tiled_gemm_op(TILED_ADMITTED_TOKENS, reduction, 4);
-        let packed = BTreeMap::from([(bound.operands()[0].0, codec)]);
-        let codecs = operand_codecs(&bound, &packed);
+        let bound = reading_packed(bound.clone(), bound.operands()[0].0, codec);
+        let codecs = bound.operand_formats().collect::<Vec<_>>();
 
-        let tiled = classify_tiled_gemm(&bound, &codecs, ScalarOp::Add, ReduceInit::Zero, &[1, 0], &EmitKnobs::default());
+        let tiled = classify_tiled_gemm(
+            &bound,
+            &codecs,
+            ScalarOp::Add,
+            ReduceInit::Zero,
+            &[1, 0],
+            &EmitKnobs::default(),
+        );
         let row_blocked = classify_packed_row_block(&bound, &codecs, &EmitKnobs::default());
 
         assert!(
@@ -10456,11 +10796,11 @@ mod tiled_decode_description {
         #[case] codec: Codec,
     ) {
         let bound = tiled_gemm_op(TILED_ADMITTED_TOKENS, 288, 4);
-        let packed = BTreeMap::from([(bound.operands()[0].0, codec)]);
+        let bound = reading_packed(bound.clone(), bound.operands()[0].0, codec);
 
         let rejection = classify_tiled_gemm(
             &bound,
-            &operand_codecs(&bound, &packed),
+            &bound.operand_formats().collect::<Vec<_>>(),
             ScalarOp::Add,
             ReduceInit::Zero,
             &[1, 0],
@@ -10479,13 +10819,13 @@ mod tiled_decode_description {
     #[test]
     fn the_q4_0_switch_is_q4_0s_alone_and_names_the_codec_it_turned_off() {
         let bound = tiled_gemm_op(TILED_ADMITTED_TOKENS, 256, 4);
-        let q4_0 = BTreeMap::from([(bound.operands()[0].0, Codec::Q4_0)]);
-        let q8_0 = BTreeMap::from([(bound.operands()[0].0, Codec::Q8_0)]);
+        let q4_0 = reading_packed(bound.clone(), bound.operands()[0].0, Codec::Q4_0);
+        let q8_0 = reading_packed(bound.clone(), bound.operands()[0].0, Codec::Q8_0);
         let knobs = EmitKnobs::default().with_tiled_gemm_q4_0(false);
-        let classify = |packed: &BTreeMap<NodeId, Codec>| {
+        let classify = |packed: &BoundOp| {
             classify_tiled_gemm(
-                &bound,
-                &operand_codecs(&bound, packed),
+                packed,
+                &packed.operand_formats().collect::<Vec<_>>(),
                 ScalarOp::Add,
                 ReduceInit::Zero,
                 &[1, 0],
@@ -10514,13 +10854,14 @@ mod tiled_decode_description {
         #[case] name: &str,
     ) {
         let bound = tiled_gemm_op(TILED_ADMITTED_TOKENS, 256, 4);
-        let packed = BTreeMap::from([(bound.operands()[0].0, codec)]);
+        let bound = reading_packed(bound.clone(), bound.operands()[0].0, codec);
         let classify = |disable: &[&str]| {
-            let knobs = EmitKnobs::default()
-                .with_tiled_gemm_disable(disable.iter().map(|listed| (*listed).to_owned()).collect());
+            let knobs = EmitKnobs::default().with_tiled_gemm_disable(
+                disable.iter().map(|listed| (*listed).to_owned()).collect(),
+            );
             classify_tiled_gemm(
                 &bound,
-                &operand_codecs(&bound, &packed),
+                &bound.operand_formats().collect::<Vec<_>>(),
                 ScalarOp::Add,
                 ReduceInit::Zero,
                 &[1, 0],
@@ -10551,10 +10892,10 @@ mod tiled_decode_description {
 
     fn classify_widened_scalar(knobs: &EmitKnobs) -> Option<TiledGemmRejection> {
         let bound = tiled_gemm_op(TILED_ADMITTED_TOKENS, 256, 4);
-        let packed = BTreeMap::from([(bound.operands()[0].0, widened_scalar_codec())]);
+        let bound = reading_packed(bound.clone(), bound.operands()[0].0, widened_scalar_codec());
         classify_tiled_gemm(
             &bound,
-            &operand_codecs(&bound, &packed),
+            &bound.operand_formats().collect::<Vec<_>>(),
             ScalarOp::Add,
             ReduceInit::Zero,
             &[1, 0],
@@ -10577,7 +10918,8 @@ mod tiled_decode_description {
 
     #[test]
     fn a_scalar_weight_off_the_dequant_target_is_admitted_when_config_names_a_compute_layout() {
-        let knobs = EmitKnobs::default().with_grouped_gemm_dequant_out(Some(default_dequant_target()));
+        let knobs =
+            EmitKnobs::default().with_grouped_gemm_dequant_out(Some(default_dequant_target()));
 
         assert_eq!(classify_widened_scalar(&knobs), None);
     }
@@ -10585,9 +10927,9 @@ mod tiled_decode_description {
     #[test]
     fn a_kernel_off_the_tiled_path_carries_no_description() {
         let bound = matmul_op(4, 256, 5);
-        let packed = BTreeMap::from([(bound.operands()[0].0, Codec::Q5_0)]);
+        let bound = reading_packed(bound.clone(), bound.operands()[0].0, Codec::Q5_0);
 
-        let source = emit(&bound, &packed, NumericPolicy::default())
+        let source = emit(&bound, NumericPolicy::default())
             .expect("emits")
             .source;
 
@@ -10616,10 +10958,9 @@ mod expert_grouped_decode_description {
         Codec::Q6K,
     ];
 
-    fn gathered(codec: Codec) -> (BoundOp, BTreeMap<NodeId, Codec>) {
+    fn gathered(codec: Codec) -> BoundOp {
         let bound = gathered_matmul_op(TOKENS, EXPERTS, ROWS, REDUCTION);
-        let packed = BTreeMap::from([(bound.operands()[0].0, codec)]);
-        (bound, packed)
+        reading_packed(bound.clone(), bound.operands()[0].0, codec)
     }
 
     const SHARED_STAGES: [&str; 12] = [
@@ -10638,12 +10979,15 @@ mod expert_grouped_decode_description {
     ];
 
     fn assert_renders_stages(codec: Codec, knobs: &EmitKnobs, policy: NumericPolicy, stages: &[&str]) {
-        let (bound, packed) = gathered(codec);
-        let source = emit_with_knobs(&bound, &packed, policy, knobs)
+        let bound = gathered(codec);
+        let source = emit_with_knobs(&bound, policy, knobs)
             .expect("grouped kernel emits")
             .source;
         for stage in SHARED_STAGES.iter().chain(stages) {
-            assert!(source.contains(stage), "{codec:?}: `{stage}` missing:\n{source}");
+            assert!(
+                source.contains(stage),
+                "{codec:?}: `{stage}` missing:\n{source}"
+            );
         }
     }
 
@@ -10696,7 +11040,7 @@ mod expert_grouped_decode_description {
 
     #[test]
     fn grouped_kernel_reads_the_bound_half_producer_and_preserves_the_stage() {
-        let (bound, packed) = gathered(Codec::ALL.into_iter().find(|codec| tiled_decode(*codec).is_some())
+        let bound = gathered(Codec::ALL.into_iter().find(|codec| tiled_decode(*codec).is_some())
             .expect("one tile decoder"));
         let node = bound.operands()[1].0;
         let storage = GroupedGemmFormats::default();
@@ -10704,16 +11048,15 @@ mod expert_grouped_decode_description {
         let knobs = EmitKnobs::default()
             .with_operand_dtypes(BTreeMap::from([(node, DType::Layout(storage.weight_tile))]))
             .with_grouped_gemm_activation_source(Some(storage.activation_source));
-        let rendered = emit_with_knobs(&bound, &packed, NumericPolicy::bit_exact(), &knobs)
+        let rendered = emit_with_knobs(&bound, NumericPolicy::bit_exact(), &knobs)
             .expect("the bound activation is usable");
         assert!(rendered.source.contains(&format!("device const {}* in1", narrow.scalar)));
         assert!(rendered.source.contains(&format!("device const {} *a_ptr = in1", narrow.scalar)));
         assert!(rendered.source.contains(&format!("{} mb[2];", narrow.matrix())));
-        let key = kernel_cache_key_with_knobs(&bound, &packed, NumericPolicy::bit_exact(), &knobs)
+        let key = kernel_cache_key_with_knobs(&bound, NumericPolicy::bit_exact(), &knobs)
             .expect("the bound producer layout keys the pipeline");
         let wide = kernel_cache_key_with_knobs(
             &bound,
-            &packed,
             NumericPolicy::bit_exact(),
             &EmitKnobs::default(),
         )
@@ -10722,15 +11065,15 @@ mod expert_grouped_decode_description {
     }
 
     fn grouped_source(codec: Codec, knobs: &EmitKnobs) -> String {
-        let (bound, packed) = gathered(codec);
-        emit_with_knobs(&bound, &packed, NumericPolicy::bit_exact().with_input_rounding(true), knobs)
+        let bound = gathered(codec);
+        emit_with_knobs(&bound, NumericPolicy::bit_exact().with_input_rounding(true), knobs)
             .expect("grouped kernel emits")
             .source
     }
 
     fn grouped_key(codec: Codec, knobs: &EmitKnobs) -> String {
-        let (bound, packed) = gathered(codec);
-        kernel_cache_key_with_knobs(&bound, &packed, NumericPolicy::bit_exact().with_input_rounding(true), knobs)
+        let bound = gathered(codec);
+        kernel_cache_key_with_knobs(&bound, NumericPolicy::bit_exact().with_input_rounding(true), knobs)
             .expect("grouped kernel keys")
     }
 
@@ -10755,7 +11098,7 @@ mod expert_grouped_decode_description {
     fn each_renderable_stage_override_changes_the_source_and_the_kernel_key() {
         let base = EmitKnobs::default();
         let codec = Codec::Q5K;
-        let (bound, _) = gathered(codec);
+        let bound = gathered(codec);
         let activation = bound.operands()[1].0;
         let storage = GroupedGemmFormats::default();
         let overrides: [(&str, EmitKnobs); 3] = [
@@ -10806,8 +11149,8 @@ mod expert_grouped_decode_description {
             grouped_key(Codec::Q5K, &knobs),
             grouped_key(Codec::Q5K, &EmitKnobs::default())
         );
-        let (bound, packed) = gathered(Codec::Q5K);
-        let refusal = emit_with_knobs(&bound, &packed, NumericPolicy::default(), &knobs).err();
+        let bound = gathered(Codec::Q5K);
+        let refusal = emit_with_knobs(&bound, NumericPolicy::default(), &knobs).err();
         assert!(
             matches!(refusal, Some(EmitError::RenderKindMismatch { .. })),
             "{refusal:?}"
@@ -10816,7 +11159,7 @@ mod expert_grouped_decode_description {
 
     #[test]
     fn a_stage_layout_with_no_metal_type_is_refused_not_rendered_as_a_fallback() {
-        let (bound, _) = gathered(Codec::Q5K);
+        let bound = gathered(Codec::Q5K);
         let node = bound.node;
         let formats = GroupedGemmFormats {
             weight_tile: FloatLayout::E4M3FN,
@@ -10825,8 +11168,13 @@ mod expert_grouped_decode_description {
             dequant_out: FloatLayout::E4M3FN,
             ..GroupedGemmFormats::default()
         };
-        let refusal = GroupedStages::resolve(node, &formats).err().expect("e4m3 has no metal type");
-        assert!(matches!(refusal, EmitError::RenderKindMismatch { .. }), "{refusal:?}");
+        let refusal = GroupedStages::resolve(node, &formats)
+            .err()
+            .expect("e4m3 has no metal type");
+        assert!(
+            matches!(refusal, EmitError::RenderKindMismatch { .. }),
+            "{refusal:?}"
+        );
     }
 
     #[test]
@@ -10855,20 +11203,20 @@ mod expert_grouped_decode_description {
     async fn a_described_expert_codec_is_admitted_and_stages_through_the_shared_cursor(
         #[case] codec: Codec,
     ) {
-        let (bound, packed) = gathered(codec);
+        let bound = gathered(codec);
         let decode = tiled_decode(codec).expect("described");
 
         let knobs = EmitKnobs::default().with_coord_index32(false);
         let block = classify_tiled_gemm(
             &bound,
-            &operand_codecs(&bound, &packed),
+            &bound.operand_formats().collect::<Vec<_>>(),
             ScalarOp::Add,
             ReduceInit::Zero,
             &[0, 1],
             &knobs,
         )
         .unwrap_or_else(|rejection| panic!("{codec:?} experts at prefill width: {rejection:?}"));
-        let source = emit_with_knobs(&bound, &packed, NumericPolicy::default(), &knobs)
+        let source = emit_with_knobs(&bound, NumericPolicy::default(), &knobs)
             .expect("grouped kernel emits")
             .source;
         assert_eq!(
@@ -10907,9 +11255,9 @@ mod expert_grouped_decode_description {
 
     #[test]
     fn the_grouped_kernel_no_longer_hard_codes_a_q8_0_block() {
-        let (bound, packed) = gathered(Codec::Q6K);
+        let bound = gathered(Codec::Q6K);
 
-        let source = emit(&bound, &packed, NumericPolicy::default())
+        let source = emit(&bound, NumericPolicy::default())
             .expect("grouped kernel emits")
             .source;
 
@@ -10941,15 +11289,18 @@ fn q6k_single_token_matvec_folds_the_configured_rows_per_simdgroup() {
     let rows = crate::sized::PACKED_ROWS_PER_GROUP_Q6K;
     let bound = matmul_op(1, 512, 8);
     let weight_node = bound.operands()[0].0;
-    let q6k = BTreeMap::from([(weight_node, Codec::Q6K)]);
-    let codecs = operand_codecs(&bound, &q6k);
+    let bound = reading_packed(bound, weight_node, Codec::Q6K);
+    let codecs = bound.operand_formats().collect::<Vec<_>>();
 
-    assert_eq!(codec_rows_per_simdgroup(Codec::Q6K, &EmitKnobs::default()), rows);
+    assert_eq!(
+        codec_rows_per_simdgroup(Codec::Q6K, &EmitKnobs::default()),
+        rows
+    );
     assert!(
         packed_row_block(&bound, &codecs, &EmitKnobs::default()).is_some(),
         "fixture must take the row-blocked path"
     );
-    let source = emit(&bound, &q6k, NumericPolicy::default())
+    let source = emit(&bound, NumericPolicy::default())
         .expect("emits")
         .source;
     assert!(source.contains(&format!("float sumf[{rows}];")), "{source}");
@@ -10957,7 +11308,8 @@ fn q6k_single_token_matvec_folds_the_configured_rows_per_simdgroup() {
         source.contains(&format!("long group_first = output_index * {rows};")),
         "{source}"
     );
-    let block = packed_row_block(&bound, &codecs, &EmitKnobs::default()).expect("fixture must take the row-blocked path");
+    let block = packed_row_block(&bound, &codecs, &EmitKnobs::default())
+        .expect("fixture must take the row-blocked path");
     let (groups, split) = packed_row_dispatch(&bound, &codecs, &block, &EmitKnobs::default());
     let base_simdgroups = 8u64.div_ceil(rows as u64);
     assert_eq!((groups, split), (base_simdgroups, 1));
@@ -10975,13 +11327,10 @@ fn ported_matvec_bodies_unroll_their_row_and_lane_loops_fully() {
     for codec in [Codec::Q4_0, Codec::Q6K] {
         let bound = matmul_op(1, 512, 8);
         let weight_node = bound.operands()[0].0;
-        let source = emit(
-            &bound,
-            &BTreeMap::from([(weight_node, codec)]),
-            NumericPolicy::default(),
-        )
-        .expect("emits")
-        .source;
+        let bound = reading_packed(bound, weight_node, codec);
+        let source = emit(&bound, NumericPolicy::default())
+            .expect("emits")
+            .source;
         let rows_loop = "device const uchar *blk = blk_ptr[q];";
         assert!(
             trimmed_line_above(&source, rows_loop, 1).starts_with("for (int q = 0; q <"),
@@ -11100,7 +11449,7 @@ mod expert_grouped_route_segments {
     type CompactionKey = (NodeId, i64, i64, u64, u64);
 
     fn compaction_keys(layers: u32) -> Vec<CompactionKey> {
-        let (bound, packed) = stacked_moe_layers(
+        let bound = stacked_moe_layers(
             layers,
             SEQUENCE as u32,
             EXPERTS as u32,
@@ -11110,7 +11459,7 @@ mod expert_grouped_route_segments {
         );
         bound
             .iter()
-            .filter_map(|op| route_compaction_key(op, &packed, &EmitKnobs::default()))
+            .filter_map(|op| route_compaction_key(op, &EmitKnobs::default()))
             .collect()
     }
 
@@ -11154,7 +11503,7 @@ mod expert_grouped_route_segments {
 
     #[test]
     fn shared_route_a_key_exists_exactly_where_a_prepass_does() {
-        let (bound, packed) = stacked_moe_layers(
+        let bound = stacked_moe_layers(
             1,
             SEQUENCE as u32,
             EXPERTS as u32,
@@ -11165,18 +11514,18 @@ mod expert_grouped_route_segments {
 
         let with_prepass = bound
             .iter()
-            .filter(|op| route_prepass_active(op, &packed, &EmitKnobs::default()))
+            .filter(|op| route_prepass_active(op, &EmitKnobs::default()))
             .count();
         let with_key = bound
             .iter()
-            .filter(|op| route_compaction_key(op, &packed, &EmitKnobs::default()).is_some())
+            .filter(|op| route_compaction_key(op, &EmitKnobs::default()).is_some())
             .count();
 
         assert_eq!(with_prepass, 3);
         assert_eq!(with_key, with_prepass);
     }
 
-    fn tail_ops(sequence: usize) -> (Vec<BoundOp>, PackedOperands) {
+    fn tail_ops(sequence: usize) -> Vec<BoundOp> {
         stacked_moe_layers(
             1,
             sequence as u32,
@@ -11190,28 +11539,31 @@ mod expert_grouped_route_segments {
     #[test]
     fn two_token_counts_share_one_pipeline_key_and_byte_identical_source() {
         let policy = NumericPolicy::default();
-        let (full, full_packed) = tail_ops(512);
-        let (tail, tail_packed) = tail_ops(485);
+        let full = tail_ops(512);
+        let tail = tail_ops(485);
         let knobs = EmitKnobs::default();
         let mut compared = 0_usize;
 
         for (full_op, tail_op) in full.iter().zip(&tail) {
-            if route_compaction_key(full_op, &full_packed, &knobs).is_none() {
+            if route_compaction_key(full_op, &knobs).is_none() {
                 continue;
             }
-            let full_key = kernel_cache_key(full_op, &full_packed, policy).expect("key");
-            let tail_key = kernel_cache_key(tail_op, &tail_packed, policy).expect("key");
+            let full_key = kernel_cache_key(full_op, policy).expect("key");
+            let tail_key = kernel_cache_key(tail_op, policy).expect("key");
             assert_eq!(full_key, tail_key, "token count must not key the pipeline");
-            let full_source = emit(full_op, &full_packed, policy).expect("emits").source;
-            let tail_source = emit(tail_op, &tail_packed, policy).expect("emits").source;
+            let full_source = emit(full_op, policy).expect("emits").source;
+            let tail_source = emit(tail_op, policy).expect("emits").source;
             assert_eq!(full_source, tail_source, "main kernel source");
-            let full_prepass = route_prepass(full_op, &full_packed, policy, &knobs)
+            let full_prepass = route_prepass(full_op, policy, &knobs)
                 .expect("prepass")
                 .expect("active");
-            let tail_prepass = route_prepass(tail_op, &tail_packed, policy, &knobs)
+            let tail_prepass = route_prepass(tail_op, policy, &knobs)
                 .expect("prepass")
                 .expect("active");
-            assert_eq!(full_prepass.0[0].source, tail_prepass.0[0].source, "prepass source");
+            assert_eq!(
+                full_prepass.0[0].source, tail_prepass.0[0].source,
+                "prepass source"
+            );
             compared += 1;
         }
 
@@ -11221,18 +11573,18 @@ mod expert_grouped_route_segments {
     #[test]
     fn the_compaction_sharing_identity_still_names_the_token_count() {
         let knobs = EmitKnobs::default();
-        let (full, full_packed) = tail_ops(512);
-        let (tail, tail_packed) = tail_ops(485);
+        let full = tail_ops(512);
+        let tail = tail_ops(485);
 
-        let keys = |ops: &[BoundOp], packed: &PackedOperands| -> Vec<u64> {
+        let keys = |ops: &[BoundOp]| -> Vec<u64> {
             ops.iter()
-                .filter_map(|op| route_compaction_key(op, packed, &knobs))
+                .filter_map(|op| route_compaction_key(op, &knobs))
                 .map(|key| key.3)
                 .collect()
         };
 
-        assert_eq!(keys(&full, &full_packed), vec![512 * SELECTED as u64; 3]);
-        assert_eq!(keys(&tail, &tail_packed), vec![485 * SELECTED as u64; 3]);
+        assert_eq!(keys(&full), vec![512 * SELECTED as u64; 3]);
+        assert_eq!(keys(&tail), vec![485 * SELECTED as u64; 3]);
     }
     #[test]
     fn the_top_k_fixture_is_a_skewed_32_expert_8_selected_route_over_1000_tokens() {
@@ -11318,10 +11670,10 @@ mod expert_grouped_route_segments {
     #[test]
     fn the_rendered_kernel_scans_only_its_route_segment_and_runs_every_tile_of_it() {
         let bound = gathered_matmul_op(300, 8, 192, 512);
-        let packed = BTreeMap::from([(bound.operands()[0].0, Codec::Q8_0)]);
+        let bound = reading_packed(bound.clone(), bound.operands()[0].0, Codec::Q8_0);
         let segments = crate::sized::GROUPED_GEMM_ROUTE_SEGMENTS;
 
-        let source = emit(&bound, &packed, NumericPolicy::default())
+        let source = emit(&bound, NumericPolicy::default())
             .expect("grouped kernel emits")
             .source;
 
@@ -11353,11 +11705,15 @@ mod expert_grouped_route_segments {
     #[test]
     fn the_per_token_accumulation_order_is_the_unchanged_k_loop_and_multiply_accumulate() {
         let bound = gathered_matmul_op(300, 8, 192, 512);
-        let packed = BTreeMap::from([(bound.operands()[0].0, Codec::Q8_0)]);
+        let bound = reading_packed(bound.clone(), bound.operands()[0].0, Codec::Q8_0);
 
-        let source = emit_with_knobs(&bound, &packed, NumericPolicy::default(), &EmitKnobs::default().with_coord_index32(false))
-            .expect("grouped kernel emits")
-            .source;
+        let source = emit_with_knobs(
+            &bound,
+            NumericPolicy::default(),
+            &EmitKnobs::default().with_coord_index32(false),
+        )
+        .expect("grouped kernel emits")
+        .source;
 
         let k_loop =
             format!("for (long k0 = 0; k0 < u.reduction_total; k0 += {GROUPED_TILE_DEPTH})");
@@ -11515,12 +11871,15 @@ mod expert_grouped_route_segments {
 
     #[test]
     fn the_route_prepass_and_the_locating_gemm_render_for_the_compacted_mode_only() {
-        let bound = gathered_matmul_op(300, 8, 192, 512);
-        let packed = BTreeMap::from([(bound.operands()[0].0, Codec::Q8_0)]);
+        let [bound, adjacent] = [
+            gathered_matmul_op(300, 8, 192, 512),
+            gathered_matmul_op(301, 8, 192, 512),
+        ]
+        .map(|op| reading_packed(op.clone(), op.operands()[0].0, Codec::Q8_0));
 
-        let prepass =
-            route_prepass(&bound, &packed, NumericPolicy::default(), &EmitKnobs::default()).expect("prepass emits");
-        let source = emit(&bound, &packed, NumericPolicy::default())
+        let prepass = route_prepass(&bound, NumericPolicy::default(), &EmitKnobs::default())
+            .expect("prepass emits");
+        let source = emit(&bound, NumericPolicy::default())
             .expect("grouped kernel emits")
             .source;
 
@@ -11563,30 +11922,20 @@ mod expert_grouped_route_segments {
             "{source}"
         );
 
-        let adjacent = gathered_matmul_op(301, 8, 192, 512);
-        let (_, bound_grid) = kernel_dispatch_shape(&bound, &packed, NumericPolicy::default(), &EmitKnobs::default())
-            .expect("first grouped shape has a grid");
+        let (_, bound_grid) =
+            kernel_dispatch_shape(&bound, NumericPolicy::default(), &EmitKnobs::default())
+                .expect("first grouped shape has a grid");
         let (_, adjacent_grid) =
-            kernel_dispatch_shape(&adjacent, &packed, NumericPolicy::default(), &EmitKnobs::default())
+            kernel_dispatch_shape(&adjacent, NumericPolicy::default(), &EmitKnobs::default())
                 .expect("adjacent grouped shape has a grid");
         assert_eq!(bound_grid, adjacent_grid);
         let knobs = EmitKnobs::default();
-        let bound_key = kernel_cache_key_for_grid(
-            &bound,
-            &packed,
-            NumericPolicy::default(),
-            &knobs,
-            &bound_grid,
-        )
-        .expect("first grouped shape has a pipeline identity");
-        let adjacent_key = kernel_cache_key_for_grid(
-            &adjacent,
-            &packed,
-            NumericPolicy::default(),
-            &knobs,
-            &adjacent_grid,
-        )
-        .expect("adjacent grouped shape has a pipeline identity");
+        let bound_key =
+            kernel_cache_key_for_grid(&bound, NumericPolicy::default(), &knobs, &bound_grid)
+                .expect("first grouped shape has a pipeline identity");
+        let adjacent_key =
+            kernel_cache_key_for_grid(&adjacent, NumericPolicy::default(), &knobs, &adjacent_grid)
+                .expect("adjacent grouped shape has a pipeline identity");
         assert_eq!(
             bound_key, adjacent_key,
             "the token count is a uniform read, so it must not key the pipeline"
@@ -11599,11 +11948,15 @@ mod expert_grouped_route_segments {
             return;
         }
         let bound = gathered_matmul_op(300, 8, 192, 512);
-        let packed = BTreeMap::from([(bound.operands()[0].0, Codec::Q8_0)]);
+        let bound = reading_packed(bound.clone(), bound.operands()[0].0, Codec::Q8_0);
 
-        let source = emit_with_knobs(&bound, &packed, NumericPolicy::default(), &EmitKnobs::default().with_coord_index32(false))
-            .expect("grouped kernel emits")
-            .source;
+        let source = emit_with_knobs(
+            &bound,
+            NumericPolicy::default(),
+            &EmitKnobs::default().with_coord_index32(false),
+        )
+        .expect("grouped kernel emits")
+        .source;
 
         assert!(
             source.contains("if (route_compaction[0] != (uint)token_extent) {"),
@@ -11812,9 +12165,10 @@ mod expert_grouped_route_segments {
     #[test]
     fn the_count_pass_kernel_tallies_its_chunk_into_its_scratch_row_without_placing() {
         let bound = gathered_matmul_op(300, 8, 192, 512);
-        let packed = BTreeMap::from([(bound.operands()[0].0, Codec::Q8_0)]);
+        let bound = reading_packed(bound.clone(), bound.operands()[0].0, Codec::Q8_0);
         let Some(([count, _], _)) =
-            route_prepass(&bound, &packed, NumericPolicy::default(), &EmitKnobs::default()).expect("prepass emits")
+            route_prepass(&bound, NumericPolicy::default(), &EmitKnobs::default())
+                .expect("prepass emits")
         else {
             return;
         };
@@ -11841,9 +12195,10 @@ mod expert_grouped_route_segments {
     #[test]
     fn the_place_pass_kernel_prefixes_the_scratch_and_places_in_ascending_route_order() {
         let bound = gathered_matmul_op(300, 8, 192, 512);
-        let packed = BTreeMap::from([(bound.operands()[0].0, Codec::Q8_0)]);
+        let bound = reading_packed(bound.clone(), bound.operands()[0].0, Codec::Q8_0);
         let Some(([_, place], _)) =
-            route_prepass(&bound, &packed, NumericPolicy::default(), &EmitKnobs::default()).expect("prepass emits")
+            route_prepass(&bound, NumericPolicy::default(), &EmitKnobs::default())
+                .expect("prepass emits")
         else {
             return;
         };
@@ -11891,13 +12246,12 @@ const IDENTITY_WEIGHT_COPY: &str = "((threadgroup uint4 *)(weight_tile + w_row *
 #[test]
 fn dense_bf16_weight_read_parenthesizes_the_compound_offset() {
     let bound = dense_batched_score_shaped_op(TILED_ADMITTED_TOKENS, 5, TILED_ADMITTED_BATCH, 16);
-    let operands = bound.operands();
-    let packed = BTreeMap::from([(operands[0].0, Codec::BFloat16)]);
+    let first = bound.operands()[0].0;
+    let bound = reading_packed(bound.clone(), first, Codec::BFloat16);
 
     let kernel = temp_env::with_var("PROXIMA_TILED_GEMM_DENSE", None::<&str>, || {
         emit(
             &bound,
-            &packed,
             NumericPolicy::llama_relaxed().with_input_rounding(true),
         )
         .expect("bf16 dense weight emits")
@@ -11920,10 +12274,14 @@ fn moe_top_k_op_with_weighting(
         base: 0,
         strides: vec![expert_count as i64, 1].into(),
     };
-    let nodes = |start: u32| (0..top_k as u32).map(|index| NodeId(start + index)).collect();
-    let mut operands = vec![(NodeId(1), layout.clone(), None)];
+    let nodes = |start: u32| {
+        (0..top_k as u32)
+            .map(|index| NodeId(start + index))
+            .collect()
+    };
+    let mut operands = vec![(NodeId(1), layout.clone(), None, None)];
     if weighting.reads_weight_scores() {
-        operands.push((NodeId(2), layout, None));
+        operands.push((NodeId(2), layout, None, None));
     }
     BoundOp {
         node: NodeId(100),
@@ -11939,6 +12297,8 @@ fn moe_top_k_op_with_weighting(
             weight_total: NodeId(300),
             stacked: None,
         },
+        reduce_admits_tree: false,
+        reduce_folds_as_tree: false,
     }
 }
 
@@ -11948,27 +12308,52 @@ fn moe_topk_selected_score_kernel_reads_unbiased_scores_and_shifts_every_later_s
 
     let selected = emit(
         &moe_top_k_op_with_weighting(256, 6, MoeWeighting::SelectedScore),
-        &BTreeMap::new(),
         NumericPolicy::default(),
     )
     .expect("a 256 expert sigmoid router emits");
     let shifted = emit(
         &moe_top_k_op_with_weighting(256, 6, MoeWeighting::ShiftedExponential),
-        &BTreeMap::new(),
         NumericPolicy::default(),
     )
     .expect("a 256 expert softmax router emits");
 
-    assert!(selected.source.contains("device const float* weight_scores [[buffer(1)]]"));
-    assert!(selected.source.contains("device float* route0 [[buffer(2)]]"));
-    assert!(selected.source.contains("device float* extra0 [[buffer(4)]]"));
-    assert!(selected.source.contains("simd_sum((masked == max_value) ? weight_score : 0.0)"));
+    assert!(
+        selected
+            .source
+            .contains("device const float* weight_scores [[buffer(1)]]")
+    );
+    assert!(
+        selected
+            .source
+            .contains("device float* route0 [[buffer(2)]]")
+    );
+    assert!(
+        selected
+            .source
+            .contains("device float* extra0 [[buffer(4)]]")
+    );
+    assert!(
+        selected
+            .source
+            .contains("simd_sum((masked == max_value) ? weight_score : 0.0)")
+    );
     assert!(!selected.source.contains("exp(max_value - max0)"));
-    assert!(shifted.source.contains("device float* route0 [[buffer(1)]]"));
-    assert!(shifted.source.contains("device float* extra0 [[buffer(3)]]"));
+    assert!(
+        shifted
+            .source
+            .contains("device float* route0 [[buffer(1)]]")
+    );
+    assert!(
+        shifted
+            .source
+            .contains("device float* extra0 [[buffer(3)]]")
+    );
     assert!(shifted.source.contains("exp(max_value - max0)"));
     assert!(!shifted.source.contains("weight_scores"));
-    assert_ne!(selected.entry, shifted.entry, "the pipeline cache must key the two kernels apart");
+    assert_ne!(
+        selected.entry, shifted.entry,
+        "the pipeline cache must key the two kernels apart"
+    );
 }
 
 #[cfg(feature = "metal-tiled-gemm")]
@@ -12017,11 +12402,11 @@ fn activation_staging_layout_renders_the_tile_type_in_every_gemm_schedule() {
     ] {
         for (label, mml) in [("mm_layout", true), ("row_major", false)] {
             let (bound, weight_node) = real_shaped_tiled_gemm_op(TILED_ADMITTED_TOKENS, 256, 4);
-            let packed = BTreeMap::from([(weight_node, Codec::Q4K)]);
+            let bound = reading_packed(bound, weight_node, Codec::Q4K);
             let knobs = EmitKnobs::default()
                 .with_tiled_gemm_staging(FloatLayout::from_name(name))
                 .with_tiled_gemm_mm_layout(mml);
-            let source = emit_with_knobs(&bound, &packed, NumericPolicy::default(), &knobs)
+            let source = emit_with_knobs(&bound, NumericPolicy::default(), &knobs)
                 .expect("emits")
                 .source;
             assert!(
@@ -12029,22 +12414,28 @@ fn activation_staging_layout_renders_the_tile_type_in_every_gemm_schedule() {
                     || source.contains(&format!("threadgroup {element} act_tile[")),
                 "{label} {name}: activation tile is {element}"
             );
-            assert!(source.contains(matrix), "{label} {name}: matrix is {matrix}");
+            assert!(
+                source.contains(matrix),
+                "{label} {name}: matrix is {matrix}"
+            );
             assert!(!source.contains("simdgroup_float8x8 mb"), "{label} {name}");
         }
         let bound = gathered_matmul_op(300, 8, 192, 512);
         let weight_node = bound.operands()[0].0;
-        let packed = BTreeMap::from([(weight_node, Codec::Q8_0)]);
+        let bound = reading_packed(bound, weight_node, Codec::Q8_0);
         let knobs = EmitKnobs::default().with_tiled_gemm_staging(FloatLayout::from_name(name));
         let policy = NumericPolicy::bit_exact().with_input_rounding(true);
-        let source = emit_with_knobs(&bound, &packed, policy, &knobs)
+        let source = emit_with_knobs(&bound, policy, &knobs)
             .expect("emits")
             .source;
         assert!(
             source.contains(&format!("threadgroup {element} *act_tile")),
             "grouped {name}: activation tile is {element}"
         );
-        assert!(source.contains(&format!("{matrix} mb[2]")), "grouped {name}");
+        assert!(
+            source.contains(&format!("{matrix} mb[2]")),
+            "grouped {name}"
+        );
     }
 }
 
@@ -12058,19 +12449,20 @@ fn activation_staging_layout_renders_the_tile_type_in_every_gemm_schedule() {
 fn staging_pipeline_compiles() {
     for name in ["float16", "bfloat16"] {
         let (bound, weight_node) = real_shaped_tiled_gemm_op(TILED_ADMITTED_TOKENS, 256, 4);
-        let packed = BTreeMap::from([(weight_node, Codec::Q4K)]);
+        let bound = reading_packed(bound, weight_node, Codec::Q4K);
         let dense_knobs = EmitKnobs::default()
             .with_tiled_gemm_staging(FloatLayout::from_name(name))
             .with_tiled_gemm_mm_layout(true);
-        let dense = emit_with_knobs(&bound, &packed, NumericPolicy::default(), &dense_knobs).expect("dense emits");
+        let dense =
+            emit_with_knobs(&bound, NumericPolicy::default(), &dense_knobs).expect("dense emits");
         super::layout_render_tests::compile_on_the_metal_compiler(&dense.source, &dense.entry);
 
         let bound = gathered_matmul_op(300, 8, 192, 512);
         let weight_node = bound.operands()[0].0;
-        let packed = BTreeMap::from([(weight_node, Codec::Q8_0)]);
+        let bound = reading_packed(bound, weight_node, Codec::Q8_0);
         let grouped_knobs = EmitKnobs::default().with_tiled_gemm_staging(FloatLayout::from_name(name));
         let policy = NumericPolicy::bit_exact().with_input_rounding(true);
-        let grouped = emit_with_knobs(&bound, &packed, policy, &grouped_knobs)
+        let grouped = emit_with_knobs(&bound, policy, &grouped_knobs)
             .expect("grouped emits");
         super::layout_render_tests::compile_on_the_metal_compiler(&grouped.source, &grouped.entry);
     }
@@ -12080,16 +12472,21 @@ fn staging_pipeline_compiles() {
 #[test]
 fn activation_staging_layout_changes_the_kernel_identity_only_off_binary32() {
     let (bound, weight_node) = real_shaped_tiled_gemm_op(TILED_ADMITTED_TOKENS, 256, 4);
-    let packed = BTreeMap::from([(weight_node, Codec::Q4K)]);
+    let bound = reading_packed(bound, weight_node, Codec::Q4K);
     let key = |staging: Option<&str>| {
         let layout = staging
             .and_then(FloatLayout::from_name)
             .filter(|layout| !layout.same_format(&FloatLayout::BF32));
         let knobs = EmitKnobs::default().with_tiled_gemm_staging(layout);
-        kernel_cache_key_with_knobs(&bound, &packed, NumericPolicy::default(), &knobs).expect("cache key derives")
+        kernel_cache_key_with_knobs(&bound, NumericPolicy::default(), &knobs)
+            .expect("cache key derives")
     };
     let unset = key(None);
-    assert_eq!(key(Some("float32")), unset, "binary32 keeps today's identity");
+    assert_eq!(
+        key(Some("float32")),
+        unset,
+        "binary32 keeps today's identity"
+    );
     assert_ne!(key(Some("float16")), unset);
     assert_ne!(key(Some("float16")), key(Some("bfloat16")));
 }
@@ -12099,18 +12496,34 @@ fn narrow_cache_form_op(form: &str, head_dim: u64) -> (BoundOp, NumericPolicy) {
         "static" => (cached_attention_op(), NumericPolicy::bit_exact()),
         "two_range_cached_bound" => {
             let mut bound = cached_attention_op_dynamic(0, 0);
-            let BoundOpKind::CachedAttention { cached_key_rows, new_key_rows, .. } = &mut bound.kind else {
+            let BoundOpKind::CachedAttention {
+                cached_key_rows,
+                new_key_rows,
+                ..
+            } = &mut bound.kind
+            else {
                 unreachable!("cached_attention_op_dynamic always returns a CachedAttention kind");
             };
             *cached_key_rows = 48;
             *new_key_rows = 16;
             (bound, NumericPolicy::bit_exact())
         }
-        "single_range_scalar_body" => (cached_attention_op_dynamic(32, 7), NumericPolicy::bit_exact()),
-        "single_range_block_staged" => (cached_attention_op_dynamic(32, 7), NumericPolicy::llama_relaxed()),
+        "single_range_scalar_body" => (
+            cached_attention_op_dynamic(32, 7),
+            NumericPolicy::bit_exact(),
+        ),
+        "single_range_block_staged" => (
+            cached_attention_op_dynamic(32, 7),
+            NumericPolicy::llama_relaxed(),
+        ),
         other => unreachable!("unknown form {other}"),
     };
-    let BoundOpKind::CachedAttention { head_dim: bound_head_dim, rotary_dim, .. } = &mut bound.kind else {
+    let BoundOpKind::CachedAttention {
+        head_dim: bound_head_dim,
+        rotary_dim,
+        ..
+    } = &mut bound.kind
+    else {
         unreachable!("every fixture returns a CachedAttention kind");
     };
     *bound_head_dim = head_dim;
@@ -12134,25 +12547,47 @@ fn every_generic_cached_attention_form_declares_a_narrow_cache_and_emits_the_hel
     let mut checked = 0_usize;
     for (form, head_dim, codec, storage) in cases {
         let (bound, policy) = narrow_cache_form_op(form, head_dim);
-        let source = render_cached_attention(&bound, "entry", policy, Some(codec))
-            .unwrap_or_else(|error| panic!("{form} head_dim {head_dim} {codec:?} renders: {error:?}"));
+        let source =
+            render_cached_attention(&bound, "entry", policy, Some(codec)).unwrap_or_else(|error| {
+                panic!("{form} head_dim {head_dim} {codec:?} renders: {error:?}")
+            });
         for operand in [2, 3, 6] {
             assert!(
-                source.contains(&format!("device const {storage}* in{operand} [[buffer({operand})]]")),
+                source.contains(&format!(
+                    "device const {storage}* in{operand} [[buffer({operand})]]"
+                )),
                 "{form} {codec:?}: in{operand} must be declared in the storage type"
             );
         }
         for operand in [4, 5, 7] {
             assert!(
-                source.contains(&format!("device const float* in{operand} [[buffer({operand})]]")),
+                source.contains(&format!(
+                    "device const float* in{operand} [[buffer({operand})]]"
+                )),
                 "{form} {codec:?}: new-row in{operand} stays the element type"
             );
         }
-        assert_eq!(source.matches("static inline float omega_kv_scalar_").count(), 1, "{form} {codec:?}: one scalar decode helper");
-        assert_eq!(source.matches("static inline float4 omega_kv_scalar_").count(), 1, "{form} {codec:?}: one x4 helper");
+        assert_eq!(
+            source
+                .matches("static inline float omega_kv_scalar_")
+                .count(),
+            1,
+            "{form} {codec:?}: one scalar decode helper"
+        );
+        assert_eq!(
+            source
+                .matches("static inline float4 omega_kv_scalar_")
+                .count(),
+            1,
+            "{form} {codec:?}: one x4 helper"
+        );
         let (plain, plain_policy) = narrow_cache_form_op(form, head_dim);
-        let plain_source = render_cached_attention(&plain, "entry", plain_policy, None).expect("the plain cache renders");
-        assert!(!plain_source.contains("omega_kv_scalar_"), "{form}: no codec means no helper");
+        let plain_source = render_cached_attention(&plain, "entry", plain_policy, None)
+            .expect("the plain cache renders");
+        assert!(
+            !plain_source.contains("omega_kv_scalar_"),
+            "{form}: no codec means no helper"
+        );
         checked += 1;
     }
     assert_eq!(checked, 6, "every form case ran");
@@ -12172,7 +12607,10 @@ fn a_block_key_cache_is_refused_by_the_generic_cached_attention_forms() {
         None,
     )
     .expect_err("a block K beside a scalar V is not a generic-form cache");
-    assert!(matches!(error, EmitError::CachedAttentionKvCodecNotSupported { .. }), "{error:?}");
+    assert!(
+        matches!(error, EmitError::CachedAttentionKvCodecNotSupported { .. }),
+        "{error:?}"
+    );
 }
 
 const QWEN25_KV_GROUPS: u32 = 2;
@@ -12223,7 +12661,10 @@ fn qwen25_attention_output_op_for_tokens(tokens: u32) -> BoundOp {
             body: ScalarOp::Multiply,
             operands: vec![
                 (weight, IndexMap::Affine(map::projection(5, &[4, 1, 2, 3]))),
-                (activation, IndexMap::Affine(map::projection(5, &[0, 1, 2, 3]))),
+                (
+                    activation,
+                    IndexMap::Affine(map::projection(5, &[0, 1, 2, 3])),
+                ),
             ],
             name: None,
         },
@@ -12242,84 +12683,158 @@ fn qwen25_attention_output_op_for_tokens(tokens: u32) -> BoundOp {
         }),
     );
     let shapes = infer(&program, &[]).expect("qwen2.5 attention output infers");
-    bind(&program, &shapes, &[terminal(&program)], NumericPolicy::default())
-        .expect("qwen2.5 attention output lowers")
-        .into_iter()
-        .next()
-        .expect("one fused bound emitted")
+    bind(
+        &program,
+        &shapes,
+        &[terminal(&program)],
+        NumericPolicy::default(),
+    )
+    .expect("qwen2.5 attention output lowers")
+    .into_iter()
+    .next()
+    .expect("one fused bound emitted")
 }
 
 #[test]
 fn qwen25_q5_0_attention_output_row_block_outcome_is_pinned() {
     let bound = qwen25_attention_output_op();
     let weight_node = bound.operands()[0].0;
-    let mut q5_0 = BTreeMap::new();
-    q5_0.insert(weight_node, Codec::Q5_0);
-    let codecs = operand_codecs(&bound, &q5_0);
+    let bound = reading_packed(bound, weight_node, Codec::Q5_0);
+    let codecs = bound.operand_formats().collect::<Vec<_>>();
 
     for (index, operand) in bound.operands().iter().enumerate() {
-        std::println!("operand {index} base={} strides={:?}", operand.1.base, operand.1.strides);
+        std::println!(
+            "operand {index} base={} strides={:?}",
+            operand.1.base,
+            operand.1.strides
+        );
     }
     std::println!("extents={:?}", bound.extents);
     let outcome = classify_packed_row_block(&bound, &codecs, &EmitKnobs::default());
     match &outcome {
         Ok(block) => std::println!(
             "outcome=Ok weight={} other={} reduce_dim={} codec={:?} token_axes={:?} feature_axes={:?}",
-            block.weight, block.other, block.reduce_dim, block.codec, block.token_axes, block.feature_axes
+            block.weight,
+            block.other,
+            block.reduce_dim,
+            block.codec,
+            block.token_axes,
+            block.feature_axes
         ),
         Err(rejection) => std::println!("outcome=Err({rejection:?})"),
     }
     assert_eq!(bound.extents.as_slice(), &[1, 2, 7, 64, 896]);
-    assert_eq!(bound.operands()[0].1.strides.as_slice(), &[0, 448, 64, 1, 896]);
-    assert_eq!(bound.operands()[1].1.strides.as_slice(), &[896, 448, 64, 1, 0]);
-    let block = outcome.expect("both operands fold dims [1, 2, 3] contiguously into one 896 reduce");
+    assert_eq!(
+        bound.operands()[0].1.strides.as_slice(),
+        &[0, 448, 64, 1, 896]
+    );
+    assert_eq!(
+        bound.operands()[1].1.strides.as_slice(),
+        &[896, 448, 64, 1, 0]
+    );
+    let block =
+        outcome.expect("both operands fold dims [1, 2, 3] contiguously into one 896 reduce");
     assert_eq!(
         (block.weight, block.other, block.reduce_dim, block.codec),
         (0, 1, 3, Codec::Q5_0)
     );
-    assert_eq!((block.token_axes.as_slice(), block.feature_axes.as_slice()), (&[0u16][..], &[4u16][..]));
+    assert_eq!(
+        (block.token_axes.as_slice(), block.feature_axes.as_slice()),
+        (&[0u16][..], &[4u16][..])
+    );
 }
 
 #[proxima::test]
 #[case::q5_0(Codec::Q5_0)]
 #[case::q5_1(Codec::Q5_1)]
-async fn block_codec_at_a_reduce_that_is_not_a_multiple_of_256_is_admitted_and_emits_the_plane_body(#[case] codec: Codec) {
+async fn block_codec_at_a_reduce_that_is_not_a_multiple_of_256_is_admitted_and_emits_the_plane_body(
+    #[case] codec: Codec,
+) {
     let bound = matmul_op_with_reduce(4, 896, 1, ScalarOp::Add);
-    let packed = BTreeMap::from([(bound.operands()[0].0, codec)]);
+    let bound = reading_packed(bound.clone(), bound.operands()[0].0, codec);
 
-    let block = classify_packed_row_block(&bound, &operand_codecs(&bound, &packed), &EmitKnobs::default())
-        .expect("a unit-scale plane codec at reduce 896 is a whole number of 32-element blocks");
-    let kernel = emit(&bound, &packed, NumericPolicy::default()).expect("the plane body renders");
+    let block = classify_packed_row_block(
+        &bound,
+        &bound.operand_formats().collect::<Vec<_>>(),
+        &EmitKnobs::default(),
+    )
+    .expect("a unit-scale plane codec at reduce 896 is a whole number of 32-element blocks");
+    let kernel = emit(&bound, NumericPolicy::default()).expect("the plane body renders");
 
     assert_eq!(block.codec, codec);
-    assert!(kernel.source.contains("int blocks = (int)"), "{codec:?} renders the flat-block matvec");
-    assert!(kernel.source.contains("/ 32;"), "{codec:?} counts 32-element blocks, not 256-element spans");
-    assert!(kernel.source.contains("float d = "), "{codec:?} reads its scale once per block");
+    assert!(
+        kernel.source.contains("int blocks = (int)"),
+        "{codec:?} renders the flat-block matvec"
+    );
+    assert!(
+        kernel.source.contains("/ 32;"),
+        "{codec:?} counts 32-element blocks, not 256-element spans"
+    );
+    assert!(
+        kernel.source.contains("float d = "),
+        "{codec:?} reads its scale once per block"
+    );
 }
 
 #[proxima::test]
-#[case::max_reduce(matmul_op_with_reduce(4, 896, 1, ScalarOp::Maximum), PackedRowBlockRejection::BlockBodyNotRendered)]
-#[case::three_tokens(qwen25_attention_output_op_for_tokens(3), PackedRowBlockRejection::MultiRowBodyMissing)]
+#[case::max_reduce(
+    matmul_op_with_reduce(4, 896, 1, ScalarOp::Maximum),
+    PackedRowBlockRejection::BlockBodyNotRendered
+)]
+#[case::three_tokens(
+    qwen25_attention_output_op_for_tokens(3),
+    PackedRowBlockRejection::MultiRowBodyMissing
+)]
 #[case::ragged_extent(matmul_op_with_reduce(4, 880, 1, ScalarOp::Add), PackedRowBlockRejection::ExtentNotBlockMultiple { extent: 880 })]
-async fn block_codec_outside_the_plane_body_names_the_property_it_lacks(#[case] bound: BoundOp, #[case] expected: PackedRowBlockRejection) {
-    let packed = BTreeMap::from([(bound.operands()[0].0, Codec::Q5_0)]);
+async fn block_codec_outside_the_plane_body_names_the_property_it_lacks(
+    #[case] bound: BoundOp,
+    #[case] expected: PackedRowBlockRejection,
+) {
+    let bound = reading_packed(bound.clone(), bound.operands()[0].0, Codec::Q5_0);
 
-    assert_eq!(classify_packed_row_block(&bound, &operand_codecs(&bound, &packed), &EmitKnobs::default()).err(), Some(expected));
+    assert_eq!(
+        classify_packed_row_block(
+            &bound,
+            &bound.operand_formats().collect::<Vec<_>>(),
+            &EmitKnobs::default()
+        )
+        .err(),
+        Some(expected)
+    );
 }
 
 #[test]
 fn iq3_s_plain_product_single_token_reduce_is_admitted_to_the_row_blocked_kernel() {
     let bound = matmul_op_with_reduce(4, 2048, 1, ScalarOp::Add);
-    let packed = BTreeMap::from([(bound.operands()[0].0, Codec::Iq3S)]);
+    let bound = reading_packed(bound.clone(), bound.operands()[0].0, Codec::Iq3S);
 
-    let block = classify_packed_row_block(&bound, &operand_codecs(&bound, &packed), &EmitKnobs::default()).expect("a signed-grid level codec at a 256-multiple reduce is admitted");
+    let block = classify_packed_row_block(
+        &bound,
+        &bound.operand_formats().collect::<Vec<_>>(),
+        &EmitKnobs::default(),
+    )
+    .expect("a signed-grid level codec at a 256-multiple reduce is admitted");
 
     assert_eq!(block.codec, Codec::Iq3S);
 }
 
 #[test]
 fn legacy_super_block_codecs_keep_their_256_extent_and_scalars_take_the_run_extent() {
-    for codec in [Codec::Q3K, Codec::Q4K, Codec::Q5K, Codec::Q6K, Codec::Q8_0, Codec::Q4_0, Codec::Fp6E3M2] {
+    let q2k = Codec::ALL
+        .iter()
+        .copied()
+        .find(|codec| codec.debug_name() == Some("Q2K"))
+        .expect("q2_k is a named format");
+    for codec in [
+        q2k,
+        Codec::Q3K,
+        Codec::Q4K,
+        Codec::Q5K,
+        Codec::Q6K,
+        Codec::Q8_0,
+        Codec::Q4_0,
+        Codec::Fp6E3M2,
+    ] {
         assert_eq!(row_block_extent_multiple(codec), Some(256), "{codec:?}");
         assert_eq!(block_rendered_elements(codec), None, "{codec:?}");
     }
@@ -12327,41 +12842,89 @@ fn legacy_super_block_codecs_keep_their_256_extent_and_scalars_take_the_run_exte
         assert_eq!(row_block_extent_multiple(codec), Some(32), "{codec:?}");
     }
     for codec in [Codec::Float16, Codec::BFloat16] {
-        assert_eq!(row_block_extent_multiple(codec), Some(crate::sized::PACKED_ROW_SCALAR_RUN), "{codec:?} is a scalar read in runs");
+        assert_eq!(
+            row_block_extent_multiple(codec),
+            Some(crate::sized::PACKED_ROW_SCALAR_RUN),
+            "{codec:?} is a scalar read in runs"
+        );
     }
     for codec in [Codec::Bf8E5M2, Codec::BFloat8, Codec::Bf4E2M1] {
-        assert_eq!(row_block_extent_multiple(codec), None, "{codec:?} has no run body yet");
+        assert_eq!(
+            row_block_extent_multiple(codec),
+            None,
+            "{codec:?} has no run body yet"
+        );
     }
 }
 
 #[proxima::test]
-#[case::f16(Codec::Float16, "device const half *blk_ptr", "(float)blk[j] * acts[j]")]
-#[case::bf16(Codec::BFloat16, "device const bfloat *blk_ptr", "(float)blk[j] * acts[j]")]
-async fn scalar_weight_at_reduce_896_is_admitted_and_emits_the_run_body(#[case] codec: Codec, #[case] pointer: &str, #[case] term: &str) {
+#[case::f16(
+    Codec::Float16,
+    "device const half *blk_ptr",
+    "(float)blk[j] * acts[j]"
+)]
+#[case::bf16(
+    Codec::BFloat16,
+    "device const bfloat *blk_ptr",
+    "(float)blk[j] * acts[j]"
+)]
+async fn scalar_weight_at_reduce_896_is_admitted_and_emits_the_run_body(
+    #[case] codec: Codec,
+    #[case] pointer: &str,
+    #[case] term: &str,
+) {
     let bound = matmul_op_with_reduce(4, 896, 1, ScalarOp::Add);
-    let packed = BTreeMap::from([(bound.operands()[0].0, codec)]);
+    let bound = reading_packed(bound.clone(), bound.operands()[0].0, codec);
 
-    let block = classify_packed_row_block(&bound, &operand_codecs(&bound, &packed), &EmitKnobs::default()).expect("a scalar at a run-multiple reduce is admitted");
-    let kernel = emit(&bound, &packed, NumericPolicy::default()).expect("the scalar run body renders");
+    let block = classify_packed_row_block(
+        &bound,
+        &bound.operand_formats().collect::<Vec<_>>(),
+        &EmitKnobs::default(),
+    )
+    .expect("a scalar at a run-multiple reduce is admitted");
+    let kernel = emit(&bound, NumericPolicy::default()).expect("the scalar run body renders");
 
     assert_eq!(block.codec, codec);
-    assert!(kernel.source.contains(pointer), "{codec:?} binds the run pointer as {pointer}");
-    assert!(kernel.source.contains(term), "{codec:?} folds value * act per term");
+    assert!(
+        kernel.source.contains(pointer),
+        "{codec:?} binds the run pointer as {pointer}"
+    );
+    assert!(
+        kernel.source.contains(term),
+        "{codec:?} folds value * act per term"
+    );
     let tail = if EmitKnobs::from_env().packed_k_split > 1 {
         "partial_sums["
     } else {
         "reduced_row0"
     };
-    assert!(kernel.source.contains(tail), "{codec:?} reduces through the row-blocked tail ({tail})");
+    assert!(
+        kernel.source.contains(tail),
+        "{codec:?} reduces through the row-blocked tail ({tail})"
+    );
 }
 
 #[proxima::test]
-#[case::max_reduce(matmul_op_with_reduce(4, 896, 1, ScalarOp::Maximum), PackedRowBlockRejection::BlockBodyNotRendered)]
+#[case::max_reduce(
+    matmul_op_with_reduce(4, 896, 1, ScalarOp::Maximum),
+    PackedRowBlockRejection::BlockBodyNotRendered
+)]
 #[case::ragged_run(matmul_op_with_reduce(4, 900, 1, ScalarOp::Add), PackedRowBlockRejection::ExtentNotBlockMultiple { extent: 900 })]
-async fn scalar_weight_outside_the_run_body_names_the_property_it_lacks(#[case] bound: BoundOp, #[case] expected: PackedRowBlockRejection) {
-    let packed = BTreeMap::from([(bound.operands()[0].0, Codec::Float16)]);
+async fn scalar_weight_outside_the_run_body_names_the_property_it_lacks(
+    #[case] bound: BoundOp,
+    #[case] expected: PackedRowBlockRejection,
+) {
+    let bound = reading_packed(bound.clone(), bound.operands()[0].0, Codec::Float16);
 
-    assert_eq!(classify_packed_row_block(&bound, &operand_codecs(&bound, &packed), &EmitKnobs::default()).err(), Some(expected));
+    assert_eq!(
+        classify_packed_row_block(
+            &bound,
+            &bound.operand_formats().collect::<Vec<_>>(),
+            &EmitKnobs::default()
+        )
+        .err(),
+        Some(expected)
+    );
 }
 
 /// `Input(dtype) -> Elementwise(half, Identity)`, bound; the input's dtype is what varies.
@@ -12385,11 +12948,16 @@ fn identity_to_half_bound(input_dtype: DType) -> (BoundOp, NodeId) {
         },
     );
     let shapes = infer(&program, &[]).expect("identity infers");
-    let bound = bind(&program, &shapes, &[terminal(&program)], NumericPolicy::default())
-        .expect("identity binds")
-        .into_iter()
-        .next()
-        .expect("one bound op");
+    let bound = bind(
+        &program,
+        &shapes,
+        &[terminal(&program)],
+        NumericPolicy::default(),
+    )
+    .expect("identity binds")
+    .into_iter()
+    .next()
+    .expect("one bound op");
     (bound, source)
 }
 
@@ -12401,10 +12969,18 @@ fn knobs_reading(node: NodeId, dtype: DType) -> EmitKnobs {
 fn an_f32_operand_of_a_half_identity_is_declared_float_and_converted_to_half() {
     let (bound, source_node) = identity_to_half_bound(DType::FLOAT32);
     let knobs = knobs_reading(source_node, DType::FLOAT32);
-    let kernel = emit_with_knobs(&bound, &BTreeMap::new(), NumericPolicy::default(), &knobs)
+    let kernel = emit_with_knobs(&bound, NumericPolicy::default(), &knobs)
         .expect("a mixed-width identity emits");
-    assert!(kernel.source.contains("device const float* in0"), "{}", kernel.source);
-    assert!(kernel.source.contains("device half* out"), "{}", kernel.source);
+    assert!(
+        kernel.source.contains("device const float* in0"),
+        "{}",
+        kernel.source
+    );
+    assert!(
+        kernel.source.contains("device half* out"),
+        "{}",
+        kernel.source
+    );
     assert!(kernel.source.contains("(half)in0["), "{}", kernel.source);
 }
 
@@ -12413,14 +12989,12 @@ fn f32_in_half_out_and_half_in_half_out_get_different_kernel_keys() {
     let (bound, source_node) = identity_to_half_bound(DType::FLOAT32);
     let mixed = kernel_cache_key_with_knobs(
         &bound,
-        &BTreeMap::new(),
         NumericPolicy::default(),
         &knobs_reading(source_node, DType::FLOAT32),
     )
     .expect("mixed key");
     let uniform = kernel_cache_key_with_knobs(
         &bound,
-        &BTreeMap::new(),
         NumericPolicy::default(),
         &knobs_reading(source_node, DType::FLOAT16),
     )
@@ -12436,11 +13010,19 @@ fn router_shaped_op(tokens: u32, k: u32, features: u32) -> (BoundOp, proxima_ten
     let mut program = Vec::new();
     let activation = append(
         &mut program,
-        Op::Input { dtype: DType::FLOAT32, shape: vec![Extent::Static(tokens), Extent::Static(k)], name: None },
+        Op::Input {
+            dtype: DType::FLOAT32,
+            shape: vec![Extent::Static(tokens), Extent::Static(k)],
+            name: None,
+        },
     );
     let weight = append(
         &mut program,
-        Op::Input { dtype: DType::FLOAT32, shape: vec![Extent::Static(features), Extent::Static(k)], name: None },
+        Op::Input {
+            dtype: DType::FLOAT32,
+            shape: vec![Extent::Static(features), Extent::Static(k)],
+            name: None,
+        },
     );
     let product = append(
         &mut program,
@@ -12468,11 +13050,16 @@ fn router_shaped_op(tokens: u32, k: u32, features: u32) -> (BoundOp, proxima_ten
         }),
     );
     let shapes = infer(&program, &[]).expect("router op infers");
-    let bound = bind(&program, &shapes, &[terminal(&program)], NumericPolicy::default())
-        .expect("router op lowers")
-        .into_iter()
-        .next()
-        .expect("one fused bound emitted");
+    let bound = bind(
+        &program,
+        &shapes,
+        &[terminal(&program)],
+        NumericPolicy::default(),
+    )
+    .expect("router op lowers")
+    .into_iter()
+    .next()
+    .expect("one fused bound emitted");
     (bound, weight)
 }
 
@@ -12480,28 +13067,63 @@ fn router_shaped_op(tokens: u32, k: u32, features: u32) -> (BoundOp, proxima_ten
 #[test]
 fn router_bf16_weight_without_input_rounding_permission_takes_the_float_tile_mma() {
     let (bound, weight_node) = router_shaped_op(512, 2048, 256);
-    let BoundOpKind::Reduce { reduce_op, init, ref output_axes, .. } = bound.kind else {
+    let BoundOpKind::Reduce {
+        reduce_op,
+        init,
+        ref output_axes,
+        ..
+    } = bound.kind
+    else {
         panic!("router fixture reduces")
     };
-    assert_eq!(bound.extents, vec![512, 2048, 256], "the flint chunk-4 router extents");
+    assert_eq!(
+        bound.extents,
+        vec![512, 2048, 256],
+        "the flint chunk-4 router extents"
+    );
     let serving_policy = NumericPolicy::llama_relaxed().with_epilogue_sources(true);
-    assert!(!serving_policy.input_rounding, "the serving default grants no activation rounding");
+    assert!(
+        !serving_policy.input_rounding,
+        "the serving default grants no activation rounding"
+    );
 
     for codecs in [[Some(Codec::BFloat16), None], [None, Some(Codec::BFloat16)]] {
-        let block = classify_dense_batched_gemm(&bound, &codecs, serving_policy, reduce_op, init, output_axes, &EmitKnobs::default())
-            .expect("a bf16 weight with f32 activations admits without the rounding permission");
+        let block = classify_dense_batched_gemm(
+            &bound,
+            &codecs,
+            serving_policy,
+            reduce_op,
+            init,
+            output_axes,
+            &EmitKnobs::default(),
+        )
+        .expect("a bf16 weight with f32 activations admits without the rounding permission");
         assert_eq!(bound.extents[usize::from(block.feature_axes[0])], 256);
         assert_eq!(bound.extents[usize::from(block.token_axes[0])], 512);
     }
 
-    let packed = BTreeMap::from([(weight_node, Codec::BFloat16)]);
-    let source = emit(&bound, &packed, serving_policy).expect("router emits").source;
-    assert!(source.contains("simdgroup_multiply_accumulate"), "the router must take the MMA kernel");
-    assert!(source.contains("simdgroup_float8x8") && !source.contains("simdgroup_bfloat8x8"), "activations stay f32, so tiles are f32");
-    assert!(!source.contains("simd_sum("), "no cooperative reduce remains");
+    let bound = reading_packed(bound, weight_node, Codec::BFloat16);
+    let source = emit(&bound, serving_policy).expect("router emits").source;
+    assert!(
+        source.contains("simdgroup_multiply_accumulate"),
+        "the router must take the MMA kernel"
+    );
+    assert!(
+        source.contains("simdgroup_float8x8") && !source.contains("simdgroup_bfloat8x8"),
+        "activations stay f32, so tiles are f32"
+    );
+    assert!(
+        !source.contains("simd_sum("),
+        "no cooperative reduce remains"
+    );
 
-    let rounded = emit(&bound, &packed, serving_policy.with_input_rounding(true)).expect("router emits").source;
-    assert!(rounded.contains("simdgroup_bfloat8x8"), "granting the permission selects bf16 tiles");
+    let rounded = emit(&bound, serving_policy.with_input_rounding(true))
+        .expect("router emits")
+        .source;
+    assert!(
+        rounded.contains("simdgroup_bfloat8x8"),
+        "granting the permission selects bf16 tiles"
+    );
 }
 
 /// The router under the default serving config (`dense_mma_input_layout = derived` grants bf16 input
@@ -12512,20 +13134,49 @@ fn router_bf16_weight_without_input_rounding_permission_takes_the_float_tile_mma
 #[test]
 fn router_bf16_tile_stages_weights_and_activations_with_wide_loads() {
     let (bound, weight_node) = router_shaped_op(512, 2048, 256);
-    let packed = BTreeMap::from([(weight_node, Codec::BFloat16)]);
-    let policy = NumericPolicy::llama_relaxed().with_epilogue_sources(true).with_input_rounding(true);
-    let source = emit(&bound, &packed, policy).expect("router emits").source;
+    let bound = reading_packed(bound, weight_node, Codec::BFloat16);
+    let policy = NumericPolicy::llama_relaxed()
+        .with_epilogue_sources(true)
+        .with_input_rounding(true);
+    let source = emit(&bound, policy).expect("router emits").source;
 
-    assert!(source.contains("threadgroup bfloat weight_tile[") || source.contains("(threadgroup bfloat *)tg_shared"), "bf16 tiles\n{source}");
+    assert!(
+        source.contains("threadgroup bfloat weight_tile[")
+            || source.contains("(threadgroup bfloat *)tg_shared"),
+        "bf16 tiles\n{source}"
+    );
     assert!(source.contains("simdgroup_bfloat8x8"), "{source}");
-    assert!(source.contains("long w_row = tiitg / 2;"), "every thread stages a weight run\n{source}");
-    assert!(!source.contains("for (long w_row = tiitg; w_row < "), "no strided one-thread-per-row loop\n{source}");
-    assert!(source.contains(IDENTITY_WEIGHT_COPY), "a bf16 weight stored into a bf16 tile is a raw uint4 copy\n{source}");
-    assert!(!source.contains("uint4 w_vec["), "the identity copy decodes nothing\n{source}");
-    assert!(source.contains("= bfloat(w_regs[w_k]); }"), "the guarded scalar run still converts into the bf16 tile\n{source}");
+    assert!(
+        source.contains("long w_row = tiitg / 2;"),
+        "every thread stages a weight run\n{source}"
+    );
+    assert!(
+        !source.contains("for (long w_row = tiitg; w_row < "),
+        "no strided one-thread-per-row loop\n{source}"
+    );
+    assert!(
+        source.contains(IDENTITY_WEIGHT_COPY),
+        "a bf16 weight stored into a bf16 tile is a raw uint4 copy\n{source}"
+    );
+    assert!(
+        !source.contains("uint4 w_vec["),
+        "the identity copy decodes nothing\n{source}"
+    );
+    assert!(
+        source.contains("= bfloat(w_regs[w_k]); }"),
+        "the guarded scalar run still converts into the bf16 tile\n{source}"
+    );
     assert!(source.contains("= bfloat(0.0f); }"), "{source}");
-    assert!(source.contains("float2x4 a_value = *((device const float2x4 *)("), "the activation loads as one float2x4\n{source}");
-    assert!(source.contains("*((threadgroup matrix<bfloat, 2, 4> *)a_dst) = matrix<bfloat, 2, 4>(a_value);"), "one bf16 store as wide as the tile type times the lanes\n{source}");
+    assert!(
+        source.contains("float2x4 a_value = *((device const float2x4 *)("),
+        "the activation loads as one float2x4\n{source}"
+    );
+    assert!(
+        source.contains(
+            "*((threadgroup matrix<bfloat, 2, 4> *)a_dst) = matrix<bfloat, 2, 4>(a_value);"
+        ),
+        "one bf16 store as wide as the tile type times the lanes\n{source}"
+    );
     let tile = TiledGemmTile::CONFIGURED;
     let act_tile_elems = tile.block_n * tile.block_k;
     let block_threads = (TILED_GEMM_NSG as u64) * SIMD_WIDTH;
@@ -12533,9 +13184,13 @@ fn router_bf16_tile_stages_weights_and_activations_with_wide_loads() {
         "for (long idx = tiitg; idx < {act_tile_elems}; idx += {block_threads}) {{\n            long a_col = idx / {};",
         tile.block_k
     );
-    assert!(!source.contains(&scalar_stage), "no strided scalar activation loop\n{source}");
+    assert!(
+        !source.contains(&scalar_stage),
+        "no strided scalar activation loop\n{source}"
+    );
     if let Ok(dir) = std::env::var("PROXIMA_STAGE_DUMP_DIR") {
-        std::fs::write(format!("{dir}/dense_router_bf16_stage.metal"), &source).expect("writes the router MSL dump");
+        std::fs::write(format!("{dir}/dense_router_bf16_stage.metal"), &source)
+            .expect("writes the router MSL dump");
     }
 }
 
@@ -12548,29 +13203,68 @@ fn dense_tile_staging_takes_the_same_wide_path_for_every_stored_weight_format() 
     {
         let (name, codec, vectors) = ("bf16", Some(Codec::BFloat16), "uint4 w_vec[2];");
         let (bound, weight_node) = router_shaped_op(512, 2048, 256);
-        let packed: BTreeMap<_, _> = codec.map(|codec| (weight_node, codec)).into_iter().collect();
-        let policy = NumericPolicy::llama_relaxed().with_epilogue_sources(true).with_input_rounding(true);
-        let source = emit(&bound, &packed, policy).expect("router emits").source;
-        assert!(source.contains("long w_row = tiitg / 2;"), "{name}\n{source}");
-        assert!(!source.contains(vectors), "{name}: a same-format weight decodes nothing\n{source}");
+        let bound = codec.map_or_else(
+            || bound.clone(),
+            |codec| reading_packed(bound.clone(), weight_node, codec),
+        );
+        let policy = NumericPolicy::llama_relaxed()
+            .with_epilogue_sources(true)
+            .with_input_rounding(true);
+        let source = emit(&bound, policy).expect("router emits").source;
+        assert!(
+            source.contains("long w_row = tiitg / 2;"),
+            "{name}\n{source}"
+        );
+        assert!(
+            !source.contains(vectors),
+            "{name}: a same-format weight decodes nothing\n{source}"
+        );
         assert!(source.contains(IDENTITY_WEIGHT_COPY), "{name}\n{source}");
-        assert!(!source.contains("for (long w_row = tiitg; w_row < "), "{name}\n{source}");
+        assert!(
+            !source.contains("for (long w_row = tiitg; w_row < "),
+            "{name}\n{source}"
+        );
     }
 
     let plain = dense_batched_score_shaped_op_with_operand_order(512, 256, 1, 2048, true);
-    let source = emit_with_knobs(&plain, &BTreeMap::new(), NumericPolicy::llama_relaxed(), &EmitKnobs::default().with_tiled_gemm_dense(true)).expect("emits").source;
-    assert!(source.contains("w_row = tiitg / 2;") && !source.contains("uint4 w_vec["), "f32 stored weight\n{source}");
-    assert!(source.contains(IDENTITY_WEIGHT_COPY), "f32 stored weight\n{source}");
+    let source = emit_with_knobs(
+        &plain,
+        NumericPolicy::llama_relaxed(),
+        &EmitKnobs::default().with_tiled_gemm_dense(true),
+    )
+    .expect("emits")
+    .source;
+    assert!(
+        source.contains("w_row = tiitg / 2;") && !source.contains("uint4 w_vec["),
+        "f32 stored weight\n{source}"
+    );
+    assert!(
+        source.contains(IDENTITY_WEIGHT_COPY),
+        "f32 stored weight\n{source}"
+    );
     let score = dense_batched_score_shaped_op_with_operand_order(512, 256, 1, 2048, true);
-    let packed = BTreeMap::from([(score.operands()[1].0, Codec::Float16)]);
-    let source = emit_with_knobs(&score, &packed, NumericPolicy::llama_relaxed(), &EmitKnobs::default().with_tiled_gemm_dense(true)).expect("emits").source;
-    assert!(source.contains("w_row = tiitg / 2;") && source.contains("uint4 w_vec[2];"), "f16 stored weight\n{source}");
-    assert!(source.contains("w_vec[vec] = ((device const uint4 *)w_run)[vec];"), "f16 stored weight\n{source}");
+    let score = reading_packed(score.clone(), score.operands()[1].0, Codec::Float16);
+    let source = emit_with_knobs(
+        &score,
+        NumericPolicy::llama_relaxed(),
+        &EmitKnobs::default().with_tiled_gemm_dense(true),
+    )
+    .expect("emits")
+    .source;
+    assert!(
+        source.contains("w_row = tiitg / 2;") && source.contains("uint4 w_vec[2];"),
+        "f16 stored weight\n{source}"
+    );
+    assert!(
+        source.contains("w_vec[vec] = ((device const uint4 *)w_run)[vec];"),
+        "f16 stored weight\n{source}"
+    );
 }
 
 #[cfg(feature = "metal-tiled-gemm")]
 #[test]
-fn decode_call_selects_the_word_twin_on_the_weight_alignment_flag_only_where_the_layout_proves_it() {
+fn decode_call_selects_the_word_twin_on_the_weight_alignment_flag_only_where_the_layout_proves_it()
+{
     let words = tiled_decode(Codec::Iq4Xs).expect("iq4_xs has a tiled decode");
     let bytes_only = tiled_decode(Codec::Q5K).expect("q5_k has a tiled decode");
 
@@ -12581,7 +13275,11 @@ fn decode_call_selects_the_word_twin_on_the_weight_alignment_flag_only_where_the
         selected,
         "(weight_words_aligned ? iq4_xs_dequant_half16_words(blk, slot, out) : iq4_xs_dequant_half16(blk, slot, out))"
     );
-    assert!(words.word_aligned_flag_msl("weight_bytes").contains("(ulong)weight_bytes) & 3ul) == 0ul"));
+    assert!(
+        words
+            .word_aligned_flag_msl("weight_bytes")
+            .contains("(ulong)weight_bytes) & 3ul) == 0ul")
+    );
     assert!(!bytes_only.has_word_variant());
     assert!(bytes_only.word_aligned_flag_msl("weight_bytes").is_empty());
 }
@@ -12593,10 +13291,9 @@ fn uniform_expert_source_rewrites_the_scalar_read_of_every_descriptor_codec() {
         let knobs = EmitKnobs::default().with_packed_row_disable(vec![spelling.clone()]);
         let bound = gathered_matmul_op(2, 3, 4, 256);
         let weight_node = bound.operands()[0].0;
-        let packed = BTreeMap::from([(weight_node, codec)]);
+        let bound = reading_packed(bound, weight_node, codec);
         let kernel = emit_with_uniform_expert_source(
             &bound,
-            &packed,
             NumericPolicy::default(),
             &knobs,
             weight_node,
@@ -12609,9 +13306,9 @@ fn uniform_expert_source_rewrites_the_scalar_read_of_every_descriptor_codec() {
             kernel.source
         );
         assert!(
-            kernel
-                .source
-                .contains(&format!("uniform_expert_element_from_offset_{spelling}(expert_payloads")),
+            kernel.source.contains(&format!(
+                "uniform_expert_element_from_offset_{spelling}(expert_payloads"
+            )),
             "{codec:?} scalar read must fetch from the expert payload"
         );
     }
@@ -12624,18 +13321,39 @@ fn uniform_expert_source_rewrites_the_scalar_read_of_every_descriptor_codec() {
 #[test]
 fn router_dense_k_loop_is_versioned_on_hoisted_uniform_predicates() {
     let (bound, weight_node) = router_shaped_op(512, 2048, 256);
-    let packed = BTreeMap::from([(weight_node, Codec::BFloat16)]);
-    let policy = NumericPolicy::llama_relaxed().with_epilogue_sources(true).with_input_rounding(true);
-    let source = emit(&bound, &packed, policy).expect("router emits").source;
+    let bound = reading_packed(bound, weight_node, Codec::BFloat16);
+    let policy = NumericPolicy::llama_relaxed()
+        .with_epilogue_sources(true)
+        .with_input_rounding(true);
+    let source = emit(&bound, policy).expect("router emits").source;
 
-    let predicates = source.find("bool w_fast = ").expect("weight predicate is hoisted");
-    let fast_loop = source.find("if (w_fast && a_fast) {").expect("the fast loop is selected once");
-    let guarded_loop = source.find("    for (; k0 < u.reduction_total; k0 += 32) {").expect("the guarded loop resumes at k0");
-    assert!(predicates < fast_loop && fast_loop < guarded_loop, "{source}");
+    let predicates = source
+        .find("bool w_fast = ")
+        .expect("weight predicate is hoisted");
+    let fast_loop = source
+        .find("if (w_fast && a_fast) {")
+        .expect("the fast loop is selected once");
+    let guarded_loop = source
+        .find("    for (; k0 < u.reduction_total; k0 += 32) {")
+        .expect("the guarded loop resumes at k0");
+    assert!(
+        predicates < fast_loop && fast_loop < guarded_loop,
+        "{source}"
+    );
     assert!(source.contains("bool a_fast = "), "{source}");
-    assert!(source.contains("for (; k0 < k_full; k0 += 32) {"), "{source}");
-    assert_eq!(source.matches("for (int sub_k = 0;").count(), 2, "the MMA renders once per loop\n{source}");
-    assert!(!source[fast_loop..guarded_loop].contains("k0 + w_part_k +"), "the fast loop carries no k guard");
+    assert!(
+        source.contains("for (; k0 < k_full; k0 += 32) {"),
+        "{source}"
+    );
+    assert_eq!(
+        source.matches("for (int sub_k = 0;").count(),
+        2,
+        "the MMA renders once per loop\n{source}"
+    );
+    assert!(
+        !source[fast_loop..guarded_loop].contains("k0 + w_part_k +"),
+        "the fast loop carries no k guard"
+    );
 }
 
 #[cfg(any(feature = "metal-tiled-gemm", feature = "metal-grouped-gemm"))]
@@ -12653,12 +13371,22 @@ mod tiled_gemm_kernel_text_pin {
     fn assert_pinned(name: &str, source: &str) {
         let path = fixture_path(name);
         if std::env::var_os(BLESS_ENV).is_some() {
-            std::fs::create_dir_all(path.parent().expect("fixture has a directory")).expect("fixture directory is writable");
+            std::fs::create_dir_all(path.parent().expect("fixture has a directory"))
+                .expect("fixture directory is writable");
             std::fs::write(&path, source).expect("fixture is writable");
         }
-        let pinned = std::fs::read_to_string(&path).unwrap_or_else(|error| panic!("fixture {} is readable: {error}", path.display()));
-        let first_difference = source.lines().zip(pinned.lines()).position(|(got, want)| got != want);
-        assert!(source == pinned, "{name}: first differing line {first_difference:?}, lengths {} vs {}", source.len(), pinned.len());
+        let pinned = std::fs::read_to_string(&path)
+            .unwrap_or_else(|error| panic!("fixture {} is readable: {error}", path.display()));
+        let first_difference = source
+            .lines()
+            .zip(pinned.lines())
+            .position(|(got, want)| got != want);
+        assert!(
+            source == pinned,
+            "{name}: first differing line {first_difference:?}, lengths {} vs {}",
+            source.len(),
+            pinned.len()
+        );
     }
 
     /// The first codec of each decode class the tiled stager reads: the flat scalar array already
@@ -12667,9 +13395,13 @@ mod tiled_gemm_kernel_text_pin {
         let target = default_dequant_target();
         let mut classes = BTreeMap::new();
         for codec in Codec::ALL {
-            let Some(decode) = tiled_decode(codec) else { continue };
+            let Some(decode) = tiled_decode(codec) else {
+                continue;
+            };
             let class = match decode.source {
-                DecodeSource::Scalar(stored) if stored.same_format(&target) => "scalar_weight".to_string(),
+                DecodeSource::Scalar(stored) if stored.same_format(&target) => {
+                    "scalar_weight".to_string()
+                }
                 DecodeSource::Scalar(_) => continue,
                 _ => format!("block{}", decode.block_elements),
             };
@@ -12683,8 +13415,14 @@ mod tiled_gemm_kernel_text_pin {
         [
             ("mm_layout", EmitKnobs::default()),
             ("reach64", EmitKnobs::default().with_coord_index32(false)),
-            ("wide_staging", EmitKnobs::default().with_tiled_gemm_mm_layout(false)),
-            ("row_major_staging", EmitKnobs::default().with_tiled_gemm_wide_weight_stage(false)),
+            (
+                "wide_staging",
+                EmitKnobs::default().with_tiled_gemm_mm_layout(false),
+            ),
+            (
+                "row_major_staging",
+                EmitKnobs::default().with_tiled_gemm_wide_weight_stage(false),
+            ),
         ]
     }
 
@@ -12695,9 +13433,14 @@ mod tiled_gemm_kernel_text_pin {
         let mut pinned = 0;
         for (class, codec) in decode_classes() {
             for (schedule, knobs) in tiled_schedules() {
-                let packed = BTreeMap::from([(weight_node, codec)]);
-                let source = emit_with_knobs(&bound, &packed, NumericPolicy::default(), &knobs).expect("tiled kernel emits").source;
-                assert!(source.contains("weight_tile"), "{class} {schedule} did not take the tiled path:\n{source}");
+                let bound = reading_packed(bound.clone(), weight_node, codec);
+                let source = emit_with_knobs(&bound, NumericPolicy::default(), &knobs)
+                    .expect("tiled kernel emits")
+                    .source;
+                assert!(
+                    source.contains("weight_tile"),
+                    "{class} {schedule} did not take the tiled path:\n{source}"
+                );
                 assert_pinned(&format!("{class}_{schedule}"), &source);
                 pinned += 1;
             }
@@ -12717,8 +13460,8 @@ mod tiled_gemm_kernel_text_pin {
         let policy = NumericPolicy::bit_exact().with_input_rounding(true);
         let mut pinned = 0;
         for (class, codec) in decode_classes() {
-            let packed = BTreeMap::from([(bound.operands()[0].0, codec)]);
-            let source = emit_with_knobs(&bound, &packed, policy, &knobs)
+            let bound = reading_packed(bound.clone(), bound.operands()[0].0, codec);
+            let source = emit_with_knobs(&bound, policy, &knobs)
                 .expect("grouped kernel emits").source;
             assert!(source.contains("weight_tile"), "{class} did not take the grouped path:\n{source}");
             assert_pinned(&format!("grouped_{class}"), &source);

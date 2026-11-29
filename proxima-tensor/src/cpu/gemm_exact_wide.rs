@@ -171,7 +171,7 @@ pub(super) fn matmul_exact_into_positions(
     Some(matmul_units_to_positions(rows, positions, unit_rows, k, (workers, session), output, run_unit))
 }
 
-fn codec_shape(codec: Codec) -> Option<(usize, usize, DecodeBlock)> {
+pub(super) fn codec_shape(codec: Codec) -> Option<(usize, usize, DecodeBlock)> {
     match codec {
         Codec::Q4K => Some((Q4K_BLOCK_BYTES, Q4K_BLOCK_ELEMENTS, dequantize_block_q4_k)),
         Codec::Q6K => Some((Q6K_BLOCK_BYTES, Q4K_BLOCK_ELEMENTS, dequantize_block_q6_k)),
@@ -218,12 +218,6 @@ mod tests {
         let codecs = [(Codec::Q4K, 256usize), (Codec::Q6K, 256), (Codec::Q5_0, 32), (Codec::Q8_0, 32)];
         let shapes = [(1usize, 2usize), (3, 5), (2, 4), (5, 7), (16, 33), (17, 66), (9, 129)];
         for (codec, block_elements) in codecs {
-            let dot = match codec {
-                Codec::Q4K => dot_q4k_f32,
-                Codec::Q6K => dot_q6k_f32,
-                Codec::Q5_0 => dot_q5_0_f32,
-                _ => dot_q8_0_f32,
-            };
             for (rows, positions) in shapes {
                 let blocks = if block_elements == 256 { 3 } else { 24 };
                 let k = blocks * block_elements;
@@ -240,11 +234,16 @@ mod tests {
                 let row_bytes = weights.len() / rows;
                 for row in 0..rows {
                     for position in 0..positions {
-                        let expected = dot(
+                        let plan = proxima_numeric::DecodePlan::new(&codec, |_| true)
+                            .expect("the codec lowers to a plan");
+                        let expected = fused_decode_rows(
+                            &plan,
                             &weights[row * row_bytes..(row + 1) * row_bytes],
+                            1,
                             &activation[position * k..(position + 1) * k],
+                            1,
                         )
-                        .expect("per-position kernel runs");
+                        .expect("per-position kernel runs")[0];
                         assert_eq!(
                             transposed[position * rows + row].to_bits(),
                             expected.to_bits(),

@@ -154,13 +154,9 @@ fn is_masked(mask: u64, changed_symbols: u64) -> bool {
 }
 
 fn operand_ids(
-    operands: &[(
-        NodeId,
-        super::types_layout_boundop::Layout,
-        Option<super::types_layout_boundop::Lookup>,
-    )],
+    operands: &[super::types_layout_boundop::BoundOperand],
 ) -> Vec<NodeId> {
-    operands.iter().map(|(node, _, _)| *node).collect()
+    operands.iter().map(|(node, _, _, _)| *node).collect()
 }
 
 fn step_ops(body: &ComposedBody) -> Vec<ScalarOp> {
@@ -546,7 +542,7 @@ mod tests {
             .iter()
             .map(|op| {
                 let mut mask = aggregate(op.node);
-                for (node, _, _) in op.all_read_sources() {
+                for (node, _, _, _) in op.all_read_sources() {
                     mask |= aggregate(*node);
                 }
                 if let BoundOpKind::Reduce {

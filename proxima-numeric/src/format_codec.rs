@@ -31,13 +31,13 @@ use core::mem::MaybeUninit;
 
 use crate::block_codec::{BlockDecodeFn, BlockEncodeFn, BlockRuledEncodeFn, DecodeFn, EncodeFn, is_float_rule};
 use crate::block_layout::BlockLayout;
-use crate::decode::decode_block;
+use crate::decode::decode_blocks;
 use crate::encode::{encode_rule_blocks, reach as code_reach};
 use crate::encode_rule::{EncodeRule, ScaleRounding, ScaleStatistic};
 use crate::error::NumericError;
 use crate::float_layout::{FloatLayout, named_layout_table};
 use crate::float_layout_codec::{
-    SOURCE_LAYOUT, decode_body, dispatch_named_layout, element_bytes, encode_body, is_storable,
+    SOURCE_LAYOUT, decode_body, dispatch_named_layout, element_bytes, encode_body, is_storable, storage_unit,
 };
 use crate::format::NumericFormat;
 
@@ -105,11 +105,11 @@ pub struct FormatCodec {
 }
 
 impl FormatCodec {
-    pub(crate) const fn scalar_table(encode: Option<EncodeFn>, decode: DecodeFn, block_bytes: usize) -> Self {
+    pub(crate) const fn scalar_table(encode: Option<EncodeFn>, decode: DecodeFn, unit: (usize, usize)) -> Self {
         Self {
             route: Route::Scalar { encode, decode },
-            elements: 1,
-            block_bytes,
+            elements: unit.0,
+            block_bytes: unit.1,
             format: UNNAMED,
         }
     }
@@ -160,12 +160,12 @@ impl FormatCodec {
                         slot.write(value);
                     });
                 },
-                element_bytes(&NAMED),
+                storage_unit(&NAMED),
             )),
             else is_storable(layout).then(|| Self {
                 route: Route::Layout(*layout),
-                elements: 1,
-                block_bytes: element_bytes(layout),
+                elements: storage_unit(layout).0,
+                block_bytes: storage_unit(layout).1,
                 format: UNNAMED,
             }),
         ));
@@ -303,7 +303,9 @@ impl FormatCodec {
         // width cannot wrap
         match &self.route {
             Route::Scalar { encode: Some(run), .. } => {
-                let bytes = values.len() * self.block_bytes;
+                let Some(bytes) = self.packed_len(values.len()) else {
+                    return Err(self.encode_fault(values.len(), out.len()));
+                };
                 let Some(window) = out.get_mut(..bytes) else {
                     return Err(self.encode_fault(values.len(), out.len()));
                 };
@@ -357,7 +359,7 @@ impl FormatCodec {
         let mut staged = [0.0f32; MAX_CODED_ELEMENTS as usize];
         let elements = self.elements;
         for (block, slots) in window.chunks_exact(self.block_bytes).zip(out.chunks_exact_mut(elements)) {
-            decode_block(&format, block, &mut staged[..elements])?;
+            decode_blocks(&format, block, &mut staged[..elements])?;
             for (slot, value) in slots.iter_mut().zip(&staged) {
                 slot.write(*value);
             }
@@ -387,7 +389,9 @@ impl FormatCodec {
     #[inline(never)]
     fn encode_layout(&self, layout: &FloatLayout, values: &[f32], out: &mut [u8]) -> Result<usize, NumericError> {
         // a layout is a scalar of at most four bytes, so the product cannot wrap
-        let bytes = values.len() * self.block_bytes;
+        let Some(bytes) = self.packed_len(values.len()) else {
+            return Err(self.encode_fault(values.len(), out.len()));
+        };
         let Some(window) = out.get_mut(..bytes) else {
             return Err(self.encode_fault(values.len(), out.len()));
         };
@@ -410,7 +414,9 @@ impl FormatCodec {
     pub fn decode(&self, data: &[u8], out: &mut [MaybeUninit<f32>]) -> Result<usize, NumericError> {
         match &self.route {
             Route::Scalar { decode, .. } => {
-                let bytes = out.len() * self.block_bytes;
+                let Some(bytes) = self.packed_len(out.len()) else {
+                    return Err(self.decode_fault(data.len(), out.len()));
+                };
                 let Some(window) = data.get(..bytes) else {
                     return Err(self.decode_fault(data.len(), out.len()));
                 };
@@ -440,7 +446,9 @@ impl FormatCodec {
     #[inline(never)]
     fn decode_layout_general(&self, layout: &FloatLayout, data: &[u8], out: &mut [MaybeUninit<f32>]) -> Result<usize, NumericError> {
         // a layout is a scalar of at most four bytes, so the product cannot wrap
-        let bytes = out.len() * self.block_bytes;
+        let Some(bytes) = self.packed_len(out.len()) else {
+            return Err(self.decode_fault(data.len(), out.len()));
+        };
         let Some(window) = data.get(..bytes) else {
             return Err(self.decode_fault(data.len(), out.len()));
         };
@@ -537,7 +545,7 @@ mod tests {
 
     #[test]
     fn resolved_codec_matches_encode_blocks_bit_for_bit_for_every_named_scalar() {
-        let values = kv_values(4099);
+        let values = kv_values(4100);
         for layout in [
             FloatLayout::BF32,
             FloatLayout::F16,
@@ -550,7 +558,7 @@ mod tests {
         ] {
             let format = NumericFormat::Scalar(layout);
             let codec = FormatCodec::scalar(&layout).expect("a named layout resolves");
-            let mut expected = vec![0u8; values.len() * codec.block_bytes()];
+            let mut expected = vec![0u8; codec.packed_len(values.len()).expect("whole units")];
             let mut resolved = vec![0u8; expected.len()];
 
             encode_blocks(&format, &values, &mut expected).expect("encode_blocks encodes");
@@ -578,7 +586,7 @@ mod tests {
 
     #[test]
     fn a_layout_with_no_name_resolves_to_the_same_bytes_as_its_named_spelling() {
-        let values = kv_values(4099);
+        let values = kv_values(4100);
         let unnamed = FloatLayout {
             bias_override: Some(FloatLayout::F16.bias()),
             ..FloatLayout::F16

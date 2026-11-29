@@ -1,10 +1,11 @@
 //! Tensor-core prefill GEMM for packed weights: `mma.sync.m16n8k8` (sm_75).
 //!
-//! A packed codec stores `value = scale * q - minimum` with `q` a small
-//! integer, so `q` is exact in fp16 and the per-block `scale`/`minimum` stay
-//! outside the multiply-accumulate. Each 16-element half-stage accumulates
-//! `sum(q * activation)` into a scratch fragment that is folded into the f32
-//! accumulator as `scale * scratch - minimum * activation_sum`. The activation
+//! A packed format stores `value = scale * level + term` with `level` a small
+//! integer, so `level` is exact in fp16 when `proxima_numeric::level_exact_in` holds and the
+//! per-run `scale`/`term` stay outside the multiply-accumulate. Each 16-element half-stage
+//! accumulates `sum(level * activation)` into a scratch fragment that is folded into the f32
+//! accumulator as `scale * scratch + term * activation_sum`. A format whose level the operand
+//! cannot hold takes the decoded value split into a high and a low half. The activation
 //! is split into an fp16 high and low part so the product keeps f32 accuracy.
 //! The integer-times-scale split is the idea behind llama.cpp's MMQ kernels
 //! (ggml-cuda/mmq.cuh); this body was written from the codec layouts in
@@ -15,10 +16,12 @@ use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
-use proxima_numeric::{DType, NumericPolicy};
+use proxima_numeric::NumericFormat::{self, Scalar};
+use proxima_numeric::{DType, NumericPolicy, NumericRewrite, admit, level_exact_in};
 use proxima_tensor::{
     BoundOp, BoundOpKind, ContractionForm, ContractionLimits, Executes, Form, Keep,
-    ProductContraction, ReduceInit, ScalarOp, contraction_form, unit_batched_product_contraction,
+    ProductContraction, ReduceInit, ScalarOp, contraction_form, granted_limits,
+    unit_batched_product_contraction,
 };
 
 use super::grouped_gemm::{GroupedRoute, push_grouped_tile_origin};
@@ -26,13 +29,11 @@ use super::int8_gemm::{
     INT8_FEATURE_TILE, INT8_TOKEN_TILE, Int8Gemm, int8_gemm_plan, push_int8_gemm_body,
 };
 use super::{
-    Codec, EmitError, PQ2_0_BLOCK_BYTES, PQ2_0_BLOCK_ELEMENTS, Q1_0_BLOCK_BYTES,
-    Q1_0_BLOCK_ELEMENTS, Q2_0_BLOCK_BYTES, Q2_0_BLOCK_ELEMENTS, Q4_0_BLOCK_BYTES,
-    Q4_0_BLOCK_ELEMENTS, Q4K_BLOCK_BYTES, Q4K_BLOCK_ELEMENTS, Q5_0_BLOCK_BYTES,
-    Q5_0_BLOCK_ELEMENTS, Q5K_BLOCK_BYTES, Q6K_BLOCK_BYTES, Q8_0_BLOCK_BYTES, Q8_0_BLOCK_ELEMENTS,
-    Target, flat_packed_rows, packed_reduction_in_order, push_reduce_epilogue_write,
-    reduce_is_cooperative, reduction_dims,
+    Codec, EmitError, Target, flat_packed_rows, packed_accessor_name, packed_reduction_in_order,
+    push_reduce_epilogue_write, reduction_dims,
 };
+use crate::backend::cuda::dialect::Cuda;
+use crate::render::{self, HardwareScalar, RunLevelOutputs};
 
 pub(super) const FEATURE_TILE: usize = 64;
 pub(super) const TOKEN_TILE: usize = 128;
@@ -43,18 +44,38 @@ const _: () = assert!(WARP_TILES == 8 && WARP_TOKENS == 64 && ACT_REPS == 2);
 pub(super) const GEMM_THREADS: u64 = 256;
 const STAGE_K: usize = 32;
 const WHOLE_SEGMENT: u64 = 8;
-/// A weight row starts on a block boundary of the widest decoded block (the super-block codecs).
-const WEIGHT_BASE_ALIGNMENT: i64 = Q4K_BLOCK_ELEMENTS as i64;
 const STAGE_PAD: usize = 40;
+/// Elements one thread stages per segment, the run `render::run` decodes for it.
+const SEGMENT: u16 = 8;
+/// Elements one scale, one min and one activation sum cover in the tile: a half-stage.
+const HALF_STAGE: u16 = 16;
+/// Bytes of one staged element: the tile's shared fragments are 16-bit halves.
+const STAGED_ELEMENT_BYTES: u16 = 2;
+const RUN_NAME: &str = "mma_run";
+
+/// How the tile reads its weight into the half fragments the multiply takes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Staging {
+    /// The stored element already is the device's mma operand: copied, never decoded.
+    Raw,
+    /// Integer levels exact in the operand (`proxima_numeric::level_exact_in`): the scale and the
+    /// min term stay outside the multiply-accumulate.
+    Levels,
+    /// The decoded value, split into an operand high part and a low part so the product keeps f32
+    /// accuracy at the cost of a second multiply.
+    Values,
+}
 
 /// The structure a packed matmul must have for the tensor-core body: which
 /// operand is the packed weight and which output positions it owns.
 pub(super) struct MmaGemm {
+    pub(super) target: Target,
     pub(super) weight: usize,
     pub(super) activation: usize,
     pub(super) codec: Codec,
-    /// The weight is an unpacked float operand, staged as an f16 high part plus an f16 low part
-    /// so the product keeps f32 accuracy; `codec` then only names the f16 staging granule.
+    pub(super) staging: Staging,
+    /// The weight is an unpacked float operand read straight from its buffer; `codec` then only
+    /// names the staging granule.
     pub(super) plain_weight: bool,
     pub(super) single_activation: bool,
     pub(super) int8: Option<Int8Gemm>,
@@ -62,72 +83,56 @@ pub(super) struct MmaGemm {
     pub(super) token_positions: Vec<usize>,
 }
 
-struct CodecShape {
-    decode: &'static str,
-    block_bytes: usize,
-    block_elements: usize,
-    has_minimum: bool,
-    /// the format is a scalar with no block scale, so the decoded weight already is the value
-    unit_scale: bool,
+impl MmaGemm {
+    fn decodes_packed_runs(&self) -> bool {
+        self.int8.is_none() && !self.plain_weight && !matches!(self.codec, Scalar(_))
+    }
 }
 
-fn codec_shape(codec: Codec) -> Option<CodecShape> {
-    let (decode, block_bytes, block_elements, has_minimum) = match codec {
-        Codec::Q8_0 => (
-            "mma_decode_q8_0",
-            Q8_0_BLOCK_BYTES,
-            Q8_0_BLOCK_ELEMENTS,
-            false,
-        ),
-        Codec::Q4_0 => (
-            "mma_decode_q4_0",
-            Q4_0_BLOCK_BYTES,
-            Q4_0_BLOCK_ELEMENTS,
-            false,
-        ),
-        Codec::Q5_0 => (
-            "mma_decode_q5_0",
-            Q5_0_BLOCK_BYTES,
-            Q5_0_BLOCK_ELEMENTS,
-            false,
-        ),
-        Codec::Q4K => ("mma_decode_q4k", Q4K_BLOCK_BYTES, Q4K_BLOCK_ELEMENTS, true),
-        Codec::Q5K => ("mma_decode_q5k", Q5K_BLOCK_BYTES, Q4K_BLOCK_ELEMENTS, true),
-        Codec::Q6K => ("mma_decode_q6k", Q6K_BLOCK_BYTES, Q4K_BLOCK_ELEMENTS, false),
-        Codec::Q1_0 => (
-            "mma_decode_q1_0",
-            Q1_0_BLOCK_BYTES,
-            Q1_0_BLOCK_ELEMENTS,
-            false,
-        ),
-        Codec::Q2_0 => (
-            "mma_decode_q2_0",
-            Q2_0_BLOCK_BYTES,
-            Q2_0_BLOCK_ELEMENTS,
-            false,
-        ),
-        Codec::Pq2_0 => (
-            "mma_decode_q2_0",
-            PQ2_0_BLOCK_BYTES,
-            PQ2_0_BLOCK_ELEMENTS,
-            false,
-        ),
-        Codec::Float16 => ("mma_decode_f16", 2, 1, false),
-        _ => return None,
-    };
-    Some(CodecShape {
-        decode,
-        block_bytes,
-        block_elements,
-        has_minimum,
-        unit_scale: codec.scale().is_none(),
-    })
-}
-
-/// Whether the tensor-core gemm decodes a weight of this codec.
+/// Whether the tensor-core gemm stages a weight of `format` under `grant`, read from the
+/// description alone: the tiled contraction is granted, and the weight is a scalar the lowering
+/// renders or a packed format whose [`HALF_STAGE`]-element run stays inside one scale unit and one
+/// sub-block (`render::run_admits`) under a grant of the packed position tiling.
 #[must_use]
-pub fn is_mma_weight(codec: Codec) -> bool {
-    codec_shape(codec).is_some()
+pub fn mma_admits(format: &NumericFormat, grant: &Executes) -> bool {
+    grant.forms.contains(Form::TiledContraction)
+        && match format {
+            Scalar(_) => render::lowers(format),
+            _ => {
+                grant.forms.contains(Form::PositionTiledPacked)
+                    && render::run_admits(format, HALF_STAGE)
+            }
+        }
+}
+
+/// Which route stages `format`, read against the device's mma operand (target data): a scalar equal
+/// to the operand is copied, a block whose levels the operand holds exactly keeps its scale outside
+/// the multiply, anything else is decoded and split.
+fn staging_for(format: &NumericFormat, operand: Option<&NumericFormat>) -> Staging {
+    let stored_as_operand = operand == Some(format)
+        && format.packed_bytes() == STAGED_ELEMENT_BYTES * format.packed_elements();
+    if stored_as_operand && matches!(format, Scalar(_)) {
+        Staging::Raw
+    } else if operand.is_some_and(|operand| level_exact_in(format, operand)) {
+        Staging::Levels
+    } else {
+        Staging::Values
+    }
+}
+
+/// Elements a weight row's base must be a multiple of: whole blocks of the format and whole stages.
+fn weight_alignment(format: &NumericFormat) -> i64 {
+    let unit = i64::from(format.packed_elements()).max(1);
+    let stage = STAGE_K as i64;
+    let (mut high, mut low) = (unit.max(stage), unit.min(stage));
+    while low > 0 {
+        (high, low) = (low, high % low);
+    }
+    unit / high * stage
+}
+
+fn bytes_per_element(format: &NumericFormat) -> u16 {
+    format.packed_bytes() / format.packed_elements().max(1)
 }
 
 /// The contraction grant of the tensor-core path, shared by `mma_gemm_plan` and `crate::cuda::executes`.
@@ -139,6 +144,7 @@ pub(super) const fn mma_contraction_grant(base: Executes) -> Executes {
 /// What the grouped emitter plans against: the tiled grant plus [`Form::GroupedContraction`] at `[contraction] grouped_min_tokens`.
 pub(super) const fn grouped_contraction_grant(base: Executes) -> Executes {
     base.with(Form::TiledContraction)
+        .with(Form::PositionTiledPacked)
         .with(Form::GroupedContraction)
         .with_contraction(ContractionLimits {
             tiled_min_tokens: crate::sized::CUDA_TILED_CONTRACTION_MIN_TOKENS,
@@ -149,21 +155,25 @@ pub(super) const fn grouped_contraction_grant(base: Executes) -> Executes {
 /// `Some` when this reduce is a plain `weight * activation` sum with more than
 /// one token row. A single token row keeps the matvec body.
 pub(super) fn mma_gemm_plan(
+    target: Target,
     resolved: &BoundOp,
     quantized: &[Option<Codec>],
     numeric_policy: NumericPolicy,
+    grant: &Executes,
 ) -> Option<MmaGemm> {
     mma_gemm_plan_for(
+        target,
         resolved,
         quantized,
         numeric_policy,
-        &mma_contraction_grant(Executes::BASE),
+        grant,
         ContractionForm::Tiled,
     )
 }
 
 /// [`mma_gemm_plan`] for the contraction `form` that `grant` decides for this op.
 pub(super) fn mma_gemm_plan_for(
+    target: Target,
     resolved: &BoundOp,
     quantized: &[Option<Codec>],
     numeric_policy: NumericPolicy,
@@ -189,18 +199,26 @@ pub(super) fn mma_gemm_plan_for(
         Some((weight, codec, prequantized)) => (weight, codec, prequantized, false),
         None if form == ContractionForm::Tiled && first.is_none() && second.is_none() => {
             let weight = plain_weight_slot(resolved, output_axes)?;
-            (weight, Target::CUDA.mma_operand_codec()?, None, true)
+            (weight, target.mma_operand_codec()?, None, true)
         }
         None => return None,
     };
     let mut weights_only = [*first, *second];
     weights_only[1 - weight] = None;
     let quantized = &weights_only[..];
-    let shape = codec_shape(codec)?;
+    if !plain_weight && !mma_admits(&codec, grant) {
+        return None;
+    }
+    let operand = target.mma_operand_codec();
+    let staging = if plain_weight {
+        Staging::Values
+    } else {
+        staging_for(&codec, operand.as_ref())
+    };
     let activation = 1 - weight;
     let contraction = unit_batched_product_contraction(resolved, weight)?;
     let weight_layout = &operands[weight].1;
-    let reduction_granule = if shape.block_elements == 1 {
+    let reduction_granule = if codec.packed_elements() == 1 {
         WHOLE_SEGMENT
     } else {
         STAGE_K as u64
@@ -211,12 +229,12 @@ pub(super) fn mma_gemm_plan_for(
         && (form == ContractionForm::Tiled
             || (contraction.gathered_operands == 1 && contraction.weight_gathered))
         && flat_packed_rows(resolved, quantized)
-        && reduce_is_cooperative(resolved, quantized, numeric_policy)
+        && resolved.reduce_folds_as_tree
         && !reduction_dims(resolved, output_axes).is_empty()
         && contraction
             .reduction_extent
             .is_multiple_of(reduction_granule)
-        && weight_layout.base.rem_euclid(WEIGHT_BASE_ALIGNMENT) == 0;
+        && weight_layout.base.rem_euclid(weight_alignment(&codec)) == 0;
     if !eligible {
         return None;
     }
@@ -227,28 +245,28 @@ pub(super) fn mma_gemm_plan_for(
         token_positions,
         ..
     } = contraction;
-    let int8 = int8_gemm_plan(
-        Target::CUDA,
-        resolved,
-        codec,
-        numeric_policy,
-        activation_layout,
-        output_axes,
-        prequantized,
-    );
+    let int8 = granted_limits(numeric_policy, grant).and_then(|_| {
+        int8_gemm_plan(
+            target,
+            resolved,
+            codec,
+            activation_layout,
+            output_axes,
+            prequantized,
+        )
+    });
     let served = prequantized.is_none() || int8.is_some();
     let tiled_form = form == ContractionForm::Tiled;
     let several_tokens = tiled || (tiled_form && prequantized.is_some());
     (served && !feature_positions.is_empty() && !token_positions.is_empty() && several_tokens)
         .then_some(MmaGemm {
+            target,
             weight,
             activation,
             codec,
+            staging,
             plain_weight,
-            single_activation: numeric_policy.activation_quantization
-                || (numeric_policy.input_rounding
-                    && !plain_weight
-                    && Some(codec) == Target::CUDA.mma_operand_codec()),
+            single_activation: admit(numeric_policy, NumericRewrite::InputRounding).is_ok(),
             int8,
             feature_positions,
             token_positions,
@@ -343,140 +361,25 @@ __device__ __forceinline__ void mma_m16n8k8(float *c, unsigned int a0, unsigned 
 }
 "#;
 
-pub(super) const MMA_F16_HELPER: &str = r#"
-__device__ __forceinline__ void mma_decode_f16(const unsigned char *block, unsigned int within, __half2 *out, float *scale, float *minimum) {
-    *scale = 1.0f;
-    *minimum = 0.0f;
-    *(uint4 *)out = *(const uint4 *)block;
-}
-"#;
-
-pub(super) const MMA_GEMM_HELPERS: &str = r#"
-__device__ __forceinline__ float mma_half_scale(const unsigned char *bytes) {
-    return __half2float(__ushort_as_half((unsigned short)((unsigned int)bytes[0] | ((unsigned int)bytes[1] << 8))));
-}
-__device__ __forceinline__ __half2 mma_pair(int low, int high) {
-    return __halves2half2(__int2half_rn(low), __int2half_rn(high));
-}
-__device__ __forceinline__ void mma_decode_q8_0(const unsigned char *block, unsigned int within, __half2 *out, float *scale, float *minimum) {
-    *scale = mma_half_scale(block);
-    *minimum = 0.0f;
-    const signed char *quants = (const signed char *)(block + 2u + within);
-    #pragma unroll
-    for (int pair = 0; pair < 4; pair++) { out[pair] = mma_pair((int)quants[2 * pair], (int)quants[2 * pair + 1]); }
-}
-__device__ __forceinline__ void mma_decode_q4_0(const unsigned char *block, unsigned int within, __half2 *out, float *scale, float *minimum) {
-    *scale = mma_half_scale(block);
-    *minimum = 0.0f;
-    const unsigned char *bytes = block + 2u + (within & 15u);
-    bool high = within >= 16u;
-    #pragma unroll
-    for (int pair = 0; pair < 4; pair++) {
-        unsigned int low_byte = bytes[2 * pair];
-        unsigned int high_byte = bytes[2 * pair + 1];
-        int low_q = (int)(high ? (low_byte >> 4u) : (low_byte & 0x0Fu)) - 8;
-        int high_q = (int)(high ? (high_byte >> 4u) : (high_byte & 0x0Fu)) - 8;
-        out[pair] = mma_pair(low_q, high_q);
+/// The `render::run` functions the tile calls to decode one thread's [`SEGMENT`] elements, for a
+/// plan that stages a packed weight by levels or values; nothing for a raw or scalar weight, whose
+/// accessor the kernel preamble already carries.
+pub(super) fn push_mma_runs(source: &mut String, plan: &MmaGemm) -> Result<(), EmitError> {
+    if !plan.decodes_packed_runs() || plan.staging == Staging::Raw {
+        return Ok(());
     }
+    let dialect = Cuda {
+        target: plan.target,
+    };
+    let wide = HardwareScalar::widest(&dialect).ok_or(EmitError::CudaLayoutRefused {
+        refusal: render::Refusal::NoWideScalar,
+    })?;
+    let text = render::run(&dialect, wide, &plan.codec, "block", RUN_NAME, SEGMENT)
+        .map_err(|refusal| EmitError::CudaLayoutRefused { refusal })?;
+    source.push_str(&text);
+    source.push('\n');
+    Ok(())
 }
-__device__ __forceinline__ int mma_q5_0_level(const unsigned char *block, unsigned int qh, unsigned int index) {
-    bool high_half = index >= 16u;
-    unsigned int local = high_half ? (index - 16u) : index;
-    unsigned int byte = (unsigned int)block[6u + local];
-    return high_half ? (int)((byte >> 4u) | ((qh >> (local + 12u)) & 0x10u)) : (int)((byte & 0x0Fu) | (((qh >> local) << 4u) & 0x10u));
-}
-__device__ __forceinline__ void mma_decode_q5_0(const unsigned char *block, unsigned int within, __half2 *out, float *scale, float *minimum) {
-    *scale = mma_half_scale(block);
-    *minimum = 0.0f;
-    unsigned int qh = (unsigned int)block[2] | ((unsigned int)block[3] << 8) | ((unsigned int)block[4] << 16) | ((unsigned int)block[5] << 24);
-    #pragma unroll
-    for (int pair = 0; pair < 4; pair++) {
-        out[pair] = mma_pair(mma_q5_0_level(block, qh, within + 2 * pair) - 16, mma_q5_0_level(block, qh, within + 2 * pair + 1) - 16);
-    }
-}
-__device__ __forceinline__ void mma_decode_q4k(const unsigned char *block, unsigned int within, __half2 *out, float *scale, float *minimum) {
-    float d = mma_half_scale(block);
-    float dmin = mma_half_scale(block + 2);
-    const unsigned char *scales = block + 4;
-    const unsigned char *qs = block + 16;
-    unsigned int group = within / 64u;
-    unsigned int within_group = within % 64u;
-    bool low = within_group < 32u;
-    unsigned int sub_block = 2u * group + (low ? 0u : 1u);
-    *scale = d * (float)q4k_scale(scales, sub_block);
-    *minimum = dmin * (float)q4k_min(scales, sub_block);
-    const unsigned char *bytes = qs + group * 32u + (within_group % 32u);
-    #pragma unroll
-    for (int pair = 0; pair < 4; pair++) {
-        unsigned int low_byte = bytes[2 * pair];
-        unsigned int high_byte = bytes[2 * pair + 1];
-        out[pair] = mma_pair((int)(low ? (low_byte & 0x0Fu) : (low_byte >> 4u)), (int)(low ? (high_byte & 0x0Fu) : (high_byte >> 4u)));
-    }
-}
-__device__ __forceinline__ void mma_decode_q5k(const unsigned char *block, unsigned int within, __half2 *out, float *scale, float *minimum) {
-    float d = mma_half_scale(block);
-    float dmin = mma_half_scale(block + 2);
-    const unsigned char *scales = block + 4;
-    const unsigned char *qh = block + 16;
-    const unsigned char *qs = block + 48;
-    unsigned int chunk = within / 64u;
-    unsigned int within_chunk = within % 64u;
-    bool low = within_chunk < 32u;
-    unsigned int sub_block = 2u * chunk + (low ? 0u : 1u);
-    unsigned int offset = within_chunk % 32u;
-    *scale = d * (float)q4k_scale(scales, sub_block);
-    *minimum = dmin * (float)q4k_min(scales, sub_block);
-    unsigned int mask = low ? (1u << (2u * chunk)) : (2u << (2u * chunk));
-    int levels[8];
-    #pragma unroll
-    for (int slot = 0; slot < 8; slot++) {
-        unsigned int qs_byte = qs[chunk * 32u + offset + slot];
-        int nibble = (int)(low ? (qs_byte & 0x0Fu) : (qs_byte >> 4u));
-        levels[slot] = nibble + (((unsigned int)qh[offset + slot] & mask) != 0u ? 16 : 0);
-    }
-    #pragma unroll
-    for (int pair = 0; pair < 4; pair++) { out[pair] = mma_pair(levels[2 * pair], levels[2 * pair + 1]); }
-}
-__device__ __forceinline__ void mma_decode_q6k(const unsigned char *block, unsigned int within, __half2 *out, float *scale, float *minimum) {
-    float d = mma_half_scale(block + 208);
-    unsigned int half_index = within / 128u;
-    unsigned int local = within % 128u;
-    unsigned int l = local % 32u;
-    unsigned int lane = local / 32u;
-    const unsigned char *ql = block + half_index * 64u;
-    const unsigned char *qh = block + 128u + half_index * 32u;
-    *scale = d * (float)(signed char)block[192u + half_index * 8u + (l / 16u) + lane * 2u];
-    *minimum = 0.0f;
-    int levels[8];
-    #pragma unroll
-    for (int slot = 0; slot < 8; slot++) {
-        unsigned int ql_byte = (lane % 2u == 0u) ? ql[l + slot] : ql[l + slot + 32u];
-        unsigned int nibble = (lane < 2u) ? (ql_byte & 0x0Fu) : (ql_byte >> 4u);
-        unsigned int high2 = ((unsigned int)qh[l + slot] >> (lane * 2u)) & 0x03u;
-        levels[slot] = (int)(nibble | (high2 << 4u)) - 32;
-    }
-    #pragma unroll
-    for (int pair = 0; pair < 4; pair++) { out[pair] = mma_pair(levels[2 * pair], levels[2 * pair + 1]); }
-}
-__device__ __forceinline__ void mma_decode_q1_0(const unsigned char *block, unsigned int within, __half2 *out, float *scale, float *minimum) {
-    *scale = mma_half_scale(block);
-    *minimum = 0.0f;
-    unsigned int bits = (unsigned int)block[2u + (within >> 3u)];
-    #pragma unroll
-    for (int pair = 0; pair < 4; pair++) {
-        out[pair] = mma_pair(((bits >> (2 * pair)) & 1u) ? 1 : -1, ((bits >> (2 * pair + 1)) & 1u) ? 1 : -1);
-    }
-}
-__device__ __forceinline__ void mma_decode_q2_0(const unsigned char *block, unsigned int within, __half2 *out, float *scale, float *minimum) {
-    *scale = mma_half_scale(block);
-    *minimum = 0.0f;
-    unsigned int codes = (unsigned int)block[2u + (within >> 2u)] | ((unsigned int)block[3u + (within >> 2u)] << 8u);
-    #pragma unroll
-    for (int pair = 0; pair < 4; pair++) {
-        out[pair] = mma_pair((int)((codes >> (4 * pair)) & 3u) - 1, (int)((codes >> (4 * pair + 2)) & 3u) - 1);
-    }
-}
-"#;
 
 pub(super) fn push_mma_gemm_body(
     source: &mut String,
@@ -495,21 +398,22 @@ pub(super) fn push_mma_gemm_body(
     if let Some(int8) = &plan.int8 {
         return push_int8_gemm_body(source, resolved, plan, int8, element_type, route);
     }
-    let shape = codec_shape(plan.codec).ok_or(EmitError::CudaUnsupportedCodec {
-        node: resolved.node,
-    })?;
     let weight = plan.weight;
     let activation = plan.activation;
     let reduce_dims = reduction_dims(resolved, output_axes);
     let reduce_rank = reduce_dims.len();
-    let has_minimum = shape.has_minimum;
-    let direct = shape.unit_scale && !has_minimum && route.is_none();
-    let prefetch_weight = direct && !plan.plain_weight && plan.single_activation;
+    let levels = plan.staging == Staging::Levels;
+    let has_minimum = levels
+        && plan
+            .codec
+            .block_layout()
+            .is_some_and(|layout| layout.min.is_some());
+    let direct = !levels && route.is_none();
+    let prefetch_weight = direct && plan.staging == Staging::Raw && plan.single_activation;
     let accumulator = if direct { "acc" } else { "scratch" };
-    let (block_bytes, block_elements) = (shape.block_bytes, shape.block_elements);
-    let decode = shape.decode;
     let single = plan.single_activation;
-    let plain = plan.plain_weight;
+    let plain = plan.staging == Staging::Values;
+    let stage_weight = weight_stage_text(resolved, plan, element_type);
 
     push_tile_origin(source, plan, FEATURE_TILE, TOKEN_TILE);
     let first = if route.is_some() { "0" } else { "token_first" };
@@ -597,7 +501,7 @@ pub(super) fn push_mma_gemm_body(
     }
     if has_minimum {
         source.push_str(&format!(
-            "    __shared__ float weight_minimum[{FEATURE_TILE}][2];\n"
+            "    __shared__ float weight_term[{FEATURE_TILE}][2];\n"
         ));
         source.push_str(&format!("    __shared__ float act_sum[{TOKEN_TILE}][2];\n"));
     }
@@ -609,7 +513,7 @@ pub(super) fn push_mma_gemm_body(
 
     if prefetch_weight {
         source.push_str("    uint4 weight_next;\n");
-        push_weight_load(source, weight, &shape, "0");
+        push_weight_load(source, plan, "0");
     }
     for rep in 0..ACT_REPS {
         source.push_str(&format!("    float act_values{rep}[8];\n"));
@@ -621,7 +525,7 @@ pub(super) fn push_mma_gemm_body(
     if prefetch_weight {
         source.push_str("        *(uint4 *)&weight_q[load_row][load_segment] = weight_next;\n");
     } else {
-        source.push_str("        float scale = 0.0f, minimum = 0.0f;\n");
+        source.push_str("        float scale = 0.0f, term = 0.0f;\n");
         source.push_str("        __align__(16) __half2 weight_pairs[4];\n");
         source.push_str("        #pragma unroll\n        for (int pair = 0; pair < 4; pair++) { weight_pairs[pair] = __float2half2_rn(0.0f); }\n");
         if plain {
@@ -633,29 +537,7 @@ pub(super) fn push_mma_gemm_body(
         );
         source
             .push_str("            long long element = weight_row + stage_first + load_segment;\n");
-        if plain {
-            source.push_str(&format!(
-            "            {element_type} weight_values[8];
-            #pragma unroll
-            for (int slot = 0; slot < 8; slot++) {{ weight_values[slot] = in{weight}[element + slot]; }}
-            scale = 1.0f;
-            #pragma unroll
-            for (int pair = 0; pair < 4; pair++) {{
-                const __half high_a = __float2half_rn(weight_values[2 * pair]);
-                const __half high_b = __float2half_rn(weight_values[2 * pair + 1]);
-                weight_pairs[pair] = __halves2half2(high_a, high_b);
-                weight_low_pairs[pair] = __halves2half2(__float2half_rn(weight_values[2 * pair] - __half2float(high_a)), __float2half_rn(weight_values[2 * pair + 1] - __half2float(high_b)));
-            }}
-"
-        ));
-        } else {
-            source.push_str(&format!(
-            "            const unsigned char *block = (const unsigned char *)in{weight} + (element / {block_elements}) * {block_bytes};\n"
-        ));
-            source.push_str(&format!(
-            "            {decode}(block, (unsigned int)(element % {block_elements}), weight_pairs, &scale, &minimum);\n"
-        ));
-        }
+        source.push_str(&stage_weight);
         source.push_str("        }\n");
         source.push_str(
             "        *(uint4 *)&weight_q[load_row][load_segment] = *(const uint4 *)weight_pairs;\n",
@@ -668,7 +550,7 @@ pub(super) fn push_mma_gemm_body(
         source.push_str("        if ((load_segment & 15) == 0) {\n");
         source.push_str("            weight_scale[load_row][load_segment >> 4] = scale;\n");
         if has_minimum {
-            source.push_str("            weight_minimum[load_row][load_segment >> 4] = minimum;\n");
+            source.push_str("            weight_term[load_row][load_segment >> 4] = term;\n");
         }
         source.push_str("        }\n");
     }
@@ -761,7 +643,7 @@ pub(super) fn push_mma_gemm_body(
         "        if (stage_first + {STAGE_K} < u.reduction_total) {{\n"
     ));
     if prefetch_weight {
-        push_weight_load(source, weight, &shape, &format!("stage_first + {STAGE_K}"));
+        push_weight_load(source, plan, &format!("stage_first + {STAGE_K}"));
     }
     for rep in 0..ACT_REPS {
         push_act_load(
@@ -842,8 +724,8 @@ pub(super) fn push_mma_gemm_body(
         }
         if has_minimum {
             source.push_str(&format!(
-                "            const float minimum_low = weight_minimum[warp_feature * 16 + group][{half_index}];
-            const float minimum_high = weight_minimum[warp_feature * 16 + group + 8][{half_index}];
+                "            const float term_low = weight_term[warp_feature * 16 + group][{half_index}];
+            const float term_high = weight_term[warp_feature * 16 + group + 8][{half_index}];
 "
             ));
         }
@@ -858,10 +740,10 @@ pub(super) fn push_mma_gemm_body(
                     "                const int token_column = warp_token * {WARP_TOKENS} + {} + quad * 2;
                 const float sum_a = act_sum[token_column][{half_index}];
                 const float sum_b = act_sum[token_column + 1][{half_index}];
-                acc{tile}[0] += scale_low * scratch{tile}[0] - minimum_low * sum_a;
-                acc{tile}[1] += scale_low * scratch{tile}[1] - minimum_low * sum_b;
-                acc{tile}[2] += scale_high * scratch{tile}[2] - minimum_high * sum_a;
-                acc{tile}[3] += scale_high * scratch{tile}[3] - minimum_high * sum_b;
+                acc{tile}[0] += scale_low * scratch{tile}[0] + term_low * sum_a;
+                acc{tile}[1] += scale_low * scratch{tile}[1] + term_low * sum_b;
+                acc{tile}[2] += scale_high * scratch{tile}[2] + term_high * sum_a;
+                acc{tile}[3] += scale_high * scratch{tile}[3] + term_high * sum_b;
 ",
                     tile * 8
                 ));
@@ -922,19 +804,100 @@ pub(super) fn push_mma_gemm_body(
     )
 }
 
-fn push_weight_load(source: &mut String, weight: usize, shape: &CodecShape, stage: &str) {
-    let (block_bytes, block_elements, decode) =
-        (shape.block_bytes, shape.block_elements, shape.decode);
+fn raw_copy(plan: &MmaGemm, target: &str) -> String {
+    let (weight, bytes) = (plan.weight, bytes_per_element(&plan.codec));
+    format!(
+        "*(uint4 *){target} = *(const uint4 *)((const unsigned char *)in{weight} + element * {bytes});"
+    )
+}
+
+fn push_weight_load(source: &mut String, plan: &MmaGemm, stage: &str) {
+    let copy = raw_copy(plan, "&weight_next");
     source.push_str(&format!(
         "        weight_next = make_uint4(0u, 0u, 0u, 0u);
         if (feature_ok && {stage} + load_segment < u.reduction_total) {{
-            float prefetch_scale = 1.0f, prefetch_minimum = 0.0f;
             long long element = weight_row + {stage} + load_segment;
-            const unsigned char *block = (const unsigned char *)in{weight} + (element / {block_elements}) * {block_bytes};
-            {decode}(block, (unsigned int)(element % {block_elements}), (__half2 *)&weight_next, &prefetch_scale, &prefetch_minimum);
+            {copy}
         }}
 "
     ));
+}
+
+fn indented(text: &str) -> String {
+    text.lines()
+        .map(|line| format!("            {line}\n"))
+        .collect()
+}
+
+/// The statements that fill `weight_pairs` (and `weight_low_pairs` for a split weight) and set
+/// `scale` and `term` for the segment at `element`, by the plan's staging.
+fn weight_stage_text(resolved: &BoundOp, plan: &MmaGemm, element_type: &str) -> String {
+    let weight = plan.weight;
+    let dialect = Cuda {
+        target: plan.target,
+    };
+    let buffer = format!("in{weight}");
+    match plan.staging {
+        Staging::Raw => format!(
+            "{}            scale = 1.0f;\n",
+            indented(&raw_copy(plan, "weight_pairs"))
+        ),
+        Staging::Levels => {
+            let outputs = RunLevelOutputs {
+                levels: "weight_levels",
+                scale: "scale",
+                term: "term",
+            };
+            let call = render::run_levels_call(
+                &dialect,
+                &plan.codec,
+                &buffer,
+                "element",
+                RUN_NAME,
+                SEGMENT,
+                &outputs,
+            );
+            format!(
+                "            {element_type} weight_levels[8];\n{}            #pragma unroll\n            for (int pair = 0; pair < 4; pair++) {{ weight_pairs[pair] = __halves2half2(__float2half_rn(weight_levels[2 * pair]), __float2half_rn(weight_levels[2 * pair + 1])); }}\n",
+                indented(&call)
+            )
+        }
+        Staging::Values => {
+            let fill = if plan.plain_weight {
+                format!(
+                    "            #pragma unroll\n            for (int slot = 0; slot < 8; slot++) {{ weight_values[slot] = {buffer}[element + slot]; }}\n"
+                )
+            } else if matches!(plan.codec, Scalar(_)) {
+                let quantized = resolved.operand_formats().collect::<Vec<_>>();
+                let name = packed_accessor_name(&quantized, &plan.codec);
+                let read = render::read(&dialect, &plan.codec, &buffer, "element + slot", &name);
+                format!(
+                    "            #pragma unroll\n            for (int slot = 0; slot < 8; slot++) {{ weight_values[slot] = {read}; }}\n"
+                )
+            } else {
+                indented(&render::run_call(
+                    &dialect,
+                    &plan.codec,
+                    &buffer,
+                    "element",
+                    RUN_NAME,
+                    SEGMENT,
+                    "weight_values",
+                ))
+            };
+            format!(
+                "            {element_type} weight_values[8];\n{fill}            scale = 1.0f;
+            #pragma unroll
+            for (int pair = 0; pair < 4; pair++) {{
+                const __half high_a = __float2half_rn(weight_values[2 * pair]);
+                const __half high_b = __float2half_rn(weight_values[2 * pair + 1]);
+                weight_pairs[pair] = __halves2half2(high_a, high_b);
+                weight_low_pairs[pair] = __halves2half2(__float2half_rn(weight_values[2 * pair] - __half2float(high_a)), __float2half_rn(weight_values[2 * pair + 1] - __half2float(high_b)));
+            }}
+"
+            )
+        }
+    }
 }
 
 fn push_act_load(
