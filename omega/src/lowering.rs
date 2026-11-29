@@ -9,10 +9,13 @@ use proxima_numeric::run_plan::run_admits;
 use proxima_numeric::{NumericPolicy, NumericRewrite, admit};
 use proxima_tensor::Op;
 use proxima_tensor::{
-    BoundOp, BoundOpKind, ContractionLimits, Executes, Keep, Layout, NodeId, ReduceInit,
-    ReduceLimits, ScalarOp, StepArg, axis_ownership, contraction_form, gathered_operand_count,
-    granted_limits, is_int8_run_layout, unit_batched_product_contraction,
+    BoundOp, BoundOpKind, ContractionForm, ContractionLimits, Executes, Keep, Layout, NodeId,
+    ProductContraction, ReduceInit, ReduceLimits, ScalarOp, StepArg, axis_ownership,
+    contraction_form, dense_batched_contraction, gathered_operand_count, granted_limits,
+    is_int8_run_layout, unit_batched_product_contraction,
 };
+
+use crate::msl::layout_render::one_element_float_layout;
 
 pub(crate) mod token_split;
 
@@ -191,7 +194,35 @@ pub fn lower(ops: &mut [BoundOp], policy: NumericPolicy, executes: &Executes) {
         op.contraction_form = contraction_slot(op)
             .and_then(|slot| unit_batched_product_contraction(op, slot))
             .map(|facts| contraction_form(&facts, executes));
+        op.batched_contraction_form = dense_batched_form(op, executes);
     }
+}
+
+/// The form of the per-matrix contraction of two unpacked operands: the dense-batched reading,
+/// whose token total is the extent of its one tile token axis.
+fn dense_batched_form(op: &BoundOp, executes: &Executes) -> Option<ContractionForm> {
+    let BoundOpKind::Reduce {
+        keep: Keep::Reduce,
+        output_axes,
+        ..
+    } = &op.kind
+    else {
+        return None;
+    };
+    if op
+        .operand_formats()
+        .flatten()
+        .any(|format| one_element_float_layout(&format).is_none())
+    {
+        return None;
+    }
+    let (_, contraction) = dense_batched_contraction(op)?;
+    let token_axis = *output_axes.get(contraction.tile_token()?)?;
+    let tile = ProductContraction {
+        token_total: *op.extents.get(usize::from(token_axis))?,
+        ..contraction
+    };
+    Some(contraction_form(&tile, executes))
 }
 
 /// The weight slot of a two-operand product reduce: the packed operand, or for two unpacked
@@ -689,14 +720,20 @@ mod tests {
 
     #[cfg(feature = "metal-tiled-gemm")]
     mod contraction_form_table {
+        use proxima_numeric::DType;
         use proxima_numeric::NumericPolicy;
+        use proxima_tensor::spec::{
+            elementwise, input_leaf, non_causal_attention_heads, reduce_like, scalar_constant_like,
+        };
         use proxima_tensor::{
-            BoundOp, ContractionForm, ContractionLimits, Executes, Form, contraction_form,
-            unit_batched_product_contraction,
+            BoundOp, BoundOpKind, ContractionForm, ContractionLimits, Executes, Extent, Form,
+            NodeId, Op, ProductContraction, ReduceInit, ScalarOp, bind, contraction_form,
+            dense_batched_contraction, infer, unit_batched_product_contraction,
         };
 
         use crate::fixture_format::reading_packed;
         use crate::lowering::{Codec, lower};
+        use crate::msl::layout_render::one_element_float_layout;
         use crate::msl::tests::{gathered_matmul_op, tiled_gemm_op};
         use crate::msl::with_contraction_grants;
 
@@ -792,6 +829,138 @@ mod tests {
             assert_eq!(form("dense_prefill"), Some(ContractionForm::Tiled));
             assert_eq!(form("gathered_prefill"), Some(ContractionForm::Grouped));
             assert_eq!(form("dense_decode"), Some(ContractionForm::Rowwise));
+        }
+
+        fn dense_program(
+            dtype: DType,
+            activation: &[u32],
+            weight: &[u32],
+            maps: (&str, &str, &str),
+        ) -> Vec<Op> {
+            let mut program = Vec::new();
+            let leaf = |program: &mut Vec<Op>, shape: &[u32]| {
+                input_leaf(
+                    program,
+                    dtype,
+                    shape.iter().map(|&size| Extent::Static(size)).collect(),
+                    "x",
+                )
+            };
+            let activation = leaf(&mut program, activation);
+            let weight = leaf(&mut program, weight);
+            let product = elementwise(
+                &mut program,
+                dtype,
+                ScalarOp::Multiply,
+                &[(weight, maps.0), (activation, maps.1)],
+            )
+            .expect("product appends");
+            reduce_like(
+                &mut program,
+                ScalarOp::Add,
+                ReduceInit::Zero,
+                product,
+                &format!("{0}->{0}", maps.0.rsplit("->").next().unwrap_or_default()),
+                maps.2,
+            )
+            .expect("reduce appends");
+            program
+        }
+
+        fn attention_program(dtype: DType) -> Vec<Op> {
+            let mut program = Vec::new();
+            let mut leaf = |name: &str, shape: &[u32]| {
+                input_leaf(
+                    &mut program,
+                    dtype,
+                    shape.iter().map(|&size| Extent::Static(size)).collect(),
+                    name,
+                )
+            };
+            let (query, key, value) = (
+                leaf("q", &[3, 3, 2]),
+                leaf("k", &[5, 3, 2]),
+                leaf("v", &[5, 3, 2]),
+            );
+            let scale = scalar_constant_like(&mut program, 0.5, query).expect("scale builds");
+            non_causal_attention_heads(&mut program, &[(query, key)], value, scale, "u", "i", "d")
+                .expect("attention builds");
+            program
+        }
+
+        fn dense_batched_programs(dtype: DType) -> Vec<(&'static str, Vec<Op>)> {
+            let maps = ("ok->abok", "abk->abok", "abo->abok");
+            vec![
+                (
+                    "one activation-only token axis",
+                    dense_program(
+                        dtype,
+                        &[64, 16],
+                        &[8, 16],
+                        ("ok->tok", "tk->tok", "to->tok"),
+                    ),
+                ),
+                (
+                    "two activation-only token axes",
+                    dense_program(dtype, &[2, 3, 16], &[8, 16], maps),
+                ),
+                (
+                    "two wide activation-only token axes",
+                    dense_program(dtype, &[40, 3, 16], &[8, 16], maps),
+                ),
+                ("attention heads", attention_program(dtype)),
+            ]
+        }
+
+        fn metal_old_decision(op: &BoundOp, facts: &Executes) -> Option<ContractionForm> {
+            let (_, contraction) = dense_batched_contraction(op)?;
+            let BoundOpKind::Reduce { output_axes, .. } = &op.kind else {
+                return None;
+            };
+            let axis = output_axes[contraction.tile_token()?];
+            let tile = ProductContraction {
+                token_total: op.extents[axis as usize],
+                ..contraction
+            };
+            Some(contraction_form(&tile, facts))
+        }
+
+        #[test]
+        fn lower_writes_the_dense_batched_form_metal_decided_before() {
+            let dtype = tiled_gemm_op(1, 16, 1).dtype;
+            let low = Executes::BASE
+                .with(Form::TiledContraction)
+                .with_contraction(ContractionLimits {
+                    tiled_min_tokens: 2,
+                    grouped_min_tokens: 2,
+                });
+            let mut checked = 0;
+            let mut tiled = 0;
+            for (name, program) in dense_batched_programs(dtype) {
+                let shapes = infer(&program, &[]).expect("program infers");
+                let outputs = [NodeId((program.len() - 1) as u32)];
+                let bound = bind(&program, &shapes, &outputs, NumericPolicy::default())
+                    .expect("program binds");
+                for facts in [with_contraction_grants(Executes::BASE), low] {
+                    let mut ops = bound.clone();
+                    lower(&mut ops, NumericPolicy::default(), &facts);
+                    for op in &ops {
+                        let unpacked = op
+                            .operand_formats()
+                            .flatten()
+                            .all(|format| one_element_float_layout(&format).is_some());
+                        let expected = metal_old_decision(op, &facts).filter(|_| unpacked);
+                        assert_eq!(op.batched_contraction_form, expected, "{name}");
+                        checked += usize::from(expected.is_some());
+                        tiled += usize::from(expected == Some(ContractionForm::Tiled));
+                    }
+                }
+            }
+            assert!(
+                checked >= 8,
+                "every program lowers a dense batched form: {checked}"
+            );
+            assert!(tiled > 0, "one program reaches the tiled form: {tiled}");
         }
 
         #[test]

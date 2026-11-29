@@ -5170,11 +5170,9 @@ pub(super) fn classify_dense_batched_gemm(
             return Err(DenseBatchedGemmRejection::AxisGroupNotContiguous);
         }
         let token_extent = resolved.extents[token_axis as usize];
-        let tile = ProductContraction {
-            token_total: token_extent,
-            ..contraction
-        };
-        if contraction_form(&tile, &with_contraction_grants(Executes::BASE))
+        if resolved
+            .batched_contraction_form
+            .unwrap_or(ContractionForm::Rowwise)
             != ContractionForm::Tiled
         {
             return Err(DenseBatchedGemmRejection::TokenExtentBelowMinimum {

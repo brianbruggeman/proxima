@@ -184,6 +184,9 @@ fn as_metal_reads_the_form(ops: &mut [BoundOp]) {
         .filter(|op| op.operand_formats().all(|format| format.is_none()))
         .for_each(|op| {
             op.contraction_form = op.contraction_form.or(Some(ContractionForm::Rowwise));
+            op.batched_contraction_form = op
+                .batched_contraction_form
+                .or(Some(ContractionForm::Rowwise));
         });
 }
 

@@ -251,6 +251,11 @@ pub struct BoundOp {
     /// with a weight slot (or `lower` has not run). Written by `lower`; stale if `extents`
     /// change after `lower` ran.
     pub contraction_form: Option<ContractionForm>,
+    /// How a backend executes the per-matrix contraction of this op's two unpacked operands:
+    /// the dense-batched reading, whose token total is the extent of its tile token axis.
+    /// `None` when the op is not such a product (or `lower` has not run). Written by `lower`;
+    /// stale if `extents` change after `lower` ran.
+    pub batched_contraction_form: Option<ContractionForm>,
 }
 
 /// The resolved counterpart of [`Op`]'s `Elementwise`/`Reduce` variants —
@@ -827,6 +832,7 @@ impl BoundOp {
             staged_matvec_per_gather_slot: false,
             activation_rows_per_fold: None,
             contraction_form: None,
+            batched_contraction_form: None,
         }
     }
 
@@ -1296,6 +1302,7 @@ impl BoundOp {
             staged_matvec_per_gather_slot: self.staged_matvec_per_gather_slot,
             activation_rows_per_fold: self.activation_rows_per_fold,
             contraction_form: self.contraction_form,
+            batched_contraction_form: self.batched_contraction_form,
             ..BoundOp::new(self.node, self.dtype, extents, kind)
         }
     }

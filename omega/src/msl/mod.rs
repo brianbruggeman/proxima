@@ -91,7 +91,7 @@ use proxima_tensor::{
 };
 #[cfg(feature = "metal-tiled-gemm")]
 use proxima_tensor::{
-    ContractionForm, Executes, ProductContraction, contraction_form, dense_batched_contraction,
+    ContractionForm, ProductContraction, dense_batched_contraction,
     product_contraction,
 };
 use sub_block_assembled_matvec::{

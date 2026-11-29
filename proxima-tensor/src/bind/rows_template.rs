@@ -134,6 +134,8 @@ fn integers(bound: &BoundOp) -> Option<Vec<i128>> {
 
 fn skeleton(bound: &BoundOp) -> Option<BoundOp> {
     let mut copy = bound.clone();
+    // `lower` rewrites this form from the moved extents after every refit, so it may differ across binds
+    copy.batched_contraction_form = None;
     visit_integers(&mut copy, true, &mut |value| *value = 0, &mut |value| {
         *value = 0
     })
