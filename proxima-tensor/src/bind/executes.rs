@@ -324,6 +324,15 @@ pub struct Executes {
     /// What the cooperative-reduce decision reads; `None` adds no gate beyond the op and
     /// numeric policy, so a neutral value never reads as a device that confirmed a width.
     pub reduce: Option<ReduceLimits>,
+    /// Lanes in one SIMD group, warp or subgroup, `Some(32)` on Apple GPUs and NVIDIA parts;
+    /// `None` when the backend's probe does not know it.
+    pub wave_width: Option<u32>,
+    /// Multiprocessors the device runs blocks on, e.g. `Some(108)` on an A100; a runtime
+    /// value, so only a probe that queried the device supplies it.
+    pub multiprocessors: Option<u32>,
+    /// Bytes of operand a kernel may stage in group (shared or threadgroup) memory,
+    /// e.g. `Some(4096)` on CUDA.
+    pub stage_budget_bytes: Option<u64>,
 }
 
 impl Executes {
@@ -350,6 +359,9 @@ impl Executes {
         activation: None,
         contraction: None,
         reduce: None,
+        wave_width: None,
+        multiprocessors: None,
+        stage_budget_bytes: None,
     };
 
     /// The unfused algebra only.
@@ -359,6 +371,9 @@ impl Executes {
         activation: None,
         contraction: None,
         reduce: None,
+        wave_width: None,
+        multiprocessors: None,
+        stage_budget_bytes: None,
     };
 
     #[must_use]
@@ -369,6 +384,9 @@ impl Executes {
             activation: self.activation,
             contraction: self.contraction,
             reduce: self.reduce,
+            wave_width: self.wave_width,
+            multiprocessors: self.multiprocessors,
+            stage_budget_bytes: self.stage_budget_bytes,
         }
     }
 
@@ -380,6 +398,9 @@ impl Executes {
             activation: self.activation,
             contraction: self.contraction,
             reduce: self.reduce,
+            wave_width: self.wave_width,
+            multiprocessors: self.multiprocessors,
+            stage_budget_bytes: self.stage_budget_bytes,
         }
     }
 
@@ -392,6 +413,9 @@ impl Executes {
             activation: self.activation,
             contraction: self.contraction,
             reduce: self.reduce,
+            wave_width: self.wave_width,
+            multiprocessors: self.multiprocessors,
+            stage_budget_bytes: self.stage_budget_bytes,
         }
     }
 
@@ -405,6 +429,9 @@ impl Executes {
             activation: self.activation,
             contraction: Some(limits),
             reduce: self.reduce,
+            wave_width: self.wave_width,
+            multiprocessors: self.multiprocessors,
+            stage_budget_bytes: self.stage_budget_bytes,
         }
     }
 
@@ -417,6 +444,36 @@ impl Executes {
             activation: self.activation,
             contraction: self.contraction,
             reduce: Some(limits),
+            wave_width: self.wave_width,
+            multiprocessors: self.multiprocessors,
+            stage_budget_bytes: self.stage_budget_bytes,
+        }
+    }
+
+    /// Sets the lanes in one SIMD group, warp or subgroup; `None` leaves it unknown.
+    #[must_use]
+    pub const fn with_wave_width(self, lanes: Option<u32>) -> Self {
+        Self {
+            wave_width: lanes,
+            ..self
+        }
+    }
+
+    /// Sets the multiprocessor count a device probe returned; `None` leaves it unknown.
+    #[must_use]
+    pub const fn with_multiprocessors(self, count: Option<u32>) -> Self {
+        Self {
+            multiprocessors: count,
+            ..self
+        }
+    }
+
+    /// Sets the bytes of operand a kernel may stage in group memory; `None` leaves it unknown.
+    #[must_use]
+    pub const fn with_stage_budget_bytes(self, bytes: Option<u64>) -> Self {
+        Self {
+            stage_budget_bytes: bytes,
+            ..self
         }
     }
 
@@ -429,6 +486,9 @@ impl Executes {
             activation: Some(limits),
             contraction: self.contraction,
             reduce: self.reduce,
+            wave_width: self.wave_width,
+            multiprocessors: self.multiprocessors,
+            stage_budget_bytes: self.stage_budget_bytes,
         }
     }
 
@@ -452,6 +512,18 @@ impl Executes {
             },
             reduce: match (self.reduce, other.reduce) {
                 (Some(left), Some(right)) => Some(left.intersect(right)),
+                _ => None,
+            },
+            wave_width: match (self.wave_width, other.wave_width) {
+                (Some(left), Some(right)) => Some(if left < right { left } else { right }),
+                _ => None,
+            },
+            multiprocessors: match (self.multiprocessors, other.multiprocessors) {
+                (Some(left), Some(right)) => Some(if left < right { left } else { right }),
+                _ => None,
+            },
+            stage_budget_bytes: match (self.stage_budget_bytes, other.stage_budget_bytes) {
+                (Some(left), Some(right)) => Some(if left < right { left } else { right }),
                 _ => None,
             },
         }
@@ -540,6 +612,25 @@ mod tests {
         assert!(both.serial_only);
         let none = Executes::BASE.intersect(Executes::BASE.with_reduce(APPLE_REDUCE));
         assert_eq!(none.reduce, None);
+    }
+
+    #[test]
+    fn executes_schedule_facts_default_to_none_and_intersect_to_the_narrower_device() {
+        let wide = Executes::BASE
+            .with_wave_width(Some(64))
+            .with_multiprocessors(Some(108))
+            .with_stage_budget_bytes(Some(4096));
+        let narrow = Executes::BASE
+            .with_wave_width(Some(32))
+            .with_stage_budget_bytes(Some(2048));
+        let both = wide.intersect(narrow);
+        assert_eq!(Executes::CPU.wave_width, None);
+        assert_eq!(Executes::CPU.multiprocessors, None);
+        assert_eq!(Executes::CPU.stage_budget_bytes, None);
+        assert_ne!(Executes::BASE, wide);
+        assert_eq!(both.wave_width, Some(32));
+        assert_eq!(both.multiprocessors, None);
+        assert_eq!(both.stage_budget_bytes, Some(2048));
     }
     use crate::op::{Extent, NodeId, Op, Reduce, ReduceInit, ScalarOp, append};
     use crate::shape::infer;

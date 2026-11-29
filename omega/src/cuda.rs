@@ -4838,7 +4838,17 @@ pub fn executes(target: &Target) -> Executes {
     } else {
         base
     };
-    forms.with_memory(DeviceMemory::Separate)
+    forms
+        .with_memory(DeviceMemory::Separate)
+        .with_wave_width(u32::try_from(target.wave).ok())
+        .with_stage_budget_bytes(Some(staged_matvec::SMEM_STAGE_LIMIT_BYTES))
+}
+
+/// [`executes`] with the multiprocessor count the driver's device probe returned; a zero
+/// count is the probe's "unknown" and stays `None`.
+#[must_use]
+pub fn executes_on(target: &Target, device: EmitDevice) -> Executes {
+    executes(target).with_multiprocessors(Some(device.multiprocessors).filter(|count| *count > 0))
 }
 
 fn refusal_kind(refusal: Refusal) -> &'static str {
@@ -5033,6 +5043,31 @@ mod tests {
         );
         assert!(!executes(&Target::HIP).forms.contains(Form::Int8DotReduce));
         assert_eq!(executes(&Target::HIP).activation, None);
+    }
+
+    #[test]
+    fn executes_schedule_facts_equal_the_target_wave_staging_budget_and_probed_multiprocessors() {
+        let granted = executes_on(
+            &Target::CUDA,
+            EmitDevice {
+                multiprocessors: 108,
+            },
+        );
+
+        assert_eq!(granted.wave_width, Some(32));
+        assert_eq!(granted.multiprocessors, Some(108));
+        assert_eq!(
+            granted.stage_budget_bytes,
+            Some(staged_matvec::SMEM_STAGE_LIMIT_BYTES)
+        );
+        assert_eq!(executes(&Target::CUDA).multiprocessors, None);
+        let hip = executes_on(&Target::HIP, EmitDevice::default());
+        assert_eq!(hip.wave_width, u32::try_from(Target::HIP.wave).ok());
+        assert_eq!(hip.multiprocessors, None);
+        assert_eq!(
+            hip.stage_budget_bytes,
+            Some(staged_matvec::SMEM_STAGE_LIMIT_BYTES)
+        );
     }
 
     #[test]

@@ -18,7 +18,7 @@ use cudarc::nvrtc::Ptx;
 use proxima_tensor::Executes;
 
 use crate::cuda::target::Target;
-use crate::cuda::{CudaKernel, EmitDevice, executes as cuda_executes};
+use crate::cuda::{CudaKernel, EmitDevice, executes as cuda_executes, executes_on as cuda_executes_on};
 use crate::cuda_driver::{CachedCudaModule, CompileCounters, CudaDriverError};
 use proxima_primitives::sync::blocking::Mutex;
 use std::collections::BTreeMap;
@@ -339,7 +339,7 @@ impl GpuRuntime for CudarcRuntime {
     }
 
     fn executes(&self) -> Executes {
-        Self::cuda_grant()
+        cuda_executes_on(&Self::cuda_target(), self.device)
     }
 
     fn emit_target(&self) -> Target {

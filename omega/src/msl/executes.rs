@@ -38,7 +38,11 @@ pub fn executes() -> Executes {
             serial_below_len: crate::sized::COOPERATIVE_SERIAL_BELOW_LEN,
             serial_min_outputs: crate::sized::COOPERATIVE_SERIAL_MIN_OUTPUTS,
             serial_only: false,
-        });
+        })
+        .with_wave_width(u32::try_from(crate::sized::SIMD_WIDTH).ok())
+        .with_stage_budget_bytes(Some(
+            crate::sized::PACKED_ROW_LEVEL_STAGE_BUDGET_BYTES as u64,
+        ));
     let granted = if cfg!(feature = "metal-moe-mul-mat-id") {
         granted.with(Form::RoundBatchedReduce)
     } else {
@@ -51,5 +55,22 @@ pub fn executes() -> Executes {
     #[cfg(not(feature = "metal-tiled-gemm"))]
     {
         granted
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn metal_schedule_facts_equal_the_sized_simd_width_and_level_stage_budget() {
+        let granted = executes();
+
+        assert_eq!(granted.wave_width, Some(crate::sized::SIMD_WIDTH as u32));
+        assert_eq!(granted.multiprocessors, None);
+        assert_eq!(
+            granted.stage_budget_bytes,
+            Some(crate::sized::PACKED_ROW_LEVEL_STAGE_BUDGET_BYTES as u64)
+        );
     }
 }

@@ -44,7 +44,7 @@ fn shaped_rows(preferred: usize, output_total: u64, multiprocessors: u32) -> usi
 
 /// Below this many bytes of int8 plus scales a block stages in shared memory: the extra
 /// launch of a global pre-pass costs more than the smem it would free.
-const SMEM_STAGE_LIMIT_BYTES: u64 = 4096;
+pub(super) const SMEM_STAGE_LIMIT_BYTES: u64 = 4096;
 
 /// Global quantized-activation words are int8 groups of 32 followed by one f32 scale each.
 pub(super) fn staged_scratch_len(reduction: u64) -> usize {

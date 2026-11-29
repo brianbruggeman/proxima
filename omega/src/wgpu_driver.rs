@@ -241,13 +241,15 @@ pub fn executes() -> Executes {
 /// zero, so only the tree width and the force flag gate a fold.
 #[must_use]
 pub fn executes_for_caps(caps: &WgslCaps) -> Executes {
-    executes().with_reduce(ReduceLimits {
-        tree_width: caps.subgroup_size,
-        min_fold_len: 0,
-        serial_below_len: 0,
-        serial_min_outputs: 0,
-        serial_only: caps.force_serial_reductions,
-    })
+    executes()
+        .with_reduce(ReduceLimits {
+            tree_width: caps.subgroup_size,
+            min_fold_len: 0,
+            serial_below_len: 0,
+            serial_min_outputs: 0,
+            serial_only: caps.force_serial_reductions,
+        })
+        .with_wave_width(caps.subgroup_size)
 }
 
 fn block_node_ids(program: &[Op]) -> Vec<NodeId> {
@@ -2128,6 +2130,21 @@ mod bind_lowered_tests {
             tree_folds > 0,
             "no fixture folded as a tree under llama_relaxed, so the lowered field was never compared"
         );
+    }
+
+    #[test]
+    fn wgsl_schedule_wave_width_equals_the_adapter_subgroup_size_and_nothing_else_is_known() {
+        let caps = WgslCaps {
+            subgroup_size: Some(32),
+            ..WgslCaps::default()
+        };
+
+        let facts = executes_for_caps(&caps);
+
+        assert_eq!(facts.wave_width, caps.subgroup_size);
+        assert_eq!(facts.multiprocessors, None);
+        assert_eq!(facts.stage_budget_bytes, None);
+        assert_eq!(executes_for_caps(&WgslCaps::default()).wave_width, None);
     }
 
     #[test]
