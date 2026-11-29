@@ -382,8 +382,25 @@ fn the_captured_grouped_down_projection_narrows_to_the_recorded_32_bit_kernel() 
 fn a_grouped_down_projection_renders_the_recorded_fixtures_under_each_coordinate_setting() {
     let (bound, packed) = flint_down(256, 2048, 512);
 
-    assert_eq!(emitted(&bound, &packed, false), GROUPED_BASE);
-    assert_eq!(emitted(&bound, &packed, true), GROUPED_TIP);
+    // The captured shaders stage activations in the same layout as the weight tile.
+    let captured_tile = GroupedGemmFormats::default().weight_tile;
+    let captured_knobs = EmitKnobs::default().with_grouped_gemm_activation_tile(Some(captured_tile));
+    let captured_policy = NumericPolicy::bit_exact().with_input_rounding(true);
+    for (narrow, recorded) in [(false, GROUPED_BASE), (true, GROUPED_TIP)] {
+        let knobs = captured_knobs.clone().with_coord_index32(narrow);
+        let source = emit_with_knobs(&bound, &packed, captured_policy, &knobs)
+            .expect("captured precision kernel emits")
+            .source;
+        assert_eq!(source, recorded);
+    }
+
+    let default_base = emitted(&bound, &packed, false);
+    let default_tip = emitted(&bound, &packed, true);
+    let source_layout = GroupedGemmFormats::default().activation_source;
+    let source_stage = layout_render::hardware_stage_type(&source_layout)
+        .expect("the source layout has a Metal type");
+    assert!(default_base.contains(&format!("threadgroup {} *act_tile", source_stage.scalar)));
+    assert_eq!(narrow_tiled_gemm(&default_base), default_tip);
     assert!(cache_key(&bound, &packed).contains("_c32"));
 }
 

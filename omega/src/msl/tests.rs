@@ -12036,7 +12036,8 @@ fn activation_staging_layout_renders_the_tile_type_in_every_gemm_schedule() {
         let weight_node = bound.operands()[0].0;
         let packed = BTreeMap::from([(weight_node, Codec::Q8_0)]);
         let knobs = EmitKnobs::default().with_tiled_gemm_staging(FloatLayout::from_name(name));
-        let source = emit_with_knobs(&bound, &packed, NumericPolicy::default(), &knobs)
+        let policy = NumericPolicy::bit_exact().with_input_rounding(true);
+        let source = emit_with_knobs(&bound, &packed, policy, &knobs)
             .expect("emits")
             .source;
         assert!(
@@ -12068,7 +12069,9 @@ fn staging_pipeline_compiles() {
         let weight_node = bound.operands()[0].0;
         let packed = BTreeMap::from([(weight_node, Codec::Q8_0)]);
         let grouped_knobs = EmitKnobs::default().with_tiled_gemm_staging(FloatLayout::from_name(name));
-        let grouped = emit_with_knobs(&bound, &packed, NumericPolicy::default(), &grouped_knobs).expect("grouped emits");
+        let policy = NumericPolicy::bit_exact().with_input_rounding(true);
+        let grouped = emit_with_knobs(&bound, &packed, policy, &grouped_knobs)
+            .expect("grouped emits");
         super::layout_render_tests::compile_on_the_metal_compiler(&grouped.source, &grouped.entry);
     }
 }
@@ -12706,11 +12709,17 @@ mod tiled_gemm_kernel_text_pin {
     #[test]
     fn the_expert_grouped_kernel_text_is_pinned() {
         let bound = gathered_matmul_op(300, 8, 192, 512);
-        let knobs = EmitKnobs::default().with_coord_index32(false);
+        // The captures use the weight tile layout for their activation tile.
+        let captured_tile = GroupedGemmFormats::default().weight_tile;
+        let knobs = EmitKnobs::default()
+            .with_coord_index32(false)
+            .with_grouped_gemm_activation_tile(Some(captured_tile));
+        let policy = NumericPolicy::bit_exact().with_input_rounding(true);
         let mut pinned = 0;
         for (class, codec) in decode_classes() {
             let packed = BTreeMap::from([(bound.operands()[0].0, codec)]);
-            let source = emit_with_knobs(&bound, &packed, NumericPolicy::default(), &knobs).expect("grouped kernel emits").source;
+            let source = emit_with_knobs(&bound, &packed, policy, &knobs)
+                .expect("grouped kernel emits").source;
             assert!(source.contains("weight_tile"), "{class} did not take the grouped path:\n{source}");
             assert_pinned(&format!("grouped_{class}"), &source);
             pinned += 1;
