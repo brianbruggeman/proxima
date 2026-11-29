@@ -148,6 +148,7 @@ fn assert_whole_attention_parity_under(
         (&mut free_buffers, &mut validated),
         None,
         &config,
+        omega::cpu_step::cpu_step_binder,
     )
     .expect("the cpu evaluates the unfused chain");
     let expected = reference.root();

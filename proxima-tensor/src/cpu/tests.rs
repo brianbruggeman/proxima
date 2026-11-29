@@ -17223,6 +17223,7 @@ mod input_rounding {
             (&mut BufferPools::default(), &mut None),
             None,
             &config,
+            bind_step_ops,
         )
         .expect("the bf16 router matmul evaluates");
         evaluated.get(output).expect("root is present").0.to_vec()

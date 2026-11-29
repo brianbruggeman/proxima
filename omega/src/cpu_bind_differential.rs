@@ -602,7 +602,11 @@ mod step_plan {
     use proxima_tensor::bind::{
         LeafFormats, correct_materialized_packed_matmul_layouts, refresh_bound_ops, touches_changed,
     };
-    use proxima_tensor::cpu::{BufferPools, CpuStepPlan, StepOptions};
+    use proxima_tensor::config::TensorExecutionConfig;
+    use proxima_tensor::cpu::{
+        BufferPools, CpuStepPlan, StepOptions, bind_step_ops, cpu_tensor_reserved_bytes,
+        evaluate_quantized_named_with_config,
+    };
     use proxima_tensor::spec::{elementwise, reduce_like};
     use proxima_tensor::{
         Evaluated, Extent, NodeId, Op, QuantizedBlock, ReduceInit, ScalarOp, append, infer,
@@ -615,6 +619,20 @@ mod step_plan {
     const COLUMNS: u32 = 4;
 
     fn matmul(dtype: DType) -> (Vec<Op>, NodeId) {
+        let (mut program, product) = product(dtype);
+        let sum = reduce_like(
+            &mut program,
+            ScalarOp::Add,
+            ReduceInit::Zero,
+            product,
+            "tok->tok",
+            "to->tok",
+        )
+        .expect("reduce appends");
+        (program, sum)
+    }
+
+    fn product(dtype: DType) -> (Vec<Op>, NodeId) {
         let mut program = Vec::new();
         let named = |program: &mut Vec<Op>, name: &str, shape: Vec<Extent>| {
             append(
@@ -643,16 +661,7 @@ mod step_plan {
             &[(lhs, "tk->tok"), (rhs, "ko->tok")],
         )
         .expect("product appends");
-        let sum = reduce_like(
-            &mut program,
-            ScalarOp::Add,
-            ReduceInit::Zero,
-            product,
-            "tok->tok",
-            "to->tok",
-        )
-        .expect("reduce appends");
-        (program, sum)
+        (program, product)
     }
 
     fn step_options(numeric_policy: NumericPolicy) -> StepOptions {
@@ -782,5 +791,78 @@ mod step_plan {
             }
         }
         assert!(checked > 0);
+    }
+
+    #[test]
+    fn a_configured_evaluation_through_the_omega_binder_matches_the_default_binder() {
+        let (program, sum) = matmul(model_dtype(&model_fixtures()));
+        let lhs: Vec<_> = (0..3 * INNER as usize)
+            .map(|index| (index * 5 % 11) as _)
+            .collect();
+        let rhs: Vec<_> = (0..(INNER * COLUMNS) as usize)
+            .map(|index| (index * 3 % 7) as _)
+            .collect();
+        let named = [
+            ("lhs", QuantizedBlock::from(lhs.as_slice())),
+            ("rhs", QuantizedBlock::from(rhs.as_slice())),
+        ];
+        let mut checked = 0;
+        for allow_fusion in [true, false] {
+            let config = TensorExecutionConfig::builder()
+                .allow_fusion(allow_fusion)
+                .build();
+            let [expected, actual] = [bind_step_ops, cpu_step_binder].map(|binder| {
+                evaluate_quantized_named_with_config(
+                    &program,
+                    &[3],
+                    &named,
+                    &[sum],
+                    (&mut BufferPools::default(), &mut None),
+                    None,
+                    &config,
+                    binder,
+                )
+                .expect("the configured evaluation runs")
+            });
+            assert_eq!(
+                bits(&actual, sum),
+                bits(&expected, sum),
+                "output bits, allow_fusion {allow_fusion}"
+            );
+            checked += 1;
+        }
+        assert_eq!(checked, 2);
+    }
+
+    #[test]
+    fn the_reserved_bytes_envelope_through_the_omega_binder_matches_the_default_binder() {
+        let (program, sum) = product(model_dtype(&model_fixtures()));
+        let lhs: Vec<_> = (0..5 * INNER as usize)
+            .map(|index| (index * 5 % 11) as _)
+            .collect();
+        let rhs: Vec<_> = (0..(INNER * COLUMNS) as usize)
+            .map(|index| (index * 3 % 7) as _)
+            .collect();
+        let named = [
+            ("lhs", QuantizedBlock::from(lhs.as_slice())),
+            ("rhs", QuantizedBlock::from(rhs.as_slice())),
+        ];
+        let mut checked = 0;
+        for allow_fusion in [true, false] {
+            let config = TensorExecutionConfig::builder()
+                .allow_fusion(allow_fusion)
+                .build();
+            let [expected, actual] = [bind_step_ops, cpu_step_binder].map(|binder| {
+                cpu_tensor_reserved_bytes(&program, &[5], &named, &[sum], &[], &config, binder)
+                    .expect("the envelope binds")
+            });
+            assert!(expected > 0, "the envelope reserves the owned payload");
+            assert_eq!(
+                actual, expected,
+                "reserved bytes, allow_fusion {allow_fusion}"
+            );
+            checked += 1;
+        }
+        assert_eq!(checked, 2);
     }
 }

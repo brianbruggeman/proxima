@@ -367,6 +367,7 @@ pub fn evaluate_gpu_oracle(
         (&mut free_buffers, &mut validated),
         None,
         &config,
+        omega::cpu_step::cpu_step_binder,
     )
     .expect("the cpu oracle evaluates the program")
 }

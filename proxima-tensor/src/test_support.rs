@@ -105,9 +105,9 @@ pub struct WidenedSumOfSquares {
 /// spelled in the IR's own dtypes, over a `[rows, width]` input.
 #[must_use]
 pub fn widened_sum_of_squares(rows: u32, width: u32) -> WidenedSumOfSquares {
-    use proxima_numeric::DType;
     use crate::map::{self, IndexMap};
     use crate::op::{Extent, Keep, Op, Reduce, ReduceInit, ScalarOp, append};
+    use proxima_numeric::DType;
 
     let mut program = alloc::vec::Vec::new();
     let full = || IndexMap::Affine(map::projection(2, &[0, 1]));
@@ -235,5 +235,6 @@ pub fn evaluate_named_online_f32(
         (&mut pools, &mut validated),
         None,
         &config,
+        crate::cpu::bind_step_ops,
     )
 }

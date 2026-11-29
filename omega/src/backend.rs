@@ -97,7 +97,10 @@ use crate::bind_plan::configured_policy;
 #[cfg(any(feature = "wgpu-backend", all(feature = "metal", target_os = "macos")))]
 use crate::bind_plan::{BindConfig, bind_lowered};
 #[cfg(feature = "cpu")]
-use crate::{cpu_step::cpu_step_plan, lowering::Codec};
+use crate::{
+    cpu_step::{cpu_step_binder, cpu_step_plan},
+    lowering::Codec,
+};
 #[cfg(any(feature = "wgpu-backend", all(feature = "metal", target_os = "macos")))]
 use proxima_tensor::bind::LeafFormats;
 #[cfg(feature = "cuda-driver")]
@@ -978,8 +981,15 @@ fn plan_configured_candidate(
                 .maybe_max_host_tensor_bytes(config.constraints.max_host_tensor_bytes)
                 .build();
             if let Some(limit) = execution.max_host_tensor_bytes {
-                let requested =
-                    cpu_tensor_reserved_bytes(program, symbols, named, outputs, &[], &execution)?;
+                let requested = cpu_tensor_reserved_bytes(
+                    program,
+                    symbols,
+                    named,
+                    outputs,
+                    &[],
+                    &execution,
+                    cpu_step_binder,
+                )?;
                 if requested > limit {
                     return Err(BackendError::ResourceLimit {
                         backend: "cpu",
@@ -1229,6 +1239,7 @@ fn fill_candidate_identity(
                     outputs,
                     &cpu.free_buffers.0,
                     execution,
+                    cpu_step_binder,
                 )?);
             }
         }
@@ -2277,6 +2288,7 @@ fn execute_plan_named_cpu(
             (&mut plan.free_buffers, &mut plan.validated_weight_nodes),
             expert_sources,
             config,
+            cpu_step_binder,
         )?
     } else {
         plan.step.execute(

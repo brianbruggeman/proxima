@@ -1,6 +1,6 @@
 use super::*;
 use crate::config::TensorExecutionConfig;
-use crate::cpu::{Evaluated, QuantizedBlock, evaluate_quantized_named_with_config};
+use crate::cpu::{Evaluated, QuantizedBlock, bind_step_ops, evaluate_quantized_named_with_config};
 use crate::map;
 use crate::op::{Extent, append};
 
@@ -71,6 +71,7 @@ fn evaluate_chain(program: &[Op], outputs: &[NodeId], allow_fusion: bool) -> Eva
         (&mut crate::cpu::BufferPools::default(), &mut None),
         None,
         &config,
+        bind_step_ops,
     )
     .unwrap_or_else(|error| panic!("the named affine chain must evaluate: {error}"))
 }
@@ -232,6 +233,7 @@ fn programmable_binding_unfused_projection() {
             (&mut crate::cpu::BufferPools::default(), &mut None),
             None,
             &config,
+            bind_step_ops,
         )
         .unwrap_or_else(|error| {
             panic!("native BF16 projection must execute in both fusion modes: {error}")
@@ -316,6 +318,7 @@ fn programmable_binding_unfused_projection() {
         (&mut crate::cpu::BufferPools::default(), &mut None),
         None,
         &config,
+        bind_step_ops,
     )
     .unwrap_or_else(|error| panic!("affine projection must execute: {error}"));
     assert_eq!(
@@ -420,6 +423,7 @@ fn programmable_binding_signed_zero_permission() {
         (&mut crate::cpu::BufferPools::default(), &mut None),
         None,
         &config,
+        bind_step_ops,
     )
     .unwrap_or_else(|error| panic!("signed zero addition must execute: {error}"));
     assert_eq!(evaluated.root()[0].to_bits(), 0.0_f32.to_bits());

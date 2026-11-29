@@ -64,13 +64,13 @@ impl CpuStepPlan {
             refits: 0,
             refusals: 0,
             binder: bind_step_ops,
-            finish: finish_nothing,
+            finish: finish_step_ops,
         }
     }
 
     /// Replaces how this plan binds. `binder` runs on every full bind in place of
     /// [`bind_step_ops`]; `finish` then sees the bound ops of every full bind and of every
-    /// refit patch, before the step is assembled. The defaults are [`bind_step_ops`] and a no-op.
+    /// refit patch, before the step is assembled. The defaults are [`bind_step_ops`] and the layout correction it ends with.
     #[must_use]
     // the binder signature is spelled in full; a type alias is barred here
     #[allow(clippy::type_complexity)]

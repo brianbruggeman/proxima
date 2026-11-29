@@ -123,6 +123,7 @@ fn every_format_fuses_decode_then_fold_bit_equal_to_the_reference() {
                 (&mut BufferPools::default(), &mut None),
                 None,
                 (executes, true, true, NumericPolicy::bit_exact(), None, None),
+                bind_step_ops,
             )
             .unwrap_or_else(|error| panic!("{format:?} {path} path failed: {error:?}"));
             let produced = evaluated

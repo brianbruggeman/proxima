@@ -467,6 +467,7 @@ pub fn evaluate_quantized_with_scratch_impl_with_fusion(
             None,
             None,
         ),
+        bind_step_ops,
     )
 }
 
@@ -500,6 +501,7 @@ pub fn evaluate_quantized_named_with_kernel_policy<'block>(
             None,
             Some(kernel_policy),
         ),
+        bind_step_ops,
     )
 }
 
@@ -507,6 +509,9 @@ pub fn evaluate_quantized_named_with_kernel_policy<'block>(
 /// Execute named inputs with [`TensorExecutionConfig`] and caller-owned scratch.
 /// The tensor ceiling is checked before payload allocation on every call;
 /// operations without a bounded workspace return [`TensorError::NotLowerable`].
+/// `binder` binds the step, the envelope and the budget check alike; [`bind_step_ops`] is the default.
+// the seven of the plain entry point plus the binder; bundling them would mint a type
+#[allow(clippy::too_many_arguments)]
 pub fn evaluate_quantized_named_with_config<'block>(
     program: &[Op],
     symbols: &[u64],
@@ -515,6 +520,13 @@ pub fn evaluate_quantized_named_with_config<'block>(
     scratch: (&mut BufferPools, &mut Option<BTreeSet<NodeId>>),
     expert_sources: Option<&BTreeMap<NodeId, ExpertSource<'_>>>,
     config: &TensorExecutionConfig,
+    binder: impl Fn(
+        &[Op],
+        &shape::Shapes,
+        &[NodeId],
+        StepOptions,
+        &bind::LeafFormats,
+    ) -> Result<Vec<BoundOp>, TensorError>,
 ) -> Result<Evaluated, TensorError> {
     let blocks = resolve_named_blocks_with_experts(program, named, expert_sources)?;
     evaluate_quantized_with_policy(
@@ -529,6 +541,7 @@ pub fn evaluate_quantized_named_with_config<'block>(
             config.max_host_tensor_bytes,
             None,
         ),
+        binder,
     )
 }
 
@@ -585,6 +598,13 @@ pub(super) fn evaluate_quantized_with_policy(
         Option<u64>,
         Option<NumericPolicy>,
     ),
+    binder: impl Fn(
+        &[Op],
+        &shape::Shapes,
+        &[NodeId],
+        StepOptions,
+        &bind::LeafFormats,
+    ) -> Result<Vec<BoundOp>, TensorError>,
 ) -> Result<Evaluated, TensorError> {
     let (program, symbols, blocks, outputs) = inputs;
     let (pools, validated_weight_nodes) = scratch;
@@ -615,6 +635,7 @@ pub(super) fn evaluate_quantized_with_policy(
             outputs,
             &mut pools.0,
             (numeric_policy, allow_fusion, limit),
+            &binder,
         )?;
     }
     let mut inputs = bind_step_blocks(program, &shapes, blocks)?;
@@ -636,8 +657,8 @@ pub(super) fn evaluate_quantized_with_policy(
         &inputs.quantized_weights,
         outputs,
         options,
-        bind_step_ops,
-        finish_nothing,
+        binder,
+        finish_step_ops,
     )?;
     // a one-shot entry has no plan, and has always run the reordering dot tile, so its kernels keep reassociation
     prepared.numeric_policy =
@@ -768,7 +789,10 @@ pub(super) fn prepare_step(
     ))
 }
 
-pub(super) fn finish_nothing(_ops: &mut [BoundOp], _numeric_policy: NumericPolicy) {}
+/// The default plan's finish: re-applies the layout correction [`bind_step_ops`] ran, to ops a refit patched.
+pub(super) fn finish_step_ops(ops: &mut [BoundOp], _numeric_policy: NumericPolicy) {
+    bind::correct_materialized_packed_matmul_layouts(ops);
+}
 
 /// The CPU step's own bind: what a [`CpuStepPlan`] runs unless its caller supplies another.
 ///
@@ -781,7 +805,7 @@ pub fn bind_step_ops(
     options: StepOptions,
     leaf_formats: &bind::LeafFormats,
 ) -> Result<Vec<BoundOp>, TensorError> {
-    if options.allow_fusion {
+    let mut bound = if options.allow_fusion {
         bind::bind_with_fusion_and_leaf_formats(
             program,
             shapes,
@@ -792,8 +816,16 @@ pub fn bind_step_ops(
             &Executes::CPU,
         )
     } else {
-        bind::bind_unfused(program, shapes, planning_outputs, options.numeric_policy, leaf_formats)
-    }
+        bind::bind_unfused(
+            program,
+            shapes,
+            planning_outputs,
+            options.numeric_policy,
+            leaf_formats,
+        )
+    }?;
+    bind::correct_materialized_packed_matmul_layouts(&mut bound);
+    Ok(bound)
 }
 
 pub(super) fn assemble_step(
@@ -804,8 +836,7 @@ pub(super) fn assemble_step(
     numeric_policy: NumericPolicy,
 ) -> StepPrepared {
     let (shapes, root, effective_outputs, planning_outputs) = request;
-    let mut resolved = unadjusted.clone();
-    bind::correct_materialized_packed_matmul_layouts(&mut resolved);
+    let resolved = unadjusted.clone();
     let remaining_weights: BTreeMap<NodeId, QuantizedBlock> = quantized_weights
         .iter()
         .map(|(node, block)| (*node, *block))
@@ -1436,6 +1467,13 @@ pub fn cpu_tensor_reserved_bytes(
     outputs: &[NodeId],
     free_buffers: &[Vec<f32>],
     config: &TensorExecutionConfig,
+    binder: impl Fn(
+        &[Op],
+        &shape::Shapes,
+        &[NodeId],
+        StepOptions,
+        &bind::LeafFormats,
+    ) -> Result<Vec<BoundOp>, TensorError>,
 ) -> Result<u64, TensorError> {
     let shapes = shape::infer(program, symbols)?;
     let blocks = resolve_named_blocks(program, named)?;
@@ -1446,19 +1484,12 @@ pub fn cpu_tensor_reserved_bytes(
         outputs.to_vec()
     };
     let leaf_formats = bind::LeafFormats::from_blocks(program, &blocks);
-    let resolved = if config.allow_fusion {
-        bind::bind_with_fusion_and_leaf_formats(
-            program,
-            &shapes,
-            &effective_outputs,
-            true,
-            config.numeric,
-            &leaf_formats,
-            &Executes::CPU,
-        )?
-    } else {
-        bind::bind_unfused(program, &shapes, &effective_outputs, config.numeric, &leaf_formats)?
+    let options = StepOptions {
+        fuse_cached_attention: true,
+        allow_fusion: config.allow_fusion,
+        numeric_policy: config.numeric,
     };
+    let resolved = binder(program, &shapes, &effective_outputs, options, &leaf_formats)?;
     cpu_tensor_envelope(
         program,
         &shapes,
@@ -1476,6 +1507,13 @@ fn validate_host_tensor_budget(
     outputs: &[NodeId],
     free_buffers: &mut Vec<Vec<f32>>,
     policy: (NumericPolicy, bool, u64),
+    binder: impl Fn(
+        &[Op],
+        &shape::Shapes,
+        &[NodeId],
+        StepOptions,
+        &bind::LeafFormats,
+    ) -> Result<Vec<BoundOp>, TensorError>,
 ) -> Result<(), TensorError> {
     let (numeric_policy, allow_fusion, limit) = policy;
     let root = program.len().checked_sub(1).ok_or(TensorError::Empty)?;
@@ -1490,19 +1528,12 @@ fn validate_host_tensor_budget(
         }
     }
     let leaf_formats = bind::LeafFormats::from_blocks(program, blocks);
-    let resolved = if allow_fusion {
-        bind::bind_with_fusion_and_leaf_formats(
-            program,
-            shapes,
-            &effective_outputs,
-            true,
-            numeric_policy,
-            &leaf_formats,
-            &Executes::CPU,
-        )?
-    } else {
-        bind::bind_unfused(program, shapes, &effective_outputs, numeric_policy, &leaf_formats)?
+    let options = StepOptions {
+        fuse_cached_attention: true,
+        allow_fusion,
+        numeric_policy,
     };
+    let resolved = binder(program, shapes, &effective_outputs, options, &leaf_formats)?;
     let minimum = cpu_tensor_envelope(program, shapes, blocks, &effective_outputs, &resolved, &[])?;
     if minimum > limit {
         return Err(TensorError::HostTensorLimit {
@@ -1587,12 +1618,15 @@ fn cpu_tensor_envelope(
     let mut maximum_workspace = 0_u64;
     for bound in resolved {
         let distinct_reduce_sources = matches!(&bound.kind, BoundOpKind::Reduce { .. })
-            && bound.operands().first().is_some_and(|(first_node, _, _, _)| {
-                bound
-                    .operands()
-                    .iter()
-                    .any(|(node, _, _, _)| node != first_node)
-            });
+            && bound
+                .operands()
+                .first()
+                .is_some_and(|(first_node, _, _, _)| {
+                    bound
+                        .operands()
+                        .iter()
+                        .any(|(node, _, _, _)| node != first_node)
+                });
         if distinct_reduce_sources {
             return Err(TensorError::NotLowerable {
                 node: bound.node,
@@ -2030,7 +2064,15 @@ pub(super) fn evaluate_pooled(
                 let mut output = take_or_allocate(free_buffers, computed.output_len());
                 #[cfg(feature = "instrument")]
                 drop(alloc_site_guard);
-                run_node_into(computed, &buffers, None, None, None, cpu_executes(false), &mut output)?;
+                run_node_into(
+                    computed,
+                    &buffers,
+                    None,
+                    None,
+                    None,
+                    cpu_executes(false),
+                    &mut output,
+                )?;
                 #[cfg(feature = "instrument")]
                 record_bound_op_operand_access(computed, &buffers);
                 Some(output)
@@ -2739,7 +2781,15 @@ pub(super) fn claim_and_run<B: Deref<Target = [f32]> + Sync>(
         let chunk_start = instrument::read_ticks();
         #[cfg(feature = "instrument")]
         let cpu_start = instrument::thread_cpu_nanos();
-        let outcome = run_node_into(chunk, chunk_buffers, None, None, None, cpu_executes(false), chunk_output);
+        let outcome = run_node_into(
+            chunk,
+            chunk_buffers,
+            None,
+            None,
+            None,
+            cpu_executes(false),
+            chunk_output,
+        );
         #[cfg(feature = "instrument")]
         {
             let chunk_ticks = instrument::elapsed_ticks(chunk_start);

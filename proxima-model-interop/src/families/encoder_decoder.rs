@@ -753,7 +753,7 @@ mod tests {
     use proxima_numeric::NumericPolicy;
     use proxima_tensor::config::TensorExecutionConfig;
     use proxima_tensor::cpu::{
-        BufferPools, Evaluated, QuantizedBlock, evaluate_quantized_named_with_config,
+        BufferPools, Evaluated, QuantizedBlock, bind_step_ops, evaluate_quantized_named_with_config,
     };
 
     use super::*;
@@ -1003,6 +1003,7 @@ mod tests {
                 (&mut pools, &mut validated),
                 None,
                 &config,
+                bind_step_ops,
             )
             .expect("the synthetic graph evaluates")
         }
