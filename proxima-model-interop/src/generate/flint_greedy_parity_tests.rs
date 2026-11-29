@@ -24,9 +24,13 @@ use core::ops::ControlFlow;
 use std::fs::File;
 
 use memmap2::Mmap;
+#[cfg(any(feature = "cuda", all(feature = "metal", target_os = "macos")))]
+use omega::backend::{Engine, GpuDriver};
 use proxima_gguf::parse_complete;
 use proxima_numeric::NumericFormat;
 
+#[cfg(any(feature = "cuda", all(feature = "metal", target_os = "macos")))]
+use super::residency_caches::select_backend;
 use crate::LoadedModel;
 use crate::oracle_fixtures::{captured_greedy_run, first_id_divergence};
 use crate::serving::PromptCacheConfig;
@@ -131,6 +135,7 @@ fn assert_bicycle_ids(config: ServingConfig<'_>) {
     let expected = [799, 1710];
     let config = ServingConfig {
         temperature: 0.0,
+        gpu_correctness_fallback: false,
         prompt_cache: PromptCacheConfig::off(),
         ..config
     };
@@ -152,6 +157,35 @@ fn flint_bicycle_cpu_matches_captured_ids() {
         ubatch_size: 0,
         ..config(0)
     });
+}
+
+#[cfg(any(feature = "cuda", all(feature = "metal", target_os = "macos")))]
+fn assert_bicycle_gpu_ids(driver: GpuDriver, cache_format: NumericFormat) {
+    let config = ServingConfig {
+        kv_cache_key_quant: cache_format.clone(),
+        kv_cache_value_quant: cache_format,
+        ..config(crate::serving::GPU_LAYERS_ALL)
+    };
+    assert_eq!(select_backend(&config), Engine::Gpu);
+    assert_eq!(
+        GpuDriver::for_target(),
+        Some(driver),
+        "this test requires the {} driver as the serving default",
+        driver.name()
+    );
+    assert_bicycle_ids(config);
+}
+
+#[cfg(all(feature = "metal", target_os = "macos"))]
+#[test]
+fn flint_bicycle_metal_matches_captured_ids() {
+    assert_bicycle_gpu_ids(GpuDriver::Metal, NumericFormat::Float16);
+}
+
+#[cfg(feature = "cuda")]
+#[test]
+fn flint_bicycle_cuda_matches_captured_ids() {
+    assert_bicycle_gpu_ids(GpuDriver::Cuda, NumericFormat::Float32);
 }
 
 /// Speculation must never change greedy output. Both arms pin a binary16 KV cache
@@ -194,7 +228,10 @@ fn speculative_decoding_with_a_binary16_kv_cache_keeps_flint_greedy_ids() {
     };
 
     let off = arm(SpeculativeConfig::none());
-    assert_eq!(off.speculative.speculative_types, SpeculativeTypeSet::empty());
+    assert_eq!(
+        off.speculative.speculative_types,
+        SpeculativeTypeSet::empty()
+    );
     let (off_ids, off_text, _) = model
         .generate_with_serving_config(&prompt, MAX_TOKENS, off)
         .expect("speculation off with a binary16 cache must run on Metal");
