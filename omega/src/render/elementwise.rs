@@ -42,6 +42,11 @@ pub fn elementwise<D: Dialect>(
             .array(ty, name, dims)
             .ok_or(Refusal::NoSpelling("array"))
     };
+    let local = |ty: &str, name: &str, dims: &[usize]| {
+        dialect
+            .local_array(ty, name, dims)
+            .ok_or(Refusal::NoSpelling("array"))
+    };
 
     let mut fields = vec![
         array(&index, "total_elements", &[])?,
@@ -49,6 +54,7 @@ pub fn elementwise<D: Dialect>(
         array(&index, "operand_base", &[operand_count])?,
         array(&index, "operand_strides", &[operand_count, rank_len])?,
     ];
+    fields.extend(dialect.packed_row_fields(quantized, operand_count));
     if gathers > 0 {
         fields.push(array(&index, "gather_index_base", &[gathers])?);
         fields.push(array(&index, "gather_index_strides", &[gathers, rank_len])?);
@@ -64,7 +70,10 @@ pub fn elementwise<D: Dialect>(
         .enumerate()
         .map(|(position, codec)| match codec {
             None => String::from(operand_types.get(position).copied().unwrap_or(element_type)),
-            Some(_) => dialect.unsigned(1).unwrap_or_default().into_owned(),
+            Some(_) => dialect
+                .packed_buffer_element()
+                .unwrap_or_default()
+                .into_owned(),
         })
         .collect::<Vec<String>>();
     source.push_str(
@@ -78,14 +87,15 @@ pub fn elementwise<D: Dialect>(
     source.push_str(&format!("    {guard}\n"));
 
     if rank > 0 {
-        source.push_str(&format!("    {}\n", array(&index, "coord", &[rank_len])?));
+        source.push_str(&format!("    {}\n", local(&index, "coord", &[rank_len])?));
         source.push_str(&format!(
             "    {}\n",
-            dialect.declare(&index, "remaining", "gid")
+            dialect.variable(&index, "remaining", "gid")
         ));
         for dim in (0..rank).rev() {
+            let divide = dialect.divide_assign("remaining", &format!("u.extents[{dim}]"));
             source.push_str(&format!(
-                "    coord[{dim}] = remaining % u.extents[{dim}]; remaining /= u.extents[{dim}];\n"
+                "    coord[{dim}] = remaining % u.extents[{dim}]; {divide};\n"
             ));
         }
     }
@@ -95,7 +105,7 @@ pub fn elementwise<D: Dialect>(
         let base = format!("u.operand_base[{position}]");
         source.push_str(&format!(
             "    {}\n",
-            dialect.declare(&index, &offset, &base)
+            dialect.variable(&index, &offset, &base)
         ));
         for dim in 0..rank {
             source.push_str(&format!(
@@ -111,11 +121,15 @@ pub fn elementwise<D: Dialect>(
         }
     }
 
-    let scratch = array(element_type, "scratch", &[operand_count.max(1)])?;
+    let scratch = local(element_type, "scratch", &[operand_count.max(1)])?;
     source.push_str(&format!("    {scratch}\n"));
     for (position, codec) in quantized.iter().enumerate() {
+        let offset = format!("off{position}");
+        if let Some(setup) = dialect.operand_setup(quantized, position, &offset) {
+            source.push_str(&setup);
+        }
         let read = dialect
-            .operand_read(quantized, position, &format!("off{position}"))
+            .operand_read(quantized, position, &offset, element_type)
             .ok_or(Refusal::NoSpelling("operand read"))?;
         let read = match operand_types.get(position) {
             Some(token) if codec.is_none() && *token != element_type => {
@@ -131,7 +145,7 @@ pub fn elementwise<D: Dialect>(
         .ok_or(Refusal::NoSpelling("body steps"))?;
     source.push_str(
         &dialect
-            .finish(&result)
+            .finish(&result, element_type)
             .ok_or(Refusal::NoSpelling("kernel finish"))?,
     );
     Ok(source)

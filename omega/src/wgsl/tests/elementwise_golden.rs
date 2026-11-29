@@ -1,0 +1,181 @@
+use alloc::vec;
+use alloc::vec::Vec;
+
+use proxima_tensor::{
+    AxisTerm, BoundOp, Extent, IndexMap, NodeId, Op, ScalarOp, append, bind, infer, map,
+};
+
+use super::{elementwise_tanh_op, half_op_over, narrow_caps, reading_q4k};
+use crate::wgsl::{WgslCaps, emit_wgsl};
+
+fn bind_last(program: &[Op]) -> BoundOp {
+    let shapes = infer(program, &[]).expect("infer succeeds");
+    bind(
+        program,
+        &shapes,
+        &[NodeId((program.len() - 1) as u32)],
+        proxima_numeric::NumericPolicy::default(),
+    )
+    .expect("bind succeeds")
+    .into_iter()
+    .next()
+    .expect("one bound op")
+}
+
+fn elementwise_golden_program(shape: Vec<u32>, body: ScalarOp, maps: Vec<Vec<u16>>) -> BoundOp {
+    let dtype = elementwise_tanh_op(1).dtype;
+    let rank = shape.len() as u16;
+    let mut program = Vec::new();
+    let operands = maps
+        .iter()
+        .map(|axes| {
+            let input = append(
+                &mut program,
+                Op::Input {
+                    dtype,
+                    shape: axes
+                        .iter()
+                        .map(|axis| Extent::Static(shape[*axis as usize]))
+                        .collect(),
+                    name: None,
+                },
+            );
+            (input, IndexMap::Affine(map::projection(rank, axes)))
+        })
+        .collect();
+    append(
+        &mut program,
+        Op::Elementwise {
+            dtype,
+            body,
+            operands,
+            name: None,
+        },
+    );
+    bind_last(&program)
+}
+
+fn embedding_lookup_op(vocab: u32, dim: u32, seq: u32) -> BoundOp {
+    let dtype = elementwise_tanh_op(1).dtype;
+    let mut program = Vec::new();
+    let table = append(
+        &mut program,
+        Op::Input {
+            dtype,
+            shape: vec![Extent::Static(vocab), Extent::Static(dim)],
+            name: None,
+        },
+    );
+    let ids = append(
+        &mut program,
+        Op::Input {
+            dtype,
+            shape: vec![Extent::Static(seq)],
+            name: None,
+        },
+    );
+    let gathered_map = IndexMap::Computed {
+        indices: ids,
+        index_map: map::projection(2, &[0]),
+        base: map::IndexPattern {
+            iter_rank: 2,
+            axes: vec![
+                map::AxisIndex::default(),
+                map::AxisIndex {
+                    terms: vec![AxisTerm::projection(1)].into(),
+                    offset: 0,
+                    len: None,
+                },
+            ],
+        },
+        gathered_dim: 0,
+    };
+    append(
+        &mut program,
+        Op::Elementwise {
+            dtype,
+            body: ScalarOp::Identity,
+            operands: vec![(table, gathered_map)],
+            name: None,
+        },
+    );
+    bind_last(&program)
+}
+
+/// pins the full elementwise kernel text recorded from the renderer before it moved to
+/// `render::elementwise`
+fn assert_elementwise_golden(name: &str, source: &str) {
+    let path = alloc::format!(
+        "{}/src/wgsl_elementwise_golden/{name}.wgsl",
+        env!("CARGO_MANIFEST_DIR")
+    );
+    let recorded = std::fs::read_to_string(&path).expect("the recorded golden exists");
+    assert_eq!(source, recorded, "{name} elementwise text drifted");
+}
+
+#[test]
+fn a_dense_elementwise_kernel_text_is_pinned() {
+    let kernel = emit_wgsl(&elementwise_tanh_op(8), WgslCaps::default()).expect("dense emits");
+    assert_elementwise_golden("dense", &kernel.source);
+}
+
+#[test]
+fn a_narrow_elementwise_kernel_text_is_pinned() {
+    let narrow = half_op_over(elementwise_tanh_op(1).dtype);
+    let kernel = emit_wgsl(&half_op_over(narrow.dtype), narrow_caps()).expect("narrow emits");
+    assert_elementwise_golden("narrow", &kernel.source);
+}
+
+#[test]
+fn a_mixed_operand_dtype_elementwise_kernel_text_is_pinned() {
+    let bound = half_op_over(elementwise_tanh_op(1).dtype);
+    let kernel = emit_wgsl(&bound, narrow_caps()).expect("mixed emits");
+    assert_elementwise_golden("mixed_operand_dtype", &kernel.source);
+}
+
+#[test]
+fn a_packed_elementwise_kernel_text_is_pinned() {
+    let dtype = elementwise_tanh_op(1).dtype;
+    let mut program = Vec::new();
+    let weight = append(
+        &mut program,
+        Op::Input {
+            dtype,
+            shape: vec![Extent::Static(256)],
+            name: None,
+        },
+    );
+    append(
+        &mut program,
+        Op::Elementwise {
+            dtype,
+            body: ScalarOp::Identity,
+            operands: vec![(weight, IndexMap::Affine(map::projection(1, &[0])))],
+            name: None,
+        },
+    );
+    let packed = reading_q4k(bind_last(&program), weight);
+    let kernel = emit_wgsl(&packed, WgslCaps::default()).expect("packed emits");
+    assert_elementwise_golden("packed", &kernel.source);
+}
+
+#[test]
+fn a_gathered_elementwise_kernel_text_is_pinned() {
+    let bound = embedding_lookup_op(50_000, 8, 4);
+    let kernel = emit_wgsl(&bound, WgslCaps::default()).expect("gathered emits");
+    assert_elementwise_golden("gathered", &kernel.source);
+}
+
+#[test]
+fn a_rank_zero_elementwise_kernel_text_is_pinned() {
+    let bound = elementwise_golden_program(vec![], ScalarOp::Tanh, vec![vec![]]);
+    let kernel = emit_wgsl(&bound, WgslCaps::default()).expect("rank zero emits");
+    assert_elementwise_golden("rank_zero", &kernel.source);
+}
+
+#[test]
+fn a_transposed_strided_elementwise_kernel_text_is_pinned() {
+    let bound = elementwise_golden_program(vec![3, 5], ScalarOp::Add, vec![vec![0, 1], vec![1, 0]]);
+    let kernel = emit_wgsl(&bound, WgslCaps::default()).expect("strided emits");
+    assert_elementwise_golden("strided_transpose_add", &kernel.source);
+}

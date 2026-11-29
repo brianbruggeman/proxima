@@ -430,7 +430,7 @@ fn needs_f32_cast(element_type: &str) -> bool {
     element_type != "f32"
 }
 
-fn read_cast(element_type: &str, expr: &str) -> String {
+pub(crate) fn read_cast(element_type: &str, expr: &str) -> String {
     if needs_f32_cast(element_type) {
         format!("{element_type}({expr})")
     } else {
@@ -438,7 +438,7 @@ fn read_cast(element_type: &str, expr: &str) -> String {
     }
 }
 
-fn write_cast(element_type: &str, expr: &str) -> String {
+pub(crate) fn write_cast(element_type: &str, expr: &str) -> String {
     if needs_f32_cast(element_type) {
         format!("f32({expr})")
     } else {
@@ -652,7 +652,7 @@ fn fold_init_tokens(init: proxima_tensor::ReduceInit) -> (&'static str, &'static
     }
 }
 
-fn push_body_steps(
+pub(crate) fn push_body_steps(
     source: &mut String,
     body: &ComposedBody,
     indent: &str,
@@ -757,6 +757,32 @@ fn preamble(
     element_type: &str,
     uniforms_struct: &str,
 ) -> Result<(), EmitError> {
+    push_preamble_head(source, element_type, quantized)?;
+    source.push_str(uniforms_struct);
+    source.push('\n');
+    let (word, dense) = buffer_elements()?;
+    let elements = (0..operand_count)
+        .map(|index| {
+            // a packed operand buffer is raw bytes reinterpreted as words; the dialect byte_at splits them
+            if quantized.get(index).copied().flatten().is_some() {
+                word.as_ref()
+            } else {
+                dense.as_ref()
+            }
+        })
+        .collect::<Vec<&str>>();
+    push_bindings(source, &elements, epilogue_operand_count, gather_count);
+    Ok(())
+}
+
+/// What precedes the `Uniforms` struct in every WGSL module: the `enable` directive, the erf helper
+/// and one accessor per packed operand. The shared elementwise body writes everything from the
+/// struct on.
+fn push_preamble_head(
+    source: &mut String,
+    element_type: &str,
+    quantized: &[Option<Codec>],
+) -> Result<(), EmitError> {
     // `enable` directives are WGSL module-scope items that MUST precede
     // every other declaration -- see the module doc's "f16 compute" section.
     if element_type == "f16" {
@@ -764,9 +790,11 @@ fn preamble(
     }
     source.push_str(PROXIMA_ERF_FN_WGSL);
     source.push('\n');
-    push_packed_accessors(source, quantized)?;
-    source.push_str(uniforms_struct);
-    source.push('\n');
+    push_packed_accessors(source, quantized)
+}
+
+/// The element types a packed operand's buffer and a plain operand's buffer bind as.
+pub(crate) fn buffer_elements() -> Result<(Cow<'static, str>, Cow<'static, str>), EmitError> {
     let wide = HardwareScalar::widest(&Wgsl::default()).ok_or(EmitError::WgslLayoutRefused {
         refusal: Refusal::NoWideScalar,
     })?;
@@ -782,14 +810,20 @@ fn preamble(
         .ok_or(EmitError::WgslLayoutRefused {
             refusal: Refusal::NoWideScalar,
         })?;
-    for index in 0..operand_count {
-        // a packed operand buffer is raw bytes reinterpreted as words; the dialect byte_at splits them
-        let element = if quantized.get(index).copied().flatten().is_some() {
-            &word
-        } else {
-            &dense
-        };
-        let binding_type = format!("array<{element}>");
+    Ok((word, dense))
+}
+
+/// The storage bindings after the `Uniforms` struct: one `in{index}` per entry of `elements`, then
+/// the epilogue, gather index, output, uniforms and fault bindings.
+pub(crate) fn push_bindings<Element: AsRef<str>>(
+    source: &mut String,
+    elements: &[Element],
+    epilogue_operand_count: usize,
+    gather_count: usize,
+) {
+    let operand_count = elements.len();
+    for (index, element) in elements.iter().enumerate() {
+        let binding_type = format!("array<{}>", element.as_ref());
         source.push_str(&format!(
             "@group(0) @binding({index}) var<storage, read> in{index}: {binding_type};\n"
         ));
@@ -828,7 +862,6 @@ fn preamble(
         ));
     }
     source.push('\n');
-    Ok(())
 }
 
 /// One accessor per packed operand, rendered by the shared [`crate::render::element`] over the
@@ -927,7 +960,7 @@ fn push_gather_fault_check(
 /// `crate::msl::push_gather_fetch`: reads the index, checks and records a
 /// fault, clamps into range regardless (so the read this drives always
 /// lands in bounds), and adds the resulting offset into `offset_var`.
-fn push_gather_fetch(
+pub(crate) fn push_gather_fetch(
     source: &mut String,
     operand_index: usize,
     gather_slot: usize,
@@ -970,7 +1003,7 @@ fn push_gather_fetch(
 /// that does -- change this without also changing `crate::wgpu_driver`'s
 /// dispatch call and a kernel silently reads/writes the wrong element
 /// instead of erroring.
-fn kernel_signature(source: &mut String, entry: &str) {
+pub(crate) fn kernel_signature(source: &mut String, entry: &str) {
     source.push_str(&format!("@compute @workgroup_size({WORKGROUP_SIZE})\n"));
     source.push_str(&format!(
         "fn {entry}(@builtin(global_invocation_id) global_id: vec3<u32>, \
@@ -1165,7 +1198,11 @@ pub(crate) fn packed_contraction_axes_elementwise(
 /// the identity pair (`off % 1 == 0`, `off / 1 == off`), so this formula is
 /// unconditionally safe to emit for every packed operand, including one
 /// `packed_row_shape` found nothing to convert for.
-fn push_packed_physical_offset(source: &mut String, indent: &str, index: usize) -> String {
+pub(crate) fn push_packed_physical_offset(
+    source: &mut String,
+    indent: &str,
+    index: usize,
+) -> String {
     source.push_str(&format!(
         "{indent}let off{index}_physical: i32 = (off{index} % u.packed_row_count[{index}]) * u.packed_contraction_width[{index}] + off{index} / u.packed_row_count[{index}];\n"
     ));
@@ -1178,7 +1215,7 @@ fn push_packed_physical_offset(source: &mut String, indent: &str, index: usize) 
 /// splits into a super-block (`offset / block_elements`, scaled to a byte
 /// offset by `block_bytes`) and a position inside it (`offset % block_elements`);
 /// [`crate::render::read`] writes that split for the accessor [`push_packed_accessors`] rendered.
-fn wgsl_operand_read(index: usize, offset_expr: &str, codec: Option<Codec>) -> String {
+pub(crate) fn wgsl_operand_read(index: usize, offset_expr: &str, codec: Option<Codec>) -> String {
     match codec {
         None => format!("in{index}[{offset_expr}]"),
         Some(codec) => render::read(
@@ -1197,88 +1234,22 @@ fn render_elementwise(
     element_type: &str,
     quantized: &[Option<Codec>],
 ) -> Result<String, EmitError> {
-    let rank = resolved.extents.len();
-    let rank_len = rank.max(1);
-    let operand_count = resolved.operands().len();
-    let gather_total = gather_count(resolved);
-    let slots = gather_slots(resolved);
-
-    let mut uniforms = String::new();
-    uniforms.push_str("struct Uniforms {\n");
-    uniforms.push_str("    total_elements: i32,\n");
-    uniforms.push_str(&format!("    extents: array<i32, {rank_len}>,\n"));
-    uniforms.push_str(&format!("    operand_base: array<i32, {operand_count}>,\n"));
-    uniforms.push_str(&format!(
-        "    operand_strides: array<array<i32, {rank_len}>, {operand_count}>,\n"
-    ));
-    push_packed_row_uniform_fields(&mut uniforms, operand_count, quantized);
-    push_gather_uniform_fields(&mut uniforms, gather_total, rank_len);
-    uniforms.push_str("};\n");
-
     let mut source = String::new();
-    preamble(
-        &mut source,
-        operand_count,
-        0,
-        gather_total,
+    push_preamble_head(&mut source, element_type, quantized)?;
+    // every plain buffer binds as the one wide float whatever its producer computed in, so the
+    // shared body converts the read to `element_type` exactly where the two differ
+    let (_, dense) = buffer_elements()?;
+    let operand_types = vec![dense.as_ref(); resolved.operands().len()];
+    let kernel = render::elementwise(
+        &Wgsl::default(),
+        resolved,
+        entry,
         quantized,
+        &operand_types,
         element_type,
-        &uniforms,
-    )?;
-    kernel_signature(&mut source, entry);
-    source.push_str("    if (gid >= u.total_elements) { return; }\n");
-
-    if rank > 0 {
-        source.push_str(&format!("    var coord: array<i32, {rank_len}>;\n"));
-        source.push_str("    var remaining: i32 = gid;\n");
-        for dim in (0..rank).rev() {
-            source.push_str(&format!(
-                "    coord[{dim}] = remaining % u.extents[{dim}]; remaining = remaining / u.extents[{dim}];\n"
-            ));
-        }
-    }
-
-    for (index, gather_slot) in slots.iter().enumerate() {
-        source.push_str(&format!(
-            "    var off{index}: i32 = u.operand_base[{index}];\n"
-        ));
-        for dim in 0..rank {
-            source.push_str(&format!(
-                "    off{index} += coord[{dim}] * u.operand_strides[{index}][{dim}];\n"
-            ));
-        }
-        if let Some(slot) = gather_slot {
-            push_gather_fetch(
-                &mut source,
-                index,
-                *slot,
-                rank,
-                "coord",
-                &format!("off{index}"),
-            );
-        }
-    }
-
-    source.push_str(&format!(
-        "    var scratch: array<{element_type}, {}>;\n",
-        operand_count.max(1)
-    ));
-    for index in 0..operand_count {
-        let codec = quantized.get(index).copied().flatten();
-        let offset_expr = if codec.is_some() {
-            push_packed_physical_offset(&mut source, "    ", index)
-        } else {
-            format!("off{index}")
-        };
-        let expr = wgsl_operand_read(index, &offset_expr, codec);
-        let read = read_cast(element_type, &expr);
-        source.push_str(&format!("    scratch[{index}] = {read};\n"));
-    }
-
-    let result = push_body_steps(&mut source, resolved.element_body(), "    ", element_type);
-    let stored = write_cast(element_type, &result);
-    source.push_str(&format!("    out[gid] = {stored};\n"));
-    source.push_str("}\n");
+    )
+    .map_err(|refusal| EmitError::WgslLayoutRefused { refusal })?;
+    source.push_str(&kernel);
     Ok(source)
 }
 
@@ -1955,6 +1926,8 @@ mod tests {
     use super::*;
     use crate::fixture_format::reading_packed;
 
+    mod elementwise_golden;
+
     #[test]
     fn wgsl_hardware_rows_are_the_word_wide_rows_without_the_narrow_float_extension() {
         let spelled = HardwareScalar::rows()
@@ -2018,13 +1991,19 @@ mod tests {
         assert_eq!(kernel.threads, 8);
     }
 
-    #[test]
-    fn elementwise_reading_a_float_operand_into_a_half_op_converts_the_read() {
+    fn narrow_caps() -> WgslCaps {
+        WgslCaps {
+            shader_f16: true,
+            ..WgslCaps::default()
+        }
+    }
+
+    fn half_op_over(operand: DType) -> BoundOp {
         let mut program = Vec::new();
-        let float_source = append(
+        let source = append(
             &mut program,
             Op::Input {
-                dtype: DType::FLOAT32,
+                dtype: operand,
                 shape: vec![Extent::Static(8)],
                 name: None,
             },
@@ -2034,7 +2013,7 @@ mod tests {
             Op::Elementwise {
                 dtype: DType::FLOAT16,
                 body: ScalarOp::Tanh,
-                operands: vec![(float_source, IndexMap::Affine(map::projection(1, &[0])))],
+                operands: vec![(source, IndexMap::Affine(map::projection(1, &[0])))],
                 name: None,
             },
         );
@@ -2046,11 +2025,13 @@ mod tests {
             proxima_numeric::NumericPolicy::default(),
         )
         .expect("bind succeeds");
-        let op = bound.into_iter().next().expect("one bound op");
-        let caps = WgslCaps {
-            shader_f16: true,
-            ..WgslCaps::default()
-        };
+        bound.into_iter().next().expect("one bound op")
+    }
+
+    #[test]
+    fn elementwise_reading_a_float_operand_into_a_half_op_converts_the_read() {
+        let op = half_op_over(DType::FLOAT32);
+        let caps = narrow_caps();
         let own = type_token(op.node, op.dtype, &dialect_of(caps))
             .expect("the op's own dtype renders under these caps");
         let kernel =
@@ -2349,12 +2330,16 @@ mod tests {
     /// keys its whole `PIPELINE_CACHE`-equivalent on `entry` alone, so two
     /// operands differing only in codec would have silently shared one
     /// compiled pipeline.
+    fn reading_q4k(bound: BoundOp, node: NodeId) -> BoundOp {
+        reading_packed(bound, node, Codec::Q4K)
+    }
+
     #[test]
     fn packed_codec_changes_emitted_source_and_the_entry_name() {
         let bound = matmul_reduce_op(4, 256, 5);
         let weight_node = bound.operands()[0].0;
 
-        let q4k = reading_packed(bound.clone(), weight_node, Codec::Q4K);
+        let q4k = reading_q4k(bound.clone(), weight_node);
         let q5k = reading_packed(bound.clone(), weight_node, Codec::Q5K);
 
         let kernel_q4k = emit_wgsl(&q4k, WgslCaps::default()).expect("q4k emits");

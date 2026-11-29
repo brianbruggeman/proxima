@@ -8,8 +8,16 @@
 use alloc::borrow::Cow;
 use alloc::format;
 use alloc::string::String;
+use alloc::vec::Vec;
 
+use proxima_tensor::ComposedBody;
+
+use crate::lowering::Codec;
 use crate::render::{Dialect, HARDWARE_COUNT, HardwareScalar, Intrinsic};
+use crate::wgsl::{
+    kernel_signature, push_bindings, push_body_steps, push_gather_fetch,
+    push_packed_physical_offset, read_cast, wgsl_operand_read, write_cast,
+};
 
 /// The width in bits of the one float and the integers WGSL computes in.
 pub(crate) const WORD_BITS: u8 = 32;
@@ -157,5 +165,134 @@ impl Dialect for Wgsl {
             "var<private> {name}: array<{element}, {count}> = array<{element}, {count}>({});",
             entries.join(", ")
         )
+    }
+
+    fn index(&self) -> Option<Cow<'static, str>> {
+        self.signed(WORD_BITS / u8::BITS as u8)
+    }
+
+    fn array(&self, ty: &str, name: &str, dims: &[usize]) -> Option<String> {
+        Some(format!("{name}: {},", Self::nested(ty, dims)))
+    }
+
+    fn local_array(&self, ty: &str, name: &str, dims: &[usize]) -> Option<String> {
+        Some(format!("var {name}: {};", Self::nested(ty, dims)))
+    }
+
+    fn variable(&self, ty: &str, name: &str, value: &str) -> String {
+        format!("var {name}: {ty} = {value};")
+    }
+
+    fn divide_assign(&self, target: &str, divisor: &str) -> String {
+        format!("{target} = {target} / {divisor}")
+    }
+
+    fn uniforms(&self, fields: &[String]) -> Option<String> {
+        let body = fields
+            .iter()
+            .map(|field| format!("    {field}\n"))
+            .collect::<String>();
+        Some(format!("struct Uniforms {{\n{body}}};\n\n"))
+    }
+
+    fn packed_row_fields(&self, quantized: &[Option<Codec>], operand_count: usize) -> Vec<String> {
+        let Some(index) = self
+            .index()
+            .filter(|_| quantized.iter().any(Option::is_some))
+        else {
+            return Vec::new();
+        };
+        ["packed_row_count", "packed_contraction_width"]
+            .into_iter()
+            .filter_map(|name| self.array(&index, name, &[operand_count]))
+            .collect()
+    }
+
+    fn packed_buffer_element(&self) -> Option<Cow<'static, str>> {
+        self.unsigned(self.word().bytes())
+    }
+
+    fn kernel_entry(
+        &self,
+        entry: &str,
+        _element_type: &str,
+        inputs: &[String],
+        gathers: usize,
+    ) -> Option<String> {
+        let mut source = String::new();
+        push_bindings(&mut source, inputs, 0, gathers);
+        kernel_signature(&mut source, entry);
+        Some(source)
+    }
+
+    fn guard_return(&self, condition: &str) -> Option<String> {
+        Some(format!("if ({condition}) {{ return; }}"))
+    }
+
+    fn gather_fetch(
+        &self,
+        operand: usize,
+        slot: usize,
+        rank: usize,
+        coordinates: &str,
+        offset: &str,
+    ) -> Option<String> {
+        let mut source = String::new();
+        push_gather_fetch(&mut source, operand, slot, rank, coordinates, offset);
+        Some(source)
+    }
+
+    fn operand_setup(
+        &self,
+        quantized: &[Option<Codec>],
+        index: usize,
+        _offset: &str,
+    ) -> Option<String> {
+        quantized.get(index).copied().flatten()?;
+        let mut source = String::new();
+        let _ = push_packed_physical_offset(&mut source, "    ", index);
+        Some(source)
+    }
+
+    fn operand_read(
+        &self,
+        quantized: &[Option<Codec>],
+        index: usize,
+        offset: &str,
+        element_type: &str,
+    ) -> Option<String> {
+        let codec = quantized.get(index).copied().flatten();
+        Some(match codec {
+            None => wgsl_operand_read(index, offset, None),
+            Some(_) => read_cast(
+                element_type,
+                &wgsl_operand_read(index, &format!("{offset}_physical"), codec),
+            ),
+        })
+    }
+
+    fn body_steps(
+        &self,
+        source: &mut String,
+        body: &ComposedBody,
+        indent: &str,
+        element_type: &str,
+    ) -> Option<String> {
+        Some(push_body_steps(source, body, indent, element_type))
+    }
+
+    fn finish(&self, value: &str, element_type: &str) -> Option<String> {
+        Some(format!(
+            "    out[gid] = {};\n}}\n",
+            write_cast(element_type, value)
+        ))
+    }
+}
+
+impl Wgsl {
+    fn nested(ty: &str, dims: &[usize]) -> String {
+        dims.iter().rev().fold(String::from(ty), |inner, dim| {
+            format!("array<{inner}, {dim}>")
+        })
     }
 }

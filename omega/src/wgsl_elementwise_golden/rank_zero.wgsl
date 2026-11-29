@@ -1,0 +1,29 @@
+fn proxima_erf(x: f32) -> f32 {
+    let sign: f32 = select(1.0, -1.0, x < 0.0);
+    let magnitude: f32 = abs(x);
+    let t: f32 = 1.0 / fma(0.3275911, magnitude, 1.0);
+    let poly: f32 = t * fma(fma(fma(fma(1.061405429, t, -1.453152027), t, 1.421413741), t, -0.284496736), t, 0.254829592);
+    return sign * fma(poly, -exp(-magnitude * magnitude), 1.0);
+}
+
+struct Uniforms {
+    total_elements: i32,
+    extents: array<i32, 1>,
+    operand_base: array<i32, 1>,
+    operand_strides: array<array<i32, 1>, 1>,
+};
+
+@group(0) @binding(0) var<storage, read> in0: array<f32>;
+@group(0) @binding(1) var<storage, read_write> out: array<f32>;
+@group(0) @binding(2) var<storage, read> u: Uniforms;
+
+@compute @workgroup_size(64)
+fn omega_wgsl_elementwise_r0_n1_tanh_wide(@builtin(global_invocation_id) global_id: vec3<u32>, @builtin(num_workgroups) num_workgroups: vec3<u32>) {
+    let gid: i32 = i32(global_id.x + global_id.y * num_workgroups.x * 64u);
+    if (gid >= u.total_elements) { return; }
+    var off0: i32 = u.operand_base[0];
+    var scratch: array<f32, 1>;
+    scratch[0] = in0[off0];
+    let step0: f32 = tanh(scratch[0]);
+    out[gid] = step0;
+}

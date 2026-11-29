@@ -257,6 +257,7 @@ impl Dialect for Cuda {
         quantized: &[Option<Codec>],
         index: usize,
         offset: &str,
+        _element_type: &str,
     ) -> Option<String> {
         Some(operand_read(self.target, quantized, index, offset))
     }
@@ -271,7 +272,7 @@ impl Dialect for Cuda {
         Some(push_body_steps(source, body, indent, element_type))
     }
 
-    fn finish(&self, value: &str) -> Option<String> {
+    fn finish(&self, value: &str, _element_type: &str) -> Option<String> {
         Some(format!("    out[gid] = {value};\n}}\n"))
     }
 }

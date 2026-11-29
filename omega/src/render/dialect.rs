@@ -6,7 +6,9 @@
 //! parameter and never a trait object.
 
 use alloc::borrow::Cow;
+use alloc::format;
 use alloc::string::String;
+use alloc::vec::Vec;
 
 use proxima_tensor::ComposedBody;
 
@@ -122,14 +124,53 @@ pub trait Dialect {
     ) -> Option<String> {
         None
     }
-    /// The expression reading operand `index` of `quantized` at element offset `offset`.
+    /// The expression reading operand `index` of `quantized` at element offset `offset`, for a
+    /// kernel computing in `element_type`.
     fn operand_read(
+        &self,
+        _quantized: &[Option<Codec>],
+        _index: usize,
+        _offset: &str,
+        _element_type: &str,
+    ) -> Option<String> {
+        None
+    }
+    /// A mutable local named `name` of type `ty` starting at `value`; a dialect whose
+    /// [`Dialect::declare`] is already mutable keeps this default.
+    fn variable(&self, ty: &str, name: &str, value: &str) -> String {
+        self.declare(ty, name, value)
+    }
+    /// [`Dialect::array`] for a local rather than a uniform field; a dialect that spells both the
+    /// same keeps this default.
+    fn local_array(&self, ty: &str, name: &str, dims: &[usize]) -> Option<String> {
+        self.array(ty, name, dims)
+    }
+    /// The statement dividing the local `target` by `divisor` in place, with no terminator.
+    fn divide_assign(&self, target: &str, divisor: &str) -> String {
+        format!("{target} /= {divisor}")
+    }
+    /// The uniform fields, each already a [`Dialect::array`] declaration, that a dialect whose
+    /// packed operands convert an element offset at run time carries; none by default.
+    fn packed_row_fields(
+        &self,
+        _quantized: &[Option<Codec>],
+        _operand_count: usize,
+    ) -> Vec<String> {
+        Vec::new()
+    }
+    /// The statements that must precede the read of operand `index` at `offset`, each indented one
+    /// level and newline terminated, or `None` when the read needs none.
+    fn operand_setup(
         &self,
         _quantized: &[Option<Codec>],
         _index: usize,
         _offset: &str,
     ) -> Option<String> {
         None
+    }
+    /// The element type of the buffer a packed operand binds as.
+    fn packed_buffer_element(&self) -> Option<Cow<'static, str>> {
+        self.unsigned(1)
     }
     /// Append the declarations of `body`'s steps to `source`, each indented by `indent`, and return
     /// the expression holding the body's result.
@@ -142,8 +183,9 @@ pub trait Dialect {
     ) -> Option<String> {
         None
     }
-    /// The store of `value` to this lane's output element and the end of the kernel.
-    fn finish(&self, _value: &str) -> Option<String> {
+    /// The store of `value`, computed in `element_type`, to this lane's output element and the end
+    /// of the kernel.
+    fn finish(&self, _value: &str, _element_type: &str) -> Option<String> {
         None
     }
 }
