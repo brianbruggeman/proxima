@@ -35,8 +35,9 @@ pub(super) fn refit_rows(plan: &mut Plan, symbols: &[u64]) -> Result<bool, Metal
         };
         next[position] = patched;
     }
-    let policy = crate::bind_plan::binding_policy(plan.rebind.numeric_policy, &executes());
-    crate::lowering::lower(&mut next, policy, &executes());
+    // the one lower after the row template rewrote the extents, under the plan's own facts
+    let policy = crate::bind_plan::binding_policy(plan.rebind.numeric_policy, &plan.rebind.facts);
+    crate::lowering::lower(&mut next, policy, &plan.rebind.facts);
     let patches: Vec<(usize, BoundOp)> = next
         .into_iter()
         .enumerate()
@@ -94,7 +95,7 @@ fn third_rows(bound: u64, rows: u64, capacity: u64) -> Option<u64> {
     })
 }
 
-fn bind_at(plan: &Plan, symbols: &[u64], rows: u64) -> Result<Vec<BoundOp>, MetalError> {
+pub(super) fn bind_at(plan: &Plan, symbols: &[u64], rows: u64) -> Result<Vec<BoundOp>, MetalError> {
     let mut moved = symbols.to_vec();
     moved[0] = rows;
     rebind_at(&plan.program, &moved, &plan.prepared, &plan.rebind).map(|prepared| prepared.resolved)

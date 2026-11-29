@@ -225,7 +225,7 @@ fn prepare_bound(
             &shapes,
             &effective_outputs,
             &bind_config,
-            &executes(),
+            &context.facts,
         )
         .map_err(|error| bind_refusal(error, &formats))?
     };
@@ -2083,6 +2083,8 @@ pub(crate) struct RebindContext {
     pub(crate) placed_input_nodes: Vec<NodeId>,
     /// The diagnostic switches the plan was built under; a rebind re-reads the repeat-node switches from here.
     pub(crate) diagnostics: MetalDiagnostics,
+    /// The facts the plan was bound and lowered under; every rebind and refit reads these, never the ambient grant.
+    pub(crate) facts: proxima_tensor::Executes,
 }
 
 /// [`prepare_bound`] at `symbols` over the packed operands `previous` already attributed,
@@ -2093,7 +2095,7 @@ pub(super) fn rebind_at(
     previous: &Prepared,
     context: &RebindContext,
 ) -> Result<Prepared, MetalError> {
-    let numeric_policy = crate::bind_plan::binding_policy(context.numeric_policy, &executes());
+    let numeric_policy = crate::bind_plan::binding_policy(context.numeric_policy, &context.facts);
     let narrowed = narrow_accumulations(program, numeric_policy);
     let shapes = infer(&narrowed, symbols)?;
     prepare_bound(

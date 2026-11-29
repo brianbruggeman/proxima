@@ -225,3 +225,21 @@ fn a_plan_outside_the_wide_class_primes_nothing() {
     assert!(!narrow.prime_row_template(&[8]).expect("a declined prime is not an error"));
     assert_eq!(narrow.row_template_verdict(), None);
 }
+
+#[test]
+fn a_plan_retains_the_facts_it_was_lowered_under_and_rebinds_and_refits_with_them() {
+    let (program, output) = projection_program();
+    let mut checked = 0;
+    for rows in [16_u64, 256, 487] {
+        let mut plan = plan_at(&program, output, BUILD_ROWS);
+        assert_eq!(plan.rebind.facts, executes());
+        run_bits(&plan, output, BUILD_ROWS);
+        let fresh = plan_at(&program, output, rows);
+        let rebound = super::refit_rows::bind_at(&plan, &[BUILD_ROWS], rows).expect("the rebind binds");
+        assert_eq!(rebound, fresh.prepared.resolved, "{rows} rows: rebind through retained facts");
+        assert!(refit_rows(&mut plan, &[rows]).expect("the refit resolves"));
+        assert_eq!(plan.prepared.resolved, fresh.prepared.resolved, "{rows} rows: refit through retained facts");
+        checked += 1;
+    }
+    assert_eq!(checked, 3);
+}

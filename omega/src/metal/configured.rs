@@ -93,6 +93,7 @@ pub fn plan_named_with_config_and_placed_inputs(
             wavefront: config.wavefront_schedule,
             placed_input_nodes: placed_input_nodes.to_vec(),
             diagnostics: config.metal_diagnostics.clone(),
+            facts: super::executes(),
         },
     )?;
     let has_dense_bf16_candidate = plan.prepared.resolved.iter().any(|bound| {

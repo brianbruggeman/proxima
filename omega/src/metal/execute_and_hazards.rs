@@ -66,6 +66,7 @@ pub(super) fn plan_with_placed_inputs(
             wavefront: wavefront_schedule,
             placed_input_nodes: placed_input_nodes.to_vec(),
             diagnostics,
+            facts: executes(),
         },
     )?;
     #[cfg(feature = "instrument")]
@@ -91,7 +92,7 @@ pub(crate) fn plan_lowered(
     rebind: RebindContext,
 ) -> Plan {
     let (program, narrowed) = programs;
-    let binding = crate::bind_plan::binding_policy(rebind.numeric_policy, &executes());
+    let binding = crate::bind_plan::binding_policy(rebind.numeric_policy, &rebind.facts);
     let prepared = prepare_lowered(
         narrowed,
         symbols,

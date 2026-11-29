@@ -2355,7 +2355,7 @@ pub(crate) fn plan_metal_blocks(
     emit_knobs: crate::EmitKnobs,
     rebind: metal::RebindContext,
 ) -> Result<metal::Plan, MetalError> {
-    let facts = metal::executes();
+    let facts = rebind.facts;
     let binding = crate::bind_plan::binding_policy(rebind.numeric_policy, &facts);
     // an f64 accumulation island never reaches a device buffer: narrow once so the dtype gate,
     // the inferred shapes and the bind all read one program
