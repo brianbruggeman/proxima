@@ -9,6 +9,7 @@ use super::*;
 /// lane-span partial kernel (`[attention_decode]`), the one place those goldens
 /// differ from `main`; the merge text and the preamble are still `main`'s. They
 /// come from the `record_attn_goldens` example.
+#[cfg(feature = "metal")]
 mod golden_identity {
     use super::super::attn_golden_tests::{
         GOLDEN_PREFIX, golden_cases, golden_dir, preamble_of, rendered,

@@ -2907,7 +2907,9 @@ mod tests {
     use proxima_tensor::NodeId;
     use proxima_tensor::cpu::ExpertSource;
     #[cfg(all(feature = "metal", target_os = "macos"))]
-    use proxima_tensor::{Extent, IndexMap, Op, QuantizedBlock, ScalarOp, append, projection};
+    use proxima_tensor::{Extent, IndexMap, ScalarOp, append, projection};
+    #[cfg(any(feature = "cpu", all(feature = "metal", target_os = "macos")))]
+    use proxima_tensor::{Op, QuantizedBlock};
 
     #[cfg(all(feature = "metal", target_os = "macos"))]
     use super::MetalError;
@@ -3151,9 +3153,7 @@ mod tests {
             proxima_numeric::NumericPolicy::bit_exact().with_flash_narrowing(true),
         )
         .expect("plans the identity program on the CPU");
-        let super::Plan::Cpu(cpu) = &plan else {
-            panic!("the CPU engine plans a CPU plan");
-        };
+        let cpu = cpu_plan(&mut plan);
         assert!(
             cpu.execution_config.is_some(),
             "the configured path binds per execute"
@@ -3234,10 +3234,21 @@ mod tests {
 
     #[cfg(feature = "cpu")]
     fn set_rows(plan: &mut super::Plan, rows: u64) {
-        let super::Plan::Cpu(cpu) = plan else {
-            panic!("the CPU engine plans a CPU plan");
-        };
-        cpu.symbols = vec![rows];
+        cpu_plan(plan).symbols = vec![rows];
+    }
+
+    // a match, not let-else: with only the Cpu variant compiled the fallback arm is cfg'd out instead of irrefutable.
+    #[cfg(feature = "cpu")]
+    fn cpu_plan(plan: &mut super::Plan) -> &mut super::CpuPlan {
+        match plan {
+            super::Plan::Cpu(cpu) => cpu,
+            #[cfg(any(
+                feature = "wgpu-backend",
+                feature = "cuda-driver",
+                all(feature = "metal", target_os = "macos")
+            ))]
+            _ => panic!("the CPU engine plans a CPU plan"),
+        }
     }
 
     #[cfg(feature = "cpu")]

@@ -7081,6 +7081,7 @@ const STAGING_BUDGET_BYTES: usize = 32768;
 
 /// By hand, one simdgroup: IQ3_S's grid is 512 u32 = 2048 B = 512 words; each of 32 threads
 /// copies ceil(512 / 32) = 16; a lane reads 4 rows * 8 covered = 32 >= 16; 2048 <= 32768.
+#[cfg(feature = "metal")]
 #[test]
 fn iq3_s_row_blocked_geometry_stages_its_512_word_grid() {
     let expected = LevelStaging::Workgroup { words: 512 };
@@ -7090,6 +7091,7 @@ fn iq3_s_row_blocked_geometry_stages_its_512_word_grid() {
 
 /// By hand: IQ4_XS's ladder is 16 i8 = 16 B = 4 words; each thread copies ceil(4 / 32) = 1;
 /// a lane's reads are at least 1 (4 rows * covered >= 1); 16 <= 32768.
+#[cfg(feature = "metal")]
 #[test]
 fn iq4_xs_row_blocked_geometry_stages_its_four_word_ladder() {
     let expected = LevelStaging::Workgroup { words: 4 };
@@ -7099,6 +7101,7 @@ fn iq4_xs_row_blocked_geometry_stages_its_four_word_ladder() {
 
 /// The staged word count is a literal in the kernel text, so the pipeline key carries it: IQ3_S
 /// folds `_lst512`, IQ4_XS `_lst4`, and a body that stages nothing folds no `_lst`.
+#[cfg(feature = "metal")]
 #[test]
 fn a_staged_kernel_key_names_its_word_count_and_an_unstaged_key_does_not() {
     let cases = [
@@ -12819,6 +12822,7 @@ async fn block_codec_outside_the_plane_body_names_the_property_it_lacks(
     );
 }
 
+#[cfg(feature = "metal")]
 #[test]
 fn iq3_s_plain_product_single_token_reduce_is_admitted_to_the_row_blocked_kernel() {
     let bound = matmul_op_with_reduce(4, 2048, 1, ScalarOp::Add);
