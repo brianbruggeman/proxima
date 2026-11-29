@@ -98,7 +98,7 @@ The slot is stamped once, at bind. Every bind entry ends in `stamp_formats` (`pr
 
 ## 6. Lowering is a transform into an instruction set
 
-Lowering reads a `BoundOp` and writes text in a target language. Two shared pieces already do this for numeric formats.
+Lowering reads a `BoundOp` and writes text in a target language. Two shared pieces already do this for numeric formats. The axis roles of a two-operand reduce have one reading, `axis_ownership` (`proxima-tensor/src/bind/product_contraction.rs`): every product, unit-batched and dense-batched reader derives from it, so Metal, CUDA/HIP, WGSL and the CPU give each output axis the same role.
 
 **`Dialect`** (`omega/src/render/dialect.rs:28`) spells tokens only: scalar and integer type names, literals, casts, bit reinterpretation, six intrinsics (`Intrinsic`, `omega/src/render/dialect.rs:15`), a function head, a declaration, a select, a branch. Three impls:
 

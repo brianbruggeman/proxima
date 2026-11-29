@@ -30,15 +30,10 @@ type ProductBuilder = fn(&mut Vec<Op>, NodeId, NodeId, NodeId) -> NodeId;
 enum Allowed {
     RoutedSelAxisTheActivationDoesNotStride,
     RoutedCollapseBelowTiledMinimum,
-    DenseOpWithTwoActivationOnlyAxes,
-    A3DropsRoutedRole,
-    A3DemotesSecondRoutedAxis,
-    A3DemotesExtentOneFeature,
-    A3DemotesSharedStridedFeatureToBatch,
     BDeclinesOnOrdering,
 }
 
-const ALLOW_LIST: [(Allowed, usize); 8] = [
+const ALLOW_LIST: [(Allowed, usize); 3] = [
     (Allowed::RoutedSelAxisTheActivationDoesNotStride, 26),
     (
         Allowed::RoutedCollapseBelowTiledMinimum,
@@ -48,11 +43,6 @@ const ALLOW_LIST: [(Allowed, usize); 8] = [
             0
         },
     ),
-    (Allowed::DenseOpWithTwoActivationOnlyAxes, 2),
-    (Allowed::A3DropsRoutedRole, 34),
-    (Allowed::A3DemotesSecondRoutedAxis, 30),
-    (Allowed::A3DemotesExtentOneFeature, 1),
-    (Allowed::A3DemotesSharedStridedFeatureToBatch, 12),
     (Allowed::BDeclinesOnOrdering, 1),
 ];
 
@@ -145,41 +135,6 @@ fn note(tally: &mut Tally, allowed: Allowed, line: &str) {
     *tally.observed.entry(allowed).or_default() += 1;
 }
 
-fn classify_a1_a3(
-    reading: &Reading<'_>,
-    a1: &ProductContraction,
-    a1_roles: &Roles,
-    a3_roles: &Roles,
-) -> Option<Allowed> {
-    let differing: Vec<usize> = (0..a1_roles.len())
-        .filter(|&position| a1_roles[position] != a3_roles[position])
-        .collect();
-    let at_differing = |role: &str| differing.iter().all(|&at| a1_roles[at] == role);
-    let a3_at_differing =
-        |roles: &[&str]| differing.iter().all(|&at| roles.contains(&a3_roles[at]));
-    if a1.routed_positions.len() == 1 && at_differing("routed") && a3_at_differing(&["token"]) {
-        return Some(Allowed::A3DropsRoutedRole);
-    }
-    if a1.routed_positions.len() > 1
-        && at_differing("routed")
-        && a3_at_differing(&["token", "broadcast", "batch"])
-        && differing.iter().any(|&at| a3_roles[at] != "token")
-    {
-        return Some(Allowed::A3DemotesSecondRoutedAxis);
-    }
-    if at_differing("feature") && a3_at_differing(&["batch"]) {
-        let extent_one = differing
-            .iter()
-            .all(|&at| reading.op.extents[usize::from(reading.output_axes[at])] == 1);
-        return Some(if extent_one {
-            Allowed::A3DemotesExtentOneFeature
-        } else {
-            Allowed::A3DemotesSharedStridedFeatureToBatch
-        });
-    }
-    None
-}
-
 fn compare(label: &str, bound: &BoundOp, tally: &mut Tally) {
     let BoundOpKind::Reduce {
         keep: Keep::Reduce,
@@ -237,25 +192,14 @@ fn compare(label: &str, bound: &BoundOp, tally: &mut Tally) {
     let (Some(a1), Some(a1_roles)) = (a1, a1_roles) else {
         return;
     };
-    if let (Some((a3_weight, a3_facts)), Some(a3_roles)) = (&a3, &a3_roles) {
-        let a3_total_differs = a3_facts.token_total != a1.token_total;
-        if a1_roles != *a3_roles {
-            let line = format!(
-                "op={label} A1={a1_roles:?} total={} A3[w{a3_weight}]={a3_roles:?} total={}",
-                a1.token_total, a3_facts.token_total
-            );
-            if *a3_weight == weight
-                && a3_total_differs
-                && a1.token_positions.len() > 1
-                && a1.routed_positions.is_empty()
-            {
-                note(tally, Allowed::DenseOpWithTwoActivationOnlyAxes, &line);
-            } else if let Some(entry) = classify_a1_a3(&reading, &a1, &a1_roles, a3_roles) {
-                note(tally, entry, &line);
-            } else {
-                tally.unlisted.push(format!("A1 vs A3: {line}"));
-            }
-        }
+    if let (Some((a3_weight, a3_facts)), Some(a3_roles)) = (&a3, &a3_roles)
+        && (a1_roles != *a3_roles || a3_facts.token_total != a1.token_total)
+    {
+        let line = format!(
+            "op={label} A1={a1_roles:?} total={} A3[w{a3_weight}]={a3_roles:?} total={}",
+            a1.token_total, a3_facts.token_total
+        );
+        tally.unlisted.push(format!("A1 vs A3: {line}"));
     }
     compare_packed_row(label, &reading, &a1, &a1_roles, tally);
 }

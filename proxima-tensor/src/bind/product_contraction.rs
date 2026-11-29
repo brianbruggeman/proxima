@@ -14,13 +14,50 @@ pub struct ProductContraction {
     pub routed_positions: Vec<usize>,
     /// Output positions both operands stride, or neither strides over an extent of one:
     /// the attention heads of `non_causal_attention_heads`. Always empty for a
-    /// [`product_contraction`]; filled by [`dense_batched_contraction`].
+    /// [`product_contraction`]; filled by [`axis_ownership`].
     pub batch_positions: Vec<usize>,
     pub token_total: u64,
     pub reduction_extent: u64,
     pub gathered_operands: usize,
     /// Whether the weight operand is the one that reads through a gather.
     pub weight_gathered: bool,
+}
+
+impl ProductContraction {
+    /// The one feature position a tiled matmul walks: the last position the weight owns.
+    #[must_use]
+    pub fn tile_feature(&self) -> Option<usize> {
+        self.feature_positions.last().copied()
+    }
+
+    /// The one token position a tiled matmul walks: the first position the activation owns.
+    #[must_use]
+    pub fn tile_token(&self) -> Option<usize> {
+        self.token_positions.first().copied()
+    }
+
+    /// The positions a tiled matmul runs one matrix over: every batch position, every feature
+    /// position but the tile's, and every token position but the tile's, in `output_axes` order.
+    #[must_use]
+    pub fn depth_positions(&self, output_axes: &[u16]) -> Vec<usize> {
+        let feature = self.tile_feature();
+        let token = self.tile_token();
+        let mut depth = self.batch_positions.clone();
+        depth.extend(
+            self.feature_positions
+                .iter()
+                .copied()
+                .filter(|&position| Some(position) != feature),
+        );
+        depth.extend(
+            self.token_positions
+                .iter()
+                .copied()
+                .filter(|&position| Some(position) != token),
+        );
+        depth.sort_unstable_by_key(|&position| output_axes[position]);
+        depth
+    }
 }
 
 /// Whether `body` is exactly one multiply of operands `first` and `second`, in either order.
@@ -136,18 +173,16 @@ pub fn unit_batched_product_contraction(bound: &BoundOp, weight: usize) -> Optio
 }
 
 /// The batch-aware reading of a dense two-operand product: the weight operand
-/// index, and the facts narrowed to one matrix. Roles come from stride
-/// ownership, never from packed-ness: the weight owns the last exclusively
-/// owned output position, whose position is the one feature position; the first
-/// position the other operand exclusively owns is the one token position, with
-/// `token_total` its extent; every other position (both-strided, broadcast over
-/// an extent of one, or a further exclusive position) is a batch position, in
-/// output-axis order. `None` when no position is exclusively owned by each
-/// operand, or an axis neither operand strides has an extent above one.
+/// index, and the true roles of [`axis_ownership`] for it. The weight is the
+/// operand owning the last exclusively owned output position. The roles are
+/// not rewritten: a backend whose dense batched matmul walks one tile reads it
+/// through [`ProductContraction::tile_feature`], [`ProductContraction::tile_token`]
+/// and [`ProductContraction::depth_positions`]. `None` when no position is
+/// exclusively owned by each operand, or an axis neither operand strides has
+/// an extent above one.
 ///
 /// This is the shape a backend's dense batched matmul takes, for example the
-/// output of `non_causal_attention_heads`; a backend asks [`contraction_form`]
-/// of the result rather than deriving ownership itself.
+/// output of `non_causal_attention_heads`.
 #[must_use]
 pub fn dense_batched_contraction(bound: &BoundOp) -> Option<(usize, ProductContraction)> {
     let BoundOpKind::Reduce {
@@ -169,33 +204,9 @@ pub fn dense_batched_contraction(bound: &BoundOp) -> Option<(usize, ProductContr
         }
     })?;
     let facts = product_facts(bound, weight)?;
-    let feature = *facts.feature_positions.last()?;
-    let token = *facts.token_positions.first()?;
-    let mut batch_positions = facts.batch_positions;
-    batch_positions.extend(
-        facts
-            .feature_positions
-            .iter()
-            .copied()
-            .filter(|&position| position != feature),
-    );
-    batch_positions.extend(
-        facts
-            .token_positions
-            .iter()
-            .copied()
-            .filter(|&position| position != token),
-    );
-    batch_positions.sort_unstable_by_key(|&position| output_axes[position]);
-    let narrowed = ProductContraction {
-        feature_positions: alloc::vec![feature],
-        token_positions: alloc::vec![token],
-        routed_positions: Vec::new(),
-        batch_positions,
-        token_total: bound.extents[output_axes[token] as usize],
-        ..facts
-    };
-    Some((weight, narrowed))
+    facts.tile_feature()?;
+    facts.tile_token()?;
+    Some((weight, facts))
 }
 
 fn product_facts(bound: &BoundOp, weight: usize) -> Option<ProductContraction> {

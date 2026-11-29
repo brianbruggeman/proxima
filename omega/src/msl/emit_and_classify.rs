@@ -5136,13 +5136,15 @@ pub(super) fn classify_dense_batched_gemm(
                 .map(|&position| output_axes[position])
                 .collect()
         };
-        let feature_axes = axes_at(&contraction.feature_positions);
-        let token_axes = axes_at(&contraction.token_positions);
-        let batch_axes = axes_at(&contraction.batch_positions);
-        let (&[feature_axis], &[token_axis]) = (feature_axes.as_slice(), token_axes.as_slice())
+        let (Some(tile_feature), Some(tile_token)) =
+            (contraction.tile_feature(), contraction.tile_token())
         else {
             return Err(DenseBatchedGemmRejection::AxisOwnershipAmbiguous);
         };
+        let (feature_axis, token_axis) = (output_axes[tile_feature], output_axes[tile_token]);
+        let feature_axes = vec![feature_axis];
+        let token_axes = vec![token_axis];
+        let batch_axes = axes_at(&contraction.depth_positions(output_axes));
         let weight_layout = &operands[weight].1;
         let other_layout = &operands[other].1;
         // A single-axis group trivially folds contiguously (no `windows(2)`
@@ -5161,8 +5163,12 @@ pub(super) fn classify_dense_batched_gemm(
         if !groups_contiguous {
             return Err(DenseBatchedGemmRejection::AxisGroupNotContiguous);
         }
-        let token_extent = contraction.token_total;
-        if contraction_form(&contraction, &with_contraction_grants(Executes::BASE))
+        let token_extent = resolved.extents[token_axis as usize];
+        let tile = ProductContraction {
+            token_total: token_extent,
+            ..contraction
+        };
+        if contraction_form(&tile, &with_contraction_grants(Executes::BASE))
             != ContractionForm::Tiled
         {
             return Err(DenseBatchedGemmRejection::TokenExtentBelowMinimum {
