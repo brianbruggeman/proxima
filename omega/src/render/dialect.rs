@@ -54,6 +54,10 @@ pub trait Dialect {
     fn byte_buffer(&self, name: &str) -> Option<String>;
     /// The byte at `index` of the byte buffer `buffer`.
     fn byte_at(&self, buffer: &str, index: &str) -> String;
+    /// Storage qualifier for an immutable device-wide lookup table.
+    fn constant_storage(&self) -> Option<&'static str> {
+        None
+    }
     /// A local declaration statement.
     fn declare(&self, ty: &str, name: &str, value: &str) -> String;
     /// A conditional value.

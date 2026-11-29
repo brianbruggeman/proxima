@@ -5993,6 +5993,61 @@ fn run_gathered_experts_on_cuda(
         .to_vec()
 }
 
+#[proxima::test]
+#[case::iq3_s(Codec::Iq3S, proxima_gguf::quant::iq3_s::dequantize_block)]
+#[case::iq4_xs(Codec::Iq4Xs, proxima_gguf::quant::iq4_xs::dequantize_block)]
+async fn packed_levels_route_strided_experts_at_cpu_parity(
+    #[case] codec: Codec,
+    #[case] dequantize: fn(&[u8], &mut [f32]),
+) {
+    let (experts, rows) = (2usize, 2usize);
+    let width = usize::from(codec.elements_per_block());
+    let block_bytes = usize::from(codec.bytes_per_block());
+    let expert_bytes = block_bytes * rows;
+    let stride_bytes = expert_bytes * 2;
+    let mut packed = vec![0u8; (experts - 1) * stride_bytes + expert_bytes];
+    let mut decoded = vec![0.0; experts * rows * width];
+    for expert in 0..experts {
+        for row in 0..rows {
+            let start = expert * stride_bytes + row * block_bytes;
+            let block = &mut packed[start..start + block_bytes];
+            block[..2].copy_from_slice(&0x3400u16.to_le_bytes()); // binary16 0.25
+            for (index, byte) in block.iter_mut().enumerate().skip(2) {
+                *byte = (index as u8)
+                    .wrapping_mul(53)
+                    .wrapping_add((expert * 47 + row * 113) as u8);
+            }
+            let start = (expert * rows + row) * width;
+            dequantize(block, &mut decoded[start..start + width]);
+        }
+    }
+
+    let route = [1.0, 0.0, 1.0];
+    let activation: Vec<_> = (0..route.len() * width)
+        .map(|index| ((index % 7) as f32 - 3.0) * 0.125)
+        .collect();
+    let expected: Vec<f32> = route
+        .iter()
+        .zip(activation.chunks_exact(width))
+        .flat_map(|(&expert, input)| {
+            let start = expert as usize * rows * width;
+            decoded[start..start + rows * width]
+                .chunks_exact(width)
+                .map(move |weights| weights.iter().zip(input).map(|(left, right)| left * right).sum())
+        })
+        .collect();
+
+    let from_cuda = run_gathered_experts_on_cuda(
+        QuantizedBlock::PackedStrided { codec, bytes: &packed, expert_bytes, stride_bytes },
+        (experts as u32, rows as u32, width as u32),
+        &route,
+        &activation,
+    );
+
+    assert!(expected.iter().any(|value| *value != 0.0));
+    assert_eq!(from_cuda, expected, "{codec:?}");
+}
+
 #[test]
 fn a_strided_fused_gate_up_stack_uploads_and_routes_on_cuda_bit_identically_to_the_packed_copy() {
     use proxima_gguf::quant::q4_k::{BLOCK_BYTES, QK_K, quantize};

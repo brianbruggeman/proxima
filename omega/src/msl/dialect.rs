@@ -17,6 +17,10 @@ use crate::render::{Dialect, HardwareScalar, Intrinsic};
 pub struct Msl;
 
 impl Dialect for Msl {
+    fn constant_storage(&self) -> Option<&'static str> {
+        Some("constant")
+    }
+
     fn scalar(&self, scalar: HardwareScalar) -> Option<Cow<'static, str>> {
         SCALAR_SPELLINGS[scalar.index()].map(|(name, _)| Cow::Borrowed(name))
     }

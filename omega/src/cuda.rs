@@ -2976,6 +2976,38 @@ fn push_gather_base_add(source: &mut String, resolved: &BoundOp, index: usize, i
     }
 }
 
+fn packed_level_name(codec: Codec) -> Option<&'static str> {
+    match codec {
+        Codec::Iq3S => Some("iq3_s_element"),
+        Codec::Iq4Xs => Some("iq4_xs_element"),
+        _ => None,
+    }
+}
+
+fn push_packed_levels(
+    target: Target,
+    source: &mut String,
+    quantized: &[Option<Codec>],
+    node: NodeId,
+) -> Result<(), EmitError> {
+    let dialect = Cuda { target };
+    for codec in quantized.iter().copied().flatten() {
+        let Some(name) = packed_level_name(codec) else {
+            continue;
+        };
+        if source.contains(name) {
+            continue;
+        }
+        let Codec::Levels(format) = codec else {
+            return Err(EmitError::CudaUnsupportedCodec { node });
+        };
+        let helper = crate::render::level_element(&dialect, &format, name)
+            .ok_or(EmitError::CudaUnsupportedCodec { node })?;
+        source.push_str(&helper);
+    }
+    Ok(())
+}
+
 /// How operand `index` is READ, given the element-offset expression the
 /// caller already computed — the CUDA counterpart of
 /// `crate::msl::operand_read`, same per-element-only scope (no row-blocked
@@ -3030,6 +3062,14 @@ fn operand_read(
         Some(Codec::BFloat16) => Ok(format!(
             "bf16_element(in{index} + ({offset} / {BFLOAT16_BLOCK_ELEMENTS}) * {BFLOAT16_BLOCK_BYTES}, (unsigned int)({offset} % {BFLOAT16_BLOCK_ELEMENTS}))"
         )),
+        Some(codec @ (Codec::Iq3S | Codec::Iq4Xs)) => {
+            let name = packed_level_name(codec).ok_or(EmitError::CudaUnsupportedCodec { node })?;
+            let elements = codec.elements_per_block();
+            let bytes = codec.bytes_per_block();
+            Ok(format!(
+                "{name}(in{index} + ({offset} / {elements}) * {bytes}, (unsigned int)({offset} % {elements}))"
+            ))
+        }
         // a future codec must choose here; no silent raw read of packed bytes
         Some(
             Codec::Q5_1
@@ -3043,9 +3083,7 @@ fn operand_read(
             | Codec::Iq2Xs
             | Codec::Iq2S
             | Codec::Iq3Xxs
-            | Codec::Iq3S
             | Codec::Iq4Nl
-            | Codec::Iq4Xs
             | Codec::Tq10
             | Codec::Tq20
             | Codec::Mxfp4
@@ -3128,6 +3166,7 @@ fn render_elementwise(
 
     let mut source = String::new();
     preamble(target, &mut source, element_type);
+    push_packed_levels(target, &mut source, quantized, resolved.node)?;
 
     source.push_str("struct Uniforms {\n");
     source.push_str(&format!("    {word_c} total_elements;\n"));
@@ -4479,6 +4518,7 @@ fn render_reduce(
     let route = grouped.map(|plan| &plan.route);
     let mut source = String::new();
     preamble(target, &mut source, element_type);
+    push_packed_levels(target, &mut source, quantized, resolved.node)?;
     if gemm.is_some() {
         source.push_str(MMA_INSTRUCTION);
         source.push_str(MMA_GEMM_HELPERS);
@@ -4665,6 +4705,7 @@ fn render_scan(
 
     let mut source = String::new();
     preamble(target, &mut source, element_type);
+    push_packed_levels(target, &mut source, quantized, resolved.node)?;
 
     source.push_str("struct Uniforms {\n");
     source.push_str(&format!("    {word_c} outer_total;\n"));

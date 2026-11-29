@@ -4977,6 +4977,8 @@ fn packed_codec(block: &QuantizedBlock<'_>) -> Option<Codec> {
         | Codec::Q2_0
         | Codec::Pq2_0
         | Codec::Ptq1_0
+        | Codec::Iq3S
+        | Codec::Iq4Xs
         | Codec::Float16
         | Codec::BFloat16 => Some(*codec),
         Codec::Q5_1
@@ -4990,9 +4992,7 @@ fn packed_codec(block: &QuantizedBlock<'_>) -> Option<Codec> {
         | Codec::Iq2Xs
         | Codec::Iq2S
         | Codec::Iq3Xxs
-        | Codec::Iq3S
         | Codec::Iq4Nl
-        | Codec::Iq4Xs
         | Codec::Tq10
         | Codec::Tq20
         | Codec::Mxfp4
@@ -5160,7 +5160,7 @@ mod tests {
 
     const KERNEL_CACHE_DIR_VAR: &str = "PROXIMA_CUDA_KERNEL_CACHE_DIR";
 
-    const CUDA_UNPACKABLE: [Codec; 18] = [
+    const CUDA_UNPACKABLE: [Codec; 16] = [
         Codec::Q5_1,
         Codec::Q4_1,
         Codec::Q8_1,
@@ -5172,16 +5172,14 @@ mod tests {
         Codec::Iq2Xs,
         Codec::Iq2S,
         Codec::Iq3Xxs,
-        Codec::Iq3S,
         Codec::Iq4Nl,
-        Codec::Iq4Xs,
         Codec::Tq10,
         Codec::Tq20,
         Codec::Mxfp4,
         Codec::Nvfp4,
     ];
 
-    const CODECS_WITH_CUDA_KERNEL: [Codec; 14] = [
+    const CODECS_WITH_CUDA_KERNEL: [Codec; 16] = [
         Codec::Q2K,
         Codec::Q3K,
         Codec::Q4K,
@@ -5194,6 +5192,8 @@ mod tests {
         Codec::Q2_0,
         Codec::Pq2_0,
         Codec::Ptq1_0,
+        Codec::Iq3S,
+        Codec::Iq4Xs,
         Codec::Float16,
         Codec::BFloat16,
     ];

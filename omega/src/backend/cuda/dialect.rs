@@ -59,6 +59,10 @@ impl Cuda {
 }
 
 impl Dialect for Cuda {
+    fn constant_storage(&self) -> Option<&'static str> {
+        Some("static __device__ __constant__")
+    }
+
     fn scalar(&self, scalar: HardwareScalar) -> Option<Cow<'static, str>> {
         self.token(scalar).map(Cow::Borrowed)
     }
