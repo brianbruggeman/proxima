@@ -12,9 +12,9 @@ use proxima_tensor::spec::{
     reduce_like, scalar_constant_like, slotwise_gathered_expert_product,
 };
 use proxima_tensor::{
-    BoundOp, BoundOpKind, Executes, Extent, Keep, NodeId, Op, ProductContraction, ReduceInit,
-    ScalarOp, dense_batched_contraction, infer, product_contraction,
-    unit_batched_product_contraction,
+    BoundOp, BoundOpKind, ContractionLimits, Executes, Extent, Keep, NodeId, Op,
+    ProductContraction, ReduceInit, ScalarOp, dense_batched_contraction, infer,
+    product_contraction, unit_batched_product_contraction,
 };
 
 use super::{
@@ -22,6 +22,7 @@ use super::{
     leaf_formats, model_fixtures, plain, root_of,
 };
 use crate::lowering::token_split::{routed_axes_leave_one_token_row, split_token_feature_axes};
+use crate::msl::executes;
 
 type Roles = Vec<&'static str>;
 type ProductBuilder = fn(&mut Vec<Op>, NodeId, NodeId, NodeId) -> NodeId;
@@ -32,17 +33,15 @@ enum Allowed {
     RoutedCollapseBelowTiledMinimum,
 }
 
-const ALLOW_LIST: [(Allowed, usize); 2] = [
-    (Allowed::RoutedSelAxisTheActivationDoesNotStride, 26),
-    (
-        Allowed::RoutedCollapseBelowTiledMinimum,
-        if cfg!(feature = "metal-tiled-gemm") {
-            26
-        } else {
-            0
-        },
-    ),
-];
+fn allow_list(contraction: Option<ContractionLimits>) -> [(Allowed, usize); 2] {
+    [
+        (Allowed::RoutedSelAxisTheActivationDoesNotStride, 26),
+        (
+            Allowed::RoutedCollapseBelowTiledMinimum,
+            if contraction.is_some() { 26 } else { 0 },
+        ),
+    ]
+}
 
 struct Reading<'op> {
     op: &'op BoundOp,
@@ -133,7 +132,12 @@ fn note(tally: &mut Tally, allowed: Allowed, line: &str) {
     *tally.observed.entry(allowed).or_default() += 1;
 }
 
-fn compare(label: &str, bound: &BoundOp, tally: &mut Tally) {
+fn compare(
+    label: &str,
+    bound: &BoundOp,
+    contraction: Option<ContractionLimits>,
+    tally: &mut Tally,
+) {
     let BoundOpKind::Reduce {
         keep: Keep::Reduce,
         output_axes,
@@ -199,7 +203,7 @@ fn compare(label: &str, bound: &BoundOp, tally: &mut Tally) {
         );
         tally.unlisted.push(format!("A1 vs A3: {line}"));
     }
-    compare_packed_row(label, &reading, &a1, &a1_roles, tally);
+    compare_packed_row(label, &reading, &a1, &a1_roles, contraction, tally);
 }
 
 fn compare_packed_row(
@@ -207,6 +211,7 @@ fn compare_packed_row(
     reading: &Reading<'_>,
     a1: &ProductContraction,
     a1_roles: &Roles,
+    contraction: Option<ContractionLimits>,
     tally: &mut Tally,
 ) {
     let bound = reading.op;
@@ -232,6 +237,7 @@ fn compare_packed_row(
             split_tokens.clone(),
             split_features,
             reading.output_axes,
+            contraction,
         );
         (split_tokens, final_tokens)
     });
@@ -450,6 +456,7 @@ fn every_axis_classifier_assigns_the_same_role_where_it_answers_the_same_questio
     let mut fixtures = all_fixtures();
     fixtures.extend(extra_fixtures());
     let mut tally = Tally::default();
+    let contraction = executes().contraction;
     let mut bound_ops = 0;
     for fixture in &fixtures {
         let shapes = infer(&fixture.program, &fixture.symbols).expect("fixture infers");
@@ -466,7 +473,12 @@ fn every_axis_classifier_assigns_the_same_role_where_it_answers_the_same_questio
         .expect("the shared stage binds the fixture");
         for (index, op) in bound.resolved.iter().enumerate() {
             bound_ops += 1;
-            compare(&format!("{}#{index}", fixture.name), op, &mut tally);
+            compare(
+                &format!("{}#{index}", fixture.name),
+                op,
+                contraction,
+                &mut tally,
+            );
         }
     }
     println!(
@@ -496,7 +508,7 @@ fn every_axis_classifier_assigns_the_same_role_where_it_answers_the_same_questio
         "disagreements not on the allow-list:\n{}",
         tally.unlisted.join("\n")
     );
-    for (entry, expected) in ALLOW_LIST {
+    for (entry, expected) in allow_list(contraction) {
         let seen = tally.observed.get(&entry).copied().unwrap_or(0);
         assert_eq!(
             seen, expected,

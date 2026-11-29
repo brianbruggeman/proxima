@@ -9,8 +9,8 @@ use proxima_numeric::run_plan::run_admits;
 use proxima_numeric::{NumericPolicy, NumericRewrite, admit};
 use proxima_tensor::Op;
 use proxima_tensor::{
-    BoundOp, BoundOpKind, Executes, Keep, Layout, NodeId, ReduceInit, ReduceLimits, ScalarOp,
-    StepArg, gathered_operand_count, granted_limits, is_int8_run_layout,
+    BoundOp, BoundOpKind, ContractionLimits, Executes, Keep, Layout, NodeId, ReduceInit,
+    ReduceLimits, ScalarOp, StepArg, gathered_operand_count, granted_limits, is_int8_run_layout,
 };
 
 pub(crate) mod token_split;
@@ -186,7 +186,7 @@ pub fn lower(ops: &mut [BoundOp], policy: NumericPolicy, executes: &Executes) {
         op.staged_matvec_per_gather_slot = staged.is_some_and(|(_, _, per_slot)| per_slot);
         op.activation_rows_per_fold = executes
             .activation_rows_per_fold
-            .and_then(|limit| packed_row_activation_rows(op, limit));
+            .and_then(|limit| packed_row_activation_rows(op, limit, executes.contraction));
     }
 }
 
@@ -202,7 +202,11 @@ pub(crate) fn activation_rows_for(token_total: u64, limit: u32) -> u32 {
 /// The rows per fold for every two-operand `Reduce` with exactly one packed operand. A backend's
 /// own admission (codec table, block multiples, knobs) narrows which of these ops it serves with a
 /// row-blocked kernel; the value is written for all of them so no backend re-derives it.
-fn packed_row_activation_rows(op: &BoundOp, limit: u32) -> Option<u32> {
+fn packed_row_activation_rows(
+    op: &BoundOp,
+    limit: u32,
+    contraction: Option<ContractionLimits>,
+) -> Option<u32> {
     let BoundOpKind::Reduce {
         keep: Keep::Reduce,
         output_axes,
@@ -221,7 +225,8 @@ fn packed_row_activation_rows(op: &BoundOp, limit: u32) -> Option<u32> {
     let ([weight], 2) = (packed.as_slice(), formats.len()) else {
         return None;
     };
-    let tokens = token_split::packed_row_token_total(op, output_axes, out_layout, *weight);
+    let tokens =
+        token_split::packed_row_token_total(op, output_axes, out_layout, *weight, contraction);
     Some(activation_rows_for(tokens, limit))
 }
 

@@ -1,6 +1,6 @@
 use alloc::vec::Vec;
 
-use proxima_tensor::{BoundOp, Layout};
+use proxima_tensor::{BoundOp, ContractionLimits, Layout};
 
 use super::gather_count;
 
@@ -81,13 +81,15 @@ pub(crate) fn axes_fold_contiguously(dims: &[u16], extents: &[u64], layout: &Lay
 /// matvecs and takes the single-row body exactly as a shared-activation gate or
 /// up does. Rows that fill the expert-grouped tiles keep the split as
 /// classified, because the tiled path reads its own classification and a
-/// packed-row identity here would replace it.
+/// packed-row identity here would replace it. The tiled floor is the device's
+/// `Executes::contraction` fact; a device with none has no tiled path, so nothing collapses.
 pub(crate) fn routed_axes_leave_one_token_row(
     resolved: &BoundOp,
     weight: usize,
     token_axes: Vec<u16>,
     feature_axes: Vec<u16>,
     output_axes: &[u16],
+    contraction: Option<ContractionLimits>,
 ) -> (Vec<u16>, Vec<u16>) {
     let token_total = |axes: &[u16]| -> u64 {
         axes.iter()
@@ -102,7 +104,7 @@ pub(crate) fn routed_axes_leave_one_token_row(
         .collect();
     if gather_count(resolved) == 0
         || token_total(&token_axes) <= 1
-        || !below_tiled_minimum(token_total(&routed_rows))
+        || !contraction.is_some_and(|limits| token_total(&routed_rows) < limits.tiled_min_tokens)
     {
         return (token_axes, feature_axes);
     }
@@ -116,16 +118,6 @@ pub(crate) fn routed_axes_leave_one_token_row(
     } else {
         (token_axes, feature_axes)
     }
-}
-
-#[cfg(feature = "metal-tiled-gemm")]
-fn below_tiled_minimum(token_rows: u64) -> bool {
-    token_rows < crate::sized::TILED_GEMM_MIN_TOKENS
-}
-
-#[cfg(not(feature = "metal-tiled-gemm"))]
-fn below_tiled_minimum(_token_rows: u64) -> bool {
-    false
 }
 
 /// The route index stride of output axis `axis` for the gathered weight
@@ -146,6 +138,7 @@ pub(crate) fn packed_row_token_total(
     output_axes: &[u16],
     out_layout: &Layout,
     weight: usize,
+    contraction: Option<ContractionLimits>,
 ) -> u64 {
     let weight_layout = &resolved.operands()[weight].1;
     let other_layout = &resolved.operands()[1 - weight].1;
@@ -158,8 +151,14 @@ pub(crate) fn packed_row_token_total(
     ) else {
         return 1;
     };
-    let (token_axes, _) =
-        routed_axes_leave_one_token_row(resolved, weight, token_axes, feature_axes, output_axes);
+    let (token_axes, _) = routed_axes_leave_one_token_row(
+        resolved,
+        weight,
+        token_axes,
+        feature_axes,
+        output_axes,
+        contraction,
+    );
     token_axes
         .iter()
         .map(|&axis| resolved.extents[axis as usize])

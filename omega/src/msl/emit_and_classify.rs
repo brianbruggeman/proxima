@@ -3404,9 +3404,14 @@ pub(super) fn classify_packed_row_block_with(
     );
     // a declined split reads one token row; the single-row body walks each output element
     let (candidate_token_axes, candidate_feature_axes) = match split {
-        Some((token_axes, feature_axes)) => {
-            routed_axes_leave_one_token_row(resolved, weight, token_axes, feature_axes, output_axes)
-        }
+        Some((token_axes, feature_axes)) => routed_axes_leave_one_token_row(
+            resolved,
+            weight,
+            token_axes,
+            feature_axes,
+            output_axes,
+            executes().contraction,
+        ),
         None => (Vec::new(), output_axes.to_vec()),
     };
     let gathered_token_total = candidate_token_axes
