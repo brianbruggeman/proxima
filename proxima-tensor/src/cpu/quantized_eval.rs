@@ -561,10 +561,10 @@ pub(super) struct StepPrepared {
 
 /// The bind switches a prepared step depends on.
 #[derive(Debug, Clone, Copy)]
-pub(super) struct StepOptions {
-    pub(super) fuse_cached_attention: bool,
-    pub(super) allow_fusion: bool,
-    pub(super) numeric_policy: NumericPolicy,
+pub struct StepOptions {
+    pub fuse_cached_attention: bool,
+    pub allow_fusion: bool,
+    pub numeric_policy: NumericPolicy,
 }
 
 /// The per-call half of an evaluation: this call's input buffers and its packed weights.
@@ -630,7 +630,15 @@ pub(super) fn evaluate_quantized_with_policy(
         allow_fusion,
         numeric_policy,
     };
-    let mut prepared = prepare_step(program, shapes, &inputs.quantized_weights, outputs, options)?;
+    let mut prepared = prepare_step(
+        program,
+        shapes,
+        &inputs.quantized_weights,
+        outputs,
+        options,
+        bind_step_ops,
+        finish_nothing,
+    )?;
     // a one-shot entry has no plan, and has always run the reordering dot tile, so its kernels keep reassociation
     prepared.numeric_policy =
         kernel_policy.unwrap_or_else(|| numeric_policy.with_reassociation(true));
@@ -729,19 +737,28 @@ pub(super) fn prepare_step(
     quantized_weights: &BTreeMap<NodeId, QuantizedBlock<'_>>,
     outputs: &[NodeId],
     options: StepOptions,
+    binder: impl Fn(
+        &[Op],
+        &shape::Shapes,
+        &[NodeId],
+        StepOptions,
+        &bind::LeafFormats,
+    ) -> Result<Vec<BoundOp>, TensorError>,
+    finish: impl Fn(&mut [BoundOp], NumericPolicy),
 ) -> Result<StepPrepared, TensorError> {
     let (root, effective_outputs) = effective_step_outputs(program, outputs)?;
     let quantized_weight_nodes: BTreeSet<NodeId> = quantized_weights.keys().copied().collect();
     reject_non_float32_outputs(program, &quantized_weight_nodes, &effective_outputs)?;
     let planning_outputs =
         quantized_gather_planning_outputs(program, quantized_weights, &effective_outputs);
-    let unadjusted = bind_step_ops(
+    let mut unadjusted = binder(
         program,
         &shapes,
         &planning_outputs,
         options,
         &bind::LeafFormats::from_block_map(quantized_weights),
     )?;
+    finish(&mut unadjusted, options.numeric_policy);
     Ok(assemble_step(
         program,
         quantized_weights,
@@ -751,7 +768,13 @@ pub(super) fn prepare_step(
     ))
 }
 
-pub(super) fn bind_step_ops(
+pub(super) fn finish_nothing(_ops: &mut [BoundOp], _numeric_policy: NumericPolicy) {}
+
+/// The CPU step's own bind: what a [`CpuStepPlan`] runs unless its caller supplies another.
+///
+/// # Errors
+/// Whatever the bind rejects at these shapes.
+pub fn bind_step_ops(
     program: &[Op],
     shapes: &shape::Shapes,
     planning_outputs: &[NodeId],

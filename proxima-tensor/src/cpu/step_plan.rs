@@ -27,6 +27,16 @@ pub struct CpuStepPlan {
     binds: u64,
     refits: u64,
     refusals: u64,
+    // a fn-pointer binder spells its whole signature; a type alias is barred here
+    #[allow(clippy::type_complexity)]
+    binder: fn(
+        &[Op],
+        &shape::Shapes,
+        &[NodeId],
+        StepOptions,
+        &bind::LeafFormats,
+    ) -> Result<Vec<BoundOp>, TensorError>,
+    finish: fn(&mut [BoundOp], NumericPolicy),
 }
 
 impl Default for CpuStepPlan {
@@ -47,7 +57,37 @@ impl CpuStepPlan {
     /// exactly as `evaluate_quantized_named_with_kernel_policy` splits them for a one-shot step.
     #[must_use]
     pub fn with_numeric_policy(numeric_policy: NumericPolicy) -> Self {
-        Self { numeric_policy, state: None, binds: 0, refits: 0, refusals: 0 }
+        Self {
+            numeric_policy,
+            state: None,
+            binds: 0,
+            refits: 0,
+            refusals: 0,
+            binder: bind_step_ops,
+            finish: finish_nothing,
+        }
+    }
+
+    /// Replaces how this plan binds. `binder` runs on every full bind in place of
+    /// [`bind_step_ops`]; `finish` then sees the bound ops of every full bind and of every
+    /// refit patch, before the step is assembled. The defaults are [`bind_step_ops`] and a no-op.
+    #[must_use]
+    // the binder signature is spelled in full; a type alias is barred here
+    #[allow(clippy::type_complexity)]
+    pub fn with_binder(
+        mut self,
+        binder: fn(
+            &[Op],
+            &shape::Shapes,
+            &[NodeId],
+            StepOptions,
+            &bind::LeafFormats,
+        ) -> Result<Vec<BoundOp>, TensorError>,
+        finish: fn(&mut [BoundOp], NumericPolicy),
+    ) -> Self {
+        self.binder = binder;
+        self.finish = finish;
+        self
     }
 
     /// The policy the binder sees: a rewrite the kernel policy permits must not change which ops bind.
@@ -133,7 +173,15 @@ impl CpuStepPlan {
                 self.state = Some(self.refit_or_bind(state, ops, symbols, blocks)?);
             }
             _ => {
-                let prepared = bind_class(ops, symbols, outputs, blocks, options)?;
+                let prepared = bind_class(
+                    ops,
+                    symbols,
+                    outputs,
+                    blocks,
+                    options,
+                    self.binder,
+                    self.finish,
+                )?;
                 self.binds += 1;
                 self.state = Some(PlanState {
                     program_key,
@@ -161,8 +209,9 @@ impl CpuStepPlan {
         let quantized_weights = class_weights(ops, blocks)?;
         let next_shapes = shape::infer(ops, symbols)?;
         match refit_unadjusted(&state, ops, &next_shapes) {
-            Ok(unadjusted) => {
+            Ok(mut unadjusted) => {
                 self.refits += 1;
+                (self.finish)(&mut unadjusted, state.options.numeric_policy);
                 let PlanState {
                     program_key,
                     outputs,
@@ -201,6 +250,8 @@ impl CpuStepPlan {
                     &quantized_weights,
                     &state.outputs,
                     state.options,
+                    self.binder,
+                    self.finish,
                 )?;
                 Ok(PlanState {
                     symbols: symbols.to_vec(),
@@ -289,12 +340,28 @@ fn bind_class(
     outputs: &[NodeId],
     blocks: &[QuantizedBlock<'_>],
     options: StepOptions,
+    binder: impl Fn(
+        &[Op],
+        &shape::Shapes,
+        &[NodeId],
+        StepOptions,
+        &bind::LeafFormats,
+    ) -> Result<Vec<BoundOp>, TensorError>,
+    finish: impl Fn(&mut [BoundOp], NumericPolicy),
 ) -> Result<StepPrepared, TensorError> {
     let shapes = shape::infer(ops, symbols)?;
     let quantized_weights = class_weights(ops, blocks)?;
     let weight_nodes: BTreeSet<NodeId> = quantized_weights.keys().copied().collect();
     reject_non_float32(ops, &weight_nodes)?;
-    prepare_step(ops, shapes, &quantized_weights, outputs, options)
+    prepare_step(
+        ops,
+        shapes,
+        &quantized_weights,
+        outputs,
+        options,
+        binder,
+        finish,
+    )
 }
 
 /// Whether `program` bound at `symbols` reads every K/V cache input `is_kv_input`
@@ -379,6 +446,7 @@ pub fn probe_kv_padding_for(
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
+    use core::sync::atomic::{AtomicUsize, Ordering};
     use proxima_numeric::DType;
     use crate::map::{self, IndexMap};
     use crate::op::{Extent, Keep, ReduceInit, append};
@@ -516,6 +584,75 @@ mod tests {
 
         assert_eq!((plan.binds(), plan.refits(), plan.refusals()), (1, 1, 0));
         assert_bits_equal(&patched, &one_shot(&program, 5, &[sum]), sum);
+    }
+
+    static BINDER_CALLS: AtomicUsize = AtomicUsize::new(0);
+    static FINISH_CALLS: AtomicUsize = AtomicUsize::new(0);
+
+    fn counting_binder(
+        program: &[Op],
+        shapes: &shape::Shapes,
+        planning_outputs: &[NodeId],
+        options: StepOptions,
+        leaf_formats: &bind::LeafFormats,
+    ) -> Result<Vec<BoundOp>, TensorError> {
+        BINDER_CALLS.fetch_add(1, Ordering::Relaxed);
+        bind_step_ops(program, shapes, planning_outputs, options, leaf_formats)
+    }
+
+    fn counting_finish(_ops: &mut [BoundOp], _numeric_policy: NumericPolicy) {
+        FINISH_CALLS.fetch_add(1, Ordering::Relaxed);
+    }
+
+    #[test]
+    fn a_plan_with_supplied_hooks_binds_and_refits_exactly_as_the_default_plan_does() {
+        let (program, _, sum) = matmul();
+        let mut default_plan = CpuStepPlan::new();
+        let mut hooked_plan = CpuStepPlan::new().with_binder(counting_binder, counting_finish);
+
+        for rows in [3, 5] {
+            let expected =
+                planned(&mut default_plan, 7, &program, rows, &[sum]).expect("default plan runs");
+            let actual =
+                planned(&mut hooked_plan, 7, &program, rows, &[sum]).expect("hooked plan runs");
+            assert_bits_equal(&actual, &expected, sum);
+            let default_ops = &default_plan
+                .state
+                .as_ref()
+                .expect("default plan is bound")
+                .prepared
+                .unadjusted;
+            let hooked_ops = &hooked_plan
+                .state
+                .as_ref()
+                .expect("hooked plan is bound")
+                .prepared
+                .unadjusted;
+            assert_eq!(hooked_ops, default_ops, "the bound ops at {rows} rows");
+        }
+
+        assert_eq!(
+            (
+                hooked_plan.binds(),
+                hooked_plan.refits(),
+                hooked_plan.refusals()
+            ),
+            (
+                default_plan.binds(),
+                default_plan.refits(),
+                default_plan.refusals()
+            ),
+        );
+        assert_eq!(
+            BINDER_CALLS.load(Ordering::Relaxed),
+            1,
+            "one full bind reached the binder"
+        );
+        assert_eq!(
+            FINISH_CALLS.load(Ordering::Relaxed),
+            2,
+            "the full bind and the refit each reached finish"
+        );
     }
 
     #[test]
