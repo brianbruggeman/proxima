@@ -227,12 +227,26 @@ fn a_plan_outside_the_wide_class_primes_nothing() {
 }
 
 #[test]
+fn a_plan_built_under_the_k_split_env_lowers_under_facts_carrying_that_split() {
+    let (program, output) = projection_program();
+
+    let plan = temp_env::with_var("PROXIMA_PACKED_K_SPLIT", Some("2"), || {
+        plan_at(&program, output, BUILD_ROWS)
+    });
+
+    assert_eq!(plan.emit_knobs.packed_k_split, 2);
+    assert_eq!(plan.rebind.facts.packed_k_split_max, Some(2));
+    assert_eq!(plan.rebind.facts, executes_for(&plan.emit_knobs));
+}
+
+#[test]
 fn a_plan_retains_the_facts_it_was_lowered_under_and_rebinds_and_refits_with_them() {
     let (program, output) = projection_program();
     let mut checked = 0;
     for rows in [16_u64, 256, 487] {
         let mut plan = plan_at(&program, output, BUILD_ROWS);
         assert_eq!(plan.rebind.facts, executes());
+        assert_eq!(plan.rebind.facts, executes_for(&plan.emit_knobs));
         run_bits(&plan, output, BUILD_ROWS);
         let fresh = plan_at(&program, output, rows);
         let rebound = super::refit_rows::bind_at(&plan, &[BUILD_ROWS], rows).expect("the rebind binds");

@@ -252,7 +252,7 @@ use proxima_tensor::bind::LeafFormats;
 #[macro_use]
 mod device_buffers_arena_plan;
 mod executes;
-pub use executes::executes;
+pub use executes::{executes, executes_for};
 mod configured;
 pub use configured::{
     PlacedPlanOptions, plan_named_with_config, plan_named_with_config_and_placed_inputs,

@@ -678,7 +678,7 @@ fn key_source_dispatch(
     knobs: &EmitKnobs,
 ) -> (String, String, (Vec<Binding>, GridSpec)) {
     let policy = NumericPolicy::default();
-    let bound = &lowered(bound, policy);
+    let bound = &lowered(bound, policy, knobs);
     let key = kernel_cache_key_with_knobs(bound, policy, knobs).expect("cache key builds");
     let source = emit_with_knobs(bound, policy, knobs)
         .expect("kernel emits")
@@ -6368,7 +6368,7 @@ async fn reduce_routes_on_reduced_axis_length_against_min_len(#[case] reduce_len
     ] {
         let kernel = emit(&bound, policy).expect("single-axis sum emits");
         assert_eq!(
-            lowered(&bound, policy).reduce_folds_as_tree,
+            lowered(&bound, policy, &EmitKnobs::default()).reduce_folds_as_tree,
             expected_cooperative,
             "policy gate must agree with the structural route"
         );
@@ -8678,8 +8678,8 @@ mod flat_grid_form {
         cases
             .into_iter()
             .map(|case| FlatCase {
-                bound: lowered(&case.bound, case.policy),
-                narrow: lowered(&case.narrow, case.policy),
+                bound: lowered(&case.bound, case.policy, &EmitKnobs::default()),
+                narrow: lowered(&case.narrow, case.policy, &EmitKnobs::default()),
                 ..case
             })
             .collect()

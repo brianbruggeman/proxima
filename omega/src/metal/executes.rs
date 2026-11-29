@@ -1,4 +1,4 @@
-pub use crate::msl::executes;
+pub use crate::msl::{executes, executes_for};
 
 #[cfg(test)]
 mod tests {

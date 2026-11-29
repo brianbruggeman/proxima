@@ -74,11 +74,9 @@ pub fn plan_named_with_config_and_placed_inputs(
         });
     }
     // Fragment selection is a Metal lowering permission, not a tensor-bind rewrite permission.
-    let plan_numeric_policy = crate::bind_plan::configured_policy(
-        config.numeric,
-        config.dense_mma_input_layout,
-        &super::executes(),
-    );
+    let facts = super::executes_for(&config.emit);
+    let plan_numeric_policy =
+        crate::bind_plan::configured_policy(config.numeric, config.dense_mma_input_layout, &facts);
     let mut plan = crate::backend::plan_metal_blocks(
         program,
         symbols,
@@ -93,7 +91,7 @@ pub fn plan_named_with_config_and_placed_inputs(
             wavefront: config.wavefront_schedule,
             placed_input_nodes: placed_input_nodes.to_vec(),
             diagnostics: config.metal_diagnostics.clone(),
-            facts: super::executes(),
+            facts,
         },
     )?;
     let has_dense_bf16_candidate = plan.prepared.resolved.iter().any(|bound| {

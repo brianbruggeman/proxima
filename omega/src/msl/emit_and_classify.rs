@@ -88,7 +88,7 @@ pub fn emit_with_knobs(
     knobs: &EmitKnobs,
 ) -> Result<Kernel, EmitError> {
     emit_inner_with_mma_selection(
-        &lowered(resolved, numeric_policy),
+        &lowered(resolved, numeric_policy, knobs),
         numeric_policy,
         knobs,
         false,
@@ -96,12 +96,16 @@ pub fn emit_with_knobs(
     )
 }
 
-/// The op after [`lower`] under `numeric_policy` and Metal's [`executes`]: the public emit entries
-/// take ops that may not have been lowered, so the reduce schedule the renderers read is written
-/// here once.
-pub(crate) fn lowered(resolved: &BoundOp, numeric_policy: NumericPolicy) -> BoundOp {
+/// The op after [`lower`] under `numeric_policy` and Metal's [`executes_for`] the caller's
+/// `knobs`: the public emit entries take ops that may not have been lowered, so the reduce
+/// schedule the renderers read is written here once.
+pub(crate) fn lowered(
+    resolved: &BoundOp,
+    numeric_policy: NumericPolicy,
+    knobs: &EmitKnobs,
+) -> BoundOp {
     let mut ops = [resolved.clone()];
-    lower(&mut ops, numeric_policy, &executes());
+    lower(&mut ops, numeric_policy, &executes_for(knobs));
     let [op] = ops;
     op
 }
@@ -142,7 +146,7 @@ pub(crate) fn emit_with_attention_variant_and_knobs(
     #[cfg(feature = "metal-attn-split-rows")]
     validate_decomposition_selection(resolved, row_schedule)?;
     emit_inner_with_mma_selection(
-        &lowered(resolved, numeric_policy),
+        &lowered(resolved, numeric_policy, knobs),
         numeric_policy,
         knobs,
         false,
@@ -729,10 +733,11 @@ pub fn expert_source_grid(
     uniform_codec: Option<Codec>,
 ) -> Result<GridSpec, EmitError> {
     validate(resolved)?;
-    let described = expert_source_described(resolved, source_node, uniform_codec, numeric_policy);
+    let described =
+        expert_source_described(resolved, source_node, uniform_codec, numeric_policy, knobs);
     let quantized = described.operand_formats().collect::<Vec<_>>();
     grid_spec_with_tile_height(
-        &lowered(resolved, numeric_policy),
+        &lowered(resolved, numeric_policy, knobs),
         &quantized,
         numeric_policy,
         uniform_codec.is_none(),
@@ -746,6 +751,7 @@ fn expert_source_described(
     source_node: NodeId,
     uniform_codec: Option<Codec>,
     numeric_policy: NumericPolicy,
+    knobs: &EmitKnobs,
 ) -> BoundOp {
     // a uniform source keeps the format the bind stamped (the driver offers one only when every
     // descriptor and the bound operand agree); a mixed source is a raw read
@@ -753,7 +759,7 @@ fn expert_source_described(
         Some(_) => resolved.clone(),
         None => resolved.clone().without_source_format(source_node),
     };
-    lowered(&described, numeric_policy)
+    lowered(&described, numeric_policy, knobs)
 }
 
 pub(super) fn emit_with_expert_sources_mode(
@@ -769,7 +775,8 @@ pub(super) fn emit_with_expert_sources_mode(
     // and would interpret a low-copy Q2_K expert as Q4_K. Rendering the source
     // operand as scalar first leaves every read visible to the descriptor-aware
     // replacement below, whose codec tag selects the decoder at runtime.
-    let described = expert_source_described(resolved, source_node, uniform_codec, numeric_policy);
+    let described =
+        expert_source_described(resolved, source_node, uniform_codec, numeric_policy, knobs);
     let mut kernel = emit_with_unresolved_splices(
         &described,
         numeric_policy,
@@ -1989,7 +1996,7 @@ pub(super) fn metal_specialization(
             |block| {
                 let token_total = packed_row_block_token_total(&block, &resolved.extents);
                 let rows = resolved.activation_rows_per_fold?;
-                (token_total > 1 && Some(rows) != executes().activation_rows_per_fold)
+                (token_total > 1 && Some(rows) != executes_for(knobs).activation_rows_per_fold)
                     .then_some(u64::from(rows))
             },
         ),
@@ -2213,7 +2220,7 @@ pub(crate) fn kernel_cache_key_with_knobs(
     numeric_policy: NumericPolicy,
     knobs: &EmitKnobs,
 ) -> Result<String, EmitError> {
-    let resolved = &lowered(resolved, numeric_policy);
+    let resolved = &lowered(resolved, numeric_policy, knobs);
     let quantized = resolved.operand_formats().collect::<Vec<_>>();
     let grid = grid_spec(resolved, &quantized, numeric_policy, false, knobs)?;
     kernel_cache_key_for_grid(resolved, numeric_policy, knobs, &grid)

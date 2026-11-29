@@ -1,5 +1,7 @@
 use proxima_tensor::{Executes, Form, ReduceLimits};
 
+use super::EmitKnobs;
+
 #[cfg(feature = "metal-tiled-gemm")]
 use super::with_contraction_grants;
 
@@ -19,8 +21,11 @@ use super::with_contraction_grants;
 ///
 /// It lives beside the renderer, not the driver, because the emit entries lower an
 /// unlowered op with it and the renderer builds without the macOS driver.
+///
+/// The packed-row geometry facts are the `knobs` the plan renders under, so a plan that
+/// carries one [`EmitKnobs`] lowers under facts that agree with what its emitters read.
 #[must_use]
-pub fn executes() -> Executes {
+pub fn executes_for(knobs: &EmitKnobs) -> Executes {
     let granted = Executes::BASE
         .with(Form::ElementwiseTwin)
         .with(Form::ReduceEpilogue)
@@ -46,9 +51,9 @@ pub fn executes() -> Executes {
         .with_activation_rows_per_fold(
             u32::try_from(crate::sized::PACKED_ROW_ACTIVATION_GROUP).ok(),
         )
-        .with_packed_k_split_max(Some(crate::sized::PACKED_ROW_KSPLIT_MAX))
-        .with_packed_rows_ksplit(u32::try_from(crate::sized::PACKED_ROW_KSPLIT_ROWS).ok())
-        .with_packed_lane_run_bytes(u32::try_from(crate::sized::PACKED_ROW_LANE_RUN_BYTES).ok())
+        .with_packed_k_split_max(Some(knobs.packed_k_split))
+        .with_packed_rows_ksplit(u32::try_from(knobs.packed_rows_ksplit).ok())
+        .with_packed_lane_run_bytes(u32::try_from(knobs.packed_lane_run_bytes).ok())
         .with_packed_scalar_run(u32::try_from(crate::sized::PACKED_ROW_SCALAR_RUN).ok());
     let granted = if cfg!(feature = "metal-moe-mul-mat-id") {
         granted.with(Form::RoundBatchedReduce)
@@ -65,9 +70,34 @@ pub fn executes() -> Executes {
     }
 }
 
+/// [`executes_for`] under the all-default knobs, for a caller that holds none.
+#[must_use]
+pub fn executes() -> Executes {
+    executes_for(&EmitKnobs::default())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn metal_packed_row_geometry_facts_follow_the_knobs_the_plan_renders_under() {
+        let knobs = EmitKnobs::default()
+            .with_packed_k_split(2)
+            .with_packed_rows_ksplit(3)
+            .with_packed_lane_run_bytes(0);
+
+        let granted = executes_for(&knobs);
+
+        assert_eq!(granted.packed_k_split_max, Some(2));
+        assert_eq!(granted.packed_rows_ksplit, Some(3));
+        assert_eq!(granted.packed_lane_run_bytes, Some(0));
+        assert_eq!(
+            granted.packed_scalar_run,
+            u32::try_from(crate::sized::PACKED_ROW_SCALAR_RUN).ok()
+        );
+        assert_eq!(executes(), executes_for(&EmitKnobs::default()));
+    }
 
     #[test]
     fn metal_schedule_facts_equal_the_sized_simd_width_and_level_stage_budget() {

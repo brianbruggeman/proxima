@@ -45,8 +45,10 @@ pub(super) fn plan_with_placed_inputs(
     options: (bool, bool),
 ) -> Result<Plan, MetalError> {
     let (requested_policy, layout) = numeric;
+    let knobs = crate::msl::ambient_knobs();
+    let facts = executes_for(&knobs);
     let numeric_policy = layout.map_or(requested_policy, |layout| {
-        crate::bind_plan::configured_policy(requested_policy, layout, &executes())
+        crate::bind_plan::configured_policy(requested_policy, layout, &facts)
     });
     let (fuse_cached_attention, wavefront_schedule) = options;
     let diagnostics = MetalDiagnostics::from_env();
@@ -58,7 +60,7 @@ pub(super) fn plan_with_placed_inputs(
         blocks,
         outputs,
         numeric_policy,
-        crate::msl::ambient_knobs(),
+        knobs,
         RebindContext {
             numeric_policy: requested_policy,
             fuse_cached_attention,
@@ -66,7 +68,7 @@ pub(super) fn plan_with_placed_inputs(
             wavefront: wavefront_schedule,
             placed_input_nodes: placed_input_nodes.to_vec(),
             diagnostics,
-            facts: executes(),
+            facts,
         },
     )?;
     #[cfg(feature = "instrument")]
