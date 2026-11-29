@@ -520,7 +520,7 @@ pub fn evaluate_quantized_named_with_config<'block>(
     scratch: (&mut BufferPools, &mut Option<BTreeSet<NodeId>>),
     expert_sources: Option<&BTreeMap<NodeId, ExpertSource<'_>>>,
     config: &TensorExecutionConfig,
-    binder: impl Fn(
+    binder: impl FnMut(
         &[Op],
         &shape::Shapes,
         &[NodeId],
@@ -573,7 +573,7 @@ pub(super) struct StepPrepared {
 }
 
 /// The bind switches a prepared step depends on.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct StepOptions {
     pub fuse_cached_attention: bool,
     pub allow_fusion: bool,
@@ -598,7 +598,7 @@ pub(super) fn evaluate_quantized_with_policy(
         Option<u64>,
         Option<NumericPolicy>,
     ),
-    binder: impl Fn(
+    mut binder: impl FnMut(
         &[Op],
         &shape::Shapes,
         &[NodeId],
@@ -635,7 +635,7 @@ pub(super) fn evaluate_quantized_with_policy(
             outputs,
             &mut pools.0,
             (numeric_policy, allow_fusion, limit),
-            &binder,
+            &mut binder,
         )?;
     }
     let mut inputs = bind_step_blocks(program, &shapes, blocks)?;
@@ -758,7 +758,7 @@ pub(super) fn prepare_step(
     quantized_weights: &BTreeMap<NodeId, QuantizedBlock<'_>>,
     outputs: &[NodeId],
     options: StepOptions,
-    binder: impl Fn(
+    mut binder: impl FnMut(
         &[Op],
         &shape::Shapes,
         &[NodeId],
@@ -1507,7 +1507,7 @@ fn validate_host_tensor_budget(
     outputs: &[NodeId],
     free_buffers: &mut Vec<Vec<f32>>,
     policy: (NumericPolicy, bool, u64),
-    binder: impl Fn(
+    mut binder: impl FnMut(
         &[Op],
         &shape::Shapes,
         &[NodeId],

@@ -101,7 +101,11 @@ use crate::{
     cpu_step::{cpu_step_binder, cpu_step_plan},
     lowering::Codec,
 };
-#[cfg(any(feature = "wgpu-backend", all(feature = "metal", target_os = "macos")))]
+#[cfg(any(
+    feature = "cpu",
+    feature = "wgpu-backend",
+    all(feature = "metal", target_os = "macos")
+))]
 use proxima_tensor::bind::LeafFormats;
 #[cfg(feature = "cuda-driver")]
 use proxima_tensor::block_node_ids;
@@ -109,10 +113,12 @@ use proxima_tensor::block_node_ids;
 use proxima_tensor::config::TensorExecutionConfig;
 #[cfg(feature = "cpu")]
 use proxima_tensor::cpu::{
-    BufferPools, cpu_tensor_reserved_bytes, evaluate_quantized_named_with_config,
+    BufferPools, StepOptions, cpu_tensor_reserved_bytes, evaluate_quantized_named_with_config,
 };
 #[cfg(any(feature = "cpu", feature = "wgpu-backend", feature = "cuda-driver"))]
 use proxima_tensor::resolve_named_blocks;
+#[cfg(feature = "cpu")]
+use proxima_tensor::{BoundOp, Shapes};
 
 #[cfg(feature = "cuda-driver")]
 use crate::cuda_driver::{
@@ -1009,6 +1015,7 @@ fn plan_configured_candidate(
                 exact_activations: config.exact_activations,
                 execution_config: Some(execution),
                 input_contract,
+                bind_memo: None,
             })));
         }
         #[cfg(not(feature = "cpu"))]
@@ -1368,6 +1375,12 @@ pub struct CpuPlan {
     exact_activations: bool,
     execution_config: Option<TensorExecutionConfig>,
     input_contract: Vec<CpuInputContract>,
+    /// The last bind-and-lower the configured path ran: the shapes, effective outputs, step
+    /// options and leaf formats the binder was handed, and the ops it returned. The program is
+    /// this plan's own and the facts are always `Executes::CPU`, so those four are the whole key.
+    // the key is the binder's own four arguments plus its result; a named type would only carry them
+    #[allow(clippy::type_complexity)]
+    bind_memo: Option<(Shapes, Vec<NodeId>, StepOptions, LeafFormats, Vec<BoundOp>)>,
 }
 
 /// Resolves a program into a reusable [`Plan`] for `engine`, binding blocks
@@ -2159,6 +2172,7 @@ fn plan_named_cpu(
                 .build()
         }),
         input_contract: Vec::new(),
+        bind_memo: None,
     })))
 }
 
@@ -2190,6 +2204,7 @@ fn plan_named_cpu_exact(
         exact_activations: true,
         execution_config: None,
         input_contract: Vec::new(),
+        bind_memo: None,
     })))
 }
 
@@ -2254,6 +2269,32 @@ fn execute_plan_named_cpu(
 ) -> Result<Evaluated, BackendError> {
     let evaluated = if let Some(config) = &plan.execution_config {
         validate_input_contract(&plan.program, named, &plan.input_contract)?;
+        let memo = &mut plan.bind_memo;
+        // a key match returns what the stage returned for these exact inputs; only Ok is kept
+        let memoized_binder = |program: &[Op],
+                               shapes: &Shapes,
+                               outputs: &[NodeId],
+                               options: StepOptions,
+                               formats: &LeafFormats| {
+            if let Some((memo_shapes, memo_outputs, memo_options, memo_formats, ops)) =
+                memo.as_ref()
+                && memo_shapes == shapes
+                && memo_outputs == outputs
+                && *memo_options == options
+                && memo_formats == formats
+            {
+                return Ok(ops.clone());
+            }
+            let ops = cpu_step_binder(program, shapes, outputs, options, formats)?;
+            *memo = Some((
+                shapes.clone(),
+                outputs.to_vec(),
+                options,
+                formats.clone(),
+                ops.clone(),
+            ));
+            Ok(ops)
+        };
         evaluate_quantized_named_with_config(
             &plan.program,
             &plan.symbols,
@@ -2262,7 +2303,7 @@ fn execute_plan_named_cpu(
             (&mut plan.free_buffers, &mut plan.validated_weight_nodes),
             expert_sources,
             config,
-            cpu_step_binder,
+            memoized_binder,
         )?
     } else {
         plan.step.execute(
@@ -3035,7 +3076,7 @@ mod tests {
 
     #[cfg(feature = "cpu")]
     #[test]
-    fn a_configured_cpu_plan_binds_and_lowers_again_on_every_execute() {
+    fn a_configured_cpu_plan_reuses_its_lowered_program_on_the_second_execute() {
         let format = NumericFormat::default()
             .to_dtype()
             .expect("the default format names a dtype");
@@ -3090,10 +3131,129 @@ mod tests {
             "an unwired counter reads 0: {first_binds}"
         );
         assert_eq!(
-            (first_binds, second_binds),
-            (1, 1),
-            "today every execute binds once; the cache slice makes the second 0"
+            second_binds, 0,
+            "the second execute with the same inputs reuses the plan's memo"
         );
+    }
+
+    #[cfg(feature = "cpu")]
+    fn rows_program() -> (Vec<Op>, NodeId) {
+        let format = NumericFormat::default()
+            .to_dtype()
+            .expect("the default format names a dtype");
+        let mut program = Vec::new();
+        let input = proxima_tensor::spec::input_leaf(
+            &mut program,
+            format,
+            vec![proxima_tensor::Extent::Symbolic(0)],
+            "input",
+        );
+        let output = proxima_tensor::append(
+            &mut program,
+            proxima_tensor::Op::Elementwise {
+                dtype: format,
+                body: proxima_tensor::ScalarOp::Negate,
+                operands: vec![(
+                    input,
+                    proxima_tensor::IndexMap::Affine(proxima_tensor::projection(1, &[0])),
+                )],
+                name: None,
+            },
+        );
+        (program, output)
+    }
+
+    #[cfg(feature = "cpu")]
+    fn rows_plan(
+        program: &[Op],
+        output: NodeId,
+        rows: u64,
+        named: &[(&str, QuantizedBlock<'_>)],
+    ) -> super::Plan {
+        super::plan_named(
+            Engine::Cpu,
+            None,
+            program,
+            &[rows],
+            named,
+            &[output],
+            proxima_numeric::NumericPolicy::bit_exact().with_flash_narrowing(true),
+        )
+        .expect("plans the rows program on the CPU")
+    }
+
+    #[cfg(feature = "cpu")]
+    fn execute_rows(
+        plan: &mut super::Plan,
+        named: &[(&str, QuantizedBlock<'_>)],
+    ) -> (proxima_tensor::Evaluated, u64) {
+        let (evaluated, binds) = crate::bind_plan::BIND_AND_LOWER_CALLS
+            .scoped(|| super::execute_plan_named(plan, named));
+        (evaluated.expect("executes the rows program"), binds)
+    }
+
+    #[cfg(feature = "cpu")]
+    fn set_rows(plan: &mut super::Plan, rows: u64) {
+        let super::Plan::Cpu(cpu) = plan else {
+            panic!("the CPU engine plans a CPU plan");
+        };
+        cpu.symbols = vec![rows];
+    }
+
+    #[cfg(feature = "cpu")]
+    #[test]
+    fn a_configured_cpu_plan_binds_again_when_the_symbols_change() {
+        let (program, output) = rows_program();
+        let two = [1.0, 2.0];
+        let three = [3.0, 4.0, 5.0];
+        let named_two = [("input", two.as_slice().into())];
+        let named_three = [("input", three.as_slice().into())];
+        let mut plan = rows_plan(&program, output, 2, &named_two);
+        let (_, first_binds) = execute_rows(&mut plan, &named_two);
+        set_rows(&mut plan, 3);
+
+        let (rebound, rebinds) = execute_rows(&mut plan, &named_three);
+
+        let mut fresh = rows_plan(&program, output, 3, &named_three);
+        let (expected, _) = execute_rows(&mut fresh, &named_three);
+        assert!(
+            first_binds >= 1,
+            "an unwired counter reads 0: {first_binds}"
+        );
+        assert!(
+            rebinds >= 1,
+            "different rows must not hit the memo: {rebinds}"
+        );
+        assert_eq!(rebound.root(), expected.root());
+    }
+
+    #[cfg(feature = "cpu")]
+    #[test]
+    fn a_memoized_cpu_plan_matches_a_fresh_plan_over_a_trace_of_executes() {
+        let (program, output) = rows_program();
+        let trace = [
+            [1.0, 2.0].as_slice(),
+            [1.0, 2.0].as_slice(),
+            [0.5, -1.5, 7.0].as_slice(),
+            [0.5, -1.5, 7.0].as_slice(),
+            [1.0, 2.0].as_slice(),
+        ];
+        let first = [("input", trace[0].into())];
+        let mut memoized = rows_plan(&program, output, 2, &first);
+        for values in trace {
+            let rows = values.len() as u64;
+            let named = [("input", values.into())];
+            set_rows(&mut memoized, rows);
+            let (kept, _) = execute_rows(&mut memoized, &named);
+
+            let mut fresh = rows_plan(&program, output, rows, &named);
+            let (expected, _) = execute_rows(&mut fresh, &named);
+            assert_eq!(
+                kept.root(),
+                expected.root(),
+                "memoized outputs equal a fresh plan's for {rows} rows"
+            );
+        }
     }
 
     #[test]
