@@ -1,0 +1,594 @@
+//! Pins how the reference executor's own bind differs from the shared
+//! [`bind_and_lower`] stage under [`Executes::CPU`], so a switch of the CPU onto the stage knows
+//! what changes. The CPU's sequence is `bind_step_ops` then `assemble_step`'s
+//! `correct_materialized_packed_matmul_layouts` (proxima-tensor/src/cpu/quantized_eval.rs).
+
+use std::collections::BTreeMap;
+
+use proxima_numeric::{DType, DecodePlan, NumericFormat, NumericPolicy};
+use proxima_tensor::bind::{LeafFormats, bind_with_fusion_and_leaf_formats};
+use proxima_tensor::spec::{
+    elementwise, gathered_expert_product, gqa_cached_forward_program,
+    gqa_cached_forward_program_with_experts, reduce_like,
+};
+use proxima_tensor::{
+    BoundOp, BoundOpKind, Executes, Extent, Layout, NodeId, Op, QuantizedBlock, ReduceInit,
+    ScalarOp, append, bind_unfused, infer, prune_dead,
+};
+
+use crate::bind_plan::{BindConfig, bind_and_lower, binding_policy};
+
+struct Fixture {
+    name: String,
+    program: Vec<Op>,
+    symbols: Vec<u64>,
+    outputs: Vec<NodeId>,
+    packed: Vec<(NodeId, NumericFormat)>,
+}
+
+/// One packed operand layout the shared stage rewrites and the CPU bind leaves as declared.
+#[derive(Debug)]
+struct LayoutDifference {
+    fixture: String,
+    node: NodeId,
+    operand: usize,
+    cpu: Layout,
+    shared: Layout,
+    extents: Vec<u64>,
+    output_axes: Vec<u16>,
+}
+
+fn input_dtype(program: &[Op], keep: impl Fn(DType) -> bool) -> DType {
+    program
+        .iter()
+        .find_map(|op| match op {
+            Op::Input { dtype, .. } if keep(*dtype) => Some(*dtype),
+            _ => None,
+        })
+        .expect("the model program has an input of the wanted class")
+}
+
+fn input(program: &mut Vec<Op>, dtype: DType, extents: &[u32]) -> NodeId {
+    append(
+        program,
+        Op::Input {
+            dtype,
+            shape: extents
+                .iter()
+                .map(|extent| Extent::Static(*extent))
+                .collect(),
+            name: None,
+        },
+    )
+}
+
+fn contraction(
+    program: &mut Vec<Op>,
+    dtype: DType,
+    (weight, weight_map): (NodeId, &str),
+    activation: NodeId,
+    (full, kept): (&str, &str),
+) -> NodeId {
+    let product = elementwise(
+        program,
+        dtype,
+        ScalarOp::Multiply,
+        &[(weight, weight_map), (activation, "tk->tok")],
+    )
+    .expect("product appends");
+    reduce_like(
+        program,
+        ScalarOp::Add,
+        ReduceInit::Zero,
+        product,
+        full,
+        kept,
+    )
+    .expect("reduce appends")
+}
+
+fn plain(name: &str, program: Vec<Op>, symbols: &[u64], outputs: Vec<NodeId>) -> Fixture {
+    Fixture {
+        name: name.to_owned(),
+        program,
+        symbols: symbols.to_vec(),
+        outputs,
+        packed: Vec::new(),
+    }
+}
+
+fn root_of(program: &[Op]) -> NodeId {
+    NodeId((program.len() - 1) as u32)
+}
+
+fn dense_fixtures(dtype: DType) -> Vec<Fixture> {
+    let mut dense = Vec::new();
+    let activation = input(&mut dense, dtype, &[4, 16]);
+    let weight = input(&mut dense, dtype, &[8, 16]);
+    contraction(
+        &mut dense,
+        dtype,
+        (weight, "ok->tok"),
+        activation,
+        ("tok->tok", "to->tok"),
+    );
+    let mut dead = dense.clone();
+    let live = root_of(&dead);
+    elementwise(
+        &mut dead,
+        dtype,
+        ScalarOp::Multiply,
+        &[(activation, "tk->tk"), (activation, "tk->tk")],
+    )
+    .expect("dead op appends");
+    let mut long = Vec::new();
+    let rows = input(&mut long, dtype, &[4, 4096]);
+    reduce_like(
+        &mut long,
+        ScalarOp::Add,
+        ReduceInit::Zero,
+        rows,
+        "rk->rk",
+        "r->rk",
+    )
+    .expect("long reduce appends");
+    let (dense_root, long_root) = (root_of(&dense), root_of(&long));
+    vec![
+        plain("dense contraction", dense, &[], vec![dense_root]),
+        plain("dense contraction with a dead op", dead, &[], vec![live]),
+        plain("long reduce", long, &[], vec![long_root]),
+    ]
+}
+
+fn model_fixtures() -> Vec<Fixture> {
+    let (attention, attention_root, _) =
+        gqa_cached_forward_program(32, 16, 24, 4, 2, 4, 2).expect("cached attention builds");
+    let (experts, roots, ..) = gqa_cached_forward_program_with_experts(
+        32, 16, 24, 4, 2, 4, 2, 4, 2, false, false, false, false,
+    )
+    .expect("expert model builds");
+    vec![
+        plain("cached attention", attention, &[1, 6], vec![attention_root]),
+        plain("routed experts model", experts, &[1, 6], vec![roots.logits]),
+    ]
+}
+
+fn packed_contraction_fixtures(dtype: DType, format: &NumericFormat, name: &str) -> Vec<Fixture> {
+    let block = u32::from(format.elements_per_block());
+    let (rows, tokens) = (2, 2);
+    let mut native = Vec::new();
+    let activation = input(&mut native, dtype, &[tokens, block]);
+    let weight = input(&mut native, dtype, &[rows, block]);
+    contraction(
+        &mut native,
+        dtype,
+        (weight, "ok->tok"),
+        activation,
+        ("tok->tok", "to->tok"),
+    );
+    let mut transposed = Vec::new();
+    let activation_t = input(&mut transposed, dtype, &[tokens, block]);
+    let weight_t = input(&mut transposed, dtype, &[block, rows]);
+    contraction(
+        &mut transposed,
+        dtype,
+        (weight_t, "ko->tok"),
+        activation_t,
+        ("tok->tok", "to->tok"),
+    );
+    let mut fixtures = vec![
+        (format!("{name} packed native"), native, weight, activation),
+        (
+            format!("{name} packed transposed"),
+            transposed,
+            weight_t,
+            activation_t,
+        ),
+    ];
+    fixtures.extend(two_axis_fixtures(dtype, block, name));
+    fixtures
+        .into_iter()
+        .map(|(label, program, packed_leaf, _)| Fixture {
+            outputs: vec![root_of(&program)],
+            name: label,
+            program,
+            symbols: Vec::new(),
+            packed: vec![(packed_leaf, *format)],
+        })
+        .collect()
+}
+
+fn two_axis_fixtures(
+    dtype: DType,
+    block: u32,
+    name: &str,
+) -> Vec<(String, Vec<Op>, NodeId, NodeId)> {
+    if !block.is_multiple_of(2) || block < 4 {
+        return Vec::new();
+    }
+    let (first, second) = (2, block / 2);
+    ["okl->tokl", "olk->tokl"]
+        .into_iter()
+        .zip([[first, second], [second, first]])
+        .map(|(map, inner)| {
+            let mut program = Vec::new();
+            let activation = input(&mut program, dtype, &[2, first, second]);
+            let weight = input(&mut program, dtype, &[2, inner[0], inner[1]]);
+            let product = elementwise(
+                &mut program,
+                dtype,
+                ScalarOp::Multiply,
+                &[(weight, map), (activation, "tkl->tokl")],
+            )
+            .expect("two-axis product appends");
+            reduce_like(
+                &mut program,
+                ScalarOp::Add,
+                ReduceInit::Zero,
+                product,
+                "tokl->tokl",
+                "to->tokl",
+            )
+            .expect("two-axis reduce appends");
+            (
+                format!("{name} packed two-axis {map}"),
+                program,
+                weight,
+                activation,
+            )
+        })
+        .collect()
+}
+
+fn routed_fixture(dtype: DType, route_dtype: DType, format: &NumericFormat) -> Fixture {
+    let block = u32::from(format.elements_per_block());
+    let mut program = Vec::new();
+    let stack = input(&mut program, dtype, &[2, block, 2]);
+    let route = input(&mut program, route_dtype, &[2]);
+    let activation = input(&mut program, dtype, &[2, block]);
+    let product = gathered_expert_product(&mut program, stack, route, activation);
+    reduce_like(
+        &mut program,
+        ScalarOp::Add,
+        ReduceInit::Zero,
+        product,
+        "sko->sko",
+        "so->sko",
+    )
+    .expect("routed reduce appends");
+    Fixture {
+        name: format!(
+            "{} packed routed experts",
+            format.name().unwrap_or("unnamed")
+        ),
+        outputs: vec![root_of(&program)],
+        program,
+        symbols: Vec::new(),
+        packed: vec![(stack, *format)],
+    }
+}
+
+fn block_formats() -> Vec<NumericFormat> {
+    NumericFormat::every()
+        .filter(|format| {
+            format.block_layout().is_some()
+                && format.elements_per_block() >= 4
+                && DecodePlan::new(format, |_| true).is_ok()
+        })
+        .collect()
+}
+
+fn all_fixtures() -> Vec<Fixture> {
+    let models = model_fixtures();
+    let dtype = input_dtype(&models[0].program, DType::is_float);
+    let route_dtype = input_dtype(&models[1].program, DType::is_integer);
+    let mut fixtures = dense_fixtures(dtype);
+    fixtures.extend(models);
+    for format in block_formats() {
+        let name = format.name().unwrap_or("unnamed");
+        fixtures.extend(packed_contraction_fixtures(dtype, &format, name));
+        fixtures.push(routed_fixture(dtype, route_dtype, &format));
+    }
+    fixtures
+}
+
+fn leaf_formats(fixture: &Fixture) -> LeafFormats {
+    let by_leaf: BTreeMap<NodeId, NumericFormat> = fixture.packed.iter().copied().collect();
+    let empty: [u8; 0] = [];
+    let blocks: Vec<QuantizedBlock<'_>> = proxima_tensor::block_node_ids(&fixture.program)
+        .into_iter()
+        .map(|node| match by_leaf.get(&node) {
+            Some(format) => QuantizedBlock::Packed {
+                codec: *format,
+                bytes: &empty,
+            },
+            None => QuantizedBlock::Int32(&[]),
+        })
+        .collect();
+    LeafFormats::from_blocks(&fixture.program, &blocks)
+}
+
+/// `bind_step_ops` then `assemble_step`'s layout correction, as proxima-tensor/src/cpu runs them.
+fn cpu_ops(
+    fixture: &Fixture,
+    shapes: &proxima_tensor::Shapes,
+    formats: &LeafFormats,
+    (allow_fusion, numeric): (bool, NumericPolicy),
+) -> Vec<BoundOp> {
+    let mut ops = if allow_fusion {
+        bind_with_fusion_and_leaf_formats(
+            &fixture.program,
+            shapes,
+            &fixture.outputs,
+            true,
+            numeric,
+            formats,
+            &Executes::CPU,
+        )
+    } else {
+        bind_unfused(&fixture.program, shapes, &fixture.outputs, numeric, formats)
+    }
+    .expect("the cpu bind succeeds");
+    proxima_tensor::bind::correct_materialized_packed_matmul_layouts(&mut ops);
+    ops
+}
+
+fn without_lowered_reduce_fields(mut ops: Vec<BoundOp>) -> Vec<BoundOp> {
+    for op in &mut ops {
+        op.reduce_admits_tree = false;
+        op.reduce_folds_as_tree = false;
+    }
+    ops
+}
+
+fn reduce_parts(op: &mut BoundOp) -> Option<(&mut Vec<proxima_tensor::BoundOperand>, &[u16])> {
+    match &mut op.kind {
+        BoundOpKind::Reduce {
+            operands,
+            output_axes,
+            ..
+        } => Some((operands, output_axes.as_slice())),
+        _ => None,
+    }
+}
+
+/// The packed `Reduce` operand layouts that differ, after asserting nothing else does.
+fn layout_differences(
+    fixture: &Fixture,
+    cpu: &[BoundOp],
+    shared: &[BoundOp],
+) -> Vec<LayoutDifference> {
+    assert_eq!(
+        cpu.iter().map(|op| op.node).collect::<Vec<_>>(),
+        shared.iter().map(|op| op.node).collect::<Vec<_>>(),
+        "{}: the two binds keep different ops",
+        fixture.name
+    );
+    let mut found = Vec::new();
+    for (cpu_op, shared_op) in cpu.iter().zip(shared) {
+        if cpu_op == shared_op {
+            continue;
+        }
+        let mut aligned = cpu_op.clone();
+        let mut shared_copy = shared_op.clone();
+        let (Some((aligned_operands, output_axes)), Some((shared_operands, _))) =
+            (reduce_parts(&mut aligned), reduce_parts(&mut shared_copy))
+        else {
+            panic!(
+                "{}: node {:?} differs and is not a Reduce",
+                fixture.name, cpu_op.node
+            );
+        };
+        let output_axes = output_axes.to_vec();
+        for (index, (mine, theirs)) in aligned_operands
+            .iter_mut()
+            .zip(shared_operands.iter())
+            .enumerate()
+        {
+            if mine.1 != theirs.1 {
+                assert!(
+                    mine.3.is_some(),
+                    "{}: a non-packed operand differs",
+                    fixture.name
+                );
+                found.push(LayoutDifference {
+                    fixture: fixture.name.clone(),
+                    node: cpu_op.node,
+                    operand: index,
+                    cpu: mine.1.clone(),
+                    shared: theirs.1.clone(),
+                    extents: cpu_op.extents.clone(),
+                    output_axes: output_axes.clone(),
+                });
+                mine.1 = theirs.1.clone();
+            }
+        }
+        assert_eq!(
+            aligned, shared_copy,
+            "{}: node {:?} differs beyond packed operand layouts",
+            fixture.name, cpu_op.node
+        );
+    }
+    found
+}
+
+/// The slot each contraction position occupies, as proxima-tensor/src/cpu/run_reduce_scan.rs
+/// `contraction_slots` computes it (that function is private to the evaluator); `Err` is a
+/// refusal, `Ok(None)` is slot == position.
+fn contraction_slots(
+    extents: &[u64],
+    layout: &Layout,
+    dims: &[u16],
+) -> Result<Option<Vec<usize>>, ()> {
+    let spanning: Vec<u16> = dims
+        .iter()
+        .copied()
+        .filter(|&dim| extents[dim as usize] != 1)
+        .collect();
+    let Some(&fastest) = spanning.last() else {
+        return Ok(None);
+    };
+    let mut expected = layout.stride(fastest);
+    let mut ordered = true;
+    for &dim in spanning.iter().rev() {
+        ordered &= layout.stride(dim) == expected;
+        expected = expected.saturating_mul(extents[dim as usize] as i64);
+    }
+    if ordered {
+        return Ok(None);
+    }
+    let unit = spanning
+        .iter()
+        .map(|&dim| layout.stride(dim))
+        .min()
+        .filter(|&stride| stride > 0)
+        .ok_or(())?;
+    let width: usize = spanning
+        .iter()
+        .map(|&dim| extents[dim as usize] as usize)
+        .product();
+    let mut seen = vec![false; width];
+    let mut permutation = Vec::with_capacity(width);
+    for position in 0..width {
+        let mut remainder = position as u64;
+        let mut offset = 0_i64;
+        for &dim in spanning.iter().rev() {
+            offset += layout.stride(dim) * (remainder % extents[dim as usize]) as i64;
+            remainder /= extents[dim as usize];
+        }
+        if offset % unit != 0 {
+            return Err(());
+        }
+        let slot = usize::try_from(offset / unit).map_err(|_| ())?;
+        if slot >= width || std::mem::replace(&mut seen[slot], true) {
+            return Err(());
+        }
+        permutation.push(slot);
+    }
+    Ok(Some(permutation))
+}
+
+#[derive(Default)]
+struct Tally {
+    compared: usize,
+    dead_ops_pruned: usize,
+    packed_reduces: usize,
+    cached_attention_ops: usize,
+    lowered_reduce_fields: usize,
+    differences: Vec<LayoutDifference>,
+}
+
+fn compare_fixture(fixture: &Fixture, numeric: NumericPolicy, tally: &mut Tally) {
+    let shapes = infer(&fixture.program, &fixture.symbols).expect("fixture infers");
+    let formats = leaf_formats(fixture);
+    for allow_fusion in [true, false] {
+        let cpu = cpu_ops(fixture, &shapes, &formats, (allow_fusion, numeric));
+        let kept = prune_dead(cpu.clone(), &fixture.outputs);
+        tally.dead_ops_pruned += cpu.len() - kept.len();
+        let config =
+            BindConfig::new(numeric, allow_fusion, &formats).with_fused_cached_attention(true);
+        let bound = bind_and_lower(
+            &fixture.program,
+            &shapes,
+            &fixture.outputs,
+            &config,
+            &Executes::CPU,
+        )
+        .expect("the shared stage binds under the cpu grant");
+        assert_eq!(
+            bound.policy, numeric,
+            "{}: the cpu grant keeps the policy",
+            fixture.name
+        );
+        tally.lowered_reduce_fields += bound
+            .resolved
+            .iter()
+            .filter(|op| op.reduce_admits_tree || op.reduce_folds_as_tree)
+            .count();
+        tally.packed_reduces += kept
+            .iter()
+            .filter(|op| matches!(&op.kind, BoundOpKind::Reduce { operands, .. } if operands.iter().any(|operand| operand.3.is_some())))
+            .count();
+        tally.cached_attention_ops += kept
+            .iter()
+            .filter(|op| matches!(op.kind, BoundOpKind::CachedAttention { .. }))
+            .count();
+        let shared = without_lowered_reduce_fields(bound.resolved);
+        tally
+            .differences
+            .extend(layout_differences(fixture, &kept, &shared));
+        tally.compared += 1;
+    }
+}
+
+#[test]
+fn the_cpu_bind_differs_from_the_shared_stage_only_where_the_report_names() {
+    let fixtures = all_fixtures();
+    let mut tally = Tally::default();
+    for fixture in &fixtures {
+        for numeric in [NumericPolicy::bit_exact(), NumericPolicy::llama_relaxed()] {
+            assert_eq!(binding_policy(numeric, &Executes::CPU), numeric);
+            compare_fixture(fixture, numeric, &mut tally);
+        }
+    }
+    assert!(tally.compared > 0, "zero comparisons is red");
+    assert!(tally.dead_ops_pruned > 0, "no fixture held a dead op");
+    assert!(tally.packed_reduces > 0, "no fixture held a packed reduce");
+    assert!(
+        tally.cached_attention_ops > 0,
+        "no fixture fused cached attention"
+    );
+    assert!(
+        tally.lowered_reduce_fields > 0,
+        "no fixture lowered a reduce field, so the mask hid nothing"
+    );
+    for difference in &tally.differences {
+        let dims: Vec<u16> = (0..difference.extents.len() as u16)
+            .filter(|axis| !difference.output_axes.contains(axis))
+            .collect();
+        assert_eq!(
+            difference.cpu.base, difference.shared.base,
+            "{difference:?}"
+        );
+        assert_eq!(
+            contraction_slots(&difference.extents, &difference.cpu, &dims),
+            contraction_slots(&difference.extents, &difference.shared, &dims),
+            "{difference:?}"
+        );
+    }
+    println!(
+        "compared={} dead_ops_pruned={} packed_reduces={} lowered_reduce_fields={} layout_differences={}",
+        tally.compared,
+        tally.dead_ops_pruned,
+        tally.packed_reduces,
+        tally.lowered_reduce_fields,
+        tally.differences.len()
+    );
+    for difference in &tally.differences {
+        println!(
+            "{} node={:?} operand={} cpu={:?} shared={:?}",
+            difference.fixture,
+            difference.node,
+            difference.operand,
+            difference.cpu,
+            difference.shared
+        );
+    }
+}
+
+#[test]
+fn the_shared_config_defaults_cached_attention_fusion_to_reassociation_unlike_the_cpu_step() {
+    let formats = LeafFormats::none();
+    let default_fuses: Vec<bool> = [NumericPolicy::bit_exact(), NumericPolicy::llama_relaxed()]
+        .into_iter()
+        .map(|numeric| {
+            let config = BindConfig::new(numeric, true, &formats);
+            assert_eq!(config.fuse_cached_attention, numeric.reassociation);
+            config.fuse_cached_attention
+        })
+        .collect();
+    assert!(
+        default_fuses.contains(&false),
+        "the cpu step always fuses, so a policy that withholds reassociation must differ"
+    );
+}

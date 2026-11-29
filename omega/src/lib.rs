@@ -129,6 +129,10 @@ pub use op_timing::OpGpuTiming;
 mod layout_text_tests;
 #[cfg(test)]
 mod fixture_format;
+#[cfg(all(test, feature = "std", feature = "cached-attention-streaming"))]
+// a failed unwrap or expect in a differential test is the test's own failure report
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod cpu_bind_differential;
 #[cfg(feature = "alloc")]
 pub mod msl;
 #[cfg(feature = "onnx-door")]
