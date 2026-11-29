@@ -6297,21 +6297,19 @@ not read this cache format; only the single-row decode kernel reads it from the 
                         let evaluated_in_step: Option<Evaluated> = if monolithic_profile_target {
                             #[cfg(feature = "instrument")]
                             {
-                                if let Some(expert_sources) = expert_source_substitutions {
-                                    let (evaluated, timings) = runtime
-                                        .evaluate_op_timed_with_expert_sources(
+                                let (evaluated, timings) =
+                                    if let Some(expert_sources) = expert_source_substitutions {
+                                        runtime.evaluate_op_timed_with_expert_sources(
                                             active_program,
                                             &symbols,
                                             &named_blocks,
                                             &roots,
                                             &resident_names,
                                             expert_sources,
-                                        )?;
-                                    report_op_timings(step, &timings, active_program);
-                                    Some(evaluated)
-                                } else {
-                                    let (evaluated, timings, sampling_mode, _split_ns) = runtime
-                                        .evaluate_dispatch_timed_with_placements(
+                                        )
+                                    } else {
+                                        // The per-op executor checks each output before the next op can overwrite it.
+                                        runtime.evaluate_op_timed_with_placements(
                                             active_program,
                                             &symbols,
                                             &named_blocks,
@@ -6320,14 +6318,10 @@ not read this cache format; only the single-row decode kernel reads it from the 
                                             &ssm_input_placements,
                                             &ssm_output_placements,
                                             device_cache_codec,
-                                        )?;
-                                    info!(
-                                        step = step as u64,
-                                        sampling_mode, "dispatch_profile: routed-expert full graph"
-                                    );
-                                    report_op_timings(step, &timings, active_program);
-                                    Some(evaluated)
-                                }
+                                        )
+                                    }?;
+                                report_op_timings(step, &timings, active_program);
+                                Some(evaluated)
                             }
                             #[cfg(not(feature = "instrument"))]
                             unreachable!("the profiler is compiled out without instrumentation")

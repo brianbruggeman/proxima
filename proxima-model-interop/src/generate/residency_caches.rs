@@ -5514,8 +5514,8 @@ impl BackendRuntime {
     /// program's one, so [`OpGpuTiming`] comes back for the default decode
     /// path's placed-KV shape the same way [`Self::evaluate_op_timed`]
     /// already does for the two-range path. Reachable only behind the
-    /// `instrument` feature and only from `run_decode_loop_placed_kv`'s own
-    /// `PROXIMA_METAL_OP_PROFILE_STEP` branch.
+    /// `instrument` feature when `PROXIMA_METAL_OP_PROFILE_STEP` selects
+    /// the current step in either the placed-KV or the full-graph path.
     #[cfg(all(
         feature = "metal-output-placement",
         feature = "instrument",
