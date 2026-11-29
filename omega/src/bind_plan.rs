@@ -5,11 +5,14 @@
 
 use alloc::vec::Vec;
 
-use proxima_numeric::{DType, FloatLayout, NumericPolicy, NumericRewrite, admit};
+use proxima_numeric::{
+    DType, DecodePlan, FloatLayout, NumericFormat, NumericPolicy, NumericRewrite, admit,
+};
 use proxima_tensor::bind::{LeafFormats, bind_with_fusion_and_leaf_formats};
 use proxima_tensor::{
-    BoundOp, BoundOpKind, Executes, Form, Keep, NodeId, Op, ReduceInit, ScalarOp, Shapes, TensorError, bind_unfused, is_product_of,
-    correct_packed_matmul_layouts, derive_activation_quantize, prune_dead,
+    BoundOp, BoundOpKind, Executes, Form, Keep, NodeId, Op, ReduceInit, ScalarOp, Shapes,
+    TensorError, bind_unfused, correct_packed_matmul_layouts, derive_activation_quantize,
+    is_product_of, prune_dead,
 };
 #[cfg(feature = "std")]
 use proxima_tensor::{QuantizedBlock, infer};
@@ -140,7 +143,7 @@ pub fn bind_plan(
     } else {
         bind_unfused(program, shapes, outputs, policy, config.formats)?
     };
-    admit_formats(&bound)?;
+    admit_formats(&bound, executes)?;
     Ok(finish_bound(
         prune_dead(bound, outputs),
         program,
@@ -154,18 +157,25 @@ pub fn bind_plan(
 /// nowhere, so a driver can name its own error for it without choosing a format.
 pub const UNRENDERABLE_FORMAT: &str = "the operand's packed format has no renderer";
 
-/// Refuses the first operand whose stamped format neither a dialect renders ([`crate::render::lowers`])
-/// nor a cache layout kernel reads ([`crate::msl::layout_render::cache_read_renders`]).
-fn admit_formats(resolved: &[BoundOp]) -> Result<(), TensorError> {
+/// Whether `executes` reads an operand stamped `format`: a [`Form::DecodedOperands`] executor
+/// reads whatever [`DecodePlan`] decodes; any other executor reads what a dialect renders
+/// ([`crate::render::lowers`]) or a cache layout kernel reads
+/// ([`crate::msl::layout_render::cache_read_renders`]).
+fn reads_format(executes: &Executes, format: &NumericFormat) -> bool {
+    if executes.forms.contains(Form::DecodedOperands) {
+        return DecodePlan::new(format, |_| true).is_ok();
+    }
+    crate::render::lowers(format) || crate::msl::layout_render::cache_read_renders(format)
+}
+
+/// Refuses the first operand whose stamped format `executes` cannot read ([`reads_format`]).
+fn admit_formats(resolved: &[BoundOp], executes: &Executes) -> Result<(), TensorError> {
     let unreadable = resolved
         .iter()
         .flat_map(BoundOp::all_read_sources)
         .find_map(|(node, _, _, format)| {
             format
-                .filter(|format| {
-                    !crate::render::lowers(format)
-                        && !crate::msl::layout_render::cache_read_renders(format)
-                })
+                .filter(|format| !reads_format(executes, format))
                 .map(|_| *node)
         });
     match unreadable {
@@ -248,19 +258,24 @@ pub fn routed_product_activation(bound: &BoundOp) -> Option<usize> {
         init: ReduceInit::Zero,
         element_body,
         ..
-    } | BoundOpKind::RoundBatchedReduce {
+    }
+    | BoundOpKind::RoundBatchedReduce {
         keep: Keep::Reduce,
         reduce_op: ScalarOp::Add,
         init: ReduceInit::Zero,
         element_body,
         ..
-    }) = &bound.kind else {
+    }) = &bound.kind
+    else {
         return None;
     };
     if !is_product_of(element_body, 0, 1) {
         return None;
     }
-    let [(_, _, first_route, first_format), (_, _, second_route, second_format)] = bound.operands()
+    let [
+        (_, _, first_route, first_format),
+        (_, _, second_route, second_format),
+    ] = bound.operands()
     else {
         return None;
     };
@@ -299,7 +314,9 @@ impl ContractionInput {
     /// Use an admitted explicit layout, otherwise preserve the activation.
     #[must_use]
     pub fn stage(self, requested: Option<FloatLayout>) -> FloatLayout {
-        requested.filter(|layout| self.accepts(*layout)).unwrap_or(self.source)
+        requested
+            .filter(|layout| self.accepts(*layout))
+            .unwrap_or(self.source)
     }
 
     /// Carry through the same contract when a device stores the logical source widened.
@@ -318,13 +335,20 @@ pub fn routed_contraction_input(
     policy: NumericPolicy,
 ) -> Option<(usize, ContractionInput)> {
     let slot = routed_product_activation(op)?;
-    let DType::Layout(source) = crate::lowering::operand_dtype(dtypes, op.operands()[slot].0, op.dtype) else {
+    let DType::Layout(source) =
+        crate::lowering::operand_dtype(dtypes, op.operands()[slot].0, op.dtype)
+    else {
         return None;
     };
     let input_rounding = admit(policy, NumericRewrite::InputRounding).is_ok();
-    Some((slot, ContractionInput { source, input_rounding }))
+    Some((
+        slot,
+        ContractionInput {
+            source,
+            input_rounding,
+        },
+    ))
 }
-
 
 /// The one bind-and-lower stage every backend plans through, returning the lowered [`Bound`],
 /// the inferred shapes, the effective outputs and the leaf formats the bind stamped: [`infer`], run `check_shapes` on the
@@ -512,5 +536,68 @@ mod wgpu_bind_tests {
         let entry = bind_plan(&program, &shapes, &[root], &config, &executes()).expect("binds");
         assert!(!retired.is_empty());
         assert_eq!(entry.resolved, retired);
+    }
+}
+
+#[cfg(test)]
+mod admission_tests {
+    use super::*;
+
+    fn rendered(format: &NumericFormat) -> bool {
+        crate::render::lowers(format) || crate::msl::layout_render::cache_read_renders(format)
+    }
+
+    #[test]
+    fn a_rendered_executor_admits_what_the_dialect_check_admits() {
+        let mut counted = 0_usize;
+        for format in NumericFormat::every() {
+            assert_eq!(
+                reads_format(&Executes::BASE, &format),
+                rendered(&format),
+                "{:?}",
+                format.name()
+            );
+            counted += 1;
+        }
+        assert!(counted > 0, "no format was enumerated");
+    }
+
+    #[test]
+    fn the_host_executor_admits_every_format_the_decoder_reads() {
+        let mut counted = 0_usize;
+        for format in NumericFormat::every() {
+            let decodes = DecodePlan::new(&format, |_| true).is_ok();
+            assert_eq!(
+                reads_format(&Executes::CPU, &format),
+                decodes,
+                "{:?}",
+                format.name()
+            );
+            counted += 1;
+        }
+        assert!(counted > 0, "no format was enumerated");
+    }
+
+    #[test]
+    fn an_intersection_with_a_rendered_executor_drops_decoded_operands() {
+        let narrowed = Executes::CPU.intersect(Executes::BASE);
+        assert!(!narrowed.forms.contains(Form::DecodedOperands));
+        for format in NumericFormat::every() {
+            assert_eq!(reads_format(&narrowed, &format), rendered(&format));
+        }
+    }
+
+    #[test]
+    fn today_every_named_format_the_host_decodes_the_dialect_also_renders() {
+        let named = NumericFormat::every().count();
+        let decoded = NumericFormat::every()
+            .filter(|format| reads_format(&Executes::CPU, format))
+            .count();
+        let refused_by_dialect: Vec<&str> = NumericFormat::every()
+            .filter(|format| reads_format(&Executes::CPU, format) && !rendered(format))
+            .map(|format| format.name().unwrap_or("unnamed"))
+            .collect();
+        assert_eq!(decoded, named);
+        assert!(refused_by_dialect.is_empty(), "{refused_by_dialect:?}");
     }
 }

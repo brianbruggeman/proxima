@@ -56,6 +56,11 @@ pub enum Form {
     /// once and reused. Its per-output arithmetic order equals the single-position fused dot; the
     /// unfused chain is the per-position loop.
     PositionTiledPacked,
+    /// The executor reads a packed operand by decoding its format on the host, so it admits any
+    /// format the numeric decoder reads whether or not a dialect spells it. Only the host
+    /// executor ([`Executes::CPU`]) grants it; a rendered backend extends [`FormSet::BASE`], which
+    /// does not, so an intersection with one never admits a decoded-only format.
+    DecodedOperands,
 }
 
 impl Form {
@@ -339,7 +344,8 @@ impl Executes {
             .with(Form::WholeAttention)
             .with(Form::ActivationQuantizedDot)
             .with(Form::FusedDecodeDot)
-            .with(Form::PositionTiledPacked),
+            .with(Form::PositionTiledPacked)
+            .with(Form::DecodedOperands),
         limits: DeviceLimits::UNIFIED,
         activation: None,
         contraction: None,
