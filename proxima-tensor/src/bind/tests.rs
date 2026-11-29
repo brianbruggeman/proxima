@@ -8242,7 +8242,8 @@ mod bound_graph_golden {
             .replace(", staged_matvec_rows: None", "")
             .replace(", staged_matvec_in_group_memory: false", "")
             .replace(", staged_matvec_per_gather_slot: false", "")
-            .replace(", activation_rows_per_fold: None", "");
+            .replace(", activation_rows_per_fold: None", "")
+            .replace(", contraction_form: None", "");
         text.bytes().fold(FNV_OFFSET, |hash, byte| {
             (hash ^ u64::from(byte)).wrapping_mul(FNV_PRIME)
         })

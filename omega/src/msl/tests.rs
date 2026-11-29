@@ -947,7 +947,7 @@ async fn a_route_that_moves_along_a_reduced_axis_renders_the_serial_body_fetchin
     assert!(!kernel.source.contains("simd_sum"), "{}", kernel.source);
 }
 
-pub(super) fn gathered_matmul_op(tokens: u32, experts: u32, rows: u32, k: u32) -> BoundOp {
+pub(crate) fn gathered_matmul_op(tokens: u32, experts: u32, rows: u32, k: u32) -> BoundOp {
     let mut program = Vec::new();
     let weight = append(
         &mut program,
@@ -2442,7 +2442,7 @@ pub(super) fn widened_scalar_codec() -> Codec {
 /// path needs its own fixture rather than reusing `matmul_op` (which
 /// several PRE-EXISTING structural tests already pin to its current
 /// order).
-pub(super) fn tiled_gemm_op(tokens: u32, k: u32, features: u32) -> BoundOp {
+pub(crate) fn tiled_gemm_op(tokens: u32, k: u32, features: u32) -> BoundOp {
     let mut program = Vec::new();
     let lhs = append(
         &mut program,

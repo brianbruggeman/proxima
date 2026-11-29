@@ -161,6 +161,7 @@ fn duplicate_bound_op(original: &BoundOp, fresh: &mut u32) -> Option<BoundOp> {
         staged_matvec_in_group_memory: original.staged_matvec_in_group_memory,
         staged_matvec_per_gather_slot: original.staged_matvec_per_gather_slot,
         activation_rows_per_fold: original.activation_rows_per_fold,
+        contraction_form: original.contraction_form,
         ..BoundOp::new(next_id(), original.dtype, original.extents.clone(), kind)
     })
 }

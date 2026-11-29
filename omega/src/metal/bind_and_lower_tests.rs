@@ -9,7 +9,9 @@ use proxima_tensor::spec::{
     RopePairing, elementwise, fused_rope_pair, gqa_cached_forward_program, input_leaf,
     non_causal_attention_halves, reduce_like,
 };
-use proxima_tensor::{BoundOp, Extent, NodeId, Op, ReduceInit, ScalarOp, append, infer};
+use proxima_tensor::{
+    BoundOp, ContractionForm, Extent, NodeId, Op, ReduceInit, ScalarOp, append, infer,
+};
 
 use super::prepare_uniforms_pack::{coalesce_reduce_dims, promote_output_placed_nodes};
 use super::wavefront_schedule::{chain_keys, wavefront_schedule};
@@ -173,6 +175,18 @@ fn rewrites(
     }
 }
 
+/// An unpacked product picks its weight slot by the flatness of its strides, which a coalesce
+/// rewrites: the shared bind says `Some(Rowwise)` where the coalesced ops say `None`. Metal reads
+/// an absent form as `Rowwise` (`classify_tiled_gemm`), so the comparison reads it the same way;
+/// a packed weight's slot is its format and survives every rewrite, so those ops compare raw.
+fn as_metal_reads_the_form(ops: &mut [BoundOp]) {
+    ops.iter_mut()
+        .filter(|op| op.operand_formats().all(|format| format.is_none()))
+        .for_each(|op| {
+            op.contraction_form = op.contraction_form.or(Some(ContractionForm::Rowwise));
+        });
+}
+
 #[test]
 fn lowering_inside_the_shared_bind_equals_lowering_after_metals_rewrites() {
     let facts = executes();
@@ -201,7 +215,9 @@ fn lowering_inside_the_shared_bind_equals_lowering_after_metals_rewrites() {
             crate::lowering::lower(&mut old, policy, &facts);
             let lowered = bind_and_lower(&case.program, &shapes, &outputs, &config, &facts)
                 .expect("shared stage succeeds");
-            let new = rewrites(lowered.resolved, &case.program, &outputs, policy);
+            let mut new = rewrites(lowered.resolved, &case.program, &outputs, policy);
+            as_metal_reads_the_form(&mut new);
+            as_metal_reads_the_form(&mut old);
             assert_eq!(new, old, "{} under {policy:?}", case.name);
             coalesced += bound
                 .resolved

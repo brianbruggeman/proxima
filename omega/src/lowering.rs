@@ -10,8 +10,8 @@ use proxima_numeric::{NumericPolicy, NumericRewrite, admit};
 use proxima_tensor::Op;
 use proxima_tensor::{
     BoundOp, BoundOpKind, ContractionLimits, Executes, Keep, Layout, NodeId, ReduceInit,
-    ReduceLimits, ScalarOp, StepArg, axis_ownership, gathered_operand_count, granted_limits,
-    is_int8_run_layout,
+    ReduceLimits, ScalarOp, StepArg, axis_ownership, contraction_form, gathered_operand_count,
+    granted_limits, is_int8_run_layout, unit_batched_product_contraction,
 };
 
 pub(crate) mod token_split;
@@ -188,6 +188,76 @@ pub fn lower(ops: &mut [BoundOp], policy: NumericPolicy, executes: &Executes) {
         op.activation_rows_per_fold = executes
             .activation_rows_per_fold
             .and_then(|limit| packed_row_activation_rows(op, limit, executes.contraction));
+        op.contraction_form = contraction_slot(op)
+            .and_then(|slot| unit_batched_product_contraction(op, slot))
+            .map(|facts| contraction_form(&facts, executes));
+    }
+}
+
+/// The weight slot of a two-operand product reduce: the packed operand, or for two unpacked
+/// operands the slot whose rows are flat. `None` for any other op.
+fn contraction_slot(op: &BoundOp) -> Option<usize> {
+    let BoundOpKind::Reduce {
+        keep: Keep::Reduce,
+        output_axes,
+        ..
+    } = &op.kind
+    else {
+        return None;
+    };
+    let mut formats = op.operand_formats();
+    let (Some(first), Some(second), None) = (formats.next(), formats.next(), formats.next()) else {
+        return None;
+    };
+    match weight_slot(first, second) {
+        Some((slot, _, _)) => Some(slot),
+        None if first.is_none() && second.is_none() => plain_weight_slot(op, output_axes),
+        None => None,
+    }
+}
+
+/// The operand an activation-by-constant contraction reads as its weight: the slot whose rows
+/// the tile can stage, one flat reduction run per feature row at a row stride of the reduction
+/// total. The other operand keeps its strides (conv1's overlapping windows); the staging loop
+/// walks them coordinate by coordinate.
+pub(crate) fn plain_weight_slot(resolved: &BoundOp, output_axes: &[u16]) -> Option<usize> {
+    let operands = resolved.operands();
+    [0usize, 1].into_iter().find(|&slot| {
+        let Some(facts) = unit_batched_product_contraction(resolved, slot) else {
+            return false;
+        };
+        let layout = &operands[slot].1;
+        let mut expected = facts.reduction_extent as i64;
+        let rows_flat = facts.feature_positions.iter().rev().all(|&position| {
+            let axis = output_axes[position];
+            let matches = layout.stride(axis) == expected;
+            expected *= resolved.extents[axis as usize] as i64;
+            matches
+        });
+        rows_flat && packed_reduction_in_order(layout, output_axes, resolved)
+    })
+}
+
+/// The weight slot, its codec, and whether the other slot is an activation a `BlockQuantize`
+/// already produced (a `Q8_1` byte operand beside a non-`Q8_1` weight).
+pub(crate) fn weight_slot(
+    first: Option<Codec>,
+    second: Option<Codec>,
+) -> Option<(usize, Codec, Option<Codec>)> {
+    match (first, second) {
+        (Some(codec), None) => Some((0, codec, None)),
+        (None, Some(codec)) => Some((1, codec, None)),
+        (Some(codec), Some(activation))
+            if activation.is_quantized_activation() && !codec.is_quantized_activation() =>
+        {
+            Some((0, codec, Some(activation)))
+        }
+        (Some(activation), Some(codec))
+            if activation.is_quantized_activation() && !codec.is_quantized_activation() =>
+        {
+            Some((1, codec, Some(activation)))
+        }
+        _ => None,
     }
 }
 
@@ -614,6 +684,128 @@ mod tests {
                 policy.reassociation,
                 "{policy:?}"
             );
+        }
+    }
+
+    #[cfg(feature = "metal-tiled-gemm")]
+    mod contraction_form_table {
+        use proxima_numeric::NumericPolicy;
+        use proxima_tensor::{
+            BoundOp, ContractionForm, ContractionLimits, Executes, Form, contraction_form,
+            unit_batched_product_contraction,
+        };
+
+        use crate::fixture_format::reading_packed;
+        use crate::lowering::{Codec, lower};
+        use crate::msl::tests::{gathered_matmul_op, tiled_gemm_op};
+        use crate::msl::with_contraction_grants;
+
+        fn packed(op: BoundOp) -> BoundOp {
+            let weight = op.operands()[0].0;
+            let format = Codec::ALL
+                .into_iter()
+                .find(|format| !format.is_quantized_activation())
+                .expect("the codec table holds a weight format");
+            reading_packed(op, weight, format)
+        }
+
+        fn programs() -> Vec<(&'static str, BoundOp, usize)> {
+            vec![
+                ("dense_decode", packed(tiled_gemm_op(1, 256, 4)), 0),
+                (
+                    "dense_at_minimum",
+                    packed(tiled_gemm_op(
+                        crate::sized::TILED_GEMM_MIN_TOKENS as u32,
+                        256,
+                        4,
+                    )),
+                    0,
+                ),
+                ("dense_prefill", packed(tiled_gemm_op(4096, 256, 4)), 0),
+                (
+                    "gathered_prefill",
+                    packed(gathered_matmul_op(4096, 4, 8, 256)),
+                    0,
+                ),
+                (
+                    "gathered_decode",
+                    packed(gathered_matmul_op(2, 4, 8, 256)),
+                    0,
+                ),
+            ]
+        }
+
+        fn lowered(op: &BoundOp, facts: &Executes) -> Option<ContractionForm> {
+            let mut ops = [op.clone()];
+            lower(&mut ops, NumericPolicy::default(), facts);
+            let [op] = ops;
+            op.contraction_form
+        }
+
+        fn decided(op: &BoundOp, weight: usize, facts: &Executes) -> ContractionForm {
+            let contraction = unit_batched_product_contraction(op, weight)
+                .expect("each program is a unit-batched product");
+            contraction_form(&contraction, facts)
+        }
+
+        #[test]
+        fn lower_writes_the_form_each_backend_decided_before() {
+            let metal = with_contraction_grants(Executes::BASE);
+            let mut checked = 0;
+            for (name, op, weight) in programs() {
+                assert_eq!(
+                    lowered(&op, &metal),
+                    Some(decided(&op, weight, &metal)),
+                    "{name} under metal facts"
+                );
+                #[cfg(feature = "cuda")]
+                {
+                    let cuda = crate::cuda::executes(&crate::cuda::target::Target::CUDA);
+                    assert_eq!(
+                        lowered(&op, &cuda),
+                        Some(decided(&op, weight, &cuda)),
+                        "{name} under cuda facts"
+                    );
+                }
+                checked += 1;
+            }
+            assert_eq!(checked, 5);
+        }
+
+        #[test]
+        fn lower_reads_tiled_for_dense_and_grouped_for_gathered_prefill() {
+            let facts = Executes::BASE
+                .with(Form::TiledContraction)
+                .with(Form::GroupedContraction)
+                .with_contraction(ContractionLimits {
+                    tiled_min_tokens: 2,
+                    grouped_min_tokens: 2,
+                });
+            let ops = programs();
+            let form = |name: &str| {
+                let (_, op, _) = ops
+                    .iter()
+                    .find(|(label, _, _)| *label == name)
+                    .expect("named program");
+                lowered(op, &facts)
+            };
+            assert_eq!(form("dense_prefill"), Some(ContractionForm::Tiled));
+            assert_eq!(form("gathered_prefill"), Some(ContractionForm::Grouped));
+            assert_eq!(form("dense_decode"), Some(ContractionForm::Rowwise));
+        }
+
+        #[test]
+        fn facts_without_contraction_limits_lower_every_program_rowwise() {
+            let mut checked = 0;
+            for (name, op, _) in programs() {
+                assert_eq!(
+                    lowered(&op, &Executes::BASE),
+                    Some(ContractionForm::Rowwise),
+                    "{name}"
+                );
+                checked += 1;
+            }
+            assert_eq!(checked, 5);
         }
     }
 

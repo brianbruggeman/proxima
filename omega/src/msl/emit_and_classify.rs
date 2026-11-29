@@ -3764,7 +3764,9 @@ pub(super) fn classify_tiled_gemm(
                 return Err(TiledGemmRejection::GatheredActivationNotUnitStride);
             }
         }
-        if contraction_form(&contraction, &with_contraction_grants(Executes::BASE))
+        if resolved
+            .contraction_form
+            .unwrap_or(ContractionForm::Rowwise)
             == ContractionForm::Rowwise
         {
             return Err(TiledGemmRejection::TokenExtentBelowMinimum {

@@ -20,8 +20,7 @@ use proxima_numeric::NumericFormat::{self, Scalar};
 use proxima_numeric::{DType, NumericPolicy, NumericRewrite, admit, level_exact_in};
 use proxima_tensor::{
     BoundOp, BoundOpKind, ContractionForm, ContractionLimits, Executes, Form, Keep,
-    ProductContraction, ReduceInit, ScalarOp, contraction_form, granted_limits,
-    unit_batched_product_contraction,
+    ProductContraction, ReduceInit, ScalarOp, granted_limits, unit_batched_product_contraction,
 };
 
 use super::grouped_gemm::{GroupedRoute, push_grouped_tile_origin};
@@ -29,10 +28,11 @@ use super::int8_gemm::{
     INT8_FEATURE_TILE, INT8_TOKEN_TILE, Int8Gemm, int8_gemm_plan, push_int8_gemm_body,
 };
 use super::{
-    Codec, EmitError, Target, flat_packed_rows, packed_accessor_name, packed_reduction_in_order,
-    push_reduce_epilogue_write, reduction_dims,
+    Codec, EmitError, Target, flat_packed_rows, packed_accessor_name, push_reduce_epilogue_write,
+    reduction_dims,
 };
 use crate::backend::cuda::dialect::Cuda;
+use crate::lowering::{plain_weight_slot, weight_slot};
 use crate::render::{self, HardwareScalar, RunLevelOutputs};
 
 pub(super) const FEATURE_TILE: usize = 64;
@@ -239,7 +239,7 @@ pub(super) fn mma_gemm_plan_for(
         return None;
     }
     let activation_layout = &operands[activation].1;
-    let tiled = contraction_form(&contraction, grant) == form;
+    let tiled = resolved.contraction_form == Some(form);
     let ProductContraction {
         feature_positions,
         token_positions,
@@ -271,51 +271,6 @@ pub(super) fn mma_gemm_plan_for(
             feature_positions,
             token_positions,
         })
-}
-
-/// The operand an activation-by-constant contraction reads as its weight: the slot whose rows
-/// the tile can stage, one flat reduction run per feature row at a row stride of the reduction
-/// total. The other operand keeps its strides (conv1's overlapping windows); the staging loop
-/// walks them coordinate by coordinate.
-fn plain_weight_slot(resolved: &BoundOp, output_axes: &[u16]) -> Option<usize> {
-    let operands = resolved.operands();
-    [0usize, 1].into_iter().find(|&slot| {
-        let Some(facts) = unit_batched_product_contraction(resolved, slot) else {
-            return false;
-        };
-        let layout = &operands[slot].1;
-        let mut expected = facts.reduction_extent as i64;
-        let rows_flat = facts.feature_positions.iter().rev().all(|&position| {
-            let axis = output_axes[position];
-            let matches = layout.stride(axis) == expected;
-            expected *= resolved.extents[axis as usize] as i64;
-            matches
-        });
-        rows_flat && packed_reduction_in_order(layout, output_axes, resolved)
-    })
-}
-
-/// The weight slot, its codec, and whether the other slot is an activation a `BlockQuantize`
-/// already produced (a `Q8_1` byte operand beside a non-`Q8_1` weight).
-pub(super) fn weight_slot(
-    first: Option<Codec>,
-    second: Option<Codec>,
-) -> Option<(usize, Codec, Option<Codec>)> {
-    match (first, second) {
-        (Some(codec), None) => Some((0, codec, None)),
-        (None, Some(codec)) => Some((1, codec, None)),
-        (Some(codec), Some(activation))
-            if activation.is_quantized_activation() && !codec.is_quantized_activation() =>
-        {
-            Some((0, codec, Some(activation)))
-        }
-        (Some(activation), Some(codec))
-            if activation.is_quantized_activation() && !codec.is_quantized_activation() =>
-        {
-            Some((1, codec, Some(activation)))
-        }
-        _ => None,
-    }
 }
 
 /// Whether the operand slots pair a packed weight with a pre-quantized activation, which only

@@ -13,12 +13,11 @@ use alloc::vec::Vec;
 use proxima_numeric::NumericPolicy;
 use proxima_tensor::{BoundOp, BoundOpKind, ContractionForm, Executes, product_contraction};
 
-use super::mma_gemm::{
-    GEMM_THREADS, MmaGemm, gemm_tiles, mma_gemm_plan_for, weight_slot,
-};
+use super::mma_gemm::{GEMM_THREADS, MmaGemm, gemm_tiles, mma_gemm_plan_for};
 use super::target::Target;
 use super::{Codec, CudaGridSpec, CudaKernel, EmitError, gather_slots};
 use crate::lowering::Binding;
+use crate::lowering::weight_slot;
 use crate::route_compaction::{
     COUNT_HEADER_WORDS, ROUTE_COMPACTION_MISMATCH_FAULT, compaction_words, device_bases, tile_upper_bound,
 };
