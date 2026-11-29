@@ -5,7 +5,7 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use proxima_numeric::block_layout::BlockLayout;
-use proxima_tensor::{BoundOp, BoundOpKind, Layout, NodeId};
+use proxima_tensor::{BoundOp, BoundOpKind, NodeId, axis_ownership};
 
 use super::block_dot::{BlockDot, ChunkTerms, DOT_ELEMENTS, block_dot_i8};
 use super::block_quantize::consumer_missing;
@@ -15,7 +15,7 @@ use super::{
     Codec, CudaGridSpec, CudaKernel, EmitError, WARP_SIZE, gather_slots,
     push_gather_fault_check, push_reduce_epilogue_write, reduction_dims,
 };
-use crate::lowering::Binding;
+use crate::lowering::{Binding, reduced_run_is_contiguous};
 
 /// Warps in one block of a staged matvec.
 pub(super) const STAGED_WARPS: usize = 8;
@@ -77,26 +77,6 @@ impl StagedMatvec {
     }
 }
 
-/// The output axes the activation moves along: nonzero stride over more than one coordinate.
-fn varying_activation_axes(resolved: &BoundOp, output_axes: &[u16], activation: &Layout) -> Vec<u16> {
-    output_axes
-        .iter()
-        .copied()
-        .filter(|axis| activation.stride(*axis) != 0 && resolved.extents[usize::from(*axis)] != 1)
-        .collect()
-}
-
-fn is_contiguous_run(layout: &Layout, reduce_dims: &[u16], reduce_extents: &[u64]) -> bool {
-    let mut expected = 1i64;
-    for (dim, extent) in reduce_dims.iter().zip(reduce_extents).rev() {
-        if layout.stride(*dim) != expected {
-            return false;
-        }
-        expected *= i64::try_from(*extent).unwrap_or(i64::MAX);
-    }
-    layout.base.rem_euclid(4) == 0
-}
-
 fn readable_activation_layout(activation: &Codec) -> Option<BlockLayout> {
     let layout = activation.block_layout()?;
     consumer_missing(&layout).ok()?;
@@ -139,7 +119,7 @@ pub(super) fn staged_matvec_plan(
         .collect::<Option<_>>()?;
     let reduction: u64 = reduce_extents.iter().product();
     let (_, activation_layout, _, _) = operands.get(activation_slot)?;
-    let contiguous_activation = is_contiguous_run(activation_layout, &reduce_dims, &reduce_extents);
+    let contiguous_activation = reduced_run_is_contiguous(activation_layout, &reduce_dims, &reduce_extents);
     let gather = gather_slots(resolved).get(weight_slot).copied().flatten();
     Some(StagedMatvec {
         weight_slot,
@@ -372,8 +352,12 @@ fn push_activation_row_base(source: &mut String, resolved: &BoundOp, plan: &Stag
     };
     let activation_slot = plan.activation_slot;
     let (_, activation_layout, _, _) = &resolved.operands()[activation_slot];
+    let Some(facts) = axis_ownership(resolved, plan.weight_slot) else {
+        return;
+    };
     source.push_str("        long long act_row_element = 0;\n");
-    for (index, axis) in varying_activation_axes(resolved, output_axes, activation_layout)
+    for (index, axis) in facts
+        .activation_varying_axes(&resolved.extents, output_axes, activation_layout)
         .iter()
         .filter_map(|axis| output_axes.iter().position(|output| output == axis).map(|index| (index, *axis)))
     {

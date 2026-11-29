@@ -1136,17 +1136,6 @@ pub(crate) fn packed_contraction_axes_elementwise(
         .collect()
 }
 
-/// The axes a fused reduce's packed operand is contracted along: exactly
-/// the reduce's own reduction axes (every axis of `resolved` missing from
-/// `output_axes`) — `wo`'s own reduce contracts three (`u`, `g`, `d`) at
-/// once, `wq`/`wk`'s contract one (`i`); `packed_row_shape` handles either
-/// count uniformly once it has the full set.
-pub(crate) fn packed_contraction_axes_reduce(resolved: &BoundOp, output_axes: &[u16]) -> Vec<u16> {
-    (0..resolved.extents.len() as u16)
-        .filter(|axis| !output_axes.contains(axis))
-        .collect()
-}
-
 /// Emits the runtime physical-offset conversion every packed-operand read
 /// at operand `index` must use instead of the caller's own canonical
 /// `off{index}` — `packed_row_shape`'s own formula, but reading

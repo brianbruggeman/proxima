@@ -965,9 +965,7 @@ fn pack_reduce_uniforms(bound: &BoundOp) -> Result<Vec<u8>, EmitError> {
     for (_, layout, _, _) in bound.operands() {
         push_i32_row(&mut bytes, &layout.strides, rank_len);
     }
-    push_packed_row_uniforms(&mut bytes, bound, |_index| {
-        crate::wgsl::packed_contraction_axes_reduce(bound, output_axes.as_slice())
-    });
+    push_packed_row_uniforms(&mut bytes, bound, |_index| reduce_axes.clone());
     push_i32(&mut bytes, out_layout.base as i32);
     if is_broadcast_epilogue {
         let mut strides = vec![1i64; rank_len];

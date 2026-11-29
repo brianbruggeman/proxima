@@ -36,6 +36,30 @@ impl ProductContraction {
         self.token_positions.first().copied()
     }
 
+    /// The output axes the activation moves along over more than one coordinate: the token
+    /// positions and batch positions it strides, in `output_axes` order. A routed position the
+    /// activation does not stride is the expert route's, not the activation's, so it is left out.
+    #[must_use]
+    pub fn activation_varying_axes(
+        &self,
+        extents: &[u64],
+        output_axes: &[u16],
+        activation: &Layout,
+    ) -> Vec<u16> {
+        let mut positions: Vec<usize> = self
+            .token_positions
+            .iter()
+            .chain(&self.batch_positions)
+            .copied()
+            .collect();
+        positions.sort_unstable();
+        positions
+            .into_iter()
+            .map(|position| output_axes[position])
+            .filter(|&axis| activation.stride(axis) != 0 && extents[usize::from(axis)] != 1)
+            .collect()
+    }
+
     /// The positions a tiled matmul runs one matrix over: every batch position, every feature
     /// position but the tile's, and every token position but the tile's, in `output_axes` order.
     #[must_use]

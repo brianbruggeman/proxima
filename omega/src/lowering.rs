@@ -10,7 +10,8 @@ use proxima_numeric::{NumericPolicy, NumericRewrite, admit};
 use proxima_tensor::Op;
 use proxima_tensor::{
     BoundOp, BoundOpKind, ContractionLimits, Executes, Keep, Layout, NodeId, ReduceInit,
-    ReduceLimits, ScalarOp, StepArg, gathered_operand_count, granted_limits, is_int8_run_layout,
+    ReduceLimits, ScalarOp, StepArg, axis_ownership, gathered_operand_count, granted_limits,
+    is_int8_run_layout,
 };
 
 pub(crate) mod token_split;
@@ -259,7 +260,11 @@ fn wave_filled_rows(preferred: u32, output_total: u64, multiprocessors: u32) -> 
         .unwrap_or(1)
 }
 
-fn reduced_run_is_contiguous(layout: &Layout, reduce_dims: &[u16], reduce_extents: &[u64]) -> bool {
+pub(crate) fn reduced_run_is_contiguous(
+    layout: &Layout,
+    reduce_dims: &[u16],
+    reduce_extents: &[u64],
+) -> bool {
     let mut expected = 1i64;
     for (dim, extent) in reduce_dims.iter().zip(reduce_extents).rev() {
         if layout.stride(*dim) != expected {
@@ -270,7 +275,11 @@ fn reduced_run_is_contiguous(layout: &Layout, reduce_dims: &[u16], reduce_extent
     layout.base.rem_euclid(4) == 0
 }
 
-fn packed_reduction_in_order(layout: &Layout, output_axes: &[u16], resolved: &BoundOp) -> bool {
+pub(crate) fn packed_reduction_in_order(
+    layout: &Layout,
+    output_axes: &[u16],
+    resolved: &BoundOp,
+) -> bool {
     let mut expected = 1i64;
     (0..resolved.extents.len())
         .filter(|axis| !output_axes.contains(&(*axis as u16)) && layout.stride(*axis as u16) != 0)
@@ -386,11 +395,11 @@ fn staged_matvec_schedule(
         .collect::<Option<_>>()?;
     let reduction: u64 = reduce_extents.iter().product();
     let (_, activation_layout, _, _) = operands.get(activation_slot)?;
-    let varying_axes: Vec<u16> = output_axes
-        .iter()
-        .copied()
-        .filter(|axis| activation_layout.stride(*axis) != 0 && op.extents[usize::from(*axis)] != 1)
-        .collect();
+    let varying_axes = axis_ownership(op, weight_slot)?.activation_varying_axes(
+        &op.extents,
+        output_axes,
+        activation_layout,
+    );
     let shared_by_every_row = varying_axes.is_empty();
     let per_slot = !shared_by_every_row
         && activation_follows_gather(

@@ -82,7 +82,8 @@ use crate::grid::checked_product;
 use crate::identity::{op_token, reduce_epilogue_is_identity};
 use crate::lowering::{
     Binding, Codec, OperandDtypes, dispatch_bindings, gather_count, gather_is_reduction_invariant,
-    gather_slots, lower, operand_dtype, program_operand_dtypes, reduction_dims,
+    gather_slots, lower, operand_dtype, packed_reduction_in_order, program_operand_dtypes,
+    reduction_dims,
 };
 use crate::render::{Dialect, HardwareScalar};
 use target::Target;
@@ -3173,18 +3174,6 @@ fn packed_reduction_axes(layout: &Layout, output_axes: &[u16], resolved: &BoundO
     (0..resolved.extents.len())
         .filter(|axis| !output_axes.contains(&(*axis as u16)) && layout.stride(*axis as u16) != 0)
         .collect()
-}
-
-fn packed_reduction_in_order(layout: &Layout, output_axes: &[u16], resolved: &BoundOp) -> bool {
-    let mut expected = 1i64;
-    packed_reduction_axes(layout, output_axes, resolved)
-        .iter()
-        .rev()
-        .all(|axis| {
-            let matches = layout.stride(*axis as u16) == expected;
-            expected *= resolved.extents[*axis] as i64;
-            matches
-        })
 }
 
 /// Whether every packed operand's row holds the reduction in flat iteration order, the

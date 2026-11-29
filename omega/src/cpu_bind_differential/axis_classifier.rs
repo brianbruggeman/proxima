@@ -7,6 +7,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use proxima_numeric::{DType, NumericPolicy};
+#[cfg(feature = "cuda")]
+use proxima_tensor::axis_ownership;
 use proxima_tensor::spec::{
     elementwise, grouped_gathered_expert_product, input_leaf, non_causal_attention_heads,
     reduce_like, scalar_constant_like, slotwise_gathered_expert_product,
@@ -515,4 +517,68 @@ fn every_axis_classifier_assigns_the_same_role_where_it_answers_the_same_questio
             "allow-list entry {entry:?} fired {seen} times"
         );
     }
+}
+
+#[cfg(feature = "cuda")]
+#[test]
+fn the_cuda_activation_row_reader_agrees_with_the_ownership_reading_over_the_corpus() {
+    let mut fixtures = all_fixtures();
+    fixtures.extend(extra_fixtures());
+    let (mut two_operand, mut owned, mut unowned, mut varying) = (0, 0, 0, 0);
+    for fixture in &fixtures {
+        let shapes = infer(&fixture.program, &fixture.symbols).expect("fixture infers");
+        let formats = leaf_formats(fixture);
+        let config = BindConfig::new(NumericPolicy::bit_exact(), true, &formats)
+            .with_fused_cached_attention(true);
+        let bound = bind_and_lower(
+            &fixture.program,
+            &shapes,
+            &fixture.outputs,
+            &config,
+            &Executes::CPU,
+        )
+        .expect("the shared stage binds the fixture");
+        for (index, op) in bound.resolved.iter().enumerate() {
+            let BoundOpKind::Reduce {
+                keep: Keep::Reduce,
+                output_axes,
+                operands,
+                ..
+            } = &op.kind
+            else {
+                continue;
+            };
+            if operands.len() != 2 {
+                continue;
+            }
+            two_operand += 1;
+            let weight = weight_slot(op);
+            let Some(facts) = axis_ownership(op, weight) else {
+                unowned += 1;
+                continue;
+            };
+            owned += 1;
+            let activation = &operands[1 - weight].1;
+            let by_ownership = facts.activation_varying_axes(&op.extents, output_axes, activation);
+            let by_strides: Vec<u16> = output_axes
+                .iter()
+                .copied()
+                .filter(|&axis| activation.stride(axis) != 0 && op.extents[usize::from(axis)] != 1)
+                .collect();
+            varying += by_ownership.len();
+            assert_eq!(
+                by_ownership, by_strides,
+                "{}#{index}: the activation-varying axes leave the ownership reading",
+                fixture.name
+            );
+        }
+    }
+    println!(
+        "axis_classifier cuda companion fixtures={} two_operand={two_operand} owned={owned} unowned={unowned} varying_axes={varying}",
+        fixtures.len()
+    );
+    assert!(
+        owned > 0 && varying > 0,
+        "the corpus read no activation-varying axis"
+    );
 }
