@@ -97,7 +97,7 @@ use crate::bind_plan::configured_policy;
 #[cfg(any(feature = "wgpu-backend", all(feature = "metal", target_os = "macos")))]
 use crate::bind_plan::{BindConfig, bind_lowered};
 #[cfg(feature = "cpu")]
-use crate::lowering::Codec;
+use crate::{cpu_step::cpu_step_plan, lowering::Codec};
 #[cfg(any(feature = "wgpu-backend", all(feature = "metal", target_os = "macos")))]
 use proxima_tensor::bind::LeafFormats;
 #[cfg(feature = "cuda-driver")]
@@ -995,7 +995,7 @@ fn plan_configured_candidate(
                 outputs: outputs.to_vec(),
                 free_buffers: BufferPools::default(),
                 validated_weight_nodes: None,
-                step: CpuStepPlan::new(),
+                step: cpu_step_plan(NumericPolicy::bit_exact()),
                 exact_activations: config.exact_activations,
                 execution_config: Some(execution),
                 input_contract,
@@ -2166,7 +2166,7 @@ fn plan_named_cpu(
         outputs: outputs.to_vec(),
         free_buffers: BufferPools::default(),
         validated_weight_nodes: None,
-        step: CpuStepPlan::new(),
+        step: cpu_step_plan(NumericPolicy::bit_exact()),
         exact_activations: false,
         execution_config: (numeric_policy != NumericPolicy::default()).then(|| {
             TensorExecutionConfig::builder()
@@ -2201,9 +2201,7 @@ fn plan_named_cpu_exact(
         outputs: outputs.to_vec(),
         free_buffers: BufferPools::default(),
         validated_weight_nodes: None,
-        step: CpuStepPlan::with_numeric_policy(
-            NumericPolicy::bit_exact().with_flash_narrowing(flash_narrowing),
-        ),
+        step: cpu_step_plan(NumericPolicy::bit_exact().with_flash_narrowing(flash_narrowing)),
         exact_activations: true,
         execution_config: None,
         input_contract: Vec::new(),

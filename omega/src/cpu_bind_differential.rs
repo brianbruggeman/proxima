@@ -592,3 +592,195 @@ fn the_shared_config_defaults_cached_attention_fusion_to_reassociation_unlike_th
         "the cpu step always fuses, so a policy that withholds reassociation must differ"
     );
 }
+
+#[cfg(feature = "cpu")]
+mod step_plan {
+    use std::collections::BTreeSet;
+
+    use proxima_numeric::DType;
+    use proxima_numeric::NumericPolicy;
+    use proxima_tensor::bind::{
+        LeafFormats, correct_materialized_packed_matmul_layouts, refresh_bound_ops, touches_changed,
+    };
+    use proxima_tensor::cpu::{BufferPools, CpuStepPlan, StepOptions};
+    use proxima_tensor::spec::{elementwise, reduce_like};
+    use proxima_tensor::{
+        Evaluated, Extent, NodeId, Op, QuantizedBlock, ReduceInit, ScalarOp, append, infer,
+    };
+
+    use super::{Fixture, all_fixtures, leaf_formats, model_fixtures};
+    use crate::cpu_step::{cpu_step_binder, cpu_step_finish, cpu_step_plan};
+
+    const INNER: u32 = 8;
+    const COLUMNS: u32 = 4;
+
+    fn matmul(dtype: DType) -> (Vec<Op>, NodeId) {
+        let mut program = Vec::new();
+        let named = |program: &mut Vec<Op>, name: &str, shape: Vec<Extent>| {
+            append(
+                program,
+                Op::Input {
+                    dtype,
+                    shape,
+                    name: Some(name.into()),
+                },
+            )
+        };
+        let lhs = named(
+            &mut program,
+            "lhs",
+            vec![Extent::Symbolic(0), Extent::Static(INNER)],
+        );
+        let rhs = named(
+            &mut program,
+            "rhs",
+            vec![Extent::Static(INNER), Extent::Static(COLUMNS)],
+        );
+        let product = elementwise(
+            &mut program,
+            dtype,
+            ScalarOp::Multiply,
+            &[(lhs, "tk->tok"), (rhs, "ko->tok")],
+        )
+        .expect("product appends");
+        let sum = reduce_like(
+            &mut program,
+            ScalarOp::Add,
+            ReduceInit::Zero,
+            product,
+            "tok->tok",
+            "to->tok",
+        )
+        .expect("reduce appends");
+        (program, sum)
+    }
+
+    fn step_options(numeric_policy: NumericPolicy) -> StepOptions {
+        StepOptions {
+            fuse_cached_attention: true,
+            allow_fusion: true,
+            numeric_policy,
+        }
+    }
+
+    fn run(plan: &mut CpuStepPlan, program: &[Op], rows: usize, sum: NodeId) -> Evaluated {
+        let lhs: Vec<_> = (0..rows * INNER as usize)
+            .map(|index| (index * 5 % 11) as _)
+            .collect();
+        let rhs: Vec<_> = (0..(INNER * COLUMNS) as usize)
+            .map(|index| (index * 3 % 7) as _)
+            .collect();
+        let named = [
+            ("lhs", QuantizedBlock::from(lhs.as_slice())),
+            ("rhs", QuantizedBlock::from(rhs.as_slice())),
+        ];
+        plan.execute(
+            (program, 7),
+            (&[rows as u64], &[sum]),
+            &named,
+            &mut BufferPools::default(),
+            None,
+            false,
+        )
+        .expect("the plan runs")
+    }
+
+    fn bits(evaluated: &Evaluated, node: NodeId) -> Vec<u32> {
+        let (values, _) = evaluated.get(node).expect("output present");
+        values.iter().map(|value| value.to_bits()).collect()
+    }
+
+    fn model_dtype(models: &[Fixture]) -> DType {
+        super::input_dtype(&models[0].program, DType::is_float)
+    }
+
+    #[test]
+    fn an_omega_hooked_plan_matches_the_default_plan_in_outputs_and_counts_over_a_bind_and_refits()
+    {
+        let (program, sum) = matmul(model_dtype(&model_fixtures()));
+        let mut default_plan = CpuStepPlan::new();
+        let mut omega_plan = cpu_step_plan(NumericPolicy::bit_exact());
+
+        for rows in [3, 5, 3, 5] {
+            let expected = run(&mut default_plan, &program, rows, sum);
+            let actual = run(&mut omega_plan, &program, rows, sum);
+            assert_eq!(
+                bits(&actual, sum),
+                bits(&expected, sum),
+                "output bits at {rows} rows"
+            );
+        }
+
+        let counts = |plan: &CpuStepPlan| (plan.binds(), plan.refits(), plan.refusals());
+        assert_eq!(counts(&omega_plan), counts(&default_plan));
+        assert!(
+            omega_plan.binds() > 0 && omega_plan.refits() > 0,
+            "the trace bound and refit"
+        );
+    }
+
+    #[test]
+    fn a_refit_then_finish_leaves_the_ops_a_fresh_shared_bind_produces() {
+        let dtype = model_dtype(&model_fixtures());
+        let (program, sum) = matmul(dtype);
+        let formats = LeafFormats::none();
+        let numeric = NumericPolicy::bit_exact();
+        let shapes = |rows: u64| infer(&program, &[rows]).expect("program infers");
+        let (before, after) = (shapes(3), shapes(5));
+        let bound = cpu_step_binder(&program, &before, &[sum], step_options(numeric), &formats)
+            .expect("binds at three rows");
+        let changed: BTreeSet<NodeId> = (0..program.len() as u32)
+            .map(NodeId)
+            .filter(|node| before.of(*node) != after.of(*node))
+            .collect();
+        let masks: Vec<u64> = bound
+            .iter()
+            .map(|op| u64::from(touches_changed(op, &program, &changed)))
+            .collect();
+        assert!(masks.contains(&1), "the row change touches an op");
+
+        let mut patched = refresh_bound_ops(&bound, &program, &[sum], &after, &masks, 1, numeric)
+            .expect("the patch is accepted");
+        cpu_step_finish(&mut patched, numeric);
+
+        let fresh = cpu_step_binder(&program, &after, &[sum], step_options(numeric), &formats)
+            .expect("binds at five rows");
+        assert_eq!(patched, fresh);
+    }
+
+    #[test]
+    fn the_finish_and_the_assemble_correction_leave_what_the_binder_produced() {
+        let fixtures = all_fixtures();
+        let mut checked = 0;
+        for fixture in &fixtures {
+            let shapes = infer(&fixture.program, &fixture.symbols).expect("fixture infers");
+            let formats = leaf_formats(fixture);
+            for numeric in [NumericPolicy::bit_exact(), NumericPolicy::llama_relaxed()] {
+                let bound = cpu_step_binder(
+                    &fixture.program,
+                    &shapes,
+                    &fixture.outputs,
+                    step_options(numeric),
+                    &formats,
+                )
+                .expect("the shared binder binds");
+                let mut finished = bound.clone();
+                cpu_step_finish(&mut finished, numeric);
+                assert_eq!(
+                    finished, bound,
+                    "{}: the finish is idempotent",
+                    fixture.name
+                );
+                let mut assembled = bound.clone();
+                correct_materialized_packed_matmul_layouts(&mut assembled);
+                assert_eq!(
+                    assembled, bound,
+                    "{}: assemble's correction is idempotent",
+                    fixture.name
+                );
+                checked += 1;
+            }
+        }
+        assert!(checked > 0);
+    }
+}

@@ -6494,7 +6494,7 @@ impl BackendRuntime {
         let plan = self
             .cpu_plans
             .entry(key)
-            .or_insert_with(|| proxima_tensor::cpu::CpuStepPlan::with_numeric_policy(policy));
+            .or_insert_with(|| omega::cpu_step::cpu_step_plan(policy));
         let evaluated = plan.execute(
             (program, program_hash),
             (symbols, outputs),

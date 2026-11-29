@@ -229,3 +229,5 @@ pub use wgsl::{WORKGROUP_SIZE, WgslCaps, WgslKernel, emit_wgsl};
 #[cfg(test)]
 #[cfg(feature = "cuda-driver")]
 mod int8_emit_snapshot;
+#[cfg(feature = "cpu")]
+pub mod cpu_step;
