@@ -707,11 +707,11 @@ pub fn plan_named_with_config(
         let driver = configured_driver(config, engine)?;
         let mut measurement = CandidateMeasurement::new(engine, driver);
         let started = Instant::now();
-        let plan =
+        let mut plan =
             plan_configured_candidate(config, engine, driver, program, symbols, named, outputs)?;
         measurement.cold_plan_ns = Some(started.elapsed().as_nanos());
         fill_candidate_identity(
-            &plan,
+            &mut plan,
             config,
             program,
             symbols,
@@ -762,7 +762,7 @@ pub fn plan_named_with_config(
         match planned {
             Ok(mut plan) => {
                 let sampled = fill_candidate_identity(
-                    &plan,
+                    &mut plan,
                     config,
                     program,
                     symbols,
@@ -1176,7 +1176,7 @@ fn map_metal_configuration_error(error: MetalError) -> BackendError {
 }
 
 fn fill_candidate_identity(
-    plan: &Plan,
+    plan: &mut Plan,
     config: &RuntimeConfig,
     program: &[Op],
     symbols: &[u64],
@@ -1193,23 +1193,13 @@ fn fill_candidate_identity(
     match plan {
         #[cfg(feature = "cpu")]
         Plan::Cpu(cpu) => {
-            let shapes = proxima_tensor::infer(program, symbols)?;
-            let formats = proxima_tensor::bind::LeafFormats::none();
-            let bind_config =
-                crate::bind_plan::BindConfig::new(config.numeric, config.allow_fusion, &formats);
-            let resolved = crate::bind_plan::bind_plan(
-                program,
-                &shapes,
-                outputs,
-                &bind_config,
-                &Executes::CPU,
-            )?
-            .resolved;
-            measurement.resolved_op_count = resolved.len();
-            measurement.kernel_identities = resolved
-                .iter()
-                .map(|bound| format!("{}:{:?}", bound.node.0, bound.kind))
-                .collect();
+            if let Some(resolved) = cpu.lowered_ops(named)? {
+                measurement.resolved_op_count = resolved.len();
+                measurement.kernel_identities = resolved
+                    .iter()
+                    .map(|bound| format!("{}:{:?}", bound.node.0, bound.kind))
+                    .collect();
+            }
             if let Some(execution) = &cpu.execution_config
                 && execution.max_host_tensor_bytes.is_some()
             {
@@ -2261,6 +2251,74 @@ pub fn plan_named_exact(
     }
 }
 
+/// The one memoized bind-and-lower the CPU plan's executes and its identity both read: a key
+/// match returns what the stage returned for these exact inputs; only Ok is kept.
+#[cfg(feature = "cpu")]
+// the memo is the binder's own four arguments plus its result; see `CpuPlan::bind_memo`
+#[allow(clippy::type_complexity)]
+fn memoized_cpu_bind(
+    memo: &mut Option<(Shapes, Vec<NodeId>, StepOptions, LeafFormats, Vec<BoundOp>)>,
+    program: &[Op],
+    shapes: &Shapes,
+    outputs: &[NodeId],
+    options: StepOptions,
+    formats: &LeafFormats,
+) -> Result<Vec<BoundOp>, proxima_tensor::TensorError> {
+    if let Some((memo_shapes, memo_outputs, memo_options, memo_formats, ops)) = memo.as_ref()
+        && memo_shapes == shapes
+        && memo_outputs == outputs
+        && *memo_options == options
+        && memo_formats == formats
+    {
+        return Ok(ops.clone());
+    }
+    let ops = cpu_step_binder(program, shapes, outputs, options, formats)?;
+    *memo = Some((
+        shapes.clone(),
+        outputs.to_vec(),
+        options,
+        formats.clone(),
+        ops.clone(),
+    ));
+    Ok(ops)
+}
+
+#[cfg(feature = "cpu")]
+impl CpuPlan {
+    /// The program this plan's configured executes run, bound through the same memo and key
+    /// they use, so a later execute is a hit. `None` for a step-plan (no execution config):
+    /// that plan binds inside its own step on first execute and exposes no ops before then.
+    fn lowered_ops(
+        &mut self,
+        named: &[(&str, QuantizedBlock<'_>)],
+    ) -> Result<Option<Vec<BoundOp>>, BackendError> {
+        let Some(config) = &self.execution_config else {
+            return Ok(None);
+        };
+        let blocks = resolve_named_blocks(&self.program, named)?;
+        let (shapes, outputs, formats) = proxima_tensor::cpu::step_bind_request(
+            &self.program,
+            &self.symbols,
+            &blocks,
+            &self.outputs,
+        )?;
+        let options = StepOptions {
+            fuse_cached_attention: true,
+            allow_fusion: config.allow_fusion,
+            numeric_policy: config.numeric,
+        };
+        let ops = memoized_cpu_bind(
+            &mut self.bind_memo,
+            &self.program,
+            &shapes,
+            &outputs,
+            options,
+            &formats,
+        )?;
+        Ok(Some(ops))
+    }
+}
+
 #[cfg(feature = "cpu")]
 fn execute_plan_named_cpu(
     plan: &mut CpuPlan,
@@ -2270,30 +2328,12 @@ fn execute_plan_named_cpu(
     let evaluated = if let Some(config) = &plan.execution_config {
         validate_input_contract(&plan.program, named, &plan.input_contract)?;
         let memo = &mut plan.bind_memo;
-        // a key match returns what the stage returned for these exact inputs; only Ok is kept
         let memoized_binder = |program: &[Op],
                                shapes: &Shapes,
                                outputs: &[NodeId],
                                options: StepOptions,
                                formats: &LeafFormats| {
-            if let Some((memo_shapes, memo_outputs, memo_options, memo_formats, ops)) =
-                memo.as_ref()
-                && memo_shapes == shapes
-                && memo_outputs == outputs
-                && *memo_options == options
-                && memo_formats == formats
-            {
-                return Ok(ops.clone());
-            }
-            let ops = cpu_step_binder(program, shapes, outputs, options, formats)?;
-            *memo = Some((
-                shapes.clone(),
-                outputs.to_vec(),
-                options,
-                formats.clone(),
-                ops.clone(),
-            ));
-            Ok(ops)
+            memoized_cpu_bind(memo, program, shapes, outputs, options, formats)
         };
         evaluate_quantized_named_with_config(
             &plan.program,

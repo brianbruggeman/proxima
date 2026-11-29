@@ -3,8 +3,8 @@ use crate::config::ResourceConstraints;
 use proxima_numeric::DType;
 use proxima_numeric::codec::Codec;
 use proxima_numeric::packed_rows::PackedRows;
-use proxima_tensor::map::{self, IndexMap};
 use proxima_tensor::bind::LeafFormats;
+use proxima_tensor::map::{self, IndexMap};
 use proxima_tensor::{Extent, ScalarOp, bind_unfused, bind_with_fusion, infer};
 #[cfg(any(
     all(feature = "metal", target_os = "macos"),
@@ -14,6 +14,21 @@ use proxima_tensor::{Extent, ScalarOp, bind_unfused, bind_with_fusion, infer};
 use proxima_tensor::{Keep, Reduce, ReduceInit};
 
 fn cpu_plan(plan: &Plan) -> &CpuPlan {
+    match plan {
+        Plan::Cpu(cpu) => cpu,
+        #[cfg(all(feature = "metal", target_os = "macos"))]
+        Plan::Metal(_) => panic!("cpu requested"),
+        #[cfg(feature = "wgpu-backend")]
+        Plan::Wgpu(_) => panic!("cpu requested"),
+        #[cfg(feature = "cuda-driver")]
+        Plan::Cuda(_) => panic!("cpu requested"),
+        #[cfg(feature = "cuda-driver")]
+        Plan::Rocm(_) => panic!("cpu requested"),
+    }
+}
+
+#[cfg(feature = "cpu")]
+fn cpu_plan_mut(plan: &mut Plan) -> &mut CpuPlan {
     match plan {
         Plan::Cpu(cpu) => cpu,
         #[cfg(all(feature = "metal", target_os = "macos"))]
@@ -43,14 +58,140 @@ fn config_plan_cpu_executes_named_two_outputs() {
     );
 }
 
+fn host_element_rows() -> PackedRows {
+    PackedRows::from_values(&Codec::host_element(), &[1.0, -2.0, 3.5, -4.25])
+        .expect("host element encodes")
+}
+
+fn identities_of(ops: &[proxima_tensor::BoundOp]) -> Vec<String> {
+    ops.iter()
+        .map(|bound| format!("{}:{:?}", bound.node.0, bound.kind))
+        .collect()
+}
+
+#[cfg(feature = "cpu")]
+#[test]
+fn measuring_a_cpu_candidate_binds_once_across_identity_and_executes() {
+    let (program, outputs) = fixture();
+    let named = named(&[1.0, -2.0, 3.0, -4.0], &[10.0, 20.0, 30.0, 40.0]);
+    let config = RuntimeConfig::default();
+
+    let (measured, binds) = crate::bind_plan::BIND_AND_LOWER_CALLS.scoped(|| {
+        let mut plan =
+            plan_configured_candidate(&config, Engine::Cpu, None, &program, &[], &named, &outputs)?;
+        let mut measurement = CandidateMeasurement::new(Engine::Cpu, None);
+        fill_candidate_identity(
+            &mut plan,
+            &config,
+            &program,
+            &[],
+            &named,
+            &outputs,
+            &mut measurement,
+        )?;
+        measure_candidate(&mut plan, &named, &config, &mut measurement)?;
+        Ok::<_, BackendError>(measurement)
+    });
+
+    let measurement = measured.expect("the CPU candidate must measure");
+    assert!(
+        !measurement.warmup_ns.is_empty() && !measurement.execution_ns.is_empty(),
+        "the warmup and measurement executes must have run"
+    );
+    assert_eq!(
+        binds, 1,
+        "the identity bind fills the memo; every execute hits"
+    );
+}
+
+#[cfg(feature = "cpu")]
+fn packed_contraction(dtype: DType, block: u32) -> (Vec<Op>, NodeId) {
+    let mut program = Vec::new();
+    let extents = || vec![Extent::Static(2), Extent::Static(block)];
+    let weight = proxima_tensor::spec::input_leaf(&mut program, dtype, extents(), "weight");
+    let activation = proxima_tensor::spec::input_leaf(&mut program, dtype, extents(), "activation");
+    let product = proxima_tensor::spec::elementwise(
+        &mut program,
+        dtype,
+        ScalarOp::Multiply,
+        &[(weight, "ok->tok"), (activation, "tk->tok")],
+    )
+    .expect("product appends");
+    let sum = proxima_tensor::spec::reduce_like(
+        &mut program,
+        ScalarOp::Add,
+        proxima_tensor::ReduceInit::Zero,
+        product,
+        "tok->tok",
+        "to->tok",
+    )
+    .expect("reduce appends");
+    (program, sum)
+}
+
+#[cfg(feature = "cpu")]
+#[test]
+fn a_packed_cpu_candidate_identity_is_the_program_its_plan_runs() {
+    let (fixture_program, _) = fixture();
+    let Op::Input { dtype, .. } = fixture_program[0] else {
+        panic!("the fixture opens with an input");
+    };
+    let (format, rows, block) = proxima_numeric::NumericFormat::every()
+        .filter(|format| format.block_layout().is_some())
+        .find_map(|format| {
+            let block = u32::from(format.elements_per_block());
+            let values = vec![0.5; 2 * block as usize];
+            PackedRows::from_values(&format, &values)
+                .ok()
+                .map(|rows| (format, rows, block))
+        })
+        .expect("a block format encodes a two-row weight");
+    let (program, root) = packed_contraction(dtype, block);
+    let activation = vec![0.25; 2 * block as usize];
+    let packed = [
+        (
+            "weight",
+            QuantizedBlock::Packed {
+                codec: format,
+                bytes: rows.as_bytes(),
+            },
+        ),
+        ("activation", activation.as_slice().into()),
+    ];
+    let config = RuntimeConfig::default();
+    let (mut plan, report) = plan_named_with_config(&config, &program, &[], &packed, &[root])
+        .expect("packed CPU contraction must plan");
+
+    let shapes = infer(&program, &[]).expect("literal shapes");
+    let no_formats = LeafFormats::none();
+    let bind_config =
+        crate::bind_plan::BindConfig::new(config.numeric, config.allow_fusion, &no_formats);
+    let unformatted = crate::bind_plan::bind_plan(
+        &program,
+        &shapes,
+        &[root],
+        &bind_config,
+        &proxima_tensor::Executes::CPU,
+    )
+    .expect("the no-format bind")
+    .resolved;
+    let ran = cpu_plan_mut(&mut plan)
+        .lowered_ops(&packed)
+        .expect("lowers")
+        .expect("configured plan");
+
+    assert!(!ran.is_empty());
+    assert_eq!(report[0].kernel_identities, identities_of(&ran));
+    assert_ne!(report[0].kernel_identities, identities_of(&unformatted));
+}
+
 #[test]
 fn host_element_packed_input_matches_decoded_values_bit_for_bit() {
     let (program, outputs) = fixture();
     let input = [1.0, -2.0, 3.5, -4.25];
     let bias = [10.0, 20.0, 30.0, 40.0];
     let plain = named(&input, &bias);
-    let rows =
-        PackedRows::from_values(&Codec::host_element(), &input).expect("host element encodes");
+    let rows = host_element_rows();
     let packed = [
         (
             "input",
@@ -177,8 +318,14 @@ fn config_plan_fusion_false_keeps_chain_nodes() {
     );
     assert_eq!(report[0].resolved_op_count, 2);
     let shapes = infer(&program, &[]).expect("literal shapes");
-    let bound = bind_unfused(&program, &shapes, &outputs, NumericPolicy::bit_exact(), &LeafFormats::none())
-        .expect("unfused chain");
+    let bound = bind_unfused(
+        &program,
+        &shapes,
+        &outputs,
+        NumericPolicy::bit_exact(),
+        &LeafFormats::none(),
+    )
+    .expect("unfused chain");
     assert_eq!(
         bound.iter().map(|bound| bound.node).collect::<Vec<_>>(),
         outputs

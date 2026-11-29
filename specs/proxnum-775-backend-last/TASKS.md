@@ -77,7 +77,7 @@ Each item is one ticket of 20 minutes or less unless marked "split". A slice tha
 - [ ] 1.5 cache: key the lowered program on (bound, facts, policy) through `kernel_identity`; a second plan of the same program loads it (0 `lower` calls). Plan:
   - [x] Slice B a `bind_and_lower` call counter (proxima-telemetry `Counter` + `Counter::scoped`, read as a delta in tests). Done: `BIND_AND_LOWER_CALLS` (`omega/src/bind_plan.rs:31`, added at `:417`); test `a_configured_cpu_plan_reuses_its_lowered_program_on_the_second_execute` (`omega/src/backend.rs:3079`) measured first execute 1, second execute 1 before Slice C, which made the second 0 (`p775-logs/slB-2.log`).
   - [x] Slice C (done: `CpuPlan::bind_memo` `omega/src/backend.rs:1383`, closure `:2274`; per-execute bind deltas first 1 -> 1, second 1 -> 0, test `a_configured_cpu_plan_reuses_its_lowered_program_on_the_second_execute`) a lowered-program memo owned by the CPU plan (`CpuPlan`, no global, no lock), keyed by program, symbols, effective outputs, leaf formats, `Executes` and the `BindConfig` fields, compared with `==` because `Op` is `PartialEq` only, storing what `bind_lowered` returns; a hit clones the ops, `check_shapes` still runs on a hit.
-  - [ ] Slice D the CPU identity reads the memo (a cache hit), so packed CPU identity strings then carry the real formats (a correction).
+  - [x] Slice D the CPU identity reads the memo (a cache hit), so packed CPU identity strings then carry the real formats (a correction). Done: `CpuPlan::lowered_ops` (`omega/src/backend.rs:2291`) over `memoized_cpu_bind` (:2259); identity, warmup and measurement executes of one CPU candidate add exactly 1 to `BIND_AND_LOWER_CALLS` (`measuring_a_cpu_candidate_binds_once_across_identity_and_executes`, `omega/src/backend/programmable_tests.rs:74`).
 - [ ] 1.6 entry: `plan_named` / `plan_named_with_config` run infer, bind, lower and cache, then `match engine` selects only the dialect and driver. Measured selection lowers once and renders N.
 
 ### 2. Move each schedule decision into `lower` (one decision per slice)
@@ -101,8 +101,9 @@ Each item is one ticket of 20 minutes or less unless marked "split". A slice tha
 ### 4. driver.run is buffers and launch
 - [ ] 4.1 Emit leaves the drivers: CUDA `cuda_driver.rs:2519`, Metal `pipeline_buffers_upload.rs:330,471` and `device_buffers_arena_plan.rs:1336`, WGSL `wgpu_driver.rs:719,1396`.
 - [ ] 4.2 Env reads leave the emitters and drivers: `PROXIMA_WGPU_SERIAL_REDUCE` (`wgpu_driver.rs:363`), `ambient_knobs` (`msl/emit_and_classify.rs:65`); config enters at the entry as facts or policy.
-- [ ] 4.3 Delete `fill_candidate_identity`'s re-infer and re-bind (`backend.rs:1163-1166`).
+- [x] 4.3 Delete `fill_candidate_identity`'s re-infer and re-bind (`backend.rs:1163-1166`).
   - [x] first half: GPU candidates take identity from their plan; `plan_executes` deleted; the CPU arm keeps its bind until Slice D.
+  - [x] second half: the CPU arm reads `CpuPlan::lowered_ops`; its own infer and `LeafFormats::none()` bind are gone (`omega/src/backend.rs:1196`).
 
 ### 5. Acceptance (assert counts; zero work is red)
 - [ ] 5.1 Counts from 0.2: backend-local schedule decisions 0, backend kernel-body files 0, infer call sites 1, bind call sites 1.

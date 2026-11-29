@@ -702,6 +702,26 @@ pub(super) fn effective_step_outputs(
     Ok((root, effective_outputs))
 }
 
+/// The shapes, planning outputs and leaf formats [`prepare_step`] hands its binder for these
+/// blocks: the key a memoizing binder sees on every configured evaluation, derived once here.
+///
+/// # Errors
+/// Whatever shape inference, block binding or output validation rejects.
+pub fn step_bind_request(
+    program: &[Op],
+    symbols: &[u64],
+    blocks: &[QuantizedBlock<'_>],
+    outputs: &[NodeId],
+) -> Result<(shape::Shapes, Vec<NodeId>, bind::LeafFormats), TensorError> {
+    let shapes = shape::infer(program, symbols)?;
+    let inputs = bind_step_blocks(program, &shapes, blocks)?;
+    let (_, effective_outputs) = effective_step_outputs(program, outputs)?;
+    let planning_outputs =
+        quantized_gather_planning_outputs(program, &inputs.quantized_weights, &effective_outputs);
+    let formats = bind::LeafFormats::from_blocks(program, blocks);
+    Ok((shapes, planning_outputs, formats))
+}
+
 pub(super) fn bind_step_blocks<'call>(
     program: &[Op],
     shapes: &shape::Shapes,
