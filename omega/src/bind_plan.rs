@@ -20,6 +20,15 @@ use proxima_tensor::{QuantizedBlock, infer};
 #[cfg(feature = "std")]
 use crate::config::DenseMmaInputLayout;
 use crate::lowering::{Codec, OperandDtypes, bound_operand_dtypes};
+#[cfg(feature = "std")]
+use proxima_telemetry::counter;
+#[cfg(feature = "std")]
+use proxima_telemetry::metric::Counter;
+
+/// [`bind_and_lower`] calls in this process, from every backend and the CPU binder: the
+/// cache's acceptance instrument, so a second use of a cached plan must add 0.
+#[cfg(feature = "std")]
+pub static BIND_AND_LOWER_CALLS: Counter = Counter::new("omega.bind_plan.bind_and_lower_calls");
 
 #[derive(Debug, Clone, Copy)]
 pub struct BindConfig<'a> {
@@ -405,6 +414,7 @@ pub fn bind_and_lower(
     config: &BindConfig<'_>,
     facts: &Executes,
 ) -> Result<Bound, TensorError> {
+    counter!(BIND_AND_LOWER_CALLS, 1);
     let mut bound = bind_plan(program, shapes, outputs, config, facts)?;
     crate::lowering::lower(&mut bound.resolved, bound.policy, facts);
     Ok(bound)

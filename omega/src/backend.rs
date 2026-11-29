@@ -3033,6 +3033,69 @@ mod tests {
         ));
     }
 
+    #[cfg(feature = "cpu")]
+    #[test]
+    fn a_configured_cpu_plan_binds_and_lowers_again_on_every_execute() {
+        let format = NumericFormat::default()
+            .to_dtype()
+            .expect("the default format names a dtype");
+        let mut program = Vec::new();
+        let input = proxima_tensor::spec::input_leaf(
+            &mut program,
+            format,
+            vec![proxima_tensor::Extent::Static(2)],
+            "input",
+        );
+        let output = proxima_tensor::append(
+            &mut program,
+            proxima_tensor::Op::Elementwise {
+                dtype: format,
+                body: proxima_tensor::ScalarOp::Negate,
+                operands: vec![(
+                    input,
+                    proxima_tensor::IndexMap::Affine(proxima_tensor::projection(1, &[0])),
+                )],
+                name: None,
+            },
+        );
+        let values = [1.0, 2.0];
+        let named = [("input", values.as_slice().into())];
+        let mut plan = super::plan_named(
+            Engine::Cpu,
+            None,
+            &program,
+            &[],
+            &named,
+            &[output],
+            proxima_numeric::NumericPolicy::bit_exact().with_flash_narrowing(true),
+        )
+        .expect("plans the identity program on the CPU");
+        let super::Plan::Cpu(cpu) = &plan else {
+            panic!("the CPU engine plans a CPU plan");
+        };
+        assert!(
+            cpu.execution_config.is_some(),
+            "the configured path binds per execute"
+        );
+
+        let (first, first_binds) = crate::bind_plan::BIND_AND_LOWER_CALLS
+            .scoped(|| super::execute_plan_named(&mut plan, &named));
+        first.expect("first execute");
+        let (second, second_binds) = crate::bind_plan::BIND_AND_LOWER_CALLS
+            .scoped(|| super::execute_plan_named(&mut plan, &named));
+        second.expect("second execute");
+
+        assert!(
+            first_binds >= 1,
+            "an unwired counter reads 0: {first_binds}"
+        );
+        assert_eq!(
+            (first_binds, second_binds),
+            (1, 1),
+            "today every execute binds once; the cache slice makes the second 0"
+        );
+    }
+
     #[test]
     fn every_engine_name_round_trips_through_from_str() {
         for engine in [Engine::Cpu, Engine::Gpu] {
