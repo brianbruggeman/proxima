@@ -362,9 +362,28 @@ pub fn bind_lowered<E: From<TensorError>>(
         formats: &leaf_formats,
         ..*config
     };
-    let mut bound = bind_plan(program, &shapes, &effective, &bind_config, facts)?;
-    crate::lowering::lower(&mut bound.resolved, bound.policy, facts);
+    let bound = bind_and_lower(program, &shapes, &effective, &bind_config, facts)?;
     Ok((bound, shapes, effective, leaf_formats))
+}
+
+/// The back half of [`bind_lowered`]: [`bind_plan`] against `facts`, then
+/// [`lower`](crate::lowering::lower) under the bound policy, on shapes and outputs the caller
+/// already has. A first plan reaches it through [`bind_lowered`]; a refit or rebind calls it
+/// directly with the facts and leaf formats the plan was built with.
+///
+/// # Errors
+/// [`TensorError`] from the bind.
+#[cfg(feature = "std")]
+pub fn bind_and_lower(
+    program: &[Op],
+    shapes: &Shapes,
+    outputs: &[NodeId],
+    config: &BindConfig<'_>,
+    facts: &Executes,
+) -> Result<Bound, TensorError> {
+    let mut bound = bind_plan(program, shapes, outputs, config, facts)?;
+    crate::lowering::lower(&mut bound.resolved, bound.policy, facts);
+    Ok(bound)
 }
 
 #[cfg(all(test, feature = "cuda-driver"))]

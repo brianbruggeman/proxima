@@ -43,7 +43,7 @@ the bound ops' extents and strides, the emitted uniforms, the pool schedule.
 So a plan describes exactly one `(rows, kv)`. Every step that moves either number
 runs `CudaPlan::refit_symbols` (`omega/src/cuda_driver.rs:2041`): re-infer, then
 patch cached attention (`:2176`), else `refresh_bound_resolved`
-(`proxima-tensor/src/bind/refresh.rs`), else a full `bind_resolved` + emit with
+(`proxima-tensor/src/bind/refresh.rs`), else a full `bind_and_lower` + emit with
 prior-kernel reuse (`:2121`), plus a pool rebuild (`:2147`, `:2218`). The plan key
 carries `kv_bound_extent` (`proxima-model-interop/src/generate/cuda_resident_plans.rs:27`),
 so decode refits every token. The resident plan store, width classes, eviction,

@@ -34,7 +34,7 @@ use proxima_core::kv_carry::{
 use proxima_primitives::sync::blocking::Mutex;
 
 use crate::bind_plan::{
-    BindConfig, Bound, bind_lowered, bind_plan, configured_policy, finish_bound,
+    BindConfig, Bound, bind_and_lower, bind_lowered, configured_policy, finish_bound,
 };
 use crate::config::{ResourceConstraints, RuntimeConfig};
 use crate::cuda::target::Target;
@@ -2446,7 +2446,7 @@ struct LowerMicros {
 /// The bound ops and packed-operand map a CUDA plan for `program` at `symbols` would
 /// bind, by binding alone: no kernel is emitted and no device is touched. The packed map
 /// is built from the weight blocks in `named` (a missing input binds unpacked), then
-/// `bind_resolved` runs its steps: bind, prune dead ops, correct packed matmul layouts,
+/// the shared bind stage runs its steps: bind, prune dead ops, correct packed matmul layouts,
 /// and derive the activation quantize nodes (`activation_storage` `None` is the default
 /// q8_1 pair), so the returned map also holds each derived node's codec.
 ///
@@ -2506,35 +2506,6 @@ pub(crate) fn check_planned_block_shapes(
         }
     }
     Ok(())
-}
-
-#[allow(clippy::too_many_arguments)] // one context per argument; a bundle would be a type that only relocates them
-fn bind_resolved(
-    program: &[Op],
-    shapes: &Shapes,
-    outputs: &[NodeId],
-    formats: &LeafFormats,
-    numeric_policy: NumericPolicy,
-    unfused: bool,
-    activation_storage: Option<NumericFormat>,
-    grant: &Executes,
-) -> Result<(crate::bind_plan::Bound, LowerMicros), CudaDriverError> {
-    let bind_started = Instant::now();
-    let config = BindConfig::new(numeric_policy, !unfused, formats)
-        .with_activation_storage(activation_storage);
-    let mut bound = bind_plan(program, shapes, outputs, &config, grant).map_err(|_| {
-        CudaDriverError::UnsupportedGraph {
-            node: NodeId(0),
-            reason: "graph binding failed",
-        }
-    })?;
-    crate::lowering::lower(&mut bound.resolved, bound.policy, grant);
-    validate_resolved(&bound.resolved, bound.policy, grant)?;
-    let micros = LowerMicros {
-        bind: bind_started.elapsed().as_micros() as u64,
-        ..LowerMicros::default()
-    };
-    Ok((bound, micros))
 }
 
 fn validate_resolved(
@@ -3105,16 +3076,13 @@ where
                 )
             }
             Err(refused) => {
-                let (bound, mut micros) = bind_resolved(
-                    &self.program,
-                    &shapes,
-                    &self.outputs,
-                    &self.leaf_formats,
-                    numeric_policy,
-                    false,
-                    self.activation_storage,
-                    &self.driver.runtime.executes(),
-                )?;
+                let facts = self.driver.runtime.executes();
+                let bind_started = Instant::now();
+                let bound = self.bind_shared(&shapes, numeric_policy, &facts)?;
+                let mut micros = LowerMicros {
+                    bind: bind_started.elapsed().as_micros() as u64,
+                    ..LowerMicros::default()
+                };
                 let (resolved, operand_dtypes) = (bound.resolved, bound.operand_dtypes);
                 let prior =
                     (same_policy && self.operand_dtypes == operand_dtypes).then(|| PriorKernels {
@@ -3322,17 +3290,27 @@ where
                 node: NodeId(0),
                 reason: "shape inference failed",
             })?;
-        let (bound, _) = bind_resolved(
-            &self.program,
-            &shapes,
-            &self.outputs,
-            &self.leaf_formats,
-            numeric_policy,
-            false,
-            self.activation_storage,
-            &self.driver.runtime.executes(),
-        )?;
+        let facts = self.driver.runtime.executes();
+        let bound = self.bind_shared(&shapes, numeric_policy, &facts)?;
         Ok((shapes, bound.resolved))
+    }
+
+    fn bind_shared(
+        &self,
+        shapes: &Shapes,
+        numeric_policy: NumericPolicy,
+        facts: &Executes,
+    ) -> Result<Bound, CudaDriverError> {
+        let config = BindConfig::new(numeric_policy, true, &self.leaf_formats)
+            .with_activation_storage(self.activation_storage);
+        let bound = bind_and_lower(&self.program, shapes, &self.outputs, &config, facts).map_err(
+            |_| CudaDriverError::UnsupportedGraph {
+                node: NodeId(0),
+                reason: "graph binding failed",
+            },
+        )?;
+        validate_resolved(&bound.resolved, bound.policy, facts)?;
+        Ok(bound)
     }
 
     /// Learns the row template when a wide-class plan is first built, by binding at two other
@@ -8236,8 +8214,10 @@ mod bind_lowered_tests {
     };
 
     use super::{
-        BindConfig, Codec, CudaDriverError, LeafFormats, bind_cuda_lowered, bind_lowered, bind_plan,
+        BindConfig, Codec, CudaDriverError, LeafFormats, bind_and_lower, bind_cuda_lowered,
+        bind_lowered,
     };
+    use crate::bind_plan::bind_plan;
     use crate::cuda::{executes, target::Target};
 
     const PACKED_WEIGHT_ELEMENTS: usize = 256;
@@ -8472,6 +8452,63 @@ mod bind_lowered_tests {
             tree_folds > 0,
             "no fixture folded as a tree under llama_relaxed, so the lowered field was never compared"
         );
+    }
+
+    #[test]
+    fn a_refit_shaped_call_binds_exactly_as_the_old_private_sequence_did() {
+        let policies = [NumericPolicy::default(), NumericPolicy::llama_relaxed()];
+        let mut compared = 0;
+        for target in [Target::CUDA, Target::HIP] {
+            let facts = executes(&target);
+            for (name, program, packed_input) in &fixtures() {
+                let counts = input_elements(program);
+                let floats: Vec<Vec<_>> = counts.iter().map(|count| vec![0.0; *count]).collect();
+                let codecs: Vec<Option<Codec>> = match packed_input {
+                    Some(_) => packed_codecs().into_iter().map(Some).collect(),
+                    None => vec![None],
+                };
+                for codec in codecs {
+                    let packed = vec![
+                        0u8;
+                        codec
+                            .zip(counts.last())
+                            .and_then(|(codec, count)| codec.packed_len(*count))
+                            .unwrap_or(0)
+                    ];
+                    let blocks: Vec<QuantizedBlock<'_>> = floats
+                        .iter()
+                        .enumerate()
+                        .map(|(index, data)| match (packed_input, codec) {
+                            (Some(position), Some(codec)) if *position == index => {
+                                QuantizedBlock::Packed {
+                                    codec,
+                                    bytes: &packed,
+                                }
+                            }
+                            _ => QuantizedBlock::from(data.as_slice()),
+                        })
+                        .collect();
+                    let formats = LeafFormats::from_blocks(program, &blocks);
+                    let shapes = infer(program, &[]).expect("fixture infers");
+                    let root = [NodeId((program.len() - 1) as u32)];
+                    for policy in policies {
+                        let config = BindConfig::new(policy, true, &formats);
+                        let old = bind_plan(program, &shapes, &root, &config, &facts);
+                        let new = bind_and_lower(program, &shapes, &root, &config, &facts);
+                        let Ok(mut old) = old else {
+                            assert!(new.is_err(), "{name} {codec:?}: refit admitted what bind refused");
+                            continue;
+                        };
+                        crate::lowering::lower(&mut old.resolved, old.policy, &facts);
+                        let new = new.expect("the refit-shaped call succeeds where the old sequence did");
+                        assert_eq!(new.resolved, old.resolved, "{name} {codec:?} under {policy:?}");
+                        assert_eq!(new.operand_dtypes, old.operand_dtypes, "{name} dtypes");
+                        compared += 1;
+                    }
+                }
+            }
+        }
+        assert!(compared >= 2 * policies.len() * 3, "the refit-shaped call compared too few binds");
     }
 
     #[test]
