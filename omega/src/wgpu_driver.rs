@@ -40,7 +40,7 @@ use alloc::vec::Vec;
 use core::mem::size_of;
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
-use std::sync::mpsc;
+use std::sync::{OnceLock, mpsc};
 use std::time::Instant;
 
 use proxima_numeric::{DType, NumericPolicy};
@@ -153,11 +153,18 @@ pub struct WgpuDeviceInfo {
     pub max_storage_buffer_binding_size: u64,
 }
 
+static INSTANCE: OnceLock<wgpu::Instance> = OnceLock::new();
+
+// process-wide: each Instance::new makes the vulkan loader dlopen the ICD, which takes static TLS that dlclose never returns
+fn shared_instance() -> wgpu::Instance {
+    INSTANCE.get_or_init(|| wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle())).clone()
+}
+
 /// Probe the adapter selected by the same high-performance policy as the
 /// serving driver. This keeps hardware availability measurable independently
 /// of graph shape, checkpoint format, or shader compilation.
 pub fn probe() -> Result<WgpuDeviceInfo, WgpuError> {
-    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+    let instance = shared_instance();
     let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
         power_preference: wgpu::PowerPreference::HighPerformance,
         ..Default::default()
@@ -491,7 +498,7 @@ fn block_codec_name(block: &QuantizedBlock<'_>) -> &'static str {
 /// against).
 fn acquire_device() -> Result<(wgpu::Device, wgpu::Queue, WgslCaps, String), WgpuError> {
     counter!(DEVICE_ACQUISITIONS, 1);
-    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+    let instance = shared_instance();
     let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
         power_preference: wgpu::PowerPreference::HighPerformance,
         ..Default::default()
