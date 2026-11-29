@@ -1,0 +1,81 @@
+#include <metal_stdlib>
+using namespace metal;
+
+inline float proxima_erf(float x) {
+    float sign = x < 0.0f ? -1.0f : 1.0f;
+    float magnitude = fabs(x);
+    float t = 1.0f / fma(0.3275911f, magnitude, 1.0f);
+    float poly = t * fma(fma(fma(fma(1.061405429f, t, -1.453152027f), t, 1.421413741f), t, -0.284496736f), t, 0.254829592f);
+    return sign * fma(poly, -exp(-magnitude * magnitude), 1.0f);
+}
+
+// preamble splices
+// packed accessor packed_element_0
+
+static inline float packed_element_0_code(uint code) {
+    uint mantissa = code & 0x3u;
+    return ((float)mantissa) * 1e0f;
+}
+
+static inline float packed_element_0_scale(uint code) {
+    return (float)as_type<half>((ushort)code);
+}
+
+static inline float packed_element_0_sub_scale(uint code) {
+    uint mantissa = code & 0xfu;
+    return ((float)mantissa) * 1e0f;
+}
+
+static inline float packed_element_0_minimum(uint code) {
+    return (float)as_type<half>((ushort)code);
+}
+
+static inline float packed_element_0_sub_min(uint code) {
+    uint mantissa = code & 0xfu;
+    return ((float)mantissa) * 1e0f;
+}
+
+static inline float packed_element_0(device const uchar *buffer, uint base, uint index) {
+    uint code_low_address = (128u + ((index % 16u) * 8u) + (((index / 16u) % 2u) * 128u) + (((index / 32u) % 4u) * 2u) + (((index / 128u) % 2u) * 256u));
+    uint code_low = (((uint)buffer[base + code_low_address / 8u]) >> (code_low_address % 8u)) & 0x3u;
+    uint code = code_low;
+    float level = packed_element_0_code(code) * (1.0f) - (0.0f);
+    float scale = packed_element_0_scale((((uint)buffer[base + 80u + 0u] << 0u) | ((uint)buffer[base + 80u + 1u] << 8u)));
+    uint sub_block = index / 16u;
+    uint sub_scale_code_low_address = (0u + ((sub_block % 16u) * 8u));
+    uint sub_scale_code_low = (((uint)buffer[base + sub_scale_code_low_address / 8u]) >> (sub_scale_code_low_address % 8u)) & 0xfu;
+    uint sub_scale_code = sub_scale_code_low;
+    float sub_scale = packed_element_0_sub_scale(sub_scale_code) * (1.0f) - (0.0f);
+    float effective_scale = scale * sub_scale;
+    float minimum = packed_element_0_minimum((((uint)buffer[base + 82u + 0u] << 0u) | ((uint)buffer[base + 82u + 1u] << 8u)));
+    uint sub_min_code_low_address = (4u + ((sub_block % 16u) * 8u));
+    uint sub_min_code_low = (((uint)buffer[base + sub_min_code_low_address / 8u]) >> (sub_min_code_low_address % 8u)) & 0xfu;
+    uint sub_min_code = sub_min_code_low;
+    float sub_min = packed_element_0_sub_min(sub_min_code) * (1.0f) - (0.0f);
+    float effective_min = (-minimum) * sub_min;
+    float term = (1.0f) * effective_min;
+    float value = fma(effective_scale, level, term);
+    return value;
+}
+
+// end packed accessor
+struct Uniforms {
+    long total_elements;
+    long extents[1];
+    long operand_base[1];
+    long operand_strides[1][1];
+};
+
+kernel void pinned_elementwise(
+    device const uchar* in0 [[buffer(0)]],
+    device float* out [[buffer(1)]],
+    constant Uniforms& u [[buffer(2)]],
+    uint gid [[thread_position_in_grid]])
+{
+    if ((long)gid >= u.total_elements) { return; }
+    long off0 = u.operand_base[0] + (long)gid;
+    float scratch[1];
+    scratch[0] = packed_element_0(in0, (uint)(((off0) / 256u) * 84u), (uint)((off0) % 256u));
+    float step0 = scratch[0];
+    out[gid] = step0;
+}

@@ -1,0 +1,69 @@
+#include <metal_stdlib>
+using namespace metal;
+
+inline float proxima_erf(float x) {
+    float sign = x < 0.0f ? -1.0f : 1.0f;
+    float magnitude = fabs(x);
+    float t = 1.0f / fma(0.3275911f, magnitude, 1.0f);
+    float poly = t * fma(fma(fma(fma(1.061405429f, t, -1.453152027f), t, 1.421413741f), t, -0.284496736f), t, 0.254829592f);
+    return sign * fma(poly, -exp(-magnitude * magnitude), 1.0f);
+}
+
+// preamble splices
+struct Uniforms {
+    long total_elements;
+    long extents[3];
+    long operand_base[4];
+    long operand_strides[4][3];
+};
+
+kernel void pinned_elementwise(
+    device const float* in0 [[buffer(0)]],
+    device const float* in1 [[buffer(1)]],
+    device const float* in2 [[buffer(2)]],
+    device const float* in3 [[buffer(3)]],
+    device float* out [[buffer(4)]],
+    constant Uniforms& u [[buffer(5)]],
+    device float* extra_out0 [[buffer(6)]],
+    uint gid [[thread_position_in_grid]])
+{
+    if ((long)gid >= u.total_elements) { return; }
+    uint coord[3];
+    uint remaining = (uint)gid;
+    coord[2] = remaining % (uint)u.extents[2];
+    remaining /= (uint)u.extents[2];
+    coord[1] = remaining % (uint)u.extents[1];
+    remaining /= (uint)u.extents[1];
+    coord[0] = remaining;
+    long off0 = u.operand_base[0];
+    off0 += (long)coord[0] * u.operand_strides[0][0];
+    off0 += (long)coord[1] * u.operand_strides[0][1];
+    off0 += (long)coord[2] * u.operand_strides[0][2];
+    long off1 = u.operand_base[1];
+    off1 += (long)coord[0] * u.operand_strides[1][0];
+    off1 += (long)coord[1] * u.operand_strides[1][1];
+    off1 += (long)coord[2] * u.operand_strides[1][2];
+    long off2 = u.operand_base[2];
+    off2 += (long)coord[0] * u.operand_strides[2][0];
+    off2 += (long)coord[1] * u.operand_strides[2][1];
+    off2 += (long)coord[2] * u.operand_strides[2][2];
+    long off3 = u.operand_base[3];
+    off3 += (long)coord[0] * u.operand_strides[3][0];
+    off3 += (long)coord[1] * u.operand_strides[3][1];
+    off3 += (long)coord[2] * u.operand_strides[3][2];
+    float scratch[4];
+    scratch[0] = in0[off0];
+    scratch[1] = in1[off1];
+    scratch[2] = in2[off2];
+    scratch[3] = in3[off3];
+    float step0 = (scratch[0] * scratch[1]);
+    float step1 = (scratch[2] * scratch[3]);
+    float step2 = (step0 - step1);
+    out[gid] = step2;
+    {
+        float step0 = (scratch[2] * scratch[1]);
+        float step1 = (scratch[0] * scratch[3]);
+        float step2 = (step0 + step1);
+        extra_out0[gid] = step2;
+    }
+}

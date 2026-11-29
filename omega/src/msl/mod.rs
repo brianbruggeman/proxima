@@ -274,6 +274,8 @@ mod attn_split_tests;
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod cooperative_fold_tests;
 #[cfg(test)]
+mod elementwise_golden_tests;
+#[cfg(test)]
 mod encode_golden_tests;
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]

@@ -171,7 +171,7 @@ fn elementwise_broadcast_decodes_omitted_axes_before_selected_axes() {
     assert!(!source.contains("remaining % (uint)u.extents[0]"));
 }
 
-fn broadcast_over_trailing_axes(leading_extent: u32) -> BoundOp {
+pub(super) fn broadcast_over_trailing_axes(leading_extent: u32) -> BoundOp {
     let mut program = Vec::new();
     let tensor = append(
         &mut program,

@@ -1,0 +1,54 @@
+#include <metal_stdlib>
+using namespace metal;
+
+inline float proxima_erf(float x) {
+    float sign = x < 0.0f ? -1.0f : 1.0f;
+    float magnitude = fabs(x);
+    float t = 1.0f / fma(0.3275911f, magnitude, 1.0f);
+    float poly = t * fma(fma(fma(fma(1.061405429f, t, -1.453152027f), t, 1.421413741f), t, -0.284496736f), t, 0.254829592f);
+    return sign * fma(poly, -exp(-magnitude * magnitude), 1.0f);
+}
+
+// preamble splices
+struct Uniforms {
+    long total_elements;
+    long extents[2];
+    long operand_base[1];
+    long operand_strides[1][2];
+    long gather_index_base[1];
+    long gather_index_strides[1][2];
+    long gather_element_stride[1];
+    long gather_extent[1];
+};
+
+kernel void pinned_elementwise(
+    device const float* in0 [[buffer(0)]],
+    device const float* gather_idx0 [[buffer(1)]],
+    device float* out [[buffer(2)]],
+    constant Uniforms& u [[buffer(3)]],
+    device atomic_uint* fault [[buffer(4)]],
+    uint gid [[thread_position_in_grid]])
+{
+    if ((long)gid >= u.total_elements) { return; }
+    uint coord[2];
+    uint remaining = (uint)gid;
+    coord[1] = remaining % (uint)u.extents[1];
+    remaining /= (uint)u.extents[1];
+    coord[0] = remaining;
+    long off0 = u.operand_base[0];
+    off0 += (long)coord[0] * u.operand_strides[0][0];
+    off0 += (long)coord[1] * u.operand_strides[0][1];
+    long gather_off0 = u.gather_index_base[0];
+    gather_off0 += coord[0] * u.gather_index_strides[0][0];
+    gather_off0 += coord[1] * u.gather_index_strides[0][1];
+    long fetched0 = (long)gather_idx0[gather_off0];
+    if (fetched0 < 0 || fetched0 >= u.gather_extent[0]) {
+        atomic_fetch_max_explicit(&fault[0], (uint)max(fetched0, (long)0) + 1u, memory_order_relaxed);
+    }
+    fetched0 = max((long)0, min(fetched0, u.gather_extent[0] - 1));
+    off0 += fetched0 * u.gather_element_stride[0];
+    float scratch[1];
+    scratch[0] = in0[off0];
+    float step0 = scratch[0];
+    out[gid] = step0;
+}

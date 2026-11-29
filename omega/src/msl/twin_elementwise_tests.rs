@@ -13,7 +13,7 @@ use super::*;
 
 const SEQUENCE: u32 = 3;
 const HEADS: u32 = 2;
-const PAIRS: u32 = 4;
+pub(super) const PAIRS: u32 = 4;
 
 fn rope_ops(head_dim: u32, pairing: RopePairing) -> (Vec<BoundOp>, Vec<Op>) {
     let mut program = Vec::new();
@@ -43,7 +43,7 @@ fn rope_ops(head_dim: u32, pairing: RopePairing) -> (Vec<BoundOp>, Vec<Op>) {
     (bound, program)
 }
 
-fn twin_kernel(head_dim: u32, pairing: RopePairing) -> (BoundOp, Kernel) {
+pub(super) fn twin_kernel(head_dim: u32, pairing: RopePairing) -> (BoundOp, Kernel) {
     let (bound, program) = rope_ops(head_dim, pairing);
     let mut fused = fuse_twin_elementwise(bound, &program);
     assert_eq!(fused.len(), 1, "the rope pair fuses to one op");

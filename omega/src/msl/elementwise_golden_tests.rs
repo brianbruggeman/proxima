@@ -1,0 +1,204 @@
+//! The Metal elementwise kernel text, pinned at the `render_elementwise` layer over the lowered op,
+//! before it moves onto the shared `render::elementwise` body. The ten recorded files in
+//! `src/msl_elementwise_golden/` are what that body must reproduce for Metal. Set
+//! `PROXIMA_WRITE_MSL_ELEMENTWISE_GOLDEN` to re-record them.
+
+use alloc::vec;
+use alloc::vec::Vec;
+
+use proxima_numeric::{DType, NumericFormat};
+use proxima_tensor::spec::RopePairing;
+use proxima_tensor::{BoundOp, Extent, IndexMap, NodeId, Op, ScalarOp, append, infer, map};
+
+use super::tests::{broadcast_over_trailing_axes, elementwise_tanh_op, embedding_lookup_op};
+use super::twin_elementwise_tests::{PAIRS, twin_kernel};
+use super::*;
+use crate::fixture_format::reading_packed;
+use crate::lowering::OperandDtypes;
+
+const WRITE_VAR: &str = "PROXIMA_WRITE_MSL_ELEMENTWISE_GOLDEN";
+const ENTRY: &str = "pinned_elementwise";
+const SUPER_BLOCK_ELEMENTS: u16 = 256;
+const WIDE_EXTENT: u32 = 65_536;
+
+fn golden_path(name: &str) -> String {
+    format!(
+        "{}/src/msl_elementwise_golden/{name}.msl",
+        env!("CARGO_MANIFEST_DIR")
+    )
+}
+
+fn render_pinned(op: &BoundOp, knobs: &EmitKnobs) -> String {
+    let lowered_op = lowered(op, NumericPolicy::default(), knobs);
+    let quantized = lowered_op.operand_formats().collect::<Vec<_>>();
+    render_elementwise(&lowered_op, ENTRY, &quantized, knobs).expect("the elementwise op renders")
+}
+
+fn assert_pinned(name: &str, op: &BoundOp, knobs: &EmitKnobs) {
+    let rendered = render_pinned(op, knobs);
+    let path = golden_path(name);
+    if std::env::var_os(WRITE_VAR).is_some() {
+        let directory = std::path::Path::new(&path)
+            .parent()
+            .expect("a golden path has a directory");
+        std::fs::create_dir_all(directory).expect("create the golden directory");
+        std::fs::write(&path, &rendered).expect("write the golden");
+        return;
+    }
+    let recorded = std::fs::read_to_string(&path).expect("the recorded golden exists");
+    assert_eq!(rendered, recorded, "{name} elementwise text drifted");
+}
+
+fn bind_last(program: &[Op]) -> BoundOp {
+    let shapes = infer(program, &[]).expect("infer succeeds");
+    proxima_tensor::bind(
+        program,
+        &shapes,
+        &[NodeId((program.len() - 1) as u32)],
+        NumericPolicy::default(),
+    )
+    .expect("bind succeeds")
+    .into_iter()
+    .next()
+    .expect("one bound op")
+}
+
+fn elementwise_program(shape: &[u32], dtype: DType, body: ScalarOp, maps: &[Vec<u16>]) -> BoundOp {
+    let rank = shape.len() as u16;
+    let mut program = Vec::new();
+    let operands = maps
+        .iter()
+        .map(|axes| {
+            let input = append(
+                &mut program,
+                Op::Input {
+                    dtype,
+                    shape: axes
+                        .iter()
+                        .map(|axis| Extent::Static(shape[*axis as usize]))
+                        .collect(),
+                    name: None,
+                },
+            );
+            (input, IndexMap::Affine(map::projection(rank, axes)))
+        })
+        .collect();
+    append(
+        &mut program,
+        Op::Elementwise {
+            dtype,
+            body,
+            operands,
+            name: None,
+        },
+    );
+    bind_last(&program)
+}
+
+/// a tanh over the first float dtype of `formats` that Metal stores as a different scalar than
+/// `wide`, so the kernel text differs from the wide one
+fn narrow_tanh_op(formats: impl Iterator<Item = NumericFormat>, wide: DType) -> BoundOp {
+    let narrow = formats
+        .filter_map(|format| format.to_dtype())
+        .find(|dtype| dtype.is_float() && device_scalar_token(*dtype) != device_scalar_token(wide))
+        .expect("the named formats include a dtype Metal stores as another scalar");
+    elementwise_program(&[4], narrow, ScalarOp::Tanh, &[vec![0]])
+}
+
+/// an identity over one block of `format`, its only operand reading the packed leaf
+fn packed_identity_op(format: NumericFormat, dtype: DType) -> BoundOp {
+    let bound = elementwise_program(
+        &[u32::from(format.packed_elements())],
+        dtype,
+        ScalarOp::Identity,
+        &[vec![0]],
+    );
+    let weight = bound.operands()[0].0;
+    reading_packed(bound, weight, format)
+}
+
+#[test]
+fn metal_elementwise_kernel_text_is_pinned_for_dense() {
+    assert_pinned("dense", &elementwise_tanh_op(8), &EmitKnobs::default());
+}
+
+#[test]
+fn metal_elementwise_kernel_text_is_pinned_for_narrow() {
+    let bound = narrow_tanh_op(NumericFormat::every(), elementwise_tanh_op(1).dtype);
+    assert_pinned("narrow", &bound, &EmitKnobs::default());
+}
+
+#[test]
+fn metal_elementwise_kernel_text_is_pinned_for_mixed_operand_dtype() {
+    let wide = elementwise_tanh_op(1).dtype;
+    let bound = narrow_tanh_op(NumericFormat::every(), wide);
+    let producer = bound.operands()[0].0;
+    let knobs = EmitKnobs::default().with_operand_dtypes(OperandDtypes::from([(producer, wide)]));
+    assert_pinned("mixed_operand_dtype", &bound, &knobs);
+}
+
+#[test]
+fn metal_elementwise_kernel_text_is_pinned_for_packed() {
+    let format = NumericFormat::every()
+        .find(|format| {
+            matches!(format, NumericFormat::Block(_))
+                && format.packed_elements() == SUPER_BLOCK_ELEMENTS
+        })
+        .expect("a 256-element block format exists");
+    let bound = packed_identity_op(format, elementwise_tanh_op(1).dtype);
+    assert_pinned("packed", &bound, &EmitKnobs::default());
+}
+
+#[test]
+fn metal_elementwise_kernel_text_is_pinned_for_gathered() {
+    let bound = embedding_lookup_op(50_000, 8, 4);
+    assert_pinned("gathered", &bound, &EmitKnobs::default());
+}
+
+#[test]
+fn metal_elementwise_kernel_text_is_pinned_for_rank_zero() {
+    let dtype = elementwise_tanh_op(1).dtype;
+    let bound = elementwise_program(&[], dtype, ScalarOp::Tanh, &[vec![]]);
+    assert_pinned("rank_zero", &bound, &EmitKnobs::default());
+}
+
+#[test]
+fn metal_elementwise_kernel_text_is_pinned_for_strided_transpose_add() {
+    let dtype = elementwise_tanh_op(1).dtype;
+    let bound = elementwise_program(&[3, 5], dtype, ScalarOp::Add, &[vec![0, 1], vec![1, 0]]);
+    assert_pinned("strided_transpose_add", &bound, &EmitKnobs::default());
+}
+
+#[test]
+fn metal_elementwise_kernel_text_is_pinned_for_twin_pair() {
+    let (twin, _) = twin_kernel(8, RopePairing::SplitHalf { pairs: PAIRS });
+    assert_pinned("twin_pair", &twin, &EmitKnobs::default());
+}
+
+#[test]
+fn metal_elementwise_kernel_text_is_pinned_for_reciprocal_divmod() {
+    let bound = broadcast_over_trailing_axes(64);
+    let rendered = render_pinned(&bound, &EmitKnobs::default());
+    assert!(
+        rendered.contains("divmod_reciprocal("),
+        "the case pins the reciprocal walk"
+    );
+    assert_pinned("reciprocal_divmod", &bound, &EmitKnobs::default());
+}
+
+#[test]
+fn metal_elementwise_kernel_text_is_pinned_for_wide_coordinate() {
+    let dtype = elementwise_tanh_op(1).dtype;
+    let bound = elementwise_program(
+        &[WIDE_EXTENT, WIDE_EXTENT],
+        dtype,
+        ScalarOp::Add,
+        &[vec![0, 1], vec![1, 0]],
+    );
+    let rendered = render_pinned(&bound, &EmitKnobs::default());
+    assert!(
+        rendered.contains("ulong coord["),
+        "the case pins the ulong coordinate walk"
+    );
+    assert_pinned("wide_coordinate", &bound, &EmitKnobs::default());
+}
