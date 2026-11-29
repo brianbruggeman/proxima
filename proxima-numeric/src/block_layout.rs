@@ -12,6 +12,7 @@
 //! K formats with one rule.
 
 use crate::encode_rule::{FitError, FitWeighting, RangeFit};
+use crate::error::NumericError;
 use crate::float_layout::{FloatLayout, NanPolicy, SignEncoding, Specials};
 use crate::format::{LevelFormat, LevelTable};
 
@@ -1185,6 +1186,71 @@ impl BlockLayout {
     }
 }
 
+const GROUP_AFFINE: &str = "group-affine";
+
+const fn group_affine_code(bits: u8) -> FloatLayout {
+    match bits {
+        2 => FloatLayout::UINT2,
+        3 => FloatLayout::UINT3,
+        4 => FloatLayout::UINT4,
+        5 => FloatLayout::UINT5,
+        6 => FloatLayout::UINT6,
+        _ => FloatLayout::UINT8,
+    }
+}
+
+const fn group_affine_refusal(bits: u8, group: u16, scale: FloatLayout) -> Option<&'static str> {
+    if !matches!(bits, 2 | 3 | 4 | 5 | 6 | 8) {
+        return Some("bits is not one of 2, 3, 4, 5, 6, 8");
+    }
+    if !matches!(group, 32 | 64 | 128) {
+        return Some("group is not one of 32, 64, 128");
+    }
+    if scale.width() == 0 || !scale.width().is_multiple_of(8) {
+        return Some("scale is not a whole number of bytes");
+    }
+    None
+}
+
+impl BlockLayout {
+    /// A group of `group` `bits`-wide unsigned codes under one scale and one min, both stored
+    /// as `scale` layouts at the head of the block: `value = scale * code + min`. Bytes
+    /// `[0, w)` are the scale, `[w, 2w)` the min (`w` = the scale's width in bytes), then the
+    /// codes as a little-endian bit stream, so 3, 5 and 6-bit codes straddle bytes. This is the
+    /// Q4_1 shape ([`BlockLayout::Q4_1`]) with the bit width, group and scale format as
+    /// parameters; `run` places the codes and [`crate::decode`] reads it, so the layout needs
+    /// no decoder of its own.
+    ///
+    /// # Errors
+    /// [`NumericError::InvalidGeometry`] when `bits` is not 2, 3, 4, 5, 6 or 8, `group` is not
+    /// 32, 64 or 128, or `scale` is not a whole number of bytes wide.
+    pub const fn group_affine(
+        bits: u8,
+        group: u16,
+        scale: FloatLayout,
+    ) -> Result<Self, NumericError> {
+        if let Some(reason) = group_affine_refusal(bits, group, scale) {
+            return Err(NumericError::InvalidGeometry {
+                format: GROUP_AFFINE,
+                reason,
+            });
+        }
+        let width = (scale.width() / 8) as u16;
+        let header_bits = 2 * width as u32 * 8;
+        Ok(Self {
+            elements: group,
+            block_bytes: 2 * width + group * bits as u16 / 8,
+            element: coded(group_affine_code(bits), run(bits, header_bits, group), None, 0),
+            multiplier: 1,
+            scale: field_at(scale, 0),
+            min: Some(field_at(scale, width)),
+            min_multiplier: 1,
+            scale_runs: None,
+            sub: None,
+        })
+    }
+}
+
 impl BlockLayout {
     /// A layout with one scale (and at most one min) for the whole block and codes read straight
     /// from bit planes: no sub-blocks, no per-run scales, no mixed-radix words. The family the
@@ -1316,6 +1382,10 @@ impl BlockLayout {
 #[cfg(test)]
 mod tests {
     use super::{BlockLayout, ByteCodes};
+    use crate::decode::decode_blocks;
+    use crate::error::NumericError;
+    use crate::float_layout::FloatLayout;
+    use crate::format::NumericFormat;
 
     #[test]
     fn q8_0_codes_are_whole_bytes_after_the_two_byte_scale() {
@@ -1337,5 +1407,121 @@ mod tests {
         let mut moved = BlockLayout::Q8_0;
         moved.element.low.base_bits += 8;
         assert_eq!(moved.contiguous_byte_codes().map(|codes| codes.base_byte), Some(3));
+    }
+
+    const AFFINE_BITS: [u8; 6] = [2, 3, 4, 5, 6, 8];
+    const AFFINE_GROUPS: [u16; 3] = [32, 64, 128];
+    const AFFINE_SCALES: [FloatLayout; 3] = [FloatLayout::BF16, FloatLayout::F16, FloatLayout::BF32];
+
+    /// bf16 scale 0.25 = 0x3E80, bf16 min -1.5 = 0xBFC0, both little-endian; sixteen 4-bit codes
+    /// ascending 0..=15 then descending 15..=0, the low nibble first. `value = 0.25 * code - 1.5`,
+    /// every product and sum exact in binary32, so fused and unfused arithmetic agree.
+    const B4_G32_BLOCK: [u8; 20] = [
+        0x80, 0x3E, 0xC0, 0xBF, 0x10, 0x32, 0x54, 0x76, 0x98, 0xBA, 0xDC, 0xFE, 0xEF, 0xCD, 0xAB,
+        0x89, 0x67, 0x45, 0x23, 0x01,
+    ];
+    const B4_G32_VALUES: [f32; 32] = [
+        -1.5, -1.25, -1.0, -0.75, -0.5, -0.25, 0.0, 0.25, 0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0,
+        2.25, 2.25, 2.0, 1.75, 1.5, 1.25, 1.0, 0.75, 0.5, 0.25, 0.0, -0.25, -0.5, -0.75, -1.0,
+        -1.25, -1.5,
+    ];
+
+    /// bf16 scale 0.5 = 0x3F00, bf16 min -1.75 = 0xBFE0; thirty-two 3-bit codes, two runs of 0..=7
+    /// ascending then two runs descending. Eight codes are 24 bits: ascending is 0xFAC688 (code 2
+    /// straddles bytes 0 and 1, code 5 bytes 1 and 2), descending is 0x053977, both little-endian.
+    /// `value = 0.5 * code - 1.75`.
+    const B3_G32_BLOCK: [u8; 16] = [
+        0x00, 0x3F, 0xE0, 0xBF, 0x88, 0xC6, 0xFA, 0x88, 0xC6, 0xFA, 0x77, 0x39, 0x05, 0x77, 0x39,
+        0x05,
+    ];
+    const B3_G32_VALUES: [f32; 32] = [
+        -1.75, -1.25, -0.75, -0.25, 0.25, 0.75, 1.25, 1.75, -1.75, -1.25, -0.75, -0.25, 0.25, 0.75,
+        1.25, 1.75, 1.75, 1.25, 0.75, 0.25, -0.25, -0.75, -1.25, -1.75, 1.75, 1.25, 0.75, 0.25,
+        -0.25, -0.75, -1.25, -1.75,
+    ];
+
+    fn decode_group_affine(layout: BlockLayout, block: &[u8]) -> [f32; 32] {
+        let mut out = [0.0f32; 32];
+        let blocks = decode_blocks(&NumericFormat::Block(layout), block, &mut out)
+            .expect("a paper block under a sound layout decodes");
+        assert_eq!(blocks, 1);
+        out
+    }
+
+    fn assert_bits_equal(found: &[f32; 32], expected: &[f32; 32]) {
+        for (index, (left, right)) in found.iter().zip(expected).enumerate() {
+            assert_eq!(left.to_bits(), right.to_bits(), "element {index}: {left} vs {right}");
+        }
+    }
+
+    #[test]
+    fn group_affine_geometry_is_two_scale_widths_plus_the_code_bytes_for_every_combination() {
+        let mut combinations = 0;
+        for bits in AFFINE_BITS {
+            for group in AFFINE_GROUPS {
+                for scale in AFFINE_SCALES {
+                    let layout = BlockLayout::group_affine(bits, group, scale).expect("allowed geometry");
+                    let width = u16::from(scale.width() / 8);
+                    assert_eq!(layout.block_bytes, 2 * width + group * u16::from(bits) / 8);
+                    assert_eq!(layout.elements, group);
+                    combinations += 1;
+                }
+            }
+        }
+        assert_eq!(combinations, 54);
+    }
+
+    #[test]
+    fn group_affine_zero_block_decodes_for_every_combination_so_the_geometry_is_addressable() {
+        let mut decoded = 0;
+        for bits in AFFINE_BITS {
+            for group in AFFINE_GROUPS {
+                for scale in AFFINE_SCALES {
+                    let layout = BlockLayout::group_affine(bits, group, scale).expect("allowed geometry");
+                    let block = [0u8; 136];
+                    let mut out = [1.0f32; 128];
+                    let format = NumericFormat::Block(layout);
+                    let count = decode_blocks(
+                        &format,
+                        &block[..usize::from(layout.block_bytes)],
+                        &mut out[..usize::from(group)],
+                    );
+                    assert_eq!(count, Ok(1), "bits {bits} group {group}");
+                    assert!(out[..usize::from(group)].iter().all(|value| *value == 0.0));
+                    decoded += 1;
+                }
+            }
+        }
+        assert_eq!(decoded, 54);
+    }
+
+    #[test]
+    fn four_bit_group_of_32_bf16_decodes_to_the_paper_values_bit_for_bit() {
+        let layout = BlockLayout::group_affine(4, 32, FloatLayout::BF16).expect("allowed geometry");
+        assert_eq!(layout.block_bytes, 20);
+        assert_bits_equal(&decode_group_affine(layout, &B4_G32_BLOCK), &B4_G32_VALUES);
+    }
+
+    #[test]
+    fn three_bit_group_of_32_bf16_with_byte_straddling_codes_decodes_to_the_paper_values_bit_for_bit() {
+        let layout = BlockLayout::group_affine(3, 32, FloatLayout::BF16).expect("allowed geometry");
+        assert_eq!(layout.block_bytes, 16);
+        assert_bits_equal(&decode_group_affine(layout, &B3_G32_BLOCK), &B3_G32_VALUES);
+    }
+
+    #[test]
+    fn group_affine_refuses_bits_group_and_scale_widths_outside_the_allowed_sets() {
+        let refused = [
+            BlockLayout::group_affine(7, 32, FloatLayout::BF16),
+            BlockLayout::group_affine(4, 48, FloatLayout::BF16),
+            BlockLayout::group_affine(4, 32, FloatLayout::UINT3),
+        ];
+        for result in refused {
+            assert!(matches!(
+                result,
+                Err(NumericError::InvalidGeometry { format: "group-affine", .. })
+            ));
+        }
+        assert_eq!(refused.len(), 3);
     }
 }
