@@ -3,18 +3,18 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use omega::backend::{Engine, GpuDriver, execute_plan_named, plan_named};
-use proxima_numeric::{DType, NumericPolicy};
+use proxima_numeric::{DType, NumericFormat, NumericPolicy};
 use proxima_tensor::{Extent, IndexMap, Op, QuantizedBlock, ScalarOp, append, map};
 
 const ITERATIONS: usize = 40;
 const ELEMENTS: u32 = 16;
 
-fn identity_program() -> Vec<Op> {
+fn identity_program(dtype: DType) -> Vec<Op> {
     let mut program = Vec::new();
     let input = append(
         &mut program,
         Op::Input {
-            dtype: DType::FLOAT32,
+            dtype,
             shape: vec![Extent::Static(ELEMENTS)],
             name: Some("x".into()),
         },
@@ -22,7 +22,7 @@ fn identity_program() -> Vec<Op> {
     append(
         &mut program,
         Op::Elementwise {
-            dtype: DType::FLOAT32,
+            dtype,
             body: ScalarOp::Identity,
             operands: vec![(input, IndexMap::Affine(map::projection(1, &[0])))],
             name: None,
@@ -33,9 +33,12 @@ fn identity_program() -> Vec<Op> {
 
 #[test]
 fn forty_wgpu_plans_in_one_process_each_plan_execute_and_match_their_input() {
-    let program = identity_program();
-    let data: Vec<f32> = (0..ELEMENTS).map(|value| value as f32 + 0.5).collect();
-    let named: Vec<(&str, QuantizedBlock<'_>)> = vec![("x", QuantizedBlock::Float32(&data))];
+    let NumericFormat::Scalar(host_layout) = NumericFormat::host_element() else {
+        panic!("the host element is a scalar layout");
+    };
+    let program = identity_program(DType::Layout(host_layout));
+    let data: Vec<_> = (0..ELEMENTS).map(|value| value as _).collect();
+    let named = vec![("x", QuantizedBlock::from(data.as_slice()))];
     let mut failures = Vec::new();
     for iteration in 0..ITERATIONS {
         let outcome = plan_named(Engine::Gpu, Some(GpuDriver::Wgpu), &program, &[], &named, &[], NumericPolicy::default())

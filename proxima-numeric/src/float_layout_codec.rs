@@ -1032,7 +1032,7 @@ mod tests {
     use std::vec::Vec;
 
     use super::*;
-    use crate::float_layout::{NanNarrow, NanPolicy, NanWiden};
+    use crate::float_layout::{NAMED_LAYOUTS, NanNarrow, NanPolicy, NanWiden};
 
     fn bit_patterns(count: usize) -> Vec<f32> {
         let mut state = 0x9e37_79b9_u32;
@@ -1532,25 +1532,33 @@ mod tests {
         assert!(!truncates_f32(&e8m3, Rounding::TowardZero, Overflow::Format));
     }
 
+    fn dense_layout(unit: (usize, usize)) -> FloatLayout {
+        NAMED_LAYOUTS
+            .iter()
+            .map(|(layout, _)| *layout)
+            .find(|layout| storage_unit(layout) == unit)
+            .expect("a named layout with this storage unit")
+    }
+
     fn decoded_codes(layout: FloatLayout, codes: &[u32]) -> Vec<u32> {
         codes.iter().map(|code| decode(*code, layout).to_bits()).collect()
     }
-
     #[test]
     fn a_four_bit_scalar_decodes_two_elements_per_byte_low_nibble_first() {
+        let nibbles = dense_layout((2, 1));
         let packed = [0x21_u8, 0x80];
-        let mut out = vec![0.0f32; 4];
+        let mut out = vec![0.0; 4];
 
-        assert!(decode_slice(&FloatLayout::E2M1, &packed, &mut out).is_ok());
+        assert!(decode_slice(&nibbles, &packed, &mut out).is_ok());
 
         let got: Vec<u32> = out.iter().map(|value| value.to_bits()).collect();
-        assert_eq!(got, decoded_codes(FloatLayout::E2M1, &[0x1, 0x2, 0x0, 0x8]));
-        assert_eq!(storage_unit(&FloatLayout::E2M1), (2, 1));
+        assert_eq!(got, decoded_codes(nibbles, &[0x1, 0x2, 0x0, 0x8]));
+        assert_eq!(storage_unit(&nibbles), (2, 1));
     }
 
     #[test]
-    fn e2m1_code_one_zero_zero_zero_is_negative_zero() {
-        let value = decode(0b1000, FloatLayout::E2M1);
+    fn a_four_bit_code_one_zero_zero_zero_is_negative_zero() {
+        let value = decode(0b1000, dense_layout((2, 1)));
 
         assert_eq!(value, 0.0);
         assert!(value.is_sign_negative(), "OCP MX v1.0: sign bit set on a zero magnitude is -0.0");
@@ -1558,31 +1566,33 @@ mod tests {
 
     #[test]
     fn a_six_bit_scalar_straddles_bytes_four_elements_in_three_bytes() {
+        let sextets = dense_layout((4, 3));
         let packed = [0x81_u8, 0x5A, 0xFD];
         let codes = [0x01_u32, 0x2A, 0x15, 0x3F];
-        let mut out = vec![0.0f32; 4];
+        let mut out = vec![0.0; 4];
 
-        assert!(decode_slice(&FloatLayout::E3M2, &packed, &mut out).is_ok());
+        assert!(decode_slice(&sextets, &packed, &mut out).is_ok());
 
         let got: Vec<u32> = out.iter().map(|value| value.to_bits()).collect();
-        assert_eq!(got, decoded_codes(FloatLayout::E3M2, &codes));
-        assert_eq!(storage_unit(&FloatLayout::E3M2), (4, 3));
+        assert_eq!(got, decoded_codes(sextets, &codes));
+        assert_eq!(storage_unit(&sextets), (4, 3));
     }
 
     #[test]
     fn a_six_bit_scalar_encodes_back_to_the_hand_written_bytes() {
-        let values: Vec<f32> = [0x01_u32, 0x2A, 0x15, 0x3F].iter().map(|code| decode(*code, FloatLayout::E3M2)).collect();
+        let sextets = dense_layout((4, 3));
+        let values: Vec<_> = [0x01_u32, 0x2A, 0x15, 0x3F].iter().map(|code| decode(*code, sextets)).collect();
         let mut out = [0u8; 3];
 
-        assert!(encode_slice(&FloatLayout::E3M2, &values, &mut out).is_ok());
+        assert!(encode_slice(&sextets, &values, &mut out).is_ok());
 
         assert_eq!(out, [0x81, 0x5A, 0xFD]);
     }
 
     #[test]
     fn a_dense_stream_that_is_not_whole_units_is_refused() {
-        let mut out = vec![0.0f32; 3];
+        let mut out = vec![0.0; 3];
 
-        assert!(decode_slice(&FloatLayout::E3M2, &[0x81, 0x5A, 0xFD], &mut out).is_err());
+        assert!(decode_slice(&dense_layout((4, 3)), &[0x81, 0x5A, 0xFD], &mut out).is_err());
     }
 }

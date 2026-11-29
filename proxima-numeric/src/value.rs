@@ -191,20 +191,27 @@ impl<'a> Numeric<'a> {
 }
 
 // a width that is not whole bytes is a dense low-bits-first stream, sized by its storage unit
-fn write_dense_scalars(
+fn write_scalars(
     values: &[f32],
     layout: &FloatLayout,
     rounding: Rounding,
     overflow: Overflow,
     out: &mut [u8],
 ) -> Result<usize, NumericError> {
+    float_layout_codec::layout_supported(layout)?;
     let name = layout.name().unwrap_or("scalar");
-    let Some(expected) = float_layout_codec::stream_bytes(layout, values.len()) else {
-        return Err(NumericError::InputNotElementMultiple {
-            format: name,
-            found: values.len(),
-            elements: float_layout_codec::storage_unit(layout).0,
-        });
+    let dense = float_layout_codec::is_dense(layout);
+    let bytes = usize::from(layout.width().div_ceil(8));
+    let expected = if dense {
+        float_layout_codec::stream_bytes(layout, values.len()).ok_or_else(|| {
+            NumericError::InputNotElementMultiple {
+                format: name,
+                found: values.len(),
+                elements: float_layout_codec::storage_unit(layout).0,
+            }
+        })?
+    } else {
+        values.len() * bytes
     };
     if out.len() != expected {
         return Err(NumericError::OutputSizeMismatch {
@@ -216,47 +223,24 @@ fn write_dense_scalars(
     let width = u32::from(layout.width());
     let mut nan_count = 0u64;
     for (index, value) in values.iter().enumerate() {
-        let code = float_layout_codec::encode_with(*value, *layout, rounding, overflow, &mut nan_count);
-        float_layout_codec::write_bits(out, index * width as usize, width, code);
+        let code =
+            float_layout_codec::encode_with(*value, *layout, rounding, overflow, &mut nan_count);
+        if dense {
+            float_layout_codec::write_bits(out, index * width as usize, width, code);
+        } else {
+            for (byte, slot) in out[index * bytes..][..bytes].iter_mut().enumerate() {
+                *slot = (code >> (8 * byte)) as u8;
+            }
+        }
     }
     if nan_count > 0 {
         return Err(NumericError::NonFinite { format: name });
     }
-    Ok(values.len() / float_layout_codec::storage_unit(layout).0)
-}
-
-fn write_scalars(
-    values: &[f32],
-    layout: &FloatLayout,
-    rounding: Rounding,
-    overflow: Overflow,
-    out: &mut [u8],
-) -> Result<usize, NumericError> {
-    float_layout_codec::layout_supported(layout)?;
-    if float_layout_codec::is_dense(layout) {
-        return write_dense_scalars(values, layout, rounding, overflow, out);
-    }
-    let bytes = usize::from(layout.width().div_ceil(8));
-    let expected = values.len() * bytes;
-    if out.len() != expected {
-        return Err(NumericError::OutputSizeMismatch {
-            found: out.len(),
-            expected,
-        });
-    }
-    let mut nan_count = 0u64;
-    for (value, chunk) in values.iter().zip(out.chunks_exact_mut(bytes)) {
-        let code = float_layout_codec::encode_with(*value, *layout, rounding, overflow, &mut nan_count);
-        for (byte, slot) in chunk.iter_mut().enumerate() {
-            *slot = (code >> (8 * byte)) as u8;
-        }
-    }
-    if nan_count > 0 {
-        return Err(NumericError::NonFinite {
-            format: layout.name().unwrap_or("scalar"),
-        });
-    }
-    Ok(values.len())
+    Ok(if dense {
+        values.len() / float_layout_codec::storage_unit(layout).0
+    } else {
+        values.len()
+    })
 }
 
 #[cfg(test)]
@@ -312,7 +296,12 @@ mod tests {
 
         let mut converted = std::vec![0u8; 3 * 34];
         let blocks = value
-            .to(&to, Rounding::NearestTiesEven, Overflow::Format, &mut converted)
+            .to(
+                &to,
+                Rounding::NearestTiesEven,
+                Overflow::Format,
+                &mut converted,
+            )
             .expect("q8_0 takes every q4_0 decode");
         assert_eq!(blocks, 3);
 
@@ -363,7 +352,12 @@ mod tests {
 
         let mut even = std::vec![0u8; 2];
         value
-            .to(&format, Rounding::NearestTiesEven, Overflow::Format, &mut even)
+            .to(
+                &format,
+                Rounding::NearestTiesEven,
+                Overflow::Format,
+                &mut even,
+            )
             .expect("a tie rounds to the even code");
         assert_eq!(scalar_of(&format, &even), 1.0);
 
@@ -394,7 +388,10 @@ mod tests {
                 &mut saturated,
             )
             .expect("saturate clamps");
-        assert_eq!(scalar_of(&format, &saturated), FloatLayout::E5M2.max_normal());
+        assert_eq!(
+            scalar_of(&format, &saturated),
+            FloatLayout::E5M2.max_normal()
+        );
 
         let mut followed = std::vec![0u8; 1];
         value
@@ -420,12 +417,7 @@ mod tests {
                 &mut std::vec![0u8; 1],
             )
             .expect_err("an integer layout cannot store a nan");
-        assert_eq!(
-            error,
-            NumericError::NonFinite {
-                format: "int8"
-            }
-        );
+        assert_eq!(error, NumericError::NonFinite { format: "int8" });
     }
 
     #[test]
@@ -433,7 +425,10 @@ mod tests {
         let value = 0.0f32;
         let error = Numeric::one(&NumericFormat::Q4_0, &value)
             .expect_err("a block format is one whole block, not one value");
-        assert!(matches!(error, NumericError::InvalidGeometry { .. }), "{error:?}");
+        assert!(
+            matches!(error, NumericError::InvalidGeometry { .. }),
+            "{error:?}"
+        );
 
         let partial = values(31, 7);
         let error = Numeric::new(&NumericFormat::Q8_0, &partial)

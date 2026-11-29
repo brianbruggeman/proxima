@@ -1824,8 +1824,8 @@ fn packed_block<'a>(codec: &str, bytes: &'a [u8]) -> QuantizedBlock<'a> {
 #[case::iq3_xxs_three_super_blocks("iq3_xxs", iq3_xxs::BLOCK_BYTES, iq3_xxs::QK_K, 3)]
 #[case::iq3_s_two_super_blocks("iq3_s", iq3_s::BLOCK_BYTES, iq3_s::QK_K, 2)]
 #[case::iq4_xs_two_super_blocks("iq4_xs", iq4_xs::BLOCK_BYTES, iq4_xs::QK_K, 2)]
-#[case::float16_seven_elements("float16", Codec::Float16.packed_bytes() as usize, 1, 7)]
-#[case::bfloat16_two_elements("bfloat16", Codec::BFloat16.packed_bytes() as usize, 1, 2)]
+#[case::float16_seven_elements("float16", 2, 1, 7)]
+#[case::bfloat16_two_elements("bfloat16", 2, 1, 2)]
 async fn quantized_block_element_count_multiplies_block_count_by_elements_per_block(
     #[case] codec: &str,
     #[case] block_bytes: usize,
@@ -1856,8 +1856,8 @@ async fn quantized_block_element_count_reports_float32_slice_length_directly() {
 #[case::q6_k("q6_k", q6_k::BLOCK_BYTES)]
 #[case::q8_0("q8_0", q8_0::BLOCK_BYTES)]
 #[case::q4_0("q4_0", q4_0::BLOCK_BYTES)]
-#[case::float16("float16", Codec::Float16.packed_bytes() as usize)]
-#[case::bfloat16("bfloat16", Codec::BFloat16.packed_bytes() as usize)]
+#[case::float16("float16", 2)]
+#[case::bfloat16("bfloat16", 2)]
 async fn quantized_block_element_count_rejects_a_byte_length_not_a_whole_block_multiple(
     #[case] codec: &'static str,
     #[case] block_bytes: usize,
@@ -4965,7 +4965,7 @@ fn matmul_program(m: u32, k: u32, n: u32, symbolic: bool) -> (Vec<Op>, NodeId) {
 /// [`run_reduce`]'s reduction-dim fast path
 /// (`proxima-tensor/docs/discipline.md` ROW 10/11): the width dim `n` is not
 /// contiguous on the RHS operand here, but the contraction dim `k` is.
-fn matmul_program_rhs_transposed(m: u32, k: u32, n: u32) -> (Vec<Op>, NodeId) {
+pub(super) fn matmul_program_rhs_transposed(m: u32, k: u32, n: u32) -> (Vec<Op>, NodeId) {
     let mut program = Vec::new();
     let lhs = f32_block(&mut program, &[Extent::Static(m), Extent::Static(k)]);
     let rhs = f32_block(&mut program, &[Extent::Static(n), Extent::Static(k)]);
@@ -10553,7 +10553,14 @@ fn quant_dot_rejects_a_malformed_weight_row_on_both_fused_and_unfused() {
 #[cfg(feature = "q4k-int8-dot")]
 #[test]
 fn quant_dot_rejects_a_codec_with_no_int8_dot_kernel() {
-    let rejected = Codec::Q8_0;
+    let rejected = Codec::ALL
+        .into_iter()
+        .find(|format| {
+            format
+                .block_layout()
+                .is_some_and(|layout| proxima_numeric::int8_dot_shape(&layout).is_none())
+        })
+        .expect("a block codec with no int8-dot shape exists");
     let weight_row = vec![0u8; usize::from(rejected.packed_bytes())];
     let activation_q8k = vec![0u8; Q8K_BLOCK_BYTES];
 
@@ -10572,7 +10579,7 @@ fn quant_dot_rejects_a_codec_with_no_int8_dot_kernel() {
 
     let unfused_error = block_on(
         QuantDot::Unfused(QuantizedBlock::Packed {
-            codec: Codec::Q8_0,
+            codec: rejected,
             bytes: &weight_row,
         })
         .call(&activation_q8k),

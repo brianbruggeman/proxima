@@ -1083,12 +1083,12 @@ enum Codes<'a> {
     Levels(&'a LevelTable),
 }
 
-fn level_table_msl(levels: &LevelTable, name: &str) -> String {
+fn level_table_msl(levels: &LevelTable, word: &str, name: &str) -> String {
     match levels {
         LevelTable::Linear {
             zero_point, step, ..
         } => format!(
-            "\nstatic inline float {name}_code(uint code) {{\n    return (float)(({zero_point}) + ({step}) * (int)code);\n}}\n"
+            "\nstatic inline {word} {name}_code(uint code) {{\n    return ({word})(({zero_point}) + ({step}) * (int)code);\n}}\n"
         ),
         LevelTable::Explicit(values) => {
             let entries = values
@@ -1097,7 +1097,7 @@ fn level_table_msl(levels: &LevelTable, name: &str) -> String {
                 .collect::<Vec<_>>()
                 .join(", ");
             format!(
-                "\nconstant char {name}_levels[{}] = {{ {entries} }};\nstatic inline float {name}_code(uint code) {{\n    return (float){name}_levels[code];\n}}\n",
+                "\nconstant char {name}_levels[{}] = {{ {entries} }};\nstatic inline {word} {name}_code(uint code) {{\n    return ({word}){name}_levels[code];\n}}\n",
                 values.len()
             )
         }
@@ -1160,9 +1160,12 @@ fn signed_grid_raw_msl(
 }
 
 fn element_msl(layout: &BlockLayout, codes: Codes<'_>, name: &str) -> String {
+    let Some(word) = hardware_word() else {
+        return refused(Refusal::NoWideScalar);
+    };
     let mut helpers = match codes {
         Codes::Affine => layout_load_msl(layout.element.code, &format!("{name}_code")),
-        Codes::Levels(levels) => level_table_msl(levels, name),
+        Codes::Levels(levels) => level_table_msl(levels, word.scalar, name),
     };
     helpers.push_str(&layout_load_msl(
         layout.scale.layout,
@@ -1199,7 +1202,7 @@ fn element_msl(layout: &BlockLayout, codes: Codes<'_>, name: &str) -> String {
             "    float value = (({}.0f * raw) - {}.0f) * {scale};\n",
             layout.multiplier, layout.element.bias
         )),
-        Codes::Levels(_) => body.push_str(&format!("    float value = raw * {scale};\n")),
+        Codes::Levels(_) => body.push_str(&format!("    {} value = raw * {scale};\n", word.scalar)),
     }
     if let Some(min) = &layout.min {
         body.push_str(&field_expression(min, "minimum", &format!("{name}_min")));

@@ -2058,9 +2058,8 @@ mod bind_lowered_tests {
     #[test]
     fn the_shared_stage_lowers_wgsl_ops_exactly_as_the_inline_sequence_did() {
         let caps = WgslCaps {
-            shader_f16: false,
             subgroup_size: Some(32),
-            force_serial_reductions: false,
+            ..WgslCaps::default()
         };
         let facts = executes_for_caps(&caps);
         let policies = [
@@ -2074,7 +2073,7 @@ mod bind_lowered_tests {
         let mut tree_folds = 0;
         for (name, program, packed_input) in &fixtures {
             let counts = input_elements(program);
-            let floats: Vec<Vec<f32>> = counts.iter().map(|count| vec![0.0; *count]).collect();
+            let floats: Vec<Vec<_>> = counts.iter().map(|count| vec![0.0; *count]).collect();
             let packed = vec![
                 0u8;
                 counts

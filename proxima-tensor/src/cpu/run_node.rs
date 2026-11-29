@@ -2520,7 +2520,7 @@ pub(super) fn dequantize_row(
     let decoded = if offset == 0 && dim.is_multiple_of(block_elements) {
         block.dequantize(span, output)
     } else {
-        let mut spanned = vec![0.0f32; (end_block - first_block) * block_elements];
+        let mut spanned = vec![0.0; (end_block - first_block) * block_elements];
         let outcome = block.dequantize(span, &mut spanned);
         output.copy_from_slice(&spanned[offset..offset + dim]);
         outcome

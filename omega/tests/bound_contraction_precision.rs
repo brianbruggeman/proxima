@@ -47,8 +47,12 @@ fn routed_contraction_keeps_the_bound_producer_precision() {
         name: None,
     }));
     let shapes = proxima_tensor::infer(&program, &[]).expect("routed product infers");
+    let packed_format = NumericFormat::ALL
+        .into_iter()
+        .find(|format| format.block_layout() == Some(packed_layout))
+        .expect("the packed layout is one of the described formats");
     let blocks = [QuantizedBlock::Packed {
-        codec: NumericFormat::Q5K,
+        codec: packed_format,
         bytes: &[],
     }];
     let formats = LeafFormats::from_blocks(&program, &blocks);

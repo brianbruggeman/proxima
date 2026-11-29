@@ -10,7 +10,7 @@ use proxima_numeric::format::LevelTable;
 fn main() {
     let ops = LaneOps {
         decode: proxima_numeric::float_layout_codec::decode,
-        from_int: |value: i32| value as f32,
+        from_int: |value| value as _,
         mul_add: proxima_numeric::fused::mul_add,
         min_term: proxima_numeric::fused::min_term,
         scaled_sub: proxima_numeric::fused::scaled_sub,

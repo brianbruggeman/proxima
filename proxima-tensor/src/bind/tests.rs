@@ -8979,64 +8979,20 @@ mod bound_graph_golden {
     }
 }
 
-/// One matmul per format in `NumericFormat::ALL`: a shared dense activation times a
-/// packed weight leaf of that format, reduced over the contraction axis. Returns the
-/// program, each weight's node with its format, and the reduce outputs.
-fn one_packed_weight_per_format() -> (Vec<Op>, Vec<(NodeId, NumericFormat)>, Vec<NodeId>) {
-    const REDUCTION: u32 = 8;
-    const ROWS: u32 = 4;
-    let mut program = Vec::new();
-    let activation = append(
-        &mut program,
-        Op::Input {
-            dtype: DType::FLOAT32,
-            shape: alloc::vec![
-                Extent::Symbolic(0),
-                Extent::Static(ROWS),
-                Extent::Static(REDUCTION)
-            ],
-            name: None,
-        },
-    );
-    let mut weights = Vec::new();
-    let mut sums = Vec::new();
-    for format in NumericFormat::ALL {
-        let weight = append(
-            &mut program,
-            Op::Input {
-                dtype: DType::FLOAT32,
-                shape: alloc::vec![Extent::Static(REDUCTION), Extent::Static(ROWS)],
-                name: None,
-            },
-        );
-        let product = append(
-            &mut program,
-            Op::Elementwise {
-                dtype: DType::FLOAT32,
-                body: ScalarOp::Multiply,
-                operands: alloc::vec![
-                    (activation, IndexMap::Affine(map::projection(3, &[0, 1, 2]))),
-                    (weight, IndexMap::Affine(map::projection(3, &[2, 1]))),
-                ],
-                name: None,
-            },
-        );
-        sums.push(append(
-            &mut program,
-            Op::Reduce(Reduce {
-                dtype: DType::FLOAT32,
-                body: ScalarOp::Add,
-                init: crate::op::ReduceInit::Zero,
-                operand: product,
-                in_map: IndexMap::Affine(map::projection(3, &[0, 1, 2])),
-                out_map: IndexMap::Affine(map::projection(3, &[0, 1])),
-                keep: Keep::Reduce,
-                name: None,
-            }),
-        ));
-        weights.push((weight, format));
-    }
-    (program, weights, sums)
+/// `matmul_program` with its weight operand named: (program, weight, activation, sum). The
+/// weight is the product operand that is not the activation, so the fixture reuses the
+/// existing builder instead of spelling a second program.
+fn program_with_named_weight() -> (Vec<Op>, NodeId, NodeId, NodeId) {
+    let (program, product, sum, activation) = matmul_program();
+    let Op::Elementwise { operands, .. } = &program[product.0 as usize] else {
+        unreachable!("matmul_program's product is an elementwise op")
+    };
+    let weight = operands
+        .iter()
+        .map(|(node, _)| *node)
+        .find(|node| *node != activation)
+        .expect("the product reads a weight besides the activation");
+    (program, weight, activation, sum)
 }
 
 /// The leaf formats of `program` when each of `packed` holds some packed block and every other input
@@ -9047,156 +9003,145 @@ fn packed_leaf_formats(program: &[Op], packed: &[NodeId]) -> LeafFormats {
         .into_iter()
         .find(|format| format.block_layout().is_some())
         .expect("some format has a block layout");
+    let formats: Vec<(NodeId, NumericFormat)> = packed.iter().map(|node| (*node, codec)).collect();
+    leaf_formats_of(program, &formats)
+}
+
+/// The leaf formats of `program` when each listed node holds a packed block of its own format
+/// and every other input is dense.
+fn leaf_formats_of(program: &[Op], packed: &[(NodeId, NumericFormat)]) -> LeafFormats {
     let dense = Vec::new();
     let blocks: Vec<crate::cpu::QuantizedBlock> = crate::block_node_ids(program)
         .iter()
-        .map(|node| {
-            if packed.contains(node) {
-                crate::cpu::QuantizedBlock::Packed { codec, bytes: &[] }
-            } else {
-                crate::cpu::QuantizedBlock::from(dense.as_slice())
-            }
+        .map(|node| match packed.iter().find(|(leaf, _)| leaf == node) {
+            Some((_, codec)) => crate::cpu::QuantizedBlock::Packed {
+                codec: *codec,
+                bytes: &[],
+            },
+            None => crate::cpu::QuantizedBlock::from(dense.as_slice()),
         })
         .collect();
     LeafFormats::from_blocks(program, &blocks)
 }
 
-fn blocks_for(weights: &[(NodeId, NumericFormat)]) -> Vec<crate::cpu::QuantizedBlock<'static>> {
-    let mut blocks = alloc::vec![crate::cpu::QuantizedBlock::Float32(&[])];
-    blocks.extend(
-        weights
-            .iter()
-            .map(|(_, format)| crate::cpu::QuantizedBlock::Packed {
-                codec: *format,
-                bytes: &[],
-            }),
-    );
-    blocks
-}
-
 #[test]
 fn every_operand_reading_a_packed_leaf_carries_that_leafs_format_for_every_numeric_format() {
-    let (program, weights, sums) = one_packed_weight_per_format();
-    assert_eq!(weights.len(), NumericFormat::ALL.len());
+    let (program, weight, activation, sum) = program_with_named_weight();
     let shapes = crate::shape::infer(&program, &[1]).expect("the fixture infers");
-    let leaves = LeafFormats::from_blocks(&program, &blocks_for(&weights));
-    let bound = bind_with_leaf_formats(
-        &program,
-        &shapes,
-        &sums,
-        &leaves,
-        NumericPolicy::bit_exact(),
-    )
-    .expect("a leaf-formats bind succeeds");
-
     let mut stamped = 0;
-    for (weight, format) in &weights {
+    for format in NumericFormat::ALL {
+        let leaves = leaf_formats_of(&program, &[(weight, format)]);
+        let bound = bind_with_leaf_formats(
+            &program,
+            &shapes,
+            &[sum],
+            &leaves,
+            NumericPolicy::bit_exact(),
+        )
+        .expect("a leaf-formats bind succeeds");
         let readers: Vec<_> = bound
             .iter()
             .flat_map(|op| op.operands())
-            .filter(|operand| operand.0 == *weight)
+            .filter(|operand| operand.0 == weight)
             .collect();
         assert!(
             !readers.is_empty(),
             "{format:?}: no bound operand reads its weight"
         );
         for operand in readers {
-            assert_eq!(
-                operand.3,
-                Some(*format),
-                "{format:?}: weight operand format"
-            );
+            assert_eq!(operand.3, Some(format), "{format:?}: weight operand format");
             stamped += 1;
         }
+        assert!(
+            bound
+                .iter()
+                .flat_map(|op| op.operands())
+                .filter(|operand| operand.0 == activation)
+                .all(|operand| operand.3.is_none()),
+            "{format:?}: a dense leaf's operands keep no format"
+        );
     }
     assert!(
         stamped >= NumericFormat::ALL.len(),
         "stamped {stamped} operands"
     );
-    let activation = NodeId(0);
-    assert!(
-        bound
-            .iter()
-            .flat_map(|op| op.operands())
-            .filter(|operand| operand.0 == activation)
-            .all(|operand| operand.3.is_none()),
-        "a dense leaf's operands keep no format"
-    );
 }
 
 #[test]
 fn operand_formats_equals_the_leaf_map_join_the_omega_side_table_computed() {
-    let (program, weights, sums) = one_packed_weight_per_format();
+    let (program, weight, _activation, sum) = program_with_named_weight();
     let shapes = crate::shape::infer(&program, &[1]).expect("the fixture infers");
-    let leaves = LeafFormats::from_blocks(&program, &blocks_for(&weights));
-    let leaf_map: BTreeMap<NodeId, NumericFormat> = weights.iter().copied().collect();
-    let entries: [(&str, Vec<BoundOp>); 2] = [
-        (
-            "bind_with_leaf_formats",
-            bind_with_leaf_formats(
-                &program,
-                &shapes,
-                &sums,
-                &leaves,
-                NumericPolicy::bit_exact(),
-            )
-            .expect("bind"),
-        ),
-        (
-            "bind_with_fusion_and_leaf_formats",
-            bind_with_fusion_and_leaf_formats(
-                &program,
-                &shapes,
-                &sums,
-                false,
-                NumericPolicy::bit_exact(),
-                &leaves,
-                &Executes::CPU,
-            )
-            .expect("bind"),
-        ),
-    ];
-    for (entry, bound) in &entries {
-        let mut operands_seen = 0;
-        for op in bound {
-            let joined: Vec<Option<NumericFormat>> = op
-                .operands()
-                .iter()
-                .map(|operand| leaf_map.get(&operand.0).copied())
-                .collect();
-            let stamped: Vec<Option<NumericFormat>> = op.operand_formats().collect();
-            assert_eq!(stamped, joined, "{entry}: node {:?}", op.node);
-            operands_seen += joined.len();
+    for format in NumericFormat::ALL {
+        let leaves = leaf_formats_of(&program, &[(weight, format)]);
+        let leaf_map: BTreeMap<NodeId, NumericFormat> = BTreeMap::from([(weight, format)]);
+        let entries: [(&str, Vec<BoundOp>); 2] = [
+            (
+                "bind_with_leaf_formats",
+                bind_with_leaf_formats(
+                    &program,
+                    &shapes,
+                    &[sum],
+                    &leaves,
+                    NumericPolicy::bit_exact(),
+                )
+                .expect("bind"),
+            ),
+            (
+                "bind_with_fusion_and_leaf_formats",
+                bind_with_fusion_and_leaf_formats(
+                    &program,
+                    &shapes,
+                    &[sum],
+                    false,
+                    NumericPolicy::bit_exact(),
+                    &leaves,
+                    &Executes::CPU,
+                )
+                .expect("bind"),
+            ),
+        ];
+        for (entry, bound) in &entries {
+            let mut operands_seen = 0;
+            for op in bound {
+                let joined: Vec<Option<NumericFormat>> = op
+                    .operands()
+                    .iter()
+                    .map(|operand| leaf_map.get(&operand.0).copied())
+                    .collect();
+                let stamped: Vec<Option<NumericFormat>> = op.operand_formats().collect();
+                assert_eq!(stamped, joined, "{format:?} {entry}: node {:?}", op.node);
+                operands_seen += joined.len();
+            }
+            assert!(operands_seen > 0, "{format:?} {entry}: no operands compared");
         }
-        assert!(operands_seen > 0, "{entry}: no operands compared");
     }
 }
 
 #[test]
 fn an_unfused_bind_over_a_packed_leaf_stamps_the_leafs_format_on_the_reading_operand() {
-    let (program, weights, sums) = one_packed_weight_per_format();
+    let (program, weight, _activation, sum) = program_with_named_weight();
     let shapes = crate::shape::infer(&program, &[1]).expect("the fixture infers");
-    let leaves = LeafFormats::from_blocks(&program, &blocks_for(&weights));
-    let bound = bind_unfused(
-        &program,
-        &shapes,
-        &sums,
-        NumericPolicy::bit_exact(),
-        &leaves,
-    )
-    .expect("an unfused bind succeeds");
-    for (weight, format) in &weights {
+    for format in NumericFormat::ALL {
+        let leaves = leaf_formats_of(&program, &[(weight, format)]);
+        let bound = bind_unfused(
+            &program,
+            &shapes,
+            &[sum],
+            NumericPolicy::bit_exact(),
+            &leaves,
+        )
+        .expect("an unfused bind succeeds");
         let readers: Vec<_> = bound
             .iter()
             .flat_map(|op| op.operands())
-            .filter(|operand| operand.0 == *weight)
+            .filter(|operand| operand.0 == weight)
             .collect();
         assert!(
             !readers.is_empty(),
             "{format:?}: no operand reads its weight"
         );
         assert!(
-            readers.iter().all(|operand| operand.3 == Some(*format)),
+            readers.iter().all(|operand| operand.3 == Some(format)),
             "{format:?}"
         );
     }

@@ -284,7 +284,7 @@ mod tests {
     fn a_sub_byte_scalar_stays_a_usable_scalar_format() {
         let formats = usable_formats();
 
-        assert!(formats.contains(&NumericFormat::Bf4E2M1), "the four-bit scalar is a scalar format");
+        assert!(formats.iter().any(|format| format.bits() < u8::BITS as usize), "a sub-byte scalar format is usable");
     }
 
     fn widest() -> NumericFormat {

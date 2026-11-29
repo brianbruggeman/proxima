@@ -79,21 +79,23 @@ fn plain_and_saturating_e5m2_decode_every_code_alike_so_one_accessor_reads_both(
     let read_of = |codec: Codec| {
         signature_tokens_prelude::operand_read(&[Some(codec)], 0, "index", Some(codec))
     };
-    assert_eq!(read_of(Codec::BFloat8), read_of(Codec::Bf8E5M2));
-    assert!(read_of(Codec::BFloat8).starts_with("packed_element_0(in0, "));
+    let plain = read_of(Codec::BFloat8);
+    assert_eq!(plain, read_of(Codec::Bf8E5M2));
+    assert!(plain.starts_with("packed_element_0(in0, "));
 }
 
 #[test]
 fn brain_float_scalar_codecs_read_packed_bytes_directly() {
+    let bf8 = Codec::Bf8E5M2;
     let bf8_read = signature_tokens_prelude::operand_read(
-        &[Some(Codec::Bf8E5M2)],
+        &[Some(bf8)],
         0,
         "native_packed_index",
-        Some(Codec::Bf8E5M2),
+        Some(bf8),
     );
     assert!(bf8_read.starts_with("packed_element_0(in0, "), "{bf8_read}");
     let mut bf8_preamble = String::new();
-    signature_tokens_prelude::render_packed_accessors(&mut bf8_preamble, &[Some(Codec::Bf8E5M2)]);
+    signature_tokens_prelude::render_packed_accessors(&mut bf8_preamble, &[Some(bf8)]);
     assert!(bf8_preamble.contains("packed_element_0("), "{bf8_preamble}");
     let bf8_accessor =
         layout_render::layout_unpack_msl(FloatLayout::E5M2_SATURATING, "bf8_e5m2_element")
@@ -101,12 +103,9 @@ fn brain_float_scalar_codecs_read_packed_bytes_directly() {
     assert!(bf8_accessor.contains("bf8_e5m2_element(device const uchar *payload, uint index)"));
     assert!(bf8_accessor.contains("payload[offset + 0u]"));
 
-    let bf4_read = signature_tokens_prelude::operand_read(
-        &[Some(Codec::Bf4E2M1)],
-        0,
-        "native_packed_index",
-        Some(Codec::Bf4E2M1),
-    );
+    let bf4 = Codec::Bf4E2M1;
+    let bf4_read =
+        signature_tokens_prelude::operand_read(&[Some(bf4)], 0, "native_packed_index", Some(bf4));
     assert!(bf4_read.starts_with("packed_element_0(in0, "), "{bf4_read}");
     assert!(bf4_read.contains("native_packed_index"), "{bf4_read}");
     let bf4_accessor = layout_render::layout_unpack_msl(FloatLayout::E2M1, "bf4_e2m1_element")
@@ -2876,9 +2875,10 @@ fn dense_weight_staging_wide_path_is_derived_for_an_f16_weight_too() {
     .expect("emits")
     .source;
 
+    let weight_layout = FloatLayout::F16;
     let decode = format!(
         "omega_dense_run_{}",
-        crate::identity::description_fingerprint(&FloatLayout::F16)
+        crate::identity::description_fingerprint(&weight_layout)
     );
     let bf16_decode = format!(
         "omega_dense_run_{}",
@@ -2893,7 +2893,7 @@ fn dense_weight_staging_wide_path_is_derived_for_an_f16_weight_too() {
     assert!(
         source.contains(&format!(
             "device const uchar *w_run = in1 + row_base * {};",
-            FloatLayout::F16.width() / 8
+            weight_layout.width() / 8
         )),
         "a byte binding is addressed in bytes, two per f16 element\n{source}"
     );
@@ -2904,13 +2904,13 @@ fn dense_weight_staging_wide_path_is_derived_for_an_f16_weight_too() {
         "{source}"
     );
     assert!(
-        source.contains(&layout_render::layout_load_msl(FloatLayout::F16, &decode)),
+        source.contains(&layout_render::layout_load_msl(weight_layout, &decode)),
         "{source}"
     );
     assert!(
         source.contains(&format!(
             "((uint)in1[w_element * {} + 0] << 0u)",
-            FloatLayout::F16.width() / 8
+            weight_layout.width() / 8
         )),
         "the fallback assembles the code from bytes\n{source}"
     );

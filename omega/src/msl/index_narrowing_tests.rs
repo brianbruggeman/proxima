@@ -243,11 +243,11 @@ fn a_gathered_f32_lookup_renders_its_offsets_and_fault_check_in_32_bit() {
 #[test]
 fn a_q6_k_embedding_table_past_i32_but_inside_u32_decodes_its_block_in_unsigned_32_bit() {
     let bound = embedding_lookup_op(262_144, 8_960, 1);
-    let bound = packed_table(&bound, Codec::Q6K);
+    let geometry = Codec::Q6K;
+    let bound = packed_table(&bound, geometry);
 
     let source = emitted(&bound, true);
 
-    let geometry = Codec::Q6K;
     let (elements, bytes) = (geometry.packed_elements(), geometry.packed_bytes());
     assert!(source.contains("packed_element_0(in0, "), "{source}");
     assert!(
@@ -268,11 +268,11 @@ fn a_q6_k_embedding_table_past_i32_but_inside_u32_decodes_its_block_in_unsigned_
 #[test]
 fn a_q6_k_embedding_table_past_u32_keeps_the_64_bit_block_decode() {
     let bound = embedding_lookup_op(524_288, 8_960, 1);
-    let bound = packed_table(&bound, Codec::Q6K);
+    let geometry = Codec::Q6K;
+    let bound = packed_table(&bound, geometry);
 
     let source = emitted(&bound, true);
 
-    let geometry = Codec::Q6K;
     let (elements, bytes) = (geometry.packed_elements(), geometry.packed_bytes());
     assert!(source.contains("packed_element_0(in0, "), "{source}");
     assert!(

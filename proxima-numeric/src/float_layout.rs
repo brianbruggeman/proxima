@@ -596,7 +596,7 @@ mod tests {
         crate::float_layout_codec::encode_slice(&unnamed, &values, &mut packed)
             .expect("e8m3 is a supported layout");
 
-        let mut wide = std::vec![0.0_f32; values.len()];
+        let mut wide = std::vec![0.0; values.len()];
         crate::float_layout_codec::decode_slice(&unnamed, &packed, &mut wide).expect("dense twelve-bit stream decodes");
         let decoded: std::vec::Vec<u32> = wide.iter().map(|value| value.to_bits()).collect();
         let expected: std::vec::Vec<u32> = values
