@@ -217,7 +217,7 @@ impl FloatLayout {
         self
     }
 
-    const fn integer(width: u8, sign: SignEncoding) -> Self {
+    pub(crate) const fn integer(width: u8, sign: SignEncoding) -> Self {
         let mantissa_bits = match sign {
             SignEncoding::Absent => width,
             SignEncoding::Magnitude | SignEncoding::TwosComplement => width - 1,
