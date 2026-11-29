@@ -10,8 +10,13 @@ use alloc::borrow::Cow;
 use alloc::format;
 use alloc::string::String;
 
-use crate::cuda::card_c_integer;
+use proxima_tensor::ComposedBody;
+
 use crate::cuda::target::Target;
+use crate::cuda::{
+    card_c_integer, operand_read, push_body_steps, push_gather_fetch, push_kernel_entry,
+};
+use crate::lowering::Codec;
 use crate::msl::dialect::Msl;
 use crate::msl::layout_render::SCALAR_SPELLINGS;
 use crate::render::{Dialect, HardwareScalar, Intrinsic};
@@ -188,5 +193,85 @@ impl Dialect for Cuda {
             entries.len(),
             entries.join(", ")
         )
+    }
+
+    fn index(&self) -> Option<Cow<'static, str>> {
+        self.signed(8)
+    }
+
+    fn array(&self, ty: &str, name: &str, dims: &[usize]) -> Option<String> {
+        let extents = dims
+            .iter()
+            .map(|dim| format!("[{dim}]"))
+            .collect::<String>();
+        Some(format!("{ty} {name}{extents};"))
+    }
+
+    fn uniforms(&self, fields: &[String]) -> Option<String> {
+        let body = fields
+            .iter()
+            .map(|field| format!("    {field}\n"))
+            .collect::<String>();
+        Some(format!("struct Uniforms {{\n{body}}};\n\n"))
+    }
+
+    fn kernel_entry(
+        &self,
+        entry: &str,
+        element_type: &str,
+        inputs: &[String],
+        gathers: usize,
+    ) -> Option<String> {
+        let mut source = String::new();
+        push_kernel_entry(
+            self.target,
+            &mut source,
+            inputs,
+            0,
+            gathers,
+            entry,
+            element_type,
+        );
+        Some(source)
+    }
+
+    fn guard_return(&self, condition: &str) -> Option<String> {
+        Some(format!("if ({condition}) {{ return; }}"))
+    }
+
+    fn gather_fetch(
+        &self,
+        operand: usize,
+        slot: usize,
+        rank: usize,
+        coordinates: &str,
+        offset: &str,
+    ) -> Option<String> {
+        let mut source = String::new();
+        push_gather_fetch(&mut source, operand, slot, rank, coordinates, offset);
+        Some(source)
+    }
+
+    fn operand_read(
+        &self,
+        quantized: &[Option<Codec>],
+        index: usize,
+        offset: &str,
+    ) -> Option<String> {
+        Some(operand_read(self.target, quantized, index, offset))
+    }
+
+    fn body_steps(
+        &self,
+        source: &mut String,
+        body: &ComposedBody,
+        indent: &str,
+        element_type: &str,
+    ) -> Option<String> {
+        Some(push_body_steps(source, body, indent, element_type))
+    }
+
+    fn finish(&self, value: &str) -> Option<String> {
+        Some(format!("    out[gid] = {value};\n}}\n"))
     }
 }

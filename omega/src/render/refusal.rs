@@ -25,4 +25,7 @@ pub enum Refusal {
     /// A run of this many elements would cross a scale run, a sub-block or the packed unit.
     #[error("a run of {count} elements crosses a scale unit of the format")]
     RunCrossesScaleUnit { count: u16 },
+    /// The dialect does not spell this token of a shared kernel body.
+    #[error("the dialect does not spell the {0}")]
+    NoSpelling(&'static str),
 }

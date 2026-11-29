@@ -2372,7 +2372,7 @@ fn cooperative_identity_token(node: NodeId, op: ScalarOp) -> Result<&'static str
     }
 }
 
-fn push_body_steps(
+pub(crate) fn push_body_steps(
     source: &mut String,
     body: &ComposedBody,
     indent: &str,
@@ -2774,13 +2774,40 @@ fn kernel_signature_with_operand_types(
     element_type: &str,
     operand_types: &[&str],
 ) {
-    source.push_str(&format!("extern \"C\" __global__ void {entry}(\n"));
     let byte_type = Cuda { target }.unsigned(1).unwrap_or_default();
-    for (index, &codec) in quantized.iter().enumerate() {
-        let binding_type = match codec {
+    let binding_types = quantized
+        .iter()
+        .enumerate()
+        .map(|(index, &codec)| match codec {
             None => operand_types.get(index).copied().unwrap_or(element_type),
             Some(_) => &byte_type,
-        };
+        })
+        .collect::<Vec<&str>>();
+    push_kernel_entry(
+        target,
+        source,
+        &binding_types,
+        epilogue_operand_count,
+        gather_count,
+        entry,
+        element_type,
+    );
+}
+
+/// The kernel head from `extern "C"` through `gid`, each input buffer `in{index}` declared in
+/// `binding_types[index]`.
+pub(crate) fn push_kernel_entry<Spelled: AsRef<str>>(
+    target: Target,
+    source: &mut String,
+    binding_types: &[Spelled],
+    epilogue_operand_count: usize,
+    gather_count: usize,
+    entry: &str,
+    element_type: &str,
+) {
+    source.push_str(&format!("extern \"C\" __global__ void {entry}(\n"));
+    for (index, binding_type) in binding_types.iter().enumerate() {
+        let binding_type = binding_type.as_ref();
         source.push_str(&format!(
             "    const {binding_type}* __restrict__ in{index},\n"
         ));
@@ -2859,7 +2886,7 @@ fn push_gather_fault_check(
     source.push_str(&format!("{indent}}}\n"));
 }
 
-fn push_gather_fetch(
+pub(crate) fn push_gather_fetch(
     source: &mut String,
     operand_index: usize,
     gather_slot: usize,
@@ -2960,7 +2987,12 @@ fn packed_run_name(quantized: &[Option<Codec>], format: &Codec) -> String {
 /// header amortization; see the module doc). A packed operand is read through
 /// [`crate::render::read`] over the accessor [`crate::render::element`] rendered
 /// in [`preamble`]; no format is named here.
-fn operand_read(target: Target, quantized: &[Option<Codec>], index: usize, offset: &str) -> String {
+pub(crate) fn operand_read(
+    target: Target,
+    quantized: &[Option<Codec>],
+    index: usize,
+    offset: &str,
+) -> String {
     match quantized.get(index).copied().flatten() {
         None => format!("in{index}[{offset}]"),
         Some(format) => crate::render::read(
@@ -3032,89 +3064,22 @@ fn render_elementwise(
     quantized: &[Option<Codec>],
     operand_types: &[&'static str],
 ) -> Result<String, EmitError> {
-    let word_c = word_c(&target)?;
-    let rank = resolved.extents.len();
-    let rank_len = rank.max(1);
-    let operand_count = resolved.operands().len();
-    let gather_count = gather_count(resolved);
-    let gather_slots = gather_slots(resolved);
+    word_c(&target)?;
     let element_type = type_token(target, resolved.node, resolved.dtype)?;
 
     let mut source = String::new();
     preamble(target, &mut source);
     push_packed_accessors(target, &mut source, quantized)?;
-
-    source.push_str("struct Uniforms {\n");
-    source.push_str(&format!("    {word_c} total_elements;\n"));
-    source.push_str(&format!("    {word_c} extents[{rank_len}];\n"));
-    source.push_str(&format!("    {word_c} operand_base[{operand_count}];\n"));
-    source.push_str(&format!(
-        "    {word_c} operand_strides[{operand_count}][{rank_len}];\n"
-    ));
-    push_gather_uniform_fields(&mut source, word_c, gather_count, rank_len);
-    source.push_str("};\n\n");
-
-    kernel_signature_with_operand_types(
-        target,
-        &mut source,
-        quantized,
-        0,
-        gather_count,
+    let kernel = crate::render::elementwise(
+        &Cuda { target },
+        resolved,
         entry,
-        element_type,
+        quantized,
         operand_types,
-    );
-    source.push_str("    if (gid >= u.total_elements) { return; }\n");
-
-    if rank > 0 {
-        source.push_str(&format!("    long long coord[{rank_len}];\n"));
-        source.push_str("    long long remaining = gid;\n");
-        for dim in (0..rank).rev() {
-            source.push_str(&format!(
-                "    coord[{dim}] = remaining % u.extents[{dim}]; remaining /= u.extents[{dim}];\n"
-            ));
-        }
-    }
-
-    for (index, gather_slot) in gather_slots.iter().enumerate() {
-        source.push_str(&format!(
-            "    long long off{index} = u.operand_base[{index}];\n"
-        ));
-        for dim in 0..rank {
-            source.push_str(&format!(
-                "    off{index} += coord[{dim}] * u.operand_strides[{index}][{dim}];\n"
-            ));
-        }
-        if let Some(slot) = gather_slot {
-            push_gather_fetch(
-                &mut source,
-                index,
-                *slot,
-                rank,
-                "coord",
-                &format!("off{index}"),
-            );
-        }
-    }
-
-    source.push_str(&format!(
-        "    {element_type} scratch[{}];\n",
-        operand_count.max(1)
-    ));
-    for (index, &codec) in quantized.iter().enumerate() {
-        let read = operand_read(target, quantized, index, &format!("off{index}"));
-        let read = match operand_types.get(index) {
-            Some(token) if codec.is_none() && *token != element_type => {
-                format!("({element_type}){read}")
-            }
-            _ => read,
-        };
-        source.push_str(&format!("    scratch[{index}] = {read};\n"));
-    }
-
-    let result = push_body_steps(&mut source, resolved.element_body(), "    ", element_type);
-    source.push_str(&format!("    out[gid] = {result};\n"));
-    source.push_str("}\n");
+        element_type,
+    )
+    .map_err(|refusal| EmitError::CudaLayoutRefused { refusal })?;
+    source.push_str(&kernel);
     Ok(finish_translation_unit(target, source))
 }
 
@@ -5933,6 +5898,7 @@ mod tests {
         let kernel = emit_cuda(&bound).expect("emit succeeds");
         assert!(kernel.source.contains("extern \"C\" __global__"));
         assert!(kernel.source.contains("tanhf("));
+        assert_elementwise_golden("dense", &kernel.source);
         assert_eq!(kernel.bindings.len(), 3);
         assert_eq!(kernel.grid.threads(), 8);
         assert!(kernel.grid.block_width().is_none());
@@ -6609,6 +6575,7 @@ mod tests {
     fn gather_emits_fault_buffer_and_atomic_exchange_check() {
         let bound = embedding_lookup_op(50_000, 8, 4);
         let kernel = emit_cuda(&bound).expect("emit succeeds");
+        assert_elementwise_golden("gathered", &kernel.source);
         assert!(
             kernel
                 .source
@@ -7071,6 +7038,7 @@ mod tests {
     fn q4k_operand_emits_q4k_element_read() {
         let bound = packed_elementwise_op(Codec::Q4K, Q4K_BLOCK_BYTES, Q4K_BLOCK_ELEMENTS);
         let kernel = emit_cuda(&bound).expect("emit succeeds");
+        assert_elementwise_golden("packed", &kernel.source);
         assert!(kernel.source.contains("packed_element_0(in0"));
         assert!(kernel.source.contains(&format!("* {Q4K_BLOCK_BYTES}")));
     }
@@ -8238,6 +8206,7 @@ mod tests {
         let kernel = emit_cuda(&bound).expect("emit succeeds");
         assert!(kernel.source.contains("#include <cuda_fp16.h>"));
         assert!(kernel.source.contains("__half"));
+        assert_elementwise_golden("narrow", &kernel.source);
     }
 
     #[test]
@@ -8263,6 +8232,7 @@ mod tests {
             &executes(&Target::CUDA),
         )
         .expect("a mixed-dtype operand converts instead of being refused");
+        assert_elementwise_golden("mixed_operand_dtype", &kernel.source);
 
         assert!(
             kernel
@@ -8769,6 +8739,75 @@ mod tests {
                 .source
                 .contains("(long long)blockIdx.x * (long long)blockDim.x")
         );
+    }
+
+    fn elementwise_golden_program(shape: Vec<u32>, body: ScalarOp, maps: Vec<Vec<u16>>) -> BoundOp {
+        let dtype = elementwise_tanh_op(1).dtype;
+        let rank = shape.len() as u16;
+        let mut program = Vec::new();
+        let operands = maps
+            .iter()
+            .map(|axes| {
+                let input = append(
+                    &mut program,
+                    Op::Input {
+                        dtype,
+                        shape: axes
+                            .iter()
+                            .map(|axis| Extent::Static(shape[*axis as usize]))
+                            .collect(),
+                        name: None,
+                    },
+                );
+                (input, IndexMap::Affine(map::projection(rank, axes)))
+            })
+            .collect();
+        append(
+            &mut program,
+            Op::Elementwise {
+                dtype,
+                body,
+                operands,
+                name: None,
+            },
+        );
+        let shapes = infer(&program, &[]).expect("infer succeeds");
+        bind(
+            &program,
+            &shapes,
+            &[NodeId((program.len() - 1) as u32)],
+            proxima_numeric::NumericPolicy::default(),
+        )
+        .expect("bind succeeds")
+        .into_iter()
+        .next()
+        .expect("one bound op")
+    }
+
+    /// pins the full elementwise kernel text recorded from the renderer before it moved to
+    /// `render::elementwise`
+    fn assert_elementwise_golden(name: &str, source: &str) {
+        let path = alloc::format!(
+            "{}/src/cuda_elementwise_golden/{name}.cu",
+            env!("CARGO_MANIFEST_DIR")
+        );
+        let recorded = std::fs::read_to_string(&path).expect("the recorded golden exists");
+        assert_eq!(source, recorded, "{name} elementwise text drifted");
+    }
+
+    #[test]
+    fn a_rank_zero_elementwise_kernel_text_is_pinned() {
+        let bound = elementwise_golden_program(vec![], ScalarOp::Tanh, vec![vec![]]);
+        let kernel = emit_cuda(&bound).expect("rank zero emits");
+        assert_elementwise_golden("rank_zero", &kernel.source);
+    }
+
+    #[test]
+    fn a_transposed_strided_elementwise_kernel_text_is_pinned() {
+        let bound =
+            elementwise_golden_program(vec![3, 5], ScalarOp::Add, vec![vec![0, 1], vec![1, 0]]);
+        let kernel = emit_cuda(&bound).expect("strided emits");
+        assert_elementwise_golden("strided_transpose_add", &kernel.source);
     }
 }
 

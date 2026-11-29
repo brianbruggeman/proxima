@@ -11,6 +11,7 @@
 mod block;
 mod dialect;
 mod dot;
+mod elementwise;
 mod hardware;
 mod layout;
 mod refusal;
@@ -38,6 +39,7 @@ pub use block::{
 };
 pub use dialect::{Dialect, Intrinsic};
 pub use dot::dot_tile;
+pub use elementwise::elementwise;
 pub(crate) use hardware::HARDWARE_COUNT;
 pub use hardware::{HardwareScalar, hardware_facts};
 pub use layout::{load, store, store_nan_branch, unpack};

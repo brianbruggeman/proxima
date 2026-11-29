@@ -8,7 +8,10 @@
 use alloc::borrow::Cow;
 use alloc::string::String;
 
+use proxima_tensor::ComposedBody;
+
 use super::hardware::HardwareScalar;
+use crate::lowering::Codec;
 
 /// An operation every dialect spells with its own intrinsic name.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -74,4 +77,73 @@ pub trait Dialect {
     /// A module-scope constant table named `name` of `element` entries, runtime-indexable from
     /// every function after it; each entry is already a literal of `element`.
     fn table(&self, element: &str, name: &str, entries: &[String]) -> String;
+
+    /// The signed integer type coordinates, offsets and uniform words are held in, or `None` when
+    /// the dialect has not moved to the shared elementwise body ([`crate::render::elementwise`]).
+    /// The methods below carry the same default: each is `None` until a dialect spells it.
+    fn index(&self) -> Option<Cow<'static, str>> {
+        None
+    }
+    /// A declaration of `name` as an array of `ty` over `dims` (a scalar when `dims` is empty),
+    /// with no indent and its terminator.
+    fn array(&self, _ty: &str, _name: &str, _dims: &[usize]) -> Option<String> {
+        None
+    }
+    /// The uniforms struct holding `fields`, each already a declaration from [`Dialect::array`].
+    fn uniforms(&self, _fields: &[String]) -> Option<String> {
+        None
+    }
+    /// Everything from the kernel's name through the declaration of `gid`, newline terminated:
+    /// `inputs[index]` is the element type of the buffer bound at `index`, `gathers` the number of
+    /// gather index buffers.
+    fn kernel_entry(
+        &self,
+        _entry: &str,
+        _element_type: &str,
+        _inputs: &[String],
+        _gathers: usize,
+    ) -> Option<String> {
+        None
+    }
+    /// A statement that returns from the kernel when `condition` holds, with no indent.
+    fn guard_return(&self, _condition: &str) -> Option<String> {
+        None
+    }
+    /// The statements that fetch gathered operand `operand` from gather slot `slot` over `rank`
+    /// coordinates `coordinates[..]` and add the fetched row to the offset `offset`, each indented
+    /// one level and newline terminated.
+    fn gather_fetch(
+        &self,
+        _operand: usize,
+        _slot: usize,
+        _rank: usize,
+        _coordinates: &str,
+        _offset: &str,
+    ) -> Option<String> {
+        None
+    }
+    /// The expression reading operand `index` of `quantized` at element offset `offset`.
+    fn operand_read(
+        &self,
+        _quantized: &[Option<Codec>],
+        _index: usize,
+        _offset: &str,
+    ) -> Option<String> {
+        None
+    }
+    /// Append the declarations of `body`'s steps to `source`, each indented by `indent`, and return
+    /// the expression holding the body's result.
+    fn body_steps(
+        &self,
+        _source: &mut String,
+        _body: &ComposedBody,
+        _indent: &str,
+        _element_type: &str,
+    ) -> Option<String> {
+        None
+    }
+    /// The store of `value` to this lane's output element and the end of the kernel.
+    fn finish(&self, _value: &str) -> Option<String> {
+        None
+    }
 }
