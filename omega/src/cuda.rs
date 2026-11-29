@@ -332,9 +332,14 @@ pub(crate) fn emit_on_target(
     grant: &Executes,
 ) -> Result<CudaKernel, EmitError> {
     validate(resolved)?;
-    if let Some(grouped) =
-        grouped_kernel(target, resolved, numeric_policy, device, operand_dtypes, grant)?
-    {
+    if let Some(grouped) = grouped_kernel(
+        target,
+        resolved,
+        numeric_policy,
+        device,
+        operand_dtypes,
+        grant,
+    )? {
         return Ok(grouped);
     }
     let quantized = resolved.operand_formats().collect::<Vec<_>>();
@@ -461,8 +466,14 @@ fn grouped_kernel(
     if !grant.forms.contains(Form::GroupedContraction) {
         return Ok(None);
     }
-    let Some(([prepass, mut grouped], words)) =
-        emit_grouped_on_target(target, resolved, numeric_policy, device, operand_dtypes, grant)?
+    let Some(([prepass, mut grouped], words)) = emit_grouped_on_target(
+        target,
+        resolved,
+        numeric_policy,
+        device,
+        operand_dtypes,
+        grant,
+    )?
     else {
         return Ok(None);
     };
@@ -513,7 +524,8 @@ pub(crate) fn emit_grouped_on_target(
     }
     validate(resolved)?;
     let quantized = resolved.operand_formats().collect::<Vec<_>>();
-    let input = crate::bind_plan::routed_contraction_input(resolved, operand_dtypes, numeric_policy);
+    let input =
+        crate::bind_plan::routed_contraction_input(resolved, operand_dtypes, numeric_policy);
     let Some(plan) = grouped_gemm_plan(target, resolved, &quantized, numeric_policy, grant) else {
         return Ok(None);
     };
@@ -521,8 +533,11 @@ pub(crate) fn emit_grouped_on_target(
         // CUDA grouped kernels read f32 storage. Both floating MMA components then
         // stage through half, and the split cannot recover an overflowing high part.
         let storage = device_scalar(DType::Layout(input.source()));
-        let staged = target.mma_operand_codec().and_then(|codec| codec.to_dtype());
-        let staging_admitted = matches!(staged, Some(DType::Layout(layout)) if input.accepts(layout));
+        let staged = target
+            .mma_operand_codec()
+            .and_then(|codec| codec.to_dtype());
+        let staging_admitted =
+            matches!(staged, Some(DType::Layout(layout)) if input.accepts(layout));
         if !storage.is_some_and(|scalar| scalar.class == DeviceClass::Word)
             || (plan.gemm.int8.is_none() && !staging_admitted)
         {
@@ -943,7 +958,15 @@ pub(crate) fn refit_kernel_on_target(
         *kernel = emit_on_target(target, new, numeric_policy, device, operand_dtypes, grant)?;
         return Ok(false);
     }
-    refit_extent_fields_in_place(target, kernel, new, numeric_policy, device, operand_dtypes, grant)?;
+    refit_extent_fields_in_place(
+        target,
+        kernel,
+        new,
+        numeric_policy,
+        device,
+        operand_dtypes,
+        grant,
+    )?;
     Ok(true)
 }
 
@@ -979,7 +1002,9 @@ pub(crate) fn refit_grid_on_target(
     operand_dtypes: &OperandDtypes,
     grant: &Executes,
 ) -> Result<(), EmitError> {
-    if let Some(grouped) = grouped_kernel(target, new, numeric_policy, device, operand_dtypes, grant)? {
+    if let Some(grouped) =
+        grouped_kernel(target, new, numeric_policy, device, operand_dtypes, grant)?
+    {
         *kernel = grouped;
         return Ok(());
     }
@@ -1202,7 +1227,9 @@ fn refit_extent_fields_in_place(
     operand_dtypes: &OperandDtypes,
     grant: &Executes,
 ) -> Result<(), EmitError> {
-    if let Some(grouped) = grouped_kernel(target, bound, numeric_policy, device, operand_dtypes, grant)? {
+    if let Some(grouped) =
+        grouped_kernel(target, bound, numeric_policy, device, operand_dtypes, grant)?
+    {
         *kernel = grouped;
         return Ok(());
     }
@@ -5529,14 +5556,7 @@ mod tests {
     }
 
     fn attention_op_with(kind: BoundOpKind) -> BoundOp {
-        BoundOp {
-            node: NodeId(9),
-            dtype: DType::FLOAT32,
-            extents: vec![1, 1, 8, 256],
-            kind,
-            reduce_admits_tree: false,
-            reduce_folds_as_tree: false,
-        }
+        BoundOp::new(NodeId(9), DType::FLOAT32, vec![1, 1, 8, 256], kind)
     }
 
     #[test]
@@ -5977,11 +5997,11 @@ mod tests {
                 .map(|index| NodeId(start + index))
                 .collect()
         };
-        BoundOp {
-            node: NodeId(100),
-            dtype: DType::FLOAT32,
-            extents: vec![5],
-            kind: BoundOpKind::MoeTopK {
+        BoundOp::new(
+            NodeId(100),
+            DType::FLOAT32,
+            vec![5],
+            BoundOpKind::MoeTopK {
                 operands: vec![(
                     NodeId(1),
                     Layout {
@@ -5999,9 +6019,7 @@ mod tests {
                 weight_total: NodeId(300),
                 stacked: stacked.then_some((NodeId(400), NodeId(401))),
             },
-            reduce_admits_tree: false,
-            reduce_folds_as_tree: false,
-        }
+        )
     }
 
     #[test]
@@ -6326,11 +6344,11 @@ mod tests {
         let layout = BlockLayout::Q8_1;
         let width = 512_usize;
         let bytes = (width / usize::from(layout.elements) * usize::from(layout.block_bytes)) as u64;
-        BoundOp {
-            node: NodeId(1),
-            dtype: DType::UINT8,
-            extents: vec![3, bytes],
-            kind: BoundOpKind::BlockQuantize {
+        BoundOp::new(
+            NodeId(1),
+            DType::UINT8,
+            vec![3, bytes],
+            BoundOpKind::BlockQuantize {
                 operands: vec![(
                     NodeId(0),
                     Layout {
@@ -6343,9 +6361,7 @@ mod tests {
                 layout: Box::new(layout),
                 arithmetic: ScaleArithmetic::Quotient,
             },
-            reduce_admits_tree: false,
-            reduce_folds_as_tree: false,
-        }
+        )
     }
 
     #[test]
@@ -7533,8 +7549,11 @@ mod tests {
         let bound = stacked_expert_op(8, 128, 512, slots);
         for codec in grouped_codecs() {
             let bound = reading_packed(bound.clone(), bound.operands()[0].0, codec);
-            let kernel = emit_cuda_with_policy(&bound, NumericPolicy::llama_relaxed().with_input_rounding(true))
-                .expect("emit succeeds");
+            let kernel = emit_cuda_with_policy(
+                &bound,
+                NumericPolicy::llama_relaxed().with_input_rounding(true),
+            )
+            .expect("emit succeeds");
             let (pair, words) = grouped_pair(&bound, codec).expect("the grouped form is taken");
             assert_eq!(kernel.entry, pair[1].entry);
             assert_eq!(kernel.route_compaction_words, words);

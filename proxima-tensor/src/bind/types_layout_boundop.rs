@@ -787,6 +787,20 @@ impl BoundOpKind {
 pub(super) static EMPTY_BODY: ComposedBody = ComposedBody { steps: Vec::new() };
 
 impl BoundOp {
+    /// An unlowered op: both reduce decisions `false`, the serial fold in the reference order,
+    /// until `lower` writes them.
+    #[must_use]
+    pub fn new(node: NodeId, dtype: DType, extents: Vec<u64>, kind: BoundOpKind) -> Self {
+        Self {
+            node,
+            dtype,
+            extents,
+            kind,
+            reduce_admits_tree: false,
+            reduce_folds_as_tree: false,
+        }
+    }
+
     /// The element count of this op's output buffer, in the op's own
     /// [`Self::dtype`] elements. The one definition every backend executor
     /// reads (CPU, Metal, CUDA, HIP, wgpu); none recomputes it.
@@ -1246,12 +1260,9 @@ impl BoundOp {
         };
 
         BoundOp {
-            node: self.node,
-            dtype: self.dtype,
-            extents,
-            kind,
             reduce_admits_tree: self.reduce_admits_tree,
             reduce_folds_as_tree: self.reduce_folds_as_tree,
+            ..BoundOp::new(self.node, self.dtype, extents, kind)
         }
     }
 }
@@ -1472,11 +1483,11 @@ mod output_len_tests {
 
     #[test]
     fn cached_attention_is_rows_by_heads_by_groups_by_head_dim() {
-        let attention = BoundOp {
-            node: NodeId(0),
-            dtype: DType::FLOAT32,
-            extents: vec![2, 3, 4, 8],
-            kind: BoundOpKind::CachedAttention {
+        let attention = BoundOp::new(
+            NodeId(0),
+            DType::FLOAT32,
+            vec![2, 3, 4, 8],
+            BoundOpKind::CachedAttention {
                 operands: Vec::new(),
                 query_rows: 2,
                 cached_key_rows: 5,
@@ -1492,9 +1503,7 @@ mod output_len_tests {
                 attention_sink: false,
                 planes: crate::bind::ScorePlanes::Paired,
             },
-            reduce_admits_tree: false,
-            reduce_folds_as_tree: false,
-        };
+        );
         assert_eq!(attention.output_len(), 2 * 3 * 4 * 8);
     }
 
@@ -1503,11 +1512,11 @@ mod output_len_tests {
         let layout = BlockLayout::Q8_1;
         let blocks_per_row = 4_u64;
         let bytes = blocks_per_row * u64::from(layout.block_bytes);
-        let quantize = BoundOp {
-            node: NodeId(1),
-            dtype: DType::UINT8,
-            extents: vec![3, bytes],
-            kind: BoundOpKind::BlockQuantize {
+        let quantize = BoundOp::new(
+            NodeId(1),
+            DType::UINT8,
+            vec![3, bytes],
+            BoundOpKind::BlockQuantize {
                 operands: vec![(
                     NodeId(0),
                     Layout {
@@ -1522,9 +1531,7 @@ mod output_len_tests {
                 layout: Box::new(layout),
                 arithmetic: ScaleArithmetic::Quotient,
             },
-            reduce_admits_tree: false,
-            reduce_folds_as_tree: false,
-        };
+        );
         assert_eq!(
             quantize.output_len(),
             3 * 4 * usize::from(layout.block_bytes)

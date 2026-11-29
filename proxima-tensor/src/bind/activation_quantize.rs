@@ -85,18 +85,16 @@ pub fn quantize_op(
     layout.strides.clear();
     layout.strides.extend([depth as i64, 1]);
     let bytes = depth / u64::from(held.elements) * u64::from(held.block_bytes);
-    BoundOp {
-        node: derived,
-        dtype: DType::UINT8,
-        extents: vec![tokens, bytes],
-        kind: BoundOpKind::BlockQuantize {
+    BoundOp::new(
+        derived,
+        DType::UINT8,
+        vec![tokens, bytes],
+        BoundOpKind::BlockQuantize {
             operands: vec![(activation, layout, None, None)],
             layout: Box::new(*held),
             arithmetic,
         },
-        reduce_admits_tree: false,
-        reduce_folds_as_tree: false,
-    }
+    )
 }
 
 /// Points operand `slot` of a reduce at `derived`.

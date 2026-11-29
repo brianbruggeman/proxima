@@ -545,14 +545,7 @@ mod tests {
     use crate::shape::infer;
 
     fn scalar_op(kind: BoundOpKind) -> BoundOp {
-        BoundOp {
-            node: NodeId(0),
-            dtype: DType::FLOAT32,
-            extents: Vec::new(),
-            kind,
-            reduce_admits_tree: false,
-            reduce_folds_as_tree: false,
-        }
+        BoundOp::new(NodeId(0), DType::FLOAT32, Vec::new(), kind)
     }
 
     fn bound_reduce(keep: Keep) -> BoundOp {

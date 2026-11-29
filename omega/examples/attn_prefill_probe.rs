@@ -100,16 +100,16 @@ mod imp {
                 base: 0,
                 strides: vec![1_i64].into(),
             };
-            BoundOp {
-                node: NodeId(9),
-                dtype: DType::FLOAT32,
-                extents: vec![
+            BoundOp::new(
+                NodeId(9),
+                DType::FLOAT32,
+                vec![
                     self.rows as u64,
                     self.kv_heads as u64,
                     self.groups as u64,
                     self.head_dim as u64,
                 ],
-                kind: BoundOpKind::CachedAttention {
+                BoundOpKind::CachedAttention {
                     operands: (0..9)
                         .map(|index| (NodeId(index), layout.clone(), None, None))
                         .collect(),
@@ -127,9 +127,7 @@ mod imp {
                     attention_sink: false,
                     planes: proxima_tensor::bind::ScorePlanes::Paired,
                 },
-                reduce_admits_tree: false,
-                reduce_folds_as_tree: false,
-            }
+            )
         }
     }
 

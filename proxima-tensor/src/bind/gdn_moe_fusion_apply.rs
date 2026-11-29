@@ -801,11 +801,11 @@ pub(super) fn gated_delta_net_candidates(
         } else {
             (1, kv_heads)
         };
-        let fused = BoundOp {
-            node: output,
-            dtype: DType::FLOAT32,
-            extents: shapes.of(output).to_vec(),
-            kind: BoundOpKind::GatedDeltaNet {
+        let fused = BoundOp::new(
+            output,
+            DType::FLOAT32,
+            shapes.of(output).to_vec(),
+            BoundOpKind::GatedDeltaNet {
                 operands,
                 n_tokens: 1,
                 kv_heads,
@@ -817,9 +817,7 @@ pub(super) fn gated_delta_net_candidates(
                 inv_sqrt_key_dim: found.inv_sqrt_key_dim,
                 state_out: found.state_out,
             },
-            reduce_admits_tree: false,
-            reduce_folds_as_tree: false,
-        };
+        );
         candidates.push((fused, found.absorbed));
     }
     candidates
@@ -1366,11 +1364,11 @@ pub(super) fn moe_topk_candidates(
             continue;
         }
         let top_k = found.routes.len() as u64;
-        let fused = BoundOp {
-            node: route0,
-            dtype: found.route_dtype,
-            extents: shapes.of(route0).to_vec(),
-            kind: BoundOpKind::MoeTopK {
+        let fused = BoundOp::new(
+            route0,
+            found.route_dtype,
+            shapes.of(route0).to_vec(),
+            BoundOpKind::MoeTopK {
                 operands,
                 weighting: found.weighting,
                 expert_count: found.expert_count,
@@ -1380,9 +1378,7 @@ pub(super) fn moe_topk_candidates(
                 weight_total: found.weight_total,
                 stacked: found.stacked,
             },
-            reduce_admits_tree: false,
-            reduce_folds_as_tree: false,
-        };
+        );
         candidates.push((fused, found.absorbed));
     }
     candidates

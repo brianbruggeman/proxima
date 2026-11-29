@@ -1416,11 +1416,11 @@ pub(super) mod pack_uniforms_byte_len_tests {
     #[cfg(feature = "metal-attn-split-decode")]
     #[test]
     fn decode_split_uniforms_carry_the_bind_time_counts_and_match_the_byte_len() {
-        let bound = BoundOp {
-            node: NodeId(9),
-            dtype: DType::FLOAT32,
-            extents: vec![1, 1, 8, 256],
-            kind: BoundOpKind::CachedAttention {
+        let bound = BoundOp::new(
+            NodeId(9),
+            DType::FLOAT32,
+            vec![1, 1, 8, 256],
+            BoundOpKind::CachedAttention {
                 operands: (0..9)
                     .map(|index| {
                         (
@@ -1448,9 +1448,7 @@ pub(super) mod pack_uniforms_byte_len_tests {
                 attention_sink: false,
                 planes: proxima_tensor::bind::ScorePlanes::Paired,
             },
-            reduce_admits_tree: false,
-            reduce_folds_as_tree: false,
-        };
+        );
         let policy = NumericPolicy::llama_relaxed();
 
         let packed = pack_uniforms(&bound, policy, &EmitKnobs::default()).expect("packs uniforms");
@@ -1477,11 +1475,11 @@ pub(super) mod pack_uniforms_byte_len_tests {
     #[cfg(feature = "metal-attn-split-rows")]
     #[test]
     fn row_tiled_uniforms_carry_the_row_head_count_and_the_split_count_and_match_the_byte_len() {
-        let mut bound = BoundOp {
-            node: NodeId(9),
-            dtype: DType::FLOAT32,
-            extents: vec![5, 1, 8, 256],
-            kind: BoundOpKind::CachedAttention {
+        let mut bound = BoundOp::new(
+            NodeId(9),
+            DType::FLOAT32,
+            vec![5, 1, 8, 256],
+            BoundOpKind::CachedAttention {
                 operands: (0..9)
                     .map(|index| {
                         (
@@ -1509,9 +1507,7 @@ pub(super) mod pack_uniforms_byte_len_tests {
                 attention_sink: false,
                 planes: proxima_tensor::bind::ScorePlanes::Paired,
             },
-            reduce_admits_tree: false,
-            reduce_folds_as_tree: false,
-        };
+        );
         let policy = NumericPolicy::llama_relaxed();
 
         let packed = pack_uniforms(&bound, policy, &EmitKnobs::default()).expect("packs uniforms");

@@ -750,11 +750,11 @@ mod tests {
     }
 
     fn reduce(wiring: &Wiring) -> BoundOp {
-        BoundOp {
-            node: NodeId(2),
-            dtype: DType::FLOAT32,
-            extents: vec![TOKENS as u64, ROWS as u64, DEPTH as u64],
-            kind: BoundOpKind::Reduce {
+        BoundOp::new(
+            NodeId(2),
+            DType::FLOAT32,
+            vec![TOKENS as u64, ROWS as u64, DEPTH as u64],
+            BoundOpKind::Reduce {
                 element_body: ComposedBody {
                     steps: vec![BodyStep {
                         op: ScalarOp::Multiply,
@@ -781,9 +781,7 @@ mod tests {
                 epilogue_broadcast_axes: smallvec::smallvec![],
                 accumulator: DType::FLOAT32,
             },
-            reduce_admits_tree: false,
-            reduce_folds_as_tree: false,
-        }
+        )
     }
 
     fn run(wiring: &Wiring) -> (Result<bool, TensorError>, Vec<f32>, Result<(), TensorError>) {
@@ -899,11 +897,11 @@ mod tests {
 
     fn quantizer() -> BoundOp {
         let bytes = (DEPTH / 32 * 36) as u64;
-        BoundOp {
-            node: NodeId(1),
-            dtype: DType::UINT8,
-            extents: vec![TOKENS as u64, bytes],
-            kind: BoundOpKind::BlockQuantize {
+        BoundOp::new(
+            NodeId(1),
+            DType::UINT8,
+            vec![TOKENS as u64, bytes],
+            BoundOpKind::BlockQuantize {
                 operands: vec![(
                     NodeId(3),
                     Layout {
@@ -916,9 +914,7 @@ mod tests {
                 layout: Box::new(BlockLayout::Q8_1),
                 arithmetic: ScaleArithmetic::Quotient,
             },
-            reduce_admits_tree: false,
-            reduce_folds_as_tree: false,
-        }
+        )
     }
 
     fn interpreter_buffers() -> Vec<Option<Vec<f32>>> {

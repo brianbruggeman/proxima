@@ -29,11 +29,11 @@ pub fn attention_op(
     new_key_rows: u64,
     cached_lower_inclusive: i64,
 ) -> BoundOp {
-    BoundOp {
-        node: NodeId(operand_count),
-        dtype: DType::FLOAT32,
-        extents: vec![1, 1, groups, head_dim],
-        kind: BoundOpKind::CachedAttention {
+    BoundOp::new(
+        NodeId(operand_count),
+        DType::FLOAT32,
+        vec![1, 1, groups, head_dim],
+        BoundOpKind::CachedAttention {
             operands: (0..operand_count)
                 .map(|index| {
                     (
@@ -61,9 +61,7 @@ pub fn attention_op(
             attention_sink: false,
             planes: proxima_tensor::bind::ScorePlanes::Paired,
         },
-        reduce_admits_tree: false,
-        reduce_folds_as_tree: false,
-    }
+    )
 }
 
 /// [`attention_op`] at `rows` new query rows with one new key per row, the
@@ -233,11 +231,11 @@ pub fn softmax_weights_op(cached_key_rows: u64) -> BoundOp {
         base: 0,
         strides: strides.into(),
     };
-    BoundOp {
-        node: NodeId(10),
-        dtype: DType::FLOAT32,
-        extents: vec![1, cached_key_rows, 1, 8],
-        kind: BoundOpKind::CachedSoftmaxWeights {
+    BoundOp::new(
+        NodeId(10),
+        DType::FLOAT32,
+        vec![1, cached_key_rows, 1, 8],
+        BoundOpKind::CachedSoftmaxWeights {
             operands: vec![
                 (NodeId(0), layout(&[8, 1]), None, None),
                 (NodeId(1), layout(&[1]), None, None),
@@ -252,9 +250,7 @@ pub fn softmax_weights_op(cached_key_rows: u64) -> BoundOp {
             attention_rows: 8,
             head_dim: 256,
         },
-        reduce_admits_tree: false,
-        reduce_folds_as_tree: false,
-    }
+    )
 }
 
 #[cfg(feature = "metal-wide-cooperative-reduce")]

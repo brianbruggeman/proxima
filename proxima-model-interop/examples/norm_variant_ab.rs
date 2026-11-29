@@ -144,11 +144,11 @@ fn parse_attention_variant(value: &str) -> Result<AttentionVariant, String> {
 fn granite_dispatch_manifest(
     variant: AttentionVariant,
 ) -> Result<AttentionDispatchManifest, String> {
-    let operation = BoundOp {
-        node: NodeId(9),
-        dtype: DType::FLOAT32,
-        extents: vec![1000, 8, 2, 64],
-        kind: BoundOpKind::CachedAttention {
+    let operation = BoundOp::new(
+        NodeId(9),
+        DType::FLOAT32,
+        vec![1000, 8, 2, 64],
+        BoundOpKind::CachedAttention {
             operands: (0..9)
                 .map(|index| {
                     (
@@ -176,9 +176,7 @@ fn granite_dispatch_manifest(
             attention_sink: false,
             planes: proxima_tensor::bind::ScorePlanes::Paired,
         },
-        reduce_admits_tree: false,
-        reduce_folds_as_tree: false,
-    };
+    );
     let codec = variant
         .kv_storage
         .filter(|storage| *storage != omega::Codec::default());

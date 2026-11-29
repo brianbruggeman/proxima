@@ -23,11 +23,11 @@ fn decode_attention(head_dim: u64, cached_key_rows: u64, lower: i64) -> BoundOp 
         base: 0,
         strides: vec![1_i64].into(),
     };
-    BoundOp {
-        node: NodeId(9),
-        dtype: DType::FLOAT32,
-        extents: vec![1, 1, 8, head_dim],
-        kind: BoundOpKind::CachedAttention {
+    BoundOp::new(
+        NodeId(9),
+        DType::FLOAT32,
+        vec![1, 1, 8, head_dim],
+        BoundOpKind::CachedAttention {
             operands: (0..9)
                 .map(|index| (NodeId(index), layout.clone(), None, None))
                 .collect(),
@@ -45,9 +45,7 @@ fn decode_attention(head_dim: u64, cached_key_rows: u64, lower: i64) -> BoundOp 
             attention_sink: false,
             planes: proxima_tensor::bind::ScorePlanes::Paired,
         },
-        reduce_admits_tree: false,
-        reduce_folds_as_tree: false,
-    }
+    )
 }
 
 fn compile(label: &str, kernel: &Kernel) {

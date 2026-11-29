@@ -485,25 +485,27 @@ pub(crate) fn round_zero_reduce_bound(resolved: &BoundOp) -> BoundOp {
         unreachable!("round_zero_reduce_bound is only called for a RoundBatchedReduce fold")
     };
     BoundOp {
-        node: resolved.node,
-        dtype: resolved.dtype,
-        extents: resolved.extents.clone(),
         reduce_admits_tree: resolved.reduce_admits_tree,
         reduce_folds_as_tree: resolved.reduce_folds_as_tree,
-        kind: BoundOpKind::Reduce {
-            element_body: element_body.clone(),
-            reduce_op: *reduce_op,
-            init: *init,
-            keep: *keep,
-            operands: operands.clone(),
-            output_axes: output_axes.clone(),
-            out_layout: out_layout.clone(),
-            out_scatter: out_scatter.clone(),
-            epilogue_body: epilogue_body.clone(),
-            epilogue_operands: epilogue_operands.clone(),
-            epilogue_broadcast_axes: epilogue_broadcast_axes.clone(),
-            accumulator: resolved.dtype,
-        },
+        ..BoundOp::new(
+            resolved.node,
+            resolved.dtype,
+            resolved.extents.clone(),
+            BoundOpKind::Reduce {
+                element_body: element_body.clone(),
+                reduce_op: *reduce_op,
+                init: *init,
+                keep: *keep,
+                operands: operands.clone(),
+                output_axes: output_axes.clone(),
+                out_layout: out_layout.clone(),
+                out_scatter: out_scatter.clone(),
+                epilogue_body: epilogue_body.clone(),
+                epilogue_operands: epilogue_operands.clone(),
+                epilogue_broadcast_axes: epilogue_broadcast_axes.clone(),
+                accumulator: resolved.dtype,
+            },
+        )
     }
 }
 
@@ -1932,15 +1934,14 @@ pub(super) fn metal_specialization(
     row_schedule: AttentionRowSchedule,
 ) -> crate::identity::MetalOnlyExtras {
     let quantized = resolved.operand_formats().collect::<Vec<_>>();
-    let grouped_gemm_formats = crate::bind_plan::routed_contraction_input(
-        resolved, &knobs.operand_dtypes, numeric_policy,
-    )
-    .and_then(|(_, input)| {
-        let token = device_scalar_token(DType::Layout(input.source()))?;
-        let stored = layout_render::hardware_scalar_layout(token)?;
-        Some(knobs.grouped_gemm_formats_for(input.with_storage_layout(stored)))
-    })
-    .unwrap_or_default();
+    let grouped_gemm_formats =
+        crate::bind_plan::routed_contraction_input(resolved, &knobs.operand_dtypes, numeric_policy)
+            .and_then(|(_, input)| {
+                let token = device_scalar_token(DType::Layout(input.source()))?;
+                let stored = layout_render::hardware_scalar_layout(token)?;
+                Some(knobs.grouped_gemm_formats_for(input.with_storage_layout(stored)))
+            })
+            .unwrap_or_default();
     let reduction_literal = match &resolved.kind {
         BoundOpKind::Reduce { output_axes, .. } => {
             reduction_literal_value(resolved, &quantized, output_axes, knobs)
@@ -3196,14 +3197,17 @@ pub(super) fn classify_packed_row_block(
     quantized: &[Option<Codec>],
     knobs: &EmitKnobs,
 ) -> Result<PackedRowBlock, PackedRowBlockRejection> {
-    let block = classify_packed_row_block_with(resolved, quantized, false, row_block_extent_multiple)?;
+    let block =
+        classify_packed_row_block_with(resolved, quantized, false, row_block_extent_multiple)?;
     if let Some(slot) = crate::bind_plan::routed_product_activation(resolved)
         && device_scalar_token(knobs.operand_dtype(resolved.operands()[slot].0, resolved.dtype))
             != layout_render::hardware_word().map(|word| word.scalar)
     {
         return Err(PackedRowBlockRejection::NarrowActivation);
     }
-    if matches!(block.codec, Codec::Levels(_)) && packed_row_block_token_total(&block, &resolved.extents) > 1 {
+    if matches!(block.codec, Codec::Levels(_))
+        && packed_row_block_token_total(&block, &resolved.extents) > 1
+    {
         return Err(PackedRowBlockRejection::MultiRowBodyMissing);
     }
     if matches!(block.codec, Codec::Levels(_)) && !level_row_body_rendered(resolved, &block) {

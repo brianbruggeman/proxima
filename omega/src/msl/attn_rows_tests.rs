@@ -854,11 +854,11 @@ fn softmax_weights_rows_op(rows: u64, cached_key_rows: u64) -> BoundOp {
         base: 0,
         strides: strides.into(),
     };
-    BoundOp {
-        node: NodeId(10),
-        dtype: DType::FLOAT32,
-        extents: vec![rows, cached_key_rows, 1, 8],
-        kind: BoundOpKind::CachedSoftmaxWeights {
+    BoundOp::new(
+        NodeId(10),
+        DType::FLOAT32,
+        vec![rows, cached_key_rows, 1, 8],
+        BoundOpKind::CachedSoftmaxWeights {
             operands: vec![
                 (
                     NodeId(0),
@@ -878,9 +878,7 @@ fn softmax_weights_rows_op(rows: u64, cached_key_rows: u64) -> BoundOp {
             attention_rows: rows * 8,
             head_dim: 256,
         },
-        reduce_admits_tree: false,
-        reduce_folds_as_tree: false,
-    }
+    )
 }
 
 #[cfg(feature = "metal-wide-cooperative-reduce")]

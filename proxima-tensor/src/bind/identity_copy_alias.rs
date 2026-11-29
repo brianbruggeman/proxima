@@ -41,10 +41,7 @@ fn identity_copy_source(bound: &BoundOp, program: &[Op]) -> Option<(NodeId, i64)
     Some((*source, source_layout.base))
 }
 
-fn rewrite_read_sources(
-    operands: &mut [BoundOperand],
-    alias_of: &BTreeMap<NodeId, (NodeId, i64)>,
-) {
+fn rewrite_read_sources(operands: &mut [BoundOperand], alias_of: &BTreeMap<NodeId, (NodeId, i64)>) {
     for entry in operands.iter_mut() {
         if let Some((source, source_base)) = alias_of.get(&entry.0) {
             entry.0 = *source;
@@ -174,13 +171,11 @@ mod tests {
     use super::*;
 
     fn identity_op(node: u32, source: u32) -> BoundOp {
-        BoundOp {
-            node: NodeId(node),
-            dtype: DType::FLOAT32,
-            extents: alloc::vec![4],
-            reduce_admits_tree: false,
-            reduce_folds_as_tree: false,
-            kind: BoundOpKind::Elementwise {
+        BoundOp::new(
+            NodeId(node),
+            DType::FLOAT32,
+            alloc::vec![4],
+            BoundOpKind::Elementwise {
                 body: ComposedBody::leaf(ScalarOp::Identity),
                 operands: alloc::vec![(
                     NodeId(source),
@@ -192,17 +187,15 @@ mod tests {
                     None
                 )],
             },
-        }
+        )
     }
 
     fn consumer_op(node: u32, reads: u32, other: u32) -> BoundOp {
-        BoundOp {
-            node: NodeId(node),
-            dtype: DType::FLOAT32,
-            extents: alloc::vec![4],
-            reduce_admits_tree: false,
-            reduce_folds_as_tree: false,
-            kind: BoundOpKind::Elementwise {
+        BoundOp::new(
+            NodeId(node),
+            DType::FLOAT32,
+            alloc::vec![4],
+            BoundOpKind::Elementwise {
                 body: ComposedBody::leaf(ScalarOp::Add),
                 operands: alloc::vec![
                     (
@@ -225,7 +218,7 @@ mod tests {
                     ),
                 ],
             },
-        }
+        )
     }
 
     #[test]

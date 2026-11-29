@@ -155,12 +155,9 @@ fn duplicate_bound_op(original: &BoundOp, fresh: &mut u32) -> Option<BoundOp> {
         | BoundOpKind::RoundBatchedReduce { .. } => return None,
     };
     Some(BoundOp {
-        node: next_id(),
-        dtype: original.dtype,
-        extents: original.extents.clone(),
-        kind,
         reduce_admits_tree: original.reduce_admits_tree,
         reduce_folds_as_tree: original.reduce_folds_as_tree,
+        ..BoundOp::new(next_id(), original.dtype, original.extents.clone(), kind)
     })
 }
 
@@ -239,13 +236,11 @@ mod tests {
     use super::*;
 
     fn elementwise_op(node: u32, source: u32) -> BoundOp {
-        BoundOp {
-            node: NodeId(node),
-            dtype: DType::FLOAT32,
-            extents: alloc::vec![4],
-            reduce_admits_tree: false,
-            reduce_folds_as_tree: false,
-            kind: BoundOpKind::Elementwise {
+        BoundOp::new(
+            NodeId(node),
+            DType::FLOAT32,
+            alloc::vec![4],
+            BoundOpKind::Elementwise {
                 body: ComposedBody::leaf(ScalarOp::Identity),
                 operands: alloc::vec![(
                     NodeId(source),
@@ -257,7 +252,7 @@ mod tests {
                     None
                 )],
             },
-        }
+        )
     }
 
     #[test]

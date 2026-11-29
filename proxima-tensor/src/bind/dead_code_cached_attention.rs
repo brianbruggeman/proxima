@@ -2016,11 +2016,11 @@ pub(super) fn cached_attention_candidates(
                 continue;
             };
 
-            let softmax_op = BoundOp {
-                node: cached_weights,
-                dtype: DType::FLOAT32,
-                extents: softmax_node.extents.clone(),
-                kind: BoundOpKind::CachedSoftmaxWeights {
+            let softmax_op = BoundOp::new(
+                cached_weights,
+                DType::FLOAT32,
+                softmax_node.extents.clone(),
+                BoundOpKind::CachedSoftmaxWeights {
                     operands: vec![
                         (cached_score_parts[0], cached_scores_layout, None, None),
                         (new_masked, new_scores_layout, None, None),
@@ -2035,9 +2035,7 @@ pub(super) fn cached_attention_candidates(
                     attention_rows,
                     head_dim: total_head_dim,
                 },
-                reduce_admits_tree: false,
-                reduce_folds_as_tree: false,
-            };
+            );
 
             // 166's own real operand/statement order (verified against the
             // real R9 dump's own entry name,
@@ -2072,11 +2070,11 @@ pub(super) fn cached_attention_candidates(
                     },
                 ],
             };
-            let combine_op = BoundOp {
-                node: output,
-                dtype: DType::FLOAT32,
-                extents: cached_av_node.extents.clone(),
-                kind: BoundOpKind::Reduce {
+            let combine_op = BoundOp::new(
+                output,
+                DType::FLOAT32,
+                cached_av_node.extents.clone(),
+                BoundOpKind::Reduce {
                     element_body: av_element_body.clone(),
                     reduce_op: *av_reduce_op,
                     init: *av_init,
@@ -2090,9 +2088,7 @@ pub(super) fn cached_attention_candidates(
                     epilogue_broadcast_axes: SmallVec::new(),
                     accumulator: DType::FLOAT32,
                 },
-                reduce_admits_tree: false,
-                reduce_folds_as_tree: false,
-            };
+            );
 
             // absorbed = {151, 152, 156, 157, 158, 164} for the softmax op
             // (151 is 152's own epilogue operand, if 152 carries one --
@@ -2281,11 +2277,11 @@ pub(super) fn cached_attention_candidates(
         // online-softmax `CachedAttention` kernel, unconditionally, for
         // every caller the softmax-weights arm does not claim (recurrent-interval,
         // dense, prefill, non-unity-scale sliding-pattern).
-        let fused = BoundOp {
-            node: output,
-            dtype: DType::FLOAT32,
-            extents: shapes.of(output).to_vec(),
-            kind: BoundOpKind::CachedAttention {
+        let fused = BoundOp::new(
+            output,
+            DType::FLOAT32,
+            shapes.of(output).to_vec(),
+            BoundOpKind::CachedAttention {
                 operands,
                 query_rows: query_shape[0],
                 cached_key_rows: cached_key_shape[0],
@@ -2305,9 +2301,7 @@ pub(super) fn cached_attention_candidates(
                 attention_sink: attention_sink.is_some(),
                 planes: ScorePlanes::Paired,
             },
-            reduce_admits_tree: false,
-            reduce_folds_as_tree: false,
-        };
+        );
         #[cfg(feature = "instrument")]
         debug!(
             node = output.0,
@@ -2577,11 +2571,11 @@ pub(super) fn cached_attention_single_range_candidates(
             continue;
         }
         operands.extend(cached_len_operand);
-        let fused = BoundOp {
-            node: output,
-            dtype: DType::FLOAT32,
-            extents: shapes.of(output).to_vec(),
-            kind: BoundOpKind::CachedAttention {
+        let fused = BoundOp::new(
+            output,
+            DType::FLOAT32,
+            shapes.of(output).to_vec(),
+            BoundOpKind::CachedAttention {
                 operands,
                 query_rows: query_shape[0],
                 // no separate cached range exists for a merged buffer -- see
@@ -2604,9 +2598,7 @@ pub(super) fn cached_attention_single_range_candidates(
                 attention_sink: false,
                 planes: ScorePlanes::Paired,
             },
-            reduce_admits_tree: false,
-            reduce_folds_as_tree: false,
-        };
+        );
         candidates.push((fused, absorbed));
     }
     candidates
@@ -2805,11 +2797,11 @@ pub(super) fn cached_attention_non_causal_candidates(
         if !discovery && !resolved.iter().any(|bound| bound.node == output) {
             continue;
         }
-        let fused = BoundOp {
-            node: output,
-            dtype: program[output_position].dtype(),
-            extents: shapes.of(output).to_vec(),
-            kind: BoundOpKind::CachedAttention {
+        let fused = BoundOp::new(
+            output,
+            program[output_position].dtype(),
+            shapes.of(output).to_vec(),
+            BoundOpKind::CachedAttention {
                 operands,
                 query_rows: rows,
                 cached_key_rows: 0,
@@ -2825,9 +2817,7 @@ pub(super) fn cached_attention_non_causal_candidates(
                 attention_sink: false,
                 planes: ScorePlanes::Whole,
             },
-            reduce_admits_tree: false,
-            reduce_folds_as_tree: false,
-        };
+        );
         candidates.push((fused, absorbed));
     }
     candidates
@@ -3120,14 +3110,7 @@ mod kv_padding_tests {
     }
 
     fn reader(kind: BoundOpKind, node: u32) -> BoundOp {
-        BoundOp {
-            node: NodeId(node),
-            dtype: DType::FLOAT32,
-            extents: vec![1],
-            kind,
-            reduce_admits_tree: false,
-            reduce_folds_as_tree: false,
-        }
+        BoundOp::new(NodeId(node), DType::FLOAT32, vec![1], kind)
     }
 
     fn operands_over(nodes: &[u32]) -> Vec<BoundOperand> {

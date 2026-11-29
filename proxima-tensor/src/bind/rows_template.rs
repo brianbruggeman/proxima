@@ -618,11 +618,11 @@ mod tests {
             base: 0,
             strides: [score_stride, 1].into_iter().collect(),
         };
-        BoundOp {
-            node: NodeId(7),
-            dtype: DType::INT32,
-            extents: vec![rows],
-            kind: BoundOpKind::MoeTopK {
+        BoundOp::new(
+            NodeId(7),
+            DType::INT32,
+            vec![rows],
+            BoundOpKind::MoeTopK {
                 operands: vec![(NodeId(3), scores, None, None)],
                 weighting: super::super::types_layout_boundop::MoeWeighting::ShiftedExponential,
                 expert_count: 64,
@@ -632,9 +632,7 @@ mod tests {
                 weight_total: NodeId(11),
                 stacked: None,
             },
-            reduce_admits_tree: false,
-            reduce_folds_as_tree: false,
-        }
+        )
     }
 
     #[test]

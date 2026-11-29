@@ -144,14 +144,12 @@ fn elementwise_case(seed: u64, integers: bool) -> Case {
     let (operands, buffers) = operand_set(&mut lcg, &extents, operand_count, integers);
     let output_len = extents.iter().product::<u64>() as usize;
     Case {
-        op: BoundOp {
-            node: NodeId(operand_count as u32),
-            dtype: DType::FLOAT32,
+        op: BoundOp::new(
+            NodeId(operand_count as u32),
+            DType::FLOAT32,
             extents,
-            kind: BoundOpKind::Elementwise { body, operands },
-            reduce_admits_tree: false,
-            reduce_folds_as_tree: false,
-        },
+            BoundOpKind::Elementwise { body, operands },
+        ),
         buffers,
         output_len,
     }
@@ -222,11 +220,11 @@ fn reduce_case_with(seed: u64, integers: bool, generic: Option<bool>) -> Case {
     let (operands, buffers) = operand_set(&mut lcg, &extents, operand_count, integers);
     let (out_layout, output_len) = output_layout(&extents, &output_axes);
     Case {
-        op: BoundOp {
-            node: NodeId(operand_count as u32),
-            dtype: DType::FLOAT32,
+        op: BoundOp::new(
+            NodeId(operand_count as u32),
+            DType::FLOAT32,
             extents,
-            kind: BoundOpKind::Reduce {
+            BoundOpKind::Reduce {
                 element_body: body,
                 reduce_op,
                 init,
@@ -240,9 +238,7 @@ fn reduce_case_with(seed: u64, integers: bool, generic: Option<bool>) -> Case {
                 epilogue_broadcast_axes: smallvec![],
                 accumulator: DType::FLOAT32,
             },
-            reduce_admits_tree: false,
-            reduce_folds_as_tree: false,
-        },
+        ),
         buffers,
         output_len,
     }
@@ -454,17 +450,15 @@ fn plain_elementwise(extents: Vec<u64>, strides: &[&[i64]]) -> BoundOp {
         .enumerate()
         .map(|(index, axis_strides)| (NodeId(index as u32), layout(0, axis_strides), None, None))
         .collect();
-    BoundOp {
-        node: NodeId(strides.len() as u32),
-        dtype: DType::FLOAT32,
+    BoundOp::new(
+        NodeId(strides.len() as u32),
+        DType::FLOAT32,
         extents,
-        kind: BoundOpKind::Elementwise {
+        BoundOpKind::Elementwise {
             body: multiply_body(),
             operands,
         },
-        reduce_admits_tree: false,
-        reduce_folds_as_tree: false,
-    }
+    )
 }
 
 fn operand_strides(op: &BoundOp) -> Vec<Vec<i64>> {
@@ -558,11 +552,11 @@ fn a_gathered_operand_is_never_coalesced() {
 /// order `neon_tile_full_output`'s `matmul_program` binds.
 fn mnk_matmul_fold(m: u64, n: u64, k: u64) -> BoundOp {
     let (k_i, n_i) = (k as i64, n as i64);
-    BoundOp {
-        node: NodeId(2),
-        dtype: DType::FLOAT32,
-        extents: vec![m, n, k],
-        kind: BoundOpKind::Reduce {
+    BoundOp::new(
+        NodeId(2),
+        DType::FLOAT32,
+        vec![m, n, k],
+        BoundOpKind::Reduce {
             element_body: multiply_body(),
             reduce_op: ScalarOp::Add,
             init: ReduceInit::Zero,
@@ -579,9 +573,7 @@ fn mnk_matmul_fold(m: u64, n: u64, k: u64) -> BoundOp {
             epilogue_broadcast_axes: smallvec![],
             accumulator: DType::FLOAT32,
         },
-        reduce_admits_tree: false,
-        reduce_folds_as_tree: false,
-    }
+    )
 }
 
 #[test]
@@ -665,11 +657,11 @@ fn delta_net_state_fold() -> BoundOp {
     let state = layout(0, &[64, 16, 2, 1]);
     let key = layout(0, &[32, 0, 2, 1]);
     let gate = layout(0, &[0, 0, 2, 1]);
-    BoundOp {
-        node: NodeId(3),
-        dtype: DType::FLOAT32,
-        extents: vec![4, 4, 8, 2],
-        kind: BoundOpKind::Reduce {
+    BoundOp::new(
+        NodeId(3),
+        DType::FLOAT32,
+        vec![4, 4, 8, 2],
+        BoundOpKind::Reduce {
             element_body: generic_body(),
             reduce_op: ScalarOp::Add,
             init: ReduceInit::Zero,
@@ -687,9 +679,7 @@ fn delta_net_state_fold() -> BoundOp {
             epilogue_broadcast_axes: smallvec![],
             accumulator: DType::FLOAT32,
         },
-        reduce_admits_tree: false,
-        reduce_folds_as_tree: false,
-    }
+    )
 }
 
 #[test]
@@ -1018,11 +1008,11 @@ fn contiguous_generic_reduce(reduce_op: ScalarOp, init: ReduceInit) -> Case {
         (NodeId(1), layout(0, &[0, 1]), None, None),
         (NodeId(2), layout(0, &[32, 1]), None, None),
     ];
-    let op = BoundOp {
-        node: NodeId(3),
-        dtype: DType::FLOAT32,
-        extents: vec![6, 32],
-        kind: BoundOpKind::Reduce {
+    let op = BoundOp::new(
+        NodeId(3),
+        DType::FLOAT32,
+        vec![6, 32],
+        BoundOpKind::Reduce {
             element_body: generic_body(),
             reduce_op,
             init,
@@ -1036,9 +1026,7 @@ fn contiguous_generic_reduce(reduce_op: ScalarOp, init: ReduceInit) -> Case {
             epilogue_broadcast_axes: smallvec![],
             accumulator: DType::FLOAT32,
         },
-        reduce_admits_tree: false,
-        reduce_folds_as_tree: false,
-    };
+    );
     Case {
         op,
         buffers: vec![

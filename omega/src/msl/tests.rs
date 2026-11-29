@@ -87,12 +87,8 @@ fn plain_and_saturating_e5m2_decode_every_code_alike_so_one_accessor_reads_both(
 #[test]
 fn brain_float_scalar_codecs_read_packed_bytes_directly() {
     let bf8 = Codec::Bf8E5M2;
-    let bf8_read = signature_tokens_prelude::operand_read(
-        &[Some(bf8)],
-        0,
-        "native_packed_index",
-        Some(bf8),
-    );
+    let bf8_read =
+        signature_tokens_prelude::operand_read(&[Some(bf8)], 0, "native_packed_index", Some(bf8));
     assert!(bf8_read.starts_with("packed_element_0(in0, "), "{bf8_read}");
     let mut bf8_preamble = String::new();
     signature_tokens_prelude::render_packed_accessors(&mut bf8_preamble, &[Some(bf8)]);
@@ -1213,11 +1209,11 @@ fn cached_attention_op() -> BoundOp {
             )
         })
         .collect();
-    BoundOp {
-        node: NodeId(8),
-        dtype: DType::FLOAT32,
-        extents: vec![1, 1, 1, 4],
-        kind: BoundOpKind::CachedAttention {
+    BoundOp::new(
+        NodeId(8),
+        DType::FLOAT32,
+        vec![1, 1, 1, 4],
+        BoundOpKind::CachedAttention {
             operands,
             query_rows: 1,
             cached_key_rows: 1,
@@ -1233,9 +1229,7 @@ fn cached_attention_op() -> BoundOp {
             attention_sink: false,
             planes: proxima_tensor::bind::ScorePlanes::Paired,
         },
-        reduce_admits_tree: false,
-        reduce_folds_as_tree: false,
-    }
+    )
 }
 
 /// The single-range fused (nine-operand, `single_range_dynamic`) sibling
@@ -1267,11 +1261,11 @@ fn cached_attention_op_dynamic(cached_key_rows: u64, new_key_rows: u64) -> Bound
             )
         })
         .collect();
-    BoundOp {
-        node: NodeId(9),
-        dtype: DType::FLOAT32,
-        extents: vec![1, 1, 1, 4],
-        kind: BoundOpKind::CachedAttention {
+    BoundOp::new(
+        NodeId(9),
+        DType::FLOAT32,
+        vec![1, 1, 1, 4],
+        BoundOpKind::CachedAttention {
             operands,
             query_rows: 1,
             cached_key_rows: 0,
@@ -1287,9 +1281,7 @@ fn cached_attention_op_dynamic(cached_key_rows: u64, new_key_rows: u64) -> Bound
             attention_sink: false,
             planes: proxima_tensor::bind::ScorePlanes::Paired,
         },
-        reduce_admits_tree: false,
-        reduce_folds_as_tree: false,
-    }
+    )
 }
 
 /// Same shape as [`matmul_op`] but with a caller-chosen reduce op, so a
@@ -1654,27 +1646,29 @@ fn round_batched_matmul_op(round_count: u32) -> BoundOp {
         .find_map(|(_, _, lookup, _)| lookup.as_ref().map(|lookup| lookup.indices))
         .expect("gathered_matmul_op's own product operand gathers a route");
     BoundOp {
-        node,
-        dtype,
-        extents,
         reduce_admits_tree,
         reduce_folds_as_tree,
-        kind: BoundOpKind::RoundBatchedReduce {
-            element_body,
-            reduce_op,
-            init,
-            keep,
-            operands,
-            output_axes,
-            out_layout,
-            out_scatter,
-            epilogue_body,
-            epilogue_operands,
-            epilogue_broadcast_axes,
-            round_count,
-            round_routes: vec![route_node; round_count as usize],
-            round_outputs: vec![node; round_count as usize],
-        },
+        ..BoundOp::new(
+            node,
+            dtype,
+            extents,
+            BoundOpKind::RoundBatchedReduce {
+                element_body,
+                reduce_op,
+                init,
+                keep,
+                operands,
+                output_axes,
+                out_layout,
+                out_scatter,
+                epilogue_body,
+                epilogue_operands,
+                epilogue_broadcast_axes,
+                round_count,
+                round_routes: vec![route_node; round_count as usize],
+                round_outputs: vec![node; round_count as usize],
+            },
+        )
     }
 }
 
@@ -6322,8 +6316,7 @@ async fn short_folds_route_on_output_count_and_length_together(
     let bound = rowwise_sum_op(outputs, reduce_len);
 
     assert_eq!(
-        bound.reduce_admits_tree,
-        expected_cooperative,
+        bound.reduce_admits_tree, expected_cooperative,
         "outputs={outputs} reduce_len={reduce_len}"
     );
 
@@ -8046,11 +8039,11 @@ fn cached_softmax_weights_op(attention_rows: u64, cached_key_rows: u64, head_dim
             None,
         ),
     ];
-    BoundOp {
-        node: NodeId(3),
-        dtype: DType::FLOAT32,
-        extents: vec![cached_key_rows, attention_rows],
-        kind: BoundOpKind::CachedSoftmaxWeights {
+    BoundOp::new(
+        NodeId(3),
+        DType::FLOAT32,
+        vec![cached_key_rows, attention_rows],
+        BoundOpKind::CachedSoftmaxWeights {
             operands,
             cached_weight_sum: NodeId(4),
             new_weight_sum: NodeId(5),
@@ -8061,9 +8054,7 @@ fn cached_softmax_weights_op(attention_rows: u64, cached_key_rows: u64, head_dim
             attention_rows,
             head_dim,
         },
-        reduce_admits_tree: false,
-        reduce_folds_as_tree: false,
-    }
+    )
 }
 
 /// `render_cached_softmax_weights` is deterministic over its `BoundOp`
@@ -8526,10 +8517,7 @@ mod flat_grid_form {
         )
         .expect("projection lowers");
         lower(&mut bound, NumericPolicy::default(), &executes());
-        bound
-            .into_iter()
-            .next()
-            .expect("one fused bound emitted")
+        bound.into_iter().next().expect("one fused bound emitted")
     }
 
     #[cfg(feature = "metal-wide-cooperative-reduce")]
@@ -8562,11 +8550,11 @@ mod flat_grid_form {
                 )
             })
             .collect();
-        BoundOp {
-            node: NodeId(6),
-            dtype: DType::FLOAT32,
-            extents: vec![1, num_v_heads, 128],
-            kind: BoundOpKind::GatedDeltaNet {
+        BoundOp::new(
+            NodeId(6),
+            DType::FLOAT32,
+            vec![1, num_v_heads, 128],
+            BoundOpKind::GatedDeltaNet {
                 operands,
                 n_tokens: 1,
                 kv_heads: 1,
@@ -8578,9 +8566,7 @@ mod flat_grid_form {
                 inv_sqrt_key_dim: 0.5,
                 state_out: NodeId(7),
             },
-            reduce_admits_tree: false,
-            reduce_folds_as_tree: false,
-        }
+        )
     }
 
     #[cfg(feature = "metal-wide-cooperative-reduce")]
@@ -8592,14 +8578,7 @@ mod flat_grid_form {
 
     #[cfg(feature = "metal-wide-cooperative-reduce")]
     fn position_only_op(kind: BoundOpKind, extent: u64) -> BoundOp {
-        BoundOp {
-            node: NodeId(0),
-            dtype: DType::FLOAT32,
-            extents: vec![extent, extent],
-            kind,
-            reduce_admits_tree: false,
-            reduce_folds_as_tree: false,
-        }
+        BoundOp::new(NodeId(0), DType::FLOAT32, vec![extent, extent], kind)
     }
 
     /// Every kernel form that can take the flat path, each as a `(wide,
@@ -8841,14 +8820,12 @@ mod flat_grid_form {
     #[cfg(feature = "metal-core")]
     #[test]
     fn a_thread_count_that_wraps_u64_is_rejected_instead_of_truncated() {
-        let bound = BoundOp {
-            node: NodeId(4),
-            dtype: DType::FLOAT32,
-            extents: vec![u64::from(u32::MAX), u64::from(u32::MAX), 8],
-            kind: BoundOpKind::Iota,
-            reduce_admits_tree: false,
-            reduce_folds_as_tree: false,
-        };
+        let bound = BoundOp::new(
+            NodeId(4),
+            DType::FLOAT32,
+            vec![u64::from(u32::MAX), u64::from(u32::MAX), 8],
+            BoundOpKind::Iota,
+        );
 
         let overflow =
             kernel_dispatch_shape(&bound, NumericPolicy::default(), &EmitKnobs::default());
@@ -8865,14 +8842,12 @@ mod flat_grid_form {
     #[cfg(feature = "metal-core")]
     #[test]
     fn a_grid_with_more_threadgroups_than_two_axes_can_hold_is_rejected() {
-        let bound = BoundOp {
-            node: NodeId(4),
-            dtype: DType::FLOAT32,
-            extents: vec![u64::from(u32::MAX), u64::from(u32::MAX)],
-            kind: BoundOpKind::Iota,
-            reduce_admits_tree: false,
-            reduce_folds_as_tree: false,
-        };
+        let bound = BoundOp::new(
+            NodeId(4),
+            DType::FLOAT32,
+            vec![u64::from(u32::MAX), u64::from(u32::MAX)],
+            BoundOpKind::Iota,
+        );
 
         let rejected =
             kernel_dispatch_shape(&bound, NumericPolicy::default(), &EmitKnobs::default());
@@ -9592,18 +9567,16 @@ fn top_fraction_select_op(rows: u64, has_keep_rows: bool) -> BoundOp {
     if has_keep_rows {
         operands.push((NodeId(2), vector(), None, None));
     }
-    BoundOp {
-        node: NodeId(9),
-        dtype: DType::FLOAT32,
-        extents: vec![rows],
-        kind: BoundOpKind::TopFractionSelect {
+    BoundOp::new(
+        NodeId(9),
+        DType::FLOAT32,
+        vec![rows],
+        BoundOpKind::TopFractionSelect {
             operands,
             rows,
             has_keep_rows,
         },
-        reduce_admits_tree: false,
-        reduce_folds_as_tree: false,
-    }
+    )
 }
 
 #[test]
@@ -10375,11 +10348,11 @@ mod epilogue_operand_reuse {
         else {
             panic!("packed_row_multi_token_op always builds a Keep::Reduce fold")
         };
-        let batched = BoundOp {
+        let batched = BoundOp::new(
             node,
             dtype,
             extents,
-            kind: BoundOpKind::RoundBatchedReduce {
+            BoundOpKind::RoundBatchedReduce {
                 element_body,
                 reduce_op,
                 init,
@@ -10395,9 +10368,7 @@ mod epilogue_operand_reuse {
                 round_routes: vec![node; 2],
                 round_outputs: vec![node; 2],
             },
-            reduce_admits_tree: false,
-            reduce_folds_as_tree: false,
-        };
+        );
 
         assert_eq!(
             operand_alias_cache_token(&batched).as_deref(),
@@ -10978,7 +10949,12 @@ mod expert_grouped_decode_description {
         "threadgroup float *temp_str = out_tile",
     ];
 
-    fn assert_renders_stages(codec: Codec, knobs: &EmitKnobs, policy: NumericPolicy, stages: &[&str]) {
+    fn assert_renders_stages(
+        codec: Codec,
+        knobs: &EmitKnobs,
+        policy: NumericPolicy,
+        stages: &[&str],
+    ) {
         let bound = gathered(codec);
         let source = emit_with_knobs(&bound, policy, knobs)
             .expect("grouped kernel emits")
@@ -11040,41 +11016,63 @@ mod expert_grouped_decode_description {
 
     #[test]
     fn grouped_kernel_reads_the_bound_half_producer_and_preserves_the_stage() {
-        let bound = gathered(Codec::ALL.into_iter().find(|codec| tiled_decode(*codec).is_some())
-            .expect("one tile decoder"));
+        let bound = gathered(
+            Codec::ALL
+                .into_iter()
+                .find(|codec| tiled_decode(*codec).is_some())
+                .expect("one tile decoder"),
+        );
         let node = bound.operands()[1].0;
         let storage = GroupedGemmFormats::default();
-        let narrow = layout_render::hardware_stage_type(&storage.weight_tile).expect("the tile scalar");
+        let narrow =
+            layout_render::hardware_stage_type(&storage.weight_tile).expect("the tile scalar");
         let knobs = EmitKnobs::default()
             .with_operand_dtypes(BTreeMap::from([(node, DType::Layout(storage.weight_tile))]))
             .with_grouped_gemm_activation_source(Some(storage.activation_source));
         let rendered = emit_with_knobs(&bound, NumericPolicy::bit_exact(), &knobs)
             .expect("the bound activation is usable");
-        assert!(rendered.source.contains(&format!("device const {}* in1", narrow.scalar)));
-        assert!(rendered.source.contains(&format!("device const {} *a_ptr = in1", narrow.scalar)));
-        assert!(rendered.source.contains(&format!("{} mb[2];", narrow.matrix())));
+        assert!(
+            rendered
+                .source
+                .contains(&format!("device const {}* in1", narrow.scalar))
+        );
+        assert!(
+            rendered
+                .source
+                .contains(&format!("device const {} *a_ptr = in1", narrow.scalar))
+        );
+        assert!(
+            rendered
+                .source
+                .contains(&format!("{} mb[2];", narrow.matrix()))
+        );
         let key = kernel_cache_key_with_knobs(&bound, NumericPolicy::bit_exact(), &knobs)
             .expect("the bound producer layout keys the pipeline");
-        let wide = kernel_cache_key_with_knobs(
-            &bound,
-            NumericPolicy::bit_exact(),
-            &EmitKnobs::default(),
-        )
-        .expect("wide control keys the pipeline");
+        let wide =
+            kernel_cache_key_with_knobs(&bound, NumericPolicy::bit_exact(), &EmitKnobs::default())
+                .expect("wide control keys the pipeline");
         assert_ne!(key, wide);
     }
 
     fn grouped_source(codec: Codec, knobs: &EmitKnobs) -> String {
         let bound = gathered(codec);
-        emit_with_knobs(&bound, NumericPolicy::bit_exact().with_input_rounding(true), knobs)
-            .expect("grouped kernel emits")
-            .source
+        emit_with_knobs(
+            &bound,
+            NumericPolicy::bit_exact().with_input_rounding(true),
+            knobs,
+        )
+        .expect("grouped kernel emits")
+        .source
     }
 
     fn grouped_key(codec: Codec, knobs: &EmitKnobs) -> String {
         let bound = gathered(codec);
-        kernel_cache_key_with_knobs(&bound, NumericPolicy::bit_exact().with_input_rounding(true), knobs)
-            .expect("grouped kernel keys")
+        kernel_cache_key_with_knobs(
+            &bound,
+            NumericPolicy::bit_exact().with_input_rounding(true),
+            knobs,
+        )
+        .expect("grouped kernel keys")
     }
 
     #[test]
@@ -11084,13 +11082,22 @@ mod expert_grouped_decode_description {
             GroupedGemmFormats::default()
         );
         let config = GroupedGemmFormats::default();
-        let source = EmitKnobs::default()
-            .with_grouped_gemm_activation_source(Some(config.weight_tile));
-        assert_eq!(source.grouped_gemm_formats().activation_tile, config.weight_tile);
+        let source =
+            EmitKnobs::default().with_grouped_gemm_activation_source(Some(config.weight_tile));
+        assert_eq!(
+            source.grouped_gemm_formats().activation_tile,
+            config.weight_tile
+        );
         let staged = source.with_tiled_gemm_staging(Some(config.activation_source));
-        assert_eq!(staged.grouped_gemm_formats().activation_tile, config.activation_source);
+        assert_eq!(
+            staged.grouped_gemm_formats().activation_tile,
+            config.activation_source
+        );
         let explicit = staged.with_grouped_gemm_activation_tile(Some(config.weight_tile));
-        assert_eq!(explicit.grouped_gemm_formats().activation_tile, config.weight_tile);
+        assert_eq!(
+            explicit.grouped_gemm_formats().activation_tile,
+            config.weight_tile
+        );
         assert_eq!(explicit.grouped_gemm_formats().mma_b, config.weight_tile);
     }
 
@@ -11104,8 +11111,10 @@ mod expert_grouped_decode_description {
         let overrides: [(&str, EmitKnobs); 3] = [
             (
                 "bound activation producer",
-                base.clone()
-                    .with_operand_dtypes(BTreeMap::from([(activation, DType::Layout(storage.weight_tile))])),
+                base.clone().with_operand_dtypes(BTreeMap::from([(
+                    activation,
+                    DType::Layout(storage.weight_tile),
+                )])),
             ),
             (
                 "activation_tile+mma_b",
@@ -12283,11 +12292,11 @@ fn moe_top_k_op_with_weighting(
     if weighting.reads_weight_scores() {
         operands.push((NodeId(2), layout, None, None));
     }
-    BoundOp {
-        node: NodeId(100),
-        dtype: DType::FLOAT32,
-        extents: vec![1],
-        kind: BoundOpKind::MoeTopK {
+    BoundOp::new(
+        NodeId(100),
+        DType::FLOAT32,
+        vec![1],
+        BoundOpKind::MoeTopK {
             operands,
             weighting,
             expert_count,
@@ -12297,9 +12306,7 @@ fn moe_top_k_op_with_weighting(
             weight_total: NodeId(300),
             stacked: None,
         },
-        reduce_admits_tree: false,
-        reduce_folds_as_tree: false,
-    }
+    )
 }
 
 #[test]
@@ -12460,10 +12467,10 @@ fn staging_pipeline_compiles() {
         let bound = gathered_matmul_op(300, 8, 192, 512);
         let weight_node = bound.operands()[0].0;
         let bound = reading_packed(bound, weight_node, Codec::Q8_0);
-        let grouped_knobs = EmitKnobs::default().with_tiled_gemm_staging(FloatLayout::from_name(name));
+        let grouped_knobs =
+            EmitKnobs::default().with_tiled_gemm_staging(FloatLayout::from_name(name));
         let policy = NumericPolicy::bit_exact().with_input_rounding(true);
-        let grouped = emit_with_knobs(&bound, policy, &grouped_knobs)
-            .expect("grouped emits");
+        let grouped = emit_with_knobs(&bound, policy, &grouped_knobs).expect("grouped emits");
         super::layout_render_tests::compile_on_the_metal_compiler(&grouped.source, &grouped.entry);
     }
 }
@@ -13462,8 +13469,12 @@ mod tiled_gemm_kernel_text_pin {
         for (class, codec) in decode_classes() {
             let bound = reading_packed(bound.clone(), bound.operands()[0].0, codec);
             let source = emit_with_knobs(&bound, policy, &knobs)
-                .expect("grouped kernel emits").source;
-            assert!(source.contains("weight_tile"), "{class} did not take the grouped path:\n{source}");
+                .expect("grouped kernel emits")
+                .source;
+            assert!(
+                source.contains("weight_tile"),
+                "{class} did not take the grouped path:\n{source}"
+            );
             assert_pinned(&format!("grouped_{class}"), &source);
             pinned += 1;
         }

@@ -341,35 +341,35 @@ fn topological_order_by_read_sources_moves_a_late_producer_ahead_of_its_consumer
     let replaced_consumer = NodeId(1);
     let late_producer = NodeId(2);
 
-    let leaf = |node: NodeId| BoundOp {
-        node,
-        dtype: DType::FLOAT32,
-        extents: alloc::vec![1],
-        kind: BoundOpKind::Elementwise {
-            body: ComposedBody::leaf(ScalarOp::Identity),
-            operands: Vec::new(),
-        },
-        reduce_admits_tree: false,
-        reduce_folds_as_tree: false,
+    let leaf = |node: NodeId| {
+        BoundOp::new(
+            node,
+            DType::FLOAT32,
+            alloc::vec![1],
+            BoundOpKind::Elementwise {
+                body: ComposedBody::leaf(ScalarOp::Identity),
+                operands: Vec::new(),
+            },
+        )
     };
-    let reader = |node: NodeId, reads: NodeId| BoundOp {
-        node,
-        dtype: DType::FLOAT32,
-        extents: alloc::vec![1],
-        kind: BoundOpKind::Elementwise {
-            body: ComposedBody::leaf(ScalarOp::Identity),
-            operands: alloc::vec![(
-                reads,
-                Layout {
-                    base: 0,
-                    strides: SmallVec::new(),
-                },
-                None,
-                None
-            )],
-        },
-        reduce_admits_tree: false,
-        reduce_folds_as_tree: false,
+    let reader = |node: NodeId, reads: NodeId| {
+        BoundOp::new(
+            node,
+            DType::FLOAT32,
+            alloc::vec![1],
+            BoundOpKind::Elementwise {
+                body: ComposedBody::leaf(ScalarOp::Identity),
+                operands: alloc::vec![(
+                    reads,
+                    Layout {
+                        base: 0,
+                        strides: SmallVec::new(),
+                    },
+                    None,
+                    None
+                )],
+            },
+        )
     };
 
     // Pre-fusion order: the fused consumer sits BEFORE its own late-bound
@@ -7308,11 +7308,11 @@ mod moe_routing_census {
 
 #[test]
 fn top_fraction_select_reports_its_name_and_reads_every_operand() {
-    let select = BoundOp {
-        node: NodeId(9),
-        dtype: DType::FLOAT32,
-        extents: alloc::vec![12],
-        kind: BoundOpKind::TopFractionSelect {
+    let select = BoundOp::new(
+        NodeId(9),
+        DType::FLOAT32,
+        alloc::vec![12],
+        BoundOpKind::TopFractionSelect {
             operands: alloc::vec![
                 (
                     NodeId(0),
@@ -7336,9 +7336,7 @@ fn top_fraction_select_reports_its_name_and_reads_every_operand() {
             rows: 12,
             has_keep_rows: false,
         },
-        reduce_admits_tree: false,
-        reduce_folds_as_tree: false,
-    };
+    );
 
     assert_eq!(select.kind.name(), "top_fraction_select");
     assert_eq!(select.operands().len(), 2);
@@ -9112,7 +9110,10 @@ fn operand_formats_equals_the_leaf_map_join_the_omega_side_table_computed() {
                 assert_eq!(stamped, joined, "{format:?} {entry}: node {:?}", op.node);
                 operands_seen += joined.len();
             }
-            assert!(operands_seen > 0, "{format:?} {entry}: no operands compared");
+            assert!(
+                operands_seen > 0,
+                "{format:?} {entry}: no operands compared"
+            );
         }
     }
 }

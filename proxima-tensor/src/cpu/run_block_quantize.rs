@@ -60,11 +60,11 @@ mod tests {
     fn bound(layout: BlockLayout, last: u32, arithmetic: ScaleArithmetic) -> BoundOp {
         let stride = SmallVec::from_vec(vec![i64::from(last), 1]);
         let bytes = u64::from(last / u32::from(layout.elements)) * u64::from(layout.block_bytes);
-        BoundOp {
-            node: NodeId(1),
-            dtype: DType::UINT8,
-            extents: vec![u64::from(ROWS), bytes],
-            kind: BoundOpKind::BlockQuantize {
+        BoundOp::new(
+            NodeId(1),
+            DType::UINT8,
+            vec![u64::from(ROWS), bytes],
+            BoundOpKind::BlockQuantize {
                 operands: vec![(
                     NodeId(0),
                     Layout {
@@ -77,9 +77,7 @@ mod tests {
                 layout: Box::new(layout),
                 arithmetic,
             },
-            reduce_admits_tree: false,
-            reduce_folds_as_tree: false,
-        }
+        )
     }
 
     fn row_width(layout: &BlockLayout) -> u32 {

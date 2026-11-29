@@ -7229,11 +7229,11 @@ pub(super) mod attention_scratch_len_tests {
                 )
             })
             .collect();
-        BoundOp {
-            node: NodeId(8),
-            dtype: DType::FLOAT32,
-            extents: vec![query_rows, KV_HEADS, QUERY_GROUPS, HEAD_DIM],
-            kind: BoundOpKind::CachedAttention {
+        BoundOp::new(
+            NodeId(8),
+            DType::FLOAT32,
+            vec![query_rows, KV_HEADS, QUERY_GROUPS, HEAD_DIM],
+            BoundOpKind::CachedAttention {
                 operands,
                 query_rows,
                 cached_key_rows,
@@ -7249,9 +7249,7 @@ pub(super) mod attention_scratch_len_tests {
                 attention_sink: false,
                 planes: proxima_tensor::bind::ScorePlanes::Paired,
             },
-            reduce_admits_tree: false,
-            reduce_folds_as_tree: false,
-        }
+        )
     }
 
     #[cfg(all(feature = "metal-attn-variants", feature = "metal-attn-split-rows"))]
@@ -7371,11 +7369,11 @@ pub(super) mod attention_scratch_len_tests {
                 )
             })
             .collect();
-        BoundOp {
-            node: NodeId(9),
-            dtype: DType::FLOAT32,
-            extents: vec![rows, 1, GROUPS, head_dim],
-            kind: BoundOpKind::CachedAttention {
+        BoundOp::new(
+            NodeId(9),
+            DType::FLOAT32,
+            vec![rows, 1, GROUPS, head_dim],
+            BoundOpKind::CachedAttention {
                 operands,
                 query_rows: rows,
                 cached_key_rows,
@@ -7391,9 +7389,7 @@ pub(super) mod attention_scratch_len_tests {
                 attention_sink: false,
                 planes: proxima_tensor::bind::ScorePlanes::Paired,
             },
-            reduce_admits_tree: false,
-            reduce_folds_as_tree: false,
-        }
+        )
     }
 
     /// The row-tiled partial and the merge stride the scratch by the form's own
@@ -7705,11 +7701,11 @@ pub(super) mod plan_query_rows_tests {
     #[test]
     fn expert_count_leading_op_never_inflates_the_decode_cap() {
         const EXPERT_COUNT: u64 = 128;
-        let stacked_expert_weight = BoundOp {
-            node: NodeId(0),
-            dtype: DType::FLOAT32,
-            extents: vec![EXPERT_COUNT, 4096, 1536],
-            kind: BoundOpKind::Elementwise {
+        let stacked_expert_weight = BoundOp::new(
+            NodeId(0),
+            DType::FLOAT32,
+            vec![EXPERT_COUNT, 4096, 1536],
+            BoundOpKind::Elementwise {
                 body: proxima_tensor::ComposedBody::leaf(proxima_tensor::ScalarOp::Identity),
                 operands: vec![(
                     NodeId(1),
@@ -7721,9 +7717,7 @@ pub(super) mod plan_query_rows_tests {
                     None,
                 )],
             },
-            reduce_admits_tree: false,
-            reduce_folds_as_tree: false,
-        };
+        );
         // decode: exactly one new token, wholly unrelated to EXPERT_COUNT.
         let query_rows = plan_bind_row_count(&[1, 0]);
         assert_eq!(
@@ -7770,11 +7764,11 @@ pub(super) mod expert_payload_descriptor_tests {
 
     #[test]
     fn live_input_mask_filters_dead_expert_blocks_and_keeps_requested_roots() {
-        let resolved = [BoundOp {
-            node: NodeId(43),
-            dtype: DType::FLOAT32,
-            extents: vec![16],
-            kind: BoundOpKind::Elementwise {
+        let resolved = [BoundOp::new(
+            NodeId(43),
+            DType::FLOAT32,
+            vec![16],
+            BoundOpKind::Elementwise {
                 body: ComposedBody::leaf(ScalarOp::Identity),
                 operands: vec![(
                     NodeId(42),
@@ -7794,9 +7788,7 @@ pub(super) mod expert_payload_descriptor_tests {
                     None,
                 )],
             },
-            reduce_admits_tree: false,
-            reduce_folds_as_tree: false,
-        }];
+        )];
 
         assert_eq!(
             live_block_inputs(&[NodeId(40), NodeId(41), NodeId(42)], &resolved, &[]),
@@ -8348,11 +8340,11 @@ mod extra_output_slot_tests {
                 .map(|index| NodeId(start + index))
                 .collect()
         };
-        BoundOp {
-            node: NodeId(100),
-            dtype: DType::FLOAT32,
-            extents: vec![1],
-            kind: BoundOpKind::MoeTopK {
+        BoundOp::new(
+            NodeId(100),
+            DType::FLOAT32,
+            vec![1],
+            BoundOpKind::MoeTopK {
                 operands: vec![(
                     NodeId(1),
                     Layout {
@@ -8370,9 +8362,7 @@ mod extra_output_slot_tests {
                 weight_total: NodeId(300),
                 stacked: stacked.then_some((NodeId(400), NodeId(401))),
             },
-            reduce_admits_tree: false,
-            reduce_folds_as_tree: false,
-        }
+        )
     }
 
     fn declared_buffer_index(source: &str, name: &str) -> usize {
@@ -8506,14 +8496,7 @@ mod route_fault_decode_tests {
         // before any command buffer could touch it.
         unsafe { buffer.contents().as_ptr().cast::<u32>().write(word) };
         assert_eq!(fault_slots(&buffer, 1), &[word]);
-        let bound = BoundOp {
-            node: NodeId(7),
-            dtype: DType::FLOAT32,
-            extents: vec![1],
-            kind: BoundOpKind::Iota,
-            reduce_admits_tree: false,
-            reduce_folds_as_tree: false,
-        };
+        let bound = BoundOp::new(NodeId(7), DType::FLOAT32, vec![1], BoundOpKind::Iota);
         check_gather_fault(&bound, &buffer, 1).err()
     }
 

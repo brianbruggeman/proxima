@@ -389,7 +389,8 @@ fn a_grouped_down_projection_renders_the_recorded_fixtures_under_each_coordinate
 
     // The captured shaders stage activations in the same layout as the weight tile.
     let captured_tile = GroupedGemmFormats::default().weight_tile;
-    let captured_knobs = EmitKnobs::default().with_grouped_gemm_activation_tile(Some(captured_tile));
+    let captured_knobs =
+        EmitKnobs::default().with_grouped_gemm_activation_tile(Some(captured_tile));
     let captured_policy = NumericPolicy::bit_exact().with_input_rounding(true);
     for (narrow, recorded) in [(false, GROUPED_BASE), (true, GROUPED_TIP)] {
         let knobs = captured_knobs.clone().with_coord_index32(narrow);
@@ -519,11 +520,11 @@ fn row_tiled_attention_op(
     head_dim: u64,
     cached_lower_inclusive: i64,
 ) -> BoundOp {
-    let bound = BoundOp {
-        node: NodeId(10),
-        dtype: DType::FLOAT32,
-        extents: vec![query_rows, 1, 8, head_dim],
-        kind: BoundOpKind::CachedAttention {
+    let bound = BoundOp::new(
+        NodeId(10),
+        DType::FLOAT32,
+        vec![query_rows, 1, 8, head_dim],
+        BoundOpKind::CachedAttention {
             operands: (0..10)
                 .map(|index| {
                     (
@@ -551,9 +552,7 @@ fn row_tiled_attention_op(
             attention_sink: true,
             planes: proxima_tensor::bind::ScorePlanes::Paired,
         },
-        reduce_admits_tree: false,
-        reduce_folds_as_tree: false,
-    };
+    );
     [2, 3, 6]
         .into_iter()
         .fold(bound.clone(), |described, index| {

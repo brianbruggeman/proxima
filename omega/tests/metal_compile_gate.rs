@@ -430,11 +430,11 @@ fn cached_attention_kernel() -> omega::Kernel {
             )
         })
         .collect();
-    let bound = BoundOp {
-        node: NodeId(8),
-        dtype: DType::FLOAT32,
-        extents: vec![1, 1, 1, 4],
-        kind: BoundOpKind::CachedAttention {
+    let bound = BoundOp::new(
+        NodeId(8),
+        DType::FLOAT32,
+        vec![1, 1, 1, 4],
+        BoundOpKind::CachedAttention {
             operands,
             query_rows: 1,
             cached_key_rows: 1,
@@ -450,9 +450,7 @@ fn cached_attention_kernel() -> omega::Kernel {
             attention_sink: false,
             planes: proxima_tensor::bind::ScorePlanes::Paired,
         },
-        reduce_admits_tree: false,
-        reduce_folds_as_tree: false,
-    };
+    );
     omega::emit(&bound, proxima_numeric::NumericPolicy::default()).expect("cached attention emits")
 }
 

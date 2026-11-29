@@ -80,19 +80,17 @@ fn merge_siblings(first: &BoundOp, second: &BoundOp) -> Option<BoundOp> {
         return None;
     }
     let twin_body = remap_body_onto(second_body, second_operands, operands)?;
-    Some(BoundOp {
-        node: first.node,
-        dtype: first.dtype,
-        extents: first.extents.clone(),
-        kind: BoundOpKind::ElementwiseTwin {
+    Some(BoundOp::new(
+        first.node,
+        first.dtype,
+        first.extents.clone(),
+        BoundOpKind::ElementwiseTwin {
             body: body.clone(),
             operands: operands.clone(),
             twin_node: second.node,
             twin_body,
         },
-        reduce_admits_tree: false,
-        reduce_folds_as_tree: false,
-    })
+    ))
 }
 
 /// Collapses every pair of sibling [`BoundOpKind::Elementwise`] ops into one
@@ -170,16 +168,16 @@ impl BoundOp {
         else {
             return None;
         };
-        let half = |node: NodeId, body: &ComposedBody| BoundOp {
-            node,
-            dtype: self.dtype,
-            extents: self.extents.clone(),
-            kind: BoundOpKind::Elementwise {
-                body: body.clone(),
-                operands: operands.clone(),
-            },
-            reduce_admits_tree: false,
-            reduce_folds_as_tree: false,
+        let half = |node: NodeId, body: &ComposedBody| {
+            BoundOp::new(
+                node,
+                self.dtype,
+                self.extents.clone(),
+                BoundOpKind::Elementwise {
+                    body: body.clone(),
+                    operands: operands.clone(),
+                },
+            )
         };
         Some((half(self.node, body), half(*twin_node, twin_body)))
     }

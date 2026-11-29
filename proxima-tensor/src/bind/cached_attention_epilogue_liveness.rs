@@ -793,11 +793,11 @@ fn fuse_epilogues_to_fixpoint(
             if buffer_binding_count > METAL_MAX_BUFFER_BINDINGS {
                 continue;
             }
-            let fused = BoundOp {
-                node: consumer,
-                dtype: consumer_bound.dtype,
-                extents: reduce_bound.extents.clone(),
-                kind: BoundOpKind::Reduce {
+            let fused = BoundOp::new(
+                consumer,
+                consumer_bound.dtype,
+                reduce_bound.extents.clone(),
+                BoundOpKind::Reduce {
                     element_body: element_body.clone(),
                     reduce_op: *reduce_op,
                     init: *init,
@@ -811,9 +811,7 @@ fn fuse_epilogues_to_fixpoint(
                     epilogue_broadcast_axes: broadcast_axes,
                     accumulator: *accumulator,
                 },
-                reduce_admits_tree: false,
-                reduce_folds_as_tree: false,
-            };
+            );
             fused_by_consumer.insert(consumer, fused);
             absorbed.insert(source);
         }

@@ -3303,12 +3303,13 @@ where
     ) -> Result<Bound, CudaDriverError> {
         let config = BindConfig::new(numeric_policy, true, &self.leaf_formats)
             .with_activation_storage(self.activation_storage);
-        let bound = bind_and_lower(&self.program, shapes, &self.outputs, &config, facts).map_err(
-            |_| CudaDriverError::UnsupportedGraph {
-                node: NodeId(0),
-                reason: "graph binding failed",
-            },
-        )?;
+        let bound =
+            bind_and_lower(&self.program, shapes, &self.outputs, &config, facts).map_err(|_| {
+                CudaDriverError::UnsupportedGraph {
+                    node: NodeId(0),
+                    reason: "graph binding failed",
+                }
+            })?;
         validate_resolved(&bound.resolved, bound.policy, facts)?;
         Ok(bound)
     }
@@ -5196,11 +5197,11 @@ mod tests {
         let bytes = (QUANTIZE_WIDTH / usize::from(layout.elements)
             * usize::from(layout.block_bytes)) as u64;
         let strides = [QUANTIZE_WIDTH as i64, 1].into_iter().collect();
-        let bound = BoundOp {
-            node: NodeId(1),
-            dtype: DType::UINT8,
-            extents: vec![QUANTIZE_ROWS as u64, bytes],
-            kind: BoundOpKind::BlockQuantize {
+        let bound = BoundOp::new(
+            NodeId(1),
+            DType::UINT8,
+            vec![QUANTIZE_ROWS as u64, bytes],
+            BoundOpKind::BlockQuantize {
                 operands: vec![(
                     NodeId(0),
                     proxima_tensor::Layout { base: 0, strides },
@@ -5210,9 +5211,7 @@ mod tests {
                 layout: Box::new(layout),
                 arithmetic,
             },
-            reduce_admits_tree: false,
-            reduce_folds_as_tree: false,
-        };
+        );
         let kernel = crate::cuda::emit_cuda_with_policy(&bound, NumericPolicy::default())
             .expect("a q8_1 run layout emits a quantize kernel");
         let groups = (values.len() / 32) as i64;
@@ -5499,14 +5498,12 @@ mod tests {
 
     #[test]
     fn non_f32_bound_op_reports_node_and_dtype() {
-        let bound = BoundOp {
-            node: NodeId(157),
-            dtype: DType::FLOAT16,
-            extents: vec![1],
-            kind: BoundOpKind::Constant { value: 0.0 },
-            reduce_admits_tree: false,
-            reduce_folds_as_tree: false,
-        };
+        let bound = BoundOp::new(
+            NodeId(157),
+            DType::FLOAT16,
+            vec![1],
+            BoundOpKind::Constant { value: 0.0 },
+        );
 
         assert!(
             matches!(
@@ -5529,14 +5526,12 @@ mod tests {
             DType::INT32,
             DType::UINT32,
         ] {
-            let bound = BoundOp {
-                node: NodeId(109),
+            let bound = BoundOp::new(
+                NodeId(109),
                 dtype,
-                extents: vec![1],
-                kind: BoundOpKind::Constant { value: 0.0 },
-                reduce_admits_tree: false,
-                reduce_folds_as_tree: false,
-            };
+                vec![1],
+                BoundOpKind::Constant { value: 0.0 },
+            );
 
             assert!(
                 validate_cuda_dtype(&bound).is_ok(),
@@ -8496,19 +8491,29 @@ mod bind_lowered_tests {
                         let old = bind_plan(program, &shapes, &root, &config, &facts);
                         let new = bind_and_lower(program, &shapes, &root, &config, &facts);
                         let Ok(mut old) = old else {
-                            assert!(new.is_err(), "{name} {codec:?}: refit admitted what bind refused");
+                            assert!(
+                                new.is_err(),
+                                "{name} {codec:?}: refit admitted what bind refused"
+                            );
                             continue;
                         };
                         crate::lowering::lower(&mut old.resolved, old.policy, &facts);
-                        let new = new.expect("the refit-shaped call succeeds where the old sequence did");
-                        assert_eq!(new.resolved, old.resolved, "{name} {codec:?} under {policy:?}");
+                        let new =
+                            new.expect("the refit-shaped call succeeds where the old sequence did");
+                        assert_eq!(
+                            new.resolved, old.resolved,
+                            "{name} {codec:?} under {policy:?}"
+                        );
                         assert_eq!(new.operand_dtypes, old.operand_dtypes, "{name} dtypes");
                         compared += 1;
                     }
                 }
             }
         }
-        assert!(compared >= 2 * policies.len() * 3, "the refit-shaped call compared too few binds");
+        assert!(
+            compared >= 2 * policies.len() * 3,
+            "the refit-shaped call compared too few binds"
+        );
     }
 
     #[test]

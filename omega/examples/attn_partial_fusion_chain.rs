@@ -580,11 +580,11 @@ mod imp {
                 )
             });
 
-        let bound_op = BoundOp {
-            node: NodeId(order[8]),
-            dtype: DType::FLOAT32,
-            extents: vec![cached_key_rows as u64, attention_rows as u64],
-            kind: BoundOpKind::CachedSoftmaxWeights {
+        let bound_op = BoundOp::new(
+            NodeId(order[8]),
+            DType::FLOAT32,
+            vec![cached_key_rows as u64, attention_rows as u64],
+            BoundOpKind::CachedSoftmaxWeights {
                 operands: vec![
                     (
                         NodeId(order[4]),
@@ -623,9 +623,7 @@ mod imp {
                 attention_rows: attention_rows as u64,
                 head_dim: head_dim as u64,
             },
-            reduce_admits_tree: false,
-            reduce_folds_as_tree: false,
-        };
+        );
         let kernel = omega_emit(&bound_op, NumericPolicy::llama_relaxed())
             .unwrap_or_else(|error| panic!("omega::emit(CachedSoftmaxWeights) failed: {error:?}"));
         if let Ok(dump_dir) = std::env::var("SOFTMAX_DUMP_DIR") {
@@ -1426,11 +1424,11 @@ kernel void k_softmax_fused(
         // fixture model's `kv_heads == 1`, `attention_rows == query_groups`),
         // `stride_dim == 1`.
         let library_softmax = use_library_softmax.then(|| {
-            let bound_op = BoundOp {
-                node: NodeId(order[8]),
-                dtype: DType::FLOAT32,
-                extents: vec![key_count as u64, group_count as u64],
-                kind: BoundOpKind::CachedSoftmaxWeights {
+            let bound_op = BoundOp::new(
+                NodeId(order[8]),
+                DType::FLOAT32,
+                vec![key_count as u64, group_count as u64],
+                BoundOpKind::CachedSoftmaxWeights {
                     operands: vec![
                         (
                             NodeId(order[4]),
@@ -1469,9 +1467,7 @@ kernel void k_softmax_fused(
                     attention_rows: group_count as u64,
                     head_dim: dim_count as u64,
                 },
-                reduce_admits_tree: false,
-                reduce_folds_as_tree: false,
-            };
+            );
             let kernel =
                 omega_emit(&bound_op, NumericPolicy::llama_relaxed()).unwrap_or_else(|error| {
                     panic!("omega::emit(CachedSoftmaxWeights) failed: {error:?}")

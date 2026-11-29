@@ -212,14 +212,7 @@ impl BoundOpBuilder {
                 push_ready(
                     emitted,
                     node,
-                    BoundOp {
-                        node,
-                        dtype: *dtype,
-                        extents,
-                        kind: BoundOpKind::Iota,
-                        reduce_admits_tree: false,
-                        reduce_folds_as_tree: false,
-                    },
+                    BoundOp::new(node, *dtype, extents, BoundOpKind::Iota),
                 )?;
             }
             Op::Constant { dtype, value, .. } => {
@@ -227,14 +220,12 @@ impl BoundOpBuilder {
                 push_ready(
                     emitted,
                     node,
-                    BoundOp {
+                    BoundOp::new(
                         node,
-                        dtype: *dtype,
+                        *dtype,
                         extents,
-                        kind: BoundOpKind::Constant { value: *value },
-                        reduce_admits_tree: false,
-                        reduce_folds_as_tree: false,
-                    },
+                        BoundOpKind::Constant { value: *value },
+                    ),
                 )?;
             }
             Op::Elementwise {
@@ -735,17 +726,15 @@ pub(super) fn build_elementwise_op(
         operands = ?built_operands,
         "composed elementwise bound op"
     );
-    BoundOp {
+    BoundOp::new(
         node,
         dtype,
         extents,
-        kind: BoundOpKind::Elementwise {
+        BoundOpKind::Elementwise {
             body: composed_body,
             operands: built_operands,
         },
-        reduce_admits_tree: false,
-        reduce_folds_as_tree: false,
-    }
+    )
 }
 
 /// The held entries `compose` can reach from `operands`: every held node
@@ -861,11 +850,11 @@ pub(super) fn build_reduce_op(
             (out_layout, Some(lookup))
         }
     };
-    Ok(BoundOp {
+    Ok(BoundOp::new(
         node,
-        dtype: reduce.dtype,
-        extents: shape::fold_iteration_extents(node, reduce, shapes)?,
-        kind: BoundOpKind::Reduce {
+        reduce.dtype,
+        shape::fold_iteration_extents(node, reduce, shapes)?,
+        BoundOpKind::Reduce {
             element_body,
             reduce_op: reduce.body,
             init: reduce.init,
@@ -883,9 +872,7 @@ pub(super) fn build_reduce_op(
             epilogue_broadcast_axes: SmallVec::new(),
             accumulator: reduce.dtype,
         },
-        reduce_admits_tree: false,
-        reduce_folds_as_tree: false,
-    })
+    ))
 }
 
 /// [`layout_of`]'s counterpart for a scatter `out_map`'s `base` pattern:

@@ -350,11 +350,11 @@ pub(super) fn run_round_batched_reduce<B: Deref<Target = [f32]> + Sync>(
             unreachable!("stack_operand_index was found by locating a Some(lookup) above")
         };
         lookup.indices = route;
-        let round_bound = BoundOp {
-            node: resolved.node,
-            dtype: resolved.dtype,
-            extents: resolved.extents.clone(),
-            kind: BoundOpKind::Reduce {
+        let round_bound = BoundOp::new(
+            resolved.node,
+            resolved.dtype,
+            resolved.extents.clone(),
+            BoundOpKind::Reduce {
                 element_body: element_body.clone(),
                 reduce_op: *reduce_op,
                 init: *init,
@@ -368,9 +368,7 @@ pub(super) fn run_round_batched_reduce<B: Deref<Target = [f32]> + Sync>(
                 epilogue_broadcast_axes: epilogue_broadcast_axes.clone(),
                 accumulator: resolved.dtype,
             },
-            reduce_admits_tree: false,
-            reduce_folds_as_tree: false,
-        };
+        );
         if round == 0 {
             run_node_into_with_round_sink(
                 &round_bound,
@@ -2799,11 +2797,11 @@ mod rank_select_tests {
 
     #[test]
     fn rank_select_runner_reads_scores_then_keep_count() {
-        let select = BoundOp {
-            node: NodeId(9),
-            dtype: DType::FLOAT32,
-            extents: vec![12],
-            kind: BoundOpKind::TopFractionSelect {
+        let select = BoundOp::new(
+            NodeId(9),
+            DType::FLOAT32,
+            vec![12],
+            BoundOpKind::TopFractionSelect {
                 operands: vec![
                     (
                         NodeId(0),
@@ -2827,9 +2825,7 @@ mod rank_select_tests {
                 rows: 12,
                 has_keep_rows: false,
             },
-            reduce_admits_tree: false,
-            reduce_folds_as_tree: false,
-        };
+        );
         let mut buffers: Vec<Option<Vec<f32>>> = vec![None; 10];
         buffers[0] = Some(TWELVE_SCORES.to_vec());
         buffers[1] = Some(vec![3.0]);

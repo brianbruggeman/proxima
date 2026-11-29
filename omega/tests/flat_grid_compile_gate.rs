@@ -93,14 +93,7 @@ fn emit_flat(label: &str, bound: &BoundOp, policy: NumericPolicy) -> Kernel {
 }
 
 fn position_only(kind: BoundOpKind) -> BoundOp {
-    BoundOp {
-        node: NodeId(0),
-        dtype: DType::FLOAT32,
-        extents: vec![70_000, 70_000],
-        kind,
-        reduce_admits_tree: false,
-        reduce_folds_as_tree: false,
-    }
+    BoundOp::new(NodeId(0), DType::FLOAT32, vec![70_000, 70_000], kind)
 }
 
 fn layouts(count: u32) -> Vec<proxima_tensor::BoundOperand> {
@@ -282,11 +275,11 @@ fn dense_batched_scores() -> BoundOp {
 }
 
 fn gated_delta_net() -> BoundOp {
-    BoundOp {
-        node: NodeId(6),
-        dtype: DType::FLOAT32,
-        extents: vec![1, 1 << 25, 128],
-        kind: BoundOpKind::GatedDeltaNet {
+    BoundOp::new(
+        NodeId(6),
+        DType::FLOAT32,
+        vec![1, 1 << 25, 128],
+        BoundOpKind::GatedDeltaNet {
             operands: layouts(6),
             n_tokens: 1,
             kv_heads: 1,
@@ -298,9 +291,7 @@ fn gated_delta_net() -> BoundOp {
             inv_sqrt_key_dim: 0.5,
             state_out: NodeId(7),
         },
-        reduce_admits_tree: false,
-        reduce_folds_as_tree: false,
-    }
+    )
 }
 
 fn cached_softmax_weights() -> BoundOp {
@@ -326,11 +317,11 @@ fn cached_softmax_weights() -> BoundOp {
             )
         })
         .collect();
-    BoundOp {
-        node: NodeId(3),
-        dtype: DType::FLOAT32,
-        extents: vec![1024, attention_rows],
-        kind: BoundOpKind::CachedSoftmaxWeights {
+    BoundOp::new(
+        NodeId(3),
+        DType::FLOAT32,
+        vec![1024, attention_rows],
+        BoundOpKind::CachedSoftmaxWeights {
             operands,
             cached_weight_sum: NodeId(4),
             new_weight_sum: NodeId(5),
@@ -341,17 +332,15 @@ fn cached_softmax_weights() -> BoundOp {
             attention_rows,
             head_dim,
         },
-        reduce_admits_tree: false,
-        reduce_folds_as_tree: false,
-    }
+    )
 }
 
 fn cached_attention(query_groups: u64, new_key_rows: u64) -> BoundOp {
-    BoundOp {
-        node: NodeId(9),
-        dtype: DType::FLOAT32,
-        extents: vec![300_000_000, 1, 1, 4],
-        kind: BoundOpKind::CachedAttention {
+    BoundOp::new(
+        NodeId(9),
+        DType::FLOAT32,
+        vec![300_000_000, 1, 1, 4],
+        BoundOpKind::CachedAttention {
             operands: layouts(9),
             query_rows: 1,
             cached_key_rows: 0,
@@ -367,9 +356,7 @@ fn cached_attention(query_groups: u64, new_key_rows: u64) -> BoundOp {
             attention_sink: false,
             planes: proxima_tensor::bind::ScorePlanes::Paired,
         },
-        reduce_admits_tree: false,
-        reduce_folds_as_tree: false,
-    }
+    )
 }
 
 #[cfg(feature = "metal-moe-mul-mat-id")]
@@ -453,11 +440,11 @@ fn round_batched_gathered_matmul(round_count: u32) -> BoundOp {
     let mut wide_extents = extents;
     wide_extents[0] = 20_000_000;
     wide_extents[1] = 1_000;
-    BoundOp {
+    BoundOp::new(
         node,
         dtype,
-        extents: wide_extents,
-        kind: BoundOpKind::RoundBatchedReduce {
+        wide_extents,
+        BoundOpKind::RoundBatchedReduce {
             element_body,
             reduce_op,
             init,
@@ -473,9 +460,7 @@ fn round_batched_gathered_matmul(round_count: u32) -> BoundOp {
             round_routes: vec![route_node; round_count as usize],
             round_outputs: vec![node; round_count as usize],
         },
-        reduce_admits_tree: false,
-        reduce_folds_as_tree: false,
-    }
+    )
 }
 
 fn flat_kernels() -> Vec<(&'static str, Kernel)> {

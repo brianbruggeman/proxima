@@ -2031,8 +2031,8 @@ mod tests {
         };
         let own = type_token(op.node, op.dtype, caps)
             .expect("the op's own dtype renders under these caps");
-        let kernel = emit_wgsl(&op, caps)
-            .expect("an operand of another dtype than the op's own emits");
+        let kernel =
+            emit_wgsl(&op, caps).expect("an operand of another dtype than the op's own emits");
         assert!(
             kernel.source.contains(&format!("scratch[0] = {own}(")),
             "the operand read is converted to the op's scalar: {}",
@@ -2514,14 +2514,12 @@ mod tests {
 
     #[test]
     fn a_thread_count_that_wraps_u64_is_rejected_instead_of_truncated() {
-        let bound = BoundOp {
-            node: NodeId(0),
-            dtype: DType::FLOAT32,
-            extents: vec![u64::from(u32::MAX), u64::from(u32::MAX), 8],
-            kind: BoundOpKind::Iota,
-            reduce_admits_tree: false,
-            reduce_folds_as_tree: false,
-        };
+        let bound = BoundOp::new(
+            NodeId(0),
+            DType::FLOAT32,
+            vec![u64::from(u32::MAX), u64::from(u32::MAX), 8],
+            BoundOpKind::Iota,
+        );
 
         let rejected = emit_wgsl(&bound, WgslCaps::default());
 

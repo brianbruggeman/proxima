@@ -389,11 +389,11 @@ mod real_fixture_tests {
                 )
             })
             .collect();
-        BoundOp {
-            node: NodeId(node),
-            dtype: DType::FLOAT32,
-            extents: vec![49, 1, 8, 256],
-            kind: BoundOpKind::CachedAttention {
+        BoundOp::new(
+            NodeId(node),
+            DType::FLOAT32,
+            vec![49, 1, 8, 256],
+            BoundOpKind::CachedAttention {
                 operands,
                 query_rows: 49,
                 cached_key_rows: 512,
@@ -409,9 +409,7 @@ mod real_fixture_tests {
                 attention_sink: false,
                 planes: proxima_tensor::bind::ScorePlanes::Paired,
             },
-            reduce_admits_tree: false,
-            reduce_folds_as_tree: false,
-        }
+        )
     }
 
     /// The program the hazard tests use: `y`, a second reader of `y`, and a reduce with `y` in its

@@ -213,11 +213,11 @@ fn run_reduce_quantized_rejects_a_composed_body_wider_than_a_bare_weight_activat
         strides: smallvec::smallvec![1],
     };
 
-    let resolved = BoundOp {
-        node: NodeId(3),
-        dtype: DType::FLOAT32,
-        extents: alloc::vec![rows as u64, k as u64],
-        kind: BoundOpKind::Reduce {
+    let resolved = BoundOp::new(
+        NodeId(3),
+        DType::FLOAT32,
+        alloc::vec![rows as u64, k as u64],
+        BoundOpKind::Reduce {
             element_body: ComposedBody {
                 steps: alloc::vec![
                     step(
@@ -243,9 +243,7 @@ fn run_reduce_quantized_rejects_a_composed_body_wider_than_a_bare_weight_activat
             epilogue_broadcast_axes: smallvec::smallvec![],
             accumulator: DType::FLOAT32,
         },
-        reduce_admits_tree: false,
-        reduce_folds_as_tree: false,
-    };
+    );
     let buffers: Vec<Option<Cow<'_, [f32]>>> = alloc::vec![
         None,
         Some(Cow::Borrowed(x.as_slice())),
@@ -289,11 +287,11 @@ fn two_dim_contraction_reduce(rows: usize, units: usize, joints: usize, opposed:
     } else {
         smallvec::smallvec![contraction, joints as i64, 1]
     };
-    BoundOp {
-        node: NodeId(2),
-        dtype: DType::FLOAT32,
-        extents: alloc::vec![rows as u64, units as u64, joints as u64],
-        kind: BoundOpKind::Reduce {
+    BoundOp::new(
+        NodeId(2),
+        DType::FLOAT32,
+        alloc::vec![rows as u64, units as u64, joints as u64],
+        BoundOpKind::Reduce {
             element_body: ComposedBody::leaf(ScalarOp::Multiply),
             reduce_op: ScalarOp::Add,
             init: ReduceInit::Zero,
@@ -329,9 +327,7 @@ fn two_dim_contraction_reduce(rows: usize, units: usize, joints: usize, opposed:
             epilogue_broadcast_axes: smallvec::smallvec![],
             accumulator: DType::FLOAT32,
         },
-        reduce_admits_tree: false,
-        reduce_folds_as_tree: false,
-    }
+    )
 }
 
 /// A packed weight whose map strides the two contraction dims against
@@ -2203,11 +2199,11 @@ fn step(op: ScalarOp, args: &[StepArg]) -> BodyStep {
 }
 
 fn bound_f32_identity(lookup: Option<bind::Lookup>) -> BoundOp {
-    BoundOp {
-        node: NodeId(1),
-        dtype: DType::FLOAT32,
-        extents: vec![3],
-        kind: BoundOpKind::Elementwise {
+    BoundOp::new(
+        NodeId(1),
+        DType::FLOAT32,
+        vec![3],
+        BoundOpKind::Elementwise {
             body: ComposedBody::leaf(ScalarOp::Identity),
             operands: vec![(
                 NodeId(0),
@@ -2219,9 +2215,7 @@ fn bound_f32_identity(lookup: Option<bind::Lookup>) -> BoundOp {
                 None,
             )],
         },
-        reduce_admits_tree: false,
-        reduce_folds_as_tree: false,
-    }
+    )
 }
 
 #[test]
@@ -2544,11 +2538,11 @@ fn cached_attention_bound_step_runs_online_softmax() {
             )
         })
         .collect();
-    let resolved = BoundOp {
-        node: NodeId(8),
-        dtype: DType::FLOAT32,
-        extents: vec![1, 1, 1, 2],
-        kind: BoundOpKind::CachedAttention {
+    let resolved = BoundOp::new(
+        NodeId(8),
+        DType::FLOAT32,
+        vec![1, 1, 1, 2],
+        BoundOpKind::CachedAttention {
             operands,
             query_rows: 1,
             cached_key_rows: 1,
@@ -2564,9 +2558,7 @@ fn cached_attention_bound_step_runs_online_softmax() {
             attention_sink: false,
             planes: crate::bind::ScorePlanes::Paired,
         },
-        reduce_admits_tree: false,
-        reduce_folds_as_tree: false,
-    };
+    );
     let mut output = vec![0.0; 2];
     run_node_into(
         &resolved,
@@ -2615,11 +2607,11 @@ fn cached_attention_reads_each_key_half_through_its_own_base_of_a_one_row_key() 
         (NodeId(4), layout(0, &tail), None, None),
         (NodeId(5), layout(0, &tail), None, None),
     ];
-    let resolved = BoundOp {
-        node: NodeId(6),
-        dtype: DType::FLOAT32,
-        extents: vec![1, 1, 1, 2],
-        kind: BoundOpKind::CachedAttention {
+    let resolved = BoundOp::new(
+        NodeId(6),
+        DType::FLOAT32,
+        vec![1, 1, 1, 2],
+        BoundOpKind::CachedAttention {
             operands,
             query_rows: 1,
             cached_key_rows: 1,
@@ -2635,9 +2627,7 @@ fn cached_attention_reads_each_key_half_through_its_own_base_of_a_one_row_key() 
             attention_sink: false,
             planes: crate::bind::ScorePlanes::Paired,
         },
-        reduce_admits_tree: false,
-        reduce_folds_as_tree: false,
-    };
+    );
     let mut output = vec![0.0; 2];
     run_node_into(
         &resolved,
@@ -2685,28 +2675,28 @@ fn cached_attention_window_bounds_the_new_range_too() {
             )
         })
         .collect();
-    let attention = |cached_lower_inclusive: i64| BoundOp {
-        node: NodeId(8),
-        dtype: DType::FLOAT32,
-        extents: vec![3, 1, 1, 2],
-        kind: BoundOpKind::CachedAttention {
-            operands: operands.clone(),
-            query_rows: 3,
-            cached_key_rows: 1,
-            new_key_rows: 3,
-            kv_heads: 1,
-            query_groups: 1,
-            head_dim: 2,
-            rotary_dim: 2,
-            scale: 1.0,
-            cached_lower_inclusive,
-            new_upper_inclusive: 0,
-            arithmetic: crate::bind::CachedAttentionArithmetic::OnlineF32,
-            attention_sink: false,
-            planes: crate::bind::ScorePlanes::Paired,
-        },
-        reduce_admits_tree: false,
-        reduce_folds_as_tree: false,
+    let attention = |cached_lower_inclusive: i64| {
+        BoundOp::new(
+            NodeId(8),
+            DType::FLOAT32,
+            vec![3, 1, 1, 2],
+            BoundOpKind::CachedAttention {
+                operands: operands.clone(),
+                query_rows: 3,
+                cached_key_rows: 1,
+                new_key_rows: 3,
+                kv_heads: 1,
+                query_groups: 1,
+                head_dim: 2,
+                rotary_dim: 2,
+                scale: 1.0,
+                cached_lower_inclusive,
+                new_upper_inclusive: 0,
+                arithmetic: crate::bind::CachedAttentionArithmetic::OnlineF32,
+                attention_sink: false,
+                planes: crate::bind::ScorePlanes::Paired,
+            },
+        )
     };
 
     let mut windowed = vec![0.0; 6];
@@ -2804,11 +2794,11 @@ fn cached_softmax_weights_bound_step_matches_hand_computed_softmax() {
             None,
         ),
     ];
-    let resolved = BoundOp {
-        node: NodeId(3),
-        dtype: DType::FLOAT32,
-        extents: vec![2, 2],
-        kind: BoundOpKind::CachedSoftmaxWeights {
+    let resolved = BoundOp::new(
+        NodeId(3),
+        DType::FLOAT32,
+        vec![2, 2],
+        BoundOpKind::CachedSoftmaxWeights {
             operands,
             cached_weight_sum: NodeId(4),
             new_weight_sum: NodeId(5),
@@ -2819,9 +2809,7 @@ fn cached_softmax_weights_bound_step_matches_hand_computed_softmax() {
             attention_rows: attention_rows as u64,
             head_dim: 2,
         },
-        reduce_admits_tree: false,
-        reduce_folds_as_tree: false,
-    };
+    );
     let mut output = vec![0.0f32; 4];
     let mut extra_sink = Vec::new();
     run_cached_softmax_weights(&resolved, &buffers, &mut output, Some(&mut extra_sink))
@@ -2918,11 +2906,11 @@ fn cached_softmax_weights_group_max_folds_in_new_scores_when_larger() {
             None,
         ),
     ];
-    let resolved = BoundOp {
-        node: NodeId(3),
-        dtype: DType::FLOAT32,
-        extents: vec![1, 1],
-        kind: BoundOpKind::CachedSoftmaxWeights {
+    let resolved = BoundOp::new(
+        NodeId(3),
+        DType::FLOAT32,
+        vec![1, 1],
+        BoundOpKind::CachedSoftmaxWeights {
             operands,
             cached_weight_sum: NodeId(4),
             new_weight_sum: NodeId(5),
@@ -2933,9 +2921,7 @@ fn cached_softmax_weights_group_max_folds_in_new_scores_when_larger() {
             attention_rows: 1,
             head_dim: 1,
         },
-        reduce_admits_tree: false,
-        reduce_folds_as_tree: false,
-    };
+    );
     let mut output = vec![0.0f32; 1];
     run_cached_softmax_weights(&resolved, &buffers, &mut output, None)
         .expect("cached softmax weights bound step runs");
@@ -2956,11 +2942,11 @@ fn cached_softmax_weights_group_max_folds_in_new_scores_when_larger() {
 /// nodes 4, 5 and 6.
 fn two_row_cached_softmax_weights_op() -> BoundOp {
     let attention_rows = 2u64;
-    BoundOp {
-        node: NodeId(3),
-        dtype: DType::FLOAT32,
-        extents: vec![2, 2],
-        kind: BoundOpKind::CachedSoftmaxWeights {
+    BoundOp::new(
+        NodeId(3),
+        DType::FLOAT32,
+        vec![2, 2],
+        BoundOpKind::CachedSoftmaxWeights {
             operands: vec![
                 (
                     NodeId(0),
@@ -2999,9 +2985,7 @@ fn two_row_cached_softmax_weights_op() -> BoundOp {
             attention_rows,
             head_dim: 2,
         },
-        reduce_admits_tree: false,
-        reduce_folds_as_tree: false,
-    }
+    )
 }
 
 fn two_row_cached_softmax_weights_inputs() -> Vec<Option<Vec<f32>>> {
@@ -3118,11 +3102,11 @@ fn cached_attention_bound_step_scores_the_partial_rotary_pass_plane() {
             )
         })
         .collect();
-    let resolved = BoundOp {
-        node: NodeId(10),
-        dtype: DType::FLOAT32,
-        extents: vec![1, 1, 1, 4],
-        kind: BoundOpKind::CachedAttention {
+    let resolved = BoundOp::new(
+        NodeId(10),
+        DType::FLOAT32,
+        vec![1, 1, 1, 4],
+        BoundOpKind::CachedAttention {
             operands,
             query_rows: 1,
             cached_key_rows: 1,
@@ -3138,9 +3122,7 @@ fn cached_attention_bound_step_scores_the_partial_rotary_pass_plane() {
             attention_sink: false,
             planes: crate::bind::ScorePlanes::Paired,
         },
-        reduce_admits_tree: false,
-        reduce_folds_as_tree: false,
-    };
+    );
     let mut output = vec![0.0; 4];
     run_node_into(
         &resolved,
@@ -3170,11 +3152,11 @@ fn scan_width_unary_stride_two_matches_a_running_sum_reference() {
     let k = 6usize;
     let data = random_vec(0x5ca4_0000, 2 * k);
 
-    let resolved = BoundOp {
-        node: NodeId(1),
-        dtype: DType::FLOAT32,
-        extents: alloc::vec![k as u64],
-        kind: BoundOpKind::Reduce {
+    let resolved = BoundOp::new(
+        NodeId(1),
+        DType::FLOAT32,
+        alloc::vec![k as u64],
+        BoundOpKind::Reduce {
             element_body: ComposedBody {
                 steps: alloc::vec![step(ScalarOp::Identity, &[StepArg::Operand(0)])],
             },
@@ -3203,9 +3185,7 @@ fn scan_width_unary_stride_two_matches_a_running_sum_reference() {
             epilogue_broadcast_axes: smallvec::smallvec![],
             accumulator: DType::FLOAT32,
         },
-        reduce_admits_tree: false,
-        reduce_folds_as_tree: false,
-    };
+    );
 
     let mut actual = vec![0.0f32; k];
     run_scan(&resolved, &[Some(data.as_slice())], &mut actual).expect("stride-2 cumsum runs");
@@ -3264,14 +3244,12 @@ fn bound_op_for_gate(
             )
         })
         .collect();
-    BoundOp {
-        node: NodeId(strides.len() as u32),
-        dtype: DType::FLOAT32,
-        extents: vec![32],
-        kind: BoundOpKind::Elementwise { body, operands },
-        reduce_admits_tree: false,
-        reduce_folds_as_tree: false,
-    }
+    BoundOp::new(
+        NodeId(strides.len() as u32),
+        DType::FLOAT32,
+        vec![32],
+        BoundOpKind::Elementwise { body, operands },
+    )
 }
 
 #[proxima::test]
@@ -12134,11 +12112,11 @@ fn an_ungathered_reduce_refuses_a_strided_weight() {
         base: 0,
         strides: smallvec::smallvec![0, 1],
     };
-    let resolved = BoundOp {
-        node: NodeId(2),
-        dtype: DType::FLOAT32,
-        extents: alloc::vec![rows as u64, k as u64],
-        kind: BoundOpKind::Reduce {
+    let resolved = BoundOp::new(
+        NodeId(2),
+        DType::FLOAT32,
+        alloc::vec![rows as u64, k as u64],
+        BoundOpKind::Reduce {
             element_body: ComposedBody {
                 steps: alloc::vec![step(
                     ScalarOp::Multiply,
@@ -12160,9 +12138,7 @@ fn an_ungathered_reduce_refuses_a_strided_weight() {
             epilogue_operands: Vec::new(),
             epilogue_broadcast_axes: smallvec::smallvec![],
         },
-        reduce_admits_tree: false,
-        reduce_folds_as_tree: false,
-    };
+    );
     let buffers: Vec<Option<Cow<'_, [f32]>>> = alloc::vec![None, Some(Cow::Borrowed(x.as_slice()))];
     let mut output = vec![0.0f32; rows];
 
@@ -13005,11 +12981,11 @@ fn reduce_epilogue_only_quantized_weight_is_materialized_before_evaluation() {
     let mut gate_dequantized = vec![0.0f32; rows as usize];
     dequantize(&gate_bytes, &mut gate_dequantized).expect("the packed gate block dequantizes");
 
-    let resolved = BoundOp {
-        node: NodeId(2),
-        dtype: DType::FLOAT32,
-        extents: alloc::vec![rows as u64, k as u64],
-        kind: BoundOpKind::Reduce {
+    let resolved = BoundOp::new(
+        NodeId(2),
+        DType::FLOAT32,
+        alloc::vec![rows as u64, k as u64],
+        BoundOpKind::Reduce {
             element_body: ComposedBody {
                 steps: alloc::vec![step(ScalarOp::Identity, &[StepArg::Operand(0)])],
             },
@@ -13049,9 +13025,7 @@ fn reduce_epilogue_only_quantized_weight_is_materialized_before_evaluation() {
             epilogue_broadcast_axes: smallvec::smallvec![],
             accumulator: DType::FLOAT32,
         },
-        reduce_admits_tree: false,
-        reduce_folds_as_tree: false,
-    };
+    );
 
     let quantized_weights: BTreeMap<NodeId, QuantizedBlock> = BTreeMap::from([(
         gate_node,
@@ -15232,11 +15206,11 @@ fn round_batched_reduce_matches_k_sequential_reduces() {
         panic!("round0 must bind to a plain Reduce before the hand-collapse below");
     };
 
-    let merged = BoundOp {
-        node: bound_round0.node,
-        dtype: bound_round0.dtype,
-        extents: bound_round0.extents.clone(),
-        kind: BoundOpKind::RoundBatchedReduce {
+    let merged = BoundOp::new(
+        bound_round0.node,
+        bound_round0.dtype,
+        bound_round0.extents.clone(),
+        BoundOpKind::RoundBatchedReduce {
             element_body,
             reduce_op,
             init,
@@ -15252,9 +15226,7 @@ fn round_batched_reduce_matches_k_sequential_reduces() {
             round_routes: alloc::vec![route0, route1],
             round_outputs: alloc::vec![round0, round1],
         },
-        reduce_admits_tree: false,
-        reduce_folds_as_tree: false,
-    };
+    );
 
     let mut merged_output = [0.0f32; 1];
     let mut round_sink: Vec<Vec<f32>> = Vec::new();
@@ -17034,16 +17006,16 @@ fn end_aligned_attention_output(
         })
         .collect();
     let groups = END_ALIGNED_KV_HEADS * END_ALIGNED_QUERY_GROUPS;
-    let attention = BoundOp {
-        node: NodeId(8),
-        dtype: DType::FLOAT32,
-        extents: vec![
+    let attention = BoundOp::new(
+        NodeId(8),
+        DType::FLOAT32,
+        vec![
             u64::from(query_rows),
             u64::from(END_ALIGNED_KV_HEADS),
             u64::from(END_ALIGNED_QUERY_GROUPS),
             u64::from(head_dim),
         ],
-        kind: BoundOpKind::CachedAttention {
+        BoundOpKind::CachedAttention {
             operands,
             query_rows: u64::from(query_rows),
             cached_key_rows: 0,
@@ -17059,9 +17031,7 @@ fn end_aligned_attention_output(
             attention_sink: false,
             planes: crate::bind::ScorePlanes::Paired,
         },
-        reduce_admits_tree: false,
-        reduce_folds_as_tree: false,
-    };
+    );
     let mut output = vec![0.0; (query_rows * groups * head_dim) as usize];
     run_node_into(
         &attention,

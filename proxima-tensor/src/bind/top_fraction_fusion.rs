@@ -94,14 +94,7 @@ pub fn top_fraction_candidates(
             rows,
             has_keep_rows: union_keep.is_some(),
         };
-        let fused = BoundOp {
-            node: NodeId(root as u32),
-            dtype: DType::FLOAT32,
-            extents: alloc::vec![rows],
-            reduce_admits_tree: false,
-            reduce_folds_as_tree: false,
-            kind,
-        };
+        let fused = BoundOp::new(NodeId(root as u32), DType::FLOAT32, alloc::vec![rows], kind);
         candidates.push((fused, absorbed));
     }
     let covered: BTreeSet<NodeId> = candidates

@@ -4770,14 +4770,12 @@ async fn cuda_cached_attention_matches_f64_oracle_with_causal_mask(
         random_vec(14, rows * heads * pair),
         random_vec(15, rows * heads * head_dim),
     ];
-    let op = proxima_tensor::BoundOp {
-        node: NodeId(8),
-        dtype: DType::FLOAT32,
-        extents: vec![rows as u64, heads as u64, groups as u64, head_dim as u64],
-        kind: causal_attention_kind(rows as u64, heads as u64, groups as u64, head_dim as u64),
-        reduce_admits_tree: false,
-        reduce_folds_as_tree: false,
-    };
+    let op = proxima_tensor::BoundOp::new(
+        NodeId(8),
+        DType::FLOAT32,
+        vec![rows as u64, heads as u64, groups as u64, head_dim as u64],
+        causal_attention_kind(rows as u64, heads as u64, groups as u64, head_dim as u64),
+    );
     let kernel = omega::emit_cuda(&op).expect("attention emits");
     let driver = omega::CudaDriver::new(0).expect("a real cuda device");
     let mut arena = driver.new_arena();
@@ -4944,14 +4942,12 @@ async fn cuda_split_decode_attention_matches_f64_oracle(#[case] cached: usize) {
         random_vec(26, heads * pair),
         random_vec(27, cached_values_len),
     ];
-    let op = proxima_tensor::BoundOp {
-        node: NodeId(20),
-        dtype: DType::FLOAT32,
-        extents: vec![1, heads as u64, groups as u64, head_dim as u64],
-        kind: decode_attention_kind(cached as u64, heads as u64, groups as u64, head_dim as u64),
-        reduce_admits_tree: false,
-        reduce_folds_as_tree: false,
-    };
+    let op = proxima_tensor::BoundOp::new(
+        NodeId(20),
+        DType::FLOAT32,
+        vec![1, heads as u64, groups as u64, head_dim as u64],
+        decode_attention_kind(cached as u64, heads as u64, groups as u64, head_dim as u64),
+    );
     let device = omega::EmitDevice {
         multiprocessors: 36,
     };
@@ -5228,14 +5224,12 @@ fn run_prefill_attention(
     if let proxima_tensor::BoundOpKind::CachedAttention { planes, .. } = &mut kind {
         *planes = score_planes;
     }
-    let op = proxima_tensor::BoundOp {
-        node: NodeId(30),
-        dtype: DType::FLOAT32,
-        extents: vec![rows as u64, heads as u64, groups as u64, head_dim as u64],
+    let op = proxima_tensor::BoundOp::new(
+        NodeId(30),
+        DType::FLOAT32,
+        vec![rows as u64, heads as u64, groups as u64, head_dim as u64],
         kind,
-        reduce_admits_tree: false,
-        reduce_folds_as_tree: false,
-    };
+    );
     let kernel = omega::emit_cuda_with_policy(&op, policy).expect("attention emits");
     let driver = omega::CudaDriver::new(0).expect("a real cuda device");
     let mut arena = driver.new_arena();
@@ -5470,14 +5464,12 @@ async fn exact_policy_keeps_the_f32_prefill_attention_kernel_and_mma_stays_off(
         head_dim,
         rotary_dim: head_dim,
     };
-    let op = proxima_tensor::BoundOp {
-        node: NodeId(30),
-        dtype: DType::FLOAT32,
-        extents: vec![37, 2, 2, head_dim as u64],
-        kind: prefill_attention_kind(&shape),
-        reduce_admits_tree: false,
-        reduce_folds_as_tree: false,
-    };
+    let op = proxima_tensor::BoundOp::new(
+        NodeId(30),
+        DType::FLOAT32,
+        vec![37, 2, 2, head_dim as u64],
+        prefill_attention_kind(&shape),
+    );
     let exact = NumericPolicy::bit_exact().with_reassociation(true);
     let kernel = omega::emit_cuda_with_policy(&op, exact).expect("exact attention emits");
     assert!(
@@ -5515,14 +5507,12 @@ async fn tiled_prefill_attention_never_stores_past_the_last_query_row(
     let planes = prefill_attention_planes(&shape);
     let row_width = shape.heads * shape.groups * shape.head_dim;
     let padded_rows = rows.div_ceil(16) * 16 + 16;
-    let op = proxima_tensor::BoundOp {
-        node: NodeId(30),
-        dtype: DType::FLOAT32,
-        extents: vec![rows as u64, 1, 2, 128],
-        kind: prefill_attention_kind(&shape),
-        reduce_admits_tree: false,
-        reduce_folds_as_tree: false,
-    };
+    let op = proxima_tensor::BoundOp::new(
+        NodeId(30),
+        DType::FLOAT32,
+        vec![rows as u64, 1, 2, 128],
+        prefill_attention_kind(&shape),
+    );
     let exact = NumericPolicy::bit_exact().with_reassociation(true);
     let kernel = omega::emit_cuda_with_policy(&op, exact).expect("tiled attention emits");
     assert!(
@@ -7460,7 +7450,9 @@ fn run_gathered_experts_on_cuda(
 async fn packed_levels_route_strided_experts_at_cpu_parity(
     #[case] wire_type: proxima_gguf::GgmlType,
 ) {
-    let codec = wire_type.numeric_format().expect("packed checkpoint type has a codec");
+    let codec = wire_type
+        .numeric_format()
+        .expect("packed checkpoint type has a codec");
     let (experts, rows) = (2usize, 2usize);
     let width = usize::from(codec.elements_per_block());
     let block_bytes = usize::from(codec.bytes_per_block());
@@ -7479,14 +7471,20 @@ async fn packed_levels_route_strided_experts_at_cpu_parity(
                     .wrapping_add((expert * 47 + row * 113) as u8);
             }
             let start = (expert * rows + row) * width;
-            proxima_gguf::quant::dispatch::dequantize(wire_type, block, &mut decoded[start..start + width])
-                .expect("GGUF reference decodes the weight block");
+            proxima_gguf::quant::dispatch::dequantize(
+                wire_type,
+                block,
+                &mut decoded[start..start + width],
+            )
+            .expect("GGUF reference decodes the weight block");
         }
     }
 
     let route = [1.0, 0.0, 1.0];
     let activation: Vec<_> = [-0.375, -0.25, -0.125, 0.0, 0.125, 0.25, 0.375]
-        .into_iter().cycle().take(route.len() * width)
+        .into_iter()
+        .cycle()
+        .take(route.len() * width)
         .collect();
     let expected: Vec<_> = route
         .iter()
@@ -7495,12 +7493,22 @@ async fn packed_levels_route_strided_experts_at_cpu_parity(
             let start = expert as usize * rows * width;
             decoded[start..start + rows * width]
                 .chunks_exact(width)
-                .map(move |weights| weights.iter().zip(input).fold(0.0, |sum, (left, right)| sum + left * right))
+                .map(move |weights| {
+                    weights
+                        .iter()
+                        .zip(input)
+                        .fold(0.0, |sum, (left, right)| sum + left * right)
+                })
         })
         .collect();
 
     let from_cuda = run_gathered_experts_on_cuda(
-        QuantizedBlock::PackedStrided { codec, bytes: &packed, expert_bytes, stride_bytes },
+        QuantizedBlock::PackedStrided {
+            codec,
+            bytes: &packed,
+            expert_bytes,
+            stride_bytes,
+        },
         (experts as u32, rows as u32, width as u32),
         &route,
         &activation,
@@ -7891,39 +7899,61 @@ fn an_out_of_range_stacked_q8_0_expert_route_faults_on_the_staged_gathered_dp4a(
     }
 }
 
-
 #[test]
 fn gathered_activations_above_the_tile_range_stay_finite_on_cuda() {
     let (experts, rows, depth) = (2usize, 128usize, 512usize);
     let tokens = usize::try_from(omega::sized::CUDA_GROUPED_CONTRACTION_MIN_TOKENS)
-        .expect("the minimum fits a count") + 16;
+        .expect("the minimum fits a count")
+        + 16;
     let (program, sum) =
         gathered_expert_program(experts as u32, rows as u32, depth as u32, tokens as u32);
     let column = |expert, row| (expert * 241 + row) % depth;
-    let codec = omega::cuda::target::Target::CUDA.mma_operand_codec().expect("CUDA MMA input codec");
+    let codec = omega::cuda::target::Target::CUDA
+        .mma_operand_codec()
+        .expect("CUDA MMA input codec");
     let stride = usize::from(codec.bytes_per_block());
     let weights = [0.5, -0.5];
     let mut packed_weight = vec![0u8; experts * rows * depth * stride];
     for (expert, weight) in weights.iter().enumerate().take(experts) {
         for row in 0..rows {
             let offset = ((expert * rows + row) * depth + column(expert, row)) * stride;
-            proxima_numeric::encode_scalar(*weight, &codec, &mut packed_weight[offset..offset + stride])
-                .expect("the tile stores the signed power of two exactly");
+            proxima_numeric::encode_scalar(
+                *weight,
+                &codec,
+                &mut packed_weight[offset..offset + stride],
+            )
+            .expect("the tile stores the signed power of two exactly");
         }
     }
     let route: Vec<_> = [0.0, 1.0].into_iter().cycle().take(tokens).collect();
     let activation: Vec<_> = std::iter::successors(Some(65_536.0), |value| Some(value + 2_048.0))
-        .take(7).cycle().take(tokens * depth)
+        .take(7)
+        .cycle()
+        .take(tokens * depth)
         .collect();
     let named = [
-        ("weight", QuantizedBlock::Packed { codec, bytes: &packed_weight }),
+        (
+            "weight",
+            QuantizedBlock::Packed {
+                codec,
+                bytes: &packed_weight,
+            },
+        ),
         ("route", QuantizedBlock::from(route.as_slice())),
         ("activation", QuantizedBlock::from(activation.as_slice())),
     ];
     let strict = NumericPolicy::bit_exact().with_reassociation(true);
     let plan = |policy| {
-        plan_named(Engine::Gpu, Some(GpuDriver::Cuda), &program, &[], &named, &[sum], policy)
-            .expect("the gathered product plans on CUDA")
+        plan_named(
+            Engine::Gpu,
+            Some(GpuDriver::Cuda),
+            &program,
+            &[],
+            &named,
+            &[sum],
+            policy,
+        )
+        .expect("the gathered product plans on CUDA")
     };
     let is_grouped = |plan: &Plan| {
         cuda_kernel_identities(plan)
@@ -7933,7 +7963,10 @@ fn gathered_activations_above_the_tile_range_stay_finite_on_cuda() {
             .any(|entry| entry.contains("_grp1"))
     };
     let relaxed = plan(strict.with_input_rounding(true));
-    assert!(is_grouped(&relaxed), "rounding admits the grouped MMA tile for this shape");
+    assert!(
+        is_grouped(&relaxed),
+        "rounding admits the grouped MMA tile for this shape"
+    );
 
     let mut exact = plan(strict);
     let actual = execute_plan_named(&mut exact, &named).expect("the strict product runs on CUDA");
@@ -7943,10 +7976,17 @@ fn gathered_activations_above_the_tile_range_stay_finite_on_cuda() {
         let weight = weights[expert];
         for row in 0..rows {
             let expected = input[column(expert, row)] * weight;
-            assert_eq!(actual.root()[token * rows + row], expected, "token {token}, row {row}");
+            assert_eq!(
+                actual.root()[token * rows + row],
+                expected,
+                "token {token}, row {row}"
+            );
         }
     }
-    assert!(!is_grouped(&exact), "strict inputs must bypass the narrower grouped MMA tile");
+    assert!(
+        !is_grouped(&exact),
+        "strict inputs must bypass the narrower grouped MMA tile"
+    );
 }
 
 /// Every codec the tensor-core gemm decodes and `arbitrary_blocks` can fill: a gathered expert
@@ -8003,9 +8043,25 @@ fn a_gathered_expert_product_above_the_grouped_minimum_takes_the_grouped_kernel_
             tokens.try_into().unwrap(),
         );
         let mut named = as_named_blocks(&inputs);
-        named.push(("weight", QuantizedBlock::Packed { codec, bytes: &weight }));
-        let mut plan = plan_named(Engine::Gpu, Some(GpuDriver::Cuda), &program, &[], &named, &[sum], NumericPolicy::bit_exact().with_reassociation(true).with_input_rounding(true))
-            .expect("the gathered expert product plans on cuda");
+        named.push((
+            "weight",
+            QuantizedBlock::Packed {
+                codec,
+                bytes: &weight,
+            },
+        ));
+        let mut plan = plan_named(
+            Engine::Gpu,
+            Some(GpuDriver::Cuda),
+            &program,
+            &[],
+            &named,
+            &[sum],
+            NumericPolicy::bit_exact()
+                .with_reassociation(true)
+                .with_input_rounding(true),
+        )
+        .expect("the gathered expert product plans on cuda");
         let identities = cuda_kernel_identities(&plan).expect("a cuda plan");
         let entries: Vec<&str> = identities
             .iter()
