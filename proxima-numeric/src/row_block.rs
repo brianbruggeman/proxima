@@ -13,7 +13,8 @@
 //! named here, so a new block format that fits lowers by being a constant in
 //! [`crate::block_layout`], not by editing a whitelist.
 
-use crate::block_layout::{BlockLayout, Field, Plane};
+use crate::block_layout::{BlockLayout, ByteCodes, Field, Plane};
+use crate::float_layout::SignEncoding;
 use crate::format::NumericFormat;
 
 const BYTE_BITS: usize = 8;
@@ -100,9 +101,53 @@ fn plane_in_bytes(plane: &Plane, elements: usize, block_bytes: usize) -> bool {
     })
 }
 
+/// The code geometry of a unit-scale block whose codes are one byte each and are the value before
+/// the scale: no sub-blocks, one scale, no min, multiplier 1, bias 0, whole-byte codes laid end
+/// to end. The reason names the first property the layout lacks.
+///
+/// # Errors
+/// The property of `layout` a one-byte-per-code read does not cover.
+pub fn one_byte_codes(layout: &BlockLayout) -> Result<ByteCodes, &'static str> {
+    require(layout.sub.is_none(), "no sub-blocks")?;
+    require(layout.scale_runs.is_none(), "one scale for the block")?;
+    require(layout.min.is_none(), "no block min")?;
+    require(layout.multiplier == 1 && layout.element.bias == 0, "code is the value before the scale")?;
+    let codes = layout.contiguous_byte_codes().ok_or("whole-byte codes laid end to end")?;
+    require(codes.code_bytes == 1, "one byte per code")?;
+    Ok(codes)
+}
+
+/// Whether the codes of a one-scale block can be read through the layout's planes: no sub-blocks,
+/// one scale, a nonempty block and an unsigned assembled code.
+///
+/// # Errors
+/// The property of `layout` a plane read does not cover.
+pub fn plane_read_admitted(layout: &BlockLayout) -> Result<(), &'static str> {
+    require(layout.sub.is_none(), "no sub-blocks")?;
+    require(layout.scale_runs.is_none(), "one scale for the block")?;
+    require(layout.elements > 0, "a block has elements")?;
+    require(layout.element.code.sign != SignEncoding::TwosComplement, "unsigned assembled code")
+}
+
+/// Whether `field` is stored whole and at an offset that is a multiple of its own width, so it
+/// loads as one native value.
+///
+/// # Errors
+/// The property of `field` a native load does not cover.
+pub fn native_field_admitted(field: &Field) -> Result<(), &'static str> {
+    require(field.pieces.is_none(), "whole stored field")?;
+    let bytes = u16::from(field.layout.width()) / 8;
+    require(field.byte_offset.is_multiple_of(bytes), "field is naturally aligned")
+}
+
+fn require(condition: bool, reason: &'static str) -> Result<(), &'static str> {
+    if condition { Ok(()) } else { Err(reason) }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{RowBlockShape, row_block_shape};
+    use super::{RowBlockShape, native_field_admitted, one_byte_codes, plane_read_admitted, row_block_shape};
+    use crate::block_layout::BlockLayout;
     use crate::decode::decode_blocks;
     use crate::format::NumericFormat;
 
@@ -233,5 +278,32 @@ mod tests {
     fn f16_worked_example_f32_constants_are_the_widened_halves() {
         assert_eq!(half::f16::from_bits(0x3555).to_f32().to_bits(), 0x3EAA_A000);
         assert_eq!(half::f16::from_bits(0x0400).to_f32().to_bits(), 0x3880_0000);
+    }
+
+    #[test]
+    fn a_signed_byte_run_has_one_byte_codes_and_a_nibble_run_does_not() {
+        let codes = one_byte_codes(&BlockLayout::Q8_0).expect("a byte code under one scale is a one-byte-per-code run");
+        assert_eq!(codes.code_bytes, 1);
+        assert_eq!(one_byte_codes(&BlockLayout::Q4_0), Err("code is the value before the scale"));
+    }
+
+    #[test]
+    fn a_sub_blocked_layout_or_one_with_a_min_has_no_one_byte_codes() {
+        assert_eq!(one_byte_codes(&BlockLayout::Q4_K), Err("no sub-blocks"));
+        assert_eq!(one_byte_codes(&BlockLayout::Q4_1), Err("no block min"));
+    }
+
+    #[test]
+    fn the_plane_read_admits_unsigned_unit_scale_blocks_and_refuses_signed_or_sub_blocked() {
+        for layout in [BlockLayout::Q4_0, BlockLayout::Q4_1, BlockLayout::Q5_0, BlockLayout::Q5_1] {
+            assert_eq!(plane_read_admitted(&layout), Ok(()), "{layout:?}");
+        }
+        assert_eq!(plane_read_admitted(&BlockLayout::Q8_0), Err("unsigned assembled code"));
+        assert_eq!(plane_read_admitted(&BlockLayout::Q4_K), Err("no sub-blocks"));
+    }
+
+    #[test]
+    fn a_whole_aligned_scale_field_is_a_native_load() {
+        assert_eq!(native_field_admitted(&BlockLayout::Q8_0.scale), Ok(()));
     }
 }

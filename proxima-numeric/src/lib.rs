@@ -70,6 +70,7 @@ pub mod format_id;
 pub mod fused;
 pub mod int8_dot;
 pub mod lane;
+pub mod lane_run;
 pub mod numeric;
 pub mod numerics;
 #[cfg(feature = "alloc")]

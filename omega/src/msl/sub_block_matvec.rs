@@ -19,6 +19,7 @@ use alloc::vec::Vec;
 
 use proxima_numeric::LevelTable;
 use proxima_numeric::block_layout::{BlockLayout, Coded, Digit, Field};
+use proxima_numeric::row_block::native_field_admitted;
 
 use super::layout_render::hardware_type;
 use super::sub_block_assembled_matvec::assembled_matvec_msl;
@@ -428,10 +429,8 @@ fn code_value(pair: &str, nibble: usize, last: usize, coded: &Coded) -> String {
 }
 
 pub(super) fn typed_field_read(field: &Field) -> Result<String, SubBlockMatvecRefusal> {
-    require(field.pieces.is_none(), "whole stored field")?;
+    native_field_admitted(field).map_err(SubBlockMatvecRefusal)?;
     let native = hardware_type(&field.layout).ok_or(SubBlockMatvecRefusal("field is a hardware type"))?;
-    let bytes = u16::from(field.layout.width()) / 8;
-    require(field.byte_offset.is_multiple_of(bytes), "field is naturally aligned")?;
     Ok(format!("(float)(*(device const {native} *)(blk + {}u))", field.byte_offset))
 }
 

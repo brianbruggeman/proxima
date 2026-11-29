@@ -1018,59 +1018,6 @@ pub(super) fn push_static_reduce_fold(
     Ok(())
 }
 
-/// The SIMD-group cooperative fold: `SIMD_WIDTH` lanes split one output
-/// element's contraction axis, each striding through `reduction_total` by
-/// `SIMD_WIDTH` so every element is visited by exactly one lane, then
-/// combine via [`simd_combine_fn`]. Gathered expert products with a route
-/// invariant across the reduction use the same fold; their route index is
-/// fetched once per simdgroup and broadcast before the strided walk. Only lane 0 writes the result, and only
-/// lane 0 seeds from the `BoundOp`'s real `ReduceInit` — every other lane
-/// seeds from [`cooperative_identity_token`] so the true seed is folded into
-/// the group exactly once (see that function's doc). `gid / SIMD_WIDTH` is a
-/// valid output index, and `gid % SIMD_WIDTH` a valid lane-within-group
-/// index, because [`GridSpec::threadgroup_width`] always pins the dispatched
-/// threadgroup width to a whole multiple of `SIMD_WIDTH` — see
-/// `crate::metal::dispatch` — and Metal's `dispatchThreads:
-/// threadsPerThreadgroup:` (the API `dispatch` always calls) defines
-/// `[[thread_position_in_grid]]` as `threadgroup_position_in_grid *
-/// threadgroup_width + thread_position_in_threadgroup` even in the boundary
-/// (non-full) threadgroup, so `gid` stays a flat global index unaffected by
-/// how many `SIMD_WIDTH`-lane simdgroups the driver packs into one
-/// threadgroup. The row-blocked packed path widens this multiple via
-/// [`crate::sized::PACKED_ROW_BLOCK_SIMDGROUPS`]; every other cooperative
-/// reduce stays at exactly one simdgroup per threadgroup.
-/// Gather is out of scope here: [`reduce_is_cooperative_dispatch`] never selects this
-/// path when the op gathers, so operand offsets are read straight off
-/// `operand_base`/`operand_strides` with no fetch/fault machinery.
-/// See [`PackedRowBlock`]. Emits the whole body for the row-blocked packed
-/// path; the caller has already emitted `output_index` (a GROUP index here)
-/// and `lane`.
-///
-/// Whether the Q4_K arm below may defer a sub-block's scale/min to ONCE per
-/// sub-block instead of once per element. The identity that makes this legal,
-/// `sum_j (scale*nibble_j - min)*act_j == scale*sum(nibble_j*act_j) -
-/// min*sum(act_j)`, holds only when the reduction is a plain sum of products:
-/// `reduce_op == Add` (`Multiply`/`Maximum`/`Minimum` are also legal under
-/// [`is_cooperative_reduce_op`] and all break the identity — a `Maximum`
-/// reduce cannot be pulled outside a per-element scale at all) AND the fused
-/// element body is EXACTLY `scratch[weight] * scratch[other]`, no other
-/// steps (a fused body inserts arbitrary extra `ScalarOp`s between the raw
-/// product and the reduce, any of which the identity does not survive).
-/// Mirrors `ggml-metal.metal:5157-5175`'s `acc1`/`dall` shape
-/// (`docs/discipline.md` ROW 106); the other two codecs are untouched — see
-/// this function's own Q5_K/Q6_K arms for why.
-pub(super) fn is_plain_product_reduce(
-    resolved: &BoundOp,
-    reduce_op: ScalarOp,
-    weight: usize,
-    other: usize,
-) -> bool {
-    if reduce_op != ScalarOp::Add {
-        return false;
-    }
-    is_product_of(resolved.element_body(), weight as u16, other as u16)
-}
-
 /// Whether the row-blocked kernel has a rendered body for a level-set codec: the reduce is a plain
 /// product, the activations are real f32, and the build selects the ggml-geometry bodies. The one
 /// predicate both `classify_packed_row_block` (admission) and `PackedBodySelect::select`

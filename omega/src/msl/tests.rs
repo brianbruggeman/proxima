@@ -6936,31 +6936,6 @@ fn packed_row_nsg2_off_leaves_the_threadgroup_width_unchanged() {
     );
 }
 
-#[proxima::test]
-#[case::two_sweeps_feed_two_simdgroups(64, 4, 2)]
-#[case::two_sweeps_stay_two_under_a_wide_ceiling(64, 8, 2)]
-#[case::four_sweeps_feed_four_simdgroups(128, 4, 4)]
-#[case::router_bf16_k2048_run8_capped(256, 4, 4)]
-#[case::router_bf16_k2048_run8_uncapped(256, 8, 8)]
-#[case::under_one_sweep_clamps_to_one(24, 4, 1)]
-#[case::empty_reduction_is_one(0, 4, 1)]
-#[case::three_sweeps_round_down_to_two(96, 8, 2)]
-#[case::two_sweeps_with_max_one(64, 1, 1)]
-#[case::four_sweeps_with_max_one(128, 1, 1)]
-#[case::router_with_max_one(256, 1, 1)]
-async fn k_split_for_holds_units_over_lanes_to_a_power_of_two(
-    #[case] units: u64,
-    #[case] max: u64,
-    #[case] expected: u64,
-) {
-    let split = k_split_for(units, 32, max);
-
-    assert_eq!(
-        split, expected,
-        "{units} units over 32 lanes with max {max}"
-    );
-}
-
 #[test]
 fn only_the_whole_unit_bodies_split_k() {
     let bodies = [

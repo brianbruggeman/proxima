@@ -3204,39 +3204,6 @@ pub(super) fn row_block_extent_multiple(codec: Codec) -> Option<usize> {
     }
 }
 
-/// Whether `codec`'s row-blocked body addresses one 256-element super-block span per step, so its
-/// reduce extent must be a multiple of 256. Decided by the block layout's super-block geometry,
-/// never by a format name: the sub-blocked K-quant family (one 256-element block of sub-blocks) and
-/// the flat scaled blocks the super-element readers serve (`Q8_0`'s signed byte run, `Q4_0`'s
-/// nibbles, fp6's straddling fields, eight 32-element blocks per span). A format the layout-rendered
-/// block body serves is [`block_rendered_elements`]'s to admit, never this arm.
-pub(super) fn legacy_super_block_arm(codec: Codec) -> bool {
-    let Codec::Block(layout) = codec else {
-        return false;
-    };
-    let elements = usize::from(layout.elements);
-    if elements == 0 || !Q4K_BLOCK_ELEMENTS.is_multiple_of(elements) {
-        return false;
-    }
-    // the sub-blocked K-quant super-block: `row_block_shape` refuses it and the generic arm reads
-    // it one sub-block at a time.
-    if layout.sub.is_some() {
-        return true;
-    }
-    // a flat block the super-element readers serve: 32 elements, no min, no high plane, no run
-    // scales, codes starting right after the scale, and either an integer code (the plain block,
-    // or the signed byte run) or a code `row_block_shape` cannot plane-read (the straddling fp6
-    // fields). the plane body reads the other flat blocks one block at a time.
-    let codes_after_scale = layout.element.low.base_bits
-        == u32::from(layout.scale.byte_offset) * 8 + u32::from(layout.scale.layout.width());
-    elements == 32
-        && layout.scale_runs.is_none()
-        && layout.min.is_none()
-        && layout.element.high.is_none()
-        && codes_after_scale
-        && (layout.element.code.is_integer() || row_block_shape(&codec).is_none())
-}
-
 /// The block elements of a codec the layout-rendered `CodeRead::Planes` body serves: a unit-scale
 /// `RowBlockShape::Block` whose plane read `FlatBlockForm::plan_planes` accepts, outside the legacy
 /// arms and the level formats (which read through their level table, not the planes). The reduce
@@ -4822,14 +4789,6 @@ fn level_staging_of(
         simdgroups * lanes,
         crate::sized::PACKED_ROW_LEVEL_STAGE_BUDGET_BYTES,
     )
-}
-
-/// Simdgroups worth launching on a reduction of `units` whole units read by `lanes` lanes:
-/// `ceil(units / lanes)` held to `1..=max` and rounded DOWN to a power of two, so every simdgroup
-/// owns at least one unit per lane sweep and `lanes * split` divides the dispatch.
-pub(super) fn k_split_for(units: u64, lanes: u64, max: u64) -> u64 {
-    let wanted = units.div_ceil(lanes.max(1)).clamp(1, max.max(1));
-    1 << wanted.ilog2()
 }
 
 /// Whether the body `resolved` renders splits K between simdgroups. Evaluated against the

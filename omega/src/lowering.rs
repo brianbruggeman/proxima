@@ -5,6 +5,7 @@ use proxima_numeric::DType;
 use proxima_numeric::block_layout::BlockLayout;
 pub use proxima_numeric::codec::Codec;
 use proxima_numeric::int8_dot::{Int8DotShape, int8_dot_shape};
+use proxima_numeric::row_block::row_block_shape;
 use proxima_numeric::run_plan::run_admits;
 use proxima_numeric::{NumericPolicy, NumericRewrite, admit};
 use proxima_tensor::Op;
@@ -12,9 +13,10 @@ use proxima_tensor::{
     BoundOp, BoundOpKind, ContractionForm, ContractionLimits, Executes, Keep, Layout, NodeId,
     ProductContraction, ReduceInit, ReduceLimits, ScalarOp, StepArg, axis_ownership,
     contraction_form, dense_batched_contraction, gathered_operand_count, granted_limits,
-    is_int8_run_layout, unit_batched_product_contraction,
+    is_int8_run_layout, is_product_of, unit_batched_product_contraction,
 };
 
+use crate::msl::Q4K_BLOCK_ELEMENTS;
 use crate::msl::layout_render::one_element_float_layout;
 
 pub(crate) mod token_split;
@@ -664,9 +666,81 @@ pub fn program_operand_dtypes(
     bound_operand_dtypes(&program, resolved)
 }
 
+/// Whether `codec`'s row-blocked body addresses one 256-element super-block span per step, so its
+/// reduce extent must be a multiple of 256. Decided by the block layout's super-block geometry,
+/// never by a format name: the sub-blocked K-quant family (one 256-element block of sub-blocks) and
+/// the flat scaled blocks the super-element readers serve (a signed byte run, nibbles, straddling
+/// fields, eight 32-element blocks per span). A format the layout-rendered block body serves is
+/// `block_rendered_elements`'s to admit, never this arm.
+pub(crate) fn legacy_super_block_arm(codec: Codec) -> bool {
+    let Codec::Block(layout) = codec else {
+        return false;
+    };
+    let elements = usize::from(layout.elements);
+    if elements == 0 || !Q4K_BLOCK_ELEMENTS.is_multiple_of(elements) {
+        return false;
+    }
+    // the sub-blocked K-quant super-block: `row_block_shape` refuses it and the generic arm reads
+    // it one sub-block at a time.
+    if layout.sub.is_some() {
+        return true;
+    }
+    // a flat block the super-element readers serve: 32 elements, no min, no high plane, no run
+    // scales, codes starting right after the scale, and either an integer code (the plain block,
+    // or the signed byte run) or a code `row_block_shape` cannot plane-read (the straddling fp6
+    // fields). the plane body reads the other flat blocks one block at a time.
+    let codes_after_scale = layout.element.low.base_bits
+        == u32::from(layout.scale.byte_offset) * 8 + u32::from(layout.scale.layout.width());
+    elements == 32
+        && layout.scale_runs.is_none()
+        && layout.min.is_none()
+        && layout.element.high.is_none()
+        && codes_after_scale
+        && (layout.element.code.is_integer() || row_block_shape(&codec).is_none())
+}
+
+/// Simdgroups worth launching on a reduction of `units` whole units read by `lanes` lanes:
+/// `ceil(units / lanes)` held to `1..=max` and rounded DOWN to a power of two, so every simdgroup
+/// owns at least one unit per lane sweep and `lanes * split` divides the dispatch.
+pub(crate) fn k_split_for(units: u64, lanes: u64, max: u64) -> u64 {
+    let wanted = units.div_ceil(lanes.max(1)).clamp(1, max.max(1));
+    1 << wanted.ilog2()
+}
+
+/// Whether the reduction is a plain sum of products: `reduce_op == Add` AND the fused element
+/// body is exactly `scratch[weight] * scratch[other]`, no other steps. A deferred scale or min
+/// (`sum_j (scale*code_j - min)*act_j == scale*sum(code_j*act_j) - min*sum(act_j)`) holds only
+/// then; `Multiply`/`Maximum`/`Minimum` reduces and fused bodies with extra `ScalarOp`s break it.
+pub(crate) fn is_plain_product_reduce(resolved: &BoundOp, reduce_op: ScalarOp, weight: usize, other: usize) -> bool {
+    if reduce_op != ScalarOp::Add {
+        return false;
+    }
+    is_product_of(resolved.element_body(), weight as u16, other as u16)
+}
+
 #[cfg(test)]
 mod tests {
     use proxima_numeric::{NumericPolicy, NumericRewrite, admit};
+
+    use super::k_split_for;
+
+    #[proxima::test]
+    #[case::two_sweeps_feed_two_simdgroups(64, 4, 2)]
+    #[case::two_sweeps_stay_two_under_a_wide_ceiling(64, 8, 2)]
+    #[case::four_sweeps_feed_four_simdgroups(128, 4, 4)]
+    #[case::router_k2048_run8_capped(256, 4, 4)]
+    #[case::router_k2048_run8_uncapped(256, 8, 8)]
+    #[case::under_one_sweep_clamps_to_one(24, 4, 1)]
+    #[case::empty_reduction_is_one(0, 4, 1)]
+    #[case::three_sweeps_round_down_to_two(96, 8, 2)]
+    #[case::two_sweeps_with_max_one(64, 1, 1)]
+    #[case::four_sweeps_with_max_one(128, 1, 1)]
+    #[case::router_with_max_one(256, 1, 1)]
+    async fn k_split_for_holds_units_over_lanes_to_a_power_of_two(#[case] units: u64, #[case] max: u64, #[case] expected: u64) {
+        let split = k_split_for(units, 32, max);
+
+        assert_eq!(split, expected, "{units} units over 32 lanes with max {max}");
+    }
 
     fn policy_from_bits(bits: u8) -> NumericPolicy {
         NumericPolicy::bit_exact()
