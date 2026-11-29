@@ -110,6 +110,8 @@ Lowering reads a `BoundOp` and writes text in a target language. Two shared piec
 
 **`render::load` and `render::store`** (`omega/src/render/layout.rs:354`, `:551`) take a `FloatLayout` and render the function that decodes or encodes its code in integer steps, generic over `D: Dialect`. They are the CPU algorithm in `proxima_numeric::float_layout_codec::{decode, encode}` rendered step for step (`omega/src/render/mod.rs:1-8`). Metal calls them at `omega/src/msl/layout_render.rs:145,155`; CUDA at `omega/src/cuda_layout.rs:28,44`. The only `Wgsl` callers are tests (`omega/src/layout_text_tests.rs:83,87`). `render::Refusal` says why a layout cannot be spelled (`omega/src/render/refusal.rs:5`).
 
+Metal's expert-grouped GEMM keeps its activation source layout through the staging tile and MMA B unless a staging layout is explicitly configured (`omega/src/msl/emit_knobs.rs:238`). Narrowing to binary16 can overflow a finite activation before the multiply. The weight and accumulator layouts remain separate parameters (`omega/src/msl/expert_grouped_gemm.rs:37`).
+
 That is the target shape: a backend is a `Dialect` plus shared steps. Machines differ in facts, not code. Matrix-unit shapes and the formats they accept, wave width, shared-memory size and async copy are device data that the shared lowering reads. The instruction words are the dialect's spelling. If a backend lags its incumbent, the fix is a missing fact or schedule transform in the shared lowering, never a per-backend kernel.
 
 Not everything has reached that shape yet. The map of debt:

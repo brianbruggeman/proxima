@@ -29,11 +29,10 @@ pub(super) const GROUPED_TILE_DEPTH: u64 = STAGED_K_STEP_ELEMENTS;
 /// [`EmitError::RenderKindMismatch`], never a fallback. Composes `proxima_numeric::FloatLayout`;
 /// `ActivationStaging` is the activation tile's conversion from the device `float`.
 ///
-/// `Default` is llama b12110's `kernel_mul_mm_id` (`kernels/mul_mm.metal:561-562,615,716,729`): half
-/// weight tile and MMA A, half activation tile and MMA B (a round-to-nearest-even cast from the
-/// device `float`, no scale), float accumulator and out tile. An activation past 65504 becomes
-/// infinity at staging, in llama as here. [`GroupedGemmFormats::with_activation_tile`] with
-/// `FloatLayout::BF32` is the f32-activation configuration this kernel rendered before.
+/// The default keeps the activation source layout through the MMA B operand. Explicit
+/// half staging reproduces llama b12110's `kernel_mul_mm_id` conversion, which can turn
+/// finite activations into infinities. The weight stages and the accumulator keep their
+/// existing independent formats.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct GroupedGemmFormats {
     /// What the codec's decode function writes.
@@ -60,25 +59,26 @@ impl GroupedGemmFormats {
     /// The default weight, accumulator and out formats with `activation_tile` (and the MMA B operand
     /// loaded from it) as given.
     pub const fn with_activation_tile(activation_tile: FloatLayout) -> Self {
+        Self::from_staging(Some(activation_tile))
+    }
+
+    /// Use an explicit tile layout, or carry the activation source layout into the tile.
+    pub const fn from_staging(staging: Option<FloatLayout>) -> Self {
+        let activation_source = FloatLayout::BF32;
+        let activation_tile = match staging {
+            Some(layout) => layout,
+            None => activation_source,
+        };
         Self {
             dequant_out: FloatLayout::F16,
             weight_tile: FloatLayout::F16,
             weight_regs: FloatLayout::F16,
-            activation_source: FloatLayout::BF32,
+            activation_source,
             activation_tile,
             mma_a: FloatLayout::F16,
             mma_b: activation_tile,
             accumulator: FloatLayout::BF32,
             out_tile: FloatLayout::BF32,
-        }
-    }
-
-    /// The configuration a `MetalOnlyExtras::tiled_gemm_staging_layout` selects: `None` is the
-    /// default, `Some(layout)` stages the activation tile in `layout`.
-    pub const fn from_staging(staging: Option<FloatLayout>) -> Self {
-        match staging {
-            Some(layout) => Self::with_activation_tile(layout),
-            None => Self::with_activation_tile(FloatLayout::F16),
         }
     }
 
@@ -145,7 +145,7 @@ impl GroupedGemmFormats {
 
 impl Default for GroupedGemmFormats {
     fn default() -> Self {
-        Self::with_activation_tile(FloatLayout::F16)
+        Self::from_staging(None)
     }
 }
 
@@ -238,10 +238,8 @@ impl GroupedStages {
 /// bad index raises the same `GatherIndexOutOfRange`.
 ///
 /// Tile layout and thread mapping are `ggml-metal`'s `kernel_mul_mm_id`
-/// (`kernels/mul_mm.metal`): the weight tile and the activation tile are `half`
-/// ([`GroupedGemmFormats`]), so a value past 65504 becomes infinity at staging, as it does in
-/// llama; `tiled_gemm_staging_layout = Some(binary32)` stages the activation in `float` instead
-/// (as the dense tiled GEMM does, `push_mm_layout_multiply`'s `ma`/`mb`). Both are stored as 8x8
+/// (`kernels/mul_mm.metal`). [`GroupedGemmFormats`] supplies the layouts. The activation tile
+/// uses the source layout by default so finite values survive staging. Both tiles are stored as 8x8
 /// blocks of 64 contiguous elements so each `simdgroup_load` reads one
 /// contiguous block; two threads per weight row each decode one
 /// [`DECODE_RUN_ELEMENTS`] run of the codec through the stager the dense tiled
@@ -998,7 +996,7 @@ fn push_grouped_load(source: &mut String, decode: &TiledDecode, stages: &Grouped
 
 /// Stores the registers to the tiles: the weight row's 16 elements one by one
 /// into their 8x8-block slots (element `i` of the 16 sits at `512 * (i / 8) +
-/// 8 * (i % 8)` from `w_slot`), the activation row as two 16-byte stores.
+/// 8 * (i % 8)` from `w_slot`), the activation row as two vector stores.
 #[cfg(feature = "metal-grouped-gemm")]
 fn push_grouped_store(source: &mut String, stages: &GroupedStages) {
     for element in 0..DECODE_RUN_ELEMENTS {

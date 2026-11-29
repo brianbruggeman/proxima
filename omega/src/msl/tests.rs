@@ -10650,13 +10650,15 @@ mod expert_grouped_decode_description {
     #[proxima::test]
     #[case::iq4_xs(Codec::Iq4Xs)]
     #[case::q5k(Codec::Q5K)]
-    async fn the_default_formats_are_llamas_half_activation_tile_and_half_mma(#[case] codec: Codec) {
-        let formats = GroupedGemmFormats::default();
+    async fn explicit_half_staging_renders_the_half_activation_tile_and_mma(#[case] codec: Codec) {
+        let formats = GroupedGemmFormats::with_activation_tile(FloatLayout::F16);
         assert_eq!(formats.weight_tile, FloatLayout::F16);
         assert_eq!(formats.activation_tile, FloatLayout::F16);
         assert_eq!(formats.mma_b, FloatLayout::F16);
         assert_eq!(formats.accumulator, FloatLayout::BF32);
-        let knobs = EmitKnobs::default().with_coord_index32(false);
+        let knobs = EmitKnobs::default()
+            .with_coord_index32(false)
+            .with_tiled_gemm_staging(Some(FloatLayout::F16));
         assert_renders_stages(
             codec,
             &knobs,
@@ -10673,12 +10675,11 @@ mod expert_grouped_decode_description {
     #[proxima::test]
     #[case::iq4_xs(Codec::Iq4Xs)]
     #[case::q5k(Codec::Q5K)]
-    async fn the_float_staging_knob_renders_the_f32_activation_tile_the_kernel_had_before(#[case] codec: Codec) {
-        let formats = GroupedGemmFormats::from_staging(Some(FloatLayout::BF32));
-        assert_eq!(formats, GroupedGemmFormats::with_activation_tile(FloatLayout::BF32));
-        let knobs = EmitKnobs::default()
-            .with_coord_index32(false)
-            .with_tiled_gemm_staging(Some(FloatLayout::BF32));
+    async fn default_staging_preserves_the_f32_activation_source(#[case] codec: Codec) {
+        let formats = GroupedGemmFormats::default();
+        assert_eq!(formats.activation_tile, formats.activation_source);
+        assert_eq!(formats.mma_b, formats.activation_tile);
+        let knobs = EmitKnobs::default().with_coord_index32(false);
         assert_renders_stages(
             codec,
             &knobs,
@@ -10710,17 +10711,14 @@ mod expert_grouped_decode_description {
             EmitKnobs::default().grouped_gemm_formats(),
             GroupedGemmFormats::default()
         );
-        let staged = EmitKnobs::default().with_tiled_gemm_staging(Some(FloatLayout::BF32));
-        assert_eq!(
-            staged.grouped_gemm_formats(),
-            GroupedGemmFormats::from_staging(Some(FloatLayout::BF32))
-        );
-        let explicit = staged.with_grouped_gemm_activation_tile(Some(FloatLayout::F16));
-        assert_eq!(
-            explicit.grouped_gemm_formats().activation_tile,
-            FloatLayout::F16
-        );
-        assert_eq!(explicit.grouped_gemm_formats().mma_b, FloatLayout::F16);
+        let source = EmitKnobs::default()
+            .with_grouped_gemm_activation_source(Some(FloatLayout::BF16));
+        assert_eq!(source.grouped_gemm_formats().activation_tile, FloatLayout::BF16);
+        let staged = source.with_tiled_gemm_staging(Some(FloatLayout::F16));
+        assert_eq!(staged.grouped_gemm_formats().activation_tile, FloatLayout::F16);
+        let explicit = staged.with_grouped_gemm_activation_tile(Some(FloatLayout::BF32));
+        assert_eq!(explicit.grouped_gemm_formats().activation_tile, FloatLayout::BF32);
+        assert_eq!(explicit.grouped_gemm_formats().mma_b, FloatLayout::BF32);
     }
 
     #[test]

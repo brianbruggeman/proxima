@@ -264,7 +264,7 @@ fn activation_len(case: &Case) -> usize {
 }
 
 /// Plans read `PROXIMA_TILED_GEMM_STAGING` from the process environment, so a test that pins the
-/// f32 activation tile holds the write side while it sets it and every other planning test holds
+/// half activation tile holds the write side while it sets it and every other planning test holds
 /// the read side.
 static STAGING_ENV: RwLock<()> = RwLock::new(());
 
@@ -275,12 +275,12 @@ fn with_staging_env<T>(formats: &GroupedGemmFormats, body: impl FnOnce() -> T) -
     }
     assert_eq!(
         *formats,
-        GroupedGemmFormats::with_activation_tile(FloatLayout::BF32),
-        "the knob selects the default or the f32 activation tile"
+        GroupedGemmFormats::with_activation_tile(FloatLayout::F16),
+        "the knob selects the default or the half activation tile"
     );
     let _writing = STAGING_ENV.write().expect("staging env lock");
     // SAFETY: the write lock excludes every other planning thread in this binary
-    unsafe { std::env::set_var("PROXIMA_TILED_GEMM_STAGING", "float32") };
+    unsafe { std::env::set_var("PROXIMA_TILED_GEMM_STAGING", "float16") };
     let result = body();
     unsafe { std::env::remove_var("PROXIMA_TILED_GEMM_STAGING") };
     result
@@ -558,14 +558,13 @@ fn half_range_case() -> (Case, Vec<f32>) {
 /// `kernel_mul_mm_id` stages the activation tile as `half` with a direct cast and no scaling
 /// (`kernels/mul_mm.metal:716,729`), so a value past 65504 becomes infinity in the tile and
 /// every output of that token is +inf, -inf or NaN (observed on the flint checkpoint: all 2048
-/// features of the row, +inf and -inf mixed). The default configuration matches llama, so the
-/// guarantee is not finiteness but equality with the same-format oracle: the activation rounded
+/// features of the row, +inf and -inf mixed). With explicit half staging, the oracle is the activation rounded
 /// to `half` (overflow to infinity) through `proxima_numeric`, multiplied exactly, summed in
 /// f32. Each element must agree in kind (same-signed infinity, NaN) or in value.
 #[test]
-fn a_down_projection_activation_past_the_half_range_goes_infinite_like_llama_and_matches_the_half_staged_oracle() {
+fn explicit_half_staging_matches_the_half_staged_oracle_including_overflow() {
     let (case, activation) = half_range_case();
-    let formats = GroupedGemmFormats::default();
+    let formats = GroupedGemmFormats::with_activation_tile(FloatLayout::F16);
     let outputs = run_with_activation(&case, activation, &formats);
     let oracle_non_finite = outputs.oracle.iter().filter(|value| !value.is_finite()).count();
     let metal_non_finite = outputs.metal.iter().filter(|value| !value.is_finite()).count();
@@ -589,13 +588,11 @@ fn a_down_projection_activation_past_the_half_range_goes_infinite_like_llama_and
     );
 }
 
-/// The f32 activation tile (`tiled_gemm_staging_layout = Some(binary32)`, the configuration this
-/// kernel rendered before it matched llama) keeps the old guarantee: an activation past 65504
-/// stays finite and equals the f32 oracle.
+/// Default staging preserves f32 device activations, including captured values above 65504.
 #[test]
-fn a_down_projection_activation_past_the_half_range_stays_finite_with_f32_staging_and_matches_the_f32_oracle() {
+fn default_staging_keeps_the_captured_flint_activations_finite_and_matches_the_f32_oracle() {
     let (case, activation) = half_range_case();
-    let formats = GroupedGemmFormats::with_activation_tile(FloatLayout::BF32);
+    let formats = GroupedGemmFormats::default();
     let outputs = run_with_activation(&case, activation, &formats);
     let non_finite = outputs
         .metal

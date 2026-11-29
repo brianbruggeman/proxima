@@ -95,7 +95,7 @@ pub struct EmitKnobs {
     /// Alias the epilogue staging onto the weight and activation tiles.
     #[cfg_attr(feature = "std", setting(default = true, resolve_with = "parse_on_unless_zero"))]
     pub tiled_gemm_slim_tgmem: bool,
-    /// Activation staging layout, such as `float16`; `None` is binary32 for the dense GEMM and llama's half for the expert-grouped GEMM; `float32` pins binary32 for both.
+    /// Activation staging layout. `None` preserves the source layout for expert-grouped GEMM and uses binary32 for dense GEMM.
     #[cfg_attr(feature = "std", setting(default, resolve_with = "parse_staging_layout"))]
     pub tiled_gemm_staging: Option<FloatLayout>,
     /// Flash attention QK MMA operand layout, such as `float32`; `None` follows the K cache's storage layout (half for an f16 cache), `float32` stages Q and K in binary32. Accumulators stay binary32.
@@ -236,17 +236,19 @@ impl EmitKnobs {
     /// its MMA B operand, and a `grouped_gemm_*` field overrides its own stage.
     #[must_use]
     pub fn grouped_gemm_formats(&self) -> GroupedGemmFormats {
-        let base = GroupedGemmFormats::from_staging(self.tiled_gemm_staging);
+        let base = GroupedGemmFormats::default();
+        let activation_source = self
+            .grouped_gemm_activation_source
+            .unwrap_or(base.activation_source);
         let activation_tile = self
             .grouped_gemm_activation_tile
-            .unwrap_or(base.activation_tile);
+            .or(self.tiled_gemm_staging)
+            .unwrap_or(activation_source);
         GroupedGemmFormats {
             dequant_out: self.grouped_gemm_dequant_out.unwrap_or(base.dequant_out),
             weight_tile: self.grouped_gemm_weight_tile.unwrap_or(base.weight_tile),
             weight_regs: self.grouped_gemm_weight_regs.unwrap_or(base.weight_regs),
-            activation_source: self
-                .grouped_gemm_activation_source
-                .unwrap_or(base.activation_source),
+            activation_source,
             activation_tile,
             mma_a: self.grouped_gemm_mma_a.unwrap_or(base.mma_a),
             mma_b: self.grouped_gemm_mma_b.unwrap_or(activation_tile),
