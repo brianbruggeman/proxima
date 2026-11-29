@@ -138,8 +138,9 @@ use identity_copy_alias::apply_identity_copy_alias;
 pub use leaf_formats::LeafFormats;
 use leaf_formats::stamp_formats;
 pub use product_contraction::{
-    ContractionForm, ProductContraction, contraction_form, dense_batched_contraction,
-    gathered_operand_count, is_product_of, product_contraction, unit_batched_product_contraction,
+    ContractionForm, ProductContraction, axis_ownership, contraction_form,
+    dense_batched_contraction, gathered_operand_count, is_product_of, product_contraction,
+    unit_batched_product_contraction,
 };
 pub use refit_cached_attention::{
     changed_nodes, refit_cached_attention_at, refit_cached_attention_rows, touched_positions,

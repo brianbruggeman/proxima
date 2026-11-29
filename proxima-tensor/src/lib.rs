@@ -294,7 +294,7 @@ pub use bind::{
 };
 #[cfg(any(feature = "std", feature = "alloc"))]
 pub use bind::{
-    ContractionForm, ProductContraction, changed_nodes, contraction_form,
+    ContractionForm, ProductContraction, axis_ownership, changed_nodes, contraction_form,
     dense_batched_contraction, gathered_operand_count, is_product_of, product_contraction,
     refit_cached_attention_at, touched_positions, unit_batched_product_contraction,
 };

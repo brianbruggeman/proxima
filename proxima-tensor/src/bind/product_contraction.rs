@@ -200,9 +200,30 @@ pub fn dense_batched_contraction(bound: &BoundOp) -> Option<(usize, ProductContr
 
 fn product_facts(bound: &BoundOp, weight: usize) -> Option<ProductContraction> {
     let BoundOpKind::Reduce {
-        keep: Keep::Reduce,
         reduce_op: ScalarOp::Add,
         init: ReduceInit::Zero,
+        ..
+    } = &bound.kind
+    else {
+        return None;
+    };
+    if !is_plain_product(bound.element_body()) {
+        return None;
+    }
+    axis_ownership(bound, weight)
+}
+
+/// The one axis-role reading every backend and the CPU derive from: a
+/// `Keep::Reduce` op over two operands, with `weight` naming the operand that
+/// owns the feature positions. Each output position is a feature position (only
+/// the weight strides it), a token position (only the activation or the expert
+/// route moves along it), or a batch position (both stride it, or neither does
+/// over an extent of one). No reduce-op, init or body check: a caller that needs
+/// a plain product applies that gate itself, as [`product_contraction`] does.
+#[must_use]
+pub fn axis_ownership(bound: &BoundOp, weight: usize) -> Option<ProductContraction> {
+    let BoundOpKind::Reduce {
+        keep: Keep::Reduce,
         output_axes,
         operands,
         ..
@@ -213,7 +234,7 @@ fn product_facts(bound: &BoundOp, weight: usize) -> Option<ProductContraction> {
     let [first, second] = operands.as_slice() else {
         return None;
     };
-    if !is_plain_product(bound.element_body()) || weight > 1 {
+    if weight > 1 {
         return None;
     }
     let (weight_operand, activation_operand) = if weight == 0 { (first, second) } else { (second, first) };
@@ -688,5 +709,28 @@ mod tests {
         };
         reduce.body = ScalarOp::Maximum;
         assert_eq!(product_contraction(&bound_contraction(&program), 1), None);
+    }
+
+    #[test]
+    fn axis_ownership_reads_the_roles_of_a_max_reduce_the_product_gate_refuses() {
+        let mut program = contraction_program(4);
+        let Some(Op::Reduce(reduce)) = program.last_mut() else {
+            panic!("the fixture ends in a reduce");
+        };
+        reduce.body = ScalarOp::Maximum;
+        let bound = bound_contraction(&program);
+        let owned = axis_ownership(&bound, 1).expect("ownership needs no product body");
+        assert_eq!(owned.feature_positions, vec![1]);
+        assert_eq!(owned.token_positions, vec![0]);
+        assert_eq!(axis_ownership(&bound, 2), None);
+    }
+
+    #[test]
+    fn axis_ownership_keeps_the_batch_positions_the_product_contraction_refuses() {
+        let batched = batched_contractions(&attention_program(3, 5, 2));
+        for (bound, weight, _) in &batched {
+            let owned = axis_ownership(bound, *weight).expect("attention has ownership");
+            assert_eq!(owned.batch_positions, vec![0]);
+        }
     }
 }
