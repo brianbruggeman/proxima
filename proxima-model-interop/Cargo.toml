@@ -872,3 +872,36 @@ required-features = ["std"]
 [[test]]
 name = "local_checkpoints"
 required-features = ["std", "test-support", "host-checkpoints"]
+
+# the oracle module parses data/flux2_oracle.toml, so the optional `toml` dependency (enabled by `std`) is required
+[[test]]
+name = "flux2_klein"
+required-features = ["std"]
+
+# `ServingSettings` and the `conflaguration` dependency are std-gated
+[[test]]
+name = "serving_settings_llama"
+required-features = ["std"]
+
+# `diffusion` is a std-gated module
+[[example]]
+name = "image_psnr"
+required-features = ["std"]
+
+# `bind_checkpoint` and `memmap2` are std-gated
+[[example]]
+name = "moe_boundary_probe"
+required-features = ["std"]
+
+# `hobbit`, `expert_sidecar`, `LoadedModel`, `memmap2`, `conflaguration` are std-gated
+[[example]]
+name = "hobbit"
+required-features = ["std"]
+
+[[example]]
+name = "hobbit_experts"
+required-features = ["std"]
+
+[[example]]
+name = "hobbit_universal"
+required-features = ["std"]
