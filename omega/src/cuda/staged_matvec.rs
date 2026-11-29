@@ -698,7 +698,7 @@ fn push_write(source: &mut String, resolved: &BoundOp, output_rank: usize, rows:
 #[allow(clippy::expect_used)] // a fixture that fails to bind is the test failing
 mod tests {
     use proxima_numeric::int8_dot::int8_dot_shape;
-    use proxima_numeric::{DType, NumericPolicy};
+    use proxima_numeric::{DType, NumericPolicy, Numerics};
     use proxima_tensor::{
         AxisTerm, Extent, IndexMap, Keep, Op, Reduce, ReduceInit, ScalarOp, append, bind, infer, map,
     };
@@ -710,12 +710,12 @@ mod tests {
 
     const MULTIPROCESSORS: u32 = 108;
 
-    fn float_input(program: &mut Vec<Op>, shape: &[u32]) -> NodeId {
+    fn float_input(program: &mut Vec<Op>, dtype: DType, shape: &[u32]) -> NodeId {
         let shape = shape.iter().map(|extent| Extent::Static(*extent)).collect();
         append(
             program,
             Op::Input {
-                dtype: DType::FLOAT32,
+                dtype,
                 shape,
                 name: None,
             },
@@ -724,6 +724,7 @@ mod tests {
 
     fn sum_of_products(
         program: &mut Vec<Op>,
+        dtype: DType,
         operands: Vec<(NodeId, IndexMap)>,
         rank: u16,
         out: &[u16],
@@ -732,7 +733,7 @@ mod tests {
         let product = append(
             program,
             Op::Elementwise {
-                dtype: DType::FLOAT32,
+                dtype,
                 body: ScalarOp::Multiply,
                 operands,
                 name: None,
@@ -741,7 +742,7 @@ mod tests {
         append(
             program,
             Op::Reduce(Reduce {
-                dtype: DType::FLOAT32,
+                dtype,
                 body: ScalarOp::Add,
                 init: ReduceInit::Zero,
                 operand: product,
@@ -760,10 +761,10 @@ mod tests {
             .expect("one bound op")
     }
 
-    fn matvec(rows: u32, depth: u32, weight_first: bool) -> BoundOp {
+    fn matvec(dtype: DType, rows: u32, depth: u32, weight_first: bool) -> BoundOp {
         let mut program = Vec::new();
-        let weight = float_input(&mut program, &[rows, depth]);
-        let activation = float_input(&mut program, &[depth]);
+        let weight = float_input(&mut program, dtype, &[rows, depth]);
+        let activation = float_input(&mut program, dtype, &[depth]);
         let weight_map = IndexMap::Affine(map::projection(2, &[0, 1]));
         let activation_map = IndexMap::Affine(map::projection(2, &[1]));
         let operands = if weight_first {
@@ -771,22 +772,23 @@ mod tests {
         } else {
             vec![(activation, activation_map), (weight, weight_map)]
         };
-        sum_of_products(&mut program, operands, 2, &[0])
+        sum_of_products(&mut program, dtype, operands, 2, &[0])
     }
 
-    fn stacked(experts: u32, rows: u32, depth: u32, slots: u32, per_slot: bool) -> BoundOp {
+    fn stacked(
+        dtype: DType,
+        experts: u32,
+        rows: u32,
+        depth: u32,
+        slots: u32,
+        per_slot: bool,
+    ) -> BoundOp {
         let mut program = Vec::new();
-        let weight = float_input(&mut program, &[experts, rows, depth]);
-        let ids = append(
-            &mut program,
-            Op::Input {
-                dtype: DType::INT32,
-                shape: vec![Extent::Static(slots)],
-                name: None,
-            },
-        );
+        let weight = float_input(&mut program, dtype, &[experts, rows, depth]);
+        let ids = float_input(&mut program, dtype, &[slots]);
         let activation = float_input(
             &mut program,
+            dtype,
             &if per_slot {
                 vec![slots, depth]
             } else {
@@ -815,7 +817,7 @@ mod tests {
                 IndexMap::Affine(map::projection(3, activation_axes)),
             ),
         ];
-        sum_of_products(&mut program, operands, 3, &[0, 1])
+        sum_of_products(&mut program, dtype, operands, 3, &[0, 1])
     }
 
     fn dot_formats() -> Vec<Codec> {
@@ -837,7 +839,11 @@ mod tests {
             .collect()
     }
 
-    fn cases() -> Vec<BoundOp> {
+    fn cases(numerics: &Numerics) -> Vec<BoundOp> {
+        let dtype = numerics
+            .activation
+            .to_dtype()
+            .expect("the run's activation is a scalar");
         let mut ops = Vec::new();
         for format in dot_formats() {
             for (rows, depth) in [
@@ -850,7 +856,7 @@ mod tests {
                 (3, 40960),
             ] {
                 for weight_first in [true, false] {
-                    let dense = matvec(rows, depth, weight_first);
+                    let dense = matvec(dtype, rows, depth, weight_first);
                     let slot = usize::from(!weight_first);
                     ops.push(reading_packed(
                         dense.clone(),
@@ -873,7 +879,7 @@ mod tests {
                 (8, 4096, false),
                 (8, 4096, true),
             ] {
-                let dense = stacked(32, 64, depth, slots, per_slot);
+                let dense = stacked(dtype, 32, 64, depth, slots, per_slot);
                 let weight = reading_packed(dense.clone(), dense.operands()[0].0, format);
                 ops.push(weight.clone());
                 for activation in activation_formats() {
@@ -900,7 +906,7 @@ mod tests {
             EmitDevice::default(),
         ] {
             let grant = executes_on(&Target::CUDA, device);
-            for op in cases() {
+            for op in cases(&Numerics::default()) {
                 let mut lowered = [op.clone()];
                 lower(&mut lowered, policy, &grant);
                 let [lowered] = lowered;
