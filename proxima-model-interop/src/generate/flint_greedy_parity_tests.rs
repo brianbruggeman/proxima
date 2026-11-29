@@ -27,10 +27,12 @@ use memmap2::Mmap;
 #[cfg(any(feature = "cuda", all(feature = "metal", target_os = "macos")))]
 use omega::backend::{Engine, GpuDriver};
 use proxima_gguf::parse_complete;
+#[cfg(all(feature = "metal", target_os = "macos"))]
 use proxima_numeric::NumericFormat;
 
 #[cfg(any(feature = "cuda", all(feature = "metal", target_os = "macos")))]
 use super::residency_caches::select_backend;
+use super::residency_caches::supported_serving_config;
 use crate::LoadedModel;
 use crate::oracle_fixtures::{captured_greedy_run, first_id_divergence};
 use crate::serving::PromptCacheConfig;
@@ -150,22 +152,15 @@ fn assert_bicycle_ids(config: ServingConfig<'_>) {
 
 #[test]
 fn flint_bicycle_cpu_matches_captured_ids() {
-    assert_bicycle_ids(ServingConfig {
-        kv_cache_key_quant: NumericFormat::Float32,
-        kv_cache_value_quant: NumericFormat::Float32,
-        batch_size: 0,
-        ubatch_size: 0,
-        ..config(0)
-    });
+    assert_bicycle_ids(supported_serving_config(
+        0,
+        #[cfg(all(feature = "metal", target_os = "macos"))]
+        omega::MathMode::default(),
+    ));
 }
 
 #[cfg(any(feature = "cuda", all(feature = "metal", target_os = "macos")))]
-fn assert_bicycle_gpu_ids(driver: GpuDriver, cache_format: NumericFormat) {
-    let config = ServingConfig {
-        kv_cache_key_quant: cache_format.clone(),
-        kv_cache_value_quant: cache_format,
-        ..config(crate::serving::GPU_LAYERS_ALL)
-    };
+fn assert_bicycle_gpu_ids(driver: GpuDriver, config: ServingConfig<'_>) {
     assert_eq!(select_backend(&config), Engine::Gpu);
     assert_eq!(
         GpuDriver::for_target(),
@@ -179,13 +174,25 @@ fn assert_bicycle_gpu_ids(driver: GpuDriver, cache_format: NumericFormat) {
 #[cfg(all(feature = "metal", target_os = "macos"))]
 #[test]
 fn flint_bicycle_metal_matches_captured_ids() {
-    assert_bicycle_gpu_ids(GpuDriver::Metal, NumericFormat::Float16);
+    assert_bicycle_gpu_ids(GpuDriver::Metal, config(crate::serving::GPU_LAYERS_ALL));
 }
 
 #[cfg(feature = "cuda")]
 #[test]
 fn flint_bicycle_cuda_matches_captured_ids() {
-    assert_bicycle_gpu_ids(GpuDriver::Cuda, NumericFormat::Float32);
+    let reference = supported_serving_config(
+        0,
+        #[cfg(all(feature = "metal", target_os = "macos"))]
+        omega::MathMode::default(),
+    );
+    assert_bicycle_gpu_ids(
+        GpuDriver::Cuda,
+        ServingConfig {
+            kv_cache_key_quant: reference.kv_cache_key_quant,
+            kv_cache_value_quant: reference.kv_cache_value_quant,
+            ..config(crate::serving::GPU_LAYERS_ALL)
+        },
+    );
 }
 
 /// Speculation must never change greedy output. Both arms pin a binary16 KV cache
