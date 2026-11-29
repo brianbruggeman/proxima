@@ -1168,32 +1168,6 @@ fn map_metal_configuration_error(error: MetalError) -> BackendError {
     }
 }
 
-// the identity a candidate reports is the graph its own driver binds: the gpu
-// drivers narrow f64 norm accumulations (`cuda_driver`, `wgpu_driver`, metal's
-// `prepare_uniforms_pack`), the cpu keeps them
-// the forms a candidate's identity binds with are the forms its own driver binds with
-fn plan_executes(plan: &Plan) -> Executes {
-    match plan {
-        #[cfg(feature = "cpu")]
-        Plan::Cpu(_) => Executes::CPU,
-        #[cfg(all(feature = "metal", target_os = "macos"))]
-        Plan::Metal(_) => crate::metal::executes(),
-        #[cfg(feature = "wgpu-backend")]
-        Plan::Wgpu(_) => crate::wgpu_driver::executes(),
-        #[cfg(feature = "cuda-driver")]
-        Plan::Cuda(_) => crate::cuda::executes(&crate::cuda::target::Target::CUDA),
-        #[cfg(feature = "cuda-driver")]
-        Plan::Rocm(rocm) => rocm.executes(),
-        #[cfg(not(any(
-            feature = "cpu",
-            all(feature = "metal", target_os = "macos"),
-            feature = "wgpu-backend",
-            feature = "cuda-driver"
-        )))]
-        _ => match *plan {},
-    }
-}
-
 fn fill_candidate_identity(
     plan: &Plan,
     config: &RuntimeConfig,
@@ -1203,23 +1177,6 @@ fn fill_candidate_identity(
     outputs: &[NodeId],
     measurement: &mut CandidateMeasurement,
 ) -> Result<(), BackendError> {
-    let shapes = proxima_tensor::infer(program, symbols)?;
-    let formats = proxima_tensor::bind::LeafFormats::none();
-    let bind_config =
-        crate::bind_plan::BindConfig::new(config.numeric, config.allow_fusion, &formats);
-    let resolved = crate::bind_plan::bind_plan(
-        program,
-        &shapes,
-        outputs,
-        &bind_config,
-        &plan_executes(plan),
-    )?
-    .resolved;
-    measurement.resolved_op_count = resolved.len();
-    measurement.kernel_identities = resolved
-        .iter()
-        .map(|bound| format!("{}:{:?}", bound.node.0, bound.kind))
-        .collect();
     #[cfg(any(
         feature = "cpu",
         all(feature = "metal", target_os = "macos"),
@@ -1229,6 +1186,23 @@ fn fill_candidate_identity(
     match plan {
         #[cfg(feature = "cpu")]
         Plan::Cpu(cpu) => {
+            let shapes = proxima_tensor::infer(program, symbols)?;
+            let formats = proxima_tensor::bind::LeafFormats::none();
+            let bind_config =
+                crate::bind_plan::BindConfig::new(config.numeric, config.allow_fusion, &formats);
+            let resolved = crate::bind_plan::bind_plan(
+                program,
+                &shapes,
+                outputs,
+                &bind_config,
+                &Executes::CPU,
+            )?
+            .resolved;
+            measurement.resolved_op_count = resolved.len();
+            measurement.kernel_identities = resolved
+                .iter()
+                .map(|bound| format!("{}:{:?}", bound.node.0, bound.kind))
+                .collect();
             if let Some(execution) = &cpu.execution_config
                 && execution.max_host_tensor_bytes.is_some()
             {
@@ -1286,7 +1260,7 @@ fn fill_candidate_identity(
             measurement.kernel_identities = rocm.kernel_identities();
         }
     }
-    let _ = (plan, named);
+    let _ = (plan, config, program, symbols, named, outputs);
     Ok(())
 }
 
