@@ -4904,8 +4904,8 @@ pub(crate) fn packed_row_geometry(
 /// answer the emitted body ([`push_packed_row_blocked_body`]) and the kernel identity
 /// ([`metal_specialization`]'s `_lr` token) both read, so the key and the text cannot disagree.
 ///
-/// `Some` only when every condition holds: the knob or `PROXIMA_PACKED_LANE_RUN_BYTES` names a run
-/// ([`lane_run_bytes`]); the body is the flat byte-run one the run renders in
+/// `Some` only when every condition holds: [`EmitKnobs::packed_lane_run_bytes`] (the env
+/// `PROXIMA_PACKED_LANE_RUN_BYTES` parsed into it by `EmitKnobs::from_env`) names a run; the body is the flat byte-run one the run renders in
 /// ([`PackedBodySelect::FlatRendered`]) at one activation row; [`LaneRun::derive`] accepts the
 /// layout; `policy` admits both [`NumericRewrite::DequantScaleFactoring`] (the scale moves out of
 /// the term) and [`NumericRewrite::TreeReduce`] (the block sum becomes independent partials); and
@@ -4918,7 +4918,7 @@ pub(crate) fn packed_row_lane_run(
     knobs: &EmitKnobs,
     k_split: usize,
 ) -> Option<LaneRun> {
-    let run_bytes = lane_run_bytes();
+    let run_bytes = knobs.packed_lane_run_bytes;
     let BoundOpKind::Reduce { reduce_op, .. } = &resolved.kind else {
         return None;
     };

@@ -393,6 +393,7 @@ mod tests {
     use proxima_numeric::format::NumericFormat;
 
     use super::{FlatBlockForm, FlatLaunch, Fold, LaneRun};
+    use crate::msl::EmitKnobs;
 
     fn lane_run(layout: &BlockLayout, run_bytes: usize) -> Option<LaneRun> {
         LaneRun::derive(layout, run_bytes)
@@ -442,16 +443,6 @@ mod tests {
     fn nibble_run_of_four_bytes_owns_eight_elements_in_two_runs() {
         let derived = lane_run(&BlockLayout::Q4_0, 4).expect("a nibble plane of 16 bytes divides into 4-byte runs");
         assert_eq!((derived.lanes_per_block, derived.elements, derived.lane_stride), (4, 8, 4));
-    }
-
-    #[test]
-    fn lane_run_bytes_reads_a_valid_env_and_falls_back_to_the_sized_value() {
-        let sized = crate::sized::PACKED_ROW_LANE_RUN_BYTES;
-        for (value, expected) in [(Some("8"), 8), (Some("0"), 0), (Some(" 16 "), 16), (Some("3"), sized), (Some("64"), sized), (Some("eight"), sized), (None, sized)] {
-            temp_env::with_var("PROXIMA_PACKED_LANE_RUN_BYTES", value, || {
-                assert_eq!(crate::msl::lane_run_bytes(), expected, "{value:?}");
-            });
-        }
     }
 
     fn render(layout: &BlockLayout) -> String {
@@ -751,13 +742,12 @@ mod tests {
     }
 
     fn render_run(simdgroups: usize) -> String {
-        temp_env::with_var("PROXIMA_PACKED_LANE_RUN_BYTES", Some("8"), || {
-            let run = LaneRun::derive(&BlockLayout::Q8_0, crate::msl::lane_run_bytes());
-            FlatBlockForm::plan(&BlockLayout::Q8_0)
-                .expect("q8_0 form")
-                .matvec_msl(&run_launch(simdgroups, run), "u.reduction_total", "float", Fold::ScaleEachTerm)
-                .expect("a byte-code lane run renders under the run fold")
-        })
+        let knobs = EmitKnobs::default().with_packed_lane_run_bytes(8);
+        let run = LaneRun::derive(&BlockLayout::Q8_0, knobs.packed_lane_run_bytes);
+        FlatBlockForm::plan(&BlockLayout::Q8_0)
+            .expect("q8_0 form")
+            .matvec_msl(&run_launch(simdgroups, run), "u.reduction_total", "float", Fold::ScaleEachTerm)
+            .expect("a byte-code lane run renders under the run fold")
     }
 
     #[test]
@@ -798,14 +788,13 @@ mod tests {
 
     #[test]
     fn knob_at_zero_renders_exactly_the_one_block_per_lane_body() {
-        let source = temp_env::with_var("PROXIMA_PACKED_LANE_RUN_BYTES", Some("0"), || {
-            let run = LaneRun::derive(&BlockLayout::Q8_0, crate::msl::lane_run_bytes());
-            assert_eq!(run, None, "a zero run is the switch being off");
-            FlatBlockForm::plan(&BlockLayout::Q8_0)
-                .expect("q8_0 form")
-                .matvec_msl(&run_launch(1, run), "u.reduction_total", "float", Fold::ScaleEachTerm)
-                .expect("q8_0 renders under the scale fold")
-        });
+        let knobs = EmitKnobs::default().with_packed_lane_run_bytes(0);
+        let run = LaneRun::derive(&BlockLayout::Q8_0, knobs.packed_lane_run_bytes);
+        assert_eq!(run, None, "a zero run is the switch being off");
+        let source = FlatBlockForm::plan(&BlockLayout::Q8_0)
+            .expect("q8_0 form")
+            .matvec_msl(&run_launch(1, run), "u.reduction_total", "float", Fold::ScaleEachTerm)
+            .expect("q8_0 renders under the scale fold");
         assert_eq!(source, Q8_0_BODY);
     }
 

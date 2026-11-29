@@ -781,6 +781,7 @@ pub(crate) fn every_knob_moved_by_the_builder() -> EmitKnobs {
 
 #[cfg(all(test, feature = "std"))]
 mod tests {
+    #[cfg(feature = "metal-reduction-literal")]
     use core::fmt::Debug;
 
     use super::super::*;
@@ -825,6 +826,7 @@ mod tests {
         "PROXIMA_GROUPED_GEMM_OUT_TILE",
     ];
 
+    #[cfg(feature = "metal-reduction-literal")]
     const COMMON_VALUES: [&str; 4] = ["0", "1", " 1 ", "garbage"];
 
     const CODECS: [Codec; 5] = [Codec::Q4_0, Codec::Q4K, Codec::Q6K, Codec::Q8_0, Codec::Float16];
@@ -842,6 +844,7 @@ mod tests {
         temp_env::with_vars(variables, body)
     }
 
+    #[cfg(feature = "metal-reduction-literal")]
     fn assert_parity<T: Debug + PartialEq>(
         name: &str,
         extra_values: &[&str],
@@ -934,13 +937,24 @@ mod tests {
     }
 
     #[test]
-    fn packed_lane_run_bytes_matches_the_current_read_function() {
-        assert_parity(
-            "PROXIMA_PACKED_LANE_RUN_BYTES",
-            &["16", "32", "64", "3", "-1", ""],
-            |knobs| knobs.packed_lane_run_bytes,
-            lane_run_bytes,
-        );
+    fn packed_lane_run_bytes_takes_zero_or_a_power_of_two_to_thirty_two_else_the_sized_default() {
+        let sized = crate::sized::PACKED_ROW_LANE_RUN_BYTES;
+        let cases: [(Option<&str>, usize); 10] = [
+            (None, sized),
+            (Some("8"), 8),
+            (Some(" 16 "), 16),
+            (Some("32"), 32),
+            (Some("0"), 0),
+            (Some("3"), sized),
+            (Some("64"), sized),
+            (Some("-1"), sized),
+            (Some("eight"), sized),
+            (Some(""), sized),
+        ];
+        for (value, expected) in cases {
+            let knobs = with_only("PROXIMA_PACKED_LANE_RUN_BYTES", value, EmitKnobs::from_env);
+            assert_eq!(knobs.packed_lane_run_bytes, expected, "PROXIMA_PACKED_LANE_RUN_BYTES={value:?}");
+        }
     }
 
     #[test]

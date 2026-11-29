@@ -7020,12 +7020,16 @@ fn a_whole_block_lane_default_geometry_is_unsplit_and_leaves_its_kernel_key_with
     }
 }
 
+fn lane_run_fixture() -> BoundOp {
+    let bound = matmul_op(1, 2048, 64);
+    reading_packed(bound.clone(), bound.operands()[0].0, Codec::Q8_0)
+}
+
 #[test]
 fn a_lane_run_is_selected_only_at_k_split_one_and_only_when_the_policy_admits_both_rewrites() {
-    let bound = matmul_op(1, 2048, 64);
-    let bound = reading_packed(bound.clone(), bound.operands()[0].0, Codec::Q8_0);
+    let bound = lane_run_fixture();
     let quantized = bound.operand_formats().collect::<Vec<_>>();
-    let knobs = EmitKnobs::default();
+    let knobs = EmitKnobs::default().with_packed_lane_run_bytes(8);
     let block =
         packed_row_block(&bound, &quantized, &knobs).expect("fixture takes the row-blocked path");
     let expected = LaneRun {
@@ -7035,36 +7039,49 @@ fn a_lane_run_is_selected_only_at_k_split_one_and_only_when_the_policy_admits_bo
         lane_stride: 8,
     };
 
-    temp_env::with_var("PROXIMA_PACKED_LANE_RUN_BYTES", Some("8"), || {
-        let relaxed = NumericPolicy::llama_relaxed();
-        assert_eq!(
-            packed_row_lane_run(&bound, &block, relaxed, &knobs, 1),
-            Some(expected),
-            "k_split 1 under llama_relaxed"
-        );
-        assert_eq!(
-            packed_row_lane_run(&bound, &block, relaxed, &knobs, 2),
-            None,
-            "k_split 2 is owned by the K-split slice"
-        );
-        assert_eq!(
-            packed_row_lane_run(&bound, &block, relaxed, &knobs, 4),
-            None,
-            "k_split 4 is owned by the K-split slice"
-        );
-        assert_eq!(
-            packed_row_lane_run(&bound, &block, NumericPolicy::default(), &knobs, 1),
-            None,
-            "bit_exact grants neither rewrite"
-        );
+    let relaxed = NumericPolicy::llama_relaxed();
+    assert_eq!(
+        packed_row_lane_run(&bound, &block, relaxed, &knobs, 1),
+        Some(expected),
+        "k_split 1 under llama_relaxed"
+    );
+    assert_eq!(
+        packed_row_lane_run(&bound, &block, relaxed, &knobs, 2),
+        None,
+        "k_split 2 is owned by the K-split slice"
+    );
+    assert_eq!(
+        packed_row_lane_run(&bound, &block, relaxed, &knobs, 4),
+        None,
+        "k_split 4 is owned by the K-split slice"
+    );
+    assert_eq!(
+        packed_row_lane_run(&bound, &block, NumericPolicy::default(), &knobs, 1),
+        None,
+        "bit_exact grants neither rewrite"
+    );
+    let off = EmitKnobs::default().with_packed_lane_run_bytes(0);
+    assert_eq!(packed_row_lane_run(&bound, &block, relaxed, &off, 1), None, "run_bytes 0 is off");
+}
+
+#[test]
+fn the_packed_lane_run_knob_alone_selects_the_run_with_no_env() {
+    let bound = lane_run_fixture();
+    let quantized = bound.operand_formats().collect::<Vec<_>>();
+    let relaxed = NumericPolicy::llama_relaxed();
+    let off = EmitKnobs::default().with_packed_lane_run_bytes(0);
+    let on = EmitKnobs::default().with_packed_lane_run_bytes(8);
+    let block = packed_row_block(&bound, &quantized, &on).expect("fixture takes the row-blocked path");
+
+    let (off_run, on_run) = temp_env::with_var("PROXIMA_PACKED_LANE_RUN_BYTES", None::<&str>, || {
+        (
+            packed_row_lane_run(&bound, &block, relaxed, &off, 1),
+            packed_row_lane_run(&bound, &block, relaxed, &on, 1),
+        )
     });
-    temp_env::with_var("PROXIMA_PACKED_LANE_RUN_BYTES", Some("0"), || {
-        assert_eq!(
-            packed_row_lane_run(&bound, &block, NumericPolicy::llama_relaxed(), &knobs, 1),
-            None,
-            "run_bytes 0 is off"
-        );
-    });
+
+    assert_eq!(off_run, None, "knob 0, no env: the lane-per-block map");
+    assert_eq!(on_run.map(|run| run.run_bytes), Some(8), "the knob alone selects the 8-byte run");
 }
 
 fn level_staging_of_single_row_matvec(codec: Codec) -> LevelStaging {
