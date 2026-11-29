@@ -293,12 +293,17 @@ pub fn emit_cuda_with_operand_dtypes(
 ) -> Result<CudaKernel, EmitError> {
     emit_on_target(
         Target::CUDA,
-        &lowered(resolved, numeric_policy, grant),
+        &lowered(resolved, numeric_policy, &grant_on(grant, device)),
         numeric_policy,
         device,
         operand_dtypes,
         grant,
     )
+}
+
+/// `grant` with the probed device's multiprocessor count as the fact `lower` shapes launches by.
+fn grant_on(grant: &Executes, device: EmitDevice) -> Executes {
+    grant.with_multiprocessors(Some(device.multiprocessors).filter(|count| *count > 0))
 }
 
 /// The op after [`lower`] under `numeric_policy` and `grant`: the public emit entries take ops
@@ -332,18 +337,12 @@ pub(crate) fn emit_on_target(
     grant: &Executes,
 ) -> Result<CudaKernel, EmitError> {
     validate(resolved)?;
-    if let Some(grouped) = grouped_kernel(
-        target,
-        resolved,
-        numeric_policy,
-        device,
-        operand_dtypes,
-        grant,
-    )? {
+    if let Some(grouped) = grouped_kernel(target, resolved, numeric_policy, operand_dtypes, grant)?
+    {
         return Ok(grouped);
     }
     let quantized = resolved.operand_formats().collect::<Vec<_>>();
-    reject_unserved_prequantized(target, resolved, &quantized, numeric_policy, device, grant)?;
+    reject_unserved_prequantized(target, resolved, &quantized, numeric_policy, grant)?;
     let form_refusal = grant.admit(resolved).err().map(refusal_kind);
     let attention_chunks = if target.card_asm {
         split_chunks(&resolved.kind, device)
@@ -358,7 +357,7 @@ pub(crate) fn emit_on_target(
             numeric_policy,
             &quantized,
         )?,
-        _ => entry_name(target, resolved, &quantized, numeric_policy, device, grant),
+        _ => entry_name(target, resolved, &quantized, numeric_policy, grant),
     };
     let operand_types = plain_operand_types(target, resolved, operand_dtypes)?;
     let entry = format!(
@@ -379,7 +378,6 @@ pub(crate) fn emit_on_target(
                 &entry,
                 &quantized,
                 numeric_policy,
-                device,
                 grant,
                 None,
                 &operand_types,
@@ -431,16 +429,7 @@ pub(crate) fn emit_on_target(
     };
     let (grid, extra_outputs) =
         extent_fields(target, resolved, &quantized, numeric_policy, device, grant)?;
-    let prologue = prologue_kernels(
-        target,
-        resolved,
-        &quantized,
-        numeric_policy,
-        device,
-        grant,
-        &entry,
-        &source,
-    )?;
+    let prologue = prologue_kernels(target, resolved, &quantized, device, &entry, &source)?;
     Ok(CudaKernel {
         source,
         entry,
@@ -459,21 +448,14 @@ fn grouped_kernel(
     target: Target,
     resolved: &BoundOp,
     numeric_policy: NumericPolicy,
-    device: EmitDevice,
     operand_dtypes: &OperandDtypes,
     grant: &Executes,
 ) -> Result<Option<CudaKernel>, EmitError> {
     if !grant.forms.contains(Form::GroupedContraction) {
         return Ok(None);
     }
-    let Some(([prepass, mut grouped], words)) = emit_grouped_on_target(
-        target,
-        resolved,
-        numeric_policy,
-        device,
-        operand_dtypes,
-        grant,
-    )?
+    let Some(([prepass, mut grouped], words)) =
+        emit_grouped_on_target(target, resolved, numeric_policy, operand_dtypes, grant)?
     else {
         return Ok(None);
     };
@@ -497,9 +479,8 @@ pub fn emit_cuda_grouped_on_device(
 ) -> Result<Option<([CudaKernel; 2], usize)>, EmitError> {
     emit_grouped_on_target(
         Target::CUDA,
-        &lowered(resolved, numeric_policy, grant),
+        &lowered(resolved, numeric_policy, &grant_on(grant, device)),
         numeric_policy,
-        device,
         &OperandDtypes::new(),
         grant,
     )
@@ -515,7 +496,6 @@ pub(crate) fn emit_grouped_on_target(
     target: Target,
     resolved: &BoundOp,
     numeric_policy: NumericPolicy,
-    device: EmitDevice,
     operand_dtypes: &OperandDtypes,
     grant: &Executes,
 ) -> Result<Option<([CudaKernel; 2], usize)>, EmitError> {
@@ -546,7 +526,7 @@ pub(crate) fn emit_grouped_on_target(
     } else if resolved.operands()[plan.gemm.activation].3.is_none() {
         return Ok(None);
     }
-    let base = entry_name(target, resolved, &quantized, numeric_policy, device, grant);
+    let base = entry_name(target, resolved, &quantized, numeric_policy, grant);
     let entry = grouped_entry(&base);
     let (mut source, reduce_path) = render_reduce(
         target,
@@ -554,7 +534,6 @@ pub(crate) fn emit_grouped_on_target(
         &entry,
         &quantized,
         numeric_policy,
-        device,
         grant,
         Some(&plan),
         &[],
@@ -587,11 +566,10 @@ fn reject_unserved_prequantized(
     resolved: &BoundOp,
     quantized: &[Option<Codec>],
     numeric_policy: NumericPolicy,
-    device: EmitDevice,
     grant: &Executes,
 ) -> Result<(), EmitError> {
     let staged = target.card_asm
-        && staged_matvec_plan(target, resolved, quantized, numeric_policy, device, grant)
+        && staged_matvec_plan(target, resolved, quantized)
             .is_some_and(|plan| plan.external.is_some());
     let served = staged
         || (target.card_asm
@@ -613,9 +591,7 @@ fn prologue_kernels(
     target: Target,
     resolved: &BoundOp,
     quantized: &[Option<Codec>],
-    numeric_policy: NumericPolicy,
     device: EmitDevice,
-    grant: &Executes,
     entry: &str,
     source: &str,
 ) -> Result<Vec<CudaKernel>, EmitError> {
@@ -623,7 +599,7 @@ fn prologue_kernels(
         return Ok(Vec::new());
     }
     match (
-        staged_matvec_plan(target, resolved, quantized, numeric_policy, device, grant),
+        staged_matvec_plan(target, resolved, quantized),
         split_chunks(&resolved.kind, device),
     ) {
         (Some(plan), _) if plan.scratch => {
@@ -665,7 +641,7 @@ fn extent_fields(
     let reduce_width = cooperative_width(target, resolved, quantized);
     let staged = target
         .card_asm
-        .then(|| staged_matvec_plan(target, resolved, quantized, numeric_policy, device, grant))
+        .then(|| staged_matvec_plan(target, resolved, quantized))
         .flatten();
     let kind = resolved.kind.name();
     let grid = if let Some(plan) = staged.as_ref() {
@@ -838,9 +814,9 @@ pub fn emit_cuda_reusing_with_operand_dtypes(
 ) -> Result<(Vec<CudaKernel>, usize), (NodeId, EmitError)> {
     emit_reusing_on_target(
         Target::CUDA,
-        &lowered_all(previous_bound, numeric_policy, grant),
+        &lowered_all(previous_bound, numeric_policy, &grant_on(grant, device)),
         previous_kernels,
-        &lowered_all(resolved, numeric_policy, grant),
+        &lowered_all(resolved, numeric_policy, &grant_on(grant, device)),
         numeric_policy,
         device,
         operand_dtypes,
@@ -869,7 +845,7 @@ pub(crate) fn emit_reusing_on_target(
     for bound in resolved {
         let unchanged = previous
             .get_mut(&bound.node)
-            .filter(|(old, _)| same_emitted_text(target, old, bound, numeric_policy, device, grant))
+            .filter(|(old, _)| same_emitted_text(target, old, bound, numeric_policy, grant))
             .and_then(|(_, kernel)| kernel.take());
         kernels.push(match unchanged {
             Some(kernel) => {
@@ -933,8 +909,8 @@ pub fn refit_kernel_with_operand_dtypes(
 ) -> Result<bool, EmitError> {
     refit_kernel_on_target(
         Target::CUDA,
-        &lowered(old, numeric_policy, grant),
-        &lowered(new, numeric_policy, grant),
+        &lowered(old, numeric_policy, &grant_on(grant, device)),
+        &lowered(new, numeric_policy, &grant_on(grant, device)),
         kernel,
         numeric_policy,
         device,
@@ -954,7 +930,7 @@ pub(crate) fn refit_kernel_on_target(
     operand_dtypes: &OperandDtypes,
     grant: &Executes,
 ) -> Result<bool, EmitError> {
-    if !same_emitted_text(target, old, new, numeric_policy, device, grant) {
+    if !same_emitted_text(target, old, new, numeric_policy, grant) {
         *kernel = emit_on_target(target, new, numeric_policy, device, operand_dtypes, grant)?;
         return Ok(false);
     }
@@ -985,7 +961,7 @@ pub fn refit_grid(
     refit_grid_on_target(
         Target::CUDA,
         kernel,
-        &lowered(new, numeric_policy, grant),
+        &lowered(new, numeric_policy, &grant_on(grant, device)),
         numeric_policy,
         device,
         &OperandDtypes::new(),
@@ -1002,9 +978,7 @@ pub(crate) fn refit_grid_on_target(
     operand_dtypes: &OperandDtypes,
     grant: &Executes,
 ) -> Result<(), EmitError> {
-    if let Some(grouped) =
-        grouped_kernel(target, new, numeric_policy, device, operand_dtypes, grant)?
-    {
+    if let Some(grouped) = grouped_kernel(target, new, numeric_policy, operand_dtypes, grant)? {
         *kernel = grouped;
         return Ok(());
     }
@@ -1013,7 +987,7 @@ pub(crate) fn refit_grid_on_target(
         .card_asm
         .then(|| {
             new.launches()
-                .then(|| staged_matvec_plan(target, new, &quantized, numeric_policy, device, grant))
+                .then(|| staged_matvec_plan(target, new, &quantized))
                 .flatten()
         })
         .flatten()
@@ -1050,10 +1024,9 @@ pub fn same_text_modulo_extents(
 ) -> bool {
     same_text_modulo_extents_on_target(
         Target::CUDA,
-        &lowered(old, numeric_policy, grant),
-        &lowered(new, numeric_policy, grant),
+        &lowered(old, numeric_policy, &grant_on(grant, device)),
+        &lowered(new, numeric_policy, &grant_on(grant, device)),
         numeric_policy,
-        device,
         grant,
     )
 }
@@ -1064,12 +1037,11 @@ pub(crate) fn same_text_modulo_extents_on_target(
     old: &BoundOp,
     new: &BoundOp,
     numeric_policy: NumericPolicy,
-    device: EmitDevice,
     grant: &Executes,
 ) -> bool {
     old.dtype == new.dtype
         && project_text_kind(&old.kind) == project_text_kind(&new.kind)
-        && same_text_plan(target, old, new, numeric_policy, device, grant)
+        && same_text_plan(target, old, new, numeric_policy, grant)
 }
 
 /// Whether two ops emit the same CUDA C text. Layout stride and base values go
@@ -1081,13 +1053,12 @@ fn same_emitted_text(
     old: &BoundOp,
     new: &BoundOp,
     numeric_policy: NumericPolicy,
-    device: EmitDevice,
     grant: &Executes,
 ) -> bool {
     old.dtype == new.dtype
         && project_text_kind(&old.kind) == project_text_kind(&new.kind)
         && (old.extents == new.extents || !(reads_packed(old) || reads_packed(new)))
-        && same_text_plan(target, old, new, numeric_policy, device, grant)
+        && same_text_plan(target, old, new, numeric_policy, grant)
 }
 
 fn same_text_plan(
@@ -1095,13 +1066,12 @@ fn same_text_plan(
     old: &BoundOp,
     new: &BoundOp,
     numeric_policy: NumericPolicy,
-    device: EmitDevice,
     grant: &Executes,
 ) -> bool {
     let old_codecs = old.operand_formats().collect::<Vec<_>>();
     let new_codecs = new.operand_formats().collect::<Vec<_>>();
-    text_plan_token(target, old, &old_codecs, numeric_policy, device, grant)
-        == text_plan_token(target, new, &new_codecs, numeric_policy, device, grant)
+    text_plan_token(target, old, &old_codecs, numeric_policy, grant)
+        == text_plan_token(target, new, &new_codecs, numeric_policy, grant)
 }
 
 fn reads_packed(resolved: &BoundOp) -> bool {
@@ -1227,9 +1197,7 @@ fn refit_extent_fields_in_place(
     operand_dtypes: &OperandDtypes,
     grant: &Executes,
 ) -> Result<(), EmitError> {
-    if let Some(grouped) =
-        grouped_kernel(target, bound, numeric_policy, device, operand_dtypes, grant)?
-    {
+    if let Some(grouped) = grouped_kernel(target, bound, numeric_policy, operand_dtypes, grant)? {
         *kernel = grouped;
         return Ok(());
     }
@@ -1240,9 +1208,7 @@ fn refit_extent_fields_in_place(
         target,
         bound,
         &quantized,
-        numeric_policy,
         device,
-        grant,
         &kernel.entry,
         &kernel.source,
     )?;
@@ -2238,7 +2204,6 @@ fn entry_name(
     resolved: &BoundOp,
     quantized: &[Option<Codec>],
     numeric_policy: NumericPolicy,
-    device: EmitDevice,
     grant: &Executes,
 ) -> String {
     let identity = crate::identity::kernel_identity(
@@ -2252,7 +2217,7 @@ fn entry_name(
     format!(
         "{identity}{}{}",
         target.entry_token(),
-        text_plan_token(target, resolved, quantized, numeric_policy, device, grant)
+        text_plan_token(target, resolved, quantized, numeric_policy, grant)
     )
 }
 
@@ -2263,12 +2228,11 @@ fn text_plan_token(
     resolved: &BoundOp,
     quantized: &[Option<Codec>],
     numeric_policy: NumericPolicy,
-    device: EmitDevice,
     grant: &Executes,
 ) -> String {
     let revision = if let Some(plan) = target
         .card_asm
-        .then(|| staged_matvec_plan(target, resolved, quantized, numeric_policy, device, grant))
+        .then(|| staged_matvec_plan(target, resolved, quantized))
         .flatten()
     {
         let source = match (plan.scratch, plan.external.is_some()) {
@@ -3169,18 +3133,6 @@ fn push_packed_matmul_offset(
     resolved: &BoundOp,
     indent: &str,
 ) {
-    #[cfg(feature = "std")]
-    if std::env::var_os("PROXIMA_CUDA_LOGICAL_PACKED_ADDRESS").is_some() {
-        source.push_str(&format!(
-            "{indent}long long off{index} = u.operand_base[{index}];\n"
-        ));
-        for dim in 0..resolved.extents.len() {
-            source.push_str(&format!(
-                "{indent}off{index} += full_coord[{dim}] * u.operand_strides[{index}][{dim}];\n"
-            ));
-        }
-        return;
-    }
     source.push_str(&format!("{indent}long long packed_row{index} = 0;\n"));
     for axis in output_axes {
         let axis_usize = *axis as usize;
@@ -3242,12 +3194,11 @@ fn flat_packed_rows(resolved: &BoundOp, quantized: &[Option<Codec>]) -> bool {
     let BoundOpKind::Reduce { output_axes, .. } = &resolved.kind else {
         return false;
     };
-    !logical_packed_address()
-        && quantized
-            .iter()
-            .zip(resolved.operands())
-            .filter(|(codec, _)| codec.is_some())
-            .all(|(_, (_, layout, _, _))| packed_reduction_in_order(layout, output_axes, resolved))
+    quantized
+        .iter()
+        .zip(resolved.operands())
+        .filter(|(codec, _)| codec.is_some())
+        .all(|(_, (_, layout, _, _))| packed_reduction_in_order(layout, output_axes, resolved))
 }
 
 // mirrors `crate::msl::elementwise_reduce_core::push_serial_reduce_body`'s
@@ -3448,17 +3399,6 @@ fn push_serial_reduce_body(
         "out_offset",
     );
     Ok(())
-}
-
-fn logical_packed_address() -> bool {
-    #[cfg(feature = "std")]
-    {
-        std::env::var_os("PROXIMA_CUDA_LOGICAL_PACKED_ADDRESS").is_some()
-    }
-    #[cfg(not(feature = "std"))]
-    {
-        false
-    }
 }
 
 fn push_reduction_coord_decompose(
@@ -4409,7 +4349,6 @@ fn render_reduce(
     entry: &str,
     quantized: &[Option<Codec>],
     numeric_policy: NumericPolicy,
-    device: EmitDevice,
     grant: &Executes,
     grouped: Option<&GroupedGemm>,
     operand_types: &[&str],
@@ -4454,7 +4393,7 @@ fn render_reduce(
         .zip(quantized)
         .all(|(&token, codec)| codec.is_some() || token == element_type);
     let staged = (target.card_asm && uniform_inputs)
-        .then(|| staged_matvec_plan(target, resolved, quantized, numeric_policy, device, grant))
+        .then(|| staged_matvec_plan(target, resolved, quantized))
         .flatten()
         .filter(|_| grouped.is_none());
     let planned = (target.card_asm && uniform_inputs)
@@ -4841,8 +4780,12 @@ pub fn executes(target: &Target) -> Executes {
     forms
         .with_memory(DeviceMemory::Separate)
         .with_wave_width(u32::try_from(target.wave).ok())
-        .with_stage_budget_bytes(Some(staged_matvec::SMEM_STAGE_LIMIT_BYTES))
+        .with_stage_budget_bytes(Some(STAGE_BUDGET_BYTES))
 }
+
+/// Bytes of int8 plus scales a block stages in shared memory; a longer activation takes a global
+/// pre-pass, whose extra launch costs more than the shared memory it would free below this.
+const STAGE_BUDGET_BYTES: u64 = 4096;
 
 /// [`executes`] with the multiprocessor count the driver's device probe returned; a zero
 /// count is the probe's "unknown" and stays `None`.
@@ -5056,18 +4999,12 @@ mod tests {
 
         assert_eq!(granted.wave_width, Some(32));
         assert_eq!(granted.multiprocessors, Some(108));
-        assert_eq!(
-            granted.stage_budget_bytes,
-            Some(staged_matvec::SMEM_STAGE_LIMIT_BYTES)
-        );
+        assert_eq!(granted.stage_budget_bytes, Some(STAGE_BUDGET_BYTES));
         assert_eq!(executes(&Target::CUDA).multiprocessors, None);
         let hip = executes_on(&Target::HIP, EmitDevice::default());
         assert_eq!(hip.wave_width, u32::try_from(Target::HIP.wave).ok());
         assert_eq!(hip.multiprocessors, None);
-        assert_eq!(
-            hip.stage_budget_bytes,
-            Some(staged_matvec::SMEM_STAGE_LIMIT_BYTES)
-        );
+        assert_eq!(hip.stage_budget_bytes, Some(STAGE_BUDGET_BYTES));
     }
 
     #[test]
@@ -5931,9 +5868,6 @@ mod tests {
             Target::CUDA,
             &lowered(&bound, policy, &executes(&Target::CUDA)),
             &quantized,
-            policy,
-            EmitDevice::default(),
-            &executes(&Target::CUDA),
         )
         .expect("the empty shape still takes the staged plan");
         assert_eq!(
@@ -6510,7 +6444,6 @@ mod tests {
             &lowered(&bound, NumericPolicy::default(), &grant),
             &quantized,
             NumericPolicy::default(),
-            EmitDevice::default(),
             &grant,
         );
         let flag_on = entry_name(
@@ -6522,7 +6455,6 @@ mod tests {
             ),
             &quantized,
             NumericPolicy::default().with_activation_quantization(true),
-            EmitDevice::default(),
             &grant,
         );
 
@@ -8152,19 +8084,6 @@ mod tests {
     }
 
     #[test]
-    fn logical_packed_address_toggle_still_adds_hoisted_gather_base() {
-        let bound = gathered_reduce_op(16, 64, 4, false);
-        let kernel =
-            temp_env::with_vars([("PROXIMA_CUDA_LOGICAL_PACKED_ADDRESS", Some("1"))], || {
-                emit_cuda_with_policy(&bound, NumericPolicy::llama_relaxed())
-            })
-            .expect("emit succeeds");
-        assert_eq!(kernel.grid.block_width(), Some(WARP_SIZE));
-        assert!(kernel.source.contains("gather_base0"));
-        assert!(kernel.source.contains("off0 += gather_base0;"));
-    }
-
-    #[test]
     fn q5k_operand_emits_q5k_element_read() {
         let bound = packed_elementwise_op(Codec::Q5K, Q5K_BLOCK_BYTES, Q4K_BLOCK_ELEMENTS);
         let kernel = emit_cuda(&bound).expect("emit succeeds");
@@ -8426,7 +8345,6 @@ mod tests {
             "entry",
             &[None],
             NumericPolicy::bit_exact(),
-            EmitDevice::default(),
             &executes(&Target::CUDA),
             None,
             &[],
@@ -8469,7 +8387,6 @@ mod tests {
             "entry",
             &[None],
             NumericPolicy::llama_relaxed(),
-            EmitDevice::default(),
             &executes(&Target::CUDA),
             None,
             &[],
@@ -8495,7 +8412,6 @@ mod tests {
             "entry",
             &[None],
             NumericPolicy::llama_relaxed(),
-            EmitDevice::default(),
             &executes(&Target::HIP),
             None,
             &[],
@@ -8747,22 +8663,8 @@ mod tests {
         let bare = matmul_reduce_op(4, 8, ScalarOp::Add);
         let policy = NumericPolicy::default();
         assert_ne!(
-            entry_name(
-                Target::CUDA,
-                &fused,
-                &[],
-                policy,
-                EmitDevice::default(),
-                &executes(&Target::CUDA),
-            ),
-            entry_name(
-                Target::CUDA,
-                &bare,
-                &[],
-                policy,
-                EmitDevice::default(),
-                &executes(&Target::CUDA),
-            ),
+            entry_name(Target::CUDA, &fused, &[], policy, &executes(&Target::CUDA),),
+            entry_name(Target::CUDA, &bare, &[], policy, &executes(&Target::CUDA),),
             "a fused epilogue must never collide with the bare reduce's cache key \
              (crate::wgpu_driver::pipeline_for's own caching-by-name hazard)"
         );
@@ -9007,7 +8909,7 @@ pub fn emit_hip_at_wave(
     let grant = executes(&target);
     emit_on_target(
         target,
-        &lowered(resolved, numeric_policy, &grant),
+        &lowered(resolved, numeric_policy, &grant_on(&grant, device)),
         numeric_policy,
         device,
         operand_dtypes,
@@ -9366,7 +9268,7 @@ mod rocm_tests {
         let cuda = Target::CUDA;
         let cuda_kernel = emit_on_target(
             cuda,
-            &bound,
+            &lowered(&bound, NumericPolicy::default(), &executes(&cuda)),
             NumericPolicy::default(),
             EmitDevice::default(),
             &OperandDtypes::new(),

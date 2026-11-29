@@ -3456,7 +3456,6 @@ where
         between: &[BoundOp],
         numeric_policy: NumericPolicy,
     ) -> Result<bool, CudaDriverError> {
-        let device = self.driver.runtime.emit_device();
         let target = self.driver.runtime.emit_target();
         let grant = self.driver.runtime.executes();
         if between.len() != previous.len() || previous.len() != self.resolved.len() {
@@ -3471,7 +3470,6 @@ where
                         other,
                         current,
                         numeric_policy,
-                        device,
                         &grant,
                     )
             };

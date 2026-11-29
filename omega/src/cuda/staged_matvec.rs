@@ -5,17 +5,15 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use proxima_numeric::block_layout::BlockLayout;
-use proxima_tensor::{BoundOp, BoundOpKind, Executes, Keep, Layout, NodeId, ReduceInit, ScalarOp, StepArg, granted_limits};
-use proxima_numeric::{DType, NumericPolicy};
+use proxima_tensor::{BoundOp, BoundOpKind, Layout, NodeId};
 
 use super::block_dot::{BlockDot, ChunkTerms, DOT_ELEMENTS, block_dot_i8};
 use super::block_quantize::consumer_missing;
 use super::target::Target;
 use super::int8_gemm::{activation_block_offset, activation_code_offset, activation_code_words, activation_scale_offset};
 use super::{
-    EmitDevice,
-    Codec, CudaGridSpec, CudaKernel, EmitError, WARP_SIZE, flat_packed_rows, gather_count, gather_slots,
-    lean_gather_admissible, push_gather_fault_check, push_reduce_epilogue_write, reduction_dims,
+    Codec, CudaGridSpec, CudaKernel, EmitError, WARP_SIZE, gather_slots,
+    push_gather_fault_check, push_reduce_epilogue_write, reduction_dims,
 };
 use crate::lowering::Binding;
 
@@ -29,22 +27,6 @@ pub(super) const STAGED_THREADS: u64 = (STAGED_WARPS * 32) as u64;
 /// Largest reduction a block can stage: int8 values plus one f32 scale per
 /// 32 elements must fit the 48 KiB static shared-memory limit.
 pub(super) const MAX_STAGED_REDUCTION: u64 = 32_768;
-
-/// Blocks per multiprocessor a small output should still launch so the device stays fed.
-const TARGET_WAVES: u64 = 3;
-
-fn shaped_rows(preferred: usize, output_total: u64, multiprocessors: u32) -> usize {
-    let wanted = u64::from(multiprocessors) * TARGET_WAVES;
-    let blocks = |rows: usize| output_total.div_ceil((STAGED_WARPS * rows) as u64);
-    (1..=preferred)
-        .rev()
-        .find(|rows| blocks(*rows) >= wanted)
-        .unwrap_or(1)
-}
-
-/// Below this many bytes of int8 plus scales a block stages in shared memory: the extra
-/// launch of a global pre-pass costs more than the smem it would free.
-pub(super) const SMEM_STAGE_LIMIT_BYTES: u64 = 4096;
 
 /// Global quantized-activation words are int8 groups of 32 followed by one f32 scale each.
 pub(super) fn staged_scratch_len(reduction: u64) -> usize {
@@ -72,8 +54,7 @@ pub(super) struct StagedMatvec {
     /// The reduced elements are one unit-stride run starting on a 16-byte boundary.
     pub contiguous_activation: bool,
     pub dot: BlockDot,
-    /// Output rows one warp folds: the codec's preferred count, reduced until the launch spans
-    /// `TARGET_WAVES` waves of the device's multiprocessors.
+    /// Output rows one warp folds, as `omega::lower` scheduled them.
     pub rows: usize,
     /// The activation is quantized into a global scratch by a pre-pass launch instead of
     /// being staged in every block's shared memory.
@@ -96,6 +77,15 @@ impl StagedMatvec {
     }
 }
 
+/// The output axes the activation moves along: nonzero stride over more than one coordinate.
+fn varying_activation_axes(resolved: &BoundOp, output_axes: &[u16], activation: &Layout) -> Vec<u16> {
+    output_axes
+        .iter()
+        .copied()
+        .filter(|axis| activation.stride(*axis) != 0 && resolved.extents[usize::from(*axis)] != 1)
+        .collect()
+}
+
 fn is_contiguous_run(layout: &Layout, reduce_dims: &[u16], reduce_extents: &[u64]) -> bool {
     let mut expected = 1i64;
     for (dim, extent) in reduce_dims.iter().zip(reduce_extents).rev() {
@@ -113,64 +103,20 @@ fn readable_activation_layout(activation: &Codec) -> Option<BlockLayout> {
     Some(layout)
 }
 
-/// The output axes the activation moves along: nonzero stride over more than one coordinate.
-fn varying_activation_axes(resolved: &BoundOp, output_axes: &[u16], activation: &Layout) -> Vec<u16> {
-    output_axes
-        .iter()
-        .copied()
-        .filter(|axis| activation.stride(*axis) != 0 && resolved.extents[usize::from(*axis)] != 1)
-        .collect()
-}
-
-/// Whether the activation varies only along axes on which the weight's gather index also varies
-/// (the slot axis), in whole quantized blocks, so every row of one slot shares one activation row
-/// and a slot's activation starts on a block boundary of the pre-quantized buffer.
-fn activation_follows_gather(
-    resolved: &BoundOp,
-    varying_axes: &[u16],
-    weight_slot: usize,
-    activation: &Layout,
-    held: Option<&BlockLayout>,
-) -> bool {
-    let (Some(held), Some((_, _, Some(lookup), _))) = (held, resolved.operands().get(weight_slot)) else {
-        return false;
-    };
-    let block_elements = i64::from(held.elements);
-    varying_axes.iter().all(|axis| {
-        let stride = activation.stride(*axis);
-        lookup.index_layout.stride(*axis) != 0 && stride > 0 && stride % block_elements == 0
-    })
-}
-
+/// The spelling of an op `omega::lower` scheduled as a staged matvec: whether it stages, its
+/// rows per warp, and where the activation lives are read from the op's lowered fields; what is
+/// built here is only what the text needs (the dot shape, the external activation layout, the
+/// gather slot). `block_dot_i8` and `readable_activation_layout` returning `None` are render
+/// refusals: this target cannot spell that dot or read that pre-quantized activation.
 pub(super) fn staged_matvec_plan(
     target: Target,
     resolved: &BoundOp,
     quantized: &[Option<Codec>],
-    numeric_policy: NumericPolicy,
-    device: EmitDevice,
-    grant: &Executes,
 ) -> Option<StagedMatvec> {
-    let limits = granted_limits(numeric_policy, grant)?;
-    if resolved.dtype != DType::FLOAT32 {
-        return None;
-    }
-    let BoundOpKind::Reduce {
-        reduce_op: ScalarOp::Add,
-        init: ReduceInit::Zero,
-        keep: Keep::Reduce,
-        output_axes,
-        epilogue_broadcast_axes,
-        operands,
-        ..
-    } = &resolved.kind
-    else {
+    let rows = usize::try_from(resolved.staged_matvec_rows?).ok()?;
+    let BoundOpKind::Reduce { output_axes, operands, .. } = &resolved.kind else {
         return None;
     };
-    let [only_step] = resolved.element_body().steps.as_slice() else {
-        return None;
-    };
-    let is_product = only_step.op == ScalarOp::Multiply
-        && only_step.args == [StepArg::Operand(0), StepArg::Operand(1)];
     let (weight_slot, activation_slot, codec, external) = match quantized {
         [Some(codec), None] => (0, 1, *codec, None),
         [None, Some(codec)] => (1, 0, *codec, None),
@@ -193,47 +139,20 @@ pub(super) fn staged_matvec_plan(
         .collect::<Option<_>>()?;
     let reduction: u64 = reduce_extents.iter().product();
     let (_, activation_layout, _, _) = operands.get(activation_slot)?;
-    let varying_axes = varying_activation_axes(resolved, output_axes, activation_layout);
-    let shared_by_every_row = varying_axes.is_empty();
-    let activation_per_slot = !shared_by_every_row
-        && activation_follows_gather(resolved, &varying_axes, weight_slot, activation_layout, external.as_ref());
     let contiguous_activation = is_contiguous_run(activation_layout, &reduce_dims, &reduce_extents);
-    let readable_activation = external.is_none() || (contiguous_activation && activation_layout.base == 0);
-    let weight_only: Vec<Option<Codec>> = quantized
-        .iter()
-        .enumerate()
-        .map(|(slot, codec)| if slot == activation_slot { None } else { *codec })
-        .collect();
-    let output_total: u64 = output_axes.iter().map(|axis| resolved.extents[usize::from(*axis)]).product();
     let gather = gather_slots(resolved).get(weight_slot).copied().flatten();
-    let gather_served = if gather_count(resolved) == 0 {
-        true
-    } else {
-        gather.is_some() && lean_gather_admissible(resolved, &weight_only)
-    };
-    let stageable = reduction > 0
-        && output_total <= limits.output_total_max
-        && reduction <= limits.max_reduction
-        && reduction.is_multiple_of(dot.elements as u64);
-    (is_product
-        && stageable
-        && (shared_by_every_row || activation_per_slot)
-        && epilogue_broadcast_axes.is_empty()
-        && readable_activation
-        && gather_served
-        && flat_packed_rows(resolved, &weight_only))
-    .then_some(StagedMatvec {
+    Some(StagedMatvec {
         weight_slot,
         gather,
-        activation_per_slot,
+        activation_per_slot: resolved.staged_matvec_per_gather_slot,
         activation_slot,
         reduce_dims,
         contiguous_activation,
         reduce_extents,
         reduction,
-        scratch: external.is_none() && reduction + reduction / DOT_ELEMENTS as u64 * 4 > SMEM_STAGE_LIMIT_BYTES,
+        scratch: external.is_none() && !resolved.staged_matvec_in_group_memory,
         external,
-        rows: shaped_rows(dot.rows_per_warp, output_total, device.multiprocessors),
+        rows,
         dot,
     })
 }
@@ -779,10 +698,13 @@ fn push_write(source: &mut String, resolved: &BoundOp, output_rank: usize, rows:
 #[allow(clippy::expect_used)] // a fixture that fails to bind is the test failing
 mod tests {
     use proxima_numeric::int8_dot::int8_dot_shape;
-    use proxima_tensor::{AxisTerm, Extent, IndexMap, Op, Reduce, append, bind, infer, map};
+    use proxima_numeric::{DType, NumericPolicy};
+    use proxima_tensor::{
+        AxisTerm, Extent, IndexMap, Keep, Op, Reduce, ReduceInit, ScalarOp, append, bind, infer, map,
+    };
 
     use super::*;
-    use crate::cuda::executes_on;
+    use crate::cuda::{EmitDevice, executes_on};
     use crate::fixture_format::reading_packed;
     use crate::lowering::lower;
 
@@ -967,7 +889,7 @@ mod tests {
     }
 
     #[test]
-    fn lowered_staged_matvec_schedule_equals_the_cuda_plan_over_every_packed_format() {
+    fn lowered_staged_matvec_schedule_agrees_with_the_cuda_dot_over_every_packed_format() {
         let policy = NumericPolicy::default().with_activation_quantization(true);
         let (mut admitted, mut declined, mut in_group, mut scratch, mut per_slot) = (0, 0, 0, 0, 0);
         let mut compared = 0;
@@ -983,8 +905,7 @@ mod tests {
                 lower(&mut lowered, policy, &grant);
                 let [lowered] = lowered;
                 let quantized: Vec<Option<Codec>> = op.operand_formats().collect();
-                let plan =
-                    staged_matvec_plan(Target::CUDA, &lowered, &quantized, policy, device, &grant);
+                let plan = staged_matvec_plan(Target::CUDA, &lowered, &quantized);
                 compared += 1;
                 match plan {
                     Some(plan) => {
@@ -992,31 +913,25 @@ mod tests {
                         in_group += usize::from(plan.rows_in_shared());
                         scratch += usize::from(plan.scratch);
                         per_slot += usize::from(plan.activation_per_slot);
-                        assert_eq!(
-                            lowered.staged_matvec_rows,
-                            u32::try_from(plan.rows).ok(),
-                            "{:?}",
+                        assert!(
+                            plan.rows >= 1 && plan.rows <= plan.dot.rows_per_warp,
+                            "lowered rows stay within the codec's own dot rows: {:?}",
                             op.operands()
                         );
-                        assert_eq!(
-                            lowered.staged_matvec_in_group_memory,
-                            plan.rows_in_shared(),
-                            "{:?}",
-                            op.operands()
-                        );
-                        assert_eq!(
-                            lowered.staged_matvec_per_gather_slot,
-                            plan.activation_per_slot,
-                            "{:?}",
-                            op.operands()
-                        );
+                        if device == EmitDevice::default() {
+                            assert_eq!(
+                                plan.rows, plan.dot.rows_per_warp,
+                                "with no device count the lowered rows are the dot's preferred rows: {:?}",
+                                op.operands()
+                            );
+                        }
                     }
                     None => {
                         declined += 1;
-                        assert_eq!(lowered.staged_matvec_rows, None, "{:?}", op.operands());
-                        assert!(
-                            !lowered.staged_matvec_in_group_memory
-                                && !lowered.staged_matvec_per_gather_slot
+                        assert_eq!(
+                            lowered.staged_matvec_rows, None,
+                            "an op lowered as staged is a render refusal on CUDA: {:?}",
+                            op.operands()
                         );
                     }
                 }
