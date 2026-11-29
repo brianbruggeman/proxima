@@ -256,7 +256,7 @@ fn prepare_bound(
         #[cfg(feature = "top-fraction-fusion")]
         let bind_config =
             bind_config.with_top_fraction(crate::sized::SELECTION_TOP_FRACTION_MIN_ROWS);
-        crate::bind_plan::bind_plan(
+        crate::bind_plan::bind_and_lower(
             program,
             &shapes,
             &effective_outputs,
@@ -443,7 +443,6 @@ fn prepare_bound(
             level_starts = starts;
         }
     }
-    crate::lowering::lower(&mut resolved, numeric_policy, &executes());
     let mut retires = node_retirement(&resolved, &effective_outputs);
     if !level_starts.is_empty() {
         retires = defer_retires_to_level_end(retires, &level_starts);
@@ -498,7 +497,7 @@ fn prepare_bound(
 /// kernel selection as the one wide fold it addresses. Only the view is rewritten: node ids and
 /// buffers are untouched. Runs after `correct_packed_matmul_layouts`, so a packed weight's
 /// corrected strides are what the contiguity check reads.
-fn coalesce_reduce_dims(resolved: &mut [BoundOp]) {
+pub(super) fn coalesce_reduce_dims(resolved: &mut [BoundOp]) {
     for bound in resolved.iter_mut() {
         if !matches!(bound.kind, BoundOpKind::Reduce { .. }) {
             continue;

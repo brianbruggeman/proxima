@@ -544,6 +544,9 @@ mod widening_decode_parity_tests;
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod refit_rows_tests;
 #[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod bind_and_lower_tests;
+#[cfg(test)]
 mod command_buffer_failed_label_tests {
     use super::label_or_unlabeled;
 
