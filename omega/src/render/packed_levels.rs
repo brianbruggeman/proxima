@@ -206,8 +206,9 @@ fn plane_read(dialect: &impl Dialect, plane: &Plane, index: &str, binding: &str)
             byte(offset)
         ));
     }
+    let word = if span > 1 { format!("({word})") } else { word };
     text.push_str(&format!(
-        "    {uint} {binding} = (({word}) >> ({binding}_address % 8u)) & {mask:#x}u;\n"
+        "    {uint} {binding} = ({word} >> ({binding}_address % 8u)) & {mask:#x}u;\n"
     ));
     Some(text)
 }
