@@ -150,6 +150,7 @@ fn pre_value_selects_the_pre_split_the_way_llama_cpp_maps_it() {
         ("qwen35", PreType::SingleDigitMarks),
         ("default", PreType::Default),
         ("flint", PreType::Flint),
+        ("minicpm5", PreType::MiniCpm5),
     ] {
         let vocab = vocab_from_metadata(&byte_level_metadata(Some(pre)))
             .expect("a mapped pre value builds a vocab");

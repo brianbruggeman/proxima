@@ -33,8 +33,8 @@
 use alloc::vec::Vec;
 
 use crate::pretokenize::{
-    contraction_len as possessive_len, is_digit, is_letter, is_mark, is_punctuation, is_symbol,
-    is_whitespace, match_trailing_whitespace, match_whitespace_with_newline,
+    PreType, contraction_len as possessive_len, is_digit, is_letter, is_mark, is_punctuation,
+    is_symbol, is_whitespace, match_at, match_trailing_whitespace, match_whitespace_with_newline,
 };
 
 const ASCII_PUNCT_CLASS: &str = "!\"#%&'()*,-./:;?@[\\]_{}$+<=>^~|";
@@ -62,6 +62,9 @@ pub(crate) enum Pass {
     CjkRuns,
     /// The flint word alternation, see this module's doc block.
     FlintWords,
+    /// llama3's word regex, run per piece: the contraction, word, digit, punct and
+    /// whitespace matchers of `pretokenize.rs`, in llama.cpp's alternation order.
+    Llama3Words,
 }
 
 pub(crate) const DEFAULT_PASSES: [Pass; 4] = [
@@ -78,6 +81,7 @@ pub(crate) const FALCON_PASSES: [Pass; 3] = [
 pub(crate) const GPT2_PASSES: [Pass; 1] = [Pass::Gpt2Words];
 pub(crate) const DIGIT_ISOLATED_GPT2_PASSES: [Pass; 2] = [Pass::EachDigit, Pass::Gpt2Words];
 pub(crate) const FLINT_PASSES: [Pass; 3] = [Pass::NumberTriples, Pass::CjkRuns, Pass::FlintWords];
+pub(crate) const MINICPM5_PASSES: [Pass; 2] = [Pass::NumberTriples, Pass::Llama3Words];
 
 pub(crate) fn run_passes(chars: &[char], passes: &[Pass]) -> Pieces {
     if chars.is_empty() {
@@ -95,6 +99,7 @@ pub(crate) fn run_passes(chars: &[char], passes: &[Pass]) -> Pieces {
             Pass::NumberTriples => split_number_triples(chars, &pieces),
             Pass::CjkRuns => split_runs(chars, &pieces, is_cjk_run_char),
             Pass::FlintWords => split_flint_words(chars, &pieces),
+            Pass::Llama3Words => split_llama3_words(chars, &pieces),
         };
     }
     pieces
@@ -206,6 +211,19 @@ fn is_cjk_run_char(character: char) -> bool {
         character,
         '\u{4E00}'..='\u{9FA5}' | '\u{3040}'..='\u{309F}' | '\u{30A0}'..='\u{30FF}'
     )
+}
+
+fn split_llama3_words(chars: &[char], pieces: &[(usize, usize)]) -> Pieces {
+    let mut out = Vec::with_capacity(pieces.len());
+    for &(start, end) in pieces {
+        let mut position = start;
+        while position < end {
+            let length = match_at(&chars[position..end], 0, PreType::GroupedDigits).max(1);
+            out.push((position, position + length));
+            position += length;
+        }
+    }
+    out
 }
 
 fn split_flint_words(chars: &[char], pieces: &[(usize, usize)]) -> Pieces {

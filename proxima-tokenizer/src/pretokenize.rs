@@ -23,8 +23,8 @@
 use alloc::vec::Vec;
 
 use crate::pretokenize_passes::{
-    DEFAULT_PASSES, DIGIT_ISOLATED_GPT2_PASSES, FALCON_PASSES, FLINT_PASSES, GPT2_PASSES, Pass,
-    run_passes,
+    DEFAULT_PASSES, DIGIT_ISOLATED_GPT2_PASSES, FALCON_PASSES, FLINT_PASSES, GPT2_PASSES,
+    MINICPM5_PASSES, Pass, run_passes,
 };
 use crate::unicode_tables::{CLASS_RANGES, LETTER, MARK, NUMBER, PUNCT, SYMBOL, WHITESPACE};
 
@@ -61,6 +61,12 @@ pub enum PreType {
     /// `unicode_regex_split` (`unicode.cpp:1491-1512`) collapses every letter
     /// category onto one byte before matching, so they reduce to one class.
     Flint,
+    /// `LLAMA_VOCAB_PRE_TYPE_MINICPM5` (`llama-vocab.cpp:580-587`): `\p{N}{1,3}`
+    /// cut first, then the llama3 word regex run on each piece. Not
+    /// [`PreType::GroupedDigits`]: the digit cut ends a piece, so `\s+(?!\S)`
+    /// keeps `"a  12"` as `a`, two spaces, `12` where llama3 gives `a`, one
+    /// space, one space, `12`.
+    MiniCpm5,
 }
 
 impl PreType {
@@ -71,6 +77,7 @@ impl PreType {
             Self::DigitIsolatedGpt2 => Some(&DIGIT_ISOLATED_GPT2_PASSES),
             Self::Falcon => Some(&FALCON_PASSES),
             Self::Flint => Some(&FLINT_PASSES),
+            Self::MiniCpm5 => Some(&MINICPM5_PASSES),
             Self::GroupedDigits | Self::SingleDigit | Self::SingleDigitMarks => None,
         }
     }
@@ -214,7 +221,7 @@ fn char_byte_offsets(text: &str, char_count: usize) -> Vec<usize> {
 /// How many chars, starting at `index`, the next pretoken consumes.
 /// Returns `0` only when nothing at `index` matches any rule, in which
 /// case the caller must still advance by one char.
-fn match_at(chars: &[char], index: usize, pre_type: PreType) -> usize {
+pub(crate) fn match_at(chars: &[char], index: usize, pre_type: PreType) -> usize {
     let remaining = &chars[index..];
 
     if let Some(length) = contraction_len(remaining) {
@@ -492,6 +499,41 @@ mod tests {
         assert_eq!(
             spans_under("(\u{20ac}10\u{1f680})", PreType::Flint),
             ["(\u{20ac}", "10", "\u{1f680})"]
+        );
+    }
+
+    #[test]
+    fn minicpm5_cuts_digits_first_so_trailing_spaces_stay_one_piece() {
+        let cases: [(&str, &[&str]); 7] = [
+            ("a  12", &["a", "  ", "12"]),
+            ("12345678 apples", &["123", "456", "78", " apples"]),
+            ("I'll've they're", &["I", "'ll", "'ve", " they", "'re"]),
+            (
+                "\u{4f60}\u{597d}\u{ff0c}\u{4e16}\u{754c}",
+                &["\u{4f60}\u{597d}", "\u{ff0c}\u{4e16}\u{754c}"],
+            ),
+            (
+                "line one\n\n  line two",
+                &["line", " one", "\n\n", " ", " line", " two"],
+            ),
+            ("!!! ... ???", &["!!!", " ...", " ???"]),
+            (" leading space word", &[" leading", " space", " word"]),
+        ];
+        assert_eq!(cases.len(), 7, "the recorded split cases");
+        for (text, expected) in cases {
+            assert_eq!(
+                spans_under(text, PreType::MiniCpm5),
+                expected,
+                "text {text:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn minicpm5_differs_from_llama3_where_a_digit_cut_ends_a_space_run() {
+        assert_eq!(
+            spans_under("a  12", PreType::GroupedDigits),
+            ["a", " ", " ", "12"]
         );
     }
 

@@ -44,6 +44,7 @@ impl PreType {
             | "minerva-7b" | "mellum2" => Some(Self::DigitIsolatedGpt2),
             "falcon" => Some(Self::Falcon),
             "flint" => Some(Self::Flint),
+            "minicpm5" => Some(Self::MiniCpm5),
             _ => None,
         }
     }
