@@ -478,7 +478,12 @@ mod real_fixture_tests {
         (program, vec![consumer, extra], raw)
     }
 
-    fn prepared(wavefront: bool, placed: &[NodeId]) -> Prepared {
+    fn planned(
+        block_count: usize,
+        requested: Option<&[NodeId]>,
+        wavefront: bool,
+        placed: &[NodeId],
+    ) -> Result<Plan, MetalError> {
         let (program, outputs, _) = program();
         let raw = [0.5f32; 4];
         let weights = [0.25f32; 32];
@@ -486,16 +491,73 @@ mod real_fixture_tests {
             QuantizedBlock::Float32(&raw),
             QuantizedBlock::Float32(&weights),
         ];
-        prepare_with_options(
+        plan_with_placed_inputs(
             &program,
             &[],
-            &blocks,
-            &outputs,
-            (NumericPolicy::default(), true, true, wavefront),
+            &blocks[..block_count],
+            requested.unwrap_or(&outputs),
+            (NumericPolicy::default(), None),
             placed,
-            &MetalDiagnostics::default(),
+            (true, wavefront),
         )
-        .expect("the real fixture program prepares")
+    }
+
+    fn prepared(wavefront: bool, placed: &[NodeId]) -> Prepared {
+        planned(2, None, wavefront, placed)
+            .expect("the real fixture program prepares")
+            .prepared
+    }
+
+    #[test]
+    fn the_entry_sequence_plans_the_ops_the_old_driver_first_sequence_ran() {
+        let (program, outputs, _) = program();
+        let facts = executes();
+        let policy = crate::bind_plan::binding_policy(NumericPolicy::default(), &facts);
+        let shapes = infer(&program, &[]).expect("the real fixture infers");
+        let formats = LeafFormats::none();
+        let config = crate::bind_plan::BindConfig::new(policy, true, &formats);
+        let bound = crate::bind_plan::bind_plan(&program, &shapes, &outputs, &config, &facts)
+            .expect("the incumbent bind succeeds");
+        let mut old = prune_dead(bound.resolved, &outputs);
+        promote_output_placed_nodes(&mut old, &outputs);
+        #[cfg(feature = "twin-elementwise-fusion")]
+        let mut old = fuse_twin_elementwise(old, &program);
+        coalesce_reduce_dims(&mut old);
+        crate::lowering::lower(&mut old, policy, &facts);
+
+        let planned = prepared(false, &[]);
+
+        assert!(!old.is_empty());
+        assert_eq!(planned.resolved, old);
+    }
+
+    #[test]
+    fn a_missing_block_still_plans_as_input_count_mismatch() {
+        let refusal = planned(1, None, false, &[])
+            .err()
+            .expect("one block against two inputs must not plan");
+
+        assert!(matches!(
+            refusal,
+            MetalError::Tensor(TensorError::InputCountMismatch {
+                expected: 2,
+                found: 1
+            })
+        ));
+    }
+
+    #[test]
+    fn an_output_past_the_program_still_plans_as_unknown_output() {
+        let past_the_end = NodeId(u32::MAX);
+
+        let refusal = planned(2, Some(&[past_the_end]), false, &[])
+            .err()
+            .expect("an output the program does not have must not plan");
+
+        assert!(matches!(
+            refusal,
+            MetalError::Tensor(TensorError::UnknownOutput(node)) if node == past_the_end
+        ));
     }
 
     #[test]
@@ -507,17 +569,9 @@ mod real_fixture_tests {
             QuantizedBlock::Float32(&raw),
             QuantizedBlock::Float32(&weights),
         ];
-        let pre_wavefront = prepare(
-            &program,
-            &[],
-            &blocks,
-            &outputs,
-            NumericPolicy::default(),
-            &[],
-            (true, false),
-            &MetalDiagnostics::default(),
-        )
-        .expect("the default path prepares");
+        let pre_wavefront = plan(&program, &[], &blocks, &outputs, NumericPolicy::default())
+            .expect("the default path prepares")
+            .prepared;
 
         let off = prepared(false, &[]);
 

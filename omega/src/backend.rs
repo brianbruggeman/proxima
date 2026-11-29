@@ -93,10 +93,12 @@ use proxima_tensor::cpu::ExpertSource;
 use proxima_tensor::{Evaluated, Executes, NodeId, Op, QuantizedBlock, TensorError};
 
 #[cfg(feature = "wgpu-backend")]
-use crate::bind_plan::{BindConfig, bind_lowered, configured_policy};
+use crate::bind_plan::configured_policy;
+#[cfg(any(feature = "wgpu-backend", all(feature = "metal", target_os = "macos")))]
+use crate::bind_plan::{BindConfig, bind_lowered};
 #[cfg(feature = "cpu")]
 use crate::lowering::Codec;
-#[cfg(feature = "wgpu-backend")]
+#[cfg(any(feature = "wgpu-backend", all(feature = "metal", target_os = "macos")))]
 use proxima_tensor::bind::LeafFormats;
 #[cfg(feature = "cuda-driver")]
 use proxima_tensor::block_node_ids;
@@ -2337,6 +2339,58 @@ fn plan_named_metal(
     // `metal::Plan` itself, `Box::from` (`impl<T> From<T> for Box<T>`) when
     // `metal-plan-stable-buffers` makes it `Box<metal::Plan>`.
     Ok(Plan::Metal(plan.into()))
+}
+
+/// The Metal planning sequence every Metal planner runs: narrow the program, bind and lower it
+/// once against Metal's facts ([`metal::executes`]) with Metal's block checks in `check_shapes`,
+/// then hand the lowered program to the driver, which only rewrites, schedules and wraps a plan.
+/// `rebind` carries the bind knobs the plan keeps for a refit.
+#[cfg(all(feature = "metal", target_os = "macos"))]
+pub(crate) fn plan_metal_blocks(
+    program: &[Op],
+    symbols: &[u64],
+    blocks: &[QuantizedBlock<'_>],
+    outputs: &[NodeId],
+    plan_policy: NumericPolicy,
+    emit_knobs: crate::EmitKnobs,
+    rebind: metal::RebindContext,
+) -> Result<metal::Plan, MetalError> {
+    let facts = metal::executes();
+    let binding = crate::bind_plan::binding_policy(rebind.numeric_policy, &facts);
+    // an f64 accumulation island never reaches a device buffer: narrow once so the dtype gate,
+    // the inferred shapes and the bind all read one program
+    let narrowed = proxima_tensor::bind::narrow_accumulations(program, binding);
+    let no_formats = LeafFormats::none();
+    let bind_config = BindConfig::new(binding, rebind.allow_fusion, &no_formats)
+        .with_fused_cached_attention(rebind.fuse_cached_attention);
+    #[cfg(feature = "top-fraction-fusion")]
+    let bind_config = bind_config.with_top_fraction(crate::sized::SELECTION_TOP_FRACTION_MIN_ROWS);
+    let lowered = bind_lowered::<MetalError>(
+        &narrowed,
+        symbols,
+        blocks,
+        outputs,
+        &bind_config,
+        &facts,
+        |shapes| {
+            metal::check_block_contract(
+                &narrowed,
+                blocks,
+                &rebind.placed_input_nodes,
+                outputs,
+                shapes,
+            )
+        },
+    )
+    .map_err(|error| metal::refuse_unrenderable(error, &narrowed, blocks))?;
+    Ok(metal::plan_lowered(
+        (program, &narrowed),
+        symbols,
+        lowered,
+        plan_policy,
+        emit_knobs,
+        rebind,
+    ))
 }
 
 #[cfg(all(feature = "metal", target_os = "macos"))]

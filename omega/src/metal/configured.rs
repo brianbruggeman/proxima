@@ -79,24 +79,11 @@ pub fn plan_named_with_config_and_placed_inputs(
         config.dense_mma_input_layout,
         &super::executes(),
     );
-    let prepared = prepare_with_options(
+    let mut plan = crate::backend::plan_metal_blocks(
         program,
         symbols,
         &blocks,
         outputs,
-        (
-            config.numeric,
-            fuse_cached_attention,
-            config.allow_fusion,
-            config.wavefront_schedule,
-        ),
-        placed_input_nodes,
-        &config.metal_diagnostics,
-    )?;
-    let mut plan = plan_from_prepared(
-        program,
-        symbols,
-        prepared,
         plan_numeric_policy,
         config.emit.clone(),
         RebindContext {
@@ -107,7 +94,7 @@ pub fn plan_named_with_config_and_placed_inputs(
             placed_input_nodes: placed_input_nodes.to_vec(),
             diagnostics: config.metal_diagnostics.clone(),
         },
-    );
+    )?;
     let has_dense_bf16_candidate = plan.prepared.resolved.iter().any(|bound| {
         crate::msl::has_dense_bf16_mma_candidate(
             bound,

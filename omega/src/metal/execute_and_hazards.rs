@@ -2,6 +2,7 @@ use super::*;
 #[cfg(feature = "metal-output-placement")]
 use proxima_numeric::{FormatCodec, NumericError};
 
+use crate::bind_plan::Bound;
 use crate::identity::description_fingerprint;
 
 /// Resolves a program into a reusable [`Plan`]. `blocks` is read for its
@@ -51,26 +52,11 @@ pub(super) fn plan_with_placed_inputs(
     let diagnostics = MetalDiagnostics::from_env();
     #[cfg(feature = "instrument")]
     let prepare_started = read_ticks();
-    let prepared = prepare(
+    let mut plan = crate::backend::plan_metal_blocks(
         program,
         symbols,
         blocks,
         outputs,
-        requested_policy,
-        placed_input_nodes,
-        (fuse_cached_attention, wavefront_schedule),
-        &diagnostics,
-    )?;
-    #[cfg(feature = "instrument")]
-    {
-        counter!(PREPARE_CALLS, 1);
-        counter!(PREPARE_TICKS, elapsed_ticks(prepare_started));
-        emit_step_phase("prepare", prepare_started.as_raw(), read_ticks().as_raw());
-    }
-    let mut plan = plan_from_prepared(
-        program,
-        symbols,
-        prepared,
         numeric_policy,
         crate::msl::ambient_knobs(),
         RebindContext {
@@ -81,9 +67,40 @@ pub(super) fn plan_with_placed_inputs(
             placed_input_nodes: placed_input_nodes.to_vec(),
             diagnostics,
         },
-    );
+    )?;
+    #[cfg(feature = "instrument")]
+    {
+        counter!(PREPARE_CALLS, 1);
+        counter!(PREPARE_TICKS, elapsed_ticks(prepare_started));
+        emit_step_phase("prepare", prepare_started.as_raw(), read_ticks().as_raw());
+    }
     plan.dense_mma_input_layout = layout.and_then(|layout| layout.plan_layout());
     Ok(plan)
+}
+
+/// The Metal driver's half of planning, after the entry's shared bind: the Metal-only rewrites,
+/// the schedule and retirement over the lowered ops, then the [`Plan`]. `programs` is the
+/// caller's program (kept on the plan) and the narrowed form the entry bound; `lowered` is
+/// `bind_lowered`'s result.
+pub(crate) fn plan_lowered(
+    programs: (&[Op], &[Op]),
+    symbols: &[u64],
+    lowered: (Bound, Shapes, Vec<NodeId>, LeafFormats),
+    plan_policy: NumericPolicy,
+    emit_knobs: EmitKnobs,
+    rebind: RebindContext,
+) -> Plan {
+    let (program, narrowed) = programs;
+    let binding = crate::bind_plan::binding_policy(rebind.numeric_policy, &executes());
+    let prepared = prepare_lowered(
+        narrowed,
+        symbols,
+        lowered,
+        block_node_ids(narrowed),
+        binding,
+        &rebind,
+    );
+    plan_from_prepared(program, symbols, prepared, plan_policy, emit_knobs, rebind)
 }
 
 pub(super) fn plan_from_prepared(

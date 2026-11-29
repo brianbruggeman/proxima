@@ -1,4 +1,5 @@
 use super::*;
+use crate::bind_plan::Bound;
 
 /// Everything [`execute`] needs before touching a device — the same
 /// judgments [`proxima_tensor::cpu::evaluate`]'s own `prepare` makes, rebuilt
@@ -61,58 +62,16 @@ pub(super) fn block_byte_len(block: &QuantizedBlock<'_>) -> usize {
     }
 }
 
-// the diagnostics handle is the eighth argument; a bundle struct would only rename this list.
-#[allow(clippy::too_many_arguments)]
-pub(super) fn prepare(
+/// The Metal checks the shared bind runs between shape inference and the bind itself, in the
+/// order the driver always ran them: the node/block pairing, the dtype gate, then the output
+/// ids. `program` is the narrowed program the entry binds.
+pub(crate) fn check_block_contract(
     program: &[Op],
-    symbols: &[u64],
     blocks: &[QuantizedBlock<'_>],
-    outputs: &[NodeId],
-    numeric_policy: NumericPolicy,
     placed_input_nodes: &[NodeId],
-    options: (bool, bool),
-    diagnostics: &MetalDiagnostics,
-) -> Result<Prepared, MetalError> {
-    let (fuse_cached_attention, wavefront_schedule) = options;
-    prepare_with_options(
-        program,
-        symbols,
-        blocks,
-        outputs,
-        (
-            numeric_policy,
-            fuse_cached_attention,
-            true,
-            wavefront_schedule,
-        ),
-        placed_input_nodes,
-        diagnostics,
-    )
-}
-
-pub(super) fn prepare_with_options(
-    program: &[Op],
-    symbols: &[u64],
-    blocks: &[QuantizedBlock<'_>],
     outputs: &[NodeId],
-    policy: (NumericPolicy, bool, bool, bool),
-    placed_input_nodes: &[NodeId],
-    diagnostics: &MetalDiagnostics,
-) -> Result<Prepared, MetalError> {
-    let (numeric_policy, fuse_cached_attention, allow_fusion, wavefront) = policy;
-    // this driver binds with `accumulator_narrowing` (see below), so an f64
-    // accumulation island never reaches a device buffer: narrow once here so
-    // the dtype gate, the inferred shapes and the bind all read one program
-    let numeric_policy = crate::bind_plan::binding_policy(numeric_policy, &executes());
-    let narrowed = narrow_accumulations(program, numeric_policy);
-    let program: &[Op] = &narrowed;
-    #[cfg(feature = "instrument")]
-    let infer_started = read_ticks();
-    #[allow(unused_mut)]
-    let mut shapes = infer(program, symbols)?;
-    #[cfg(feature = "instrument")]
-    counter!(PREPARE_INFER_TICKS, elapsed_ticks(infer_started));
-
+    shapes: &Shapes,
+) -> Result<(), MetalError> {
     // ROW 327: `block_nodes[i]` is the ONLY node `blocks[i]` may be
     // attributed to -- this crate's positional contract, identical to
     // `proxima_tensor::cpu::evaluate`'s (see `execute`'s own doc). Every
@@ -167,46 +126,32 @@ pub(super) fn prepare_with_options(
     }
 
     let formats = LeafFormats::from_blocks(program, blocks);
-    prepare_bound(
-        program,
-        symbols,
-        shapes,
-        block_nodes,
-        formats,
-        outputs,
-        (
-            numeric_policy,
-            fuse_cached_attention,
-            allow_fusion,
-            wavefront,
-        ),
-        placed_input_nodes,
-        diagnostics,
-    )
+    validate_bind_inputs(program, &block_nodes, &formats, outputs)
 }
 
-/// The bind-and-schedule half of [`prepare_with_options`]: everything after the block pairing is
-/// validated. [`Plan::refit_symbols`] re-enters here at another row count with the packed operands
-/// the plan already holds, since a plan keeps no block data. `program` and `numeric_policy` are the
-/// narrowed forms.
-#[allow(clippy::too_many_arguments)]
-fn prepare_bound(
+/// The Metal error for a bind failure out of the shared stage: a refused packed format is named
+/// with the format the blocks declared ([`bind_refusal`]), anything else passes through.
+pub(crate) fn refuse_unrenderable(
+    error: MetalError,
     program: &[Op],
-    symbols: &[u64],
-    #[allow(unused_mut)] mut shapes: Shapes,
-    block_nodes: Vec<NodeId>,
-    formats: LeafFormats,
+    blocks: &[QuantizedBlock<'_>],
+) -> MetalError {
+    match error {
+        MetalError::Tensor(tensor) => {
+            bind_refusal(tensor, &LeafFormats::from_blocks(program, blocks))
+        }
+        other => other,
+    }
+}
+
+/// The dtype gate and the output-id check: what must hold of the leaf formats and the requested
+/// outputs before a bind, shared by the first plan (inside the entry's shared bind) and a rebind.
+fn validate_bind_inputs(
+    program: &[Op],
+    block_nodes: &[NodeId],
+    formats: &LeafFormats,
     outputs: &[NodeId],
-    policy: (NumericPolicy, bool, bool, bool),
-    placed_input_nodes: &[NodeId],
-    diagnostics: &MetalDiagnostics,
-) -> Result<Prepared, MetalError> {
-    let (numeric_policy, fuse_cached_attention, allow_fusion, wavefront) = policy;
-    // only the instrument-gated repeat-node pass reads it
-    #[cfg(not(feature = "instrument"))]
-    let _ = diagnostics;
-    #[cfg(feature = "instrument")]
-    let validate_started = read_ticks();
+) -> Result<(), MetalError> {
     // every packed codec's declared dtype is the "these are bytes" marker
     // `reject_unsupported_gpu_dtype`'s own doc already claims as its
     // exemption's rationale, and the set is exactly the codecs
@@ -220,22 +165,40 @@ fn prepare_bound(
         .filter(|node| formats.get(*node).is_some())
         .collect();
     reject_unsupported_gpu_dtype(program, &packed_operand_nodes)?;
-
-    let root = program
-        .len()
-        .checked_sub(1)
-        .map(|last| NodeId(last as u32))
-        .ok_or(TensorError::Empty)?;
+    if program.is_empty() {
+        return Err(TensorError::Empty.into());
+    }
     for output in outputs {
         if output.0 as usize >= program.len() {
             return Err(TensorError::UnknownOutput(*output).into());
         }
     }
-    // `mut` is only exercised under `instrument` (`PROXIMA_REPEAT_NODES`
-    // appends duplicate outputs below); a non-`instrument` build never
-    // mutates it, hence the blanket allow rather than two parallel bindings.
-    #[allow(unused_mut)]
-    let mut effective_outputs = if outputs.is_empty() {
+    Ok(())
+}
+
+/// The rebind half: validates, binds again against the Metal facts and schedules. [`Plan::refit_symbols`]
+/// re-enters here at another row count with the packed operands the plan already holds, since a
+/// plan keeps no block data. `program` and `numeric_policy` are the narrowed forms.
+#[allow(clippy::too_many_arguments)]
+fn prepare_bound(
+    program: &[Op],
+    symbols: &[u64],
+    shapes: Shapes,
+    block_nodes: Vec<NodeId>,
+    formats: LeafFormats,
+    outputs: &[NodeId],
+    numeric_policy: NumericPolicy,
+    context: &RebindContext,
+) -> Result<Prepared, MetalError> {
+    #[cfg(feature = "instrument")]
+    let validate_started = read_ticks();
+    validate_bind_inputs(program, &block_nodes, &formats, outputs)?;
+    let root = program
+        .len()
+        .checked_sub(1)
+        .map(|last| NodeId(last as u32))
+        .ok_or(TensorError::Empty)?;
+    let effective_outputs = if outputs.is_empty() {
         alloc::vec![root]
     } else {
         outputs.to_vec()
@@ -251,8 +214,9 @@ fn prepare_bound(
     // admits only a bare weight-times-activation product, and a fused 3-operand body
     // (attn_output's softmax normalization) falls to the per-element generic reduce
     let bound = {
-        let bind_config = crate::bind_plan::BindConfig::new(numeric_policy, allow_fusion, &formats)
-            .with_fused_cached_attention(fuse_cached_attention);
+        let bind_config =
+            crate::bind_plan::BindConfig::new(numeric_policy, context.allow_fusion, &formats)
+                .with_fused_cached_attention(context.fuse_cached_attention);
         #[cfg(feature = "top-fraction-fusion")]
         let bind_config =
             bind_config.with_top_fraction(crate::sized::SELECTION_TOP_FRACTION_MIN_ROWS);
@@ -265,10 +229,44 @@ fn prepare_bound(
         )
         .map_err(|error| bind_refusal(error, &formats))?
     };
-    let mut resolved = bound.resolved;
-    let mut operand_dtypes = bound.operand_dtypes;
     #[cfg(feature = "instrument")]
     counter!(PREPARE_BIND_TICKS, elapsed_ticks(bind_started));
+    Ok(prepare_lowered(
+        program,
+        symbols,
+        (bound, shapes, effective_outputs, formats),
+        block_nodes,
+        numeric_policy,
+        context,
+    ))
+}
+
+/// Everything after the shared bind: the Metal-only rewrites over the lowered ops (dead-op prune,
+/// placed-output promotion, twin fusion, reduce-dim coalescing), the wavefront schedule and
+/// buffer retirement. The first plan reaches it from the entry's `bind_lowered`; a rebind from
+/// `prepare_bound`. `program` and `numeric_policy` are the narrowed forms.
+pub(crate) fn prepare_lowered(
+    program: &[Op],
+    symbols: &[u64],
+    lowered: (Bound, Shapes, Vec<NodeId>, LeafFormats),
+    block_nodes: Vec<NodeId>,
+    numeric_policy: NumericPolicy,
+    context: &RebindContext,
+) -> Prepared {
+    // `mut` is only exercised under `instrument` (`PROXIMA_REPEAT_NODES`
+    // appends duplicate nodes and outputs below); a non-`instrument` build never
+    // mutates them, hence the blanket allow rather than two parallel bindings.
+    #[allow(unused_mut)]
+    let (bound, mut shapes, mut effective_outputs, formats) = lowered;
+    let wavefront = context.wavefront;
+    let placed_input_nodes = context.placed_input_nodes.as_slice();
+    let diagnostics = &context.diagnostics;
+    // only the instrument-gated repeat-node pass and twin fusion read it
+    #[cfg(not(any(feature = "instrument", feature = "twin-elementwise-fusion")))]
+    let _ = diagnostics;
+    let root = NodeId(program.len().saturating_sub(1) as u32);
+    let mut resolved = bound.resolved;
+    let mut operand_dtypes = bound.operand_dtypes;
     // attn_parity followon (2026-09-22): the duplicate-dispatch attribution
     // harness, generalized from `PROXIMA_HEAD_REPEATS` (spec-graph level, LM
     // head only) to any already-bound node. Runs on the fully fused program
@@ -473,7 +471,7 @@ fn prepare_bound(
     let live_block_inputs = live_block_inputs(&block_nodes, &resolved, &effective_outputs);
     #[cfg(feature = "instrument")]
     counter!(PREPARE_RETIRE_TICKS, elapsed_ticks(retire_started));
-    Ok(Prepared {
+    Prepared {
         root,
         shapes,
         effective_outputs,
@@ -489,7 +487,7 @@ fn prepare_bound(
         index_nodes,
         #[cfg(feature = "instrument")]
         repeat_verify_pairs,
-    })
+    }
 }
 
 /// Replaces each `Keep::Reduce` fold with its [`coalesce_dims`] form, so a contraction the binder
@@ -2072,22 +2070,22 @@ fn is_gpu_float(dtype: DType) -> bool {
     }
 }
 
-/// What [`prepare_with_options`] was given besides the program, symbols and blocks, kept on the
-/// [`Plan`] so [`Plan::refit_symbols`] can bind the same program at another row count the way
-/// the plan was first bound.
+/// What the entry's `plan_metal_blocks` was given besides the program, symbols and blocks, kept
+/// on the [`Plan`] so [`Plan::refit_symbols`] can bind the same program at another row count the
+/// way the plan was first bound.
 #[derive(Clone, Debug)]
-pub(super) struct RebindContext {
+pub(crate) struct RebindContext {
     /// The policy as the caller passed it, before the driver narrows it.
-    pub(super) numeric_policy: NumericPolicy,
-    pub(super) fuse_cached_attention: bool,
-    pub(super) allow_fusion: bool,
-    pub(super) wavefront: bool,
-    pub(super) placed_input_nodes: Vec<NodeId>,
+    pub(crate) numeric_policy: NumericPolicy,
+    pub(crate) fuse_cached_attention: bool,
+    pub(crate) allow_fusion: bool,
+    pub(crate) wavefront: bool,
+    pub(crate) placed_input_nodes: Vec<NodeId>,
     /// The diagnostic switches the plan was built under; a rebind re-reads the repeat-node switches from here.
-    pub(super) diagnostics: MetalDiagnostics,
+    pub(crate) diagnostics: MetalDiagnostics,
 }
 
-/// [`prepare_with_options`] at `symbols` over the packed operands `previous` already attributed,
+/// [`prepare_bound`] at `symbols` over the packed operands `previous` already attributed,
 /// for a plan that no longer holds its blocks. CPU only: no device is touched.
 pub(super) fn rebind_at(
     program: &[Op],
@@ -2105,13 +2103,7 @@ pub(super) fn rebind_at(
         previous.block_nodes.clone(),
         previous.formats.clone(),
         &previous.effective_outputs,
-        (
-            numeric_policy,
-            context.fuse_cached_attention,
-            context.allow_fusion,
-            context.wavefront,
-        ),
-        &context.placed_input_nodes,
-        &context.diagnostics,
+        numeric_policy,
+        context,
     )
 }

@@ -301,6 +301,7 @@ use pipeline_disk_cache::*;
 pub use pipeline_disk_cache::{pipeline_disk_cache_counts, set_runtime_config};
 pub use placements_execute_named::*;
 use prepare_uniforms_pack::*;
+pub(crate) use prepare_uniforms_pack::{RebindContext, check_block_contract, refuse_unrenderable};
 use wavefront_schedule::*;
 pub use metal_context::{MetalContext, MetalContextGuard};
 pub use resident_nocopy_cache::*;
