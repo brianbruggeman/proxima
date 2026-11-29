@@ -33,7 +33,7 @@ use proxima_core::kv_carry::{
 };
 use proxima_primitives::sync::blocking::Mutex;
 
-use crate::bind_plan::{BindConfig, bind_plan, configured_policy, finish_bound};
+use crate::bind_plan::{BindConfig, bind_lowered, bind_plan, configured_policy, finish_bound};
 use crate::config::{ResourceConstraints, RuntimeConfig};
 use crate::cuda::target::Target;
 use crate::cuda::{
@@ -60,8 +60,8 @@ use proxima_tensor::bind::{
     rows_enumerable, symbols_shapes_template, touched_positions, touches_changed,
 };
 use proxima_tensor::{
-    BoundOp, BoundOpKind, Evaluated, Executes, NodeId, Op, QuantizedBlock, Shapes, block_node_ids,
-    infer, resolve_named_blocks, underive_block_quantize,
+    BoundOp, BoundOpKind, Evaluated, Executes, NodeId, Op, QuantizedBlock, Shapes, TensorError,
+    block_node_ids, infer, resolve_named_blocks, underive_block_quantize,
 };
 
 /// Errors from CUDA initialization, NVRTC compilation, or execution.
@@ -137,6 +137,19 @@ pub enum CudaDriverError {
     KvCarry(String),
     #[error("CUDA cannot store activations in the configured format: {0}")]
     ActivationStorage(#[from] Box<ActivationRefusal>),
+}
+
+impl From<TensorError> for CudaDriverError {
+    fn from(error: TensorError) -> Self {
+        let reason = match error {
+            TensorError::Empty => "empty program",
+            _ => "shape inference or graph binding failed",
+        };
+        Self::UnsupportedGraph {
+            node: NodeId(0),
+            reason,
+        }
+    }
 }
 
 impl From<StateCarryError<NodeId>> for CudaDriverError {
@@ -1490,58 +1503,30 @@ where
             }
         })?;
         let block_nodes = block_node_ids(program);
-        let leaf_formats = LeafFormats::from_blocks(program, &blocks);
-        let shapes = infer(program, symbols).map_err(|_| CudaDriverError::UnsupportedGraph {
-            node: NodeId(0),
-            reason: "shape inference failed",
-        })?;
-        let root = program
-            .len()
-            .checked_sub(1)
-            .map(|last| NodeId(last as u32))
-            .ok_or(CudaDriverError::UnsupportedGraph {
-                node: NodeId(0),
-                reason: "empty program",
-            })?;
-        let outputs: Vec<NodeId> = if outputs.is_empty() {
-            vec![root]
-        } else {
-            outputs.to_vec()
-        };
-        let outputs = outputs.as_slice();
-        if config.is_some() {
-            for (node, block) in block_nodes.iter().zip(&blocks) {
-                let expected = shapes.of(*node).iter().try_fold(1_usize, |count, extent| {
-                    count
-                        .checked_mul(
-                            usize::try_from(*extent)
-                                .map_err(|_| CudaDriverError::ResourceOverflow)?,
-                        )
-                        .ok_or(CudaDriverError::ResourceOverflow)
-                })?;
-                if cuda_input_contract(block)?.2 != expected {
-                    return Err(CudaDriverError::InputContractChanged {
-                        node: *node,
-                        reason: "element count does not match the planned shape",
-                    });
-                }
-            }
-        }
         let unfused = config.is_some_and(|value| !value.allow_fusion);
         let resolve_us = elapsed_micros(plan_started);
         let bind_started = Instant::now();
-        let (bound, mut micros) = bind_resolved(
+        let grant = self.runtime.executes();
+        let no_formats = LeafFormats::none();
+        let bind_config = BindConfig::new(numeric_policy, !unfused, &no_formats)
+            .with_activation_storage(activation_storage);
+        let (bound, shapes, outputs, leaf_formats) = bind_lowered(
             program,
-            &shapes,
+            symbols,
+            &blocks,
             outputs,
-            &leaf_formats,
-            numeric_policy,
-            unfused,
-            activation_storage,
-            &self.runtime.executes(),
+            &bind_config,
+            &grant,
+            |shapes| check_planned_block_shapes(config.is_some(), &block_nodes, &blocks, shapes),
         )?;
+        validate_resolved(&bound.resolved, bound.policy, &grant)?;
+        let outputs = outputs.as_slice();
         let (resolved, operand_dtypes) = (bound.resolved, bound.operand_dtypes);
         let bind_us = elapsed_micros(bind_started);
+        let mut micros = LowerMicros {
+            bind: bind_us,
+            ..LowerMicros::default()
+        };
         let emit_started = Instant::now();
         let (kernels, uniforms) = emit_and_pack(
             self.runtime.emit_target(),
@@ -2450,22 +2435,42 @@ pub fn probe_bound_graph(
             node: NodeId(0),
             reason: "named input resolution failed",
         })?;
-    let leaf_formats = LeafFormats::from_blocks(program, &blocks);
-    let shapes = infer(program, symbols).map_err(|_| CudaDriverError::UnsupportedGraph {
-        node: NodeId(0),
-        reason: "shape inference failed",
+    let grant = plan_grant();
+    let no_formats = LeafFormats::none();
+    let config = BindConfig::new(numeric_policy, true, &no_formats)
+        .with_activation_storage(activation_storage);
+    let (bound, ..) = bind_lowered(program, symbols, &blocks, outputs, &config, &grant, |_| {
+        Ok::<(), CudaDriverError>(())
     })?;
-    let (bound, _) = bind_resolved(
-        program,
-        &shapes,
-        outputs,
-        &leaf_formats,
-        numeric_policy,
-        false,
-        activation_storage,
-        &plan_grant(),
-    )?;
+    validate_resolved(&bound.resolved, bound.policy, &grant)?;
     Ok(bound.resolved)
+}
+
+fn check_planned_block_shapes(
+    configured: bool,
+    block_nodes: &[NodeId],
+    blocks: &[QuantizedBlock<'_>],
+    shapes: &Shapes,
+) -> Result<(), CudaDriverError> {
+    if !configured {
+        return Ok(());
+    }
+    for (node, block) in block_nodes.iter().zip(blocks) {
+        let expected = shapes.of(*node).iter().try_fold(1_usize, |count, extent| {
+            count
+                .checked_mul(
+                    usize::try_from(*extent).map_err(|_| CudaDriverError::ResourceOverflow)?,
+                )
+                .ok_or(CudaDriverError::ResourceOverflow)
+        })?;
+        if cuda_input_contract(block)?.2 != expected {
+            return Err(CudaDriverError::InputContractChanged {
+                node: *node,
+                reason: "element count does not match the planned shape",
+            });
+        }
+    }
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)] // one context per argument; a bundle would be a type that only relocates them
@@ -3076,8 +3081,8 @@ where
                     &self.driver.runtime.executes(),
                 )?;
                 let (resolved, operand_dtypes) = (bound.resolved, bound.operand_dtypes);
-                let prior = (same_policy && self.operand_dtypes == operand_dtypes)
-                    .then(|| PriorKernels {
+                let prior =
+                    (same_policy && self.operand_dtypes == operand_dtypes).then(|| PriorKernels {
                         bound: &previous_bound,
                         kernels: std::mem::take(&mut self.kernels),
                     });
@@ -8184,5 +8189,237 @@ mod recording_runtime {
             assert_send(&future);
         }
         check(&held(&weight_values(1, 0.0)));
+    }
+}
+
+#[cfg(test)]
+mod bind_lowered_tests {
+    use proxima_numeric::{DType, NumericPolicy};
+    use proxima_tensor::spec::{elementwise, non_causal_attention_halves, reduce_like};
+    use proxima_tensor::{
+        Extent, NodeId, Op, QuantizedBlock, ReduceInit, ScalarOp, TensorError, append, infer,
+    };
+
+    use super::{BindConfig, Codec, CudaDriverError, LeafFormats, bind_lowered, bind_plan};
+    use crate::cuda::{executes, target::Target};
+
+    const PACKED_WEIGHT_ELEMENTS: usize = 256;
+
+    fn packed_codecs() -> Vec<Codec> {
+        Codec::every()
+            .filter(|codec| codec.elements_per_block() > 1)
+            .filter(|codec| codec.packed_len(PACKED_WEIGHT_ELEMENTS).is_some())
+            .collect()
+    }
+
+    fn activation_dtype(format: &Codec) -> DType {
+        format.to_dtype().expect("the default format is a scalar")
+    }
+
+    fn float_input(program: &mut Vec<Op>, extents: &[u32]) -> NodeId {
+        append(
+            program,
+            Op::Input {
+                dtype: activation_dtype(&Codec::default()),
+                shape: extents
+                    .iter()
+                    .map(|extent| Extent::Static(*extent))
+                    .collect(),
+                name: None,
+            },
+        )
+    }
+
+    fn matmul_program(tokens: u32, out_dim: u32, in_dim: u32) -> Vec<Op> {
+        let mut program = Vec::new();
+        let activation = float_input(&mut program, &[tokens, in_dim]);
+        let weight = float_input(&mut program, &[out_dim, in_dim]);
+        let product = elementwise(
+            &mut program,
+            activation_dtype(&Codec::default()),
+            ScalarOp::Multiply,
+            &[(weight, "ok->tok"), (activation, "tk->tok")],
+        )
+        .expect("product appends");
+        reduce_like(
+            &mut program,
+            ScalarOp::Add,
+            ReduceInit::Zero,
+            product,
+            "tok->tok",
+            "to->tok",
+        )
+        .expect("reduce appends");
+        program
+    }
+
+    fn long_sum_program() -> Vec<Op> {
+        let mut program = Vec::new();
+        let rows = float_input(&mut program, &[4, 4096]);
+        reduce_like(
+            &mut program,
+            ScalarOp::Add,
+            ReduceInit::Zero,
+            rows,
+            "rk->rk",
+            "r->rk",
+        )
+        .expect("reduce appends");
+        program
+    }
+
+    fn attention_program() -> Vec<Op> {
+        let mut program = Vec::new();
+        let q_even = float_input(&mut program, &[2, 1, 4]);
+        let q_odd = float_input(&mut program, &[2, 1, 4]);
+        let k_even = float_input(&mut program, &[8, 1, 4]);
+        let k_odd = float_input(&mut program, &[8, 1, 4]);
+        let v = float_input(&mut program, &[8, 1, 4]);
+        let scale = append(
+            &mut program,
+            Op::Constant {
+                dtype: activation_dtype(&Codec::default()),
+                shape: Vec::new(),
+                value: 0.5,
+            },
+        );
+        non_causal_attention_halves(&mut program, q_even, q_odd, k_even, k_odd, v, scale)
+            .expect("attention appends");
+        program
+    }
+
+    fn input_elements(program: &[Op]) -> Vec<usize> {
+        let shapes = infer(program, &[]).expect("fixture infers");
+        program
+            .iter()
+            .enumerate()
+            .filter(|(_, op)| matches!(op, Op::Input { .. }))
+            .map(|(position, _)| {
+                shapes.of(NodeId(position as u32)).iter().product::<u64>() as usize
+            })
+            .collect()
+    }
+
+    fn fixtures() -> Vec<(&'static str, Vec<Op>, Option<usize>)> {
+        vec![
+            ("dense matmul", matmul_program(16, 16, 16), None),
+            ("packed matmul", matmul_program(4, 4, 256), Some(1)),
+            ("long reduce", long_sum_program(), None),
+            ("attention", attention_program(), None),
+        ]
+    }
+
+    #[test]
+    fn the_shared_stage_lowers_cuda_ops_exactly_as_the_inline_sequence_did() {
+        let policies = [
+            NumericPolicy::default(),
+            NumericPolicy::bit_exact(),
+            NumericPolicy::llama_relaxed(),
+        ];
+        let fixtures = fixtures();
+        assert!(!fixtures.is_empty(), "no fixtures compared nothing");
+        let mut compared = 0;
+        let mut packed_compared = 0;
+        let mut tree_folds = 0;
+        for target in [Target::CUDA, Target::HIP] {
+            let facts = executes(&target);
+            for (name, program, packed_input) in &fixtures {
+                let counts = input_elements(program);
+                let floats: Vec<Vec<_>> = counts.iter().map(|count| vec![0.0; *count]).collect();
+                let codecs: Vec<Option<Codec>> = match packed_input {
+                    Some(_) => packed_codecs().into_iter().map(Some).collect(),
+                    None => vec![None],
+                };
+                for codec in codecs {
+                    let packed = vec![
+                        0u8;
+                        codec
+                            .zip(counts.last())
+                            .and_then(|(codec, count)| codec.packed_len(*count))
+                            .unwrap_or(0)
+                    ];
+                    let blocks: Vec<QuantizedBlock<'_>> = floats
+                        .iter()
+                        .enumerate()
+                        .map(|(index, data)| match (packed_input, codec) {
+                            (Some(position), Some(codec)) if *position == index => {
+                                QuantizedBlock::Packed {
+                                    codec,
+                                    bytes: &packed,
+                                }
+                            }
+                            _ => QuantizedBlock::from(data.as_slice()),
+                        })
+                        .collect();
+                    for policy in policies {
+                        let shapes = infer(program, &[]).expect("fixture infers");
+                        let root = NodeId((program.len() - 1) as u32);
+                        let formats = LeafFormats::from_blocks(program, &blocks);
+                        let config = BindConfig::new(policy, true, &formats);
+                        let inline = bind_plan(program, &shapes, &[root], &config, &facts);
+                        let no_formats = LeafFormats::none();
+                        let shared_config = BindConfig::new(policy, true, &no_formats);
+                        let shared = bind_lowered::<CudaDriverError>(
+                            program,
+                            &[],
+                            &blocks,
+                            &[],
+                            &shared_config,
+                            &facts,
+                            |_| Ok(()),
+                        );
+                        let Ok(mut inline) = inline else {
+                            assert!(
+                                shared.is_err(),
+                                "{name} {codec:?}: shared stage admitted what inline refused"
+                            );
+                            continue;
+                        };
+                        crate::lowering::lower(&mut inline.resolved, inline.policy, &facts);
+                        let (bound, ..) = shared.expect("shared stage succeeds");
+                        assert_eq!(
+                            bound.resolved, inline.resolved,
+                            "{name} {codec:?} under {policy:?}"
+                        );
+                        assert_eq!(bound.operand_dtypes, inline.operand_dtypes, "{name} dtypes");
+                        if codec.is_some() {
+                            packed_compared += 1;
+                        }
+                        if policy == NumericPolicy::llama_relaxed() {
+                            tree_folds += bound
+                                .resolved
+                                .iter()
+                                .filter(|op| op.reduce_folds_as_tree)
+                                .count();
+                        }
+                        compared += 1;
+                    }
+                }
+            }
+        }
+        assert!(
+            compared >= 2 * policies.len() * 3,
+            "dense fixtures were not all compared"
+        );
+        assert!(
+            packed_compared > 0,
+            "no packed format bound, so packed leaves were never compared"
+        );
+        assert!(
+            tree_folds > 0,
+            "no fixture folded as a tree under llama_relaxed, so the lowered field was never compared"
+        );
+    }
+
+    #[test]
+    fn an_empty_program_maps_to_the_unsupported_graph_refusal() {
+        let error = CudaDriverError::from(TensorError::Empty);
+        assert!(matches!(
+            error,
+            CudaDriverError::UnsupportedGraph {
+                reason: "empty program",
+                ..
+            }
+        ));
     }
 }

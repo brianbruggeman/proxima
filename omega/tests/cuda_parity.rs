@@ -7904,10 +7904,10 @@ fn gathered_activations_above_the_tile_range_stay_finite_on_cuda() {
     let stride = usize::from(codec.bytes_per_block());
     let weights = [0.5, -0.5];
     let mut packed_weight = vec![0u8; experts * rows * depth * stride];
-    for expert in 0..experts {
+    for (expert, weight) in weights.iter().enumerate().take(experts) {
         for row in 0..rows {
             let offset = ((expert * rows + row) * depth + column(expert, row)) * stride;
-            proxima_numeric::encode_scalar(weights[expert], &codec, &mut packed_weight[offset..offset + stride])
+            proxima_numeric::encode_scalar(*weight, &codec, &mut packed_weight[offset..offset + stride])
                 .expect("the tile stores the signed power of two exactly");
         }
     }
