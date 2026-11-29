@@ -45,7 +45,11 @@ pub fn executes() -> Executes {
         ))
         .with_activation_rows_per_fold(
             u32::try_from(crate::sized::PACKED_ROW_ACTIVATION_GROUP).ok(),
-        );
+        )
+        .with_packed_k_split_max(Some(crate::sized::PACKED_ROW_KSPLIT_MAX))
+        .with_packed_rows_ksplit(u32::try_from(crate::sized::PACKED_ROW_KSPLIT_ROWS).ok())
+        .with_packed_lane_run_bytes(u32::try_from(crate::sized::PACKED_ROW_LANE_RUN_BYTES).ok())
+        .with_packed_scalar_run(u32::try_from(crate::sized::PACKED_ROW_SCALAR_RUN).ok());
     let granted = if cfg!(feature = "metal-moe-mul-mat-id") {
         granted.with(Form::RoundBatchedReduce)
     } else {

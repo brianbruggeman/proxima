@@ -337,6 +337,19 @@ pub struct Executes {
     /// streamed weight row, e.g. `Some(8)`; a power of two. `None` when the backend folds no
     /// activation rows together or its probe does not know the limit.
     pub activation_rows_per_fold: Option<u32>,
+    /// Ceiling on the lane groups that may cooperate on one row group of a packed matvec,
+    /// e.g. `Some(4)`; `None` when the backend splits no row's reduction across groups or
+    /// its probe does not know the ceiling.
+    pub packed_k_split_max: Option<u64>,
+    /// Rows one lane group folds when a packed matvec splits its reduction across groups,
+    /// e.g. `Some(2)`; `None` when the backend does not split or does not know the count.
+    pub packed_rows_ksplit: Option<u32>,
+    /// Bytes of a block's low code plane one lane owns in a packed matvec, e.g. `Some(16)`;
+    /// `Some(0)` turns the lane run off and `None` leaves it unknown.
+    pub packed_lane_run_bytes: Option<u32>,
+    /// Weights one lane reads per step in a packed matvec's scalar fold, e.g. `Some(4)`;
+    /// `None` when the backend has no scalar fold or does not know the run.
+    pub packed_scalar_run: Option<u32>,
 }
 
 impl Executes {
@@ -367,6 +380,10 @@ impl Executes {
         multiprocessors: None,
         stage_budget_bytes: None,
         activation_rows_per_fold: None,
+        packed_k_split_max: None,
+        packed_rows_ksplit: None,
+        packed_lane_run_bytes: None,
+        packed_scalar_run: None,
     };
 
     /// The unfused algebra only.
@@ -380,6 +397,10 @@ impl Executes {
         multiprocessors: None,
         stage_budget_bytes: None,
         activation_rows_per_fold: None,
+        packed_k_split_max: None,
+        packed_rows_ksplit: None,
+        packed_lane_run_bytes: None,
+        packed_scalar_run: None,
     };
 
     #[must_use]
@@ -394,6 +415,10 @@ impl Executes {
             multiprocessors: self.multiprocessors,
             stage_budget_bytes: self.stage_budget_bytes,
             activation_rows_per_fold: self.activation_rows_per_fold,
+            packed_k_split_max: self.packed_k_split_max,
+            packed_rows_ksplit: self.packed_rows_ksplit,
+            packed_lane_run_bytes: self.packed_lane_run_bytes,
+            packed_scalar_run: self.packed_scalar_run,
         }
     }
 
@@ -409,6 +434,10 @@ impl Executes {
             multiprocessors: self.multiprocessors,
             stage_budget_bytes: self.stage_budget_bytes,
             activation_rows_per_fold: self.activation_rows_per_fold,
+            packed_k_split_max: self.packed_k_split_max,
+            packed_rows_ksplit: self.packed_rows_ksplit,
+            packed_lane_run_bytes: self.packed_lane_run_bytes,
+            packed_scalar_run: self.packed_scalar_run,
         }
     }
 
@@ -425,6 +454,10 @@ impl Executes {
             multiprocessors: self.multiprocessors,
             stage_budget_bytes: self.stage_budget_bytes,
             activation_rows_per_fold: self.activation_rows_per_fold,
+            packed_k_split_max: self.packed_k_split_max,
+            packed_rows_ksplit: self.packed_rows_ksplit,
+            packed_lane_run_bytes: self.packed_lane_run_bytes,
+            packed_scalar_run: self.packed_scalar_run,
         }
     }
 
@@ -442,6 +475,10 @@ impl Executes {
             multiprocessors: self.multiprocessors,
             stage_budget_bytes: self.stage_budget_bytes,
             activation_rows_per_fold: self.activation_rows_per_fold,
+            packed_k_split_max: self.packed_k_split_max,
+            packed_rows_ksplit: self.packed_rows_ksplit,
+            packed_lane_run_bytes: self.packed_lane_run_bytes,
+            packed_scalar_run: self.packed_scalar_run,
         }
     }
 
@@ -458,6 +495,10 @@ impl Executes {
             multiprocessors: self.multiprocessors,
             stage_budget_bytes: self.stage_budget_bytes,
             activation_rows_per_fold: self.activation_rows_per_fold,
+            packed_k_split_max: self.packed_k_split_max,
+            packed_rows_ksplit: self.packed_rows_ksplit,
+            packed_lane_run_bytes: self.packed_lane_run_bytes,
+            packed_scalar_run: self.packed_scalar_run,
         }
     }
 
@@ -497,6 +538,42 @@ impl Executes {
         }
     }
 
+    /// Sets the ceiling on lane groups cooperating on one packed row group; `None` leaves it unknown.
+    #[must_use]
+    pub const fn with_packed_k_split_max(self, groups: Option<u64>) -> Self {
+        Self {
+            packed_k_split_max: groups,
+            ..self
+        }
+    }
+
+    /// Sets the rows one lane group folds under a split packed reduction; `None` leaves it unknown.
+    #[must_use]
+    pub const fn with_packed_rows_ksplit(self, rows: Option<u32>) -> Self {
+        Self {
+            packed_rows_ksplit: rows,
+            ..self
+        }
+    }
+
+    /// Sets the bytes of a block's low code plane one lane owns; `None` leaves it unknown.
+    #[must_use]
+    pub const fn with_packed_lane_run_bytes(self, bytes: Option<u32>) -> Self {
+        Self {
+            packed_lane_run_bytes: bytes,
+            ..self
+        }
+    }
+
+    /// Sets the weights one lane reads per step in the scalar fold; `None` leaves it unknown.
+    #[must_use]
+    pub const fn with_packed_scalar_run(self, weights: Option<u32>) -> Self {
+        Self {
+            packed_scalar_run: weights,
+            ..self
+        }
+    }
+
     /// Grants [`Form::Int8DotReduce`] with the given bounds.
     #[must_use]
     pub const fn with_int8_dot(self, limits: ActivationLimits) -> Self {
@@ -510,6 +587,10 @@ impl Executes {
             multiprocessors: self.multiprocessors,
             stage_budget_bytes: self.stage_budget_bytes,
             activation_rows_per_fold: self.activation_rows_per_fold,
+            packed_k_split_max: self.packed_k_split_max,
+            packed_rows_ksplit: self.packed_rows_ksplit,
+            packed_lane_run_bytes: self.packed_lane_run_bytes,
+            packed_scalar_run: self.packed_scalar_run,
         }
     }
 
@@ -551,6 +632,22 @@ impl Executes {
                 self.activation_rows_per_fold,
                 other.activation_rows_per_fold,
             ) {
+                (Some(left), Some(right)) => Some(if left < right { left } else { right }),
+                _ => None,
+            },
+            packed_k_split_max: match (self.packed_k_split_max, other.packed_k_split_max) {
+                (Some(left), Some(right)) => Some(if left < right { left } else { right }),
+                _ => None,
+            },
+            packed_rows_ksplit: match (self.packed_rows_ksplit, other.packed_rows_ksplit) {
+                (Some(left), Some(right)) => Some(if left < right { left } else { right }),
+                _ => None,
+            },
+            packed_lane_run_bytes: match (self.packed_lane_run_bytes, other.packed_lane_run_bytes) {
+                (Some(left), Some(right)) => Some(if left < right { left } else { right }),
+                _ => None,
+            },
+            packed_scalar_run: match (self.packed_scalar_run, other.packed_scalar_run) {
                 (Some(left), Some(right)) => Some(if left < right { left } else { right }),
                 _ => None,
             },
@@ -664,6 +761,34 @@ mod tests {
         assert_eq!(both.multiprocessors, None);
         assert_eq!(both.stage_budget_bytes, Some(2048));
     }
+    #[test]
+    fn executes_packed_row_geometry_facts_default_to_none_and_intersect_to_the_smaller() {
+        let wide = Executes::BASE
+            .with_packed_k_split_max(Some(8))
+            .with_packed_rows_ksplit(Some(4))
+            .with_packed_lane_run_bytes(Some(16))
+            .with_packed_scalar_run(Some(8));
+        let narrow = Executes::BASE
+            .with_packed_k_split_max(Some(4))
+            .with_packed_rows_ksplit(Some(2))
+            .with_packed_lane_run_bytes(Some(0))
+            .with_packed_scalar_run(Some(4));
+        let both = wide.intersect(narrow);
+        assert_eq!(Executes::CPU.packed_k_split_max, None);
+        assert_eq!(Executes::CPU.packed_rows_ksplit, None);
+        assert_eq!(Executes::CPU.packed_lane_run_bytes, None);
+        assert_eq!(Executes::CPU.packed_scalar_run, None);
+        assert_ne!(Executes::BASE, wide);
+        assert_eq!(both.packed_k_split_max, Some(4));
+        assert_eq!(both.packed_rows_ksplit, Some(2));
+        assert_eq!(both.packed_lane_run_bytes, Some(0));
+        assert_eq!(both.packed_scalar_run, Some(4));
+        let unknown = wide.intersect(Executes::BASE);
+        assert_eq!(unknown.packed_k_split_max, None);
+        assert_eq!(unknown.packed_scalar_run, None);
+        assert_eq!(wide.with(Form::Reduce).packed_rows_ksplit, Some(4));
+    }
+
     use crate::op::{Extent, NodeId, Op, Reduce, ReduceInit, ScalarOp, append};
     use crate::shape::infer;
 
