@@ -69,10 +69,10 @@ Binding fuses the two into one op. The test `matmul_resolves_to_one_fused_op_not
 | `RoundBatchedReduce` (`:727`) | `round_count` sibling `Reduce`s differing only in the gather index, plus a round axis |
 | `CachedAttention` (`:452`) | score fold, softmax, value fold over a KV cache (softmax is two reduces and three elementwise, `lib.rs:44-45`) |
 | `CachedSoftmaxWeights` (`:796`) | the softmax-normalize stage of that chain alone |
-| `GatedDeltaNet` (`:505`) | one recurrence step, a chain of about twelve ops (`:410-407`) |
-| `MoeTopK` (`:564`) | unrolled rounds of argmax-with-exclusion: `Equal`, `Multiply`, `Reduce(Maximum)` (`:466-466`) |
-| `TopFractionSelect` (`:586`) | `spec::top_fraction_mask`: a 0/1 mask on the `keep_count` highest scores (`:517-515`) |
-| `BlockQuantize` (`:832`) | dense f32 to blocks of a `BlockLayout`; no program op yields it, a backend derives it (`:766-762`) |
+| `GatedDeltaNet` (`:505`) | one recurrence step, a chain of about twelve ops (`:470-471`) |
+| `MoeTopK` (`:564`) | unrolled rounds of argmax-with-exclusion: `Equal`, `Multiply`, `Reduce(Maximum)` (`:532-534`) |
+| `TopFractionSelect` (`:586`) | `spec::top_fraction_mask`: a 0/1 mask on the `keep_count` highest scores (`:582-583`) |
+| `BlockQuantize` (`:832`) | dense f32 to blocks of a `BlockLayout`; no program op yields it, a backend derives it (`:830-831`) |
 
 Each fused form's parameters sit on the variant, so a backend admits a form by data and never by a branch; `CachedAttention`'s `planes` and `arithmetic` are the worked case (`types_layout_boundop.rs:166-168`, `:182-184`).
 
