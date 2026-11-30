@@ -267,6 +267,9 @@ fn rebuild_coalesced(resolved: &BoundOp, groups: &[AxisGroup]) -> BoundOp {
         }
         _ => {}
     }
+    if coalesced.reduce_static_extents.is_some() {
+        coalesced.reduce_static_extents = coalesced.static_fold_extents();
+    }
     coalesced
 }
 

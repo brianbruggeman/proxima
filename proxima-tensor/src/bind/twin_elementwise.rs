@@ -102,6 +102,8 @@ fn merge_siblings(first: &BoundOp, second: &BoundOp) -> Option<BoundOp> {
         elementwise_dense_operands: first.elementwise_dense_operands.clone(),
         elementwise_coordinate_bytes: first.elementwise_coordinate_bytes,
         elementwise_divmod_reciprocal: first.elementwise_divmod_reciprocal,
+        reduce_static_extents: first.reduce_static_extents.clone(),
+        reduce_static_unrolled: first.reduce_static_unrolled,
         ..BoundOp::new(first.node, first.dtype, first.extents.clone(), kind)
     })
 }

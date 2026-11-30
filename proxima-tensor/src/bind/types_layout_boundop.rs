@@ -291,6 +291,12 @@ pub struct BoundOp {
     /// Whether the decode walks the axes by reciprocal multiply instead of integer divide.
     /// Written by `lower`; `false` until then.
     pub elementwise_divmod_reciprocal: bool,
+    /// The extents a serial reduce bakes as literals: every output extent but the outermost,
+    /// then every reduced extent, e.g. `Some(vec![8, 64])`. `None` keeps the runtime-extent fold.
+    /// Written by `lower`; stale if `extents` change after `lower` ran.
+    pub reduce_static_extents: Option<Vec<u64>>,
+    /// Whether the literal-extents fold unrolls its loops. Written by `lower`; `false` until then.
+    pub reduce_static_unrolled: bool,
 }
 
 /// The resolved counterpart of [`Op`]'s `Elementwise`/`Reduce` variants —
@@ -876,6 +882,8 @@ impl BoundOp {
             elementwise_dense_operands: Vec::new(),
             elementwise_coordinate_bytes: None,
             elementwise_divmod_reciprocal: false,
+            reduce_static_extents: None,
+            reduce_static_unrolled: false,
         }
     }
 
@@ -1075,6 +1083,34 @@ impl BoundOp {
     /// (possibly fused) body, or a fused reduce's absorbed body (a one-step
     /// `Identity` body if nothing fused). See `EMPTY_BODY`'s doc for the
     /// [`BoundOpKind::Iota`] case.
+    /// The extents a reduce's fold may bake as literals, every output extent but the outermost
+    /// then every reduced extent: `None` for any other op, when no axis is reduced, or when an
+    /// extent is zero. `lower` and `coalesce_dims` both write
+    /// [`BoundOp::reduce_static_extents`] from it.
+    #[must_use]
+    pub fn static_fold_extents(&self) -> Option<Vec<u64>> {
+        let BoundOpKind::Reduce { output_axes, .. } = &self.kind else {
+            return None;
+        };
+        let extent = |axis: &u16| self.extents.get(usize::from(*axis)).copied();
+        let reduced: Vec<u16> = (0..self.extents.len())
+            .filter_map(|axis| u16::try_from(axis).ok())
+            .filter(|axis| !output_axes.contains(axis))
+            .collect();
+        let extents: Option<Vec<u64>> = output_axes
+            .iter()
+            .skip(1)
+            .chain(reduced.iter())
+            .map(extent)
+            .collect();
+        let outer_ok = output_axes
+            .first()
+            .is_none_or(|axis| extent(axis).is_some_and(|value| value >= 1));
+        extents.filter(|values| {
+            !reduced.is_empty() && outer_ok && values.iter().all(|&value| value >= 1)
+        })
+    }
+
     #[must_use]
     pub fn element_body(&self) -> &ComposedBody {
         match &self.kind {
@@ -1350,6 +1386,8 @@ impl BoundOp {
             packed_row_k_split: self.packed_row_k_split,
             packed_row_k_split_rows: self.packed_row_k_split_rows,
             packed_row_lane_run_bytes: self.packed_row_lane_run_bytes,
+            reduce_static_extents: self.reduce_static_extents.clone(),
+            reduce_static_unrolled: self.reduce_static_unrolled,
             ..BoundOp::new(self.node, self.dtype, extents, kind)
         }
     }

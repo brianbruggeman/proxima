@@ -15,7 +15,7 @@ use proxima_tensor::{BoundOperand, ComposedBody, ReduceInit, ScalarOp};
 
 use super::layout_render::{SCALAR_SPELLINGS, WORD};
 use super::{
-    kernel_entry_with_bindings, operand_aliases, operand_read, push_body_steps,
+    FULL_UNROLL, kernel_entry_with_bindings, operand_aliases, operand_read, push_body_steps,
     push_epilogue_body_steps, push_gather_fetch,
 };
 use crate::lowering::Codec;
@@ -311,6 +311,14 @@ impl Dialect for Msl {
         Some(format!(
             "for ({index} {counter} = 0; {counter} < {bound}; {counter}++) {{"
         ))
+    }
+
+    fn index_literal(&self, value: u64) -> Option<String> {
+        Some(format!("{value}L"))
+    }
+
+    fn unroll_directive(&self) -> Option<&'static str> {
+        Some(FULL_UNROLL)
     }
 
     fn divmod_helper(&self) -> Option<String> {

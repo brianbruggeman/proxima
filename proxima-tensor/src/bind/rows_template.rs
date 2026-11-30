@@ -144,6 +144,8 @@ fn skeleton(bound: &BoundOp) -> Option<BoundOp> {
     copy.elementwise_dense_operands = Vec::new();
     copy.elementwise_coordinate_bytes = None;
     copy.elementwise_divmod_reciprocal = false;
+    copy.reduce_static_extents = None;
+    copy.reduce_static_unrolled = false;
     visit_integers(&mut copy, true, &mut |value| *value = 0, &mut |value| {
         *value = 0
     })

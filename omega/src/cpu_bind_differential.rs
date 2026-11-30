@@ -349,6 +349,8 @@ fn without_lowered_reduce_fields(mut ops: Vec<BoundOp>) -> Vec<BoundOp> {
         op.elementwise_dense_operands = Vec::new();
         op.elementwise_coordinate_bytes = None;
         op.elementwise_divmod_reciprocal = false;
+        op.reduce_static_extents = None;
+        op.reduce_static_unrolled = false;
     }
     ops
 }

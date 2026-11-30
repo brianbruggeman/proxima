@@ -207,7 +207,50 @@ pub fn lower(ops: &mut [BoundOp], policy: NumericPolicy, executes: &Executes) {
         op.packed_row_k_split_rows = k_split_rows;
         op.packed_row_lane_run_bytes = lane_run_bytes;
         write_elementwise_plan(op, executes);
+        write_static_reduce_extents(op, executes);
     }
+}
+
+/// Writes `reduce_static_extents` and `reduce_static_unrolled` onto a seeded, ungathered `Reduce`
+/// that folds serially, when the device states `ReduceLimits::static_fold_unroll_below`: every
+/// output extent but the outermost, then every reduced extent, each at least 1; a broadcast
+/// epilogue is written by the cooperative kernel only, so it keeps the runtime fold. Any other op, and
+/// a device that states none, keeps the runtime-extent fold.
+fn write_static_reduce_extents(op: &mut BoundOp, executes: &Executes) {
+    op.reduce_static_extents = None;
+    op.reduce_static_unrolled = false;
+    let Some(unroll_below) = executes
+        .reduce
+        .and_then(|limits| limits.static_fold_unroll_below)
+    else {
+        return;
+    };
+    let BoundOpKind::Reduce {
+        init,
+        output_axes,
+        epilogue_broadcast_axes,
+        ..
+    } = &op.kind
+    else {
+        return;
+    };
+    if matches!(init, ReduceInit::FirstElement)
+        || !epilogue_broadcast_axes.is_empty()
+        || op.reduce_folds_as_tree
+        || gather_count(op) != 0
+    {
+        return;
+    }
+    let Some(extents) = op.static_fold_extents() else {
+        return;
+    };
+    let reduced_total: u64 = extents
+        .get(output_axes.len().saturating_sub(1)..)
+        .unwrap_or_default()
+        .iter()
+        .product();
+    op.reduce_static_unrolled = reduced_total < unroll_below;
+    op.reduce_static_extents = Some(extents);
 }
 
 /// Whether a cached attention launches one threadgroup per query head; `false` for any other op.
@@ -1334,6 +1377,7 @@ pub(crate) mod tests {
                 serial_below_len: 32,
                 serial_min_outputs: 65_536,
                 serial_only: false,
+                static_fold_unroll_below: Some(32),
             })
         }
 

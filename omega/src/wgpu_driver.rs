@@ -251,6 +251,7 @@ pub fn executes_for_caps(caps: &WgslCaps) -> Executes {
             serial_below_len: 0,
             serial_min_outputs: 0,
             serial_only: caps.force_serial_reductions,
+            static_fold_unroll_below: None,
         })
         .with_wave_width(caps.subgroup_size)
 }

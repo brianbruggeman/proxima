@@ -170,6 +170,8 @@ fn duplicate_bound_op(original: &BoundOp, fresh: &mut u32) -> Option<BoundOp> {
         elementwise_dense_operands: original.elementwise_dense_operands.clone(),
         elementwise_coordinate_bytes: original.elementwise_coordinate_bytes,
         elementwise_divmod_reciprocal: original.elementwise_divmod_reciprocal,
+        reduce_static_extents: original.reduce_static_extents.clone(),
+        reduce_static_unrolled: original.reduce_static_unrolled,
         ..BoundOp::new(next_id(), original.dtype, original.extents.clone(), kind)
     })
 }

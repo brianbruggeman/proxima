@@ -189,6 +189,16 @@ pub trait Dialect {
     fn counted_loop(&self, _counter: &str, _bound: &str) -> Option<String> {
         None
     }
+    /// `value` as a literal of the coordinate type, for an extent a fold bakes in; `None` when the
+    /// dialect bakes none.
+    fn index_literal(&self, _value: u64) -> Option<String> {
+        None
+    }
+    /// The directive that fully unrolls the loop after it, with no indent; `None` when the dialect
+    /// spells none.
+    fn unroll_directive(&self) -> Option<&'static str> {
+        None
+    }
     /// True when the dialect decodes the outermost reduction axis by the same modulo as the rest,
     /// and not by taking what is left of the flat index.
     fn decodes_outermost_axis(&self) -> bool {

@@ -8252,7 +8252,9 @@ mod bound_graph_golden {
             .replace(", elementwise_decoded_axes: None", "")
             .replace(", elementwise_dense_operands: []", "")
             .replace(", elementwise_coordinate_bytes: None", "")
-            .replace(", elementwise_divmod_reciprocal: false", "");
+            .replace(", elementwise_divmod_reciprocal: false", "")
+            .replace(", reduce_static_extents: None", "")
+            .replace(", reduce_static_unrolled: false", "");
         text.bytes().fold(FNV_OFFSET, |hash, byte| {
             (hash ^ u64::from(byte)).wrapping_mul(FNV_PRIME)
         })

@@ -265,6 +265,10 @@ pub struct ReduceLimits {
     pub serial_min_outputs: u64,
     /// Forces every fold serial, the correctness diagnostic; `false` in normal use.
     pub serial_only: bool,
+    /// A serial fold whose reduced extents `lower` writes as literals unrolls when its trip total
+    /// is below this, `Some(32)` on Apple GPUs; `None` when the device renders the runtime-extent
+    /// fold only.
+    pub static_fold_unroll_below: Option<u64>,
 }
 
 impl ReduceLimits {
@@ -299,6 +303,13 @@ impl ReduceLimits {
                 }
             },
             serial_only: self.serial_only || other.serial_only,
+            static_fold_unroll_below: match (
+                self.static_fold_unroll_below,
+                other.static_fold_unroll_below,
+            ) {
+                (Some(left), Some(right)) => Some(if left < right { left } else { right }),
+                _ => None,
+            },
         }
     }
 }
@@ -885,6 +896,7 @@ mod tests {
         serial_below_len: 32,
         serial_min_outputs: 65536,
         serial_only: false,
+        static_fold_unroll_below: Some(32),
     };
 
     #[test]
