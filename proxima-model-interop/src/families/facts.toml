@@ -99,8 +99,9 @@ value_norm = false
 score_scale_inverse_sqrt_head_dim = true
 embedding_scale = "None"
 routed_gating = "Softmax"
-# the routed header reader takes an omitted key as false
-ssm_v_head_reordered = false
+# llama.cpp conversion/qwen.py:884: Qwen3_5MoeTextModel inherits _LinearAttentionVReorderBase,
+# which reorders V heads grouped->tiled without writing the key; ggml reads tiled
+ssm_v_head_reordered = true
 
 [lfm2]
 activation = "Silu"

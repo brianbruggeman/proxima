@@ -133,7 +133,7 @@ pub(crate) fn hparams_with_profile(
         .collect();
     let v_head_reordered = match parsed.metadata_value(&prefix("ssm.v_head_reordered")) {
         Some(MetadataValue::Bool(value)) => *value,
-        None => false,
+        None => profile.ssm_v_head_reordered,
         _ => {
             return Err(InteropError::UnsupportedServingConfig(format!(
                 "{family}.ssm.v_head_reordered must be bool"
