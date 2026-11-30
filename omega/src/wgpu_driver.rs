@@ -705,6 +705,11 @@ impl WgpuPlan {
         self.resolved.len()
     }
 
+    #[cfg(test)]
+    pub(crate) fn resolved_ops(&self) -> &[BoundOp] {
+        &self.resolved
+    }
+
     #[must_use]
     pub fn device_identity(&self) -> &str {
         &self.device_identity

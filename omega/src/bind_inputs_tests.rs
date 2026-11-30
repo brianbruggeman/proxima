@@ -773,3 +773,275 @@ fn the_shared_front_lowers_exactly_as_each_planner_did() {
     println!("skipped: {skipped:?}");
     assert!(compared > 0, "no case compared anything");
 }
+
+#[cfg(any(all(feature = "metal", target_os = "macos"), feature = "wgpu-backend"))]
+mod inverted_entry {
+    use proxima_tensor::{BoundOp, resolve_named_blocks};
+
+    use super::*;
+    use crate::backend::{Engine, GpuDriver, Plan, device_facts, plan_named, plan_named_with_config};
+    use crate::config::RuntimeConfig;
+
+    type Identity = (Vec<BoundOp>, Vec<String>);
+
+    fn with_names(program: &[Op]) -> Vec<Op> {
+        let mut count = 0;
+        program
+            .iter()
+            .cloned()
+            .map(|mut op| {
+                if let Op::Input { name, .. } = &mut op {
+                    *name = Some(format!("input_{count}"));
+                    count += 1;
+                }
+                op
+            })
+            .collect()
+    }
+
+    fn configs() -> Vec<RuntimeConfig> {
+        let fused = RuntimeConfig {
+            allow_fusion: true,
+            ..RuntimeConfig::default()
+        };
+        vec![RuntimeConfig::default(), fused]
+    }
+
+    // the sequence `plan_metal_blocks` ran in the entry's own arm, before the lowering moved above the match
+    #[cfg(all(feature = "metal", target_os = "macos"))]
+    fn old_metal(
+        program: &[Op],
+        named: &[(&str, QuantizedBlock<'_>)],
+        config: Option<&RuntimeConfig>,
+    ) -> Result<Identity, String> {
+        use crate::metal::RebindContext;
+        let policy = config.map_or(NumericPolicy::default(), |value| value.numeric);
+        let blocks = resolve_named_blocks(program, named).map_err(|error| error.to_string())?;
+        let facts = device_facts(GpuDriver::Metal, config).map_err(|error| error.to_string())?;
+        let allow_fusion = config.is_none_or(|value| value.allow_fusion);
+        let fuse_cached_attention = config.is_some();
+        let (narrowed, lowered) = super::super::lower_for(
+            program,
+            &[],
+            &blocks,
+            &[],
+            (policy, None),
+            (allow_fusion, Some(fuse_cached_attention)),
+            None,
+            Some(&[]),
+            &facts,
+        )
+        .map_err(|error| {
+            crate::metal::refuse_unrenderable(error.into(), program, &blocks).to_string()
+        })?;
+        let (plan_policy, knobs, wavefront, diagnostics) = match config {
+            Some(value) => (
+                configured_policy(policy, value.dense_mma_input_layout, &facts),
+                value.emit.clone(),
+                value.wavefront_schedule,
+                value.metal_diagnostics.clone(),
+            ),
+            None => (
+                policy,
+                crate::msl::ambient_knobs(),
+                false,
+                crate::metal_diagnostics::MetalDiagnostics::from_env(),
+            ),
+        };
+        let plan = crate::metal::plan_lowered(
+            (program, &narrowed),
+            &[],
+            lowered,
+            plan_policy,
+            knobs,
+            RebindContext {
+                numeric_policy: policy,
+                fuse_cached_attention,
+                allow_fusion,
+                wavefront,
+                placed_input_nodes: Vec::new(),
+                diagnostics,
+                facts,
+            },
+        );
+        let keys = plan.kernel_keys().map_err(|error| error.to_string())?;
+        Ok((plan.resolved_ops().to_vec(), keys))
+    }
+
+    // the sequence `plan_wgpu_blocks` ran in the entry's own arm
+    #[cfg(feature = "wgpu-backend")]
+    fn old_wgsl(
+        program: &[Op],
+        named: &[(&str, QuantizedBlock<'_>)],
+        config: Option<&RuntimeConfig>,
+    ) -> Result<Identity, String> {
+        let policy = config.map_or(NumericPolicy::default(), |value| value.numeric);
+        let blocks = resolve_named_blocks(program, named).map_err(|error| error.to_string())?;
+        let facts = device_facts(GpuDriver::Wgpu, config).map_err(|error| error.to_string())?;
+        let (adapter, caps) =
+            crate::wgpu_driver::probe_adapter().map_err(|error| error.to_string())?;
+        let (narrowed, lowered) = super::super::lower_for(
+            program,
+            &[],
+            &blocks,
+            &[],
+            (policy, config.map(|value| value.dense_mma_input_layout)),
+            (config.is_none_or(|value| value.allow_fusion), None),
+            None,
+            Some(&[]),
+            &facts,
+        )
+        .map_err(|error| error.to_string())?;
+        let plan =
+            crate::wgpu_driver::plan_lowered(&narrowed, &blocks, config, &adapter, caps, lowered)
+                .map_err(|error| error.to_string())?;
+        let keys = plan.kernel_identities().map_err(|error| error.to_string())?;
+        Ok((plan.resolved_ops().to_vec(), keys))
+    }
+
+    fn identity_of(plan: &Plan) -> Result<Identity, String> {
+        match plan {
+            #[cfg(all(feature = "metal", target_os = "macos"))]
+            Plan::Metal(metal) => Ok((
+                metal.resolved_ops().to_vec(),
+                metal.kernel_keys().map_err(|error| error.to_string())?,
+            )),
+            #[cfg(feature = "wgpu-backend")]
+            Plan::Wgpu(wgpu) => Ok((
+                wgpu.resolved_ops().to_vec(),
+                wgpu.kernel_identities().map_err(|error| error.to_string())?,
+            )),
+            #[allow(unreachable_patterns)] // the arms present depend on the compiled drivers
+            _ => Err("no identity for this plan".to_owned()),
+        }
+    }
+
+    fn old_entry(
+        driver: GpuDriver,
+        program: &[Op],
+        named: &[(&str, QuantizedBlock<'_>)],
+        config: Option<&RuntimeConfig>,
+    ) -> Result<Identity, String> {
+        match driver {
+            #[cfg(all(feature = "metal", target_os = "macos"))]
+            GpuDriver::Metal => old_metal(program, named, config),
+            #[cfg(feature = "wgpu-backend")]
+            GpuDriver::Wgpu => old_wgsl(program, named, config),
+            #[allow(unreachable_patterns)] // the arms present depend on the compiled drivers
+            _ => Err("no old entry".to_owned()),
+        }
+    }
+
+    fn compare(label: &str, old: Result<Identity, String>, new: Result<Identity, String>) -> bool {
+        match (old, new) {
+            (Ok(old_identity), Ok(new_identity)) => {
+                assert_eq!(old_identity.0, new_identity.0, "{label}: resolved ops");
+                assert_eq!(old_identity.1, new_identity.1, "{label}: kernel identities");
+                false
+            }
+            (Err(_), Err(_)) => true,
+            (old, new) => panic!(
+                "{label}: old {:?} vs new {:?}",
+                old.map(|_| "ok"),
+                new.map(|_| "ok")
+            ),
+        }
+    }
+
+    #[test]
+    fn the_inverted_entry_plans_exactly_as_the_old_entry_did() {
+        let dtype = Codec::default()
+            .to_dtype()
+            .expect("the default format is a scalar");
+        let mut drivers: Vec<(GpuDriver, &str)> = Vec::new();
+        let mut skipped: Vec<String> = Vec::new();
+        #[cfg(all(feature = "metal", target_os = "macos"))]
+        drivers.push((GpuDriver::Metal, "metal"));
+        #[cfg(feature = "wgpu-backend")]
+        match crate::wgpu_driver::probe_adapter() {
+            Ok(_) => drivers.push((GpuDriver::Wgpu, "wgpu")),
+            Err(error) => skipped.push(format!("wgsl: no adapter ({error})")),
+        }
+        skipped.push("cuda, hip: no runtime opened on this host".into());
+        let mut compared = 0usize;
+        let mut refused = 0usize;
+        for fixture in fixtures(dtype).expect("fixtures build") {
+            let packed_two_level = fixture
+                .packed
+                .is_some_and(|codec| matches!(codec, Codec::Block(layout) if layout.sub.is_some()));
+            if fixture.island || (fixture.packed.is_some() && !packed_two_level) {
+                continue;
+            }
+            let program = with_names(&fixture.program);
+            let shapes = infer(&program, &[]).expect("fixture infers");
+            let inputs: Vec<Vec<_>> = program
+                .iter()
+                .enumerate()
+                .filter(|(_, op)| matches!(op, Op::Input { .. }))
+                .map(|(position, _)| {
+                    vec![0.0; shapes.of(NodeId(position as u32)).iter().product::<u64>() as usize]
+                })
+                .collect();
+            let packed_len = fixture
+                .packed
+                .zip(inputs.last())
+                .and_then(|(codec, last)| codec.packed_len(last.len()))
+                .unwrap_or(0);
+            let packed = vec![0u8; packed_len];
+            let blocks = blocks_with_packed_last(&inputs, fixture.packed, &packed);
+            let names: Vec<String> = (0..blocks.len())
+                .map(|index| format!("input_{index}"))
+                .collect();
+            let named: Vec<(&str, QuantizedBlock<'_>)> = names
+                .iter()
+                .map(String::as_str)
+                .zip(blocks.iter().cloned())
+                .collect();
+            for (driver, label) in &drivers {
+                let new_named = plan_named(
+                    Engine::Gpu,
+                    Some(*driver),
+                    &program,
+                    &[],
+                    &named,
+                    &[],
+                    NumericPolicy::default(),
+                )
+                .map_err(|error| error.to_string())
+                .and_then(|plan| identity_of(&plan));
+                refused += usize::from(compare(
+                    &format!("{label} named / {}", fixture.name),
+                    old_entry(*driver, &program, &named, None),
+                    new_named,
+                ));
+                compared += 1;
+                for config in configs() {
+                    let configured = RuntimeConfig {
+                        gpu_driver: (*label).to_owned(),
+                        engine: "gpu".into(),
+                        ..config
+                    };
+                    let new_configured =
+                        plan_named_with_config(&configured, &program, &[], &named, &[])
+                            .map_err(|error| error.to_string())
+                            .and_then(|(plan, _)| identity_of(&plan));
+                    refused += usize::from(compare(
+                        &format!(
+                            "{label} configured fusion={} / {}",
+                            configured.allow_fusion, fixture.name
+                        ),
+                        old_entry(*driver, &program, &named, Some(&configured)),
+                        new_configured,
+                    ));
+                    compared += 1;
+                }
+            }
+        }
+        println!(
+            "compared {compared} plans ({refused} refused by both) over {} drivers",
+            drivers.len()
+        );
+        println!("skipped: {skipped:?}");
+        assert!(compared > 0, "no plan compared anything");
+    }
+}

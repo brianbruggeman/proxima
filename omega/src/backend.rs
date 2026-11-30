@@ -97,7 +97,25 @@ use proxima_tensor::{Evaluated, Executes, NodeId, Op, QuantizedBlock, TensorErro
     feature = "cuda-driver",
     all(feature = "metal", target_os = "macos")
 ))]
-use crate::bind_plan::lower_for;
+use crate::bind_plan::{Lowered, lower_for};
+#[cfg(any(
+    feature = "wgpu-backend",
+    feature = "cuda-driver",
+    all(feature = "metal", target_os = "macos")
+))]
+use crate::block_contract::BlockContractError;
+#[cfg(any(
+    feature = "wgpu-backend",
+    feature = "cuda-driver",
+    all(feature = "metal", target_os = "macos")
+))]
+use alloc::borrow::Cow;
+#[cfg(any(
+    feature = "wgpu-backend",
+    feature = "cuda-driver",
+    all(feature = "metal", target_os = "macos")
+))]
+use proxima_tensor::Form;
 #[cfg(feature = "cpu")]
 use crate::{
     cpu_step::{cpu_step_binder, cpu_step_plan},
@@ -111,7 +129,12 @@ use proxima_tensor::config::TensorExecutionConfig;
 use proxima_tensor::cpu::{
     BufferPools, StepOptions, cpu_tensor_reserved_bytes, evaluate_quantized_named_with_config,
 };
-#[cfg(any(feature = "cpu", feature = "wgpu-backend", feature = "cuda-driver"))]
+#[cfg(any(
+    feature = "cpu",
+    feature = "wgpu-backend",
+    feature = "cuda-driver",
+    all(feature = "metal", target_os = "macos")
+))]
 use proxima_tensor::resolve_named_blocks;
 #[cfg(feature = "cpu")]
 use proxima_tensor::{BoundOp, Shapes};
@@ -1059,20 +1082,71 @@ fn plan_configured_gpu(
     named: &[(&str, QuantizedBlock<'_>)],
     outputs: &[NodeId],
 ) -> Result<Plan, BackendError> {
-    let _ = (config, program, symbols, named, outputs);
     let driver = driver.ok_or(BackendError::NoGpuDriver)?;
+    plan_gpu_configured(config, driver, program, symbols, named, outputs)
+}
+
+#[cfg(not(any(
+    feature = "wgpu-backend",
+    feature = "cuda-driver",
+    all(feature = "metal", target_os = "macos")
+)))]
+fn plan_gpu_configured(
+    config: &RuntimeConfig,
+    driver: GpuDriver,
+    _program: &[Op],
+    _symbols: &[u64],
+    _named: &[(&str, QuantizedBlock<'_>)],
+    _outputs: &[NodeId],
+) -> Result<Plan, BackendError> {
+    device_facts(driver, Some(config)).and(Err(BackendError::NoGpuDriver))
+}
+
+/// [`plan_configured_gpu`]'s body: lower once under `config`, then let `driver` render and run.
+#[cfg(any(
+    feature = "wgpu-backend",
+    feature = "cuda-driver",
+    all(feature = "metal", target_os = "macos")
+))]
+fn plan_gpu_configured(
+    config: &RuntimeConfig,
+    driver: GpuDriver,
+    program: &[Op],
+    symbols: &[u64],
+    named: &[(&str, QuantizedBlock<'_>)],
+    outputs: &[NodeId],
+) -> Result<Plan, BackendError> {
+    let blocks = resolve_named_blocks(program, named)?;
+    let front = lower_front(
+        driver,
+        Some(config),
+        program,
+        symbols,
+        &blocks,
+        outputs,
+        (config.numeric, true),
+        (None, &[]),
+    )?;
     match driver {
         GpuDriver::Metal => {
             #[cfg(all(feature = "metal", target_os = "macos"))]
             {
+                let placement = metal::PlacedPlanOptions {
+                    placed_input_nodes: &[],
+                    has_output_placements: false,
+                    fuse_cached_attention: true,
+                };
                 Ok(Plan::Metal(
-                    metal::plan_named_with_config(program, symbols, named, outputs, config)
-                        .map_err(map_metal_configuration_error)?
-                        .into(),
+                    metal::plan_configured_lowered(
+                        program, symbols, &blocks, config, placement, front,
+                    )
+                    .map_err(map_metal_configuration_error)?
+                    .into(),
                 ))
             }
             #[cfg(not(all(feature = "metal", target_os = "macos")))]
             {
+                let _ = front;
                 Err(BackendError::NotCompiled {
                     backend: "metal",
                     feature: "metal",
@@ -1082,15 +1156,14 @@ fn plan_configured_gpu(
         GpuDriver::Wgpu => {
             #[cfg(feature = "wgpu-backend")]
             {
-                let blocks = resolve_named_blocks(program, named)
-                    .map_err(|error| map_wgpu_configuration_error(error.into()))?;
                 Ok(Plan::Wgpu(Box::new(
-                    plan_wgpu_configured(config, program, symbols, &blocks, outputs)
+                    plan_wgpu_lowered(&blocks, Some(config), front)
                         .map_err(map_wgpu_configuration_error)?,
                 )))
             }
             #[cfg(not(feature = "wgpu-backend"))]
             {
+                let _ = front;
                 Err(BackendError::NotCompiled {
                     backend: "wgpu",
                     feature: "wgpu-backend",
@@ -1099,18 +1172,22 @@ fn plan_configured_gpu(
         }
         #[cfg(feature = "cuda-driver")]
         GpuDriver::Cuda => {
-            let facts = device_facts(GpuDriver::Cuda, Some(config))?;
             let driver = cuda_driver()?;
-            let policy = PlanPolicy::configured(config, &facts);
+            let policy = PlanPolicy::configured(config, &front.0);
             Ok(Plan::Cuda(Box::new(
-                plan_cuda_blocks(driver, &facts, program, symbols, outputs, named, policy)
+                plan_cuda_lowered(driver, program, symbols, &blocks, policy, front)
                     .map_err(map_cuda_configuration_error)?,
             )))
         }
         #[cfg(feature = "cuda-driver")]
-        GpuDriver::Hip { wave, .. } => Ok(Plan::Rocm(plan_hip(
-            config, wave, program, symbols, named, outputs,
-        )?)),
+        GpuDriver::Hip { wave, .. } => {
+            let driver = crate::backend::hip::shared::shared_driver(config, wave)?;
+            let policy = PlanPolicy::configured(config, &front.0);
+            Ok(Plan::Rocm(Box::new(
+                plan_cuda_lowered(&driver, program, symbols, &blocks, policy, front)
+                    .map_err(map_cuda_configuration_error)?,
+            )))
+        }
     }
 }
 
@@ -1445,50 +1522,220 @@ pub fn plan_named(
             let driver = gpu_driver
                 .or_else(GpuDriver::for_target)
                 .ok_or(BackendError::NoGpuDriver)?;
-            match driver {
-                GpuDriver::Metal => {
-                    #[cfg(all(feature = "metal", target_os = "macos"))]
-                    {
-                        plan_named_metal(_program, _symbols, _named, _outputs, _numeric_policy)
-                    }
-                    #[cfg(not(all(feature = "metal", target_os = "macos")))]
-                    {
-                        Err(BackendError::NotCompiled {
-                            backend: "metal",
-                            feature: "metal",
-                        })
-                    }
-                }
-                GpuDriver::Wgpu => {
-                    #[cfg(feature = "wgpu-backend")]
-                    {
-                        plan_named_wgpu(_program, _symbols, _named, _outputs, _numeric_policy)
-                    }
-                    #[cfg(not(feature = "wgpu-backend"))]
-                    {
-                        Err(BackendError::NotCompiled {
-                            backend: "wgpu",
-                            feature: "wgpu-backend",
-                        })
-                    }
-                }
-                #[cfg(feature = "cuda-driver")]
-                GpuDriver::Cuda => {
-                    plan_named_cuda(_program, _symbols, _named, _outputs, _numeric_policy)
-                }
-                #[cfg(feature = "cuda-driver")]
-                GpuDriver::Hip { wave, device } => plan_named_hip(
-                    wave,
-                    device,
-                    _program,
-                    _symbols,
-                    _named,
-                    _outputs,
-                    _numeric_policy,
-                ),
-            }
+            plan_gpu_named(
+                driver,
+                _program,
+                _symbols,
+                _named,
+                _outputs,
+                _numeric_policy,
+            )
         }
     }
+}
+
+/// The front every GPU entry runs before it picks a driver: the facts the driver binds under,
+/// then the one bind-and-lower ([`lower_for`]) over the inputs those facts and `config` state.
+/// The result keeps the block-contract error unconverted, so each driver's arm converts it into
+/// its own error type after the match, exactly as its planner did when it ran `lower_for` itself.
+/// `fuse_cached_attention` and the dense MMA layout reach the bind only for a driver whose facts
+/// state [`Form::CallerKnobsAtBind`]; `placed` is checked against the blocks for a configured plan
+/// and for a driver whose facts state [`Form::BlocksPairedAtBind`].
+///
+/// # Errors
+/// [`BackendError`] from [`device_facts`].
+#[cfg(any(
+    feature = "wgpu-backend",
+    feature = "cuda-driver",
+    all(feature = "metal", target_os = "macos")
+))]
+#[allow(clippy::too_many_arguments)] // one context per argument, as `lower_for`; a bundle would only relocate them
+pub(crate) fn lower_front<'program>(
+    driver: GpuDriver,
+    config: Option<&RuntimeConfig>,
+    program: &'program [Op],
+    symbols: &[u64],
+    blocks: &[QuantizedBlock<'_>],
+    outputs: &[NodeId],
+    knobs: (NumericPolicy, bool),
+    storage_and_placed: (Option<NumericFormat>, &[NodeId]),
+) -> Result<Front<'program>, BackendError> {
+    let facts = device_facts(driver, config)?;
+    let lowered = lower_under(
+        &facts,
+        config,
+        program,
+        symbols,
+        blocks,
+        outputs,
+        knobs,
+        storage_and_placed,
+    );
+    Ok((facts, lowered))
+}
+
+/// [`lower_front`] under facts the caller already holds: a driver opened over an arbitrary
+/// runtime states its own grant, which [`device_facts`] cannot reopen.
+#[cfg(any(
+    feature = "wgpu-backend",
+    feature = "cuda-driver",
+    all(feature = "metal", target_os = "macos")
+))]
+#[allow(clippy::too_many_arguments)] // one context per argument, as `lower_for`; a bundle would only relocate them
+pub(crate) fn lower_under<'program>(
+    facts: &Executes,
+    config: Option<&RuntimeConfig>,
+    program: &'program [Op],
+    symbols: &[u64],
+    blocks: &[QuantizedBlock<'_>],
+    outputs: &[NodeId],
+    knobs: (NumericPolicy, bool),
+    storage_and_placed: (Option<NumericFormat>, &[NodeId]),
+) -> Result<(Cow<'program, [Op]>, Lowered), BlockContractError> {
+    let (numeric, fuse_cached_attention) = knobs;
+    let (activation_storage, placed) = storage_and_placed;
+    let caller_knobs = facts.forms.contains(Form::CallerKnobsAtBind);
+    let layout = config
+        .map(|value| value.dense_mma_input_layout)
+        .filter(|_| !caller_knobs);
+    let fusion = (
+        config.is_none_or(|value| value.allow_fusion),
+        caller_knobs.then_some(fuse_cached_attention),
+    );
+    let checked = (config.is_some() || facts.forms.contains(Form::BlocksPairedAtBind))
+        .then_some(placed);
+    lower_for(
+        program,
+        symbols,
+        blocks,
+        outputs,
+        (numeric, layout),
+        fusion,
+        activation_storage,
+        checked,
+        facts,
+    )
+}
+
+/// What [`lower_front`] returns: the facts the program was lowered under, and the narrowed
+/// program with its lowered form or the block-contract refusal.
+#[cfg(any(
+    feature = "wgpu-backend",
+    feature = "cuda-driver",
+    all(feature = "metal", target_os = "macos")
+))]
+pub(crate) type Front<'program> = (
+    Executes,
+    Result<(Cow<'program, [Op]>, Lowered), BlockContractError>,
+);
+
+/// [`plan_named`]'s GPU half: lower once, then let `driver` render and run the lowered program.
+#[cfg(any(
+    feature = "wgpu-backend",
+    feature = "cuda-driver",
+    all(feature = "metal", target_os = "macos")
+))]
+fn plan_gpu_named(
+    driver: GpuDriver,
+    program: &[Op],
+    symbols: &[u64],
+    named: &[(&str, QuantizedBlock<'_>)],
+    outputs: &[NodeId],
+    numeric_policy: NumericPolicy,
+) -> Result<Plan, BackendError> {
+    let blocks = resolve_named_blocks(program, named)?;
+    let front = lower_front(
+        driver,
+        None,
+        program,
+        symbols,
+        &blocks,
+        outputs,
+        (numeric_policy, false),
+        (None, &[]),
+    )?;
+    match driver {
+        GpuDriver::Metal => {
+            #[cfg(all(feature = "metal", target_os = "macos"))]
+            {
+                let plan = metal::plan_lowered_for_entry(
+                    program,
+                    symbols,
+                    &blocks,
+                    (numeric_policy, None),
+                    (&[], (true, false)),
+                    front,
+                )?;
+                Ok(Plan::Metal(plan.into()))
+            }
+            #[cfg(not(all(feature = "metal", target_os = "macos")))]
+            {
+                let _ = front;
+                Err(BackendError::NotCompiled {
+                    backend: "metal",
+                    feature: "metal",
+                })
+            }
+        }
+        GpuDriver::Wgpu => {
+            #[cfg(feature = "wgpu-backend")]
+            {
+                let plan = plan_wgpu_lowered(&blocks, None, front)?;
+                Ok(Plan::Wgpu(Box::new(plan)))
+            }
+            #[cfg(not(feature = "wgpu-backend"))]
+            {
+                let _ = front;
+                Err(BackendError::NotCompiled {
+                    backend: "wgpu",
+                    feature: "wgpu-backend",
+                })
+            }
+        }
+        #[cfg(feature = "cuda-driver")]
+        GpuDriver::Cuda => {
+            let started = Instant::now();
+            let driver = cuda_driver()?;
+            let driver_us = started.elapsed().as_micros() as u64;
+            let planned = Instant::now();
+            let policy = PlanPolicy::named(numeric_policy);
+            let plan = plan_cuda_lowered(driver, program, symbols, &blocks, policy, front)?;
+            proxima_telemetry::debug!(
+                driver_us = driver_us,
+                plan_us = planned.elapsed().as_micros() as u64,
+                "cuda plan acquired the shared driver"
+            );
+            Ok(Plan::Cuda(Box::new(plan)))
+        }
+        #[cfg(feature = "cuda-driver")]
+        GpuDriver::Hip { wave, device } => {
+            let config = RuntimeConfig {
+                numeric: numeric_policy,
+                hip_device: device,
+                ..RuntimeConfig::default()
+            };
+            let driver = crate::backend::hip::shared::shared_driver(&config, wave)?;
+            let policy = PlanPolicy::named(numeric_policy);
+            let plan = plan_cuda_lowered(&driver, program, symbols, &blocks, policy, front)?;
+            Ok(Plan::Rocm(Box::new(plan)))
+        }
+    }
+}
+
+#[cfg(not(any(
+    feature = "wgpu-backend",
+    feature = "cuda-driver",
+    all(feature = "metal", target_os = "macos")
+)))]
+fn plan_gpu_named(
+    driver: GpuDriver,
+    _program: &[Op],
+    _symbols: &[u64],
+    _named: &[(&str, QuantizedBlock<'_>)],
+    _outputs: &[NodeId],
+    _numeric_policy: NumericPolicy,
+) -> Result<Plan, BackendError> {
+    device_facts(driver, None).and(Err(BackendError::NoGpuDriver))
 }
 
 /// Runs an already-resolved [`Plan`] against fresh named block data — the
@@ -2420,57 +2667,6 @@ pub fn is_cpu_plan(plan: &Plan) -> bool {
 }
 
 #[cfg(all(feature = "metal", target_os = "macos"))]
-fn plan_named_metal(
-    program: &[Op],
-    symbols: &[u64],
-    named: &[(&str, QuantizedBlock<'_>)],
-    outputs: &[NodeId],
-    numeric_policy: NumericPolicy,
-) -> Result<Plan, BackendError> {
-    let plan = metal::plan_named(program, symbols, named, outputs, numeric_policy)?;
-    // `.into()` covers both `MetalPlanHandle` shapes: identity when it is
-    // `metal::Plan` itself, `Box::from` (`impl<T> From<T> for Box<T>`) when
-    // `metal-plan-stable-buffers` makes it `Box<metal::Plan>`.
-    Ok(Plan::Metal(plan.into()))
-}
-
-/// The Metal planning sequence every Metal planner runs: narrow the program, bind and lower it
-/// once against Metal's facts ([`metal::executes`]) with Metal's block checks in `check_shapes`,
-/// then hand the lowered program to the driver, which only rewrites, schedules and wraps a plan.
-/// `rebind` carries the bind knobs the plan keeps for a refit.
-#[cfg(all(feature = "metal", target_os = "macos"))]
-pub(crate) fn plan_metal_blocks(
-    program: &[Op],
-    symbols: &[u64],
-    blocks: &[QuantizedBlock<'_>],
-    outputs: &[NodeId],
-    plan_policy: NumericPolicy,
-    emit_knobs: crate::EmitKnobs,
-    rebind: metal::RebindContext,
-) -> Result<metal::Plan, MetalError> {
-    let (narrowed, lowered) = lower_for(
-        program,
-        symbols,
-        blocks,
-        outputs,
-        (rebind.numeric_policy, None),
-        (rebind.allow_fusion, Some(rebind.fuse_cached_attention)),
-        None,
-        Some(&rebind.placed_input_nodes),
-        &rebind.facts,
-    )
-    .map_err(|error| metal::refuse_unrenderable(error.into(), program, blocks))?;
-    Ok(metal::plan_lowered(
-        (program, &narrowed),
-        symbols,
-        lowered,
-        plan_policy,
-        emit_knobs,
-        rebind,
-    ))
-}
-
-#[cfg(all(feature = "metal", target_os = "macos"))]
 fn execute_plan_named_metal(
     plan: &mut metal::Plan,
     named: &[(&str, QuantizedBlock<'_>)],
@@ -2484,22 +2680,8 @@ fn execute_plan_named_metal(
     Ok(evaluated)
 }
 
-#[cfg(feature = "wgpu-backend")]
-fn plan_named_wgpu(
-    program: &[Op],
-    symbols: &[u64],
-    named: &[(&str, QuantizedBlock<'_>)],
-    outputs: &[NodeId],
-    numeric_policy: NumericPolicy,
-) -> Result<Plan, BackendError> {
-    let blocks = resolve_named_blocks(program, named).map_err(WgpuError::from)?;
-    let plan = plan_wgpu_blocks(program, symbols, &blocks, outputs, numeric_policy, None)?;
-    Ok(Plan::Wgpu(Box::new(plan)))
-}
-
-/// The WGSL planning sequence both the entry and `wgpu_driver`'s public planners run: probe the
-/// adapter for the device facts, bind and lower against them, then hand the lowered program to
-/// the driver, which only renders and runs.
+/// The WGSL planning sequence `wgpu_driver`'s public planners run, the same front the entry runs:
+/// lower under the adapter's facts ([`lower_front`]), then render and run.
 #[cfg(feature = "wgpu-backend")]
 pub(crate) fn plan_wgpu_blocks(
     program: &[Op],
@@ -2509,22 +2691,30 @@ pub(crate) fn plan_wgpu_blocks(
     numeric_policy: NumericPolicy,
     config: Option<&RuntimeConfig>,
 ) -> Result<wgpu_driver::WgpuPlan, WgpuError> {
-    // the grant has no cached attention or reduce epilogue, so the entry binds the plain algebra
-    let allow_fusion = config.is_none_or(|value| value.allow_fusion);
-    let facts = device_facts(GpuDriver::Wgpu, config).map_err(wgpu_facts_error)?;
-    let (adapter, caps) = wgpu_driver::probe_adapter()?;
-    let layout = config.map(|value| value.dense_mma_input_layout);
-    let (narrowed, lowered) = lower_for(
+    let front = lower_front(
+        GpuDriver::Wgpu,
+        config,
         program,
         symbols,
         blocks,
         outputs,
-        (numeric_policy, layout),
-        (allow_fusion, None),
-        None,
-        Some(&[]),
-        &facts,
-    )?;
+        (numeric_policy, false),
+        (None, &[]),
+    )
+    .map_err(wgpu_facts_error)?;
+    plan_wgpu_lowered(blocks, config, front)
+}
+
+/// Opens the adapter and hands a lowered program to the WGSL driver, which only renders and runs.
+#[cfg(feature = "wgpu-backend")]
+fn plan_wgpu_lowered(
+    blocks: &[QuantizedBlock<'_>],
+    config: Option<&RuntimeConfig>,
+    front: Front<'_>,
+) -> Result<wgpu_driver::WgpuPlan, WgpuError> {
+    let (_, lowered) = front;
+    let (adapter, caps) = wgpu_driver::probe_adapter()?;
+    let (narrowed, lowered) = lowered?;
     wgpu_driver::plan_lowered(&narrowed, blocks, config, &adapter, caps, lowered)
 }
 
@@ -2564,10 +2754,9 @@ fn execute_plan_named_wgpu(
     Ok(evaluated)
 }
 
-/// The CUDA/HIP planning sequence both the entry and `CudaDriver`'s public planners run: read the
-/// facts from the opened driver's runtime, bind and lower against them
-/// ([`lower_for`]), then hand the lowered program to the
-/// driver's `plan_lowered`, which validates, renders and runs.
+/// The CUDA/HIP planning sequence `CudaDriver`'s public planners run, the same front the entry
+/// runs: lower under the opened driver's grant ([`lower_front`], `facts` its runtime's), then
+/// validate, render and run.
 #[cfg(feature = "cuda-driver")]
 pub(crate) fn plan_cuda_blocks<R: GpuRuntime>(
     driver: &CudaDriver<R>,
@@ -2587,88 +2776,38 @@ where
             node: NodeId(0),
             reason: "named input resolution failed",
         })?;
-    let allow_fusion = policy.config.is_none_or(|value| value.allow_fusion);
-    let (_, lowered) = lower_for(
+    let numeric = policy.config.map_or(policy.numeric_policy, |value| value.numeric);
+    let (_, lowered) = lower_under(
+        facts,
+        policy.config,
         program,
         symbols,
         &blocks,
         outputs,
-        (policy.numeric_policy, None),
-        (allow_fusion, None),
-        policy.activation_storage,
-        policy.config.map(|_| &[][..]),
-        facts,
+        (numeric, false),
+        (policy.activation_storage, &[]),
     )?;
     driver.plan_lowered(program, symbols, &blocks, policy, lowered)
 }
 
-/// Opens the ROCm device (a missing runtime stays the typed `Hip` error) and plans on the shared executor.
+/// Hands a program the entry already lowered ([`lower_front`]) to the opened driver, which
+/// validates, renders and runs.
 #[cfg(feature = "cuda-driver")]
-fn plan_hip(
-    config: &RuntimeConfig,
-    wave: Option<crate::cuda::HipWave>,
+fn plan_cuda_lowered<R: GpuRuntime>(
+    driver: &CudaDriver<R>,
     program: &[Op],
     symbols: &[u64],
-    named: &[(&str, QuantizedBlock<'_>)],
-    outputs: &[NodeId],
-) -> Result<Box<crate::backend::hip::runtime::HipPlan>, BackendError> {
-    let driver = crate::backend::hip::shared::shared_driver(config, wave)?;
-    let facts = device_facts(
-        GpuDriver::Hip {
-            wave,
-            device: config.hip_device,
-        },
-        Some(config),
-    )?;
-    let policy = PlanPolicy::configured(config, &facts);
-    let plan = plan_cuda_blocks(&driver, &facts, program, symbols, outputs, named, policy)
-        .map_err(map_cuda_configuration_error)?;
-    Ok(Box::new(plan))
-}
-
-#[cfg(feature = "cuda-driver")]
-fn plan_named_hip(
-    wave: Option<crate::cuda::HipWave>,
-    device: u32,
-    program: &[Op],
-    symbols: &[u64],
-    named: &[(&str, QuantizedBlock<'_>)],
-    outputs: &[NodeId],
-    numeric_policy: NumericPolicy,
-) -> Result<Plan, BackendError> {
-    let config = RuntimeConfig {
-        numeric: numeric_policy,
-        hip_device: device,
-        ..RuntimeConfig::default()
-    };
-    let driver = crate::backend::hip::shared::shared_driver(&config, wave)?;
-    let facts = device_facts(GpuDriver::Hip { wave, device }, Some(&config))?;
-    let policy = PlanPolicy::named(numeric_policy);
-    let plan = plan_cuda_blocks(&driver, &facts, program, symbols, outputs, named, policy)?;
-    Ok(Plan::Rocm(Box::new(plan)))
-}
-
-#[cfg(feature = "cuda-driver")]
-fn plan_named_cuda(
-    program: &[Op],
-    symbols: &[u64],
-    named: &[(&str, QuantizedBlock<'_>)],
-    outputs: &[NodeId],
-    numeric_policy: NumericPolicy,
-) -> Result<Plan, BackendError> {
-    let started = Instant::now();
-    let driver = cuda_driver()?;
-    let driver_us = started.elapsed().as_micros() as u64;
-    let planned = Instant::now();
-    let facts = device_facts(GpuDriver::Cuda, None)?;
-    let policy = PlanPolicy::named(numeric_policy);
-    let plan = plan_cuda_blocks(driver, &facts, program, symbols, outputs, named, policy)?;
-    proxima_telemetry::debug!(
-        driver_us = driver_us,
-        plan_us = planned.elapsed().as_micros() as u64,
-        "cuda plan acquired the shared driver"
-    );
-    Ok(Plan::Cuda(Box::new(plan)))
+    blocks: &[QuantizedBlock<'_>],
+    policy: PlanPolicy<'_>,
+    front: Front<'_>,
+) -> Result<crate::cuda_driver::DevicePlan<R>, CudaDriverError>
+where
+    CudaDriverError: From<R::Error> + From<R::BuildError>,
+{
+    validate_storage(policy.activation_storage)?;
+    let (_, lowered) = front;
+    let (_, lowered) = lowered?;
+    driver.plan_lowered(program, symbols, blocks, policy, lowered)
 }
 
 #[cfg(feature = "cuda-driver")]
@@ -3634,6 +3773,48 @@ mod hip_routing_tests {
                 assert!(tried.contains("amdhip64"), "tried: {tried}");
             }
             other => panic!("expected a typed rocm-unavailable error, got {other:?}"),
+        }
+    }
+}
+
+#[cfg(test)]
+mod entry_order_tests {
+    const SOURCE: &str = include_str!("backend.rs");
+
+    fn body_of(signature: &str) -> Option<&'static str> {
+        let rest = SOURCE.find(signature).map(|start| &SOURCE[start..])?;
+        rest.find("\n}\n").map(|end| &rest[..end])
+    }
+
+    #[test]
+    fn the_entries_hold_no_match_on_the_driver() {
+        for signature in [
+            "pub fn plan_named(",
+            "fn plan_configured_gpu(",
+            "pub fn plan_named_exact(",
+        ] {
+            let body = body_of(signature);
+            assert_eq!(
+                body.map(|text| text.contains("match driver")),
+                Some(false),
+                "{signature}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_gpu_bodies_lower_before_they_match_the_driver() {
+        for signature in [
+            "fn plan_gpu_named(\n    driver: GpuDriver,\n    program:",
+            "fn plan_gpu_configured(\n    config: &RuntimeConfig,\n    driver: GpuDriver,\n    program:",
+        ] {
+            let body = body_of(signature);
+            let lowered = body.and_then(|text| text.find("lower_front("));
+            let matched = body.and_then(|text| text.find("match driver"));
+            assert!(
+                lowered.zip(matched).is_some_and(|(front, arms)| front < arms),
+                "{signature}: lower_front at {lowered:?}, match driver at {matched:?}"
+            );
         }
     }
 }

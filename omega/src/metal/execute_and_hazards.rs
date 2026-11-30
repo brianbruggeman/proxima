@@ -44,13 +44,44 @@ pub(super) fn plan_with_placed_inputs(
     placed_input_nodes: &[NodeId],
     options: (bool, bool),
 ) -> Result<Plan, MetalError> {
+    let front = crate::backend::lower_front(
+        crate::backend::GpuDriver::Metal,
+        None,
+        program,
+        symbols,
+        blocks,
+        outputs,
+        (numeric.0, options.0),
+        (None, placed_input_nodes),
+    )
+    .map_err(|error| MetalError::CompileFailed {
+        log: error.to_string(),
+    })?;
+    plan_lowered_for_entry(
+        program,
+        symbols,
+        blocks,
+        numeric,
+        (placed_input_nodes, options),
+        front,
+    )
+}
+
+/// The unconfigured Metal planners' driver half: what remains after the entry lowered the program
+/// ([`crate::backend::lower_front`]). `numeric` is the caller's policy and configured layout,
+/// `placement_and_options` the placed input nodes with `(fuse_cached_attention, wavefront_schedule)`.
+pub(crate) fn plan_lowered_for_entry(
+    program: &[Op],
+    symbols: &[u64],
+    blocks: &[QuantizedBlock<'_>],
+    numeric: (NumericPolicy, Option<DenseMmaInputLayout>),
+    placement_and_options: (&[NodeId], (bool, bool)),
+    front: crate::backend::Front<'_>,
+) -> Result<Plan, MetalError> {
     let (requested_policy, layout) = numeric;
+    let (placed_input_nodes, options) = placement_and_options;
+    let (facts, lowered) = front;
     let knobs = crate::msl::ambient_knobs();
-    let facts = crate::backend::device_facts(crate::backend::GpuDriver::Metal, None).map_err(
-        |error| MetalError::CompileFailed {
-            log: error.to_string(),
-        },
-    )?;
     let numeric_policy = layout.map_or(requested_policy, |layout| {
         crate::bind_plan::configured_policy(requested_policy, layout, &facts)
     });
@@ -58,11 +89,12 @@ pub(super) fn plan_with_placed_inputs(
     let diagnostics = MetalDiagnostics::from_env();
     #[cfg(feature = "instrument")]
     let prepare_started = read_ticks();
-    let mut plan = crate::backend::plan_metal_blocks(
-        program,
+    let (narrowed, lowered) =
+        lowered.map_err(|error| refuse_unrenderable(error.into(), program, blocks))?;
+    let mut plan = plan_lowered(
+        (program, &narrowed),
         symbols,
-        blocks,
-        outputs,
+        lowered,
         numeric_policy,
         knobs,
         RebindContext {
@@ -74,7 +106,7 @@ pub(super) fn plan_with_placed_inputs(
             diagnostics,
             facts,
         },
-    )?;
+    );
     #[cfg(feature = "instrument")]
     {
         counter!(PREPARE_CALLS, 1);

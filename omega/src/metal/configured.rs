@@ -73,18 +73,58 @@ pub fn plan_named_with_config_and_placed_inputs(
             reason: "configured placement plans require a physical census of caller-owned buffers",
         });
     }
-    // Fragment selection is a Metal lowering permission, not a tensor-bind rewrite permission.
-    let facts = crate::backend::device_facts(crate::backend::GpuDriver::Metal, Some(config))
-        .map_err(|error| MetalError::CompileFailed {
-            log: error.to_string(),
-        })?;
-    let plan_numeric_policy =
-        crate::bind_plan::configured_policy(config.numeric, config.dense_mma_input_layout, &facts);
-    let mut plan = crate::backend::plan_metal_blocks(
+    let front = crate::backend::lower_front(
+        crate::backend::GpuDriver::Metal,
+        Some(config),
         program,
         symbols,
         &blocks,
         outputs,
+        (config.numeric, fuse_cached_attention),
+        (None, placed_input_nodes),
+    )
+    .map_err(|error| MetalError::CompileFailed {
+        log: error.to_string(),
+    })?;
+    plan_configured_lowered(
+        program,
+        symbols,
+        &blocks,
+        config,
+        PlacedPlanOptions {
+            placed_input_nodes,
+            has_output_placements,
+            fuse_cached_attention,
+        },
+        front,
+    )
+}
+
+/// The configured Metal planners' driver half: what remains after the entry resolved the blocks
+/// and lowered the program ([`crate::backend::lower_front`]).
+pub(crate) fn plan_configured_lowered(
+    program: &[Op],
+    symbols: &[u64],
+    blocks: &[QuantizedBlock<'_>],
+    config: &RuntimeConfig,
+    placement: PlacedPlanOptions<'_>,
+    front: crate::backend::Front<'_>,
+) -> Result<Plan, MetalError> {
+    let PlacedPlanOptions {
+        placed_input_nodes,
+        fuse_cached_attention,
+        ..
+    } = placement;
+    let (facts, lowered) = front;
+    // Fragment selection is a Metal lowering permission, not a tensor-bind rewrite permission.
+    let plan_numeric_policy =
+        crate::bind_plan::configured_policy(config.numeric, config.dense_mma_input_layout, &facts);
+    let (narrowed, lowered) =
+        lowered.map_err(|error| refuse_unrenderable(error.into(), program, blocks))?;
+    let mut plan = plan_lowered(
+        (program, &narrowed),
+        symbols,
+        lowered,
         plan_numeric_policy,
         config.emit.clone(),
         RebindContext {
@@ -96,7 +136,7 @@ pub fn plan_named_with_config_and_placed_inputs(
             diagnostics: config.metal_diagnostics.clone(),
             facts,
         },
-    )?;
+    );
     let has_dense_bf16_candidate = plan.prepared.resolved.iter().any(|bound| {
         crate::msl::has_dense_bf16_mma_candidate(
             bound,
@@ -123,7 +163,7 @@ pub fn plan_named_with_config_and_placed_inputs(
         .collect::<Result<_, _>>()?;
     plan.configured_constraints = Some(config.constraints.clone());
     if plan.has_constraints() {
-        plan.preflight_constraints(&blocks)?;
+        plan.preflight_constraints(blocks)?;
     }
     Ok(plan)
 }
@@ -222,6 +262,11 @@ impl Plan {
     #[must_use]
     pub fn resolved_op_count(&self) -> usize {
         self.prepared.resolved.len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn resolved_ops(&self) -> &[proxima_tensor::BoundOp] {
+        &self.prepared.resolved
     }
 
     pub(super) fn has_constraints(&self) -> bool {

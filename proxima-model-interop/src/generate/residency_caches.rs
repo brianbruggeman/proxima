@@ -3797,10 +3797,11 @@ impl BackendRuntime {
     #[cfg(feature = "gpu")]
     /// The grant of the driver this runtime binds for; the reference executor on cpu.
     #[cfg(all(feature = "metal", feature = "metal-output-placement", target_os = "macos"))]
-    pub(super) fn bind_grant(&self) -> proxima_tensor::Executes {
-        self.gpu_driver
-            .filter(|_| self.uses_gpu())
-            .map_or(proxima_tensor::Executes::CPU, omega::backend::GpuDriver::executes)
+    pub(super) fn bind_grant(&self) -> Result<proxima_tensor::Executes, omega::backend::BackendError> {
+        self.gpu_driver.filter(|_| self.uses_gpu()).map_or(
+            Ok(proxima_tensor::Executes::CPU),
+            |driver| omega::backend::device_facts(driver, None),
+        )
     }
 
     #[cfg(feature = "gpu")]
@@ -6365,8 +6366,8 @@ impl BackendRuntime {
     }
 
     #[cfg(all(feature = "metal", feature = "metal-output-placement", target_os = "macos"))]
-    pub(super) fn bind_grant(&self) -> proxima_tensor::Executes {
-        proxima_tensor::Executes::CPU
+    pub(super) fn bind_grant(&self) -> Result<proxima_tensor::Executes, omega::backend::BackendError> {
+        Ok(proxima_tensor::Executes::CPU)
     }
 
     pub(crate) fn uses_gpu(&self) -> bool {

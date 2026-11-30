@@ -461,7 +461,7 @@ fn run_attn_fuse_parity_probe(
         roots,
         &omega::bind_plan::BindConfig::new(runtime.numeric_policy, true, &proxima_tensor::bind::LeafFormats::none())
             .with_fused_cached_attention(true),
-        &runtime.bind_grant(),
+        &runtime.bind_grant()?,
     )?
     .resolved;
     let layers = attn_fuse_probe_layers(step, &resolved);
@@ -705,7 +705,7 @@ fn run_attn_fuse_parity_probe(
             named_blocks,
             &resolved,
             runtime.numeric_policy,
-            &runtime.bind_grant(),
+            &runtime.bind_grant()?,
             &metal_unfused_full,
             &metal_fused_full,
             &metal_unfused_logits_full,

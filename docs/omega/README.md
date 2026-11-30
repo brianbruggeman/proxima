@@ -62,7 +62,7 @@ The gaps a reader hits first, plus the ones that affect more than one page. Ever
 | The eleven production specs are not reachable from the CLI (they carry no `[[bind]]`) | `tools/proxima-cli/src/tensor.rs:41-45` |
 | Whisper transcribes end to end through `Model::transcribe`, checked against reference ids and text on one fixture wav; that test covers no other clip or language | `proxima-model-interop/tests/whisper.rs:1216`, `proxima-model-interop/src/families/encoder_decoder_host.rs:687` |
 | FLUX.2 klein runs end to end on Metal only: no CPU end-to-end run, CUDA blocked on a driver mismatch, no wgpu run; S4 onward is open in the spec | `proxima-model-interop/specs/flux2-klein/SPEC.md:3`, [06](./06-diffusion.md) |
-| MLX and Core ML exist but cannot be selected by config | `omega/src/backend.rs:111`, `omega/src/config.rs:298` |
+| MLX and Core ML exist but cannot be selected by config | `omega/src/backend.rs:129`, `omega/src/config.rs:298` |
 | `fit` takes every batch in memory; no streaming loader | `proxima-autograd/src/train.rs:171-178` |
 | Training is a library call; `proximad` has no training route | `tools/proxima-cli/src/tensor_run.rs:94` |
 

@@ -257,6 +257,7 @@ mod configured;
 pub use configured::{
     PlacedPlanOptions, plan_named_with_config, plan_named_with_config_and_placed_inputs,
 };
+pub(crate) use configured::plan_configured_lowered;
 #[macro_use]
 mod execute_and_hazards;
 mod encoded_outputs;

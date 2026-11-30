@@ -78,6 +78,11 @@ pub enum Form {
     /// before the bind runs. A backend without it pairs the blocks it was given with the leading
     /// input nodes and refuses a missing block at its own plan stage.
     BlocksPairedAtBind,
+    /// The planner binds under the caller's numeric policy as given, with the cached-attention
+    /// fusion permission the caller states, and applies the configured dense MMA input layout when
+    /// it renders, not when it binds. A backend without it binds under the layout-applied policy
+    /// and lets the policy's reassociation grant decide cached-attention fusion.
+    CallerKnobsAtBind,
 }
 
 impl Form {
