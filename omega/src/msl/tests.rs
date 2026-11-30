@@ -8149,9 +8149,9 @@ fn cached_softmax_weights_op(attention_rows: u64, cached_key_rows: u64, head_dim
 /// `render_cached_softmax_weights` is deterministic over its `BoundOp`
 /// (`emit_is_deterministic_byte_equal`'s own doc establishes the same
 /// property for the general `emit` entry point) at both the narrow
-/// (`cached_key_rows == 32`, one physical simdgroup, `wide_cooperative_
-/// reduce_width` stays at `SIMD_WIDTH`) and wide (`cached_key_rows == 512`,
-/// `wide_cooperative_reduce_width` widens to 128, the cross-simdgroup
+/// (`cached_key_rows == 32`, one physical simdgroup, the lowered
+/// `reduce_width` stays at `SIMD_WIDTH`) and wide (`cached_key_rows == 512`,
+/// the lowered `reduce_width` widens to 128, the cross-simdgroup
 /// `threadgroup float partials{N}[...]` combine path) shapes -- two
 /// independently constructed `BoundOp`s of the identical shape must render
 /// byte-identical text, and the two shapes must render DIFFERENT text (the
@@ -8162,12 +8162,19 @@ fn cached_softmax_weights_op(attention_rows: u64, cached_key_rows: u64, head_dim
 #[cfg(feature = "metal-wide-cooperative-reduce")]
 #[test]
 fn cached_softmax_weights_render_is_deterministic_and_width_dependent() {
-    let narrow_a = cached_softmax_weights_op(8, 32, 256);
-    let narrow_b = cached_softmax_weights_op(8, 32, 256);
-    let wide_a = cached_softmax_weights_op(8, 512, 256);
-    let wide_b = cached_softmax_weights_op(8, 512, 256);
-
     let knobs = EmitKnobs::default();
+    let lowered_op = |rows, cached| {
+        lowered(
+            &cached_softmax_weights_op(rows, cached, 256),
+            NumericPolicy::bit_exact(),
+            &knobs,
+        )
+    };
+    let narrow_a = lowered_op(8, 32);
+    let narrow_b = lowered_op(8, 32);
+    let wide_a = lowered_op(8, 512);
+    let wide_b = lowered_op(8, 512);
+
     let narrow_text_a = render_cached_softmax_weights(
         &narrow_a,
         "omega_cached_softmax_weights_c32_a8_d256",
@@ -8204,7 +8211,7 @@ fn cached_softmax_weights_render_is_deterministic_and_width_dependent() {
     // threadgroup partials array.
     assert!(narrow_text_a.contains("simd_max(accumulator0)"));
     assert!(!narrow_text_a.contains("threadgroup float partials0"));
-    // wide: `wide_cooperative_reduce_width(512) == 128` -> 4 simdgroups.
+    // wide: the lowered `reduce_width` at 512 is 128 -> 4 simdgroups.
     assert!(wide_text_a.contains("threadgroup float partials0[4]"));
     assert!(wide_text_a.contains("threadgroup float partials1[4]"));
 
@@ -8496,7 +8503,7 @@ mod flat_grid_form {
     /// weight against `[rows, k]` f32 activations. The F16 weight itself takes
     /// the tiled GEMM now (it has a `tiled_decode` description), so this fixture
     /// stands the shape with a BF16 weight, which has none and stays a
-    /// cooperative reduce at `wide_cooperative_reduce_width(k)` lanes.
+    /// cooperative reduce at the lowered `reduce_width` lanes.
     #[cfg(feature = "metal-wide-cooperative-reduce")]
     fn per_layer_projection_op(rows: u32, reduction: u32, features: u32) -> BoundOp {
         let mut program = Vec::new();

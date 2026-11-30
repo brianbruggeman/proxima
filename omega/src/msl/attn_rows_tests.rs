@@ -899,7 +899,9 @@ fn the_k_row_softmax_weights_kernel_folds_the_new_range_in_key_order() {
                 "{cell}: the name carries the row split: {}",
                 kernel.entry
             );
-            let width = wide_cooperative_reduce_width(cached_key_rows);
+            let width = lowered(&op, NumericPolicy::bit_exact(), &EmitKnobs::default())
+                .reduce_width
+                .map_or(SIMD_WIDTH, u64::from);
             assert_eq!(kernel.grid.threadgroup_width, Some(width), "{cell}");
             assert_eq!(kernel.grid.threads, rows * 8 * width, "{cell}");
             for required in [

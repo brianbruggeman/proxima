@@ -288,15 +288,11 @@ pub(super) fn grid_threads_with_schedule(
         // threadgroup_width`'s sibling arm sets `width` as the threadgroup
         // width so this total splits evenly into `attention_rows`
         // threadgroups.
-        BoundOpKind::CachedSoftmaxWeights {
-            cached_key_rows,
-            attention_rows,
-            ..
-        } => checked_product(
+        BoundOpKind::CachedSoftmaxWeights { attention_rows, .. } => checked_product(
             resolved.node,
             [
                 *attention_rows,
-                wide_cooperative_reduce_width(*cached_key_rows),
+                resolved.reduce_width.map_or(SIMD_WIDTH, u64::from),
             ],
         )?,
         BoundOpKind::BlockQuantize { .. } => {

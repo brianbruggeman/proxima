@@ -267,7 +267,8 @@ pub struct BoundOp {
     /// `TreeReduce`, and the device has a tree width and is not serial-only. Written by `lower`;
     /// stale if `extents` change after `lower` ran. `false` is the serial fold, the reference order.
     pub reduce_folds_as_tree: bool,
-    /// Lanes that cooperate on one output of a cooperative reduce, e.g. `Some(32)` on a 32-wide
+    /// Lanes that cooperate on one output of a cooperative reduce, or on one attention row of a
+    /// `CachedSoftmaxWeights` (over its `cached_key_rows`), e.g. `Some(32)` on a 32-wide
     /// subgroup, `Some(256)` where the device widens a long fold. `None` when the op is not a
     /// cooperative reduce or `lower` has not run. Written by `lower`; stale if `extents` change
     /// after `lower` ran.
@@ -784,10 +785,9 @@ pub enum BoundOpKind {
         new_weight_sum: NodeId,
         new_attended: NodeId,
         /// The compiled KV-capacity bucket this op's cached range was bound
-        /// against — the same width-selection input
-        /// `wide_cooperative_reduce_width` (`omega::msl::tiled_gemm_
-        /// cooperative_scan`) reads for the surviving 152/157/162 folds, so
-        /// this kernel's own cooperative width matches theirs exactly.
+        /// against — the reduced length `lower` widens into
+        /// [`BoundOp::reduce_width`], so this kernel's cooperative width is the
+        /// one every cooperative reduce gets from the device's facts.
         cached_key_rows: u64,
         /// `1` for decode; `query_rows` for a K-row verify or prefill chunk
         /// (`metal-attn-split-rows`), one new key per query row. Carried as a

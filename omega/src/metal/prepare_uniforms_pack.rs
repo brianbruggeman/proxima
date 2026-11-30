@@ -1,5 +1,6 @@
 use super::*;
 use crate::bind_plan::Bound;
+use crate::sized::SIMD_WIDTH;
 
 /// Everything [`execute`] needs before touching a device — the same
 /// judgments [`proxima_tensor::cpu::evaluate`]'s own `prepare` makes, rebuilt
@@ -1116,7 +1117,7 @@ pub(super) fn pack_uniforms_into_with_schedule(
             attention_rows,
             ..
         } => {
-            let width = crate::msl::wide_cooperative_reduce_width(*cached_key_rows);
+            let width = bound.reduce_width.map_or(SIMD_WIDTH, u64::from);
             push_i64(scratch, (*attention_rows * width) as i64);
             // Mirrors `render_cached_softmax_weights`'s own runtime-`Uniforms`
             // struct: the loop-bound field appends ONLY when the switch is

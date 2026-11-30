@@ -72,7 +72,7 @@ pub(super) fn render_cached_softmax_weights(
     let cached_key_rows = *cached_key_rows;
     let attention_rows = *attention_rows;
     let head_dim = *head_dim;
-    let width = wide_cooperative_reduce_width(cached_key_rows);
+    let width = resolved.reduce_width.map_or(SIMD_WIDTH, u64::from);
 
     let cached_base = cached_layout.base;
     let cached_stride_key = cached_layout.strides[0];
@@ -299,7 +299,7 @@ fn render_cached_softmax_weights_rows(
     let cached_key_rows = *cached_key_rows;
     let rows_per_query = *attention_rows / *query_rows;
     let head_dim = *head_dim;
-    let width = wide_cooperative_reduce_width(cached_key_rows);
+    let width = resolved.reduce_width.map_or(SIMD_WIDTH, u64::from);
 
     let cached_base = cached_layout.base;
     let [cached_stride_query, cached_stride_key, cached_stride_row] = cached_layout.strides[..]

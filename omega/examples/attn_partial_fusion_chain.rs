@@ -1321,7 +1321,7 @@ kernel void k_softmax_fused(
             .collect();
 
         // `key_width` (152/157's cooperative reduce width) is read from the
-        // REAL dumped grid.txt -- `wide_cooperative_reduce_width` evaluated at
+        // REAL dumped grid.txt -- the lowered `reduce_width` evaluated at
         // this bucket's actual `reduction_total` (32 at bucket 32, 128 at
         // bucket 512, omega/src/msl/tiled_gemm_cooperative_scan.rs:620) --
         // never recomputed independently, so this kernel can never drift onto

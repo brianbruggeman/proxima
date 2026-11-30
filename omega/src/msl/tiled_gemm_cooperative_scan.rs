@@ -2400,11 +2400,8 @@ pub(super) fn tiled_gemm_threadgroup_width_with_schedule(
     // cooperative-reduce width the surviving 152/157/162 production folds
     // use for this same `cached_key_rows` bucket (`BoundOpKind::
     // CachedSoftmaxWeights::cached_key_rows`'s own doc).
-    if let BoundOpKind::CachedSoftmaxWeights {
-        cached_key_rows, ..
-    } = &resolved.kind
-    {
-        return Some(wide_cooperative_reduce_width(*cached_key_rows));
+    if let BoundOpKind::CachedSoftmaxWeights { .. } = &resolved.kind {
+        return Some(resolved.reduce_width.map_or(SIMD_WIDTH, u64::from));
     }
     // `query_groups * SIMD_WIDTH` threads per threadgroup -- one simdgroup
     // per query head sharing this kv_head, cooperatively loading that
@@ -2587,59 +2584,6 @@ pub(super) fn q4k_super_block_tiled(
     packed.len() == 1
         && resolved.operands()[packed[0]].1.stride(reduce_dim) == 1
         && (resolved.extents[reduce_dim as usize] as usize).is_multiple_of(Q4K_BLOCK_ELEMENTS)
-}
-
-/// Cooperative-reduce threadgroup width -- `SIMD_WIDTH` (32) with this
-/// feature off, matching the byte-identical prior behaviour every existing
-/// gate baselines against. With `metal-wide-cooperative-reduce` on, scales
-/// with the reduction extent instead of pinning every cooperative reduce to
-/// one simdgroup regardless of size (the measured defect:
-/// `docs/discipline.md`'s row for this initiative -- a 4096-element
-/// RMS-norm sum launches 32 threads and each lane loops 128 times
-/// serially). `reduction_total / 4` rounded up to the next multiple of
-/// `SIMD_WIDTH`, clamped to `[SIMD_WIDTH,
-/// WIDE_COOPERATIVE_REDUCE_MAX_WIDTH]` -- four elements of serial work per
-/// lane keeps a short reduction (64, 128) from over-launching (more
-/// threadgroup-barrier / partial-fold overhead than the serial work it
-/// removes) while a long one (4096+) saturates the cap. Never applied to
-/// [`q4k_super_block_tiled`]'s arm: that lane math is fixed to `SIMD_WIDTH`
-/// by construction, not a policy choice this scaling could touch.
-///
-/// `WIDE_COOPERATIVE_REDUCE_MAX_WIDTH` is a build-time-configured cap
-/// (`omega-runtime.toml`'s `[wide_cooperative_reduce]` section,
-/// `crate::sized`), NOT a query of the device's real
-/// `maxTotalThreadsPerThreadgroup` -- emission has no device handle
-/// (`crate::sized::SIMD_WIDTH`'s own doc states the same constraint for the
-/// hardware-fixed 32). `crate::metal::dispatch` already clamps
-/// `grid.threadgroup_width` to the pipeline's real cap before dispatching,
-/// so an emit-time cap above the true hardware limit is a wasted grid, not
-/// a correctness hazard -- 256 (8 simdgroups) is conservative against every
-/// Apple GPU family this crate targets.
-/// The pure numeric core of [`cooperative_reduce_width`] -- taking
-/// `reduction_total` directly rather than reading it off a `BoundOp`'s
-/// `extents`, so a caller with no real reduce `BoundOp` to point at
-/// (`crate::metal::prepare_uniforms_pack`'s own `CachedSoftmaxWeights`
-/// uniform packer, which bakes every shape constant at emit time instead of
-/// packing a `Uniforms::reduction_total` field) computes the SAME width
-/// production's real per-node reduce kernels do, so the two can never drift
-/// onto different topologies for the same `reduction_total`.
-/// `cooperative_reduce_width` itself calls straight through to this after
-/// resolving its own `reduction_total` from `reduce_dims`.
-#[cfg(feature = "metal-wide-cooperative-reduce")]
-pub(crate) fn wide_cooperative_reduce_width(reduction_total: u64) -> u64 {
-    crate::epilogue::reduce_block_width(
-        reduction_total,
-        4,
-        SIMD_WIDTH,
-        crate::sized::WIDE_COOPERATIVE_REDUCE_MAX_WIDTH,
-    )
-}
-
-/// Feature off: always `SIMD_WIDTH`, matching [`cooperative_reduce_width`]'s
-/// own feature-off arm -- see that function's doc.
-#[cfg(not(feature = "metal-wide-cooperative-reduce"))]
-pub(crate) fn wide_cooperative_reduce_width(_reduction_total: u64) -> u64 {
-    SIMD_WIDTH
 }
 
 /// Lanes per cooperative-reduce output: the width `lower` wrote onto the op from

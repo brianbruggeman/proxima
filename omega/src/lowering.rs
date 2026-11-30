@@ -216,35 +216,45 @@ pub fn lower(ops: &mut [BoundOp], policy: NumericPolicy, executes: &Executes) {
     }
 }
 
-/// Lanes that cooperate on one output of an admitted `Keep::Reduce` fold: the device's wave
-/// width, widened by [`reduce_block_width`] to one lane per `reduce_elements_per_lane` reduced
-/// elements within the cap the device states for the op's shape (the broadcast cap for a
-/// single-row broadcast-epilogue reduce, the wide cap otherwise). `None` for any other op or a
-/// device that states no wave width.
+/// Lanes that cooperate on one output of an admitted `Keep::Reduce` fold or one attention row of
+/// a `CachedSoftmaxWeights`: the device's wave width, widened by [`reduce_block_width`] to one
+/// lane per `reduce_elements_per_lane` reduced elements (the softmax's `cached_key_rows`) within
+/// the cap the device states for the op's shape (the broadcast cap for a single-row
+/// broadcast-epilogue reduce, the wide cap otherwise). `None` for any other op or a device that
+/// states no wave width.
 fn reduce_width(op: &BoundOp, executes: &Executes, admits: bool) -> Option<u32> {
-    let BoundOpKind::Reduce {
-        keep: Keep::Reduce,
-        output_axes,
-        ..
-    } = &op.kind
-    else {
-        return None;
-    };
-    let wave = executes.wave_width.filter(|_| admits)?;
-    let formats: Vec<Option<Codec>> = op.operand_formats().collect();
-    let cap = if broadcast_reduce_takes_block(op, &formats) {
-        executes.reduce_broadcast_cap
-    } else {
-        executes.reduce_wide_cap
+    let (wave, cap, total) = match &op.kind {
+        BoundOpKind::Reduce {
+            keep: Keep::Reduce,
+            output_axes,
+            ..
+        } => {
+            let wave = executes.wave_width.filter(|_| admits)?;
+            let formats: Vec<Option<Codec>> = op.operand_formats().collect();
+            let cap = if broadcast_reduce_takes_block(op, &formats) {
+                executes.reduce_broadcast_cap
+            } else {
+                executes.reduce_wide_cap
+            };
+            let total: u64 = reduction_dims(op, output_axes)
+                .iter()
+                .map(|dim| op.extents[usize::from(*dim)])
+                .product();
+            (wave, cap, total)
+        }
+        BoundOpKind::CachedSoftmaxWeights {
+            cached_key_rows, ..
+        } => (
+            executes.wave_width?,
+            executes.reduce_wide_cap,
+            *cached_key_rows,
+        ),
+        _ => return None,
     };
     let per_lane = executes.reduce_elements_per_lane.filter(|per| *per > 0);
     let (Some(cap), Some(per_lane)) = (cap, per_lane) else {
         return Some(wave);
     };
-    let total: u64 = reduction_dims(op, output_axes)
-        .iter()
-        .map(|dim| op.extents[usize::from(*dim)])
-        .product();
     let width = reduce_block_width(total, u64::from(per_lane), u64::from(wave), u64::from(cap));
     u32::try_from(width).ok()
 }
@@ -263,7 +273,10 @@ fn reduce_epilogue_unroll(op: &BoundOp, limits: Option<&ReduceLimits>) -> Option
     let unroll = limits
         .and_then(|limits| limits.cooperative_unroll)
         .filter(|unroll| *unroll > 1)?;
-    op.reduce_width.and_then(|_| u32::try_from(unroll).ok())
+    let is_reduce = matches!(op.kind, BoundOpKind::Reduce { .. });
+    op.reduce_width
+        .filter(|_| is_reduce)
+        .and_then(|_| u32::try_from(unroll).ok())
 }
 
 /// Writes `reduce_static_extents` and `reduce_static_unrolled` onto a seeded, ungathered `Reduce`

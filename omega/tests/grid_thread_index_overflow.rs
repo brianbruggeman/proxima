@@ -5,7 +5,7 @@
 //! The shape is gemma4-E2B's `per_layer_model_proj`: an F16 weight
 //! `[8960, 1536]` (the checkpoint's own `per_layer_model_proj.weight`,
 //! `dims [1536, 8960], ggml_type F16`) against `[rows, 1536]` activations,
-//! reduced over the 1536 axis at the 256 lanes `wide_cooperative_reduce_width`
+//! reduced over the 1536 axis at the 256 lanes the lowered `reduce_width`
 //! asks for: `rows * 8960 * 256` threads, which crosses `2^32` at 1873 rows
 //! (1872 rows is 4_294_082_560 threads and still fits).
 //!
