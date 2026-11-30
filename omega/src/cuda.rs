@@ -2307,7 +2307,7 @@ const STAGED_GATHER_TOKEN: &str = "_sg1";
 /// activation, so a module compiled from the shared-activation text is never served for it.
 const STAGED_SLOT_ACTIVATION_TOKEN: &str = "_ss1";
 
-fn scalar_op_expr(op: ScalarOp, args: &[&str]) -> String {
+pub(crate) fn scalar_op_expr(op: ScalarOp, args: &[&str]) -> String {
     match op {
         ScalarOp::Identity => (*args.first().unwrap_or(&"0.0f")).into(),
         ScalarOp::Add => format!("({} + {})", args[0], args[1]),
@@ -3091,7 +3091,7 @@ fn render_elementwise(
 /// `[0, 64, 1, 128]` into a packed address and read only every fourth Q8_0
 /// block. The CPU path first flattens the varying output axes into a row;
 /// CUDA must use the same physical contract.
-fn push_packed_matmul_offset(
+pub(crate) fn push_packed_matmul_offset(
     source: &mut String,
     index: usize,
     layout: &Layout,
@@ -3168,8 +3168,6 @@ fn push_serial_reduce_body(
     target: Target,
     source: &mut String,
     resolved: &BoundOp,
-    reduce_op: ScalarOp,
-    init: ReduceInit,
     output_axes: &[u16],
     reduce_dims: &[u16],
     rank: usize,
@@ -3177,9 +3175,6 @@ fn push_serial_reduce_body(
     output_rank: usize,
     output_rank_len: usize,
     reduce_rank: usize,
-    reduce_rank_len: usize,
-    operand_count: usize,
-    gather_slots: &[Option<usize>],
     quantized: &[Option<Codec>],
     element_type: &str,
     epilogue_body: &ComposedBody,
@@ -3213,73 +3208,16 @@ fn push_serial_reduce_body(
         }
     }
 
-    let (init_expr, seeded_init) = fold_init_tokens(init);
-    source.push_str(&format!("    {element_type} accumulator = {init_expr};\n"));
-    source.push_str(&format!("    bool seeded = {seeded_init};\n"));
-
-    source.push_str("    for (long long r = 0; r < u.reduction_total; r++) {\n");
-    if reduce_rank > 0 {
-        source.push_str(&format!(
-            "        long long reduction_coord[{reduce_rank_len}];\n"
-        ));
-        source.push_str("        long long remaining_r = r;\n");
-        for index in (0..reduce_rank).rev() {
-            source.push_str(&format!(
-                "        reduction_coord[{index}] = remaining_r % u.reduction_extents[{index}]; \
-                 remaining_r /= u.reduction_extents[{index}];\n"
-            ));
-        }
-        for (index, dim) in reduce_dims.iter().enumerate() {
-            source.push_str(&format!(
-                "        full_coord[{dim}] = reduction_coord[{index}];\n"
-            ));
-        }
-    }
-
-    for (index, gather_slot) in gather_slots.iter().enumerate() {
-        if let Some(codec) = quantized[index] {
-            let (_, layout, _, _) = &resolved.operands()[index];
-            push_packed_matmul_offset(source, index, layout, output_axes, resolved, "        ");
-            let _ = codec;
-        } else {
-            source.push_str(&format!(
-                "        long long off{index} = u.operand_base[{index}];\n"
-            ));
-            for dim in 0..rank {
-                source.push_str(&format!(
-                    "        off{index} += full_coord[{dim}] * u.operand_strides[{index}][{dim}];\n"
-                ));
-            }
-        }
-        if let Some(slot) = gather_slot {
-            push_gather_fetch(
-                source,
-                index,
-                *slot,
-                rank,
-                "full_coord",
-                &format!("off{index}"),
-            );
-        }
-    }
-    source.push_str(&format!(
-        "        {element_type} scratch[{}];\n",
-        operand_count.max(1)
-    ));
-    for index in 0..quantized.len() {
-        source.push_str(&format!(
-            "        scratch[{index}] = {};\n",
-            operand_read(target, quantized, index, &format!("off{index}"))
-        ));
-    }
-    let value_expr = push_body_steps(source, resolved.element_body(), "        ", element_type);
-    source.push_str(&format!("        {element_type} value = {value_expr};\n"));
-    let combine_expr = scalar_op_expr(reduce_op, &["accumulator", "value"]);
-    source.push_str(&format!(
-        "        accumulator = seeded ? {combine_expr} : value;\n"
-    ));
-    source.push_str("        seeded = true;\n");
-    source.push_str("    }\n");
+    crate::render::ordered_fold(
+        &Cuda { target },
+        source,
+        resolved,
+        quantized,
+        element_type,
+        "    ",
+        false,
+    )
+    .map_err(|refusal| EmitError::CudaLayoutRefused { refusal })?;
 
     if is_broadcast_epilogue {
         // The reduction produces one value per output coordinate, while the
@@ -4338,7 +4276,6 @@ fn render_reduce(
     let reduce_rank = reduce_dims.len();
     let reduce_rank_len = reduce_rank.max(1);
     let gather_count = gather_count(resolved);
-    let gather_slots = gather_slots(resolved);
     let element_type = type_token(target, resolved.node, resolved.dtype)?;
     let epilogue_operand_count = epilogue_operands.len();
 
@@ -4492,8 +4429,6 @@ fn render_reduce(
             target,
             &mut source,
             resolved,
-            *reduce_op,
-            *init,
             output_axes,
             &reduce_dims,
             rank,
@@ -4501,9 +4436,6 @@ fn render_reduce(
             output_rank,
             output_rank_len,
             reduce_rank,
-            reduce_rank_len,
-            operand_count,
-            &gather_slots,
             quantized,
             element_type,
             epilogue_body,

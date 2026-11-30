@@ -1,0 +1,199 @@
+//! The one ordered reduce fold every backend spells.
+//!
+//! Teaching pointer: the sequence is the lowered op read straight through: the accumulator at the
+//! fold's own init, one loop over the flat reduction index, the reduction-coordinate decode, one
+//! offset per operand (plus a gather fetch where the operand gathers), a scratch row of operand
+//! reads, the body steps, and the accumulate `seeded ? combine(acc, v) : v`. A [`Dialect`] only
+//! spells the tokens (`docs/omega/08-the-ir.md`, section 6).
+
+use alloc::format;
+use alloc::string::String;
+
+use proxima_numeric::DType;
+use proxima_tensor::{BoundOp, BoundOpKind, ReduceInit};
+
+use super::dialect::Dialect;
+use super::hardware::HardwareScalar;
+use super::refusal::Refusal;
+use crate::lowering::{Codec, gather_slots, reduction_dims};
+
+/// The row of `dialect` the accumulator format `accumulator` equals, field by field; `None` when
+/// `accumulator` is not a float layout or the dialect spells no such row.
+#[must_use]
+pub fn accumulator_row<D: Dialect>(dialect: &D, accumulator: DType) -> Option<HardwareScalar> {
+    let DType::Layout(layout) = accumulator else {
+        return None;
+    };
+    HardwareScalar::of(dialect, &layout)
+}
+
+/// The reduction of `resolved` walked in index order by one thread, appended to `source` at
+/// `indent`: `accumulator` starts at the op's own [`ReduceInit`] and each element folds in after
+/// the previous one. `full_coord` must already hold the output coordinates. `narrow` decodes the
+/// reduction coordinate in 32 bits.
+///
+/// # Errors
+/// [`Refusal::NotAReduce`] for any other op, else [`Refusal::NoSpelling`] naming the first token
+/// the dialect does not spell.
+pub fn ordered_fold<D: Dialect>(
+    dialect: &D,
+    source: &mut String,
+    resolved: &BoundOp,
+    quantized: &[Option<Codec>],
+    element_type: &str,
+    indent: &str,
+    narrow: bool,
+) -> Result<(), Refusal> {
+    let BoundOpKind::Reduce {
+        reduce_op,
+        init,
+        output_axes,
+        accumulator,
+        ..
+    } = &resolved.kind
+    else {
+        return Err(Refusal::NotAReduce);
+    };
+    let index = dialect.index().ok_or(Refusal::NoSpelling("index"))?;
+    let rank = resolved.extents.len();
+    let reduce_dims = reduction_dims(resolved, output_axes);
+    let reduce_rank = reduce_dims.len();
+    let operand_count = resolved.operands().len();
+    let body_indent = format!("{indent}    ");
+    let init_expr = dialect
+        .fold_init(*init, *accumulator)
+        .ok_or(Refusal::NoSpelling("fold init"))?;
+    let seeded = if matches!(init, ReduceInit::FirstElement) {
+        "false"
+    } else {
+        "true"
+    };
+    source.push_str(&format!(
+        "{indent}{}\n",
+        dialect.variable(element_type, "accumulator", &init_expr)
+    ));
+    source.push_str(&format!(
+        "{indent}{}\n",
+        dialect.variable("bool", "seeded", seeded)
+    ));
+    let head = dialect
+        .counted_loop("r", "u.reduction_total")
+        .ok_or(Refusal::NoSpelling("counted loop"))?;
+    source.push_str(&format!("{indent}{head}\n"));
+    if reduce_rank > 0 {
+        push_reduction_decode(dialect, source, &index, &reduce_dims, &body_indent, narrow)?;
+    }
+    let slots = gather_slots(resolved);
+    for (position, slot) in slots.iter().enumerate() {
+        let offset = format!("off{position}");
+        match dialect.fold_offset(resolved, quantized, position, output_axes, &body_indent) {
+            Some(text) => source.push_str(&text),
+            None => {
+                let base = format!("u.operand_base[{position}]");
+                source.push_str(&format!(
+                    "{body_indent}{}\n",
+                    dialect.variable(&index, &offset, &base)
+                ));
+                for dim in 0..rank {
+                    source.push_str(&format!(
+                        "{body_indent}{offset} += full_coord[{dim}] * u.operand_strides[{position}][{dim}];\n"
+                    ));
+                }
+            }
+        }
+        if let Some(slot) = slot {
+            source.push_str(
+                &dialect
+                    .gather_fetch(position, *slot, rank, "full_coord", &offset)
+                    .ok_or(Refusal::NoSpelling("gather fetch"))?,
+            );
+        }
+    }
+    let scratch = dialect
+        .local_array(element_type, "scratch", &[operand_count.max(1)])
+        .ok_or(Refusal::NoSpelling("array"))?;
+    source.push_str(&format!("{body_indent}{scratch}\n"));
+    for position in 0..operand_count {
+        let offset = format!("off{position}");
+        if let Some(setup) = dialect.operand_setup(quantized, position, &offset, &body_indent) {
+            source.push_str(&setup);
+        }
+        let read = dialect
+            .fold_read(quantized, position, &offset, element_type)
+            .ok_or(Refusal::NoSpelling("operand read"))?;
+        source.push_str(&format!("{body_indent}scratch[{position}] = {read};\n"));
+    }
+    let result = dialect
+        .body_steps(source, resolved.element_body(), &body_indent, element_type)
+        .ok_or(Refusal::NoSpelling("body steps"))?;
+    source.push_str(&format!(
+        "{body_indent}{}\n",
+        dialect.declare(element_type, "value", &result)
+    ));
+    let combine = dialect
+        .scalar_op(*reduce_op, &["accumulator", "value"])
+        .ok_or(Refusal::NoSpelling("scalar op"))?;
+    source.push_str(&format!(
+        "{body_indent}accumulator = {};\n",
+        dialect.select("seeded", &combine, "value")
+    ));
+    source.push_str(&format!("{body_indent}seeded = true;\n"));
+    source.push_str(&format!("{indent}}}\n"));
+    Ok(())
+}
+
+/// Write `reduction_coord` from the flat index `r`, innermost reduced axis first, then each
+/// reduced dim of `full_coord` from it.
+fn push_reduction_decode<D: Dialect>(
+    dialect: &D,
+    source: &mut String,
+    index: &str,
+    reduce_dims: &[u16],
+    indent: &str,
+    narrow: bool,
+) -> Result<(), Refusal> {
+    let reduce_rank = reduce_dims.len();
+    let coord = dialect
+        .local_array(index, "reduction_coord", &[reduce_rank])
+        .ok_or(Refusal::NoSpelling("array"))?;
+    source.push_str(&format!("{indent}{coord}\n"));
+    let walks_outermost = dialect.decodes_outermost_axis();
+    if reduce_rank > 1 || walks_outermost {
+        source.push_str(&format!(
+            "{indent}{}\n",
+            dialect.variable(index, "remaining_r", "r")
+        ));
+    }
+    let lowest = usize::from(!walks_outermost);
+    for axis in (lowest..reduce_rank).rev() {
+        let extent = format!("u.reduction_extents[{axis}]");
+        let target = format!("reduction_coord[{axis}]");
+        if narrow {
+            let word = dialect
+                .unsigned(4)
+                .ok_or(Refusal::NoSpelling("coordinate type"))?;
+            let remaining = dialect.cast(&word, "remaining_r");
+            let divisor = dialect.cast(&word, &extent);
+            let rest = dialect.cast(index, &format!("({remaining} % {divisor})"));
+            let quotient = dialect.cast(index, &format!("({remaining} / {divisor})"));
+            source.push_str(&format!(
+                "{indent}{target} = {rest}; remaining_r = {quotient};\n"
+            ));
+        } else {
+            let divide = dialect.divide_assign("remaining_r", &extent);
+            source.push_str(&format!(
+                "{indent}{target} = remaining_r % {extent}; {divide};\n"
+            ));
+        }
+    }
+    if !walks_outermost {
+        let outermost = if reduce_rank > 1 { "remaining_r" } else { "r" };
+        source.push_str(&format!("{indent}reduction_coord[0] = {outermost};\n"));
+    }
+    for (position, dim) in reduce_dims.iter().enumerate() {
+        source.push_str(&format!(
+            "{indent}full_coord[{dim}] = reduction_coord[{position}];\n"
+        ));
+    }
+    Ok(())
+}

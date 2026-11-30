@@ -147,7 +147,7 @@ pub fn elementwise<D: Dialect>(
     source.push_str(&format!("    {scratch}\n"));
     for (position, codec) in quantized.iter().enumerate() {
         let offset = format!("off{position}");
-        if let Some(setup) = dialect.operand_setup(quantized, position, &offset) {
+        if let Some(setup) = dialect.operand_setup(quantized, position, &offset, "    ") {
             source.push_str(&setup);
         }
         let read = dialect

@@ -77,6 +77,20 @@ impl HardwareScalar {
         HARDWARE[self.index()]
     }
 
+    /// The code of positive infinity in this row: every exponent bit set over a zero mantissa.
+    #[must_use]
+    pub fn infinity_bits(self) -> u64 {
+        let layout = self.layout();
+        ((1u64 << layout.exponent_bits) - 1) << layout.mantissa_bits
+    }
+
+    /// The code of negative infinity in this row: [`HardwareScalar::infinity_bits`] with the sign
+    /// bit set.
+    #[must_use]
+    pub fn negative_infinity_bits(self) -> u64 {
+        self.infinity_bits() | (1u64 << (self.layout().width() - 1))
+    }
+
     /// Bytes one element occupies.
     #[must_use]
     pub fn bytes(self) -> u8 {

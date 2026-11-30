@@ -14,6 +14,7 @@ mod dot;
 mod elementwise;
 mod hardware;
 mod layout;
+mod reduce;
 mod refusal;
 
 #[cfg(all(
@@ -41,4 +42,5 @@ pub use elementwise::elementwise;
 pub(crate) use hardware::HARDWARE_COUNT;
 pub use hardware::{HardwareScalar, hardware_facts};
 pub use layout::{load, store, store_nan_branch, unpack};
+pub use reduce::{accumulator_row, ordered_fold};
 pub use refusal::Refusal;

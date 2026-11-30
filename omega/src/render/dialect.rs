@@ -10,7 +10,8 @@ use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 
-use proxima_tensor::ComposedBody;
+use proxima_numeric::DType;
+use proxima_tensor::{BoundOp, ComposedBody, ReduceInit, ScalarOp};
 
 use super::hardware::HardwareScalar;
 use crate::lowering::Codec;
@@ -30,8 +31,9 @@ pub enum Intrinsic {
 /// The target-language spelling of the render steps: the per-machine spelling every backend
 /// lowering is meant to be, with machines differing in facts and not in code.
 ///
-/// Not there yet: spelling a [`ScalarOp`](proxima_tensor::op::ScalarOp) is not a method here, so
-/// each backend still writes it itself (`docs/omega/08-the-ir.md`, section 6).
+/// A [`ScalarOp`] is spelled by [`Dialect::scalar_op`] once a dialect has moved to the shared
+/// reduce fold; the paths that have not still call their own table (`docs/omega/08-the-ir.md`,
+/// section 6).
 pub trait Dialect {
     /// The type name of a hardware scalar, or `None` when the dialect does not spell that row.
     fn scalar(&self, scalar: HardwareScalar) -> Option<Cow<'static, str>>;
@@ -166,8 +168,50 @@ pub trait Dialect {
         _quantized: &[Option<Codec>],
         _index: usize,
         _offset: &str,
+        _indent: &str,
     ) -> Option<String> {
         None
+    }
+    /// `op` applied to `args` as one expression, or `None` when the dialect has not moved to the
+    /// shared reduce fold ([`crate::render::ordered_fold`]).
+    fn scalar_op(&self, _op: ScalarOp, _args: &[&str]) -> Option<String> {
+        None
+    }
+    /// The expression a fold starts its accumulator at, a literal of the row `accumulator` equals
+    /// through [`Dialect::literal`]; `None` when the dialect has no row for `accumulator`.
+    fn fold_init(&self, _init: ReduceInit, _accumulator: DType) -> Option<String> {
+        None
+    }
+    /// The head of a counted loop over `counter` from zero to `bound`, through its opening brace.
+    fn counted_loop(&self, _counter: &str, _bound: &str) -> Option<String> {
+        None
+    }
+    /// True when the dialect decodes the outermost reduction axis by the same modulo as the rest,
+    /// and not by taking what is left of the flat index.
+    fn decodes_outermost_axis(&self) -> bool {
+        false
+    }
+    /// The statements that set operand `index`'s offset `off{index}` when a plain stride walk over
+    /// `full_coord` is not it, each indented by `indent` and newline terminated.
+    fn fold_offset(
+        &self,
+        _resolved: &BoundOp,
+        _quantized: &[Option<Codec>],
+        _index: usize,
+        _output_axes: &[u16],
+        _indent: &str,
+    ) -> Option<String> {
+        None
+    }
+    /// The expression a fold reads operand `index` at `offset` with, in `element_type`.
+    fn fold_read(
+        &self,
+        quantized: &[Option<Codec>],
+        index: usize,
+        offset: &str,
+        element_type: &str,
+    ) -> Option<String> {
+        self.operand_read(quantized, index, offset, element_type)
     }
     /// The element type of the buffer a packed operand binds as.
     fn packed_buffer_element(&self) -> Option<Cow<'static, str>> {

@@ -28,4 +28,7 @@ pub enum Refusal {
     /// The dialect does not spell this token of a shared kernel body.
     #[error("the dialect does not spell the {0}")]
     NoSpelling(&'static str),
+    /// The shared reduce fold was asked to render an op that is not a reduce.
+    #[error("the op is not a reduce")]
+    NotAReduce,
 }

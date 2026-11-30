@@ -105,9 +105,7 @@ use crate::backend::wgpu::dialect::Wgsl;
 use crate::error::EmitError;
 use crate::grid::checked_product;
 use crate::identity::{op_token, reduce_epilogue_is_identity};
-use crate::lowering::{
-    Binding, Codec, dispatch_bindings, gather_count, gather_slots, reduction_dims,
-};
+use crate::lowering::{Binding, Codec, dispatch_bindings, gather_count, reduction_dims};
 use crate::render::{self, Dialect, HardwareScalar, Refusal};
 
 /// Threads per workgroup every v1 WGSL kernel dispatches with. See
@@ -614,7 +612,7 @@ fn proxima_erf(x: f32) -> f32 {
 }
 ";
 
-fn scalar_op_expr(op: ScalarOp, args: &[&str]) -> String {
+pub(crate) fn scalar_op_expr(op: ScalarOp, args: &[&str]) -> String {
     match op {
         ScalarOp::Identity => (*args.first().unwrap_or(&"0.0")).into(),
         ScalarOp::Add => format!("({} + {})", args[0], args[1]),
@@ -1260,8 +1258,6 @@ fn render_reduce(
     quantized: &[Option<Codec>],
 ) -> Result<String, EmitError> {
     let BoundOpKind::Reduce {
-        reduce_op,
-        init,
         output_axes,
         epilogue_body,
         epilogue_operands,
@@ -1299,7 +1295,6 @@ fn render_reduce(
     let reduce_rank = reduce_dims.len();
     let reduce_rank_len = reduce_rank.max(1);
     let gather_total = gather_count(resolved);
-    let slots = gather_slots(resolved);
     let epilogue_operand_count = epilogue_operands.len();
 
     let mut uniforms = String::new();
@@ -1364,81 +1359,16 @@ fn render_reduce(
         }
     }
 
-    let (init_expr, seeded_init) = fold_init_tokens(*init);
-    source.push_str(&format!(
-        "    var accumulator: {element_type} = {init_expr};\n"
-    ));
-    source.push_str(&format!("    var seeded: bool = {seeded_init};\n"));
-
-    source.push_str("    for (var r: i32 = 0; r < u.reduction_total; r = r + 1) {\n");
-    if reduce_rank > 0 {
-        source.push_str(&format!(
-            "        var reduction_coord: array<i32, {reduce_rank_len}>;\n"
-        ));
-        source.push_str("        var remaining_r: i32 = r;\n");
-        for index in (0..reduce_rank).rev() {
-            source.push_str(&format!(
-                "        reduction_coord[{index}] = remaining_r % u.reduction_extents[{index}]; \
-                 remaining_r = remaining_r / u.reduction_extents[{index}];\n"
-            ));
-        }
-        for (index, dim) in reduce_dims.iter().enumerate() {
-            source.push_str(&format!(
-                "        full_coord[{dim}] = reduction_coord[{index}];\n"
-            ));
-        }
-    }
-
-    for (index, gather_slot) in slots.iter().enumerate() {
-        source.push_str(&format!(
-            "        var off{index}: i32 = u.operand_base[{index}];\n"
-        ));
-        for dim in 0..rank {
-            source.push_str(&format!(
-                "        off{index} += full_coord[{dim}] * u.operand_strides[{index}][{dim}];\n"
-            ));
-        }
-        if let Some(slot) = gather_slot {
-            push_gather_fetch(
-                &mut source,
-                index,
-                *slot,
-                rank,
-                "full_coord",
-                &format!("off{index}"),
-            );
-        }
-    }
-    source.push_str(&format!(
-        "        var scratch: array<{element_type}, {}>;\n",
-        operand_count.max(1)
-    ));
-    for index in 0..operand_count {
-        let codec = quantized.get(index).copied().flatten();
-        let offset_expr = if codec.is_some() {
-            push_packed_physical_offset(&mut source, "        ", index)
-        } else {
-            format!("off{index}")
-        };
-        let expr = wgsl_operand_read(index, &offset_expr, codec);
-        let read = read_cast(element_type, &expr);
-        source.push_str(&format!("        scratch[{index}] = {read};\n"));
-    }
-    let value_expr = push_body_steps(
+    render::ordered_fold(
+        &Wgsl::with_narrow_float(true),
         &mut source,
-        resolved.element_body(),
-        "        ",
+        resolved,
+        quantized,
         element_type,
-    );
-    source.push_str(&format!(
-        "        let value: {element_type} = {value_expr};\n"
-    ));
-    let combine_expr = scalar_op_expr(*reduce_op, &["accumulator", "value"]);
-    source.push_str(&format!(
-        "        accumulator = select(value, {combine_expr}, seeded);\n"
-    ));
-    source.push_str("        seeded = true;\n");
-    source.push_str("    }\n");
+        "    ",
+        false,
+    )
+    .map_err(|refusal| EmitError::WgslLayoutRefused { refusal })?;
 
     source.push_str("    var out_offset: i32 = u.out_base;\n");
     for dim in 0..rank {

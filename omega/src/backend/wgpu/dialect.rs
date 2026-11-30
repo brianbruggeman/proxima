@@ -10,13 +10,14 @@ use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 
-use proxima_tensor::ComposedBody;
+use proxima_numeric::DType;
+use proxima_tensor::{ComposedBody, ReduceInit, ScalarOp};
 
 use crate::lowering::Codec;
-use crate::render::{Dialect, HARDWARE_COUNT, HardwareScalar, Intrinsic};
+use crate::render::{Dialect, HARDWARE_COUNT, HardwareScalar, Intrinsic, accumulator_row};
 use crate::wgsl::{
     kernel_signature, push_bindings, push_body_steps, push_gather_fetch,
-    push_packed_physical_offset, read_cast, wgsl_operand_read, write_cast,
+    push_packed_physical_offset, read_cast, scalar_op_expr, wgsl_operand_read, write_cast,
 };
 
 /// The width in bits of the one float and the integers WGSL computes in.
@@ -248,10 +249,11 @@ impl Dialect for Wgsl {
         quantized: &[Option<Codec>],
         index: usize,
         _offset: &str,
+        indent: &str,
     ) -> Option<String> {
         quantized.get(index).copied().flatten()?;
         let mut source = String::new();
-        let _ = push_packed_physical_offset(&mut source, "    ", index);
+        let _ = push_packed_physical_offset(&mut source, indent, index);
         Some(source)
     }
 
@@ -287,6 +289,48 @@ impl Dialect for Wgsl {
             "    out[gid] = {};\n",
             write_cast(element_type, value)
         ))
+    }
+
+    fn scalar_op(&self, op: ScalarOp, args: &[&str]) -> Option<String> {
+        Some(scalar_op_expr(op, args))
+    }
+
+    fn fold_init(&self, init: ReduceInit, accumulator: DType) -> Option<String> {
+        let row = accumulator_row(self, accumulator)?;
+        let infinity = |bits: u64| self.to_scalar(row, &format!("0x{bits:x}u"));
+        match init {
+            ReduceInit::Zero | ReduceInit::FirstElement => Some(self.literal(row, "0.0")),
+            ReduceInit::One => Some(self.literal(row, "1.0")),
+            ReduceInit::NegativeInfinity => infinity(row.negative_infinity_bits()),
+            ReduceInit::PositiveInfinity => infinity(row.infinity_bits()),
+        }
+    }
+
+    fn counted_loop(&self, counter: &str, bound: &str) -> Option<String> {
+        let index = self.index()?;
+        Some(format!(
+            "for (var {counter}: {index} = 0; {counter} < {bound}; {counter} = {counter} + 1) {{"
+        ))
+    }
+
+    fn decodes_outermost_axis(&self) -> bool {
+        true
+    }
+
+    fn fold_read(
+        &self,
+        quantized: &[Option<Codec>],
+        index: usize,
+        offset: &str,
+        element_type: &str,
+    ) -> Option<String> {
+        match quantized.get(index).copied().flatten() {
+            None => Some(read_cast(
+                element_type,
+                &wgsl_operand_read(index, offset, None),
+            )),
+            Some(_) => self.operand_read(quantized, index, offset, element_type),
+        }
     }
 
     fn end(&self) -> Option<String> {

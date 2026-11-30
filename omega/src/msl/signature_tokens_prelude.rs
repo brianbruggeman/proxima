@@ -649,27 +649,7 @@ pub(super) fn entry_name_with_schedule(
 }
 
 pub(super) fn scalar_op_expr(op: ScalarOp, args: &[&str]) -> String {
-    match op {
-        ScalarOp::Identity => (*args.first().unwrap_or(&"0.0f")).into(),
-        ScalarOp::Add => format!("({} + {})", args[0], args[1]),
-        ScalarOp::Subtract => format!("({} - {})", args[0], args[1]),
-        ScalarOp::Multiply => format!("({} * {})", args[0], args[1]),
-        ScalarOp::Divide => format!("({} / {})", args[0], args[1]),
-        ScalarOp::Maximum => format!("max({}, {})", args[0], args[1]),
-        ScalarOp::Minimum => format!("min({}, {})", args[0], args[1]),
-        ScalarOp::Negate => format!("(-{})", args[0]),
-        ScalarOp::Reciprocal => format!("(1.0f / {})", args[0]),
-        ScalarOp::Exponential => format!("exp({})", args[0]),
-        ScalarOp::Logarithm => format!("log({})", args[0]),
-        ScalarOp::SquareRoot => format!("sqrt({})", args[0]),
-        // metal's tanh = (exp(2x)-1)/(exp(2x)+1) overflows to NaN past |x| ~ 45;
-        // clamp first since tanh saturates to +-1.0 at f32 precision well inside +-20
-        ScalarOp::Tanh => format!("tanh(clamp({}, -20.0f, 20.0f))", args[0]),
-        ScalarOp::Erf => format!("proxima_erf({})", args[0]),
-        ScalarOp::Greater => format!("(({} > {}) ? 1.0f : 0.0f)", args[0], args[1]),
-        ScalarOp::Equal => format!("((fabs({} - {}) == 0.0f) ? 1.0f : 0.0f)", args[0], args[1]),
-        ScalarOp::Select => format!("(({} != 0.0f) ? {} : {})", args[0], args[1], args[2]),
-    }
+    Msl.scalar_op(op, args).unwrap_or_default()
 }
 
 /// `(init expression, seeded-from-the-start)`. `FirstElement` mirrors

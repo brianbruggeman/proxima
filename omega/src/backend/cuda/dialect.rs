@@ -10,16 +10,18 @@ use alloc::borrow::Cow;
 use alloc::format;
 use alloc::string::String;
 
-use proxima_tensor::ComposedBody;
+use proxima_numeric::DType;
+use proxima_tensor::{BoundOp, ComposedBody, ReduceInit, ScalarOp};
 
 use crate::cuda::target::Target;
 use crate::cuda::{
     card_c_integer, operand_read, push_body_steps, push_gather_fetch, push_kernel_entry,
+    push_packed_matmul_offset, scalar_op_expr,
 };
 use crate::lowering::Codec;
 use crate::msl::dialect::Msl;
 use crate::msl::layout_render::SCALAR_SPELLINGS;
-use crate::render::{Dialect, HardwareScalar, Intrinsic};
+use crate::render::{Dialect, HardwareScalar, Intrinsic, accumulator_row};
 
 /// The type of CUDA's 16-bit float, which both card-C languages spell the same.
 const HALF_TYPE: &str = "__half";
@@ -275,6 +277,53 @@ impl Dialect for Cuda {
 
     fn store(&self, value: &str, _element_type: &str) -> Option<String> {
         Some(format!("    out[gid] = {value};\n"))
+    }
+
+    fn scalar_op(&self, op: ScalarOp, args: &[&str]) -> Option<String> {
+        Some(scalar_op_expr(op, args))
+    }
+
+    fn fold_init(&self, init: ReduceInit, accumulator: DType) -> Option<String> {
+        let row = accumulator_row(self, accumulator)?;
+        let infinity = |sign: &str, bits: u64| {
+            let value = format!("{sign}__int_as_float(0x{bits:x})");
+            match row == self.word() {
+                true => Some(value),
+                false => Some(self.cast(self.token(row)?, &value)),
+            }
+        };
+        match init {
+            ReduceInit::Zero | ReduceInit::FirstElement => Some(self.literal(row, "0.0")),
+            ReduceInit::One => Some(self.literal(row, "1.0")),
+            ReduceInit::NegativeInfinity => infinity("-", row.infinity_bits()),
+            ReduceInit::PositiveInfinity => infinity("", row.infinity_bits()),
+        }
+    }
+
+    fn counted_loop(&self, counter: &str, bound: &str) -> Option<String> {
+        let index = self.index()?;
+        Some(format!(
+            "for ({index} {counter} = 0; {counter} < {bound}; {counter}++) {{"
+        ))
+    }
+
+    fn decodes_outermost_axis(&self) -> bool {
+        true
+    }
+
+    fn fold_offset(
+        &self,
+        resolved: &BoundOp,
+        quantized: &[Option<Codec>],
+        index: usize,
+        output_axes: &[u16],
+        indent: &str,
+    ) -> Option<String> {
+        quantized.get(index).copied().flatten()?;
+        let (_, layout, _, _) = resolved.operands().get(index)?;
+        let mut source = String::new();
+        push_packed_matmul_offset(&mut source, index, layout, output_axes, resolved, indent);
+        Some(source)
     }
 
     fn end(&self) -> Option<String> {
