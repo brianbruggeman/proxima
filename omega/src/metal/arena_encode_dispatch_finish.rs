@@ -2174,24 +2174,28 @@ struct CapturedPrepass {
 
 #[cfg(feature = "instrument")]
 impl CapturedPrepass {
-    fn dispatch_passes(&self, encoder: &ProtocolObject<dyn MTLComputeCommandEncoder>) {
-        self.dispatch_passes_barriered(encoder, false);
+    fn dispatch_passes(
+        &self,
+        encoder: &ProtocolObject<dyn MTLComputeCommandEncoder>,
+    ) -> Result<(), MetalError> {
+        self.dispatch_passes_barriered(encoder, false)
     }
 
     fn dispatch_passes_barriered(
         &self,
         encoder: &ProtocolObject<dyn MTLComputeCommandEncoder>,
         barrier_between: bool,
-    ) {
+    ) -> Result<(), MetalError> {
         encoder.setComputePipelineState(&self.pipeline);
-        dispatch(encoder, &self.pipeline, self.grid);
+        dispatch(encoder, &self.pipeline, self.grid, "route_prepass")?;
         if let Some(place) = &self.place {
             if barrier_between {
                 encoder.memoryBarrierWithScope(MTLBarrierScope::Buffers);
             }
             encoder.setComputePipelineState(place);
-            dispatch(encoder, place, self.grid);
+            dispatch(encoder, place, self.grid, "route_prepass_place")?;
         }
+        Ok(())
     }
 }
 
@@ -2206,20 +2210,22 @@ struct DispatchShape {
     dynamic_bytes: usize,
 }
 
-/// The launch shape [`dispatch`] picks, without launching; `None` for an empty grid.
+/// The launch shape [`dispatch`] picks, without launching; `None` for an empty grid, and the same
+/// error [`dispatch`] returns for a pinned width past the pipeline's limit.
 #[cfg(feature = "instrument")]
 fn dispatch_shape(
     pipeline: &ProtocolObject<dyn MTLComputePipelineState>,
     grid: GridSpec,
-) -> Option<DispatchShape> {
+    kernel: &str,
+) -> Result<Option<DispatchShape>, MetalError> {
     // dispatch-layer assertion for non-op callers (prepass, merge, chunk audit); op-level skips use `BoundOp::launches`.
     if grid.threads == 0 {
-        return None;
+        return Ok(None);
     }
     let max_threadgroup = pipeline.maxTotalThreadsPerThreadgroup();
     if let Some(grid2d) = grid.grid2d {
         let grid2d = crate::msl::fit_flat_width(grid2d, max_threadgroup as u64);
-        return Some(DispatchShape {
+        return Ok(Some(DispatchShape {
             by_threadgroups: true,
             extent: MTLSize {
                 width: grid2d.threadgroups_x as usize,
@@ -2232,13 +2238,13 @@ fn dispatch_shape(
                 depth: 1,
             },
             dynamic_bytes: grid2d.threadgroup_bytes as usize,
-        });
+        }));
     }
     let width = match grid.threadgroup_width {
-        Some(width) => (width as usize).min(max_threadgroup).max(1),
+        Some(width) => pinned_threadgroup_width(kernel, pipeline, width)?,
         None => (grid.threads as usize).min(max_threadgroup).max(1),
     };
-    Some(DispatchShape {
+    Ok(Some(DispatchShape {
         by_threadgroups: false,
         extent: MTLSize {
             width: grid.threads as usize,
@@ -2251,7 +2257,7 @@ fn dispatch_shape(
             depth: 1,
         },
         dynamic_bytes: 0,
-    })
+    }))
 }
 
 /// [`dispatch`] with the shape taken from `shape_pipeline` but launched on
@@ -2265,9 +2271,10 @@ fn dispatch_floor(
     grid: GridSpec,
     dynamic_memory: bool,
     one_threadgroup: bool,
-) {
-    let Some(shape) = dispatch_shape(shape_pipeline, grid) else {
-        return;
+    kernel: &str,
+) -> Result<(), MetalError> {
+    let Some(shape) = dispatch_shape(shape_pipeline, grid, kernel)? else {
+        return Ok(());
     };
     if shape.by_threadgroups {
         let groups = if one_threadgroup {
@@ -2296,6 +2303,7 @@ fn dispatch_floor(
         };
         encoder.dispatchThreads_threadsPerThreadgroup(extent, shape.threads);
     }
+    Ok(())
 }
 
 /// An empty kernel's pipeline state and the static threadgroup bytes it kept.
@@ -2339,7 +2347,7 @@ fn floor_pipeline_for(
         record.pipeline.staticThreadgroupMemoryLength()
     };
     let dynamic = !minimal_bindings
-        && dispatch_shape(&record.pipeline, record.grid)
+        && dispatch_shape(&record.pipeline, record.grid, &record.entry)?
             .is_some_and(|shape| shape.dynamic_bytes > 0);
     let parameters: String = indices
         .iter()
@@ -3101,15 +3109,23 @@ impl CapturedDispatch {
                 unsafe { encoder.setBuffer_offset_atIndex(Some(&fault), 0, index) };
             }
             if let Some(prepass) = &self.prepass {
-                prepass.dispatch_passes(&encoder);
+                prepass
+                    .dispatch_passes(&encoder)
+                    .inspect_err(|_| encoder.endEncoding())?;
                 encoder.setComputePipelineState(&self.pipeline);
             }
             match (&arguments, indirect_offset) {
-                (Some((buffer, base)), Some(offset)) => {
-                    dispatch_indirect(&encoder, &self.pipeline, self.grid, buffer, base + offset);
-                }
-                _ => dispatch(&encoder, &self.pipeline, self.grid),
+                (Some((buffer, base)), Some(offset)) => dispatch_indirect(
+                    &encoder,
+                    &self.pipeline,
+                    self.grid,
+                    buffer,
+                    base + offset,
+                    &self.entry,
+                ),
+                _ => dispatch(&encoder, &self.pipeline, self.grid, &self.entry),
             }
+            .inspect_err(|_| encoder.endEncoding())?;
         }
         encoder.endEncoding();
         command_buffer.commit();
@@ -3212,13 +3228,24 @@ impl CapturedDispatch {
                 unsafe { encoder.setBuffer_offset_atIndex(Some(&fault), 0, index) };
             }
             if empty_kernels {
-                dispatch_floor(&encoder, &record.pipeline, record.grid, true, false);
+                dispatch_floor(
+                    &encoder,
+                    &record.pipeline,
+                    record.grid,
+                    true,
+                    false,
+                    &record.entry,
+                )
+                .inspect_err(|_| encoder.endEncoding())?;
             } else {
                 if let Some(prepass) = &record.prepass {
-                    prepass.dispatch_passes(&encoder);
+                    prepass
+                        .dispatch_passes(&encoder)
+                        .inspect_err(|_| encoder.endEncoding())?;
                     encoder.setComputePipelineState(&record.pipeline);
                 }
-                dispatch(&encoder, &record.pipeline, record.grid);
+                dispatch(&encoder, &record.pipeline, record.grid, &record.entry)
+                    .inspect_err(|_| encoder.endEncoding())?;
             }
             encoder.endEncoding();
         }
@@ -3424,10 +3451,10 @@ impl CapturedDispatch {
     }
 
     /// Threadgroups this dispatch launches, the route prepass passes not
-    /// counted.
+    /// counted; `0` for an empty grid or a pinned width [`dispatch`] refuses.
     #[must_use]
     pub fn threadgroup_count(&self) -> u64 {
-        let Some(shape) = dispatch_shape(&self.pipeline, self.grid) else {
+        let Ok(Some(shape)) = dispatch_shape(&self.pipeline, self.grid, &self.entry) else {
             return 0;
         };
         if shape.by_threadgroups {
@@ -3437,10 +3464,14 @@ impl CapturedDispatch {
         }
     }
 
-    /// Dynamic threadgroup memory length the launch sets, `0` when it sets none.
+    /// Dynamic threadgroup memory length the launch sets, `0` when it sets none or [`dispatch`]
+    /// refuses the launch.
     #[must_use]
     pub fn dynamic_threadgroup_bytes(&self) -> usize {
-        dispatch_shape(&self.pipeline, self.grid).map_or(0, |shape| shape.dynamic_bytes)
+        match dispatch_shape(&self.pipeline, self.grid, &self.entry) {
+            Ok(Some(shape)) => shape.dynamic_bytes,
+            _ => 0,
+        }
     }
 
     /// Address of this dispatch's pipeline state, the identity two dispatches
@@ -3514,7 +3545,9 @@ impl CapturedDispatch {
                     prepass.grid,
                     !minimal_bindings,
                     one_threadgroup,
-                );
+                    "route_prepass",
+                )
+                .inspect_err(|_| encoder.endEncoding())?;
                 if prepass.place.is_some() {
                     dispatch_floor(
                         &encoder,
@@ -3522,7 +3555,9 @@ impl CapturedDispatch {
                         prepass.grid,
                         !minimal_bindings,
                         one_threadgroup,
-                    );
+                        "route_prepass_place",
+                    )
+                    .inspect_err(|_| encoder.endEncoding())?;
                 }
             }
             dispatch_floor(
@@ -3531,7 +3566,9 @@ impl CapturedDispatch {
                 record.grid,
                 !minimal_bindings,
                 one_threadgroup,
-            );
+                &record.entry,
+            )
+            .inspect_err(|_| encoder.endEncoding())?;
         }
         encoder.endEncoding();
         command_buffer.commit();
@@ -3622,10 +3659,18 @@ impl CapturedDispatch {
                 unsafe { encoder.setBuffer_offset_atIndex(Some(&fault), 0, index) };
             }
             if let Some(prepass) = &dispatch_record.prepass {
-                prepass.dispatch_passes_barriered(&encoder, prepass_barrier);
+                prepass
+                    .dispatch_passes_barriered(&encoder, prepass_barrier)
+                    .inspect_err(|_| encoder.endEncoding())?;
                 encoder.setComputePipelineState(&dispatch_record.pipeline);
             }
-            dispatch(&encoder, &dispatch_record.pipeline, dispatch_record.grid);
+            dispatch(
+                &encoder,
+                &dispatch_record.pipeline,
+                dispatch_record.grid,
+                &dispatch_record.entry,
+            )
+            .inspect_err(|_| encoder.endEncoding())?;
         }
         encoder.endEncoding();
         command_buffer.commit();
@@ -4467,9 +4512,9 @@ pub(super) fn encode_op(
         prepass.and_then(|resolved_prepass| resolved_prepass.indirect_offset),
     ) {
         (Some((buffer, _)), Some(offset)) => {
-            dispatch_indirect(encoder, &pipeline, grid, buffer, offset);
+            dispatch_indirect(encoder, &pipeline, grid, buffer, offset, bound.kind.name())?;
         }
-        _ => dispatch(encoder, &pipeline, grid),
+        _ => dispatch(encoder, &pipeline, grid, bound.kind.name())?,
     }
     #[cfg(feature = "instrument")]
     if let Some(copy) = &capture_copy {
@@ -4555,7 +4600,12 @@ pub(super) fn encode_op(
             &merge_uniforms,
             None,
         );
-        dispatch(encoder, &merge.pipeline, merge.grid);
+        dispatch(
+            encoder,
+            &merge.pipeline,
+            merge.grid,
+            "cached_attention_merge",
+        )?;
         #[cfg(feature = "instrument")]
         if let Some(copy) = &merge_capture_copy {
             encode_capture_copy(encoder, copy, hazard)?;
@@ -4602,7 +4652,7 @@ fn encode_route_prepass(
     unsafe { compaction.contents().as_ptr().cast::<u32>().write(0) };
     unsafe { encoder.setBuffer_offset_atIndex(Some(&compaction), 0, slot) };
     encoder.setComputePipelineState(&prepass.pipeline);
-    dispatch(encoder, &prepass.pipeline, prepass.grid);
+    dispatch(encoder, &prepass.pipeline, prepass.grid, "route_prepass")?;
     if hazard.is_some() {
         encoder.memoryBarrierWithScope(MTLBarrierScope::Buffers);
         counter!(BARRIERS_EMITTED, 1);
@@ -4610,7 +4660,7 @@ fn encode_route_prepass(
         record_internal_barrier("route_prepass_to_place");
     }
     encoder.setComputePipelineState(&prepass.place);
-    dispatch(encoder, &prepass.place, prepass.grid);
+    dispatch(encoder, &prepass.place, prepass.grid, "route_prepass_place")?;
     if let Some(tracker) = hazard
         && hazard_write_compaction(tracker, hazard_region(&compaction, 0, 0), output_pointer)
     {

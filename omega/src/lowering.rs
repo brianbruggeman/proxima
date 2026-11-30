@@ -21,7 +21,6 @@ use proxima_tensor::{
 };
 
 use crate::msl::Q4K_BLOCK_ELEMENTS;
-use crate::msl::cached_attention_per_query_head_grid;
 use crate::msl::layout_render::{hardware_stage_type, hardware_type, one_element_float_layout};
 
 pub(crate) mod token_split;
@@ -198,7 +197,7 @@ pub fn lower(ops: &mut [BoundOp], policy: NumericPolicy, executes: &Executes) {
         op.activation_rows_per_fold = executes
             .activation_rows_per_fold
             .and_then(|limit| packed_row_activation_rows(op, limit, executes.contraction));
-        op.attention_per_query_head_grid = attention_per_query_head_grid(op);
+        op.attention_per_query_head_grid = attention_per_query_head_grid(op, executes);
         op.contraction_form = contraction_slot(op)
             .and_then(|slot| unit_batched_product_contraction(op, slot))
             .map(|facts| contraction_form(&facts, executes));
@@ -212,7 +211,11 @@ pub fn lower(ops: &mut [BoundOp], policy: NumericPolicy, executes: &Executes) {
 }
 
 /// Whether a cached attention launches one threadgroup per query head; `false` for any other op.
-fn attention_per_query_head_grid(op: &BoundOp) -> bool {
+///
+/// Holds below the split-at-scale knee, and past it when the shared form's
+/// `query_groups * effective_context_chunk_cap * SIMD_WIDTH` lanes exceed the device's
+/// [`Executes::attention_group_threads_max`] (a device stating none is never width-limited).
+fn attention_per_query_head_grid(op: &BoundOp, executes: &Executes) -> bool {
     match &op.kind {
         BoundOpKind::CachedAttention {
             query_groups,
@@ -220,13 +223,30 @@ fn attention_per_query_head_grid(op: &BoundOp) -> bool {
             cached_key_rows,
             new_key_rows,
             ..
-        } => cached_attention_per_query_head_grid(
-            *query_groups,
-            *head_dim,
-            *cached_key_rows + *new_key_rows,
-        ),
+        } => {
+            let below_knee = *cached_key_rows + *new_key_rows
+                < crate::sized::ATTENTION_SPLIT_KEYS_PER_SPLIT_AT_SCALE;
+            let shared_width = *query_groups
+                * effective_context_chunk_cap(*query_groups, *head_dim)
+                * crate::sized::SIMD_WIDTH;
+            below_knee
+                || executes
+                    .attention_group_threads_max
+                    .is_some_and(|limit| shared_width > u64::from(limit))
+        }
         _ => false,
     }
+}
+
+/// The PLAN-TIME chunk cap a single-range dynamic cached attention may declare: the build-time
+/// `ATTENTION_CONTEXT_CHUNK_CAP` clamped per shape to what the threadgroup-memory budget admits
+/// (`4 * query_groups * (head_dim + 2)` bytes per chunk), since an over-budget declaration fails
+/// pipeline compilation rather than degrading. Every dispatch width, cache key and scratch
+/// declaration must read this, not the raw constant.
+pub(crate) fn effective_context_chunk_cap(query_groups: u64, head_dim: u64) -> u64 {
+    let bytes_per_chunk = 4 * query_groups.max(1) * (head_dim + 2);
+    let budget_cap = crate::sized::CACHED_ATTENTION_THREADGROUP_MEMORY_BYTES / bytes_per_chunk;
+    crate::sized::ATTENTION_CONTEXT_CHUNK_CAP.min(budget_cap.max(1))
 }
 
 /// Whether `layout` reads element `gid` at `base + gid`: a non-negative base and strides that are

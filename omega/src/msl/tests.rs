@@ -7429,7 +7429,7 @@ fn cached_attention_two_dispatch_form_is_inert_under_bit_exact() {
 /// report in isolation. ROW 381's split form measured faster at this
 /// window than the byte-identical sequential body (36.1us vs 43.6us
 /// bare), but ROW 385 supersedes it: the per-query-head grid
-/// ([`cached_attention_per_query_head_grid`]) is the mechanism that wins
+/// ([`BoundOp::attention_per_query_head_grid`]) is the mechanism that wins
 /// this window now, by giving the GPU more, narrower threadgroups to
 /// schedule instead of a second dispatch to pay for.
 #[test]
@@ -7471,7 +7471,7 @@ fn forty_key_plan_uses_the_per_query_head_grid_with_no_merge_under_either_policy
 /// ROW 385: below the split-at-scale knee the per-query-head grid must
 /// widen the THREADGROUP COUNT by `query_groups`, never the total thread
 /// count -- [`grid_threads`] is untouched by this feature by
-/// construction ([`cached_attention_per_query_head_grid`]'s own doc), so
+/// construction ([`BoundOp::attention_per_query_head_grid`]'s own doc), so
 /// this is the one source of truth that the reshaping is real: the same
 /// total threads land in more, narrower threadgroups instead of fewer,
 /// wider ones.
@@ -7586,7 +7586,12 @@ fn lowering_keeps_the_per_query_head_grid_past_the_knee_when_the_shared_width_ex
         let width = tiled_gemm_threadgroup_width(&op, &quantized, policy, &knobs)
             .expect("a CachedAttention op always has a threadgroup width");
         assert!(
-            width <= crate::sized::CACHED_ATTENTION_GROUP_WIDTH_LIMIT,
+            width
+                <= u64::from(
+                    executes()
+                        .attention_group_threads_max
+                        .expect("metal facts state the attention group limit"),
+                ),
             "query_groups {groups}: width {width} is past the limit one pipeline can run"
         );
         let entry = emit(&op, policy)
@@ -7604,6 +7609,35 @@ fn lowering_keeps_the_per_query_head_grid_past_the_knee_when_the_shared_width_ex
         [4 * lanes, lanes],
         "shared form at 4 groups, per-query-head at 8"
     );
+}
+
+/// A device stating no attention group limit is never width-limited, so eight query groups past
+/// the knee keep the shared form that Metal's 512-thread fact turns into one head per group.
+#[test]
+fn lowering_keeps_the_shared_attention_group_when_the_device_states_no_width_limit() {
+    let mut op = cached_attention_op_dynamic(0, 160);
+    let BoundOpKind::CachedAttention {
+        head_dim,
+        query_groups,
+        ..
+    } = &mut op.kind
+    else {
+        unreachable!("cached_attention_op_dynamic always returns a CachedAttention kind");
+    };
+    *head_dim = 128;
+    *query_groups = 8;
+    let mut limited = [op.clone()];
+    let mut unlimited = [op];
+
+    lower(&mut limited, NumericPolicy::bit_exact(), &executes());
+    lower(
+        &mut unlimited,
+        NumericPolicy::bit_exact(),
+        &executes().with_attention_group_threads_max(None),
+    );
+
+    assert!(limited[0].attention_per_query_head_grid);
+    assert!(!unlimited[0].attention_per_query_head_grid);
 }
 
 /// Redesign §4c, item 1: the split kernel's own slice formula and

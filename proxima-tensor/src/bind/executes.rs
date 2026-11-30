@@ -352,6 +352,9 @@ pub struct Executes {
     /// Weights one lane reads per step in a packed matvec's scalar fold, e.g. `Some(4)`;
     /// `None` when the backend has no scalar fold or does not know the run.
     pub packed_scalar_run: Option<u32>,
+    /// Most threads one threadgroup of the device's attention kernels may run, e.g. `Some(512)`;
+    /// `None` when the shared-group form is never width-limited.
+    pub attention_group_threads_max: Option<u32>,
     /// Bytes of the integer an elementwise kernel decodes its thread index into, e.g. `Some(4)`
     /// for a 32-bit coordinate; `None` when the device plans no elementwise decode.
     pub elementwise_coordinate_bytes: Option<u8>,
@@ -401,6 +404,7 @@ impl Executes {
         packed_rows_ksplit: None,
         packed_lane_run_bytes: None,
         packed_scalar_run: None,
+        attention_group_threads_max: None,
         elementwise_coordinate_bytes: None,
         elementwise_reciprocal_min: None,
         elementwise_reciprocal_max: None,
@@ -423,6 +427,7 @@ impl Executes {
         packed_rows_ksplit: None,
         packed_lane_run_bytes: None,
         packed_scalar_run: None,
+        attention_group_threads_max: None,
         elementwise_coordinate_bytes: None,
         elementwise_reciprocal_min: None,
         elementwise_reciprocal_max: None,
@@ -446,6 +451,7 @@ impl Executes {
             packed_rows_ksplit: self.packed_rows_ksplit,
             packed_lane_run_bytes: self.packed_lane_run_bytes,
             packed_scalar_run: self.packed_scalar_run,
+            attention_group_threads_max: self.attention_group_threads_max,
             elementwise_coordinate_bytes: self.elementwise_coordinate_bytes,
             elementwise_reciprocal_min: self.elementwise_reciprocal_min,
             elementwise_reciprocal_max: self.elementwise_reciprocal_max,
@@ -470,6 +476,7 @@ impl Executes {
             packed_rows_ksplit: self.packed_rows_ksplit,
             packed_lane_run_bytes: self.packed_lane_run_bytes,
             packed_scalar_run: self.packed_scalar_run,
+            attention_group_threads_max: self.attention_group_threads_max,
             elementwise_coordinate_bytes: self.elementwise_coordinate_bytes,
             elementwise_reciprocal_min: self.elementwise_reciprocal_min,
             elementwise_reciprocal_max: self.elementwise_reciprocal_max,
@@ -495,6 +502,7 @@ impl Executes {
             packed_rows_ksplit: self.packed_rows_ksplit,
             packed_lane_run_bytes: self.packed_lane_run_bytes,
             packed_scalar_run: self.packed_scalar_run,
+            attention_group_threads_max: self.attention_group_threads_max,
             elementwise_coordinate_bytes: self.elementwise_coordinate_bytes,
             elementwise_reciprocal_min: self.elementwise_reciprocal_min,
             elementwise_reciprocal_max: self.elementwise_reciprocal_max,
@@ -521,6 +529,7 @@ impl Executes {
             packed_rows_ksplit: self.packed_rows_ksplit,
             packed_lane_run_bytes: self.packed_lane_run_bytes,
             packed_scalar_run: self.packed_scalar_run,
+            attention_group_threads_max: self.attention_group_threads_max,
             elementwise_coordinate_bytes: self.elementwise_coordinate_bytes,
             elementwise_reciprocal_min: self.elementwise_reciprocal_min,
             elementwise_reciprocal_max: self.elementwise_reciprocal_max,
@@ -546,6 +555,7 @@ impl Executes {
             packed_rows_ksplit: self.packed_rows_ksplit,
             packed_lane_run_bytes: self.packed_lane_run_bytes,
             packed_scalar_run: self.packed_scalar_run,
+            attention_group_threads_max: self.attention_group_threads_max,
             elementwise_coordinate_bytes: self.elementwise_coordinate_bytes,
             elementwise_reciprocal_min: self.elementwise_reciprocal_min,
             elementwise_reciprocal_max: self.elementwise_reciprocal_max,
@@ -622,6 +632,15 @@ impl Executes {
     pub const fn with_packed_scalar_run(self, weights: Option<u32>) -> Self {
         Self {
             packed_scalar_run: weights,
+            ..self
+        }
+    }
+
+    /// Sets the most threads one attention threadgroup may run; `None` leaves it unlimited.
+    #[must_use]
+    pub const fn with_attention_group_threads_max(self, threads: Option<u32>) -> Self {
+        Self {
+            attention_group_threads_max: threads,
             ..self
         }
     }
@@ -704,6 +723,7 @@ impl Executes {
             packed_rows_ksplit: self.packed_rows_ksplit,
             packed_lane_run_bytes: self.packed_lane_run_bytes,
             packed_scalar_run: self.packed_scalar_run,
+            attention_group_threads_max: self.attention_group_threads_max,
             elementwise_coordinate_bytes: self.elementwise_coordinate_bytes,
             elementwise_reciprocal_min: self.elementwise_reciprocal_min,
             elementwise_reciprocal_max: self.elementwise_reciprocal_max,
@@ -766,6 +786,13 @@ impl Executes {
                 _ => None,
             },
             packed_scalar_run: match (self.packed_scalar_run, other.packed_scalar_run) {
+                (Some(left), Some(right)) => Some(if left < right { left } else { right }),
+                _ => None,
+            },
+            attention_group_threads_max: match (
+                self.attention_group_threads_max,
+                other.attention_group_threads_max,
+            ) {
                 (Some(left), Some(right)) => Some(if left < right { left } else { right }),
                 _ => None,
             },
@@ -931,6 +958,27 @@ mod tests {
         assert_eq!(unknown.packed_k_split_max, None);
         assert_eq!(unknown.packed_scalar_run, None);
         assert_eq!(wide.with(Form::Reduce).packed_rows_ksplit, Some(4));
+    }
+
+    #[test]
+    fn executes_attention_group_threads_default_to_none_and_intersect_to_the_smaller() {
+        let wide = Executes::BASE.with_attention_group_threads_max(Some(1024));
+        let narrow = Executes::BASE.with_attention_group_threads_max(Some(512));
+
+        let both = wide.intersect(narrow);
+
+        assert_eq!(Executes::CPU.attention_group_threads_max, None);
+        assert_eq!(Executes::BASE.attention_group_threads_max, None);
+        assert_ne!(Executes::BASE, wide);
+        assert_eq!(both.attention_group_threads_max, Some(512));
+        assert_eq!(
+            wide.intersect(Executes::BASE).attention_group_threads_max,
+            None
+        );
+        assert_eq!(
+            wide.with(Form::Reduce).attention_group_threads_max,
+            Some(1024)
+        );
     }
 
     #[test]

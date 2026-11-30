@@ -1707,13 +1707,12 @@ pub(super) fn dispatch_indirect(
     grid: GridSpec,
     arguments: &ProtocolObject<dyn MTLBuffer>,
     argument_offset: usize,
-) {
-    let max_threadgroup = pipeline.maxTotalThreadsPerThreadgroup();
-    let width = grid
-        .threadgroup_width
-        .map_or(max_threadgroup, |pinned| pinned as usize)
-        .min(max_threadgroup)
-        .max(1);
+    kernel: &str,
+) -> Result<(), MetalError> {
+    let width = match grid.threadgroup_width {
+        Some(pinned) => pinned_threadgroup_width(kernel, pipeline, pinned)?,
+        None => pipeline.maxTotalThreadsPerThreadgroup().max(1),
+    };
     let threadgroup = MTLSize {
         width,
         height: 1,
@@ -1729,25 +1728,45 @@ pub(super) fn dispatch_indirect(
     }
     #[cfg(feature = "instrument")]
     counter!(PHYSICAL_DISPATCH_CALLS, 1);
+    Ok(())
+}
+
+/// A pinned threadgroup width is a correctness requirement the kernel body's own thread split
+/// depends on, so a pipeline that cannot run it refuses rather than launching narrower.
+pub(super) fn pinned_threadgroup_width(
+    kernel: &str,
+    pipeline: &ProtocolObject<dyn MTLComputePipelineState>,
+    pinned: u64,
+) -> Result<usize, MetalError> {
+    let limit = pipeline.maxTotalThreadsPerThreadgroup();
+    match usize::try_from(pinned) {
+        Ok(width) if width <= limit => Ok(width.max(1)),
+        _ => Err(MetalError::ThreadgroupWidthExceedsPipeline {
+            kernel: kernel.to_owned(),
+            requested: pinned,
+            limit: limit as u64,
+        }),
+    }
 }
 
 /// `grid.threadgroup_width`, when present, is not an occupancy hint — it is
 /// a correctness requirement a cooperative-reduce kernel's own coordinate
 /// math depends on (`gid / SIMD_WIDTH` as an output index; see
 /// `crate::msl::push_cooperative_reduce_body`'s doc), so it is honored
-/// exactly rather than folded into the generic `min(threads, max)` pick.
+/// exactly: a width past the pipeline's `maxTotalThreadsPerThreadgroup` is
+/// [`MetalError::ThreadgroupWidthExceedsPipeline`], never a silent clamp.
 pub(super) fn dispatch(
     encoder: &ProtocolObject<dyn MTLComputeCommandEncoder>,
     pipeline: &ProtocolObject<dyn MTLComputePipelineState>,
     grid: GridSpec,
-) {
+    kernel: &str,
+) -> Result<(), MetalError> {
     // dispatch-layer assertion for non-op callers (prepass, merge, chunk audit); op-level skips use `BoundOp::launches`.
     if grid.threads == 0 {
-        return;
+        return Ok(());
     }
     if let Some(grid2d) = grid.grid2d {
-        // the 1D branch below clamps its width to the pipeline's own cap; the flat
-        // form must too, or a pinned width past it is a Metal validation error
+        // the flat form is re-tiled to the pipeline's own cap, or its width is a Metal validation error
         let grid2d =
             crate::msl::fit_flat_width(grid2d, pipeline.maxTotalThreadsPerThreadgroup() as u64);
         let threadgroups = MTLSize {
@@ -1770,12 +1789,13 @@ pub(super) fn dispatch(
         encoder.dispatchThreadgroups_threadsPerThreadgroup(threadgroups, threads_per_threadgroup);
         #[cfg(feature = "instrument")]
         counter!(PHYSICAL_DISPATCH_CALLS, 1);
-        return;
+        return Ok(());
     }
-    let max_threadgroup = pipeline.maxTotalThreadsPerThreadgroup();
     let threadgroup_width = match grid.threadgroup_width {
-        Some(width) => (width as usize).min(max_threadgroup).max(1),
-        None => (grid.threads as usize).min(max_threadgroup).max(1),
+        Some(width) => pinned_threadgroup_width(kernel, pipeline, width)?,
+        None => (grid.threads as usize)
+            .min(pipeline.maxTotalThreadsPerThreadgroup())
+            .max(1),
     };
     let grid_size = MTLSize {
         width: grid.threads as usize,
@@ -1790,4 +1810,147 @@ pub(super) fn dispatch(
     encoder.dispatchThreads_threadsPerThreadgroup(grid_size, threadgroup);
     #[cfg(feature = "instrument")]
     counter!(PHYSICAL_DISPATCH_CALLS, 1);
+    Ok(())
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod pinned_width_tests {
+    use objc2::rc::Retained;
+    use objc2::runtime::ProtocolObject;
+    use objc2_foundation::NSString;
+    use objc2_metal::{
+        MTLCommandBuffer, MTLCommandEncoder, MTLCommandQueue, MTLCompileOptions,
+        MTLComputeCommandEncoder, MTLComputePipelineState, MTLDevice, MTLLibrary,
+        MTLResourceOptions,
+    };
+
+    use super::{GridSpec, MetalError, device_and_queue, dispatch, dispatch_indirect};
+
+    type Pipeline = Retained<ProtocolObject<dyn MTLComputePipelineState>>;
+
+    fn unavailable(what: &str) -> MetalError {
+        MetalError::CompileFailed {
+            log: format!("width probe could not get {what}"),
+        }
+    }
+
+    fn probe_pipeline() -> Result<Pipeline, MetalError> {
+        let (device, _queue) = device_and_queue()?;
+        let source = NSString::from_str(
+            "#include <metal_stdlib>\nkernel void width_probe() {}\n",
+        );
+        let library = device
+            .newLibraryWithSource_options_error(&source, Some(&MTLCompileOptions::new()))
+            .map_err(|error| MetalError::CompileFailed {
+                log: error.localizedDescription().to_string(),
+            })?;
+        let function = library
+            .newFunctionWithName(&NSString::from_str("width_probe"))
+            .ok_or_else(|| unavailable("the probe entry"))?;
+        device
+            .newComputePipelineStateWithFunction_error(&function)
+            .map_err(|error| MetalError::CompileFailed {
+                log: error.localizedDescription().to_string(),
+            })
+    }
+
+    fn pinned_grid(width: u64) -> GridSpec {
+        GridSpec {
+            threads: width,
+            threadgroup_width: Some(width),
+            depth: 1,
+            grid2d: None,
+        }
+    }
+
+    fn encoder_for(
+        pipeline: &Pipeline,
+    ) -> Result<Retained<ProtocolObject<dyn MTLComputeCommandEncoder>>, MetalError> {
+        let (_device, queue) = device_and_queue()?;
+        let command_buffer = queue
+            .commandBuffer()
+            .ok_or_else(|| unavailable("a command buffer"))?;
+        let encoder = command_buffer
+            .computeCommandEncoder()
+            .ok_or_else(|| unavailable("a compute encoder"))?;
+        encoder.setComputePipelineState(pipeline);
+        Ok(encoder)
+    }
+
+    #[test]
+    fn dispatch_refuses_a_pinned_width_past_the_pipeline_limit_and_names_the_kernel()
+    -> Result<(), MetalError> {
+        let pipeline = probe_pipeline()?;
+        let limit = pipeline.maxTotalThreadsPerThreadgroup() as u64;
+        let encoder = encoder_for(&pipeline)?;
+
+        let refused = dispatch(&encoder, &pipeline, pinned_grid(limit + 32), "width_probe");
+        let at_limit = dispatch(&encoder, &pipeline, pinned_grid(limit), "width_probe");
+        encoder.endEncoding();
+
+        assert!(
+            matches!(
+                &refused,
+                Err(MetalError::ThreadgroupWidthExceedsPipeline { kernel, requested, limit: reported })
+                    if kernel == "width_probe" && *requested == limit + 32 && *reported == limit
+            ),
+            "a width past the pipeline limit must be refused naming kernel, width and limit, got {refused:?}"
+        );
+        assert!(
+            at_limit.is_ok(),
+            "a pinned width equal to the limit must launch"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn dispatch_sizes_an_unpinned_grid_to_the_pipeline_instead_of_refusing()
+    -> Result<(), MetalError> {
+        let pipeline = probe_pipeline()?;
+        let limit = pipeline.maxTotalThreadsPerThreadgroup() as u64;
+        let encoder = encoder_for(&pipeline)?;
+        let grid = GridSpec {
+            threads: limit * 4,
+            threadgroup_width: None,
+            depth: 1,
+            grid2d: None,
+        };
+
+        let launched = dispatch(&encoder, &pipeline, grid, "width_probe");
+        encoder.endEncoding();
+
+        assert!(launched.is_ok(), "no pinned width means nothing to refuse");
+        Ok(())
+    }
+
+    #[test]
+    fn indirect_dispatch_refuses_a_pinned_width_past_the_pipeline_limit() -> Result<(), MetalError>
+    {
+        let pipeline = probe_pipeline()?;
+        let limit = pipeline.maxTotalThreadsPerThreadgroup() as u64;
+        let (device, _queue) = device_and_queue()?;
+        let arguments = device
+            .newBufferWithLength_options(12, MTLResourceOptions::StorageModeShared)
+            .ok_or_else(|| unavailable("three argument words"))?;
+        let encoder = encoder_for(&pipeline)?;
+
+        let refused = dispatch_indirect(
+            &encoder,
+            &pipeline,
+            pinned_grid(limit + 32),
+            &arguments,
+            0,
+            "width_probe",
+        );
+        encoder.endEncoding();
+
+        assert!(
+            matches!(
+                refused,
+                Err(MetalError::ThreadgroupWidthExceedsPipeline { .. })
+            ),
+            "an indirect launch past the pipeline limit must be refused"
+        );
+        Ok(())
+    }
 }

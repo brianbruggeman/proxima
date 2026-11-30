@@ -90,15 +90,11 @@
 //!   [`RUNTIME_PARALLEL_SEQUENCES`] and [`RUNTIME_MAX_IN_FLIGHT`] — generated
 //!   resource floors shared by runtime configuration and alloc-tier callers.
 //! - `CACHED_ATTENTION_THREADGROUP_MEMORY_BYTES` (always compiled) —
-//!   Metal's per-threadgroup `threadgroup` memory ceiling; `crate::msl::
+//!   Metal's per-threadgroup `threadgroup` memory ceiling; `crate::lowering::
 //!   effective_context_chunk_cap` clamps `ATTENTION_CONTEXT_CHUNK_CAP`
 //!   against it per-shape so `render_cached_attention`'s
 //!   `shared_m`/`shared_l`/`shared_o` declaration never exceeds what the
 //!   driver will compile; see `omega-runtime.toml`'s `[cached_attention]`.
-//! - `CACHED_ATTENTION_GROUP_WIDTH_LIMIT` (always compiled) — the widest
-//!   threadgroup the single-range attention may launch with every query
-//!   head of a kv head sharing it; `crate::lowering::lower` writes
-//!   `BoundOp::attention_per_query_head_grid` against it.
 //!
 //! `msl` (this module's own crate) is alloc-tier and target-independent --
 //! emission never touches a device -- so [`SIMD_WIDTH`] is visible at every

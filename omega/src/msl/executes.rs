@@ -61,6 +61,8 @@ pub fn executes_for(knobs: &EmitKnobs) -> Executes {
         .with_packed_rows_ksplit(u32::try_from(knobs.packed_rows_ksplit).ok())
         .with_packed_lane_run_bytes(u32::try_from(knobs.packed_lane_run_bytes).ok())
         .with_packed_scalar_run(u32::try_from(crate::sized::PACKED_ROW_SCALAR_RUN).ok())
+        // measured pipeline limit is 576 at head_dim 128 for the group-8 single-range kernel
+        .with_attention_group_threads_max(Some(512))
         .with_elementwise_coordinate_bytes(Some(4))
         .with_elementwise_reciprocal_window(
             Some(crate::sized::ELEMENTWISE_RECIPROCAL_MIN_ELEMENTS),
@@ -111,6 +113,7 @@ mod tests {
             u32::try_from(crate::sized::PACKED_ROW_SCALAR_RUN).ok()
         );
         assert_eq!(executes(), executes_for(&EmitKnobs::default()));
+        assert_eq!(granted.attention_group_threads_max, Some(512));
     }
 
     #[test]

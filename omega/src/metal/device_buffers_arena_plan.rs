@@ -312,6 +312,14 @@ pub enum MetalError {
     },
     #[error("metal driver error: {log}")]
     CompileFailed { log: String },
+    #[error(
+        "kernel {kernel} pins a threadgroup width of {requested} but its pipeline runs at most {limit}"
+    )]
+    ThreadgroupWidthExceedsPipeline {
+        kernel: String,
+        requested: u64,
+        limit: u64,
+    },
     /// The driver declined to hand out an object it normally returns (a
     /// command buffer, a compute command encoder, a residency set). The
     /// request was well-formed and nothing was compiled; `object` names what
@@ -1868,7 +1876,12 @@ pub(super) fn handle_merged_position(
             merged_dispatch.bindings.len(),
         );
     }
-    dispatch(encoder, &merged_dispatch.pipeline, merged_dispatch.grid);
+    dispatch(
+        encoder,
+        &merged_dispatch.pipeline,
+        merged_dispatch.grid,
+        "merged_dispatch",
+    )?;
     #[cfg(feature = "instrument")]
     counter!(ENCODE_DISPATCH_CALLS, 1);
     Ok(true)

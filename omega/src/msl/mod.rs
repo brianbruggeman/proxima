@@ -168,6 +168,7 @@ pub use expert_grouped_gemm::GroupedGemmFormats;
 pub use kernel_types_identity::*;
 pub use signature_tokens_prelude::CachedAttentionForm;
 pub use signature_tokens_prelude::context_chunks_for;
+pub(crate) use crate::lowering::effective_context_chunk_cap;
 pub(crate) use signature_tokens_prelude::*;
 #[cfg(feature = "metal-attn-variants")]
 pub use signature_tokens_prelude::{

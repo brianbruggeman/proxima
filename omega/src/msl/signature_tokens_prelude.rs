@@ -1762,28 +1762,6 @@ pub fn context_chunks_for(
         .clamp(1, effective_context_chunk_cap(query_groups, head_dim))
 }
 
-/// The PLAN-TIME chunk cap `render_cached_attention`'s single-range dynamic
-/// path may actually declare -- `omega-runtime.toml`'s `[attention_context_
-/// chunks].cap` (`ATTENTION_CONTEXT_CHUNK_CAP`) is a shape-INDEPENDENT
-/// build-time ceiling, but the `shared_m`/`shared_l`/`shared_o` threadgroup
-/// arrays it sizes (`render_cached_attention`'s own doc) scale with
-/// `query_groups * cap * (head_dim + 2)` floats -- at `query_groups=8`,
-/// `head_dim=256` the compiled cap (4) alone already declares 33024 bytes
-/// against Metal's 32768-byte `threadgroup` ceiling
-/// (`CACHED_ATTENTION_THREADGROUP_MEMORY_BYTES`), which fails pipeline
-/// compilation (`CompileFailed`) rather than degrading. This clamps the
-/// compiled cap down, per shape, to whatever the budget actually admits --
-/// every one of [`context_chunks_for`]'s call sites and every raw
-/// `ATTENTION_CONTEXT_CHUNK_CAP` read in the single-range dynamic path
-/// (dispatch grid width, entry-name cache key, scratch declaration) must
-/// call THIS function instead, or the dispatch/scratch/identity can disagree
-/// on how many simdgroups the compiled kernel actually has room for.
-pub(crate) fn effective_context_chunk_cap(query_groups: u64, head_dim: u64) -> u64 {
-    let bytes_per_chunk = 4 * query_groups.max(1) * (head_dim + 2);
-    let budget_cap = crate::sized::CACHED_ATTENTION_THREADGROUP_MEMORY_BYTES / bytes_per_chunk;
-    crate::sized::ATTENTION_CONTEXT_CHUNK_CAP.min(budget_cap.max(1))
-}
-
 /// [`render_cached_attention`]'s single-range dynamic path's in-block
 /// Q·K/softmax/V staging width -- llama.cpp's `kernel_flash_attn_ext_vec`
 /// keys-per-block constant `C` (ggml-metal.metal:4016-4017, `ic0 += C*nsg`),
@@ -1875,7 +1853,7 @@ pub(crate) fn splits_for(context_length: u64, policy: NumericPolicy) -> u64 {
 /// rewrite is necessary but not sufficient for a SECOND dispatch to be
 /// worth its own fixed overhead (design risk 2). ROW 385: a merge additionally
 /// requires `context_length >= ATTENTION_SPLIT_KEYS_PER_SPLIT_AT_SCALE` --
-/// below that knee [`cached_attention_per_query_head_grid`] takes over the
+/// below that knee [`BoundOp::attention_per_query_head_grid`] takes over the
 /// short-context case with one threadgroup per query head instead, and
 /// `splits_for`'s own small-divisor branch would otherwise still report
 /// `> 1` there, which [`crate::metal::pack_cached_attention_uniforms`] would
@@ -3603,40 +3581,6 @@ pub(super) fn validate_attention_split_limit(node: NodeId, max: u64) -> Result<(
         });
     }
     Ok(())
-}
-
-/// Whether `render_cached_attention`'s single-range dynamic path dispatches
-/// one threadgroup per `(query_row, kv_head, group)` triple -- narrowing
-/// [`tiled_gemm_threadgroup_width`]'s `CachedAttention` width from
-/// `query_groups * chunks * SIMD_WIDTH` to `chunks * SIMD_WIDTH` and turning
-/// `query_groups` into an extra THREADGROUP-count factor instead -- rather
-/// than today's one threadgroup per `(query_row, kv_head)` pair shared by
-/// every query head in the group. Below
-/// [`crate::sized::ATTENTION_SPLIT_KEYS_PER_SPLIT_AT_SCALE`] keys the
-/// occupancy problem is too few threadgroups, not too little per-threadgroup
-/// parallelism (ROW 383's own knee), so spending `query_groups` as more,
-/// narrower threadgroups instead of more warps inside one threadgroup gives
-/// the GPU more independent units of work to schedule at a window where it
-/// is otherwise starved. `dynamic_cached_len` gates this to the single-range
-/// fused (nine-operand) path alone -- the compiled fixed-shape path already
-/// sizes its own dispatch from a KNOWN `context_length`, so it never carries
-/// this trade. Not policy-gated: unlike [`cached_attention_merge_needed`],
-/// this reshapes an EXISTING dispatch rather than reassociating the online-
-/// softmax fold, so `bit_exact` renders it exactly like every other policy.
-///
-/// The decision is `lower`'s: it also holds past the knee when the shared form's
-/// `query_groups * effective_context_chunk_cap * SIMD_WIDTH` lanes exceed
-/// [`crate::sized::CACHED_ATTENTION_GROUP_WIDTH_LIMIT`], a width one pipeline cannot run (dispatch
-/// clamps it silently while the body's thread split assumes the emitted width). The kernel text,
-/// its cache key and the threadgroup width read the written [`BoundOp::attention_per_query_head_grid`].
-pub(crate) fn cached_attention_per_query_head_grid(
-    query_groups: u64,
-    head_dim: u64,
-    context_length: u64,
-) -> bool {
-    context_length < crate::sized::ATTENTION_SPLIT_KEYS_PER_SPLIT_AT_SCALE
-        || query_groups * effective_context_chunk_cap(query_groups, head_dim) * SIMD_WIDTH
-            > crate::sized::CACHED_ATTENTION_GROUP_WIDTH_LIMIT
 }
 
 /// Removes the bracket lines of every packed accessor and drops the accessor itself when the rest
