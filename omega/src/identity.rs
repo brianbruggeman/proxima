@@ -606,7 +606,7 @@ mod gated {
 
     use super::*;
     #[cfg(feature = "metal-attn-split-rows")]
-    use crate::msl::{CachedAttentionForm, row_tiled_block};
+    use crate::msl::CachedAttentionForm;
 
     impl KernelLanguage {
         const fn prefix(self) -> &'static str {
@@ -729,8 +729,9 @@ mod gated {
                     Some(CachedAttentionForm::TwoRangeRowTiled {
                         rows_per_threadgroup,
                         simdgroups,
+                        block,
                         ..
-                    }) => Some((rows_per_threadgroup, simdgroups, row_tiled_block(*head_dim))),
+                    }) => Some((rows_per_threadgroup, simdgroups, block)),
                     _ => None,
                 };
                 #[cfg(not(feature = "metal-attn-split-rows"))]

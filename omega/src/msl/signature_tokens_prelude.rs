@@ -97,6 +97,7 @@ pub(super) fn grid_threads_with_schedule(
                         splits,
                         rows_per_threadgroup,
                         simdgroups,
+                        ..
                     }) => {
                         return checked_product(
                             resolved.node,
@@ -2577,6 +2578,7 @@ fn row_tiled_entry_name(
     let Some(CachedAttentionForm::TwoRangeRowTiled {
         rows_per_threadgroup,
         simdgroups,
+        block,
         ..
     }) = form
     else {
@@ -2586,7 +2588,7 @@ fn row_tiled_entry_name(
         "omega_cached_attention_h{kv_heads}_g{query_groups}_d{head_dim}_s{:08x}_l{}_u{upper_token}_r{rows_per_threadgroup}{alignment}_n{simdgroups}_b{}_rt{}{plane_token}",
         scale.to_bits(),
         signed_name_part(*cached_lower_inclusive),
-        row_tiled_block(*head_dim),
+        block,
         if *attention_sink { "_sk" } else { "" },
     ))
 }
@@ -3017,7 +3019,7 @@ fn row_tiled_form(
     } else {
         schedule.tile_height().explicit_rows()
     };
-    let (splits, rows_per_threadgroup, simdgroups) = geometry::row_tiled_shape(
+    let (splits, rows_per_threadgroup, simdgroups, block) = geometry::row_tiled_shape(
         &executes(),
         kind,
         policy,
@@ -3029,6 +3031,7 @@ fn row_tiled_form(
         splits,
         rows_per_threadgroup,
         simdgroups,
+        block,
     })
 }
 

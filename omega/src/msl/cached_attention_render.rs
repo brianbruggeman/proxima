@@ -407,12 +407,13 @@ pub(super) fn render_cached_attention_with_mma_selection(
         CachedAttentionForm::TwoRangeRowTiled {
             rows_per_threadgroup,
             simdgroups,
+            block,
             ..
         } => {
             return render_cached_attention_row_tiled(
                 resolved,
                 entry,
-                (rows_per_threadgroup, simdgroups),
+                (rows_per_threadgroup, simdgroups, block),
                 cached_kv_codec,
                 mma_selection,
                 row_schedule,

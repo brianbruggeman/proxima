@@ -250,7 +250,7 @@ fn legacy_form_from_geometry(op: &BoundOp, policy: NumericPolicy) -> CachedAtten
     let BoundOpKind::CachedAttention { head_dim, .. } = &op.kind else {
         unreachable!("attention_op always builds a CachedAttention kind");
     };
-    if let Some((splits, rows_per_threadgroup, simdgroups)) =
+    if let Some((splits, rows_per_threadgroup, simdgroups, block)) =
         crate::attention_geometry::row_tiled_shape(
             &executes,
             &op.kind,
@@ -264,6 +264,7 @@ fn legacy_form_from_geometry(op: &BoundOp, policy: NumericPolicy) -> CachedAtten
             splits,
             rows_per_threadgroup,
             simdgroups,
+            block,
         };
     }
     match crate::attention_geometry::decode_split_shape(&executes, &op.kind, policy) {
@@ -276,6 +277,7 @@ fn legacy_form_from_geometry(op: &BoundOp, policy: NumericPolicy) -> CachedAtten
 fn the_backend_neutral_form_decision_equals_the_legacy_metal_form_over_the_sweep_and_the_misfits() {
     assert_default_sizing();
     let mut cells = 0_u32;
+    let mut row_tiled_cells = 0_u32;
     let mut ops: Vec<BoundOp> = Vec::new();
     for rows in [1_u64, 2, 5, 7, 8, 17, 49, 64, 65, 971] {
         for groups in [8_u64, 2] {
@@ -327,9 +329,23 @@ fn the_backend_neutral_form_decision_equals_the_legacy_metal_form_over_the_sweep
                 "the accessor reads the lowered form: {:?}",
                 resolved.kind
             );
+            if let (
+                Some(CachedAttentionForm::TwoRangeRowTiled { block, .. }),
+                BoundOpKind::CachedAttention { head_dim, .. },
+            ) = (resolved.attention_form, &resolved.kind)
+            {
+                assert_eq!(
+                    block,
+                    row_tiled_block(*head_dim),
+                    "lowered row-tiled block: {:?}",
+                    resolved.kind
+                );
+                row_tiled_cells += 1;
+            }
             cells += 1;
         }
     }
+    assert!(row_tiled_cells > 0, "the sweep lowers at least one row-tiled form");
     assert_eq!(cells, 58, "29 ops x 2 policies");
 }
 
@@ -534,6 +550,7 @@ fn row_tiled_splits_matches_the_grid_table() {
                         splits: *splits,
                         rows_per_threadgroup: *rows_tile,
                         simdgroups: row_tiled_simdgroups(head_dim),
+                        block: row_tiled_block(head_dim),
                     }),
                     "{label} rows {rows} cached {capacity}: form"
                 );
@@ -1389,10 +1406,19 @@ fn the_runtime_toml_pins_the_staged_query_byte_cap_default() {
     assert!(section.contains("\nmax_staged_query_bytes = 8192\n"));
 }
 
+#[cfg(feature = "metal-attn-variants")]
+fn block_for(op: &BoundOp) -> u64 {
+    let BoundOpKind::CachedAttention { head_dim, .. } = &op.kind else {
+        panic!("not a cached attention op");
+    };
+    row_tiled_block(*head_dim)
+}
+
 fn rendered_with_operands(op: &BoundOp, half_operands: bool) -> String {
     let Some(CachedAttentionForm::TwoRangeRowTiled {
         rows_per_threadgroup,
         simdgroups,
+        block,
         ..
     }) = relaxed_form(op)
     else {
@@ -1401,7 +1427,7 @@ fn rendered_with_operands(op: &BoundOp, half_operands: bool) -> String {
     cached_attention_row_tiled::render_cached_attention_row_tiled_with(
         op,
         "omega_cached_attention_probe",
-        (rows_per_threadgroup, simdgroups),
+        (rows_per_threadgroup, simdgroups, block),
         half_operands,
         None,
         AttentionRowSchedule::legacy(),
@@ -1556,7 +1582,7 @@ fn card_14_k_reuse_declines_when_staging_exceeds_threadgroup_budget() {
     let legacy = cached_attention_row_tiled::render_cached_attention_row_tiled_with(
         &operation,
         "omega_card_14_legacy",
-        (4, 8),
+        (4, 8, block_for(&operation)),
         false,
         None,
         AttentionRowSchedule::legacy(),
@@ -1569,7 +1595,7 @@ fn card_14_k_reuse_declines_when_staging_exceeds_threadgroup_budget() {
     let error = cached_attention_row_tiled::render_cached_attention_row_tiled_with(
         &operation,
         "omega_card_14_shared_k",
-        (4, 8),
+        (4, 8, block_for(&operation)),
         false,
         None,
         AttentionRowSchedule::shared_k(),
@@ -1657,7 +1683,7 @@ fn card_15_v_reuse_stages_v_for_distinct_query_owners() {
     let bf16 = cached_attention_row_tiled::render_cached_attention_row_tiled_with(
         &operation,
         "omega_card_15_bf16",
-        (8, 2),
+        (8, 2, block_for(&operation)),
         false,
         Some(Codec::BFloat16),
         AttentionRowSchedule::shared_kv(),
@@ -1667,7 +1693,7 @@ fn card_15_v_reuse_stages_v_for_distinct_query_owners() {
     let bf8 = cached_attention_row_tiled::render_cached_attention_row_tiled_with(
         &operation,
         "omega_card_15_bf8",
-        (8, 2),
+        (8, 2, block_for(&operation)),
         true,
         Some(Codec::BFloat8),
         AttentionRowSchedule::shared_kv(),
@@ -1687,7 +1713,7 @@ fn card_15_v_reuse_declines_when_persistent_accumulators_exceed_budget() {
     let error = cached_attention_row_tiled::render_cached_attention_row_tiled_with(
         &operation,
         "omega_card_15_accumulator_decline",
-        (4, 8),
+        (4, 8, block_for(&operation)),
         false,
         None,
         AttentionRowSchedule::shared_kv(),

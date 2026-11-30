@@ -34,13 +34,15 @@ pub enum CachedAttentionForm {
     /// and scores every block against `rows_per_threadgroup * query_groups`
     /// query vectors with `simdgroup_matrix` MMA, where
     /// [`Self::TwoRangeDecodeSplit`] re-reads every K and V byte once per query
-    /// row. `simdgroups` is the threadgroup width in simdgroups. `splits == 1`
+    /// row. `simdgroups` is the threadgroup width in simdgroups and `block` the staged
+    /// key block width in keys (`keys_per_block`). `splits == 1`
     /// writes the normalized rows directly; above that the same merge dispatch
     /// as the decode split follows.
     TwoRangeRowTiled {
         splits: u64,
         rows_per_threadgroup: u64,
         simdgroups: u64,
+        block: u64,
     },
 }
 

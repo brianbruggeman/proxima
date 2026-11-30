@@ -93,8 +93,8 @@ pub(super) fn index_family_fits(
         IndexFamily::ExpertPrologue => output_total_fits_u32(resolved),
         IndexFamily::BlockDecode => block_decode_reach_fits(resolved, quantized),
         IndexFamily::RowTiledAttention => row_tiled_form(resolved, numeric_policy, row_schedule)
-            .is_some_and(|(rows, splits)| {
-                row_tiled_attention_reach_fits(&resolved.kind, rows, splits)
+            .is_some_and(|(rows, splits, block)| {
+                row_tiled_attention_reach_fits(&resolved.kind, rows, splits, block)
             }),
     }
 }
@@ -419,13 +419,14 @@ fn row_tiled_form(
     resolved: &BoundOp,
     numeric_policy: NumericPolicy,
     row_schedule: AttentionRowSchedule,
-) -> Option<(u64, u64)> {
+) -> Option<(u64, u64, u64)> {
     match cached_attention_form_with_schedule(resolved, numeric_policy, row_schedule) {
         Some(CachedAttentionForm::TwoRangeRowTiled {
             rows_per_threadgroup,
             splits,
+            block,
             ..
-        }) => Some((rows_per_threadgroup, splits)),
+        }) => Some((rows_per_threadgroup, splits, block)),
         _ => None,
     }
 }
@@ -435,7 +436,7 @@ fn row_tiled_form(
     _resolved: &BoundOp,
     _numeric_policy: NumericPolicy,
     _row_schedule: AttentionRowSchedule,
-) -> Option<(u64, u64)> {
+) -> Option<(u64, u64, u64)> {
     None
 }
 
@@ -454,8 +455,9 @@ fn row_tiled_attention_reach_fits(
     kind: &BoundOpKind,
     rows_per_threadgroup: u64,
     splits: u64,
+    block: u64,
 ) -> bool {
-    row_tiled_attention_reaches(kind, rows_per_threadgroup, splits)
+    row_tiled_attention_reaches(kind, rows_per_threadgroup, splits, block)
         .is_some_and(|reaches| reaches.into_iter().all(index32_reach_fits))
 }
 
@@ -464,6 +466,7 @@ fn row_tiled_attention_reach_fits(
     _kind: &BoundOpKind,
     _rows_per_threadgroup: u64,
     _splits: u64,
+    _block: u64,
 ) -> bool {
     false
 }
@@ -473,6 +476,7 @@ fn row_tiled_attention_reaches(
     kind: &BoundOpKind,
     rows_per_threadgroup: u64,
     splits: u64,
+    block: u64,
 ) -> Option<[u64; 5]> {
     let BoundOpKind::CachedAttention {
         query_rows,
@@ -488,7 +492,7 @@ fn row_tiled_attention_reaches(
     else {
         return None;
     };
-    let overrun = row_tiled_block(*head_dim) + 8;
+    let overrun = block + 8;
     let query_elements = query_rows
         .checked_mul(*kv_heads)?
         .checked_mul(*query_groups)?

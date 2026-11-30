@@ -270,7 +270,7 @@ pub fn decode_split_shape(
     ))
 }
 
-/// The row-tiled shape `(splits, rows_per_threadgroup, simdgroups)` of a cached attention op,
+/// The row-tiled shape `(splits, rows_per_threadgroup, simdgroups, block)` of a cached attention op,
 /// when the op and the policy both admit it: `K = query_rows = new_key_rows` rows from
 /// `rows_mma_min_query_rows` up, a full-rotary head whose width is a whole number of 8-wide MMA
 /// fragments per simdgroup, a key block of whole fragments per simdgroup, eight rows at least when
@@ -290,7 +290,7 @@ pub fn row_tiled_shape(
     simdgroups: u64,
     selected_rows: Option<u64>,
     single_split: bool,
-) -> Option<(u64, u64, u64)> {
+) -> Option<(u64, u64, u64, u64)> {
     let limits = &executes.attention?;
     let wave_width = u64::from(executes.wave_width?);
     let BoundOpKind::CachedAttention {
@@ -356,7 +356,7 @@ pub fn row_tiled_shape(
     } else {
         row_tiled_splits(limits, capacity, *kv_heads, tiles, simdgroups)
     };
-    Some((splits, rows_per_threadgroup, simdgroups))
+    Some((splits, rows_per_threadgroup, simdgroups, block))
 }
 
 /// The dispatch form of a cached attention op under the Legacy row schedule, the first of: the
@@ -388,11 +388,12 @@ pub fn attention_form(
             .row_tiled
             .then(|| row_tiled_shape(executes, kind, policy, simdgroups, None, false))
             .flatten()
-            .map(|(splits, rows_per_threadgroup, simdgroups)| {
+            .map(|(splits, rows_per_threadgroup, simdgroups, block)| {
                 CachedAttentionForm::TwoRangeRowTiled {
                     splits,
                     rows_per_threadgroup,
                     simdgroups,
+                    block,
                 }
             })
     };

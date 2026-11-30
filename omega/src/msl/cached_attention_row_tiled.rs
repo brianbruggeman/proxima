@@ -135,7 +135,7 @@ inline void omega_zero_padded_value_rows(thread simdgroup_float8x8& value, long 
 pub(super) fn render_cached_attention_row_tiled(
     resolved: &BoundOp,
     entry: &str,
-    (rows_per_threadgroup, simdgroups): (u64, u64),
+    tile: (u64, u64, u64),
     cached_kv_codec: Option<Codec>,
     mma_selection: AttentionMmaSelection,
     row_schedule: AttentionRowSchedule,
@@ -151,7 +151,7 @@ pub(super) fn render_cached_attention_row_tiled(
     render_cached_attention_row_tiled_with(
         resolved,
         entry,
-        (rows_per_threadgroup, simdgroups),
+        tile,
         half_operands,
         cached_kv_codec,
         row_schedule,
@@ -162,7 +162,7 @@ pub(super) fn render_cached_attention_row_tiled(
 pub(super) fn render_cached_attention_row_tiled_with(
     resolved: &BoundOp,
     entry: &str,
-    (rows_per_threadgroup, simdgroups): (u64, u64),
+    (rows_per_threadgroup, simdgroups, block): (u64, u64, u64),
     half_operands: bool,
     cached_kv_codec: Option<Codec>,
     row_schedule: AttentionRowSchedule,
@@ -222,7 +222,7 @@ pub(super) fn render_cached_attention_row_tiled_with(
             rows_per_threadgroup,
             *query_groups,
             *head_dim,
-            row_tiled_block(*head_dim),
+            block,
             crate::sized::CACHED_ATTENTION_THREADGROUP_MEMORY_BYTES,
             crate::sized::ATTENTION_ROWS_MAX_STAGED_QUERY_BYTES,
         );
@@ -248,7 +248,6 @@ pub(super) fn render_cached_attention_row_tiled_with(
     let simd_per_head = false;
     #[cfg(not(feature = "metal-attn-variants"))]
     let _ = row_schedule;
-    let block = row_tiled_block(*head_dim);
     // the width of one score plane: half a head for the even and odd planes, a whole head for one plane
     let half_dim = if whole { *head_dim } else { *head_dim / 2 };
     let depth_unroll = if (half_dim / 8).is_multiple_of(2) {
