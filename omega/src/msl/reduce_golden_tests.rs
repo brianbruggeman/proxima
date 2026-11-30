@@ -19,6 +19,8 @@ use crate::reduce_golden_cases_tests::{
 const WRITE_VAR: &str = "PROXIMA_WRITE_MSL_REDUCE_GOLDEN";
 const SMALL_FOLD: u32 = 8;
 const GATHERED_FOLD: u32 = 2048;
+// 2^21 rows of 2048 reach 2^32 elements, past the 2^30 the 32-bit walk may span
+const OVER_REACH_VOCAB: u32 = 1 << 21;
 // nine 32-element blocks: not a multiple of the 256 the row-blocked packed kernel needs, so `packed_row_block` declines
 const FLAT_BLOCK_RUN_FOLD: u32 = 288;
 const FLAT_BLOCK_ELEMENTS: u16 = 32;
@@ -126,6 +128,39 @@ fn metal_reduce_kernel_text_is_pinned_for_rank_one_gathered_cooperative_fold() {
     assert!(
         source.contains("walk0") && source.contains("advance0"),
         "the rank-1 walk renders the gathered operand"
+    );
+}
+
+#[test]
+fn a_synthetic_over_reach_gathered_rank_one_fold_keeps_the_64_bit_walk() {
+    let dtype = elementwise_tanh_op(1).dtype;
+    let bound = gathered_row_sum(dtype, OVER_REACH_VOCAB, GATHERED_FOLD, ROWS);
+    assert!(
+        folds_as_tree(&bound, NumericPolicy::llama_relaxed()),
+        "the case reaches the cooperative form"
+    );
+    assert!(
+        !lowered(
+            &bound,
+            NumericPolicy::llama_relaxed(),
+            &EmitKnobs::default()
+        )
+        .reduce_unit_stride,
+        "lower declines the 32-bit walk past 2^30 reach"
+    );
+    let kernel = emit_with_knobs(
+        &bound,
+        NumericPolicy::llama_relaxed(),
+        &EmitKnobs::default(),
+    )
+    .expect("the reduce renders");
+    assert!(
+        !kernel.source.contains("walk0"),
+        "no 32-bit walk past the reach proof"
+    );
+    assert!(
+        kernel.source.contains("long r = (long)lane"),
+        "the 64-bit general walk renders"
     );
 }
 

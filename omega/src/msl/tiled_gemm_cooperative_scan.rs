@@ -2906,7 +2906,7 @@ pub(super) fn push_cooperative_reduce_body(
     // sequence), a write into a thread-local `long` array, and `rank`
     // 64-bit multiply-adds per operand. For a 4096x4096 matvec that is all
     // of it: the probe measured 1.6 GB/s against llama.cpp Metal's 214.7.
-    if reduce_rank == 1 {
+    if resolved.reduce_unit_stride {
         let reduce_dim = reduce_dims[0] as usize;
         // SUPER-BLOCK TILED PACKED READ. `q4k_element` derives `d`, `dmin` and
         // the 6-bit scale/min per ELEMENT, but all three are constant across a
@@ -3070,12 +3070,7 @@ pub(super) fn push_cooperative_reduce_body(
                 );
             }
             source.push_str(&format!("    off{index} += (long)lane * stride{index};\n"));
-            // 32-bit from here down. The offsets ABOVE stay `long` because a
-            // layout base can legitimately be one; the per-element WALK never
-            // needs that range, and Apple GPUs are 32-bit machines where
-            // 64-bit integer arithmetic is emulated. `u.walk_fits_int` is the
-            // runtime guard — when an operand's span really does exceed
-            // `int`, the 64-bit walk below runs instead.
+            // 32-bit walk is safe: lower proved every operand's reach fits before setting reduce_unit_stride
             source.push_str(&format!("    int walk{index} = (int)off{index};\n"));
             source.push_str(&format!(
                 "    int advance{index} = (int)(stride{index} * {width});\n"
