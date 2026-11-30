@@ -1297,8 +1297,8 @@ pub const BFLOAT16_BLOCK_ELEMENTS: usize = proxima_gguf::quant::bf16::QK_BF16;
 /// What [`codec_cache_token`] returns for a format it has no frozen spelling for.
 const UNRECOGNISED_TOKEN: &str = "unrecognised";
 
-/// The cache and helper-name spelling of `codec`: its frozen [`codec_cache_token`] where it has one,
-/// else its whole field description ([`crate::identity::description_fingerprint`], the scheme
+/// The cache and helper-name spelling of `codec`: its frozen `codec_cache_token` where it has one,
+/// else its whole field description (`description_fingerprint`, the scheme
 /// `kernel_identity` uses for a letterless codec). One shared spelling for every unnamed format let
 /// the second of two splits reuse the first's compiled pipeline, so a format with no frozen token
 /// keys on what it IS, never on a label it lacks. Public so a test names the token a
