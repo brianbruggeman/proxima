@@ -180,7 +180,7 @@ async fn qwen35_hybrid_synthetic_fixture_metal_decode_row549_diagnostic() {
 /// ROW 531 fix: the full-graph decode arm (`moe_pre_gather: false`,
 /// `PROXIMA_MOE_PRE_GATHER=false`) now places recurrent state, conv
 /// history and dense-attention KV roots the same way the pre-gather arm
-/// already did (`ssm_placement_enabled`/`dense_attention_placement_enabled`,
+/// already did (`ssm_placement_enabled`,
 /// `generate.rs`), so device residency is a Metal-backend property, not a
 /// pre-gather-mode property. Runs the full-graph arm twice over the same
 /// fixture and asserts bit-identical ids -- placement changes where a root

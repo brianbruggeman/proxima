@@ -1156,67 +1156,12 @@ pub(super) fn moe_expert_prefetch_requested(value: bool) -> bool {
 }
 
 #[cfg(all(feature = "metal-output-placement", target_os = "macos"))]
-pub(super) struct DenseAttentionBuffers {
-    pub(super) k_first: PlacedBuffer,
-    pub(super) k_second: PlacedBuffer,
-    pub(super) k_pass: PlacedBuffer,
-    pub(super) value: PlacedBuffer,
-    pub(super) even_odd_row_bytes: usize,
-    pub(super) pass_row_bytes: usize,
-    pub(super) value_row_bytes: usize,
-}
-
-#[cfg(all(feature = "metal-output-placement", target_os = "macos"))]
-pub(super) struct DenseAttentionPlacement<'buffers> {
-    pub(super) input_nodes: &'buffers [Option<(NodeId, NodeId, NodeId, NodeId)>],
-    pub(super) buffers: &'buffers [Option<DenseAttentionBuffers>],
-}
-
-// device residency is a backend property, not a pre-gather-mode property
-// (ROW 531 invariant 2): the full-graph decode arm places these roots too.
-#[cfg(all(feature = "metal-output-placement", target_os = "macos"))]
-pub(super) fn dense_attention_placement_supported(
-    is_monolithic_kv: bool,
-    is_metal: bool,
-    force_two_range: bool,
-    seed_cached_len: usize,
-    requested: bool,
-) -> bool {
-    is_monolithic_kv && is_metal && !force_two_range && seed_cached_len == 0 && requested
-}
-
-#[cfg(all(feature = "metal-output-placement", target_os = "macos"))]
-pub(super) fn dense_attention_placed_byte_length(
-    family: &str,
-    positions: usize,
-    row_elements: usize,
-    layer: usize,
-    leaf: &'static str,
-) -> Result<usize, InteropError> {
-    positions
-        .checked_mul(row_elements)
-        .and_then(|elements| elements.checked_mul(core::mem::size_of::<f32>()))
-        .ok_or_else(|| InteropError::PreGatherExecutionUnsupported {
-            architecture: String::from(family),
-            reason: alloc::format!(
-                "layer {layer} dense-attention {leaf} placed buffer size overflowed"
-            ),
-        })
-}
-
-#[cfg(all(feature = "metal-output-placement", target_os = "macos"))]
 pub(super) fn retain_moe_segment_readbacks<RouterPlacement>(
     requested: &mut BTreeMap<NodeId, NodeId>,
     router_cut_placements: &BTreeMap<NodeId, RouterPlacement>,
-    placed_dense_roots: Option<(NodeId, NodeId, NodeId, NodeId)>,
     program: &[Op],
 ) {
     requested.retain(|mapped, original| {
-        if placed_dense_roots
-            .is_some_and(|roots| [roots.0, roots.1, roots.2, roots.3].contains(original))
-        {
-            return false;
-        }
         if router_cut_placements.contains_key(original) {
             // A linked gather-next-router segment can contain both the
             // boundary input and the next router's computed output. Only the
@@ -1666,8 +1611,6 @@ pub(super) struct PreGatherContext<'context, 'mapping, 'file> {
         &'context mut crate::expert_slab::AllLowExpertSourceScratch<'mapping>,
     #[cfg(all(feature = "metal-output-placement", target_os = "macos"))]
     pub(super) ssm_placement: Option<&'context SsmPlacement<'context>>,
-    #[cfg(all(feature = "metal-output-placement", target_os = "macos"))]
-    pub(super) dense_attention_placement: Option<&'context DenseAttentionPlacement<'context>>,
 }
 
 pub(crate) fn program_hash(program: &[Op]) -> u64 {

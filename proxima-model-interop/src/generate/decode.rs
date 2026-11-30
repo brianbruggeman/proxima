@@ -4174,103 +4174,14 @@ impl<'file> LoadedModel<'file> {
             .map(|_| DenseAttentionPadScratch::new())
             .collect();
 
-        // ROW 531 invariant 2: recurrent state, conv history and dense-attention
-        // KV roots are device-resident on Metal regardless of expert-residency
-        // mode, so this gate is the architecture, never the pre-gather flag.
+        // ROW 531 invariant 2: recurrent state and conv history are
+        // device-resident on Metal regardless of expert-residency mode, so this
+        // gate is the architecture, never the pre-gather flag.
         #[cfg(all(feature = "metal-output-placement", target_os = "macos"))]
         let monolithic_kv_architecture = serving_config
             .kv_cache_shape_override
             .unwrap_or(self.kv_cache_shape)
             == KvCacheShape::Monolithic;
-        #[cfg(all(feature = "metal-output-placement", target_os = "macos"))]
-        let dense_attention_placement_enabled = !monolithic_all_low_requested
-            && dense_attention_placement_supported(
-                monolithic_kv_architecture,
-                runtime.is_metal(),
-                force_two_range,
-                seed_cached_len,
-                true,
-            );
-        #[cfg(all(feature = "metal-output-placement", target_os = "macos"))]
-        let dense_attention_input_nodes: Vec<Option<(NodeId, NodeId, NodeId, NodeId)>> =
-            cache_names
-                .iter()
-                .map(|names| match names {
-                    LayerCacheNames::DenseAttention {
-                        k_first,
-                        k_second,
-                        k_pass,
-                        v,
-                    } if dense_attention_placement_enabled => Ok(Some((
-                        find_input_node(&self.program, k_first)?,
-                        find_input_node(&self.program, k_second)?,
-                        find_input_node(&self.program, k_pass)?,
-                        find_input_node(&self.program, v)?,
-                    ))),
-                    _ => Ok(None),
-                })
-                .collect::<Result<_, InteropError>>()?;
-        #[cfg(all(feature = "metal-output-placement", target_os = "macos"))]
-        let serving_context_length = self.serving_context_length(serving_config)? as usize;
-        #[cfg(all(feature = "metal-output-placement", target_os = "macos"))]
-        let dense_attention_positions = kv_extent(
-            (seed_cached_len + ids.len() + max_tokens).min(serving_context_length),
-            serving_context_length,
-            serving_config.kv_bucket_tokens,
-        );
-        #[cfg(all(feature = "metal-output-placement", target_os = "macos"))]
-        let dense_attention_buffers: Vec<Option<DenseAttentionBuffers>> = layer_row_widths
-            .iter()
-            .enumerate()
-            .map(|(layer, widths)| -> Result<_, InteropError> {
-                let LayerPadRowWidths::DenseAttention {
-                    even_odd_row,
-                    pass_row,
-                    v_row,
-                } = widths
-                else {
-                    return Ok(None);
-                };
-                if !dense_attention_placement_enabled {
-                    return Ok(None);
-                }
-                let even_odd_byte_length = dense_attention_placed_byte_length(
-                    self.family(),
-                    dense_attention_positions,
-                    *even_odd_row,
-                    layer,
-                    "rotary key",
-                )?;
-                let pass_byte_length = dense_attention_placed_byte_length(
-                    self.family(),
-                    dense_attention_positions,
-                    *pass_row,
-                    layer,
-                    "pass-through key",
-                )?;
-                let value_byte_length = dense_attention_placed_byte_length(
-                    self.family(),
-                    dense_attention_positions,
-                    *v_row,
-                    layer,
-                    "value",
-                )?;
-                let buffers = DenseAttentionBuffers {
-                    k_first: allocate_placed_buffer(even_odd_byte_length)?,
-                    k_second: allocate_placed_buffer(even_odd_byte_length)?,
-                    k_pass: allocate_placed_buffer(pass_byte_length)?,
-                    value: allocate_placed_buffer(value_byte_length)?,
-                    even_odd_row_bytes: even_odd_row * core::mem::size_of::<f32>(),
-                    pass_row_bytes: pass_row * core::mem::size_of::<f32>(),
-                    value_row_bytes: v_row * core::mem::size_of::<f32>(),
-                };
-                omega::metal::zero_placed_buffer(&buffers.k_first, even_odd_byte_length)?;
-                omega::metal::zero_placed_buffer(&buffers.k_second, even_odd_byte_length)?;
-                omega::metal::zero_placed_buffer(&buffers.k_pass, pass_byte_length)?;
-                omega::metal::zero_placed_buffer(&buffers.value, value_byte_length)?;
-                Ok(Some(buffers))
-            })
-            .collect::<Result<_, _>>()?;
 
         // I11 scheduling level 3: per-layer expert residency, independent
         // of the pool-wide budget below (`ServingConfig::
@@ -4546,11 +4457,10 @@ impl<'file> LoadedModel<'file> {
         // A ring cache carried in from a call that ran without speculation
         // has no slack to rewind into ([`rings_cover_speculation`]), so
         // speculation stays off for that call rather than rewinding inexactly.
-        // A recurrent or dense-attention state placed on the device between
-        // steps has no host copy to resume a partly accepted draft from.
+        // A recurrent state placed on the device between steps
+        // has no host copy to resume a partly accepted draft from.
         #[cfg(all(feature = "metal-output-placement", target_os = "macos"))]
-        let recurrent_state_is_placed = ssm_state_buffers.iter().any(Option::is_some)
-            || dense_attention_buffers.iter().any(Option::is_some);
+        let recurrent_state_is_placed = ssm_state_buffers.iter().any(Option::is_some);
         #[cfg(not(all(feature = "metal-output-placement", target_os = "macos")))]
         let recurrent_state_is_placed = false;
         let speculative_enabled =
@@ -5657,23 +5567,10 @@ not read this cache format; only the single-row decode kernel reads it from the 
                                 roots.push(*value);
                             }
                             LayerCacheRoots::DenseAttention((first, second, pass, value)) => {
-                                #[cfg(all(
-                                    feature = "metal-output-placement",
-                                    target_os = "macos"
-                                ))]
-                                let dense_attention_is_placed =
-                                    dense_attention_buffers[_layer].as_ref().is_some();
-                                #[cfg(not(all(
-                                    feature = "metal-output-placement",
-                                    target_os = "macos"
-                                )))]
-                                let dense_attention_is_placed = false;
-                                if !dense_attention_is_placed {
-                                    roots.push(*first);
-                                    roots.push(*second);
-                                    roots.push(*pass);
-                                    roots.push(*value);
-                                }
+                                roots.push(*first);
+                                roots.push(*second);
+                                roots.push(*pass);
+                                roots.push(*value);
                             }
                             LayerCacheRoots::ShortConv { state_out } => roots.push(*state_out),
                             LayerCacheRoots::Ssm {
@@ -6362,14 +6259,6 @@ not read this cache format; only the single-row decode kernel reads it from the 
                                         maximum_layer: ssm_placement_max_layer,
                                         use_second_as_input: !cached_len.is_multiple_of(2),
                                     }),
-                                    #[cfg(all(
-                                        feature = "metal-output-placement",
-                                        target_os = "macos"
-                                    ))]
-                                    dense_attention_placement: Some(&DenseAttentionPlacement {
-                                        input_nodes: &dense_attention_input_nodes,
-                                        buffers: &dense_attention_buffers,
-                                    }),
                                 },
                                 &mut before_moe_gather,
                             )?)
@@ -6918,18 +6807,7 @@ not read this cache format; only the single-row decode kernel reads it from the 
                                 LayerCacheRoots::DenseAttention((first, second, pass, value)),
                                 LayerCacheState::DenseAttention(cache),
                             ) => {
-                                #[cfg(all(
-                                    feature = "metal-output-placement",
-                                    target_os = "macos"
-                                ))]
-                                let dense_attention_is_placed =
-                                    dense_attention_buffers[layer].as_ref().is_some();
-                                #[cfg(not(all(
-                                    feature = "metal-output-placement",
-                                    target_os = "macos"
-                                )))]
-                                let dense_attention_is_placed = false;
-                                if dense_attention_is_placed || appended_on_device {
+                                if appended_on_device {
                                     continue;
                                 }
                                 let (first_data, _) = evaluated

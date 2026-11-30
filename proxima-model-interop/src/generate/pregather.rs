@@ -715,8 +715,6 @@ impl<'file> LoadedModel<'file> {
             all_low_expert_scratch,
             #[cfg(all(feature = "metal-output-placement", target_os = "macos"))]
             ssm_placement,
-            #[cfg(all(feature = "metal-output-placement", target_os = "macos"))]
-            dense_attention_placement,
         } = context;
         #[cfg(not(feature = "gpu"))]
         let _ = layer_window;
@@ -967,17 +965,11 @@ impl<'file> LoadedModel<'file> {
                 .is_some_and(|placement| placement.buffers.iter().any(Option::is_some));
             #[cfg(not(all(feature = "metal-output-placement", target_os = "macos")))]
             let has_ssm_placement = false;
-            #[cfg(all(feature = "metal-output-placement", target_os = "macos"))]
-            let has_dense_attention_placement = dense_attention_placement
-                .is_some_and(|placement| placement.buffers.iter().any(Option::is_some));
-            #[cfg(not(all(feature = "metal-output-placement", target_os = "macos")))]
-            let has_dense_attention_placement = false;
             // A linked boundary is only valid while every carried state is a
-            // graph value. Placed recurrent or dense-attention outputs live
-            // in caller-owned buffers, so keep the explicit router/gather
-            // boundary whenever either placement is active.
-            let fused_boundary_mode =
-                fused_boundary_requested && !has_ssm_placement && !has_dense_attention_placement;
+            // graph value. Placed recurrent outputs live in caller-owned
+            // buffers, so keep the explicit router/gather boundary whenever
+            // that placement is active.
+            let fused_boundary_mode = fused_boundary_requested && !has_ssm_placement;
             if layer < 3 {
                 debug!(
                     layer = layer as u64,
@@ -985,7 +977,6 @@ impl<'file> LoadedModel<'file> {
                     enabled = fused_boundary_mode,
                     has_segment = segments.gather_next_router.is_some(),
                     ssm = has_ssm_placement,
-                    dense = has_dense_attention_placement,
                     "moe_fused_boundary"
                 );
             }
@@ -1212,17 +1203,9 @@ impl<'file> LoadedModel<'file> {
                     segment_output,
                 );
                 #[cfg(all(feature = "metal-output-placement", target_os = "macos"))]
-                let placed_dense_roots = dense_attention_placement
-                    .and_then(|placement| placement.buffers[layer].as_ref())
-                    .and_then(|_| match self.layer_roots[layer] {
-                        LayerCacheRoots::DenseAttention(roots) => Some(roots),
-                        _ => None,
-                    });
-                #[cfg(all(feature = "metal-output-placement", target_os = "macos"))]
                 retain_moe_segment_readbacks(
                     &mut requested,
                     &plan.router_cut_placements,
-                    placed_dense_roots,
                     program,
                 );
                 let mut requested_nodes: Vec<NodeId> = requested.keys().copied().collect();
@@ -1276,62 +1259,6 @@ impl<'file> LoadedModel<'file> {
                             .collect::<Vec<_>>(),
                         "moe_placement_bindings"
                     );
-                }
-                #[cfg(all(feature = "metal-output-placement", target_os = "macos"))]
-                if is_router
-                    && let Some(placement) = dense_attention_placement
-                    && let (
-                        LayerCacheRoots::DenseAttention(roots),
-                        Some(input_nodes),
-                        Some(buffers),
-                    ) = (
-                        &self.layer_roots[layer],
-                        placement.input_nodes[layer],
-                        placement.buffers[layer].as_ref(),
-                    )
-                {
-                    for (node, buffer) in [
-                        (input_nodes.0, &buffers.k_first),
-                        (input_nodes.1, &buffers.k_second),
-                        (input_nodes.2, &buffers.k_pass),
-                        (input_nodes.3, &buffers.value),
-                    ] {
-                        let mapped = mapping.get(&node).copied().ok_or_else(|| {
-                            InteropError::PreGatherExecutionUnsupported {
-                                architecture: String::from(self.family()),
-                                reason: alloc::format!(
-                                    "layer {layer} dense-attention cache input {node:?} is absent from the router segment"
-                                ),
-                            }
-                        })?;
-                        segment_input_placements.push((mapped, buffer, 0));
-                    }
-                    for (node, buffer, row_bytes) in [
-                        (roots.0, &buffers.k_first, buffers.even_odd_row_bytes),
-                        (roots.1, &buffers.k_second, buffers.even_odd_row_bytes),
-                        (roots.2, &buffers.k_pass, buffers.pass_row_bytes),
-                        (roots.3, &buffers.value, buffers.value_row_bytes),
-                    ] {
-                        let mapped = mapping.get(&node).copied().ok_or_else(|| {
-                            InteropError::PreGatherExecutionUnsupported {
-                                architecture: String::from(self.family()),
-                                reason: alloc::format!(
-                                    "layer {layer} dense-attention cache root {node:?} is absent from the router segment"
-                                ),
-                            }
-                        })?;
-                        let byte_offset =
-                            position_offset.checked_mul(row_bytes).ok_or_else(|| {
-                                InteropError::PreGatherExecutionUnsupported {
-                                    architecture: String::from(self.family()),
-                                    reason: alloc::format!(
-                                        "layer {layer} dense-attention cache offset overflowed"
-                                    ),
-                                }
-                            })?;
-                        segment_output_placements.push((mapped, buffer, byte_offset));
-                        requested_nodes.push(mapped);
-                    }
                 }
                 #[cfg(all(feature = "metal-output-placement", target_os = "macos"))]
                 if let Some(placement) = ssm_placement

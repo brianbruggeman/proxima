@@ -21,10 +21,7 @@ use super::{
     step_batch_needs_logits, visit_moe_router_boundary, visit_moe_router_selections,
 };
 #[cfg(all(test, feature = "metal-output-placement", target_os = "macos"))]
-use super::{
-    dense_attention_placed_byte_length, dense_attention_placement_supported,
-    retain_moe_segment_readbacks, use_metal_output_placements,
-};
+use super::{retain_moe_segment_readbacks, use_metal_output_placements};
 // Reads as unused under an explicit `--features std,metal` single-crate
 // build (every reference below is the fully-qualified `super::PlanNumerics`,
 // never the bare name this import binds), but dropping it breaks `cargo
@@ -55,10 +52,7 @@ pub(super) mod tests {
         step_batch_needs_logits, visit_moe_router_boundary, visit_moe_router_selections,
     };
     #[cfg(all(feature = "metal-output-placement", target_os = "macos"))]
-    use super::{
-        dense_attention_placed_byte_length, dense_attention_placement_supported,
-        retain_moe_segment_readbacks,
-    };
+    use super::retain_moe_segment_readbacks;
     #[cfg(all(feature = "metal", target_os = "macos"))]
     use super::{map_expert_sources_to_segment, use_metal_output_placements};
     use crate::bind::Codec;
@@ -221,31 +215,7 @@ pub(super) mod tests {
 
     #[cfg(all(feature = "metal-output-placement", target_os = "macos"))]
     #[test]
-    fn qwen35_dense_attention_placement_is_qwen35moe_metal_only() {
-        assert!(dense_attention_placement_supported(
-            true, true, false, 0, true
-        ));
-        assert!(!dense_attention_placement_supported(
-            false, true, false, 0, true
-        ));
-        assert!(!dense_attention_placement_supported(
-            true, false, false, 0, true
-        ));
-        assert!(!dense_attention_placement_supported(
-            true, true, true, 0, true
-        ));
-        assert!(!dense_attention_placement_supported(
-            true, true, false, 1, true
-        ));
-        assert!(!dense_attention_placement_supported(
-            true, true, false, 0, false
-        ));
-    }
-
-    #[cfg(all(feature = "metal-output-placement", target_os = "macos"))]
-    #[test]
-    fn qwen35_segment_readback_omits_only_placed_values() {
-        let dense_roots = (NodeId(10), NodeId(11), NodeId(12), NodeId(13));
+    fn qwen35_segment_readback_omits_only_resident_cut_inputs() {
         let router_cut_placements = BTreeMap::from([(NodeId(20), ())]);
         let original = BTreeMap::from([
             (NodeId(1), NodeId(10)),
@@ -290,42 +260,28 @@ pub(super) mod tests {
         retain_moe_segment_readbacks(
             &mut router_requested,
             &router_cut_placements,
-            Some(dense_roots),
             &router_program,
         );
-        assert_eq!(
-            router_requested,
-            BTreeMap::from([(NodeId(2), NodeId(20)), (NodeId(3), NodeId(30))])
-        );
+        assert_eq!(router_requested, original.clone());
 
         let mut gather_requested = original.clone();
         retain_moe_segment_readbacks(
             &mut gather_requested,
             &router_cut_placements,
-            Some(dense_roots),
             &gather_program,
         );
-        assert_eq!(gather_requested, BTreeMap::from([(NodeId(3), NodeId(30))]));
+        assert_eq!(
+            gather_requested,
+            BTreeMap::from([(NodeId(1), NodeId(10)), (NodeId(3), NodeId(30))])
+        );
 
         let mut unplaced_requested = original.clone();
         retain_moe_segment_readbacks(
             &mut unplaced_requested,
             &BTreeMap::<NodeId, ()>::new(),
-            None,
             &[],
         );
         assert_eq!(unplaced_requested, original);
-    }
-
-    #[cfg(all(feature = "metal-output-placement", target_os = "macos"))]
-    #[test]
-    fn qwen35_dense_attention_placed_size_is_checked() {
-        assert_eq!(
-            dense_attention_placed_byte_length("qwen35", 32, 128, 3, "value")
-                .expect("a normal cache extent fits"),
-            16_384
-        );
-        assert!(dense_attention_placed_byte_length("qwen35", usize::MAX, 2, 3, "value").is_err());
     }
 
     #[cfg(all(feature = "metal", target_os = "macos"))]

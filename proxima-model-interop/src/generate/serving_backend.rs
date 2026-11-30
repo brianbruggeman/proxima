@@ -8,7 +8,6 @@
 //! (`decode.rs`, roughly lines 1250-1650) has no such boundary: its one
 //! closure owns `layer_caches: Vec<LayerCacheState>` (logical, host-only
 //! `Vec<f32>` state -- already medium-independent) ALONGSIDE
-//! `dense_attention_buffers: Vec<Option<DenseAttentionBuffers>>` and
 //! `ssm_state_buffers: Vec<Option<(PlacedBuffer, PlacedBuffer)>>` (Metal
 //! device-resident, correctness depends on stable addresses -- `decode.rs`'s
 //! own doc on `ROW 531 invariant 2`), plus a stateful residency policy
@@ -39,8 +38,8 @@
 //! `snapshot` (`proxima-core/src/serving_state.rs`'s `enter_verify`) never clones or
 //! aliases a device buffer -- there is no device buffer inside it to clone.
 //!
-//! [`MetalPlacementResources`] shows where `decode.rs`'s two device-resident
-//! locals belong once a Metal `ServingBackend` is written: owned fields on a
+//! [`MetalPlacementResources`] shows where `decode.rs`'s device-resident
+//! local belongs once a Metal `ServingBackend` is written: owned fields on a
 //! handle a backend impl holds behind `&mut self`, mutated in place across
 //! `evaluate` calls (stable addresses satisfied by construction -- the
 //! handle itself is never cloned, only `&mut`-borrowed), instead of bare
@@ -87,17 +86,15 @@ pub(super) trait ServingBackend {
     ) -> Result<(Self::Step, ServingCache), Self::Error>;
 }
 
-/// Where `decode.rs`'s two Metal device-resident locals belong once a real
-/// Metal [`ServingBackend`] exists: `dense_attention` mirrors
-/// `dense_attention_buffers: Vec<Option<DenseAttentionBuffers>>`
-/// (`decode.rs` line ~1355, allocated at ~1370-1403), `ssm_state` mirrors
+/// Where `decode.rs`'s Metal device-resident local belongs once a real
+/// Metal [`ServingBackend`] exists: `ssm_state` mirrors
 /// `ssm_state_buffers: Vec<Option<(PlacedBuffer, PlacedBuffer)>>`
-/// (`decode.rs` line ~1469, allocated at ~1476-1487) -- both indexed by
-/// layer, both currently bare locals threaded through the decode closure by
+/// (`decode.rs` line ~1469, allocated at ~1476-1487) -- indexed by
+/// layer, currently a bare local threaded through the decode closure by
 /// hand. Owned here instead: a Metal backend holds one `MetalPlacementResources`
 /// behind `&mut self` and mutates its buffers in place every `evaluate`
 /// call, so their addresses stay stable for exactly the reason `decode.rs`'s
-/// `ROW 531 invariant 2` comment requires, without either buffer ever
+/// `ROW 531 invariant 2` comment requires, without the buffer ever
 /// crossing into a `ServingCache` that `ServingState::Verify` clones.
 ///
 /// Deliberately unconstructed: no `allocate_placed_buffer`, no
@@ -106,7 +103,6 @@ pub(super) trait ServingBackend {
 /// scope for this module.
 #[cfg(all(feature = "metal-output-placement", target_os = "macos"))]
 pub(super) struct MetalPlacementResources {
-    pub(super) dense_attention: Vec<Option<DenseAttentionBuffers>>,
     pub(super) ssm_state: Vec<Option<(PlacedBuffer, PlacedBuffer)>>,
 }
 
