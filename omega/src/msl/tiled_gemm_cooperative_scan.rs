@@ -2642,7 +2642,9 @@ pub(crate) fn wide_cooperative_reduce_width(_reduction_total: u64) -> u64 {
     SIMD_WIDTH
 }
 
-#[cfg(feature = "metal-wide-cooperative-reduce")]
+/// Lanes per cooperative-reduce output: the width `lower` wrote onto the op from
+/// Metal's `executes_for` facts, one simdgroup when none was written. The Q4K super-block
+/// kernel's lane math is fixed to one simdgroup.
 pub(super) fn cooperative_reduce_width(
     resolved: &BoundOp,
     quantized: &[Option<Codec>],
@@ -2653,20 +2655,6 @@ pub(super) fn cooperative_reduce_width(
         return SIMD_WIDTH;
     }
     resolved.reduce_width.map_or(SIMD_WIDTH, u64::from)
-}
-
-/// Feature off: always `SIMD_WIDTH`, the byte-identical prior dispatch
-/// shape -- see [`cooperative_reduce_width`]'s doc (the `metal-wide-
-/// cooperative-reduce` arm) for the scaling this default-off build never
-/// takes.
-#[cfg(not(feature = "metal-wide-cooperative-reduce"))]
-pub(super) fn cooperative_reduce_width(
-    _resolved: &BoundOp,
-    _quantized: &[Option<Codec>],
-    _reduce_dims: &[u16],
-    _knobs: &EmitKnobs,
-) -> u64 {
-    SIMD_WIDTH
 }
 
 /// [`tiled_gemm_threadgroup_width`]'s own nsg multiplier for the packed
