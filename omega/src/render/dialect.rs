@@ -207,6 +207,47 @@ pub trait Dialect {
     ) -> Option<String> {
         None
     }
+    /// The statements, indented by `indent` and newline terminated, that declare operand
+    /// `position`'s row base `off_base{position}`: its uniform base plus the stride of each of
+    /// `output_axes` at the output coordinate held in `coordinate`, computed once before a
+    /// unit-stride walk ([`crate::render::lane_loop`]); `gather` is the operand's gather slot, and
+    /// `None` is returned when the dialect spells no such walk or none for a gathered operand.
+    fn unit_walk_base(
+        &self,
+        _position: usize,
+        _gather: Option<usize>,
+        _output_axes: &[u16],
+        _coordinate: &str,
+        _indent: &str,
+    ) -> Option<String> {
+        None
+    }
+    /// The head of a loop over `counter` from `start` by `step` up to `bound`, through its opening
+    /// brace, any line after the first indented by `indent`, for a reduction whose flat index is the
+    /// element index on its one axis; `None` when the dialect spells no unit-stride walk.
+    fn unit_walk_loop(
+        &self,
+        _counter: &str,
+        _bound: &str,
+        _start: &str,
+        _step: &str,
+        _indent: &str,
+    ) -> Option<String> {
+        None
+    }
+    /// The statement, indented by `indent` and newline terminated, that sets `offset` of operand
+    /// `position` from its row base and `counter` stepped over the reduction axis `reduce_dim`;
+    /// `None` when the dialect spells no unit-stride walk.
+    fn unit_walk_offset(
+        &self,
+        _counter: &str,
+        _position: usize,
+        _reduce_dim: u16,
+        _offset: &str,
+        _indent: &str,
+    ) -> Option<String> {
+        None
+    }
     /// The statements, indented by `indent` and newline terminated, that merge the `value` of each
     /// of `width` lanes under `op` in `element_type`, leaving the result in `value` (lane 0) or
     /// declared as `reduced`; `None` when the dialect spells no cross-lane fold of `op`

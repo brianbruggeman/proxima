@@ -2446,28 +2446,6 @@ fn push_unit_stride_broadcast_loop(
     ));
 }
 
-fn push_unit_stride_fold_header(
-    source: &mut String,
-    resolved: &BoundOp,
-    output_axes: &[u16],
-    lane_start: &str,
-    lane_step: &str,
-) {
-    for index in 0..resolved.operands().len() {
-        source.push_str(&format!(
-            "    long long off_base{index} = u.operand_base[{index}];\n"
-        ));
-        for dim in output_axes {
-            source.push_str(&format!(
-                "    off_base{index} += full_coord[{dim}] * u.operand_strides[{index}][{dim}];\n"
-            ));
-        }
-    }
-    source.push_str(&format!(
-        "    #pragma unroll 8\n    for (unsigned int r = {lane_start}; r < (unsigned int)u.reduction_total; r += {lane_step}) {{\n"
-    ));
-}
-
 struct HoistedEpilogue {
     before_loop: String,
     in_loop: String,
@@ -3883,12 +3861,15 @@ fn push_cooperative_reduce_body(
         && (block_reduce || !packed_chunked)
         && gather_count(resolved) == 0;
     let generic_fold = !lane_major && !block_reduce && !unit_fold && !packed_chunked;
-    if generic_fold {
-        let lanes = u32::try_from(wave).map_err(|_| EmitError::GridExceedsThreadIndex {
+    let lane_count = || {
+        u32::try_from(wave).map_err(|_| EmitError::GridExceedsThreadIndex {
             node: resolved.node,
             threads: wave,
             limit: u64::from(u32::MAX),
-        })?;
+        })
+    };
+    if generic_fold {
+        let lanes = lane_count()?;
         crate::render::lane_fold(
             &Cuda { target },
             source,
@@ -3899,17 +3880,29 @@ fn push_cooperative_reduce_body(
             ("full_coord", ""),
         )
         .map_err(|refusal| EmitError::CudaLayoutRefused { refusal })?;
+    } else if unit_fold && (!lean || guarded) {
+        let (fold_start, fold_step) = if lane_major {
+            ("fold_warp", format!("{LANE_MAJOR_WARPS}u"))
+        } else if block_reduce {
+            ("tid", "blockDim.x".to_string())
+        } else {
+            ("lane", format!("{wave}u"))
+        };
+        crate::render::lane_loop(
+            &Cuda { target },
+            source,
+            resolved,
+            (element_type, "    "),
+            lane_count()?,
+            (fold_start, &fold_step),
+            ("full_coord", ""),
+        )
+        .map_err(|refusal| EmitError::CudaLayoutRefused { refusal })?;
+        if guarded {
+            source.push_str("    }\n");
+        }
     } else if !lean || guarded {
-        if unit_fold {
-            let (fold_start, fold_step) = if lane_major {
-                ("fold_warp", format!("{LANE_MAJOR_WARPS}u"))
-            } else if block_reduce {
-                ("tid", "blockDim.x".to_string())
-            } else {
-                ("lane", format!("{wave}u"))
-            };
-            push_unit_stride_fold_header(source, resolved, output_axes, fold_start, &fold_step);
-        } else if packed_chunked {
+        if packed_chunked {
             source.push_str(&format!(
                 "    for (long long chunk = (long long)lane * 8; chunk < u.reduction_total; chunk += {wave} * 8) {{\n"
             ));
@@ -3945,10 +3938,10 @@ fn push_cooperative_reduce_body(
                 "    #pragma unroll 8\n    for (long long r = {lane_start}; r < u.reduction_total; r += {lane_stride}) {{\n"
             ));
         }
-        if reduce_rank > 0 && !packed_chunked && !unit_fold {
+        if reduce_rank > 0 && !packed_chunked {
             push_reduction_coord_decompose(source, "r", reduce_rank, reduce_rank_len, "        ");
         }
-        if reduce_rank > 0 && !unit_fold {
+        if reduce_rank > 0 {
             for (index, dim) in reduce_dims.iter().enumerate() {
                 source.push_str(&format!(
                     "        full_coord[{dim}] = reduction_coord[{index}];\n"
@@ -3963,11 +3956,6 @@ fn push_cooperative_reduce_body(
             if codec.is_some() {
                 let (_, layout, _, _) = &resolved.operands()[index];
                 push_packed_matmul_offset(source, index, layout, output_axes, resolved, "        ");
-            } else if unit_fold {
-                let reduce_dim = reduce_dims[0];
-                source.push_str(&format!(
-                    "        long long off{index} = off_base{index} + (long long)r * u.operand_strides[{index}][{reduce_dim}];\n"
-                ));
             } else {
                 source.push_str(&format!(
                     "        long long off{index} = u.operand_base[{index}];\n"

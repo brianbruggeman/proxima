@@ -325,6 +325,53 @@ impl Dialect for Cuda {
         ))
     }
 
+    fn unit_walk_base(
+        &self,
+        position: usize,
+        gather: Option<usize>,
+        output_axes: &[u16],
+        coordinate: &str,
+        indent: &str,
+    ) -> Option<String> {
+        if gather.is_some() {
+            return None;
+        }
+        let mut source =
+            format!("{indent}long long off_base{position} = u.operand_base[{position}];\n");
+        for dim in output_axes {
+            source.push_str(&format!(
+                "{indent}off_base{position} += {coordinate}[{dim}] * u.operand_strides[{position}][{dim}];\n"
+            ));
+        }
+        Some(source)
+    }
+
+    fn unit_walk_loop(
+        &self,
+        counter: &str,
+        bound: &str,
+        start: &str,
+        step: &str,
+        indent: &str,
+    ) -> Option<String> {
+        Some(format!(
+            "#pragma unroll 8\n{indent}for (unsigned int {counter} = {start}; {counter} < (unsigned int){bound}; {counter} += {step}) {{"
+        ))
+    }
+
+    fn unit_walk_offset(
+        &self,
+        counter: &str,
+        position: usize,
+        reduce_dim: u16,
+        offset: &str,
+        indent: &str,
+    ) -> Option<String> {
+        Some(format!(
+            "{indent}long long {offset} = off_base{position} + (long long){counter} * u.operand_strides[{position}][{reduce_dim}];\n"
+        ))
+    }
+
     fn lane_combine(
         &self,
         op: ScalarOp,

@@ -84,7 +84,7 @@ pub fn ordered_fold<D: Dialect>(
         (quantized, element_type),
         &body_indent,
         ("full_coord", ""),
-        (narrow, false),
+        (narrow, false, false),
     )?;
     source.push_str(&format!("{indent}}}\n"));
     Ok(())
@@ -113,10 +113,68 @@ pub fn lane_fold<D: Dialect>(
     let BoundOpKind::Reduce { reduce_op, .. } = &resolved.kind else {
         return Err(Refusal::NotAReduce);
     };
+    lane_loop(
+        dialect,
+        source,
+        resolved,
+        (element_type, indent),
+        width,
+        ("lane", &format!("{width}u")),
+        coordinate,
+    )?;
+    let merge = dialect
+        .lane_combine(*reduce_op, "accumulator", width, element_type, indent)
+        .ok_or(Refusal::NoSpelling("lane combine"))?;
+    source.push_str(&merge);
+    Ok(())
+}
+
+/// The loop of [`lane_fold`] without its lane merge, for a kernel whose lanes merge another way.
+/// Where `resolved` lowered [`BoundOp::reduce_unit_stride`] and the dialect spells the walk for
+/// the loop and for every operand's base (a dialect may decline a gathered operand), the lane walks `r = start; r < reduction_total; r += step` at unit
+/// stride from a per-operand row base hoisted before the loop; else it walks the `width`-lane
+/// strided loop and decodes the reduction coordinate every step.
+///
+/// # Errors
+/// [`Refusal::NotAReduce`] for any other op, else [`Refusal::NoSpelling`] naming the first token
+/// the dialect does not spell.
+pub fn lane_loop<D: Dialect>(
+    dialect: &D,
+    source: &mut String,
+    resolved: &BoundOp,
+    (element_type, indent): (&str, &str),
+    width: u32,
+    (start, step): (&str, &str),
+    coordinate: (&str, &str),
+) -> Result<(), Refusal> {
+    let BoundOpKind::Reduce { output_axes, .. } = &resolved.kind else {
+        return Err(Refusal::NotAReduce);
+    };
     let quantized: Vec<Option<Codec>> = resolved.operand_formats().collect();
-    let head = dialect
-        .strided_loop("r", "u.reduction_total", width, indent)
-        .ok_or(Refusal::NoSpelling("strided loop"))?;
+    let unit_walk = resolved
+        .reduce_unit_stride
+        .then(|| {
+            let head = dialect.unit_walk_loop("r", "u.reduction_total", start, step, indent)?;
+            let bases = gather_slots(resolved)
+                .into_iter()
+                .enumerate()
+                .map(|(position, gather)| {
+                    dialect.unit_walk_base(position, gather, output_axes, coordinate.0, indent)
+                })
+                .collect::<Option<String>>()?;
+            Some((head, bases))
+        })
+        .flatten();
+    let unit = unit_walk.is_some();
+    let head = match unit_walk {
+        Some((head, bases)) => {
+            source.push_str(&bases);
+            head
+        }
+        None => dialect
+            .strided_loop("r", "u.reduction_total", width, indent)
+            .ok_or(Refusal::NoSpelling("strided loop"))?,
+    };
     source.push_str(&format!("{indent}{head}\n"));
     push_fold_step(
         dialect,
@@ -125,13 +183,9 @@ pub fn lane_fold<D: Dialect>(
         (&quantized, element_type),
         &format!("{indent}    "),
         coordinate,
-        (false, true),
+        (false, true, unit),
     )?;
     source.push_str(&format!("{indent}}}\n"));
-    let merge = dialect
-        .lane_combine(*reduce_op, "accumulator", width, element_type, indent)
-        .ok_or(Refusal::NoSpelling("lane combine"))?;
-    source.push_str(&merge);
     Ok(())
 }
 
@@ -144,7 +198,7 @@ fn push_fold_step<D: Dialect>(
     (quantized, element_type): (&[Option<Codec>], &str),
     body_indent: &str,
     coordinate: (&str, &str),
-    (narrow, hoisted): (bool, bool),
+    (narrow, hoisted, unit): (bool, bool, bool),
 ) -> Result<(), Refusal> {
     let BoundOpKind::Reduce {
         reduce_op,
@@ -158,7 +212,7 @@ fn push_fold_step<D: Dialect>(
     let rank = resolved.extents.len();
     let reduce_dims = reduction_dims(resolved, output_axes);
     let operand_count = resolved.operands().len();
-    if !reduce_dims.is_empty() {
+    if !unit && !reduce_dims.is_empty() {
         push_reduction_decode(
             dialect,
             source,
@@ -168,11 +222,27 @@ fn push_fold_step<D: Dialect>(
             (narrow, coordinate),
         )?;
     }
+    let unit_dim = match unit {
+        true => Some(
+            *reduce_dims
+                .first()
+                .ok_or(Refusal::NoSpelling("unit walk axis"))?,
+        ),
+        false => None,
+    };
     let slots = gather_slots(resolved);
     for (position, slot) in slots.iter().enumerate() {
         let offset = format!("off{position}");
         match dialect.fold_offset(resolved, quantized, position, output_axes, body_indent) {
             Some(text) => source.push_str(&text),
+            None if unit => {
+                let text = unit_dim
+                    .and_then(|dim| {
+                        dialect.unit_walk_offset("r", position, dim, &offset, body_indent)
+                    })
+                    .ok_or(Refusal::NoSpelling("unit walk offset"))?;
+                source.push_str(&text);
+            }
             None => {
                 let base = format!("u.operand_base[{position}]");
                 source.push_str(&format!(
