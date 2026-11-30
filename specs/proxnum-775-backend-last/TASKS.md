@@ -175,6 +175,11 @@ Each item is one ticket of 20 minutes or less unless marked "split". A slice tha
       5. Apply the refusal to multi-row decode split.
       6. Fit the sub-unit tile (rows 2-7) and the whole-plane %16 gate only if a shipped shape needs them.
       7. CUDA states `AttentionLimits` and reads the shared form instead of `cuda_cached_attention_class` (`omega/src/cuda.rs:4500`). This deletes per-backend debt.
+  - [ ] A9 owner (2026-11-30, relayed): "why aren't we building attention in the same way across all of the models. and if we need a way to build via config - let's add that."
+    - Config attention schedule: `RuntimeConfig` gains an attention schedule (simdgroups, tile rows, flash; each unset by default).
+    - `device_facts` writes it into `Executes::attention_schedule`, and unset fields leave the shared lowering's shape-and-device derivation in charge.
+    - Config is one more facts source; every architecture lowers through the one `attention_form`.
+    - Acceptance: a config-set schedule changes the lowered form exactly as the emit-knob variant did (A5d truth table), an unset config equals today's plans bit for bit (the inverted-entry comparison), and the interop serving config passes it through (peer).
   - Open: prefill is 3.1-7.5 ms/token against llama.cpp's 0.66-2.28, unattributed (the profile runs logged no `op_profile_kind` lines). Peak footprint is still 3.5-4x llama.cpp. The arena sizes split scratch at the 32-split ceiling because refit does not rebuild the arena. The row-tiled shared-form scratch stays a pooled buffer outside the arena cap.
 
 ### 3. render::<Dialect> is spelling only
