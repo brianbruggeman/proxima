@@ -218,6 +218,7 @@ impl Dialect for Wgsl {
         _element_type: &str,
         inputs: &[String],
         gathers: usize,
+        _extra_outputs: usize,
     ) -> Option<String> {
         let mut source = String::new();
         push_bindings(&mut source, inputs, 0, gathers);
@@ -281,11 +282,15 @@ impl Dialect for Wgsl {
         Some(push_body_steps(source, body, indent, element_type))
     }
 
-    fn finish(&self, value: &str, element_type: &str) -> Option<String> {
+    fn store(&self, value: &str, element_type: &str) -> Option<String> {
         Some(format!(
-            "    out[gid] = {};\n}}\n",
+            "    out[gid] = {};\n",
             write_cast(element_type, value)
         ))
+    }
+
+    fn end(&self) -> Option<String> {
+        Some(String::from("}\n"))
     }
 }
 

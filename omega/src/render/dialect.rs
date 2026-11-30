@@ -97,13 +97,14 @@ pub trait Dialect {
     }
     /// Everything from the kernel's name through the declaration of `gid`, newline terminated:
     /// `inputs[index]` is the element type of the buffer bound at `index`, `gathers` the number of
-    /// gather index buffers.
+    /// gather index buffers, `extra_outputs` the output buffers bound after the first (a twin's).
     fn kernel_entry(
         &self,
         _entry: &str,
         _element_type: &str,
         _inputs: &[String],
         _gathers: usize,
+        _extra_outputs: usize,
     ) -> Option<String> {
         None
     }
@@ -183,9 +184,46 @@ pub trait Dialect {
     ) -> Option<String> {
         None
     }
-    /// The store of `value`, computed in `element_type`, to this lane's output element and the end
-    /// of the kernel.
-    fn finish(&self, _value: &str, _element_type: &str) -> Option<String> {
+    /// The store of `value`, computed in `element_type`, to this lane's output element, indented one
+    /// level and newline terminated.
+    fn store(&self, _value: &str, _element_type: &str) -> Option<String> {
+        None
+    }
+    /// The closing of the kernel, after the last store, newline terminated.
+    fn end(&self) -> Option<String> {
+        None
+    }
+    /// The store of `value`, computed in `element_type`, to this lane's element of extra output
+    /// `output` (the twin's), indented by `indent` and newline terminated; `None` when the dialect
+    /// binds no second output.
+    fn store_extra(
+        &self,
+        _output: usize,
+        _value: &str,
+        _element_type: &str,
+        _indent: &str,
+    ) -> Option<String> {
+        None
+    }
+    /// `value`, an unsigned coordinate or the thread id, as the [`Dialect::index`] type; a dialect
+    /// whose coordinates are already that type keeps this default.
+    fn as_index(&self, value: &str) -> String {
+        String::from(value)
+    }
+    /// The module-scope helper the reciprocal decode calls through [`Dialect::divmod_statement`],
+    /// newline terminated, or `None` when the dialect has none.
+    fn divmod_helper(&self) -> Option<String> {
+        None
+    }
+    /// The statement dividing `numerator` by `divisor` without an integer divide: the remainder goes
+    /// to `remainder`, and the quotient to `quotient` when it is wanted. No indent, no terminator.
+    fn divmod_statement(
+        &self,
+        _quotient: Option<&str>,
+        _numerator: &str,
+        _divisor: &str,
+        _remainder: &str,
+    ) -> Option<String> {
         None
     }
 }

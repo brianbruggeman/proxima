@@ -221,6 +221,7 @@ impl Dialect for Cuda {
         element_type: &str,
         inputs: &[String],
         gathers: usize,
+        _extra_outputs: usize,
     ) -> Option<String> {
         let mut source = String::new();
         push_kernel_entry(
@@ -272,7 +273,11 @@ impl Dialect for Cuda {
         Some(push_body_steps(source, body, indent, element_type))
     }
 
-    fn finish(&self, value: &str, _element_type: &str) -> Option<String> {
-        Some(format!("    out[gid] = {value};\n}}\n"))
+    fn store(&self, value: &str, _element_type: &str) -> Option<String> {
+        Some(format!("    out[gid] = {value};\n"))
+    }
+
+    fn end(&self) -> Option<String> {
+        Some(String::from("}\n"))
     }
 }
