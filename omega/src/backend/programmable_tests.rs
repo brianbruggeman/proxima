@@ -116,8 +116,8 @@ fn measuring_a_cpu_candidate_binds_once_across_identity_and_executes() {
         "the warmup and measurement executes must have run"
     );
     assert_eq!(
-        binds, 1,
-        "the entry's lowering fills the memo; the identity and every execute hit"
+        binds, 0,
+        "the first plan lowered these inputs, so the cache serves the entry and the memo the rest"
     );
 }
 

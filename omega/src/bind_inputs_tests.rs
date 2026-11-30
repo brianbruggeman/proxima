@@ -785,7 +785,9 @@ mod inverted_entry {
     use proxima_tensor::{BoundOp, resolve_named_blocks};
 
     use super::*;
-    use crate::backend::{Engine, GpuDriver, Plan, device_facts, plan_named, plan_named_with_config};
+    use crate::backend::{
+        Engine, GpuDriver, Plan, device_facts, lower_under, plan_named, plan_named_with_config,
+    };
     use crate::config::RuntimeConfig;
     #[cfg(feature = "cpu")]
     use crate::backend::{BackendError, execute_plan_named};
@@ -1223,5 +1225,134 @@ mod inverted_entry {
         );
         println!("skipped: {skipped:?}");
         assert!(compared > 0, "no plan compared anything");
+    }
+
+    fn rows_program(dtype: DType, body: ScalarOp) -> Vec<Op> {
+        let mut program = Vec::new();
+        let rows = proxima_tensor::spec::input_leaf(
+            &mut program,
+            dtype,
+            vec![Extent::Symbolic(0)],
+            "input_0",
+        );
+        append(
+            &mut program,
+            Op::Elementwise {
+                dtype,
+                body,
+                operands: vec![(
+                    rows,
+                    proxima_tensor::IndexMap::Affine(proxima_tensor::projection(1, &[0])),
+                )],
+                name: None,
+            },
+        );
+        program
+    }
+
+    fn planned(
+        driver: GpuDriver,
+        config: Option<&RuntimeConfig>,
+        program: &[Op],
+        rows: u64,
+    ) -> (Result<Identity, String>, u64) {
+        let values = vec![1.0; rows as usize];
+        let named = [("input_0", values.as_slice().into())];
+        crate::bind_plan::BIND_AND_LOWER_CALLS.scoped(|| match config {
+            Some(configured) => plan_named_with_config(configured, program, &[rows], &named, &[])
+                .map_err(|error| error.to_string())
+                .and_then(|(plan, _)| identity_of(&plan)),
+            None => plan_named(
+                Engine::Gpu,
+                Some(driver),
+                program,
+                &[rows],
+                &named,
+                &[],
+                NumericPolicy::default(),
+            )
+            .map_err(|error| error.to_string())
+            .and_then(|plan| identity_of(&plan)),
+        })
+    }
+
+    #[test]
+    fn a_second_plan_of_the_same_program_binds_nothing() {
+        let dtype = Codec::default()
+            .to_dtype()
+            .expect("the default format is a scalar");
+        let mut drivers: Vec<(GpuDriver, &str)> = Vec::new();
+        println!("skipped: cuda, hip have no runtime opened on this host");
+        #[cfg(all(feature = "metal", target_os = "macos"))]
+        drivers.push((GpuDriver::Metal, "metal"));
+        #[cfg(feature = "wgpu-backend")]
+        match crate::wgpu_driver::probe_adapter() {
+            Ok(_) => drivers.push((GpuDriver::Wgpu, "wgpu")),
+            Err(error) => println!("skipped: wgsl has no adapter ({error})"),
+        }
+        let negate = rows_program(dtype, ScalarOp::Negate);
+        let exponential = rows_program(dtype, ScalarOp::Exponential);
+        let mut checked = 0usize;
+        for (driver, label) in &drivers {
+            let (first, first_binds) = planned(*driver, None, &negate, 2);
+            let first = first.unwrap_or_else(|error| panic!("{label}: first plan: {error}"));
+            assert_eq!(first_binds, 1, "{label}: the first plan lowers once");
+            let (second, second_binds) = planned(*driver, None, &negate, 2);
+            assert_eq!(second_binds, 0, "{label}: the second plan lowers nothing");
+            assert_eq!(second.as_ref(), Ok(&first), "{label}: ops and identities");
+
+            let configured = RuntimeConfig {
+                gpu_driver: (*label).to_owned(),
+                engine: "gpu".into(),
+                ..RuntimeConfig::default()
+            };
+            let (first, _) = planned(*driver, Some(&configured), &negate, 2);
+            let first = first.unwrap_or_else(|error| panic!("{label}: configured: {error}"));
+            let (second, second_binds) = planned(*driver, Some(&configured), &negate, 2);
+            assert_eq!(second_binds, 0, "{label}: the second configured plan");
+            assert_eq!(second.as_ref(), Ok(&first), "{label}: configured identities");
+
+            let (_, other_program) = planned(*driver, None, &exponential, 2);
+            assert_eq!(other_program, 1, "{label}: a different program lowers");
+            let (_, other_symbols) = planned(*driver, None, &negate, 3);
+            assert_eq!(other_symbols, 1, "{label}: different symbols lower");
+
+            let values = [1.0; 5];
+            let named = [("input_0", values.as_slice().into())];
+            let blocks = resolve_named_blocks(&exponential, &named).expect("the block resolves");
+            let device = device_facts(*driver, None).expect("the driver states its facts");
+            let under = |facts: &Executes| {
+                crate::bind_plan::BIND_AND_LOWER_CALLS.scoped(|| {
+                    lower_under(
+                        facts,
+                        None,
+                        &exponential,
+                        &[5],
+                        &blocks,
+                        &[],
+                        (NumericPolicy::default(), false),
+                        (None, &[]),
+                    )
+                    .map(|(_, lowered)| lowered.0.resolved)
+                })
+            };
+            let (cold, cold_binds) = under(&device);
+            let cold = cold.expect("the program lowers under the device facts");
+            let (warm, warm_binds) = under(&device);
+            let toggled = if device.forms.contains(proxima_tensor::Form::PartialScalarUnit) {
+                device.without(proxima_tensor::Form::PartialScalarUnit)
+            } else {
+                device.with(proxima_tensor::Form::PartialScalarUnit)
+            };
+            let (other, base_binds) = under(&toggled);
+            other.expect("the toggled facts lower the same program");
+            assert_eq!((cold_binds, warm_binds), (1, 0), "{label}: same facts");
+            assert_eq!(warm.expect("the cached lowering").len(), cold.len());
+            assert_eq!(base_binds, 1, "{label}: different facts lower");
+            checked += 1;
+        }
+        println!("checked the cache over {checked} drivers");
+        #[cfg(all(feature = "metal", target_os = "macos"))]
+        assert!(checked > 0, "no driver checked the cache");
     }
 }

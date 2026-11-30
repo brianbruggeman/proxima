@@ -97,6 +97,8 @@ use crate::bind_plan::{Lowered, lower_for};
 #[cfg(proxima_lower_front)]
 use crate::block_contract::BlockContractError;
 #[cfg(proxima_lower_front)]
+use crate::lowered_cache::{self, LoweredKey, block_shapes};
+#[cfg(proxima_lower_front)]
 use alloc::borrow::Cow;
 #[cfg(proxima_lower_front)]
 use proxima_tensor::Form;
@@ -1682,17 +1684,31 @@ pub(crate) fn lower_under<'program>(
     );
     let checked = (config.is_some() || facts.forms.contains(Form::BlocksPairedAtBind))
         .then_some(placed);
-    lower_for(
-        program,
-        symbols,
-        blocks,
-        outputs,
-        (numeric, layout),
+    let key = block_shapes(blocks).map(|shapes| LoweredKey {
+        program: program.to_vec(),
+        symbols: symbols.to_vec(),
+        blocks: shapes,
+        outputs: outputs.to_vec(),
+        numeric,
+        layout,
         fusion,
         activation_storage,
-        checked,
-        facts,
-    )
+        placed: checked.map(<[NodeId]>::to_vec),
+        facts: *facts,
+    });
+    lowered_cache::through(key, program, || {
+        lower_for(
+            program,
+            symbols,
+            blocks,
+            outputs,
+            (numeric, layout),
+            fusion,
+            activation_storage,
+            checked,
+            facts,
+        )
+    })
 }
 
 /// What [`lower_front`] returns: the facts the program was lowered under, and the narrowed

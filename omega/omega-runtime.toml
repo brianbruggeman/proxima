@@ -397,6 +397,15 @@ reciprocal_min_elements = 65536
 # Overridable per-build via `OMEGA_SPANS_UNIFORM_CACHE_ENTRIES`.
 uniform_cache_entries = 4096
 
+[lowered_cache]
+# programs whose lowering (`bind_and_lower`) one thread keeps between plans, so planning the same
+# program again under the same facts and bind inputs binds nothing (see `lowered_cache.rs`).
+# Least recently used goes first. Cost of raising it: one lowered program (resolved ops,
+# shapes, formats) retained per entry. Cost of lowering it below the number of distinct
+# programs a workload re-plans: a re-plan lowers again, as it did before the cache.
+# Overridable per-build via `OMEGA_LOWERED_CACHE_ENTRIES`.
+entries = 16
+
 [command_buffer]
 # ops in the FIRST command buffer of a chunked decode step. The GPU cannot
 # start until the first buffer is committed, and committing needs every op in

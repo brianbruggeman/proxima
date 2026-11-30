@@ -79,12 +79,12 @@ Each item is one ticket of 20 minutes or less unless marked "split". A slice tha
   - [x] Slice C (done: `CpuPlan::bind_memo` `omega/src/backend.rs:1383`, closure `:2274`; per-execute bind deltas first 1 -> 1, second 1 -> 0, test `a_configured_cpu_plan_reuses_its_lowered_program_on_the_second_execute`) a lowered-program memo owned by the CPU plan (`CpuPlan`, no global, no lock), keyed by program, symbols, effective outputs, leaf formats, `Executes` and the `BindConfig` fields, compared with `==` because `Op` is `PartialEq` only, storing what `bind_lowered` returns; a hit clones the ops, `check_shapes` still runs on a hit.
   - [x] Slice D the CPU identity reads the memo (a cache hit), so packed CPU identity strings then carry the real formats (a correction). Done: `CpuPlan::lowered_ops` (`omega/src/backend.rs:2291`) over `memoized_cpu_bind` (:2259); identity, warmup and measurement executes of one CPU candidate add exactly 1 to `BIND_AND_LOWER_CALLS` (`measuring_a_cpu_candidate_binds_once_across_identity_and_executes`, `omega/src/backend/programmable_tests.rs:74`).
 - [ ] 1.6 entry: `plan_named` / `plan_named_with_config` run infer, bind, lower and cache, then `match engine` selects only the dialect and driver. Measured selection lowers once per candidate's facts (N lowers on first selection, 0 on re-selection through the 1.5 cache); it does not render one lowered program N times. Slices:
-  - [ ] L1 facts supply: `device_facts(driver, config)` in `omega/src/backend.rs`, called by every planner and probe; replaces `GpuDriver::executes`.
-  - [ ] L2 one `BindConfig` and narrowing from (config, facts).
-  - [ ] L3 one prepare (infer, blocks, outputs, leaf formats) before facts are used.
-  - [ ] L4 the CPU joins the entry.
-  - [ ] L5 a GPU lowered-program cache.
-  - [ ] L6 the entry matches only for render and run.
+  - [x] L1 facts supply: `device_facts(driver, config)` in `omega/src/backend.rs`, called by every planner and probe; replaces `GpuDriver::executes`. Landed `dd88e3db6e7`.
+  - [x] L2 one `BindConfig` and narrowing from (config, facts). Landed `53ab8136d91`.
+  - [x] L3 one prepare (infer, blocks, outputs, leaf formats) before facts are used. Landed `16176552189`.
+  - [x] L4 the CPU joins the entry. Landed `40358f2eb73`. L4b note: a CPU named plan discards the front (its plan keeps the program and the named blocks), and `prepare_step` re-infers on every execute; the seeded memo carries the lowering, not the inference.
+  - [x] L5 a lowered-program cache for every engine: `lower_under` keys the lowering in `lowered_cache::through` (a thread-local `RefCell`, as Metal's `UNIFORM_BUFFERS`; capacity `LOWERED_CACHE_ENTRIES` from `omega-runtime.toml`), so a second plan of the same program under the same facts adds 0 to `BIND_AND_LOWER_CALLS`. Landed with commit "feat(omega): cache the lowered program across plans" (test `a_second_plan_of_the_same_program_binds_nothing`).
+  - [x] L6 the entry matches only for render and run. Landed `78e8e08e463`, with the fix `681998f8d79` (the shared front compiles only where a planner calls it).
 
 ### 2. Move each schedule decision into `lower` (one decision per slice)
 - [x] 2.1 Cooperative-reduce admission: shared `reduce_shape_is_cooperative` / `reduce_may_fold_as_tree` (`omega/src/lowering.rs:137,154`); CUDA's copy deleted, Metal (`msl/emit_and_classify.rs:2438,2454`) and WGSL (`wgsl.rs:310`) keep only their device gates until 1.1. Green: metal,instrument check + clippy, val 702/0 (`p775-logs/inv21-1..3.log`); cuda,wgpu-backend check + clippy, val 219/0 (`inv21b-1..3.log`). After the import removal at `cuda.rs:65` (cuda-gated, `lib.rs:64`): metal,instrument clippy 0, `doc_citations` 11/0 (`inv21c-1..2.log`).

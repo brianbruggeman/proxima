@@ -61,6 +61,8 @@ pub mod bind_plan;
 pub mod block_contract;
 #[cfg(feature = "std")]
 pub mod config;
+#[cfg(proxima_lower_front)]
+pub(crate) mod lowered_cache;
 #[cfg(all(feature = "coreml-lane", target_os = "macos"))]
 pub mod coreml;
 #[cfg(feature = "cuda")]

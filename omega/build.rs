@@ -404,6 +404,14 @@ fn emit_sizing_consts() {
         "pub const UNIFORM_CACHE_ENTRIES: u64 = {uniform_cache_entries};\n"
     ));
 
+    let lowered_cache_entries = require_nonzero(
+        "lowered_cache.entries",
+        resolve_int(&root, "lowered_cache", "entries"),
+    );
+    out.push_str(&format!(
+        "pub const LOWERED_CACHE_ENTRIES: usize = {lowered_cache_entries};\n"
+    ));
+
     for (key, name) in [
         ("queue_depth", "OWNER_QUEUE_DEPTH"),
         ("plan_capacity", "OWNER_PLAN_CAPACITY"),
