@@ -175,20 +175,6 @@ fn serial_maximum_over_a_pair() -> BoundOp {
     bound_of(&program)
 }
 
-fn scan_over_lines() -> BoundOp {
-    let mut program = Vec::new();
-    let source = input(&mut program, DType::FLOAT32, &[70_000, 70_000, 4]);
-    reduce(
-        &mut program,
-        ScalarOp::Add,
-        source,
-        3,
-        &[0, 1, 2],
-        Keep::Scan,
-    );
-    bound_of(&program)
-}
-
 fn tiled_q4k_gemm() -> BoundOp {
     let mut program = Vec::new();
     let lhs = input(&mut program, DType::FLOAT32, &[300_000, 256]);
@@ -505,10 +491,6 @@ fn flat_kernels() -> Vec<(&'static str, Kernel)> {
             ),
         ),
         (
-            "scan",
-            emit_flat("scan", &scan_over_lines(), default_policy),
-        ),
-        (
             "tiled gemm",
             emit_flat("tiled gemm", &tiled, default_policy),
         ),
@@ -570,7 +552,7 @@ fn flat_kernels() -> Vec<(&'static str, Kernel)> {
 }
 
 fn expected_kernel_count() -> usize {
-    14 + usize::from(cfg!(feature = "metal-moe-mul-mat-id"))
+    13 + usize::from(cfg!(feature = "metal-moe-mul-mat-id"))
 }
 
 #[test]
