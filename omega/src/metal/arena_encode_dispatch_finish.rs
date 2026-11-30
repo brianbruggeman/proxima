@@ -277,8 +277,8 @@ pub(super) fn arena_allocations(
         }
         found.position_extras.push(extras_start..found.extras.len());
         let mut released = Vec::new();
-        // written by the partial dispatch and read by the merge dispatch of this one op, so
-        // it is released at its own position
+        // the partial and merge dispatch of one op share its position's encoder, so the scratch
+        // is live exactly from this position to the release below
         let scratch = scratch_bytes(bound).map(|bytes| {
             found.allocations.push(Allocation {
                 bytes: bytes.max(1),
@@ -301,28 +301,48 @@ pub(super) fn arena_allocations(
     found
 }
 
-/// Bytes of scratch the arena holds for a decode attention position: a single-row op
-/// reserves the compiled split ceiling whatever its key range, so the size survives a
-/// refit; a multi-row op sizes by its key range and a shared scratch is one buffer for
-/// every op, so both stay plan-owned ([`attention_scratch_buffer`]).
+/// Bytes of scratch the arena holds for an attention position: every op whose form does not
+/// share one plan-level buffer ([`attention_scratch_buffer`]), live over its own position only.
+/// The size is the larger of the op's own length and the compiled split ceiling over its output,
+/// so a refit that moves a multi-row op's key range (and its lowered split count) never
+/// outgrows what the arena reserved.
 #[cfg(feature = "metal-plan-stable-buffers")]
-fn arena_scratch_bytes(plan: &Plan, bound: &BoundOp) -> Option<usize> {
-    let decode = matches!(
-        bound.kind,
-        BoundOpKind::CachedAttention { query_rows: 1, .. }
-    );
-    let shared =
-        scratch_is_shared_with_schedule(bound, plan.numeric_policy, plan.attention_row_schedule);
-    (decode && !shared)
-        .then(|| {
-            cached_attention_scratch_len_with_schedule(
-                bound,
-                plan.numeric_policy,
-                plan.attention_row_schedule,
-            )
-        })
-        .flatten()
-        .map(|elements| elements as usize * 4)
+fn arena_scratch_bytes(plan: &Plan, splits_max: u64, bound: &BoundOp) -> Option<usize> {
+    arena_scratch_elements(
+        bound,
+        plan.numeric_policy,
+        plan.attention_row_schedule,
+        splits_max,
+    )
+    .map(|elements| elements as usize * 4)
+}
+
+#[cfg(any(test, feature = "metal-plan-stable-buffers"))]
+fn arena_scratch_elements(
+    bound: &BoundOp,
+    numeric_policy: NumericPolicy,
+    schedule: crate::msl::AttentionRowSchedule,
+    splits_max: u64,
+) -> Option<u64> {
+    if scratch_is_shared_with_schedule(bound, numeric_policy, schedule) {
+        return None;
+    }
+    cached_attention_scratch_len_with_schedule(bound, numeric_policy, schedule)
+        .map(|elements| elements.max(split_ceiling_scratch_len(bound, splits_max)))
+}
+
+#[cfg(any(test, feature = "metal-plan-stable-buffers"))]
+fn split_ceiling_scratch_len(bound: &BoundOp, splits_max: u64) -> u64 {
+    let BoundOpKind::CachedAttention { head_dim, .. } = &bound.kind else {
+        return 0;
+    };
+    let total_elements = bound
+        .extents
+        .iter()
+        .product::<u64>()
+        .checked_div(*head_dim)
+        .unwrap_or(0);
+    total_elements * splits_max * (2 + head_dim)
 }
 
 /// The barrier group of each position of a concurrent plan: a new group opens at
@@ -406,13 +426,18 @@ pub(super) fn build_buffer_arena(
         "buffer arena sized against the naive (no-reuse) transient sum"
     );
 
+    let splits_max = u64::from(
+        crate::msl::executes_for(&plan.emit_knobs)
+            .attention_splits_max
+            .unwrap_or(0),
+    );
     let mut found = arena_allocations(
         resolved,
         retires,
         &outputs,
         &plan.resident_nodes,
         is_placed,
-        |bound| arena_scratch_bytes(plan, bound),
+        |bound| arena_scratch_bytes(plan, splits_max, bound),
     );
     let peak_bytes = peak_live_bytes(&found.allocations, &found.releases);
     let reuse_factor = naive_transient_bytes as f64 / peak_bytes.max(1) as f64;
@@ -1008,31 +1033,15 @@ pub(super) fn attention_scratch_buffer(
         let mut buffers = Vec::with_capacity(plan.prepared.resolved.len());
         let shared = shared_attention_scratch(&device, plan)?;
         for bound in &plan.prepared.resolved {
-            let in_arena = arena_scratch_bytes(plan, bound).is_some();
-            let buffer = match cached_attention_scratch_len_with_schedule(
+            // every non-shared op's scratch is an arena allocation; with the arena unbuilt the
+            // encoder's per-call scratch serves it, so no plan-lifetime buffer exists per layer
+            let buffer = scratch_is_shared_with_schedule(
                 bound,
                 plan.numeric_policy,
                 plan.attention_row_schedule,
-            ) {
-                Some(_) if in_arena => None,
-                Some(_)
-                    if scratch_is_shared_with_schedule(
-                        bound,
-                        plan.numeric_policy,
-                        plan.attention_row_schedule,
-                    ) =>
-                {
-                    shared.as_deref().cloned()
-                }
-                Some(elements) => Some(allocate_buffer_for(
-                    "attention_scratch",
-                    "plan",
-                    &device,
-                    elements as usize,
-                    DType::FLOAT32,
-                )?),
-                None => None,
-            };
+            )
+            .then(|| shared.as_deref().cloned())
+            .flatten();
             buffers.push(buffer);
         }
         let _ = plan.attention_scratch.set(PlanAttentionScratch {
@@ -7244,6 +7253,10 @@ pub(super) mod attention_scratch_len_tests {
     #[cfg(all(feature = "metal-attn-variants", feature = "metal-attn-split-rows"))]
     use crate::msl::AttentionRowSchedule;
 
+    #[cfg(feature = "metal-plan-stable-buffers")]
+    use super::{
+        Allocation, BTreeSet, Vec, arena_allocations, arena_scratch_elements, peak_live_bytes,
+    };
     use super::{BoundOp, cached_attention_scratch_len};
     #[cfg(all(feature = "metal-attn-variants", feature = "metal-attn-split-rows"))]
     use super::{
@@ -7605,6 +7618,92 @@ pub(super) mod attention_scratch_len_tests {
             cached_attention_scratch_len(&decode, policy),
             Some(8 * crate::sized::ATTENTION_SPLIT_MAX * (2 + 256))
         );
+    }
+
+    /// 42 layers of prefill attention, each a single-range op whose split-merge scratch is
+    /// written by its partial and read by its merge inside one position: the arena holds one
+    /// layer's scratch at a time, and no layer keeps a plan-lifetime buffer.
+    #[cfg(feature = "metal-plan-stable-buffers")]
+    #[test]
+    fn prefill_attention_scratch_peaks_at_one_layer_across_forty_two_layers() {
+        const LAYERS: u32 = 42;
+        let policy = NumericPolicy::llama_relaxed();
+        let schedule = crate::msl::AttentionRowSchedule::legacy();
+        let template = prefill_single_range_bound(512);
+        let layers: Vec<BoundOp> = (0..LAYERS)
+            .map(|layer| {
+                let mut bound = template.clone();
+                bound.node = NodeId(100 + layer);
+                bound
+            })
+            .collect();
+        let one_layer = arena_scratch_elements(
+            &template,
+            policy,
+            schedule,
+            crate::sized::ATTENTION_SPLIT_MAX,
+        )
+        .expect("a single-range prefill op is not a shared form, so the arena owns its scratch")
+            as usize
+            * 4;
+        let retires = vec![Vec::new(); layers.len()];
+
+        let found = arena_allocations(
+            &layers,
+            &retires,
+            &BTreeSet::new(),
+            &BTreeSet::new(),
+            |_| false,
+            |bound| {
+                arena_scratch_elements(bound, policy, schedule, crate::sized::ATTENTION_SPLIT_MAX)
+                    .map(|elements| elements as usize * 4)
+            },
+        );
+
+        let scratch_allocations = found
+            .allocations
+            .iter()
+            .filter(|allocation| allocation.bytes == one_layer)
+            .count();
+        assert_eq!(
+            scratch_allocations, LAYERS as usize,
+            "every layer's scratch is an arena allocation"
+        );
+        let scratch_only: Vec<Allocation> = found
+            .allocations
+            .iter()
+            .map(|allocation| Allocation {
+                bytes: if allocation.bytes == one_layer {
+                    one_layer
+                } else {
+                    0
+                },
+                first: allocation.first,
+                resident: allocation.resident,
+            })
+            .collect();
+        assert!(
+            peak_live_bytes(&scratch_only, &found.releases) <= 2 * one_layer,
+            "scratch is released at its own position, so the live peak is one layer, not 42"
+        );
+    }
+
+    #[cfg(feature = "metal-plan-stable-buffers")]
+    fn prefill_single_range_bound(rows: u64) -> BoundOp {
+        let mut bound = openchat_shaped_bound(rows, 0, rows);
+        let BoundOpKind::CachedAttention { operands, .. } = &mut bound.kind else {
+            panic!("openchat_shaped_bound returns cached attention");
+        };
+        operands.push((
+            NodeId(8),
+            Layout {
+                base: 0,
+                strides: vec![1].into(),
+            },
+            None,
+            None,
+        ));
+        bound
     }
 }
 

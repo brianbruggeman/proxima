@@ -997,22 +997,9 @@ pub struct Plan {
     /// reason -- see [`PlanUniforms`]'s own doc.
     #[cfg(feature = "metal-plan-stable-buffers")]
     pub(super) uniforms: core::cell::OnceCell<PlanUniforms>,
-    /// One scratch buffer per plan position, `None` for every position
-    /// other than a `CachedAttention` op -- redesign §4c
-    /// ([`NumericRewrite::ContextSplitMerge`]): the split kernel's own
-    /// write set, the merge kernel's own read set (`crate::msl::Binding::
-    /// Scratch`'s own doc). Sized once, for the compiled MAXIMUM split
-    /// count (`crate::sized::ATTENTION_SPLIT_MAX`) regardless of which
-    /// `NumericPolicy` this call happens to run under -- the same "always
-    /// allocate room for the compiled ceiling" stance [`BufferArena`]'s own
-    /// output slots take, so a later call narrowing/widening the active
-    /// policy never needs a resize. Deliberately plan-owned rather than
-    /// folded into [`BufferArena`]'s own whole-buffer reuse: that arena's
-    /// slot-sharing invariant ("whole-buffer sharing only", that struct's
-    /// own doc) is unverified against a SECOND buffer per position in this
-    /// pass -- see `attention-kernel-design.md` §4c risk 1. A future slice
-    /// folding this into the arena's own reuse is free to do so without
-    /// changing this field's read side ([`attention_scratch_buffer`]).
+    /// The shared-form pooled attention scratch only, `None` per position otherwise: every other
+    /// `CachedAttention` op's split-merge scratch is a [`BufferArena`] allocation live for its own
+    /// position, sized to the compiled split ceiling ([`attention_scratch_buffer`]).
     #[cfg(feature = "metal-plan-stable-buffers")]
     pub(super) attention_scratch: core::cell::OnceCell<PlanAttentionScratch>,
     /// Per-position `(pipeline, bindings, grid)` resolved once, lazily, on
