@@ -883,6 +883,7 @@ fn push_signature_operands(
 /// `device const bindings[index]*` buffer: the entry the shared elementwise body asks the dialect for.
 pub(super) fn kernel_entry_with_bindings(
     bindings: &[String],
+    epilogue_operand_count: usize,
     gather_count: usize,
     entry: &str,
     element_type: &str,
@@ -892,7 +893,7 @@ pub(super) fn kernel_entry_with_bindings(
     push_signature_bindings(
         &mut source,
         bindings,
-        0,
+        epilogue_operand_count,
         gather_count,
         entry,
         element_type,

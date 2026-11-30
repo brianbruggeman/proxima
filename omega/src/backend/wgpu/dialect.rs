@@ -218,11 +218,12 @@ impl Dialect for Wgsl {
         entry: &str,
         _element_type: &str,
         inputs: &[String],
+        epilogues: usize,
         gathers: usize,
         _extra_outputs: usize,
     ) -> Option<String> {
         let mut source = String::new();
-        push_bindings(&mut source, inputs, 0, gathers);
+        push_bindings(&mut source, inputs, epilogues, gathers);
         kernel_signature(&mut source, entry);
         Some(source)
     }

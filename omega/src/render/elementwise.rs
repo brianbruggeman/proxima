@@ -94,6 +94,7 @@ pub fn elementwise<D: Dialect>(
                 entry,
                 element_type,
                 &inputs,
+                0,
                 gathers,
                 usize::from(twin_body.is_some()),
             )
@@ -442,6 +443,7 @@ mod tests {
             entry: &str,
             _element_type: &str,
             inputs: &[String],
+            _epilogues: usize,
             _gathers: usize,
             extra_outputs: usize,
         ) -> Option<String> {

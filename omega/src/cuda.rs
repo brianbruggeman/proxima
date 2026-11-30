@@ -3103,32 +3103,34 @@ fn flat_packed_rows(resolved: &BoundOp, quantized: &[Option<Codec>]) -> bool {
         .all(|(_, (_, layout, _, _))| packed_reduction_in_order(layout, output_axes, resolved))
 }
 
-// mirrors `crate::msl::elementwise_reduce_core::push_serial_reduce_body`'s
-// own identical allow: one CUDA C reduce body needs every one of the
-// fold's axis/rank/operand facts in scope at once, and this crate's other
-// renderer already carries the same shape rather than a param-bundling
-// struct for read-only rendering inputs.
-#[allow(
-    clippy::too_many_arguments,
-    reason = "the parameters mirror the Metal twin's renderer inputs field for field, and bundling them into a struct would only relocate the count"
-)]
-fn push_serial_reduce_body(
+/// The serial reduce kernel body for a broadcast-reduce epilogue: the fold writes one value per
+/// output coordinate, and the epilogue is then written over every reduced axis through
+/// `broadcast_out_strides`. A non-broadcast serial reduce is [`crate::render::reduce_serial`]; this
+/// write loop is CUDA-only text until another backend renders the broadcast epilogue.
+fn push_broadcast_serial_reduce_body(
     target: Target,
     source: &mut String,
     resolved: &BoundOp,
-    output_axes: &[u16],
-    reduce_dims: &[u16],
-    rank: usize,
-    rank_len: usize,
-    output_rank: usize,
-    output_rank_len: usize,
-    reduce_rank: usize,
     quantized: &[Option<Codec>],
     element_type: &str,
-    epilogue_body: &ComposedBody,
-    epilogue_operands: &[BoundOperand],
-    is_broadcast_epilogue: bool,
 ) -> Result<(), EmitError> {
+    let BoundOpKind::Reduce {
+        output_axes,
+        epilogue_body,
+        epilogue_operands,
+        ..
+    } = &resolved.kind
+    else {
+        return Err(EmitError::RenderKindMismatch {
+            node: resolved.node,
+            expected: "keep::reduce fold",
+            found: resolved.kind.name(),
+        });
+    };
+    let reduce_dims = reduction_dims(resolved, output_axes);
+    let rank = resolved.extents.len();
+    let rank_len = rank.max(1);
+    let reduce_rank = reduce_dims.len();
     source.push_str("    if (gid >= u.output_total) { return; }\n");
 
     source.push_str(&format!("    long long full_coord[{rank_len}];\n"));
@@ -3136,23 +3138,17 @@ fn push_serial_reduce_body(
         source.push_str(&format!("    full_coord[{dim}] = 0;\n"));
     }
 
-    if output_rank > 0 {
-        source.push_str(&format!("    long long output_coord[{output_rank_len}];\n"));
+    if rank > 0 {
+        source.push_str(&format!("    long long output_coord[{rank_len}];\n"));
         source.push_str("    long long remaining = gid;\n");
-        for index in (0..output_rank).rev() {
+        for index in (0..rank).rev() {
             source.push_str(&format!(
                 "    output_coord[{index}] = remaining % u.output_extents[{index}]; \
                  remaining /= u.output_extents[{index}];\n"
             ));
         }
-        if is_broadcast_epilogue {
-            for dim in 0..rank {
-                source.push_str(&format!("    full_coord[{dim}] = output_coord[{dim}];\n"));
-            }
-        } else {
-            for (index, dim) in output_axes.iter().enumerate() {
-                source.push_str(&format!("    full_coord[{dim}] = output_coord[{index}];\n"));
-            }
+        for dim in 0..rank {
+            source.push_str(&format!("    full_coord[{dim}] = output_coord[{dim}];\n"));
         }
     }
 
@@ -3167,60 +3163,37 @@ fn push_serial_reduce_body(
     )
     .map_err(|refusal| EmitError::CudaLayoutRefused { refusal })?;
 
-    if is_broadcast_epilogue {
-        // The reduction produces one value per output coordinate, while the
-        // broadcast epilogue must write that value over every reduced axis.
-        // Rebuild each full coordinate after the fold; the fold loop leaves
-        // `full_coord` at its final reduction coordinate.
-        source.push_str("    long long broadcast_full_coord[");
-        source.push_str(&format!("{rank_len}];\n"));
-        for dim in 0..rank {
-            source.push_str(&format!(
-                "    broadcast_full_coord[{dim}] = output_coord[{dim}];\n"
-            ));
-        }
-        source.push_str(
-            "    for (long long broadcast_r = 0; broadcast_r < u.reduction_total; broadcast_r++) {\n",
-        );
-        if reduce_rank > 0 {
-            source.push_str("        long long broadcast_remaining = broadcast_r;\n");
-            for index in (0..reduce_rank).rev() {
-                source.push_str(&format!(
-                    "        long long broadcast_coord_{index} = broadcast_remaining % u.reduction_extents[{index}]; broadcast_remaining /= u.reduction_extents[{index}];\n"
-                ));
-            }
-            for (index, dim) in reduce_dims.iter().enumerate() {
-                source.push_str(&format!(
-                    "        broadcast_full_coord[{dim}] = broadcast_coord_{index};\n"
-                ));
-            }
-        }
-        source.push_str("        long long broadcast_out_offset = u.out_base;\n");
-        for dim in 0..rank {
-            source.push_str(&format!(
-                "        broadcast_out_offset += broadcast_full_coord[{dim}] * u.broadcast_out_strides[{dim}];\n"
-            ));
-        }
-        crate::render::reduce_epilogue_write(
-            &Cuda { target },
-            source,
-            epilogue_body,
-            epilogue_operands,
-            rank,
-            element_type,
-            "        ",
-            |dim| format!("broadcast_full_coord[{dim}]"),
-            "accumulator",
-            "broadcast_out_offset",
-        )
-        .map_err(|refusal| EmitError::CudaLayoutRefused { refusal })?;
-        source.push_str("    }\n");
-        return Ok(());
-    }
-    source.push_str("    long long out_offset = u.out_base;\n");
+    // The reduction produces one value per output coordinate, while the
+    // broadcast epilogue must write that value over every reduced axis.
+    // Rebuild each full coordinate after the fold; the fold loop leaves
+    // `full_coord` at its final reduction coordinate.
+    source.push_str("    long long broadcast_full_coord[");
+    source.push_str(&format!("{rank_len}];\n"));
     for dim in 0..rank {
         source.push_str(&format!(
-            "    out_offset += full_coord[{dim}] * u.out_strides[{dim}];\n"
+            "    broadcast_full_coord[{dim}] = output_coord[{dim}];\n"
+        ));
+    }
+    source.push_str(
+        "    for (long long broadcast_r = 0; broadcast_r < u.reduction_total; broadcast_r++) {\n",
+    );
+    if reduce_rank > 0 {
+        source.push_str("        long long broadcast_remaining = broadcast_r;\n");
+        for index in (0..reduce_rank).rev() {
+            source.push_str(&format!(
+                "        long long broadcast_coord_{index} = broadcast_remaining % u.reduction_extents[{index}]; broadcast_remaining /= u.reduction_extents[{index}];\n"
+            ));
+        }
+        for (index, dim) in reduce_dims.iter().enumerate() {
+            source.push_str(&format!(
+                "        broadcast_full_coord[{dim}] = broadcast_coord_{index};\n"
+            ));
+        }
+    }
+    source.push_str("        long long broadcast_out_offset = u.out_base;\n");
+    for dim in 0..rank {
+        source.push_str(&format!(
+            "        broadcast_out_offset += broadcast_full_coord[{dim}] * u.broadcast_out_strides[{dim}];\n"
         ));
     }
     crate::render::reduce_epilogue_write(
@@ -3228,20 +3201,16 @@ fn push_serial_reduce_body(
         source,
         epilogue_body,
         epilogue_operands,
-        output_rank,
+        rank,
         element_type,
-        "    ",
-        |dim| {
-            if output_rank > 0 {
-                format!("output_coord[{dim}]")
-            } else {
-                "0".to_string()
-            }
-        },
+        "        ",
+        |dim| format!("broadcast_full_coord[{dim}]"),
         "accumulator",
-        "out_offset",
+        "broadcast_out_offset",
     )
-    .map_err(|refusal| EmitError::CudaLayoutRefused { refusal })
+    .map_err(|refusal| EmitError::CudaLayoutRefused { refusal })?;
+    source.push_str("    }\n");
+    Ok(())
 }
 
 fn push_reduction_coord_decompose(
@@ -4247,10 +4216,29 @@ fn render_reduce(
         .filter(|_| staged.is_none() && grouped.is_none());
     let gemm = grouped.map(|plan| &plan.gemm).or(planned.as_ref());
     let route = grouped.map(|plan| &plan.route);
+    let row_tile = (target.card_asm && uniform_inputs)
+        .then(|| row_tile_axis(resolved, quantized))
+        .flatten();
+    let serial =
+        staged.is_none() && gemm.is_none() && row_tile.is_none() && !resolved.reduce_folds_as_tree;
     let mut source = String::new();
     preamble(target, &mut source);
     push_packed_accessors(target, &mut source, quantized)?;
     push_chunk_runs(target, &mut source, quantized)?;
+    if serial && !is_broadcast_epilogue {
+        let kernel = crate::render::reduce_serial(
+            &Cuda { target },
+            resolved,
+            entry,
+            quantized,
+            operand_types,
+            element_type,
+            false,
+        )
+        .map_err(|refusal| EmitError::CudaLayoutRefused { refusal })?;
+        source.push_str(&kernel);
+        return Ok((finish_translation_unit(target, source), "serial-reduce"));
+    }
     if let Some(plan) = gemm {
         source.push_str(MMA_INSTRUCTION);
         push_mma_runs(&mut source, plan)?;
@@ -4348,10 +4336,7 @@ fn render_reduce(
         } else {
             "mma-gemm"
         }
-    } else if let Some(tile_index) = (target.card_asm && uniform_inputs)
-        .then(|| row_tile_axis(resolved, quantized))
-        .flatten()
-    {
+    } else if let Some(tile_index) = row_tile {
         push_row_tiled_cooperative_body(
             target,
             &mut source,
@@ -4379,23 +4364,7 @@ fn render_reduce(
         )?;
         "cooperative-reduce"
     } else {
-        push_serial_reduce_body(
-            target,
-            &mut source,
-            resolved,
-            output_axes,
-            &reduce_dims,
-            rank,
-            rank_len,
-            output_rank,
-            output_rank_len,
-            reduce_rank,
-            quantized,
-            element_type,
-            epilogue_body,
-            epilogue_operands,
-            is_broadcast_epilogue,
-        )?;
+        push_broadcast_serial_reduce_body(target, &mut source, resolved, quantized, element_type)?;
         "serial-reduce"
     };
     source.push_str("}\n");

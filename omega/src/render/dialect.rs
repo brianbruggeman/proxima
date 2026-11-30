@@ -99,12 +99,15 @@ pub trait Dialect {
     }
     /// Everything from the kernel's name through the declaration of `gid`, newline terminated:
     /// `inputs[index]` is the element type of the buffer bound at `index`, `gathers` the number of
-    /// gather index buffers, `extra_outputs` the output buffers bound after the first (a twin's).
+    /// gather index buffers, `epilogues` the reduce epilogue operand buffers bound after the inputs
+    /// (plain `element_type` buffers), `extra_outputs` the output buffers bound after the first (a
+    /// twin's).
     fn kernel_entry(
         &self,
         _entry: &str,
         _element_type: &str,
         _inputs: &[String],
+        _epilogues: usize,
         _gathers: usize,
         _extra_outputs: usize,
     ) -> Option<String> {

@@ -175,11 +175,13 @@ impl Dialect for Msl {
         entry: &str,
         element_type: &str,
         inputs: &[String],
+        epilogues: usize,
         gathers: usize,
         extra_outputs: usize,
     ) -> Option<String> {
         Some(kernel_entry_with_bindings(
             inputs,
+            epilogues,
             gathers,
             entry,
             element_type,

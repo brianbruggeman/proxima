@@ -863,26 +863,6 @@ fn push_packed_row_uniform_fields(
     ));
 }
 
-/// Declares the `Uniforms` fields a gather needs — the WGSL counterpart of
-/// `crate::msl::push_gather_uniform_fields`. Declared only when
-/// `gather_count > 0`, so a gather-free kernel's `Uniforms` struct is
-/// byte-for-byte what it was before gather existed.
-fn push_gather_uniform_fields(source: &mut String, gather_count: usize, rank_len: usize) {
-    if gather_count == 0 {
-        return;
-    }
-    source.push_str(&format!(
-        "    gather_index_base: array<i32, {gather_count}>,\n"
-    ));
-    source.push_str(&format!(
-        "    gather_index_strides: array<array<i32, {rank_len}>, {gather_count}>,\n"
-    ));
-    source.push_str(&format!(
-        "    gather_element_stride: array<i32, {gather_count}>,\n"
-    ));
-    source.push_str(&format!("    gather_extent: array<i32, {gather_count}>,\n"));
-}
-
 /// Records an out-of-range fetched index into `fault[gather_slot]` — the
 /// WGSL counterpart of `crate::msl::push_gather_fault_check`. `atomicMax`
 /// plays the same role `atomic_fetch_max_explicit` does on the Metal side:
@@ -1207,9 +1187,6 @@ fn render_reduce(
     quantized: &[Option<Codec>],
 ) -> Result<String, EmitError> {
     let BoundOpKind::Reduce {
-        output_axes,
-        epilogue_body,
-        epilogue_operands,
         epilogue_broadcast_axes,
         ..
     } = &resolved.kind
@@ -1235,116 +1212,21 @@ fn render_reduce(
             reason: "the broadcast-reduce epilogue (epilogue_broadcast_axes) has no WGSL renderer yet",
         });
     }
-    let rank = resolved.extents.len();
-    let rank_len = rank.max(1);
-    let operand_count = resolved.operands().len();
-    let output_rank = output_axes.len();
-    let output_rank_len = output_rank.max(1);
-    let reduce_dims = reduction_dims(resolved, output_axes);
-    let reduce_rank = reduce_dims.len();
-    let reduce_rank_len = reduce_rank.max(1);
-    let gather_total = gather_count(resolved);
-    let epilogue_operand_count = epilogue_operands.len();
-
-    let mut uniforms = String::new();
-    uniforms.push_str("struct Uniforms {\n");
-    uniforms.push_str("    output_total: i32,\n");
-    uniforms.push_str("    reduction_total: i32,\n");
-    uniforms.push_str(&format!(
-        "    output_extents: array<i32, {output_rank_len}>,\n"
-    ));
-    uniforms.push_str(&format!(
-        "    reduction_extents: array<i32, {reduce_rank_len}>,\n"
-    ));
-    uniforms.push_str(&format!("    operand_base: array<i32, {operand_count}>,\n"));
-    uniforms.push_str(&format!(
-        "    operand_strides: array<array<i32, {rank_len}>, {operand_count}>,\n"
-    ));
-    push_packed_row_uniform_fields(&mut uniforms, operand_count, quantized);
-    uniforms.push_str("    out_base: i32,\n");
-    uniforms.push_str(&format!("    out_strides: array<i32, {rank_len}>,\n"));
-    if epilogue_operand_count > 0 {
-        uniforms.push_str(&format!(
-            "    epilogue_operand_base: array<i32, {epilogue_operand_count}>,\n"
-        ));
-        uniforms.push_str(&format!(
-            "    epilogue_operand_strides: array<array<i32, {output_rank_len}>, {epilogue_operand_count}>,\n"
-        ));
-    }
-    push_gather_uniform_fields(&mut uniforms, gather_total, rank_len);
-    uniforms.push_str("};\n");
-
     let mut source = String::new();
-    preamble(
-        &mut source,
-        operand_count,
-        epilogue_operand_count,
-        gather_total,
-        quantized,
-        element_type,
-        &uniforms,
-    )?;
-    kernel_signature(&mut source, entry);
-    source.push_str("    if (gid >= u.output_total) { return; }\n");
-
-    source.push_str(&format!("    var full_coord: array<i32, {rank_len}>;\n"));
-    for dim in 0..rank {
-        source.push_str(&format!("    full_coord[{dim}] = 0;\n"));
-    }
-
-    if output_rank > 0 {
-        source.push_str(&format!(
-            "    var output_coord: array<i32, {output_rank_len}>;\n"
-        ));
-        source.push_str("    var remaining: i32 = gid;\n");
-        for index in (0..output_rank).rev() {
-            source.push_str(&format!(
-                "    output_coord[{index}] = remaining % u.output_extents[{index}]; \
-                 remaining = remaining / u.output_extents[{index}];\n"
-            ));
-        }
-        for (index, dim) in output_axes.iter().enumerate() {
-            source.push_str(&format!("    full_coord[{dim}] = output_coord[{index}];\n"));
-        }
-    }
-
-    render::ordered_fold(
+    push_preamble_head(&mut source, element_type, quantized)?;
+    let (_, dense) = buffer_elements()?;
+    let operand_types = vec![dense.as_ref(); resolved.operands().len()];
+    let kernel = render::reduce_serial(
         &Wgsl::with_narrow_float(true),
-        &mut source,
         resolved,
+        entry,
         quantized,
+        &operand_types,
         element_type,
-        "    ",
         false,
     )
     .map_err(|refusal| EmitError::WgslLayoutRefused { refusal })?;
-
-    source.push_str("    var out_offset: i32 = u.out_base;\n");
-    for dim in 0..rank {
-        source.push_str(&format!(
-            "    out_offset += full_coord[{dim}] * u.out_strides[{dim}];\n"
-        ));
-    }
-    render::reduce_epilogue_write(
-        &Wgsl::with_narrow_float(true),
-        &mut source,
-        epilogue_body,
-        epilogue_operands,
-        output_rank,
-        element_type,
-        "    ",
-        |dim| {
-            if output_rank > 0 {
-                format!("output_coord[{dim}]")
-            } else {
-                "0".to_string()
-            }
-        },
-        "accumulator",
-        "out_offset",
-    )
-    .map_err(|refusal| EmitError::WgslLayoutRefused { refusal })?;
-    source.push_str("}\n");
+    source.push_str(&kernel);
     Ok(source)
 }
 

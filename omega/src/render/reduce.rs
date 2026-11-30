@@ -8,6 +8,8 @@
 
 use alloc::format;
 use alloc::string::String;
+use alloc::vec;
+use alloc::vec::Vec;
 
 use proxima_numeric::DType;
 use proxima_tensor::{BoundOp, BoundOpKind, BoundOperand, ComposedBody, ReduceInit};
@@ -16,7 +18,7 @@ use super::dialect::Dialect;
 use super::hardware::HardwareScalar;
 use super::refusal::Refusal;
 use crate::identity::reduce_epilogue_is_identity;
-use crate::lowering::{Codec, gather_slots, reduction_dims};
+use crate::lowering::{Codec, gather_count, gather_slots, reduction_dims};
 
 /// The row of `dialect` the accumulator format `accumulator` equals, field by field; `None` when
 /// `accumulator` is not a float layout or the dialect spells no such row.
@@ -240,6 +242,206 @@ pub fn reduce_epilogue_value<D: Dialect>(
         .ok_or(Refusal::NoSpelling("epilogue steps"))
 }
 
+/// One step of a flat-index unflatten: `target` receives `remaining % extent` and `remaining`
+/// becomes `remaining / extent`; `narrow` runs the pair in the dialect's 32-bit unsigned word.
+fn push_divmod_step<D: Dialect>(
+    dialect: &D,
+    source: &mut String,
+    index: &str,
+    indent: &str,
+    (remaining, target, extent): (&str, &str, &str),
+    narrow: bool,
+) -> Result<(), Refusal> {
+    if narrow {
+        let word = dialect
+            .unsigned(4)
+            .ok_or(Refusal::NoSpelling("coordinate type"))?;
+        let numerator = dialect.cast(&word, remaining);
+        let divisor = dialect.cast(&word, extent);
+        let rest = dialect.cast(index, &format!("({numerator} % {divisor})"));
+        let quotient = dialect.cast(index, &format!("({numerator} / {divisor})"));
+        source.push_str(&format!(
+            "{indent}{target} = {rest}; {remaining} = {quotient};\n"
+        ));
+    } else {
+        let divide = dialect.divide_assign(remaining, extent);
+        source.push_str(&format!(
+            "{indent}{target} = {remaining} % {extent}; {divide};\n"
+        ));
+    }
+    Ok(())
+}
+
+/// The serial reduce kernel of `resolved` from its uniforms struct to its closing brace, in
+/// `dialect`: one thread per output element decodes its output coordinate, walks the
+/// [`ordered_fold`], and writes the epilogue to its output offset. `operand_types` is the scalar
+/// each plain buffer holds when it is not `element_type`; `narrow` decodes in 32 bits. Whatever
+/// precedes the uniforms (includes, packed accessors) is the caller's.
+///
+/// # Errors
+/// [`Refusal::NotAReduce`] for any other op, else [`Refusal::NoSpelling`] naming the first token
+/// the dialect does not spell.
+pub fn reduce_serial<D: Dialect>(
+    dialect: &D,
+    resolved: &BoundOp,
+    entry: &str,
+    quantized: &[Option<Codec>],
+    operand_types: &[&str],
+    element_type: &str,
+    narrow: bool,
+) -> Result<String, Refusal> {
+    let BoundOpKind::Reduce {
+        output_axes,
+        epilogue_body,
+        epilogue_operands,
+        ..
+    } = &resolved.kind
+    else {
+        return Err(Refusal::NotAReduce);
+    };
+    let index = dialect.index().ok_or(Refusal::NoSpelling("index"))?;
+    let rank = resolved.extents.len();
+    let rank_len = rank.max(1);
+    let operand_count = resolved.operands().len();
+    let output_rank = output_axes.len();
+    let output_rank_len = output_rank.max(1);
+    let reduce_rank_len = reduction_dims(resolved, output_axes).len().max(1);
+    let gathers = gather_count(resolved);
+    let epilogues = epilogue_operands.len();
+    let array = |name: &str, dims: &[usize]| {
+        dialect
+            .array(&index, name, dims)
+            .ok_or(Refusal::NoSpelling("array"))
+    };
+    let local = |name: &str, dims: &[usize]| {
+        dialect
+            .local_array(&index, name, dims)
+            .ok_or(Refusal::NoSpelling("array"))
+    };
+
+    let mut fields = vec![
+        array("output_total", &[])?,
+        array("reduction_total", &[])?,
+        array("output_extents", &[output_rank_len])?,
+        array("reduction_extents", &[reduce_rank_len])?,
+        array("operand_base", &[operand_count])?,
+        array("operand_strides", &[operand_count, rank_len])?,
+    ];
+    fields.extend(dialect.packed_row_fields(quantized, operand_count));
+    fields.push(array("out_base", &[])?);
+    fields.push(array("out_strides", &[rank_len])?);
+    if epilogues > 0 {
+        fields.push(array("epilogue_operand_base", &[epilogues])?);
+        fields.push(array(
+            "epilogue_operand_strides",
+            &[epilogues, output_rank_len],
+        )?);
+    }
+    if gathers > 0 {
+        fields.push(array("gather_index_base", &[gathers])?);
+        fields.push(array("gather_index_strides", &[gathers, rank_len])?);
+        fields.push(array("gather_element_stride", &[gathers])?);
+        fields.push(array("gather_extent", &[gathers])?);
+    }
+    let mut source = dialect
+        .uniforms(&fields)
+        .ok_or(Refusal::NoSpelling("uniforms"))?;
+
+    let inputs = quantized
+        .iter()
+        .enumerate()
+        .map(|(position, codec)| match codec {
+            None => String::from(operand_types.get(position).copied().unwrap_or(element_type)),
+            Some(_) => dialect
+                .packed_buffer_element()
+                .unwrap_or_default()
+                .into_owned(),
+        })
+        .collect::<Vec<String>>();
+    source.push_str(
+        &dialect
+            .kernel_entry(entry, element_type, &inputs, epilogues, gathers, 0)
+            .ok_or(Refusal::NoSpelling("kernel entry"))?,
+    );
+    let guard = dialect
+        .guard_return(&format!("{} >= u.output_total", dialect.as_index("gid")))
+        .ok_or(Refusal::NoSpelling("guard return"))?;
+    source.push_str(&format!("    {guard}\n"));
+
+    source.push_str(&format!("    {}\n", local("full_coord", &[rank_len])?));
+    for dim in 0..rank {
+        source.push_str(&format!("    full_coord[{dim}] = 0;\n"));
+    }
+    if output_rank > 0 {
+        source.push_str(&format!(
+            "    {}\n",
+            local("output_coord", &[output_rank_len])?
+        ));
+        source.push_str(&format!(
+            "    {}\n",
+            dialect.variable(&index, "remaining", &dialect.as_index("gid"))
+        ));
+        for position in (0..output_rank).rev() {
+            push_divmod_step(
+                dialect,
+                &mut source,
+                &index,
+                "    ",
+                (
+                    "remaining",
+                    &format!("output_coord[{position}]"),
+                    &format!("u.output_extents[{position}]"),
+                ),
+                narrow,
+            )?;
+        }
+        for (position, dim) in output_axes.iter().enumerate() {
+            source.push_str(&format!(
+                "    full_coord[{dim}] = output_coord[{position}];\n"
+            ));
+        }
+    }
+    ordered_fold(
+        dialect,
+        &mut source,
+        resolved,
+        quantized,
+        element_type,
+        "    ",
+        narrow,
+    )?;
+
+    source.push_str(&format!(
+        "    {}\n",
+        dialect.variable(&index, "out_offset", "u.out_base")
+    ));
+    for dim in 0..rank {
+        source.push_str(&format!(
+            "    out_offset += full_coord[{dim}] * u.out_strides[{dim}];\n"
+        ));
+    }
+    reduce_epilogue_write(
+        dialect,
+        &mut source,
+        epilogue_body,
+        epilogue_operands,
+        output_rank,
+        element_type,
+        "    ",
+        |dim| {
+            if output_rank > 0 {
+                format!("output_coord[{dim}]")
+            } else {
+                String::from("0")
+            }
+        },
+        "accumulator",
+        "out_offset",
+    )?;
+    source.push_str(&dialect.end().ok_or(Refusal::NoSpelling("kernel end"))?);
+    Ok(source)
+}
+
 /// Write `reduction_coord` from the flat index `r`, innermost reduced axis first, then each
 /// reduced dim of `full_coord` from it.
 fn push_reduction_decode<D: Dialect>(
@@ -266,23 +468,14 @@ fn push_reduction_decode<D: Dialect>(
     for axis in (lowest..reduce_rank).rev() {
         let extent = format!("u.reduction_extents[{axis}]");
         let target = format!("reduction_coord[{axis}]");
-        if narrow {
-            let word = dialect
-                .unsigned(4)
-                .ok_or(Refusal::NoSpelling("coordinate type"))?;
-            let remaining = dialect.cast(&word, "remaining_r");
-            let divisor = dialect.cast(&word, &extent);
-            let rest = dialect.cast(index, &format!("({remaining} % {divisor})"));
-            let quotient = dialect.cast(index, &format!("({remaining} / {divisor})"));
-            source.push_str(&format!(
-                "{indent}{target} = {rest}; remaining_r = {quotient};\n"
-            ));
-        } else {
-            let divide = dialect.divide_assign("remaining_r", &extent);
-            source.push_str(&format!(
-                "{indent}{target} = remaining_r % {extent}; {divide};\n"
-            ));
-        }
+        push_divmod_step(
+            dialect,
+            source,
+            index,
+            indent,
+            ("remaining_r", &target, &extent),
+            narrow,
+        )?;
     }
     if !walks_outermost {
         let outermost = if reduce_rank > 1 { "remaining_r" } else { "r" };

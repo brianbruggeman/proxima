@@ -202,6 +202,52 @@ pub(super) fn render_reduce(
         knobs.grouped_gemm_formats().dequant_out,
     );
 
+    let mut operand_types = [element_type; 2];
+    if let Some(slot) = crate::bind_plan::routed_product_activation(resolved) {
+        let layout = metal.grouped_gemm_formats.activation_source;
+        let activation =
+            layout_render::hardware_stage_type(&layout).ok_or(EmitError::UnsupportedDType {
+                node: resolved.operands()[slot].0,
+                dtype: DType::Layout(layout),
+                backend: "metal",
+            })?;
+        operand_types[slot] = activation.scalar;
+    }
+    let cooperative = reduce_is_cooperative_dispatch(
+        resolved,
+        quantized,
+        numeric_policy,
+        expert_source_mode,
+        knobs,
+    );
+    // the literal-extents fold and the threadgroup-staged level table are still this file's own
+    // serial body (`push_serial_reduce_body`); both move with R-S3
+    let own_serial_body = metal.serial_fold_extents.is_some()
+        || packed_row_level_stage_words(resolved, quantized, knobs).is_some();
+    if !cooperative && !own_serial_body {
+        let kernel = render::reduce_serial(
+            &Msl,
+            resolved,
+            entry,
+            quantized,
+            &operand_types,
+            element_type,
+            metal.coord_index32,
+        )
+        .map_err(|refusal| EmitError::MslLayoutRefused { refusal })?;
+        source.push_str(&kernel);
+        if !expert_source_mode {
+            push_grouped_route_prepass_if_compacted(
+                &mut source,
+                resolved,
+                quantized,
+                entry,
+                knobs,
+            )?;
+        }
+        return Ok(source);
+    }
+
     source.push_str("struct Uniforms {\n");
     source.push_str("    long output_total;\n");
     source.push_str("    long reduction_total;\n");
@@ -240,17 +286,6 @@ pub(super) fn render_reduce(
     push_gather_uniform_fields(&mut source, gather_count, rank_len);
     source.push_str("};\n\n");
 
-    let mut operand_types = [element_type; 2];
-    if let Some(slot) = crate::bind_plan::routed_product_activation(resolved) {
-        let layout = metal.grouped_gemm_formats.activation_source;
-        let activation =
-            layout_render::hardware_stage_type(&layout).ok_or(EmitError::UnsupportedDType {
-                node: resolved.operands()[slot].0,
-                dtype: DType::Layout(layout),
-                backend: "metal",
-            })?;
-        operand_types[slot] = activation.scalar;
-    }
     let signature = SignatureTypes {
         element_type,
         operand_types: &operand_types,
@@ -265,13 +300,7 @@ pub(super) fn render_reduce(
         packed_row_level_stage_words(resolved, quantized, knobs).is_some(),
     );
 
-    if reduce_is_cooperative_dispatch(
-        resolved,
-        quantized,
-        numeric_policy,
-        expert_source_mode,
-        knobs,
-    ) {
+    if cooperative {
         push_cooperative_reduce_body(
             &mut source,
             resolved,

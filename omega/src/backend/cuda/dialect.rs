@@ -222,6 +222,7 @@ impl Dialect for Cuda {
         entry: &str,
         element_type: &str,
         inputs: &[String],
+        epilogues: usize,
         gathers: usize,
         _extra_outputs: usize,
     ) -> Option<String> {
@@ -230,7 +231,7 @@ impl Dialect for Cuda {
             self.target,
             &mut source,
             inputs,
-            0,
+            epilogues,
             gathers,
             entry,
             element_type,
