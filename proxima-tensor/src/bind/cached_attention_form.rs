@@ -37,12 +37,15 @@ pub enum CachedAttentionForm {
     /// row. `simdgroups` is the threadgroup width in simdgroups and `block` the staged
     /// key block width in keys (`keys_per_block`). `splits == 1`
     /// writes the normalized rows directly; above that the same merge dispatch
-    /// as the decode split follows.
+    /// as the decode split follows. `merged_range` marks a merged single-range op (ninth operand
+    /// `cached_len`, `cached_key_rows == 0`): one key and value node fills both ranges, so the new
+    /// range starts at the live count `cached_len` rather than at row 0, and its causal bound is 0.
     TwoRangeRowTiled {
         splits: u64,
         rows_per_threadgroup: u64,
         simdgroups: u64,
         block: u64,
+        merged_range: bool,
     },
 }
 

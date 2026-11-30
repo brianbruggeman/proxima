@@ -1,4 +1,5 @@
 use super::cached_attention_flash_tiled::render_cached_attention_flash_tiled;
+use crate::attention_geometry::{has_ninth_operand, merged_single_range};
 use super::layout_render::{
     block_element_msl, hardware_type, layout_load_msl, readable_block_layout, readable_scalar_cache,
 };
@@ -203,7 +204,15 @@ pub(super) fn render_cached_attention_row_tiled_with(
             backend: "metal",
         });
     }
+    let merged_range = merged_single_range(&resolved.kind);
+    let ninth = has_ninth_operand(&resolved.kind);
     if row_schedule.for_op(&resolved.kind).is_flash() {
+        if merged_range {
+            return Err(EmitError::CachedAttentionKvReuseNotSupported {
+                node: resolved.node,
+                reason: "a merged single range is read by the legacy row-tiled schedule only",
+            });
+        }
         return render_cached_attention_flash_tiled(
             resolved,
             entry,
@@ -360,16 +369,29 @@ pub(super) fn render_cached_attention_row_tiled_with(
     } else {
         Codec::Float32
     };
-    let (sink_param, sink_init, out_buffer, uniforms_buffer) = match (*attention_sink, whole) {
+    let (sink_param, sink_init, out_buffer, uniforms_buffer) = match (*attention_sink, ninth) {
         (true, _) => (SINK_PARAM, SINK_INIT, "10", "11"),
-        (false, false) => ("", "", "9", "10"),
-        (false, true) => ("", "", "8", "9"),
+        (false, true) => ("", "", "9", "10"),
+        (false, false) => ("", "", "8", "9"),
     };
-    // a whole bind has eight operands and no cached range, so the ninth operand's live count is the constant 0
-    let (live_init, plane_width) = if whole {
-        ("0L", "head_dim")
+    // an op with eight operands has no cached range, so the ninth operand's live count is the constant 0
+    let live_init = if ninth { "(long)in8[0]" } else { "0L" };
+    let plane_width = if whole { "head_dim" } else { "head_dim / 2" };
+    // the merged range's new rows start at merged row `live` and its causal bound is the row itself, so the filler `new_upper_inclusive` is never rendered
+    let (new_upper, new_key_even, new_key_odd, new_value) = if merged_range {
+        (
+            "0L".to_string(),
+            "(in4 + live * (kv_heads * half_dim))".to_string(),
+            "(in5 + live * (kv_heads * half_dim))".to_string(),
+            "(in7 + live * (kv_heads * head_dim))".to_string(),
+        )
     } else {
-        ("(long)in8[0]", "head_dim / 2")
+        (
+            format!("{new_upper_inclusive}L"),
+            "in4".to_string(),
+            "in5".to_string(),
+            "in7".to_string(),
+        )
     };
     let substitutions = [
         ("@LIVE_OPEN@", String::new()),
@@ -500,7 +522,10 @@ pub(super) fn render_cached_attention_row_tiled_with(
         ("@HEAD_DIM@", head_dim.to_string()),
         ("@SCALE@", msl_literal(*scale)),
         ("@CACHED_LOWER@", cached_lower),
-        ("@NEW_UPPER@", format!("{new_upper_inclusive}L")),
+        ("@NEW_UPPER@", new_upper),
+        ("@NEW_KEY_EVEN@", new_key_even),
+        ("@NEW_KEY_ODD@", new_key_odd),
+        ("@NEW_VALUE@", new_value),
         ("@TILE_ROWS@", rows_per_threadgroup.to_string()),
         ("@STAGE_QUERY@", stages_query.to_string()),
         ("@QUERY_STAGE_PAD@", QUERY_STAGE_PAD.to_string()),
@@ -523,10 +548,13 @@ pub(super) fn render_cached_attention_row_tiled_with(
     } else {
         ROW_TILED_KERNEL.to_string()
     };
+    if !ninth {
+        body = without_live_operand(&body);
+    }
     for (token, value) in &substitutions {
         body = body.replace(token, value);
     }
-    source.push_str(&split_step_loop_with(resolved.node, &body, !whole)?);
+    source.push_str(&split_step_loop_with(resolved.node, &body, ninth)?);
     Ok(source)
 }
 
@@ -535,20 +563,24 @@ const LIVE_OPEN_TOKEN: &str = "@LIVE_OPEN@";
 const LIVE_CLOSE_TOKEN: &str = "@LIVE_CLOSE@";
 
 /// The kernel text for one whole plane: every line guarded by `@ODD_GUARD@` (a read of the odd
-/// half plane) and the ninth-operand parameter between the `@LIVE_*@` markers are removed, so the
-/// text holds no statement that cannot run. The paired text replaces the markers with nothing.
+/// half plane) is removed, so the text holds no statement that cannot run.
 fn without_odd_plane(template: &str) -> String {
-    let kept: String = template
+    template
         .split_inclusive('\n')
         .filter(|line| !line.contains(ODD_GUARD_TOKEN))
-        .collect();
+        .collect()
+}
+
+/// The kernel text for an op with eight operands: the ninth-operand parameter between the
+/// `@LIVE_*@` markers is removed. The paired text replaces the markers with nothing.
+fn without_live_operand(kept: &str) -> String {
     match (kept.find(LIVE_OPEN_TOKEN), kept.find(LIVE_CLOSE_TOKEN)) {
         (Some(open), Some(close)) if open < close => format!(
             "{}{}",
             &kept[..open],
             &kept[close + LIVE_CLOSE_TOKEN.len()..]
         ),
-        _ => kept,
+        _ => kept.to_string(),
     }
 }
 
@@ -741,8 +773,8 @@ kernel void @ENTRY@(device const float* in0 [[buffer(0)]], device const float* i
         long key0 = mode == 0L ? slice_start + step * block : (mode == 1L ? new_start + (step - cached_blocks) * block : total_aligned);
         long columns = mode == 0L ? min(block, slice_end - key0) : (mode == 1L ? min(block, mma_end - key0) : total_rows - total_aligned);
         if (mode != 2L) {
-            device const float* key_even = mode == 0L ? (device const float*)in2 : in4;
-            @ODD_GUARD@device const float* key_odd = mode == 0L ? (device const float*)in3 : in5;
+            device const float* key_even = mode == 0L ? (device const float*)in2 : @NEW_KEY_EVEN@;
+            @ODD_GUARD@device const float* key_odd = mode == 0L ? (device const float*)in3 : @NEW_KEY_ODD@;
             int fragments = (int)((columns + 7L) / 8L);
             simdgroup_float8x8 scores[score_key_tiles][score_vectors_per_simdgroup];
             FOR_UNROLL for (int key_slot = 0; key_slot < (int)score_key_tiles; key_slot++) { FOR_UNROLL for (int vector_slot = 0; vector_slot < (int)score_vectors_per_simdgroup; vector_slot++) { scores[key_slot][vector_slot] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f); } }
@@ -905,8 +937,8 @@ kernel void @ENTRY@(device const float* in0 [[buffer(0)]], device const float* i
                     long key_offset = (key0 + column) * (kv_heads * half_dim) + kv_head * half_dim;
                     device const float4* query_even4 = (device const float4*)(in0 + query_index * half_dim);
                     @ODD_GUARD@device const float4* query_odd4 = (device const float4*)(in1 + query_index * half_dim);
-                    device const float4* key_even4 = (device const float4*)(in4 + key_offset);
-                    @ODD_GUARD@device const float4* key_odd4 = (device const float4*)(in5 + key_offset);
+                    device const float4* key_even4 = (device const float4*)(@NEW_KEY_EVEN@ + key_offset);
+                    @ODD_GUARD@device const float4* key_odd4 = (device const float4*)(@NEW_KEY_ODD@ + key_offset);
                     for (short index = tx; index < (short)(half_dim / 4L); index += 8) {
                         partial_score += dot(key_even4[index], query_even4[index]);
                         @ODD_GUARD@partial_score += dot(key_odd4[index], query_odd4[index]);
@@ -975,7 +1007,7 @@ kernel void @ENTRY@(device const float* in0 [[buffer(0)]], device const float* i
             }
         }
         if (mode != 2L) {
-            device const float* value_base = mode == 0L ? (device const float*)in6 : in7;
+            device const float* value_base = mode == 0L ? (device const float*)in6 : @NEW_VALUE@;
             device const float* value_ptr = value_base + key0 * (kv_heads * head_dim) + kv_head * head_dim;
             int fragments = (int)((columns + 7L) / 8L);
             if (@KV_REUSE_SHARED_V@) {
@@ -1083,8 +1115,8 @@ kernel void @ENTRY@(device const float* in0 [[buffer(0)]], device const float* i
                     for (long column = 0L; column < columns; column++) {
                         float weight = score_tile[(vector_block * 8 + fragment_row) * block + column];
                         long value_offset = (key0 + column) * (kv_heads * head_dim) + kv_head * head_dim + dimension;
-                        sum_even += weight * in7[value_offset];
-                        sum_odd += weight * in7[value_offset + 1L];
+                        sum_even += weight * @NEW_VALUE@[value_offset];
+                        sum_odd += weight * @NEW_VALUE@[value_offset + 1L];
                     }
                     accumulated[dimension_block][vector_slot].thread_elements()[0] += sum_even;
                     accumulated[dimension_block][vector_slot].thread_elements()[1] += sum_odd;
@@ -1098,8 +1130,8 @@ kernel void @ENTRY@(device const float* in0 [[buffer(0)]], device const float* i
                     for (long column = 0L; column < columns; column++) {
                         float weight = score_tile[(vector_block * 8 + fragment_row) * block + column];
                         long value_offset = (key0 + column) * (kv_heads * head_dim) + kv_head * head_dim + dimension;
-                        sum_even += weight * in7[value_offset];
-                        sum_odd += weight * in7[value_offset + 1L];
+                        sum_even += weight * @NEW_VALUE@[value_offset];
+                        sum_odd += weight * @NEW_VALUE@[value_offset + 1L];
                     }
                     accumulated[slot][vector_block].thread_elements()[0] += sum_even;
                     accumulated[slot][vector_block].thread_elements()[1] += sum_odd;

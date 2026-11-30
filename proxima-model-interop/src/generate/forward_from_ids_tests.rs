@@ -19,16 +19,24 @@ fn byte_vocab() -> Vocab {
     Vocab::new(tokens, &[], None, None, None).expect("a byte-level vocabulary builds")
 }
 
+const TINY_HEAD_DIM: u32 = 2;
+// the smallest head width the decode split serves
+const KERNEL_HEAD_DIM: u32 = 16;
+
 fn dense_architecture() -> ModelHparams {
+    dense_architecture_with_head_dim(TINY_HEAD_DIM)
+}
+
+fn dense_architecture_with_head_dim(head_dim: u32) -> ModelHparams {
     ModelHparams {
         vocab: 2,
-        embedding: 2,
+        embedding: head_dim,
         feed_forward: 2,
         expert_feed_forward: 2,
         query_heads: 1,
         kv_heads: 1,
         kv_heads_by_layer: vec![1],
-        head_dim: 2,
+        head_dim,
         block_count: 1,
         expert_count: 0,
         expert_used_count: 0,
@@ -40,54 +48,54 @@ fn dense_architecture() -> ModelHparams {
     }
 }
 
-fn dense_safetensors() -> Vec<u8> {
-    dense_safetensors_as(
-        Numerics::default()
-            .weights
-            .to_dtype()
-            .expect("the reference weight format is a scalar"),
-    )
-}
-
 /// The fixture with every tensor stored as `dtype`; the values are small
 /// integers, exact in any float format of two bytes or more.
 fn dense_safetensors_as(dtype: DType) -> Vec<u8> {
+    dense_safetensors_with_head_dim(dtype, TINY_HEAD_DIM)
+}
+
+/// The model's embedding equals its head width (one query head), so every
+/// matrix keeps the two-wide reference values in its leading rows and
+/// columns and zeroes the rest; any head width computes the reference logits.
+fn dense_safetensors_with_head_dim(dtype: DType, head_dim: u32) -> Vec<u8> {
     let format = dtype.format().expect("a numeric dtype has a format");
+    let width = head_dim as usize;
+    let square = width * width;
+    let identity = padded_rows(&[&[1.0, 0.0], &[0.0, 1.0]], width);
     let tensors = [
-        ("model.embed_tokens.weight", [3.0f32, 4.0, 0.0, 5.0]),
+        (
+            "model.embed_tokens.weight",
+            padded_rows(&[&[3.0f32, 4.0], &[0.0, 5.0]], width),
+        ),
         (
             "model.layers.0.input_layernorm.weight",
-            [1.0, 1.0, 0.0, 0.0],
+            padded(&[1.0, 1.0], width),
         ),
         (
             "model.layers.0.post_attention_layernorm.weight",
-            [1.0, 1.0, 0.0, 0.0],
+            padded(&[1.0, 1.0], width),
         ),
-        ("model.layers.0.self_attn.q_proj.weight", [0.0; 4]),
+        ("model.layers.0.self_attn.q_proj.weight", vec![0.0; square]),
         (
             "model.layers.0.self_attn.k_proj.weight",
-            [1.0, 0.0, 0.0, 1.0],
+            padded(&identity, square),
         ),
         (
             "model.layers.0.self_attn.v_proj.weight",
-            [1.0, 0.0, 0.0, 1.0],
+            padded(&identity, square),
         ),
-        ("model.layers.0.self_attn.o_proj.weight", [0.0; 4]),
-        ("model.layers.0.mlp.gate_proj.weight", [0.0; 4]),
-        ("model.layers.0.mlp.up_proj.weight", [0.0; 4]),
-        ("model.layers.0.mlp.down_proj.weight", [0.0; 4]),
-        ("model.norm.weight", [1.0, 1.0, 0.0, 0.0]),
-        ("lm_head.weight", [1.0, 0.0, 0.0, 1.0]),
+        ("model.layers.0.self_attn.o_proj.weight", vec![0.0; square]),
+        ("model.layers.0.mlp.gate_proj.weight", vec![0.0; 2 * width]),
+        ("model.layers.0.mlp.up_proj.weight", vec![0.0; 2 * width]),
+        ("model.layers.0.mlp.down_proj.weight", vec![0.0; 2 * width]),
+        ("model.norm.weight", padded(&[1.0, 1.0], width)),
+        ("lm_head.weight", identity),
     ];
     let encoded: Vec<(&str, usize, Vec<u8>)> = tensors
         .iter()
         .map(|(name, values)| {
-            let width = if name.ends_with("layernorm.weight") || name.ends_with("norm.weight") {
-                2
-            } else {
-                4
-            };
-            let bytes = values[..width]
+            let width = values.len();
+            let bytes = values
                 .iter()
                 .flat_map(|value| {
                     let mut element = vec![0u8; dtype.size_bytes()];
@@ -115,15 +123,38 @@ fn dense_safetensors_as(dtype: DType) -> Vec<u8> {
     .expect("write the tiny dense safetensors fixture")
 }
 
+fn padded<Value: Copy + Default>(prefix: &[Value], width: usize) -> Vec<Value> {
+    let mut values = prefix.to_vec();
+    values.resize(width, Value::default());
+    values
+}
+
+fn padded_rows<Value: Copy + Default>(rows: &[&[Value]], columns: usize) -> Vec<Value> {
+    rows.iter().flat_map(|row| padded(row, columns)).collect()
+}
+
 fn with_dense_model<Output>(run: impl FnOnce(&LoadedModel<'_>) -> Output) -> Output {
-    let bytes = dense_safetensors();
+    with_dense_model_of_head_dim(TINY_HEAD_DIM, run)
+}
+
+fn with_dense_model_of_head_dim<Output>(
+    head_dim: u32,
+    run: impl FnOnce(&LoadedModel<'_>) -> Output,
+) -> Output {
+    let bytes = dense_safetensors_with_head_dim(
+        Numerics::default()
+            .weights
+            .to_dtype()
+            .expect("the reference weight format is a scalar"),
+        head_dim,
+    );
     let manifest = proxima_safetensors::parse_complete(&bytes).expect("parse the fixture");
     let header_length = u64::from_le_bytes(bytes[..8].try_into().expect("eight header bytes"));
     let model = LoadedModel::load_from_safetensors(
         &manifest,
         &bytes,
         header_length + 8,
-        dense_architecture(),
+        dense_architecture_with_head_dim(head_dim),
         byte_vocab(),
     )
     .expect("load the tiny dense model");
@@ -219,7 +250,7 @@ fn a_forward_needs_tokens_the_vocabulary_has() {
 
 #[test]
 fn teacher_forced_rows_equal_a_full_forward_over_each_forced_prefix() {
-    with_dense_model(|model| {
+    with_dense_model_of_head_dim(KERNEL_HEAD_DIM, |model| {
         let config = ServingConfig::default();
         let prompt = [0u32, 1];
         let forced = [1u32, 0, 1];

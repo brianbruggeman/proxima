@@ -420,9 +420,22 @@ pub enum EmitError {
     AttentionSplitsNotLowered { node: NodeId },
 
     /// A cached-attention op reached a Legacy-schedule reader with no lowered form, so `lower`
-    /// never wrote `attention_form`: the op skipped `lower`. The reader does not recompute it.
-    #[error("node {node} cached attention carries no lowered form, so the op was not lowered")]
-    AttentionFormNotLowered { node: NodeId },
+    /// never wrote `attention_form`: the op skipped `lower`, or `lower` refused a multi-row op no
+    /// MMA form admits. The reader does not recompute it. The shape names which op, so a refusal
+    /// reads as the missing fit it is.
+    #[error(
+        "node {node} cached attention (query_rows {query_rows}, cached_key_rows {cached_key_rows}, new_key_rows {new_key_rows}, kv_heads {kv_heads}, query_groups {query_groups}, head_dim {head_dim}, ninth_operand {ninth_operand}) carries no lowered form: the op skipped lower, or no MMA form admits the shape"
+    )]
+    AttentionFormNotLowered {
+        node: NodeId,
+        query_rows: u64,
+        cached_key_rows: u64,
+        new_key_rows: u64,
+        kv_heads: u64,
+        query_groups: u64,
+        head_dim: u64,
+        ninth_operand: bool,
+    },
 
     /// `multi_row_index32_active`'s own doc: the index32 body's `base_blocks
     /// = operand_base / block_elements` split is only exact (bit-identical

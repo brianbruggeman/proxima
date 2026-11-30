@@ -498,7 +498,12 @@ fn row_tiled_attention_reaches(
         .checked_mul(*query_groups)?
         .checked_mul(*head_dim)?;
     let scratch_elements = query_elements.checked_mul(splits)?.checked_add(4)?;
-    let key_elements = (*cached_key_rows.max(new_key_rows))
+    let key_rows = if crate::attention_geometry::merged_single_range(kind) {
+        new_key_rows.checked_mul(2)?
+    } else {
+        *cached_key_rows.max(new_key_rows)
+    };
+    let key_elements = key_rows
         .checked_add(overrun)?
         .checked_mul(*kv_heads)?
         .checked_mul(*head_dim)?;

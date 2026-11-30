@@ -79,6 +79,12 @@ pub fn real_forward_fixture() -> RealForwardFixture {
 /// there. The KV-cache named blocks are sized from the same inferred
 /// shapes, so a non-zero `cached_len` needs no checkpoint either.
 pub fn real_forward_fixture_with_cached_len(cached_len: u64) -> RealForwardFixture {
+    real_forward_fixture_with_rows(1, cached_len)
+}
+
+/// [`real_forward_fixture_with_cached_len`] at `new_count` query rows instead of one decode row:
+/// at `cached_len == 0` its attention ops are the eight-operand uncached prefill.
+pub fn real_forward_fixture_with_rows(new_count: u64, cached_len: u64) -> RealForwardFixture {
     const VOCAB: u32 = 64;
     const EMBEDDING: u32 = 64;
     const FEED_FORWARD: u32 = 128;
@@ -105,7 +111,7 @@ pub fn real_forward_fixture_with_cached_len(cached_len: u64) -> RealForwardFixtu
         roots.push(*value);
     }
 
-    let symbols = vec![1u64, cached_len];
+    let symbols = vec![new_count, cached_len];
     let shapes = infer(&program, &symbols).expect("the real forward infers");
 
     let mut named: Vec<(String, Vec<f32>)> = Vec::new();
@@ -239,22 +245,27 @@ pub fn real_single_range_forward_fixture_with_padding(
     new_count: u64,
     padding: u64,
 ) -> RealForwardFixture {
-    const VOCAB: u32 = 64;
-    const EMBEDDING: u32 = 64;
-    const FEED_FORWARD: u32 = 128;
-    const QUERY_HEADS: u32 = 4;
-    const KV_HEADS: u32 = 2;
-    const HEAD_DIM: u32 = 16;
-    const LAYERS: u32 = 2;
+    single_range_forward_fixture_with_padding([64, 64, 128, 4, 2, 16, 2], cached_len, new_count, padding)
+}
+
+/// [`real_single_range_forward_fixture_with_padding`] at an explicit shape:
+/// `[vocab, embedding, feed_forward, query_heads, kv_heads, head_dim, layers]`.
+pub fn single_range_forward_fixture_with_padding(
+    shape: [u32; 7],
+    cached_len: u64,
+    new_count: u64,
+    padding: u64,
+) -> RealForwardFixture {
+    let [vocab, embedding, feed_forward, query_heads, kv_heads, head_dim, layers] = shape;
 
     let (program, logits_root, cache_roots, _) = gqa_single_range_cached_forward_program(
-        VOCAB,
-        EMBEDDING,
-        FEED_FORWARD,
-        QUERY_HEADS,
-        KV_HEADS,
-        HEAD_DIM,
-        LAYERS,
+        vocab,
+        embedding,
+        feed_forward,
+        query_heads,
+        kv_heads,
+        head_dim,
+        layers,
         false,
         DuplicateHeadPosition::None,
         false,

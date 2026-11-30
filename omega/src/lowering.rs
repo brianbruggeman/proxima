@@ -1519,15 +1519,225 @@ pub(crate) mod tests {
 
     #[cfg(feature = "metal-attn-split-rows")]
     #[test]
-    fn attention_form_at_g12_d256_fits_no_count_up_to_eight_and_stays_cached_bound() {
+    fn attention_form_at_g12_d256_fits_no_count_up_to_eight_and_is_refused() {
         let mut ops = vec![metal_row_tiled_op(8, 12, 256)];
 
         lower(&mut ops, NumericPolicy::llama_relaxed(), &crate::msl::executes());
 
         assert_eq!(
-            ops[0].attention_form,
-            Some(CachedAttentionForm::TwoRangeCachedBound),
-            "g12 puts 4 * 8 * 12 * (128 + 6) = 51456 bytes in an 8-row unit over the 32768 budget at every count"
+            ops[0].attention_form, None,
+            "g12 puts 4 * 8 * 12 * (128 + 6) = 51456 bytes in an 8-row unit over the 32768 budget at every count, and 536 rows is multi-row"
+        );
+    }
+
+    #[cfg(feature = "metal-attn-split-rows")]
+    fn metal_merged_op(rows: u64, bucket_keys: u64) -> proxima_tensor::BoundOp {
+        let mut op = crate::msl::attn_golden_tests::attention_rows_op(
+            9,
+            4,
+            128,
+            0,
+            bucket_keys,
+            i64::MIN,
+        );
+        let proxima_tensor::BoundOpKind::CachedAttention {
+            kv_heads,
+            query_rows,
+            ..
+        } = &mut op.kind
+        else {
+            unreachable!("attention_rows_op always builds a CachedAttention kind");
+        };
+        *kv_heads = 8;
+        *query_rows = rows;
+        op.extents = vec![rows, 8, 4, 128];
+        op
+    }
+
+    #[cfg(feature = "metal-attn-split-rows")]
+    #[test]
+    fn attention_form_of_a_multi_row_merged_range_is_row_tiled_with_the_range_based_at_the_live_count() {
+        let mut ops = vec![metal_merged_op(536, 608)];
+
+        lower(&mut ops, NumericPolicy::llama_relaxed(), &crate::msl::executes());
+
+        let Some(CachedAttentionForm::TwoRangeRowTiled {
+            rows_per_threadgroup,
+            simdgroups,
+            block,
+            merged_range,
+            ..
+        }) = ops[0].attention_form
+        else {
+            panic!("a q536 merged range must lower row-tiled, got {:?}", ops[0].attention_form);
+        };
+        assert_eq!(
+            (simdgroups, block, rows_per_threadgroup, merged_range),
+            (4, 128, 8, true),
+            "q536 <= the 608-key bucket; g4 d128 takes four simdgroups, a 128-key block, one 8-row unit as the two-range op does"
+        );
+    }
+
+    #[cfg(feature = "metal-attn-split-rows")]
+    #[test]
+    fn attention_form_of_an_eight_operand_multi_row_op_is_row_tiled_and_not_a_merged_range() {
+        let mut ops = vec![crate::msl::attn_golden_tests::attention_rows_op(
+            8,
+            4,
+            128,
+            0,
+            536,
+            i64::MIN,
+        )];
+        let proxima_tensor::BoundOpKind::CachedAttention { kv_heads, .. } = &mut ops[0].kind else {
+            unreachable!("attention_rows_op always builds a CachedAttention kind");
+        };
+        *kv_heads = 8;
+
+        lower(&mut ops, NumericPolicy::llama_relaxed(), &crate::msl::executes());
+
+        let Some(CachedAttentionForm::TwoRangeRowTiled { merged_range, .. }) = ops[0].attention_form
+        else {
+            panic!("an eight-operand q536 op must lower row-tiled, got {:?}", ops[0].attention_form);
+        };
+        assert!(!merged_range, "no ninth operand means no live count to base a merged range at");
+    }
+
+    #[cfg(feature = "metal-attn-split-rows")]
+    #[test]
+    fn attention_form_of_an_eight_operand_multi_row_op_is_refused_under_bit_exact() {
+        let mut ops = vec![crate::msl::attn_golden_tests::attention_rows_op(
+            8,
+            4,
+            128,
+            0,
+            536,
+            i64::MIN,
+        )];
+
+        lower(&mut ops, NumericPolicy::bit_exact(), &crate::msl::executes());
+
+        assert_eq!(ops[0].attention_form, None, "no MMA form admits it without the merge and tree reduce");
+    }
+
+    #[cfg(feature = "metal-attn-split-rows")]
+    #[test]
+    fn attention_form_of_a_single_row_merged_range_stays_the_single_range_dynamic_form() {
+        let mut ops = vec![metal_merged_op(1, 608)];
+
+        lower(&mut ops, NumericPolicy::llama_relaxed(), &crate::msl::executes());
+
+        assert!(
+            matches!(
+                ops[0].attention_form,
+                Some(CachedAttentionForm::SingleRangeDynamic { .. })
+            ),
+            "{:?}",
+            ops[0].attention_form
+        );
+    }
+
+    #[cfg(feature = "metal-attn-split-rows")]
+    #[test]
+    fn attention_form_of_a_multi_row_merged_range_is_refused_under_bit_exact() {
+        let mut ops = vec![metal_merged_op(536, 608)];
+
+        lower(&mut ops, NumericPolicy::bit_exact(), &crate::msl::executes());
+
+        assert_eq!(
+            ops[0].attention_form, None,
+            "bit_exact grants neither the split merge nor the tree reduce, so no MMA form admits 536 rows"
+        );
+    }
+
+    #[cfg(feature = "metal-attn-split-rows")]
+    #[test]
+    fn attention_form_of_a_merged_range_with_fewer_keys_than_rows_is_refused() {
+        let mut ops = vec![metal_merged_op(536, 512)];
+
+        lower(&mut ops, NumericPolicy::llama_relaxed(), &crate::msl::executes());
+
+        assert_eq!(ops[0].attention_form, None, "q536 over a 512-key bucket reads past the range");
+    }
+
+    #[cfg(feature = "metal-attn-split-rows")]
+    #[test]
+    fn attention_form_of_a_four_row_verify_at_g4_is_the_decode_split_below_the_eight_row_unit() {
+        let mut ops = vec![metal_verify_op(4, 4, 128, 608)];
+
+        lower(&mut ops, NumericPolicy::llama_relaxed(), &crate::msl::executes());
+
+        assert!(
+            matches!(
+                ops[0].attention_form,
+                Some(CachedAttentionForm::TwoRangeDecodeSplit { .. })
+            ),
+            "a g4 tile unit is eight rows, so four rows replicate the decode split: {:?}",
+            ops[0].attention_form
+        );
+    }
+
+    #[cfg(feature = "metal-attn-split-rows")]
+    fn metal_verify_op(
+        rows: u64,
+        groups: u64,
+        head_dim: u64,
+        cached_key_rows: u64,
+    ) -> proxima_tensor::BoundOp {
+        let mut op = crate::msl::attn_golden_tests::attention_rows_op(
+            9,
+            groups,
+            head_dim,
+            cached_key_rows,
+            rows,
+            i64::MIN,
+        );
+        let proxima_tensor::BoundOpKind::CachedAttention { kv_heads, .. } = &mut op.kind else {
+            unreachable!("attention_rows_op always builds a CachedAttention kind");
+        };
+        *kv_heads = 1;
+        op
+    }
+
+    #[cfg(feature = "metal-attn-split-rows")]
+    #[proxima::test]
+    #[case::speculative_verify_q3_g1_d16(3, 1, 16, 32)]
+    #[case::speculative_verify_q3_g1_d256(3, 1, 256, 8)]
+    #[case::one_row_below_the_g1_unit(7, 1, 64, 32)]
+    async fn attention_form_of_a_verify_below_the_g1_tile_unit_is_the_decode_split(
+        #[case] rows: u64,
+        #[case] groups: u64,
+        #[case] head_dim: u64,
+        #[case] cached_key_rows: u64,
+    ) {
+        let mut ops = vec![metal_verify_op(rows, groups, head_dim, cached_key_rows)];
+
+        lower(&mut ops, NumericPolicy::llama_relaxed(), &crate::msl::executes());
+
+        assert!(
+            matches!(
+                ops[0].attention_form,
+                Some(CachedAttentionForm::TwoRangeDecodeSplit { .. })
+            ),
+            "q{rows} g{groups} d{head_dim} is below the eight-row unit: {:?}",
+            ops[0].attention_form
+        );
+    }
+
+    #[cfg(feature = "metal-attn-split-rows")]
+    #[test]
+    fn attention_form_of_an_eight_row_verify_at_g1_d16_is_row_tiled() {
+        let mut ops = vec![metal_verify_op(8, 1, 16, 32)];
+
+        lower(&mut ops, NumericPolicy::llama_relaxed(), &crate::msl::executes());
+
+        assert!(
+            matches!(
+                ops[0].attention_form,
+                Some(CachedAttentionForm::TwoRangeRowTiled { .. })
+            ),
+            "q8 fills the g1 eight-row unit: {:?}",
+            ops[0].attention_form
         );
     }
 

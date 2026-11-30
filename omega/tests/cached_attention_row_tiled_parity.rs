@@ -143,7 +143,13 @@ fn run_resolved_root_on_cpu(fixture: &Fixture, resolved: &[BoundOp], root: NodeI
         .expect("the selected cpu root was computed")
 }
 
-fn one_cell(label: &str, geometry: Geometry, rows: usize, cached_len: usize) -> (f32, f32) {
+fn one_cell(
+    label: &str,
+    geometry: Geometry,
+    rows: usize,
+    cached_len: usize,
+    entry_suffix: &str,
+) -> (f32, f32) {
     let policy = production_numeric_policy();
     let fixture = fixture_with(rows, cached_len, geometry);
     let named = as_packed_named_blocks(&fixture.named);
@@ -167,8 +173,8 @@ fn one_cell(label: &str, geometry: Geometry, rows: usize, cached_len: usize) -> 
         let kernel = omega::emit(bound, policy)
             .expect("the bound attention op emits");
         assert!(
-            kernel.entry.ends_with("_rt"),
-            "{cell}: the op must take the row-tiled form, got {}",
+            kernel.entry.ends_with(entry_suffix),
+            "{cell}: the op must take the {entry_suffix} form, got {}",
             kernel.entry
         );
     }
@@ -225,6 +231,7 @@ fn the_row_tiled_kernels_hold_parity_with_the_cpu_evaluator_across_rows_and_cach
                 Geometry::ONE_KV_HEAD,
                 rows,
                 cached_len,
+                "_rt",
             );
             assert!(
                 relative < TOLERANCE,
@@ -277,7 +284,7 @@ fn the_row_tiled_kernels_hold_parity_with_the_cpu_evaluator_at_prefill_widths() 
         ("two groups whole prompt", two_groups, 600, 33),
     ];
     for (label, geometry, rows, cached_len) in cells {
-        let (relative, control_relative) = one_cell(label, geometry, rows, cached_len);
+        let (relative, control_relative) = one_cell(label, geometry, rows, cached_len, "_rt");
         assert!(
             relative < TOLERANCE,
             "{label} rows {rows} cached_len {cached_len}: metal disagrees with cpu: relative={relative}"
@@ -303,7 +310,7 @@ fn four_query_groups_at_head_dim_128_take_four_simdgroups_and_hold_cpu_parity() 
         ..Geometry::ONE_KV_HEAD
     };
     let (relative, control_relative) =
-        one_cell("four groups head dim 128", four_groups, 536, 608);
+        one_cell("four groups head dim 128", four_groups, 536, 608, "_rt");
     assert!(
         relative < TOLERANCE,
         "four groups d128 rows 536 cached_len 608: metal disagrees with cpu: relative={relative}"
@@ -315,16 +322,23 @@ fn four_query_groups_at_head_dim_128_take_four_simdgroups_and_hold_cpu_parity() 
     );
 }
 
-/// Fewer rows than one fragment of a two-group head keep the one-dispatch
-/// kernel, held to the same CPU reference with the entry-name check that it is
-/// not the row-tiled kernel.
+/// A full eight-row unit of a twelve-group head (g12 d256, 8 kv heads) is over the threadgroup
+/// budget, and the decode split serves only rows below the unit, so the op is refused with its
+/// shape named and the plan refuses rather than running a scalar kernel.
 #[test]
-fn rows_under_one_fragment_of_a_two_group_head_hold_one_dispatch_parity_with_the_cpu_evaluator() {
+fn a_full_unit_of_a_twelve_group_head_over_the_budget_is_refused_with_the_shape_named() {
     let policy = production_numeric_policy();
-    let rows = 5;
+    let rows = 8;
     let mut cells = 0_usize;
     for cached_len in [33_usize, 511] {
-        let fixture = fixture_with(rows, cached_len, Geometry::TWO_QUERY_GROUPS);
+        let geometry = Geometry {
+            query_heads: 96,
+            kv_heads: 8,
+            sliding_head_dim: 256,
+            global_head_dim: 256,
+            ..Geometry::ONE_KV_HEAD
+        };
+        let fixture = fixture_with(rows, cached_len, geometry);
         let named = as_packed_named_blocks(&fixture.named);
         let roots = [fixture.logits];
         let cell = format!("rows {rows} cached_len {cached_len}");
@@ -333,23 +347,71 @@ fn rows_under_one_fragment_of_a_two_group_head_hold_one_dispatch_parity_with_the
             .iter()
             .filter(|bound| matches!(bound.kind, BoundOpKind::CachedAttention { .. }))
         {
-            let kernel = omega::emit(bound, policy)
-                .expect("the bound attention op emits");
-            assert!(!kernel.entry.ends_with("_rt"), "{cell}: {}", kernel.entry);
+            let refusal = omega::emit(bound, policy).expect_err("no MMA form admits the op");
+            let omega::EmitError::AttentionFormNotLowered {
+                query_rows,
+                new_key_rows,
+                kv_heads,
+                query_groups,
+                head_dim,
+                ninth_operand,
+                ..
+            } = refusal
+            else {
+                panic!("{cell}: expected the form refusal, got {refusal:?}");
+            };
+            assert_eq!(
+                (query_rows, new_key_rows, kv_heads, query_groups, head_dim, ninth_operand),
+                (8, 8, 8, 12, 256, true),
+                "{cell}"
+            );
         }
 
-        let shapes = infer(&fixture.program, &fixture.symbols).expect("the program infers");
-        let unfused = bind_with_fusion(&fixture.program, &shapes, &roots, false, policy)
-            .expect("the unfused program binds");
-        let cpu = run_resolved_on_cpu(&fixture, &unfused);
-        let plan = omega::plan_named(&fixture.program, &fixture.symbols, &named, &roots, policy)
-            .expect("metal plans the program");
-        let metal = omega::execute_plan_named(&plan, &named).expect("metal runs the program");
-        let relative = relative_difference(&cpu, metal.root());
-        assert!(relative < TOLERANCE, "{cell}: relative={relative}");
+        let plan = omega::plan_named(&fixture.program, &fixture.symbols, &named, &roots, policy);
+        let refusal = match plan {
+            Err(error) => format!("{error:?}"),
+            Ok(plan) => match omega::execute_plan_named(&plan, &named) {
+                Err(error) => format!("{error:?}"),
+                Ok(_) => panic!("{cell}: metal ran a multi-row op no MMA form admits"),
+            },
+        };
+        assert!(refusal.contains("AttentionFormNotLowered"), "{cell}: {refusal}");
         cells += 1;
     }
     assert_eq!(cells, 2);
+}
+
+/// A speculative verify below the row-tiled tile unit (three rows at one query group, whose unit is
+/// eight rows) is the per-row decode split, not a refusal and not a scalar kernel; each cell
+/// also takes the wrong-mask control so the comparison can see the row mask.
+#[test]
+fn a_verify_below_the_tile_unit_takes_the_decode_split_and_holds_cpu_parity() {
+    let mut cells = 0_usize;
+    for (label, head_dim, rows, cached_len) in [
+        ("g1 d16 verify", 16_u32, 3_usize, 31_usize),
+        ("g1 d256 verify", 256, 3, 7),
+        ("g2 d64 verify", 64, 5, 33),
+    ] {
+        let groups = if head_dim == 64 { 2 } else { 1 };
+        let geometry = Geometry {
+            query_heads: 8 * groups,
+            kv_heads: 8,
+            sliding_head_dim: head_dim,
+            global_head_dim: head_dim,
+            ..Geometry::ONE_KV_HEAD
+        };
+        let (relative, control_relative) = one_cell(label, geometry, rows, cached_len, "_ds");
+        assert!(
+            relative < TOLERANCE,
+            "{label} rows {rows} cached_len {cached_len}: metal disagrees with cpu: relative={relative}"
+        );
+        assert!(
+            control_relative > 10.0 * TOLERANCE,
+            "{label}: the forced wrong mask must disagree with metal (relative={control_relative})"
+        );
+        cells += 1;
+    }
+    assert_eq!(cells, 3);
 }
 
 fn bf16_cache_payload(fixture: &mut Fixture) -> Vec<(String, Vec<u8>)> {

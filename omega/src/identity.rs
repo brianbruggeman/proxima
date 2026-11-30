@@ -700,6 +700,10 @@ mod gated {
                 let cached_bound_token = match form {
                     Some(crate::msl::CachedAttentionForm::TwoRangeCachedBound) => "_cb",
                     Some(crate::msl::CachedAttentionForm::TwoRangeDecodeSplit { .. }) => "_cbds",
+                    Some(crate::msl::CachedAttentionForm::TwoRangeRowTiled {
+                        merged_range: true,
+                        ..
+                    }) => "_cbrtm",
                     Some(crate::msl::CachedAttentionForm::TwoRangeRowTiled { .. }) => "_cbrt",
                     Some(
                         crate::msl::CachedAttentionForm::Static

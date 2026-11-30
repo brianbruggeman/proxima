@@ -24215,7 +24215,9 @@ mod attention_sinks {
     fn the_decode_split_shape_predicate_is_the_one_the_recognizer_and_omega_share() {
         use crate::decode_split_shape_fits;
         assert!(decode_split_shape_fits(1, 1, 64, 64));
-        assert!(!decode_split_shape_fits(1, 1, 4, 4), "head_dim 4 is not whole float4 lanes of 32");
+        assert!(decode_split_shape_fits(3, 3, 16, 16), "head_dim 16 fills a plane in whole lanes");
+        assert!(!decode_split_shape_fits(1, 1, 8, 8), "head_dim 8 leaves a plane of a single lane");
+        assert!(!decode_split_shape_fits(1, 1, 4, 4), "head_dim 4 is not whole lanes");
         assert!(!decode_split_shape_fits(2, 1, 64, 64), "one new key per query row");
         assert!(!decode_split_shape_fits(1, 1, 32, 64), "a partial-rotary head has a pass plane");
     }

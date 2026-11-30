@@ -277,9 +277,9 @@ pub(super) fn render_cached_attention_with_mma_selection(
     let Some(form) = cached_attention_form_with_schedule(resolved, numeric_policy, row_schedule)
     else {
         return Err(match resolved.kind {
-            BoundOpKind::CachedAttention { .. } => EmitError::AttentionFormNotLowered {
-                node: resolved.node,
-            },
+            BoundOpKind::CachedAttention { .. } => {
+                crate::attention_geometry::attention_form_not_lowered(resolved)
+            }
             _ => EmitError::RenderKindMismatch {
                 node: resolved.node,
                 expected: "cached_attention",
@@ -1310,7 +1310,18 @@ mod whole_plane_tests {
     #[test]
     fn whole_kernel_keeps_the_online_softmax_and_value_accumulation_of_the_paired_kernel() {
         let whole = render_per_row(&whole_encoder_op()).expect("the whole-plane kernel renders");
-        let paired = render_per_row(&with_planes(whole_encoder_op(), ScorePlanes::Paired))
+        let mut one_row = whole_encoder_op();
+        let BoundOpKind::CachedAttention {
+            query_rows,
+            new_key_rows,
+            ..
+        } = &mut one_row.kind
+        else {
+            unreachable!("whole_encoder_op always builds a CachedAttention kind");
+        };
+        *query_rows = 1;
+        *new_key_rows = 1;
+        let paired = render_per_row(&with_planes(one_row, ScorePlanes::Paired))
             .expect("the paired kernel renders");
 
         for shared in [
@@ -1413,6 +1424,29 @@ mod whole_plane_tests {
             assert!(
                 !source.contains(absent),
                 "`{absent}` is dead text in a whole kernel, in:\n{source}"
+            );
+        }
+    }
+
+    #[cfg(feature = "metal-attn-split-rows")]
+    #[test]
+    fn eight_operand_paired_row_tiled_kernel_has_the_constant_live_count_and_no_ninth_parameter() {
+        let source = render(&with_planes(whole_encoder_op(), ScorePlanes::Paired))
+            .expect("the eight-operand paired row-tiled kernel renders");
+
+        let pinned = [
+            "constexpr long half_dim = head_dim / 2;",
+            "out [[buffer(8)]], constant Uniforms& u [[buffer(9)]]",
+            "long live = 0L;",
+            "simdgroup_multiply_accumulate(scores[group][vector_slot], query_odd[step_index], key_odd_tile[group][step_index]",
+        ];
+        for line in pinned {
+            assert!(source.contains(line), "missing `{line}` in:\n{source}");
+        }
+        for absent in ["in8", "@LIVE", "(long)in8[0]"] {
+            assert!(
+                !source.contains(absent),
+                "`{absent}` is a ninth-operand read in an eight-operand kernel, in:\n{source}"
             );
         }
     }

@@ -124,9 +124,7 @@ pub(super) fn grid_threads_with_schedule(
                         1,
                     ),
                     None => {
-                        return Err(EmitError::AttentionFormNotLowered {
-                            node: resolved.node,
-                        });
+                        return Err(geometry::attention_form_not_lowered(resolved));
                     }
                 };
             let attention_vectors =
@@ -2602,6 +2600,11 @@ fn row_tiled_entry_name(
     } else {
         ""
     };
+    let live_token = if *planes != ScorePlanes::Whole && !geometry::has_ninth_operand(kind) {
+        "_nl"
+    } else {
+        ""
+    };
     let alignment = if flash {
         format!("_a{}", flash_row_alignment(kind))
     } else {
@@ -2611,17 +2614,19 @@ fn row_tiled_entry_name(
         rows_per_threadgroup,
         simdgroups,
         block,
+        merged_range,
         ..
     }) = form
     else {
         return None;
     };
     Some(format!(
-        "omega_cached_attention_h{kv_heads}_g{query_groups}_d{head_dim}_s{:08x}_l{}_u{upper_token}_r{rows_per_threadgroup}{alignment}_n{simdgroups}_b{}_rt{}{plane_token}",
+        "omega_cached_attention_h{kv_heads}_g{query_groups}_d{head_dim}_s{:08x}_l{}_u{upper_token}_r{rows_per_threadgroup}{alignment}_n{simdgroups}_b{}_rt{}{}{live_token}{plane_token}",
         scale.to_bits(),
         signed_name_part(*cached_lower_inclusive),
         block,
         if *attention_sink { "_sk" } else { "" },
+        if merged_range { "_mr" } else { "" },
     ))
 }
 

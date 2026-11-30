@@ -159,10 +159,12 @@ enum Chosen {
     Decode,
     RowTiled,
     OneDispatch,
+    Refused,
 }
 
 fn chosen(form: Option<CachedAttentionForm>) -> Chosen {
     match form {
+        None => Chosen::Refused,
         Some(CachedAttentionForm::TwoRangeDecodeSplit { .. }) => Chosen::Decode,
         Some(CachedAttentionForm::TwoRangeRowTiled { .. }) => Chosen::RowTiled,
         Some(CachedAttentionForm::TwoRangeCachedBound) => Chosen::OneDispatch,
@@ -183,20 +185,25 @@ fn the_row_count_the_policy_and_the_head_group_choose_the_form() {
                 (1, _) => Chosen::Decode,
                 (2.., 8) => Chosen::RowTiled,
                 (8.., _) => Chosen::RowTiled,
-                _ => Chosen::OneDispatch,
+                _ => Chosen::Decode,
             };
             assert_eq!(
                 chosen(relaxed_form(&op)),
                 relaxed_expected,
                 "relaxed, rows {rows}, groups {groups}"
             );
+            let bit_exact_expected = if rows == 1 {
+                Chosen::OneDispatch
+            } else {
+                Chosen::Refused
+            };
             assert_eq!(
                 chosen(cached_attention_form(
                     &lowered(&op, NumericPolicy::bit_exact(), &EmitKnobs::default()),
                     NumericPolicy::bit_exact()
                 )),
-                Chosen::OneDispatch,
-                "bit_exact withholds both reassociations: rows {rows}, groups {groups}"
+                bit_exact_expected,
+                "bit_exact withholds both reassociations, so one row is one dispatch and a multi-row op is refused: rows {rows}, groups {groups}"
             );
             cells += 2;
         }
@@ -205,7 +212,7 @@ fn the_row_count_the_policy_and_the_head_group_choose_the_form() {
 }
 
 #[test]
-fn shapes_the_tile_cannot_serve_stay_on_the_one_dispatch_form() {
+fn shapes_the_tile_cannot_serve_are_refused_rather_than_run_scalar() {
     let mut misfits: Vec<(&str, BoundOp)> = Vec::new();
 
     let mut unequal = sliding_op(512, 5);
@@ -225,10 +232,6 @@ fn shapes_the_tile_cannot_serve_stay_on_the_one_dispatch_form() {
         attention_rows_op(9, 8, 272, 512, 5, SLIDING_LOWER),
     ));
     misfits.push((
-        "fewer rows than one fragment of a group count that is not whole 8-row blocks",
-        attention_rows_op(9, 2, 64, 512, 5, SLIDING_LOWER),
-    ));
-    misfits.push((
         "a group count whose eight-row unit exceeds the threadgroup memory",
         attention_rows_op(9, 12, 256, 512, 9, SLIDING_LOWER),
     ));
@@ -238,9 +241,9 @@ fn shapes_the_tile_cannot_serve_stay_on_the_one_dispatch_form() {
     ));
     let cells = misfits.len();
     for (label, op) in misfits {
-        assert_eq!(chosen(relaxed_form(&op)), Chosen::OneDispatch, "{label}");
+        assert_eq!(chosen(relaxed_form(&op)), Chosen::Refused, "{label}");
     }
-    assert_eq!(cells, 7, "every misfit must have been classified");
+    assert_eq!(cells, 6, "every misfit must have been classified");
     let doubled = attention_rows_op(9, 4, 256, 512, 9, SLIDING_LOWER);
     assert!(
         matches!(
@@ -260,21 +263,28 @@ fn shapes_the_tile_cannot_serve_stay_on_the_one_dispatch_form() {
     );
 }
 
-fn legacy_form_from_geometry(op: &BoundOp, policy: NumericPolicy) -> CachedAttentionForm {
+fn legacy_form_from_geometry(op: &BoundOp, policy: NumericPolicy) -> Option<CachedAttentionForm> {
     let executes = executes();
+    let BoundOpKind::CachedAttention { query_rows, .. } = &op.kind else {
+        return None;
+    };
+    let multi_row = executes
+        .attention
+        .is_some_and(|limits| *query_rows >= limits.rows_mma_min_query_rows);
     if let Some((splits, rows_per_threadgroup, simdgroups, block)) =
         crate::attention_geometry::row_tiled_legacy_shape(&executes, &op.kind, policy)
     {
-        return CachedAttentionForm::TwoRangeRowTiled {
+        return Some(CachedAttentionForm::TwoRangeRowTiled {
             splits,
             rows_per_threadgroup,
             simdgroups,
             block,
-        };
+            merged_range: crate::attention_geometry::merged_single_range(&op.kind),
+        });
     }
     match crate::attention_geometry::decode_split_shape(&executes, &op.kind, policy) {
-        Some((splits, chunks)) => CachedAttentionForm::TwoRangeDecodeSplit { splits, chunks },
-        None => CachedAttentionForm::TwoRangeCachedBound,
+        Some((splits, chunks)) => Some(CachedAttentionForm::TwoRangeDecodeSplit { splits, chunks }),
+        None => (!multi_row).then_some(CachedAttentionForm::TwoRangeCachedBound),
     }
 }
 
@@ -327,7 +337,7 @@ fn the_backend_neutral_form_decision_equals_the_legacy_metal_form_over_the_sweep
                 resolved.kind
             );
             assert_eq!(
-                Some(legacy_form_from_geometry(&resolved, policy)),
+                legacy_form_from_geometry(&resolved, policy),
                 resolved.attention_form,
                 "{:?}",
                 resolved.kind
@@ -639,6 +649,7 @@ fn row_tiled_splits_matches_the_grid_table() {
                         rows_per_threadgroup: *rows_tile,
                         simdgroups: row_tiled_simdgroups(head_dim),
                         block: row_tiled_block(head_dim),
+                        merged_range: false,
                     }),
                     "{label} rows {rows} cached {capacity}: form"
                 );
@@ -877,6 +888,37 @@ fn a_launch_past_u32_threads_takes_the_flat_form_through_the_one_grid_decision()
     assert_eq!(spec.threads_per_threadgroup_x, 128);
     assert!(kernel.source.contains("ulong tgid = wide_group_index;"));
     assert!(!kernel.source.contains("uint tgid [["));
+}
+
+#[test]
+fn a_multi_row_op_no_mma_form_admits_is_refused_with_its_shape_named() {
+    let policy = NumericPolicy::llama_relaxed();
+    let knobs = EmitKnobs::default();
+    let op = lowered(&attention_rows_op(9, 12, 256, 608, 8, i64::MIN), policy, &knobs);
+    assert_eq!(
+        op.attention_form, None,
+        "a g12 d256 eight-row unit is over the threadgroup budget, and eight rows fill the unit the decode split does not serve"
+    );
+
+    let grid = kernel_dispatch_shape(&op, policy, &knobs).expect_err("the grid names the refusal");
+
+    let EmitError::AttentionFormNotLowered {
+        query_rows,
+        cached_key_rows,
+        new_key_rows,
+        kv_heads,
+        query_groups,
+        head_dim,
+        ninth_operand,
+        ..
+    } = grid
+    else {
+        panic!("expected the form refusal, got {grid:?}");
+    };
+    assert_eq!(
+        (query_rows, cached_key_rows, new_key_rows, kv_heads, query_groups, head_dim, ninth_operand),
+        (8, 608, 8, 1, 12, 256, true)
+    );
 }
 
 #[test]
@@ -1525,6 +1567,34 @@ fn rendered_with_operands(op: &BoundOp, half_operands: bool) -> String {
         None,
     )
     .expect("the row-tiled kernel renders")
+}
+
+#[test]
+fn a_merged_single_range_renders_its_new_range_reads_at_the_live_count_with_a_zero_causal_bound() {
+    let op = attention_rows_op(9, 4, 128, 0, 536, i64::MIN);
+
+    let source = rendered_with_operands(&op, false);
+
+    for based in [
+        "(in4 + live * (kv_heads * half_dim))",
+        "(in5 + live * (kv_heads * half_dim))",
+        "(in7 + live * (kv_heads * head_dim))",
+    ] {
+        assert!(source.contains(based), "merged form reads {based}");
+    }
+    assert!(source.contains("constexpr long new_upper = 0L;"));
+    assert!(!source.contains("(in4 + key_offset)"));
+}
+
+#[test]
+fn a_two_range_row_tiled_op_renders_its_new_range_reads_from_row_zero() {
+    let op = attention_rows_op(9, 4, 128, 608, 536, i64::MIN);
+
+    let source = rendered_with_operands(&op, false);
+
+    assert!(source.contains("(in4 + key_offset)"));
+    assert!(source.contains(" : in7;"));
+    assert!(!source.contains("live * (kv_heads"));
 }
 
 #[cfg(feature = "metal-attn-variants")]

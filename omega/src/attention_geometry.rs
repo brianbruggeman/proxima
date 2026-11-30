@@ -1,3 +1,4 @@
+use crate::error::EmitError;
 use proxima_numeric::{NumericPolicy, NumericRewrite, admit};
 use proxima_tensor::{
     AttentionLimits, BoundOp, BoundOpKind, CachedAttentionForm, Executes, FlashSchedule,
@@ -243,7 +244,9 @@ fn scheduled_row_tiled_shape(
         return None;
     };
     let flash = flash_resolved(executes, kind);
-    if *planes == ScorePlanes::Whole && (flash || !schedule.whole_plane_row_tiled) {
+    let live_less = !has_ninth_operand(kind);
+    let whole = *planes == ScorePlanes::Whole;
+    if (whole && !schedule.whole_plane_row_tiled) || (live_less && flash) {
         return None;
     }
     if flash && flash_admission(executes, kind).is_err() {
@@ -502,6 +505,54 @@ pub fn has_ninth_operand(kind: &BoundOpKind) -> bool {
     operands.len().saturating_sub(usize::from(*attention_sink)) == base_operand_len + 1
 }
 
+/// Whether a cached attention op is the merged single range: a ninth operand (`cached_len`) with
+/// `cached_key_rows == 0`, whose one key and value range holds the cached rows and then the new
+/// rows, so the new range starts at the live count.
+#[must_use]
+pub fn merged_single_range(kind: &BoundOpKind) -> bool {
+    let BoundOpKind::CachedAttention {
+        cached_key_rows,
+        planes,
+        ..
+    } = kind
+    else {
+        return false;
+    };
+    has_ninth_operand(kind) && *cached_key_rows == 0 && *planes != ScorePlanes::Whole
+}
+
+/// The error a reader raises for a cached attention op with no lowered form, carrying the op's
+/// shape so a refusal names the missing fit. Any other op kind is a render kind mismatch.
+#[must_use]
+pub fn attention_form_not_lowered(op: &BoundOp) -> EmitError {
+    let BoundOpKind::CachedAttention {
+        query_rows,
+        cached_key_rows,
+        new_key_rows,
+        kv_heads,
+        query_groups,
+        head_dim,
+        ..
+    } = &op.kind
+    else {
+        return EmitError::RenderKindMismatch {
+            node: op.node,
+            expected: "cached_attention",
+            found: op.kind.name(),
+        };
+    };
+    EmitError::AttentionFormNotLowered {
+        node: op.node,
+        query_rows: *query_rows,
+        cached_key_rows: *cached_key_rows,
+        new_key_rows: *new_key_rows,
+        kv_heads: *kv_heads,
+        query_groups: *query_groups,
+        head_dim: *head_dim,
+        ninth_operand: has_ninth_operand(&op.kind),
+    }
+}
+
 /// Whether a single-range dynamic cached attention is sliced across threadgroups with a companion
 /// merge dispatch: `lower` cut its key range into more than one split and the context reaches the
 /// `executes` knee (`with_attention_splits`' keys-per-split-at-scale).
@@ -529,12 +580,17 @@ fn merge_and_tree_admitted(policy: NumericPolicy) -> bool {
 
 /// Whether the decode split serves `query_rows` new rows: the single decode row always, and where
 /// `limits` states the device renders the row-tiled form also the rows below
-/// `rows_mma_min_query_rows`, where each row stays its own set of threadgroups instead of a tile
-/// of the row-tiled form.
+/// `rows_mma_min_query_rows` and below the [`tile_unit`] rows of `query_groups`, which the row-tiled
+/// form cannot tile; each row stays its own set of threadgroups instead of a tile of that form.
 #[must_use]
-pub fn decode_split_serves_rows(limits: &AttentionLimits, query_rows: u64) -> bool {
+pub fn decode_split_serves_rows(
+    limits: &AttentionLimits,
+    query_groups: u64,
+    query_rows: u64,
+) -> bool {
     if limits.row_tiled {
-        (1..limits.rows_mma_min_query_rows).contains(&query_rows)
+        let (unit_rows, _) = tile_unit(query_groups);
+        (1..limits.rows_mma_min_query_rows.max(unit_rows)).contains(&query_rows)
     } else {
         query_rows == 1
     }
@@ -562,6 +618,7 @@ pub fn decode_split_shape(
         planes,
         attention_sink,
         operands,
+        query_groups,
         ..
     } = kind
     else {
@@ -578,7 +635,7 @@ pub fn decode_split_shape(
                 || decode_chunks_for(limits, capacity, *head_dim) > 1)
     } else {
         decode_split_shape_fits(*query_rows, *new_key_rows, *rotary_dim, *head_dim)
-            && decode_split_serves_rows(limits, *query_rows)
+            && decode_split_serves_rows(limits, *query_groups, *query_rows)
     };
     if !merge_and_tree_admitted(policy) || !shape_fits {
         return None;
@@ -590,7 +647,8 @@ pub fn decode_split_shape(
 }
 
 /// The row-tiled shape `(splits, rows_per_threadgroup, simdgroups, block)` of a cached attention op,
-/// when the op and the policy both admit it: `K = query_rows = new_key_rows` rows from
+/// when the op and the policy both admit it: `K = query_rows = new_key_rows` rows (a merged single
+/// range admits `query_rows <= new_key_rows`, the key extent being the bucket) from
 /// `rows_mma_min_query_rows` up, a full-rotary head whose width is a whole number of 8-wide MMA
 /// fragments per simdgroup, a key block of whole fragments per simdgroup, eight rows at least when
 /// the query groups do not fill whole 8-row MMA blocks, one tile unit inside the register and
@@ -631,7 +689,9 @@ pub fn row_tiled_shape(
         return None;
     };
     let whole = *planes == ScorePlanes::Whole;
-    if whole && (*cached_key_rows != 0 || *attention_sink || operands.len() != 8) {
+    if (whole || !has_ninth_operand(kind))
+        && (*cached_key_rows != 0 || *attention_sink || operands.len() != 8)
+    {
         return None;
     }
     let (unit_rows, _) = tile_unit(*query_groups);
@@ -645,7 +705,12 @@ pub fn row_tiled_shape(
             && units * unit_fragments <= limits.rows_accumulator_fragments
             && row_tile_bytes(requested_rows, *query_groups, block)
                 <= limits.threadgroup_memory_bytes);
-    let shape_fits = *query_rows == *new_key_rows
+    let rows_fit = if merged_single_range(kind) {
+        *query_rows <= *new_key_rows
+    } else {
+        *query_rows == *new_key_rows
+    };
+    let shape_fits = rows_fit
         && *query_rows >= limits.rows_mma_min_query_rows
         && *query_rows >= unit_rows
         && requested_fits
@@ -674,10 +739,14 @@ pub fn row_tiled_shape(
 /// The dispatch form of a cached attention op under the row schedule `executes` states
 /// ([`AttentionSchedule`](proxima_tensor::AttentionSchedule), Legacy by default), the first of: the
 /// row-tiled (the scheduled shape) or decode split shape of a whole-plane op, [`CachedAttentionForm::Static`] without a
-/// ninth operand, [`CachedAttentionForm::SingleRangeDynamic`] on a single range, the row-tiled
-/// shape, the decode split shape, [`CachedAttentionForm::TwoRangeCachedBound`]. A split shape is
-/// taken only where `executes` states the device renders that form. `None` for any other op or when
-/// `executes` states no attention limits.
+/// ninth operand, the row-tiled shape (on a merged single range its new range starts at the live
+/// count), [`CachedAttentionForm::SingleRangeDynamic`] on a single range, the decode split shape,
+/// [`CachedAttentionForm::TwoRangeCachedBound`]. A split shape is taken only where `executes`
+/// states the device renders that form. An op of `rows_mma_min_query_rows` rows or more that no
+/// MMA form admits (including under a policy that grants no merge) gets no form, so a multi-row op
+/// never takes a scalar form; a multi-row op without a ninth operand takes the row-tiled shape with
+/// the constant live count 0 where it has no cached range. `None` for any other op or
+/// when `executes` states no attention limits.
 #[must_use]
 pub fn attention_form(
     op: &BoundOp,
@@ -687,6 +756,7 @@ pub fn attention_form(
     let limits = executes.attention?;
     let kind = &op.kind;
     let BoundOpKind::CachedAttention {
+        query_rows,
         cached_key_rows,
         planes,
         ..
@@ -694,6 +764,8 @@ pub fn attention_form(
     else {
         return None;
     };
+    let merged_range = merged_single_range(kind);
+    let multi_row = *query_rows >= limits.rows_mma_min_query_rows;
     let row_tiled = || {
         limits
             .row_tiled
@@ -705,6 +777,7 @@ pub fn attention_form(
                     rows_per_threadgroup,
                     simdgroups,
                     block,
+                    merged_range,
                 }
             })
     };
@@ -721,15 +794,20 @@ pub fn attention_form(
         return Some(form);
     }
     if !has_ninth_operand(kind) {
-        return Some(CachedAttentionForm::Static);
+        return if *planes != ScorePlanes::Whole && multi_row {
+            row_tiled()
+        } else {
+            Some(CachedAttentionForm::Static)
+        };
     }
     if *cached_key_rows == 0 {
-        let merge = single_range_merges(executes, op);
-        return Some(CachedAttentionForm::SingleRangeDynamic { merge });
+        return row_tiled().or_else(|| {
+            (!multi_row).then(|| CachedAttentionForm::SingleRangeDynamic {
+                merge: single_range_merges(executes, op),
+            })
+        });
     }
-    Some(
-        row_tiled()
-            .or_else(decode_split)
-            .unwrap_or(CachedAttentionForm::TwoRangeCachedBound),
-    )
+    row_tiled()
+        .or_else(decode_split)
+        .or_else(|| (!multi_row).then_some(CachedAttentionForm::TwoRangeCachedBound))
 }

@@ -254,10 +254,15 @@ mod decode_split {
             "the partial-rotary pass plane is not served by the block-staged body"
         );
 
-        let misfits: [Misfit; 3] = [
-            ("multi-row prefill", |op| {
-                set_field(op, |fields| *fields.query_rows = 4)
-            }),
+        let mut prefill = attention_op(9, 8, 256, 512, 1, SLIDING_LOWER);
+        set_field(&mut prefill, |fields| *fields.query_rows = 4);
+        assert_eq!(
+            cached_attention_form(&lowered(&prefill, relaxed, &knobs), relaxed),
+            None,
+            "multi-row prefill must not take the decode split, and no MMA form admits four rows at g8 d256, so it is refused"
+        );
+
+        let misfits: [Misfit; 2] = [
             ("two new keys", |op| {
                 set_field(op, |fields| *fields.new_key_rows = 2)
             }),

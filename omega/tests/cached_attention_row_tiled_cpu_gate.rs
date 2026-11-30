@@ -388,11 +388,11 @@ fn the_kernel_transcription_reproduces_the_cpu_oracle_on_the_programs_own_activa
 }
 
 /// Fewer rows than one fragment of a group count that does not fill whole 8-row
-/// blocks: the recognizer still fuses the candidate and the form falls back to
-/// the one-dispatch kernel; the CPU oracle over that op must still equal the
+/// blocks: the recognizer still fuses the candidate and the form is the per-row
+/// decode split; the CPU oracle over that op must still equal the
 /// unfused chain, so the fused op carries the right fields at any K.
 #[test]
-fn rows_under_one_fragment_of_a_two_group_head_keep_the_one_dispatch_kernel_and_the_cpu_oracle_agrees()
+fn rows_under_one_fragment_of_a_two_group_head_take_the_decode_split_and_the_cpu_oracle_agrees()
  {
     let policy = oracle_policy();
     let rows = 5;
@@ -409,8 +409,8 @@ fn rows_under_one_fragment_of_a_two_group_head_keep_the_one_dispatch_kernel_and_
         let kernel = omega::emit(bound, policy)
             .expect("the bound attention op emits");
         assert!(
-            !kernel.entry.ends_with("_rt") && !kernel.entry.ends_with("_ds"),
-            "rows {rows}: under eight rows the op keeps the one-dispatch kernel, got {}",
+            kernel.entry.ends_with("_ds"),
+            "rows {rows}: under eight rows the op takes the per-row decode split, got {}",
             kernel.entry
         );
     }

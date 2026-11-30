@@ -195,9 +195,9 @@ pub(crate) fn inspect_attention_variant_and_knobs(
         effective_attention_row_schedule(resolved, numeric_policy, selected_schedule);
     let form = cached_attention_form_with_schedule(resolved, numeric_policy, row_schedule).ok_or(
         match resolved.kind {
-            BoundOpKind::CachedAttention { .. } => EmitError::AttentionFormNotLowered {
-                node: resolved.node,
-            },
+            BoundOpKind::CachedAttention { .. } => {
+                crate::attention_geometry::attention_form_not_lowered(resolved)
+            }
             _ => EmitError::CachedAttentionVariantAxisNotSupported {
                 axis: "operation",
                 value: "dispatch manifests require a supported cached-attention form",

@@ -7340,7 +7340,11 @@ pub(super) mod attention_scratch_len_tests {
             None,
         ));
         bound.node = NodeId(9);
-        bound
+        crate::msl::lowered(
+            &bound,
+            NumericPolicy::llama_relaxed(),
+            &crate::EmitKnobs::default(),
+        )
     }
 
     /// ROW: a decode dispatch (`query_rows == 1`) still reserves the
@@ -7364,29 +7368,27 @@ pub(super) mod attention_scratch_len_tests {
     /// ROW: the production crash. Before this fix, a 900-row prefill at
     /// this exact shape requested `900 * 32 * 32 * 130 * 4` bytes (~479 MB)
     /// of scratch for ONE `CachedAttention` op -- ~17 GB across a 36-layer
-    /// forward, which no device honors. This test uses 1024 rows (the
-    /// owner's own re-prove shape) and asserts the byte length actually
-    /// requested now, plus the exact 4x reduction the real split count
-    /// (`attention_splits == 8` at 1024 keys, vs. the compiled max `32`) predicts --
-    /// tying the byte count to the mechanism, not just a smaller number.
+    /// forward, which no device honors. A multi-row op is always the row-tiled
+    /// form, so this test binds the 49-row verify shape and asserts the byte
+    /// length actually requested now against the form's own split count
+    /// (2 at 1681 keys, vs. the compiled max `32`) -- tying the byte count to
+    /// the mechanism, not just a smaller number.
+    #[cfg(feature = "metal-attn-split-rows")]
     #[test]
     fn prefill_dispatch_sizes_scratch_by_the_real_split_count_not_the_compiled_max() {
-        let context_length = 1024;
-        let bound = openchat_shaped_bound(1024, 0, context_length);
+        let context_length = 1681;
+        let bound = gemma_verify_bound(512, 1632, 49);
         let policy = NumericPolicy::llama_relaxed();
 
         let after_elements = cached_attention_scratch_len(&bound, policy)
             .expect("a CachedAttention bound always yields a scratch length");
         let after_bytes = after_elements * 4;
 
-        let real_splits = u64::from(
-            bound
-                .attention_splits
-                .expect("the lowered bound carries its split count"),
-        );
-        let total_elements = 1024 * 8 * 4;
-        let expected_after = total_elements * real_splits * (2 + 128);
-        let before_elements = total_elements * crate::sized::ATTENTION_SPLIT_MAX * (2 + 128);
+        let real_splits = crate::msl::cached_attention_live_splits(&bound, policy)
+            .expect("the lowered bound carries its split count");
+        let total_elements = 49 * 8;
+        let expected_after = total_elements * real_splits * (2 + 512);
+        let before_elements = total_elements * crate::sized::ATTENTION_SPLIT_MAX * (2 + 512);
         let before_bytes = before_elements * 4;
 
         std::println!(
@@ -7623,16 +7625,17 @@ pub(super) mod attention_scratch_len_tests {
         );
     }
 
-    /// 42 layers of prefill attention, each a single-range op whose split-merge scratch is
+    /// 42 layers of decode attention, each a single-range op whose split-merge scratch is
     /// written by its partial and read by its merge inside one position: the arena holds one
-    /// layer's scratch at a time, and no layer keeps a plan-lifetime buffer.
+    /// layer's scratch at a time, and no layer keeps a plan-lifetime buffer. A multi-row op is
+    /// the row-tiled form, whose scratch the plan shares, so only the decode op owns its own.
     #[cfg(feature = "metal-plan-stable-buffers")]
     #[test]
-    fn prefill_attention_scratch_peaks_at_one_layer_across_forty_two_layers() {
+    fn decode_attention_scratch_peaks_at_one_layer_across_forty_two_layers() {
         const LAYERS: u32 = 42;
         let policy = NumericPolicy::llama_relaxed();
         let schedule = crate::msl::AttentionRowSchedule::legacy();
-        let template = prefill_single_range_bound(512);
+        let template = single_range_decode_bound();
         let layers: Vec<BoundOp> = (0..LAYERS)
             .map(|layer| {
                 let mut bound = template.clone();
@@ -7646,7 +7649,7 @@ pub(super) mod attention_scratch_len_tests {
             schedule,
             crate::sized::ATTENTION_SPLIT_MAX,
         )
-        .expect("a single-range prefill op is not a shared form, so the arena owns its scratch")
+        .expect("a single-range decode op is not a shared form, so the arena owns its scratch")
             as usize
             * 4;
         let retires = vec![Vec::new(); layers.len()];
@@ -7692,8 +7695,8 @@ pub(super) mod attention_scratch_len_tests {
     }
 
     #[cfg(feature = "metal-plan-stable-buffers")]
-    fn prefill_single_range_bound(rows: u64) -> BoundOp {
-        let mut bound = openchat_shaped_bound(rows, 0, rows);
+    fn single_range_decode_bound() -> BoundOp {
+        let mut bound = openchat_shaped_bound(1, 0, 512);
         let BoundOpKind::CachedAttention { operands, .. } = &mut bound.kind else {
             panic!("openchat_shaped_bound returns cached attention");
         };
@@ -7706,7 +7709,11 @@ pub(super) mod attention_scratch_len_tests {
             None,
             None,
         ));
-        bound
+        crate::msl::lowered(
+            &bound,
+            NumericPolicy::llama_relaxed(),
+            &crate::EmitKnobs::default(),
+        )
     }
 }
 
