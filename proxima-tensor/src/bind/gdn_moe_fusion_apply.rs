@@ -184,37 +184,68 @@ pub fn bind_with_fusion_and_leaf_formats(
     #[cfg(feature = "gated-delta-net-fusion")]
     #[cfg(not(feature = "std"))]
     let gated_delta_net_fusion_disabled = false;
-    #[cfg(feature = "gated-delta-net-fusion")]
-    let built = if gated_delta_net_fusion_disabled {
-        built
-    } else {
-        apply_gated_delta_net_fusion(
-            built,
-            program,
-            shapes,
-            outputs,
-            fuse_cached_attention,
-            (numeric_policy, executes),
-            leaf_formats,
-        )?
-    };
     #[cfg(feature = "std")]
     let env_disabled = env::var_os("PROXIMA_DISABLE_MOE_TOPK_FUSION").is_some();
     #[cfg(not(feature = "std"))]
     let env_disabled = false;
     let moe_topk_fusion_disabled = env_disabled || !executes.forms.contains(Form::MoeTopK);
+    // every pass states the nodes its candidates need materialized, read from
+    // the initial bind; one planning bind over the union serves them all
+    let mut extra_outputs: Vec<NodeId> = Vec::new();
+    #[cfg(feature = "gated-delta-net-fusion")]
+    if !gated_delta_net_fusion_disabled {
+        extra_outputs.extend(gated_delta_net_planning_outputs(
+            program, shapes, &built, outputs,
+        ));
+    }
+    if !moe_topk_fusion_disabled {
+        extra_outputs.extend(moe_topk_planning_outputs(program, shapes, &built, outputs));
+    }
+    let built = if extra_outputs.iter().all(|node| outputs.contains(node)) {
+        built
+    } else {
+        let mut planning_outputs = outputs.to_vec();
+        if planning_outputs.is_empty() {
+            let root = program
+                .len()
+                .checked_sub(1)
+                .map(|position| NodeId(position as u32))
+                .ok_or(TensorError::Empty)?;
+            planning_outputs.push(root);
+        }
+        for node in extra_outputs {
+            if !planning_outputs.contains(&node) {
+                planning_outputs.push(node);
+            }
+        }
+        bind_cached_attention_fusion_with_leaf_formats(
+            program,
+            shapes,
+            &planning_outputs,
+            fuse_cached_attention,
+            numeric_policy,
+            leaf_formats,
+            executes,
+        )?
+    };
+    // from here every pass is a pure rewrite of the previous pass's ops: no bind
+    // call, so an earlier fusion cannot be rebuilt away
+    #[cfg(feature = "gated-delta-net-fusion")]
+    let built = if gated_delta_net_fusion_disabled {
+        built
+    } else {
+        let before = fused_kind_counts(&built);
+        let rewritten = apply_gated_delta_net_fusion(built, program, shapes, outputs);
+        check_fused_kinds_kept("gated_delta_net_fusion", &before, &rewritten, &[])?;
+        rewritten
+    };
     let built = if moe_topk_fusion_disabled {
         built
     } else {
-        apply_moe_topk_fusion(
-            built,
-            program,
-            shapes,
-            outputs,
-            fuse_cached_attention,
-            (numeric_policy, executes),
-            leaf_formats,
-        )?
+        let before = fused_kind_counts(&built);
+        let rewritten = apply_moe_topk_fusion(built, program, shapes, outputs);
+        check_fused_kinds_kept("moe_topk_fusion", &before, &rewritten, &[])?;
+        rewritten
     };
     #[cfg(feature = "std")]
     let round_group_env_disabled = env::var_os("PROXIMA_DISABLE_MOE_ROUND_GROUP_FUSION").is_some();
@@ -225,7 +256,10 @@ pub fn bind_with_fusion_and_leaf_formats(
     let built = if moe_round_group_fusion_disabled {
         built
     } else {
-        apply_moe_round_group_fusion(built, program, shapes)?
+        let before = fused_kind_counts(&built);
+        let rewritten = apply_moe_round_group_fusion(built, program, shapes)?;
+        check_fused_kinds_kept("moe_round_group_fusion", &before, &rewritten, &[])?;
+        rewritten
     };
     let built = {
         admit(numeric_policy, NumericRewrite::ReduceEpilogueFusion)?;
@@ -239,8 +273,10 @@ pub fn bind_with_fusion_and_leaf_formats(
         } else {
             let widened = numeric_policy
                 .grants(NumericRewrite::WidenedReduceEpilogueFusion.required_permissions());
+            let before = fused_kind_counts(&built);
             let epilogued =
                 reduce_epilogue_fusion(built, outputs, program, numeric_policy, widened)?;
+            check_fused_kinds_kept("reduce_epilogue_fusion", &before, &epilogued, &[])?;
             #[cfg(feature = "instrument")]
             debug!(
                 stage = "after_reduce_epilogue_fusion",
@@ -1379,72 +1415,59 @@ pub(super) fn moe_topk_candidates(
     candidates
 }
 
-/// Runs [`moe_topk_candidates`] and rewrites `built` with every
-/// non-conflicting match -- the [`BoundOpKind::MoeTopK`] sibling of
-/// [`apply_gated_delta_net_fusion`]'s own two-pass shape: an initial pass
-/// finds candidates against `built`, widens the planning outputs to `scores`
-/// (the one true operand every candidate needs materialized), rebinds, then
-/// matches again against the wider `resolved` set before rewriting. Runs
-/// inside [`bind_with_fusion`] only -- never [`bind_plain_with_fusion`], the same rule
-/// [`apply_gated_delta_net_fusion`] follows.
-pub(super) fn apply_moe_topk_fusion(
-    built: Vec<BoundOp>,
+/// The nodes [`apply_moe_topk_fusion`]'s candidates need materialized: every
+/// candidate's score operand and stacked routes/weights, so the bind's chain
+/// fusion stops at them instead of folding a stack into whatever elementwise
+/// op reads it (and that op then reading the stack's inner nodes after they are
+/// absorbed). Read from the initial bind; [`bind_with_fusion_and_leaf_formats`]
+/// unions this with every other pass's planning outputs and binds once.
+pub(super) fn moe_topk_planning_outputs(
     program: &[Op],
     shapes: &Shapes,
+    built: &[BoundOp],
     outputs: &[NodeId],
-    fuse_cached_attention: bool,
-    target: (NumericPolicy, &Executes),
-    leaf_formats: &LeafFormats,
-) -> Result<Vec<BoundOp>, TensorError> {
-    let (numeric_policy, executes) = target;
-    let initial_candidates = moe_topk_candidates(program, shapes, &built, outputs);
-    if initial_candidates.is_empty() {
-        return Ok(built);
-    }
-    let mut planning_outputs = outputs.to_vec();
-    if planning_outputs.is_empty() {
-        let root = program
-            .len()
-            .checked_sub(1)
-            .map(|position| NodeId(position as u32))
-            .ok_or(TensorError::Empty)?;
-        planning_outputs.push(root);
-    }
-    for (fused, _) in &initial_candidates {
+) -> Vec<NodeId> {
+    let mut planned = Vec::new();
+    for (fused, _) in moe_topk_candidates(program, shapes, built, outputs) {
         let BoundOpKind::MoeTopK {
             operands, stacked, ..
         } = &fused.kind
         else {
             continue;
         };
-        // the stacks are planned as outputs so the bind's chain fusion stops at
-        // them; otherwise it folds a stack into whatever elementwise op reads it
-        // and that op keeps reading the stack's inner nodes after they are absorbed
         let sources = operands.iter().map(|(source, _, _, _)| *source).chain(
             stacked
                 .iter()
                 .flat_map(|(routes, weights)| [*routes, *weights]),
         );
-        for source in sources {
-            if !planning_outputs.contains(&source) {
-                planning_outputs.push(source);
-            }
-        }
+        planned.extend(sources);
     }
-    // a plain rebind drops every `CachedAttention` spliced into `built`, and
-    // only that fused op's runtime bound masks the zero-padded kv bucket
-    let rebuilt = bind_cached_attention_fusion_with_leaf_formats(
-        program,
-        shapes,
-        &planning_outputs,
-        fuse_cached_attention,
-        numeric_policy,
-        leaf_formats,
-        executes,
-    )?;
-    let candidates = moe_topk_candidates(program, shapes, &rebuilt, outputs);
+    planned
+}
+
+/// Rewrites `built` with every non-conflicting [`BoundOpKind::MoeTopK`] match
+/// [`moe_topk_candidates`] finds in it. A pure rewrite of the previous pass's
+/// `Vec<BoundOp>`: it never binds, so every fused op an earlier pass spliced in
+/// survives. `built` must already materialize [`moe_topk_planning_outputs`].
+/// Runs inside [`bind_with_fusion_and_leaf_formats`] only.
+pub(super) fn apply_moe_topk_fusion(
+    built: Vec<BoundOp>,
+    program: &[Op],
+    shapes: &Shapes,
+    outputs: &[NodeId],
+) -> Vec<BoundOp> {
+    let candidates = moe_topk_candidates(program, shapes, &built, outputs);
+    splice_candidates(built, candidates)
+}
+
+/// Replaces each candidate's node with its fused op and drops the nodes it
+/// absorbed -- the splice every candidate-driven pass shares.
+fn splice_candidates(
+    built: Vec<BoundOp>,
+    candidates: Vec<(BoundOp, BTreeSet<NodeId>)>,
+) -> Vec<BoundOp> {
     if candidates.is_empty() {
-        return Ok(built);
+        return built;
     }
     let fused_by_node = candidates
         .iter()
@@ -1454,96 +1477,95 @@ pub(super) fn apply_moe_topk_fusion(
         .iter()
         .flat_map(|(_, absorbed)| absorbed.iter().copied())
         .collect::<BTreeSet<_>>();
-    let mut rewritten = Vec::with_capacity(rebuilt.len());
-    for bound in rebuilt {
+    let mut rewritten = Vec::with_capacity(built.len());
+    for bound in built {
         if let Some(fused) = fused_by_node.get(&bound.node) {
             rewritten.push((*fused).clone());
         } else if !absorbed.contains(&bound.node) {
             rewritten.push(bound);
         }
     }
-    Ok(rewritten)
+    rewritten
 }
 
-/// Runs [`gated_delta_net_candidates`] and rewrites `built` with every
-/// non-conflicting match — the [`BoundOpKind::GatedDeltaNet`] sibling of
-/// [`bind_cached_attention_fusion`]'s own two-pass shape: an initial pass
-/// finds candidates against `built`, widens the planning outputs to every
-/// source [`match_gated_delta_net_step`] needs materialized, rebinds, then
-/// matches again against the wider `resolved` set before rewriting.
+/// The nodes [`apply_gated_delta_net_fusion`]'s candidates need materialized:
+/// each fused node itself and every source [`match_gated_delta_net_step`]
+/// reads. Read from the initial bind and unioned with every other pass's
+/// planning outputs before the one planning bind.
+#[cfg(feature = "gated-delta-net-fusion")]
+pub(super) fn gated_delta_net_planning_outputs(
+    program: &[Op],
+    shapes: &Shapes,
+    built: &[BoundOp],
+    outputs: &[NodeId],
+) -> Vec<NodeId> {
+    let mut planned = Vec::new();
+    for (fused, _) in gated_delta_net_candidates(program, shapes, built, outputs) {
+        let BoundOpKind::GatedDeltaNet { operands, .. } = &fused.kind else {
+            continue;
+        };
+        planned.push(fused.node);
+        planned.extend(operands.iter().map(|(source, _, _, _)| *source));
+    }
+    planned
+}
+
+/// Rewrites `built` with every non-conflicting [`BoundOpKind::GatedDeltaNet`]
+/// match [`gated_delta_net_candidates`] finds in it -- the sibling of
+/// [`apply_moe_topk_fusion`], and like it a pure rewrite that never binds.
+/// `built` must already materialize [`gated_delta_net_planning_outputs`].
 #[cfg(feature = "gated-delta-net-fusion")]
 pub(super) fn apply_gated_delta_net_fusion(
     built: Vec<BoundOp>,
     program: &[Op],
     shapes: &Shapes,
     outputs: &[NodeId],
-    fuse_cached_attention: bool,
-    target: (NumericPolicy, &Executes),
-    leaf_formats: &LeafFormats,
-) -> Result<Vec<BoundOp>, TensorError> {
-    let (numeric_policy, executes) = target;
-    let initial_candidates = gated_delta_net_candidates(program, shapes, &built, outputs);
-    if initial_candidates.is_empty() {
-        return Ok(built);
-    }
-    let mut planning_outputs = outputs.to_vec();
-    if planning_outputs.is_empty() {
-        let root = program
-            .len()
-            .checked_sub(1)
-            .map(|position| NodeId(position as u32))
-            .ok_or(TensorError::Empty)?;
-        planning_outputs.push(root);
-    }
-    for (fused, _) in &initial_candidates {
-        let BoundOpKind::GatedDeltaNet { operands, .. } = &fused.kind else {
-            continue;
-        };
-        if !planning_outputs.contains(&fused.node) {
-            planning_outputs.push(fused.node);
-        }
-        for (source, _, _, _) in operands {
-            if !planning_outputs.contains(source) {
-                planning_outputs.push(*source);
-            }
+) -> Vec<BoundOp> {
+    let candidates = gated_delta_net_candidates(program, shapes, &built, outputs);
+    splice_candidates(built, candidates)
+}
+
+/// Fused-op kinds a pass must not lose: the ones a fusion pass produces.
+const FUSED_KIND_NAMES: [&str; 6] = [
+    "cached_attention",
+    "cached_softmax_weights",
+    "gated_delta_net",
+    "moe_topk",
+    "top_fraction_select",
+    "round_batched_reduce fold",
+];
+
+/// Count of each [`FUSED_KIND_NAMES`] kind in `ops`, in that order.
+pub(super) fn fused_kind_counts(ops: &[BoundOp]) -> [usize; FUSED_KIND_NAMES.len()] {
+    let mut counts = [0; FUSED_KIND_NAMES.len()];
+    for bound in ops {
+        if let Some(slot) = FUSED_KIND_NAMES
+            .iter()
+            .position(|name| *name == bound.kind.name())
+        {
+            counts[slot] += 1;
         }
     }
-    // `bind_plain` here used to drop every `BoundOpKind::CachedAttention`
-    // `bind_cached_attention_fusion` above already spliced into `built` --
-    // this rebind must carry that SAME fusion forward, or a hybrid
-    // full-attention/gated-delta-net model (recurrent-routed) loses all of its
-    // cached-attention fusion the moment this feature is compiled in
-    // (row 565: `built` measured 9-10 `CachedAttention` ops, `rebuilt` measured 0).
-    let rebuilt = bind_cached_attention_fusion_with_leaf_formats(
-        program,
-        shapes,
-        &planning_outputs,
-        fuse_cached_attention,
-        numeric_policy,
-        leaf_formats,
-        executes,
-    )?;
-    let candidates = gated_delta_net_candidates(program, shapes, &rebuilt, outputs);
-    if candidates.is_empty() {
-        return Ok(built);
-    }
-    let fused_by_node = candidates
-        .iter()
-        .map(|(fused, _)| (fused.node, fused))
-        .collect::<BTreeMap<_, _>>();
-    let absorbed = candidates
-        .iter()
-        .flat_map(|(_, absorbed)| absorbed.iter().copied())
-        .collect::<BTreeSet<_>>();
-    let mut rewritten = Vec::with_capacity(rebuilt.len());
-    for bound in rebuilt {
-        if let Some(fused) = fused_by_node.get(&bound.node) {
-            rewritten.push((*fused).clone());
-        } else if !absorbed.contains(&bound.node) {
-            rewritten.push(bound);
+    counts
+}
+
+/// The pipeline's invariant after each pass: every fused kind `before` held
+/// keeps its count in `after`, except kinds in `absorbs` (what `pass` is
+/// allowed to consume). A drop is a [`TensorError::FusionPassDroppedFusedOp`]
+/// naming the pass and the kind, never a silent loss.
+pub(super) fn check_fused_kinds_kept(
+    pass: &'static str,
+    before: &[usize; FUSED_KIND_NAMES.len()],
+    after: &[BoundOp],
+    absorbs: &[&str],
+) -> Result<(), TensorError> {
+    let kept = fused_kind_counts(after);
+    for (slot, name) in FUSED_KIND_NAMES.iter().enumerate() {
+        if kept[slot] < before[slot] && !absorbs.contains(name) {
+            return Err(TensorError::FusionPassDroppedFusedOp { pass, kind: name });
         }
     }
-    Ok(rewritten)
+    Ok(())
 }
 
 /// `true` when `node` is one round's own [`crate::spec::gathered_expert_product`]

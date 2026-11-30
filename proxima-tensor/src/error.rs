@@ -405,6 +405,14 @@ pub enum TensorError {
     )]
     SharedKvUnsupportedInCachedForward { layer: u32, source_layer: u32 },
 
+    /// A bind fusion pass returned fewer ops of a fused kind than it was given
+    /// and did not absorb that kind: an earlier pass's fusion was lost.
+    #[error("bind pass `{pass}` dropped a `{kind}` op an earlier pass fused")]
+    FusionPassDroppedFusedOp {
+        pass: &'static str,
+        kind: &'static str,
+    },
+
     /// [`proxima_numeric::admit`] rejected a rewrite: `granted` does not
     /// grant every permission `rewrite`'s
     /// [`proxima_numeric::NumericRewrite::required_permissions`] names.

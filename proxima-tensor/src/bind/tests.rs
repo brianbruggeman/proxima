@@ -5455,6 +5455,135 @@ mod gated_delta_net_tests {
         );
     }
 
+    /// PROXNUM-810: the real qwen35moe layer pair -- a gated-delta-net chain
+    /// (16 kv heads, group 2, 128/128) and a 256-expert top-8 softmax MoE
+    /// block in one program -- keeps BOTH fusions through `bind_with_fusion`.
+    /// Before the passes composed, the top-k rebind dropped every
+    /// `GatedDeltaNet`.
+    #[test]
+    fn gated_delta_net_and_moe_topk_both_survive_one_bind_at_real_qwen35moe_shape() {
+        use crate::spec::{
+            Activation, ExpertGatingFunc, MoeFfnSpec, MoeProjectionStrategy, MoeRouter,
+            append_moe_ffn, input_leaf, scalar_constant,
+        };
+        const EXPERT_COUNT: u32 = 256;
+        const EMBEDDING: u32 = 8;
+        const FEED_FORWARD: u32 = 8;
+
+        let synthetic = synthetic_gated_delta_net_gqa_program(16, 2, 128, 128);
+        let mut program = synthetic.program;
+        let leaf_dtype = program[0].dtype();
+        let x = input_leaf(
+            &mut program,
+            leaf_dtype,
+            alloc::vec![Extent::Symbolic(0), Extent::Static(EMBEDDING)],
+            "x",
+        );
+        let logits = input_leaf(
+            &mut program,
+            leaf_dtype,
+            alloc::vec![Extent::Symbolic(0), Extent::Static(EXPERT_COUNT)],
+            "logits",
+        );
+        let mut stack = |extents: [u32; 3], name: &str| {
+            input_leaf(
+                &mut program,
+                leaf_dtype,
+                extents
+                    .iter()
+                    .map(|extent| Extent::Static(*extent))
+                    .collect(),
+                name,
+            )
+        };
+        let expert_w_gate = stack([EXPERT_COUNT, EMBEDDING, FEED_FORWARD], "expert_w_gate");
+        let expert_w_up = stack([EXPERT_COUNT, EMBEDDING, FEED_FORWARD], "expert_w_up");
+        let expert_w_down = stack([EXPERT_COUNT, FEED_FORWARD, EMBEDDING], "expert_w_down");
+        let ones = scalar_constant(&mut program, 1.0);
+        let moe_spec = MoeFfnSpec {
+            router: MoeRouter::Logits(logits),
+            expert_w_gate,
+            expert_w_up,
+            expert_w_down,
+            expert_count: EXPERT_COUNT,
+            expert_used_count: 8,
+            ones,
+            gating: ExpertGatingFunc::Softmax,
+            expert_bias: None,
+            expert_scale: None,
+            activation: Activation::Silu,
+            strategy: MoeProjectionStrategy::PerRoute,
+        };
+        let (moe_output, _site) = append_moe_ffn(&mut program, 0, x, &moe_spec)
+            .expect("real-shape qwen35moe routing block lowers");
+        let shapes = shape::infer(&program, &[1]).expect("combined program infers");
+
+        let fused = bind_with_fusion(
+            &program,
+            &shapes,
+            &[synthetic.out, moe_output],
+            true,
+            NumericPolicy::bit_exact(),
+        )
+        .expect("combined program binds");
+
+        let count = |name: &str| {
+            fused
+                .iter()
+                .filter(|bound| bound.kind.name() == name)
+                .count()
+        };
+        assert_eq!(
+            count("gated_delta_net"),
+            1,
+            "kinds {:?}",
+            resolved_kinds(&fused)
+        );
+        assert_eq!(count("moe_topk"), 1, "kinds {:?}", resolved_kinds(&fused));
+    }
+
+    /// A pass that returns fewer fused ops than it was given, without
+    /// absorbing that kind, is a contract violation naming pass and kind.
+    #[test]
+    fn invariant_rejects_a_pass_that_drops_an_earlier_fused_op() {
+        use crate::bind::gdn_moe_fusion_apply::{check_fused_kinds_kept, fused_kind_counts};
+
+        let synthetic = synthetic_gated_delta_net_gqa_program(2, 3, 2, 2);
+        let shapes = shape::infer(&synthetic.program, &[]).expect("program infers");
+        let fused = bind_with_fusion(
+            &synthetic.program,
+            &shapes,
+            &[synthetic.out],
+            true,
+            NumericPolicy::bit_exact(),
+        )
+        .expect("program binds");
+        let before = fused_kind_counts(&fused);
+        let dropped: Vec<BoundOp> = fused
+            .iter()
+            .filter(|bound| bound.kind.name() != "gated_delta_net")
+            .cloned()
+            .collect();
+        assert!(
+            before.iter().sum::<usize>() > 0,
+            "setup fuses a gated delta net"
+        );
+
+        let rejected = check_fused_kinds_kept("test_pass", &before, &dropped, &[]);
+        let allowed = check_fused_kinds_kept("test_pass", &before, &dropped, &["gated_delta_net"]);
+        let kept = check_fused_kinds_kept("test_pass", &before, &fused, &[]);
+
+        assert_eq!(
+            rejected,
+            Err(TensorError::FusionPassDroppedFusedOp {
+                pass: "test_pass",
+                kind: "gated_delta_net"
+            })
+        );
+        assert_eq!(allowed, Ok(()));
+        assert_eq!(kept, Ok(()));
+    }
+
     /// A small, hand-checkable GQA shape (2 kv heads, group of 3, 8x
     /// smaller state than the real-shape test) -- catches an off-by-one
     /// in the `kv_head = value_head / group` recovery that a 16x2 shape
