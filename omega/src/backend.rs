@@ -470,6 +470,7 @@ impl core::str::FromStr for Engine {
 
     fn from_str(value: &str) -> Result<Engine, BackendError> {
         match value {
+            "auto" => Ok(Engine::default_compiled()),
             "cpu" => Ok(Engine::Cpu),
             "gpu" => Ok(Engine::Gpu),
             other => Err(BackendError::UnknownName {
@@ -688,7 +689,8 @@ impl CandidateMeasurement {
 /// ];
 /// let input = [1.0, 2.0];
 /// let named = [("input", QuantizedBlock::Float32(&input))];
-/// let (mut plan, report) = plan_named_with_config(&RuntimeConfig::default(), &program, &[], &named, &[NodeId(1)])?;
+/// let cpu = RuntimeConfig { engine: "cpu".into(), ..RuntimeConfig::default() };
+/// let (mut plan, report) = plan_named_with_config(&cpu, &program, &[], &named, &[NodeId(1)])?;
 /// assert!(report[0].execution_ns.is_empty());
 /// assert_eq!(execute_plan_named(&mut plan, &named)?.root(), &[-1.0, -2.0]);
 /// # }

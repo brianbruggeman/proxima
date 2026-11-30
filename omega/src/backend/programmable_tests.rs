@@ -13,6 +13,13 @@ use proxima_tensor::{Extent, ScalarOp, bind_unfused, bind_with_fusion, infer};
 ))]
 use proxima_tensor::{Keep, Reduce, ReduceInit};
 
+fn cpu_config() -> RuntimeConfig {
+    RuntimeConfig {
+        engine: "cpu".into(),
+        ..RuntimeConfig::default()
+    }
+}
+
 fn cpu_plan(plan: &Plan) -> &CpuPlan {
     match plan {
         Plan::Cpu(cpu) => cpu,
@@ -47,7 +54,7 @@ fn config_plan_cpu_executes_named_two_outputs() {
     let (program, outputs) = fixture();
     let named = named(&[1.0, -2.0, 3.0, -4.0], &[10.0, 20.0, 30.0, 40.0]);
     let (mut plan, report) =
-        plan_named_with_config(&RuntimeConfig::default(), &program, &[], &named, &outputs)
+        plan_named_with_config(&cpu_config(), &program, &[], &named, &outputs)
             .expect("configured CPU fixture must plan");
     assert_eq!(report.len(), 1);
     assert_eq!(report[0].resolved_op_count, 2);
@@ -74,7 +81,7 @@ fn identities_of(ops: &[proxima_tensor::BoundOp]) -> Vec<String> {
 fn measuring_a_cpu_candidate_binds_once_across_identity_and_executes() {
     let (program, outputs) = fixture();
     let named = named(&[1.0, -2.0, 3.0, -4.0], &[10.0, 20.0, 30.0, 40.0]);
-    let config = RuntimeConfig::default();
+    let config = cpu_config();
 
     let (measured, binds) = crate::bind_plan::BIND_AND_LOWER_CALLS.scoped(|| {
         let mut plan =
@@ -158,7 +165,7 @@ fn a_packed_cpu_candidate_identity_is_the_program_its_plan_runs() {
         ),
         ("activation", activation.as_slice().into()),
     ];
-    let config = RuntimeConfig::default();
+    let config = cpu_config();
     let (mut plan, report) = plan_named_with_config(&config, &program, &[], &packed, &[root])
         .expect("packed CPU contraction must plan");
 
@@ -204,10 +211,10 @@ fn host_element_packed_input_matches_decoded_values_bit_for_bit() {
     ];
 
     let (mut plain_plan, _) =
-        plan_named_with_config(&RuntimeConfig::default(), &program, &[], &plain, &outputs)
+        plan_named_with_config(&cpu_config(), &program, &[], &plain, &outputs)
             .expect("plain fixture must plan");
     let (mut packed_plan, _) =
-        plan_named_with_config(&RuntimeConfig::default(), &program, &[], &packed, &outputs)
+        plan_named_with_config(&cpu_config(), &program, &[], &packed, &outputs)
             .expect("host element fixture must plan");
     let expected =
         execute_plan_named(&mut plain_plan, &plain).expect("plain fixture must evaluate");
@@ -236,7 +243,7 @@ fn config_plan_cpu_reuses_same_shape_with_fresh_data() {
     let (program, outputs) = fixture();
     let first = named(&[1.0, -2.0, 3.0, -4.0], &[10.0, 20.0, 30.0, 40.0]);
     let (mut plan, _) =
-        plan_named_with_config(&RuntimeConfig::default(), &program, &[], &first, &outputs)
+        plan_named_with_config(&cpu_config(), &program, &[], &first, &outputs)
             .expect("CPU repeat fixture must plan");
     assert_outputs(
         &execute_plan_named(&mut plan, &first).expect("first call"),
@@ -257,6 +264,7 @@ fn config_plan_cpu_exact_flag_reaches_evaluator() {
     let named = named(&[1.0, -2.0, 3.0, -4.0], &[10.0, 20.0, 30.0, 40.0]);
     for exact in [false, true] {
         let config = RuntimeConfig::builder()
+            .with_engine("cpu")
             .with_exact_activations(exact)
             .build()
             .expect("boolean activation permission must validate");
@@ -284,6 +292,7 @@ fn config_plan_numeric_bits_reach_cpu_binder() {
     numeric.contraction = true;
     numeric.approx_functions = true;
     let config = RuntimeConfig::builder()
+        .with_engine("cpu")
         .with_numeric(numeric)
         .build()
         .expect("independent permissions must validate");
@@ -307,7 +316,7 @@ fn config_plan_fusion_false_keeps_chain_nodes() {
     let (program, outputs) = fixture();
     let named = named(&[1.0, -2.0, 3.0, -4.0], &[10.0, 20.0, 30.0, 40.0]);
     let (plan, report) =
-        plan_named_with_config(&RuntimeConfig::default(), &program, &[], &named, &outputs)
+        plan_named_with_config(&cpu_config(), &program, &[], &named, &outputs)
             .expect("unfused fixture must plan");
     assert!(
         !cpu_plan(&plan)
@@ -390,7 +399,7 @@ fn config_plan_changed_input_codec_fails_before_mutation() {
     let (program, outputs) = fixture();
     let first = named(&[1.0, -2.0, 3.0, -4.0], &[10.0, 20.0, 30.0, 40.0]);
     let (mut plan, _) =
-        plan_named_with_config(&RuntimeConfig::default(), &program, &[], &first, &outputs)
+        plan_named_with_config(&cpu_config(), &program, &[], &first, &outputs)
             .expect("input contract fixture");
     let before = cpu_plan(&plan)
         .free_buffers
@@ -501,7 +510,7 @@ fn config_selection_configured_executes_no_trials() {
     let (program, outputs) = fixture();
     let named = named(&[1.0, -2.0, 3.0, -4.0], &[10.0, 20.0, 30.0, 40.0]);
     let (_, report) =
-        plan_named_with_config(&RuntimeConfig::default(), &program, &[], &named, &outputs)
+        plan_named_with_config(&cpu_config(), &program, &[], &named, &outputs)
             .expect("configured mode");
     assert_eq!(report.len(), 1);
     assert!(report[0].warmup_ns.is_empty());
@@ -514,7 +523,7 @@ fn config_selection_configured_executes_no_trials() {
         feature = "cuda-driver"
     )))]
     {
-        let mut config = RuntimeConfig::default();
+        let mut config = cpu_config();
         config.selection.mode = SelectionMode::MinimumMeasuredWallTime;
         let (mut plan, report) = plan_named_with_config(&config, &program, &[], &named, &outputs)
             .expect("CPU measured selection must sample the real evaluator");
@@ -657,6 +666,7 @@ fn named<'data>(
 
 fn bounded(limit: u64) -> RuntimeConfig {
     RuntimeConfig::builder()
+        .with_engine("cpu")
         .with_constraints(ResourceConstraints::default().with_max_host_tensor_bytes(Some(limit)))
         .build()
         .expect("positive host ceiling must validate")
@@ -769,6 +779,7 @@ fn config_cpu_budget_rejects_device_only_constraint() {
     let (program, outputs) = fixture();
     let named = named(&[1.0, -2.0, 3.0, -4.0], &[10.0, 20.0, 30.0, 40.0]);
     let config = RuntimeConfig::builder()
+        .with_engine("cpu")
         .with_constraints(
             ResourceConstraints::default().with_max_single_device_buffer_bytes(Some(24)),
         )

@@ -79,11 +79,11 @@ pub(crate) fn validate_omega_runtime_config(config: &ServingConfig) -> Result<()
         .validate()
         .map_err(|error| InteropError::UnsupportedServingConfig(error.to_string()))?;
     let expected_engine = if config.gpu_layers == GPU_LAYERS_ALL {
-        "gpu"
+        Engine::Gpu
     } else {
-        "cpu"
+        Engine::Cpu
     };
-    if runtime.engine != expected_engine
+    if !matches!(runtime.engine.parse::<Engine>(), Ok(engine) if engine == expected_engine)
         || runtime.numeric != config.numeric_policy
         || runtime.exact_activations != config.exact_activations
     {
@@ -225,7 +225,10 @@ mod configured_runtime_tests {
 
     #[test]
     fn configured_runtime_plans_once_and_zero_budget_refuses() {
-        let runtime_config = RuntimeConfig::default();
+        let runtime_config = RuntimeConfig {
+            engine: String::from("cpu"),
+            ..RuntimeConfig::default()
+        };
         let config = ServingConfig {
             gpu_layers: 0,
             numeric_policy: runtime_config.numeric,
@@ -530,7 +533,10 @@ mod configured_runtime_tests {
 
     #[test]
     fn configured_runtime_identity_rejects_wrong_backend_or_numeric_policy() {
-        let config = RuntimeConfig::default();
+        let config = RuntimeConfig {
+            engine: String::from("cpu"),
+            ..RuntimeConfig::default()
+        };
         let wrong = ServingConfig {
             gpu_layers: -1,
             omega_runtime: Some(&config),
@@ -544,7 +550,10 @@ mod configured_runtime_tests {
 
     #[test]
     fn configured_runtime_changes_cache_identity() {
-        let first = RuntimeConfig::default();
+        let first = RuntimeConfig {
+            engine: String::from("cpu"),
+            ..RuntimeConfig::default()
+        };
         let mut fused = first.clone();
         fused.allow_fusion = true;
         let mut driver = first.clone();

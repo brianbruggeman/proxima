@@ -21,8 +21,8 @@ use std::path::Path;
 #[settings(prefix = "OMEGA")]
 #[serde(default, deny_unknown_fields)]
 pub struct RuntimeConfig {
-    /// Backend family for planning, such as `cpu` for the reference evaluator.
-    #[setting(default = "cpu")]
+    /// Backend family for planning: `auto` is the platform's GPU when this build has a driver for the target, else the CPU; `cpu` forces the reference evaluator and `gpu` requires a GPU driver.
+    #[setting(default = "auto")]
     pub engine: String,
     /// GPU driver for planning, such as `metal` on Apple Silicon.
     #[setting(default = "auto")]
@@ -128,7 +128,7 @@ pub struct RuntimeConfig {
 impl Default for RuntimeConfig {
     fn default() -> Self {
         Self {
-            engine: String::from("cpu"),
+            engine: String::from("auto"),
             gpu_driver: String::from("auto"),
             hip_wave: 0,
             hip_device: 0,
@@ -309,10 +309,10 @@ impl Validate for RuntimeConfig {
     fn validate(&self) -> conflaguration::Result<()> {
         let mut errors = Vec::new();
 
-        if !matches!(self.engine.as_str(), "cpu" | "gpu") {
+        if !matches!(self.engine.as_str(), "auto" | "cpu" | "gpu") {
             errors.push(ValidationMessage::new(
                 "engine",
-                format!("unknown engine '{}'; expected cpu|gpu", self.engine),
+                format!("unknown engine '{}'; expected auto|cpu|gpu", self.engine),
             ));
         }
         if !matches!(self.hip_wave, 0 | 32 | 64) {

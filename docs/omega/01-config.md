@@ -28,20 +28,20 @@ cargo run -p proxima-omega --example config_layers
 ```
 
 ```text
-defaults                           engine=cpu  gpu_driver=auto
+defaults                           engine=auto gpu_driver=auto
 file                               engine=cpu  gpu_driver=auto
 file + env                         engine=cpu  gpu_driver=auto
 file + env + with_engine("cpu")    engine=cpu  gpu_driver=auto
 ```
 
-The file is `omega/examples/omega_hello_tensor.toml`, whose two lines agree with the defaults, so the first three rows look alike. The environment changes the picture; every field's env spelling is `OMEGA_` plus the field name (`config.rs:20`), so:
+The default `engine = "auto"` is the platform's GPU when this build has a driver for the target, else the CPU. The file is `omega/examples/omega_hello_tensor.toml`, whose `engine = "cpu"` pins the CPU, so the last three rows look alike. The environment changes the picture; every field's env spelling is `OMEGA_` plus the field name (`config.rs:20`), so:
 
 ```sh
 OMEGA_ENGINE=gpu OMEGA_GPU_DRIVER=metal cargo run -p proxima-omega --example config_layers
 ```
 
 ```text
-defaults                           engine=cpu  gpu_driver=auto
+defaults                           engine=auto gpu_driver=auto
 file                               engine=cpu  gpu_driver=auto
 file + env                         engine=gpu  gpu_driver=metal
 file + env + with_engine("cpu")    engine=cpu  gpu_driver=metal
@@ -112,7 +112,7 @@ Five defaults are not literals in this file: `cpu_workers`, `independent_ops`, `
 
 ## 4. When a value is wrong, the error names the field
 
-Validation runs in `from_file`, in `build()`, and again inside `plan_named_with_config` (`backend.rs:679`), so a config assembled without a check still cannot reach a backend. Three real failures from `omega_hello_tensor`.
+Validation runs in `from_file`, in `build()`, and again inside `plan_named_with_config` (`backend.rs:699`), so a config assembled without a check still cannot reach a backend. Three real failures from `omega_hello_tensor`.
 
 A value out of range, against `omega/examples/configs/bad_workers.toml` (`cpu_workers = 0`):
 

@@ -435,14 +435,14 @@ its unbounded configured path keeps the existing placement executor. The
 fields bound owned tensor and workspace payload reachable from the plan and the
 current call; they are not process RSS or whole-device limits.
 
-`engine` is `cpu` or `gpu`, and `gpu_driver` is `auto`, `metal`, `wgpu` or
+`engine` is `auto` (the default: the platform's GPU when the build has a driver for the target, else the CPU), `cpu` or `gpu`, and `gpu_driver` is `auto`, `metal`, `wgpu` or
 `cuda`. Driver selection never silently falls back to CPU; a driver whose Cargo
 feature is not compiled returns a typed error.
 
 Model serving reaches the same planner through `ServingConfig::omega_runtime`
 (`ServingConfig::with_omega_runtime`) on builds with the `metal` feature. Pass a
 borrowed resolved `RuntimeConfig`; its engine (`cpu` for `gpu_layers = 0`,
-`gpu` for `GPU_LAYERS_ALL`), numeric policy and exact-activation setting must
+`gpu` for `GPU_LAYERS_ALL`; `auto` resolves to the platform engine first), numeric policy and exact-activation setting must
 agree with the serving configuration, and `selection.mode` must be
 `configured`. The per-request `BackendRuntime` owns a clone of the config and
 its plans, plan refit is disabled while a config is present, and a changed

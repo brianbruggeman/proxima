@@ -151,10 +151,10 @@ fn runtime_config_fixture_difference_count(
 }
 
 #[test]
-fn runtime_config_defaults_preserve_legacy_values() {
+fn runtime_config_defaults_pick_the_platform_engine() {
     let config = RuntimeConfig::default();
 
-    assert_eq!(config.engine, "cpu");
+    assert_eq!(config.engine, "auto");
     assert_eq!(config.gpu_driver, "auto");
     assert!(!config.allow_fusion);
     assert!(config.exact_activations);
@@ -307,7 +307,7 @@ fn runtime_config_nested_env_overrides_nested_defaults() {
         ],
         || {
             let config = RuntimeConfig::from_env().expect("nested config overrides parse");
-            assert_eq!(config.engine, "cpu");
+            assert_eq!(config.engine, "auto");
             assert_eq!(config.gpu_driver, "auto");
             assert!(!config.allow_fusion);
             assert!(config.exact_activations);
@@ -651,6 +651,7 @@ fn unified_runtime_config_layered_fixture_resolves_file_env_fluent() {
             .build()
             .expect("resolved policy validates");
         let independent_expected = RuntimeConfig::builder()
+            .with_engine("cpu")
             .with_cpu_workers(4)
             .with_independent_ops(3)
             .with_parallel_sequences(3)

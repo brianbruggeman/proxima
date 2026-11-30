@@ -5,7 +5,7 @@ use proxima::{
     Bytes, PipeHandle, ProximaError, Request, Response, RoutingPipe, SendPipe, into_handle,
 };
 use proxima_cli::tensor_wire::{TensorRecord, decode_request, encode_response};
-use omega::backend::{execute_plan_named, plan_named_with_config};
+use omega::backend::{Engine, execute_plan_named, plan_named_with_config};
 use omega::config::RuntimeConfig;
 use proxima_telemetry::info;
 use proxima_tensor::QuantizedBlock;
@@ -62,10 +62,10 @@ fn evaluate_body(body: &[u8]) -> Result<(usize, Vec<TensorRecord>), String> {
     Ok((inputs.len(), outputs))
 }
 
-/// Runs the plan on the cpu evaluator unless `config` selects the gpu engine, in
-/// which case omega plans and executes it on the configured driver.
+/// Runs the plan on the cpu evaluator unless `config` resolves to the gpu engine
+/// (`gpu`, or `auto` on a build with a gpu driver), in which case omega plans and executes it on the configured driver.
 fn evaluate(spec: &ProgramSpec, inputs: &[(&str, &[f32])], config: &RuntimeConfig) -> Result<Vec<TensorRecord>, String> {
-    if config.engine == "gpu" {
+    if matches!(config.engine.parse::<Engine>(), Ok(Engine::Gpu)) {
         return evaluate_through_omega(spec, inputs, config);
     }
     spec.evaluate_cpu(inputs)
@@ -172,15 +172,16 @@ mod tests {
     }
 
     #[test]
-    fn the_default_config_stays_on_the_cpu_evaluator() {
+    fn an_explicit_cpu_config_stays_on_the_cpu_evaluator() {
         let spec: ProgramSpec = toml::from_str(&plan_text()).expect("plan parses");
         let (x, w) = matmul_inputs();
         let inputs: [(&str, &[f32]); 2] = [("x", &x), ("w", &w)];
+        let config = RuntimeConfig::builder().with_engine("cpu").build().expect("cpu config validates");
 
-        let routed = evaluate(&spec, &inputs, &RuntimeConfig::default()).expect("default config evaluates");
+        let routed = evaluate(&spec, &inputs, &config).expect("cpu config evaluates");
         let direct = spec.evaluate_cpu(&inputs).expect("direct evaluation succeeds");
 
-        assert_eq!(routed, direct, "an unset engine runs evaluate_cpu unchanged");
+        assert_eq!(routed, direct, "a cpu engine runs evaluate_cpu unchanged");
     }
 
     fn tensor_run_request(plan: &str, inputs: &[(&str, &[u64], &[f32])]) -> Request<Bytes> {

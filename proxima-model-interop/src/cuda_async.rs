@@ -11,6 +11,7 @@ use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender, channel};
 
 use conflaguration::Validate;
+use omega::backend::Engine;
 use omega::config::{RuntimeConfig, SelectionMode};
 use omega::device_owner::{
     Command, Completion, DeviceHandle, DeviceKey, DeviceOwnerError, Frame, OwnerFlow, PlanLease,
@@ -134,7 +135,7 @@ pub(crate) fn validate_cuda_plan_options(
     let Some(runtime) = omega_runtime else {
         return Ok(());
     };
-    if runtime.engine != "gpu" {
+    if !matches!(runtime.engine.parse::<Engine>(), Ok(Engine::Gpu)) {
         return Err(CudaPlanRegistrationError::UnsupportedMode {
             mode: "non-gpu engine",
         });
