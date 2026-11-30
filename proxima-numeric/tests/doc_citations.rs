@@ -161,7 +161,13 @@ where
 {
     let content = resolve(path)?;
     let line_count = content.lines().count();
-    let highest = citation.last.max(citation.first);
+    if citation.first > citation.last {
+        return Err(format!(
+            "{path} citation is inverted, it runs from line {} down to {}",
+            citation.first, citation.last
+        ));
+    }
+    let highest = citation.last;
     if citation.first == 0 || highest > line_count {
         return Err(format!(
             "{path} has {line_count} lines, citation reaches {highest}"
@@ -416,6 +422,29 @@ fn citation_past_the_end_of_the_file_fails() {
         failures[0].contains("has 11 lines, citation reaches 44"),
         "{failures:?}"
     );
+}
+
+#[test]
+fn inverted_range_is_rejected_and_ordered_range_is_accepted_on_a_real_file() {
+    let root = workspace_root();
+    let resolve = workspace_resolver(&root);
+    let path = "proxima-tensor/src/bind/types_layout_boundop.rs";
+    let ordered = parse_citation(&format!("{path}:407-410")).expect("an ordered range parses");
+    let inverted = parse_citation(&format!("{path}:410-407")).expect("an inverted range parses");
+
+    let accepted = check_lines(&resolve, &ordered, path, None);
+    let rejected = check_lines(&resolve, &inverted, path, None);
+
+    assert_eq!(accepted, Ok(()));
+    let message = rejected.expect_err("an inverted range must be rejected");
+    assert!(message.contains("inverted"), "{message}");
+}
+
+#[test]
+fn inverted_range_in_a_document_is_reported_as_a_stale_citation() {
+    let failures = failures_of("see `crate/src/shape.rs:8-3` for the rank.");
+    assert_eq!(failures.len(), 1, "{failures:?}");
+    assert!(failures[0].contains("is inverted"), "{failures:?}");
 }
 
 #[test]
