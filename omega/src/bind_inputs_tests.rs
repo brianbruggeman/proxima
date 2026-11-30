@@ -368,6 +368,7 @@ fn bind_inputs_states_the_top_fraction_threshold_from_the_facts() {
     assert_eq!(without.top_fraction_min_rows, None);
 }
 
+#[cfg(proxima_lower_front)]
 #[derive(Clone, Copy, Debug)]
 enum Planner {
     #[cfg(all(feature = "metal", target_os = "macos"))]
@@ -378,6 +379,7 @@ enum Planner {
     Cuda,
 }
 
+#[cfg(proxima_lower_front)]
 struct FrontCase<'a> {
     label: String,
     program: &'a [Op],
@@ -386,6 +388,7 @@ struct FrontCase<'a> {
     placed: Vec<NodeId>,
 }
 
+#[cfg(proxima_lower_front)]
 fn blocks_with_packed_last<'a, T>(
     data: &'a [Vec<T>],
     packed: Option<Codec>,
@@ -404,6 +407,7 @@ where
         .collect()
 }
 
+#[cfg(proxima_lower_front)]
 fn expected_elements_of(shape: &[u64]) -> Option<usize> {
     shape.iter().try_fold(1_usize, |count, extent| {
         count.checked_mul(usize::try_from(*extent).ok()?)
@@ -577,6 +581,7 @@ fn old_cuda(case: &FrontCase<'_>, facts: &Executes) -> Result<Vec<proxima_tensor
     .map_err(|error| error.to_string())
 }
 
+#[cfg(proxima_lower_front)]
 fn new_front(
     planner: Planner,
     case: &FrontCase<'_>,
@@ -615,6 +620,7 @@ fn new_front(
     }
 }
 
+#[cfg(proxima_lower_front)]
 #[test]
 fn the_shared_front_lowers_exactly_as_each_planner_did() {
     let dtype = Codec::default()

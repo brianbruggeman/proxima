@@ -3221,6 +3221,7 @@ mod tests {
         }
     }
 
+    #[cfg(proxima_lower_front)]
     #[test]
     fn the_entry_facts_equal_each_planners_facts() {
         let mut compared = 0usize;

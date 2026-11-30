@@ -4,16 +4,20 @@
 //! ([`Form::PartialScalarUnit`], [`Form::FloatDeviceOperands`], [`Form::OutputIdsAtBind`], [`Form::BlocksPairedAtBind`]), never
 //! the backend's identity.
 
+#[cfg(proxima_lower_front)]
 use alloc::collections::BTreeSet;
+#[cfg(proxima_lower_front)]
 use alloc::vec::Vec;
 
+#[cfg(proxima_lower_front)]
 use proxima_numeric::DType;
+#[cfg(proxima_lower_front)]
 use proxima_tensor::bind::LeafFormats;
-use proxima_tensor::{
-    Executes, Form, NodeId, Op, QuantizedBlock, Shapes, TensorError, block_node_ids,
-    index_node_ids,
-};
+use proxima_tensor::{NodeId, TensorError};
+#[cfg(proxima_lower_front)]
+use proxima_tensor::{Executes, Form, Op, QuantizedBlock, Shapes, block_node_ids, index_node_ids};
 
+#[cfg(proxima_lower_front)]
 use crate::lowering::Codec;
 
 /// A refused block contract; converts into each backend's own error so a planner reports the
@@ -43,6 +47,7 @@ impl From<TensorError> for BlockContractError {
 }
 
 /// A float dtype no wider than the device word its facts state; none stated admits nothing.
+#[cfg(proxima_lower_front)]
 fn within_device_word(dtype: DType, facts: &Executes) -> bool {
     match (dtype, facts.word_layout) {
         (DType::Layout(layout), Some(word)) => layout.is_float() && layout.width() <= word.width(),
@@ -53,6 +58,7 @@ fn within_device_word(dtype: DType, facts: &Executes) -> bool {
 // a gather's `indices` node is an exact integer carried in the device word, and a packed
 // operand's declared dtype only marks "these are bytes"; both are exempt as in the reference
 // executor's own gate
+#[cfg(proxima_lower_front)]
 pub(crate) fn reject_unsupported_gpu_dtype(
     program: &[Op],
     packed_nodes: &BTreeSet<NodeId>,
@@ -78,6 +84,7 @@ pub(crate) fn reject_unsupported_gpu_dtype(
 /// The dtype gate (when `facts` grant [`Form::FloatDeviceOperands`]), the empty-program check and
 /// the output-id check ([`Form::OutputIdsAtBind`]): what must hold of the leaf formats and the requested outputs before a
 /// bind, shared by the first plan and a rebind.
+#[cfg(proxima_lower_front)]
 pub(crate) fn validate_bind_inputs(
     program: &[Op],
     block_nodes: &[NodeId],
@@ -108,6 +115,7 @@ pub(crate) fn validate_bind_inputs(
     }
 }
 
+#[cfg(proxima_lower_front)]
 fn expected_elements(shape: &[u64]) -> Result<usize, BlockContractError> {
     shape.iter().try_fold(1_usize, |count, extent| {
         usize::try_from(*extent)
@@ -117,6 +125,7 @@ fn expected_elements(shape: &[u64]) -> Result<usize, BlockContractError> {
     })
 }
 
+#[cfg(proxima_lower_front)]
 fn partial_unit_allowance(block: &QuantizedBlock<'_>, facts: &Executes) -> usize {
     match block {
         QuantizedBlock::Packed {
@@ -133,6 +142,7 @@ fn partial_unit_allowance(block: &QuantizedBlock<'_>, facts: &Executes) -> usize
 /// before any format is stamped: a caller's node/block order mismatch surfaces as the precise,
 /// node-carrying count or size error and not as an unrelated downstream refusal. A node in
 /// `placed_input_nodes` is bound from a placement, so its block is not read.
+#[cfg(proxima_lower_front)]
 pub(crate) fn check_block_contract(
     program: &[Op],
     blocks: &[QuantizedBlock<'_>],

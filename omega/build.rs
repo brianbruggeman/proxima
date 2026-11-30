@@ -13,7 +13,21 @@ use proxima_build::sizing::{SizingSource, require_nonneg, require_nonzero};
 
 fn main() {
     emit_sizing_consts();
+    emit_lower_front();
     emit_mlx_presence();
+}
+
+/// `proxima_lower_front` marks a build that compiles a caller of the shared bind-and-lower front
+/// (`bind_plan::lower_for`). A cfg alias keeps the gate one list: the CPU joins it by adding its
+/// feature name below.
+fn emit_lower_front() {
+    println!("cargo:rustc-check-cfg=cfg(proxima_lower_front)");
+    let enabled = |name: &str| env::var_os(format!("CARGO_FEATURE_{name}")).is_some();
+    let on_macos = env::var("CARGO_CFG_TARGET_OS").is_ok_and(|target| target == "macos");
+    let metal = enabled("METAL") && on_macos;
+    if metal || ["WGPU_BACKEND", "CUDA_DRIVER"].into_iter().any(enabled) {
+        println!("cargo:rustc-cfg=proxima_lower_front");
+    }
 }
 
 /// Detects an explicitly provisioned MLX C++ installation at build time.

@@ -21,7 +21,7 @@ use proxima_tensor::{
 #[cfg(feature = "std")]
 use proxima_tensor::{QuantizedBlock, infer};
 
-#[cfg(feature = "std")]
+#[cfg(proxima_lower_front)]
 use crate::block_contract::{BlockContractError, check_block_contract};
 #[cfg(feature = "std")]
 use crate::config::DenseMmaInputLayout;
@@ -440,7 +440,7 @@ pub fn bind_lowered<E: From<TensorError>>(
 
 /// What [`bind_lowered`] returns: the lowered [`Bound`], the inferred shapes, the effective
 /// outputs and the leaf formats the bind stamped.
-#[cfg(feature = "std")]
+#[cfg(proxima_lower_front)]
 pub type Lowered = (Bound, Shapes, Vec<NodeId>, LeafFormats);
 
 /// The one front every GPU planner lowers through, under the `facts` the planner read once from
@@ -454,7 +454,7 @@ pub type Lowered = (Bound, Shapes, Vec<NodeId>, LeafFormats);
 /// # Errors
 /// [`BlockContractError`](crate::block_contract::BlockContractError): the block contract, or
 /// [`TensorError`] from inference and the bind.
-#[cfg(feature = "std")]
+#[cfg(proxima_lower_front)]
 #[allow(clippy::too_many_arguments)] // one context per argument; a bundle would be a type that only relocates them
 pub(crate) fn lower_for<'program>(
     program: &'program [Op],
