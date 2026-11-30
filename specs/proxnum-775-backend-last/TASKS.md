@@ -151,6 +151,12 @@ Each item is one ticket of 20 minutes or less unless marked "split". A slice tha
     - O1b, a multi-row op without a ninth operand → `CachedAttentionForm::Static` (`omega/src/attention_geometry.rs:412`): A7.
     - O2, the second form choice, the non-Legacy recompute (`omega/src/msl/signature_tokens_prelude.rs:2692`): A5d deletes it.
     - O3-O6: the `contraction_form` Rowwise default (`proxima-tensor/src/bind/product_contraction.rs:345-362`), the `packed_row_block_admitted` decline to cooperative reduce (`omega/src/msl/emit_and_classify.rs:2518-2524`), and the `classify_tiled_gemm` / `dense_batched_form` rejects. These go to 2.3 and 2.4. Census acceptance: V-4.7 expert matvecs 825 `NotExactlyOnePackedOperand` + 846 `NotCooperativeReduce`; MiniCPM5 prefill 296 `TokenExtentBelowMinimum`, each to 0 or a refusal.
+    - Also mine, from the peer plan (`~/.cache/kvgate/proxnum782/p808/plan.md`):
+      - O7, `operand_dtype`'s `unwrap_or` (`omega/src/lowering.rs:1069`), which picks the op's own dtype for an unrecorded operand; it becomes a refusal.
+      - O8c, the packed-matvec shape declines in `lower` (`reduce_lane_run`, `packed_row_schedule` at tokens > 1 or not plain, `staged_matvec_schedule`): with 2.3.
+      - The silent `continue`s at `omega/src/.../activation_quantize.rs:417-423`: with 2.8.
+  - [ ] L7 `lower` returns a `LoweringReport`: the form and the decline reason per op kind, with no device facts or grants and no new `BoundOp` field. The plan stores it by plan hash; the peer's per-evaluation `evaluation_branches` event (PROXNUM-808 card 0) copies it. 08-the-ir.md:121 changes with it. Lands after this stack, before the peer's card 0.
+  - [ ] L4b blocker: at `376cfb85af7` the model-interop `std` lib-test row stalls. `flint_greedy_parity_cpu_reproduces_llama_cpps_captured_ids` (`proxima-model-interop/src/generate/flint_greedy_parity_tests.rs:92`) is still running after 10+ minutes single-threaded; at `3fd33ec11b8` the row passed with 1132 tests. Root cause traced by reading `git show 376cfb85af7`; L4b does not land until fixed.
   - Open: prefill is 3.1-7.5 ms/token against llama.cpp's 0.66-2.28, unattributed (the profile runs logged no `op_profile_kind` lines). Peak footprint is still 3.5-4x llama.cpp. The arena sizes split scratch at the 32-split ceiling because refit does not rebuild the arena. The row-tiled shared-form scratch stays a pooled buffer outside the arena cap.
 
 ### 3. render::<Dialect> is spelling only
