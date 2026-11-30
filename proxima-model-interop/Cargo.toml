@@ -79,7 +79,7 @@ interop-bgpool = ["dep:prime", "dep:proxima-core", "proxima-primitives/std"]
 # per-token attribution counters in `omega::metal` alongside this crate's own
 # generate.rs-side ones, so a single feature flag lights up both halves of
 # the decode-loop split rather than needing two.
-instrument = ["proxima-tensor/instrument", "omega?/instrument", "dep:proxima-telemetry", "proxima-telemetry/macros", "proxima-telemetry/std", "dep:md-5"]
+instrument = ["proxima-tensor/instrument", "omega?/instrument", "dep:proxima-telemetry", "proxima-telemetry/macros", "proxima-telemetry/std"]
 # a span's close also records its duration: `encoder_decoder_host::log_span_durations`
 # subscribes a recorder so each `#[instrument]` span close emits its duration_ns
 instrument-metrics = ["instrument", "proxima-telemetry/instrument-metrics"]
@@ -318,7 +318,6 @@ conflaguration = { workspace = true, optional = true }
 fastrand = { workspace = true, optional = true }
 half = { version = "2.7.1", default-features = false }
 libc = { workspace = true, optional = true }
-md-5 = { version = "0.11.0", optional = true }
 memmap2 = { version = "0.9.11", optional = true }
 omega = { package = "proxima-omega", version = "0.1.0", path = "../omega", default-features = false, features = ["cpu"], optional = true }
 prime = { package = "proxima-prime", version = "0.1.0", path = "../prime", features = ["runtime-prime-bgpool"], optional = true }
@@ -371,6 +370,7 @@ sha2 = { version = "0.10.9", default-features = false }
 prime = { package = "proxima-prime", path = "../prime", version = "0.1.0", features = ["runtime-prime-executor", "runtime-prime-inbox-alloc", "runtime-prime-reactor"] }
 proxima-telemetry = { workspace = true, features = ["scoped-counters"] }
 anyhow = "1.0.104"
+md-5 = "0.11.0"
 
 [[bin]]
 name = "granite-cold-quantize"
