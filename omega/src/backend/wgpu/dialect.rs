@@ -333,7 +333,13 @@ impl Dialect for Wgsl {
         ))
     }
 
-    fn strided_loop(&self, counter: &str, bound: &str, width: u32) -> Option<String> {
+    fn strided_loop(
+        &self,
+        counter: &str,
+        bound: &str,
+        width: u32,
+        _indent: &str,
+    ) -> Option<String> {
         let index = self.index()?;
         Some(format!(
             "for (var {counter}: {index} = i32(lane); {counter} < {bound}; {counter} = {counter} + {width}) {{"

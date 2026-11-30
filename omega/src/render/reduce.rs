@@ -84,7 +84,7 @@ pub fn ordered_fold<D: Dialect>(
         (quantized, element_type),
         &body_indent,
         ("full_coord", ""),
-        narrow,
+        (narrow, false),
     )?;
     source.push_str(&format!("{indent}}}\n"));
     Ok(())
@@ -115,7 +115,7 @@ pub fn lane_fold<D: Dialect>(
     };
     let quantized: Vec<Option<Codec>> = resolved.operand_formats().collect();
     let head = dialect
-        .strided_loop("r", "u.reduction_total", width)
+        .strided_loop("r", "u.reduction_total", width, indent)
         .ok_or(Refusal::NoSpelling("strided loop"))?;
     source.push_str(&format!("{indent}{head}\n"));
     push_fold_step(
@@ -125,7 +125,7 @@ pub fn lane_fold<D: Dialect>(
         (&quantized, element_type),
         &format!("{indent}    "),
         coordinate,
-        false,
+        (false, true),
     )?;
     source.push_str(&format!("{indent}}}\n"));
     let merge = dialect
@@ -144,7 +144,7 @@ fn push_fold_step<D: Dialect>(
     (quantized, element_type): (&[Option<Codec>], &str),
     body_indent: &str,
     coordinate: (&str, &str),
-    narrow: bool,
+    (narrow, hoisted): (bool, bool),
 ) -> Result<(), Refusal> {
     let BoundOpKind::Reduce {
         reduce_op,
@@ -188,11 +188,15 @@ fn push_fold_step<D: Dialect>(
             }
         }
         if let Some(slot) = slot {
-            source.push_str(
-                &dialect
+            let base = hoisted
+                .then(|| dialect.hoisted_gather_base(position, &offset, body_indent))
+                .flatten();
+            source.push_str(&match base {
+                Some(text) => text,
+                None => dialect
                     .gather_fetch(position, *slot, rank, "full_coord", &offset)
                     .ok_or(Refusal::NoSpelling("gather fetch"))?,
-            );
+            });
         }
     }
     let scratch = dialect

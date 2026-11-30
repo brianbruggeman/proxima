@@ -164,6 +164,12 @@ pub trait Dialect {
     ) -> Vec<String> {
         Vec::new()
     }
+    /// The statement adding the once-per-output gather base of operand `index` to `offset`, for a
+    /// lane fold whose kernel fetched each gathered row before the loop; `None` when the dialect
+    /// fetches inside the loop ([`Dialect::gather_fetch`]).
+    fn hoisted_gather_base(&self, _index: usize, _offset: &str, _indent: &str) -> Option<String> {
+        None
+    }
     /// The statements that must precede the read of operand `index` at `offset`, each indented one
     /// level and newline terminated, or `None` when the read needs none.
     fn operand_setup(
@@ -190,13 +196,21 @@ pub trait Dialect {
         None
     }
     /// The head of a loop over `counter` that starts at this lane's id and steps by `width` lanes
-    /// up to `bound`, through its opening brace; `None` when the dialect spells no lane-strided fold.
-    fn strided_loop(&self, _counter: &str, _bound: &str, _width: u32) -> Option<String> {
+    /// up to `bound`, through its opening brace, any line after the first indented by `indent`;
+    /// `None` when the dialect spells no lane-strided fold.
+    fn strided_loop(
+        &self,
+        _counter: &str,
+        _bound: &str,
+        _width: u32,
+        _indent: &str,
+    ) -> Option<String> {
         None
     }
     /// The statements, indented by `indent` and newline terminated, that merge the `value` of each
-    /// of `width` lanes under `op` and declare `reduced` as the result in `element_type`; `None` when
-    /// the dialect spells no cross-lane fold of `op` ([`crate::render::lane_fold`]).
+    /// of `width` lanes under `op` in `element_type`, leaving the result in `value` (lane 0) or
+    /// declared as `reduced`; `None` when the dialect spells no cross-lane fold of `op`
+    /// ([`crate::render::lane_fold`]).
     fn lane_combine(
         &self,
         _op: ScalarOp,

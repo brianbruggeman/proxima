@@ -2159,11 +2159,18 @@ fn shuffle_combine_expr(
     accumulator: &str,
     shuffled: &str,
 ) -> Result<String, EmitError> {
+    shuffle_combine(op, accumulator, shuffled).ok_or(EmitError::NonCooperativeReduceOp {
+        node,
+        op: op_token(op),
+    })
+}
+
+pub(crate) fn shuffle_combine(op: ScalarOp, accumulator: &str, shuffled: &str) -> Option<String> {
     match op {
-        ScalarOp::Add => Ok(format!("{accumulator} + {shuffled}")),
-        ScalarOp::Multiply => Ok(format!("{accumulator} * {shuffled}")),
-        ScalarOp::Maximum => Ok(format!("fmaxf({accumulator}, {shuffled})")),
-        ScalarOp::Minimum => Ok(format!("fminf({accumulator}, {shuffled})")),
+        ScalarOp::Add => Some(format!("{accumulator} + {shuffled}")),
+        ScalarOp::Multiply => Some(format!("{accumulator} * {shuffled}")),
+        ScalarOp::Maximum => Some(format!("fmaxf({accumulator}, {shuffled})")),
+        ScalarOp::Minimum => Some(format!("fminf({accumulator}, {shuffled})")),
         ScalarOp::Identity
         | ScalarOp::Subtract
         | ScalarOp::Divide
@@ -2176,10 +2183,7 @@ fn shuffle_combine_expr(
         | ScalarOp::Erf
         | ScalarOp::Greater
         | ScalarOp::Equal
-        | ScalarOp::Select => Err(EmitError::NonCooperativeReduceOp {
-            node,
-            op: op_token(op),
-        }),
+        | ScalarOp::Select => None,
     }
 }
 
@@ -3878,7 +3882,20 @@ fn push_cooperative_reduce_body(
         && reduce_rank == 1
         && gather_count(resolved) == 0
         && index32_reach_fits(resolved.extents[reduce_dims[0] as usize]);
-    if !lean || guarded {
+    let generic_fold = !lane_major && !block_reduce && !unit_fold && !packed_chunked;
+    if generic_fold {
+        let lanes = u32::try_from(wave).unwrap_or(u32::MAX);
+        crate::render::lane_fold(
+            &Cuda { target },
+            source,
+            resolved,
+            element_type,
+            "    ",
+            lanes,
+            ("full_coord", ""),
+        )
+        .map_err(|refusal| EmitError::CudaLayoutRefused { refusal })?;
+    } else if !lean || guarded {
         if unit_fold {
             let (fold_start, fold_step) = if lane_major {
                 ("fold_warp", format!("{LANE_MAJOR_WARPS}u"))
@@ -3997,7 +4014,7 @@ fn push_cooperative_reduce_body(
 
     if lane_major {
         push_lane_major_merge(target, source, resolved, reduce_op, element_type)?;
-    } else {
+    } else if !generic_fold {
         push_shuffle_merge(
             target,
             source,

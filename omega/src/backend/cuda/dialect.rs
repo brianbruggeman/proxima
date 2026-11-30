@@ -16,7 +16,7 @@ use proxima_tensor::{BoundOp, ComposedBody, ReduceInit, ScalarOp};
 use crate::cuda::target::Target;
 use crate::cuda::{
     card_c_integer, operand_read, push_body_steps, push_epilogue_body_steps, push_gather_fetch,
-    push_kernel_entry, push_packed_matmul_offset, scalar_op_expr,
+    push_kernel_entry, push_packed_matmul_offset, scalar_op_expr, shuffle_combine,
 };
 use crate::lowering::Codec;
 use crate::msl::dialect::Msl;
@@ -316,6 +316,37 @@ impl Dialect for Cuda {
         Some(format!(
             "for ({index} {counter} = 0; {counter} < {bound}; {counter}++) {{"
         ))
+    }
+
+    fn strided_loop(&self, counter: &str, bound: &str, width: u32, indent: &str) -> Option<String> {
+        let index = self.index()?;
+        Some(format!(
+            "#pragma unroll 8\n{indent}for ({index} {counter} = ({index})lane; {counter} < {bound}; {counter} += {width}) {{"
+        ))
+    }
+
+    fn lane_combine(
+        &self,
+        op: ScalarOp,
+        value: &str,
+        width: u32,
+        element_type: &str,
+        indent: &str,
+    ) -> Option<String> {
+        let mask = self.target.lane_mask();
+        let combine = shuffle_combine(op, value, "shuffled")?;
+        Some(format!(
+            "{indent}#pragma unroll\n\
+             {indent}for (int shift = {}; shift > 0; shift >>= 1) {{\n\
+             {indent}    {element_type} shuffled = __shfl_down_sync({mask}, {value}, shift);\n\
+             {indent}    {value} = {combine};\n\
+             {indent}}}\n",
+            width / 2
+        ))
+    }
+
+    fn hoisted_gather_base(&self, index: usize, offset: &str, indent: &str) -> Option<String> {
+        Some(format!("{indent}{offset} += gather_base{index};\n"))
     }
 
     fn decodes_outermost_axis(&self) -> bool {
