@@ -699,9 +699,7 @@ mod gated {
                 // despite generating different kernel bodies.
                 let cached_bound_token = match form {
                     Some(crate::msl::CachedAttentionForm::TwoRangeCachedBound) => "_cb",
-                    #[cfg(feature = "metal-attn-split-decode")]
                     Some(crate::msl::CachedAttentionForm::TwoRangeDecodeSplit { .. }) => "_cbds",
-                    #[cfg(feature = "metal-attn-split-rows")]
                     Some(crate::msl::CachedAttentionForm::TwoRangeRowTiled { .. }) => "_cbrt",
                     Some(
                         crate::msl::CachedAttentionForm::Static
