@@ -273,6 +273,9 @@ fn rebuild_coalesced(resolved: &BoundOp, groups: &[AxisGroup]) -> BoundOp {
     if coalesced.reduce_width.is_some() {
         coalesced.reduce_unit_stride = coalesced.reduce_is_unit_stride();
     }
+    if coalesced.reduce_lane_run.is_some() && coalesced.reduce_lane_block_elements().is_none() {
+        coalesced.reduce_lane_run = None;
+    }
     coalesced
 }
 

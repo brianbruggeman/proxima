@@ -8243,6 +8243,7 @@ mod bound_graph_golden {
             .replace(", reduce_unit_stride: false", "")
             .replace(", reduce_unroll: None", "")
             .replace(", reduce_epilogue_unroll: None", "")
+            .replace(", reduce_lane_run: None", "")
             .replace(", staged_matvec_rows: None", "")
             .replace(", staged_matvec_in_group_memory: false", "")
             .replace(", staged_matvec_per_gather_slot: false", "")

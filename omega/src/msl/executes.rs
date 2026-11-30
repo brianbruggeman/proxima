@@ -79,6 +79,7 @@ pub fn executes_for(knobs: &EmitKnobs) -> Executes {
         .with_packed_rows_ksplit(u32::try_from(knobs.packed_rows_ksplit).ok())
         .with_packed_lane_run_bytes(u32::try_from(knobs.packed_lane_run_bytes).ok())
         .with_packed_scalar_run(u32::try_from(crate::sized::PACKED_ROW_SCALAR_RUN).ok())
+        .with_unsafe_expert_sources(knobs.enable_unsafe_metal_expert_sources)
         // measured pipeline limit is 576 at head_dim 128 for the group-8 single-range kernel
         .with_attention_group_threads_max(Some(512))
         .with_attention_splits(
@@ -138,6 +139,16 @@ mod tests {
         );
         assert_eq!(executes(), executes_for(&EmitKnobs::default()));
         assert_eq!(granted.attention_group_threads_max, Some(512));
+    }
+
+    #[test]
+    fn metal_unsafe_expert_sources_fact_follows_the_knob_and_changes_nothing_else() {
+        let off = executes_for(&EmitKnobs::default());
+        let on = executes_for(&EmitKnobs::default().with_enable_unsafe_metal_expert_sources(true));
+
+        assert!(!off.unsafe_expert_sources);
+        assert!(on.unsafe_expert_sources);
+        assert_eq!(on.with_unsafe_expert_sources(false), off);
     }
 
     #[test]

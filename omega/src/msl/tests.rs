@@ -13615,3 +13615,36 @@ fn emitted_packed_row_split_and_lane_run_agree_with_their_keys_over_every_packed
         "the case counts recorded from the pre-slice differential test"
     );
 }
+
+#[test]
+fn lowered_lane_run_agrees_with_the_q4k_super_block_predicate_over_the_q4k_fixtures() {
+    let unsafe_knobs = EmitKnobs::default().with_enable_unsafe_metal_expert_sources(true);
+    let fixtures: [(&str, BoundOp); 5] = [
+        ("one super-block", q4k_row(tiled_gemm_op(1, 256, 4))),
+        ("four super-blocks", q4k_row(tiled_gemm_op(1, 1024, 4))),
+        ("ragged extent", q4k_row(tiled_gemm_op(1, 300, 4))),
+        ("prefill tokens", q4k_row(tiled_gemm_op(16, 512, 4))),
+        ("two reduced axes", q4k_row(plane_sum_op(64, 4096))),
+    ];
+    let mut some = 0;
+    for (name, op) in &fixtures {
+        for knobs in [&EmitKnobs::default(), &unsafe_knobs] {
+            let bound = lowered(op, NumericPolicy::default(), knobs);
+            let proxima_tensor::BoundOpKind::Reduce {
+                output_axes,
+                epilogue_broadcast_axes,
+                ..
+            } = &bound.kind
+            else {
+                unreachable!("every fixture is a reduce")
+            };
+            let formats: Vec<_> = bound.operand_formats().collect();
+            let reduce_dims = crate::lowering::reduction_dims(&bound, output_axes);
+            let expected = q4k_super_block_tiled(&bound, &formats, &reduce_dims, knobs)
+                && epilogue_broadcast_axes.is_empty();
+            assert_eq!(bound.reduce_lane_run.is_some(), expected, "{name}");
+            some += usize::from(expected);
+        }
+    }
+    assert_eq!(some, 3, "the aligned single-axis fixtures take the run");
+}

@@ -287,6 +287,13 @@ pub struct BoundOp {
     /// since the epilogue's own operands are the ones prefetched. Written by `lower`; stale if
     /// `extents` change after `lower` ran.
     pub reduce_epilogue_unroll: Option<u32>,
+    /// Elements one lane decodes per step of the lone block-format operand of a cooperative reduce,
+    /// e.g. `Some(8)` for a 256-element super-block at a 32-wide subgroup: `block elements / wave
+    /// width`. Every format `run_admits` accepts at that run gets it, so every 256-element
+    /// super-block format does and a 32-element flat format (run 1) stays `None`. Written by
+    /// `lower`; cleared by `coalesce_dims` when the shape no longer holds; stale if `extents`
+    /// change after `lower` ran.
+    pub reduce_lane_run: Option<u32>,
     /// Output rows one group folds against the shared activation in the packed int8 staged
     /// matvec, e.g. `Some(4)` for a bit-run block format on a device with many multiprocessors.
     /// `None` when the op is not that matvec (or `lower` has not run). Written by `lower`; stale
@@ -938,6 +945,7 @@ impl BoundOp {
             reduce_unit_stride: false,
             reduce_unroll: None,
             reduce_epilogue_unroll: None,
+            reduce_lane_run: None,
             staged_matvec_rows: None,
             staged_matvec_in_group_memory: false,
             staged_matvec_per_gather_slot: false,
@@ -1084,6 +1092,41 @@ impl BoundOp {
                 .operand_reaches()
                 .iter()
                 .all(|reach| reach.is_some_and(index32_reach_fits))
+    }
+
+    /// The element count of the lone block-format operand of a `Reduce` that folds one axis with
+    /// no broadcast epilogue, when that operand is contiguous along the axis and the axis extent
+    /// is a whole number of blocks: the shape a lane run needs, whatever the format. `lower` and
+    /// `coalesce_dims` both decide [`BoundOp::reduce_lane_run`] from it.
+    #[must_use]
+    pub fn reduce_lane_block_elements(&self) -> Option<u16> {
+        let BoundOpKind::Reduce {
+            output_axes,
+            epilogue_broadcast_axes,
+            ..
+        } = &self.kind
+        else {
+            return None;
+        };
+        let mut reduced = (0..self.extents.len())
+            .filter_map(|axis| u16::try_from(axis).ok())
+            .filter(|dim| !output_axes.contains(dim));
+        let (dim, None) = (reduced.next()?, reduced.next()) else {
+            return None;
+        };
+        let mut blocks = self
+            .operands()
+            .iter()
+            .filter_map(|(_, layout, _, format)| Some((layout, format.as_ref()?.block_layout()?)));
+        let ((layout, block), None) = (blocks.next()?, blocks.next()) else {
+            return None;
+        };
+        let extent = *self.extents.get(usize::from(dim))?;
+        (epilogue_broadcast_axes.is_empty()
+            && layout.stride(dim) == 1
+            && block.elements > 0
+            && extent.is_multiple_of(u64::from(block.elements)))
+        .then_some(block.elements)
     }
 
     /// Every `(node, layout, lookup)` operand of this op, whichever kind it is; a leaf has none.
@@ -1493,6 +1536,7 @@ impl BoundOp {
             reduce_unit_stride: self.reduce_unit_stride,
             reduce_unroll: self.reduce_unroll,
             reduce_epilogue_unroll: self.reduce_epilogue_unroll,
+            reduce_lane_run: self.reduce_lane_run,
             staged_matvec_rows: self.staged_matvec_rows,
             staged_matvec_in_group_memory: self.staged_matvec_in_group_memory,
             staged_matvec_per_gather_slot: self.staged_matvec_per_gather_slot,

@@ -509,6 +509,7 @@ pub(crate) fn round_zero_reduce_bound(resolved: &BoundOp) -> BoundOp {
         reduce_unit_stride: resolved.reduce_unit_stride,
         reduce_unroll: resolved.reduce_unroll,
         reduce_epilogue_unroll: resolved.reduce_epilogue_unroll,
+        reduce_lane_run: resolved.reduce_lane_run,
         ..BoundOp::new(
             resolved.node,
             resolved.dtype,

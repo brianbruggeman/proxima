@@ -370,6 +370,9 @@ pub struct Executes {
     /// Weights one lane reads per step in a packed matvec's scalar fold, e.g. `Some(4)`;
     /// `None` when the backend has no scalar fold or does not know the run.
     pub packed_scalar_run: Option<u32>,
+    /// Whether the device admits expert sources its classifier would otherwise reject, an escape
+    /// hatch that is off unless the backend's knob turns it on.
+    pub unsafe_expert_sources: bool,
     /// Most threads one threadgroup of the device's attention kernels may run, e.g. `Some(512)`;
     /// `None` when the shared-group form is never width-limited.
     pub attention_group_threads_max: Option<u32>,
@@ -440,6 +443,7 @@ impl Executes {
         packed_rows_ksplit: None,
         packed_lane_run_bytes: None,
         packed_scalar_run: None,
+        unsafe_expert_sources: false,
         attention_group_threads_max: None,
         elementwise_coordinate_bytes: None,
         elementwise_reciprocal_min: None,
@@ -469,6 +473,7 @@ impl Executes {
         packed_rows_ksplit: None,
         packed_lane_run_bytes: None,
         packed_scalar_run: None,
+        unsafe_expert_sources: false,
         attention_group_threads_max: None,
         elementwise_coordinate_bytes: None,
         elementwise_reciprocal_min: None,
@@ -499,6 +504,7 @@ impl Executes {
             packed_rows_ksplit: self.packed_rows_ksplit,
             packed_lane_run_bytes: self.packed_lane_run_bytes,
             packed_scalar_run: self.packed_scalar_run,
+            unsafe_expert_sources: self.unsafe_expert_sources,
             attention_group_threads_max: self.attention_group_threads_max,
             elementwise_coordinate_bytes: self.elementwise_coordinate_bytes,
             elementwise_reciprocal_min: self.elementwise_reciprocal_min,
@@ -530,6 +536,7 @@ impl Executes {
             packed_rows_ksplit: self.packed_rows_ksplit,
             packed_lane_run_bytes: self.packed_lane_run_bytes,
             packed_scalar_run: self.packed_scalar_run,
+            unsafe_expert_sources: self.unsafe_expert_sources,
             attention_group_threads_max: self.attention_group_threads_max,
             elementwise_coordinate_bytes: self.elementwise_coordinate_bytes,
             elementwise_reciprocal_min: self.elementwise_reciprocal_min,
@@ -562,6 +569,7 @@ impl Executes {
             packed_rows_ksplit: self.packed_rows_ksplit,
             packed_lane_run_bytes: self.packed_lane_run_bytes,
             packed_scalar_run: self.packed_scalar_run,
+            unsafe_expert_sources: self.unsafe_expert_sources,
             attention_group_threads_max: self.attention_group_threads_max,
             elementwise_coordinate_bytes: self.elementwise_coordinate_bytes,
             elementwise_reciprocal_min: self.elementwise_reciprocal_min,
@@ -595,6 +603,7 @@ impl Executes {
             packed_rows_ksplit: self.packed_rows_ksplit,
             packed_lane_run_bytes: self.packed_lane_run_bytes,
             packed_scalar_run: self.packed_scalar_run,
+            unsafe_expert_sources: self.unsafe_expert_sources,
             attention_group_threads_max: self.attention_group_threads_max,
             elementwise_coordinate_bytes: self.elementwise_coordinate_bytes,
             elementwise_reciprocal_min: self.elementwise_reciprocal_min,
@@ -627,6 +636,7 @@ impl Executes {
             packed_rows_ksplit: self.packed_rows_ksplit,
             packed_lane_run_bytes: self.packed_lane_run_bytes,
             packed_scalar_run: self.packed_scalar_run,
+            unsafe_expert_sources: self.unsafe_expert_sources,
             attention_group_threads_max: self.attention_group_threads_max,
             elementwise_coordinate_bytes: self.elementwise_coordinate_bytes,
             elementwise_reciprocal_min: self.elementwise_reciprocal_min,
@@ -710,6 +720,15 @@ impl Executes {
     pub const fn with_packed_scalar_run(self, weights: Option<u32>) -> Self {
         Self {
             packed_scalar_run: weights,
+            ..self
+        }
+    }
+
+    /// Sets whether the device admits expert sources its classifier would otherwise reject.
+    #[must_use]
+    pub const fn with_unsafe_expert_sources(self, admitted: bool) -> Self {
+        Self {
+            unsafe_expert_sources: admitted,
             ..self
         }
     }
@@ -836,6 +855,7 @@ impl Executes {
             packed_rows_ksplit: self.packed_rows_ksplit,
             packed_lane_run_bytes: self.packed_lane_run_bytes,
             packed_scalar_run: self.packed_scalar_run,
+            unsafe_expert_sources: self.unsafe_expert_sources,
             attention_group_threads_max: self.attention_group_threads_max,
             elementwise_coordinate_bytes: self.elementwise_coordinate_bytes,
             elementwise_reciprocal_min: self.elementwise_reciprocal_min,
@@ -908,6 +928,7 @@ impl Executes {
                 (Some(left), Some(right)) => Some(if left < right { left } else { right }),
                 _ => None,
             },
+            unsafe_expert_sources: self.unsafe_expert_sources && other.unsafe_expert_sources,
             attention_group_threads_max: match (
                 self.attention_group_threads_max,
                 other.attention_group_threads_max,

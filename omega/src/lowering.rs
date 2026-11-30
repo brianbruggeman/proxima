@@ -195,6 +195,7 @@ pub fn lower(ops: &mut [BoundOp], policy: NumericPolicy, executes: &Executes) {
         op.reduce_unit_stride = op.reduce_is_unit_stride();
         op.reduce_unroll = reduce_unroll(op, limits.as_ref());
         op.reduce_epilogue_unroll = reduce_epilogue_unroll(op, limits.as_ref());
+        op.reduce_lane_run = reduce_lane_run(op, executes);
         let staged = staged_matvec_schedule(op, policy, executes);
         op.staged_matvec_rows = staged.map(|(rows, _, _)| rows);
         op.staged_matvec_in_group_memory = staged.is_some_and(|(_, in_group, _)| in_group);
@@ -278,6 +279,30 @@ fn reduce_epilogue_unroll(op: &BoundOp, limits: Option<&ReduceLimits>) -> Option
     op.reduce_width
         .filter(|_| is_reduce)
         .and_then(|_| u32::try_from(unroll).ok())
+}
+
+/// Elements one lane decodes per step of the lone block-format operand of a cooperative reduce:
+/// the block's elements over the device's wave width, when the op is a unit-stride fold with no
+/// broadcast epilogue whose operand is contiguous over a whole number of blocks
+/// ([`BoundOp::reduce_lane_block_elements`]), the device takes no mixed expert sources, and the
+/// run divides the block, exceeds 1 and stays inside one scale run and sub-block of the format
+/// (`run_admits`). `None` keeps the per-element decode.
+fn reduce_lane_run(op: &BoundOp, executes: &Executes) -> Option<u32> {
+    let wave = executes
+        .wave_width
+        .filter(|_| !executes.unsafe_expert_sources)?;
+    let elements = u32::from(
+        op.reduce_lane_block_elements()
+            .filter(|_| op.reduce_unit_stride)?,
+    );
+    let run = elements
+        .checked_div(wave)
+        .filter(|run| run * wave == elements && *run > 1)?;
+    let format = op
+        .operand_formats()
+        .flatten()
+        .find(|format| format.block_layout().is_some())?;
+    run_admits(&format, u16::try_from(run).ok()?).then_some(run)
 }
 
 /// Writes `reduce_static_extents` and `reduce_static_unrolled` onto a seeded, ungathered `Reduce`
@@ -1523,6 +1548,7 @@ pub(crate) mod tests {
     }
 
     mod reduce_schedule {
+        use proxima_numeric::run_plan::run_admits;
         use proxima_numeric::{NumericPolicy, NumericRewrite, admit};
         use proxima_tensor::{BoundOp, BoundOpKind, Executes, NodeId, ReduceLimits, ScalarOp};
 
@@ -1945,6 +1971,116 @@ pub(crate) mod tests {
             assert_eq!(bound.reduce_width, None);
             assert_eq!(bound.reduce_unroll, None);
             assert_eq!(bound.reduce_epilogue_unroll, None);
+        }
+
+        fn lane_run_of(
+            format: Codec,
+            k: u32,
+            unsafe_sources: bool,
+            broadcast: bool,
+        ) -> Option<u32> {
+            let weight = tiled_gemm_op(1, k, 4);
+            let node = weight.operands()[0].0;
+            let mut op = reading_packed(weight, node, format);
+            if let BoundOpKind::Reduce {
+                epilogue_broadcast_axes,
+                ..
+            } = &mut op.kind
+                && broadcast
+            {
+                epilogue_broadcast_axes.push(2);
+            }
+            let facts = unroll_facts(Some(8)).with_unsafe_expert_sources(unsafe_sources);
+            lowered(op, NumericPolicy::llama_relaxed(), &facts).reduce_lane_run
+        }
+
+        fn weight_formats_of(elements: u16) -> Vec<Codec> {
+            Codec::ALL
+                .into_iter()
+                .filter(|format| !format.is_quantized_activation())
+                .filter(|format| {
+                    format
+                        .block_layout()
+                        .is_some_and(|layout| layout.elements == elements)
+                })
+                .collect()
+        }
+
+        fn super_block_formats() -> Vec<Codec> {
+            weight_formats_of(256)
+                .into_iter()
+                .filter(|format| run_admits(format, 8))
+                .collect()
+        }
+
+        #[test]
+        fn lower_writes_run_8_for_every_256_element_format_run_admits_accepts_at_wave_32() {
+            let formats = super_block_formats();
+            assert!(formats.len() >= 3, "{} super-block formats", formats.len());
+            for format in formats {
+                for k in [256, 1024] {
+                    assert_eq!(
+                        lane_run_of(format, k, false, false),
+                        Some(8),
+                        "{format:?} {k}"
+                    );
+                }
+            }
+        }
+
+        #[test]
+        fn lower_writes_no_lane_run_for_a_32_element_block_format_since_its_run_is_one() {
+            let formats = weight_formats_of(32);
+            assert!(
+                !formats.is_empty(),
+                "the codec table holds 32-element blocks"
+            );
+            for format in formats {
+                assert_eq!(lane_run_of(format, 256, false, false), None, "{format:?}");
+            }
+        }
+
+        #[proxima::test]
+        #[case::expert_sources_keep_per_entry_codecs(256, true, false)]
+        #[case::ragged_extent_is_not_whole_blocks(300, false, false)]
+        #[case::broadcast_epilogue_is_not_the_lane_run_body(256, false, true)]
+        async fn lower_writes_no_lane_run_when_the_shape_or_the_device_rules_it_out(
+            #[case] k: u32,
+            #[case] unsafe_sources: bool,
+            #[case] broadcast: bool,
+        ) {
+            let format = *super_block_formats()
+                .first()
+                .expect("a 256-element format takes a run of 8");
+            assert_eq!(lane_run_of(format, k, unsafe_sources, broadcast), None);
+        }
+
+        #[test]
+        fn lower_writes_no_lane_run_for_a_reduce_over_two_axes() {
+            let format = *super_block_formats()
+                .first()
+                .expect("a 256-element format takes a run of 8");
+            let plane = plane_sum_op(64, 4096);
+            let node = plane.operands()[0].0;
+            let op = reading_packed(plane, node, format);
+            let bound = lowered(op, NumericPolicy::llama_relaxed(), &unroll_facts(Some(8)));
+            assert_eq!(bound.reduce_lane_run, None);
+        }
+
+        #[test]
+        fn lower_writes_no_lane_run_for_a_dense_reduce_or_a_device_without_a_wave_width() {
+            let relaxed = NumericPolicy::llama_relaxed();
+            let dense = lowered(tiled_gemm_op(1, 256, 4), relaxed, &unroll_facts(Some(8)));
+            assert_eq!(dense.reduce_lane_run, None);
+            let format = *super_block_formats()
+                .first()
+                .expect("a 256-element format takes a run of 8");
+            let weight = tiled_gemm_op(1, 256, 4);
+            let node = weight.operands()[0].0;
+            let packed_op = reading_packed(weight, node, format);
+            let no_wave = metal_facts();
+            assert_eq!(no_wave.wave_width, None);
+            assert_eq!(lowered(packed_op, relaxed, &no_wave).reduce_lane_run, None);
         }
 
         #[test]
