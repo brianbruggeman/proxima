@@ -33,7 +33,7 @@
 //!   `ScalarOp`s — see `BoundOp::reduce_folds_as_tree`), and **`Keep::Scan`**
 //!   (one thread, serial over every outer line — matching
 //!   `proxima_tensor::cpu::run_scan`'s persistent accumulator, the same shape
-//!   `crate::wgsl::render_scan` takes).
+//!   `crate::render::scan` renders for every backend).
 //! - **Gather.** A fault buffer records an out-of-range fetched index (the
 //!   `atomicOr`-based flag `push_gather_fetch` emits) the same way
 //!   `crate::msl`'s own gather-fetch renderer's `atomic_fetch_max` does, so
@@ -388,7 +388,23 @@ pub(crate) fn emit_on_target(
         }
         BoundOpKind::Reduce {
             keep: Keep::Scan, ..
-        } => render_scan(target, resolved, &entry, &quantized)?,
+        } => {
+            let element_type = type_token(target, resolved.node, resolved.dtype)?;
+            let mut source = String::new();
+            preamble(target, &mut source);
+            push_packed_accessors(target, &mut source, &quantized)?;
+            let kernel = crate::render::scan(
+                &Cuda { target },
+                resolved,
+                &entry,
+                &quantized,
+                &operand_types,
+                element_type,
+            )
+            .map_err(|refusal| EmitError::CudaLayoutRefused { refusal })?;
+            source.push_str(&kernel);
+            finish_translation_unit(target, source)
+        }
         BoundOpKind::Iota => render_leaf(target, resolved, &entry, None)?,
         BoundOpKind::Constant { value } => render_leaf(target, resolved, &entry, Some(*value))?,
         // no CUDA or HIP kernel draws the sink term; rendering the op without it would normalize
@@ -1918,7 +1934,7 @@ fn validate(resolved: &BoundOp) -> Result<(), EmitError> {
         // `render_reduce` (this module's `Keep::Reduce` renderer) now folds
         // `BoundOpKind::Reduce::epilogue_body` into its output write via
         // `render::reduce_epilogue_write`, shared with `crate::msl`/`crate::wgsl`.
-        // Scan's renderer (`render_scan`) has no such write hook yet -- same
+        // Scan's renderer (`render::scan`) has no such write hook yet -- same
         // "no renderer, reject" contract, scoped to the one shape still
         // missing it.
         if *keep == Keep::Scan && !reduce_epilogue_is_identity(epilogue_body, epilogue_operands) {
@@ -4369,164 +4385,6 @@ fn render_reduce(
     };
     source.push_str("}\n");
     Ok((finish_translation_unit(target, source), reduce_path))
-}
-
-fn render_scan(
-    target: Target,
-    resolved: &BoundOp,
-    entry: &str,
-    quantized: &[Option<Codec>],
-) -> Result<String, EmitError> {
-    let word_c = word_c(&target)?;
-    let BoundOpKind::Reduce {
-        reduce_op, init, ..
-    } = &resolved.kind
-    else {
-        return Err(EmitError::RenderKindMismatch {
-            node: resolved.node,
-            expected: "keep::scan fold",
-            found: resolved.kind.name(),
-        });
-    };
-    let rank = resolved.extents.len();
-    let rank_len = rank.max(1);
-    let outer_rank = rank.saturating_sub(1);
-    let outer_rank_len = outer_rank.max(1);
-    let last_dim = rank.saturating_sub(1);
-    let operand_count = resolved.operands().len();
-    let gather_count = gather_count(resolved);
-    let gather_slots = gather_slots(resolved);
-    let element_type = type_token(target, resolved.node, resolved.dtype)?;
-
-    let mut source = String::new();
-    preamble(target, &mut source);
-    push_packed_accessors(target, &mut source, quantized)?;
-
-    source.push_str("struct Uniforms {\n");
-    source.push_str(&format!("    {word_c} outer_total;\n"));
-    source.push_str(&format!("    {word_c} inner_len;\n"));
-    source.push_str(&format!("    {word_c} outer_extents[{outer_rank_len}];\n"));
-    source.push_str(&format!("    {word_c} operand_base[{operand_count}];\n"));
-    source.push_str(&format!(
-        "    {word_c} operand_strides[{operand_count}][{rank_len}];\n"
-    ));
-    source.push_str(&format!("    {word_c} out_base;\n"));
-    source.push_str(&format!("    {word_c} out_strides[{rank_len}];\n"));
-    push_gather_uniform_fields(&mut source, word_c, gather_count, rank_len);
-    source.push_str("};\n\n");
-
-    kernel_signature(
-        target,
-        &mut source,
-        quantized,
-        0,
-        gather_count,
-        entry,
-        element_type,
-    );
-    source.push_str("    if (gid != 0) { return; }\n");
-
-    if outer_rank > 0 {
-        source.push_str(&format!("    long long outer_coord[{outer_rank_len}];\n"));
-    }
-
-    let (init_expr, seeded_init) = fold_init_tokens(*init);
-    source.push_str(&format!("    {element_type} accumulator = {init_expr};\n"));
-    source.push_str(&format!("    bool seeded = {seeded_init};\n"));
-
-    source.push_str("    for (long long outer = 0; outer < u.outer_total; outer++) {\n");
-    if outer_rank > 0 {
-        source.push_str("        long long remaining = outer;\n");
-        for dim in (0..outer_rank).rev() {
-            source.push_str(&format!(
-                "        outer_coord[{dim}] = remaining % u.outer_extents[{dim}]; \
-                 remaining /= u.outer_extents[{dim}];\n"
-            ));
-        }
-    }
-    for (index, gather_slot) in gather_slots.iter().enumerate() {
-        source.push_str(&format!(
-            "        long long running{index} = u.operand_base[{index}];\n"
-        ));
-        for dim in 0..outer_rank {
-            source.push_str(&format!(
-                "        running{index} += outer_coord[{dim}] * u.operand_strides[{index}][{dim}];\n"
-            ));
-        }
-        if let Some(slot) = gather_slot {
-            source.push_str(&format!(
-                "        long long gather_running{index} = u.gather_index_base[{slot}];\n"
-            ));
-            for dim in 0..outer_rank {
-                source.push_str(&format!(
-                    "        gather_running{index} += outer_coord[{dim}] * u.gather_index_strides[{slot}][{dim}];\n"
-                ));
-            }
-        }
-    }
-    source.push_str("        long long out_running = u.out_base;\n");
-    for dim in 0..outer_rank {
-        source.push_str(&format!(
-            "        out_running += outer_coord[{dim}] * u.out_strides[{dim}];\n"
-        ));
-    }
-
-    source.push_str("        for (long long step = 0; step < u.inner_len; step++) {\n");
-    source.push_str(&format!(
-        "            {element_type} scratch[{}];\n",
-        operand_count.max(1)
-    ));
-    for (index, gather_slot) in gather_slots.iter().enumerate() {
-        if let Some(slot) = gather_slot {
-            source.push_str(&format!(
-                "            long long fetched{index} = (long long)gather_idx{slot}[gather_running{index}];\n"
-            ));
-            push_gather_fault_check(&mut source, index, *slot, "            ");
-            source.push_str(&format!(
-                "            fetched{index} = max((long long)0, min(fetched{index}, u.gather_extent[{slot}] - 1));\n"
-            ));
-            source.push_str(&format!(
-                "            long long read_off{index} = running{index} + fetched{index} * u.gather_element_stride[{slot}];\n"
-            ));
-            source.push_str(&format!(
-                "            scratch[{index}] = {};\n",
-                operand_read(target, quantized, index, &format!("read_off{index}"))
-            ));
-            source.push_str(&format!(
-                "            gather_running{index} += u.gather_index_strides[{slot}][{last_dim}];\n"
-            ));
-        } else {
-            source.push_str(&format!(
-                "            scratch[{index}] = {};\n",
-                operand_read(target, quantized, index, &format!("running{index}"))
-            ));
-        }
-        source.push_str(&format!(
-            "            running{index} += u.operand_strides[{index}][{last_dim}];\n"
-        ));
-    }
-    let value_expr = push_body_steps(
-        &mut source,
-        resolved.element_body(),
-        "            ",
-        element_type,
-    );
-    source.push_str(&format!(
-        "            {element_type} value = {value_expr};\n"
-    ));
-    let combine_expr = scalar_op_expr(*reduce_op, &["accumulator", "value"]);
-    source.push_str(&format!(
-        "            accumulator = seeded ? {combine_expr} : value;\n"
-    ));
-    source.push_str("            seeded = true;\n");
-    source.push_str("            out[out_running] = accumulator;\n");
-    source.push_str(&format!(
-        "            out_running += u.out_strides[{last_dim}];\n"
-    ));
-    source.push_str("        }\n");
-    source.push_str("    }\n");
-    source.push_str("}\n");
-    Ok(finish_translation_unit(target, source))
 }
 
 pub const Q4K_BLOCK_BYTES: usize = proxima_gguf::quant::q4_k::BLOCK_BYTES;
@@ -8363,16 +8221,20 @@ mod tests {
     #[test]
     fn render_scan_rejects_an_elementwise_bound_op() {
         let bound = elementwise_tanh_op(8);
-        let error = render_scan(Target::CUDA, &bound, "entry", &[None])
-            .expect_err("an elementwise chain is not a Reduce fold");
-        assert!(matches!(
-            error,
-            EmitError::RenderKindMismatch {
-                expected: "keep::scan fold",
-                found: "elementwise",
-                ..
-            }
-        ));
+        let element_type = type_token(Target::CUDA, bound.node, bound.dtype)
+            .expect("the elementwise op's dtype has a CUDA spelling");
+        let error = crate::render::scan(
+            &Cuda {
+                target: Target::CUDA,
+            },
+            &bound,
+            "entry",
+            &[None],
+            &[],
+            element_type,
+        )
+        .expect_err("an elementwise chain is not a Reduce fold");
+        assert_eq!(error, crate::render::Refusal::NotAReduce);
     }
 
     #[test]

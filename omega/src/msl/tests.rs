@@ -19,7 +19,9 @@ use proxima_tensor::{
 
 use proxima_numeric::float_layout::FloatLayout;
 
+use super::dialect::Msl;
 use super::*;
+use crate::render;
 
 /// `proxima_tensor::bind` followed by [`lower`] under the same policy and Metal's [`executes`]:
 /// the classifiers read the reduce schedule `lower` wrote, so every fixture op carries it.
@@ -6489,6 +6491,33 @@ fn cumsum_op_emits_a_scan_kernel_with_one_thread_per_line() {
 }
 
 #[test]
+fn a_gathered_scan_fetches_each_step_through_the_shared_gather_form() {
+    let mut bound = cumsum_op(8);
+    let index_layout = Layout {
+        base: 0,
+        strides: [1].into_iter().collect(),
+    };
+    if let BoundOpKind::Reduce { operands, .. } = &mut bound.kind {
+        operands[0].2 = Some(Lookup {
+            indices: NodeId(0),
+            index_layout,
+            element_stride: 1,
+            extent: 8,
+        });
+    }
+
+    let kernel = emit(&bound, NumericPolicy::default()).expect("a gathered scan emits");
+
+    assert!(kernel.source.contains("full_coord[0] = step;"));
+    assert!(
+        kernel
+            .source
+            .contains("long fetched0 = (long)gather_idx0[gather_off0];")
+    );
+    assert!(kernel.source.contains("scratch[0] = in0[read_off0];"));
+}
+
+#[test]
 fn emit_is_deterministic_byte_equal() {
     let bound = matmul_op(4, 3, 5);
     let first = emit(&bound, NumericPolicy::default()).expect("first emit succeeds");
@@ -6610,16 +6639,11 @@ fn render_reduce_rejects_a_broadcast_reduce_epilogue() {
 #[test]
 fn render_scan_rejects_an_elementwise_bound_op() {
     let bound = elementwise_tanh_op(8);
-    let error = render_scan(&bound, "entry", &[None])
+    let element_type = type_token(bound.node, bound.dtype)
+        .expect("the elementwise op's dtype has a Metal spelling");
+    let error = render::scan(&Msl, &bound, "entry", &[None], &[], element_type)
         .expect_err("an elementwise chain is not a Reduce fold");
-    assert!(matches!(
-        error,
-        EmitError::RenderKindMismatch {
-            expected: "keep::scan fold",
-            found: "elementwise",
-            ..
-        }
-    ));
+    assert_eq!(error, render::Refusal::NotAReduce);
 }
 
 #[test]

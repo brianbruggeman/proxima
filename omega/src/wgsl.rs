@@ -23,7 +23,7 @@
 //!   line and along the folded (innermost) dim within each — matching
 //!   `proxima_tensor::cpu::run_scan`'s own accumulator, which persists
 //!   across outer lines rather than resetting per line (see
-//!   `render_scan`'s own doc). Not embarrassingly parallel the way a
+//!   `render::scan`'s own doc). Not embarrassingly parallel the way a
 //!   reduce is; v1 does not attempt a parallel prefix-sum reformulation.
 //! - **`f32`, plus `f16` compute when the adapter offers it.** `Float16`
 //!   renders through WGSL's `enable f16;` extension when [`WgslCaps::shader_f16`]
@@ -215,7 +215,23 @@ pub fn emit_wgsl(resolved: &BoundOp, caps: WgslCaps) -> Result<WgslKernel, EmitE
         },
         BoundOpKind::Reduce {
             keep: Keep::Scan, ..
-        } => render_scan(resolved, &entry, element_type)?,
+        } => {
+            let mut source = String::new();
+            push_preamble_head(&mut source, element_type, &quantized)?;
+            let (_, dense) = buffer_elements()?;
+            let operand_types = vec![dense.as_ref(); resolved.operands().len()];
+            let kernel = render::scan(
+                &Wgsl::with_narrow_float(true),
+                resolved,
+                &entry,
+                &quantized,
+                &operand_types,
+                element_type,
+            )
+            .map_err(|refusal| EmitError::WgslLayoutRefused { refusal })?;
+            source.push_str(&kernel);
+            source
+        }
         BoundOpKind::Iota => render_iota(resolved, &entry)?,
         BoundOpKind::Constant { value } => render_constant(resolved, &entry, *value)?,
         BoundOpKind::CachedAttention { .. } => {
@@ -484,7 +500,7 @@ fn validate(resolved: &BoundOp) -> Result<(), EmitError> {
         // `Keep::Reduce` renderers) now fold `BoundOpKind::Reduce::
         // epilogue_body` into their output write via
         // `render::reduce_epilogue_write`, shared with `crate::msl`. Scan's
-        // renderer (`render_scan`) has no such write hook yet -- same "no
+        // renderer (`render::scan`) has no such write hook yet -- same "no
         // renderer, reject" contract, scoped to the one shape still missing
         // it.
         if *keep == Keep::Scan && !reduce_epilogue_is_identity(epilogue_body, epilogue_operands) {
@@ -500,10 +516,9 @@ fn validate(resolved: &BoundOp) -> Result<(), EmitError> {
                 });
             }
             // scan's accumulator persists across every outer line (see
-            // `render_scan`'s own doc) -- gather and packed-operand support
-            // there both need their own running-offset tracking
-            // `crate::msl::render_scan` carries and this module's v1 has not
-            // ported yet, see the module doc.
+            // `render::scan`'s own doc) -- gather and packed-operand support
+            // are the dialect hooks (`gather_fetch`, `operand_setup`) this
+            // module's v1 scan has not been granted, see the module doc.
             for (_, _, gather, format) in resolved.operands() {
                 if gather.is_some() {
                     return Err(EmitError::GatherNotSupported {
@@ -548,7 +563,7 @@ fn grid_threads(resolved: &BoundOp) -> Result<u64, EmitError> {
                 extents_product()
             }
         }
-        // exactly one thread -- see `render_scan`'s own doc on why a scan's
+        // exactly one thread -- see `render::scan`'s own doc on why a scan's
         // accumulator persists across every outer line rather than resetting
         // per line, which rules out one thread per line.
         BoundOpKind::Reduce {
@@ -1553,132 +1568,6 @@ fn render_constant(resolved: &BoundOp, entry: &str, value: f32) -> Result<String
     Ok(source)
 }
 
-fn render_scan(resolved: &BoundOp, entry: &str, element_type: &str) -> Result<String, EmitError> {
-    let BoundOpKind::Reduce {
-        reduce_op, init, ..
-    } = &resolved.kind
-    else {
-        return Err(EmitError::RenderKindMismatch {
-            node: resolved.node,
-            expected: "keep::scan fold",
-            found: resolved.kind.name(),
-        });
-    };
-    let rank = resolved.extents.len();
-    let rank_len = rank.max(1);
-    let outer_rank = rank.saturating_sub(1);
-    let outer_rank_len = outer_rank.max(1);
-    let last_dim = rank.saturating_sub(1);
-    let operand_count = resolved.operands().len();
-
-    let mut uniforms = String::new();
-    uniforms.push_str("struct Uniforms {\n");
-    uniforms.push_str("    outer_total: i32,\n");
-    uniforms.push_str("    inner_len: i32,\n");
-    uniforms.push_str(&format!(
-        "    outer_extents: array<i32, {outer_rank_len}>,\n"
-    ));
-    uniforms.push_str(&format!("    operand_base: array<i32, {operand_count}>,\n"));
-    uniforms.push_str(&format!(
-        "    operand_strides: array<array<i32, {rank_len}>, {operand_count}>,\n"
-    ));
-    uniforms.push_str("    out_base: i32,\n");
-    uniforms.push_str(&format!("    out_strides: array<i32, {rank_len}>,\n"));
-    uniforms.push_str("};\n");
-
-    let mut source = String::new();
-    preamble(
-        &mut source,
-        operand_count,
-        0,
-        0,
-        &alloc::vec![None; operand_count],
-        element_type,
-        &uniforms,
-    )?;
-    kernel_signature(&mut source, entry);
-    // `crate::msl`'s own `push_serial_reduce_body`/`run_scan` (the CPU
-    // oracle) carry ONE accumulator across every outer line, not one per
-    // line -- `cpu::run_scan` declares `accumulator`/`seeded` OUTSIDE its
-    // `outer_flat` loop. A scan is therefore not embarrassingly parallel
-    // across outer lines the way a reduce is: this dispatches exactly one
-    // thread (see `grid_threads`'s own doc) that walks every outer line
-    // serially, matching that accumulator-persistence exactly.
-    source.push_str("    if (gid != 0) { return; }\n");
-
-    let (init_expr, seeded_init) = fold_init_tokens(*init);
-    source.push_str(&format!(
-        "    var accumulator: {element_type} = {init_expr};\n"
-    ));
-    source.push_str(&format!("    var seeded: bool = {seeded_init};\n"));
-
-    source.push_str("    for (var outer: i32 = 0; outer < u.outer_total; outer = outer + 1) {\n");
-    if outer_rank > 0 {
-        source.push_str(&format!(
-            "        var outer_coord: array<i32, {outer_rank_len}>;\n"
-        ));
-        source.push_str("        var remaining: i32 = outer;\n");
-        for dim in (0..outer_rank).rev() {
-            source.push_str(&format!(
-                "        outer_coord[{dim}] = remaining % u.outer_extents[{dim}]; \
-                 remaining = remaining / u.outer_extents[{dim}];\n"
-            ));
-        }
-    }
-    for index in 0..operand_count {
-        source.push_str(&format!(
-            "        var running{index}: i32 = u.operand_base[{index}];\n"
-        ));
-        for dim in 0..outer_rank {
-            source.push_str(&format!(
-                "        running{index} += outer_coord[{dim}] * u.operand_strides[{index}][{dim}];\n"
-            ));
-        }
-    }
-    source.push_str("        var out_running: i32 = u.out_base;\n");
-    for dim in 0..outer_rank {
-        source.push_str(&format!(
-            "        out_running += outer_coord[{dim}] * u.out_strides[{dim}];\n"
-        ));
-    }
-
-    source.push_str("        for (var step: i32 = 0; step < u.inner_len; step = step + 1) {\n");
-    source.push_str(&format!(
-        "            var scratch: array<{element_type}, {}>;\n",
-        operand_count.max(1)
-    ));
-    for index in 0..operand_count {
-        let read = read_cast(element_type, &format!("in{index}[running{index}]"));
-        source.push_str(&format!("            scratch[{index}] = {read};\n"));
-        source.push_str(&format!(
-            "            running{index} += u.operand_strides[{index}][{last_dim}];\n"
-        ));
-    }
-    let value_expr = push_body_steps(
-        &mut source,
-        resolved.element_body(),
-        "            ",
-        element_type,
-    );
-    source.push_str(&format!(
-        "            let value: {element_type} = {value_expr};\n"
-    ));
-    let combine_expr = scalar_op_expr(*reduce_op, &["accumulator", "value"]);
-    source.push_str(&format!(
-        "            accumulator = select(value, {combine_expr}, seeded);\n"
-    ));
-    source.push_str("            seeded = true;\n");
-    let stored = write_cast(element_type, "accumulator");
-    source.push_str(&format!("            out[out_running] = {stored};\n"));
-    source.push_str(&format!(
-        "            out_running += u.out_strides[{last_dim}];\n"
-    ));
-    source.push_str("        }\n");
-    source.push_str("    }\n");
-    source.push_str("}\n");
-    Ok(source)
-}
-
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
@@ -2249,16 +2138,17 @@ mod tests {
     #[test]
     fn render_scan_rejects_an_elementwise_bound_op() {
         let bound = elementwise_tanh_op(8);
-        let error = render_scan(&bound, "entry", "f32")
-            .expect_err("an elementwise chain is not a Reduce fold");
-        assert!(matches!(
-            error,
-            EmitError::RenderKindMismatch {
-                expected: "keep::scan fold",
-                found: "elementwise",
-                ..
-            }
-        ));
+        let element_type = "f32";
+        let error = render::scan(
+            &Wgsl::with_narrow_float(true),
+            &bound,
+            "entry",
+            &[None],
+            &[element_type],
+            element_type,
+        )
+        .expect_err("an elementwise chain is not a Reduce fold");
+        assert_eq!(error, render::Refusal::NotAReduce);
     }
 
     #[test]

@@ -2001,8 +2001,7 @@ pub(super) fn contiguous_strides(extents: &[u64]) -> Vec<i64> {
     strides
 }
 
-/// Mirrors the `Uniforms` struct `crate::msl::render_scan` declares at
-/// `omega/src/msl.rs:493-503`: `outer_total`, `inner_len`,
+/// Mirrors the `Uniforms` struct `crate::render::scan` declares: `outer_total`, `inner_len`,
 /// `outer_extents[outer_rank_len]`, `operand_base[operand_count]`,
 /// `operand_strides[operand_count][rank_len]`, `out_base`,
 /// `out_strides[rank_len]`, then the gather arrays (see

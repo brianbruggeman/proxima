@@ -3,11 +3,13 @@ use alloc::borrow::ToOwned;
 use proxima_numeric::float_layout::FloatLayout;
 use proxima_numeric::{LevelFormat, RowBlockShape, row_block_shape};
 
+use super::dialect::Msl;
 use super::layout_render::hardware_type;
 use super::*;
 use crate::lowering::token_split::{
     axes_fold_contiguously, routed_axes_leave_one_token_row, split_token_feature_axes,
 };
+use crate::render;
 
 /// The tile layout a dense MMA stages its operands in when the config does not name one: bfloat16
 /// tiles exactly when a bfloat16 operand is present AND either every operand is bfloat16 (nothing is
@@ -381,7 +383,15 @@ pub(crate) fn emit_with_unresolved_splices(
         ),
         BoundOpKind::Reduce {
             keep: Keep::Scan, ..
-        } => render_scan(resolved, &entry, &quantized),
+        } => {
+            let element_type = type_token(resolved.node, resolved.dtype)?;
+            let mut source = String::new();
+            preamble(&mut source);
+            let kernel = render::scan(&Msl, resolved, &entry, &quantized, &[], element_type)
+                .map_err(|refusal| EmitError::MslLayoutRefused { refusal })?;
+            source.push_str(&kernel);
+            Ok(source)
+        }
         // `moe_round_group_candidates`'s own round-merged fold: round 0's
         // body is rendered by the EXISTING `render_reduce` (bit-exact by
         // construction, `round_zero_reduce_bound`'s own doc; it copies the

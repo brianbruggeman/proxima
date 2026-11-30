@@ -317,7 +317,7 @@ pub enum EmitError {
     #[error("node {node} cannot render its fused reduce epilogue: {reason}")]
     EpilogueNotSupported { node: NodeId, reason: &'static str },
 
-    /// A keep-specific renderer (`render_reduce`/`render_scan`/
+    /// A keep-specific renderer (`render_reduce`/`render::scan`/
     /// `pack_reduce_uniforms`/`pack_scan_uniforms` and their wgpu/wgsl/cuda
     /// counterparts) re-destructures a `resolved.kind` its own caller already
     /// narrowed to one `Keep` variant -- this fires only if that upstream

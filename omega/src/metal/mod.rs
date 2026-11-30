@@ -23,7 +23,7 @@
 //! source text — they are read at kernel runtime out of a `constant
 //! Uniforms&` buffer whose MSL struct layout is rendered field-by-field in
 //! `crate::msl::render_elementwise`, `render_reduce`
-//! and `render_scan`. Every field in all three is
+//! and `render::scan`. Every field in all three is
 //! MSL `long` (an 8-byte, 8-byte-aligned integer) or an array of `long`, so
 //! there is no interior struct padding to reason about: packing is a flat
 //! concatenation of `i64`s in the exact field order those functions emit.

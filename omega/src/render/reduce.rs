@@ -467,26 +467,14 @@ pub fn reduce_serial<D: Dialect>(
         fields.push(array("gather_element_stride", &[gathers])?);
         fields.push(array("gather_extent", &[gathers])?);
     }
-    let mut source = dialect
-        .uniforms(&fields)
-        .ok_or(Refusal::NoSpelling("uniforms"))?;
-
-    let inputs = quantized
-        .iter()
-        .enumerate()
-        .map(|(position, codec)| match codec {
-            None => String::from(operand_types.get(position).copied().unwrap_or(element_type)),
-            Some(_) => dialect
-                .packed_buffer_element()
-                .unwrap_or_default()
-                .into_owned(),
-        })
-        .collect::<Vec<String>>();
-    source.push_str(
-        &dialect
-            .kernel_entry(entry, element_type, &inputs, epilogues, gathers, 0)
-            .ok_or(Refusal::NoSpelling("kernel entry"))?,
-    );
+    let mut source = kernel_head(
+        dialect,
+        &fields,
+        quantized,
+        (operand_types, element_type),
+        entry,
+        (epilogues, gathers),
+    )?;
     let guard = dialect
         .guard_return(&format!("{} >= u.output_total", dialect.as_index("gid")))
         .ok_or(Refusal::NoSpelling("guard return"))?;
@@ -571,6 +559,265 @@ pub fn reduce_serial<D: Dialect>(
         "accumulator",
         "out_offset",
     )?;
+    source.push_str(&dialect.end().ok_or(Refusal::NoSpelling("kernel end"))?);
+    Ok(source)
+}
+
+/// The uniforms struct of `fields` and the kernel entry through `gid`: one buffer per operand
+/// typed `operand_types[position]` (`element_type` when it names none, the dialect's packed
+/// element for a packed operand), then `epilogues` and `gathers` buffers.
+fn kernel_head<D: Dialect>(
+    dialect: &D,
+    fields: &[String],
+    quantized: &[Option<Codec>],
+    (operand_types, element_type): (&[&str], &str),
+    entry: &str,
+    (epilogues, gathers): (usize, usize),
+) -> Result<String, Refusal> {
+    let mut source = dialect
+        .uniforms(fields)
+        .ok_or(Refusal::NoSpelling("uniforms"))?;
+    let inputs = quantized
+        .iter()
+        .enumerate()
+        .map(|(position, codec)| match codec {
+            None => String::from(operand_types.get(position).copied().unwrap_or(element_type)),
+            Some(_) => dialect
+                .packed_buffer_element()
+                .unwrap_or_default()
+                .into_owned(),
+        })
+        .collect::<Vec<String>>();
+    source.push_str(
+        &dialect
+            .kernel_entry(entry, element_type, &inputs, epilogues, gathers, 0)
+            .ok_or(Refusal::NoSpelling("kernel entry"))?,
+    );
+    Ok(source)
+}
+
+/// The scan kernel of `resolved` from its uniforms struct to its closing brace, in `dialect`: one
+/// thread walks every outer line in order and carries one accumulator across all of them, the way
+/// the CPU oracle's `run_scan` does, writing the running value to each element of the scanned
+/// (last) axis. An operand that gathers fetches its row per step through [`Dialect::gather_fetch`]
+/// over `full_coord`, so a dialect that spells none refuses a gathered scan. `operand_types` is
+/// the scalar each plain buffer holds when it is not `element_type`. Whatever precedes the
+/// uniforms (includes, packed accessors) is the caller's.
+///
+/// # Errors
+/// [`Refusal::NotAReduce`] for any other op, else [`Refusal::NoSpelling`] naming the first token
+/// the dialect does not spell.
+pub fn scan<D: Dialect>(
+    dialect: &D,
+    resolved: &BoundOp,
+    entry: &str,
+    quantized: &[Option<Codec>],
+    operand_types: &[&str],
+    element_type: &str,
+) -> Result<String, Refusal> {
+    let BoundOpKind::Reduce {
+        reduce_op,
+        init,
+        accumulator,
+        ..
+    } = &resolved.kind
+    else {
+        return Err(Refusal::NotAReduce);
+    };
+    let index = dialect.index().ok_or(Refusal::NoSpelling("index"))?;
+    let rank = resolved.extents.len();
+    let rank_len = rank.max(1);
+    let outer_rank = rank.saturating_sub(1);
+    let outer_rank_len = outer_rank.max(1);
+    let last_dim = rank.saturating_sub(1);
+    let operand_count = resolved.operands().len();
+    let gathers = gather_count(resolved);
+    let slots = gather_slots(resolved);
+    let array = |name: &str, dims: &[usize]| {
+        dialect
+            .array(&index, name, dims)
+            .ok_or(Refusal::NoSpelling("array"))
+    };
+    let local = |name: &str, dims: &[usize]| {
+        dialect
+            .local_array(&index, name, dims)
+            .ok_or(Refusal::NoSpelling("array"))
+    };
+    let mut fields = vec![
+        array("outer_total", &[])?,
+        array("inner_len", &[])?,
+        array("outer_extents", &[outer_rank_len])?,
+        array("operand_base", &[operand_count])?,
+        array("operand_strides", &[operand_count, rank_len])?,
+        array("out_base", &[])?,
+        array("out_strides", &[rank_len])?,
+    ];
+    if gathers > 0 {
+        fields.push(array("gather_index_base", &[gathers])?);
+        fields.push(array("gather_index_strides", &[gathers, rank_len])?);
+        fields.push(array("gather_element_stride", &[gathers])?);
+        fields.push(array("gather_extent", &[gathers])?);
+    }
+    let mut source = kernel_head(
+        dialect,
+        &fields,
+        quantized,
+        (operand_types, element_type),
+        entry,
+        (0, gathers),
+    )?;
+    let guard = dialect
+        .guard_return("gid != 0")
+        .ok_or(Refusal::NoSpelling("guard return"))?;
+    source.push_str(&format!("    {guard}\n"));
+
+    let init_expr = dialect
+        .fold_init(*init, *accumulator)
+        .ok_or(Refusal::NoSpelling("fold init"))?;
+    let seeded = if matches!(init, ReduceInit::FirstElement) {
+        "false"
+    } else {
+        "true"
+    };
+    source.push_str(&format!(
+        "    {}\n",
+        dialect.variable(element_type, "accumulator", &init_expr)
+    ));
+    source.push_str(&format!(
+        "    {}\n",
+        dialect.variable("bool", "seeded", seeded)
+    ));
+    let outer_head = dialect
+        .counted_loop("outer", "u.outer_total")
+        .ok_or(Refusal::NoSpelling("counted loop"))?;
+    source.push_str(&format!("    {outer_head}\n"));
+    let outer_indent = "        ";
+    if outer_rank > 0 {
+        source.push_str(&format!(
+            "{outer_indent}{}\n",
+            local("outer_coord", &[outer_rank_len])?
+        ));
+        source.push_str(&format!(
+            "{outer_indent}{}\n",
+            dialect.variable(&index, "remaining", "outer")
+        ));
+        for dim in (0..outer_rank).rev() {
+            push_divmod_step(
+                dialect,
+                &mut source,
+                &index,
+                outer_indent,
+                (
+                    "remaining",
+                    &format!("outer_coord[{dim}]"),
+                    &format!("u.outer_extents[{dim}]"),
+                ),
+                false,
+            )?;
+        }
+    }
+    if gathers > 0 {
+        source.push_str(&format!(
+            "{outer_indent}{}\n",
+            local("full_coord", &[rank_len])?
+        ));
+        for dim in 0..outer_rank {
+            source.push_str(&format!(
+                "{outer_indent}full_coord[{dim}] = outer_coord[{dim}];\n"
+            ));
+        }
+    }
+    for position in 0..operand_count {
+        let base = format!("u.operand_base[{position}]");
+        source.push_str(&format!(
+            "{outer_indent}{}\n",
+            dialect.variable(&index, &format!("running{position}"), &base)
+        ));
+        for dim in 0..outer_rank {
+            source.push_str(&format!(
+                "{outer_indent}running{position} += outer_coord[{dim}] * u.operand_strides[{position}][{dim}];\n"
+            ));
+        }
+    }
+    source.push_str(&format!(
+        "{outer_indent}{}\n",
+        dialect.variable(&index, "out_running", "u.out_base")
+    ));
+    for dim in 0..outer_rank {
+        source.push_str(&format!(
+            "{outer_indent}out_running += outer_coord[{dim}] * u.out_strides[{dim}];\n"
+        ));
+    }
+    let step_head = dialect
+        .counted_loop("step", "u.inner_len")
+        .ok_or(Refusal::NoSpelling("counted loop"))?;
+    source.push_str(&format!("{outer_indent}{step_head}\n"));
+    let step_indent = "            ";
+    let scratch = dialect
+        .local_array(element_type, "scratch", &[operand_count.max(1)])
+        .ok_or(Refusal::NoSpelling("array"))?;
+    source.push_str(&format!("{step_indent}{scratch}\n"));
+    if gathers > 0 {
+        source.push_str(&format!("{step_indent}full_coord[{last_dim}] = step;\n"));
+    }
+    for (position, slot) in slots.iter().enumerate() {
+        let running = format!("running{position}");
+        let offset = match slot {
+            Some(slot) => {
+                let offset = format!("read_off{position}");
+                source.push_str(&format!(
+                    "{step_indent}{}\n",
+                    dialect.variable(&index, &offset, &running)
+                ));
+                source.push_str(
+                    &dialect
+                        .gather_fetch(position, *slot, rank, "full_coord", &offset)
+                        .ok_or(Refusal::NoSpelling("gather fetch"))?,
+                );
+                offset
+            }
+            None => running.clone(),
+        };
+        if let Some(setup) = dialect.operand_setup(quantized, position, &offset, step_indent) {
+            source.push_str(&setup);
+        }
+        let read = dialect
+            .fold_read(quantized, position, &offset, element_type)
+            .ok_or(Refusal::NoSpelling("operand read"))?;
+        source.push_str(&format!("{step_indent}scratch[{position}] = {read};\n"));
+        source.push_str(&format!(
+            "{step_indent}{running} += u.operand_strides[{position}][{last_dim}];\n"
+        ));
+    }
+    let result = dialect
+        .body_steps(
+            &mut source,
+            resolved.element_body(),
+            step_indent,
+            element_type,
+        )
+        .ok_or(Refusal::NoSpelling("body steps"))?;
+    source.push_str(&format!(
+        "{step_indent}{}\n",
+        dialect.declare(element_type, "value", &result)
+    ));
+    let combine = dialect
+        .scalar_op(*reduce_op, &["accumulator", "value"])
+        .ok_or(Refusal::NoSpelling("scalar op"))?;
+    source.push_str(&format!(
+        "{step_indent}accumulator = {};\n",
+        dialect.select("seeded", &combine, "value")
+    ));
+    source.push_str(&format!("{step_indent}seeded = true;\n"));
+    source.push_str(&format!(
+        "{step_indent}{}\n",
+        dialect.reduce_store("out_running", "accumulator", element_type)
+    ));
+    source.push_str(&format!(
+        "{step_indent}out_running += u.out_strides[{last_dim}];\n"
+    ));
+    source.push_str(&format!("{outer_indent}}}\n"));
+    source.push_str("    }\n");
     source.push_str(&dialect.end().ok_or(Refusal::NoSpelling("kernel end"))?);
     Ok(source)
 }
