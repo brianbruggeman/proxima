@@ -27,6 +27,19 @@ pub struct CpuStepPlan {
     binds: u64,
     refits: u64,
     refusals: u64,
+    /// What a caller that already lowered this program handed over: the symbols, then the shapes,
+    /// planning outputs, step options, leaf formats and bound ops of that one bind. The first
+    /// full bind at those symbols takes it when its own request matches; every other one binds.
+    // the entry's one bind spelled as its own six parts; a named type would only carry them
+    #[allow(clippy::type_complexity)]
+    seed: Option<(
+        Vec<u64>,
+        shape::Shapes,
+        Vec<NodeId>,
+        StepOptions,
+        bind::LeafFormats,
+        Vec<BoundOp>,
+    )>,
     // a fn-pointer binder spells its whole signature; a type alias is barred here
     #[allow(clippy::type_complexity)]
     binder: fn(
@@ -63,8 +76,38 @@ impl CpuStepPlan {
             binds: 0,
             refits: 0,
             refusals: 0,
+            seed: None,
             binder: bind_step_ops,
             finish: finish_step_ops,
+        }
+    }
+
+    /// Hands this plan the bind a caller already ran at `symbols`: `(shapes, planning_outputs,
+    /// options, leaf_formats, bound_ops)`. The first full bind at those symbols whose own request
+    /// equals that key reuses the shapes and the ops, inferring and binding nothing; a call at
+    /// other symbols, or under a different key, binds exactly as an unseeded plan does.
+    #[must_use]
+    pub fn with_bound(
+        mut self,
+        symbols: &[u64],
+        bound: (
+            shape::Shapes,
+            Vec<NodeId>,
+            StepOptions,
+            bind::LeafFormats,
+            Vec<BoundOp>,
+        ),
+    ) -> Self {
+        let (shapes, outputs, options, formats, ops) = bound;
+        self.seed = Some((symbols.to_vec(), shapes, outputs, options, formats, ops));
+        self
+    }
+
+    fn step_options(&self) -> StepOptions {
+        StepOptions {
+            fuse_cached_attention: true,
+            allow_fusion: true,
+            numeric_policy: self.bind_policy(),
         }
     }
 
@@ -155,11 +198,7 @@ impl CpuStepPlan {
         blocks: &[QuantizedBlock<'_>],
     ) -> Result<(), TensorError> {
         let weight_kinds = weight_kinds_of(ops, blocks)?;
-        let options = StepOptions {
-            fuse_cached_attention: true,
-            allow_fusion: true,
-            numeric_policy: self.bind_policy(),
-        };
+        let options = self.step_options();
         let same_class = |state: &PlanState| {
             state.program_key == program_key
                 && state.outputs == outputs
@@ -173,16 +212,36 @@ impl CpuStepPlan {
                 self.state = Some(self.refit_or_bind(state, ops, symbols, blocks)?);
             }
             _ => {
+                let seed = self
+                    .seed
+                    .take()
+                    .filter(|(seeded_symbols, ..)| seeded_symbols == symbols);
+                let inferred = seed.as_ref().map(|(_, shapes, ..)| shapes.clone());
+                let mut held = seed;
+                let mut reused = false;
+                let fallback = self.binder;
                 let prepared = bind_class(
-                    ops,
-                    symbols,
+                    (ops, symbols, inferred),
                     outputs,
                     blocks,
                     options,
-                    self.binder,
+                    |program, shapes, planning, bind_options, formats| match held.take() {
+                        Some((_, seed_shapes, seed_outputs, seed_options, seed_formats, bound))
+                            if seed_shapes == *shapes
+                                && seed_outputs == planning
+                                && seed_options == bind_options
+                                && seed_formats == *formats =>
+                        {
+                            reused = true;
+                            Ok(bound)
+                        }
+                        _ => fallback(program, shapes, planning, bind_options, formats),
+                    },
                     self.finish,
                 )?;
-                self.binds += 1;
+                if !reused {
+                    self.binds += 1;
+                }
                 self.state = Some(PlanState {
                     program_key,
                     symbols: symbols.to_vec(),
@@ -335,12 +394,11 @@ fn class_weights<'call>(
 }
 
 fn bind_class(
-    ops: &[Op],
-    symbols: &[u64],
+    request: (&[Op], &[u64], Option<shape::Shapes>),
     outputs: &[NodeId],
     blocks: &[QuantizedBlock<'_>],
     options: StepOptions,
-    binder: impl Fn(
+    binder: impl FnMut(
         &[Op],
         &shape::Shapes,
         &[NodeId],
@@ -349,7 +407,11 @@ fn bind_class(
     ) -> Result<Vec<BoundOp>, TensorError>,
     finish: impl Fn(&mut [BoundOp], NumericPolicy),
 ) -> Result<StepPrepared, TensorError> {
-    let shapes = shape::infer(ops, symbols)?;
+    let (ops, symbols, inferred) = request;
+    let shapes = match inferred {
+        Some(shapes) => shapes,
+        None => shape::infer(ops, symbols)?,
+    };
     let quantized_weights = class_weights(ops, blocks)?;
     let weight_nodes: BTreeSet<NodeId> = quantized_weights.keys().copied().collect();
     reject_non_float32(ops, &weight_nodes)?;

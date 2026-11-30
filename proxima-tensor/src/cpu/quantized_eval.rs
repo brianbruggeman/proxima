@@ -528,9 +528,44 @@ pub fn evaluate_quantized_named_with_config<'block>(
         &bind::LeafFormats,
     ) -> Result<Vec<BoundOp>, TensorError>,
 ) -> Result<Evaluated, TensorError> {
+    evaluate_quantized_named_with_shapes(
+        (program, symbols, None),
+        named,
+        outputs,
+        scratch,
+        expert_sources,
+        config,
+        binder,
+    )
+}
+
+/// [`evaluate_quantized_named_with_config`] for a caller that already holds the shapes inferred
+/// for `program` at `symbols` (the third of the first tuple): they are used instead of inferring
+/// again, which is only sound when they came from that exact program and those symbols.
+///
+/// # Errors
+/// As [`evaluate_quantized_named_with_config`].
+#[cfg(feature = "config")]
+pub fn evaluate_quantized_named_with_shapes<'block>(
+    request: (&[Op], &[u64], Option<shape::Shapes>),
+    named: &[(&str, QuantizedBlock<'block>)],
+    outputs: &[NodeId],
+    scratch: (&mut BufferPools, &mut Option<BTreeSet<NodeId>>),
+    expert_sources: Option<&BTreeMap<NodeId, ExpertSource<'_>>>,
+    config: &TensorExecutionConfig,
+    binder: impl FnMut(
+        &[Op],
+        &shape::Shapes,
+        &[NodeId],
+        StepOptions,
+        &bind::LeafFormats,
+    ) -> Result<Vec<BoundOp>, TensorError>,
+) -> Result<Evaluated, TensorError> {
+    let (program, symbols, inferred) = request;
     let blocks = resolve_named_blocks_with_experts(program, named, expert_sources)?;
-    evaluate_quantized_with_policy(
+    evaluate_quantized_with_shapes(
         (program, symbols, &blocks, outputs),
+        inferred,
         scratch,
         expert_sources,
         (
@@ -598,6 +633,32 @@ pub(super) fn evaluate_quantized_with_policy(
         Option<u64>,
         Option<NumericPolicy>,
     ),
+    binder: impl FnMut(
+        &[Op],
+        &shape::Shapes,
+        &[NodeId],
+        StepOptions,
+        &bind::LeafFormats,
+    ) -> Result<Vec<BoundOp>, TensorError>,
+) -> Result<Evaluated, TensorError> {
+    evaluate_quantized_with_shapes(inputs, None, scratch, expert_sources, options, binder)
+}
+
+/// [`evaluate_quantized_with_policy`] over shapes the caller already inferred for exactly
+/// `inputs`' program and symbols; `None` infers them here.
+pub(super) fn evaluate_quantized_with_shapes(
+    inputs: (&[Op], &[u64], &[QuantizedBlock<'_>], &[NodeId]),
+    inferred: Option<shape::Shapes>,
+    scratch: (&mut BufferPools, &mut Option<BTreeSet<NodeId>>),
+    expert_sources: Option<&BTreeMap<NodeId, ExpertSource<'_>>>,
+    options: (
+        Executes,
+        bool,
+        bool,
+        NumericPolicy,
+        Option<u64>,
+        Option<NumericPolicy>,
+    ),
     mut binder: impl FnMut(
         &[Op],
         &shape::Shapes,
@@ -620,7 +681,10 @@ pub(super) fn evaluate_quantized_with_policy(
     let setup_started = instrument::read_ticks();
     #[cfg(feature = "instrument")]
     let setup_alloc_guard = instrument::AllocSiteGuard::enter(instrument::AllocSite::Prepare);
-    let shapes = shape::infer(program, symbols)?;
+    let shapes = match inferred {
+        Some(shapes) => shapes,
+        None => shape::infer(program, symbols)?,
+    };
     if let Some(limit) = max_host_tensor_bytes {
         if expert_sources.is_some_and(|sources| !sources.is_empty()) {
             return Err(TensorError::NotLowerable {

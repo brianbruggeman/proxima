@@ -28,6 +28,8 @@ use core::cell::RefCell;
 use core::future::Future;
 
 use proxima_primitives::pipe::Pipe;
+#[cfg(feature = "instrument")]
+use proxima_telemetry::counter;
 
 use proxima_numeric::DType;
 use crate::error::TensorError;
@@ -715,6 +717,8 @@ pub(crate) fn fold_iteration_extents(
 /// Batch driver: `new` / `push` each expression / `finish`, over the whole
 /// program at once.
 pub fn infer(program: &[Op], symbols: &[u64]) -> Result<Shapes, TensorError> {
+    #[cfg(feature = "instrument")]
+    counter!(crate::instrument::SHAPE_INFER_CALLS, 1);
     let inference = ShapeTable::new(symbols);
     for expr in program {
         inference.push(expr)?;

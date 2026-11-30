@@ -180,6 +180,8 @@ impl Pipe for TensorTickSource {
     }
 }
 
+/// [`crate::shape::infer`] calls in this process: a plan that takes the entry's inferred shapes adds 0.
+pub static SHAPE_INFER_CALLS: Counter = Counter::new("proxima_tensor.shape_infer_calls");
 pub static BOUND_OPS: Counter = Counter::new("proxima_tensor.bound_ops");
 pub static MAC_OPS: Counter = Counter::new("proxima_tensor.mac_ops");
 pub static OPERAND_LOADS: Counter = Counter::new("proxima_tensor.operand_loads");

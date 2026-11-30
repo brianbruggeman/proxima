@@ -113,7 +113,7 @@ use proxima_tensor::bind::LeafFormats;
 use proxima_tensor::config::TensorExecutionConfig;
 #[cfg(feature = "cpu")]
 use proxima_tensor::cpu::{
-    BufferPools, StepOptions, cpu_tensor_reserved_bytes, evaluate_quantized_named_with_config,
+    BufferPools, StepOptions, cpu_tensor_reserved_bytes, evaluate_quantized_named_with_shapes,
 };
 #[cfg(any(
     feature = "cpu",
@@ -1185,7 +1185,7 @@ fn plan_cpu_configured(
             input_contract,
             bind_memo: None,
         }
-        .seeded(front),
+        .seeded(front, config.numeric),
     )))
 }
 
@@ -1790,7 +1790,7 @@ fn plan_cpu_named(
     } else {
         plan_named_cpu(program, symbols, named, outputs, numeric_policy)?
     };
-    Ok(Plan::Cpu(Box::new(plan.seeded(front))))
+    Ok(Plan::Cpu(Box::new(plan.seeded(front, numeric_policy))))
 }
 
 #[cfg(all(
@@ -2714,10 +2714,25 @@ impl CpuPlan {
     /// keys it, so the first execute binds nothing. Only a plan that binds through the memo takes
     /// it, and only a lowering of the plan's own program: a narrowed copy or a refused front
     /// leaves the memo empty and the first execute binds, as it always did.
-    fn seeded(mut self, front: Option<Front<'_>>) -> Self {
-        let (Some(config), Some((_, Ok((Cow::Borrowed(_), (bound, shapes, outputs, formats)))))) =
-            (&self.execution_config, front)
-        else {
+    ///
+    /// A step-plan (no execution config) hands the same lowering to its [`CpuStepPlan`]: the front
+    /// bound under `numeric_policy`, and the step takes it only when its own bind options equal
+    /// that; otherwise the step binds on its first execute.
+    fn seeded(mut self, front: Option<Front<'_>>, numeric_policy: NumericPolicy) -> Self {
+        let Some((_, Ok((Cow::Borrowed(_), (bound, shapes, outputs, formats))))) = front else {
+            return self;
+        };
+        let Some(config) = &self.execution_config else {
+            let options = StepOptions {
+                fuse_cached_attention: true,
+                allow_fusion: true,
+                numeric_policy,
+            };
+            let step = self.step;
+            self.step = step.with_bound(
+                &self.symbols,
+                (shapes, outputs, options, formats, bound.resolved),
+            );
             return self;
         };
         let options = StepOptions {
@@ -2771,6 +2786,7 @@ fn execute_plan_named_cpu(
 ) -> Result<Evaluated, BackendError> {
     let evaluated = if let Some(config) = &plan.execution_config {
         validate_input_contract(&plan.program, named, &plan.input_contract)?;
+        let inferred = plan.bind_memo.as_ref().map(|(shapes, ..)| shapes.clone());
         let memo = &mut plan.bind_memo;
         let memoized_binder = |program: &[Op],
                                shapes: &Shapes,
@@ -2779,9 +2795,8 @@ fn execute_plan_named_cpu(
                                formats: &LeafFormats| {
             memoized_cpu_bind(memo, program, shapes, outputs, options, formats)
         };
-        evaluate_quantized_named_with_config(
-            &plan.program,
-            &plan.symbols,
+        evaluate_quantized_named_with_shapes(
+            (&plan.program, &plan.symbols, inferred),
             named,
             &plan.outputs,
             (&mut plan.free_buffers, &mut plan.validated_weight_nodes),
@@ -3638,6 +3653,158 @@ mod tests {
         );
     }
 
+    #[cfg(all(feature = "cpu", feature = "instrument"))]
+    fn infers_during<R>(work: impl FnOnce() -> R) -> (R, u64) {
+        proxima_tensor::instrument::SHAPE_INFER_CALLS.scoped(work)
+    }
+
+    #[cfg(all(feature = "cpu", feature = "instrument"))]
+    #[test]
+    fn a_default_policy_cpu_plan_binds_and_infers_once_at_plan_and_never_at_execute() {
+        let (program, output) = rows_program();
+        let values = [1.0, 2.0];
+        let named = [("input", values.as_slice().into())];
+
+        let ((planned, plan_binds), plan_infers) = infers_during(|| {
+            crate::bind_plan::BIND_AND_LOWER_CALLS.scoped(|| {
+                super::plan_named(
+                    Engine::Cpu,
+                    None,
+                    &program,
+                    &[2],
+                    &named,
+                    &[output],
+                    proxima_numeric::NumericPolicy::default(),
+                )
+            })
+        });
+        let mut plan = planned.expect("plans the rows program under the default policy");
+        assert!(cpu_plan(&mut plan).execution_config.is_none());
+        let ((first, first_binds), first_infers) =
+            infers_during(|| execute_rows(&mut plan, &named));
+        let ((second, second_binds), second_infers) =
+            infers_during(|| execute_rows(&mut plan, &named));
+
+        assert_eq!(plan_binds, 1, "the entry's one lowering is the plan's only bind");
+        assert_eq!(plan_infers, 1, "the entry's one inference is the plan's only infer");
+        assert_eq!(
+            (first_binds, first_infers),
+            (0, 0),
+            "the first execute takes the entry's lowering and shapes"
+        );
+        assert_eq!(
+            (second_binds, second_infers),
+            (0, 0),
+            "the second execute reuses the retained step"
+        );
+        assert_eq!(first.root(), second.root());
+        assert_eq!(cpu_plan(&mut plan).step.binds(), 0, "the step never ran its own binder");
+    }
+
+    #[cfg(all(feature = "cpu", feature = "instrument"))]
+    #[test]
+    fn an_exact_activation_cpu_plan_takes_the_entrys_lowering_at_its_first_execute() {
+        let (program, output) = rows_program();
+        let values = [1.0, 2.0];
+        let named = [("input", values.as_slice().into())];
+
+        let ((planned, plan_binds), plan_infers) = infers_during(|| {
+            crate::bind_plan::BIND_AND_LOWER_CALLS.scoped(|| {
+                super::plan_named_exact(
+                    Engine::Cpu,
+                    None,
+                    &program,
+                    &[2],
+                    &named,
+                    &[output],
+                    proxima_numeric::NumericPolicy::default(),
+                )
+            })
+        });
+        let mut plan = planned.expect("plans the rows program with exact activations");
+        assert!(cpu_plan(&mut plan).exact_activations);
+        let ((_, first_binds), first_infers) = infers_during(|| execute_rows(&mut plan, &named));
+
+        assert_eq!((plan_binds, plan_infers), (1, 1));
+        assert_eq!((first_binds, first_infers), (0, 0));
+    }
+
+    #[cfg(all(feature = "cpu", feature = "instrument"))]
+    #[test]
+    fn a_seeded_cpu_plan_at_new_symbols_binds_and_infers_again() {
+        let (program, output) = rows_program();
+        let two = [1.0, 2.0];
+        let three = [3.0, 4.0, 5.0];
+        let named_two = [("input", two.as_slice().into())];
+        let named_three = [("input", three.as_slice().into())];
+        let mut plan = super::plan_named(
+            Engine::Cpu,
+            None,
+            &program,
+            &[2],
+            &named_two,
+            &[output],
+            proxima_numeric::NumericPolicy::default(),
+        )
+        .expect("plans the rows program under the default policy");
+        set_rows(&mut plan, 3);
+
+        let ((moved, binds), infers) = infers_during(|| execute_rows(&mut plan, &named_three));
+
+        let mut fresh = super::plan_named(
+            Engine::Cpu,
+            None,
+            &program,
+            &[3],
+            &named_three,
+            &[output],
+            proxima_numeric::NumericPolicy::default(),
+        )
+        .expect("plans the rows program at three rows");
+        let (expected, _) = execute_rows(&mut fresh, &named_three);
+        assert!(binds >= 1, "the seed was lowered at two rows and must not serve three: {binds}");
+        assert!(infers >= 1, "the seed's shapes are two rows' shapes: {infers}");
+        assert_eq!(moved.root(), expected.root());
+    }
+
+    #[cfg(all(feature = "cpu", feature = "instrument"))]
+    #[test]
+    fn a_refit_cpu_plan_infers_the_new_symbols_and_matches_a_fresh_plan() {
+        let (program, output) = rows_program();
+        let two = [1.0, 2.0];
+        let three = [3.0, 4.0, 5.0];
+        let named_two = [("input", two.as_slice().into())];
+        let named_three = [("input", three.as_slice().into())];
+        let mut plan = super::plan_named(
+            Engine::Cpu,
+            None,
+            &program,
+            &[2],
+            &named_two,
+            &[output],
+            proxima_numeric::NumericPolicy::default(),
+        )
+        .expect("plans the rows program under the default policy");
+        execute_rows(&mut plan, &named_two);
+        assert!(super::refit_cpu_symbols(&mut plan, &[3]));
+
+        let ((refit, _binds), infers) = infers_during(|| execute_rows(&mut plan, &named_three));
+
+        let mut fresh = super::plan_named(
+            Engine::Cpu,
+            None,
+            &program,
+            &[3],
+            &named_three,
+            &[output],
+            proxima_numeric::NumericPolicy::default(),
+        )
+        .expect("plans the rows program at three rows");
+        let (expected, _) = execute_rows(&mut fresh, &named_three);
+        assert_eq!(infers, 1, "the refit infers the new symbols once");
+        assert_eq!(refit.root(), expected.root());
+    }
+
     #[cfg(feature = "cpu")]
     fn rows_program() -> (Vec<Op>, NodeId) {
         let format = NumericFormat::default()
@@ -3696,7 +3863,9 @@ mod tests {
 
     #[cfg(feature = "cpu")]
     fn set_rows(plan: &mut super::Plan, rows: u64) {
-        cpu_plan(plan).symbols = vec![rows];
+        let cpu = cpu_plan(plan);
+        cpu.symbols = vec![rows];
+        cpu.bind_memo = None;
     }
 
     // a match, not let-else: with only the Cpu variant compiled the fallback arm is cfg'd out instead of irrefutable.
