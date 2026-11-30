@@ -87,9 +87,10 @@ pub use proxima_numeric::lane_run::LaneRun;
 use proxima_numeric::{DType, NumericPolicy, NumericRewrite, admit};
 #[cfg(test)]
 use proxima_tensor::StepArg;
+#[cfg(test)]
+use proxima_tensor::{Layout, Lookup};
 use proxima_tensor::{
-    BoundOp, BoundOpKind, BoundOperand, ComposedBody, Keep, Layout, Lookup, NodeId, ReduceInit,
-    ScalarOp,
+    BoundOp, BoundOpKind, BoundOperand, ComposedBody, Keep, NodeId, ReduceInit, ScalarOp,
 };
 #[cfg(feature = "metal-tiled-gemm")]
 use proxima_tensor::{

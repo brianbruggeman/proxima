@@ -505,6 +505,7 @@ pub(crate) fn round_zero_reduce_bound(resolved: &BoundOp) -> BoundOp {
         reduce_admits_tree: resolved.reduce_admits_tree,
         reduce_folds_as_tree: resolved.reduce_folds_as_tree,
         reduce_width: resolved.reduce_width,
+        reduce_unit_stride: resolved.reduce_unit_stride,
         ..BoundOp::new(
             resolved.node,
             resolved.dtype,

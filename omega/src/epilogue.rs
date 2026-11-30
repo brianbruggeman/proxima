@@ -19,8 +19,8 @@ use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 
-use proxima_tensor::{BoundOperand, ComposedBody, ScalarOp, StepArg};
 use proxima_tensor::{BoundOp, BoundOpKind};
+use proxima_tensor::{BoundOperand, ComposedBody, Layout, Lookup, ScalarOp, StepArg};
 
 use crate::lowering::Codec;
 
@@ -120,6 +120,56 @@ pub(crate) fn index32_reach_fits(reach: u64) -> bool {
     reach <= INDEX32_REACH_LIMIT
 }
 
+pub(crate) fn layout_reach(layout: &Layout, extents: &[u64]) -> Option<u64> {
+    layout.strides.iter().zip(extents).try_fold(
+        layout.base.unsigned_abs(),
+        |reach, (stride, extent)| {
+            reach.checked_add(
+                extent
+                    .saturating_sub(1)
+                    .checked_mul(stride.unsigned_abs())?,
+            )
+        },
+    )
+}
+
+pub(crate) fn gathered_reach(
+    layout: &Layout,
+    lookup: Option<&Lookup>,
+    extents: &[u64],
+) -> Option<u64> {
+    let direct = layout_reach(layout, extents)?;
+    let Some(lookup) = lookup else {
+        return Some(direct);
+    };
+    let fetched = lookup
+        .extent
+        .saturating_sub(1)
+        .checked_mul(lookup.element_stride.unsigned_abs())?;
+    let index_reach = layout_reach(&lookup.index_layout, extents)?;
+    direct.checked_add(fetched)?.checked_add(index_reach)
+}
+
+pub(crate) fn operand_reaches(resolved: &BoundOp) -> Vec<Option<u64>> {
+    let mut reaches: Vec<Option<u64>> = resolved
+        .operands()
+        .iter()
+        .map(|(_, layout, lookup, _)| gathered_reach(layout, lookup.as_ref(), &resolved.extents))
+        .collect();
+    if let BoundOpKind::Reduce {
+        out_layout,
+        epilogue_operands,
+        ..
+    } = &resolved.kind
+    {
+        reaches.push(layout_reach(out_layout, &resolved.extents));
+        reaches.extend(epilogue_operands.iter().map(|(_, layout, lookup, _)| {
+            gathered_reach(layout, lookup.as_ref(), &resolved.extents)
+        }));
+    }
+    reaches
+}
+
 /// Lanes a cooperating block gives one reduction: a power of two sized so each lane folds
 /// about `elements_per_lane` elements serially, held between the backend's `simd_width` and
 /// its `cap`.
@@ -183,31 +233,37 @@ mod tests {
         (NodeId(0), layout, lookup, None)
     }
 
-        #[test]
+    #[test]
     fn a_hidden_width_row_takes_the_next_power_of_two_of_a_quarter() {
         assert_eq!(reduce_block_width(1536, 4, 32, 1024), 512);
         assert_eq!(reduce_block_width(4096, 4, 32, 1024), 1024);
     }
 
-        #[test]
+    #[test]
     fn a_short_row_is_held_to_one_simd_group() {
         assert_eq!(reduce_block_width(7, 4, 32, 1024), 32);
         assert_eq!(reduce_block_width(0, 4, 32, 1024), 32);
     }
 
-        #[test]
+    #[test]
     fn a_long_row_is_held_to_the_cap() {
         assert_eq!(reduce_block_width(1 << 20, 4, 32, 256), 256);
     }
 
     #[test]
     fn a_stride_zero_operand_is_loop_invariant() {
-        assert!(epilogue_operand_is_loop_invariant(&operand(&[0, 0], None), &[1]));
+        assert!(epilogue_operand_is_loop_invariant(
+            &operand(&[0, 0], None),
+            &[1]
+        ));
     }
 
     #[test]
     fn an_operand_striding_along_the_reduce_axis_is_not_invariant() {
-        assert!(!epilogue_operand_is_loop_invariant(&operand(&[0, 1], None), &[1]));
+        assert!(!epilogue_operand_is_loop_invariant(
+            &operand(&[0, 1], None),
+            &[1]
+        ));
     }
 
     #[test]
@@ -222,7 +278,10 @@ mod tests {
             element_stride: 1,
             extent: 4,
         };
-        assert!(!epilogue_operand_is_loop_invariant(&operand(&[0, 0], Some(lookup)), &[1]));
+        assert!(!epilogue_operand_is_loop_invariant(
+            &operand(&[0, 0], Some(lookup)),
+            &[1]
+        ));
     }
 
     #[test]

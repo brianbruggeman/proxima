@@ -3878,13 +3878,16 @@ fn push_cooperative_reduce_body(
             source.push_str("    }\n    if (!contiguous) {\n");
         }
     }
-    let unit_fold = (block_reduce || !packed_chunked)
-        && reduce_rank == 1
-        && gather_count(resolved) == 0
-        && index32_reach_fits(resolved.extents[reduce_dims[0] as usize]);
+    let unit_fold = resolved.reduce_unit_stride
+        && (block_reduce || !packed_chunked)
+        && gather_count(resolved) == 0;
     let generic_fold = !lane_major && !block_reduce && !unit_fold && !packed_chunked;
     if generic_fold {
-        let lanes = u32::try_from(wave).unwrap_or(u32::MAX);
+        let lanes = u32::try_from(wave).map_err(|_| EmitError::GridExceedsThreadIndex {
+            node: resolved.node,
+            threads: wave,
+            limit: u64::from(u32::MAX),
+        })?;
         crate::render::lane_fold(
             &Cuda { target },
             source,
@@ -4046,10 +4049,9 @@ fn push_cooperative_reduce_body(
             source.push_str(&format!("    full_coord[{dim}] = output_coord[{index}];\n"));
         }
         let unit_epilogue = block_reduce
-            && reduce_rank == 1
+            && resolved.reduce_unit_stride
             && gather_count(resolved) == 0
-            && !reduce_epilogue_is_identity(epilogue_body, epilogue_operands)
-            && index32_reach_fits(resolved.extents[reduce_dims[0] as usize]);
+            && !reduce_epilogue_is_identity(epilogue_body, epilogue_operands);
         let hoisted = (reduce_rank > 0
             && !reduce_epilogue_is_identity(epilogue_body, epilogue_operands))
         .then(|| {

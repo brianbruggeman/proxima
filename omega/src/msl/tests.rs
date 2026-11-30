@@ -6261,6 +6261,15 @@ pub(crate) fn single_axis_sum_op(reduce_len: u32) -> BoundOp {
 }
 
 pub(crate) fn rowwise_sum_op(outputs: u32, reduce_len: u32) -> BoundOp {
+    sum_op_keeping(outputs, reduce_len, &[0])
+}
+
+/// A sum over both axes of an `[rows, cols]` input: one output, two reduced axes.
+pub(crate) fn plane_sum_op(rows: u32, cols: u32) -> BoundOp {
+    sum_op_keeping(rows, cols, &[])
+}
+
+fn sum_op_keeping(outputs: u32, reduce_len: u32, kept: &[u16]) -> BoundOp {
     let mut program = Vec::new();
     let source = append(
         &mut program,
@@ -6278,7 +6287,7 @@ pub(crate) fn rowwise_sum_op(outputs: u32, reduce_len: u32) -> BoundOp {
             init: ReduceInit::Zero,
             operand: source,
             in_map: IndexMap::Affine(map::projection(2, &[0, 1])),
-            out_map: IndexMap::Affine(map::projection(2, &[0])),
+            out_map: IndexMap::Affine(map::projection(2, kept)),
             keep: Keep::Reduce,
             name: None,
         }),

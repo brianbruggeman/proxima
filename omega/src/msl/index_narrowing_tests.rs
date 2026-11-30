@@ -1,5 +1,5 @@
 #[cfg(feature = "metal-grouped-gemm")]
-use crate::epilogue::index32_reach_fits;
+use crate::epilogue::{gathered_reach, index32_reach_fits};
 use crate::fixture_format::reading_packed;
 
 use super::tests::embedding_lookup_op;

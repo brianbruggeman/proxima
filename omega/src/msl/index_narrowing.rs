@@ -1,6 +1,6 @@
 use super::*;
 
-use crate::epilogue::{INDEX32_REACH_LIMIT, index32_reach_fits};
+use crate::epilogue::{INDEX32_REACH_LIMIT, gathered_reach, index32_reach_fits, operand_reaches};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum IndexFamily {
@@ -26,7 +26,8 @@ pub(super) fn index_family(
             epilogue_operands,
             ..
         } => {
-            if tiled_gemm_block(resolved, quantized, *reduce_op, *init, output_axes, knobs).is_some()
+            if tiled_gemm_block(resolved, quantized, *reduce_op, *init, output_axes, knobs)
+                .is_some()
                 || dense_batched_gemm_block(
                     resolved,
                     quantized,
@@ -48,8 +49,10 @@ pub(super) fn index_family(
             (unpacked && !epilogue_operands.is_empty() && gather_count(resolved) == 0)
                 .then_some(IndexFamily::Body)
         }
-        BoundOpKind::CachedAttention { .. } => row_tiled_form(resolved, numeric_policy, row_schedule)
-            .map(|_| IndexFamily::RowTiledAttention),
+        BoundOpKind::CachedAttention { .. } => {
+            row_tiled_form(resolved, numeric_policy, row_schedule)
+                .map(|_| IndexFamily::RowTiledAttention)
+        }
         BoundOpKind::Elementwise { .. } => {
             let gathered = gather_count(resolved) > 0;
             match (gathered, quantized.iter().all(Option::is_none)) {
@@ -89,60 +92,11 @@ pub(super) fn index_family_fits(
         IndexFamily::Body => body_reach_fits(resolved),
         IndexFamily::ExpertPrologue => output_total_fits_u32(resolved),
         IndexFamily::BlockDecode => block_decode_reach_fits(resolved, quantized),
-        IndexFamily::RowTiledAttention => {
-            row_tiled_form(resolved, numeric_policy, row_schedule).is_some_and(|(rows, splits)| {
+        IndexFamily::RowTiledAttention => row_tiled_form(resolved, numeric_policy, row_schedule)
+            .is_some_and(|(rows, splits)| {
                 row_tiled_attention_reach_fits(&resolved.kind, rows, splits)
-            })
-        }
-    }
-}
-
-fn layout_reach(layout: &Layout, extents: &[u64]) -> Option<u64> {
-    layout.strides.iter().zip(extents).try_fold(
-        layout.base.unsigned_abs(),
-        |reach, (stride, extent)| {
-            reach.checked_add(
-                extent
-                    .saturating_sub(1)
-                    .checked_mul(stride.unsigned_abs())?,
-            )
-        },
-    )
-}
-
-pub(super) fn gathered_reach(layout: &Layout, lookup: Option<&Lookup>, extents: &[u64]) -> Option<u64> {
-    let direct = layout_reach(layout, extents)?;
-    let Some(lookup) = lookup else {
-        return Some(direct);
-    };
-    let fetched = lookup
-        .extent
-        .saturating_sub(1)
-        .checked_mul(lookup.element_stride.unsigned_abs())?;
-    let index_reach = layout_reach(&lookup.index_layout, extents)?;
-    direct.checked_add(fetched)?.checked_add(index_reach)
-}
-
-fn operand_reaches(resolved: &BoundOp) -> Vec<Option<u64>> {
-    let mut reaches: Vec<Option<u64>> = resolved
-        .operands()
-        .iter()
-        .map(|(_, layout, lookup, _)| gathered_reach(layout, lookup.as_ref(), &resolved.extents))
-        .collect();
-    if let BoundOpKind::Reduce {
-        out_layout,
-        epilogue_operands,
-        ..
-    } = &resolved.kind
-    {
-        reaches.push(layout_reach(out_layout, &resolved.extents));
-        reaches.extend(
-            epilogue_operands.iter().map(|(_, layout, lookup, _)| {
-                gathered_reach(layout, lookup.as_ref(), &resolved.extents)
             }),
-        );
     }
-    reaches
 }
 
 pub(super) fn body_reach_fits(resolved: &BoundOp) -> bool {
@@ -188,17 +142,23 @@ fn tiled_gemm_reach_fits(
         && packed_byte_reach_fits(&reaches, quantized, knobs)
 }
 
-fn packed_byte_reach_fits(reaches: &[Option<u64>], quantized: &[Option<Codec>], knobs: &EmitKnobs) -> bool {
+fn packed_byte_reach_fits(
+    reaches: &[Option<u64>],
+    quantized: &[Option<Codec>],
+    knobs: &EmitKnobs,
+) -> bool {
     quantized
         .iter()
         .zip(reaches)
         .all(|(codec, reach)| match (codec, reach) {
             (None, _) => true,
-            (Some(codec), Some(reach)) => tiled_decode(*codec).filter(|_| scalar_weight_admitted(*codec, knobs)).is_some_and(|decode| {
-                (reach / decode.block_elements + 1)
-                    .checked_mul(decode.block_bytes)
-                    .is_some_and(index32_reach_fits)
-            }),
+            (Some(codec), Some(reach)) => tiled_decode(*codec)
+                .filter(|_| scalar_weight_admitted(*codec, knobs))
+                .is_some_and(|decode| {
+                    (reach / decode.block_elements + 1)
+                        .checked_mul(decode.block_bytes)
+                        .is_some_and(index32_reach_fits)
+                }),
             (Some(_), None) => false,
         })
 }
@@ -434,7 +394,10 @@ fn packed_read_split(after_off: &str, is_base: bool) -> Option<(usize, String)> 
     let size = &after_times[..size_len];
     after_times[size_len..].strip_prefix("u)")?;
     let consumed = head + " * ".len() + size_len + "u)".len();
-    Some((consumed, format!("((ulong)((uint)(off{name}) / {divisor}u) * {size}u)")))
+    Some((
+        consumed,
+        format!("((ulong)((uint)(off{name}) / {divisor}u) * {size}u)"),
+    ))
 }
 
 pub(super) fn apply_index_family(family: IndexFamily, source: String) -> String {
@@ -486,13 +449,21 @@ fn row_tiled_form(
 /// (`cached_lower == i64::MIN`) is rendered as `-i32::MAX`, which no row
 /// arithmetic subtracts from, so it adds nothing to the bound.
 #[cfg(feature = "metal-attn-split-rows")]
-fn row_tiled_attention_reach_fits(kind: &BoundOpKind, rows_per_threadgroup: u64, splits: u64) -> bool {
+fn row_tiled_attention_reach_fits(
+    kind: &BoundOpKind,
+    rows_per_threadgroup: u64,
+    splits: u64,
+) -> bool {
     row_tiled_attention_reaches(kind, rows_per_threadgroup, splits)
         .is_some_and(|reaches| reaches.into_iter().all(index32_reach_fits))
 }
 
 #[cfg(not(feature = "metal-attn-split-rows"))]
-fn row_tiled_attention_reach_fits(_kind: &BoundOpKind, _rows_per_threadgroup: u64, _splits: u64) -> bool {
+fn row_tiled_attention_reach_fits(
+    _kind: &BoundOpKind,
+    _rows_per_threadgroup: u64,
+    _splits: u64,
+) -> bool {
     false
 }
 

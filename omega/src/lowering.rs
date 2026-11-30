@@ -20,7 +20,9 @@ use proxima_tensor::{
     is_int8_run_layout, is_product_of, unit_batched_product_contraction,
 };
 
-use crate::epilogue::{broadcast_reduce_takes_block, reduce_block_width};
+use crate::epilogue::{
+    broadcast_reduce_takes_block, index32_reach_fits, operand_reaches, reduce_block_width,
+};
 use crate::msl::Q4K_BLOCK_ELEMENTS;
 use crate::msl::layout_render::{hardware_stage_type, hardware_type, one_element_float_layout};
 
@@ -192,6 +194,7 @@ pub fn lower(ops: &mut [BoundOp], policy: NumericPolicy, executes: &Executes) {
         op.reduce_admits_tree = admits;
         op.reduce_folds_as_tree = admits && granted && tree_width_admits(limits.as_ref());
         op.reduce_width = reduce_width(op, executes, admits);
+        op.reduce_unit_stride = reduce_unit_stride(op);
         let staged = staged_matvec_schedule(op, policy, executes);
         op.staged_matvec_rows = staged.map(|(rows, _, _)| rows);
         op.staged_matvec_in_group_memory = staged.is_some_and(|(_, in_group, _)| in_group);
@@ -244,6 +247,19 @@ fn reduce_width(op: &BoundOp, executes: &Executes, admits: bool) -> Option<u32> 
         .product();
     let width = reduce_block_width(total, u64::from(per_lane), u64::from(wave), u64::from(cap));
     u32::try_from(width).ok()
+}
+
+/// Whether an admitted cooperative reduce folds exactly one axis and every operand it touches
+/// (gathered ones through their lookup) reaches no further than a 32-bit index addresses.
+fn reduce_unit_stride(op: &BoundOp) -> bool {
+    let BoundOpKind::Reduce { output_axes, .. } = &op.kind else {
+        return false;
+    };
+    op.reduce_width.is_some()
+        && reduction_dims(op, output_axes).len() == 1
+        && operand_reaches(op)
+            .iter()
+            .all(|reach| reach.is_some_and(index32_reach_fits))
 }
 
 /// Writes `reduce_static_extents` and `reduce_static_unrolled` onto a seeded, ungathered `Reduce`
@@ -1054,7 +1070,12 @@ pub(crate) fn k_split_for(units: u64, lanes: u64, max: u64) -> u64 {
 /// body is exactly `scratch[weight] * scratch[other]`, no other steps. A deferred scale or min
 /// (`sum_j (scale*code_j - min)*act_j == scale*sum(code_j*act_j) - min*sum(act_j)`) holds only
 /// then; `Multiply`/`Maximum`/`Minimum` reduces and fused bodies with extra `ScalarOp`s break it.
-pub(crate) fn is_plain_product_reduce(resolved: &BoundOp, reduce_op: ScalarOp, weight: usize, other: usize) -> bool {
+pub(crate) fn is_plain_product_reduce(
+    resolved: &BoundOp,
+    reduce_op: ScalarOp,
+    weight: usize,
+    other: usize,
+) -> bool {
     if reduce_op != ScalarOp::Add {
         return false;
     }
@@ -1079,10 +1100,17 @@ pub(crate) mod tests {
     #[case::two_sweeps_with_max_one(64, 1, 1)]
     #[case::four_sweeps_with_max_one(128, 1, 1)]
     #[case::router_with_max_one(256, 1, 1)]
-    async fn k_split_for_holds_units_over_lanes_to_a_power_of_two(#[case] units: u64, #[case] max: u64, #[case] expected: u64) {
+    async fn k_split_for_holds_units_over_lanes_to_a_power_of_two(
+        #[case] units: u64,
+        #[case] max: u64,
+        #[case] expected: u64,
+    ) {
         let split = k_split_for(units, 32, max);
 
-        assert_eq!(split, expected, "{units} units over 32 lanes with max {max}");
+        assert_eq!(
+            split, expected,
+            "{units} units over 32 lanes with max {max}"
+        );
     }
 
     fn policy_from_bits(bits: u8) -> NumericPolicy {
@@ -1401,8 +1429,8 @@ pub(crate) mod tests {
 
         use crate::lowering::{lower, reduce_shape_is_cooperative};
         use crate::msl::tests::{
-            elementwise_tanh_op, matmul_op_with_reduce, rowwise_sum_op, selection_folded_matmul_op,
-            single_axis_sum_op,
+            elementwise_tanh_op, gathered_matmul_op, matmul_op_with_reduce, plane_sum_op,
+            rowwise_sum_op, selection_folded_matmul_op, single_axis_sum_op,
         };
 
         fn metal_facts() -> Executes {
@@ -1691,6 +1719,59 @@ pub(crate) mod tests {
                 assert!(bound.reduce_admits_tree);
                 assert!(!bound.reduce_folds_as_tree);
             }
+        }
+
+        #[test]
+        fn lower_writes_unit_stride_only_for_a_one_axis_cooperative_reduce_within_32_bit_reach() {
+            let relaxed = NumericPolicy::llama_relaxed();
+            let serial_policy = NumericPolicy::default();
+            let metal_wide = metal_facts()
+                .with_wave_width(Some(32))
+                .with_reduce_widening(Some(4), Some(256), Some(1024));
+            let table: [(&str, BoundOp, NumericPolicy, bool); 5] = [
+                (
+                    "rank-1 matvec row of 4096",
+                    single_axis_sum_op(4096),
+                    relaxed,
+                    true,
+                ),
+                (
+                    "rank-2 reduce folds two axes",
+                    plane_sum_op(64, 4096),
+                    relaxed,
+                    false,
+                ),
+                (
+                    "gathered expert projection in reach",
+                    gathered_matmul_op(8, 16, 2048, 4096),
+                    relaxed,
+                    true,
+                ),
+                (
+                    "operand reach past 2^30",
+                    single_axis_sum_op(1 << 31),
+                    relaxed,
+                    false,
+                ),
+                (
+                    "serial policy keeps the width and the walk",
+                    single_axis_sum_op(4096),
+                    serial_policy,
+                    true,
+                ),
+            ];
+            for (name, op, policy, expected) in table {
+                let bound = lowered(op, policy, &metal_wide);
+                assert_eq!(bound.reduce_unit_stride, expected, "{name}");
+            }
+        }
+
+        #[test]
+        fn lower_writes_no_unit_stride_where_no_cooperative_width_exists() {
+            let relaxed = NumericPolicy::llama_relaxed();
+            let bound = lowered(single_axis_sum_op(4096), relaxed, &metal_facts());
+            assert_eq!(bound.reduce_width, None);
+            assert!(!bound.reduce_unit_stride);
         }
 
         #[test]
