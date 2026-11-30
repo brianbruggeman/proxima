@@ -205,7 +205,109 @@ pub fn lower(ops: &mut [BoundOp], policy: NumericPolicy, executes: &Executes) {
         op.packed_row_k_split = k_split;
         op.packed_row_k_split_rows = k_split_rows;
         op.packed_row_lane_run_bytes = lane_run_bytes;
+        write_elementwise_plan(op, executes);
     }
+}
+
+/// Whether `layout` reads element `gid` at `base + gid`: a non-negative base and strides that are
+/// the row-major strides of `extents`, so the kernel needs no decoded coordinate for it.
+pub(crate) fn dense_layout(layout: &Layout, extents: &[u64]) -> bool {
+    if layout.base < 0 || layout.strides.len() != extents.len() {
+        return false;
+    }
+    let mut expected_stride = 1_i64;
+    for (extent, stride) in extents.iter().zip(layout.strides.iter()).rev() {
+        if *stride != expected_stride {
+            return false;
+        }
+        expected_stride = expected_stride.saturating_mul(*extent as i64);
+    }
+    true
+}
+
+/// The axes an elementwise kernel decodes its thread index into: every axis when an operand
+/// gathers (the fetch reads every coordinate), else the axes a non-dense operand strides over,
+/// leaving out extent-1 axes.
+fn elementwise_decoded_axes(op: &BoundOp) -> Vec<usize> {
+    let mut axes: Vec<usize> = if gather_count(op) > 0 {
+        (0..op.extents.len()).collect()
+    } else {
+        op.operands()
+            .iter()
+            .filter(|(_, layout, _, _)| !dense_layout(layout, &op.extents))
+            .flat_map(|(_, layout, _, _)| {
+                layout
+                    .strides
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(axis, stride)| (*stride != 0).then_some(axis))
+            })
+            .filter(|&axis| op.extents.get(axis) != Some(&1))
+            .collect()
+    };
+    axes.sort_unstable();
+    axes.dedup();
+    axes
+}
+
+/// Whether the decode walks the axes by reciprocal multiply: there is an axis to decode and the
+/// grid sits inside the device's `[min, max]` element window; a device stating no window never does.
+fn elementwise_reciprocal_walk(total: u64, decoded: &[usize], executes: &Executes) -> bool {
+    match (
+        executes.elementwise_reciprocal_min,
+        executes.elementwise_reciprocal_max,
+    ) {
+        (Some(min), Some(max)) => !decoded.is_empty() && (min..=max).contains(&total),
+        _ => false,
+    }
+}
+
+/// The coordinate width the grid decodes in: the device's narrow width while every element index
+/// fits it, else eight bytes.
+fn elementwise_coordinate_width(total: u64, narrow: u8) -> u8 {
+    let capacity = 1_u128
+        .checked_shl(u32::from(narrow) * 8)
+        .unwrap_or(u128::MAX);
+    if u128::from(total) < capacity {
+        narrow
+    } else {
+        8
+    }
+}
+
+/// Writes the elementwise plan (`elementwise_decoded_axes`, `elementwise_dense_operands`,
+/// `elementwise_coordinate_bytes`, `elementwise_divmod_reciprocal`) onto an `Elementwise` or
+/// `ElementwiseTwin` op when the device states a coordinate width; any other op, and a device that
+/// states none, leaves the op unplanned.
+fn write_elementwise_plan(op: &mut BoundOp, executes: &Executes) {
+    op.elementwise_decoded_axes = None;
+    op.elementwise_dense_operands = Vec::new();
+    op.elementwise_coordinate_bytes = None;
+    op.elementwise_divmod_reciprocal = false;
+    let planned = matches!(
+        op.kind,
+        BoundOpKind::Elementwise { .. } | BoundOpKind::ElementwiseTwin { .. }
+    );
+    let Some(narrow) = executes.elementwise_coordinate_bytes.filter(|_| planned) else {
+        return;
+    };
+    let decoded = elementwise_decoded_axes(op);
+    let Ok(axes) = decoded
+        .iter()
+        .map(|&axis| u16::try_from(axis))
+        .collect::<Result<Vec<u16>, _>>()
+    else {
+        return;
+    };
+    let total: u64 = op.extents.iter().product();
+    op.elementwise_dense_operands = op
+        .operands()
+        .iter()
+        .map(|(_, layout, _, _)| dense_layout(layout, &op.extents))
+        .collect();
+    op.elementwise_coordinate_bytes = Some(elementwise_coordinate_width(total, narrow));
+    op.elementwise_divmod_reciprocal = elementwise_reciprocal_walk(total, &decoded, executes);
+    op.elementwise_decoded_axes = Some(axes);
 }
 
 /// The weight slot and format of a two-operand `Reduce` with exactly one packed operand.
@@ -842,7 +944,7 @@ pub(crate) fn is_plain_product_reduce(resolved: &BoundOp, reduce_op: ScalarOp, w
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use proxima_numeric::{NumericPolicy, NumericRewrite, admit};
 
     use super::k_split_for;
@@ -1470,6 +1572,147 @@ mod tests {
                 assert!(bound.reduce_admits_tree);
                 assert!(!bound.reduce_folds_as_tree);
             }
+        }
+    }
+
+    pub(crate) mod elementwise_plan {
+        use alloc::vec;
+        use alloc::vec::Vec;
+
+        use proxima_numeric::NumericPolicy;
+        use proxima_tensor::{BoundOp, BoundOpKind, Executes, Layout};
+
+        use super::super::{
+            dense_layout, elementwise_coordinate_width, elementwise_reciprocal_walk, gather_count,
+            lower,
+        };
+        use crate::msl::executes;
+
+        const REFERENCE_RECIPROCAL_MAX: u64 = 1 << 22;
+
+        fn reference_axes(op: &BoundOp) -> Vec<usize> {
+            let mut axes: Vec<usize> = if gather_count(op) > 0 {
+                (0..op.extents.len()).collect()
+            } else {
+                op.operands()
+                    .iter()
+                    .filter(|(_, layout, _, _)| !dense_layout(layout, &op.extents))
+                    .flat_map(|(_, layout, _, _)| {
+                        layout
+                            .strides
+                            .iter()
+                            .enumerate()
+                            .filter_map(|(axis, stride)| (*stride != 0).then_some(axis))
+                    })
+                    .filter(|&axis| op.extents.get(axis) != Some(&1))
+                    .collect()
+            };
+            axes.sort_unstable();
+            axes.dedup();
+            axes
+        }
+
+        fn lowered_under(op: &BoundOp, facts: &Executes) -> BoundOp {
+            let mut ops = [op.clone()];
+            lower(&mut ops, NumericPolicy::default(), facts);
+            let [lowered] = ops;
+            lowered
+        }
+
+        /// Lowers `op` under Metal's facts and asserts the four fields equal what Metal's own
+        /// helpers decided before the decision moved, then asserts every other backend's facts
+        /// leave them at their defaults. Returns 1 for a planned elementwise op, else 0.
+        pub(crate) fn assert_plan_matches_the_metal_reference(op: &BoundOp) -> usize {
+            let planned = matches!(
+                op.kind,
+                BoundOpKind::Elementwise { .. } | BoundOpKind::ElementwiseTwin { .. }
+            );
+            let metal = lowered_under(op, &executes());
+            if planned {
+                let axes = reference_axes(op);
+                let total: u64 = op.extents.iter().product();
+                let reciprocal = !axes.is_empty()
+                    && (crate::sized::ELEMENTWISE_RECIPROCAL_MIN_ELEMENTS
+                        ..=REFERENCE_RECIPROCAL_MAX)
+                        .contains(&total);
+                let dense: Vec<bool> = op
+                    .operands()
+                    .iter()
+                    .map(|(_, layout, _, _)| dense_layout(layout, &op.extents))
+                    .collect();
+                let expected_axes: Vec<u16> = axes.iter().map(|&axis| axis as u16).collect();
+                assert_eq!(metal.elementwise_decoded_axes, Some(expected_axes));
+                assert_eq!(metal.elementwise_dense_operands, dense);
+                assert_eq!(
+                    metal.elementwise_coordinate_bytes,
+                    Some(if total <= u64::from(u32::MAX) { 4 } else { 8 })
+                );
+                assert_eq!(metal.elementwise_divmod_reciprocal, reciprocal);
+            } else {
+                assert_eq!(metal.elementwise_decoded_axes, None);
+                assert!(metal.elementwise_dense_operands.is_empty());
+                assert_eq!(metal.elementwise_coordinate_bytes, None);
+                assert!(!metal.elementwise_divmod_reciprocal);
+            }
+            for facts in [Executes::CPU, Executes::BASE] {
+                let other = lowered_under(op, &facts);
+                assert_eq!(other.elementwise_decoded_axes, None);
+                assert!(other.elementwise_dense_operands.is_empty());
+                assert_eq!(other.elementwise_coordinate_bytes, None);
+                assert!(!other.elementwise_divmod_reciprocal);
+            }
+            usize::from(planned)
+        }
+
+        #[test]
+        fn the_reciprocal_walk_is_planned_exactly_inside_the_devices_window() {
+            let facts = executes();
+            let min = facts
+                .elementwise_reciprocal_min
+                .expect("metal states a minimum");
+            let max = facts
+                .elementwise_reciprocal_max
+                .expect("metal states a maximum");
+
+            let table = [(min - 1, false), (min, true), (max, true), (max + 1, false)];
+
+            for (total, expected) in table {
+                assert_eq!(elementwise_reciprocal_walk(total, &[0], &facts), expected);
+            }
+            assert!(
+                !elementwise_reciprocal_walk(min, &[], &facts),
+                "rank 0 decodes nothing"
+            );
+            assert!(!elementwise_reciprocal_walk(min, &[0], &Executes::CPU));
+            assert!(!elementwise_reciprocal_walk(min, &[0], &Executes::BASE));
+        }
+
+        #[test]
+        fn the_coordinate_widens_to_eight_bytes_past_the_narrow_width() {
+            let narrow = u64::from(u32::MAX);
+
+            let widths = vec![
+                elementwise_coordinate_width(0, 4),
+                elementwise_coordinate_width(narrow, 4),
+                elementwise_coordinate_width(narrow + 1, 4),
+            ];
+
+            assert_eq!(widths, vec![4, 4, 8]);
+        }
+
+        #[test]
+        fn a_dense_layout_reads_row_major_and_a_broadcast_does_not() {
+            let dense = Layout {
+                base: 0,
+                strides: vec![8_i64, 4, 1].into(),
+            };
+            let broadcast = Layout {
+                base: 0,
+                strides: vec![0_i64, 4, 1].into(),
+            };
+
+            assert!(dense_layout(&dense, &[2, 2, 4]));
+            assert!(!dense_layout(&broadcast, &[2, 2, 4]));
         }
     }
 }

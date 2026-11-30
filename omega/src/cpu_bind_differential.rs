@@ -588,6 +588,32 @@ fn the_cpu_bind_differs_from_the_shared_stage_only_where_the_report_names() {
 }
 
 #[test]
+fn lower_plans_every_fixture_elementwise_op_as_metal_decided_it() {
+    let (mut compared, mut planned) = (0_usize, 0_usize);
+    for fixture in &all_fixtures() {
+        let shapes = infer(&fixture.program, &fixture.symbols).expect("fixture infers");
+        let formats = leaf_formats(fixture);
+        for allow_fusion in [true, false] {
+            for op in cpu_ops(
+                fixture,
+                &shapes,
+                &formats,
+                (allow_fusion, NumericPolicy::bit_exact()),
+            ) {
+                planned +=
+                    crate::lowering::tests::elementwise_plan::assert_plan_matches_the_metal_reference(
+                        &op,
+                    );
+                compared += 1;
+            }
+        }
+    }
+    assert!(compared > 0, "zero ops compared is red");
+    assert!(planned > 0, "no fixture held an elementwise op");
+    println!("compared={compared} planned_elementwise={planned}");
+}
+
+#[test]
 fn the_shared_config_defaults_cached_attention_fusion_to_reassociation_unlike_the_cpu_step() {
     let formats = LeafFormats::none();
     let default_fuses: Vec<bool> = [NumericPolicy::bit_exact(), NumericPolicy::llama_relaxed()]

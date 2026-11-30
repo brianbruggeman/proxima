@@ -18,7 +18,7 @@ pub(super) fn render_elementwise(
     let gather_slots = gather_slots(resolved);
     let element_type = type_token(resolved.node, resolved.dtype)?;
     let operand_types = elementwise_operand_types(resolved, knobs)?;
-    let coordinate_dims = elementwise_coordinate_dims(resolved, gather_count);
+    let coordinate_dims = elementwise_coordinate_dims(resolved);
 
     let mut source = String::new();
     preamble(&mut source);
@@ -34,7 +34,7 @@ pub(super) fn render_elementwise(
     push_gather_uniform_fields(&mut source, gather_count, rank_len);
     source.push_str("};\n\n");
 
-    let reciprocal = elementwise_reciprocal_decomposition(resolved, &coordinate_dims);
+    let reciprocal = resolved.elementwise_divmod_reciprocal;
     if reciprocal {
         source.push_str(RECIPROCAL_DIVMOD_FUNCTION);
     }
@@ -70,8 +70,7 @@ pub(super) fn render_elementwise(
     }
 
     for (index, gather_slot) in gather_slots.iter().enumerate() {
-        let dense_operand = dense_layout(&resolved.operands()[index].1, &resolved.extents);
-        if dense_operand {
+        if elementwise_operand_is_dense(resolved, index) {
             source.push_str(&format!(
                 "    long off{index} = u.operand_base[{index}] + (long)gid;\n"
             ));
@@ -195,28 +194,20 @@ fn push_reciprocal_decomposition(
     }
 }
 
-pub(super) fn elementwise_coordinate_dims(resolved: &BoundOp, gather_count: usize) -> Vec<usize> {
-    let rank = resolved.extents.len();
-    let mut coordinate_dims: Vec<usize> = if gather_count > 0 {
-        (0..rank).collect()
-    } else {
-        resolved
-            .operands()
-            .iter()
-            .filter(|(_, layout, _, _)| !dense_layout(layout, &resolved.extents))
-            .flat_map(|(_, layout, _, _)| {
-                layout
-                    .strides
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(dimension, stride)| (*stride != 0).then_some(dimension))
-            })
-            .filter(|&dimension| resolved.extents.get(dimension) != Some(&1))
-            .collect()
-    };
-    coordinate_dims.sort_unstable();
-    coordinate_dims.dedup();
-    coordinate_dims
+/// The axes `lower` planned the kernel to decode; an unplanned op decodes every axis.
+pub(super) fn elementwise_coordinate_dims(resolved: &BoundOp) -> Vec<usize> {
+    match &resolved.elementwise_decoded_axes {
+        Some(axes) => axes.iter().map(|&axis| usize::from(axis)).collect(),
+        None => (0..resolved.extents.len()).collect(),
+    }
+}
+
+fn elementwise_operand_is_dense(resolved: &BoundOp, index: usize) -> bool {
+    resolved
+        .elementwise_dense_operands
+        .get(index)
+        .copied()
+        .unwrap_or(false)
 }
 
 /// Largest element count the float-reciprocal decode is exact for. A float32 holds every
@@ -225,22 +216,7 @@ pub(super) fn elementwise_coordinate_dims(resolved: &BoundOp, gather_count: usiz
 /// lands on the true quotient. A hardware fact, not a policy knob.
 pub(super) const RECIPROCAL_DECOMPOSITION_MAX_ELEMENTS: u64 = 1 << 22;
 
-/// True when `resolved`'s kernel decodes its thread index with [`RECIPROCAL_DIVMOD_FUNCTION`]
-/// instead of a runtime `%` and `/` per axis: there is something to decode and the grid sits
-/// in `[ELEMENTWISE_RECIPROCAL_MIN_ELEMENTS, RECIPROCAL_DECOMPOSITION_MAX_ELEMENTS]`.
-/// Decided from the op's structure so [`elementwise_addressing_cache_token`] can key on it.
-pub(super) fn elementwise_reciprocal_decomposition(
-    resolved: &BoundOp,
-    coordinate_dims: &[usize],
-) -> bool {
-    let total: u64 = resolved.extents.iter().product();
-    !coordinate_dims.is_empty()
-        && (crate::sized::ELEMENTWISE_RECIPROCAL_MIN_ELEMENTS
-            ..=RECIPROCAL_DECOMPOSITION_MAX_ELEMENTS)
-            .contains(&total)
-}
-
-/// `n / e` and `n % e` for the grids [`elementwise_reciprocal_decomposition`] admits, without
+/// `n / e` and `n % e` for the grids `lower` plans the reciprocal walk for, without
 /// an integer divide: a precise float reciprocal, a truncating multiply, and one signed
 /// correction for the estimate landing a unit high or low. Bit-identical to `/` and `%`.
 const RECIPROCAL_DIVMOD_FUNCTION: &str =
@@ -256,10 +232,9 @@ const RECIPROCAL_DIVMOD_FUNCTION: &str =
 ";
 
 pub(super) fn elementwise_coordinate_type(resolved: &BoundOp) -> &'static str {
-    if resolved.extents.iter().product::<u64>() <= u32::MAX as u64 {
-        "uint"
-    } else {
-        "ulong"
+    match resolved.elementwise_coordinate_bytes {
+        Some(bytes) if bytes <= 4 => "uint",
+        _ => "ulong",
     }
 }
 
@@ -277,11 +252,11 @@ pub(super) fn elementwise_addressing_cache_token(
         return None;
     }
 
-    let coordinate_dims = elementwise_coordinate_dims(resolved, gather_count(resolved));
+    let coordinate_dims = elementwise_coordinate_dims(resolved);
     let mut token = String::from("_ea");
     token.push(if coordinate_dims.is_empty() {
         'n'
-    } else if elementwise_reciprocal_decomposition(resolved, &coordinate_dims) {
+    } else if resolved.elementwise_divmod_reciprocal {
         'r'
     } else if elementwise_coordinate_type(resolved) == "uint" {
         '4'
@@ -297,8 +272,8 @@ pub(super) fn elementwise_addressing_cache_token(
         }
     }
     token.push_str("_d");
-    for (_, layout, _, _) in resolved.operands() {
-        token.push(if dense_layout(layout, &resolved.extents) {
+    for index in 0..resolved.operands().len() {
+        token.push(if elementwise_operand_is_dense(resolved, index) {
             '1'
         } else {
             '0'
@@ -314,20 +289,6 @@ pub(super) fn elementwise_addressing_cache_token(
         }
     }
     Some(token)
-}
-
-pub(super) fn dense_layout(layout: &Layout, extents: &[u64]) -> bool {
-    if layout.base < 0 || layout.strides.len() != extents.len() {
-        return false;
-    }
-    let mut expected_stride = 1_i64;
-    for (extent, stride) in extents.iter().zip(layout.strides.iter()).rev() {
-        if *stride != expected_stride {
-            return false;
-        }
-        expected_stride = expected_stride.saturating_mul(*extent as i64);
-    }
-    true
 }
 
 pub(super) fn render_reduce(

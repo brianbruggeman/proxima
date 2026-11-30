@@ -46,21 +46,6 @@ fn terminal(program: &[Op]) -> NodeId {
 }
 
 #[test]
-fn dense_layout_accepts_contiguous_and_rejects_broadcast() {
-    let dense = Layout {
-        base: 0,
-        strides: vec![8_i64, 4, 1].into(),
-    };
-    assert!(dense_layout(&dense, &[2, 2, 4]));
-
-    let broadcast = Layout {
-        base: 0,
-        strides: vec![0_i64, 4, 1].into(),
-    };
-    assert!(!dense_layout(&broadcast, &[2, 2, 4]));
-}
-
-#[test]
 fn plain_and_saturating_e5m2_decode_every_code_alike_so_one_accessor_reads_both() {
     use proxima_numeric::float_layout_codec::decode;
 
@@ -153,7 +138,7 @@ fn elementwise_broadcast_decodes_omitted_axes_before_selected_axes() {
     .find(|candidate| candidate.node == equal)
     .expect("broadcast elementwise bound op");
     let source = render_elementwise(
-        &bound,
+        &lowered(&bound, NumericPolicy::default(), &EmitKnobs::default()),
         "broadcast_test",
         &[None, None],
         &EmitKnobs::default(),
@@ -281,7 +266,7 @@ fn elementwise_unit_leading_axis_is_never_decoded() {
     .find(|candidate| candidate.node == scaled)
     .expect("hidden-width scale bound op");
     let source = render_elementwise(
-        &bound,
+        &lowered(&bound, NumericPolicy::default(), &EmitKnobs::default()),
         "unit_axis_test",
         &[None, None],
         &EmitKnobs::default(),
@@ -297,7 +282,11 @@ fn a_large_elementwise_grid_decodes_its_thread_index_without_an_integer_divide()
     let prefill_wide = broadcast_over_trailing_axes(64);
 
     let source = render_elementwise(
-        &prefill_wide,
+        &lowered(
+            &prefill_wide,
+            NumericPolicy::default(),
+            &EmitKnobs::default(),
+        ),
         "wide_scale",
         &[None, None],
         &EmitKnobs::default(),
@@ -322,8 +311,13 @@ fn a_large_elementwise_grid_decodes_its_thread_index_without_an_integer_divide()
 fn a_small_elementwise_grid_keeps_the_integer_decode() {
     let small = broadcast_over_trailing_axes(2);
 
-    let source = render_elementwise(&small, "small_scale", &[None, None], &EmitKnobs::default())
-        .expect("a 3,072-element plane scale renders");
+    let source = render_elementwise(
+        &lowered(&small, NumericPolicy::default(), &EmitKnobs::default()),
+        "small_scale",
+        &[None, None],
+        &EmitKnobs::default(),
+    )
+    .expect("a 3,072-element plane scale renders");
 
     assert!(!source.contains("divmod_reciprocal"));
     assert!(source.contains("remaining % (uint)u.extents[2]"));
@@ -334,9 +328,11 @@ fn the_reciprocal_decode_is_part_of_the_pipeline_identity() {
     let small = broadcast_over_trailing_axes(2);
     let wide = broadcast_over_trailing_axes(64);
 
-    let small_token = elementwise_addressing_cache_token(&small, &EmitKnobs::default())
+    let knobs = EmitKnobs::default();
+    let policy = NumericPolicy::default();
+    let small_token = elementwise_addressing_cache_token(&lowered(&small, policy, &knobs), &knobs)
         .expect("elementwise has a token");
-    let wide_token = elementwise_addressing_cache_token(&wide, &EmitKnobs::default())
+    let wide_token = elementwise_addressing_cache_token(&lowered(&wide, policy, &knobs), &knobs)
         .expect("elementwise has a token");
 
     assert!(wide_token.starts_with("_ear"), "wide token {wide_token}");

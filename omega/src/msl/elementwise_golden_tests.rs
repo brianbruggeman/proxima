@@ -202,3 +202,47 @@ fn metal_elementwise_kernel_text_is_pinned_for_wide_coordinate() {
     );
     assert_pinned("wide_coordinate", &bound, &EmitKnobs::default());
 }
+
+fn pinned_ops() -> Vec<BoundOp> {
+    let dtype = elementwise_tanh_op(1).dtype;
+    let narrow = narrow_tanh_op(NumericFormat::every(), dtype);
+    let block_format = NumericFormat::every()
+        .find(|format| {
+            matches!(format, NumericFormat::Block(_))
+                && format.packed_elements() == SUPER_BLOCK_ELEMENTS
+        })
+        .expect("a 256-element block format exists");
+    vec![
+        elementwise_tanh_op(8),
+        narrow.clone(),
+        narrow,
+        packed_identity_op(block_format, dtype),
+        embedding_lookup_op(50_000, 8, 4),
+        elementwise_program(&[], dtype, ScalarOp::Tanh, &[vec![]]),
+        elementwise_program(&[3, 5], dtype, ScalarOp::Add, &[vec![0, 1], vec![1, 0]]),
+        twin_kernel(8, RopePairing::SplitHalf { pairs: PAIRS }).0,
+        broadcast_over_trailing_axes(64),
+        elementwise_program(
+            &[WIDE_EXTENT, WIDE_EXTENT],
+            dtype,
+            ScalarOp::Add,
+            &[vec![0, 1], vec![1, 0]],
+        ),
+    ]
+}
+
+#[test]
+fn lower_plans_the_ten_pinned_ops_as_metal_decided_them() {
+    let ops = pinned_ops();
+
+    let planned: usize = ops
+        .iter()
+        .map(crate::lowering::tests::elementwise_plan::assert_plan_matches_the_metal_reference)
+        .sum();
+
+    assert_eq!(ops.len(), 10);
+    assert_eq!(
+        planned, 10,
+        "every pinned op is an elementwise op the plan covers"
+    );
+}
