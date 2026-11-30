@@ -1,10 +1,11 @@
 //! Step-0 logits of one fixture prompt through `LoadedModel::forward_logits_on_backend`
-//! on the CPU interpreter and on Metal, as log-softmax, so they can be set
+//! on the CPU interpreter (`--engines cpu`) and on the platform's GPU driver
+//! (`--engines gpu`, the default; `cpu,gpu` runs both), as log-softmax, so they can be set
 //! next to llama-server's `n_probs` logprobs for the same ids
 //! (`llama_answer_oracle` writes those). Reports each engine's top-5 plus the
 //! logprob it assigns to every id in `--watch`.
 //!
-//! `cargo run --release --example gemma4_step0_logits --features std,metal -- \
+//! `cargo run --release --example gemma4_step0_logits --features std -- \
 //!    --model <gguf> --fixture <llama_ids.json> --prompt-index 0 --watch 8591,5279 --out <json>`
 
 #![allow(clippy::expect_used, clippy::unwrap_used)]
@@ -93,13 +94,13 @@ fn main() {
     let parsed = parse_complete(bytes).expect("parse gguf header");
     let model = LoadedModel::load(&parsed, bytes).expect("load model");
 
-    let backends = values
-        .get("--backends")
+    let engine_list = values
+        .get("--engines")
         .cloned()
-        .unwrap_or_else(|| "metal".to_owned());
+        .unwrap_or_else(|| "gpu".to_owned());
     let llama_lists = llama_step0_lists(&values, index);
     let mut engines = serde_json::Map::new();
-    for label in backends.split(',') {
+    for label in engine_list.split(',') {
         let gpu_layers = if label == "cpu" { 0 } else { GPU_LAYERS_ALL };
         let logits = model
             .forward_logits_on_backend(&prompt, gpu_layers)

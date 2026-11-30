@@ -4,7 +4,8 @@
 //! then every f32 with dimension 0 fastest).
 //!
 //! Each `--nodes id:label[#occurrence]` is evaluated through
-//! [`LoadedModel::forward_node_values_on_backend`] on `--backend cpu|metal`.
+//! [`LoadedModel::forward_node_values_on_backend`] on `--engine cpu|gpu` (default gpu, the
+//! platform's driver).
 //! llama tensors of rank three can sit in a different axis order than the
 //! proxima node, so every axis order is scored and the best one is reported
 //! next to the identity order.
@@ -12,8 +13,8 @@
 //! `--other-full-dump <file> --labels a,b` instead compares two llama dumps
 //! (the engine-to-engine noise floor).
 //!
-//! `cargo run --release --example gemma4_op_diff --features std,metal -- \
-//!    --model <gguf> --prompt <text> --backend cpu --llama-full-dump <bin> \
+//! `cargo run --release --example gemma4_op_diff --features std,instrument -- \
+//!    --model <gguf> --prompt <text> --engine cpu --llama-full-dump <bin> \
 //!    --nodes 4:inp_scaled,70:attn_norm-0 --out <json>`
 
 #![allow(clippy::expect_used, clippy::unwrap_used)]
@@ -366,7 +367,7 @@ fn run(values: &BTreeMap<String, String>) {
     let bytes: &[u8] = &mapping;
     let parsed = parse_complete(bytes).expect("parse gguf header");
     let model = LoadedModel::load(&parsed, bytes).expect("load model");
-    let gpu_layers = if values.get("--backend").is_some_and(|name| name == "cpu") {
+    let gpu_layers = if values.get("--engine").is_some_and(|name| name == "cpu") {
         0
     } else {
         GPU_LAYERS_ALL

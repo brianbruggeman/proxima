@@ -1,6 +1,6 @@
-//! Compare one-shot logits from the CPU oracle and a selected GPU driver.
+//! Compare one-shot logits from the CPU oracle and the platform's GPU driver.
 //!
-//! Usage: `compare_local <model.gguf> <cuda|vulkan> <prompt>`
+//! Usage: `compare_local <model.gguf> <prompt>`
 
 #![allow(clippy::expect_used)]
 
@@ -23,9 +23,7 @@ use proxima_numeric::{DType};
 fn main() {
     let mut args = env::args().skip(1);
     let model_path = args.next().expect("model path");
-    let backend = args.next().expect("cuda or vulkan");
     let prompt = args.next().expect("prompt");
-    assert!(matches!(backend.as_str(), "cuda" | "vulkan"));
     let file = File::open(&model_path).expect("open model");
     // SAFETY: `file` remains alive while the read-only mapping is borrowed.
     let bytes: Mmap = unsafe { MmapOptions::new().map(&file) }.expect("map model");
@@ -244,16 +242,15 @@ fn main() {
 
             #[cfg(feature = "metal")]
             if env::var_os("PROXIMA_RECIPROCAL_REPLAY").is_some() {
-                replay_reciprocal(&backend, &requested_roots, &gpu_layers);
+                replay_reciprocal(&requested_roots, &gpu_layers);
             }
             #[cfg(feature = "metal")]
             if env::var_os("PROXIMA_SQRT_REPLAY").is_some() {
-                replay_square_root(&backend, &requested_roots, &gpu_layers);
+                replay_square_root(&requested_roots, &gpu_layers);
             }
             #[cfg(feature = "metal")]
             if env::var_os("PROXIMA_EPSILON_REPLAY").is_some() {
                 replay_epsilon_add(
-                    &backend,
                     &requested_roots,
                     &gpu_layers,
                     declared_rms_epsilon(&parsed),
@@ -261,19 +258,19 @@ fn main() {
             }
             #[cfg(feature = "metal")]
             if env::var_os("PROXIMA_MEAN_SQUARE_REPLAY").is_some() {
-                replay_mean_square(&backend, &requested_roots, &gpu_layers);
+                replay_mean_square(&requested_roots, &gpu_layers);
             }
             #[cfg(feature = "metal")]
             if env::var_os("PROXIMA_SUM_SQUARES_REPLAY").is_some() {
-                replay_sum_squares(&backend, &requested_roots, &gpu_layers);
+                replay_sum_squares(&requested_roots, &gpu_layers);
             }
             #[cfg(feature = "metal")]
             if env::var_os("PROXIMA_RESIDUAL_ADD_REPLAY").is_some() {
-                replay_residual_add(&backend, &requested_roots, &gpu_layers);
+                replay_residual_add(&requested_roots, &gpu_layers);
             }
             #[cfg(feature = "metal")]
             if env::var_os("PROXIMA_NODE70_REPLAY").is_some() {
-                replay_node70_reduce(&backend, &requested_roots, &cpu_layers);
+                replay_node70_reduce(&requested_roots, &cpu_layers);
             }
         } else {
             for (layer, (cpu_layer, gpu_layer)) in cpu_layers.iter().zip(&gpu_layers).enumerate() {
@@ -320,13 +317,13 @@ fn main() {
         .map(|(index, _)| index)
         .expect("GPU top token");
     println!(
-        "{{\"model\":{model_path:?},\"backend\":{backend:?},\"logits\":{},\"max_abs\":{max_abs},\"max_index\":{max_index},\"cpu_top\":{cpu_top},\"gpu_top\":{gpu_top}}}",
+        "{{\"model\":{model_path:?},\"logits\":{},\"max_abs\":{max_abs},\"max_index\":{max_index},\"cpu_top\":{cpu_top},\"gpu_top\":{gpu_top}}}",
         cpu.len()
     );
 }
 
 #[cfg(feature = "metal")]
-fn replay_reciprocal(backend: &str, requested_roots: &[NodeId], gpu_layers: &[Vec<f32>]) {
+fn replay_reciprocal(requested_roots: &[NodeId], gpu_layers: &[Vec<f32>]) {
     let input_node = NodeId(0);
     let output_node = NodeId(1);
     let input_index = requested_roots
@@ -353,20 +350,8 @@ fn replay_reciprocal(backend: &str, requested_roots: &[NodeId], gpu_layers: &[Ve
             name: None,
         },
     );
-    let driver = match backend {
-        "vulkan" => GpuDriver::Wgpu,
-        "cuda" => {
-            #[cfg(feature = "cuda")]
-            {
-                GpuDriver::Cuda
-            }
-            #[cfg(not(feature = "cuda"))]
-            {
-                panic!("cuda reciprocal replay requires the cuda feature")
-            }
-        }
-        _ => panic!("unsupported reciprocal replay backend"),
-    };
+    let driver = GpuDriver::for_target().expect("a gpu driver on this platform");
+    let backend = driver.name();
     let named = [(
         "reciprocal_input",
         proxima_tensor::QuantizedBlock::Float32(input),
@@ -406,7 +391,7 @@ fn replay_reciprocal(backend: &str, requested_roots: &[NodeId], gpu_layers: &[Ve
 }
 
 #[cfg(feature = "metal")]
-fn replay_square_root(backend: &str, requested_roots: &[NodeId], gpu_layers: &[Vec<f32>]) {
+fn replay_square_root(requested_roots: &[NodeId], gpu_layers: &[Vec<f32>]) {
     let input_node = NodeId(0);
     let output_node = NodeId(1);
     let input_index = requested_roots
@@ -433,20 +418,8 @@ fn replay_square_root(backend: &str, requested_roots: &[NodeId], gpu_layers: &[V
             name: None,
         },
     );
-    let driver = match backend {
-        "vulkan" => GpuDriver::Wgpu,
-        "cuda" => {
-            #[cfg(feature = "cuda")]
-            {
-                GpuDriver::Cuda
-            }
-            #[cfg(not(feature = "cuda"))]
-            {
-                panic!("cuda square-root replay requires the cuda feature")
-            }
-        }
-        _ => panic!("unsupported square-root replay backend"),
-    };
+    let driver = GpuDriver::for_target().expect("a gpu driver on this platform");
+    let backend = driver.name();
     let named = [(
         "square_root_input",
         proxima_tensor::QuantizedBlock::Float32(input),
@@ -487,7 +460,6 @@ fn replay_square_root(backend: &str, requested_roots: &[NodeId], gpu_layers: &[V
 
 #[cfg(feature = "metal")]
 fn replay_epsilon_add(
-    backend: &str,
     requested_roots: &[NodeId],
     gpu_layers: &[Vec<f32>],
     epsilon: f32,
@@ -531,20 +503,8 @@ fn replay_epsilon_add(
             name: None,
         },
     );
-    let driver = match backend {
-        "vulkan" => GpuDriver::Wgpu,
-        "cuda" => {
-            #[cfg(feature = "cuda")]
-            {
-                GpuDriver::Cuda
-            }
-            #[cfg(not(feature = "cuda"))]
-            {
-                panic!("cuda epsilon replay requires the cuda feature")
-            }
-        }
-        _ => panic!("unsupported epsilon replay backend"),
-    };
+    let driver = GpuDriver::for_target().expect("a gpu driver on this platform");
+    let backend = driver.name();
     let named = [
         (
             "epsilon_input",
@@ -590,7 +550,7 @@ fn replay_epsilon_add(
 }
 
 #[cfg(feature = "metal")]
-fn replay_mean_square(backend: &str, requested_roots: &[NodeId], gpu_layers: &[Vec<f32>]) {
+fn replay_mean_square(requested_roots: &[NodeId], gpu_layers: &[Vec<f32>]) {
     let input_node = NodeId(0);
     let constant_node = NodeId(1);
     let output_node = NodeId(2);
@@ -634,20 +594,8 @@ fn replay_mean_square(backend: &str, requested_roots: &[NodeId], gpu_layers: &[V
             name: None,
         },
     );
-    let driver = match backend {
-        "vulkan" => GpuDriver::Wgpu,
-        "cuda" => {
-            #[cfg(feature = "cuda")]
-            {
-                GpuDriver::Cuda
-            }
-            #[cfg(not(feature = "cuda"))]
-            {
-                panic!("cuda mean-square replay requires the cuda feature")
-            }
-        }
-        _ => panic!("unsupported mean-square replay backend"),
-    };
+    let driver = GpuDriver::for_target().expect("a gpu driver on this platform");
+    let backend = driver.name();
     let named = [(
         "mean_square_input",
         proxima_tensor::QuantizedBlock::Float32(input),
@@ -687,7 +635,7 @@ fn replay_mean_square(backend: &str, requested_roots: &[NodeId], gpu_layers: &[V
 }
 
 #[cfg(feature = "metal")]
-fn replay_sum_squares(backend: &str, requested_roots: &[NodeId], gpu_layers: &[Vec<f32>]) {
+fn replay_sum_squares(requested_roots: &[NodeId], gpu_layers: &[Vec<f32>]) {
     let input_node = NodeId(0);
     let output_node = NodeId(1);
     let input_index = requested_roots
@@ -726,20 +674,8 @@ fn replay_sum_squares(backend: &str, requested_roots: &[NodeId], gpu_layers: &[V
             name: None,
         }),
     );
-    let driver = match backend {
-        "vulkan" => GpuDriver::Wgpu,
-        "cuda" => {
-            #[cfg(feature = "cuda")]
-            {
-                GpuDriver::Cuda
-            }
-            #[cfg(not(feature = "cuda"))]
-            {
-                panic!("cuda sum-squares replay requires the cuda feature")
-            }
-        }
-        _ => panic!("unsupported sum-squares replay backend"),
-    };
+    let driver = GpuDriver::for_target().expect("a gpu driver on this platform");
+    let backend = driver.name();
     let named = [(
         "sum_squares_input",
         proxima_tensor::QuantizedBlock::Float32(input),
@@ -788,7 +724,7 @@ fn replay_sum_squares(backend: &str, requested_roots: &[NodeId], gpu_layers: &[V
 }
 
 #[cfg(feature = "metal")]
-fn replay_residual_add(backend: &str, requested_roots: &[NodeId], gpu_layers: &[Vec<f32>]) {
+fn replay_residual_add(requested_roots: &[NodeId], gpu_layers: &[Vec<f32>]) {
     let left_node = NodeId(0);
     let right_node = NodeId(1);
     let output_node = NodeId(2);
@@ -833,20 +769,8 @@ fn replay_residual_add(backend: &str, requested_roots: &[NodeId], gpu_layers: &[
             name: None,
         },
     );
-    let driver = match backend {
-        "vulkan" => GpuDriver::Wgpu,
-        "cuda" => {
-            #[cfg(feature = "cuda")]
-            {
-                GpuDriver::Cuda
-            }
-            #[cfg(not(feature = "cuda"))]
-            {
-                panic!("cuda residual-add replay requires the cuda feature")
-            }
-        }
-        _ => panic!("unsupported residual-add replay backend"),
-    };
+    let driver = GpuDriver::for_target().expect("a gpu driver on this platform");
+    let backend = driver.name();
     let named = [
         (
             "residual_add_left",
@@ -897,7 +821,7 @@ fn replay_residual_add(backend: &str, requested_roots: &[NodeId], gpu_layers: &[
 }
 
 #[cfg(feature = "metal")]
-fn replay_node70_reduce(backend: &str, requested_roots: &[NodeId], cpu_layers: &[Vec<f32>]) {
+fn replay_node70_reduce(requested_roots: &[NodeId], cpu_layers: &[Vec<f32>]) {
     let input_node = NodeId(0);
     let output_node = NodeId(1);
     let input_index = requested_roots
@@ -965,20 +889,8 @@ fn replay_node70_reduce(backend: &str, requested_roots: &[NodeId], cpu_layers: &
                 .to_vec(),
         );
     }
-    let driver = match backend {
-        "vulkan" => GpuDriver::Wgpu,
-        "cuda" => {
-            #[cfg(feature = "cuda")]
-            {
-                GpuDriver::Cuda
-            }
-            #[cfg(not(feature = "cuda"))]
-            {
-                panic!("cuda node-70 replay requires the cuda feature")
-            }
-        }
-        _ => panic!("unsupported node-70 replay backend"),
-    };
+    let driver = GpuDriver::for_target().expect("a gpu driver on this platform");
+    let backend = driver.name();
     let mut gpu_plan = omega::backend::plan_named(
         Engine::Gpu,
         Some(driver),

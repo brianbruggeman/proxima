@@ -1,5 +1,6 @@
-//! Per-layer comparison of proxima's one-shot Metal forward against a
-//! `llama-eval-callback` dump of the same prompt on the same GGUF.
+//! Per-layer comparison of proxima's one-shot forward against a
+//! `llama-eval-callback` dump of the same prompt on the same GGUF. The forward
+//! runs on the platform's GPU driver; `--engine cpu` runs the CPU evaluator.
 //!
 //! `--list-nodes <file>` writes `id kind name description` for every node of
 //! the loaded forward program and stops, so a caller can pick the nodes that
@@ -8,7 +9,7 @@
 //! each next to the llama tensor named by its label (`l_out-3`), using the
 //! tensor's `sum =` line and its printed rows.
 //!
-//! `cargo run --release --example gemma4_layer_diff --features std,metal -- \
+//! `cargo run --release --example gemma4_layer_diff --features std -- \
 //!    --model <gguf> --prompt <text> --llama-dump <stdout of llama-eval-callback> \
 //!    --nodes 123:l_out-0,456:l_out-1 --out <json>`
 
@@ -116,7 +117,7 @@ fn main() {
     }
 
     let prompt = required("--prompt");
-    let gpu_layers = if values.get("--backend").is_some_and(|name| name == "cpu") {
+    let gpu_layers = if values.get("--engine").is_some_and(|name| name == "cpu") {
         0
     } else {
         GPU_LAYERS_ALL
