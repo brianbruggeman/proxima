@@ -13648,3 +13648,36 @@ fn lowered_lane_run_agrees_with_the_q4k_super_block_predicate_over_the_q4k_fixtu
     }
     assert_eq!(some, 3, "the aligned single-axis fixtures take the run");
 }
+
+fn q4k_super_block_tiled_knobs() -> EmitKnobs {
+    EmitKnobs::default().with_packed_row_disable(vec![codec_cache_key(Codec::Q4K)])
+}
+
+#[test]
+fn q4k_super_block_tiled_fixtures_emit_the_lane_owned_block_walk() {
+    let knobs = q4k_super_block_tiled_knobs();
+    let fixtures: [(&str, BoundOp); 3] = [
+        ("one super-block", q4k_row(tiled_gemm_op(1, 256, 4))),
+        ("four super-blocks", q4k_row(tiled_gemm_op(1, 1024, 4))),
+        ("prefill tokens", q4k_row(tiled_gemm_op(16, 512, 4))),
+    ];
+    for (name, op) in &fixtures {
+        let bound = lowered(op, NumericPolicy::llama_relaxed(), &knobs);
+        let formats: Vec<_> = bound.operand_formats().collect();
+        assert!(
+            packed_row_block(&bound, &formats, &knobs).is_none(),
+            "{name}: the row-blocked body must be switched off so the cooperative arm renders"
+        );
+        let source = emit_with_knobs(op, NumericPolicy::llama_relaxed(), &knobs)
+            .expect("emits")
+            .source;
+        assert!(
+            source.contains("block_start"),
+            "{name}: the super-block tiled arm's block walk is missing:\n{source}"
+        );
+        assert!(
+            source.contains("tiled_run_lane(") && !source.contains("q4k_value"),
+            "{name}: the arm must decode through the shared run, not the q4k helpers:\n{source}"
+        );
+    }
+}

@@ -175,18 +175,6 @@ static inline q4k_header q4k_header_for(device const uchar *block, uint index) {
     return header;
 }
 
-// one element, given its sub-block's already-decoded header. This is the
-// whole per-element cost in the tiled loop: one byte load, one mask or
-// shift, one fma.
-static inline float q4k_value(device const uchar *block, uint index, q4k_header header) {
-    device const uchar *qs = block + 16;
-    uint group = index / 64u;
-    uint within = index % 64u;
-    uint byte_index = group * 32u + (within % 32u);
-    uchar nibble = (within < 32u) ? (qs[byte_index] & 0x0F) : (qs[byte_index] >> 4);
-    return header.scale * (float)nibble - header.minimum;
-}
-
 static inline float q4k_pair_dot(device const uchar *block, uint iq, uint ir, thread const float *yl, thread const float *yh) {
     device const uchar *qs = block + 16;
     // ggml's q1/q2 pointers are uint16_t, so its +32 offset advances 64 bytes.

@@ -1287,6 +1287,29 @@ pub(super) fn render_packed_accessors(source: &mut String, quantized: &[Option<C
     }
 }
 
+/// The run decoder [`render::run`] renders for `format` at `count` elements per lane, bracketed like
+/// an accessor so a kernel whose body never calls `{name}_lane` carries none of it.
+///
+/// # Errors
+/// [`EmitError::MslLayoutRefused`] when Metal has no wide scalar or the run crosses a scale unit.
+pub(super) fn render_packed_run(
+    source: &mut String,
+    format: &Codec,
+    name: &str,
+    count: u16,
+) -> Result<(), EmitError> {
+    let wide = HardwareScalar::widest(&Msl).ok_or(EmitError::MslLayoutRefused {
+        refusal: render::Refusal::NoWideScalar,
+    })?;
+    let decoder = render::run(&Msl, wide, format, "block", name, count)
+        .map_err(|refusal| EmitError::MslLayoutRefused { refusal })?;
+    source.push_str(&format!("{ACCESSOR_BEGIN}{name}_lane\n"));
+    source.push_str(&decoder);
+    source.push('\n');
+    source.push_str(ACCESSOR_END);
+    Ok(())
+}
+
 /// [`operand_read`]'s block-origin sibling: the same accessor and the same [`render::read`] split,
 /// addressed from a caller-supplied block-ORIGIN pointer expression (`block_origin`, e.g. `wblk0`)
 /// plus a RELATIVE index expression (`relative`), so the packed-row multi-row body can narrow

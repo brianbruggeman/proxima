@@ -2586,6 +2586,65 @@ pub(super) fn q4k_super_block_tiled(
         && (resolved.extents[reduce_dim as usize] as usize).is_multiple_of(Q4K_BLOCK_ELEMENTS)
 }
 
+const TILED_RUN_NAME: &str = "tiled_run";
+
+/// The weight operand and format [`push_cooperative_reduce_body`]'s super-block tiled arm decodes,
+/// when the op takes it: the arm's own predicate ([`q4k_super_block_tiled`]), a unit-stride fold and
+/// no broadcast epilogue. [`push_tiled_run_decode`] and the body read this one answer.
+fn tiled_packed_operand(
+    resolved: &BoundOp,
+    quantized: &[Option<Codec>],
+    reduce_dims: &[u16],
+    knobs: &EmitKnobs,
+    is_broadcast_epilogue: bool,
+) -> Option<(usize, Codec)> {
+    (resolved.reduce_unit_stride
+        && !is_broadcast_epilogue
+        && q4k_super_block_tiled(resolved, quantized, reduce_dims, knobs))
+    .then(|| {
+        quantized
+            .iter()
+            .enumerate()
+            .find_map(|(index, codec)| codec.map(|format| (index, format)))
+    })
+    .flatten()
+}
+
+/// Elements one lane decodes per block step: the run `lower` wrote from the block layout, else the
+/// block over one simdgroup (equal on every op [`q4k_super_block_tiled`] admits).
+fn tiled_run_count(resolved: &BoundOp, block_elements: u16) -> u16 {
+    resolved
+        .reduce_lane_run
+        .and_then(|run| u16::try_from(run).ok())
+        .unwrap_or(block_elements / SIMD_WIDTH as u16)
+}
+
+/// Renders the run decoder the super-block tiled arm calls, before the kernel that does. Nothing
+/// is written for an op that does not take the arm.
+///
+/// # Errors
+/// [`EmitError::MslLayoutRefused`] when [`render::run`] refuses the format at the lane run.
+pub(super) fn push_tiled_run_decode(
+    source: &mut String,
+    resolved: &BoundOp,
+    quantized: &[Option<Codec>],
+    reduce_dims: &[u16],
+    knobs: &EmitKnobs,
+    is_broadcast_epilogue: bool,
+) -> Result<(), EmitError> {
+    let Some((_, format)) = tiled_packed_operand(
+        resolved,
+        quantized,
+        reduce_dims,
+        knobs,
+        is_broadcast_epilogue,
+    ) else {
+        return Ok(());
+    };
+    let run = tiled_run_count(resolved, format.packed_elements());
+    render_packed_run(source, &format, TILED_RUN_NAME, run)
+}
+
 /// Lanes per cooperative-reduce output: the width `lower` wrote onto the op from
 /// Metal's `executes_for` facts, one simdgroup when none was written. The Q4K super-block
 /// kernel's lane math is fixed to one simdgroup.
@@ -2864,40 +2923,30 @@ pub(super) fn push_cooperative_reduce_body(
         // the SAME loop hits 60.5 G elem/s reading 7.1x more bytes — Q4 was
         // compute-bound, not bandwidth-bound (`docs/discipline.md` ROW 72).
         //
-        // Giving each lane a CONTIGUOUS run of `Q4K_BLOCK_ELEMENTS / SIMD_WIDTH`
+        // Giving each lane a CONTIGUOUS run of `block elements / SIMD_WIDTH`
         // elements keeps that run inside one sub-block (lane*8 .. lane*8+7 never
         // crosses a 32 boundary), so the header decodes once per run. Same shape
-        // as ggml's `for (short i = 0; i < 8; ++i)`.
+        // as ggml's `for (short i = 0; i < 8; ++i)`. The run is decoded by
+        // [`render::run_call`] from the format's block layout, the same decode CUDA's
+        // packed chunk calls; [`push_tiled_run_decode`] renders its functions.
         //
         // Requires: exactly one packed operand, contiguous along the reduction
         // dim, and a reduction extent that is a whole number of super-blocks —
         // all known here, from the bound layout, not at runtime.
-        // Q4_K-only: the body below calls `q4k_header_for`/`q4k_value` by name,
-        // so this fallback requires the packed operand specifically to be that
-        // codec — a `Q6_K` operand that somehow reaches here (it never does in
-        // practice: `packed_row_block` above already claims every real
-        // `Q6_K` matmul this repo's checkpoint carries) falls through to the
-        // fully generic scalar path below instead of emitting the wrong codec's
-        // unpack call.
-        let packed: Vec<usize> = quantized
-            .iter()
-            .enumerate()
-            .filter_map(|(index, codec)| matches!(codec, Some(Codec::Q4K)).then_some(index))
-            .collect();
-        let run = Q4K_BLOCK_ELEMENTS / SIMD_WIDTH as usize;
         // The broadcast-write tail (`push_cooperative_reduce_tail`'s own doc)
-        // only ever walks the plain per-lane strided loop below -- the Q4K
-        // super-block-tiled specialization is Q4K-only (packed weight
-        // operand), never the shape a broadcast-reduce epilogue's f32
-        // activation fold takes, and `render_reduce`'s own gate already
-        // rejects a packed-row-block match, so this stays `false` in
-        // practice; forced off here rather than relied upon so a future
-        // packed operand slipping past that gate still falls through to the
-        // supported loop instead of silently skipping the epilogue write.
-        let tiled = !is_broadcast_epilogue
-            && q4k_super_block_tiled(resolved, quantized, reduce_dims, knobs);
-        if tiled {
-            let weight = packed[0];
+        // only ever walks the plain per-lane strided loop below, so the arm
+        // is forced off for a broadcast epilogue rather than relied upon to
+        // be rejected earlier.
+        let tiled = tiled_packed_operand(
+            resolved,
+            quantized,
+            reduce_dims,
+            knobs,
+            is_broadcast_epilogue,
+        );
+        if let Some((weight, format)) = tiled {
+            let elements = format.packed_elements();
+            let run = tiled_run_count(resolved, elements);
             for (index, gather_slot) in gather_slots.iter().copied().enumerate().take(operand_count)
             {
                 source.push_str(&format!(
@@ -2929,19 +2978,29 @@ pub(super) fn push_cooperative_reduce_body(
             }
             source.push_str(&format!("    uint slot = (uint)lane * {run}u;\n"));
             source.push_str(&format!(
-            "    for (int block_start = 0; block_start < (int)u.reduction_total; block_start += {Q4K_BLOCK_ELEMENTS}) {{\n"
-        ));
-            source.push_str(&format!(
-            "        device const uchar *blk = in{weight} + (((int)base{weight} + block_start) / {Q4K_BLOCK_ELEMENTS}) * {Q4K_BLOCK_BYTES};\n"
-        ));
-            source.push_str("        q4k_header hdr = q4k_header_for(blk, slot);\n");
+                "    for (int block_start = 0; block_start < (int)u.reduction_total; block_start += {elements}) {{\n"
+            ));
+            source.push_str(&format!("        {element_type} tiled_values[{run}];\n"));
+            let offset = format!("(base{weight} + (long)(block_start + (int)slot))");
+            let decode = render::run_call(
+                &Msl,
+                &format,
+                &format!("in{weight}"),
+                &offset,
+                TILED_RUN_NAME,
+                run,
+                "tiled_values",
+            );
+            for line in decode.lines() {
+                source.push_str(&format!("        {line}\n"));
+            }
             source.push_str(&format!("        for (int j = 0; j < {run}; ++j) {{\n"));
             source.push_str(&format!(
                 "            {element_type} scratch[{}];\n",
                 operand_count.max(1)
             ));
             source.push_str(&format!(
-                "            scratch[{weight}] = q4k_value(blk, slot + (uint)j, hdr);\n"
+                "            scratch[{weight}] = tiled_values[j];\n"
             ));
             for index in 0..operand_count {
                 if index == weight {
