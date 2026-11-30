@@ -142,7 +142,7 @@ pub(super) fn render_reduce(
     let reduce_dims = reduction_dims(resolved, output_axes);
     let reduce_rank = reduce_dims.len();
     let reduce_rank_len = reduce_rank.max(1);
-    // `push_reduce_epilogue_write`'s own doc: `epilogue_operand_strides` is
+    // `render::reduce_epilogue_write`'s own doc: `epilogue_operand_strides` is
     // declared over `output_rank` (`output_axes`'s own smaller space) for the
     // pre-existing PLAIN epilogue shape. A non-empty `epilogue_broadcast_axes`
     // (`bind::BoundOpKind::Reduce::epilogue_broadcast_axes`'s own doc: the
@@ -184,7 +184,7 @@ pub(super) fn render_reduce(
     let element_type = type_token(resolved.node, resolved.dtype)?;
     let epilogue_operand_count = epilogue_operands.len();
     // The tiled `simdgroup_matrix` GEMM path (`push_tiled_gemm_body`) now
-    // funnels its own per-tile write through `push_reduce_epilogue_write`
+    // funnels its own per-tile write through `render::reduce_epilogue_write`
     // too (see that call site's doc), so a plain (non-broadcast) fused
     // epilogue renders identically regardless of which reduce body produced
     // the accumulator. The one shape it still cannot express -- a
@@ -313,83 +313,7 @@ pub(super) fn render_reduce(
     Ok(source)
 }
 
-/// Shared write tail for every reduce renderer -- [`push_serial_reduce_body`],
-/// [`push_cooperative_reduce_tail`], and [`push_packed_row_combine_and_write`]
-/// -- so a fused [`BoundOpKind::Reduce::epilogue_body`] renders identically
-/// regardless of which fold produced the value being written. `coord` gives
-/// the OUTPUT-axis-order coordinate expression for axis `dim` (an
-/// `output_coord[dim]`-style array read, or a plain `"0"` for a rank-0
-/// output where no such array exists) -- [`BoundOpKind::Reduce::
-/// epilogue_operands`]'s own doc is why that space, not `full_coord`'s full
-/// iteration rank, is what `epilogue_operand_strides` is declared over.
-/// When the epilogue is the untouched identity default
-/// ([`reduce_epilogue_is_identity`]), this emits exactly the one-line
-/// `out[...] = accumulator;` every caller emitted before epilogue fusion
-/// existed -- byte-for-byte, so a program with no fused epilogue anywhere
-/// renders the same kernel source it always did.
-#[allow(clippy::too_many_arguments)]
-pub(super) fn push_reduce_epilogue_write(
-    source: &mut String,
-    epilogue_body: &ComposedBody,
-    epilogue_operands: &[BoundOperand],
-    output_rank: usize,
-    element_type: &str,
-    indent: &str,
-    coord: impl Fn(usize) -> String,
-    accumulator_expr: &str,
-    out_offset_expr: &str,
-) {
-    let value = push_reduce_epilogue_value(
-        source,
-        epilogue_body,
-        epilogue_operands,
-        output_rank,
-        element_type,
-        indent,
-        coord,
-        accumulator_expr,
-    );
-    source.push_str(&format!("{indent}out[{out_offset_expr}] = {value};\n"));
-}
-
-/// The value half of [`push_reduce_epilogue_write`]: emits the operand reads
-/// and body steps and returns the expression holding the element to store, so
-/// a caller that packs several elements into one vector store runs the same
-/// epilogue arithmetic per element.
-#[allow(clippy::too_many_arguments)]
-pub(super) fn push_reduce_epilogue_value(
-    source: &mut String,
-    epilogue_body: &ComposedBody,
-    epilogue_operands: &[BoundOperand],
-    output_rank: usize,
-    element_type: &str,
-    indent: &str,
-    coord: impl Fn(usize) -> String,
-    accumulator_expr: &str,
-) -> String {
-    if reduce_epilogue_is_identity(epilogue_body, epilogue_operands) {
-        return accumulator_expr.to_string();
-    }
-    let epilogue_operand_count = epilogue_operands.len();
-    source.push_str(&format!(
-        "{indent}{element_type} epi_scratch[{}];\n",
-        epilogue_operand_count + 1
-    ));
-    push_epilogue_operand_reads(
-        source,
-        0..epilogue_operand_count,
-        &operand_aliases(epilogue_operands),
-        output_rank,
-        indent,
-        &coord,
-    );
-    source.push_str(&format!(
-        "{indent}epi_scratch[{epilogue_operand_count}] = {accumulator_expr};\n"
-    ));
-    push_epilogue_body_steps(source, epilogue_body, indent, element_type)
-}
-
-/// The per-element epilogue-operand read loop [`push_reduce_epilogue_write`]
+/// The per-element epilogue-operand read loop [`render::reduce_epilogue_write`]
 /// and the hoisted broadcast write ([`push_broadcast_epilogue_write`]) both
 /// need verbatim: read each epilogue operand (`gamma[d]`, `x[s,d]`, ...) at
 /// the current coordinate into `epi_scratch`. Pulled out once the hoist
@@ -453,7 +377,7 @@ pub(super) fn epilogue_operand_is_loop_invariant(
 /// [`scalar_op_expr`] table, reading `epi_scratch[i]`/`epi_step{k}` instead
 /// of `push_body_steps`'s `scratch[i]`/`step{k}` -- the epilogue's operand
 /// table is a SEPARATE array from the fold's own per-step `scratch`
-/// (`push_reduce_epilogue_write`'s own doc), so the two never share a slot
+/// (`render::reduce_epilogue_write`'s own doc), so the two never share a slot
 /// even when a real operand index collides.
 pub(super) fn push_epilogue_body_steps(
     source: &mut String,
@@ -567,7 +491,8 @@ pub(super) fn push_serial_reduce_body(
             "    out_offset += full_coord[{dim}] * u.out_strides[{dim}];\n"
         ));
     }
-    push_reduce_epilogue_write(
+    render::reduce_epilogue_write(
+        &Msl,
         source,
         epilogue_body,
         epilogue_operands,
@@ -583,8 +508,8 @@ pub(super) fn push_serial_reduce_body(
         },
         "accumulator",
         "out_offset",
-    );
-    Ok(())
+    )
+    .map_err(|refusal| EmitError::MslLayoutRefused { refusal })
 }
 
 /// The reduction walked in index order by one thread: `accumulator` starts at
@@ -921,7 +846,7 @@ pub(super) fn push_packed_row_combine_and_write(
             element_type,
             epilogue_body,
             epilogue_operands,
-        );
+        )?;
         return Ok(());
     }
     source.push_str(&format!("    for (int q = 0; q < {rows}; ++q) {{\n"));
@@ -936,7 +861,8 @@ pub(super) fn push_packed_row_combine_and_write(
             "            out_offset += coord_q_cache[q][{dim}] * u.out_strides[{dim}];\n"
         ));
     }
-    push_reduce_epilogue_write(
+    render::reduce_epilogue_write(
+        &Msl,
         source,
         epilogue_body,
         epilogue_operands,
@@ -946,7 +872,8 @@ pub(super) fn push_packed_row_combine_and_write(
         |dim| format!("coord_q_cache[q][{}]", output_axes[dim]),
         "reduced",
         "out_offset",
-    );
+    )
+    .map_err(|refusal| EmitError::MslLayoutRefused { refusal })?;
     source.push_str("        }\n");
     source.push_str("    }\n");
     Ok(())
@@ -1009,7 +936,8 @@ fn push_packed_row_split_fold(
             "                out_offset += coord_q_cache[q][{dim}] * u.out_strides[{dim}];\n"
         ));
     }
-    push_reduce_epilogue_write(
+    render::reduce_epilogue_write(
+        &Msl,
         source,
         epilogue_body,
         epilogue_operands,
@@ -1019,7 +947,8 @@ fn push_packed_row_split_fold(
         |dim| format!("coord_q_cache[q][{}]", output_axes[dim]),
         "total",
         "out_offset",
-    );
+    )
+    .map_err(|refusal| EmitError::MslLayoutRefused { refusal })?;
     source.push_str("            }\n");
     source.push_str("        }\n");
     source.push_str("    }\n");
@@ -1432,7 +1361,7 @@ pub(super) fn push_packed_row_multi_row_body(
             epilogue_body,
             epilogue_operands,
         },
-    );
+    )?;
     Ok(())
 }
 
@@ -1458,7 +1387,10 @@ struct MultiRowEpilogue<'a> {
 /// spent half its time there; one lane per pair runs all of them side by side.
 /// The reduced values and the write addressing are the ones the single-lane
 /// form used, so the output is unchanged bit for bit.
-fn push_multi_row_lane_epilogue(source: &mut String, epilogue: &MultiRowEpilogue<'_>) {
+fn push_multi_row_lane_epilogue(
+    source: &mut String,
+    epilogue: &MultiRowEpilogue<'_>,
+) -> Result<(), EmitError> {
     let MultiRowEpilogue {
         element_type,
         identity,
@@ -1519,7 +1451,8 @@ fn push_multi_row_lane_epilogue(source: &mut String, epilogue: &MultiRowEpilogue
             ));
         }
         let output_rank = token_axes.len() + feature_axes.len();
-        push_reduce_epilogue_write(
+        render::reduce_epilogue_write(
+            &Msl,
             source,
             epilogue_body,
             epilogue_operands,
@@ -1538,11 +1471,13 @@ fn push_multi_row_lane_epilogue(source: &mut String, epilogue: &MultiRowEpilogue
             },
             "pair_value",
             "out_offset",
-        );
+        )
+        .map_err(|refusal| EmitError::MslLayoutRefused { refusal })?;
         source.push_str("            }\n");
         source.push_str("        }\n");
         source.push_str("    }\n");
     }
+    Ok(())
 }
 
 /// Renders [`push_packed_row_multi_row_body`]'s `Q4_K` fast-path reduction
@@ -2275,7 +2210,7 @@ fn push_packed_row_lane_parallel_tail(
     element_type: &str,
     epilogue_body: &ComposedBody,
     epilogue_operands: &[BoundOperand],
-) {
+) -> Result<(), EmitError> {
     let rank_len = rank.max(1);
     let plain_direct_axis =
         direct_axis.filter(|_| reduce_epilogue_is_identity(epilogue_body, epilogue_operands));
@@ -2299,7 +2234,7 @@ fn push_packed_row_lane_parallel_tail(
         source.push_str("            out[out_offset] = reduced;\n");
         source.push_str("        }\n");
         source.push_str("    }\n");
-        return;
+        return Ok(());
     }
     source.push_str(&format!("            long lane_coord[{rank_len}];\n"));
     for dim in 0..rank {
@@ -2317,7 +2252,8 @@ fn push_packed_row_lane_parallel_tail(
             "            out_offset += lane_coord[{dim}] * u.out_strides[{dim}];\n"
         ));
     }
-    push_reduce_epilogue_write(
+    render::reduce_epilogue_write(
+        &Msl,
         source,
         epilogue_body,
         epilogue_operands,
@@ -2327,9 +2263,11 @@ fn push_packed_row_lane_parallel_tail(
         |dim| format!("lane_coord[{}]", output_axes[dim]),
         "reduced",
         "out_offset",
-    );
+    )
+    .map_err(|refusal| EmitError::MslLayoutRefused { refusal })?;
     source.push_str("        }\n");
     source.push_str("    }\n");
+    Ok(())
 }
 
 /// The MSL scalar each operand's buffer holds: the dtype of the node that produced it, which

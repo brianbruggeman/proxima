@@ -12,10 +12,12 @@ use super::block_quantize::consumer_missing;
 use super::target::Target;
 use super::int8_gemm::{activation_block_offset, activation_code_offset, activation_code_words, activation_scale_offset};
 use super::{
-    Codec, CudaGridSpec, CudaKernel, EmitError, WARP_SIZE, gather_slots,
-    push_gather_fault_check, push_reduce_epilogue_write, reduction_dims,
+    Codec, CudaGridSpec, CudaKernel, EmitError, WARP_SIZE, gather_slots, push_gather_fault_check,
+    reduction_dims,
 };
+use crate::backend::cuda::dialect::Cuda;
 use crate::lowering::{Binding, reduced_run_is_contiguous};
+use crate::render;
 
 /// Warps in one block of a staged matvec.
 pub(super) const STAGED_WARPS: usize = 8;
@@ -152,6 +154,7 @@ pub(super) fn staged_matvec_threads(resolved: &BoundOp, plan: &StagedMatvec) -> 
 
 /// The kernel body after `kernel_signature`'s opening lines.
 pub(super) fn push_staged_matvec_body(
+    target: Target,
     source: &mut String,
     resolved: &BoundOp,
     plan: &StagedMatvec,
@@ -168,8 +171,7 @@ pub(super) fn push_staged_matvec_body(
     push_row_setup(source, resolved, plan, output_axes);
     push_stage(source, plan);
     push_direct_fold(source, plan);
-    push_write(source, resolved, output_axes.len(), plan.rows);
-    Ok(())
+    push_write(target, source, resolved, output_axes.len(), plan.rows)
 }
 
 /// Groups of 32 one warp loads before it reduces any, so their loads overlap.
@@ -650,7 +652,13 @@ fn centering_text(centering: Option<(i16, i16)>) -> (String, String) {
     (sum, centered)
 }
 
-fn push_write(source: &mut String, resolved: &BoundOp, output_rank: usize, rows: usize) {
+fn push_write(
+    target: Target,
+    source: &mut String,
+    resolved: &BoundOp,
+    output_rank: usize,
+    rows: usize,
+) -> Result<(), EmitError> {
     source.push_str(&format!(
         "    #pragma unroll\n\
          \x20   for (int row = 0; row < {rows}; row++) {{\n\
@@ -665,7 +673,8 @@ fn push_write(source: &mut String, resolved: &BoundOp, output_rank: usize, rows:
         ..
     } = &resolved.kind
     {
-        push_reduce_epilogue_write(
+        render::reduce_epilogue_write(
+            &Cuda { target },
             source,
             epilogue_body,
             epilogue_operands,
@@ -675,9 +684,11 @@ fn push_write(source: &mut String, resolved: &BoundOp, output_rank: usize, rows:
             |dim| format!("coord{dim}_rows[row]"),
             "total",
             "out_offset[row]",
-        );
+        )
+        .map_err(|refusal| EmitError::CudaLayoutRefused { refusal })?;
     }
     source.push_str("        }\n    }\n");
+    Ok(())
 }
 
 #[cfg(test)]

@@ -518,7 +518,7 @@ pub(super) fn entry_name_with_schedule(
             let output_rank = output_axes.len();
             // A fused epilogue changes both the `Uniforms` layout (the extra
             // `epilogue_operand_base`/`_strides` fields) and the body text
-            // (`push_reduce_epilogue_write`'s emitted tail) -- the untouched
+            // (`render::reduce_epilogue_write`'s emitted tail) -- the untouched
             // identity default contributes nothing here, so a program with
             // no fused epilogue anywhere names exactly what it always did.
             let epilogue = if reduce_epilogue_is_identity(epilogue_body, epilogue_operands) {

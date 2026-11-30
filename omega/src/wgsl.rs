@@ -99,7 +99,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 use proxima_numeric::{DType, FloatLayout};
-use proxima_tensor::{BoundOp, BoundOpKind, BoundOperand, ComposedBody, Keep, NodeId, ScalarOp};
+use proxima_tensor::{BoundOp, BoundOpKind, ComposedBody, Keep, NodeId, ScalarOp};
 
 use crate::backend::wgpu::dialect::Wgsl;
 use crate::error::EmitError;
@@ -483,7 +483,7 @@ fn validate(resolved: &BoundOp) -> Result<(), EmitError> {
         // `render_reduce`/`render_reduce_cooperative` (this module's
         // `Keep::Reduce` renderers) now fold `BoundOpKind::Reduce::
         // epilogue_body` into their output write via
-        // `push_reduce_epilogue_write`, mirroring `crate::msl`'s own. Scan's
+        // `render::reduce_epilogue_write`, shared with `crate::msl`. Scan's
         // renderer (`render_scan`) has no such write hook yet -- same "no
         // renderer, reject" contract, scoped to the one shape still missing
         // it.
@@ -675,7 +675,7 @@ pub(crate) fn push_body_steps(
 /// push_epilogue_body_steps`, reading `epi_scratch[i]`/`epi_step{k}` instead
 /// of `push_body_steps`'s `scratch[i]`/`step{k}` so the epilogue's own
 /// operand table never collides with the fold's.
-fn push_epilogue_body_steps(
+pub(crate) fn push_epilogue_body_steps(
     source: &mut String,
     body: &ComposedBody,
     indent: &str,
@@ -693,57 +693,6 @@ fn push_epilogue_body_steps(
             ));
         },
     )
-}
-
-/// Shared write tail for every wgsl reduce renderer that folds an output
-/// element ([`render_reduce`], [`render_reduce_cooperative`]) — the WGSL
-/// counterpart of `crate::msl::push_reduce_epilogue_write`. `coord` gives the
-/// OUTPUT-axis-order coordinate expression for axis `dim`. When the epilogue
-/// is the untouched identity default ([`reduce_epilogue_is_identity`]), this
-/// emits exactly the one-line `out[...] = accumulator;` write every caller
-/// emitted before epilogue fusion existed, cast the same way
-/// [`write_cast`] always has.
-#[allow(clippy::too_many_arguments)]
-fn push_reduce_epilogue_write(
-    source: &mut String,
-    epilogue_body: &ComposedBody,
-    epilogue_operands: &[BoundOperand],
-    output_rank: usize,
-    element_type: &str,
-    indent: &str,
-    coord: impl Fn(usize) -> String,
-    accumulator_expr: &str,
-    out_offset_expr: &str,
-) {
-    if reduce_epilogue_is_identity(epilogue_body, epilogue_operands) {
-        let stored = write_cast(element_type, accumulator_expr);
-        source.push_str(&format!("{indent}out[{out_offset_expr}] = {stored};\n"));
-        return;
-    }
-    let epilogue_operand_count = epilogue_operands.len();
-    source.push_str(&format!(
-        "{indent}var epi_scratch: array<{element_type}, {}>;\n",
-        epilogue_operand_count + 1
-    ));
-    for index in 0..epilogue_operand_count {
-        source.push_str(&format!(
-            "{indent}var epi_off{index}: i32 = u.epilogue_operand_base[{index}];\n"
-        ));
-        for dim in 0..output_rank {
-            source.push_str(&format!(
-                "{indent}epi_off{index} += {} * u.epilogue_operand_strides[{index}][{dim}];\n",
-                coord(dim)
-            ));
-        }
-        let read = read_cast(element_type, &format!("epi{index}[epi_off{index}]"));
-        source.push_str(&format!("{indent}epi_scratch[{index}] = {read};\n"));
-    }
-    source.push_str(&format!(
-        "{indent}epi_scratch[{epilogue_operand_count}] = {accumulator_expr};\n"
-    ));
-    let epi_value = push_epilogue_body_steps(source, epilogue_body, indent, element_type);
-    let stored = write_cast(element_type, &epi_value);
-    source.push_str(&format!("{indent}out[{out_offset_expr}] = {stored};\n"));
 }
 
 fn preamble(
@@ -1376,7 +1325,8 @@ fn render_reduce(
             "    out_offset += full_coord[{dim}] * u.out_strides[{dim}];\n"
         ));
     }
-    push_reduce_epilogue_write(
+    render::reduce_epilogue_write(
+        &Wgsl::with_narrow_float(true),
         &mut source,
         epilogue_body,
         epilogue_operands,
@@ -1392,7 +1342,8 @@ fn render_reduce(
         },
         "accumulator",
         "out_offset",
-    );
+    )
+    .map_err(|refusal| EmitError::WgslLayoutRefused { refusal })?;
     source.push_str("}\n");
     Ok(source)
 }
@@ -1634,7 +1585,8 @@ fn render_reduce_cooperative(
             "        out_offset += full_coord[{dim}] * u.out_strides[{dim}];\n"
         ));
     }
-    push_reduce_epilogue_write(
+    render::reduce_epilogue_write(
+        &Wgsl::with_narrow_float(true),
         &mut source,
         epilogue_body,
         epilogue_operands,
@@ -1652,7 +1604,8 @@ fn render_reduce_cooperative(
         },
         "reduced",
         "out_offset",
-    );
+    )
+    .map_err(|refusal| EmitError::WgslLayoutRefused { refusal })?;
     source.push_str("    }\n");
     source.push_str("}\n");
     Ok(source)

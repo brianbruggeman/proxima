@@ -11,7 +11,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 use proxima_numeric::DType;
-use proxima_tensor::{BoundOp, ComposedBody, ReduceInit, ScalarOp};
+use proxima_tensor::{BoundOp, BoundOperand, ComposedBody, ReduceInit, ScalarOp};
 
 use super::hardware::HardwareScalar;
 use crate::lowering::Codec;
@@ -227,6 +227,31 @@ pub trait Dialect {
         _element_type: &str,
     ) -> Option<String> {
         None
+    }
+    /// Append the declarations of a reduce epilogue's steps to `source`, reading `epi_scratch` and
+    /// declaring `epi_step{k}`, and return the expression holding the epilogue's result.
+    fn epilogue_steps(
+        &self,
+        _source: &mut String,
+        _body: &ComposedBody,
+        _indent: &str,
+        _element_type: &str,
+    ) -> Option<String> {
+        None
+    }
+    /// For each epilogue operand the slot whose value it repeats, itself when it repeats none; a
+    /// dialect that loads a repeated operand once spells the earlier slot, the default loads each.
+    fn epilogue_aliases(&self, operands: &[BoundOperand]) -> Vec<usize> {
+        (0..operands.len()).collect()
+    }
+    /// The expression reading epilogue operand `index` at its offset `epi_off{index}`.
+    fn epilogue_read(&self, index: usize, _element_type: &str) -> String {
+        format!("epi{index}[epi_off{index}]")
+    }
+    /// The store of `value`, computed in `element_type`, to the reduce output element `offset`,
+    /// terminated and with no indent.
+    fn reduce_store(&self, offset: &str, value: &str, _element_type: &str) -> String {
+        format!("out[{offset}] = {value};")
     }
     /// The store of `value`, computed in `element_type`, to this lane's output element, indented one
     /// level and newline terminated.

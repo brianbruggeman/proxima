@@ -8,12 +8,16 @@
 use alloc::borrow::Cow;
 use alloc::format;
 use alloc::string::String;
+use alloc::vec::Vec;
 
 use proxima_numeric::DType;
-use proxima_tensor::{ComposedBody, ReduceInit, ScalarOp};
+use proxima_tensor::{BoundOperand, ComposedBody, ReduceInit, ScalarOp};
 
 use super::layout_render::{SCALAR_SPELLINGS, WORD};
-use super::{kernel_entry_with_bindings, operand_read, push_body_steps, push_gather_fetch};
+use super::{
+    kernel_entry_with_bindings, operand_aliases, operand_read, push_body_steps,
+    push_epilogue_body_steps, push_gather_fetch,
+};
 use crate::lowering::Codec;
 use crate::render::{Dialect, HardwareScalar, Intrinsic, accumulator_row};
 
@@ -219,6 +223,20 @@ impl Dialect for Msl {
         element_type: &str,
     ) -> Option<String> {
         Some(push_body_steps(source, body, indent, element_type))
+    }
+
+    fn epilogue_steps(
+        &self,
+        source: &mut String,
+        body: &ComposedBody,
+        indent: &str,
+        element_type: &str,
+    ) -> Option<String> {
+        Some(push_epilogue_body_steps(source, body, indent, element_type))
+    }
+
+    fn epilogue_aliases(&self, operands: &[BoundOperand]) -> Vec<usize> {
+        operand_aliases(operands)
     }
 
     fn store(&self, value: &str, _element_type: &str) -> Option<String> {

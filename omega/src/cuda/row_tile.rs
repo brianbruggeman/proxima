@@ -6,10 +6,11 @@ use proxima_tensor::{BoundOp, BoundOpKind, Keep};
 use super::{
     Codec, EmitError, Target, WARP_SIZE, chunk_admits, chunk_array_name,
     cooperative_identity_token, flat_packed_rows, fold_init_tokens, gather_count, operand_read,
-    push_body_steps, push_chunk_decode, push_packed_matmul_offset, push_reduce_epilogue_write,
-    push_reduction_coord_carry, push_reduction_coord_decompose, reduction_dims, scalar_op_expr,
-    shuffle_combine_expr,
+    push_body_steps, push_chunk_decode, push_packed_matmul_offset, push_reduction_coord_carry,
+    push_reduction_coord_decompose, reduction_dims, scalar_op_expr, shuffle_combine_expr,
 };
+use crate::backend::cuda::dialect::Cuda;
+use crate::render;
 
 /// Activation rows one warp folds against a weight run it decodes once.
 pub(super) const ROW_TILE: usize = 8;
@@ -272,7 +273,8 @@ pub(super) fn push_row_tiled_cooperative_body(
             "        out_offset += full_coord[{dim}] * u.out_strides[{dim}];\n"
         ));
     }
-    push_reduce_epilogue_write(
+    render::reduce_epilogue_write(
+        &Cuda { target },
         source,
         epilogue_body,
         epilogue_operands,
@@ -282,7 +284,8 @@ pub(super) fn push_row_tiled_cooperative_body(
         |dim| format!("output_coord[{dim}]"),
         "accumulator[slot]",
         "out_offset",
-    );
+    )
+    .map_err(|refusal| EmitError::CudaLayoutRefused { refusal })?;
     source.push_str("    }\n");
     Ok(())
 }

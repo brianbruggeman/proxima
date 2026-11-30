@@ -1,4 +1,6 @@
+use super::dialect::Msl;
 use super::*;
+use crate::render;
 #[cfg(feature = "metal-tiled-gemm")]
 use proxima_numeric::float_layout::FloatLayout;
 
@@ -654,7 +656,7 @@ pub(super) fn push_tiled_gemm_body(
         epilogue_body,
         epilogue_operands,
         mm_layout_schedule,
-    );
+    )?;
     if direct_store_eligible {
         source.push_str("    }\n");
     }
@@ -1268,7 +1270,7 @@ fn push_tiled_gemm_restage_writeback(
     epilogue_body: &ComposedBody,
     epilogue_operands: &[BoundOperand],
     acc_token_major: bool,
-) {
+) -> Result<(), EmitError> {
     let rank_len = rank.max(1);
     let store_tail = if acc_token_major {
         ", ulong2(0), true"
@@ -1349,7 +1351,7 @@ fn push_tiled_gemm_restage_writeback(
         "            long out_offset = out_offset_base + o_feat * u.out_strides[{feature_axis}] + o_tok * u.out_strides[{token_axis}];\n"
     ));
     // reuse the SAME fused-epilogue emitter every other reduce renderer
-    // funnels its write through (`push_reduce_epilogue_write`'s own doc) --
+    // funnels its write through (`render::reduce_epilogue_write`'s own doc) --
     // `coord` reads this function's own per-output-element `coord[rank]`
     // array at the axis id `output_axes[dim]` maps to, the identical
     // addressing the `out_offset` computation just above already uses, so a
@@ -1359,7 +1361,8 @@ fn push_tiled_gemm_restage_writeback(
     // gate is what keeps a broadcast-reduce epilogue -- the one shape this
     // write tail cannot express -- from ever reaching this function at all.
     let accumulator_expr = format!("({element_type})out_tile[idx]");
-    push_reduce_epilogue_write(
+    render::reduce_epilogue_write(
+        &Msl,
         source,
         epilogue_body,
         epilogue_operands,
@@ -1369,11 +1372,13 @@ fn push_tiled_gemm_restage_writeback(
         |dim| format!("coord[{}]", output_axes[dim]),
         &accumulator_expr,
         "out_offset",
-    );
+    )
+    .map_err(|refusal| EmitError::MslLayoutRefused { refusal })?;
     source.push_str("        }\n");
     source.push_str("    }\n");
     source.push_str("        threadgroup_barrier(mem_flags::mem_threadgroup);\n");
     source.push_str("    }\n");
+    Ok(())
 }
 
 /// Never actually invoked: [`classify_tiled_gemm`]'s own `#[cfg(not(feature
@@ -2277,7 +2282,7 @@ pub(super) fn push_dense_batched_gemm_body(
         epilogue_body,
         epilogue_operands,
         false,
-    );
+    )?;
     if direct_store_eligible {
         source.push_str("    }\n");
     }
@@ -3332,7 +3337,8 @@ pub(super) fn push_cooperative_reduce_tail(
                 "        out_offset += full_coord[{dim}] * u.out_strides[{dim}];\n"
             ));
         }
-        push_reduce_epilogue_write(
+        render::reduce_epilogue_write(
+            &Msl,
             source,
             epilogue_body,
             epilogue_operands,
@@ -3342,7 +3348,8 @@ pub(super) fn push_cooperative_reduce_tail(
             coord,
             "reduced",
             "out_offset",
-        );
+        )
+        .map_err(|refusal| EmitError::MslLayoutRefused { refusal })?;
         source.push_str("    }\n");
         return Ok(());
     }
@@ -3426,7 +3433,8 @@ pub(super) fn push_cooperative_reduce_tail(
             "        out_offset += full_coord[{dim}] * u.out_strides[{dim}];\n"
         ));
     }
-    push_reduce_epilogue_write(
+    render::reduce_epilogue_write(
+        &Msl,
         source,
         epilogue_body,
         epilogue_operands,
@@ -3436,7 +3444,8 @@ pub(super) fn push_cooperative_reduce_tail(
         coord,
         "reduced",
         "out_offset",
-    );
+    )
+    .map_err(|refusal| EmitError::MslLayoutRefused { refusal })?;
     source.push_str("    }\n");
     Ok(())
 }
@@ -3454,7 +3463,7 @@ pub(super) fn push_cooperative_reduce_tail(
 /// metal`): a cooperative fold, then every thread writes its own share of
 /// the row. `epilogue_operand_strides`/`broadcast_out_strides` are the two
 /// uniform rows [`pack_reduce_uniforms`] packs at FULL rank for exactly this
-/// loop -- `output_rank` handed to [`push_reduce_epilogue_write`] here is
+/// loop -- `output_rank` handed to [`render::reduce_epilogue_write`] here is
 /// `rank` itself (the widened space), and `coord` reads `full_coord[dim]`
 /// rather than `output_coord[dim]`.
 #[allow(clippy::too_many_arguments)]

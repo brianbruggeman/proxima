@@ -15,8 +15,8 @@ use proxima_tensor::{BoundOp, ComposedBody, ReduceInit, ScalarOp};
 
 use crate::cuda::target::Target;
 use crate::cuda::{
-    card_c_integer, operand_read, push_body_steps, push_gather_fetch, push_kernel_entry,
-    push_packed_matmul_offset, scalar_op_expr,
+    card_c_integer, operand_read, push_body_steps, push_epilogue_body_steps, push_gather_fetch,
+    push_kernel_entry, push_packed_matmul_offset, scalar_op_expr,
 };
 use crate::lowering::Codec;
 use crate::msl::dialect::Msl;
@@ -273,6 +273,16 @@ impl Dialect for Cuda {
         element_type: &str,
     ) -> Option<String> {
         Some(push_body_steps(source, body, indent, element_type))
+    }
+
+    fn epilogue_steps(
+        &self,
+        source: &mut String,
+        body: &ComposedBody,
+        indent: &str,
+        element_type: &str,
+    ) -> Option<String> {
+        Some(push_epilogue_body_steps(source, body, indent, element_type))
     }
 
     fn store(&self, value: &str, _element_type: &str) -> Option<String> {

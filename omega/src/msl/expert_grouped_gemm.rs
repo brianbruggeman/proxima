@@ -1,6 +1,10 @@
 use proxima_numeric::float_layout::FloatLayout;
 
+#[cfg(feature = "metal-grouped-gemm")]
+use super::dialect::Msl;
 use super::*;
+#[cfg(feature = "metal-grouped-gemm")]
+use crate::render;
 
 /// A fused epilogue: the composed body and the operands it reads.
 pub(super) type GroupedEpilogue<'a> = (&'a ComposedBody, &'a [BoundOperand]);
@@ -340,7 +344,7 @@ impl GroupedTail<'_> {
             element_type,
             epilogue,
             stages,
-        );
+        )?;
         source.push_str("    }\n");
         return Ok(());
     }
@@ -369,7 +373,7 @@ impl GroupedTail<'_> {
         element_type,
         epilogue,
         stages,
-    );
+    )?;
     source.push_str("        }\n");
     push_grouped_consume(source, geometry);
     source.push_str("    }\n");
@@ -843,7 +847,7 @@ fn push_grouped_tile(
     element_type: &str,
     epilogue: GroupedEpilogue<'_>,
     stages: &GroupedStages,
-) {
+) -> Result<(), EmitError> {
     let (epilogue_body, epilogue_operands) = epilogue;
     source.push_str(&format!("            {} acc[8];\n", stages.accumulator.matrix()));
     source.push_str(&format!(
@@ -879,8 +883,9 @@ fn push_grouped_tile(
         element_type,
         epilogue_body,
         epilogue_operands,
-    );
+    )?;
     source.push_str("            threadgroup_barrier(mem_flags::mem_threadgroup);\n");
+    Ok(())
 }
 
 /// What each thread stages, fixed for the whole tile. Weights: two threads
@@ -1061,7 +1066,7 @@ fn push_grouped_multiply_accumulate(source: &mut String, stages: &GroupedStages)
 /// The accumulators go to `out_tile` token-major (`out_tile[token][feature]`,
 /// feature contiguous), then each lane owns 4 consecutive features of one
 /// token (16 lanes per token, two tokens per simdgroup step). The fused
-/// epilogue runs per element through [`push_reduce_epilogue_value`], reading
+/// epilogue runs per element through [`render::reduce_epilogue_value`], reading
 /// its operands at the element.s real `(token, feature)` coordinate, and the 4
 /// results leave as one vector store when the feature stride is 1, all 4 are
 /// in range and the address is aligned; otherwise as scalar stores.
@@ -1073,7 +1078,7 @@ fn push_grouped_writeback(
     element_type: &str,
     epilogue_body: &ComposedBody,
     epilogue_operands: &[BoundOperand],
-) {
+) -> Result<(), EmitError> {
     let out_scalar = stages.out_tile.scalar;
     let output_axes = &geometry.output_axes;
     let rank = geometry.rank;
@@ -1128,7 +1133,8 @@ j < (long)tile_count; j += {step}) {{\n"
     ));
     let accumulator_expr =
         format!("({element_type})out_tile[j * {GROUPED_TILE_ROWS} + o_col + lane_elem]");
-    let value = push_reduce_epilogue_value(
+    let value = render::reduce_epilogue_value(
+        &Msl,
         source,
         epilogue_body,
         epilogue_operands,
@@ -1137,7 +1143,8 @@ j < (long)tile_count; j += {step}) {{\n"
         "                            ",
         |dim| format!("coord[{}]", output_axes[dim]),
         &accumulator_expr,
-    );
+    )
+    .map_err(|refusal| EmitError::MslLayoutRefused { refusal })?;
     source.push_str(&format!("                            out_vals[lane_elem] = {value};\n"));
     source.push_str("                        }\n");
     source.push_str("                    }\n");
@@ -1160,6 +1167,7 @@ j < (long)tile_count; j += {step}) {{\n"
     }
     source.push_str("                }\n");
     source.push_str("            }\n");
+    Ok(())
 }
 
 /// The tail and non-contiguous fallback of [`push_grouped_writeback`]: one

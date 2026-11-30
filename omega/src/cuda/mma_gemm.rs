@@ -27,10 +27,7 @@ use super::grouped_gemm::{GroupedRoute, push_grouped_tile_origin};
 use super::int8_gemm::{
     INT8_FEATURE_TILE, INT8_TOKEN_TILE, Int8Gemm, int8_gemm_plan, push_int8_gemm_body,
 };
-use super::{
-    Codec, EmitError, Target, flat_packed_rows, packed_accessor_name, push_reduce_epilogue_write,
-    reduction_dims,
-};
+use super::{Codec, EmitError, Target, flat_packed_rows, packed_accessor_name, reduction_dims};
 use crate::backend::cuda::dialect::Cuda;
 use crate::lowering::{plain_weight_slot, weight_slot};
 use crate::render::{self, HardwareScalar, RunLevelOutputs};
@@ -989,7 +986,10 @@ pub(super) fn push_output_write(
             "        out_offset += output_coord[{position}] * u.out_strides[{axis}];\n"
         ));
     }
-    push_reduce_epilogue_write(
+    render::reduce_epilogue_write(
+        &Cuda {
+            target: plan.target,
+        },
         source,
         epilogue_body,
         epilogue_operands,
@@ -999,7 +999,8 @@ pub(super) fn push_output_write(
         |dim| format!("output_coord[{dim}]"),
         "flat[index]",
         "out_offset",
-    );
+    )
+    .map_err(|refusal| EmitError::CudaLayoutRefused { refusal })?;
     source.push_str("    }\n");
     Ok(())
 }

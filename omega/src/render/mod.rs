@@ -42,5 +42,5 @@ pub use elementwise::elementwise;
 pub(crate) use hardware::HARDWARE_COUNT;
 pub use hardware::{HardwareScalar, hardware_facts};
 pub use layout::{load, store, store_nan_branch, unpack};
-pub use reduce::{accumulator_row, ordered_fold};
+pub use reduce::{accumulator_row, ordered_fold, reduce_epilogue_value, reduce_epilogue_write};
 pub use refusal::Refusal;

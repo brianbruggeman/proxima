@@ -10,11 +10,12 @@ use alloc::format;
 use alloc::string::String;
 
 use proxima_numeric::DType;
-use proxima_tensor::{BoundOp, BoundOpKind, ReduceInit};
+use proxima_tensor::{BoundOp, BoundOpKind, BoundOperand, ComposedBody, ReduceInit};
 
 use super::dialect::Dialect;
 use super::hardware::HardwareScalar;
 use super::refusal::Refusal;
+use crate::identity::reduce_epilogue_is_identity;
 use crate::lowering::{Codec, gather_slots, reduction_dims};
 
 /// The row of `dialect` the accumulator format `accumulator` equals, field by field; `None` when
@@ -140,6 +141,103 @@ pub fn ordered_fold<D: Dialect>(
     source.push_str(&format!("{body_indent}seeded = true;\n"));
     source.push_str(&format!("{indent}}}\n"));
     Ok(())
+}
+
+/// A reduce's epilogue written to its output element `out_offset_expr`: the epilogue scratch, each
+/// operand's offset over the output coordinates `coord(dim)` and its read, the epilogue body steps
+/// and the store. The untouched identity epilogue is the one-line store of `accumulator_expr`.
+///
+/// # Errors
+/// [`Refusal::NoSpelling`] naming the first token the dialect does not spell.
+#[allow(clippy::too_many_arguments)] // the epilogue's body, operands, rank and both expressions are all distinct inputs
+pub fn reduce_epilogue_write<D: Dialect>(
+    dialect: &D,
+    source: &mut String,
+    epilogue_body: &ComposedBody,
+    epilogue_operands: &[BoundOperand],
+    output_rank: usize,
+    element_type: &str,
+    indent: &str,
+    coord: impl Fn(usize) -> String,
+    accumulator_expr: &str,
+    out_offset_expr: &str,
+) -> Result<(), Refusal> {
+    let value = reduce_epilogue_value(
+        dialect,
+        source,
+        epilogue_body,
+        epilogue_operands,
+        output_rank,
+        element_type,
+        indent,
+        coord,
+        accumulator_expr,
+    )?;
+    source.push_str(&format!(
+        "{indent}{}\n",
+        dialect.reduce_store(out_offset_expr, &value, element_type)
+    ));
+    Ok(())
+}
+
+/// The value half of [`reduce_epilogue_write`]: the operand reads and body steps, returning the
+/// expression holding the element to store, for a caller that packs several elements into one
+/// vector store.
+///
+/// # Errors
+/// [`Refusal::NoSpelling`] naming the first token the dialect does not spell.
+#[allow(clippy::too_many_arguments)] // see reduce_epilogue_write
+pub fn reduce_epilogue_value<D: Dialect>(
+    dialect: &D,
+    source: &mut String,
+    epilogue_body: &ComposedBody,
+    epilogue_operands: &[BoundOperand],
+    output_rank: usize,
+    element_type: &str,
+    indent: &str,
+    coord: impl Fn(usize) -> String,
+    accumulator_expr: &str,
+) -> Result<String, Refusal> {
+    if reduce_epilogue_is_identity(epilogue_body, epilogue_operands) {
+        return Ok(String::from(accumulator_expr));
+    }
+    let index = dialect.index().ok_or(Refusal::NoSpelling("index"))?;
+    let operand_count = epilogue_operands.len();
+    let scratch = dialect
+        .local_array(element_type, "epi_scratch", &[operand_count + 1])
+        .ok_or(Refusal::NoSpelling("array"))?;
+    source.push_str(&format!("{indent}{scratch}\n"));
+    let aliases = dialect.epilogue_aliases(epilogue_operands);
+    for (position, alias) in aliases.iter().enumerate() {
+        if *alias != position {
+            source.push_str(&format!(
+                "{indent}epi_scratch[{position}] = epi_scratch[{alias}];\n"
+            ));
+            continue;
+        }
+        let offset = format!("epi_off{position}");
+        let base = format!("u.epilogue_operand_base[{position}]");
+        source.push_str(&format!(
+            "{indent}{}\n",
+            dialect.variable(&index, &offset, &base)
+        ));
+        for dim in 0..output_rank {
+            source.push_str(&format!(
+                "{indent}{offset} += {} * u.epilogue_operand_strides[{position}][{dim}];\n",
+                coord(dim)
+            ));
+        }
+        source.push_str(&format!(
+            "{indent}epi_scratch[{position}] = {};\n",
+            dialect.epilogue_read(position, element_type)
+        ));
+    }
+    source.push_str(&format!(
+        "{indent}epi_scratch[{operand_count}] = {accumulator_expr};\n"
+    ));
+    dialect
+        .epilogue_steps(source, epilogue_body, indent, element_type)
+        .ok_or(Refusal::NoSpelling("epilogue steps"))
 }
 
 /// Write `reduction_coord` from the flat index `r`, innermost reduced axis first, then each

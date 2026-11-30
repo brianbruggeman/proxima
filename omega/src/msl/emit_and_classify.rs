@@ -3486,7 +3486,7 @@ pub enum TiledGemmRejection {
     /// plain cooperative-reduce path (`render_reduce`'s own broadcast gate),
     /// never on `push_tiled_gemm_body`'s per-tile write-back. A PLAIN
     /// (non-broadcast) epilogue is admitted and rendered generically by
-    /// `push_tiled_gemm_body`'s own reuse of `push_reduce_epilogue_write`
+    /// `push_tiled_gemm_body`'s own reuse of `render::reduce_epilogue_write`
     /// (see that call site's doc) -- this variant is reached only for the
     /// one epilogue shape the tail still cannot handle, and structurally
     /// this and `NotPlainProductReduce` should never both be false for the

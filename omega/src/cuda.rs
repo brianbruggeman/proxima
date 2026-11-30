@@ -1917,7 +1917,7 @@ fn validate(resolved: &BoundOp) -> Result<(), EmitError> {
         }
         // `render_reduce` (this module's `Keep::Reduce` renderer) now folds
         // `BoundOpKind::Reduce::epilogue_body` into its output write via
-        // `push_reduce_epilogue_write`, mirroring `crate::msl`/`crate::wgsl`.
+        // `render::reduce_epilogue_write`, shared with `crate::msl`/`crate::wgsl`.
         // Scan's renderer (`render_scan`) has no such write hook yet -- same
         // "no renderer, reject" contract, scoped to the one shape still
         // missing it.
@@ -2396,7 +2396,7 @@ pub(crate) fn push_body_steps(
 /// `epi_scratch[i]`/`epi_step{k}` instead of `push_body_steps`'s
 /// `scratch[i]`/`step{k}` so the epilogue's own operand table never collides
 /// with the fold's.
-fn push_epilogue_body_steps(
+pub(crate) fn push_epilogue_body_steps(
     source: &mut String,
     body: &ComposedBody,
     indent: &str,
@@ -2551,58 +2551,6 @@ fn hoisted_broadcast_epilogue(
         in_loop,
         value,
     }
-}
-
-/// Shared write tail for every CUDA reduce renderer that folds an output
-/// element ([`push_serial_reduce_body`], [`push_cooperative_reduce_body`]) —
-/// the CUDA counterpart of `crate::msl::push_reduce_epilogue_write`/
-/// `crate::wgsl::push_reduce_epilogue_write`. `coord` gives the OUTPUT-
-/// axis-order coordinate expression for axis `dim`. When the epilogue is the
-/// untouched identity default ([`reduce_epilogue_is_identity`]), this emits
-/// exactly the one-line `out[...] = accumulator;` write every caller emitted
-/// before epilogue fusion existed.
-#[allow(clippy::too_many_arguments)]
-fn push_reduce_epilogue_write(
-    source: &mut String,
-    epilogue_body: &ComposedBody,
-    epilogue_operands: &[BoundOperand],
-    output_rank: usize,
-    element_type: &str,
-    indent: &str,
-    coord: impl Fn(usize) -> String,
-    accumulator_expr: &str,
-    out_offset_expr: &str,
-) {
-    if reduce_epilogue_is_identity(epilogue_body, epilogue_operands) {
-        source.push_str(&format!(
-            "{indent}out[{out_offset_expr}] = {accumulator_expr};\n"
-        ));
-        return;
-    }
-    let epilogue_operand_count = epilogue_operands.len();
-    source.push_str(&format!(
-        "{indent}{element_type} epi_scratch[{}];\n",
-        epilogue_operand_count + 1
-    ));
-    for index in 0..epilogue_operand_count {
-        source.push_str(&format!(
-            "{indent}long long epi_off{index} = u.epilogue_operand_base[{index}];\n"
-        ));
-        for dim in 0..output_rank {
-            source.push_str(&format!(
-                "{indent}epi_off{index} += {} * u.epilogue_operand_strides[{index}][{dim}];\n",
-                coord(dim)
-            ));
-        }
-        source.push_str(&format!(
-            "{indent}epi_scratch[{index}] = epi{index}[epi_off{index}];\n"
-        ));
-    }
-    source.push_str(&format!(
-        "{indent}epi_scratch[{epilogue_operand_count}] = {accumulator_expr};\n"
-    ));
-    let epi_value = push_epilogue_body_steps(source, epilogue_body, indent, element_type);
-    source.push_str(&format!("{indent}out[{out_offset_expr}] = {epi_value};\n"));
 }
 
 /// NVRTC builtin math has no `erf` variant that matches the
@@ -3253,7 +3201,8 @@ fn push_serial_reduce_body(
                 "        broadcast_out_offset += broadcast_full_coord[{dim}] * u.broadcast_out_strides[{dim}];\n"
             ));
         }
-        push_reduce_epilogue_write(
+        crate::render::reduce_epilogue_write(
+            &Cuda { target },
             source,
             epilogue_body,
             epilogue_operands,
@@ -3263,7 +3212,8 @@ fn push_serial_reduce_body(
             |dim| format!("broadcast_full_coord[{dim}]"),
             "accumulator",
             "broadcast_out_offset",
-        );
+        )
+        .map_err(|refusal| EmitError::CudaLayoutRefused { refusal })?;
         source.push_str("    }\n");
         return Ok(());
     }
@@ -3273,7 +3223,8 @@ fn push_serial_reduce_body(
             "    out_offset += full_coord[{dim}] * u.out_strides[{dim}];\n"
         ));
     }
-    push_reduce_epilogue_write(
+    crate::render::reduce_epilogue_write(
+        &Cuda { target },
         source,
         epilogue_body,
         epilogue_operands,
@@ -3289,8 +3240,8 @@ fn push_serial_reduce_body(
         },
         "accumulator",
         "out_offset",
-    );
-    Ok(())
+    )
+    .map_err(|refusal| EmitError::CudaLayoutRefused { refusal })
 }
 
 fn push_reduction_coord_decompose(
@@ -4191,7 +4142,8 @@ fn push_cooperative_reduce_body(
                         hoisted.value
                     ));
                 }
-                None => push_reduce_epilogue_write(
+                None => crate::render::reduce_epilogue_write(
+                    &Cuda { target },
                     source,
                     epilogue_body,
                     epilogue_operands,
@@ -4201,7 +4153,8 @@ fn push_cooperative_reduce_body(
                     |dim| format!("broadcast_full_coord[{dim}]"),
                     "accumulator",
                     "broadcast_out_offset",
-                ),
+                )
+                .map_err(|refusal| EmitError::CudaLayoutRefused { refusal })?,
             }
         }
         source.push_str("    }\n");
@@ -4214,7 +4167,8 @@ fn push_cooperative_reduce_body(
             "    out_offset += full_coord[{dim}] * u.out_strides[{dim}];\n"
         ));
     }
-    push_reduce_epilogue_write(
+    crate::render::reduce_epilogue_write(
+        &Cuda { target },
         source,
         epilogue_body,
         epilogue_operands,
@@ -4230,8 +4184,8 @@ fn push_cooperative_reduce_body(
         },
         "accumulator",
         "out_offset",
-    );
-    Ok(())
+    )
+    .map_err(|refusal| EmitError::CudaLayoutRefused { refusal })
 }
 
 #[allow(clippy::too_many_arguments)] // one context per argument; a bundle would be a type that only relocates them
@@ -4378,7 +4332,7 @@ fn render_reduce(
             };
             source = source.replacen(last_parameter, with_scratch, 1);
         }
-        push_staged_matvec_body(&mut source, resolved, plan)?;
+        push_staged_matvec_body(target, &mut source, resolved, plan)?;
         "staged-matvec"
     } else if let Some(plan) = gemm {
         source = source.replacen(

@@ -309,7 +309,7 @@ pub enum EmitError {
 
     /// `crate::msl::render_reduce`'s own gate: every reduce renderer except
     /// the tiled `simdgroup_matrix` GEMM path funnels its output write
-    /// through `push_reduce_epilogue_write`, so a fused
+    /// through `render::reduce_epilogue_write`, so a fused
     /// `proxima_tensor::BoundOpKind::Reduce::epilogue_body` renders there;
     /// the tiled path has no such hook yet, so a non-identity epilogue on a
     /// shape that would otherwise take it is rejected here, named, rather
