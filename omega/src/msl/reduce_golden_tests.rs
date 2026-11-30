@@ -18,14 +18,19 @@ use crate::reduce_golden_cases_tests::{
 
 const WRITE_VAR: &str = "PROXIMA_WRITE_MSL_REDUCE_GOLDEN";
 const SMALL_FOLD: u32 = 8;
+const GATHERED_FOLD: u32 = 2048;
+// nine 32-element blocks: not a multiple of the 256 the row-blocked packed kernel needs, so `packed_row_block` declines
+const FLAT_BLOCK_RUN_FOLD: u32 = 288;
+const FLAT_BLOCK_ELEMENTS: u16 = 32;
 
-fn pin(name: &str, bound: &BoundOp, policy: NumericPolicy) {
+fn pin(name: &str, bound: &BoundOp, policy: NumericPolicy) -> String {
     let kernel = emit_with_knobs(bound, policy, &EmitKnobs::default()).expect("the reduce renders");
     let path = format!(
         "{}/src/msl_reduce_golden/{name}.msl",
         env!("CARGO_MANIFEST_DIR")
     );
     assert_golden(WRITE_VAR, &path, name, &kernel.source);
+    kernel.source
 }
 
 fn folds_as_tree(bound: &BoundOp, policy: NumericPolicy) -> bool {
@@ -103,4 +108,76 @@ fn metal_reduce_kernel_text_is_pinned_for_gathered_operand() {
     let dtype = elementwise_tanh_op(1).dtype;
     let bound = gathered_row_sum(dtype, 50_000, SMALL_FOLD, ROWS);
     pin("gathered_operand", &bound, NumericPolicy::default());
+}
+
+#[test]
+fn metal_reduce_kernel_text_is_pinned_for_rank_one_gathered_cooperative_fold() {
+    let dtype = elementwise_tanh_op(1).dtype;
+    let bound = gathered_row_sum(dtype, 50_000, GATHERED_FOLD, ROWS);
+    assert!(
+        folds_as_tree(&bound, NumericPolicy::llama_relaxed()),
+        "the case pins the cooperative form"
+    );
+    let source = pin(
+        "gathered_cooperative_fold",
+        &bound,
+        NumericPolicy::llama_relaxed(),
+    );
+    assert!(
+        source.contains("walk0") && source.contains("advance0"),
+        "the rank-1 walk renders the gathered operand"
+    );
+}
+
+#[test]
+fn metal_reduce_kernel_text_is_pinned_for_rank_one_packed_flat_block_cooperative_fold() {
+    let dtype = elementwise_tanh_op(1).dtype;
+    let formats: Vec<NumericFormat> = NumericFormat::every()
+        .filter(|format| {
+            matches!(format, NumericFormat::Block(_))
+                && format.packed_elements() == FLAT_BLOCK_ELEMENTS
+        })
+        .collect();
+    assert!(!formats.is_empty(), "the iteration visited no block format");
+    let mut pinned = 0;
+    for format in formats {
+        let token = format.name().expect("a named block format has a name");
+        let bound = packed_weight_product(dtype, ROWS, FLAT_BLOCK_RUN_FOLD, format);
+        let lowered_bound = lowered(
+            &bound,
+            NumericPolicy::llama_relaxed(),
+            &EmitKnobs::default(),
+        );
+        let row_blocked = packed_row_block(
+            &lowered_bound,
+            &lowered_bound.operand_formats().collect::<Vec<_>>(),
+            &EmitKnobs::default(),
+        )
+        .is_some();
+        if row_blocked {
+            continue;
+        }
+        pinned += 1;
+        assert!(
+            folds_as_tree(&bound, NumericPolicy::llama_relaxed()),
+            "{token} pins the cooperative form"
+        );
+        let source = pin(
+            &format!("packed_flat_block_cooperative_fold_{token}"),
+            &bound,
+            NumericPolicy::llama_relaxed(),
+        );
+        assert!(
+            source.contains("walk0") && source.contains("advance0") && source.contains("walk1"),
+            "{token}: the rank-1 walk renders the packed and the activation operand"
+        );
+        assert!(
+            !source.contains("q4k_header"),
+            "{token}: the Q4K super-block tiled arm is not the one pinned"
+        );
+    }
+    assert!(
+        pinned > 0,
+        "no block format reached the generic cooperative arm"
+    );
 }

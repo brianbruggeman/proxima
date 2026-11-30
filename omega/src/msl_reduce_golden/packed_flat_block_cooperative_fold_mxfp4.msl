@@ -1,0 +1,156 @@
+#include <metal_stdlib>
+using namespace metal;
+
+inline float proxima_erf(float x) {
+    float sign = x < 0.0f ? -1.0f : 1.0f;
+    float magnitude = fabs(x);
+    float t = 1.0f / fma(0.3275911f, magnitude, 1.0f);
+    float poly = t * fma(fma(fma(fma(1.061405429f, t, -1.453152027f), t, 1.421413741f), t, -0.284496736f), t, 0.254829592f);
+    return sign * fma(poly, -exp(-magnitude * magnitude), 1.0f);
+}
+
+
+static inline uint packed_element_0_code_scaled_bits(uint significand, int scale) {
+    if (significand == 0u) {
+        return 0u;
+    }
+    int lead = 31 - (int)clz(significand);
+    int biased = lead + scale + 127;
+    if (biased >= 255) {
+        return 0x7f800000u;
+    }
+    if (biased >= 1) {
+        return ((uint)biased << 23u) | ((significand << (uint)(23 - lead)) & 0x7fffffu);
+    }
+    int shift = scale + 149;
+    if (shift >= 0) {
+        return significand << (uint)shift;
+    }
+    return -shift >= 32 ? 0u : significand >> (uint)(-shift);
+}
+
+static inline float packed_element_0_code(uint code) {
+    uint mantissa = code & 0x1u;
+    uint exponent = (code >> 1u) & 0x3u;
+    uint sign = ((code >> 3u) & 1u) << 31u;
+    uint significand = exponent == 0u ? mantissa : (0x2u | mantissa);
+    int scale = exponent == 0u ? (1 - (1) - 1) : ((int)exponent - (1) - 1);
+    return as_type<float>(sign | packed_element_0_code_scaled_bits(significand, scale));
+}
+
+static inline uint packed_element_0_scale_scaled_bits(uint significand, int scale) {
+    if (significand == 0u) {
+        return 0u;
+    }
+    int lead = 31 - (int)clz(significand);
+    int biased = lead + scale + 127;
+    if (biased >= 255) {
+        return 0x7f800000u;
+    }
+    if (biased >= 1) {
+        return ((uint)biased << 23u) | ((significand << (uint)(23 - lead)) & 0x7fffffu);
+    }
+    int shift = scale + 149;
+    if (shift >= 0) {
+        return significand << (uint)shift;
+    }
+    return -shift >= 32 ? 0u : significand >> (uint)(-shift);
+}
+
+static inline float packed_element_0_scale(uint code) {
+    uint mantissa = code & 0x0u;
+    uint exponent = (code >> 0u) & 0xffu;
+    uint sign = ((code >> 8u) & 1u) << 31u;
+    if (exponent == 0xffu && mantissa == 0x0u) {
+        return as_type<float>(sign | 0x7f800000u | 0x400000u | (mantissa << 23u));
+    }
+    uint significand = exponent == 0u ? 1u : (0x1u | mantissa);
+    int scale = exponent == 0u ? -127 : ((int)exponent - (127) - 0);
+    return as_type<float>(sign | packed_element_0_scale_scaled_bits(significand, scale));
+}
+
+static inline float packed_element_0(device const uchar *buffer, uint base, uint index) {
+    uint code_low_address = (8u + ((index % 16u) * 8u) + (((index / 16u) % 2u) * 4u));
+    uint code_low = (((uint)buffer[base + code_low_address / 8u]) >> (code_low_address % 8u)) & 0xfu;
+    uint code = code_low;
+    float level = packed_element_0_code(code) * (1.0f) - (0.0f);
+    float scale = packed_element_0_scale((((uint)buffer[base + 0u + 0u] << 0u)));
+    float value = level * scale;
+    return value;
+}
+
+struct Uniforms {
+    long output_total;
+    long reduction_total;
+    long output_extents[1];
+    long reduction_extents[1];
+    long operand_base[2];
+    long operand_strides[2][2];
+    long out_base;
+    long out_strides[2];
+};
+
+kernel void omega_reduce_r2_o1_n2_multiply_add_zero(
+    device const uchar* in0 [[buffer(0)]],
+    device const float* in1 [[buffer(1)]],
+    device float* out [[buffer(2)]],
+    constant Uniforms& u [[buffer(3)]],
+    uint gid [[thread_position_in_grid]])
+{
+    long output_index = (long)gid / 128;
+    if (output_index >= u.output_total) { return; }
+    uint lane = gid % 128u;
+    long full_coord[2];
+    full_coord[0] = 0;
+    full_coord[1] = 0;
+    long output_coord[1];
+    uint remaining = (uint)output_index;
+    output_coord[0] = remaining % (uint)u.output_extents[0]; remaining /= (uint)u.output_extents[0];
+    full_coord[0] = output_coord[0];
+    float accumulator;
+    bool seeded;
+    if (lane == 0u) {
+        accumulator = 0.0f;
+        seeded = true;
+    } else {
+        accumulator = 0.0f;
+        seeded = true;
+    }
+    long stride0 = u.operand_strides[0][1];
+    long off0 = u.operand_base[0];
+    off0 += full_coord[0] * u.operand_strides[0][0];
+    off0 += (long)lane * stride0;
+    int walk0 = (int)off0;
+    int advance0 = (int)(stride0 * 128);
+    long stride1 = u.operand_strides[1][1];
+    long off1 = u.operand_base[1];
+    off1 += full_coord[0] * u.operand_strides[1][0];
+    off1 += (long)lane * stride1;
+    int walk1 = (int)off1;
+    int advance1 = (int)(stride1 * 128);
+    for (int r = (int)lane; r < (int)u.reduction_total; r += 128) {
+        float scratch[2];
+        scratch[0] = packed_element_0(in0, (uint)(((walk0) / 32u) * 17u), (uint)((walk0) % 32u));
+        scratch[1] = in1[walk1];
+        float step0 = (scratch[0] * scratch[1]);
+        float value = step0;
+        accumulator = seeded ? (accumulator + value) : value;
+        seeded = true;
+        walk0 += advance0;
+        walk1 += advance1;
+    }
+    float partial = simd_sum(accumulator);
+    threadgroup float partials[4];
+    if (lane % 32u == 0u) { partials[lane / 32u] = partial; }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (lane == 0u) {
+        float reduced = partials[0];
+        for (uint fold_index = 1u; fold_index < 4u; ++fold_index) {
+            reduced = (reduced + partials[fold_index]);
+        }
+        long out_offset = u.out_base;
+        out_offset += full_coord[0] * u.out_strides[0];
+        out_offset += full_coord[1] * u.out_strides[1];
+        out[out_offset] = reduced;
+    }
+}

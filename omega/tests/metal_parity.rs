@@ -12,10 +12,14 @@
 use conflaguration::Validate;
 use omega::MetalError;
 use proxima_numeric::codec::Codec;
+use proxima_numeric::{DType, NumericFormat, NumericPolicy, decode_blocks, encode_blocks};
 use proxima_tensor::spec::{ProgramSpec, elementwise};
 use proxima_tensor::test_support::Lcg;
-use proxima_tensor::{AxisIndex, AxisTerm, BoundOpKind, Extent, IndexMap, IndexPattern, Keep, NodeId, Op, QuantizedBlock, Reduce, ReduceInit, ScalarOp, TensorError, affine, append, bind, evaluate, infer, projection};
-use proxima_numeric::{DType, NumericPolicy};
+use proxima_tensor::{
+    AxisIndex, AxisTerm, BoundOpKind, Extent, IndexMap, IndexPattern, Keep, NodeId, Op,
+    QuantizedBlock, Reduce, ReduceInit, ScalarOp, TensorError, affine, append, bind, evaluate,
+    infer, projection,
+};
 
 /// The last node `program` builds -- what every fixture in this file treats
 /// as "the answer" by construction. `bind_plain`'s reachability pass
@@ -2494,3 +2498,104 @@ async fn metal_matmul_parity_across_codec_and_dtype(
 // unsupported on Metal, so this contract has no live case to assert against
 // -- a future codec added to `QuantizedBlock` ahead of its own MSL unpack
 // kernel should get this test (and a single `#[case]`) back.
+
+/// Rank-1 cooperative fold over a GATHERED operand at an embedding width: the arm
+/// `push_cooperative_reduce_body` renders with `walk0`/`advance0` and a gather fetch.
+/// `llama_relaxed` is what makes the reduce fold as a tree; the 1e-3 bound covers the
+/// reordered 2048-term sum of unit-magnitude products.
+#[test]
+fn metal_gathered_row_cooperative_fold_matches_cpu_at_embedding_width() {
+    let (vocab, embed_dim, seq, out_dim) = (512usize, 2048usize, 4usize, 3usize);
+    let program =
+        embedding_matmul_program(vocab as u32, embed_dim as u32, seq as u32, out_dim as u32);
+    let table_data = random_vec(41, vocab * embed_dim);
+    let ids_data = [3.0, 511.0, 250.0, 0.0];
+    let weight_data = random_vec(43, embed_dim * out_dim);
+
+    let cpu = evaluate(&program, &[], &[&table_data, &ids_data, &weight_data], &[])
+        .expect("cpu gathered matvec evaluates");
+    let metal = omega::execute(
+        &program,
+        &[],
+        &[
+            table_data.as_slice().into(),
+            ids_data.as_slice().into(),
+            weight_data.as_slice().into(),
+        ],
+        &[],
+        NumericPolicy::llama_relaxed(),
+    )
+    .expect("metal gathered cooperative fold executes on a real device");
+
+    assert_parity_within(
+        "gathered_row_cooperative_fold",
+        cpu.root(),
+        metal.root(),
+        1e-3,
+    );
+}
+
+/// Rank-1 cooperative fold over a PACKED flat-block weight (a 32-element block format, found
+/// by property) whose 288-element row `packed_row_block` declines for not being whole
+/// 256-element groups, so the generic `operand_read` walk renders. The oracle is the CPU
+/// matmul over the codec's own decode of the same bytes.
+#[test]
+fn metal_packed_flat_block_row_cooperative_fold_matches_dequantized_cpu() {
+    let formats: Vec<NumericFormat> = NumericFormat::every()
+        .filter(|format| {
+            matches!(format, NumericFormat::Block(_)) && format.packed_elements() == 32
+        })
+        .collect();
+    assert!(!formats.is_empty(), "the iteration visited no block format");
+    for format in formats {
+        assert_packed_flat_block_parity(format);
+    }
+}
+
+fn assert_packed_flat_block_parity(format: NumericFormat) {
+    let token = format.name().expect("a named block format has a name");
+    let (rows, k) = (4usize, 288usize);
+    let weights: Vec<_> = random_vec(47, rows * k)
+        .into_iter()
+        .map(|value| value * 4.0 - 2.0)
+        .collect();
+    let activation: Vec<_> = random_vec(53, k)
+        .into_iter()
+        .map(|value| value * 4.0 - 2.0)
+        .collect();
+    let mut packed = vec![0u8; format.packed_len(rows * k).expect("whole blocks per row")];
+    encode_blocks(&format, &weights, &mut packed).expect("the block format encodes the rows");
+    let mut dequantized = vec![Default::default(); rows * k];
+    decode_blocks(&format, &packed, &mut dequantized).expect("the block format decodes the rows");
+
+    let compute = NumericFormat::host_element()
+        .to_dtype()
+        .expect("the host element is a scalar layout");
+    let (packed_program, packed_sum) =
+        codec_matmul_program(rows as u32, k as u32, compute, compute);
+    let metal = omega::execute(
+        &packed_program,
+        &[],
+        &[
+            QuantizedBlock::Packed {
+                codec: format,
+                bytes: &packed,
+            },
+            activation.as_slice().into(),
+        ],
+        &[packed_sum],
+        NumericPolicy::llama_relaxed(),
+    )
+    .expect("metal packed flat-block cooperative fold executes on a real device");
+
+    let (cpu_program, cpu_sum) = codec_matmul_program(rows as u32, k as u32, compute, compute);
+    let cpu = evaluate(&cpu_program, &[], &[&dequantized, &activation], &[cpu_sum])
+        .expect("dequantized cpu matmul evaluates");
+
+    assert_parity_within(
+        &format!("packed_flat_block_row_cooperative_fold_{token}"),
+        cpu.root(),
+        metal.root(),
+        1e-3,
+    );
+}
