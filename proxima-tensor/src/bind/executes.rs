@@ -503,6 +503,9 @@ pub struct Executes {
     /// Keys one split holds at or above the knee, which is also the key count the knee sits at,
     /// e.g. `Some(128)`; `None` when the device splits no attention's key range.
     pub attention_keys_per_split_at_scale: Option<u32>,
+    /// Score rows at and above which a top-fraction selection collapses into one form where the
+    /// grant renders it, e.g. `Some(8)`; `None` when the device collapses none.
+    pub top_fraction_min_rows: Option<u64>,
 }
 
 impl Executes {
@@ -550,6 +553,7 @@ impl Executes {
         reduce_broadcast_cap: None,
         attention_keys_per_split: None,
         attention_keys_per_split_at_scale: None,
+        top_fraction_min_rows: None,
     };
 
     /// The unfused algebra only.
@@ -580,6 +584,7 @@ impl Executes {
         reduce_broadcast_cap: None,
         attention_keys_per_split: None,
         attention_keys_per_split_at_scale: None,
+        top_fraction_min_rows: None,
     };
 
     #[must_use]
@@ -611,6 +616,7 @@ impl Executes {
             reduce_broadcast_cap: self.reduce_broadcast_cap,
             attention_keys_per_split: self.attention_keys_per_split,
             attention_keys_per_split_at_scale: self.attention_keys_per_split_at_scale,
+            top_fraction_min_rows: self.top_fraction_min_rows,
         }
     }
 
@@ -643,6 +649,7 @@ impl Executes {
             reduce_broadcast_cap: self.reduce_broadcast_cap,
             attention_keys_per_split: self.attention_keys_per_split,
             attention_keys_per_split_at_scale: self.attention_keys_per_split_at_scale,
+            top_fraction_min_rows: self.top_fraction_min_rows,
         }
     }
 
@@ -676,6 +683,7 @@ impl Executes {
             reduce_broadcast_cap: self.reduce_broadcast_cap,
             attention_keys_per_split: self.attention_keys_per_split,
             attention_keys_per_split_at_scale: self.attention_keys_per_split_at_scale,
+            top_fraction_min_rows: self.top_fraction_min_rows,
         }
     }
 
@@ -710,6 +718,7 @@ impl Executes {
             reduce_broadcast_cap: self.reduce_broadcast_cap,
             attention_keys_per_split: self.attention_keys_per_split,
             attention_keys_per_split_at_scale: self.attention_keys_per_split_at_scale,
+            top_fraction_min_rows: self.top_fraction_min_rows,
         }
     }
 
@@ -743,6 +752,7 @@ impl Executes {
             reduce_broadcast_cap: self.reduce_broadcast_cap,
             attention_keys_per_split: self.attention_keys_per_split,
             attention_keys_per_split_at_scale: self.attention_keys_per_split_at_scale,
+            top_fraction_min_rows: self.top_fraction_min_rows,
         }
     }
 
@@ -911,6 +921,16 @@ impl Executes {
         }
     }
 
+    /// Sets the score rows at and above which a top-fraction selection collapses; `None` leaves
+    /// every selection uncollapsed.
+    #[must_use]
+    pub const fn with_top_fraction_min_rows(self, min_rows: Option<u64>) -> Self {
+        Self {
+            top_fraction_min_rows: min_rows,
+            ..self
+        }
+    }
+
     /// Sets the row a layout without a narrower row is computed in; `None` leaves it unknown.
     #[must_use]
     pub const fn with_word_layout(self, word: Option<FloatLayout>) -> Self {
@@ -969,6 +989,7 @@ impl Executes {
             reduce_broadcast_cap: self.reduce_broadcast_cap,
             attention_keys_per_split: self.attention_keys_per_split,
             attention_keys_per_split_at_scale: self.attention_keys_per_split_at_scale,
+            top_fraction_min_rows: self.top_fraction_min_rows,
         }
     }
 
@@ -1094,6 +1115,11 @@ impl Executes {
                 other.attention_keys_per_split_at_scale,
             ) {
                 (Some(left), Some(right)) if left == right => Some(left),
+                _ => None,
+            },
+            top_fraction_min_rows: match (self.top_fraction_min_rows, other.top_fraction_min_rows)
+            {
+                (Some(left), Some(right)) => Some(if left > right { left } else { right }),
                 _ => None,
             },
         }

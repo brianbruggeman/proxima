@@ -113,6 +113,9 @@ pub fn executes_for(knobs: &EmitKnobs) -> Executes {
             Some(crate::sized::ELEMENTWISE_RECIPROCAL_MIN_ELEMENTS),
             Some(RECIPROCAL_DECOMPOSITION_MAX_ELEMENTS),
         );
+    #[cfg(feature = "top-fraction-fusion")]
+    let granted =
+        granted.with_top_fraction_min_rows(Some(crate::sized::SELECTION_TOP_FRACTION_MIN_ROWS));
     let granted = with_reduce_widening(granted);
     let granted = if cfg!(feature = "metal-moe-mul-mat-id") {
         granted.with(Form::RoundBatchedReduce)

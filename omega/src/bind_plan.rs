@@ -8,7 +8,11 @@ use alloc::vec::Vec;
 use proxima_numeric::{
     DType, DecodePlan, FloatLayout, NumericFormat, NumericPolicy, NumericRewrite, admit,
 };
+#[cfg(feature = "std")]
+use alloc::borrow::Cow;
 use proxima_tensor::bind::{LeafFormats, bind_with_fusion_and_leaf_formats};
+#[cfg(feature = "std")]
+use proxima_tensor::bind::narrow_accumulations;
 use proxima_tensor::{
     BoundOp, BoundOpKind, Executes, Form, Keep, NodeId, Op, ReduceInit, ScalarOp, Shapes,
     TensorError, bind_unfused, correct_packed_matmul_layouts, derive_activation_quantize,
@@ -120,6 +124,39 @@ pub fn configured_policy(
         return numeric;
     }
     layout.apply_to(numeric)
+}
+
+/// The program to bind and the [`BindConfig`] to bind it with, from the policy source and the
+/// `facts` alone, so every planner assembles them here instead of by its own rule.
+///
+/// `policy` is the named `numeric` policy with `None`, or the configured one with the dense MMA
+/// input layout ([`configured_policy`]); either way it is bound under `facts`
+/// ([`binding_policy`]), which also narrows an f64 accumulation island once so the dtype gate,
+/// the inferred shapes and the bind read one program. `fusion` is `allow_fusion` and, when the
+/// caller holds one, the cached-attention override. A top-fraction threshold the facts state
+/// rides into the config. Feed the result to [`bind_lowered`].
+#[cfg(feature = "std")]
+#[must_use]
+pub fn bind_inputs<'a, 'program>(
+    program: &'program [Op],
+    policy: (NumericPolicy, Option<DenseMmaInputLayout>),
+    fusion: (bool, Option<bool>),
+    activation_storage: Option<Codec>,
+    formats: &'a LeafFormats,
+    facts: &Executes,
+) -> (Cow<'program, [Op]>, BindConfig<'a>) {
+    let (numeric, layout) = policy;
+    let (allow_fusion, fuse_cached_attention) = fusion;
+    let configured = layout.map_or(numeric, |layout| configured_policy(numeric, layout, facts));
+    let binding = binding_policy(configured, facts);
+    let narrowed = narrow_accumulations(program, binding);
+    let config = BindConfig::new(binding, allow_fusion, formats)
+        .with_fused_cached_attention(fuse_cached_attention.unwrap_or(binding.reassociation))
+        .with_activation_storage(activation_storage);
+    let config = facts
+        .top_fraction_min_rows
+        .map_or(config, |min_rows| config.with_top_fraction(min_rows));
+    (narrowed, config)
 }
 
 /// Binds `program` for `executes` and runs the passes that grant asks for.
@@ -611,3 +648,7 @@ mod admission_tests {
         assert!(refused_by_dialect.is_empty(), "{refused_by_dialect:?}");
     }
 }
+
+#[cfg(all(test, feature = "std"))]
+#[path = "bind_inputs_tests.rs"]
+mod bind_inputs_tests;

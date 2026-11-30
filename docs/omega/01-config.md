@@ -112,7 +112,7 @@ Five defaults are not literals in this file: `cpu_workers`, `independent_ops`, `
 
 ## 4. When a value is wrong, the error names the field
 
-Validation runs in `from_file`, in `build()`, and again inside `plan_named_with_config` (`backend.rs:725`), so a config assembled without a check still cannot reach a backend. Three real failures from `omega_hello_tensor`.
+Validation runs in `from_file`, in `build()`, and again inside `plan_named_with_config` (`backend.rs:723`), so a config assembled without a check still cannot reach a backend. Three real failures from `omega_hello_tensor`.
 
 A value out of range, against `omega/examples/configs/bad_workers.toml` (`cpu_workers = 0`):
 

@@ -34,7 +34,7 @@ use proxima_core::kv_carry::{
 use proxima_primitives::sync::blocking::Mutex;
 
 use crate::bind_plan::{
-    BindConfig, Bound, bind_and_lower, bind_lowered, configured_policy, finish_bound,
+    BindConfig, Bound, bind_and_lower, bind_inputs, bind_lowered, configured_policy, finish_bound,
 };
 use crate::config::{ResourceConstraints, RuntimeConfig};
 use crate::cuda::target::Target;
@@ -836,10 +836,16 @@ pub(crate) fn bind_cuda_lowered(
     check_shapes: impl FnOnce(&Shapes) -> Result<(), CudaDriverError>,
 ) -> Result<(Bound, Shapes, Vec<NodeId>, LeafFormats), CudaDriverError> {
     let no_formats = LeafFormats::none();
-    let bind_config = BindConfig::new(numeric_policy, allow_fusion, &no_formats)
-        .with_activation_storage(activation_storage);
-    bind_lowered(
+    let (narrowed, bind_config) = bind_inputs(
         program,
+        (numeric_policy, None),
+        (allow_fusion, None),
+        activation_storage,
+        &no_formats,
+        facts,
+    );
+    bind_lowered(
+        &narrowed,
         symbols,
         blocks,
         outputs,
