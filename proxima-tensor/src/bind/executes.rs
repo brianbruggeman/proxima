@@ -81,7 +81,8 @@ pub enum Form {
     /// The planner binds under the caller's numeric policy as given, with the cached-attention
     /// fusion permission the caller states, and applies the configured dense MMA input layout when
     /// it renders, not when it binds. A backend without it binds under the layout-applied policy
-    /// and lets the policy's reassociation grant decide cached-attention fusion.
+    /// and lets the policy's reassociation grant decide cached-attention fusion. The host executor
+    /// grants it: it binds under the step's own numeric policy and fusion switches.
     CallerKnobsAtBind,
 }
 
@@ -547,7 +548,8 @@ impl Executes {
             .with(Form::ActivationQuantizedDot)
             .with(Form::FusedDecodeDot)
             .with(Form::PositionTiledPacked)
-            .with(Form::DecodedOperands),
+            .with(Form::DecodedOperands)
+            .with(Form::CallerKnobsAtBind),
         limits: DeviceLimits::UNIFIED,
         activation: None,
         contraction: None,

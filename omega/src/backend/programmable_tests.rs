@@ -83,6 +83,16 @@ fn measuring_a_cpu_candidate_binds_once_across_identity_and_executes() {
     let named = named(&[1.0, -2.0, 3.0, -4.0], &[10.0, 20.0, 30.0, 40.0]);
     let config = cpu_config();
 
+    let (planned, plan_binds) = crate::bind_plan::BIND_AND_LOWER_CALLS.scoped(|| {
+        plan_configured_candidate(&config, Engine::Cpu, None, &program, &[], &named, &outputs)
+    });
+    let mut seeded = planned.expect("the CPU candidate must plan");
+    assert_eq!(plan_binds, 1, "the entry's one lowering is the plan's only bind");
+    let (executed, execute_binds) = crate::bind_plan::BIND_AND_LOWER_CALLS
+        .scoped(|| execute_plan_named(&mut seeded, &named));
+    executed.expect("the seeded CPU plan must execute");
+    assert_eq!(execute_binds, 0, "the first execute takes the lowered program");
+
     let (measured, binds) = crate::bind_plan::BIND_AND_LOWER_CALLS.scoped(|| {
         let mut plan =
             plan_configured_candidate(&config, Engine::Cpu, None, &program, &[], &named, &outputs)?;
@@ -107,7 +117,7 @@ fn measuring_a_cpu_candidate_binds_once_across_identity_and_executes() {
     );
     assert_eq!(
         binds, 1,
-        "the identity bind fills the memo; every execute hits"
+        "the entry's lowering fills the memo; the identity and every execute hit"
     );
 }
 

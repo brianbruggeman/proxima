@@ -92,29 +92,13 @@ use proxima_tensor::cpu::CpuStepPlan;
 use proxima_tensor::cpu::ExpertSource;
 use proxima_tensor::{Evaluated, Executes, NodeId, Op, QuantizedBlock, TensorError};
 
-#[cfg(any(
-    feature = "wgpu-backend",
-    feature = "cuda-driver",
-    all(feature = "metal", target_os = "macos")
-))]
+#[cfg(proxima_lower_front)]
 use crate::bind_plan::{Lowered, lower_for};
-#[cfg(any(
-    feature = "wgpu-backend",
-    feature = "cuda-driver",
-    all(feature = "metal", target_os = "macos")
-))]
+#[cfg(proxima_lower_front)]
 use crate::block_contract::BlockContractError;
-#[cfg(any(
-    feature = "wgpu-backend",
-    feature = "cuda-driver",
-    all(feature = "metal", target_os = "macos")
-))]
+#[cfg(proxima_lower_front)]
 use alloc::borrow::Cow;
-#[cfg(any(
-    feature = "wgpu-backend",
-    feature = "cuda-driver",
-    all(feature = "metal", target_os = "macos")
-))]
+#[cfg(proxima_lower_front)]
 use proxima_tensor::Form;
 #[cfg(feature = "cpu")]
 use crate::{
@@ -431,6 +415,69 @@ impl GpuDriver {
                     self.name()
                 ))
             })
+    }
+}
+
+/// The program, symbols, named blocks and outputs an entry plans over.
+type PlanInputs<'a> = (
+    &'a [Op],
+    &'a [u64],
+    &'a [(&'a str, QuantizedBlock<'a>)],
+    &'a [NodeId],
+);
+
+/// What an entry hands the lowered program to, as one value: the host executor or a GPU driver.
+/// The engine and the driver option a caller names resolve into it once ([`Driver::named`],
+/// [`Driver::strict`]), so no entry branches on the engine above the facts and the lowering.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Driver {
+    Cpu,
+    Gpu(GpuDriver),
+}
+
+impl From<GpuDriver> for Driver {
+    fn from(driver: GpuDriver) -> Self {
+        Driver::Gpu(driver)
+    }
+}
+
+impl Driver {
+    /// `plan_named`'s resolution: a GPU engine with no driver named takes [`GpuDriver::for_target`].
+    pub(crate) fn named(
+        engine: Engine,
+        gpu_driver: Option<GpuDriver>,
+    ) -> Result<Self, BackendError> {
+        Self::strict(engine, gpu_driver.or_else(GpuDriver::for_target))
+    }
+
+    /// A GPU engine with no driver is [`BackendError::NoGpuDriver`]; a CPU engine ignores `driver`.
+    pub(crate) fn strict(engine: Engine, driver: Option<GpuDriver>) -> Result<Self, BackendError> {
+        match engine {
+            Engine::Cpu => Ok(Driver::Cpu),
+            Engine::Gpu => driver
+                .map(Driver::Gpu)
+                .ok_or(BackendError::NoGpuDriver),
+        }
+    }
+
+    /// The cached-attention fusion permission a named plan binds with: the CPU always fuses.
+    #[cfg(proxima_lower_front)]
+    const fn fuses_cached_attention_when_named(self) -> bool {
+        matches!(self, Driver::Cpu)
+    }
+}
+
+/// [`device_facts`] for either kind of driver: the host executor states [`Executes::CPU`].
+///
+/// # Errors
+/// [`device_facts`]'s, for a GPU driver.
+pub(crate) fn driver_facts(
+    driver: Driver,
+    config: Option<&RuntimeConfig>,
+) -> Result<Executes, BackendError> {
+    match driver {
+        Driver::Cpu => Ok(Executes::CPU),
+        Driver::Gpu(gpu) => device_facts(gpu, config),
     }
 }
 
@@ -1005,104 +1052,179 @@ fn plan_configured_candidate(
     named: &[(&str, QuantizedBlock<'_>)],
     outputs: &[NodeId],
 ) -> Result<Plan, BackendError> {
-    if engine == Engine::Cpu {
-        #[cfg(feature = "cpu")]
-        {
-            for (field, value) in [
-                (
-                    "max_device_buffer_bytes",
-                    config.constraints.max_device_buffer_bytes,
-                ),
-                (
-                    "max_single_device_buffer_bytes",
-                    config.constraints.max_single_device_buffer_bytes,
-                ),
-            ] {
-                if value.is_some() {
-                    return Err(BackendError::UnsupportedConstraint {
-                        backend: "cpu",
-                        field,
-                        reason: "cpu plans own no device buffers",
-                    });
-                }
-            }
-            let input_contract = capture_input_contract(program, symbols, named)?;
-            let execution = TensorExecutionConfig::builder()
-                .numeric(config.numeric)
-                .allow_fusion(config.allow_fusion)
-                .exact_activations(config.exact_activations)
-                .maybe_max_host_tensor_bytes(config.constraints.max_host_tensor_bytes)
-                .build();
-            if let Some(limit) = execution.max_host_tensor_bytes {
-                let requested = cpu_tensor_reserved_bytes(
-                    program,
-                    symbols,
-                    named,
-                    outputs,
-                    &[],
-                    &execution,
-                    cpu_step_binder,
-                )?;
-                if requested > limit {
-                    return Err(BackendError::ResourceLimit {
-                        backend: "cpu",
-                        field: "max_host_tensor_bytes",
-                        requested,
-                        limit,
-                    });
-                }
-            }
-            return Ok(Plan::Cpu(Box::new(CpuPlan {
-                program: program.to_vec(),
-                symbols: symbols.to_vec(),
-                outputs: outputs.to_vec(),
-                free_buffers: BufferPools::default(),
-                validated_weight_nodes: None,
-                step: cpu_step_plan(NumericPolicy::bit_exact()),
-                exact_activations: config.exact_activations,
-                execution_config: Some(execution),
-                input_contract,
-                bind_memo: None,
-            })));
-        }
-        #[cfg(not(feature = "cpu"))]
-        return Err(BackendError::NotCompiled {
-            backend: "cpu",
-            feature: "cpu",
-        });
-    }
-    plan_configured_gpu(config, driver, program, symbols, named, outputs)
+    plan_driver_configured(
+        config,
+        Driver::strict(engine, driver)?,
+        program,
+        symbols,
+        named,
+        outputs,
+    )
 }
 
-fn plan_configured_gpu(
+#[cfg(not(proxima_lower_front))]
+fn plan_driver_configured(
     config: &RuntimeConfig,
-    driver: Option<GpuDriver>,
-    program: &[Op],
-    symbols: &[u64],
-    named: &[(&str, QuantizedBlock<'_>)],
-    outputs: &[NodeId],
-) -> Result<Plan, BackendError> {
-    let driver = driver.ok_or(BackendError::NoGpuDriver)?;
-    plan_gpu_configured(config, driver, program, symbols, named, outputs)
-}
-
-#[cfg(not(any(
-    feature = "wgpu-backend",
-    feature = "cuda-driver",
-    all(feature = "metal", target_os = "macos")
-)))]
-fn plan_gpu_configured(
-    config: &RuntimeConfig,
-    driver: GpuDriver,
+    driver: Driver,
     _program: &[Op],
     _symbols: &[u64],
     _named: &[(&str, QuantizedBlock<'_>)],
     _outputs: &[NodeId],
 ) -> Result<Plan, BackendError> {
-    device_facts(driver, Some(config)).and(Err(BackendError::NoGpuDriver))
+    match driver {
+        Driver::Cpu => Err(BackendError::NotCompiled {
+            backend: "cpu",
+            feature: "cpu",
+        }),
+        Driver::Gpu(_) => driver_facts(driver, Some(config)).and(Err(BackendError::NoGpuDriver)),
+    }
 }
 
-/// [`plan_configured_gpu`]'s body: lower once under `config`, then let `driver` render and run.
+/// The configured entry: facts and one lowering ([`lower_front`]) under `config`, then the one
+/// match that hands the lowered program to the CPU plan or to the GPU driver.
+#[cfg(proxima_lower_front)]
+fn plan_driver_configured(
+    config: &RuntimeConfig,
+    driver: Driver,
+    program: &[Op],
+    symbols: &[u64],
+    named: &[(&str, QuantizedBlock<'_>)],
+    outputs: &[NodeId],
+) -> Result<Plan, BackendError> {
+    let staged = resolve_named_blocks(program, named).map(|blocks| {
+        let front = lower_front(
+            driver,
+            Some(config),
+            program,
+            symbols,
+            &blocks,
+            outputs,
+            (config.numeric, true),
+            (None, &[]),
+        );
+        (blocks, front)
+    });
+    match driver {
+        Driver::Cpu => plan_cpu_configured(
+            config,
+            (program, symbols, named, outputs),
+            staged.ok().and_then(|(_, front)| front.ok()),
+        ),
+        Driver::Gpu(gpu) => {
+            let (blocks, front) = staged?;
+            plan_gpu_configured(config, gpu, (program, symbols), &blocks, front?)
+        }
+    }
+}
+
+/// The CPU's plan admission, run after the lowering: device-buffer constraints refused, the input
+/// contract captured, the host tensor envelope checked. `front` is the lowered program when every
+/// named block was present at plan time; a plan without one binds on its first execute.
+#[cfg(feature = "cpu")]
+fn plan_cpu_configured(
+    config: &RuntimeConfig,
+    (program, symbols, named, outputs): PlanInputs<'_>,
+    front: Option<Front<'_>>,
+) -> Result<Plan, BackendError> {
+    for (field, value) in [
+        (
+            "max_device_buffer_bytes",
+            config.constraints.max_device_buffer_bytes,
+        ),
+        (
+            "max_single_device_buffer_bytes",
+            config.constraints.max_single_device_buffer_bytes,
+        ),
+    ] {
+        if value.is_some() {
+            return Err(BackendError::UnsupportedConstraint {
+                backend: "cpu",
+                field,
+                reason: "cpu plans own no device buffers",
+            });
+        }
+    }
+    let input_contract = capture_input_contract(program, symbols, named)?;
+    let execution = TensorExecutionConfig::builder()
+        .numeric(config.numeric)
+        .allow_fusion(config.allow_fusion)
+        .exact_activations(config.exact_activations)
+        .maybe_max_host_tensor_bytes(config.constraints.max_host_tensor_bytes)
+        .build();
+    if let Some(limit) = execution.max_host_tensor_bytes {
+        let requested = cpu_tensor_reserved_bytes(
+            program,
+            symbols,
+            named,
+            outputs,
+            &[],
+            &execution,
+            cpu_step_binder,
+        )?;
+        if requested > limit {
+            return Err(BackendError::ResourceLimit {
+                backend: "cpu",
+                field: "max_host_tensor_bytes",
+                requested,
+                limit,
+            });
+        }
+    }
+    Ok(Plan::Cpu(Box::new(
+        CpuPlan {
+            program: program.to_vec(),
+            symbols: symbols.to_vec(),
+            outputs: outputs.to_vec(),
+            free_buffers: BufferPools::default(),
+            validated_weight_nodes: None,
+            step: cpu_step_plan(NumericPolicy::bit_exact()),
+            exact_activations: config.exact_activations,
+            execution_config: Some(execution),
+            input_contract,
+            bind_memo: None,
+        }
+        .seeded(front),
+    )))
+}
+
+#[cfg(all(
+    not(feature = "cpu"),
+    any(
+        feature = "wgpu-backend",
+        feature = "cuda-driver",
+        all(feature = "metal", target_os = "macos")
+    )
+))]
+fn plan_cpu_configured(
+    _config: &RuntimeConfig,
+    _inputs: PlanInputs<'_>,
+    _front: Option<Front<'_>>,
+) -> Result<Plan, BackendError> {
+    Err(BackendError::NotCompiled {
+        backend: "cpu",
+        feature: "cpu",
+    })
+}
+
+#[cfg(all(
+    feature = "cpu",
+    not(any(
+        feature = "wgpu-backend",
+        feature = "cuda-driver",
+        all(feature = "metal", target_os = "macos")
+    ))
+))]
+fn plan_gpu_configured(
+    _config: &RuntimeConfig,
+    _driver: GpuDriver,
+    _inputs: (&[Op], &[u64]),
+    _blocks: &[QuantizedBlock<'_>],
+    _front: Front<'_>,
+) -> Result<Plan, BackendError> {
+    Err(BackendError::NoGpuDriver)
+}
+
+/// The GPU half of [`plan_driver_configured`]: `driver` renders and runs the lowered program.
 #[cfg(any(
     feature = "wgpu-backend",
     feature = "cuda-driver",
@@ -1111,22 +1233,11 @@ fn plan_gpu_configured(
 fn plan_gpu_configured(
     config: &RuntimeConfig,
     driver: GpuDriver,
-    program: &[Op],
-    symbols: &[u64],
-    named: &[(&str, QuantizedBlock<'_>)],
-    outputs: &[NodeId],
+    (program, symbols): (&[Op], &[u64]),
+    blocks: &[QuantizedBlock<'_>],
+    front: Front<'_>,
 ) -> Result<Plan, BackendError> {
-    let blocks = resolve_named_blocks(program, named)?;
-    let front = lower_front(
-        driver,
-        Some(config),
-        program,
-        symbols,
-        &blocks,
-        outputs,
-        (config.numeric, true),
-        (None, &[]),
-    )?;
+    let _ = (program, symbols);
     match driver {
         GpuDriver::Metal => {
             #[cfg(all(feature = "metal", target_os = "macos"))]
@@ -1138,7 +1249,7 @@ fn plan_gpu_configured(
                 };
                 Ok(Plan::Metal(
                     metal::plan_configured_lowered(
-                        program, symbols, &blocks, config, placement, front,
+                        program, symbols, blocks, config, placement, front,
                     )
                     .map_err(map_metal_configuration_error)?
                     .into(),
@@ -1157,7 +1268,7 @@ fn plan_gpu_configured(
             #[cfg(feature = "wgpu-backend")]
             {
                 Ok(Plan::Wgpu(Box::new(
-                    plan_wgpu_lowered(&blocks, Some(config), front)
+                    plan_wgpu_lowered(blocks, Some(config), front)
                         .map_err(map_wgpu_configuration_error)?,
                 )))
             }
@@ -1175,7 +1286,7 @@ fn plan_gpu_configured(
             let driver = cuda_driver()?;
             let policy = PlanPolicy::configured(config, &front.0);
             Ok(Plan::Cuda(Box::new(
-                plan_cuda_lowered(driver, program, symbols, &blocks, policy, front)
+                plan_cuda_lowered(driver, program, symbols, blocks, policy, front)
                     .map_err(map_cuda_configuration_error)?,
             )))
         }
@@ -1184,7 +1295,7 @@ fn plan_gpu_configured(
             let driver = crate::backend::hip::shared::shared_driver(config, wave)?;
             let policy = PlanPolicy::configured(config, &front.0);
             Ok(Plan::Rocm(Box::new(
-                plan_cuda_lowered(&driver, program, symbols, &blocks, policy, front)
+                plan_cuda_lowered(&driver, program, symbols, blocks, policy, front)
                     .map_err(map_cuda_configuration_error)?,
             )))
         }
@@ -1492,49 +1603,24 @@ pub struct CpuPlan {
 /// off, [`BackendError::NoGpuDriver`] if `Engine::Gpu` resolves to no driver
 /// at all, otherwise whatever the chosen evaluator itself rejects (unresolved
 /// names, shape mismatches, unsupported dtypes).
-// leading underscores: with every backend feature off (a bare `std`-only
-// build), no arm below reads these -- the same "unused unless a feature
-// reads it" shape `mark_resident`'s own `_resident_names` documents above.
 pub fn plan_named(
     engine: Engine,
     gpu_driver: Option<GpuDriver>,
-    _program: &[Op],
-    _symbols: &[u64],
-    _named: &[(&str, QuantizedBlock<'_>)],
-    _outputs: &[NodeId],
-    _numeric_policy: NumericPolicy,
+    program: &[Op],
+    symbols: &[u64],
+    named: &[(&str, QuantizedBlock<'_>)],
+    outputs: &[NodeId],
+    numeric_policy: NumericPolicy,
 ) -> Result<Plan, BackendError> {
-    match engine {
-        Engine::Cpu => {
-            #[cfg(feature = "cpu")]
-            {
-                plan_named_cpu(_program, _symbols, _named, _outputs, _numeric_policy)
-            }
-            #[cfg(not(feature = "cpu"))]
-            {
-                Err(BackendError::NotCompiled {
-                    backend: "cpu",
-                    feature: "cpu",
-                })
-            }
-        }
-        Engine::Gpu => {
-            let driver = gpu_driver
-                .or_else(GpuDriver::for_target)
-                .ok_or(BackendError::NoGpuDriver)?;
-            plan_gpu_named(
-                driver,
-                _program,
-                _symbols,
-                _named,
-                _outputs,
-                _numeric_policy,
-            )
-        }
-    }
+    plan_driver_named(
+        Driver::named(engine, gpu_driver)?,
+        (program, symbols, named, outputs),
+        numeric_policy,
+        false,
+    )
 }
 
-/// The front every GPU entry runs before it picks a driver: the facts the driver binds under,
+/// The front every entry runs before it picks a driver, the CPU's included: the facts the driver binds under,
 /// then the one bind-and-lower ([`lower_for`]) over the inputs those facts and `config` state.
 /// The result keeps the block-contract error unconverted, so each driver's arm converts it into
 /// its own error type after the match, exactly as its planner did when it ran `lower_for` itself.
@@ -1544,14 +1630,10 @@ pub fn plan_named(
 ///
 /// # Errors
 /// [`BackendError`] from [`device_facts`].
-#[cfg(any(
-    feature = "wgpu-backend",
-    feature = "cuda-driver",
-    all(feature = "metal", target_os = "macos")
-))]
+#[cfg(proxima_lower_front)]
 #[allow(clippy::too_many_arguments)] // one context per argument, as `lower_for`; a bundle would only relocate them
 pub(crate) fn lower_front<'program>(
-    driver: GpuDriver,
+    driver: impl Into<Driver>,
     config: Option<&RuntimeConfig>,
     program: &'program [Op],
     symbols: &[u64],
@@ -1560,7 +1642,7 @@ pub(crate) fn lower_front<'program>(
     knobs: (NumericPolicy, bool),
     storage_and_placed: (Option<NumericFormat>, &[NodeId]),
 ) -> Result<Front<'program>, BackendError> {
-    let facts = device_facts(driver, config)?;
+    let facts = driver_facts(driver.into(), config)?;
     let lowered = lower_under(
         &facts,
         config,
@@ -1576,11 +1658,7 @@ pub(crate) fn lower_front<'program>(
 
 /// [`lower_front`] under facts the caller already holds: a driver opened over an arbitrary
 /// runtime states its own grant, which [`device_facts`] cannot reopen.
-#[cfg(any(
-    feature = "wgpu-backend",
-    feature = "cuda-driver",
-    all(feature = "metal", target_os = "macos")
-))]
+#[cfg(proxima_lower_front)]
 #[allow(clippy::too_many_arguments)] // one context per argument, as `lower_for`; a bundle would only relocate them
 pub(crate) fn lower_under<'program>(
     facts: &Executes,
@@ -1619,17 +1697,124 @@ pub(crate) fn lower_under<'program>(
 
 /// What [`lower_front`] returns: the facts the program was lowered under, and the narrowed
 /// program with its lowered form or the block-contract refusal.
-#[cfg(any(
-    feature = "wgpu-backend",
-    feature = "cuda-driver",
-    all(feature = "metal", target_os = "macos")
-))]
+#[cfg(proxima_lower_front)]
 pub(crate) type Front<'program> = (
     Executes,
     Result<(Cow<'program, [Op]>, Lowered), BlockContractError>,
 );
 
-/// [`plan_named`]'s GPU half: lower once, then let `driver` render and run the lowered program.
+/// The named entry ([`plan_named`], [`plan_named_exact`]): facts and one lowering
+/// ([`lower_front`]), then the one match that hands the lowered program to the CPU plan or to the
+/// GPU driver. `exact_activations` is plan policy the CPU arm reads; a GPU driver is always exact.
+#[cfg(proxima_lower_front)]
+fn plan_driver_named(
+    driver: Driver,
+    (program, symbols, named, outputs): PlanInputs<'_>,
+    numeric_policy: NumericPolicy,
+    exact_activations: bool,
+) -> Result<Plan, BackendError> {
+    let staged = resolve_named_blocks(program, named).map(|blocks| {
+        let front = lower_front(
+            driver,
+            None,
+            program,
+            symbols,
+            &blocks,
+            outputs,
+            (numeric_policy, driver.fuses_cached_attention_when_named()),
+            (None, &[]),
+        );
+        (blocks, front)
+    });
+    match driver {
+        Driver::Cpu => plan_cpu_named(
+            (program, symbols, named, outputs),
+            (numeric_policy, exact_activations),
+            staged.ok().and_then(|(_, front)| front.ok()),
+        ),
+        Driver::Gpu(gpu) => {
+            let (blocks, front) = staged?;
+            plan_gpu_named(gpu, (program, symbols), numeric_policy, &blocks, front?)
+        }
+    }
+}
+
+#[cfg(not(proxima_lower_front))]
+fn plan_driver_named(
+    driver: Driver,
+    _inputs: PlanInputs<'_>,
+    _numeric_policy: NumericPolicy,
+    _exact_activations: bool,
+) -> Result<Plan, BackendError> {
+    match driver {
+        Driver::Cpu => Err(BackendError::NotCompiled {
+            backend: "cpu",
+            feature: "cpu",
+        }),
+        Driver::Gpu(_) => driver_facts(driver, None).and(Err(BackendError::NoGpuDriver)),
+    }
+}
+
+/// The CPU half of [`plan_driver_named`]. `front` is the lowered program when every named block
+/// was present at plan time; a plan without one binds on its first execute.
+#[cfg(feature = "cpu")]
+fn plan_cpu_named(
+    (program, symbols, named, outputs): PlanInputs<'_>,
+    (numeric_policy, exact_activations): (NumericPolicy, bool),
+    front: Option<Front<'_>>,
+) -> Result<Plan, BackendError> {
+    let plan = if exact_activations {
+        plan_named_cpu_exact(
+            program,
+            symbols,
+            named,
+            outputs,
+            numeric_policy.flash_narrowing,
+        )?
+    } else {
+        plan_named_cpu(program, symbols, named, outputs, numeric_policy)?
+    };
+    Ok(Plan::Cpu(Box::new(plan.seeded(front))))
+}
+
+#[cfg(all(
+    not(feature = "cpu"),
+    any(
+        feature = "wgpu-backend",
+        feature = "cuda-driver",
+        all(feature = "metal", target_os = "macos")
+    )
+))]
+fn plan_cpu_named(
+    _inputs: PlanInputs<'_>,
+    _policy: (NumericPolicy, bool),
+    _front: Option<Front<'_>>,
+) -> Result<Plan, BackendError> {
+    Err(BackendError::NotCompiled {
+        backend: "cpu",
+        feature: "cpu",
+    })
+}
+
+#[cfg(all(
+    feature = "cpu",
+    not(any(
+        feature = "wgpu-backend",
+        feature = "cuda-driver",
+        all(feature = "metal", target_os = "macos")
+    ))
+))]
+fn plan_gpu_named(
+    _driver: GpuDriver,
+    _inputs: (&[Op], &[u64]),
+    _numeric_policy: NumericPolicy,
+    _blocks: &[QuantizedBlock<'_>],
+    _front: Front<'_>,
+) -> Result<Plan, BackendError> {
+    Err(BackendError::NoGpuDriver)
+}
+
+/// The GPU half of [`plan_driver_named`]: `driver` renders and runs the lowered program.
 #[cfg(any(
     feature = "wgpu-backend",
     feature = "cuda-driver",
@@ -1637,23 +1822,12 @@ pub(crate) type Front<'program> = (
 ))]
 fn plan_gpu_named(
     driver: GpuDriver,
-    program: &[Op],
-    symbols: &[u64],
-    named: &[(&str, QuantizedBlock<'_>)],
-    outputs: &[NodeId],
+    (program, symbols): (&[Op], &[u64]),
     numeric_policy: NumericPolicy,
+    blocks: &[QuantizedBlock<'_>],
+    front: Front<'_>,
 ) -> Result<Plan, BackendError> {
-    let blocks = resolve_named_blocks(program, named)?;
-    let front = lower_front(
-        driver,
-        None,
-        program,
-        symbols,
-        &blocks,
-        outputs,
-        (numeric_policy, false),
-        (None, &[]),
-    )?;
+    let _ = (program, symbols, numeric_policy);
     match driver {
         GpuDriver::Metal => {
             #[cfg(all(feature = "metal", target_os = "macos"))]
@@ -1661,7 +1835,7 @@ fn plan_gpu_named(
                 let plan = metal::plan_lowered_for_entry(
                     program,
                     symbols,
-                    &blocks,
+                    blocks,
                     (numeric_policy, None),
                     (&[], (true, false)),
                     front,
@@ -1680,7 +1854,7 @@ fn plan_gpu_named(
         GpuDriver::Wgpu => {
             #[cfg(feature = "wgpu-backend")]
             {
-                let plan = plan_wgpu_lowered(&blocks, None, front)?;
+                let plan = plan_wgpu_lowered(blocks, None, front)?;
                 Ok(Plan::Wgpu(Box::new(plan)))
             }
             #[cfg(not(feature = "wgpu-backend"))]
@@ -1699,7 +1873,7 @@ fn plan_gpu_named(
             let driver_us = started.elapsed().as_micros() as u64;
             let planned = Instant::now();
             let policy = PlanPolicy::named(numeric_policy);
-            let plan = plan_cuda_lowered(driver, program, symbols, &blocks, policy, front)?;
+            let plan = plan_cuda_lowered(driver, program, symbols, blocks, policy, front)?;
             proxima_telemetry::debug!(
                 driver_us = driver_us,
                 plan_us = planned.elapsed().as_micros() as u64,
@@ -1716,26 +1890,10 @@ fn plan_gpu_named(
             };
             let driver = crate::backend::hip::shared::shared_driver(&config, wave)?;
             let policy = PlanPolicy::named(numeric_policy);
-            let plan = plan_cuda_lowered(&driver, program, symbols, &blocks, policy, front)?;
+            let plan = plan_cuda_lowered(&driver, program, symbols, blocks, policy, front)?;
             Ok(Plan::Rocm(Box::new(plan)))
         }
     }
-}
-
-#[cfg(not(any(
-    feature = "wgpu-backend",
-    feature = "cuda-driver",
-    all(feature = "metal", target_os = "macos")
-)))]
-fn plan_gpu_named(
-    driver: GpuDriver,
-    _program: &[Op],
-    _symbols: &[u64],
-    _named: &[(&str, QuantizedBlock<'_>)],
-    _outputs: &[NodeId],
-    _numeric_policy: NumericPolicy,
-) -> Result<Plan, BackendError> {
-    device_facts(driver, None).and(Err(BackendError::NoGpuDriver))
 }
 
 /// Runs an already-resolved [`Plan`] against fresh named block data — the
@@ -2407,7 +2565,7 @@ fn plan_named_cpu(
     named: &[(&str, QuantizedBlock<'_>)],
     outputs: &[NodeId],
     numeric_policy: NumericPolicy,
-) -> Result<Plan, BackendError> {
+) -> Result<CpuPlan, BackendError> {
     // fails fast on an unresolvable name here, mirroring `metal::plan_named`'s
     // own eager check, even though the CPU evaluator itself re-resolves names
     // on every `execute_plan_named` call (it has no persistent bind step to
@@ -2423,7 +2581,7 @@ fn plan_named_cpu(
             ));
         }
     }
-    Ok(Plan::Cpu(Box::new(CpuPlan {
+    Ok(CpuPlan {
         program: program.to_vec(),
         symbols: symbols.to_vec(),
         outputs: outputs.to_vec(),
@@ -2438,7 +2596,7 @@ fn plan_named_cpu(
         }),
         input_contract: Vec::new(),
         bind_memo: None,
-    })))
+    })
 }
 
 /// [`plan_named_cpu`]'s exact-activation counterpart -- the ONLY
@@ -2457,9 +2615,9 @@ fn plan_named_cpu_exact(
     named: &[(&str, QuantizedBlock<'_>)],
     outputs: &[NodeId],
     flash_narrowing: bool,
-) -> Result<Plan, BackendError> {
+) -> Result<CpuPlan, BackendError> {
     resolve_named_blocks(program, named)?;
-    Ok(Plan::Cpu(Box::new(CpuPlan {
+    Ok(CpuPlan {
         program: program.to_vec(),
         symbols: symbols.to_vec(),
         outputs: outputs.to_vec(),
@@ -2470,7 +2628,7 @@ fn plan_named_cpu_exact(
         execution_config: None,
         input_contract: Vec::new(),
         bind_memo: None,
-    })))
+    })
 }
 
 /// [`plan_named`]'s exact-CPU-activation counterpart: identical for every
@@ -2488,42 +2646,18 @@ fn plan_named_cpu_exact(
 pub fn plan_named_exact(
     engine: Engine,
     gpu_driver: Option<GpuDriver>,
-    _program: &[Op],
-    _symbols: &[u64],
-    _named: &[(&str, QuantizedBlock<'_>)],
-    _outputs: &[NodeId],
-    _numeric_policy: NumericPolicy,
+    program: &[Op],
+    symbols: &[u64],
+    named: &[(&str, QuantizedBlock<'_>)],
+    outputs: &[NodeId],
+    numeric_policy: NumericPolicy,
 ) -> Result<Plan, BackendError> {
-    match engine {
-        Engine::Cpu => {
-            #[cfg(feature = "cpu")]
-            {
-                plan_named_cpu_exact(
-                    _program,
-                    _symbols,
-                    _named,
-                    _outputs,
-                    _numeric_policy.flash_narrowing,
-                )
-            }
-            #[cfg(not(feature = "cpu"))]
-            {
-                Err(BackendError::NotCompiled {
-                    backend: "cpu",
-                    feature: "cpu",
-                })
-            }
-        }
-        Engine::Gpu => plan_named(
-            engine,
-            gpu_driver,
-            _program,
-            _symbols,
-            _named,
-            _outputs,
-            _numeric_policy,
-        ),
-    }
+    plan_driver_named(
+        Driver::named(engine, gpu_driver)?,
+        (program, symbols, named, outputs),
+        numeric_policy,
+        true,
+    )
 }
 
 /// The one memoized bind-and-lower the CPU plan's executes and its identity both read: a key
@@ -2560,6 +2694,25 @@ fn memoized_cpu_bind(
 
 #[cfg(feature = "cpu")]
 impl CpuPlan {
+    /// Takes the program the entry lowered into the plan's memo, keyed as [`memoized_cpu_bind`]
+    /// keys it, so the first execute binds nothing. Only a plan that binds through the memo takes
+    /// it, and only a lowering of the plan's own program: a narrowed copy or a refused front
+    /// leaves the memo empty and the first execute binds, as it always did.
+    fn seeded(mut self, front: Option<Front<'_>>) -> Self {
+        let (Some(config), Some((_, Ok((Cow::Borrowed(_), (bound, shapes, outputs, formats)))))) =
+            (&self.execution_config, front)
+        else {
+            return self;
+        };
+        let options = StepOptions {
+            fuse_cached_attention: true,
+            allow_fusion: config.allow_fusion,
+            numeric_policy: config.numeric,
+        };
+        self.bind_memo = Some((shapes, outputs, options, formats, bound.resolved));
+        self
+    }
+
     /// The program this plan's configured executes run, bound through the same memo and key
     /// they use, so a later execute is a hit. `None` for a step-plan (no execution config):
     /// that plan binds inside its own step on first execute and exposes no ops before then.
@@ -3221,7 +3374,11 @@ mod tests {
         }
     }
 
-    #[cfg(proxima_lower_front)]
+    #[cfg(any(
+        feature = "wgpu-backend",
+        feature = "cuda-driver",
+        all(feature = "metal", target_os = "macos")
+    ))]
     #[test]
     fn the_entry_facts_equal_each_planners_facts() {
         let mut compared = 0usize;
@@ -3352,6 +3509,57 @@ mod tests {
 
     #[cfg(feature = "cpu")]
     #[test]
+    fn a_cpu_plan_with_a_routed_expert_block_absent_defers_its_lowering_to_execute() {
+        let format = NumericFormat::default()
+            .to_dtype()
+            .expect("the default format names a dtype");
+        let mut program = Vec::new();
+        let input = proxima_tensor::spec::input_leaf(
+            &mut program,
+            format,
+            vec![proxima_tensor::Extent::Static(2)],
+            "input",
+        );
+        let _routed = proxima_tensor::spec::input_leaf(
+            &mut program,
+            format,
+            vec![proxima_tensor::Extent::Static(2)],
+            "blk.0.ffn_gate_exps.weight",
+        );
+        let output = proxima_tensor::append(
+            &mut program,
+            proxima_tensor::Op::Elementwise {
+                dtype: format,
+                body: proxima_tensor::ScalarOp::Negate,
+                operands: vec![(
+                    input,
+                    proxima_tensor::IndexMap::Affine(proxima_tensor::projection(1, &[0])),
+                )],
+                name: None,
+            },
+        );
+        let values = [1.0, 2.0];
+        let named = [("input", values.as_slice().into())];
+
+        let (planned, plan_binds) = crate::bind_plan::BIND_AND_LOWER_CALLS.scoped(|| {
+            super::plan_named(
+                Engine::Cpu,
+                None,
+                &program,
+                &[],
+                &named,
+                &[output],
+                proxima_numeric::NumericPolicy::bit_exact().with_flash_narrowing(true),
+            )
+        });
+        let mut plan = planned.expect("a missing routed-expert block does not refuse the plan");
+
+        assert_eq!(plan_binds, 0, "no lowering ran without every block");
+        assert!(cpu_plan(&mut plan).bind_memo.is_none());
+    }
+
+    #[cfg(feature = "cpu")]
+    #[test]
     fn a_configured_cpu_plan_reuses_its_lowered_program_on_the_second_execute() {
         let format = NumericFormat::default()
             .to_dtype()
@@ -3377,21 +3585,24 @@ mod tests {
         );
         let values = [1.0, 2.0];
         let named = [("input", values.as_slice().into())];
-        let mut plan = super::plan_named(
-            Engine::Cpu,
-            None,
-            &program,
-            &[],
-            &named,
-            &[output],
-            proxima_numeric::NumericPolicy::bit_exact().with_flash_narrowing(true),
-        )
-        .expect("plans the identity program on the CPU");
+        let (planned, plan_binds) = crate::bind_plan::BIND_AND_LOWER_CALLS.scoped(|| {
+            super::plan_named(
+                Engine::Cpu,
+                None,
+                &program,
+                &[],
+                &named,
+                &[output],
+                proxima_numeric::NumericPolicy::bit_exact().with_flash_narrowing(true),
+            )
+        });
+        let mut plan = planned.expect("plans the identity program on the CPU");
         let cpu = cpu_plan(&mut plan);
         assert!(
             cpu.execution_config.is_some(),
             "the configured path binds per execute"
         );
+        assert!(cpu.bind_memo.is_some(), "every block was present at plan time");
 
         let (first, first_binds) = crate::bind_plan::BIND_AND_LOWER_CALLS
             .scoped(|| super::execute_plan_named(&mut plan, &named));
@@ -3400,10 +3611,11 @@ mod tests {
             .scoped(|| super::execute_plan_named(&mut plan, &named));
         second.expect("second execute");
 
-        assert!(
-            first_binds >= 1,
-            "an unwired counter reads 0: {first_binds}"
+        assert_eq!(
+            plan_binds, 1,
+            "the entry's one lowering is the only bind: {plan_binds}"
         );
+        assert_eq!(first_binds, 0, "the first execute takes the lowered program");
         assert_eq!(
             second_binds, 0,
             "the second execute with the same inputs reuses the plan's memo"
@@ -3501,9 +3713,9 @@ mod tests {
 
         let mut fresh = rows_plan(&program, output, 3, &named_three);
         let (expected, _) = execute_rows(&mut fresh, &named_three);
-        assert!(
-            first_binds >= 1,
-            "an unwired counter reads 0: {first_binds}"
+        assert_eq!(
+            first_binds, 0,
+            "the entry's lowering seeded the first execute: {first_binds}"
         );
         assert!(
             rebinds >= 1,
@@ -3791,7 +4003,8 @@ mod entry_order_tests {
     fn the_entries_hold_no_match_on_the_driver() {
         for signature in [
             "pub fn plan_named(",
-            "fn plan_configured_gpu(",
+            "fn plan_configured_candidate(",
+            "pub fn plan_named_with_config(",
             "pub fn plan_named_exact(",
         ] {
             let body = body_of(signature);
@@ -3804,10 +4017,33 @@ mod entry_order_tests {
     }
 
     #[test]
+    fn the_entries_hold_no_branch_on_the_engine_above_the_lowering() {
+        for signature in [
+            "pub fn plan_named(",
+            "fn plan_configured_candidate(",
+            "pub fn plan_named_with_config(",
+            "pub fn plan_named_exact(",
+            "fn plan_driver_named(\n    driver: Driver,\n    (program,",
+            "fn plan_driver_configured(\n    config: &RuntimeConfig,\n    driver: Driver,\n    program:",
+        ] {
+            let body = body_of(signature).expect(signature);
+            let front = body.find("lower_front(").unwrap_or(body.len());
+            let branch = ["match engine", "if engine ==", "engine == Engine"]
+                .iter()
+                .filter_map(|needle| body.find(needle))
+                .min();
+            assert!(
+                branch.is_none_or(|at| at > front),
+                "{signature}: engine branch at {branch:?}, lower_front at {front}"
+            );
+        }
+    }
+
+    #[test]
     fn the_gpu_bodies_lower_before_they_match_the_driver() {
         for signature in [
-            "fn plan_gpu_named(\n    driver: GpuDriver,\n    program:",
-            "fn plan_gpu_configured(\n    config: &RuntimeConfig,\n    driver: GpuDriver,\n    program:",
+            "fn plan_driver_named(\n    driver: Driver,\n    (program,",
+            "fn plan_driver_configured(\n    config: &RuntimeConfig,\n    driver: Driver,\n    program:",
         ] {
             let body = body_of(signature);
             let lowered = body.and_then(|text| text.find("lower_front("));

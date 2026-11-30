@@ -787,8 +787,148 @@ mod inverted_entry {
     use super::*;
     use crate::backend::{Engine, GpuDriver, Plan, device_facts, plan_named, plan_named_with_config};
     use crate::config::RuntimeConfig;
+    #[cfg(feature = "cpu")]
+    use crate::backend::{BackendError, execute_plan_named};
+    #[cfg(feature = "cpu")]
+    use crate::cpu_step::cpu_step_binder;
+    #[cfg(feature = "cpu")]
+    use proxima_tensor::config::TensorExecutionConfig;
+    #[cfg(feature = "cpu")]
+    use proxima_tensor::cpu::{
+        BufferPools, cpu_tensor_reserved_bytes, evaluate_quantized_named_with_config,
+    };
 
     type Identity = (Vec<BoundOp>, Vec<String>);
+
+    #[cfg(feature = "cpu")]
+    fn cpu_execution(config: Option<&RuntimeConfig>, numeric: NumericPolicy) -> TensorExecutionConfig {
+        match config {
+            Some(value) => TensorExecutionConfig::builder()
+                .numeric(value.numeric)
+                .allow_fusion(value.allow_fusion)
+                .exact_activations(value.exact_activations)
+                .build(),
+            None => TensorExecutionConfig::builder().numeric(numeric).build(),
+        }
+    }
+
+    // the incumbent: the evaluator binding through the CPU binder with no plan and no memo, which
+    // is what a CPU plan did before the entry lowered ahead of it
+    #[cfg(feature = "cpu")]
+    fn old_cpu_root(
+        program: &[Op],
+        named: &[(&str, QuantizedBlock<'_>)],
+        execution: &TensorExecutionConfig,
+    ) -> Result<Vec<u32>, String> {
+        evaluate_quantized_named_with_config(
+            program,
+            &[],
+            named,
+            &[],
+            (&mut BufferPools::default(), &mut None),
+            None,
+            execution,
+            cpu_step_binder,
+        )
+        .map(|evaluated| evaluated.root().iter().map(|value| value.to_bits()).collect())
+        .map_err(|error| error.to_string())
+    }
+
+    #[cfg(feature = "cpu")]
+    fn compare_cpu(
+        label: &str,
+        program: &[Op],
+        named: &[(&str, QuantizedBlock<'_>)],
+        config: Option<&RuntimeConfig>,
+        numeric: NumericPolicy,
+    ) -> bool {
+        let old = old_cpu_root(program, named, &cpu_execution(config, numeric));
+        let planned = match config {
+            Some(value) => plan_named_with_config(value, program, &[], named, &[])
+                .map(|(plan, _)| plan),
+            None => plan_named(Engine::Cpu, None, program, &[], named, &[], numeric),
+        };
+        let new = planned
+            .and_then(|mut plan| execute_plan_named(&mut plan, named))
+            .map(|evaluated| evaluated.root().iter().map(|value| value.to_bits()).collect::<Vec<u32>>())
+            .map_err(|error| error.to_string());
+        match (old, new) {
+            (Ok(old_bits), Ok(new_bits)) => {
+                assert_eq!(old_bits, new_bits, "{label}: root bits");
+                false
+            }
+            (Err(_), Err(_)) => true,
+            (old, new) => panic!(
+                "{label}: old {:?} vs new {:?}",
+                old.map(|_| "ok"),
+                new.map(|_| "ok")
+            ),
+        }
+    }
+
+    // the admission refusals the CPU plan kept when the lowering moved ahead of it
+    #[cfg(feature = "cpu")]
+    fn cpu_refusals(
+        label: &str,
+        program: &[Op],
+        named: &[(&str, QuantizedBlock<'_>)],
+    ) -> usize {
+        let mut refused = 0;
+        for field in ["max_device_buffer_bytes", "max_single_device_buffer_bytes"] {
+            let mut config = RuntimeConfig {
+                engine: "cpu".into(),
+                ..RuntimeConfig::default()
+            };
+            match field {
+                "max_device_buffer_bytes" => config.constraints.max_device_buffer_bytes = Some(1),
+                _ => config.constraints.max_single_device_buffer_bytes = Some(1),
+            }
+            assert!(
+                matches!(
+                    plan_named_with_config(&config, program, &[], named, &[]),
+                    Err(BackendError::UnsupportedConstraint {
+                        backend: "cpu",
+                        field: refused_field,
+                        reason: "cpu plans own no device buffers",
+                    }) if refused_field == field
+                ),
+                "{label}: {field} must be refused by the CPU plan"
+            );
+            refused += 1;
+        }
+        let execution = cpu_execution(None, NumericPolicy::default());
+        let Ok(reserved) =
+            cpu_tensor_reserved_bytes(program, &[], named, &[], &[], &execution, cpu_step_binder)
+        else {
+            return refused;
+        };
+        let mut config = RuntimeConfig {
+            engine: "cpu".into(),
+            ..RuntimeConfig::default()
+        };
+        config.constraints.max_host_tensor_bytes = Some(reserved);
+        assert!(
+            plan_named_with_config(&config, program, &[], named, &[]).is_ok(),
+            "{label}: the envelope exactly met admits the plan"
+        );
+        if reserved > 1 {
+            config.constraints.max_host_tensor_bytes = Some(reserved - 1);
+            assert!(
+                matches!(
+                    plan_named_with_config(&config, program, &[], named, &[]),
+                    Err(BackendError::ResourceLimit {
+                        backend: "cpu",
+                        field: "max_host_tensor_bytes",
+                        requested,
+                        limit,
+                    }) if requested == reserved && limit == reserved - 1
+                ),
+                "{label}: one byte under the envelope must be refused"
+            );
+            refused += 1;
+        }
+        refused
+    }
 
     fn with_names(program: &[Op]) -> Vec<Op> {
         let mut count = 0;
@@ -1041,6 +1181,40 @@ mod inverted_entry {
                     ));
                     compared += 1;
                 }
+            }
+            #[cfg(feature = "cpu")]
+            {
+                let relaxed = NumericPolicy::bit_exact().with_flash_narrowing(true);
+                for numeric in [NumericPolicy::default(), relaxed] {
+                    refused += usize::from(compare_cpu(
+                        &format!("cpu named {numeric:?} / {}", fixture.name),
+                        &program,
+                        &named,
+                        None,
+                        numeric,
+                    ));
+                    compared += 1;
+                }
+                for config in configs() {
+                    let configured = RuntimeConfig {
+                        engine: "cpu".into(),
+                        ..config
+                    };
+                    refused += usize::from(compare_cpu(
+                        &format!(
+                            "cpu configured fusion={} / {}",
+                            configured.allow_fusion, fixture.name
+                        ),
+                        &program,
+                        &named,
+                        Some(&configured),
+                        NumericPolicy::default(),
+                    ));
+                    compared += 1;
+                }
+                let admission = cpu_refusals(&fixture.name, &program, &named);
+                refused += admission;
+                compared += admission;
             }
         }
         println!(

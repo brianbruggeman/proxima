@@ -704,6 +704,14 @@ mod admission_tests {
     }
 }
 
-#[cfg(all(test, feature = "std"))]
+#[cfg(all(
+    test,
+    feature = "std",
+    any(
+        feature = "wgpu-backend",
+        feature = "cuda-driver",
+        all(feature = "metal", target_os = "macos")
+    )
+))]
 #[path = "bind_inputs_tests.rs"]
 mod bind_inputs_tests;
