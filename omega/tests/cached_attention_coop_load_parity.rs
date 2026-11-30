@@ -34,7 +34,7 @@ use support::{
 /// [`the_single_range_fused_kernel_holds_parity_at_every_kv_capacity_bucket_padding`]
 /// so a failure names the exact padding it happened at without three copies
 /// of the same body. `NumericPolicy::default()` (bit-exact) never admits
-/// `ContextSplitMerge`, so `splits_for` is pinned at `1` here and the merge
+/// `ContextSplitMerge`, so the lowered `BoundOp::attention_splits` is pinned at `1` here and the merge
 /// path this file's `m_greater_than_one_prefill_holds_parity_past_the_split_knee`
 /// exercises never engages -- this arm is purely the cooperative-load body.
 fn assert_parity_at_padding(padding: u64) {
@@ -118,7 +118,7 @@ fn the_single_range_fused_kernel_holds_parity_at_every_kv_capacity_bucket_paddin
 /// ROW: a prefill dispatch (`query_rows > 1`) whose merged context (664)
 /// sits past the split-at-scale knee (128) must still agree with the CPU
 /// reference. `cached_attention_scratch_len` (`omega/src/metal.rs`) sizes
-/// the scratch buffer by the LIVE `splits_for(664, ..) == 6`, but
+/// the scratch buffer by the LIVE lowered `BoundOp::attention_splits` (6 at 664 keys), but
 /// `render_cached_attention`'s split kernel and `render_cached_attention_merge`
 /// both address that buffer with the COMPILED `ATTENTION_SPLIT_MAX == 32` as
 /// the per-row stride -- every `query_index > 0` writes past its allocated

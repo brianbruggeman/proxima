@@ -403,6 +403,15 @@ pub enum EmitError {
     )]
     AttentionSplitsExceedSimdWidth { node: NodeId, max: u64, limit: u64 },
 
+    /// A cached-attention op reached the Metal packer with no split count, so
+    /// `lower` never wrote one: the device stated no attention-split facts or
+    /// the op skipped `lower`. The packer has no schedule of its own to fall
+    /// back to.
+    #[error(
+        "node {node} cached attention carries no lowered split count, so the op was not lowered"
+    )]
+    AttentionSplitsNotLowered { node: NodeId },
+
     /// `multi_row_index32_active`'s own doc: the index32 body's `base_blocks
     /// = operand_base / block_elements` split is only exact (bit-identical
     /// to the wide/unsplit decode) when `operand_base % block_elements ==

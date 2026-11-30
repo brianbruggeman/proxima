@@ -828,7 +828,7 @@ pub(super) fn plan_uniform_buffer(
 /// splits, without this buffer ever needing to resize mid-stream. At
 /// `query_rows > 1` (prefill: every row in the batch sharing ONE dispatch)
 /// that same per-row headroom multiplies `query_rows` times the FULL
-/// compiled max, not the [`crate::msl::splits_for`] value this call's own
+/// compiled max, not the lowered `attention_splits` value this call's own
 /// (fixed, already-known) `context_length` will ever actually dispatch --
 /// production crash: a 900-row prefill at `head_dim=128`/`heads=32`
 /// requested `900 * 32 * 32 * 130 * 4` bytes (~479 MB) PER LAYER against
@@ -842,7 +842,7 @@ pub(super) fn plan_uniform_buffer(
 ///
 /// Above one query row the two split forms (`metal-attn-split-rows`) size
 /// against their own bind-time `splits`, the count their partial and merge
-/// kernels stride the scratch by, which [`crate::msl::splits_for`] does not
+/// kernels stride the scratch by, which the lowered `attention_splits` does not
 /// reproduce.
 #[cfg(test)]
 pub(super) fn cached_attention_scratch_len(
@@ -864,8 +864,6 @@ pub(super) fn cached_attention_scratch_len_with_schedule(
     let BoundOpKind::CachedAttention {
         head_dim,
         query_rows,
-        cached_key_rows,
-        new_key_rows,
         ..
     } = &bound.kind
     else {
@@ -877,8 +875,7 @@ pub(super) fn cached_attention_scratch_len_with_schedule(
         .product::<u64>()
         .checked_div(*head_dim)?;
     #[cfg(feature = "metal-attn-split-rows")]
-    let form =
-        crate::msl::cached_attention_form_with_schedule(&bound.kind, numeric_policy, schedule);
+    let form = crate::msl::cached_attention_form_with_schedule(bound, numeric_policy, schedule);
     // a single-split row-tiled form writes the normalized rows straight to the output and has no merge dispatch, so it holds no scratch
     #[cfg(feature = "metal-attn-split-rows")]
     if matches!(
@@ -899,10 +896,7 @@ pub(super) fn cached_attention_scratch_len_with_schedule(
     let form_splits: Option<u64> = None;
     let splits = match form_splits {
         Some(splits) => splits,
-        None if *query_rows > 1 => bound.attention_splits.map_or_else(
-            || crate::msl::splits_for(cached_key_rows + new_key_rows, numeric_policy),
-            u64::from,
-        ),
+        None if *query_rows > 1 => u64::from(bound.attention_splits?),
         None => crate::sized::ATTENTION_SPLIT_MAX,
     };
     Some(total_elements * splits * (2 + head_dim))
@@ -916,7 +910,7 @@ fn scratch_is_shared_with_schedule(
     numeric_policy: NumericPolicy,
     schedule: crate::msl::AttentionRowSchedule,
 ) -> bool {
-    crate::msl::cached_attention_form_with_schedule(&bound.kind, numeric_policy, schedule)
+    crate::msl::cached_attention_form_with_schedule(bound, numeric_policy, schedule)
         .is_some_and(crate::msl::CachedAttentionForm::shares_scratch)
 }
 
@@ -7280,7 +7274,7 @@ pub(super) mod attention_scratch_len_tests {
                 )
             })
             .collect();
-        BoundOp::new(
+        let unlowered = BoundOp::new(
             NodeId(8),
             DType::FLOAT32,
             vec![query_rows, KV_HEADS, QUERY_GROUPS, HEAD_DIM],
@@ -7300,6 +7294,11 @@ pub(super) mod attention_scratch_len_tests {
                 attention_sink: false,
                 planes: proxima_tensor::bind::ScorePlanes::Paired,
             },
+        );
+        crate::msl::lowered(
+            &unlowered,
+            NumericPolicy::llama_relaxed(),
+            &crate::EmitKnobs::default(),
         )
     }
 
@@ -7357,7 +7356,7 @@ pub(super) mod attention_scratch_len_tests {
     /// forward, which no device honors. This test uses 1024 rows (the
     /// owner's own re-prove shape) and asserts the byte length actually
     /// requested now, plus the exact 4x reduction the real split count
-    /// (`splits_for(1024, ..) == 8`, vs. the compiled max `32`) predicts --
+    /// (`attention_splits == 8` at 1024 keys, vs. the compiled max `32`) predicts --
     /// tying the byte count to the mechanism, not just a smaller number.
     #[test]
     fn prefill_dispatch_sizes_scratch_by_the_real_split_count_not_the_compiled_max() {
@@ -7369,7 +7368,11 @@ pub(super) mod attention_scratch_len_tests {
             .expect("a CachedAttention bound always yields a scratch length");
         let after_bytes = after_elements * 4;
 
-        let real_splits = crate::msl::splits_for(context_length, policy);
+        let real_splits = u64::from(
+            bound
+                .attention_splits
+                .expect("the lowered bound carries its split count"),
+        );
         let total_elements = 1024 * 8 * 4;
         let expected_after = total_elements * real_splits * (2 + 128);
         let before_elements = total_elements * crate::sized::ATTENTION_SPLIT_MAX * (2 + 128);
@@ -7420,7 +7423,7 @@ pub(super) mod attention_scratch_len_tests {
                 )
             })
             .collect();
-        BoundOp::new(
+        let unlowered = BoundOp::new(
             NodeId(9),
             DType::FLOAT32,
             vec![rows, 1, GROUPS, head_dim],
@@ -7440,11 +7443,16 @@ pub(super) mod attention_scratch_len_tests {
                 attention_sink: false,
                 planes: proxima_tensor::bind::ScorePlanes::Paired,
             },
+        );
+        crate::msl::lowered(
+            &unlowered,
+            NumericPolicy::llama_relaxed(),
+            &crate::EmitKnobs::default(),
         )
     }
 
     /// The row-tiled partial and the merge stride the scratch by the form's own
-    /// bind-time `splits`; `splits_for` would size it by a different divisor.
+    /// bind-time `splits`; the lowered `attention_splits` would size it by a different divisor.
     #[cfg(feature = "metal-attn-split-rows")]
     #[test]
     fn row_tiled_scratch_is_sized_by_the_forms_own_split_count() {
@@ -7453,15 +7461,16 @@ pub(super) mod attention_scratch_len_tests {
         let elements = cached_attention_scratch_len(&bound, policy)
             .expect("a CachedAttention bound always yields a scratch length");
 
-        let splits = crate::msl::cached_attention_live_splits(&bound.kind, policy);
+        let splits = crate::msl::cached_attention_live_splits(&bound, policy)
+            .expect("the lowered bound carries its split count");
         assert_eq!(
             splits, 2,
             "25 row tiles at 2 rows each, 1681 keys: 32 threadgroups over 25 tiles -> 2 splits"
         );
         assert_eq!(elements, 49 * 8 * splits * (2 + 512));
         assert_ne!(
-            splits,
-            crate::msl::splits_for(1632 + 49, policy),
+            Some(splits),
+            bound.attention_splits.map(u64::from),
             "the generic rule gives another count, which would mis-stride the merge"
         );
         assert_eq!(
@@ -7489,7 +7498,7 @@ pub(super) mod attention_scratch_len_tests {
         let CachedAttentionForm::TwoRangeRowTiled {
             splits: legacy_splits,
             ..
-        } = crate::msl::cached_attention_form_with_schedule(&bound.kind, policy, legacy_schedule)
+        } = crate::msl::cached_attention_form_with_schedule(&bound, policy, legacy_schedule)
             .expect("the captured head shape admits the legacy row-tiled form")
         else {
             panic!("legacy schedule must select row-tiled attention");
@@ -7497,7 +7506,7 @@ pub(super) mod attention_scratch_len_tests {
         let CachedAttentionForm::TwoRangeRowTiled {
             splits: selected_splits,
             ..
-        } = crate::msl::cached_attention_form_with_schedule(&bound.kind, policy, selected_schedule)
+        } = crate::msl::cached_attention_form_with_schedule(&bound, policy, selected_schedule)
             .expect("the captured head shape admits eight simdgroups")
         else {
             panic!("selected schedule must keep row-tiled attention");

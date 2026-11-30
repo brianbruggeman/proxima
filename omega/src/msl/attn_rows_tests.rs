@@ -142,7 +142,8 @@ fn global_op(cached_key_rows: u64, rows: u64) -> BoundOp {
 }
 
 fn relaxed_form(op: &BoundOp) -> Option<CachedAttentionForm> {
-    cached_attention_form(&op.kind, NumericPolicy::llama_relaxed())
+    let policy = NumericPolicy::llama_relaxed();
+    cached_attention_form(&lowered(op, policy, &EmitKnobs::default()), policy)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -182,7 +183,10 @@ fn the_row_count_the_policy_and_the_head_group_choose_the_form() {
                 "relaxed, rows {rows}, groups {groups}"
             );
             assert_eq!(
-                chosen(cached_attention_form(&op.kind, NumericPolicy::bit_exact())),
+                chosen(cached_attention_form(
+                    &lowered(&op, NumericPolicy::bit_exact(), &EmitKnobs::default()),
+                    NumericPolicy::bit_exact()
+                )),
                 Chosen::OneDispatch,
                 "bit_exact withholds both reassociations: rows {rows}, groups {groups}"
             );
@@ -612,8 +616,11 @@ fn the_split_binds_scratch_and_the_merge_runs_one_threadgroup_per_row_and_head()
                     assert_eq!(merge.grid.threadgroup_width, Some(width), "{cell}");
                     assert_eq!(merge.grid.threads / width, rows * 8, "{cell}");
                     assert_eq!(
-                        cached_attention_live_splits(&op.kind, policy),
-                        *splits,
+                        cached_attention_live_splits(
+                            &lowered(&op, policy, &EmitKnobs::default()),
+                            policy
+                        ),
+                        Some(*splits),
                         "{cell}"
                     );
                 } else {
@@ -1975,21 +1982,22 @@ fn explicit_simdgroup_count_updates_merge_admission_at_one_split() {
     let legacy_schedule = AttentionRowSchedule::legacy();
     let (_, selected_schedule) = AttentionMmaSelection::from_variant(selected)
         .expect("eight simdgroups form a typed row schedule");
+    let lowered_operation = lowered(&operation, policy, &EmitKnobs::default());
     assert_eq!(
-        cached_attention_live_splits_with_schedule(&operation.kind, policy, legacy_schedule,),
-        2
+        cached_attention_live_splits_with_schedule(&lowered_operation, policy, legacy_schedule,),
+        Some(2)
     );
     assert_eq!(
-        cached_attention_live_splits_with_schedule(&operation.kind, policy, selected_schedule,),
-        1
+        cached_attention_live_splits_with_schedule(&lowered_operation, policy, selected_schedule,),
+        Some(1)
     );
     assert!(cached_attention_merge_needed_with_schedule(
-        &operation.kind,
+        &lowered_operation,
         policy,
         legacy_schedule,
     ));
     assert!(!cached_attention_merge_needed_with_schedule(
-        &operation.kind,
+        &lowered_operation,
         policy,
         selected_schedule,
     ));
@@ -2262,7 +2270,8 @@ fn card_20_dispatch_matrix_exposes_legacy_and_eight_one_factor_flips() {
     assert_eq!(legacy.kernel.grid, pre_variant.grid);
     assert_eq!(
         legacy.form,
-        cached_attention_form(&operation.kind, policy).expect("form classified")
+        cached_attention_form(&lowered(&operation, policy, &EmitKnobs::default()), policy)
+            .expect("form classified")
     );
     assert_eq!(legacy.cache_codec, None);
     assert_eq!(legacy.accumulator, DType::FLOAT32);

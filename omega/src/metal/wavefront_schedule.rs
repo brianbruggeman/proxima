@@ -389,7 +389,7 @@ mod real_fixture_tests {
                 )
             })
             .collect();
-        BoundOp::new(
+        let unlowered = BoundOp::new(
             NodeId(node),
             DType::FLOAT32,
             vec![49, 1, 8, 256],
@@ -409,6 +409,11 @@ mod real_fixture_tests {
                 attention_sink: false,
                 planes: proxima_tensor::bind::ScorePlanes::Paired,
             },
+        );
+        crate::msl::lowered(
+            &unlowered,
+            NumericPolicy::default(),
+            &crate::EmitKnobs::default(),
         )
     }
 

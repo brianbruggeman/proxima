@@ -274,8 +274,7 @@ pub(super) fn render_cached_attention_with_mma_selection(
     // needs no dynamic `new_upper` at all, since its "new" range is never
     // bucketed. `entry_name`'s own "dyn"/"cb" markers are what let one
     // compiled kernel serve every live value on each path.
-    let Some(form) =
-        cached_attention_form_with_schedule(&resolved.kind, numeric_policy, row_schedule)
+    let Some(form) = cached_attention_form_with_schedule(resolved, numeric_policy, row_schedule)
     else {
         return Err(EmitError::RenderKindMismatch {
             node: resolved.node,
@@ -475,7 +474,7 @@ pub(super) fn render_cached_attention_with_mma_selection(
     // `context_chunks` just set two lines below -- packed by
     // `crate::metal::pack_cached_attention_uniforms` from the SAME
     // compiled-capacity input `context_chunks_for` already takes, via
-    // `splits_for`. Declared here so the packed byte layout the driver
+    // the lowered `attention_splits`. Declared here so the packed byte layout the driver
     // writes (`pack_cached_attention_uniforms`) and the struct this text
     // declares never drift out of sync. Not yet read anywhere in this
     // kernel body -- `render_cached_attention_merge`, the split/scratch
@@ -637,7 +636,7 @@ pub(super) fn render_cached_attention_with_mma_selection(
         "long last_key = cached_key_rows + new_key_rows - 1L;\n"
     };
     // `grid_threads` widens the dispatch by the compiled `ATTENTION_SPLIT_MAX`
-    // (never the live `splits_for` result) exactly when a merge is needed --
+    // (never the live lowered split count) exactly when a merge is needed --
     // `tgid`'s own decode below must divide out that SAME compiled multiplier,
     // not the live `u.splits` value, or a `tgid` beyond `rows * kv_heads *
     // live_splits` (which the widened grid always dispatches) decodes a
@@ -645,7 +644,7 @@ pub(super) fn render_cached_attention_with_mma_selection(
     // Computed once here so the decode and `final_store`'s scratch-vs-direct
     // branch below can never disagree on which case this compiled kernel is.
     let merge_needed =
-        cached_attention_merge_needed_with_schedule(&resolved.kind, numeric_policy, row_schedule);
+        cached_attention_merge_needed_with_schedule(resolved, numeric_policy, row_schedule);
     // ROW 385: below the split-at-scale knee, `query_groups` moves out of
     // this threadgroup's own width (`tiled_gemm_threadgroup_width`'s own
     // `CachedAttention` arm) and into a threadgroup-COUNT factor instead, so
@@ -763,7 +762,7 @@ pub(super) fn render_cached_attention_with_mma_selection(
         // slice's real `split = threadgroup_index % splits` can address its
         // own slot with the identical layout. This must be the same live
         // value `crate::metal::cached_attention_scratch_len` sizes the
-        // buffer with (`splits_for(cached_key_rows + new_key_rows, ..)` at
+        // buffer with (the lowered `attention_splits` at
         // `query_rows > 1`, the compiled max only at `query_rows == 1`) --
         // striding by the compiled max here while the buffer holds only
         // `splits` slots per row was an out-of-bounds write on every
@@ -1033,7 +1032,7 @@ pub(crate) fn emit_cached_attention_merge(
     numeric_policy: NumericPolicy,
 ) -> Result<Option<Kernel>, EmitError> {
     emit_cached_attention_merge_with_schedule(
-        resolved,
+        &lowered(resolved, numeric_policy, &EmitKnobs::default()),
         numeric_policy,
         AttentionRowSchedule::legacy(),
     )
@@ -1049,7 +1048,7 @@ pub(crate) fn emit_cached_attention_merge_with_schedule(
     numeric_policy: NumericPolicy,
     schedule: AttentionRowSchedule,
 ) -> Result<Option<Kernel>, EmitError> {
-    if !cached_attention_merge_needed_with_schedule(&resolved.kind, numeric_policy, schedule) {
+    if !cached_attention_merge_needed_with_schedule(resolved, numeric_policy, schedule) {
         return Ok(None);
     }
     validate(resolved)?;
@@ -1326,7 +1325,11 @@ mod whole_plane_tests {
     #[test]
     fn whole_encoder_op_above_the_row_threshold_selects_the_row_tiled_form_with_one_split() {
         let form = cached_attention_form_with_schedule(
-            &whole_encoder_op().kind,
+            &lowered(
+                &whole_encoder_op(),
+                NumericPolicy::llama_relaxed(),
+                &EmitKnobs::default(),
+            ),
             NumericPolicy::llama_relaxed(),
             AttentionRowSchedule::legacy(),
         );
@@ -1353,7 +1356,7 @@ mod whole_plane_tests {
         *new_key_rows = 1;
 
         let form = cached_attention_form_with_schedule(
-            &op.kind,
+            &lowered(&op, NumericPolicy::llama_relaxed(), &EmitKnobs::default()),
             NumericPolicy::llama_relaxed(),
             AttentionRowSchedule::legacy(),
         );
@@ -1478,7 +1481,7 @@ mod whole_plane_tests {
             let op = whole_op_of(rows, keys, heads, head_dim);
 
             let form = cached_attention_form_with_schedule(
-                &op.kind,
+                &lowered(&op, NumericPolicy::llama_relaxed(), &EmitKnobs::default()),
                 NumericPolicy::llama_relaxed(),
                 AttentionRowSchedule::legacy(),
             );

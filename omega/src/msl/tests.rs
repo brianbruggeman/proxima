@@ -7458,7 +7458,7 @@ fn cached_attention_two_dispatch_form_is_inert_under_bit_exact() {
 /// kernel under EITHER policy now -- [`cached_attention_merge_needed`]
 /// additionally requires `context_length >= ATTENTION_SPLIT_KEYS_PER_
 /// SPLIT_AT_SCALE` (128), so a 40-key context never engages the scratch
-/// hop regardless of what `splits_for`'s own small-divisor branch would
+/// hop regardless of what the lowered small-divisor branch would
 /// report in isolation. ROW 381's split form measured faster at this
 /// window than the byte-identical sequential body (36.1us vs 43.6us
 /// bare), but ROW 385 supersedes it: the per-query-head grid
@@ -7993,8 +7993,17 @@ fn block_staged_v_accumulate_falls_back_to_scalar_when_head_dim_not_32_aligned()
 /// DOES split: `ceil(40/16) = 3`, not the old single-threadgroup form.
 #[test]
 fn forty_keys_stays_one_split_under_bit_exact_but_splits_under_llama_relaxed() {
-    assert_eq!(splits_for(40, NumericPolicy::bit_exact()), 1);
-    assert_eq!(splits_for(40, NumericPolicy::llama_relaxed()), 3);
+    assert_eq!(lowered_splits(40, NumericPolicy::bit_exact()), Some(1));
+    assert_eq!(lowered_splits(40, NumericPolicy::llama_relaxed()), Some(3));
+}
+
+fn lowered_splits(keys: u64, policy: NumericPolicy) -> Option<u32> {
+    lowered(
+        &cached_attention_op_dynamic(0, keys),
+        policy,
+        &EmitKnobs::default(),
+    )
+    .attention_splits
 }
 
 /// `bit_exact()` withholds `ContextSplitMerge` regardless of context
@@ -8004,8 +8013,8 @@ fn forty_keys_stays_one_split_under_bit_exact_but_splits_under_llama_relaxed() {
 /// [`block_width_for`] already use.
 #[test]
 fn long_contexts_stay_one_split_under_bit_exact() {
-    assert_eq!(splits_for(512, NumericPolicy::bit_exact()), 1);
-    assert_eq!(splits_for(4096, NumericPolicy::bit_exact()), 1);
+    assert_eq!(lowered_splits(512, NumericPolicy::bit_exact()), Some(1));
+    assert_eq!(lowered_splits(4096, NumericPolicy::bit_exact()), Some(1));
 }
 
 /// `llama_relaxed()` grants reassociation, clearing
@@ -8017,8 +8026,10 @@ fn long_contexts_stay_one_split_under_bit_exact() {
 /// GPU idle.
 #[test]
 fn long_contexts_split_across_more_than_one_threadgroup_under_llama_relaxed() {
-    let splits_512 = splits_for(512, NumericPolicy::llama_relaxed());
-    let splits_4096 = splits_for(4096, NumericPolicy::llama_relaxed());
+    let splits_512 = lowered_splits(512, NumericPolicy::llama_relaxed())
+        .expect("metal states the attention split facts");
+    let splits_4096 = lowered_splits(4096, NumericPolicy::llama_relaxed())
+        .expect("metal states the attention split facts");
     assert!(
         splits_512 > 1,
         "512 keys (4x omega-runtime.toml's 128-key keys_per_split_at_scale) must split; got {splits_512}"
@@ -8040,11 +8051,12 @@ fn long_contexts_split_across_more_than_one_threadgroup_under_llama_relaxed() {
 /// to `max` at 4096 keys, so nothing regresses at scale.
 #[test]
 fn splits_for_has_a_knee_at_the_scaled_divisor_threshold() {
-    assert_eq!(splits_for(40, NumericPolicy::llama_relaxed()), 3);
-    assert_eq!(splits_for(256, NumericPolicy::llama_relaxed()), 2);
-    assert_eq!(splits_for(512, NumericPolicy::llama_relaxed()), 4);
-    assert_eq!(splits_for(1024, NumericPolicy::llama_relaxed()), 8);
-    assert_eq!(splits_for(4096, NumericPolicy::llama_relaxed()), 32);
+    let relaxed = NumericPolicy::llama_relaxed();
+    assert_eq!(lowered_splits(40, relaxed), Some(3));
+    assert_eq!(lowered_splits(256, relaxed), Some(2));
+    assert_eq!(lowered_splits(512, relaxed), Some(4));
+    assert_eq!(lowered_splits(1024, relaxed), Some(8));
+    assert_eq!(lowered_splits(4096, relaxed), Some(32));
 }
 
 /// `ATTENTION_SPLIT_MAX` (`omega-runtime.toml`'s `[attention_splits].max`,
@@ -8055,8 +8067,11 @@ fn splits_for_has_a_knee_at_the_scaled_divisor_threshold() {
 /// can never exceed it without under-provisioning the grid.
 #[test]
 fn split_count_never_exceeds_the_compiled_maximum() {
-    let splits = splits_for(1_000_000, NumericPolicy::llama_relaxed());
-    assert_eq!(splits, crate::sized::ATTENTION_SPLIT_MAX);
+    let splits = lowered_splits(1_000_000, NumericPolicy::llama_relaxed());
+    assert_eq!(
+        splits.map(u64::from),
+        Some(crate::sized::ATTENTION_SPLIT_MAX)
+    );
 }
 
 /// [`EmitError::AttentionBlockMisaligned`]'s own reachable gate: a

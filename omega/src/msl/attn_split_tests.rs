@@ -91,21 +91,26 @@ fn the_form_classifier_reads_the_operand_count_and_the_row_discriminator() {
     let single_range = attention_op(9, 1, 8, 0, 256, i64::MIN);
     let two_range = attention_op(9, 8, 8, 512, 1, -511);
 
+    let knobs = EmitKnobs::default();
+
     assert_eq!(
-        cached_attention_form(&static_op.kind, relaxed),
+        cached_attention_form(&lowered(&static_op, relaxed, &knobs), relaxed),
         Some(CachedAttentionForm::Static)
     );
     assert_eq!(
-        cached_attention_form(&single_range.kind, relaxed),
+        cached_attention_form(&lowered(&single_range, relaxed, &knobs), relaxed),
         Some(CachedAttentionForm::SingleRangeDynamic { merge: true }),
         "256 keys past the at-scale knee slice across threadgroups under relaxed"
     );
     assert_eq!(
-        cached_attention_form(&single_range.kind, NumericPolicy::bit_exact()),
+        cached_attention_form(
+            &lowered(&single_range, NumericPolicy::bit_exact(), &knobs),
+            NumericPolicy::bit_exact()
+        ),
         Some(CachedAttentionForm::SingleRangeDynamic { merge: false })
     );
     assert_eq!(
-        cached_attention_form(&two_range.kind, relaxed),
+        cached_attention_form(&lowered(&two_range, relaxed, &knobs), relaxed),
         Some(CachedAttentionForm::TwoRangeCachedBound),
         "head_dim 8 is not a whole float4 V lane set, so even with the feature on it stays one dispatch"
     );
@@ -124,7 +129,14 @@ fn a_twelve_operand_single_range_op_is_named_as_the_dynamic_form() {
     *rotary_dim = 4;
 
     assert_eq!(
-        cached_attention_form(&partial_rotary.kind, NumericPolicy::bit_exact()),
+        cached_attention_form(
+            &lowered(
+                &partial_rotary,
+                NumericPolicy::bit_exact(),
+                &EmitKnobs::default()
+            ),
+            NumericPolicy::bit_exact()
+        ),
         Some(CachedAttentionForm::SingleRangeDynamic { merge: false })
     );
     let name = entry_name(&partial_rotary, NumericPolicy::bit_exact());
@@ -145,7 +157,8 @@ mod decode_split {
 
     fn relaxed_form(cached_key_rows: u64, head_dim: u64) -> Option<CachedAttentionForm> {
         let op = attention_op(9, 8, head_dim, cached_key_rows, 1, SLIDING_LOWER);
-        cached_attention_form(&op.kind, NumericPolicy::llama_relaxed())
+        let policy = NumericPolicy::llama_relaxed();
+        cached_attention_form(&lowered(&op, policy, &EmitKnobs::default()), policy)
     }
 
     fn assert_default_sizing() {
@@ -211,22 +224,25 @@ mod decode_split {
 
     #[test]
     fn shapes_and_policies_the_split_cannot_serve_stay_one_dispatch() {
+        let knobs = EmitKnobs::default();
+        let bit_exact = NumericPolicy::bit_exact();
+        let relaxed = NumericPolicy::llama_relaxed();
         let two_range = attention_op(9, 8, 256, 512, 1, SLIDING_LOWER);
         assert_eq!(
-            cached_attention_form(&two_range.kind, NumericPolicy::bit_exact()),
+            cached_attention_form(&lowered(&two_range, bit_exact, &knobs), bit_exact),
             Some(CachedAttentionForm::TwoRangeCachedBound),
             "bit_exact withholds both reassociations the split needs"
         );
-        let tree_only = NumericPolicy::bit_exact().with_contraction(true);
+        let tree_only = bit_exact.with_contraction(true);
         assert_eq!(
-            cached_attention_form(&two_range.kind, tree_only),
+            cached_attention_form(&lowered(&two_range, tree_only, &knobs), tree_only),
             Some(CachedAttentionForm::TwoRangeCachedBound)
         );
 
         let mut partial_rotary = attention_op(12, 8, 256, 512, 1, SLIDING_LOWER);
         set_field(&mut partial_rotary, |fields| *fields.rotary_dim = 128);
         assert_eq!(
-            cached_attention_form(&partial_rotary.kind, NumericPolicy::llama_relaxed()),
+            cached_attention_form(&lowered(&partial_rotary, relaxed, &knobs), relaxed),
             Some(CachedAttentionForm::TwoRangeCachedBound),
             "the partial-rotary pass plane is not served by the block-staged body"
         );
@@ -249,7 +265,10 @@ mod decode_split {
             let mut op = attention_op(9, 8, 256, 512, 1, SLIDING_LOWER);
             mutate(&mut op);
             assert_eq!(
-                cached_attention_form(&op.kind, NumericPolicy::llama_relaxed()),
+                cached_attention_form(
+                    &lowered(&op, NumericPolicy::llama_relaxed(), &EmitKnobs::default()),
+                    NumericPolicy::llama_relaxed()
+                ),
                 Some(CachedAttentionForm::TwoRangeCachedBound),
                 "{label} must not take the decode split"
             );
@@ -449,7 +468,11 @@ mod decode_split {
             9 + 2,
             "nine operands, scratch, uniforms"
         );
-        assert!(cached_attention_merge_needed(&split.kind, policy));
+        let knobs = EmitKnobs::default();
+        assert!(cached_attention_merge_needed(
+            &lowered(&split, policy, &knobs),
+            policy
+        ));
         assert!(
             emit_cached_attention_merge(&split, policy)
                 .expect("emits")
@@ -463,7 +486,10 @@ mod decode_split {
                 .contains(&Binding::Output(direct.node))
         );
         assert!(!direct_kernel.bindings.contains(&Binding::Scratch));
-        assert!(!cached_attention_merge_needed(&direct.kind, policy));
+        assert!(!cached_attention_merge_needed(
+            &lowered(&direct, policy, &knobs),
+            policy
+        ));
         assert!(
             emit_cached_attention_merge(&direct, policy)
                 .expect("emits")
@@ -595,7 +621,11 @@ mod decode_split {
     #[test]
     fn the_single_range_writer_stores_the_same_interleaved_layout() {
         let policy = NumericPolicy::llama_relaxed();
-        let op = attention_op(9, 1, 8, 0, 256, i64::MIN);
+        let op = lowered(
+            &attention_op(9, 1, 8, 0, 256, i64::MIN),
+            policy,
+            &EmitKnobs::default(),
+        );
         let source = render_cached_attention(&op, "entry", policy, None).expect("renders");
 
         assert!(source.contains("constexpr long total_rows = 1 * kv_heads * query_groups;"));
@@ -801,7 +831,7 @@ fn the_scalar_kernel_bounds_the_new_range_by_the_window_only_when_the_window_cut
     for (new_rows, windowed) in [(5_u64, false), (512, false), (513, true), (600, true)] {
         let op = attention_op(9, 8, 256, 512, new_rows, -511);
         assert_eq!(
-            cached_attention_form(&op.kind, policy),
+            cached_attention_form(&lowered(&op, policy, &EmitKnobs::default()), policy),
             Some(CachedAttentionForm::TwoRangeCachedBound),
             "new rows {new_rows}: bit_exact keeps the scalar form"
         );

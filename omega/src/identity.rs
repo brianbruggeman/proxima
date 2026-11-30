@@ -669,7 +669,7 @@ mod gated {
                 // "dyn" here would let two ops with different real bounds share
                 // one compiled kernel with the WRONG bound baked in, so this path
                 // keeps the real, varying token.
-                let form = crate::msl::cached_attention_form(&resolved.kind, numeric_policy);
+                let form = crate::msl::cached_attention_form(resolved, numeric_policy);
                 let upper_token = if matches!(
                     form,
                     Some(crate::msl::CachedAttentionForm::SingleRangeDynamic { .. })

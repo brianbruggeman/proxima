@@ -5460,7 +5460,13 @@ mod tests {
     #[test]
     fn classifier_does_not_follow_metal_form_selection() {
         let kind = attention_kind(9, 32, 256, 256);
-        let metal_form = cached_attention_form(&kind, NumericPolicy::llama_relaxed());
+        let policy = NumericPolicy::llama_relaxed();
+        let metal_op = crate::msl::lowered(
+            &attention_op_with(kind.clone()),
+            policy,
+            &crate::msl::EmitKnobs::default(),
+        );
+        let metal_form = cached_attention_form(&metal_op, policy);
 
         assert!(
             matches!(

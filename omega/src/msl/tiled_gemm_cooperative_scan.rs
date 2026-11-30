@@ -2437,7 +2437,7 @@ pub(super) fn tiled_gemm_threadgroup_width_with_schedule(
         // threadgroup, so its width carries no `query_groups` factor.
         let context_length = *cached_key_rows + *new_key_rows;
         let (dynamic_cached_len, chunks) =
-            match cached_attention_form_with_schedule(&resolved.kind, numeric_policy, schedule) {
+            match cached_attention_form_with_schedule(resolved, numeric_policy, schedule) {
                 Some(CachedAttentionForm::SingleRangeDynamic { .. }) => {
                     (true, effective_context_chunk_cap(*query_groups, *head_dim))
                 }

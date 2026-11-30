@@ -420,7 +420,7 @@ fn row_tiled_form(
     numeric_policy: NumericPolicy,
     row_schedule: AttentionRowSchedule,
 ) -> Option<(u64, u64)> {
-    match cached_attention_form_with_schedule(&resolved.kind, numeric_policy, row_schedule) {
+    match cached_attention_form_with_schedule(resolved, numeric_policy, row_schedule) {
         Some(CachedAttentionForm::TwoRangeRowTiled {
             rows_per_threadgroup,
             splits,

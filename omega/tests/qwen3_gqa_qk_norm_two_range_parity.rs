@@ -119,8 +119,8 @@ fn the_two_range_cached_attention_kernel_holds_parity_on_the_qwen3_gqa_qk_norm_s
 /// needed` gaining the `single_range_dynamic` gate): `cached_len=200,
 /// new_count=1` max_diff=12.626673; `cached_len=700, new_count=1`
 /// max_diff=10.351054 (`NumericPolicy::llama_relaxed()`, this exact fixture).
-/// `cached_len=5` (below the 128-key split-at-scale knee, `splits_for`
-/// returns `1`, no merge dispatch) was noise-floor both before and after --
+/// `cached_len=5` (below the 128-key split-at-scale knee, the lowered
+/// `BoundOp::attention_splits` is `1`, no merge dispatch) was noise-floor both before and after --
 /// included here as the negative control. All four cells are noise-floor
 /// (`< 1e-3`) after the fix.
 #[test]

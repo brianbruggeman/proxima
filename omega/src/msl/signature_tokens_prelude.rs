@@ -72,8 +72,7 @@ pub(super) fn grid_threads_with_schedule(
             // The decode split form dispatches exactly its bind-time
             // `(splits, chunks)`: one threadgroup per `(head, split)`.
             let (chunks, splits) =
-                match cached_attention_form_with_schedule(&resolved.kind, numeric_policy, schedule)
-                {
+                match cached_attention_form_with_schedule(resolved, numeric_policy, schedule) {
                     Some(CachedAttentionForm::SingleRangeDynamic { merge }) => (
                         effective_context_chunk_cap(*query_groups, *head_dim),
                         if merge {
@@ -396,8 +395,7 @@ pub(super) fn entry_name_with_schedule(
             // range's own live row count, but `new_upper_inclusive` is still
             // the real, query-independent compiled bound (this path's causal
             // band never depends on it), so that token is real, not "dyn".
-            let form =
-                cached_attention_form_with_schedule(&resolved.kind, numeric_policy, schedule);
+            let form = cached_attention_form_with_schedule(resolved, numeric_policy, schedule);
             let single_range_dynamic =
                 matches!(form, Some(CachedAttentionForm::SingleRangeDynamic { .. }));
             let two_range_cached_bound =
@@ -1753,80 +1751,20 @@ pub(crate) fn block_width_for(policy: NumericPolicy) -> u64 {
     }
 }
 
-/// Number of THREADGROUPS `render_cached_attention`'s single-range dynamic
-/// path splits one `(query_row, kv_head)` pair's key range across --
-/// [`context_chunks_for`] one level down (simdgroups sharing ONE
-/// threadgroup); this is the same partition one hardware level up
-/// (threadgroups sharing one dispatch), llama.cpp's `nwg`
-/// (`ggml-metal-ops.cpp:3457-3466`) ported as a compiled-capacity-derived
-/// count rather than llama.cpp's fixed 32, because this backend's threadgroup is
-/// heavier (cooperative `query_groups`-way K/V sharing across its `cap`
-/// simdgroups) than llama.cpp's per-Q-head one.
-///
-/// `context_length` is the SAME compiled-capacity input
-/// [`context_chunks_for`] already takes (`cached_key_rows + new_key_rows`),
-/// not a per-call live value -- so, exactly like `chunks`/`cap`, one
-/// compiled kernel serves every `kv-capacity-bucket` crossing: the dispatch
-/// always issues the compiled MAXIMUM ([`crate::sized::ATTENTION_SPLIT_MAX`])
-/// worth of threadgroups, and the live `splits` value this function returns
-/// travels as a runtime `Uniforms` field so an idle split (`split >= splits`)
-/// contributes the merge's own identity partial rather than being sized out
-/// of the dispatch -- the same "idle unit, identity partial" shape `chunks`/
-/// `cap` already uses.
-///
-/// Splitting the key range across dispatch boundaries reassociates the
-/// online-softmax combine one hardware level above [`ContextChunkMerge`] --
-/// [`NumericRewrite::ContextSplitMerge`]. Under `bit_exact` (`admit` rejects
-/// the rewrite), this returns `1`, rendering exactly today's single-dispatch
-/// `render_cached_attention` body, byte for byte -- the single-dispatch path
-/// IS the bit-exact lowering, the same way `context_chunks_for`/
-/// `block_width_for` fall back to `1` under `bit_exact`.
-///
-/// ROW 383: the divisor has a KNEE rather than being one constant. More
-/// splits helps at both ends -- the tiny decode window (normally a single,
-/// occupancy-starved threadgroup) and huge contexts (enough keys per split
-/// to amortize the merge dispatch's fixed cost) -- but HURTS in the middle,
-/// where occupancy is already adequate at a handful of splits and a finer
-/// divisor only adds fixed per-split overhead with nothing to amortize it
-/// against (measured: 512 keys at 8/16/32 splits all land 170-177us, no
-/// better than each other, vs 89.5us at 4 splits). So `context_length`
-/// below `ATTENTION_SPLIT_KEYS_PER_SPLIT_AT_SCALE` uses the small divisor
-/// (`ATTENTION_SPLIT_KEYS_PER_SPLIT`, ROW 381's decode-window fix); at or
-/// above it, the ORIGINAL pre-ROW-381 divisor
-/// (`ATTENTION_SPLIT_KEYS_PER_SPLIT_AT_SCALE`) applies, unchanged from what
-/// already won at both 512 keys (splits=4) and 4096 keys (splits=32, the
-/// same value the small divisor also reaches once clamped to `max`).
-pub(crate) fn splits_for(context_length: u64, policy: NumericPolicy) -> u64 {
-    if admit(policy, NumericRewrite::ContextSplitMerge).is_err() {
-        return 1;
-    }
-    let keys_per_split = if context_length < crate::sized::ATTENTION_SPLIT_KEYS_PER_SPLIT_AT_SCALE {
-        crate::sized::ATTENTION_SPLIT_KEYS_PER_SPLIT
-    } else {
-        crate::sized::ATTENTION_SPLIT_KEYS_PER_SPLIT_AT_SCALE
-    };
-    context_length
-        .div_ceil(keys_per_split)
-        .clamp(1, crate::sized::ATTENTION_SPLIT_MAX)
-}
-
 /// Whether `render_cached_attention`'s single-range dynamic path renders as
 /// TWO Metal dispatches (this function's `true`) or the single, unchanged
-/// dispatch (`false`) -- delegates to [`splits_for`]'s own `context_length`
-/// AND policy gate, factored out so [`render_cached_attention`]'s own
+/// dispatch (`false`) -- reads the split count `lower` wrote on the op
+/// (`BoundOp::attention_splits`), factored out so [`render_cached_attention`]'s own
 /// final-store branch, [`split_bindings_with_scratch`]'s caller, and
 /// [`emit_cached_attention_merge`] all key off one boolean rather than three
-/// independent `splits_for` calls that could drift. Taking `context_length`
-/// (not policy alone) matters: a policy that admits `ContextSplitMerge` but
-/// whose live capacity clamps `splits_for` to `1` (ROW 376's own 40-key
-/// scoreboard window, well under `omega-runtime.toml`'s `keys_per_split`)
-/// must still render the byte-identical single dispatch -- admitting the
-/// rewrite is necessary but not sufficient for a SECOND dispatch to be
-/// worth its own fixed overhead (design risk 2). ROW 385: a merge additionally
+/// independent derivations that could drift. A policy that admits
+/// `ContextSplitMerge` but whose live capacity lowers to one split (ROW 376's
+/// own 40-key scoreboard window) must still render the byte-identical single
+/// dispatch. ROW 385: a merge additionally
 /// requires `context_length >= ATTENTION_SPLIT_KEYS_PER_SPLIT_AT_SCALE` --
 /// below that knee [`BoundOp::attention_per_query_head_grid`] takes over the
 /// short-context case with one threadgroup per query head instead, and
-/// `splits_for`'s own small-divisor branch would otherwise still report
+/// the lowered small-divisor split count would otherwise still report
 /// `> 1` there, which [`crate::metal::pack_cached_attention_uniforms`] would
 /// then slice the live key range by with no second dispatch to merge the
 /// slices back -- an out-of-bounds-shaped undercount, not merely a missed
@@ -1857,16 +1795,16 @@ pub(crate) fn splits_for(context_length: u64, policy: NumericPolicy) -> u64 {
 /// (`:2477`) already compute correctly, so all four call sites now agree by
 /// construction instead of by convention.
 #[cfg(all(test, feature = "metal-attn-split-decode"))]
-pub(crate) fn cached_attention_merge_needed(kind: &BoundOpKind, policy: NumericPolicy) -> bool {
-    cached_attention_merge_needed_with_schedule(kind, policy, AttentionRowSchedule::legacy())
+pub(crate) fn cached_attention_merge_needed(op: &BoundOp, policy: NumericPolicy) -> bool {
+    cached_attention_merge_needed_with_schedule(op, policy, AttentionRowSchedule::legacy())
 }
 
 pub(crate) fn cached_attention_merge_needed_with_schedule(
-    kind: &BoundOpKind,
+    op: &BoundOp,
     policy: NumericPolicy,
     schedule: AttentionRowSchedule,
 ) -> bool {
-    cached_attention_form_with_schedule(kind, policy, schedule)
+    cached_attention_form_with_schedule(op, policy, schedule)
         .is_some_and(CachedAttentionForm::needs_merge)
 }
 
@@ -2480,8 +2418,8 @@ impl AttentionRowSchedule {
             else {
                 return String::new();
             };
-            let legacy = cached_attention_form(&bound.kind, policy);
-            let active = cached_attention_form_with_schedule(&bound.kind, policy, self);
+            let legacy = cached_attention_form(bound, policy);
+            let active = cached_attention_form_with_schedule(bound, policy, self);
             let class = |form: Option<CachedAttentionForm>| match form {
                 Some(CachedAttentionForm::TwoRangeRowTiled {
                     rows_per_threadgroup,
@@ -2520,7 +2458,7 @@ impl AttentionRowSchedule {
 /// the renderer, `grid_threads`, `entry_name`, the threadgroup width, the
 /// uniforms packer -- matches on this value instead, so a new form is a
 /// compile error at every site rather than an out-of-bounds read at one.
-/// Compose with `cached_attention_merge_needed`, `splits_for` and
+/// Compose with `cached_attention_merge_needed`, `BoundOp::attention_splits` and
 /// [`context_chunks_for`], which answer the per-form sizing questions.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CachedAttentionForm {
@@ -2718,10 +2656,10 @@ fn row_tiled_entry_name(
 ))]
 #[must_use]
 pub(crate) fn cached_attention_form(
-    kind: &BoundOpKind,
+    op: &BoundOp,
     policy: NumericPolicy,
 ) -> Option<CachedAttentionForm> {
-    cached_attention_form_with_tile_height(kind, policy, AttentionTileHeightSelection::Legacy)
+    cached_attention_form_with_tile_height(op, policy, AttentionTileHeightSelection::Legacy)
 }
 
 #[cfg(any(
@@ -2731,12 +2669,12 @@ pub(crate) fn cached_attention_form(
     feature = "cuda"
 ))]
 pub(crate) fn cached_attention_form_with_tile_height(
-    kind: &BoundOpKind,
+    op: &BoundOp,
     policy: NumericPolicy,
     tile_height_selection: AttentionTileHeightSelection,
 ) -> Option<CachedAttentionForm> {
     cached_attention_form_with_schedule(
-        kind,
+        op,
         policy,
         AttentionRowSchedule {
             tile_height: tile_height_selection,
@@ -2746,10 +2684,11 @@ pub(crate) fn cached_attention_form_with_tile_height(
 }
 
 pub(crate) fn cached_attention_form_with_schedule(
-    kind: &BoundOpKind,
+    op: &BoundOp,
     policy: NumericPolicy,
     schedule: AttentionRowSchedule,
 ) -> Option<CachedAttentionForm> {
+    let kind = &op.kind;
     let BoundOpKind::CachedAttention {
         operands,
         cached_key_rows,
@@ -2777,6 +2716,8 @@ pub(crate) fn cached_attention_form_with_schedule(
     }
     #[cfg(not(feature = "metal-attn-split-rows"))]
     let _ = planes;
+    #[cfg(not(any(feature = "metal-attn-split-rows", feature = "metal-attn-split-decode")))]
+    let _ = policy;
     // below the row-tiling threshold a whole-plane op with many keys is the decode split over an empty cached range
     #[cfg(feature = "metal-attn-split-decode")]
     if *planes == ScorePlanes::Whole
@@ -2791,7 +2732,7 @@ pub(crate) fn cached_attention_form_with_schedule(
     }
     if *cached_key_rows == 0 {
         let context_length = cached_key_rows + new_key_rows;
-        let merge = splits_for(context_length, policy) > 1
+        let merge = op.attention_splits.is_some_and(|splits| splits > 1)
             && context_length >= crate::sized::ATTENTION_SPLIT_KEYS_PER_SPLIT_AT_SCALE;
         return Some(CachedAttentionForm::SingleRangeDynamic { merge });
     }
@@ -2827,7 +2768,7 @@ pub(crate) fn validate_tile_height_selection(
         return Ok(());
     };
     if matches!(
-        cached_attention_form_with_schedule(&resolved.kind, policy, schedule),
+        cached_attention_form_with_schedule(resolved, policy, schedule),
         Some(CachedAttentionForm::TwoRangeRowTiled { .. })
     ) {
         return Ok(());
@@ -2875,7 +2816,7 @@ pub(crate) fn validate_query_parallelism_selection(
     let reason = if *query_rows == 1 {
         Some("simdgroup row ownership requires at least two query rows")
     } else if !matches!(
-        cached_attention_form_with_schedule(&resolved.kind, policy, schedule),
+        cached_attention_form_with_schedule(resolved, policy, schedule),
         Some(CachedAttentionForm::TwoRangeRowTiled { .. })
     ) {
         Some("simdgroup row ownership requires the row-tiled attention form")
@@ -2905,7 +2846,7 @@ pub(crate) fn validate_prefetch_selection(
         return Ok(());
     }
     if !matches!(
-        cached_attention_form_with_schedule(&resolved.kind, policy, schedule),
+        cached_attention_form_with_schedule(resolved, policy, schedule),
         Some(CachedAttentionForm::TwoRangeRowTiled { .. })
     ) {
         return Err(EmitError::CachedAttentionVariantAxisNotSupported {
@@ -2936,7 +2877,7 @@ pub(crate) fn validate_simd_topology_selection(
         return Ok(());
     };
     let reason = if !matches!(
-        cached_attention_form_with_schedule(&resolved.kind, policy, schedule),
+        cached_attention_form_with_schedule(resolved, policy, schedule),
         Some(CachedAttentionForm::TwoRangeRowTiled { .. })
     ) {
         Some("SIMD topology requires the row-tiled attention form")
@@ -2975,7 +2916,7 @@ pub(crate) fn validate_simdgroup_count_selection(
         return Ok(());
     }
     if matches!(
-        cached_attention_form_with_schedule(&resolved.kind, policy, schedule),
+        cached_attention_form_with_schedule(resolved, policy, schedule),
         Some(CachedAttentionForm::TwoRangeRowTiled { .. })
     ) {
         return Ok(());
@@ -3490,13 +3431,14 @@ pub(crate) fn row_tiled_splits(
 }
 
 /// The live split count the merge kernel reads back: the decode and row-tiled
-/// forms' bind-time `splits`, otherwise [`splits_for`] over the compiled
-/// capacity. One source for the split writer's `u.splits` and the merge's, so
-/// the two dispatches cannot disagree on the scratch stride.
+/// forms' bind-time `splits`, otherwise the split count `lower` wrote on the
+/// op (`None` when a cached-attention op was never lowered). One source for
+/// the split writer's `u.splits` and the merge's, so the two dispatches cannot
+/// disagree on the scratch stride.
 #[cfg(all(test, feature = "metal-attn-split-rows"))]
 #[must_use]
-pub(crate) fn cached_attention_live_splits(kind: &BoundOpKind, policy: NumericPolicy) -> u64 {
-    cached_attention_live_splits_with_schedule(kind, policy, AttentionRowSchedule::legacy())
+pub(crate) fn cached_attention_live_splits(op: &BoundOp, policy: NumericPolicy) -> Option<u64> {
+    cached_attention_live_splits_with_schedule(op, policy, AttentionRowSchedule::legacy())
 }
 
 #[cfg(any(
@@ -3505,27 +3447,23 @@ pub(crate) fn cached_attention_live_splits(kind: &BoundOpKind, policy: NumericPo
 ))]
 #[must_use]
 pub(crate) fn cached_attention_live_splits_with_schedule(
-    kind: &BoundOpKind,
+    op: &BoundOp,
     policy: NumericPolicy,
     schedule: AttentionRowSchedule,
-) -> u64 {
-    match cached_attention_form_with_schedule(kind, policy, schedule) {
+) -> Option<u64> {
+    match cached_attention_form_with_schedule(op, policy, schedule) {
         #[cfg(feature = "metal-attn-split-decode")]
-        Some(CachedAttentionForm::TwoRangeDecodeSplit { splits, .. }) => splits,
+        Some(CachedAttentionForm::TwoRangeDecodeSplit { splits, .. }) => Some(splits),
         #[cfg(feature = "metal-attn-split-rows")]
-        Some(CachedAttentionForm::TwoRangeRowTiled { splits, .. }) => splits,
+        Some(CachedAttentionForm::TwoRangeRowTiled { splits, .. }) => Some(splits),
         Some(
             CachedAttentionForm::Static
             | CachedAttentionForm::SingleRangeDynamic { .. }
             | CachedAttentionForm::TwoRangeCachedBound,
         )
-        | None => match kind {
-            BoundOpKind::CachedAttention {
-                cached_key_rows,
-                new_key_rows,
-                ..
-            } => splits_for(cached_key_rows + new_key_rows, policy),
-            _ => 1,
+        | None => match op.kind {
+            BoundOpKind::CachedAttention { .. } => op.attention_splits.map(u64::from),
+            _ => Some(1),
         },
     }
 }

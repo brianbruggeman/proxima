@@ -52,8 +52,8 @@
 //!   Q·K/softmax/V loop, gated by `NumericRewrite::TreeReduce`; see
 //!   `omega-runtime.toml`'s `[attention_block]`.
 //! - `ATTENTION_SPLIT_KEYS_PER_SPLIT`/`ATTENTION_SPLIT_KEYS_PER_SPLIT_AT_SCALE`/
-//!   `ATTENTION_SPLIT_MAX` (always compiled) — `crate::msl::splits_for`'s
-//!   two divisors (small below the knee, large at or above it) and ceiling
+//!   `ATTENTION_SPLIT_MAX` (always compiled) — the lowered
+//!   `BoundOp::attention_splits`' two divisors (small below the knee, large at or above it) and ceiling
 //!   for splitting cached-attention's key range across THREADGROUPS (one
 //!   level above `ATTENTION_CONTEXT_KEYS_PER_CHUNK`'s intra-threadgroup
 //!   split), gated by `NumericRewrite::ContextSplitMerge`; see

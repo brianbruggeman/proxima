@@ -43,7 +43,7 @@ fn effective_attention_row_schedule(
     }
     #[cfg(feature = "metal-attn-split-rows")]
     if matches!(
-        cached_attention_form_with_schedule(&resolved.kind, numeric_policy, row_schedule),
+        cached_attention_form_with_schedule(resolved, numeric_policy, row_schedule),
         Some(CachedAttentionForm::TwoRangeRowTiled { .. })
     ) {
         return row_schedule;
@@ -184,11 +184,12 @@ pub(crate) fn inspect_attention_variant_and_knobs(
         })?;
     let row_schedule =
         effective_attention_row_schedule(resolved, numeric_policy, selected_schedule);
-    let form = cached_attention_form_with_schedule(&resolved.kind, numeric_policy, row_schedule)
-        .ok_or(EmitError::CachedAttentionVariantAxisNotSupported {
+    let form = cached_attention_form_with_schedule(resolved, numeric_policy, row_schedule).ok_or(
+        EmitError::CachedAttentionVariantAxisNotSupported {
             axis: "operation",
             value: "dispatch manifests require a supported cached-attention form",
-        })?;
+        },
+    )?;
     let mut effective_variant = variant;
     if variant.kv_storage.is_none() {
         effective_variant.kv_storage = Some(cache_codec.unwrap_or_default());
@@ -442,7 +443,7 @@ pub(crate) fn emit_with_unresolved_splices(
     // `crate::metal::encode_op`'s own doc names that gap and the guard it
     // takes on its `resolved: None` (no plan-resolved merge sibling) path.
     let is_split_cached_attention =
-        cached_attention_merge_needed_with_schedule(&resolved.kind, numeric_policy, row_schedule);
+        cached_attention_merge_needed_with_schedule(resolved, numeric_policy, row_schedule);
     let source = widen_for_grid(resolved.node, source, grid.grid2d)?;
     let kernel = Kernel {
         source,
@@ -2298,7 +2299,7 @@ pub(crate) fn kernel_dispatch_shape_with_schedule(
     validate(resolved)?;
     let quantized = resolved.operand_formats().collect::<Vec<_>>();
     let is_split_cached_attention =
-        cached_attention_form_with_schedule(&resolved.kind, numeric_policy, schedule)
+        cached_attention_form_with_schedule(resolved, numeric_policy, schedule)
             .is_some_and(CachedAttentionForm::needs_merge);
     // `kernel_dispatch_shape` has no expert-source caller (it never took
     // `expert_source_mode` before this parameter existed either) -- `false`

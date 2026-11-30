@@ -898,7 +898,7 @@ pub(super) fn pack_uniforms_byte_len(
             // widens the uniform blob. The decode split form carries
             // `total_elements`, `context_chunks` and `splits`; the row-tiled
             // form `total_elements` and `splits`.
-            match crate::msl::cached_attention_form(&bound.kind, numeric_policy) {
+            match crate::msl::cached_attention_form(bound, numeric_policy) {
                 Some(crate::msl::CachedAttentionForm::SingleRangeDynamic { .. }) => 5 * WORD,
                 #[cfg(feature = "metal-attn-split-decode")]
                 Some(crate::msl::CachedAttentionForm::TwoRangeDecodeSplit { .. }) => 3 * WORD,
@@ -1532,8 +1532,9 @@ pub(super) mod pack_uniforms_byte_len_tests {
             unreachable!("the fixture is a CachedAttention");
         };
         *new_key_rows = 4;
+        let relowered = crate::msl::lowered(&bound, policy, &EmitKnobs::default());
         let decode_words =
-            pack_uniforms(&bound, policy, &EmitKnobs::default()).expect("packs uniforms");
+            pack_uniforms(&relowered, policy, &EmitKnobs::default()).expect("packs uniforms");
         assert_ne!(
             decode_words.len(),
             packed.len(),
@@ -1711,8 +1712,7 @@ pub(super) fn pack_cached_attention_uniforms_with_schedule(
     // inside the kernel body instead of widening the dispatch or the
     // uniforms struct, so it takes the same path as the eight-operand,
     // unbucketed case below.
-    let form =
-        crate::msl::cached_attention_form_with_schedule(&bound.kind, numeric_policy, schedule);
+    let form = crate::msl::cached_attention_form_with_schedule(bound, numeric_policy, schedule);
     #[cfg(feature = "metal-attn-split-decode")]
     if let Some(crate::msl::CachedAttentionForm::TwoRangeDecodeSplit { splits, chunks }) = form {
         // one uniforms blob for the split kernel: the `(row, head)` count the
@@ -1752,10 +1752,11 @@ pub(super) fn pack_cached_attention_uniforms_with_schedule(
     let chunks =
         crate::msl::context_chunks_for(context_length, *query_groups, *head_dim, numeric_policy)
             as i64;
-    let splits = bound.attention_splits.map_or_else(
-        || crate::msl::splits_for(context_length, numeric_policy),
-        u64::from,
-    ) as i64;
+    let splits = i64::from(
+        bound
+            .attention_splits
+            .ok_or(EmitError::AttentionSplitsNotLowered { node: bound.node })?,
+    );
     // Redesign §5 option 2: the single-range fused path always dispatches
     // the shape-bounded compiled MAXIMUM chunk count
     // (`effective_context_chunk_cap`) -- `grid_threads`'s own
@@ -1777,11 +1778,8 @@ pub(super) fn pack_cached_attention_uniforms_with_schedule(
         chunks
     };
     let dispatch_splits = if dynamic_cached_len
-        && crate::msl::cached_attention_merge_needed_with_schedule(
-            &bound.kind,
-            numeric_policy,
-            schedule,
-        ) {
+        && crate::msl::cached_attention_merge_needed_with_schedule(bound, numeric_policy, schedule)
+    {
         i64::try_from(crate::sized::ATTENTION_SPLIT_MAX).unwrap_or(splits)
     } else {
         1
@@ -1809,19 +1807,19 @@ pub(super) fn pack_cached_attention_uniforms_with_schedule(
         push_i64(bytes, *new_key_rows as i64);
         push_i64(bytes, chunks);
         // Redesign §4c: the cross-THREADGROUP sibling of `chunks` above, one
-        // hardware level up -- see `crate::msl::splits_for`'s own doc. The
+        // hardware level up -- see `BoundOp::attention_splits`. The
         // LIVE value (never the compiled maximum `dispatch_splits` widens the
         // grid by above), since this is what the kernel body's own
         // `slice_len`/`lo`/`hi` computation reads. `tgid`'s own decode into
         // `query_row`/`split` divides out `dispatch_splits`, NOT this field --
         // that grid-widening constant, not the live count, is what an idle
         // threadgroup beyond it was actually enumerated against. ROW 385:
-        // when no merge dispatch exists, this MUST be `1`, never `splits_for`'s
-        // own raw result -- the kernel body's `slice_len = ceil(live/splits)`
+        // when no merge dispatch exists, this MUST be `1`, never the lowered
+        // `attention_splits`' own raw result -- the kernel body's `slice_len = ceil(live/splits)`
         // would otherwise slice off keys with no second dispatch left to
         // merge the slices back, an out-of-bounds-shaped undercount.
         let live_splits = if crate::msl::cached_attention_merge_needed_with_schedule(
-            &bound.kind,
+            bound,
             numeric_policy,
             schedule,
         ) {
@@ -1840,7 +1838,7 @@ pub(super) fn pack_cached_attention_uniforms_with_schedule(
 /// `dispatch_chunks` multiply -- the merge kernel dispatches one simdgroup
 /// per output row, not per `(row, chunk)` pair) plus `splits`, the live
 /// count the merge's own online-softmax combine reduces over -- the SAME
-/// `crate::msl::splits_for` call [`pack_cached_attention_uniforms`] already
+/// lowered `attention_splits` read [`pack_cached_attention_uniforms`] already
 /// makes for the split kernel's own `Uniforms.splits`, so the two dispatches
 /// can never disagree on how many partials the split kernel wrote and the
 /// merge kernel reads back. Uploaded fresh every call (`upload_uniforms`,
@@ -1865,12 +1863,10 @@ pub(super) fn pack_cached_attention_merge_uniforms_with_schedule(
         .map(|extent| *extent as i64)
         .product::<i64>()
         / *head_dim as i64;
-    let splits = i64::try_from(crate::msl::cached_attention_live_splits_with_schedule(
-        &bound.kind,
-        numeric_policy,
-        schedule,
-    ))
-    .unwrap_or(1);
+    let live_splits =
+        crate::msl::cached_attention_live_splits_with_schedule(bound, numeric_policy, schedule)
+            .ok_or(EmitError::AttentionSplitsNotLowered { node: bound.node })?;
+    let splits = i64::try_from(live_splits).unwrap_or(1);
     let mut bytes = Vec::with_capacity(16);
     push_i64(&mut bytes, total);
     push_i64(&mut bytes, splits);
