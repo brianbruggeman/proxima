@@ -4825,6 +4825,8 @@ pub(crate) fn emitted_mask_argument(source: &str) -> &str {
 
 #[cfg(test)]
 mod device_scalar_tests;
+#[cfg(test)]
+mod reduce_golden_tests;
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
@@ -5782,7 +5784,7 @@ mod tests {
         .expect("one leaf bound op")
     }
 
-    fn elementwise_tanh_op(extent: u32) -> BoundOp {
+    pub(super) fn elementwise_tanh_op(extent: u32) -> BoundOp {
         let mut program = Vec::new();
         let source = append(
             &mut program,

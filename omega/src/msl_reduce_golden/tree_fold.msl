@@ -1,0 +1,89 @@
+#include <metal_stdlib>
+using namespace metal;
+
+inline float proxima_erf(float x) {
+    float sign = x < 0.0f ? -1.0f : 1.0f;
+    float magnitude = fabs(x);
+    float t = 1.0f / fma(0.3275911f, magnitude, 1.0f);
+    float poly = t * fma(fma(fma(fma(1.061405429f, t, -1.453152027f), t, 1.421413741f), t, -0.284496736f), t, 0.254829592f);
+    return sign * fma(poly, -exp(-magnitude * magnitude), 1.0f);
+}
+
+struct Uniforms {
+    long output_total;
+    long reduction_total;
+    long output_extents[1];
+    long reduction_extents[1];
+    long operand_base[1];
+    long operand_strides[1][2];
+    long out_base;
+    long out_strides[2];
+};
+
+kernel void omega_reduce_r2_o1_n1_identity_add_zero(
+    device const float* in0 [[buffer(0)]],
+    device float* out [[buffer(1)]],
+    constant Uniforms& u [[buffer(2)]],
+    uint gid [[thread_position_in_grid]])
+{
+    long output_index = (long)gid / 256;
+    if (output_index >= u.output_total) { return; }
+    uint lane = gid % 256u;
+    long full_coord[2];
+    full_coord[0] = 0;
+    full_coord[1] = 0;
+    long output_coord[1];
+    uint remaining = (uint)output_index;
+    output_coord[0] = remaining % (uint)u.output_extents[0]; remaining /= (uint)u.output_extents[0];
+    full_coord[0] = output_coord[0];
+    float accumulator;
+    bool seeded;
+    if (lane == 0u) {
+        accumulator = 0.0f;
+        seeded = true;
+    } else {
+        accumulator = 0.0f;
+        seeded = true;
+    }
+    long stride0 = u.operand_strides[0][1];
+    long off0 = u.operand_base[0];
+    off0 += full_coord[0] * u.operand_strides[0][0];
+    off0 += (long)lane * stride0;
+    int walk0 = (int)off0;
+    int advance0 = (int)(stride0 * 256);
+    int total_r = (int)u.reduction_total;
+    for (int r = (int)lane; r < total_r; r += 2048) {
+        float batch[8][1];
+        #pragma clang loop unroll(full)
+        for (int slot = 0; slot < 8; ++slot) {
+            bool in_range = (r + slot * 256) < total_r;
+            batch[slot][0] = in_range ? in0[walk0 + slot * advance0] : (float)0;
+        }
+        #pragma clang loop unroll(full)
+        for (int slot = 0; slot < 8; ++slot) {
+            if ((r + slot * 256) < total_r) {
+                float scratch[1];
+                scratch[0] = batch[slot][0];
+                float step0 = scratch[0];
+                float value = step0;
+                accumulator = seeded ? (accumulator + value) : value;
+                seeded = true;
+            }
+        }
+        walk0 += 8 * advance0;
+    }
+    float partial = simd_sum(accumulator);
+    threadgroup float partials[8];
+    if (lane % 32u == 0u) { partials[lane / 32u] = partial; }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (lane == 0u) {
+        float reduced = partials[0];
+        for (uint fold_index = 1u; fold_index < 8u; ++fold_index) {
+            reduced = (reduced + partials[fold_index]);
+        }
+        long out_offset = u.out_base;
+        out_offset += full_coord[0] * u.out_strides[0];
+        out_offset += full_coord[1] * u.out_strides[1];
+        out[out_offset] = reduced;
+    }
+}

@@ -1,0 +1,64 @@
+#include <metal_stdlib>
+using namespace metal;
+
+inline float proxima_erf(float x) {
+    float sign = x < 0.0f ? -1.0f : 1.0f;
+    float magnitude = fabs(x);
+    float t = 1.0f / fma(0.3275911f, magnitude, 1.0f);
+    float poly = t * fma(fma(fma(fma(1.061405429f, t, -1.453152027f), t, 1.421413741f), t, -0.284496736f), t, 0.254829592f);
+    return sign * fma(poly, -exp(-magnitude * magnitude), 1.0f);
+}
+
+struct Uniforms {
+    long output_total;
+    long reduction_total;
+    long output_extents[1];
+    long reduction_extents[1];
+    long operand_base[1];
+    long operand_strides[1][2];
+    long out_base;
+    long out_strides[2];
+    long epilogue_operand_base[1];
+    long epilogue_operand_strides[1][1];
+};
+
+kernel void omega_reduce_r2_o1_n1_identity_add_zero_epi1_fused_identity_o1__add_s0_o0(
+    device const float* in0 [[buffer(0)]],
+    device const float* epi0 [[buffer(1)]],
+    device float* out [[buffer(2)]],
+    constant Uniforms& u [[buffer(3)]],
+    uint gid [[thread_position_in_grid]])
+{
+    if ((int)gid >= ((int)u.output_total)) { return; }
+    int full_coord[2];
+    full_coord[0] = 0;
+    full_coord[1] = 0;
+    int output_coord[1];
+    int remaining = (int)gid;
+    output_coord[0] = remaining;
+    full_coord[0] = output_coord[0];
+    float accumulator = 0.0f;
+    int run0_0 = ((int)u.operand_base[0]);
+    run0_0 += full_coord[0] * ((int)u.operand_strides[0][0]);
+    #pragma clang loop unroll(full)
+    for (int fold0 = 0; fold0 < 8; fold0++) {
+        int off0 = run0_0;
+        float scratch[1];
+        scratch[0] = in0[off0];
+        float step0 = scratch[0];
+        float value = step0;
+        accumulator = (accumulator + value);
+        run0_0 += ((int)u.operand_strides[0][1]);
+    }
+    int out_offset = ((int)u.out_base);
+    out_offset += full_coord[0] * ((int)u.out_strides[0]);
+    out_offset += full_coord[1] * ((int)u.out_strides[1]);
+    float epi_scratch[2];
+    int epi_off0 = ((int)u.epilogue_operand_base[0]);
+    epi_off0 += output_coord[0] * ((int)u.epilogue_operand_strides[0][0]);
+    epi_scratch[0] = epi0[epi_off0];
+    epi_scratch[1] = accumulator;
+    float epi_step0 = epi_scratch[1];
+    float epi_step1 = (epi_step0 + epi_scratch[0]);
+    out[out_offset] = epi_step1;
+}

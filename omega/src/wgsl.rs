@@ -1927,6 +1927,7 @@ mod tests {
     use crate::fixture_format::reading_packed;
 
     mod elementwise_golden;
+    mod reduce_golden;
 
     #[test]
     fn wgsl_hardware_rows_are_the_word_wide_rows_without_the_narrow_float_extension() {

@@ -278,6 +278,8 @@ mod elementwise_golden_tests;
 #[cfg(test)]
 mod encode_golden_tests;
 #[cfg(test)]
+mod reduce_golden_tests;
+#[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod encode_render_tests;
 #[cfg(any(test, feature = "test-support"))]

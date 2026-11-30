@@ -1,0 +1,113 @@
+#include <metal_stdlib>
+using namespace metal;
+
+inline float proxima_erf(float x) {
+    float sign = x < 0.0f ? -1.0f : 1.0f;
+    float magnitude = fabs(x);
+    float t = 1.0f / fma(0.3275911f, magnitude, 1.0f);
+    float poly = t * fma(fma(fma(fma(1.061405429f, t, -1.453152027f), t, 1.421413741f), t, -0.284496736f), t, 0.254829592f);
+    return sign * fma(poly, -exp(-magnitude * magnitude), 1.0f);
+}
+
+
+static inline float q2k_element(device const uchar *block, uint index) {
+    device const uchar *scales = block;
+    device const uchar *qs = block + 16;
+    ushort d_bits = (ushort)((uint)block[80] | ((uint)block[81] << 8));
+    ushort dmin_bits = (ushort)((uint)block[82] | ((uint)block[83] << 8));
+    float d = (float)as_type<half>(d_bits);
+    float dmin = (float)as_type<half>(dmin_bits);
+
+    uint chunk = index / 128u;
+    uint within = index % 128u;
+    uint group = within / 32u;
+    uint local = within % 32u;
+    uint sub_block = chunk * 8u + group * 2u + (local >= 16u ? 1u : 0u);
+    uchar scale_min = scales[sub_block];
+    float scale = d * (float)(scale_min & 0x0Fu);
+    float minimum = dmin * (float)(scale_min >> 4u);
+    uchar level = (qs[chunk * 32u + local] >> (2u * group)) & 0x03u;
+    return scale * (float)level - minimum;
+}
+
+struct Uniforms {
+    long output_total;
+    long reduction_total;
+    long output_extents[1];
+    long reduction_extents[1];
+    long operand_base[2];
+    long operand_strides[2][2];
+    long out_base;
+    long out_strides[2];
+};
+
+kernel void omega_reduce_r2_o1_n2_multiply_add_zero(
+    device const uchar* in0 [[buffer(0)]],
+    device const float* in1 [[buffer(1)]],
+    device float* out [[buffer(2)]],
+    constant Uniforms& u [[buffer(3)]],
+    uint gid [[thread_position_in_grid]])
+{
+    long output_index = (long)gid / 32;
+    uint lane = gid % 32u;
+    long group_first = output_index * 4;
+    float sumf[4];
+    for (int q = 0; q < 4; ++q) { sumf[q] = 0.0f; }
+    long weight_base[4];
+    long other_base[4];
+    long coord_q_cache[4][2];
+    long weight_row_stride = u.operand_strides[0][0];
+    long other_row_stride = u.operand_strides[1][0];
+    for (int q = 0; q < 4; ++q) {
+        long flat = group_first + q;
+        for (int d = 0; d < 2; ++d) { coord_q_cache[q][d] = 0; }
+        coord_q_cache[q][0] = flat;
+        weight_base[q] = u.operand_base[0] + flat * weight_row_stride;
+        other_base[q] = u.operand_base[1] + flat * other_row_stride;
+    }
+    long other_stride = u.operand_strides[1][1];
+    uint ix = (uint)lane / 8u;
+    uint it = (uint)lane % 8u;
+    uint slot = it * 32u;
+    float acts[32];
+    int super_blocks = (int)u.reduction_total / 256;
+    int ib_first = (int)ix;
+    int ib_step = 4;
+    long blk_step = (long)ib_step * 84;
+    device const uchar *blk_ptr[4];
+    for (int q = 0; q < 4; ++q) {
+        blk_ptr[q] = in0 + ((long)((int)weight_base[q] / 256) + (long)ib_first) * 84;
+    }
+    long acts_step = (long)ib_step * 256;
+    device const float *acts_row = in1 + other_base[0] + (long)ib_first * 256 + (long)slot;
+    for (int ib = ib_first; ib < super_blocks; ib += ib_step) {
+        for (int j = 0; j < 32; ++j) {
+            acts[j] = acts_row[j];
+        }
+        for (int q = 0; q < 4; ++q) {
+            device const uchar *blk = blk_ptr[q];
+            for (int e = 0; e < 32; ++e) {
+                float scratch[2];
+                scratch[0] = q2k_element(blk, slot + (uint)e);
+                scratch[1] = acts[e];
+                float step0 = (scratch[0] * scratch[1]);
+                float value = step0;
+                sumf[q] = (sumf[q] + value);
+            }
+        }
+        for (int q = 0; q < 4; ++q) { blk_ptr[q] += blk_step; }
+        acts_row += acts_step;
+    }
+    float reduced_row0 = simd_sum(sumf[0]);
+    float reduced_row1 = simd_sum(sumf[1]);
+    float reduced_row2 = simd_sum(sumf[2]);
+    float reduced_row3 = simd_sum(sumf[3]);
+    if (lane < 4u) {
+        float reduced = (lane == 0u ? reduced_row0 : (lane == 1u ? reduced_row1 : (lane == 2u ? reduced_row2 : reduced_row3)));
+        long flat = group_first + (long)lane;
+        if (flat < u.output_total) {
+            long out_offset = u.out_base + flat * u.out_strides[0];
+            out[out_offset] = reduced;
+        }
+    }
+}
