@@ -156,12 +156,25 @@ Each item is one ticket of 20 minutes or less unless marked "split". A slice tha
       - O8c, the packed-matvec shape declines in `lower` (`reduce_lane_run`, `packed_row_schedule` at tokens > 1 or not plain, `staged_matvec_schedule`): with 2.3.
       - The silent `continue`s at `omega/src/.../activation_quantize.rs:417-423`: with 2.8.
   - [ ] L7 `lower` returns a `LoweringReport`: the form and the decline reason per op kind, with no device facts or grants and no new `BoundOp` field. The plan stores it by plan hash; the peer's per-evaluation `evaluation_branches` event (PROXNUM-808 card 0) copies it. 08-the-ir.md:121 changes with it. Lands after this stack, before the peer's card 0.
-  - [ ] L4b blocker: at `376cfb85af7` the model-interop `std` lib-test row stalls. `flint_greedy_parity_cpu_reproduces_llama_cpps_captured_ids` (`proxima-model-interop/src/generate/flint_greedy_parity_tests.rs:92`) is still running after 10+ minutes single-threaded; at `3fd33ec11b8` the row passed with 1132 tests. A code read of `git show 376cfb85af7` finds L4b inert on this test's path:
+  - [x] L4b stall settled: on a quiet box the same row passed at `376cfb85af7` (1132 tests, about 6-9 minutes), so it was machine contention. L4b landed in `869004d0202`. The history of the investigation follows. At `376cfb85af7` the model-interop `std` lib-test row stalled. `flint_greedy_parity_cpu_reproduces_llama_cpps_captured_ids` (`proxima-model-interop/src/generate/flint_greedy_parity_tests.rs:92`) is still running after 10+ minutes single-threaded; at `3fd33ec11b8` the row passed with 1132 tests. A code read of `git show 376cfb85af7` finds L4b inert on this test's path:
     - The interop `std` CPU runtime builds plans with `omega::cpu_step::cpu_step_plan` (`residency_caches.rs:6490-6507`), and nothing on it calls `with_bound` (the only caller is `omega/src/backend.rs:2732`), so the seed is always `None`.
     - Under the `_` arm, `bind_class` with `None` shapes infers exactly as before.
     - The test mmaps the real 23 GiB flint GGUF and runs a full CPU decode while another session's model runs held the box.
     - Not yet measured: an A/B of this one test at `3fd33ec11b8` against `376cfb85af7` on a quiet box (`scripts/guard-run.sh`, `/usr/bin/time -l`, with the `cpu step plan resolved` debug lines). That settles whether this is contention or code.
     - Separate hazard: `execute_plan_named_cpu` (`backend.rs:2789`) hands the memo's shapes to the evaluator, which is sound only while `plan.symbols` and the memo move together.
+  - [x] A5d `faf2059aaf0`: the attention schedule is `Executes::attention_schedule` and flash admission lives in `attention_geometry`. `recomputed_cached_attention_form` and Metal's row-tiled / decode-split copies are deleted (fallback inventory O2). Debt: about 50 readers still take unused `schedule`/`policy` parameters for the form.
+  - [ ] A8 the last scalar attention fallback: a whole-plane multi-row op falls to `Static` (`omega/src/attention_geometry.rs` whole arm). IR consult, 2026-11-30:
+    - The binder builds every Whole op in `cached_attention_non_causal_candidates` (`proxima-tensor/src/bind/dead_code_cached_attention.rs:2669`, op :2802-2820) with eight operands, no cache, no sink, full rotary and `query_groups = 1`.
+    - The only shipped producer is the Whisper encoder self-attention (rows = keys = 1500, d64), which fits row-tiled under a merge+tree policy; and the teacher-forced cross-attention (rows n, keys 1500), which row-tiled rejects on `rows != keys` and decode split takes.
+    - DiT and VAE never fuse: they use a two-term score and 2-D shapes.
+    - Plan, in order:
+      1. Return `Static` only when not multi-row, and extend `AttentionFormNotLowered` with planes, rotary, sink, operand count and the missing grant.
+      2. Bind fuses into Whole only under the grants the lowering needs, merge and tree (decided: a strict policy keeps the unfused chain, which is the computation it asked for, not a fallback).
+      3. Extend the simdgroup search to counts 1-8 after the doubling chain, for head_dim 208/224/272/304/320-511.
+      4. Give the row-tiled kernel a key bound separate from the query count, and admit `rows != keys` for Whole (Whisper cross-attention), with parity at rows < keys and rows > keys.
+      5. Apply the refusal to multi-row decode split.
+      6. Fit the sub-unit tile (rows 2-7) and the whole-plane %16 gate only if a shipped shape needs them.
+      7. CUDA states `AttentionLimits` and reads the shared form instead of `cuda_cached_attention_class` (`omega/src/cuda.rs:4500`). This deletes per-backend debt.
   - Open: prefill is 3.1-7.5 ms/token against llama.cpp's 0.66-2.28, unattributed (the profile runs logged no `op_profile_kind` lines). Peak footprint is still 3.5-4x llama.cpp. The arena sizes split scratch at the 32-split ceiling because refit does not rebuild the arena. The row-tiled shared-form scratch stays a pooled buffer outside the arena cap.
 
 ### 3. render::<Dialect> is spelling only
