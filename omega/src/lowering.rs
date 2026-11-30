@@ -1,7 +1,7 @@
 use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
 
-use crate::attention_geometry::effective_context_chunk_cap;
+use crate::attention_geometry::{attention_form, effective_context_chunk_cap};
 
 use proxima_numeric::DType;
 use proxima_numeric::block_layout::BlockLayout;
@@ -208,6 +208,7 @@ pub fn lower(ops: &mut [BoundOp], policy: NumericPolicy, executes: &Executes) {
             .and_then(|limit| packed_row_activation_rows(op, limit, executes.contraction));
         op.attention_per_query_head_grid = attention_per_query_head_grid(op, executes);
         op.attention_splits = attention_splits(op, policy, executes);
+        op.attention_form = attention_form(op, policy, executes);
         op.contraction_form = contraction_slot(op)
             .and_then(|slot| unit_batched_product_contraction(op, slot))
             .map(|facts| contraction_form(&facts, executes));
@@ -1163,7 +1164,7 @@ pub(crate) fn is_plain_product_reduce(
 pub(crate) mod tests {
     use proxima_numeric::{NumericPolicy, NumericRewrite, admit};
 
-    use proxima_tensor::{AttentionLimits, Executes};
+    use proxima_tensor::{AttentionLimits, CachedAttentionForm, Executes};
 
     use super::{k_split_for, lower};
     use crate::msl::METAL_ATTENTION;
@@ -1233,6 +1234,27 @@ pub(crate) mod tests {
         lower(&mut ops, NumericPolicy::llama_relaxed(), &facts);
 
         assert_eq!(ops[0].attention_splits, None);
+    }
+
+    #[test]
+    fn attention_form_is_none_when_the_device_states_no_attention_facts() {
+        let mut ops = vec![attention_op(9, 4, 128, 0, 4141, i64::MIN)];
+
+        lower(&mut ops, NumericPolicy::llama_relaxed(), &Executes::BASE);
+
+        assert_eq!(ops[0].attention_form, None);
+    }
+
+    #[test]
+    fn attention_form_is_the_single_range_merge_when_the_device_states_attention_facts() {
+        let mut ops = vec![attention_op(9, 4, 128, 0, 4141, i64::MIN)];
+
+        lower(&mut ops, NumericPolicy::llama_relaxed(), &split_facts());
+
+        assert_eq!(
+            ops[0].attention_form,
+            Some(CachedAttentionForm::SingleRangeDynamic { merge: true })
+        );
     }
 
     #[proxima::test]

@@ -355,6 +355,10 @@ pub struct AttentionLimits {
     /// Most splits a key range is cut into, e.g. `32`; the ceiling `lower` clamps a cached
     /// attention's `splits` to and the arena sizes split scratch by.
     pub splits_max: u64,
+    /// Whether the device renders the row-tiled form.
+    pub row_tiled: bool,
+    /// Whether the device renders the decode split form.
+    pub decode_split: bool,
 }
 
 impl AttentionLimits {
@@ -397,6 +401,8 @@ impl AttentionLimits {
                 other.rows_target_simdgroups,
             ),
             splits_max: min_of(self.splits_max, other.splits_max),
+            row_tiled: self.row_tiled && other.row_tiled,
+            decode_split: self.decode_split && other.decode_split,
         }
     }
 }
@@ -1172,6 +1178,8 @@ mod tests {
         rows_keys_per_split: 1024,
         rows_target_simdgroups: 256,
         splits_max: 32,
+        row_tiled: true,
+        decode_split: true,
     };
 
     #[test]

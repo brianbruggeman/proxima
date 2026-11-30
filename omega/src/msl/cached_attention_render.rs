@@ -391,6 +391,13 @@ pub(super) fn render_cached_attention_with_mma_selection(
                 (cached_key_codec, cached_kv_codec),
             );
         }
+        #[cfg(not(feature = "metal-attn-split-decode"))]
+        CachedAttentionForm::TwoRangeDecodeSplit { .. } => {
+            return Err(EmitError::CachedAttentionFormNotRendered {
+                node: resolved.node,
+                form: "decode split",
+            });
+        }
         #[cfg(feature = "metal-attn-split-rows")]
         CachedAttentionForm::TwoRangeRowTiled {
             rows_per_threadgroup,
@@ -406,6 +413,13 @@ pub(super) fn render_cached_attention_with_mma_selection(
                 row_schedule,
                 flash_qk_operand,
             );
+        }
+        #[cfg(not(feature = "metal-attn-split-rows"))]
+        CachedAttentionForm::TwoRangeRowTiled { .. } => {
+            return Err(EmitError::CachedAttentionFormNotRendered {
+                node: resolved.node,
+                form: "row-tiled",
+            });
         }
     };
     let has_ninth_operand = single_range_dynamic || two_range_cached_bound;

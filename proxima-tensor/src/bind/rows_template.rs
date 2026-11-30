@@ -137,6 +137,7 @@ fn skeleton(bound: &BoundOp) -> Option<BoundOp> {
     // `lower` rewrites this form from the moved extents after every refit, so it may differ across binds
     copy.attention_per_query_head_grid = false;
     copy.attention_splits = None;
+    copy.attention_form = None;
     copy.batched_contraction_form = None;
     copy.packed_row_k_split = None;
     copy.packed_row_k_split_rows = None;

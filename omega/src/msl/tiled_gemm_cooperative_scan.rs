@@ -2441,11 +2441,9 @@ pub(super) fn tiled_gemm_threadgroup_width_with_schedule(
                 Some(CachedAttentionForm::SingleRangeDynamic { .. }) => {
                     (true, effective_context_chunk_cap(*query_groups, *head_dim))
                 }
-                #[cfg(feature = "metal-attn-split-decode")]
                 Some(CachedAttentionForm::TwoRangeDecodeSplit { chunks, .. }) => {
                     return Some(chunks * SIMD_WIDTH);
                 }
-                #[cfg(feature = "metal-attn-split-rows")]
                 Some(CachedAttentionForm::TwoRangeRowTiled { simdgroups, .. }) => {
                     return Some(simdgroups * SIMD_WIDTH);
                 }

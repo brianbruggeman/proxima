@@ -102,6 +102,7 @@ mod gdn_moe_fusion_apply;
 mod cached_attention_epilogue_liveness;
 mod activation_layout;
 mod activation_quantize;
+mod cached_attention_form;
 mod coalesce;
 mod executes;
 #[cfg(feature = "identity-copy-alias")]
@@ -126,6 +127,7 @@ pub use activation_quantize::{
 };
 pub use builder_compose_window::*;
 pub use cached_attention_epilogue_liveness::*;
+pub use cached_attention_form::CachedAttentionForm;
 pub use coalesce::coalesce_dims;
 pub use dead_code_cached_attention::*;
 pub use executes::{

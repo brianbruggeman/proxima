@@ -169,7 +169,7 @@ pub(crate) use executes::METAL_ATTENTION;
 pub use executes::{executes, executes_for};
 pub use expert_grouped_gemm::GroupedGemmFormats;
 pub use kernel_types_identity::*;
-pub use signature_tokens_prelude::CachedAttentionForm;
+pub use proxima_tensor::CachedAttentionForm;
 pub use signature_tokens_prelude::context_chunks_for;
 pub(crate) use signature_tokens_prelude::*;
 #[cfg(feature = "metal-attn-variants")]

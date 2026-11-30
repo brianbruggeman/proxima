@@ -328,6 +328,13 @@ pub struct BoundOp {
     /// states no split facts. Read by the form, the scratch sizing and the uniforms packing alike.
     /// Written by `lower`; stale if the key extents change after `lower` ran; `None` until then.
     pub attention_splits: Option<u32>,
+    /// The dispatch form a cached attention takes under the Legacy row schedule, decided from the
+    /// op shape, the numeric policy and the device's `Executes::attention`, e.g.
+    /// `Some(TwoRangeRowTiled { .. })` for an eight-row verify step. `None` when the op is not a
+    /// cached attention or the device states no attention facts. Written by `lower` after
+    /// `attention_splits`, which the single-range merge reads; stale if the key extents change
+    /// after `lower` ran; `None` until then.
+    pub attention_form: Option<CachedAttentionForm>,
     /// How a backend executes this op's product contraction, decided from the unit-batched
     /// reading and the device's `Executes`. `None` when the op is not a two-operand product
     /// with a weight slot (or `lower` has not run). Written by `lower`; stale if `extents`
@@ -952,6 +959,7 @@ impl BoundOp {
             activation_rows_per_fold: None,
             attention_per_query_head_grid: false,
             attention_splits: None,
+            attention_form: None,
             contraction_form: None,
             batched_contraction_form: None,
             packed_row_k_split: None,
@@ -1543,6 +1551,7 @@ impl BoundOp {
             activation_rows_per_fold: self.activation_rows_per_fold,
             attention_per_query_head_grid: self.attention_per_query_head_grid,
             attention_splits: self.attention_splits,
+            attention_form: self.attention_form,
             contraction_form: self.contraction_form,
             batched_contraction_form: self.batched_contraction_form,
             packed_row_k_split: self.packed_row_k_split,

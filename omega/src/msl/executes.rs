@@ -25,6 +25,8 @@ pub(crate) const METAL_ATTENTION: AttentionLimits = AttentionLimits {
     rows_keys_per_split: crate::sized::ATTENTION_ROWS_KEYS_PER_SPLIT,
     rows_target_simdgroups: crate::sized::ATTENTION_ROWS_TARGET_SIMDGROUPS,
     splits_max: crate::sized::ATTENTION_SPLIT_MAX,
+    row_tiled: cfg!(feature = "metal-attn-split-rows"),
+    decode_split: cfg!(feature = "metal-attn-split-decode"),
 };
 
 /// One lane per four reduced elements, held between a simdgroup and the build-time caps.

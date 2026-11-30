@@ -82,9 +82,15 @@ pub(super) fn grid_threads_with_schedule(
                             1
                         },
                     ),
-                    #[cfg(feature = "metal-attn-split-decode")]
                     Some(CachedAttentionForm::TwoRangeDecodeSplit { splits, chunks }) => {
                         (chunks, splits)
+                    }
+                    #[cfg(not(feature = "metal-attn-split-rows"))]
+                    Some(CachedAttentionForm::TwoRangeRowTiled { .. }) => {
+                        return Err(EmitError::CachedAttentionFormNotRendered {
+                            node: resolved.node,
+                            form: "row-tiled",
+                        });
                     }
                     #[cfg(feature = "metal-attn-split-rows")]
                     Some(CachedAttentionForm::TwoRangeRowTiled {
@@ -2473,90 +2479,6 @@ impl AttentionRowSchedule {
     }
 }
 
-/// The dispatch shape one `BoundOpKind::CachedAttention` op takes, decided
-/// once from the op's operand count, `cached_key_rows` discriminator and the
-/// active [`NumericPolicy`]. Every site that used to recompute
-/// `(operands == 9 || operands == 12) && cached_key_rows == 0` as a bool --
-/// the renderer, `grid_threads`, `entry_name`, the threadgroup width, the
-/// uniforms packer -- matches on this value instead, so a new form is a
-/// compile error at every site rather than an out-of-bounds read at one.
-/// Compose with `cached_attention_merge_needed`, `BoundOp::attention_splits` and
-/// [`context_chunks_for`], which answer the per-form sizing questions.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum CachedAttentionForm {
-    /// 8 or 11 operands: row counts compiled in, one dispatch.
-    Static,
-    /// 9 or 12 operands with `cached_key_rows == 0`: one merged range, the
-    /// ninth operand is the runtime `new_upper`. `merge` is whether the
-    /// key range is sliced across threadgroups and a companion merge
-    /// dispatch follows.
-    SingleRangeDynamic { merge: bool },
-    /// 9 or 12 operands with `cached_key_rows != 0`: the ninth operand is the
-    /// live cached row count, and the whole op runs in one dispatch.
-    TwoRangeCachedBound,
-    /// The two-range decode op (`query_rows == 1`, `new_key_rows == 1`)
-    /// sliced into `splits` threadgroups per query head with `chunks`
-    /// simdgroups each, both fixed at bind time from the bucket capacity.
-    /// `splits == 1` writes the normalized row directly; above that a merge
-    /// dispatch follows. With `metal-attn-split-rows` it also serves the K
-    /// rows below `mma_min_query_rows`, one threadgroup per query row, the
-    /// baseline the row-tiled form is measured against.
-    #[cfg(feature = "metal-attn-split-decode")]
-    TwoRangeDecodeSplit { splits: u64, chunks: u64 },
-    /// The two-range op at `K = query_rows = new_key_rows` rows
-    /// (`K >= mma_min_query_rows`, speculative verify through whole-prompt
-    /// prefill) as one threadgroup per `(kv_head, row tile, split)`: each walks
-    /// the cached range and then the new range in `keys_per_block` key blocks
-    /// and scores every block against `rows_per_threadgroup * query_groups`
-    /// query vectors with `simdgroup_matrix` MMA, where
-    /// [`Self::TwoRangeDecodeSplit`] re-reads every K and V byte once per query
-    /// row. `simdgroups` is the threadgroup width in simdgroups. `splits == 1`
-    /// writes the normalized rows directly; above that the same merge dispatch
-    /// as the decode split follows.
-    #[cfg(feature = "metal-attn-split-rows")]
-    TwoRangeRowTiled {
-        splits: u64,
-        rows_per_threadgroup: u64,
-        simdgroups: u64,
-    },
-}
-
-impl CachedAttentionForm {
-    /// Whether a companion merge dispatch follows the main kernel, which also
-    /// decides whether the main kernel's output binding is scratch.
-    #[must_use]
-    pub(crate) const fn needs_merge(self) -> bool {
-        match self {
-            Self::Static | Self::TwoRangeCachedBound => false,
-            Self::SingleRangeDynamic { merge } => merge,
-            #[cfg(feature = "metal-attn-split-decode")]
-            Self::TwoRangeDecodeSplit { splits, .. } => splits > 1,
-            #[cfg(feature = "metal-attn-split-rows")]
-            Self::TwoRangeRowTiled { splits, .. } => splits > 1,
-        }
-    }
-
-    /// Whether every position of this form in one plan shares a single
-    /// scratch buffer. Only attention ops of different layers do, and each
-    /// layer's partial reads the previous layer's output, so no two are in
-    /// flight together; the decode split keeps a buffer per position.
-    #[cfg(all(
-        feature = "metal",
-        target_os = "macos",
-        any(test, feature = "metal-plan-stable-buffers")
-    ))]
-    #[must_use]
-    pub(crate) const fn shares_scratch(self) -> bool {
-        match self {
-            Self::Static | Self::SingleRangeDynamic { .. } | Self::TwoRangeCachedBound => false,
-            #[cfg(feature = "metal-attn-split-decode")]
-            Self::TwoRangeDecodeSplit { .. } => false,
-            #[cfg(feature = "metal-attn-split-rows")]
-            Self::TwoRangeRowTiled { .. } => true,
-        }
-    }
-}
-
 /// The query-row token of a `CachedSoftmaxWeights` name: empty at the one decode
 /// row, where `attention_rows` already fixes the kernel, and `_q{rows}` above
 /// it, where the same `attention_rows` splits into different `(query row, row)`
@@ -2982,12 +2904,7 @@ pub(crate) fn validate_decomposition_selection(
 #[cfg(feature = "metal-attn-split-decode")]
 #[must_use]
 fn decode_split_form(kind: &BoundOpKind, policy: NumericPolicy) -> Option<CachedAttentionForm> {
-    let (splits, chunks) = geometry::decode_split_shape(
-        &executes(),
-        kind,
-        policy,
-        cfg!(feature = "metal-attn-split-rows"),
-    )?;
+    let (splits, chunks) = geometry::decode_split_shape(&executes(), kind, policy)?;
     Some(CachedAttentionForm::TwoRangeDecodeSplit { splits, chunks })
 }
 

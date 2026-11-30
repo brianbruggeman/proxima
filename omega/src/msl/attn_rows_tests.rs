@@ -266,7 +266,7 @@ fn legacy_form_from_geometry(op: &BoundOp, policy: NumericPolicy) -> CachedAtten
             simdgroups,
         };
     }
-    match crate::attention_geometry::decode_split_shape(&executes, &op.kind, policy, true) {
+    match crate::attention_geometry::decode_split_shape(&executes, &op.kind, policy) {
         Some((splits, chunks)) => CachedAttentionForm::TwoRangeDecodeSplit { splits, chunks },
         None => CachedAttentionForm::TwoRangeCachedBound,
     }
@@ -314,6 +314,12 @@ fn the_backend_neutral_form_decision_equals_the_legacy_metal_form_over_the_sweep
                 "{:?}",
                 resolved.kind
             );
+            assert_eq!(
+                resolved.attention_form,
+                cached_attention_form(&resolved, policy),
+                "lowered attention_form: {:?}",
+                resolved.kind
+            );
             cells += 1;
         }
     }
@@ -330,7 +336,7 @@ fn a_device_stating_no_attention_limits_gets_neither_split_form() {
         crate::attention_geometry::row_tiled_shape(&bare, &op.kind, policy, 4, None, false)
             .is_none()
     );
-    assert!(crate::attention_geometry::decode_split_shape(&bare, &op.kind, policy, true).is_none());
+    assert!(crate::attention_geometry::decode_split_shape(&bare, &op.kind, policy).is_none());
 }
 
 fn set_new_key_rows(op: &mut BoundOp, rows: u64) {

@@ -344,6 +344,7 @@ fn without_lowered_reduce_fields(mut ops: Vec<BoundOp>) -> Vec<BoundOp> {
         op.reduce_lane_run = None;
         op.attention_per_query_head_grid = false;
         op.attention_splits = None;
+        op.attention_form = None;
         op.contraction_form = None;
         op.batched_contraction_form = None;
         op.packed_row_k_split = None;

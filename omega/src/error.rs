@@ -177,6 +177,13 @@ pub enum EmitError {
     )]
     CachedAttentionKvCodecNotSupported { node: NodeId, reason: &'static str },
 
+    /// A cached attention op took a split form this build does not render: the form is a fact
+    /// of the lowered op, and the `metal-attn-split-*` feature that renders it is off.
+    #[error(
+        "node {node} is a cached attention in the {form} form, which this build does not render"
+    )]
+    CachedAttentionFormNotRendered { node: NodeId, form: &'static str },
+
     /// A cached-attention bind carrying an attention-sink operand
     /// (`BoundOpKind::CachedAttention::attention_sink`) whose selected form has
     /// no sink term: only the decode split draws one. Rejected rather than

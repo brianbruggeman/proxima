@@ -1,6 +1,7 @@
 use proxima_numeric::{NumericPolicy, NumericRewrite, admit};
 use proxima_tensor::{
-    AttentionLimits, BoundOp, BoundOpKind, Executes, ScorePlanes, decode_split_shape_fits,
+    AttentionLimits, BoundOp, BoundOpKind, CachedAttentionForm, Executes, ScorePlanes,
+    decode_split_shape_fits,
 };
 
 /// Threadgroups per query head for the decode split form: one per
@@ -208,15 +209,12 @@ fn merge_and_tree_admitted(policy: NumericPolicy) -> bool {
 }
 
 /// Whether the decode split serves `query_rows` new rows: the single decode row always, and where
-/// the row-tiled form is available also the rows below `rows_mma_min_query_rows`, where each row
-/// stays its own set of threadgroups instead of a tile of the row-tiled form.
+/// `limits` states the device renders the row-tiled form also the rows below
+/// `rows_mma_min_query_rows`, where each row stays its own set of threadgroups instead of a tile
+/// of the row-tiled form.
 #[must_use]
-pub fn decode_split_serves_rows(
-    limits: &AttentionLimits,
-    query_rows: u64,
-    row_tiled_available: bool,
-) -> bool {
-    if row_tiled_available {
+pub fn decode_split_serves_rows(limits: &AttentionLimits, query_rows: u64) -> bool {
+    if limits.row_tiled {
         (1..limits.rows_mma_min_query_rows).contains(&query_rows)
     } else {
         query_rows == 1
@@ -234,7 +232,6 @@ pub fn decode_split_shape(
     executes: &Executes,
     kind: &BoundOpKind,
     policy: NumericPolicy,
-    row_tiled_available: bool,
 ) -> Option<(u64, u64)> {
     let limits = &executes.attention?;
     let BoundOpKind::CachedAttention {
@@ -262,7 +259,7 @@ pub fn decode_split_shape(
                 || decode_chunks_for(limits, capacity, *head_dim) > 1)
     } else {
         decode_split_shape_fits(*query_rows, *new_key_rows, *rotary_dim, *head_dim)
-            && decode_split_serves_rows(limits, *query_rows, row_tiled_available)
+            && decode_split_serves_rows(limits, *query_rows)
     };
     if !merge_and_tree_admitted(policy) || !shape_fits {
         return None;
@@ -360,4 +357,67 @@ pub fn row_tiled_shape(
         row_tiled_splits(limits, capacity, *kv_heads, tiles, simdgroups)
     };
     Some((splits, rows_per_threadgroup, simdgroups))
+}
+
+/// The dispatch form of a cached attention op under the Legacy row schedule, the first of: the
+/// row-tiled or decode split shape of a whole-plane op, [`CachedAttentionForm::Static`] without a
+/// ninth operand, [`CachedAttentionForm::SingleRangeDynamic`] on a single range, the row-tiled
+/// shape, the decode split shape, [`CachedAttentionForm::TwoRangeCachedBound`]. A split shape is
+/// taken only where `executes` states the device renders that form. `None` for any other op or when
+/// `executes` states no attention limits.
+#[must_use]
+pub fn attention_form(
+    op: &BoundOp,
+    policy: NumericPolicy,
+    executes: &Executes,
+) -> Option<CachedAttentionForm> {
+    let limits = executes.attention?;
+    let kind = &op.kind;
+    let BoundOpKind::CachedAttention {
+        cached_key_rows,
+        head_dim,
+        planes,
+        ..
+    } = kind
+    else {
+        return None;
+    };
+    let row_tiled = || {
+        let simdgroups = row_tiled_simdgroups(&limits, *head_dim);
+        limits
+            .row_tiled
+            .then(|| row_tiled_shape(executes, kind, policy, simdgroups, None, false))
+            .flatten()
+            .map(|(splits, rows_per_threadgroup, simdgroups)| {
+                CachedAttentionForm::TwoRangeRowTiled {
+                    splits,
+                    rows_per_threadgroup,
+                    simdgroups,
+                }
+            })
+    };
+    let decode_split = || {
+        limits
+            .decode_split
+            .then(|| decode_split_shape(executes, kind, policy))
+            .flatten()
+            .map(|(splits, chunks)| CachedAttentionForm::TwoRangeDecodeSplit { splits, chunks })
+    };
+    if *planes == ScorePlanes::Whole
+        && let Some(form) = row_tiled().or_else(decode_split)
+    {
+        return Some(form);
+    }
+    if !has_ninth_operand(kind) {
+        return Some(CachedAttentionForm::Static);
+    }
+    if *cached_key_rows == 0 {
+        let merge = single_range_merges(executes, op);
+        return Some(CachedAttentionForm::SingleRangeDynamic { merge });
+    }
+    Some(
+        row_tiled()
+            .or_else(decode_split)
+            .unwrap_or(CachedAttentionForm::TwoRangeCachedBound),
+    )
 }
