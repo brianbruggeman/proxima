@@ -91,10 +91,59 @@ pub fn row_tiled_simdgroups(limits: &AttentionLimits, head_dim: u64) -> u64 {
 /// simdgroup when the form has fewer than four, so no simdgroup scores more than four key
 /// fragments per query fragment load.
 #[must_use]
-pub fn row_tiled_block(limits: &AttentionLimits, wave_width: u64, head_dim: u64) -> u64 {
-    limits
-        .rows_keys_per_block
-        .min(wave_width * row_tiled_simdgroups(limits, head_dim))
+pub fn row_tiled_block(limits: &AttentionLimits, wave_width: u64, simdgroups: u64) -> u64 {
+    limits.rows_keys_per_block.min(wave_width * simdgroups)
+}
+
+/// The row-tiled shape of a cached attention op under the Legacy schedule: the first simdgroup
+/// count [`row_tiled_shape`] admits, trying [`row_tiled_simdgroups`] and then doubling it while the
+/// count is at most 8. A shape the Legacy count admits keeps it; a wider tile unit (more query
+/// groups) that overflows the register budget at that count gets the count that splits the head
+/// width further.
+#[must_use]
+pub fn row_tiled_legacy_shape(
+    executes: &Executes,
+    kind: &BoundOpKind,
+    policy: NumericPolicy,
+) -> Option<(u64, u64, u64, u64)> {
+    let limits = &executes.attention?;
+    let BoundOpKind::CachedAttention { head_dim, .. } = kind else {
+        return None;
+    };
+    let wave_width = u64::from(executes.wave_width?);
+    let first = row_tiled_simdgroups(limits, *head_dim);
+    core::iter::successors(Some(first), |count| count.checked_mul(2))
+        .take_while(|count| *count <= 8)
+        .find_map(|count| {
+            let block = row_tiled_block(limits, wave_width, count);
+            row_tiled_shape(executes, kind, policy, count, block, None, false)
+        })
+}
+
+/// The key block the Legacy schedule walks for a cached attention op: the block of
+/// [`row_tiled_legacy_shape`] when it admits the op, else [`row_tiled_block`] over
+/// [`row_tiled_simdgroups`]. Every explicit schedule (flash, a fixed simdgroup count or tile
+/// height) walks this block, because bit parity with Legacy needs the same block boundaries (the
+/// online-softmax rescale lands per block); a schedule varies the count and the tile height, never
+/// the block. `None` for any other op, or when `executes` states no attention limits or no
+/// `wave_width`.
+#[must_use]
+pub fn row_tiled_legacy_block(
+    executes: &Executes,
+    kind: &BoundOpKind,
+    policy: NumericPolicy,
+) -> Option<u64> {
+    let limits = &executes.attention?;
+    let wave_width = u64::from(executes.wave_width?);
+    let BoundOpKind::CachedAttention { head_dim, .. } = kind else {
+        return None;
+    };
+    Some(
+        row_tiled_legacy_shape(executes, kind, policy).map_or_else(
+            || row_tiled_block(limits, wave_width, row_tiled_simdgroups(limits, *head_dim)),
+            |(.., block)| block,
+        ),
+    )
 }
 
 /// Threadgroups the row-tiled kernel fills the device with: `rows_target_simdgroups` over the
@@ -130,25 +179,31 @@ pub fn row_tiled_splits(
 #[must_use]
 pub fn rows_per_threadgroup_for(
     executes: &Executes,
-    query_rows: u64,
-    kv_heads: u64,
-    query_groups: u64,
-    head_dim: u64,
+    kind: &BoundOpKind,
     context_capacity: u64,
     simdgroups: u64,
+    block: u64,
 ) -> Option<u64> {
     let limits = &executes.attention?;
-    let wave_width = u64::from(executes.wave_width?);
+    executes.wave_width?;
+    let BoundOpKind::CachedAttention {
+        query_rows,
+        kv_heads,
+        query_groups,
+        head_dim,
+        ..
+    } = kind
+    else {
+        return None;
+    };
+    let (query_rows, kv_heads, query_groups, head_dim) =
+        (*query_rows, *kv_heads, *query_groups, *head_dim);
     let (unit_rows, unit_blocks) = tile_unit(query_groups);
     let by_registers = limits.rows_accumulator_fragments
         / tile_unit_fragments_for(query_groups, head_dim, simdgroups);
     let by_memory = limits
         .threadgroup_memory_bytes
-        .checked_div(row_tile_bytes(
-            unit_rows,
-            query_groups,
-            row_tiled_block(limits, wave_width, head_dim),
-        ))
+        .checked_div(row_tile_bytes(unit_rows, query_groups, block))
         .unwrap_or(1);
     let by_reuse = limits.rows_vector_blocks_per_tile / unit_blocks;
     let widest = by_registers.min(by_memory).min(by_reuse).max(1);
@@ -278,7 +333,8 @@ pub fn decode_split_shape(
 /// threadgroup memory budgets, and a policy granting the merge and the tree reduce.
 ///
 /// `simdgroups` is the schedule's threadgroup width (the Legacy one is [`row_tiled_simdgroups`]),
-/// `selected_rows` a tile height the schedule fixes (`None` sizes it by
+/// `block` the key block, which a schedule takes from [`row_tiled_legacy_block`] so every schedule
+/// walks the block boundaries Legacy does, `selected_rows` a tile height the schedule fixes (`None` sizes it by
 /// [`rows_per_threadgroup_for`]), and `single_split` pins one split as the flash schedule does. A
 /// whole-plane op must be eight operands with no cache and no sink and is always one split.
 /// `None` when `executes` states no attention limits or no `wave_width`.
@@ -288,11 +344,12 @@ pub fn row_tiled_shape(
     kind: &BoundOpKind,
     policy: NumericPolicy,
     simdgroups: u64,
+    block: u64,
     selected_rows: Option<u64>,
     single_split: bool,
 ) -> Option<(u64, u64, u64, u64)> {
     let limits = &executes.attention?;
-    let wave_width = u64::from(executes.wave_width?);
+    executes.wave_width?;
     let BoundOpKind::CachedAttention {
         query_rows,
         cached_key_rows,
@@ -313,7 +370,6 @@ pub fn row_tiled_shape(
     if whole && (*cached_key_rows != 0 || *attention_sink || operands.len() != 8) {
         return None;
     }
-    let block = row_tiled_block(limits, wave_width, *head_dim);
     let (unit_rows, _) = tile_unit(*query_groups);
     let requested_rows = selected_rows.unwrap_or(unit_rows);
     let units = requested_rows.checked_div(unit_rows).unwrap_or(0);
@@ -340,15 +396,7 @@ pub fn row_tiled_shape(
     }
     let capacity = cached_key_rows + new_key_rows;
     let rows_per_threadgroup = selected_rows.or_else(|| {
-        rows_per_threadgroup_for(
-            executes,
-            *query_rows,
-            *kv_heads,
-            *query_groups,
-            *head_dim,
-            capacity,
-            simdgroups,
-        )
+        rows_per_threadgroup_for(executes, kind, capacity, simdgroups, block)
     })?;
     let tiles = query_rows.div_ceil(rows_per_threadgroup);
     let splits = if single_split || whole {
@@ -375,7 +423,6 @@ pub fn attention_form(
     let kind = &op.kind;
     let BoundOpKind::CachedAttention {
         cached_key_rows,
-        head_dim,
         planes,
         ..
     } = kind
@@ -383,10 +430,9 @@ pub fn attention_form(
         return None;
     };
     let row_tiled = || {
-        let simdgroups = row_tiled_simdgroups(&limits, *head_dim);
         limits
             .row_tiled
-            .then(|| row_tiled_shape(executes, kind, policy, simdgroups, None, false))
+            .then(|| row_tiled_legacy_shape(executes, kind, policy))
             .flatten()
             .map(|(splits, rows_per_threadgroup, simdgroups, block)| {
                 CachedAttentionForm::TwoRangeRowTiled {

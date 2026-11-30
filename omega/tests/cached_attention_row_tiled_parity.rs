@@ -290,6 +290,31 @@ fn the_row_tiled_kernels_hold_parity_with_the_cpu_evaluator_at_prefill_widths() 
     }
 }
 
+/// Four query groups of head dim 128 (a 536-row prompt over 608 cached keys): two simdgroups hold
+/// 32 fragments over the 16 budget, so `lower` takes four simdgroups and a 128-key block, and
+/// `one_cell` asserts the row-tiled entry (`_rt`) instead of the one-dispatch fallback.
+#[test]
+fn four_query_groups_at_head_dim_128_take_four_simdgroups_and_hold_cpu_parity() {
+    let four_groups = Geometry {
+        query_heads: 32,
+        kv_heads: 8,
+        sliding_head_dim: 128,
+        global_head_dim: 128,
+        ..Geometry::ONE_KV_HEAD
+    };
+    let (relative, control_relative) =
+        one_cell("four groups head dim 128", four_groups, 536, 608);
+    assert!(
+        relative < TOLERANCE,
+        "four groups d128 rows 536 cached_len 608: metal disagrees with cpu: relative={relative}"
+    );
+    assert!(
+        control_relative > 10.0 * TOLERANCE,
+        "four groups d128: the forced wrong mask must disagree with metal \
+         (relative={control_relative}), or this comparison cannot see the mask"
+    );
+}
+
 /// Fewer rows than one fragment of a two-group head keep the one-dispatch
 /// kernel, held to the same CPU reference with the entry-name check that it is
 /// not the row-tiled kernel.

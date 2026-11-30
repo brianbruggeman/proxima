@@ -8,6 +8,7 @@ use super::cached_attention_flash_tiled::{
 #[cfg(feature = "metal-attn-variants")]
 use super::flash_refusal::FlashRefusal;
 use super::*;
+use crate::attention_geometry::row_tiled_splits;
 use crate::fixture_format::reading_packed;
 
 /// emits with the 64-bit index text, which the kernel-structure assertions below read; the 32-bit
@@ -141,6 +142,14 @@ fn global_op(cached_key_rows: u64, rows: u64) -> BoundOp {
     attention_rows_op(9, 8, 512, cached_key_rows, rows, GLOBAL_LOWER)
 }
 
+fn tile_kind(query_rows: u64, kv_heads: u64, groups: u64, head_dim: u64) -> BoundOpKind {
+    let mut op = attention_rows_op(9, groups, head_dim, 0, query_rows, 0);
+    if let BoundOpKind::CachedAttention { kv_heads: heads, .. } = &mut op.kind {
+        *heads = kv_heads;
+    }
+    op.kind
+}
+
 fn relaxed_form(op: &BoundOp) -> Option<CachedAttentionForm> {
     let policy = NumericPolicy::llama_relaxed();
     cached_attention_form(&lowered(op, policy, &EmitKnobs::default()), policy)
@@ -228,16 +237,23 @@ fn shapes_the_tile_cannot_serve_stay_on_the_one_dispatch_form() {
         "a vector block whose output fragments exceed the register budget",
         attention_rows_op(9, 8, 4096, 512, 5, SLIDING_LOWER),
     ));
-    misfits.push((
-        "a group count whose eight-row unit exceeds the register budget",
-        attention_rows_op(9, 4, 256, 512, 9, SLIDING_LOWER),
-    ));
-
     let cells = misfits.len();
     for (label, op) in misfits {
         assert_eq!(chosen(relaxed_form(&op)), Chosen::OneDispatch, "{label}");
     }
-    assert_eq!(cells, 8, "every misfit must have been classified");
+    assert_eq!(cells, 7, "every misfit must have been classified");
+    let doubled = attention_rows_op(9, 4, 256, 512, 9, SLIDING_LOWER);
+    assert!(
+        matches!(
+            relaxed_form(&doubled),
+            Some(CachedAttentionForm::TwoRangeRowTiled {
+                simdgroups: 8,
+                block: 128,
+                ..
+            })
+        ),
+        "g4 d256: 4 simdgroups hold 8 * 4 = 32 fragments over the 16 budget, 8 hold 4 * 4 = 16 and fit"
+    );
     assert_eq!(
         chosen(relaxed_form(&sliding_op(515, 5))),
         Chosen::RowTiled,
@@ -247,18 +263,8 @@ fn shapes_the_tile_cannot_serve_stay_on_the_one_dispatch_form() {
 
 fn legacy_form_from_geometry(op: &BoundOp, policy: NumericPolicy) -> CachedAttentionForm {
     let executes = executes();
-    let BoundOpKind::CachedAttention { head_dim, .. } = &op.kind else {
-        unreachable!("attention_op always builds a CachedAttention kind");
-    };
     if let Some((splits, rows_per_threadgroup, simdgroups, block)) =
-        crate::attention_geometry::row_tiled_shape(
-            &executes,
-            &op.kind,
-            policy,
-            row_tiled_simdgroups(*head_dim),
-            None,
-            false,
-        )
+        crate::attention_geometry::row_tiled_legacy_shape(&executes, &op.kind, policy)
     {
         return CachedAttentionForm::TwoRangeRowTiled {
             splits,
@@ -329,14 +335,13 @@ fn the_backend_neutral_form_decision_equals_the_legacy_metal_form_over_the_sweep
                 "the accessor reads the lowered form: {:?}",
                 resolved.kind
             );
-            if let (
-                Some(CachedAttentionForm::TwoRangeRowTiled { block, .. }),
-                BoundOpKind::CachedAttention { head_dim, .. },
-            ) = (resolved.attention_form, &resolved.kind)
+            if let Some(CachedAttentionForm::TwoRangeRowTiled {
+                block, simdgroups, ..
+            }) = resolved.attention_form
             {
                 assert_eq!(
                     block,
-                    row_tiled_block(*head_dim),
+                    row_tiled_block_at(simdgroups),
                     "lowered row-tiled block: {:?}",
                     resolved.kind
                 );
@@ -356,7 +361,7 @@ fn a_device_stating_no_attention_limits_gets_neither_split_form() {
     let mut bare = executes();
     bare.attention = None;
     assert!(
-        crate::attention_geometry::row_tiled_shape(&bare, &op.kind, policy, 4, None, false)
+        crate::attention_geometry::row_tiled_shape(&bare, &op.kind, policy, 4, 128, None, false)
             .is_none()
     );
     assert!(crate::attention_geometry::decode_split_shape(&bare, &op.kind, policy).is_none());
@@ -400,7 +405,7 @@ fn rows_per_threadgroup_follows_the_reuse_registers_memory_and_occupancy_budgets
     for (query_rows, kv_heads, groups, head_dim, capacity, rows) in TILE_CASES {
         let cell = format!("rows {query_rows} kv {kv_heads} groups {groups} head_dim {head_dim}");
         assert_eq!(
-            rows_per_threadgroup(query_rows, kv_heads, groups, head_dim, capacity),
+            rows_per_threadgroup(&tile_kind(query_rows, kv_heads, groups, head_dim), capacity),
             rows,
             "{cell}"
         );
@@ -449,7 +454,7 @@ fn the_declared_arrays_stay_inside_the_budget_at_every_admitted_shape() {
         else {
             panic!("groups {groups} head_dim {head_dim}: not the row-tiled form");
         };
-        let block = row_tiled_block(head_dim);
+        let block = row_tiled_block_at(simdgroups);
         let vectors = rows * groups;
         let declared = 4 * (vectors * block + 3 * vectors + 3 * vectors);
         assert_eq!(
@@ -540,7 +545,13 @@ fn row_tiled_splits_matches_the_grid_table() {
                 let op = build(*capacity, *rows);
                 let tiles = rows.div_ceil(*rows_tile);
                 assert_eq!(
-                    row_tiled_splits(capacity + rows, 1, tiles, row_tiled_simdgroups(head_dim)),
+                    row_tiled_splits(
+                        &METAL_ATTENTION,
+                        capacity + rows,
+                        1,
+                        tiles,
+                        row_tiled_simdgroups(head_dim)
+                    ),
                     *splits,
                     "{label} rows {rows} cached {capacity}: splits"
                 );
@@ -579,11 +590,11 @@ fn eight_kv_head_chunks_split_the_keys_until_the_target_threadgroups_are_filled(
     assert_eq!(row_tiled_target_threadgroups(simdgroups), 128);
     for (rows, rows_tile, splits) in EIGHT_KV_HEAD_CHUNKS {
         let capacity = 1024 + rows;
-        let tile = rows_per_threadgroup(rows, 8, 2, 64, capacity);
+        let tile = rows_per_threadgroup(&tile_kind(rows, 8, 2, 64), capacity);
         let tiles = rows.div_ceil(tile);
         assert_eq!(tile, rows_tile, "rows {rows}: rows per threadgroup");
         assert_eq!(
-            row_tiled_splits(capacity, 8, tiles, simdgroups),
+            row_tiled_splits(&METAL_ATTENTION, capacity, 8, tiles, simdgroups),
             splits,
             "rows {rows}: splits"
         );
@@ -680,7 +691,10 @@ fn the_kernel_source_carries_the_tile_decode_the_band_and_the_interleaved_store(
                     "{cell}: the bucket extent is read from the ninth operand"
                 );
 
-                let tile_rows = rows_per_threadgroup(rows, 1, 8, groups_head_dim, capacity + rows);
+                let tile_rows = rows_per_threadgroup(
+                    &tile_kind(rows, 1, 8, groups_head_dim),
+                    capacity + rows,
+                );
                 let declared = row_tile_bytes(tile_rows, 8, row_tiled_block(groups_head_dim));
                 assert!(declared <= THREADGROUP_BUDGET, "{cell}: {declared} bytes");
 
@@ -3195,6 +3209,7 @@ fn flash_admission_table_names_the_condition_each_shape_fails() {
     }
     assert_eq!(
         flash_threadgroup_bytes_within(
+            &flash_op(8, 128, 2048, 512, i64::MIN).kind,
             128,
             crate::sized::CACHED_ATTENTION_THREADGROUP_MEMORY_BYTES
         ),
@@ -3202,6 +3217,7 @@ fn flash_admission_table_names_the_condition_each_shape_fails() {
     );
     assert_eq!(
         flash_threadgroup_bytes_within(
+            &flash_op(8, 256, 2048, 512, i64::MIN).kind,
             256,
             crate::sized::CACHED_ATTENTION_THREADGROUP_MEMORY_BYTES
         ),
@@ -3209,6 +3225,7 @@ fn flash_admission_table_names_the_condition_each_shape_fails() {
     );
     assert_eq!(
         flash_threadgroup_bytes_within(
+            &flash_op(8, 512, 2048, 512, i64::MIN).kind,
             512,
             crate::sized::CACHED_ATTENTION_THREADGROUP_MEMORY_BYTES
         ),

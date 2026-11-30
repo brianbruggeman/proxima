@@ -1257,6 +1257,80 @@ pub(crate) mod tests {
         );
     }
 
+    #[cfg(feature = "metal-attn-split-rows")]
+    fn metal_row_tiled_op(kv_heads_count: u64, groups: u64, head_dim: u64) -> proxima_tensor::BoundOp {
+        let mut op = crate::msl::attn_golden_tests::attention_rows_op(
+            9,
+            groups,
+            head_dim,
+            608,
+            536,
+            i64::MIN,
+        );
+        let proxima_tensor::BoundOpKind::CachedAttention { kv_heads, .. } = &mut op.kind else {
+            unreachable!("attention_rows_op always builds a CachedAttention kind");
+        };
+        *kv_heads = kv_heads_count;
+        op
+    }
+
+    #[cfg(feature = "metal-attn-split-rows")]
+    #[test]
+    fn attention_form_at_g4_d128_doubles_two_simdgroups_to_four_and_the_block_follows() {
+        let mut ops = vec![metal_row_tiled_op(8, 4, 128)];
+
+        lower(&mut ops, NumericPolicy::llama_relaxed(), &crate::msl::executes());
+
+        let Some(CachedAttentionForm::TwoRangeRowTiled {
+            rows_per_threadgroup,
+            simdgroups,
+            block,
+            ..
+        }) = ops[0].attention_form
+        else {
+            panic!("g4 d128 must lower row-tiled, got {:?}", ops[0].attention_form);
+        };
+        assert_eq!(
+            (simdgroups, block, rows_per_threadgroup),
+            (4, 128, 8),
+            "2 simdgroups hold (128/8/2) * 4 = 32 fragments over the 16 budget; 4 hold 16; block min(128, 32 * 4); one 8-row unit"
+        );
+    }
+
+    #[cfg(feature = "metal-attn-split-rows")]
+    #[test]
+    fn attention_form_at_g8_d128_keeps_two_simdgroups_and_a_64_key_block() {
+        let mut ops = vec![metal_row_tiled_op(8, 8, 128)];
+
+        lower(&mut ops, NumericPolicy::llama_relaxed(), &crate::msl::executes());
+
+        let Some(CachedAttentionForm::TwoRangeRowTiled {
+            simdgroups, block, ..
+        }) = ops[0].attention_form
+        else {
+            panic!("g8 d128 must lower row-tiled, got {:?}", ops[0].attention_form);
+        };
+        assert_eq!(
+            (simdgroups, block),
+            (2, 64),
+            "g8 holds (128/8/2) * 1 = 8 fragments at 2 simdgroups, within 16; block min(128, 32 * 2)"
+        );
+    }
+
+    #[cfg(feature = "metal-attn-split-rows")]
+    #[test]
+    fn attention_form_at_g12_d256_fits_no_count_up_to_eight_and_stays_cached_bound() {
+        let mut ops = vec![metal_row_tiled_op(8, 12, 256)];
+
+        lower(&mut ops, NumericPolicy::llama_relaxed(), &crate::msl::executes());
+
+        assert_eq!(
+            ops[0].attention_form,
+            Some(CachedAttentionForm::TwoRangeCachedBound),
+            "g12 puts 4 * 8 * 12 * (128 + 6) = 51456 bytes in an 8-row unit over the 32768 budget at every count"
+        );
+    }
+
     #[proxima::test]
     #[case::two_sweeps_feed_two_simdgroups(64, 4, 2)]
     #[case::two_sweeps_stay_two_under_a_wide_ceiling(64, 8, 2)]

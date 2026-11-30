@@ -2333,12 +2333,12 @@ impl AttentionRowSchedule {
     }
 
     #[cfg(feature = "metal-attn-split-rows")]
-    fn resolved_simdgroup_count(self, head_dim: u64) -> u64 {
+    fn resolved_simdgroup_count(self, kind: &BoundOpKind, policy: NumericPolicy) -> u64 {
         if self.is_flash() {
             return FLASH_SIMDGROUPS;
         }
         match self.simdgroup_count {
-            AttentionSimdgroupCountSelection::Legacy => row_tiled_simdgroups(head_dim),
+            AttentionSimdgroupCountSelection::Legacy => legacy_simdgroup_count(kind, policy),
             #[cfg(feature = "metal-attn-variants")]
             AttentionSimdgroupCountSelection::Groups2 => 2,
             #[cfg(feature = "metal-attn-variants")]
@@ -2739,15 +2739,18 @@ pub(crate) fn validate_tile_height_selection(
         "requested rows do not form whole query tile units"
     } else if rows > *query_rows {
         "requested tile is taller than the bound query extent"
-    } else if row_tile_bytes(rows, *query_groups, row_tiled_block(*head_dim))
-        > crate::sized::CACHED_ATTENTION_THREADGROUP_MEMORY_BYTES
+    } else if row_tile_bytes(
+        rows,
+        *query_groups,
+        legacy_block(&resolved.kind, policy),
+    ) > crate::sized::CACHED_ATTENTION_THREADGROUP_MEMORY_BYTES
     {
         "requested tile exceeds the configured threadgroup-memory budget"
     } else if (rows / unit_rows)
         * geometry::tile_unit_fragments_for(
             *query_groups,
             *head_dim,
-            schedule.resolved_simdgroup_count(*head_dim),
+            schedule.resolved_simdgroup_count(&resolved.kind, policy),
         )
         > crate::sized::ATTENTION_ROWS_ACCUMULATOR_FRAGMENTS
     {
@@ -2845,7 +2848,8 @@ pub(crate) fn validate_simd_topology_selection(
     } else if *query_groups < 2 {
         Some("SIMD topology requires grouped query heads")
     } else if schedule.is_per_head_topology()
-        && !head_dim.is_multiple_of(16 * schedule.resolved_simdgroup_count(*head_dim))
+        && !head_dim
+            .is_multiple_of(16 * schedule.resolved_simdgroup_count(&resolved.kind, policy))
     {
         Some("per-head topology requires at least two 8-wide fragments per simdgroup")
     } else {
@@ -2995,7 +2999,6 @@ fn row_tiled_form(
 ) -> Option<CachedAttentionForm> {
     let BoundOpKind::CachedAttention {
         query_groups,
-        head_dim,
         planes,
         ..
     } = kind
@@ -3023,7 +3026,8 @@ fn row_tiled_form(
         &executes(),
         kind,
         policy,
-        schedule.resolved_simdgroup_count(*head_dim),
+        schedule.resolved_simdgroup_count(kind, policy),
+        legacy_block(kind, policy),
         selected_rows,
         flash,
     )?;
@@ -3138,20 +3142,15 @@ pub(crate) fn query_tile_staged(
 #[cfg(feature = "metal-attn-split-rows")]
 #[must_use]
 #[cfg(test)]
-pub(crate) fn rows_per_threadgroup(
-    query_rows: u64,
-    kv_heads: u64,
-    query_groups: u64,
-    head_dim: u64,
-    context_capacity: u64,
-) -> u64 {
+pub(crate) fn rows_per_threadgroup(kind: &BoundOpKind, context_capacity: u64) -> u64 {
+    let BoundOpKind::CachedAttention { head_dim, .. } = kind else {
+        return 1;
+    };
     rows_per_threadgroup_for(
-        query_rows,
-        kv_heads,
-        query_groups,
-        head_dim,
+        kind,
         context_capacity,
-        row_tiled_simdgroups(head_dim),
+        row_tiled_simdgroups(*head_dim),
+        row_tiled_block(*head_dim),
     )
 }
 
@@ -3164,47 +3163,54 @@ pub(crate) fn rows_per_threadgroup(
 #[must_use]
 pub(crate) fn flash_row_alignment(kind: &BoundOpKind) -> u64 {
     let BoundOpKind::CachedAttention {
-        query_rows,
         cached_key_rows,
         new_key_rows,
-        kv_heads,
-        query_groups,
-        head_dim,
         ..
     } = kind
     else {
         return 1;
     };
     rows_per_threadgroup_for(
-        *query_rows,
-        *kv_heads,
-        *query_groups,
-        *head_dim,
+        kind,
         cached_key_rows + new_key_rows,
-        row_tiled_simdgroups(*head_dim),
+        legacy_simdgroup_count(kind, NumericPolicy::llama_relaxed()),
+        legacy_block(kind, NumericPolicy::llama_relaxed()),
     )
+}
+
+/// The key block the Legacy schedule walks for `kind` ([`geometry::row_tiled_legacy_block`]), or
+/// the block of [`row_tiled_simdgroups`] of the head when no count fits. Every explicit schedule
+/// takes this block: bit parity with Legacy needs the same block boundaries.
+#[cfg(feature = "metal-attn-split-rows")]
+#[must_use]
+pub(crate) fn legacy_block(kind: &BoundOpKind, policy: NumericPolicy) -> u64 {
+    geometry::row_tiled_legacy_block(&executes(), kind, policy)
+        .unwrap_or_else(|| row_tiled_block_at(legacy_simdgroup_count(kind, policy)))
+}
+
+/// The simdgroup count the Legacy schedule lowers `kind` to: the count the shared search
+/// ([`geometry::row_tiled_legacy_shape`]) admits, or [`row_tiled_simdgroups`] of the head when no
+/// count fits and the op stays off the row-tiled form.
+#[cfg(feature = "metal-attn-split-rows")]
+#[must_use]
+pub(crate) fn legacy_simdgroup_count(kind: &BoundOpKind, policy: NumericPolicy) -> u64 {
+    let BoundOpKind::CachedAttention { head_dim, .. } = kind else {
+        return 1;
+    };
+    geometry::row_tiled_legacy_shape(&executes(), kind, policy)
+        .map_or_else(|| row_tiled_simdgroups(*head_dim), |(_, _, simdgroups, _)| simdgroups)
 }
 
 #[cfg(feature = "metal-attn-split-rows")]
 #[must_use]
 pub(super) fn rows_per_threadgroup_for(
-    query_rows: u64,
-    kv_heads: u64,
-    query_groups: u64,
-    head_dim: u64,
+    kind: &BoundOpKind,
     context_capacity: u64,
     simdgroups: u64,
+    block: u64,
 ) -> u64 {
-    geometry::rows_per_threadgroup_for(
-        &executes(),
-        query_rows,
-        kv_heads,
-        query_groups,
-        head_dim,
-        context_capacity,
-        simdgroups,
-    )
-    .unwrap_or(1)
+    geometry::rows_per_threadgroup_for(&executes(), kind, context_capacity, simdgroups, block)
+        .unwrap_or(1)
 }
 
 /// Simdgroups per row-tiled threadgroup: `head_dim` over
@@ -3218,14 +3224,22 @@ pub(crate) fn row_tiled_simdgroups(head_dim: u64) -> u64 {
     geometry::row_tiled_simdgroups(&METAL_ATTENTION, head_dim)
 }
 
-/// Keys per staged block of the row-tiled partial:
+/// Keys per staged block of the row-tiled partial of a form with `simdgroups`:
 /// `[attention_rows].keys_per_block`, or 32 per simdgroup when the form has
 /// fewer than four, so no simdgroup scores more than four key fragments per
 /// query fragment load (more spills the score accumulators).
 #[cfg(feature = "metal-attn-split-rows")]
 #[must_use]
+pub(crate) fn row_tiled_block_at(simdgroups: u64) -> u64 {
+    geometry::row_tiled_block(&METAL_ATTENTION, crate::sized::SIMD_WIDTH, simdgroups)
+}
+
+/// [`row_tiled_block_at`] over the simdgroup count [`row_tiled_simdgroups`] gives `head_dim`.
+#[cfg(feature = "metal-attn-split-rows")]
+#[must_use]
+#[cfg(test)]
 pub(crate) fn row_tiled_block(head_dim: u64) -> u64 {
-    geometry::row_tiled_block(&METAL_ATTENTION, crate::sized::SIMD_WIDTH, head_dim)
+    row_tiled_block_at(row_tiled_simdgroups(head_dim))
 }
 
 /// Threadgroups the row-tiled kernel fills the GPU with:
@@ -3238,29 +3252,6 @@ pub(crate) fn row_tiled_block(head_dim: u64) -> u64 {
 #[cfg(test)]
 pub(crate) fn row_tiled_target_threadgroups(simdgroups: u64) -> u64 {
     geometry::row_tiled_target_threadgroups(&METAL_ATTENTION, simdgroups)
-}
-
-/// Splits of the key range per row-tiled threadgroup column: one per
-/// `[attention_rows].keys_per_split` keys of the bucket capacity, capped so
-/// `kv_heads * row_tiles * splits` reaches [`row_tiled_target_threadgroups`]
-/// and no further, within `[attention_splits].max`. A small K, with few row
-/// tiles, gets the occupancy the split gives; a large K, with many tiles, takes
-/// one split and writes its rows directly.
-#[cfg(feature = "metal-attn-split-rows")]
-#[must_use]
-pub(crate) fn row_tiled_splits(
-    context_capacity: u64,
-    kv_heads: u64,
-    row_tiles: u64,
-    simdgroups: u64,
-) -> u64 {
-    geometry::row_tiled_splits(
-        &METAL_ATTENTION,
-        context_capacity,
-        kv_heads,
-        row_tiles,
-        simdgroups,
-    )
 }
 
 /// The live split count the merge kernel reads back: the decode and row-tiled
