@@ -2708,7 +2708,6 @@ pub(super) mod memory_fit_gate_tests {
     use omega::allocate_placed_buffer;
 
     use super::LoadedModel;
-    #[cfg(all(feature = "metal-output-placement", target_os = "macos"))]
     use crate::lowering::KvCacheShape;
 
     const TRAINED_CONTEXT_LENGTH: u32 = 131_072;
@@ -2796,7 +2795,7 @@ pub(super) mod memory_fit_gate_tests {
             safetensors_descriptor: None,
             canonical_descriptor: None,
             architecture: tiny_architecture(),
-            #[cfg(any(test, all(feature = "metal-output-placement", target_os = "macos")))]
+            #[cfg(test)]
             kv_cache_shape: KvCacheShape::Uniform,
             has_experts: false,
             command_buffer_chunks: 1,
@@ -5340,5 +5339,51 @@ mod greedy_tie_break {
     #[test]
     fn forced_token_override_wins_over_a_tie() {
         assert_eq!(select(&[1.0, 3.0, 3.0, 2.0], &[], Some(&[3])), 3);
+    }
+}
+
+#[cfg(test)]
+mod decode_arm_selection {
+    use super::super::{DecodeArmInputs, select_unplaced_arm};
+    use crate::InteropError;
+
+    fn hybrid_inputs(device_places_state: bool) -> DecodeArmInputs {
+        DecodeArmInputs {
+            has_recurrent_state: true,
+            device_places_state,
+            pre_gather: false,
+            monolithic_all_low: false,
+            ssm_input_placements: 0,
+            ssm_output_placements: 0,
+            expert_sources: false,
+        }
+    }
+
+    #[test]
+    fn placing_backend_with_recurrent_state_and_no_placed_arm_is_an_error_carrying_the_inputs() {
+        let error = select_unplaced_arm(&hybrid_inputs(true)).unwrap_err();
+        match error {
+            InteropError::NoDecodeArm {
+                has_recurrent_state,
+                device_places_state,
+                ssm_input_placements,
+                ..
+            } => {
+                assert!(has_recurrent_state && device_places_state);
+                assert_eq!(ssm_input_placements, 0);
+            }
+            other => panic!("expected NoDecodeArm, got {other}"),
+        }
+    }
+
+    #[test]
+    fn host_state_backend_and_stateless_programs_run_the_evaluator_arm() {
+        assert!(select_unplaced_arm(&hybrid_inputs(false)).is_ok());
+        let stateless = DecodeArmInputs {
+            has_recurrent_state: false,
+            device_places_state: true,
+            ..hybrid_inputs(true)
+        };
+        assert!(select_unplaced_arm(&stateless).is_ok());
     }
 }

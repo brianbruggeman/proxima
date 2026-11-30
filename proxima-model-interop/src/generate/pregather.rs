@@ -3133,7 +3133,7 @@ impl<'file> LoadedModel<'file> {
             safetensors_descriptor: None,
             canonical_descriptor: None,
             architecture: bound.architecture,
-            #[cfg(any(test, all(feature = "metal-output-placement", target_os = "macos")))]
+            #[cfg(test)]
             kv_cache_shape: measured.kv_cache_shape,
             has_experts,
             command_buffer_chunks: measured.command_buffer_chunks,
@@ -3422,7 +3422,7 @@ impl<'file> LoadedModel<'file> {
             safetensors_descriptor: Some(descriptor.clone()),
             canonical_descriptor: Some(canonical.clone()),
             architecture,
-            #[cfg(any(test, all(feature = "metal-output-placement", target_os = "macos")))]
+            #[cfg(test)]
             kv_cache_shape: KvCacheShape::Uniform,
             has_experts: false,
             command_buffer_chunks: 1,

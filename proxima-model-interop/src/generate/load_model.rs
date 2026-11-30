@@ -850,7 +850,7 @@ pub struct LoadedModel<'file> {
     /// `Uniform` for a load that resolves no architecture (safetensors,
     /// synthetic fixtures). Includes the serving override when the model was
     /// loaded through `LoadedModel::load_with_serving`.
-    #[cfg(any(test, all(feature = "metal-output-placement", target_os = "macos")))]
+    #[cfg(test)]
     pub(super) kv_cache_shape: KvCacheShape,
     /// Whether the checkpoint carries experts: `{arch}.expert_count > 0`
     /// (or the caller's descriptor `expert_count`); `false` for a load with

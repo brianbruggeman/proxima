@@ -224,3 +224,38 @@ async fn qwen35_full_graph_metal_places_state_and_bounds_readback() {
         first_ids.len(),
     );
 }
+
+/// PROXNUM-814: a hybrid model's recurrent state is placed on Metal whatever
+/// the expert-residency flags say; the placed arm runs (no `NoDecodeArm`
+/// error, readbacks bounded by the token count) and its ids equal the CPU
+/// engine's.
+#[cfg(all(feature = "metal", feature = "instrument", target_os = "macos"))]
+#[proxima::test]
+async fn qwen35_hybrid_metal_places_state_and_matches_cpu_ids() {
+    let file_bytes = build_fixture_bytes();
+    let parsed = proxima_gguf::parse_complete(&file_bytes).expect("parse synthetic qwen35 gguf");
+    let token_count = 6;
+
+    let cpu_loaded = LoadedModel::load(&parsed, &file_bytes).expect("load synthetic checkpoint");
+    let (cpu_ids, _, _) = cpu_loaded
+        .generate_with_serving_config("hi", token_count, supported_config(0))
+        .expect("cpu forward");
+
+    let mut config = supported_config(GPU_LAYERS_ALL);
+    config.moe_pre_gather = false;
+    let metal_loaded = LoadedModel::load(&parsed, &file_bytes).expect("load synthetic checkpoint");
+    let _ = omega::metal::metal_stage_totals();
+    let (metal_ids, _, _) = metal_loaded
+        .generate_with_serving_config("hi", token_count, config)
+        .expect("metal forward must select the placed arm, not fail with NoDecodeArm");
+    let totals = omega::metal::metal_stage_totals();
+
+    assert!(!metal_ids.is_empty());
+    assert_eq!(metal_ids, cpu_ids, "placed Metal decode must equal the CPU engine's ids");
+    assert!(
+        totals.readback_calls <= metal_ids.len() as u64,
+        "readback_calls={} exceeds token count {}: state is crossing the host",
+        totals.readback_calls,
+        metal_ids.len(),
+    );
+}

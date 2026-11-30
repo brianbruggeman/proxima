@@ -40,6 +40,24 @@ pub enum InteropError {
         family: String,
         combination: String,
     },
+    /// A decode step selected no executor arm: the backend places recurrent
+    /// state but no placed arm ran, and the host-state evaluator is not an
+    /// arm for such a backend.
+    #[error(
+        "no decode arm matched: has_recurrent_state={has_recurrent_state} device_places_state={device_places_state} \
+         pre_gather={pre_gather} monolithic_all_low={monolithic_all_low} \
+         ssm_input_placements={ssm_input_placements} ssm_output_placements={ssm_output_placements} \
+         expert_sources={expert_sources}"
+    )]
+    NoDecodeArm {
+        has_recurrent_state: bool,
+        device_places_state: bool,
+        pre_gather: bool,
+        monolithic_all_low: bool,
+        ssm_input_placements: usize,
+        ssm_output_placements: usize,
+        expert_sources: bool,
+    },
     #[error("synchronous decode evaluator suspended before completion")]
     SyncDecodePending,
 

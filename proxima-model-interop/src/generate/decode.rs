@@ -4105,9 +4105,6 @@ impl<'file> LoadedModel<'file> {
             && serving_config.moe_monolithic_high_mmap;
         #[cfg(not(feature = "gpu"))]
         let monolithic_high_mmap_requested = false;
-        #[cfg(all(feature = "metal", target_os = "macos"))]
-        let monolithic_all_low_requested =
-            self.monolithic_all_low_requested(serving_config, runtime);
         #[cfg(feature = "gpu")]
         if moe_pre_gather_requested && !monolithic_high_mmap_requested {
             // A whole-checkpoint MTLBuffer makes mmap look cheap while still
@@ -4174,15 +4171,6 @@ impl<'file> LoadedModel<'file> {
             .map(|_| DenseAttentionPadScratch::new())
             .collect();
 
-        // ROW 531 invariant 2: recurrent state and conv history are
-        // device-resident on Metal regardless of expert-residency mode, so this
-        // gate is the architecture, never the pre-gather flag.
-        #[cfg(all(feature = "metal-output-placement", target_os = "macos"))]
-        let monolithic_kv_architecture = serving_config
-            .kv_cache_shape_override
-            .unwrap_or(self.kv_cache_shape)
-            == KvCacheShape::Monolithic;
-
         // I11 scheduling level 3: per-layer expert residency, independent
         // of the pool-wide budget below (`ServingConfig::
         // expert_residency_schedule`'s own doc names this as the one site
@@ -4224,9 +4212,13 @@ impl<'file> LoadedModel<'file> {
             None
         };
 
+        let program_has_recurrent_state = cache_names
+            .iter()
+            .any(|names| matches!(names, LayerCacheNames::Ssm { .. }));
+        // recurrent state is device-resident on every placing backend; the only
+        // inputs are the backend and (per layer) whether the layer owns state.
         #[cfg(all(feature = "metal-output-placement", target_os = "macos"))]
-        let ssm_placement_enabled =
-            !monolithic_all_low_requested && monolithic_kv_architecture && runtime.is_metal();
+        let ssm_placement_enabled = runtime.is_metal();
         #[cfg(all(feature = "metal-output-placement", target_os = "macos"))]
         let ssm_placement_max_layer = None;
         #[cfg(all(feature = "metal-output-placement", target_os = "macos"))]
@@ -6010,6 +6002,7 @@ not read this cache format; only the single-row decode kernel reads it from the 
                         };
                         #[cfg(not(feature = "gpu"))]
                         let expert_source_substitutions = expert_sources.as_ref();
+                        let expert_sources_present = expert_source_substitutions.is_some();
 
                         let current_sources = RefCell::new(CurrentExpertSources::new());
                         // Own the Arc-backed sidecar handle inside the callback so
@@ -6415,6 +6408,26 @@ not read this cache format; only the single-row decode kernel reads it from the 
                         } else {
                             None
                         };
+                        #[cfg(all(feature = "metal-output-placement", target_os = "macos"))]
+                        let (ssm_input_count, ssm_output_count) =
+                            (ssm_input_placements.len(), ssm_output_placements.len());
+                        #[cfg(not(all(feature = "metal-output-placement", target_os = "macos")))]
+                        let (ssm_input_count, ssm_output_count) = (0, 0);
+                        #[cfg(all(feature = "metal-output-placement", target_os = "macos"))]
+                        let device_places_state = ssm_placement_enabled;
+                        #[cfg(not(all(feature = "metal-output-placement", target_os = "macos")))]
+                        let device_places_state = false;
+                        if evaluated_in_step.is_none() {
+                            select_unplaced_arm(&DecodeArmInputs {
+                                has_recurrent_state: program_has_recurrent_state,
+                                device_places_state,
+                                pre_gather,
+                                monolithic_all_low,
+                                ssm_input_placements: ssm_input_count,
+                                ssm_output_placements: ssm_output_count,
+                                expert_sources: expert_sources_present,
+                            })?;
+                        }
                         drop(step_guard);
                         drop(slab_lock);
                         evaluated_in_step
@@ -8928,6 +8941,38 @@ pub(super) fn use_metal_output_placements(
     // `device_buffers` and silently discarded the recurrent state every
     // step.
     monolithic_all_low || has_recurrent_state
+}
+
+/// every input the decode loop's arm chain reads, so a step no arm matches
+/// reports why instead of silently taking a host-state path.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct DecodeArmInputs {
+    pub(super) has_recurrent_state: bool,
+    pub(super) device_places_state: bool,
+    pub(super) pre_gather: bool,
+    pub(super) monolithic_all_low: bool,
+    pub(super) ssm_input_placements: usize,
+    pub(super) ssm_output_placements: usize,
+    pub(super) expert_sources: bool,
+}
+
+/// the arm reached when no placed or pre-gather arm ran. A program without
+/// recurrent state, or a backend that does not place state (the CPU and CUDA
+/// engines carry state through the evaluator), runs the evaluator arm; a
+/// placing backend with recurrent state that reaches here has no arm.
+pub(super) fn select_unplaced_arm(inputs: &DecodeArmInputs) -> Result<(), InteropError> {
+    if inputs.has_recurrent_state && inputs.device_places_state {
+        return Err(InteropError::NoDecodeArm {
+            has_recurrent_state: inputs.has_recurrent_state,
+            device_places_state: inputs.device_places_state,
+            pre_gather: inputs.pre_gather,
+            monolithic_all_low: inputs.monolithic_all_low,
+            ssm_input_placements: inputs.ssm_input_placements,
+            ssm_output_placements: inputs.ssm_output_placements,
+            expert_sources: inputs.expert_sources,
+        });
+    }
+    Ok(())
 }
 
 pub(super) fn moe_pre_gather_enabled(configured: bool, routed_experts: bool) -> bool {
