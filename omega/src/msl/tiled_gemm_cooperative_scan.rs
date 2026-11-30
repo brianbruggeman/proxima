@@ -2527,16 +2527,12 @@ pub(super) fn tiled_gemm_threadgroup_width_with_schedule(
         return None;
     }
     let BoundOpKind::Reduce {
-        keep: Keep::Reduce,
-        output_axes,
-        ..
+        keep: Keep::Reduce, ..
     } = &resolved.kind
     else {
         return None;
     };
-    Some(with_reduction_dims(resolved, output_axes, |reduce_dims| {
-        cooperative_reduce_width(resolved, quantized, reduce_dims, knobs)
-    }))
+    Some(cooperative_reduce_width(resolved))
 }
 
 /// The row-blocked packed preamble when `k_split` simdgroups share one row
@@ -2551,72 +2547,30 @@ pub(super) fn push_packed_row_split_preamble(source: &mut String, k_split: usize
     source.push_str(&format!("    uint lane = gid % {SIMD_WIDTH}u;\n"));
 }
 
-/// Whether `resolved` takes [`push_cooperative_reduce_body`]'s "SUPER-BLOCK
-/// TILED PACKED READ" arm -- exactly one Q4_K-packed operand, contiguous
-/// along the single reduction dim, whose extent is a whole number of
-/// super-blocks. That arm's lane math (`Q4K_BLOCK_ELEMENTS / SIMD_WIDTH`
-/// contiguous elements per lane, `slot = lane * run`) is fixed to
-/// `SIMD_WIDTH` lanes by construction -- widening the dispatch would push
-/// `slot` past the super-block it is meant to stay inside. Extracted so
-/// [`cooperative_reduce_width`] and the body can never disagree on which
-/// shape a given op takes (mirrors [`tiled_gemm_threadgroup_width`]'s own
-/// "single source of truth" doc).
-pub(super) fn q4k_super_block_tiled(
-    resolved: &BoundOp,
-    quantized: &[Option<Codec>],
-    reduce_dims: &[u16],
-    knobs: &EmitKnobs,
-) -> bool {
-    // Mixed expert sources have per-entry codecs and compact payload bases;
-    // this Q4-only specialization cannot represent that ABI.
-    if knobs.enable_unsafe_metal_expert_sources {
-        return false;
-    }
-    if reduce_dims.len() != 1 {
-        return false;
-    }
-    let reduce_dim = reduce_dims[0];
-    let packed: Vec<usize> = quantized
-        .iter()
-        .enumerate()
-        .filter_map(|(index, codec)| matches!(codec, Some(Codec::Q4K)).then_some(index))
-        .collect();
-    packed.len() == 1
-        && resolved.operands()[packed[0]].1.stride(reduce_dim) == 1
-        && (resolved.extents[reduce_dim as usize] as usize).is_multiple_of(Q4K_BLOCK_ELEMENTS)
-}
-
 const TILED_RUN_NAME: &str = "tiled_run";
 
-/// The weight operand and format [`push_cooperative_reduce_body`]'s super-block tiled arm decodes,
-/// when the op takes it: the arm's own predicate ([`q4k_super_block_tiled`]), a unit-stride fold and
-/// no broadcast epilogue. [`push_tiled_run_decode`] and the body read this one answer.
+/// The weight operand, its format and the lane run [`push_cooperative_reduce_body`]'s super-block
+/// tiled arm decodes, when the op takes it: `lower` wrote a `reduce_lane_run` and the fold has no
+/// broadcast epilogue. The weight is the lone operand whose format has a block layout.
+/// [`push_tiled_run_decode`] and the body read this one answer.
 fn tiled_packed_operand(
     resolved: &BoundOp,
     quantized: &[Option<Codec>],
-    reduce_dims: &[u16],
-    knobs: &EmitKnobs,
     is_broadcast_epilogue: bool,
-) -> Option<(usize, Codec)> {
-    (resolved.reduce_unit_stride
-        && !is_broadcast_epilogue
-        && q4k_super_block_tiled(resolved, quantized, reduce_dims, knobs))
-    .then(|| {
-        quantized
-            .iter()
-            .enumerate()
-            .find_map(|(index, codec)| codec.map(|format| (index, format)))
+) -> Option<(usize, Codec, u16)> {
+    let run = tiled_run_count(resolved).filter(|_| !is_broadcast_epilogue)?;
+    quantized.iter().enumerate().find_map(|(index, codec)| {
+        codec
+            .filter(|format| format.block_layout().is_some())
+            .map(|format| (index, format, run))
     })
-    .flatten()
 }
 
-/// Elements one lane decodes per block step: the run `lower` wrote from the block layout, else the
-/// block over one simdgroup (equal on every op [`q4k_super_block_tiled`] admits).
-fn tiled_run_count(resolved: &BoundOp, block_elements: u16) -> u16 {
+/// Elements one lane decodes per block step: the run `lower` wrote from the block layout.
+fn tiled_run_count(resolved: &BoundOp) -> Option<u16> {
     resolved
         .reduce_lane_run
         .and_then(|run| u16::try_from(run).ok())
-        .unwrap_or(block_elements / SIMD_WIDTH as u16)
 }
 
 /// Renders the run decoder the super-block tiled arm calls, before the kernel that does. Nothing
@@ -2628,35 +2582,18 @@ pub(super) fn push_tiled_run_decode(
     source: &mut String,
     resolved: &BoundOp,
     quantized: &[Option<Codec>],
-    reduce_dims: &[u16],
-    knobs: &EmitKnobs,
     is_broadcast_epilogue: bool,
 ) -> Result<(), EmitError> {
-    let Some((_, format)) = tiled_packed_operand(
-        resolved,
-        quantized,
-        reduce_dims,
-        knobs,
-        is_broadcast_epilogue,
-    ) else {
+    let Some((_, format, run)) = tiled_packed_operand(resolved, quantized, is_broadcast_epilogue)
+    else {
         return Ok(());
     };
-    let run = tiled_run_count(resolved, format.packed_elements());
     render_packed_run(source, &format, TILED_RUN_NAME, run)
 }
 
-/// Lanes per cooperative-reduce output: the width `lower` wrote onto the op from
-/// Metal's `executes_for` facts, one simdgroup when none was written. The Q4K super-block
-/// kernel's lane math is fixed to one simdgroup.
-pub(super) fn cooperative_reduce_width(
-    resolved: &BoundOp,
-    quantized: &[Option<Codec>],
-    reduce_dims: &[u16],
-    knobs: &EmitKnobs,
-) -> u64 {
-    if q4k_super_block_tiled(resolved, quantized, reduce_dims, knobs) {
-        return SIMD_WIDTH;
-    }
+/// Lanes per cooperative-reduce output: the width `lower` wrote onto the op from Metal's
+/// `executes_for` facts (the wave, for a lane-run op), one simdgroup when none was written.
+pub(super) fn cooperative_reduce_width(resolved: &BoundOp) -> u64 {
     resolved.reduce_width.map_or(SIMD_WIDTH, u64::from)
 }
 
@@ -2818,7 +2755,7 @@ pub(super) fn push_cooperative_reduce_body(
     // `tiled_gemm_threadgroup_width` compute -- `width` here MUST equal
     // `cooperative_reduce_width`'s return for this exact op, or the grid
     // launched and the lane math emitted below disagree.
-    let width = cooperative_reduce_width(resolved, quantized, reduce_dims, knobs);
+    let width = cooperative_reduce_width(resolved);
     source.push_str(&format!("    long output_index = (long)gid / {width};\n"));
     source.push_str("    if (output_index >= u.output_total) { return; }\n");
     source.push_str(&format!("    uint lane = gid % {width}u;\n"));
@@ -2937,16 +2874,9 @@ pub(super) fn push_cooperative_reduce_body(
         // only ever walks the plain per-lane strided loop below, so the arm
         // is forced off for a broadcast epilogue rather than relied upon to
         // be rejected earlier.
-        let tiled = tiled_packed_operand(
-            resolved,
-            quantized,
-            reduce_dims,
-            knobs,
-            is_broadcast_epilogue,
-        );
-        if let Some((weight, format)) = tiled {
+        let tiled = tiled_packed_operand(resolved, quantized, is_broadcast_epilogue);
+        if let Some((weight, format, run)) = tiled {
             let elements = format.packed_elements();
-            let run = tiled_run_count(resolved, elements);
             for (index, gather_slot) in gather_slots.iter().copied().enumerate().take(operand_count)
             {
                 source.push_str(&format!(
@@ -3202,9 +3132,9 @@ fn broadcast_folds_partials_with_simd() -> bool {
 
 /// The per-lane `simd_sum` fold and the final store both cooperative loop
 /// shapes end with — shared so the strength-reduced single-reduction-dim
-/// path, the general path, and the Q4_K super-block-tiled path (which
-/// always calls this with `width == SIMD_WIDTH`, see
-/// [`q4k_super_block_tiled`]) cannot drift on how the result is written
+/// path, the general path, and the super-block-tiled path (which
+/// always calls this with `width == SIMD_WIDTH`, the wave `lower` pins
+/// a lane-run op to) cannot drift on how the result is written
 /// out.
 ///
 /// `width == SIMD_WIDTH` (32, one simdgroup, the byte-identical prior

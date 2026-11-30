@@ -1301,8 +1301,11 @@ const UNRECOGNISED_TOKEN: &str = "unrecognised";
 /// else its whole field description ([`crate::identity::description_fingerprint`], the scheme
 /// `kernel_identity` uses for a letterless codec). One shared spelling for every unnamed format let
 /// the second of two splits reuse the first's compiled pipeline, so a format with no frozen token
-/// keys on what it IS, never on a label it lacks.
-pub(crate) fn codec_cache_key(codec: Codec) -> String {
+/// keys on what it IS, never on a label it lacks. Public so a test names the token a
+/// `PROXIMA_PACKED_ROW_DISABLE` list holds for a format through this function and not through a
+/// spelling of its own.
+#[must_use]
+pub fn codec_cache_key(codec: Codec) -> String {
     match codec_cache_token(codec) {
         UNRECOGNISED_TOKEN => format!("d{}", crate::identity::description_fingerprint(&codec)),
         token => String::from(token),

@@ -196,6 +196,7 @@ pub fn lower(ops: &mut [BoundOp], policy: NumericPolicy, executes: &Executes) {
         op.reduce_unroll = reduce_unroll(op, limits.as_ref());
         op.reduce_epilogue_unroll = reduce_epilogue_unroll(op, limits.as_ref());
         op.reduce_lane_run = reduce_lane_run(op, executes);
+        op.reduce_width = lane_run_width(op, executes);
         let staged = staged_matvec_schedule(op, policy, executes);
         op.staged_matvec_rows = staged.map(|(rows, _, _)| rows);
         op.staged_matvec_in_group_memory = staged.is_some_and(|(_, in_group, _)| in_group);
@@ -303,6 +304,15 @@ fn reduce_lane_run(op: &BoundOp, executes: &Executes) -> Option<u32> {
         .flatten()
         .find(|format| format.block_layout().is_some())?;
     run_admits(&format, u16::try_from(run).ok()?).then_some(run)
+}
+
+/// The width a lane-run op reduces at: the device's wave, one lane per run so the wave spans one
+/// block. Any other op keeps the width [`reduce_width`] chose.
+fn lane_run_width(op: &BoundOp, executes: &Executes) -> Option<u32> {
+    match (op.reduce_lane_run, op.reduce_width) {
+        (Some(_), Some(_)) => executes.wave_width,
+        _ => op.reduce_width,
+    }
 }
 
 /// Writes `reduce_static_extents` and `reduce_static_unrolled` onto a seeded, ungathered `Reduce`
@@ -1994,6 +2004,17 @@ pub(crate) mod tests {
             lowered(op, NumericPolicy::llama_relaxed(), &facts).reduce_lane_run
         }
 
+        fn lowered_packed_row(format: Codec, k: u32, facts: &Executes) -> BoundOp {
+            let weight = tiled_gemm_op(1, k, 4);
+            let node = weight.operands()[0].0;
+            let op = reading_packed(weight, node, format);
+            lowered(op, NumericPolicy::llama_relaxed(), facts)
+        }
+
+        fn widening_facts() -> Executes {
+            unroll_facts(Some(8)).with_reduce_widening(Some(4), Some(256), Some(1024))
+        }
+
         fn weight_formats_of(elements: u16) -> Vec<Codec> {
             Codec::ALL
                 .into_iter()
@@ -2029,6 +2050,34 @@ pub(crate) mod tests {
         }
 
         #[test]
+        fn lower_pins_a_lane_run_ops_width_to_the_wave_even_where_the_device_widens() {
+            let facts = widening_facts();
+            let wave = facts.wave_width.expect("the facts state a wave width");
+            let formats = super_block_formats();
+            assert!(
+                !formats.is_empty(),
+                "the codec table holds super-block formats"
+            );
+            for format in formats {
+                let bound = lowered_packed_row(format, 256, &facts);
+                assert!(bound.reduce_lane_run.is_some(), "{format:?}");
+                assert_eq!(bound.reduce_width, Some(wave), "{format:?}");
+            }
+        }
+
+        #[test]
+        fn lower_keeps_the_widened_width_where_expert_sources_switch_the_lane_run_off() {
+            let facts = widening_facts().with_unsafe_expert_sources(true);
+            let wave = facts.wave_width.expect("the facts state a wave width");
+            let format = *super_block_formats()
+                .first()
+                .expect("a 256-element format takes a run of 8");
+            let bound = lowered_packed_row(format, 256, &facts);
+            assert_eq!(bound.reduce_lane_run, None);
+            assert!(bound.reduce_width > Some(wave));
+        }
+
+        #[test]
         fn lower_writes_no_lane_run_for_a_32_element_block_format_since_its_run_is_one() {
             let formats = weight_formats_of(32);
             assert!(
@@ -2037,6 +2086,24 @@ pub(crate) mod tests {
             );
             for format in formats {
                 assert_eq!(lane_run_of(format, 256, false, false), None, "{format:?}");
+            }
+        }
+
+        #[test]
+        fn lower_leaves_a_32_element_block_formats_width_as_the_widening_rule_chose() {
+            let facts = widening_facts();
+            let dense = lowered(
+                tiled_gemm_op(1, 256, 4),
+                NumericPolicy::llama_relaxed(),
+                &facts,
+            );
+            let widened = dense
+                .reduce_width
+                .expect("the dense row reduces cooperatively");
+            assert!(Some(widened) > facts.wave_width);
+            for format in weight_formats_of(32) {
+                let bound = lowered_packed_row(format, 256, &facts);
+                assert_eq!(bound.reduce_width, Some(widened), "{format:?}");
             }
         }
 

@@ -753,7 +753,7 @@ pub fn expert_source_grid(
         expert_source_described(resolved, source_node, uniform_codec, numeric_policy, knobs);
     let quantized = described.operand_formats().collect::<Vec<_>>();
     grid_spec_with_tile_height(
-        &lowered(resolved, numeric_policy, knobs),
+        &described,
         &quantized,
         numeric_policy,
         uniform_codec.is_none(),

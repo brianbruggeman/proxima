@@ -5,6 +5,7 @@ use alloc::vec::Vec;
 
 use crate::fixture_format::reading_packed;
 use proxima_numeric::DType;
+use proxima_numeric::run_plan::run_admits;
 #[cfg(feature = "metal")]
 use proxima_tensor::correct_packed_matmul_layouts;
 #[cfg(feature = "metal-grouped-gemm")]
@@ -13616,68 +13617,60 @@ fn emitted_packed_row_split_and_lane_run_agree_with_their_keys_over_every_packed
     );
 }
 
+fn super_block_formats() -> Vec<Codec> {
+    Codec::ALL
+        .into_iter()
+        .filter(|format| !format.is_quantized_activation())
+        .filter(|format| {
+            format
+                .block_layout()
+                .is_some_and(|layout| layout.elements == 256)
+        })
+        .filter(|format| run_admits(format, 8))
+        .collect()
+}
+
+fn super_block_tiled_knobs(format: Codec) -> EmitKnobs {
+    EmitKnobs::default().with_packed_row_disable(vec![codec_cache_key(format)])
+}
+
 #[test]
-fn lowered_lane_run_agrees_with_the_q4k_super_block_predicate_over_the_q4k_fixtures() {
-    let unsafe_knobs = EmitKnobs::default().with_enable_unsafe_metal_expert_sources(true);
-    let fixtures: [(&str, BoundOp); 5] = [
-        ("one super-block", q4k_row(tiled_gemm_op(1, 256, 4))),
-        ("four super-blocks", q4k_row(tiled_gemm_op(1, 1024, 4))),
-        ("ragged extent", q4k_row(tiled_gemm_op(1, 300, 4))),
-        ("prefill tokens", q4k_row(tiled_gemm_op(16, 512, 4))),
-        ("two reduced axes", q4k_row(plane_sum_op(64, 4096))),
-    ];
-    let mut some = 0;
-    for (name, op) in &fixtures {
-        for knobs in [&EmitKnobs::default(), &unsafe_knobs] {
-            let bound = lowered(op, NumericPolicy::default(), knobs);
-            let proxima_tensor::BoundOpKind::Reduce {
-                output_axes,
-                epilogue_broadcast_axes,
-                ..
-            } = &bound.kind
-            else {
-                unreachable!("every fixture is a reduce")
-            };
+fn super_block_tiled_fixtures_emit_the_lane_owned_block_walk_for_every_run_admitted_format() {
+    let formats = super_block_formats();
+    assert!(formats.len() >= 3, "{} super-block formats", formats.len());
+    for format in formats {
+        let knobs = super_block_tiled_knobs(format);
+        let wave = executes_for(&knobs)
+            .wave_width
+            .expect("metal states a wave width");
+        let fixtures: [(&str, BoundOp); 3] = [
+            ("one super-block", tiled_gemm_op(1, 256, 4)),
+            ("four super-blocks", tiled_gemm_op(1, 1024, 4)),
+            ("prefill tokens", tiled_gemm_op(16, 512, 4)),
+        ];
+        for (name, dense) in fixtures {
+            let weight_node = dense.operands()[0].0;
+            let op = reading_packed(dense, weight_node, format);
+            let bound = lowered(&op, NumericPolicy::llama_relaxed(), &knobs);
+            let name = format!("{format:?} {name}");
+            assert_eq!(bound.reduce_lane_run, Some(8), "{name}");
+            assert_eq!(bound.reduce_width, Some(wave), "{name}");
             let formats: Vec<_> = bound.operand_formats().collect();
-            let reduce_dims = crate::lowering::reduction_dims(&bound, output_axes);
-            let expected = q4k_super_block_tiled(&bound, &formats, &reduce_dims, knobs)
-                && epilogue_broadcast_axes.is_empty();
-            assert_eq!(bound.reduce_lane_run.is_some(), expected, "{name}");
-            some += usize::from(expected);
+            assert!(
+                packed_row_block(&bound, &formats, &knobs).is_none(),
+                "{name}: the row-blocked body must be switched off so the cooperative arm renders"
+            );
+            let source = emit_with_knobs(&op, NumericPolicy::llama_relaxed(), &knobs)
+                .expect("emits")
+                .source;
+            assert!(
+                source.contains("block_start"),
+                "{name}: the super-block tiled arm's block walk is missing:\n{source}"
+            );
+            assert!(
+                source.contains("tiled_run_lane("),
+                "{name}: the arm must decode through the shared run:\n{source}"
+            );
         }
-    }
-    assert_eq!(some, 3, "the aligned single-axis fixtures take the run");
-}
-
-fn q4k_super_block_tiled_knobs() -> EmitKnobs {
-    EmitKnobs::default().with_packed_row_disable(vec![codec_cache_key(Codec::Q4K)])
-}
-
-#[test]
-fn q4k_super_block_tiled_fixtures_emit_the_lane_owned_block_walk() {
-    let knobs = q4k_super_block_tiled_knobs();
-    let fixtures: [(&str, BoundOp); 3] = [
-        ("one super-block", q4k_row(tiled_gemm_op(1, 256, 4))),
-        ("four super-blocks", q4k_row(tiled_gemm_op(1, 1024, 4))),
-        ("prefill tokens", q4k_row(tiled_gemm_op(16, 512, 4))),
-    ];
-    for (name, op) in &fixtures {
-        let bound = lowered(op, NumericPolicy::llama_relaxed(), &knobs);
-        let formats: Vec<_> = bound.operand_formats().collect();
-        assert!(
-            packed_row_block(&bound, &formats, &knobs).is_none(),
-            "{name}: the row-blocked body must be switched off so the cooperative arm renders"
-        );
-        let source = emit_with_knobs(op, NumericPolicy::llama_relaxed(), &knobs)
-            .expect("emits")
-            .source;
-        assert!(
-            source.contains("block_start"),
-            "{name}: the super-block tiled arm's block walk is missing:\n{source}"
-        );
-        assert!(
-            source.contains("tiled_run_lane(") && !source.contains("q4k_value"),
-            "{name}: the arm must decode through the shared run, not the q4k helpers:\n{source}"
-        );
     }
 }

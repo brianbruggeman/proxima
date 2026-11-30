@@ -246,14 +246,7 @@ pub(super) fn render_reduce(
         return Ok(source);
     }
 
-    push_tiled_run_decode(
-        &mut source,
-        resolved,
-        quantized,
-        &reduce_dims,
-        knobs,
-        is_broadcast_epilogue,
-    )?;
+    push_tiled_run_decode(&mut source, resolved, quantized, is_broadcast_epilogue)?;
     source.push_str("struct Uniforms {\n");
     source.push_str("    long output_total;\n");
     source.push_str("    long reduction_total;\n");

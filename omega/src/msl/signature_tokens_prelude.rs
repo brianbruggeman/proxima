@@ -224,9 +224,7 @@ pub(super) fn grid_threads_with_schedule(
                 // `metal-wide-cooperative-reduce` off, matching
                 // the width every build before that feature used) — see
                 // that function's own doc for the scaling policy.
-                let lanes = with_reduction_dims(resolved, output_axes, |reduce_dims| {
-                    cooperative_reduce_width(resolved, quantized, reduce_dims, knobs)
-                });
+                let lanes = cooperative_reduce_width(resolved);
                 checked_product(resolved.node, [output_total, lanes])?
             } else {
                 output_total
