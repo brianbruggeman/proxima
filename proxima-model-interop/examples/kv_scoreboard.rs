@@ -51,7 +51,9 @@
 //! Cells a side cannot produce are `unavailable` with the reason, never filled: llama has no
 //! per-op timer, so its attention cells are unavailable and `--fa-off-arm on` adds the
 //! `llama-fa-delta` rows (flash attention off minus on) as the only proxy. Uses the first
-//! `--prox`, `--stage-kv` (default F16) and `--rounds`.
+//! `--prox`, `--stage-kv` (default F16) and `--rounds`. `--stage-prompts 84,510` runs only those
+//! stage prompts (default all four) so a slow model can split the matrix across slots.
+//!
 //!
 //! ```sh
 //! kv_scoreboard --stages ~/.cache/kvgate/proxnum97 --out DIR --model BLOB --llama PATH/llama-server \
@@ -1675,6 +1677,8 @@ struct Config {
     stages: Option<PathBuf>,
     /// KV configuration of the stage-matrix run, one of the llama-comparable kinds
     stage_kv: Kv,
+    /// stage prompt labels to load and run, in the order given
+    stage_prompts: Vec<&'static str>,
     /// adds the optional `llama-fa-off` arm and the `llama-fa-delta` attention proxy rows
     fa_off_arm: bool,
     /// runs only tokenize and detokenize of the stage prompts; llama stays on the cpu with a tiny context so the weights are mapped, never faulted in
@@ -1687,7 +1691,8 @@ struct Config {
     serving_config: Option<PathBuf>,
 }
 
-const VALUE_FLAGS: [&str; 23] = [
+const VALUE_FLAGS: [&str; 24] = [
+    "--stage-prompts",
     "--backend",
     "--commit",
     "--incumbent-cache",
@@ -1783,6 +1788,7 @@ fn parse_config(arguments: impl IntoIterator<Item = String>) -> Result<Config, H
             got: text.clone(),
         })?,
     };
+    let stage_prompts = parse_names(&values, "--stage-prompts", "a comma list of 84|510|2024|4069", STAGE_PROMPT_LABELS, stage_prompt_label)?;
     let fa_off_arm = match values.get("--fa-off-arm").map(String::as_str) {
         None | Some("off") => false,
         Some("on") => true,
@@ -1813,6 +1819,7 @@ fn parse_config(arguments: impl IntoIterator<Item = String>) -> Result<Config, H
         prompt_files,
         stages,
         stage_kv,
+        stage_prompts,
         fa_off_arm,
         text_edges,
         incumbent_cache: values.get("--incumbent-cache").map(PathBuf::from),
@@ -1851,6 +1858,10 @@ fn parse_config(arguments: impl IntoIterator<Item = String>) -> Result<Config, H
             }
         },
     })
+}
+
+fn stage_prompt_label(name: &str) -> Option<&'static str> {
+    STAGE_PROMPT_LABELS.into_iter().find(|label| *label == name)
 }
 
 /// A comma-separated subset of a closed set (`--prompts short`); absent means the whole set.
@@ -3593,7 +3604,7 @@ fn load_stage_prompts(config: &Config, directory: &Path) -> Result<(Vocab, Vec<S
     let vocab = proxima_tokenizer::gguf::vocab_from_metadata(&parsed)
         .map_err(|source| HarnessError::Tokenize(format!("{source:?}")))?;
     let mut prompts = Vec::new();
-    for label in STAGE_PROMPT_LABELS {
+    for &label in &config.stage_prompts {
         let path = directory.join(format!("wp_{label}.txt"));
         let text = fs::read_to_string(&path).map_err(io_error(&path))?.trim_end_matches('\n').to_owned();
         let ids = tokenize_like_proxima(&text, &vocab)?;
@@ -6165,6 +6176,20 @@ op_profile_kind step=3 kind=cached_attention_merge op_count=35 gpu_ms=0.500 oper
         let cached = parse_config(arguments).expect("cache flags");
         assert_eq!(cached.incumbent_cache, Some(PathBuf::from("/cache")));
         assert!(cached.refresh_incumbent);
+    }
+
+    #[test]
+    fn stage_prompts_default_to_all_four_and_select_in_order() {
+        let base = ["--out", "o", "--model", "m", "--llama", "l", "--long-prompt-file", "p", "--llama-commit", "ba3c05f71", "--prox", "new=/bin/a"];
+        let mut arguments: Vec<String> = base.iter().map(|text| (*text).to_owned()).collect();
+        let plain = parse_config(arguments.clone()).expect("valid arguments");
+        assert_eq!(plain.stage_prompts, ["84", "510", "2024", "4069"]);
+        arguments.extend(["--stage-prompts", "84,510"].map(str::to_owned));
+        let picked = parse_config(arguments.clone()).expect("subset");
+        assert_eq!(picked.stage_prompts, ["84", "510"]);
+        arguments.truncate(base.len());
+        arguments.extend(["--stage-prompts", "84,999"].map(str::to_owned));
+        assert!(matches!(parse_config(arguments), Err(HarnessError::BadValue { flag: "--stage-prompts", .. })));
     }
 
     const RAW_LLAMA_TIME: &str = "       12.00 real         3.00 user         1.00 sys\n   952119104  peak memory footprint\n";
