@@ -52,7 +52,9 @@
 //! per-op timer, so its attention cells are unavailable and `--fa-off-arm on` adds the
 //! `llama-fa-delta` rows (flash attention off minus on) as the only proxy. Uses the first
 //! `--prox`, `--stage-kv` (default F16) and `--rounds`. `--stage-prompts 84,510` runs only those
-//! stage prompts (default all four) so a slow model can split the matrix across slots.
+//! stage prompts (default all four) so a slow model can split the matrix across slots. `--skip-profiles` drops the two extra per-op
+//! profile processes of each proxima stage (a slow model can exceed the guard with them); the four
+//! attention cells are then `unavailable` with the reason `skipped by --skip-profiles`.
 //!
 //! ```sh
 //! kv_scoreboard --stages ~/.cache/kvgate/proxnum97 --out DIR --model BLOB --llama PATH/llama-server \
@@ -1686,6 +1688,8 @@ struct Config {
     incumbent_cache: Option<PathBuf>,
     /// ignores cache hits and overwrites the cached samples with fresh runs
     refresh_incumbent: bool,
+    /// skips the two per-op profile passes of each proxima stage; the four attention cells are then unavailable
+    skip_profiles: bool,
     /// serving TOML the proxima child loads; absent means `examples/llama_matched.toml`
     serving_config: Option<PathBuf>,
 }
@@ -1739,6 +1743,7 @@ fn parse_config(arguments: impl IntoIterator<Item = String>) -> Result<Config, H
     let mut tokens = arguments.into_iter();
     let mut text_edges = false;
     let mut refresh_incumbent = false;
+    let mut skip_profiles = false;
     while let Some(flag) = tokens.next() {
         if flag == "--text-edges" {
             text_edges = true;
@@ -1746,6 +1751,10 @@ fn parse_config(arguments: impl IntoIterator<Item = String>) -> Result<Config, H
         }
         if flag == "--refresh-incumbent" {
             refresh_incumbent = true;
+            continue;
+        }
+        if flag == "--skip-profiles" {
+            skip_profiles = true;
             continue;
         }
         let value = tokens
@@ -1823,6 +1832,7 @@ fn parse_config(arguments: impl IntoIterator<Item = String>) -> Result<Config, H
         text_edges,
         incumbent_cache: values.get("--incumbent-cache").map(PathBuf::from),
         refresh_incumbent,
+        skip_profiles,
         serving_config: values.get("--serving-config").map(PathBuf::from),
         proxima,
         rounds,
@@ -3149,6 +3159,7 @@ const STAGE_PROMPT_LABELS: [&str; 4] = ["84", "510", "2024", "4069"];
 const TEXT_EDGE_REPS: usize = 20;
 const MEBIBYTE: f64 = 1_048_576.0;
 const STAGE_BASE_PORT: u16 = BASE_PORT + 500;
+const SKIPPED_PROFILES: &str = "skipped by --skip-profiles";
 const PROFILE_PREFILL_STEP: &str = "0";
 const PROFILE_DECODE_STEP: &str = "3";
 const PROFILE_DECODE_TOKENS: usize = 5;
@@ -3494,7 +3505,14 @@ fn attention_rows(sink: &mut RowSink, profile: Option<OpProfile>, millis: &Metri
     );
 }
 
-fn proxima_rows(sink: &mut RowSink, input: &ProximaStage) {
+fn profile_missing_reasons(skip_profiles: bool) -> (&'static str, &'static str) {
+    if skip_profiles {
+        return (SKIPPED_PROFILES, SKIPPED_PROFILES);
+    }
+    ("no op_profile_kind lines from the step 0 profile run", "no op_profile_kind lines from the step 3 profile run")
+}
+
+fn proxima_rows(sink: &mut RowSink, input: &ProximaStage, skip_profiles: bool) {
     sink.measured(&TOKENIZE_WALL_MS, input.tokenize_ms, "in-process, no transport");
     sink.unavailable(&TOKENIZE_FLOOR_MS, "in-process call, no transport to subtract");
     sink.measured(&TOKENIZE_MS, input.tokenize_ms, "");
@@ -3504,8 +3522,9 @@ fn proxima_rows(sink: &mut RowSink, input: &ProximaStage) {
     sink.optional(&PREFILL_MS, warm.map(|millis| millis / tokens), "no warm prefill step_time lines");
     sink.measured(&PREFILL_COLD_MS, input.ttft_cold_ms / tokens, "run 0");
     sink.optional(&DECODE_MS, warm_runs_mean(&input.decode_ms), "no decode span records");
-    attention_rows(sink, input.attention_prefill, &ATTN_PREFILL_MS, &ATTN_PREFILL_SHARE, "no op_profile_kind lines from the step 0 profile run");
-    attention_rows(sink, input.attention_decode, &ATTN_DECODE_MS, &ATTN_DECODE_SHARE, "no op_profile_kind lines from the step 3 profile run");
+    let (prefill_missing, decode_missing) = profile_missing_reasons(skip_profiles);
+    attention_rows(sink, input.attention_prefill, &ATTN_PREFILL_MS, &ATTN_PREFILL_SHARE, prefill_missing);
+    attention_rows(sink, input.attention_decode, &ATTN_DECODE_MS, &ATTN_DECODE_SHARE, decode_missing);
     let no_breakdown = "no token_breakdown lines in the run's output (event not emitted at this log level)";
     sink.optional(&KV_BYTES_PER_TOKEN, input.kv.map(|found| found.append_bytes), no_breakdown);
     sink.unavailable(&KV_PEAK_BYTES, "decode_gbps_baseline logs no KV-only peak; gpu_peak_bytes is whole-process");
@@ -3748,8 +3767,8 @@ fn run_proxima_stage(config: &Config, binary: &Path, vocab: &Vocab, prompt: &Sta
     let profile = |step: &str, kind: &str| {
         capture_proxima(config, binary, &prompt.text, Some(step), &log_for(kind)).ok().and_then(|text| parse_op_profile(&text))
     };
-    let attention_prefill = profile(PROFILE_PREFILL_STEP, "profile-prefill");
-    let attention_decode = profile(PROFILE_DECODE_STEP, "profile-decode");
+    let attention_prefill = (!config.skip_profiles).then(|| profile(PROFILE_PREFILL_STEP, "profile-prefill")).flatten();
+    let attention_decode = (!config.skip_profiles).then(|| profile(PROFILE_DECODE_STEP, "profile-decode")).flatten();
     let legacy = parse_proxima(&main_log)?;
     let span = parse_proxima_span(&main_log, &legacy).unwrap_or(legacy);
     let detail = parse_proxima_detail(&main_log)?;
@@ -4186,7 +4205,7 @@ fn stage_round(config: &Config, binary: &(String, PathBuf), vocab: &Vocab, promp
     match outcome {
         Ok(stage) => {
             let mut sink = RowSink::new(round, &engine, &prompt.label, load);
-            proxima_rows(&mut sink, &stage);
+            proxima_rows(&mut sink, &stage, config.skip_profiles);
             rows.extend(sink.rows);
         }
         Err(error) => rows.extend(error_rows(round, &engine, &prompt.label, load, &error)),
@@ -4801,7 +4820,7 @@ op_profile_kind step=3 kind=cached_attention_merge op_count=35 gpu_ms=0.500 oper
             attention_decode: parse_op_profile(OP_PROFILE_LINES),
         };
         let mut sink = RowSink::new(0, "proxima-new", "84", 1.5);
-        proxima_rows(&mut sink, &input);
+        proxima_rows(&mut sink, &input, false);
         let load = rows_of(&sink, "model_load_ms")[0].value.expect("load derived");
         let walls: f64 = input.run_walls_ms.values().sum();
         assert!((load - (7530.0 - walls)).abs() < 1e-6);
@@ -6175,6 +6194,15 @@ op_profile_kind step=3 kind=cached_attention_merge op_count=35 gpu_ms=0.500 oper
         let cached = parse_config(arguments).expect("cache flags");
         assert_eq!(cached.incumbent_cache, Some(PathBuf::from("/cache")));
         assert!(cached.refresh_incumbent);
+    }
+
+    #[test]
+    fn skip_profiles_flag_defaults_off_and_turns_on_when_present() {
+        let base = ["--out", "o", "--model", "m", "--llama", "l", "--long-prompt-file", "p", "--llama-commit", "ba3c05f71", "--prox", "new=/bin/a"];
+        let mut arguments: Vec<String> = base.iter().map(|text| (*text).to_owned()).collect();
+        assert!(!parse_config(arguments.clone()).expect("valid arguments").skip_profiles);
+        arguments.push("--skip-profiles".to_owned());
+        assert!(parse_config(arguments).expect("skip flag").skip_profiles);
     }
 
     #[test]
