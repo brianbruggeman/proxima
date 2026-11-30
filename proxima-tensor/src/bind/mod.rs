@@ -129,8 +129,8 @@ pub use cached_attention_epilogue_liveness::*;
 pub use coalesce::coalesce_dims;
 pub use dead_code_cached_attention::*;
 pub use executes::{
-    ActivationLimits, ContractionLimits, DeviceLimits, DeviceMemory, Executes, Form, FormSet,
-    ReduceLimits, Refusal,
+    ActivationLimits, AttentionLimits, ContractionLimits, DeviceLimits, DeviceMemory, Executes,
+    Form, FormSet, ReduceLimits, Refusal,
 };
 pub use gdn_moe_fusion_apply::*;
 #[cfg(feature = "identity-copy-alias")]

@@ -104,6 +104,8 @@ pub use identity::operand_format_token;
 #[cfg(feature = "cuda-driver")]
 pub mod kernel_cache_config;
 #[cfg(feature = "alloc")]
+pub mod attention_geometry;
+#[cfg(feature = "alloc")]
 mod lowering;
 #[cfg(all(feature = "metal", target_os = "macos"))]
 pub mod metal;

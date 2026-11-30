@@ -426,11 +426,9 @@ pub(super) fn build_buffer_arena(
         "buffer arena sized against the naive (no-reuse) transient sum"
     );
 
-    let splits_max = u64::from(
-        crate::msl::executes_for(&plan.emit_knobs)
-            .attention_splits_max
-            .unwrap_or(0),
-    );
+    let splits_max = crate::msl::executes_for(&plan.emit_knobs)
+        .attention
+        .map_or(0, |limits| limits.splits_max);
     let mut found = arena_allocations(
         resolved,
         retires,

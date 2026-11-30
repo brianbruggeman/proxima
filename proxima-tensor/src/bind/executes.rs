@@ -321,6 +321,94 @@ impl ReduceLimits {
     }
 }
 
+/// Device facts the cached-attention geometry reads, carried in [`Executes`] so plan identity
+/// hashes them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct AttentionLimits {
+    /// Bytes of threadgroup memory one attention threadgroup may use, e.g. `32768`.
+    pub threadgroup_memory_bytes: u64,
+    /// Most context chunks one single-range threadgroup carries before the memory budget clamps
+    /// it, e.g. `8`.
+    pub context_chunk_cap: u64,
+    /// Keys one decode-split threadgroup holds, e.g. `256`.
+    pub decode_keys_per_split: u64,
+    /// Live keys one decode-split simdgroup is given before another simdgroup joins, e.g. `32`.
+    pub decode_keys_per_simdgroup: u64,
+    /// Most simdgroups one decode-split threadgroup carries, e.g. `8`.
+    pub decode_simdgroups_max: u64,
+    /// Fewest query rows that take the row-tiled form, e.g. `8`.
+    pub rows_mma_min_query_rows: u64,
+    /// Output fragments one simdgroup keeps in registers for a row tile, e.g. `32`.
+    pub rows_accumulator_fragments: u64,
+    /// Most 8x8 vector blocks one row tile carries, e.g. `4`.
+    pub rows_vector_blocks_per_tile: u64,
+    /// Head dims one row-tiled simdgroup covers, e.g. `64`.
+    pub rows_head_dims_per_simdgroup: u64,
+    /// Fewest simdgroups one row-tiled threadgroup carries, e.g. `2`.
+    pub rows_min_simdgroups: u64,
+    /// Keys per staged block of the row-tiled partial, e.g. `128`.
+    pub rows_keys_per_block: u64,
+    /// Keys one row-tiled split of the key range holds, e.g. `1024`.
+    pub rows_keys_per_split: u64,
+    /// Simdgroups the row-tiled kernel keeps resident across the device, e.g. `256`.
+    pub rows_target_simdgroups: u64,
+    /// Most splits a key range is cut into, e.g. `32`; the ceiling `lower` clamps a cached
+    /// attention's `splits` to and the arena sizes split scratch by.
+    pub splits_max: u64,
+}
+
+impl AttentionLimits {
+    /// The stricter of two limits: the smaller budget and cap, the larger floor.
+    #[must_use]
+    pub const fn intersect(self, other: Self) -> Self {
+        Self {
+            threadgroup_memory_bytes: min_of(
+                self.threadgroup_memory_bytes,
+                other.threadgroup_memory_bytes,
+            ),
+            context_chunk_cap: min_of(self.context_chunk_cap, other.context_chunk_cap),
+            decode_keys_per_split: min_of(self.decode_keys_per_split, other.decode_keys_per_split),
+            decode_keys_per_simdgroup: min_of(
+                self.decode_keys_per_simdgroup,
+                other.decode_keys_per_simdgroup,
+            ),
+            decode_simdgroups_max: min_of(self.decode_simdgroups_max, other.decode_simdgroups_max),
+            rows_mma_min_query_rows: max_of(
+                self.rows_mma_min_query_rows,
+                other.rows_mma_min_query_rows,
+            ),
+            rows_accumulator_fragments: min_of(
+                self.rows_accumulator_fragments,
+                other.rows_accumulator_fragments,
+            ),
+            rows_vector_blocks_per_tile: min_of(
+                self.rows_vector_blocks_per_tile,
+                other.rows_vector_blocks_per_tile,
+            ),
+            rows_head_dims_per_simdgroup: max_of(
+                self.rows_head_dims_per_simdgroup,
+                other.rows_head_dims_per_simdgroup,
+            ),
+            rows_min_simdgroups: max_of(self.rows_min_simdgroups, other.rows_min_simdgroups),
+            rows_keys_per_block: min_of(self.rows_keys_per_block, other.rows_keys_per_block),
+            rows_keys_per_split: min_of(self.rows_keys_per_split, other.rows_keys_per_split),
+            rows_target_simdgroups: min_of(
+                self.rows_target_simdgroups,
+                other.rows_target_simdgroups,
+            ),
+            splits_max: min_of(self.splits_max, other.splits_max),
+        }
+    }
+}
+
+const fn min_of(left: u64, right: u64) -> u64 {
+    if left < right { left } else { right }
+}
+
+const fn max_of(left: u64, right: u64) -> u64 {
+    if left > right { left } else { right }
+}
+
 /// What one backend renders, as a value.
 ///
 /// Composes the same subset shape as `proxima_numeric::NumericPolicy::grants`
@@ -344,6 +432,9 @@ pub struct Executes {
     /// What the cooperative-reduce decision reads; `None` adds no gate beyond the op and
     /// numeric policy, so a neutral value never reads as a device that confirmed a width.
     pub reduce: Option<ReduceLimits>,
+    /// What the cached-attention geometry reads; `None` when the backend states none, so a
+    /// neutral value never reads as a device that confirmed a threadgroup budget.
+    pub attention: Option<AttentionLimits>,
     /// Lanes in one SIMD group, warp or subgroup, `Some(32)` on Apple GPUs and NVIDIA parts;
     /// `None` when the backend's probe does not know it.
     pub wave_width: Option<u32>,
@@ -406,9 +497,6 @@ pub struct Executes {
     /// Keys one split holds at or above the knee, which is also the key count the knee sits at,
     /// e.g. `Some(128)`; `None` when the device splits no attention's key range.
     pub attention_keys_per_split_at_scale: Option<u32>,
-    /// Most splits a cached attention's key range is cut into, e.g. `Some(32)`; `None` when the
-    /// device splits no attention's key range.
-    pub attention_splits_max: Option<u32>,
 }
 
 impl Executes {
@@ -435,6 +523,7 @@ impl Executes {
         activation: None,
         contraction: None,
         reduce: None,
+        attention: None,
         wave_width: None,
         multiprocessors: None,
         stage_budget_bytes: None,
@@ -455,7 +544,6 @@ impl Executes {
         reduce_broadcast_cap: None,
         attention_keys_per_split: None,
         attention_keys_per_split_at_scale: None,
-        attention_splits_max: None,
     };
 
     /// The unfused algebra only.
@@ -465,6 +553,7 @@ impl Executes {
         activation: None,
         contraction: None,
         reduce: None,
+        attention: None,
         wave_width: None,
         multiprocessors: None,
         stage_budget_bytes: None,
@@ -485,7 +574,6 @@ impl Executes {
         reduce_broadcast_cap: None,
         attention_keys_per_split: None,
         attention_keys_per_split_at_scale: None,
-        attention_splits_max: None,
     };
 
     #[must_use]
@@ -496,6 +584,7 @@ impl Executes {
             activation: self.activation,
             contraction: self.contraction,
             reduce: self.reduce,
+            attention: self.attention,
             wave_width: self.wave_width,
             multiprocessors: self.multiprocessors,
             stage_budget_bytes: self.stage_budget_bytes,
@@ -516,7 +605,6 @@ impl Executes {
             reduce_broadcast_cap: self.reduce_broadcast_cap,
             attention_keys_per_split: self.attention_keys_per_split,
             attention_keys_per_split_at_scale: self.attention_keys_per_split_at_scale,
-            attention_splits_max: self.attention_splits_max,
         }
     }
 
@@ -528,6 +616,7 @@ impl Executes {
             activation: self.activation,
             contraction: self.contraction,
             reduce: self.reduce,
+            attention: self.attention,
             wave_width: self.wave_width,
             multiprocessors: self.multiprocessors,
             stage_budget_bytes: self.stage_budget_bytes,
@@ -548,7 +637,6 @@ impl Executes {
             reduce_broadcast_cap: self.reduce_broadcast_cap,
             attention_keys_per_split: self.attention_keys_per_split,
             attention_keys_per_split_at_scale: self.attention_keys_per_split_at_scale,
-            attention_splits_max: self.attention_splits_max,
         }
     }
 
@@ -561,6 +649,7 @@ impl Executes {
             activation: self.activation,
             contraction: self.contraction,
             reduce: self.reduce,
+            attention: self.attention,
             wave_width: self.wave_width,
             multiprocessors: self.multiprocessors,
             stage_budget_bytes: self.stage_budget_bytes,
@@ -581,7 +670,6 @@ impl Executes {
             reduce_broadcast_cap: self.reduce_broadcast_cap,
             attention_keys_per_split: self.attention_keys_per_split,
             attention_keys_per_split_at_scale: self.attention_keys_per_split_at_scale,
-            attention_splits_max: self.attention_splits_max,
         }
     }
 
@@ -595,6 +683,7 @@ impl Executes {
             activation: self.activation,
             contraction: Some(limits),
             reduce: self.reduce,
+            attention: self.attention,
             wave_width: self.wave_width,
             multiprocessors: self.multiprocessors,
             stage_budget_bytes: self.stage_budget_bytes,
@@ -615,7 +704,6 @@ impl Executes {
             reduce_broadcast_cap: self.reduce_broadcast_cap,
             attention_keys_per_split: self.attention_keys_per_split,
             attention_keys_per_split_at_scale: self.attention_keys_per_split_at_scale,
-            attention_splits_max: self.attention_splits_max,
         }
     }
 
@@ -628,6 +716,7 @@ impl Executes {
             activation: self.activation,
             contraction: self.contraction,
             reduce: Some(limits),
+            attention: self.attention,
             wave_width: self.wave_width,
             multiprocessors: self.multiprocessors,
             stage_budget_bytes: self.stage_budget_bytes,
@@ -648,7 +737,15 @@ impl Executes {
             reduce_broadcast_cap: self.reduce_broadcast_cap,
             attention_keys_per_split: self.attention_keys_per_split,
             attention_keys_per_split_at_scale: self.attention_keys_per_split_at_scale,
-            attention_splits_max: self.attention_splits_max,
+        }
+    }
+
+    /// Sets the device facts the cached-attention geometry reads.
+    #[must_use]
+    pub const fn with_attention(self, limits: AttentionLimits) -> Self {
+        Self {
+            attention: Some(limits),
+            ..self
         }
     }
 
@@ -793,19 +890,17 @@ impl Executes {
     }
 
     /// Sets the facts `lower` cuts a cached attention's key range into splits from: keys per split
-    /// below the knee, keys per split at and above it (the knee itself), and the split ceiling;
-    /// `None` for any leaves the key range uncut.
+    /// below the knee and keys per split at and above it (the knee itself); `None` for either
+    /// leaves the key range uncut. The split ceiling is [`AttentionLimits::splits_max`].
     #[must_use]
     pub const fn with_attention_splits(
         self,
         keys_per_split: Option<u32>,
         keys_per_split_at_scale: Option<u32>,
-        splits_max: Option<u32>,
     ) -> Self {
         Self {
             attention_keys_per_split: keys_per_split,
             attention_keys_per_split_at_scale: keys_per_split_at_scale,
-            attention_splits_max: splits_max,
             ..self
         }
     }
@@ -847,6 +942,7 @@ impl Executes {
             activation: Some(limits),
             contraction: self.contraction,
             reduce: self.reduce,
+            attention: self.attention,
             wave_width: self.wave_width,
             multiprocessors: self.multiprocessors,
             stage_budget_bytes: self.stage_budget_bytes,
@@ -867,7 +963,6 @@ impl Executes {
             reduce_broadcast_cap: self.reduce_broadcast_cap,
             attention_keys_per_split: self.attention_keys_per_split,
             attention_keys_per_split_at_scale: self.attention_keys_per_split_at_scale,
-            attention_splits_max: self.attention_splits_max,
         }
     }
 
@@ -890,6 +985,10 @@ impl Executes {
                 _ => None,
             },
             reduce: match (self.reduce, other.reduce) {
+                (Some(left), Some(right)) => Some(left.intersect(right)),
+                _ => None,
+            },
+            attention: match (self.attention, other.attention) {
                 (Some(left), Some(right)) => Some(left.intersect(right)),
                 _ => None,
             },
@@ -991,10 +1090,6 @@ impl Executes {
                 (Some(left), Some(right)) if left == right => Some(left),
                 _ => None,
             },
-            attention_splits_max: match (self.attention_splits_max, other.attention_splits_max) {
-                (Some(left), Some(right)) => Some(if left < right { left } else { right }),
-                _ => None,
-            },
         }
     }
 
@@ -1061,6 +1156,53 @@ mod tests {
         static_fold_unroll_below: Some(32),
         cooperative_unroll: Some(8),
     };
+
+    const APPLE_ATTENTION: AttentionLimits = AttentionLimits {
+        threadgroup_memory_bytes: 32768,
+        context_chunk_cap: 8,
+        decode_keys_per_split: 256,
+        decode_keys_per_simdgroup: 32,
+        decode_simdgroups_max: 8,
+        rows_mma_min_query_rows: 8,
+        rows_accumulator_fragments: 32,
+        rows_vector_blocks_per_tile: 4,
+        rows_head_dims_per_simdgroup: 64,
+        rows_min_simdgroups: 2,
+        rows_keys_per_block: 128,
+        rows_keys_per_split: 1024,
+        rows_target_simdgroups: 256,
+        splits_max: 32,
+    };
+
+    #[test]
+    fn executes_attention_facts_default_to_none_and_separate_identity() {
+        assert_eq!(Executes::BASE.attention, None);
+        assert_eq!(Executes::CPU.attention, None);
+        let granted = Executes::BASE.with_attention(APPLE_ATTENTION);
+        assert_eq!(granted.attention, Some(APPLE_ATTENTION));
+        assert_ne!(Executes::BASE, granted);
+    }
+
+    #[test]
+    fn executes_attention_intersect_takes_smaller_budget_larger_floor_and_none_when_either_is_none()
+    {
+        let tight = AttentionLimits {
+            threadgroup_memory_bytes: 16384,
+            rows_mma_min_query_rows: 16,
+            splits_max: 16,
+            ..APPLE_ATTENTION
+        };
+
+        let both = Executes::BASE
+            .with_attention(APPLE_ATTENTION)
+            .intersect(Executes::BASE.with_attention(tight));
+        let one = Executes::BASE
+            .with_attention(APPLE_ATTENTION)
+            .intersect(Executes::BASE);
+
+        assert_eq!(both.attention, Some(tight));
+        assert_eq!(one.attention, None);
+    }
 
     #[test]
     fn executes_reduce_facts_default_to_none_and_separate_identity() {

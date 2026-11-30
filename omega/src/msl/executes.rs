@@ -1,4 +1,4 @@
-use proxima_tensor::{Executes, Form, ReduceLimits};
+use proxima_tensor::{AttentionLimits, Executes, Form, ReduceLimits};
 
 use super::EmitKnobs;
 use super::dialect::Msl;
@@ -7,6 +7,25 @@ use crate::render::hardware_facts;
 
 #[cfg(feature = "metal-tiled-gemm")]
 use super::with_contraction_grants;
+
+/// The attention geometry Metal states, from the build-time `sized` constants; every Metal call
+/// site of the shared geometry helpers passes this one value.
+pub(crate) const METAL_ATTENTION: AttentionLimits = AttentionLimits {
+    threadgroup_memory_bytes: crate::sized::CACHED_ATTENTION_THREADGROUP_MEMORY_BYTES,
+    context_chunk_cap: crate::sized::ATTENTION_CONTEXT_CHUNK_CAP,
+    decode_keys_per_split: crate::sized::ATTENTION_SPLIT_KEYS_PER_SPLIT_DECODE,
+    decode_keys_per_simdgroup: crate::sized::ATTENTION_DECODE_KEYS_PER_SIMDGROUP,
+    decode_simdgroups_max: crate::sized::ATTENTION_DECODE_SIMDGROUPS_MAX,
+    rows_mma_min_query_rows: crate::sized::ATTENTION_ROWS_MMA_MIN_QUERY_ROWS,
+    rows_accumulator_fragments: crate::sized::ATTENTION_ROWS_ACCUMULATOR_FRAGMENTS,
+    rows_vector_blocks_per_tile: crate::sized::ATTENTION_ROWS_VECTOR_BLOCKS_PER_TILE,
+    rows_head_dims_per_simdgroup: crate::sized::ATTENTION_ROWS_HEAD_DIMS_PER_SIMDGROUP,
+    rows_min_simdgroups: crate::sized::ATTENTION_ROWS_MIN_SIMDGROUPS,
+    rows_keys_per_block: crate::sized::ATTENTION_ROWS_KEYS_PER_BLOCK,
+    rows_keys_per_split: crate::sized::ATTENTION_ROWS_KEYS_PER_SPLIT,
+    rows_target_simdgroups: crate::sized::ATTENTION_ROWS_TARGET_SIMDGROUPS,
+    splits_max: crate::sized::ATTENTION_SPLIT_MAX,
+};
 
 /// One lane per four reduced elements, held between a simdgroup and the build-time caps.
 #[cfg(feature = "metal-wide-cooperative-reduce")]
@@ -68,6 +87,7 @@ pub fn executes_for(knobs: &EmitKnobs) -> Executes {
             static_fold_unroll_below: Some(crate::sized::COOPERATIVE_SERIAL_BELOW_LEN),
             cooperative_unroll: Some(crate::sized::COOPERATIVE_REDUCE_UNROLL),
         })
+        .with_attention(METAL_ATTENTION)
         .with_wave_width(u32::try_from(crate::sized::SIMD_WIDTH).ok())
         .with_stage_budget_bytes(Some(
             crate::sized::PACKED_ROW_LEVEL_STAGE_BUDGET_BYTES as u64,
@@ -85,7 +105,6 @@ pub fn executes_for(knobs: &EmitKnobs) -> Executes {
         .with_attention_splits(
             u32::try_from(crate::sized::ATTENTION_SPLIT_KEYS_PER_SPLIT).ok(),
             u32::try_from(crate::sized::ATTENTION_SPLIT_KEYS_PER_SPLIT_AT_SCALE).ok(),
-            u32::try_from(crate::sized::ATTENTION_SPLIT_MAX).ok(),
         )
         .with_elementwise_coordinate_bytes(Some(4))
         .with_elementwise_reciprocal_window(
@@ -120,6 +139,69 @@ mod tests {
 
     use super::*;
     use crate::msl::layout_render::{SCALAR_SPELLINGS, WORD};
+
+    #[test]
+    fn metal_attention_fact_equals_the_sized_constants_field_by_field() {
+        let granted = executes();
+
+        let limits = granted
+            .attention
+            .expect("metal states its attention geometry");
+
+        assert_eq!(
+            limits.threadgroup_memory_bytes,
+            crate::sized::CACHED_ATTENTION_THREADGROUP_MEMORY_BYTES
+        );
+        assert_eq!(
+            limits.context_chunk_cap,
+            crate::sized::ATTENTION_CONTEXT_CHUNK_CAP
+        );
+        assert_eq!(
+            limits.decode_keys_per_split,
+            crate::sized::ATTENTION_SPLIT_KEYS_PER_SPLIT_DECODE
+        );
+        assert_eq!(
+            limits.decode_keys_per_simdgroup,
+            crate::sized::ATTENTION_DECODE_KEYS_PER_SIMDGROUP
+        );
+        assert_eq!(
+            limits.decode_simdgroups_max,
+            crate::sized::ATTENTION_DECODE_SIMDGROUPS_MAX
+        );
+        assert_eq!(
+            limits.rows_mma_min_query_rows,
+            crate::sized::ATTENTION_ROWS_MMA_MIN_QUERY_ROWS
+        );
+        assert_eq!(
+            limits.rows_accumulator_fragments,
+            crate::sized::ATTENTION_ROWS_ACCUMULATOR_FRAGMENTS
+        );
+        assert_eq!(
+            limits.rows_vector_blocks_per_tile,
+            crate::sized::ATTENTION_ROWS_VECTOR_BLOCKS_PER_TILE
+        );
+        assert_eq!(
+            limits.rows_head_dims_per_simdgroup,
+            crate::sized::ATTENTION_ROWS_HEAD_DIMS_PER_SIMDGROUP
+        );
+        assert_eq!(
+            limits.rows_min_simdgroups,
+            crate::sized::ATTENTION_ROWS_MIN_SIMDGROUPS
+        );
+        assert_eq!(
+            limits.rows_keys_per_block,
+            crate::sized::ATTENTION_ROWS_KEYS_PER_BLOCK
+        );
+        assert_eq!(
+            limits.rows_keys_per_split,
+            crate::sized::ATTENTION_ROWS_KEYS_PER_SPLIT
+        );
+        assert_eq!(
+            limits.rows_target_simdgroups,
+            crate::sized::ATTENTION_ROWS_TARGET_SIMDGROUPS
+        );
+        assert_eq!(limits.splits_max, crate::sized::ATTENTION_SPLIT_MAX);
+    }
 
     #[test]
     fn metal_packed_row_geometry_facts_follow_the_knobs_the_plan_renders_under() {

@@ -2,6 +2,7 @@
 use super::cached_attention_flash_tiled::{FLASH_SIMDGROUPS, flash_admission};
 use super::dialect::Msl;
 use super::*;
+use crate::attention_geometry as geometry;
 use crate::render::{self, Dialect, HardwareScalar};
 use alloc::borrow::Cow;
 use proxima_numeric::block_layout::BlockLayout;
@@ -2664,6 +2665,11 @@ fn row_tiled_entry_name(
     ))
 }
 
+#[must_use]
+pub(crate) fn effective_context_chunk_cap(query_groups: u64, head_dim: u64) -> u64 {
+    geometry::effective_context_chunk_cap(&METAL_ATTENTION, query_groups, head_dim)
+}
+
 /// [`CachedAttentionForm`] of `kind`, or `None` when `kind` is not a
 /// `CachedAttention` op. The ninth operand exists exactly when the operand
 /// count is one past the base layout (8, or 11 with the partial-rotary pass
@@ -3032,9 +3038,7 @@ fn decode_split_form(kind: &BoundOpKind, policy: NumericPolicy) -> Option<Cached
 #[cfg(feature = "metal-attn-split-decode")]
 #[must_use]
 pub(crate) fn decode_splits_for(context_capacity: u64) -> u64 {
-    context_capacity
-        .div_ceil(crate::sized::ATTENTION_SPLIT_KEYS_PER_SPLIT_DECODE)
-        .clamp(1, crate::sized::ATTENTION_SPLIT_MAX)
+    geometry::decode_splits_for(&METAL_ATTENTION, context_capacity)
 }
 
 /// Simdgroups per decode-split threadgroup: the live keys one threadgroup's
@@ -3048,11 +3052,7 @@ pub(crate) fn decode_splits_for(context_capacity: u64) -> u64 {
 #[cfg(feature = "metal-attn-split-decode")]
 #[must_use]
 pub(crate) fn decode_chunks_for(context_capacity: u64, head_dim: u64) -> u64 {
-    let splits = decode_splits_for(context_capacity);
-    context_capacity
-        .div_ceil(splits)
-        .div_ceil(crate::sized::ATTENTION_DECODE_KEYS_PER_SIMDGROUP)
-        .clamp(1, decode_simdgroup_cap(head_dim))
+    geometry::decode_chunks_for(&METAL_ATTENTION, context_capacity, head_dim)
 }
 
 /// The most simdgroups one decode-split threadgroup may carry for `head_dim`:
@@ -3063,9 +3063,7 @@ pub(crate) fn decode_chunks_for(context_capacity: u64, head_dim: u64) -> u64 {
 #[cfg(feature = "metal-attn-split-decode")]
 #[must_use]
 pub(crate) fn decode_simdgroup_cap(head_dim: u64) -> u64 {
-    let bytes_per_simdgroup = 4 * (head_dim + 2);
-    let budget_cap = crate::sized::CACHED_ATTENTION_THREADGROUP_MEMORY_BYTES / bytes_per_simdgroup;
-    crate::sized::ATTENTION_DECODE_SIMDGROUPS_MAX.min(budget_cap.max(1))
+    geometry::decode_simdgroup_cap(&METAL_ATTENTION, head_dim)
 }
 
 /// Lanes that span one key's head dim in the decode split kernel:
@@ -3229,11 +3227,7 @@ pub(crate) fn row_tiled_threadgroups(
 #[cfg(feature = "metal-attn-split-rows")]
 #[must_use]
 pub(crate) fn tile_unit(query_groups: u64) -> (u64, u64) {
-    if query_groups.is_multiple_of(8) {
-        (1, query_groups / 8)
-    } else {
-        (8, query_groups)
-    }
+    geometry::tile_unit(query_groups)
 }
 
 /// Output fragments one simdgroup keeps in registers for one [`tile_unit`]:
@@ -3249,8 +3243,7 @@ pub(crate) fn tile_unit_fragments(query_groups: u64, head_dim: u64) -> u64 {
 #[cfg(feature = "metal-attn-split-rows")]
 #[must_use]
 fn tile_unit_fragments_for(query_groups: u64, head_dim: u64, simdgroups: u64) -> u64 {
-    let (_, unit_blocks) = tile_unit(query_groups);
-    (head_dim / 8 / simdgroups).max(1) * unit_blocks
+    geometry::tile_unit_fragments_for(query_groups, head_dim, simdgroups)
 }
 
 /// Threadgroup bytes of a row-tiled tile of `rows` query rows with a `block`-key
@@ -3261,7 +3254,7 @@ fn tile_unit_fragments_for(query_groups: u64, head_dim: u64, simdgroups: u64) ->
 #[cfg(feature = "metal-attn-split-rows")]
 #[must_use]
 pub(crate) fn row_tile_bytes(rows: u64, query_groups: u64, block: u64) -> u64 {
-    4 * rows * query_groups * (block + 6)
+    geometry::row_tile_bytes(rows, query_groups, block)
 }
 
 /// Floats of padding after each staged query row, so the row stride is not a
@@ -3370,28 +3363,16 @@ pub(super) fn rows_per_threadgroup_for(
     context_capacity: u64,
     simdgroups: u64,
 ) -> u64 {
-    let (unit_rows, unit_blocks) = tile_unit(query_groups);
-    let by_registers = crate::sized::ATTENTION_ROWS_ACCUMULATOR_FRAGMENTS
-        / tile_unit_fragments_for(query_groups, head_dim, simdgroups);
-    let by_memory = crate::sized::CACHED_ATTENTION_THREADGROUP_MEMORY_BYTES
-        .checked_div(row_tile_bytes(
-            unit_rows,
-            query_groups,
-            row_tiled_block(head_dim),
-        ))
-        .unwrap_or(1);
-    let by_reuse = crate::sized::ATTENTION_ROWS_VECTOR_BLOCKS_PER_TILE / unit_blocks;
-    let widest = by_registers.min(by_memory).min(by_reuse).max(1);
-    let fills_the_gpu = |units: u64| {
-        let tiles = query_rows.div_ceil(units * unit_rows);
-        kv_heads * tiles * row_tiled_splits(context_capacity, kv_heads, tiles, simdgroups)
-            >= row_tiled_target_threadgroups(simdgroups)
-    };
-    let units = (1..=widest)
-        .rev()
-        .find(|units| fills_the_gpu(*units))
-        .unwrap_or(1);
-    units * unit_rows
+    geometry::rows_per_threadgroup_for(
+        &executes(),
+        query_rows,
+        kv_heads,
+        query_groups,
+        head_dim,
+        context_capacity,
+        simdgroups,
+    )
+    .unwrap_or(1)
 }
 
 /// Simdgroups per row-tiled threadgroup: `head_dim` over
@@ -3402,10 +3383,7 @@ pub(super) fn rows_per_threadgroup_for(
 #[cfg(feature = "metal-attn-split-rows")]
 #[must_use]
 pub(crate) fn row_tiled_simdgroups(head_dim: u64) -> u64 {
-    head_dim
-        .checked_div(crate::sized::ATTENTION_ROWS_HEAD_DIMS_PER_SIMDGROUP)
-        .unwrap_or(1)
-        .clamp(crate::sized::ATTENTION_ROWS_MIN_SIMDGROUPS.min(8), 8)
+    geometry::row_tiled_simdgroups(&METAL_ATTENTION, head_dim)
 }
 
 /// Keys per staged block of the row-tiled partial:
@@ -3415,7 +3393,7 @@ pub(crate) fn row_tiled_simdgroups(head_dim: u64) -> u64 {
 #[cfg(feature = "metal-attn-split-rows")]
 #[must_use]
 pub(crate) fn row_tiled_block(head_dim: u64) -> u64 {
-    crate::sized::ATTENTION_ROWS_KEYS_PER_BLOCK.min(SIMD_WIDTH * row_tiled_simdgroups(head_dim))
+    geometry::row_tiled_block(&METAL_ATTENTION, crate::sized::SIMD_WIDTH, head_dim)
 }
 
 /// Threadgroups the row-tiled kernel fills the GPU with:
@@ -3425,8 +3403,9 @@ pub(crate) fn row_tiled_block(head_dim: u64) -> u64 {
 /// what the measured optimum held constant across head dims.
 #[cfg(feature = "metal-attn-split-rows")]
 #[must_use]
+#[cfg(test)]
 pub(crate) fn row_tiled_target_threadgroups(simdgroups: u64) -> u64 {
-    crate::sized::ATTENTION_ROWS_TARGET_SIMDGROUPS.div_ceil(simdgroups.max(1))
+    geometry::row_tiled_target_threadgroups(&METAL_ATTENTION, simdgroups)
 }
 
 /// Splits of the key range per row-tiled threadgroup column: one per
@@ -3443,12 +3422,13 @@ pub(crate) fn row_tiled_splits(
     row_tiles: u64,
     simdgroups: u64,
 ) -> u64 {
-    let by_keys = context_capacity.div_ceil(crate::sized::ATTENTION_ROWS_KEYS_PER_SPLIT);
-    let by_occupancy =
-        row_tiled_target_threadgroups(simdgroups).div_ceil((kv_heads * row_tiles).max(1));
-    by_keys
-        .min(by_occupancy)
-        .clamp(1, crate::sized::ATTENTION_SPLIT_MAX)
+    geometry::row_tiled_splits(
+        &METAL_ATTENTION,
+        context_capacity,
+        kv_heads,
+        row_tiles,
+        simdgroups,
+    )
 }
 
 /// The live split count the merge kernel reads back: the decode and row-tiled

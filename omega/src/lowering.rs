@@ -1,6 +1,8 @@
 use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
 
+use crate::attention_geometry::effective_context_chunk_cap;
+
 use proxima_numeric::DType;
 use proxima_numeric::block_layout::BlockLayout;
 pub use proxima_numeric::codec::Codec;
@@ -374,13 +376,19 @@ fn attention_per_query_head_grid(op: &BoundOp, executes: &Executes) -> bool {
             let below_knee = executes
                 .attention_keys_per_split_at_scale
                 .is_some_and(|knee| *cached_key_rows + *new_key_rows < u64::from(knee));
-            let shared_width = *query_groups
-                * effective_context_chunk_cap(*query_groups, *head_dim)
-                * crate::sized::SIMD_WIDTH;
-            below_knee
-                || executes
-                    .attention_group_threads_max
-                    .is_some_and(|limit| shared_width > u64::from(limit))
+            let width_limited =
+                executes
+                    .attention
+                    .zip(executes.wave_width)
+                    .is_some_and(|(limits, wave_width)| {
+                        let shared_width = *query_groups
+                            * effective_context_chunk_cap(&limits, *query_groups, *head_dim)
+                            * u64::from(wave_width);
+                        executes
+                            .attention_group_threads_max
+                            .is_some_and(|limit| shared_width > u64::from(limit))
+                    });
+            below_knee || width_limited
         }
         _ => false,
     }
@@ -388,7 +396,7 @@ fn attention_per_query_head_grid(op: &BoundOp, executes: &Executes) -> bool {
 
 /// How many splits a cached attention's key range (`cached_key_rows + new_key_rows`, both bound
 /// extents) is cut into, from the device's [`Executes::attention_keys_per_split`],
-/// [`Executes::attention_keys_per_split_at_scale`] and [`Executes::attention_splits_max`]: keys per
+/// [`Executes::attention_keys_per_split_at_scale`] and `AttentionLimits::splits_max` (via [`Executes::attention`]): keys per
 /// split rounded up, clamped to `1..=max`, with the small divisor below the at-scale knee. `Some(1)`
 /// when `policy` does not admit `ContextSplitMerge`; `None` for any other op or a device stating
 /// any of the three facts as `None`.
@@ -403,24 +411,13 @@ fn attention_splits(op: &BoundOp, policy: NumericPolicy, executes: &Executes) ->
     };
     let small = u64::from(executes.attention_keys_per_split?);
     let at_scale = u64::from(executes.attention_keys_per_split_at_scale?);
-    let max = u64::from(executes.attention_splits_max?).max(1);
+    let max = executes.attention?.splits_max.max(1);
     if admit(policy, NumericRewrite::ContextSplitMerge).is_err() {
         return Some(1);
     }
     let keys = *cached_key_rows + *new_key_rows;
     let keys_per_split = if keys < at_scale { small } else { at_scale };
     u32::try_from(keys.div_ceil(keys_per_split.max(1)).clamp(1, max)).ok()
-}
-
-/// The PLAN-TIME chunk cap a single-range dynamic cached attention may declare: the build-time
-/// `ATTENTION_CONTEXT_CHUNK_CAP` clamped per shape to what the threadgroup-memory budget admits
-/// (`4 * query_groups * (head_dim + 2)` bytes per chunk), since an over-budget declaration fails
-/// pipeline compilation rather than degrading. Every dispatch width, cache key and scratch
-/// declaration must read this, not the raw constant.
-pub(crate) fn effective_context_chunk_cap(query_groups: u64, head_dim: u64) -> u64 {
-    let bytes_per_chunk = 4 * query_groups.max(1) * (head_dim + 2);
-    let budget_cap = crate::sized::CACHED_ATTENTION_THREADGROUP_MEMORY_BYTES / bytes_per_chunk;
-    crate::sized::ATTENTION_CONTEXT_CHUNK_CAP.min(budget_cap.max(1))
 }
 
 /// Whether `layout` reads element `gid` at `base + gid`: a non-negative base and strides that are
@@ -1166,13 +1163,19 @@ pub(crate) fn is_plain_product_reduce(
 pub(crate) mod tests {
     use proxima_numeric::{NumericPolicy, NumericRewrite, admit};
 
-    use proxima_tensor::Executes;
+    use proxima_tensor::{AttentionLimits, Executes};
 
     use super::{k_split_for, lower};
+    use crate::msl::METAL_ATTENTION;
     use crate::msl::attn_golden_tests::attention_op;
 
     fn split_facts() -> Executes {
-        Executes::BASE.with_attention_splits(Some(16), Some(128), Some(32))
+        Executes::BASE
+            .with_attention(AttentionLimits {
+                splits_max: 32,
+                ..METAL_ATTENTION
+            })
+            .with_attention_splits(Some(16), Some(128))
     }
 
     #[proxima::test]
@@ -1218,6 +1221,16 @@ pub(crate) mod tests {
         let mut ops = vec![attention_op(9, 4, 128, 0, 4141, i64::MIN)];
 
         lower(&mut ops, NumericPolicy::llama_relaxed(), &Executes::BASE);
+
+        assert_eq!(ops[0].attention_splits, None);
+    }
+
+    #[test]
+    fn attention_splits_are_none_when_the_device_states_no_split_ceiling() {
+        let mut ops = vec![attention_op(9, 4, 128, 0, 4141, i64::MIN)];
+        let facts = Executes::BASE.with_attention_splits(Some(16), Some(128));
+
+        lower(&mut ops, NumericPolicy::llama_relaxed(), &facts);
 
         assert_eq!(ops[0].attention_splits, None);
     }
