@@ -1,6 +1,6 @@
 use super::dialect::Msl;
 use super::*;
-use crate::render;
+use crate::render::{self, Dialect};
 #[cfg(feature = "metal-tiled-gemm")]
 use proxima_numeric::float_layout::FloatLayout;
 
@@ -2996,37 +2996,24 @@ pub(super) fn push_cooperative_reduce_body(
                 element_type,
             );
         }
-        for (index, gather_slot) in gather_slots.iter().copied().enumerate().take(operand_count) {
-            source.push_str(&format!(
-                "    long stride{index} = u.operand_strides[{index}][{reduce_dim}];\n"
-            ));
-            source.push_str(&format!("    long off{index} = u.operand_base[{index}];\n"));
-            for dim in 0..rank {
-                if dim == reduce_dim {
-                    continue;
-                }
-                source.push_str(&format!(
-                    "    off{index} += full_coord[{dim}] * u.operand_strides[{index}][{dim}];\n"
-                ));
-            }
-            if let Some(slot) = gather_slot {
-                push_cooperative_gather_fetch(
-                    source,
-                    index,
-                    slot,
-                    rank,
-                    "full_coord",
-                    &format!("off{index}"),
-                );
-            }
-            source.push_str(&format!("    off{index} += (long)lane * stride{index};\n"));
-            // 32-bit walk is safe: lower proved every operand's reach fits before setting reduce_unit_stride
-            source.push_str(&format!("    int walk{index} = (int)off{index};\n"));
-            source.push_str(&format!(
-                "    int advance{index} = (int)(stride{index} * {width});\n"
-            ));
-        }
+        let lane_step = width.to_string();
         if let Some(unroll) = reduce_unroll {
+            for (index, gather_slot) in gather_slots.iter().copied().enumerate().take(operand_count)
+            {
+                let base = Msl
+                    .unit_walk_base(
+                        resolved,
+                        index,
+                        gather_slot,
+                        ("lane", &lane_step),
+                        "full_coord",
+                        "    ",
+                    )
+                    .ok_or(EmitError::MslLayoutRefused {
+                        refusal: render::Refusal::NoSpelling("unit walk base"),
+                    })?;
+                source.push_str(&base);
+            }
             push_batched_accumulate_loop(
                 source,
                 resolved,
@@ -3037,31 +3024,21 @@ pub(super) fn push_cooperative_reduce_body(
                 operand_count,
             );
         } else {
-            source.push_str(&format!(
-                "    for (int r = (int)lane; r < (int)u.reduction_total; r += {width}) {{\n"
-            ));
-            source.push_str(&format!(
-                "        {element_type} scratch[{}];\n",
-                operand_count.max(1)
-            ));
-            for (index, &codec) in quantized.iter().enumerate() {
-                source.push_str(&format!(
-                    "        scratch[{index}] = {};\n",
-                    operand_read(quantized, index, &format!("walk{index}"), codec)
-                ));
-            }
-            let value_expr =
-                push_body_steps(source, resolved.element_body(), "        ", element_type);
-            source.push_str(&format!("        {element_type} value = {value_expr};\n"));
-            let combine_expr = scalar_op_expr(reduce_op, &["accumulator", "value"]);
-            source.push_str(&format!(
-                "        accumulator = seeded ? {combine_expr} : value;\n"
-            ));
-            source.push_str("        seeded = true;\n");
-            for index in 0..operand_count {
-                source.push_str(&format!("        walk{index} += advance{index};\n"));
-            }
-            source.push_str("    }\n");
+            let lanes = u32::try_from(width).map_err(|_| EmitError::GridExceedsThreadIndex {
+                node: resolved.node,
+                threads: width,
+                limit: u64::from(u32::MAX),
+            })?;
+            render::lane_loop(
+                &Msl,
+                source,
+                resolved,
+                (element_type, "    "),
+                lanes,
+                ("lane", &lane_step),
+                ("full_coord", ""),
+            )
+            .map_err(|refusal| EmitError::MslLayoutRefused { refusal })?;
         }
         push_cooperative_reduce_tail(
             source,

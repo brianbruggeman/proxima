@@ -11,7 +11,7 @@ use alloc::format;
 use alloc::string::String;
 
 use proxima_numeric::DType;
-use proxima_tensor::{BoundOp, ComposedBody, ReduceInit, ScalarOp};
+use proxima_tensor::{BoundOp, BoundOpKind, ComposedBody, ReduceInit, ScalarOp};
 
 use crate::cuda::target::Target;
 use crate::cuda::{
@@ -327,12 +327,16 @@ impl Dialect for Cuda {
 
     fn unit_walk_base(
         &self,
+        resolved: &BoundOp,
         position: usize,
         gather: Option<usize>,
-        output_axes: &[u16],
+        _walk: (&str, &str),
         coordinate: &str,
         indent: &str,
     ) -> Option<String> {
+        let BoundOpKind::Reduce { output_axes, .. } = &resolved.kind else {
+            return None;
+        };
         if gather.is_some() {
             return None;
         }

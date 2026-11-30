@@ -147,9 +147,9 @@ pub fn lane_loop<D: Dialect>(
     (start, step): (&str, &str),
     coordinate: (&str, &str),
 ) -> Result<(), Refusal> {
-    let BoundOpKind::Reduce { output_axes, .. } = &resolved.kind else {
+    if !matches!(resolved.kind, BoundOpKind::Reduce { .. }) {
         return Err(Refusal::NotAReduce);
-    };
+    }
     let quantized: Vec<Option<Codec>> = resolved.operand_formats().collect();
     let unit_walk = resolved
         .reduce_unit_stride
@@ -159,7 +159,14 @@ pub fn lane_loop<D: Dialect>(
                 .into_iter()
                 .enumerate()
                 .map(|(position, gather)| {
-                    dialect.unit_walk_base(position, gather, output_axes, coordinate.0, indent)
+                    dialect.unit_walk_base(
+                        resolved,
+                        position,
+                        gather,
+                        (start, step),
+                        coordinate.0,
+                        indent,
+                    )
                 })
                 .collect::<Option<String>>()?;
             Some((head, bases))
@@ -232,9 +239,11 @@ fn push_fold_step<D: Dialect>(
     };
     let slots = gather_slots(resolved);
     for (position, slot) in slots.iter().enumerate() {
-        let offset = format!("off{position}");
+        let cursor = unit.then(|| dialect.unit_walk_cursor(position)).flatten();
+        let offset = cursor.clone().unwrap_or_else(|| format!("off{position}"));
         match dialect.fold_offset(resolved, quantized, position, output_axes, body_indent) {
             Some(text) => source.push_str(&text),
+            None if cursor.is_some() => {}
             None if unit => {
                 let text = unit_dim
                     .and_then(|dim| {
@@ -257,14 +266,14 @@ fn push_fold_step<D: Dialect>(
                 }
             }
         }
-        if let Some(slot) = slot {
+        if let Some(slot) = slot.filter(|_| !unit) {
             let base = hoisted
                 .then(|| dialect.hoisted_gather_base(position, &offset, body_indent))
                 .flatten();
             source.push_str(&match base {
                 Some(text) => text,
                 None => dialect
-                    .gather_fetch(position, *slot, rank, "full_coord", &offset)
+                    .gather_fetch(position, slot, rank, "full_coord", &offset)
                     .ok_or(Refusal::NoSpelling("gather fetch"))?,
             });
         }
@@ -274,7 +283,10 @@ fn push_fold_step<D: Dialect>(
         .ok_or(Refusal::NoSpelling("array"))?;
     source.push_str(&format!("{body_indent}{scratch}\n"));
     for position in 0..operand_count {
-        let offset = format!("off{position}");
+        let offset = unit
+            .then(|| dialect.unit_walk_cursor(position))
+            .flatten()
+            .unwrap_or_else(|| format!("off{position}"));
         if let Some(setup) = dialect.operand_setup(quantized, position, &offset, body_indent) {
             source.push_str(&setup);
         }
@@ -298,6 +310,11 @@ fn push_fold_step<D: Dialect>(
         dialect.select("seeded", &combine, "value")
     ));
     source.push_str(&format!("{body_indent}seeded = true;\n"));
+    for position in (0..operand_count).filter(|_| unit) {
+        if let Some(text) = dialect.unit_walk_advance(position, body_indent) {
+            source.push_str(&text);
+        }
+    }
     Ok(())
 }
 

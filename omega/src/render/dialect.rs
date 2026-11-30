@@ -207,16 +207,18 @@ pub trait Dialect {
     ) -> Option<String> {
         None
     }
-    /// The statements, indented by `indent` and newline terminated, that declare operand
-    /// `position`'s row base `off_base{position}`: its uniform base plus the stride of each of
-    /// `output_axes` at the output coordinate held in `coordinate`, computed once before a
-    /// unit-stride walk ([`crate::render::lane_loop`]); `gather` is the operand's gather slot, and
-    /// `None` is returned when the dialect spells no such walk or none for a gathered operand.
+    /// The statements, indented by `indent` and newline terminated, that prepare operand
+    /// `position` for a unit-stride walk ([`crate::render::lane_loop`]) of `resolved` before its
+    /// loop: the row base at the output coordinate held in `coordinate`, with the fetch of
+    /// `gather` (the operand's gather slot) folded in, so the loop body fetches nothing. `walk` is
+    /// the loop's `(start, step)`; `None` is returned when the dialect spells no such walk or none
+    /// for a gathered operand.
     fn unit_walk_base(
         &self,
+        _resolved: &BoundOp,
         _position: usize,
         _gather: Option<usize>,
-        _output_axes: &[u16],
+        _walk: (&str, &str),
         _coordinate: &str,
         _indent: &str,
     ) -> Option<String> {
@@ -246,6 +248,18 @@ pub trait Dialect {
         _offset: &str,
         _indent: &str,
     ) -> Option<String> {
+        None
+    }
+    /// The variable operand `position` is read through under a unit-stride walk that advances a
+    /// cursor each step ([`Dialect::unit_walk_advance`]) instead of setting an offset from the
+    /// counter ([`Dialect::unit_walk_offset`]); `None` when the walk keeps no cursor.
+    fn unit_walk_cursor(&self, _position: usize) -> Option<String> {
+        None
+    }
+    /// The statement, indented by `indent` and newline terminated, that steps operand
+    /// `position`'s [`Dialect::unit_walk_cursor`] to the next iteration, at the tail of the loop
+    /// body; `None` when the walk keeps no cursor.
+    fn unit_walk_advance(&self, _position: usize, _indent: &str) -> Option<String> {
         None
     }
     /// The statements, indented by `indent` and newline terminated, that merge the `value` of each

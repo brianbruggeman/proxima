@@ -11,14 +11,14 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 use proxima_numeric::DType;
-use proxima_tensor::{BoundOperand, ComposedBody, ReduceInit, ScalarOp};
+use proxima_tensor::{BoundOp, BoundOpKind, BoundOperand, ComposedBody, ReduceInit, ScalarOp};
 
 use super::layout_render::{SCALAR_SPELLINGS, WORD};
 use super::{
     FULL_UNROLL, kernel_entry_with_bindings, operand_aliases, operand_read, push_body_steps,
-    push_epilogue_body_steps, push_gather_fetch,
+    push_cooperative_gather_fetch, push_epilogue_body_steps, push_gather_fetch,
 };
-use crate::lowering::Codec;
+use crate::lowering::{Codec, reduction_dims};
 use crate::render::{Dialect, HardwareScalar, Intrinsic, accumulator_row};
 
 /// The Metal dialect.
@@ -311,6 +311,69 @@ impl Dialect for Msl {
         Some(format!(
             "for ({index} {counter} = 0; {counter} < {bound}; {counter}++) {{"
         ))
+    }
+
+    fn unit_walk_base(
+        &self,
+        resolved: &BoundOp,
+        position: usize,
+        gather: Option<usize>,
+        (start, step): (&str, &str),
+        coordinate: &str,
+        indent: &str,
+    ) -> Option<String> {
+        let BoundOpKind::Reduce { output_axes, .. } = &resolved.kind else {
+            return None;
+        };
+        let reduce_dim = usize::from(*reduction_dims(resolved, output_axes).first()?);
+        let rank = resolved.extents.len();
+        let mut source = format!(
+            "{indent}long stride{position} = u.operand_strides[{position}][{reduce_dim}];\n\
+             {indent}long off{position} = u.operand_base[{position}];\n"
+        );
+        for dim in (0..rank).filter(|dim| *dim != reduce_dim) {
+            source.push_str(&format!(
+                "{indent}off{position} += {coordinate}[{dim}] * u.operand_strides[{position}][{dim}];\n"
+            ));
+        }
+        if let Some(slot) = gather {
+            push_cooperative_gather_fetch(
+                &mut source,
+                position,
+                slot,
+                rank,
+                coordinate,
+                &format!("off{position}"),
+            );
+        }
+        // 32-bit walk is safe: lower proved every operand's reach fits before setting reduce_unit_stride
+        source.push_str(&format!(
+            "{indent}off{position} += (long){start} * stride{position};\n\
+             {indent}int walk{position} = (int)off{position};\n\
+             {indent}int advance{position} = (int)(stride{position} * {step});\n"
+        ));
+        Some(source)
+    }
+
+    fn unit_walk_loop(
+        &self,
+        counter: &str,
+        bound: &str,
+        start: &str,
+        step: &str,
+        _indent: &str,
+    ) -> Option<String> {
+        Some(format!(
+            "for (int {counter} = (int){start}; {counter} < (int){bound}; {counter} += {step}) {{"
+        ))
+    }
+
+    fn unit_walk_cursor(&self, position: usize) -> Option<String> {
+        Some(format!("walk{position}"))
+    }
+
+    fn unit_walk_advance(&self, position: usize, indent: &str) -> Option<String> {
+        Some(format!("{indent}walk{position} += advance{position};\n"))
     }
 
     fn index_literal(&self, value: u64) -> Option<String> {
