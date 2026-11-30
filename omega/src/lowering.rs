@@ -21,6 +21,7 @@ use proxima_tensor::{
 };
 
 use crate::msl::Q4K_BLOCK_ELEMENTS;
+use crate::msl::cached_attention_per_query_head_grid;
 use crate::msl::layout_render::{hardware_stage_type, hardware_type, one_element_float_layout};
 
 pub(crate) mod token_split;
@@ -197,6 +198,7 @@ pub fn lower(ops: &mut [BoundOp], policy: NumericPolicy, executes: &Executes) {
         op.activation_rows_per_fold = executes
             .activation_rows_per_fold
             .and_then(|limit| packed_row_activation_rows(op, limit, executes.contraction));
+        op.attention_per_query_head_grid = attention_per_query_head_grid(op);
         op.contraction_form = contraction_slot(op)
             .and_then(|slot| unit_batched_product_contraction(op, slot))
             .map(|facts| contraction_form(&facts, executes));
@@ -206,6 +208,24 @@ pub fn lower(ops: &mut [BoundOp], policy: NumericPolicy, executes: &Executes) {
         op.packed_row_k_split_rows = k_split_rows;
         op.packed_row_lane_run_bytes = lane_run_bytes;
         write_elementwise_plan(op, executes);
+    }
+}
+
+/// Whether a cached attention launches one threadgroup per query head; `false` for any other op.
+fn attention_per_query_head_grid(op: &BoundOp) -> bool {
+    match &op.kind {
+        BoundOpKind::CachedAttention {
+            query_groups,
+            head_dim,
+            cached_key_rows,
+            new_key_rows,
+            ..
+        } => cached_attention_per_query_head_grid(
+            *query_groups,
+            *head_dim,
+            *cached_key_rows + *new_key_rows,
+        ),
+        _ => false,
     }
 }
 

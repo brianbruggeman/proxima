@@ -7507,6 +7507,8 @@ fn per_query_head_grid_narrows_threadgroup_width_without_changing_total_threads(
     *cached_key_rows = 0;
     *new_key_rows = 256;
 
+    let narrow = lowered(&narrow, NumericPolicy::bit_exact(), &EmitKnobs::default());
+    let wide = lowered(&wide, NumericPolicy::bit_exact(), &EmitKnobs::default());
     let quantized: Vec<Option<Codec>> = Vec::new();
     let narrow_width = tiled_gemm_threadgroup_width(
         &narrow,
@@ -7550,6 +7552,57 @@ fn per_query_head_grid_narrows_threadgroup_width_without_changing_total_threads(
         "total dispatched threads must be identical across the knee -- only the \
          threadgroup width narrows, never grid_threads' own total: narrow={narrow_threads} \
          wide={wide_threads}"
+    );
+}
+
+/// Past the knee the shared form launches `query_groups * cap * 32` lanes in one threadgroup; at
+/// 8 query groups and head_dim 128 that is 1024, wider than the 576 the pipeline reports, so
+/// `lower` keeps the per-query-head grid there and the width stays `cap * 32`. Four groups
+/// (512 lanes) is the control that fits and keeps the shared form.
+#[test]
+fn lowering_keeps_the_per_query_head_grid_past_the_knee_when_the_shared_width_exceeds_the_limit() {
+    let policy = NumericPolicy::bit_exact();
+    let knobs = EmitKnobs::default();
+    let quantized: Vec<Option<Codec>> = Vec::new();
+    let widths = [(4_u64, false), (8, true)].map(|(groups, per_query_head)| {
+        let mut op = cached_attention_op_dynamic(0, 160);
+        let BoundOpKind::CachedAttention {
+            head_dim,
+            rotary_dim,
+            query_groups,
+            ..
+        } = &mut op.kind
+        else {
+            unreachable!("cached_attention_op_dynamic always returns a CachedAttention kind");
+        };
+        *head_dim = 128;
+        *rotary_dim = 128;
+        *query_groups = groups;
+        let op = lowered(&op, policy, &knobs);
+        assert_eq!(
+            op.attention_per_query_head_grid, per_query_head,
+            "query_groups {groups} at 160 keys"
+        );
+        let width = tiled_gemm_threadgroup_width(&op, &quantized, policy, &knobs)
+            .expect("a CachedAttention op always has a threadgroup width");
+        assert!(
+            width <= crate::sized::CACHED_ATTENTION_GROUP_WIDTH_LIMIT,
+            "query_groups {groups}: width {width} is past the limit one pipeline can run"
+        );
+        let entry = emit(&op, policy)
+            .expect("the single-range form renders")
+            .entry;
+        assert!(
+            entry.ends_with(&format!("_qh{}", u8::from(per_query_head))),
+            "query_groups {groups}: entry {entry} must name the lowered grid"
+        );
+        width
+    });
+    let lanes = effective_context_chunk_cap(4, 128) * crate::sized::SIMD_WIDTH;
+    assert_eq!(
+        widths,
+        [4 * lanes, lanes],
+        "shared form at 4 groups, per-query-head at 8"
     );
 }
 

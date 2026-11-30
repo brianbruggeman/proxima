@@ -653,10 +653,7 @@ pub(super) fn render_cached_attention_with_mma_selection(
     // `entry_name` names this decision (`_qh{0|1}`) precisely because it
     // changes the text below -- the compiled `kv-capacity-bucket` extent
     // still never appears in the text ITSELF, only this boolean does.
-    let per_query_head_grid = cached_attention_per_query_head_grid(
-        single_range_dynamic,
-        *cached_key_rows + *new_key_rows,
-    );
+    let per_query_head_grid = single_range_dynamic && resolved.attention_per_query_head_grid;
     if single_range_dynamic {
         let grid_splits = if merge_needed {
             crate::sized::ATTENTION_SPLIT_MAX

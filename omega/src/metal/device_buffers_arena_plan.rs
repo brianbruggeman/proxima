@@ -2492,9 +2492,21 @@ impl Plan {
         ) else {
             return Ok(false);
         };
+        let patches = self.lowered_patches(patches);
         apply_refit(self, patches, next_shapes)?;
         self.bound_symbols = symbols.to_vec();
         Ok(true)
+    }
+
+    /// `patches` after [`crate::lowering::lower`] under this plan's own facts: a patched op carries
+    /// a new key extent, which every decision `lower` wrote from the old one (the attention grid)
+    /// must be rewritten against.
+    fn lowered_patches(&self, patches: Vec<(usize, BoundOp)>) -> Vec<(usize, BoundOp)> {
+        let policy =
+            crate::bind_plan::binding_policy(self.rebind.numeric_policy, &self.rebind.facts);
+        let (positions, mut ops): (Vec<usize>, Vec<BoundOp>) = patches.into_iter().unzip();
+        crate::lowering::lower(&mut ops, policy, &self.rebind.facts);
+        positions.into_iter().zip(ops).collect()
     }
 
     /// Overrides this plan's [`DispatchType`] from [`DispatchType::default`]

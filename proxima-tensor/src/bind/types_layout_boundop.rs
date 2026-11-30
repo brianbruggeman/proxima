@@ -246,6 +246,14 @@ pub struct BoundOp {
     /// not a two-operand reduce with one packed operand, or the device states no limit (or
     /// `lower` has not run). Written by `lower`; stale if `extents` change after `lower` ran.
     pub activation_rows_per_fold: Option<u32>,
+    /// Whether a single-range cached attention launches one threadgroup per query head
+    /// (`query_groups` becomes a threadgroup-count factor) instead of one per kv head with every
+    /// query head of the group inside it: `true` below the split-at-scale key count, and at any
+    /// key count when the shared form's `query_groups * chunk cap * 32` lanes would exceed the
+    /// width limit one pipeline can run. Meaningless unless the op is a cached attention. Read by
+    /// the kernel text, its cache key and the thread-group width alike. Written by `lower`; stale
+    /// if the key extents change after `lower` ran; `false` until then.
+    pub attention_per_query_head_grid: bool,
     /// How a backend executes this op's product contraction, decided from the unit-batched
     /// reading and the device's `Executes`. `None` when the op is not a two-operand product
     /// with a weight slot (or `lower` has not run). Written by `lower`; stale if `extents`
@@ -858,6 +866,7 @@ impl BoundOp {
             staged_matvec_in_group_memory: false,
             staged_matvec_per_gather_slot: false,
             activation_rows_per_fold: None,
+            attention_per_query_head_grid: false,
             contraction_form: None,
             batched_contraction_form: None,
             packed_row_k_split: None,
@@ -1335,6 +1344,7 @@ impl BoundOp {
             staged_matvec_in_group_memory: self.staged_matvec_in_group_memory,
             staged_matvec_per_gather_slot: self.staged_matvec_per_gather_slot,
             activation_rows_per_fold: self.activation_rows_per_fold,
+            attention_per_query_head_grid: self.attention_per_query_head_grid,
             contraction_form: self.contraction_form,
             batched_contraction_form: self.batched_contraction_form,
             packed_row_k_split: self.packed_row_k_split,

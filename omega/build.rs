@@ -619,6 +619,17 @@ fn emit_sizing_consts() {
         "pub const CACHED_ATTENTION_THREADGROUP_MEMORY_BYTES: u64 = {cached_attention_threadgroup_memory_bytes};\n"
     ));
 
+    let cached_attention_group_width_limit = require_multiple_of_thirty_two(
+        "cached_attention.group_width_limit",
+        require_nonzero(
+            "cached_attention.group_width_limit",
+            resolve_int(&root, "cached_attention", "group_width_limit"),
+        ),
+    );
+    out.push_str(&format!(
+        "pub const CACHED_ATTENTION_GROUP_WIDTH_LIMIT: u64 = {cached_attention_group_width_limit};\n"
+    ));
+
     let attention_block_width = require_multiple_of_thirty_two(
         "attention_block.width",
         require_nonzero(

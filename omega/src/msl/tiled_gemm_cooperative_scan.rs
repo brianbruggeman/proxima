@@ -2458,7 +2458,7 @@ pub(super) fn tiled_gemm_threadgroup_width_with_schedule(
         // factor instead (`grid_threads`' own total stays unchanged -- see
         // that function's doc) -- one query head per threadgroup rather than
         // `query_groups` of them sharing one.
-        let width = if cached_attention_per_query_head_grid(dynamic_cached_len, context_length) {
+        let width = if dynamic_cached_len && resolved.attention_per_query_head_grid {
             chunks * SIMD_WIDTH
         } else {
             *query_groups * chunks * SIMD_WIDTH

@@ -456,8 +456,7 @@ pub(super) fn entry_name_with_schedule(
                 // the shape-bounded compiled MAXIMUM chunk count
                 // (`_x{cap}`, `effective_context_chunk_cap`), never by the
                 // live capacity.
-                let per_query_head_grid =
-                    cached_attention_per_query_head_grid(true, *cached_key_rows + *new_key_rows);
+                let per_query_head_grid = resolved.attention_per_query_head_grid;
                 format!(
                     "omega_cached_attention_q{query_rows}_h{kv_heads}_g{query_groups}_d{head_dim}_s{:08x}_l{}_u{upper_token}_x{}_b{}_qh{}",
                     scale.to_bits(),
@@ -3624,11 +3623,20 @@ pub(super) fn validate_attention_split_limit(node: NodeId, max: u64) -> Result<(
 /// this trade. Not policy-gated: unlike [`cached_attention_merge_needed`],
 /// this reshapes an EXISTING dispatch rather than reassociating the online-
 /// softmax fold, so `bit_exact` renders it exactly like every other policy.
+///
+/// The decision is `lower`'s: it also holds past the knee when the shared form's
+/// `query_groups * effective_context_chunk_cap * SIMD_WIDTH` lanes exceed
+/// [`crate::sized::CACHED_ATTENTION_GROUP_WIDTH_LIMIT`], a width one pipeline cannot run (dispatch
+/// clamps it silently while the body's thread split assumes the emitted width). The kernel text,
+/// its cache key and the threadgroup width read the written [`BoundOp::attention_per_query_head_grid`].
 pub(crate) fn cached_attention_per_query_head_grid(
-    dynamic_cached_len: bool,
+    query_groups: u64,
+    head_dim: u64,
     context_length: u64,
 ) -> bool {
-    dynamic_cached_len && context_length < crate::sized::ATTENTION_SPLIT_KEYS_PER_SPLIT_AT_SCALE
+    context_length < crate::sized::ATTENTION_SPLIT_KEYS_PER_SPLIT_AT_SCALE
+        || query_groups * effective_context_chunk_cap(query_groups, head_dim) * SIMD_WIDTH
+            > crate::sized::CACHED_ATTENTION_GROUP_WIDTH_LIMIT
 }
 
 /// Removes the bracket lines of every packed accessor and drops the accessor itself when the rest

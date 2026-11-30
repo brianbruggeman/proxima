@@ -694,6 +694,15 @@ top_fraction_min_rows = 256
 # `OMEGA_CACHED_ATTENTION_THREADGROUP_MEMORY_BYTES`.
 threadgroup_memory_bytes = 32768
 
+# the widest threadgroup `render_cached_attention`'s single-range dynamic path may launch with
+# every query head of a kv head sharing one threadgroup (`query_groups * cap * 32` threads). The
+# kernel's own pipeline reports `maxTotalThreadsPerThreadgroup` 576 at head_dim 128 on Apple
+# Silicon, below the device's 1024, and dispatch clamps a wider launch silently while the body's
+# thread split assumes the emitted width, so a wider shape lowers to one query head per
+# threadgroup instead. must be a multiple of 32. override via
+# OMEGA_CACHED_ATTENTION_GROUP_WIDTH_LIMIT.
+group_width_limit = 512
+
 [packed_row_nsg]
 # `tiled_gemm_threadgroup_width`'s nsg multiplier for the packed
 # row-blocked path, shared by `metal-packed-row-nsg2` and

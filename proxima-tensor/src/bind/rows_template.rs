@@ -135,6 +135,7 @@ fn integers(bound: &BoundOp) -> Option<Vec<i128>> {
 fn skeleton(bound: &BoundOp) -> Option<BoundOp> {
     let mut copy = bound.clone();
     // `lower` rewrites this form from the moved extents after every refit, so it may differ across binds
+    copy.attention_per_query_head_grid = false;
     copy.batched_contraction_form = None;
     copy.packed_row_k_split = None;
     copy.packed_row_k_split_rows = None;
