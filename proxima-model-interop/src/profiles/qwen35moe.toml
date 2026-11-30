@@ -2,6 +2,8 @@ score_scale_inverse_sqrt_head_dim = true
 value_norm = false
 rope_layout = "split_half"
 schedule_source = "recurrent_routed_interval"
+# llama.cpp conversion/qwen.py:884: Qwen3_5MoeTextModel reorders V heads grouped->tiled without writing the key
+ssm_v_head_reordered = true
 
 [ffn]
 post_attention_norm = false

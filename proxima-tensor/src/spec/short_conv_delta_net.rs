@@ -2808,25 +2808,17 @@ pub fn append_delta_net_mixer_with_taps_and_layout(
             &[(normed_out_gamma, gated_out_map), (z_head, gated_gate_map)],
         )?;
 
-        // output projection: `ssm_out`'s declared `[value_dim, n_embd]` layout
-        // decomposed the same read-side way `q_split_map`/`v_split_map` already
-        // decompose a flat checkpoint axis -- never a write-side merge. UNLIKE
-        // `v_split_map`'s own `(u*group+g)*head_v_dim+j` nesting (u outer, g
-        // mid, j inner -- verified correct against real Q4_K bytes through
-        // `gated_value`, within noise), the checkpoint's real `ssm_out.weight`
-        // contraction axis nests `(j*kv_heads+u)*group+g` (j outer, u mid, g
-        // inner) -- proven on real `qwen3.6:35b-a3b` bytes (a model-crate
-        // `qwen35moe_layer0_stage_by_stage_position0_matches_tapped_reference`'s
-        // own `ssm_out_weight_layout_sweep`: this order scores
-        // `scaled_rel_err=1.5e-2`, at the Q4_K noise floor, against every other
-        // (u,g,j)-role permutation scoring `>=1.2`) -- this weight was saved
-        // with a different head/value nesting than the value/`z`/qkv weights,
-        // not the same convention reused.
+        // output projection: `ssm_out`'s declared `[value_dim, n_embd]` layout decomposed the same
+        // read-side way `q_split_map`/`v_split_map` decompose a flat checkpoint axis -- never a write-side
+        // merge. The nesting that `ssm_out_head_major` selects follows the V-head order, not the
+        // converter: on the qwen3.6:35b-a3b blob (header `v_head_reordered = true`) head-major reads
+        // " Paris, a city renowned ..." (793-l5-q36-fix.json) where the grouped order reads
+        // " Équipements跟 cviiere..." (793-l5-q36-base.json), and its 1-token layer diff on
+        // `linear_attn_out-0` is 2.878e-6 against -3.912 (793-l2-inner.txt, 793-l1-inner.txt).
         // `ssm_out_head_major` is llama.cpp's own graph order: the projection reads
         // `[head_v_dim, n_v_heads]` flattened, value dim innermost, heads tiled as
         // `g * kv_heads + u` -- the order a checkpoint converted with its V heads
-        // reordered carries, proven on Bonsai-27B by the " Paris" completion of
-        // "The capital of France is".
+        // reordered carries.
         let cur = match fold {
             Some(fold) => {
                 let gated_axes = if v_head_reordered { "gud" } else { "dug" };

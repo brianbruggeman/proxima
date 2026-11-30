@@ -3,9 +3,11 @@
 # activation, rope_layout, value_norm, score_scale_inverse_sqrt_head_dim, and
 # embedding_scale / routed_gating where the header omits the key. Values are
 # copied from the per-family rows this table replaces. A value that contradicts
-# what the file shows is refused at load, never applied.
+# what the file shows is not applied: the inferred load is refused and falls back
+# to the family row, whose own header read still wins for an explicit key.
 #
-# ssm_v_head_reordered is the value for a recurrent header that omits the key.
+# ssm_v_head_reordered is the value for a recurrent header that omits the key;
+# an explicit header value that disagrees refuses the facts, and the row serves it.
 # embedding_scale spells "None", "Sqrt" or { Factor = f32 }.
 
 # source: llama.cpp rev f1ea20621. NORM pairs src/llama-model.cpp:3018, silu

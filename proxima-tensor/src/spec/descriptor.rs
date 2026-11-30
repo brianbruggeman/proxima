@@ -275,8 +275,9 @@ pub struct ModelDescriptor {
     #[serde(default)]
     pub v_head_reordered: bool,
     /// Whether `ssm_out` reads its input as llama.cpp does: value dim innermost, heads
-    /// tiled as `g * kv_heads + u`. Independent of [`Self::v_head_reordered`] because
-    /// checkpoints that reorder the V heads without the key nest `ssm_out` differently.
+    /// tiled as `g * kv_heads + u`. Every builder sets it equal to [`Self::v_head_reordered`]:
+    /// qwen3.6:35b-a3b (header `v_head_reordered = true`) completes " Paris, ..." head-major and
+    /// emits garbage grouped (793-l5-q36-fix.json vs 793-l5-q36-base.json).
     #[serde(default)]
     pub ssm_out_head_major: bool,
     /// The block width of a Hadamard-folded checkpoint (`prism.hadamard.block_size`); `0` for an
