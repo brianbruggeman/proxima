@@ -20,6 +20,7 @@ use proxima_tensor::{
     is_int8_run_layout, is_product_of, unit_batched_product_contraction,
 };
 
+use crate::epilogue::{broadcast_reduce_takes_block, reduce_block_width};
 use crate::msl::Q4K_BLOCK_ELEMENTS;
 use crate::msl::layout_render::{hardware_stage_type, hardware_type, one_element_float_layout};
 
@@ -190,6 +191,7 @@ pub fn lower(ops: &mut [BoundOp], policy: NumericPolicy, executes: &Executes) {
         let admits = reduce_shape_is_cooperative(op) && fold_length_admits(op, limits.as_ref());
         op.reduce_admits_tree = admits;
         op.reduce_folds_as_tree = admits && granted && tree_width_admits(limits.as_ref());
+        op.reduce_width = reduce_width(op, executes, admits);
         let staged = staged_matvec_schedule(op, policy, executes);
         op.staged_matvec_rows = staged.map(|(rows, _, _)| rows);
         op.staged_matvec_in_group_memory = staged.is_some_and(|(_, in_group, _)| in_group);
@@ -209,6 +211,39 @@ pub fn lower(ops: &mut [BoundOp], policy: NumericPolicy, executes: &Executes) {
         write_elementwise_plan(op, executes);
         write_static_reduce_extents(op, executes);
     }
+}
+
+/// Lanes that cooperate on one output of an admitted `Keep::Reduce` fold: the device's wave
+/// width, widened by [`reduce_block_width`] to one lane per `reduce_elements_per_lane` reduced
+/// elements within the cap the device states for the op's shape (the broadcast cap for a
+/// single-row broadcast-epilogue reduce, the wide cap otherwise). `None` for any other op or a
+/// device that states no wave width.
+fn reduce_width(op: &BoundOp, executes: &Executes, admits: bool) -> Option<u32> {
+    let BoundOpKind::Reduce {
+        keep: Keep::Reduce,
+        output_axes,
+        ..
+    } = &op.kind
+    else {
+        return None;
+    };
+    let wave = executes.wave_width.filter(|_| admits)?;
+    let formats: Vec<Option<Codec>> = op.operand_formats().collect();
+    let cap = if broadcast_reduce_takes_block(op, &formats) {
+        executes.reduce_broadcast_cap
+    } else {
+        executes.reduce_wide_cap
+    };
+    let per_lane = executes.reduce_elements_per_lane.filter(|per| *per > 0);
+    let (Some(cap), Some(per_lane)) = (cap, per_lane) else {
+        return Some(wave);
+    };
+    let total: u64 = reduction_dims(op, output_axes)
+        .iter()
+        .map(|dim| op.extents[usize::from(*dim)])
+        .product();
+    let width = reduce_block_width(total, u64::from(per_lane), u64::from(wave), u64::from(cap));
+    u32::try_from(width).ok()
 }
 
 /// Writes `reduce_static_extents` and `reduce_static_unrolled` onto a seeded, ungathered `Reduce`
@@ -1655,6 +1690,28 @@ pub(crate) mod tests {
                 let bound = lowered(op.clone(), relaxed, &executes);
                 assert!(bound.reduce_admits_tree);
                 assert!(!bound.reduce_folds_as_tree);
+            }
+        }
+
+        #[test]
+        fn lower_writes_the_width_each_backends_old_rule_chose() {
+            let relaxed = NumericPolicy::llama_relaxed();
+            let wave_only = metal_facts().with_wave_width(Some(32));
+            let metal_wide = wave_only.with_reduce_widening(Some(4), Some(256), Some(1024));
+            let cuda = wave_only.with_reduce_widening(Some(4), None, Some(1024));
+            let table: [(&str, &Executes, u32, Option<u32>); 8] = [
+                ("metal 4096 caps at 256", &metal_wide, 4096, Some(256)),
+                ("metal 256 takes 64", &metal_wide, 256, Some(64)),
+                ("metal 64 stays one simdgroup", &metal_wide, 64, Some(32)),
+                ("cuda 4096 stays one warp", &cuda, 4096, Some(32)),
+                ("wgsl 4096 is the subgroup", &wave_only, 4096, Some(32)),
+                ("cuda 64 stays one warp", &cuda, 64, Some(32)),
+                ("metal below the min fold", &metal_wide, 1, None),
+                ("no wave width states none", &metal_facts(), 4096, None),
+            ];
+            for (name, executes, reduce_len, expected) in table {
+                let bound = lowered(single_axis_sum_op(reduce_len), relaxed, executes);
+                assert_eq!(bound.reduce_width, expected, "{name}");
             }
         }
     }

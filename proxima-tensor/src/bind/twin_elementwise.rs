@@ -89,6 +89,7 @@ fn merge_siblings(first: &BoundOp, second: &BoundOp) -> Option<BoundOp> {
     Some(BoundOp {
         reduce_admits_tree: first.reduce_admits_tree,
         reduce_folds_as_tree: first.reduce_folds_as_tree,
+        reduce_width: first.reduce_width,
         staged_matvec_rows: first.staged_matvec_rows,
         staged_matvec_in_group_memory: first.staged_matvec_in_group_memory,
         staged_matvec_per_gather_slot: first.staged_matvec_per_gather_slot,

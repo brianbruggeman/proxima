@@ -227,6 +227,11 @@ pub struct BoundOp {
     /// `TreeReduce`, and the device has a tree width and is not serial-only. Written by `lower`;
     /// stale if `extents` change after `lower` ran. `false` is the serial fold, the reference order.
     pub reduce_folds_as_tree: bool,
+    /// Lanes that cooperate on one output of a cooperative reduce, e.g. `Some(32)` on a 32-wide
+    /// subgroup, `Some(256)` where the device widens a long fold. `None` when the op is not a
+    /// cooperative reduce or `lower` has not run. Written by `lower`; stale if `extents` change
+    /// after `lower` ran.
+    pub reduce_width: Option<u32>,
     /// Output rows one group folds against the shared activation in the packed int8 staged
     /// matvec, e.g. `Some(4)` for a bit-run block format on a device with many multiprocessors.
     /// `None` when the op is not that matvec (or `lower` has not run). Written by `lower`; stale
@@ -868,6 +873,7 @@ impl BoundOp {
             kind,
             reduce_admits_tree: false,
             reduce_folds_as_tree: false,
+            reduce_width: None,
             staged_matvec_rows: None,
             staged_matvec_in_group_memory: false,
             staged_matvec_per_gather_slot: false,
@@ -1376,6 +1382,7 @@ impl BoundOp {
         BoundOp {
             reduce_admits_tree: self.reduce_admits_tree,
             reduce_folds_as_tree: self.reduce_folds_as_tree,
+            reduce_width: self.reduce_width,
             staged_matvec_rows: self.staged_matvec_rows,
             staged_matvec_in_group_memory: self.staged_matvec_in_group_memory,
             staged_matvec_per_gather_slot: self.staged_matvec_per_gather_slot,

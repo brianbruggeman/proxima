@@ -20,10 +20,8 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 use proxima_tensor::{BoundOperand, ComposedBody, ScalarOp, StepArg};
-#[cfg(any(feature = "cuda", feature = "metal-wide-cooperative-reduce"))]
 use proxima_tensor::{BoundOp, BoundOpKind};
 
-#[cfg(any(feature = "cuda", feature = "metal-wide-cooperative-reduce"))]
 use crate::lowering::Codec;
 
 /// Declares one step per [`ComposedBody`] entry, in order, returning the
@@ -125,7 +123,6 @@ pub(crate) fn index32_reach_fits(reach: u64) -> bool {
 /// Lanes a cooperating block gives one reduction: a power of two sized so each lane folds
 /// about `elements_per_lane` elements serially, held between the backend's `simd_width` and
 /// its `cap`.
-#[cfg(any(feature = "cuda", feature = "metal-wide-cooperative-reduce"))]
 pub(crate) fn reduce_block_width(
     total: u64,
     elements_per_lane: u64,
@@ -139,7 +136,6 @@ pub(crate) fn reduce_block_width(
 
 /// Whether a reduce with a broadcast epilogue (the decode-shaped norm) takes a whole block
 /// for its single row instead of one simd group: a single output row, no packed operands.
-#[cfg(any(feature = "cuda", feature = "metal-wide-cooperative-reduce"))]
 pub(crate) fn broadcast_reduce_takes_block(
     resolved: &BoundOp,
     quantized: &[Option<Codec>],
@@ -187,22 +183,19 @@ mod tests {
         (NodeId(0), layout, lookup, None)
     }
 
-    #[cfg(any(feature = "cuda", feature = "metal-wide-cooperative-reduce"))]
-    #[test]
+        #[test]
     fn a_hidden_width_row_takes_the_next_power_of_two_of_a_quarter() {
         assert_eq!(reduce_block_width(1536, 4, 32, 1024), 512);
         assert_eq!(reduce_block_width(4096, 4, 32, 1024), 1024);
     }
 
-    #[cfg(any(feature = "cuda", feature = "metal-wide-cooperative-reduce"))]
-    #[test]
+        #[test]
     fn a_short_row_is_held_to_one_simd_group() {
         assert_eq!(reduce_block_width(7, 4, 32, 1024), 32);
         assert_eq!(reduce_block_width(0, 4, 32, 1024), 32);
     }
 
-    #[cfg(any(feature = "cuda", feature = "metal-wide-cooperative-reduce"))]
-    #[test]
+        #[test]
     fn a_long_row_is_held_to_the_cap() {
         assert_eq!(reduce_block_width(1 << 20, 4, 32, 256), 256);
     }

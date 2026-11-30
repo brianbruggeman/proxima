@@ -8239,6 +8239,7 @@ mod bound_graph_golden {
             .replace(", planes: Paired", "")
             .replace(", reduce_admits_tree: false", "")
             .replace(", reduce_folds_as_tree: false", "")
+            .replace(", reduce_width: None", "")
             .replace(", staged_matvec_rows: None", "")
             .replace(", staged_matvec_in_group_memory: false", "")
             .replace(", staged_matvec_per_gather_slot: false", "")

@@ -2627,33 +2627,12 @@ pub(super) fn q4k_super_block_tiled(
 /// resolving its own `reduction_total` from `reduce_dims`.
 #[cfg(feature = "metal-wide-cooperative-reduce")]
 pub(crate) fn wide_cooperative_reduce_width(reduction_total: u64) -> u64 {
-    quarter_width(
+    crate::epilogue::reduce_block_width(
         reduction_total,
+        4,
+        SIMD_WIDTH,
         crate::sized::WIDE_COOPERATIVE_REDUCE_MAX_WIDTH,
     )
-}
-
-/// One lane per four reduced elements, rounded to a power of two and held between one
-/// simdgroup and `cap` -- the rule both [`wide_cooperative_reduce_width`] and
-/// [`broadcast_cooperative_reduce_width`] apply, shared with the CUDA emitter through
-/// [`crate::epilogue::reduce_block_width`]; they differ only in the cap.
-#[cfg(feature = "metal-wide-cooperative-reduce")]
-fn quarter_width(reduction_total: u64, cap: u64) -> u64 {
-    crate::epilogue::reduce_block_width(reduction_total, 4, SIMD_WIDTH, cap)
-}
-
-/// The width of a reduce that carries a broadcast epilogue (the shape a
-/// normalization over one row takes: fold the row, then every lane rewrites
-/// its share of it). One threadgroup covers the row with one lane per four
-/// elements, the same sizing llama.cpp's `ggml_metal_op_norm` applies
-/// (`nth` doubles from 32 until it spans `ne00 / 4`, then is cut to
-/// `(ne00 / 4 + 31) / 32 * 32`), held to
-/// [`crate::sized::BROADCAST_REDUCE_MAX_WIDTH`] instead of the general
-/// cooperative cap: a row has no tile reuse to trade against occupancy, so
-/// the cap that protects the general fold has nothing to protect here.
-#[cfg(feature = "metal-wide-cooperative-reduce")]
-pub(crate) fn broadcast_cooperative_reduce_width(reduction_total: u64) -> u64 {
-    quarter_width(reduction_total, crate::sized::BROADCAST_REDUCE_MAX_WIDTH)
 }
 
 /// Feature off: always `SIMD_WIDTH`, matching [`cooperative_reduce_width`]'s
@@ -2673,14 +2652,7 @@ pub(super) fn cooperative_reduce_width(
     if q4k_super_block_tiled(resolved, quantized, reduce_dims, knobs) {
         return SIMD_WIDTH;
     }
-    let reduction_total: u64 = reduce_dims
-        .iter()
-        .map(|&dim| resolved.extents[dim as usize])
-        .product();
-    if crate::epilogue::broadcast_reduce_takes_block(resolved, quantized) {
-        return broadcast_cooperative_reduce_width(reduction_total);
-    }
-    wide_cooperative_reduce_width(reduction_total)
+    resolved.reduce_width.map_or(SIMD_WIDTH, u64::from)
 }
 
 /// Feature off: always `SIMD_WIDTH`, the byte-identical prior dispatch

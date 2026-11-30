@@ -73,10 +73,7 @@ use crate::cuda_cached_attention::{
     cached_attention_entry_name, cached_attention_runtime_bounds, render_cached_attention_cuda,
 };
 use crate::cuda_cached_attention_tiled::{ATTENTION_TILE_MIN_ROWS, cached_attention_tile_rows};
-use crate::epilogue::{
-    broadcast_reduce_takes_block, epilogue_operand_is_loop_invariant, index32_reach_fits,
-    reduce_block_width,
-};
+use crate::epilogue::{epilogue_operand_is_loop_invariant, index32_reach_fits};
 use crate::error::EmitError;
 use crate::grid::checked_product;
 use crate::identity::{op_token, reduce_epilogue_is_identity};
@@ -2025,9 +2022,7 @@ fn lane_major_reduce(resolved: &BoundOp, quantized: &[Option<Codec>]) -> bool {
 
 fn cooperative_width(target: Target, resolved: &BoundOp, quantized: &[Option<Codec>]) -> u64 {
     let BoundOpKind::Reduce {
-        output_axes,
-        keep: Keep::Reduce,
-        ..
+        keep: Keep::Reduce, ..
     } = &resolved.kind
     else {
         return target.wave;
@@ -2035,20 +2030,7 @@ fn cooperative_width(target: Target, resolved: &BoundOp, quantized: &[Option<Cod
     if lane_major_reduce(resolved, quantized) {
         return lane_major_block_width(target);
     }
-    if broadcast_reduce_takes_block(resolved, quantized) {
-        let reduction_total: u64 = reduction_dims(resolved, output_axes)
-            .iter()
-            .map(|dim| resolved.extents[*dim as usize])
-            .product();
-        reduce_block_width(
-            reduction_total,
-            BLOCK_REDUCE_ELEMENTS_PER_THREAD,
-            target.wave,
-            MAX_BLOCK_REDUCE_WIDTH,
-        )
-    } else {
-        target.wave
-    }
+    resolved.reduce_width.map_or(target.wave, u64::from)
 }
 
 fn grid_threads(
@@ -4451,6 +4433,11 @@ pub fn executes(target: &Target) -> Executes {
         .with_word_layout(word)
         .with_wave_width(u32::try_from(target.wave).ok())
         .with_stage_budget_bytes(Some(STAGE_BUDGET_BYTES))
+        .with_reduce_widening(
+            u32::try_from(BLOCK_REDUCE_ELEMENTS_PER_THREAD).ok(),
+            None,
+            u32::try_from(MAX_BLOCK_REDUCE_WIDTH).ok(),
+        )
 }
 
 /// Bytes of int8 plus scales a block stages in shared memory; a longer activation takes a global

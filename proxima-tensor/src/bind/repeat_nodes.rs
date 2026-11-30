@@ -157,6 +157,7 @@ fn duplicate_bound_op(original: &BoundOp, fresh: &mut u32) -> Option<BoundOp> {
     Some(BoundOp {
         reduce_admits_tree: original.reduce_admits_tree,
         reduce_folds_as_tree: original.reduce_folds_as_tree,
+        reduce_width: original.reduce_width,
         staged_matvec_rows: original.staged_matvec_rows,
         staged_matvec_in_group_memory: original.staged_matvec_in_group_memory,
         staged_matvec_per_gather_slot: original.staged_matvec_per_gather_slot,

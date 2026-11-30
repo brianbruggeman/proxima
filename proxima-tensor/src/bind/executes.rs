@@ -381,6 +381,15 @@ pub struct Executes {
     /// The row a layout without a narrower row is computed in; `None` when the device has not
     /// said, so a neutral value never reads as a device that confirmed one.
     pub word_layout: Option<FloatLayout>,
+    /// Elements each lane of a widened cooperative reduce folds serially before the lane
+    /// combine, e.g. `Some(4)`; `None` when the device keeps every cooperative reduce one wave wide.
+    pub reduce_elements_per_lane: Option<u32>,
+    /// Most lanes a cooperative reduce widens to, e.g. `Some(256)`; `None` when the device has no
+    /// widening for the general fold.
+    pub reduce_wide_cap: Option<u32>,
+    /// Most lanes a single-row broadcast-epilogue reduce widens to, e.g. `Some(1024)`; `None` when
+    /// the device has no widening for it.
+    pub reduce_broadcast_cap: Option<u32>,
 }
 
 impl Executes {
@@ -421,6 +430,9 @@ impl Executes {
         elementwise_reciprocal_max: None,
         hardware_rows: 0,
         word_layout: None,
+        reduce_elements_per_lane: None,
+        reduce_wide_cap: None,
+        reduce_broadcast_cap: None,
     };
 
     /// The unfused algebra only.
@@ -444,6 +456,9 @@ impl Executes {
         elementwise_reciprocal_max: None,
         hardware_rows: 0,
         word_layout: None,
+        reduce_elements_per_lane: None,
+        reduce_wide_cap: None,
+        reduce_broadcast_cap: None,
     };
 
     #[must_use]
@@ -468,6 +483,9 @@ impl Executes {
             elementwise_reciprocal_max: self.elementwise_reciprocal_max,
             hardware_rows: self.hardware_rows,
             word_layout: self.word_layout,
+            reduce_elements_per_lane: self.reduce_elements_per_lane,
+            reduce_wide_cap: self.reduce_wide_cap,
+            reduce_broadcast_cap: self.reduce_broadcast_cap,
         }
     }
 
@@ -493,6 +511,9 @@ impl Executes {
             elementwise_reciprocal_max: self.elementwise_reciprocal_max,
             hardware_rows: self.hardware_rows,
             word_layout: self.word_layout,
+            reduce_elements_per_lane: self.reduce_elements_per_lane,
+            reduce_wide_cap: self.reduce_wide_cap,
+            reduce_broadcast_cap: self.reduce_broadcast_cap,
         }
     }
 
@@ -519,6 +540,9 @@ impl Executes {
             elementwise_reciprocal_max: self.elementwise_reciprocal_max,
             hardware_rows: self.hardware_rows,
             word_layout: self.word_layout,
+            reduce_elements_per_lane: self.reduce_elements_per_lane,
+            reduce_wide_cap: self.reduce_wide_cap,
+            reduce_broadcast_cap: self.reduce_broadcast_cap,
         }
     }
 
@@ -546,6 +570,9 @@ impl Executes {
             elementwise_reciprocal_max: self.elementwise_reciprocal_max,
             hardware_rows: self.hardware_rows,
             word_layout: self.word_layout,
+            reduce_elements_per_lane: self.reduce_elements_per_lane,
+            reduce_wide_cap: self.reduce_wide_cap,
+            reduce_broadcast_cap: self.reduce_broadcast_cap,
         }
     }
 
@@ -572,6 +599,9 @@ impl Executes {
             elementwise_reciprocal_max: self.elementwise_reciprocal_max,
             hardware_rows: self.hardware_rows,
             word_layout: self.word_layout,
+            reduce_elements_per_lane: self.reduce_elements_per_lane,
+            reduce_wide_cap: self.reduce_wide_cap,
+            reduce_broadcast_cap: self.reduce_broadcast_cap,
         }
     }
 
@@ -689,6 +719,23 @@ impl Executes {
         }
     }
 
+    /// Sets the facts `lower` sizes a cooperative reduce's lane width from: elements per lane,
+    /// the general widening cap and the broadcast widening cap; `None` leaves that rule off.
+    #[must_use]
+    pub const fn with_reduce_widening(
+        self,
+        elements_per_lane: Option<u32>,
+        wide_cap: Option<u32>,
+        broadcast_cap: Option<u32>,
+    ) -> Self {
+        Self {
+            reduce_elements_per_lane: elements_per_lane,
+            reduce_wide_cap: wide_cap,
+            reduce_broadcast_cap: broadcast_cap,
+            ..self
+        }
+    }
+
     /// Sets the row a layout without a narrower row is computed in; `None` leaves it unknown.
     #[must_use]
     pub const fn with_word_layout(self, word: Option<FloatLayout>) -> Self {
@@ -740,6 +787,9 @@ impl Executes {
             elementwise_reciprocal_max: self.elementwise_reciprocal_max,
             hardware_rows: self.hardware_rows,
             word_layout: self.word_layout,
+            reduce_elements_per_lane: self.reduce_elements_per_lane,
+            reduce_wide_cap: self.reduce_wide_cap,
+            reduce_broadcast_cap: self.reduce_broadcast_cap,
         }
     }
 
@@ -831,6 +881,21 @@ impl Executes {
             hardware_rows: self.hardware_rows & other.hardware_rows,
             word_layout: match (self.word_layout, other.word_layout) {
                 (Some(left), Some(right)) if left.is_identity_of(&right) => Some(left),
+                _ => None,
+            },
+            reduce_elements_per_lane: match (
+                self.reduce_elements_per_lane,
+                other.reduce_elements_per_lane,
+            ) {
+                (Some(left), Some(right)) if left == right => Some(left),
+                _ => None,
+            },
+            reduce_wide_cap: match (self.reduce_wide_cap, other.reduce_wide_cap) {
+                (Some(left), Some(right)) => Some(if left < right { left } else { right }),
+                _ => None,
+            },
+            reduce_broadcast_cap: match (self.reduce_broadcast_cap, other.reduce_broadcast_cap) {
+                (Some(left), Some(right)) => Some(if left < right { left } else { right }),
                 _ => None,
             },
         }
