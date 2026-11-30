@@ -54,7 +54,6 @@
 //! `--prox`, `--stage-kv` (default F16) and `--rounds`. `--stage-prompts 84,510` runs only those
 //! stage prompts (default all four) so a slow model can split the matrix across slots.
 //!
-//!
 //! ```sh
 //! kv_scoreboard --stages ~/.cache/kvgate/proxnum97 --out DIR --model BLOB --llama PATH/llama-server \
 //!   --llama-commit ba3c05f71 --prox new=PATH_A --rounds 3 --fa-off-arm on
