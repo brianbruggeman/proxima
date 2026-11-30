@@ -119,8 +119,6 @@ mod cached_attention_flash_tiled;
 #[cfg(feature = "metal-attn-split-rows")]
 mod cached_attention_row_tiled;
 mod cached_softmax_weights_render;
-#[cfg(feature = "metal-attn-split-rows")]
-mod flash_refusal;
 mod selection_render;
 #[macro_use]
 mod elementwise_reduce_core;

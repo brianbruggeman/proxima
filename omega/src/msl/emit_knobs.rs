@@ -13,7 +13,7 @@ use alloc::vec::Vec;
 
 use proxima_numeric::DType;
 use proxima_numeric::float_layout::FloatLayout;
-use proxima_tensor::NodeId;
+use proxima_tensor::{AttentionSchedule, NodeId};
 
 use super::GroupedGemmFormats;
 use crate::lowering::{OperandDtypes, operand_dtype};
@@ -186,6 +186,9 @@ pub struct EmitKnobs {
     /// Element type of every node a plan's elementwise ops read, keyed by producing node. Not a switch: `plan_from_prepared` fills it from the program so an operand is read in the dtype of the node that wrote it; an absent node reads in the op's own dtype.
     #[cfg_attr(feature = "std", serde(skip), setting(skip))]
     pub operand_dtypes: OperandDtypes,
+    /// The form-changing part of the attention row schedule a plan renders under: `executes_for` writes it into the facts `lower` reads, so the form on each op and the kernel text agree. Not a switch: `Plan::set_attention_variant` and the attention-variant emit entries fill it from the selected variant; the neutral value is the Legacy schedule.
+    #[cfg_attr(feature = "std", serde(skip), setting(skip))]
+    pub attention_schedule: AttentionSchedule,
 }
 
 impl Default for EmitKnobs {
@@ -226,6 +229,7 @@ impl Default for EmitKnobs {
             grouped_gemm_accumulator: None,
             grouped_gemm_out_tile: None,
             operand_dtypes: OperandDtypes::new(),
+            attention_schedule: AttentionSchedule::NEUTRAL,
         }
     }
 }
@@ -380,6 +384,13 @@ impl EmitKnobs {
     #[must_use]
     pub fn with_flash_qk_operand(mut self, value: Option<FloatLayout>) -> Self {
         self.flash_qk_operand = value;
+        self
+    }
+
+    /// Set the attention row schedule `executes_for` states to `lower`.
+    #[must_use]
+    pub fn with_attention_schedule(mut self, value: AttentionSchedule) -> Self {
+        self.attention_schedule = value;
         self
     }
 
@@ -654,6 +665,7 @@ impl EmitKnobs {
                 base.grouped_gemm_out_tile,
             ),
             operand_dtypes: base.operand_dtypes,
+            attention_schedule: base.attention_schedule,
         }
     }
 }

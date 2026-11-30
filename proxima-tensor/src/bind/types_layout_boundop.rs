@@ -219,7 +219,7 @@ impl MoeWeighting {
 
 /// Whether a two-range cached-attention op has the shape the Metal decode split form serves, apart
 /// from the policy and the row-count knob: one new key per query row, a full-rotary head whose
-/// width is whole float4 lanes. `omega`'s `decode_split_form` and the recognizer's sink acceptance
+/// width is whole float4 lanes. `omega`'s `decode_split_shape` and the recognizer's sink acceptance
 /// both ask this one question, so a sink op is never bound where no kernel draws it.
 #[must_use]
 pub const fn decode_split_shape_fits(

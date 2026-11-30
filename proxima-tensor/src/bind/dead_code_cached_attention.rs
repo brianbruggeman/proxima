@@ -1709,7 +1709,7 @@ pub(super) fn cached_attention_candidates(
                 );
             }
             // the Metal renderers draw a sink in the decode split form alone (omega's
-            // `decode_split_form` shape: one decode row, a bound cached range, a full-rotary head of
+            // `decode_split_shape` shape: one decode row, a bound cached range, a full-rotary head of
             // whole float4 lanes, the split-merge policy); every other shape stays unfused rather
             // than bind an op no kernel can render. The CPU executors take any shape.
             let row_tiled_admits_rows = query_shape[0] >= 2;

@@ -1164,6 +1164,8 @@ pub(crate) fn is_plain_product_reduce(
 pub(crate) mod tests {
     use proxima_numeric::{NumericPolicy, NumericRewrite, admit};
 
+    #[cfg(feature = "metal-attn-split-rows")]
+    use proxima_tensor::{AttentionSchedule, FlashSchedule};
     use proxima_tensor::{AttentionLimits, CachedAttentionForm, Executes};
 
     use super::{k_split_for, lower};
@@ -1314,6 +1316,168 @@ pub(crate) mod tests {
             (simdgroups, block),
             (2, 64),
             "g8 holds (128/8/2) * 1 = 8 fragments at 2 simdgroups, within 16; block min(128, 32 * 2)"
+        );
+    }
+
+    #[cfg(feature = "metal-attn-split-rows")]
+    fn metal_flash_op(groups: u64, rows: u64) -> proxima_tensor::BoundOp {
+        let mut op = crate::msl::attn_golden_tests::attention_rows_op(
+            10,
+            groups,
+            128,
+            2048,
+            rows,
+            i64::MIN,
+        );
+        let proxima_tensor::BoundOpKind::CachedAttention {
+            attention_sink,
+            new_upper_inclusive,
+            ..
+        } = &mut op.kind
+        else {
+            unreachable!("attention_rows_op always builds a CachedAttention kind");
+        };
+        *attention_sink = true;
+        *new_upper_inclusive = 0;
+        op
+    }
+
+    #[cfg(feature = "metal-attn-split-rows")]
+    fn lowered_form_under(
+        op: proxima_tensor::BoundOp,
+        schedule: AttentionSchedule,
+    ) -> Option<CachedAttentionForm> {
+        let facts = crate::msl::executes().with_attention_schedule(schedule);
+        let mut ops = vec![op];
+        lower(&mut ops, NumericPolicy::llama_relaxed(), &facts);
+        ops[0].attention_form
+    }
+
+    #[cfg(feature = "metal-attn-split-rows")]
+    #[test]
+    fn attention_form_under_an_explicit_four_simdgroup_schedule_takes_four_and_keeps_the_legacy_block() {
+        let legacy = lowered_form_under(metal_row_tiled_op(8, 8, 128), AttentionSchedule::NEUTRAL);
+        let four = lowered_form_under(
+            metal_row_tiled_op(8, 8, 128),
+            AttentionSchedule {
+                simdgroups: Some(4),
+                ..AttentionSchedule::NEUTRAL
+            },
+        );
+
+        let (
+            Some(CachedAttentionForm::TwoRangeRowTiled {
+                simdgroups: legacy_count,
+                block: legacy_block,
+                ..
+            }),
+            Some(CachedAttentionForm::TwoRangeRowTiled {
+                simdgroups: four_count,
+                block: four_block,
+                ..
+            }),
+        ) = (legacy, four)
+        else {
+            panic!("g8 d128 must lower row-tiled under both schedules, got {legacy:?} and {four:?}");
+        };
+        assert_eq!(
+            (legacy_count, four_count),
+            (2, 4),
+            "the explicit count overrides the Legacy search"
+        );
+        assert_eq!(
+            (legacy_block, four_block),
+            (64, 64),
+            "the key block stays the Legacy block, not min(128, 32 * 4)"
+        );
+    }
+
+    #[cfg(feature = "metal-attn-split-rows")]
+    #[test]
+    fn attention_form_under_flash_always_takes_the_one_split_flash_shape_where_admitted() {
+        let always = AttentionSchedule {
+            flash: FlashSchedule::Always,
+            ..AttentionSchedule::NEUTRAL
+        };
+
+        let admitted = lowered_form_under(metal_flash_op(8, 512), always);
+
+        let Some(CachedAttentionForm::TwoRangeRowTiled {
+            splits,
+            rows_per_threadgroup,
+            simdgroups,
+            ..
+        }) = admitted
+        else {
+            panic!("an admitted flash op must lower row-tiled, got {admitted:?}");
+        };
+        assert_eq!(
+            (splits, rows_per_threadgroup, simdgroups),
+            (1, 1, crate::sized::ATTENTION_ROWS_FLASH_SIMDGROUPS),
+            "flash is one split of one-row tiles over the flash simdgroup count"
+        );
+    }
+
+    #[cfg(feature = "metal-attn-split-rows")]
+    #[test]
+    fn attention_form_under_flash_where_admitted_keeps_legacy_for_the_op_flash_refuses() {
+        let where_admitted = AttentionSchedule {
+            flash: FlashSchedule::WhereAdmitted,
+            ..AttentionSchedule::NEUTRAL
+        };
+
+        let admitted = lowered_form_under(metal_flash_op(8, 512), where_admitted);
+        let refused = lowered_form_under(metal_flash_op(16, 512), where_admitted);
+        let refused_legacy = lowered_form_under(metal_flash_op(16, 512), AttentionSchedule::NEUTRAL);
+
+        assert_eq!(
+            admitted,
+            lowered_form_under(
+                metal_flash_op(8, 512),
+                AttentionSchedule {
+                    flash: FlashSchedule::Always,
+                    ..AttentionSchedule::NEUTRAL
+                }
+            ),
+            "where flash admits the op, WhereAdmitted is Always"
+        );
+        assert_eq!(
+            refused, refused_legacy,
+            "sixteen query groups are refused, so the form is Legacy's"
+        );
+    }
+
+    #[cfg(feature = "metal-attn-split-rows")]
+    #[test]
+    fn attention_form_of_a_whole_plane_op_follows_the_whole_plane_gate() {
+        let mut op = metal_row_tiled_op(8, 8, 128);
+        let proxima_tensor::BoundOpKind::CachedAttention {
+            planes,
+            cached_key_rows,
+            operands,
+            ..
+        } = &mut op.kind
+        else {
+            unreachable!("attention_rows_op always builds a CachedAttention kind");
+        };
+        *planes = proxima_tensor::bind::ScorePlanes::Whole;
+        *cached_key_rows = 0;
+        operands.truncate(8);
+        let refused = AttentionSchedule {
+            whole_plane_row_tiled: false,
+            ..AttentionSchedule::NEUTRAL
+        };
+
+        let allowed = lowered_form_under(op.clone(), AttentionSchedule::NEUTRAL);
+        let withheld = lowered_form_under(op, refused);
+
+        assert!(
+            matches!(allowed, Some(CachedAttentionForm::TwoRangeRowTiled { .. })),
+            "a neutral schedule reads a whole plane row-tiled, got {allowed:?}"
+        );
+        assert!(
+            !matches!(withheld, Some(CachedAttentionForm::TwoRangeRowTiled { .. })),
+            "a schedule that is not Legacy keeps the per-row form, got {withheld:?}"
         );
     }
 

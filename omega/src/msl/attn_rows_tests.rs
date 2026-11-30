@@ -1,15 +1,14 @@
 use std::collections::BTreeSet;
 
 use super::attn_golden_tests::{attention_op, attention_rows_op};
-#[cfg(feature = "metal-attn-variants")]
-use super::cached_attention_flash_tiled::{
-    flash_admission, flash_admission_within, flash_threadgroup_bytes_within,
-};
-#[cfg(feature = "metal-attn-variants")]
-use super::flash_refusal::FlashRefusal;
 use super::*;
 use crate::attention_geometry::row_tiled_splits;
+#[cfg(feature = "metal-attn-variants")]
+use crate::attention_geometry::{
+    FlashRefusal, flash_admission, flash_admission_within, flash_threadgroup_bytes_within,
+};
 use crate::fixture_format::reading_packed;
+use proxima_tensor::AttentionSchedule;
 
 /// emits with the 64-bit index text, which the kernel-structure assertions below read; the 32-bit
 /// narrowing of the same kernel is pinned by `index_narrowing_tests`.
@@ -279,11 +278,7 @@ fn legacy_form_from_geometry(op: &BoundOp, policy: NumericPolicy) -> CachedAtten
     }
 }
 
-#[test]
-fn the_backend_neutral_form_decision_equals_the_legacy_metal_form_over_the_sweep_and_the_misfits() {
-    assert_default_sizing();
-    let mut cells = 0_u32;
-    let mut row_tiled_cells = 0_u32;
+fn sweep_ops() -> Vec<BoundOp> {
     let mut ops: Vec<BoundOp> = Vec::new();
     for rows in [1_u64, 2, 5, 7, 8, 17, 49, 64, 65, 971] {
         for groups in [8_u64, 2] {
@@ -313,25 +308,33 @@ fn the_backend_neutral_form_decision_equals_the_legacy_metal_form_over_the_sweep
         attention_rows_op(9, 4, 256, 512, 9, SLIDING_LOWER),
         sliding_op(515, 5),
     ]);
+    ops
+}
+
+#[test]
+fn the_backend_neutral_form_decision_equals_the_legacy_metal_form_over_the_sweep_and_the_misfits() {
+    assert_default_sizing();
+    let mut cells = 0_u32;
+    let mut row_tiled_cells = 0_u32;
+    let ops = sweep_ops();
     for op in &ops {
         for policy in [NumericPolicy::llama_relaxed(), NumericPolicy::bit_exact()] {
             let resolved = lowered(op, policy, &EmitKnobs::default());
-            let recomputed =
-                recomputed_cached_attention_form(&resolved, policy, AttentionRowSchedule::legacy());
+            let geometry_form = crate::attention_geometry::attention_form(&resolved, policy, &executes());
             assert_eq!(
-                Some(legacy_form_from_geometry(&resolved, policy)),
-                recomputed,
-                "{:?}",
-                resolved.kind
-            );
-            assert_eq!(
-                resolved.attention_form, recomputed,
+                resolved.attention_form, geometry_form,
                 "lowered attention_form: {:?}",
                 resolved.kind
             );
             assert_eq!(
+                Some(legacy_form_from_geometry(&resolved, policy)),
+                resolved.attention_form,
+                "{:?}",
+                resolved.kind
+            );
+            assert_eq!(
                 cached_attention_form(&resolved, policy),
-                recomputed,
+                resolved.attention_form,
                 "the accessor reads the lowered form: {:?}",
                 resolved.kind
             );
@@ -352,6 +355,80 @@ fn the_backend_neutral_form_decision_equals_the_legacy_metal_form_over_the_sweep
     }
     assert!(row_tiled_cells > 0, "the sweep lowers at least one row-tiled form");
     assert_eq!(cells, 58, "29 ops x 2 policies");
+}
+
+fn lowered_under(op: &BoundOp, policy: NumericPolicy, schedule: AttentionSchedule) -> BoundOp {
+    lowered(
+        op,
+        policy,
+        &EmitKnobs::default().with_attention_schedule(schedule),
+    )
+}
+
+#[test]
+fn a_schedule_lowered_into_the_facts_keeps_the_legacy_block_and_takes_its_explicit_count_and_tile() {
+    assert_default_sizing();
+    let policy = NumericPolicy::llama_relaxed();
+    let schedules = [
+        (
+            "four simdgroups",
+            AttentionSchedule {
+                simdgroups: Some(4),
+                ..AttentionSchedule::NEUTRAL
+            },
+        ),
+        (
+            "two rows per tile",
+            AttentionSchedule {
+                tile_rows: Some(2),
+                ..AttentionSchedule::NEUTRAL
+            },
+        ),
+        (
+            "a non-legacy kernel axis",
+            AttentionSchedule {
+                whole_plane_row_tiled: false,
+                ..AttentionSchedule::NEUTRAL
+            },
+        ),
+    ];
+    let mut cells = 0_u32;
+    let mut explicit_cells = 0_u32;
+    for op in &sweep_ops() {
+        let legacy = lowered(op, policy, &EmitKnobs::default());
+        let legacy_block =
+            crate::attention_geometry::row_tiled_legacy_block(&executes(), &legacy.kind, policy);
+        for (label, schedule) in schedules {
+            let scheduled = lowered_under(op, policy, schedule);
+            if let Some(CachedAttentionForm::TwoRangeRowTiled {
+                rows_per_threadgroup,
+                simdgroups,
+                block,
+                ..
+            }) = scheduled.attention_form
+            {
+                assert_eq!(Some(block), legacy_block, "{label}: {:?}", scheduled.kind);
+                if let Some(count) = schedule.simdgroups {
+                    assert_eq!(simdgroups, count, "{label}: {:?}", scheduled.kind);
+                    explicit_cells += 1;
+                }
+                if let Some(rows) = schedule.tile_rows {
+                    assert_eq!(rows_per_threadgroup, rows, "{label}: {:?}", scheduled.kind);
+                    explicit_cells += 1;
+                }
+            }
+            if schedule.simdgroups.is_none() && schedule.tile_rows.is_none() {
+                assert_eq!(
+                    scheduled.attention_form, legacy.attention_form,
+                    "{label}: a schedule with no override leaves a per-row op's form alone: {:?}",
+                    scheduled.kind
+                );
+            }
+            cells += 1;
+        }
+    }
+    assert!(explicit_cells > 0, "the sweep lowers an explicit schedule to a row-tiled form");
+    assert_eq!(cells, 87, "29 ops x 3 schedules");
 }
 
 #[test]
@@ -2159,22 +2236,27 @@ fn explicit_simdgroup_count_updates_merge_admission_at_one_split() {
     let legacy_schedule = AttentionRowSchedule::legacy();
     let (_, selected_schedule) = AttentionMmaSelection::from_variant(selected)
         .expect("eight simdgroups form a typed row schedule");
-    let lowered_operation = lowered(&operation, policy, &EmitKnobs::default());
+    let legacy_operation = lowered(&operation, policy, &EmitKnobs::default());
+    let selected_operation = lowered_under(
+        &operation,
+        policy,
+        selected_schedule.attention_schedule(),
+    );
     assert_eq!(
-        cached_attention_live_splits_with_schedule(&lowered_operation, policy, legacy_schedule,),
+        cached_attention_live_splits_with_schedule(&legacy_operation, policy, legacy_schedule,),
         Some(2)
     );
     assert_eq!(
-        cached_attention_live_splits_with_schedule(&lowered_operation, policy, selected_schedule,),
+        cached_attention_live_splits_with_schedule(&selected_operation, policy, selected_schedule,),
         Some(1)
     );
     assert!(cached_attention_merge_needed_with_schedule(
-        &lowered_operation,
+        &legacy_operation,
         policy,
         legacy_schedule,
     ));
     assert!(!cached_attention_merge_needed_with_schedule(
-        &lowered_operation,
+        &selected_operation,
         policy,
         selected_schedule,
     ));
@@ -2189,12 +2271,12 @@ fn explicit_simdgroup_count_updates_merge_admission_at_one_split() {
             .contains(&Binding::Output(operation.node))
     );
     assert!(
-        emit_cached_attention_merge_with_schedule(&lowered_operation, policy, legacy_schedule)
+        emit_cached_attention_merge_with_schedule(&legacy_operation, policy, legacy_schedule)
             .expect("legacy merge selection resolves")
             .is_some()
     );
     assert!(
-        emit_cached_attention_merge_with_schedule(&lowered_operation, policy, selected_schedule)
+        emit_cached_attention_merge_with_schedule(&selected_operation, policy, selected_schedule)
             .expect("selected merge selection resolves")
             .is_none()
     );
@@ -3114,9 +3196,9 @@ fn flash_decomposition_emits_head_dim_512_reading_q_from_device() {
 fn flash_decomposition_refuses_a_head_whose_tiles_overflow_the_budget() {
     let op = flash_full_layer_op(512);
 
-    assert_eq!(flash_admission_within(&op.kind, 20_480), Ok(()));
+    assert_eq!(flash_admission_within(&executes(), &op.kind, 20_480), Ok(()));
     assert_eq!(
-        flash_admission_within(&op.kind, 20_479),
+        flash_admission_within(&executes(), &op.kind, 20_479),
         Err(FlashRefusal::ThreadgroupBytes)
     );
 }
@@ -3205,31 +3287,34 @@ fn flash_admission_table_names_the_condition_each_shape_fails() {
     ];
 
     for (name, op, expected) in cases {
-        assert_eq!(flash_admission(&op.kind), expected, "{name}");
+        assert_eq!(flash_admission(&executes(), &op.kind), expected, "{name}");
     }
     assert_eq!(
         flash_threadgroup_bytes_within(
+            &executes(),
             &flash_op(8, 128, 2048, 512, i64::MIN).kind,
             128,
             crate::sized::CACHED_ATTENTION_THREADGROUP_MEMORY_BYTES
         ),
-        10_752
+        Some(10_752)
     );
     assert_eq!(
         flash_threadgroup_bytes_within(
+            &executes(),
             &flash_op(8, 256, 2048, 512, i64::MIN).kind,
             256,
             crate::sized::CACHED_ATTENTION_THREADGROUP_MEMORY_BYTES
         ),
-        20_992
+        Some(20_992)
     );
     assert_eq!(
         flash_threadgroup_bytes_within(
+            &executes(),
             &flash_op(8, 512, 2048, 512, i64::MIN).kind,
             512,
             crate::sized::CACHED_ATTENTION_THREADGROUP_MEMORY_BYTES
         ),
-        20_480
+        Some(20_480)
     );
 }
 
@@ -3264,7 +3349,14 @@ fn flash_variant_round_trips_through_schedule_and_cache_token() {
 fn flash_cache_key_is_shared_by_every_admitted_prompt_length_of_one_shape() {
     let flash = flash_schedule(AttentionDecomposition::Flash);
     let policy = NumericPolicy::llama_relaxed();
-    let token = |rows: u64| flash.cache_token_for(&flash_op(8, 128, 2048, rows, i64::MIN), policy);
+    let token = |rows: u64| {
+        let op = lowered_under(
+            &flash_op(8, 128, 2048, rows, i64::MIN),
+            policy,
+            flash.attention_schedule(),
+        );
+        flash.cache_token_for(&op, policy)
+    };
 
     let base = token(512);
 
@@ -3273,8 +3365,15 @@ fn flash_cache_key_is_shared_by_every_admitted_prompt_length_of_one_shape() {
     assert_eq!(token(576), base, "q576 shares the q512 key");
     assert_eq!(token(485), base, "q485 shares the q512 key");
     assert_eq!(token(487), base, "q487 shares the q512 key");
-    let legacy = flash_schedule(AttentionDecomposition::Legacy)
-        .cache_token_for(&flash_op(8, 128, 2048, 512, i64::MIN), policy);
+    let legacy_schedule = flash_schedule(AttentionDecomposition::Legacy);
+    let legacy = legacy_schedule.cache_token_for(
+        &lowered_under(
+            &flash_op(8, 128, 2048, 512, i64::MIN),
+            policy,
+            legacy_schedule.attention_schedule(),
+        ),
+        policy,
+    );
     assert_ne!(legacy, base, "flash and legacy never share a key");
 }
 
@@ -3292,7 +3391,12 @@ fn flash_cache_key_follows_the_row_tile_alignment_legacy_resolves() {
             &EmitKnobs::default(),
         )
     };
-    let token = |rows: u64| flash.cache_token_for(&op(rows), policy);
+    let token = |rows: u64| {
+        flash.cache_token_for(
+            &lowered_under(&op(rows), policy, flash.attention_schedule()),
+            policy,
+        )
+    };
     let alignment = |rows: u64| flash_row_alignment(&op(rows).kind);
 
     assert_eq!(alignment(512), 2, "a full chunk resolves a two-row tile");
@@ -3302,7 +3406,7 @@ fn flash_cache_key_follows_the_row_tile_alignment_legacy_resolves() {
     assert!(token(512).contains("_a2"), "{}", token(512));
     assert!(
         matches!(
-            flash_admission(&op(2).kind),
+            flash_admission(&executes(), &op(2).kind),
             Err(FlashRefusal::LegacySplits { .. })
         ),
         "a one-unit tile is a split op, which flash refuses"
@@ -3334,7 +3438,7 @@ fn flash_where_admitted_gives_flash_to_an_admitted_op_and_legacy_to_a_refused_on
     let admitted = flash_full_layer_op(128);
     let refused = flash_op(16, 128, 2048, 512, i64::MIN);
     assert_eq!(
-        flash_admission(&refused.kind),
+        flash_admission(&executes(), &refused.kind),
         Err(FlashRefusal::QueryGroups)
     );
     let variant = flash_f16_variant(AttentionDecomposition::FlashWhereAdmitted);
@@ -3393,7 +3497,8 @@ fn flash_is_off_by_default_even_for_an_admitted_op() {
 #[test]
 fn flash_admission_refuses_an_op_legacy_splits_and_admits_one_it_runs_whole() {
     let split = flash_op(8, 128, 2048, 8, i64::MIN);
-    let Err(FlashRefusal::LegacySplits { splits }) = flash_admission(&split.kind) else {
+    let Err(FlashRefusal::LegacySplits { splits }) = flash_admission(&executes(), &split.kind)
+    else {
         panic!("q8 over 2048 cached keys at d128 g8 kv4 must refuse on Legacy's splits");
     };
     assert!(
@@ -3401,7 +3506,7 @@ fn flash_admission_refuses_an_op_legacy_splits_and_admits_one_it_runs_whole() {
         "the refusal names the split count Legacy resolves, got {splits}"
     );
     assert_eq!(
-        flash_admission(&flash_op(8, 128, 2048, 512, i64::MIN).kind),
+        flash_admission(&executes(), &flash_op(8, 128, 2048, 512, i64::MIN).kind),
         Ok(())
     );
 }

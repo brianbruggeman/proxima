@@ -735,6 +735,13 @@ fn flash_cache_key(bound: &BoundOp) -> String {
     let knobs = EmitKnobs::default();
     let (_, schedule) =
         AttentionMmaSelection::from_variant(flash_variant()).expect("flash selects");
+    let mut scheduled = [bound.clone()];
+    crate::lowering::lower(
+        &mut scheduled,
+        policy,
+        &executes().with_attention_schedule(schedule.attention_schedule()),
+    );
+    let [bound] = &scheduled;
     let quantized = bound.operand_formats().collect::<Vec<_>>();
     let grid = grid_spec_with_tile_height(bound, &quantized, policy, false, schedule, &knobs)
         .expect("flash grid");

@@ -380,6 +380,119 @@ pub struct AttentionLimits {
     pub row_tiled: bool,
     /// Whether the device renders the decode split form.
     pub decode_split: bool,
+    /// What the device's flash-decomposition kernel admits; `None` when the device renders none.
+    pub flash: Option<FlashLimits>,
+}
+
+/// The shapes a device's flash-decomposition kernel is verified for, carried in
+/// [`AttentionLimits::flash`] so `lower` can admit an op for flash without naming a backend.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct FlashLimits {
+    /// Head widths the kernel's lane map serves, e.g. `[128, 256, 512]`.
+    pub head_dims: &'static [u64],
+    /// Query heads per kv head the kernel's fragment map assumes, e.g. `8`.
+    pub query_groups: u64,
+    /// Simdgroups per flash threadgroup, e.g. `4`.
+    pub simdgroups: u64,
+}
+
+impl FlashLimits {
+    /// The limits both sides state, or `None` where they differ: two devices that disagree on a
+    /// flash shape share no flash kernel.
+    #[must_use]
+    pub const fn intersect(self, other: Self) -> Option<Self> {
+        if self.query_groups == other.query_groups
+            && self.simdgroups == other.simdgroups
+            && same_dims(self.head_dims, other.head_dims)
+        {
+            Some(self)
+        } else {
+            None
+        }
+    }
+}
+
+const fn same_dims(left: &[u64], right: &[u64]) -> bool {
+    if left.len() != right.len() {
+        return false;
+    }
+    let mut index = 0;
+    while index < left.len() {
+        if left[index] != right[index] {
+            return false;
+        }
+        index += 1;
+    }
+    true
+}
+
+/// How a plan asks flash to replace the Legacy row schedule.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum FlashSchedule {
+    /// Every op keeps the Legacy schedule.
+    Off,
+    /// Every op runs flash; an op flash does not admit has no row-tiled form.
+    Always,
+    /// An op runs flash where [`AttentionLimits::flash`] admits it and Legacy where it refuses.
+    WhereAdmitted,
+}
+
+/// The per-plan request that changes a cached attention op's form, as the `lower` stage reads it.
+///
+/// Teaching pointer: the form `lower` writes onto [`BoundOp::attention_form`] is a function of the
+/// op, the policy and [`Executes`]. A schedule is a request the plan makes, not a capability the
+/// device has, and the IR has no other carrier for one, so it rides in [`Executes`] where plan
+/// identity already hashes it. It holds only what moves the form; axes that change kernel text
+/// alone (kv reuse, prefetch, simd topology, query parallelism, MMA precision) are not here.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct AttentionSchedule {
+    /// Simdgroups per row-tiled threadgroup the plan fixes, e.g. `Some(4)`; `None` leaves the Legacy search.
+    pub simdgroups: Option<u64>,
+    /// Query rows per row-tiled threadgroup the plan fixes, e.g. `Some(8)`; `None` leaves the Legacy tile height.
+    pub tile_rows: Option<u64>,
+    /// Whether flash replaces the Legacy schedule.
+    pub flash: FlashSchedule,
+    /// Whether a whole-plane op may take the row-tiled form: true only while every other axis is Legacy.
+    pub whole_plane_row_tiled: bool,
+}
+
+impl AttentionSchedule {
+    /// The Legacy schedule: no override, no flash, whole planes row-tiled.
+    pub const NEUTRAL: Self = Self {
+        simdgroups: None,
+        tile_rows: None,
+        flash: FlashSchedule::Off,
+        whole_plane_row_tiled: true,
+    };
+
+    /// The request both sides make, or the Legacy field where they differ.
+    #[must_use]
+    pub const fn intersect(self, other: Self) -> Self {
+        Self {
+            simdgroups: match (self.simdgroups, other.simdgroups) {
+                (Some(left), Some(right)) if left == right => Some(left),
+                _ => None,
+            },
+            tile_rows: match (self.tile_rows, other.tile_rows) {
+                (Some(left), Some(right)) if left == right => Some(left),
+                _ => None,
+            },
+            flash: match (self.flash, other.flash) {
+                (FlashSchedule::Always, FlashSchedule::Always) => FlashSchedule::Always,
+                (FlashSchedule::WhereAdmitted, FlashSchedule::WhereAdmitted) => {
+                    FlashSchedule::WhereAdmitted
+                }
+                _ => FlashSchedule::Off,
+            },
+            whole_plane_row_tiled: self.whole_plane_row_tiled && other.whole_plane_row_tiled,
+        }
+    }
+}
+
+impl Default for AttentionSchedule {
+    fn default() -> Self {
+        Self::NEUTRAL
+    }
 }
 
 impl AttentionLimits {
@@ -424,6 +537,10 @@ impl AttentionLimits {
             splits_max: min_of(self.splits_max, other.splits_max),
             row_tiled: self.row_tiled && other.row_tiled,
             decode_split: self.decode_split && other.decode_split,
+            flash: match (self.flash, other.flash) {
+                (Some(left), Some(right)) => left.intersect(right),
+                _ => None,
+            },
         }
     }
 }
@@ -462,6 +579,9 @@ pub struct Executes {
     /// What the cached-attention geometry reads; `None` when the backend states none, so a
     /// neutral value never reads as a device that confirmed a threadgroup budget.
     pub attention: Option<AttentionLimits>,
+    /// The row schedule the plan asks of cached attention; [`AttentionSchedule::NEUTRAL`] is the
+    /// Legacy schedule and every device's default.
+    pub attention_schedule: AttentionSchedule,
     /// Lanes in one SIMD group, warp or subgroup, `Some(32)` on Apple GPUs and NVIDIA parts;
     /// `None` when the backend's probe does not know it.
     pub wave_width: Option<u32>,
@@ -576,6 +696,7 @@ impl Executes {
         attention_keys_per_split: None,
         attention_keys_per_split_at_scale: None,
         top_fraction_min_rows: None,
+        attention_schedule: AttentionSchedule::NEUTRAL,
     };
 
     /// The unfused algebra only.
@@ -607,6 +728,7 @@ impl Executes {
         attention_keys_per_split: None,
         attention_keys_per_split_at_scale: None,
         top_fraction_min_rows: None,
+        attention_schedule: AttentionSchedule::NEUTRAL,
     };
 
     #[must_use]
@@ -639,6 +761,7 @@ impl Executes {
             attention_keys_per_split: self.attention_keys_per_split,
             attention_keys_per_split_at_scale: self.attention_keys_per_split_at_scale,
             top_fraction_min_rows: self.top_fraction_min_rows,
+            attention_schedule: self.attention_schedule,
         }
     }
 
@@ -672,6 +795,7 @@ impl Executes {
             attention_keys_per_split: self.attention_keys_per_split,
             attention_keys_per_split_at_scale: self.attention_keys_per_split_at_scale,
             top_fraction_min_rows: self.top_fraction_min_rows,
+            attention_schedule: self.attention_schedule,
         }
     }
 
@@ -706,6 +830,7 @@ impl Executes {
             attention_keys_per_split: self.attention_keys_per_split,
             attention_keys_per_split_at_scale: self.attention_keys_per_split_at_scale,
             top_fraction_min_rows: self.top_fraction_min_rows,
+            attention_schedule: self.attention_schedule,
         }
     }
 
@@ -741,6 +866,7 @@ impl Executes {
             attention_keys_per_split: self.attention_keys_per_split,
             attention_keys_per_split_at_scale: self.attention_keys_per_split_at_scale,
             top_fraction_min_rows: self.top_fraction_min_rows,
+            attention_schedule: self.attention_schedule,
         }
     }
 
@@ -775,6 +901,7 @@ impl Executes {
             attention_keys_per_split: self.attention_keys_per_split,
             attention_keys_per_split_at_scale: self.attention_keys_per_split_at_scale,
             top_fraction_min_rows: self.top_fraction_min_rows,
+            attention_schedule: self.attention_schedule,
         }
     }
 
@@ -783,6 +910,16 @@ impl Executes {
     pub const fn with_attention(self, limits: AttentionLimits) -> Self {
         Self {
             attention: Some(limits),
+            ..self
+        }
+    }
+
+    /// Sets the row schedule the plan asks of cached attention; [`AttentionSchedule::NEUTRAL`]
+    /// restores Legacy.
+    #[must_use]
+    pub const fn with_attention_schedule(self, schedule: AttentionSchedule) -> Self {
+        Self {
+            attention_schedule: schedule,
             ..self
         }
     }
@@ -1012,6 +1149,7 @@ impl Executes {
             attention_keys_per_split: self.attention_keys_per_split,
             attention_keys_per_split_at_scale: self.attention_keys_per_split_at_scale,
             top_fraction_min_rows: self.top_fraction_min_rows,
+            attention_schedule: self.attention_schedule,
         }
     }
 
@@ -1144,6 +1282,7 @@ impl Executes {
                 (Some(left), Some(right)) => Some(if left > right { left } else { right }),
                 _ => None,
             },
+            attention_schedule: self.attention_schedule.intersect(other.attention_schedule),
         }
     }
 
@@ -1228,7 +1367,73 @@ mod tests {
         splits_max: 32,
         row_tiled: true,
         decode_split: true,
+        flash: None,
     };
+
+    const APPLE_FLASH: FlashLimits = FlashLimits {
+        head_dims: &[128, 256, 512],
+        query_groups: 8,
+        simdgroups: 4,
+    };
+
+    #[test]
+    fn executes_attention_schedule_defaults_to_neutral_and_separates_identity() {
+        let asked = AttentionSchedule {
+            simdgroups: Some(4),
+            ..AttentionSchedule::NEUTRAL
+        };
+
+        assert_eq!(Executes::BASE.attention_schedule, AttentionSchedule::NEUTRAL);
+        assert_eq!(Executes::CPU.attention_schedule, AttentionSchedule::NEUTRAL);
+        assert_ne!(Executes::BASE, Executes::BASE.with_attention_schedule(asked));
+        assert_eq!(
+            Executes::BASE
+                .with_attention_schedule(asked)
+                .with(Form::CachedAttention)
+                .attention_schedule,
+            asked
+        );
+    }
+
+    #[test]
+    fn executes_attention_schedule_intersect_keeps_agreement_and_falls_back_to_legacy() {
+        let four_groups = AttentionSchedule {
+            simdgroups: Some(4),
+            flash: FlashSchedule::Always,
+            ..AttentionSchedule::NEUTRAL
+        };
+        let eight_groups = AttentionSchedule {
+            simdgroups: Some(8),
+            whole_plane_row_tiled: false,
+            ..four_groups
+        };
+
+        let both = four_groups.intersect(eight_groups);
+
+        assert_eq!(both.simdgroups, None);
+        assert_eq!(both.flash, FlashSchedule::Always);
+        assert!(!both.whole_plane_row_tiled);
+        assert_eq!(
+            four_groups.intersect(AttentionSchedule::NEUTRAL).flash,
+            FlashSchedule::Off
+        );
+    }
+
+    #[test]
+    fn executes_flash_limits_intersect_to_none_when_the_devices_disagree() {
+        let wider = FlashLimits {
+            head_dims: &[128, 256],
+            ..APPLE_FLASH
+        };
+
+        assert_eq!(APPLE_FLASH.intersect(APPLE_FLASH), Some(APPLE_FLASH));
+        assert_eq!(APPLE_FLASH.intersect(wider), None);
+        let with_flash = AttentionLimits {
+            flash: Some(APPLE_FLASH),
+            ..APPLE_ATTENTION
+        };
+        assert_eq!(with_flash.intersect(APPLE_ATTENTION).flash, None);
+    }
 
     #[test]
     fn executes_attention_facts_default_to_none_and_separate_identity() {

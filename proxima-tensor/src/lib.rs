@@ -283,9 +283,10 @@ pub use bind::{
 };
 #[cfg(any(feature = "std", feature = "alloc"))]
 pub use bind::{
-    ActivationLimits, AttentionLimits, BodyStep, BoundOp, BoundOpBuilder, BoundOpKind,
-    BoundOperand, CachedAttentionArithmetic, CachedAttentionForm, ComposedBody, ContractionLimits,
-    DeviceLimits, DeviceMemory, Executes, Form, FormSet, INDEX32_REACH_LIMIT, Layout, Lookup,
+    ActivationLimits, AttentionLimits, AttentionSchedule, BodyStep, BoundOp, BoundOpBuilder,
+    BoundOpKind, BoundOperand, CachedAttentionArithmetic, CachedAttentionForm, ComposedBody,
+    ContractionLimits, DeviceLimits, DeviceMemory, Executes, FlashLimits, FlashSchedule, Form,
+    FormSet, INDEX32_REACH_LIMIT, Layout, Lookup,
     MoeWeighting, ReduceLimits, Refusal, ScorePlanes, StepArg, bind, bind_unfused,
     bind_with_fusion, bind_with_fusion_for, bind_without_reduce_epilogue_fusion, block_node_ids,
     correct_packed_matmul_layouts, dead_resolved_nodes, decode_split_shape_fits,

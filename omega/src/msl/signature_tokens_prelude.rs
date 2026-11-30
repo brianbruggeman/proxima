@@ -1,5 +1,3 @@
-#[cfg(feature = "metal-attn-split-rows")]
-use super::cached_attention_flash_tiled::{FLASH_SIMDGROUPS, flash_admission};
 use super::dialect::Msl;
 use super::*;
 use crate::attention_geometry as geometry;
@@ -8,6 +6,8 @@ use alloc::borrow::Cow;
 use proxima_numeric::block_layout::BlockLayout;
 use proxima_numeric::float_layout::FloatLayout;
 use proxima_tensor::bind::ScorePlanes;
+#[cfg(feature = "metal-attn-variants")]
+use proxima_tensor::{AttentionSchedule, FlashSchedule};
 
 pub(super) const SELECTION_THREADGROUP_WIDTH: u64 = 1024;
 
@@ -2141,8 +2141,36 @@ pub(crate) enum AttentionTileHeightSelection {
     Rows16,
 }
 
+impl AttentionSimdgroupCountSelection {
+    #[cfg(feature = "metal-attn-variants")]
+    const fn explicit_count(self) -> Option<u64> {
+        match self {
+            Self::Legacy => None,
+            #[cfg(feature = "metal-attn-variants")]
+            Self::Groups2 => Some(2),
+            #[cfg(feature = "metal-attn-variants")]
+            Self::Groups4 => Some(4),
+            #[cfg(feature = "metal-attn-variants")]
+            Self::Groups8 => Some(8),
+        }
+    }
+}
+
+impl AttentionDecomposition {
+    #[cfg(feature = "metal-attn-variants")]
+    const fn flash_schedule(self) -> FlashSchedule {
+        match self {
+            Self::Legacy => FlashSchedule::Off,
+            #[cfg(feature = "metal-attn-variants")]
+            Self::Flash => FlashSchedule::Always,
+            #[cfg(feature = "metal-attn-variants")]
+            Self::FlashWhereAdmitted => FlashSchedule::WhereAdmitted,
+        }
+    }
+}
+
 impl AttentionTileHeightSelection {
-    #[cfg(feature = "metal-attn-split-rows")]
+    #[cfg(feature = "metal-attn-variants")]
     const fn explicit_rows(self) -> Option<u64> {
         match self {
             Self::Legacy => None,
@@ -2193,15 +2221,18 @@ impl AttentionRowSchedule {
         }
     }
 
-    /// The schedule one op runs: `FlashWhereAdmitted` resolves to `Flash` where [`flash_admission`] admits `kind` and to
-    /// `Legacy` where it refuses; every other decomposition is already per-plan and passes through.
+    /// The decomposition one op's kernel text and identity name: `FlashWhereAdmitted` resolves to `Flash` where
+    /// [`geometry::flash_admission`] admits `kind` and to `Legacy` where it refuses, the same per-op rule `lower` applies
+    /// to the form through [`AttentionRowSchedule::attention_schedule`]; every other decomposition passes through.
     #[cfg(feature = "metal-attn-split-rows")]
     pub(crate) fn for_op(self, kind: &BoundOpKind) -> Self {
         #[cfg(not(feature = "metal-attn-variants"))]
         let _ = kind;
         match self.decomposition {
             #[cfg(feature = "metal-attn-variants")]
-            AttentionDecomposition::FlashWhereAdmitted if flash_admission(kind).is_ok() => {
+            AttentionDecomposition::FlashWhereAdmitted
+                if geometry::flash_admission(&executes(), kind).is_ok() =>
+            {
                 self.with_decomposition(AttentionDecomposition::Flash)
             }
             #[cfg(feature = "metal-attn-variants")]
@@ -2210,6 +2241,35 @@ impl AttentionRowSchedule {
             }
             _ => self,
         }
+    }
+
+    /// The part of the schedule that moves the form `lower` writes: what `Plan::set_attention_variant` and the
+    /// attention-variant emit entries state to `lower` through [`EmitKnobs::attention_schedule`]. Every axis
+    /// that changes kernel text alone is left out.
+    #[cfg(feature = "metal-attn-variants")]
+    pub(crate) const fn attention_schedule(self) -> AttentionSchedule {
+        AttentionSchedule {
+            simdgroups: self.simdgroup_count.explicit_count(),
+            tile_rows: self.tile_height.explicit_rows(),
+            flash: self.decomposition.flash_schedule(),
+            whole_plane_row_tiled: self.kernel_axes_legacy(),
+        }
+    }
+
+    #[cfg(feature = "metal-attn-variants")]
+    const fn kernel_axes_legacy(self) -> bool {
+        matches!(self.kv_reuse, AttentionKvReuseMode::Legacy)
+            && matches!(self.tile_height, AttentionTileHeightSelection::Legacy)
+            && matches!(
+                self.query_parallelism,
+                AttentionQueryParallelismSelection::Legacy
+            )
+            && matches!(self.prefetch, AttentionPrefetchSelection::Off)
+            && matches!(self.simd_topology, AttentionSimdTopologySelection::Legacy)
+            && matches!(
+                self.simdgroup_count,
+                AttentionSimdgroupCountSelection::Legacy
+            )
     }
 
     #[cfg(feature = "metal-attn-split-rows")]
@@ -2225,19 +2285,7 @@ impl AttentionRowSchedule {
 
     #[cfg(feature = "metal-attn-variants")]
     pub(crate) const fn is_legacy(self) -> bool {
-        matches!(self.kv_reuse, AttentionKvReuseMode::Legacy)
-            && matches!(self.tile_height, AttentionTileHeightSelection::Legacy)
-            && matches!(
-                self.query_parallelism,
-                AttentionQueryParallelismSelection::Legacy
-            )
-            && matches!(self.prefetch, AttentionPrefetchSelection::Off)
-            && matches!(self.simd_topology, AttentionSimdTopologySelection::Legacy)
-            && matches!(
-                self.simdgroup_count,
-                AttentionSimdgroupCountSelection::Legacy
-            )
-            && matches!(self.decomposition, AttentionDecomposition::Legacy)
+        self.kernel_axes_legacy() && matches!(self.decomposition, AttentionDecomposition::Legacy)
     }
 
     #[cfg(feature = "metal-attn-variants")]
@@ -2277,7 +2325,7 @@ impl AttentionRowSchedule {
         }
     }
 
-    #[cfg(feature = "metal-attn-split-rows")]
+    #[cfg(feature = "metal-attn-variants")]
     pub(crate) const fn tile_height(self) -> AttentionTileHeightSelection {
         self.tile_height
     }
@@ -2330,22 +2378,6 @@ impl AttentionRowSchedule {
     #[cfg(feature = "metal-attn-variants")]
     const fn simdgroup_count(self) -> AttentionSimdgroupCountSelection {
         self.simdgroup_count
-    }
-
-    #[cfg(feature = "metal-attn-split-rows")]
-    fn resolved_simdgroup_count(self, kind: &BoundOpKind, policy: NumericPolicy) -> u64 {
-        if self.is_flash() {
-            return FLASH_SIMDGROUPS;
-        }
-        match self.simdgroup_count {
-            AttentionSimdgroupCountSelection::Legacy => legacy_simdgroup_count(kind, policy),
-            #[cfg(feature = "metal-attn-variants")]
-            AttentionSimdgroupCountSelection::Groups2 => 2,
-            #[cfg(feature = "metal-attn-variants")]
-            AttentionSimdgroupCountSelection::Groups4 => 4,
-            #[cfg(feature = "metal-attn-variants")]
-            AttentionSimdgroupCountSelection::Groups8 => 8,
-        }
     }
 
     #[cfg(feature = "metal-attn-variants")]
@@ -2451,8 +2483,8 @@ impl AttentionRowSchedule {
             else {
                 return String::new();
             };
-            let legacy = cached_attention_form(bound, policy);
-            let active = cached_attention_form_with_schedule(bound, policy, self);
+            let legacy = geometry::attention_form(bound, policy, &executes());
+            let active = bound.attention_form;
             let class = |form: Option<CachedAttentionForm>| match form {
                 Some(CachedAttentionForm::TwoRangeRowTiled {
                     rows_per_threadgroup,
@@ -2612,100 +2644,20 @@ pub(crate) fn effective_context_chunk_cap(query_groups: u64, head_dim: u64) -> u
 #[must_use]
 pub(crate) fn cached_attention_form(
     op: &BoundOp,
-    policy: NumericPolicy,
+    _policy: NumericPolicy,
 ) -> Option<CachedAttentionForm> {
-    cached_attention_form_with_tile_height(op, policy, AttentionTileHeightSelection::Legacy)
+    op.attention_form
 }
 
-#[cfg(any(
-    test,
-    all(feature = "metal", target_os = "macos"),
-    feature = "wgpu-backend",
-    feature = "cuda"
-))]
-pub(crate) fn cached_attention_form_with_tile_height(
-    op: &BoundOp,
-    policy: NumericPolicy,
-    tile_height_selection: AttentionTileHeightSelection,
-) -> Option<CachedAttentionForm> {
-    cached_attention_form_with_schedule(
-        op,
-        policy,
-        AttentionRowSchedule {
-            tile_height: tile_height_selection,
-            ..AttentionRowSchedule::legacy()
-        },
-    )
-}
-
-/// The Legacy schedule reads the form `lower` chose (`BoundOp::attention_form`, `None` for a
-/// non-attention op or an unlowered one); any other schedule is decided here until it lowers.
+/// The form `lower` chose (`BoundOp::attention_form`, `None` for a non-attention op or an unlowered
+/// one) for every schedule: the op was lowered under the plan's `Executes::attention_schedule`, so
+/// the form already is the scheduled one and nothing is recomputed here.
 pub(crate) fn cached_attention_form_with_schedule(
     op: &BoundOp,
-    policy: NumericPolicy,
-    schedule: AttentionRowSchedule,
+    _policy: NumericPolicy,
+    _schedule: AttentionRowSchedule,
 ) -> Option<CachedAttentionForm> {
-    #[cfg(feature = "metal-attn-split-rows")]
-    let schedule = schedule.for_op(&op.kind);
-    if schedule == AttentionRowSchedule::legacy() {
-        return op.attention_form;
-    }
-    recomputed_cached_attention_form(op, policy, schedule)
-}
-
-pub(crate) fn recomputed_cached_attention_form(
-    op: &BoundOp,
-    policy: NumericPolicy,
-    schedule: AttentionRowSchedule,
-) -> Option<CachedAttentionForm> {
-    let kind = &op.kind;
-    let BoundOpKind::CachedAttention {
-        cached_key_rows,
-        planes,
-        ..
-    } = kind
-    else {
-        return None;
-    };
-    // a where-admitted decomposition is per-op: every reader of the form (the kernel, the grid, the identity) sees the resolved one
-    #[cfg(feature = "metal-attn-split-rows")]
-    let schedule = schedule.for_op(kind);
-    #[cfg(not(feature = "metal-attn-split-rows"))]
-    let _ = schedule;
-    // a whole-plane op is one range of eight operands with no ninth; above the per-row threshold it is the row-tiled form over an empty cached range
-    #[cfg(feature = "metal-attn-split-rows")]
-    if *planes == ScorePlanes::Whole
-        && let Some(tiled) = row_tiled_form(kind, policy, schedule)
-    {
-        return Some(tiled);
-    }
-    #[cfg(not(feature = "metal-attn-split-rows"))]
-    let _ = planes;
-    #[cfg(not(any(feature = "metal-attn-split-rows", feature = "metal-attn-split-decode")))]
-    let _ = policy;
-    // below the row-tiling threshold a whole-plane op with many keys is the decode split over an empty cached range
-    #[cfg(feature = "metal-attn-split-decode")]
-    if *planes == ScorePlanes::Whole
-        && let Some(split) = decode_split_form(kind, policy)
-    {
-        return Some(split);
-    }
-    if !geometry::has_ninth_operand(kind) {
-        return Some(CachedAttentionForm::Static);
-    }
-    if *cached_key_rows == 0 {
-        let merge = geometry::single_range_merges(&executes(), op);
-        return Some(CachedAttentionForm::SingleRangeDynamic { merge });
-    }
-    #[cfg(feature = "metal-attn-split-rows")]
-    if let Some(tiled) = row_tiled_form(kind, policy, schedule) {
-        return Some(tiled);
-    }
-    #[cfg(feature = "metal-attn-split-decode")]
-    if let Some(split) = decode_split_form(kind, policy) {
-        return Some(split);
-    }
-    Some(CachedAttentionForm::TwoRangeCachedBound)
+    op.attention_form
 }
 
 #[cfg(all(feature = "metal-attn-variants", feature = "metal-attn-split-rows"))]
@@ -2750,7 +2702,7 @@ pub(crate) fn validate_tile_height_selection(
         * geometry::tile_unit_fragments_for(
             *query_groups,
             *head_dim,
-            schedule.resolved_simdgroup_count(&resolved.kind, policy),
+            scheduled_simdgroups(schedule, &resolved.kind, policy),
         )
         > crate::sized::ATTENTION_ROWS_ACCUMULATOR_FRAGMENTS
     {
@@ -2849,7 +2801,7 @@ pub(crate) fn validate_simd_topology_selection(
         Some("SIMD topology requires grouped query heads")
     } else if schedule.is_per_head_topology()
         && !head_dim
-            .is_multiple_of(16 * schedule.resolved_simdgroup_count(&resolved.kind, policy))
+            .is_multiple_of(16 * scheduled_simdgroups(schedule, &resolved.kind, policy))
     {
         Some("per-head topology requires at least two 8-wide fragments per simdgroup")
     } else {
@@ -2892,8 +2844,20 @@ pub(crate) fn validate_simdgroup_count_selection(
     })
 }
 
-/// Refuses a flash decomposition the op does not admit, with the [`FlashRefusal`] reason
-/// ([`flash_admission`] is the decision; this only renders it as the axis error).
+/// The simdgroup count `schedule` gives `kind` under the device's facts, for the reasons a validator
+/// names when the scheduled form is not row-tiled.
+#[cfg(all(feature = "metal-attn-variants", feature = "metal-attn-split-rows"))]
+fn scheduled_simdgroups(
+    schedule: AttentionRowSchedule,
+    kind: &BoundOpKind,
+    policy: NumericPolicy,
+) -> u64 {
+    let facts = executes().with_attention_schedule(schedule.attention_schedule());
+    geometry::scheduled_simdgroups(&facts, kind, policy).unwrap_or(1)
+}
+
+/// Refuses a flash decomposition the op does not admit, with the [`geometry::FlashRefusal`] reason
+/// ([`geometry::flash_admission`] is the decision; this only renders it as the axis error).
 #[cfg(all(feature = "metal-attn-variants", feature = "metal-attn-split-rows"))]
 pub(crate) fn validate_decomposition_selection(
     resolved: &BoundOp,
@@ -2902,35 +2866,12 @@ pub(crate) fn validate_decomposition_selection(
     if !schedule.is_flash() || !matches!(resolved.kind, BoundOpKind::CachedAttention { .. }) {
         return Ok(());
     }
-    flash_admission(&resolved.kind).map_err(|refusal| {
+    geometry::flash_admission(&executes(), &resolved.kind).map_err(|refusal| {
         EmitError::CachedAttentionVariantAxisNotSupported {
             axis: "decomposition",
             value: refusal.reason(),
         }
     })
-}
-
-/// The decode split form of a two-range cached-bound op, when the op and the
-/// policy both admit it: one new key per query row and a row count
-/// [`decode_split_serves_rows`] admits (a single decode row, with
-/// `metal-attn-split-rows` also the rows below the row-tiled form), a full-rotary
-/// head whose width is a whole number of float4 lanes (the block-staged body's
-/// V accumulate), and a policy granting both the cross-threadgroup merge and
-/// the in-block tree reduce. Anything else stays
-/// [`CachedAttentionForm::TwoRangeCachedBound`].
-///
-/// A [`ScorePlanes::Whole`] op (eight operands, no cache, no sink, `head_dim` a
-/// whole number of 8-wide merge lanes) is admitted over its empty cached range
-/// at any row count, once its keys span more than one split or one simdgroup's
-/// share; the caller reaches this only after [`row_tiled_form`] declined the op
-/// (rows below the threshold, or a head the MMA fragments do not tile), so
-/// every row stays its own set of threadgroups. The split count is
-/// [`decode_splits_for`] of its key count.
-#[cfg(feature = "metal-attn-split-decode")]
-#[must_use]
-fn decode_split_form(kind: &BoundOpKind, policy: NumericPolicy) -> Option<CachedAttentionForm> {
-    let (splits, chunks) = geometry::decode_split_shape(&executes(), kind, policy)?;
-    Some(CachedAttentionForm::TwoRangeDecodeSplit { splits, chunks })
 }
 
 /// Threadgroups per query head for the decode split form, from the bucket
@@ -2978,65 +2919,6 @@ pub(crate) fn decode_simdgroup_cap(head_dim: u64) -> u64 {
 #[must_use]
 pub(crate) fn decode_lanes_per_key() -> u64 {
     SIMD_WIDTH / crate::sized::ATTENTION_DECODE_KEYS_IN_FLIGHT
-}
-
-/// The row-tiled form of a two-range cached-bound op, when the op and the
-/// policy both admit it: `K = query_rows = new_key_rows` rows from
-/// `[attention_rows].mma_min_query_rows` up, a full-rotary head whose width is
-/// a whole number of 8-wide MMA fragments per simdgroup, a key block that is a whole number of fragments per simdgroup,
-/// eight rows at least when the query groups do not fill whole 8-row MMA
-/// blocks (so a fragment can be eight rows of one head), one tile unit that
-/// fits the register and threadgroup memory budgets ([`tile_unit_fragments`],
-/// [`row_tile_bytes`]), and a policy granting both the cross-threadgroup merge
-/// and the in-block tree reduce. Anything else falls through to
-/// [`decode_split_form`] or [`CachedAttentionForm::TwoRangeCachedBound`].
-#[cfg(feature = "metal-attn-split-rows")]
-#[must_use]
-fn row_tiled_form(
-    kind: &BoundOpKind,
-    policy: NumericPolicy,
-    schedule: AttentionRowSchedule,
-) -> Option<CachedAttentionForm> {
-    let BoundOpKind::CachedAttention {
-        query_groups,
-        planes,
-        ..
-    } = kind
-    else {
-        return None;
-    };
-    // only the legacy schedule reads a whole plane, so flash and the variants keep the per-row form
-    #[cfg(feature = "metal-attn-variants")]
-    let whole_schedule_refused = !schedule.is_legacy() || schedule.is_flash();
-    #[cfg(not(feature = "metal-attn-variants"))]
-    let whole_schedule_refused = schedule.is_flash();
-    if *planes == ScorePlanes::Whole && whole_schedule_refused {
-        return None;
-    }
-    let flash = schedule.is_flash();
-    if flash && flash_admission(kind).is_err() {
-        return None;
-    }
-    let selected_rows = if flash {
-        Some(geometry::tile_unit(*query_groups).0)
-    } else {
-        schedule.tile_height().explicit_rows()
-    };
-    let (splits, rows_per_threadgroup, simdgroups, block) = geometry::row_tiled_shape(
-        &executes(),
-        kind,
-        policy,
-        schedule.resolved_simdgroup_count(kind, policy),
-        legacy_block(kind, policy),
-        selected_rows,
-        flash,
-    )?;
-    Some(CachedAttentionForm::TwoRangeRowTiled {
-        splits,
-        rows_per_threadgroup,
-        simdgroups,
-        block,
-    })
 }
 
 /// Threadgroups the row-tiled partial dispatches: one per `(kv_head, row tile,

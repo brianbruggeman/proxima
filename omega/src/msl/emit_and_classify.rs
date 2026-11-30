@@ -129,12 +129,15 @@ pub(crate) fn emit_with_attention_variant_and_knobs(
     variant: AttentionVariant,
     knobs: &EmitKnobs,
 ) -> Result<Kernel, EmitError> {
-    let resolved = &lowered(resolved, numeric_policy, knobs);
     validate_attention_variant_storage(resolved, variant.kv_storage)?;
     let (mma_selection, row_schedule) =
         AttentionMmaSelection::from_variant(variant).map_err(|(axis, value)| {
             EmitError::CachedAttentionVariantAxisNotSupported { axis, value }
         })?;
+    let knobs = &knobs
+        .clone()
+        .with_attention_schedule(row_schedule.attention_schedule());
+    let resolved = &lowered(resolved, numeric_policy, knobs);
     let row_schedule = effective_attention_row_schedule(resolved, numeric_policy, row_schedule);
     #[cfg(feature = "metal-attn-split-rows")]
     validate_tile_height_selection(resolved, numeric_policy, row_schedule)?;
@@ -176,14 +179,17 @@ pub(crate) fn inspect_attention_variant_and_knobs(
     variant: AttentionVariant,
     knobs: &EmitKnobs,
 ) -> Result<AttentionDispatchManifest, EmitError> {
-    let resolved = &lowered(resolved, numeric_policy, knobs);
     let kernel = emit_with_attention_variant_and_knobs(resolved, numeric_policy, variant, knobs)?;
-    let quantized = resolved.operand_formats().collect::<Vec<_>>();
-    let cache_codec = cached_attention_kv_codec(resolved.node, &quantized)?;
     let (mma_selection, selected_schedule) =
         AttentionMmaSelection::from_variant(variant).map_err(|(axis, value)| {
             EmitError::CachedAttentionVariantAxisNotSupported { axis, value }
         })?;
+    let knobs = &knobs
+        .clone()
+        .with_attention_schedule(selected_schedule.attention_schedule());
+    let resolved = &lowered(resolved, numeric_policy, knobs);
+    let quantized = resolved.operand_formats().collect::<Vec<_>>();
+    let cache_codec = cached_attention_kv_codec(resolved.node, &quantized)?;
     let row_schedule =
         effective_attention_row_schedule(resolved, numeric_policy, selected_schedule);
     let form = cached_attention_form_with_schedule(resolved, numeric_policy, row_schedule).ok_or(

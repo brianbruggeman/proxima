@@ -1,4 +1,3 @@
-use super::flash_refusal::FlashRefusal;
 use super::layout_render::{hardware_type, readable_scalar_cache};
 use super::*;
 use crate::attention_geometry as geometry;
@@ -7,104 +6,6 @@ use proxima_numeric::float_layout::FloatLayout;
 /// Simdgroups per flash threadgroup: llama.cpp's `nsg` for a head of fewer than 512 elements,
 /// read from `[attention_rows].flash_simdgroups` in `omega-runtime.toml`.
 pub(super) const FLASH_SIMDGROUPS: u64 = crate::sized::ATTENTION_ROWS_FLASH_SIMDGROUPS;
-
-/// The head widths flash is verified against Legacy for: the three served attention widths. Each is
-/// a whole number of float4 per lane of one simdgroup (`head_dim / 128` per lane), which is what
-/// the body's O rescale and row write step by.
-const FLASH_HEAD_DIMS: [u64; 3] = [128, 256, 512];
-
-/// Keys one flash block walks for `kind`: the Legacy block of the op, because bit parity with
-/// Legacy needs the same block boundaries (the online-softmax rescale lands per block). Policy is
-/// `llama_relaxed`, the one `legacy_split_refusal` reads Legacy's form under.
-fn flash_block(kind: &BoundOpKind) -> u64 {
-    legacy_block(kind, NumericPolicy::llama_relaxed())
-}
-
-/// Whether the flash body stages Q in threadgroup memory for `head_dim` under `budget`: it does
-/// while the stage `sq` (`16 * (head_dim / 2 + 8)` floats) fits beside the output and scores, and
-/// otherwise reads Q from device f32, as Legacy does once its query tile is over
-/// `query_tile_staged`'s limits (`signature_tokens_prelude.rs`). Both are binary32 reads of the same
-/// values, so the choice moves no rounding.
-fn flash_stages_query(kind: &BoundOpKind, head_dim: u64, budget: u64) -> bool {
-    flash_bytes(kind, head_dim, true) <= budget
-}
-
-fn flash_bytes(kind: &BoundOpKind, head_dim: u64, staged: bool) -> u64 {
-    let stage = if staged { 16 * (head_dim / 2 + 8) } else { 0 };
-    let floats = stage + 8 * head_dim + 8 * flash_block(kind);
-    floats * core::mem::size_of::<f32>() as u64
-}
-
-/// Static threadgroup bytes the flash body declares for `head_dim` within `budget`: the Q stage
-/// `sq` when [`flash_stages_query`] (`16 * (head_dim / 2 + 8)` floats), the output `so`
-/// (`8 * head_dim`) and the scores `ss` (`8 * block`), each one accumulator scalar wide.
-pub(super) fn flash_threadgroup_bytes_within(kind: &BoundOpKind, head_dim: u64, budget: u64) -> u64 {
-    flash_bytes(kind, head_dim, flash_stages_query(kind, head_dim, budget))
-}
-
-/// The query heads per kv head the flash body's fragment map assumes.
-const FLASH_QUERY_GROUPS: u64 = 8;
-
-/// Admits `kind` for the flash body, or names the one condition it fails: a sinked, causal op,
-/// full or sliding-window over the cached keys, of eight query heads per kv head. Conditions are checked in the order of [`FlashRefusal`]; the first
-/// failure is the reason. Head dims 128, 256 and 512 are the shapes verified; 512 reads Q
-/// from device (its Q stage would not fit); a shape whose tiles exceed the budget even so fails
-/// `ThreadgroupBytes`.
-///
-/// Any query row count is admitted: the keys of the new rows past the last whole tile run the
-/// scalar `flash_tail` step, as the row-tiled kernel's `mode == 2`. Tile loads are guarded by the
-/// block's live column count, so a tile never starts past the live keys; the K and V buffers are
-/// bound from the cached extent (`proxima-tensor/src/physical.rs:47`, `cached_key_width =
-/// cached_key_rows * head_dim`), so a tile that ends past the live keys loads only the rows inside them (`load_k_rows` clamps the key row as the row-tiled kernel's `omega_load_key_matrix`, `load_v_rows` zeroes the rest), whatever the extent. Keys between the live length and the tile end
-/// are masked to -inf by `visible` and their V rows zeroed, as the row-tiled kernel.
-pub(super) fn flash_admission(kind: &BoundOpKind) -> Result<(), FlashRefusal> {
-    flash_admission_within(kind, crate::sized::CACHED_ATTENTION_THREADGROUP_MEMORY_BYTES)
-}
-
-/// [`flash_admission`] against an explicit threadgroup-memory `budget`.
-pub(super) fn flash_admission_within(kind: &BoundOpKind, budget: u64) -> Result<(), FlashRefusal> {
-    let BoundOpKind::CachedAttention {
-        query_rows,
-        new_key_rows,
-        query_groups,
-        head_dim,
-        new_upper_inclusive,
-        attention_sink,
-        ..
-    } = kind
-    else {
-        return Err(FlashRefusal::NotCachedAttention);
-    };
-    let checks = [
-        (*attention_sink, FlashRefusal::NoAttentionSink),
-        (*query_groups == FLASH_QUERY_GROUPS, FlashRefusal::QueryGroups),
-        (FLASH_HEAD_DIMS.contains(head_dim), FlashRefusal::HeadDim),
-        (*new_upper_inclusive == 0, FlashRefusal::NewKeysNotCausal),
-        (query_rows == new_key_rows, FlashRefusal::QueryRowsDifferFromNewKeys),
-        (
-            flash_threadgroup_bytes_within(kind, *head_dim, budget) <= budget,
-            FlashRefusal::ThreadgroupBytes,
-        ),
-    ];
-    checks
-        .into_iter()
-        .find_map(|(holds, refusal)| (!holds).then_some(refusal))
-        .map_or_else(|| legacy_split_refusal(kind), Err)
-}
-
-/// Refuses an op whose Legacy row-tiled form splits the key range: the same `rows_per_threadgroup_for` and
-/// `row_tiled_splits` Legacy's `row_tiled_form` calls, over Legacy's simdgroup count. One rule for `Flash` and
-/// `FlashWhereAdmitted`, so a flash op never runs one pass where Legacy runs several.
-fn legacy_split_refusal(kind: &BoundOpKind) -> Result<(), FlashRefusal> {
-    if !matches!(kind, BoundOpKind::CachedAttention { .. }) {
-        return Err(FlashRefusal::NotCachedAttention);
-    }
-    // llama_relaxed grants the merge and the tree reduce, the two rewrites a split needs
-    match geometry::row_tiled_legacy_shape(&executes(), kind, NumericPolicy::llama_relaxed()) {
-        Some((splits, ..)) if splits > 1 => Err(FlashRefusal::LegacySplits { splits }),
-        _ => Ok(()),
-    }
-}
 
 /// The flash-decomposition kernel (`AttentionDecomposition::Flash`) for the cached-attention
 /// contract the row-tiled form dispatches: same buffers, same `Uniforms`, grid `kv_heads * rows`
@@ -136,7 +37,7 @@ pub(super) fn render_cached_attention_flash_tiled(
             found: resolved.kind.name(),
         });
     };
-    flash_admission(&resolved.kind).map_err(|refusal| {
+    geometry::flash_admission(&executes(), &resolved.kind).map_err(|refusal| {
         EmitError::CachedAttentionVariantAxisNotSupported {
             axis: "decomposition",
             value: refusal.reason(),
@@ -165,7 +66,8 @@ pub(super) fn render_cached_attention_flash_tiled(
         format!("{cached_lower_inclusive}L")
     };
     let half_dim = head_dim / 2;
-    let staged = flash_stages_query(
+    let staged = geometry::flash_stages_query(
+        &executes(),
         &resolved.kind,
         *head_dim,
         crate::sized::CACHED_ATTENTION_THREADGROUP_MEMORY_BYTES,
@@ -205,7 +107,12 @@ pub(super) fn render_cached_attention_flash_tiled(
         )
     };
     let simdgroups = FLASH_SIMDGROUPS;
-    let block = flash_block(&resolved.kind);
+    let block = geometry::flash_block(&executes(), &resolved.kind).ok_or(
+        EmitError::CachedAttentionVariantAxisNotSupported {
+            axis: "decomposition",
+            value: geometry::FlashRefusal::NoFlashFacts.reason(),
+        },
+    )?;
     let substitutions = [
         ("@QK_HELPERS@", qk_helpers.to_string()),
         ("@QK_FRAGS@", qk_frags.to_string()),

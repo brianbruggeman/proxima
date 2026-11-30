@@ -7499,17 +7499,22 @@ pub(super) mod attention_scratch_len_tests {
         };
 
         let policy = NumericPolicy::llama_relaxed();
-        let bound = row_tiled_capacity_bound(8, 4096, 8);
+        let legacy_bound = row_tiled_capacity_bound(8, 4096, 8);
         let (_, selected_schedule) = AttentionMmaSelection::from_variant(AttentionVariant {
             simdgroup_count: AttentionSimdgroupCount::Groups8,
             ..AttentionVariant::default()
         })
         .expect("the row-tiled simdgroup choice converts into a schedule");
         let legacy_schedule = AttentionRowSchedule::legacy();
+        let mut scheduled = [legacy_bound.clone()];
+        let selected_facts = crate::msl::executes()
+            .with_attention_schedule(selected_schedule.attention_schedule());
+        crate::lowering::lower(&mut scheduled, policy, &selected_facts);
+        let [bound] = scheduled;
         let CachedAttentionForm::TwoRangeRowTiled {
             splits: legacy_splits,
             ..
-        } = crate::msl::cached_attention_form_with_schedule(&bound, policy, legacy_schedule)
+        } = crate::msl::cached_attention_form_with_schedule(&legacy_bound, policy, legacy_schedule)
             .expect("the captured head shape admits the legacy row-tiled form")
         else {
             panic!("legacy schedule must select row-tiled attention");

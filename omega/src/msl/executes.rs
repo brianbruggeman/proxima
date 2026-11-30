@@ -1,4 +1,4 @@
-use proxima_tensor::{AttentionLimits, Executes, Form, ReduceLimits};
+use proxima_tensor::{AttentionLimits, Executes, FlashLimits, Form, ReduceLimits};
 
 use super::EmitKnobs;
 use super::dialect::Msl;
@@ -27,6 +27,20 @@ pub(crate) const METAL_ATTENTION: AttentionLimits = AttentionLimits {
     splits_max: crate::sized::ATTENTION_SPLIT_MAX,
     row_tiled: cfg!(feature = "metal-attn-split-rows"),
     decode_split: cfg!(feature = "metal-attn-split-decode"),
+    flash: Some(FLASH_LIMITS),
+};
+
+/// The three served attention widths the flash body is verified against Legacy for: each a whole
+/// number of float4 per lane of one simdgroup (`head_dim / 128` per lane), which is what the
+/// body's O rescale and row write step by.
+const FLASH_HEAD_DIMS: [u64; 3] = [128, 256, 512];
+
+/// The flash body's fragment map assumes eight query heads per kv head; its threadgroup is
+/// `[attention_rows].flash_simdgroups` simdgroups (llama.cpp's `nsg` for a head under 512).
+const FLASH_LIMITS: FlashLimits = FlashLimits {
+    head_dims: &FLASH_HEAD_DIMS,
+    query_groups: 8,
+    simdgroups: crate::sized::ATTENTION_ROWS_FLASH_SIMDGROUPS,
 };
 
 /// One lane per four reduced elements, held between a simdgroup and the build-time caps.
@@ -95,6 +109,7 @@ pub fn executes_for(knobs: &EmitKnobs) -> Executes {
             cooperative_unroll: Some(crate::sized::COOPERATIVE_REDUCE_UNROLL),
         })
         .with_attention(METAL_ATTENTION)
+        .with_attention_schedule(knobs.attention_schedule)
         .with_wave_width(u32::try_from(crate::sized::SIMD_WIDTH).ok())
         .with_stage_budget_bytes(Some(
             crate::sized::PACKED_ROW_LEVEL_STAGE_BUDGET_BYTES as u64,
@@ -146,6 +161,7 @@ pub fn executes() -> Executes {
 #[cfg(test)]
 mod tests {
     use proxima_numeric::float_layout::HARDWARE;
+    use proxima_tensor::AttentionSchedule;
 
     use super::*;
     use crate::msl::layout_render::{SCALAR_SPELLINGS, WORD};
@@ -211,6 +227,21 @@ mod tests {
             crate::sized::ATTENTION_ROWS_TARGET_SIMDGROUPS
         );
         assert_eq!(limits.splits_max, crate::sized::ATTENTION_SPLIT_MAX);
+        assert_eq!(limits.flash, Some(FLASH_LIMITS));
+    }
+
+    #[test]
+    fn metal_attention_schedule_fact_follows_the_knobs_and_defaults_to_the_legacy_schedule() {
+        let asked = AttentionSchedule {
+            simdgroups: Some(4),
+            ..AttentionSchedule::NEUTRAL
+        };
+
+        let granted = executes_for(&EmitKnobs::default().with_attention_schedule(asked));
+
+        assert_eq!(executes().attention_schedule, AttentionSchedule::NEUTRAL);
+        assert_eq!(granted.attention_schedule, asked);
+        assert_eq!(granted.with_attention_schedule(AttentionSchedule::NEUTRAL), executes());
     }
 
     #[test]

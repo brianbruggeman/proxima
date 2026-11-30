@@ -1,8 +1,272 @@
 use proxima_numeric::{NumericPolicy, NumericRewrite, admit};
 use proxima_tensor::{
-    AttentionLimits, BoundOp, BoundOpKind, CachedAttentionForm, Executes, ScorePlanes,
-    decode_split_shape_fits,
+    AttentionLimits, BoundOp, BoundOpKind, CachedAttentionForm, Executes, FlashSchedule,
+    ScorePlanes, decode_split_shape_fits,
 };
+
+/// Why the flash decomposition cannot serve a cached-attention op: one variant per admission
+/// condition of [`flash_admission`], so the decision returns its own reason instead of a bool a
+/// caller must re-derive.
+///
+/// A caller that selected flash and is refused can log [`FlashRefusal::reason`] and re-select
+/// Legacy; the Metal validator surfaces the same reason as
+/// `EmitError::CachedAttentionVariantAxisNotSupported { axis: "decomposition", .. }`. Head
+/// dimension 512 reads Q from device; `ThreadgroupBytes` refuses a shape whose tiles exceed the budget.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum FlashRefusal {
+    /// The op is not a cached attention at all.
+    NotCachedAttention,
+    /// The device states no flash geometry, no word layout, or no wave width to size the key block from.
+    NoFlashFacts,
+    /// The op carries no attention sink.
+    NoAttentionSink,
+    /// The op does not have the query heads per kv head the flash fragment map assumes.
+    QueryGroups,
+    /// The head width is not one the body's lane map assumes.
+    HeadDim,
+    /// The new keys are not causally masked to their own row.
+    NewKeysNotCausal,
+    /// The query rows and the new key rows differ.
+    QueryRowsDifferFromNewKeys,
+    /// The Q stage, output and score tiles together exceed the threadgroup memory ceiling.
+    ThreadgroupBytes,
+    /// Legacy would split the key range of this op across `splits` threadgroups and merge them; flash runs one pass, so
+    /// its rounding would differ from Legacy (splitting inside flash is not bit-identical yet, PROXNUM-574).
+    LegacySplits { splits: u64 },
+}
+
+impl FlashRefusal {
+    /// A static, lowercase reason fit for an error value or a log line.
+    #[must_use]
+    pub const fn reason(self) -> &'static str {
+        match self {
+            Self::NotCachedAttention => "flash serves cached attention ops only",
+            Self::NoFlashFacts => "the device states no flash geometry",
+            Self::NoAttentionSink => "flash needs an attention sink",
+            Self::QueryGroups => "flash needs 8 query groups per kv head",
+            Self::HeadDim => "flash needs head dim 128, 256 or 512",
+            Self::NewKeysNotCausal => "flash needs causally masked new keys",
+            Self::QueryRowsDifferFromNewKeys => "flash needs as many query rows as new key rows",
+            Self::ThreadgroupBytes => "flash needs its staged Q, output and score tiles inside the threadgroup memory ceiling",
+            Self::LegacySplits { .. } => "flash runs one pass where legacy would split the key range",
+        }
+    }
+}
+
+/// Keys one flash block walks for `kind`: the Legacy block of the op, because bit parity with
+/// Legacy needs the same block boundaries (the online-softmax rescale lands per block). Policy is
+/// `llama_relaxed`, the one [`flash_admission`] reads Legacy's form under.
+#[must_use]
+pub fn flash_block(executes: &Executes, kind: &BoundOpKind) -> Option<u64> {
+    row_tiled_legacy_block(executes, kind, NumericPolicy::llama_relaxed())
+}
+
+/// Threadgroup bytes of the flash body for `head_dim`: the Q stage `sq` when `staged`
+/// (`16 * (head_dim / 2 + 8)` accumulator scalars), the output `so` (`8 * head_dim`) and the scores
+/// `ss` (`8 * block`), each one accumulator scalar wide, which is the device's word layout.
+/// `None` when [`flash_block`] is or the device states no word layout.
+#[must_use]
+pub fn flash_bytes(
+    executes: &Executes,
+    kind: &BoundOpKind,
+    head_dim: u64,
+    staged: bool,
+) -> Option<u64> {
+    let stage = if staged { 16 * (head_dim / 2 + 8) } else { 0 };
+    let scalars = stage + 8 * head_dim + 8 * flash_block(executes, kind)?;
+    let scalar_bytes = u64::from(executes.word_layout?.width() / 8);
+    Some(scalars * scalar_bytes)
+}
+
+/// Whether the flash body stages Q in threadgroup memory for `head_dim` under `budget`: it does
+/// while the stage fits beside the output and scores, and otherwise reads Q from device, as Legacy
+/// does once its query tile is over the staging limits. Both read the same values at the word
+/// width, so the choice moves no rounding.
+#[must_use]
+pub fn flash_stages_query(
+    executes: &Executes,
+    kind: &BoundOpKind,
+    head_dim: u64,
+    budget: u64,
+) -> bool {
+    flash_bytes(executes, kind, head_dim, true).is_some_and(|bytes| bytes <= budget)
+}
+
+/// Static threadgroup bytes the flash body declares for `head_dim` within `budget`, the Q stage
+/// included when [`flash_stages_query`]. `None` when [`flash_bytes`] is.
+#[must_use]
+pub fn flash_threadgroup_bytes_within(
+    executes: &Executes,
+    kind: &BoundOpKind,
+    head_dim: u64,
+    budget: u64,
+) -> Option<u64> {
+    flash_bytes(
+        executes,
+        kind,
+        head_dim,
+        flash_stages_query(executes, kind, head_dim, budget),
+    )
+}
+
+/// Admits `kind` for the flash body, or names the one condition it fails: a sinked, causal op,
+/// full or sliding-window over the cached keys, of the query heads per kv head and a head width
+/// `executes` states under [`AttentionLimits::flash`]. Conditions are checked in the order of
+/// [`FlashRefusal`]; the first failure is the reason. A shape whose tiles exceed the device's
+/// `threadgroup_memory_bytes` even with Q read from device fails `ThreadgroupBytes`.
+///
+/// Any query row count is admitted: the keys of the new rows past the last whole tile run the
+/// scalar `flash_tail` step, as the row-tiled kernel's `mode == 2`.
+///
+/// # Errors
+/// The [`FlashRefusal`] naming the first failed condition.
+#[must_use = "a refusal that is dropped admits the op silently"]
+pub fn flash_admission(executes: &Executes, kind: &BoundOpKind) -> Result<(), FlashRefusal> {
+    let budget = executes
+        .attention
+        .map_or(0, |limits| limits.threadgroup_memory_bytes);
+    flash_admission_within(executes, kind, budget)
+}
+
+/// [`flash_admission`] against an explicit threadgroup-memory `budget`.
+///
+/// # Errors
+/// The [`FlashRefusal`] naming the first failed condition.
+#[must_use = "a refusal that is dropped admits the op silently"]
+pub fn flash_admission_within(
+    executes: &Executes,
+    kind: &BoundOpKind,
+    budget: u64,
+) -> Result<(), FlashRefusal> {
+    let BoundOpKind::CachedAttention {
+        query_rows,
+        new_key_rows,
+        query_groups,
+        head_dim,
+        new_upper_inclusive,
+        attention_sink,
+        ..
+    } = kind
+    else {
+        return Err(FlashRefusal::NotCachedAttention);
+    };
+    let Some(flash) = executes.attention.and_then(|limits| limits.flash) else {
+        return Err(FlashRefusal::NoFlashFacts);
+    };
+    let Some(bytes) = flash_threadgroup_bytes_within(executes, kind, *head_dim, budget) else {
+        return Err(FlashRefusal::NoFlashFacts);
+    };
+    let checks = [
+        (*attention_sink, FlashRefusal::NoAttentionSink),
+        (*query_groups == flash.query_groups, FlashRefusal::QueryGroups),
+        (flash.head_dims.contains(head_dim), FlashRefusal::HeadDim),
+        (*new_upper_inclusive == 0, FlashRefusal::NewKeysNotCausal),
+        (query_rows == new_key_rows, FlashRefusal::QueryRowsDifferFromNewKeys),
+        (bytes <= budget, FlashRefusal::ThreadgroupBytes),
+    ];
+    checks
+        .into_iter()
+        .find_map(|(holds, refusal)| (!holds).then_some(refusal))
+        .map_or_else(|| legacy_split_refusal(executes, kind), Err)
+}
+
+/// Refuses an op whose Legacy row-tiled form splits the key range: the same
+/// [`rows_per_threadgroup_for`] and [`row_tiled_splits`] the Legacy search calls, over Legacy's
+/// simdgroup count. One rule for `Always` and `WhereAdmitted`, so a flash op never runs one pass
+/// where Legacy runs several.
+fn legacy_split_refusal(executes: &Executes, kind: &BoundOpKind) -> Result<(), FlashRefusal> {
+    if !matches!(kind, BoundOpKind::CachedAttention { .. }) {
+        return Err(FlashRefusal::NotCachedAttention);
+    }
+    // llama_relaxed grants the merge and the tree reduce, the two rewrites a split needs
+    match row_tiled_legacy_shape(executes, kind, NumericPolicy::llama_relaxed()) {
+        Some((splits, ..)) if splits > 1 => Err(FlashRefusal::LegacySplits { splits }),
+        _ => Ok(()),
+    }
+}
+
+/// Whether the plan's schedule runs `kind` as flash: `Always` for every op, `WhereAdmitted` for
+/// the ops [`flash_admission`] admits, `Off` for none.
+#[must_use]
+pub fn flash_resolved(executes: &Executes, kind: &BoundOpKind) -> bool {
+    match executes.attention_schedule.flash {
+        FlashSchedule::Off => false,
+        FlashSchedule::Always => true,
+        FlashSchedule::WhereAdmitted => flash_admission(executes, kind).is_ok(),
+    }
+}
+
+/// Simdgroups per row-tiled threadgroup under the plan's schedule: the flash width where
+/// [`flash_resolved`], else the explicit count the schedule fixes, else the count the Legacy search
+/// admits (or [`row_tiled_simdgroups`] of the head when none fits). `None` for any other op or a
+/// device that states no attention limits.
+#[must_use]
+pub fn scheduled_simdgroups(
+    executes: &Executes,
+    kind: &BoundOpKind,
+    policy: NumericPolicy,
+) -> Option<u64> {
+    let limits = executes.attention?;
+    let BoundOpKind::CachedAttention { head_dim, .. } = kind else {
+        return None;
+    };
+    if flash_resolved(executes, kind) {
+        return limits.flash.map(|flash| flash.simdgroups);
+    }
+    executes.attention_schedule.simdgroups.or_else(|| {
+        Some(
+            row_tiled_legacy_shape(executes, kind, policy).map_or_else(
+                || row_tiled_simdgroups(&limits, *head_dim),
+                |(_, _, simdgroups, _)| simdgroups,
+            ),
+        )
+    })
+}
+
+/// The row-tiled shape of a cached attention op under the plan's schedule. The neutral schedule is
+/// [`row_tiled_legacy_shape`]; an explicit simdgroup count or tile height overrides the Legacy
+/// search, flash takes the one-split flash shape where admitted, and a whole-plane op takes the
+/// shape only while `whole_plane_row_tiled` holds and the op does not run flash. Every explicit
+/// schedule walks the Legacy key block ([`row_tiled_legacy_block`]).
+fn scheduled_row_tiled_shape(
+    executes: &Executes,
+    kind: &BoundOpKind,
+    policy: NumericPolicy,
+) -> Option<(u64, u64, u64, u64)> {
+    let schedule = executes.attention_schedule;
+    let BoundOpKind::CachedAttention {
+        query_groups,
+        planes,
+        ..
+    } = kind
+    else {
+        return None;
+    };
+    let flash = flash_resolved(executes, kind);
+    if *planes == ScorePlanes::Whole && (flash || !schedule.whole_plane_row_tiled) {
+        return None;
+    }
+    if flash && flash_admission(executes, kind).is_err() {
+        return None;
+    }
+    if !flash && schedule.simdgroups.is_none() && schedule.tile_rows.is_none() {
+        return row_tiled_legacy_shape(executes, kind, policy);
+    }
+    let selected_rows = if flash {
+        Some(tile_unit(*query_groups).0)
+    } else {
+        schedule.tile_rows
+    };
+    row_tiled_shape(
+        executes,
+        kind,
+        policy,
+        scheduled_simdgroups(executes, kind, policy)?,
+        row_tiled_legacy_block(executes, kind, policy)?,
+        selected_rows,
+        flash,
+    )
+}
 
 /// Threadgroups per query head for the decode split form: one per
 /// `decode_keys_per_split` keys of the bucket capacity, capped at `splits_max`.
@@ -407,8 +671,9 @@ pub fn row_tiled_shape(
     Some((splits, rows_per_threadgroup, simdgroups, block))
 }
 
-/// The dispatch form of a cached attention op under the Legacy row schedule, the first of: the
-/// row-tiled or decode split shape of a whole-plane op, [`CachedAttentionForm::Static`] without a
+/// The dispatch form of a cached attention op under the row schedule `executes` states
+/// ([`AttentionSchedule`](proxima_tensor::AttentionSchedule), Legacy by default), the first of: the
+/// row-tiled (the scheduled shape) or decode split shape of a whole-plane op, [`CachedAttentionForm::Static`] without a
 /// ninth operand, [`CachedAttentionForm::SingleRangeDynamic`] on a single range, the row-tiled
 /// shape, the decode split shape, [`CachedAttentionForm::TwoRangeCachedBound`]. A split shape is
 /// taken only where `executes` states the device renders that form. `None` for any other op or when
@@ -432,7 +697,7 @@ pub fn attention_form(
     let row_tiled = || {
         limits
             .row_tiled
-            .then(|| row_tiled_legacy_shape(executes, kind, policy))
+            .then(|| scheduled_row_tiled_shape(executes, kind, policy))
             .flatten()
             .map(|(splits, rows_per_threadgroup, simdgroups, block)| {
                 CachedAttentionForm::TwoRangeRowTiled {
