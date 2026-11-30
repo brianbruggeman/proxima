@@ -194,6 +194,7 @@ pub fn lower(ops: &mut [BoundOp], policy: NumericPolicy, executes: &Executes) {
         op.reduce_width = reduce_width(op, executes, admits);
         op.reduce_unit_stride = op.reduce_is_unit_stride();
         op.reduce_unroll = reduce_unroll(op, limits.as_ref());
+        op.reduce_epilogue_unroll = reduce_epilogue_unroll(op, limits.as_ref());
         let staged = staged_matvec_schedule(op, policy, executes);
         op.staged_matvec_rows = staged.map(|(rows, _, _)| rows);
         op.staged_matvec_in_group_memory = staged.is_some_and(|(_, in_group, _)| in_group);
@@ -252,13 +253,17 @@ fn reduce_width(op: &BoundOp, executes: &Executes, admits: bool) -> Option<u32> 
 /// `ReduceLimits::cooperative_unroll` when it is above 1, for an admitted cooperative reduce whose
 /// operands all load plain (no format, no gather); `None` keeps the one-load-per-trip loop.
 fn reduce_unroll(op: &BoundOp, limits: Option<&ReduceLimits>) -> Option<u32> {
+    let plain = op.operand_formats().all(|format| format.is_none()) && gather_count(op) == 0;
+    reduce_epilogue_unroll(op, limits).filter(|_| plain)
+}
+
+/// The same device unroll for an admitted cooperative reduce regardless of its main operands'
+/// formats or gathers: the broadcast epilogue prefetch reads only the epilogue's operands.
+fn reduce_epilogue_unroll(op: &BoundOp, limits: Option<&ReduceLimits>) -> Option<u32> {
     let unroll = limits
         .and_then(|limits| limits.cooperative_unroll)
         .filter(|unroll| *unroll > 1)?;
-    let plain = op.operand_formats().all(|format| format.is_none()) && gather_count(op) == 0;
-    op.reduce_width
-        .filter(|_| plain)
-        .and_then(|_| u32::try_from(unroll).ok())
+    op.reduce_width.and_then(|_| u32::try_from(unroll).ok())
 }
 
 /// Writes `reduce_static_extents` and `reduce_static_unrolled` onto a seeded, ungathered `Reduce`
@@ -1799,6 +1804,7 @@ pub(crate) mod tests {
             let bound = lowered(single_axis_sum_op(4096), relaxed, &unroll_facts(Some(8)));
             assert!(bound.reduce_width.is_some());
             assert_eq!(bound.reduce_unroll, Some(8));
+            assert_eq!(bound.reduce_epilogue_unroll, Some(8));
         }
 
         #[test]
@@ -1810,6 +1816,7 @@ pub(crate) mod tests {
             let bound = lowered(packed(tiled_gemm_op(1, 256, 4)), relaxed, &facts);
             assert!(bound.operand_formats().any(|format| format.is_some()));
             assert_eq!(bound.reduce_unroll, None);
+            assert_eq!(bound.reduce_epilogue_unroll, Some(8));
         }
 
         #[test]
@@ -1822,6 +1829,7 @@ pub(crate) mod tests {
             );
             assert!(bound.reduce_width.is_some());
             assert_eq!(bound.reduce_unroll, None);
+            assert_eq!(bound.reduce_epilogue_unroll, Some(8));
         }
 
         #[test]
@@ -1831,6 +1839,7 @@ pub(crate) mod tests {
                 let bound = lowered(single_axis_sum_op(4096), relaxed, &unroll_facts(unroll));
                 assert!(bound.reduce_width.is_some());
                 assert_eq!(bound.reduce_unroll, None, "{unroll:?}");
+                assert_eq!(bound.reduce_epilogue_unroll, None, "{unroll:?}");
             }
         }
 
@@ -1840,6 +1849,7 @@ pub(crate) mod tests {
             let bound = lowered(single_axis_sum_op(1), relaxed, &unroll_facts(Some(8)));
             assert_eq!(bound.reduce_width, None);
             assert_eq!(bound.reduce_unroll, None);
+            assert_eq!(bound.reduce_epilogue_unroll, None);
         }
 
         #[test]

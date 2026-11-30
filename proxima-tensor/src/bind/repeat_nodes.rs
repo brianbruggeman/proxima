@@ -160,6 +160,7 @@ fn duplicate_bound_op(original: &BoundOp, fresh: &mut u32) -> Option<BoundOp> {
         reduce_width: original.reduce_width,
         reduce_unit_stride: original.reduce_unit_stride,
         reduce_unroll: original.reduce_unroll,
+        reduce_epilogue_unroll: original.reduce_epilogue_unroll,
         staged_matvec_rows: original.staged_matvec_rows,
         staged_matvec_in_group_memory: original.staged_matvec_in_group_memory,
         staged_matvec_per_gather_slot: original.staged_matvec_per_gather_slot,

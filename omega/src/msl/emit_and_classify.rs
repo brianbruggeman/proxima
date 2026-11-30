@@ -507,6 +507,7 @@ pub(crate) fn round_zero_reduce_bound(resolved: &BoundOp) -> BoundOp {
         reduce_width: resolved.reduce_width,
         reduce_unit_stride: resolved.reduce_unit_stride,
         reduce_unroll: resolved.reduce_unroll,
+        reduce_epilogue_unroll: resolved.reduce_epilogue_unroll,
         ..BoundOp::new(
             resolved.node,
             resolved.dtype,

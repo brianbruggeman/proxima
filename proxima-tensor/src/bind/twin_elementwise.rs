@@ -92,6 +92,7 @@ fn merge_siblings(first: &BoundOp, second: &BoundOp) -> Option<BoundOp> {
         reduce_width: first.reduce_width,
         reduce_unit_stride: first.reduce_unit_stride,
         reduce_unroll: first.reduce_unroll,
+        reduce_epilogue_unroll: first.reduce_epilogue_unroll,
         staged_matvec_rows: first.staged_matvec_rows,
         staged_matvec_in_group_memory: first.staged_matvec_in_group_memory,
         staged_matvec_per_gather_slot: first.staged_matvec_per_gather_slot,

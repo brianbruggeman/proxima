@@ -188,6 +188,22 @@ mod norm_rows {
     }
 
     #[test]
+    fn a_norm_row_over_a_packed_main_operand_still_prefetches_its_epilogue() {
+        let plain = rmsnorm_over_row(1536);
+        let weight = plain.operands()[0].0;
+        let format = Codec::ALL
+            .into_iter()
+            .find(|format| !format.is_quantized_activation())
+            .expect("the codec table holds a weight format");
+        let bound = reading_packed(plain, weight, format);
+
+        let source = emitted(&bound, true);
+
+        assert!(bound.operand_formats().any(|format| format.is_some()));
+        assert!(source.contains("epi_pre_r"), "{source}");
+    }
+
+    #[test]
     fn the_coordinate_override_set_to_zero_restores_the_64_bit_norm_body() {
         let bound = rmsnorm_over_row(1536);
 
