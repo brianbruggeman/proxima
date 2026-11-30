@@ -113,8 +113,7 @@ pub(super) fn grid_threads_with_schedule(
                     }
                     Some(
                         CachedAttentionForm::Static | CachedAttentionForm::TwoRangeCachedBound,
-                    )
-                    | None => (
+                    ) => (
                         context_chunks_for(
                             context_length,
                             *query_groups,
@@ -123,6 +122,11 @@ pub(super) fn grid_threads_with_schedule(
                         ),
                         1,
                     ),
+                    None => {
+                        return Err(EmitError::AttentionFormNotLowered {
+                            node: resolved.node,
+                        });
+                    }
                 };
             let attention_vectors =
                 checked_product(resolved.node, resolved.extents.iter().copied())?
@@ -2632,7 +2636,22 @@ pub(crate) fn cached_attention_form_with_tile_height(
     )
 }
 
+/// The Legacy schedule reads the form `lower` chose (`BoundOp::attention_form`, `None` for a
+/// non-attention op or an unlowered one); any other schedule is decided here until it lowers.
 pub(crate) fn cached_attention_form_with_schedule(
+    op: &BoundOp,
+    policy: NumericPolicy,
+    schedule: AttentionRowSchedule,
+) -> Option<CachedAttentionForm> {
+    #[cfg(feature = "metal-attn-split-rows")]
+    let schedule = schedule.for_op(&op.kind);
+    if schedule == AttentionRowSchedule::legacy() {
+        return op.attention_form;
+    }
+    recomputed_cached_attention_form(op, policy, schedule)
+}
+
+pub(crate) fn recomputed_cached_attention_form(
     op: &BoundOp,
     policy: NumericPolicy,
     schedule: AttentionRowSchedule,

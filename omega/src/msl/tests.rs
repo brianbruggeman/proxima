@@ -7797,8 +7797,15 @@ fn dynamic_cached_attention_kernel_identity_is_stable_across_kv_capacity_buckets
         "the fixture must actually cross a different compiled capacity"
     );
 
-    let smaller_name = entry_name(&smaller_bucket, NumericPolicy::bit_exact());
-    let larger_name = entry_name(&larger_bucket, NumericPolicy::bit_exact());
+    let knobs = EmitKnobs::default();
+    let smaller_name = entry_name(
+        &lowered(&smaller_bucket, NumericPolicy::bit_exact(), &knobs),
+        NumericPolicy::bit_exact(),
+    );
+    let larger_name = entry_name(
+        &lowered(&larger_bucket, NumericPolicy::bit_exact(), &knobs),
+        NumericPolicy::bit_exact(),
+    );
     assert_eq!(
         smaller_name, larger_name,
         "kernel identity must be capacity-free on the dynamic path: got {smaller_name:?} \
@@ -12607,7 +12614,7 @@ fn narrow_cache_form_op(form: &str, head_dim: u64) -> (BoundOp, NumericPolicy) {
     };
     *bound_head_dim = head_dim;
     *rotary_dim = head_dim;
-    (bound, policy)
+    (lowered(&bound, policy, &EmitKnobs::default()), policy)
 }
 
 /// A scalar K/V cache is declared in its storage type on in2/in3/in6 and decoded by one helper

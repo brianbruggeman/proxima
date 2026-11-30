@@ -419,6 +419,11 @@ pub enum EmitError {
     )]
     AttentionSplitsNotLowered { node: NodeId },
 
+    /// A cached-attention op reached a Legacy-schedule reader with no lowered form, so `lower`
+    /// never wrote `attention_form`: the op skipped `lower`. The reader does not recompute it.
+    #[error("node {node} cached attention carries no lowered form, so the op was not lowered")]
+    AttentionFormNotLowered { node: NodeId },
+
     /// `multi_row_index32_active`'s own doc: the index32 body's `base_blocks
     /// = operand_base / block_elements` split is only exact (bit-identical
     /// to the wide/unsplit decode) when `operand_base % block_elements ==

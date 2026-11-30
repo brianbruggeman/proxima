@@ -308,16 +308,23 @@ fn the_backend_neutral_form_decision_equals_the_legacy_metal_form_over_the_sweep
     for op in &ops {
         for policy in [NumericPolicy::llama_relaxed(), NumericPolicy::bit_exact()] {
             let resolved = lowered(op, policy, &EmitKnobs::default());
+            let recomputed =
+                recomputed_cached_attention_form(&resolved, policy, AttentionRowSchedule::legacy());
             assert_eq!(
                 Some(legacy_form_from_geometry(&resolved, policy)),
-                cached_attention_form(&resolved, policy),
+                recomputed,
                 "{:?}",
                 resolved.kind
             );
             assert_eq!(
-                resolved.attention_form,
-                cached_attention_form(&resolved, policy),
+                resolved.attention_form, recomputed,
                 "lowered attention_form: {:?}",
+                resolved.kind
+            );
+            assert_eq!(
+                cached_attention_form(&resolved, policy),
+                recomputed,
+                "the accessor reads the lowered form: {:?}",
                 resolved.kind
             );
             cells += 1;
@@ -570,6 +577,7 @@ fn eight_kv_head_chunks_split_the_keys_until_the_target_threadgroups_are_filled(
 fn threadgroup_layout(op: &BoundOp) -> (u64, u64) {
     let policy = NumericPolicy::llama_relaxed();
     let no_codecs: Vec<Option<Codec>> = Vec::new();
+    let op = &lowered(op, policy, &EmitKnobs::default());
     let threads = grid_threads(op, &no_codecs, policy, false, &EmitKnobs::default())
         .expect("a CachedAttention op always has a thread count");
     let width = tiled_gemm_threadgroup_width(op, &no_codecs, policy, &EmitKnobs::default())
@@ -747,8 +755,12 @@ fn a_launch_past_u32_threads_takes_the_flat_form_through_the_one_grid_decision()
     wide.extents = vec![2, 1 << 25, 8, 256];
 
     let kernel = emit(&wide, policy).expect("the wide partial emits");
-    let (_, shape) = kernel_dispatch_shape(&wide, policy, &EmitKnobs::default())
-        .expect("the wide partial has a dispatch shape");
+    let (_, shape) = kernel_dispatch_shape(
+        &lowered(&wide, policy, &EmitKnobs::default()),
+        policy,
+        &EmitKnobs::default(),
+    )
+    .expect("the wide partial has a dispatch shape");
 
     assert!(kernel.grid.threads > limit, "{}", kernel.grid.threads);
     assert_eq!(kernel.grid, shape, "emit and the cache-hit shape disagree");
@@ -757,6 +769,37 @@ fn a_launch_past_u32_threads_takes_the_flat_form_through_the_one_grid_decision()
     assert_eq!(spec.threads_per_threadgroup_x, 128);
     assert!(kernel.source.contains("ulong tgid = wide_group_index;"));
     assert!(!kernel.source.contains("uint tgid [["));
+}
+
+#[test]
+fn a_cached_attention_op_with_its_lowered_form_cleared_is_refused_not_recomputed() {
+    let policy = NumericPolicy::llama_relaxed();
+    let knobs = EmitKnobs::default();
+    let mut op = lowered(&sliding_op(512, 5), policy, &knobs);
+    assert!(op.attention_form.is_some(), "lower writes the form");
+    op.attention_form = None;
+
+    let render = render_cached_attention_with_mma_selection(
+        &op,
+        "entry",
+        policy,
+        (None, None),
+        AttentionMmaSelection::Legacy,
+        AttentionRowSchedule::legacy(),
+        None,
+    )
+    .expect_err("the render does not recompute the form");
+    let grid = kernel_dispatch_shape(&op, policy, &knobs)
+        .expect_err("the grid does not recompute the form");
+
+    assert!(
+        matches!(render, EmitError::AttentionFormNotLowered { .. }),
+        "{render:?}"
+    );
+    assert!(
+        matches!(grid, EmitError::AttentionFormNotLowered { .. }),
+        "{grid:?}"
+    );
 }
 
 #[test]
@@ -2106,12 +2149,12 @@ fn explicit_simdgroup_count_updates_merge_admission_at_one_split() {
             .contains(&Binding::Output(operation.node))
     );
     assert!(
-        emit_cached_attention_merge_with_schedule(&operation, policy, legacy_schedule)
+        emit_cached_attention_merge_with_schedule(&lowered_operation, policy, legacy_schedule)
             .expect("legacy merge selection resolves")
             .is_some()
     );
     assert!(
-        emit_cached_attention_merge_with_schedule(&operation, policy, selected_schedule)
+        emit_cached_attention_merge_with_schedule(&lowered_operation, policy, selected_schedule)
             .expect("selected merge selection resolves")
             .is_none()
     );
@@ -3199,7 +3242,13 @@ fn flash_cache_key_is_shared_by_every_admitted_prompt_length_of_one_shape() {
 fn flash_cache_key_follows_the_row_tile_alignment_legacy_resolves() {
     let flash = flash_schedule(AttentionDecomposition::Flash);
     let policy = NumericPolicy::llama_relaxed();
-    let op = |rows: u64| flash_op(8, 128, 2048, rows, SLIDING_LOWER);
+    let op = |rows: u64| {
+        lowered(
+            &flash_op(8, 128, 2048, rows, SLIDING_LOWER),
+            policy,
+            &EmitKnobs::default(),
+        )
+    };
     let token = |rows: u64| flash.cache_token_for(&op(rows), policy);
     let alignment = |rows: u64| flash_row_alignment(&op(rows).kind);
 

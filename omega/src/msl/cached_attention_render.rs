@@ -199,7 +199,7 @@ pub(super) fn render_cached_attention(
     cached_kv_codec: Option<Codec>,
 ) -> Result<String, EmitError> {
     render_cached_attention_with_mma_selection(
-        resolved,
+        &lowered(resolved, numeric_policy, &EmitKnobs::default()),
         entry,
         numeric_policy,
         (cached_kv_codec, cached_kv_codec),
@@ -276,10 +276,15 @@ pub(super) fn render_cached_attention_with_mma_selection(
     // compiled kernel serve every live value on each path.
     let Some(form) = cached_attention_form_with_schedule(resolved, numeric_policy, row_schedule)
     else {
-        return Err(EmitError::RenderKindMismatch {
-            node: resolved.node,
-            expected: "cached_attention",
-            found: resolved.kind.name(),
+        return Err(match resolved.kind {
+            BoundOpKind::CachedAttention { .. } => EmitError::AttentionFormNotLowered {
+                node: resolved.node,
+            },
+            _ => EmitError::RenderKindMismatch {
+                node: resolved.node,
+                expected: "cached_attention",
+                found: resolved.kind.name(),
+            },
         });
     };
     let per_row_form = matches!(
@@ -1514,7 +1519,8 @@ mod whole_plane_tests {
         let policy = NumericPolicy::llama_relaxed();
         let whole = whole_op_of(1, 1500, 6, 64);
 
-        let name = super::super::signature_tokens_prelude::entry_name(&whole, policy);
+        let lowered_whole = lowered(&whole, policy, &EmitKnobs::default());
+        let name = super::super::signature_tokens_prelude::entry_name(&lowered_whole, policy);
 
         assert!(name.contains("_ds"), "{name}");
         assert!(name.ends_with("_wp"), "{name}");

@@ -139,7 +139,14 @@ fn a_twelve_operand_single_range_op_is_named_as_the_dynamic_form() {
         ),
         Some(CachedAttentionForm::SingleRangeDynamic { merge: false })
     );
-    let name = entry_name(&partial_rotary, NumericPolicy::bit_exact());
+    let name = entry_name(
+        &lowered(
+            &partial_rotary,
+            NumericPolicy::bit_exact(),
+            &EmitKnobs::default(),
+        ),
+        NumericPolicy::bit_exact(),
+    );
     assert!(
         name.contains("_udyn_"),
         "the dynamic form's name carries the `dyn` upper token, not a bucket extent: {name}"
@@ -304,6 +311,7 @@ mod decode_split {
     fn threadgroup_layout(op: &BoundOp) -> (u64, u64) {
         let policy = NumericPolicy::llama_relaxed();
         let no_codecs: Vec<Option<Codec>> = Vec::new();
+        let op = &lowered(op, policy, &EmitKnobs::default());
         let threads = grid_threads(op, &no_codecs, policy, false, &EmitKnobs::default())
             .expect("a CachedAttention op always has a thread count");
         let width = tiled_gemm_threadgroup_width(op, &no_codecs, policy, &EmitKnobs::default())
@@ -569,8 +577,12 @@ mod decode_split {
         let narrow = attention_op(9, 8, 256, 512, 1, SLIDING_LOWER);
 
         let partial = emit(&wide, policy).expect("the wide partial emits");
-        let (_, shape) = kernel_dispatch_shape(&wide, policy, &EmitKnobs::default())
-            .expect("the wide partial has a dispatch shape");
+        let (_, shape) = kernel_dispatch_shape(
+            &lowered(&wide, policy, &EmitKnobs::default()),
+            policy,
+            &EmitKnobs::default(),
+        )
+        .expect("the wide partial has a dispatch shape");
         assert!(partial.grid.threads > limit, "{}", partial.grid.threads);
         assert_eq!(partial.grid, shape, "emit and the cache-hit shape disagree");
         let partial_spec = partial.grid.grid2d.expect("a wide partial dispatches flat");

@@ -129,6 +129,7 @@ pub(crate) fn emit_with_attention_variant_and_knobs(
     variant: AttentionVariant,
     knobs: &EmitKnobs,
 ) -> Result<Kernel, EmitError> {
+    let resolved = &lowered(resolved, numeric_policy, knobs);
     validate_attention_variant_storage(resolved, variant.kv_storage)?;
     let (mma_selection, row_schedule) =
         AttentionMmaSelection::from_variant(variant).map_err(|(axis, value)| {
@@ -148,7 +149,7 @@ pub(crate) fn emit_with_attention_variant_and_knobs(
     #[cfg(feature = "metal-attn-split-rows")]
     validate_decomposition_selection(resolved, row_schedule)?;
     emit_inner_with_mma_selection(
-        &lowered(resolved, numeric_policy, knobs),
+        resolved,
         numeric_policy,
         knobs,
         false,
@@ -175,6 +176,7 @@ pub(crate) fn inspect_attention_variant_and_knobs(
     variant: AttentionVariant,
     knobs: &EmitKnobs,
 ) -> Result<AttentionDispatchManifest, EmitError> {
+    let resolved = &lowered(resolved, numeric_policy, knobs);
     let kernel = emit_with_attention_variant_and_knobs(resolved, numeric_policy, variant, knobs)?;
     let quantized = resolved.operand_formats().collect::<Vec<_>>();
     let cache_codec = cached_attention_kv_codec(resolved.node, &quantized)?;
@@ -185,9 +187,14 @@ pub(crate) fn inspect_attention_variant_and_knobs(
     let row_schedule =
         effective_attention_row_schedule(resolved, numeric_policy, selected_schedule);
     let form = cached_attention_form_with_schedule(resolved, numeric_policy, row_schedule).ok_or(
-        EmitError::CachedAttentionVariantAxisNotSupported {
-            axis: "operation",
-            value: "dispatch manifests require a supported cached-attention form",
+        match resolved.kind {
+            BoundOpKind::CachedAttention { .. } => EmitError::AttentionFormNotLowered {
+                node: resolved.node,
+            },
+            _ => EmitError::CachedAttentionVariantAxisNotSupported {
+                axis: "operation",
+                value: "dispatch manifests require a supported cached-attention form",
+            },
         },
     )?;
     let mut effective_variant = variant;

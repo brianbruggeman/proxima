@@ -1451,6 +1451,7 @@ pub(super) mod pack_uniforms_byte_len_tests {
             },
         );
         let policy = NumericPolicy::llama_relaxed();
+        let bound = crate::msl::lowered(&bound, policy, &EmitKnobs::default());
 
         let packed = pack_uniforms(&bound, policy, &EmitKnobs::default()).expect("packs uniforms");
         let (chunks, _) = packed.as_chunks::<{ size_of::<i64>() }>();
@@ -1510,8 +1511,10 @@ pub(super) mod pack_uniforms_byte_len_tests {
             },
         );
         let policy = NumericPolicy::llama_relaxed();
+        let lowered_bound = crate::msl::lowered(&bound, policy, &EmitKnobs::default());
 
-        let packed = pack_uniforms(&bound, policy, &EmitKnobs::default()).expect("packs uniforms");
+        let packed =
+            pack_uniforms(&lowered_bound, policy, &EmitKnobs::default()).expect("packs uniforms");
         let (chunks, _) = packed.as_chunks::<{ size_of::<i64>() }>();
         let words: Vec<i64> = chunks
             .iter()
@@ -1520,7 +1523,7 @@ pub(super) mod pack_uniforms_byte_len_tests {
 
         assert_eq!(
             packed.len(),
-            pack_uniforms_byte_len(&bound, policy, &EmitKnobs::default())
+            pack_uniforms_byte_len(&lowered_bound, policy, &EmitKnobs::default())
         );
         assert_eq!(
             words,
