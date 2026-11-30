@@ -269,6 +269,9 @@ pub struct ReduceLimits {
     /// is below this, `Some(32)` on Apple GPUs; `None` when the device renders the runtime-extent
     /// fold only.
     pub static_fold_unroll_below: Option<u64>,
+    /// Elements per lane a cooperative fold over plain loads batches before its first accumulate,
+    /// `Some(8)` on Apple GPUs; `None` when the device renders the one-load-per-trip loop only.
+    pub cooperative_unroll: Option<u64>,
 }
 
 impl ReduceLimits {
@@ -307,6 +310,10 @@ impl ReduceLimits {
                 self.static_fold_unroll_below,
                 other.static_fold_unroll_below,
             ) {
+                (Some(left), Some(right)) => Some(if left < right { left } else { right }),
+                _ => None,
+            },
+            cooperative_unroll: match (self.cooperative_unroll, other.cooperative_unroll) {
                 (Some(left), Some(right)) => Some(if left < right { left } else { right }),
                 _ => None,
             },
@@ -962,6 +969,7 @@ mod tests {
         serial_min_outputs: 65536,
         serial_only: false,
         static_fold_unroll_below: Some(32),
+        cooperative_unroll: Some(8),
     };
 
     #[test]

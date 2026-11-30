@@ -66,6 +66,7 @@ pub fn executes_for(knobs: &EmitKnobs) -> Executes {
             serial_min_outputs: crate::sized::COOPERATIVE_SERIAL_MIN_OUTPUTS,
             serial_only: false,
             static_fold_unroll_below: Some(crate::sized::COOPERATIVE_SERIAL_BELOW_LEN),
+            cooperative_unroll: Some(crate::sized::COOPERATIVE_REDUCE_UNROLL),
         })
         .with_wave_width(u32::try_from(crate::sized::SIMD_WIDTH).ok())
         .with_stage_budget_bytes(Some(

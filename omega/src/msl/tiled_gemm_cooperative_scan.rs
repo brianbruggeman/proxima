@@ -2700,6 +2700,7 @@ pub(super) fn push_cooperative_reduce_body(
     let output_rank_len = output_rank.max(1);
     let reduce_rank = reduce_dims.len();
     let reduce_rank_len = reduce_rank.max(1);
+    let reduce_unroll = resolved.reduce_unroll;
     let operand_count = resolved.operands().len();
     let gather_slots = gather_slots(resolved);
 
@@ -2857,6 +2858,7 @@ pub(super) fn push_cooperative_reduce_body(
             source,
             rank,
             reduce_dims,
+            reduce_unroll,
             width,
             epilogue_body,
             epilogue_operands,
@@ -2872,6 +2874,7 @@ pub(super) fn push_cooperative_reduce_body(
             source,
             rank,
             reduce_dims,
+            reduce_unroll,
             width,
             epilogue_body,
             epilogue_operands,
@@ -3031,6 +3034,7 @@ pub(super) fn push_cooperative_reduce_body(
                 epilogue_operands,
                 reduce_dims,
                 is_broadcast_epilogue,
+                reduce_unroll,
             )?;
             return Ok(());
         }
@@ -3040,6 +3044,7 @@ pub(super) fn push_cooperative_reduce_body(
                 source,
                 rank,
                 reduce_dims,
+                reduce_unroll,
                 width,
                 epilogue_body,
                 epilogue_operands,
@@ -3076,16 +3081,13 @@ pub(super) fn push_cooperative_reduce_body(
                 "    int advance{index} = (int)(stride{index} * {width});\n"
             ));
         }
-        let unroll = crate::sized::COOPERATIVE_REDUCE_UNROLL;
-        let loads_are_plain =
-            quantized.iter().all(Option::is_none) && gather_slots.iter().all(Option::is_none);
-        if unroll > 1 && loads_are_plain {
+        if let Some(unroll) = reduce_unroll {
             push_batched_accumulate_loop(
                 source,
                 resolved,
                 reduce_op,
                 width,
-                unroll,
+                u64::from(unroll),
                 element_type,
                 operand_count,
             );
@@ -3128,6 +3130,7 @@ pub(super) fn push_cooperative_reduce_body(
             epilogue_operands,
             reduce_dims,
             is_broadcast_epilogue,
+            reduce_unroll,
         )?;
         return Ok(());
     }
@@ -3204,6 +3207,7 @@ pub(super) fn push_cooperative_reduce_body(
         epilogue_operands,
         reduce_dims,
         is_broadcast_epilogue,
+        reduce_unroll,
     )?;
     Ok(())
 }
@@ -3253,6 +3257,7 @@ pub(super) fn push_cooperative_reduce_tail(
     epilogue_operands: &[BoundOperand],
     reduce_dims: &[u16],
     is_broadcast_epilogue: bool,
+    reduce_unroll: Option<u32>,
 ) -> Result<(), EmitError> {
     let combine_fn = simd_combine_fn(node, reduce_op)?;
     let simdgroups = width / SIMD_WIDTH;
@@ -3277,6 +3282,7 @@ pub(super) fn push_cooperative_reduce_tail(
                 source,
                 rank,
                 reduce_dims,
+                reduce_unroll,
                 width,
                 epilogue_body,
                 epilogue_operands,
@@ -3335,6 +3341,7 @@ pub(super) fn push_cooperative_reduce_tail(
             source,
             rank,
             reduce_dims,
+            reduce_unroll,
             width,
             epilogue_body,
             epilogue_operands,
@@ -3366,6 +3373,7 @@ pub(super) fn push_cooperative_reduce_tail(
             source,
             rank,
             reduce_dims,
+            reduce_unroll,
             width,
             epilogue_body,
             epilogue_operands,
@@ -3426,6 +3434,7 @@ pub(super) fn push_broadcast_epilogue_write(
     source: &mut String,
     rank: usize,
     reduce_dims: &[u16],
+    reduce_unroll: Option<u32>,
     width: u64,
     epilogue_body: &ComposedBody,
     epilogue_operands: &[BoundOperand],
@@ -3446,8 +3455,12 @@ pub(super) fn push_broadcast_epilogue_write(
         operand_index == epilogue_operand_count
             || epilogue_operand_is_loop_invariant(epilogue_operands, reduce_dims, operand_index)
     };
-    let prefetch_unroll =
-        broadcast_epilogue_prefetch_unroll(reduce_dims, epilogue_body, epilogue_operands);
+    let prefetch_unroll = broadcast_epilogue_prefetch_unroll(
+        reduce_dims,
+        reduce_unroll,
+        epilogue_body,
+        epilogue_operands,
+    );
     let mut element_body = String::new();
     let epi_value = if is_identity {
         reduced_expr.to_string()
@@ -3638,7 +3651,7 @@ fn push_batched_accumulate_loop(
 /// [`push_broadcast_epilogue_write`] both key on, or `None` when the write
 /// keeps its plain per-trip loop: a multi-dim reduce, an identity epilogue
 /// (nothing to read), a gathered epilogue operand (its address hangs on an
-/// index buffer), or [`crate::sized::COOPERATIVE_REDUCE_UNROLL`] of 1. The
+/// index buffer), or no lowered [`BoundOp::reduce_unroll`]. The
 /// slot count is the unroll, cut so every per-element operand's slots fit
 /// [`crate::sized::COOPERATIVE_REDUCE_PREFETCH_REGISTERS`] together: an
 /// epilogue with eight such operands cannot hold eight slots each in
@@ -3646,12 +3659,12 @@ fn push_batched_accumulate_loop(
 /// write loop cannot disagree on which shape was emitted.
 pub(super) fn broadcast_epilogue_prefetch_unroll(
     reduce_dims: &[u16],
+    reduce_unroll: Option<u32>,
     epilogue_body: &ComposedBody,
     epilogue_operands: &[BoundOperand],
 ) -> Option<u64> {
-    let unroll = crate::sized::COOPERATIVE_REDUCE_UNROLL;
-    let applies = unroll > 1
-        && reduce_dims.len() == 1
+    let unroll = u64::from(reduce_unroll?);
+    let applies = reduce_dims.len() == 1
         && !reduce_epilogue_is_identity(epilogue_body, epilogue_operands)
         && epilogue_operands
             .iter()
@@ -3754,14 +3767,18 @@ pub(super) fn push_broadcast_epilogue_preload(
     source: &mut String,
     rank: usize,
     reduce_dims: &[u16],
+    reduce_unroll: Option<u32>,
     width: u64,
     epilogue_body: &ComposedBody,
     epilogue_operands: &[BoundOperand],
     element_type: &str,
 ) {
-    let Some(unroll) =
-        broadcast_epilogue_prefetch_unroll(reduce_dims, epilogue_body, epilogue_operands)
-    else {
+    let Some(unroll) = broadcast_epilogue_prefetch_unroll(
+        reduce_dims,
+        reduce_unroll,
+        epilogue_body,
+        epilogue_operands,
+    ) else {
         return;
     };
     push_epilogue_scratch_and_invariant_reads(

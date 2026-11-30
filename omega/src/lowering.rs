@@ -193,6 +193,7 @@ pub fn lower(ops: &mut [BoundOp], policy: NumericPolicy, executes: &Executes) {
         op.reduce_folds_as_tree = admits && granted && tree_width_admits(limits.as_ref());
         op.reduce_width = reduce_width(op, executes, admits);
         op.reduce_unit_stride = op.reduce_is_unit_stride();
+        op.reduce_unroll = reduce_unroll(op, limits.as_ref());
         let staged = staged_matvec_schedule(op, policy, executes);
         op.staged_matvec_rows = staged.map(|(rows, _, _)| rows);
         op.staged_matvec_in_group_memory = staged.is_some_and(|(_, in_group, _)| in_group);
@@ -245,6 +246,19 @@ fn reduce_width(op: &BoundOp, executes: &Executes, admits: bool) -> Option<u32> 
         .product();
     let width = reduce_block_width(total, u64::from(per_lane), u64::from(wave), u64::from(cap));
     u32::try_from(width).ok()
+}
+
+/// Elements per lane the cooperative accumulate loop batches: the device's
+/// `ReduceLimits::cooperative_unroll` when it is above 1, for an admitted cooperative reduce whose
+/// operands all load plain (no format, no gather); `None` keeps the one-load-per-trip loop.
+fn reduce_unroll(op: &BoundOp, limits: Option<&ReduceLimits>) -> Option<u32> {
+    let unroll = limits
+        .and_then(|limits| limits.cooperative_unroll)
+        .filter(|unroll| *unroll > 1)?;
+    let plain = op.operand_formats().all(|format| format.is_none()) && gather_count(op) == 0;
+    op.reduce_width
+        .filter(|_| plain)
+        .and_then(|_| u32::try_from(unroll).ok())
 }
 
 /// Writes `reduce_static_extents` and `reduce_static_unrolled` onto a seeded, ungathered `Reduce`
@@ -1412,10 +1426,11 @@ pub(crate) mod tests {
         use proxima_numeric::{NumericPolicy, NumericRewrite, admit};
         use proxima_tensor::{BoundOp, BoundOpKind, Executes, NodeId, ReduceLimits, ScalarOp};
 
-        use crate::lowering::{lower, reduce_shape_is_cooperative};
+        use crate::fixture_format::reading_packed;
+        use crate::lowering::{Codec, lower, reduce_shape_is_cooperative};
         use crate::msl::tests::{
             elementwise_tanh_op, gathered_matmul_op, matmul_op_with_reduce, plane_sum_op,
-            rowwise_sum_op, selection_folded_matmul_op, single_axis_sum_op,
+            rowwise_sum_op, selection_folded_matmul_op, single_axis_sum_op, tiled_gemm_op,
         };
 
         fn metal_facts() -> Executes {
@@ -1426,6 +1441,7 @@ pub(crate) mod tests {
                 serial_min_outputs: 65_536,
                 serial_only: false,
                 static_fold_unroll_below: Some(32),
+                cooperative_unroll: Some(8),
             })
         }
 
@@ -1757,6 +1773,73 @@ pub(crate) mod tests {
             let bound = lowered(single_axis_sum_op(4096), relaxed, &metal_facts());
             assert_eq!(bound.reduce_width, None);
             assert!(!bound.reduce_unit_stride);
+        }
+
+        fn packed(op: BoundOp) -> BoundOp {
+            let weight = op.operands()[0].0;
+            let format = Codec::ALL
+                .into_iter()
+                .find(|format| !format.is_quantized_activation())
+                .expect("the codec table holds a weight format");
+            reading_packed(op, weight, format)
+        }
+
+        fn unroll_facts(unroll: Option<u64>) -> Executes {
+            let facts = metal_facts().with_wave_width(Some(32));
+            let limits = facts.reduce.expect("metal facts carry reduce limits");
+            facts.with_reduce(ReduceLimits {
+                cooperative_unroll: unroll,
+                ..limits
+            })
+        }
+
+        #[test]
+        fn lower_writes_the_device_unroll_for_a_plain_cooperative_reduce() {
+            let relaxed = NumericPolicy::llama_relaxed();
+            let bound = lowered(single_axis_sum_op(4096), relaxed, &unroll_facts(Some(8)));
+            assert!(bound.reduce_width.is_some());
+            assert_eq!(bound.reduce_unroll, Some(8));
+        }
+
+        #[test]
+        fn lower_writes_no_unroll_for_a_packed_weight_row() {
+            let relaxed = NumericPolicy::llama_relaxed();
+            let facts = unroll_facts(Some(8));
+            let plain = lowered(tiled_gemm_op(1, 256, 4), relaxed, &facts);
+            assert_eq!(plain.reduce_unroll, Some(8));
+            let bound = lowered(packed(tiled_gemm_op(1, 256, 4)), relaxed, &facts);
+            assert!(bound.operand_formats().any(|format| format.is_some()));
+            assert_eq!(bound.reduce_unroll, None);
+        }
+
+        #[test]
+        fn lower_writes_no_unroll_for_a_gathered_row() {
+            let relaxed = NumericPolicy::llama_relaxed();
+            let bound = lowered(
+                gathered_matmul_op(8, 16, 2048, 4096),
+                relaxed,
+                &unroll_facts(Some(8)),
+            );
+            assert!(bound.reduce_width.is_some());
+            assert_eq!(bound.reduce_unroll, None);
+        }
+
+        #[test]
+        fn lower_writes_no_unroll_where_the_device_states_none_or_one() {
+            let relaxed = NumericPolicy::llama_relaxed();
+            for unroll in [None, Some(1), Some(0)] {
+                let bound = lowered(single_axis_sum_op(4096), relaxed, &unroll_facts(unroll));
+                assert!(bound.reduce_width.is_some());
+                assert_eq!(bound.reduce_unroll, None, "{unroll:?}");
+            }
+        }
+
+        #[test]
+        fn lower_writes_no_unroll_for_a_reduce_the_device_does_not_admit() {
+            let relaxed = NumericPolicy::llama_relaxed();
+            let bound = lowered(single_axis_sum_op(1), relaxed, &unroll_facts(Some(8)));
+            assert_eq!(bound.reduce_width, None);
+            assert_eq!(bound.reduce_unroll, None);
         }
 
         #[test]

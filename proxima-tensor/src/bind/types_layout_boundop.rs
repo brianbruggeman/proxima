@@ -276,6 +276,11 @@ pub struct BoundOp {
     /// loop: the reduce is admitted, folds exactly one axis, and every operand's reach fits a 32-bit
     /// index. `false` until `lower` runs. Written by `lower`; stale if `extents` change after `lower` ran.
     pub reduce_unit_stride: bool,
+    /// Elements per lane a cooperative reduce's accumulate loop batches before its first fold, e.g.
+    /// `Some(8)` where the device states an unroll: the reduce is admitted and no operand carries a
+    /// format or reads through a gather. `None` is the one-load-per-trip loop. Written by `lower`;
+    /// stale if `extents` change after `lower` ran.
+    pub reduce_unroll: Option<u32>,
     /// Output rows one group folds against the shared activation in the packed int8 staged
     /// matvec, e.g. `Some(4)` for a bit-run block format on a device with many multiprocessors.
     /// `None` when the op is not that matvec (or `lower` has not run). Written by `lower`; stale
@@ -919,6 +924,7 @@ impl BoundOp {
             reduce_folds_as_tree: false,
             reduce_width: None,
             reduce_unit_stride: false,
+            reduce_unroll: None,
             staged_matvec_rows: None,
             staged_matvec_in_group_memory: false,
             staged_matvec_per_gather_slot: false,
@@ -1471,6 +1477,7 @@ impl BoundOp {
             reduce_folds_as_tree: self.reduce_folds_as_tree,
             reduce_width: self.reduce_width,
             reduce_unit_stride: self.reduce_unit_stride,
+            reduce_unroll: self.reduce_unroll,
             staged_matvec_rows: self.staged_matvec_rows,
             staged_matvec_in_group_memory: self.staged_matvec_in_group_memory,
             staged_matvec_per_gather_slot: self.staged_matvec_per_gather_slot,

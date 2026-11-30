@@ -8241,6 +8241,7 @@ mod bound_graph_golden {
             .replace(", reduce_folds_as_tree: false", "")
             .replace(", reduce_width: None", "")
             .replace(", reduce_unit_stride: false", "")
+            .replace(", reduce_unroll: None", "")
             .replace(", staged_matvec_rows: None", "")
             .replace(", staged_matvec_in_group_memory: false", "")
             .replace(", staged_matvec_per_gather_slot: false", "")
