@@ -48,11 +48,7 @@ pub fn ordered_fold<D: Dialect>(
     narrow: bool,
 ) -> Result<(), Refusal> {
     let BoundOpKind::Reduce {
-        reduce_op,
-        init,
-        output_axes,
-        accumulator,
-        ..
+        init, accumulator, ..
     } = &resolved.kind
     else {
         return Err(Refusal::NotAReduce);
@@ -60,11 +56,6 @@ pub fn ordered_fold<D: Dialect>(
     if resolved.reduce_static_extents.is_some() {
         return static_fold(dialect, source, resolved, quantized, element_type, indent);
     }
-    let index = dialect.index().ok_or(Refusal::NoSpelling("index"))?;
-    let rank = resolved.extents.len();
-    let reduce_dims = reduction_dims(resolved, output_axes);
-    let reduce_rank = reduce_dims.len();
-    let operand_count = resolved.operands().len();
     let body_indent = format!("{indent}    ");
     let init_expr = dialect
         .fold_init(*init, *accumulator)
@@ -86,13 +77,101 @@ pub fn ordered_fold<D: Dialect>(
         .counted_loop("r", "u.reduction_total")
         .ok_or(Refusal::NoSpelling("counted loop"))?;
     source.push_str(&format!("{indent}{head}\n"));
-    if reduce_rank > 0 {
-        push_reduction_decode(dialect, source, &index, &reduce_dims, &body_indent, narrow)?;
+    push_fold_step(
+        dialect,
+        source,
+        resolved,
+        (quantized, element_type),
+        &body_indent,
+        ("full_coord", ""),
+        narrow,
+    )?;
+    source.push_str(&format!("{indent}}}\n"));
+    Ok(())
+}
+
+/// The cooperative reduce's fold of `resolved`, appended to `source` at `indent`: each lane walks
+/// `r = lane; r < reduction_total; r += width` through the one fold step [`ordered_fold`] walks,
+/// then the lanes' accumulators merge through [`Dialect::lane_combine`] into `reduced`. `width` is
+/// the lane count the kernel was dispatched at (the lowered [`BoundOp::reduce_width`]); `accumulator`
+/// and `seeded` must already hold each lane's seed and `full_coord` the output coordinates.
+/// `coordinate` is the array the reduction coordinate is written into, and the statement that
+/// declares it when it is not `full_coord`.
+///
+/// # Errors
+/// [`Refusal::NotAReduce`] for any other op, else [`Refusal::NoSpelling`] naming the first token
+/// the dialect does not spell.
+pub fn lane_fold<D: Dialect>(
+    dialect: &D,
+    source: &mut String,
+    resolved: &BoundOp,
+    element_type: &str,
+    indent: &str,
+    width: u32,
+    coordinate: (&str, &str),
+) -> Result<(), Refusal> {
+    let BoundOpKind::Reduce { reduce_op, .. } = &resolved.kind else {
+        return Err(Refusal::NotAReduce);
+    };
+    let quantized: Vec<Option<Codec>> = resolved.operand_formats().collect();
+    let head = dialect
+        .strided_loop("r", "u.reduction_total", width)
+        .ok_or(Refusal::NoSpelling("strided loop"))?;
+    source.push_str(&format!("{indent}{head}\n"));
+    push_fold_step(
+        dialect,
+        source,
+        resolved,
+        (&quantized, element_type),
+        &format!("{indent}    "),
+        coordinate,
+        false,
+    )?;
+    source.push_str(&format!("{indent}}}\n"));
+    let merge = dialect
+        .lane_combine(*reduce_op, "accumulator", width, element_type, indent)
+        .ok_or(Refusal::NoSpelling("lane combine"))?;
+    source.push_str(&merge);
+    Ok(())
+}
+
+/// One iteration of a fold: the reduction coordinate decoded from `r` into `coordinate.0`, each
+/// operand's offset and read, the body steps and the accumulate `seeded ? combine(acc, v) : v`.
+fn push_fold_step<D: Dialect>(
+    dialect: &D,
+    source: &mut String,
+    resolved: &BoundOp,
+    (quantized, element_type): (&[Option<Codec>], &str),
+    body_indent: &str,
+    coordinate: (&str, &str),
+    narrow: bool,
+) -> Result<(), Refusal> {
+    let BoundOpKind::Reduce {
+        reduce_op,
+        output_axes,
+        ..
+    } = &resolved.kind
+    else {
+        return Err(Refusal::NotAReduce);
+    };
+    let index = dialect.index().ok_or(Refusal::NoSpelling("index"))?;
+    let rank = resolved.extents.len();
+    let reduce_dims = reduction_dims(resolved, output_axes);
+    let operand_count = resolved.operands().len();
+    if !reduce_dims.is_empty() {
+        push_reduction_decode(
+            dialect,
+            source,
+            &index,
+            &reduce_dims,
+            body_indent,
+            (narrow, coordinate),
+        )?;
     }
     let slots = gather_slots(resolved);
     for (position, slot) in slots.iter().enumerate() {
         let offset = format!("off{position}");
-        match dialect.fold_offset(resolved, quantized, position, output_axes, &body_indent) {
+        match dialect.fold_offset(resolved, quantized, position, output_axes, body_indent) {
             Some(text) => source.push_str(&text),
             None => {
                 let base = format!("u.operand_base[{position}]");
@@ -102,7 +181,8 @@ pub fn ordered_fold<D: Dialect>(
                 ));
                 for dim in 0..rank {
                     source.push_str(&format!(
-                        "{body_indent}{offset} += full_coord[{dim}] * u.operand_strides[{position}][{dim}];\n"
+                        "{body_indent}{offset} += {}[{dim}] * u.operand_strides[{position}][{dim}];\n",
+                        coordinate.0
                     ));
                 }
             }
@@ -121,7 +201,7 @@ pub fn ordered_fold<D: Dialect>(
     source.push_str(&format!("{body_indent}{scratch}\n"));
     for position in 0..operand_count {
         let offset = format!("off{position}");
-        if let Some(setup) = dialect.operand_setup(quantized, position, &offset, &body_indent) {
+        if let Some(setup) = dialect.operand_setup(quantized, position, &offset, body_indent) {
             source.push_str(&setup);
         }
         let read = dialect
@@ -130,7 +210,7 @@ pub fn ordered_fold<D: Dialect>(
         source.push_str(&format!("{body_indent}scratch[{position}] = {read};\n"));
     }
     let result = dialect
-        .body_steps(source, resolved.element_body(), &body_indent, element_type)
+        .body_steps(source, resolved.element_body(), body_indent, element_type)
         .ok_or(Refusal::NoSpelling("body steps"))?;
     source.push_str(&format!(
         "{body_indent}{}\n",
@@ -144,7 +224,6 @@ pub fn ordered_fold<D: Dialect>(
         dialect.select("seeded", &combine, "value")
     ));
     source.push_str(&format!("{body_indent}seeded = true;\n"));
-    source.push_str(&format!("{indent}}}\n"));
     Ok(())
 }
 
@@ -830,7 +909,7 @@ fn push_reduction_decode<D: Dialect>(
     index: &str,
     reduce_dims: &[u16],
     indent: &str,
-    narrow: bool,
+    (narrow, (coordinate, coordinate_copy)): (bool, (&str, &str)),
 ) -> Result<(), Refusal> {
     let reduce_rank = reduce_dims.len();
     let coord = dialect
@@ -861,9 +940,10 @@ fn push_reduction_decode<D: Dialect>(
         let outermost = if reduce_rank > 1 { "remaining_r" } else { "r" };
         source.push_str(&format!("{indent}reduction_coord[0] = {outermost};\n"));
     }
+    source.push_str(coordinate_copy);
     for (position, dim) in reduce_dims.iter().enumerate() {
         source.push_str(&format!(
-            "{indent}full_coord[{dim}] = reduction_coord[{position}];\n"
+            "{indent}{coordinate}[{dim}] = reduction_coord[{position}];\n"
         ));
     }
     Ok(())

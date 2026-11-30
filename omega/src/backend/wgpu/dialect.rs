@@ -17,7 +17,8 @@ use crate::lowering::Codec;
 use crate::render::{Dialect, HARDWARE_COUNT, HardwareScalar, Intrinsic, accumulator_row};
 use crate::wgsl::{
     kernel_signature, push_bindings, push_body_steps, push_epilogue_body_steps, push_gather_fetch,
-    push_packed_physical_offset, read_cast, scalar_op_expr, wgsl_operand_read, write_cast,
+    push_packed_physical_offset, read_cast, scalar_op_expr, subgroup_combine_fn, wgsl_operand_read,
+    write_cast,
 };
 
 /// The width in bits of the one float and the integers WGSL computes in.
@@ -330,6 +331,41 @@ impl Dialect for Wgsl {
         Some(format!(
             "for (var {counter}: {index} = 0; {counter} < {bound}; {counter} = {counter} + 1) {{"
         ))
+    }
+
+    fn strided_loop(&self, counter: &str, bound: &str, width: u32) -> Option<String> {
+        let index = self.index()?;
+        Some(format!(
+            "for (var {counter}: {index} = i32(lane); {counter} < {bound}; {counter} = {counter} + {width}) {{"
+        ))
+    }
+
+    fn lane_combine(
+        &self,
+        op: ScalarOp,
+        value: &str,
+        width: u32,
+        element_type: &str,
+        indent: &str,
+    ) -> Option<String> {
+        let mut source = String::new();
+        if op == ScalarOp::Add {
+            let mut shift = width / 2;
+            while shift > 0 {
+                source.push_str(&format!(
+                    "{indent}let shuffled_{shift}: {element_type} = subgroupShuffleDown({value}, {shift}u);\n"
+                ));
+                source.push_str(&format!("{indent}{value} = {value} + shuffled_{shift};\n"));
+                shift /= 2;
+            }
+            source.push_str(&format!("{indent}let reduced: {element_type} = {value};\n"));
+        } else {
+            let combine = subgroup_combine_fn(op)?;
+            source.push_str(&format!(
+                "{indent}let reduced: {element_type} = {combine}({value});\n"
+            ));
+        }
+        Some(source)
     }
 
     fn decodes_outermost_axis(&self) -> bool {

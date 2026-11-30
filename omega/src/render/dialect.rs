@@ -189,6 +189,24 @@ pub trait Dialect {
     fn counted_loop(&self, _counter: &str, _bound: &str) -> Option<String> {
         None
     }
+    /// The head of a loop over `counter` that starts at this lane's id and steps by `width` lanes
+    /// up to `bound`, through its opening brace; `None` when the dialect spells no lane-strided fold.
+    fn strided_loop(&self, _counter: &str, _bound: &str, _width: u32) -> Option<String> {
+        None
+    }
+    /// The statements, indented by `indent` and newline terminated, that merge the `value` of each
+    /// of `width` lanes under `op` and declare `reduced` as the result in `element_type`; `None` when
+    /// the dialect spells no cross-lane fold of `op` ([`crate::render::lane_fold`]).
+    fn lane_combine(
+        &self,
+        _op: ScalarOp,
+        _value: &str,
+        _width: u32,
+        _element_type: &str,
+        _indent: &str,
+    ) -> Option<String> {
+        None
+    }
     /// `value` as a literal of the coordinate type, for an extent a fold bakes in; `None` when the
     /// dialect bakes none.
     fn index_literal(&self, _value: u64) -> Option<String> {

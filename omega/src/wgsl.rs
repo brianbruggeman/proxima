@@ -337,16 +337,13 @@ fn reduce_is_cooperative(resolved: &BoundOp) -> bool {
 /// Add is emitted as an explicit shuffle tree in `render_reduce_cooperative`
 /// so its floating-point order matches the CUDA lowering; only the remaining
 /// associative operations use their native subgroup combiner here.
-fn subgroup_combine_fn(node: NodeId, op: ScalarOp) -> Result<&'static str, EmitError> {
+pub(crate) fn subgroup_combine_fn(op: ScalarOp) -> Option<&'static str> {
     match op {
-        ScalarOp::Add => Err(EmitError::NonCooperativeReduceOp {
-            node,
-            op: op_token(op),
-        }),
-        ScalarOp::Multiply => Ok("subgroupMul"),
-        ScalarOp::Maximum => Ok("subgroupMax"),
-        ScalarOp::Minimum => Ok("subgroupMin"),
-        ScalarOp::Identity
+        ScalarOp::Multiply => Some("subgroupMul"),
+        ScalarOp::Maximum => Some("subgroupMax"),
+        ScalarOp::Minimum => Some("subgroupMin"),
+        ScalarOp::Add
+        | ScalarOp::Identity
         | ScalarOp::Subtract
         | ScalarOp::Divide
         | ScalarOp::Negate
@@ -358,10 +355,7 @@ fn subgroup_combine_fn(node: NodeId, op: ScalarOp) -> Result<&'static str, EmitE
         | ScalarOp::Erf
         | ScalarOp::Greater
         | ScalarOp::Equal
-        | ScalarOp::Select => Err(EmitError::NonCooperativeReduceOp {
-            node,
-            op: op_token(op),
-        }),
+        | ScalarOp::Select => None,
     }
 }
 
@@ -1379,102 +1373,23 @@ fn render_reduce_cooperative(
     source.push_str("        seeded = true;\n");
     source.push_str("    }\n");
 
-    source.push_str(&format!(
-        "    for (var r: i32 = i32(lane); r < u.reduction_total; r = r + {width}) {{\n"
-    ));
-    if reduce_rank > 0 {
-        source.push_str(&format!(
-            "        var reduction_coord: array<i32, {reduce_rank_len}>;\n"
-        ));
-        source.push_str("        var remaining_r: i32 = r;\n");
-        for index in (0..reduce_rank).rev() {
-            source.push_str(&format!(
-                "        reduction_coord[{index}] = remaining_r % u.reduction_extents[{index}]; \
-                 remaining_r = remaining_r / u.reduction_extents[{index}];\n"
-            ));
-        }
-        if is_broadcast_epilogue {
-            source.push_str(&format!(
-                "        var reduce_full_coord: array<i32, {rank_len}> = full_coord;\n"
-            ));
-            for (index, dim) in reduce_dims.iter().enumerate() {
-                source.push_str(&format!(
-                    "        reduce_full_coord[{dim}] = reduction_coord[{index}];\n"
-                ));
-            }
-        } else {
-            for (index, dim) in reduce_dims.iter().enumerate() {
-                source.push_str(&format!(
-                    "        full_coord[{dim}] = reduction_coord[{index}];\n"
-                ));
-            }
-        }
-    }
-
-    for index in 0..operand_count {
-        source.push_str(&format!(
-            "        var off{index}: i32 = u.operand_base[{index}];\n"
-        ));
-        for dim in 0..rank {
-            let coordinate = if is_broadcast_epilogue {
-                "reduce_full_coord"
-            } else {
-                "full_coord"
-            };
-            source.push_str(&format!(
-                "        off{index} += {coordinate}[{dim}] * u.operand_strides[{index}][{dim}];\n"
-            ));
-        }
-    }
-    source.push_str(&format!(
-        "        var scratch: array<{element_type}, {}>;\n",
-        operand_count.max(1)
-    ));
-    for index in 0..operand_count {
-        let codec = quantized.get(index).copied().flatten();
-        let offset_expr = if codec.is_some() {
-            push_packed_physical_offset(&mut source, "        ", index)
-        } else {
-            format!("off{index}")
-        };
-        let expr = wgsl_operand_read(index, &offset_expr, codec);
-        let read = read_cast(element_type, &expr);
-        source.push_str(&format!("        scratch[{index}] = {read};\n"));
-    }
-    let value_expr = push_body_steps(
-        &mut source,
-        resolved.element_body(),
-        "        ",
-        element_type,
-    );
-    source.push_str(&format!(
-        "        let value: {element_type} = {value_expr};\n"
-    ));
-    let combine_expr = scalar_op_expr(*reduce_op, &["accumulator", "value"]);
-    source.push_str(&format!(
-        "        accumulator = select(value, {combine_expr}, seeded);\n"
-    ));
-    source.push_str("        seeded = true;\n");
-    source.push_str("    }\n");
-
-    if *reduce_op == ScalarOp::Add {
-        let mut shift = width / 2;
-        while shift > 0 {
-            source.push_str(&format!(
-                "    let shuffled_{shift}: {element_type} = subgroupShuffleDown(accumulator, {shift}u);\n"
-            ));
-            source.push_str(&format!(
-                "    accumulator = accumulator + shuffled_{shift};\n"
-            ));
-            shift /= 2;
-        }
-        source.push_str(&format!("    let reduced: {element_type} = accumulator;\n"));
+    // the broadcast epilogue reads the output coordinates back, so the fold decodes into a copy
+    let reduce_coordinate = if is_broadcast_epilogue {
+        let copy = format!("        var reduce_full_coord: array<i32, {rank_len}> = full_coord;\n");
+        ("reduce_full_coord", copy)
     } else {
-        let combine_fn = subgroup_combine_fn(resolved.node, *reduce_op)?;
-        source.push_str(&format!(
-            "    let reduced: {element_type} = {combine_fn}(accumulator);\n"
-        ));
-    }
+        ("full_coord", String::new())
+    };
+    render::lane_fold(
+        &Wgsl::with_narrow_float(true),
+        &mut source,
+        resolved,
+        element_type,
+        "    ",
+        width,
+        (reduce_coordinate.0, &reduce_coordinate.1),
+    )
+    .map_err(|refusal| EmitError::WgslLayoutRefused { refusal })?;
     source.push_str("    if (lane == 0u) {\n");
     source.push_str("        var out_offset: i32 = u.out_base;\n");
     for dim in 0..rank {
@@ -2153,13 +2068,9 @@ mod tests {
 
     #[test]
     fn subgroup_combine_fn_rejects_a_non_cooperative_reduce_op() {
-        let bound = elementwise_tanh_op(8);
-        let error = subgroup_combine_fn(bound.node, ScalarOp::Subtract)
-            .expect_err("subtract is not associative-commutative");
-        assert!(matches!(
-            error,
-            EmitError::NonCooperativeReduceOp { op: "subtract", .. }
-        ));
+        assert_eq!(subgroup_combine_fn(ScalarOp::Subtract), None);
+        assert_eq!(subgroup_combine_fn(ScalarOp::Add), None);
+        assert_eq!(subgroup_combine_fn(ScalarOp::Maximum), Some("subgroupMax"));
     }
 
     #[test]
