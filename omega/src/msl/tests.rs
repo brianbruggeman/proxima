@@ -8459,47 +8459,6 @@ mod flat_grid_form {
         .expect("one bound emitted")
     }
 
-    #[cfg(feature = "metal-wide-cooperative-reduce")]
-    fn cumsum_rank3_op(outer: u32, middle: u32, inner: u32) -> BoundOp {
-        let mut program = Vec::new();
-        let source = append(
-            &mut program,
-            Op::Input {
-                dtype: DType::FLOAT32,
-                shape: vec![
-                    Extent::Static(outer),
-                    Extent::Static(middle),
-                    Extent::Static(inner),
-                ],
-                name: None,
-            },
-        );
-        append(
-            &mut program,
-            Op::Reduce(Reduce {
-                dtype: DType::FLOAT32,
-                body: ScalarOp::Add,
-                init: ReduceInit::Zero,
-                operand: source,
-                in_map: IndexMap::Affine(map::projection(3, &[0, 1, 2])),
-                out_map: IndexMap::Affine(map::projection(3, &[0, 1, 2])),
-                keep: Keep::Scan,
-                name: None,
-            }),
-        );
-        let shapes = infer(&program, &[]).expect("cumsum infers");
-        bind(
-            &program,
-            &shapes,
-            &[terminal(&program)],
-            NumericPolicy::default(),
-        )
-        .expect("cumsum lowers")
-        .into_iter()
-        .next()
-        .expect("one bound emitted")
-    }
-
     /// A per-layer-input projection shape: a `[features, k]` half-width
     /// weight against `[rows, k]` f32 activations. The F16 weight itself takes
     /// the tiled GEMM now (it has a `tiled_decode` description), so this fixture
@@ -8667,12 +8626,6 @@ mod flat_grid_form {
                 NumericPolicy::default(),
             ),
             unpacked(
-                "scan: one thread per outer line past u32::MAX",
-                cumsum_rank3_op(70_000, 70_000, 4),
-                cumsum_rank3_op(8, 8, 4),
-                NumericPolicy::default(),
-            ),
-            unpacked(
                 "iota",
                 position_only_op(BoundOpKind::Iota, 70_000),
                 position_only_op(BoundOpKind::Iota, 8),
@@ -8726,7 +8679,7 @@ mod flat_grid_form {
         let cases = flat_cases();
         assert_eq!(
             cases.len(),
-            10,
+            9,
             "one case per kernel form that can take the flat path"
         );
 

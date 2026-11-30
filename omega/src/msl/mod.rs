@@ -31,9 +31,10 @@
 //!   `FirstElement`'s seed-on-first-step behavior — matches
 //!   `cpu::run_reduce` exactly: the accumulator is seeded from the *first*
 //!   reduction step's value rather than combined into an `init` constant.
-//! - **`Keep::Scan`** (scan): one thread per non-folded coordinate line,
-//!   serial along the folded (innermost) dim, writing every prefix through
-//!   the output strides — matching `cpu::run_scan`.
+//! - **`Keep::Scan`** (scan): ONE thread, serial over every outer line and
+//!   along the folded (innermost) dim, one accumulator carried across lines,
+//!   writing every prefix through the output strides — matching
+//!   `cpu::run_scan`.
 //!
 //! Parity extends to the sad path: `cpu.rs` returns
 //! `TensorError::GatherIndexOutOfRange` for a fetched index outside

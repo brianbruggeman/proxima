@@ -3932,11 +3932,15 @@ pub(super) fn render_scan(
     source.push_str("};\n\n");
 
     kernel_signature(&mut source, quantized, 0, gather_count, entry, element_type);
-    source.push_str("    if ((long)gid >= u.outer_total) { return; }\n");
+    source.push_str("    if (gid != 0) { return; }\n");
+    let (init_expr, seeded_init) = fold_init_tokens(*init);
+    source.push_str(&format!("    {element_type} accumulator = {init_expr};\n"));
+    source.push_str(&format!("    bool seeded = {seeded_init};\n"));
+    source.push_str("    for (long line = 0; line < u.outer_total; line++) {\n");
 
     if outer_rank > 0 {
         source.push_str(&format!("    long outer_coord[{outer_rank_len}];\n"));
-        source.push_str("    long remaining = (long)gid;\n");
+        source.push_str("    long remaining = line;\n");
         for dim in (0..outer_rank).rev() {
             source.push_str(&format!(
                 "    outer_coord[{dim}] = remaining % u.outer_extents[{dim}]; \
@@ -3971,10 +3975,6 @@ pub(super) fn render_scan(
             "    out_running += outer_coord[{dim}] * u.out_strides[{dim}];\n"
         ));
     }
-
-    let (init_expr, seeded_init) = fold_init_tokens(*init);
-    source.push_str(&format!("    {element_type} accumulator = {init_expr};\n"));
-    source.push_str(&format!("    bool seeded = {seeded_init};\n"));
 
     source.push_str("    for (long step = 0; step < u.inner_len; step++) {\n");
     source.push_str(&format!(
@@ -4041,6 +4041,7 @@ pub(super) fn render_scan(
     source.push_str(&format!(
         "        out_running += u.out_strides[{last_dim}];\n"
     ));
+    source.push_str("    }\n");
     source.push_str("    }\n");
     source.push_str("}\n");
     Ok(source)

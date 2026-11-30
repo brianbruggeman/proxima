@@ -235,13 +235,7 @@ pub(super) fn grid_threads_with_schedule(
         }
         BoundOpKind::Reduce {
             keep: Keep::Scan, ..
-        } => {
-            let rank = resolved.extents.len();
-            checked_product(
-                resolved.node,
-                resolved.extents[..rank.saturating_sub(1)].iter().copied(),
-            )?
-        }
+        } => 1,
         // `round_zero_reduce_bound`'s own doc: the per-round thread count is
         // whatever the round-0 `Reduce` this fold replaced would dispatch --
         // `GridSpec::depth` (not this) carries the round axis. Delegating
