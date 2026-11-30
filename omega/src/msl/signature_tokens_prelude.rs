@@ -881,21 +881,66 @@ fn push_signature_operands(
         element_type,
         operand_types,
     } = types;
-    let operand_count = quantized.len();
+    // a packed operand's buffer is BYTES, not elements — the shader turns an element offset into a
+    // super-block plus a position inside it at the read (`operand_read`), so the binding has to be
+    // typed for what is actually in the buffer
+    let bindings = quantized
+        .iter()
+        .enumerate()
+        .map(|(index, &codec)| {
+            operand_binding_type(
+                codec,
+                operand_types.get(index).copied().unwrap_or(element_type),
+            )
+            .into_owned()
+        })
+        .collect::<Vec<String>>();
+    push_signature_bindings(
+        source,
+        &bindings,
+        epilogue_operand_count,
+        gather_count,
+        entry,
+        element_type,
+        extra_outputs,
+    );
+}
+
+/// The kernel head through the declaration of `gid`, with operand `index` bound as a
+/// `device const bindings[index]*` buffer: the entry the shared elementwise body asks the dialect for.
+pub(super) fn kernel_entry_with_bindings(
+    bindings: &[String],
+    gather_count: usize,
+    entry: &str,
+    element_type: &str,
+    extra_outputs: usize,
+) -> String {
+    let mut source = String::new();
+    push_signature_bindings(
+        &mut source,
+        bindings,
+        0,
+        gather_count,
+        entry,
+        element_type,
+        extra_outputs,
+    );
+    push_signature_tail(&mut source, false);
+    source
+}
+
+fn push_signature_bindings(
+    source: &mut String,
+    bindings: &[String],
+    epilogue_operand_count: usize,
+    gather_count: usize,
+    entry: &str,
+    element_type: &str,
+    extra_outputs: usize,
+) {
+    let operand_count = bindings.len();
     source.push_str(&format!("kernel void {entry}(\n"));
-    for (index, &codec) in quantized.iter().enumerate() {
-        // a packed operand's buffer is BYTES, not elements — the shader
-        // turns an element offset into a super-block plus a position inside
-        // it at the read (`operand_read`), so the binding has to be typed
-        // for what is actually in the buffer. `Float16` is the one codec
-        // whose buffer is neither raw bytes nor the kernel's own
-        // `element_type`: its bytes ARE valid `half` elements already, so it
-        // binds as `half` directly rather than `uchar` -- see
-        // `FLOAT16_BLOCK_BYTES`'s own doc.
-        let binding_type = operand_binding_type(
-            codec,
-            operand_types.get(index).copied().unwrap_or(element_type),
-        );
+    for (index, binding_type) in bindings.iter().enumerate() {
         source.push_str(&format!(
             "    device const {binding_type}* in{index} [[buffer({index})]],\n"
         ));

@@ -297,6 +297,11 @@ pub enum EmitError {
     #[error("the cuda layout text was refused: {refusal}")]
     CudaLayoutRefused { refusal: crate::render::Refusal },
 
+    /// The shared elementwise render declined a token the metal dialect does not spell.
+    #[cfg(feature = "alloc")]
+    #[error("the msl elementwise text was refused: {refusal}")]
+    MslLayoutRefused { refusal: crate::render::Refusal },
+
     /// The shared layout render declined a layout the wgsl emitter needed an accessor for.
     #[cfg(feature = "wgpu-backend")]
     #[error("the wgsl layout text was refused: {refusal}")]

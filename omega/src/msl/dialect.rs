@@ -9,7 +9,11 @@ use alloc::borrow::Cow;
 use alloc::format;
 use alloc::string::String;
 
+use proxima_tensor::ComposedBody;
+
 use super::layout_render::{SCALAR_SPELLINGS, WORD};
+use super::{kernel_entry_with_bindings, operand_read, push_body_steps, push_gather_fetch};
+use crate::lowering::Codec;
 use crate::render::{Dialect, HardwareScalar, Intrinsic};
 
 /// The Metal dialect.
@@ -140,4 +144,134 @@ impl Dialect for Msl {
             entries.join(", ")
         )
     }
+
+    fn index(&self) -> Option<Cow<'static, str>> {
+        self.signed(8)
+    }
+
+    fn array(&self, ty: &str, name: &str, dims: &[usize]) -> Option<String> {
+        let extents = dims
+            .iter()
+            .map(|dim| format!("[{dim}]"))
+            .collect::<String>();
+        Some(format!("{ty} {name}{extents};"))
+    }
+
+    fn uniforms(&self, fields: &[String]) -> Option<String> {
+        let body = fields
+            .iter()
+            .map(|field| format!("    {field}\n"))
+            .collect::<String>();
+        Some(format!("struct Uniforms {{\n{body}}};\n\n"))
+    }
+
+    fn kernel_entry(
+        &self,
+        entry: &str,
+        element_type: &str,
+        inputs: &[String],
+        gathers: usize,
+        extra_outputs: usize,
+    ) -> Option<String> {
+        Some(kernel_entry_with_bindings(
+            inputs,
+            gathers,
+            entry,
+            element_type,
+            extra_outputs,
+        ))
+    }
+
+    fn guard_return(&self, condition: &str) -> Option<String> {
+        Some(format!("if ({condition}) {{ return; }}"))
+    }
+
+    fn gather_fetch(
+        &self,
+        operand: usize,
+        slot: usize,
+        rank: usize,
+        coordinates: &str,
+        offset: &str,
+    ) -> Option<String> {
+        let mut source = String::new();
+        push_gather_fetch(&mut source, operand, slot, rank, coordinates, offset);
+        Some(source)
+    }
+
+    fn operand_read(
+        &self,
+        quantized: &[Option<Codec>],
+        index: usize,
+        offset: &str,
+        _element_type: &str,
+    ) -> Option<String> {
+        let codec = quantized.get(index).copied().flatten();
+        Some(operand_read(quantized, index, offset, codec))
+    }
+
+    fn body_steps(
+        &self,
+        source: &mut String,
+        body: &ComposedBody,
+        indent: &str,
+        element_type: &str,
+    ) -> Option<String> {
+        Some(push_body_steps(source, body, indent, element_type))
+    }
+
+    fn store(&self, value: &str, _element_type: &str) -> Option<String> {
+        Some(format!("    out[gid] = {value};\n"))
+    }
+
+    fn end(&self) -> Option<String> {
+        Some(String::from("}\n"))
+    }
+
+    fn store_extra(
+        &self,
+        output: usize,
+        value: &str,
+        _element_type: &str,
+        indent: &str,
+    ) -> Option<String> {
+        Some(format!("{indent}extra_out{output}[gid] = {value};\n"))
+    }
+
+    fn as_index(&self, value: &str) -> String {
+        format!("(long){value}")
+    }
+
+    fn divmod_helper(&self) -> Option<String> {
+        Some(String::from(RECIPROCAL_DIVMOD_FUNCTION))
+    }
+
+    fn divmod_statement(
+        &self,
+        quotient: Option<&str>,
+        numerator: &str,
+        divisor: &str,
+        remainder: &str,
+    ) -> Option<String> {
+        let call = format!("divmod_reciprocal({numerator}, {divisor}, {remainder})");
+        Some(match quotient {
+            Some(target) => format!("{target} = {call}"),
+            None => format!("(void){call}"),
+        })
+    }
 }
+
+/// `n / e` and `n % e` for the grids `lower` plans the reciprocal walk for, without an integer
+/// divide: a precise float reciprocal, a truncating multiply, and one signed correction for the
+/// estimate landing a unit high or low. Bit-identical to `/` and `%`.
+const RECIPROCAL_DIVMOD_FUNCTION: &str =
+    "inline uint divmod_reciprocal(uint numerator, uint divisor, thread uint& remainder) {
+    float reciprocal = metal::precise::divide(1.0f, (float)divisor);
+    int quotient = (int)((float)numerator * reciprocal);
+    int residue = (int)numerator - quotient * (int)divisor;
+    quotient += int(residue >= (int)divisor) - int(residue < 0);
+    remainder = numerator - (uint)quotient * divisor;
+    return (uint)quotient;
+}
+
+";

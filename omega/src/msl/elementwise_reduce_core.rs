@@ -1,9 +1,6 @@
-#[cfg(not(feature = "metal-q4k-mask-fma"))]
 use super::dialect::Msl;
 use super::*;
-use crate::render::HardwareScalar;
-#[cfg(not(feature = "metal-q4k-mask-fma"))]
-use crate::render;
+use crate::render::{self, HardwareScalar, dimension_is_outermost};
 
 pub(super) fn render_elementwise(
     resolved: &BoundOp,
@@ -11,187 +8,23 @@ pub(super) fn render_elementwise(
     quantized: &[Option<Codec>],
     knobs: &EmitKnobs,
 ) -> Result<String, EmitError> {
-    let rank = resolved.extents.len();
-    let rank_len = rank.max(1);
-    let operand_count = resolved.operands().len();
-    let gather_count = gather_count(resolved);
-    let gather_slots = gather_slots(resolved);
     let element_type = type_token(resolved.node, resolved.dtype)?;
     let operand_types = elementwise_operand_types(resolved, knobs)?;
-    let coordinate_dims = elementwise_coordinate_dims(resolved);
 
     let mut source = String::new();
     preamble(&mut source);
     push_scaled_float_decoders(&mut source, quantized);
-
-    source.push_str("struct Uniforms {\n");
-    source.push_str("    long total_elements;\n");
-    source.push_str(&format!("    long extents[{rank_len}];\n"));
-    source.push_str(&format!("    long operand_base[{operand_count}];\n"));
-    source.push_str(&format!(
-        "    long operand_strides[{operand_count}][{rank_len}];\n"
-    ));
-    push_gather_uniform_fields(&mut source, gather_count, rank_len);
-    source.push_str("};\n\n");
-
-    let reciprocal = resolved.elementwise_divmod_reciprocal;
-    if reciprocal {
-        source.push_str(RECIPROCAL_DIVMOD_FUNCTION);
-    }
-    let twin_body = match &resolved.kind {
-        BoundOpKind::ElementwiseTwin { twin_body, .. } => Some(twin_body),
-        _ => None,
-    };
-    kernel_signature_with_extra_outputs(
-        &mut source,
-        quantized,
-        0,
-        gather_count,
+    let kernel = render::elementwise(
+        &Msl,
+        resolved,
         entry,
-        SignatureTypes {
-            element_type,
-            operand_types: &operand_types,
-        },
-        usize::from(twin_body.is_some()),
-    );
-    source.push_str("    if ((long)gid >= u.total_elements) { return; }\n");
-
-    if !coordinate_dims.is_empty() {
-        let coordinate_type = elementwise_coordinate_type(resolved);
-        source.push_str(&format!("    {coordinate_type} coord[{rank_len}];\n"));
-        source.push_str(&format!(
-            "    {coordinate_type} remaining = ({coordinate_type})gid;\n"
-        ));
-        if reciprocal {
-            push_reciprocal_decomposition(&mut source, resolved, &coordinate_dims);
-        } else {
-            push_coordinate_decomposition(&mut source, resolved, &coordinate_dims, coordinate_type);
-        }
-    }
-
-    for (index, gather_slot) in gather_slots.iter().enumerate() {
-        if elementwise_operand_is_dense(resolved, index) {
-            source.push_str(&format!(
-                "    long off{index} = u.operand_base[{index}] + (long)gid;\n"
-            ));
-        } else {
-            source.push_str(&format!("    long off{index} = u.operand_base[{index}];\n"));
-            for &dim in &coordinate_dims {
-                source.push_str(&format!(
-                    "    off{index} += (long)coord[{dim}] * u.operand_strides[{index}][{dim}];\n"
-                ));
-            }
-        }
-        if let Some(slot) = gather_slot {
-            push_gather_fetch(
-                &mut source,
-                index,
-                *slot,
-                rank,
-                "coord",
-                &format!("off{index}"),
-            );
-        }
-    }
-
-    source.push_str(&format!(
-        "    {element_type} scratch[{}];\n",
-        operand_count.max(1)
-    ));
-    for (index, &codec) in quantized.iter().enumerate() {
-        let read = operand_read(quantized, index, &format!("off{index}"), codec);
-        // a plain operand of another float width converts explicitly: half(float) rounds to nearest even
-        let read = if codec.is_none() && operand_types[index] != element_type {
-            format!("({element_type}){read}")
-        } else {
-            read
-        };
-        source.push_str(&format!("    scratch[{index}] = {read};\n"));
-    }
-
-    let result = push_body_steps(&mut source, resolved.element_body(), "    ", element_type);
-    source.push_str(&format!("    out[gid] = {result};\n"));
-    if let Some(twin_body) = twin_body {
-        source.push_str("    {\n");
-        let twin_result = push_body_steps(&mut source, twin_body, "        ", element_type);
-        source.push_str(&format!("        extra_out0[gid] = {twin_result};\n"));
-        source.push_str("    }\n");
-    }
-    source.push_str("}\n");
+        quantized,
+        &operand_types,
+        element_type,
+    )
+    .map_err(|refusal| EmitError::MslLayoutRefused { refusal })?;
+    source.push_str(&kernel);
     Ok(source)
-}
-
-/// True when every dim below `dim` has extent 1, so the quotient left after
-/// dividing out the dims above it is already below `extents[dim]` and its
-/// modulo is the identity. The emitted source differs on this fact, so
-/// [`elementwise_addressing_cache_token`] folds it into the pipeline key.
-fn dimension_is_outermost(resolved: &BoundOp, dim: usize) -> bool {
-    resolved.extents[..dim].iter().all(|&extent| extent == 1)
-}
-
-/// Unflattens `gid` into `coord[dim]` for exactly the dims in
-/// `coordinate_dims`. Apple GPUs have no integer divider (a runtime `%` or `/`
-/// is an emulated multi-instruction sequence, measured 1.3 us for the four a
-/// `[1, 1536]` norm apply paid), so a divide is emitted only where a later
-/// dim still reads `remaining`, and a dim whose lower dims all have extent 1
-/// takes `remaining` as is (it is already below that dim's extent).
-fn push_coordinate_decomposition(
-    source: &mut String,
-    resolved: &BoundOp,
-    coordinate_dims: &[usize],
-    coordinate_type: &str,
-) {
-    let lowest_needed = coordinate_dims.iter().copied().min().unwrap_or(0);
-    for dim in (lowest_needed..resolved.extents.len()).rev() {
-        if coordinate_dims.contains(&dim) {
-            let value = if dimension_is_outermost(resolved, dim) {
-                "remaining".to_string()
-            } else {
-                format!("remaining % ({coordinate_type})u.extents[{dim}]")
-            };
-            source.push_str(&format!("    coord[{dim}] = {value};\n"));
-        }
-        if dim > lowest_needed {
-            source.push_str(&format!(
-                "    remaining /= ({coordinate_type})u.extents[{dim}];\n"
-            ));
-        }
-    }
-}
-
-/// The [`push_coordinate_decomposition`] walk with every runtime `%` and `/` replaced by one
-/// [`RECIPROCAL_DIVMOD_FUNCTION`] call that yields both the coordinate and the quotient the
-/// next axis consumes. Same axes decoded, same outermost-axis elision, same values.
-fn push_reciprocal_decomposition(
-    source: &mut String,
-    resolved: &BoundOp,
-    coordinate_dims: &[usize],
-) {
-    let lowest_needed = coordinate_dims.iter().copied().min().unwrap_or(0);
-    source.push_str("    uint discarded;\n");
-    for dim in (lowest_needed..resolved.extents.len()).rev() {
-        let extent = format!("(uint)u.extents[{dim}]");
-        let wanted = coordinate_dims.contains(&dim);
-        let more_below = dim > lowest_needed;
-        if wanted && dimension_is_outermost(resolved, dim) {
-            source.push_str(&format!("    coord[{dim}] = remaining;\n"));
-            if more_below {
-                source.push_str(&format!("    remaining /= {extent};\n"));
-            }
-        } else if wanted && more_below {
-            source.push_str(&format!(
-                "    remaining = divmod_reciprocal(remaining, {extent}, coord[{dim}]);\n"
-            ));
-        } else if wanted {
-            source.push_str(&format!(
-                "    (void)divmod_reciprocal(remaining, {extent}, coord[{dim}]);\n"
-            ));
-        } else {
-            source.push_str(&format!(
-                "    remaining = divmod_reciprocal(remaining, {extent}, discarded);\n"
-            ));
-        }
-    }
 }
 
 /// The axes `lower` planned the kernel to decode; an unplanned op decodes every axis.
@@ -215,21 +48,6 @@ fn elementwise_operand_is_dense(resolved: &BoundOp, index: usize) -> bool {
 /// error per rounding while `n` stays under 2^22, so one signed correction step always
 /// lands on the true quotient. A hardware fact, not a policy knob.
 pub(super) const RECIPROCAL_DECOMPOSITION_MAX_ELEMENTS: u64 = 1 << 22;
-
-/// `n / e` and `n % e` for the grids `lower` plans the reciprocal walk for, without
-/// an integer divide: a precise float reciprocal, a truncating multiply, and one signed
-/// correction for the estimate landing a unit high or low. Bit-identical to `/` and `%`.
-const RECIPROCAL_DIVMOD_FUNCTION: &str =
-    "inline uint divmod_reciprocal(uint numerator, uint divisor, thread uint& remainder) {
-    float reciprocal = metal::precise::divide(1.0f, (float)divisor);
-    int quotient = (int)((float)numerator * reciprocal);
-    int residue = (int)numerator - quotient * (int)divisor;
-    quotient += int(residue >= (int)divisor) - int(residue < 0);
-    remainder = numerator - (uint)quotient * divisor;
-    return (uint)quotient;
-}
-
-";
 
 pub(super) fn elementwise_coordinate_type(resolved: &BoundOp) -> &'static str {
     match resolved.elementwise_coordinate_bytes {
@@ -425,15 +243,18 @@ pub(super) fn render_reduce(
     let mut operand_types = [element_type; 2];
     if let Some(slot) = crate::bind_plan::routed_product_activation(resolved) {
         let layout = metal.grouped_gemm_formats.activation_source;
-        let activation = layout_render::hardware_stage_type(&layout)
-            .ok_or(EmitError::UnsupportedDType {
+        let activation =
+            layout_render::hardware_stage_type(&layout).ok_or(EmitError::UnsupportedDType {
                 node: resolved.operands()[slot].0,
                 dtype: DType::Layout(layout),
                 backend: "metal",
             })?;
         operand_types[slot] = activation.scalar;
     }
-    let signature = SignatureTypes { element_type, operand_types: &operand_types };
+    let signature = SignatureTypes {
+        element_type,
+        operand_types: &operand_types,
+    };
     kernel_signature_with_threadgroup_threads(
         &mut source,
         quantized,

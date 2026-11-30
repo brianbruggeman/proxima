@@ -18,10 +18,7 @@ mod refusal;
 
 #[cfg(all(
     feature = "std",
-    any(
-        all(feature = "metal", target_os = "macos"),
-        feature = "cuda-driver"
-    )
+    any(all(feature = "metal", target_os = "macos"), feature = "cuda-driver")
 ))]
 pub(crate) use block::carried_format;
 #[cfg(all(
@@ -39,6 +36,7 @@ pub use block::{
 };
 pub use dialect::{Dialect, Intrinsic};
 pub use dot::dot_tile;
+pub(crate) use elementwise::dimension_is_outermost;
 pub use elementwise::elementwise;
 pub(crate) use hardware::HARDWARE_COUNT;
 pub use hardware::{HardwareScalar, hardware_facts};
