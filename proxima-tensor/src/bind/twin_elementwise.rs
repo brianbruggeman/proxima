@@ -80,17 +80,30 @@ fn merge_siblings(first: &BoundOp, second: &BoundOp) -> Option<BoundOp> {
         return None;
     }
     let twin_body = remap_body_onto(second_body, second_operands, operands)?;
-    Some(BoundOp::new(
-        first.node,
-        first.dtype,
-        first.extents.clone(),
-        BoundOpKind::ElementwiseTwin {
-            body: body.clone(),
-            operands: operands.clone(),
-            twin_node: second.node,
-            twin_body,
-        },
-    ))
+    let kind = BoundOpKind::ElementwiseTwin {
+        body: body.clone(),
+        operands: operands.clone(),
+        twin_node: second.node,
+        twin_body,
+    };
+    Some(BoundOp {
+        reduce_admits_tree: first.reduce_admits_tree,
+        reduce_folds_as_tree: first.reduce_folds_as_tree,
+        staged_matvec_rows: first.staged_matvec_rows,
+        staged_matvec_in_group_memory: first.staged_matvec_in_group_memory,
+        staged_matvec_per_gather_slot: first.staged_matvec_per_gather_slot,
+        activation_rows_per_fold: first.activation_rows_per_fold,
+        contraction_form: first.contraction_form,
+        batched_contraction_form: first.batched_contraction_form,
+        packed_row_k_split: first.packed_row_k_split,
+        packed_row_k_split_rows: first.packed_row_k_split_rows,
+        packed_row_lane_run_bytes: first.packed_row_lane_run_bytes,
+        elementwise_decoded_axes: first.elementwise_decoded_axes.clone(),
+        elementwise_dense_operands: first.elementwise_dense_operands.clone(),
+        elementwise_coordinate_bytes: first.elementwise_coordinate_bytes,
+        elementwise_divmod_reciprocal: first.elementwise_divmod_reciprocal,
+        ..BoundOp::new(first.node, first.dtype, first.extents.clone(), kind)
+    })
 }
 
 /// Collapses every pair of sibling [`BoundOpKind::Elementwise`] ops into one

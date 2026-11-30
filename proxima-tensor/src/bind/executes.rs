@@ -352,6 +352,15 @@ pub struct Executes {
     /// Weights one lane reads per step in a packed matvec's scalar fold, e.g. `Some(4)`;
     /// `None` when the backend has no scalar fold or does not know the run.
     pub packed_scalar_run: Option<u32>,
+    /// Bytes of the integer an elementwise kernel decodes its thread index into, e.g. `Some(4)`
+    /// for a 32-bit coordinate; `None` when the device plans no elementwise decode.
+    pub elementwise_coordinate_bytes: Option<u8>,
+    /// Smallest element count at which an elementwise grid decodes by reciprocal multiply instead
+    /// of integer divide, e.g. `Some(4096)`; `None` when the device has no reciprocal walk.
+    pub elementwise_reciprocal_min: Option<u64>,
+    /// Largest element count the reciprocal walk is exact for, e.g. `Some(4194304)`; `None` when
+    /// the device has no reciprocal walk.
+    pub elementwise_reciprocal_max: Option<u64>,
     /// Bit `index` is set when the device computes in row `index` of the shared hardware table
     /// (`proxima_numeric::float_layout::HARDWARE`); `0` for a device that has not said.
     pub hardware_rows: u32,
@@ -392,6 +401,9 @@ impl Executes {
         packed_rows_ksplit: None,
         packed_lane_run_bytes: None,
         packed_scalar_run: None,
+        elementwise_coordinate_bytes: None,
+        elementwise_reciprocal_min: None,
+        elementwise_reciprocal_max: None,
         hardware_rows: 0,
         word_layout: None,
     };
@@ -411,6 +423,9 @@ impl Executes {
         packed_rows_ksplit: None,
         packed_lane_run_bytes: None,
         packed_scalar_run: None,
+        elementwise_coordinate_bytes: None,
+        elementwise_reciprocal_min: None,
+        elementwise_reciprocal_max: None,
         hardware_rows: 0,
         word_layout: None,
     };
@@ -431,6 +446,9 @@ impl Executes {
             packed_rows_ksplit: self.packed_rows_ksplit,
             packed_lane_run_bytes: self.packed_lane_run_bytes,
             packed_scalar_run: self.packed_scalar_run,
+            elementwise_coordinate_bytes: self.elementwise_coordinate_bytes,
+            elementwise_reciprocal_min: self.elementwise_reciprocal_min,
+            elementwise_reciprocal_max: self.elementwise_reciprocal_max,
             hardware_rows: self.hardware_rows,
             word_layout: self.word_layout,
         }
@@ -452,6 +470,9 @@ impl Executes {
             packed_rows_ksplit: self.packed_rows_ksplit,
             packed_lane_run_bytes: self.packed_lane_run_bytes,
             packed_scalar_run: self.packed_scalar_run,
+            elementwise_coordinate_bytes: self.elementwise_coordinate_bytes,
+            elementwise_reciprocal_min: self.elementwise_reciprocal_min,
+            elementwise_reciprocal_max: self.elementwise_reciprocal_max,
             hardware_rows: self.hardware_rows,
             word_layout: self.word_layout,
         }
@@ -474,6 +495,9 @@ impl Executes {
             packed_rows_ksplit: self.packed_rows_ksplit,
             packed_lane_run_bytes: self.packed_lane_run_bytes,
             packed_scalar_run: self.packed_scalar_run,
+            elementwise_coordinate_bytes: self.elementwise_coordinate_bytes,
+            elementwise_reciprocal_min: self.elementwise_reciprocal_min,
+            elementwise_reciprocal_max: self.elementwise_reciprocal_max,
             hardware_rows: self.hardware_rows,
             word_layout: self.word_layout,
         }
@@ -497,6 +521,9 @@ impl Executes {
             packed_rows_ksplit: self.packed_rows_ksplit,
             packed_lane_run_bytes: self.packed_lane_run_bytes,
             packed_scalar_run: self.packed_scalar_run,
+            elementwise_coordinate_bytes: self.elementwise_coordinate_bytes,
+            elementwise_reciprocal_min: self.elementwise_reciprocal_min,
+            elementwise_reciprocal_max: self.elementwise_reciprocal_max,
             hardware_rows: self.hardware_rows,
             word_layout: self.word_layout,
         }
@@ -519,6 +546,9 @@ impl Executes {
             packed_rows_ksplit: self.packed_rows_ksplit,
             packed_lane_run_bytes: self.packed_lane_run_bytes,
             packed_scalar_run: self.packed_scalar_run,
+            elementwise_coordinate_bytes: self.elementwise_coordinate_bytes,
+            elementwise_reciprocal_min: self.elementwise_reciprocal_min,
+            elementwise_reciprocal_max: self.elementwise_reciprocal_max,
             hardware_rows: self.hardware_rows,
             word_layout: self.word_layout,
         }
@@ -596,6 +626,30 @@ impl Executes {
         }
     }
 
+    /// Sets the bytes of the coordinate an elementwise kernel decodes in; `None` plans no decode.
+    #[must_use]
+    pub const fn with_elementwise_coordinate_bytes(self, bytes: Option<u8>) -> Self {
+        Self {
+            elementwise_coordinate_bytes: bytes,
+            ..self
+        }
+    }
+
+    /// Sets the element-count window the reciprocal elementwise decode is used in; `None` on
+    /// either end means the device has no reciprocal walk.
+    #[must_use]
+    pub const fn with_elementwise_reciprocal_window(
+        self,
+        min_elements: Option<u64>,
+        max_elements: Option<u64>,
+    ) -> Self {
+        Self {
+            elementwise_reciprocal_min: min_elements,
+            elementwise_reciprocal_max: max_elements,
+            ..self
+        }
+    }
+
     /// Sets the rows of the hardware table the device computes in, one bit per row.
     #[must_use]
     pub const fn with_hardware_rows(self, rows: u32) -> Self {
@@ -650,6 +704,9 @@ impl Executes {
             packed_rows_ksplit: self.packed_rows_ksplit,
             packed_lane_run_bytes: self.packed_lane_run_bytes,
             packed_scalar_run: self.packed_scalar_run,
+            elementwise_coordinate_bytes: self.elementwise_coordinate_bytes,
+            elementwise_reciprocal_min: self.elementwise_reciprocal_min,
+            elementwise_reciprocal_max: self.elementwise_reciprocal_max,
             hardware_rows: self.hardware_rows,
             word_layout: self.word_layout,
         }
@@ -709,6 +766,27 @@ impl Executes {
                 _ => None,
             },
             packed_scalar_run: match (self.packed_scalar_run, other.packed_scalar_run) {
+                (Some(left), Some(right)) => Some(if left < right { left } else { right }),
+                _ => None,
+            },
+            elementwise_coordinate_bytes: match (
+                self.elementwise_coordinate_bytes,
+                other.elementwise_coordinate_bytes,
+            ) {
+                (Some(left), Some(right)) => Some(if left < right { left } else { right }),
+                _ => None,
+            },
+            elementwise_reciprocal_min: match (
+                self.elementwise_reciprocal_min,
+                other.elementwise_reciprocal_min,
+            ) {
+                (Some(left), Some(right)) => Some(if left > right { left } else { right }),
+                _ => None,
+            },
+            elementwise_reciprocal_max: match (
+                self.elementwise_reciprocal_max,
+                other.elementwise_reciprocal_max,
+            ) {
                 (Some(left), Some(right)) => Some(if left < right { left } else { right }),
                 _ => None,
             },
@@ -853,6 +931,31 @@ mod tests {
         assert_eq!(unknown.packed_k_split_max, None);
         assert_eq!(unknown.packed_scalar_run, None);
         assert_eq!(wide.with(Form::Reduce).packed_rows_ksplit, Some(4));
+    }
+
+    #[test]
+    fn executes_elementwise_plan_facts_default_to_none_and_intersect_to_the_narrower_window() {
+        let wide = Executes::BASE
+            .with_elementwise_coordinate_bytes(Some(8))
+            .with_elementwise_reciprocal_window(Some(1024), Some(1 << 22));
+        let narrow = Executes::BASE
+            .with_elementwise_coordinate_bytes(Some(4))
+            .with_elementwise_reciprocal_window(Some(4096), Some(1 << 20));
+        let both = wide.intersect(narrow);
+        assert_eq!(Executes::CPU.elementwise_coordinate_bytes, None);
+        assert_eq!(Executes::CPU.elementwise_reciprocal_min, None);
+        assert_eq!(Executes::CPU.elementwise_reciprocal_max, None);
+        assert_ne!(Executes::BASE, wide);
+        assert_eq!(both.elementwise_coordinate_bytes, Some(4));
+        assert_eq!(both.elementwise_reciprocal_min, Some(4096));
+        assert_eq!(both.elementwise_reciprocal_max, Some(1 << 20));
+        let unknown = wide.intersect(Executes::BASE);
+        assert_eq!(unknown.elementwise_coordinate_bytes, None);
+        assert_eq!(unknown.elementwise_reciprocal_min, None);
+        assert_eq!(
+            wide.with(Form::Reduce).elementwise_reciprocal_max,
+            Some(1 << 22)
+        );
     }
 
     #[test]

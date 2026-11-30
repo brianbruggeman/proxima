@@ -215,6 +215,35 @@ async fn twin_halves_are_the_two_plain_ops_the_pass_merged(
 }
 
 #[proxima::test]
+async fn a_fused_twin_carries_the_lowered_fields_of_its_first_sibling() {
+    let fixture = rope_fixture(8, RopePairing::SplitHalf { pairs: PAIRS });
+    let mut bound = bind_rope(&fixture);
+    bound[0].reduce_admits_tree = true;
+    bound[0].packed_row_k_split = Some(2);
+    bound[0].elementwise_decoded_axes = Some(vec![0, 2]);
+    bound[0].elementwise_dense_operands = vec![true, false, false, true];
+    bound[0].elementwise_coordinate_bytes = Some(4);
+    bound[0].elementwise_divmod_reciprocal = true;
+    let first = bound[0].clone();
+
+    let fused = fuse_twin_elementwise(bound, &fixture.program);
+
+    let twin = &fused[0];
+    assert!(twin.reduce_admits_tree);
+    assert_eq!(twin.packed_row_k_split, Some(2));
+    assert_eq!(
+        twin.elementwise_decoded_axes,
+        first.elementwise_decoded_axes
+    );
+    assert_eq!(
+        twin.elementwise_dense_operands,
+        first.elementwise_dense_operands
+    );
+    assert_eq!(twin.elementwise_coordinate_bytes, Some(4));
+    assert!(twin.elementwise_divmod_reciprocal);
+}
+
+#[proxima::test]
 async fn a_twin_with_its_bodies_swapped_does_not_match_the_reference() {
     let fixture = rope_fixture(8, RopePairing::SplitHalf { pairs: PAIRS });
     let mut fused = fuse_twin_elementwise(bind_rope(&fixture), &fixture.program);

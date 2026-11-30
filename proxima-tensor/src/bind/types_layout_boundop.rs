@@ -268,6 +268,21 @@ pub struct BoundOp {
     /// `Some` only when a lane run is chosen. `None` when none is, or `lower` has not run.
     /// Written by `lower`; stale if `extents` change after `lower` ran.
     pub packed_row_lane_run_bytes: Option<u32>,
+    /// The axes an elementwise kernel decodes its thread index into, ascending. `None` decodes
+    /// every axis, the unplanned text. Written by `lower`; stale if `extents` change after
+    /// `lower` ran.
+    pub elementwise_decoded_axes: Option<Vec<u16>>,
+    /// Per operand, whether it is dense over the extents and so reads `base + gid` without a
+    /// decode. Empty until `lower` plans the op. Written by `lower`; stale if `extents` change
+    /// after `lower` ran.
+    pub elementwise_dense_operands: Vec<bool>,
+    /// Bytes of the integer the thread index decodes in, e.g. `Some(4)` when the grid fits 32
+    /// bits. `None` until `lower` plans the op. Written by `lower`; stale if `extents` change
+    /// after `lower` ran.
+    pub elementwise_coordinate_bytes: Option<u8>,
+    /// Whether the decode walks the axes by reciprocal multiply instead of integer divide.
+    /// Written by `lower`; `false` until then.
+    pub elementwise_divmod_reciprocal: bool,
 }
 
 /// The resolved counterpart of [`Op`]'s `Elementwise`/`Reduce` variants —
@@ -848,6 +863,10 @@ impl BoundOp {
             packed_row_k_split: None,
             packed_row_k_split_rows: None,
             packed_row_lane_run_bytes: None,
+            elementwise_decoded_axes: None,
+            elementwise_dense_operands: Vec::new(),
+            elementwise_coordinate_bytes: None,
+            elementwise_divmod_reciprocal: false,
         }
     }
 

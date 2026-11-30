@@ -2,6 +2,7 @@ use proxima_tensor::{Executes, Form, ReduceLimits};
 
 use super::EmitKnobs;
 use super::dialect::Msl;
+use super::elementwise_reduce_core::RECIPROCAL_DECOMPOSITION_MAX_ELEMENTS;
 use crate::render::hardware_facts;
 
 #[cfg(feature = "metal-tiled-gemm")]
@@ -59,7 +60,12 @@ pub fn executes_for(knobs: &EmitKnobs) -> Executes {
         .with_packed_k_split_max(Some(knobs.packed_k_split))
         .with_packed_rows_ksplit(u32::try_from(knobs.packed_rows_ksplit).ok())
         .with_packed_lane_run_bytes(u32::try_from(knobs.packed_lane_run_bytes).ok())
-        .with_packed_scalar_run(u32::try_from(crate::sized::PACKED_ROW_SCALAR_RUN).ok());
+        .with_packed_scalar_run(u32::try_from(crate::sized::PACKED_ROW_SCALAR_RUN).ok())
+        .with_elementwise_coordinate_bytes(Some(4))
+        .with_elementwise_reciprocal_window(
+            Some(crate::sized::ELEMENTWISE_RECIPROCAL_MIN_ELEMENTS),
+            Some(RECIPROCAL_DECOMPOSITION_MAX_ELEMENTS),
+        );
     let granted = if cfg!(feature = "metal-moe-mul-mat-id") {
         granted.with(Form::RoundBatchedReduce)
     } else {
@@ -105,6 +111,21 @@ mod tests {
             u32::try_from(crate::sized::PACKED_ROW_SCALAR_RUN).ok()
         );
         assert_eq!(executes(), executes_for(&EmitKnobs::default()));
+    }
+
+    #[test]
+    fn metal_elementwise_plan_facts_are_a_32_bit_coordinate_and_the_reciprocal_window() {
+        let granted = executes();
+
+        assert_eq!(granted.elementwise_coordinate_bytes, Some(4));
+        assert_eq!(
+            granted.elementwise_reciprocal_min,
+            Some(crate::sized::ELEMENTWISE_RECIPROCAL_MIN_ELEMENTS)
+        );
+        assert_eq!(
+            granted.elementwise_reciprocal_max,
+            Some(RECIPROCAL_DECOMPOSITION_MAX_ELEMENTS)
+        );
     }
 
     #[test]
