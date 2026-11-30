@@ -66,7 +66,7 @@
 //! pair; a non-zero exit or differing token counts marks the model INVALID. No verdict words.
 //!
 //! ```sh
-//! cargo build --release -p proxima-model-interop --example kv_scoreboard
+//! cargo build --release -p proxima-model-interop --example kv_scoreboard --features std
 //! # build decode_gbps_baseline (--features std,<backend>: metal or cuda) and bench_local (--features std) in the baseline
 //! # and the candidate checkout, then:
 //! kv_scoreboard compare --out ~/.cache/kvgate/compare \
