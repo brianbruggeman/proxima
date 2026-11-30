@@ -99,8 +99,17 @@ Each item is one ticket of 20 minutes or less unless marked "split". A slice tha
   - [x] S2a `47202a6590c`: `lower` writes `BoundOp::{staged_matvec_rows, staged_matvec_in_group_memory, staged_matvec_per_gather_slot}`; differential test equal to the CUDA plan over every packed format with an int8 dot shape. omega val 1325/0.
   - [x] S2b `b5597882129`: CUDA's six sites read the lowered fields; `shaped_rows`, `TARGET_WAVES`, `SMEM_STAGE_LIMIT_BYTES`, the CUDA admission copy and `PROXIMA_CUDA_LOGICAL_PACKED_ADDRESS` deleted; public emit shims lower with the device's SM count (`grant_on`). int8 emit fixtures 11/0 unchanged, omega val 1324/0. Open: fixtures cover only an unknown-SM device; `cuda_parity` compiled, not run.
   - [ ] S0 harness (measurement only, after the schedule moves): `omega/examples/packed_matvec_timing.rs` kernel-only baseline, needed only by S5.
-  - [ ] S3 Metal activation cap written by `lower`.
-  - [ ] S4a layout predicates (`FlatBlockForm::plan`, `block_rendered_elements`, `LaneRun::derive`) leave `msl/`; S4b `lower` writes rows, K split, lane run; Metal reads them; emitted text identical.
+  - [x] S3 Metal activation cap written by `lower`: `activation_rows_per_fold` at `omega/src/lowering.rs:206-208` from `Executes::activation_rows_per_fold`; `packed_row_activation_cap` is gone (IR consult, 2026-11-30).
+  - [ ] S4a layout predicates (`FlatBlockForm::plan`, `block_rendered_elements`, `LaneRun::derive`) leave `msl/`. This is Q3 below.
+  - [x] S4b `lower` writes the K split, split rows and lane-run bytes (`omega/src/lowering.rs:216-219`, `packed_row_schedule` :590).
+  - Remaining 2.3, in order (IR consult, 2026-11-30). Each slice keeps the emitted text identical and updates 08-the-ir.md with doc_citations:
+    - Q0 truth pass: this entry, the 08-the-ir.md packed-row citations, and the census re-attribution under O3-O6.
+    - Q1 `lower` decides row-blocked admission. A plain field `packed_row_rows: Option<u32>`, a `Form` for the gathered multi-row grant replacing the cargo feature, and `packed_row_disable` parsed once into formats. Logged once per packed op at the decision. Differential test against `classify_packed_row_block` over every packed format.
+    - Q2 rows per simdgroup into `lower`, with no `Codec::Q6K` name match: derived from the layout's per-element field cost or from a device-stated table keyed by the bound format. `codec_rows_per_simdgroup` gets 0 references.
+    - Q3 body-family predicates leave `msl/`. `lowering.rs` drops its `crate::msl::layout_render` import and reads `Executes::hardware_rows`. `PackedBodySelect`'s name-keyed arms stay as render debt (3.4).
+    - Q4 level-table staging into `lower`: plain field `packed_row_level_stage_words`, from `Executes::stage_budget_bytes`.
+    - Q5 `MetalOnlyExtras` reads the lowered fields. The `executes_for(knobs)` comparison and the `unwrap_or(1)` at `emit_and_classify.rs:4614` are deleted (refused when not lowered).
+    - Q6 a packed op `lower` could not schedule on a device with packed-row facts refuses with shape, reason and missing fit. Lands only after the V-4.7, MiniCPM5, o-4.5 and OCR plans show 0 hits.
   - [ ] S5 first emitted-text change: Metal q4_0 lane-run body over plane reads; gate is kernel-only us vs S0 and llama in the same session, then parity, then `numeric-format-guard increases=0`.
   - [ ] S6 `q4k_run8` deletion (3.4). S7 CUDA int8 word dot as one `Dialect` method (3.2).
 - [ ] 2.4 GEMM: Metal `classify_tiled_gemm` `:3755`, `tiled_gemm_block` `:4040`, `dense_batched_gemm_block` `:5308`, `:5368`; CUDA `mma_gemm_plan` (`cuda/mma_gemm.rs:153`), `int8_gemm_plan` (`cuda/int8_gemm.rs:55`), `row_tile_axis` (`cuda/row_tile.rs:24`), grouped gemm (`cuda/grouped_gemm.rs:61`). Split.
@@ -150,7 +159,10 @@ Each item is one ticket of 20 minutes or less unless marked "split". A slice tha
   - Fallback inventory (peer PROXNUM-808, `~/.cache/kvgate/proxnum782/p808/forks.md`, 64 rows with file:line). Rule: a shape choice stays but logs its reason at the decision; a decline that leaves a real op on a slower form becomes a refusal with the shape plus the missing fit. Mine:
     - O1b, a multi-row op without a ninth operand → `CachedAttentionForm::Static` (`omega/src/attention_geometry.rs:412`): A7.
     - O2, the second form choice, the non-Legacy recompute (`omega/src/msl/signature_tokens_prelude.rs:2692`): A5d deletes it.
-    - O3-O6: the `contraction_form` Rowwise default (`proxima-tensor/src/bind/product_contraction.rs:345-362`), the `packed_row_block_admitted` decline to cooperative reduce (`omega/src/msl/emit_and_classify.rs:2518-2524`), and the `classify_tiled_gemm` / `dense_batched_form` rejects. These go to 2.3 and 2.4. Census acceptance: V-4.7 expert matvecs 825 `NotExactlyOnePackedOperand` + 846 `NotCooperativeReduce`; MiniCPM5 prefill 296 `TokenExtentBelowMinimum`, each to 0 or a refusal.
+    - O3-O6: the `contraction_form` Rowwise default (`proxima-tensor/src/bind/product_contraction.rs:345-362`), the `packed_row_block_admitted` decline to cooperative reduce (`omega/src/msl/emit_and_classify.rs:2518-2524`), and the `classify_tiled_gemm` / `dense_batched_form` rejects. These go to 2.3 and 2.4. Correction (IR consult, 2026-11-30): the V-4.7 825 `NotExactlyOnePackedOperand` + 846 `NotCooperativeReduce` are LOG LINES from dense reduces with no packed operand, not expert matvecs.
+      - All 604 tiled `NotExactlyOnePackedOperand` and 274 `NotCooperativeReduce` lines carry `codec=None`: RMSNorm k=2048 and small reductions, emitted per call site by `reduce_is_cooperative_dispatch` (`emit_and_classify.rs:2526`).
+      - The Q4K/Q6K expert matvecs show no packed-row decline; their only declines are 2.4's `TokenExtentBelowMinimum`.
+      - Q1 moves the log to one verdict per packed op. MiniCPM5 prefill's 296 `TokenExtentBelowMinimum` stays with 2.4.
     - Also mine, from the peer plan (`~/.cache/kvgate/proxnum782/p808/plan.md`):
       - O7, `operand_dtype`'s `unwrap_or` (`omega/src/lowering.rs:1069`), which picks the op's own dtype for an unrecorded operand; it becomes a refusal.
       - O8c, the packed-matvec shape declines in `lower` (`reduce_lane_run`, `packed_row_schedule` at tokens > 1 or not plain, `staged_matvec_schedule`): with 2.3.
