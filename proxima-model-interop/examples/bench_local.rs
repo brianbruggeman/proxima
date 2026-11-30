@@ -34,11 +34,13 @@ use std::ops::ControlFlow;
 use std::time::Instant;
 
 use memmap2::{Mmap, MmapOptions};
-use proxima_numeric::NumericFormat;
 use proxima_gguf::parse_complete;
+use conflaguration::Settings;
 use proxima_model_interop::{
-    GPU_LAYERS_ALL, LoadedModel, Phase, PromptCacheConfig, ServingConfig, classify_task,
+    GPU_LAYERS_ALL, LoadedModel, Phase, PromptCacheConfig, ServingConfig, ServingSettings,
+    classify_task,
 };
+use proxima_numeric::NumericFormat;
 
 struct TtntJson(Option<f64>);
 
@@ -49,6 +51,16 @@ impl fmt::Display for TtntJson {
             None => formatter.write_str("null"),
         }
     }
+}
+
+#[cfg(all(feature = "metal", target_os = "macos"))]
+fn math_mode_label(config: &ServingConfig<'_>) -> String {
+    format!("{:?}", config.math_mode)
+}
+
+#[cfg(not(all(feature = "metal", target_os = "macos")))]
+fn math_mode_label(_config: &ServingConfig<'_>) -> String {
+    "n/a".to_owned()
 }
 
 fn usage() -> ! {
@@ -241,23 +253,60 @@ fn main() {
         );
         std::process::exit(3);
     }
+    let settings = ServingSettings::from_env().expect("PROXIMA_SERVING_* / PROXIMA_SPECULATIVE_* settings");
+    let weight_precision = settings
+        .weight_precision_rules()
+        .expect("PROXIMA_SERVING weight precision rules");
+    let base_config = settings.as_serving_config(&weight_precision);
+    // the bench's historical KV format is F32 whatever the build's default cache
+    // format is; an explicitly set env value wins so a run can label its own KV.
+    let kv_key_quant = if env::var_os("PROXIMA_SERVING_KV_CACHE_KEY_QUANT").is_some() {
+        base_config.kv_cache_key_quant
+    } else {
+        NumericFormat::Float32
+    };
+    let kv_value_quant = if env::var_os("PROXIMA_SERVING_KV_CACHE_VALUE_QUANT").is_some() {
+        base_config.kv_cache_value_quant
+    } else {
+        NumericFormat::Float32
+    };
+    let numeric_policy = if activation_quantization {
+        base_config.numeric_policy.with_activation_quantization(true)
+    } else {
+        base_config.numeric_policy
+    };
     let serving_config = ServingConfig {
         model_path: &model_path,
-        kv_cache_key_quant: NumericFormat::Float32,
-        kv_cache_value_quant: NumericFormat::Float32,
-        flash_attention: false,
-        reasoning_budget: 0,
-        batch_size: batch_size.unwrap_or_else(|| ServingConfig::default().batch_size),
-        ubatch_size: ubatch_size.unwrap_or_else(|| ServingConfig::default().ubatch_size),
+        kv_cache_key_quant: kv_key_quant,
+        kv_cache_value_quant: kv_value_quant,
+        batch_size: batch_size.unwrap_or(base_config.batch_size),
+        ubatch_size: ubatch_size.unwrap_or(base_config.ubatch_size),
         gpu_layers: if backend != "cpu" { GPU_LAYERS_ALL } else { 0 },
-        gpu_memory_limit_bytes,
-        gpu_correctness_fallback: env::var_os("PROXIMA_GPU_CORRECTNESS_FALLBACK").is_some(),
+        gpu_memory_limit_bytes: gpu_memory_limit_bytes.or(base_config.gpu_memory_limit_bytes),
+        gpu_correctness_fallback: base_config.gpu_correctness_fallback
+            || env::var_os("PROXIMA_GPU_CORRECTNESS_FALLBACK").is_some(),
         prompt_cache: PromptCacheConfig::off(),
-        numeric_policy: ServingConfig::default()
-            .numeric_policy
-            .with_activation_quantization(activation_quantization),
-        ..ServingConfig::default()
+        numeric_policy,
+        ..base_config
     };
+    if env::vars().all(|(name, _)| {
+        !name.starts_with("PROXIMA_SERVING_")
+            && !name.starts_with("PROXIMA_SPECULATIVE")
+            && !name.starts_with("PROXIMA_PROMPT_CACHE")
+    }) {
+        debug_assert_eq!(
+            ServingSettings::default().as_serving_config(&[]),
+            ServingConfig::default(),
+            "no env set: settings must lower to the default the bench built before"
+        );
+    }
+    eprintln!(
+        "bench_local: effective speculative_types={:?} math_mode={} gdn_prefill_backend={:?} numeric_policy={:?}",
+        serving_config.speculative.speculative_types,
+        math_mode_label(&serving_config),
+        serving_config.gdn_prefill_backend,
+        serving_config.numeric_policy,
+    );
     let loaded_model = LoadedModel::load_with_serving(&parsed, &file_bytes, &serving_config)
         .expect("bind GGUF checkpoint");
     let rss_after_load_kib = rss_kib();
@@ -293,7 +342,7 @@ fn main() {
     let verification = if backend != "cpu" && env::var_os("PROXIMA_VERIFY_GPU").is_some() {
         let cpu_config = ServingConfig {
             gpu_layers: 0,
-            numeric_policy: ServingConfig::default().numeric_policy,
+            numeric_policy: base_config.numeric_policy,
             ..serving_config
         };
         let (cpu_ids, _cpu_text, _cpu_stopped_by_eos) = loaded_model
@@ -343,6 +392,7 @@ fn main() {
          \"rss_before_load_kib\":{},\"rss_after_load_kib\":{},\"prompt_tokens\":{},\
          \"gpu_memory_before\":{},\"gpu_memory_after\":{},\
          \"batch_size\":{},\"ubatch_size\":{},\"activation_quantization\":{},\
+         \"speculative_types\":{:?},\"math_mode\":{:?},\"gdn_prefill_backend\":{:?},\"numeric_policy\":{:?},\
          \"cpu_percent\":{},\
          \"generated_tokens\":{},\"ttft_ms\":{},\"ttnt_ms\":{ttnt_ms:.3},\
          \"total_ms\":{total_ms:.3},\"events\":{events},\"stopped_by_eos\":{},\
@@ -356,6 +406,10 @@ fn main() {
         serving_config.batch_size,
         serving_config.ubatch_size,
         serving_config.numeric_policy.activation_quantization,
+        format!("{:?}", serving_config.speculative.speculative_types),
+        math_mode_label(&serving_config),
+        format!("{:?}", serving_config.gdn_prefill_backend),
+        format!("{:?}", serving_config.numeric_policy),
         cpu_percent,
         ids.len(),
         ttft_ms.map_or(0.0, |(_, elapsed)| elapsed),
