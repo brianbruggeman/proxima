@@ -8248,6 +8248,7 @@ mod bound_graph_golden {
             .replace(", staged_matvec_per_gather_slot: false", "")
             .replace(", activation_rows_per_fold: None", "")
             .replace(", attention_per_query_head_grid: false", "")
+            .replace(", attention_splits: None", "")
             .replace(", contraction_form: None", "")
             .replace(", batched_contraction_form: None", "")
             .replace(", packed_row_k_split: None", "")

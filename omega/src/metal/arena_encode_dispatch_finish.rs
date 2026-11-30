@@ -899,9 +899,10 @@ pub(super) fn cached_attention_scratch_len_with_schedule(
     let form_splits: Option<u64> = None;
     let splits = match form_splits {
         Some(splits) => splits,
-        None if *query_rows > 1 => {
-            crate::msl::splits_for(cached_key_rows + new_key_rows, numeric_policy)
-        }
+        None if *query_rows > 1 => bound.attention_splits.map_or_else(
+            || crate::msl::splits_for(cached_key_rows + new_key_rows, numeric_policy),
+            u64::from,
+        ),
         None => crate::sized::ATTENTION_SPLIT_MAX,
     };
     Some(total_elements * splits * (2 + head_dim))

@@ -1752,7 +1752,10 @@ pub(super) fn pack_cached_attention_uniforms_with_schedule(
     let chunks =
         crate::msl::context_chunks_for(context_length, *query_groups, *head_dim, numeric_policy)
             as i64;
-    let splits = crate::msl::splits_for(context_length, numeric_policy) as i64;
+    let splits = bound.attention_splits.map_or_else(
+        || crate::msl::splits_for(context_length, numeric_policy),
+        u64::from,
+    ) as i64;
     // Redesign §5 option 2: the single-range fused path always dispatches
     // the shape-bounded compiled MAXIMUM chunk count
     // (`effective_context_chunk_cap`) -- `grid_threads`'s own

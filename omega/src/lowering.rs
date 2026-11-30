@@ -203,6 +203,7 @@ pub fn lower(ops: &mut [BoundOp], policy: NumericPolicy, executes: &Executes) {
             .activation_rows_per_fold
             .and_then(|limit| packed_row_activation_rows(op, limit, executes.contraction));
         op.attention_per_query_head_grid = attention_per_query_head_grid(op, executes);
+        op.attention_splits = attention_splits(op, policy, executes);
         op.contraction_form = contraction_slot(op)
             .and_then(|slot| unit_batched_product_contraction(op, slot))
             .map(|facts| contraction_form(&facts, executes));
@@ -335,8 +336,9 @@ fn attention_per_query_head_grid(op: &BoundOp, executes: &Executes) -> bool {
             new_key_rows,
             ..
         } => {
-            let below_knee = *cached_key_rows + *new_key_rows
-                < crate::sized::ATTENTION_SPLIT_KEYS_PER_SPLIT_AT_SCALE;
+            let below_knee = executes
+                .attention_keys_per_split_at_scale
+                .is_some_and(|knee| *cached_key_rows + *new_key_rows < u64::from(knee));
             let shared_width = *query_groups
                 * effective_context_chunk_cap(*query_groups, *head_dim)
                 * crate::sized::SIMD_WIDTH;
@@ -347,6 +349,32 @@ fn attention_per_query_head_grid(op: &BoundOp, executes: &Executes) -> bool {
         }
         _ => false,
     }
+}
+
+/// How many splits a cached attention's key range (`cached_key_rows + new_key_rows`, both bound
+/// extents) is cut into, from the device's [`Executes::attention_keys_per_split`],
+/// [`Executes::attention_keys_per_split_at_scale`] and [`Executes::attention_splits_max`]: keys per
+/// split rounded up, clamped to `1..=max`, with the small divisor below the at-scale knee. `Some(1)`
+/// when `policy` does not admit `ContextSplitMerge`; `None` for any other op or a device stating
+/// any of the three facts as `None`.
+fn attention_splits(op: &BoundOp, policy: NumericPolicy, executes: &Executes) -> Option<u32> {
+    let BoundOpKind::CachedAttention {
+        cached_key_rows,
+        new_key_rows,
+        ..
+    } = &op.kind
+    else {
+        return None;
+    };
+    let small = u64::from(executes.attention_keys_per_split?);
+    let at_scale = u64::from(executes.attention_keys_per_split_at_scale?);
+    let max = u64::from(executes.attention_splits_max?).max(1);
+    if admit(policy, NumericRewrite::ContextSplitMerge).is_err() {
+        return Some(1);
+    }
+    let keys = *cached_key_rows + *new_key_rows;
+    let keys_per_split = if keys < at_scale { small } else { at_scale };
+    u32::try_from(keys.div_ceil(keys_per_split.max(1)).clamp(1, max)).ok()
 }
 
 /// The PLAN-TIME chunk cap a single-range dynamic cached attention may declare: the build-time
@@ -1103,7 +1131,61 @@ pub(crate) fn is_plain_product_reduce(
 pub(crate) mod tests {
     use proxima_numeric::{NumericPolicy, NumericRewrite, admit};
 
-    use super::k_split_for;
+    use proxima_tensor::Executes;
+
+    use super::{k_split_for, lower};
+    use crate::msl::attn_golden_tests::attention_op;
+
+    fn split_facts() -> Executes {
+        Executes::BASE.with_attention_splits(Some(16), Some(128), Some(32))
+    }
+
+    #[proxima::test]
+    #[case::one_key_is_one_split(1, 1)]
+    #[case::below_knee_127_over_16_rounds_up_to_8(127, 8)]
+    #[case::knee_128_over_128_is_one(128, 1)]
+    #[case::past_knee_129_over_128_is_two(129, 2)]
+    #[case::minicpm_prompt_2064_over_128_is_17(2064, 17)]
+    #[case::keys_3969_over_128_is_32(3969, 32)]
+    #[case::keys_4141_over_128_is_33_clamped_to_32(4141, 32)]
+    #[case::keys_10000_over_128_is_79_clamped_to_32(10_000, 32)]
+    async fn attention_splits_are_keys_over_16_below_128_else_over_128_clamped_to_32(
+        #[case] keys: u64,
+        #[case] expected: u32,
+    ) {
+        let mut ops = vec![attention_op(9, 4, 128, 0, keys, i64::MIN)];
+
+        lower(&mut ops, NumericPolicy::llama_relaxed(), &split_facts());
+
+        assert_eq!(ops[0].attention_splits, Some(expected), "{keys} keys");
+    }
+
+    #[test]
+    fn attention_splits_count_cached_and_new_keys_together() {
+        let mut ops = vec![attention_op(9, 4, 128, 2063, 1, i64::MIN)];
+
+        lower(&mut ops, NumericPolicy::llama_relaxed(), &split_facts());
+
+        assert_eq!(ops[0].attention_splits, Some(17));
+    }
+
+    #[test]
+    fn attention_splits_are_one_when_the_policy_admits_no_split_merge() {
+        let mut ops = vec![attention_op(9, 4, 128, 0, 4141, i64::MIN)];
+
+        lower(&mut ops, NumericPolicy::bit_exact(), &split_facts());
+
+        assert_eq!(ops[0].attention_splits, Some(1));
+    }
+
+    #[test]
+    fn attention_splits_are_none_when_the_device_states_no_facts() {
+        let mut ops = vec![attention_op(9, 4, 128, 0, 4141, i64::MIN)];
+
+        lower(&mut ops, NumericPolicy::llama_relaxed(), &Executes::BASE);
+
+        assert_eq!(ops[0].attention_splits, None);
+    }
 
     #[proxima::test]
     #[case::two_sweeps_feed_two_simdgroups(64, 4, 2)]

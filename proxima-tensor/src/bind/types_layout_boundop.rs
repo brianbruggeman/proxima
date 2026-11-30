@@ -314,6 +314,13 @@ pub struct BoundOp {
     /// the kernel text, its cache key and the thread-group width alike. Written by `lower`; stale
     /// if the key extents change after `lower` ran; `false` until then.
     pub attention_per_query_head_grid: bool,
+    /// How many splits a cached attention's key range (`cached_key_rows + new_key_rows`) is cut
+    /// into, e.g. `Some(4)` at 512 keys: the keys over the keys-per-split the device states for
+    /// that count, rounded up and clamped to `1..=` the device's split ceiling; `Some(1)` when the
+    /// numeric policy admits no split. `None` when the op is not a cached attention or the device
+    /// states no split facts. Read by the form, the scratch sizing and the uniforms packing alike.
+    /// Written by `lower`; stale if the key extents change after `lower` ran; `None` until then.
+    pub attention_splits: Option<u32>,
     /// How a backend executes this op's product contraction, decided from the unit-batched
     /// reading and the device's `Executes`. `None` when the op is not a two-operand product
     /// with a weight slot (or `lower` has not run). Written by `lower`; stale if `extents`
@@ -936,6 +943,7 @@ impl BoundOp {
             staged_matvec_per_gather_slot: false,
             activation_rows_per_fold: None,
             attention_per_query_head_grid: false,
+            attention_splits: None,
             contraction_form: None,
             batched_contraction_form: None,
             packed_row_k_split: None,
@@ -1490,6 +1498,7 @@ impl BoundOp {
             staged_matvec_per_gather_slot: self.staged_matvec_per_gather_slot,
             activation_rows_per_fold: self.activation_rows_per_fold,
             attention_per_query_head_grid: self.attention_per_query_head_grid,
+            attention_splits: self.attention_splits,
             contraction_form: self.contraction_form,
             batched_contraction_form: self.batched_contraction_form,
             packed_row_k_split: self.packed_row_k_split,

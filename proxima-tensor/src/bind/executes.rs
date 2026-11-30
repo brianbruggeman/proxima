@@ -397,6 +397,15 @@ pub struct Executes {
     /// Most lanes a single-row broadcast-epilogue reduce widens to, e.g. `Some(1024)`; `None` when
     /// the device has no widening for it.
     pub reduce_broadcast_cap: Option<u32>,
+    /// Keys one split of a cached attention's key range holds below the at-scale knee, e.g.
+    /// `Some(16)`; `None` when the device splits no attention's key range.
+    pub attention_keys_per_split: Option<u32>,
+    /// Keys one split holds at or above the knee, which is also the key count the knee sits at,
+    /// e.g. `Some(128)`; `None` when the device splits no attention's key range.
+    pub attention_keys_per_split_at_scale: Option<u32>,
+    /// Most splits a cached attention's key range is cut into, e.g. `Some(32)`; `None` when the
+    /// device splits no attention's key range.
+    pub attention_splits_max: Option<u32>,
 }
 
 impl Executes {
@@ -440,6 +449,9 @@ impl Executes {
         reduce_elements_per_lane: None,
         reduce_wide_cap: None,
         reduce_broadcast_cap: None,
+        attention_keys_per_split: None,
+        attention_keys_per_split_at_scale: None,
+        attention_splits_max: None,
     };
 
     /// The unfused algebra only.
@@ -466,6 +478,9 @@ impl Executes {
         reduce_elements_per_lane: None,
         reduce_wide_cap: None,
         reduce_broadcast_cap: None,
+        attention_keys_per_split: None,
+        attention_keys_per_split_at_scale: None,
+        attention_splits_max: None,
     };
 
     #[must_use]
@@ -493,6 +508,9 @@ impl Executes {
             reduce_elements_per_lane: self.reduce_elements_per_lane,
             reduce_wide_cap: self.reduce_wide_cap,
             reduce_broadcast_cap: self.reduce_broadcast_cap,
+            attention_keys_per_split: self.attention_keys_per_split,
+            attention_keys_per_split_at_scale: self.attention_keys_per_split_at_scale,
+            attention_splits_max: self.attention_splits_max,
         }
     }
 
@@ -521,6 +539,9 @@ impl Executes {
             reduce_elements_per_lane: self.reduce_elements_per_lane,
             reduce_wide_cap: self.reduce_wide_cap,
             reduce_broadcast_cap: self.reduce_broadcast_cap,
+            attention_keys_per_split: self.attention_keys_per_split,
+            attention_keys_per_split_at_scale: self.attention_keys_per_split_at_scale,
+            attention_splits_max: self.attention_splits_max,
         }
     }
 
@@ -550,6 +571,9 @@ impl Executes {
             reduce_elements_per_lane: self.reduce_elements_per_lane,
             reduce_wide_cap: self.reduce_wide_cap,
             reduce_broadcast_cap: self.reduce_broadcast_cap,
+            attention_keys_per_split: self.attention_keys_per_split,
+            attention_keys_per_split_at_scale: self.attention_keys_per_split_at_scale,
+            attention_splits_max: self.attention_splits_max,
         }
     }
 
@@ -580,6 +604,9 @@ impl Executes {
             reduce_elements_per_lane: self.reduce_elements_per_lane,
             reduce_wide_cap: self.reduce_wide_cap,
             reduce_broadcast_cap: self.reduce_broadcast_cap,
+            attention_keys_per_split: self.attention_keys_per_split,
+            attention_keys_per_split_at_scale: self.attention_keys_per_split_at_scale,
+            attention_splits_max: self.attention_splits_max,
         }
     }
 
@@ -609,6 +636,9 @@ impl Executes {
             reduce_elements_per_lane: self.reduce_elements_per_lane,
             reduce_wide_cap: self.reduce_wide_cap,
             reduce_broadcast_cap: self.reduce_broadcast_cap,
+            attention_keys_per_split: self.attention_keys_per_split,
+            attention_keys_per_split_at_scale: self.attention_keys_per_split_at_scale,
+            attention_splits_max: self.attention_splits_max,
         }
     }
 
@@ -743,6 +773,24 @@ impl Executes {
         }
     }
 
+    /// Sets the facts `lower` cuts a cached attention's key range into splits from: keys per split
+    /// below the knee, keys per split at and above it (the knee itself), and the split ceiling;
+    /// `None` for any leaves the key range uncut.
+    #[must_use]
+    pub const fn with_attention_splits(
+        self,
+        keys_per_split: Option<u32>,
+        keys_per_split_at_scale: Option<u32>,
+        splits_max: Option<u32>,
+    ) -> Self {
+        Self {
+            attention_keys_per_split: keys_per_split,
+            attention_keys_per_split_at_scale: keys_per_split_at_scale,
+            attention_splits_max: splits_max,
+            ..self
+        }
+    }
+
     /// Sets the row a layout without a narrower row is computed in; `None` leaves it unknown.
     #[must_use]
     pub const fn with_word_layout(self, word: Option<FloatLayout>) -> Self {
@@ -797,6 +845,9 @@ impl Executes {
             reduce_elements_per_lane: self.reduce_elements_per_lane,
             reduce_wide_cap: self.reduce_wide_cap,
             reduce_broadcast_cap: self.reduce_broadcast_cap,
+            attention_keys_per_split: self.attention_keys_per_split,
+            attention_keys_per_split_at_scale: self.attention_keys_per_split_at_scale,
+            attention_splits_max: self.attention_splits_max,
         }
     }
 
@@ -902,6 +953,24 @@ impl Executes {
                 _ => None,
             },
             reduce_broadcast_cap: match (self.reduce_broadcast_cap, other.reduce_broadcast_cap) {
+                (Some(left), Some(right)) => Some(if left < right { left } else { right }),
+                _ => None,
+            },
+            attention_keys_per_split: match (
+                self.attention_keys_per_split,
+                other.attention_keys_per_split,
+            ) {
+                (Some(left), Some(right)) if left == right => Some(left),
+                _ => None,
+            },
+            attention_keys_per_split_at_scale: match (
+                self.attention_keys_per_split_at_scale,
+                other.attention_keys_per_split_at_scale,
+            ) {
+                (Some(left), Some(right)) if left == right => Some(left),
+                _ => None,
+            },
+            attention_splits_max: match (self.attention_splits_max, other.attention_splits_max) {
                 (Some(left), Some(right)) => Some(if left < right { left } else { right }),
                 _ => None,
             },
