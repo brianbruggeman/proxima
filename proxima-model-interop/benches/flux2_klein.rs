@@ -1,5 +1,5 @@
 //! PROXNUM-588 subcomponent benchmark: every stage of the FLUX.2 klein image
-//! path measured through omega on Metal with the real checkpoint weights, so a
+//! path measured through omega on the platform's runtime with the real checkpoint weights, so a
 //! stage that is slow can be named and a kernel change can be judged against a
 //! number instead of a wall clock.
 //!
@@ -22,7 +22,6 @@
 
 use std::process::ExitCode;
 
-#[cfg(all(feature = "metal", target_os = "macos"))]
 mod bench {
     use std::cell::RefCell;
     use std::fmt::Display;
@@ -1081,7 +1080,7 @@ mod bench {
     /// narrower tile. Every arm reports the GEMM op's own GPU span from the
     /// op timer (one command buffer per op), its kernel kind, the plan's
     /// kernel identities, and the untimed plan wall.
-    #[cfg(feature = "instrument")]
+    #[cfg(all(feature = "instrument", feature = "metal", target_os = "macos"))]
     mod isolate {
         use std::hint::black_box;
         use std::time::Instant;
@@ -1443,13 +1442,15 @@ mod bench {
             || isolate_wanted;
         if vae_wanted {
             let vae = Checkpoint::open(&vae_path()).map_err(context("open vae checkpoint"))?;
-            #[cfg(feature = "instrument")]
+            #[cfg(all(feature = "instrument", feature = "metal", target_os = "macos"))]
             if isolate_wanted {
                 isolate::run(&vae)?;
             }
-            #[cfg(not(feature = "instrument"))]
+            #[cfg(not(all(feature = "instrument", feature = "metal", target_os = "macos")))]
             if isolate_wanted {
-                return Err(String::from("conv_isolate needs --features instrument"));
+                return Err(String::from(
+                    "conv_isolate reads Metal per-op GPU timings and needs --features std,metal,instrument on macOS",
+                ));
             }
             if wants(&filters, "vae_conv", &VAE_CONV_CASES) {
                 bench_vae_conv(&mut criterion, &mut rows, &vae)?;
@@ -1487,13 +1488,6 @@ mod bench {
     }
 }
 
-#[cfg(all(feature = "metal", target_os = "macos"))]
 fn main() -> ExitCode {
     bench::main()
-}
-
-#[cfg(not(all(feature = "metal", target_os = "macos")))]
-fn main() -> ExitCode {
-    eprintln!("the flux2-klein bench needs --features std,metal on macOS");
-    ExitCode::from(64)
 }

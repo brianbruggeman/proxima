@@ -1,10 +1,13 @@
-#[cfg(all(feature = "metal", target_os = "macos"))]
-mod metal_path {
+mod flux {
 //! FLUX.2 [klein] 4B end to end through proxima: template -> Qwen3 taps -> DiT
 //! Euler loop -> VAE decode -> PNG. PROXNUM-588's S8 example.
 //!
 //!   cargo run --release -p proxima-model-interop --features std,metal \
 //!     --example flux2_klein -- --seed 42 --out image.png
+//!
+//! The runtime is omega's platform default (`gpu_driver = "auto"`) unless
+//! `PROXIMA_SERVING_*` overrides it; `--profile` and `--vae-op-profile` read
+//! Metal's per-op GPU timings and need `--features std,metal,instrument` on macOS.
 //!
 //! `--stage text` keeps the S4 diagnostic (it writes the three taps as raw host
 //! elements); `--text-reference <dump>` replaces our text encoder's output with the
@@ -163,7 +166,7 @@ fn encode_text(
         "text_drop: model {model_millis} ms, checkpoint (munmap) {} ms",
         unmap_started.elapsed().as_millis()
     );
-    #[cfg(feature = "instrument")]
+    #[cfg(all(feature = "instrument", feature = "metal", target_os = "macos"))]
     eprintln!(
         "text_weight_paths: mapping_offset_uploads {}, block_offset_bound_bytes {}, misaligned_mapping_offset_copies {}, block_copied_bytes {}, block_nocopy_bound_bytes {}",
         omega::metal::MAPPING_OFFSET_UPLOADS.get(),
@@ -204,7 +207,7 @@ fn seconds(duration: Duration, places: u32) -> String {
     fixed(duration.as_nanos(), Duration::from_secs(1).as_nanos(), places)
 }
 
-#[cfg(feature = "instrument")]
+#[cfg(all(feature = "instrument", feature = "metal", target_os = "macos"))]
 fn millis(nanos: u64, places: u32) -> String {
     fixed(u128::from(nanos), Duration::from_millis(1).as_nanos(), places)
 }
@@ -224,7 +227,7 @@ fn serving_settings(dir: &Path, tokens: usize) -> Result<ServingSettings, String
 /// bytes/ns column is what separates compute from traffic: an op whose rate sits
 /// at the machine's streaming bandwidth is traffic-bound, one far below it is
 /// leaving the dense path.
-#[cfg(feature = "instrument")]
+#[cfg(all(feature = "instrument", feature = "metal", target_os = "macos"))]
 fn report_op_profile(timings: &[omega::metal::OpGpuTiming], program: &[proxima_tensor::op::Op], top: usize) {
     let total_ns: u64 = timings.iter().map(|timing| timing.gpu_ns).sum();
     let total_bytes: u64 = timings.iter().map(|timing| timing.operand_bytes).sum();
@@ -282,13 +285,13 @@ fn report_op_profile(timings: &[omega::metal::OpGpuTiming], program: &[proxima_t
     );
 }
 
-#[cfg(feature = "instrument")]
+#[cfg(all(feature = "instrument", feature = "metal", target_os = "macos"))]
 fn is_gather(op: &proxima_tensor::op::Op) -> bool {
     matches!(op, proxima_tensor::op::Op::Elementwise { operands, .. }
         if operands.iter().any(|(_, map)| matches!(map, proxima_tensor::IndexMap::Computed { .. })))
 }
 
-#[cfg(feature = "instrument")]
+#[cfg(all(feature = "instrument", feature = "metal", target_os = "macos"))]
 fn op_kind(op: &proxima_tensor::op::Op) -> String {
     match op {
         proxima_tensor::op::Op::Input { .. } => String::from("input"),
@@ -301,7 +304,7 @@ fn op_kind(op: &proxima_tensor::op::Op) -> String {
 
 /// The step class of one timed node, from its builder step and its position in
 /// that step: a conv's three gathers are pad, taps and crop in program order.
-#[cfg(feature = "instrument")]
+#[cfg(all(feature = "instrument", feature = "metal", target_os = "macos"))]
 fn step_class(program: &[proxima_tensor::op::Op], node: usize, step: &str, range: &core::ops::Range<usize>, timing_kind: &str) -> &'static str {
     use proxima_tensor::ScalarOp;
     use proxima_tensor::op::Op;
@@ -326,7 +329,7 @@ fn step_class(program: &[proxima_tensor::op::Op], node: usize, step: &str, range
 /// MACs of a conv product/reduce node, `H*W*cout*cin*9`, from the builder step
 /// label `conv:<tensor>:<H>x<W>:<cin>-><cout>`; a pointwise reduce's own
 /// iteration extents are `rows*cout*cin`.
-#[cfg(feature = "instrument")]
+#[cfg(all(feature = "instrument", feature = "metal", target_os = "macos"))]
 fn product_macs(step: &str, extents: &[u64]) -> u64 {
     let mut parts = step.split(':');
     if parts.next() != Some("conv") {
@@ -345,7 +348,7 @@ fn product_macs(step: &str, extents: &[u64]) -> u64 {
 /// One row per timed op to `path` (node, op kind, `OpGpuTiming.kind`, extents,
 /// gpu_ns, weight_name, builder step, step class, macs), then the per-class
 /// table. Integer arithmetic only: ms and GMAC/s are tenths.
-#[cfg(feature = "instrument")]
+#[cfg(all(feature = "instrument", feature = "metal", target_os = "macos"))]
 fn write_op_profile(
     path: &Path,
     timings: &[omega::metal::OpGpuTiming],
@@ -614,10 +617,10 @@ fn run() -> Result<(), String> {
             other => return Err(format!("unknown argument {other}")),
         }
     }
-    #[cfg(not(feature = "instrument"))]
+    #[cfg(not(all(feature = "instrument", feature = "metal", target_os = "macos")))]
     if profile_stage.is_some() || op_profile_path.is_some() {
         return Err(String::from(
-            "--profile and --vae-op-profile need --features std,metal,instrument",
+            "--profile and --vae-op-profile read Metal per-op GPU timings and need --features std,metal,instrument on macOS; other backends have no op profiler",
         ));
     }
     let started = Instant::now();
@@ -746,7 +749,7 @@ fn run() -> Result<(), String> {
     let run_vae = |vae_inputs: &[(&str, QuantizedBlock<'_>)]| -> Result<_, String> {
     // A profiled decode runs on the decoder's profile-local runtime, so its
     // one-command-buffer-per-op plan never enters the cache a plain decode reads.
-    #[cfg(feature = "instrument")]
+    #[cfg(all(feature = "instrument", feature = "metal", target_os = "macos"))]
     if profile_stage.as_deref() == Some("vae") || op_profile_path.is_some() {
         if op_profile_path.is_some() {
             let warm_started = Instant::now();
@@ -899,13 +902,6 @@ fn finish_image(image: &PackedRows, out: Option<PathBuf>) -> Result<(), String> 
 }
 }
 
-#[cfg(all(feature = "metal", target_os = "macos"))]
 fn main() {
-    metal_path::main();
-}
-
-#[cfg(not(all(feature = "metal", target_os = "macos")))]
-fn main() {
-    eprintln!("the flux2-klein image path needs --features std,metal");
-    std::process::exit(64);
+    flux::main();
 }

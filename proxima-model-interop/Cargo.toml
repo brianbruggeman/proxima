@@ -395,6 +395,10 @@ name = "serve_thread_per_request"
 required-features = ["std"]
 
 [[example]]
+name = "flux2_klein"
+required-features = ["std"]
+
+[[example]]
 name = "plan_rows_diff"
 required-features = ["std", "cuda"]
 
@@ -687,7 +691,7 @@ required-features = ["metal", "instrument"]
 [[bench]]
 name = "flux2_klein"
 harness = false
-required-features = ["std", "metal"]
+required-features = ["std"]
 
 # SLICE 3 kernel-level new_count sweep (`bench/kernel-newcount-sweep`):
 # unconfounds SLICE 1/2's width-1-vs-width>1 comparison (BOS-inflated real
