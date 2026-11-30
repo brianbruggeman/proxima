@@ -1528,7 +1528,8 @@ where
         named: &[(&str, QuantizedBlock<'_>)],
         policy: PlanPolicy<'_>,
     ) -> Result<DevicePlan<R>, CudaDriverError> {
-        crate::backend::plan_cuda_blocks(self, program, symbols, outputs, named, policy)
+        let facts = self.runtime().executes();
+        crate::backend::plan_cuda_blocks(self, &facts, program, symbols, outputs, named, policy)
     }
 
     /// Validates a program the entry already bound and lowered under this runtime's grant

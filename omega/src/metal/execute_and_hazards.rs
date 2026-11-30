@@ -46,7 +46,11 @@ pub(super) fn plan_with_placed_inputs(
 ) -> Result<Plan, MetalError> {
     let (requested_policy, layout) = numeric;
     let knobs = crate::msl::ambient_knobs();
-    let facts = executes_for(&knobs);
+    let facts = crate::backend::device_facts(crate::backend::GpuDriver::Metal, None).map_err(
+        |error| MetalError::CompileFailed {
+            log: error.to_string(),
+        },
+    )?;
     let numeric_policy = layout.map_or(requested_policy, |layout| {
         crate::bind_plan::configured_policy(requested_policy, layout, &facts)
     });

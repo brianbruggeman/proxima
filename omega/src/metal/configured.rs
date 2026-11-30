@@ -74,7 +74,10 @@ pub fn plan_named_with_config_and_placed_inputs(
         });
     }
     // Fragment selection is a Metal lowering permission, not a tensor-bind rewrite permission.
-    let facts = super::executes_for(&config.emit);
+    let facts = crate::backend::device_facts(crate::backend::GpuDriver::Metal, Some(config))
+        .map_err(|error| MetalError::CompileFailed {
+            log: error.to_string(),
+        })?;
     let plan_numeric_policy =
         crate::bind_plan::configured_policy(config.numeric, config.dense_mma_input_layout, &facts);
     let mut plan = crate::backend::plan_metal_blocks(

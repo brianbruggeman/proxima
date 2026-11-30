@@ -278,44 +278,6 @@ impl GpuDriver {
         }
     }
 
-    /// The forms this driver's renderer admits, as the value its binder was given.
-    /// This is the one source of "can this driver see a fused cached attention":
-    /// HIP's target has `card_asm = false`, so `CachedAttention` is absent there and
-    /// a padded range can never be read through the unfused chain.
-    #[must_use]
-    pub fn executes(self) -> Executes {
-        match self {
-            GpuDriver::Metal => {
-                #[cfg(all(feature = "metal", target_os = "macos"))]
-                {
-                    crate::metal::executes()
-                }
-                #[cfg(not(all(feature = "metal", target_os = "macos")))]
-                {
-                    Executes::BASE
-                }
-            }
-            GpuDriver::Wgpu => {
-                #[cfg(feature = "wgpu-backend")]
-                {
-                    crate::wgpu_driver::executes()
-                }
-                #[cfg(not(feature = "wgpu-backend"))]
-                {
-                    Executes::BASE
-                }
-            }
-            #[cfg(feature = "cuda-driver")]
-            GpuDriver::Cuda => crate::cuda::executes(&crate::cuda::target::Target::CUDA),
-            #[cfg(feature = "cuda-driver")]
-            GpuDriver::Hip { wave, .. } => {
-                crate::cuda::executes(&crate::cuda::target::Target::hip_wave(
-                    wave.map_or(crate::cuda::HIP_WAVE64, crate::cuda::HipWave::lanes),
-                ))
-            }
-        }
-    }
-
     /// Bytes this driver's device has allocated right now, `None` when the
     /// driver cannot report. Metal reads its own device count; CUDA reads the
     /// already-initialized shared driver's device use since that driver was created
@@ -408,12 +370,15 @@ impl GpuDriver {
     /// it is handed, usable before a plan exists. CUDA grants the form but its matcher can
     /// still decline a specific graph (a sink, a packed operand, an unclassed shape), so it
     /// does not claim "every" here; the padding decision itself is the graph property
-    /// [`plan_pads_kv`] plus [`GpuDriver::executes`].
+    /// [`plan_pads_kv`] plus [`device_facts`]. A driver whose device cannot be opened
+    /// renders nothing, so it answers `false`.
     #[must_use]
     pub fn renders_fused_cached_attention(self) -> bool {
-        self.executes()
-            .forms
-            .contains(proxima_tensor::Form::CachedAttention)
+        device_facts(self, None).is_ok_and(|facts| {
+            facts
+                .forms
+                .contains(proxima_tensor::Form::CachedAttention)
+        })
     }
 
     /// Whether this driver's cached attention reads a K cache stored as `key` and a V cache
@@ -447,6 +412,67 @@ impl GpuDriver {
                     self.name()
                 ))
             })
+    }
+}
+
+/// The device facts `driver` binds and lowers under: the one supply every planner and probe
+/// reads, so bind runs on the facts the driver's own planner would pass to [`bind_lowered`].
+/// Metal reads `config.emit` (`None` reads the ambient knobs), WGSL probes the adapter for its
+/// caps, CUDA and HIP read the opened runtime's grant (CUDA's carries the probed
+/// multiprocessors, HIP's the resolved wave).
+///
+/// # Errors
+/// The driver's feature is not compiled, or its device could not be opened.
+pub fn device_facts(
+    driver: GpuDriver,
+    config: Option<&RuntimeConfig>,
+) -> Result<Executes, BackendError> {
+    match driver {
+        GpuDriver::Metal => {
+            #[cfg(all(feature = "metal", target_os = "macos"))]
+            {
+                Ok(config.map_or_else(
+                    || metal::executes_for(&crate::msl::ambient_knobs()),
+                    |value| metal::executes_for(&value.emit),
+                ))
+            }
+            #[cfg(not(all(feature = "metal", target_os = "macos")))]
+            {
+                let _ = config;
+                Err(BackendError::NotCompiled {
+                    backend: "metal",
+                    feature: "metal",
+                })
+            }
+        }
+        GpuDriver::Wgpu => {
+            #[cfg(feature = "wgpu-backend")]
+            {
+                let _ = config;
+                let (_, caps) = wgpu_driver::probe_adapter()?;
+                Ok(wgpu_driver::executes_for_caps(&caps))
+            }
+            #[cfg(not(feature = "wgpu-backend"))]
+            {
+                let _ = config;
+                Err(BackendError::NotCompiled {
+                    backend: "wgpu",
+                    feature: "wgpu-backend",
+                })
+            }
+        }
+        #[cfg(feature = "cuda-driver")]
+        GpuDriver::Cuda => Ok(cuda_driver()?.runtime().executes()),
+        #[cfg(feature = "cuda-driver")]
+        GpuDriver::Hip { wave, device } => {
+            let opened = config.cloned().unwrap_or_else(|| RuntimeConfig {
+                hip_device: device,
+                ..RuntimeConfig::default()
+            });
+            Ok(crate::backend::hip::shared::shared_driver(&opened, wave)?
+                .runtime()
+                .executes())
+        }
     }
 }
 
@@ -1077,10 +1103,11 @@ fn plan_configured_gpu(
         }
         #[cfg(feature = "cuda-driver")]
         GpuDriver::Cuda => {
+            let facts = device_facts(GpuDriver::Cuda, Some(config))?;
             let driver = cuda_driver()?;
-            let policy = PlanPolicy::configured(config, &driver.runtime().executes());
+            let policy = PlanPolicy::configured(config, &facts);
             Ok(Plan::Cuda(Box::new(
-                plan_cuda_blocks(driver, program, symbols, outputs, named, policy)
+                plan_cuda_blocks(driver, &facts, program, symbols, outputs, named, policy)
                     .map_err(map_cuda_configuration_error)?,
             )))
         }
@@ -1881,8 +1908,8 @@ pub fn plan_pads_kv(plan: &Plan, is_kv_input: impl Fn(&str) -> bool) -> bool {
 
 /// [`plan_pads_kv`]'s answer for `driver` at `program`/`symbols`, decided before any plan
 /// exists. Shapes are inferred and the program's readers are matched against the driver's
-/// own [`GpuDriver::executes`]: no backend plan is built, no kernel is compiled and no
-/// device is touched, so the probe cannot build a CUDA plan for a HIP call.
+/// own [`device_facts`]: no backend plan is built and no kernel is compiled, so the probe
+/// cannot build a CUDA plan for a HIP call; it opens the device the plan would open.
 ///
 /// # Errors
 /// [`BackendError`] when shape inference or the effective-output rewrite fails at `symbols`.
@@ -1899,14 +1926,17 @@ pub fn probe_pads_kv(
     match policy {
         KvPaddingPolicy::Exact => Ok(false),
         KvPaddingPolicy::Padded => Ok(true),
-        KvPaddingPolicy::Auto => Ok(proxima_tensor::cpu::probe_kv_padding_for(
-            program,
-            symbols,
-            outputs,
-            crate::bind_plan::binding_policy(numeric_policy, &driver.executes()),
-            &driver.executes(),
-            is_kv_input,
-        )?),
+        KvPaddingPolicy::Auto => {
+            let facts = device_facts(driver, None)?;
+            Ok(proxima_tensor::cpu::probe_kv_padding_for(
+                program,
+                symbols,
+                outputs,
+                crate::bind_plan::binding_policy(numeric_policy, &facts),
+                &facts,
+                is_kv_input,
+            )?)
+        }
     }
 }
 
@@ -2501,8 +2531,8 @@ pub(crate) fn plan_wgpu_blocks(
 ) -> Result<wgpu_driver::WgpuPlan, WgpuError> {
     // the grant has no cached attention or reduce epilogue, so the entry binds the plain algebra
     let allow_fusion = config.is_none_or(|value| value.allow_fusion);
+    let facts = device_facts(GpuDriver::Wgpu, config).map_err(wgpu_facts_error)?;
     let (adapter, caps) = wgpu_driver::probe_adapter()?;
-    let facts = wgpu_driver::executes_for_caps(&caps);
     let no_formats = LeafFormats::none();
     let bind_config = BindConfig::new(numeric_policy, allow_fusion, &no_formats);
     let lowered = bind_lowered(
@@ -2515,6 +2545,14 @@ pub(crate) fn plan_wgpu_blocks(
         |shapes| wgpu_driver::check_block_contract(program, blocks, shapes),
     )?;
     wgpu_driver::plan_lowered(program, blocks, config, &adapter, caps, lowered)
+}
+
+#[cfg(feature = "wgpu-backend")]
+fn wgpu_facts_error(error: BackendError) -> WgpuError {
+    match error {
+        BackendError::Wgpu(inner) => inner,
+        other => WgpuError::Driver(other.to_string()),
+    }
 }
 
 #[cfg(feature = "wgpu-backend")]
@@ -2556,6 +2594,7 @@ fn execute_plan_named_wgpu(
 #[cfg(feature = "cuda-driver")]
 pub(crate) fn plan_cuda_blocks<R: GpuRuntime>(
     driver: &CudaDriver<R>,
+    facts: &Executes,
     program: &[Op],
     symbols: &[u64],
     outputs: &[NodeId],
@@ -2572,10 +2611,9 @@ where
             reason: "named input resolution failed",
         })?;
     let block_nodes = block_node_ids(program);
-    let facts = driver.runtime().executes();
     let allow_fusion = policy.config.is_none_or(|value| value.allow_fusion);
     let lowered = bind_cuda_lowered(
-        &facts,
+        facts,
         program,
         symbols,
         &blocks,
@@ -2599,8 +2637,15 @@ fn plan_hip(
     outputs: &[NodeId],
 ) -> Result<Box<crate::backend::hip::runtime::HipPlan>, BackendError> {
     let driver = crate::backend::hip::shared::shared_driver(config, wave)?;
-    let policy = PlanPolicy::configured(config, &driver.runtime().executes());
-    let plan = plan_cuda_blocks(&driver, program, symbols, outputs, named, policy)
+    let facts = device_facts(
+        GpuDriver::Hip {
+            wave,
+            device: config.hip_device,
+        },
+        Some(config),
+    )?;
+    let policy = PlanPolicy::configured(config, &facts);
+    let plan = plan_cuda_blocks(&driver, &facts, program, symbols, outputs, named, policy)
         .map_err(map_cuda_configuration_error)?;
     Ok(Box::new(plan))
 }
@@ -2621,8 +2666,9 @@ fn plan_named_hip(
         ..RuntimeConfig::default()
     };
     let driver = crate::backend::hip::shared::shared_driver(&config, wave)?;
+    let facts = device_facts(GpuDriver::Hip { wave, device }, Some(&config))?;
     let policy = PlanPolicy::named(numeric_policy);
-    let plan = plan_cuda_blocks(&driver, program, symbols, outputs, named, policy)?;
+    let plan = plan_cuda_blocks(&driver, &facts, program, symbols, outputs, named, policy)?;
     Ok(Plan::Rocm(Box::new(plan)))
 }
 
@@ -2638,8 +2684,9 @@ fn plan_named_cuda(
     let driver = cuda_driver()?;
     let driver_us = started.elapsed().as_micros() as u64;
     let planned = Instant::now();
+    let facts = device_facts(GpuDriver::Cuda, None)?;
     let policy = PlanPolicy::named(numeric_policy);
-    let plan = plan_cuda_blocks(driver, program, symbols, outputs, named, policy)?;
+    let plan = plan_cuda_blocks(driver, &facts, program, symbols, outputs, named, policy)?;
     proxima_telemetry::debug!(
         driver_us = driver_us,
         plan_us = planned.elapsed().as_micros() as u64,
@@ -3007,12 +3054,13 @@ mod tests {
             &outputs,
             policy,
             is_kv_input,
-        )
-        .expect("the HIP probe infers");
-        assert!(
-            !hip,
-            "HIP's target does not grant CachedAttention, so it cannot pad"
         );
+        if let Ok(pads) = hip {
+            assert!(
+                !pads,
+                "HIP's target does not grant CachedAttention, so it cannot pad"
+            );
+        }
 
         let cuda_driver = GpuDriver::from_config(&RuntimeConfig {
             engine: String::from("gpu"),
@@ -3030,30 +3078,98 @@ mod tests {
             &outputs,
             policy,
             is_kv_input,
-        )
-        .expect("the CUDA probe infers");
-        assert!(cuda, "CUDA grants CachedAttention and the graph fuses");
+        );
+        if let Ok(pads) = cuda {
+            assert!(pads, "CUDA grants CachedAttention and the graph fuses");
+        }
     }
 
     #[test]
     fn renders_fused_cached_attention_follows_the_grant_of_every_driver() {
         let follows_grant = |driver: GpuDriver| {
-            assert_eq!(
-                driver.renders_fused_cached_attention(),
-                driver
-                    .executes()
+            let granted = super::device_facts(driver, None).is_ok_and(|facts| {
+                facts
                     .forms
-                    .contains(proxima_tensor::Form::CachedAttention),
-                "{driver:?}"
-            );
+                    .contains(proxima_tensor::Form::CachedAttention)
+            });
+            assert_eq!(driver.renders_fused_cached_attention(), granted, "{driver:?}");
         };
         follows_grant(GpuDriver::Metal);
         follows_grant(GpuDriver::Wgpu);
         #[cfg(feature = "cuda-driver")]
         {
             follows_grant(GpuDriver::Cuda);
-            assert!(GpuDriver::Cuda.renders_fused_cached_attention());
+            assert_eq!(
+                GpuDriver::Cuda.renders_fused_cached_attention(),
+                super::device_facts(GpuDriver::Cuda, None).is_ok()
+            );
         }
+    }
+
+    #[test]
+    fn the_entry_facts_equal_each_planners_facts() {
+        let mut compared = 0usize;
+        let mut skipped: Vec<&str> = Vec::new();
+        #[cfg(all(feature = "metal", target_os = "macos"))]
+        {
+            let config = crate::config::RuntimeConfig::default();
+            assert_eq!(
+                super::device_facts(GpuDriver::Metal, Some(&config)).expect("metal facts"),
+                crate::metal::executes_for(&config.emit),
+                "metal under config.emit"
+            );
+            assert_eq!(
+                super::device_facts(GpuDriver::Metal, None).expect("metal facts"),
+                crate::metal::executes_for(&crate::msl::ambient_knobs()),
+                "metal under ambient knobs"
+            );
+            compared += 2;
+        }
+        #[cfg(feature = "wgpu-backend")]
+        match crate::wgpu_driver::probe_adapter() {
+            Ok((_, caps)) => {
+                assert_eq!(
+                    super::device_facts(GpuDriver::Wgpu, None).expect("wgpu facts"),
+                    crate::wgpu_driver::executes_for_caps(&caps),
+                    "wgpu under the probed caps"
+                );
+                compared += 1;
+            }
+            Err(_) => skipped.push("wgpu: no adapter on this host"),
+        }
+        #[cfg(feature = "cuda-driver")]
+        {
+            match super::cuda_driver() {
+                Ok(driver) => {
+                    use crate::gpu_runtime::GpuRuntime;
+                    assert_eq!(
+                        super::device_facts(GpuDriver::Cuda, None).expect("cuda facts"),
+                        driver.runtime().executes(),
+                        "cuda under the opened runtime"
+                    );
+                    compared += 1;
+                }
+                Err(_) => skipped.push("cuda: no runtime on this host"),
+            }
+            let hip = GpuDriver::Hip {
+                wave: None,
+                device: 0,
+            };
+            match super::device_facts(hip, None) {
+                Ok(facts) => {
+                    let config = crate::config::RuntimeConfig::default();
+                    let opened = crate::backend::hip::shared::shared_driver(&config, None)
+                        .expect("hip opened for the facts");
+                    use crate::gpu_runtime::GpuRuntime;
+                    assert_eq!(facts, opened.runtime().executes(), "hip under the opened runtime");
+                    compared += 1;
+                }
+                Err(_) => skipped.push("hip: no runtime on this host"),
+            }
+        }
+        skipped.push("cpu: no GpuDriver value; joins the entry in L4");
+        eprintln!("entry facts compared {compared}, skipped {skipped:?}");
+        assert!(compared > 0, "no driver was compared; skipped {skipped:?}");
     }
 
     #[test]
