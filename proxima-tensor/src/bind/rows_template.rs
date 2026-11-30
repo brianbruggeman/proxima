@@ -142,6 +142,7 @@ fn skeleton(bound: &BoundOp) -> Option<BoundOp> {
     copy.packed_row_k_split = None;
     copy.packed_row_k_split_rows = None;
     copy.packed_row_lane_run_bytes = None;
+    copy.packed_row_rows = None;
     copy.elementwise_decoded_axes = None;
     copy.elementwise_dense_operands = Vec::new();
     copy.elementwise_coordinate_bytes = None;

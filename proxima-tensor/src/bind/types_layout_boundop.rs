@@ -357,6 +357,12 @@ pub struct BoundOp {
     /// `Some` only when a lane run is chosen. `None` when none is, or `lower` has not run.
     /// Written by `lower`; stale if `extents` change after `lower` ran.
     pub packed_row_lane_run_bytes: Option<u32>,
+    /// Whether the row-blocked packed matvec serves this op, and the rows one simdgroup folds
+    /// there, e.g. `Some(2)`; `Some` means admitted. `None` when the op is not a two-operand
+    /// reduce with one packed operand, a shape check declines it, or the device states no
+    /// packed-row facts (or `lower` has not run). Written by `lower`; stale if `extents` change
+    /// after `lower` ran.
+    pub packed_row_rows: Option<u32>,
     /// The axes an elementwise kernel decodes its thread index into, ascending. `None` decodes
     /// every axis, the unplanned text. Written by `lower`; stale if `extents` change after
     /// `lower` ran.
@@ -965,6 +971,7 @@ impl BoundOp {
             packed_row_k_split: None,
             packed_row_k_split_rows: None,
             packed_row_lane_run_bytes: None,
+            packed_row_rows: None,
             elementwise_decoded_axes: None,
             elementwise_dense_operands: Vec::new(),
             elementwise_coordinate_bytes: None,
@@ -1557,6 +1564,7 @@ impl BoundOp {
             packed_row_k_split: self.packed_row_k_split,
             packed_row_k_split_rows: self.packed_row_k_split_rows,
             packed_row_lane_run_bytes: self.packed_row_lane_run_bytes,
+            packed_row_rows: self.packed_row_rows,
             reduce_static_extents: self.reduce_static_extents.clone(),
             reduce_static_unrolled: self.reduce_static_unrolled,
             ..BoundOp::new(self.node, self.dtype, extents, kind)

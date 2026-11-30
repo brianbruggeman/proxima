@@ -2,6 +2,7 @@ use super::signature_tokens_prelude::{resolve_preamble_splices, splice_declares}
 use alloc::borrow::ToOwned;
 use proxima_numeric::float_layout::FloatLayout;
 use proxima_numeric::{LevelFormat, RowBlockShape, row_block_shape};
+use proxima_tensor::{Executes, Form};
 
 use super::dialect::Msl;
 use super::layout_render::hardware_type;
@@ -2501,45 +2502,15 @@ pub(super) fn reduce_is_cooperative_dispatch(
     }
 }
 
-/// [`packed_row_block`]'s own admission, plus a `debug!` naming the exact
-/// [`PackedRowBlockRejection`] on decline -- this is the one call site that
-/// decides whether a reduce ever reaches the packed-row-blocked kernel at
-/// all (every other `packed_row_block` call site downstream only ever fires
-/// on an op this admission already accepted, so logging only here names
-/// each verdict once, not once per caller). ROW 538 (`docs/discipline.md`):
-/// without this, a declined grouped-expert reduce silently fell back to
-/// `reduce-cooperative` with no record of which of the seven
-/// [`classify_packed_row_block`] conditions gave up on it.
+/// Whether `lower` admitted `resolved` to the packed-row-blocked kernel; the decline reason is
+/// logged once per op where `lower` decides (`packed_row_admission`), not at this call site.
 pub(super) fn packed_row_block_admitted(
     resolved: &BoundOp,
     quantized: &[Option<Codec>],
     knobs: &EmitKnobs,
 ) -> bool {
-    // The experimental mixed-source path must use the descriptor-aware
-    // element reader; row-block pointer hoisting has a separate address ABI.
-    if knobs.enable_unsafe_metal_expert_sources {
-        return false;
-    }
-    match classify_packed_row_block(resolved, quantized, knobs) {
-        Ok(_) => true,
-        Err(reason) => {
-            debug_packed_row_block_decline(resolved.node, &reason);
-            false
-        }
-    }
+    packed_row_block(resolved, quantized, knobs).is_some()
 }
-
-#[cfg(feature = "instrument")]
-pub(super) fn debug_packed_row_block_decline(node: NodeId, reason: &PackedRowBlockRejection) {
-    proxima_telemetry::debug!(
-        node = node.0,
-        reason = ?reason,
-        "packed-row-block admission declined; reduce falls back to cooperative dispatch"
-    );
-}
-
-#[cfg(not(feature = "instrument"))]
-pub(super) fn debug_packed_row_block_decline(_node: NodeId, _reason: &PackedRowBlockRejection) {}
 
 /// One row per matmul-shaped `Reduce` op (`reduce_op` `Add` from `init`
 /// `Zero` -- the `multiply_add_zero` kernel-name pattern the prefill599
@@ -2578,7 +2549,7 @@ pub(crate) fn debug_tiled_gemm_classification(
         .iter()
         .map(|&axis| resolved.extents[axis as usize])
         .product();
-    let packed = classify_packed_row_block(resolved, quantized, knobs).ok();
+    let packed = classify_packed_row_block_facts(resolved, quantized, &executes_for(knobs)).ok();
     let codec = packed.as_ref().map(|block| block.codec);
     let rows_n: u64 = packed
         .as_ref()
@@ -3098,6 +3069,9 @@ pub enum PackedRowBlockRejection {
     RowBlockSwitchedOff,
     /// The packed row renderer binds its plain activation as a float buffer.
     NarrowActivation,
+    /// The device admits expert sources its classifier would otherwise reject, which read through
+    /// the descriptor-aware element reader the row-blocked pointer hoisting cannot share.
+    UnsafeExpertSources,
     /// The packed operand's stride at the innermost reduce dim is not 1.
     NonUnitWeightStride { stride: i64 },
     /// The flattened extent across every reduce dim is not a whole
@@ -3107,17 +3081,69 @@ pub enum PackedRowBlockRejection {
     ExtentNotBlockMultiple { extent: u64 },
 }
 
-/// The one decision [`packed_row_block`] and [`diagnose_packed_row_block`]
-/// both need — this function is the single source of truth;
-/// `packed_row_block` is `.ok()` over it so there is exactly one place the
-/// seven conditions are spelled out, never two copies that could drift.
+/// The row-blocked admission decision, read from the device's `Executes` facts alone: what
+/// `lower` runs per op to write [`BoundOp::packed_row_rows`], and what
+/// [`diagnose_packed_row_block`] reports. The unsafe-expert-sources escape hatch, the gathered
+/// multi-row grant ([`Form::GatheredPackedRows`]), the word layout of the narrow-activation check
+/// and the disabled formats all arrive as facts, never as knobs or cargo features.
+pub(crate) fn classify_packed_row_block_facts(
+    resolved: &BoundOp,
+    quantized: &[Option<Codec>],
+    executes: &Executes,
+) -> Result<PackedRowBlock, PackedRowBlockRejection> {
+    if executes.unsafe_expert_sources {
+        return Err(PackedRowBlockRejection::UnsafeExpertSources);
+    }
+    let block = classify_packed_row_block_with(
+        resolved,
+        quantized,
+        executes.forms.contains(Form::GatheredPackedRows),
+        row_block_extent_multiple,
+    )?;
+    let word_scalar = executes
+        .word_layout
+        .and_then(|layout| hardware_type(&layout));
+    if crate::bind_plan::routed_product_activation(resolved).is_some()
+        && device_scalar_token(resolved.dtype) != word_scalar
+    {
+        return Err(PackedRowBlockRejection::NarrowActivation);
+    }
+    if matches!(block.codec, Codec::Levels(_))
+        && packed_row_block_token_total(&block, &resolved.extents) > 1
+    {
+        return Err(PackedRowBlockRejection::MultiRowBodyMissing);
+    }
+    if matches!(block.codec, Codec::Levels(_)) && !level_row_body_rendered(resolved, &block) {
+        return Err(PackedRowBlockRejection::LevelBodyNotRendered);
+    }
+    if block_rendered_elements(block.codec).is_some() {
+        if packed_row_block_token_total(&block, &resolved.extents) > 1 {
+            return Err(PackedRowBlockRejection::MultiRowBodyMissing);
+        }
+        if !block_row_body_rendered(resolved, &block) {
+            return Err(PackedRowBlockRejection::BlockBodyNotRendered);
+        }
+    }
+    if executes.packed_row_disables(&block.codec) {
+        return Err(PackedRowBlockRejection::RowBlockSwitchedOff);
+    }
+    Ok(block)
+}
+
+/// The pre-lowering knob-reading decision, kept as the differential oracle for
+/// [`classify_packed_row_block_facts`].
+#[cfg(test)]
 pub(super) fn classify_packed_row_block(
     resolved: &BoundOp,
     quantized: &[Option<Codec>],
     knobs: &EmitKnobs,
 ) -> Result<PackedRowBlock, PackedRowBlockRejection> {
-    let block =
-        classify_packed_row_block_with(resolved, quantized, false, row_block_extent_multiple)?;
+    let block = classify_packed_row_block_with(
+        resolved,
+        quantized,
+        cfg!(feature = "metal-gathered-packed-row"),
+        row_block_extent_multiple,
+    )?;
     if let Some(slot) = crate::bind_plan::routed_product_activation(resolved)
         && device_scalar_token(knobs.operand_dtype(resolved.operands()[slot].0, resolved.dtype))
             != layout_render::hardware_word().map(|word| word.scalar)
@@ -3371,7 +3397,7 @@ pub(super) fn classify_packed_row_block_with(
         .map(|&axis| resolved.extents[axis as usize])
         .product::<u64>();
     let gathered_multi_row = gather_count(resolved) != 0 && gathered_token_total > 1;
-    if gathered_multi_row && !admit_gathered_rows && !cfg!(feature = "metal-gathered-packed-row") {
+    if gathered_multi_row && !admit_gathered_rows {
         return Err(PackedRowBlockRejection::GatheredOperand);
     }
     // A routed row's weight IS different per token, so it cannot be shared
@@ -3398,12 +3424,21 @@ pub(crate) fn packed_row_block(
     quantized: &[Option<Codec>],
     knobs: &EmitKnobs,
 ) -> Option<PackedRowBlock> {
+    // `lower` decided admission into `packed_row_rows`; this builds the block from op structure.
+    resolved.packed_row_rows?;
     // The experimental mixed-source path must use the descriptor-aware
     // element reader; row-block pointer hoisting has a separate address ABI.
     if knobs.enable_unsafe_metal_expert_sources {
         return None;
     }
-    classify_packed_row_block(resolved, quantized, knobs).ok()
+    // The operand dtype table is a plan knob `lower` cannot see, so the narrow check stays here.
+    if let Some(slot) = crate::bind_plan::routed_product_activation(resolved)
+        && device_scalar_token(knobs.operand_dtype(resolved.operands()[slot].0, resolved.dtype))
+            != layout_render::hardware_word().map(|word| word.scalar)
+    {
+        return None;
+    }
+    classify_packed_row_block_with(resolved, quantized, true, row_block_extent_multiple).ok()
 }
 
 /// Public diagnostic seam for `classify_tiled_gemm`, same shape as
@@ -3602,7 +3637,7 @@ pub(super) fn classify_tiled_gemm(
         } = classify_packed_row_block_with(
             resolved,
             quantized,
-            cfg!(feature = "metal-grouped-gemm"),
+            cfg!(feature = "metal-grouped-gemm") || cfg!(feature = "metal-gathered-packed-row"),
             tiled_gemm_extent_multiple,
         )
         .map_err(TiledGemmRejection::NotPackedRowBlock)?;
@@ -4573,7 +4608,7 @@ pub fn diagnose_packed_row_block(
     resolved: &BoundOp,
     quantized: &[Option<Codec>],
 ) -> Result<(), PackedRowBlockRejection> {
-    classify_packed_row_block(resolved, quantized, &ambient_knobs()).map(drop)
+    classify_packed_row_block_facts(resolved, quantized, &executes_for(&ambient_knobs())).map(drop)
 }
 
 /// Thread count [`grid_threads`]' tiled-GEMM arm dispatches -- one

@@ -103,6 +103,7 @@ fn merge_siblings(first: &BoundOp, second: &BoundOp) -> Option<BoundOp> {
         packed_row_k_split: first.packed_row_k_split,
         packed_row_k_split_rows: first.packed_row_k_split_rows,
         packed_row_lane_run_bytes: first.packed_row_lane_run_bytes,
+        packed_row_rows: first.packed_row_rows,
         elementwise_decoded_axes: first.elementwise_decoded_axes.clone(),
         elementwise_dense_operands: first.elementwise_dense_operands.clone(),
         elementwise_coordinate_bytes: first.elementwise_coordinate_bytes,

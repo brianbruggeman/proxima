@@ -171,6 +171,7 @@ fn duplicate_bound_op(original: &BoundOp, fresh: &mut u32) -> Option<BoundOp> {
         packed_row_k_split: original.packed_row_k_split,
         packed_row_k_split_rows: original.packed_row_k_split_rows,
         packed_row_lane_run_bytes: original.packed_row_lane_run_bytes,
+        packed_row_rows: original.packed_row_rows,
         elementwise_decoded_axes: original.elementwise_decoded_axes.clone(),
         elementwise_dense_operands: original.elementwise_dense_operands.clone(),
         elementwise_coordinate_bytes: original.elementwise_coordinate_bytes,

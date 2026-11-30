@@ -2009,7 +2009,7 @@ pub(crate) const fn codec_supports_pair_dot(codec: Codec) -> bool {
 /// out -- the structural default per codec, so a caller can tell whether an
 /// override actually changed anything for THIS codec (`Q6_K` never does;
 /// `EmitKnobs::packed_rows` only feeds the `_ => PACKED_ROWS_PER_GROUP` arm).
-pub(super) const fn codec_rows_per_simdgroup_default(codec: Codec) -> usize {
+pub(crate) const fn codec_rows_per_simdgroup_default(codec: Codec) -> usize {
     match codec {
         Codec::Q6K => crate::sized::PACKED_ROWS_PER_GROUP_Q6K,
         _ => PACKED_ROWS_PER_GROUP,
@@ -2033,6 +2033,7 @@ pub(crate) fn codec_rows_per_simdgroup(codec: Codec, knobs: &EmitKnobs) -> usize
 /// rendered matvec, the way `EmitKnobs::tiled_gemm_disable` is for its tiled GEMM. Unset or empty
 /// disables nothing (the default). Read from [`EmitKnobs::packed_row_disable`], the one place the
 /// environment is parsed.
+#[cfg(test)]
 pub(super) fn packed_row_codec_disabled(knobs: &EmitKnobs, codec: Codec) -> bool {
     knobs.packed_row_disable.iter().any(|name| name.as_str() == codec_cache_key(codec))
 }

@@ -8385,6 +8385,7 @@ mod bound_graph_golden {
             .replace(", packed_row_k_split: None", "")
             .replace(", packed_row_k_split_rows: None", "")
             .replace(", packed_row_lane_run_bytes: None", "")
+            .replace(", packed_row_rows: None", "")
             .replace(", elementwise_decoded_axes: None", "")
             .replace(", elementwise_dense_operands: []", "")
             .replace(", elementwise_coordinate_bytes: None", "")

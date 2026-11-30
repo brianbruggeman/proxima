@@ -1,6 +1,10 @@
+use alloc::vec::Vec;
+
+use proxima_numeric::NumericFormat;
 use proxima_tensor::{AttentionLimits, Executes, FlashLimits, Form, ReduceLimits};
 
 use super::EmitKnobs;
+use super::codec_cache_key;
 use super::dialect::Msl;
 use super::elementwise_reduce_core::RECIPROCAL_DECOMPOSITION_MAX_ELEMENTS;
 use crate::render::hardware_facts;
@@ -122,6 +126,7 @@ pub fn executes_for(knobs: &EmitKnobs) -> Executes {
         .with_packed_lane_run_bytes(u32::try_from(knobs.packed_lane_run_bytes).ok())
         .with_packed_scalar_run(u32::try_from(crate::sized::PACKED_ROW_SCALAR_RUN).ok())
         .with_unsafe_expert_sources(knobs.enable_unsafe_metal_expert_sources)
+        .with_packed_row_disabled(&disabled_packed_row_formats(knobs))
         // measured pipeline limit is 576 at head_dim 128 for the group-8 single-range kernel
         .with_attention_group_threads_max(Some(512))
         .with_attention_splits(
@@ -137,6 +142,11 @@ pub fn executes_for(knobs: &EmitKnobs) -> Executes {
     let granted =
         granted.with_top_fraction_min_rows(Some(crate::sized::SELECTION_TOP_FRACTION_MIN_ROWS));
     let granted = with_reduce_widening(granted);
+    let granted = if cfg!(feature = "metal-gathered-packed-row") {
+        granted.with(Form::GatheredPackedRows)
+    } else {
+        granted
+    };
     let granted = if cfg!(feature = "metal-moe-mul-mat-id") {
         granted.with(Form::RoundBatchedReduce)
     } else {
@@ -150,6 +160,19 @@ pub fn executes_for(knobs: &EmitKnobs) -> Executes {
     {
         granted
     }
+}
+
+/// The formats [`EmitKnobs::packed_row_disable`] names, resolved once here so the lowering
+/// compares formats and never spellings.
+fn disabled_packed_row_formats(knobs: &EmitKnobs) -> Vec<NumericFormat> {
+    NumericFormat::ALL
+        .iter()
+        .copied()
+        .filter(|format| {
+            let key = codec_cache_key(*format);
+            knobs.packed_row_disable.iter().any(|name| name.as_str() == key)
+        })
+        .collect()
 }
 
 /// [`executes_for`] under the all-default knobs, for a caller that holds none.

@@ -1,3 +1,4 @@
+use proxima_numeric::NumericFormat;
 use proxima_numeric::float_layout::{FloatLayout, HARDWARE};
 
 use super::{BoundOp, BoundOpKind};
@@ -84,6 +85,10 @@ pub enum Form {
     /// and lets the policy's reassociation grant decide cached-attention fusion. The host executor
     /// grants it: it binds under the step's own numeric policy and fusion switches.
     CallerKnobsAtBind,
+    /// The row-blocked packed matvec serves an op whose packed weight is gathered per token and
+    /// whose tokens span several rows. A backend without it keeps such an op on the generic
+    /// cooperative gather path.
+    GatheredPackedRows,
 }
 
 impl Form {
@@ -611,6 +616,10 @@ pub struct Executes {
     /// Whether the device admits expert sources its classifier would otherwise reject, an escape
     /// hatch that is off unless the backend's knob turns it on.
     pub unsafe_expert_sources: bool,
+    /// Bit `index` is set when the device keeps `NumericFormat::ALL[index]` off the row-blocked
+    /// packed matvec, the same-binary A/B control for one format's rendered body; `0` disables
+    /// nothing. Compare formats through [`Self::packed_row_disables`], never by spelling.
+    pub packed_row_disabled: u64,
     /// Most threads one threadgroup of the device's attention kernels may run, e.g. `Some(512)`;
     /// `None` when the shared-group form is never width-limited.
     pub attention_group_threads_max: Option<u32>,
@@ -684,6 +693,7 @@ impl Executes {
         packed_lane_run_bytes: None,
         packed_scalar_run: None,
         unsafe_expert_sources: false,
+        packed_row_disabled: 0,
         attention_group_threads_max: None,
         elementwise_coordinate_bytes: None,
         elementwise_reciprocal_min: None,
@@ -716,6 +726,7 @@ impl Executes {
         packed_lane_run_bytes: None,
         packed_scalar_run: None,
         unsafe_expert_sources: false,
+        packed_row_disabled: 0,
         attention_group_threads_max: None,
         elementwise_coordinate_bytes: None,
         elementwise_reciprocal_min: None,
@@ -749,6 +760,7 @@ impl Executes {
             packed_lane_run_bytes: self.packed_lane_run_bytes,
             packed_scalar_run: self.packed_scalar_run,
             unsafe_expert_sources: self.unsafe_expert_sources,
+            packed_row_disabled: self.packed_row_disabled,
             attention_group_threads_max: self.attention_group_threads_max,
             elementwise_coordinate_bytes: self.elementwise_coordinate_bytes,
             elementwise_reciprocal_min: self.elementwise_reciprocal_min,
@@ -783,6 +795,7 @@ impl Executes {
             packed_lane_run_bytes: self.packed_lane_run_bytes,
             packed_scalar_run: self.packed_scalar_run,
             unsafe_expert_sources: self.unsafe_expert_sources,
+            packed_row_disabled: self.packed_row_disabled,
             attention_group_threads_max: self.attention_group_threads_max,
             elementwise_coordinate_bytes: self.elementwise_coordinate_bytes,
             elementwise_reciprocal_min: self.elementwise_reciprocal_min,
@@ -818,6 +831,7 @@ impl Executes {
             packed_lane_run_bytes: self.packed_lane_run_bytes,
             packed_scalar_run: self.packed_scalar_run,
             unsafe_expert_sources: self.unsafe_expert_sources,
+            packed_row_disabled: self.packed_row_disabled,
             attention_group_threads_max: self.attention_group_threads_max,
             elementwise_coordinate_bytes: self.elementwise_coordinate_bytes,
             elementwise_reciprocal_min: self.elementwise_reciprocal_min,
@@ -854,6 +868,7 @@ impl Executes {
             packed_lane_run_bytes: self.packed_lane_run_bytes,
             packed_scalar_run: self.packed_scalar_run,
             unsafe_expert_sources: self.unsafe_expert_sources,
+            packed_row_disabled: self.packed_row_disabled,
             attention_group_threads_max: self.attention_group_threads_max,
             elementwise_coordinate_bytes: self.elementwise_coordinate_bytes,
             elementwise_reciprocal_min: self.elementwise_reciprocal_min,
@@ -889,6 +904,7 @@ impl Executes {
             packed_lane_run_bytes: self.packed_lane_run_bytes,
             packed_scalar_run: self.packed_scalar_run,
             unsafe_expert_sources: self.unsafe_expert_sources,
+            packed_row_disabled: self.packed_row_disabled,
             attention_group_threads_max: self.attention_group_threads_max,
             elementwise_coordinate_bytes: self.elementwise_coordinate_bytes,
             elementwise_reciprocal_min: self.elementwise_reciprocal_min,
@@ -1003,6 +1019,29 @@ impl Executes {
             unsafe_expert_sources: admitted,
             ..self
         }
+    }
+
+    /// Keeps each of `formats` off the row-blocked packed matvec; a format outside
+    /// `NumericFormat::ALL` has no bit and cannot be listed.
+    #[must_use]
+    pub fn with_packed_row_disabled(self, formats: &[NumericFormat]) -> Self {
+        let mask = formats
+            .iter()
+            .filter_map(|format| NumericFormat::ALL.iter().position(|row| row == format))
+            .fold(0_u64, |mask, index| mask | (1_u64 << index));
+        Self {
+            packed_row_disabled: mask,
+            ..self
+        }
+    }
+
+    /// Whether the device keeps `format` off the row-blocked packed matvec.
+    #[must_use]
+    pub fn packed_row_disables(&self, format: &NumericFormat) -> bool {
+        NumericFormat::ALL
+            .iter()
+            .position(|row| row == format)
+            .is_some_and(|index| (self.packed_row_disabled >> index) & 1 == 1)
     }
 
     /// Sets the most threads one attention threadgroup may run; `None` leaves it unlimited.
@@ -1137,6 +1176,7 @@ impl Executes {
             packed_lane_run_bytes: self.packed_lane_run_bytes,
             packed_scalar_run: self.packed_scalar_run,
             unsafe_expert_sources: self.unsafe_expert_sources,
+            packed_row_disabled: self.packed_row_disabled,
             attention_group_threads_max: self.attention_group_threads_max,
             elementwise_coordinate_bytes: self.elementwise_coordinate_bytes,
             elementwise_reciprocal_min: self.elementwise_reciprocal_min,
@@ -1215,6 +1255,7 @@ impl Executes {
                 _ => None,
             },
             unsafe_expert_sources: self.unsafe_expert_sources && other.unsafe_expert_sources,
+            packed_row_disabled: self.packed_row_disabled | other.packed_row_disabled,
             attention_group_threads_max: match (
                 self.attention_group_threads_max,
                 other.attention_group_threads_max,

@@ -23,7 +23,10 @@ use proxima_tensor::{
 };
 
 use crate::epilogue::{broadcast_reduce_takes_block, reduce_block_width};
-use crate::msl::Q4K_BLOCK_ELEMENTS;
+use crate::msl::{
+    PackedRowBlockRejection, Q4K_BLOCK_ELEMENTS, classify_packed_row_block_facts,
+    codec_rows_per_simdgroup_default,
+};
 use crate::msl::layout_render::{hardware_stage_type, hardware_type, one_element_float_layout};
 
 pub(crate) mod token_split;
@@ -217,6 +220,7 @@ pub fn lower(ops: &mut [BoundOp], policy: NumericPolicy, executes: &Executes) {
         op.packed_row_k_split = k_split;
         op.packed_row_k_split_rows = k_split_rows;
         op.packed_row_lane_run_bytes = lane_run_bytes;
+        op.packed_row_rows = packed_row_admission(op, executes);
         write_elementwise_plan(op, executes);
         write_static_reduce_extents(op, executes);
     }
@@ -622,6 +626,38 @@ fn packed_row_schedule(
     }
     (None, None, packed_row_lane_run(&codec, policy, executes))
 }
+
+/// Whether the row-blocked packed matvec serves `op`, and the rows one simdgroup folds there:
+/// the shape checks of [`classify_packed_row_block_facts`] read against `executes`, so the verdict
+/// is the op's own and not a knob read at emit. An op with no packed operand gets no verdict and
+/// no log line; a declined op logs its reason once. `None` for a device that states no packed-row
+/// facts (`activation_rows_per_fold`).
+fn packed_row_admission(op: &BoundOp, executes: &Executes) -> Option<u32> {
+    executes.activation_rows_per_fold?;
+    let formats: Vec<Option<Codec>> = op.operand_formats().collect();
+    if formats.iter().all(Option::is_none) {
+        return None;
+    }
+    match classify_packed_row_block_facts(op, &formats, executes) {
+        Ok(block) => u32::try_from(codec_rows_per_simdgroup_default(block.codec)).ok(),
+        Err(reason) => {
+            debug_packed_row_block_decline(op.node, &reason);
+            None
+        }
+    }
+}
+
+#[cfg(feature = "instrument")]
+fn debug_packed_row_block_decline(node: NodeId, reason: &PackedRowBlockRejection) {
+    proxima_telemetry::debug!(
+        node = node.0,
+        reason = ?reason,
+        "packed-row-block admission declined; reduce falls back to cooperative dispatch"
+    );
+}
+
+#[cfg(not(feature = "instrument"))]
+fn debug_packed_row_block_decline(_node: NodeId, _reason: &PackedRowBlockRejection) {}
 
 /// The lane-run bytes the flat byte-run body renders under: the knob, when both numeric rewrites
 /// it rests on are granted and the layout tiles into whole lane runs.
