@@ -156,7 +156,12 @@ Each item is one ticket of 20 minutes or less unless marked "split". A slice tha
       - O8c, the packed-matvec shape declines in `lower` (`reduce_lane_run`, `packed_row_schedule` at tokens > 1 or not plain, `staged_matvec_schedule`): with 2.3.
       - The silent `continue`s at `omega/src/.../activation_quantize.rs:417-423`: with 2.8.
   - [ ] L7 `lower` returns a `LoweringReport`: the form and the decline reason per op kind, with no device facts or grants and no new `BoundOp` field. The plan stores it by plan hash; the peer's per-evaluation `evaluation_branches` event (PROXNUM-808 card 0) copies it. 08-the-ir.md:121 changes with it. Lands after this stack, before the peer's card 0.
-  - [ ] L4b blocker: at `376cfb85af7` the model-interop `std` lib-test row stalls. `flint_greedy_parity_cpu_reproduces_llama_cpps_captured_ids` (`proxima-model-interop/src/generate/flint_greedy_parity_tests.rs:92`) is still running after 10+ minutes single-threaded; at `3fd33ec11b8` the row passed with 1132 tests. Root cause traced by reading `git show 376cfb85af7`; L4b does not land until fixed.
+  - [ ] L4b blocker: at `376cfb85af7` the model-interop `std` lib-test row stalls. `flint_greedy_parity_cpu_reproduces_llama_cpps_captured_ids` (`proxima-model-interop/src/generate/flint_greedy_parity_tests.rs:92`) is still running after 10+ minutes single-threaded; at `3fd33ec11b8` the row passed with 1132 tests. A code read of `git show 376cfb85af7` finds L4b inert on this test's path:
+    - The interop `std` CPU runtime builds plans with `omega::cpu_step::cpu_step_plan` (`residency_caches.rs:6490-6507`), and nothing on it calls `with_bound` (the only caller is `omega/src/backend.rs:2732`), so the seed is always `None`.
+    - Under the `_` arm, `bind_class` with `None` shapes infers exactly as before.
+    - The test mmaps the real 23 GiB flint GGUF and runs a full CPU decode while another session's model runs held the box.
+    - Not yet measured: an A/B of this one test at `3fd33ec11b8` against `376cfb85af7` on a quiet box (`scripts/guard-run.sh`, `/usr/bin/time -l`, with the `cpu step plan resolved` debug lines). That settles whether this is contention or code.
+    - Separate hazard: `execute_plan_named_cpu` (`backend.rs:2789`) hands the memo's shapes to the evaluator, which is sound only while `plan.symbols` and the memo move together.
   - Open: prefill is 3.1-7.5 ms/token against llama.cpp's 0.66-2.28, unattributed (the profile runs logged no `op_profile_kind` lines). Peak footprint is still 3.5-4x llama.cpp. The arena sizes split scratch at the 32-split ceiling because refit does not rebuild the arena. The row-tiled shared-form scratch stays a pooled buffer outside the arena cap.
 
 ### 3. render::<Dialect> is spelling only
