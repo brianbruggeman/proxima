@@ -245,6 +245,94 @@ fn shapes_the_tile_cannot_serve_stay_on_the_one_dispatch_form() {
     );
 }
 
+fn legacy_form_from_geometry(op: &BoundOp, policy: NumericPolicy) -> CachedAttentionForm {
+    let executes = executes();
+    let BoundOpKind::CachedAttention { head_dim, .. } = &op.kind else {
+        unreachable!("attention_op always builds a CachedAttention kind");
+    };
+    if let Some((splits, rows_per_threadgroup, simdgroups)) =
+        crate::attention_geometry::row_tiled_shape(
+            &executes,
+            &op.kind,
+            policy,
+            row_tiled_simdgroups(*head_dim),
+            None,
+            false,
+        )
+    {
+        return CachedAttentionForm::TwoRangeRowTiled {
+            splits,
+            rows_per_threadgroup,
+            simdgroups,
+        };
+    }
+    match crate::attention_geometry::decode_split_shape(&executes, &op.kind, policy, true) {
+        Some((splits, chunks)) => CachedAttentionForm::TwoRangeDecodeSplit { splits, chunks },
+        None => CachedAttentionForm::TwoRangeCachedBound,
+    }
+}
+
+#[test]
+fn the_backend_neutral_form_decision_equals_the_legacy_metal_form_over_the_sweep_and_the_misfits() {
+    assert_default_sizing();
+    let mut cells = 0_u32;
+    let mut ops: Vec<BoundOp> = Vec::new();
+    for rows in [1_u64, 2, 5, 7, 8, 17, 49, 64, 65, 971] {
+        for groups in [8_u64, 2] {
+            let head_dim = if groups == 8 { 256 } else { 64 };
+            ops.push(attention_rows_op(
+                9,
+                groups,
+                head_dim,
+                512,
+                rows,
+                SLIDING_LOWER,
+            ));
+        }
+    }
+    let mut unequal = sliding_op(512, 5);
+    set_new_key_rows(&mut unequal, 4);
+    let mut partial_rotary = attention_rows_op(12, 8, 256, 512, 5, SLIDING_LOWER);
+    set_rotary_dim(&mut partial_rotary, 128);
+    ops.extend([
+        unequal,
+        partial_rotary,
+        attention_rows_op(9, 8, 24, 512, 5, SLIDING_LOWER),
+        attention_rows_op(9, 8, 272, 512, 5, SLIDING_LOWER),
+        attention_rows_op(9, 2, 64, 512, 5, SLIDING_LOWER),
+        attention_rows_op(9, 12, 256, 512, 9, SLIDING_LOWER),
+        attention_rows_op(9, 8, 4096, 512, 5, SLIDING_LOWER),
+        attention_rows_op(9, 4, 256, 512, 9, SLIDING_LOWER),
+        sliding_op(515, 5),
+    ]);
+    for op in &ops {
+        for policy in [NumericPolicy::llama_relaxed(), NumericPolicy::bit_exact()] {
+            let resolved = lowered(op, policy, &EmitKnobs::default());
+            assert_eq!(
+                Some(legacy_form_from_geometry(&resolved, policy)),
+                cached_attention_form(&resolved, policy),
+                "{:?}",
+                resolved.kind
+            );
+            cells += 1;
+        }
+    }
+    assert_eq!(cells, 58, "29 ops x 2 policies");
+}
+
+#[test]
+fn a_device_stating_no_attention_limits_gets_neither_split_form() {
+    let policy = NumericPolicy::llama_relaxed();
+    let op = lowered(&sliding_op(512, 49), policy, &EmitKnobs::default());
+    let mut bare = executes();
+    bare.attention = None;
+    assert!(
+        crate::attention_geometry::row_tiled_shape(&bare, &op.kind, policy, 4, None, false)
+            .is_none()
+    );
+    assert!(crate::attention_geometry::decode_split_shape(&bare, &op.kind, policy, true).is_none());
+}
+
 fn set_new_key_rows(op: &mut BoundOp, rows: u64) {
     let BoundOpKind::CachedAttention { new_key_rows, .. } = &mut op.kind else {
         unreachable!("attention_op always builds a CachedAttention kind");

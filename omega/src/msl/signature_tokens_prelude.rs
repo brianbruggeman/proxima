@@ -2717,12 +2717,7 @@ pub(crate) fn cached_attention_form_with_schedule(
 ) -> Option<CachedAttentionForm> {
     let kind = &op.kind;
     let BoundOpKind::CachedAttention {
-        operands,
         cached_key_rows,
-        new_key_rows,
-        head_dim,
-        rotary_dim,
-        attention_sink,
         planes,
         ..
     } = kind
@@ -2752,15 +2747,11 @@ pub(crate) fn cached_attention_form_with_schedule(
     {
         return Some(split);
     }
-    let base_operand_len = if rotary_dim < head_dim { 11 } else { 8 };
-    // the sink, when bound, is the one operand after the ninth and the pass triple
-    if operands.len().saturating_sub(usize::from(*attention_sink)) != base_operand_len + 1 {
+    if !geometry::has_ninth_operand(kind) {
         return Some(CachedAttentionForm::Static);
     }
     if *cached_key_rows == 0 {
-        let context_length = cached_key_rows + new_key_rows;
-        let merge = op.attention_splits.is_some_and(|splits| splits > 1)
-            && context_length >= crate::sized::ATTENTION_SPLIT_KEYS_PER_SPLIT_AT_SCALE;
+        let merge = geometry::single_range_merges(&executes(), op);
         return Some(CachedAttentionForm::SingleRangeDynamic { merge });
     }
     #[cfg(feature = "metal-attn-split-rows")]
@@ -2800,7 +2791,7 @@ pub(crate) fn validate_tile_height_selection(
     ) {
         return Ok(());
     }
-    let (unit_rows, _) = tile_unit(*query_groups);
+    let (unit_rows, _) = geometry::tile_unit(*query_groups);
     let reason = if !rows.is_multiple_of(unit_rows) {
         "requested rows do not form whole query tile units"
     } else if rows > *query_rows {
@@ -2810,7 +2801,7 @@ pub(crate) fn validate_tile_height_selection(
     {
         "requested tile exceeds the configured threadgroup-memory budget"
     } else if (rows / unit_rows)
-        * tile_unit_fragments_for(
+        * geometry::tile_unit_fragments_for(
             *query_groups,
             *head_dim,
             schedule.resolved_simdgroup_count(*head_dim),
@@ -2991,42 +2982,13 @@ pub(crate) fn validate_decomposition_selection(
 #[cfg(feature = "metal-attn-split-decode")]
 #[must_use]
 fn decode_split_form(kind: &BoundOpKind, policy: NumericPolicy) -> Option<CachedAttentionForm> {
-    let BoundOpKind::CachedAttention {
-        query_rows,
-        cached_key_rows,
-        new_key_rows,
-        head_dim,
-        rotary_dim,
-        planes,
-        attention_sink,
-        operands,
-        ..
-    } = kind
-    else {
-        return None;
-    };
-    let admitted = admit(policy, NumericRewrite::ContextSplitMerge).is_ok()
-        && admit(policy, NumericRewrite::TreeReduce).is_ok();
-    let capacity = cached_key_rows + new_key_rows;
-    let shape_fits = if *planes == ScorePlanes::Whole {
-        // a whole bind has no ninth operand, no cache and no sink; its keys are all "new", one head_dim plane wide, and the split only pays once the keys span more than one simdgroup's share
-        *cached_key_rows == 0
-            && !*attention_sink
-            && operands.len() == 8
-            && rotary_dim == head_dim
-            && head_dim.is_multiple_of(8)
-            && (decode_splits_for(capacity) > 1 || decode_chunks_for(capacity, *head_dim) > 1)
-    } else {
-        proxima_tensor::decode_split_shape_fits(*query_rows, *new_key_rows, *rotary_dim, *head_dim)
-            && decode_split_serves_rows(*query_rows)
-    };
-    if !admitted || !shape_fits {
-        return None;
-    }
-    Some(CachedAttentionForm::TwoRangeDecodeSplit {
-        splits: decode_splits_for(capacity),
-        chunks: decode_chunks_for(capacity, *head_dim),
-    })
+    let (splits, chunks) = geometry::decode_split_shape(
+        &executes(),
+        kind,
+        policy,
+        cfg!(feature = "metal-attn-split-rows"),
+    )?;
+    Some(CachedAttentionForm::TwoRangeDecodeSplit { splits, chunks })
 }
 
 /// Threadgroups per query head for the decode split form, from the bucket
@@ -3037,6 +2999,7 @@ fn decode_split_form(kind: &BoundOpKind, policy: NumericPolicy) -> Option<Cached
 /// a bind that already knows the capacity dispatches exactly this many.
 #[cfg(feature = "metal-attn-split-decode")]
 #[must_use]
+#[cfg(test)]
 pub(crate) fn decode_splits_for(context_capacity: u64) -> u64 {
     geometry::decode_splits_for(&METAL_ATTENTION, context_capacity)
 }
@@ -3051,6 +3014,7 @@ pub(crate) fn decode_splits_for(context_capacity: u64) -> u64 {
 /// walking 33 keys alone.
 #[cfg(feature = "metal-attn-split-decode")]
 #[must_use]
+#[cfg(test)]
 pub(crate) fn decode_chunks_for(context_capacity: u64, head_dim: u64) -> u64 {
     geometry::decode_chunks_for(&METAL_ATTENTION, context_capacity, head_dim)
 }
@@ -3074,23 +3038,6 @@ pub(crate) fn decode_lanes_per_key() -> u64 {
     SIMD_WIDTH / crate::sized::ATTENTION_DECODE_KEYS_IN_FLIGHT
 }
 
-/// Whether the decode split serves `query_rows` new rows: the single decode
-/// row always, and with `metal-attn-split-rows` also the rows below
-/// `[attention_rows].mma_min_query_rows`, where each row stays its own set of
-/// threadgroups instead of a tile of the row-tiled form.
-#[cfg(feature = "metal-attn-split-decode")]
-#[must_use]
-fn decode_split_serves_rows(query_rows: u64) -> bool {
-    #[cfg(feature = "metal-attn-split-rows")]
-    {
-        (1..crate::sized::ATTENTION_ROWS_MMA_MIN_QUERY_ROWS).contains(&query_rows)
-    }
-    #[cfg(not(feature = "metal-attn-split-rows"))]
-    {
-        query_rows == 1
-    }
-}
-
 /// The row-tiled form of a two-range cached-bound op, when the op and the
 /// policy both admit it: `K = query_rows = new_key_rows` rows from
 /// `[attention_rows].mma_min_query_rows` up, a full-rotary head whose width is
@@ -3109,90 +3056,41 @@ fn row_tiled_form(
     schedule: AttentionRowSchedule,
 ) -> Option<CachedAttentionForm> {
     let BoundOpKind::CachedAttention {
-        query_rows,
-        cached_key_rows,
-        new_key_rows,
-        kv_heads,
         query_groups,
         head_dim,
-        rotary_dim,
         planes,
-        attention_sink,
-        operands,
         ..
     } = kind
     else {
         return None;
     };
-    let whole = *planes == ScorePlanes::Whole;
-    // a whole bind has no ninth operand, no cache and no sink; only the legacy schedule reads a whole plane, so flash and the variants keep the per-row form
+    // only the legacy schedule reads a whole plane, so flash and the variants keep the per-row form
     #[cfg(feature = "metal-attn-variants")]
     let whole_schedule_refused = !schedule.is_legacy() || schedule.is_flash();
     #[cfg(not(feature = "metal-attn-variants"))]
     let whole_schedule_refused = schedule.is_flash();
-    if whole
-        && (*cached_key_rows != 0
-            || *attention_sink
-            || operands.len() != 8
-            || whole_schedule_refused)
-    {
+    if *planes == ScorePlanes::Whole && whole_schedule_refused {
         return None;
     }
-    let admitted = admit(policy, NumericRewrite::ContextSplitMerge).is_ok()
-        && admit(policy, NumericRewrite::TreeReduce).is_ok();
-    let simdgroups = schedule.resolved_simdgroup_count(*head_dim);
-    let tile_height_selection = schedule.tile_height();
-    let (unit_rows, _) = tile_unit(*query_groups);
     let flash = schedule.is_flash();
-    let selected_rows = if flash {
-        Some(unit_rows)
-    } else {
-        tile_height_selection.explicit_rows()
-    };
-    let requested_rows = selected_rows.unwrap_or(unit_rows);
-    let units = requested_rows.checked_div(unit_rows).unwrap_or(0);
-    let requested_fits = selected_rows.is_none()
-        || (units > 0
-            && requested_rows.is_multiple_of(unit_rows)
-            && requested_rows <= *query_rows
-            && units * tile_unit_fragments_for(*query_groups, *head_dim, simdgroups)
-                <= crate::sized::ATTENTION_ROWS_ACCUMULATOR_FRAGMENTS
-            && row_tile_bytes(requested_rows, *query_groups, row_tiled_block(*head_dim))
-                <= crate::sized::CACHED_ATTENTION_THREADGROUP_MEMORY_BYTES);
-    let shape_fits = *query_rows == *new_key_rows
-        && *query_rows >= crate::sized::ATTENTION_ROWS_MMA_MIN_QUERY_ROWS
-        && *query_rows >= unit_rows
-        && requested_fits
-        && rotary_dim == head_dim
-        && head_dim.is_multiple_of(16)
-        && head_dim.is_multiple_of(8 * simdgroups)
-        && (row_tiled_block(*head_dim) / 8).is_multiple_of(simdgroups)
-        && tile_unit_fragments_for(*query_groups, *head_dim, simdgroups)
-            <= crate::sized::ATTENTION_ROWS_ACCUMULATOR_FRAGMENTS
-        && row_tile_bytes(unit_rows, *query_groups, row_tiled_block(*head_dim))
-            <= crate::sized::CACHED_ATTENTION_THREADGROUP_MEMORY_BYTES;
-    let flash_fits = !flash || flash_admission(kind).is_ok();
-    if !admitted || !shape_fits || !flash_fits {
+    if flash && flash_admission(kind).is_err() {
         return None;
     }
-    let capacity = cached_key_rows + new_key_rows;
-    let rows_per_threadgroup = selected_rows.unwrap_or_else(|| {
-        rows_per_threadgroup_for(
-            *query_rows,
-            *kv_heads,
-            *query_groups,
-            *head_dim,
-            capacity,
-            simdgroups,
-        )
-    });
-    let tiles = query_rows.div_ceil(rows_per_threadgroup);
+    let selected_rows = if flash {
+        Some(geometry::tile_unit(*query_groups).0)
+    } else {
+        schedule.tile_height().explicit_rows()
+    };
+    let (splits, rows_per_threadgroup, simdgroups) = geometry::row_tiled_shape(
+        &executes(),
+        kind,
+        policy,
+        schedule.resolved_simdgroup_count(*head_dim),
+        selected_rows,
+        flash,
+    )?;
     Some(CachedAttentionForm::TwoRangeRowTiled {
-        splits: if flash || whole {
-            1
-        } else {
-            row_tiled_splits(capacity, *kv_heads, tiles, simdgroups)
-        },
+        splits,
         rows_per_threadgroup,
         simdgroups,
     })
@@ -3226,6 +3124,7 @@ pub(crate) fn row_tiled_threadgroups(
 /// of every head of the kv head.
 #[cfg(feature = "metal-attn-split-rows")]
 #[must_use]
+#[cfg(test)]
 pub(crate) fn tile_unit(query_groups: u64) -> (u64, u64) {
     geometry::tile_unit(query_groups)
 }
@@ -3237,13 +3136,7 @@ pub(crate) fn tile_unit(query_groups: u64) -> (u64, u64) {
 #[must_use]
 #[cfg(test)]
 pub(crate) fn tile_unit_fragments(query_groups: u64, head_dim: u64) -> u64 {
-    tile_unit_fragments_for(query_groups, head_dim, row_tiled_simdgroups(head_dim))
-}
-
-#[cfg(feature = "metal-attn-split-rows")]
-#[must_use]
-fn tile_unit_fragments_for(query_groups: u64, head_dim: u64, simdgroups: u64) -> u64 {
-    geometry::tile_unit_fragments_for(query_groups, head_dim, simdgroups)
+    geometry::tile_unit_fragments_for(query_groups, head_dim, row_tiled_simdgroups(head_dim))
 }
 
 /// Threadgroup bytes of a row-tiled tile of `rows` query rows with a `block`-key

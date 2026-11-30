@@ -1,4 +1,7 @@
-use proxima_tensor::{AttentionLimits, Executes};
+use proxima_numeric::{NumericPolicy, NumericRewrite, admit};
+use proxima_tensor::{
+    AttentionLimits, BoundOp, BoundOpKind, Executes, ScorePlanes, decode_split_shape_fits,
+};
 
 /// Threadgroups per query head for the decode split form: one per
 /// `decode_keys_per_split` keys of the bucket capacity, capped at `splits_max`.
@@ -158,4 +161,203 @@ pub fn rows_per_threadgroup_for(
         .find(|units| fills_the_gpu(*units))
         .unwrap_or(1);
     Some(units * unit_rows)
+}
+
+/// Whether a cached attention op carries the ninth operand (`new_upper` or the live cached row
+/// count): the operand count, less the sink, is one past the base layout of 8 (11 with the
+/// partial-rotary pass plane).
+#[must_use]
+pub fn has_ninth_operand(kind: &BoundOpKind) -> bool {
+    let BoundOpKind::CachedAttention {
+        operands,
+        head_dim,
+        rotary_dim,
+        attention_sink,
+        ..
+    } = kind
+    else {
+        return false;
+    };
+    let base_operand_len = if rotary_dim < head_dim { 11 } else { 8 };
+    operands.len().saturating_sub(usize::from(*attention_sink)) == base_operand_len + 1
+}
+
+/// Whether a single-range dynamic cached attention is sliced across threadgroups with a companion
+/// merge dispatch: `lower` cut its key range into more than one split and the context reaches the
+/// `executes` knee (`with_attention_splits`' keys-per-split-at-scale).
+#[must_use]
+pub fn single_range_merges(executes: &Executes, op: &BoundOp) -> bool {
+    let BoundOpKind::CachedAttention {
+        cached_key_rows,
+        new_key_rows,
+        ..
+    } = &op.kind
+    else {
+        return false;
+    };
+    let Some(at_scale) = executes.attention_keys_per_split_at_scale else {
+        return false;
+    };
+    op.attention_splits.is_some_and(|splits| splits > 1)
+        && cached_key_rows + new_key_rows >= u64::from(at_scale)
+}
+
+fn merge_and_tree_admitted(policy: NumericPolicy) -> bool {
+    admit(policy, NumericRewrite::ContextSplitMerge).is_ok()
+        && admit(policy, NumericRewrite::TreeReduce).is_ok()
+}
+
+/// Whether the decode split serves `query_rows` new rows: the single decode row always, and where
+/// the row-tiled form is available also the rows below `rows_mma_min_query_rows`, where each row
+/// stays its own set of threadgroups instead of a tile of the row-tiled form.
+#[must_use]
+pub fn decode_split_serves_rows(
+    limits: &AttentionLimits,
+    query_rows: u64,
+    row_tiled_available: bool,
+) -> bool {
+    if row_tiled_available {
+        (1..limits.rows_mma_min_query_rows).contains(&query_rows)
+    } else {
+        query_rows == 1
+    }
+}
+
+/// The decode split shape `(splits, chunks)` of a cached attention op, when the op and the policy
+/// both admit it: one new key per query row and a row count [`decode_split_serves_rows`] admits, a
+/// full-rotary head of whole float4 lanes, and a policy granting the cross-threadgroup merge and
+/// the in-block tree reduce. A whole-plane op (eight operands, no cache, no sink) is admitted over
+/// its empty cached range at any row count once its keys span more than one split or simdgroup.
+/// `None` when `executes` states no attention limits, so a device without them has no split form.
+#[must_use]
+pub fn decode_split_shape(
+    executes: &Executes,
+    kind: &BoundOpKind,
+    policy: NumericPolicy,
+    row_tiled_available: bool,
+) -> Option<(u64, u64)> {
+    let limits = &executes.attention?;
+    let BoundOpKind::CachedAttention {
+        query_rows,
+        cached_key_rows,
+        new_key_rows,
+        head_dim,
+        rotary_dim,
+        planes,
+        attention_sink,
+        operands,
+        ..
+    } = kind
+    else {
+        return None;
+    };
+    let capacity = cached_key_rows + new_key_rows;
+    let shape_fits = if *planes == ScorePlanes::Whole {
+        *cached_key_rows == 0
+            && !*attention_sink
+            && operands.len() == 8
+            && rotary_dim == head_dim
+            && head_dim.is_multiple_of(8)
+            && (decode_splits_for(limits, capacity) > 1
+                || decode_chunks_for(limits, capacity, *head_dim) > 1)
+    } else {
+        decode_split_shape_fits(*query_rows, *new_key_rows, *rotary_dim, *head_dim)
+            && decode_split_serves_rows(limits, *query_rows, row_tiled_available)
+    };
+    if !merge_and_tree_admitted(policy) || !shape_fits {
+        return None;
+    }
+    Some((
+        decode_splits_for(limits, capacity),
+        decode_chunks_for(limits, capacity, *head_dim),
+    ))
+}
+
+/// The row-tiled shape `(splits, rows_per_threadgroup, simdgroups)` of a cached attention op,
+/// when the op and the policy both admit it: `K = query_rows = new_key_rows` rows from
+/// `rows_mma_min_query_rows` up, a full-rotary head whose width is a whole number of 8-wide MMA
+/// fragments per simdgroup, a key block of whole fragments per simdgroup, eight rows at least when
+/// the query groups do not fill whole 8-row MMA blocks, one tile unit inside the register and
+/// threadgroup memory budgets, and a policy granting the merge and the tree reduce.
+///
+/// `simdgroups` is the schedule's threadgroup width (the Legacy one is [`row_tiled_simdgroups`]),
+/// `selected_rows` a tile height the schedule fixes (`None` sizes it by
+/// [`rows_per_threadgroup_for`]), and `single_split` pins one split as the flash schedule does. A
+/// whole-plane op must be eight operands with no cache and no sink and is always one split.
+/// `None` when `executes` states no attention limits or no `wave_width`.
+#[must_use]
+pub fn row_tiled_shape(
+    executes: &Executes,
+    kind: &BoundOpKind,
+    policy: NumericPolicy,
+    simdgroups: u64,
+    selected_rows: Option<u64>,
+    single_split: bool,
+) -> Option<(u64, u64, u64)> {
+    let limits = &executes.attention?;
+    let wave_width = u64::from(executes.wave_width?);
+    let BoundOpKind::CachedAttention {
+        query_rows,
+        cached_key_rows,
+        new_key_rows,
+        kv_heads,
+        query_groups,
+        head_dim,
+        rotary_dim,
+        planes,
+        attention_sink,
+        operands,
+        ..
+    } = kind
+    else {
+        return None;
+    };
+    let whole = *planes == ScorePlanes::Whole;
+    if whole && (*cached_key_rows != 0 || *attention_sink || operands.len() != 8) {
+        return None;
+    }
+    let block = row_tiled_block(limits, wave_width, *head_dim);
+    let (unit_rows, _) = tile_unit(*query_groups);
+    let requested_rows = selected_rows.unwrap_or(unit_rows);
+    let units = requested_rows.checked_div(unit_rows).unwrap_or(0);
+    let unit_fragments = tile_unit_fragments_for(*query_groups, *head_dim, simdgroups);
+    let requested_fits = selected_rows.is_none()
+        || (units > 0
+            && requested_rows.is_multiple_of(unit_rows)
+            && requested_rows <= *query_rows
+            && units * unit_fragments <= limits.rows_accumulator_fragments
+            && row_tile_bytes(requested_rows, *query_groups, block)
+                <= limits.threadgroup_memory_bytes);
+    let shape_fits = *query_rows == *new_key_rows
+        && *query_rows >= limits.rows_mma_min_query_rows
+        && *query_rows >= unit_rows
+        && requested_fits
+        && rotary_dim == head_dim
+        && head_dim.is_multiple_of(16)
+        && head_dim.is_multiple_of(8 * simdgroups)
+        && (block / 8).is_multiple_of(simdgroups)
+        && unit_fragments <= limits.rows_accumulator_fragments
+        && row_tile_bytes(unit_rows, *query_groups, block) <= limits.threadgroup_memory_bytes;
+    if !merge_and_tree_admitted(policy) || !shape_fits {
+        return None;
+    }
+    let capacity = cached_key_rows + new_key_rows;
+    let rows_per_threadgroup = selected_rows.or_else(|| {
+        rows_per_threadgroup_for(
+            executes,
+            *query_rows,
+            *kv_heads,
+            *query_groups,
+            *head_dim,
+            capacity,
+            simdgroups,
+        )
+    })?;
+    let tiles = query_rows.div_ceil(rows_per_threadgroup);
+    let splits = if single_split || whole {
+        1
+    } else {
+        row_tiled_splits(limits, capacity, *kv_heads, tiles, simdgroups)
+    };
+    Some((splits, rows_per_threadgroup, simdgroups))
 }
