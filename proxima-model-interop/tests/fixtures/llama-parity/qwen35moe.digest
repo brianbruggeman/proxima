@@ -2,7 +2,7 @@ checkpoint=qwen35moe
 architecture=qwen35moe
 kv_layout=SlidingRing
 bind.ops=16294
-bind.ops_sha256=cd7c31a1ed4483148d9c9b511e182cecdccfbe4c03b4a801b2ec1d83e1218292
+bind.ops_sha256=3a56be8ef17167f7488a26801e4c61cf2118f7770ae6e0e5d03b2b20f0d314fe
 bind.logits_root=NodeId(16293)
 bind.hidden_root=Some(NodeId(16288))
 bind.residual_roots=0 sha256=4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945
