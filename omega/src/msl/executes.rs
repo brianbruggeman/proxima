@@ -80,6 +80,10 @@ pub fn executes_for(knobs: &EmitKnobs) -> Executes {
         .with(Form::GatedDeltaNet)
         .with(Form::MoeTopK)
         .with(Form::TopFractionSelect)
+        .with(Form::PartialScalarUnit)
+        .with(Form::FloatDeviceOperands)
+        .with(Form::OutputIdsAtBind)
+        .with(Form::BlocksPairedAtBind)
         .with_reduce(ReduceLimits {
             tree_width: u32::try_from(crate::sized::SIMD_WIDTH).ok(),
             min_fold_len: crate::sized::COOPERATIVE_REDUCE_MIN_LEN,

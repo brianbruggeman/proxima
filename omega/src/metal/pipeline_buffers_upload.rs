@@ -1359,7 +1359,7 @@ pub(super) fn is_page_aligned(pointer: *const c_void, length: usize) -> bool {
 /// exactly once, here, rather than the device buffer staying 4 bytes per
 /// element regardless of `dtype`. `node` names the block input this upload
 /// is for, used only to point an [`EmitError::UnsupportedDType`] at the
-/// right place — [`reject_unsupported_gpu_dtype`] already keeps anything
+/// right place — [`reject_unsupported_gpu_dtype`](crate::block_contract::reject_unsupported_gpu_dtype) already keeps anything
 /// but `Float32`/`Float16` from reaching this call inside [`execute`], so
 /// the new arm below is a totality guard, not a path this driver's own
 /// pipeline can actually hit.

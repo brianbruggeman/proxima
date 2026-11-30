@@ -367,3 +367,409 @@ fn bind_inputs_states_the_top_fraction_threshold_from_the_facts() {
     assert_eq!(with_fact.top_fraction_min_rows, Some(8));
     assert_eq!(without.top_fraction_min_rows, None);
 }
+
+#[derive(Clone, Copy, Debug)]
+enum Planner {
+    #[cfg(all(feature = "metal", target_os = "macos"))]
+    Metal,
+    #[cfg(feature = "wgpu-backend")]
+    Wgsl,
+    #[cfg(feature = "cuda-driver")]
+    Cuda,
+}
+
+struct FrontCase<'a> {
+    label: String,
+    program: &'a [Op],
+    blocks: Vec<QuantizedBlock<'a>>,
+    outputs: Vec<NodeId>,
+    placed: Vec<NodeId>,
+}
+
+fn blocks_with_packed_last<'a, T>(
+    data: &'a [Vec<T>],
+    packed: Option<Codec>,
+    bytes: &'a [u8],
+) -> Vec<QuantizedBlock<'a>>
+where
+    QuantizedBlock<'a>: From<&'a [T]>,
+{
+    let last = data.len().saturating_sub(1);
+    data.iter()
+        .enumerate()
+        .map(|(index, values)| match packed {
+            Some(codec) if index == last => QuantizedBlock::Packed { codec, bytes },
+            _ => QuantizedBlock::from(values.as_slice()),
+        })
+        .collect()
+}
+
+fn expected_elements_of(shape: &[u64]) -> Option<usize> {
+    shape.iter().try_fold(1_usize, |count, extent| {
+        count.checked_mul(usize::try_from(*extent).ok()?)
+    })
+}
+
+// the sequence `plan_metal_blocks` ran before the shared front, with its own block checks
+#[cfg(all(feature = "metal", target_os = "macos"))]
+fn old_metal(case: &FrontCase<'_>, facts: &Executes) -> Result<Vec<proxima_tensor::BoundOp>, String> {
+    use crate::metal::MetalError;
+    let no_formats = LeafFormats::none();
+    let (narrowed, config) = bind_inputs(
+        case.program,
+        (NumericPolicy::default(), None),
+        (true, Some(true)),
+        None,
+        &no_formats,
+        facts,
+    );
+    let contract = |shapes: &proxima_tensor::Shapes| -> Result<(), MetalError> {
+        let block_nodes = proxima_tensor::block_node_ids(&narrowed);
+        if case.blocks.len() != block_nodes.len() {
+            return Err(TensorError::InputCountMismatch {
+                expected: block_nodes.len(),
+                found: case.blocks.len(),
+            }
+            .into());
+        }
+        for (node, block) in block_nodes.iter().zip(case.blocks.iter()) {
+            if case.placed.contains(node) {
+                continue;
+            }
+            let expected = expected_elements_of(shapes.of(*node)).ok_or(
+                MetalError::ResourceOverflow {
+                    field: "input_elements",
+                },
+            )?;
+            let found = block.element_count()?;
+            let partial_group = match block {
+                QuantizedBlock::Packed {
+                    codec: codec @ Codec::Scalar(_),
+                    ..
+                } => usize::from(codec.packed_elements()).saturating_sub(1),
+                _ => 0,
+            };
+            if found < expected || found - expected > partial_group {
+                return Err(TensorError::InputSizeMismatch {
+                    node: *node,
+                    expected,
+                    found,
+                }
+                .into());
+            }
+        }
+        let formats = LeafFormats::from_blocks(&narrowed, &case.blocks);
+        crate::block_contract::validate_bind_inputs(
+            &narrowed,
+            &block_nodes,
+            &formats,
+            &case.outputs,
+            facts,
+        )?;
+        Ok(())
+    };
+    bind_lowered::<MetalError>(
+        &narrowed,
+        &[],
+        &case.blocks,
+        &case.outputs,
+        &config,
+        facts,
+        contract,
+    )
+    .map(|(bound, ..)| bound.resolved)
+    .map_err(|error| crate::metal::refuse_unrenderable(error, &narrowed, &case.blocks).to_string())
+}
+
+// the sequence `plan_wgpu_blocks` ran before the shared front, with its own block check
+#[cfg(feature = "wgpu-backend")]
+fn old_wgsl(case: &FrontCase<'_>, facts: &Executes) -> Result<Vec<proxima_tensor::BoundOp>, String> {
+    use crate::wgpu_driver::WgpuError;
+    let no_formats = LeafFormats::none();
+    let (narrowed, config) = bind_inputs(
+        case.program,
+        (NumericPolicy::default(), None),
+        (true, None),
+        None,
+        &no_formats,
+        facts,
+    );
+    let contract = |shapes: &proxima_tensor::Shapes| -> Result<(), WgpuError> {
+        let block_nodes = proxima_tensor::block_node_ids(&narrowed);
+        if case.blocks.len() != block_nodes.len() {
+            return Err(TensorError::InputCountMismatch {
+                expected: block_nodes.len(),
+                found: case.blocks.len(),
+            }
+            .into());
+        }
+        for (node, block) in block_nodes.iter().zip(case.blocks.iter()) {
+            let expected =
+                expected_elements_of(shapes.of(*node)).ok_or(WgpuError::ResourceOverflow)?;
+            let found = block.element_count()?;
+            if found != expected {
+                return Err(TensorError::InputSizeMismatch {
+                    node: *node,
+                    expected,
+                    found,
+                }
+                .into());
+            }
+        }
+        Ok(())
+    };
+    bind_lowered::<WgpuError>(
+        &narrowed,
+        &[],
+        &case.blocks,
+        &case.outputs,
+        &config,
+        facts,
+        contract,
+    )
+    .map(|(bound, ..)| bound.resolved)
+    .map_err(|error| error.to_string())
+}
+
+// the sequence `plan_cuda_blocks` ran before the shared front, for a configured plan
+#[cfg(feature = "cuda-driver")]
+fn old_cuda(case: &FrontCase<'_>, facts: &Executes) -> Result<Vec<proxima_tensor::BoundOp>, String> {
+    use crate::cuda_driver::CudaDriverError;
+    let no_formats = LeafFormats::none();
+    let (narrowed, config) = bind_inputs(
+        case.program,
+        (NumericPolicy::default(), None),
+        (true, None),
+        None,
+        &no_formats,
+        facts,
+    );
+    let contract = |shapes: &proxima_tensor::Shapes| -> Result<(), CudaDriverError> {
+        let block_nodes = proxima_tensor::block_node_ids(&narrowed);
+        for (node, block) in block_nodes.iter().zip(&case.blocks) {
+            let expected = expected_elements_of(shapes.of(*node))
+                .ok_or(CudaDriverError::ResourceOverflow)?;
+            let found = block
+                .element_count()
+                .map_err(|_| CudaDriverError::InputContractChanged {
+                    node: NodeId(0),
+                    reason: "malformed packed input",
+                })?;
+            if found != expected {
+                return Err(CudaDriverError::InputContractChanged {
+                    node: *node,
+                    reason: "element count does not match the planned shape",
+                });
+            }
+        }
+        Ok(())
+    };
+    bind_lowered::<CudaDriverError>(
+        &narrowed,
+        &[],
+        &case.blocks,
+        &case.outputs,
+        &config,
+        facts,
+        contract,
+    )
+    .map(|(bound, ..)| bound.resolved)
+    .map_err(|error| error.to_string())
+}
+
+fn new_front(
+    planner: Planner,
+    case: &FrontCase<'_>,
+    facts: &Executes,
+) -> Result<Vec<proxima_tensor::BoundOp>, String> {
+    let fuse_cached = match planner {
+        #[cfg(all(feature = "metal", target_os = "macos"))]
+        Planner::Metal => Some(true),
+        #[cfg(any(feature = "wgpu-backend", feature = "cuda-driver"))]
+        #[allow(unreachable_patterns)] // the arms present depend on the compiled drivers
+        _ => None,
+    };
+    let lowered = super::lower_for(
+        case.program,
+        &[],
+        &case.blocks,
+        &case.outputs,
+        (NumericPolicy::default(), None),
+        (true, fuse_cached),
+        None,
+        Some(&case.placed),
+        facts,
+    );
+    let ops = lowered.map(|(_, (bound, ..))| bound.resolved);
+    match planner {
+        #[cfg(all(feature = "metal", target_os = "macos"))]
+        Planner::Metal => ops.map_err(|error| {
+            crate::metal::refuse_unrenderable(error.into(), case.program, &case.blocks).to_string()
+        }),
+        #[cfg(feature = "wgpu-backend")]
+        Planner::Wgsl => ops.map_err(|error| crate::wgpu_driver::WgpuError::from(error).to_string()),
+        #[cfg(feature = "cuda-driver")]
+        Planner::Cuda => {
+            ops.map_err(|error| crate::cuda_driver::CudaDriverError::from(error).to_string())
+        }
+    }
+}
+
+#[test]
+fn the_shared_front_lowers_exactly_as_each_planner_did() {
+    let dtype = Codec::default()
+        .to_dtype()
+        .expect("the default format is a scalar");
+    let mut skipped: Vec<String> = Vec::new();
+    let mut planners: Vec<(Planner, &str, Executes)> = Vec::new();
+    #[cfg(all(feature = "metal", target_os = "macos"))]
+    planners.extend([(
+        Planner::Metal,
+        "metal",
+        crate::msl::executes_for(&crate::msl::EmitKnobs::default()),
+    )]);
+    #[cfg(not(all(feature = "metal", target_os = "macos")))]
+    skipped.push("metal: not compiled for this target".into());
+    #[cfg(feature = "wgpu-backend")]
+    match crate::wgpu_driver::probe_adapter() {
+        Ok((_, caps)) => planners.push((
+            Planner::Wgsl,
+            "wgsl",
+            crate::wgpu_driver::executes_for_caps(&caps),
+        )),
+        Err(error) => skipped.push(format!("wgsl: no adapter ({error})")),
+    }
+    #[cfg(not(feature = "wgpu-backend"))]
+    skipped.push("wgsl: wgpu-backend not compiled".into());
+    #[cfg(feature = "cuda-driver")]
+    {
+        planners.push((
+            Planner::Cuda,
+            "cuda grant",
+            crate::cuda::executes(&crate::cuda::target::Target::CUDA),
+        ));
+        skipped.push("cuda: compared on the target grant, no runtime opened".into());
+    }
+    #[cfg(not(feature = "cuda-driver"))]
+    skipped.push("cuda: cuda-driver not compiled".into());
+
+    let mut compared = 0usize;
+    let mut refused = 0usize;
+    for fixture in fixtures(dtype).expect("fixtures build") {
+        if let Some(codec) = fixture.packed {
+            let two_level = matches!(codec, Codec::Block(layout) if layout.sub.is_some());
+            if !two_level {
+                continue;
+            }
+            println!("packed fixture: {}", fixture.name);
+        }
+        let shapes = infer(&fixture.program, &[]).expect("fixture infers");
+        let inputs: Vec<Vec<_>> = fixture
+            .program
+            .iter()
+            .enumerate()
+            .filter(|(_, op)| matches!(op, Op::Input { .. }))
+            .map(|(position, _)| {
+                vec![0.0; shapes.of(NodeId(position as u32)).iter().product::<u64>() as usize]
+            })
+            .collect();
+        let packed_len = fixture
+            .packed
+            .zip(inputs.last())
+            .and_then(|(codec, last)| codec.packed_len(last.len()))
+            .unwrap_or(0);
+        let packed = vec![0u8; packed_len];
+        let first = NodeId(
+            fixture
+                .program
+                .iter()
+                .position(|op| matches!(op, Op::Input { .. }))
+                .expect("fixture has an input") as u32,
+        );
+        let mut truncated = inputs.clone();
+        if let Some(head) = truncated.first_mut() {
+            head.pop();
+        }
+        let case_of = |label: &str, blocks, outputs, placed| FrontCase {
+            label: format!("{} / {label}", fixture.name),
+            program: &fixture.program,
+            blocks,
+            outputs,
+            placed,
+        };
+        let whole = blocks_with_packed_last(&inputs, fixture.packed, &packed);
+        let clipped = blocks_with_packed_last(&truncated, fixture.packed, &packed);
+        let mut cases = vec![case_of("well formed", whole.clone(), Vec::new(), Vec::new())];
+        if fixture.name == "dense" {
+            let mut short = whole.clone();
+            short.pop();
+            cases.push(case_of("block count mismatch", short, Vec::new(), Vec::new()));
+            cases.push(case_of(
+                "wrong element count",
+                clipped.clone(),
+                Vec::new(),
+                Vec::new(),
+            ));
+            cases.push(case_of(
+                "unknown output",
+                whole.clone(),
+                vec![NodeId(999)],
+                Vec::new(),
+            ));
+            cases.push(case_of(
+                "placed input",
+                clipped.clone(),
+                Vec::new(),
+                vec![first],
+            ));
+        }
+        for case in &cases {
+            for (planner, name, facts) in &planners {
+                let own = FrontCase {
+                    label: case.label.clone(),
+                    program: case.program,
+                    blocks: case.blocks.clone(),
+                    outputs: case.outputs.clone(),
+                    placed: match planner {
+                        #[cfg(all(feature = "metal", target_os = "macos"))]
+                        Planner::Metal => case.placed.clone(),
+                        #[cfg(any(feature = "wgpu-backend", feature = "cuda-driver"))]
+                        #[allow(unreachable_patterns)] // the arms present depend on the compiled drivers
+                        _ => Vec::new(),
+                    },
+                };
+                let old = match planner {
+                    #[cfg(all(feature = "metal", target_os = "macos"))]
+                    Planner::Metal => old_metal(&own, facts),
+                    #[cfg(feature = "wgpu-backend")]
+                    Planner::Wgsl => old_wgsl(&own, facts),
+                    #[cfg(feature = "cuda-driver")]
+                    Planner::Cuda => old_cuda(&own, facts),
+                };
+                let new = new_front(*planner, &own, facts);
+                match (&old, &new) {
+                    (Ok(old_ops), Ok(new_ops)) => {
+                        assert_eq!(old_ops, new_ops, "{name} / {}: bound ops", own.label);
+                    }
+                    (Err(old_error), Err(new_error)) => {
+                        assert_eq!(old_error, new_error, "{name} / {}: refusal", own.label);
+                        refused += 1;
+                    }
+                    _ => panic!(
+                        "{name} / {}: old {:?} vs new {:?}",
+                        own.label,
+                        old.as_ref().map(|_| "ok"),
+                        new.as_ref().map(|_| "ok")
+                    ),
+                }
+                compared += 1;
+            }
+        }
+    }
+    println!(
+        "compared {compared} cases ({refused} refusals) over {} planners",
+        planners.len()
+    );
+    println!("skipped: {skipped:?}");
+    assert!(compared > 0, "no case compared anything");
+}

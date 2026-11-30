@@ -1,5 +1,6 @@
 use super::*;
 use crate::bind_plan::Bound;
+use crate::block_contract::validate_bind_inputs;
 use crate::sized::SIMD_WIDTH;
 
 /// Everything [`execute`] needs before touching a device — the same
@@ -63,73 +64,6 @@ pub(super) fn block_byte_len(block: &QuantizedBlock<'_>) -> usize {
     }
 }
 
-/// The Metal checks the shared bind runs between shape inference and the bind itself, in the
-/// order the driver always ran them: the node/block pairing, the dtype gate, then the output
-/// ids. `program` is the narrowed program the entry binds.
-pub(crate) fn check_block_contract(
-    program: &[Op],
-    blocks: &[QuantizedBlock<'_>],
-    placed_input_nodes: &[NodeId],
-    outputs: &[NodeId],
-    shapes: &Shapes,
-) -> Result<(), MetalError> {
-    // ROW 327: `block_nodes[i]` is the ONLY node `blocks[i]` may be
-    // attributed to -- this crate's positional contract, identical to
-    // `proxima_tensor::cpu::evaluate`'s (see `execute`'s own doc). Every
-    // classification below (the operand format stamped at bind, the dtype gate, per-node
-    // shape) reads off this ONE pairing; validating it here, before any of
-    // them run, is what stops a caller's node/block order mismatch from
-    // surfacing as an unrelated downstream rejection -- a Q6_K block bound
-    // to the wrong node used to reach `reject_unsupported_gpu_dtype`
-    // (`NotLowerable`, no mention of block order) instead of the precise,
-    // node-carrying `InputCountMismatch`/`InputSizeMismatch` below. A
-    // same-shape swap between two quantized nodes is still undetectable
-    // from bytes alone -- callers with more than one packed input should
-    // bind by name via [`plan_named`]/[`resolve_named_blocks`], which
-    // resolves this pairing from `Op::name` instead of argument order.
-    let block_nodes = block_node_ids(program);
-    if blocks.len() != block_nodes.len() {
-        return Err(TensorError::InputCountMismatch {
-            expected: block_nodes.len(),
-            found: blocks.len(),
-        }
-        .into());
-    }
-    for (node, block) in block_nodes.iter().zip(blocks.iter()) {
-        if placed_input_nodes.iter().any(|placed| placed == node) {
-            continue;
-        }
-        let expected = shapes.of(*node).iter().try_fold(1_usize, |count, extent| {
-            usize::try_from(*extent)
-                .ok()
-                .and_then(|extent| count.checked_mul(extent))
-                .ok_or(MetalError::ResourceOverflow {
-                    field: "input_elements",
-                })
-        })?;
-        let found = block.element_count()?;
-        let partial_group = match block {
-            QuantizedBlock::Packed {
-                codec: codec @ Codec::Scalar(_),
-                ..
-            } => usize::from(codec.packed_elements()).saturating_sub(1),
-            _ => 0,
-        };
-        // a scalar stream's last storage unit may hold fewer codes than it has room for
-        if found < expected || found - expected > partial_group {
-            return Err(TensorError::InputSizeMismatch {
-                node: *node,
-                expected,
-                found,
-            }
-            .into());
-        }
-    }
-
-    let formats = LeafFormats::from_blocks(program, blocks);
-    validate_bind_inputs(program, &block_nodes, &formats, outputs)
-}
-
 /// The Metal error for a bind failure out of the shared stage: a refused packed format is named
 /// with the format the blocks declared ([`bind_refusal`]), anything else passes through.
 pub(crate) fn refuse_unrenderable(
@@ -143,38 +77,6 @@ pub(crate) fn refuse_unrenderable(
         }
         other => other,
     }
-}
-
-/// The dtype gate and the output-id check: what must hold of the leaf formats and the requested
-/// outputs before a bind, shared by the first plan (inside the entry's shared bind) and a rebind.
-fn validate_bind_inputs(
-    program: &[Op],
-    block_nodes: &[NodeId],
-    formats: &LeafFormats,
-    outputs: &[NodeId],
-) -> Result<(), MetalError> {
-    // every packed codec's declared dtype is the "these are bytes" marker
-    // `reject_unsupported_gpu_dtype`'s own doc already claims as its
-    // exemption's rationale, and the set is exactly the codecs
-    // `LeafFormats::from_blocks` declares: a packed block with no Metal
-    // decoder is refused at bind (`UnsupportedPackedCodec`, via `bind_refusal`), so it never
-    // reaches a kernel as if it were `f32`. Reads the leaf formats' own entries rather than
-    // re-zipping `block_nodes` against `blocks`, so this set cannot disagree with them.
-    let packed_operand_nodes: BTreeSet<NodeId> = block_nodes
-        .iter()
-        .copied()
-        .filter(|node| formats.get(*node).is_some())
-        .collect();
-    reject_unsupported_gpu_dtype(program, &packed_operand_nodes)?;
-    if program.is_empty() {
-        return Err(TensorError::Empty.into());
-    }
-    for output in outputs {
-        if output.0 as usize >= program.len() {
-            return Err(TensorError::UnknownOutput(*output).into());
-        }
-    }
-    Ok(())
 }
 
 /// The rebind half: validates, binds again against the Metal facts and schedules. [`Plan::refit_symbols`]
@@ -193,7 +95,7 @@ fn prepare_bound(
 ) -> Result<Prepared, MetalError> {
     #[cfg(feature = "instrument")]
     let validate_started = read_ticks();
-    validate_bind_inputs(program, &block_nodes, &formats, outputs)?;
+    validate_bind_inputs(program, &block_nodes, &formats, outputs, &context.facts)?;
     let root = program
         .len()
         .checked_sub(1)
@@ -540,47 +442,10 @@ pub(super) fn live_block_inputs(
         .collect()
 }
 
-// mirrors `proxima_tensor::cpu::reject_non_float32`'s exemption (a gather's
-// `indices` node is the one deliberate exception, since an index value is
-// an exact integer carried as f32 regardless of its own declared dtype) but
-// this driver's own dtype ceiling is wider than the CPU oracle's: `Float32`
-// or `Float16` may reach a device buffer, since `msl.rs` now emits a
-// `half`-typed kernel for a `Float16` node instead of assuming `float`
-// unconditionally (see `msl.rs`'s own dtype doc). A `BFloat16` node clears
-// this gate only via the `packed_nodes` exemption below (it is never a bare
-// `Float32`/`Float16` node itself) -- the bind's
-// `LeafFormats::from_blocks` stamps every `BFloat16` block-input node into that set. Any other dtype is still
-// rejected exactly as before.
-pub(super) fn reject_unsupported_gpu_dtype(
-    program: &[Op],
-    packed_nodes: &BTreeSet<NodeId>,
-) -> Result<(), TensorError> {
-    let index_nodes = index_node_ids(program);
-    for (position, expr) in program.iter().enumerate() {
-        let node = NodeId(position as u32);
-        // a gather's indices are exempt (see this function's doc); so is a
-        // packed quantized weight, whose declared dtype is the marker for
-        // "these are bytes" and never the element type the kernel computes
-        // in — the same exemption `cpu::reject_non_float32` makes via
-        // `is_quantized_matmul_operand`.
-        if index_nodes.contains(&node) || packed_nodes.contains(&node) {
-            continue;
-        }
-        if !is_gpu_float(expr.dtype()) {
-            return Err(TensorError::NotLowerable {
-                node,
-                reason: "metal execution supports float32 or float16 in v1, \
-                         except for a gather's indices",
-            });
-        }
-    }
-    Ok(())
-}
-
 /// The dtype `node`'s own device buffer marshals as: `Float32` when `node`
 /// is a gather's `indices` (an index value is an exact integer carried as
 /// f32 regardless of its own declared dtype — see
-/// [`reject_unsupported_gpu_dtype`]'s doc), otherwise `node`'s own declared
+/// `reject_unsupported_gpu_dtype`'s doc), otherwise `node`'s own declared
 /// dtype straight off the program. `BoundOp::dtype` already carries this
 /// same value for a computed node (it is built from the identical `Op`),
 /// so callers that already have a `BoundOp` in hand read `bound.dtype`
@@ -2058,13 +1923,6 @@ pub(super) fn device_element_bytes(dtype: DType) -> usize {
         Some("half") => size_of::<u16>(),
         Some(_) => size_of::<f32>(),
         None => dtype.size_bytes(),
-    }
-}
-
-fn is_gpu_float(dtype: DType) -> bool {
-    match dtype {
-        DType::Layout(layout) => layout.exponent_bits > 0 && layout.width() <= 32,
-        DType::Bool => false,
     }
 }
 

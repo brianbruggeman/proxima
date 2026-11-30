@@ -63,6 +63,21 @@ pub enum Form {
     /// executor ([`Executes::CPU`]) grants it; a rendered backend extends [`FormSet::BASE`], which
     /// does not, so an intersection with one never admits a decoded-only format.
     DecodedOperands,
+    /// A scalar-coded stream may hand the block contract fewer codes than its last storage unit
+    /// has room for, so the element count it reports can exceed the node's by less than one
+    /// unit. A backend that uploads whole storage units grants it; one that does not reads the
+    /// exact count.
+    PartialScalarUnit,
+    /// The device buffers hold only float operands of at most 32 bits, so the block contract
+    /// refuses any other node dtype unless it is a gather's index or a packed operand.
+    FloatDeviceOperands,
+    /// The block contract refuses a requested output that names no node before the bind runs. A
+    /// backend without it binds such a program and refuses the output at its own plan stage.
+    OutputIdsAtBind,
+    /// The block contract refuses a block count that differs from the program's input-node count
+    /// before the bind runs. A backend without it pairs the blocks it was given with the leading
+    /// input nodes and refuses a missing block at its own plan stage.
+    BlocksPairedAtBind,
 }
 
 impl Form {

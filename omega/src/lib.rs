@@ -58,6 +58,8 @@ pub mod backend {
 #[cfg(feature = "alloc")]
 pub mod bind_plan;
 #[cfg(feature = "std")]
+pub mod block_contract;
+#[cfg(feature = "std")]
 pub mod config;
 #[cfg(all(feature = "coreml-lane", target_os = "macos"))]
 pub mod coreml;

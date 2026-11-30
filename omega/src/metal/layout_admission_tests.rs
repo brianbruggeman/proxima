@@ -8,9 +8,10 @@ use proxima_tensor::{
 
 use super::configured::prospective_input_capacity;
 use super::pipeline_buffers_upload::allocation_capacity;
-use super::prepare_uniforms_pack::{device_element_bytes, reject_unsupported_gpu_dtype};
+use super::prepare_uniforms_pack::device_element_bytes;
 use super::{MetalError, bind_refusal};
-use crate::msl::emit;
+use crate::block_contract::reject_unsupported_gpu_dtype;
+use crate::msl::{emit, executes};
 use proxima_tensor::bind::LeafFormats;
 use proxima_tensor::cpu::QuantizedBlock;
 
@@ -123,7 +124,7 @@ fn expected_token(layout: &FloatLayout) -> &'static str {
 async fn float_layout_admit_planner_accepts_layout_operand_and_output(#[case] layout: FloatLayout) {
     let program = negate_program(DType::Layout(layout));
 
-    reject_unsupported_gpu_dtype(&program, &BTreeSet::new())
+    reject_unsupported_gpu_dtype(&program, &BTreeSet::new(), &executes())
         .expect("a float layout is admitted as operand and output");
 
     let source = emitted_source(&program);
@@ -142,7 +143,7 @@ async fn float_layout_admit_planner_accepts_layout_operand_and_output(#[case] la
 fn float_layout_admit_rejects_float64() {
     let program = negate_program(DType::FLOAT64);
 
-    let rejection = reject_unsupported_gpu_dtype(&program, &BTreeSet::new());
+    let rejection = reject_unsupported_gpu_dtype(&program, &BTreeSet::new(), &executes());
 
     assert!(
         matches!(rejection, Err(TensorError::NotLowerable { .. })),
@@ -154,7 +155,7 @@ fn float_layout_admit_rejects_float64() {
 fn float_layout_admit_rejects_int128_operand() {
     let program = negate_program(DType::INT128);
 
-    let rejection = reject_unsupported_gpu_dtype(&program, &BTreeSet::new());
+    let rejection = reject_unsupported_gpu_dtype(&program, &BTreeSet::new(), &executes());
 
     assert!(
         matches!(rejection, Err(TensorError::NotLowerable { .. })),
@@ -166,12 +167,12 @@ fn float_layout_admit_rejects_int128_operand() {
 fn float_layout_admit_keeps_gather_index_exemption() {
     let program = gathered_program(DType::Layout(E4M3_FROM_FIELDS), DType::INT32);
 
-    reject_unsupported_gpu_dtype(&program, &BTreeSet::new())
+    reject_unsupported_gpu_dtype(&program, &BTreeSet::new(), &executes())
         .expect("a gather's Int32 indices stay exempt");
 
     let not_an_index = negate_program(DType::INT32);
     assert!(
-        reject_unsupported_gpu_dtype(&not_an_index, &BTreeSet::new()).is_err(),
+        reject_unsupported_gpu_dtype(&not_an_index, &BTreeSet::new(), &executes()).is_err(),
         "Int32 as a non-index operand stays rejected"
     );
 }

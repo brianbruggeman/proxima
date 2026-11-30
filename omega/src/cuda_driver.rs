@@ -34,7 +34,7 @@ use proxima_core::kv_carry::{
 use proxima_primitives::sync::blocking::Mutex;
 
 use crate::bind_plan::{
-    BindConfig, Bound, bind_and_lower, bind_inputs, bind_lowered, configured_policy, finish_bound,
+    BindConfig, Bound, bind_and_lower, configured_policy, finish_bound, lower_for,
 };
 use crate::config::{ResourceConstraints, RuntimeConfig};
 use crate::cuda::target::Target;
@@ -820,41 +820,6 @@ impl<'config> PlanPolicy<'config> {
     }
 }
 
-/// The one probe-free bind sequence CUDA and HIP plan through: [`bind_lowered`] under the
-/// runtime's `facts`. `plan_cuda_blocks` (the entry and the public planners) and
-/// [`probe_bound_graph`] both call it.
-#[allow(clippy::too_many_arguments)] // one context per argument; a bundle would be a type that only relocates them
-pub(crate) fn bind_cuda_lowered(
-    facts: &Executes,
-    program: &[Op],
-    symbols: &[u64],
-    blocks: &[QuantizedBlock<'_>],
-    outputs: &[NodeId],
-    numeric_policy: NumericPolicy,
-    activation_storage: Option<NumericFormat>,
-    allow_fusion: bool,
-    check_shapes: impl FnOnce(&Shapes) -> Result<(), CudaDriverError>,
-) -> Result<(Bound, Shapes, Vec<NodeId>, LeafFormats), CudaDriverError> {
-    let no_formats = LeafFormats::none();
-    let (narrowed, bind_config) = bind_inputs(
-        program,
-        (numeric_policy, None),
-        (allow_fusion, None),
-        activation_storage,
-        &no_formats,
-        facts,
-    );
-    bind_lowered(
-        &narrowed,
-        symbols,
-        blocks,
-        outputs,
-        &bind_config,
-        facts,
-        check_shapes,
-    )
-}
-
 impl<R: GpuRuntime> CudaF32Arena<R>
 where
     CudaDriverError: From<R::Error> + From<R::BuildError>,
@@ -1539,7 +1504,7 @@ where
     }
 
     /// Validates a program the entry already bound and lowered under this runtime's grant
-    /// ([`bind_cuda_lowered`]), then emits, packs and assembles the plan: the driver only renders
+    /// ([`lower_for`]), then emits, packs and assembles the plan: the driver only renders
     /// and runs.
     pub(crate) fn plan_lowered(
         &self,
@@ -2473,46 +2438,19 @@ pub fn probe_bound_graph(
             reason: "named input resolution failed",
         })?;
     let grant = plan_grant();
-    let (bound, ..) = bind_cuda_lowered(
-        &grant,
+    let (_, (bound, ..)) = lower_for(
         program,
         symbols,
         &blocks,
         outputs,
-        numeric_policy,
+        (numeric_policy, None),
+        (true, None),
         activation_storage,
-        true,
-        |_| Ok(()),
+        None,
+        &grant,
     )?;
     validate_resolved(&bound.resolved, bound.policy, &grant)?;
     Ok(bound.resolved)
-}
-
-pub(crate) fn check_planned_block_shapes(
-    configured: bool,
-    block_nodes: &[NodeId],
-    blocks: &[QuantizedBlock<'_>],
-    shapes: &Shapes,
-) -> Result<(), CudaDriverError> {
-    if !configured {
-        return Ok(());
-    }
-    for (node, block) in block_nodes.iter().zip(blocks) {
-        let expected = shapes.of(*node).iter().try_fold(1_usize, |count, extent| {
-            count
-                .checked_mul(
-                    usize::try_from(*extent).map_err(|_| CudaDriverError::ResourceOverflow)?,
-                )
-                .ok_or(CudaDriverError::ResourceOverflow)
-        })?;
-        if cuda_input_contract(block)?.2 != expected {
-            return Err(CudaDriverError::InputContractChanged {
-                node: *node,
-                reason: "element count does not match the planned shape",
-            });
-        }
-    }
-    Ok(())
 }
 
 fn validate_resolved(
@@ -8214,10 +8152,9 @@ mod bind_lowered_tests {
     };
 
     use super::{
-        BindConfig, Codec, CudaDriverError, LeafFormats, bind_and_lower, bind_cuda_lowered,
-        bind_lowered,
+        BindConfig, Codec, CudaDriverError, LeafFormats, bind_and_lower, lower_for,
     };
-    use crate::bind_plan::bind_plan;
+    use crate::bind_plan::{bind_lowered, bind_plan};
     use crate::cuda::{executes, target::Target};
 
     const PACKED_WEIGHT_ELEMENTS: usize = 256;
@@ -8400,16 +8337,16 @@ mod bind_lowered_tests {
                             "{name} {codec:?} under {policy:?}"
                         );
                         assert_eq!(bound.operand_dtypes, inline.operand_dtypes, "{name} dtypes");
-                        let (entry, ..) = bind_cuda_lowered(
-                            &facts,
+                        let (_, (entry, ..)) = lower_for(
                             program,
                             &[],
                             &blocks,
                             &[],
-                            policy,
+                            (policy, None),
+                            (true, None),
                             None,
-                            true,
-                            |_| Ok(()),
+                            None,
+                            &facts,
                         )
                         .expect("entry sequence succeeds where the shared stage did");
                         assert_eq!(

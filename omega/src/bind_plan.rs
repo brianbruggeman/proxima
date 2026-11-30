@@ -22,6 +22,8 @@ use proxima_tensor::{
 use proxima_tensor::{QuantizedBlock, infer};
 
 #[cfg(feature = "std")]
+use crate::block_contract::{BlockContractError, check_block_contract};
+#[cfg(feature = "std")]
 use crate::config::DenseMmaInputLayout;
 use crate::lowering::{Codec, OperandDtypes, bound_operand_dtypes};
 #[cfg(feature = "std")]
@@ -434,6 +436,59 @@ pub fn bind_lowered<E: From<TensorError>>(
     };
     let bound = bind_and_lower(program, &shapes, &effective, &bind_config, facts)?;
     Ok((bound, shapes, effective, leaf_formats))
+}
+
+/// What [`bind_lowered`] returns: the lowered [`Bound`], the inferred shapes, the effective
+/// outputs and the leaf formats the bind stamped.
+#[cfg(feature = "std")]
+pub type Lowered = (Bound, Shapes, Vec<NodeId>, LeafFormats);
+
+/// The one front every GPU planner lowers through, under the `facts` the planner read once from
+/// [`device_facts`](crate::backend::device_facts) (or its probe): [`bind_inputs`] narrows the
+/// program and states the bind config, then [`bind_lowered`] infers, runs the one
+/// [`check_block_contract`](crate::block_contract::check_block_contract), binds and lowers.
+/// `placed_inputs` is the set of nodes bound from placements, or `None` for a plan that does not
+/// check its blocks against the shapes. What a backend accepts beyond the exact contract is
+/// stated by `facts`. The planner then only renders and runs.
+///
+/// # Errors
+/// [`BlockContractError`](crate::block_contract::BlockContractError): the block contract, or
+/// [`TensorError`] from inference and the bind.
+#[cfg(feature = "std")]
+#[allow(clippy::too_many_arguments)] // one context per argument; a bundle would be a type that only relocates them
+pub(crate) fn lower_for<'program>(
+    program: &'program [Op],
+    symbols: &[u64],
+    blocks: &[QuantizedBlock<'_>],
+    outputs: &[NodeId],
+    policy: (NumericPolicy, Option<DenseMmaInputLayout>),
+    fusion: (bool, Option<bool>),
+    activation_storage: Option<Codec>,
+    placed_inputs: Option<&[NodeId]>,
+    facts: &Executes,
+) -> Result<(Cow<'program, [Op]>, Lowered), BlockContractError> {
+    let no_formats = LeafFormats::none();
+    let (narrowed, bind_config) = bind_inputs(
+        program,
+        policy,
+        fusion,
+        activation_storage,
+        &no_formats,
+        facts,
+    );
+    let lowered = bind_lowered(
+        &narrowed,
+        symbols,
+        blocks,
+        outputs,
+        &bind_config,
+        facts,
+        |shapes| match placed_inputs {
+            Some(placed) => check_block_contract(&narrowed, blocks, placed, outputs, shapes, facts),
+            None => Ok(()),
+        },
+    )?;
+    Ok((narrowed, lowered))
 }
 
 /// The back half of [`bind_lowered`]: [`bind_plan`] against `facts`, then

@@ -47,7 +47,7 @@ use proxima_numeric::{DType, NumericPolicy};
 use proxima_telemetry::counter;
 use proxima_telemetry::metric::Counter;
 use proxima_tensor::{
-    BoundOp, BoundOpKind, Evaluated, Executes, Keep, Lookup, NodeId, Op, QuantizedBlock,
+    BoundOp, BoundOpKind, Evaluated, Executes, Form, Keep, Lookup, NodeId, Op, QuantizedBlock,
     ReduceLimits, Shapes, TensorError, resolve_named_blocks,
 };
 
@@ -233,7 +233,7 @@ pub struct WgpuPlan {
 /// `crate::bind_plan::bind_plan` binds with it, so no form-gated fusion runs.
 #[must_use]
 pub fn executes() -> Executes {
-    Executes::BASE
+    Executes::BASE.with(Form::BlocksPairedAtBind)
 }
 
 /// [`executes`] with the reduce facts of an acquired device: the tree width the adapter
@@ -440,43 +440,6 @@ pub fn plan_with_policy(
     numeric_policy: NumericPolicy,
 ) -> Result<WgpuPlan, WgpuError> {
     crate::backend::plan_wgpu_blocks(program, symbols, blocks, outputs, numeric_policy, None)
-}
-
-// ROW 327 (mirrors `crate::metal::prepare`'s own fix): `block_nodes[i]`
-// is the ONLY node `blocks[i]` may be attributed to -- this crate's
-// positional contract, identical to `crate::metal::execute`'s own doc.
-// Validating that pairing BEFORE the bind stamps each block's format
-// (`LeafFormats::from_blocks`) is what stops a caller's node/block order
-// mismatch from surfacing as an unrelated downstream rejection
-// (`WgpuError::UnsupportedBlock` naming the wrong node) instead of the
-// precise, node-carrying `InputCountMismatch`/`InputSizeMismatch`.
-pub(crate) fn check_block_contract(
-    program: &[Op],
-    blocks: &[QuantizedBlock<'_>],
-    shapes: &Shapes,
-) -> Result<(), WgpuError> {
-    let block_nodes = block_node_ids(program);
-    if blocks.len() != block_nodes.len() {
-        return Err(TensorError::InputCountMismatch {
-            expected: block_nodes.len(),
-            found: blocks.len(),
-        }
-        .into());
-    }
-    for (node, block) in block_nodes.iter().zip(blocks.iter()) {
-        let expected = usize::try_from(checked_elements(shapes.of(*node))?)
-            .map_err(|_| WgpuError::ResourceOverflow)?;
-        let found = block.element_count()?;
-        if found != expected {
-            return Err(TensorError::InputSizeMismatch {
-                node: *node,
-                expected,
-                found,
-            }
-            .into());
-        }
-    }
-    Ok(())
 }
 
 pub(crate) fn plan_lowered(

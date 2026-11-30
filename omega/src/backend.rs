@@ -92,21 +92,19 @@ use proxima_tensor::cpu::CpuStepPlan;
 use proxima_tensor::cpu::ExpertSource;
 use proxima_tensor::{Evaluated, Executes, NodeId, Op, QuantizedBlock, TensorError};
 
-#[cfg(any(feature = "wgpu-backend", all(feature = "metal", target_os = "macos")))]
-use crate::bind_plan::{bind_inputs, bind_lowered};
+#[cfg(any(
+    feature = "wgpu-backend",
+    feature = "cuda-driver",
+    all(feature = "metal", target_os = "macos")
+))]
+use crate::bind_plan::lower_for;
 #[cfg(feature = "cpu")]
 use crate::{
     cpu_step::{cpu_step_binder, cpu_step_plan},
     lowering::Codec,
 };
-#[cfg(any(
-    feature = "cpu",
-    feature = "wgpu-backend",
-    all(feature = "metal", target_os = "macos")
-))]
+#[cfg(feature = "cpu")]
 use proxima_tensor::bind::LeafFormats;
-#[cfg(feature = "cuda-driver")]
-use proxima_tensor::block_node_ids;
 #[cfg(feature = "cpu")]
 use proxima_tensor::config::TensorExecutionConfig;
 #[cfg(feature = "cpu")]
@@ -120,7 +118,7 @@ use proxima_tensor::{BoundOp, Shapes};
 
 #[cfg(feature = "cuda-driver")]
 use crate::cuda_driver::{
-    CudaDriver, CudaDriverError, PlanPolicy, bind_cuda_lowered, check_planned_block_shapes,
+    CudaDriver, CudaDriverError, PlanPolicy,
 };
 #[cfg(feature = "cuda-driver")]
 use crate::derived_quantize::validate_storage;
@@ -414,7 +412,7 @@ impl GpuDriver {
 }
 
 /// The device facts `driver` binds and lowers under: the one supply every planner and probe
-/// reads, so bind runs on the facts the driver's own planner would pass to [`bind_lowered`].
+/// reads, so bind runs on the facts the driver's own planner would pass to `lower_for`.
 /// Metal reads `config.emit` (`None` reads the ambient knobs), WGSL probes the adapter for its
 /// caps, CUDA and HIP read the opened runtime's grant (CUDA's carries the probed
 /// multiprocessors, HIP's the resolved wave).
@@ -2450,34 +2448,18 @@ pub(crate) fn plan_metal_blocks(
     emit_knobs: crate::EmitKnobs,
     rebind: metal::RebindContext,
 ) -> Result<metal::Plan, MetalError> {
-    let facts = rebind.facts;
-    let no_formats = LeafFormats::none();
-    let (narrowed, bind_config) = bind_inputs(
+    let (narrowed, lowered) = lower_for(
         program,
-        (rebind.numeric_policy, None),
-        (rebind.allow_fusion, Some(rebind.fuse_cached_attention)),
-        None,
-        &no_formats,
-        &facts,
-    );
-    let lowered = bind_lowered::<MetalError>(
-        &narrowed,
         symbols,
         blocks,
         outputs,
-        &bind_config,
-        &facts,
-        |shapes| {
-            metal::check_block_contract(
-                &narrowed,
-                blocks,
-                &rebind.placed_input_nodes,
-                outputs,
-                shapes,
-            )
-        },
+        (rebind.numeric_policy, None),
+        (rebind.allow_fusion, Some(rebind.fuse_cached_attention)),
+        None,
+        Some(&rebind.placed_input_nodes),
+        &rebind.facts,
     )
-    .map_err(|error| metal::refuse_unrenderable(error, &narrowed, blocks))?;
+    .map_err(|error| metal::refuse_unrenderable(error.into(), program, blocks))?;
     Ok(metal::plan_lowered(
         (program, &narrowed),
         symbols,
@@ -2531,24 +2513,17 @@ pub(crate) fn plan_wgpu_blocks(
     let allow_fusion = config.is_none_or(|value| value.allow_fusion);
     let facts = device_facts(GpuDriver::Wgpu, config).map_err(wgpu_facts_error)?;
     let (adapter, caps) = wgpu_driver::probe_adapter()?;
-    let no_formats = LeafFormats::none();
     let layout = config.map(|value| value.dense_mma_input_layout);
-    let (narrowed, bind_config) = bind_inputs(
+    let (narrowed, lowered) = lower_for(
         program,
-        (numeric_policy, layout),
-        (allow_fusion, None),
-        None,
-        &no_formats,
-        &facts,
-    );
-    let lowered = bind_lowered(
-        &narrowed,
         symbols,
         blocks,
         outputs,
-        &bind_config,
+        (numeric_policy, layout),
+        (allow_fusion, None),
+        None,
+        Some(&[]),
         &facts,
-        |shapes| wgpu_driver::check_block_contract(&narrowed, blocks, shapes),
     )?;
     wgpu_driver::plan_lowered(&narrowed, blocks, config, &adapter, caps, lowered)
 }
@@ -2591,7 +2566,7 @@ fn execute_plan_named_wgpu(
 
 /// The CUDA/HIP planning sequence both the entry and `CudaDriver`'s public planners run: read the
 /// facts from the opened driver's runtime, bind and lower against them
-/// ([`bind_cuda_lowered`], which runs `bind_lowered`), then hand the lowered program to the
+/// ([`lower_for`]), then hand the lowered program to the
 /// driver's `plan_lowered`, which validates, renders and runs.
 #[cfg(feature = "cuda-driver")]
 pub(crate) fn plan_cuda_blocks<R: GpuRuntime>(
@@ -2612,18 +2587,17 @@ where
             node: NodeId(0),
             reason: "named input resolution failed",
         })?;
-    let block_nodes = block_node_ids(program);
     let allow_fusion = policy.config.is_none_or(|value| value.allow_fusion);
-    let lowered = bind_cuda_lowered(
-        facts,
+    let (_, lowered) = lower_for(
         program,
         symbols,
         &blocks,
         outputs,
-        policy.numeric_policy,
+        (policy.numeric_policy, None),
+        (allow_fusion, None),
         policy.activation_storage,
-        allow_fusion,
-        |shapes| check_planned_block_shapes(policy.config.is_some(), &block_nodes, &blocks, shapes),
+        policy.config.map(|_| &[][..]),
+        facts,
     )?;
     driver.plan_lowered(program, symbols, &blocks, policy, lowered)
 }
