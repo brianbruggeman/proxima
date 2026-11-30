@@ -1,6 +1,6 @@
 use super::*;
 
-use crate::epilogue::{INDEX32_REACH_LIMIT, gathered_reach, index32_reach_fits, operand_reaches};
+use proxima_tensor::{INDEX32_REACH_LIMIT, gathered_reach, index32_reach_fits};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum IndexFamily {
@@ -109,7 +109,8 @@ pub(super) fn body_reach_fits(resolved: &BoundOp) -> bool {
     };
     iteration_space > 0
         && index32_reach_fits(iteration_space)
-        && operand_reaches(resolved)
+        && resolved
+            .operand_reaches()
             .iter()
             .all(|reach| reach.is_some_and(index32_reach_fits))
 }
@@ -125,7 +126,7 @@ fn tiled_gemm_reach_fits(
     numeric_policy: NumericPolicy,
     knobs: &EmitKnobs,
 ) -> bool {
-    let reaches = operand_reaches(resolved);
+    let reaches = resolved.operand_reaches();
     let element_reach_fits = reaches
         .iter()
         .all(|reach| reach.is_some_and(index32_reach_fits));

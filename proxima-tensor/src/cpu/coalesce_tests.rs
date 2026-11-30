@@ -1078,3 +1078,67 @@ fn a_wide_contiguous_generic_reduce_takes_the_width_path_not_the_per_element_loo
         "no per-element fallback runs for an affine generic body"
     );
 }
+
+fn cooperative_row_reduce(reduce_width: Option<u32>) -> BoundOp {
+    let operands = vec![
+        (NodeId(0), layout(0, &[128, 1]), None, None),
+        (NodeId(1), layout(0, &[128, 1]), None, None),
+    ];
+    let dtype = plain_elementwise(vec![2, 2], &[&[2, 1]]).dtype;
+    let mut op = BoundOp::new(
+        NodeId(2),
+        dtype,
+        vec![32, 128],
+        BoundOpKind::Reduce {
+            element_body: multiply_body(),
+            reduce_op: ScalarOp::Add,
+            init: ReduceInit::Zero,
+            keep: Keep::Reduce,
+            operands,
+            output_axes: smallvec![],
+            out_layout: layout(0, &[0, 0]),
+            out_scatter: None,
+            epilogue_body: ComposedBody::leaf(ScalarOp::Identity),
+            epilogue_operands: Vec::new(),
+            epilogue_broadcast_axes: smallvec![],
+            accumulator: dtype,
+        },
+    );
+    op.reduce_width = reduce_width;
+    op
+}
+
+#[test]
+fn a_cooperative_two_axis_row_fold_coalesced_to_one_axis_walks_at_unit_stride() {
+    let op = cooperative_row_reduce(Some(256));
+    assert!(
+        !op.reduce_is_unit_stride(),
+        "two folded axes are not one unit-stride walk"
+    );
+
+    let merged = coalesce_dims(&op).expect("a 32x128 contiguous row of 4096 merges");
+
+    assert_eq!(merged.extents, vec![4096]);
+    assert!(merged.reduce_unit_stride);
+}
+
+#[test]
+fn a_serial_two_axis_row_fold_keeps_the_walk_off_after_coalescing() {
+    let op = cooperative_row_reduce(None);
+
+    let merged = coalesce_dims(&op).expect("a 32x128 contiguous row of 4096 merges");
+
+    assert_eq!(merged.extents, vec![4096]);
+    assert!(!merged.reduce_unit_stride);
+}
+
+#[test]
+fn index_reach_stops_short_of_the_stride_wrap() {
+    assert!(crate::bind::index32_reach_fits(
+        crate::bind::INDEX32_REACH_LIMIT
+    ));
+    assert!(!crate::bind::index32_reach_fits(
+        crate::bind::INDEX32_REACH_LIMIT + 1
+    ));
+    assert!(!crate::bind::index32_reach_fits(u64::from(u32::MAX)));
+}

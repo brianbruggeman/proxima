@@ -1,6 +1,6 @@
-#[cfg(feature = "metal-grouped-gemm")]
-use crate::epilogue::{gathered_reach, index32_reach_fits};
 use crate::fixture_format::reading_packed;
+#[cfg(feature = "metal-grouped-gemm")]
+use proxima_tensor::{gathered_reach, index32_reach_fits};
 
 use super::tests::embedding_lookup_op;
 #[cfg(feature = "metal-grouped-gemm")]

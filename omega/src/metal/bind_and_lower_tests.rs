@@ -180,9 +180,6 @@ fn rewrites(
 /// an absent form as `Rowwise` (`classify_tiled_gemm`), so the comparison reads it the same way;
 /// a packed weight's slot is its format and survives every rewrite, so those ops compare raw.
 fn as_metal_reads_the_form(ops: &mut [BoundOp]) {
-    // metal coalesces after lower and does not read the unit-stride walk yet, so the rank-dependent
-    // field differs between the two orders until it does
-    ops.iter_mut().for_each(|op| op.reduce_unit_stride = false);
     ops.iter_mut()
         .filter(|op| op.operand_formats().all(|format| format.is_none()))
         .for_each(|op| {

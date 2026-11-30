@@ -270,6 +270,9 @@ fn rebuild_coalesced(resolved: &BoundOp, groups: &[AxisGroup]) -> BoundOp {
     if coalesced.reduce_static_extents.is_some() {
         coalesced.reduce_static_extents = coalesced.static_fold_extents();
     }
+    if coalesced.reduce_width.is_some() {
+        coalesced.reduce_unit_stride = coalesced.reduce_is_unit_stride();
+    }
     coalesced
 }
 

@@ -36,6 +36,46 @@ impl Layout {
     pub fn stride(&self, axis: u16) -> i64 {
         self.strides.get(axis as usize).copied().unwrap_or(0)
     }
+
+    /// The largest element offset this layout addresses over `extents`; `None` on overflow.
+    #[must_use]
+    pub fn reach(&self, extents: &[u64]) -> Option<u64> {
+        self.strides.iter().zip(extents).try_fold(
+            self.base.unsigned_abs(),
+            |reach, (stride, extent)| {
+                reach.checked_add(
+                    extent
+                        .saturating_sub(1)
+                        .checked_mul(stride.unsigned_abs())?,
+                )
+            },
+        )
+    }
+}
+
+/// Largest element count a 32-bit index may address. The cooperative loops stride by the
+/// block width, so an extent at the full u32 range would wrap `r += blockDim.x`; 2^30 leaves
+/// room for any block width a backend takes.
+pub const INDEX32_REACH_LIMIT: u64 = 1 << 30;
+
+#[must_use]
+pub fn index32_reach_fits(reach: u64) -> bool {
+    reach <= INDEX32_REACH_LIMIT
+}
+
+/// [`Layout::reach`] plus, for a gathered operand, the fetched row and the index layout's own reach.
+#[must_use]
+pub fn gathered_reach(layout: &Layout, lookup: Option<&Lookup>, extents: &[u64]) -> Option<u64> {
+    let direct = layout.reach(extents)?;
+    let Some(lookup) = lookup else {
+        return Some(direct);
+    };
+    let fetched = lookup
+        .extent
+        .saturating_sub(1)
+        .checked_mul(lookup.element_stride.unsigned_abs())?;
+    let index_reach = lookup.index_layout.reach(extents)?;
+    direct.checked_add(fetched)?.checked_add(index_reach)
 }
 
 /// The extra addressing a gathered operand needs on top of its [`Layout`]:
@@ -984,6 +1024,48 @@ impl BoundOp {
 }
 
 impl BoundOp {
+    /// The reach of every operand a reduce addresses (gathered ones through their lookup, then the
+    /// output layout and epilogue operands), in order.
+    #[must_use]
+    pub fn operand_reaches(&self) -> Vec<Option<u64>> {
+        let mut reaches: Vec<Option<u64>> = self
+            .operands()
+            .iter()
+            .map(|(_, layout, lookup, _)| gathered_reach(layout, lookup.as_ref(), &self.extents))
+            .collect();
+        if let BoundOpKind::Reduce {
+            out_layout,
+            epilogue_operands,
+            ..
+        } = &self.kind
+        {
+            reaches.push(out_layout.reach(&self.extents));
+            reaches.extend(epilogue_operands.iter().map(|(_, layout, lookup, _)| {
+                gathered_reach(layout, lookup.as_ref(), &self.extents)
+            }));
+        }
+        reaches
+    }
+
+    /// Whether an admitted cooperative reduce folds exactly one axis and every operand it touches
+    /// (gathered ones through their lookup) reaches no further than a 32-bit index addresses.
+    /// `lower` and `coalesce_dims` both write [`BoundOp::reduce_unit_stride`] from it.
+    #[must_use]
+    pub fn reduce_is_unit_stride(&self) -> bool {
+        let BoundOpKind::Reduce { output_axes, .. } = &self.kind else {
+            return false;
+        };
+        let reduced = (0..self.extents.len())
+            .filter(|axis| u16::try_from(*axis).is_ok_and(|dim| !output_axes.contains(&dim)))
+            .count();
+        self.reduce_width.is_some()
+            && reduced == 1
+            && self
+                .operand_reaches()
+                .iter()
+                .all(|reach| reach.is_some_and(index32_reach_fits))
+    }
+
     /// Every `(node, layout, lookup)` operand of this op, whichever kind it is; a leaf has none.
     #[must_use]
     pub fn operands(&self) -> &[BoundOperand] {

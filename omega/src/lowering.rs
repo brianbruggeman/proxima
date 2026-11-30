@@ -20,9 +20,7 @@ use proxima_tensor::{
     is_int8_run_layout, is_product_of, unit_batched_product_contraction,
 };
 
-use crate::epilogue::{
-    broadcast_reduce_takes_block, index32_reach_fits, operand_reaches, reduce_block_width,
-};
+use crate::epilogue::{broadcast_reduce_takes_block, reduce_block_width};
 use crate::msl::Q4K_BLOCK_ELEMENTS;
 use crate::msl::layout_render::{hardware_stage_type, hardware_type, one_element_float_layout};
 
@@ -194,7 +192,7 @@ pub fn lower(ops: &mut [BoundOp], policy: NumericPolicy, executes: &Executes) {
         op.reduce_admits_tree = admits;
         op.reduce_folds_as_tree = admits && granted && tree_width_admits(limits.as_ref());
         op.reduce_width = reduce_width(op, executes, admits);
-        op.reduce_unit_stride = reduce_unit_stride(op);
+        op.reduce_unit_stride = op.reduce_is_unit_stride();
         let staged = staged_matvec_schedule(op, policy, executes);
         op.staged_matvec_rows = staged.map(|(rows, _, _)| rows);
         op.staged_matvec_in_group_memory = staged.is_some_and(|(_, in_group, _)| in_group);
@@ -247,19 +245,6 @@ fn reduce_width(op: &BoundOp, executes: &Executes, admits: bool) -> Option<u32> 
         .product();
     let width = reduce_block_width(total, u64::from(per_lane), u64::from(wave), u64::from(cap));
     u32::try_from(width).ok()
-}
-
-/// Whether an admitted cooperative reduce folds exactly one axis and every operand it touches
-/// (gathered ones through their lookup) reaches no further than a 32-bit index addresses.
-fn reduce_unit_stride(op: &BoundOp) -> bool {
-    let BoundOpKind::Reduce { output_axes, .. } = &op.kind else {
-        return false;
-    };
-    op.reduce_width.is_some()
-        && reduction_dims(op, output_axes).len() == 1
-        && operand_reaches(op)
-            .iter()
-            .all(|reach| reach.is_some_and(index32_reach_fits))
 }
 
 /// Writes `reduce_static_extents` and `reduce_static_unrolled` onto a seeded, ungathered `Reduce`

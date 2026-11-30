@@ -20,7 +20,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 use proxima_tensor::{BoundOp, BoundOpKind};
-use proxima_tensor::{BoundOperand, ComposedBody, Layout, Lookup, ScalarOp, StepArg};
+use proxima_tensor::{BoundOperand, ComposedBody, ScalarOp, StepArg};
 
 use crate::lowering::Codec;
 
@@ -109,65 +109,6 @@ pub(crate) fn declare_steps_partitioned(
         }
     }
     format!("{step_prefix}{}", body.steps.len().saturating_sub(1))
-}
-
-/// Largest element count a 32-bit index may address. The cooperative loops stride by the
-/// block width, so an extent at the full u32 range would wrap `r += blockDim.x`; 2^30 leaves
-/// room for any block width a backend takes.
-pub(crate) const INDEX32_REACH_LIMIT: u64 = 1 << 30;
-
-pub(crate) fn index32_reach_fits(reach: u64) -> bool {
-    reach <= INDEX32_REACH_LIMIT
-}
-
-pub(crate) fn layout_reach(layout: &Layout, extents: &[u64]) -> Option<u64> {
-    layout.strides.iter().zip(extents).try_fold(
-        layout.base.unsigned_abs(),
-        |reach, (stride, extent)| {
-            reach.checked_add(
-                extent
-                    .saturating_sub(1)
-                    .checked_mul(stride.unsigned_abs())?,
-            )
-        },
-    )
-}
-
-pub(crate) fn gathered_reach(
-    layout: &Layout,
-    lookup: Option<&Lookup>,
-    extents: &[u64],
-) -> Option<u64> {
-    let direct = layout_reach(layout, extents)?;
-    let Some(lookup) = lookup else {
-        return Some(direct);
-    };
-    let fetched = lookup
-        .extent
-        .saturating_sub(1)
-        .checked_mul(lookup.element_stride.unsigned_abs())?;
-    let index_reach = layout_reach(&lookup.index_layout, extents)?;
-    direct.checked_add(fetched)?.checked_add(index_reach)
-}
-
-pub(crate) fn operand_reaches(resolved: &BoundOp) -> Vec<Option<u64>> {
-    let mut reaches: Vec<Option<u64>> = resolved
-        .operands()
-        .iter()
-        .map(|(_, layout, lookup, _)| gathered_reach(layout, lookup.as_ref(), &resolved.extents))
-        .collect();
-    if let BoundOpKind::Reduce {
-        out_layout,
-        epilogue_operands,
-        ..
-    } = &resolved.kind
-    {
-        reaches.push(layout_reach(out_layout, &resolved.extents));
-        reaches.extend(epilogue_operands.iter().map(|(_, layout, lookup, _)| {
-            gathered_reach(layout, lookup.as_ref(), &resolved.extents)
-        }));
-    }
-    reaches
 }
 
 /// Lanes a cooperating block gives one reduction: a power of two sized so each lane folds
@@ -282,12 +223,5 @@ mod tests {
             &operand(&[0, 0], Some(lookup)),
             &[1]
         ));
-    }
-
-    #[test]
-    fn index_reach_stops_short_of_the_stride_wrap() {
-        assert!(index32_reach_fits(INDEX32_REACH_LIMIT));
-        assert!(!index32_reach_fits(INDEX32_REACH_LIMIT + 1));
-        assert!(!index32_reach_fits(u64::from(u32::MAX)));
     }
 }

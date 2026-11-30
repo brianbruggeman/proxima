@@ -73,7 +73,7 @@ use crate::cuda_cached_attention::{
     cached_attention_entry_name, cached_attention_runtime_bounds, render_cached_attention_cuda,
 };
 use crate::cuda_cached_attention_tiled::{ATTENTION_TILE_MIN_ROWS, cached_attention_tile_rows};
-use crate::epilogue::{epilogue_operand_is_loop_invariant, index32_reach_fits};
+use crate::epilogue::epilogue_operand_is_loop_invariant;
 use crate::error::EmitError;
 use crate::grid::checked_product;
 use crate::identity::{op_token, reduce_epilogue_is_identity};
@@ -83,6 +83,7 @@ use crate::lowering::{
     reduction_dims,
 };
 use crate::render::{Dialect, HardwareScalar, hardware_facts};
+use proxima_tensor::index32_reach_fits;
 use target::Target;
 
 mod block_dot;
