@@ -51,6 +51,12 @@ impl HardwareScalar {
         Self::all(dialect).max_by_key(|scalar| scalar.bytes())
     }
 
+    /// The narrowest row `dialect` spells, the first such row in table order: the scalar a narrow operand keeps.
+    #[must_use]
+    pub fn narrowest<D: Dialect>(dialect: &D) -> Option<Self> {
+        Self::all(dialect).min_by_key(|scalar| scalar.bytes())
+    }
+
     /// The row `dialect` spells whose fields equal `layout`'s, compared field by field and never
     /// by name.
     #[must_use]

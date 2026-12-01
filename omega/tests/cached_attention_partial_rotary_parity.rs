@@ -182,12 +182,17 @@ fn assert_form_and_parity(rows: u64, group: u32, cached_extent: u64, cached_len:
     let (expected_root, actual_root) = (cpu.root(), metal.root());
     assert!(!expected_root.is_empty(), "{cell}: an empty root compares nothing");
     assert_eq!(actual_root.len(), expected_root.len(), "{cell}");
-    let magnitude = expected_root.iter().map(|value| value.abs()).fold(0.0f32, f32::max);
+    let magnitude = expected_root
+        .iter()
+        .map(|value| value.abs())
+        .reduce(|left, right| left.max(right))
+        .expect("a non-empty root has a magnitude");
     let max_abs = expected_root
         .iter()
         .zip(actual_root.iter())
         .map(|(want, got)| (want - got).abs())
-        .fold(0.0f32, f32::max);
+        .reduce(|left, right| left.max(right))
+        .expect("a non-empty root has a difference");
     eprintln!("partial-rotary form parity: {cell} form={:?} max_abs_err={max_abs} magnitude={magnitude}", forms[0]);
     assert!(magnitude > 0.0, "{cell}: an all-zero root compares nothing");
     assert!(max_abs / magnitude < 1e-4, "{cell}: max_abs_err={max_abs} magnitude={magnitude}");

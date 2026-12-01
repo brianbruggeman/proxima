@@ -217,30 +217,10 @@ impl MoeWeighting {
     }
 }
 
-/// The operands a cached attention op carries before its optional ninth `cached_len` slot and its
-/// optional sink: 8, and 11 when only part of the head rotates (the pass-plane triple).
-#[must_use]
-pub const fn cached_attention_base_operands(rotary_dim: u64, head_dim: u64) -> usize {
-    if rotary_dim < head_dim { 11 } else { 8 }
-}
-
-/// Whether the MMA attention forms (row-tiled and decode split) read a head of `head_dim` columns of
-/// which `rotary_dim` rotate: the rotary pair planes are `rotary_dim / 2` wide and the pass plane
-/// `head_dim - rotary_dim`, each a whole number of 8-wide fragments and float4 lanes, so both widths
-/// must be multiples of 16 and the rotary width must be non-empty. A full-rotary head is the
-/// `rotary_dim == head_dim` case.
-#[must_use]
-pub const fn partial_rotary_fits(rotary_dim: u64, head_dim: u64) -> bool {
-    rotary_dim > 0
-        && rotary_dim <= head_dim
-        && rotary_dim.is_multiple_of(16)
-        && head_dim.is_multiple_of(16)
-}
-
 /// Whether a two-range cached-attention op has the shape the Metal decode split form serves, apart
-/// from the policy and the row-count knob: one new key per query row and a head whose rotary and
-/// pass widths [`partial_rotary_fits`] admits, the kernel guarding each lane's slot. `omega`'s
-/// `decode_split_shape` and the recognizer's sink acceptance both ask this one question, so a sink op is never bound where no kernel draws it.
+/// from the policy and the row-count knob: one new key per query row, a head `partial_rotary_fits`
+/// admits, whole float4 pairs per plane, the kernel guarding each lane's slot. `omega`'s `decode_split_shape` and the recognizer's sink acceptance
+/// both ask this one question, so a sink op is never bound where no kernel draws it.
 #[must_use]
 pub const fn decode_split_shape_fits(
     query_rows: u64,
@@ -1871,4 +1851,24 @@ mod output_len_tests {
         assert_eq!(fold.output_len(), 0);
         assert!(!fold.launches());
     }
+}
+
+/// The operands a cached attention op carries before its optional ninth `cached_len` slot and its
+/// optional sink: 8, and 11 when only part of the head rotates (the pass-plane triple).
+#[must_use]
+pub const fn cached_attention_base_operands(rotary_dim: u64, head_dim: u64) -> usize {
+    if rotary_dim < head_dim { 11 } else { 8 }
+}
+
+/// Whether the MMA attention forms (row-tiled and decode split) read a head of `head_dim` columns of
+/// which `rotary_dim` rotate: the rotary pair planes are `rotary_dim / 2` wide and the pass plane
+/// `head_dim - rotary_dim`, each a whole number of 8-wide fragments and float4 lanes, so both widths
+/// must be multiples of 16 and the rotary width must be non-empty. A full-rotary head is the
+/// `rotary_dim == head_dim` case.
+#[must_use]
+pub const fn partial_rotary_fits(rotary_dim: u64, head_dim: u64) -> bool {
+    rotary_dim > 0
+        && rotary_dim <= head_dim
+        && rotary_dim.is_multiple_of(16)
+        && head_dim.is_multiple_of(16)
 }

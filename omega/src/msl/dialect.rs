@@ -395,13 +395,10 @@ impl Dialect for Msl {
         })
     }
 
-    fn fragment_type(&self, format: Codec) -> Option<String> {
+    fn fragment_type(&self, scalar: HardwareScalar) -> Option<String> {
         let shape = self.fragment_shape()?;
-        let scalar = match format {
-            Codec::Float16 => "half",
-            _ => "float",
-        };
-        Some(format!("simdgroup_{scalar}{}x{}", shape.rows, shape.columns))
+        let name = self.scalar(scalar)?;
+        Some(format!("simdgroup_{name}{}x{}", shape.rows, shape.columns))
     }
 
     fn fragment_fill(&self, scalar: &str, value: &str) -> Option<String> {

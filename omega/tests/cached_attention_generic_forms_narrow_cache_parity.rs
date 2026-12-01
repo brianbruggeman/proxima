@@ -163,7 +163,7 @@ fn cell(builder: Builder, format: NumericFormat, cached_len: u64, head_dim: u32)
         let kernel = omega::emit(&packed, policy).expect("a narrow scalar cache emits in every form");
         assert!(
             head_dim >= 16 || !kernel.entry.ends_with("_ds"),
-            "a head narrower than the decode split's float4 planes must not pass through it: {}",
+            "a head narrower than the decode split's four-wide planes must not pass through it: {}",
             kernel.entry
         );
         assert!(kernel.source.contains("omega_kv_scalar_"), "the narrow cache is read through the rendered load");

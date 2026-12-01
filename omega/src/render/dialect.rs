@@ -13,16 +13,8 @@ use alloc::vec::Vec;
 use proxima_numeric::DType;
 use proxima_tensor::{BoundOp, BoundOperand, ComposedBody, ReduceInit, ScalarOp};
 
-use super::hardware::HardwareScalar;
+use super::{fragment::FragmentShape, hardware::HardwareScalar};
 use crate::lowering::Codec;
-
-/// The rows and columns of one matrix-unit fragment: a device fact, e.g. `8x8` for a Metal
-/// `simdgroup_matrix`. A dialect whose target has no matrix unit states none.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct FragmentShape {
-    pub rows: u8,
-    pub columns: u8,
-}
 
 /// An operation every dialect spells with its own intrinsic name.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -331,9 +323,8 @@ pub trait Dialect {
     fn fragment_shape(&self) -> Option<FragmentShape> {
         None
     }
-    /// The type of one fragment whose elements are `format`: a narrow operand format keeps its own
-    /// width, every other format is held as binary32.
-    fn fragment_type(&self, _format: Codec) -> Option<String> {
+    /// The type of one fragment whose elements are the hardware row `scalar`.
+    fn fragment_type(&self, _scalar: HardwareScalar) -> Option<String> {
         None
     }
     /// A fragment of `scalar` (the dialect's own scalar name) with every element `value`.

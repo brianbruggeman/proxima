@@ -6,7 +6,7 @@ use super::layout_render::{
 use super::signature_tokens_prelude::{QUERY_STAGE_PAD, query_tile_staged};
 use super::*;
 use super::dialect::Msl;
-use crate::render::{Dialect, render_fragments};
+use crate::render::{Dialect, HardwareScalar, render_fragments};
 use proxima_numeric::float_layout::FloatLayout;
 use proxima_tensor::bind::ScorePlanes;
 
@@ -52,7 +52,7 @@ fn fragment_scalar_type(format: Codec) -> &'static str {
 /// cache at `base`, decoded by `omega_cache_element`, which [`cache_element_helper`] defines from the
 /// cache's own description.
 const CACHE_MATRIX_HELPER: &str = r#"
-inline void omega_cache_load_matrix(thread @FRAGMENT_F32@& destination, device const uchar* base, long offset, ulong stride, ushort lane, bool transposed) {
+inline void omega_cache_load_matrix(thread @FRAGMENT_WORD@& destination, device const uchar* base, long offset, ulong stride, ushort lane, bool transposed) {
     short quad = (short)(lane / 4); short row = (short)((quad & 4) + ((lane / 2) % 4)); short column = (short)((quad & 2) * 2 + (lane % 2) * 2);
     if (transposed) {
         destination.thread_elements()[0] = omega_cache_element(base, offset + (long)(column) * stride + row);
@@ -62,10 +62,10 @@ inline void omega_cache_load_matrix(thread @FRAGMENT_F32@& destination, device c
         destination.thread_elements()[1] = omega_cache_element(base, offset + (long)row * stride + column + 1);
     }
 }
-inline @FRAGMENT_F32@ omega_widen_fragment(@FRAGMENT_F16@ narrow) { @FRAGMENT_F32@ wide; wide.thread_elements()[0] = float(narrow.thread_elements()[0]); wide.thread_elements()[1] = float(narrow.thread_elements()[1]); return wide; }
+inline @FRAGMENT_WORD@ omega_widen_fragment(@FRAGMENT_NARROW@ narrow) { @FRAGMENT_WORD@ wide; wide.thread_elements()[0] = float(narrow.thread_elements()[0]); wide.thread_elements()[1] = float(narrow.thread_elements()[1]); return wide; }
 inline float omega_key_scalar(device const float* source) { return *source; }
 inline float omega_key_scalar(device const half* source) { return float(*source); }
-inline void omega_cache_load_key_matrix(thread @FRAGMENT_F32@& destination, device const uchar* base, long offset, ulong stride, ushort lane, long rows_left) {
+inline void omega_cache_load_key_matrix(thread @FRAGMENT_WORD@& destination, device const uchar* base, long offset, ulong stride, ushort lane, long rows_left) {
     short quad = (short)(lane / 4); short row = (short)((quad & 4) + ((lane / 2) % 4)); short column = (short)((quad & 2) * 2 + (lane % 2) * 2);
     long last_key = max(rows_left - 1L, 0L);
     destination.thread_elements()[0] = omega_cache_element(base, offset + min((long)column, last_key) * (long)stride + row);
@@ -78,7 +78,7 @@ inline void omega_load_key_matrix(thread Matrix& destination, device const Sourc
     destination.thread_elements()[0] = omega_key_scalar(source + min((long)column, last_key) * (long)stride + row);
     destination.thread_elements()[1] = omega_key_scalar(source + min((long)column + 1L, last_key) * (long)stride + row);
 }
-inline void omega_zero_padded_value_rows(thread @FRAGMENT_F32@& value, long key_start, long valid_end, ushort lane) {
+inline void omega_zero_padded_value_rows(thread @FRAGMENT_WORD@& value, long key_start, long valid_end, ushort lane) {
     short quad = (short)(lane / 4); short row = (short)((quad & 4) + ((lane / 2) % 4));
     if (key_start + row >= valid_end) {
         value.thread_elements()[0] = 0.0f;
@@ -375,15 +375,21 @@ pub(super) fn render_cached_attention_row_tiled_with(
     } else {
         Codec::Float32
     };
-    let operand_fragment = Msl
-        .fragment_type(operand_format)
+    let operand_row = if half_operands {
+        HardwareScalar::narrowest(&Msl)
+    } else {
+        HardwareScalar::widest(&Msl)
+    };
+    let operand_fragment = operand_row
+        .and_then(|row| Msl.fragment_type(row))
         .ok_or_else(|| fragment_refusal("fragment_type"))?;
+    let element = type_token(resolved.node, resolved.dtype)?;
     // the pass triple follows the ninth operand and precedes the sink, so each buffer after it moves up three
     let pass_shift = if pass_present { 3 } else { 0 };
     let pass_first = 8 + usize::from(ninth);
     let pass_param = if pass_present {
         format!(
-            "device const float* pass_query [[buffer({})]], device const float* pass_cached_key [[buffer({})]], device const float* pass_new_key [[buffer({})]], ",
+            "device const {element}* pass_query [[buffer({})]], device const {element}* pass_cached_key [[buffer({})]], device const {element}* pass_new_key [[buffer({})]], ",
             pass_first,
             pass_first + 1,
             pass_first + 2
@@ -393,7 +399,7 @@ pub(super) fn render_cached_attention_row_tiled_with(
     };
     let (sink_param, sink_init, out_buffer, uniforms_buffer) = match (*attention_sink, ninth) {
         (true, _) => (
-            format!("device const float* in9 [[buffer({})]], ", 9 + pass_shift),
+            format!("device const {element}* in9 [[buffer({})]], ", 9 + pass_shift),
             SINK_INIT,
             (10 + pass_shift).to_string(),
             (11 + pass_shift).to_string(),
@@ -411,7 +417,7 @@ pub(super) fn render_cached_attention_row_tiled_with(
     let (pass_constants, pass_key_decl, new_pass_key) = if pass_present {
         (
             format!(" constexpr long pass_dim = {pass_dim}; constexpr long pass_depth_unroll = (((pass_dim / 8) % 2 == 0) && depth_unroll == 2) ? 2 : 1; constexpr long pass_query_stride = rows_in_fragment ? kv_heads * query_groups * pass_dim : pass_dim;"),
-            "            device const float* pass_key = mode == 0L ? (device const float*)pass_cached_key : @NEW_PASS_KEY@;\n".to_string(),
+            format!("            device const {element}* pass_key = mode == 0L ? (device const {element}*)pass_cached_key : @NEW_PASS_KEY@;\n"),
             if merged_range { "(pass_new_key + live * (kv_heads * pass_dim))".to_string() } else { "pass_new_key".to_string() },
         )
     } else {
@@ -702,16 +708,16 @@ fn without_live_operand(kept: &str) -> String {
 }
 
 pub(super) const HALF_OPERAND_HELPERS: &str = r#"
-inline @FRAGMENT_F16@ narrow_fragment(@FRAGMENT_F32@ wide) { @FRAGMENT_F16@ narrowed; narrowed.thread_elements()[0] = half(wide.thread_elements()[0]); narrowed.thread_elements()[1] = half(wide.thread_elements()[1]); return narrowed; }
-inline void simdgroup_load(thread @FRAGMENT_F16@& destination, device const float* source, ulong stride, ulong2 origin, bool transposed) { @FRAGMENT_F32@ loaded; simdgroup_load(loaded, source, stride, origin, transposed); destination = narrow_fragment(loaded); }
-inline void simdgroup_load(thread @FRAGMENT_F16@& destination, device const float* source, ulong stride) { @FRAGMENT_F32@ loaded; simdgroup_load(loaded, source, stride); destination = narrow_fragment(loaded); }
-inline void simdgroup_load(thread @FRAGMENT_F16@& destination, threadgroup const float* source, ulong stride) { @FRAGMENT_F32@ loaded; simdgroup_load(loaded, source, stride); destination = narrow_fragment(loaded); }
-inline void omega_load_shared_half(thread @FRAGMENT_F16@& destination, threadgroup const half* source, ulong stride, ushort lane) { short quad = (short)(lane / 4); short row = (short)((quad & 4) + ((lane / 2) % 4)); short column = (short)((quad & 2) * 2 + (lane % 2) * 2); destination.thread_elements()[0] = source[(long)row * stride + column]; destination.thread_elements()[1] = source[(long)row * stride + column + 1]; }
-inline void omega_load_prefetched_half(thread @FRAGMENT_F32@& destination, threadgroup const half* source, ulong stride, ushort lane) { short quad = (short)(lane / 4); short row = (short)((quad & 4) + ((lane / 2) % 4)); short column = (short)((quad & 2) * 2 + (lane % 2) * 2); destination.thread_elements()[0] = float(source[(long)row * stride + column]); destination.thread_elements()[1] = float(source[(long)row * stride + column + 1]); }
+inline @FRAGMENT_NARROW@ narrow_fragment(@FRAGMENT_WORD@ wide) { @FRAGMENT_NARROW@ narrowed; narrowed.thread_elements()[0] = half(wide.thread_elements()[0]); narrowed.thread_elements()[1] = half(wide.thread_elements()[1]); return narrowed; }
+inline void simdgroup_load(thread @FRAGMENT_NARROW@& destination, device const float* source, ulong stride, ulong2 origin, bool transposed) { @FRAGMENT_WORD@ loaded; simdgroup_load(loaded, source, stride, origin, transposed); destination = narrow_fragment(loaded); }
+inline void simdgroup_load(thread @FRAGMENT_NARROW@& destination, device const float* source, ulong stride) { @FRAGMENT_WORD@ loaded; simdgroup_load(loaded, source, stride); destination = narrow_fragment(loaded); }
+inline void simdgroup_load(thread @FRAGMENT_NARROW@& destination, threadgroup const float* source, ulong stride) { @FRAGMENT_WORD@ loaded; simdgroup_load(loaded, source, stride); destination = narrow_fragment(loaded); }
+inline void omega_load_shared_half(thread @FRAGMENT_NARROW@& destination, threadgroup const half* source, ulong stride, ushort lane) { short quad = (short)(lane / 4); short row = (short)((quad & 4) + ((lane / 2) % 4)); short column = (short)((quad & 2) * 2 + (lane % 2) * 2); destination.thread_elements()[0] = source[(long)row * stride + column]; destination.thread_elements()[1] = source[(long)row * stride + column + 1]; }
+inline void omega_load_prefetched_half(thread @FRAGMENT_WORD@& destination, threadgroup const half* source, ulong stride, ushort lane) { short quad = (short)(lane / 4); short row = (short)((quad & 4) + ((lane / 2) % 4)); short column = (short)((quad & 2) * 2 + (lane % 2) * 2); destination.thread_elements()[0] = float(source[(long)row * stride + column]); destination.thread_elements()[1] = float(source[(long)row * stride + column + 1]); }
 "#;
 
 pub(super) const SHARED_K_FLOAT_HELPER: &str = r#"
-inline void omega_load_shared_float(thread @FRAGMENT_F32@& destination, threadgroup const float* source, ulong stride, ushort lane) { (void)lane; simdgroup_load(destination, source, stride); }
+inline void omega_load_shared_float(thread @FRAGMENT_WORD@& destination, threadgroup const float* source, ulong stride, ushort lane) { (void)lane; simdgroup_load(destination, source, stride); }
 "#;
 
 // the sink is the softmax reduction's initial state: one key of zero value, so the running maximum starts at the sink and the
@@ -855,7 +861,7 @@ kernel void @ENTRY@(device const float* in0 [[buffer(0)]], device const float* i
             block_head[vector_block] = simd_per_head ? (vector_block / tile_rows) * 8L : (vector_block % groups_per_row) * 8L;
         }
     }
-    @FRAGMENT_F32@ accumulated[accumulator_dimensions][accumulator_vectors];
+    @FRAGMENT_WORD@ accumulated[accumulator_dimensions][accumulator_vectors];
     FOR_UNROLL for (long slot = 0L; slot < accumulator_dimensions; slot++) { FOR_UNROLL for (long vector_block = 0L; vector_block < accumulator_vectors; vector_block++) { accumulated[slot][vector_block] = fragment_fill(float, 0.0f); } }
     if (stage_query) {
         FOR_UNROLL for (long vector_block = 0L; vector_block < tile_blocks; vector_block++) {
@@ -892,7 +898,7 @@ kernel void @ENTRY@(device const float* in0 [[buffer(0)]], device const float* i
             @ODD_GUARD@device const float* key_odd = mode == 0L ? (device const float*)in3 : @NEW_KEY_ODD@;
 @PASS_KEY_DECL@
             int fragments = (int)((columns + 7L) / 8L);
-            @FRAGMENT_F32@ scores[score_key_tiles][score_vectors_per_simdgroup];
+            @FRAGMENT_WORD@ scores[score_key_tiles][score_vectors_per_simdgroup];
             FOR_UNROLL for (int key_slot = 0; key_slot < (int)score_key_tiles; key_slot++) { FOR_UNROLL for (int vector_slot = 0; vector_slot < (int)score_vectors_per_simdgroup; vector_slot++) { scores[key_slot][vector_slot] = fragment_fill(float, 0.0f); } }
 @SCORE_PLANES@
             if (@KV_REUSE_SHARED_K@) {
@@ -1010,7 +1016,7 @@ kernel void @ENTRY@(device const float* in0 [[buffer(0)]], device const float* i
                         for (int slab_slot = 0; slab_slot < dimension_count; slab_slot++) {
                             int dimension_block = dimension_base + slab_slot;
                             if (dimension_block % (int)simdgroups == (int)simdgroup_slot) {
-                                @FRAGMENT_F32@ value_float;
+                                @FRAGMENT_WORD@ value_float;
                                 if (prefetch_next_block && mode == 0L && step > 0L) {
                                     long fragment_offset = ((long)key_tile * (head_dim / 8L) + dimension_block) * 64L;
                                     @PREFETCH_LOAD@(value_float, prefetched_value + fragment_offset, 8, lane);
@@ -1019,7 +1025,7 @@ kernel void @ENTRY@(device const float* in0 [[buffer(0)]], device const float* i
                                     omega_cache_load_matrix(value_float, (device const uchar*)in6, cached_offset, (ulong)(kv_heads * head_dim), lane, false);
                                 } else if (@F16_CACHE@ && mode == 0L) {
                                     device const half* cached_value = (device const half*)in6 + key0 * (kv_heads * head_dim) + kv_head * head_dim + (long)key_tile * 8L * (kv_heads * head_dim) + dimension_block * 8;
-                                    @FRAGMENT_F16@ value_half; fragment_load(value_half, cached_value, (ulong)(kv_heads * head_dim));
+                                    @FRAGMENT_NARROW@ value_half; fragment_load(value_half, cached_value, (ulong)(kv_heads * head_dim));
                                     value_float = omega_widen_fragment(value_half);
                                 } else {
                                     fragment_load(value_float, value_ptr + (long)key_tile * 8L * (kv_heads * head_dim) + dimension_block * 8, (ulong)(kv_heads * head_dim));
@@ -1050,7 +1056,7 @@ kernel void @ENTRY@(device const float* in0 [[buffer(0)]], device const float* i
                         fragment_load(weights[vector_slot], score_tile + vector_block * 8 * (int)block + key_tile * 8, (ulong)block);
                     }
                     FOR_UNROLL for (int dimension_block = 0; dimension_block < (int)(head_dim / 8); dimension_block++) {
-                        @FRAGMENT_F32@ value_float;
+                        @FRAGMENT_WORD@ value_float;
                         if (prefetch_next_block && mode == 0L && step > 0L) {
                             long fragment_offset = ((long)key_tile * (head_dim / 8L) + dimension_block) * 64L;
                             @PREFETCH_LOAD@(value_float, prefetched_value + fragment_offset, 8, lane);
@@ -1059,7 +1065,7 @@ kernel void @ENTRY@(device const float* in0 [[buffer(0)]], device const float* i
                             omega_cache_load_matrix(value_float, (device const uchar*)in6, cached_offset, (ulong)(kv_heads * head_dim), lane, false);
                         } else if (@F16_CACHE@ && mode == 0L) {
                             device const half* cached_value = (device const half*)in6 + key0 * (kv_heads * head_dim) + kv_head * head_dim + (long)key_tile * 8L * (kv_heads * head_dim) + dimension_block * 8;
-                            @FRAGMENT_F16@ value_half; fragment_load(value_half, cached_value, (ulong)(kv_heads * head_dim));
+                            @FRAGMENT_NARROW@ value_half; fragment_load(value_half, cached_value, (ulong)(kv_heads * head_dim));
                             value_float = omega_widen_fragment(value_half);
                         } else {
                             fragment_load(value_float, value_ptr + (long)key_tile * 8L * (kv_heads * head_dim) + dimension_block * 8, (ulong)(kv_heads * head_dim));
@@ -1078,7 +1084,7 @@ kernel void @ENTRY@(device const float* in0 [[buffer(0)]], device const float* i
                     FOR_UNROLL for (int vector_block = 0; vector_block < (int)tile_blocks; vector_block++) { fragment_load(weights[vector_block], score_tile + vector_block * 8 * (int)block + key_tile * 8, (ulong)block); }
                     FOR_UNROLL for (int slot = 0; slot < (int)dims_per_group; slot++) {
                         int dimension_block = (int)simdgroup_slot + slot * (int)simdgroups;
-                        @FRAGMENT_F32@ value_float;
+                        @FRAGMENT_WORD@ value_float;
                         if (prefetch_next_block && mode == 0L && step > 0L) {
                             long fragment_offset = ((long)key_tile * (head_dim / 8L) + dimension_block) * 64L;
                             @PREFETCH_LOAD@(value_float, prefetched_value + fragment_offset, 8, lane);
@@ -1139,8 +1145,8 @@ kernel void @ENTRY@(device const float* in0 [[buffer(0)]], device const float* i
                 long next_rows_left = slice_end - (next_key0 + (long)key_tile * 8L);
                 device const float* key_even_ptr = (device const float*)in2 + (next_key0 + (long)key_tile * 8L) * (kv_heads * half_dim) + kv_head * half_dim + depth_tile * 8L;
                 device const float* key_odd_ptr = (device const float*)in3 + (next_key0 + (long)key_tile * 8L) * (kv_heads * half_dim) + kv_head * half_dim + depth_tile * 8L;
-                @FRAGMENT_F32@ even_float;
-                @FRAGMENT_F32@ odd_float;
+                @FRAGMENT_WORD@ even_float;
+                @FRAGMENT_WORD@ odd_float;
                 if (@NARROW_CACHE@) {
                     long cached_offset = (next_key0 + (long)key_tile * 8L) * (kv_heads * half_dim) + kv_head * half_dim + depth_tile * 8L;
                     if (next_rows_left >= 8L) {
@@ -1167,7 +1173,7 @@ kernel void @ENTRY@(device const float* in0 [[buffer(0)]], device const float* i
                 int dimension_block = fragment_index % value_fragments;
                 long fragment_offset = (long)fragment_index * 64L;
                 device const float* value_ptr = (device const float*)in6 + next_key0 * (kv_heads * head_dim) + kv_head * head_dim + (long)key_tile * 8L * (kv_heads * head_dim) + dimension_block * 8L;
-                @FRAGMENT_F32@ value_float;
+                @FRAGMENT_WORD@ value_float;
                 if (@NARROW_CACHE@) {
                     long cached_offset = next_key0 * (kv_heads * head_dim) + kv_head * head_dim + (long)key_tile * 8L * (kv_heads * head_dim) + dimension_block * 8L;
                     omega_cache_load_matrix(value_float, (device const uchar*)in6, cached_offset, (ulong)(kv_heads * head_dim), lane, false);
@@ -1257,7 +1263,7 @@ const SCORE_PLANE_LOOP: &str = r#"            for (int depth = 0; depth < (int)@
                                 @SHARED_K_LOAD@(key_odd_tile[group][step_index], prefetched_key_odd + fragment_offset, 8, lane);
                             } else if (@P_GENERIC@ && mode == 0L) {
                                 long cached_offset = (key0 + (long)key_tile * 8L) * (kv_heads * @P_WIDTH@) + kv_head * @P_WIDTH@ + depth + 8 * step_index;
-                                @FRAGMENT_F32@ even_float; @FRAGMENT_F32@ odd_float;
+                                @FRAGMENT_WORD@ even_float; @FRAGMENT_WORD@ odd_float;
                                 if (key_rows_left >= 8L) {
                                     omega_cache_load_matrix(even_float, (device const uchar*)in2, cached_offset, (ulong)(kv_heads * @P_WIDTH@), lane, true);
                                     omega_cache_load_matrix(odd_float, (device const uchar*)in3, cached_offset, (ulong)(kv_heads * @P_WIDTH@), lane, true);
@@ -1270,9 +1276,9 @@ const SCORE_PLANE_LOOP: &str = r#"            for (int depth = 0; depth < (int)@
                             } else if (@P_F16@ && mode == 0L) {
                                 device const half* cached_even = (device const half*)in2 + (key0 + (long)key_tile * 8L) * (kv_heads * @P_WIDTH@) + kv_head * @P_WIDTH@ + depth + 8 * step_index;
                                 device const half* cached_odd = (device const half*)in3 + (key0 + (long)key_tile * 8L) * (kv_heads * @P_WIDTH@) + kv_head * @P_WIDTH@ + depth + 8 * step_index;
-                                @FRAGMENT_F32@ even_float; @FRAGMENT_F32@ odd_float;
+                                @FRAGMENT_WORD@ even_float; @FRAGMENT_WORD@ odd_float;
                                 if (key_rows_left >= 8L) {
-                                    @FRAGMENT_F16@ even_half; @FRAGMENT_F16@ odd_half;
+                                    @FRAGMENT_NARROW@ even_half; @FRAGMENT_NARROW@ odd_half;
                                     fragment_load(even_half, cached_even, (ulong)(kv_heads * @P_WIDTH@), true);
                                     fragment_load(odd_half, cached_odd, (ulong)(kv_heads * @P_WIDTH@), true);
                                     even_float = omega_widen_fragment(even_half); odd_float = omega_widen_fragment(odd_half);
