@@ -967,7 +967,7 @@ mod inverted_entry {
         let blocks = resolve_named_blocks(program, named).map_err(|error| error.to_string())?;
         let facts = device_facts(GpuDriver::Metal, config).map_err(|error| error.to_string())?;
         let allow_fusion = config.is_none_or(|value| value.allow_fusion);
-        let fuse_cached_attention = config.is_some();
+        let fuse_cached_attention = true;
         let (narrowed, lowered) = super::super::lower_for(
             program,
             &[],

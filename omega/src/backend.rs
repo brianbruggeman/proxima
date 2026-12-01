@@ -462,12 +462,12 @@ impl Driver {
         }
     }
 
-    /// The cached-attention fusion permission a named plan binds with: the CPU always fuses.
-    #[cfg(proxima_lower_front)]
-    const fn fuses_cached_attention_when_named(self) -> bool {
-        matches!(self, Driver::Cpu)
-    }
 }
+
+/// The cached-attention fusion permission a named plan binds with and the plan's rebind keeps:
+/// one value, so the bind and a later refit cannot disagree.
+#[cfg(proxima_lower_front)]
+const NAMED_FUSES_CACHED_ATTENTION: bool = true;
 
 /// [`device_facts`] for either kind of driver: the host executor states [`Executes::CPU`].
 ///
@@ -1737,7 +1737,7 @@ fn plan_driver_named(
             symbols,
             &blocks,
             outputs,
-            (numeric_policy, driver.fuses_cached_attention_when_named()),
+            (numeric_policy, NAMED_FUSES_CACHED_ATTENTION),
             (None, &[]),
         );
         (blocks, front)
@@ -1853,7 +1853,7 @@ fn plan_gpu_named(
                     symbols,
                     blocks,
                     (numeric_policy, None),
-                    (&[], (true, false)),
+                    (&[], (NAMED_FUSES_CACHED_ATTENTION, false)),
                     front,
                 )?;
                 Ok(Plan::Metal(plan.into()))

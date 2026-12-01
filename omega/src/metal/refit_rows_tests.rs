@@ -257,3 +257,49 @@ fn a_plan_retains_the_facts_it_was_lowered_under_and_rebinds_and_refits_with_the
     }
     assert_eq!(checked, 3);
 }
+
+#[test]
+fn a_named_metal_plan_binds_cached_attention_fused_and_refits_across_a_cached_len_bucket() {
+    let (program, logits, roots) =
+        proxima_tensor::spec::gqa_cached_forward_program(32, 16, 24, 4, 2, 4, 2).expect("the gqa fixture builds");
+    let outputs: Vec<NodeId> = std::iter::once(logits)
+        .chain(roots.iter().flat_map(|(even, odd, value)| [*even, *odd, *value]))
+        .collect();
+    let shapes = proxima_tensor::infer(&program, &[1, 57]).expect("the gqa fixture infers");
+    let owned: Vec<_> = program
+        .iter()
+        .enumerate()
+        .filter_map(|(position, op)| match op {
+            Op::Input { name: Some(name), .. } => {
+                let count = shapes.of(NodeId(position as u32)).iter().product::<u64>() as usize;
+                let data: Vec<_> = (0..count).map(|index| (index % 7) as _).collect();
+                Some((name.clone(), data))
+            }
+            _ => None,
+        })
+        .collect();
+    let blocks = named(&owned);
+
+    let planned = crate::backend::plan_named(
+        crate::backend::Engine::Gpu,
+        Some(crate::backend::GpuDriver::Metal),
+        &program,
+        &[1, 57],
+        &blocks,
+        &outputs,
+        NumericPolicy::default(),
+    )
+    .expect("the named metal plan builds");
+    let crate::backend::Plan::Metal(mut plan) = planned else {
+        panic!("a metal engine plans a metal plan");
+    };
+
+    let fused = plan
+        .prepared
+        .resolved
+        .iter()
+        .filter(|bound| matches!(bound.kind, proxima_tensor::BoundOpKind::CachedAttention { .. }))
+        .count();
+    assert!(fused > 0, "the named metal bind fuses cached attention");
+    assert!(plan.refit_symbols(&[1, 58]).expect("the refit resolves"), "the bucket crossing refits");
+}
