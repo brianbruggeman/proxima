@@ -120,7 +120,22 @@ Each item is one ticket of 20 minutes or less unless marked "split". A slice tha
     - Q6 a packed op `lower` could not schedule on a device with packed-row facts refuses with shape, reason and missing fit. Lands only after the V-4.7, MiniCPM5, o-4.5 and OCR plans show 0 hits.
   - [ ] S5 first emitted-text change: Metal q4_0 lane-run body over plane reads; gate is kernel-only us vs S0 and llama in the same session, then parity, then `numeric-format-guard increases=0`.
   - [ ] S6 `q4k_run8` deletion (3.4). S7 CUDA int8 word dot as one `Dialect` method (3.2).
-- [ ] 2.4 GEMM: Metal `classify_tiled_gemm` `:3755`, `tiled_gemm_block` `:4040`, `dense_batched_gemm_block` `:5308`, `:5368`; CUDA `mma_gemm_plan` (`cuda/mma_gemm.rs:153`), `int8_gemm_plan` (`cuda/int8_gemm.rs:55`), `row_tile_axis` (`cuda/row_tile.rs:24`), grouped gemm (`cuda/grouped_gemm.rs:61`). Split.
+- [ ] 2.4 GEMM (IR consult, 2026-12-01, at `161589ab547`). Metal `classify_tiled_gemm` (`omega/src/msl/emit_and_classify.rs:3267`, re-derived at ~35 call sites through `tiled_gemm_block`/`dense_batched_gemm_block`), `classify_dense_batched_gemm` (`:4527`); CUDA `mma_gemm_plan_for` (`omega/src/cuda/mma_gemm.rs:172`, silent `None` at every gate), `int8_gemm_plan` (`cuda/int8_gemm.rs:55`), `row_tile_axis` (`cuda/row_tile.rs:24`), grouped (`cuda/grouped_gemm.rs:48`). Shared lowering: `lower` gains a facts-only tiled admission and tile schedule beside `omega/src/lowering/packed_row.rs`, reading new `Executes` facts; no Metal or CUDA classifier, no `Dialect` method, no type duplicating `ProductContraction` (`TiledGemmBlock` and `MmaGemm` are two copies of its roles). Disagreements to name: a unit batch position (`lower` says Tiled, Metal's strict `product_contraction` rejects); the gathered single-row collapse reads `tiled_min_tokens` while the form reads `grouped_min_tokens` (2 vs 64 on CUDA, latent); dense admission reads the configured policy at emit, `lower` the binding policy. Slices in order, each with a differential against the old backend decision:
+  - [ ] 2.4.1 the cause of every `Rowwise` form (diagnostic, no behaviour change); split MiniCPM5 prefill's 296 `TokenExtentBelowMinimum` by cause first.
+  - [ ] 2.4.2 `RoundBatchedReduce` carries the lowered form (`round_zero_reduce_bound` copies it).
+  - [ ] 2.4.3 tiled-disabled formats and unsafe expert sources as `Executes` facts (precedent `packed_row_disabled`); `_tgq0` key bytes identical.
+  - [ ] 2.4.4 Metal reads the form first; gates the product facts already enforce are deleted.
+  - [ ] 2.4.5 a unit-batch fit fact; the disagreement is named, not hidden.
+  - [ ] 2.4.6 the device matrix-operand format as an `Executes` value (CUDA `Target::mma_operand_codec`'s name lookup, Metal's `dequant_out` reads).
+  - [ ] 2.4.7 the tile shape (Metal `for_feature_extent`, CUDA's fixed tiles) as lowered fields.
+  - [ ] 2.4.8 the dense reassociation admit moves into `batched_contraction_form` (differential under the configured and the binding policy).
+  - [ ] 2.4.9 grouped compaction and the token-axis limit.
+  - [ ] 2.4.10 CUDA staging and eligibility (dtype, alignment, granule).
+  - [ ] 2.4.11 CUDA int8 chunks from `int8_dot_shape` and `granted_limits`; the 12 `int8_emit` fixtures byte-identical.
+  - [ ] 2.4.12 CUDA row-tile axis and rows (the question Metal answers with `activation_rows_per_fold`).
+  - [ ] 2.4.13 the dispatch arms and `tiled_gemm_block` wrappers deleted.
+  - [ ] 2.4.14 refusals for structural rejects above the minimum, after the census shows 0 hits. Shape choices stay logged: Metal below `TILED_GEMM_MIN_TOKENS` (64), `GridBelowMinimum`, CUDA below 2/64, operator-disabled formats.
+  - Not 2.4: Metal's tiled decode rendered from the layout (`tiled_decode` per-codec table, `GroupedGemmFormats` defaults) needs that shared render piece first; the staging knobs are per-body variants (`grid2d` and `dynamic_tgmem` go with 2.5); the `widest`/`narrowest` searches in `render/fragment.rs` and CUDA's fragment spelling are render debt.
 - [ ] 2.5 Grid and threadgroup shape: Metal `grid_spec_with_tile_height` `:2336` and `metal_specialization` `:1915`; CUDA `extent_fields` (`cuda.rs:585`). Lower owns the numbers; `MetalOnlyExtras` becomes the lowered record or is deleted.
 - [ ] 2.6 Attention: `effective_attention_row_schedule`; the Metal-only mutators `set_dispatch_type`, `set_attention_variant`, `set_command_buffer_chunks` (`backend.rs:1865-1945`) become facts or lowered fields.
 - [ ] 2.7 Index narrowing, multi-row hoist, unroll: `msl/index_narrowing.rs`, `q4_0_multi_row_hoist_active` (`:1386`).
