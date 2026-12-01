@@ -17,8 +17,8 @@ pub(super) fn index_family(
     numeric_policy: NumericPolicy,
     knobs: &EmitKnobs,
     row_schedule: AttentionRowSchedule,
-) -> Option<IndexFamily> {
-    match &resolved.kind {
+) -> Result<Option<IndexFamily>, EmitError> {
+    Ok(match &resolved.kind {
         BoundOpKind::Reduce {
             reduce_op,
             init,
@@ -39,11 +39,11 @@ pub(super) fn index_family(
                 )
                 .is_some()
             {
-                return Some(IndexFamily::TiledGemm);
+                return Ok(Some(IndexFamily::TiledGemm));
             }
             if let Some(block) = packed_row_block(resolved, quantized, knobs) {
-                return expert_divide_is_rendered(resolved, output_axes, &block)
-                    .then_some(IndexFamily::ExpertPrologue);
+                return Ok(expert_divide_is_rendered(resolved, output_axes, &block)?
+                    .then_some(IndexFamily::ExpertPrologue));
             }
             let unpacked = quantized.iter().all(Option::is_none);
             (unpacked && !epilogue_operands.is_empty() && gather_count(resolved) == 0)
@@ -62,20 +62,20 @@ pub(super) fn index_family(
             }
         }
         _ => None,
-    }
+    })
 }
 
 pub(super) fn expert_divide_is_rendered(
     resolved: &BoundOp,
     output_axes: &[u16],
     block: &PackedRowBlock,
-) -> bool {
-    let rows = recorded_packed_rows(resolved) as u64;
-    packed_row_block_token_total(block, &resolved.extents) <= 1
+) -> Result<bool, EmitError> {
+    let rows = recorded_packed_rows(resolved)? as u64;
+    Ok(packed_row_block_token_total(block, &resolved.extents) <= 1
         && packed_row_direct_output_axis(resolved, output_axes).is_none()
         && packed_row_direct_grouped_axes(resolved, output_axes).is_some_and(
             |(_, _, _, out_axis)| resolved.extents[out_axis as usize].is_multiple_of(rows),
-        )
+        ))
 }
 
 pub(super) fn index_family_fits(

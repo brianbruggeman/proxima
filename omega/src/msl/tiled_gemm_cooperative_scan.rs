@@ -2347,7 +2347,7 @@ pub(super) fn tiled_gemm_threadgroup_width(
     quantized: &[Option<Codec>],
     numeric_policy: NumericPolicy,
     knobs: &EmitKnobs,
-) -> Option<u64> {
+) -> Result<Option<u64>, EmitError> {
     tiled_gemm_threadgroup_width_with_schedule(
         resolved,
         quantized,
@@ -2363,7 +2363,7 @@ pub(super) fn tiled_gemm_threadgroup_width_with_schedule(
     numeric_policy: NumericPolicy,
     schedule: AttentionRowSchedule,
     knobs: &EmitKnobs,
-) -> Option<u64> {
+) -> Result<Option<u64>, EmitError> {
     // `round_zero_reduce_bound`'s own doc: a round-batched fold's per-round
     // dispatch geometry is whatever the round-0 `Reduce` this collapse
     // replaced would use -- delegating keeps this in lock-step with
@@ -2387,13 +2387,13 @@ pub(super) fn tiled_gemm_threadgroup_width_with_schedule(
     // one of `head_v_dim` value rows for a head in the SAME threadgroup as
     // that head's own `vh` (`render_gated_delta_net`'s own doc).
     if let BoundOpKind::GatedDeltaNet { head_v_dim, .. } = &resolved.kind {
-        return Some(*head_v_dim);
+        return Ok(Some(*head_v_dim));
     }
     // one threadgroup of `expert_count` threads per token: `render_moe_topk`'s
     // simdgroup reduction is coherent only inside one threadgroup, so the
     // grid's `token_count * expert_count` threads must split along token rows
     if let BoundOpKind::MoeTopK { expert_count, .. } = &resolved.kind {
-        return Some(*expert_count);
+        return Ok(Some(*expert_count));
     }
     // Must agree with `grid_threads`'s own `CachedSoftmaxWeights` arm: one
     // threadgroup per attention row, `width` lanes wide -- the same
@@ -2401,7 +2401,7 @@ pub(super) fn tiled_gemm_threadgroup_width_with_schedule(
     // use for this same `cached_key_rows` bucket (`BoundOpKind::
     // CachedSoftmaxWeights::cached_key_rows`'s own doc).
     if let BoundOpKind::CachedSoftmaxWeights { .. } = &resolved.kind {
-        return Some(resolved.reduce_width.map_or(SIMD_WIDTH, u64::from));
+        return Ok(Some(resolved.reduce_width.map_or(SIMD_WIDTH, u64::from)));
     }
     // `query_groups * SIMD_WIDTH` threads per threadgroup -- one simdgroup
     // per query head sharing this kv_head, cooperatively loading that
@@ -2442,10 +2442,10 @@ pub(super) fn tiled_gemm_threadgroup_width_with_schedule(
                     (true, effective_context_chunk_cap(*query_groups, *head_dim))
                 }
                 Some(CachedAttentionForm::TwoRangeDecodeSplit { chunks, .. }) => {
-                    return Some(chunks * SIMD_WIDTH);
+                    return Ok(Some(chunks * SIMD_WIDTH));
                 }
                 Some(CachedAttentionForm::TwoRangeRowTiled { simdgroups, .. }) => {
-                    return Some(simdgroups * SIMD_WIDTH);
+                    return Ok(Some(simdgroups * SIMD_WIDTH));
                 }
                 Some(CachedAttentionForm::Static | CachedAttentionForm::TwoRangeCachedBound)
                 | None => (
@@ -2463,7 +2463,7 @@ pub(super) fn tiled_gemm_threadgroup_width_with_schedule(
         } else {
             *query_groups * chunks * SIMD_WIDTH
         };
-        return Some(width);
+        return Ok(Some(width));
     }
     if let BoundOpKind::Reduce {
         keep: Keep::Reduce,
@@ -2474,7 +2474,7 @@ pub(super) fn tiled_gemm_threadgroup_width_with_schedule(
     } = &resolved.kind
     {
         if tiled_gemm_block(resolved, quantized, *reduce_op, *init, output_axes, knobs).is_some() {
-            return Some((TILED_GEMM_NSG as u64) * SIMD_WIDTH);
+            return Ok(Some((TILED_GEMM_NSG as u64) * SIMD_WIDTH));
         }
         if dense_batched_gemm_block(
             resolved,
@@ -2487,11 +2487,11 @@ pub(super) fn tiled_gemm_threadgroup_width_with_schedule(
         )
         .is_some()
         {
-            return Some((TILED_GEMM_NSG as u64) * SIMD_WIDTH);
+            return Ok(Some((TILED_GEMM_NSG as u64) * SIMD_WIDTH));
         }
         if let Some(block) = packed_row_block(resolved, quantized, knobs) {
-            let (_base, split) = packed_row_dispatch(resolved, &block);
-            let geometry = packed_row_geometry(resolved);
+            let (_base, split) = packed_row_dispatch(resolved, &block)?;
+            let geometry = packed_row_geometry(resolved)?;
             // `metal-packed-row-nsg2`'s own `nsg=2` geometry (ggml's
             // `N_SG_Q4_K`, `ggml-metal-impl.h:33`) has to be applied HERE,
             // not in the `#[cfg(feature = "metal-packed-row-nsg2")]` arm
@@ -2515,22 +2515,22 @@ pub(super) fn tiled_gemm_threadgroup_width_with_schedule(
             } else {
                 packed_row_nsg_factor()
             };
-            return Some(SIMD_WIDTH * split * row_widening);
+            return Ok(Some(SIMD_WIDTH * split * row_widening));
         }
     }
     if packed_row_block(resolved, quantized, knobs).is_some() {
-        return Some(crate::sized::PACKED_ROW_BLOCK_SIMDGROUPS * SIMD_WIDTH);
+        return Ok(Some(crate::sized::PACKED_ROW_BLOCK_SIMDGROUPS * SIMD_WIDTH));
     }
     if !resolved.reduce_admits_tree {
-        return None;
+        return Ok(None);
     }
     let BoundOpKind::Reduce {
         keep: Keep::Reduce, ..
     } = &resolved.kind
     else {
-        return None;
+        return Ok(None);
     };
-    Some(cooperative_reduce_width(resolved))
+    Ok(Some(cooperative_reduce_width(resolved)))
 }
 
 /// The row-blocked packed preamble when `k_split` simdgroups share one row
@@ -2720,7 +2720,7 @@ pub(super) fn push_cooperative_reduce_body(
     // -- one preamble, since both branches dispatch the identical
     // `output_index`/`lane` pair at `SIMD_WIDTH`.
     if let Some(block) = packed_row_block(resolved, quantized, knobs) {
-        let geometry = packed_row_geometry(resolved);
+        let geometry = packed_row_geometry(resolved)?;
         if geometry.k_split > 1 {
             push_packed_row_split_preamble(source, geometry.k_split);
         } else {

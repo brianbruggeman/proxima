@@ -220,7 +220,7 @@ pub(super) fn grid_threads_with_schedule(
                 // `block.token_axes` folds more than one activation row per
                 // streamed weight row -- `token_total == 1` collapses that
                 // factor to `1`, the byte-identical single-row shape.
-                let (base, split) = packed_row_dispatch(resolved, &block);
+                let (base, split) = packed_row_dispatch(resolved, &block)?;
                 checked_product(resolved.node, [base, SIMD_WIDTH, split])?
             } else if reduce_is_cooperative_dispatch(
                 resolved,

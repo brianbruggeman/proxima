@@ -367,7 +367,7 @@ pub(crate) fn emit_with_unresolved_splices(
         &grid,
         dense_mma_input_layout,
         row_schedule,
-    );
+    )?;
     let source = match &resolved.kind {
         BoundOpKind::CachedAttention { .. } => {
             cached_attention_kv_codecs(resolved.node, &quantized).and_then(|cached_kv_codecs| {
@@ -445,7 +445,7 @@ pub(crate) fn emit_with_unresolved_splices(
             node: resolved.node,
         }),
     }?;
-    let source = match index_family(resolved, &quantized, numeric_policy, knobs, row_schedule) {
+    let source = match index_family(resolved, &quantized, numeric_policy, knobs, row_schedule)? {
         Some(family) if extras.coord_index32 => apply_index_family(family, source),
         _ => source,
     };
@@ -757,7 +757,8 @@ pub fn emit_with_uniform_expert_source(
 /// kernel's own grid belongs to the call that rendered it, so a cache-hit launch takes this one for its own row count.
 ///
 /// # Errors
-/// `validate`'s structural rejection and `grid_threads`' unlaunchable grid.
+/// `validate`'s structural rejection, `grid_threads`' unlaunchable grid, and `PackedRowNotLowered` when a packed op's
+/// `packed_row_rows`, activation rows, or K-split rows were not lowered.
 pub fn expert_source_grid(
     resolved: &BoundOp,
     numeric_policy: NumericPolicy,
@@ -1378,21 +1379,25 @@ pub(super) fn packed_row_block_grouped_axes(
     resolved: &BoundOp,
     quantized: &[Option<Codec>],
     knobs: &EmitKnobs,
-) -> Option<(u16, u16)> {
+) -> Result<Option<(u16, u16)>, EmitError> {
     let BoundOpKind::Reduce { output_axes, .. } = &resolved.kind else {
-        return None;
+        return Ok(None);
     };
-    let block = packed_row_block(resolved, quantized, knobs)?;
+    let Some(block) = packed_row_block(resolved, quantized, knobs) else {
+        return Ok(None);
+    };
     if packed_row_block_token_total(&block, &resolved.extents) > 1 {
-        return None;
+        return Ok(None);
     }
-    let (_, selected_axis, _, out_axis) = packed_row_direct_grouped_axes(resolved, output_axes)?;
-    let rows = packed_row_geometry(resolved).rows_per_simdgroup as u64;
-    if resolved.extents[out_axis as usize].is_multiple_of(rows) {
-        Some((selected_axis, out_axis))
-    } else {
-        None
-    }
+    let Some((_, selected_axis, _, out_axis)) =
+        packed_row_direct_grouped_axes(resolved, output_axes)
+    else {
+        return Ok(None);
+    };
+    let rows = packed_row_geometry(resolved)?.rows_per_simdgroup as u64;
+    Ok(resolved.extents[out_axis as usize]
+        .is_multiple_of(rows)
+        .then_some((selected_axis, out_axis)))
 }
 
 /// Whether [`push_packed_row_multi_row_body`]'s `Codec::Q4_0` fast arm
@@ -1645,9 +1650,9 @@ pub(super) fn coord_index32_active(
     knobs: &EmitKnobs,
     row_schedule: AttentionRowSchedule,
     expert_source_mode: bool,
-) -> bool {
+) -> Result<bool, EmitError> {
     if !knobs.coord_index32 {
-        return false;
+        return Ok(false);
     }
     let BoundOpKind::Reduce {
         reduce_op,
@@ -1657,17 +1662,19 @@ pub(super) fn coord_index32_active(
         ..
     } = &resolved.kind
     else {
-        return index_family(resolved, quantized, numeric_policy, knobs, row_schedule).is_some_and(
-            |family| {
-                index_family_fits(
-                    resolved,
-                    quantized,
-                    numeric_policy,
-                    knobs,
-                    row_schedule,
-                    family,
-                )
-            },
+        return Ok(
+            index_family(resolved, quantized, numeric_policy, knobs, row_schedule)?.is_some_and(
+                |family| {
+                    index_family_fits(
+                        resolved,
+                        quantized,
+                        numeric_policy,
+                        knobs,
+                        row_schedule,
+                        family,
+                    )
+                },
+            ),
         );
     };
     if tiled_gemm_block(resolved, quantized, *reduce_op, *init, output_axes, knobs).is_some()
@@ -1682,22 +1689,24 @@ pub(super) fn coord_index32_active(
         )
         .is_some()
     {
-        return index_family(resolved, quantized, numeric_policy, knobs, row_schedule).is_some_and(
-            |family| {
-                index_family_fits(
-                    resolved,
-                    quantized,
-                    numeric_policy,
-                    knobs,
-                    row_schedule,
-                    family,
-                )
-            },
+        return Ok(
+            index_family(resolved, quantized, numeric_policy, knobs, row_schedule)?.is_some_and(
+                |family| {
+                    index_family_fits(
+                        resolved,
+                        quantized,
+                        numeric_policy,
+                        knobs,
+                        row_schedule,
+                        family,
+                    )
+                },
+            ),
         );
     }
     if let Some(block) = packed_row_block(resolved, quantized, knobs) {
-        return expert_divide_is_rendered(resolved, output_axes, &block)
-            && output_total_fits_u32(resolved);
+        return Ok(expert_divide_is_rendered(resolved, output_axes, &block)?
+            && output_total_fits_u32(resolved));
     }
     let cooperative = reduce_is_cooperative_dispatch(
         resolved,
@@ -1714,7 +1723,7 @@ pub(super) fn coord_index32_active(
     let body_family = quantized.iter().all(Option::is_none)
         && !epilogue_operands.is_empty()
         && gather_count(resolved) == 0;
-    coordinates_fit && (!body_family || body_reach_fits(resolved))
+    Ok(coordinates_fit && (!body_family || body_reach_fits(resolved)))
 }
 
 /// The serial reduce body's bound for 32-bit coordinate arithmetic: its one
@@ -1922,8 +1931,11 @@ pub(super) fn metal_specialization(
     grid: &GridSpec,
     dense_mma_input_layout: FloatLayout,
     row_schedule: AttentionRowSchedule,
-) -> crate::identity::MetalOnlyExtras {
+) -> Result<crate::identity::MetalOnlyExtras, EmitError> {
     let quantized = resolved.operand_formats().collect::<Vec<_>>();
+    let packed_geometry = packed_row_block(resolved, &quantized, knobs)
+        .map(|_| packed_row_geometry(resolved))
+        .transpose()?;
     let grouped_gemm_formats =
         crate::bind_plan::routed_contraction_input(resolved, &knobs.operand_dtypes, numeric_policy)
             .and_then(|(_, input)| {
@@ -1938,20 +1950,20 @@ pub(super) fn metal_specialization(
         }
         _ => None,
     };
-    crate::identity::MetalOnlyExtras {
+    Ok(crate::identity::MetalOnlyExtras {
         dense_mma_input_layout: Some(dense_mma_input_layout),
         cooperative_width: grid.threadgroup_width,
         packed_row_block_shape: Some(packed_row_block_shape_token(resolved, &quantized, knobs)),
         packed_row_block_stride_is_one: packed_row_block_stride_is_one(resolved, &quantized, knobs),
         packed_row_block_direct_axis: packed_row_block_direct_axis(resolved, &quantized, knobs),
-        packed_row_block_grouped_axes: packed_row_block_grouped_axes(resolved, &quantized, knobs),
+        packed_row_block_grouped_axes: packed_row_block_grouped_axes(resolved, &quantized, knobs)?,
         elementwise_addressing: elementwise_addressing_cache_token(resolved, knobs),
         operand_aliases: operand_alias_cache_token(resolved),
         numeric_policy_token: Some(crate::identity::numeric_policy_cache_token(numeric_policy)),
         merged_z: None,
         packed_row_block_rows_override: packed_row_block(resolved, &quantized, knobs).and_then(
             |block| {
-                let geometry = packed_row_geometry(resolved);
+                let geometry = packed_geometry?;
                 let rows = geometry.rows_per_simdgroup;
                 // a split geometry's rows are its own default, never an override
                 (geometry.k_split == 1 && Some(rows) != default_packed_rows(&block.codec))
@@ -1959,7 +1971,7 @@ pub(super) fn metal_specialization(
             },
         ),
         packed_row_k_split: packed_row_block(resolved, &quantized, knobs).and_then(|_| {
-            let geometry = packed_row_geometry(resolved);
+            let geometry = packed_geometry?;
             let split = u8::try_from(geometry.k_split)
                 .ok()
                 .filter(|&split| split > 1)?;
@@ -2000,7 +2012,7 @@ pub(super) fn metal_specialization(
             knobs,
             row_schedule,
             false,
-        ),
+        )?,
         softmax_runtime_rows: knobs.softmax_runtime_rows,
         tiled_gemm_q4_0: match &resolved.kind {
             BoundOpKind::Reduce {
@@ -2181,7 +2193,7 @@ pub(super) fn metal_specialization(
                 ..
             })
         ),
-    }
+    })
 }
 
 #[cfg(test)]
@@ -2259,7 +2271,7 @@ pub(crate) fn kernel_cache_key_for_grid_with_layout(
             grid,
             dense_mma_input_layout,
             row_schedule,
-        ),
+        )?,
         numeric_policy,
     );
     // the flash QK operand changes the rendered source, so it keys the pipeline as it does the entry name
@@ -2407,7 +2419,7 @@ pub(crate) fn grid_spec_with_tile_height(
             schedule,
             knobs,
         )
-    };
+    }?;
     Ok(GridSpec {
         threads,
         threadgroup_width,
@@ -4115,7 +4127,7 @@ pub(super) fn grid2d_for(
             schedule,
             knobs,
         )
-    };
+    }?;
     let width_is_neutral = pinned_width_is_shape_neutral(
         resolved,
         quantized,
@@ -4295,10 +4307,15 @@ pub(super) fn tiled_gemm_threadgroups(
 
 /// Activation rows one simdgroup folds per streamed weight row, as `lower` recorded them in
 /// [`BoundOp::activation_rows_per_fold`]. The multi-row body, the dispatch grid and the kernel
-/// identity all read this one value so they cannot disagree. `1` for an op `lower` left
-/// unrecorded: one activation row per fold is always a legal schedule.
-pub(crate) fn recorded_activation_rows(resolved: &BoundOp) -> u64 {
-    u64::from(resolved.activation_rows_per_fold.unwrap_or(1))
+/// identity all read this one value so they cannot disagree. An op `lower` left unrecorded is
+/// refused with [`EmitError::PackedRowNotLowered`].
+pub(crate) fn recorded_activation_rows(resolved: &BoundOp) -> Result<u64, EmitError> {
+    resolved
+        .activation_rows_per_fold
+        .map(u64::from)
+        .ok_or(EmitError::PackedRowNotLowered {
+            node: resolved.node,
+        })
 }
 
 /// Single source of truth for the row-blocked packed path's base simdgroup
@@ -4312,22 +4329,25 @@ pub(crate) fn recorded_activation_rows(resolved: &BoundOp) -> u64 {
 /// axis, or exactly one activation row) collapses the token factor to `1`,
 /// so a caller passing `feature_total` for the whole output and `token_total
 /// == 1` gets today's byte-identical single-row dispatch shape.
-pub(super) fn packed_row_dispatch(resolved: &BoundOp, block: &PackedRowBlock) -> (u64, u64) {
+pub(super) fn packed_row_dispatch(
+    resolved: &BoundOp,
+    block: &PackedRowBlock,
+) -> Result<(u64, u64), EmitError> {
     let feature_total: u64 = block
         .feature_axes
         .iter()
         .map(|&axis| resolved.extents[axis as usize])
         .product();
     let token_total = packed_row_block_token_total(block, &resolved.extents);
-    let geometry = packed_row_geometry(resolved);
+    let geometry = packed_row_geometry(resolved)?;
     let base = feature_total.div_ceil(geometry.rows_per_simdgroup as u64);
     let split = if geometry.k_split > 1 {
         geometry.k_split as u64
     } else {
         1
     };
-    let token_groups = token_total.div_ceil(recorded_activation_rows(resolved));
-    (base * token_groups, split)
+    let token_groups = token_total.div_ceil(recorded_activation_rows(resolved)?);
+    Ok((base * token_groups, split))
 }
 
 /// Simdgroups' rows and K split for one packed matvec: the single pair the dispatch grid, the
@@ -4372,25 +4392,37 @@ pub(super) fn lowered_level_stage_words(resolved: &BoundOp) -> Option<usize> {
 /// the ones `lower` wrote onto `resolved`
 /// (`packed_row_k_split`, `packed_row_k_split_rows`); an op without a split keeps the codec's
 /// rows and a split of 1.
-pub(crate) fn packed_row_geometry(resolved: &BoundOp) -> PackedRowGeometry {
-    let rows_per_simdgroup = recorded_packed_rows(resolved);
+pub(crate) fn packed_row_geometry(resolved: &BoundOp) -> Result<PackedRowGeometry, EmitError> {
+    let rows_per_simdgroup = recorded_packed_rows(resolved)?;
     let whole = PackedRowGeometry {
         rows_per_simdgroup,
         k_split: 1,
     };
-    match (
-        resolved.packed_row_k_split,
-        resolved.packed_row_k_split_rows,
-    ) {
-        (Some(split), Some(rows)) => match (usize::try_from(split), usize::try_from(rows)) {
-            (Ok(k_split), Ok(rows_per_simdgroup)) if k_split > 1 => PackedRowGeometry {
-                rows_per_simdgroup,
-                k_split,
+    Ok(
+        match (
+            resolved.packed_row_k_split,
+            resolved.packed_row_k_split_rows,
+        ) {
+            (Some(split), Some(rows)) => match (usize::try_from(split), usize::try_from(rows)) {
+                (Ok(k_split), Ok(rows_per_simdgroup)) if k_split > 1 => PackedRowGeometry {
+                    rows_per_simdgroup,
+                    k_split,
+                },
+                (Ok(_), Ok(_)) => whole,
+                _ => {
+                    return Err(EmitError::PackedRowNotLowered {
+                        node: resolved.node,
+                    });
+                }
             },
+            (Some(_), None) => {
+                return Err(EmitError::PackedRowNotLowered {
+                    node: resolved.node,
+                });
+            }
             _ => whole,
         },
-        _ => whole,
-    }
+    )
 }
 
 /// The lane-run map the flat-block matvec renders, `None` for the lane-per-block map. The one

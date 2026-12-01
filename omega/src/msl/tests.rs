@@ -3393,7 +3393,8 @@ fn programmable_tiled_grid_emit_and_cache_follow_one_admission() {
         &admitted.grid,
         FloatLayout::BF16,
         AttentionRowSchedule::legacy(),
-    );
+    )
+    .expect("admitted specialization resolves");
     assert!(admitted_extras.dense_batched_gemm_axes.is_some());
     let admitted_key =
         kernel_cache_key(&bound, admitted_policy).expect("admitted identity resolves");
@@ -3427,7 +3428,8 @@ fn programmable_tiled_grid_emit_and_cache_follow_one_admission() {
         &denied.grid,
         FloatLayout::BF16,
         AttentionRowSchedule::legacy(),
-    );
+    )
+    .expect("denied specialization resolves");
     assert!(denied_extras.dense_batched_gemm_axes.is_none());
     let denied_key =
         kernel_cache_key(&bound, NumericPolicy::bit_exact()).expect("denied identity resolves");
@@ -6893,6 +6895,7 @@ fn packed_row_nsg2_doubles_the_threadgroup_width_for_a_packed_row_blocked_matmul
         NumericPolicy::default(),
         &EmitKnobs::default(),
     )
+    .expect("threadgroup width resolves for a lowered op")
     .expect("a packed row-blocked reduce always has a threadgroup width");
     assert_eq!(
         width,
@@ -6926,6 +6929,7 @@ fn ggml_port_doubles_the_threadgroup_width_for_a_packed_row_blocked_matmul() {
         NumericPolicy::default(),
         &EmitKnobs::default(),
     )
+    .expect("threadgroup width resolves for a lowered op")
     .expect("a packed row-blocked reduce always has a threadgroup width");
     assert_eq!(
         width,
@@ -6955,7 +6959,8 @@ fn packed_row_nsg2_off_leaves_the_threadgroup_width_unchanged() {
         "test fixture must actually take the row-blocked path for this assertion to mean anything",
     );
 
-    let (_base, split) = packed_row_dispatch(&bound, &block);
+    let (_base, split) = packed_row_dispatch(&bound, &block)
+        .expect("a lowered packed-row op records its rows");
     let expected_width = SIMD_WIDTH * split * packed_row_nsg_factor();
 
     let width = tiled_gemm_threadgroup_width(
@@ -6964,6 +6969,7 @@ fn packed_row_nsg2_off_leaves_the_threadgroup_width_unchanged() {
         NumericPolicy::default(),
         &EmitKnobs::default(),
     )
+    .expect("threadgroup width resolves for a lowered op")
     .expect("a packed row-blocked reduce always has a threadgroup width");
     assert_eq!(
         width, expected_width,
@@ -6986,7 +6992,7 @@ fn a_whole_block_lane_default_geometry_is_unsplit_and_leaves_its_kernel_key_with
         packed_row_block_lowered(&bound, &quantized, &EmitKnobs::default())
             .expect("fixture takes the row-blocked path");
 
-        let geometry = packed_row_geometry(&bound);
+        let geometry = packed_row_geometry(&bound).expect("a lowered packed-row op records its rows");
         let key = kernel_cache_key(&bound, NumericPolicy::default()).expect("key");
 
         assert_eq!(
@@ -7499,6 +7505,7 @@ fn per_query_head_grid_narrows_threadgroup_width_without_changing_total_threads(
         NumericPolicy::bit_exact(),
         &EmitKnobs::default(),
     )
+    .expect("threadgroup width resolves for a lowered op")
     .expect("a CachedAttention op always has a threadgroup width");
     let wide_width = tiled_gemm_threadgroup_width(
         &wide,
@@ -7506,6 +7513,7 @@ fn per_query_head_grid_narrows_threadgroup_width_without_changing_total_threads(
         NumericPolicy::bit_exact(),
         &EmitKnobs::default(),
     )
+    .expect("threadgroup width resolves for a lowered op")
     .expect("a CachedAttention op always has a threadgroup width");
     assert_eq!(
         wide_width,
@@ -7567,6 +7575,7 @@ fn lowering_keeps_the_per_query_head_grid_past_the_knee_when_the_shared_width_ex
             "query_groups {groups} at 160 keys"
         );
         let width = tiled_gemm_threadgroup_width(&op, &quantized, policy, &knobs)
+            .expect("threadgroup width resolves for a lowered op")
             .expect("a CachedAttention op always has a threadgroup width");
         assert!(
             width
@@ -11385,7 +11394,8 @@ fn q6k_single_token_matvec_folds_the_configured_rows_per_simdgroup() {
     let block = packed_row_block_lowered(&bound, &codecs, &EmitKnobs::default())
         .expect("fixture must take the row-blocked path");
     let lowered_bound = lowered(&bound, NumericPolicy::default(), &EmitKnobs::default());
-    let (groups, split) = packed_row_dispatch(&lowered_bound, &block);
+    let (groups, split) = packed_row_dispatch(&lowered_bound, &block)
+        .expect("a lowered packed-row op records its rows");
     let base_simdgroups = 8u64.div_ceil(rows as u64);
     assert_eq!((groups, split), (base_simdgroups, 1));
     assert_split_k_combine_rendered(&source);
@@ -13890,6 +13900,14 @@ fn packed_row_check_accepts_an_ordinary_lowered_packed_op() {
 #[test]
 fn packed_row_check_refuses_a_lone_packed_reduce_with_no_activation_rows() {
     let mut op = lone_packed_lowered_op();
+    let grid = grid_spec(
+        &op,
+        &op.operand_formats().collect::<Vec<_>>(),
+        NumericPolicy::default(),
+        false,
+        &EmitKnobs::default(),
+    )
+    .expect("grid resolves");
     op.activation_rows_per_fold = None;
 
     assert_eq!(
@@ -13901,14 +13919,7 @@ fn packed_row_check_refuses_a_lone_packed_reduce_with_no_activation_rows() {
             &op,
             NumericPolicy::default(),
             &EmitKnobs::default(),
-            &grid_spec(
-                &op,
-                &op.operand_formats().collect::<Vec<_>>(),
-                NumericPolicy::default(),
-                false,
-                &EmitKnobs::default(),
-            )
-            .expect("grid resolves"),
+            &grid,
             default_dense_mma_input_layout(&op, NumericPolicy::default()),
             AttentionRowSchedule::legacy(),
         ),

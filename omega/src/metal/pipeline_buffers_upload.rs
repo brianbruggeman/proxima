@@ -500,8 +500,10 @@ pub(super) fn pipeline_for(
     #[cfg(feature = "instrument")]
     {
         let quantized = bound.operand_formats().collect::<Vec<_>>();
-        if let Some(block) = crate::msl::packed_row_block(bound, &quantized, knobs) {
-            let geometry = crate::msl::packed_row_geometry(bound);
+        if let Some((block, geometry)) = crate::msl::packed_row_block(bound, &quantized, knobs)
+            .map(|block| crate::msl::packed_row_geometry(bound).map(|geometry| (block, geometry)))
+            .transpose()?
+        {
             let rows = geometry.rows_per_simdgroup;
             if let Ok((_, grid)) =
                 crate::msl::kernel_dispatch_shape(bound, numeric_policy, knobs)

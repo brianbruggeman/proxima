@@ -778,8 +778,8 @@ pub(super) fn push_packed_row_multi_row_body(
     let feature_axes = &block.feature_axes;
     let rank_len = rank.max(1);
     let operand_count = resolved.operands().len();
-    let rows = recorded_packed_rows(resolved);
-    let cap = recorded_activation_rows(resolved) as usize;
+    let rows = recorded_packed_rows(resolved)?;
+    let cap = recorded_activation_rows(resolved)? as usize;
     let (init_expr, _) = fold_init_tokens(init);
     let identity = cooperative_identity_token(resolved.node, reduce_op)?;
     let combine_fn = simd_combine_fn(resolved.node, reduce_op)?;

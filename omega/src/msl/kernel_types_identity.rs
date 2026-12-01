@@ -2004,13 +2004,15 @@ pub(crate) const fn codec_supports_pair_dot(codec: Codec) -> bool {
 /// controls how many output rows share one activation load.
 /// `lower` writes the count into [`BoundOp::packed_row_rows`] from the device's
 /// `Executes::packed_rows` and its per-layout table; this reads it back so the body, the grid
-/// and the kernel identity cannot disagree. `1` for an op `lower` left unrecorded, which no
-/// packed-row block reaches.
-pub(crate) fn recorded_packed_rows(resolved: &BoundOp) -> usize {
+/// and the kernel identity cannot disagree. An op `lower` left unrecorded is refused with
+/// [`EmitError::PackedRowNotLowered`]; no packed-row block reaches one.
+pub(crate) fn recorded_packed_rows(resolved: &BoundOp) -> Result<usize, EmitError> {
     resolved
         .packed_row_rows
         .and_then(|rows| usize::try_from(rows).ok())
-        .unwrap_or(1)
+        .ok_or(EmitError::PackedRowNotLowered {
+            node: resolved.node,
+        })
 }
 
 /// Rows one simdgroup folds for `codec` with the `EmitKnobs::packed_rows` override stripped, so

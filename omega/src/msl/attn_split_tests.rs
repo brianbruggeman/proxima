@@ -322,6 +322,7 @@ mod decode_split {
         let threads = grid_threads(op, &no_codecs, policy, false, &EmitKnobs::default())
             .expect("a CachedAttention op always has a thread count");
         let width = tiled_gemm_threadgroup_width(op, &no_codecs, policy, &EmitKnobs::default())
+            .expect("threadgroup width resolves for a lowered op")
             .expect("a CachedAttention op always has a threadgroup width");
         (threads / width, width)
     }

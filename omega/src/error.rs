@@ -419,8 +419,8 @@ pub enum EmitError {
     )]
     AttentionSplitsNotLowered { node: NodeId },
 
-    /// A packed-row op reached Metal emit with a lowered field missing: the activation rows per
-    /// fold, or the K-split rows beside a K split. `lower` never wrote it: the device stated no
+    /// A packed-row op reached Metal emit with a lowered field missing: the packed rows per
+    /// simdgroup (`packed_row_rows`), the activation rows per fold, or the K-split rows beside a K split. `lower` never wrote it: the device stated no
     /// packed-row facts or the op skipped `lower`. Emit has no schedule of its own to fall back to.
     #[error(
         "node {node} packed-row op carries an incomplete lowered schedule, so the op was not lowered"
