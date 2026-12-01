@@ -10,6 +10,7 @@ use super::codec_cache_key;
 use super::dialect::Msl;
 use super::elementwise_reduce_core::RECIPROCAL_DECOMPOSITION_MAX_ELEMENTS;
 use super::layout_render::buffer_rows;
+use super::packed_row_nsg_factor;
 use crate::render::hardware_facts;
 
 #[cfg(feature = "metal-tiled-gemm")]
@@ -145,6 +146,7 @@ pub fn executes_for(knobs: &EmitKnobs) -> Executes {
         .with_packed_k_split_max(Some(knobs.packed_k_split))
         .with_packed_rows_ksplit(u32::try_from(knobs.packed_rows_ksplit).ok())
         .with_packed_rows(stated_packed_rows(knobs.packed_rows), PACKED_ROWS_BY_LAYOUT)
+        .with_packed_row_simdgroups(u32::try_from(packed_row_nsg_factor()).ok())
         .with_packed_lane_run_bytes(u32::try_from(knobs.packed_lane_run_bytes).ok())
         .with_packed_scalar_run(u32::try_from(crate::sized::PACKED_ROW_SCALAR_RUN).ok())
         .with_unsafe_expert_sources(knobs.enable_unsafe_metal_expert_sources)
@@ -387,6 +389,10 @@ mod tests {
         assert_eq!(
             granted.stage_budget_bytes,
             Some(crate::sized::PACKED_ROW_LEVEL_STAGE_BUDGET_BYTES as u64)
+        );
+        assert_eq!(
+            granted.packed_row_simdgroups,
+            u32::try_from(packed_row_nsg_factor()).ok()
         );
     }
 }

@@ -620,6 +620,9 @@ pub struct Executes {
     /// registers than the base count allows, keyed by the bound layout, e.g. one entry of `2`;
     /// empty when every format takes [`Self::packed_rows`].
     pub packed_rows_by_layout: &'static [(BlockLayout, usize)],
+    /// Simdgroups that cooperate on one threadgroup of the row-blocked packed matvec, e.g.
+    /// `Some(2)`; `None` when the device states no packed-row launch.
+    pub packed_row_simdgroups: Option<u32>,
     /// Bytes of a block's low code plane one lane owns in a packed matvec, e.g. `Some(16)`;
     /// `Some(0)` turns the lane run off and `None` leaves it unknown.
     pub packed_lane_run_bytes: Option<u32>,
@@ -708,6 +711,7 @@ impl Executes {
         packed_rows_ksplit: None,
         packed_rows: None,
         packed_rows_by_layout: &[],
+        packed_row_simdgroups: None,
         packed_lane_run_bytes: None,
         packed_scalar_run: None,
         unsafe_expert_sources: false,
@@ -744,6 +748,7 @@ impl Executes {
         packed_rows_ksplit: None,
         packed_rows: None,
         packed_rows_by_layout: &[],
+        packed_row_simdgroups: None,
         packed_lane_run_bytes: None,
         packed_scalar_run: None,
         unsafe_expert_sources: false,
@@ -781,6 +786,7 @@ impl Executes {
             packed_rows_ksplit: self.packed_rows_ksplit,
             packed_rows: self.packed_rows,
             packed_rows_by_layout: self.packed_rows_by_layout,
+            packed_row_simdgroups: self.packed_row_simdgroups,
             packed_lane_run_bytes: self.packed_lane_run_bytes,
             packed_scalar_run: self.packed_scalar_run,
             unsafe_expert_sources: self.unsafe_expert_sources,
@@ -819,6 +825,7 @@ impl Executes {
             packed_rows_ksplit: self.packed_rows_ksplit,
             packed_rows: self.packed_rows,
             packed_rows_by_layout: self.packed_rows_by_layout,
+            packed_row_simdgroups: self.packed_row_simdgroups,
             packed_lane_run_bytes: self.packed_lane_run_bytes,
             packed_scalar_run: self.packed_scalar_run,
             unsafe_expert_sources: self.unsafe_expert_sources,
@@ -858,6 +865,7 @@ impl Executes {
             packed_rows_ksplit: self.packed_rows_ksplit,
             packed_rows: self.packed_rows,
             packed_rows_by_layout: self.packed_rows_by_layout,
+            packed_row_simdgroups: self.packed_row_simdgroups,
             packed_lane_run_bytes: self.packed_lane_run_bytes,
             packed_scalar_run: self.packed_scalar_run,
             unsafe_expert_sources: self.unsafe_expert_sources,
@@ -898,6 +906,7 @@ impl Executes {
             packed_rows_ksplit: self.packed_rows_ksplit,
             packed_rows: self.packed_rows,
             packed_rows_by_layout: self.packed_rows_by_layout,
+            packed_row_simdgroups: self.packed_row_simdgroups,
             packed_lane_run_bytes: self.packed_lane_run_bytes,
             packed_scalar_run: self.packed_scalar_run,
             unsafe_expert_sources: self.unsafe_expert_sources,
@@ -937,6 +946,7 @@ impl Executes {
             packed_rows_ksplit: self.packed_rows_ksplit,
             packed_rows: self.packed_rows,
             packed_rows_by_layout: self.packed_rows_by_layout,
+            packed_row_simdgroups: self.packed_row_simdgroups,
             packed_lane_run_bytes: self.packed_lane_run_bytes,
             packed_scalar_run: self.packed_scalar_run,
             unsafe_expert_sources: self.unsafe_expert_sources,
@@ -1042,6 +1052,16 @@ impl Executes {
         Self {
             packed_rows: rows,
             packed_rows_by_layout: by_layout,
+            ..self
+        }
+    }
+
+    /// Sets the simdgroups that cooperate on one threadgroup of the row-blocked packed matvec;
+    /// `None` leaves the launch unstated.
+    #[must_use]
+    pub const fn with_packed_row_simdgroups(self, simdgroups: Option<u32>) -> Self {
+        Self {
+            packed_row_simdgroups: simdgroups,
             ..self
         }
     }
@@ -1251,6 +1271,7 @@ impl Executes {
             packed_rows_ksplit: self.packed_rows_ksplit,
             packed_rows: self.packed_rows,
             packed_rows_by_layout: self.packed_rows_by_layout,
+            packed_row_simdgroups: self.packed_row_simdgroups,
             packed_lane_run_bytes: self.packed_lane_run_bytes,
             packed_scalar_run: self.packed_scalar_run,
             unsafe_expert_sources: self.unsafe_expert_sources,
@@ -1331,6 +1352,10 @@ impl Executes {
             },
             // a const fn cannot compare two tables, so the receiver's table stands
             packed_rows_by_layout: self.packed_rows_by_layout,
+            packed_row_simdgroups: match (self.packed_row_simdgroups, other.packed_row_simdgroups) {
+                (Some(left), Some(right)) => Some(if left < right { left } else { right }),
+                _ => None,
+            },
             packed_lane_run_bytes: match (self.packed_lane_run_bytes, other.packed_lane_run_bytes) {
                 (Some(left), Some(right)) => Some(if left < right { left } else { right }),
                 _ => None,
@@ -1642,27 +1667,33 @@ mod tests {
         let wide = Executes::BASE
             .with_packed_k_split_max(Some(8))
             .with_packed_rows_ksplit(Some(4))
+            .with_packed_row_simdgroups(Some(4))
             .with_packed_lane_run_bytes(Some(16))
             .with_packed_scalar_run(Some(8));
         let narrow = Executes::BASE
             .with_packed_k_split_max(Some(4))
             .with_packed_rows_ksplit(Some(2))
+            .with_packed_row_simdgroups(Some(2))
             .with_packed_lane_run_bytes(Some(0))
             .with_packed_scalar_run(Some(4));
         let both = wide.intersect(narrow);
         assert_eq!(Executes::CPU.packed_k_split_max, None);
         assert_eq!(Executes::CPU.packed_rows_ksplit, None);
+        assert_eq!(Executes::CPU.packed_row_simdgroups, None);
         assert_eq!(Executes::CPU.packed_lane_run_bytes, None);
         assert_eq!(Executes::CPU.packed_scalar_run, None);
         assert_ne!(Executes::BASE, wide);
         assert_eq!(both.packed_k_split_max, Some(4));
         assert_eq!(both.packed_rows_ksplit, Some(2));
+        assert_eq!(both.packed_row_simdgroups, Some(2));
         assert_eq!(both.packed_lane_run_bytes, Some(0));
         assert_eq!(both.packed_scalar_run, Some(4));
         let unknown = wide.intersect(Executes::BASE);
         assert_eq!(unknown.packed_k_split_max, None);
         assert_eq!(unknown.packed_scalar_run, None);
+        assert_eq!(unknown.packed_row_simdgroups, None);
         assert_eq!(wide.with(Form::Reduce).packed_rows_ksplit, Some(4));
+        assert_eq!(wide.with(Form::Reduce).packed_row_simdgroups, Some(4));
     }
 
     #[test]
