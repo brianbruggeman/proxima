@@ -21,7 +21,7 @@ use proxima_numeric::FloatLayout;
 use proxima_numeric::LevelTable;
 use proxima_numeric::block_layout::{BlockLayout, Plane, SubBlocks};
 
-use crate::lowering::packed_row::level_table_rendered;
+use crate::lowering::packed_row::{level_table_rendered, sub_block_cover};
 use super::sub_block_matvec::{SubBlockMatvecGeometry, SubBlockMatvecRefusal, lane_split, require, select_by_owned, typed_field_read};
 use super::tiled_gemm_cooperative_scan::FULL_UNROLL;
 
@@ -182,6 +182,7 @@ pub(super) fn level_matvec_msl(
 ///
 /// # Errors
 /// The property of `layout` or `geometry` the level matvec does not render.
+#[cfg(test)]
 #[must_use = "the refusal names why the format has no rendered matvec"]
 pub(super) fn level_reads_per_lane(
     layout: &BlockLayout,
@@ -301,45 +302,23 @@ struct Assembled<'a> {
 
 impl<'a> Assembled<'a> {
     fn of(layout: &'a BlockLayout, codes: Option<&'a LevelCodes<'a>>, geometry: &'a SubBlockMatvecGeometry) -> Result<Self, SubBlockMatvecRefusal> {
-        let sub = layout.sub.as_ref().ok_or(SubBlockMatvecRefusal("no sub-blocks"))?;
-        require(layout.scale_runs.is_none() && layout.multiplier == 1, "plain code multiplier")?;
-        require(layout.min.is_none() && sub.min.is_none(), "no min")?;
-        require(layout.element.packed_radix == 0, "plane coded element")?;
-        let scale_plane = sub.scale.low;
-        let scale_digit = scale_plane.digits[0];
-        let signed_bytes = sub.scale.code == FloatLayout::INT8;
-        require(!signed_bytes || sub.scale_multiplier == 1, "plain Q6_K scale")?;
-        if signed_bytes {
-            require(sub.scale.high.is_none() && sub.scale.bias == 0, "whole sub-block scale code")?;
-            require(scale_plane.bits == 8 && scale_digit.radix == sub.count && u32::from(scale_digit.stride_bits) == BYTE_BITS, "one scale byte per sub-block")?;
-            require(scale_plane.base_bits.is_multiple_of(BYTE_BITS), "scale bytes are aligned")?;
-        }
-        let low = layout.element.low;
-        let lane_digit = low.digits[0];
-        let grid_sign = match codes {
-            Some(LevelCodes { table: LevelTable::SignedGrid { lanes, sign, .. }, .. }) => {
-                require(lane_digit.stride_bits == 0 && lane_digit.radix == u16::from(*lanes), "a grid code covers its lanes")?;
-                require(geometry.run_elements == usize::from(*lanes), "a grid run is its lanes")?;
-                Some(sign)
-            }
-            _ => {
-                require(u32::from(lane_digit.stride_bits) == BYTE_BITS, "lane digit steps one byte")?;
-                None
-            }
+        let grid_lanes = match codes {
+            Some(LevelCodes { table: LevelTable::SignedGrid { lanes, .. }, .. }) => Some(*lanes),
+            _ => None,
         };
-        let lane_elements = usize::from(lane_digit.radix);
         let run = geometry.run_elements;
-        require(lane_elements.is_multiple_of(run), "run divides the lane digit")?;
-        let lane_runs = lane_elements / run;
-        require(geometry.threads_per_block.is_multiple_of(lane_runs) && geometry.lanes.is_multiple_of(geometry.threads_per_block), "threads tile the block")?;
-        let owned = geometry.threads_per_block / lane_runs;
+        let (lane_elements, lane_runs, owned, covered) =
+            sub_block_cover(layout, grid_lanes, run, geometry.threads_per_block, geometry.lanes).map_err(SubBlockMatvecRefusal)?;
+        let sub = layout.sub.as_ref().ok_or(SubBlockMatvecRefusal("no sub-blocks"))?;
+        let scale_plane = sub.scale.low;
+        let signed_bytes = sub.scale.code == FloatLayout::INT8;
+        let low = layout.element.low;
+        let grid_sign = match codes {
+            Some(LevelCodes { table: LevelTable::SignedGrid { sign, .. }, .. }) => Some(sign),
+            _ => None,
+        };
         let elements = usize::from(layout.elements);
-        let rest = elements / lane_elements;
-        require(rest.is_multiple_of(owned) && owned >= 1, "threads divide the rest digits")?;
-        let covered = rest / owned;
         let span = elements / usize::from(sub.count);
-        require(run <= span && span.is_multiple_of(run), "sub-blocks hold whole runs")?;
-        require(!signed_bytes || lane_elements.is_multiple_of(span), "sub-blocks hold whole lane digits")?;
         let tile = Tile { lane_elements, run, lane_runs, owned, covered };
         let scales = if signed_bytes { SubScales::Bytes } else { SubScales::Planes(PlaneScales::of(sub, &tile, span)?) };
         let code_step = if grid_sign.is_some() { 0 } else { BYTE_BITS as usize };

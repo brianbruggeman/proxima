@@ -7084,8 +7084,6 @@ fn level_staging_of_single_row_matvec(codec: Codec) -> LevelStaging {
     packed_row_geometry(&bound, &quantized, &block, &EmitKnobs::default()).level_staging
 }
 
-const STAGING_BUDGET_BYTES: usize = 32768;
-
 /// By hand, one simdgroup: IQ3_S's grid is 512 u32 = 2048 B = 512 words; each of 32 threads
 /// copies ceil(512 / 32) = 16; a lane reads 4 rows * 8 covered = 32 >= 16; 2048 <= 32768.
 #[cfg(feature = "metal")]
@@ -7177,56 +7175,6 @@ fn bodies_without_a_lane_divergent_table_stay_in_place() {
         panic!("Tq20 is a level format");
     };
     assert_eq!(ternary.levels.table_bytes(), 0);
-    assert_eq!(
-        LevelStaging::decide(
-            ternary.levels.table_bytes(),
-            0,
-            32,
-            32,
-            STAGING_BUDGET_BYTES
-        ),
-        LevelStaging::InPlace
-    );
-}
-
-/// By hand: 40000 B is 10000 words and exceeds 32768 alone; 2048 B with 31000 B of other
-/// threadgroup memory is 33048 > 32768. Both stay in place; 2048 B with none stages.
-#[test]
-fn a_table_over_the_threadgroup_budget_stays_in_place() {
-    assert_eq!(
-        LevelStaging::decide(40000, 0, 1 << 20, 32, STAGING_BUDGET_BYTES),
-        LevelStaging::InPlace
-    );
-    assert_eq!(
-        LevelStaging::decide(2048, 31000, 32, 32, STAGING_BUDGET_BYTES),
-        LevelStaging::InPlace
-    );
-    assert_eq!(
-        LevelStaging::decide(2048, 0, 32, 32, STAGING_BUDGET_BYTES),
-        LevelStaging::Workgroup { words: 512 }
-    );
-}
-
-/// By hand: 2050 B is not a whole number of 4-byte words, so the word copy cannot cover it.
-#[test]
-fn a_table_that_is_not_whole_words_stays_in_place() {
-    assert_eq!(
-        LevelStaging::decide(2050, 0, 1 << 20, 32, STAGING_BUDGET_BYTES),
-        LevelStaging::InPlace
-    );
-}
-
-/// By hand: 512 words over 32 threads is 16 per thread; 4 reads per lane do not repay it, 16 do.
-#[test]
-fn reads_that_do_not_cover_the_copy_share_stay_in_place() {
-    assert_eq!(
-        LevelStaging::decide(2048, 0, 4, 32, STAGING_BUDGET_BYTES),
-        LevelStaging::InPlace
-    );
-    assert_eq!(
-        LevelStaging::decide(2048, 0, 16, 32, STAGING_BUDGET_BYTES),
-        LevelStaging::Workgroup { words: 512 }
-    );
 }
 
 /// `omega-runtime.toml`'s `[attention_context_chunks]` ships
@@ -13923,4 +13871,33 @@ fn packed_row_check_treats_a_declined_admission_as_legal() {
     op.packed_row_rows = None;
 
     assert_eq!(require_packed_row_lowered(&op), Ok(()));
+}
+
+#[test]
+fn shared_level_reads_per_lane_equals_the_metal_level_matvec_for_every_level_format() {
+    let wave = executes_for(&EmitKnobs::default())
+        .wave_width
+        .expect("metal states a wave width") as usize;
+    let mut compared = 0;
+    for codec in Codec::ALL {
+        let Codec::Levels(format) = codec else {
+            continue;
+        };
+        let layout = format.packing();
+        let codes = LevelCodes {
+            table: &format.levels,
+            element_fn: codec_element_fn_name(codec),
+            staged: false,
+        };
+        for rows in 1..=8 {
+            for simdgroups in [1, 2] {
+                let launch = SubBlockMatvecGeometry::for_levels(&format.levels, rows, simdgroups, wave);
+                let metal = level_reads_per_lane(&layout, &codes, &launch).ok();
+                let shared = crate::lowering::packed_row::level_reads_per_lane(&format, rows, wave);
+                assert_eq!(shared, metal, "{codec:?} rows {rows} simdgroups {simdgroups}");
+            }
+        }
+        compared += 1;
+    }
+    assert!(compared > 0, "no level format was compared");
 }

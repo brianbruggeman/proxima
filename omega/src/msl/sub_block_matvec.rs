@@ -21,6 +21,8 @@ use proxima_numeric::LevelTable;
 use proxima_numeric::block_layout::{BlockLayout, Coded, Digit, Field};
 use proxima_numeric::row_block::native_field_admitted;
 
+use crate::lowering::packed_row::level_run_shape;
+
 use super::layout_render::hardware_type;
 use super::sub_block_assembled_matvec::assembled_matvec_msl;
 
@@ -125,34 +127,14 @@ impl SubBlockMatvecGeometry {
         }
     }
 
-    /// ggml's `kernel_mul_mv_iq4_xs_f32_impl` launch shape (ggml-metal.metal `ix = tiisg/16`,
-    /// `it = tiisg%16`): sixteen threads share a block, each reads a run of eight code bytes.
-    pub(super) const fn decode_levels(rows_per_simdgroup: usize, simdgroups: usize, lanes: usize) -> Self {
-        Self {
-            threads_per_block: 16,
-            code_read: CodeRead::Bytes,
-            ..Self::decode(rows_per_simdgroup, simdgroups, lanes)
-        }
-    }
-
-    /// ggml's `kernel_mul_mv_iq3_s_f32_impl` launch shape (`ib32 = tiisg`): a thread owns one 32-element
-    /// sub-block, eight threads share a block and four blocks are in flight per simdgroup. The run is
-    /// the grid's lanes, because one grid code covers exactly one run.
-    pub(super) const fn decode_signed_grid(rows_per_simdgroup: usize, simdgroups: usize, lanes: usize, grid_lanes: usize) -> Self {
-        Self {
-            run_elements: grid_lanes,
-            threads_per_block: 8,
-            code_read: CodeRead::Bytes,
-            ..Self::decode(rows_per_simdgroup, simdgroups, lanes)
-        }
-    }
-
-    /// The geometry for a level table: [`Self::decode_signed_grid`] for a signed grid, else
-    /// [`Self::decode_levels`], so a caller selecting a rendered level body does not match on the table.
+    /// The geometry for a level table, so a caller selecting a rendered level body does not match on the table.
     pub(super) fn for_levels(table: &LevelTable, rows_per_simdgroup: usize, simdgroups: usize, lanes: usize) -> Self {
-        match table {
-            LevelTable::SignedGrid { lanes: grid_lanes, .. } => Self::decode_signed_grid(rows_per_simdgroup, simdgroups, lanes, usize::from(*grid_lanes)),
-            _ => Self::decode_levels(rows_per_simdgroup, simdgroups, lanes),
+        let (run_elements, threads_per_block) = level_run_shape(table);
+        Self {
+            run_elements,
+            threads_per_block,
+            code_read: CodeRead::Bytes,
+            ..Self::decode(rows_per_simdgroup, simdgroups, lanes)
         }
     }
 }

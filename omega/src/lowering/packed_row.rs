@@ -482,3 +482,168 @@ pub(crate) const fn level_codec_row_body_rendered(
 ) -> bool {
     plain_product_reduce && real_float && executes.forms.contains(Form::LevelCodecRowBody)
 }
+
+const LEVEL_STAGING_WORD_BYTES: usize = 4;
+
+/// Stage a table when a lane-divergent table exists (`table_bytes > 0`), the copy is whole
+/// 32-bit words (`table_bytes % 4 == 0`), the table plus the kernel's other threadgroup
+/// memory fits `budget_bytes`, and one block step of reads (`reads_per_lane`) covers each
+/// thread's share of the copy (`ceil(words / workgroup_threads)`). `Some(words)` is the
+/// staged word count; `None` reads the table in place.
+///
+/// Worked by hand, at 32 threads, budget 32768, no other threadgroup memory:
+/// - 2048 B, 512 words, share 16, reads 32 >= 16 => `Some(512)`
+/// - 16 B, 4 words, share 1, reads 8 >= 1 => `Some(4)`
+/// - 0 B, no table => `None`
+/// - 2050 B, not whole words => `None`
+/// - 40000 B, over the budget => `None`
+///
+/// Composes: [`proxima_numeric::LevelTable::table_bytes`] (the size),
+/// [`Executes::stage_budget_bytes`] (the ceiling).
+pub(crate) const fn level_stage_words(
+    table_bytes: usize,
+    other_workgroup_bytes: usize,
+    reads_per_lane: usize,
+    workgroup_threads: usize,
+    budget_bytes: usize,
+) -> Option<usize> {
+    let words = table_bytes / LEVEL_STAGING_WORD_BYTES;
+    let whole_words = table_bytes > 0 && table_bytes.is_multiple_of(LEVEL_STAGING_WORD_BYTES);
+    let fits = table_bytes + other_workgroup_bytes <= budget_bytes;
+    let amortised = workgroup_threads > 0 && reads_per_lane >= words.div_ceil(workgroup_threads);
+    if whole_words && fits && amortised {
+        Some(words)
+    } else {
+        None
+    }
+}
+
+const LEVEL_RUN_ELEMENTS: usize = 8;
+const LEVEL_THREADS_PER_BLOCK: usize = 16;
+const SIGNED_GRID_THREADS_PER_BLOCK: usize = 8;
+const COVER_BYTE_BITS: u32 = 8;
+
+pub(crate) fn level_run_shape(table: &LevelTable) -> (usize, usize) {
+    match table {
+        LevelTable::SignedGrid { lanes, .. } => (usize::from(*lanes), SIGNED_GRID_THREADS_PER_BLOCK),
+        _ => (LEVEL_RUN_ELEMENTS, LEVEL_THREADS_PER_BLOCK),
+    }
+}
+
+pub(crate) fn sub_block_cover(
+    layout: &BlockLayout,
+    grid_lanes: Option<u8>,
+    run: usize,
+    threads_per_block: usize,
+    lanes: usize,
+) -> Result<(usize, usize, usize, usize), &'static str> {
+    let sub = layout.sub.as_ref().ok_or("no sub-blocks")?;
+    require_cover(layout.scale_runs.is_none() && layout.multiplier == 1, "plain code multiplier")?;
+    require_cover(layout.min.is_none() && sub.min.is_none(), "no min")?;
+    require_cover(layout.element.packed_radix == 0, "plane coded element")?;
+    let scale_plane = sub.scale.low;
+    let scale_digit = scale_plane.digits[0];
+    let signed_bytes = sub.scale.code == FloatLayout::INT8;
+    require_cover(!signed_bytes || sub.scale_multiplier == 1, "plain Q6_K scale")?;
+    if signed_bytes {
+        require_cover(sub.scale.high.is_none() && sub.scale.bias == 0, "whole sub-block scale code")?;
+        require_cover(
+            scale_plane.bits == 8
+                && scale_digit.radix == sub.count
+                && u32::from(scale_digit.stride_bits) == COVER_BYTE_BITS,
+            "one scale byte per sub-block",
+        )?;
+        require_cover(scale_plane.base_bits.is_multiple_of(COVER_BYTE_BITS), "scale bytes are aligned")?;
+    }
+    let lane_digit = layout.element.low.digits[0];
+    match grid_lanes {
+        Some(grid) => {
+            require_cover(lane_digit.stride_bits == 0 && lane_digit.radix == u16::from(grid), "a grid code covers its lanes")?;
+            require_cover(run == usize::from(grid), "a grid run is its lanes")?;
+        }
+        None => require_cover(u32::from(lane_digit.stride_bits) == COVER_BYTE_BITS, "lane digit steps one byte")?,
+    }
+    let lane_elements = usize::from(lane_digit.radix);
+    require_cover(lane_elements.is_multiple_of(run), "run divides the lane digit")?;
+    let lane_runs = lane_elements / run;
+    require_cover(threads_per_block.is_multiple_of(lane_runs) && lanes.is_multiple_of(threads_per_block), "threads tile the block")?;
+    let owned = threads_per_block / lane_runs;
+    let elements = usize::from(layout.elements);
+    let rest = elements / lane_elements;
+    require_cover(rest.is_multiple_of(owned) && owned >= 1, "threads divide the rest digits")?;
+    let covered = rest / owned;
+    let span = elements / usize::from(sub.count);
+    require_cover(run <= span && span.is_multiple_of(run), "sub-blocks hold whole runs")?;
+    require_cover(!signed_bytes || lane_elements.is_multiple_of(span), "sub-blocks hold whole lane digits")?;
+    Ok((lane_elements, lane_runs, owned, covered))
+}
+
+fn require_cover(condition: bool, reason: &'static str) -> Result<(), &'static str> {
+    if condition { Ok(()) } else { Err(reason) }
+}
+
+pub(crate) fn level_reads_per_lane(
+    format: &LevelFormat,
+    rows_per_simdgroup: usize,
+    lanes: usize,
+) -> Option<usize> {
+    if !level_table_rendered(&format.levels) {
+        return None;
+    }
+    let (run, threads_per_block) = level_run_shape(&format.levels);
+    let grid_lanes = match &format.levels {
+        LevelTable::SignedGrid { lanes: grid, .. } => Some(*grid),
+        _ => None,
+    };
+    sub_block_cover(&format.packing(), grid_lanes, run, threads_per_block, lanes)
+        .ok()
+        .map(|(_, _, _, covered)| rows_per_simdgroup * covered)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::level_stage_words;
+
+    const STAGING_BUDGET_BYTES: usize = 32768;
+
+    #[test]
+    fn a_linear_ladder_with_no_table_stays_in_place() {
+        assert_eq!(level_stage_words(0, 0, 32, 32, STAGING_BUDGET_BYTES), None);
+    }
+
+    #[test]
+    fn a_table_over_the_threadgroup_budget_stays_in_place() {
+        assert_eq!(
+            level_stage_words(40000, 0, 1 << 20, 32, STAGING_BUDGET_BYTES),
+            None
+        );
+        assert_eq!(
+            level_stage_words(2048, 31000, 32, 32, STAGING_BUDGET_BYTES),
+            None
+        );
+        assert_eq!(
+            level_stage_words(2048, 0, 32, 32, STAGING_BUDGET_BYTES),
+            Some(512)
+        );
+    }
+
+    #[test]
+    fn a_table_that_is_not_whole_words_stays_in_place() {
+        assert_eq!(
+            level_stage_words(2050, 0, 1 << 20, 32, STAGING_BUDGET_BYTES),
+            None
+        );
+    }
+
+    #[test]
+    fn reads_that_do_not_cover_the_copy_share_stay_in_place() {
+        assert_eq!(
+            level_stage_words(2048, 0, 4, 32, STAGING_BUDGET_BYTES),
+            None
+        );
+        assert_eq!(
+            level_stage_words(2048, 0, 16, 32, STAGING_BUDGET_BYTES),
+            Some(512)
+        );
+    }
+}

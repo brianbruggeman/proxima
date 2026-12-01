@@ -102,9 +102,10 @@ use proxima_tensor::{
 #[cfg(test)]
 use proxima_tensor::{Layout, Lookup};
 use sub_block_assembled_matvec::{
-    LevelCodes, assembled_multi_row_matvec_msl, level_matvec_msl, level_reads_per_lane,
-    level_stage_msl,
+    LevelCodes, assembled_multi_row_matvec_msl, level_matvec_msl, level_stage_msl,
 };
+#[cfg(test)]
+use sub_block_assembled_matvec::level_reads_per_lane;
 use sub_block_matvec::{SubBlockMatvecGeometry, sub_block_matvec_msl};
 
 mod emit_knobs;

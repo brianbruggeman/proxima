@@ -6,6 +6,7 @@ use super::dialect::Msl;
 use super::*;
 use crate::lowering::lone_packed_weight;
 use crate::lowering::packed_row::activation_buffer_is_word;
+use crate::lowering::packed_row::{level_reads_per_lane, level_stage_words};
 #[cfg(feature = "instrument")]
 use crate::lowering::packed_row::classify_packed_row_block_facts;
 #[cfg(test)]
@@ -4360,25 +4361,7 @@ pub(crate) enum LevelStaging {
     },
 }
 
-const LEVEL_STAGING_WORD_BYTES: usize = 4;
-
 impl LevelStaging {
-    /// Stage a table when a lane-divergent table exists (`table_bytes > 0`), the copy is whole
-    /// 32-bit words (`table_bytes % 4 == 0`), the table plus the kernel's other threadgroup
-    /// memory fits the Metal ceiling `budget_bytes`, and one block step of reads
-    /// (`reads_per_lane`) covers each thread's share of the copy
-    /// (`ceil(words / workgroup_threads)`). Otherwise `InPlace`.
-    ///
-    /// Worked by hand, at one simdgroup (32 threads), budget 32768, no other threadgroup memory:
-    /// - a 512 x u32 signed grid: 2048 B, 512 words, share `ceil(512 / 32)` = 16, reads
-    ///   `4 rows * 8 covered` = 32 >= 16, fits => `Workgroup { words: 512 }`
-    /// - a 16 x i8 explicit ladder: 16 B, 4 words, share 1, reads 8 >= 1 => `Workgroup { words: 4 }`
-    /// - a linear ladder: 0 B, no table => `InPlace`
-    /// - 2050 B: not a whole word count => `InPlace`
-    /// - 40000 B: over the budget => `InPlace`
-    ///
-    /// Composes: [`proxima_numeric::LevelTable::table_bytes`] (the size), [`PackedRowGeometry`]
-    /// (the rows and threads the reads and copy share come from), `crate::sized` (the ceiling).
     pub(crate) const fn decide(
         table_bytes: usize,
         other_workgroup_bytes: usize,
@@ -4386,15 +4369,15 @@ impl LevelStaging {
         workgroup_threads: usize,
         budget_bytes: usize,
     ) -> Self {
-        let words = table_bytes / LEVEL_STAGING_WORD_BYTES;
-        let whole_words = table_bytes > 0 && table_bytes.is_multiple_of(LEVEL_STAGING_WORD_BYTES);
-        let fits = table_bytes + other_workgroup_bytes <= budget_bytes;
-        let amortised =
-            workgroup_threads > 0 && reads_per_lane >= words.div_ceil(workgroup_threads);
-        if whole_words && fits && amortised {
-            Self::Workgroup { words }
-        } else {
-            Self::InPlace
+        match level_stage_words(
+            table_bytes,
+            other_workgroup_bytes,
+            reads_per_lane,
+            workgroup_threads,
+            budget_bytes,
+        ) {
+            Some(words) => Self::Workgroup { words },
+            None => Self::InPlace,
         }
     }
 }
@@ -4436,16 +4419,8 @@ fn level_staging_of(
     if !(single_row && selected == PackedBodySelect::LevelsRendered) {
         return LevelStaging::InPlace;
     }
-    let layout = format.packing();
-    let codes = LevelCodes {
-        table: &format.levels,
-        element_fn: codec_element_fn_name(block.codec),
-        staged: false,
-    };
     let (simdgroups, lanes) = (packed_row_nsg_factor() as usize, SIMD_WIDTH as usize);
-    let launch =
-        SubBlockMatvecGeometry::for_levels(&format.levels, rows_per_simdgroup, simdgroups, lanes);
-    let Ok(reads_per_lane) = level_reads_per_lane(&layout, &codes, &launch) else {
+    let Some(reads_per_lane) = level_reads_per_lane(&format, rows_per_simdgroup, lanes) else {
         return LevelStaging::InPlace;
     };
     LevelStaging::decide(
