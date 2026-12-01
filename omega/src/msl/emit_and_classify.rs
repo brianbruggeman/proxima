@@ -1,15 +1,16 @@
 use super::signature_tokens_prelude::{resolve_preamble_splices, splice_declares};
 use alloc::borrow::ToOwned;
 use proxima_numeric::float_layout::FloatLayout;
-use proxima_numeric::{LevelFormat, RowBlockShape, row_block_shape};
-use proxima_tensor::{Executes, Form};
 
 use super::dialect::Msl;
-use super::layout_render::hardware_type;
 use super::*;
-use crate::lowering::token_split::{
-    axes_fold_contiguously, routed_axes_leave_one_token_row, split_token_feature_axes,
-};
+use crate::lowering::packed_row::activation_buffer_is_word;
+#[cfg(feature = "instrument")]
+use crate::lowering::packed_row::classify_packed_row_block_facts;
+#[cfg(test)]
+use crate::lowering::packed_row::{block_row_body_rendered, level_row_body_rendered};
+#[cfg(feature = "metal-tiled-gemm")]
+use crate::lowering::token_split::axes_fold_contiguously;
 use crate::render;
 
 /// The tile layout a dense MMA stages its operands in when the config does not name one: bfloat16
@@ -2966,170 +2967,6 @@ pub(super) const TILE_DIM: usize = 8;
 /// `TILED_GEMM_BLOCK_N`) — this only fixes how many simdgroups split them.
 pub(super) const TILED_GEMM_NSG: usize = 4;
 
-/// The one decision that both [`grid_threads`] and
-/// [`push_cooperative_reduce_body`] must reach identically: whether this
-/// bound op takes the row-blocked packed path. They compute different things
-/// from it (dispatch geometry, kernel body), and a disagreement would not
-/// fail to compile — it would silently fold the wrong rows. So it is decided
-/// once, here, from the bound layout.
-pub(crate) struct PackedRowBlock {
-    /// operand index of the packed weight
-    pub(crate) weight: usize,
-    /// operand index of the single non-packed operand (the activation)
-    pub(crate) other: usize,
-    pub(crate) reduce_dim: usize,
-    /// which codec `weight`'s bytes are packed as — decides the block byte
-    /// width and which unpack function the emitted body calls.
-    pub(crate) codec: Codec,
-    /// output axes the activation owns exclusively, outermost first --
-    /// empty when the op's output axes do not split cleanly into a
-    /// token/feature ownership partition (every axis then counts as a
-    /// feature axis; see `push_packed_row_blocked_body`'s single-row arm).
-    pub(crate) token_axes: Vec<u16>,
-    /// output axes the weight owns exclusively, outermost first -- every
-    /// output axis when `token_axes` is empty.
-    pub(crate) feature_axes: Vec<u16>,
-}
-
-/// Product of `block.token_axes`' extents -- `1` when empty (no distinct
-/// token axis, or the split did not apply), matching an ordinary product
-/// over zero terms. [`push_packed_row_blocked_body`]'s own branch on
-/// whether this exceeds `1` is the single decision point for which kernel
-/// body shape gets emitted; [`kernel_cache_key`] and the dispatch-geometry
-/// functions below all re-derive the identical value from the identical
-/// block so none of them can drift from what the body actually emits.
-pub(super) fn packed_row_block_token_total(block: &PackedRowBlock, extents: &[u64]) -> u64 {
-    block
-        .token_axes
-        .iter()
-        .map(|&axis| extents[axis as usize])
-        .product()
-}
-
-/// Why a given [`BoundOp`] did NOT take the row-blocked packed kernel —
-/// `classify_packed_row_block`'s error arm, one variant per gate in that
-/// function's own condition order. `#[non_exhaustive]` so a new gate added
-/// later is a compile error at every match site instead of a silently
-/// unmatched `_`. Always compiled (not feature-gated itself) so
-/// `classify_packed_row_block` — called from the unconditional emit path
-/// — never needs a second copy of these seven conditions; only the public
-/// accessor `diagnose_packed_row_block` is gated behind `instrument`, this
-/// crate's diagnostic-only feature (see
-/// `crate::metal::execute_plan_op_timed`'s own doc for why diagnostics
-/// live behind that gate).
-#[derive(Debug, Clone, PartialEq, Eq)]
-#[non_exhaustive]
-pub enum PackedRowBlockRejection {
-    /// `reduce_is_cooperative` is false — not `Add`/`Multiply`/`Maximum`/
-    /// `Minimum`, or the op gathers.
-    NotCooperativeReduce,
-    /// Not a `Reduce { keep: Keep::Reduce, .. }` at all.
-    NotReduceKeepReduce,
-    /// `quantized.len() != 2` — not a two-operand (weight, activation) op.
-    OperandCountNotTwo,
-    /// Neither exactly zero nor exactly one operand is packed.
-    NotExactlyOnePackedOperand,
-    /// Gathered packed weights need the opt-in gathered row renderer; the
-    /// default build keeps the generic cooperative gather-aware path until
-    /// `metal-gathered-packed-row` has been enabled and measured.
-    GatheredOperand,
-    /// The packed operand's codec is not in the codec table of the path that
-    /// asked: `row_block_extent_multiple` for the row-blocked kernel (the
-    /// K-quant family plus [`Codec::Q8_0`]/[`Codec::Q4_0`], whose eight
-    /// contiguous 32-element blocks span exactly one 256-element super-block, see
-    /// `block_super_element_msl`), or the
-    /// `tiled_decode` descriptions for the tiled and expert-grouped GEMM. Every
-    /// other codec always takes the fully generic per-element path. Checked by
-    /// WHITELISTING the admitted variants rather than blacklisting one codec by
-    /// `==` -- an equality check against one codec silently admits any OTHER
-    /// codec whose extent happens to be a multiple of the block
-    /// (`docs/discipline.md`'s own landmine: `Q8_0`'s addition was caught only
-    /// because this was rewritten as a match).
-    NotKQuantCodec,
-    /// The reduce folds ZERO axes into its output — degenerate, never
-    /// observed on a real matmul (kept so the match stays exhaustive over
-    /// every way `reduce_dims` (`reduction_dims`) can come back empty).
-    NotExactlyOneReduceDim { reduce_dims: Vec<u16> },
-    /// More than one reduce dim, but they do NOT nest contiguously for both
-    /// operands (see `classify_packed_row_block`'s own doc for the
-    /// contiguous-fold check this fails) — cannot be treated as one
-    /// flattened reduction, so the generic per-element path runs instead.
-    ReduceDimsNotContiguous { reduce_dims: Vec<u16> },
-    /// A level-set codec has a rendered single-row matvec only; an op that folds more than one
-    /// token row takes the generic cooperative or tiled path.
-    MultiRowBodyMissing,
-    /// A level-set codec has a rendered row-blocked body only for a plain-product f32 reduce
-    /// (`level_codec_row_body_rendered`); any other op runs on the cooperative kernel.
-    LevelBodyNotRendered,
-    /// A unit-scale block codec has a rendered row-blocked body only for a plain-product f32
-    /// reduce (`block_codec_row_body_rendered`); any other op runs on the cooperative kernel.
-    BlockBodyNotRendered,
-    /// [`EmitKnobs::packed_row_disable`] names the codec: the same-binary A/B control that keeps it on
-    /// the generic cooperative kernel.
-    RowBlockSwitchedOff,
-    /// The packed row renderer binds its plain activation as a float buffer.
-    NarrowActivation,
-    /// The device admits expert sources its classifier would otherwise reject, which read through
-    /// the descriptor-aware element reader the row-blocked pointer hoisting cannot share.
-    UnsafeExpertSources,
-    /// The packed operand's stride at the innermost reduce dim is not 1.
-    NonUnitWeightStride { stride: i64 },
-    /// The flattened extent across every reduce dim is not a whole
-    /// multiple of the codec table's block: [`Q4K_BLOCK_ELEMENTS`] for the
-    /// row-blocked kernel, the codec's `tiled_decode` block for the tiled
-    /// and expert-grouped GEMM.
-    ExtentNotBlockMultiple { extent: u64 },
-}
-
-/// The row-blocked admission decision, read from the device's `Executes` facts alone: what
-/// `lower` runs per op to write [`BoundOp::packed_row_rows`], and what
-/// [`diagnose_packed_row_block`] reports. The unsafe-expert-sources escape hatch, the gathered
-/// multi-row grant ([`Form::GatheredPackedRows`]), the word layout of the narrow-activation check
-/// and the disabled formats all arrive as facts, never as knobs or cargo features.
-pub(crate) fn classify_packed_row_block_facts(
-    resolved: &BoundOp,
-    quantized: &[Option<Codec>],
-    executes: &Executes,
-) -> Result<PackedRowBlock, PackedRowBlockRejection> {
-    if executes.unsafe_expert_sources {
-        return Err(PackedRowBlockRejection::UnsafeExpertSources);
-    }
-    let block = classify_packed_row_block_with(
-        resolved,
-        quantized,
-        executes.forms.contains(Form::GatheredPackedRows),
-        row_block_extent_multiple,
-    )?;
-    let word_scalar = executes
-        .word_layout
-        .and_then(|layout| hardware_type(&layout));
-    if crate::bind_plan::routed_product_activation(resolved).is_some()
-        && device_scalar_token(resolved.dtype) != word_scalar
-    {
-        return Err(PackedRowBlockRejection::NarrowActivation);
-    }
-    if matches!(block.codec, Codec::Levels(_))
-        && packed_row_block_token_total(&block, &resolved.extents) > 1
-    {
-        return Err(PackedRowBlockRejection::MultiRowBodyMissing);
-    }
-    if matches!(block.codec, Codec::Levels(_)) && !level_row_body_rendered(resolved, &block) {
-        return Err(PackedRowBlockRejection::LevelBodyNotRendered);
-    }
-    if block_rendered_elements(block.codec).is_some() {
-        if packed_row_block_token_total(&block, &resolved.extents) > 1 {
-            return Err(PackedRowBlockRejection::MultiRowBodyMissing);
-        }
-        if !block_row_body_rendered(resolved, &block) {
-            return Err(PackedRowBlockRejection::BlockBodyNotRendered);
-        }
-    }
-    if executes.packed_row_disables(&block.codec) {
-        return Err(PackedRowBlockRejection::RowBlockSwitchedOff);
-    }
-    Ok(block)
-}
-
 /// The pre-lowering knob-reading decision, kept as the differential oracle for
 /// [`classify_packed_row_block_facts`].
 #[cfg(test)]
@@ -3138,11 +2975,13 @@ pub(super) fn classify_packed_row_block(
     quantized: &[Option<Codec>],
     knobs: &EmitKnobs,
 ) -> Result<PackedRowBlock, PackedRowBlockRejection> {
+    let facts = executes();
     let block = classify_packed_row_block_with(
         resolved,
         quantized,
         cfg!(feature = "metal-gathered-packed-row"),
-        row_block_extent_multiple,
+        |codec| row_block_extent_multiple(codec, &facts),
+        facts.contraction,
     )?;
     if let Some(slot) = crate::bind_plan::routed_product_activation(resolved)
         && device_scalar_token(knobs.operand_dtype(resolved.operands()[slot].0, resolved.dtype))
@@ -3155,10 +2994,11 @@ pub(super) fn classify_packed_row_block(
     {
         return Err(PackedRowBlockRejection::MultiRowBodyMissing);
     }
-    if matches!(block.codec, Codec::Levels(_)) && !level_row_body_rendered(resolved, &block) {
+    if matches!(block.codec, Codec::Levels(_)) && !level_row_body_rendered(resolved, &block, &facts)
+    {
         return Err(PackedRowBlockRejection::LevelBodyNotRendered);
     }
-    if block_rendered_elements(block.codec).is_some() {
+    if block_rendered_elements(block.codec, &facts).is_some() {
         if packed_row_block_token_total(&block, &resolved.extents) > 1 {
             return Err(PackedRowBlockRejection::MultiRowBodyMissing);
         }
@@ -3170,99 +3010,6 @@ pub(super) fn classify_packed_row_block(
         return Err(PackedRowBlockRejection::RowBlockSwitchedOff);
     }
     Ok(block)
-}
-
-fn block_row_body_rendered(resolved: &BoundOp, block: &PackedRowBlock) -> bool {
-    let BoundOpKind::Reduce { reduce_op, .. } = &resolved.kind else {
-        return false;
-    };
-    block_codec_row_body_rendered(
-        is_plain_product_reduce(resolved, *reduce_op, block.weight, block.other),
-        resolved.dtype == DType::FLOAT32,
-    )
-}
-
-fn level_row_body_rendered(resolved: &BoundOp, block: &PackedRowBlock) -> bool {
-    let BoundOpKind::Reduce { reduce_op, .. } = &resolved.kind else {
-        return false;
-    };
-    level_codec_row_body_rendered(
-        is_plain_product_reduce(resolved, *reduce_op, block.weight, block.other),
-        resolved.dtype == DType::FLOAT32,
-    )
-}
-
-/// The codec table of the row-blocked packed kernel: `Some(n)` when its lane
-/// math serves the codec, `n` being the reduce-extent multiple that math needs.
-/// Every admitted codec reads through the 256-element super-block addressing
-/// span (`Q8_0` and `Q4_0` as eight real blocks), so `n` is
-/// [`Q4K_BLOCK_ELEMENTS`] for all of them. Exhaustive over [`Codec`], so a new
-/// codec forces a decision here instead of slipping through.
-pub(super) fn row_block_extent_multiple(codec: Codec) -> Option<usize> {
-    match codec {
-        Codec::Levels(format) if level_row_block_elements(&format).is_some() => {
-            level_row_block_elements(&format)
-        }
-        _ if legacy_super_block_arm(codec) => Some(Q4K_BLOCK_ELEMENTS),
-        _ => block_rendered_elements(codec),
-    }
-}
-
-/// The block elements of a codec the layout-rendered `CodeRead::Planes` body serves: a unit-scale
-/// `RowBlockShape::Block` whose plane read `FlatBlockForm::plan_planes` accepts, outside the legacy
-/// arms and the level formats (which read through their level table, not the planes). The reduce
-/// extent need only be a multiple of this, not of 256. Admission here and the emitted body both
-/// derive from this one decision.
-pub(super) fn block_rendered_elements(codec: Codec) -> Option<usize> {
-    if let Some(layout) = scalar_run_read(codec) {
-        FlatBlockForm::plan_scalar(layout, crate::sized::PACKED_ROW_SCALAR_RUN).ok()?;
-        return Some(crate::sized::PACKED_ROW_SCALAR_RUN);
-    }
-    if legacy_super_block_arm(codec) || matches!(codec, Codec::Levels(_)) {
-        return None;
-    }
-    let Some(RowBlockShape::Block { elements, .. }) = row_block_shape(&codec) else {
-        return None;
-    };
-    let layout = codec.block_layout()?;
-    FlatBlockForm::plan_planes(&layout).ok()?;
-    Some(usize::from(elements))
-}
-
-/// The scalar float layout the run body reads, as the Metal hardware type of that layout (`half`,
-/// `bfloat`): `RowBlockShape::Scalar` from `row_block_shape` whose layout `hardware_type` names a
-/// 16-bit type. The run pointer is cast to that type, so `Float16` (bound `half`) and `BFloat16`
-/// (bound `uchar`) take one arm. A scalar this does not name stays on the cooperative kernel.
-pub(super) fn scalar_run_read(codec: Codec) -> Option<FloatLayout> {
-    let (Some(RowBlockShape::Scalar), Codec::Scalar(layout)) = (row_block_shape(&codec), codec)
-    else {
-        return None;
-    };
-    matches!(hardware_type(&layout), Some("half" | "bfloat")).then_some(layout)
-}
-
-/// Whether the block body renders the op: a plain-product reduce over real f32 activations.
-/// Evaluated by `classify_packed_row_block` (admission) and
-/// `PackedBodySelect::select` (emission), so a codec is admitted exactly where emission renders it.
-pub(super) const fn block_codec_row_body_rendered(
-    plain_product_reduce: bool,
-    real_float: bool,
-) -> bool {
-    plain_product_reduce && real_float
-}
-
-/// The reduce-extent multiple of a level-set format the row-blocked kernel renders: one block of
-/// its packed layout. Decided by the properties `level_matvec_msl` covers (an explicit ladder or a signed
-/// grid with a per-element sign plane, sub-block scales, no block min) and never by a format name, so a refusal there is a refusal here.
-const fn level_row_block_elements(format: &LevelFormat) -> Option<usize> {
-    let layout = format.packing();
-    let ladder = level_table_rendered(&format.levels);
-    let scaled_sub_blocks = matches!(layout.sub, Some(sub) if sub.min.is_none());
-    if ladder && scaled_sub_blocks && layout.min.is_none() && layout.scale_runs.is_none() {
-        Some(layout.elements as usize)
-    } else {
-        None
-    }
 }
 
 /// The codec table of the tiled and expert-grouped GEMM: the [`tiled_decode`]
@@ -3289,136 +3036,6 @@ pub(super) fn scalar_weight_widens(codec: Codec, knobs: &EmitKnobs) -> bool {
     !stored.same_format(&knobs.grouped_gemm_formats().dequant_out)
 }
 
-/// [`classify_packed_row_block`] with the multi-row gathered rejection
-/// optionally lifted and the codec table swapped: `admit_gathered_rows` is only
-/// ever `true` from [`classify_tiled_gemm`], whose expert-grouped path selects
-/// the tokens that share one expert itself and so never reuses a weight row
-/// across tokens that route elsewhere, and `extent_multiple` is the calling
-/// path's own codec table ([`row_block_extent_multiple`] here,
-/// `tiled_gemm_extent_multiple` there): the structure checks below (one packed
-/// operand, contiguous reduce, unit weight stride, token and feature split)
-/// are the same for both, only which codecs and which extent multiple differ.
-pub(super) fn classify_packed_row_block_with(
-    resolved: &BoundOp,
-    quantized: &[Option<Codec>],
-    admit_gathered_rows: bool,
-    extent_multiple: fn(Codec) -> Option<usize>,
-) -> Result<PackedRowBlock, PackedRowBlockRejection> {
-    if !resolved.reduce_admits_tree {
-        return Err(PackedRowBlockRejection::NotCooperativeReduce);
-    }
-    let BoundOpKind::Reduce {
-        keep: Keep::Reduce,
-        output_axes,
-        out_layout,
-        ..
-    } = &resolved.kind
-    else {
-        return Err(PackedRowBlockRejection::NotReduceKeepReduce);
-    };
-    if quantized.len() != 2 {
-        return Err(PackedRowBlockRejection::OperandCountNotTwo);
-    }
-    let packed: Vec<(usize, Codec)> = quantized
-        .iter()
-        .enumerate()
-        .filter_map(|(index, codec)| codec.map(|codec| (index, codec)))
-        .collect();
-    let [(weight, codec)] = packed[..] else {
-        return Err(PackedRowBlockRejection::NotExactlyOnePackedOperand);
-    };
-    let Some(block_multiple) = extent_multiple(codec) else {
-        return Err(PackedRowBlockRejection::NotKQuantCodec);
-    };
-    let other = 1 - weight;
-    let reduce_dims: Vec<u16> = (0..resolved.extents.len() as u16)
-        .filter(|dim| !output_axes.contains(dim))
-        .collect();
-    let Some(&innermost) = reduce_dims.last() else {
-        return Err(PackedRowBlockRejection::NotExactlyOneReduceDim { reduce_dims });
-    };
-    // MULTIPLE reduce dims are only a single logical reduction if they are
-    // CONTIGUOUS in memory for BOTH operands: `attn_output`'s own reduce
-    // folds three axes (kv-head-group x query-group x head-dim) that are
-    // exactly the row-major decomposition of one 4096-wide embedding axis
-    // (`docs/discipline.md`'s "print the gate, don't infer it" table: weight
-    // strides `[512, 128, 1]` against extents `[8, 4, 128]` — each outer
-    // dim's stride equals the product of every dim nested inside it). The
-    // row-blocked kernel body walks the flattened `reduction_total` range
-    // with ONE stride per operand (`crate::metal::pack_reduce_uniforms`
-    // already packs `reduction_total` as the product across every reduce
-    // dim, generic in dim count), so folding is sound exactly when this
-    // check passes — never a special case for three dims specifically.
-    for operand in [weight, other] {
-        let layout = &resolved.operands()[operand].1;
-        if !axes_fold_contiguously(&reduce_dims, &resolved.extents, layout) {
-            return Err(PackedRowBlockRejection::ReduceDimsNotContiguous {
-                reduce_dims: reduce_dims.clone(),
-            });
-        }
-    }
-    // the packed operand must be contiguous along the INNERMOST (fastest)
-    // reduce dim (its super-blocks run along `k`), and the flattened extent
-    // across every folded reduce dim must be whole super-blocks.
-    let stride = resolved.operands()[weight].1.stride(innermost);
-    if stride != 1 {
-        return Err(PackedRowBlockRejection::NonUnitWeightStride { stride });
-    }
-    let extent: u64 = reduce_dims
-        .iter()
-        .map(|&dim| resolved.extents[dim as usize])
-        .product();
-    if !(extent as usize).is_multiple_of(block_multiple) {
-        return Err(PackedRowBlockRejection::ExtentNotBlockMultiple { extent });
-    }
-    let weight_layout = &resolved.operands()[weight].1;
-    let other_layout = &resolved.operands()[other].1;
-    let split = split_token_feature_axes(
-        output_axes,
-        weight_layout,
-        other_layout,
-        out_layout,
-        &resolved.extents,
-    );
-    // a declined split reads one token row; the single-row body walks each output element
-    let (candidate_token_axes, candidate_feature_axes) = match split {
-        Some((token_axes, feature_axes)) => routed_axes_leave_one_token_row(
-            resolved,
-            weight,
-            token_axes,
-            feature_axes,
-            output_axes,
-            executes().contraction,
-        ),
-        None => (Vec::new(), output_axes.to_vec()),
-    };
-    let gathered_token_total = candidate_token_axes
-        .iter()
-        .map(|&axis| resolved.extents[axis as usize])
-        .product::<u64>();
-    let gathered_multi_row = gather_count(resolved) != 0 && gathered_token_total > 1;
-    if gathered_multi_row && !admit_gathered_rows {
-        return Err(PackedRowBlockRejection::GatheredOperand);
-    }
-    // A routed row's weight IS different per token, so it cannot be shared
-    // across the multi-row activation group the way the dense path shares
-    // it -- but `push_packed_row_multi_row_body` now re-gathers the
-    // expert base per token slot instead of hoisting it once, so a gathered
-    // op takes the SAME token/feature split a dense op would: `selected`
-    // (and `sequence`) as the token axis, `d_out` as the feature axis. Each
-    // token still reads its own expert's slab exactly once -- no row is
-    // shared, none is re-fetched per output element.
-    let (token_axes, feature_axes) = (candidate_token_axes, candidate_feature_axes);
-    Ok(PackedRowBlock {
-        weight,
-        other,
-        reduce_dim: innermost as usize,
-        codec,
-        token_axes,
-        feature_axes,
-    })
-}
-
 pub(crate) fn packed_row_block(
     resolved: &BoundOp,
     quantized: &[Option<Codec>],
@@ -3431,14 +3048,24 @@ pub(crate) fn packed_row_block(
     if knobs.enable_unsafe_metal_expert_sources {
         return None;
     }
+    let facts = executes_for(knobs);
     // The operand dtype table is a plan knob `lower` cannot see, so the narrow check stays here.
     if let Some(slot) = crate::bind_plan::routed_product_activation(resolved)
-        && device_scalar_token(knobs.operand_dtype(resolved.operands()[slot].0, resolved.dtype))
-            != layout_render::hardware_word().map(|word| word.scalar)
+        && !activation_buffer_is_word(
+            knobs.operand_dtype(resolved.operands()[slot].0, resolved.dtype),
+            &facts,
+        )
     {
         return None;
     }
-    classify_packed_row_block_with(resolved, quantized, true, row_block_extent_multiple).ok()
+    classify_packed_row_block_with(
+        resolved,
+        quantized,
+        true,
+        |codec| row_block_extent_multiple(codec, &facts),
+        facts.contraction,
+    )
+    .ok()
 }
 
 /// Public diagnostic seam for `classify_tiled_gemm`, same shape as
@@ -3639,6 +3266,7 @@ pub(super) fn classify_tiled_gemm(
             quantized,
             cfg!(feature = "metal-grouped-gemm") || cfg!(feature = "metal-gathered-packed-row"),
             tiled_gemm_extent_multiple,
+            executes().contraction,
         )
         .map_err(TiledGemmRejection::NotPackedRowBlock)?;
         let mut gathered = classify_expert_gather(resolved, weight)?;
@@ -4779,6 +4407,7 @@ fn level_staging_of(
         *reduce_op,
         block,
         knobs.enable_unsafe_metal_expert_sources,
+        &executes_for(knobs),
     );
     if !(single_row && selected == PackedBodySelect::LevelsRendered) {
         return LevelStaging::InPlace;
@@ -4871,6 +4500,7 @@ pub(super) fn flat_lane_run(
         *reduce_op,
         block,
         knobs.enable_unsafe_metal_expert_sources,
+        &executes_for(knobs),
     ) == PackedBodySelect::FlatRendered;
     let run_bytes = usize::try_from(resolved.packed_row_lane_run_bytes.filter(|_| flat)?).ok()?;
     LaneRun::derive(&block.codec.block_layout()?, run_bytes)
@@ -5032,7 +4662,7 @@ pub(super) fn classify_dense_batched_gemm(
         }
         if quantized.iter().any(|codec| match codec {
             None => false,
-            Some(codec) => layout_render::one_element_float_layout(codec).is_none(),
+            Some(codec) => codec.one_element_float_layout().is_none(),
         }) {
             return Err(DenseBatchedGemmRejection::OperandIsPacked);
         }

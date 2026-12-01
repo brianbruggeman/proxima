@@ -35,6 +35,29 @@ pub(crate) const SCALAR_SPELLINGS: [Option<(&str, Option<&str>)>; HARDWARE_COUNT
 /// first, `float`. Stated once as a position beside the table it indexes.
 pub(crate) const WORD: HardwareScalar = HardwareScalar::row(0);
 
+/// The rows of [`SCALAR_SPELLINGS`] a Metal device buffer holds at their own width, `float` (the
+/// word) and `half`; every other layout binds as the word. `device_scalar_token` and the
+/// `Executes::buffer_rows` fact both read this one list.
+pub(crate) const BUFFER_SCALARS: [HardwareScalar; 2] = [WORD, HardwareScalar::row(2)];
+
+/// [`BUFFER_SCALARS`] as the mask `Executes::with_buffer_rows` takes: bit `index` per row.
+#[must_use]
+pub(crate) fn buffer_rows() -> u32 {
+    BUFFER_SCALARS
+        .iter()
+        .fold(0_u32, |mask, row| mask | (1 << row.index()))
+}
+
+/// The Metal scalar a device buffer of `layout` holds: its own row's spelling when
+/// [`BUFFER_SCALARS`] lists it, else the word's.
+#[must_use]
+pub(crate) fn buffer_scalar_name(layout: &FloatLayout) -> Option<&'static str> {
+    let row = HardwareScalar::of(&Msl, layout)
+        .filter(|row| BUFFER_SCALARS.contains(row))
+        .unwrap_or(WORD);
+    SCALAR_SPELLINGS[row.index()].map(|(name, _)| name)
+}
+
 /// A Metal scalar type a [`FloatLayout`] equals field by field: its name and the bytes one
 /// element occupies. The vector and `simdgroup` 8x8 spellings derive from the name.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -546,22 +569,6 @@ pub fn readable_scalar_cache(format: &NumericFormat) -> Option<(FloatLayout, &'s
     FormatCodec::for_format(format)
         .is_some_and(|codec| codec.can_encode())
         .then_some((*layout, storage))
-}
-
-/// The float layout of a format that stores one element per packed block in a whole number of
-/// bytes dividing 32 bits (8, 16 or 32), which a kernel can read as a typed or byte buffer and
-/// decode one code at a time with [`layout_load_msl`]. `None` for a block or level format, a
-/// sub-byte or odd-width scalar, and an integer layout (no exponent field). Decided from the
-/// description alone, never from a format name: the dense GEMM's admission and its wide weight
-/// stage both ask this one question.
-#[must_use]
-pub fn one_element_float_layout(format: &NumericFormat) -> Option<FloatLayout> {
-    let NumericFormat::Scalar(layout) = format else {
-        return None;
-    };
-    let width = layout.width();
-    let whole = matches!(width, 8 | 16 | 32) && format.packed_elements() == 1;
-    (whole && layout.exponent_bits > 0).then_some(*layout)
 }
 
 /// What a kernel needs to read a whole-byte scalar K/V cache: the buffer element type, the
@@ -1305,9 +1312,26 @@ fn run_element_msl(layout: &BlockLayout, name: &str, lane: usize) -> String {
 
 #[cfg(test)]
 mod hardware_type_tests {
-    use super::HardwareType;
+    use super::{HardwareType, buffer_scalar_name, hardware_type};
+    use crate::msl::device_scalar_token;
     use crate::msl::dialect::Msl;
     use crate::render::HardwareScalar;
+    use proxima_numeric::DType;
+    use proxima_numeric::float_layout::HARDWARE;
+
+    #[test]
+    fn buffer_scalar_is_the_half_row_for_half_fields_and_the_word_for_every_other_layout() {
+        for layout in HARDWARE {
+            let before = match hardware_type(&layout) {
+                Some("half") => "half",
+                _ => "float",
+            };
+
+            assert_eq!(buffer_scalar_name(&layout), Some(before), "{layout:?}");
+            assert_eq!(device_scalar_token(DType::Layout(layout)), Some(before));
+        }
+        assert_eq!(device_scalar_token(DType::Bool), Some("float"));
+    }
 
     #[test]
     fn zero_literal_takes_the_suffix_column_and_casts_a_type_with_no_suffix() {

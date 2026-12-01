@@ -9,6 +9,7 @@ use super::PACKED_ROWS_PER_GROUP;
 use super::codec_cache_key;
 use super::dialect::Msl;
 use super::elementwise_reduce_core::RECIPROCAL_DECOMPOSITION_MAX_ELEMENTS;
+use super::layout_render::buffer_rows;
 use crate::render::hardware_facts;
 
 #[cfg(feature = "metal-tiled-gemm")]
@@ -96,6 +97,7 @@ pub fn executes_for(knobs: &EmitKnobs) -> Executes {
     let granted = Executes::BASE
         .with_hardware_rows(rows)
         .with_word_layout(word)
+        .with_buffer_rows(buffer_rows())
         .with(Form::ElementwiseTwin)
         .with(Form::ReduceEpilogue)
         .with(Form::ReduceBroadcastEpilogue)
@@ -159,6 +161,11 @@ pub fn executes_for(knobs: &EmitKnobs) -> Executes {
     } else {
         granted
     };
+    let granted = if cfg!(feature = "metal") {
+        granted.with(Form::LevelCodecRowBody)
+    } else {
+        granted
+    };
     let granted = if cfg!(feature = "metal-moe-mul-mat-id") {
         granted.with(Form::RoundBatchedReduce)
     } else {
@@ -199,7 +206,7 @@ mod tests {
     use proxima_tensor::AttentionSchedule;
 
     use super::*;
-    use crate::msl::layout_render::{SCALAR_SPELLINGS, WORD};
+    use crate::msl::layout_render::{BUFFER_SCALARS, SCALAR_SPELLINGS, WORD, buffer_rows};
 
     #[test]
     fn metal_attention_fact_equals_the_sized_constants_field_by_field() {
@@ -342,6 +349,21 @@ mod tests {
             granted.hardware_rows & (1 << WORD.index()),
             1 << WORD.index()
         );
+    }
+
+    #[test]
+    fn metal_buffer_rows_are_spelled_rows_and_include_the_word() {
+        let granted = executes();
+
+        assert_eq!(granted.buffer_rows, buffer_rows());
+        assert_eq!(granted.buffer_rows & !granted.hardware_rows, 0);
+        assert!(BUFFER_SCALARS.contains(&WORD));
+        assert!(
+            BUFFER_SCALARS
+                .iter()
+                .all(|row| SCALAR_SPELLINGS[row.index()].is_some())
+        );
+        assert_eq!(granted.buffer_row(&HARDWARE[WORD.index()]), granted.word_layout);
     }
 
     #[test]

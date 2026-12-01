@@ -337,11 +337,8 @@ pub(super) fn type_token(node: NodeId, dtype: DType) -> Result<&'static str, Emi
 /// boundary). `None` for a dtype this backend never emits.
 pub(crate) fn device_scalar_token(dtype: DType) -> Option<&'static str> {
     match dtype {
-        DType::Layout(layout) => match layout_render::hardware_type(&layout) {
-            Some("half") => Some("half"),
-            _ => Some("float"),
-        },
-        DType::Bool => Some("float"),
+        DType::Layout(layout) => layout_render::buffer_scalar_name(&layout),
+        DType::Bool => layout_render::buffer_scalar_name(&layout_render::WORD.layout()),
     }
 }
 

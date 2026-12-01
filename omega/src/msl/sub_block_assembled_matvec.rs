@@ -21,6 +21,7 @@ use proxima_numeric::FloatLayout;
 use proxima_numeric::LevelTable;
 use proxima_numeric::block_layout::{BlockLayout, Plane, SubBlocks};
 
+use crate::lowering::packed_row::level_table_rendered;
 use super::sub_block_matvec::{SubBlockMatvecGeometry, SubBlockMatvecRefusal, lane_split, require, select_by_owned, typed_field_read};
 use super::tiled_gemm_cooperative_scan::FULL_UNROLL;
 
@@ -189,17 +190,6 @@ pub(super) fn level_reads_per_lane(
 ) -> Result<usize, SubBlockMatvecRefusal> {
     require(level_table_rendered(codes.table), "a level table the matvec renders")?;
     Ok(geometry.rows_per_simdgroup * Assembled::of(layout, Some(codes), geometry)?.covered)
-}
-
-/// Whether the level table is one the rendered level matvec can resolve: an explicit or linear
-/// ladder, or a signed grid whose sign is a plane bit. The same set as `layout_render`'s
-/// `renderable_level_layout`, so admission and the renderer share one predicate.
-pub(super) const fn level_table_rendered(table: &LevelTable) -> bool {
-    match table {
-        LevelTable::Explicit(_) | LevelTable::Linear { .. } => true,
-        LevelTable::SignedGrid { sign_table: None, lanes, .. } => *lanes > 0,
-        _ => false,
-    }
 }
 
 /// Where the thread's sub-block scales sit in the block, evaluated for every thread slot.

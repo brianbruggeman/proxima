@@ -10,7 +10,6 @@
 
 use omega::backend::{execute_plan_named, plan_named_with_config};
 use omega::config::RuntimeConfig;
-use omega::msl::layout_render::one_element_float_layout;
 use proxima_numeric::codec::Codec;
 use proxima_numeric::float_layout_codec::decode;
 use proxima_numeric::{DType, NumericPolicy};
@@ -56,7 +55,9 @@ fn weight_first_program(tokens: u32, features: u32, reduction: u32) -> (Vec<Op>,
 /// zero (an infinite weight times the one-hot's zeros would be NaN and hide the tile value it is
 /// meant to check), and each code's host decode through the layout.
 fn stored(codec: Codec, count: usize) -> (Vec<u8>, Vec<f32>) {
-    let layout = one_element_float_layout(&codec).expect("the codec is a one-element whole-byte float");
+    let layout = codec
+        .one_element_float_layout()
+        .expect("the codec is a one-element whole-byte float");
     let width = usize::from(layout.width() / 8);
     let mut lcg = Lcg(0x5EED);
     let mut bytes = Vec::with_capacity(count * width);

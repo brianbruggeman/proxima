@@ -73,33 +73,37 @@ use crate::identity::{
     MetalOnlyExtras, body_token, init_token, keep_token, op_token, reduce_epilogue_is_identity,
     signed_name_part,
 };
+use crate::lowering::is_plain_product_reduce;
+pub use crate::lowering::packed_row::PackedRowBlockRejection;
+pub(crate) use crate::lowering::packed_row::{
+    PackedRowBlock, block_codec_row_body_rendered, block_rendered_elements,
+    classify_packed_row_block_with, level_codec_row_body_rendered, packed_row_block_token_total,
+    row_block_extent_multiple, scalar_run_read,
+};
 pub use crate::lowering::{Binding, Codec};
 pub(crate) use crate::lowering::{
-    dispatch_bindings, gather_count, gather_slots, lower,
-    reduction_dims, with_reduction_dims,
+    dispatch_bindings, gather_count, gather_slots, lower, reduction_dims, with_reduction_dims,
 };
 #[cfg(feature = "metal-packed-row-nsg2")]
 use crate::sized::PACKED_ROW_NSG;
 use crate::sized::SIMD_WIDTH;
-use crate::lowering::{is_plain_product_reduce, legacy_super_block_arm};
 use matmul_form::{FlatBlockForm, FlatLaunch, Fold};
 pub use proxima_numeric::lane_run::LaneRun;
 use proxima_numeric::{DType, NumericPolicy, NumericRewrite, admit};
 #[cfg(test)]
 use proxima_tensor::StepArg;
-#[cfg(test)]
-use proxima_tensor::{Layout, Lookup};
 use proxima_tensor::{
     BoundOp, BoundOpKind, BoundOperand, ComposedBody, Keep, NodeId, ReduceInit, ScalarOp,
 };
 #[cfg(feature = "metal-tiled-gemm")]
 use proxima_tensor::{
-    ContractionForm, ProductContraction, dense_batched_contraction,
-    product_contraction,
+    ContractionForm, ProductContraction, dense_batched_contraction, product_contraction,
 };
+#[cfg(test)]
+use proxima_tensor::{Layout, Lookup};
 use sub_block_assembled_matvec::{
     LevelCodes, assembled_multi_row_matvec_msl, level_matvec_msl, level_reads_per_lane,
-    level_stage_msl, level_table_rendered,
+    level_stage_msl,
 };
 use sub_block_matvec::{SubBlockMatvecGeometry, sub_block_matvec_msl};
 
@@ -274,8 +278,6 @@ mod elementwise_golden_tests;
 #[cfg(test)]
 mod encode_golden_tests;
 #[cfg(test)]
-mod reduce_golden_tests;
-#[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod encode_render_tests;
 #[cfg(any(test, feature = "test-support"))]
@@ -293,6 +295,8 @@ mod layout_render_identity_tests;
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod layout_render_tests;
+#[cfg(test)]
+mod reduce_golden_tests;
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod scaled_e3m2_render_tests;

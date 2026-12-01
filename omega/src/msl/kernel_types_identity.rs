@@ -810,11 +810,7 @@ static inline q4k_header q4k_header_for_bf(device const uchar *block, uint index
 /// `proxima_gguf::quant::q4_k::{BLOCK_BYTES, QK_K}`, the one place this
 /// codec's block geometry is defined.
 pub const Q4K_BLOCK_BYTES: usize = proxima_gguf::quant::q4_k::BLOCK_BYTES;
-/// Elements one `Q4_K` super-block carries. Shared by `Q5_K`/`Q6_K` too —
-/// the whole K-quant super-block family is 256 elements wide
-/// (`proxima-tensor/src/cpu.rs`'s own doc on its `Q6K_BLOCK_BYTES` makes the
-/// same point); only the packed BYTE width differs per codec.
-pub const Q4K_BLOCK_ELEMENTS: usize = proxima_gguf::quant::q4_k::QK_K;
+pub use crate::lowering::packed_row::Q4K_BLOCK_ELEMENTS;
 
 /// MSL source for unpacking one element of a `Q6_K` super-block. Ports
 /// `proxima_gguf::quant::q6_k::dequantize_block`/`unpack_levels` exactly:
@@ -2231,7 +2227,7 @@ mod codec_cache_key_tests {
 mod row_block_step_bytes_tests {
     use proxima_numeric::NumericFormat;
 
-    use super::super::emit_and_classify::{block_rendered_elements, row_block_extent_multiple};
+    use crate::lowering::packed_row::{block_rendered_elements, row_block_extent_multiple};
     use super::{
         Q4_0_BLOCK_BYTES, Q4_0_BLOCK_ELEMENTS, Q4K_BLOCK_ELEMENTS, Q8_0_BLOCK_BYTES,
         Q8_0_BLOCK_ELEMENTS, codec_block_bytes, codec_row_block_step_bytes,
@@ -2252,12 +2248,13 @@ mod row_block_step_bytes_tests {
 
     #[test]
     fn step_bytes_equal_e21dfb81_for_every_codec_the_row_blocked_kernel_admits() {
+        let facts = crate::msl::executes();
         let admitted: Vec<NumericFormat> = NumericFormat::ALL
             .iter()
             .copied()
             .chain(NumericFormat::UNTAGGED.iter().map(|(format, _)| *format))
-            .filter(|codec| row_block_extent_multiple(*codec).is_some())
-            .filter(|codec| block_rendered_elements(*codec).is_none())
+            .filter(|codec| row_block_extent_multiple(*codec, &facts).is_some())
+            .filter(|codec| block_rendered_elements(*codec, &facts).is_none())
             .collect();
 
         let q2k = NumericFormat::ALL.iter().copied().find(|format| format.debug_name() == Some("Q2K")).expect("q2_k is a named format");

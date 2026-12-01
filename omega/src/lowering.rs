@@ -6,12 +6,9 @@ use crate::attention_geometry::{attention_form, effective_context_chunk_cap};
 use proxima_numeric::DType;
 use proxima_numeric::block_layout::BlockLayout;
 pub use proxima_numeric::codec::Codec;
-use proxima_numeric::float_layout::FloatLayout;
 use proxima_numeric::int8_dot::{Int8DotShape, int8_dot_shape};
 use proxima_numeric::lane_run::LaneRun;
-use proxima_numeric::row_block::{
-    RowBlockShape, native_field_admitted, one_byte_codes, row_block_shape,
-};
+use proxima_numeric::row_block::{one_byte_codes, row_block_shape};
 use proxima_numeric::run_plan::run_admits;
 use proxima_numeric::{NumericPolicy, NumericRewrite, admit};
 use proxima_tensor::Op;
@@ -23,10 +20,13 @@ use proxima_tensor::{
 };
 
 use crate::epilogue::{broadcast_reduce_takes_block, reduce_block_width};
-use crate::msl::layout_render::{hardware_stage_type, hardware_type, one_element_float_layout};
-use crate::msl::{PackedRowBlockRejection, Q4K_BLOCK_ELEMENTS, classify_packed_row_block_facts};
-
+pub(crate) mod packed_row;
 pub(crate) mod token_split;
+
+use packed_row::{
+    PackedRowBlockRejection, Q4K_BLOCK_ELEMENTS, classify_packed_row_block_facts, scalar_run_read,
+    typed_field_planned,
+};
 
 /// What buffer index `n` in `Kernel::bindings` is for, in dispatch order:
 /// index `0..operands.len()` are inputs, then one `Indices` buffer per
@@ -533,33 +533,21 @@ fn lone_packed_weight(op: &BoundOp) -> Option<(usize, Codec)> {
     }
 }
 
-/// The float layout a lane reads a short scalar run of: a flat scalar format whose layout has a
-/// 16-bit hardware type, the shared predicate of Metal's `scalar_run_read`.
-fn scalar_run_layout(format: &Codec) -> Option<FloatLayout> {
-    let (Some(RowBlockShape::Scalar), Codec::Scalar(layout)) = (row_block_shape(format), *format)
-    else {
-        return None;
-    };
-    hardware_stage_type(&layout)
-        .is_some_and(|row| row.bytes == 2)
-        .then_some(layout)
-}
-
-/// Whether `dtype` is a hardware float wider than the 16-bit scalar-run layouts: the real-float
-/// activations the flat bodies render.
-fn is_full_width_float(dtype: DType) -> bool {
-    let DType::Layout(layout) = dtype else {
+/// Whether `dtype` is a float the device computes in at least as wide as its word row, wider than
+/// the narrow scalar-run layouts: the real-float activations the flat bodies render.
+fn is_full_width_float(dtype: DType, executes: &Executes) -> bool {
+    let (DType::Layout(layout), Some(word)) = (dtype, executes.word_layout) else {
         return false;
     };
-    hardware_stage_type(&layout).is_some_and(|row| row.bytes > 2)
+    executes
+        .computes_in(&layout)
+        .is_some_and(|row| row.width() >= word.width())
 }
 
 /// Whether the layout is a whole-byte-code block read one block per lane: the pure checks of the
 /// flat-block form's admission (`one_byte_codes`, and a scale that loads as one native value).
-fn flat_byte_run_admitted(layout: &BlockLayout) -> bool {
-    one_byte_codes(layout).is_ok()
-        && native_field_admitted(&layout.scale).is_ok()
-        && hardware_type(&layout.scale.layout).is_some()
+fn flat_byte_run_admitted(layout: &BlockLayout, executes: &Executes) -> bool {
+    one_byte_codes(layout).is_ok() && typed_field_planned(&layout.scale, executes)
 }
 
 /// The K split and its rows per simdgroup for a packed-row matvec whose lane owns a scalar run:
@@ -570,7 +558,7 @@ fn packed_row_k_split(
     codec: &Codec,
     executes: &Executes,
 ) -> Option<(u32, u32)> {
-    let layout = scalar_run_layout(codec)?;
+    let layout = scalar_run_read(*codec, executes)?;
     let run = u64::from(executes.packed_scalar_run?);
     let whole_bytes = run > 0 && (run * u64::from(layout.width())).is_multiple_of(8);
     let reduce_dim = *reduction_dims(op, output_axes).last()?;
@@ -613,7 +601,7 @@ fn packed_row_schedule(
         weight,
         executes.contraction,
     );
-    let plain = is_full_width_float(op.dtype)
+    let plain = is_full_width_float(op.dtype, executes)
         && is_plain_product_reduce(op, *reduce_op, weight, 1 - weight);
     if tokens > 1 || !plain {
         return (None, None, None);
@@ -678,7 +666,7 @@ fn packed_row_lane_run(codec: &Codec, policy: NumericPolicy, executes: &Executes
     let granted = admit(policy, NumericRewrite::DequantScaleFactoring).is_ok()
         && admit(policy, NumericRewrite::TreeReduce).is_ok();
     let layout = codec.block_layout()?;
-    let selectable = granted && flat_byte_run_admitted(&layout);
+    let selectable = granted && flat_byte_run_admitted(&layout, executes);
     selectable
         .then(|| LaneRun::derive(&layout, usize::try_from(run_bytes).ok()?))
         .flatten()
@@ -699,7 +687,7 @@ fn dense_batched_form(op: &BoundOp, executes: &Executes) -> Option<ContractionFo
     if op
         .operand_formats()
         .flatten()
-        .any(|format| one_element_float_layout(&format).is_none())
+        .any(|format| format.one_element_float_layout().is_none())
     {
         return None;
     }
@@ -1910,7 +1898,6 @@ pub(crate) mod tests {
 
         use crate::fixture_format::reading_packed;
         use crate::lowering::{Codec, lower};
-        use crate::msl::layout_render::one_element_float_layout;
         use crate::msl::tests::{gathered_matmul_op, tiled_gemm_op};
         use crate::msl::with_contraction_grants;
 
@@ -2125,7 +2112,7 @@ pub(crate) mod tests {
                         let unpacked = op
                             .operand_formats()
                             .flatten()
-                            .all(|format| one_element_float_layout(&format).is_some());
+                            .all(|format| format.one_element_float_layout().is_some());
                         let expected = metal_old_decision(op, &facts).filter(|_| unpacked);
                         assert_eq!(op.batched_contraction_form, expected, "{name}");
                         checked += usize::from(expected.is_some());

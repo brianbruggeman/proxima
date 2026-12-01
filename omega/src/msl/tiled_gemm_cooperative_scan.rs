@@ -1488,7 +1488,7 @@ fn wide_run_plan(
     let layout = match codec {
         None if binding == "float" => FloatLayout::BF32,
         None => return None,
-        Some(codec) => layout_render::one_element_float_layout(&codec)?,
+        Some(codec) => codec.one_element_float_layout()?,
     };
     let width = u64::from(layout.width());
     if !block_threads.is_multiple_of(block_m) {

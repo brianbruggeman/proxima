@@ -464,6 +464,19 @@ impl NumericFormat {
         }
     }
 
+    /// The float layout of a format that stores one element per packed block in a whole number of
+    /// bytes dividing 32 bits (8, 16 or 32), which a kernel can read as a typed or byte buffer and
+    /// decode one code at a time. `None` for a block or level format, a sub-byte or odd-width
+    /// scalar, and an integer layout (no exponent field). Decided from the description alone.
+    #[must_use]
+    pub fn one_element_float_layout(&self) -> Option<FloatLayout> {
+        let Self::Scalar(layout) = self else {
+            return None;
+        };
+        let whole = matches!(layout.width(), 8 | 16 | 32) && self.packed_elements() == 1;
+        (whole && layout.is_float()).then_some(*layout)
+    }
+
     /// Bytes of the smallest whole-byte storage unit; the sibling of [`Self::packed_elements`].
     #[must_use]
     pub const fn packed_bytes(&self) -> u16 {
@@ -1624,6 +1637,37 @@ mod tests {
         assert_eq!(BlockLayout::Q5_0.high_bits(), Some(1));
         assert_eq!(BlockLayout::Q4_0.high_bits(), None);
         assert_eq!(NumericFormat::Scalar(FloatLayout::F16).scale(), None);
+    }
+
+    #[test]
+    fn one_element_layout_names_only_whole_byte_scalars_with_an_exponent() {
+        let (mut named, mut refused_scalars, mut refused_packed) = (0, 0, 0);
+        for format in NumericFormat::ALL.iter().copied() {
+            match (format, format.one_element_float_layout()) {
+                (NumericFormat::Scalar(layout), Some(named_layout)) => {
+                    assert_eq!(named_layout, layout, "{format:?}");
+                    assert_eq!(format.packed_elements(), 1, "{format:?}");
+                    assert!(layout.is_float(), "{format:?}");
+                    named += 1;
+                }
+                (NumericFormat::Scalar(layout), None) => {
+                    assert!(
+                        !layout.is_float()
+                            || format.packed_elements() != 1
+                            || layout.width() % 8 != 0,
+                        "{format:?}"
+                    );
+                    refused_scalars += 1;
+                }
+                (_, found) => {
+                    assert_eq!(found, None, "{format:?}");
+                    refused_packed += 1;
+                }
+            }
+        }
+        assert!(named > 0, "no scalar with a whole-byte code was named");
+        assert!(refused_scalars > 0, "a sub-byte scalar is refused");
+        assert!(refused_packed > 0, "a block format is refused");
     }
 }
 

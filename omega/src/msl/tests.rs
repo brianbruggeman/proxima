@@ -12915,6 +12915,7 @@ fn iq3_s_plain_product_single_token_reduce_is_admitted_to_the_row_blocked_kernel
 
 #[test]
 fn legacy_super_block_codecs_keep_their_256_extent_and_scalars_take_the_run_extent() {
+    let facts = executes();
     let q2k = Codec::ALL
         .iter()
         .copied()
@@ -12930,22 +12931,30 @@ fn legacy_super_block_codecs_keep_their_256_extent_and_scalars_take_the_run_exte
         Codec::Q4_0,
         Codec::Fp6E3M2,
     ] {
-        assert_eq!(row_block_extent_multiple(codec), Some(256), "{codec:?}");
-        assert_eq!(block_rendered_elements(codec), None, "{codec:?}");
+        assert_eq!(
+            row_block_extent_multiple(codec, &facts),
+            Some(256),
+            "{codec:?}"
+        );
+        assert_eq!(block_rendered_elements(codec, &facts), None, "{codec:?}");
     }
     for codec in [Codec::Q5_0, Codec::Q5_1, Codec::Q4_1] {
-        assert_eq!(row_block_extent_multiple(codec), Some(32), "{codec:?}");
+        assert_eq!(
+            row_block_extent_multiple(codec, &facts),
+            Some(32),
+            "{codec:?}"
+        );
     }
     for codec in [Codec::Float16, Codec::BFloat16] {
         assert_eq!(
-            row_block_extent_multiple(codec),
+            row_block_extent_multiple(codec, &facts),
             Some(crate::sized::PACKED_ROW_SCALAR_RUN),
             "{codec:?} is a scalar read in runs"
         );
     }
     for codec in [Codec::Bf8E5M2, Codec::BFloat8, Codec::Bf4E2M1] {
         assert_eq!(
-            row_block_extent_multiple(codec),
+            row_block_extent_multiple(codec, &facts),
             None,
             "{codec:?} has no run body yet"
         );
@@ -13711,7 +13720,7 @@ fn emitted_packed_row_split_and_lane_run_agree_with_their_keys_over_every_packed
                 match (key.contains("_ks"), key.contains("_lr")) {
                     (true, _) => {
                         assert!(
-                            scalar_run_read(format).is_some(),
+                            scalar_run_read(format, &executes()).is_some(),
                             "only a scalar-run lane splits K: {case}"
                         );
                         split_cases += 1;

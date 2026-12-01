@@ -90,6 +90,10 @@ pub enum Form {
     /// whose tokens span several rows. A backend without it keeps such an op on the generic
     /// cooperative gather path.
     GatheredPackedRows,
+    /// The row-blocked packed matvec renders a body for a level-set codec: a plain-product f32
+    /// reduce reads the format's block layout and level table. A backend without it runs every
+    /// level-codec op on the cooperative kernel.
+    LevelCodecRowBody,
 }
 
 impl Form {
@@ -644,6 +648,9 @@ pub struct Executes {
     /// Bit `index` is set when the device computes in row `index` of the shared hardware table
     /// (`proxima_numeric::float_layout::HARDWARE`); `0` for a device that has not said.
     pub hardware_rows: u32,
+    /// Bit `index` is set when a device buffer holds row `index` of the shared hardware table at
+    /// that row's own width; `0` for a device that has not said.
+    pub buffer_rows: u32,
     /// The row a layout without a narrower row is computed in; `None` when the device has not
     /// said, so a neutral value never reads as a device that confirmed one.
     pub word_layout: Option<FloatLayout>,
@@ -710,6 +717,7 @@ impl Executes {
         elementwise_reciprocal_min: None,
         elementwise_reciprocal_max: None,
         hardware_rows: 0,
+        buffer_rows: 0,
         word_layout: None,
         reduce_elements_per_lane: None,
         reduce_wide_cap: None,
@@ -745,6 +753,7 @@ impl Executes {
         elementwise_reciprocal_min: None,
         elementwise_reciprocal_max: None,
         hardware_rows: 0,
+        buffer_rows: 0,
         word_layout: None,
         reduce_elements_per_lane: None,
         reduce_wide_cap: None,
@@ -781,6 +790,7 @@ impl Executes {
             elementwise_reciprocal_min: self.elementwise_reciprocal_min,
             elementwise_reciprocal_max: self.elementwise_reciprocal_max,
             hardware_rows: self.hardware_rows,
+            buffer_rows: self.buffer_rows,
             word_layout: self.word_layout,
             reduce_elements_per_lane: self.reduce_elements_per_lane,
             reduce_wide_cap: self.reduce_wide_cap,
@@ -818,6 +828,7 @@ impl Executes {
             elementwise_reciprocal_min: self.elementwise_reciprocal_min,
             elementwise_reciprocal_max: self.elementwise_reciprocal_max,
             hardware_rows: self.hardware_rows,
+            buffer_rows: self.buffer_rows,
             word_layout: self.word_layout,
             reduce_elements_per_lane: self.reduce_elements_per_lane,
             reduce_wide_cap: self.reduce_wide_cap,
@@ -856,6 +867,7 @@ impl Executes {
             elementwise_reciprocal_min: self.elementwise_reciprocal_min,
             elementwise_reciprocal_max: self.elementwise_reciprocal_max,
             hardware_rows: self.hardware_rows,
+            buffer_rows: self.buffer_rows,
             word_layout: self.word_layout,
             reduce_elements_per_lane: self.reduce_elements_per_lane,
             reduce_wide_cap: self.reduce_wide_cap,
@@ -895,6 +907,7 @@ impl Executes {
             elementwise_reciprocal_min: self.elementwise_reciprocal_min,
             elementwise_reciprocal_max: self.elementwise_reciprocal_max,
             hardware_rows: self.hardware_rows,
+            buffer_rows: self.buffer_rows,
             word_layout: self.word_layout,
             reduce_elements_per_lane: self.reduce_elements_per_lane,
             reduce_wide_cap: self.reduce_wide_cap,
@@ -933,6 +946,7 @@ impl Executes {
             elementwise_reciprocal_min: self.elementwise_reciprocal_min,
             elementwise_reciprocal_max: self.elementwise_reciprocal_max,
             hardware_rows: self.hardware_rows,
+            buffer_rows: self.buffer_rows,
             word_layout: self.word_layout,
             reduce_elements_per_lane: self.reduce_elements_per_lane,
             reduce_wide_cap: self.reduce_wide_cap,
@@ -1124,6 +1138,15 @@ impl Executes {
         }
     }
 
+    /// Sets the rows of the hardware table a device buffer holds at their own width, one bit per row.
+    #[must_use]
+    pub const fn with_buffer_rows(self, rows: u32) -> Self {
+        Self {
+            buffer_rows: rows,
+            ..self
+        }
+    }
+
     /// Sets the facts `lower` sizes a cooperative reduce's lane width from: elements per lane,
     /// the general widening cap and the broadcast widening cap; `None` leaves that rule off.
     #[must_use]
@@ -1188,6 +1211,21 @@ impl Executes {
             .map(|(_, row)| *row)
     }
 
+    /// The row a device buffer of `layout` holds: the table's own row when the device keeps one at
+    /// that width, else the word row; `None` when the device has stated no buffer rows.
+    #[must_use]
+    pub fn buffer_row(&self, layout: &FloatLayout) -> Option<FloatLayout> {
+        if self.buffer_rows == 0 {
+            return None;
+        }
+        HARDWARE
+            .iter()
+            .enumerate()
+            .find(|(index, row)| (self.buffer_rows >> index) & 1 == 1 && row.same_format(layout))
+            .map(|(_, row)| *row)
+            .or(self.word_layout)
+    }
+
     /// Whether `layout` is the row a layout without a narrower row is computed in.
     #[must_use]
     pub fn is_word(&self, layout: &FloatLayout) -> bool {
@@ -1222,6 +1260,7 @@ impl Executes {
             elementwise_reciprocal_min: self.elementwise_reciprocal_min,
             elementwise_reciprocal_max: self.elementwise_reciprocal_max,
             hardware_rows: self.hardware_rows,
+            buffer_rows: self.buffer_rows,
             word_layout: self.word_layout,
             reduce_elements_per_lane: self.reduce_elements_per_lane,
             reduce_wide_cap: self.reduce_wide_cap,
@@ -1331,6 +1370,7 @@ impl Executes {
                 _ => None,
             },
             hardware_rows: self.hardware_rows & other.hardware_rows,
+            buffer_rows: self.buffer_rows & other.buffer_rows,
             word_layout: match (self.word_layout, other.word_layout) {
                 (Some(left), Some(right)) if left.is_identity_of(&right) => Some(left),
                 _ => None,
@@ -1690,6 +1730,39 @@ mod tests {
         assert_eq!(wide.intersect(Executes::BASE).word_layout, None);
         assert_eq!(wide.with(Form::Reduce).hardware_rows, wide.hardware_rows);
         assert_ne!(first, second);
+    }
+
+    #[test]
+    fn executes_buffer_facts_default_empty_and_intersect_by_mask() {
+        let wide = Executes::BASE.with_buffer_rows(0b011);
+        let narrow = Executes::BASE.with_buffer_rows(0b110);
+        assert_eq!(Executes::CPU.buffer_rows, 0);
+        assert_eq!(Executes::BASE.buffer_rows, 0);
+        assert_eq!(wide.intersect(narrow).buffer_rows, 0b010);
+        assert_eq!(wide.intersect(Executes::BASE).buffer_rows, 0);
+        assert_eq!(wide.with(Form::Reduce).buffer_rows, wide.buffer_rows);
+    }
+
+    #[test]
+    fn executes_buffer_row_answers_its_own_row_else_the_word_and_nothing_when_unsaid() {
+        let row = HARDWARE[1];
+        let spelled = FloatLayout {
+            bias_override: Some(row.bias()),
+            ..row
+        };
+        let device = Executes::BASE
+            .with_buffer_rows(0b010)
+            .with_word_layout(Some(HARDWARE[0]));
+        assert_ne!(spelled, row);
+        assert_eq!(device.buffer_row(&spelled), Some(row));
+        assert_eq!(device.buffer_row(&HARDWARE[2]), Some(HARDWARE[0]));
+        assert_eq!(device.with_word_layout(None).buffer_row(&HARDWARE[2]), None);
+        assert_eq!(
+            Executes::BASE
+                .with_word_layout(Some(HARDWARE[0]))
+                .buffer_row(&row),
+            None
+        );
     }
 
     #[test]

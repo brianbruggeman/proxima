@@ -1,4 +1,5 @@
 use super::*;
+use proxima_tensor::Executes;
 
 /// the float-only scale-deferred shape the K-quant pair-dot bodies need; shared by the emitter and
 /// [`packed_row_geometry`] so both select the body from the same inputs
@@ -50,10 +51,11 @@ impl PackedBodySelect {
         plain_product_reduce: bool,
         real_float: bool,
         expert_source_mode: bool,
+        executes: &Executes,
     ) -> Self {
         let levels_rendered = matches!(codec, Codec::Levels(_))
             && !expert_source_mode
-            && level_codec_row_body_rendered(plain_product_reduce, real_float);
+            && level_codec_row_body_rendered(plain_product_reduce, real_float, executes);
         let ggml_port = plain_product
             && matches!(codec, Codec::Q4K | Codec::Q5K | Codec::Q6K)
             && cfg!(feature = "metal");
@@ -71,7 +73,7 @@ impl PackedBodySelect {
             && plain_product_reduce
             && real_float
             && !expert_source_mode;
-        let block_rendered = block_rendered_elements(codec).is_some()
+        let block_rendered = block_rendered_elements(codec, executes).is_some()
             && block_codec_row_body_rendered(plain_product_reduce, real_float)
             && !expert_source_mode;
         match (ggml_port, codec, q4_0_reference) {
@@ -91,6 +93,7 @@ impl PackedBodySelect {
         reduce_op: ScalarOp,
         block: &PackedRowBlock,
         expert_source_mode: bool,
+        executes: &Executes,
     ) -> Self {
         Self::select(
             block.codec,
@@ -98,6 +101,7 @@ impl PackedBodySelect {
             is_plain_product_reduce(resolved, reduce_op, block.weight, block.other),
             resolved.dtype == DType::FLOAT32,
             expert_source_mode,
+            executes,
         )
     }
 }
@@ -125,6 +129,7 @@ pub(super) fn push_packed_row_blocked_body(
         k_split,
         level_staging,
     } = geometry;
+    let executes = executes_for(knobs);
     if packed_row_block_token_total(block, &resolved.extents) > 1 {
         push_packed_row_multi_row_body(
             source,
@@ -289,6 +294,7 @@ pub(super) fn push_packed_row_blocked_body(
             is_plain_product_reduce(resolved, reduce_op, weight, other),
             resolved.dtype == DType::FLOAT32,
             expert_source_mode,
+            &executes,
         );
         if packed_body == PackedBodySelect::Q5KGgmlPort {
             push_q5k_ggml_port_body(
@@ -366,10 +372,14 @@ pub(super) fn push_packed_row_blocked_body(
                     codec: refusal.0,
                 }
             };
-            let (form, fold) = match scalar_run_read(codec) {
-                Some(scalar) => (
-                    FlatBlockForm::plan_scalar(scalar, crate::sized::PACKED_ROW_SCALAR_RUN)
-                        .map_err(refused)?,
+            let scalar_run = scalar_run_read(codec, &executes).zip(
+                executes
+                    .packed_scalar_run
+                    .and_then(|run| usize::try_from(run).ok()),
+            );
+            let (form, fold) = match scalar_run {
+                Some((scalar, run)) => (
+                    FlatBlockForm::plan_scalar(scalar, run).map_err(refused)?,
                     Fold::Plain,
                 ),
                 None => {
@@ -1341,4 +1351,49 @@ fn push_super_element_fallback(
     let combine_expr = scalar_op_expr(reduce_op, &["sumf[q]", "value"]);
     source.push_str(&format!("                sumf[q] = {combine_expr};\n"));
     source.push_str("            }\n");
+}
+
+#[cfg(test)]
+mod admission_tests {
+    use super::*;
+    use crate::lowering::legacy_super_block_arm;
+    use proxima_numeric::NumericFormat;
+
+    fn planner_accepts(codec: Codec, executes: &Executes) -> bool {
+        let scalar_run = scalar_run_read(codec, executes).zip(
+            executes
+                .packed_scalar_run
+                .and_then(|run| usize::try_from(run).ok()),
+        );
+        match scalar_run {
+            Some((scalar, run)) => FlatBlockForm::plan_scalar(scalar, run).is_ok(),
+            None => codec
+                .block_layout()
+                .is_some_and(|layout| FlatBlockForm::plan_planes(&layout).is_ok()),
+        }
+    }
+
+    #[test]
+    fn block_rendered_admission_equals_the_emitters_own_planner_for_every_format() {
+        let facts = executes();
+        let (mut admitted, mut refused) = (0usize, 0usize);
+        for format in NumericFormat::ALL {
+            if legacy_super_block_arm(format) || matches!(format, Codec::Levels(_)) {
+                continue;
+            }
+            let lowered = block_rendered_elements(format, &facts).is_some();
+            assert_eq!(
+                lowered,
+                planner_accepts(format, &facts),
+                "{format:?} admission and the emitter's planner agree"
+            );
+            if lowered {
+                admitted += 1;
+            } else {
+                refused += 1;
+            }
+        }
+        assert!(admitted > 0, "no format was admitted");
+        assert!(refused > 0, "no format was refused");
+    }
 }
