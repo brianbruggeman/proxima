@@ -489,6 +489,7 @@ mod served_weights {
     use core::time::Duration;
 
     use super::{LoadedModel, ServingConfig, tiny_ouro_gguf};
+    use crate::generate::ouro_fixture::{KERNEL_HEAD_DIM, tiny_ouro_gguf_of_width};
     use crate::mapped_residency::{MappedResidency, WEIGHTS_REGION};
     use crate::memory_reclaim::{ReclaimSettings, monotonic_now};
     use crate::serving_settings::ServingSettings;
@@ -581,7 +582,8 @@ mod served_weights {
 
     fn tracked_model(directory: &std::path::Path) -> CheckpointMapping {
         let path = directory.join("tiny-ouro.gguf");
-        std::fs::write(&path, tiny_ouro_gguf(2, false)).expect("write the tiny checkpoint");
+        std::fs::write(&path, tiny_ouro_gguf_of_width(2, false, KERNEL_HEAD_DIM))
+            .expect("write the tiny checkpoint");
         CheckpointMapping::open_file(&path).expect("map the tiny checkpoint")
     }
 

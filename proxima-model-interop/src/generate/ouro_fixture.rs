@@ -26,25 +26,46 @@ fn f32_bytes(values: &[f32]) -> Vec<u8> {
         .collect()
 }
 
-fn tensor_set() -> Vec<(String, Vec<u64>, Vec<u8>)> {
-    let zeros = [0.0f32; 4];
-    let identity = [1.0f32, 0.0, 0.0, 1.0];
-    let gamma = [1.0f32, 1.0];
+fn zero_padded<Value: Copy + Default>(prefix: &[Value], width: usize) -> Vec<Value> {
+    let mut values = prefix.to_vec();
+    values.resize(width, Value::default());
+    values
+}
+
+fn zero_padded_rows<Value: Copy + Default>(rows: &[&[Value]], columns: usize) -> Vec<Value> {
+    rows.iter()
+        .flat_map(|row| zero_padded(row, columns))
+        .collect()
+}
+
+/// The two-wide reference values in the leading rows and columns of a
+/// `width`-wide model, zeros elsewhere.
+fn tensor_set(width: usize) -> Vec<(String, Vec<u64>, Vec<u8>)> {
+    let dim = width as u64;
+    let square = zero_padded(&[], width * width);
+    let narrow = zero_padded(&[], width * 2);
+    let identity = zero_padded(
+        &zero_padded_rows(&[&[1.0, 0.0], &[0.0, 1.0]], width),
+        width * width,
+    );
+    let embedding = zero_padded_rows(&[&EMBEDDING[..2], &EMBEDDING[2..]], width);
+    let head = zero_padded_rows(&[&[1.0, 0.0], &[0.0, 1.0]], width);
+    let gamma = zero_padded(&[1.0, 1.0], width);
     [
-        ("token_embd.weight", vec![2, 2], &EMBEDDING[..]),
-        ("blk.0.attn_norm.weight", vec![2], &gamma[..]),
-        ("blk.0.ffn_norm.weight", vec![2], &gamma[..]),
-        ("blk.0.post_attention_norm.weight", vec![2], &gamma[..]),
-        ("blk.0.post_ffw_norm.weight", vec![2], &gamma[..]),
-        ("blk.0.attn_q.weight", vec![2, 2], &zeros[..]),
-        ("blk.0.attn_k.weight", vec![2, 2], &identity[..]),
-        ("blk.0.attn_v.weight", vec![2, 2], &identity[..]),
-        ("blk.0.attn_output.weight", vec![2, 2], &zeros[..]),
-        ("blk.0.ffn_gate.weight", vec![2, 2], &zeros[..]),
-        ("blk.0.ffn_up.weight", vec![2, 2], &zeros[..]),
-        ("blk.0.ffn_down.weight", vec![2, 2], &zeros[..]),
-        ("output_norm.weight", vec![2], &gamma[..]),
-        ("output.weight", vec![2, 2], &identity[..]),
+        ("token_embd.weight", vec![dim, 2], &embedding),
+        ("blk.0.attn_norm.weight", vec![dim], &gamma),
+        ("blk.0.ffn_norm.weight", vec![dim], &gamma),
+        ("blk.0.post_attention_norm.weight", vec![dim], &gamma),
+        ("blk.0.post_ffw_norm.weight", vec![dim], &gamma),
+        ("blk.0.attn_q.weight", vec![dim, dim], &square),
+        ("blk.0.attn_k.weight", vec![dim, dim], &identity),
+        ("blk.0.attn_v.weight", vec![dim, dim], &identity),
+        ("blk.0.attn_output.weight", vec![dim, dim], &square),
+        ("blk.0.ffn_gate.weight", vec![dim, 2], &narrow),
+        ("blk.0.ffn_up.weight", vec![dim, 2], &narrow),
+        ("blk.0.ffn_down.weight", vec![2, dim], &narrow),
+        ("output_norm.weight", vec![dim], &gamma),
+        ("output.weight", vec![dim, 2], &head),
     ]
     .into_iter()
     .map(|(name, dims, values)| (name.into(), dims, f32_bytes(values)))
@@ -54,18 +75,31 @@ fn tensor_set() -> Vec<(String, Vec<u64>, Vec<u8>)> {
 /// The tiny recurrent checkpoint as GGUF bytes: `num_loops` passes over one
 /// physical block, loop norm on.
 pub(super) fn tiny_ouro_gguf(num_loops: u32, skip_loop_final_norm: bool) -> Vec<u8> {
+    tiny_ouro_gguf_of_width(num_loops, skip_loop_final_norm, 2)
+}
+
+/// The tiny checkpoint widened to a head of `width`: the reference values sit in
+/// the leading rows and columns and the rest is zero.
+pub(super) fn tiny_ouro_gguf_of_width(
+    num_loops: u32,
+    skip_loop_final_norm: bool,
+    width: usize,
+) -> Vec<u8> {
     let geometry = Geometry {
-        hidden: 2,
+        hidden: width as u32,
         feed_forward: 2,
         vocabulary: 2,
         epsilon: 1.0,
         heads: 1,
         kv_heads: 1,
     };
-    ouro_gguf(&tensor_set(), &geometry, num_loops, skip_loop_final_norm)
+    ouro_gguf(&tensor_set(width), &geometry, num_loops, skip_loop_final_norm)
 }
 
 pub(super) const STATE_VOCABULARY: u32 = 16;
+
+// the smallest head width the decode split serves
+pub(super) const KERNEL_HEAD_DIM: usize = 16;
 
 fn seeded(generator: &mut Lcg, count: usize, scale: f32, offset: f32) -> Vec<f32> {
     (0..count)
@@ -161,18 +195,19 @@ fn state_tensor_set(
 }
 
 /// A checkpoint whose logits depend on every earlier position: sixteen tokens,
-/// an 8-wide single head, and seeded dense Q, K, V, output, FFN and head weights
-/// (the tiny fixture zeroes Q, output and FFN, so stale cache state is invisible).
+/// a single head of the smallest width the decode split serves, and seeded dense
+/// Q, K, V, output, FFN and head weights (the tiny fixture zeroes Q, output and
+/// FFN, so stale cache state is invisible).
 pub(super) fn state_sensitive_ouro_gguf(num_loops: u32) -> Vec<u8> {
     let geometry = Geometry {
-        hidden: 8,
+        hidden: KERNEL_HEAD_DIM as u32,
         feed_forward: 16,
         vocabulary: STATE_VOCABULARY,
         epsilon: 1e-5,
         heads: 1,
         kv_heads: 1,
     };
-    let tensors = state_tensor_set(8, 8, 16, STATE_VOCABULARY as usize);
+    let tensors = state_tensor_set(KERNEL_HEAD_DIM, KERNEL_HEAD_DIM, 16, STATE_VOCABULARY as usize);
     ouro_gguf(&tensors, &geometry, num_loops, false)
 }
 

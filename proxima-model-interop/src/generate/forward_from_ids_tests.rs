@@ -19,12 +19,11 @@ fn byte_vocab() -> Vocab {
     Vocab::new(tokens, &[], None, None, None).expect("a byte-level vocabulary builds")
 }
 
-const TINY_HEAD_DIM: u32 = 2;
 // the smallest head width the decode split serves
 const KERNEL_HEAD_DIM: u32 = 16;
 
 fn dense_architecture() -> ModelHparams {
-    dense_architecture_with_head_dim(TINY_HEAD_DIM)
+    dense_architecture_with_head_dim(KERNEL_HEAD_DIM)
 }
 
 fn dense_architecture_with_head_dim(head_dim: u32) -> ModelHparams {
@@ -51,7 +50,7 @@ fn dense_architecture_with_head_dim(head_dim: u32) -> ModelHparams {
 /// The fixture with every tensor stored as `dtype`; the values are small
 /// integers, exact in any float format of two bytes or more.
 fn dense_safetensors_as(dtype: DType) -> Vec<u8> {
-    dense_safetensors_with_head_dim(dtype, TINY_HEAD_DIM)
+    dense_safetensors_with_head_dim(dtype, KERNEL_HEAD_DIM)
 }
 
 /// The model's embedding equals its head width (one query head), so every
@@ -134,7 +133,7 @@ fn padded_rows<Value: Copy + Default>(rows: &[&[Value]], columns: usize) -> Vec<
 }
 
 fn with_dense_model<Output>(run: impl FnOnce(&LoadedModel<'_>) -> Output) -> Output {
-    with_dense_model_of_head_dim(TINY_HEAD_DIM, run)
+    with_dense_model_of_head_dim(KERNEL_HEAD_DIM, run)
 }
 
 fn with_dense_model_of_head_dim<Output>(
