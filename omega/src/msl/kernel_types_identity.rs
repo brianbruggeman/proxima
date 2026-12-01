@@ -2015,9 +2015,8 @@ pub(crate) fn recorded_packed_rows(resolved: &BoundOp) -> usize {
 
 /// Rows one simdgroup folds for `codec` with the `EmitKnobs::packed_rows` override stripped, so
 /// a caller can tell whether the override changed anything for this codec.
-pub(crate) fn default_packed_rows(codec: &Codec, knobs: &EmitKnobs) -> Option<usize> {
-    let executes = executes_for(&knobs.clone().with_packed_rows(None));
-    let rows = packed_rows_for(codec, &executes)?;
+pub(crate) fn default_packed_rows(codec: &Codec) -> Option<usize> {
+    let rows = packed_rows_for(codec, &default_packed_row_executes())?;
     usize::try_from(rows).ok()
 }
 

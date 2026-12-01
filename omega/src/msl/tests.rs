@@ -6733,7 +6733,7 @@ fn push_packed_row_blocked_body_rejects_a_non_k_quant_codec() {
         &EmitKnobs::default(),
         true,
         PackedRowGeometry {
-            rows_per_simdgroup: default_packed_rows(&Codec::Float16, &EmitKnobs::default())
+            rows_per_simdgroup: default_packed_rows(&Codec::Float16)
                 .expect("metal states a base row count"),
             k_split: 1,
             level_staging: LevelStaging::InPlace,
@@ -6787,7 +6787,7 @@ fn push_packed_row_blocked_body_emits_a_q8_0_row_blocked_kernel() {
         &EmitKnobs::default(),
         false,
         PackedRowGeometry {
-            rows_per_simdgroup: default_packed_rows(&Codec::Q8_0, &EmitKnobs::default())
+            rows_per_simdgroup: default_packed_rows(&Codec::Q8_0)
                 .expect("metal states a base row count"),
             k_split: 1,
             level_staging: LevelStaging::InPlace,
@@ -6836,7 +6836,7 @@ fn push_packed_row_blocked_body_emits_a_q4_0_row_blocked_kernel() {
         &EmitKnobs::default(),
         false,
         PackedRowGeometry {
-            rows_per_simdgroup: default_packed_rows(&Codec::Q4_0, &EmitKnobs::default())
+            rows_per_simdgroup: default_packed_rows(&Codec::Q4_0)
                 .expect("metal states a base row count"),
             k_split: 1,
             level_staging: LevelStaging::InPlace,
@@ -6992,7 +6992,7 @@ fn a_whole_block_lane_default_geometry_is_unsplit_and_leaves_its_kernel_key_with
         assert_eq!(
             geometry,
             PackedRowGeometry {
-                rows_per_simdgroup: default_packed_rows(&codec, &EmitKnobs::default())
+                rows_per_simdgroup: default_packed_rows(&codec)
                     .expect("metal states a base row count"),
                 k_split: 1,
                 level_staging: LevelStaging::InPlace,
@@ -11387,7 +11387,7 @@ fn q6k_single_token_matvec_folds_the_configured_rows_per_simdgroup() {
     let codecs = bound.operand_formats().collect::<Vec<_>>();
 
     assert_eq!(
-        default_packed_rows(&Codec::Q6K, &EmitKnobs::default()),
+        default_packed_rows(&Codec::Q6K),
         Some(rows)
     );
     assert!(
@@ -13793,5 +13793,39 @@ fn super_block_tiled_fixtures_emit_the_lane_owned_block_walk_for_every_run_admit
                 "{name}: the arm must decode through the shared run:\n{source}"
             );
         }
+    }
+}
+
+#[test]
+fn packed_row_identity_facts_match_the_relowered_executes_for_values() {
+    let codecs = [
+        Codec::Q4_0,
+        Codec::Q5_0,
+        Codec::Q5_1,
+        Codec::Q8_0,
+        Codec::Float16,
+        Codec::Q3K,
+        Codec::Q4K,
+        Codec::Q5K,
+        Codec::Q6K,
+    ];
+    let relowered = executes_for(&EmitKnobs::default().with_packed_rows(None));
+
+    assert_eq!(
+        stated_activation_rows_per_fold(),
+        relowered.activation_rows_per_fold
+    );
+    for codec in codecs {
+        let expected = crate::lowering::packed_rows_for(&codec, &relowered)
+            .and_then(|rows| usize::try_from(rows).ok());
+        assert_eq!(default_packed_rows(&codec), expected, "{codec:?}");
+    }
+    for token_total in 1u64..=16 {
+        let rows = stated_activation_rows_per_fold().expect("metal states an activation group");
+        let new_way = (token_total > 1 && Some(rows) != stated_activation_rows_per_fold())
+            .then_some(u64::from(rows));
+        let old_way = (token_total > 1 && Some(rows) != relowered.activation_rows_per_fold)
+            .then_some(u64::from(rows));
+        assert_eq!(new_way, old_way, "token_total {token_total}");
     }
 }

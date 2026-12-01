@@ -167,7 +167,9 @@ pub(crate) use emit_and_classify::kernel_cache_key_for_grid_with_layout;
 pub(crate) use emit_and_classify::validate_attention_variant_storage;
 pub use emit_and_classify::*;
 pub use emit_knobs::{EmitKnobs, ReductionLiteral};
-pub(crate) use executes::METAL_ATTENTION;
+pub(crate) use executes::{
+    METAL_ATTENTION, default_packed_row_executes, stated_activation_rows_per_fold,
+};
 pub use executes::{executes, executes_for};
 pub use expert_grouped_gemm::GroupedGemmFormats;
 pub use kernel_types_identity::*;

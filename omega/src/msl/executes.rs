@@ -21,6 +21,19 @@ use super::with_contraction_grants;
 const PACKED_ROWS_BY_LAYOUT: &[(BlockLayout, usize)] =
     &[(BlockLayout::Q6_K, crate::sized::PACKED_ROWS_PER_GROUP_Q6K)];
 
+pub(crate) fn stated_activation_rows_per_fold() -> Option<u32> {
+    u32::try_from(crate::sized::PACKED_ROW_ACTIVATION_GROUP).ok()
+}
+
+fn stated_packed_rows(rows: Option<usize>) -> Option<u32> {
+    u32::try_from(rows.unwrap_or(PACKED_ROWS_PER_GROUP)).ok()
+}
+
+/// The packed-row facts Metal states with no `EmitKnobs::packed_rows` override.
+pub(crate) fn default_packed_row_executes() -> Executes {
+    Executes::BASE.with_packed_rows(stated_packed_rows(None), PACKED_ROWS_BY_LAYOUT)
+}
+
 /// The attention geometry Metal states, from the build-time `sized` constants; every Metal call
 /// site of the shared geometry helpers passes this one value.
 pub(crate) const METAL_ATTENTION: AttentionLimits = AttentionLimits {
@@ -128,15 +141,10 @@ pub fn executes_for(knobs: &EmitKnobs) -> Executes {
         .with_stage_budget_bytes(Some(
             crate::sized::PACKED_ROW_LEVEL_STAGE_BUDGET_BYTES as u64,
         ))
-        .with_activation_rows_per_fold(
-            u32::try_from(crate::sized::PACKED_ROW_ACTIVATION_GROUP).ok(),
-        )
+        .with_activation_rows_per_fold(stated_activation_rows_per_fold())
         .with_packed_k_split_max(Some(knobs.packed_k_split))
         .with_packed_rows_ksplit(u32::try_from(knobs.packed_rows_ksplit).ok())
-        .with_packed_rows(
-            u32::try_from(knobs.packed_rows.unwrap_or(PACKED_ROWS_PER_GROUP)).ok(),
-            PACKED_ROWS_BY_LAYOUT,
-        )
+        .with_packed_rows(stated_packed_rows(knobs.packed_rows), PACKED_ROWS_BY_LAYOUT)
         .with_packed_lane_run_bytes(u32::try_from(knobs.packed_lane_run_bytes).ok())
         .with_packed_scalar_run(u32::try_from(crate::sized::PACKED_ROW_SCALAR_RUN).ok())
         .with_unsafe_expert_sources(knobs.enable_unsafe_metal_expert_sources)

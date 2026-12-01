@@ -1952,7 +1952,7 @@ pub(super) fn metal_specialization(
                 let geometry = packed_row_geometry(resolved, &quantized, &block, knobs);
                 let rows = geometry.rows_per_simdgroup;
                 // a split geometry's rows are its own default, never an override
-                (geometry.k_split == 1 && Some(rows) != default_packed_rows(&block.codec, knobs))
+                (geometry.k_split == 1 && Some(rows) != default_packed_rows(&block.codec))
                     .then_some(rows)
             },
         ),
@@ -1972,7 +1972,7 @@ pub(super) fn metal_specialization(
             |block| {
                 let token_total = packed_row_block_token_total(&block, &resolved.extents);
                 let rows = resolved.activation_rows_per_fold?;
-                (token_total > 1 && Some(rows) != executes_for(knobs).activation_rows_per_fold)
+                (token_total > 1 && Some(rows) != stated_activation_rows_per_fold())
                     .then_some(u64::from(rows))
             },
         ),
