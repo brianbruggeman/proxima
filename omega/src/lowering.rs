@@ -24,7 +24,8 @@ pub(crate) mod packed_row;
 pub(crate) mod token_split;
 
 use packed_row::{
-    PackedRowBlockRejection, Q4K_BLOCK_ELEMENTS, classify_packed_row_block_facts, scalar_run_read,
+    PackedRowBlockRejection, Q4K_BLOCK_ELEMENTS, classify_packed_row_block_facts,
+    level_reads_per_lane, level_stage_words, packed_row_block_token_total, scalar_run_read,
     typed_field_planned,
 };
 
@@ -218,6 +219,7 @@ pub fn lower(ops: &mut [BoundOp], policy: NumericPolicy, executes: &Executes) {
         op.packed_row_k_split_rows = k_split_rows;
         op.packed_row_lane_run_bytes = lane_run_bytes;
         op.packed_row_rows = packed_row_admission(op, executes);
+        op.packed_row_level_stage_words = packed_row_level_stage_words(op, executes);
         write_elementwise_plan(op, executes);
         write_static_reduce_extents(op, executes);
     }
@@ -630,6 +632,38 @@ fn packed_row_admission(op: &BoundOp, executes: &Executes) -> Option<u32> {
             None
         }
     }
+}
+
+fn packed_row_level_stage_words(op: &BoundOp, executes: &Executes) -> Option<u32> {
+    let rows = usize::try_from(op.packed_row_rows?).ok()?;
+    let budget = usize::try_from(executes.stage_budget_bytes?).ok()?;
+    let lanes = usize::try_from(executes.wave_width?).ok()?;
+    let simdgroups = usize::try_from(executes.packed_row_simdgroups?).ok()?;
+    let split = op.packed_row_k_split.zip(op.packed_row_k_split_rows);
+    if split.is_some_and(|(k_split, _)| k_split > 1) {
+        return None;
+    }
+    let formats: Vec<Option<Codec>> = op.operand_formats().collect();
+    let block = classify_packed_row_block_facts(op, &formats, executes).ok()?;
+    let Codec::Levels(format) = block.codec else {
+        return None;
+    };
+    let flat_body = block
+        .codec
+        .block_layout()
+        .is_some_and(|layout| flat_byte_run_admitted(&layout, executes));
+    if flat_body || packed_row_block_token_total(&block, &op.extents) > 1 {
+        return None;
+    }
+    let reads = level_reads_per_lane(&format, rows, lanes)?;
+    level_stage_words(
+        format.levels.table_bytes(),
+        0,
+        reads,
+        simdgroups * lanes,
+        budget,
+    )
+    .and_then(|words| u32::try_from(words).ok())
 }
 
 /// Rows one simdgroup folds for `codec`: the device's entry for the codec's bound layout when it

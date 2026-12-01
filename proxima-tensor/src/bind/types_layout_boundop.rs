@@ -363,6 +363,13 @@ pub struct BoundOp {
     /// packed-row facts (or `lower` has not run). Written by `lower`; stale if `extents` change
     /// after `lower` ran.
     pub packed_row_rows: Option<u32>,
+    /// The 32-bit words of the level table a packed-row level matvec copies into threadgroup
+    /// memory once per threadgroup, e.g. `Some(512)`; `Some` only for an admitted single-row
+    /// level-format matvec whose table the device's staging budget holds and whose per-lane reads
+    /// cover the copy. `None` reads the table in place: a multi-row op, a K-split op, a format
+    /// with no table, a device that states no staging budget, wave width or packed-row simdgroups,
+    /// or `lower` has not run. Written by `lower`; stale if `extents` change after `lower` ran.
+    pub packed_row_level_stage_words: Option<u32>,
     /// The axes an elementwise kernel decodes its thread index into, ascending. `None` decodes
     /// every axis, the unplanned text. Written by `lower`; stale if `extents` change after
     /// `lower` ran.
@@ -972,6 +979,7 @@ impl BoundOp {
             packed_row_k_split_rows: None,
             packed_row_lane_run_bytes: None,
             packed_row_rows: None,
+            packed_row_level_stage_words: None,
             elementwise_decoded_axes: None,
             elementwise_dense_operands: Vec::new(),
             elementwise_coordinate_bytes: None,
@@ -1565,6 +1573,7 @@ impl BoundOp {
             packed_row_k_split_rows: self.packed_row_k_split_rows,
             packed_row_lane_run_bytes: self.packed_row_lane_run_bytes,
             packed_row_rows: self.packed_row_rows,
+            packed_row_level_stage_words: self.packed_row_level_stage_words,
             reduce_static_extents: self.reduce_static_extents.clone(),
             reduce_static_unrolled: self.reduce_static_unrolled,
             ..BoundOp::new(self.node, self.dtype, extents, kind)

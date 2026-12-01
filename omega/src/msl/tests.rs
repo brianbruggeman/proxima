@@ -13610,6 +13610,56 @@ fn lower_decides_packed_row_admission_as_the_knob_reading_classifier_did_over_ev
 
 #[cfg(feature = "metal")]
 #[test]
+fn lower_writes_the_level_stage_words_metal_decided_at_emit_over_every_level_format() {
+    let fixtures: [(&str, BoundOp, bool); 3] = [
+        ("one token short k", matmul_op_with_reduce(4, 2048, 1, ScalarOp::Add), true),
+        ("one token", packed_row_multi_token_op(1, 2048, 64), true),
+        ("eight tokens", packed_row_multi_token_op(8, 2048, 64), false),
+    ];
+    let variants: [(&str, EmitKnobs); 3] = [
+        ("default", EmitKnobs::default()),
+        ("eight rows", EmitKnobs::default().with_packed_rows(Some(8))),
+        (
+            "unsafe sources",
+            EmitKnobs::default().with_enable_unsafe_metal_expert_sources(true),
+        ),
+    ];
+    let (mut compared, mut staged, mut in_place, mut multi_row) = (0, 0, 0, 0);
+    for format in Codec::every().filter(|format| matches!(format, Codec::Levels(_))) {
+        for (fixture_name, fixture, single_row) in &fixtures {
+            let weight_node = fixture.operands()[0].0;
+            let bound = reading_packed(fixture.clone(), weight_node, format);
+            let quantized = bound.operand_formats().collect::<Vec<_>>();
+            for (variant, knobs) in &variants {
+                let lowered_op = lowered(&bound, NumericPolicy::default(), knobs);
+                let oracle = packed_row_block(&lowered_op, &quantized, knobs)
+                    .map(|block| packed_row_geometry(&lowered_op, &quantized, &block, knobs))
+                    .and_then(|geometry| match geometry.level_staging {
+                        LevelStaging::Workgroup { words } => u32::try_from(words).ok(),
+                        LevelStaging::InPlace => None,
+                    });
+                let case = format!("{format:?} {fixture_name} {variant}");
+                assert_eq!(lowered_op.packed_row_level_stage_words, oracle, "{case}");
+                compared += 1;
+                match (oracle, *single_row) {
+                    (Some(_), _) => staged += 1,
+                    (None, true) => in_place += 1,
+                    (None, false) => {
+                        assert_eq!(lowered_op.packed_row_level_stage_words, None, "{case}");
+                        multi_row += 1;
+                    }
+                }
+            }
+        }
+    }
+    assert!(compared > 0, "no case was compared");
+    assert!(staged > 0, "no level format staged, so the equality is vacuous for staging");
+    assert!(in_place > 0, "no single-row case stayed in place, so the equality is vacuous for decline");
+    assert!(multi_row > 0, "no multi-row case was compared");
+}
+
+#[cfg(feature = "metal")]
+#[test]
 fn lower_writes_the_packed_row_count_from_the_bound_layout_over_every_packed_format() {
     let fixture = packed_row_multi_token_op(1, 256, 64);
     let weight_node = fixture.operands()[0].0;
