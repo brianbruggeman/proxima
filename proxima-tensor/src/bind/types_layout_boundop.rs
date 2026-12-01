@@ -363,6 +363,16 @@ pub struct BoundOp {
     /// packed-row facts (or `lower` has not run). Written by `lower`; stale if `extents` change
     /// after `lower` ran.
     pub packed_row_rows: Option<u32>,
+    /// Why the row-blocked packed matvec cannot serve this op and nothing else does, e.g.
+    /// `Some("a reduce extent that is a whole number of codec blocks")`: the missing fit.
+    /// `Some` only when `lower` ran on a device that states packed-row facts, the op is a
+    /// lone-packed `Reduce { keep: Keep::Reduce }`, no tiled, lane-run or staged form serves it,
+    /// and the row-blocked body declined it for a reason that names a fit the op lacks. `None`
+    /// when the op is served, declined for a reason that leaves the cooperative kernel correct,
+    /// the device states no packed-row facts, or `lower` has not run. A backend that states
+    /// packed-row facts refuses the op with this text instead of falling back. Written by
+    /// `lower`; stale if `extents` change after `lower` ran.
+    pub packed_row_refusal: Option<&'static str>,
     /// The 32-bit words of the level table a packed-row level matvec copies into threadgroup
     /// memory once per threadgroup, e.g. `Some(512)`; `Some` only for an admitted single-row
     /// level-format matvec whose table the device's staging budget holds and whose per-lane reads
@@ -979,6 +989,7 @@ impl BoundOp {
             packed_row_k_split_rows: None,
             packed_row_lane_run_bytes: None,
             packed_row_rows: None,
+            packed_row_refusal: None,
             packed_row_level_stage_words: None,
             elementwise_decoded_axes: None,
             elementwise_dense_operands: Vec::new(),
@@ -1573,6 +1584,7 @@ impl BoundOp {
             packed_row_k_split_rows: self.packed_row_k_split_rows,
             packed_row_lane_run_bytes: self.packed_row_lane_run_bytes,
             packed_row_rows: self.packed_row_rows,
+            packed_row_refusal: self.packed_row_refusal,
             packed_row_level_stage_words: self.packed_row_level_stage_words,
             reduce_static_extents: self.reduce_static_extents.clone(),
             reduce_static_unrolled: self.reduce_static_unrolled,
@@ -1881,4 +1893,3 @@ mod output_len_tests {
         assert!(!fold.launches());
     }
 }
-

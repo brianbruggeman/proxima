@@ -1,3 +1,4 @@
+use alloc::format;
 use alloc::vec::Vec;
 
 use proxima_numeric::block_layout::{BlockLayout, Field};
@@ -9,7 +10,10 @@ use proxima_tensor::{BoundOp, BoundOpKind, ContractionLimits, Executes, Form, Ke
 use super::token_split::{
     axes_fold_contiguously, routed_axes_leave_one_token_row, split_token_feature_axes,
 };
-use super::{Codec, gather_count, is_plain_product_reduce, legacy_super_block_arm};
+use super::{
+    Codec, gather_count, is_plain_product_reduce, legacy_super_block_arm, lone_packed_weight,
+};
+use crate::error::EmitError;
 
 /// Elements one `Q4_K` super-block carries. Shared by `Q5_K`/`Q6_K` too —
 /// the whole K-quant super-block family is 256 elements wide
@@ -90,7 +94,8 @@ pub enum PackedRowBlockRejection {
     /// contiguous 32-element blocks span exactly one 256-element super-block, see
     /// `block_super_element_msl`), or the
     /// `tiled_decode` descriptions for the tiled and expert-grouped GEMM. Every
-    /// other codec always takes the fully generic per-element path. Checked by
+    /// other codec always takes the fully generic per-element path, which stays a decline: the
+    /// cooperative kernel serves every 32-element block format outside the table. Checked by
     /// WHITELISTING the admitted variants rather than blacklisting one codec by
     /// `==` -- an equality check against one codec silently admits any OTHER
     /// codec whose extent happens to be a multiple of the block
@@ -110,12 +115,13 @@ pub enum PackedRowBlockRejection {
     /// token row takes the generic cooperative or tiled path.
     MultiRowBodyMissing,
     /// A level-set codec has a rendered row-blocked body only for a plain-product f32 reduce
-    /// (`level_codec_row_body_rendered`); any other op runs on the cooperative kernel.
+    /// (`level_codec_row_body_rendered`); any other op, a negated product among them, stays a
+    /// decline to the cooperative kernel.
     LevelBodyNotRendered,
     /// A unit-scale block codec has a rendered row-blocked body only for a plain-product f32
     /// reduce (`block_codec_row_body_rendered`); any other op runs on the cooperative kernel.
     BlockBodyNotRendered,
-    /// [`crate::msl::EmitKnobs::packed_row_disable`] names the codec: the same-binary A/B control that keeps it on
+    /// `EmitKnobs::packed_row_disable` names the codec: the same-binary A/B control that keeps it on
     /// the generic cooperative kernel.
     RowBlockSwitchedOff,
     /// The packed row renderer binds its plain activation as a float buffer.
@@ -130,6 +136,62 @@ pub enum PackedRowBlockRejection {
     /// row-blocked kernel, the codec's `tiled_decode` block for the tiled
     /// and expert-grouped GEMM.
     ExtentNotBlockMultiple { extent: u64 },
+}
+
+impl PackedRowBlockRejection {
+    /// The missing fit when this reason is one the row-blocked body refuses outright: `Some` for
+    /// the two reasons that name a shape the op lacks and the row-blocked body requires, `None`
+    /// for the fourteen that leave the cooperative kernel correct. Of those, a ragged extent, a
+    /// multi-row body, an unrendered block body, an unrendered level body and a codec outside the
+    /// row-blocked table stay declines until a row-blocked body exists for their shapes. Exhaustive, so a new gate must pick a side.
+    #[must_use]
+    pub(crate) const fn refusal(&self) -> Option<&'static str> {
+        match self {
+            Self::ReduceDimsNotContiguous { .. } => {
+                Some("reduce dims that fold as one contiguous run in both operands")
+            }
+            Self::NonUnitWeightStride { .. } => {
+                Some("a weight whose innermost reduce dim has stride 1")
+            }
+            Self::LevelBodyNotRendered
+            | Self::NotKQuantCodec
+            | Self::ExtentNotBlockMultiple { .. }
+            | Self::MultiRowBodyMissing
+            | Self::BlockBodyNotRendered
+            | Self::NotCooperativeReduce
+            | Self::NotReduceKeepReduce
+            | Self::OperandCountNotTwo
+            | Self::NotExactlyOnePackedOperand
+            | Self::NotExactlyOneReduceDim { .. }
+            | Self::GatheredOperand
+            | Self::RowBlockSwitchedOff
+            | Self::UnsafeExpertSources
+            | Self::NarrowActivation => None,
+        }
+    }
+}
+
+/// The missing fit when the device states packed-row facts but no packed rows per simdgroup for
+/// the op's codec, so the row-blocked body has no count to fold with.
+pub(crate) const NO_PACKED_ROWS_REFUSAL: &str = "device states no packed rows per simdgroup";
+
+/// The error a backend raises for a packed matvec `lower` refused: the op's codec and extents
+/// name which op, `reason` names the missing fit. Any other op kind is a render kind mismatch.
+#[must_use]
+pub(crate) fn packed_row_not_served(op: &BoundOp, reason: &'static str) -> EmitError {
+    let Some((_, codec)) = lone_packed_weight(op) else {
+        return EmitError::RenderKindMismatch {
+            node: op.node,
+            expected: "lone packed reduce",
+            found: op.kind.name(),
+        };
+    };
+    EmitError::PackedRowNotServed {
+        node: op.node,
+        codec: format!("{codec:?}"),
+        extents: op.extents.clone(),
+        reason,
+    }
 }
 
 /// The row-blocked admission decision, read from the device's `Executes` facts alone: what

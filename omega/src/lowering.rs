@@ -15,10 +15,10 @@ use proxima_tensor::Op;
 #[cfg(feature = "instrument")]
 use proxima_tensor::contraction_form_cause;
 use proxima_tensor::{
-    BoundOp, BoundOpKind, ContractionLimits, Executes, Keep, Layout, NodeId, ProductContraction,
-    ReduceInit, ReduceLimits, ScalarOp, StepArg, axis_ownership, contraction_form,
-    dense_batched_contraction, gathered_operand_count, granted_limits, is_int8_run_layout,
-    is_product_of, unit_batched_product_contraction,
+    BoundOp, BoundOpKind, ContractionForm, ContractionLimits, Executes, Keep, Layout, NodeId,
+    ProductContraction, ReduceInit, ReduceLimits, ScalarOp, StepArg, axis_ownership,
+    contraction_form, dense_batched_contraction, gathered_operand_count, granted_limits,
+    is_int8_run_layout, is_product_of, unit_batched_product_contraction,
 };
 
 use crate::epilogue::{broadcast_reduce_takes_block, reduce_block_width};
@@ -26,9 +26,9 @@ pub(crate) mod packed_row;
 pub(crate) mod token_split;
 
 use packed_row::{
-    PackedRowBlockRejection, Q4K_BLOCK_ELEMENTS, classify_packed_row_block_facts,
-    level_reads_per_lane, level_stage_words, packed_row_block_token_total, scalar_run_read,
-    typed_field_planned,
+    NO_PACKED_ROWS_REFUSAL, PackedRowBlockRejection, Q4K_BLOCK_ELEMENTS,
+    classify_packed_row_block_facts, level_reads_per_lane, level_stage_words,
+    packed_row_block_token_total, scalar_run_read, typed_field_planned,
 };
 
 /// What buffer index `n` in `Kernel::bindings` is for, in dispatch order:
@@ -229,7 +229,9 @@ pub fn lower(ops: &mut [BoundOp], policy: NumericPolicy, executes: &Executes) {
         op.packed_row_k_split = k_split;
         op.packed_row_k_split_rows = k_split_rows;
         op.packed_row_lane_run_bytes = lane_run_bytes;
-        op.packed_row_rows = packed_row_admission(op, executes);
+        let (rows, refusal) = packed_row_admission(op, executes);
+        op.packed_row_rows = rows;
+        op.packed_row_refusal = refusal;
         op.packed_row_level_stage_words = packed_row_level_stage_words(op, executes);
         write_elementwise_plan(op, executes);
         write_static_reduce_extents(op, executes);
@@ -628,21 +630,53 @@ fn packed_row_schedule(
 /// Whether the row-blocked packed matvec serves `op`, and the rows one simdgroup folds there:
 /// the shape checks of [`classify_packed_row_block_facts`] read against `executes`, so the verdict
 /// is the op's own and not a knob read at emit. An op with no packed operand gets no verdict and
-/// no log line; a declined op logs its reason once. `None` for a device that states no packed-row
-/// facts (`activation_rows_per_fold`).
-fn packed_row_admission(op: &BoundOp, executes: &Executes) -> Option<u32> {
-    executes.activation_rows_per_fold?;
+/// no log line; a declined op logs its reason once. `(None, None)` for a device that states no
+/// packed-row facts (`activation_rows_per_fold`). The second member is the refusal: the missing
+/// fit, written only when the op is a lone-packed `Keep::Reduce` no other lowered form serves
+/// ([`packed_row_unserved`]) and the row-blocked body declines it for a reason that names a fit
+/// it lacks ([`PackedRowBlockRejection::refusal`]) or the device lists no packed rows.
+fn packed_row_admission(op: &BoundOp, executes: &Executes) -> (Option<u32>, Option<&'static str>) {
+    if executes.activation_rows_per_fold.is_none() {
+        return (None, None);
+    }
     let formats: Vec<Option<Codec>> = op.operand_formats().collect();
     if formats.iter().all(Option::is_none) {
-        return None;
+        return (None, None);
     }
-    match classify_packed_row_block_facts(op, &formats, executes) {
-        Ok(block) => packed_rows_for(&block.codec, executes),
+    let missing_fit = match classify_packed_row_block_facts(op, &formats, executes) {
+        Ok(block) => match packed_rows_for(&block.codec, executes) {
+            Some(rows) => return (Some(rows), None),
+            None => Some(NO_PACKED_ROWS_REFUSAL),
+        },
         Err(reason) => {
             debug_packed_row_block_decline(op.node, &reason);
-            None
+            reason.refusal()
         }
+    };
+    let refusal = missing_fit.filter(|_| packed_row_unserved(op));
+    if let Some(text) = refusal {
+        debug_packed_row_refusal(op.node, text);
     }
+    (None, refusal)
+}
+
+/// Whether `op` is a lone-packed `Keep::Reduce` that no other lowered form serves: its
+/// contraction is not tiled or grouped, and no lane run, K split or staged matvec was lowered for it.
+/// Reads fields `lower` wrote earlier in the same pass.
+pub(crate) fn packed_row_unserved(op: &BoundOp) -> bool {
+    let lone_packed_reduce = matches!(
+        op.kind,
+        BoundOpKind::Reduce {
+            keep: Keep::Reduce,
+            ..
+        }
+    ) && lone_packed_weight(op).is_some();
+    lone_packed_reduce
+        && matches!(op.contraction_form, None | Some(ContractionForm::Rowwise))
+        && op.reduce_lane_run.is_none()
+        && op.staged_matvec_rows.is_none()
+        && op.packed_row_k_split.is_none()
+        && op.packed_row_lane_run_bytes.is_none()
 }
 
 fn packed_row_level_stage_words(op: &BoundOp, executes: &Executes) -> Option<u32> {
@@ -703,6 +737,18 @@ fn debug_packed_row_block_decline(node: NodeId, reason: &PackedRowBlockRejection
 
 #[cfg(not(feature = "instrument"))]
 fn debug_packed_row_block_decline(_node: NodeId, _reason: &PackedRowBlockRejection) {}
+
+#[cfg(feature = "instrument")]
+fn debug_packed_row_refusal(node: NodeId, missing_fit: &'static str) {
+    proxima_telemetry::debug!(
+        node = node.0,
+        missing_fit = missing_fit,
+        "packed-row refusal: no lowered form serves the op and the row-blocked body cannot, so emit refuses it"
+    );
+}
+
+#[cfg(not(feature = "instrument"))]
+fn debug_packed_row_refusal(_node: NodeId, _missing_fit: &'static str) {}
 
 #[cfg(feature = "instrument")]
 fn debug_rowwise_contraction(

@@ -4,6 +4,10 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use crate::fixture_format::reading_packed;
+#[cfg(feature = "metal")]
+use crate::lowering::packed_row::classify_packed_row_block_facts;
+#[cfg(feature = "metal")]
+use crate::lowering::{lone_packed_weight, packed_row_unserved};
 use proxima_numeric::DType;
 #[cfg(feature = "metal")]
 use proxima_numeric::block_layout::BlockLayout;
@@ -19,6 +23,8 @@ use proxima_tensor::{
     AxisTerm, Extent, IndexMap, Keep, Op, Reduce, ReduceInit, ScalarOp, TensorError, append, infer,
     map,
 };
+#[cfg(feature = "metal")]
+use proxima_tensor::{ContractionForm, Executes};
 
 use proxima_numeric::float_layout::FloatLayout;
 
@@ -13663,7 +13669,21 @@ fn the_rendered_level_kernel_stages_its_table_exactly_when_lower_wrote_stage_wor
                 let case = format!("{format:?} {fixture_name} {variant}");
                 let lowered_op = lowered(&bound, NumericPolicy::default(), knobs);
                 let kernel = match emit_with_knobs(&bound, NumericPolicy::default(), knobs) {
-                    Ok(kernel) => kernel,
+                    Ok(kernel) => {
+                        assert_eq!(
+                            lowered_op.packed_row_refusal, None,
+                            "{case}: emitted a refused op"
+                        );
+                        kernel
+                    }
+                    Err(error) if lowered_op.packed_row_refusal.is_some() => {
+                        assert!(
+                            matches!(error, EmitError::PackedRowNotServed { .. }),
+                            "{case}: lower refused the op but emit failed otherwise: {error:?}"
+                        );
+                        assert_eq!(lowered_op.packed_row_rows, None, "{case}");
+                        continue;
+                    }
                     Err(_) if lowered_op.packed_row_rows.is_none() => continue,
                     Err(error) => panic!("{case}: lower admitted the op but emit failed: {error:?}"),
                 };
@@ -13977,4 +13997,437 @@ fn shared_level_reads_per_lane_equals_the_metal_level_matvec_for_every_level_for
         compared += 1;
     }
     assert!(compared > 0, "no level format was compared");
+}
+
+#[cfg(feature = "metal")]
+fn two_reduce_dim_permuted_weight_op(rows: u32, left: u32, right: u32) -> BoundOp {
+    let mut program = Vec::new();
+    let weight = append(
+        &mut program,
+        Op::Input {
+            dtype: DType::FLOAT32,
+            shape: vec![
+                Extent::Static(rows),
+                Extent::Static(right),
+                Extent::Static(left),
+            ],
+            name: None,
+        },
+    );
+    let activation = append(
+        &mut program,
+        Op::Input {
+            dtype: DType::FLOAT32,
+            shape: vec![Extent::Static(left), Extent::Static(right)],
+            name: None,
+        },
+    );
+    let product = append(
+        &mut program,
+        Op::Elementwise {
+            dtype: DType::FLOAT32,
+            body: ScalarOp::Multiply,
+            operands: vec![
+                (weight, IndexMap::Affine(map::projection(3, &[0, 2, 1]))),
+                (activation, IndexMap::Affine(map::projection(3, &[1, 2]))),
+            ],
+            name: None,
+        },
+    );
+    append(
+        &mut program,
+        Op::Reduce(Reduce {
+            dtype: DType::FLOAT32,
+            body: ScalarOp::Add,
+            init: ReduceInit::Zero,
+            operand: product,
+            in_map: IndexMap::Affine(map::projection(3, &[0, 1, 2])),
+            out_map: IndexMap::Affine(map::projection(3, &[0])),
+            keep: Keep::Reduce,
+            name: Some("two_reduce_dim_permuted_weight_matvec".into()),
+        }),
+    );
+    let shapes = infer(&program, &[]).expect("permuted two-reduce-dim matvec infers");
+    bind(
+        &program,
+        &shapes,
+        &[terminal(&program)],
+        NumericPolicy::default(),
+    )
+    .expect("permuted two-reduce-dim matvec binds")
+    .into_iter()
+    .next()
+    .expect("one fused bound emitted")
+}
+
+#[cfg(feature = "metal")]
+fn served_by_another_form(op: &BoundOp) -> bool {
+    matches!(
+        op.contraction_form,
+        Some(ContractionForm::Tiled | ContractionForm::Grouped)
+    ) || op.reduce_lane_run.is_some()
+        || op.staged_matvec_rows.is_some()
+        || op.packed_row_k_split.is_some()
+        || op.packed_row_lane_run_bytes.is_some()
+}
+
+/// Reads `fixture`'s `weight_slot` as every packed codec in turn and, for each one the row-blocked
+/// classifier rejects with `expected`'s reason, asserts `lower` and Metal emit agree: a refused
+/// op has no packed rows and its emit is `PackedRowNotServed` naming the same text, and an op
+/// another lowered form serves carries no refusal. Returns how many codecs were refused.
+#[cfg(feature = "metal")]
+fn refused_packed_matvecs(
+    fixture: &BoundOp,
+    weight_slot: usize,
+    knobs: &EmitKnobs,
+    expected: &PackedRowBlockRejection,
+) -> usize {
+    let facts = executes_for(knobs);
+    let weight_node = fixture.operands()[weight_slot].0;
+    let mut refused = 0;
+    for codec in Codec::every() {
+        let bound = reading_packed(fixture.clone(), weight_node, codec);
+        let lowered_op = lowered(&bound, NumericPolicy::default(), knobs);
+        let quantized = lowered_op.operand_formats().collect::<Vec<_>>();
+        let Err(reason) = classify_packed_row_block_facts(&lowered_op, &quantized, &facts) else {
+            continue;
+        };
+        if core::mem::discriminant(&reason) != core::mem::discriminant(expected) {
+            continue;
+        }
+        assert_eq!(lowered_op.packed_row_rows, None, "{codec:?}");
+        if served_by_another_form(&lowered_op) {
+            assert_eq!(
+                lowered_op.packed_row_refusal, None,
+                "{codec:?} is served by another form"
+            );
+            continue;
+        }
+        let text = lowered_op
+            .packed_row_refusal
+            .unwrap_or_else(|| panic!("{codec:?}: lower wrote no refusal for {reason:?}"));
+        assert_eq!(Some(text), reason.refusal(), "{codec:?}");
+        match emit_with_knobs(&bound, NumericPolicy::default(), knobs) {
+            Err(EmitError::PackedRowNotServed {
+                node,
+                reason: stated,
+                ..
+            }) => {
+                assert_eq!(node, lowered_op.node, "{codec:?}");
+                assert_eq!(stated, text, "{codec:?}");
+            }
+            Err(error) => panic!("{codec:?}: expected PackedRowNotServed, got {error:?}"),
+            Ok(_) => panic!("{codec:?}: a refused packed matvec fell back to a kernel"),
+        }
+        refused += 1;
+    }
+    refused
+}
+
+#[cfg(feature = "metal")]
+#[test]
+fn lower_refuses_a_packed_matvec_whose_reduce_dims_do_not_fold_contiguously() {
+    let fixture = two_reduce_dim_permuted_weight_op(8, 64, 4);
+    let expected = PackedRowBlockRejection::ReduceDimsNotContiguous {
+        reduce_dims: Vec::new(),
+    };
+    let refused = refused_packed_matvecs(&fixture, 0, &EmitKnobs::default(), &expected);
+    assert!(
+        refused > 0,
+        "no codec was refused for non-contiguous reduce dims"
+    );
+}
+
+#[cfg(feature = "metal")]
+#[test]
+fn lower_refuses_a_packed_matvec_whose_weight_has_a_non_unit_reduce_stride() {
+    let fixture = matmul_op(4, 256, 3);
+    let expected = PackedRowBlockRejection::NonUnitWeightStride { stride: 3 };
+    let refused = refused_packed_matvecs(&fixture, 1, &EmitKnobs::default(), &expected);
+    assert!(
+        refused > 0,
+        "no codec was refused for a non-unit weight stride"
+    );
+}
+
+#[cfg(feature = "metal")]
+#[test]
+fn a_ragged_reduce_extent_stays_a_decline() {
+    let fixture = packed_row_multi_token_op(1, 288, 64);
+    let declined = declines_without_a_refusal(
+        &fixture,
+        |_| EmitKnobs::default(),
+        &PackedRowBlockRejection::ExtentNotBlockMultiple { extent: 288 },
+    );
+    assert!(declined > 0, "no codec declined for a ragged reduce extent");
+}
+
+#[cfg(feature = "metal")]
+#[test]
+fn a_codec_the_row_blocked_body_does_not_serve_stays_a_decline() {
+    let fixture = packed_row_multi_token_op(1, 256, 64);
+    let declined = declines_without_a_refusal(
+        &fixture,
+        |_| EmitKnobs::default(),
+        &PackedRowBlockRejection::NotKQuantCodec,
+    );
+    assert!(
+        declined > 0,
+        "no codec declined as outside the row-blocked codec table"
+    );
+}
+
+#[cfg(feature = "metal")]
+#[test]
+fn a_block_codec_body_not_rendered_for_the_reduce_stays_a_decline() {
+    let fixture = matmul_op_with_reduce(4, 256, 5, ScalarOp::Maximum);
+    let declined = declines_without_a_refusal(
+        &fixture,
+        |_| EmitKnobs::default(),
+        &PackedRowBlockRejection::BlockBodyNotRendered,
+    );
+    assert!(
+        declined > 0,
+        "no block codec declined for a non-plain-product reduce"
+    );
+}
+
+#[cfg(feature = "metal")]
+#[test]
+fn a_level_codec_body_not_rendered_for_the_reduce_stays_a_decline() {
+    let fixture = matmul_op_with_reduce(4, 2048, 1, ScalarOp::Maximum);
+    let declined = declines_without_a_refusal(
+        &fixture,
+        |_| EmitKnobs::default(),
+        &PackedRowBlockRejection::LevelBodyNotRendered,
+    );
+    assert!(
+        declined > 0,
+        "no level codec declined for a non-plain-product reduce"
+    );
+}
+
+#[cfg(feature = "metal")]
+#[test]
+fn a_multi_row_packed_matvec_the_row_body_cannot_fold_stays_a_decline() {
+    let fixture = packed_row_multi_token_op(8, 2048, 64);
+    let declined = declines_without_a_refusal(
+        &fixture,
+        |_| EmitKnobs::default(),
+        &PackedRowBlockRejection::MultiRowBodyMissing,
+    );
+    assert!(
+        declined > 0,
+        "no codec declined for a missing multi-row body"
+    );
+}
+
+#[cfg(feature = "metal")]
+#[test]
+fn lower_writes_no_refusal_when_a_tiled_lane_run_or_staged_form_serves_the_op() {
+    let fixtures: [(&str, BoundOp, NumericPolicy, EmitKnobs); 4] = [
+        (
+            "tiled prefill",
+            tiled_gemm_op(16, 512, 4),
+            NumericPolicy::default(),
+            EmitKnobs::default(),
+        ),
+        (
+            "eight tokens",
+            packed_row_multi_token_op(8, 2048, 64),
+            NumericPolicy::default(),
+            EmitKnobs::default(),
+        ),
+        (
+            "gathered prefill",
+            gathered_matmul_op(2, 3, 4, 256),
+            NumericPolicy::default(),
+            EmitKnobs::default(),
+        ),
+        (
+            "permuted reduce dims",
+            two_reduce_dim_permuted_weight_op(8, 64, 4),
+            NumericPolicy::default(),
+            EmitKnobs::default(),
+        ),
+    ];
+    let mut refused = 0;
+    for (name, fixture, policy, knobs) in &fixtures {
+        let weight_node = fixture.operands()[0].0;
+        for codec in Codec::every() {
+            let bound = reading_packed(fixture.clone(), weight_node, codec);
+            let lowered_op = lowered(&bound, *policy, knobs);
+            if lowered_op.packed_row_refusal.is_some() {
+                assert!(
+                    !served_by_another_form(&lowered_op),
+                    "{name} {codec:?}: refused an op another form serves"
+                );
+                refused += 1;
+            }
+        }
+    }
+    assert!(refused > 0, "no op was refused, so the guard is vacuous");
+}
+
+#[cfg(feature = "metal")]
+#[test]
+fn a_lone_packed_reduce_any_lowered_serving_form_takes_is_not_unserved() {
+    let fixture = packed_row_multi_token_op(1, 2048, 64);
+    let weight_node = fixture.operands()[0].0;
+    let mut checked = 0;
+    for codec in Codec::every() {
+        let mut bare = lowered(
+            &reading_packed(fixture.clone(), weight_node, codec),
+            NumericPolicy::default(),
+            &EmitKnobs::default(),
+        );
+        bare.contraction_form = None;
+        bare.reduce_lane_run = None;
+        bare.staged_matvec_rows = None;
+        bare.packed_row_k_split = None;
+        bare.packed_row_lane_run_bytes = None;
+        if lone_packed_weight(&bare).is_none() {
+            continue;
+        }
+        assert!(
+            packed_row_unserved(&bare),
+            "{codec:?}: nothing serves the bare op"
+        );
+        let mut split = bare.clone();
+        split.packed_row_k_split = Some(4);
+        assert!(
+            !packed_row_unserved(&split),
+            "{codec:?}: a K split serves the op"
+        );
+        let mut run = bare.clone();
+        run.packed_row_lane_run_bytes = Some(8);
+        assert!(
+            !packed_row_unserved(&run),
+            "{codec:?}: a lane run serves the op"
+        );
+        let mut tiled = bare.clone();
+        tiled.contraction_form = Some(ContractionForm::Tiled);
+        assert!(
+            !packed_row_unserved(&tiled),
+            "{codec:?}: a tiled form serves the op"
+        );
+        let mut grouped = bare.clone();
+        grouped.contraction_form = Some(ContractionForm::Grouped);
+        assert!(
+            !packed_row_unserved(&grouped),
+            "{codec:?}: a grouped form serves the op"
+        );
+        let mut lanes = bare.clone();
+        lanes.reduce_lane_run = Some(4);
+        assert!(
+            !packed_row_unserved(&lanes),
+            "{codec:?}: a reduce lane run serves the op"
+        );
+        let mut staged = bare.clone();
+        staged.staged_matvec_rows = Some(4);
+        assert!(
+            !packed_row_unserved(&staged),
+            "{codec:?}: a staged matvec serves the op"
+        );
+        checked += 1;
+    }
+    assert!(checked > 0, "no codec produced a lone-packed reduce");
+}
+
+#[cfg(feature = "metal")]
+fn declines_without_a_refusal(
+    fixture: &BoundOp,
+    knobs_for: impl Fn(Codec) -> EmitKnobs,
+    expected: &PackedRowBlockRejection,
+) -> usize {
+    let weight_node = fixture.operands()[0].0;
+    let mut declined = 0;
+    for codec in Codec::every() {
+        let knobs = knobs_for(codec);
+        let bound = reading_packed(fixture.clone(), weight_node, codec);
+        let lowered_op = lowered(&bound, NumericPolicy::default(), &knobs);
+        let quantized = lowered_op.operand_formats().collect::<Vec<_>>();
+        let Err(reason) =
+            classify_packed_row_block_facts(&lowered_op, &quantized, &executes_for(&knobs))
+        else {
+            continue;
+        };
+        if core::mem::discriminant(&reason) != core::mem::discriminant(expected) {
+            continue;
+        }
+        assert_eq!(lowered_op.packed_row_rows, None, "{codec:?}");
+        assert_eq!(
+            lowered_op.packed_row_refusal, None,
+            "{codec:?} stays a decline"
+        );
+        assert!(
+            emit_with_knobs(&bound, NumericPolicy::default(), &knobs).is_ok(),
+            "{codec:?}: a declined packed matvec still emits on the cooperative kernel"
+        );
+        declined += 1;
+    }
+    declined
+}
+
+#[cfg(feature = "metal")]
+#[test]
+fn a_gathered_embedding_read_of_a_packed_table_stays_a_decline() {
+    let fixture = embedding_lookup_op(64, 256, 8);
+    let declined = declines_without_a_refusal(
+        &fixture,
+        |_| EmitKnobs::default(),
+        &PackedRowBlockRejection::NotCooperativeReduce,
+    );
+    assert!(
+        declined > 0,
+        "no codec declined the gather as a non-cooperative reduce"
+    );
+}
+
+#[cfg(feature = "metal")]
+#[test]
+fn a_format_switched_off_for_the_row_blocked_body_stays_a_decline() {
+    let fixture = packed_row_multi_token_op(1, 256, 64);
+    let declined = declines_without_a_refusal(
+        &fixture,
+        |codec| EmitKnobs::default().with_packed_row_disable(vec![codec_cache_key(codec)]),
+        &PackedRowBlockRejection::RowBlockSwitchedOff,
+    );
+    assert!(declined > 0, "no codec declined as switched off");
+}
+
+#[cfg(feature = "metal")]
+#[test]
+fn unsafe_expert_sources_stay_a_decline() {
+    let fixture = packed_row_multi_token_op(1, 256, 64);
+    let declined = declines_without_a_refusal(
+        &fixture,
+        |_| EmitKnobs::default().with_enable_unsafe_metal_expert_sources(true),
+        &PackedRowBlockRejection::UnsafeExpertSources,
+    );
+    assert!(declined > 0, "no codec declined for unsafe expert sources");
+}
+
+#[cfg(feature = "metal")]
+#[test]
+fn a_device_that_states_no_packed_row_facts_writes_no_refusal_for_any_fixture() {
+    let fixtures: [BoundOp; 5] = [
+        packed_row_multi_token_op(1, 288, 64),
+        packed_row_multi_token_op(8, 2048, 64),
+        matmul_op(4, 256, 3),
+        matmul_op_with_reduce(4, 256, 5, ScalarOp::Maximum),
+        two_reduce_dim_permuted_weight_op(8, 64, 4),
+    ];
+    let mut compared = 0;
+    for fixture in &fixtures {
+        let weight_node = fixture.operands()[0].0;
+        for codec in Codec::every() {
+            let mut ops = [reading_packed(fixture.clone(), weight_node, codec)];
+            lower(&mut ops, NumericPolicy::default(), &Executes::CPU);
+            assert_eq!(ops[0].packed_row_refusal, None, "{codec:?}");
+            assert_eq!(ops[0].packed_row_rows, None, "{codec:?}");
+            compared += 1;
+        }
+    }
+    assert!(compared > 0, "no fixture was lowered");
 }

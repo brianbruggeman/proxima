@@ -5,9 +5,9 @@ use proxima_numeric::float_layout::FloatLayout;
 use super::dialect::Msl;
 use super::*;
 use crate::lowering::lone_packed_weight;
-use crate::lowering::packed_row::activation_buffer_is_word;
 #[cfg(feature = "instrument")]
 use crate::lowering::packed_row::classify_packed_row_block_facts;
+use crate::lowering::packed_row::{activation_buffer_is_word, packed_row_not_served};
 #[cfg(test)]
 use crate::lowering::packed_row::{block_row_body_rendered, level_row_body_rendered};
 #[cfg(feature = "metal-tiled-gemm")]
@@ -757,8 +757,9 @@ pub fn emit_with_uniform_expert_source(
 /// kernel's own grid belongs to the call that rendered it, so a cache-hit launch takes this one for its own row count.
 ///
 /// # Errors
-/// `validate`'s structural rejection, `grid_threads`' unlaunchable grid, and `PackedRowNotLowered` when a packed op's
-/// `packed_row_rows`, activation rows, or K-split rows were not lowered.
+/// `validate`'s structural rejection, `grid_threads`' unlaunchable grid, `PackedRowNotServed` when `lower` refused the
+/// packed matvec (`packed_row_refusal`), and `PackedRowNotLowered` when a packed op's `packed_row_rows`, activation
+/// rows, or K-split rows were not lowered.
 pub fn expert_source_grid(
     resolved: &BoundOp,
     numeric_policy: NumericPolicy,
@@ -3053,6 +3054,9 @@ pub(super) fn scalar_weight_widens(codec: Codec, knobs: &EmitKnobs) -> bool {
 }
 
 pub(crate) fn require_packed_row_lowered(resolved: &BoundOp) -> Result<(), EmitError> {
+    if let Some(reason) = resolved.packed_row_refusal {
+        return Err(packed_row_not_served(resolved, reason));
+    }
     let lone_packed_reduce = matches!(
         resolved.kind,
         BoundOpKind::Reduce {

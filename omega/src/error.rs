@@ -1,3 +1,8 @@
+#[cfg(feature = "alloc")]
+use alloc::string::String;
+#[cfg(feature = "alloc")]
+use alloc::vec::Vec;
+
 use proxima_numeric::DType;
 use proxima_tensor::NodeId;
 
@@ -420,12 +425,29 @@ pub enum EmitError {
     AttentionSplitsNotLowered { node: NodeId },
 
     /// A packed-row op reached Metal emit with a lowered field missing: the packed rows per
-    /// simdgroup (`packed_row_rows`), the activation rows per fold, or the K-split rows beside a K split. `lower` never wrote it: the device stated no
-    /// packed-row facts or the op skipped `lower`. Emit has no schedule of its own to fall back to.
+    /// simdgroup (`packed_row_rows`), the activation rows per fold, or the K-split rows beside a K split. `lower` never wrote it: the op skipped `lower`.
+    /// Emit has no schedule of its own to fall back to. A device that states packed-row facts and
+    /// declines the op is [`Self::PackedRowNotServed`], not this.
     #[error(
         "node {node} packed-row op carries an incomplete lowered schedule, so the op was not lowered"
     )]
     PackedRowNotLowered { node: NodeId },
+
+    /// A packed matvec reached Metal emit that `lower` refused: the device states packed-row
+    /// facts, no tiled, lane-run or staged form serves the op, and the row-blocked body cannot,
+    /// so `packed_row_refusal` names the missing fit. The cooperative kernel is not a fallback
+    /// for it. The codec and extents name which op. Carries owned strings, so it exists only
+    /// where `alloc` does, which is where Metal emit does.
+    #[cfg(feature = "alloc")]
+    #[error(
+        "node {node} packed matvec over {codec} with extents {extents:?} is served by no lowered form and the row-blocked body cannot serve it, missing fit: {reason}"
+    )]
+    PackedRowNotServed {
+        node: NodeId,
+        codec: String,
+        extents: Vec<u64>,
+        reason: &'static str,
+    },
 
     /// A cached-attention op reached a Legacy-schedule reader with no lowered form, so `lower`
     /// never wrote `attention_form`: the op skipped `lower`, or `lower` refused a multi-row op no

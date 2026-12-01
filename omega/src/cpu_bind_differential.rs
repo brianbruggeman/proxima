@@ -350,6 +350,7 @@ fn without_lowered_reduce_fields(mut ops: Vec<BoundOp>) -> Vec<BoundOp> {
         op.packed_row_k_split = None;
         op.packed_row_k_split_rows = None;
         op.packed_row_lane_run_bytes = None;
+        op.packed_row_refusal = None;
         op.packed_row_level_stage_words = None;
         op.elementwise_decoded_axes = None;
         op.elementwise_dense_operands = Vec::new();
