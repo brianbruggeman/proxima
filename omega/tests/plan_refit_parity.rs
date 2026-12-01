@@ -31,7 +31,13 @@ mod support;
 use support::{
     RealForwardFixture, as_named_blocks, production_numeric_policy,
     real_forward_fixture_with_cached_len, real_single_range_forward_fixture_with_padding,
+    single_range_forward_fixture_with_padding,
 };
+
+/// New rows and head shape of the multi-row refit cells: eight rows over eight query groups at head 64 is a tile the
+/// row-tiled form admits, where the 2-group head-16 fixture is refused at plan time as no MMA form serves it.
+const VERIFY_ROWS: u64 = 8;
+const MULTI_ROW_SHAPE: [u32; 7] = [64, 64, 128, 16, 2, 64, 2];
 
 fn outputs_bits(
     plan: &omega::Plan,
@@ -143,13 +149,14 @@ fn two_range_refit_matches_a_fresh_plan_across_bucket_crossings() {
 /// Verify and prefill steps carry several query rows per attention op, and
 /// those ops size their scratch by the key range -- so a refit across a
 /// crossing there must re-size it, most visibly once the context passes the
-/// split-at-scale knee (`cached_len` 140 + 4 new rows, past 128 keys).
+/// split-at-scale knee (`cached_len` 140 + 8 new rows, past 128 keys).
 #[test]
 fn multi_row_refit_matches_a_fresh_plan_across_bucket_crossings() {
     let multi_row = |cached_len: u64, padding: u64| {
-        real_single_range_forward_fixture_with_padding(cached_len, 4, padding)
+        single_range_forward_fixture_with_padding(MULTI_ROW_SHAPE, cached_len, VERIFY_ROWS, padding)
     };
-    for policy in [NumericPolicy::default(), production_numeric_policy()] {
+    // bit_exact withholds the merge and tree reduce every multi-row form needs, so it refuses a multi-row op at plan time
+    for policy in [production_numeric_policy()] {
         for (cached_len, low_padding, high_padding, run_before) in [
             (5u64, 5u64, 37u64, true),
             (140, 4, 36, true),
@@ -164,7 +171,7 @@ fn multi_row_refit_matches_a_fresh_plan_across_bucket_crossings() {
                 run_before,
                 policy,
                 &format!(
-                    "4-row cached_len {cached_len} padding {low_padding}->{high_padding} run_before={run_before}"
+                    "{VERIFY_ROWS}-row cached_len {cached_len} padding {low_padding}->{high_padding} run_before={run_before}"
                 ),
             );
         }
