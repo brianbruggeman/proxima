@@ -111,6 +111,7 @@ matrix=(
     "proxima-model-interop:std,host-checkpoints"
     "proxima-model-interop:std,metal,instrument,metal-attn-variants,metal-reduction-literal"
     "proxima-model-interop:std,metal,moe-expert-prefetch"
+    "proxima-model-interop:std,metal,instrument,metal-tiled-gemm"
     "proxima-numeric:std"
     "proxima-numeric:config"
     "proxima-numeric:@testrun:source_rules_scan"

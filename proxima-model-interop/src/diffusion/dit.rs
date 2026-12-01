@@ -841,27 +841,38 @@ mod linear2_binding {
         filled: bool,
     ) -> Result<(Graph, NodeId), String> {
         let settings = DiffusionSettings::try_resolved().map_err(|why| why.to_string())?;
-        let mut graph = Graph::with_settings(
-            settings.dit_activation_dtype()?,
-            settings,
-        )?;
+        let mut graph = Graph::with_settings(settings.dit_activation_dtype()?, settings)?;
         let attention_in = config.attention_width();
         let mlp = config.mlp_hidden();
         let heads = attention_in / config.head_dim;
         let attended_count = (tokens * attention_in) as usize;
         let gained_count = (tokens * mlp) as usize;
         let (attended_values, gained_values) = if filled {
-            (rows(&graph, attended_count, 1), rows(&graph, gained_count, 2))
+            (
+                rows(&graph, attended_count, 1),
+                rows(&graph, gained_count, 2),
+            )
         } else {
             (graph.unbound(), graph.unbound())
         };
-        let attended = graph.host("attended", &[tokens, heads, config.head_dim], attended_values);
+        let attended = graph.host(
+            "attended",
+            &[tokens, heads, config.head_dim],
+            attended_values,
+        );
         let gained = graph.host("gained", &[tokens, mlp], gained_values);
         let (attention_out, mlp_out) = if whole {
             let total = attention_in + mlp;
-            let attention_out =
-                project_heads(&mut graph, attended, LINEAR2, config, total, attention_in, None)
-                    .map_err(|why| why.to_string())?;
+            let attention_out = project_heads(
+                &mut graph,
+                attended,
+                LINEAR2,
+                config,
+                total,
+                attention_in,
+                None,
+            )
+            .map_err(|why| why.to_string())?;
             let weight = graph.weight_slice(LINEAR2, &[config.hidden, total], None, None);
             let mlp_out = project_window(&mut graph.program, gained, weight, attention_in, mlp)
                 .map_err(|why| why.to_string())?;
@@ -894,7 +905,8 @@ mod linear2_binding {
 
     /// The checkpoint tensor `whole` (`[hidden, columns]`, row-major) cut to a leaf's column window.
     fn leaf_values<T: Copy>(whole: &[T], columns: usize, window: Option<(u32, u32)>) -> Vec<T> {
-        let (start, end) = window.map_or((0, columns), |(start, end)| (start as usize, end as usize));
+        let (start, end) =
+            window.map_or((0, columns), |(start, end)| (start as usize, end as usize));
         whole
             .chunks(columns)
             .flat_map(|row| row[start..end].iter().copied())
@@ -912,7 +924,10 @@ mod linear2_binding {
             .collect();
         let mut bound = graph.host_blocks(&[])?;
         for (binding, values) in graph.weights.iter().zip(&leaves) {
-            bound.push((binding.leaf.as_str(), QuantizedBlock::from(values.as_slice())));
+            bound.push((
+                binding.leaf.as_str(),
+                QuantizedBlock::from(values.as_slice()),
+            ));
         }
         let mut pools = proxima_tensor::cpu::BufferPools::default();
         let mut validated = None;
@@ -936,8 +951,13 @@ mod linear2_binding {
         let whole = evaluated(&small, 8, true)?;
         let rms = compare::rms_rel(&whole, &windowed).map_err(|why| why.to_string())?;
         let mut measured = Vec::new();
-        rms.decode_all(&mut measured).map_err(|why| why.to_string())?;
-        assert!(measured[0] < 1e-4, "relative rms difference {}", measured[0]);
+        rms.decode_all(&mut measured)
+            .map_err(|why| why.to_string())?;
+        assert!(
+            measured[0] < 1e-4,
+            "relative rms difference {}",
+            measured[0]
+        );
         Ok(())
     }
 
@@ -974,7 +994,12 @@ mod linear2_binding {
             proxima_numeric::NumericPolicy::default(),
         )
         .map_err(|why| why.to_string())?;
-        proxima_tensor::correct_packed_matmul_layouts(&mut bound, &packed);
+        proxima_tensor::correct_packed_matmul_layouts(&mut bound);
+        omega::lower(
+            &mut bound,
+            proxima_numeric::NumericPolicy::default(),
+            &omega::msl::executes(),
+        );
         let mut verdicts = Vec::new();
         for op in &bound {
             let BoundOpKind::Reduce {
@@ -988,15 +1013,27 @@ mod linear2_binding {
                 continue;
             };
             let operands = op.operands();
-            let Some((weight, _, _)) = operands.iter().find(|(node, _, _)| packed.contains(node)) else {
+            let Some((weight, _, _, _)) = operands
+                .iter()
+                .find(|(node, _, _, _)| packed.contains(node))
+            else {
                 continue;
             };
             let quantized: Vec<Option<_>> = operands
                 .iter()
-                .map(|(node, _, _)| packed.contains(node).then_some(codec))
+                .map(|(node, _, _, _)| packed.contains(node).then_some(codec))
                 .collect();
-            let name = graph.program[weight.0 as usize].name().unwrap_or_default().to_string();
-            let verdict = omega::msl::diagnose_tiled_gemm_block(op, &quantized, *reduce_op, *init, output_axes);
+            let name = graph.program[weight.0 as usize]
+                .name()
+                .unwrap_or_default()
+                .to_string();
+            let verdict = omega::msl::diagnose_tiled_gemm_block(
+                op,
+                &quantized,
+                *reduce_op,
+                *init,
+                output_axes,
+            );
             verdicts.push((name, verdict));
         }
         Ok(verdicts)
@@ -1012,9 +1049,17 @@ mod linear2_binding {
     fn fused_leaf_bound_whole_is_tiled_for_both_windows() -> Outcome {
         for whole in [false, true] {
             let verdicts = classified(whole)?;
-            assert_eq!(verdicts.len(), 2, "whole={whole}: one reduce per window, got {verdicts:?}");
+            assert_eq!(
+                verdicts.len(),
+                2,
+                "whole={whole}: one reduce per window, got {verdicts:?}"
+            );
             for (name, verdict) in &verdicts {
-                assert_eq!(verdict, &Ok(()), "whole={whole} {name} is refused by the tiled kernel");
+                assert_eq!(
+                    verdict,
+                    &Ok(()),
+                    "whole={whole} {name} is refused by the tiled kernel"
+                );
             }
         }
         Ok(())
