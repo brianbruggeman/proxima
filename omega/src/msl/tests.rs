@@ -5019,9 +5019,12 @@ fn grid2d_kernel_attribute_form_and_dispatched_grid_always_agree() {
         {
             let tiled_kernel = emit_with_knobs(&tiled_bound, NumericPolicy::default(), &knobs)
                 .expect("tiled emits");
-            let (_, tiled_grid) =
-                kernel_dispatch_shape(&tiled_bound, NumericPolicy::default(), &knobs)
-                    .expect("tiled dispatch shape");
+            let (_, tiled_grid) = kernel_dispatch_shape(
+                &lowered(&tiled_bound, NumericPolicy::default(), &knobs),
+                NumericPolicy::default(),
+                &knobs,
+            )
+            .expect("tiled dispatch shape");
             let tiled_2d_attrs = tiled_kernel
                 .source
                 .contains("[[threadgroup_position_in_grid]]");
@@ -12018,20 +12021,34 @@ mod expert_grouped_route_segments {
             "{source}"
         );
 
-        let (_, bound_grid) =
-            kernel_dispatch_shape(&bound, NumericPolicy::default(), &EmitKnobs::default())
-                .expect("first grouped shape has a grid");
-        let (_, adjacent_grid) =
-            kernel_dispatch_shape(&adjacent, NumericPolicy::default(), &EmitKnobs::default())
-                .expect("adjacent grouped shape has a grid");
+        let (_, bound_grid) = kernel_dispatch_shape(
+            &lowered(&bound, NumericPolicy::default(), &EmitKnobs::default()),
+            NumericPolicy::default(),
+            &EmitKnobs::default(),
+        )
+        .expect("first grouped shape has a grid");
+        let (_, adjacent_grid) = kernel_dispatch_shape(
+            &lowered(&adjacent, NumericPolicy::default(), &EmitKnobs::default()),
+            NumericPolicy::default(),
+            &EmitKnobs::default(),
+        )
+        .expect("adjacent grouped shape has a grid");
         assert_eq!(bound_grid, adjacent_grid);
         let knobs = EmitKnobs::default();
-        let bound_key =
-            kernel_cache_key_for_grid(&bound, NumericPolicy::default(), &knobs, &bound_grid)
-                .expect("first grouped shape has a pipeline identity");
-        let adjacent_key =
-            kernel_cache_key_for_grid(&adjacent, NumericPolicy::default(), &knobs, &adjacent_grid)
-                .expect("adjacent grouped shape has a pipeline identity");
+        let bound_key = kernel_cache_key_for_grid(
+            &lowered(&bound, NumericPolicy::default(), &knobs),
+            NumericPolicy::default(),
+            &knobs,
+            &bound_grid,
+        )
+        .expect("first grouped shape has a pipeline identity");
+        let adjacent_key = kernel_cache_key_for_grid(
+            &lowered(&adjacent, NumericPolicy::default(), &knobs),
+            NumericPolicy::default(),
+            &knobs,
+            &adjacent_grid,
+        )
+        .expect("adjacent grouped shape has a pipeline identity");
         assert_eq!(
             bound_key, adjacent_key,
             "the token count is a uniform read, so it must not key the pipeline"
@@ -13828,4 +13845,82 @@ fn packed_row_identity_facts_match_the_relowered_executes_for_values() {
             .then_some(u64::from(rows));
         assert_eq!(new_way, old_way, "token_total {token_total}");
     }
+}
+
+fn lone_packed_lowered_op() -> BoundOp {
+    let bound = q4k_row(matmul_op(4, 256, 5));
+    lowered(&bound, NumericPolicy::default(), &EmitKnobs::default())
+}
+
+#[test]
+fn packed_row_check_accepts_an_ordinary_lowered_packed_op() {
+    let op = lone_packed_lowered_op();
+
+    assert!(
+        op.activation_rows_per_fold.is_some(),
+        "lower stated the rows"
+    );
+    assert_eq!(require_packed_row_lowered(&op), Ok(()));
+    emit(&op, NumericPolicy::default()).expect("a lowered packed op still emits");
+}
+
+#[test]
+fn packed_row_check_refuses_a_lone_packed_reduce_with_no_activation_rows() {
+    let mut op = lone_packed_lowered_op();
+    op.activation_rows_per_fold = None;
+
+    assert_eq!(
+        require_packed_row_lowered(&op),
+        Err(EmitError::PackedRowNotLowered { node: op.node })
+    );
+    assert_eq!(
+        kernel_cache_key_for_grid_with_layout(
+            &op,
+            NumericPolicy::default(),
+            &EmitKnobs::default(),
+            &grid_spec(
+                &op,
+                &op.operand_formats().collect::<Vec<_>>(),
+                NumericPolicy::default(),
+                false,
+                &EmitKnobs::default(),
+            )
+            .expect("grid resolves"),
+            default_dense_mma_input_layout(&op, NumericPolicy::default()),
+            AttentionRowSchedule::legacy(),
+        ),
+        Err(EmitError::PackedRowNotLowered { node: op.node })
+    );
+}
+
+#[test]
+fn packed_row_check_refuses_admitted_rows_with_no_activation_rows() {
+    let mut op = lone_packed_lowered_op();
+    op.packed_row_rows = Some(4);
+    op.activation_rows_per_fold = None;
+
+    assert_eq!(
+        require_packed_row_lowered(&op),
+        Err(EmitError::PackedRowNotLowered { node: op.node })
+    );
+}
+
+#[test]
+fn packed_row_check_refuses_a_k_split_with_no_k_split_rows() {
+    let mut op = lone_packed_lowered_op();
+    op.packed_row_k_split = Some(2);
+    op.packed_row_k_split_rows = None;
+
+    assert_eq!(
+        require_packed_row_lowered(&op),
+        Err(EmitError::PackedRowNotLowered { node: op.node })
+    );
+}
+
+#[test]
+fn packed_row_check_treats_a_declined_admission_as_legal() {
+    let mut op = lone_packed_lowered_op();
+    op.packed_row_rows = None;
+
+    assert_eq!(require_packed_row_lowered(&op), Ok(()));
 }

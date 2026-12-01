@@ -419,6 +419,14 @@ pub enum EmitError {
     )]
     AttentionSplitsNotLowered { node: NodeId },
 
+    /// A packed-row op reached Metal emit with a lowered field missing: the activation rows per
+    /// fold, or the K-split rows beside a K split. `lower` never wrote it: the device stated no
+    /// packed-row facts or the op skipped `lower`. Emit has no schedule of its own to fall back to.
+    #[error(
+        "node {node} packed-row op carries an incomplete lowered schedule, so the op was not lowered"
+    )]
+    PackedRowNotLowered { node: NodeId },
+
     /// A cached-attention op reached a Legacy-schedule reader with no lowered form, so `lower`
     /// never wrote `attention_form`: the op skipped `lower`, or `lower` refused a multi-row op no
     /// MMA form admits. The reader does not recompute it. The shape names which op, so a refusal

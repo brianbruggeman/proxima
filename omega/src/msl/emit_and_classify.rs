@@ -4,6 +4,7 @@ use proxima_numeric::float_layout::FloatLayout;
 
 use super::dialect::Msl;
 use super::*;
+use crate::lowering::lone_packed_weight;
 use crate::lowering::packed_row::activation_buffer_is_word;
 #[cfg(feature = "instrument")]
 use crate::lowering::packed_row::classify_packed_row_block_facts;
@@ -338,6 +339,7 @@ pub(crate) fn emit_with_unresolved_splices(
         row_schedule,
     } = attention;
     validate(resolved)?;
+    require_packed_row_lowered(resolved)?;
     #[cfg(feature = "metal-attn-variants")]
     let row_schedule = effective_attention_row_schedule(resolved, numeric_policy, row_schedule);
     let mut entry = entry_name_with_schedule(resolved, numeric_policy, knobs, row_schedule);
@@ -2244,6 +2246,7 @@ pub(crate) fn kernel_cache_key_for_grid_with_layout(
     // it, so this stays the one place that fails fast on a dtype `emit`
     // would also reject.
     type_token(resolved.node, resolved.dtype)?;
+    require_packed_row_lowered(resolved)?;
     #[cfg(feature = "metal-attn-variants")]
     let row_schedule = effective_attention_row_schedule(resolved, numeric_policy, row_schedule);
     let mut identity = crate::identity::kernel_identity(
@@ -2313,6 +2316,7 @@ pub(crate) fn kernel_dispatch_shape_with_schedule(
     knobs: &EmitKnobs,
 ) -> Result<(Vec<Binding>, GridSpec), EmitError> {
     validate(resolved)?;
+    require_packed_row_lowered(resolved)?;
     let quantized = resolved.operand_formats().collect::<Vec<_>>();
     let is_split_cached_attention =
         cached_attention_form_with_schedule(resolved, numeric_policy, schedule)
@@ -3034,6 +3038,26 @@ pub(super) fn scalar_weight_widens(codec: Codec, knobs: &EmitKnobs) -> bool {
         return false;
     };
     !stored.same_format(&knobs.grouped_gemm_formats().dequant_out)
+}
+
+pub(crate) fn require_packed_row_lowered(resolved: &BoundOp) -> Result<(), EmitError> {
+    let lone_packed_reduce = matches!(
+        resolved.kind,
+        BoundOpKind::Reduce {
+            keep: Keep::Reduce,
+            ..
+        }
+    ) && lone_packed_weight(resolved).is_some();
+    let rows_missing = resolved.activation_rows_per_fold.is_none()
+        && (lone_packed_reduce || resolved.packed_row_rows.is_some());
+    let split_rows_missing =
+        resolved.packed_row_k_split.is_some() && resolved.packed_row_k_split_rows.is_none();
+    if rows_missing || split_rows_missing {
+        return Err(EmitError::PackedRowNotLowered {
+            node: resolved.node,
+        });
+    }
+    Ok(())
 }
 
 pub(crate) fn packed_row_block(

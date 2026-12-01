@@ -524,7 +524,7 @@ fn write_elementwise_plan(op: &mut BoundOp, executes: &Executes) {
 }
 
 /// The weight slot and format of a two-operand `Reduce` with exactly one packed operand.
-fn lone_packed_weight(op: &BoundOp) -> Option<(usize, Codec)> {
+pub(crate) fn lone_packed_weight(op: &BoundOp) -> Option<(usize, Codec)> {
     let formats: Vec<Option<Codec>> = op.operand_formats().collect();
     match formats[..] {
         [Some(codec), None] => Some((0, codec)),
