@@ -194,9 +194,8 @@ pub(crate) struct MetalOnlyExtras {
     /// kernel (a future variable-`k` MoE routing).
     pub merged_z: Option<u32>,
     /// `EmitKnobs::packed_rows` (RUN.md, Intervention 5): `Some(rows)` only
-    /// when [`crate::msl::codec_rows_per_simdgroup`] returned something
-    /// OTHER than [`crate::msl::codec_rows_per_simdgroup_default`] for this
-    /// op's codec -- so the unset-env default folds no new token and the
+    /// when the op's lowered rows differ from the device's rows with the override
+    /// stripped, for this op's codec -- so the unset-env default folds no new token and the
     /// cache key, and every emitted byte, stays identical to before this
     /// field existed. `None` for a non-packed-row-blocked op too. Feeds the
     /// `_pr{rows}` suffix below so the 4-row and 8-row variants compile as

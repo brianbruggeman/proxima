@@ -1,7 +1,7 @@
 //! Intervention 5 (`RUN.md`, section "Intervention 5"): the packed-row-
 //! blocked reduce renderer's rows-per-simdgroup count is now a runtime
 //! parameter (`PROXIMA_PACKED_ROWS=8`, default 4 = today's emit --
-//! `omega/src/msl/kernel_types_identity.rs`'s `codec_rows_per_simdgroup`).
+//! `omega/src/msl/executes.rs`'s `Executes::packed_rows`, which `lower` writes onto the op).
 //! This gate proves widening the row group changes no arithmetic: for every
 //! shape below, `rows=8` must produce BIT-EXACT (`to_bits()`) output
 //! against `rows=4` on the same real-data-shaped Q4_0 weights/activations --

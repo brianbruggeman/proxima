@@ -1,4 +1,5 @@
 use proxima_numeric::NumericFormat;
+use proxima_numeric::block_layout::BlockLayout;
 use proxima_numeric::float_layout::{FloatLayout, HARDWARE};
 
 use super::{BoundOp, BoundOpKind};
@@ -607,6 +608,14 @@ pub struct Executes {
     /// Rows one lane group folds when a packed matvec splits its reduction across groups,
     /// e.g. `Some(2)`; `None` when the backend does not split or does not know the count.
     pub packed_rows_ksplit: Option<u32>,
+    /// Rows one simdgroup folds in the row-blocked packed matvec for a format
+    /// [`Self::packed_rows_by_layout`] does not list, e.g. `Some(4)`; `None` when the device
+    /// states no row count, which leaves the row-blocked matvec unadmitted.
+    pub packed_rows: Option<u32>,
+    /// Rows one simdgroup folds for the formats whose per-element field reads cost more
+    /// registers than the base count allows, keyed by the bound layout, e.g. one entry of `2`;
+    /// empty when every format takes [`Self::packed_rows`].
+    pub packed_rows_by_layout: &'static [(BlockLayout, usize)],
     /// Bytes of a block's low code plane one lane owns in a packed matvec, e.g. `Some(16)`;
     /// `Some(0)` turns the lane run off and `None` leaves it unknown.
     pub packed_lane_run_bytes: Option<u32>,
@@ -690,6 +699,8 @@ impl Executes {
         activation_rows_per_fold: None,
         packed_k_split_max: None,
         packed_rows_ksplit: None,
+        packed_rows: None,
+        packed_rows_by_layout: &[],
         packed_lane_run_bytes: None,
         packed_scalar_run: None,
         unsafe_expert_sources: false,
@@ -723,6 +734,8 @@ impl Executes {
         activation_rows_per_fold: None,
         packed_k_split_max: None,
         packed_rows_ksplit: None,
+        packed_rows: None,
+        packed_rows_by_layout: &[],
         packed_lane_run_bytes: None,
         packed_scalar_run: None,
         unsafe_expert_sources: false,
@@ -757,6 +770,8 @@ impl Executes {
             activation_rows_per_fold: self.activation_rows_per_fold,
             packed_k_split_max: self.packed_k_split_max,
             packed_rows_ksplit: self.packed_rows_ksplit,
+            packed_rows: self.packed_rows,
+            packed_rows_by_layout: self.packed_rows_by_layout,
             packed_lane_run_bytes: self.packed_lane_run_bytes,
             packed_scalar_run: self.packed_scalar_run,
             unsafe_expert_sources: self.unsafe_expert_sources,
@@ -792,6 +807,8 @@ impl Executes {
             activation_rows_per_fold: self.activation_rows_per_fold,
             packed_k_split_max: self.packed_k_split_max,
             packed_rows_ksplit: self.packed_rows_ksplit,
+            packed_rows: self.packed_rows,
+            packed_rows_by_layout: self.packed_rows_by_layout,
             packed_lane_run_bytes: self.packed_lane_run_bytes,
             packed_scalar_run: self.packed_scalar_run,
             unsafe_expert_sources: self.unsafe_expert_sources,
@@ -828,6 +845,8 @@ impl Executes {
             activation_rows_per_fold: self.activation_rows_per_fold,
             packed_k_split_max: self.packed_k_split_max,
             packed_rows_ksplit: self.packed_rows_ksplit,
+            packed_rows: self.packed_rows,
+            packed_rows_by_layout: self.packed_rows_by_layout,
             packed_lane_run_bytes: self.packed_lane_run_bytes,
             packed_scalar_run: self.packed_scalar_run,
             unsafe_expert_sources: self.unsafe_expert_sources,
@@ -865,6 +884,8 @@ impl Executes {
             activation_rows_per_fold: self.activation_rows_per_fold,
             packed_k_split_max: self.packed_k_split_max,
             packed_rows_ksplit: self.packed_rows_ksplit,
+            packed_rows: self.packed_rows,
+            packed_rows_by_layout: self.packed_rows_by_layout,
             packed_lane_run_bytes: self.packed_lane_run_bytes,
             packed_scalar_run: self.packed_scalar_run,
             unsafe_expert_sources: self.unsafe_expert_sources,
@@ -901,6 +922,8 @@ impl Executes {
             activation_rows_per_fold: self.activation_rows_per_fold,
             packed_k_split_max: self.packed_k_split_max,
             packed_rows_ksplit: self.packed_rows_ksplit,
+            packed_rows: self.packed_rows,
+            packed_rows_by_layout: self.packed_rows_by_layout,
             packed_lane_run_bytes: self.packed_lane_run_bytes,
             packed_scalar_run: self.packed_scalar_run,
             unsafe_expert_sources: self.unsafe_expert_sources,
@@ -990,6 +1013,21 @@ impl Executes {
     pub const fn with_packed_rows_ksplit(self, rows: Option<u32>) -> Self {
         Self {
             packed_rows_ksplit: rows,
+            ..self
+        }
+    }
+
+    /// Sets the rows one simdgroup folds in the row-blocked packed matvec and the formats that
+    /// fold fewer, keyed by layout; `None` leaves the base count unknown.
+    #[must_use]
+    pub const fn with_packed_rows(
+        self,
+        rows: Option<u32>,
+        by_layout: &'static [(BlockLayout, usize)],
+    ) -> Self {
+        Self {
+            packed_rows: rows,
+            packed_rows_by_layout: by_layout,
             ..self
         }
     }
@@ -1173,6 +1211,8 @@ impl Executes {
             activation_rows_per_fold: self.activation_rows_per_fold,
             packed_k_split_max: self.packed_k_split_max,
             packed_rows_ksplit: self.packed_rows_ksplit,
+            packed_rows: self.packed_rows,
+            packed_rows_by_layout: self.packed_rows_by_layout,
             packed_lane_run_bytes: self.packed_lane_run_bytes,
             packed_scalar_run: self.packed_scalar_run,
             unsafe_expert_sources: self.unsafe_expert_sources,
@@ -1246,6 +1286,12 @@ impl Executes {
                 (Some(left), Some(right)) => Some(if left < right { left } else { right }),
                 _ => None,
             },
+            packed_rows: match (self.packed_rows, other.packed_rows) {
+                (Some(left), Some(right)) => Some(if left < right { left } else { right }),
+                _ => None,
+            },
+            // a const fn cannot compare two tables, so the receiver's table stands
+            packed_rows_by_layout: self.packed_rows_by_layout,
             packed_lane_run_bytes: match (self.packed_lane_run_bytes, other.packed_lane_run_bytes) {
                 (Some(left), Some(right)) => Some(if left < right { left } else { right }),
                 _ => None,

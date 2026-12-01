@@ -214,7 +214,7 @@ pub(super) fn grid_threads_with_schedule(
                     TiledGemmTile::CONFIGURED,
                 )?
             } else if let Some(block) = packed_row_block(resolved, quantized, knobs) {
-                // one simdgroup per `codec_rows_per_simdgroup(block.codec)`
+                // one simdgroup per `recorded_packed_rows(resolved)`
                 // feature rows, times the split-K factor, tiled again by
                 // `ceil(token_total / activation_rows_per_fold)` once
                 // `block.token_axes` folds more than one activation row per

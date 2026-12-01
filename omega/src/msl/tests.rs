@@ -5,6 +5,8 @@ use alloc::vec::Vec;
 
 use crate::fixture_format::reading_packed;
 use proxima_numeric::DType;
+#[cfg(feature = "metal")]
+use proxima_numeric::block_layout::BlockLayout;
 use proxima_numeric::run_plan::run_admits;
 #[cfg(feature = "metal")]
 use proxima_tensor::correct_packed_matmul_layouts;
@@ -6731,7 +6733,8 @@ fn push_packed_row_blocked_body_rejects_a_non_k_quant_codec() {
         &EmitKnobs::default(),
         true,
         PackedRowGeometry {
-            rows_per_simdgroup: codec_rows_per_simdgroup(Codec::Float16, &EmitKnobs::default()),
+            rows_per_simdgroup: default_packed_rows(&Codec::Float16, &EmitKnobs::default())
+                .expect("metal states a base row count"),
             k_split: 1,
             level_staging: LevelStaging::InPlace,
         },
@@ -6784,7 +6787,8 @@ fn push_packed_row_blocked_body_emits_a_q8_0_row_blocked_kernel() {
         &EmitKnobs::default(),
         false,
         PackedRowGeometry {
-            rows_per_simdgroup: codec_rows_per_simdgroup(Codec::Q8_0, &EmitKnobs::default()),
+            rows_per_simdgroup: default_packed_rows(&Codec::Q8_0, &EmitKnobs::default())
+                .expect("metal states a base row count"),
             k_split: 1,
             level_staging: LevelStaging::InPlace,
         },
@@ -6832,7 +6836,8 @@ fn push_packed_row_blocked_body_emits_a_q4_0_row_blocked_kernel() {
         &EmitKnobs::default(),
         false,
         PackedRowGeometry {
-            rows_per_simdgroup: codec_rows_per_simdgroup(Codec::Q4_0, &EmitKnobs::default()),
+            rows_per_simdgroup: default_packed_rows(&Codec::Q4_0, &EmitKnobs::default())
+                .expect("metal states a base row count"),
             k_split: 1,
             level_staging: LevelStaging::InPlace,
         },
@@ -6987,7 +6992,8 @@ fn a_whole_block_lane_default_geometry_is_unsplit_and_leaves_its_kernel_key_with
         assert_eq!(
             geometry,
             PackedRowGeometry {
-                rows_per_simdgroup: codec_rows_per_simdgroup(codec, &EmitKnobs::default()),
+                rows_per_simdgroup: default_packed_rows(&codec, &EmitKnobs::default())
+                    .expect("metal states a base row count"),
                 k_split: 1,
                 level_staging: LevelStaging::InPlace,
             },
@@ -11381,8 +11387,8 @@ fn q6k_single_token_matvec_folds_the_configured_rows_per_simdgroup() {
     let codecs = bound.operand_formats().collect::<Vec<_>>();
 
     assert_eq!(
-        codec_rows_per_simdgroup(Codec::Q6K, &EmitKnobs::default()),
-        rows
+        default_packed_rows(&Codec::Q6K, &EmitKnobs::default()),
+        Some(rows)
     );
     assert!(
         packed_row_block_lowered(&bound, &codecs, &EmitKnobs::default()).is_some(),
@@ -11398,7 +11404,9 @@ fn q6k_single_token_matvec_folds_the_configured_rows_per_simdgroup() {
     );
     let block = packed_row_block_lowered(&bound, &codecs, &EmitKnobs::default())
         .expect("fixture must take the row-blocked path");
-    let (groups, split) = packed_row_dispatch(&bound, &codecs, &block, &EmitKnobs::default());
+    let lowered_bound = lowered(&bound, NumericPolicy::default(), &EmitKnobs::default());
+    let (groups, split) =
+        packed_row_dispatch(&lowered_bound, &codecs, &block, &EmitKnobs::default());
     let base_simdgroups = 8u64.div_ceil(rows as u64);
     assert_eq!((groups, split), (base_simdgroups, 1));
     assert_split_k_combine_rendered(&source);
@@ -13624,6 +13632,39 @@ fn lower_decides_packed_row_admission_as_the_knob_reading_classifier_did_over_ev
     assert!(compared > 0, "no case was compared");
     assert!(admitted > 0, "no case was admitted, so the equality is vacuous for admission");
     assert!(declined > 0, "no case was declined, so the equality is vacuous for decline");
+}
+
+#[cfg(feature = "metal")]
+#[test]
+fn lower_writes_the_packed_row_count_from_the_bound_layout_over_every_packed_format() {
+    let fixture = packed_row_multi_token_op(1, 256, 64);
+    let weight_node = fixture.operands()[0].0;
+    let narrow = u32::try_from(crate::sized::PACKED_ROWS_PER_GROUP_Q6K).expect("fits u32");
+    let base = u32::try_from(PACKED_ROWS_PER_GROUP).expect("fits u32");
+    let (mut checked_default, mut checked_override) = (0, 0);
+    for format in Codec::every() {
+        let bound = reading_packed(fixture.clone(), weight_node, format);
+        let layout_rows = format
+            .block_layout()
+            .filter(|layout| *layout == BlockLayout::Q6_K)
+            .map_or(base, |_| narrow);
+        for (knobs, expected_rows, checked) in [
+            (EmitKnobs::default(), layout_rows, &mut checked_default),
+            (
+                EmitKnobs::default().with_packed_rows(Some(8)),
+                if layout_rows == narrow { narrow } else { 8 },
+                &mut checked_override,
+            ),
+        ] {
+            let lowered_op = lowered(&bound, NumericPolicy::default(), &knobs);
+            if lowered_op.packed_row_rows.is_some() {
+                assert_eq!(lowered_op.packed_row_rows, Some(expected_rows), "{format:?}");
+                *checked += 1;
+            }
+        }
+    }
+    assert!(checked_default > 0, "no admitted format was checked under the default");
+    assert!(checked_override > 0, "no admitted format was checked under the override");
 }
 
 #[cfg(feature = "metal")]

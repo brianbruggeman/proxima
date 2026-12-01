@@ -1,9 +1,11 @@
 use alloc::vec::Vec;
 
 use proxima_numeric::NumericFormat;
+use proxima_numeric::block_layout::BlockLayout;
 use proxima_tensor::{AttentionLimits, Executes, FlashLimits, Form, ReduceLimits};
 
 use super::EmitKnobs;
+use super::PACKED_ROWS_PER_GROUP;
 use super::codec_cache_key;
 use super::dialect::Msl;
 use super::elementwise_reduce_core::RECIPROCAL_DECOMPOSITION_MAX_ELEMENTS;
@@ -11,6 +13,12 @@ use crate::render::hardware_facts;
 
 #[cfg(feature = "metal-tiled-gemm")]
 use super::with_contraction_grants;
+
+/// Layouts whose per-element field reads (low plane, high plane and a byte-wide scale) hold more
+/// live registers per row than the base count, so a simdgroup folds fewer rows; the
+/// `EmitKnobs::packed_rows` override does not move them.
+const PACKED_ROWS_BY_LAYOUT: &[(BlockLayout, usize)] =
+    &[(BlockLayout::Q6_K, crate::sized::PACKED_ROWS_PER_GROUP_Q6K)];
 
 /// The attention geometry Metal states, from the build-time `sized` constants; every Metal call
 /// site of the shared geometry helpers passes this one value.
@@ -123,6 +131,10 @@ pub fn executes_for(knobs: &EmitKnobs) -> Executes {
         )
         .with_packed_k_split_max(Some(knobs.packed_k_split))
         .with_packed_rows_ksplit(u32::try_from(knobs.packed_rows_ksplit).ok())
+        .with_packed_rows(
+            u32::try_from(knobs.packed_rows.unwrap_or(PACKED_ROWS_PER_GROUP)).ok(),
+            PACKED_ROWS_BY_LAYOUT,
+        )
         .with_packed_lane_run_bytes(u32::try_from(knobs.packed_lane_run_bytes).ok())
         .with_packed_scalar_run(u32::try_from(crate::sized::PACKED_ROW_SCALAR_RUN).ok())
         .with_unsafe_expert_sources(knobs.enable_unsafe_metal_expert_sources)

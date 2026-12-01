@@ -25,7 +25,6 @@ use proxima_tensor::{
 use crate::epilogue::{broadcast_reduce_takes_block, reduce_block_width};
 use crate::msl::{
     PackedRowBlockRejection, Q4K_BLOCK_ELEMENTS, classify_packed_row_block_facts,
-    codec_rows_per_simdgroup_default,
 };
 use crate::msl::layout_render::{hardware_stage_type, hardware_type, one_element_float_layout};
 
@@ -639,12 +638,27 @@ fn packed_row_admission(op: &BoundOp, executes: &Executes) -> Option<u32> {
         return None;
     }
     match classify_packed_row_block_facts(op, &formats, executes) {
-        Ok(block) => u32::try_from(codec_rows_per_simdgroup_default(block.codec)).ok(),
+        Ok(block) => packed_rows_for(&block.codec, executes),
         Err(reason) => {
             debug_packed_row_block_decline(op.node, &reason);
             None
         }
     }
+}
+
+/// Rows one simdgroup folds for `codec`: the device's entry for the codec's bound layout when it
+/// lists one, else its base count. `None` when the device states no base count. The format is
+/// matched by its layout value, never by name.
+pub(crate) fn packed_rows_for(codec: &Codec, executes: &Executes) -> Option<u32> {
+    let base = executes.packed_rows?;
+    let listed = codec.block_layout().and_then(|layout| {
+        executes
+            .packed_rows_by_layout
+            .iter()
+            .find(|(keyed, _)| *keyed == layout)
+            .and_then(|(_, rows)| u32::try_from(*rows).ok())
+    });
+    Some(listed.unwrap_or(base))
 }
 
 #[cfg(feature = "instrument")]

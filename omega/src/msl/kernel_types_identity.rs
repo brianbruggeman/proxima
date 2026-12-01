@@ -4,6 +4,7 @@ use proxima_numeric::float_layout::FloatLayout;
 use proxima_numeric::{RowBlockShape, row_block_shape};
 
 use super::layout_render::{hardware_stage_type, layout_unpack_msl};
+use crate::lowering::packed_rows_for;
 use super::*;
 
 /// MSL source for one `Q2_K` element. The byte layout and index arithmetic
@@ -2005,25 +2006,23 @@ pub(crate) const fn codec_supports_pair_dot(codec: Codec) -> bool {
 /// (4). The lane assignment itself (`ix`/`it`/`slot` spreading all 32 lanes
 /// across the reduction axis) does not depend on this value — it only
 /// controls how many output rows share one activation load.
-/// [`codec_rows_per_simdgroup`] with any runtime override stripped back
-/// out -- the structural default per codec, so a caller can tell whether an
-/// override actually changed anything for THIS codec (`Q6_K` never does;
-/// `EmitKnobs::packed_rows` only feeds the `_ => PACKED_ROWS_PER_GROUP` arm).
-pub(crate) const fn codec_rows_per_simdgroup_default(codec: Codec) -> usize {
-    match codec {
-        Codec::Q6K => crate::sized::PACKED_ROWS_PER_GROUP_Q6K,
-        _ => PACKED_ROWS_PER_GROUP,
-    }
+/// `lower` writes the count into [`BoundOp::packed_row_rows`] from the device's
+/// `Executes::packed_rows` and its per-layout table; this reads it back so the body, the grid
+/// and the kernel identity cannot disagree. `1` for an op `lower` left unrecorded, which no
+/// packed-row block reaches.
+pub(crate) fn recorded_packed_rows(resolved: &BoundOp) -> usize {
+    resolved
+        .packed_row_rows
+        .and_then(|rows| usize::try_from(rows).ok())
+        .unwrap_or(1)
 }
 
-/// Rows one simdgroup folds for `codec`: [`EmitKnobs::packed_rows`] when set
-/// (`Q6_K` ignores it), else [`codec_rows_per_simdgroup_default`]. Read from
-/// the knobs, the one place the environment is parsed.
-pub(crate) fn codec_rows_per_simdgroup(codec: Codec, knobs: &EmitKnobs) -> usize {
-    match codec {
-        Codec::Q6K => codec_rows_per_simdgroup_default(codec),
-        _ => knobs.packed_rows.unwrap_or_else(|| codec_rows_per_simdgroup_default(codec)),
-    }
+/// Rows one simdgroup folds for `codec` with the `EmitKnobs::packed_rows` override stripped, so
+/// a caller can tell whether the override changed anything for this codec.
+pub(crate) fn default_packed_rows(codec: &Codec, knobs: &EmitKnobs) -> Option<usize> {
+    let executes = executes_for(&knobs.clone().with_packed_rows(None));
+    let rows = packed_rows_for(codec, &executes)?;
+    usize::try_from(rows).ok()
 }
 
 /// The packed-row disable knob: a comma-separated list of codec names

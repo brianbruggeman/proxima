@@ -1693,7 +1693,7 @@ pub(super) fn coord_index32_active(
         );
     }
     if let Some(block) = packed_row_block(resolved, quantized, knobs) {
-        return expert_divide_is_rendered(resolved, output_axes, &block, knobs)
+        return expert_divide_is_rendered(resolved, output_axes, &block)
             && output_total_fits_u32(resolved);
     }
     let cooperative = reduce_is_cooperative_dispatch(
@@ -1951,7 +1951,7 @@ pub(super) fn metal_specialization(
                 let geometry = packed_row_geometry(resolved, &quantized, &block, knobs);
                 let rows = geometry.rows_per_simdgroup;
                 // a split geometry's rows are its own default, never an override
-                (geometry.k_split == 1 && rows != codec_rows_per_simdgroup_default(block.codec))
+                (geometry.k_split == 1 && Some(rows) != default_packed_rows(&block.codec, knobs))
                     .then_some(rows)
             },
         ),
@@ -4650,7 +4650,7 @@ pub(crate) fn recorded_activation_rows(resolved: &BoundOp) -> u64 {
 }
 
 /// Single source of truth for the row-blocked packed path's base simdgroup
-/// count (one per [`codec_rows_per_simdgroup`] feature rows, tiled
+/// count (one per [`recorded_packed_rows`] feature rows, tiled
 /// again by `ceil(token_total / recorded_activation_rows(resolved))`
 /// once more than one activation row folds per streamed weight row) and its
 /// derived split-K factor -- both [`grid_threads`] and
@@ -4829,7 +4829,7 @@ pub(crate) fn packed_row_geometry(
     block: &PackedRowBlock,
     knobs: &EmitKnobs,
 ) -> PackedRowGeometry {
-    let rows_per_simdgroup = codec_rows_per_simdgroup(block.codec, knobs);
+    let rows_per_simdgroup = recorded_packed_rows(resolved);
     let whole = PackedRowGeometry {
         rows_per_simdgroup,
         k_split: 1,

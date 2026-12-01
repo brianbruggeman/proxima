@@ -800,6 +800,7 @@ mod tests {
     use super::FloatLayout;
     use super::{EmitKnobs, ReductionLiteral, every_knob_moved_by_the_builder};
     use crate::config::RuntimeConfig;
+    use crate::lowering::packed_rows_for;
 
     const ENV_NAMES: [&str; 34] = [
         "PROXIMA_PACKED_ROWS",
@@ -904,9 +905,15 @@ mod tests {
         for (value, expected) in cases {
             let knobs = with_only("PROXIMA_PACKED_ROWS", value, EmitKnobs::from_env);
             assert_eq!(knobs.packed_rows, expected, "PROXIMA_PACKED_ROWS={value:?}");
-            let rows = codec_rows_per_simdgroup(Codec::Q4_0, &knobs);
-            assert_eq!(rows, expected.unwrap_or(PACKED_ROWS_PER_GROUP), "PROXIMA_PACKED_ROWS={value:?}");
-            assert_eq!(codec_rows_per_simdgroup(Codec::Q6K, &knobs), codec_rows_per_simdgroup_default(Codec::Q6K));
+            let executes = executes_for(&knobs);
+            let rows = packed_rows_for(&Codec::Q4_0, &executes);
+            let expected_rows = u32::try_from(expected.unwrap_or(PACKED_ROWS_PER_GROUP)).ok();
+            assert_eq!(rows, expected_rows, "PROXIMA_PACKED_ROWS={value:?}");
+            assert_eq!(
+                packed_rows_for(&Codec::Q6K, &executes),
+                u32::try_from(crate::sized::PACKED_ROWS_PER_GROUP_Q6K).ok(),
+                "the override never moves Q6_K"
+            );
         }
     }
 
