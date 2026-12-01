@@ -11,6 +11,7 @@
 mod block;
 mod dialect;
 mod dot;
+mod fragment;
 mod elementwise;
 mod hardware;
 mod layout;
@@ -35,7 +36,8 @@ pub(crate) use block::packed_format;
 pub use block::{
     RunLevelOutputs, element, lowers, read, run, run_admits, run_call, run_levels_call,
 };
-pub use dialect::{Dialect, Intrinsic};
+pub use dialect::{Dialect, FragmentShape, Intrinsic};
+pub use fragment::render_fragments;
 pub use dot::dot_tile;
 pub(crate) use elementwise::dimension_is_outermost;
 pub use elementwise::elementwise;

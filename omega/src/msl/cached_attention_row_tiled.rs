@@ -5,6 +5,8 @@ use super::layout_render::{
 };
 use super::signature_tokens_prelude::{QUERY_STAGE_PAD, query_tile_staged};
 use super::*;
+use super::dialect::Msl;
+use crate::render::{Dialect, render_fragments};
 use proxima_numeric::float_layout::FloatLayout;
 use proxima_tensor::bind::ScorePlanes;
 
@@ -46,19 +48,11 @@ fn fragment_scalar_type(format: Codec) -> &'static str {
     }
 }
 
-/// The `simdgroup_matrix` type of an 8x8 fragment of `format`.
-fn fragment_type(format: Codec) -> &'static str {
-    match format {
-        Codec::Float16 => "simdgroup_half8x8",
-        _ => "simdgroup_float8x8",
-    }
-}
-
 /// The fragment load every described cache layout shares: element `offset + r * stride + c` of the
 /// cache at `base`, decoded by `omega_cache_element`, which [`cache_element_helper`] defines from the
 /// cache's own description.
 const CACHE_MATRIX_HELPER: &str = r#"
-inline void omega_cache_load_matrix(thread simdgroup_float8x8& destination, device const uchar* base, long offset, ulong stride, ushort lane, bool transposed) {
+inline void omega_cache_load_matrix(thread @FRAGMENT_F32@& destination, device const uchar* base, long offset, ulong stride, ushort lane, bool transposed) {
     short quad = (short)(lane / 4); short row = (short)((quad & 4) + ((lane / 2) % 4)); short column = (short)((quad & 2) * 2 + (lane % 2) * 2);
     if (transposed) {
         destination.thread_elements()[0] = omega_cache_element(base, offset + (long)(column) * stride + row);
@@ -68,10 +62,10 @@ inline void omega_cache_load_matrix(thread simdgroup_float8x8& destination, devi
         destination.thread_elements()[1] = omega_cache_element(base, offset + (long)row * stride + column + 1);
     }
 }
-inline simdgroup_float8x8 omega_widen_fragment(simdgroup_half8x8 narrow) { simdgroup_float8x8 wide; wide.thread_elements()[0] = float(narrow.thread_elements()[0]); wide.thread_elements()[1] = float(narrow.thread_elements()[1]); return wide; }
+inline @FRAGMENT_F32@ omega_widen_fragment(@FRAGMENT_F16@ narrow) { @FRAGMENT_F32@ wide; wide.thread_elements()[0] = float(narrow.thread_elements()[0]); wide.thread_elements()[1] = float(narrow.thread_elements()[1]); return wide; }
 inline float omega_key_scalar(device const float* source) { return *source; }
 inline float omega_key_scalar(device const half* source) { return float(*source); }
-inline void omega_cache_load_key_matrix(thread simdgroup_float8x8& destination, device const uchar* base, long offset, ulong stride, ushort lane, long rows_left) {
+inline void omega_cache_load_key_matrix(thread @FRAGMENT_F32@& destination, device const uchar* base, long offset, ulong stride, ushort lane, long rows_left) {
     short quad = (short)(lane / 4); short row = (short)((quad & 4) + ((lane / 2) % 4)); short column = (short)((quad & 2) * 2 + (lane % 2) * 2);
     long last_key = max(rows_left - 1L, 0L);
     destination.thread_elements()[0] = omega_cache_element(base, offset + min((long)column, last_key) * (long)stride + row);
@@ -84,7 +78,7 @@ inline void omega_load_key_matrix(thread Matrix& destination, device const Sourc
     destination.thread_elements()[0] = omega_key_scalar(source + min((long)column, last_key) * (long)stride + row);
     destination.thread_elements()[1] = omega_key_scalar(source + min((long)column + 1L, last_key) * (long)stride + row);
 }
-inline void omega_zero_padded_value_rows(thread simdgroup_float8x8& value, long key_start, long valid_end, ushort lane) {
+inline void omega_zero_padded_value_rows(thread @FRAGMENT_F32@& value, long key_start, long valid_end, ushort lane) {
     short quad = (short)(lane / 4); short row = (short)((quad & 4) + ((lane / 2) % 4));
     if (key_start + row >= valid_end) {
         value.thread_elements()[0] = 0.0f;
@@ -369,6 +363,9 @@ pub(super) fn render_cached_attention_row_tiled_with(
     } else {
         Codec::Float32
     };
+    let operand_fragment = Msl
+        .fragment_type(operand_format)
+        .ok_or_else(|| fragment_refusal("fragment_type"))?;
     let (sink_param, sink_init, out_buffer, uniforms_buffer) = match (*attention_sink, ninth) {
         (true, _) => (SINK_PARAM, SINK_INIT, "10", "11"),
         (false, true) => ("", "", "9", "10"),
@@ -376,8 +373,7 @@ pub(super) fn render_cached_attention_row_tiled_with(
     };
     // an op with eight operands has no cached range, so the ninth operand's live count is the constant 0
     let live_init = if ninth { "(long)in8[0]" } else { "0L" };
-    let plane_width = if whole { "head_dim" } else { "head_dim / 2" };
-    // the merged range's new rows start at merged row `live` and its causal bound is the row itself, so the filler `new_upper_inclusive` is never rendered
+    let plane_width = if whole { "head_dim" } else { "head_dim / 2" };    // the merged range's new rows start at merged row `live` and its causal bound is the row itself, so the filler `new_upper_inclusive` is never rendered
     let (new_upper, new_key_even, new_key_odd, new_value) = if merged_range {
         (
             "0L".to_string(),
@@ -445,7 +441,7 @@ pub(super) fn render_cached_attention_row_tiled_with(
             }
             .to_string(),
         ),
-        ("@OPERAND@", fragment_type(operand_format).to_string()),
+        ("@OPERAND@", operand_fragment),
         (
             "@OPERAND_SCALAR@",
             fragment_scalar_type(operand_format).to_string(),
@@ -555,7 +551,15 @@ pub(super) fn render_cached_attention_row_tiled_with(
         body = body.replace(token, value);
     }
     source.push_str(&split_step_loop_with(resolved.node, &body, ninth)?);
-    Ok(source)
+    render_fragments(&Msl, &source).map_err(fragment_refusal)
+}
+
+/// The refusal for a dialect that states no spelling for a fragment op.
+fn fragment_refusal(op: &'static str) -> EmitError {
+    EmitError::CachedAttentionVariantAxisNotSupported {
+        axis: "matrix fragment",
+        value: op,
+    }
 }
 
 const ODD_GUARD_TOKEN: &str = "@ODD_GUARD@";
@@ -585,20 +589,19 @@ fn without_live_operand(kept: &str) -> String {
 }
 
 pub(super) const HALF_OPERAND_HELPERS: &str = r#"
-inline simdgroup_half8x8 narrow_fragment(simdgroup_float8x8 wide) { simdgroup_half8x8 narrowed; narrowed.thread_elements()[0] = half(wide.thread_elements()[0]); narrowed.thread_elements()[1] = half(wide.thread_elements()[1]); return narrowed; }
-inline void simdgroup_load(thread simdgroup_half8x8& destination, device const float* source, ulong stride, ulong2 origin, bool transposed) { simdgroup_float8x8 loaded; simdgroup_load(loaded, source, stride, origin, transposed); destination = narrow_fragment(loaded); }
-inline void simdgroup_load(thread simdgroup_half8x8& destination, device const float* source, ulong stride) { simdgroup_float8x8 loaded; simdgroup_load(loaded, source, stride); destination = narrow_fragment(loaded); }
-inline void simdgroup_load(thread simdgroup_half8x8& destination, threadgroup const float* source, ulong stride) { simdgroup_float8x8 loaded; simdgroup_load(loaded, source, stride); destination = narrow_fragment(loaded); }
-inline void omega_load_shared_half(thread simdgroup_half8x8& destination, threadgroup const half* source, ulong stride, ushort lane) { short quad = (short)(lane / 4); short row = (short)((quad & 4) + ((lane / 2) % 4)); short column = (short)((quad & 2) * 2 + (lane % 2) * 2); destination.thread_elements()[0] = source[(long)row * stride + column]; destination.thread_elements()[1] = source[(long)row * stride + column + 1]; }
-inline void omega_load_prefetched_half(thread simdgroup_float8x8& destination, threadgroup const half* source, ulong stride, ushort lane) { short quad = (short)(lane / 4); short row = (short)((quad & 4) + ((lane / 2) % 4)); short column = (short)((quad & 2) * 2 + (lane % 2) * 2); destination.thread_elements()[0] = float(source[(long)row * stride + column]); destination.thread_elements()[1] = float(source[(long)row * stride + column + 1]); }
+inline @FRAGMENT_F16@ narrow_fragment(@FRAGMENT_F32@ wide) { @FRAGMENT_F16@ narrowed; narrowed.thread_elements()[0] = half(wide.thread_elements()[0]); narrowed.thread_elements()[1] = half(wide.thread_elements()[1]); return narrowed; }
+inline void simdgroup_load(thread @FRAGMENT_F16@& destination, device const float* source, ulong stride, ulong2 origin, bool transposed) { @FRAGMENT_F32@ loaded; simdgroup_load(loaded, source, stride, origin, transposed); destination = narrow_fragment(loaded); }
+inline void simdgroup_load(thread @FRAGMENT_F16@& destination, device const float* source, ulong stride) { @FRAGMENT_F32@ loaded; simdgroup_load(loaded, source, stride); destination = narrow_fragment(loaded); }
+inline void simdgroup_load(thread @FRAGMENT_F16@& destination, threadgroup const float* source, ulong stride) { @FRAGMENT_F32@ loaded; simdgroup_load(loaded, source, stride); destination = narrow_fragment(loaded); }
+inline void omega_load_shared_half(thread @FRAGMENT_F16@& destination, threadgroup const half* source, ulong stride, ushort lane) { short quad = (short)(lane / 4); short row = (short)((quad & 4) + ((lane / 2) % 4)); short column = (short)((quad & 2) * 2 + (lane % 2) * 2); destination.thread_elements()[0] = source[(long)row * stride + column]; destination.thread_elements()[1] = source[(long)row * stride + column + 1]; }
+inline void omega_load_prefetched_half(thread @FRAGMENT_F32@& destination, threadgroup const half* source, ulong stride, ushort lane) { short quad = (short)(lane / 4); short row = (short)((quad & 4) + ((lane / 2) % 4)); short column = (short)((quad & 2) * 2 + (lane % 2) * 2); destination.thread_elements()[0] = float(source[(long)row * stride + column]); destination.thread_elements()[1] = float(source[(long)row * stride + column + 1]); }
 "#;
 
 pub(super) const SHARED_K_FLOAT_HELPER: &str = r#"
-inline void omega_load_shared_float(thread simdgroup_float8x8& destination, threadgroup const float* source, ulong stride, ushort lane) { (void)lane; simdgroup_load(destination, source, stride); }
+inline void omega_load_shared_float(thread @FRAGMENT_F32@& destination, threadgroup const float* source, ulong stride, ushort lane) { (void)lane; simdgroup_load(destination, source, stride); }
 "#;
 
 const SINK_PARAM: &str = "device const float* in9 [[buffer(9)]], ";
-
 // the sink is the softmax reduction's initial state: one key of zero value, so the running maximum starts at the sink and the
 // running sum at 1 (exp(sink - sink)); split 0 alone carries it so the cross-split merge counts it once per query head.
 const SINK_INIT: &str = "if (split == 0L) {
@@ -740,8 +743,8 @@ kernel void @ENTRY@(device const float* in0 [[buffer(0)]], device const float* i
             block_head[vector_block] = simd_per_head ? (vector_block / tile_rows) * 8L : (vector_block % groups_per_row) * 8L;
         }
     }
-    simdgroup_float8x8 accumulated[accumulator_dimensions][accumulator_vectors];
-    FOR_UNROLL for (long slot = 0L; slot < accumulator_dimensions; slot++) { FOR_UNROLL for (long vector_block = 0L; vector_block < accumulator_vectors; vector_block++) { accumulated[slot][vector_block] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f); } }
+    @FRAGMENT_F32@ accumulated[accumulator_dimensions][accumulator_vectors];
+    FOR_UNROLL for (long slot = 0L; slot < accumulator_dimensions; slot++) { FOR_UNROLL for (long vector_block = 0L; vector_block < accumulator_vectors; vector_block++) { accumulated[slot][vector_block] = fragment_fill(float, 0.0f); } }
     if (stage_query) {
         FOR_UNROLL for (long vector_block = 0L; vector_block < tile_blocks; vector_block++) {
             long query_base = (block_row[vector_block] * (kv_heads * query_groups) + kv_head * query_groups + block_head[vector_block]) * half_dim;
@@ -776,8 +779,8 @@ kernel void @ENTRY@(device const float* in0 [[buffer(0)]], device const float* i
             device const float* key_even = mode == 0L ? (device const float*)in2 : @NEW_KEY_EVEN@;
             @ODD_GUARD@device const float* key_odd = mode == 0L ? (device const float*)in3 : @NEW_KEY_ODD@;
             int fragments = (int)((columns + 7L) / 8L);
-            simdgroup_float8x8 scores[score_key_tiles][score_vectors_per_simdgroup];
-            FOR_UNROLL for (int key_slot = 0; key_slot < (int)score_key_tiles; key_slot++) { FOR_UNROLL for (int vector_slot = 0; vector_slot < (int)score_vectors_per_simdgroup; vector_slot++) { scores[key_slot][vector_slot] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f); } }
+            @FRAGMENT_F32@ scores[score_key_tiles][score_vectors_per_simdgroup];
+            FOR_UNROLL for (int key_slot = 0; key_slot < (int)score_key_tiles; key_slot++) { FOR_UNROLL for (int vector_slot = 0; vector_slot < (int)score_vectors_per_simdgroup; vector_slot++) { scores[key_slot][vector_slot] = fragment_fill(float, 0.0f); } }
             for (int depth = 0; depth < (int)half_dim; depth += 8 * (int)depth_unroll) {
                 @OPERAND@ key_even_tile[key_tiles_per_simdgroup][depth_unroll]; @OPERAND@ key_odd_tile[key_tiles_per_simdgroup][depth_unroll];
                 FOR_UNROLL for (int group = 0; group < (int)key_tiles_per_simdgroup; group++) {
@@ -793,7 +796,7 @@ kernel void @ENTRY@(device const float* in0 [[buffer(0)]], device const float* i
                                 @SHARED_K_LOAD@(key_odd_tile[group][step_index], prefetched_key_odd + fragment_offset, 8, lane);
                             } else if (@GENERIC_CACHE@ && mode == 0L) {
                                 long cached_offset = (key0 + (long)key_tile * 8L) * (kv_heads * half_dim) + kv_head * half_dim + depth + 8 * step_index;
-                                simdgroup_float8x8 even_float; simdgroup_float8x8 odd_float;
+                                @FRAGMENT_F32@ even_float; @FRAGMENT_F32@ odd_float;
                                 if (key_rows_left >= 8L) {
                                     omega_cache_load_matrix(even_float, (device const uchar*)in2, cached_offset, (ulong)(kv_heads * half_dim), lane, true);
                                     omega_cache_load_matrix(odd_float, (device const uchar*)in3, cached_offset, (ulong)(kv_heads * half_dim), lane, true);
@@ -806,11 +809,11 @@ kernel void @ENTRY@(device const float* in0 [[buffer(0)]], device const float* i
                             } else if (@F16_CACHE@ && mode == 0L) {
                                 device const half* cached_even = (device const half*)in2 + (key0 + (long)key_tile * 8L) * (kv_heads * half_dim) + kv_head * half_dim + depth + 8 * step_index;
                                 device const half* cached_odd = (device const half*)in3 + (key0 + (long)key_tile * 8L) * (kv_heads * half_dim) + kv_head * half_dim + depth + 8 * step_index;
-                                simdgroup_float8x8 even_float; simdgroup_float8x8 odd_float;
+                                @FRAGMENT_F32@ even_float; @FRAGMENT_F32@ odd_float;
                                 if (key_rows_left >= 8L) {
-                                    simdgroup_half8x8 even_half; simdgroup_half8x8 odd_half;
-                                    simdgroup_load(even_half, cached_even, (ulong)(kv_heads * half_dim), ulong2(0, 0), true);
-                                    simdgroup_load(odd_half, cached_odd, (ulong)(kv_heads * half_dim), ulong2(0, 0), true);
+                                    @FRAGMENT_F16@ even_half; @FRAGMENT_F16@ odd_half;
+                                    fragment_load(even_half, cached_even, (ulong)(kv_heads * half_dim), true);
+                                    fragment_load(odd_half, cached_odd, (ulong)(kv_heads * half_dim), true);
                                     even_float = omega_widen_fragment(even_half); odd_float = omega_widen_fragment(odd_half);
                                 } else {
                                     omega_load_key_matrix(even_float, cached_even, (ulong)(kv_heads * half_dim), lane, key_rows_left);
@@ -820,8 +823,8 @@ kernel void @ENTRY@(device const float* in0 [[buffer(0)]], device const float* i
                                 key_odd_tile[group][step_index] = @NARROW_TO_OPERAND_ODD@;
                             } else {
                                 if (key_rows_left >= 8L) {
-                                    simdgroup_load(key_even_tile[group][step_index], key_even_ptr + depth + 8 * step_index, (ulong)(kv_heads * half_dim), ulong2(0, 0), true);
-                                    @ODD_GUARD@simdgroup_load(key_odd_tile[group][step_index], key_odd_ptr + depth + 8 * step_index, (ulong)(kv_heads * half_dim), ulong2(0, 0), true);
+                                    fragment_load(key_even_tile[group][step_index], key_even_ptr + depth + 8 * step_index, (ulong)(kv_heads * half_dim), true);
+                                    @ODD_GUARD@fragment_load(key_odd_tile[group][step_index], key_odd_ptr + depth + 8 * step_index, (ulong)(kv_heads * half_dim), true);
                                 } else {
                                     omega_load_key_matrix(key_even_tile[group][step_index], key_even_ptr + depth + 8 * step_index, (ulong)(kv_heads * half_dim), lane, key_rows_left);
                                     @ODD_GUARD@omega_load_key_matrix(key_odd_tile[group][step_index], key_odd_ptr + depth + 8 * step_index, (ulong)(kv_heads * half_dim), lane, key_rows_left);
@@ -836,8 +839,8 @@ kernel void @ENTRY@(device const float* in0 [[buffer(0)]], device const float* i
                         if (key_tile < fragments) {
                             FOR_UNROLL for (int step_index = 0; step_index < (int)depth_unroll; step_index++) {
                                 int shared_index = (key_tile * (int)depth_unroll + step_index) * 64;
-                                simdgroup_store(key_even_tile[group][step_index], shared_key_even + shared_index, 8);
-                                simdgroup_store(key_odd_tile[group][step_index], shared_key_odd + shared_index, 8);
+                                fragment_store(key_even_tile[group][step_index], shared_key_even + shared_index, 8);
+                                fragment_store(key_odd_tile[group][step_index], shared_key_odd + shared_index, 8);
                             }
                         }
                     }
@@ -859,14 +862,14 @@ kernel void @ENTRY@(device const float* in0 [[buffer(0)]], device const float* i
                             FOR_UNROLL for (int step_index = 0; step_index < (int)depth_unroll; step_index++) {
                                 if (stage_query) {
                                     threadgroup const float* stage_even = query_stage + (long)vector_block * 16L * query_stage_stride + depth + 8 * step_index;
-                                    simdgroup_load(query_even[step_index], stage_even, (ulong)query_stage_stride);
-                                    @ODD_GUARD@simdgroup_load(query_odd[step_index], stage_even + 8L * query_stage_stride, (ulong)query_stage_stride);
+                                    fragment_load(query_even[step_index], stage_even, (ulong)query_stage_stride);
+                                    @ODD_GUARD@fragment_load(query_odd[step_index], stage_even + 8L * query_stage_stride, (ulong)query_stage_stride);
                                 } else {
-                                    simdgroup_load(query_even[step_index], in0 + query_offset + 8 * step_index, (ulong)query_stride);
-                                    @ODD_GUARD@simdgroup_load(query_odd[step_index], in1 + query_offset + 8 * step_index, (ulong)query_stride);
+                                    fragment_load(query_even[step_index], in0 + query_offset + 8 * step_index, (ulong)query_stride);
+                                    @ODD_GUARD@fragment_load(query_odd[step_index], in1 + query_offset + 8 * step_index, (ulong)query_stride);
                                 }
-                                simdgroup_multiply_accumulate(scores[key_tile][vector_slot], query_even[step_index], shared_even[step_index], scores[key_tile][vector_slot]);
-                                simdgroup_multiply_accumulate(scores[key_tile][vector_slot], query_odd[step_index], shared_odd[step_index], scores[key_tile][vector_slot]);
+                                fragment_mma(scores[key_tile][vector_slot], query_even[step_index], shared_even[step_index]);
+                                fragment_mma(scores[key_tile][vector_slot], query_odd[step_index], shared_odd[step_index]);
                             }
                         }
                     }
@@ -879,19 +882,19 @@ kernel void @ENTRY@(device const float* in0 [[buffer(0)]], device const float* i
                         FOR_UNROLL for (int step_index = 0; step_index < (int)depth_unroll; step_index++) {
                             if (stage_query) {
                                 threadgroup const float* stage_even = query_stage + (long)vector_block * 16L * query_stage_stride + depth + 8 * step_index;
-                                simdgroup_load(query_even[step_index], stage_even, (ulong)query_stage_stride);
-                                @ODD_GUARD@simdgroup_load(query_odd[step_index], stage_even + 8L * query_stage_stride, (ulong)query_stage_stride);
+                                fragment_load(query_even[step_index], stage_even, (ulong)query_stage_stride);
+                                @ODD_GUARD@fragment_load(query_odd[step_index], stage_even + 8L * query_stage_stride, (ulong)query_stage_stride);
                             } else {
-                                simdgroup_load(query_even[step_index], in0 + query_offset + 8 * step_index, (ulong)query_stride);
-                                @ODD_GUARD@simdgroup_load(query_odd[step_index], in1 + query_offset + 8 * step_index, (ulong)query_stride);
+                                fragment_load(query_even[step_index], in0 + query_offset + 8 * step_index, (ulong)query_stride);
+                                @ODD_GUARD@fragment_load(query_odd[step_index], in1 + query_offset + 8 * step_index, (ulong)query_stride);
                             }
                         }
                         FOR_UNROLL for (int group = 0; group < (int)score_key_tiles; group++) {
                             int key_tile = query_owner_rows ? group : ((int)simdgroup_slot + group * (int)simdgroups);
                             if (key_tile < fragments) {
                                 FOR_UNROLL for (int step_index = 0; step_index < (int)depth_unroll; step_index++) {
-                                    simdgroup_multiply_accumulate(scores[group][vector_slot], query_even[step_index], key_even_tile[group][step_index], scores[group][vector_slot]);
-                                    @ODD_GUARD@simdgroup_multiply_accumulate(scores[group][vector_slot], query_odd[step_index], key_odd_tile[group][step_index], scores[group][vector_slot]);
+                                    fragment_mma(scores[group][vector_slot], query_even[step_index], key_even_tile[group][step_index]);
+                                    @ODD_GUARD@fragment_mma(scores[group][vector_slot], query_odd[step_index], key_odd_tile[group][step_index]);
                                 }
                             }
                         }
@@ -903,21 +906,21 @@ kernel void @ENTRY@(device const float* in0 [[buffer(0)]], device const float* i
                 for (int key_tile = 0; key_tile < fragments; key_tile++) {
                     for (int vector_block = (int)simdgroup_slot; vector_block < (int)tile_blocks; vector_block += (int)simdgroups) {
                         int vector_slot = vector_block / (int)simdgroups;
-                        simdgroup_store(scores[key_tile][vector_slot], score_tile + vector_block * 8 * (int)block + key_tile * 8, (ulong)block);
+                        fragment_store(scores[key_tile][vector_slot], score_tile + vector_block * 8 * (int)block + key_tile * 8, (ulong)block);
                     }
                 }
             } else if (query_owner_rows) {
                 for (int key_tile = 0; key_tile < fragments; key_tile++) {
                     for (int vector_block = (int)simdgroup_slot; vector_block < (int)tile_blocks; vector_block += (int)simdgroups) {
                         int vector_slot = vector_block / (int)simdgroups;
-                        simdgroup_store(scores[key_tile][vector_slot], score_tile + vector_block * 8 * (int)block + key_tile * 8, (ulong)block);
+                        fragment_store(scores[key_tile][vector_slot], score_tile + vector_block * 8 * (int)block + key_tile * 8, (ulong)block);
                     }
                 }
             } else {
                 FOR_UNROLL for (int group = 0; group < (int)key_tiles_per_group; group++) {
                     int key_tile = (int)simdgroup_slot + group * (int)simdgroups;
                     if (key_tile < fragments) {
-                        FOR_UNROLL for (int vector_block = 0; vector_block < (int)tile_blocks; vector_block++) { simdgroup_store(scores[group][vector_block], score_tile + vector_block * 8 * (int)block + key_tile * 8, (ulong)block); }
+                        FOR_UNROLL for (int vector_block = 0; vector_block < (int)tile_blocks; vector_block++) { fragment_store(scores[group][vector_block], score_tile + vector_block * 8 * (int)block + key_tile * 8, (ulong)block); }
                     }
                 }
             }
@@ -1015,14 +1018,14 @@ kernel void @ENTRY@(device const float* in0 [[buffer(0)]], device const float* i
                     @OPERAND@ weights[score_vectors_per_simdgroup];
                     for (int vector_block = (int)simdgroup_slot; vector_block < (int)tile_blocks; vector_block += (int)simdgroups) {
                         int vector_slot = vector_block / (int)simdgroups;
-                        simdgroup_load(weights[vector_slot], score_tile + vector_block * 8 * (int)block + key_tile * 8, (ulong)block);
+                        fragment_load(weights[vector_slot], score_tile + vector_block * 8 * (int)block + key_tile * 8, (ulong)block);
                     }
                     for (int dimension_base = 0; dimension_base < (int)(head_dim / 8); dimension_base += (int)shared_v_dimension_blocks) {
                         int dimension_count = min((int)shared_v_dimension_blocks, (int)(head_dim / 8) - dimension_base);
                         for (int slab_slot = 0; slab_slot < dimension_count; slab_slot++) {
                             int dimension_block = dimension_base + slab_slot;
                             if (dimension_block % (int)simdgroups == (int)simdgroup_slot) {
-                                simdgroup_float8x8 value_float;
+                                @FRAGMENT_F32@ value_float;
                                 if (prefetch_next_block && mode == 0L && step > 0L) {
                                     long fragment_offset = ((long)key_tile * (head_dim / 8L) + dimension_block) * 64L;
                                     @PREFETCH_LOAD@(value_float, prefetched_value + fragment_offset, 8, lane);
@@ -1031,14 +1034,14 @@ kernel void @ENTRY@(device const float* in0 [[buffer(0)]], device const float* i
                                     omega_cache_load_matrix(value_float, (device const uchar*)in6, cached_offset, (ulong)(kv_heads * head_dim), lane, false);
                                 } else if (@F16_CACHE@ && mode == 0L) {
                                     device const half* cached_value = (device const half*)in6 + key0 * (kv_heads * head_dim) + kv_head * head_dim + (long)key_tile * 8L * (kv_heads * head_dim) + dimension_block * 8;
-                                    simdgroup_half8x8 value_half; simdgroup_load(value_half, cached_value, (ulong)(kv_heads * head_dim));
+                                    @FRAGMENT_F16@ value_half; fragment_load(value_half, cached_value, (ulong)(kv_heads * head_dim));
                                     value_float = omega_widen_fragment(value_half);
                                 } else {
-                                    simdgroup_load(value_float, value_ptr + (long)key_tile * 8L * (kv_heads * head_dim) + dimension_block * 8, (ulong)(kv_heads * head_dim));
+                                    fragment_load(value_float, value_ptr + (long)key_tile * 8L * (kv_heads * head_dim) + dimension_block * 8, (ulong)(kv_heads * head_dim));
                                 }
                                 omega_zero_padded_value_rows(value_float, key0 + (long)key_tile * 8L, mode == 0L ? slice_end : mma_end, lane);
                                 @OPERAND@ value_operand = @NARROW_TO_OPERAND_VALUE@;
-                                simdgroup_store(value_operand, shared_value + slab_slot * 64, 8);
+                                fragment_store(value_operand, shared_value + slab_slot * 64, 8);
                             }
                         }
                         threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -1048,7 +1051,7 @@ kernel void @ENTRY@(device const float* in0 [[buffer(0)]], device const float* i
                             @SHARED_V_LOAD@(value_operand, shared_value + slab_slot * 64, 8, lane);
                             for (int vector_block = (int)simdgroup_slot; vector_block < (int)tile_blocks; vector_block += (int)simdgroups) {
                                 int vector_slot = vector_block / (int)simdgroups;
-                                simdgroup_multiply_accumulate(accumulated[dimension_block][vector_slot], weights[vector_slot], value_operand, accumulated[dimension_block][vector_slot]);
+                                fragment_mma(accumulated[dimension_block][vector_slot], weights[vector_slot], value_operand);
                             }
                         }
                         threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -1059,10 +1062,10 @@ kernel void @ENTRY@(device const float* in0 [[buffer(0)]], device const float* i
                     @OPERAND@ weights[score_vectors_per_simdgroup];
                     for (int vector_block = (int)simdgroup_slot; vector_block < (int)tile_blocks; vector_block += (int)simdgroups) {
                         int vector_slot = vector_block / (int)simdgroups;
-                        simdgroup_load(weights[vector_slot], score_tile + vector_block * 8 * (int)block + key_tile * 8, (ulong)block);
+                        fragment_load(weights[vector_slot], score_tile + vector_block * 8 * (int)block + key_tile * 8, (ulong)block);
                     }
                     FOR_UNROLL for (int dimension_block = 0; dimension_block < (int)(head_dim / 8); dimension_block++) {
-                        simdgroup_float8x8 value_float;
+                        @FRAGMENT_F32@ value_float;
                         if (prefetch_next_block && mode == 0L && step > 0L) {
                             long fragment_offset = ((long)key_tile * (head_dim / 8L) + dimension_block) * 64L;
                             @PREFETCH_LOAD@(value_float, prefetched_value + fragment_offset, 8, lane);
@@ -1071,26 +1074,26 @@ kernel void @ENTRY@(device const float* in0 [[buffer(0)]], device const float* i
                             omega_cache_load_matrix(value_float, (device const uchar*)in6, cached_offset, (ulong)(kv_heads * head_dim), lane, false);
                         } else if (@F16_CACHE@ && mode == 0L) {
                             device const half* cached_value = (device const half*)in6 + key0 * (kv_heads * head_dim) + kv_head * head_dim + (long)key_tile * 8L * (kv_heads * head_dim) + dimension_block * 8;
-                            simdgroup_half8x8 value_half; simdgroup_load(value_half, cached_value, (ulong)(kv_heads * head_dim));
+                            @FRAGMENT_F16@ value_half; fragment_load(value_half, cached_value, (ulong)(kv_heads * head_dim));
                             value_float = omega_widen_fragment(value_half);
                         } else {
-                            simdgroup_load(value_float, value_ptr + (long)key_tile * 8L * (kv_heads * head_dim) + dimension_block * 8, (ulong)(kv_heads * head_dim));
+                            fragment_load(value_float, value_ptr + (long)key_tile * 8L * (kv_heads * head_dim) + dimension_block * 8, (ulong)(kv_heads * head_dim));
                         }
                         omega_zero_padded_value_rows(value_float, key0 + (long)key_tile * 8L, mode == 0L ? slice_end : mma_end, lane);
                         @OPERAND@ value = @NARROW_TO_OPERAND_VALUE@;
                         for (int vector_block = (int)simdgroup_slot; vector_block < (int)tile_blocks; vector_block += (int)simdgroups) {
                             int vector_slot = vector_block / (int)simdgroups;
-                            simdgroup_multiply_accumulate(accumulated[dimension_block][vector_slot], weights[vector_slot], value, accumulated[dimension_block][vector_slot]);
+                            fragment_mma(accumulated[dimension_block][vector_slot], weights[vector_slot], value);
                         }
                     }
                 }
             } else {
                 for (int key_tile = 0; key_tile < fragments; key_tile++) {
                     @OPERAND@ weights[tile_blocks];
-                    FOR_UNROLL for (int vector_block = 0; vector_block < (int)tile_blocks; vector_block++) { simdgroup_load(weights[vector_block], score_tile + vector_block * 8 * (int)block + key_tile * 8, (ulong)block); }
+                    FOR_UNROLL for (int vector_block = 0; vector_block < (int)tile_blocks; vector_block++) { fragment_load(weights[vector_block], score_tile + vector_block * 8 * (int)block + key_tile * 8, (ulong)block); }
                     FOR_UNROLL for (int slot = 0; slot < (int)dims_per_group; slot++) {
                         int dimension_block = (int)simdgroup_slot + slot * (int)simdgroups;
-                        simdgroup_float8x8 value_float;
+                        @FRAGMENT_F32@ value_float;
                         if (prefetch_next_block && mode == 0L && step > 0L) {
                             long fragment_offset = ((long)key_tile * (head_dim / 8L) + dimension_block) * 64L;
                             @PREFETCH_LOAD@(value_float, prefetched_value + fragment_offset, 8, lane);
@@ -1098,11 +1101,11 @@ kernel void @ENTRY@(device const float* in0 [[buffer(0)]], device const float* i
                             long cached_offset = key0 * (kv_heads * head_dim) + kv_head * head_dim + (long)key_tile * 8L * (kv_heads * head_dim) + dimension_block * 8;
                             omega_cache_load_matrix(value_float, (device const uchar*)in6, cached_offset, (ulong)(kv_heads * head_dim), lane, false);
                         } else {
-                            simdgroup_load(value_float, value_ptr + (long)key_tile * 8L * (kv_heads * head_dim) + dimension_block * 8, (ulong)(kv_heads * head_dim));
+                            fragment_load(value_float, value_ptr + (long)key_tile * 8L * (kv_heads * head_dim) + dimension_block * 8, (ulong)(kv_heads * head_dim));
                         }
                         omega_zero_padded_value_rows(value_float, key0 + (long)key_tile * 8L, mode == 0L ? slice_end : mma_end, lane);
                         @OPERAND@ value = @NARROW_TO_OPERAND_VALUE@;
-                        FOR_UNROLL for (int vector_block = 0; vector_block < (int)tile_blocks; vector_block++) { simdgroup_multiply_accumulate(accumulated[slot][vector_block], weights[vector_block], value, accumulated[slot][vector_block]); }
+                        FOR_UNROLL for (int vector_block = 0; vector_block < (int)tile_blocks; vector_block++) { fragment_mma(accumulated[slot][vector_block], weights[vector_block], value); }
                     }
                 }
             }
@@ -1151,8 +1154,8 @@ kernel void @ENTRY@(device const float* in0 [[buffer(0)]], device const float* i
                 long next_rows_left = slice_end - (next_key0 + (long)key_tile * 8L);
                 device const float* key_even_ptr = (device const float*)in2 + (next_key0 + (long)key_tile * 8L) * (kv_heads * half_dim) + kv_head * half_dim + depth_tile * 8L;
                 device const float* key_odd_ptr = (device const float*)in3 + (next_key0 + (long)key_tile * 8L) * (kv_heads * half_dim) + kv_head * half_dim + depth_tile * 8L;
-                simdgroup_float8x8 even_float;
-                simdgroup_float8x8 odd_float;
+                @FRAGMENT_F32@ even_float;
+                @FRAGMENT_F32@ odd_float;
                 if (@NARROW_CACHE@) {
                     long cached_offset = (next_key0 + (long)key_tile * 8L) * (kv_heads * half_dim) + kv_head * half_dim + depth_tile * 8L;
                     if (next_rows_left >= 8L) {
@@ -1163,32 +1166,32 @@ kernel void @ENTRY@(device const float* in0 [[buffer(0)]], device const float* i
                         omega_cache_load_key_matrix(odd_float, (device const uchar*)in3, cached_offset, (ulong)(kv_heads * half_dim), lane, next_rows_left);
                     }
                 } else if (next_rows_left >= 8L) {
-                    simdgroup_load(even_float, key_even_ptr, (ulong)(kv_heads * half_dim), ulong2(0, 0), true);
-                    simdgroup_load(odd_float, key_odd_ptr, (ulong)(kv_heads * half_dim), ulong2(0, 0), true);
+                    fragment_load(even_float, key_even_ptr, (ulong)(kv_heads * half_dim), true);
+                    fragment_load(odd_float, key_odd_ptr, (ulong)(kv_heads * half_dim), true);
                 } else {
                     omega_load_key_matrix(even_float, key_even_ptr, (ulong)(kv_heads * half_dim), lane, next_rows_left);
                     omega_load_key_matrix(odd_float, key_odd_ptr, (ulong)(kv_heads * half_dim), lane, next_rows_left);
                 }
                 @OPERAND@ even_operand = @NARROW_TO_OPERAND_EVEN@;
                 @OPERAND@ odd_operand = @NARROW_TO_OPERAND_ODD@;
-                simdgroup_store(even_operand, prefetched_key_even + fragment_offset, 8);
-                simdgroup_store(odd_operand, prefetched_key_odd + fragment_offset, 8);
+                fragment_store(even_operand, prefetched_key_even + fragment_offset, 8);
+                fragment_store(odd_operand, prefetched_key_odd + fragment_offset, 8);
             }
             for (int fragment_index = (int)simdgroup_slot; fragment_index < next_fragments * value_fragments; fragment_index += (int)simdgroups) {
                 int key_tile = fragment_index / value_fragments;
                 int dimension_block = fragment_index % value_fragments;
                 long fragment_offset = (long)fragment_index * 64L;
                 device const float* value_ptr = (device const float*)in6 + next_key0 * (kv_heads * head_dim) + kv_head * head_dim + (long)key_tile * 8L * (kv_heads * head_dim) + dimension_block * 8L;
-                simdgroup_float8x8 value_float;
+                @FRAGMENT_F32@ value_float;
                 if (@NARROW_CACHE@) {
                     long cached_offset = next_key0 * (kv_heads * head_dim) + kv_head * head_dim + (long)key_tile * 8L * (kv_heads * head_dim) + dimension_block * 8L;
                     omega_cache_load_matrix(value_float, (device const uchar*)in6, cached_offset, (ulong)(kv_heads * head_dim), lane, false);
                 } else {
-                    simdgroup_load(value_float, value_ptr, (ulong)(kv_heads * head_dim));
+                    fragment_load(value_float, value_ptr, (ulong)(kv_heads * head_dim));
                 }
                 omega_zero_padded_value_rows(value_float, next_key0 + (long)key_tile * 8L, slice_end, lane);
                 @OPERAND@ value_operand = @NARROW_TO_OPERAND_VALUE@;
-                simdgroup_store(value_operand, prefetched_value + fragment_offset, 8);
+                fragment_store(value_operand, prefetched_value + fragment_offset, 8);
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
         }
@@ -1251,3 +1254,4 @@ kernel void @ENTRY@(device const float* in0 [[buffer(0)]], device const float* i
     }
 }
 "#;
+

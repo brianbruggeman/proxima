@@ -16,6 +16,14 @@ use proxima_tensor::{BoundOp, BoundOperand, ComposedBody, ReduceInit, ScalarOp};
 use super::hardware::HardwareScalar;
 use crate::lowering::Codec;
 
+/// The rows and columns of one matrix-unit fragment: a device fact, e.g. `8x8` for a Metal
+/// `simdgroup_matrix`. A dialect whose target has no matrix unit states none.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FragmentShape {
+    pub rows: u8,
+    pub columns: u8,
+}
+
 /// An operation every dialect spells with its own intrinsic name.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Intrinsic {
@@ -316,6 +324,40 @@ pub trait Dialect {
     /// The element type of the buffer a packed operand binds as.
     fn packed_buffer_element(&self) -> Option<Cow<'static, str>> {
         self.unsigned(1)
+    }
+    /// The shape of one matrix-unit fragment on the target, or `None` when it has no matrix unit.
+    /// The fragment methods below spell nothing when this is `None`; [`crate::render::render_fragments`]
+    /// refuses with the op it could not spell.
+    fn fragment_shape(&self) -> Option<FragmentShape> {
+        None
+    }
+    /// The type of one fragment whose elements are `format`: a narrow operand format keeps its own
+    /// width, every other format is held as binary32.
+    fn fragment_type(&self, _format: Codec) -> Option<String> {
+        None
+    }
+    /// A fragment of `scalar` (the dialect's own scalar name) with every element `value`.
+    fn fragment_fill(&self, _scalar: &str, _value: &str) -> Option<String> {
+        None
+    }
+    /// The expression loading the fragment `destination` from `source` at row stride `stride`,
+    /// element-transposed when `transposed`.
+    fn fragment_load(
+        &self,
+        _destination: &str,
+        _source: &str,
+        _stride: &str,
+        _transposed: bool,
+    ) -> Option<String> {
+        None
+    }
+    /// The expression `accumulator += left * right` over fragments.
+    fn fragment_mma(&self, _accumulator: &str, _left: &str, _right: &str) -> Option<String> {
+        None
+    }
+    /// The expression storing `fragment` to `destination` at row stride `stride`.
+    fn fragment_store(&self, _fragment: &str, _destination: &str, _stride: &str) -> Option<String> {
+        None
     }
     /// Append the declarations of `body`'s steps to `source`, each indented by `indent`, and return
     /// the expression holding the body's result.

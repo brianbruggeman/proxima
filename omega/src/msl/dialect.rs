@@ -19,7 +19,7 @@ use super::{
     push_cooperative_gather_fetch, push_epilogue_body_steps, push_gather_fetch,
 };
 use crate::lowering::{Codec, reduction_dims};
-use crate::render::{Dialect, HardwareScalar, Intrinsic, accumulator_row};
+use crate::render::{Dialect, FragmentShape, HardwareScalar, Intrinsic, accumulator_row};
 
 /// The Metal dialect.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -386,6 +386,57 @@ impl Dialect for Msl {
 
     fn divmod_helper(&self) -> Option<String> {
         Some(String::from(RECIPROCAL_DIVMOD_FUNCTION))
+    }
+
+    fn fragment_shape(&self) -> Option<FragmentShape> {
+        Some(FragmentShape {
+            rows: 8,
+            columns: 8,
+        })
+    }
+
+    fn fragment_type(&self, format: Codec) -> Option<String> {
+        let shape = self.fragment_shape()?;
+        let scalar = match format {
+            Codec::Float16 => "half",
+            _ => "float",
+        };
+        Some(format!("simdgroup_{scalar}{}x{}", shape.rows, shape.columns))
+    }
+
+    fn fragment_fill(&self, scalar: &str, value: &str) -> Option<String> {
+        let shape = self.fragment_shape()?;
+        Some(format!(
+            "make_filled_simdgroup_matrix<{scalar}, {}, {}>({value})",
+            shape.rows, shape.columns
+        ))
+    }
+
+    fn fragment_load(
+        &self,
+        destination: &str,
+        source: &str,
+        stride: &str,
+        transposed: bool,
+    ) -> Option<String> {
+        self.fragment_shape()?;
+        Some(if transposed {
+            format!("simdgroup_load({destination}, {source}, {stride}, ulong2(0, 0), true)")
+        } else {
+            format!("simdgroup_load({destination}, {source}, {stride})")
+        })
+    }
+
+    fn fragment_mma(&self, accumulator: &str, left: &str, right: &str) -> Option<String> {
+        self.fragment_shape()?;
+        Some(format!(
+            "simdgroup_multiply_accumulate({accumulator}, {left}, {right}, {accumulator})"
+        ))
+    }
+
+    fn fragment_store(&self, fragment: &str, destination: &str, stride: &str) -> Option<String> {
+        self.fragment_shape()?;
+        Some(format!("simdgroup_store({fragment}, {destination}, {stride})"))
     }
 
     fn divmod_statement(

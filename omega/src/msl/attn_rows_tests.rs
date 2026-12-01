@@ -1949,12 +1949,13 @@ fn the_half_setting_narrows_the_operands_and_keeps_scores_accumulators_and_softm
 fn the_two_settings_differ_only_by_the_operand_type_and_the_narrowing_overloads() {
     for (groups, head_dim) in [(2_u64, 64_u64), (8, 256), (8, 512)] {
         let op = attention_rows_op(9, groups, head_dim, 512, 971, SLIDING_LOWER);
-        let float_source = rendered_with_operands(&op, false)
-            .replace(cached_attention_row_tiled::SHARED_K_FLOAT_HELPER, "");
+        let float_helper = crate::render::render_fragments(&super::dialect::Msl, cached_attention_row_tiled::SHARED_K_FLOAT_HELPER).unwrap();
+        let half_helper = crate::render::render_fragments(&super::dialect::Msl, cached_attention_row_tiled::HALF_OPERAND_HELPERS).unwrap();
+        let float_source = rendered_with_operands(&op, false).replace(&float_helper, "");
         let half_source = rendered_with_operands(&op, true);
-        assert!(half_source.contains(cached_attention_row_tiled::HALF_OPERAND_HELPERS));
+        assert!(half_source.contains(&half_helper));
         let restored = half_source
-            .replace(cached_attention_row_tiled::HALF_OPERAND_HELPERS, "")
+            .replace(&half_helper, "")
             .replace(
                 "threadgroup half shared_key_even",
                 "threadgroup float shared_key_even",
