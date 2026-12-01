@@ -23,10 +23,8 @@ use proxima_tensor::{
 };
 
 use crate::epilogue::{broadcast_reduce_takes_block, reduce_block_width};
-use crate::msl::{
-    PackedRowBlockRejection, Q4K_BLOCK_ELEMENTS, classify_packed_row_block_facts,
-};
 use crate::msl::layout_render::{hardware_stage_type, hardware_type, one_element_float_layout};
+use crate::msl::{PackedRowBlockRejection, Q4K_BLOCK_ELEMENTS, classify_packed_row_block_facts};
 
 pub(crate) mod token_split;
 
@@ -1214,9 +1212,9 @@ pub(crate) fn is_plain_product_reduce(
 pub(crate) mod tests {
     use proxima_numeric::{NumericPolicy, NumericRewrite, admit};
 
+    use proxima_tensor::{AttentionLimits, CachedAttentionForm, Executes};
     #[cfg(feature = "metal-attn-split-rows")]
     use proxima_tensor::{AttentionSchedule, FlashSchedule};
-    use proxima_tensor::{AttentionLimits, CachedAttentionForm, Executes};
 
     use super::{k_split_for, lower};
     use crate::msl::METAL_ATTENTION;
@@ -1310,7 +1308,11 @@ pub(crate) mod tests {
     }
 
     #[cfg(feature = "metal-attn-split-rows")]
-    fn metal_row_tiled_op(kv_heads_count: u64, groups: u64, head_dim: u64) -> proxima_tensor::BoundOp {
+    fn metal_row_tiled_op(
+        kv_heads_count: u64,
+        groups: u64,
+        head_dim: u64,
+    ) -> proxima_tensor::BoundOp {
         let mut op = crate::msl::attn_golden_tests::attention_rows_op(
             9,
             groups,
@@ -1331,7 +1333,11 @@ pub(crate) mod tests {
     fn attention_form_at_g4_d128_doubles_two_simdgroups_to_four_and_the_block_follows() {
         let mut ops = vec![metal_row_tiled_op(8, 4, 128)];
 
-        lower(&mut ops, NumericPolicy::llama_relaxed(), &crate::msl::executes());
+        lower(
+            &mut ops,
+            NumericPolicy::llama_relaxed(),
+            &crate::msl::executes(),
+        );
 
         let Some(CachedAttentionForm::TwoRangeRowTiled {
             rows_per_threadgroup,
@@ -1340,7 +1346,10 @@ pub(crate) mod tests {
             ..
         }) = ops[0].attention_form
         else {
-            panic!("g4 d128 must lower row-tiled, got {:?}", ops[0].attention_form);
+            panic!(
+                "g4 d128 must lower row-tiled, got {:?}",
+                ops[0].attention_form
+            );
         };
         assert_eq!(
             (simdgroups, block, rows_per_threadgroup),
@@ -1354,13 +1363,20 @@ pub(crate) mod tests {
     fn attention_form_at_g8_d128_keeps_two_simdgroups_and_a_64_key_block() {
         let mut ops = vec![metal_row_tiled_op(8, 8, 128)];
 
-        lower(&mut ops, NumericPolicy::llama_relaxed(), &crate::msl::executes());
+        lower(
+            &mut ops,
+            NumericPolicy::llama_relaxed(),
+            &crate::msl::executes(),
+        );
 
         let Some(CachedAttentionForm::TwoRangeRowTiled {
             simdgroups, block, ..
         }) = ops[0].attention_form
         else {
-            panic!("g8 d128 must lower row-tiled, got {:?}", ops[0].attention_form);
+            panic!(
+                "g8 d128 must lower row-tiled, got {:?}",
+                ops[0].attention_form
+            );
         };
         assert_eq!(
             (simdgroups, block),
@@ -1371,14 +1387,8 @@ pub(crate) mod tests {
 
     #[cfg(feature = "metal-attn-split-rows")]
     fn metal_flash_op(groups: u64, rows: u64) -> proxima_tensor::BoundOp {
-        let mut op = crate::msl::attn_golden_tests::attention_rows_op(
-            10,
-            groups,
-            128,
-            2048,
-            rows,
-            i64::MIN,
-        );
+        let mut op =
+            crate::msl::attn_golden_tests::attention_rows_op(10, groups, 128, 2048, rows, i64::MIN);
         let proxima_tensor::BoundOpKind::CachedAttention {
             attention_sink,
             new_upper_inclusive,
@@ -1405,7 +1415,8 @@ pub(crate) mod tests {
 
     #[cfg(feature = "metal-attn-split-rows")]
     #[test]
-    fn attention_form_under_an_explicit_four_simdgroup_schedule_takes_four_and_keeps_the_legacy_block() {
+    fn attention_form_under_an_explicit_four_simdgroup_schedule_takes_four_and_keeps_the_legacy_block()
+     {
         let legacy = lowered_form_under(metal_row_tiled_op(8, 8, 128), AttentionSchedule::NEUTRAL);
         let four = lowered_form_under(
             metal_row_tiled_op(8, 8, 128),
@@ -1428,7 +1439,9 @@ pub(crate) mod tests {
             }),
         ) = (legacy, four)
         else {
-            panic!("g8 d128 must lower row-tiled under both schedules, got {legacy:?} and {four:?}");
+            panic!(
+                "g8 d128 must lower row-tiled under both schedules, got {legacy:?} and {four:?}"
+            );
         };
         assert_eq!(
             (legacy_count, four_count),
@@ -1478,7 +1491,8 @@ pub(crate) mod tests {
 
         let admitted = lowered_form_under(metal_flash_op(8, 512), where_admitted);
         let refused = lowered_form_under(metal_flash_op(16, 512), where_admitted);
-        let refused_legacy = lowered_form_under(metal_flash_op(16, 512), AttentionSchedule::NEUTRAL);
+        let refused_legacy =
+            lowered_form_under(metal_flash_op(16, 512), AttentionSchedule::NEUTRAL);
 
         assert_eq!(
             admitted,
@@ -1536,7 +1550,11 @@ pub(crate) mod tests {
     fn attention_form_at_g12_d256_fits_no_count_up_to_eight_and_is_refused() {
         let mut ops = vec![metal_row_tiled_op(8, 12, 256)];
 
-        lower(&mut ops, NumericPolicy::llama_relaxed(), &crate::msl::executes());
+        lower(
+            &mut ops,
+            NumericPolicy::llama_relaxed(),
+            &crate::msl::executes(),
+        );
 
         assert_eq!(
             ops[0].attention_form, None,
@@ -1546,14 +1564,8 @@ pub(crate) mod tests {
 
     #[cfg(feature = "metal-attn-split-rows")]
     fn metal_merged_op(rows: u64, bucket_keys: u64) -> proxima_tensor::BoundOp {
-        let mut op = crate::msl::attn_golden_tests::attention_rows_op(
-            9,
-            4,
-            128,
-            0,
-            bucket_keys,
-            i64::MIN,
-        );
+        let mut op =
+            crate::msl::attn_golden_tests::attention_rows_op(9, 4, 128, 0, bucket_keys, i64::MIN);
         let proxima_tensor::BoundOpKind::CachedAttention {
             kv_heads,
             query_rows,
@@ -1570,10 +1582,15 @@ pub(crate) mod tests {
 
     #[cfg(feature = "metal-attn-split-rows")]
     #[test]
-    fn attention_form_of_a_multi_row_merged_range_is_row_tiled_with_the_range_based_at_the_live_count() {
+    fn attention_form_of_a_multi_row_merged_range_is_row_tiled_with_the_range_based_at_the_live_count()
+     {
         let mut ops = vec![metal_merged_op(536, 608)];
 
-        lower(&mut ops, NumericPolicy::llama_relaxed(), &crate::msl::executes());
+        lower(
+            &mut ops,
+            NumericPolicy::llama_relaxed(),
+            &crate::msl::executes(),
+        );
 
         let Some(CachedAttentionForm::TwoRangeRowTiled {
             rows_per_threadgroup,
@@ -1583,7 +1600,10 @@ pub(crate) mod tests {
             ..
         }) = ops[0].attention_form
         else {
-            panic!("a q536 merged range must lower row-tiled, got {:?}", ops[0].attention_form);
+            panic!(
+                "a q536 merged range must lower row-tiled, got {:?}",
+                ops[0].attention_form
+            );
         };
         assert_eq!(
             (simdgroups, block, rows_per_threadgroup, merged_range),
@@ -1608,13 +1628,24 @@ pub(crate) mod tests {
         };
         *kv_heads = 8;
 
-        lower(&mut ops, NumericPolicy::llama_relaxed(), &crate::msl::executes());
+        lower(
+            &mut ops,
+            NumericPolicy::llama_relaxed(),
+            &crate::msl::executes(),
+        );
 
-        let Some(CachedAttentionForm::TwoRangeRowTiled { merged_range, .. }) = ops[0].attention_form
+        let Some(CachedAttentionForm::TwoRangeRowTiled { merged_range, .. }) =
+            ops[0].attention_form
         else {
-            panic!("an eight-operand q536 op must lower row-tiled, got {:?}", ops[0].attention_form);
+            panic!(
+                "an eight-operand q536 op must lower row-tiled, got {:?}",
+                ops[0].attention_form
+            );
         };
-        assert!(!merged_range, "no ninth operand means no live count to base a merged range at");
+        assert!(
+            !merged_range,
+            "no ninth operand means no live count to base a merged range at"
+        );
     }
 
     #[cfg(feature = "metal-attn-split-rows")]
@@ -1629,9 +1660,16 @@ pub(crate) mod tests {
             i64::MIN,
         )];
 
-        lower(&mut ops, NumericPolicy::bit_exact(), &crate::msl::executes());
+        lower(
+            &mut ops,
+            NumericPolicy::bit_exact(),
+            &crate::msl::executes(),
+        );
 
-        assert_eq!(ops[0].attention_form, None, "no MMA form admits it without the merge and tree reduce");
+        assert_eq!(
+            ops[0].attention_form, None,
+            "no MMA form admits it without the merge and tree reduce"
+        );
     }
 
     #[cfg(feature = "metal-attn-split-rows")]
@@ -1639,7 +1677,11 @@ pub(crate) mod tests {
     fn attention_form_of_a_single_row_merged_range_stays_the_single_range_dynamic_form() {
         let mut ops = vec![metal_merged_op(1, 608)];
 
-        lower(&mut ops, NumericPolicy::llama_relaxed(), &crate::msl::executes());
+        lower(
+            &mut ops,
+            NumericPolicy::llama_relaxed(),
+            &crate::msl::executes(),
+        );
 
         assert!(
             matches!(
@@ -1656,7 +1698,11 @@ pub(crate) mod tests {
     fn attention_form_of_a_multi_row_merged_range_is_refused_under_bit_exact() {
         let mut ops = vec![metal_merged_op(536, 608)];
 
-        lower(&mut ops, NumericPolicy::bit_exact(), &crate::msl::executes());
+        lower(
+            &mut ops,
+            NumericPolicy::bit_exact(),
+            &crate::msl::executes(),
+        );
 
         assert_eq!(
             ops[0].attention_form, None,
@@ -1669,9 +1715,16 @@ pub(crate) mod tests {
     fn attention_form_of_a_merged_range_with_fewer_keys_than_rows_is_refused() {
         let mut ops = vec![metal_merged_op(536, 512)];
 
-        lower(&mut ops, NumericPolicy::llama_relaxed(), &crate::msl::executes());
+        lower(
+            &mut ops,
+            NumericPolicy::llama_relaxed(),
+            &crate::msl::executes(),
+        );
 
-        assert_eq!(ops[0].attention_form, None, "q536 over a 512-key bucket reads past the range");
+        assert_eq!(
+            ops[0].attention_form, None,
+            "q536 over a 512-key bucket reads past the range"
+        );
     }
 
     #[cfg(feature = "metal-attn-split-rows")]
@@ -1679,7 +1732,11 @@ pub(crate) mod tests {
     fn attention_form_of_a_four_row_verify_at_g4_is_the_decode_split_below_the_eight_row_unit() {
         let mut ops = vec![metal_verify_op(4, 4, 128, 608)];
 
-        lower(&mut ops, NumericPolicy::llama_relaxed(), &crate::msl::executes());
+        lower(
+            &mut ops,
+            NumericPolicy::llama_relaxed(),
+            &crate::msl::executes(),
+        );
 
         assert!(
             matches!(
@@ -1726,7 +1783,11 @@ pub(crate) mod tests {
     ) {
         let mut ops = vec![metal_verify_op(rows, groups, head_dim, cached_key_rows)];
 
-        lower(&mut ops, NumericPolicy::llama_relaxed(), &crate::msl::executes());
+        lower(
+            &mut ops,
+            NumericPolicy::llama_relaxed(),
+            &crate::msl::executes(),
+        );
 
         assert!(
             matches!(
@@ -1743,7 +1804,11 @@ pub(crate) mod tests {
     fn attention_form_of_an_eight_row_verify_at_g1_d16_is_row_tiled() {
         let mut ops = vec![metal_verify_op(8, 1, 16, 32)];
 
-        lower(&mut ops, NumericPolicy::llama_relaxed(), &crate::msl::executes());
+        lower(
+            &mut ops,
+            NumericPolicy::llama_relaxed(),
+            &crate::msl::executes(),
+        );
 
         assert!(
             matches!(
