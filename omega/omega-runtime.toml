@@ -71,7 +71,7 @@ ksplit_rows = 2
 
 # threadgroup-memory bytes a level-table matvec may spend, in total, on a
 # workgroup copy of its level table plus the kernel's own `partial_sums`
-# (`LevelStaging::decide`, `msl::level_staging_of`). 32768 is the Apple GPU
+# (`lowering::packed_row::level_stage_words`). 32768 is the Apple GPU
 # 32 KiB threadgroup-memory ceiling with nothing reserved: the staged copy and
 # any `partial_sums` must fit under it or the table stays in place. Lowering
 # it keeps larger tables in `constant` memory (fewer staged kernels, no

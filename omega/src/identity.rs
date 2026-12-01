@@ -223,8 +223,8 @@ pub(crate) struct MetalOnlyExtras {
     /// token, keeping their key byte-identical. Feeds the `_ac{cap}` suffix.
     pub packed_row_activation_cap: Option<u64>,
     /// 32-bit words of the level table a packed matvec copies into threadgroup memory,
-    /// `Some(words)` only when [`crate::msl::packed_row_geometry`] chose
-    /// `LevelStaging::Workgroup`. The count is the staged array's literal length and the kernel
+    /// `Some(words)` only when `lower` wrote
+    /// `packed_row_level_stage_words` for a body Metal renders. The count is the staged array's literal length and the kernel
     /// signature gains the thread-position parameters the copy strides by, so a staged and an
     /// unstaged kernel must not share a pipeline. Feeds the `_lst{words}` suffix.
     pub packed_row_level_stage_words: Option<usize>,

@@ -127,8 +127,8 @@ pub(super) fn push_packed_row_blocked_body(
     let PackedRowGeometry {
         rows_per_simdgroup: rows,
         k_split,
-        level_staging,
     } = geometry;
+    let level_stage_words = lowered_level_stage_words(resolved);
     let executes = executes_for(knobs);
     if packed_row_block_token_total(block, &resolved.extents) > 1 {
         push_packed_row_multi_row_body(
@@ -166,7 +166,7 @@ pub(super) fn push_packed_row_blocked_body(
     let block_bytes = codec_row_block_step_bytes(codec);
     let rank_len = rank.max(1);
     let operand_count = resolved.operands().len();
-    if let (LevelStaging::Workgroup { words }, Codec::Levels(format)) = (level_staging, codec) {
+    if let (Some(words), Codec::Levels(format)) = (level_stage_words, codec) {
         source.push_str(&level_stage_msl(
             &format.levels,
             codec_element_fn_name(codec),
@@ -422,7 +422,7 @@ pub(super) fn push_packed_row_blocked_body(
             let codes = LevelCodes {
                 table: &format.levels,
                 element_fn: codec_element_fn_name(codec),
-                staged: matches!(level_staging, LevelStaging::Workgroup { .. }),
+                staged: level_stage_words.is_some(),
             };
             let (simdgroups, lanes) = (packed_row_nsg_factor() as usize, SIMD_WIDTH as usize);
             let geometry =

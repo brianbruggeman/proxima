@@ -6,7 +6,6 @@ use super::dialect::Msl;
 use super::*;
 use crate::lowering::lone_packed_weight;
 use crate::lowering::packed_row::activation_buffer_is_word;
-use crate::lowering::packed_row::{level_reads_per_lane, level_stage_words};
 #[cfg(feature = "instrument")]
 use crate::lowering::packed_row::classify_packed_row_block_facts;
 #[cfg(test)]
@@ -1388,7 +1387,7 @@ pub(super) fn packed_row_block_grouped_axes(
         return None;
     }
     let (_, selected_axis, _, out_axis) = packed_row_direct_grouped_axes(resolved, output_axes)?;
-    let rows = packed_row_geometry(resolved, quantized, &block, knobs).rows_per_simdgroup as u64;
+    let rows = packed_row_geometry(resolved).rows_per_simdgroup as u64;
     if resolved.extents[out_axis as usize].is_multiple_of(rows) {
         Some((selected_axis, out_axis))
     } else {
@@ -1952,15 +1951,15 @@ pub(super) fn metal_specialization(
         merged_z: None,
         packed_row_block_rows_override: packed_row_block(resolved, &quantized, knobs).and_then(
             |block| {
-                let geometry = packed_row_geometry(resolved, &quantized, &block, knobs);
+                let geometry = packed_row_geometry(resolved);
                 let rows = geometry.rows_per_simdgroup;
                 // a split geometry's rows are its own default, never an override
                 (geometry.k_split == 1 && Some(rows) != default_packed_rows(&block.codec))
                     .then_some(rows)
             },
         ),
-        packed_row_k_split: packed_row_block(resolved, &quantized, knobs).and_then(|block| {
-            let geometry = packed_row_geometry(resolved, &quantized, &block, knobs);
+        packed_row_k_split: packed_row_block(resolved, &quantized, knobs).and_then(|_| {
+            let geometry = packed_row_geometry(resolved);
             let split = u8::try_from(geometry.k_split)
                 .ok()
                 .filter(|&split| split > 1)?;
@@ -4313,19 +4312,14 @@ pub(crate) fn recorded_activation_rows(resolved: &BoundOp) -> u64 {
 /// axis, or exactly one activation row) collapses the token factor to `1`,
 /// so a caller passing `feature_total` for the whole output and `token_total
 /// == 1` gets today's byte-identical single-row dispatch shape.
-pub(super) fn packed_row_dispatch(
-    resolved: &BoundOp,
-    quantized: &[Option<Codec>],
-    block: &PackedRowBlock,
-    knobs: &EmitKnobs,
-) -> (u64, u64) {
+pub(super) fn packed_row_dispatch(resolved: &BoundOp, block: &PackedRowBlock) -> (u64, u64) {
     let feature_total: u64 = block
         .feature_axes
         .iter()
         .map(|&axis| resolved.extents[axis as usize])
         .product();
     let token_total = packed_row_block_token_total(block, &resolved.extents);
-    let geometry = packed_row_geometry(resolved, quantized, block, knobs);
+    let geometry = packed_row_geometry(resolved);
     let base = feature_total.div_ceil(geometry.rows_per_simdgroup as u64);
     let split = if geometry.k_split > 1 {
         geometry.k_split as u64
@@ -4344,124 +4338,45 @@ pub(crate) struct PackedRowGeometry {
     pub(crate) rows_per_simdgroup: usize,
     /// simdgroups of one threadgroup that split the reduction of the same rows between them
     pub(crate) k_split: usize,
-    /// whether the body's level table is copied into workgroup memory once per threadgroup
-    /// ([`LevelStaging::decide`]); `InPlace` for every body that reads no level table
-    pub(crate) level_staging: LevelStaging,
-}
-
-/// Where a level-table matvec reads its table: from the `constant` declaration in place, or from a
-/// workgroup copy staged once per threadgroup. Decided from table properties and the kernel's
-/// own geometry, never from a format name.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum LevelStaging {
-    InPlace,
-    /// `words` 32-bit words copied into threadgroup memory before the first read
-    Workgroup {
-        words: usize,
-    },
-}
-
-impl LevelStaging {
-    pub(crate) const fn decide(
-        table_bytes: usize,
-        other_workgroup_bytes: usize,
-        reads_per_lane: usize,
-        workgroup_threads: usize,
-        budget_bytes: usize,
-    ) -> Self {
-        match level_stage_words(
-            table_bytes,
-            other_workgroup_bytes,
-            reads_per_lane,
-            workgroup_threads,
-            budget_bytes,
-        ) {
-            Some(words) => Self::Workgroup { words },
-            None => Self::InPlace,
-        }
-    }
-}
-
-/// The staging of the level-table body `block` renders, `InPlace` for any other body. Reads the
-/// same layout, table and launch geometry [`push_packed_row_blocked_body`] hands the level matvec.
-fn level_staging_of(
-    resolved: &BoundOp,
-    quantized: &[Option<Codec>],
-    block: &PackedRowBlock,
-    rows_per_simdgroup: usize,
-    knobs: &EmitKnobs,
-) -> LevelStaging {
-    let BoundOpKind::Reduce {
-        reduce_op,
-        init,
-        output_axes,
-        ..
-    } = &resolved.kind
-    else {
-        return LevelStaging::InPlace;
-    };
-    let Codec::Levels(format) = block.codec else {
-        return LevelStaging::InPlace;
-    };
-    // the tiled GEMM body is rendered first and never runs the row-blocked level body
-    if tiled_gemm_block(resolved, quantized, *reduce_op, *init, output_axes, knobs).is_some() {
-        return LevelStaging::InPlace;
-    }
-    let single_row = packed_row_block_token_total(block, &resolved.extents) <= 1
-        && quantized[block.weight] == Some(block.codec);
-    let selected = PackedBodySelect::for_op(
-        resolved,
-        *reduce_op,
-        block,
-        knobs.enable_unsafe_metal_expert_sources,
-        &executes_for(knobs),
-    );
-    if !(single_row && selected == PackedBodySelect::LevelsRendered) {
-        return LevelStaging::InPlace;
-    }
-    let (simdgroups, lanes) = (packed_row_nsg_factor() as usize, SIMD_WIDTH as usize);
-    let Some(reads_per_lane) = level_reads_per_lane(&format, rows_per_simdgroup, lanes) else {
-        return LevelStaging::InPlace;
-    };
-    LevelStaging::decide(
-        format.levels.table_bytes(),
-        0,
-        reads_per_lane,
-        simdgroups * lanes,
-        crate::sized::PACKED_ROW_LEVEL_STAGE_BUDGET_BYTES,
-    )
 }
 
 /// The word count of the level table `resolved`'s packed matvec stages into threadgroup memory,
-/// `None` when it reads its table in place. The one answer the kernel signature, the emitted body
-/// and the kernel identity all read.
+/// `None` when it reads its table in place. Reads the count `lower` wrote, behind
+/// [`packed_row_block`] so the knob-only gates it cannot see still decline the packed body.
 pub(super) fn packed_row_level_stage_words(
     resolved: &BoundOp,
     quantized: &[Option<Codec>],
     knobs: &EmitKnobs,
 ) -> Option<usize> {
-    let block = packed_row_block(resolved, quantized, knobs)?;
-    match packed_row_geometry(resolved, quantized, &block, knobs).level_staging {
-        LevelStaging::Workgroup { words } => Some(words),
-        LevelStaging::InPlace => None,
+    packed_row_block(resolved, quantized, knobs)?;
+    if let BoundOpKind::Reduce {
+        reduce_op,
+        init,
+        output_axes,
+        ..
+    } = &resolved.kind
+        && tiled_gemm_block(resolved, quantized, *reduce_op, *init, output_axes, knobs).is_some()
+    {
+        return None;
     }
+    lowered_level_stage_words(resolved)
+}
+
+pub(super) fn lowered_level_stage_words(resolved: &BoundOp) -> Option<usize> {
+    resolved
+        .packed_row_level_stage_words
+        .and_then(|words| usize::try_from(words).ok())
 }
 
 /// The geometry the body selected for this op needs. The K split and its rows per simdgroup are
 /// the ones `lower` wrote onto `resolved`
 /// (`packed_row_k_split`, `packed_row_k_split_rows`); an op without a split keeps the codec's
 /// rows and a split of 1.
-pub(crate) fn packed_row_geometry(
-    resolved: &BoundOp,
-    quantized: &[Option<Codec>],
-    block: &PackedRowBlock,
-    knobs: &EmitKnobs,
-) -> PackedRowGeometry {
+pub(crate) fn packed_row_geometry(resolved: &BoundOp) -> PackedRowGeometry {
     let rows_per_simdgroup = recorded_packed_rows(resolved);
     let whole = PackedRowGeometry {
         rows_per_simdgroup,
         k_split: 1,
-        level_staging: level_staging_of(resolved, quantized, block, rows_per_simdgroup, knobs),
     };
     match (
         resolved.packed_row_k_split,
@@ -4471,7 +4386,6 @@ pub(crate) fn packed_row_geometry(
             (Ok(k_split), Ok(rows_per_simdgroup)) if k_split > 1 => PackedRowGeometry {
                 rows_per_simdgroup,
                 k_split,
-                level_staging: LevelStaging::InPlace,
             },
             _ => whole,
         },

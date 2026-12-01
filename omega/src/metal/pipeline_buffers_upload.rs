@@ -501,7 +501,7 @@ pub(super) fn pipeline_for(
     {
         let quantized = bound.operand_formats().collect::<Vec<_>>();
         if let Some(block) = crate::msl::packed_row_block(bound, &quantized, knobs) {
-            let geometry = crate::msl::packed_row_geometry(bound, &quantized, &block, knobs);
+            let geometry = crate::msl::packed_row_geometry(bound);
             let rows = geometry.rows_per_simdgroup;
             if let Ok((_, grid)) =
                 crate::msl::kernel_dispatch_shape(bound, numeric_policy, knobs)

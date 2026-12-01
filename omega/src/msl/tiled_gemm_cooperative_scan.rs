@@ -2490,8 +2490,8 @@ pub(super) fn tiled_gemm_threadgroup_width_with_schedule(
             return Some((TILED_GEMM_NSG as u64) * SIMD_WIDTH);
         }
         if let Some(block) = packed_row_block(resolved, quantized, knobs) {
-            let (_base, split) = packed_row_dispatch(resolved, quantized, &block, knobs);
-            let geometry = packed_row_geometry(resolved, quantized, &block, knobs);
+            let (_base, split) = packed_row_dispatch(resolved, &block);
+            let geometry = packed_row_geometry(resolved);
             // `metal-packed-row-nsg2`'s own `nsg=2` geometry (ggml's
             // `N_SG_Q4_K`, `ggml-metal-impl.h:33`) has to be applied HERE,
             // not in the `#[cfg(feature = "metal-packed-row-nsg2")]` arm
@@ -2720,7 +2720,7 @@ pub(super) fn push_cooperative_reduce_body(
     // -- one preamble, since both branches dispatch the identical
     // `output_index`/`lane` pair at `SIMD_WIDTH`.
     if let Some(block) = packed_row_block(resolved, quantized, knobs) {
-        let geometry = packed_row_geometry(resolved, quantized, &block, knobs);
+        let geometry = packed_row_geometry(resolved);
         if geometry.k_split > 1 {
             push_packed_row_split_preamble(source, geometry.k_split);
         } else {

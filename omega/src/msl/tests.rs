@@ -6739,7 +6739,6 @@ fn push_packed_row_blocked_body_rejects_a_non_k_quant_codec() {
             rows_per_simdgroup: default_packed_rows(&Codec::Float16)
                 .expect("metal states a base row count"),
             k_split: 1,
-            level_staging: LevelStaging::InPlace,
         },
         &MetalOnlyExtras::default(),
     )
@@ -6793,7 +6792,6 @@ fn push_packed_row_blocked_body_emits_a_q8_0_row_blocked_kernel() {
             rows_per_simdgroup: default_packed_rows(&Codec::Q8_0)
                 .expect("metal states a base row count"),
             k_split: 1,
-            level_staging: LevelStaging::InPlace,
         },
         &MetalOnlyExtras::default(),
     )
@@ -6842,7 +6840,6 @@ fn push_packed_row_blocked_body_emits_a_q4_0_row_blocked_kernel() {
             rows_per_simdgroup: default_packed_rows(&Codec::Q4_0)
                 .expect("metal states a base row count"),
             k_split: 1,
-            level_staging: LevelStaging::InPlace,
         },
         &MetalOnlyExtras::default(),
     )
@@ -6958,7 +6955,7 @@ fn packed_row_nsg2_off_leaves_the_threadgroup_width_unchanged() {
         "test fixture must actually take the row-blocked path for this assertion to mean anything",
     );
 
-    let (_base, split) = packed_row_dispatch(&bound, &quantized, &block, &EmitKnobs::default());
+    let (_base, split) = packed_row_dispatch(&bound, &block);
     let expected_width = SIMD_WIDTH * split * packed_row_nsg_factor();
 
     let width = tiled_gemm_threadgroup_width(
@@ -6986,10 +6983,10 @@ fn a_whole_block_lane_default_geometry_is_unsplit_and_leaves_its_kernel_key_with
         let bound = reading_packed(bound, weight_node, codec);
         let bound = lowered(&bound, NumericPolicy::default(), &EmitKnobs::default());
         let quantized = bound.operand_formats().collect::<Vec<_>>();
-        let block = packed_row_block_lowered(&bound, &quantized, &EmitKnobs::default())
+        packed_row_block_lowered(&bound, &quantized, &EmitKnobs::default())
             .expect("fixture takes the row-blocked path");
 
-        let geometry = packed_row_geometry(&bound, &quantized, &block, &EmitKnobs::default());
+        let geometry = packed_row_geometry(&bound);
         let key = kernel_cache_key(&bound, NumericPolicy::default()).expect("key");
 
         assert_eq!(
@@ -6998,7 +6995,6 @@ fn a_whole_block_lane_default_geometry_is_unsplit_and_leaves_its_kernel_key_with
                 rows_per_simdgroup: default_packed_rows(&codec)
                     .expect("metal states a base row count"),
                 k_split: 1,
-                level_staging: LevelStaging::InPlace,
             },
             "{codec:?}"
         );
@@ -7074,14 +7070,14 @@ fn the_packed_lane_run_knob_alone_selects_the_run_with_no_env() {
     );
 }
 
-fn level_staging_of_single_row_matvec(codec: Codec) -> LevelStaging {
+fn level_stage_words_of_single_row_matvec(codec: Codec) -> Option<usize> {
     let bound = matmul_op_with_reduce(4, 2048, 1, ScalarOp::Add);
     let bound = reading_packed(bound.clone(), bound.operands()[0].0, codec);
-    let quantized = bound.operand_formats().collect::<Vec<_>>();
-    let block = packed_row_block_lowered(&bound, &quantized, &EmitKnobs::default())
-        .expect("fixture takes the row-blocked path");
+    let knobs = EmitKnobs::default();
+    let lowered_op = lowered(&bound, NumericPolicy::default(), &knobs);
+    let quantized = lowered_op.operand_formats().collect::<Vec<_>>();
 
-    packed_row_geometry(&bound, &quantized, &block, &EmitKnobs::default()).level_staging
+    packed_row_level_stage_words(&lowered_op, &quantized, &knobs)
 }
 
 /// By hand, one simdgroup: IQ3_S's grid is 512 u32 = 2048 B = 512 words; each of 32 threads
@@ -7089,9 +7085,7 @@ fn level_staging_of_single_row_matvec(codec: Codec) -> LevelStaging {
 #[cfg(feature = "metal")]
 #[test]
 fn iq3_s_row_blocked_geometry_stages_its_512_word_grid() {
-    let expected = LevelStaging::Workgroup { words: 512 };
-
-    assert_eq!(level_staging_of_single_row_matvec(Codec::Iq3S), expected);
+    assert_eq!(level_stage_words_of_single_row_matvec(Codec::Iq3S), Some(512));
 }
 
 /// By hand: IQ4_XS's ladder is 16 i8 = 16 B = 4 words; each thread copies ceil(4 / 32) = 1;
@@ -7099,9 +7093,7 @@ fn iq3_s_row_blocked_geometry_stages_its_512_word_grid() {
 #[cfg(feature = "metal")]
 #[test]
 fn iq4_xs_row_blocked_geometry_stages_its_four_word_ladder() {
-    let expected = LevelStaging::Workgroup { words: 4 };
-
-    assert_eq!(level_staging_of_single_row_matvec(Codec::Iq4Xs), expected);
+    assert_eq!(level_stage_words_of_single_row_matvec(Codec::Iq4Xs), Some(4));
 }
 
 /// The staged word count is a literal in the kernel text, so the pipeline key carries it: IQ3_S
@@ -7166,8 +7158,8 @@ fn widening_a_source_without_stage_parameters_leaves_it_untouched() {
 fn bodies_without_a_lane_divergent_table_stay_in_place() {
     for codec in [Codec::Q8_0, Codec::Q4K] {
         assert_eq!(
-            level_staging_of_single_row_matvec(codec),
-            LevelStaging::InPlace,
+            level_stage_words_of_single_row_matvec(codec),
+            None,
             "{codec:?}"
         );
     }
@@ -11051,6 +11043,43 @@ mod expert_grouped_decode_description {
     }
 
     #[test]
+    fn a_level_codec_op_the_tiled_path_renders_stages_no_level_table() {
+        let knobs = EmitKnobs::default();
+        let mut checked = 0;
+        for codec in Codec::every().filter(|codec| matches!(codec, Codec::Levels(_))) {
+            let bound = gathered(codec);
+            let lowered_op = lowered(&bound, NumericPolicy::default(), &knobs);
+            let quantized = lowered_op.operand_formats().collect::<Vec<_>>();
+            let BoundOpKind::Reduce {
+                reduce_op,
+                init,
+                output_axes,
+                ..
+            } = &lowered_op.kind
+            else {
+                panic!("{codec:?}: a gathered product lowers to a reduce");
+            };
+            if tiled_gemm_block(&lowered_op, &quantized, *reduce_op, *init, output_axes, &knobs)
+                .is_none()
+            {
+                continue;
+            }
+            let source = emit_with_knobs(&bound, NumericPolicy::default(), &knobs)
+                .expect("the tiled kernel emits")
+                .source;
+
+            assert_eq!(
+                packed_row_level_stage_words(&lowered_op, &quantized, &knobs),
+                None,
+                "{codec:?}"
+            );
+            assert!(!source.contains("stage_tid"), "{codec:?}:\n{source}");
+            checked += 1;
+        }
+        assert!(checked > 0, "no level codec took the tiled path, so the exclusion is unexercised");
+    }
+
+    #[test]
     fn grouped_kernel_reads_the_bound_half_producer_and_preserves_the_stage() {
         let bound = gathered(
             Codec::ALL
@@ -11356,8 +11385,7 @@ fn q6k_single_token_matvec_folds_the_configured_rows_per_simdgroup() {
     let block = packed_row_block_lowered(&bound, &codecs, &EmitKnobs::default())
         .expect("fixture must take the row-blocked path");
     let lowered_bound = lowered(&bound, NumericPolicy::default(), &EmitKnobs::default());
-    let (groups, split) =
-        packed_row_dispatch(&lowered_bound, &codecs, &block, &EmitKnobs::default());
+    let (groups, split) = packed_row_dispatch(&lowered_bound, &block);
     let base_simdgroups = 8u64.div_ceil(rows as u64);
     assert_eq!((groups, split), (base_simdgroups, 1));
     assert_split_k_combine_rendered(&source);
@@ -13610,7 +13638,7 @@ fn lower_decides_packed_row_admission_as_the_knob_reading_classifier_did_over_ev
 
 #[cfg(feature = "metal")]
 #[test]
-fn lower_writes_the_level_stage_words_metal_decided_at_emit_over_every_level_format() {
+fn the_rendered_level_kernel_stages_its_table_exactly_when_lower_wrote_stage_words() {
     let fixtures: [(&str, BoundOp, bool); 3] = [
         ("one token short k", matmul_op_with_reduce(4, 2048, 1, ScalarOp::Add), true),
         ("one token", packed_row_multi_token_op(1, 2048, 64), true),
@@ -13626,28 +13654,25 @@ fn lower_writes_the_level_stage_words_metal_decided_at_emit_over_every_level_for
     ];
     let (mut compared, mut staged, mut in_place, mut multi_row) = (0, 0, 0, 0);
     for format in Codec::every().filter(|format| matches!(format, Codec::Levels(_))) {
+        let stage_marker = format!("{}_stage[", codec_element_fn_name(format));
         for (fixture_name, fixture, single_row) in &fixtures {
             let weight_node = fixture.operands()[0].0;
             let bound = reading_packed(fixture.clone(), weight_node, format);
-            let quantized = bound.operand_formats().collect::<Vec<_>>();
             for (variant, knobs) in &variants {
-                let lowered_op = lowered(&bound, NumericPolicy::default(), knobs);
-                let oracle = packed_row_block(&lowered_op, &quantized, knobs)
-                    .map(|block| packed_row_geometry(&lowered_op, &quantized, &block, knobs))
-                    .and_then(|geometry| match geometry.level_staging {
-                        LevelStaging::Workgroup { words } => u32::try_from(words).ok(),
-                        LevelStaging::InPlace => None,
-                    });
                 let case = format!("{format:?} {fixture_name} {variant}");
-                assert_eq!(lowered_op.packed_row_level_stage_words, oracle, "{case}");
+                let lowered_op = lowered(&bound, NumericPolicy::default(), knobs);
+                let kernel = match emit_with_knobs(&bound, NumericPolicy::default(), knobs) {
+                    Ok(kernel) => kernel,
+                    Err(_) if lowered_op.packed_row_rows.is_none() => continue,
+                    Err(error) => panic!("{case}: lower admitted the op but emit failed: {error:?}"),
+                };
+                let words = lowered_op.packed_row_level_stage_words;
+                assert_eq!(kernel.source.contains(&stage_marker), words.is_some(), "{case}");
                 compared += 1;
-                match (oracle, *single_row) {
+                match (words, *single_row) {
                     (Some(_), _) => staged += 1,
                     (None, true) => in_place += 1,
-                    (None, false) => {
-                        assert_eq!(lowered_op.packed_row_level_stage_words, None, "{case}");
-                        multi_row += 1;
-                    }
+                    (None, false) => multi_row += 1,
                 }
             }
         }
