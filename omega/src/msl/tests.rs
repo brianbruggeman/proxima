@@ -3143,10 +3143,7 @@ fn programmable_tiled_float_storage_codec_pairs_admit_with_both_rewrites() {
             output_axes,
             &EmitKnobs::default(),
         ),
-        Err(DenseBatchedGemmRejection::TokenExtentBelowMinimum {
-            token_extent: 1,
-            min_tokens,
-        }) if min_tokens == crate::sized::TILED_GEMM_MIN_TOKENS
+        Err(DenseBatchedGemmRejection::LoweredFormRowwise)
     ));
 }
 
@@ -9968,10 +9965,7 @@ mod expert_grouped_gemm {
             .expect("a short prefill is not grouped");
 
         assert!(
-            matches!(
-                rejection,
-                TiledGemmRejection::TokenExtentBelowMinimum { .. }
-            ),
+            matches!(rejection, TiledGemmRejection::LoweredFormRowwise),
             "{rejection:?}"
         );
     }
@@ -10088,10 +10082,7 @@ mod expert_grouped_gemm {
             .expect("eight slots of one token are not a prefill");
 
         assert!(
-            matches!(
-                rejection,
-                TiledGemmRejection::TokenExtentBelowMinimum { .. }
-            ),
+            matches!(rejection, TiledGemmRejection::LoweredFormRowwise),
             "{rejection:?}"
         );
     }

@@ -337,26 +337,66 @@ pub enum ContractionForm {
     Rowwise,
 }
 
+const NO_WEIGHT_SLOT: &str = "no weight slot: not a two-operand product";
+const NO_CONTRACTION_LIMITS: &str = "device states no contraction limits";
+const TILED_NOT_GRANTED: &str = "tiled form not granted";
+const GROUPED_NOT_GRANTED: &str = "grouped form not granted";
+const BELOW_TILED_MINIMUM: &str = "token total below the tiled minimum";
+const BELOW_GROUPED_MINIMUM: &str = "token total below the grouped minimum";
+const MULTIPLE_GATHERED_OPERANDS: &str = "more than one gathered operand";
+const WEIGHT_NOT_GATHERED: &str = "the weight is not the gathered operand";
+
 /// The one choice between tiled, grouped and row-wise execution: a gathered
 /// weight, the only gathered operand, whose route follows the token axes takes the grouped form, a dense weight the
 /// tiled one, each only when `executes` grants the form and the token rows
 /// reach its minimum.
 #[must_use]
 pub fn contraction_form(facts: &ProductContraction, executes: &Executes) -> ContractionForm {
-    let Some(limits) = executes.contraction else {
-        return ContractionForm::Rowwise;
-    };
-    if facts.gathered_operands > 0 {
-        let grouped = facts.gathered_operands == 1
-            && facts.weight_gathered
-            && executes.forms.contains(Form::GroupedContraction)
-            && facts.token_total >= limits.grouped_min_tokens;
-        return if grouped { ContractionForm::Grouped } else { ContractionForm::Rowwise };
+    contraction_outcome(facts, executes).unwrap_or(ContractionForm::Rowwise)
+}
+
+/// Why [`contraction_form`] is row-wise: `None` when it is tiled or grouped. `facts` is `None`
+/// for an op with no weight slot, which has no form to decide. The same decision as
+/// [`contraction_form`], read for its cause.
+#[must_use]
+pub fn contraction_form_cause(
+    facts: Option<&ProductContraction>,
+    executes: &Executes,
+) -> Option<&'static str> {
+    match facts {
+        Some(facts) => contraction_outcome(facts, executes).err(),
+        None => Some(NO_WEIGHT_SLOT),
     }
-    if executes.forms.contains(Form::TiledContraction) && facts.token_total >= limits.tiled_min_tokens {
-        ContractionForm::Tiled
+}
+
+fn contraction_outcome(
+    facts: &ProductContraction,
+    executes: &Executes,
+) -> Result<ContractionForm, &'static str> {
+    let limits = executes.contraction.ok_or(NO_CONTRACTION_LIMITS)?;
+    if facts.gathered_operands > 0 {
+        if facts.gathered_operands != 1 {
+            return Err(MULTIPLE_GATHERED_OPERANDS);
+        }
+        if !facts.weight_gathered {
+            return Err(WEIGHT_NOT_GATHERED);
+        }
+        if !executes.forms.contains(Form::GroupedContraction) {
+            return Err(GROUPED_NOT_GRANTED);
+        }
+        return if facts.token_total >= limits.grouped_min_tokens {
+            Ok(ContractionForm::Grouped)
+        } else {
+            Err(BELOW_GROUPED_MINIMUM)
+        };
+    }
+    if !executes.forms.contains(Form::TiledContraction) {
+        return Err(TILED_NOT_GRANTED);
+    }
+    if facts.token_total >= limits.tiled_min_tokens {
+        Ok(ContractionForm::Tiled)
     } else {
-        ContractionForm::Rowwise
+        Err(BELOW_TILED_MINIMUM)
     }
 }
 
@@ -795,6 +835,71 @@ mod tests {
         assert_eq!(contraction_form(&facts, &Executes::BASE), ContractionForm::Rowwise);
         let limits_only = Executes::BASE.with_contraction(ContractionLimits::tiled_only(1));
         assert_eq!(contraction_form(&facts, &limits_only), ContractionForm::Rowwise);
+    }
+
+    #[test]
+    fn each_rowwise_form_states_its_own_cause() {
+        let gathered = facts_of(&gathered_program(), 0);
+        let dense = facts_of(&contraction_program(3), 1);
+        let two = ProductContraction {
+            gathered_operands: 2,
+            ..gathered.clone()
+        };
+        let grouped_ungranted = Executes::BASE
+            .with(Form::TiledContraction)
+            .with_contraction(ContractionLimits::tiled_only(1));
+        let activation_gathered = ProductContraction {
+            weight_gathered: false,
+            ..gathered.clone()
+        };
+        let cases = [
+            (Some(&dense), Executes::BASE, NO_CONTRACTION_LIMITS),
+            (
+                Some(&dense),
+                Executes::BASE.with_contraction(ContractionLimits::tiled_only(1)),
+                TILED_NOT_GRANTED,
+            ),
+            (Some(&dense), contraction_executes(4), BELOW_TILED_MINIMUM),
+            (
+                Some(&two),
+                contraction_executes(2),
+                MULTIPLE_GATHERED_OPERANDS,
+            ),
+            (
+                Some(&activation_gathered),
+                contraction_executes(2),
+                WEIGHT_NOT_GATHERED,
+            ),
+            (Some(&gathered), grouped_ungranted, GROUPED_NOT_GRANTED),
+            (
+                Some(&gathered),
+                contraction_executes(u64::MAX),
+                BELOW_GROUPED_MINIMUM,
+            ),
+            (None, contraction_executes(2), NO_WEIGHT_SLOT),
+        ];
+        let causes: Vec<&str> = cases
+            .iter()
+            .map(|(facts, executes, _)| {
+                contraction_form_cause(*facts, executes).expect("each case is rowwise")
+            })
+            .collect();
+        for ((_, _, expected), cause) in cases.iter().zip(&causes) {
+            assert_eq!(cause, expected);
+        }
+        let mut distinct = causes.clone();
+        distinct.sort_unstable();
+        distinct.dedup();
+        assert_eq!(distinct.len(), cases.len());
+    }
+
+    #[test]
+    fn a_granted_form_at_its_minimum_has_no_rowwise_cause() {
+        let dense = facts_of(&contraction_program(4), 1);
+        assert_eq!(
+            contraction_form_cause(Some(&dense), &contraction_executes(4)),
+            None
+        );
     }
 
     #[test]

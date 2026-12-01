@@ -12,11 +12,13 @@ use proxima_numeric::row_block::{one_byte_codes, row_block_shape};
 use proxima_numeric::run_plan::run_admits;
 use proxima_numeric::{NumericPolicy, NumericRewrite, admit};
 use proxima_tensor::Op;
+#[cfg(feature = "instrument")]
+use proxima_tensor::contraction_form_cause;
 use proxima_tensor::{
-    BoundOp, BoundOpKind, ContractionForm, ContractionLimits, Executes, Keep, Layout, NodeId,
-    ProductContraction, ReduceInit, ReduceLimits, ScalarOp, StepArg, axis_ownership,
-    contraction_form, dense_batched_contraction, gathered_operand_count, granted_limits,
-    is_int8_run_layout, is_product_of, unit_batched_product_contraction,
+    BoundOp, BoundOpKind, ContractionLimits, Executes, Keep, Layout, NodeId, ProductContraction,
+    ReduceInit, ReduceLimits, ScalarOp, StepArg, axis_ownership, contraction_form,
+    dense_batched_contraction, gathered_operand_count, granted_limits, is_int8_run_layout,
+    is_product_of, unit_batched_product_contraction,
 };
 
 use crate::epilogue::{broadcast_reduce_takes_block, reduce_block_width};
@@ -210,10 +212,19 @@ pub fn lower(ops: &mut [BoundOp], policy: NumericPolicy, executes: &Executes) {
         op.attention_per_query_head_grid = attention_per_query_head_grid(op, executes);
         op.attention_splits = attention_splits(op, policy, executes);
         op.attention_form = attention_form(op, policy, executes);
-        op.contraction_form = contraction_slot(op)
-            .and_then(|slot| unit_batched_product_contraction(op, slot))
-            .map(|facts| contraction_form(&facts, executes));
-        op.batched_contraction_form = dense_batched_form(op, executes);
+        let product =
+            contraction_slot(op).and_then(|slot| unit_batched_product_contraction(op, slot));
+        op.contraction_form = product
+            .as_ref()
+            .map(|facts| contraction_form(facts, executes));
+        debug_rowwise_contraction(op, "contraction_form", product.as_ref(), executes);
+        let batched = dense_batched_tile(op);
+        op.batched_contraction_form = batched
+            .as_ref()
+            .map(|tile| contraction_form(tile, executes));
+        if batched.is_some() {
+            debug_rowwise_contraction(op, "batched_contraction_form", batched.as_ref(), executes);
+        }
         let (k_split, k_split_rows, lane_run_bytes) = packed_row_schedule(op, policy, executes);
         op.packed_row_k_split = k_split;
         op.packed_row_k_split_rows = k_split_rows;
@@ -693,6 +704,49 @@ fn debug_packed_row_block_decline(node: NodeId, reason: &PackedRowBlockRejection
 #[cfg(not(feature = "instrument"))]
 fn debug_packed_row_block_decline(_node: NodeId, _reason: &PackedRowBlockRejection) {}
 
+#[cfg(feature = "instrument")]
+fn debug_rowwise_contraction(
+    op: &BoundOp,
+    site: &'static str,
+    facts: Option<&ProductContraction>,
+    executes: &Executes,
+) {
+    let Some(cause) = contraction_form_cause(facts, executes) else {
+        return;
+    };
+    let is_product_reduce = matches!(
+        &op.kind,
+        BoundOpKind::Reduce { keep: Keep::Reduce, operands, .. } if operands.len() == 2
+    );
+    if facts.is_none() && !is_product_reduce {
+        return;
+    }
+    let minimum = facts.zip(executes.contraction).map(|(facts, limits)| {
+        if facts.gathered_operands > 0 {
+            limits.grouped_min_tokens
+        } else {
+            limits.tiled_min_tokens
+        }
+    });
+    proxima_telemetry::debug!(
+        node = op.node.0,
+        site = site,
+        cause = cause,
+        token_total = ?facts.map(|facts| facts.token_total),
+        min_tokens = ?minimum,
+        "contraction form lowered rowwise; cause names the decline"
+    );
+}
+
+#[cfg(not(feature = "instrument"))]
+fn debug_rowwise_contraction(
+    _op: &BoundOp,
+    _site: &'static str,
+    _facts: Option<&ProductContraction>,
+    _executes: &Executes,
+) {
+}
+
 /// The lane-run bytes the flat byte-run body renders under: the knob, when both numeric rewrites
 /// it rests on are granted and the layout tiles into whole lane runs.
 fn packed_row_lane_run(codec: &Codec, policy: NumericPolicy, executes: &Executes) -> Option<u32> {
@@ -707,9 +761,9 @@ fn packed_row_lane_run(codec: &Codec, policy: NumericPolicy, executes: &Executes
         .map(|_| run_bytes)
 }
 
-/// The form of the per-matrix contraction of two unpacked operands: the dense-batched reading,
-/// whose token total is the extent of its one tile token axis.
-fn dense_batched_form(op: &BoundOp, executes: &Executes) -> Option<ContractionForm> {
+/// The per-matrix contraction of two unpacked operands: the dense-batched reading, whose token
+/// total is the extent of its one tile token axis.
+fn dense_batched_tile(op: &BoundOp) -> Option<ProductContraction> {
     let BoundOpKind::Reduce {
         keep: Keep::Reduce,
         output_axes,
@@ -727,11 +781,10 @@ fn dense_batched_form(op: &BoundOp, executes: &Executes) -> Option<ContractionFo
     }
     let (_, contraction) = dense_batched_contraction(op)?;
     let token_axis = *output_axes.get(contraction.tile_token()?)?;
-    let tile = ProductContraction {
+    Some(ProductContraction {
         token_total: *op.extents.get(usize::from(token_axis))?,
         ..contraction
-    };
-    Some(contraction_form(&tile, executes))
+    })
 }
 
 /// The weight slot of a two-operand product reduce: the packed operand, or for two unpacked

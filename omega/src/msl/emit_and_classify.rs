@@ -3154,10 +3154,9 @@ pub enum TiledGemmRejection {
     /// nest contiguously (for the owning operand, or for the op's own
     /// output layout) — see `axes_fold_contiguously`.
     AxisGroupNotContiguous,
-    /// The token group's flattened extent is below
-    /// `crate::sized::TILED_GEMM_MIN_TOKENS` -- tiling overhead is not
-    /// amortized at this size.
-    TokenExtentBelowMinimum { token_extent: u64, min_tokens: u64 },
+    /// `lower` decided the contraction form is `Rowwise`; its logged cause
+    /// says why (limits, grant, token minimum or gather shape).
+    LoweredFormRowwise,
     /// `epilogue_broadcast_axes` is non-empty -- the RMSNorm-shaped
     /// broadcast-reduce epilogue (`BoundOpKind::Reduce::
     /// epilogue_broadcast_axes`'s own doc) has a Metal renderer only on the
@@ -3347,7 +3346,7 @@ pub(super) fn classify_tiled_gemm(
         // limit" was this fold, not yet written).
         let weight_layout = &resolved.operands()[weight].1;
         let other_layout = &resolved.operands()[other].1;
-        let (contraction, token_axes, feature_axes) =
+        let (_, token_axes, feature_axes) =
             split_tiled_axes(resolved, weight, output_axes)?;
         if token_axes.is_empty() || feature_axes.is_empty() {
             return Err(TiledGemmRejection::AxisOwnershipAmbiguous);
@@ -3420,10 +3419,7 @@ pub(super) fn classify_tiled_gemm(
             .unwrap_or(ContractionForm::Rowwise)
             == ContractionForm::Rowwise
         {
-            return Err(TiledGemmRejection::TokenExtentBelowMinimum {
-                token_extent: contraction.token_total,
-                min_tokens: crate::sized::TILED_GEMM_MIN_TOKENS,
-            });
+            return Err(TiledGemmRejection::LoweredFormRowwise);
         }
         // See `TiledGemmRejection::BlockKNotChunkAligned`'s own doc: today's
         // build-time `tiled_gemm.block_k` always satisfies this (an emergent
@@ -4504,9 +4500,9 @@ pub enum DenseBatchedGemmRejection {
     /// nest contiguously (for the owning operand, or for the op's own
     /// output layout).
     AxisGroupNotContiguous,
-    /// The token group's flattened extent is below
-    /// `crate::sized::TILED_GEMM_MIN_TOKENS`.
-    TokenExtentBelowMinimum { token_extent: u64, min_tokens: u64 },
+    /// `lower` decided the batched contraction form is not `Tiled`; its
+    /// logged cause says why.
+    LoweredFormRowwise,
     /// The tile grid (row tiles x column tiles x batch depth) holds fewer threadgroups than
     /// `crate::sized::DENSE_TILED_MIN_THREADGROUPS`: too few to occupy the device.
     GridBelowMinimum {
@@ -4686,10 +4682,7 @@ pub(super) fn classify_dense_batched_gemm(
             .unwrap_or(ContractionForm::Rowwise)
             != ContractionForm::Tiled
         {
-            return Err(DenseBatchedGemmRejection::TokenExtentBelowMinimum {
-                token_extent,
-                min_tokens: crate::sized::TILED_GEMM_MIN_TOKENS,
-            });
+            return Err(DenseBatchedGemmRejection::LoweredFormRowwise);
         }
         let feature_extent = resolved.extents[feature_axis as usize];
         let depth: u64 = batch_axes

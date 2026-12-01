@@ -316,7 +316,7 @@ fn metal_takes_the_tiled_path_and_agrees_with_the_independent_reference_on_a_two
 /// `gqa_cached_forward_program` decode call actually takes for
 /// `attn_q`/`attn_k`/`attn_v`/`attn_output`) must stay on the row-blocked
 /// `q4k_run8` vector path, never the `simdgroup_matrix`-tiled one --
-/// `classify_tiled_gemm`'s `TokenExtentBelowMinimum` gate exists precisely
+/// `classify_tiled_gemm`'s `LoweredFormRowwise` gate exists precisely
 /// so the tiled path's per-tile fixed overhead is never paid on a
 /// single-token dispatch. Same shape as the tile-scale test above with
 /// `TOKENS` dropped to 1 -- proven from the emitted kernel SOURCE, not

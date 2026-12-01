@@ -140,7 +140,7 @@ use identity_copy_alias::apply_identity_copy_alias;
 pub use leaf_formats::LeafFormats;
 use leaf_formats::stamp_formats;
 pub use product_contraction::{
-    ContractionForm, ProductContraction, axis_ownership, contraction_form,
+    ContractionForm, ProductContraction, axis_ownership, contraction_form, contraction_form_cause,
     dense_batched_contraction, gathered_operand_count, is_product_of, product_contraction,
     unit_batched_product_contraction,
 };
