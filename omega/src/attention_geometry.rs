@@ -2,7 +2,7 @@ use crate::error::EmitError;
 use proxima_numeric::{NumericPolicy, NumericRewrite, admit};
 use proxima_tensor::{
     AttentionLimits, BoundOp, BoundOpKind, CachedAttentionForm, Executes, FlashSchedule,
-    ScorePlanes, decode_split_shape_fits,
+    ScorePlanes, cached_attention_base_operands, decode_split_shape_fits, partial_rotary_fits,
 };
 
 /// Why the flash decomposition cannot serve a cached-attention op: one variant per admission
@@ -25,6 +25,8 @@ pub enum FlashRefusal {
     QueryGroups,
     /// The head width is not one the body's lane map assumes.
     HeadDim,
+    /// Only part of the head rotates, so the op carries a pass plane the flash body does not read.
+    PartialRotary,
     /// The new keys are not causally masked to their own row.
     NewKeysNotCausal,
     /// The query rows and the new key rows differ.
@@ -46,6 +48,7 @@ impl FlashRefusal {
             Self::NoAttentionSink => "flash needs an attention sink",
             Self::QueryGroups => "flash needs 8 query groups per kv head",
             Self::HeadDim => "flash needs head dim 128, 256 or 512",
+            Self::PartialRotary => "flash reads a fully rotated head",
             Self::NewKeysNotCausal => "flash needs causally masked new keys",
             Self::QueryRowsDifferFromNewKeys => "flash needs as many query rows as new key rows",
             Self::ThreadgroupBytes => "flash needs its staged Q, output and score tiles inside the threadgroup memory ceiling",
@@ -146,6 +149,7 @@ pub fn flash_admission_within(
         head_dim,
         new_upper_inclusive,
         attention_sink,
+        rotary_dim,
         ..
     } = kind
     else {
@@ -159,6 +163,7 @@ pub fn flash_admission_within(
     };
     let checks = [
         (*attention_sink, FlashRefusal::NoAttentionSink),
+        (rotary_dim == head_dim, FlashRefusal::PartialRotary),
         (*query_groups == flash.query_groups, FlashRefusal::QueryGroups),
         (flash.head_dims.contains(head_dim), FlashRefusal::HeadDim),
         (*new_upper_inclusive == 0, FlashRefusal::NewKeysNotCausal),
@@ -501,8 +506,8 @@ pub fn has_ninth_operand(kind: &BoundOpKind) -> bool {
     else {
         return false;
     };
-    let base_operand_len = if rotary_dim < head_dim { 11 } else { 8 };
-    operands.len().saturating_sub(usize::from(*attention_sink)) == base_operand_len + 1
+    operands.len().saturating_sub(usize::from(*attention_sink))
+        == cached_attention_base_operands(*rotary_dim, *head_dim) + 1
 }
 
 /// Whether a cached attention op is the merged single range: a ninth operand (`cached_len`) with
@@ -689,8 +694,9 @@ pub fn row_tiled_shape(
         return None;
     };
     let whole = *planes == ScorePlanes::Whole;
+    let base_operands = cached_attention_base_operands(*rotary_dim, *head_dim);
     if (whole || !has_ninth_operand(kind))
-        && (*cached_key_rows != 0 || *attention_sink || operands.len() != 8)
+        && (*cached_key_rows != 0 || *attention_sink || operands.len() != base_operands)
     {
         return None;
     }
@@ -714,8 +720,8 @@ pub fn row_tiled_shape(
         && *query_rows >= limits.rows_mma_min_query_rows
         && *query_rows >= unit_rows
         && requested_fits
-        && rotary_dim == head_dim
-        && head_dim.is_multiple_of(16)
+        && partial_rotary_fits(*rotary_dim, *head_dim)
+        && (!whole || rotary_dim == head_dim)
         && head_dim.is_multiple_of(8 * simdgroups)
         && (block / 8).is_multiple_of(simdgroups)
         && unit_fragments <= limits.rows_accumulator_fragments

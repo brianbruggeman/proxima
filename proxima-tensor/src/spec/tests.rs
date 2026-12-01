@@ -24219,7 +24219,10 @@ mod attention_sinks {
         assert!(!decode_split_shape_fits(1, 1, 8, 8), "head_dim 8 leaves a plane of a single lane");
         assert!(!decode_split_shape_fits(1, 1, 4, 4), "head_dim 4 is not whole lanes");
         assert!(!decode_split_shape_fits(2, 1, 64, 64), "one new key per query row");
-        assert!(!decode_split_shape_fits(1, 1, 32, 64), "a partial-rotary head has a pass plane");
+        assert!(decode_split_shape_fits(1, 1, 64, 256), "a partial-rotary head with whole 16-wide rotary and pass widths");
+        assert!(!decode_split_shape_fits(1, 1, 24, 64), "a rotary width that is not whole 16-wide planes");
+        assert!(!decode_split_shape_fits(1, 1, 0, 64), "a head with no rotary columns");
+        assert!(!decode_split_shape_fits(1, 1, 80, 64), "rotary wider than the head");
     }
 
     #[test]

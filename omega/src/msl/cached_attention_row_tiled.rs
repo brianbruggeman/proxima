@@ -168,6 +168,7 @@ pub(super) fn render_cached_attention_row_tiled_with(
         kv_heads,
         query_groups,
         head_dim,
+        rotary_dim,
         scale,
         cached_lower_inclusive,
         new_upper_inclusive,
@@ -198,9 +199,17 @@ pub(super) fn render_cached_attention_row_tiled_with(
             backend: "metal",
         });
     }
+    let pass_present = rotary_dim < head_dim;
+    let pass_dim = head_dim.saturating_sub(*rotary_dim);
     let merged_range = merged_single_range(&resolved.kind);
     let ninth = has_ninth_operand(&resolved.kind);
     if row_schedule.for_op(&resolved.kind).is_flash() {
+        if pass_present {
+            return Err(EmitError::CachedAttentionKvReuseNotSupported {
+                node: resolved.node,
+                reason: "a partial-rotary head is read by the legacy row-tiled schedule only",
+            });
+        }
         if merged_range {
             return Err(EmitError::CachedAttentionKvReuseNotSupported {
                 node: resolved.node,
@@ -252,7 +261,7 @@ pub(super) fn render_cached_attention_row_tiled_with(
     #[cfg(not(feature = "metal-attn-variants"))]
     let _ = row_schedule;
     // the width of one score plane: half a head for the even and odd planes, a whole head for one plane
-    let half_dim = if whole { *head_dim } else { *head_dim / 2 };
+    let half_dim = if whole { *head_dim } else { *rotary_dim / 2 };
     let depth_unroll = if (half_dim / 8).is_multiple_of(2) {
         2
     } else {
@@ -346,12 +355,15 @@ pub(super) fn render_cached_attention_row_tiled_with(
         },
     )?;
     if let Some(format) = cached_kv_codec.as_ref() {
-        cached_attention_row_tiled_reads(format, *head_dim).map_err(|reason| {
-            EmitError::CachedAttentionKvCodecNotSupported {
-                node: resolved.node,
-                reason,
-            }
-        })?;
+        let rotary_width = if pass_present { *rotary_dim } else { *head_dim };
+        for width in [*head_dim, rotary_width] {
+            cached_attention_row_tiled_reads(format, width).map_err(|reason| {
+                EmitError::CachedAttentionKvCodecNotSupported {
+                    node: resolved.node,
+                    reason,
+                }
+            })?;
+        }
     }
     let native_half_cache = cached_kv_codec
         .as_ref()
@@ -366,14 +378,46 @@ pub(super) fn render_cached_attention_row_tiled_with(
     let operand_fragment = Msl
         .fragment_type(operand_format)
         .ok_or_else(|| fragment_refusal("fragment_type"))?;
+    // the pass triple follows the ninth operand and precedes the sink, so each buffer after it moves up three
+    let pass_shift = if pass_present { 3 } else { 0 };
+    let pass_first = 8 + usize::from(ninth);
+    let pass_param = if pass_present {
+        format!(
+            "device const float* pass_query [[buffer({})]], device const float* pass_cached_key [[buffer({})]], device const float* pass_new_key [[buffer({})]], ",
+            pass_first,
+            pass_first + 1,
+            pass_first + 2
+        )
+    } else {
+        String::new()
+    };
     let (sink_param, sink_init, out_buffer, uniforms_buffer) = match (*attention_sink, ninth) {
-        (true, _) => (SINK_PARAM, SINK_INIT, "10", "11"),
-        (false, true) => ("", "", "9", "10"),
-        (false, false) => ("", "", "8", "9"),
+        (true, _) => (
+            format!("device const float* in9 [[buffer({})]], ", 9 + pass_shift),
+            SINK_INIT,
+            (10 + pass_shift).to_string(),
+            (11 + pass_shift).to_string(),
+        ),
+        (false, true) => (String::new(), "", (9 + pass_shift).to_string(), (10 + pass_shift).to_string()),
+        (false, false) => (String::new(), "", (8 + pass_shift).to_string(), (9 + pass_shift).to_string()),
     };
     // an op with eight operands has no cached range, so the ninth operand's live count is the constant 0
     let live_init = if ninth { "(long)in8[0]" } else { "0L" };
-    let plane_width = if whole { "head_dim" } else { "head_dim / 2" };    // the merged range's new rows start at merged row `live` and its causal bound is the row itself, so the filler `new_upper_inclusive` is never rendered
+    let plane_width = match (whole, pass_present) {
+        (true, _) => "head_dim".to_string(),
+        (false, true) => half_dim.to_string(),
+        (false, false) => "head_dim / 2".to_string(),
+    };
+    let (pass_constants, pass_key_decl, new_pass_key) = if pass_present {
+        (
+            format!(" constexpr long pass_dim = {pass_dim}; constexpr long pass_depth_unroll = (((pass_dim / 8) % 2 == 0) && depth_unroll == 2) ? 2 : 1; constexpr long pass_query_stride = rows_in_fragment ? kv_heads * query_groups * pass_dim : pass_dim;"),
+            "            device const float* pass_key = mode == 0L ? (device const float*)pass_cached_key : @NEW_PASS_KEY@;\n".to_string(),
+            if merged_range { "(pass_new_key + live * (kv_heads * pass_dim))".to_string() } else { "pass_new_key".to_string() },
+        )
+    } else {
+        (String::new(), String::new(), String::new())
+    };
+    // the merged range's new rows start at merged row `live` and its causal bound is the row itself, so the filler `new_upper_inclusive` is never rendered
     let (new_upper, new_key_even, new_key_odd, new_value) = if merged_range {
         (
             "0L".to_string(),
@@ -394,7 +438,11 @@ pub(super) fn render_cached_attention_row_tiled_with(
         ("@LIVE_CLOSE@", String::new()),
         ("@LIVE@", live_init.to_string()),
         ("@ODD_GUARD@", String::new()),
-        ("@PLANE_WIDTH@", plane_width.to_string()),
+        ("@PLANE_WIDTH@", plane_width),
+        ("@PASS_PARAM@", pass_param),
+        ("@PASS_CONSTANTS@", pass_constants),
+        ("@PASS_KEY_DECL@\n", pass_key_decl),
+        ("@NEW_PASS_KEY@", new_pass_key),
         ("@SINK_PARAM@", sink_param.to_string()),
         ("@SINK_INIT@", sink_init.to_string()),
         ("@OUT_BUFFER@", out_buffer.to_string()),
@@ -539,10 +587,14 @@ pub(super) fn render_cached_attention_row_tiled_with(
     if !half_operands {
         source.push_str(SHARED_K_FLOAT_HELPER);
     }
+    let (score_planes, tail_planes) = score_plane_texts(pass_present);
+    let template = ROW_TILED_KERNEL
+        .replace("@SCORE_PLANES@\n", &score_planes)
+        .replace("@TAIL_PLANES@\n", &tail_planes);
     let mut body = if whole {
-        without_odd_plane(ROW_TILED_KERNEL)
+        without_odd_plane(&template)
     } else {
-        ROW_TILED_KERNEL.to_string()
+        template
     };
     if !ninth {
         body = without_live_operand(&body);
@@ -552,6 +604,67 @@ pub(super) fn render_cached_attention_row_tiled_with(
     }
     source.push_str(&split_step_loop_with(resolved.node, &body, ninth)?);
     render_fragments(&Msl, &source).map_err(fragment_refusal)
+}
+
+// the names one score plane reads: its width, its query and key sources and which load paths it takes. The rotary pair plane
+// is the head the kernel always had; the pass plane reads plain device memory, so the staged query, the prefetched keys and
+// the narrow caches (K and V caches hold only the rotary pair planes) are off for it.
+const PAIR_PLANE: [(&str, &str); 14] = [
+    ("@P_WIDTH@", "half_dim"),
+    ("@P_UNROLL@", "depth_unroll"),
+    ("@P_QEVEN@", "in0"),
+    ("@P_QODD@", "in1"),
+    ("@P_QSTRIDE@", "query_stride"),
+    ("@P_KEY_EVEN@", "key_even"),
+    ("@P_KEY_ODD@", "key_odd"),
+    ("@P_STAGE@", "stage_query"),
+    ("@P_PREFETCH@", "prefetch_next_block"),
+    ("@P_GENERIC@", "@GENERIC_CACHE@"),
+    ("@P_F16@", "@F16_CACHE@"),
+    ("@P_NEW_EVEN@", "@NEW_KEY_EVEN@"),
+    ("@P_NEW_ODD@", "@NEW_KEY_ODD@"),
+    ("@P_SUFFIX@", ""),
+];
+
+const PASS_PLANE: [(&str, &str); 14] = [
+    ("@P_WIDTH@", "pass_dim"),
+    ("@P_UNROLL@", "pass_depth_unroll"),
+    ("@P_QEVEN@", "pass_query"),
+    ("@P_QODD@", "pass_query"),
+    ("@P_QSTRIDE@", "pass_query_stride"),
+    ("@P_KEY_EVEN@", "pass_key"),
+    ("@P_KEY_ODD@", "pass_key"),
+    ("@P_STAGE@", "false"),
+    ("@P_PREFETCH@", "false"),
+    ("@P_GENERIC@", "false"),
+    ("@P_F16@", "false"),
+    ("@P_NEW_EVEN@", "@NEW_PASS_KEY@"),
+    ("@P_NEW_ODD@", "@NEW_PASS_KEY@"),
+    ("@P_SUFFIX@", "_pass"),
+];
+
+fn plane_text(template: &str, tokens: &[(&str, &str)], odd_plane: bool) -> String {
+    let mut text = if odd_plane {
+        template.to_string()
+    } else {
+        without_odd_plane(template)
+    };
+    for (token, value) in tokens {
+        text = text.replace(token, value);
+    }
+    text
+}
+
+/// The score loop and the tail dot of every plane the op reads, in order: the rotary pair planes, then the pass plane when
+/// only part of the head rotates. Each plane adds into the same score fragment and the same tail accumulator.
+fn score_plane_texts(pass_present: bool) -> (String, String) {
+    let mut score = plane_text(SCORE_PLANE_LOOP, &PAIR_PLANE, true);
+    let mut tail = plane_text(TAIL_PLANE_DOT, &PAIR_PLANE, true);
+    if pass_present {
+        score.push_str(&plane_text(SCORE_PLANE_LOOP, &PASS_PLANE, false));
+        tail.push_str(&plane_text(TAIL_PLANE_DOT, &PASS_PLANE, false));
+    }
+    (score, tail)
 }
 
 /// The refusal for a dialect that states no spelling for a fragment op.
@@ -601,7 +714,6 @@ pub(super) const SHARED_K_FLOAT_HELPER: &str = r#"
 inline void omega_load_shared_float(thread @FRAGMENT_F32@& destination, threadgroup const float* source, ulong stride, ushort lane) { (void)lane; simdgroup_load(destination, source, stride); }
 "#;
 
-const SINK_PARAM: &str = "device const float* in9 [[buffer(9)]], ";
 // the sink is the softmax reduction's initial state: one key of zero value, so the running maximum starts at the sink and the
 // running sum at 1 (exp(sink - sink)); split 0 alone carries it so the cross-split merge counts it once per query head.
 const SINK_INIT: &str = "if (split == 0L) {
@@ -676,7 +788,7 @@ const ROW_TILED_KERNEL: &str = r#"struct Uniforms { long total_elements; long sp
 
 #define FOR_UNROLL _Pragma("clang loop unroll(full)")
 
-kernel void @ENTRY@(device const float* in0 [[buffer(0)]], device const float* in1 [[buffer(1)]], device const @KV_TYPE@* in2 [[buffer(2)]], device const @KV_TYPE@* in3 [[buffer(3)]], device const float* in4 [[buffer(4)]], device const float* in5 [[buffer(5)]], device const @KV_TYPE@* in6 [[buffer(6)]], device const float* in7 [[buffer(7)]], @LIVE_OPEN@device const float* in8 [[buffer(8)]], @LIVE_CLOSE@@SINK_PARAM@device float* out [[buffer(@OUT_BUFFER@)]], constant Uniforms& u [[buffer(@UNIFORMS_BUFFER@)]], uint tgid [[threadgroup_position_in_grid]], ushort lane [[thread_index_in_simdgroup]], ushort simdgroup_slot [[simdgroup_index_in_threadgroup]]) {
+kernel void @ENTRY@(device const float* in0 [[buffer(0)]], device const float* in1 [[buffer(1)]], device const @KV_TYPE@* in2 [[buffer(2)]], device const @KV_TYPE@* in3 [[buffer(3)]], device const float* in4 [[buffer(4)]], device const float* in5 [[buffer(5)]], device const @KV_TYPE@* in6 [[buffer(6)]], device const float* in7 [[buffer(7)]], @LIVE_OPEN@device const float* in8 [[buffer(8)]], @LIVE_CLOSE@@PASS_PARAM@@SINK_PARAM@device float* out [[buffer(@OUT_BUFFER@)]], constant Uniforms& u [[buffer(@UNIFORMS_BUFFER@)]], uint tgid [[threadgroup_position_in_grid]], ushort lane [[thread_index_in_simdgroup]], ushort simdgroup_slot [[simdgroup_index_in_threadgroup]]) {
     constexpr long kv_heads = @KV_HEADS@; constexpr long query_groups = @QUERY_GROUPS@; constexpr long head_dim = @HEAD_DIM@; constexpr long half_dim = @PLANE_WIDTH@; constexpr float scale = @SCALE@; constexpr long cached_lower = @CACHED_LOWER@; constexpr long new_upper = @NEW_UPPER@;
     constexpr long tile_rows = @TILE_ROWS@; constexpr long simdgroups = @SIMDGROUPS@; constexpr long block = @BLOCK@; constexpr long split_keys = @SPLIT_KEYS@;
     constexpr bool rows_in_fragment = (query_groups % 8) != 0;
@@ -691,7 +803,7 @@ kernel void @ENTRY@(device const float* in0 [[buffer(0)]], device const float* i
     constexpr long score_vectors_per_simdgroup = query_owner_rows ? (tile_blocks + simdgroups - 1) / simdgroups : tile_blocks;
     constexpr long accumulator_dimensions = query_owner_rows ? (head_dim / 8) : dims_per_group;
     constexpr long accumulator_vectors = query_owner_rows ? score_vectors_per_simdgroup : tile_blocks;
-    constexpr long query_stride = rows_in_fragment ? kv_heads * query_groups * half_dim : half_dim;
+    constexpr long query_stride = rows_in_fragment ? kv_heads * query_groups * half_dim : half_dim;@PASS_CONSTANTS@
     long splits = u.splits;
     long total_rows = u.total_elements / (kv_heads * query_groups);
     long tiles = (total_rows + tile_rows - 1L) / tile_rows;
@@ -778,130 +890,11 @@ kernel void @ENTRY@(device const float* in0 [[buffer(0)]], device const float* i
         if (mode != 2L) {
             device const float* key_even = mode == 0L ? (device const float*)in2 : @NEW_KEY_EVEN@;
             @ODD_GUARD@device const float* key_odd = mode == 0L ? (device const float*)in3 : @NEW_KEY_ODD@;
+@PASS_KEY_DECL@
             int fragments = (int)((columns + 7L) / 8L);
             @FRAGMENT_F32@ scores[score_key_tiles][score_vectors_per_simdgroup];
             FOR_UNROLL for (int key_slot = 0; key_slot < (int)score_key_tiles; key_slot++) { FOR_UNROLL for (int vector_slot = 0; vector_slot < (int)score_vectors_per_simdgroup; vector_slot++) { scores[key_slot][vector_slot] = fragment_fill(float, 0.0f); } }
-            for (int depth = 0; depth < (int)half_dim; depth += 8 * (int)depth_unroll) {
-                @OPERAND@ key_even_tile[key_tiles_per_simdgroup][depth_unroll]; @OPERAND@ key_odd_tile[key_tiles_per_simdgroup][depth_unroll];
-                FOR_UNROLL for (int group = 0; group < (int)key_tiles_per_simdgroup; group++) {
-                    int key_tile = (!shared_k && query_parallel_rows) ? group : ((int)simdgroup_slot + group * (int)simdgroups);
-                    if (key_tile < fragments) {
-                        device const float* key_even_ptr = key_even + (key0 + (long)key_tile * 8L) * (kv_heads * half_dim) + kv_head * half_dim;
-                        @ODD_GUARD@device const float* key_odd_ptr = key_odd + (key0 + (long)key_tile * 8L) * (kv_heads * half_dim) + kv_head * half_dim;
-                        long key_rows_left = (mode == 0L ? slice_end : mma_end) - (key0 + (long)key_tile * 8L);
-                        FOR_UNROLL for (int step_index = 0; step_index < (int)depth_unroll; step_index++) {
-                            if (prefetch_next_block && mode == 0L && step > 0L) {
-                                long fragment_offset = ((long)key_tile * (half_dim / 8L) + (depth / 8L) + step_index) * 64L;
-                                @SHARED_K_LOAD@(key_even_tile[group][step_index], prefetched_key_even + fragment_offset, 8, lane);
-                                @SHARED_K_LOAD@(key_odd_tile[group][step_index], prefetched_key_odd + fragment_offset, 8, lane);
-                            } else if (@GENERIC_CACHE@ && mode == 0L) {
-                                long cached_offset = (key0 + (long)key_tile * 8L) * (kv_heads * half_dim) + kv_head * half_dim + depth + 8 * step_index;
-                                @FRAGMENT_F32@ even_float; @FRAGMENT_F32@ odd_float;
-                                if (key_rows_left >= 8L) {
-                                    omega_cache_load_matrix(even_float, (device const uchar*)in2, cached_offset, (ulong)(kv_heads * half_dim), lane, true);
-                                    omega_cache_load_matrix(odd_float, (device const uchar*)in3, cached_offset, (ulong)(kv_heads * half_dim), lane, true);
-                                } else {
-                                    omega_cache_load_key_matrix(even_float, (device const uchar*)in2, cached_offset, (ulong)(kv_heads * half_dim), lane, key_rows_left);
-                                    omega_cache_load_key_matrix(odd_float, (device const uchar*)in3, cached_offset, (ulong)(kv_heads * half_dim), lane, key_rows_left);
-                                }
-                                key_even_tile[group][step_index] = @NARROW_TO_OPERAND_EVEN@;
-                                key_odd_tile[group][step_index] = @NARROW_TO_OPERAND_ODD@;
-                            } else if (@F16_CACHE@ && mode == 0L) {
-                                device const half* cached_even = (device const half*)in2 + (key0 + (long)key_tile * 8L) * (kv_heads * half_dim) + kv_head * half_dim + depth + 8 * step_index;
-                                device const half* cached_odd = (device const half*)in3 + (key0 + (long)key_tile * 8L) * (kv_heads * half_dim) + kv_head * half_dim + depth + 8 * step_index;
-                                @FRAGMENT_F32@ even_float; @FRAGMENT_F32@ odd_float;
-                                if (key_rows_left >= 8L) {
-                                    @FRAGMENT_F16@ even_half; @FRAGMENT_F16@ odd_half;
-                                    fragment_load(even_half, cached_even, (ulong)(kv_heads * half_dim), true);
-                                    fragment_load(odd_half, cached_odd, (ulong)(kv_heads * half_dim), true);
-                                    even_float = omega_widen_fragment(even_half); odd_float = omega_widen_fragment(odd_half);
-                                } else {
-                                    omega_load_key_matrix(even_float, cached_even, (ulong)(kv_heads * half_dim), lane, key_rows_left);
-                                    omega_load_key_matrix(odd_float, cached_odd, (ulong)(kv_heads * half_dim), lane, key_rows_left);
-                                }
-                                key_even_tile[group][step_index] = @NARROW_TO_OPERAND_EVEN@;
-                                key_odd_tile[group][step_index] = @NARROW_TO_OPERAND_ODD@;
-                            } else {
-                                if (key_rows_left >= 8L) {
-                                    fragment_load(key_even_tile[group][step_index], key_even_ptr + depth + 8 * step_index, (ulong)(kv_heads * half_dim), true);
-                                    @ODD_GUARD@fragment_load(key_odd_tile[group][step_index], key_odd_ptr + depth + 8 * step_index, (ulong)(kv_heads * half_dim), true);
-                                } else {
-                                    omega_load_key_matrix(key_even_tile[group][step_index], key_even_ptr + depth + 8 * step_index, (ulong)(kv_heads * half_dim), lane, key_rows_left);
-                                    @ODD_GUARD@omega_load_key_matrix(key_odd_tile[group][step_index], key_odd_ptr + depth + 8 * step_index, (ulong)(kv_heads * half_dim), lane, key_rows_left);
-                                }
-                            }
-                        }
-                    }
-                }
-                if (@KV_REUSE_SHARED_K@) {
-                    FOR_UNROLL for (int group = 0; group < (int)key_tiles_per_group; group++) {
-                        int key_tile = (int)simdgroup_slot + group * (int)simdgroups;
-                        if (key_tile < fragments) {
-                            FOR_UNROLL for (int step_index = 0; step_index < (int)depth_unroll; step_index++) {
-                                int shared_index = (key_tile * (int)depth_unroll + step_index) * 64;
-                                fragment_store(key_even_tile[group][step_index], shared_key_even + shared_index, 8);
-                                fragment_store(key_odd_tile[group][step_index], shared_key_odd + shared_index, 8);
-                            }
-                        }
-                    }
-                    threadgroup_barrier(mem_flags::mem_threadgroup);
-                }
-                if (@KV_REUSE_SHARED_K@) {
-                    FOR_UNROLL for (int key_tile = 0; key_tile < fragments; key_tile++) {
-                        int shared_index = (key_tile * (int)depth_unroll) * 64;
-                        @OPERAND@ shared_even[depth_unroll]; @OPERAND@ shared_odd[depth_unroll];
-                        FOR_UNROLL for (int step_index = 0; step_index < (int)depth_unroll; step_index++) {
-                            int fragment_index = shared_index + step_index * 64;
-                            @SHARED_K_LOAD@(shared_even[step_index], shared_key_even + fragment_index, 8, lane);
-                            @SHARED_K_LOAD@(shared_odd[step_index], shared_key_odd + fragment_index, 8, lane);
-                        }
-                        for (int vector_block = (int)simdgroup_slot; vector_block < (int)tile_blocks; vector_block += (int)simdgroups) {
-                            int vector_slot = vector_block / (int)simdgroups;
-                            long query_offset = (block_row[vector_block] * (kv_heads * query_groups) + kv_head * query_groups + block_head[vector_block]) * half_dim + depth;
-                            @OPERAND@ query_even[depth_unroll]; @OPERAND@ query_odd[depth_unroll];
-                            FOR_UNROLL for (int step_index = 0; step_index < (int)depth_unroll; step_index++) {
-                                if (stage_query) {
-                                    threadgroup const float* stage_even = query_stage + (long)vector_block * 16L * query_stage_stride + depth + 8 * step_index;
-                                    fragment_load(query_even[step_index], stage_even, (ulong)query_stage_stride);
-                                    @ODD_GUARD@fragment_load(query_odd[step_index], stage_even + 8L * query_stage_stride, (ulong)query_stage_stride);
-                                } else {
-                                    fragment_load(query_even[step_index], in0 + query_offset + 8 * step_index, (ulong)query_stride);
-                                    @ODD_GUARD@fragment_load(query_odd[step_index], in1 + query_offset + 8 * step_index, (ulong)query_stride);
-                                }
-                                fragment_mma(scores[key_tile][vector_slot], query_even[step_index], shared_even[step_index]);
-                                fragment_mma(scores[key_tile][vector_slot], query_odd[step_index], shared_odd[step_index]);
-                            }
-                        }
-                    }
-                } else {
-                    FOR_UNROLL for (int vector_block = 0; vector_block < (int)tile_blocks; vector_block++) {
-                        if (query_owner_rows && vector_block % (int)simdgroups != (int)simdgroup_slot) { continue; }
-                        int vector_slot = query_owner_rows ? vector_block / (int)simdgroups : vector_block;
-                        long query_offset = (block_row[vector_block] * (kv_heads * query_groups) + kv_head * query_groups + block_head[vector_block]) * half_dim + depth;
-                        @OPERAND@ query_even[depth_unroll]; @OPERAND@ query_odd[depth_unroll];
-                        FOR_UNROLL for (int step_index = 0; step_index < (int)depth_unroll; step_index++) {
-                            if (stage_query) {
-                                threadgroup const float* stage_even = query_stage + (long)vector_block * 16L * query_stage_stride + depth + 8 * step_index;
-                                fragment_load(query_even[step_index], stage_even, (ulong)query_stage_stride);
-                                @ODD_GUARD@fragment_load(query_odd[step_index], stage_even + 8L * query_stage_stride, (ulong)query_stage_stride);
-                            } else {
-                                fragment_load(query_even[step_index], in0 + query_offset + 8 * step_index, (ulong)query_stride);
-                                @ODD_GUARD@fragment_load(query_odd[step_index], in1 + query_offset + 8 * step_index, (ulong)query_stride);
-                            }
-                        }
-                        FOR_UNROLL for (int group = 0; group < (int)score_key_tiles; group++) {
-                            int key_tile = query_owner_rows ? group : ((int)simdgroup_slot + group * (int)simdgroups);
-                            if (key_tile < fragments) {
-                                FOR_UNROLL for (int step_index = 0; step_index < (int)depth_unroll; step_index++) {
-                                    fragment_mma(scores[group][vector_slot], query_even[step_index], key_even_tile[group][step_index]);
-                                    @ODD_GUARD@fragment_mma(scores[group][vector_slot], query_odd[step_index], key_odd_tile[group][step_index]);
-                                }
-                            }
-                        }
-                    }
-                }
-                if (@KV_REUSE_SHARED_K@) { threadgroup_barrier(mem_flags::mem_threadgroup); }
-            }
+@SCORE_PLANES@
             if (@KV_REUSE_SHARED_K@) {
                 for (int key_tile = 0; key_tile < fragments; key_tile++) {
                     for (int vector_block = (int)simdgroup_slot; vector_block < (int)tile_blocks; vector_block += (int)simdgroups) {
@@ -937,15 +930,7 @@ kernel void @ENTRY@(device const float* in0 [[buffer(0)]], device const float* i
                 float partial_score = 0.0f;
                 if (valid) {
                     long query_index = query_row * (kv_heads * query_groups) + kv_head * query_groups + (long)vector_head[vector];
-                    long key_offset = (key0 + column) * (kv_heads * half_dim) + kv_head * half_dim;
-                    device const float4* query_even4 = (device const float4*)(in0 + query_index * half_dim);
-                    @ODD_GUARD@device const float4* query_odd4 = (device const float4*)(in1 + query_index * half_dim);
-                    device const float4* key_even4 = (device const float4*)(@NEW_KEY_EVEN@ + key_offset);
-                    @ODD_GUARD@device const float4* key_odd4 = (device const float4*)(@NEW_KEY_ODD@ + key_offset);
-                    for (short index = tx; index < (short)(half_dim / 4L); index += 8) {
-                        partial_score += dot(key_even4[index], query_even4[index]);
-                        @ODD_GUARD@partial_score += dot(key_odd4[index], query_odd4[index]);
-                    }
+@TAIL_PLANES@
                 }
                 partial_score += simd_shuffle_down(partial_score, 4);
                 partial_score += simd_shuffle_down(partial_score, 2);
@@ -1255,3 +1240,139 @@ kernel void @ENTRY@(device const float* in0 [[buffer(0)]], device const float* i
 }
 "#;
 
+// the score loop of one plane: the rotary pair planes and the pass plane are the same fragment multiply-accumulate into
+// the same `scores`, so the loop is written once and each plane states its own width, pointers and load paths
+const SCORE_PLANE_LOOP: &str = r#"            for (int depth = 0; depth < (int)@P_WIDTH@; depth += 8 * (int)@P_UNROLL@) {
+                @OPERAND@ key_even_tile[key_tiles_per_simdgroup][@P_UNROLL@]; @OPERAND@ key_odd_tile[key_tiles_per_simdgroup][@P_UNROLL@];
+                FOR_UNROLL for (int group = 0; group < (int)key_tiles_per_simdgroup; group++) {
+                    int key_tile = (!shared_k && query_parallel_rows) ? group : ((int)simdgroup_slot + group * (int)simdgroups);
+                    if (key_tile < fragments) {
+                        device const float* key_even_ptr = @P_KEY_EVEN@ + (key0 + (long)key_tile * 8L) * (kv_heads * @P_WIDTH@) + kv_head * @P_WIDTH@;
+                        @ODD_GUARD@device const float* key_odd_ptr = @P_KEY_ODD@ + (key0 + (long)key_tile * 8L) * (kv_heads * @P_WIDTH@) + kv_head * @P_WIDTH@;
+                        long key_rows_left = (mode == 0L ? slice_end : mma_end) - (key0 + (long)key_tile * 8L);
+                        FOR_UNROLL for (int step_index = 0; step_index < (int)@P_UNROLL@; step_index++) {
+                            if (@P_PREFETCH@ && mode == 0L && step > 0L) {
+                                long fragment_offset = ((long)key_tile * (@P_WIDTH@ / 8L) + (depth / 8L) + step_index) * 64L;
+                                @SHARED_K_LOAD@(key_even_tile[group][step_index], prefetched_key_even + fragment_offset, 8, lane);
+                                @SHARED_K_LOAD@(key_odd_tile[group][step_index], prefetched_key_odd + fragment_offset, 8, lane);
+                            } else if (@P_GENERIC@ && mode == 0L) {
+                                long cached_offset = (key0 + (long)key_tile * 8L) * (kv_heads * @P_WIDTH@) + kv_head * @P_WIDTH@ + depth + 8 * step_index;
+                                @FRAGMENT_F32@ even_float; @FRAGMENT_F32@ odd_float;
+                                if (key_rows_left >= 8L) {
+                                    omega_cache_load_matrix(even_float, (device const uchar*)in2, cached_offset, (ulong)(kv_heads * @P_WIDTH@), lane, true);
+                                    omega_cache_load_matrix(odd_float, (device const uchar*)in3, cached_offset, (ulong)(kv_heads * @P_WIDTH@), lane, true);
+                                } else {
+                                    omega_cache_load_key_matrix(even_float, (device const uchar*)in2, cached_offset, (ulong)(kv_heads * @P_WIDTH@), lane, key_rows_left);
+                                    omega_cache_load_key_matrix(odd_float, (device const uchar*)in3, cached_offset, (ulong)(kv_heads * @P_WIDTH@), lane, key_rows_left);
+                                }
+                                key_even_tile[group][step_index] = @NARROW_TO_OPERAND_EVEN@;
+                                key_odd_tile[group][step_index] = @NARROW_TO_OPERAND_ODD@;
+                            } else if (@P_F16@ && mode == 0L) {
+                                device const half* cached_even = (device const half*)in2 + (key0 + (long)key_tile * 8L) * (kv_heads * @P_WIDTH@) + kv_head * @P_WIDTH@ + depth + 8 * step_index;
+                                device const half* cached_odd = (device const half*)in3 + (key0 + (long)key_tile * 8L) * (kv_heads * @P_WIDTH@) + kv_head * @P_WIDTH@ + depth + 8 * step_index;
+                                @FRAGMENT_F32@ even_float; @FRAGMENT_F32@ odd_float;
+                                if (key_rows_left >= 8L) {
+                                    @FRAGMENT_F16@ even_half; @FRAGMENT_F16@ odd_half;
+                                    fragment_load(even_half, cached_even, (ulong)(kv_heads * @P_WIDTH@), true);
+                                    fragment_load(odd_half, cached_odd, (ulong)(kv_heads * @P_WIDTH@), true);
+                                    even_float = omega_widen_fragment(even_half); odd_float = omega_widen_fragment(odd_half);
+                                } else {
+                                    omega_load_key_matrix(even_float, cached_even, (ulong)(kv_heads * @P_WIDTH@), lane, key_rows_left);
+                                    omega_load_key_matrix(odd_float, cached_odd, (ulong)(kv_heads * @P_WIDTH@), lane, key_rows_left);
+                                }
+                                key_even_tile[group][step_index] = @NARROW_TO_OPERAND_EVEN@;
+                                key_odd_tile[group][step_index] = @NARROW_TO_OPERAND_ODD@;
+                            } else {
+                                if (key_rows_left >= 8L) {
+                                    fragment_load(key_even_tile[group][step_index], key_even_ptr + depth + 8 * step_index, (ulong)(kv_heads * @P_WIDTH@), true);
+                                    @ODD_GUARD@fragment_load(key_odd_tile[group][step_index], key_odd_ptr + depth + 8 * step_index, (ulong)(kv_heads * @P_WIDTH@), true);
+                                } else {
+                                    omega_load_key_matrix(key_even_tile[group][step_index], key_even_ptr + depth + 8 * step_index, (ulong)(kv_heads * @P_WIDTH@), lane, key_rows_left);
+                                    @ODD_GUARD@omega_load_key_matrix(key_odd_tile[group][step_index], key_odd_ptr + depth + 8 * step_index, (ulong)(kv_heads * @P_WIDTH@), lane, key_rows_left);
+                                }
+                            }
+                        }
+                    }
+                }
+                if (@KV_REUSE_SHARED_K@) {
+                    FOR_UNROLL for (int group = 0; group < (int)key_tiles_per_group; group++) {
+                        int key_tile = (int)simdgroup_slot + group * (int)simdgroups;
+                        if (key_tile < fragments) {
+                            FOR_UNROLL for (int step_index = 0; step_index < (int)@P_UNROLL@; step_index++) {
+                                int shared_index = (key_tile * (int)@P_UNROLL@ + step_index) * 64;
+                                fragment_store(key_even_tile[group][step_index], shared_key_even + shared_index, 8);
+                                fragment_store(key_odd_tile[group][step_index], shared_key_odd + shared_index, 8);
+                            }
+                        }
+                    }
+                    threadgroup_barrier(mem_flags::mem_threadgroup);
+                }
+                if (@KV_REUSE_SHARED_K@) {
+                    FOR_UNROLL for (int key_tile = 0; key_tile < fragments; key_tile++) {
+                        int shared_index = (key_tile * (int)@P_UNROLL@) * 64;
+                        @OPERAND@ shared_even[@P_UNROLL@]; @OPERAND@ shared_odd[@P_UNROLL@];
+                        FOR_UNROLL for (int step_index = 0; step_index < (int)@P_UNROLL@; step_index++) {
+                            int fragment_index = shared_index + step_index * 64;
+                            @SHARED_K_LOAD@(shared_even[step_index], shared_key_even + fragment_index, 8, lane);
+                            @SHARED_K_LOAD@(shared_odd[step_index], shared_key_odd + fragment_index, 8, lane);
+                        }
+                        for (int vector_block = (int)simdgroup_slot; vector_block < (int)tile_blocks; vector_block += (int)simdgroups) {
+                            int vector_slot = vector_block / (int)simdgroups;
+                            long query_offset = (block_row[vector_block] * (kv_heads * query_groups) + kv_head * query_groups + block_head[vector_block]) * @P_WIDTH@ + depth;
+                            @OPERAND@ query_even[@P_UNROLL@]; @OPERAND@ query_odd[@P_UNROLL@];
+                            FOR_UNROLL for (int step_index = 0; step_index < (int)@P_UNROLL@; step_index++) {
+                                if (@P_STAGE@) {
+                                    threadgroup const float* stage_even = query_stage + (long)vector_block * 16L * query_stage_stride + depth + 8 * step_index;
+                                    fragment_load(query_even[step_index], stage_even, (ulong)query_stage_stride);
+                                    @ODD_GUARD@fragment_load(query_odd[step_index], stage_even + 8L * query_stage_stride, (ulong)query_stage_stride);
+                                } else {
+                                    fragment_load(query_even[step_index], @P_QEVEN@ + query_offset + 8 * step_index, (ulong)@P_QSTRIDE@);
+                                    @ODD_GUARD@fragment_load(query_odd[step_index], @P_QODD@ + query_offset + 8 * step_index, (ulong)@P_QSTRIDE@);
+                                }
+                                fragment_mma(scores[key_tile][vector_slot], query_even[step_index], shared_even[step_index]);
+                                fragment_mma(scores[key_tile][vector_slot], query_odd[step_index], shared_odd[step_index]);
+                            }
+                        }
+                    }
+                } else {
+                    FOR_UNROLL for (int vector_block = 0; vector_block < (int)tile_blocks; vector_block++) {
+                        if (query_owner_rows && vector_block % (int)simdgroups != (int)simdgroup_slot) { continue; }
+                        int vector_slot = query_owner_rows ? vector_block / (int)simdgroups : vector_block;
+                        long query_offset = (block_row[vector_block] * (kv_heads * query_groups) + kv_head * query_groups + block_head[vector_block]) * @P_WIDTH@ + depth;
+                        @OPERAND@ query_even[@P_UNROLL@]; @OPERAND@ query_odd[@P_UNROLL@];
+                        FOR_UNROLL for (int step_index = 0; step_index < (int)@P_UNROLL@; step_index++) {
+                            if (@P_STAGE@) {
+                                threadgroup const float* stage_even = query_stage + (long)vector_block * 16L * query_stage_stride + depth + 8 * step_index;
+                                fragment_load(query_even[step_index], stage_even, (ulong)query_stage_stride);
+                                @ODD_GUARD@fragment_load(query_odd[step_index], stage_even + 8L * query_stage_stride, (ulong)query_stage_stride);
+                            } else {
+                                fragment_load(query_even[step_index], @P_QEVEN@ + query_offset + 8 * step_index, (ulong)@P_QSTRIDE@);
+                                @ODD_GUARD@fragment_load(query_odd[step_index], @P_QODD@ + query_offset + 8 * step_index, (ulong)@P_QSTRIDE@);
+                            }
+                        }
+                        FOR_UNROLL for (int group = 0; group < (int)score_key_tiles; group++) {
+                            int key_tile = query_owner_rows ? group : ((int)simdgroup_slot + group * (int)simdgroups);
+                            if (key_tile < fragments) {
+                                FOR_UNROLL for (int step_index = 0; step_index < (int)@P_UNROLL@; step_index++) {
+                                    fragment_mma(scores[group][vector_slot], query_even[step_index], key_even_tile[group][step_index]);
+                                    @ODD_GUARD@fragment_mma(scores[group][vector_slot], query_odd[step_index], key_odd_tile[group][step_index]);
+                                }
+                            }
+                        }
+                    }
+                }
+                if (@KV_REUSE_SHARED_K@) { threadgroup_barrier(mem_flags::mem_threadgroup); }
+            }
+"#;
+
+// the scalar dot of one plane over the unaligned tail rows, accumulated into the same `partial_score` as every other plane
+const TAIL_PLANE_DOT: &str = r#"                    long key_offset@P_SUFFIX@ = (key0 + column) * (kv_heads * @P_WIDTH@) + kv_head * @P_WIDTH@;
+                    device const float4* query_even4@P_SUFFIX@ = (device const float4*)(@P_QEVEN@ + query_index * @P_WIDTH@);
+                    @ODD_GUARD@device const float4* query_odd4@P_SUFFIX@ = (device const float4*)(@P_QODD@ + query_index * @P_WIDTH@);
+                    device const float4* key_even4@P_SUFFIX@ = (device const float4*)(@P_NEW_EVEN@ + key_offset@P_SUFFIX@);
+                    @ODD_GUARD@device const float4* key_odd4@P_SUFFIX@ = (device const float4*)(@P_NEW_ODD@ + key_offset@P_SUFFIX@);
+                    for (short index = tx; index < (short)(@P_WIDTH@ / 4L); index += 8) {
+                        partial_score += dot(key_even4@P_SUFFIX@[index], query_even4@P_SUFFIX@[index]);
+                        @ODD_GUARD@partial_score += dot(key_odd4@P_SUFFIX@[index], query_odd4@P_SUFFIX@[index]);
+                    }
+"#;

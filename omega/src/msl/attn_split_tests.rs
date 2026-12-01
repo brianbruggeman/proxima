@@ -248,10 +248,12 @@ mod decode_split {
 
         let mut partial_rotary = attention_op(12, 8, 256, 512, 1, SLIDING_LOWER);
         set_field(&mut partial_rotary, |fields| *fields.rotary_dim = 128);
-        assert_eq!(
-            cached_attention_form(&lowered(&partial_rotary, relaxed, &knobs), relaxed),
-            Some(CachedAttentionForm::TwoRangeCachedBound),
-            "the partial-rotary pass plane is not served by the block-staged body"
+        assert!(
+            matches!(
+                cached_attention_form(&lowered(&partial_rotary, relaxed, &knobs), relaxed),
+                Some(CachedAttentionForm::TwoRangeDecodeSplit { .. })
+            ),
+            "a partial-rotary head reads its pass plane in the decode split like the rotary planes"
         );
 
         let mut prefill = attention_op(9, 8, 256, 512, 1, SLIDING_LOWER);

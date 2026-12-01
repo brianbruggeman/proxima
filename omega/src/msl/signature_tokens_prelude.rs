@@ -2526,6 +2526,17 @@ pub(crate) fn softmax_weights_rows_token(query_rows: u64) -> String {
     }
 }
 
+/// The kernel-name token of a partial-rotary head: the pass plane changes the kernel text, so a full-rotary and a
+/// partial-rotary head of one `head_dim` never share a pipeline. Empty for a full-rotary head.
+#[cfg(any(feature = "metal-attn-split-rows", feature = "metal-attn-split-decode"))]
+fn rotary_token(rotary_dim: u64, head_dim: u64) -> String {
+    if rotary_dim < head_dim {
+        format!("_rd{rotary_dim}")
+    } else {
+        String::new()
+    }
+}
+
 /// The decode split form's kernel name: it reads `cached_key_rows`, `splits`
 /// and `chunks` at runtime and sizes its threadgroup arrays from the
 /// shape-bounded simdgroup cap, so no bucket extent belongs in the name. `_e`
@@ -2543,6 +2554,7 @@ fn decode_split_entry_name(
         kv_heads,
         query_groups,
         head_dim,
+        rotary_dim,
         scale,
         cached_lower_inclusive,
         attention_sink,
@@ -2560,8 +2572,9 @@ fn decode_split_entry_name(
     } else {
         ""
     };
+    let rotary_token = rotary_token(*rotary_dim, *head_dim);
     Some(format!(
-        "omega_cached_attention_q{query_rows}_h{kv_heads}_g{query_groups}_d{head_dim}_s{:08x}_l{}_u{upper_token}_x{}_e{}_k{}_ds{}{plane_token}",
+        "omega_cached_attention_q{query_rows}_h{kv_heads}_g{query_groups}_d{head_dim}_s{:08x}_l{}_u{upper_token}_x{}_e{}_k{}_ds{}{plane_token}{rotary_token}",
         scale.to_bits(),
         signed_name_part(*cached_lower_inclusive),
         decode_simdgroup_cap(*head_dim),
@@ -2586,6 +2599,7 @@ fn row_tiled_entry_name(
         kv_heads,
         query_groups,
         head_dim,
+        rotary_dim,
         scale,
         cached_lower_inclusive,
         attention_sink,
@@ -2605,6 +2619,7 @@ fn row_tiled_entry_name(
     } else {
         ""
     };
+    let rotary_token = rotary_token(*rotary_dim, *head_dim);
     let alignment = if flash {
         format!("_a{}", flash_row_alignment(kind))
     } else {
@@ -2621,7 +2636,7 @@ fn row_tiled_entry_name(
         return None;
     };
     Some(format!(
-        "omega_cached_attention_h{kv_heads}_g{query_groups}_d{head_dim}_s{:08x}_l{}_u{upper_token}_r{rows_per_threadgroup}{alignment}_n{simdgroups}_b{}_rt{}{}{live_token}{plane_token}",
+        "omega_cached_attention_h{kv_heads}_g{query_groups}_d{head_dim}_s{:08x}_l{}_u{upper_token}_r{rows_per_threadgroup}{alignment}_n{simdgroups}_b{}_rt{}{}{live_token}{plane_token}{rotary_token}",
         scale.to_bits(),
         signed_name_part(*cached_lower_inclusive),
         block,

@@ -212,16 +212,44 @@ fn the_row_count_the_policy_and_the_head_group_choose_the_form() {
 }
 
 #[test]
+fn a_partial_rotary_head_takes_the_same_forms_a_full_rotary_head_does() {
+    assert_default_sizing();
+    let cells = [
+        (8_u64, 1_u64, Chosen::Decode),
+        (8, 5, Chosen::RowTiled),
+        (8, 12, Chosen::RowTiled),
+        (8, 64, Chosen::RowTiled),
+        (4, 1, Chosen::Decode),
+        (4, 5, Chosen::Decode),
+        (4, 12, Chosen::RowTiled),
+    ];
+    for (groups, rows, expected) in cells {
+        let mut partial_rotary = attention_rows_op(12, groups, 256, 512, rows, SLIDING_LOWER);
+        set_rotary_dim(&mut partial_rotary, 64);
+        assert_eq!(
+            chosen(relaxed_form(&partial_rotary)),
+            expected,
+            "rotary 64 of head_dim 256 at g{groups} and {rows} rows is served by the form its full-rotary twin takes"
+        );
+        let full_rotary = attention_rows_op(9, groups, 256, 512, rows, SLIDING_LOWER);
+        assert_eq!(chosen(relaxed_form(&full_rotary)), expected, "the full-rotary twin at g{groups} and {rows} rows");
+    }
+    let mut ragged = attention_rows_op(12, 8, 256, 512, 12, SLIDING_LOWER);
+    set_rotary_dim(&mut ragged, 72);
+    assert_eq!(
+        chosen(relaxed_form(&ragged)),
+        Chosen::Refused,
+        "a rotary width that is not whole 16-wide planes has no MMA form"
+    );
+}
+
+#[test]
 fn shapes_the_tile_cannot_serve_are_refused_rather_than_run_scalar() {
     let mut misfits: Vec<(&str, BoundOp)> = Vec::new();
 
     let mut unequal = sliding_op(512, 5);
     set_new_key_rows(&mut unequal, 4);
     misfits.push(("query rows differ from new key rows", unequal));
-
-    let mut partial_rotary = attention_rows_op(12, 8, 256, 512, 5, SLIDING_LOWER);
-    set_rotary_dim(&mut partial_rotary, 128);
-    misfits.push(("a partial-rotary head", partial_rotary));
 
     misfits.push((
         "a head_dim whose half is not a whole MMA depth",
@@ -243,7 +271,7 @@ fn shapes_the_tile_cannot_serve_are_refused_rather_than_run_scalar() {
     for (label, op) in misfits {
         assert_eq!(chosen(relaxed_form(&op)), Chosen::Refused, "{label}");
     }
-    assert_eq!(cells, 6, "every misfit must have been classified");
+    assert_eq!(cells, 5, "every misfit must have been classified");
     let doubled = attention_rows_op(9, 4, 256, 512, 9, SLIDING_LOWER);
     assert!(
         matches!(
@@ -1951,7 +1979,8 @@ fn the_two_settings_differ_only_by_the_operand_type_and_the_narrowing_overloads(
         let op = attention_rows_op(9, groups, head_dim, 512, 971, SLIDING_LOWER);
         let float_helper = crate::render::render_fragments(&super::dialect::Msl, cached_attention_row_tiled::SHARED_K_FLOAT_HELPER).unwrap();
         let half_helper = crate::render::render_fragments(&super::dialect::Msl, cached_attention_row_tiled::HALF_OPERAND_HELPERS).unwrap();
-        let float_source = rendered_with_operands(&op, false).replace(&float_helper, "");
+        let float_source = rendered_with_operands(&op, false)
+            .replace(&float_helper, "");
         let half_source = rendered_with_operands(&op, true);
         assert!(half_source.contains(&half_helper));
         let restored = half_source

@@ -21,13 +21,14 @@
 ))]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+use omega::CachedAttentionForm;
+use proxima_numeric::NumericPolicy;
 use proxima_tensor::{BoundOpKind, bind};
-use proxima_numeric::{NumericPolicy};
 
 mod support;
 use support::{
     as_named_blocks, evaluate_gpu_oracle, production_numeric_policy,
-    qwen35_partial_rotary_forward_fixture,
+    qwen35_partial_rotary_forward_fixture, qwen35_partial_rotary_forward_fixture_with_group,
 };
 
 /// Shared body: binds the fixture, asserts the fusion actually carries the
@@ -134,4 +135,85 @@ fn five_hundred_twelve_keys_holds_partial_rotary_parity_past_the_split_knee() {
 #[test]
 fn forty_keys_holds_partial_rotary_parity_under_bit_exact() {
     assert_partial_rotary_parity_at(40, 37, NumericPolicy::default());
+}
+
+/// The MMA form a partial-rotary cell must take: the decode split below the row-tiled tile, the
+/// row-tiled form from it up.
+#[derive(Clone, Copy, Debug)]
+enum Form {
+    DecodeSplit,
+    RowTiled,
+}
+
+fn form_matches(form: Option<CachedAttentionForm>, expected: Form) -> bool {
+    matches!(
+        (form, expected),
+        (Some(CachedAttentionForm::TwoRangeDecodeSplit { .. }), Form::DecodeSplit)
+            | (Some(CachedAttentionForm::TwoRangeRowTiled { .. }), Form::RowTiled)
+    )
+}
+
+/// Binds the qwen35 partial-rotary program (kv_heads 2, `group` query heads per kv head, head 256, rotary 64) at `rows`
+/// new rows over a cache of `cached_extent` rows of which `cached_len` are live, asserts the lowered fused op takes
+/// `expected`, then compares Metal against the CPU oracle over every root and reports the worst absolute error.
+fn assert_form_and_parity(rows: u64, group: u32, cached_extent: u64, cached_len: u64, expected: Form) {
+    let policy = production_numeric_policy();
+    let (program, symbols, roots, owned) =
+        qwen35_partial_rotary_forward_fixture_with_group(rows, cached_extent, cached_len, group);
+    let named = as_named_blocks(&owned);
+    let cell = format!("rows={rows} group={group} extent={cached_extent} live={cached_len}");
+
+    let shapes = proxima_tensor::infer(&program, &symbols).expect("the partial-rotary fixture infers");
+    let mut bound = bind(&program, &shapes, &roots, policy).expect("the partial-rotary fixture binds");
+    omega::lower(&mut bound, policy, &omega::msl::executes());
+    let forms: Vec<_> = bound
+        .iter()
+        .filter(|op| matches!(op.kind, BoundOpKind::CachedAttention { .. }))
+        .map(|op| op.attention_form)
+        .collect();
+    assert_eq!(forms.len(), 1, "{cell}: one fused attention op, got {forms:?}");
+    assert!(form_matches(forms[0], expected), "{cell}: expected {expected:?}, lowered {:?}", forms[0]);
+
+    let cpu = evaluate_gpu_oracle(&program, &symbols, &named, &roots);
+    let plan = omega::plan_named(&program, &symbols, &named, &roots, policy)
+        .expect("metal plans the partial-rotary program: a refusal is a missing MMA fit");
+    let metal = omega::execute_plan_named(&plan, &named).expect("metal runs the partial-rotary program");
+
+    let (expected_root, actual_root) = (cpu.root(), metal.root());
+    assert!(!expected_root.is_empty(), "{cell}: an empty root compares nothing");
+    assert_eq!(actual_root.len(), expected_root.len(), "{cell}");
+    let magnitude = expected_root.iter().map(|value| value.abs()).fold(0.0f32, f32::max);
+    let max_abs = expected_root
+        .iter()
+        .zip(actual_root.iter())
+        .map(|(want, got)| (want - got).abs())
+        .fold(0.0f32, f32::max);
+    eprintln!("partial-rotary form parity: {cell} form={:?} max_abs_err={max_abs} magnitude={magnitude}", forms[0]);
+    assert!(magnitude > 0.0, "{cell}: an all-zero root compares nothing");
+    assert!(max_abs / magnitude < 1e-4, "{cell}: max_abs_err={max_abs} magnitude={magnitude}");
+}
+
+#[test]
+fn a_single_decode_row_at_four_groups_takes_the_decode_split_with_a_pass_plane() {
+    assert_form_and_parity(1, 4, 40, 37, Form::DecodeSplit);
+}
+
+#[test]
+fn a_single_decode_row_at_eight_groups_takes_the_decode_split_with_a_pass_plane() {
+    assert_form_and_parity(1, 8, 40, 37, Form::DecodeSplit);
+}
+
+#[test]
+fn a_twelve_row_prefill_at_eight_groups_takes_the_row_tiled_form_with_a_pass_plane() {
+    assert_form_and_parity(12, 8, 40, 37, Form::RowTiled);
+}
+
+#[test]
+fn a_twelve_row_prefill_at_four_groups_takes_the_row_tiled_form_with_a_pass_plane() {
+    assert_form_and_parity(12, 4, 40, 37, Form::RowTiled);
+}
+
+#[test]
+fn a_prefill_past_the_split_knee_takes_the_row_tiled_form_with_a_pass_plane() {
+    assert_form_and_parity(33, 8, 512, 500, Form::RowTiled);
 }

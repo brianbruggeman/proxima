@@ -42,6 +42,7 @@ pub(super) fn render_cached_attention_decode_split(
         kv_heads,
         query_groups,
         head_dim,
+        rotary_dim,
         scale,
         cached_lower_inclusive,
         new_upper_inclusive,
@@ -58,6 +59,13 @@ pub(super) fn render_cached_attention_decode_split(
         });
     };
     let whole = *planes == ScorePlanes::Whole;
+    let pass_present = rotary_dim < head_dim;
+    let pass_dim = head_dim.saturating_sub(*rotary_dim);
+    if whole && pass_present {
+        return Err(EmitError::CachedAttentionWholePlanesNotSupported {
+            node: resolved.node,
+        });
+    }
     if whole && (cached_key_codec.is_some() || cached_kv_codec.is_some()) {
         return Err(EmitError::CachedAttentionKvCodecNotSupported {
             node: resolved.node,
@@ -108,10 +116,10 @@ pub(super) fn render_cached_attention_decode_split(
     let (key_store, key_helper, key_blocks_per_head, key_block_bytes) = match key_block {
         Some(layout) => {
             let elements = u64::from(layout.elements);
-            if (*head_dim / 2) % elements != 0 {
+            if (*rotary_dim / 2) % elements != 0 {
                 return Err(EmitError::CachedAttentionKvCodecNotSupported {
                     node: resolved.node,
-                    reason: "a block K cache needs a plane row of head_dim / 2 elements to be whole blocks",
+                    reason: "a block K cache needs a plane row of rotary_dim / 2 elements to be whole blocks",
                 });
             }
             let Some((key_pointers, _, key_load, _)) = split.as_mut() else {
@@ -125,7 +133,7 @@ pub(super) fn render_cached_attention_decode_split(
             (
                 "uchar",
                 block_unpack_msl(layout, &block_helper_name("key", layout)),
-                ((*head_dim / 2) / elements).to_string(),
+                ((*rotary_dim / 2) / elements).to_string(),
                 layout.block_bytes.to_string(),
             )
         }
@@ -151,6 +159,7 @@ pub(super) fn render_cached_attention_decode_split(
             &format!("{PLAIN_KV_POINTERS}{POINTER_SEPARATOR}"),
             PLAIN_KEY_LOAD,
             PLAIN_VALUE_LOAD,
+            PASS_MIXED_SOURCE,
         ),
         Some((key_pointers, value_pointers, key_load, value_load)) => {
             let generic_pointers = [
@@ -166,6 +175,7 @@ pub(super) fn render_cached_attention_decode_split(
                 &generic_pointers,
                 &branchy_load(key_load),
                 &branchy_load(value_load),
+                PASS_MIXED_SOURCE,
             );
             let cached_loop = batch_loop(
                 CACHED_ONLY_BATCH_CONDITION,
@@ -173,6 +183,7 @@ pub(super) fn render_cached_attention_decode_split(
                 &[key_pointers.0, value_pointers.0].join(POINTER_SEPARATOR),
                 key_load.0,
                 value_load.0,
+                "pass_cached_key",
             );
             let new_loop = batch_loop(
                 "batch_start < num_local_keys",
@@ -180,29 +191,54 @@ pub(super) fn render_cached_attention_decode_split(
                 &[key_pointers.1, value_pointers.1].join(POINTER_SEPARATOR),
                 key_load.1,
                 value_load.1,
+                "pass_new_key",
             );
             format!("{cached_loop}{mixed_loop}{new_loop}")
         }
     };
     // a sink operand follows the ninth in operand order, so it takes buffer 9 and pushes `out` and
     // the uniforms up one; without one every token below renders the pre-sink text byte for byte
+    // the pass triple follows the ninth operand and precedes the sink, so each buffer after it moves up three
+    let pass_shift = if pass_present { 3 } else { 0 };
     let (sink_param, sink_merge, sink_scale, out_buffer, uniforms_buffer) =
         match (*attention_sink, whole) {
-            (true, _) => (SINK_PARAM, SINK_MERGE, SINK_SCALE, "10", "11"),
-            (false, false) => ("", "", "", "9", "10"),
-            (false, true) => ("", "", "", "8", "9"),
+            (true, _) => (
+                format!("device const @T@* in9 [[buffer({})]], ", 9 + pass_shift),
+                SINK_MERGE,
+                SINK_SCALE,
+                10 + pass_shift,
+                11 + pass_shift,
+            ),
+            (false, false) => (String::new(), "", "", 9 + pass_shift, 10 + pass_shift),
+            (false, true) => (String::new(), "", "", 8, 9),
         };
+    let pass_param = if pass_present {
+        "device const @T@* pass_query [[buffer(9)]], device const @T@* pass_cached_key [[buffer(10)]], device const @T@* pass_new_key [[buffer(11)]], ".to_string()
+    } else {
+        String::new()
+    };
     let plane = if whole { WHOLE_PLANE } else { PAIRED_PLANE };
+    let (plane_width, plane_base, value_base) = if pass_present {
+        let width = *rotary_dim / 2;
+        (width.to_string(), rotary_dim.to_string(), format!("(kbase / {width}) * head_dim"))
+    } else {
+        (plane.width.to_string(), "head_dim".to_string(), plane.value_base.to_string())
+    };
     let substitutions = [
         ("@CACHED_ROWS_PARAM@", plane.cached_rows_param.to_string()),
         ("@CACHED_ROWS_INIT@", plane.cached_rows_init.to_string()),
-        ("@PLANE_WIDTH@", plane.width.to_string()),
+        ("@PLANE_WIDTH@", plane_width),
+        ("@PLANE_BASE@", plane_base),
         ("@PLANE_VECTOR_DIV@", plane.vector_div.to_string()),
-        ("@VALUE_BASE@", plane.value_base.to_string()),
+        ("@VALUE_BASE@", value_base),
+        ("@PASS_PARAM@", pass_param),
+        ("@PASS_DIM@", pass_dim.to_string()),
         (ODD_GUARD_TOKEN, String::new()),
         (ODD_OPEN_TOKEN, String::new()),
         (ODD_CLOSE_TOKEN, String::new()),
-        ("@SINK_PARAM@", sink_param.to_string()),
+        (PASS_OPEN_TOKEN, String::new()),
+        (PASS_CLOSE_TOKEN, String::new()),
+        ("@SINK_PARAM@", sink_param),
         ("@SINK_MERGE@", sink_merge.to_string()),
         ("@SINK_SCALE@", sink_scale.to_string()),
         ("@OUT_BUFFER@", out_buffer.to_string()),
@@ -252,6 +288,9 @@ pub(super) fn render_cached_attention_decode_split(
     if whole {
         body = without_odd_plane(&body);
     }
+    if !pass_present {
+        body = without_pass_plane(&body);
+    }
     for (token, value) in &substitutions {
         body = body.replace(token, value);
     }
@@ -286,9 +325,27 @@ const WHOLE_PLANE: PlaneText = PlaneText {
     value_base: "kbase",
 };
 
+const PASS_OPEN_TOKEN: &str = "@PASS_OPEN@";
+const PASS_CLOSE_TOKEN: &str = "@PASS_CLOSE@";
 const ODD_GUARD_TOKEN: &str = "@ODD_GUARD@";
 const ODD_OPEN_TOKEN: &str = "@ODD_OPEN@";
 const ODD_CLOSE_TOKEN: &str = "@ODD_CLOSE@";
+
+/// The kernel text for an op with no pass plane: each span between `@PASS_OPEN@` and `@PASS_CLOSE@` reads or declares
+/// the pass plane, so it is removed and the text is the pre-pass text byte for byte. A pass plane replaces the markers with
+/// nothing.
+fn without_pass_plane(template: &str) -> String {
+    let mut text = String::with_capacity(template.len());
+    let mut rest = template;
+    while let Some((before, after_open)) = rest.split_once(PASS_OPEN_TOKEN) {
+        text.push_str(before);
+        rest = after_open
+            .split_once(PASS_CLOSE_TOKEN)
+            .map_or("", |(_, after_close)| after_close);
+    }
+    text.push_str(rest);
+    text
+}
 
 /// The kernel text for one whole plane: each line guarded by `@ODD_GUARD@` and each span between
 /// `@ODD_OPEN@` and `@ODD_CLOSE@` reads or declares the odd half plane, so they are removed and the
@@ -362,6 +419,9 @@ const GENERIC_STEP_SETUP: &str = "@INDEX@ local_index = batch_start + (@INDEX@)s
 /// the cached-only loop takes the first alone.
 type Parts = (&'static str, &'static str);
 
+// the pass plane is stored per side like the rotary planes: the cached range in one buffer, the new range in another
+const PASS_MIXED_SOURCE: &str = "(cached ? pass_cached_key : pass_new_key)";
+
 const POINTER_SEPARATOR: &str = "\n                ";
 
 fn batch_loop(
@@ -370,6 +430,7 @@ fn batch_loop(
     pointers: &str,
     key_load: &str,
     value_load: &str,
+    pass_source: &str,
 ) -> String {
     BATCH_LOOP
         .replace("@BATCH_CONDITION@", condition)
@@ -379,6 +440,7 @@ fn batch_loop(
         )
         .replace("@KEY_LOAD@", key_load)
         .replace("@VALUE_LOAD@", value_load)
+        .replace("@PASS_SOURCE@", pass_source)
 }
 
 fn branchy_load((cached, new): Parts) -> String {
@@ -406,8 +468,8 @@ const SCALAR_KEY_POINTERS: Parts = (
 );
 
 const SCALAR_VALUE_POINTERS: Parts = (
-    "device const @KV@4* v4_cached = (device const @KV@4*)(in6 + kbase * 2);",
-    "device const @T@4* v4_new = (device const @T@4*)(in7 + kbase * 2);",
+    "device const @KV@4* v4_cached = (device const @KV@4*)(in6 + @VALUE_BASE@);",
+    "device const @T@4* v4_new = (device const @T@4*)(in7 + @VALUE_BASE@);",
 );
 
 // a block cache is addressed in whole blocks: row `key` of head `kv_head` starts at block
@@ -426,7 +488,7 @@ const BLOCK_KEY_LOAD: Parts = (
 
 const BLOCK_VALUE_POINTERS: Parts = (
     "device const uchar* v_cached = in6 + (((long)key * (long)kv_heads + (long)kv_head) * @VALUE_BLOCKS_PER_HEAD@L) * @VALUE_BLOCK_BYTES@L;",
-    "device const @T@4* v4_new = (device const @T@4*)(in7 + kbase * 2);",
+    "device const @T@4* v4_new = (device const @T@4*)(in7 + @VALUE_BASE@);",
 );
 
 const BLOCK_VALUE_LOAD: Parts = (
@@ -454,8 +516,6 @@ const SCALAR_KEY_LOAD: Parts = (
 
 const SCALAR_VALUE_LOAD: Parts = ("value_row[step][slot] = @SCALAR_LOAD@(v4_cached[index]);", NEW_VALUE_LOAD);
 
-const SINK_PARAM: &str = "device const @T@* in9 [[buffer(9)]], ";
-
 // the sink is one more key of zero value: it joins this split's maximum and its exp(sink - maximum) joins the sum, once per
 // query head (split 0), so the cross-split merge sees it as part of that split's partial. llama.cpp's flash_attn_ext_vec
 // reduce does the same with `sinks` on its first workgroup.
@@ -476,14 +536,15 @@ const DECODE_SPLIT_KERNEL: &str = r#"struct Uniforms { long total_elements; long
 
 #define OMEGA_UNROLL _Pragma("clang loop unroll(full)")
 
-kernel void @ENTRY@(device const @T@* in0 [[buffer(0)]], device const @T@* in1 [[buffer(1)]], device const @KEY_STORE@* in2 [[buffer(2)]], device const @KEY_STORE@* in3 [[buffer(3)]], device const @T@* in4 [[buffer(4)]], device const @T@* in5 [[buffer(5)]], device const @KV@* in6 [[buffer(6)]], device const @T@* in7 [[buffer(7)]], @CACHED_ROWS_PARAM@@SINK_PARAM@device @T@* out [[buffer(@OUT_BUFFER@)]], constant Uniforms& u [[buffer(@UNIFORMS_BUFFER@)]], uint tgid [[threadgroup_position_in_grid]], ushort lane [[thread_index_in_simdgroup]], ushort simdgroup_slot [[simdgroup_index_in_threadgroup]]) {
+kernel void @ENTRY@(device const @T@* in0 [[buffer(0)]], device const @T@* in1 [[buffer(1)]], device const @KEY_STORE@* in2 [[buffer(2)]], device const @KEY_STORE@* in3 [[buffer(3)]], device const @T@* in4 [[buffer(4)]], device const @T@* in5 [[buffer(5)]], device const @KV@* in6 [[buffer(6)]], device const @T@* in7 [[buffer(7)]], @CACHED_ROWS_PARAM@@PASS_PARAM@@SINK_PARAM@device @T@* out [[buffer(@OUT_BUFFER@)]], constant Uniforms& u [[buffer(@UNIFORMS_BUFFER@)]], uint tgid [[threadgroup_position_in_grid]], ushort lane [[thread_index_in_simdgroup]], ushort simdgroup_slot [[simdgroup_index_in_threadgroup]]) {
     @INDEX@ splits = (@INDEX@)u.splits;
     if ((@INDEX@)tgid >= (@INDEX@)u.total_elements * splits) { return; }
     constexpr @INDEX@ kv_heads = @KV_HEADS@; constexpr @INDEX@ query_groups = @QUERY_GROUPS@; constexpr @INDEX@ head_dim = @HEAD_DIM@; constexpr float scale = @SCALE@; constexpr @INDEX@ cached_lower = @CACHED_LOWER@; constexpr @INDEX@ new_upper = @NEW_UPPER@; constexpr @INDEX@ new_key_rows = @NEW_KEY_ROWS@; constexpr @INDEX@ cap = @CAP@;
     constexpr short lanes_per_key = @LANES_PER_KEY@; constexpr short keys_in_flight = 32 / lanes_per_key; constexpr short batch = @KEYS_PER_BATCH@;
-    constexpr short plane_vectors = head_dim / @PLANE_VECTOR_DIV@; constexpr short row_vectors = head_dim / 4;
+    constexpr short plane_vectors = @PLANE_BASE@ / @PLANE_VECTOR_DIV@; constexpr short row_vectors = head_dim / 4;
     constexpr short plane_slots = (plane_vectors + lanes_per_key - 1) / lanes_per_key; constexpr short row_slots = (row_vectors + lanes_per_key - 1) / lanes_per_key;
-    @CACHED_ROWS_INIT@
+@PASS_OPEN@    constexpr @INDEX@ pass_dim = @PASS_DIM@@L@; constexpr short pass_vectors = @PASS_DIM@ / 4; constexpr short pass_slots = (pass_vectors + lanes_per_key - 1) / lanes_per_key;
+@PASS_CLOSE@    @CACHED_ROWS_INIT@
     @INDEX@ chunks = (@INDEX@)u.context_chunks;
     @INDEX@ chunk = (@INDEX@)simdgroup_slot;
     @INDEX@ split = (@INDEX@)tgid % splits;
@@ -512,7 +573,13 @@ kernel void @ENTRY@(device const @T@* in0 [[buffer(0)]], device const @T@* in1 [
             query_real[slot] = float4(0.0f);@ODD_OPEN@ query_imag[slot] = float4(0.0f);@ODD_CLOSE@
             if (index < plane_vectors) { query_real[slot] = float4(qr4[index]);@ODD_OPEN@ query_imag[slot] = float4(qi4[index]);@ODD_CLOSE@ }
         }
-        @INDEX@ slice_start = lo + chunk;
+@PASS_OPEN@        device const @T@4* qp4 = (device const @T@4*)(pass_query + query_index * pass_dim);
+        float4 query_pass[pass_slots];
+        OMEGA_UNROLL for (short slot = 0; slot < pass_slots; slot++) {
+            short index = tx + slot * lanes_per_key;
+            query_pass[slot] = (index < pass_vectors) ? float4(qp4[index]) : float4(0.0f);
+        }
+@PASS_CLOSE@        @INDEX@ slice_start = lo + chunk;
         @INDEX@ num_local_keys = (slice_start < hi) ? ((hi - 1@L@ - slice_start) / chunks) + 1@L@ : 0@L@;
         @INDEX@ batch_start = 0@L@;
         @BATCH_LOOPS@
@@ -521,9 +588,16 @@ kernel void @ENTRY@(device const @T@* in0 [[buffer(0)]], device const @T@* in1 [
 const BATCH_LOOP: &str = r#"        for (; @BATCH_CONDITION@; batch_start += (@INDEX@)batch * (@INDEX@)keys_in_flight) {
             float4 key_real[batch][plane_slots];@ODD_OPEN@ float4 key_imag[batch][plane_slots];@ODD_CLOSE@ float4 value_row[batch][row_slots];
             bool valid[batch];
-            OMEGA_UNROLL for (short step = 0; step < batch; step++) {
+@PASS_OPEN@            float4 key_pass[batch][pass_slots];
+@PASS_CLOSE@            OMEGA_UNROLL for (short step = 0; step < batch; step++) {
                 @STEP_SETUP@
-                OMEGA_UNROLL for (short slot = 0; slot < plane_slots; slot++) {
+@PASS_OPEN@                device const @T@4* pass_key_row = (device const @T@4*)(@PASS_SOURCE@ + (kbase / (@PLANE_WIDTH@)) * pass_dim);
+                OMEGA_UNROLL for (short slot = 0; slot < pass_slots; slot++) {
+                    short index = tx + slot * lanes_per_key;
+                    key_pass[step][slot] = float4(0.0f);
+                    if (live && index < pass_vectors) { key_pass[step][slot] = float4(pass_key_row[index]); }
+                }
+@PASS_CLOSE@                OMEGA_UNROLL for (short slot = 0; slot < plane_slots; slot++) {
                     short index = tx + slot * lanes_per_key;
                     key_real[step][slot] = float4(0.0f);@ODD_OPEN@ key_imag[step][slot] = float4(0.0f);@ODD_CLOSE@
                     if (live && index < plane_vectors) { @KEY_LOAD@ }
@@ -541,7 +615,10 @@ const BATCH_LOOP: &str = r#"        for (; @BATCH_CONDITION@; batch_start += (@I
                     partial_score += dot(key_real[step][slot], query_real[slot]);
                     partial_score += dot(key_imag[step][slot], query_imag[slot]);@ODD_GUARD@
                 }
-                if (16 < lanes_per_key) { partial_score += simd_shuffle_xor(partial_score, (ushort)16); }
+@PASS_OPEN@                OMEGA_UNROLL for (short slot = 0; slot < pass_slots; slot++) {
+                    partial_score += dot(key_pass[step][slot], query_pass[slot]);
+                }
+@PASS_CLOSE@                if (16 < lanes_per_key) { partial_score += simd_shuffle_xor(partial_score, (ushort)16); }
                 if (8 < lanes_per_key) { partial_score += simd_shuffle_xor(partial_score, (ushort)8); }
                 if (4 < lanes_per_key) { partial_score += simd_shuffle_xor(partial_score, (ushort)4); }
                 if (2 < lanes_per_key) { partial_score += simd_shuffle_xor(partial_score, (ushort)2); }

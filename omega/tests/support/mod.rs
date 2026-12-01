@@ -395,11 +395,23 @@ pub fn evaluate_gpu_oracle(
 /// KV-capacity-bucket width; `cached_len` is the REAL runtime length fed as
 /// the fused op's own ninth operand, always `<= cached_extent`.
 #[cfg(feature = "cached-attention-streaming")]
-#[allow(clippy::too_many_lines)]
 pub fn qwen35_partial_rotary_forward_fixture(
     new_count: u64,
     cached_extent: u64,
     cached_len: u64,
+) -> RealForwardFixture {
+    qwen35_partial_rotary_forward_fixture_with_group(new_count, cached_extent, cached_len, 8)
+}
+
+/// [`qwen35_partial_rotary_forward_fixture`] at `group` query heads per kv head: the same two kv heads, head width
+/// 256 and rotary width 64, so the g4 and g8 partial-rotary shapes bind from one program.
+#[cfg(feature = "cached-attention-streaming")]
+#[allow(clippy::too_many_lines)]
+pub fn qwen35_partial_rotary_forward_fixture_with_group(
+    new_count: u64,
+    cached_extent: u64,
+    cached_len: u64,
+    group: u32,
 ) -> RealForwardFixture {
     use proxima_tensor::spec::{
         append_gated_attention_only_with_taps, causal_mask, input_leaf, count_constant, scalar_constant,
@@ -408,7 +420,6 @@ pub fn qwen35_partial_rotary_forward_fixture(
     use proxima_numeric::{DType};
 
     const KV_HEADS: u32 = 2;
-    const GROUP: u32 = 8;
     const ATTN_HEAD_DIM: u32 = 256;
     const ROTARY_DIM: u32 = 64;
     const PASS_DIM: u32 = ATTN_HEAD_DIM - ROTARY_DIM;
@@ -447,7 +458,7 @@ pub fn qwen35_partial_rotary_forward_fixture(
         &mut program,
         Op::Constant {
             dtype: DType::FLOAT32,
-            shape: vec![Extent::Static(KV_HEADS), Extent::Static(GROUP)],
+            shape: vec![Extent::Static(KV_HEADS), Extent::Static(group)],
             value: 1.0,
         },
     );
@@ -473,7 +484,7 @@ pub fn qwen35_partial_rotary_forward_fixture(
         DType::FLOAT32,
         vec![
             Extent::Static(EMBEDDING),
-            Extent::Static(KV_HEADS * GROUP),
+            Extent::Static(KV_HEADS * group),
             Extent::Static(2 * ATTN_HEAD_DIM),
         ],
         "wq_gate",
@@ -490,7 +501,7 @@ pub fn qwen35_partial_rotary_forward_fixture(
         DType::FLOAT32,
         vec![
             Extent::Static(KV_HEADS),
-            Extent::Static(GROUP),
+            Extent::Static(group),
             Extent::Static(ATTN_HEAD_DIM),
             Extent::Static(EMBEDDING),
         ],
@@ -544,7 +555,7 @@ pub fn qwen35_partial_rotary_forward_fixture(
         group_ones,
         is_future,
         cached_len_node,
-        GROUP,
+        group,
         None,
         ROTARY_DIM,
         ATTN_HEAD_DIM,
