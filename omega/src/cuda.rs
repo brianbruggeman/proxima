@@ -4534,6 +4534,8 @@ pub(crate) fn emitted_mask_argument(source: &str) -> &str {
 #[cfg(test)]
 mod device_scalar_tests;
 #[cfg(test)]
+mod leaf_golden_tests;
+#[cfg(test)]
 mod reduce_golden_tests;
 
 #[cfg(test)]

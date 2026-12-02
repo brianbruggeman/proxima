@@ -137,6 +137,8 @@ mod layout_text_tests;
 mod fixture_format;
 #[cfg(test)]
 mod reduce_golden_cases_tests;
+#[cfg(test)]
+mod leaf_golden_cases_tests;
 #[cfg(all(test, feature = "std", feature = "cached-attention-streaming"))]
 // a failed unwrap or expect in a differential test is the test's own failure report
 #[allow(clippy::unwrap_used, clippy::expect_used)]

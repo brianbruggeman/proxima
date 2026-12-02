@@ -299,6 +299,8 @@ mod layout_render_identity_tests;
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod layout_render_tests;
 #[cfg(test)]
+mod leaf_golden_tests;
+#[cfg(test)]
 mod reduce_golden_tests;
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]

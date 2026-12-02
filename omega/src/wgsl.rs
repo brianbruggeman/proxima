@@ -1496,6 +1496,7 @@ mod tests {
     use crate::fixture_format::reading_packed;
 
     mod elementwise_golden;
+    mod leaf_golden;
     mod reduce_golden;
 
     #[test]
