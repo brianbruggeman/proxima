@@ -5735,7 +5735,7 @@ mod tests {
         assert_eq!(kernels, vec![fresh]);
     }
 
-    fn matmul_reduce_op(rows: u32, cols: u32, reduce_op: ScalarOp) -> BoundOp {
+    pub(super) fn matmul_reduce_op(rows: u32, cols: u32, reduce_op: ScalarOp) -> BoundOp {
         let mut program = Vec::new();
         let lhs = append(
             &mut program,
@@ -6648,7 +6648,7 @@ mod tests {
     /// `Σ_k table[ids[s], k]` over iteration space `(s, k)`. With
     /// `index_depends_on_reduction` the index also varies with `k`, so its
     /// stride on the reduction dim is nonzero and the reduce must stay serial.
-    fn gathered_reduce_op(
+    pub(super) fn gathered_reduce_op(
         vocab: u32,
         width: u32,
         seq: u32,

@@ -7,8 +7,9 @@
 use proxima_numeric::{NumericFormat, NumericPolicy};
 use proxima_tensor::{BoundOp, ScalarOp};
 
-use super::tests::elementwise_tanh_op;
+use super::tests::{elementwise_tanh_op, gathered_reduce_op, matmul_reduce_op};
 use super::*;
+use crate::fixture_format::reading_packed;
 use crate::reduce_golden_cases_tests::{
     ROWS, WIDE_FOLD, assert_golden, dense_product_reduce, gathered_row_sum, last_axis_reduce,
     middle_axis_sum, packed_weight_product, prefix_scan, row_sum_with_bias_epilogue,
@@ -109,4 +110,29 @@ fn cuda_reduce_kernel_text_is_pinned_for_gathered_operand() {
     let dtype = elementwise_tanh_op(1).dtype;
     let bound = gathered_row_sum(dtype, 50_000, SMALL_FOLD, ROWS);
     pin("gathered_operand", &bound, NumericPolicy::default());
+}
+
+fn pin_lean_fold(name: &str, bound: &BoundOp) {
+    pin(name, bound, NumericPolicy::llama_relaxed());
+}
+
+#[test]
+fn cuda_reduce_kernel_text_is_pinned_for_q8_0_gathered_lean_fold() {
+    let bound = gathered_reduce_op(16, 64, 4, false);
+    let bound = reading_packed(bound.clone(), bound.operands()[0].0, Codec::Q8_0);
+    pin_lean_fold("lean_fold_q8_0_gathered", &bound);
+}
+
+#[test]
+fn cuda_reduce_kernel_text_is_pinned_for_q6k_gathered_lean_fold() {
+    let bound = gathered_reduce_op(16, 64, 4, false);
+    let bound = reading_packed(bound.clone(), bound.operands()[0].0, Codec::Q6K);
+    pin_lean_fold("lean_fold_q6k_gathered", &bound);
+}
+
+#[test]
+fn cuda_reduce_kernel_text_is_pinned_for_q8_0_ungathered_lean_fold() {
+    let bound = matmul_reduce_op(4, 256, ScalarOp::Add);
+    let bound = reading_packed(bound.clone(), bound.operands()[0].0, Codec::Q8_0);
+    pin_lean_fold("lean_fold_q8_0_ungathered", &bound);
 }
