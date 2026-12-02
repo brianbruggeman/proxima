@@ -15495,17 +15495,24 @@ fn packed_gather_hand_program(count: u32, dtype: DType) -> (Vec<Op>, [NodeId; 4]
     (program, [table, indices, gathered, scaled])
 }
 
+fn packed_gather_hand_fixture(count: u32) -> (Vec<Op>, [NodeId; 4], [u8; 68]) {
+    let (program, nodes) = packed_gather_hand_program(count, DType::UINT8);
+    (program, nodes, packed_gather_hand_bytes())
+}
+
+fn packed_block_over(bytes: &[u8]) -> QuantizedBlock<'_> {
+    QuantizedBlock::Packed {
+        codec: Codec::Q8_0,
+        bytes,
+    }
+}
+
 #[proxima::test]
 #[case::one_row(1)]
 #[case::two_rows(2)]
 async fn packed_gather_preserves_scaled_rows(#[case] count: u32) {
-    let (program, [table, indices, gathered, scaled]) =
-        packed_gather_hand_program(count, DType::UINT8);
-    let bytes = packed_gather_hand_bytes();
-    let packed = QuantizedBlock::Packed {
-        codec: Codec::Q8_0,
-        bytes: &bytes,
-    };
+    let (program, [table, indices, gathered, scaled], bytes) = packed_gather_hand_fixture(count);
+    let packed = packed_block_over(&bytes);
     let selected = [1.0, 0.0];
     let selected = &selected[..count as usize];
     let weights = BTreeMap::from([(table, packed)]);
@@ -15940,17 +15947,14 @@ fn requested_expert_stack_output_is_dequantized_through_an_expert_source() {
 /// A packed weight declared contraction-axis first (`[k, n]`) over bytes
 /// that are physically `n` rows of `k`: its non-primary elementwise reader
 /// gets a row shape, and the arena plan must dequantize it transposed.
-#[test]
-fn arena_materializes_a_transposed_packed_operand_by_row_shape() {
-    const K: usize = 32;
-    const N: usize = 3;
+fn transposed_packed_program(k: u32, n: u32) -> (Vec<Op>, [NodeId; 3]) {
     let mut program = Vec::new();
     let weight = block(
         &mut program,
         DType::UINT8,
-        &[Extent::Static(K as u32), Extent::Static(N as u32)],
+        &[Extent::Static(k), Extent::Static(n)],
     );
-    let activation = f32_block(&mut program, &[Extent::Static(K as u32)]);
+    let activation = f32_block(&mut program, &[Extent::Static(k)]);
     let product = append_elementwise(
         &mut program,
         DType::FLOAT32,
@@ -15973,6 +15977,14 @@ fn arena_materializes_a_transposed_packed_operand_by_row_shape() {
             *slot = Some(String::from(name));
         }
     }
+    (program, [weight, product, sum])
+}
+
+#[test]
+fn arena_materializes_a_transposed_packed_operand_by_row_shape() {
+    const K: usize = 32;
+    const N: usize = 3;
+    let (program, [weight, product, sum]) = transposed_packed_program(K as u32, N as u32);
 
     let rows: Vec<f32> = random_vec(53, N * K)
         .into_iter()
@@ -16038,6 +16050,107 @@ fn arena_materializes_a_transposed_packed_operand_by_row_shape() {
             "contraction {actual} vs scalar {expected}"
         );
     }
+}
+
+/// What `build_static_arena_with_packed` binds against what the step path binds, over the same blocks.
+fn packed_arena_and_step_binds(
+    program: &[Op],
+    blocks: &[QuantizedBlock<'_>],
+    outputs: &[NodeId],
+) -> (Vec<BoundOp>, Vec<BoundOp>) {
+    let weights: BTreeMap<NodeId, QuantizedBlock<'_>> = block_node_ids(program)
+        .into_iter()
+        .zip(blocks.iter().copied())
+        .filter(|(_, block)| block.format().is_some())
+        .collect();
+    assert!(!weights.is_empty(), "no packed leaf was compared");
+    let shapes = shape::infer(program, &[]).expect("the packed fixture infers");
+    let arena = bind::bind_with_leaf_formats(
+        program,
+        &shapes,
+        outputs,
+        &bind::LeafFormats::from_block_map(&weights),
+        NumericPolicy::bit_exact(),
+    )
+    .expect("the arena's packed bind accepts the fixture");
+    let (step_shapes, planning, formats) = step_bind_request(program, &[], blocks, outputs)
+        .expect("the step request derives for the fixture");
+    assert_eq!(
+        formats,
+        bind::LeafFormats::from_block_map(&weights),
+        "from_blocks and from_block_map stamp the same leaves"
+    );
+    let step = bind_step_ops(
+        program,
+        &step_shapes,
+        &planning,
+        arena_step_options(),
+        &formats,
+    )
+    .expect("the step bind accepts the fixture");
+    assert!(
+        !arena.is_empty() && !step.is_empty(),
+        "no bound op was compared"
+    );
+    (arena, step)
+}
+
+/// D2 of the step front's design: the step plans with the gather's own node as an output, the arena does not.
+#[proxima::test]
+#[case::one_row(1)]
+#[case::two_rows(2)]
+async fn the_packed_arena_fuses_a_gather_the_step_path_binds_as_its_own_op(#[case] count: u32) {
+    let (program, [table, _, gathered, scaled], bytes) = packed_gather_hand_fixture(count);
+    let selected = [1, 0];
+    let blocks = [
+        packed_block_over(&bytes),
+        QuantizedBlock::Int32(&selected[..count as usize]),
+    ];
+
+    let (arena, step) = packed_arena_and_step_binds(&program, &blocks, &[scaled]);
+
+    let nodes = |ops: &[BoundOp]| ops.iter().map(|bound| bound.node).collect::<Vec<_>>();
+    assert_eq!(nodes(&arena), [NodeId(3), scaled]);
+    assert_eq!(nodes(&step), [NodeId(3), gathered, scaled]);
+    assert_eq!(arena[0], step[0], "the broadcast scalar binds alike");
+    let reads =
+        |bound: &BoundOp, node: NodeId| bound.operands().iter().any(|(source, ..)| *source == node);
+    assert!(reads(&arena[1], table) && !reads(&arena[1], gathered));
+    assert!(reads(&step[1], table));
+    assert!(reads(&step[2], gathered) && !reads(&step[2], table));
+    assert_eq!(
+        arena[1].operand_formats().next(),
+        step[1].operand_formats().next()
+    );
+}
+
+/// D1 of the step front's design: only the step re-lays a packed weight's elementwise read as its rows.
+#[test]
+fn the_packed_arena_leaves_a_transposed_operand_layout_the_step_path_corrects() {
+    const K: usize = 32;
+    const N: usize = 3;
+    let (program, [_, product, sum]) = transposed_packed_program(K as u32, N as u32);
+    let rows: Vec<_> = random_vec(53, N * K)
+        .into_iter()
+        .map(|value| value * 4.0 - 2.0)
+        .collect();
+    let weight_bytes = q8_0_rows(&rows);
+    let activation = [1; K];
+    let blocks = [
+        packed_block_over(&weight_bytes),
+        QuantizedBlock::Int32(&activation),
+    ];
+
+    let (arena, step) = packed_arena_and_step_binds(&program, &blocks, &[product, sum]);
+
+    assert_eq!(arena.len(), step.len());
+    assert_eq!(arena[1], step[1], "the contraction binds alike");
+    let (arena_weight, step_weight) = (&arena[0].operands()[0], &step[0].operands()[0]);
+    assert_eq!(arena_weight.0, step_weight.0);
+    assert_eq!(arena_weight.3, step_weight.3, "both stamp the packed leaf");
+    assert_eq!(arena_weight.1.strides[..], [N as i64, 1]);
+    assert_eq!(step_weight.1.strides[..], [1, K as i64]);
+    assert_eq!(arena[0].operands()[1], step[0].operands()[1]);
 }
 
 /// The collapsed dispatch binds the fold's 2 operands, its 1 gather index
