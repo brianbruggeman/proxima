@@ -83,7 +83,7 @@ impl Program {
             .iter()
             .map(|(name, bytes)| WeightView {
                 name,
-                dtype: SourceDType::FLOAT32,
+                dtype: SourceDType::Float32,
                 bytes,
             })
             .collect()
@@ -334,7 +334,7 @@ fn mil_alloc_write_weight_100k_iterations_zero_allocations() {
         (0..ITERATIONS)
             .filter(|_| {
                 let mut blob = BlobWriter::new(&mut blob_bytes);
-                blob.write_weight(&source, SourceDType::FLOAT32).is_ok() && blob.finish().is_ok()
+                blob.write_weight(&source, SourceDType::Float32).is_ok() && blob.finish().is_ok()
             })
             .count()
     });
