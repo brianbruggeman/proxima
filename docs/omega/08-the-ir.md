@@ -105,7 +105,7 @@ Lowering reads a `BoundOp` and writes text in a target language. Two shared piec
 | target | type | impl |
 |---|---|---|
 | Metal | `Msl` | `omega/src/msl/dialect.rs:28` |
-| CUDA and HIP | `Cuda` | `omega/src/backend/cuda/dialect.rs:93` (one dialect; only the bfloat name differs, `:1-7`) |
+| CUDA and HIP | `Cuda` | `omega/src/backend/cuda/dialect.rs:94` (one dialect; only the bfloat name differs, `:1-7`) |
 | WGSL | `Wgsl` | `omega/src/backend/wgpu/dialect.rs:90` |
 
 The `Iota` and `Constant` leaf kernels leave the backends through `render::leaf` (`omega/src/render/leaf.rs:39`), which spells the kernel head, guard, one store and the end from `Dialect` alone; a constant's literal comes from `Dialect::float_literal` (`omega/src/render/dialect.rs:155`) and `Dialect::non_finite_literal` (`omega/src/render/dialect.rs:159`).
@@ -126,7 +126,7 @@ Not everything has reached that shape yet. The map of debt:
 
 | not yet a transform | where |
 |---|---|
-| each backend's own cooperative, tiled and staged reduce bodies, and CUDA's broadcast-epilogue serial write | `omega/src/msl/elementwise_reduce_core.rs:112`, `omega/src/wgsl.rs:1158`, `omega/src/cuda.rs:4030` |
+| each backend's own cooperative, tiled and staged reduce bodies, and CUDA's broadcast-epilogue serial write | `omega/src/msl/elementwise_reduce_core.rs:112`, `omega/src/wgsl.rs:1158`, `omega/src/cuda.rs:3972` |
 | fused forms rendered per backend; WGSL declines them (`UnsupportedOpKind`). The matrix-fragment spelling (type, fill, load, multiply-accumulate, store) is no longer part of this row for the row-tiled attention body: it is `Dialect::fragment_*` (`omega/src/render/dialect.rs:323-352`, Metal `omega/src/msl/dialect.rs:387-433`), the fragment shape is `Dialect::fragment_shape` (8x8 on Metal), and the body writes neutral `fragment_*` calls that `render_fragments` (`omega/src/render/fragment.rs:32`) spells. Still per backend: the decode split (no fragments), the flash body, the lane-layout helpers (`thread_elements`) in `cached_attention_row_tiled.rs`, and CUDA's attention. WGSL and CUDA state no fragment shape. | Metal `omega/src/msl/cached_attention_render.rs`, CUDA `omega/src/cuda_cached_attention.rs`, WGSL `omega/src/wgsl.rs:244` |
 | `Plan::Cpu` wraps the proxima-tensor evaluator: `CpuPlan` keeps the program and calls it | `omega/src/backend.rs:737`, `:1595`, `:2650`; evaluator `proxima-tensor/src/cpu/quantized_eval.rs:515` |
 | per-format kernels inside that evaluator: `FusedDecodeDot` is now the one `fused_decode_dot` over the format's description; the activation-quantized kernels remain | `proxima-tensor/src/cpu/gemm_dot_quant.rs:1236` (`fused_decode_dot`), `proxima-tensor/src/cpu/gemm_q8_0_act.rs:813` |

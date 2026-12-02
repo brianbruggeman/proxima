@@ -9,13 +9,14 @@
 use alloc::borrow::Cow;
 use alloc::format;
 use alloc::string::String;
+use alloc::vec::Vec;
 
 use proxima_numeric::DType;
-use proxima_tensor::{BoundOp, BoundOpKind, ReduceInit, ScalarOp};
+use proxima_tensor::{BoundOp, BoundOpKind, Layout, ReduceInit, ScalarOp};
 
 use crate::cuda::target::Target;
-use crate::cuda::{card_c_integer, operand_read, push_packed_matmul_offset};
-use crate::lowering::Codec;
+use crate::cuda::{card_c_integer, operand_read};
+use crate::lowering::{Codec, packed_reduction_in_order};
 use crate::msl::dialect::Msl;
 use crate::msl::layout_render::SCALAR_SPELLINGS;
 use crate::render::{Dialect, HardwareScalar, Intrinsic, accumulator_row};
@@ -579,4 +580,61 @@ fn push_gather_fetch(
     source.push_str(&format!(
         "    {offset_var} += fetched{operand_index} * u.gather_element_stride[{gather_slot}];\n"
     ));
+}
+
+/// Emit the packed weight address used by the CPU quantized-matmul lowering.
+/// A quantized reduce's weight operand is a contiguous row-major `[rows, k]`
+/// slab even when its logical graph layout is a transposed/interleaved view.
+/// Using the logical layout offset directly would turn a stride such as
+/// `[0, 64, 1, 128]` into a packed address and read only every fourth Q8_0
+/// block. The CPU path first flattens the varying output axes into a row;
+/// CUDA must use the same physical contract.
+pub(crate) fn push_packed_matmul_offset(
+    source: &mut String,
+    index: usize,
+    layout: &Layout,
+    output_axes: &[u16],
+    resolved: &BoundOp,
+    indent: &str,
+) {
+    source.push_str(&format!("{indent}long long packed_row{index} = 0;\n"));
+    for axis in output_axes {
+        let axis_usize = *axis as usize;
+        if layout.stride(*axis) != 0 {
+            source.push_str(&format!(
+                "{indent}packed_row{index} = packed_row{index} * {} + full_coord[{axis_usize}];\n",
+                resolved.extents[axis_usize]
+            ));
+        }
+    }
+    source.push_str(&format!(
+        "{indent}long long off{index} = u.operand_base[{index}] + packed_row{index} * u.reduction_total + {};\n",
+        packed_reduction_term(index, layout, output_axes, resolved)
+    ));
+}
+
+/// The packed row's in-row element offset. A weight whose reduction axes nest in the
+/// iteration order reads the flat reduction index `r`; one whose checkpoint nests them
+/// differently (`ssm_out`'s head axes) reads through its native strides, which
+/// `correct_packed_matmul_layouts` derived from the declared layout.
+fn packed_reduction_term(
+    index: usize,
+    layout: &Layout,
+    output_axes: &[u16],
+    resolved: &BoundOp,
+) -> String {
+    if packed_reduction_in_order(layout, output_axes, resolved) {
+        return String::from("r");
+    }
+    packed_reduction_axes(layout, output_axes, resolved)
+        .iter()
+        .map(|axis| format!("full_coord[{axis}] * u.operand_strides[{index}][{axis}]"))
+        .collect::<Vec<String>>()
+        .join(" + ")
+}
+
+fn packed_reduction_axes(layout: &Layout, output_axes: &[u16], resolved: &BoundOp) -> Vec<usize> {
+    (0..resolved.extents.len())
+        .filter(|axis| !output_axes.contains(&(*axis as u16)) && layout.stride(*axis as u16) != 0)
+        .collect()
 }

@@ -5,11 +5,12 @@ use proxima_tensor::{BoundOp, BoundOpKind, Keep};
 
 use super::{
     Codec, EmitError, Target, WARP_SIZE, chunk_admits, chunk_array_name, cooperative_identity,
-    flat_packed_rows, gather_count, operand_read, push_chunk_decode, push_packed_matmul_offset,
-    push_reduction_coord_carry, push_reduction_coord_decompose, reduction_dims,
-    shuffle_combine_expr,
+    flat_packed_rows, gather_count, operand_read, push_chunk_decode, push_reduction_coord_carry,
+    push_reduction_coord_decompose, reduction_dims, shuffle_combine_expr,
 };
-use crate::backend::cuda::dialect::{Cuda, fold_init_tokens, scalar_op_expr};
+use crate::backend::cuda::dialect::{
+    Cuda, fold_init_tokens, push_packed_matmul_offset, scalar_op_expr,
+};
 use crate::render;
 
 /// Activation rows one warp folds against a weight run it decodes once.
