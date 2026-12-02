@@ -33,8 +33,8 @@
 //! binary directly, not under `cargo run`, whose own process is a gate hit.
 //!
 //! llama-inproc arm (`--llama-inproc PATH/inproc_arm`, built from `tools/llama-arm`, never a
-//! dependency of this crate): one process per cell, the pinned libllama taken from the server's own
-//! install directory behind the arm's sha256 + build-number gate, the same prompt ids, `n_predict`,
+//! dependency of this crate): one process per cell, the libllama beside `--llama` (the incumbent
+//! named by `--llama-commit`; I12 requires the arm's gate sha256 to equal that library's), the same prompt ids, `n_predict`,
 //! KV types and padded `-c`. Proxima's `step_time` lines and the arm's are both parsed into
 //! `TokenRecord`s and reduced by the one `decode_span_ms_per_token`; the server's
 //! `timings.predicted_per_token_ms` stays its own `server_predicted_per_token_ms` column, so the
@@ -58,7 +58,7 @@
 //!
 //! ```sh
 //! kv_scoreboard --stages ~/.cache/kvgate/proxnum97 --out DIR --model BLOB --llama PATH/llama-server \
-//!   --llama-commit ba3c05f71 --prox new=PATH_A --rounds 3 --fa-off-arm on
+//!   --llama-commit f6d944f --prox new=PATH_A --rounds 3 --fa-off-arm on
 //! ```
 //!
 //! Compare mode (`kv_scoreboard compare ...`, PROXNUM-413): the two arms are a baseline and a candidate
@@ -87,7 +87,7 @@
 //! child's stderr) and `scoreboard.md`.
 //!
 //! ```sh
-//! kv_scoreboard --out DIR --model BLOB --llama PATH/llama-server --llama-commit ba3c05f71 --long-prompt-file FILE \
+//! kv_scoreboard --out DIR --model BLOB --llama PATH/llama-server --llama-commit f6d944f --long-prompt-file FILE \
 //!   --prox new=PATH_A --prox old=PATH_B --rounds 5
 //! ```
 
@@ -206,8 +206,6 @@ const LLAMA_METRIC_DEFINITION: &str =
     "SERVER ttft=timings.prompt_ms of one llama_decode prefill; decode=timings.predicted_per_second (slot t_gen, includes server overhead); server_predicted_per_token_ms=timings.predicted_per_token_ms";
 const INPROC_METRIC_DEFINITION: &str =
     "INPROC ttft=prefill record elapsed_ns (llama_decode+llama_synchronize); decode=decode_span_ms_per_token over step_time records (same reducer as PROXIMA, no server)";
-/// the incumbent build number the in-process arm's load gate must report (I12).
-const PINNED_LLAMA_BUILD: u32 = 11_671;
 const TSV_HEADER: &str = "round\tengine\tlabel\tprompt\tkv\tload1\tfootprint_bytes\tgpu_peak_bytes\tgpu_steady_bytes\tttft_cold_ms\tttft_warm_run1_ms\tttft_warm_run2_ms\ttok_s_run0\ttok_s_run1\ttok_s_run2\texit_code\tllama_kv_buffer_mib\tllama_n_ctx\tcapacity\tI1\tI2\tI3\tI4\tI5\tI6\tI7\tI8\tI9\tI10\tI11\tI12\tvalid\tfirst_divergence\tgen_llama\tgen_proxima\tmodel_sha256\tbinary_sha256\tfeatures\tllama_build\tlegacy_ttft_cold_ms\tlegacy_ttft_warm_run1_ms\tlegacy_ttft_warm_run2_ms\tlegacy_tok_s_run0\tlegacy_tok_s_run1\tlegacy_tok_s_run2\tdecode_ms_per_token_run1\tserver_predicted_per_token_ms\tmetric_definition\tquiet_gate\tthinking\tthinking_honored\tnote";
 
 #[derive(Debug, Error)]
@@ -851,8 +849,8 @@ fn parse_proxima_detail(text: &str) -> Result<ProximaDetail, HarnessError> {
 
 /// One `/completion` response (non-streaming): the `timings` object, the returned token ids
 /// (`return_tokens`), the echoed sampler settings and the served model path.
-/// Server source `ba3c05f71`: `server_task_result_cmpl_final::to_json_non_oaicompat`
-/// (`server-task.cpp:333-350`) and `server_slot_stats::to_json` (`server-common.cpp:83-100`).
+/// Server source at the incumbent commit (`--llama-commit`): `server_task_result_cmpl_final::to_json_non_oaicompat`
+/// (`server-task.cpp`) and `server_slot_stats::to_json` (`server-common.cpp`).
 #[derive(Debug, Clone, PartialEq)]
 struct LlamaResponse {
     ids: Vec<u64>,
@@ -918,7 +916,7 @@ struct LlamaLog {
     kv_buffer_mib: f64,
     /// (K, V) types from each `llama_kv_cache: size = ... K (x): ... V (y):` line
     kv_types: Vec<(String, String)>,
-    /// (build number, commit) from `common_params_print_info: build 11671 (ba3c05f71)`
+    /// (build number, commit) from `common_params_print_info: build 1 (f6d944f)`
     build: Option<(u32, String)>,
     /// ids from the `print_info: EOG token = 106 '<turn|>'` lines; llama's `--ignore-eos`
     /// masks exactly this set (`common.cpp:1343-1355`)
@@ -1176,10 +1174,12 @@ struct Facts {
     model_path: String,
     model_sha256: String,
     load_limit: f64,
-    /// commit the llama-server must report, e.g. `ba3c05f71` (the pinned incumbent)
+    /// commit the llama-server must report, e.g. `f6d944f` (the incumbent, given by `--llama-commit`)
     llama_commit: String,
     /// sha256 of the llama-server binary, the incumbent's identity when its build line reports none
     llama_sha256: String,
+    /// sha256 of the `libllama` beside `--llama`: the library the in-process arm's gate must report loading
+    llama_library_sha256: String,
 }
 
 #[derive(Debug, Clone)]
@@ -1464,8 +1464,8 @@ fn evaluate_inproc(row: &Row, server_peer: Option<&Row>, facts: &Facts) -> Parit
     let i10 = quiet_check(row, facts);
     let i11 = Check::Held;
     let i12 = judge(&|found| {
-        Check::require(found.gate.build == PINNED_LLAMA_BUILD && found.gate.sha256 == row.binary_sha256, || {
-            format!("llama-arm gate build {} (required {PINNED_LLAMA_BUILD})", found.gate.build)
+        Check::require(!facts.llama_library_sha256.is_empty() && found.gate.sha256 == facts.llama_library_sha256, || {
+            format!("llama-arm gate loaded libllama sha256 {} (the incumbent build's is {})", found.gate.sha256, facts.llama_library_sha256)
         })
     });
     Parity {
@@ -2391,7 +2391,7 @@ fn run_proxima(context: &RunContext, cell: &Cell, binary: &Path, row: &mut Row) 
 fn run_inproc(context: &RunContext, cell: &Cell, binary: &Path, row: &mut Row) -> Result<(), HarnessError> {
     let (type_k, type_v) = cell.kv.llama_types().ok_or_else(|| HarnessError::Server("no llama arm for this KV".to_owned()))?;
     let ids: Vec<String> = context.prompt.ids.iter().map(u32::to_string).collect();
-    let library_dir = context.config.llama.parent().unwrap_or(Path::new("."));
+    let library_dir = llama_dir(&context.config.llama);
     let output = Command::new(&context.config.time_bin)
         .arg(TimeFormat::current().flag())
         .arg(binary)
@@ -3115,6 +3115,7 @@ fn run(config: &Config) -> Result<(), HarnessError> {
         load_limit: config.gate.load_limit,
         llama_commit: config.llama_commit.clone(),
         llama_sha256: llama_identity.sha256.clone(),
+        llama_library_sha256: file_sha256(&llama_library(&config.llama))?,
     };
     let mut cells = cell_order(&config.proxima, config.llama_inproc.as_deref(), config.prompt_files.len());
     cells.retain(|cell| config.prompts.contains(&cell.prompt) && config.kvs.contains(&cell.kv));
@@ -3859,7 +3860,15 @@ fn run_proxima_stage(config: &Config, binary: &Path, vocab: &Vocab, prompt: &Sta
     })
 }
 
-const LLAMA_LIBRARY: &str = "/opt/homebrew/lib/libllama.dylib";
+/// the incumbent build's install directory, where its `libllama` sits beside `llama-server`.
+fn llama_dir(llama: &Path) -> &Path {
+    llama.parent().unwrap_or(Path::new("."))
+}
+
+fn llama_library(llama: &Path) -> PathBuf {
+    llama_dir(llama).join("libllama.dylib")
+}
+
 const TEXT_EDGE_RSS_LIMIT_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 
 /// What the in-process vocab-only llama observed for the text edges of one prompt.
@@ -4015,7 +4024,7 @@ fn own_rss_bytes() -> Option<u64> {
 }
 
 fn run_llama_text_edges(config: &Config, prompt: &StagePrompt) -> Result<LlamaTextEdges, HarnessError> {
-    let api = LlamaApi::open(LLAMA_LIBRARY)?;
+    let api = LlamaApi::open(&llama_library(&config.llama).to_string_lossy())?;
     let model = api.load_vocab_only(&config.model)?;
     let rss_bytes = own_rss_bytes().ok_or_else(|| HarnessError::Server("could not read the harness rss".to_owned()))?;
     if rss_bytes > TEXT_EDGE_RSS_LIMIT_BYTES {
@@ -5199,6 +5208,7 @@ op_profile_kind step=3 kind=cached_attention_merge op_count=35 gpu_ms=0.500 oper
             load_limit: 4.0,
             llama_commit: "ba3c05f71".to_owned(),
             llama_sha256: "feedface".to_owned(),
+            llama_library_sha256: "deadbeef".to_owned(),
         }
     }
 
@@ -5637,14 +5647,14 @@ op_profile_kind step=3 kind=cached_attention_merge op_count=35 gpu_ms=0.500 oper
         let reduced = decode_span_ms_per_token(&records[&1]).expect("127 decode records");
         assert!((reduced - by_hand as f64 / 127.0 / 1e6).abs() < 1e-12);
         let gate = parse_inproc_gate(LLAMA_ARM_FIXTURE).expect("gate line");
-        assert_eq!((gate.build, gate.flash_attn), (PINNED_LLAMA_BUILD, true));
+        assert_eq!((gate.build, gate.flash_attn), (11_671, true));
         assert!(parse_inproc_span(LLAMA_ARM_FIXTURE).is_some());
     }
 
-    fn inproc_row(ids: Vec<u64>, build: u32) -> Row {
+    fn inproc_row(ids: Vec<u64>, library_sha256: &str) -> Row {
         let gate = InprocGate {
-            sha256: "deadbeef".to_owned(),
-            build,
+            sha256: library_sha256.to_owned(),
+            build: 11_671,
             type_k: "f16".to_owned(),
             type_v: "f16".to_owned(),
             flash_attn: true,
@@ -5659,7 +5669,7 @@ op_profile_kind step=3 kind=cached_attention_merge op_count=35 gpu_ms=0.500 oper
     fn an_inproc_row_with_the_same_ids_as_the_server_has_no_failing_invariant() {
         let ids: Vec<u64> = (1000..1128).collect();
         let server = llama_row(ids.clone());
-        let inproc = inproc_row(ids, PINNED_LLAMA_BUILD);
+        let inproc = inproc_row(ids, "deadbeef");
         assert_eq!(evaluate(&inproc, Some(&server), &facts()).failing(), Vec::<String>::new());
         assert_eq!(divergence_text(&inproc, Some(&server)), "none");
     }
@@ -5670,7 +5680,7 @@ op_profile_kind step=3 kind=cached_attention_merge op_count=35 gpu_ms=0.500 oper
         let mut other = ids.clone();
         other[40] = 7;
         let server = llama_row(ids);
-        let inproc = inproc_row(other, PINNED_LLAMA_BUILD);
+        let inproc = inproc_row(other, "deadbeef");
         assert_eq!(
             evaluate(&inproc, Some(&server), &facts()).failing(),
             vec!["I4 first divergence at 40: proxima [1036, 1037, 1038, 1039, 7, 1041, 1042, 1043, 1044, 1045, 1046, 1047] llama [1036, 1037, 1038, 1039, 1040, 1041, 1042, 1043, 1044, 1045, 1046, 1047]".to_owned()]
@@ -5679,16 +5689,32 @@ op_profile_kind step=3 kind=cached_attention_merge op_count=35 gpu_ms=0.500 oper
     }
 
     #[test]
-    fn an_inproc_gate_reporting_another_build_fails_i12() {
-        let inproc = inproc_row((1000..1128).collect(), 11_670);
+    fn an_inproc_gate_loading_another_libllama_than_the_incumbents_fails_i12() {
+        let inproc = inproc_row((1000..1128).collect(), "cafef00d");
         let failing = evaluate(&inproc, None, &facts()).failing();
-        assert_eq!(failing, vec!["I12 llama-arm gate build 11670 (required 11671)".to_owned()]);
+        assert_eq!(failing, vec!["I12 llama-arm gate loaded libllama sha256 cafef00d (the incumbent build's is deadbeef)".to_owned()]);
+    }
+
+    #[test]
+    fn a_shallow_clone_build_line_names_the_incumbent_by_commit_not_by_number() {
+        let line = "0.00.137.810 I cmn  common_param: common_params_print_info: build 1 (f6d944f) with AppleClang 17.0.0.17000604 for Darwin arm64";
+        let build = parse_build(line);
+        assert_eq!(build, Some((1, "f6d944f".to_owned())));
+        let facts = Facts { llama_commit: "f6d944f".to_owned(), ..facts() };
+        assert!(incumbent_identified(build.as_ref(), &facts));
+        assert!(!incumbent_identified(Some(&(11_671, "ba3c05f71".to_owned())), &facts));
+    }
+
+    #[test]
+    fn the_libllama_is_the_one_beside_the_llama_server_binary() {
+        let llama = Path::new("/builds/f6d944f/bin/llama-server");
+        assert_eq!(llama_library(llama), PathBuf::from("/builds/f6d944f/bin/libllama.dylib"));
     }
 
     #[test]
     fn an_inproc_row_pairs_with_the_server_row_and_the_tsv_carries_gate_sha_and_build() {
         let ids: Vec<u64> = (1000..1128).collect();
-        let mut rows = vec![inproc_row(ids.clone(), PINNED_LLAMA_BUILD), llama_row(ids), proxima_row((1000..1128).collect(), 27)];
+        let mut rows = vec![inproc_row(ids.clone(), "deadbeef"), llama_row(ids), proxima_row((1000..1128).collect(), 27)];
         evaluate_all(&mut rows, &facts());
         assert_eq!(find_peer(&rows, &rows[0]).map(|peer| peer.cell.engine_name()), Some("llama"));
         assert_eq!(find_peer(&rows, &rows[2]).map(|peer| peer.cell.engine_name()), Some("llama"));
