@@ -16065,12 +16065,12 @@ fn packed_arena_and_step_binds(
         .collect();
     assert!(!weights.is_empty(), "no packed leaf was compared");
     let shapes = shape::infer(program, &[]).expect("the packed fixture infers");
-    let arena = bind::bind_with_leaf_formats(
+    let planning = quantized_gather_planning_outputs(program, &weights, outputs);
+    let arena = bind_step(
         program,
         &shapes,
-        outputs,
+        &planning,
         &bind::LeafFormats::from_block_map(&weights),
-        NumericPolicy::bit_exact(),
     )
     .expect("the arena's packed bind accepts the fixture");
     let (step_shapes, planning, formats) = step_bind_request(program, &[], blocks, outputs)
@@ -16095,12 +16095,11 @@ fn packed_arena_and_step_binds(
     (arena, step)
 }
 
-/// D2 of the step front's design: the step plans with the gather's own node as an output, the arena does not.
 #[proxima::test]
 #[case::one_row(1)]
 #[case::two_rows(2)]
-async fn the_packed_arena_fuses_a_gather_the_step_path_binds_as_its_own_op(#[case] count: u32) {
-    let (program, [table, _, gathered, scaled], bytes) = packed_gather_hand_fixture(count);
+async fn the_packed_arena_binds_a_gather_exactly_as_the_step_path(#[case] count: u32) {
+    let (program, [_, _, gathered, scaled], bytes) = packed_gather_hand_fixture(count);
     let selected = [1, 0];
     let blocks = [
         packed_block_over(&bytes),
@@ -16110,23 +16109,12 @@ async fn the_packed_arena_fuses_a_gather_the_step_path_binds_as_its_own_op(#[cas
     let (arena, step) = packed_arena_and_step_binds(&program, &blocks, &[scaled]);
 
     let nodes = |ops: &[BoundOp]| ops.iter().map(|bound| bound.node).collect::<Vec<_>>();
-    assert_eq!(nodes(&arena), [NodeId(3), scaled]);
-    assert_eq!(nodes(&step), [NodeId(3), gathered, scaled]);
-    assert_eq!(arena[0], step[0], "the broadcast scalar binds alike");
-    let reads =
-        |bound: &BoundOp, node: NodeId| bound.operands().iter().any(|(source, ..)| *source == node);
-    assert!(reads(&arena[1], table) && !reads(&arena[1], gathered));
-    assert!(reads(&step[1], table));
-    assert!(reads(&step[2], gathered) && !reads(&step[2], table));
-    assert_eq!(
-        arena[1].operand_formats().next(),
-        step[1].operand_formats().next()
-    );
+    assert_eq!(nodes(&arena), [NodeId(3), gathered, scaled]);
+    assert_eq!(arena, step);
 }
 
-/// D1 of the step front's design: only the step re-lays a packed weight's elementwise read as its rows.
 #[test]
-fn the_packed_arena_leaves_a_transposed_operand_layout_the_step_path_corrects() {
+fn the_packed_arena_binds_a_transposed_operand_exactly_as_the_step_path() {
     const K: usize = 32;
     const N: usize = 3;
     let (program, [_, product, sum]) = transposed_packed_program(K as u32, N as u32);
@@ -16143,14 +16131,8 @@ fn the_packed_arena_leaves_a_transposed_operand_layout_the_step_path_corrects() 
 
     let (arena, step) = packed_arena_and_step_binds(&program, &blocks, &[product, sum]);
 
-    assert_eq!(arena.len(), step.len());
-    assert_eq!(arena[1], step[1], "the contraction binds alike");
-    let (arena_weight, step_weight) = (&arena[0].operands()[0], &step[0].operands()[0]);
-    assert_eq!(arena_weight.0, step_weight.0);
-    assert_eq!(arena_weight.3, step_weight.3, "both stamp the packed leaf");
-    assert_eq!(arena_weight.1.strides[..], [N as i64, 1]);
-    assert_eq!(step_weight.1.strides[..], [1, K as i64]);
-    assert_eq!(arena[0].operands()[1], step[0].operands()[1]);
+    assert_eq!(arena[0].operands()[0].1.strides[..], [1, K as i64]);
+    assert_eq!(arena, step);
 }
 
 /// The collapsed dispatch binds the fold's 2 operands, its 1 gather index

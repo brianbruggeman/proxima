@@ -793,12 +793,12 @@ pub(super) fn build_static_arena_with_packed(
         buffers[node.0 as usize] = Some(vec![0.0f32; element_count(shapes.of(*node))]);
     }
 
-    let resolved = bind::bind_with_leaf_formats(
+    let planning_outputs = quantized_gather_planning_outputs(program, packed, &effective_outputs);
+    let resolved = bind_step(
         program,
         &shapes,
-        &effective_outputs,
+        &planning_outputs,
         &bind::LeafFormats::from_block_map(packed),
-        NumericPolicy::bit_exact(),
     )?;
     let dead = dead_resolved_nodes(&resolved, &effective_outputs);
     super::run_int8_activation_dot::refuse_live_quantized_activation_readers(&resolved, &dead)?;
@@ -929,7 +929,15 @@ pub(super) fn build_static_arena_with_packed(
             node: computed.node,
             reason: "static arena has no pre-sized slot for this resolved node -- build_static_arena did not size it",
         })?;
-        run_node_into(computed, &buffers, None, None, None, cpu_executes(false), &mut output)?;
+        run_node_into(
+            computed,
+            &buffers,
+            None,
+            None,
+            None,
+            cpu_executes(false),
+            &mut output,
+        )?;
         buffers[node_index] = Some(output);
     }
 
@@ -1276,14 +1284,12 @@ fn materialize_packed_inputs(
     packed: &BTreeMap<NodeId, QuantizedBlock<'_>>,
 ) -> Result<(), TensorError> {
     for (node, row_shape) in &arena.materialize_packed {
-        let block = packed
-            .get(node)
-            .ok_or_else(|| {
-                TensorError::UnboundInputName(format!(
-                    "packed node {} named by the plan has no packed operand this call",
-                    node.0
-                ))
-            })?;
+        let block = packed.get(node).ok_or_else(|| {
+            TensorError::UnboundInputName(format!(
+                "packed node {} named by the plan has no packed operand this call",
+                node.0
+            ))
+        })?;
         let slot = arena.buffers[node.0 as usize]
             .as_mut()
             .ok_or(TensorError::NotLowerable {
