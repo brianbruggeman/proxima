@@ -1,0 +1,101 @@
+//! The Metal kernel cache key of the tiled GEMM fixture, pinned per codec, token count and
+//! operator knob before the switches move into `lower`. Set `PROXIMA_WRITE_TILED_KEY_GOLDEN`
+//! to re-record `tiled_key_golden.txt`.
+
+use alloc::format;
+use alloc::string::String;
+use alloc::vec::Vec;
+
+use super::tests::tiled_gemm_op;
+use super::*;
+use crate::fixture_format::reading_packed;
+
+const GOLDEN: &str = include_str!("tiled_key_golden.txt");
+const WRITE_VAR: &str = "PROXIMA_WRITE_TILED_KEY_GOLDEN";
+const REDUCTION: u32 = 256;
+const FEATURES: u32 = 4;
+
+fn knob_cells(codec: Codec) -> Vec<(&'static str, EmitKnobs)> {
+    let own = alloc::vec![codec_cache_key(codec)];
+    let other = alloc::vec![String::from("not_a_codec")];
+    alloc::vec![
+        ("default", EmitKnobs::default()),
+        ("q4_0_off", EmitKnobs::default().with_tiled_gemm_q4_0(false)),
+        (
+            "disable_own",
+            EmitKnobs::default().with_tiled_gemm_disable(own.clone())
+        ),
+        (
+            "disable_other",
+            EmitKnobs::default().with_tiled_gemm_disable(other)
+        ),
+        (
+            "unsafe_expert",
+            EmitKnobs::default().with_enable_unsafe_metal_expert_sources(true),
+        ),
+        (
+            "q4_0_off_and_disable_own",
+            EmitKnobs::default()
+                .with_tiled_gemm_q4_0(false)
+                .with_tiled_gemm_disable(own),
+        ),
+    ]
+}
+
+fn token_cells() -> [u32; 3] {
+    let minimum = crate::sized::TILED_GEMM_MIN_TOKENS as u32;
+    [minimum - 1, minimum, 512]
+}
+
+fn render_cell(codec: Codec, tokens: u32, knobs: &EmitKnobs) -> String {
+    let bound = tiled_gemm_op(tokens, REDUCTION, FEATURES);
+    let weight = bound.operands()[0].0;
+    let packed = reading_packed(bound, weight, codec);
+    match kernel_cache_key_with_knobs(&packed, NumericPolicy::default(), knobs) {
+        Ok(key) => key,
+        Err(reason) => format!("refused {reason:?}"),
+    }
+}
+
+fn render_all() -> String {
+    let mut text = String::new();
+    for codec in Codec::every().filter(|codec| codec.packed_len(REDUCTION as usize).is_some()) {
+        for tokens in token_cells() {
+            for (label, knobs) in knob_cells(codec) {
+                let key = render_cell(codec, tokens, &knobs);
+                text.push_str(&format!("{codec:?} tokens={tokens} knobs={label} {key}\n"));
+            }
+        }
+    }
+    text
+}
+
+#[test]
+fn the_tiled_gemm_kernel_cache_key_of_every_codec_token_count_and_knob_equals_the_recorded_text() {
+    let rendered = render_all();
+    if std::env::var_os(WRITE_VAR).is_some() {
+        std::fs::write(
+            concat!(env!("CARGO_MANIFEST_DIR"), "/src/msl/tiled_key_golden.txt"),
+            &rendered,
+        )
+        .expect("write golden");
+        return;
+    }
+    let first = rendered
+        .lines()
+        .zip(GOLDEN.lines())
+        .position(|(left, right)| left != right);
+    assert_eq!(
+        first,
+        None,
+        "first differing line (0-based); rendered {} lines, golden {}",
+        rendered.lines().count(),
+        GOLDEN.lines().count()
+    );
+    assert!(rendered == GOLDEN, "the texts differ past the shared lines");
+    assert!(rendered.lines().count() > 0, "the golden has rows");
+    assert!(
+        rendered.contains("_tgq0"),
+        "at least one key folds the q4_0 switch token"
+    );
+}

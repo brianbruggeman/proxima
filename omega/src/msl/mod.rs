@@ -310,5 +310,7 @@ mod serial_fold_index32_tests;
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 pub(crate) mod tests;
 #[cfg(test)]
+mod tiled_key_golden_tests;
+#[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod twin_elementwise_tests;
