@@ -33,6 +33,10 @@ pub struct BoundOpBuilder {
     /// index map. A descendant may already be materialized when a consuming
     /// reduce is pushed, so the original shape must survive outside `held`.
     pub(super) packed_mapping_subtree: RefCell<Vec<bool>>,
+    /// Whether this node is a leaf the caller binds packed, or an elementwise
+    /// node reading one directly or through a held, fused operand. Decided by
+    /// the bound format, never by an index map.
+    pub(super) reads_packed_leaf: RefCell<Vec<bool>>,
     /// `constant_value[node.0]` is `Some(value)` when `node` was pushed as an
     /// [`Op::Constant`] carrying `value` — a generalization of `ones` that
     /// keeps the actual stride literal (not just whether it is `1.0`), which
@@ -73,6 +77,7 @@ impl BoundOpBuilder {
             ones: RefCell::new(Vec::new()),
             is_iota: RefCell::new(Vec::new()),
             packed_mapping_subtree: RefCell::new(Vec::new()),
+            reads_packed_leaf: RefCell::new(Vec::new()),
             constant_value: RefCell::new(Vec::new()),
             dtypes: RefCell::new(Vec::new()),
             numeric_policy,
@@ -197,6 +202,21 @@ impl BoundOpBuilder {
         self.packed_mapping_subtree
             .borrow_mut()
             .push(packed_mapping);
+        let reads_packed = match expr {
+            Op::Input { .. } => self.leaf_formats.is_packed(node),
+            Op::Elementwise { operands, .. } => {
+                let reads = self.reads_packed_leaf.borrow();
+                let held = self.held.borrow();
+                operands.iter().any(|(operand, _)| {
+                    self.leaf_formats.is_packed(*operand)
+                        || (retires.contains(operand)
+                            && held.contains_key(operand)
+                            && reads.get(operand.0 as usize).copied().unwrap_or(false))
+                })
+            }
+            _ => false,
+        };
+        self.reads_packed_leaf.borrow_mut().push(reads_packed);
         self.constant_value
             .borrow_mut()
             .push(if let Op::Constant { value, .. } = expr {
@@ -357,6 +377,7 @@ impl BoundOpBuilder {
                     && let Some(activation_node) = composed_packed_product_activation(
                         &self.held,
                         &self.packed_mapping_subtree,
+                        &self.reads_packed_leaf,
                         reduce.operand,
                     )
                 {
@@ -447,7 +468,7 @@ impl BoundOpBuilder {
 
     /// `bind_plain`'s reachability skip lane: advances the position
     /// counter and keeps every per-node bookkeeping vector
-    /// (`ones`/`is_iota`/`packed_mapping_subtree`/`constant_value`/`dtypes`) aligned
+    /// (`ones`/`is_iota`/`packed_mapping_subtree`/`reads_packed_leaf`/`constant_value`/`dtypes`) aligned
     /// to it, without running any of [`push`](Self::push)'s binding work.
     /// Safe because a program only ever references backwards
     /// (`op.rs`'s own module doc), so no node this method skips can be an
@@ -458,6 +479,7 @@ impl BoundOpBuilder {
         self.ones.borrow_mut().push(false);
         self.is_iota.borrow_mut().push(false);
         self.packed_mapping_subtree.borrow_mut().push(false);
+        self.reads_packed_leaf.borrow_mut().push(false);
         self.constant_value.borrow_mut().push(None);
         self.dtypes.borrow_mut().push(DType::Bool);
     }
@@ -641,9 +663,13 @@ impl BoundOpBuilder {
         // to quarantine's own question of which side must stay fused.
         // Checked at every recursion level, not only the top, since a
         // packed product can repeat several levels down.
-        let packed_operand =
-            packed_and_other_operand(&self.held, &self.packed_mapping_subtree, node)
-                .map(|(packed_node, _)| packed_node);
+        let packed_operand = packed_and_other_operand(
+            &self.held,
+            &self.packed_mapping_subtree,
+            &self.reads_packed_leaf,
+            node,
+        )
+        .map(|(packed_node, _)| packed_node);
         for (child, _map) in children {
             if !self.held.borrow().contains_key(&child) {
                 continue;
@@ -942,9 +968,11 @@ pub(super) fn pure_projection_axes(pattern: &IndexPattern) -> SmallVec<[u16; MAX
 pub(super) fn composed_packed_product_activation(
     held: &RefCell<BTreeMap<NodeId, HeldElementwise>>,
     packed_mapping_subtree: &RefCell<Vec<bool>>,
+    reads_packed_leaf: &RefCell<Vec<bool>>,
     node: NodeId,
 ) -> Option<NodeId> {
-    let (_, other_node) = packed_and_other_operand(held, packed_mapping_subtree, node)?;
+    let (_, other_node) =
+        packed_and_other_operand(held, packed_mapping_subtree, reads_packed_leaf, node)?;
     held.borrow()
         .contains_key(&other_node)
         .then_some(other_node)
@@ -964,6 +992,7 @@ pub(super) fn composed_packed_product_activation(
 pub(super) fn packed_and_other_operand(
     held: &RefCell<BTreeMap<NodeId, HeldElementwise>>,
     packed_mapping_subtree: &RefCell<Vec<bool>>,
+    reads_packed_leaf: &RefCell<Vec<bool>>,
     node: NodeId,
 ) -> Option<(NodeId, NodeId)> {
     let (body, operands) = held
@@ -976,6 +1005,18 @@ pub(super) fn packed_and_other_operand(
     let [(first_node, first_map), (second_node, second_map)] = operands.as_slice() else {
         return None;
     };
+    let reads = |operand: NodeId| {
+        reads_packed_leaf
+            .borrow()
+            .get(operand.0 as usize)
+            .copied()
+            .unwrap_or(false)
+    };
+    match (reads(*first_node), reads(*second_node)) {
+        (true, false) => return Some((*first_node, *second_node)),
+        (false, true) => return Some((*second_node, *first_node)),
+        _ => {}
+    }
     // a computed (data-dependent) map is ALSO the packed operand's own
     // signal, not just a multi-term affine reshape: `grouped_gathered_expert_product`
     // (`spec.rs`) gathers the packed weight stack with a single-term

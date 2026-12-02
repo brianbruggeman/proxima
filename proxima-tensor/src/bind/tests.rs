@@ -7854,6 +7854,7 @@ fn every_per_node_bookkeeping_vector_stays_aligned_across_skipped_nodes() {
         builder.ones.borrow().len(),
         builder.is_iota.borrow().len(),
         builder.packed_mapping_subtree.borrow().len(),
+        builder.reads_packed_leaf.borrow().len(),
         builder.constant_value.borrow().len(),
         builder.dtypes.borrow().len(),
     ];
@@ -8215,6 +8216,223 @@ fn a_packed_leaf_named_by_the_caller_materializes_its_composed_activation() {
         unchanged.len(),
         unfused.len(),
         "a node that is not an Op::Input is ignored, so the binding is the plain one"
+    );
+}
+
+struct SpreadProduct {
+    program: Vec<Op>,
+    weight: NodeId,
+    spread: NodeId,
+    sum: NodeId,
+}
+
+/// The `ssm_out` contraction at small dims: a packed `[heads * dim, rows]` weight read through a
+/// multi-term reshape and a `x1.0` spread, multiplied by an activation chain that itself carries a
+/// multi-term map, reduced over `(head, dim)`. Iteration axes are `(token, row, head, dim)`.
+fn spread_product_program(dtype: DType) -> SpreadProduct {
+    const HEADS: u32 = 2;
+    const DIM: u32 = 4;
+    const ROWS: u32 = 3;
+    let stride = i32::try_from(DIM).expect("fits i32");
+    let mut program = Vec::new();
+    let leaf = |program: &mut Vec<Op>, shape: Vec<Extent>| {
+        append(
+            program,
+            Op::Input {
+                dtype,
+                shape,
+                name: None,
+            },
+        )
+    };
+    let multiply = |program: &mut Vec<Op>, operands: Vec<(NodeId, IndexMap)>| {
+        append(
+            program,
+            Op::Elementwise {
+                dtype,
+                body: ScalarOp::Multiply,
+                operands,
+                name: None,
+            },
+        )
+    };
+    let weight = leaf(
+        &mut program,
+        alloc::vec![Extent::Static(HEADS * DIM), Extent::Static(ROWS)],
+    );
+    let source = leaf(
+        &mut program,
+        alloc::vec![Extent::Symbolic(0), Extent::Static(HEADS * DIM)],
+    );
+    let gain = leaf(
+        &mut program,
+        alloc::vec![Extent::Static(HEADS), Extent::Static(DIM)],
+    );
+    let ones = append(
+        &mut program,
+        Op::Constant {
+            dtype,
+            shape: alloc::vec![Extent::Static(HEADS), Extent::Static(DIM)],
+            value: 1.0,
+        },
+    );
+    let reshaped = IndexMap::Affine(map::affine(
+        3,
+        &[
+            (&[crate::map::AxisTerm::scaled(0, 1)], 0),
+            (
+                &[
+                    crate::map::AxisTerm::scaled(1, stride),
+                    crate::map::AxisTerm::scaled(2, 1),
+                ],
+                0,
+            ),
+        ],
+    ));
+    let activation = multiply(
+        &mut program,
+        alloc::vec![
+            (source, reshaped),
+            (gain, IndexMap::Affine(map::projection(3, &[1, 2]))),
+        ],
+    );
+    let weight_reshaped = IndexMap::Affine(map::affine(
+        3,
+        &[
+            (
+                &[
+                    crate::map::AxisTerm::scaled(0, stride),
+                    crate::map::AxisTerm::scaled(1, 1),
+                ],
+                0,
+            ),
+            (&[crate::map::AxisTerm::scaled(2, 1)], 0),
+        ],
+    ));
+    let spread = multiply(
+        &mut program,
+        alloc::vec![
+            (weight, weight_reshaped),
+            (ones, IndexMap::Affine(map::projection(3, &[0, 1]))),
+        ],
+    );
+    let product = multiply(
+        &mut program,
+        alloc::vec![
+            (activation, IndexMap::Affine(map::projection(4, &[0, 2, 3]))),
+            (spread, IndexMap::Affine(map::projection(4, &[2, 3, 1]))),
+        ],
+    );
+    let sum = append(
+        &mut program,
+        Op::Reduce(Reduce {
+            dtype,
+            body: ScalarOp::Add,
+            init: crate::op::ReduceInit::Zero,
+            operand: product,
+            in_map: IndexMap::Affine(map::projection(4, &[0, 1, 2, 3])),
+            out_map: IndexMap::Affine(map::projection(4, &[0, 1])),
+            keep: Keep::Reduce,
+            name: None,
+        }),
+    );
+    SpreadProduct {
+        program,
+        weight,
+        spread,
+        sum,
+    }
+}
+
+fn block_formats() -> Vec<NumericFormat> {
+    NumericFormat::ALL
+        .into_iter()
+        .filter(|format| format.block_layout().is_some())
+        .collect()
+}
+
+fn reduce_reads_leaf_with_format(
+    bound: &[BoundOp],
+    sum: NodeId,
+    leaf: NodeId,
+    format: NumericFormat,
+) -> bool {
+    bound
+        .iter()
+        .find(|op| op.node == sum)
+        .is_some_and(|reduce| {
+            reduce
+                .operands()
+                .iter()
+                .any(|operand| operand.0 == leaf && operand.3 == Some(format))
+        })
+}
+
+fn elementwise_reads_leaf(bound: &[BoundOp], leaf: NodeId) -> bool {
+    bound
+        .iter()
+        .filter(|op| matches!(op.kind, BoundOpKind::Elementwise { .. }))
+        .any(|op| op.operands().iter().any(|operand| operand.0 == leaf))
+}
+
+#[test]
+fn a_packed_weight_stays_fused_into_its_reduce_at_every_token_count_by_its_bound_format() {
+    let fixture = spread_product_program(matmul_program().0[0].dtype());
+    for format in block_formats() {
+        let leaf_formats = leaf_formats_of(&fixture.program, &[(fixture.weight, format)]);
+        for tokens in [1_u64, 2, 3, 4] {
+            let shapes = crate::shape::infer(&fixture.program, &[tokens]).expect("fixture infers");
+
+            let bound = bind_with_leaf_formats(
+                &fixture.program,
+                &shapes,
+                &[fixture.sum],
+                &leaf_formats,
+                NumericPolicy::bit_exact(),
+            )
+            .expect("a packed-leaf bind succeeds");
+
+            assert!(
+                reduce_reads_leaf_with_format(&bound, fixture.sum, fixture.weight, format),
+                "{format:?} at {tokens} tokens: the reduce must read the packed leaf with its format: {bound:#?}"
+            );
+            assert!(
+                !elementwise_reads_leaf(&bound, fixture.weight),
+                "{format:?} at {tokens} tokens: no standalone elementwise may read the packed leaf: {bound:#?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn without_leaf_formats_the_map_based_test_still_materializes_the_spread_at_two_tokens() {
+    let fixture = spread_product_program(matmul_program().0[0].dtype());
+    let shapes = crate::shape::infer(&fixture.program, &[2]).expect("fixture infers");
+
+    let bound = bind_with_leaf_formats(
+        &fixture.program,
+        &shapes,
+        &[fixture.sum],
+        &LeafFormats::none(),
+        NumericPolicy::bit_exact(),
+    )
+    .expect("a dense bind succeeds");
+    let plain = bind(
+        &fixture.program,
+        &shapes,
+        &[fixture.sum],
+        NumericPolicy::bit_exact(),
+    )
+    .expect("a plain bind succeeds");
+
+    assert!(
+        bound.iter().any(|op| op.node == fixture.spread),
+        "with no packed leaf the broadcast quarantine still materializes the spread: {bound:#?}"
+    );
+    assert_eq!(
+        bound.iter().map(|op| op.node).collect::<Vec<_>>(),
+        plain.iter().map(|op| op.node).collect::<Vec<_>>(),
+        "an empty LeafFormats binds exactly like the plain entry"
     );
 }
 
