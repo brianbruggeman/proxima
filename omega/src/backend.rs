@@ -1107,11 +1107,10 @@ fn plan_driver_configured(
         (blocks, front)
     });
     match driver {
-        Driver::Cpu => plan_cpu_configured(
-            config,
-            (program, symbols, named, outputs),
-            staged.ok().and_then(|(_, front)| front.ok()),
-        ),
+        Driver::Cpu => {
+            let (_, front) = staged?;
+            plan_cpu_configured(config, (program, symbols, named, outputs), front?)
+        }
         Driver::Gpu(gpu) => {
             let (blocks, front) = staged?;
             plan_gpu_configured(config, gpu, (program, symbols), &blocks, front?)
@@ -1126,7 +1125,7 @@ fn plan_driver_configured(
 fn plan_cpu_configured(
     config: &RuntimeConfig,
     (program, symbols, named, outputs): PlanInputs<'_>,
-    front: Option<Front<'_>>,
+    front: Front<'_>,
 ) -> Result<Plan, BackendError> {
     for (field, value) in [
         (
@@ -1146,7 +1145,9 @@ fn plan_cpu_configured(
             });
         }
     }
-    let input_contract = capture_input_contract(program, symbols, named)?;
+    let (facts, lowered) = front;
+    let narrowed = lowered?;
+    let input_contract = capture_input_contract(program, named, &narrowed.1.1)?;
     let execution = TensorExecutionConfig::builder()
         .numeric(config.numeric)
         .allow_fusion(config.allow_fusion)
@@ -1185,7 +1186,7 @@ fn plan_cpu_configured(
             input_contract,
             bind_memo: None,
         }
-        .seeded(front, config.numeric),
+        .seeded(Some((facts, Ok(narrowed))), config.numeric),
     )))
 }
 
@@ -1200,7 +1201,7 @@ fn plan_cpu_configured(
 fn plan_cpu_configured(
     _config: &RuntimeConfig,
     _inputs: PlanInputs<'_>,
-    _front: Option<Front<'_>>,
+    _front: Front<'_>,
 ) -> Result<Plan, BackendError> {
     Err(BackendError::NotCompiled {
         backend: "cpu",
@@ -1479,10 +1480,9 @@ fn fill_candidate_identity(
 #[cfg(feature = "cpu")]
 fn capture_input_contract(
     program: &[Op],
-    symbols: &[u64],
     named: &[(&str, QuantizedBlock<'_>)],
+    shapes: &Shapes,
 ) -> Result<Vec<CpuInputContract>, BackendError> {
-    let shapes = proxima_tensor::infer(program, symbols)?;
     let blocks = resolve_named_blocks(program, named)?;
     proxima_tensor::block_node_ids(program)
         .iter()
@@ -3263,7 +3263,10 @@ mod tests {
     use super::MetalError;
     use super::{BackendError, Engine, GpuDriver};
     use crate::config::KvPaddingPolicy;
-    #[cfg(all(feature = "cuda-driver", feature = "cached-attention-streaming"))]
+    #[cfg(any(
+        all(feature = "cuda-driver", feature = "cached-attention-streaming"),
+        all(feature = "cpu", feature = "instrument")
+    ))]
     use crate::config::RuntimeConfig;
 
     #[test]
@@ -3699,6 +3702,36 @@ mod tests {
         );
         assert_eq!(first.root(), second.root());
         assert_eq!(cpu_plan(&mut plan).step.binds(), 0, "the step never ran its own binder");
+    }
+
+    #[cfg(all(feature = "cpu", feature = "instrument"))]
+    #[test]
+    fn a_configured_cpu_plan_reads_its_input_contract_from_the_entrys_one_inference() {
+        let (program, output) = rows_program();
+        let values = [1.0, 2.0];
+        let named = [("input", values.as_slice().into())];
+        let config = RuntimeConfig {
+            engine: String::from("cpu"),
+            ..RuntimeConfig::default()
+        };
+
+        let (planned, plan_infers) = infers_during(|| {
+            super::plan_configured_candidate(
+                &config,
+                Engine::Cpu,
+                None,
+                &program,
+                &[2],
+                &named,
+                &[output],
+            )
+        });
+
+        planned.expect("plans the rows program under the configured cpu entry");
+        assert_eq!(
+            plan_infers, 1,
+            "the entry's one inference is also the input contract's shapes: {plan_infers}"
+        );
     }
 
     #[cfg(all(feature = "cpu", feature = "instrument"))]
