@@ -17,9 +17,7 @@ use super::FULL_UNROLL;
 use super::layout_render::{SCALAR_SPELLINGS, WORD};
 use crate::epilogue::operand_aliases;
 use crate::lowering::{Codec, reduction_dims};
-use crate::render::{
-    self, Dialect, FragmentShape, HardwareScalar, Intrinsic, accumulator_row, identity_init,
-};
+use crate::render::{self, Dialect, FragmentShape, HardwareScalar, Intrinsic, accumulator_row};
 
 /// The Metal dialect.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -259,10 +257,6 @@ impl Dialect for Msl {
         Some(format!(
             "{indent}{element_type} reduced = {combine}({value});\n"
         ))
-    }
-
-    fn lane_identity(&self, op: ScalarOp, accumulator: DType) -> Option<String> {
-        self.fold_init(identity_init(op)?, accumulator)
     }
 
     fn fold_init(&self, init: ReduceInit, accumulator: DType) -> Option<String> {

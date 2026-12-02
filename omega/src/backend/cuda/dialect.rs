@@ -360,16 +360,6 @@ impl Dialect for Cuda {
         }
     }
 
-    fn lane_identity(&self, op: ScalarOp, _accumulator: DType) -> Option<String> {
-        match op {
-            ScalarOp::Add => Some("0.0f".into()),
-            ScalarOp::Multiply => Some("1.0f".into()),
-            ScalarOp::Maximum => Some("-__int_as_float(0x7f800000)".into()),
-            ScalarOp::Minimum => Some("__int_as_float(0x7f800000)".into()),
-            _ => None,
-        }
-    }
-
     fn counted_loop(&self, counter: &str, bound: &str) -> Option<String> {
         let index = self.index()?;
         Some(format!(
@@ -687,5 +677,27 @@ pub(crate) fn operand_read(
             offset,
             &packed_accessor_name(quantized, &format),
         ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_maximum_lane_identity_is_the_negative_infinity_fold_start_in_every_row() {
+        let dialect = Cuda {
+            target: Target::CUDA,
+        };
+        let mut checked = 0;
+        for row in HardwareScalar::all(&dialect) {
+            let accumulator = DType::Layout(row.layout());
+            assert_eq!(
+                dialect.lane_identity(ScalarOp::Maximum, accumulator),
+                dialect.fold_init(ReduceInit::NegativeInfinity, accumulator)
+            );
+            checked += 1;
+        }
+        assert!(checked > 0, "the dialect spells at least one row");
     }
 }

@@ -13,7 +13,7 @@ use alloc::vec::Vec;
 use proxima_numeric::DType;
 use proxima_tensor::{BoundOp, BoundOperand, ComposedBody, ReduceInit, ScalarOp};
 
-use super::{fragment::FragmentShape, hardware::HardwareScalar};
+use super::{fragment::FragmentShape, hardware::HardwareScalar, reduce::identity_init};
 use crate::lowering::Codec;
 
 /// An operation every dialect spells with its own intrinsic name.
@@ -210,9 +210,10 @@ pub trait Dialect {
     }
     /// The value a non-leader lane of a cross-lane fold seeds its accumulator with so merging it
     /// into the combine never changes the result; `None` when `op` has no identity or the
-    /// dialect spells none.
-    fn lane_identity(&self, _op: ScalarOp, _accumulator: DType) -> Option<String> {
-        None
+    /// dialect spells none. The default maps `op` to its identity through [`identity_init`] and
+    /// spells it with [`Dialect::fold_init`], so every dialect that spells a fold start has it.
+    fn lane_identity(&self, op: ScalarOp, accumulator: DType) -> Option<String> {
+        self.fold_init(identity_init(op)?, accumulator)
     }
     /// The head of a counted loop over `counter` from zero to `bound`, through its opening brace.
     fn counted_loop(&self, _counter: &str, _bound: &str) -> Option<String> {

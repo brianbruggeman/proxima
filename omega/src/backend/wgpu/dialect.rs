@@ -399,18 +399,6 @@ impl Dialect for Wgsl {
         }
     }
 
-    fn lane_identity(&self, op: ScalarOp, accumulator: DType) -> Option<String> {
-        let row = accumulator_row(self, accumulator)?;
-        let infinity = |bits: u64| self.to_scalar(row, &format!("0x{bits:x}u"));
-        match op {
-            ScalarOp::Add => Some(self.literal(row, "0.0")),
-            ScalarOp::Multiply => Some(self.literal(row, "1.0")),
-            ScalarOp::Maximum => infinity(row.negative_infinity_bits()),
-            ScalarOp::Minimum => infinity(row.infinity_bits()),
-            _ => None,
-        }
-    }
-
     fn counted_loop(&self, counter: &str, bound: &str) -> Option<String> {
         let index = self.index()?;
         Some(format!(
@@ -716,6 +704,21 @@ mod tests {
         assert_eq!(subgroup_combine_fn(ScalarOp::Subtract), None);
         assert_eq!(subgroup_combine_fn(ScalarOp::Add), None);
         assert_eq!(subgroup_combine_fn(ScalarOp::Maximum), Some("subgroupMax"));
+    }
+
+    #[test]
+    fn the_maximum_lane_identity_is_the_negative_infinity_fold_start_in_every_row() {
+        let dialect = Wgsl::with_narrow_float(true);
+        let mut checked = 0;
+        for row in HardwareScalar::all(&dialect) {
+            let accumulator = DType::Layout(row.layout());
+            assert_eq!(
+                dialect.lane_identity(ScalarOp::Maximum, accumulator),
+                dialect.fold_init(ReduceInit::NegativeInfinity, accumulator)
+            );
+            checked += 1;
+        }
+        assert!(checked > 0, "the dialect spells at least one row");
     }
 
     #[test]
