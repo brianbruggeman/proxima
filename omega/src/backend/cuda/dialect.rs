@@ -209,7 +209,22 @@ impl Dialect for Cuda {
         Some(format!("{ty} {name}{extents};"))
     }
 
+    fn float_literal(&self, digits: &str) -> String {
+        format!("{digits}f")
+    }
+
+    fn non_finite_literal(&self, nan: bool, negative: bool) -> String {
+        match (nan, negative) {
+            (true, _) => String::from("NAN"),
+            (false, true) => String::from("-__int_as_float(0x7f800000)"),
+            (false, false) => String::from("__int_as_float(0x7f800000)"),
+        }
+    }
+
     fn uniforms(&self, fields: &[String]) -> Option<String> {
+        if let [field] = fields {
+            return Some(format!("struct Uniforms {{ {field} }};\n\n"));
+        }
         let body = fields
             .iter()
             .map(|field| format!("    {field}\n"))

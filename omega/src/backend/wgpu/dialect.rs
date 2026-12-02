@@ -189,6 +189,19 @@ impl Dialect for Wgsl {
         format!("{target} = {target} / {divisor}")
     }
 
+    fn non_finite_literal(&self, nan: bool, negative: bool) -> String {
+        let bits = match (nan, negative) {
+            (true, _) => "0x7fc00000u",
+            (false, true) => "0xff800000u",
+            (false, false) => "0x7f800000u",
+        };
+        self.to_scalar(WORD, bits).unwrap_or_default()
+    }
+
+    fn fill_value(&self, _element_type: &str, literal: &str) -> String {
+        String::from(literal)
+    }
+
     fn uniforms(&self, fields: &[String]) -> Option<String> {
         let body = fields
             .iter()

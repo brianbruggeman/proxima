@@ -232,8 +232,7 @@ pub fn emit_wgsl(resolved: &BoundOp, caps: WgslCaps) -> Result<WgslKernel, EmitE
             source.push_str(&kernel);
             source
         }
-        BoundOpKind::Iota => render_iota(resolved, &entry)?,
-        BoundOpKind::Constant { value } => render_constant(resolved, &entry, *value)?,
+        BoundOpKind::Iota | BoundOpKind::Constant { .. } => render_leaf(resolved, &entry)?,
         BoundOpKind::CachedAttention { .. } => {
             return Err(EmitError::UnsupportedOpKind {
                 node: resolved.node,
@@ -1423,63 +1422,15 @@ fn render_reduce_cooperative(
     Ok(source)
 }
 
-/// WGSL spelling for a literal `f32` — the counterpart of
-/// `crate::msl::msl_literal`. NaN/infinity have no portable WGSL literal
-/// spelling (WGSL float literals must be finite), so they are bitcast from
-/// their exact IEEE-754 bit pattern, the same trick [`fold_init_tokens`]
-/// already uses for `ReduceInit::NegativeInfinity`/`PositiveInfinity`.
-fn wgsl_literal(value: f32) -> String {
-    if value.is_nan() {
-        return "bitcast<f32>(0x7fc00000u)".to_string();
-    }
-    if value.is_infinite() {
-        return if value.is_sign_negative() {
-            "bitcast<f32>(0xff800000u)".to_string()
-        } else {
-            "bitcast<f32>(0x7f800000u)".to_string()
-        };
-    }
-    format!("{value:?}")
-}
-
-/// [`BoundOpKind::Iota`]'s kernel: the output value at each position is the
-/// thread's own grid coordinate — the WGSL counterpart of
-/// `crate::msl::render_iota`. No operand buffers, no body; every kernel
-/// already computes `gid`, so there is nothing to derive beyond widening it
-/// to the output buffer's `f32`.
-fn render_iota(resolved: &BoundOp, entry: &str) -> Result<String, EmitError> {
-    let mut uniforms = String::new();
-    uniforms.push_str("struct Uniforms {\n    total_elements: i32,\n};\n");
-
+/// [`BoundOpKind::Iota`] and [`BoundOpKind::Constant`]: the shared [`render::leaf`] body behind
+/// the WGSL module head. The output buffer is always `array<f32>` regardless of the node's own
+/// dtype (see the module doc's "f16 here is COMPUTE only" note).
+fn render_leaf(resolved: &BoundOp, entry: &str) -> Result<String, EmitError> {
     let mut source = String::new();
-    preamble(&mut source, 0, 0, 0, &[], "f32", &uniforms)?;
-    kernel_signature(&mut source, entry);
-    source.push_str("    if (gid >= u.total_elements) { return; }\n");
-    source.push_str("    out[gid] = f32(gid);\n");
-    source.push_str("}\n");
-    let _ = resolved;
-    Ok(source)
-}
-
-/// [`BoundOpKind::Constant`]'s kernel: every output element is the same
-/// literal `value`, no operand buffers and no per-element compute at all —
-/// the WGSL counterpart of `crate::msl::render_iota`'s sibling for a
-/// constant-fill node. The output buffer is always `array<f32>` regardless
-/// of the node's own dtype (see the module doc's "f16 here is COMPUTE only"
-/// note), so this writes the literal directly with no `element_type` cast to
-/// thread through.
-fn render_constant(resolved: &BoundOp, entry: &str, value: f32) -> Result<String, EmitError> {
-    let mut uniforms = String::new();
-    uniforms.push_str("struct Uniforms {\n    total_elements: i32,\n};\n");
-
-    let mut source = String::new();
-    preamble(&mut source, 0, 0, 0, &[], "f32", &uniforms)?;
-    kernel_signature(&mut source, entry);
-    source.push_str("    if (gid >= u.total_elements) { return; }\n");
-    let literal = wgsl_literal(value);
-    source.push_str(&format!("    out[gid] = {literal};\n"));
-    source.push_str("}\n");
-    let _ = resolved;
+    push_preamble_head(&mut source, "f32", &[])?;
+    let kernel = render::leaf(&Wgsl::with_narrow_float(true), resolved, entry, "f32")
+        .map_err(|refusal| EmitError::WgslLayoutRefused { refusal })?;
+    source.push_str(&kernel);
     Ok(source)
 }
 
@@ -1988,9 +1939,19 @@ mod tests {
 
     #[test]
     fn a_nan_constant_emits_a_bitcast_not_a_bare_literal() {
-        assert_eq!(wgsl_literal(f32::NAN), "bitcast<f32>(0x7fc00000u)");
-        assert_eq!(wgsl_literal(f32::NEG_INFINITY), "bitcast<f32>(0xff800000u)");
-        assert_eq!(wgsl_literal(f32::INFINITY), "bitcast<f32>(0x7f800000u)");
+        let dialect = Wgsl::with_narrow_float(true);
+        assert_eq!(
+            render::float_text(&dialect, f32::NAN),
+            "bitcast<f32>(0x7fc00000u)"
+        );
+        assert_eq!(
+            render::float_text(&dialect, f32::NEG_INFINITY),
+            "bitcast<f32>(0xff800000u)"
+        );
+        assert_eq!(
+            render::float_text(&dialect, f32::INFINITY),
+            "bitcast<f32>(0x7f800000u)"
+        );
     }
 
     #[test]

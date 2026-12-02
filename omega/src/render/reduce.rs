@@ -736,7 +736,7 @@ pub fn reduce_serial<D: Dialect>(
 /// The uniforms struct of `fields` and the kernel entry through `gid`: one buffer per operand
 /// typed `operand_types[position]` (`element_type` when it names none, the dialect's packed
 /// element for a packed operand), then `epilogues` and `gathers` buffers.
-fn kernel_head<D: Dialect>(
+pub(super) fn kernel_head<D: Dialect>(
     dialect: &D,
     fields: &[String],
     quantized: &[Option<Codec>],

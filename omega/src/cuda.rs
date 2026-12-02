@@ -82,7 +82,7 @@ use crate::lowering::{
     gather_slots, lower, operand_dtype, packed_reduction_in_order, program_operand_dtypes,
     reduction_dims,
 };
-use crate::render::{Dialect, HardwareScalar, hardware_facts};
+use crate::render::{self, Dialect, HardwareScalar, hardware_facts};
 use proxima_tensor::index32_reach_fits;
 use target::Target;
 
@@ -403,8 +403,7 @@ pub(crate) fn emit_on_target(
             source.push_str(&kernel);
             finish_translation_unit(target, source)
         }
-        BoundOpKind::Iota => render_leaf(target, resolved, &entry, None)?,
-        BoundOpKind::Constant { value } => render_leaf(target, resolved, &entry, Some(*value))?,
+        BoundOpKind::Iota | BoundOpKind::Constant { .. } => render_leaf(target, resolved, &entry)?,
         // no CUDA or HIP kernel draws the sink term; rendering the op without it would normalize
         // every head by the wrong denominator
         BoundOpKind::CachedAttention {
@@ -1603,29 +1602,13 @@ pub fn check_uniform_abi(kernel: &CudaKernel, packed: &[u8]) -> Result<usize, St
     Ok(words)
 }
 
-fn render_leaf(
-    target: Target,
-    resolved: &BoundOp,
-    entry: &str,
-    constant: Option<f32>,
-) -> Result<String, EmitError> {
+fn render_leaf(target: Target, resolved: &BoundOp, entry: &str) -> Result<String, EmitError> {
     let element_type = type_token(target, resolved.node, resolved.dtype)?;
-    let word_c = word_c(&target)?;
     let mut source = String::new();
     preamble(target, &mut source);
-    source.push_str(&format!(
-        "struct Uniforms {{ {word_c} total_elements; }};\n\n"
-    ));
-    kernel_signature(target, &mut source, &[], 0, 0, entry, element_type);
-    source.push_str("    if (gid >= u.total_elements) { return; }\n");
-    match constant {
-        Some(value) => source.push_str(&format!(
-            "    out[gid] = ({element_type}){};\n",
-            cuda_float_literal(value)
-        )),
-        None => source.push_str(&format!("    out[gid] = ({element_type})gid;\n")),
-    }
-    source.push_str("}\n");
+    let kernel = render::leaf(&Cuda { target }, resolved, entry, element_type)
+        .map_err(|refusal| EmitError::CudaLayoutRefused { refusal })?;
+    source.push_str(&kernel);
     Ok(finish_translation_unit(target, source))
 }
 
@@ -1784,18 +1767,6 @@ fn render_moe_topk(target: Target, resolved: &BoundOp, entry: &str) -> Result<St
         extras = extra_params.join(", ")
     ));
     Ok(finish_translation_unit(target, source))
-}
-
-pub(crate) fn cuda_float_literal(value: f32) -> String {
-    if value.is_nan() {
-        "NAN".to_string()
-    } else if value == f32::INFINITY {
-        "__int_as_float(0x7f800000)".to_string()
-    } else if value == f32::NEG_INFINITY {
-        "-__int_as_float(0x7f800000)".to_string()
-    } else {
-        format!("{value:?}f")
-    }
 }
 
 /// Which scalar a kernel holds one element of a dtype in.
@@ -2669,28 +2640,7 @@ fn push_chunk_runs(
     Ok(())
 }
 
-fn kernel_signature(
-    target: Target,
-    source: &mut String,
-    quantized: &[Option<Codec>],
-    epilogue_operand_count: usize,
-    gather_count: usize,
-    entry: &str,
-    element_type: &str,
-) {
-    kernel_signature_with_operand_types(
-        target,
-        source,
-        quantized,
-        epilogue_operand_count,
-        gather_count,
-        entry,
-        element_type,
-        &[],
-    );
-}
-
-/// [`kernel_signature`] declaring each plain input in `operand_types[index]` (the scalar its
+/// The kernel signature declaring each plain input in `operand_types[index]` (the scalar its
 /// producer wrote) where given; an empty slice declares every plain input in `element_type`.
 #[allow(clippy::too_many_arguments)] // one context per argument; a bundle would be a type that only relocates them
 fn kernel_signature_with_operand_types(

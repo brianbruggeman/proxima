@@ -684,26 +684,7 @@ pub(super) fn push_body_steps(
     )
 }
 
-pub(super) fn kernel_signature(
-    source: &mut String,
-    quantized: &[Option<Codec>],
-    epilogue_operand_count: usize,
-    gather_count: usize,
-    entry: &str,
-    element_type: &str,
-) {
-    kernel_signature_with_extra_outputs(
-        source,
-        quantized,
-        epilogue_operand_count,
-        gather_count,
-        entry,
-        SignatureTypes::uniform(element_type),
-        0,
-    );
-}
-
-/// [`kernel_signature`] that, when `threadgroup_threads`, also binds `stage_tid` and
+/// The kernel signature that, when `threadgroup_threads`, also binds `stage_tid` and
 /// `stage_threads`: the thread's index in its threadgroup and the threadgroup's thread count,
 /// which a copy into threadgroup memory strides by.
 pub(super) fn kernel_signature_with_threadgroup_threads(
@@ -733,39 +714,6 @@ pub(super) fn kernel_signature_with_threadgroup_threads(
 pub(super) struct SignatureTypes<'a> {
     pub(super) element_type: &'a str,
     pub(super) operand_types: &'a [&'a str],
-}
-
-impl<'a> SignatureTypes<'a> {
-    pub(super) fn uniform(element_type: &'a str) -> Self {
-        Self {
-            element_type,
-            operand_types: &[],
-        }
-    }
-}
-
-// `extra_outputs` second-and-later output buffers, named `extra_out{index}`, bound after the
-// uniforms (and fault) slot at the indices `encode_op` hands an op's extra outputs: right past
-// `Kernel::bindings`, which is where `BoundOp::twin_node` lands.
-pub(super) fn kernel_signature_with_extra_outputs(
-    source: &mut String,
-    quantized: &[Option<Codec>],
-    epilogue_operand_count: usize,
-    gather_count: usize,
-    entry: &str,
-    types: SignatureTypes,
-    extra_outputs: usize,
-) {
-    push_signature_operands(
-        source,
-        quantized,
-        epilogue_operand_count,
-        gather_count,
-        entry,
-        types,
-        extra_outputs,
-    );
-    push_signature_tail(source, false);
 }
 
 const STAGE_SCALAR_PARAMETERS: &str = "    uint stage_tid [[thread_position_in_threadgroup]],\n    uint stage_threads [[threads_per_threadgroup]]";
@@ -1349,57 +1297,17 @@ pub(super) fn codec_element_fn_name(codec: Codec) -> &'static str {
     }
 }
 
-/// [`BoundOpKind::Iota`]'s kernel: no operand buffers, no gather, no body —
-/// the output value at each position is the thread's own grid coordinate,
-/// which every kernel already computes as `gid`, so there is nothing to
-/// derive beyond casting it to the node's element type. Reuses
-/// [`kernel_signature`] with `operand_count = 0`, `gather_count = 0` so the
-/// buffer-index arithmetic (`out` at 0, `Uniforms` at 1) stays the one place
-/// that owns it rather than being re-derived here.
-pub(super) fn render_iota(resolved: &BoundOp, entry: &str) -> Result<String, EmitError> {
+/// [`BoundOpKind::Iota`] and [`BoundOpKind::Constant`]: the shared [`render::leaf`] body behind
+/// Metal's preamble. A constant's literal is baked into the source rather than passed as a
+/// uniform, so both share [`crate::metal`]'s `pack_leaf_uniforms`; `kernel_entry` folds the
+/// value's bits into the entry name to keep the kernel cache correct.
+pub(super) fn render_leaf(resolved: &BoundOp, entry: &str) -> Result<String, EmitError> {
     let element_type = type_token(resolved.node, resolved.dtype)?;
-
     let mut source = String::new();
     preamble(&mut source);
-
-    source.push_str("struct Uniforms {\n");
-    source.push_str("    long total_elements;\n");
-    source.push_str("};\n\n");
-
-    kernel_signature(&mut source, &[], 0, 0, entry, element_type);
-    source.push_str("    if ((long)gid >= u.total_elements) { return; }\n");
-    source.push_str(&format!("    out[gid] = ({element_type})gid;\n"));
-    source.push_str("}\n");
-    Ok(source)
-}
-
-/// [`BoundOpKind::Constant`]'s kernel, the same shape as [`render_iota`]'s
-/// with the position swapped for the literal. The literal is baked into the
-/// source rather than passed as a uniform so the `Uniforms` struct stays
-/// byte-identical to `render_iota`'s and both share
-/// [`crate::metal`]'s `pack_leaf_uniforms`; `kernel_entry` folds the value's
-/// bits into the entry name to keep the kernel cache correct.
-pub(super) fn render_constant(
-    resolved: &BoundOp,
-    entry: &str,
-    value: f32,
-) -> Result<String, EmitError> {
-    let element_type = type_token(resolved.node, resolved.dtype)?;
-
-    let mut source = String::new();
-    preamble(&mut source);
-
-    source.push_str("struct Uniforms {\n");
-    source.push_str("    long total_elements;\n");
-    source.push_str("};\n\n");
-
-    kernel_signature(&mut source, &[], 0, 0, entry, element_type);
-    source.push_str("    if ((long)gid >= u.total_elements) { return; }\n");
-    source.push_str(&format!(
-        "    out[gid] = ({element_type}){};\n",
-        msl_literal(value)
-    ));
-    source.push_str("}\n");
+    let kernel = render::leaf(&Msl, resolved, entry, element_type)
+        .map_err(|refusal| EmitError::MslLayoutRefused { refusal })?;
+    source.push_str(&kernel);
     Ok(source)
 }
 
@@ -1694,23 +1602,6 @@ pub(super) fn render_moe_topk(resolved: &BoundOp, entry: &str) -> Result<String,
          }}\n"
     ));
     Ok(source)
-}
-
-/// One `f32` as MSL source text. `Debug`'s shortest round-trip decimal is
-/// what MSL's own float grammar accepts, except for the values it has no
-/// decimal spelling for.
-pub(super) fn msl_literal(value: f32) -> String {
-    if value.is_nan() {
-        return "NAN".to_string();
-    }
-    if value.is_infinite() {
-        return if value.is_sign_negative() {
-            "-INFINITY".to_string()
-        } else {
-            "INFINITY".to_string()
-        };
-    }
-    format!("{value:?}")
 }
 
 /// Number of simdgroups `render_cached_attention` splits one

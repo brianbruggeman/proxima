@@ -31,4 +31,7 @@ pub enum Refusal {
     /// The shared reduce fold was asked to render an op that is not a reduce.
     #[error("the op is not a reduce")]
     NotAReduce,
+    /// The shared leaf body was asked to render an op that is neither an iota nor a constant.
+    #[error("the op is not a leaf")]
+    NotALeaf,
 }

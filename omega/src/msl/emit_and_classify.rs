@@ -436,8 +436,7 @@ pub(crate) fn emit_with_unresolved_splices(
             reason: "round-merged reduce (BoundOpKind::RoundBatchedReduce) has no \
                      z-addressed Metal renderer without metal-moe-mul-mat-id",
         }),
-        BoundOpKind::Iota => render_iota(resolved, &entry),
-        BoundOpKind::Constant { value } => render_constant(resolved, &entry, *value),
+        BoundOpKind::Iota | BoundOpKind::Constant { .. } => render_leaf(resolved, &entry),
         BoundOpKind::GatedDeltaNet { .. } => render_gated_delta_net(resolved, &entry),
         BoundOpKind::MoeTopK { .. } => render_moe_topk(resolved, &entry),
         BoundOpKind::TopFractionSelect { .. } => render_top_fraction_select(resolved, &entry),

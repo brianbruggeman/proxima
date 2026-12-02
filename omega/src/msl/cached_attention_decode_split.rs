@@ -1,6 +1,8 @@
 use super::cached_attention_render::decode_index_tokens;
+use super::dialect::Msl;
 use super::layout_render::{block_unpack_msl, readable_block_layout, scalar_cache_read};
 use super::*;
+use crate::render::float_text;
 use proxima_numeric::block_layout::BlockLayout;
 use proxima_tensor::bind::ScorePlanes;
 
@@ -265,7 +267,7 @@ pub(super) fn render_cached_attention_decode_split(
         ("@KV_HEADS@", kv_heads.to_string()),
         ("@QUERY_GROUPS@", query_groups.to_string()),
         ("@HEAD_DIM@", head_dim.to_string()),
-        ("@SCALE@", msl_literal(*scale)),
+        ("@SCALE@", float_text(&Msl, *scale)),
         ("@CACHED_LOWER@", cached_lower),
         ("@NEW_UPPER@", new_upper),
         ("@INDEX@", index_type.to_string()),

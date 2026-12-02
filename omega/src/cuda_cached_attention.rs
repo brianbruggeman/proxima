@@ -6,14 +6,16 @@ use proxima_numeric::codec::Codec;
 use proxima_numeric::{DType, NumericPolicy};
 use proxima_tensor::{BoundOp, BoundOpKind, ScorePlanes};
 
+use crate::backend::cuda::dialect::Cuda;
 use crate::cuda_layout::layout_load_cuda;
 use crate::identity::description_fingerprint;
 use crate::msl::layout_render::readable_scalar_cache;
+use crate::render::float_text;
 
 use crate::cuda::mma_gemm::MMA_INSTRUCTION;
 use crate::cuda::target::Target;
 use crate::cuda::{
-    CudaAttentionClass, cuda_cached_attention_class, cuda_float_literal, finish_translation_unit, preamble, type_token,
+    CudaAttentionClass, cuda_cached_attention_class, finish_translation_unit, preamble, type_token,
     word_c,
 };
 use crate::cuda_cached_attention_mma::{MMA_ATTENTION_BODY, MMA_ATTENTION_HELPERS};
@@ -263,7 +265,12 @@ pub(crate) fn render_attention(
          \x20   constexpr float scale = {scale};\n\
          \x20   {cached_rows_decl}\n\
          \x20   {pass_planes}",
-        scale = cuda_float_literal(*scale),
+        scale = float_text(
+            &Cuda {
+                target: Target::CUDA
+            },
+            *scale
+        ),
     ));
     source.push_str(tail);
     Ok(finish_translation_unit(crate::cuda::target::Target::CUDA, source))

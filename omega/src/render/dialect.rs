@@ -151,6 +151,23 @@ pub trait Dialect {
     fn local_array(&self, ty: &str, name: &str, dims: &[usize]) -> Option<String> {
         self.array(ty, name, dims)
     }
+    /// A finite float literal from its shortest round-trip `digits`.
+    fn float_literal(&self, digits: &str) -> String {
+        String::from(digits)
+    }
+    /// The literal of a NaN, or of an infinity of the given sign, which no decimal spells.
+    fn non_finite_literal(&self, nan: bool, negative: bool) -> String {
+        match (nan, negative) {
+            (true, _) => String::from("NAN"),
+            (false, true) => String::from("-INFINITY"),
+            (false, false) => String::from("INFINITY"),
+        }
+    }
+    /// `literal` as an element of `element_type` for a fill: converted to the type, or left alone
+    /// for a dialect whose literal already is the buffer's element.
+    fn fill_value(&self, element_type: &str, literal: &str) -> String {
+        self.cast(element_type, literal)
+    }
     /// The statement dividing the local `target` by `divisor` in place, with no terminator.
     fn divide_assign(&self, target: &str, divisor: &str) -> String {
         format!("{target} /= {divisor}")

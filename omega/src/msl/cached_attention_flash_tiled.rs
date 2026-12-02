@@ -1,6 +1,8 @@
+use super::dialect::Msl;
 use super::layout_render::{hardware_type, readable_scalar_cache};
 use super::*;
 use crate::attention_geometry as geometry;
+use crate::render::float_text;
 use proxima_numeric::float_layout::FloatLayout;
 
 /// Simdgroups per flash threadgroup: llama.cpp's `nsg` for a head of fewer than 512 elements,
@@ -137,7 +139,7 @@ pub(super) fn render_cached_attention_flash_tiled(
         ("@QK_PER_SG@", (block / 8 / simdgroups).to_string()),
         ("@ITEMS@", (block / 32).to_string()),
         ("@THREADS@", (simdgroups * 32).to_string()),
-        ("@SCALE@", msl_literal(*scale)),
+        ("@SCALE@", float_text(&Msl, *scale)),
         ("@CACHED_LOWER@", cached_lower),
         ("@ALIGN_ROWS@", flash_row_alignment(&resolved.kind).to_string()),
         ("@QOP_FRAG@", format!("simdgroup_{operand}8x8")),

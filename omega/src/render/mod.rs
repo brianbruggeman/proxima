@@ -15,6 +15,7 @@ mod fragment;
 mod elementwise;
 mod hardware;
 mod layout;
+mod leaf;
 mod reduce;
 mod refusal;
 
@@ -44,6 +45,7 @@ pub use elementwise::elementwise;
 pub(crate) use hardware::HARDWARE_COUNT;
 pub use hardware::{HardwareScalar, hardware_facts};
 pub use layout::{load, store, store_nan_branch, unpack};
+pub use leaf::{float_text, leaf};
 pub use reduce::{
     accumulator_row, lane_fold, lane_loop, ordered_fold, reduce_epilogue_value,
     reduce_epilogue_write, reduce_serial, scan,

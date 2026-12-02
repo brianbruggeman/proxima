@@ -6,7 +6,7 @@ use super::layout_render::{
 use super::signature_tokens_prelude::{QUERY_STAGE_PAD, query_tile_staged};
 use super::*;
 use super::dialect::Msl;
-use crate::render::{Dialect, HardwareScalar, render_fragments};
+use crate::render::{Dialect, HardwareScalar, float_text, render_fragments};
 use proxima_numeric::float_layout::FloatLayout;
 use proxima_tensor::bind::ScorePlanes;
 
@@ -570,7 +570,7 @@ pub(super) fn render_cached_attention_row_tiled_with(
         ("@KV_HEADS@", kv_heads.to_string()),
         ("@QUERY_GROUPS@", query_groups.to_string()),
         ("@HEAD_DIM@", head_dim.to_string()),
-        ("@SCALE@", msl_literal(*scale)),
+        ("@SCALE@", float_text(&Msl, *scale)),
         ("@CACHED_LOWER@", cached_lower),
         ("@NEW_UPPER@", new_upper),
         ("@NEW_KEY_EVEN@", new_key_even),

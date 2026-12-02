@@ -7,8 +7,10 @@ use super::signature_tokens_prelude::resolve_preamble_splices;
 use proxima_numeric::float_layout::FloatLayout;
 use proxima_tensor::bind::ScorePlanes;
 
+use super::dialect::Msl;
 use super::layout_render::{readable_block_layout, readable_scalar_cache, scalar_cache_read};
 use super::*;
+use crate::render::float_text;
 
 /// `BoundOpKind::CachedAttention`'s Metal kernel: online (running max/sum,
 /// register-resident weighted-value accumulator) softmax attention over a
@@ -551,7 +553,7 @@ pub(super) fn render_cached_attention_with_mma_selection(
     };
     source.push_str(&format!(
         "    {row_count_decl} constexpr long kv_heads = {kv_heads}; constexpr long query_groups = {query_groups}; constexpr long head_dim = {head_dim}; constexpr float scale = {}; constexpr long cached_lower = {cached_lower}; {new_upper_decl}{pass_dim_decl}\n",
-        msl_literal(*scale),
+        float_text(&Msl, *scale),
     ));
     // One threadgroup per (query_row, kv_head) pair -- `tiled_gemm_
     // threadgroup_width`'s `CachedAttention` arm dispatches exactly
