@@ -903,11 +903,11 @@ pub(super) fn run_typed_program<T: Element>(
         buffers[node.0 as usize] = Some(Cow::Borrowed(data));
     }
 
-    let resolved = bind::bind(
+    let resolved = bind_step(
         program,
         &shapes,
         &effective_outputs,
-        NumericPolicy::bit_exact(),
+        &bind::LeafFormats::none(),
     )?;
 
     let retires = node_retirement(&resolved, &effective_outputs);
@@ -1094,11 +1094,11 @@ where
         }
     }
 
-    let resolved = bind::bind(
+    let resolved = bind_step(
         program,
         &shapes,
         &effective_outputs,
-        NumericPolicy::bit_exact(),
+        &bind::LeafFormats::none(),
     )?;
 
     let retires = node_retirement(&resolved, &effective_outputs);

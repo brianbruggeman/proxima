@@ -786,6 +786,23 @@ pub fn step_bind_request(
     Ok((shapes, planning_outputs, formats))
 }
 
+/// [`bind_step_ops`] at the options every evaluator without a plan binds under: cached-attention and
+/// graph fusion on, bit-exact numerics. A caller with packed leaves passes their formats; one without passes
+/// [`bind::LeafFormats::none`].
+pub(super) fn bind_step(
+    program: &[Op],
+    shapes: &shape::Shapes,
+    outputs: &[NodeId],
+    leaf_formats: &bind::LeafFormats,
+) -> Result<Vec<BoundOp>, TensorError> {
+    let options = StepOptions {
+        fuse_cached_attention: true,
+        allow_fusion: true,
+        numeric_policy: NumericPolicy::bit_exact(),
+    };
+    bind_step_ops(program, shapes, outputs, options, leaf_formats)
+}
+
 pub(super) fn bind_step_blocks<'call>(
     program: &[Op],
     shapes: &shape::Shapes,
