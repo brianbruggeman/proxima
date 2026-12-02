@@ -9567,6 +9567,17 @@ fn q6k_multi_row_kernel_decodes_each_super_block_once_for_the_token_group() {
         let source = emit_with_knobs(&bound, NumericPolicy::default(), &knobs)
             .expect("q6k multi-row emits")
             .source;
+        let name = format!("multi_row_tokens{tokens}");
+        let path = format!(
+            "{}/src/msl_reduce_golden/{name}.msl",
+            env!("CARGO_MANIFEST_DIR")
+        );
+        crate::reduce_golden_cases_tests::assert_golden(
+            "PROXIMA_WRITE_MSL_REDUCE_GOLDEN",
+            &path,
+            &name,
+            &source,
+        );
 
         assert!(
             source.contains("level0[i] = (float)((int)((((uint)low_codes[i + 0u] >> 0u) & 0xfu) | ((((uint)high_codes[i + 0u] >> 0u) & 0x3u) << 4u)) - 32);")

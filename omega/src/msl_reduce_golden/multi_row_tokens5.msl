@@ -1,0 +1,180 @@
+#include <metal_stdlib>
+using namespace metal;
+
+inline float proxima_erf(float x) {
+    float sign = x < 0.0f ? -1.0f : 1.0f;
+    float magnitude = fabs(x);
+    float t = 1.0f / fma(0.3275911f, magnitude, 1.0f);
+    float poly = t * fma(fma(fma(fma(1.061405429f, t, -1.453152027f), t, 1.421413741f), t, -0.284496736f), t, 0.254829592f);
+    return sign * fma(poly, -exp(-magnitude * magnitude), 1.0f);
+}
+
+struct Uniforms {
+    long output_total;
+    long reduction_total;
+    long output_extents[2];
+    long reduction_extents[1];
+    long operand_base[2];
+    long operand_strides[2][3];
+    long out_base;
+    long out_strides[3];
+};
+
+kernel void omega_reduce_r3_o2_n2_multiply_add_zero(
+    device const uchar* in0 [[buffer(0)]],
+    device const float* in1 [[buffer(1)]],
+    device float* out [[buffer(2)]],
+    constant Uniforms& u [[buffer(3)]],
+    uint gid [[thread_position_in_grid]])
+{
+    long output_index = (long)gid / 32;
+    uint lane = gid % 32u;
+    long feature_total = 1;
+    feature_total *= u.output_extents[1];
+    long token_total = 1;
+    token_total *= u.output_extents[0];
+    long feature_base = (feature_total + 2 - 1) / 2;
+    long token_group = output_index / feature_base;
+    long feature_group = output_index % feature_base;
+    long feature_first = feature_group * 2;
+    long token_first = token_group * 8;
+    float sumf[8][2];
+    for (int s = 0; s < 8; ++s) {
+        for (int q = 0; q < 2; ++q) {
+            sumf[s][q] = (lane == 0u) ? (0.0f) : (0.0f);
+        }
+    }
+    long weight_base[2];
+    long feature_coord[2][3];
+    for (int q = 0; q < 2; ++q) {
+        long flat = feature_first + q;
+        long remaining = (flat < feature_total) ? flat : (feature_total - 1);
+        feature_coord[q][0] = 0;
+        feature_coord[q][1] = 0;
+        feature_coord[q][2] = 0;
+        feature_coord[q][1] = remaining % u.output_extents[1]; remaining /= u.output_extents[1];
+        long wb = u.operand_base[0];
+        wb += feature_coord[q][1] * u.operand_strides[0][1];
+        weight_base[q] = wb;
+    }
+    long other_base[8];
+    long token_coord[8][3];
+    for (int s = 0; s < 8; ++s) {
+        long flat = token_first + s;
+        long remaining = (flat < token_total) ? flat : (token_total - 1);
+        token_coord[s][0] = 0;
+        token_coord[s][1] = 0;
+        token_coord[s][2] = 0;
+        token_coord[s][0] = remaining % u.output_extents[0]; remaining /= u.output_extents[0];
+        long ob = u.operand_base[1];
+        ob += token_coord[s][0] * u.operand_strides[1][0];
+        other_base[s] = ob;
+    }
+    long other_stride = u.operand_strides[1][2];
+    uint ix = (uint)lane % 2u;
+    uint it = (uint)lane / 2u;
+    uint ir = it % 8u;
+    uint iq = it / 8u;
+    int super_blocks = (int)u.reduction_total / 256;
+    int ib_first = (int)ix;
+    int ib_step = 2;
+    long blk_step = (long)ib_step * 210;
+    device const uchar *blk_ptr[2];
+    #pragma clang loop unroll(full)
+    for (int q = 0; q < 2; ++q) {
+        blk_ptr[q] = in0 + ((long)((int)weight_base[q] / 256) + (long)ib_first) * 210;
+    }
+    uint low_offset = 0u + ir * 4u + iq * 64u;
+    uint high_offset = 128u + ir * 4u + iq * 32u;
+    uint scale_offset = 192u + (ir * 4u) / 16u + iq * 8u;
+    long y_step = (long)ib_step * 256;
+    long y_offset = (long)ib_first * 256 + (long)(4u * ir + 128u * iq);
+    for (int ib = ib_first; ib < super_blocks; ib += ib_step) {
+        #pragma clang loop unroll(full)
+        for (int q = 0; q < 2; ++q) {
+            device const uchar *blk = blk_ptr[q];
+            device const uchar *low_codes = blk + low_offset;
+            device const uchar *high_codes = blk + high_offset;
+            device const uchar *scales = blk + scale_offset;
+            float dall = (float)(*(device const half *)(blk + 208u));
+            float level0[4];
+            float level1[4];
+            float level2[4];
+            float level3[4];
+            #pragma clang loop unroll(full)
+            for (uint i = 0u; i < 4u; ++i) {
+                level0[i] = (float)((int)((((uint)low_codes[i + 0u] >> 0u) & 0xfu) | ((((uint)high_codes[i + 0u] >> 0u) & 0x3u) << 4u)) - 32);
+                level1[i] = (float)((int)((((uint)low_codes[i + 32u] >> 0u) & 0xfu) | ((((uint)high_codes[i + 0u] >> 2u) & 0x3u) << 4u)) - 32);
+                level2[i] = (float)((int)((((uint)low_codes[i + 0u] >> 4u) & 0xfu) | ((((uint)high_codes[i + 0u] >> 4u) & 0x3u) << 4u)) - 32);
+                level3[i] = (float)((int)((((uint)low_codes[i + 32u] >> 4u) & 0xfu) | ((((uint)high_codes[i + 0u] >> 6u) & 0x3u) << 4u)) - 32);
+            }
+            #pragma clang loop unroll(full)
+            for (int s = 0; s < 8; ++s) {
+                device const float *y4 = in1 + other_base[s] + y_offset;
+                float sums0 = 0.0f;
+                float sums1 = 0.0f;
+                float sums2 = 0.0f;
+                float sums3 = 0.0f;
+                #pragma clang loop unroll(full)
+                for (uint i = 0u; i < 4u; ++i) {
+                    sums0 += y4[i + 0u] * level0[i];
+                    sums1 += y4[i + 32u] * level1[i];
+                    sums2 += y4[i + 64u] * level2[i];
+                    sums3 += y4[i + 96u] * level3[i];
+                }
+                sumf[s][q] = sumf[s][q] + dall * (sums0 * (float)(char)scales[0u] + sums1 * (float)(char)scales[2u] + sums2 * (float)(char)scales[4u] + sums3 * (float)(char)scales[6u]);
+            }
+        }
+        #pragma clang loop unroll(full)
+        for (int q = 0; q < 2; ++q) { blk_ptr[q] += blk_step; }
+        y_offset += y_step;
+    }
+    float reduced_0_0 = simd_sum(sumf[0][0]);
+    float reduced_0_1 = simd_sum(sumf[0][1]);
+    float reduced_1_0 = simd_sum(sumf[1][0]);
+    float reduced_1_1 = simd_sum(sumf[1][1]);
+    float reduced_2_0 = simd_sum(sumf[2][0]);
+    float reduced_2_1 = simd_sum(sumf[2][1]);
+    float reduced_3_0 = simd_sum(sumf[3][0]);
+    float reduced_3_1 = simd_sum(sumf[3][1]);
+    float reduced_4_0 = simd_sum(sumf[4][0]);
+    float reduced_4_1 = simd_sum(sumf[4][1]);
+    float reduced_5_0 = simd_sum(sumf[5][0]);
+    float reduced_5_1 = simd_sum(sumf[5][1]);
+    float reduced_6_0 = simd_sum(sumf[6][0]);
+    float reduced_6_1 = simd_sum(sumf[6][1]);
+    float reduced_7_0 = simd_sum(sumf[7][0]);
+    float reduced_7_1 = simd_sum(sumf[7][1]);
+    {
+        float pair_value = 0.0f;
+        pair_value = (lane == 0u) ? reduced_0_0 : pair_value;
+        pair_value = (lane == 1u) ? reduced_0_1 : pair_value;
+        pair_value = (lane == 2u) ? reduced_1_0 : pair_value;
+        pair_value = (lane == 3u) ? reduced_1_1 : pair_value;
+        pair_value = (lane == 4u) ? reduced_2_0 : pair_value;
+        pair_value = (lane == 5u) ? reduced_2_1 : pair_value;
+        pair_value = (lane == 6u) ? reduced_3_0 : pair_value;
+        pair_value = (lane == 7u) ? reduced_3_1 : pair_value;
+        pair_value = (lane == 8u) ? reduced_4_0 : pair_value;
+        pair_value = (lane == 9u) ? reduced_4_1 : pair_value;
+        pair_value = (lane == 10u) ? reduced_5_0 : pair_value;
+        pair_value = (lane == 11u) ? reduced_5_1 : pair_value;
+        pair_value = (lane == 12u) ? reduced_6_0 : pair_value;
+        pair_value = (lane == 13u) ? reduced_6_1 : pair_value;
+        pair_value = (lane == 14u) ? reduced_7_0 : pair_value;
+        pair_value = (lane == 15u) ? reduced_7_1 : pair_value;
+        uint pair_index = (uint)lane + 0u;
+        if (pair_index < 16u) {
+            uint token_slot = pair_index / 2u;
+            uint feature_slot = pair_index % 2u;
+            long token_flat = token_first + (long)token_slot;
+            long feature_flat = feature_first + (long)feature_slot;
+            if (token_flat < token_total && feature_flat < feature_total) {
+                long out_offset = u.out_base;
+                out_offset += feature_coord[feature_slot][1] * u.out_strides[1];
+                out_offset += token_coord[token_slot][0] * u.out_strides[0];
+                out[out_offset] = pair_value;
+            }
+        }
+    }
+}
