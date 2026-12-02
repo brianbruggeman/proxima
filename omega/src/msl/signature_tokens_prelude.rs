@@ -641,10 +641,6 @@ pub(super) fn entry_name_with_schedule(
     }
 }
 
-pub(super) fn scalar_op_expr(op: ScalarOp, args: &[&str]) -> String {
-    Msl.scalar_op(op, args).unwrap_or_default()
-}
-
 /// `(init expression, seeded-from-the-start)`. `FirstElement` mirrors
 /// `cpu::initial_value`/`cpu::run_reduce`'s `seeded` flag: the accumulator
 /// starts unseeded and is instead set from the first reduction step's value —

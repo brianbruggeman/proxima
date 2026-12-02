@@ -173,6 +173,7 @@ pub(crate) use executes::{
 };
 pub use executes::{executes, executes_for};
 pub use expert_grouped_gemm::GroupedGemmFormats;
+pub(crate) use dialect::scalar_op_expr;
 pub use kernel_types_identity::*;
 pub use proxima_tensor::CachedAttentionForm;
 pub use signature_tokens_prelude::context_chunks_for;
