@@ -1,5 +1,6 @@
 use super::dialect::Msl;
 use super::*;
+use crate::epilogue::operand_aliases;
 use crate::render::{self, Dialect};
 #[cfg(feature = "metal-tiled-gemm")]
 use proxima_numeric::float_layout::FloatLayout;

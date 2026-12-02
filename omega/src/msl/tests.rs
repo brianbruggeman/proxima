@@ -3,6 +3,7 @@ use alloc::collections::BTreeSet;
 use alloc::vec;
 use alloc::vec::Vec;
 
+use crate::epilogue::operand_aliases;
 use crate::fixture_format::reading_packed;
 use crate::render::{Dialect, HardwareScalar};
 #[cfg(feature = "metal")]

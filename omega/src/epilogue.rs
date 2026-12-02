@@ -158,6 +158,30 @@ pub(crate) fn epilogue_operand_is_loop_invariant(
     lookup.is_none() && reduce_dims.iter().all(|&dim| layout.stride(dim) == 0)
 }
 
+/// For every slot of `operands`, the first slot that reads the same data: the
+/// same source node at the same layout through the same gather. A fused body
+/// that mentions one tensor several times (`gelu` reads its gate five times)
+/// carries one operand slot per mention, and every slot is an address
+/// computation plus a device load; reading each distinct operand once and
+/// reusing the register is the same value at a fraction of the traffic.
+/// `aliases[index] == index` marks the slot that does the load. Only a reduce's
+/// epilogue operands are reused today: the same reuse in the cooperative fold's
+/// batched loads made a 26B prefill norm kernel's step cost rise by 1.4% with
+/// no change in its own kernel time, so the fold keeps its duplicate load.
+#[must_use]
+pub(crate) fn operand_aliases(operands: &[BoundOperand]) -> Vec<usize> {
+    operands
+        .iter()
+        .enumerate()
+        .map(|(index, operand)| {
+            operands[..index]
+                .iter()
+                .position(|earlier| earlier == operand)
+                .unwrap_or(index)
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use alloc::vec;

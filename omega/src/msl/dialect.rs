@@ -15,9 +15,10 @@ use proxima_tensor::{BoundOp, BoundOpKind, BoundOperand, ReduceInit, ScalarOp};
 
 use super::layout_render::{SCALAR_SPELLINGS, WORD};
 use super::{
-    FULL_UNROLL, kernel_entry_with_bindings, operand_aliases, operand_read,
-    push_cooperative_gather_fetch, push_gather_fetch,
+    FULL_UNROLL, kernel_entry_with_bindings, operand_read, push_cooperative_gather_fetch,
+    push_gather_fetch,
 };
+use crate::epilogue::operand_aliases;
 use crate::lowering::{Codec, reduction_dims};
 use crate::render::{
     Dialect, FragmentShape, HardwareScalar, Intrinsic, accumulator_row, identity_init,
