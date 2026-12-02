@@ -17,9 +17,54 @@ use crate::lowering::Codec;
 use crate::render::{Dialect, HARDWARE_COUNT, HardwareScalar, Intrinsic, accumulator_row};
 use crate::wgsl::{
     kernel_signature, push_bindings, push_body_steps, push_epilogue_body_steps, push_gather_fetch,
-    push_packed_physical_offset, read_cast, scalar_op_expr, subgroup_combine_fn, wgsl_operand_read,
-    write_cast,
+    push_packed_physical_offset, read_cast, wgsl_operand_read, write_cast,
 };
+
+pub(crate) fn scalar_op_expr(op: ScalarOp, args: &[&str]) -> String {
+    match op {
+        ScalarOp::Identity => (*args.first().unwrap_or(&"0.0")).into(),
+        ScalarOp::Add => format!("({} + {})", args[0], args[1]),
+        ScalarOp::Subtract => format!("({} - {})", args[0], args[1]),
+        ScalarOp::Multiply => format!("({} * {})", args[0], args[1]),
+        ScalarOp::Divide => format!("({} / {})", args[0], args[1]),
+        ScalarOp::Maximum => format!("max({}, {})", args[0], args[1]),
+        ScalarOp::Minimum => format!("min({}, {})", args[0], args[1]),
+        ScalarOp::Negate => format!("(-{})", args[0]),
+        ScalarOp::Reciprocal => format!("(1.0 / {})", args[0]),
+        ScalarOp::Exponential => format!("exp({})", args[0]),
+        ScalarOp::Logarithm => format!("log({})", args[0]),
+        ScalarOp::SquareRoot => format!("sqrt({})", args[0]),
+        ScalarOp::Tanh => format!("tanh({})", args[0]),
+        ScalarOp::Erf => format!("proxima_erf({})", args[0]),
+        ScalarOp::Greater => format!("select(0.0, 1.0, {} > {})", args[0], args[1]),
+        ScalarOp::Equal => format!("select(0.0, 1.0, abs({} - {}) == 0.0)", args[0], args[1]),
+        ScalarOp::Select => format!("select({}, {}, {} != 0.0)", args[2], args[1], args[0]),
+    }
+}
+
+/// The subgroup builtin that combines one lane's accumulator across the subgroup. Add is a
+/// shuffle tree in `lane_combine` so its float order matches the CUDA lowering.
+fn subgroup_combine_fn(op: ScalarOp) -> Option<&'static str> {
+    match op {
+        ScalarOp::Multiply => Some("subgroupMul"),
+        ScalarOp::Maximum => Some("subgroupMax"),
+        ScalarOp::Minimum => Some("subgroupMin"),
+        ScalarOp::Add
+        | ScalarOp::Identity
+        | ScalarOp::Subtract
+        | ScalarOp::Divide
+        | ScalarOp::Negate
+        | ScalarOp::Reciprocal
+        | ScalarOp::Exponential
+        | ScalarOp::Logarithm
+        | ScalarOp::SquareRoot
+        | ScalarOp::Tanh
+        | ScalarOp::Erf
+        | ScalarOp::Greater
+        | ScalarOp::Equal
+        | ScalarOp::Select => None,
+    }
+}
 
 /// The width in bits of the one float and the integers WGSL computes in.
 pub(crate) const WORD_BITS: u8 = 32;
@@ -339,6 +384,18 @@ impl Dialect for Wgsl {
         }
     }
 
+    fn lane_identity(&self, op: ScalarOp, accumulator: DType) -> Option<String> {
+        let row = accumulator_row(self, accumulator)?;
+        let infinity = |bits: u64| self.to_scalar(row, &format!("0x{bits:x}u"));
+        match op {
+            ScalarOp::Add => Some(self.literal(row, "0.0")),
+            ScalarOp::Multiply => Some(self.literal(row, "1.0")),
+            ScalarOp::Maximum => infinity(row.negative_infinity_bits()),
+            ScalarOp::Minimum => infinity(row.infinity_bits()),
+            _ => None,
+        }
+    }
+
     fn counted_loop(&self, counter: &str, bound: &str) -> Option<String> {
         let index = self.index()?;
         Some(format!(
@@ -417,5 +474,17 @@ impl Wgsl {
         dims.iter().rev().fold(String::from(ty), |inner, dim| {
             format!("array<{inner}, {dim}>")
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn subgroup_combine_fn_rejects_a_non_cooperative_reduce_op() {
+        assert_eq!(subgroup_combine_fn(ScalarOp::Subtract), None);
+        assert_eq!(subgroup_combine_fn(ScalarOp::Add), None);
+        assert_eq!(subgroup_combine_fn(ScalarOp::Maximum), Some("subgroupMax"));
     }
 }

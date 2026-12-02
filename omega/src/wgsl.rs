@@ -99,9 +99,9 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 use proxima_numeric::{DType, FloatLayout};
-use proxima_tensor::{BoundOp, BoundOpKind, ComposedBody, Keep, NodeId, ScalarOp};
+use proxima_tensor::{BoundOp, BoundOpKind, ComposedBody, Keep, NodeId, ReduceInit, ScalarOp};
 
-use crate::backend::wgpu::dialect::Wgsl;
+use crate::backend::wgpu::dialect::{Wgsl, scalar_op_expr};
 use crate::error::EmitError;
 use crate::grid::checked_product;
 use crate::identity::{op_token, reduce_epilogue_is_identity};
@@ -208,9 +208,14 @@ pub fn emit_wgsl(resolved: &BoundOp, caps: WgslCaps) -> Result<WgslKernel, EmitE
         BoundOpKind::Reduce {
             keep: Keep::Reduce, ..
         } => match cooperative_width {
-            Some(width) => {
-                render_reduce_cooperative(resolved, &entry, element_type, &quantized, width)?
-            }
+            Some(width) => render_reduce_cooperative(
+                &dialect_of(caps),
+                resolved,
+                &entry,
+                element_type,
+                &quantized,
+                width,
+            )?,
             None => render_reduce(resolved, &entry, element_type, &quantized)?,
         },
         BoundOpKind::Reduce {
@@ -328,64 +333,6 @@ fn reduce_is_cooperative(resolved: &BoundOp) -> bool {
                 && gather_count(resolved) == 0
         }
         _ => false,
-    }
-}
-
-/// The WGSL subgroup builtin that combines one lane's private accumulator
-/// across the whole subgroup — the counterpart of `crate::msl::simd_combine_fn`.
-/// Add is emitted as an explicit shuffle tree in `render_reduce_cooperative`
-/// so its floating-point order matches the CUDA lowering; only the remaining
-/// associative operations use their native subgroup combiner here.
-pub(crate) fn subgroup_combine_fn(op: ScalarOp) -> Option<&'static str> {
-    match op {
-        ScalarOp::Multiply => Some("subgroupMul"),
-        ScalarOp::Maximum => Some("subgroupMax"),
-        ScalarOp::Minimum => Some("subgroupMin"),
-        ScalarOp::Add
-        | ScalarOp::Identity
-        | ScalarOp::Subtract
-        | ScalarOp::Divide
-        | ScalarOp::Negate
-        | ScalarOp::Reciprocal
-        | ScalarOp::Exponential
-        | ScalarOp::Logarithm
-        | ScalarOp::SquareRoot
-        | ScalarOp::Tanh
-        | ScalarOp::Erf
-        | ScalarOp::Greater
-        | ScalarOp::Equal
-        | ScalarOp::Select => None,
-    }
-}
-
-/// The algebraic identity `op` folds against without changing a value — the
-/// WGSL counterpart of `crate::msl::cooperative_identity_token`. Every lane
-/// but lane 0 seeds its private accumulator with this (never the `BoundOp`'s
-/// own `ReduceInit`, which may be `FirstElement` or otherwise mismatched
-/// with `op`), so folding it into the final subgroup combine can never
-/// perturb the result.
-fn cooperative_identity_token(node: NodeId, op: ScalarOp) -> Result<&'static str, EmitError> {
-    match op {
-        ScalarOp::Add => Ok("0.0"),
-        ScalarOp::Multiply => Ok("1.0"),
-        ScalarOp::Maximum => Ok("bitcast<f32>(0xff800000u)"),
-        ScalarOp::Minimum => Ok("bitcast<f32>(0x7f800000u)"),
-        ScalarOp::Identity
-        | ScalarOp::Subtract
-        | ScalarOp::Divide
-        | ScalarOp::Negate
-        | ScalarOp::Reciprocal
-        | ScalarOp::Exponential
-        | ScalarOp::Logarithm
-        | ScalarOp::SquareRoot
-        | ScalarOp::Tanh
-        | ScalarOp::Erf
-        | ScalarOp::Greater
-        | ScalarOp::Equal
-        | ScalarOp::Select => Err(EmitError::NonCooperativeReduceOp {
-            node,
-            op: op_token(op),
-        }),
     }
 }
 
@@ -619,44 +566,6 @@ fn proxima_erf(x: f32) -> f32 {
     return sign * fma(poly, -exp(-magnitude * magnitude), 1.0);
 }
 ";
-
-pub(crate) fn scalar_op_expr(op: ScalarOp, args: &[&str]) -> String {
-    match op {
-        ScalarOp::Identity => (*args.first().unwrap_or(&"0.0")).into(),
-        ScalarOp::Add => format!("({} + {})", args[0], args[1]),
-        ScalarOp::Subtract => format!("({} - {})", args[0], args[1]),
-        ScalarOp::Multiply => format!("({} * {})", args[0], args[1]),
-        ScalarOp::Divide => format!("({} / {})", args[0], args[1]),
-        ScalarOp::Maximum => format!("max({}, {})", args[0], args[1]),
-        ScalarOp::Minimum => format!("min({}, {})", args[0], args[1]),
-        ScalarOp::Negate => format!("(-{})", args[0]),
-        ScalarOp::Reciprocal => format!("(1.0 / {})", args[0]),
-        ScalarOp::Exponential => format!("exp({})", args[0]),
-        ScalarOp::Logarithm => format!("log({})", args[0]),
-        ScalarOp::SquareRoot => format!("sqrt({})", args[0]),
-        ScalarOp::Tanh => format!("tanh({})", args[0]),
-        ScalarOp::Erf => format!("proxima_erf({})", args[0]),
-        ScalarOp::Greater => format!("select(0.0, 1.0, {} > {})", args[0], args[1]),
-        ScalarOp::Equal => format!("select(0.0, 1.0, abs({} - {}) == 0.0)", args[0], args[1]),
-        ScalarOp::Select => format!("select({}, {}, {} != 0.0)", args[2], args[1], args[0]),
-    }
-}
-
-/// `(init expression, seeded-from-the-start)` — the WGSL counterpart of
-/// `crate::msl::fold_init_tokens`. `NegativeInfinity`/`PositiveInfinity` are
-/// bitcast rather than a literal keyword: WGSL's base spec has no portable
-/// `INFINITY` token, and `1.0 / 0.0` is not guaranteed IEEE-754 semantics at
-/// WGSL const-eval time, so the exact bit pattern is spelled directly.
-fn fold_init_tokens(init: proxima_tensor::ReduceInit) -> (&'static str, &'static str) {
-    use proxima_tensor::ReduceInit;
-    match init {
-        ReduceInit::Zero => ("0.0", "true"),
-        ReduceInit::One => ("1.0", "true"),
-        ReduceInit::NegativeInfinity => ("bitcast<f32>(0xff800000u)", "true"),
-        ReduceInit::PositiveInfinity => ("bitcast<f32>(0x7f800000u)", "true"),
-        ReduceInit::FirstElement => ("0.0", "false"),
-    }
-}
 
 pub(crate) fn push_body_steps(
     source: &mut String,
@@ -1242,14 +1151,15 @@ fn render_reduce(
 /// [`cooperative_kernel_signature`]) split one output element's reduction
 /// axis, each striding through `reduction_total` by `width` so every
 /// element is visited by exactly one lane, then combine via
-/// [`subgroup_combine_fn`] — the WGSL counterpart of
+/// [`Dialect::lane_combine`] — the WGSL counterpart of
 /// `crate::msl::push_cooperative_reduce_body`'s general (non-packed,
 /// non-tiled) path. Only lane 0 writes the result, and only lane 0 seeds
 /// from the `BoundOp`'s real `ReduceInit`; every other lane seeds from
-/// [`cooperative_identity_token`] so the true seed folds into the group
+/// [`Dialect::lane_identity`] so the true seed folds into the group
 /// exactly once. Never called with a gathered operand (see
 /// `reduce_is_cooperative`'s own doc), so no fault/indices plumbing here.
 fn render_reduce_cooperative(
+    dialect: &Wgsl,
     resolved: &BoundOp,
     entry: &str,
     element_type: &str,
@@ -1259,6 +1169,7 @@ fn render_reduce_cooperative(
     let BoundOpKind::Reduce {
         reduce_op,
         init,
+        accumulator,
         output_axes,
         epilogue_body,
         epilogue_operands,
@@ -1360,8 +1271,22 @@ fn render_reduce_cooperative(
         }
     }
 
-    let (init_expr, seeded_init) = fold_init_tokens(*init);
-    let identity = cooperative_identity_token(resolved.node, *reduce_op)?;
+    let init_expr = dialect
+        .fold_init(*init, *accumulator)
+        .ok_or(EmitError::WgslLayoutRefused {
+            refusal: Refusal::NoSpelling("fold init"),
+        })?;
+    let seeded_init = if matches!(init, ReduceInit::FirstElement) {
+        "false"
+    } else {
+        "true"
+    };
+    let identity = dialect.lane_identity(*reduce_op, *accumulator).ok_or(
+        EmitError::NonCooperativeReduceOp {
+            node: resolved.node,
+            op: op_token(*reduce_op),
+        },
+    )?;
     source.push_str(&format!("    var accumulator: {element_type};\n"));
     source.push_str("    var seeded: bool;\n");
     source.push_str("    if (lane == 0u) {\n");
@@ -1380,7 +1305,7 @@ fn render_reduce_cooperative(
         ("full_coord", String::new())
     };
     render::lane_fold(
-        &Wgsl::with_narrow_float(true),
+        dialect,
         &mut source,
         resolved,
         element_type,
@@ -1397,7 +1322,7 @@ fn render_reduce_cooperative(
         ));
     }
     render::reduce_epilogue_write(
-        &Wgsl::with_narrow_float(true),
+        dialect,
         &mut source,
         epilogue_body,
         epilogue_operands,
@@ -2000,7 +1925,8 @@ mod tests {
     #[test]
     fn render_reduce_cooperative_rejects_an_elementwise_bound_op() {
         let bound = elementwise_tanh_op(8);
-        let error = render_reduce_cooperative(&bound, "entry", "f32", &[None], 32)
+        let dialect = Wgsl::with_narrow_float(true);
+        let error = render_reduce_cooperative(&dialect, &bound, "entry", "f32", &[None], 32)
             .expect_err("an elementwise chain is not a Reduce fold");
         assert!(matches!(
             error,
@@ -2010,6 +1936,46 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn a_cooperative_reduce_seeds_the_incumbent_init_and_lane_identity() {
+        let bound = matmul_reduce_op(2, 8, 2);
+        let BoundOpKind::Reduce { accumulator, .. } = &bound.kind else {
+            panic!("a matmul reduce binds as a Reduce");
+        };
+        let DType::Layout(layout) = *accumulator else {
+            panic!("a matmul accumulator carries a layout");
+        };
+        let dialect = Wgsl::with_narrow_float(true);
+        let element = type_token(bound.node, *accumulator, &dialect).expect("accumulator spelled");
+        let positive = ((1u64 << layout.exponent_bits) - 1) << layout.mantissa_bits;
+        let negative = positive | (1u64 << (layout.width() - 1));
+        let bits = |code: u64| format!("bitcast<{element}>(0x{code:x}u)");
+        let cases = [
+            (
+                ScalarOp::Maximum,
+                ReduceInit::NegativeInfinity,
+                bits(negative),
+            ),
+            (
+                ScalarOp::Minimum,
+                ReduceInit::PositiveInfinity,
+                bits(positive),
+            ),
+            (ScalarOp::Add, ReduceInit::Zero, "0.0".to_string()),
+            (ScalarOp::Multiply, ReduceInit::One, "1.0".to_string()),
+        ];
+        for (op, init, token) in cases {
+            assert_eq!(dialect.fold_init(init, *accumulator), Some(token.clone()));
+            assert_eq!(dialect.lane_identity(op, *accumulator), Some(token));
+        }
+        let first = dialect.fold_init(ReduceInit::FirstElement, *accumulator);
+        assert_eq!(first.as_deref(), Some("0.0"));
+        assert_eq!(
+            dialect.lane_identity(ScalarOp::Subtract, *accumulator),
+            None
+        );
     }
 
     #[test]
@@ -2026,13 +1992,6 @@ mod tests {
         )
         .expect_err("an elementwise chain is not a Reduce fold");
         assert_eq!(error, render::Refusal::NotAReduce);
-    }
-
-    #[test]
-    fn subgroup_combine_fn_rejects_a_non_cooperative_reduce_op() {
-        assert_eq!(subgroup_combine_fn(ScalarOp::Subtract), None);
-        assert_eq!(subgroup_combine_fn(ScalarOp::Add), None);
-        assert_eq!(subgroup_combine_fn(ScalarOp::Maximum), Some("subgroupMax"));
     }
 
     #[test]
