@@ -58,7 +58,7 @@ use crate::lowering::{Binding, Codec, gather_count, reduction_dims};
 use crate::wgsl::{WgslCaps, WgslKernel, emit_wgsl, hardware_facts_for};
 use proxima_tensor::bind::LeafFormats;
 
-/// How many adapter/device/queue triples [`acquire_device`] built — one per
+/// How many adapter/device/queue triples `acquire_device` built — one per
 /// [`WgpuPlan`]. A caller seeing this climb with the call count, rather than
 /// sitting at the plan count, is re-planning a program it could have reused.
 pub static DEVICE_ACQUISITIONS: Counter = Counter::new("omega.wgpu.device_acquisitions");
