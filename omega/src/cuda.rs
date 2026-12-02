@@ -68,7 +68,9 @@ use proxima_tensor::{
     Form, Keep, Layout, Lookup, NodeId, Op, ReduceInit, Refusal, ScalarOp, ScorePlanes,
 };
 
-use crate::backend::cuda::dialect::{Cuda, fold_init_tokens, scalar_op_expr, shuffle_combine};
+use crate::backend::cuda::dialect::{
+    Cuda, fold_init_tokens, push_kernel_entry, scalar_op_expr, shuffle_combine,
+};
 use crate::cuda_cached_attention::{
     cached_attention_entry_name, cached_attention_runtime_bounds, render_cached_attention_cuda,
 };
@@ -2561,53 +2563,6 @@ fn kernel_signature_with_operand_types(
         entry,
         element_type,
     );
-}
-
-/// The kernel head from `extern "C"` through `gid`, each input buffer `in{index}` declared in
-/// `binding_types[index]`.
-pub(crate) fn push_kernel_entry<Spelled: AsRef<str>>(
-    target: Target,
-    source: &mut String,
-    binding_types: &[Spelled],
-    epilogue_operand_count: usize,
-    gather_count: usize,
-    entry: &str,
-    element_type: &str,
-) {
-    source.push_str(&format!("extern \"C\" __global__ void {entry}(\n"));
-    for (index, binding_type) in binding_types.iter().enumerate() {
-        let binding_type = binding_type.as_ref();
-        source.push_str(&format!(
-            "    const {binding_type}* __restrict__ in{index},\n"
-        ));
-    }
-    // A [`proxima_tensor::BoundOpKind::Reduce::epilogue_operands`] entry is
-    // always a plain, un-gathered, un-packed `element_type` buffer -- the
-    // same restriction `crate::msl::kernel_signature`'s own `epi{index}`
-    // params carry -- so each gets one flat `__restrict__` pointer,
-    // positioned right after the fold's own operands and before anything
-    // gather adds.
-    for index in 0..epilogue_operand_count {
-        source.push_str(&format!(
-            "    const {element_type}* __restrict__ epi{index},\n"
-        ));
-    }
-    for slot in 0..gather_count {
-        source.push_str(&format!(
-            "    const float* __restrict__ gather_idx{slot},\n"
-        ));
-    }
-    source.push_str(&format!("    {element_type}* __restrict__ out,\n"));
-    source.push_str("    const Uniforms* __restrict__ u_ptr");
-    if gather_count > 0 {
-        source.push_str(",\n    unsigned int* __restrict__ fault\n");
-    } else {
-        source.push('\n');
-    }
-    source.push_str(") {\n");
-    source.push_str("    const Uniforms u = *u_ptr;\n");
-    source.push_str(&target.entry_wave_guard());
-    source.push_str("    long long gid = (long long)blockIdx.x * (long long)blockDim.x + (long long)threadIdx.x;\n");
 }
 
 fn push_gather_uniform_fields(
