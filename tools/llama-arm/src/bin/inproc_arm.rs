@@ -71,7 +71,7 @@ fn emit_run(run_index: usize, run: &GreedyRun, prompt_len: usize) {
 }
 
 fn run(arguments: &Arguments) -> Result<(), String> {
-    let dir = lib_dir_from_env();
+    let dir = lib_dir_from_env().map_err(|error| error.to_string())?;
     let lib = load(&dir).map_err(|error| error.to_string())?;
     eprintln!(
         "{LINE_PREFIX} gate sha256={} build={} type_k={} type_v={} flash_attn=enabled n_ctx={} n_predict={} runs={}",

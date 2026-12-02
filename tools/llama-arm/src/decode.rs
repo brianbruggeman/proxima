@@ -315,7 +315,7 @@ mod tests {
 
     #[test]
     fn real_decode_never_emits_an_eog_id_and_first_step_is_the_prefill() {
-        let lib = load(&lib_dir_from_env()).expect("pinned install must load");
+        let lib = load(&lib_dir_from_env().expect("LLAMA_LIB_DIR must name the pinned release directory")).expect("pinned install must load");
         assert_eq!(lib.report.build_number, PINNED_BUILD_NUMBER);
         let model_path = Path::new(MODEL_BLOB);
         let prompt = tokenize(&lib.api, model_path, SHORT_PROMPT).expect("tokenize the scoreboard short prompt");

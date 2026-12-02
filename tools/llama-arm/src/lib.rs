@@ -20,6 +20,7 @@ mod decode;
 pub use decode::{DecodeRequest, GPU_LAYERS, GreedyRun, KvType, greedy_decode, greedy_decode_runs, masked_top2, tokenize};
 
 use std::env;
+use std::ffi::OsString;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -30,7 +31,6 @@ use thiserror::Error;
 
 pub use bindings::LlamaApi;
 
-pub const DEFAULT_LIB_DIR: &str = "/Users/brianbruggeman/.hermes/tools/llamacpp-metal-11671-darwin-arm64/";
 pub const LIB_DIR_ENV: &str = "LLAMA_LIB_DIR";
 pub const LLAMA_LIB_FILE: &str = "libllama.0.7.0.dylib";
 pub const COMMON_LIB_FILE: &str = "libllama-common.0.dylib";
@@ -42,6 +42,8 @@ const BUILD_NUMBER_SYMBOL: &[u8] = b"LLAMA_BUILD_NUMBER\0";
 
 #[derive(Debug, Error)]
 pub enum LoadError {
+    #[error("LLAMA_LIB_DIR is not set; point it at the b11671 release directory holding libllama.0.7.0.dylib")]
+    LibDirUnset,
     #[error("cannot read {path}: {source}")]
     Io { path: PathBuf, source: io::Error },
     #[error("sha256 mismatch for {path}: expected {expected}, actual {actual}")]
@@ -80,10 +82,16 @@ pub struct LlamaLib {
     pub report: GateReport,
 }
 
-/// `$LLAMA_LIB_DIR` or the default install dir.
-#[must_use]
-pub fn lib_dir_from_env() -> PathBuf {
-    env::var_os(LIB_DIR_ENV).map_or_else(|| PathBuf::from(DEFAULT_LIB_DIR), PathBuf::from)
+/// the directory named by `$LLAMA_LIB_DIR`; there is no default.
+///
+/// # Errors
+/// [`LoadError::LibDirUnset`] when the variable is not set.
+pub fn lib_dir_from_env() -> Result<PathBuf, LoadError> {
+    lib_dir_from(env::var_os(LIB_DIR_ENV))
+}
+
+fn lib_dir_from(value: Option<OsString>) -> Result<PathBuf, LoadError> {
+    value.map(PathBuf::from).ok_or(LoadError::LibDirUnset)
 }
 
 /// sha256 hex of the file's bytes.
@@ -167,7 +175,20 @@ mod tests {
     use super::*;
 
     fn pinned_dir() -> PathBuf {
-        lib_dir_from_env()
+        lib_dir_from_env().expect("LLAMA_LIB_DIR must name the pinned release directory")
+    }
+
+    #[test]
+    fn unset_lib_dir_is_a_typed_error_naming_the_variable() {
+        let error = lib_dir_from(None).expect_err("unset must not default");
+        assert!(matches!(error, LoadError::LibDirUnset));
+        assert!(error.to_string().contains(LIB_DIR_ENV));
+    }
+
+    #[test]
+    fn set_lib_dir_is_returned_verbatim() {
+        let dir = lib_dir_from(Some(OsString::from("/opt/llama/b11671/"))).expect("set value");
+        assert_eq!(dir, PathBuf::from("/opt/llama/b11671/"));
     }
 
     #[test]

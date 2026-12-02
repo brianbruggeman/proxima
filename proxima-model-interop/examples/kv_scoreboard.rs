@@ -34,7 +34,10 @@
 //!
 //! llama-inproc arm (`--llama-inproc PATH/inproc_arm`, built from `tools/llama-arm`, never a
 //! dependency of this crate): one process per cell, the libllama beside `--llama` (the incumbent
-//! named by `--llama-commit`; I12 requires the arm's gate sha256 to equal that library's), the same prompt ids, `n_predict`,
+//! named by `--llama-commit`; I12 requires the arm's gate sha256 to equal that library's). The incumbent
+//! is the official llama.cpp release b11671, commit ba3c05f71, because the in-process arm's bindings are
+//! generated from and sha-pinned to that release (`tools/llama-arm/src/lib.rs:37-38`, `:156`), and the
+//! arm reads its library dir from `LLAMA_LIB_DIR`, which this harness sets. The same prompt ids, `n_predict`,
 //! KV types and padded `-c`. Proxima's `step_time` lines and the arm's are both parsed into
 //! `TokenRecord`s and reduced by the one `decode_span_ms_per_token`; the server's
 //! `timings.predicted_per_token_ms` stays its own `server_predicted_per_token_ms` column, so the
@@ -58,7 +61,7 @@
 //!
 //! ```sh
 //! kv_scoreboard --stages ~/.cache/kvgate/proxnum97 --out DIR --model BLOB --llama PATH/llama-server \
-//!   --llama-commit f6d944f --prox new=PATH_A --rounds 3 --fa-off-arm on
+//!   --llama-commit ba3c05f71 --prox new=PATH_A --rounds 3 --fa-off-arm on
 //! ```
 //!
 //! Compare mode (`kv_scoreboard compare ...`, PROXNUM-413): the two arms are a baseline and a candidate
@@ -87,7 +90,7 @@
 //! child's stderr) and `scoreboard.md`.
 //!
 //! ```sh
-//! kv_scoreboard --out DIR --model BLOB --llama PATH/llama-server --llama-commit f6d944f --long-prompt-file FILE \
+//! kv_scoreboard --out DIR --model BLOB --llama PATH/llama-server --llama-commit ba3c05f71 --long-prompt-file FILE \
 //!   --prox new=PATH_A --prox old=PATH_B --rounds 5
 //! ```
 
@@ -916,7 +919,7 @@ struct LlamaLog {
     kv_buffer_mib: f64,
     /// (K, V) types from each `llama_kv_cache: size = ... K (x): ... V (y):` line
     kv_types: Vec<(String, String)>,
-    /// (build number, commit) from `common_params_print_info: build 1 (f6d944f)`
+    /// (build number, commit) from `common_params_print_info: build 11671 (ba3c05f71)`
     build: Option<(u32, String)>,
     /// ids from the `print_info: EOG token = 106 '<turn|>'` lines; llama's `--ignore-eos`
     /// masks exactly this set (`common.cpp:1343-1355`)
@@ -1174,7 +1177,7 @@ struct Facts {
     model_path: String,
     model_sha256: String,
     load_limit: f64,
-    /// commit the llama-server must report, e.g. `f6d944f` (the incumbent, given by `--llama-commit`)
+    /// commit the llama-server must report, e.g. `ba3c05f71` (the b11671 release, the only build the in-process arm is pinned to; given by `--llama-commit`)
     llama_commit: String,
     /// sha256 of the llama-server binary, the incumbent's identity when its build line reports none
     llama_sha256: String,

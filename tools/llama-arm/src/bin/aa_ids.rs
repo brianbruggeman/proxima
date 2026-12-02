@@ -139,7 +139,10 @@ fn main() -> ExitCode {
         Err(error) => return fail(&error.to_string()),
     };
     let out = setting("AA_OUT", OUT_DIR);
-    let dir = lib_dir_from_env();
+    let dir = match lib_dir_from_env() {
+        Ok(dir) => dir,
+        Err(error) => return fail(&error.to_string()),
+    };
     let lib = match load(&dir) {
         Ok(lib) => lib,
         Err(error) => return fail(&error.to_string()),
