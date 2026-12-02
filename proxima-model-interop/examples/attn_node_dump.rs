@@ -203,8 +203,7 @@ fn main() {
     // already decomposed into the elementwise/reduce chain `dump_node` below
     // reads. A second, FUSED-only bind over the same outputs (never dumped,
     // only inspected) names the per-layer `CachedAttention` node ids in
-    // program order, the same discovery `run_attn_fuse_parity_probe`
-    // (`decode.rs`) uses for its own `candidates`.
+    // program order.
     let fused_bound_ops = bind_with_fusion(
         &bound_program.program,
         &shapes,

@@ -8,8 +8,7 @@
 //! .add_bos_token().unwrap_or_else(|| vocab.bos_token_id().is_some())`),
 //! EOS per `vocab.add_eos_token().unwrap_or(false)` -- NOT the plain
 //! `proxima_tokenizer::encode` the other CPU examples log for a human
-//! (`decode_gbps_baseline.rs`/`attn_parity_probe.rs` never add BOS to the
-//! number they print).
+//! (`decode_gbps_baseline.rs` never adds BOS to the number it prints).
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
 use std::fs::File;

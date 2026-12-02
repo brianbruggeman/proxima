@@ -499,10 +499,9 @@ pub enum InteropError {
     #[error(transparent)]
     Metal(#[from] omega::metal::MetalError),
 
-    /// `write_attn_read_source_vectors`'s (`PROXIMA_ATTN_VECTORS_DIR`)
-    /// per-node kernel dump: `omega::emit` or `omega::metal::
-    /// pack_uniforms_for` failed for one of the 15 target nodes' own
-    /// `BoundOp` from the real per-step bound plan.
+    /// Per-node attention kernel dump: `omega::emit` or `omega::metal::
+    /// pack_uniforms_for` failed for one node's own `BoundOp` from the real
+    /// per-step bound plan.
     #[cfg(all(
         feature = "metal",        feature = "metal-output-placement",
         target_os = "macos"

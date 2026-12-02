@@ -1,9 +1,8 @@
 //! Rootcause round 3, standalone replay + diagnostic-store harness for the
 //! gemma4-E2B decode-step-1/layer-0/node-166/dim-1 divergence: fused Metal
 //! gives `0x3e0b0e8c`, the unfused 28-op chain gives `0x3e0b0e8b`. This file
-//! compiles the PRODUCTION fused kernel MSL verbatim (dumped by
-//! `decode.rs::write_attn_layer0_failure_report` into the round-3 fixture
-//! manifest) against the same real operand bytes the production plan bound,
+//! compiles the PRODUCTION fused kernel MSL verbatim (dumped into the
+//! round-3 fixture manifest) against the same real operand bytes the production plan bound,
 //! then a second copy of that same kernel with score/sum/weighted-value
 //! store-only instrumentation added, so the per-key `score(t)` the fused
 //! kernel actually computes on real Metal hardware can be diffed against the

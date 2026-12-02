@@ -184,8 +184,7 @@ const ON_CSV_DECODE_NAME: &str = "launch_shapes_on_decode.csv";
 /// `proxima-tensor/src/bind/dead_code_cached_attention.rs` (e.g. the
 /// `via_gemma_template` guard) never see a decode-shaped candidate. This case
 /// binds `bind_symbols` with `single_position_step=true` and the same
-/// `NEW_COUNT=1`/`KV_BUCKET_EXTENT=32` bucket-32 geometry the probe uses
-/// (`attn_parity_probe.rs`'s own decode step).
+/// `NEW_COUNT=1`/`KV_BUCKET_EXTENT=32` bucket-32 geometry of a decode step.
 #[proxima::test]
 async fn attn_launch_shape_census_decode_shaped() {
     let Ok(file) = File::open(REAL_GEMMA4_E2B_GGUF_PATH) else {
