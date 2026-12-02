@@ -16366,6 +16366,60 @@ fn assert_outputs_bit_identical(found: &Evaluated, expected: &Evaluated, outputs
     }
 }
 
+fn arena_step_options() -> StepOptions {
+    StepOptions {
+        fuse_cached_attention: true,
+        allow_fusion: true,
+        numeric_policy: NumericPolicy::bit_exact(),
+    }
+}
+
+fn assert_arena_binds_as_the_step_path(program: &[Op], symbols: &[u64], outputs: &[NodeId]) {
+    let shapes = shape::infer(program, symbols).expect("fixture shapes infer");
+
+    let arena = bind(program, &shapes, outputs, NumericPolicy::bit_exact())
+        .expect("the arena's bind accepts the fixture");
+    let step = bind_step_ops(
+        program,
+        &shapes,
+        outputs,
+        arena_step_options(),
+        &bind::LeafFormats::none(),
+    )
+    .expect("the step bind accepts the fixture");
+
+    assert!(!arena.is_empty(), "no bound op was compared");
+    assert_eq!(arena, step);
+}
+
+#[test]
+fn the_arena_binds_exactly_as_the_step_path_on_a_granite_shaped_moe_decoder() {
+    let (program, outputs, _named) = granite_decoder_fixture();
+
+    assert_arena_binds_as_the_step_path(&program, &GRANITE_SYMBOLS, &outputs);
+}
+
+#[test]
+fn the_arena_binds_exactly_as_the_step_path_on_an_elementwise_chain() {
+    let (program, _, terminal) = elementwise_chain_program();
+
+    assert_arena_binds_as_the_step_path(&program, &[], &[terminal]);
+}
+
+#[test]
+fn the_arena_binds_exactly_as_the_step_path_on_a_reduce_with_an_epilogue() {
+    let (program, _, terminal) = reduce_with_sigmoid_epilogue_program();
+
+    assert_arena_binds_as_the_step_path(&program, &[], &[terminal]);
+}
+
+#[test]
+fn the_arena_binds_exactly_as_the_step_path_on_an_output_projection() {
+    let (program, terminal) = wo_shaped_program(3);
+
+    assert_arena_binds_as_the_step_path(&program, &[], &[terminal]);
+}
+
 #[test]
 fn evaluate_retirement_arena_peak_live_buffers_equals_the_packed_loop_on_a_granite_shaped_decoder()
 {
