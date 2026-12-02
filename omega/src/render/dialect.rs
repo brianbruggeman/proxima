@@ -374,26 +374,28 @@ pub trait Dialect {
         None
     }
     /// Append the declarations of `body`'s steps to `source`, each indented by `indent`, and return
-    /// the expression holding the body's result.
+    /// the expression holding the body's result. The default is [`super::body_steps`] over
+    /// [`Dialect::scalar_op`] and [`Dialect::declare`]; `None` when the dialect spells no step op.
     fn body_steps(
         &self,
-        _source: &mut String,
-        _body: &ComposedBody,
-        _indent: &str,
-        _element_type: &str,
+        source: &mut String,
+        body: &ComposedBody,
+        indent: &str,
+        element_type: &str,
     ) -> Option<String> {
-        None
+        super::body_steps(self, source, body, indent, element_type).ok()
     }
     /// Append the declarations of a reduce epilogue's steps to `source`, reading `epi_scratch` and
-    /// declaring `epi_step{k}`, and return the expression holding the epilogue's result.
+    /// declaring `epi_step{k}`, and return the expression holding the epilogue's result. The
+    /// default is [`super::epilogue_body_steps`].
     fn epilogue_steps(
         &self,
-        _source: &mut String,
-        _body: &ComposedBody,
-        _indent: &str,
-        _element_type: &str,
+        source: &mut String,
+        body: &ComposedBody,
+        indent: &str,
+        element_type: &str,
     ) -> Option<String> {
-        None
+        super::epilogue_body_steps(self, source, body, indent, element_type).ok()
     }
     /// For each epilogue operand the slot whose value it repeats, itself when it repeats none; a
     /// dialect that loads a repeated operand once spells the earlier slot, the default loads each.

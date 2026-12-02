@@ -5,9 +5,9 @@ use proxima_tensor::{BoundOp, BoundOpKind, Keep};
 
 use super::{
     Codec, EmitError, Target, WARP_SIZE, chunk_admits, chunk_array_name, cooperative_identity,
-    flat_packed_rows, gather_count, operand_read, push_body_steps, push_chunk_decode,
-    push_packed_matmul_offset, push_reduction_coord_carry, push_reduction_coord_decompose,
-    reduction_dims, shuffle_combine_expr,
+    flat_packed_rows, gather_count, operand_read, push_chunk_decode, push_packed_matmul_offset,
+    push_reduction_coord_carry, push_reduction_coord_decompose, reduction_dims,
+    shuffle_combine_expr,
 };
 use crate::backend::cuda::dialect::{Cuda, fold_init_tokens, scalar_op_expr};
 use crate::render;
@@ -213,12 +213,14 @@ pub(super) fn push_row_tiled_cooperative_body(
         };
         source.push_str(&format!("                scratch[{index}] = {read};\n"));
     }
-    let value_expr = push_body_steps(
+    let value_expr = render::body_steps(
+        &Cuda { target },
         source,
         resolved.element_body(),
         "                ",
         element_type,
-    );
+    )
+    .map_err(|refusal| EmitError::CudaLayoutRefused { refusal })?;
     source.push_str(&format!(
         "                {element_type} value = {value_expr};\n"
     ));

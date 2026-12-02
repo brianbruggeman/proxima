@@ -2280,50 +2280,6 @@ const STAGED_GATHER_TOKEN: &str = "_sg1";
 /// activation, so a module compiled from the shared-activation text is never served for it.
 const STAGED_SLOT_ACTIVATION_TOKEN: &str = "_ss1";
 
-pub(crate) fn push_body_steps(
-    source: &mut String,
-    body: &ComposedBody,
-    indent: &str,
-    element_type: &str,
-) -> String {
-    crate::epilogue::declare_steps(
-        source,
-        body,
-        "scratch",
-        "step",
-        scalar_op_expr,
-        |source, index, expr| {
-            source.push_str(&format!("{indent}{element_type} step{index} = {expr};\n"));
-        },
-    )
-}
-
-/// [`push_body_steps`]'s counterpart for [`BoundOpKind::Reduce::
-/// epilogue_body`] — the CUDA sibling of `crate::msl::
-/// push_epilogue_body_steps`/`crate::wgsl::push_epilogue_body_steps`, reading
-/// `epi_scratch[i]`/`epi_step{k}` instead of `push_body_steps`'s
-/// `scratch[i]`/`step{k}` so the epilogue's own operand table never collides
-/// with the fold's.
-pub(crate) fn push_epilogue_body_steps(
-    source: &mut String,
-    body: &ComposedBody,
-    indent: &str,
-    element_type: &str,
-) -> String {
-    crate::epilogue::declare_steps(
-        source,
-        body,
-        "epi_scratch",
-        "epi_step",
-        scalar_op_expr,
-        |source, index, expr| {
-            source.push_str(&format!(
-                "{indent}{element_type} epi_step{index} = {expr};\n"
-            ));
-        },
-    )
-}
-
 fn push_unit_stride_broadcast_loop(
     source: &mut String,
     hoisted: &HoistedEpilogue,
@@ -3494,12 +3450,14 @@ fn push_lean_fold(
             operand_read(target, quantized, index, &format!("off{index}"))
         ));
     }
-    let value_expr = push_body_steps(
+    let value_expr = render::body_steps(
+        &Cuda { target },
         source,
         resolved.element_body(),
         "            ",
         element_type,
-    );
+    )
+    .map_err(|refusal| EmitError::CudaLayoutRefused { refusal })?;
     source.push_str(&format!(
         "            {element_type} value = {value_expr};\n"
     ));
@@ -3869,7 +3827,14 @@ fn push_cooperative_reduce_body(
                 operand_read(target, quantized, index, &format!("off{index}"))
             ));
         }
-        let value_expr = push_body_steps(source, resolved.element_body(), "        ", element_type);
+        let value_expr = render::body_steps(
+            &Cuda { target },
+            source,
+            resolved.element_body(),
+            "        ",
+            element_type,
+        )
+        .map_err(|refusal| EmitError::CudaLayoutRefused { refusal })?;
         source.push_str(&format!("        {element_type} value = {value_expr};\n"));
         let combine_expr = scalar_op_expr(reduce_op, &["accumulator", "value"]);
         source.push_str(&format!(

@@ -9,6 +9,7 @@
 //! and says which of that lowering is already shared here and which is still per backend.
 
 mod block;
+mod body_steps;
 mod dialect;
 mod dot;
 mod fragment;
@@ -37,6 +38,7 @@ pub(crate) use block::packed_format;
 pub use block::{
     RunLevelOutputs, element, lowers, read, run, run_admits, run_call, run_levels_call,
 };
+pub use body_steps::{body_steps, epilogue_body_steps};
 pub use dialect::{Dialect, Intrinsic};
 pub use fragment::{FragmentShape, render_fragments};
 pub use dot::dot_tile;

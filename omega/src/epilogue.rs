@@ -6,7 +6,7 @@
 //!
 //! Pulled out once ROW 294 found the same loop duplicated three times over —
 //! `crate::msl::push_body_steps`/`push_epilogue_body_steps`,
-//! `crate::wgsl::push_body_steps`, `crate::cuda::push_body_steps` all walked
+//! `crate::wgsl::push_body_steps`, and CUDA's former `push_body_steps` all walked
 //! `body.steps` and matched [`StepArg::Operand`]/[`StepArg::Step`]
 //! identically. What differs per language is never the walk: it is the
 //! `ScalarOp` -> expression text table (MSL's ternary vs WGSL's `select` vs
