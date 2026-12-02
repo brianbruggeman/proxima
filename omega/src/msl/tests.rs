@@ -2063,8 +2063,8 @@ fn flattened_selected_axis_below_the_tiled_minimum_adds_each_rows_expert_base_in
         "the route must be resolved ONCE per feature row's expert fetch, not once per reduce step:\n{source}"
     );
     assert!(
-        source.contains("q4k_element"),
-        "the routed weight decode still runs through the packed Q4_K element reader:\n{source}"
+        source.contains("blk_ptr[q] += blk_step"),
+        "the routed weight still streams through the row-blocked block reader:\n{source}"
     );
 }
 
