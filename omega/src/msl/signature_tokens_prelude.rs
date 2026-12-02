@@ -1,4 +1,17 @@
-use super::dialect::{Msl, distinct_packed_formats, packed_accessor_name, packed_read};
+#[cfg(any(
+    test,
+    all(
+        feature = "metal-horizontal-merge",
+        feature = "metal",
+        target_os = "macos"
+    ),
+    feature = "metal-moe-mul-mat-id"
+))]
+use super::dialect::STAGE_SCALAR_PARAMETERS;
+use super::dialect::{
+    Msl, distinct_packed_formats, packed_accessor_name, packed_read, push_signature_bindings,
+    push_signature_tail,
+};
 use super::*;
 use crate::attention_geometry as geometry;
 use crate::render::{self, Dialect, HardwareScalar};
@@ -673,7 +686,6 @@ pub(super) struct SignatureTypes<'a> {
     pub(super) operand_types: &'a [&'a str],
 }
 
-const STAGE_SCALAR_PARAMETERS: &str = "    uint stage_tid [[thread_position_in_threadgroup]],\n    uint stage_threads [[threads_per_threadgroup]]";
 #[cfg(any(
     test,
     all(
@@ -694,15 +706,6 @@ const STAGE_VECTOR_PARAMETERS: &str = "    uint3 stage_tid3 [[thread_position_in
     feature = "metal-moe-mul-mat-id"
 ))]
 const STAGE_FLATTEN: &str = "\n    uint stage_tid = stage_tid3.x + stage_threads3.x * (stage_tid3.y + stage_threads3.y * stage_tid3.z);\n    uint stage_threads = stage_threads3.x * stage_threads3.y * stage_threads3.z;";
-
-fn push_signature_tail(source: &mut String, threadgroup_threads: bool) {
-    source.push_str("    uint gid [[thread_position_in_grid]]");
-    if threadgroup_threads {
-        source.push_str(",\n");
-        source.push_str(STAGE_SCALAR_PARAMETERS);
-    }
-    source.push_str(")\n{\n");
-}
 
 /// Re-types the thread attributes [`kernel_signature_with_threadgroup_threads`] added to the
 /// vector width a splice just gave the grid id: Metal rejects a signature mixing scalar and
@@ -781,91 +784,6 @@ fn push_signature_operands(
         element_type,
         extra_outputs,
     );
-}
-
-/// The kernel head through the declaration of `gid`, with operand `index` bound as a
-/// `device const bindings[index]*` buffer: the entry the shared elementwise body asks the dialect for.
-pub(super) fn kernel_entry_with_bindings(
-    bindings: &[String],
-    epilogue_operand_count: usize,
-    gather_count: usize,
-    entry: &str,
-    element_type: &str,
-    extra_outputs: usize,
-) -> String {
-    let mut source = String::new();
-    push_signature_bindings(
-        &mut source,
-        bindings,
-        epilogue_operand_count,
-        gather_count,
-        entry,
-        element_type,
-        extra_outputs,
-    );
-    push_signature_tail(&mut source, false);
-    source
-}
-
-fn push_signature_bindings(
-    source: &mut String,
-    bindings: &[String],
-    epilogue_operand_count: usize,
-    gather_count: usize,
-    entry: &str,
-    element_type: &str,
-    extra_outputs: usize,
-) {
-    let operand_count = bindings.len();
-    source.push_str(&format!("kernel void {entry}(\n"));
-    for (index, binding_type) in bindings.iter().enumerate() {
-        source.push_str(&format!(
-            "    device const {binding_type}* in{index} [[buffer({index})]],\n"
-        ));
-    }
-    // A [`BoundOpKind::Reduce::epilogue_operands`] entry is always a plain,
-    // un-gathered, un-packed `element_type` buffer -- the same restriction
-    // `cpu::apply_reduce_epilogue` already enforces (`operand_read` there has
-    // no codec branch) -- so each gets one flat device buffer, positioned
-    // right after the fold's own operands and before anything gather adds.
-    for index in 0..epilogue_operand_count {
-        source.push_str(&format!(
-            "    device const {element_type}* epi{index} [[buffer({})]],\n",
-            operand_count + index
-        ));
-    }
-    let base = operand_count + epilogue_operand_count;
-    for slot in 0..gather_count {
-        // a gather's fetched index is always carried as an exact-integer
-        // `float`, independent of the op's own element type — see this
-        // crate's doc for `gather_idx` and `cpu::reject_non_float32`'s own
-        // note on indices being the one deliberate non-dtype exception.
-        source.push_str(&format!(
-            "    device const float* gather_idx{slot} [[buffer({})]],\n",
-            base + slot
-        ));
-    }
-    source.push_str(&format!(
-        "    device {element_type}* out [[buffer({})]],\n",
-        base + gather_count
-    ));
-    source.push_str(&format!(
-        "    constant Uniforms& u [[buffer({})]],\n",
-        base + gather_count + 1
-    ));
-    if gather_count > 0 {
-        source.push_str(&format!(
-            "    device atomic_uint* fault [[buffer({})]],\n",
-            base + gather_count + 2
-        ));
-    }
-    let extra_base = base + gather_count + 2 + usize::from(gather_count > 0);
-    for index in 0..extra_outputs {
-        source.push_str(&format!(
-            "    device {element_type}* extra_out{index} [[buffer({})]],\n",
-            extra_base + index
-        ));
-    }
 }
 
 /// Declares the `Uniforms` fields a gather needs — `index_base`/`index_strides`
@@ -2411,11 +2329,8 @@ pub(crate) fn validate_tile_height_selection(
         "requested rows do not form whole query tile units"
     } else if rows > *query_rows {
         "requested tile is taller than the bound query extent"
-    } else if row_tile_bytes(
-        rows,
-        *query_groups,
-        legacy_block(&resolved.kind, policy),
-    ) > crate::sized::CACHED_ATTENTION_THREADGROUP_MEMORY_BYTES
+    } else if row_tile_bytes(rows, *query_groups, legacy_block(&resolved.kind, policy))
+        > crate::sized::CACHED_ATTENTION_THREADGROUP_MEMORY_BYTES
     {
         "requested tile exceeds the configured threadgroup-memory budget"
     } else if (rows / unit_rows)
@@ -2520,8 +2435,7 @@ pub(crate) fn validate_simd_topology_selection(
     } else if *query_groups < 2 {
         Some("SIMD topology requires grouped query heads")
     } else if schedule.is_per_head_topology()
-        && !head_dim
-            .is_multiple_of(16 * scheduled_simdgroups(schedule, &resolved.kind, policy))
+        && !head_dim.is_multiple_of(16 * scheduled_simdgroups(schedule, &resolved.kind, policy))
     {
         Some("per-head topology requires at least two 8-wide fragments per simdgroup")
     } else {
@@ -2799,8 +2713,10 @@ pub(crate) fn legacy_simdgroup_count(kind: &BoundOpKind, policy: NumericPolicy) 
     let BoundOpKind::CachedAttention { head_dim, .. } = kind else {
         return 1;
     };
-    geometry::row_tiled_legacy_shape(&executes(), kind, policy)
-        .map_or_else(|| row_tiled_simdgroups(*head_dim), |(_, _, simdgroups, _)| simdgroups)
+    geometry::row_tiled_legacy_shape(&executes(), kind, policy).map_or_else(
+        || row_tiled_simdgroups(*head_dim),
+        |(_, _, simdgroups, _)| simdgroups,
+    )
 }
 
 #[cfg(feature = "metal-attn-split-rows")]

@@ -13,8 +13,8 @@ use alloc::vec::Vec;
 use proxima_numeric::DType;
 use proxima_tensor::{BoundOp, BoundOpKind, BoundOperand, ReduceInit, ScalarOp};
 
+use super::FULL_UNROLL;
 use super::layout_render::{SCALAR_SPELLINGS, WORD};
-use super::{FULL_UNROLL, kernel_entry_with_bindings};
 use crate::epilogue::operand_aliases;
 use crate::lowering::{Codec, reduction_dims};
 use crate::render::{
@@ -256,7 +256,9 @@ impl Dialect for Msl {
         indent: &str,
     ) -> Option<String> {
         let combine = simd_combine_fn(op)?;
-        Some(format!("{indent}{element_type} reduced = {combine}({value});\n"))
+        Some(format!(
+            "{indent}{element_type} reduced = {combine}({value});\n"
+        ))
     }
 
     fn lane_identity(&self, op: ScalarOp, accumulator: DType) -> Option<String> {
@@ -407,7 +409,9 @@ impl Dialect for Msl {
 
     fn fragment_store(&self, fragment: &str, destination: &str, stride: &str) -> Option<String> {
         self.fragment_shape()?;
-        Some(format!("simdgroup_store({fragment}, {destination}, {stride})"))
+        Some(format!(
+            "simdgroup_store({fragment}, {destination}, {stride})"
+        ))
     }
 
     fn divmod_statement(
@@ -642,4 +646,100 @@ pub(super) fn packed_read(
         offset,
         &packed_accessor_name(position),
     )
+}
+
+pub(super) const STAGE_SCALAR_PARAMETERS: &str = "    uint stage_tid [[thread_position_in_threadgroup]],\n    uint stage_threads [[threads_per_threadgroup]]";
+
+pub(super) fn push_signature_tail(source: &mut String, threadgroup_threads: bool) {
+    source.push_str("    uint gid [[thread_position_in_grid]]");
+    if threadgroup_threads {
+        source.push_str(",\n");
+        source.push_str(STAGE_SCALAR_PARAMETERS);
+    }
+    source.push_str(")\n{\n");
+}
+
+/// The kernel head through the declaration of `gid`, with operand `index` bound as a
+/// `device const bindings[index]*` buffer: the entry the shared elementwise body asks the dialect for.
+pub(super) fn kernel_entry_with_bindings(
+    bindings: &[String],
+    epilogue_operand_count: usize,
+    gather_count: usize,
+    entry: &str,
+    element_type: &str,
+    extra_outputs: usize,
+) -> String {
+    let mut source = String::new();
+    push_signature_bindings(
+        &mut source,
+        bindings,
+        epilogue_operand_count,
+        gather_count,
+        entry,
+        element_type,
+        extra_outputs,
+    );
+    push_signature_tail(&mut source, false);
+    source
+}
+
+pub(super) fn push_signature_bindings(
+    source: &mut String,
+    bindings: &[String],
+    epilogue_operand_count: usize,
+    gather_count: usize,
+    entry: &str,
+    element_type: &str,
+    extra_outputs: usize,
+) {
+    let operand_count = bindings.len();
+    source.push_str(&format!("kernel void {entry}(\n"));
+    for (index, binding_type) in bindings.iter().enumerate() {
+        source.push_str(&format!(
+            "    device const {binding_type}* in{index} [[buffer({index})]],\n"
+        ));
+    }
+    // A [`BoundOpKind::Reduce::epilogue_operands`] entry is always a plain,
+    // un-gathered, un-packed `element_type` buffer -- the same restriction
+    // `cpu::apply_reduce_epilogue` already enforces (`operand_read` there has
+    // no codec branch) -- so each gets one flat device buffer, positioned
+    // right after the fold's own operands and before anything gather adds.
+    for index in 0..epilogue_operand_count {
+        source.push_str(&format!(
+            "    device const {element_type}* epi{index} [[buffer({})]],\n",
+            operand_count + index
+        ));
+    }
+    let base = operand_count + epilogue_operand_count;
+    // a gather's fetched index is always carried as an exact-integer value of the word row,
+    // independent of the op's own element type -- see this crate's doc for `gather_idx` and
+    // `cpu::reject_non_float32`'s own note on indices being the one deliberate non-dtype exception.
+    let index_element = Msl.scalar(Msl.word()).unwrap_or_default();
+    for slot in 0..gather_count {
+        source.push_str(&format!(
+            "    device const {index_element}* gather_idx{slot} [[buffer({})]],\n",
+            base + slot
+        ));
+    }
+    source.push_str(&format!(
+        "    device {element_type}* out [[buffer({})]],\n",
+        base + gather_count
+    ));
+    source.push_str(&format!(
+        "    constant Uniforms& u [[buffer({})]],\n",
+        base + gather_count + 1
+    ));
+    if gather_count > 0 {
+        source.push_str(&format!(
+            "    device atomic_uint* fault [[buffer({})]],\n",
+            base + gather_count + 2
+        ));
+    }
+    let extra_base = base + gather_count + 2 + usize::from(gather_count > 0);
+    for index in 0..extra_outputs {
+        source.push_str(&format!(
+            "    device {element_type}* extra_out{index} [[buffer({})]],\n",
+            extra_base + index
+        ));
+    }
 }
