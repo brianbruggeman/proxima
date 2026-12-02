@@ -15,7 +15,7 @@ use proxima_tensor::{ReduceInit, ScalarOp};
 
 use crate::lowering::Codec;
 use crate::render::{self, Dialect, HARDWARE_COUNT, HardwareScalar, Intrinsic, accumulator_row};
-use crate::wgsl::{kernel_signature, push_bindings};
+use crate::sized::WORKGROUP_SIZE;
 
 pub(crate) fn scalar_op_expr(op: ScalarOp, args: &[&str]) -> String {
     match op {
@@ -314,8 +314,8 @@ impl Dialect for Wgsl {
         _extra_outputs: usize,
     ) -> Option<String> {
         let mut source = String::new();
-        push_bindings(&mut source, inputs, epilogues, gathers);
-        kernel_signature(&mut source, entry);
+        self.push_bindings(&mut source, inputs, epilogues, gathers);
+        self.kernel_signature(&mut source, entry);
         Some(source)
     }
 
@@ -492,6 +492,118 @@ impl Wgsl {
 }
 
 impl Wgsl {
+    /// The storage bindings after the `Uniforms` struct: one `in{index}` per entry of `elements`, then
+    /// the epilogue, gather index, output, uniforms and fault bindings.
+    pub(crate) fn push_bindings<Element: AsRef<str>>(
+        &self,
+        source: &mut String,
+        elements: &[Element],
+        epilogue_operand_count: usize,
+        gather_count: usize,
+    ) {
+        let storage = self.storage();
+        let operand_count = elements.len();
+        for (index, element) in elements.iter().enumerate() {
+            let binding_type = format!("array<{}>", element.as_ref());
+            source.push_str(&format!(
+                "@group(0) @binding({index}) var<storage, read> in{index}: {binding_type};\n"
+            ));
+        }
+        // An epilogue operand is always a plain, un-gathered, un-packed buffer in the storage
+        // scalar -- the same restriction `crate::msl::dialect::push_signature_bindings`
+        // carries for its `epi{index}` params -- so each gets one flat storage buffer, positioned
+        // right after the fold's own operands and before anything gather adds.
+        for index in 0..epilogue_operand_count {
+            source.push_str(&format!(
+                "@group(0) @binding({}) var<storage, read> epi{index}: array<{storage}>;\n",
+                operand_count + index
+            ));
+        }
+        for slot in 0..gather_count {
+            source.push_str(&format!(
+                "@group(0) @binding({}) var<storage, read> gather_idx{slot}: array<{storage}>;\n",
+                operand_count + epilogue_operand_count + slot
+            ));
+        }
+        let output_binding = operand_count + epilogue_operand_count + gather_count;
+        source.push_str(&format!(
+            "@group(0) @binding({output_binding}) var<storage, read_write> out: array<{storage}>;\n"
+        ));
+        let uniforms_binding = output_binding + 1;
+        source.push_str(&format!(
+            "@group(0) @binding({uniforms_binding}) var<storage, read> u: Uniforms;\n"
+        ));
+        if gather_count > 0 {
+            let fault_binding = uniforms_binding + 1;
+            let counter = self.word_unsigned();
+            source.push_str(&format!(
+                "@group(0) @binding({fault_binding}) var<storage, read_write> fault: array<atomic<{counter}>>;\n"
+            ));
+        }
+        source.push('\n');
+    }
+
+    /// `gid` reconstructs the flat thread index from `workgroup_id`/
+    /// `num_workgroups` rather than reading `global_invocation_id.x` directly --
+    /// `global_invocation_id.x` alone only tells the truth for a `(N, 1, 1)`
+    /// dispatch, and `crate::wgpu_driver::dispatch_grid` folds a `workgroups`
+    /// count exceeding the device's `max_compute_workgroups_per_dimension` into
+    /// an `(x, y)` grid instead (a real vocab-sized reduce, with an
+    /// `output_axes` product past 65535, hits this on this GPU).
+    /// `workgroup_id.y * num_workgroups.x + workgroup_id.x` is the flat
+    /// workgroup index across THAT grid, identical to plain `workgroup_id.x`
+    /// whenever `num_workgroups.y == 1` (every dispatch this driver issued
+    /// before `dispatch_grid` existed), so this is the same value for every
+    /// kernel that never needed the split, and the right one for every kernel
+    /// that does -- change this without also changing `crate::wgpu_driver`'s
+    /// dispatch call and a kernel silently reads/writes the wrong element
+    /// instead of erroring.
+    fn kernel_signature(&self, source: &mut String, entry: &str) {
+        let unsigned = self.word_unsigned();
+        source.push_str(&format!("@compute @workgroup_size({WORKGROUP_SIZE})\n"));
+        source.push_str(&format!(
+            "fn {entry}(@builtin(global_invocation_id) global_id: vec3<{unsigned}>, \
+             @builtin(num_workgroups) num_workgroups: vec3<{unsigned}>) {{\n"
+        ));
+        source.push_str(&self.flat_thread_index(WORKGROUP_SIZE));
+    }
+
+    /// [`Self::kernel_signature`]'s cooperative-reduce counterpart: dispatched at
+    /// exactly `width` threads per workgroup (baked into `@workgroup_size` so
+    /// one workgroup is exactly one subgroup) and carries the extra
+    /// `subgroup_invocation_id` builtin every lane needs to know its own
+    /// position within that subgroup. `gid` is reconstructed from
+    /// `workgroup_id`/`num_workgroups` for the same reason [`Self::kernel_signature`]'s
+    /// own doc gives -- `render_reduce_cooperative` divides this by `width` to
+    /// recover the output-row index, and one workgroup is exactly one output
+    /// row here, so `gid / width` must still equal the flat workgroup index
+    /// after a 2D dispatch split, not just `workgroup_id.x` alone.
+    pub(crate) fn cooperative_kernel_signature(
+        &self,
+        source: &mut String,
+        entry: &str,
+        width: u32,
+    ) {
+        let unsigned = self.word_unsigned();
+        source.push_str(&format!("@compute @workgroup_size({width})\n"));
+        source.push_str(&format!(
+            "fn {entry}(@builtin(global_invocation_id) global_id: vec3<{unsigned}>, \
+             @builtin(num_workgroups) num_workgroups: vec3<{unsigned}>, \
+             @builtin(subgroup_invocation_id) lane: {unsigned}) {{\n"
+        ));
+        source.push_str(&self.flat_thread_index(width));
+    }
+
+    fn flat_thread_index(&self, width: u32) -> String {
+        let suffix = self.unsigned_suffix();
+        let signed = self.word_signed();
+        let flat = self.cast(
+            &signed,
+            &format!("global_id.x + global_id.y * num_workgroups.x * {width}{suffix}"),
+        );
+        format!("    let gid: {signed} = {flat};\n")
+    }
+
     /// Records an out-of-range fetched index into `fault[gather_slot]` — the
     /// WGSL counterpart of `crate::msl::dialect::push_gather_fault_check`. `atomicMax`
     /// plays the same role `atomic_fetch_max_explicit` does on the Metal side:
