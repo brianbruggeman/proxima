@@ -54,7 +54,7 @@
 //! same `float` kernel this module always has. The *op logic* — which
 //! `ScalarOp` token, which reduction init, how a body's steps chain — never
 //! consults dtype at all: `op_token`, `scalar_op_expr`, `init_token`,
-//! `fold_init_tokens` stay total over their enums exactly as before, and
+//! `Msl::fold_init` stay total over their enums exactly as before, and
 //! only the declaration spelling varies. `cpu.rs`'s own evaluator remains
 //! f32-only (`cpu::reject_non_float32`) — it is the reference oracle, not
 //! this crate's dtype ceiling. `omega::execute` runs its own, narrower

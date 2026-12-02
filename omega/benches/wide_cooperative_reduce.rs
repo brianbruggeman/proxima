@@ -39,8 +39,8 @@
 //!
 //! Adversarial / malformed arm: `rms_norm_ragged` (4095, one below a whole
 //! number of super-blocks and one below the real width) -- exercises the
-//! per-lane identity-seed guard (`fold_init_tokens`/
-//! `cooperative_identity_token`) and, with the feature on, the two-level
+//! per-lane identity-seed guard (`Msl::fold_init`/
+//! `Msl::lane_identity`) and, with the feature on, the two-level
 //! fold's exact-simdgroup-count guard (`push_cooperative_reduce_tail`) on
 //! the same size class the correctness gate's ragged tests
 //! (`omega/tests/wide_cooperative_reduce_ragged.rs`) already proved correct

@@ -49,7 +49,7 @@ pub use hardware::{HardwareScalar, hardware_facts};
 pub use layout::{load, store, store_nan_branch, unpack};
 pub use leaf::{float_text, leaf};
 pub use reduce::{
-    accumulator_row, lane_fold, lane_loop, ordered_fold, reduce_epilogue_value,
-    reduce_epilogue_write, reduce_serial, scan,
+    accumulator_row, identity_init, lane_fold, lane_identity, lane_loop, ordered_fold,
+    reduce_epilogue_value, reduce_epilogue_write, reduce_serial, scan,
 };
 pub use refusal::Refusal;

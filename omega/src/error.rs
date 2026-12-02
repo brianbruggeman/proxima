@@ -352,7 +352,7 @@ pub enum EmitError {
 
     /// A cooperative-reduce combine helper (`shuffle_combine_expr`/
     /// `cooperative_identity_token`/`subgroup_combine_fn` across the cuda and
-    /// wgsl backends, and `simd_combine_fn`/`cooperative_identity_token` here
+    /// wgsl backends, and `simd_combine_fn`/`cooperative_identity` here
     /// in the metal `msl` backend) reached with a `reduce_op` its own
     /// caller's `is_cooperative_reduce_op`/`BoundOp::reduce_admits_tree` gate
     /// should have excluded already -- the same internal-contract class as

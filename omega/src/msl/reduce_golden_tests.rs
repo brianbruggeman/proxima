@@ -5,11 +5,13 @@
 //! pinned: `render::scan` is the one scan body CUDA and WGSL pin, and the `metal_scan_parity` test
 //! holds it to the CPU oracle's carried accumulator.
 
-use proxima_numeric::{NumericFormat, NumericPolicy};
+use proxima_numeric::{DType, NumericFormat, NumericPolicy};
 use proxima_tensor::{BoundOp, ScalarOp};
 
 use super::tests::elementwise_tanh_op;
+use super::dialect::Msl;
 use super::*;
+use crate::render::HardwareScalar;
 use crate::reduce_golden_cases_tests::{
     ROWS, WIDE_FOLD, assert_golden, dense_product_reduce, gathered_row_sum, last_axis_reduce,
     middle_axis_sum, packed_weight_product, row_sum_with_bias_epilogue, single_output_sum,
@@ -104,6 +106,26 @@ fn metal_reduce_kernel_text_is_pinned_for_tree_fold_product() {
         "the case pins the cooperative form"
     );
     pin("tree_fold_product", &bound, NumericPolicy::llama_relaxed());
+}
+
+#[test]
+fn metal_reduce_kernel_text_is_pinned_for_a_narrow_accumulator_tree_fold() {
+    let narrow = HardwareScalar::narrowest(&Msl).expect("metal spells a scalar row");
+    let dtype = DType::Layout(narrow.layout());
+    let bound = last_axis_reduce(dtype, ROWS, WIDE_FOLD, ScalarOp::Maximum);
+    assert!(
+        folds_as_tree(&bound, NumericPolicy::llama_relaxed()),
+        "the case pins the cooperative form"
+    );
+    let source = pin(
+        "tree_fold_max_narrow",
+        &bound,
+        NumericPolicy::llama_relaxed(),
+    );
+    assert!(
+        !source.contains("accumulator = -INFINITY;"),
+        "the seed is spelled in the accumulator's own row"
+    );
 }
 
 #[test]

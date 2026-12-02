@@ -19,7 +19,9 @@ use super::{
     push_cooperative_gather_fetch, push_epilogue_body_steps, push_gather_fetch,
 };
 use crate::lowering::{Codec, reduction_dims};
-use crate::render::{Dialect, FragmentShape, HardwareScalar, Intrinsic, accumulator_row};
+use crate::render::{
+    Dialect, FragmentShape, HardwareScalar, Intrinsic, accumulator_row, identity_init,
+};
 
 /// The Metal dialect.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -277,6 +279,10 @@ impl Dialect for Msl {
     ) -> Option<String> {
         let combine = simd_combine_fn(op)?;
         Some(format!("{indent}{element_type} reduced = {combine}({value});\n"))
+    }
+
+    fn lane_identity(&self, op: ScalarOp, accumulator: DType) -> Option<String> {
+        self.fold_init(identity_init(op)?, accumulator)
     }
 
     fn fold_init(&self, init: ReduceInit, accumulator: DType) -> Option<String> {

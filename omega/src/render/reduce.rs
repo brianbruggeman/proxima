@@ -12,7 +12,7 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use proxima_numeric::DType;
-use proxima_tensor::{BoundOp, BoundOpKind, BoundOperand, ComposedBody, ReduceInit};
+use proxima_tensor::{BoundOp, BoundOpKind, BoundOperand, ComposedBody, ReduceInit, ScalarOp};
 
 use super::dialect::Dialect;
 use super::hardware::HardwareScalar;
@@ -28,6 +28,39 @@ pub fn accumulator_row<D: Dialect>(dialect: &D, accumulator: DType) -> Option<Ha
         return None;
     };
     HardwareScalar::of(dialect, &layout)
+}
+
+/// The [`ReduceInit`] `op` folds against without changing a value (`e op x == x` for every `x`);
+/// `None` for an op that has none. Every dialect that spells a lane identity derives it from this
+/// one table through [`Dialect::fold_init`].
+#[must_use]
+pub fn identity_init(op: ScalarOp) -> Option<ReduceInit> {
+    match op {
+        ScalarOp::Add => Some(ReduceInit::Zero),
+        ScalarOp::Multiply => Some(ReduceInit::One),
+        ScalarOp::Maximum => Some(ReduceInit::NegativeInfinity),
+        ScalarOp::Minimum => Some(ReduceInit::PositiveInfinity),
+        _ => None,
+    }
+}
+
+/// The value a non-leader lane of `resolved`'s cross-lane fold seeds its accumulator with: the
+/// identity of `op` in the reduce's own accumulator format, spelled by `dialect`.
+///
+/// # Errors
+/// [`Refusal::NotAReduce`] for any other op, else [`Refusal::NoSpelling`] when `op` has no identity
+/// or the dialect spells none in the accumulator's row.
+pub fn lane_identity<D: Dialect>(
+    dialect: &D,
+    resolved: &BoundOp,
+    op: ScalarOp,
+) -> Result<String, Refusal> {
+    let BoundOpKind::Reduce { accumulator, .. } = &resolved.kind else {
+        return Err(Refusal::NotAReduce);
+    };
+    dialect
+        .lane_identity(op, *accumulator)
+        .ok_or(Refusal::NoSpelling("lane identity"))
 }
 
 /// The reduction of `resolved` walked in index order by one thread, appended to `source` at

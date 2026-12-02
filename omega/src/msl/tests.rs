@@ -4,7 +4,7 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use crate::fixture_format::reading_packed;
-use crate::render::Dialect;
+use crate::render::{Dialect, HardwareScalar};
 #[cfg(feature = "metal")]
 use crate::lowering::packed_row::classify_packed_row_block_facts;
 #[cfg(feature = "metal")]
@@ -6706,14 +6706,51 @@ fn the_metal_dialect_spells_the_lane_combine_of_a_cooperative_op_and_declines_th
 }
 
 #[test]
-fn cooperative_identity_token_rejects_a_non_cooperative_reduce_op() {
+fn cooperative_identity_rejects_a_non_cooperative_reduce_op() {
     let bound = matmul_op_with_reduce(4, 8, 3, ScalarOp::Subtract);
-    let error = cooperative_identity_token(bound.node, ScalarOp::Subtract)
+    let error = cooperative_identity(&bound, ScalarOp::Subtract)
         .expect_err("subtract has no cooperative SIMD-group identity");
     assert!(matches!(
         error,
         EmitError::NonCooperativeReduceOp { op: "subtract", .. }
     ));
+}
+
+#[test]
+fn the_lane_identity_is_the_fold_init_of_the_ops_identity_in_every_accumulator_row() {
+    let mut checked = 0;
+    for row in HardwareScalar::all(&Msl) {
+        let accumulator = DType::Layout(row.layout());
+        for op in [
+            ScalarOp::Add,
+            ScalarOp::Multiply,
+            ScalarOp::Maximum,
+            ScalarOp::Minimum,
+        ] {
+            let init = render::identity_init(op).expect("a cooperative op has an identity");
+            assert_eq!(
+                Msl.lane_identity(op, accumulator),
+                Msl.fold_init(init, accumulator),
+                "{op:?} {row:?}"
+            );
+            checked += 1;
+        }
+        assert_eq!(Msl.lane_identity(ScalarOp::Subtract, accumulator), None);
+    }
+    assert!(checked > 0, "the dialect spells at least one accumulator row");
+}
+
+#[test]
+fn the_cooperative_identities_of_the_bound_accumulator_keep_their_text() {
+    let bound = matmul_op_with_reduce(4, 8, 3, ScalarOp::Add);
+    for (op, text) in [
+        (ScalarOp::Add, "0.0f"),
+        (ScalarOp::Multiply, "1.0f"),
+        (ScalarOp::Maximum, "-INFINITY"),
+        (ScalarOp::Minimum, "INFINITY"),
+    ] {
+        assert_eq!(cooperative_identity(&bound, op).as_deref(), Ok(text));
+    }
 }
 
 /// [`push_packed_row_blocked_body`]'s per-codec match, reached with a

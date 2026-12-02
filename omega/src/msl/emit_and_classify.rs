@@ -2769,32 +2769,28 @@ pub(super) fn simd_lane_combine(
 /// 0 alone carries the real seed, so it is folded into the group exactly
 /// once, matching `cpu::run_reduce`'s single-seed semantics regardless of
 /// how many idle lanes there are.
-pub(super) fn cooperative_identity_token(
-    node: NodeId,
-    op: ScalarOp,
-) -> Result<&'static str, EmitError> {
-    match op {
-        ScalarOp::Add => Ok("0.0f"),
-        ScalarOp::Multiply => Ok("1.0f"),
-        ScalarOp::Maximum => Ok("-INFINITY"),
-        ScalarOp::Minimum => Ok("INFINITY"),
-        ScalarOp::Identity
-        | ScalarOp::Subtract
-        | ScalarOp::Divide
-        | ScalarOp::Negate
-        | ScalarOp::Reciprocal
-        | ScalarOp::Exponential
-        | ScalarOp::Logarithm
-        | ScalarOp::SquareRoot
-        | ScalarOp::Tanh
-        | ScalarOp::Erf
-        | ScalarOp::Greater
-        | ScalarOp::Equal
-        | ScalarOp::Select => Err(EmitError::NonCooperativeReduceOp {
-            node,
+pub(super) fn cooperative_identity(resolved: &BoundOp, op: ScalarOp) -> Result<String, EmitError> {
+    if !crate::lowering::is_cooperative_reduce_op(op) {
+        return Err(EmitError::NonCooperativeReduceOp {
+            node: resolved.node,
             op: op_token(op),
-        }),
+        });
     }
+    render::lane_identity(&Msl, resolved, op)
+        .map_err(|refusal| EmitError::MslLayoutRefused { refusal })
+}
+
+/// `init` as the accumulator seed of `resolved`'s reduce, in its own accumulator format.
+pub(super) fn fold_init_expr(resolved: &BoundOp, init: ReduceInit) -> Result<String, EmitError> {
+    let BoundOpKind::Reduce { accumulator, .. } = &resolved.kind else {
+        return Err(EmitError::MslLayoutRefused {
+            refusal: render::Refusal::NotAReduce,
+        });
+    };
+    Msl.fold_init(init, *accumulator)
+        .ok_or(EmitError::MslLayoutRefused {
+            refusal: render::Refusal::NoSpelling("fold init"),
+        })
 }
 
 /// Structural checks over a (possibly fused) [`ComposedBody`]: every step's

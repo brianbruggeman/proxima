@@ -2823,8 +2823,9 @@ pub(super) fn push_cooperative_reduce_body(
         return Ok(());
     }
 
-    let (init_expr, seeded_init) = fold_init_tokens(init);
-    let identity = cooperative_identity_token(resolved.node, reduce_op)?;
+    let init_expr = fold_init_expr(resolved, init)?;
+    let seeded_init = !matches!(init, ReduceInit::FirstElement);
+    let identity = cooperative_identity(resolved, reduce_op)?;
     source.push_str(&format!("    {element_type} accumulator;\n"));
     source.push_str("    bool seeded;\n");
     source.push_str("    if (lane == 0u) {\n");
@@ -2956,7 +2957,7 @@ pub(super) fn push_cooperative_reduce_body(
             source.push_str("    }\n");
             push_cooperative_reduce_tail(
                 source,
-                resolved.node,
+                resolved,
                 reduce_op,
                 rank,
                 width,
@@ -3029,7 +3030,7 @@ pub(super) fn push_cooperative_reduce_body(
         }
         push_cooperative_reduce_tail(
             source,
-            resolved.node,
+            resolved,
             reduce_op,
             rank,
             width,
@@ -3106,7 +3107,7 @@ pub(super) fn push_cooperative_reduce_body(
 
     push_cooperative_reduce_tail(
         source,
-        resolved.node,
+        resolved,
         reduce_op,
         rank,
         width,
@@ -3152,11 +3153,11 @@ fn broadcast_folds_partials_with_simd() -> bool {
 /// invariant), so every partial slot is written before the fold reads it —
 /// there is no ragged-tail case here to guard, unlike the per-lane
 /// accumulator seed above (which already handles `reduction_total < width`
-/// via `cooperative_identity_token`, both before and after this feature).
+/// via `cooperative_identity`, both before and after this feature).
 #[allow(clippy::too_many_arguments)]
 pub(super) fn push_cooperative_reduce_tail(
     source: &mut String,
-    node: NodeId,
+    resolved: &BoundOp,
     reduce_op: ScalarOp,
     rank: usize,
     width: u64,
@@ -3168,7 +3169,7 @@ pub(super) fn push_cooperative_reduce_tail(
     is_broadcast_epilogue: bool,
     reduce_epilogue_unroll: Option<u32>,
 ) -> Result<(), EmitError> {
-    let combine_fn = simd_combine_fn(node, reduce_op)?;
+    let combine_fn = simd_combine_fn(resolved.node, reduce_op)?;
     let simdgroups = width / SIMD_WIDTH;
     let coord = |dim: usize| {
         if output_rank > 0 {
@@ -3184,7 +3185,7 @@ pub(super) fn push_cooperative_reduce_tail(
         // here to make `reduced` visible everywhere `push_broadcast_
         // epilogue_write` reads it from.
         source.push_str(&simd_lane_combine(
-            node,
+            resolved.node,
             reduce_op,
             "accumulator",
             element_type,
@@ -3245,7 +3246,7 @@ pub(super) fn push_cooperative_reduce_tail(
         // 0 and no second barrier. A lane past the last simdgroup reads the
         // reduction identity, which keeps llama.cpp's separate zero-fill pass (and
         // the barrier that would order it) out of the kernel.
-        let identity = cooperative_identity_token(node, reduce_op)?;
+        let identity = cooperative_identity(resolved, reduce_op)?;
         source.push_str(&format!(
             "    {element_type} reduced = {combine_fn}((lane % {SIMD_WIDTH}u) < {simdgroups}u \
              ? partials[lane % {SIMD_WIDTH}u] : ({element_type}){identity});\n"

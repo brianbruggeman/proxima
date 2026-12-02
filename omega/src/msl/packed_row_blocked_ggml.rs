@@ -176,8 +176,8 @@ pub(super) fn push_packed_row_blocked_body(
     // seeded on lane 0 only, exactly as the general cooperative path does:
     // the true seed folds in once and every other lane starts at the
     // algebraic identity, so `simd_*` can combine them unconditionally.
-    let (init_expr, _) = fold_init_tokens(init);
-    let identity = cooperative_identity_token(resolved.node, reduce_op)?;
+    let init_expr = fold_init_expr(resolved, init)?;
+    let identity = cooperative_identity(resolved, reduce_op)?;
     // ROW-BLOCKED PACKED PATH. One SIMD group folds `codec.rows_per_
     // simdgroup()` output rows at once so the activation's run of 8 values
     // is loaded into registers ONCE and reused across all of them — ggml's

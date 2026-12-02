@@ -641,20 +641,6 @@ pub(super) fn entry_name_with_schedule(
     }
 }
 
-/// `(init expression, seeded-from-the-start)`. `FirstElement` mirrors
-/// `cpu::initial_value`/`cpu::run_reduce`'s `seeded` flag: the accumulator
-/// starts unseeded and is instead set from the first reduction step's value —
-/// the init expression here is never actually read in that case.
-pub(super) fn fold_init_tokens(init: ReduceInit) -> (&'static str, &'static str) {
-    match init {
-        ReduceInit::Zero => ("0.0f", "true"),
-        ReduceInit::One => ("1.0f", "true"),
-        ReduceInit::NegativeInfinity => ("-INFINITY", "true"),
-        ReduceInit::PositiveInfinity => ("INFINITY", "true"),
-        ReduceInit::FirstElement => ("0.0f", "false"),
-    }
-}
-
 /// Emits one `float step{n} = ...;` declaration per [`ComposedBody`] step,
 /// each reading `scratch[i]` for an `Operand` arg or an earlier `step{k}`
 /// for a `Step` arg — the MSL counterpart of `cpu::apply_body`'s scratch
