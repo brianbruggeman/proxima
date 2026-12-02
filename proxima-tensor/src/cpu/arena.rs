@@ -205,11 +205,11 @@ pub(super) fn prepare<'block>(
         buffers[node.0 as usize] = Some(Cow::Borrowed(data));
     }
 
-    let resolved = bind::bind(
+    let resolved = bind_step(
         program,
         &shapes,
         &effective_outputs,
-        NumericPolicy::bit_exact(),
+        &bind::LeafFormats::none(),
     )?;
     let retires = node_retirement(&resolved, &effective_outputs);
     Ok(Prepared {
@@ -396,11 +396,11 @@ pub fn plan_trace_named(
     };
     reject_non_float32_outputs(program, &BTreeSet::new(), &effective_outputs)?;
 
-    let resolved = bind::bind(
+    let resolved = bind_step(
         program,
         &shapes,
         &effective_outputs,
-        NumericPolicy::bit_exact(),
+        &bind::LeafFormats::none(),
     )?;
     let mut decisions = Vec::new();
 
