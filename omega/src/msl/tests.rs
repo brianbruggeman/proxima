@@ -4,6 +4,7 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use crate::fixture_format::reading_packed;
+use crate::render::Dialect;
 #[cfg(feature = "metal")]
 use crate::lowering::packed_row::classify_packed_row_block_facts;
 #[cfg(feature = "metal")]
@@ -6690,6 +6691,18 @@ fn simd_combine_fn_rejects_a_non_cooperative_reduce_op() {
         error,
         EmitError::NonCooperativeReduceOp { op: "subtract", .. }
     ));
+}
+
+#[test]
+fn the_metal_dialect_spells_the_lane_combine_of_a_cooperative_op_and_declines_the_rest() {
+    let spelled = Msl
+        .lane_combine(ScalarOp::Maximum, "accumulator", 32, "scalar_t", "    ")
+        .expect("maximum is a cooperative op");
+    assert_eq!(spelled, "    scalar_t reduced = simd_max(accumulator);\n");
+    assert_eq!(
+        Msl.lane_combine(ScalarOp::Subtract, "accumulator", 32, "scalar_t", "    "),
+        None
+    );
 }
 
 #[test]

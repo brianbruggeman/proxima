@@ -3183,9 +3183,13 @@ pub(super) fn push_cooperative_reduce_tail(
         // already, so a broadcast-reduce epilogue needs no extra barrier
         // here to make `reduced` visible everywhere `push_broadcast_
         // epilogue_write` reads it from.
-        source.push_str(&format!(
-            "    {element_type} reduced = {combine_fn}(accumulator);\n"
-        ));
+        source.push_str(&simd_lane_combine(
+            node,
+            reduce_op,
+            "accumulator",
+            element_type,
+            "    ",
+        )?);
         if is_broadcast_epilogue {
             push_broadcast_epilogue_write(
                 source,

@@ -267,6 +267,18 @@ impl Dialect for Msl {
         Some(scalar_op_expr(op, args))
     }
 
+    fn lane_combine(
+        &self,
+        op: ScalarOp,
+        value: &str,
+        _width: u32,
+        element_type: &str,
+        indent: &str,
+    ) -> Option<String> {
+        let combine = simd_combine_fn(op)?;
+        Some(format!("{indent}{element_type} reduced = {combine}({value});\n"))
+    }
+
     fn fold_init(&self, init: ReduceInit, accumulator: DType) -> Option<String> {
         let row = accumulator_row(self, accumulator)?;
         let infinity = |sign: &str| {
@@ -468,5 +480,31 @@ pub(crate) fn scalar_op_expr(op: ScalarOp, args: &[&str]) -> String {
             format!("((fabs({} - {}) == 0.0f) ? 1.0f : 0.0f)", args[0], args[1])
         }
         ScalarOp::Select => format!("(({} != 0.0f) ? {} : {})", args[0], args[1], args[2]),
+    }
+}
+
+/// The MSL SIMD-group reduction builtin that combines one lane's private accumulator across the
+/// whole group, or `None` for an op that is not [`crate::lowering::is_cooperative_reduce_op`].
+/// The non-cooperative arms are enumerated rather than wildcarded, so a new `ScalarOp` variant
+/// forces a decision here.
+pub(crate) fn simd_combine_fn(op: ScalarOp) -> Option<&'static str> {
+    match op {
+        ScalarOp::Add => Some("simd_sum"),
+        ScalarOp::Multiply => Some("simd_product"),
+        ScalarOp::Maximum => Some("simd_max"),
+        ScalarOp::Minimum => Some("simd_min"),
+        ScalarOp::Identity
+        | ScalarOp::Subtract
+        | ScalarOp::Divide
+        | ScalarOp::Negate
+        | ScalarOp::Reciprocal
+        | ScalarOp::Exponential
+        | ScalarOp::Logarithm
+        | ScalarOp::SquareRoot
+        | ScalarOp::Tanh
+        | ScalarOp::Erf
+        | ScalarOp::Greater
+        | ScalarOp::Equal
+        | ScalarOp::Select => None,
     }
 }

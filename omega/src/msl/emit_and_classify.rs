@@ -12,7 +12,7 @@ use crate::lowering::packed_row::{activation_buffer_is_word, packed_row_not_serv
 use crate::lowering::packed_row::{block_row_body_rendered, level_row_body_rendered};
 #[cfg(feature = "metal-tiled-gemm")]
 use crate::lowering::token_split::axes_fold_contiguously;
-use crate::render;
+use crate::render::{self, Dialect};
 
 /// The tile layout a dense MMA stages its operands in when the config does not name one: bfloat16
 /// tiles exactly when a bfloat16 operand is present AND either every operand is bfloat16 (nothing is
@@ -2734,34 +2734,30 @@ pub(super) fn reduction_len(resolved: &BoundOp, output_axes: &[u16]) -> u64 {
     })
 }
 
-/// The MSL SIMD-group reduction builtin that combines one lane's private
-/// accumulator across the whole 32-lane group — only called for a
-/// [`is_cooperative_reduce_op`] body, so the non-cooperative arms below are
-/// enumerated rather than wildcarded — adding a `ScalarOp` variant forces a
-/// decision here instead of silently panicking.
+/// [`dialect::simd_combine_fn`](super::dialect::simd_combine_fn) for a reduce `node`, refusing an
+/// op that is not cooperative.
 pub(super) fn simd_combine_fn(node: NodeId, op: ScalarOp) -> Result<&'static str, EmitError> {
-    match op {
-        ScalarOp::Add => Ok("simd_sum"),
-        ScalarOp::Multiply => Ok("simd_product"),
-        ScalarOp::Maximum => Ok("simd_max"),
-        ScalarOp::Minimum => Ok("simd_min"),
-        ScalarOp::Identity
-        | ScalarOp::Subtract
-        | ScalarOp::Divide
-        | ScalarOp::Negate
-        | ScalarOp::Reciprocal
-        | ScalarOp::Exponential
-        | ScalarOp::Logarithm
-        | ScalarOp::SquareRoot
-        | ScalarOp::Tanh
-        | ScalarOp::Erf
-        | ScalarOp::Greater
-        | ScalarOp::Equal
-        | ScalarOp::Select => Err(EmitError::NonCooperativeReduceOp {
+    super::dialect::simd_combine_fn(op).ok_or(EmitError::NonCooperativeReduceOp {
+        node,
+        op: op_token(op),
+    })
+}
+
+/// `{indent}{element_type} reduced = <simd builtin>(value);` for a reduce `node`, spelled by
+/// [`Msl`]'s [`Dialect::lane_combine`].
+pub(super) fn simd_lane_combine(
+    node: NodeId,
+    op: ScalarOp,
+    value: &str,
+    element_type: &str,
+    indent: &str,
+) -> Result<String, EmitError> {
+    let width = u32::try_from(SIMD_WIDTH).unwrap_or(u32::MAX);
+    Msl.lane_combine(op, value, width, element_type, indent)
+        .ok_or(EmitError::NonCooperativeReduceOp {
             node,
             op: op_token(op),
-        }),
-    }
+        })
 }
 
 /// The algebraic identity `op` folds against without changing a value: `e op

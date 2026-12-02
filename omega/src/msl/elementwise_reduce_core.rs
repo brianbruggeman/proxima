@@ -633,9 +633,13 @@ pub(super) fn push_packed_row_combine_and_write(
         return Ok(());
     }
     source.push_str(&format!("    for (int q = 0; q < {rows}; ++q) {{\n"));
-    source.push_str(&format!(
-        "        {element_type} reduced = {combine_fn}(sumf[q]);\n"
-    ));
+    source.push_str(&simd_lane_combine(
+        node,
+        reduce_op,
+        "sumf[q]",
+        element_type,
+        "        ",
+    )?);
     source.push_str("        long flat = group_first + q;\n");
     source.push_str("        if (lane == 0u && flat < u.output_total) {\n");
     source.push_str("            long out_offset = u.out_base;\n");
@@ -685,7 +689,6 @@ fn push_packed_row_split_fold(
     epilogue_body: &ComposedBody,
     epilogue_operands: &[BoundOperand],
 ) -> Result<(), EmitError> {
-    let combine_fn = simd_combine_fn(node, reduce_op)?;
     let store = "partial_sums[sgitg][q]";
     let first = "partial_sums[0][q]";
     let next = "partial_sums[s][q]";
@@ -694,9 +697,13 @@ fn push_packed_row_split_fold(
         "    threadgroup {element_type} partial_sums[{k_split}][{rows}];\n"
     ));
     source.push_str(&format!("    for (int q = 0; q < {rows}; ++q) {{\n"));
-    source.push_str(&format!(
-        "        {element_type} reduced = {combine_fn}(sumf[q]);\n"
-    ));
+    source.push_str(&simd_lane_combine(
+        node,
+        reduce_op,
+        "sumf[q]",
+        element_type,
+        "        ",
+    )?);
     source.push_str(&format!(
         "        if (lane == 0u) {{ {store} = reduced; }}\n"
     ));
