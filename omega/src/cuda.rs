@@ -69,7 +69,8 @@ use proxima_tensor::{
 };
 
 use crate::backend::cuda::dialect::{
-    Cuda, fold_init_tokens, push_gather_fault_check, push_kernel_entry, push_packed_matmul_offset,
+    Cuda, distinct_packed_formats, fold_init_tokens, operand_read, packed_accessor_name,
+    packed_run_name, push_gather_fault_check, push_kernel_entry, push_packed_matmul_offset,
     scalar_op_expr, shuffle_combine,
 };
 use crate::cuda_cached_attention::{
@@ -2624,57 +2625,6 @@ fn push_hoisted_gather_fetch(
 fn push_gather_base_add(source: &mut String, resolved: &BoundOp, index: usize, indent: &str) {
     if resolved.operands()[index].2.is_some() {
         source.push_str(&format!("{indent}off{index} += gather_base{index};\n"));
-    }
-}
-
-/// The distinct packed formats of one kernel in first-appearance order: the position of a format
-/// here is the `k` of its `packed_element_{k}` accessor, so no accessor name carries a format name.
-fn distinct_packed_formats(quantized: &[Option<Codec>]) -> Vec<Codec> {
-    let mut formats: Vec<Codec> = Vec::new();
-    for format in quantized.iter().flatten() {
-        if !formats.contains(format) {
-            formats.push(*format);
-        }
-    }
-    formats
-}
-
-fn packed_position(quantized: &[Option<Codec>], format: &Codec) -> usize {
-    distinct_packed_formats(quantized)
-        .iter()
-        .position(|candidate| candidate == format)
-        .unwrap_or_default()
-}
-
-fn packed_accessor_name(quantized: &[Option<Codec>], format: &Codec) -> String {
-    format!("packed_element_{}", packed_position(quantized, format))
-}
-
-fn packed_run_name(quantized: &[Option<Codec>], format: &Codec) -> String {
-    format!("packed_run_{}", packed_position(quantized, format))
-}
-
-/// How operand `index` is READ, given the element-offset expression the
-/// caller already computed — the CUDA counterpart of
-/// `crate::msl::operand_read`, same per-element-only scope (no row-blocked
-/// header amortization; see the module doc). A packed operand is read through
-/// [`crate::render::read`] over the accessor [`crate::render::element`] rendered
-/// in [`preamble`]; no format is named here.
-pub(crate) fn operand_read(
-    target: Target,
-    quantized: &[Option<Codec>],
-    index: usize,
-    offset: &str,
-) -> String {
-    match quantized.get(index).copied().flatten() {
-        None => format!("in{index}[{offset}]"),
-        Some(format) => crate::render::read(
-            &Cuda { target },
-            &format,
-            &format!("in{index}"),
-            offset,
-            &packed_accessor_name(quantized, &format),
-        ),
     }
 }
 

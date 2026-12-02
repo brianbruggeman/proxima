@@ -14,12 +14,12 @@ use alloc::vec::Vec;
 use proxima_numeric::DType;
 use proxima_tensor::{BoundOp, BoundOpKind, Layout, ReduceInit, ScalarOp};
 
+use crate::cuda::card_c_integer;
 use crate::cuda::target::Target;
-use crate::cuda::{card_c_integer, operand_read};
 use crate::lowering::{Codec, packed_reduction_in_order};
 use crate::msl::dialect::Msl;
 use crate::msl::layout_render::SCALAR_SPELLINGS;
-use crate::render::{Dialect, HardwareScalar, Intrinsic, accumulator_row};
+use crate::render::{Dialect, HardwareScalar, Intrinsic, accumulator_row, read};
 
 /// The type of CUDA's 16-bit float, which both card-C languages spell the same.
 const HALF_TYPE: &str = "__half";
@@ -637,4 +637,55 @@ fn packed_reduction_axes(layout: &Layout, output_axes: &[u16], resolved: &BoundO
     (0..resolved.extents.len())
         .filter(|axis| !output_axes.contains(&(*axis as u16)) && layout.stride(*axis as u16) != 0)
         .collect()
+}
+
+/// The distinct packed formats of one kernel in first-appearance order: the position of a format
+/// here is the `k` of its `packed_element_{k}` accessor, so no accessor name carries a format name.
+pub(crate) fn distinct_packed_formats(quantized: &[Option<Codec>]) -> Vec<Codec> {
+    let mut formats: Vec<Codec> = Vec::new();
+    for format in quantized.iter().flatten() {
+        if !formats.contains(format) {
+            formats.push(*format);
+        }
+    }
+    formats
+}
+
+fn packed_position(quantized: &[Option<Codec>], format: &Codec) -> usize {
+    distinct_packed_formats(quantized)
+        .iter()
+        .position(|candidate| candidate == format)
+        .unwrap_or_default()
+}
+
+pub(crate) fn packed_accessor_name(quantized: &[Option<Codec>], format: &Codec) -> String {
+    format!("packed_element_{}", packed_position(quantized, format))
+}
+
+pub(crate) fn packed_run_name(quantized: &[Option<Codec>], format: &Codec) -> String {
+    format!("packed_run_{}", packed_position(quantized, format))
+}
+
+/// How operand `index` is READ, given the element-offset expression the
+/// caller already computed — the CUDA counterpart of
+/// `crate::msl::operand_read`, same per-element-only scope (no row-blocked
+/// header amortization; see the module doc). A packed operand is read through
+/// [`crate::render::read`] over the accessor [`crate::render::element`] rendered
+/// in [`crate::cuda::preamble`]; no format is named here.
+pub(crate) fn operand_read(
+    target: Target,
+    quantized: &[Option<Codec>],
+    index: usize,
+    offset: &str,
+) -> String {
+    match quantized.get(index).copied().flatten() {
+        None => format!("in{index}[{offset}]"),
+        Some(format) => read(
+            &Cuda { target },
+            &format,
+            &format!("in{index}"),
+            offset,
+            &packed_accessor_name(quantized, &format),
+        ),
+    }
 }

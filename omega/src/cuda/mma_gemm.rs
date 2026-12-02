@@ -27,8 +27,8 @@ use super::grouped_gemm::{GroupedRoute, push_grouped_tile_origin};
 use super::int8_gemm::{
     INT8_FEATURE_TILE, INT8_TOKEN_TILE, Int8Gemm, int8_gemm_plan, push_int8_gemm_body,
 };
-use super::{Codec, EmitError, Target, flat_packed_rows, packed_accessor_name, reduction_dims};
-use crate::backend::cuda::dialect::Cuda;
+use super::{Codec, EmitError, Target, flat_packed_rows, reduction_dims};
+use crate::backend::cuda::dialect::{Cuda, packed_accessor_name};
 use crate::lowering::{plain_weight_slot, weight_slot};
 use crate::render::{self, HardwareScalar, RunLevelOutputs};
 
