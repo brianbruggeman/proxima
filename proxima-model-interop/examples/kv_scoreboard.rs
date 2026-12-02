@@ -208,7 +208,7 @@ const INPROC_METRIC_DEFINITION: &str =
     "INPROC ttft=prefill record elapsed_ns (llama_decode+llama_synchronize); decode=decode_span_ms_per_token over step_time records (same reducer as PROXIMA, no server)";
 /// the incumbent build number the in-process arm's load gate must report (I12).
 const PINNED_LLAMA_BUILD: u32 = 11_671;
-const TSV_HEADER: &str = "round\tengine\tlabel\tprompt\tkv\tload1\tfootprint_bytes\tgpu_peak_bytes\tgpu_steady_bytes\tttft_cold_ms\tttft_warm_run1_ms\tttft_warm_run2_ms\ttok_s_run0\ttok_s_run1\ttok_s_run2\texit_code\tllama_kv_buffer_mib\tllama_n_ctx\tcapacity\tI1\tI2\tI3\tI4\tI5\tI6\tI7\tI8\tI9\tI10\tI11\tI12\tvalid\tfirst_divergence\tgen_llama\tgen_proxima\tmodel_sha256\tbinary_sha256\tfeatures\tllama_build\tlegacy_ttft_cold_ms\tlegacy_ttft_warm_run1_ms\tlegacy_ttft_warm_run2_ms\tlegacy_tok_s_run0\tlegacy_tok_s_run1\tlegacy_tok_s_run2\tdecode_ms_per_token_run1\tserver_predicted_per_token_ms\tmetric_definition\tquiet_gate\tnote";
+const TSV_HEADER: &str = "round\tengine\tlabel\tprompt\tkv\tload1\tfootprint_bytes\tgpu_peak_bytes\tgpu_steady_bytes\tttft_cold_ms\tttft_warm_run1_ms\tttft_warm_run2_ms\ttok_s_run0\ttok_s_run1\ttok_s_run2\texit_code\tllama_kv_buffer_mib\tllama_n_ctx\tcapacity\tI1\tI2\tI3\tI4\tI5\tI6\tI7\tI8\tI9\tI10\tI11\tI12\tvalid\tfirst_divergence\tgen_llama\tgen_proxima\tmodel_sha256\tbinary_sha256\tfeatures\tllama_build\tlegacy_ttft_cold_ms\tlegacy_ttft_warm_run1_ms\tlegacy_ttft_warm_run2_ms\tlegacy_tok_s_run0\tlegacy_tok_s_run1\tlegacy_tok_s_run2\tdecode_ms_per_token_run1\tserver_predicted_per_token_ms\tmetric_definition\tquiet_gate\tthinking\tthinking_honored\tnote";
 
 #[derive(Debug, Error)]
 enum HarnessError {
@@ -265,6 +265,38 @@ impl Prompt {
         ALL_PROMPTS.into_iter().find(|prompt| prompt.name() == text)
     }
 }
+
+/// the chat template's `enable_thinking` flag; `Template` passes none, so the template's own default decides
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Thinking {
+    On,
+    Off,
+    Template,
+}
+
+impl Thinking {
+    fn name(self) -> &'static str {
+        match self {
+            Thinking::On => "on",
+            Thinking::Off => "off",
+            Thinking::Template => "template",
+        }
+    }
+
+    fn parse(text: &str) -> Option<Thinking> {
+        [Thinking::On, Thinking::Off, Thinking::Template].into_iter().find(|mode| mode.name() == text)
+    }
+
+    fn flags(self) -> &'static [(&'static str, bool)] {
+        match self {
+            Thinking::On => &[(THINKING_FLAG, true)],
+            Thinking::Off => &[(THINKING_FLAG, false)],
+            Thinking::Template => &[],
+        }
+    }
+}
+
+const THINKING_FLAG: &str = "enable_thinking";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum Kv {
@@ -1160,6 +1192,10 @@ struct Row {
     warmup: bool,
     /// llama arm only: the `-fa` value this row ran with, derived from the proxima arm
     flash: String,
+    /// the `--thinking` mode the prompt was rendered with: on, off or template
+    thinking: &'static str,
+    /// whether the template renders differently for enable_thinking on and off; false for file prompts, which skip the template
+    thinking_honored: bool,
     load1: f64,
     footprint_bytes: Option<u64>,
     metrics: Metrics,
@@ -1562,6 +1598,8 @@ fn tsv_line(row: &Row, peer: Option<&Row>, facts: &Facts) -> String {
         fmt_opt(server_ms),
         definition.to_owned(),
         row.gate.text(),
+        row.thinking.to_owned(),
+        row.thinking_honored.to_string(),
         row.note.clone(),
     ];
     fields
@@ -1598,6 +1636,9 @@ fn scoreboard_markdown(rows: &[Row], cells: &[Cell]) -> String {
     let mut out = String::from("# kv scoreboard\n\nmetric cells are `mean (CoV%) n=samples` over exit-0 processes whose parity record has no failing invariant; CoV is sample sd / mean x 100; MB is 1e6 bytes.\n");
     let prompts: BTreeSet<Prompt> = cells.iter().map(|cell| cell.prompt).collect();
     for prompt in prompts {
+        if let Some(first) = rows.iter().find(|row| row.cell.prompt == prompt) {
+            let _ = write!(out, "\n{} prompt thinking: {}, template honored enable_thinking: {}\n", prompt.name(), first.thinking, first.thinking_honored);
+        }
         for kv in ALL_KV {
             let _ = write!(
                 out,
@@ -1674,6 +1715,8 @@ struct Config {
     kvs: Vec<Kv>,
     /// false runs every process without waiting; every such row is INVALID on I10
     quiet_gate: bool,
+    /// the short prompt's `enable_thinking` template flag; `template` passes none
+    thinking: Thinking,
     /// directory holding `wp_{84,510,2024,4069}.txt`; its presence selects the stage-matrix mode
     stages: Option<PathBuf>,
     /// KV configuration of the stage-matrix run, one of the llama-comparable kinds
@@ -1694,7 +1737,8 @@ struct Config {
     serving_config: Option<PathBuf>,
 }
 
-const VALUE_FLAGS: [&str; 24] = [
+const VALUE_FLAGS: [&str; 25] = [
+    "--thinking",
     "--stage-prompts",
     "--backend",
     "--commit",
@@ -1804,6 +1848,10 @@ fn parse_config(arguments: impl IntoIterator<Item = String>) -> Result<Config, H
             return Err(HarnessError::BadValue { flag: "--fa-off-arm", expected: "on|off", got: other.to_owned() });
         }
     };
+    let thinking = match values.get("--thinking") {
+        None => Thinking::Template,
+        Some(text) => Thinking::parse(text).ok_or_else(|| HarnessError::BadValue { flag: "--thinking", expected: "on|off|template", got: text.clone() })?,
+    };
     if text_edges && stages.is_none() {
         return Err(HarnessError::MissingFlag("--stages"));
     }
@@ -1859,6 +1907,7 @@ fn parse_config(arguments: impl IntoIterator<Item = String>) -> Result<Config, H
         llama_inproc,
         prompts,
         kvs,
+        thinking,
         quiet_gate: match values.get("--quiet-gate").map(String::as_str) {
             None | Some("on") => true,
             Some("off") => false,
@@ -1912,6 +1961,7 @@ struct PromptData {
     text: String,
     ids: Vec<u32>,
     capacity: usize,
+    thinking_honored: bool,
 }
 
 /// Mirrors `generate::residency_caches::wants_bos` and the `encode_with_bos_eos` call at
@@ -2390,6 +2440,8 @@ fn blank_row(round: usize, position: usize, cell: &Cell, prompt: &PromptData, id
         input: prompt.label.clone(),
         warmup: false,
         flash: String::new(),
+        thinking: config.thinking.name(),
+        thinking_honored: prompt.thinking_honored,
         load1: load1(),
         footprint_bytes: None,
         metrics: Metrics::default(),
@@ -2423,11 +2475,16 @@ fn special_token_text(id: Option<u32>, vocab: &Vocab) -> &str {
 
 /// the question as the model's own template renders it; no template means the plain question.
 /// a leading bos is dropped when tokenization adds its own, so it is not sent twice.
+#[cfg(test)]
 fn render_short_prompt(template: Option<&str>, bos: &str, eos: &str, tokenizer_adds_bos: bool, now_unix_seconds: i64) -> Result<String, HarnessError> {
+    render_short_prompt_with(template, bos, eos, tokenizer_adds_bos, Thinking::Template, now_unix_seconds)
+}
+
+fn render_short_prompt_with(template: Option<&str>, bos: &str, eos: &str, tokenizer_adds_bos: bool, thinking: Thinking, now_unix_seconds: i64) -> Result<String, HarnessError> {
     let Some(template) = template else {
         return Ok(SHORT_QUESTION.to_owned());
     };
-    let rendered = render_chat(template, &[("user", SHORT_QUESTION)], true, bos, eos, &[], now_unix_seconds)
+    let rendered = render_chat(template, &[("user", SHORT_QUESTION)], true, bos, eos, thinking.flags(), now_unix_seconds)
         .map_err(|source| HarnessError::Tokenize(format!("chat template: {source}")))?;
     if tokenizer_adds_bos && !bos.is_empty() && rendered.starts_with(bos) {
         return Ok(rendered[bos.len()..].to_owned());
@@ -2435,11 +2492,16 @@ fn render_short_prompt(template: Option<&str>, bos: &str, eos: &str, tokenizer_a
     Ok(rendered)
 }
 
-fn short_prompt_text(parsed: &ParsedGguf, vocab: &Vocab, now_unix_seconds: i64) -> Result<String, HarnessError> {
+/// the rendered short prompt for the chosen mode, and whether the template reacts to enable_thinking at all
+/// (on and off render differently; comparing against the unflagged render would call a template that defaults to thinking "ignoring" on)
+fn short_prompt_text(parsed: &ParsedGguf, vocab: &Vocab, thinking: Thinking, now_unix_seconds: i64) -> Result<(String, bool), HarnessError> {
     let template = parsed.metadata_value(CHAT_TEMPLATE_KEY).and_then(MetadataValue::as_str);
     let bos = special_token_text(vocab.bos_token_id(), vocab);
     let eos = special_token_text(vocab.eos_token_id(), vocab);
-    render_short_prompt(template, bos, eos, wants_bos(vocab), now_unix_seconds)
+    let adds_bos = wants_bos(vocab);
+    let render = |mode| render_short_prompt_with(template, bos, eos, adds_bos, mode, now_unix_seconds);
+    let honored = render(Thinking::On)? != render(Thinking::Off)?;
+    Ok((render(thinking)?, honored))
 }
 
 fn prompt_file(prompt: Prompt, config: &Config) -> Option<&Path> {
@@ -2464,8 +2526,8 @@ fn prompt_text(prompt: Prompt, short_text: &str, config: &Config) -> Result<Stri
 }
 
 /// the chat template is read and rendered only when the short prompt will run, so a template the renderer cannot handle never blocks file-prompt runs.
-fn short_text_when_selected(prompts: &[Prompt], render: impl FnOnce() -> Result<String, HarnessError>) -> Result<String, HarnessError> {
-    if prompts.contains(&Prompt::Short) { render() } else { Ok(String::new()) }
+fn short_text_when_selected(prompts: &[Prompt], render: impl FnOnce() -> Result<(String, bool), HarnessError>) -> Result<(String, bool), HarnessError> {
+    if prompts.contains(&Prompt::Short) { render() } else { Ok((String::new(), false)) }
 }
 
 fn load_prompts(config: &Config, session_start: SystemTime) -> Result<(String, BTreeMap<Prompt, PromptData>), HarnessError> {
@@ -2476,14 +2538,15 @@ fn load_prompts(config: &Config, session_start: SystemTime) -> Result<(String, B
     let parsed = parse_complete(&bytes).map_err(|source| HarnessError::Tokenize(format!("{source:?}")))?;
     let vocab = proxima_tokenizer::gguf::vocab_from_metadata(&parsed)
         .map_err(|source| HarnessError::Tokenize(format!("{source:?}")))?;
-    let short_text = short_text_when_selected(&config.prompts, || short_prompt_text(&parsed, &vocab, unix_seconds(session_start)))?;
+    let (short_text, short_honored) = short_text_when_selected(&config.prompts, || short_prompt_text(&parsed, &vocab, config.thinking, unix_seconds(session_start)))?;
     let mut prompts = BTreeMap::new();
     for prompt in config.prompts.iter().copied() {
         let text = prompt_text(prompt, &short_text, config)?;
+        let thinking_honored = prompt == Prompt::Short && short_honored;
         let ids = tokenize_like_proxima(&text, &vocab)?;
         let capacity = kv_capacity(ids.len(), MAX_TOKENS, config.kv_bucket, config.context_length);
         let label = format!("{}-{}", prompt_stem(prompt_file(prompt, config)), ids.len());
-        prompts.insert(prompt, PromptData { label, text, ids, capacity });
+        prompts.insert(prompt, PromptData { label, text, ids, capacity, thinking_honored });
     }
     Ok((model_sha256, prompts))
 }
@@ -2864,6 +2927,8 @@ fn run_records(row: &Row, context: &RecordContext, first_index: usize) -> Vec<Va
                     "power_source": context.host.power_source,
                 },
                 "input": { "id": input_id(row) },
+                "thinking": row.thinking,
+                "thinking_honored": row.thinking_honored,
                 "prompt_tokens": facts.prompt_tokens,
                 "generated_tokens": facts.generated_tokens,
                 "timings": {
@@ -4876,13 +4941,39 @@ op_profile_kind step=3 kind=cached_attention_merge op_count=35 gpu_ms=0.500 oper
     #[test]
     fn file_prompts_never_touch_the_chat_template() {
         let text = short_text_when_selected(&[Prompt::Long, Prompt::File(0)], || panic!("template rendered for a file-prompt run")).expect("no render");
-        assert_eq!(text, "");
+        assert_eq!(text, (String::new(), false));
+    }
+
+    const THINKING_TEMPLATE: &str = "{%- for message in messages %}<|im_start|>{{ message.role }}\n{{ message.content }}<|im_end|>\n{%- endfor %}\n{%- if add_generation_prompt %}<|im_start|>assistant\n{%- if enable_thinking is defined and enable_thinking is false %}<think>\n\n</think>\n\n{% endif %}{% endif %}";
+
+    #[test]
+    fn a_template_branching_on_enable_thinking_renders_on_and_off_differently() {
+        let render = |mode| render_short_prompt_with(Some(THINKING_TEMPLATE), "", "", false, mode, 0).expect("template renders");
+        assert!(render(Thinking::Off).ends_with("<think>\n\n</think>\n\n"));
+        assert_ne!(render(Thinking::On), render(Thinking::Off));
+        assert_eq!(render(Thinking::On), render(Thinking::Template));
+    }
+
+    #[test]
+    fn a_template_without_enable_thinking_renders_every_mode_alike() {
+        let render = |mode| render_short_prompt_with(Some(FIXTURE_TEMPLATE), "", "", false, mode, 0).expect("template renders");
+        assert_eq!(render(Thinking::On), render(Thinking::Off));
+    }
+
+    #[test]
+    fn thinking_flag_parses_on_off_template_and_defaults_to_template() {
+        let base = ["--out", "o", "--model", "m", "--llama", "l", "--llama-commit", "c", "--prox", "new=/bin/a", "--prompts", "short"];
+        let parse = |extra: &[&str]| parse_config(base.iter().chain(extra).map(|text| (*text).to_owned()).collect::<Vec<_>>());
+        assert_eq!(parse(&[]).expect("default").thinking, Thinking::Template);
+        assert_eq!(parse(&["--thinking", "off"]).expect("off").thinking, Thinking::Off);
+        assert_eq!(parse(&["--thinking", "on"]).expect("on").thinking, Thinking::On);
+        assert!(parse(&["--thinking", "maybe"]).is_err());
     }
 
     #[test]
     fn the_short_prompt_selection_renders_the_template() {
-        let text = short_text_when_selected(&[Prompt::Long, Prompt::Short], || Ok("rendered".to_owned())).expect("renders");
-        assert_eq!(text, "rendered");
+        let text = short_text_when_selected(&[Prompt::Long, Prompt::Short], || Ok(("rendered".to_owned(), true))).expect("renders");
+        assert_eq!(text, ("rendered".to_owned(), true));
     }
 
     #[test]
@@ -5147,6 +5238,8 @@ op_profile_kind step=3 kind=cached_attention_merge op_count=35 gpu_ms=0.500 oper
             input: "short-26".to_owned(),
             warmup: false,
             flash: "on".to_owned(),
+            thinking: "template",
+            thinking_honored: true,
             load1: 1.0,
             footprint_bytes: Some(355_363_520),
             metrics: parse_proxima(PROX_LOG).expect("real proxima log parses"),
@@ -5767,7 +5860,7 @@ op_profile_kind step=3 kind=cached_attention_merge op_count=35 gpu_ms=0.500 oper
     }
 
     fn short_prompts() -> BTreeMap<Prompt, PromptData> {
-        BTreeMap::from([(Prompt::Short, PromptData { label: "short-26".to_owned(), text: "q".to_owned(), ids: vec![1, 2, 3], capacity: 160 })])
+        BTreeMap::from([(Prompt::Short, PromptData { label: "short-26".to_owned(), text: "q".to_owned(), ids: vec![1, 2, 3], capacity: 160, thinking_honored: false })])
     }
 
     fn short_config() -> Config {
