@@ -636,6 +636,10 @@ pub struct Executes {
     /// packed matvec, the same-binary A/B control for one format's rendered body; `0` disables
     /// nothing. Compare formats through [`Self::packed_row_disables`], never by spelling.
     pub packed_row_disabled: u64,
+    /// Bit `index` is set when the device keeps `NumericFormat::ALL[index]` off the tiled and
+    /// expert-grouped GEMM, the same-binary A/B control for one format's tiled form; `0`
+    /// disables nothing. Compare formats through [`Self::tiled_gemm_disables`], never by spelling.
+    pub tiled_gemm_disabled: u64,
     /// Most threads one threadgroup of the device's attention kernels may run, e.g. `Some(512)`;
     /// `None` when the shared-group form is never width-limited.
     pub attention_group_threads_max: Option<u32>,
@@ -716,6 +720,7 @@ impl Executes {
         packed_scalar_run: None,
         unsafe_expert_sources: false,
         packed_row_disabled: 0,
+        tiled_gemm_disabled: 0,
         attention_group_threads_max: None,
         elementwise_coordinate_bytes: None,
         elementwise_reciprocal_min: None,
@@ -753,6 +758,7 @@ impl Executes {
         packed_scalar_run: None,
         unsafe_expert_sources: false,
         packed_row_disabled: 0,
+        tiled_gemm_disabled: 0,
         attention_group_threads_max: None,
         elementwise_coordinate_bytes: None,
         elementwise_reciprocal_min: None,
@@ -791,7 +797,8 @@ impl Executes {
             packed_scalar_run: self.packed_scalar_run,
             unsafe_expert_sources: self.unsafe_expert_sources,
             packed_row_disabled: self.packed_row_disabled,
-            attention_group_threads_max: self.attention_group_threads_max,
+            tiled_gemm_disabled: self.tiled_gemm_disabled,
+attention_group_threads_max: self.attention_group_threads_max,
             elementwise_coordinate_bytes: self.elementwise_coordinate_bytes,
             elementwise_reciprocal_min: self.elementwise_reciprocal_min,
             elementwise_reciprocal_max: self.elementwise_reciprocal_max,
@@ -830,7 +837,8 @@ impl Executes {
             packed_scalar_run: self.packed_scalar_run,
             unsafe_expert_sources: self.unsafe_expert_sources,
             packed_row_disabled: self.packed_row_disabled,
-            attention_group_threads_max: self.attention_group_threads_max,
+            tiled_gemm_disabled: self.tiled_gemm_disabled,
+attention_group_threads_max: self.attention_group_threads_max,
             elementwise_coordinate_bytes: self.elementwise_coordinate_bytes,
             elementwise_reciprocal_min: self.elementwise_reciprocal_min,
             elementwise_reciprocal_max: self.elementwise_reciprocal_max,
@@ -870,7 +878,8 @@ impl Executes {
             packed_scalar_run: self.packed_scalar_run,
             unsafe_expert_sources: self.unsafe_expert_sources,
             packed_row_disabled: self.packed_row_disabled,
-            attention_group_threads_max: self.attention_group_threads_max,
+            tiled_gemm_disabled: self.tiled_gemm_disabled,
+attention_group_threads_max: self.attention_group_threads_max,
             elementwise_coordinate_bytes: self.elementwise_coordinate_bytes,
             elementwise_reciprocal_min: self.elementwise_reciprocal_min,
             elementwise_reciprocal_max: self.elementwise_reciprocal_max,
@@ -911,7 +920,8 @@ impl Executes {
             packed_scalar_run: self.packed_scalar_run,
             unsafe_expert_sources: self.unsafe_expert_sources,
             packed_row_disabled: self.packed_row_disabled,
-            attention_group_threads_max: self.attention_group_threads_max,
+            tiled_gemm_disabled: self.tiled_gemm_disabled,
+attention_group_threads_max: self.attention_group_threads_max,
             elementwise_coordinate_bytes: self.elementwise_coordinate_bytes,
             elementwise_reciprocal_min: self.elementwise_reciprocal_min,
             elementwise_reciprocal_max: self.elementwise_reciprocal_max,
@@ -951,7 +961,8 @@ impl Executes {
             packed_scalar_run: self.packed_scalar_run,
             unsafe_expert_sources: self.unsafe_expert_sources,
             packed_row_disabled: self.packed_row_disabled,
-            attention_group_threads_max: self.attention_group_threads_max,
+            tiled_gemm_disabled: self.tiled_gemm_disabled,
+attention_group_threads_max: self.attention_group_threads_max,
             elementwise_coordinate_bytes: self.elementwise_coordinate_bytes,
             elementwise_reciprocal_min: self.elementwise_reciprocal_min,
             elementwise_reciprocal_max: self.elementwise_reciprocal_max,
@@ -1116,6 +1127,29 @@ impl Executes {
             .is_some_and(|index| (self.packed_row_disabled >> index) & 1 == 1)
     }
 
+    /// Keeps each of `formats` off the tiled and expert-grouped GEMM; a format outside
+    /// `NumericFormat::ALL` has no bit and cannot be listed.
+    #[must_use]
+    pub fn with_tiled_gemm_disabled(self, formats: &[NumericFormat]) -> Self {
+        let mask = formats
+            .iter()
+            .filter_map(|format| NumericFormat::ALL.iter().position(|row| row == format))
+            .fold(0_u64, |mask, index| mask | (1_u64 << index));
+        Self {
+            tiled_gemm_disabled: mask,
+            ..self
+        }
+    }
+
+    /// Whether the device keeps `format` off the tiled and expert-grouped GEMM.
+    #[must_use]
+    pub fn tiled_gemm_disables(&self, format: &NumericFormat) -> bool {
+        NumericFormat::ALL
+            .iter()
+            .position(|row| row == format)
+            .is_some_and(|index| (self.tiled_gemm_disabled >> index) & 1 == 1)
+    }
+
     /// Sets the most threads one attention threadgroup may run; `None` leaves it unlimited.
     #[must_use]
     pub const fn with_attention_group_threads_max(self, threads: Option<u32>) -> Self {
@@ -1276,7 +1310,8 @@ impl Executes {
             packed_scalar_run: self.packed_scalar_run,
             unsafe_expert_sources: self.unsafe_expert_sources,
             packed_row_disabled: self.packed_row_disabled,
-            attention_group_threads_max: self.attention_group_threads_max,
+            tiled_gemm_disabled: self.tiled_gemm_disabled,
+attention_group_threads_max: self.attention_group_threads_max,
             elementwise_coordinate_bytes: self.elementwise_coordinate_bytes,
             elementwise_reciprocal_min: self.elementwise_reciprocal_min,
             elementwise_reciprocal_max: self.elementwise_reciprocal_max,
@@ -1364,8 +1399,9 @@ impl Executes {
                 (Some(left), Some(right)) => Some(if left < right { left } else { right }),
                 _ => None,
             },
-            unsafe_expert_sources: self.unsafe_expert_sources && other.unsafe_expert_sources,
+            unsafe_expert_sources: self.unsafe_expert_sources || other.unsafe_expert_sources,
             packed_row_disabled: self.packed_row_disabled | other.packed_row_disabled,
+            tiled_gemm_disabled: self.tiled_gemm_disabled | other.tiled_gemm_disabled,
             attention_group_threads_max: match (
                 self.attention_group_threads_max,
                 other.attention_group_threads_max,
@@ -1740,6 +1776,37 @@ mod tests {
             wide.with(Form::Reduce).elementwise_reciprocal_max,
             Some(1 << 22)
         );
+    }
+
+    #[test]
+    fn executes_intersect_keeps_a_refusal_from_either_side_for_unsafe_sources_and_tiled_formats() {
+        let (first, second) = (NumericFormat::ALL[0], NumericFormat::ALL[1]);
+        let cells = [(false, false), (false, true), (true, false), (true, true)];
+        for (left_unsafe, right_unsafe) in cells {
+            let left = Executes::BASE.with_unsafe_expert_sources(left_unsafe);
+            let right = Executes::BASE.with_unsafe_expert_sources(right_unsafe);
+            assert_eq!(
+                left.intersect(right).unsafe_expert_sources,
+                left_unsafe || right_unsafe,
+                "unsafe left {left_unsafe} right {right_unsafe}"
+            );
+        }
+        let sides = [&[][..], &[first][..], &[second][..], &[first, second][..]];
+        for left_formats in sides {
+            for right_formats in sides {
+                let left = Executes::BASE.with_tiled_gemm_disabled(left_formats);
+                let right = Executes::BASE.with_tiled_gemm_disabled(right_formats);
+                let both = left.intersect(right);
+                for format in [first, second] {
+                    assert_eq!(
+                        both.tiled_gemm_disables(&format),
+                        left_formats.contains(&format) || right_formats.contains(&format),
+                        "left {left_formats:?} right {right_formats:?} format {format:?}"
+                    );
+                }
+            }
+        }
+        assert_eq!(Executes::BASE.tiled_gemm_disabled, 0);
     }
 
     #[test]

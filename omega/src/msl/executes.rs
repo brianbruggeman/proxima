@@ -9,6 +9,7 @@ use super::PACKED_ROWS_PER_GROUP;
 use super::codec_cache_key;
 use super::dialect::Msl;
 use super::elementwise_reduce_core::RECIPROCAL_DECOMPOSITION_MAX_ELEMENTS;
+use super::emit_and_classify::tiled_gemm_format_switched_off;
 use super::layout_render::buffer_rows;
 use super::packed_row_nsg_factor;
 use crate::render::hardware_facts;
@@ -151,6 +152,7 @@ pub fn executes_for(knobs: &EmitKnobs) -> Executes {
         .with_packed_scalar_run(u32::try_from(crate::sized::PACKED_ROW_SCALAR_RUN).ok())
         .with_unsafe_expert_sources(knobs.enable_unsafe_metal_expert_sources)
         .with_packed_row_disabled(&disabled_packed_row_formats(knobs))
+        .with_tiled_gemm_disabled(&disabled_tiled_gemm_formats(knobs))
         // measured pipeline limit is 576 at head_dim 128 for the group-8 single-range kernel
         .with_attention_group_threads_max(Some(512))
         .with_attention_splits(
@@ -204,6 +206,16 @@ fn disabled_packed_row_formats(knobs: &EmitKnobs) -> Vec<NumericFormat> {
         .collect()
 }
 
+/// The formats [`tiled_gemm_format_switched_off`] refuses under `knobs`, resolved once here so
+/// lowering compares formats and never spellings.
+fn disabled_tiled_gemm_formats(knobs: &EmitKnobs) -> Vec<NumericFormat> {
+    NumericFormat::ALL
+        .iter()
+        .copied()
+        .filter(|format| tiled_gemm_format_switched_off(knobs, *format))
+        .collect()
+}
+
 /// [`executes_for`] under the all-default knobs, for a caller that holds none.
 #[must_use]
 pub fn executes() -> Executes {
@@ -212,6 +224,8 @@ pub fn executes() -> Executes {
 
 #[cfg(test)]
 mod tests {
+    use alloc::string::String;
+
     use proxima_numeric::float_layout::HARDWARE;
     use proxima_tensor::AttentionSchedule;
 
@@ -324,6 +338,45 @@ mod tests {
         assert!(!off.unsafe_expert_sources);
         assert!(on.unsafe_expert_sources);
         assert_eq!(on.with_unsafe_expert_sources(false), off);
+    }
+
+    fn tiled_disabled_formats(knobs: &EmitKnobs) -> Vec<NumericFormat> {
+        let granted = executes_for(knobs);
+        NumericFormat::ALL
+            .iter()
+            .copied()
+            .filter(|format| granted.tiled_gemm_disables(format))
+            .collect()
+    }
+
+    fn named(format: NumericFormat) -> Vec<String> {
+        alloc::vec![String::from(codec_cache_key(format))]
+    }
+
+    #[test]
+    fn metal_tiled_gemm_fact_names_exactly_the_formats_the_classifier_refuses_per_knob_cell() {
+        let own = NumericFormat::ALL[0];
+        let other = NumericFormat::ALL[1];
+        let q4_0_off = EmitKnobs::default().with_tiled_gemm_q4_0(false);
+        let switched = tiled_disabled_formats(&q4_0_off);
+        assert_eq!(switched.len(), 1, "the q4_0 knob names exactly one format");
+        let knob_format = switched[0];
+
+        assert_eq!(tiled_disabled_formats(&EmitKnobs::default()), Vec::<NumericFormat>::new());
+        let own_off = EmitKnobs::default().with_tiled_gemm_disable(named(own));
+        assert_eq!(tiled_disabled_formats(&own_off), alloc::vec![own]);
+        let other_off = EmitKnobs::default().with_tiled_gemm_disable(named(other));
+        assert_eq!(tiled_disabled_formats(&other_off), alloc::vec![other]);
+        let knob_named = EmitKnobs::default().with_tiled_gemm_disable(named(knob_format));
+        assert_eq!(tiled_disabled_formats(&knob_named), switched);
+        let both = q4_0_off.with_tiled_gemm_disable(named(own));
+        let expected: Vec<NumericFormat> = NumericFormat::ALL
+            .iter()
+            .copied()
+            .filter(|format| *format == own || *format == knob_format)
+            .collect();
+        assert_eq!(tiled_disabled_formats(&both), expected);
+        assert_eq!(executes_for(&EmitKnobs::default()).tiled_gemm_disabled, 0);
     }
 
     #[test]

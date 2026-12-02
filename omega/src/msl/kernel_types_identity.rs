@@ -2041,7 +2041,6 @@ pub(super) fn packed_row_codec_disabled(knobs: &EmitKnobs, codec: Codec) -> bool
 /// [`EmitKnobs::tiled_gemm_q4_0`] is for `Q4_0`, for every codec with a [`tiled_decode`]
 /// description. Empty disables nothing (the default). Read from
 /// [`EmitKnobs::tiled_gemm_disable`], the one place the environment is parsed.
-#[cfg(feature = "metal-tiled-gemm")]
 pub(super) fn tiled_gemm_codec_disabled(knobs: &EmitKnobs, codec: Codec) -> bool {
     knobs.tiled_gemm_disable.iter().any(|name| name.as_str() == codec_cache_key(codec))
 }
