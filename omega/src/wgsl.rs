@@ -224,7 +224,7 @@ pub fn emit_wgsl(resolved: &BoundOp, caps: WgslCaps) -> Result<WgslKernel, EmitE
         } => {
             let mut source = String::new();
             push_preamble_head(&mut source, element_type, &quantized)?;
-            let (_, dense) = buffer_elements()?;
+            let dense = storage_scalar(&dialect)?;
             let operand_types = vec![dense.as_ref(); resolved.operands().len()];
             let kernel = render::scan(
                 &dialect,
@@ -558,7 +558,13 @@ fn preamble(
     push_preamble_head(source, element_type, quantized)?;
     source.push_str(uniforms_struct);
     source.push('\n');
-    let (word, dense) = buffer_elements()?;
+    let dialect = Wgsl::default();
+    let dense = storage_scalar(&dialect)?;
+    let word = dialect
+        .packed_buffer_element()
+        .ok_or(EmitError::WgslLayoutRefused {
+            refusal: Refusal::NoWideScalar,
+        })?;
     let elements = (0..operand_count)
         .map(|index| {
             // a packed operand buffer is raw bytes reinterpreted as words; the dialect byte_at splits them
@@ -591,24 +597,13 @@ fn push_preamble_head(
     push_packed_accessors(source, quantized)
 }
 
-/// The element types a packed operand's buffer and a plain operand's buffer bind as.
-pub(crate) fn buffer_elements() -> Result<(Cow<'static, str>, Cow<'static, str>), EmitError> {
-    let wide = HardwareScalar::widest(&Wgsl::default()).ok_or(EmitError::WgslLayoutRefused {
-        refusal: Refusal::NoWideScalar,
-    })?;
-    let word = Wgsl::default()
-        .unsigned(wide.bytes())
-        .ok_or(EmitError::WgslLayoutRefused {
-            refusal: Refusal::NoIntegerOfWidth {
-                bytes: wide.bytes(),
-            },
-        })?;
-    let dense = Wgsl::default()
-        .scalar(wide)
+/// The element type a plain operand's buffer binds as: the dialect's word row.
+fn storage_scalar(dialect: &Wgsl) -> Result<Cow<'static, str>, EmitError> {
+    dialect
+        .scalar(dialect.word())
         .ok_or(EmitError::WgslLayoutRefused {
             refusal: Refusal::NoWideScalar,
-        })?;
-    Ok((word, dense))
+        })
 }
 
 /// The storage bindings after the `Uniforms` struct: one `in{index}` per entry of `elements`, then
@@ -670,14 +665,11 @@ fn push_packed_accessors(
     quantized: &[Option<Codec>],
 ) -> Result<(), EmitError> {
     let dialect = Wgsl::default();
-    let wide = HardwareScalar::widest(&dialect).ok_or(EmitError::WgslLayoutRefused {
-        refusal: Refusal::NoWideScalar,
-    })?;
     for (index, format) in quantized.iter().enumerate() {
         let Some(format) = format else { continue };
         let accessor = render::element(
             &dialect,
-            wide,
+            dialect.word(),
             format,
             &format!("in{index}"),
             &format!("packed_element_{index}"),
@@ -921,7 +913,7 @@ fn render_elementwise(
     push_preamble_head(&mut source, element_type, quantized)?;
     // every plain buffer binds as the one wide float whatever its producer computed in, so the
     // shared body converts the read to `element_type` exactly where the two differ
-    let (_, dense) = buffer_elements()?;
+    let dense = storage_scalar(&Wgsl::default())?;
     let operand_types = vec![dense.as_ref(); resolved.operands().len()];
     let kernel = render::elementwise(
         &Wgsl::default(),
@@ -971,7 +963,7 @@ fn render_reduce(
     }
     let mut source = String::new();
     push_preamble_head(&mut source, element_type, quantized)?;
-    let (_, dense) = buffer_elements()?;
+    let dense = storage_scalar(dialect)?;
     let operand_types = vec![dense.as_ref(); resolved.operands().len()];
     let kernel = render::reduce_serial(
         dialect,
