@@ -275,6 +275,7 @@ pub(crate) fn split_gather_and_next_router_segment(
 /// previous layer's carried boundary and ends at the second layer's block
 /// output, so both router roots remain addressable in the returned mapping
 /// while the expert source table can cover only those two layers.
+#[cfg(feature = "gpu")]
 pub(crate) fn split_two_layer_window_segment(
     program: &[Op],
     symbols: &[u64],

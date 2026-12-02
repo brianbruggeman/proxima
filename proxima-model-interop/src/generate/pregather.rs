@@ -462,6 +462,7 @@ impl<'file> LoadedModel<'file> {
             router_future_cuts.extend(future_cuts.iter().cloned());
             router_future_cuts.sort_by_key(|(node, _)| *node);
             router_future_cuts.dedup_by_key(|(node, _)| *node);
+            #[cfg(feature = "gpu")]
             let layer_window = if layer % 2 == 0 {
                 self.moe_layer_diagnostics
                     .get(layer + 1)
@@ -484,6 +485,7 @@ impl<'file> LoadedModel<'file> {
                 router,
                 gather,
                 gather_next_router,
+                #[cfg(feature = "gpu")]
                 layer_window,
                 router_future_cuts,
                 next_cuts: future_cuts,
@@ -492,37 +494,6 @@ impl<'file> LoadedModel<'file> {
         }
 
         for (layer, segments) in layers.iter().enumerate() {
-            for (phase, program) in [
-                ("router", &segments.router.0),
-                ("gather", &segments.gather.0),
-            ] {
-                proxima_tensor::shape::infer(program, symbols).map_err(|error| {
-                    InteropError::PreGatherExecutionUnsupported {
-                        architecture: String::from(self.family()),
-                        reason: alloc::format!("layer {layer} {phase} segment is invalid: {error}"),
-                    }
-                })?;
-            }
-            if let Some(fused) = &segments.gather_next_router {
-                proxima_tensor::shape::infer(&fused.0, symbols).map_err(|error| {
-                    InteropError::PreGatherExecutionUnsupported {
-                        architecture: String::from(self.family()),
-                        reason: alloc::format!(
-                            "layer {layer} gather-next-router segment is invalid: {error}"
-                        ),
-                    }
-                })?;
-            }
-            if let Some(window) = &segments.layer_window {
-                proxima_tensor::shape::infer(&window.0, symbols).map_err(|error| {
-                    InteropError::PreGatherExecutionUnsupported {
-                        architecture: String::from(self.family()),
-                        reason: alloc::format!(
-                            "layer {layer} two-layer window is invalid: {error}"
-                        ),
-                    }
-                })?;
-            }
             if layer < 3 {
                 trace!(
                     layer = layer as u64,

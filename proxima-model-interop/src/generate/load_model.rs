@@ -1185,6 +1185,7 @@ pub(super) struct MoeLayerSegments {
         Option<crate::recurrent_routed_interval::execution::MappedLayerSegment>,
     /// Exact two-layer window, present on the first layer of each pair when
     /// the caller requests `moe_layer_window=2`.
+    #[cfg(feature = "gpu")]
     pub(super) layer_window:
         Option<crate::recurrent_routed_interval::execution::MappedLayerSegment>,
     pub(super) router_future_cuts: Vec<(NodeId, String)>,
