@@ -451,4 +451,11 @@ pub trait Dialect {
     ) -> Option<String> {
         None
     }
+    /// Whether the language spells `scalar` under some capability of the device, a superset of
+    /// the rows [`Dialect::scalar`] spells now. A layout is classified over these rows
+    /// ([`HardwareScalar::of_spellable`]), so a row only a capability adds reads as refused and
+    /// never as a layout without a row.
+    fn spellable(&self, scalar: HardwareScalar) -> bool {
+        self.scalar(scalar).is_some()
+    }
 }

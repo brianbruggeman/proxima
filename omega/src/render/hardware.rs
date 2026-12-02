@@ -61,14 +61,23 @@ impl HardwareScalar {
     /// by name.
     #[must_use]
     pub fn of<D: Dialect>(dialect: &D, layout: &FloatLayout) -> Option<Self> {
-        Self::all(dialect).find(|scalar| {
-            let row = scalar.layout();
-            row.exponent_bits == layout.exponent_bits
-                && row.mantissa_bits == layout.mantissa_bits
-                && row.specials == layout.specials
-                && row.bias() == layout.bias()
-                && row.sign == layout.sign
-        })
+        Self::of_spellable(dialect, layout).filter(|row| dialect.scalar(*row).is_some())
+    }
+
+    /// The row the language spells under some capability whose fields equal `layout`'s: the
+    /// classification [`HardwareScalar::of`] narrows to the rows `dialect` spells now.
+    #[must_use]
+    pub fn of_spellable<D: Dialect>(dialect: &D, layout: &FloatLayout) -> Option<Self> {
+        Self::rows()
+            .filter(|row| dialect.spellable(*row))
+            .find(|scalar| {
+                let row = scalar.layout();
+                row.exponent_bits == layout.exponent_bits
+                    && row.mantissa_bits == layout.mantissa_bits
+                    && row.specials == layout.specials
+                    && row.bias() == layout.bias()
+                    && row.sign == layout.sign
+            })
     }
 
     /// Its position in `HARDWARE`; a dialect's spelling table is indexed by it.

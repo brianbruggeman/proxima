@@ -350,7 +350,7 @@ fn dialect_of(caps: WgslCaps) -> Wgsl {
 fn type_token(node: NodeId, dtype: DType, dialect: &Wgsl) -> Result<Cow<'static, str>, EmitError> {
     match dtype {
         DType::Layout(layout) if layout.width() <= 32 => {
-            let row = HardwareScalar::of(&Wgsl::with_narrow_float(true), &layout);
+            let row = HardwareScalar::of_spellable(dialect, &layout);
             match row {
                 Some(row) => dialect.scalar(row).ok_or(EmitError::UnsupportedDType {
                     node,

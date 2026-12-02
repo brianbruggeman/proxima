@@ -5,7 +5,7 @@ use alloc::vec::Vec;
 use proxima_numeric::float_layout::{NAMED_LAYOUTS, SignEncoding};
 
 use super::dialect::{WORD_BITS, Wgsl};
-use crate::render::{self, HardwareScalar, Refusal};
+use crate::render::{self, Dialect, HardwareScalar, Refusal};
 fn wide_row() -> HardwareScalar {
     HardwareScalar::widest(&Wgsl::default()).expect("the wgsl dialect spells one row")
 }
@@ -105,6 +105,63 @@ fn every_wgsl_load_store_and_unpack_validates_in_naga() {
 
     assert!(validated > 0, "no render was validated");
     assert!(failures.is_empty(), "{}", failures.join("\n---\n"));
+}
+
+#[test]
+fn no_two_hardware_rows_are_field_equal() {
+    let rows = HardwareScalar::rows().collect::<Vec<_>>();
+    let mut compared = 0;
+
+    for (index, first) in rows.iter().enumerate() {
+        for second in &rows[index + 1..] {
+            let (left, right) = (first.layout(), second.layout());
+            let equal = left.exponent_bits == right.exponent_bits
+                && left.mantissa_bits == right.mantissa_bits
+                && left.specials == right.specials
+                && left.bias() == right.bias()
+                && left.sign == right.sign;
+            assert!(
+                !equal,
+                "rows {} and {} are field-equal",
+                first.index(),
+                second.index()
+            );
+            compared += 1;
+        }
+    }
+
+    assert!(compared > 0, "no pair of rows was compared");
+}
+
+#[test]
+fn spellable_is_a_superset_of_scalar_and_differs_by_exactly_the_gated_row() {
+    let without = Wgsl::with_narrow_float(false);
+    let with = Wgsl::with_narrow_float(true);
+    let spellable = |dialect: &Wgsl| {
+        HardwareScalar::rows()
+            .filter(|row| dialect.spellable(*row))
+            .collect::<Vec<_>>()
+    };
+
+    let gap = spellable(&without)
+        .into_iter()
+        .filter(|row| without.scalar(*row).is_none())
+        .collect::<Vec<_>>();
+
+    assert_eq!(
+        spellable(&without),
+        spellable(&with),
+        "the capability does not move spellable"
+    );
+    assert_eq!(gap.len(), 1, "one spellable row is gated on the extension");
+    assert!(
+        with.scalar(gap[0]).is_some(),
+        "the extension spells the gated row"
+    );
+    assert!(
+        HardwareScalar::rows().all(|row| without.scalar(row).is_none() || without.spellable(row))
+    );
+    assert!(HardwareScalar::rows().all(|row| with.scalar(row).is_some() == with.spellable(row)));
 }
 
 #[test]

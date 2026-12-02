@@ -105,6 +105,10 @@ impl Dialect for Wgsl {
         (self.narrow_float || !gated).then(|| derived("f", u32::from(scalar.layout().width())))
     }
 
+    fn spellable(&self, scalar: HardwareScalar) -> bool {
+        SCALAR_SPELLINGS[scalar.index()].is_some()
+    }
+
     fn word(&self) -> HardwareScalar {
         WORD
     }
