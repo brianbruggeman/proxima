@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 
 const BACKEND_DECISIONS: usize = 31;
 const KERNEL_BODY_FILES: usize = 39;
-const INFER_SITES: usize = 31;
+const INFER_SITES: usize = 35;
 const BIND_SITES: usize = 14;
 
 const BACKEND_DECISIONS_TARGET: usize = 0;
@@ -255,36 +255,115 @@ fn is_module_item(line: &str) -> bool {
     item.starts_with("mod ")
 }
 
-fn is_plain_cfg_test(line: &str) -> bool {
-    line.trim() == "#[cfg(test)]"
-}
-
-fn is_any_cfg_test(line: &str) -> bool {
+fn is_test_cfg(line: &str) -> bool {
     let trimmed = line.trim();
     trimmed.starts_with("#[cfg(")
+        && !trimmed.contains("not(")
         && trimmed
             .split(|ch: char| !is_ident_char(ch))
             .any(|word| word == "test")
 }
 
-fn test_module_start(lines: &[&str], is_cut: fn(&str) -> bool) -> Option<usize> {
-    (0..lines.len()).find(|&index| {
-        is_cut(lines[index])
-            && lines
-                .iter()
-                .skip(index + 1)
-                .take(3)
-                .any(|line| is_module_item(line))
-    })
+fn char_literal_len(chars: &[char], at: usize) -> usize {
+    if chars.get(at + 1) == Some(&'\\') {
+        let close = chars[at + 2..].iter().position(|&ch| ch == '\'');
+        return close.map_or(1, |offset| offset + 3);
+    }
+    if chars.get(at + 2) == Some(&'\'') {
+        3
+    } else {
+        1
+    }
 }
 
-fn code_lines(text: &str, is_cut: fn(&str) -> bool) -> Vec<(usize, &str)> {
+fn brace_delta(line: &str, in_string: &mut bool) -> i32 {
+    let chars: Vec<char> = line.chars().collect();
+    let mut delta = 0;
+    let mut at = 0;
+    while at < chars.len() {
+        let ch = chars[at];
+        if *in_string {
+            match ch {
+                '\\' => at += 1,
+                '"' => *in_string = false,
+                _ => {}
+            }
+        } else {
+            match ch {
+                '"' => *in_string = true,
+                '/' if chars.get(at + 1) == Some(&'/') => break,
+                '\'' => at += char_literal_len(&chars, at) - 1,
+                '{' => delta += 1,
+                '}' => delta -= 1,
+                _ => {}
+            }
+        }
+        at += 1;
+    }
+    delta
+}
+
+fn module_end(lines: &[&str], module_line: usize) -> usize {
+    if lines[module_line].trim_end().ends_with(';') {
+        return module_line;
+    }
+    let mut in_string = false;
+    let mut depth = 0;
+    let mut opened = false;
+    for (index, line) in lines.iter().enumerate().skip(module_line) {
+        depth += brace_delta(line, &mut in_string);
+        opened |= depth > 0;
+        if opened && depth <= 0 {
+            return index;
+        }
+    }
+    lines.len() - 1
+}
+
+fn attribute_end(lines: &[&str], start: usize) -> usize {
+    if !lines[start].trim_start().starts_with("#[cfg(") {
+        return start;
+    }
+    (start..lines.len())
+        .find(|&at| lines[at].trim_end().ends_with(']'))
+        .unwrap_or(start)
+}
+
+fn test_ranges(lines: &[&str]) -> Vec<(usize, usize)> {
+    let mut ranges = Vec::new();
+    let mut index = 0;
+    while index < lines.len() {
+        let attribute_last = attribute_end(lines, index);
+        let attribute = lines[index..=attribute_last].join(" ");
+        let module_line = is_test_cfg(&attribute)
+            .then(|| {
+                (attribute_last + 1..lines.len().min(attribute_last + 4))
+                    .find(|&at| is_module_item(lines[at]))
+            })
+            .flatten();
+        match module_line {
+            Some(found) => {
+                let end = module_end(lines, found);
+                ranges.push((index, end));
+                index = end + 1;
+            }
+            None => index += 1,
+        }
+    }
+    ranges
+}
+
+fn code_lines(text: &str) -> Vec<(usize, &str)> {
     let lines: Vec<&str> = text.lines().collect();
-    let end = test_module_start(&lines, is_cut).unwrap_or(lines.len());
+    let ranges = test_ranges(&lines);
     lines
         .iter()
         .enumerate()
-        .take(end)
+        .filter(|(index, _)| {
+            !ranges
+                .iter()
+                .any(|(from, to)| (*from..=*to).contains(index))
+        })
         .filter(|(_, line)| !line.trim_start().starts_with("//"))
         .map(|(index, line)| (index + 1, *line))
         .collect()
@@ -321,7 +400,7 @@ fn kernel_body_files() -> (usize, Vec<String>) {
         .iter()
         .filter(|path| !excluded(path, &KERNEL_BODY_EXCLUSIONS))
         .filter(|path| {
-            code_lines(&read_relative(path), is_plain_cfg_test)
+            code_lines(&read_relative(path))
                 .iter()
                 .any(|(_, line)| writes_kernel_text(line))
         })
@@ -345,7 +424,7 @@ fn is_definition(line: &str, name: &str) -> bool {
 }
 
 fn site_lines(path: &str, names: &[&str]) -> Vec<String> {
-    code_lines(&read_relative(path), is_any_cfg_test)
+    code_lines(&read_relative(path))
         .into_iter()
         .filter(|(_, line)| {
             names
