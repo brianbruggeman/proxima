@@ -190,7 +190,8 @@ pub struct WgslCaps {
 pub fn emit_wgsl(resolved: &BoundOp, caps: WgslCaps) -> Result<WgslKernel, EmitError> {
     validate(resolved)?;
     let entry = entry_name(resolved);
-    let element_type = type_token(resolved.node, resolved.dtype, &dialect_of(caps))?;
+    let dialect = dialect_of(caps);
+    let element_type = type_token(resolved.node, resolved.dtype, &dialect)?;
     let element_type = element_type.as_ref();
     let quantized = resolved.operand_formats().collect::<Vec<_>>();
     // `reduce_is_cooperative` is true only when `caps.subgroup_size` is
@@ -209,14 +210,14 @@ pub fn emit_wgsl(resolved: &BoundOp, caps: WgslCaps) -> Result<WgslKernel, EmitE
             keep: Keep::Reduce, ..
         } => match cooperative_width {
             Some(width) => render_reduce_cooperative(
-                &dialect_of(caps),
+                &dialect,
                 resolved,
                 &entry,
                 element_type,
                 &quantized,
                 width,
             )?,
-            None => render_reduce(resolved, &entry, element_type, &quantized)?,
+            None => render_reduce(&dialect, resolved, &entry, element_type, &quantized)?,
         },
         BoundOpKind::Reduce {
             keep: Keep::Scan, ..
@@ -226,7 +227,7 @@ pub fn emit_wgsl(resolved: &BoundOp, caps: WgslCaps) -> Result<WgslKernel, EmitE
             let (_, dense) = buffer_elements()?;
             let operand_types = vec![dense.as_ref(); resolved.operands().len()];
             let kernel = render::scan(
-                &Wgsl::with_narrow_float(true),
+                &dialect,
                 resolved,
                 &entry,
                 &quantized,
@@ -237,7 +238,9 @@ pub fn emit_wgsl(resolved: &BoundOp, caps: WgslCaps) -> Result<WgslKernel, EmitE
             source.push_str(&kernel);
             source
         }
-        BoundOpKind::Iota | BoundOpKind::Constant { .. } => render_leaf(resolved, &entry)?,
+        BoundOpKind::Iota | BoundOpKind::Constant { .. } => {
+            render_leaf(&dialect, resolved, &entry)?
+        }
         BoundOpKind::CachedAttention { .. } => {
             return Err(EmitError::UnsupportedOpKind {
                 node: resolved.node,
@@ -1098,6 +1101,7 @@ fn render_elementwise(
 }
 
 fn render_reduce(
+    dialect: &Wgsl,
     resolved: &BoundOp,
     entry: &str,
     element_type: &str,
@@ -1134,7 +1138,7 @@ fn render_reduce(
     let (_, dense) = buffer_elements()?;
     let operand_types = vec![dense.as_ref(); resolved.operands().len()];
     let kernel = render::reduce_serial(
-        &Wgsl::with_narrow_float(true),
+        dialect,
         resolved,
         entry,
         quantized,
@@ -1350,10 +1354,10 @@ fn render_reduce_cooperative(
 /// [`BoundOpKind::Iota`] and [`BoundOpKind::Constant`]: the shared [`render::leaf`] body behind
 /// the WGSL module head. The output buffer is always `array<f32>` regardless of the node's own
 /// dtype (see the module doc's "f16 here is COMPUTE only" note).
-fn render_leaf(resolved: &BoundOp, entry: &str) -> Result<String, EmitError> {
+fn render_leaf(dialect: &Wgsl, resolved: &BoundOp, entry: &str) -> Result<String, EmitError> {
     let mut source = String::new();
     push_preamble_head(&mut source, "f32", &[])?;
-    let kernel = render::leaf(&Wgsl::with_narrow_float(true), resolved, entry, "f32")
+    let kernel = render::leaf(dialect, resolved, entry, "f32")
         .map_err(|refusal| EmitError::WgslLayoutRefused { refusal })?;
     source.push_str(&kernel);
     Ok(source)
@@ -1882,8 +1886,14 @@ mod tests {
     #[test]
     fn render_reduce_rejects_an_elementwise_bound_op() {
         let bound = elementwise_tanh_op(8);
-        let error = render_reduce(&bound, "entry", "f32", &[None])
-            .expect_err("an elementwise chain is not a Reduce fold");
+        let error = render_reduce(
+            &Wgsl::with_narrow_float(true),
+            &bound,
+            "entry",
+            "f32",
+            &[None],
+        )
+        .expect_err("an elementwise chain is not a Reduce fold");
         assert!(matches!(
             error,
             EmitError::RenderKindMismatch {
@@ -1914,8 +1924,14 @@ mod tests {
         };
         epilogue_broadcast_axes.push(1);
 
-        let error = render_reduce(&bound, "entry", "f32", &[None])
-            .expect_err("a broadcast-reduce epilogue has no WGSL renderer yet");
+        let error = render_reduce(
+            &Wgsl::with_narrow_float(true),
+            &bound,
+            "entry",
+            "f32",
+            &[None],
+        )
+        .expect_err("a broadcast-reduce epilogue has no WGSL renderer yet");
         assert!(
             matches!(error, EmitError::EpilogueNotSupported { .. }),
             "{error}"
