@@ -11,13 +11,13 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 use proxima_numeric::DType;
-use proxima_tensor::{ComposedBody, ReduceInit, ScalarOp};
+use proxima_tensor::{ReduceInit, ScalarOp};
 
 use crate::lowering::Codec;
 use crate::render::{Dialect, HARDWARE_COUNT, HardwareScalar, Intrinsic, accumulator_row};
 use crate::wgsl::{
-    kernel_signature, push_bindings, push_body_steps, push_epilogue_body_steps, push_gather_fetch,
-    push_packed_physical_offset, read_cast, wgsl_operand_read, write_cast,
+    kernel_signature, push_bindings, push_gather_fetch, push_packed_physical_offset, read_cast,
+    wgsl_operand_read, write_cast,
 };
 
 pub(crate) fn scalar_op_expr(op: ScalarOp, args: &[&str]) -> String {
@@ -336,26 +336,6 @@ impl Dialect for Wgsl {
                 &wgsl_operand_read(index, &format!("{offset}_physical"), codec),
             ),
         })
-    }
-
-    fn body_steps(
-        &self,
-        source: &mut String,
-        body: &ComposedBody,
-        indent: &str,
-        element_type: &str,
-    ) -> Option<String> {
-        Some(push_body_steps(source, body, indent, element_type))
-    }
-
-    fn epilogue_steps(
-        &self,
-        source: &mut String,
-        body: &ComposedBody,
-        indent: &str,
-        element_type: &str,
-    ) -> Option<String> {
-        Some(push_epilogue_body_steps(source, body, indent, element_type))
     }
 
     fn epilogue_read(&self, index: usize, element_type: &str) -> String {

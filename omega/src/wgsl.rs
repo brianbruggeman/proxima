@@ -101,7 +101,7 @@ use alloc::vec::Vec;
 use proxima_numeric::{DType, FloatLayout};
 use proxima_tensor::{BoundOp, BoundOpKind, ComposedBody, Keep, NodeId, ReduceInit, ScalarOp};
 
-use crate::backend::wgpu::dialect::{Wgsl, scalar_op_expr};
+use crate::backend::wgpu::dialect::Wgsl;
 use crate::error::EmitError;
 use crate::grid::checked_product;
 use crate::identity::{op_token, reduce_epilogue_is_identity};
@@ -569,51 +569,6 @@ fn proxima_erf(x: f32) -> f32 {
     return sign * fma(poly, -exp(-magnitude * magnitude), 1.0);
 }
 ";
-
-pub(crate) fn push_body_steps(
-    source: &mut String,
-    body: &ComposedBody,
-    indent: &str,
-    element_type: &str,
-) -> String {
-    crate::epilogue::declare_steps(
-        source,
-        body,
-        "scratch",
-        "step",
-        scalar_op_expr,
-        |source, index, expr| {
-            source.push_str(&format!(
-                "{indent}let step{index}: {element_type} = {expr};\n"
-            ));
-        },
-    )
-}
-
-/// [`push_body_steps`]'s counterpart for [`BoundOpKind::Reduce::
-/// epilogue_body`] — the WGSL sibling of `crate::msl::
-/// push_epilogue_body_steps`, reading `epi_scratch[i]`/`epi_step{k}` instead
-/// of `push_body_steps`'s `scratch[i]`/`step{k}` so the epilogue's own
-/// operand table never collides with the fold's.
-pub(crate) fn push_epilogue_body_steps(
-    source: &mut String,
-    body: &ComposedBody,
-    indent: &str,
-    element_type: &str,
-) -> String {
-    crate::epilogue::declare_steps(
-        source,
-        body,
-        "epi_scratch",
-        "epi_step",
-        scalar_op_expr,
-        |source, index, expr| {
-            source.push_str(&format!(
-                "{indent}let epi_step{index}: {element_type} = {expr};\n"
-            ));
-        },
-    )
-}
 
 fn preamble(
     source: &mut String,
