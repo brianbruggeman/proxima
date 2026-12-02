@@ -4216,7 +4216,7 @@ not read this cache format; only the single-row decode kernel reads it from the 
                         // host scan is not selected; leaving the leaf absent
                         // makes the proven single-position path fail before
                         // it can execute.
-                        let shapes = omega::bind_plan::shapes_at(active_program, &symbols, None)
+                        let shapes = proxima_tensor::shape::infer(active_program, &symbols)
                             .map_err(|error| InteropError::PreGatherExecutionUnsupported {
                                 architecture: String::from(self.family()),
                                 reason: alloc::format!(

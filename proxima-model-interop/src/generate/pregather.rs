@@ -540,13 +540,12 @@ impl<'file> LoadedModel<'file> {
 
         #[cfg(all(feature = "metal-output-placement", target_os = "macos"))]
         let router_cut_placements = if persistent_cuts {
-            let shapes =
-                omega::bind_plan::shapes_at(&self.program, symbols, None).map_err(|error| {
-                    InteropError::PreGatherExecutionUnsupported {
-                        architecture: String::from(self.family()),
-                        reason: alloc::format!("full graph shape inference failed: {error}"),
-                    }
-                })?;
+            let shapes = proxima_tensor::shape::infer(&self.program, symbols).map_err(|error| {
+                InteropError::PreGatherExecutionUnsupported {
+                    architecture: String::from(self.family()),
+                    reason: alloc::format!("full graph shape inference failed: {error}"),
+                }
+            })?;
             let mut boundary_nodes = BTreeSet::new();
             for (layer, segments) in layers.iter().enumerate() {
                 let diagnostic = &self.moe_layer_diagnostics[layer];
