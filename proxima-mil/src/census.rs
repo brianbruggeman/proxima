@@ -211,12 +211,21 @@ impl fmt::Display for MilCensus {
 /// # Errors
 /// The [`TensorError`] shape inference raises for a malformed program.
 pub fn census(program: &[Op], symbols: &[u64]) -> Result<MilCensus, TensorError> {
+    census_shaped(program, symbols).map(|(tally, _)| tally)
+}
+
+/// [`census`], also handing back the [`Shapes`] it inferred so a caller that
+/// needs both does not infer the same program twice.
+///
+/// # Errors
+/// The [`TensorError`] shape inference raises for a malformed program.
+pub fn census_shaped(program: &[Op], symbols: &[u64]) -> Result<(MilCensus, Shapes), TensorError> {
     let shapes = infer(program, symbols)?;
     let mut tally = MilCensus::default();
     for (index, op) in (0_u32..).zip(program) {
         tally.record(NodeId(index), classify(program, &shapes, NodeId(index), op));
     }
-    Ok(tally)
+    Ok((tally, shapes))
 }
 
 fn classify(

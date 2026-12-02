@@ -1,7 +1,7 @@
-use proxima_mil::census::census;
+use proxima_mil::census::census_shaped;
 use proxima_mil::weights::SourceDType;
 use proxima_mil::writer::{MilError, MilPackage, MilRequest, MilWriter, WeightView};
-use proxima_tensor::{Lowered, Shapes, infer};
+use proxima_tensor::{Lowered, Shapes};
 
 use super::Writer;
 
@@ -31,11 +31,11 @@ impl Writer for MilSink {
 
     fn emit(&self, lowered: &Lowered) -> Result<Self::Emitted, MilError> {
         output_name(lowered)?;
-        let offenders = census(&lowered.program, &[])?.refused;
+        let (tally, shapes) = census_shaped(&lowered.program, &[])?;
+        let offenders = tally.refused;
         if !offenders.is_empty() {
             return Err(MilError::NoMilForm { offenders });
         }
-        let shapes = infer(&lowered.program, &[])?;
         Ok((shapes, little_endian_weights(lowered)))
     }
 
