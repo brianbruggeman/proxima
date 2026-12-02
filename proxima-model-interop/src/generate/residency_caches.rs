@@ -4641,7 +4641,7 @@ impl BackendRuntime {
         {
             return Ok(buffer.clone());
         }
-        let shapes = proxima_tensor::infer(program, symbols)?;
+        let shapes = omega::bind_plan::shapes_at(program, symbols, None)?;
         let elements: u64 = shapes.of(node).iter().product();
         let rows = Evaluated::from_parts(node, Vec::new(), None);
         let buffer = allocate_placed_buffer(row_bytes(elements as usize, rows.root()))?;
