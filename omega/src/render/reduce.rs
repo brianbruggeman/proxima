@@ -20,14 +20,15 @@ use super::refusal::Refusal;
 use crate::identity::reduce_epilogue_is_identity;
 use crate::lowering::{Codec, gather_count, gather_slots, reduction_dims};
 
-/// The row of `dialect` the accumulator format `accumulator` equals, field by field; `None` when
-/// `accumulator` is not a float layout or the dialect spells no such row.
+/// The row of `dialect` the accumulator format `accumulator` equals, field by field; a layout
+/// with no spelled row computes in the dialect's word row. `None` only when `accumulator` is not
+/// a float layout.
 #[must_use]
 pub fn accumulator_row<D: Dialect>(dialect: &D, accumulator: DType) -> Option<HardwareScalar> {
     let DType::Layout(layout) = accumulator else {
         return None;
     };
-    HardwareScalar::of(dialect, &layout)
+    HardwareScalar::of(dialect, &layout).or_else(|| Some(dialect.word()))
 }
 
 /// The [`ReduceInit`] `op` folds against without changing a value (`e op x == x` for every `x`);
