@@ -3,8 +3,8 @@ use std::path::{Path, PathBuf};
 
 const BACKEND_DECISIONS: usize = 31;
 const KERNEL_BODY_FILES: usize = 39;
-const INFER_SITES: usize = 28;
-const BIND_SITES: usize = 12;
+const INFER_SITES: usize = 26;
+const BIND_SITES: usize = 11;
 
 const BACKEND_DECISIONS_TARGET: usize = 0;
 const KERNEL_BODY_FILES_TARGET: usize = 0;

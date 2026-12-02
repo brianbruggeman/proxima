@@ -82,11 +82,9 @@ pub(crate) fn refuse_unrenderable(
 /// The rebind half: validates, binds again against the Metal facts and schedules. [`Plan::refit_symbols`]
 /// re-enters here at another row count with the packed operands the plan already holds, since a
 /// plan keeps no block data. `program` and `numeric_policy` are the narrowed forms.
-#[allow(clippy::too_many_arguments)]
 fn prepare_bound(
     program: &[Op],
     symbols: &[u64],
-    shapes: Shapes,
     block_nodes: Vec<NodeId>,
     formats: LeafFormats,
     outputs: &[NodeId],
@@ -96,16 +94,6 @@ fn prepare_bound(
     #[cfg(feature = "instrument")]
     let validate_started = read_ticks();
     validate_bind_inputs(program, &block_nodes, &formats, outputs, &context.facts)?;
-    let root = program
-        .len()
-        .checked_sub(1)
-        .map(|last| NodeId(last as u32))
-        .ok_or(TensorError::Empty)?;
-    let effective_outputs = if outputs.is_empty() {
-        alloc::vec![root]
-    } else {
-        outputs.to_vec()
-    };
 
     #[cfg(feature = "instrument")]
     counter!(PREPARE_VALIDATE_TICKS, elapsed_ticks(validate_started));
@@ -116,19 +104,21 @@ fn prepare_bound(
     // reduction over one materializes as its own op: the row-blocked packed kernel
     // admits only a bare weight-times-activation product, and a fused 3-operand body
     // (attn_output's softmax normalization) falls to the per-element generic reduce
-    let bound = {
+    let (bound, shapes, effective_outputs) = {
         let bind_config =
             crate::bind_plan::BindConfig::new(numeric_policy, context.allow_fusion, &formats)
                 .with_fused_cached_attention(context.fuse_cached_attention);
         #[cfg(feature = "top-fraction-fusion")]
         let bind_config =
             bind_config.with_top_fraction(crate::sized::SELECTION_TOP_FRACTION_MIN_ROWS);
-        crate::bind_plan::bind_and_lower(
+        crate::bind_plan::replan(
             program,
-            &shapes,
-            &effective_outputs,
+            symbols,
+            &formats,
+            outputs,
             &bind_config,
             &context.facts,
+            |_| Ok(()),
         )
         .map_err(|error| bind_refusal(error, &formats))?
     };
@@ -1953,11 +1943,9 @@ pub(super) fn rebind_at(
 ) -> Result<Prepared, MetalError> {
     let numeric_policy = crate::bind_plan::binding_policy(context.numeric_policy, &context.facts);
     let narrowed = narrow_accumulations(program, numeric_policy);
-    let shapes = infer(&narrowed, symbols)?;
     prepare_bound(
         &narrowed,
         symbols,
-        shapes,
         previous.block_nodes.clone(),
         previous.formats.clone(),
         &previous.effective_outputs,

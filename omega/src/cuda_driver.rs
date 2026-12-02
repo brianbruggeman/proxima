@@ -34,7 +34,7 @@ use proxima_core::kv_carry::{
 use proxima_primitives::sync::blocking::Mutex;
 
 use crate::bind_plan::{
-    BindConfig, Bound, bind_and_lower, configured_policy, finish_bound, lower_for,
+    BindConfig, Bound, bind_and_lower, configured_policy, finish_bound, lower_for, replan,
 };
 use crate::config::{ResourceConstraints, RuntimeConfig};
 use crate::cuda::target::Target;
@@ -3230,13 +3230,23 @@ where
     ) -> Result<(Shapes, Vec<BoundOp>), CudaDriverError> {
         let mut moved = symbols.to_vec();
         moved[0] = rows;
-        let shapes =
-            infer(&self.program, &moved).map_err(|_| CudaDriverError::UnsupportedGraph {
-                node: NodeId(0),
-                reason: "shape inference failed",
-            })?;
         let facts = self.driver.runtime.executes();
-        let bound = self.bind_shared(&shapes, numeric_policy, &facts)?;
+        let config = BindConfig::new(numeric_policy, true, &self.leaf_formats)
+            .with_activation_storage(self.activation_storage);
+        let (bound, shapes, _) = replan(
+            &self.program,
+            &moved,
+            &self.leaf_formats,
+            &self.outputs,
+            &config,
+            &facts,
+            |_| Ok::<(), TensorError>(()),
+        )
+        .map_err(|_| CudaDriverError::UnsupportedGraph {
+            node: NodeId(0),
+            reason: "shape inference or graph binding failed",
+        })?;
+        validate_resolved(&bound.resolved, bound.policy, &facts)?;
         Ok((shapes, bound.resolved))
     }
 

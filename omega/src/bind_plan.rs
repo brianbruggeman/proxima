@@ -417,9 +417,40 @@ pub fn bind_lowered<E: From<TensorError>>(
     facts: &Executes,
     check_shapes: impl FnOnce(&Shapes) -> Result<(), E>,
 ) -> Result<(Bound, Shapes, Vec<NodeId>, LeafFormats), E> {
+    let leaf_formats = LeafFormats::from_blocks(program, blocks);
+    let (bound, shapes, effective) = replan(
+        program,
+        symbols,
+        &leaf_formats,
+        outputs,
+        config,
+        facts,
+        check_shapes,
+    )?;
+    Ok((bound, shapes, effective, leaf_formats))
+}
+
+/// The one entry a plan binds through, first plan and refit alike: [`infer`], run
+/// `check_shapes` on the shapes, default `outputs` to the root when empty, then
+/// [`bind_and_lower`] against `facts` under the retained `formats`. `config.formats` is replaced
+/// by `formats`, a bound parameter the caller keeps from the first plan and never chooses here.
+/// A first plan reaches it through [`bind_lowered`]; a refit at other symbols passes the formats
+/// the plan was built with and `|_| Ok(())`.
+///
+/// # Errors
+/// `check_shapes`' error, or [`TensorError`] from inference, an empty program or the bind.
+#[cfg(feature = "std")]
+pub fn replan<E: From<TensorError>>(
+    program: &[Op],
+    symbols: &[u64],
+    formats: &LeafFormats,
+    outputs: &[NodeId],
+    config: &BindConfig<'_>,
+    facts: &Executes,
+    check_shapes: impl FnOnce(&Shapes) -> Result<(), E>,
+) -> Result<(Bound, Shapes, Vec<NodeId>), E> {
     let shapes = infer(program, symbols)?;
     check_shapes(&shapes)?;
-    let leaf_formats = LeafFormats::from_blocks(program, blocks);
     let root = program
         .len()
         .checked_sub(1)
@@ -430,12 +461,9 @@ pub fn bind_lowered<E: From<TensorError>>(
     } else {
         outputs.to_vec()
     };
-    let bind_config = BindConfig {
-        formats: &leaf_formats,
-        ..*config
-    };
+    let bind_config = BindConfig { formats, ..*config };
     let bound = bind_and_lower(program, &shapes, &effective, &bind_config, facts)?;
-    Ok((bound, shapes, effective, leaf_formats))
+    Ok((bound, shapes, effective))
 }
 
 /// What [`bind_lowered`] returns: the lowered [`Bound`], the inferred shapes, the effective
