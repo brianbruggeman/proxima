@@ -311,7 +311,7 @@ mod serial_fold_index32_tests;
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 pub(crate) mod tests;
-#[cfg(test)]
+#[cfg(all(test, feature = "metal-tiled-gemm"))]
 mod tiled_key_golden_tests;
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
