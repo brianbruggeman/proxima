@@ -622,6 +622,7 @@ use a binary32 cache for this model"
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod narrow_cache_refusal_tests {
     use super::*;
+    use omega::plan_named_with_placed_inputs;
     use proxima_numeric::DType;
     use proxima_tensor::ScalarOp;
     use proxima_tensor::map::{self, IndexMap};
@@ -3792,16 +3793,6 @@ impl BackendRuntime {
     #[cfg(all(feature = "metal-output-placement", target_os = "macos"))]
     pub(crate) fn is_metal(&self) -> bool {
         matches!(self.engine, Engine::Gpu)
-    }
-
-    #[cfg(feature = "gpu")]
-    /// The grant of the driver this runtime binds for; the reference executor on cpu.
-    #[cfg(all(feature = "metal", feature = "metal-output-placement", target_os = "macos"))]
-    pub(super) fn bind_grant(&self) -> Result<proxima_tensor::Executes, omega::backend::BackendError> {
-        self.gpu_driver.filter(|_| self.uses_gpu()).map_or(
-            Ok(proxima_tensor::Executes::CPU),
-            |driver| omega::backend::device_facts(driver, None),
-        )
     }
 
     #[cfg(feature = "gpu")]

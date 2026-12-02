@@ -578,13 +578,6 @@ required-features = ["std"]
 name = "attribution_rank"
 required-features = ["std"]
 
-# fused-attention byte-equivalence harness: fused vs. unfused
-# `BoundOpKind::CachedAttention` parity on the real gemma4-E2B checkpoint,
-# read via `PROXIMA_METAL_FUSE_ATTN_PARITY_STEPS` in `decode.rs`.
-[[example]]
-name = "attn_parity_probe"
-required-features = ["metal"]
-
 # Per-node MSL/uniforms/grid dump for a fixed set of gemma4-E2B decode-step
 # attention-chain `NodeId`s, off the real production (unfused) bind -- see
 # the example's own module doc for the full node list and file layout.

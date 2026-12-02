@@ -1,11 +1,13 @@
 use core::future::Future;
 use core::ops::ControlFlow;
-use std::borrow::Cow;
 use core::task::{Context, Poll, Waker};
+use std::borrow::Cow;
 #[cfg(all(feature = "instrument", feature = "metal", target_os = "macos"))]
 use std::thread;
 
-use proxima_core::kv_carry::{Appended, Extent, KvCarry, KvCarryError, KvCommand, KvEvent, RowPair};
+use proxima_core::kv_carry::{
+    Appended, Extent, KvCarry, KvCarryError, KvCommand, KvEvent, RowPair,
+};
 use proxima_core::{ServingFsmError, ServingState};
 #[cfg(all(feature = "metal-output-placement", target_os = "macos"))]
 use proxima_numeric::{NumericFormat, PackedRows};
@@ -20,11 +22,11 @@ use crate::memory_reclaim::monotonic_now;
 use proxima_tensor::partition::Hoisted;
 use proxima_tensor::{DeviceMemory, Executes};
 
-use crate::host_rows::HostRewrite;
 #[cfg(all(feature = "cuda", feature = "interop-bgpool"))]
 use crate::cuda_async::CudaGpuService;
 #[cfg(all(feature = "cuda", feature = "interop-bgpool"))]
 use crate::generate::CudaGraphRequest;
+use crate::host_rows::HostRewrite;
 #[cfg(all(feature = "cuda", feature = "interop-bgpool"))]
 use proxima_core::ProximaError;
 
@@ -250,1285 +252,6 @@ fn set_fusion_disable_env_var(name: &str, disable: bool) {
             std::env::remove_var(name);
         }
     }
-}
-
-/// `PROXIMA_METAL_FUSE_ATTN_PARITY_STEPS` reader -- a comma list of decode
-/// step indices [`run_decode_loop_placed_kv`]'s parity probe runs on, same
-/// one-env-var-per-diagnostic convention as `PROXIMA_METAL_OP_PROFILE_STEP`.
-#[cfg(all(
-    feature = "metal",    feature = "metal-output-placement",
-    target_os = "macos"
-))]
-fn attn_fuse_parity_target_steps() -> Vec<usize> {
-    std::env::var("PROXIMA_METAL_FUSE_ATTN_PARITY_STEPS")
-        .ok()
-        .map(|value| {
-            value
-                .split(',')
-                .filter_map(|part| part.trim().parse::<usize>().ok())
-                .collect()
-        })
-        .unwrap_or_default()
-}
-
-/// `PROXIMA_ATTN_LAYER` reader -- which of `run_attn_fuse_parity_probe`'s own
-/// `candidates` (the `CachedAttention` nodes in program order, one per
-/// decoder layer) the failure report / read-source-vector dump targets.
-/// Default `0` preserves round-9's layer-0-only behaviour exactly.
-#[cfg(all(
-    feature = "metal",    feature = "metal-output-placement",
-    target_os = "macos"
-))]
-fn attn_fuse_parity_target_layer() -> usize {
-    std::env::var("PROXIMA_ATTN_LAYER")
-        .ok()
-        .and_then(|value| value.trim().parse::<usize>().ok())
-        .unwrap_or(0)
-}
-
-/// The live cached-row count for this step -- the ninth `CachedAttention`
-/// operand (`dead_code_cached_attention.rs:1311-1319`), a runtime scalar
-/// named input distinct from `symbols[1]` (the cache buffer's allocated
-/// row CAPACITY, fixed per bucket). Reading `symbols[1]` here reports
-/// capacity as if it were live length -- this reads the actual named
-/// "cached_len" block the step supplied.
-#[cfg(all(
-    feature = "metal",    feature = "metal-output-placement",
-    target_os = "macos"
-))]
-fn live_cached_len(named_blocks: &[(&str, QuantizedBlock<'_>)]) -> Option<f32> {
-    named_blocks.iter().find_map(|(name, block)| {
-        if *name != "cached_len" {
-            return None;
-        }
-        match block {
-            QuantizedBlock::Float32(values) => values.first().copied(),
-            _ => None,
-        }
-    })
-}
-
-#[cfg(all(
-    feature = "metal",    feature = "metal-output-placement",
-    target_os = "macos"
-))]
-fn bits_at_slice(values: &[u32], index: usize) -> String {
-    values
-        .get(index)
-        .map_or("MISSING".to_string(), |bits| format!("0x{bits:08x}"))
-}
-
-/// First element where two equal-length f32 buffers diverge at the bit
-/// level, carrying both bit patterns -- `==` on the floats themselves would
-/// treat two differently-rounded NaNs as equal.
-#[cfg(all(
-    feature = "metal",    feature = "metal-output-placement",
-    target_os = "macos"
-))]
-fn first_diff_f32(unfused: &[f32], fused: &[f32]) -> Option<(usize, u32, u32)> {
-    unfused
-        .iter()
-        .zip(fused.iter())
-        .enumerate()
-        .find_map(|(index, (&left, &right))| {
-            (left.to_bits() != right.to_bits()).then_some((index, left.to_bits(), right.to_bits()))
-        })
-}
-
-/// One fused decoder layer's attended (166-role) node, plus -- under
-/// Candidate B's shape only -- its softmax op's own node (154-role) and its
-/// three named outputs (`cached_weight_sum`/`new_weight_sum`/`new_attended`
-/// at 157/158/164). `None` for the pre-Candidate-B shape, where the
-/// `CachedAttention` node IS the attended output and there is no separate
-/// softmax op to report.
-#[cfg(all(
-    feature = "metal",    feature = "metal-output-placement",
-    target_os = "macos"
-))]
-type AttnFuseProbeLayer = (NodeId, Option<(NodeId, NodeId, NodeId, NodeId)>);
-
-/// Enumerates one attended (166-role) node per fused decoder layer, under
-/// either recognizer shape `resolved` may contain: the pre-Candidate-B
-/// shape, one [`proxima_tensor::BoundOpKind::CachedAttention`] op per layer
-/// whose own node IS the attended output; or Candidate B's shape, one
-/// [`proxima_tensor::BoundOpKind::CachedSoftmaxWeights`] op per layer (the
-/// 154-role node, carrying named outputs `cached_weight_sum`/
-/// `new_weight_sum`/`new_attended` at 157/158/164) plus a plain-looking
-/// `Reduce` whose epilogue reads those outputs (the 166-role node, located
-/// by scanning [`proxima_tensor::BoundOp::all_read_sources`] rather than
-/// assumed at a fixed offset -- the per-layer template puts it at
-/// `softmax_node + 12` and this function asserts (diagnostically) that the
-/// template holds rather than trusting it blind). Returns `(attended_node,
-/// None)` for the first shape, `(attended_node, Some((softmax_node,
-/// cached_weight_sum, new_weight_sum, new_attended)))` for the second.
-#[cfg(all(
-    feature = "metal",    feature = "metal-output-placement",
-    target_os = "macos"
-))]
-fn attn_fuse_probe_layers(
-    step: usize,
-    resolved: &[proxima_tensor::BoundOp],
-) -> Vec<AttnFuseProbeLayer> {
-    let cached_attention_nodes: Vec<NodeId> = resolved
-        .iter()
-        .filter(|bound| {
-            matches!(
-                bound.kind,
-                proxima_tensor::BoundOpKind::CachedAttention { .. }
-            )
-        })
-        .map(|bound| bound.node)
-        .collect();
-    if !cached_attention_nodes.is_empty() {
-        return cached_attention_nodes
-            .into_iter()
-            .map(|node| (node, None))
-            .collect();
-    }
-
-    resolved
-        .iter()
-        .filter_map(|bound| match bound.kind {
-            proxima_tensor::BoundOpKind::CachedSoftmaxWeights {
-                cached_weight_sum,
-                new_weight_sum,
-                new_attended,
-                ..
-            } => Some((bound.node, cached_weight_sum, new_weight_sum, new_attended)),
-            _ => None,
-        })
-        .filter_map(
-            |(softmax_node, cached_weight_sum, new_weight_sum, new_attended)| {
-                let combine = resolved.iter().find(|bound| {
-                    bound.all_read_sources().any(|(operand, _, _, _)| {
-                        *operand == new_attended || *operand == cached_weight_sum
-                    })
-                })?;
-                let expected = NodeId((softmax_node.0 as i32 + 12) as u32);
-                if combine.node != expected {
-                    debug!(
-                        step = step as u64,
-                        softmax_node = softmax_node.0,
-                        combine_node = combine.node.0,
-                        expected = expected.0,
-                        "parity_layer_offset_mismatch"
-                    );
-                }
-                Some((
-                    combine.node,
-                    Some((
-                        softmax_node,
-                        cached_weight_sum,
-                        new_weight_sum,
-                        new_attended,
-                    )),
-                ))
-            },
-        )
-        .collect()
-}
-
-/// Builds two throwaway plans for THIS step's `program`/`outputs` -- one
-/// with [`proxima_tensor::bind_with_fusion`]'s `fuse_cached_attention` set,
-/// one cleared -- and diffs every [`proxima_tensor::BoundOpKind::CachedAttention`]
-/// node's output plus the logits root as raw bit patterns. Read-only: both
-/// plans read the caller's resident `input_placements` but pass no
-/// `output_placements`, so every root comes back through host [`Evaluated`]
-/// instead of landing in a device [`PlacedBuffer`] -- neither call mutates
-/// the KV cache the real step's own `evaluate_with_placements` reads next.
-/// Never touches [`BackendRuntime::placed_plans`] -- both plans are built
-/// and dropped locally, not inserted into the cache.
-#[cfg(all(
-    feature = "metal",    feature = "metal-output-placement",
-    target_os = "macos"
-))]
-#[allow(clippy::too_many_arguments)]
-fn run_attn_fuse_parity_probe(
-    step: usize,
-    program: &[Op],
-    symbols: &[u64],
-    named_blocks: &[(&str, QuantizedBlock<'_>)],
-    roots: &[NodeId],
-    logits_root: NodeId,
-    resident_names: &alloc::collections::BTreeSet<&str>,
-    input_placements: &[(NodeId, &PlacedBuffer, usize)],
-    runtime: &BackendRuntime,
-) -> Result<(), InteropError> {
-    let shapes = proxima_tensor::infer(program, symbols)?;
-    let resolved = omega::bind_plan::bind_plan(
-        program,
-        &shapes,
-        roots,
-        &omega::bind_plan::BindConfig::new(runtime.numeric_policy, true, &proxima_tensor::bind::LeafFormats::none())
-            .with_fused_cached_attention(true),
-        &runtime.bind_grant()?,
-    )?
-    .resolved;
-    let layers = attn_fuse_probe_layers(step, &resolved);
-    let candidates: Vec<NodeId> = layers.iter().map(|(attended, _)| *attended).collect();
-    debug!(
-        step = step as u64,
-        n = candidates.len() as u64,
-        "parity_candidates"
-    );
-    for (layer, (attended, softmax)) in layers.iter().enumerate() {
-        match softmax {
-            None => trace!(
-                step = step as u64,
-                layer = layer as u64,
-                shape = "cached_attention",
-                attended = attended.0,
-                "parity_layer_ops"
-            ),
-            Some((softmax_node, cached_weight_sum, new_weight_sum, new_attended)) => trace!(
-                step = step as u64,
-                layer = layer as u64,
-                shape = "candidate_b",
-                attended = attended.0,
-                softmax = softmax_node.0,
-                cached_weight_sum = cached_weight_sum.0,
-                new_weight_sum = new_weight_sum.0,
-                new_attended = new_attended.0,
-                "parity_layer_ops"
-            ),
-        }
-    }
-
-    let mut parity_outputs: Vec<NodeId> = roots.to_vec();
-    for (attended, softmax) in &layers {
-        parity_outputs.push(*attended);
-        if let Some((softmax_node, cached_weight_sum, new_weight_sum, new_attended)) = softmax {
-            parity_outputs.push(*softmax_node);
-            parity_outputs.push(*cached_weight_sum);
-            parity_outputs.push(*new_weight_sum);
-            parity_outputs.push(*new_attended);
-        }
-    }
-    let placed_input_nodes: Vec<NodeId> =
-        input_placements.iter().map(|(node, _, _)| *node).collect();
-
-    let build_plan = |fuse_cached_attention: bool| -> Result<omega::metal::Plan, InteropError> {
-        let mut plan = plan_named_with_placed_inputs_laid_out(
-            program,
-            symbols,
-            named_blocks,
-            &parity_outputs,
-            (runtime.numeric_policy, runtime.dense_mma_input_layout),
-            &placed_input_nodes,
-            (fuse_cached_attention, false),
-        )?;
-        plan.mark_resident(resident_names);
-        if runtime.plan_time_constants {
-            plan.mark_plan_time_constants_resident();
-        }
-        // ROOTCAUSE TOGGLE (temporary, reverted before this slice closes):
-        // holds MTLCompileOptions.mathMode at Safe for BOTH arms so
-        // compiler FMA contraction/reassociation is held constant while
-        // the per-position/per-op walk below isolates the residual
-        // (route steps b-e, coordinator directive). `PROXIMA_ATTN_MATH_MODE`
-        // (round-4 addition, default `safe`, unset preserves the prior
-        // behaviour exactly) lets a caller re-run the SAME probe under
-        // Relaxed to get a real production reference instead of guessing at
-        // one from a stale pre-`all_read_sources()` log.
-        let probe_math_mode = match std::env::var("PROXIMA_ATTN_MATH_MODE").ok().as_deref() {
-            Some("relaxed") => omega::MathMode::Relaxed,
-            _ => omega::MathMode::Safe,
-        };
-        plan.set_math_mode(probe_math_mode)?;
-        plan.set_dispatch_type(runtime.dispatch_type);
-        Ok(plan)
-    };
-    let fused_plan = build_plan(true)?;
-    let unfused_plan = build_plan(false)?;
-
-    let fused_evaluated =
-        execute_plan_named_with_placements(&fused_plan, named_blocks, input_placements, &[])?;
-    let unfused_evaluated =
-        execute_plan_named_with_placements(&unfused_plan, named_blocks, input_placements, &[])?;
-
-    // V5 degenerate control: the SAME plan, evaluated twice against the
-    // SAME inputs. If either arm disagrees with itself, the
-    // fused-vs-unfused diff above is not evidence of a fusion defect --
-    // it is evidence the Metal path is not bit-stable run-to-run at all.
-    let unfused_evaluated_again =
-        execute_plan_named_with_placements(&unfused_plan, named_blocks, input_placements, &[])?;
-    let fused_evaluated_again =
-        execute_plan_named_with_placements(&fused_plan, named_blocks, input_placements, &[])?;
-    for (arm, first, second) in [
-        ("unfused", &unfused_evaluated, &unfused_evaluated_again),
-        ("fused", &fused_evaluated, &fused_evaluated_again),
-    ] {
-        let mut layers_with_diff = 0_usize;
-        for node in &candidates {
-            let (first_values, _) = first
-                .get(*node)
-                .ok_or(InteropError::MissingEvaluatedNode { node: *node })?;
-            let (second_values, _) = second
-                .get(*node)
-                .ok_or(InteropError::MissingEvaluatedNode { node: *node })?;
-            if first_diff_f32(first_values, second_values).is_some() {
-                layers_with_diff += 1;
-            }
-        }
-        let (first_logits, _) = first
-            .get(logits_root)
-            .ok_or(InteropError::MissingEvaluatedNode { node: logits_root })?;
-        let (second_logits, _) = second
-            .get(logits_root)
-            .ok_or(InteropError::MissingEvaluatedNode { node: logits_root })?;
-        let logits_diff = first_diff_f32(first_logits, second_logits);
-        debug!(
-            step = step as u64,
-            arm,
-            layers_with_diff,
-            candidates_total = candidates.len() as u64,
-            logits_first_diff = %match logits_diff {
-                None => "none".to_string(),
-                Some((element, first_bits, second_bits)) =>
-                    format!("({element}, 0x{first_bits:08x}, 0x{second_bits:08x})"),
-            },
-            "parity_control"
-        );
-    }
-
-    let leaf_extent = symbols.get(1).copied().unwrap_or_default();
-    let cached_len = live_cached_len(named_blocks);
-    let cached_len_display = cached_len.map_or("MISSING".to_string(), |value| value.to_string());
-    for (layer, (node, softmax)) in layers.iter().enumerate() {
-        let (fused_values, _) = fused_evaluated
-            .get(*node)
-            .ok_or(InteropError::MissingEvaluatedNode { node: *node })?;
-        let (unfused_values, _) = unfused_evaluated
-            .get(*node)
-            .ok_or(InteropError::MissingEvaluatedNode { node: *node })?;
-        match first_diff_f32(unfused_values, fused_values) {
-            None => trace!(
-                step = step as u64,
-                layer = layer as u64,
-                node = node.0,
-                cached_len = %cached_len_display,
-                leaf_extent,
-                first_diff = "none",
-                "parity"
-            ),
-            Some((element, unfused_bits, fused_bits)) => trace!(
-                step = step as u64,
-                layer = layer as u64,
-                node = node.0,
-                cached_len = %cached_len_display,
-                leaf_extent,
-                first_diff = %format!("({element}, 0x{unfused_bits:08x}, 0x{fused_bits:08x})"),
-                "parity"
-            ),
-        }
-        if let Some((softmax_node, cached_weight_sum, new_weight_sum, new_attended)) = softmax {
-            for (role, role_node) in [
-                ("154", softmax_node),
-                ("157", cached_weight_sum),
-                ("158", new_weight_sum),
-                ("164", new_attended),
-            ] {
-                let fused_role = fused_evaluated.get(*role_node);
-                let unfused_role = unfused_evaluated.get(*role_node);
-                match (fused_role, unfused_role) {
-                    (Some((fused_values, _)), Some((unfused_values, _))) => {
-                        match first_diff_f32(unfused_values, fused_values) {
-                            None => trace!(
-                                step = step as u64,
-                                layer = layer as u64,
-                                role,
-                                node = role_node.0,
-                                first_diff = "none",
-                                "parity_softmax"
-                            ),
-                            Some((element, unfused_bits, fused_bits)) => trace!(
-                                step = step as u64,
-                                layer = layer as u64,
-                                role,
-                                node = role_node.0,
-                                first_diff = %format!("({element}, 0x{unfused_bits:08x}, 0x{fused_bits:08x})"),
-                                "parity_softmax"
-                            ),
-                        }
-                    }
-                    _ => trace!(
-                        step = step as u64,
-                        layer = layer as u64,
-                        role,
-                        node = role_node.0,
-                        missing = true,
-                        "parity_softmax"
-                    ),
-                }
-            }
-        }
-    }
-
-    let (fused_logits, _) = fused_evaluated
-        .get(logits_root)
-        .ok_or(InteropError::MissingEvaluatedNode { node: logits_root })?;
-    let (unfused_logits, _) = unfused_evaluated
-        .get(logits_root)
-        .ok_or(InteropError::MissingEvaluatedNode { node: logits_root })?;
-    match first_diff_f32(unfused_logits, fused_logits) {
-        None => debug!(step = step as u64, first_diff = "none", "parity_logits"),
-        Some((element, unfused_bits, fused_bits)) => debug!(
-            step = step as u64,
-            first_diff = %format!("({element}, 0x{unfused_bits:08x}, 0x{fused_bits:08x})"),
-            "parity_logits"
-        ),
-    }
-
-    if step == 1
-        && let Some(&(layer0_node, _)) = layers.get(attn_fuse_parity_target_layer())
-    {
-        let metal_unfused_full: Vec<u32> = unfused_evaluated
-            .get(layer0_node)
-            .map(|(values, _)| values.iter().map(|value| value.to_bits()).collect())
-            .unwrap_or_default();
-        let metal_fused_full: Vec<u32> = fused_evaluated
-            .get(layer0_node)
-            .map(|(values, _)| values.iter().map(|value| value.to_bits()).collect())
-            .unwrap_or_default();
-        let metal_unfused_logits_full: Vec<u32> = unfused_evaluated
-            .get(logits_root)
-            .map(|(values, _)| values.iter().map(|value| value.to_bits()).collect())
-            .unwrap_or_default();
-        let metal_fused_logits_full: Vec<u32> = fused_evaluated
-            .get(logits_root)
-            .map(|(values, _)| values.iter().map(|value| value.to_bits()).collect())
-            .unwrap_or_default();
-        write_attn_layer0_failure_report(
-            layer0_node,
-            program,
-            symbols,
-            named_blocks,
-            &resolved,
-            runtime.numeric_policy,
-            &runtime.bind_grant()?,
-            &metal_unfused_full,
-            &metal_fused_full,
-            &metal_unfused_logits_full,
-            &metal_fused_logits_full,
-            resident_names,
-            input_placements,
-            runtime,
-        )?;
-    }
-
-    Ok(())
-}
-
-/// Owner's slice-4 failure report for `step=1 layer=0 node=166`: the
-/// element-0 chain from `q_even_grouped`/`q_odd_grouped` through the
-/// `attended` node, plus the UNFUSED `BoundOp` sequence between them and a
-/// CPU cross-check of the same element under both fusion states. Written to
-/// `PROXIMA_ATTN_PAYLOAD_PATH` (default `attn_parity_payload.txt`, relative
-/// to the process's own cwd -- run from the scratch `attn_parity/`
-/// directory so the default lands there).
-#[cfg(all(
-    feature = "metal",    feature = "metal-output-placement",
-    target_os = "macos"
-))]
-#[allow(clippy::too_many_arguments)]
-fn write_attn_layer0_failure_report(
-    attended_node: NodeId,
-    program: &[Op],
-    symbols: &[u64],
-    named_blocks: &[(&str, QuantizedBlock<'_>)],
-    fused_resolved: &[proxima_tensor::BoundOp],
-    numeric_policy: proxima_numeric::NumericPolicy,
-    executes: &proxima_tensor::Executes,
-    metal_unfused_full: &[u32],
-    metal_fused_full: &[u32],
-    metal_unfused_logits_full: &[u32],
-    metal_fused_logits_full: &[u32],
-    resident_names: &alloc::collections::BTreeSet<&str>,
-    input_placements: &[(NodeId, &PlacedBuffer, usize)],
-    runtime: &BackendRuntime,
-) -> Result<(), InteropError> {
-    let mut report = String::new();
-
-    let fused_bound = fused_resolved
-        .iter()
-        .find(|bound| bound.node == attended_node)
-        .ok_or(InteropError::MissingEvaluatedNode {
-            node: attended_node,
-        })?;
-    // Candidate B's recognizer shape (`dead_code_cached_attention.rs`'s own
-    // `BoundOpKind::CachedSoftmaxWeights` doc) makes `attended_node`'s own
-    // `BoundOpKind` a plain `Reduce` epilogue-combine, never `CachedAttention`
-    // directly -- this report's element-0 chain walk below reads fields
-    // (kv_heads/query_groups/rotary_dim/cached_lower_inclusive/
-    // new_upper_inclusive/scale) that exist only on the pre-Candidate-B
-    // shape, so there is no way to build the SAME report for this node
-    // under Candidate B. This is a diagnostic dump only
-    // (`PROXIMA_ATTN_PAYLOAD_PATH`) with no bearing on decode correctness --
-    // degrading to "report skipped" is correct; raising
-    // `MissingEvaluatedNode` here previously aborted the whole decode call
-    // over a report-writer gap, not an actually missing node (`fused_bound`
-    // above already proves the node WAS found and evaluated).
-    let proxima_tensor::BoundOpKind::CachedAttention {
-        kv_heads,
-        query_groups,
-        head_dim,
-        rotary_dim,
-        cached_lower_inclusive,
-        new_upper_inclusive,
-        scale,
-        cached_key_rows,
-        new_key_rows,
-        ..
-    } = fused_bound.kind
-    else {
-        #[cfg(feature = "instrument")]
-        debug!(
-            node = attended_node.0,
-            "attn_layer0_failure_report: skipping, attended node's BoundOpKind is not \
-             CachedAttention (Candidate B's Reduce-epilogue shape has no equivalent report)"
-        );
-        return Ok(());
-    };
-    let operand_nodes: Vec<NodeId> = fused_bound
-        .operands()
-        .iter()
-        .take(8)
-        .map(|(node, _, _, _)| *node)
-        .collect();
-    let [
-        q_even,
-        q_odd,
-        k_even_cache,
-        k_odd_cache,
-        new_k_even,
-        new_k_odd,
-        v_cache,
-        v_new,
-    ] = operand_nodes[..8]
-        .try_into()
-        .map_err(|_| InteropError::MissingEvaluatedNode {
-            node: attended_node,
-        })?;
-    report.push_str(&format!(
-        "layer0 node={} kv_heads={kv_heads} query_groups={query_groups} head_dim={head_dim} rotary_dim={rotary_dim} scale={scale} cached_lower_inclusive={cached_lower_inclusive} new_upper_inclusive={new_upper_inclusive}\n",
-        attended_node.0
-    ));
-    report.push_str(&format!(
-        "operand_nodes q_even={} q_odd={} k_even_cache={} k_odd_cache={} new_k_even={} new_k_odd={} v_cache={} v_new={}\n",
-        q_even.0, q_odd.0, k_even_cache.0, k_odd_cache.0, new_k_even.0, new_k_odd.0, v_cache.0, v_new.0
-    ));
-
-    // Backward walk over the UNFUSED bind, from `attended_node` down to
-    // the 8 leaf operands above -- collects every internal BoundOp on
-    // layer 0's score/softmax/weighted-sum chain without assuming a node
-    // numbering.
-    let shapes = proxima_tensor::infer(program, symbols)?;
-    let unfused_resolved = omega::bind_plan::bind_plan(
-        program,
-        &shapes,
-        &[attended_node],
-        &omega::bind_plan::BindConfig::new(numeric_policy, false, &proxima_tensor::bind::LeafFormats::none()),
-        executes,
-    )?
-    .resolved;
-    let by_node: alloc::collections::BTreeMap<NodeId, &proxima_tensor::BoundOp> = unfused_resolved
-        .iter()
-        .map(|bound| (bound.node, bound))
-        .collect();
-    let leaves: alloc::collections::BTreeSet<NodeId> = operand_nodes.iter().copied().collect();
-    let mut visited: alloc::collections::BTreeSet<NodeId> = alloc::collections::BTreeSet::new();
-    let mut stack = alloc::vec![attended_node];
-    let mut chain: Vec<NodeId> = Vec::new();
-    while let Some(node) = stack.pop() {
-        if leaves.contains(&node) || !visited.insert(node) {
-            continue;
-        }
-        chain.push(node);
-        if let Some(bound) = by_node.get(&node) {
-            // `all_read_sources()`, not `operands()`: a `Reduce`'s
-            // `epilogue_operands` (`types_layout_boundop.rs:529-545`) are a
-            // real read this walk must follow -- `operands()` alone silently
-            // drops an epilogue-only reader, which is exactly how q_odd/
-            // k_odd's own even+odd combine stayed invisible to this walk
-            // before this fix (the earlier `unfused_op` printout showed
-            // node=134 with a single `130` (q_even) operand and no odd-dot
-            // term anywhere in the chain).
-            for (operand, _, _, _) in bound.all_read_sources() {
-                stack.push(*operand);
-            }
-        }
-    }
-    chain.sort_unstable_by_key(|node| node.0);
-    report.push_str(&format!(
-        "unfused_chain_len={} (q_even_grouped/q_odd_grouped through node={} exclusive of the 8 leaf operands)\n",
-        chain.len(),
-        attended_node.0
-    ));
-    for node in &chain {
-        if let Some(bound) = by_node.get(node) {
-            let operand_summary: Vec<String> = bound
-                .operands()
-                .iter()
-                .map(|(operand, layout, _, _)| {
-                    format!(
-                        "{}@base={},strides={:?}",
-                        operand.0, layout.base, layout.strides
-                    )
-                })
-                .collect();
-            // `epilogue_operands` -- a `Reduce`'s epilogue reads these but
-            // `operands()` does not enumerate them (see the chain-walk fix
-            // above). Printed separately so a "keep::reduce fold" node's
-            // FULL read set (even-dot AND odd-dot sources both) is visible,
-            // not just its primary `operands`.
-            let epilogue_summary: Vec<String> = match &bound.kind {
-                proxima_tensor::BoundOpKind::Reduce {
-                    epilogue_operands, ..
-                }
-                | proxima_tensor::BoundOpKind::RoundBatchedReduce {
-                    epilogue_operands, ..
-                } => epilogue_operands
-                    .iter()
-                    .map(|(operand, layout, _, _)| {
-                        format!(
-                            "{}@base={},strides={:?}",
-                            operand.0, layout.base, layout.strides
-                        )
-                    })
-                    .collect(),
-                _ => Vec::new(),
-            };
-            let dispatch = match omega::emit(bound, numeric_policy) {
-                Ok(kernel) => {
-                    // round-4 work item B: nodes 139 (odd-dot fold) and 142
-                    // (even-dot fold + epilogue add/select) are the two
-                    // UNFUSED reductions feeding the t=2 residual -- their
-                    // own emitted MSL, fenced the same way the fused
-                    // kernel's is, so a standalone replay can compile the
-                    // real per-lane reduction order instead of guessing it.
-                    if node.0 == 139 || node.0 == 142 {
-                        report.push_str(&format!("unfused_kernel_source_begin node={}\n", node.0));
-                        report.push_str(&kernel.source);
-                        report.push_str(&format!("\nunfused_kernel_source_end node={}\n", node.0));
-                    }
-                    format!(
-                        "entry={} grid_threads={} threadgroup_width={:?} grid_depth={}",
-                        kernel.entry,
-                        kernel.grid.threads,
-                        kernel.grid.threadgroup_width,
-                        kernel.grid.depth
-                    )
-                }
-                Err(error) => format!("emit_failed={error:?}"),
-            };
-            report.push_str(&format!(
-                "unfused_op node={} kind={} operands=[{}] epilogue_operands=[{}] dispatch=[{dispatch}]\n",
-                node.0,
-                bound.kind.name(),
-                operand_summary.join(", "),
-                epilogue_summary.join(", "),
-            ));
-        }
-    }
-
-    // Route step (route.d/item 4): request every chain node PLUS
-    // `attended_node` as outputs of the PRODUCTION unfused Metal plan (not
-    // the CPU evaluator) -- confirms requesting the intermediates does not
-    // itself change `attended_node`'s own bits (a materialization-order
-    // side effect would show up here), and gives the REAL Metal-computed
-    // per-op values for the per-position walk below instead of a CPU
-    // stand-in. Same math_mode as `run_attn_fuse_parity_probe`'s own
-    // `build_plan` this round (Safe, held constant across arms).
-    let placed_input_nodes: Vec<NodeId> =
-        input_placements.iter().map(|(node, _, _)| *node).collect();
-    let mut intermediate_outputs = chain.clone();
-    intermediate_outputs.push(attended_node);
-    // rootcause round 3 fixture step: the 8 leaf operands are excluded from
-    // `chain` by construction (see the `unfused_chain_len` note above) but a
-    // standalone fused-kernel replay needs their FULL bits, not the
-    // first-8-dims preview `q_even_grouped`/`new_k_even` print elsewhere --
-    // request them as outputs of the same production plan so the dump below
-    // reads real Metal-computed bytes, not a CPU stand-in.
-    intermediate_outputs.extend_from_slice(&operand_nodes);
-    let mut unfused_intermediates_plan = plan_named_with_placed_inputs_laid_out(
-        program,
-        symbols,
-        named_blocks,
-        &intermediate_outputs,
-        (numeric_policy, runtime.dense_mma_input_layout),
-        &placed_input_nodes,
-        (false, false),
-    )?;
-    unfused_intermediates_plan.mark_resident(resident_names);
-    if runtime.plan_time_constants {
-        unfused_intermediates_plan.mark_plan_time_constants_resident();
-    }
-    // round-4: same `PROXIMA_ATTN_MATH_MODE` override as `build_plan` above,
-    // so this fixture's leaf/chain dump is captured under the SAME mode the
-    // parity-probe arms just ran under, not silently pinned to Safe while
-    // the caller asked for Relaxed.
-    let intermediates_math_mode = match std::env::var("PROXIMA_ATTN_MATH_MODE").ok().as_deref() {
-        Some("relaxed") => omega::MathMode::Relaxed,
-        _ => omega::MathMode::Safe,
-    };
-    unfused_intermediates_plan.set_math_mode(intermediates_math_mode)?;
-    unfused_intermediates_plan.set_dispatch_type(runtime.dispatch_type);
-    let intermediates_evaluated = execute_plan_named_with_placements(
-        &unfused_intermediates_plan,
-        named_blocks,
-        input_placements,
-        &[],
-    )?;
-    let intermediates_attended_bits: Vec<u32> = intermediates_evaluated
-        .get(attended_node)
-        .map(|(values, _)| values.iter().map(|value| value.to_bits()).collect())
-        .unwrap_or_default();
-    let attended_bits_unchanged = intermediates_attended_bits.first() == metal_unfused_full.first()
-        && intermediates_attended_bits.get(1) == metal_unfused_full.get(1);
-    report.push_str(&format!(
-        "unfused_intermediates_probe requested_outputs={} attended_element0={} attended_element1={} unchanged_vs_production={attended_bits_unchanged}\n",
-        intermediate_outputs.len(),
-        bits_at_slice(&intermediates_attended_bits, 0),
-        bits_at_slice(&intermediates_attended_bits, 1),
-    ));
-    for node in &chain {
-        if let Some((values, shape)) = intermediates_evaluated.get(*node) {
-            let all_bits: Vec<u32> = values.iter().map(|value| value.to_bits()).collect();
-            // query-group-0 column: every score/sum node here ends in an
-            // 8-wide query_groups axis, unit stride -- index i is qg0 exactly
-            // when i % 8 == 0. Covers all 6 live cached rows (t=0..5) in one
-            // slice for the [1,32,1,8]-shaped score nodes (142/154), and the
-            // single new-range row for the [*,1,1,8]-shaped ones (149/156).
-            let qg0_column: Vec<u32> = if !all_bits.is_empty() && all_bits.len().is_multiple_of(8) {
-                all_bits.iter().step_by(8).copied().collect()
-            } else {
-                Vec::new()
-            };
-            report.push_str(&format!(
-                "unfused_metal_intermediate node={} shape={shape:?} len={} qg0_column={:?} first16_bits={:?}\n",
-                node.0,
-                all_bits.len(),
-                qg0_column,
-                &all_bits[..all_bits.len().min(16)]
-            ));
-        }
-    }
-
-    // rootcause round 3 fixture step: full raw bits for the 8 leaf operands,
-    // identical Metal-produced buffers a standalone fused-kernel replay would
-    // bind at the production indices -- printed complete (not truncated to
-    // 16) since the dot-product walk needs every dim, not a preview.
-    let leaf_labels = [
-        "q_even",
-        "q_odd",
-        "k_even_cache",
-        "k_odd_cache",
-        "new_k_even",
-        "new_k_odd",
-        "v_cache",
-        "v_new",
-    ];
-    for (label, node) in leaf_labels.iter().zip(operand_nodes.iter()) {
-        if let Some((values, shape)) = intermediates_evaluated.get(*node) {
-            let all_bits: Vec<u32> = values.iter().map(|value| value.to_bits()).collect();
-            report.push_str(&format!(
-                "leaf_full label={label} node={} shape={shape:?} len={} bits={:?}\n",
-                node.0,
-                all_bits.len(),
-                all_bits,
-            ));
-        } else {
-            report.push_str(&format!(
-                "leaf_full label={label} node={} MISSING\n",
-                node.0
-            ));
-        }
-    }
-
-    // Fused-arm entry: `context_chunks_for` is `pub` (widened this slice,
-    // `omega/src/msl/signature_tokens_prelude.rs`) and `omega::emit` is the
-    // SAME function `pipeline_for` calls before compiling -- both called
-    // here with the production `fused_bound`/`cached_key_rows`/
-    // `new_key_rows`/`query_groups`/`head_dim`/`numeric_policy`, not
-    // inferred from the `cached_len <= ATTENTION_CONTEXT_KEYS_PER_CHUNK`
-    // relationship.
-    let live_cached_len = live_cached_len(named_blocks);
-    let cache_capacity = symbols.get(1).copied().unwrap_or_default();
-    let context_chunks = omega::context_chunks_for(
-        cached_key_rows + new_key_rows,
-        query_groups,
-        head_dim,
-        numeric_policy,
-    );
-    let fused_dispatch = match omega::emit(fused_bound, numeric_policy) {
-        Ok(kernel) => {
-            // rootcause round 3: the production fused kernel's own MSL text,
-            // fenced so a shell step can carve it into its own .metal file
-            // for the standalone replay/diagnostic-store steps without this
-            // harness hardcoding a scratch path.
-            report.push_str("fused_kernel_source_begin\n");
-            report.push_str(&kernel.source);
-            report.push_str("\nfused_kernel_source_end\n");
-            format!(
-                "entry={} grid_threads={} threadgroup_width={:?} grid_depth={}",
-                kernel.entry, kernel.grid.threads, kernel.grid.threadgroup_width, kernel.grid.depth
-            )
-        }
-        Err(error) => format!("emit_failed={error:?}"),
-    };
-    report.push_str(&format!(
-        "fused_arm node={} cached_lower_inclusive={cached_lower_inclusive} new_upper_inclusive={new_upper_inclusive} cached_len={} cache_capacity={cache_capacity} cached_key_rows={cached_key_rows} new_key_rows={new_key_rows} context_chunks={context_chunks} dispatch=[{fused_dispatch}]\n",
-        attended_node.0,
-        live_cached_len.map_or("MISSING".to_string(), |value| value.to_string()),
-    ));
-
-    // Route step (falsification toggle, not the div/reciprocal one -- that
-    // one moved element1 FURTHER from the unfused value and was reverted,
-    // see the report's own note): `NumericPolicy::bit_exact()` does not
-    // grant `NumericRewrite::ContextChunkMerge`
-    // (`proxima-tensor/src/numeric.rs:171-172,207`), so `context_chunks_for`
-    // (`signature_tokens_prelude.rs:1202-1203`) unconditionally returns 1
-    // for this policy -- ONE simdgroup walks every live key sequentially,
-    // no cross-chunk merge at all. This BoundOp's `chunks<=1`/`context_
-    // chunks>1` arms never read `block_width_for` (that only gates the
-    // `single_range_dynamic` path this bind is not), so this is the ONLY
-    // structural difference `bit_exact()` introduces here versus
-    // `runtime.numeric_policy` (which produced `context_chunks=3` above).
-    // An explicit, existing, non-env-var policy value -- not a source edit.
-    let context_chunks_one_plan = plan_named_with_placed_inputs(
-        program,
-        symbols,
-        named_blocks,
-        &[attended_node],
-        proxima_numeric::NumericPolicy::bit_exact(),
-        &placed_input_nodes,
-        true,
-    );
-    match context_chunks_one_plan {
-        Ok(mut plan) => {
-            plan.mark_resident(resident_names);
-            if runtime.plan_time_constants {
-                plan.mark_plan_time_constants_resident();
-            }
-            plan.set_math_mode(omega::MathMode::Safe)?;
-            plan.set_dispatch_type(runtime.dispatch_type);
-            let evaluated =
-                execute_plan_named_with_placements(&plan, named_blocks, input_placements, &[]);
-            match evaluated {
-                Ok(evaluated) => {
-                    let bits: Vec<u32> = evaluated
-                        .get(attended_node)
-                        .map(|(values, _)| values.iter().map(|value| value.to_bits()).collect())
-                        .unwrap_or_default();
-                    report.push_str(&format!(
-                        "context_chunks_one_probe element0={} element1={} (compare against production fused element0={} element1={} and unfused element0={} element1={})\n",
-                        bits_at_slice(&bits, 0),
-                        bits_at_slice(&bits, 1),
-                        bits_at_slice(metal_fused_full, 0),
-                        bits_at_slice(metal_fused_full, 1),
-                        bits_at_slice(metal_unfused_full, 0),
-                        bits_at_slice(metal_unfused_full, 1),
-                    ));
-                }
-                Err(error) => report.push_str(&format!(
-                    "context_chunks_one_probe execute_failed={error:?}\n"
-                )),
-            }
-        }
-        Err(error) => report.push_str(&format!("context_chunks_one_probe plan_failed={error:?}\n")),
-    }
-
-    // Element-0 payload: the SAME `named_blocks` this step's real Metal
-    // evaluation reads, via the unfused plan's own outputs (every
-    // intermediate the fused kernel would otherwise absorb).
-    let mut payload_outputs = chain.clone();
-    payload_outputs.extend(operand_nodes.iter().copied());
-    payload_outputs.push(attended_node);
-    payload_outputs.sort_unstable_by_key(|node| node.0);
-    payload_outputs.dedup();
-    let unfused_plan_evaluated =
-        proxima_tensor::cpu::evaluate_quantized_named_with_scratch_and_experts(
-            program,
-            symbols,
-            named_blocks,
-            &payload_outputs,
-            &mut proxima_tensor::cpu::BufferPools::default(),
-            &mut None,
-            None,
-        )?;
-
-    let dump_slice = |report: &mut String, label: &str, node: NodeId, max_len: usize| {
-        if let Some((values, shape)) = unfused_plan_evaluated.get(node) {
-            let shown = &values[..values.len().min(max_len)];
-            report.push_str(&format!(
-                "{label} node={} shape={shape:?} len={} dims_0_7={:?}\n",
-                node.0,
-                values.len(),
-                &shown[..shown.len().min(8)]
-            ));
-            if values.len() >= 128 {
-                report.push_str(&format!("{label} full_128={:?}\n", &values[..128]));
-            }
-        } else {
-            report.push_str(&format!(
-                "{label} node={} MISSING from unfused evaluation\n",
-                node.0
-            ));
-        }
-    };
-    dump_slice(&mut report, "q_even_grouped", q_even, 128);
-    dump_slice(&mut report, "q_odd_grouped", q_odd, 128);
-
-    let kv_stride =
-        usize::try_from(kv_heads).unwrap_or(1) * usize::try_from(rotary_dim / 2).unwrap_or(1);
-    if let Some((k_even_values, _)) = unfused_plan_evaluated.get(k_even_cache) {
-        let rows = symbols.get(1).copied().unwrap_or_default() as usize;
-        let row_width = usize::try_from(rotary_dim / 2).unwrap_or(1);
-        for row in [0_usize, rows.saturating_sub(1)] {
-            let start = row * kv_stride;
-            let end = (start + row_width).min(k_even_values.len());
-            report.push_str(&format!(
-                "k_even_cache row={row} kv_head=0 dims_0_7={:?}\nk_even_cache row={row} kv_head=0 full={:?}\n",
-                &k_even_values[start..(start + 8).min(end)],
-                &k_even_values[start..end]
-            ));
-        }
-    }
-    if let Some((k_odd_values, _)) = unfused_plan_evaluated.get(k_odd_cache) {
-        let rows = symbols.get(1).copied().unwrap_or_default() as usize;
-        let row_width = usize::try_from(rotary_dim / 2).unwrap_or(1);
-        for row in [0_usize, rows.saturating_sub(1)] {
-            let start = row * kv_stride;
-            let end = (start + row_width).min(k_odd_values.len());
-            report.push_str(&format!(
-                "k_odd_cache row={row} kv_head=0 dims_0_7={:?}\nk_odd_cache row={row} kv_head=0 full={:?}\n",
-                &k_odd_values[start..(start + 8).min(end)],
-                &k_odd_values[start..end]
-            ));
-        }
-    }
-    dump_slice(&mut report, "new_k_even", new_k_even, 128);
-    dump_slice(&mut report, "new_k_odd", new_k_odd, 128);
-
-    let v_stride = usize::try_from(kv_heads).unwrap_or(1) * usize::try_from(head_dim).unwrap_or(1);
-    if let Some((v_cache_values, _)) = unfused_plan_evaluated.get(v_cache) {
-        let rows = symbols.get(1).copied().unwrap_or_default() as usize;
-        let column_d0: Vec<f32> = (0..rows)
-            .filter_map(|row| v_cache_values.get(row * v_stride).copied())
-            .collect();
-        report.push_str(&format!(
-            "v_cache column_d0 kv_head=0 all_rows={column_d0:?}\n"
-        ));
-    }
-    if let Some((v_new_values, _)) = unfused_plan_evaluated.get(v_new) {
-        report.push_str(&format!(
-            "v_new row0 kv_head=0 d0={:?}\n",
-            v_new_values.first()
-        ));
-    }
-
-    for (label, node) in &chain
-        .iter()
-        .map(|node| (format!("unfused_intermediate_{}", node.0), *node))
-        .collect::<Vec<_>>()
-    {
-        dump_slice(&mut report, label, *node, 32);
-    }
-    dump_slice(&mut report, "attended", attended_node, 8);
-
-    // CPU cross-evidence: same `program`/`named_blocks`, CPU evaluator,
-    // both fusion states selected via `bind_with_fusion`'s own explicit
-    // bool (no process env var involved).
-    let cpu_fused_bits = {
-        let evaluated =
-            proxima_tensor::cpu::evaluate_quantized_named_with_scratch_and_experts_with_fusion(
-                program,
-                symbols,
-                named_blocks,
-                &[attended_node],
-                &mut proxima_tensor::cpu::BufferPools::default(),
-                &mut None,
-                None,
-                true,
-            )?;
-        evaluated
-            .get(attended_node)
-            .and_then(|(values, _)| values.first().copied())
-            .map(f32::to_bits)
-    };
-    let cpu_unfused_bits = {
-        let evaluated =
-            proxima_tensor::cpu::evaluate_quantized_named_with_scratch_and_experts_with_fusion(
-                program,
-                symbols,
-                named_blocks,
-                &[attended_node],
-                &mut proxima_tensor::cpu::BufferPools::default(),
-                &mut None,
-                None,
-                false,
-            )?;
-        evaluated
-            .get(attended_node)
-            .and_then(|(values, _)| values.first().copied())
-            .map(f32::to_bits)
-    };
-
-    report.push_str(&format!(
-        "cross_evidence element0 cpu_unfused={} cpu_fused={} metal_unfused={} metal_fused={}\n",
-        cpu_unfused_bits.map_or("MISSING".to_string(), |bits| format!("0x{bits:08x}")),
-        cpu_fused_bits.map_or("MISSING".to_string(), |bits| format!("0x{bits:08x}")),
-        bits_at_slice(metal_unfused_full, 0),
-        bits_at_slice(metal_fused_full, 0),
-    ));
-    report.push_str(&format!(
-        "cross_evidence element1 metal_unfused={} metal_fused={}\n",
-        bits_at_slice(metal_unfused_full, 1),
-        bits_at_slice(metal_fused_full, 1),
-    ));
-    // Round-2 requirement 1: the full layer-0 `attended` vector's u32 bit
-    // patterns, both arms -- printed here (production, THIS invocation)
-    // so the diagnostic-variant comparison later in this report can be
-    // checked against these exact lines rather than re-inferred.
-    report.push_str(&format!(
-        "production_attended_bits_unfused len={} bits={:?}\n",
-        metal_unfused_full.len(),
-        metal_unfused_full
-    ));
-    report.push_str(&format!(
-        "production_attended_bits_fused len={} bits={:?}\n",
-        metal_fused_full.len(),
-        metal_fused_full
-    ));
-    report.push_str(&format!(
-        "production_logits_bits_unfused len={} first8={:?}\n",
-        metal_unfused_logits_full.len(),
-        &metal_unfused_logits_full[..metal_unfused_logits_full.len().min(8)]
-    ));
-    report.push_str(&format!(
-        "production_logits_bits_fused len={} first8={:?}\n",
-        metal_fused_logits_full.len(),
-        &metal_fused_logits_full[..metal_fused_logits_full.len().min(8)]
-    ));
-
-    let path = std::env::var("PROXIMA_ATTN_PAYLOAD_PATH")
-        .unwrap_or_else(|_| "attn_parity_payload.txt".to_string());
-    std::fs::write(&path, &report)?;
-    debug!(
-        step = 1,
-        layer = 0,
-        node = attended_node.0,
-        path = %path,
-        report = %report,
-        "attn_layer0_report"
-    );
-
-    write_attn_read_source_vectors(
-        program,
-        symbols,
-        named_blocks,
-        &shapes,
-        &by_node,
-        fused_resolved,
-        resident_names,
-        input_placements,
-        runtime,
-        attended_node,
-        metal_unfused_full,
-    )?;
-
-    Ok(())
-}
-
-/// `PROXIMA_ATTN_VECTORS_DIR` optional dump: the 15 target nodes' own
-/// read-source closure (every `Input(NodeId(_))` a target's emitted
-/// [`omega::Kernel::bindings`] names -- same node ids the `.grid.txt` dumps
-/// already show) plus the 15 targets themselves, requested as extra outputs
-/// of ONE evaluation of the production UNFUSED plan. `PROXIMA_ATTN_MATH_MODE`
-/// (same convention as `build_plan` above, default `safe`, unset preserves
-/// the r3 fixture convention exactly) selects Safe- or Relaxed-native
-/// capture -- round-9 needs both: Safe to isolate transcription bugs from
-/// compile-mode contraction, Relaxed because that is what
-/// `resident_nocopy_cache::dispatch` actually compiles for the serving
-/// default. Also proves requesting those extra outputs does not move
-/// `attended_node` by diffing this evaluation's bits against
-/// `metal_unfused_full` (the SAME node's bits from
-/// `run_attn_fuse_parity_probe`'s own unfused evaluation, no extra outputs
-/// requested there, same math mode both places).
-///
-/// `target_node_offsets` are the 14 absorbed nodes' ids MINUS
-/// `attended_node.0` -- `S/census/absorbed_nodes.txt`'s own per-layer
-/// `ABSORBED` blocks show every sliding-pattern layer (0, 1, 2, 4, 10 checked
-/// directly) shares this EXACT relative layout (node numbering is one fixed
-/// per-layer template offset by a constant 189-node stride), so the 15-node
-/// closure generalizes to any layer from its own attended node alone,
-/// without re-deriving a base per layer.
-#[cfg(all(
-    feature = "metal",    feature = "metal-output-placement",
-    target_os = "macos"
-))]
-const ATTN_ABSORBED_NODE_OFFSETS: [i32; 14] = [
-    -32, -31, -27, -20, -24, -17, -15, -14, -12, -9, -10, -8, -4, -2,
-];
-
-#[cfg(all(
-    feature = "metal",    feature = "metal-output-placement",
-    target_os = "macos"
-))]
-#[allow(clippy::too_many_arguments)]
-fn write_attn_read_source_vectors(
-    program: &[Op],
-    symbols: &[u64],
-    named_blocks: &[(&str, QuantizedBlock<'_>)],
-    shapes: &proxima_tensor::Shapes,
-    by_node: &alloc::collections::BTreeMap<NodeId, &proxima_tensor::BoundOp>,
-    fused_resolved: &[proxima_tensor::BoundOp],
-    resident_names: &alloc::collections::BTreeSet<&str>,
-    input_placements: &[(NodeId, &PlacedBuffer, usize)],
-    runtime: &BackendRuntime,
-    attended_node: NodeId,
-    metal_unfused_full: &[u32],
-) -> Result<(), InteropError> {
-    let Ok(dir) = std::env::var("PROXIMA_ATTN_VECTORS_DIR") else {
-        return Ok(());
-    };
-
-    let target_nodes: Vec<u32> = ATTN_ABSORBED_NODE_OFFSETS
-        .iter()
-        .map(|offset| (attended_node.0 as i32 + offset) as u32)
-        .chain(core::iter::once(attended_node.0))
-        .collect();
-
-    let mut all_nodes: alloc::collections::BTreeSet<NodeId> =
-        target_nodes.iter().map(|&id| NodeId(id)).collect();
-    for &id in &target_nodes {
-        if let Some(bound) = by_node.get(&NodeId(id)) {
-            for (operand, _, _, _) in bound.all_read_sources() {
-                all_nodes.insert(*operand);
-            }
-        }
-    }
-    let outputs: Vec<NodeId> = all_nodes.iter().copied().collect();
-
-    let placed_input_nodes: Vec<NodeId> =
-        input_placements.iter().map(|(node, _, _)| *node).collect();
-    let mut plan = plan_named_with_placed_inputs_laid_out(
-        program,
-        symbols,
-        named_blocks,
-        &outputs,
-        (runtime.numeric_policy, runtime.dense_mma_input_layout),
-        &placed_input_nodes,
-        (false, false),
-    )?;
-    plan.mark_resident(resident_names);
-    if runtime.plan_time_constants {
-        plan.mark_plan_time_constants_resident();
-    }
-    // same `PROXIMA_ATTN_MATH_MODE` convention as `build_plan` above
-    // (default `safe`, unset preserves the r3 fixture convention exactly)
-    // -- round-9 needs a Relaxed-native capture of these same vectors to
-    // gate the production (Relaxed) unfused bytes against, not only Safe.
-    let vectors_math_mode = match std::env::var("PROXIMA_ATTN_MATH_MODE").ok().as_deref() {
-        Some("relaxed") => omega::MathMode::Relaxed,
-        _ => omega::MathMode::Safe,
-    };
-    plan.set_math_mode(vectors_math_mode)?;
-    plan.set_dispatch_type(runtime.dispatch_type);
-    let evaluated = execute_plan_named_with_placements(&plan, named_blocks, input_placements, &[])?;
-
-    std::fs::create_dir_all(&dir)?;
-
-    // `PROXIMA_ATTN_DUMP_FUSED=1` -- candidate B's own fused ops (the
-    // `CachedSoftmaxWeights` node plus the 166 `Reduce` whose epilogue reads
-    // it), dumped from the FUSED bind (`fused_resolved`) rather than
-    // `by_node` (which is the unfused chain-walk bind and never contains
-    // either op). No-op under the pre-candidate-B shape, where neither kind
-    // appears in `fused_resolved` at all.
-    if std::env::var("PROXIMA_ATTN_DUMP_FUSED").as_deref() == Ok("1") {
-        let mut fused_manifest = String::new();
-        for bound in fused_resolved.iter().filter(|bound| {
-            matches!(
-                bound.kind,
-                proxima_tensor::BoundOpKind::CachedSoftmaxWeights { .. }
-            ) || matches!(
-                &bound.kind,
-                proxima_tensor::BoundOpKind::Reduce { epilogue_operands, .. }
-                    if !epilogue_operands.is_empty()
-            )
-        }) {
-            let manifest_line = format!(
-                "node={} kind={} extents={:?} operands={:?}",
-                bound.node.0,
-                bound.kind.name(),
-                bound.extents,
-                bound.operands()
-            );
-            trace!(manifest = %manifest_line, "attn_node_dump_fused");
-            fused_manifest.push_str(&manifest_line);
-            fused_manifest.push('\n');
-        }
-        std::fs::write(format!("{dir}/fused_manifest.txt"), &fused_manifest)?;
-    }
-
-    let mut manifest = String::new();
-    for &node in &outputs {
-        let extents = shapes.of(node);
-        let Some((values, _)) = evaluated.get(node) else {
-            manifest.push_str(&format!("node={} MISSING\n", node.0));
-            continue;
-        };
-        manifest.push_str(&format!(
-            "node={} elements={} extents={extents:?} source=production_metal_unfused\n",
-            node.0,
-            values.len(),
-        ));
-        let mut bits_text = String::with_capacity(values.len() * 11);
-        for value in values {
-            bits_text.push_str(&format!("0x{:08x}\n", value.to_bits()));
-        }
-        std::fs::write(format!("{dir}/{}.bits", node.0), &bits_text)?;
-    }
-    std::fs::write(format!("{dir}/manifest.txt"), &manifest)?;
-
-    let attended_from_vectors_run: Vec<u32> = evaluated
-        .get(attended_node)
-        .map(|(values, _)| values.iter().map(|value| value.to_bits()).collect())
-        .unwrap_or_default();
-    let mut unchanged_report = String::new();
-    unchanged_report.push_str(&format!(
-        "attended_node={} normal_probe_element0={} normal_probe_element1={} extra_outputs_element0={} extra_outputs_element1={}\n",
-        attended_node.0,
-        bits_at_slice(metal_unfused_full, 0),
-        bits_at_slice(metal_unfused_full, 1),
-        bits_at_slice(&attended_from_vectors_run, 0),
-        bits_at_slice(&attended_from_vectors_run, 1),
-    ));
-    let element_count = metal_unfused_full
-        .len()
-        .max(attended_from_vectors_run.len());
-    let mut all_unchanged = true;
-    for index in 0..element_count {
-        let normal_probe = metal_unfused_full.get(index).copied();
-        let extra_outputs = attended_from_vectors_run.get(index).copied();
-        let unchanged = normal_probe == extra_outputs;
-        all_unchanged &= unchanged;
-        unchanged_report.push_str(&format!(
-            "index={index} normal_probe={} extra_outputs={} unchanged={unchanged}\n",
-            normal_probe.map_or("MISSING".to_string(), |bits| format!("0x{bits:08x}")),
-            extra_outputs.map_or("MISSING".to_string(), |bits| format!("0x{bits:08x}")),
-        ));
-    }
-    unchanged_report.push_str(&format!("all_unchanged={all_unchanged}\n"));
-    std::fs::write(format!("{dir}/attended_unchanged.txt"), &unchanged_report)?;
-    debug!(
-        nodes = outputs.len() as u64,
-        all_unchanged,
-        dir = %dir,
-        "attn_vectors_dump"
-    );
-
-    Ok(())
 }
 
 /// `fnv1a64` of `logits`' raw bit patterns -- lets a fused plan and an unfused
@@ -1849,7 +572,12 @@ impl<'file> LoadedModel<'file> {
         self.push_weight_blocks(&mut named_blocks, hoisted)?;
         let extent = kv_capacity.max(1) as u64;
         let outputs = kv_padding_probe_roots(logits_root, layer_roots);
-        Ok(visit(device_program, &[new_count as u64, extent, extent], &outputs, &named_blocks))
+        Ok(visit(
+            device_program,
+            &[new_count as u64, extent, extent],
+            &outputs,
+            &named_blocks,
+        ))
     }
 
     /// This checkpoint's own static weight names -- `mark_resident`'s own
@@ -1868,7 +596,11 @@ impl<'file> LoadedModel<'file> {
     /// (`crate::host_rows`): a name never uploaded must not be marked resident.
     pub(super) fn resident_names_except(&self, hoisted: &[Hoisted]) -> BTreeSet<&str> {
         let mut names = self.all_weight_names();
-        names.retain(|name| !hoisted.iter().any(|rows| host_rows::table_name(rows) == *name));
+        names.retain(|name| {
+            !hoisted
+                .iter()
+                .any(|rows| host_rows::table_name(rows) == *name)
+        });
         names
     }
 
@@ -1880,13 +612,23 @@ impl<'file> LoadedModel<'file> {
         named_blocks: &mut Vec<(&'call str, QuantizedBlock<'call>)>,
         hoisted: &[Hoisted],
     ) -> Result<(), InteropError> {
-        let kept = |name: &str| !hoisted.iter().any(|rows| host_rows::table_name(rows) == name);
-        for (name, block) in self.weights.blocks()?.into_iter().filter(|(name, _)| kept(name)) {
+        let kept = |name: &str| {
+            !hoisted
+                .iter()
+                .any(|rows| host_rows::table_name(rows) == name)
+        };
+        for (name, block) in self
+            .weights
+            .blocks()?
+            .into_iter()
+            .filter(|(name, _)| kept(name))
+        {
             let block = match self.hobbit_low_stacks.get(name) {
-                Some((low_bytes, low_kind)) => crate::bind::as_block(*low_kind, low_bytes)
-                    .ok_or(InteropError::UnsupportedCodec {
+                Some((low_bytes, low_kind)) => crate::bind::as_block(*low_kind, low_bytes).ok_or(
+                    InteropError::UnsupportedCodec {
                         codec: crate::error::codec_name(*low_kind),
-                    })?,
+                    },
+                )?,
                 None => block,
             };
             named_blocks.push((name, block));
@@ -1903,11 +645,12 @@ impl<'file> LoadedModel<'file> {
         program: &[Op],
         max_new_count: u64,
     ) -> Result<Option<HostRewrite>, InteropError> {
-        Ok(host_rows::host_rows(program, executes, &self.weights, max_new_count)?
-            .map(|rows| {
+        Ok(
+            host_rows::host_rows(program, executes, &self.weights, max_new_count)?.map(|rows| {
                 let hash = program_hash(&rows.device_program);
                 (rows.device_program, hash, rows.hoisted)
-            }))
+            }),
+        )
     }
 
     fn host_rows_unsupported(&self, reason: &str) -> InteropError {
@@ -1928,18 +671,18 @@ impl<'file> LoadedModel<'file> {
         named_blocks: &[(&str, QuantizedBlock<'_>)],
     ) -> Result<Evaluated, InteropError> {
         let table = host_rows::table_name(hoisted);
-        let ids_name = hoisted
-            .producer
-            .first()
-            .and_then(Op::name)
-            .ok_or_else(|| self.host_rows_unsupported("the host producer has no named index leaf"))?;
+        let ids_name = hoisted.producer.first().and_then(Op::name).ok_or_else(|| {
+            self.host_rows_unsupported("the host producer has no named index leaf")
+        })?;
         let table_block = host_rows::weight_block(&self.weights, table)?
             .ok_or_else(|| self.host_rows_unsupported("a hoisted table is not a bound weight"))?;
         let ids_block = named_blocks
             .iter()
             .find(|(name, _)| *name == ids_name)
             .map(|(_, block)| *block)
-            .ok_or_else(|| self.host_rows_unsupported("the step feeds no block for the producer's index leaf"))?;
+            .ok_or_else(|| {
+                self.host_rows_unsupported("the step feeds no block for the producer's index leaf")
+            })?;
         host.evaluate_segment(
             &hoisted.producer,
             symbols,
@@ -2827,12 +1570,18 @@ impl<'file> LoadedModel<'file> {
         BackendRuntime::resuming(serving_config)
     }
 
-    #[cfg(all(feature = "cuda", not(all(feature = "metal-output-placement", target_os = "macos"))))]
+    #[cfg(all(
+        feature = "cuda",
+        not(all(feature = "metal-output-placement", target_os = "macos"))
+    ))]
     pub(super) fn backend_runtime(&self, serving_config: &ServingConfig) -> BackendRuntime {
         BackendRuntime::resuming_cuda(&self.cuda_resident, serving_config)
     }
 
-    #[cfg(all(not(feature = "cuda"), not(all(feature = "metal-output-placement", target_os = "macos"))))]
+    #[cfg(all(
+        not(feature = "cuda"),
+        not(all(feature = "metal-output-placement", target_os = "macos"))
+    ))]
     pub(super) fn backend_runtime(&self, serving_config: &ServingConfig) -> BackendRuntime {
         BackendRuntime::new(serving_config)
     }
@@ -3245,10 +1994,15 @@ impl<'file> LoadedModel<'file> {
         runtime.is_metal()
             && self.ring_write_offset == 0
             && !moe_pre_gather_enabled(serving_config.moe_pre_gather, expert_protocol)
-            && layer_caches.iter().any(|state| matches!(state, LayerCacheState::Attention(_)))
             && layer_caches
                 .iter()
-                .all(|state| matches!(state, LayerCacheState::Attention(_) | LayerCacheState::SharedFromLayer))
+                .any(|state| matches!(state, LayerCacheState::Attention(_)))
+            && layer_caches.iter().all(|state| {
+                matches!(
+                    state,
+                    LayerCacheState::Attention(_) | LayerCacheState::SharedFromLayer
+                )
+            })
     }
 
     /// The context length this call serves at, before the memory fit clamps
@@ -3494,8 +2248,8 @@ impl<'file> LoadedModel<'file> {
         &self,
         serving_config: &mut ServingConfig,
     ) -> Result<(), InteropError> {
-        let supplied = serving_config.wavefront_schedule
-            || self.wavefront_schedule.unwrap_or(false);
+        let supplied =
+            serving_config.wavefront_schedule || self.wavefront_schedule.unwrap_or(false);
         serving_config.wavefront_schedule = resolve_wavefront_override(supplied)?;
         debug!(
             wavefront_schedule = serving_config.wavefront_schedule,
@@ -3905,10 +2659,7 @@ impl<'file> LoadedModel<'file> {
         runtime: &BackendRuntime,
     ) -> bool {
         moe_monolithic_all_low_enabled(
-            moe_pre_gather_enabled(
-                serving_config.moe_pre_gather,
-                self.has_experts,
-            ),
+            moe_pre_gather_enabled(serving_config.moe_pre_gather, self.has_experts),
             runtime.uses_gpu(),
             serving_config.moe_monolithic_all_low,
             0,
@@ -3999,7 +2750,8 @@ impl<'file> LoadedModel<'file> {
         // below, byte-for-byte unchanged.
         #[cfg(all(feature = "metal-output-placement", target_os = "macos"))]
         {
-            let key_stores_graph_output = kv_cache_format::stores_graph_output(&serving_config.kv_cache_key_quant);
+            let key_stores_graph_output =
+                kv_cache_format::stores_graph_output(&serving_config.kv_cache_key_quant);
             let reason = if force_two_range {
                 "force_two_range"
             } else if !runtime.is_metal() {
@@ -4028,13 +2780,13 @@ impl<'file> LoadedModel<'file> {
             && let Some(single_range) = &self.single_range
         {
             let mut placed_token_error: Option<InteropError> = None;
-            let mut placed_on_token = |event: TokenEvent<'_>| {
-                match poll_ready_decode(async { Ok(token_producer.produce(event).await) }) {
-                    Ok(flow) => flow,
-                    Err(error) => {
-                        placed_token_error = Some(error);
-                        ControlFlow::Break(())
-                    }
+            let mut placed_on_token = |event: TokenEvent<'_>| match poll_ready_decode(async {
+                Ok(token_producer.produce(event).await)
+            }) {
+                Ok(flow) => flow,
+                Err(error) => {
+                    placed_token_error = Some(error);
+                    ControlFlow::Break(())
                 }
             };
             let (generated_ids, text, stopped_by_eos) = self.run_decode_loop_placed_kv(
@@ -4191,26 +2943,24 @@ impl<'file> LoadedModel<'file> {
         // when the model owns a low-codec sidecar and the caller supplies a
         // high-precision residency budget.
         let residency_budget = serving_config.moe_residency_budget_bytes;
-        let mut moe_residency = if expert_protocol
-            && self.expert_sidecar.is_some()
-            && residency_budget > 0
-        {
-            Some(crate::residency::ExpertResidency::new(
-                crate::residency::ResidencyConfig {
-                    budget_bytes: residency_budget,
-                    high_bytes_per_expert: self.expert_sidecar.as_ref().map_or(
-                        0,
-                        crate::expert_sidecar::MappedExpertSidecar::high_bytes_per_expert,
-                    ),
-                    high_threshold: serving_config.moe_high_precision_threshold,
-                    ..crate::residency::ResidencyConfig::default()
-                },
-                self.architecture.block_count as usize,
-                self.architecture.expert_count as usize,
-            ))
-        } else {
-            None
-        };
+        let mut moe_residency =
+            if expert_protocol && self.expert_sidecar.is_some() && residency_budget > 0 {
+                Some(crate::residency::ExpertResidency::new(
+                    crate::residency::ResidencyConfig {
+                        budget_bytes: residency_budget,
+                        high_bytes_per_expert: self.expert_sidecar.as_ref().map_or(
+                            0,
+                            crate::expert_sidecar::MappedExpertSidecar::high_bytes_per_expert,
+                        ),
+                        high_threshold: serving_config.moe_high_precision_threshold,
+                        ..crate::residency::ResidencyConfig::default()
+                    },
+                    self.architecture.block_count as usize,
+                    self.architecture.expert_count as usize,
+                ))
+            } else {
+                None
+            };
 
         let program_has_recurrent_state = cache_names
             .iter()
@@ -4293,9 +3043,12 @@ impl<'file> LoadedModel<'file> {
         // keyed by the source program's `program_hash` (load_model.rs:1675),
         // its content: an address can be reused by a different program
         let mut host_rewrites: BTreeMap<u64, Option<HostRewrite>> = BTreeMap::new();
-        let mut host_runtime = host_rows_executes
-            .as_ref()
-            .map(|_| BackendRuntime::new(&ServingConfig { gpu_layers: 0, ..*serving_config }));
+        let mut host_runtime = host_rows_executes.as_ref().map(|_| {
+            BackendRuntime::new(&ServingConfig {
+                gpu_layers: 0,
+                ..*serving_config
+            })
+        });
         if let Some(executes) = &host_rows_executes {
             host_rows::rewrite_cached(&mut host_rewrites, self.program_hash, || {
                 self.host_rewrite_for(executes, &self.program, host_rows_max_new)
@@ -4493,7 +3246,8 @@ not read this cache format; only the single-row decode kernel reads it from the 
         // the sliding-pattern family's attention layers keep their KV on the device from the call's first
         // evaluation (`DeviceKv`'s own doc); every other architecture keeps the host path
         #[cfg(all(feature = "metal-output-placement", target_os = "macos"))]
-        let device_kv_eligible = self.device_kv_eligible(runtime, serving_config, expert_protocol, &layer_caches);
+        let device_kv_eligible =
+            self.device_kv_eligible(runtime, serving_config, expert_protocol, &layer_caches);
         #[cfg(all(feature = "metal-output-placement", target_os = "macos"))]
         debug!(
             key_format = ?serving_config.kv_cache_key_quant,
@@ -4584,11 +3338,10 @@ not read this cache format; only the single-row decode kernel reads it from the 
         let kv_carry_eligible = kv_cache_format::carry_admitted(
             &serving_config.kv_cache_key_quant,
             &serving_config.kv_cache_value_quant,
-        )
-            && layer_caches.iter().all(|state| match state {
-                LayerCacheState::Attention(cache) => cache.ring.is_none(),
-                _ => true,
-            });
+        ) && layer_caches.iter().all(|state| match state {
+            LayerCacheState::Attention(cache) => cache.ring.is_none(),
+            _ => true,
+        });
         debug!(
             key_format = ?serving_config.kv_cache_key_quant,
             value_format = ?serving_config.kv_cache_value_quant,
@@ -4854,7 +3607,12 @@ not read this cache format; only the single-row decode kernel reads it from the 
                         active_single_position_step,
                         active_program_hash,
                     ) = if let Some(forward) = recurrent_verify {
-                        (&forward.program, &forward.layer_roots, false, recurrent_verify_hash)
+                        (
+                            &forward.program,
+                            &forward.layer_roots,
+                            false,
+                            recurrent_verify_hash,
+                        )
                     } else if speculative_step {
                         let (program, _logits_root, layer_roots) = self
                             .speculative_verify_program
@@ -4876,10 +3634,10 @@ not read this cache format; only the single-row decode kernel reads it from the 
                                 .find(|(built_width, ..)| *built_width == width)
                                 .expect("chunk width program built above for every chunk width");
                         (program, layer_roots, false, *prefill_hash)
-                    } else if let Some((program, _logits_root, layer_roots)) =
-                        self.prefill_row_cut_program
-                            .as_ref()
-                            .filter(|_| ids_for_step.len() > 1)
+                    } else if let Some((program, _logits_root, layer_roots)) = self
+                        .prefill_row_cut_program
+                        .as_ref()
+                        .filter(|_| ids_for_step.len() > 1)
                     {
                         // a multi-row call computes one row after the last
                         // cache-writing layer; decode (one row) never takes
@@ -4902,18 +3660,23 @@ not read this cache format; only the single-row decode kernel reads it from the 
                     // below and the kv carry keep addressing the device program.
                     let source_hash = active_program_hash;
                     let rewrite = match &host_rows_executes {
-                        Some(executes) => host_rows::rewrite_cached(&mut host_rewrites, source_hash, || {
-                            self.host_rewrite_for(executes, active_program, host_rows_max_new)
-                        })?,
+                        Some(executes) => {
+                            host_rows::rewrite_cached(&mut host_rewrites, source_hash, || {
+                                self.host_rewrite_for(executes, active_program, host_rows_max_new)
+                            })?
+                        }
                         None => None,
                     };
-                    let (active_program, active_program_hash, step_hoisted): (&[Op], u64, &[Hoisted]) =
-                        match rewrite {
-                            Some((device, hash, hoisted)) => {
-                                (device.as_slice(), *hash, hoisted.as_slice())
-                            }
-                            None => (active_program, active_program_hash, &[]),
-                        };
+                    let (active_program, active_program_hash, step_hoisted): (
+                        &[Op],
+                        u64,
+                        &[Hoisted],
+                    ) = match rewrite {
+                        Some((device, hash, hoisted)) => {
+                            (device.as_slice(), *hash, hoisted.as_slice())
+                        }
+                        None => (active_program, active_program_hash, &[]),
+                    };
                     // identity of the program the step belongs to, taken before the cache-row cast rewrite below swaps the pointer
                     let program_address = active_program.as_ptr() as usize;
                     let active_layer_roots: &[LayerCacheRoots] = active_layer_roots;
@@ -4952,10 +3715,10 @@ not read this cache format; only the single-row decode kernel reads it from the 
                             .find(|(built_width, ..)| *built_width == width)
                             .expect("chunk width program built above for every chunk width")
                             .2
-                    } else if let Some((_program, logits_root, _layer_roots)) =
-                        self.prefill_row_cut_program
-                            .as_ref()
-                            .filter(|_| ids_for_step.len() > 1)
+                    } else if let Some((_program, logits_root, _layer_roots)) = self
+                        .prefill_row_cut_program
+                        .as_ref()
+                        .filter(|_| ids_for_step.len() > 1)
                     {
                         *logits_root
                     } else {
@@ -4970,8 +3733,9 @@ not read this cache format; only the single-row decode kernel reads it from the 
                     let new_count = ids_for_step.len();
                     let host_timing = std::env::var_os("PROXIMA_CUDA_HOST_TIMING").is_some();
                     let step_prep_started = std::time::Instant::now();
-                    let post_eval_gap_ms = previous_eval_done
-                        .map_or(0.0, |done| step_prep_started.duration_since(done).as_secs_f64() * 1e3);
+                    let post_eval_gap_ms = previous_eval_done.map_or(0.0, |done| {
+                        step_prep_started.duration_since(done).as_secs_f64() * 1e3
+                    });
                     #[cfg(feature = "instrument")]
                     let apply_serving_config_started = read_ticks();
                     apply_serving_config(serving_config, cached_len + new_count)?;
@@ -5084,7 +3848,8 @@ not read this cache format; only the single-row decode kernel reads it from the 
                             kv_carried
                                 .iter()
                                 .filter_map(|leaf| {
-                                    let format = kv_field_format(&layer_caches[leaf.layer], leaf.field)?;
+                                    let format =
+                                        kv_field_format(&layer_caches[leaf.layer], leaf.field)?;
                                     Some((leaf.input, leaf.output, format))
                                 })
                                 .collect(),
@@ -5204,14 +3969,13 @@ not read this cache format; only the single-row decode kernel reads it from the 
                         #[cfg(all(feature = "instrument", feature = "metal"))]
                         emit_gpu_phase("before_adopt", step);
                         // a late-adopted narrow cache stages only this step and the decode steps after it
-                        let adopted_step_rows =
-                            if !device_kv_early_adopt
-                                && kv_cache_format::is_narrow(&serving_config.kv_cache_key_quant)
-                            {
-                                device_kv_decode_rows.max(new_count)
-                            } else {
-                                device_kv_step_rows
-                            };
+                        let adopted_step_rows = if !device_kv_early_adopt
+                            && kv_cache_format::is_narrow(&serving_config.kv_cache_key_quant)
+                        {
+                            device_kv_decode_rows.max(new_count)
+                        } else {
+                            device_kv_step_rows
+                        };
                         device_kv = DeviceKv::adopt_pair(
                             &mut layer_caches,
                             &layer_row_widths,
@@ -5376,9 +4140,10 @@ not read this cache format; only the single-row decode kernel reads it from the 
                             )?);
                         }
                         for (hoisted, evaluated) in step_hoisted.iter().zip(&host_row_results) {
-                            let (rows, _shape) = evaluated.get(hoisted.output).ok_or_else(|| {
-                                self.host_rows_unsupported("the host producer returned no rows")
-                            })?;
+                            let (rows, _shape) =
+                                evaluated.get(hoisted.output).ok_or_else(|| {
+                                    self.host_rows_unsupported("the host producer returned no rows")
+                                })?;
                             named_blocks
                                 .push((hoisted.leaf.as_str(), QuantizedBlock::Float32(rows)));
                         }
@@ -5502,12 +4267,11 @@ not read this cache format; only the single-row decode kernel reads it from the 
 
                     let mut roots: Vec<NodeId> =
                         Vec::with_capacity(1 + active_layer_roots.len() * 3);
-                    let monolithic_prefill_requested = moe_pre_gather_enabled(
-                        serving_config.moe_pre_gather,
-                        expert_protocol,
-                    ) && runtime.uses_gpu()
-                        && step == 0
-                        && serving_config.moe_monolithic_all_low;
+                    let monolithic_prefill_requested =
+                        moe_pre_gather_enabled(serving_config.moe_pre_gather, expert_protocol)
+                            && runtime.uses_gpu()
+                            && step == 0
+                            && serving_config.moe_monolithic_all_low;
                     if step_batch_needs_logits(split_prefill, is_last_step_batch) {
                         roots.push(active_logits_root);
                     }
@@ -5684,32 +4448,6 @@ not read this cache format; only the single-row decode kernel reads it from the 
                     }
                     roots.sort_unstable_by_key(|node| node.0);
                     roots.dedup();
-                    // the sliding-pattern family's `KvCacheShape::Custom` excludes it from
-                    // `LoadedModel::single_range` (`run_decode_loop_placed_kv`'s
-                    // own doc, this function's own branch above at
-                    // `self.single_range`), so its real decode step reaches
-                    // THIS loop's `runtime.evaluate` below, never the
-                    // placed-KV arm -- this is the parity probe's other
-                    // call site, gated identically, with empty
-                    // input/output placements since this arm's KV cache
-                    // lives in `named_blocks`, not a device `PlacedBuffer`.
-                    #[cfg(all(
-                        feature = "metal",                        feature = "metal-output-placement",
-                        target_os = "macos"
-                    ))]
-                    if attn_fuse_parity_target_steps().contains(&step) {
-                        run_attn_fuse_parity_probe(
-                            step,
-                            active_program,
-                            &symbols,
-                            &named_blocks,
-                            &roots,
-                            active_logits_root,
-                            &resident_names,
-                            &[],
-                            runtime,
-                        )?;
-                    }
                     // Only requested when a routing observer is actually
                     // registered (`instrument::expert_observer`'s own doc): the
                     // CPU evaluator keeps every requested output's full lifetime
@@ -5897,8 +4635,8 @@ not read this cache format; only the single-row decode kernel reads it from the 
                         // ordinary block under the checkpoint name, and a high
                         // table beside it would re-upload the full stack past
                         // the staging reduction guard
-                        let per_expert_plan = self.hobbit_plan_active()
-                            && self.hobbit_low_stacks.is_empty();
+                        let per_expert_plan =
+                            self.hobbit_plan_active() && self.hobbit_low_stacks.is_empty();
                         let expert_sources =
                             if needs_expert_source_table(runtime.uses_gpu(), per_expert_plan) {
                                 let expert_sources =
@@ -5959,8 +4697,10 @@ not read this cache format; only the single-row decode kernel reads it from the 
                                 }
                             }
                             Some(
-                                step_guard
-                                    .all_low_sources_for_step(sidecar, &mut all_low_expert_scratch)?,
+                                step_guard.all_low_sources_for_step(
+                                    sidecar,
+                                    &mut all_low_expert_scratch,
+                                )?,
                             )
                         } else {
                             None
@@ -6103,10 +4843,8 @@ not read this cache format; only the single-row decode kernel reads it from the 
                                     // gather. Retained-set reconciliation happens
                                     // once after the whole token, never between
                                     // layers of this token.
-                                    let mut decisions = [
-                                        crate::residency::ServeDecision::default();
-                                        16
-                                    ];
+                                    let mut decisions =
+                                        [crate::residency::ServeDecision::default(); 16];
                                     policy
                                         .observe_routes_into(
                                             position,
@@ -6136,10 +4874,11 @@ not read this cache format; only the single-row decode kernel reads it from the 
                         }
                         #[cfg(all(feature = "metal-output-placement", target_os = "macos"))]
                         #[cfg(feature = "instrument")]
-                        let monolithic_profile_target = std::env::var("PROXIMA_METAL_OP_PROFILE_STEP")
-                            .ok()
-                            .and_then(|value| value.parse::<usize>().ok())
-                            == Some(step);
+                        let monolithic_profile_target =
+                            std::env::var("PROXIMA_METAL_OP_PROFILE_STEP")
+                                .ok()
+                                .and_then(|value| value.parse::<usize>().ok())
+                                == Some(step);
                         #[cfg(all(feature = "metal-output-placement", target_os = "macos"))]
                         #[cfg(not(feature = "instrument"))]
                         let monolithic_profile_target = false;
@@ -6215,12 +4954,15 @@ not read this cache format; only the single-row decode kernel reads it from the 
                             #[cfg(not(feature = "instrument"))]
                             unreachable!("the profiler is compiled out without instrumentation")
                         } else if pre_gather && !monolithic_all_low {
-                            let pre_gather_plan = moe_pre_gather_plan.as_ref().ok_or_else(|| {
-                                InteropError::PreGatherExecutionUnsupported {
-                                    architecture: String::from(self.family()),
-                                    reason: String::from("the routed segment plan was not prepared"),
-                                }
-                            })?;
+                            let pre_gather_plan =
+                                moe_pre_gather_plan.as_ref().ok_or_else(|| {
+                                    InteropError::PreGatherExecutionUnsupported {
+                                        architecture: String::from(self.family()),
+                                        reason: String::from(
+                                            "the routed segment plan was not prepared",
+                                        ),
+                                    }
+                                })?;
                             Some(self.evaluate_moe_pre_gather(
                                 runtime,
                                 pre_gather_plan,
@@ -6264,29 +5006,30 @@ not read this cache format; only the single-row decode kernel reads it from the 
                             // placements and returns the same `Evaluated`. routed-expert
                             // sources have no timed twin here (the monolithic arm owns that).
                             #[cfg(feature = "instrument")]
-                            let timed_evaluated =
-                                if dispatch_profile_target && expert_source_substitutions.is_none() {
-                                    let (evaluated, timings, sampling_mode, split_ns) = runtime
-                                        .evaluate_dispatch_timed_with_placements(
-                                            active_program,
-                                            &symbols,
-                                            &named_blocks,
-                                            &roots,
-                                            &resident_names,
-                                            &ssm_input_placements,
-                                            &ssm_output_placements,
-                                            device_cache_codec,
-                                        )?;
-                                    info!(
-                                        step = step as u64,
-                                        sampling_mode, "dispatch_profile: placed full graph"
-                                    );
-                                    report_op_timings(step, &timings, active_program);
-                                    encoder_split_ns = split_ns;
-                                    Some(evaluated)
-                                } else {
-                                    None
-                                };
+                            let timed_evaluated = if dispatch_profile_target
+                                && expert_source_substitutions.is_none()
+                            {
+                                let (evaluated, timings, sampling_mode, split_ns) = runtime
+                                    .evaluate_dispatch_timed_with_placements(
+                                        active_program,
+                                        &symbols,
+                                        &named_blocks,
+                                        &roots,
+                                        &resident_names,
+                                        &ssm_input_placements,
+                                        &ssm_output_placements,
+                                        device_cache_codec,
+                                    )?;
+                                info!(
+                                    step = step as u64,
+                                    sampling_mode, "dispatch_profile: placed full graph"
+                                );
+                                report_op_timings(step, &timings, active_program);
+                                encoder_split_ns = split_ns;
+                                Some(evaluated)
+                            } else {
+                                None
+                            };
                             #[cfg(not(feature = "instrument"))]
                             let timed_evaluated: Option<Evaluated> = None;
                             match timed_evaluated {
@@ -6366,48 +5109,52 @@ not read this cache format; only the single-row decode kernel reads it from the 
                             );
                         }
                         #[cfg(not(all(feature = "metal-output-placement", target_os = "macos")))]
-                        let evaluated_in_step: Option<Evaluated> = if pre_gather && !monolithic_all_low {
-                            let pre_gather_plan = moe_pre_gather_plan.as_ref().ok_or_else(|| {
-                                InteropError::PreGatherExecutionUnsupported {
-                                    architecture: String::from(self.family()),
-                                    reason: String::from("the routed segment plan was not prepared"),
-                                }
-                            })?;
-                            Some(self.evaluate_moe_pre_gather(
-                                runtime,
-                                pre_gather_plan,
-                                &symbols,
-                                // planning needs the original expert descriptors;
-                                // execution substitutes the selected source table.
-                                PreGatherContext {
-                                    named: &named_blocks,
-                                    outputs: &roots,
-                                    resident_names: &resident_names,
-                                    expert_slab: step_guard.as_slab_mut(),
-                                    sidecar_read_scratch: &mut sidecar_read_scratch,
-                                    current_sources: &current_sources,
-                                    position_offset: cached_len,
-                                    layer_window: serving_config.moe_layer_window,
-                                    marker: PhantomData,
-                                    #[cfg(feature = "gpu")]
-                                    sidecar: self.expert_sidecar.as_ref(),
-                                    #[cfg(feature = "gpu")]
-                                    all_low_expert_scratch: &mut layer_window_expert_scratch,
-                                },
-                                &mut before_moe_gather,
-                            )?)
-                        } else if let Some(sources) = expert_source_substitutions {
-                            Some(runtime.evaluate(
-                                (active_program, active_program_hash),
-                                &symbols,
-                                &named_blocks,
-                                &roots,
-                                &resident_names,
-                                Some(sources),
-                            )?)
-                        } else {
-                            None
-                        };
+                        let evaluated_in_step: Option<Evaluated> =
+                            if pre_gather && !monolithic_all_low {
+                                let pre_gather_plan =
+                                    moe_pre_gather_plan.as_ref().ok_or_else(|| {
+                                        InteropError::PreGatherExecutionUnsupported {
+                                            architecture: String::from(self.family()),
+                                            reason: String::from(
+                                                "the routed segment plan was not prepared",
+                                            ),
+                                        }
+                                    })?;
+                                Some(self.evaluate_moe_pre_gather(
+                                    runtime,
+                                    pre_gather_plan,
+                                    &symbols,
+                                    // planning needs the original expert descriptors;
+                                    // execution substitutes the selected source table.
+                                    PreGatherContext {
+                                        named: &named_blocks,
+                                        outputs: &roots,
+                                        resident_names: &resident_names,
+                                        expert_slab: step_guard.as_slab_mut(),
+                                        sidecar_read_scratch: &mut sidecar_read_scratch,
+                                        current_sources: &current_sources,
+                                        position_offset: cached_len,
+                                        layer_window: serving_config.moe_layer_window,
+                                        marker: PhantomData,
+                                        #[cfg(feature = "gpu")]
+                                        sidecar: self.expert_sidecar.as_ref(),
+                                        #[cfg(feature = "gpu")]
+                                        all_low_expert_scratch: &mut layer_window_expert_scratch,
+                                    },
+                                    &mut before_moe_gather,
+                                )?)
+                            } else if let Some(sources) = expert_source_substitutions {
+                                Some(runtime.evaluate(
+                                    (active_program, active_program_hash),
+                                    &symbols,
+                                    &named_blocks,
+                                    &roots,
+                                    &resident_names,
+                                    Some(sources),
+                                )?)
+                            } else {
+                                None
+                            };
                         #[cfg(all(feature = "metal-output-placement", target_os = "macos"))]
                         let (ssm_input_count, ssm_output_count) =
                             (ssm_input_placements.len(), ssm_output_placements.len());
@@ -6455,8 +5202,14 @@ not read this cache format; only the single-row decode kernel reads it from the 
                         eprintln!(
                             "cuda_host_timing: step={step} new_count={new_count} since_loop_ms={:.3} prep_ms={:.3} prep_carry_ms={:.3} eval_ms={:.3} post_eval_gap_ms={post_eval_gap_ms:.3}",
                             loop_started.elapsed().as_secs_f64() * 1e3,
-                            step_eval_started.duration_since(step_prep_started).as_secs_f64() * 1e3,
-                            prep_carry_done.duration_since(step_prep_started).as_secs_f64() * 1e3,
+                            step_eval_started
+                                .duration_since(step_prep_started)
+                                .as_secs_f64()
+                                * 1e3,
+                            prep_carry_done
+                                .duration_since(step_prep_started)
+                                .as_secs_f64()
+                                * 1e3,
                             step_eval_started.elapsed().as_secs_f64() * 1e3,
                         );
                     }
@@ -6546,7 +5299,11 @@ not read this cache format; only the single-row decode kernel reads it from the 
                         target_os = "macos"
                     ))]
                     let mut device_kv_step_write_bytes = 0u64;
-                    #[cfg(all(feature = "instrument", feature = "metal-output-placement", target_os = "macos"))]
+                    #[cfg(all(
+                        feature = "instrument",
+                        feature = "metal-output-placement",
+                        target_os = "macos"
+                    ))]
                     if let Some(device) = device_kv.as_ref() {
                         device_kv_step_write_bytes = device.step_write_bytes(new_count);
                     }
@@ -6671,10 +5428,8 @@ not read this cache format; only the single-row decode kernel reads it from the 
                                 &mut router_scratch,
                                 &mut |layer, position, routes| {
                                     if let Some(policy) = moe_residency.as_mut() {
-                                        let mut decisions = [
-                                            crate::residency::ServeDecision::default();
-                                            16
-                                        ];
+                                        let mut decisions =
+                                            [crate::residency::ServeDecision::default(); 16];
                                         policy
                                             .observe_routes_into(
                                                 position,
@@ -6784,8 +5539,11 @@ not read this cache format; only the single-row decode kernel reads it from the 
                         )));
                     }
                     kv_live = kv_on_device;
-                    let kv_appended_view: &[bool] =
-                        if kv_on_device { &kv_carried_layers } else { &[] };
+                    let kv_appended_view: &[bool] = if kv_on_device {
+                        &kv_carried_layers
+                    } else {
+                        &[]
+                    };
                     for (layer, roots_for_layer) in active_layer_roots.iter().enumerate() {
                         let appended_on_device =
                             kv_appended_view.get(layer).copied().unwrap_or(false);
@@ -6872,8 +5630,9 @@ not read this cache format; only the single-row decode kernel reads it from the 
                                     target_os = "macos"
                                 )))]
                                 let state_is_placed = false;
-                                let state_is_carried = carried_layers.iter().any(|(carried, _)| *carried == layer)
-                                    && evaluated.get(*state_out).is_none();
+                                let state_is_carried =
+                                    carried_layers.iter().any(|(carried, _)| *carried == layer)
+                                        && evaluated.get(*state_out).is_none();
                                 let state_out_data = if state_is_placed || state_is_carried {
                                     None
                                 } else {
@@ -6888,8 +5647,9 @@ not read this cache format; only the single-row decode kernel reads it from the 
                                 };
                                 #[cfg(feature = "instrument")]
                                 {
-                                    layer_cache_append_host_bytes += host_slice_bytes(qkv_mixed_data)
-                                        + state_out_data.map_or(0, host_slice_bytes);
+                                    layer_cache_append_host_bytes +=
+                                        host_slice_bytes(qkv_mixed_data)
+                                            + state_out_data.map_or(0, host_slice_bytes);
                                     debug!(
                                         layer = layer as u64,
                                         qkv_mixed_elements = qkv_mixed_data.len() as u64,
@@ -6955,7 +5715,8 @@ not read this cache format; only the single-row decode kernel reads it from the 
                     if host_timing {
                         eprintln!(
                             "cuda_host_timing: step={step} new_count={new_count} since_eval_done_ms={:.3} phase=layer_cache_append_done",
-                            previous_eval_done.map_or(0.0, |done| done.elapsed().as_secs_f64() * 1e3),
+                            previous_eval_done
+                                .map_or(0.0, |done| done.elapsed().as_secs_f64() * 1e3),
                         );
                     }
                     #[cfg(feature = "instrument")]
@@ -7250,9 +6011,15 @@ not read this cache format; only the single-row decode kernel reads it from the 
                             emitted.len() as u64,
                         )?;
                         for command in truncations {
-                            if let KvCommand::Truncate { input: layer, to_rows } = command
+                            if let KvCommand::Truncate {
+                                input: layer,
+                                to_rows,
+                            } = command
                                 && let (
-                                    LayerPadRowWidths::Attention { even_odd_row, v_row },
+                                    LayerPadRowWidths::Attention {
+                                        even_odd_row,
+                                        v_row,
+                                    },
                                     LayerCacheState::Attention(cache),
                                 ) = (&layer_row_widths[layer], &mut layer_caches[layer])
                             {
@@ -7547,7 +6314,8 @@ not read this cache format; only the single-row decode kernel reads it from the 
                             eprintln!(
                                 "cuda_host_timing: step={step} new_count={new_count} select_token_ms={:.3} since_eval_done_ms={:.3}",
                                 select_started.elapsed().as_secs_f64() * 1e3,
-                                previous_eval_done.map_or(0.0, |done| done.elapsed().as_secs_f64() * 1e3),
+                                previous_eval_done
+                                    .map_or(0.0, |done| done.elapsed().as_secs_f64() * 1e3),
                             );
                         }
                         token_history.push(token_id);
@@ -7665,10 +6433,7 @@ not read this cache format; only the single-row decode kernel reads it from the 
                 }
 
                 let residency_boundary_requested = moe_residency.is_some()
-                    && moe_pre_gather_enabled(
-                        serving_config.moe_pre_gather,
-                        expert_protocol,
-                    )
+                    && moe_pre_gather_enabled(serving_config.moe_pre_gather, expert_protocol)
                     && runtime.uses_gpu()
                     && !monolithic_high_mmap_requested;
                 if residency_boundary_requested && let Some(policy) = moe_residency.as_mut() {
@@ -7681,14 +6446,10 @@ not read this cache format; only the single-row decode kernel reads it from the 
                 }
                 if let Some(policy) = moe_residency.as_ref() {
                     let (high, low, _) = policy.precision_counts();
-                    self.moe_high_decisions.store(
-                        high,
-                        core::sync::atomic::Ordering::Relaxed,
-                    );
-                    self.moe_low_decisions.store(
-                        low,
-                        core::sync::atomic::Ordering::Relaxed,
-                    );
+                    self.moe_high_decisions
+                        .store(high, core::sync::atomic::Ordering::Relaxed);
+                    self.moe_low_decisions
+                        .store(low, core::sync::atomic::Ordering::Relaxed);
                 }
 
                 // a cacheless architecture carries no KV between steps, so each
@@ -7856,11 +6617,14 @@ not read this cache format; only the single-row decode kernel reads it from the 
         #[cfg(not(all(feature = "metal-output-placement", target_os = "macos")))]
         let leased = false;
         #[cfg(all(feature = "metal-output-placement", target_os = "macos"))]
-        if let Some(device) = device_kv.as_ref().filter(|_| match runtime.prefix_retention {
-            PrefixRetention::Keep => true,
-            PrefixRetention::Discard => false,
-            PrefixRetention::Lease => !leased,
-        }) {
+        if let Some(device) = device_kv
+            .as_ref()
+            .filter(|_| match runtime.prefix_retention {
+                PrefixRetention::Keep => true,
+                PrefixRetention::Discard => false,
+                PrefixRetention::Lease => !leased,
+            })
+        {
             device.flush(&mut layer_caches, cached_len, positions_needed)?;
             seal_attention_layers(
                 &mut layer_caches,
@@ -7885,7 +6649,8 @@ not read this cache format; only the single-row decode kernel reads it from the 
             if leased {
                 let key = self.cache_key(serving_config, runtime, forced_draft_width);
                 // this loop holds no checkpoints; the caller owns the request's and attaches them
-                runtime.leased_slot = Some(device.into_slot(core::mem::take(&mut final_ids), key, Vec::new()));
+                runtime.leased_slot =
+                    Some(device.into_slot(core::mem::take(&mut final_ids), key, Vec::new()));
             } else if self.kv_buffer_source.is_none() {
                 runtime.keep_kv_buffers(device.into_buffers());
             }
@@ -8209,23 +6974,6 @@ not read this cache format; only the single-row decode kernel reads it from the 
                     roots.push(*even);
                     roots.push(*odd);
                     roots.push(*value);
-                }
-                #[cfg(all(
-                    feature = "metal",                    feature = "metal-output-placement",
-                    target_os = "macos"
-                ))]
-                if attn_fuse_parity_target_steps().contains(&_step) {
-                    run_attn_fuse_parity_probe(
-                        _step,
-                        &single_range.program,
-                        &symbols,
-                        &named_blocks,
-                        &roots,
-                        single_range.logits_root,
-                        &resident_names,
-                        &input_placements,
-                        runtime,
-                    )?;
                 }
                 #[cfg(feature = "instrument")]
                 let evaluate_started = read_ticks();
@@ -8706,14 +7454,13 @@ not read this cache format; only the single-row decode kernel reads it from the 
         // ids.len()` -- this is always a one-shot forward from an empty
         // cache over the WHOLE prompt (this method's own doc).
         let (cache_names, layer_row_widths) = self.declared_layer_cache_names_and_widths()?;
-        let layer_caches =
-            self.fresh_layer_caches(
-                &KvFormats::of(&serving_config),
-                &cache_names,
-                &layer_row_widths,
-                ids.len(),
-                0,
-            )?;
+        let layer_caches = self.fresh_layer_caches(
+            &KvFormats::of(&serving_config),
+            &cache_names,
+            &layer_row_widths,
+            ids.len(),
+            0,
+        )?;
         let mut kv_pad_scratch: Vec<KvPadScratch> = self
             .layer_roots
             .iter()
@@ -9125,10 +7872,7 @@ fn kv_leaves<'names>(
 /// The output set a padding probe binds against: the logits root and every layer's
 /// cache roots, which is what an ordinary step requests. A probe that binds a different
 /// set than the plan does is caught when the plan answers (`PaddedKvReadUnfused`).
-fn kv_padding_probe_roots(
-    logits_root: NodeId,
-    layer_roots: &[LayerCacheRoots],
-) -> Vec<NodeId> {
+fn kv_padding_probe_roots(logits_root: NodeId, layer_roots: &[LayerCacheRoots]) -> Vec<NodeId> {
     let cache_roots = layer_roots.iter().flat_map(|roots| match roots {
         LayerCacheRoots::Attention((even, odd, value)) => vec![*even, *odd, *value],
         LayerCacheRoots::DenseAttention((first, second, pass, value)) => {
@@ -9181,20 +7925,35 @@ fn host_kv_truncations(
     let mut carry = KvCarry::new();
     let pairs = layers
         .iter()
-        .map(|layer| RowPair { input: *layer, output: *layer, row_width: 1 })
+        .map(|layer| RowPair {
+            input: *layer,
+            output: *layer,
+            row_width: 1,
+        })
         .collect();
     carry.step(KvEvent::Select { pairs })?;
     for layer in layers {
-        carry.step(KvEvent::Resident { input: *layer, valid_rows: cached_rows, capacity_elements: u64::MAX })?;
+        carry.step(KvEvent::Resident {
+            input: *layer,
+            valid_rows: cached_rows,
+            capacity_elements: u64::MAX,
+        })?;
     }
     let extents = layers
         .iter()
-        .map(|layer| Extent { input: *layer, cached_rows: Some(cached_rows), extent_elements: 0 })
+        .map(|layer| Extent {
+            input: *layer,
+            cached_rows: Some(cached_rows),
+            extent_elements: 0,
+        })
         .collect();
     carry.step(KvEvent::StepBegan { extents })?;
     let appended = layers
         .iter()
-        .map(|layer| Appended { input: *layer, new_rows: appended_rows })
+        .map(|layer| Appended {
+            input: *layer,
+            new_rows: appended_rows,
+        })
         .collect();
     carry.step(KvEvent::RowsAppended { appended })?;
     carry.step(KvEvent::Accepted { kept: kept_rows })
@@ -9202,10 +7961,9 @@ fn host_kv_truncations(
 
 fn kv_leaves_share_inputs(carried: &[KvCarryLeaf], next: &[KvCarryLeaf]) -> bool {
     carried.len() == next.len()
-        && carried
-            .iter()
-            .zip(next)
-            .all(|(left, right)| (left.input, left.layer, left.field) == (right.input, right.layer, right.field))
+        && carried.iter().zip(next).all(|(left, right)| {
+            (left.input, left.layer, left.field) == (right.input, right.layer, right.field)
+        })
 }
 
 fn kv_field_format(state: &LayerCacheState, field: usize) -> Option<NumericFormat> {
@@ -9222,7 +7980,11 @@ fn kv_field_format(state: &LayerCacheState, field: usize) -> Option<NumericForma
     Some(*plane.format())
 }
 
-fn write_kv_field(state: &mut LayerCacheState, field: usize, values: &[f32]) -> Result<(), InteropError> {
+fn write_kv_field(
+    state: &mut LayerCacheState,
+    field: usize,
+    values: &[f32],
+) -> Result<(), InteropError> {
     let plane = match (state, field) {
         (LayerCacheState::Attention(cache), 0) => &mut cache.k_even,
         (LayerCacheState::Attention(cache), 1) => &mut cache.k_odd,
