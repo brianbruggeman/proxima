@@ -1,7 +1,7 @@
 use proxima_numeric::float_layout::FloatLayout;
 
 #[cfg(feature = "metal-grouped-gemm")]
-use super::dialect::Msl;
+use super::dialect::{Msl, push_gather_fault_check};
 use super::*;
 #[cfg(feature = "metal-grouped-gemm")]
 use crate::render;

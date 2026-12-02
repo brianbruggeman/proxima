@@ -1,4 +1,4 @@
-use super::dialect::Msl;
+use super::dialect::{Msl, push_cooperative_gather_fetch};
 use super::*;
 use crate::render::{self, HardwareScalar, dimension_is_outermost};
 

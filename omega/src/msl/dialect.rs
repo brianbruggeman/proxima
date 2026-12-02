@@ -14,10 +14,7 @@ use proxima_numeric::DType;
 use proxima_tensor::{BoundOp, BoundOpKind, BoundOperand, ReduceInit, ScalarOp};
 
 use super::layout_render::{SCALAR_SPELLINGS, WORD};
-use super::{
-    FULL_UNROLL, kernel_entry_with_bindings, operand_read, push_cooperative_gather_fetch,
-    push_gather_fetch,
-};
+use super::{FULL_UNROLL, kernel_entry_with_bindings, operand_read};
 use crate::epilogue::operand_aliases;
 use crate::lowering::{Codec, reduction_dims};
 use crate::render::{
@@ -494,4 +491,97 @@ pub(crate) fn simd_combine_fn(op: ScalarOp) -> Option<&'static str> {
         | ScalarOp::Equal
         | ScalarOp::Select => None,
     }
+}
+
+/// Emits the out-of-range check for one just-fetched, not-yet-clamped
+/// `fetched{operand_index}`: when it falls outside
+/// `[0, u.gather_extent[gather_slot])`, records it (plus one, so a slot
+/// left at zero unambiguously means "no fault") into that gathered
+/// operand's slot of the `fault` buffer via `atomic_fetch_max`. A negative
+/// fetched index is reported as `0` (mapped through `max(fetched, 0)`
+/// before the `+1`) rather than reinterpreting a negative `long` as a huge
+/// `uint` — this crate's sad-path tests only exercise the far-more-common
+/// too-large case, so that is the one case whose reported value round-trips
+/// exactly. `atomic_fetch_max` (not a plain write) is what makes this safe
+/// under concurrent threads without a CAS loop: whichever value "wins" the
+/// max is still a genuine fault, and the driver only needs to know that one
+/// occurred and at what value to build a `TensorError`.
+pub(super) fn push_gather_fault_check(
+    source: &mut String,
+    operand_index: usize,
+    gather_slot: usize,
+    indent: &str,
+) {
+    source.push_str(&format!(
+        "{indent}if (fetched{operand_index} < 0 || fetched{operand_index} >= u.gather_extent[{gather_slot}]) {{\n"
+    ));
+    source.push_str(&format!(
+        "{indent}    atomic_fetch_max_explicit(&fault[{gather_slot}], (uint)max(fetched{operand_index}, (long)0) + 1u, memory_order_relaxed);\n"
+    ));
+    source.push_str(&format!("{indent}}}\n"));
+}
+
+/// Emits the fetch for one gathered operand: reads its index from
+/// `gather_idx{slot}` at the same coordinate `coord_var` addresses every
+/// other buffer with, checks it against `[0, extent)` — recording a fault
+/// (see [`push_gather_fault_check`]) since a GPU kernel cannot return a
+/// `Result` the way `cpu::evaluate` does — then clamps it into `[0, extent)`
+/// regardless, so the read this value drives always lands in bounds even
+/// when a fault was just recorded, and adds the resulting offset into
+/// `offset_var`.
+pub(super) fn push_gather_fetch(
+    source: &mut String,
+    operand_index: usize,
+    gather_slot: usize,
+    rank: usize,
+    coord_var: &str,
+    offset_var: &str,
+) {
+    source.push_str(&format!(
+        "    long gather_off{operand_index} = u.gather_index_base[{gather_slot}];\n"
+    ));
+    for dim in 0..rank {
+        source.push_str(&format!(
+            "    gather_off{operand_index} += {coord_var}[{dim}] * u.gather_index_strides[{gather_slot}][{dim}];\n"
+        ));
+    }
+    source.push_str(&format!(
+        "    long fetched{operand_index} = (long)gather_idx{gather_slot}[gather_off{operand_index}];\n"
+    ));
+    push_gather_fault_check(source, operand_index, gather_slot, "    ");
+    source.push_str(&format!(
+        "    fetched{operand_index} = max((long)0, min(fetched{operand_index}, u.gather_extent[{gather_slot}] - 1));\n"
+    ));
+    source.push_str(&format!(
+        "    {offset_var} += fetched{operand_index} * u.gather_element_stride[{gather_slot}];\n"
+    ));
+}
+
+pub(super) fn push_cooperative_gather_fetch(
+    source: &mut String,
+    operand_index: usize,
+    gather_slot: usize,
+    rank: usize,
+    coord_var: &str,
+    offset_var: &str,
+) {
+    source.push_str(&format!(
+        "    long gather_off{operand_index} = u.gather_index_base[{gather_slot}];\n"
+    ));
+    for dim in 0..rank {
+        source.push_str(&format!(
+            "    gather_off{operand_index} += {coord_var}[{dim}] * u.gather_index_strides[{gather_slot}][{dim}];\n"
+        ));
+    }
+    source.push_str(&format!(
+        "    long fetched{operand_index} = (long)gather_idx{gather_slot}[gather_off{operand_index}];\n"
+    ));
+    source.push_str("    if (lane == 0u) {\n");
+    push_gather_fault_check(source, operand_index, gather_slot, "    ");
+    source.push_str(&format!(
+        "    }}\n    fetched{operand_index} = max((long)0, min(fetched{operand_index}, u.gather_extent[{gather_slot}] - 1));\n"
+    ));
+    source.push_str(&format!(
+        "    fetched{operand_index} = (long)simd_broadcast_first((uint)fetched{operand_index});\n    {offset_var} += fetched{operand_index} * u.gather_element_stride[{gather_slot}];\n"
+    ));
 }
