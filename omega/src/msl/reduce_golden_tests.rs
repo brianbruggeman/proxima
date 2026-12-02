@@ -5,7 +5,7 @@
 //! pinned: `render::scan` is the one scan body CUDA and WGSL pin, and the `metal_scan_parity` test
 //! holds it to the CPU oracle's carried accumulator.
 
-use proxima_numeric::{DType, NumericFormat, NumericPolicy};
+use proxima_numeric::{NumericFormat, NumericPolicy};
 use proxima_tensor::{BoundOp, ScalarOp};
 
 use super::elementwise_golden_tests::narrow_tanh_op;
@@ -271,9 +271,10 @@ fn metal_reduce_kernel_text_is_pinned_for_rank_one_packed_flat_block_cooperative
     );
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(all(feature = "metal", target_os = "macos"))]
 #[test]
 fn the_narrow_accumulator_cooperative_max_matches_the_cpu_on_the_device() {
+    use proxima_numeric::DType;
     use proxima_tensor::test_support::Lcg;
     use proxima_tensor::{
         Extent, IndexMap, Keep, NodeId, Op, QuantizedBlock, Reduce, ReduceInit, append, evaluate,
