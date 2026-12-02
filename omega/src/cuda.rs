@@ -69,7 +69,8 @@ use proxima_tensor::{
 };
 
 use crate::backend::cuda::dialect::{
-    Cuda, fold_init_tokens, push_kernel_entry, scalar_op_expr, shuffle_combine,
+    Cuda, fold_init_tokens, push_gather_fault_check, push_kernel_entry, scalar_op_expr,
+    shuffle_combine,
 };
 use crate::cuda_cached_attention::{
     cached_attention_entry_name, cached_attention_runtime_bounds, render_cached_attention_cuda,
@@ -2584,58 +2585,6 @@ fn push_gather_uniform_fields(
         "    {word_c} gather_element_stride[{gather_count}];\n"
     ));
     source.push_str(&format!("    {word_c} gather_extent[{gather_count}];\n"));
-}
-
-/// Emits the out-of-range check for one just-fetched, not-yet-clamped
-/// `fetched{operand_index}`: when it falls outside
-/// `[0, u.gather_extent[gather_slot])`, sets that gathered operand's `fault`
-/// flag via `atomicExch`. The nonzero payload records the offending signed
-/// index (the driver decodes the bits after synchronization), which is
-/// required to distinguish malformed index data from a uniform-layout bug.
-/// Multiple concurrent faults are diagnostic-only: any one recorded index is
-/// sufficient to prove the bounds violation, while the zero sentinel means
-/// no lane reported a fault.
-fn push_gather_fault_check(
-    source: &mut String,
-    operand_index: usize,
-    gather_slot: usize,
-    indent: &str,
-) {
-    source.push_str(&format!(
-        "{indent}if (fetched{operand_index} < 0 || fetched{operand_index} >= u.gather_extent[{gather_slot}]) {{\n"
-    ));
-    source.push_str(&format!(
-        "{indent}    atomicExch(&fault[{gather_slot}], (unsigned int)fetched{operand_index});\n"
-    ));
-    source.push_str(&format!("{indent}}}\n"));
-}
-
-pub(crate) fn push_gather_fetch(
-    source: &mut String,
-    operand_index: usize,
-    gather_slot: usize,
-    rank: usize,
-    coord_var: &str,
-    offset_var: &str,
-) {
-    source.push_str(&format!(
-        "    long long gather_off{operand_index} = u.gather_index_base[{gather_slot}];\n"
-    ));
-    for dim in 0..rank {
-        source.push_str(&format!(
-            "    gather_off{operand_index} += {coord_var}[{dim}] * u.gather_index_strides[{gather_slot}][{dim}];\n"
-        ));
-    }
-    source.push_str(&format!(
-        "    long long fetched{operand_index} = (long long)gather_idx{gather_slot}[gather_off{operand_index}];\n"
-    ));
-    push_gather_fault_check(source, operand_index, gather_slot, "    ");
-    source.push_str(&format!(
-        "    fetched{operand_index} = max((long long)0, min(fetched{operand_index}, u.gather_extent[{gather_slot}] - 1));\n"
-    ));
-    source.push_str(&format!(
-        "    {offset_var} += fetched{operand_index} * u.gather_element_stride[{gather_slot}];\n"
-    ));
 }
 
 /// Once-per-output gather fetch for a reduction-invariant gathered operand:

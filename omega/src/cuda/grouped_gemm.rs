@@ -16,6 +16,7 @@ use proxima_tensor::{BoundOp, BoundOpKind, ContractionForm, Executes, product_co
 use super::mma_gemm::{GEMM_THREADS, MmaGemm, gemm_tiles, mma_gemm_plan_for};
 use super::target::Target;
 use super::{Codec, CudaGridSpec, CudaKernel, EmitError, gather_slots};
+use crate::backend::cuda::dialect::push_gather_fault_check;
 use crate::lowering::Binding;
 use crate::lowering::weight_slot;
 use crate::route_compaction::{
@@ -141,7 +142,7 @@ pub(super) fn prepass_source(resolved: &BoundOp, plan: &GroupedGemm, entry: &str
 }
 
 fn push_fault(source: &mut String, weight: usize, slot: usize) {
-    super::push_gather_fault_check(source, weight, slot, "                ");
+    push_gather_fault_check(source, weight, slot, "                ");
 }
 
 /// Words of the compaction buffer the host binds after the kernel's own bindings.

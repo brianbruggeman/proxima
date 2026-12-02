@@ -12,10 +12,9 @@ use super::block_quantize::consumer_missing;
 use super::target::Target;
 use super::int8_gemm::{activation_block_offset, activation_code_offset, activation_code_words, activation_scale_offset};
 use super::{
-    Codec, CudaGridSpec, CudaKernel, EmitError, WARP_SIZE, gather_slots, push_gather_fault_check,
-    reduction_dims,
+    Codec, CudaGridSpec, CudaKernel, EmitError, WARP_SIZE, gather_slots, reduction_dims,
 };
-use crate::backend::cuda::dialect::Cuda;
+use crate::backend::cuda::dialect::{Cuda, push_gather_fault_check};
 use crate::lowering::{Binding, reduced_run_is_contiguous};
 use crate::render;
 

@@ -14,7 +14,7 @@ use proxima_numeric::DType;
 use proxima_tensor::{BoundOp, BoundOpKind, ReduceInit, ScalarOp};
 
 use crate::cuda::target::Target;
-use crate::cuda::{card_c_integer, operand_read, push_gather_fetch, push_packed_matmul_offset};
+use crate::cuda::{card_c_integer, operand_read, push_packed_matmul_offset};
 use crate::lowering::Codec;
 use crate::msl::dialect::Msl;
 use crate::msl::layout_render::SCALAR_SPELLINGS;
@@ -527,4 +527,56 @@ pub(crate) fn push_kernel_entry<Spelled: AsRef<str>>(
     source.push_str("    const Uniforms u = *u_ptr;\n");
     source.push_str(&target.entry_wave_guard());
     source.push_str("    long long gid = (long long)blockIdx.x * (long long)blockDim.x + (long long)threadIdx.x;\n");
+}
+
+/// Emits the out-of-range check for one just-fetched, not-yet-clamped
+/// `fetched{operand_index}`: when it falls outside
+/// `[0, u.gather_extent[gather_slot])`, sets that gathered operand's `fault`
+/// flag via `atomicExch`. The nonzero payload records the offending signed
+/// index (the driver decodes the bits after synchronization), which is
+/// required to distinguish malformed index data from a uniform-layout bug.
+/// Multiple concurrent faults are diagnostic-only: any one recorded index is
+/// sufficient to prove the bounds violation, while the zero sentinel means
+/// no lane reported a fault.
+pub(crate) fn push_gather_fault_check(
+    source: &mut String,
+    operand_index: usize,
+    gather_slot: usize,
+    indent: &str,
+) {
+    source.push_str(&format!(
+        "{indent}if (fetched{operand_index} < 0 || fetched{operand_index} >= u.gather_extent[{gather_slot}]) {{\n"
+    ));
+    source.push_str(&format!(
+        "{indent}    atomicExch(&fault[{gather_slot}], (unsigned int)fetched{operand_index});\n"
+    ));
+    source.push_str(&format!("{indent}}}\n"));
+}
+
+fn push_gather_fetch(
+    source: &mut String,
+    operand_index: usize,
+    gather_slot: usize,
+    rank: usize,
+    coord_var: &str,
+    offset_var: &str,
+) {
+    source.push_str(&format!(
+        "    long long gather_off{operand_index} = u.gather_index_base[{gather_slot}];\n"
+    ));
+    for dim in 0..rank {
+        source.push_str(&format!(
+            "    gather_off{operand_index} += {coord_var}[{dim}] * u.gather_index_strides[{gather_slot}][{dim}];\n"
+        ));
+    }
+    source.push_str(&format!(
+        "    long long fetched{operand_index} = (long long)gather_idx{gather_slot}[gather_off{operand_index}];\n"
+    ));
+    push_gather_fault_check(source, operand_index, gather_slot, "    ");
+    source.push_str(&format!(
+        "    fetched{operand_index} = max((long long)0, min(fetched{operand_index}, u.gather_extent[{gather_slot}] - 1));\n"
+    ));
+    source.push_str(&format!(
+        "    {offset_var} += fetched{operand_index} * u.gather_element_stride[{gather_slot}];\n"
+    ));
 }
