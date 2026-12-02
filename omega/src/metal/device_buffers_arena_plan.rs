@@ -2491,7 +2491,8 @@ impl Plan {
         if symbols.first() != self.bound_symbols.first() {
             return super::refit_rows::refit_rows(self, symbols);
         }
-        let next_shapes = shapes_at(&self.program, symbols, self.rebind.shapes_template.as_ref())?;
+        super::refit_rows::ensure_shapes_template(self);
+        let next_shapes = shapes_at(&self.program, symbols, self.rebind.shapes_template())?;
         let Some(patches) = refit_cached_attention_rows(
             &self.prepared.resolved,
             &self.program,

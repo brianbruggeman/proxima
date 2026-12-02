@@ -135,7 +135,7 @@ pub(crate) fn plan_configured_lowered(
             placed_input_nodes: placed_input_nodes.to_vec(),
             diagnostics: config.metal_diagnostics.clone(),
             facts,
-            shapes_template: None,
+            learned_shapes: None,
         },
     );
     let has_dense_bf16_candidate = plan.prepared.resolved.iter().any(|bound| {

@@ -306,16 +306,30 @@ fn a_named_metal_plan_binds_cached_attention_fused_and_refits_across_a_cached_le
 
 #[cfg(feature = "instrument")]
 #[test]
-fn a_rows_refit_infers_no_shapes_once_the_plan_learned_its_template() {
+fn a_plan_infers_once_at_build_its_first_row_refit_learns_the_template_and_later_refits_infer_nothing() {
+    let (program, output) = projection_program();
+    let infers = &proxima_tensor::instrument::SHAPE_INFER_CALLS;
+
+    let (mut plan, built) = infers.scoped(|| plan_at(&program, output, BUILD_ROWS));
+    let (first, learned) = infers.scoped(|| refit_rows(&mut plan, &[487]).expect("the first refit resolves"));
+    let (second, later) = infers.scoped(|| refit_rows(&mut plan, &[300]).expect("the second refit resolves"));
+
+    assert_eq!(built, 1, "a plan build infers once, the entry's own inference");
+    assert!(first && second, "487 and 300 rows are in the wide class and fit the 512-row arena");
+    assert_eq!(learned, 4, "the first refit infers the build point, two row counts and the joint point");
+    assert_eq!(later, 0, "the second refit takes its shapes and its row binds from the learned template");
+}
+
+#[cfg(feature = "instrument")]
+#[test]
+fn a_primed_plan_infers_nothing_at_its_first_row_refit() {
     let (program, output) = projection_program();
     let mut plan = plan_at(&program, output, BUILD_ROWS);
+    assert!(plan.prime_row_template(&[BUILD_ROWS]).expect("priming binds"));
 
     let (refitted, inferred) = proxima_tensor::instrument::SHAPE_INFER_CALLS
         .scoped(|| refit_rows(&mut plan, &[487]).expect("the refit resolves"));
 
     assert!(refitted, "487 rows are in the wide class and fit the 512-row arena");
-    assert_eq!(
-        inferred, 0,
-        "the plan's shapes template covers 487 rows, and its row binds take it too"
-    );
+    assert_eq!(inferred, 0, "priming paid the shapes inferences, so the first refit pays none");
 }

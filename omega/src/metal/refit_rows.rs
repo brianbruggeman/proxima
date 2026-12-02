@@ -19,10 +19,14 @@ pub(super) fn refit_rows(plan: &mut Plan, symbols: &[u64]) -> Result<bool, Metal
     let Some(rows) = symbols.first().copied() else {
         return Ok(false);
     };
-    if !admits_rows(plan, symbols, rows) || !learn_template(plan, symbols, rows)? {
+    if !admits_rows(plan, symbols, rows) {
         return Ok(false);
     }
-    let next_shapes = shapes_at(&plan.program, symbols, plan.rebind.shapes_template.as_ref())?;
+    ensure_shapes_template(plan);
+    if !learn_template(plan, symbols, rows)? {
+        return Ok(false);
+    }
+    let next_shapes = shapes_at(&plan.program, symbols, plan.rebind.shapes_template())?;
     let mut next = plan.prepared.resolved.clone();
     let Some(attention) = apply_template(plan, rows, &mut next) else {
         return Ok(false);
@@ -48,6 +52,15 @@ pub(super) fn refit_rows(plan: &mut Plan, symbols: &[u64]) -> Result<bool, Metal
     }
     plan.bound_symbols = symbols.to_vec();
     Ok(true)
+}
+
+/// Learns the plan's shapes template at the symbols it is bound to, once: the first refit pays
+/// the inferences, every later refit and the row binds that learn the row template reuse it.
+pub(super) fn ensure_shapes_template(plan: &mut Plan) {
+    if plan.rebind.learned_shapes.is_none() {
+        plan.rebind.learned_shapes =
+            Some(learn_shapes_template(&plan.program, &plan.bound_symbols));
+    }
 }
 
 fn bound_rows(plan: &Plan) -> u64 {
@@ -142,12 +155,13 @@ fn probe_rows(bound: u64, capacity: u64) -> Option<u64> {
 ///
 /// # Errors
 /// Binding failing at a probe row count; the plan is unchanged on `Err`.
-pub(super) fn prime_row_template(plan: &Plan, symbols: &[u64]) -> Result<bool, MetalError> {
+pub(super) fn prime_row_template(plan: &mut Plan, symbols: &[u64]) -> Result<bool, MetalError> {
     let Some(probe) = probe_rows(bound_rows(plan), plan.row_capacity.get()) else {
         return Ok(false);
     };
     if !admits_rows(plan, symbols, probe) {
         return Ok(false);
     }
+    ensure_shapes_template(plan);
     learn_template(plan, symbols, probe)
 }

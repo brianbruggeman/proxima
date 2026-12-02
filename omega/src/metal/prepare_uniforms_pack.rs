@@ -117,7 +117,7 @@ fn prepare_bound(
             outputs,
             &bind_config,
             &context.facts,
-            context.shapes_template.as_ref(),
+            context.shapes_template(),
             |_| Ok(()),
         )
         .map_err(|error| bind_refusal(error, &formats))?
@@ -1931,9 +1931,17 @@ pub(crate) struct RebindContext {
     pub(crate) diagnostics: MetalDiagnostics,
     /// The facts the plan was bound and lowered under; every rebind and refit reads these, never the ambient grant.
     pub(crate) facts: proxima_tensor::Executes,
-    /// The extents of every node as a line in the symbols, learned once when the plan was built, so a
-    /// refit takes its shapes from it and infers nothing it covers.
-    pub(crate) shapes_template: Option<SymbolsTemplate>,
+    /// The extents of every node as a line in the symbols, learned once at the plan's first refit:
+    /// `None` until then, `Some(None)` once the extents were proven not affine, so that proof is
+    /// paid once. A plan that never refits never pays for it.
+    pub(crate) learned_shapes: Option<Option<SymbolsTemplate>>,
+}
+
+impl RebindContext {
+    /// The learned shapes template, when the plan has learned one.
+    pub(crate) fn shapes_template(&self) -> Option<&SymbolsTemplate> {
+        self.learned_shapes.as_ref().and_then(Option::as_ref)
+    }
 }
 
 /// [`prepare_bound`] at `symbols` over the packed operands `previous` already attributed,
