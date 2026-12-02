@@ -2939,12 +2939,14 @@ pub(super) fn push_cooperative_reduce_body(
                 "            scratch[{index}] = in{index}[base{index} + (long)(block_start + (int)slot + j) * stride{index}];\n"
             ));
             }
-            let value_expr = push_body_steps(
+            let value_expr = render::body_steps(
+                &Msl,
                 source,
                 resolved.element_body(),
                 "            ",
                 element_type,
-            );
+            )
+            .map_err(|refusal| EmitError::MslLayoutRefused { refusal })?;
             source.push_str(&format!(
                 "            {element_type} value = {value_expr};\n"
             ));
@@ -3010,7 +3012,7 @@ pub(super) fn push_cooperative_reduce_body(
                 u64::from(unroll),
                 element_type,
                 operand_count,
-            );
+            )?;
         } else {
             let lanes = u32::try_from(width).map_err(|_| EmitError::GridExceedsThreadIndex {
                 node: resolved.node,
@@ -3096,7 +3098,14 @@ pub(super) fn push_cooperative_reduce_body(
             operand_read(quantized, index, &format!("off{index}"), codec)
         ));
     }
-    let value_expr = push_body_steps(source, resolved.element_body(), "        ", element_type);
+    let value_expr = render::body_steps(
+        &Msl,
+        source,
+        resolved.element_body(),
+        "        ",
+        element_type,
+    )
+    .map_err(|refusal| EmitError::MslLayoutRefused { refusal })?;
     source.push_str(&format!("        {element_type} value = {value_expr};\n"));
     let combine_expr = scalar_op_expr(reduce_op, &["accumulator", "value"]);
     source.push_str(&format!(
@@ -3495,7 +3504,7 @@ fn push_batched_accumulate_loop(
     unroll: u64,
     element_type: &str,
     operand_count: usize,
-) {
+) -> Result<(), EmitError> {
     let operand_slots = operand_count.max(1);
     source.push_str("    int total_r = (int)u.reduction_total;\n");
     source.push_str(&format!(
@@ -3537,12 +3546,14 @@ fn push_batched_accumulate_loop(
             "                scratch[{index}] = batch[slot][{index}];\n"
         ));
     }
-    let value_expr = push_body_steps(
+    let value_expr = render::body_steps(
+        &Msl,
         source,
         resolved.element_body(),
         "                ",
         element_type,
-    );
+    )
+    .map_err(|refusal| EmitError::MslLayoutRefused { refusal })?;
     source.push_str(&format!(
         "                {element_type} value = {value_expr};\n"
     ));
@@ -3559,6 +3570,7 @@ fn push_batched_accumulate_loop(
         ));
     }
     source.push_str("    }\n");
+    Ok(())
 }
 
 /// The slots per lane [`push_broadcast_epilogue_preload`] and

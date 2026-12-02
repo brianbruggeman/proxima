@@ -1,4 +1,6 @@
+use super::dialect::Msl;
 use super::*;
+use crate::render;
 use proxima_tensor::Executes;
 
 /// the float-only scale-deferred shape the K-quant pair-dot bodies need; shared by the emitter and
@@ -538,12 +540,14 @@ pub(super) fn push_packed_row_blocked_body(
                         "                scratch[{weight}] = q2k_element(blk, slot + (uint)e);\n"
                     ));
                     source.push_str(&format!("                scratch[{other}] = acts[e];\n"));
-                    let value_expr = push_body_steps(
+                    let value_expr = render::body_steps(
+                        &Msl,
                         source,
                         resolved.element_body(),
                         "                ",
                         element_type,
-                    );
+                    )
+                    .map_err(|refusal| EmitError::MslLayoutRefused { refusal })?;
                     source.push_str(&format!(
                         "                {element_type} value = {value_expr};\n"
                     ));
@@ -582,12 +586,14 @@ pub(super) fn push_packed_row_blocked_body(
                         "                scratch[{weight}] = q3k_element(blk, slot + (uint)e);\n"
                     ));
                     source.push_str(&format!("                scratch[{other}] = acts[e];\n"));
-                    let value_expr = push_body_steps(
+                    let value_expr = render::body_steps(
+                        &Msl,
                         source,
                         resolved.element_body(),
                         "                ",
                         element_type,
-                    );
+                    )
+                    .map_err(|refusal| EmitError::MslLayoutRefused { refusal })?;
                     source.push_str(&format!(
                         "                {element_type} value = {value_expr};\n"
                     ));
@@ -654,12 +660,14 @@ pub(super) fn push_packed_row_blocked_body(
                         source.push_str(&format!(
                             "                    scratch[{other}] = acts[c * {run} + j];\n"
                         ));
-                        let value_expr = push_body_steps(
+                        let value_expr = render::body_steps(
+                            &Msl,
                             source,
                             resolved.element_body(),
                             "                    ",
                             element_type,
-                        );
+                        )
+                        .map_err(|refusal| EmitError::MslLayoutRefused { refusal })?;
                         source.push_str(&format!(
                             "                    {element_type} value = {value_expr};\n"
                         ));
@@ -703,12 +711,14 @@ pub(super) fn push_packed_row_blocked_body(
                         "                scratch[{weight}] = q5k_value(blk, slot + (uint)e, hdr);\n"
                     ));
                     source.push_str(&format!("                scratch[{other}] = acts[e];\n"));
-                    let value_expr = push_body_steps(
+                    let value_expr = render::body_steps(
+                        &Msl,
                         source,
                         resolved.element_body(),
                         "                ",
                         element_type,
-                    );
+                    )
+                    .map_err(|refusal| EmitError::MslLayoutRefused { refusal })?;
                     source.push_str(&format!(
                         "                {element_type} value = {value_expr};\n"
                     ));
@@ -747,12 +757,14 @@ pub(super) fn push_packed_row_blocked_body(
                         "                scratch[{weight}] = q6k_value(blk, slot + (uint)e, hdr);\n"
                     ));
                     source.push_str(&format!("                scratch[{other}] = acts[e];\n"));
-                    let value_expr = push_body_steps(
+                    let value_expr = render::body_steps(
+                        &Msl,
                         source,
                         resolved.element_body(),
                         "                ",
                         element_type,
-                    );
+                    )
+                    .map_err(|refusal| EmitError::MslLayoutRefused { refusal })?;
                     source.push_str(&format!(
                         "                {element_type} value = {value_expr};\n"
                     ));
@@ -774,12 +786,14 @@ pub(super) fn push_packed_row_blocked_body(
                         "                scratch[{weight}] = q8_0_super_element(blk, slot + (uint)e);\n"
                     ));
                     source.push_str(&format!("                scratch[{other}] = acts[e];\n"));
-                    let value_expr = push_body_steps(
+                    let value_expr = render::body_steps(
+                        &Msl,
                         source,
                         resolved.element_body(),
                         "                ",
                         element_type,
-                    );
+                    )
+                    .map_err(|refusal| EmitError::MslLayoutRefused { refusal })?;
                     source.push_str(&format!(
                         "                {element_type} value = {value_expr};\n"
                     ));
@@ -831,12 +845,14 @@ pub(super) fn push_packed_row_blocked_body(
                         "                scratch[{weight}] = q4_0_super_element(blk, slot + (uint)e);\n"
                     ));
                     source.push_str(&format!("                scratch[{other}] = acts[e];\n"));
-                    let value_expr = push_body_steps(
+                    let value_expr = render::body_steps(
+                        &Msl,
                         source,
                         resolved.element_body(),
                         "                ",
                         element_type,
-                    );
+                    )
+                    .map_err(|refusal| EmitError::MslLayoutRefused { refusal })?;
                     source.push_str(&format!(
                         "                {element_type} value = {value_expr};\n"
                     ));
@@ -859,7 +875,7 @@ pub(super) fn push_packed_row_blocked_body(
                     block,
                     element_type,
                     "scaled_e3m2_super_element",
-                ),
+                )?,
                 Codec::Q5_1 => {
                     return Err(EmitError::NonKQuantCodec {
                         node: resolved.node,
@@ -1325,7 +1341,7 @@ fn push_super_element_fallback(
     block: &PackedRowBlock,
     element_type: &str,
     element_fn: &str,
-) {
+) -> Result<(), EmitError> {
     let (weight, other) = (block.weight, block.other);
     let elements = codec_block_elements(block.codec);
     let scratch_len = resolved.operands().len().max(1);
@@ -1339,18 +1355,21 @@ fn push_super_element_fallback(
         "                scratch[{weight}] = {element_fn}(blk, slot + (uint)e);\n"
     ));
     source.push_str(&format!("                scratch[{other}] = acts[e];\n"));
-    let value_expr = push_body_steps(
+    let value_expr = render::body_steps(
+        &Msl,
         source,
         resolved.element_body(),
         "                ",
         element_type,
-    );
+    )
+    .map_err(|refusal| EmitError::MslLayoutRefused { refusal })?;
     source.push_str(&format!(
         "                {element_type} value = {value_expr};\n"
     ));
     let combine_expr = scalar_op_expr(reduce_op, &["sumf[q]", "value"]);
     source.push_str(&format!("                sumf[q] = {combine_expr};\n"));
     source.push_str("            }\n");
+    Ok(())
 }
 
 #[cfg(test)]

@@ -11,12 +11,12 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 use proxima_numeric::DType;
-use proxima_tensor::{BoundOp, BoundOpKind, BoundOperand, ComposedBody, ReduceInit, ScalarOp};
+use proxima_tensor::{BoundOp, BoundOpKind, BoundOperand, ReduceInit, ScalarOp};
 
 use super::layout_render::{SCALAR_SPELLINGS, WORD};
 use super::{
-    FULL_UNROLL, kernel_entry_with_bindings, operand_aliases, operand_read, push_body_steps,
-    push_cooperative_gather_fetch, push_epilogue_body_steps, push_gather_fetch,
+    FULL_UNROLL, kernel_entry_with_bindings, operand_aliases, operand_read,
+    push_cooperative_gather_fetch, push_gather_fetch,
 };
 use crate::lowering::{Codec, reduction_dims};
 use crate::render::{
@@ -217,26 +217,6 @@ impl Dialect for Msl {
     ) -> Option<String> {
         let codec = quantized.get(index).copied().flatten();
         Some(operand_read(quantized, index, offset, codec))
-    }
-
-    fn body_steps(
-        &self,
-        source: &mut String,
-        body: &ComposedBody,
-        indent: &str,
-        element_type: &str,
-    ) -> Option<String> {
-        Some(push_body_steps(source, body, indent, element_type))
-    }
-
-    fn epilogue_steps(
-        &self,
-        source: &mut String,
-        body: &ComposedBody,
-        indent: &str,
-        element_type: &str,
-    ) -> Option<String> {
-        Some(push_epilogue_body_steps(source, body, indent, element_type))
     }
 
     fn epilogue_aliases(&self, operands: &[BoundOperand]) -> Vec<usize> {

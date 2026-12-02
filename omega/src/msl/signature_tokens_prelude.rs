@@ -641,31 +641,6 @@ pub(super) fn entry_name_with_schedule(
     }
 }
 
-/// Emits one `float step{n} = ...;` declaration per [`ComposedBody`] step,
-/// each reading `scratch[i]` for an `Operand` arg or an earlier `step{k}`
-/// for a `Step` arg — the MSL counterpart of `cpu::apply_body`'s scratch
-/// walk. Returns the C expression for the body's own result (its last
-/// step), which a caller splices directly into whatever it does with the
-/// value (`out[gid] = ...` for elementwise, `float value = ...` for a
-/// reduce/scan step).
-pub(super) fn push_body_steps(
-    source: &mut String,
-    body: &ComposedBody,
-    indent: &str,
-    element_type: &str,
-) -> String {
-    crate::epilogue::declare_steps(
-        source,
-        body,
-        "scratch",
-        "step",
-        scalar_op_expr,
-        |source, index, expr| {
-            source.push_str(&format!("{indent}{element_type} step{index} = {expr};\n"));
-        },
-    )
-}
-
 /// The kernel signature that, when `threadgroup_threads`, also binds `stage_tid` and
 /// `stage_threads`: the thread's index in its threadgroup and the threadgroup's thread count,
 /// which a copy into threadgroup memory strides by.

@@ -383,33 +383,6 @@ pub(super) fn epilogue_operand_is_loop_invariant(
     })
 }
 
-/// [`push_body_steps`]'s counterpart for [`BoundOpKind::Reduce::
-/// epilogue_body`]: identical step-emission shape over the same
-/// [`scalar_op_expr`] table, reading `epi_scratch[i]`/`epi_step{k}` instead
-/// of `push_body_steps`'s `scratch[i]`/`step{k}` -- the epilogue's operand
-/// table is a SEPARATE array from the fold's own per-step `scratch`
-/// (`render::reduce_epilogue_write`'s own doc), so the two never share a slot
-/// even when a real operand index collides.
-pub(super) fn push_epilogue_body_steps(
-    source: &mut String,
-    body: &ComposedBody,
-    indent: &str,
-    element_type: &str,
-) -> String {
-    crate::epilogue::declare_steps(
-        source,
-        body,
-        "epi_scratch",
-        "epi_step",
-        scalar_op_expr,
-        |source, index, expr| {
-            source.push_str(&format!(
-                "{indent}{element_type} epi_step{index} = {expr};\n"
-            ));
-        },
-    )
-}
-
 /// The reduction walked in index order by one thread: `accumulator` starts at
 /// the op's real `ReduceInit` and each element folds in after the previous
 /// one, the order [`proxima_tensor::cpu::evaluate`] folds in. A
@@ -1008,7 +981,7 @@ pub(super) fn push_packed_row_multi_row_body(
             element_type,
             operand_count,
             metal,
-        );
+        )?;
     } else if fast_q6k {
         let other_stride_is_one = resolved.operands()[other].1.stride(reduce_dim as u16) == 1;
         let layout = block
@@ -1053,7 +1026,7 @@ pub(super) fn push_packed_row_multi_row_body(
             quantized[other],
             index32_active,
             metal,
-        );
+        )?;
     } else {
         // `k`'s own declared type: `uint` under index32 (composes with the
         // plain generic arm, not only with unroll) so `weight_base[q] + k`
@@ -1122,12 +1095,14 @@ pub(super) fn push_packed_row_multi_row_body(
                 quantized[other]
             )
         ));
-        let value_expr = push_body_steps(
+        let value_expr = render::body_steps(
+            &Msl,
             source,
             resolved.element_body(),
             "                ",
             element_type,
-        );
+        )
+        .map_err(|refusal| EmitError::MslLayoutRefused { refusal })?;
         source.push_str(&format!(
             "                {element_type} value = {value_expr};\n"
         ));
@@ -1472,7 +1447,7 @@ pub(super) fn push_packed_row_multi_row_q4_0_body(
     element_type: &str,
     operand_count: usize,
     metal: &MetalOnlyExtras,
-) {
+) -> Result<(), EmitError> {
     let reduction_bound = packed_row_reduction_bound_token(metal);
     source.push_str(&format!(
         "    for (long k = (long)lane; k < {reduction_bound}; k += 32L) {{\n"
@@ -1511,12 +1486,14 @@ pub(super) fn push_packed_row_multi_row_q4_0_body(
         "                scratch[{other}] = {};\n",
         operand_read(&[], other, "(other_base[s] + k * other_stride)", None)
     ));
-    let value_expr = push_body_steps(
+    let value_expr = render::body_steps(
+        &Msl,
         source,
         resolved.element_body(),
         "                ",
         element_type,
-    );
+    )
+    .map_err(|refusal| EmitError::MslLayoutRefused { refusal })?;
     source.push_str(&format!(
         "                {element_type} value = {value_expr};\n"
     ));
@@ -1525,6 +1502,7 @@ pub(super) fn push_packed_row_multi_row_q4_0_body(
     source.push_str("            }\n");
     source.push_str("        }\n");
     source.push_str("    }\n");
+    Ok(())
 }
 
 /// [`push_packed_row_multi_row_body`]'s generic (`else`) arm, gated by
@@ -1551,7 +1529,7 @@ pub(super) fn push_packed_row_multi_row_unroll_body(
     other_codec: Option<Codec>,
     index32_active: bool,
     metal: &MetalOnlyExtras,
-) {
+) -> Result<(), EmitError> {
     // Same `k`-type branch as the generic (non-unrolled) arm --
     // `multi_row_index32_active`'s own doc for why only `k` and
     // `weight_base` change.
@@ -1605,12 +1583,14 @@ pub(super) fn push_packed_row_multi_row_unroll_body(
                     other_codec
                 )
             ));
-            let value_expr = push_body_steps(
+            let value_expr = render::body_steps(
+                &Msl,
                 source,
                 resolved.element_body(),
                 "                ",
                 element_type,
-            );
+            )
+            .map_err(|refusal| EmitError::MslLayoutRefused { refusal })?;
             source.push_str(&format!(
                 "                {element_type} value = {value_expr};\n"
             ));
@@ -1622,6 +1602,7 @@ pub(super) fn push_packed_row_multi_row_unroll_body(
         source.push_str("        }\n");
     }
     source.push_str("    }\n");
+    Ok(())
 }
 
 /// The sole output axis whose bound extent is `> 1`, when every OTHER
