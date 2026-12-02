@@ -73,6 +73,40 @@ fn metal_reduce_kernel_text_is_pinned_for_tree_fold() {
 }
 
 #[test]
+fn metal_reduce_kernel_text_is_pinned_for_tree_fold_max() {
+    let dtype = elementwise_tanh_op(1).dtype;
+    let bound = last_axis_reduce(dtype, ROWS, WIDE_FOLD, ScalarOp::Maximum);
+    assert!(
+        folds_as_tree(&bound, NumericPolicy::llama_relaxed()),
+        "the case pins the cooperative form"
+    );
+    let source = pin("tree_fold_max", &bound, NumericPolicy::llama_relaxed());
+    assert!(source.contains("-INFINITY"), "the seed is the max identity");
+}
+
+#[test]
+fn metal_reduce_kernel_text_is_pinned_for_tree_fold_min() {
+    let dtype = elementwise_tanh_op(1).dtype;
+    let bound = last_axis_reduce(dtype, ROWS, WIDE_FOLD, ScalarOp::Minimum);
+    assert!(
+        folds_as_tree(&bound, NumericPolicy::llama_relaxed()),
+        "the case pins the cooperative form"
+    );
+    pin("tree_fold_min", &bound, NumericPolicy::llama_relaxed());
+}
+
+#[test]
+fn metal_reduce_kernel_text_is_pinned_for_tree_fold_product() {
+    let dtype = elementwise_tanh_op(1).dtype;
+    let bound = last_axis_reduce(dtype, ROWS, WIDE_FOLD, ScalarOp::Multiply);
+    assert!(
+        folds_as_tree(&bound, NumericPolicy::llama_relaxed()),
+        "the case pins the cooperative form"
+    );
+    pin("tree_fold_product", &bound, NumericPolicy::llama_relaxed());
+}
+
+#[test]
 fn metal_reduce_kernel_text_is_pinned_for_dense_product_reduce() {
     let dtype = elementwise_tanh_op(1).dtype;
     let bound = dense_product_reduce(dtype, ROWS, SMALL_FOLD, 3);
