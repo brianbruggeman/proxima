@@ -4,12 +4,12 @@ use alloc::string::{String, ToString};
 use proxima_tensor::{BoundOp, BoundOpKind, Keep};
 
 use super::{
-    Codec, EmitError, Target, WARP_SIZE, chunk_admits, chunk_array_name,
-    cooperative_identity_token, flat_packed_rows, fold_init_tokens, gather_count, operand_read,
-    push_body_steps, push_chunk_decode, push_packed_matmul_offset, push_reduction_coord_carry,
-    push_reduction_coord_decompose, reduction_dims, scalar_op_expr, shuffle_combine_expr,
+    Codec, EmitError, Target, WARP_SIZE, chunk_admits, chunk_array_name, cooperative_identity,
+    flat_packed_rows, gather_count, operand_read, push_body_steps, push_chunk_decode,
+    push_packed_matmul_offset, push_reduction_coord_carry, push_reduction_coord_decompose,
+    reduction_dims, shuffle_combine_expr,
 };
-use crate::backend::cuda::dialect::Cuda;
+use crate::backend::cuda::dialect::{Cuda, fold_init_tokens, scalar_op_expr};
 use crate::render;
 
 /// Activation rows one warp folds against a weight run it decodes once.
@@ -87,7 +87,7 @@ pub(super) fn push_row_tiled_cooperative_body(
     let operand_count = resolved.operands().len();
     let tile_axis = output_axes[tile_index] as usize;
     let (init_expr, seeded_init) = fold_init_tokens(*init);
-    let identity = cooperative_identity_token(resolved.node, *reduce_op)?;
+    let identity = cooperative_identity(target, resolved, *reduce_op)?;
 
     source.push_str(&format!(
         "    long long output_index = gid / {WARP_SIZE};\n"

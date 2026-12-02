@@ -68,7 +68,7 @@ use proxima_tensor::{
     Form, Keep, Layout, Lookup, NodeId, Op, ReduceInit, Refusal, ScalarOp, ScorePlanes,
 };
 
-use crate::backend::cuda::dialect::Cuda;
+use crate::backend::cuda::dialect::{Cuda, fold_init_tokens, scalar_op_expr, shuffle_combine};
 use crate::cuda_cached_attention::{
     cached_attention_entry_name, cached_attention_runtime_bounds, render_cached_attention_cuda,
 };
@@ -2137,26 +2137,25 @@ fn shuffle_combine_expr(
     })
 }
 
-pub(crate) fn shuffle_combine(op: ScalarOp, accumulator: &str, shuffled: &str) -> Option<String> {
-    match op {
-        ScalarOp::Add => Some(format!("{accumulator} + {shuffled}")),
-        ScalarOp::Multiply => Some(format!("{accumulator} * {shuffled}")),
-        ScalarOp::Maximum => Some(format!("fmaxf({accumulator}, {shuffled})")),
-        ScalarOp::Minimum => Some(format!("fminf({accumulator}, {shuffled})")),
-        ScalarOp::Identity
-        | ScalarOp::Subtract
-        | ScalarOp::Divide
-        | ScalarOp::Negate
-        | ScalarOp::Reciprocal
-        | ScalarOp::Exponential
-        | ScalarOp::Logarithm
-        | ScalarOp::SquareRoot
-        | ScalarOp::Tanh
-        | ScalarOp::Erf
-        | ScalarOp::Greater
-        | ScalarOp::Equal
-        | ScalarOp::Select => None,
-    }
+/// The identity a non-leader lane of `resolved`'s cooperative reduce seeds, spelled by the dialect.
+fn cooperative_identity(
+    target: Target,
+    resolved: &BoundOp,
+    op: ScalarOp,
+) -> Result<String, EmitError> {
+    let BoundOpKind::Reduce { accumulator, .. } = &resolved.kind else {
+        return Err(EmitError::RenderKindMismatch {
+            node: resolved.node,
+            expected: "keep::reduce fold",
+            found: resolved.kind.name(),
+        });
+    };
+    Cuda { target }
+        .lane_identity(op, *accumulator)
+        .ok_or(EmitError::NonCooperativeReduceOp {
+            node: resolved.node,
+            op: op_token(op),
+        })
 }
 
 /// This language's own [`crate::identity::kernel_identity`] — see that
@@ -2280,71 +2279,6 @@ const STAGED_GATHER_TOKEN: &str = "_sg1";
 /// Entry-name token for the staged matvec whose rows each read their own slot's quantized
 /// activation, so a module compiled from the shared-activation text is never served for it.
 const STAGED_SLOT_ACTIVATION_TOKEN: &str = "_ss1";
-
-pub(crate) fn scalar_op_expr(op: ScalarOp, args: &[&str]) -> String {
-    match op {
-        ScalarOp::Identity => (*args.first().unwrap_or(&"0.0f")).into(),
-        ScalarOp::Add => format!("({} + {})", args[0], args[1]),
-        ScalarOp::Subtract => format!("({} - {})", args[0], args[1]),
-        ScalarOp::Multiply => format!("({} * {})", args[0], args[1]),
-        ScalarOp::Divide => format!("({} / {})", args[0], args[1]),
-        ScalarOp::Maximum => format!("fmaxf({}, {})", args[0], args[1]),
-        ScalarOp::Minimum => format!("fminf({}, {})", args[0], args[1]),
-        ScalarOp::Negate => format!("(-{})", args[0]),
-        ScalarOp::Reciprocal => format!("(1.0f / {})", args[0]),
-        ScalarOp::Exponential => format!("expf({})", args[0]),
-        ScalarOp::Logarithm => format!("logf({})", args[0]),
-        ScalarOp::SquareRoot => format!("sqrtf({})", args[0]),
-        ScalarOp::Tanh => format!("tanhf({})", args[0]),
-        ScalarOp::Erf => format!("proxima_erf({})", args[0]),
-        ScalarOp::Greater => format!("(({} > {}) ? 1.0f : 0.0f)", args[0], args[1]),
-        ScalarOp::Equal => format!("((fabsf({} - {}) == 0.0f) ? 1.0f : 0.0f)", args[0], args[1]),
-        ScalarOp::Select => format!("(({} != 0.0f) ? {} : {})", args[0], args[1], args[2]),
-    }
-}
-
-/// `(init expression, seeded-from-the-start)` — ports
-/// `crate::msl::fold_init_tokens`. The infinity values use CUDA's bit-cast
-/// builtin rather than relying on an `INFINITY` macro in NVRTC headers.
-fn fold_init_tokens(init: ReduceInit) -> (&'static str, &'static str) {
-    match init {
-        ReduceInit::Zero => ("0.0f", "true"),
-        ReduceInit::One => ("1.0f", "true"),
-        ReduceInit::NegativeInfinity => ("-__int_as_float(0x7f800000)", "true"),
-        ReduceInit::PositiveInfinity => ("__int_as_float(0x7f800000)", "true"),
-        ReduceInit::FirstElement => ("0.0f", "false"),
-    }
-}
-
-/// The algebraic identity `op` folds against without changing a value —
-/// ports `crate::msl::cooperative_identity_token`. Every warp lane but lane
-/// 0 seeds its private accumulator with this rather than the `BoundOp`'s own
-/// `ReduceInit`, so folding it into the final `__shfl_down_sync` combine can
-/// never perturb the result.
-fn cooperative_identity_token(node: NodeId, op: ScalarOp) -> Result<&'static str, EmitError> {
-    match op {
-        ScalarOp::Add => Ok("0.0f"),
-        ScalarOp::Multiply => Ok("1.0f"),
-        ScalarOp::Maximum => Ok("-__int_as_float(0x7f800000)"),
-        ScalarOp::Minimum => Ok("__int_as_float(0x7f800000)"),
-        ScalarOp::Identity
-        | ScalarOp::Subtract
-        | ScalarOp::Divide
-        | ScalarOp::Negate
-        | ScalarOp::Reciprocal
-        | ScalarOp::Exponential
-        | ScalarOp::Logarithm
-        | ScalarOp::SquareRoot
-        | ScalarOp::Tanh
-        | ScalarOp::Erf
-        | ScalarOp::Greater
-        | ScalarOp::Equal
-        | ScalarOp::Select => Err(EmitError::NonCooperativeReduceOp {
-            node,
-            op: op_token(op),
-        }),
-    }
-}
 
 pub(crate) fn push_body_steps(
     source: &mut String,
@@ -3763,7 +3697,7 @@ fn push_cooperative_reduce_body(
     }
 
     let (init_expr, seeded_init) = fold_init_tokens(init);
-    let identity = cooperative_identity_token(resolved.node, reduce_op)?;
+    let identity = cooperative_identity(target, resolved, reduce_op)?;
     source.push_str(&format!("    {element_type} accumulator;\n"));
     source.push_str("    bool seeded;\n");
     source.push_str(&format!("    if ({leader}) {{\n"));
@@ -3963,7 +3897,7 @@ fn push_cooperative_reduce_body(
             resolved,
             reduce_op,
             element_type,
-            identity,
+            &identity,
             block_reduce,
         )?;
     }

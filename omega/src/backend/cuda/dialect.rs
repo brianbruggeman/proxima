@@ -16,7 +16,7 @@ use proxima_tensor::{BoundOp, BoundOpKind, ComposedBody, ReduceInit, ScalarOp};
 use crate::cuda::target::Target;
 use crate::cuda::{
     card_c_integer, operand_read, push_body_steps, push_epilogue_body_steps, push_gather_fetch,
-    push_kernel_entry, push_packed_matmul_offset, scalar_op_expr, shuffle_combine,
+    push_kernel_entry, push_packed_matmul_offset,
 };
 use crate::lowering::Codec;
 use crate::msl::dialect::Msl;
@@ -25,6 +25,62 @@ use crate::render::{Dialect, HardwareScalar, Intrinsic, accumulator_row};
 
 /// The type of CUDA's 16-bit float, which both card-C languages spell the same.
 const HALF_TYPE: &str = "__half";
+
+pub(crate) fn scalar_op_expr(op: ScalarOp, args: &[&str]) -> String {
+    match op {
+        ScalarOp::Identity => (*args.first().unwrap_or(&"0.0f")).into(),
+        ScalarOp::Add => format!("({} + {})", args[0], args[1]),
+        ScalarOp::Subtract => format!("({} - {})", args[0], args[1]),
+        ScalarOp::Multiply => format!("({} * {})", args[0], args[1]),
+        ScalarOp::Divide => format!("({} / {})", args[0], args[1]),
+        ScalarOp::Maximum => format!("fmaxf({}, {})", args[0], args[1]),
+        ScalarOp::Minimum => format!("fminf({}, {})", args[0], args[1]),
+        ScalarOp::Negate => format!("(-{})", args[0]),
+        ScalarOp::Reciprocal => format!("(1.0f / {})", args[0]),
+        ScalarOp::Exponential => format!("expf({})", args[0]),
+        ScalarOp::Logarithm => format!("logf({})", args[0]),
+        ScalarOp::SquareRoot => format!("sqrtf({})", args[0]),
+        ScalarOp::Tanh => format!("tanhf({})", args[0]),
+        ScalarOp::Erf => format!("proxima_erf({})", args[0]),
+        ScalarOp::Greater => format!("(({} > {}) ? 1.0f : 0.0f)", args[0], args[1]),
+        ScalarOp::Equal => format!("((fabsf({} - {}) == 0.0f) ? 1.0f : 0.0f)", args[0], args[1]),
+        ScalarOp::Select => format!("(({} != 0.0f) ? {} : {})", args[0], args[1], args[2]),
+    }
+}
+
+/// `(init expression, seeded-from-the-start)`. The infinity values use CUDA's bit-cast
+/// builtin rather than relying on an `INFINITY` macro in NVRTC headers.
+pub(crate) fn fold_init_tokens(init: ReduceInit) -> (&'static str, &'static str) {
+    match init {
+        ReduceInit::Zero => ("0.0f", "true"),
+        ReduceInit::One => ("1.0f", "true"),
+        ReduceInit::NegativeInfinity => ("-__int_as_float(0x7f800000)", "true"),
+        ReduceInit::PositiveInfinity => ("__int_as_float(0x7f800000)", "true"),
+        ReduceInit::FirstElement => ("0.0f", "false"),
+    }
+}
+
+pub(crate) fn shuffle_combine(op: ScalarOp, accumulator: &str, shuffled: &str) -> Option<String> {
+    match op {
+        ScalarOp::Add => Some(format!("{accumulator} + {shuffled}")),
+        ScalarOp::Multiply => Some(format!("{accumulator} * {shuffled}")),
+        ScalarOp::Maximum => Some(format!("fmaxf({accumulator}, {shuffled})")),
+        ScalarOp::Minimum => Some(format!("fminf({accumulator}, {shuffled})")),
+        ScalarOp::Identity
+        | ScalarOp::Subtract
+        | ScalarOp::Divide
+        | ScalarOp::Negate
+        | ScalarOp::Reciprocal
+        | ScalarOp::Exponential
+        | ScalarOp::Logarithm
+        | ScalarOp::SquareRoot
+        | ScalarOp::Tanh
+        | ScalarOp::Erf
+        | ScalarOp::Greater
+        | ScalarOp::Equal
+        | ScalarOp::Select => None,
+    }
+}
 
 /// What a hardware row is to the card: the widest float, the 16-bit float with the widest float's
 /// exponent range (bfloat), or the narrower-exponent 16-bit float.
@@ -323,6 +379,16 @@ impl Dialect for Cuda {
             ReduceInit::One => Some(self.literal(row, "1.0")),
             ReduceInit::NegativeInfinity => infinity("-", row.infinity_bits()),
             ReduceInit::PositiveInfinity => infinity("", row.infinity_bits()),
+        }
+    }
+
+    fn lane_identity(&self, op: ScalarOp, _accumulator: DType) -> Option<String> {
+        match op {
+            ScalarOp::Add => Some("0.0f".into()),
+            ScalarOp::Multiply => Some("1.0f".into()),
+            ScalarOp::Maximum => Some("-__int_as_float(0x7f800000)".into()),
+            ScalarOp::Minimum => Some("__int_as_float(0x7f800000)".into()),
+            _ => None,
         }
     }
 

@@ -208,6 +208,12 @@ pub trait Dialect {
     fn fold_init(&self, _init: ReduceInit, _accumulator: DType) -> Option<String> {
         None
     }
+    /// The value a non-leader lane of a cross-lane fold seeds its accumulator with so merging it
+    /// into the combine never changes the result; `None` when `op` has no identity or the
+    /// dialect spells none.
+    fn lane_identity(&self, _op: ScalarOp, _accumulator: DType) -> Option<String> {
+        None
+    }
     /// The head of a counted loop over `counter` from zero to `bound`, through its opening brace.
     fn counted_loop(&self, _counter: &str, _bound: &str) -> Option<String> {
         None
