@@ -14,11 +14,11 @@ use proxima_numeric::DType;
 use proxima_tensor::{BoundOp, BoundOpKind, BoundOperand, ReduceInit, ScalarOp};
 
 use super::layout_render::{SCALAR_SPELLINGS, WORD};
-use super::{FULL_UNROLL, kernel_entry_with_bindings, operand_read};
+use super::{FULL_UNROLL, kernel_entry_with_bindings};
 use crate::epilogue::operand_aliases;
 use crate::lowering::{Codec, reduction_dims};
 use crate::render::{
-    Dialect, FragmentShape, HardwareScalar, Intrinsic, accumulator_row, identity_init,
+    self, Dialect, FragmentShape, HardwareScalar, Intrinsic, accumulator_row, identity_init,
 };
 
 /// The Metal dialect.
@@ -584,4 +584,62 @@ pub(super) fn push_cooperative_gather_fetch(
     source.push_str(&format!(
         "    fetched{operand_index} = (long)simd_broadcast_first((uint)fetched{operand_index});\n    {offset_var} += fetched{operand_index} * u.gather_element_stride[{gather_slot}];\n"
     ));
+}
+
+/// How operand `index` is READ, given the element-offset expression the
+/// caller already computed. A float operand is a direct index. A `Q4_K`
+/// operand's buffer is PACKED BYTES, so that same element offset splits into
+/// a super-block and a position inside it: element `n` lives in super-block
+/// `n / 256` at position `n % 256`, and that super-block starts at byte
+/// `(n / 256) * 144`. The uniforms stay in elements either way — only the
+/// read shape changes, which is the entire point of unpacking at the read
+/// instead of materializing a dequantized tensor first.
+pub(super) fn operand_read(
+    quantized: &[Option<Codec>],
+    index: usize,
+    offset: &str,
+    codec: Option<Codec>,
+) -> String {
+    match codec {
+        None => format!("in{index}[{offset}]"),
+        Some(format) => packed_read(quantized, &format, &format!("in{index}"), offset),
+    }
+}
+
+/// The distinct packed formats of a kernel's operands in first-appearance order: position `k` is
+/// the format whose accessor is [`packed_accessor_name`]`(k)`.
+pub(super) fn distinct_packed_formats(quantized: &[Option<Codec>]) -> Vec<Codec> {
+    let mut distinct: Vec<Codec> = Vec::new();
+    for format in quantized.iter().flatten() {
+        if !distinct.contains(format) {
+            distinct.push(*format);
+        }
+    }
+    distinct
+}
+
+pub(super) fn packed_accessor_name(position: usize) -> String {
+    format!("packed_element_{position}")
+}
+
+/// Reads element `offset` of the packed tensor in `buffer` through the accessor
+/// [`super::signature_tokens_prelude::render_packed_accessors`] rendered for `format`, split by
+/// [`render::read`] and never by hand.
+pub(super) fn packed_read(
+    quantized: &[Option<Codec>],
+    format: &Codec,
+    buffer: &str,
+    offset: &str,
+) -> String {
+    let position = distinct_packed_formats(quantized)
+        .iter()
+        .position(|candidate| candidate == format)
+        .unwrap_or(0);
+    render::read(
+        &Msl,
+        format,
+        buffer,
+        offset,
+        &packed_accessor_name(position),
+    )
 }

@@ -30,7 +30,7 @@ use proxima_tensor::{ContractionForm, Executes};
 
 use proxima_numeric::float_layout::FloatLayout;
 
-use super::dialect::Msl;
+use super::dialect::{Msl, operand_read};
 use super::*;
 use crate::render;
 
@@ -74,9 +74,7 @@ fn plain_and_saturating_e5m2_decode_every_code_alike_so_one_accessor_reads_both(
         "the layouts differ only in how overflow encodes"
     );
 
-    let read_of = |codec: Codec| {
-        signature_tokens_prelude::operand_read(&[Some(codec)], 0, "index", Some(codec))
-    };
+    let read_of = |codec: Codec| operand_read(&[Some(codec)], 0, "index", Some(codec));
     let plain = read_of(Codec::BFloat8);
     assert_eq!(plain, read_of(Codec::Bf8E5M2));
     assert!(plain.starts_with("packed_element_0(in0, "));
@@ -85,8 +83,7 @@ fn plain_and_saturating_e5m2_decode_every_code_alike_so_one_accessor_reads_both(
 #[test]
 fn brain_float_scalar_codecs_read_packed_bytes_directly() {
     let bf8 = Codec::Bf8E5M2;
-    let bf8_read =
-        signature_tokens_prelude::operand_read(&[Some(bf8)], 0, "native_packed_index", Some(bf8));
+    let bf8_read = operand_read(&[Some(bf8)], 0, "native_packed_index", Some(bf8));
     assert!(bf8_read.starts_with("packed_element_0(in0, "), "{bf8_read}");
     let mut bf8_preamble = String::new();
     signature_tokens_prelude::render_packed_accessors(&mut bf8_preamble, &[Some(bf8)]);
@@ -98,8 +95,7 @@ fn brain_float_scalar_codecs_read_packed_bytes_directly() {
     assert!(bf8_accessor.contains("payload[offset + 0u]"));
 
     let bf4 = Codec::Bf4E2M1;
-    let bf4_read =
-        signature_tokens_prelude::operand_read(&[Some(bf4)], 0, "native_packed_index", Some(bf4));
+    let bf4_read = operand_read(&[Some(bf4)], 0, "native_packed_index", Some(bf4));
     assert!(bf4_read.starts_with("packed_element_0(in0, "), "{bf4_read}");
     assert!(bf4_read.contains("native_packed_index"), "{bf4_read}");
     let bf4_accessor = layout_render::layout_unpack_msl(FloatLayout::E2M1, "bf4_e2m1_element")
@@ -3533,9 +3529,7 @@ fn programmable_tiled_cache_key_role_suffix_separates_operand_order() {
         assert!(reversed_key[reversed_role..].starts_with("_w1_o0"));
         assert_ne!(original_kernel.source, reversed_kernel.source);
         let codec = same_codecs.then_some(Codec::BFloat16);
-        let read = |index: usize, offset: &str| {
-            signature_tokens_prelude::operand_read(&[codec, codec], index, offset, codec)
-        };
+        let read = |index: usize, offset: &str| operand_read(&[codec, codec], index, offset, codec);
         let weight_offset = "w_element";
         let activation_offset = "aoff + (long)lane * a_stride";
         if same_codecs {

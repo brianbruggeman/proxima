@@ -1,4 +1,4 @@
-use super::dialect::Msl;
+use super::dialect::{Msl, distinct_packed_formats, packed_accessor_name, packed_read};
 use super::*;
 use crate::attention_geometry as geometry;
 use crate::render::{self, Dialect, HardwareScalar};
@@ -1034,58 +1034,6 @@ pub(super) fn push_tiled_decode(
     }
 }
 
-/// How operand `index` is READ, given the element-offset expression the
-/// caller already computed. A float operand is a direct index. A `Q4_K`
-/// operand's buffer is PACKED BYTES, so that same element offset splits into
-/// a super-block and a position inside it: element `n` lives in super-block
-/// `n / 256` at position `n % 256`, and that super-block starts at byte
-/// `(n / 256) * 144`. The uniforms stay in elements either way — only the
-/// read shape changes, which is the entire point of unpacking at the read
-/// instead of materializing a dequantized tensor first.
-pub(super) fn operand_read(
-    quantized: &[Option<Codec>],
-    index: usize,
-    offset: &str,
-    codec: Option<Codec>,
-) -> String {
-    match codec {
-        None => format!("in{index}[{offset}]"),
-        Some(format) => packed_read(quantized, &format, &format!("in{index}"), offset),
-    }
-}
-
-/// The distinct packed formats of a kernel's operands in first-appearance order: position `k` is
-/// the format whose accessor is [`packed_accessor_name`]`(k)`.
-pub(super) fn distinct_packed_formats(quantized: &[Option<Codec>]) -> Vec<Codec> {
-    let mut distinct: Vec<Codec> = Vec::new();
-    for format in quantized.iter().flatten() {
-        if !distinct.contains(format) {
-            distinct.push(*format);
-        }
-    }
-    distinct
-}
-
-fn packed_accessor_name(position: usize) -> String {
-    format!("packed_element_{position}")
-}
-
-/// Reads element `offset` of the packed tensor in `buffer` through the accessor
-/// [`render_packed_accessors`] rendered for `format`, split by [`render::read`] and never by hand.
-fn packed_read(quantized: &[Option<Codec>], format: &Codec, buffer: &str, offset: &str) -> String {
-    let position = distinct_packed_formats(quantized)
-        .iter()
-        .position(|candidate| candidate == format)
-        .unwrap_or(0);
-    render::read(
-        &Msl,
-        format,
-        buffer,
-        offset,
-        &packed_accessor_name(position),
-    )
-}
-
 /// One accessor per distinct packed format of the kernel, rendered by [`render::element`]. A format
 /// the walker refuses is skipped: admission ([`render::lowers`]) already refused its operand, so
 /// no read of it is ever emitted.
@@ -1127,7 +1075,7 @@ pub(super) fn render_packed_run(
     Ok(())
 }
 
-/// [`operand_read`]'s block-origin sibling: the same accessor and the same [`render::read`] split,
+/// [`super::dialect::operand_read`]'s block-origin sibling: the same accessor and the same [`render::read`] split,
 /// addressed from a caller-supplied block-ORIGIN pointer expression (`block_origin`, e.g. `wblk0`)
 /// plus a RELATIVE index expression (`relative`), so the packed-row multi-row body can narrow
 /// `relative` while `block_origin` stays a full-width pointer.

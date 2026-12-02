@@ -2,7 +2,7 @@ use super::signature_tokens_prelude::{resolve_preamble_splices, splice_declares}
 use alloc::borrow::ToOwned;
 use proxima_numeric::float_layout::FloatLayout;
 
-use super::dialect::Msl;
+use super::dialect::{Msl, operand_read};
 use super::*;
 use crate::lowering::lone_packed_weight;
 #[cfg(feature = "instrument")]
