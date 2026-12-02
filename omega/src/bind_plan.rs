@@ -12,7 +12,9 @@ use proxima_numeric::{
 use alloc::borrow::Cow;
 use proxima_tensor::bind::{LeafFormats, bind_with_fusion_and_leaf_formats};
 #[cfg(feature = "std")]
-use proxima_tensor::bind::narrow_accumulations;
+use proxima_tensor::bind::{
+    SymbolsTemplate, apply_symbols_template, narrow_accumulations, symbols_shapes_template,
+};
 use proxima_tensor::{
     BoundOp, BoundOpKind, Executes, Form, Keep, NodeId, Op, ReduceInit, ScalarOp, Shapes,
     TensorError, bind_unfused, correct_packed_matmul_layouts, derive_activation_quantize,
@@ -418,24 +420,109 @@ pub fn bind_lowered<E: From<TensorError>>(
     check_shapes: impl FnOnce(&Shapes) -> Result<(), E>,
 ) -> Result<(Bound, Shapes, Vec<NodeId>, LeafFormats), E> {
     let leaf_formats = LeafFormats::from_blocks(program, blocks);
+    let formatted = BindConfig {
+        formats: &leaf_formats,
+        ..*config
+    };
     let (bound, shapes, effective) = replan(
         program,
         symbols,
-        &leaf_formats,
         outputs,
-        config,
+        &formatted,
         facts,
+        None,
         check_shapes,
     )?;
     Ok((bound, shapes, effective, leaf_formats))
 }
 
-/// The one entry a plan binds through, first plan and refit alike: [`infer`], run
+/// The fewest rows the prefill kernels share one form for: below it cached attention runs untiled.
+#[cfg(feature = "std")]
+pub const ROW_CLASS_MIN: u64 = 16;
+
+/// Two row counts in the wide class other than `rows`, the points a shapes template is fitted at.
+#[cfg(feature = "std")]
+#[must_use]
+pub fn learning_rows(rows: u64) -> Option<[u64; 2]> {
+    let mut others = [rows / 2, rows / 4, rows * 2]
+        .into_iter()
+        .filter(|candidate| *candidate >= ROW_CLASS_MIN && *candidate != rows);
+    Some([others.next()?, others.next()?])
+}
+
+/// The shapes of `program` at `symbols`: the learned `template` when it covers them (every symbol
+/// it pinned holds, the row count is in the wide class or the build's own, and it yields one
+/// extent row per node), else [`infer`]. The one place a refit's shapes come from.
+///
+/// # Errors
+/// [`TensorError`] from inference when the template does not cover `symbols`.
+#[cfg(feature = "std")]
+pub fn shapes_at(
+    program: &[Op],
+    symbols: &[u64],
+    template: Option<&SymbolsTemplate>,
+) -> Result<Shapes, TensorError> {
+    let rows = symbols.first().copied().unwrap_or(0);
+    let moved = template
+        .filter(|(base, varying, _)| {
+            varying.first() != Some(&true) || rows >= ROW_CLASS_MIN || base.first() == Some(&rows)
+        })
+        .and_then(|template| apply_symbols_template(template, symbols))
+        .filter(|shapes| shapes.extents().len() == program.len());
+    match moved {
+        Some(shapes) => Ok(shapes),
+        None => infer(program, symbols),
+    }
+}
+
+/// Fits every extent affine in all symbols from shape inference at the build `symbols`, at two
+/// other row counts when the plan is wide, at each later symbol moved alone, and at every symbol
+/// moved together, so a refit at a new row count and a new kv is [`shapes_at`] without inference.
+/// `None` when inference fails at a point or the extents are not affine.
+#[cfg(feature = "std")]
+#[must_use]
+pub fn learn_shapes_template(program: &[Op], symbols: &[u64]) -> Option<SymbolsTemplate> {
+    let wide_rows = learning_rows(symbols.first().copied().unwrap_or(0));
+    let moved_alone = |index: usize, value: u64| {
+        let mut moved = symbols.to_vec();
+        moved[index] = value;
+        moved
+    };
+    let mut points = alloc::vec![symbols.to_vec()];
+    points.extend(
+        wide_rows
+            .into_iter()
+            .flatten()
+            .map(|rows| moved_alone(0, rows)),
+    );
+    points.extend((1..symbols.len()).map(|index| moved_alone(index, symbols[index] + 1)));
+    let joint: Vec<u64> = symbols
+        .iter()
+        .enumerate()
+        .map(|(index, value)| match (index, wide_rows) {
+            (0, Some([_, second])) => second,
+            (0, None) => *value,
+            _ => value + 3,
+        })
+        .collect();
+    points.push(joint);
+    let inferred: Option<Vec<Shapes>> = points
+        .iter()
+        .map(|point| shapes_at(program, point, None).ok())
+        .collect();
+    let binds: Option<Vec<(&[u64], &Shapes)>> = inferred
+        .as_ref()
+        .map(|all| points.iter().map(Vec::as_slice).zip(all).collect());
+    binds.as_deref().and_then(symbols_shapes_template)
+}
+
+/// The one entry a plan binds through, first plan and refit alike: [`shapes_at`], run
 /// `check_shapes` on the shapes, default `outputs` to the root when empty, then
-/// [`bind_and_lower`] against `facts` under the retained `formats`. `config.formats` is replaced
-/// by `formats`, a bound parameter the caller keeps from the first plan and never chooses here.
-/// A first plan reaches it through [`bind_lowered`]; a refit at other symbols passes the formats
-/// the plan was built with and `|_| Ok(())`.
+/// [`bind_and_lower`] against `facts` under `config`, whose `formats` are a bound parameter the
+/// caller keeps from the first plan and never chooses here. A refit passes the plan's learned
+/// `template` and infers nothing it covers; a first plan passes `None`. A first plan reaches it
+/// through [`bind_lowered`]; a refit at other symbols passes a config carrying the formats the
+/// plan was built with and `|_| Ok(())`.
 ///
 /// # Errors
 /// `check_shapes`' error, or [`TensorError`] from inference, an empty program or the bind.
@@ -443,13 +530,13 @@ pub fn bind_lowered<E: From<TensorError>>(
 pub fn replan<E: From<TensorError>>(
     program: &[Op],
     symbols: &[u64],
-    formats: &LeafFormats,
     outputs: &[NodeId],
     config: &BindConfig<'_>,
     facts: &Executes,
+    template: Option<&SymbolsTemplate>,
     check_shapes: impl FnOnce(&Shapes) -> Result<(), E>,
 ) -> Result<(Bound, Shapes, Vec<NodeId>), E> {
-    let shapes = infer(program, symbols)?;
+    let shapes = shapes_at(program, symbols, template)?;
     check_shapes(&shapes)?;
     let root = program
         .len()
@@ -461,8 +548,7 @@ pub fn replan<E: From<TensorError>>(
     } else {
         outputs.to_vec()
     };
-    let bind_config = BindConfig { formats, ..*config };
-    let bound = bind_and_lower(program, &shapes, &effective, &bind_config, facts)?;
+    let bound = bind_and_lower(program, &shapes, &effective, config, facts)?;
     Ok((bound, shapes, effective))
 }
 

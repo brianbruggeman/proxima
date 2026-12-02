@@ -7,9 +7,7 @@
 
 use super::*;
 
-/// The fewest rows the prefill kernels share one form for: below it cached attention runs untiled
-/// (CUDA's `ROW_CLASS_MIN`).
-const ROW_CLASS_MIN: u64 = 16;
+use crate::bind_plan::ROW_CLASS_MIN;
 
 /// Moves `plan` to `symbols` when only `symbols[0]` changed and both row counts are in the wide
 /// class and within the arena's capacity, returning `true`; `false` leaves the plan untouched.
@@ -24,7 +22,7 @@ pub(super) fn refit_rows(plan: &mut Plan, symbols: &[u64]) -> Result<bool, Metal
     if !admits_rows(plan, symbols, rows) || !learn_template(plan, symbols, rows)? {
         return Ok(false);
     }
-    let next_shapes = infer(&plan.program, symbols)?;
+    let next_shapes = shapes_at(&plan.program, symbols, plan.rebind.shapes_template.as_ref())?;
     let mut next = plan.prepared.resolved.clone();
     let Some(attention) = apply_template(plan, rows, &mut next) else {
         return Ok(false);

@@ -1010,6 +1010,7 @@ mod inverted_entry {
                 placed_input_nodes: Vec::new(),
                 diagnostics,
                 facts,
+                shapes_template: None,
             },
         );
         let keys = plan.kernel_keys().map_err(|error| error.to_string())?;

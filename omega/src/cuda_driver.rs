@@ -34,7 +34,8 @@ use proxima_core::kv_carry::{
 use proxima_primitives::sync::blocking::Mutex;
 
 use crate::bind_plan::{
-    BindConfig, Bound, bind_and_lower, configured_policy, finish_bound, lower_for, replan,
+    BindConfig, Bound, ROW_CLASS_MIN, configured_policy, finish_bound, learn_shapes_template,
+    learning_rows, lower_for, replan, shapes_at,
 };
 use crate::config::{ResourceConstraints, RuntimeConfig};
 use crate::cuda::target::Target;
@@ -56,14 +57,13 @@ use proxima_numeric::NumericFormat;
 use proxima_numeric::float_layout::NAMED_LAYOUTS;
 use proxima_numeric::{DType, Numeric, NumericError, NumericPolicy, NumericRewrite, admit};
 use proxima_tensor::bind::{
-    LeafFormats, RefreshRefusal, RowTemplate, SymbolsTemplate, apply_row_template,
-    apply_symbols_template, changed_nodes, kv_read_only_by_fused_attention,
-    refit_cached_attention_at, refresh_bound_ops, refresh_cached_attention, row_template,
-    rows_enumerable, symbols_shapes_template, touched_positions, touches_changed,
+    LeafFormats, RefreshRefusal, RowTemplate, SymbolsTemplate, apply_row_template, changed_nodes,
+    kv_read_only_by_fused_attention, refit_cached_attention_at, refresh_bound_ops,
+    refresh_cached_attention, row_template, rows_enumerable, touched_positions, touches_changed,
 };
 use proxima_tensor::{
     BoundOp, BoundOpKind, Evaluated, Executes, NodeId, Op, QuantizedBlock, Shapes, TensorError,
-    block_node_ids, infer, resolve_named_blocks, underive_block_quantize,
+    block_node_ids, resolve_named_blocks, underive_block_quantize,
 };
 
 /// Errors from CUDA initialization, NVRTC compilation, or execution.
@@ -590,21 +590,11 @@ struct LaunchProfile {
     function_lookups: u64,
 }
 
-/// The fewest rows the prefill kernels share one form for: below it cached attention runs untiled.
-const ROW_CLASS_MIN: u64 = 16;
-
 #[derive(Default)]
 struct FollowMicros {
     grid: u64,
     uniform: u64,
     attention: u64,
-}
-
-fn learning_rows(rows: u64) -> Option<[u64; 2]> {
-    let mut others = [rows / 2, rows / 4, rows * 2]
-        .into_iter()
-        .filter(|candidate| *candidate >= ROW_CLASS_MIN && *candidate != rows);
-    Some([others.next()?, others.next()?])
 }
 
 const LAUNCH_PHASES: usize = 6;
@@ -2926,7 +2916,13 @@ where
             return Ok(false);
         }
         let infer_started = Instant::now();
-        let shapes = self.shapes_for(symbols)?;
+        let shapes =
+            shapes_at(&self.program, symbols, (*self.shapes_template).as_ref()).map_err(|_| {
+                CudaDriverError::UnsupportedGraph {
+                    node: NodeId(0),
+                    reason: "shape inference failed",
+                }
+            })?;
         let infer_micros = infer_started.elapsed().as_micros() as u64;
         let same_policy = numeric_policy == self.numeric_policy;
         let rows = symbols.first().copied().unwrap_or(0);
@@ -3023,7 +3019,7 @@ where
             Err(refused) => {
                 let facts = self.driver.runtime.executes();
                 let bind_started = Instant::now();
-                let bound = self.bind_shared(&shapes, numeric_policy, &facts)?;
+                let bound = self.bind_at_symbols(symbols, numeric_policy, &facts)?;
                 let mut micros = LowerMicros {
                     bind: bind_started.elapsed().as_micros() as u64,
                     ..LowerMicros::default()
@@ -3193,78 +3189,40 @@ where
         Ok(())
     }
 
-    fn shapes_for(&self, symbols: &[u64]) -> Result<Shapes, CudaDriverError> {
-        let rows = symbols.first().copied().unwrap_or(0);
-        let moved = (*self.shapes_template)
-            .as_ref()
-            .filter(|(base, varying, _)| {
-                varying.first() != Some(&true)
-                    || rows >= ROW_CLASS_MIN
-                    || base.first() == Some(&rows)
-            })
-            .and_then(|template| apply_symbols_template(template, symbols));
-        if moved.is_none() {
-            let template = (*self.shapes_template).as_ref();
-            proxima_telemetry::debug!(
-                has_template = template.is_some(),
-                base = ?template.map(|(base, _, _)| base.clone()),
-                varying = ?template.map(|(_, varying, _)| varying.clone()),
-                symbols = ?symbols,
-                "cuda shapes template did not apply"
-            );
-        }
-        match moved {
-            Some(shapes) => Ok(shapes),
-            None => infer(&self.program, symbols).map_err(|_| CudaDriverError::UnsupportedGraph {
-                node: NodeId(0),
-                reason: "shape inference failed",
-            }),
-        }
-    }
-
     fn bind_at_rows(
         &self,
         symbols: &[u64],
         rows: u64,
         numeric_policy: NumericPolicy,
-    ) -> Result<(Shapes, Vec<BoundOp>), CudaDriverError> {
+    ) -> Result<Vec<BoundOp>, CudaDriverError> {
         let mut moved = symbols.to_vec();
         moved[0] = rows;
         let facts = self.driver.runtime.executes();
+        self.bind_at_symbols(&moved, numeric_policy, &facts)
+            .map(|bound| bound.resolved)
+    }
+
+    fn bind_at_symbols(
+        &self,
+        symbols: &[u64],
+        numeric_policy: NumericPolicy,
+        facts: &Executes,
+    ) -> Result<Bound, CudaDriverError> {
         let config = BindConfig::new(numeric_policy, true, &self.leaf_formats)
             .with_activation_storage(self.activation_storage);
-        let (bound, shapes, _) = replan(
+        let (bound, _, _) = replan(
             &self.program,
-            &moved,
-            &self.leaf_formats,
+            symbols,
             &self.outputs,
             &config,
-            &facts,
+            facts,
+            (*self.shapes_template).as_ref(),
             |_| Ok::<(), TensorError>(()),
         )
         .map_err(|_| CudaDriverError::UnsupportedGraph {
             node: NodeId(0),
             reason: "shape inference or graph binding failed",
         })?;
-        validate_resolved(&bound.resolved, bound.policy, &facts)?;
-        Ok((shapes, bound.resolved))
-    }
-
-    fn bind_shared(
-        &self,
-        shapes: &Shapes,
-        numeric_policy: NumericPolicy,
-        facts: &Executes,
-    ) -> Result<Bound, CudaDriverError> {
-        let config = BindConfig::new(numeric_policy, true, &self.leaf_formats)
-            .with_activation_storage(self.activation_storage);
-        let bound =
-            bind_and_lower(&self.program, shapes, &self.outputs, &config, facts).map_err(|_| {
-                CudaDriverError::UnsupportedGraph {
-                    node: NodeId(0),
-                    reason: "graph binding failed",
-                }
-            })?;
         validate_resolved(&bound.resolved, bound.policy, facts)?;
         Ok(bound)
     }
@@ -3274,7 +3232,12 @@ where
     /// learning leaves the lazy learning at the first full refit in place.
     fn learn_rows_at_build(&mut self, symbols: &[u64], numeric_policy: NumericPolicy) {
         let rows = self.bound_rows;
-        self.learn_shapes_template(symbols, learning_rows(rows));
+        *self.shapes_template = learn_shapes_template(&self.program, symbols);
+        proxima_telemetry::debug!(
+            fitted = self.shapes_template.is_some(),
+            symbol_count = symbols.len() as u64,
+            "cuda plan learned its shapes template at build"
+        );
         let Some(others) =
             learning_rows(rows).filter(|_| !symbols.is_empty() && rows_enumerable(&self.resolved))
         else {
@@ -3297,48 +3260,6 @@ where
         }
     }
 
-    /// Fits every extent affine in all symbols from shape inference at the build symbols, at two
-    /// other row counts when the plan is wide, at each later symbol moved alone, and at every
-    /// symbol moved together, so a refit at new row count and new kv skips inference.
-    fn learn_shapes_template(&mut self, symbols: &[u64], wide_rows: Option<[u64; 2]>) {
-        let moved_alone = |index: usize, value: u64| {
-            let mut moved = symbols.to_vec();
-            moved[index] = value;
-            moved
-        };
-        let mut points = vec![symbols.to_vec()];
-        points.extend(
-            wide_rows
-                .into_iter()
-                .flatten()
-                .map(|rows| moved_alone(0, rows)),
-        );
-        points.extend((1..symbols.len()).map(|index| moved_alone(index, symbols[index] + 1)));
-        let joint: Vec<u64> = symbols
-            .iter()
-            .enumerate()
-            .map(|(index, value)| match (index, wide_rows) {
-                (0, Some([_, second])) => second,
-                (0, None) => *value,
-                _ => value + 3,
-            })
-            .collect();
-        points.push(joint);
-        let inferred: Option<Vec<Shapes>> = points
-            .iter()
-            .map(|point| infer(&self.program, point).ok())
-            .collect();
-        let binds: Option<Vec<(&[u64], &Shapes)>> = inferred
-            .as_ref()
-            .map(|all| points.iter().map(Vec::as_slice).zip(all).collect());
-        *self.shapes_template = binds.as_deref().and_then(symbols_shapes_template);
-        proxima_telemetry::debug!(
-            fitted = self.shapes_template.is_some(),
-            symbol_count = symbols.len() as u64,
-            "cuda plan learned its shapes template at build"
-        );
-    }
-
     fn learn_from_binds(
         &mut self,
         symbols: &[u64],
@@ -3346,8 +3267,8 @@ where
         numeric_policy: NumericPolicy,
     ) -> Result<bool, CudaDriverError> {
         let [first_rows, second_rows] = others;
-        let (_, first) = self.bind_at_rows(symbols, first_rows, numeric_policy)?;
-        let (_, second) = self.bind_at_rows(symbols, second_rows, numeric_policy)?;
+        let first = self.bind_at_rows(symbols, first_rows, numeric_policy)?;
+        let second = self.bind_at_rows(symbols, second_rows, numeric_policy)?;
         self.fit_row_template(&first, first_rows, &second, second_rows, numeric_policy)
     }
 
@@ -3368,7 +3289,7 @@ where
         if !in_class || previous.len() != self.resolved.len() {
             return Ok(());
         }
-        let (_, between) = self.bind_at_rows(symbols, middle, numeric_policy)?;
+        let between = self.bind_at_rows(symbols, middle, numeric_policy)?;
         self.fit_row_template(previous, previous_rows, &between, middle, numeric_policy)?;
         Ok(())
     }
@@ -7226,6 +7147,78 @@ mod recording_runtime {
         }
     }
 
+    #[cfg(feature = "instrument")]
+    fn symbolic_projection_program() -> (Vec<Op>, NodeId) {
+        let dtype = activation_dtype();
+        let mut program = Vec::new();
+        let input = |shape: Vec<Extent>, name: &str| Op::Input {
+            dtype,
+            shape,
+            name: Some(name.into()),
+        };
+        let lhs = append(
+            &mut program,
+            input(vec![Extent::Symbolic(0), Extent::Static(8)], "x"),
+        );
+        let rhs = append(
+            &mut program,
+            input(vec![Extent::Static(8), Extent::Static(4)], "w"),
+        );
+        let product = append(
+            &mut program,
+            Op::Elementwise {
+                dtype,
+                body: ScalarOp::Multiply,
+                operands: vec![
+                    (lhs, IndexMap::Affine(map::projection(3, &[0, 2]))),
+                    (rhs, IndexMap::Affine(map::projection(3, &[2, 1]))),
+                ],
+                name: None,
+            },
+        );
+        let sum = append(
+            &mut program,
+            Op::Reduce(Reduce {
+                dtype,
+                body: ScalarOp::Add,
+                init: ReduceInit::Zero,
+                operand: product,
+                in_map: IndexMap::Affine(map::projection(3, &[0, 1, 2])),
+                out_map: IndexMap::Affine(map::projection(3, &[0, 1])),
+                keep: Keep::Reduce,
+                name: None,
+            }),
+        );
+        (program, sum)
+    }
+
+    #[cfg(feature = "instrument")]
+    #[test]
+    fn a_rows_refit_infers_no_shapes_once_the_plan_learned_its_template() {
+        let (program, out) = symbolic_projection_program();
+        let activations = weight_values(64 * 8, 1.0);
+        let weight = weight_values(8 * 4, 5.0);
+        let named = [
+            ("x", QuantizedBlock::from(activations.as_slice())),
+            ("w", QuantizedBlock::from(weight.as_slice())),
+        ];
+        let driver = CudaDriver::<RecordingRuntime>::recording();
+        let mut plan = driver
+            .plan(&program, &[64], &[out], NumericPolicy::default(), &named)
+            .expect("the recording driver plans the symbolic projection");
+
+        let (refitted, inferred) = proxima_tensor::instrument::SHAPE_INFER_CALLS.scoped(|| {
+            plan.refit_symbols(&[48], NumericPolicy::default())
+                .expect("the refit resolves")
+        });
+
+        assert!(
+            refitted,
+            "a named plan carries no constraints, so it refits in place"
+        );
+        assert_eq!(inferred, 0, "the learned shapes template covers 48 rows");
+    }
+
     fn launched_sources(events: &[Event]) -> Vec<&str> {
         events
             .iter()
@@ -8161,10 +8154,8 @@ mod bind_lowered_tests {
         Extent, NodeId, Op, QuantizedBlock, ReduceInit, ScalarOp, TensorError, append, infer,
     };
 
-    use super::{
-        BindConfig, Codec, CudaDriverError, LeafFormats, bind_and_lower, lower_for,
-    };
-    use crate::bind_plan::{bind_lowered, bind_plan};
+    use super::{BindConfig, Codec, CudaDriverError, LeafFormats, lower_for};
+    use crate::bind_plan::{bind_and_lower, bind_lowered, bind_plan};
     use crate::cuda::{executes, target::Target};
 
     const PACKED_WEIGHT_ELEMENTS: usize = 256;

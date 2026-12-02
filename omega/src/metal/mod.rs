@@ -227,8 +227,11 @@ use proxima_tensor::instrument::{
 };
 #[cfg(any(not(feature = "metal-buffer-pool"), test))]
 use proxima_tensor::node_last_reader;
-use proxima_tensor::bind::{RowTemplate, apply_row_template, refresh_cached_attention, row_template, rows_enumerable};
-use proxima_tensor::{BoundOp, BoundOpKind, Evaluated, Keep, Lookup, NodeId, Op, QuantizedBlock, Shapes, TensorError, block_node_ids, index_node_ids, infer, node_retirement, op_read_nodes, prune_dead, refit_cached_attention_rows, resolve_named_blocks};
+use proxima_tensor::bind::{RowTemplate, SymbolsTemplate, apply_row_template, refresh_cached_attention, row_template, rows_enumerable};
+use crate::bind_plan::{learn_shapes_template, shapes_at};
+#[cfg(test)]
+use proxima_tensor::infer;
+use proxima_tensor::{BoundOp, BoundOpKind, Evaluated, Keep, Lookup, NodeId, Op, QuantizedBlock, Shapes, TensorError, block_node_ids, index_node_ids, node_retirement, op_read_nodes, prune_dead, refit_cached_attention_rows, resolve_named_blocks};
 use proxima_numeric::{DType, NumericPolicy};
 
 use crate::config::{DenseMmaInputLayout, ResourceConstraints, RuntimeConfig};

@@ -114,10 +114,10 @@ fn prepare_bound(
         crate::bind_plan::replan(
             program,
             symbols,
-            &formats,
             outputs,
             &bind_config,
             &context.facts,
+            context.shapes_template.as_ref(),
             |_| Ok(()),
         )
         .map_err(|error| bind_refusal(error, &formats))?
@@ -1931,6 +1931,9 @@ pub(crate) struct RebindContext {
     pub(crate) diagnostics: MetalDiagnostics,
     /// The facts the plan was bound and lowered under; every rebind and refit reads these, never the ambient grant.
     pub(crate) facts: proxima_tensor::Executes,
+    /// The extents of every node as a line in the symbols, learned once when the plan was built, so a
+    /// refit takes its shapes from it and infers nothing it covers.
+    pub(crate) shapes_template: Option<SymbolsTemplate>,
 }
 
 /// [`prepare_bound`] at `symbols` over the packed operands `previous` already attributed,

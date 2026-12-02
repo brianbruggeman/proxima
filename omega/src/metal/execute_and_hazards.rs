@@ -105,6 +105,7 @@ pub(crate) fn plan_lowered_for_entry(
             placed_input_nodes: placed_input_nodes.to_vec(),
             diagnostics,
             facts,
+            shapes_template: None,
         },
     );
     #[cfg(feature = "instrument")]
@@ -148,8 +149,9 @@ pub(super) fn plan_from_prepared(
     mut prepared: Prepared,
     numeric_policy: NumericPolicy,
     emit_knobs: EmitKnobs,
-    rebind: RebindContext,
+    mut rebind: RebindContext,
 ) -> Plan {
+    rebind.shapes_template = learn_shapes_template(program, symbols);
     // `prepare` already built this attribution once, off the same `blocks`
     // argument, checked count- and shape-consistent against `block_nodes`
     // (ROW 327) -- cloning it here instead of re-zipping `block_nodes`

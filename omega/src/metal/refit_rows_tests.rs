@@ -303,3 +303,19 @@ fn a_named_metal_plan_binds_cached_attention_fused_and_refits_across_a_cached_le
     assert!(fused > 0, "the named metal bind fuses cached attention");
     assert!(plan.refit_symbols(&[1, 58]).expect("the refit resolves"), "the bucket crossing refits");
 }
+
+#[cfg(feature = "instrument")]
+#[test]
+fn a_rows_refit_infers_no_shapes_once_the_plan_learned_its_template() {
+    let (program, output) = projection_program();
+    let mut plan = plan_at(&program, output, BUILD_ROWS);
+
+    let (refitted, inferred) = proxima_tensor::instrument::SHAPE_INFER_CALLS
+        .scoped(|| refit_rows(&mut plan, &[487]).expect("the refit resolves"));
+
+    assert!(refitted, "487 rows are in the wide class and fit the 512-row arena");
+    assert_eq!(
+        inferred, 0,
+        "the plan's shapes template covers 487 rows, and its row binds take it too"
+    );
+}
