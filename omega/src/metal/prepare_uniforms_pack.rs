@@ -1964,3 +1964,25 @@ pub(super) fn rebind_at(
         context,
     )
 }
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod index_storage_tests {
+    use alloc::collections::BTreeSet;
+
+    use proxima_tensor::NodeId;
+
+    use super::gpu_dtype;
+    use crate::msl::device_scalar_token;
+    use crate::msl::dialect::Msl;
+    use crate::render::Dialect;
+
+    #[test]
+    fn an_index_node_buffer_token_is_the_metal_word_scalar() {
+        let node = NodeId(0);
+        let index_nodes = BTreeSet::from([node]);
+        let token = device_scalar_token(gpu_dtype(&[], &index_nodes, &[], node));
+        let word = Msl.scalar(Msl.word());
+        assert_eq!(token, word.as_deref());
+    }
+}

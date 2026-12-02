@@ -471,4 +471,10 @@ mod tests {
         assert_eq!(subgroup_combine_fn(ScalarOp::Add), None);
         assert_eq!(subgroup_combine_fn(ScalarOp::Maximum), Some("subgroupMax"));
     }
+
+    #[test]
+    fn the_widest_row_wgsl_spells_is_its_word_row() {
+        let dialect = Wgsl::default();
+        assert_eq!(HardwareScalar::widest(&dialect), Some(dialect.word()));
+    }
 }
