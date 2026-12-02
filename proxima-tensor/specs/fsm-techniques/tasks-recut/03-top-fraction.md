@@ -22,8 +22,7 @@ recompute choice at the assemble hook), as tests or examples. They reach the ker
 because the Metal prepare path binds through `bind_with_top_fraction` once the card that lands the kernel is in.
 Interop plans through `omega::plan_named` (`proxima-model-interop/src/generate/residency_caches.rs`), whose Metal path
 binds in `omega/src/metal/prepare_uniforms_pack.rs::prepare`; the Metal test card observes the kernel run through
-`plan_named`. The two interop calls to `bind_with_fusion` (`proxima-model-interop/src/generate/decode.rs`,
-`run_attn_fuse_parity_probe` and the unfused-chain walk) are diagnostic probes, not the production bind.
+`plan_named`. Interop's remaining `bind_with_fusion` callers are census tests and examples, not the production bind.
 
 The proof through the hook is the Metal card and the kernel-count card. They build the expression the way a
 technique does and plan it through the production entry, and the threshold in `omega-runtime.toml` alone decides
