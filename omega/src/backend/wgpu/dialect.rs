@@ -14,11 +14,8 @@ use proxima_numeric::DType;
 use proxima_tensor::{ReduceInit, ScalarOp};
 
 use crate::lowering::Codec;
-use crate::render::{Dialect, HARDWARE_COUNT, HardwareScalar, Intrinsic, accumulator_row};
-use crate::wgsl::{
-    kernel_signature, push_bindings, push_gather_fetch, push_packed_physical_offset, read_cast,
-    wgsl_operand_read, write_cast,
-};
+use crate::render::{self, Dialect, HARDWARE_COUNT, HardwareScalar, Intrinsic, accumulator_row};
+use crate::wgsl::{kernel_signature, push_bindings};
 
 pub(crate) fn scalar_op_expr(op: ScalarOp, args: &[&str]) -> String {
     match op {
@@ -96,6 +93,37 @@ impl Wgsl {
     #[must_use]
     pub const fn with_narrow_float(narrow_float: bool) -> Self {
         Self { narrow_float }
+    }
+
+    /// The scalar every operand, epilogue and output buffer is declared in: the word row.
+    fn storage(&self) -> Cow<'static, str> {
+        self.scalar(self.word()).unwrap_or_default()
+    }
+
+    fn word_signed(&self) -> Cow<'static, str> {
+        self.signed(self.word().bytes()).unwrap_or_default()
+    }
+
+    fn word_unsigned(&self) -> Cow<'static, str> {
+        self.unsigned(self.word().bytes()).unwrap_or_default()
+    }
+
+    fn convert(&self, to: &str, from: &str, value: &str) -> String {
+        if to == from {
+            String::from(value)
+        } else {
+            self.cast(to, value)
+        }
+    }
+
+    /// `expr`, read from storage, in `element_type`.
+    fn read_storage(&self, element_type: &str, expr: &str) -> String {
+        self.convert(element_type, &self.storage(), expr)
+    }
+
+    /// `expr`, computed in `element_type`, in storage.
+    fn write_storage(&self, element_type: &str, expr: &str) -> String {
+        self.convert(&self.storage(), element_type, expr)
     }
 }
 
@@ -304,7 +332,7 @@ impl Dialect for Wgsl {
         offset: &str,
     ) -> Option<String> {
         let mut source = String::new();
-        push_gather_fetch(&mut source, operand, slot, rank, coordinates, offset);
+        self.push_gather_fetch(&mut source, operand, slot, rank, coordinates, offset);
         Some(source)
     }
 
@@ -317,7 +345,7 @@ impl Dialect for Wgsl {
     ) -> Option<String> {
         quantized.get(index).copied().flatten()?;
         let mut source = String::new();
-        let _ = push_packed_physical_offset(&mut source, indent, index);
+        self.push_packed_physical_offset(&mut source, indent, index);
         Some(source)
     }
 
@@ -330,26 +358,29 @@ impl Dialect for Wgsl {
     ) -> Option<String> {
         let codec = quantized.get(index).copied().flatten();
         Some(match codec {
-            None => wgsl_operand_read(index, offset, None),
-            Some(_) => read_cast(
+            None => self.operand_expression(index, offset, None),
+            Some(_) => self.read_storage(
                 element_type,
-                &wgsl_operand_read(index, &format!("{offset}_physical"), codec),
+                &self.operand_expression(index, &format!("{offset}_physical"), codec),
             ),
         })
     }
 
     fn epilogue_read(&self, index: usize, element_type: &str) -> String {
-        read_cast(element_type, &format!("epi{index}[epi_off{index}]"))
+        self.read_storage(element_type, &format!("epi{index}[epi_off{index}]"))
     }
 
     fn reduce_store(&self, offset: &str, value: &str, element_type: &str) -> String {
-        format!("out[{offset}] = {};", write_cast(element_type, value))
+        format!(
+            "out[{offset}] = {};",
+            self.write_storage(element_type, value)
+        )
     }
 
     fn store(&self, value: &str, element_type: &str) -> Option<String> {
         Some(format!(
             "    out[gid] = {};\n",
-            write_cast(element_type, value)
+            self.write_storage(element_type, value)
         ))
     }
 
@@ -440,10 +471,9 @@ impl Dialect for Wgsl {
         element_type: &str,
     ) -> Option<String> {
         match quantized.get(index).copied().flatten() {
-            None => Some(read_cast(
-                element_type,
-                &wgsl_operand_read(index, offset, None),
-            )),
+            None => {
+                Some(self.read_storage(element_type, &self.operand_expression(index, offset, None)))
+            }
             Some(_) => self.operand_read(quantized, index, offset, element_type),
         }
     }
@@ -458,6 +488,110 @@ impl Wgsl {
         dims.iter().rev().fold(String::from(ty), |inner, dim| {
             format!("array<{inner}, {dim}>")
         })
+    }
+}
+
+impl Wgsl {
+    /// Records an out-of-range fetched index into `fault[gather_slot]` — the
+    /// WGSL counterpart of `crate::msl::dialect::push_gather_fault_check`. `atomicMax`
+    /// plays the same role `atomic_fetch_max_explicit` does on the Metal side:
+    /// whichever value wins under concurrent invocations is still a genuine
+    /// fault, and the driver only needs to know one occurred and at what value.
+    fn push_gather_fault_check(
+        &self,
+        source: &mut String,
+        operand_index: usize,
+        gather_slot: usize,
+        indent: &str,
+    ) {
+        let fetched = format!("fetched{operand_index}");
+        let recorded = self.cast(&self.word_unsigned(), &format!("max({fetched}, 0)"));
+        let suffix = self.unsigned_suffix();
+        source.push_str(&format!(
+            "{indent}if ({fetched} < 0 || {fetched} >= u.gather_extent[{gather_slot}]) {{\n"
+        ));
+        source.push_str(&format!(
+            "{indent}    atomicMax(&fault[{gather_slot}], {recorded} + 1{suffix});\n"
+        ));
+        source.push_str(&format!("{indent}}}\n"));
+    }
+
+    /// Emits the fetch for one gathered operand — the WGSL counterpart of
+    /// `crate::msl::dialect::push_gather_fetch`: reads the index, checks and records a
+    /// fault, clamps into range regardless (so the read this drives always
+    /// lands in bounds), and adds the resulting offset into `offset_var`.
+    fn push_gather_fetch(
+        &self,
+        source: &mut String,
+        operand_index: usize,
+        gather_slot: usize,
+        rank: usize,
+        coord_var: &str,
+        offset_var: &str,
+    ) {
+        let signed = self.word_signed();
+        let fetched = self.cast(
+            &signed,
+            &format!("gather_idx{gather_slot}[gather_off{operand_index}]"),
+        );
+        source.push_str(&format!(
+            "    var gather_off{operand_index}: {signed} = u.gather_index_base[{gather_slot}];\n"
+        ));
+        for dim in 0..rank {
+            source.push_str(&format!(
+                "    gather_off{operand_index} += {coord_var}[{dim}] * u.gather_index_strides[{gather_slot}][{dim}];\n"
+            ));
+        }
+        source.push_str(&format!(
+            "    var fetched{operand_index}: {signed} = {fetched};\n"
+        ));
+        self.push_gather_fault_check(source, operand_index, gather_slot, "    ");
+        source.push_str(&format!(
+            "    fetched{operand_index} = max(0, min(fetched{operand_index}, u.gather_extent[{gather_slot}] - 1));\n"
+        ));
+        source.push_str(&format!(
+            "    {offset_var} += fetched{operand_index} * u.gather_element_stride[{gather_slot}];\n"
+        ));
+    }
+
+    /// Emits the runtime physical-offset conversion every packed-operand read
+    /// at operand `index` must use instead of the caller's own canonical
+    /// `off{index}` — `packed_row_shape`'s own formula, but reading
+    /// `u.packed_row_count[index]`/`u.packed_contraction_width[index]` from the
+    /// UNIFORM buffer (filled per dispatch by `crate::wgpu_driver::pack_reduce_
+    /// uniforms`/`pack_elementwise_uniforms`) rather than baking either value
+    /// into the WGSL text — see `packed_row_shape`'s own doc for why: this
+    /// keeps the emitted SOURCE identical (and therefore safely shareable
+    /// across the pipeline cache) for every node with the same structural
+    /// shape, regardless of their differing actual head counts. `(1, 1)` is
+    /// the identity pair (`off % 1 == 0`, `off / 1 == off`), so this formula is
+    /// unconditionally safe to emit for every packed operand, including one
+    /// `packed_row_shape` found nothing to convert for.
+    fn push_packed_physical_offset(&self, source: &mut String, indent: &str, index: usize) {
+        let signed = self.word_signed();
+        source.push_str(&format!(
+            "{indent}let off{index}_physical: {signed} = (off{index} % u.packed_row_count[{index}]) * u.packed_contraction_width[{index}] + off{index} / u.packed_row_count[{index}];\n"
+        ));
+    }
+
+    /// How operand `index` is READ, given the element-offset expression the
+    /// caller already computed — the WGSL counterpart of `crate::msl::dialect::operand_read`.
+    /// A plain operand is a direct index; a packed operand's element offset
+    /// splits into a super-block (`offset / block_elements`, scaled to a byte
+    /// offset by `block_bytes`) and a position inside it (`offset % block_elements`);
+    /// [`crate::render::read`] writes that split for the accessor
+    /// `crate::wgsl::push_packed_accessors` rendered.
+    fn operand_expression(&self, index: usize, offset_expr: &str, codec: Option<Codec>) -> String {
+        match codec {
+            None => format!("in{index}[{offset_expr}]"),
+            Some(codec) => render::read(
+                &Wgsl::default(),
+                &codec,
+                &format!("in{index}"),
+                &self.cast(&self.word_unsigned(), offset_expr),
+                &format!("packed_element_{index}"),
+            ),
+        }
     }
 }
 

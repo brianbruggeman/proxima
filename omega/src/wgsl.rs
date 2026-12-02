@@ -379,30 +379,6 @@ pub(crate) fn hardware_facts_for(caps: WgslCaps) -> (u32, Option<FloatLayout>) {
     render::hardware_facts(&dialect_of(caps))
 }
 
-/// Whether operand reads/output writes for `element_type` need a cast — true
-/// for every element type but `f32`, since [`crate::wgpu_driver`]'s
-/// operand/output buffers always speak `array<f32>` (see the module doc's
-/// "f16 here is COMPUTE only" note).
-fn needs_f32_cast(element_type: &str) -> bool {
-    element_type != "f32"
-}
-
-pub(crate) fn read_cast(element_type: &str, expr: &str) -> String {
-    if needs_f32_cast(element_type) {
-        format!("{element_type}({expr})")
-    } else {
-        expr.to_string()
-    }
-}
-
-pub(crate) fn write_cast(element_type: &str, expr: &str) -> String {
-    if needs_f32_cast(element_type) {
-        format!("f32({expr})")
-    } else {
-        expr.to_string()
-    }
-}
-
 fn validate_body(node: NodeId, body: &ComposedBody) -> Result<(), EmitError> {
     for step in &body.steps {
         let expected = step.op.arity();
@@ -738,58 +714,6 @@ fn push_packed_row_uniform_fields(
     ));
 }
 
-/// Records an out-of-range fetched index into `fault[gather_slot]` — the
-/// WGSL counterpart of `crate::msl::push_gather_fault_check`. `atomicMax`
-/// plays the same role `atomic_fetch_max_explicit` does on the Metal side:
-/// whichever value wins under concurrent invocations is still a genuine
-/// fault, and the driver only needs to know one occurred and at what value.
-fn push_gather_fault_check(
-    source: &mut String,
-    operand_index: usize,
-    gather_slot: usize,
-    indent: &str,
-) {
-    source.push_str(&format!(
-        "{indent}if (fetched{operand_index} < 0 || fetched{operand_index} >= u.gather_extent[{gather_slot}]) {{\n"
-    ));
-    source.push_str(&format!(
-        "{indent}    atomicMax(&fault[{gather_slot}], u32(max(fetched{operand_index}, 0)) + 1u);\n"
-    ));
-    source.push_str(&format!("{indent}}}\n"));
-}
-
-/// Emits the fetch for one gathered operand — the WGSL counterpart of
-/// `crate::msl::push_gather_fetch`: reads the index, checks and records a
-/// fault, clamps into range regardless (so the read this drives always
-/// lands in bounds), and adds the resulting offset into `offset_var`.
-pub(crate) fn push_gather_fetch(
-    source: &mut String,
-    operand_index: usize,
-    gather_slot: usize,
-    rank: usize,
-    coord_var: &str,
-    offset_var: &str,
-) {
-    source.push_str(&format!(
-        "    var gather_off{operand_index}: i32 = u.gather_index_base[{gather_slot}];\n"
-    ));
-    for dim in 0..rank {
-        source.push_str(&format!(
-            "    gather_off{operand_index} += {coord_var}[{dim}] * u.gather_index_strides[{gather_slot}][{dim}];\n"
-        ));
-    }
-    source.push_str(&format!(
-        "    var fetched{operand_index}: i32 = i32(gather_idx{gather_slot}[gather_off{operand_index}]);\n"
-    ));
-    push_gather_fault_check(source, operand_index, gather_slot, "    ");
-    source.push_str(&format!(
-        "    fetched{operand_index} = max(0, min(fetched{operand_index}, u.gather_extent[{gather_slot}] - 1));\n"
-    ));
-    source.push_str(&format!(
-        "    {offset_var} += fetched{operand_index} * u.gather_element_stride[{gather_slot}];\n"
-    ));
-}
-
 /// `gid` reconstructs the flat thread index from `workgroup_id`/
 /// `num_workgroups` rather than reading `global_invocation_id.x` directly --
 /// `global_invocation_id.x` alone only tells the truth for a `(N, 1, 1)`
@@ -985,49 +909,6 @@ pub(crate) fn packed_contraction_axes_elementwise(
                     })
         })
         .collect()
-}
-
-/// Emits the runtime physical-offset conversion every packed-operand read
-/// at operand `index` must use instead of the caller's own canonical
-/// `off{index}` — `packed_row_shape`'s own formula, but reading
-/// `u.packed_row_count[index]`/`u.packed_contraction_width[index]` from the
-/// UNIFORM buffer (filled per dispatch by `crate::wgpu_driver::pack_reduce_
-/// uniforms`/`pack_elementwise_uniforms`) rather than baking either value
-/// into the WGSL text — see `packed_row_shape`'s own doc for why: this
-/// keeps the emitted SOURCE identical (and therefore safely shareable
-/// across the pipeline cache) for every node with the same structural
-/// shape, regardless of their differing actual head counts. `(1, 1)` is
-/// the identity pair (`off % 1 == 0`, `off / 1 == off`), so this formula is
-/// unconditionally safe to emit for every packed operand, including one
-/// `packed_row_shape` found nothing to convert for.
-pub(crate) fn push_packed_physical_offset(
-    source: &mut String,
-    indent: &str,
-    index: usize,
-) -> String {
-    source.push_str(&format!(
-        "{indent}let off{index}_physical: i32 = (off{index} % u.packed_row_count[{index}]) * u.packed_contraction_width[{index}] + off{index} / u.packed_row_count[{index}];\n"
-    ));
-    format!("off{index}_physical")
-}
-
-/// How operand `index` is READ, given the element-offset expression the
-/// caller already computed — the WGSL counterpart of `crate::msl::operand_read`.
-/// A plain operand is a direct index; a packed operand's element offset
-/// splits into a super-block (`offset / block_elements`, scaled to a byte
-/// offset by `block_bytes`) and a position inside it (`offset % block_elements`);
-/// [`crate::render::read`] writes that split for the accessor [`push_packed_accessors`] rendered.
-pub(crate) fn wgsl_operand_read(index: usize, offset_expr: &str, codec: Option<Codec>) -> String {
-    match codec {
-        None => format!("in{index}[{offset_expr}]"),
-        Some(codec) => render::read(
-            &Wgsl::default(),
-            &codec,
-            &format!("in{index}"),
-            &format!("u32({offset_expr})"),
-            &format!("packed_element_{index}"),
-        ),
-    }
 }
 
 fn render_elementwise(
