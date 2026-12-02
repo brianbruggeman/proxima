@@ -350,7 +350,7 @@ mod tests {
     }
 
     fn named(format: NumericFormat) -> Vec<String> {
-        alloc::vec![String::from(codec_cache_key(format))]
+        alloc::vec![codec_cache_key(format)]
     }
 
     #[test]
