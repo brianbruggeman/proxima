@@ -44,6 +44,8 @@ use omega::backend::{Engine, GpuDriver, Plan, execute_plan_named_with_resident_n
 #[cfg(all(feature = "metal", target_os = "macos", feature = "instrument"))]
 use omega::backend::execute_plan_named_metal_op_timed;
 #[cfg(feature = "cuda-driver")]
+use omega::cuda::{executes_on, target::Target};
+#[cfg(feature = "cuda-driver")]
 use omega::cuda_driver::probe_bound_graph;
 #[cfg(feature = "cuda-driver")]
 use omega::{EmitDevice, emit_cuda_on_device};
@@ -189,7 +191,9 @@ fn kernel_text(_plan: &mut Plan, _named: &[(&str, QuantizedBlock<'_>)], _residen
 fn emit_source(name: &str, program: &[Op], root: NodeId, named: &[(&str, QuantizedBlock<'_>)], options: &Options) {
     let policy = options.policy();
     let sms = options.sms;
-    let bound = match probe_bound_graph(program, &[], &[root], named, policy, None) {
+    let device = EmitDevice { multiprocessors: sms };
+    let facts = executes_on(&Target::CUDA, device);
+    let bound = match probe_bound_graph(program, &[], &[root], named, policy, None, &facts) {
         Ok(bound) => bound,
         Err(error) => {
             println!("{name} bind error: {error}");
@@ -197,7 +201,7 @@ fn emit_source(name: &str, program: &[Op], root: NodeId, named: &[(&str, Quantiz
         }
     };
     for (index, op) in bound.iter().enumerate() {
-        match emit_cuda_on_device(op, policy, EmitDevice { multiprocessors: sms }) {
+        match emit_cuda_on_device(op, policy, device) {
             Ok(kernel) => println!("// {name} op{index} entry={} grid={:?}\n{}", kernel.entry, kernel.grid, kernel.source),
             Err(error) => println!("{name} op{index} emit error: {error}"),
         }

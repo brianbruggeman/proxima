@@ -33,15 +33,16 @@ use proxima_core::kv_carry::{
 };
 use proxima_primitives::sync::blocking::Mutex;
 
+use crate::backend::lower_under;
 use crate::bind_plan::{
     BindConfig, Bound, ROW_CLASS_MIN, configured_policy, finish_bound, learn_shapes_template,
-    learning_rows, lower_for, replan, shapes_at,
+    learning_rows, replan, shapes_at,
 };
 use crate::config::{ResourceConstraints, RuntimeConfig};
 use crate::cuda::target::Target;
 use crate::cuda::{
     CudaGridSpec, CudaKernel, DeviceClass, EmitDevice, conversion_headers,
-    cuda_cached_attention_class, device_scalar, executes as cuda_executes, word_scalar,
+    cuda_cached_attention_class, device_scalar, word_scalar,
 };
 use crate::cuda_kernel_cache::{
     CacheKey, decode_binary_entry, decode_entry, encode_binary_entry, encode_entry, header_digest,
@@ -367,12 +368,6 @@ impl<R: GpuRuntime> CudaDriver<R> {
     pub(crate) fn runtime(&self) -> &R {
         &self.runtime
     }
-}
-
-/// The CUDA runtime's grant, used by [`probe_bound_graph`]. Plans bind under their own runtime's
-/// [`GpuRuntime::executes`], so HIP plans through the same executor use the HIP grant.
-fn plan_grant() -> Executes {
-    cuda_executes(&Target::CUDA)
 }
 
 fn multiprocessor_count(context: &CudaContext) -> Result<u32, CudaDriverError> {
@@ -1494,7 +1489,7 @@ where
     }
 
     /// Validates a program the entry already bound and lowered under this runtime's grant
-    /// ([`lower_for`]), then emits, packs and assembles the plan: the driver only renders
+    /// ([`lower_under`]), then emits, packs and assembles the plan: the driver only renders
     /// and runs.
     pub(crate) fn plan_lowered(
         &self,
@@ -2411,6 +2406,8 @@ struct LowerMicros {
 /// the shared bind stage runs its steps: bind, prune dead ops, correct packed matmul layouts,
 /// and derive the activation quantize nodes (`activation_storage` `None` is the default
 /// q8_1 pair), so the returned map also holds each derived node's codec.
+/// `facts` is the grant a plan's runtime states ([`GpuRuntime::executes`]); the probe lowers
+/// through [`lower_under`] under it, so it shares the plan's cached lowering.
 ///
 /// # Errors
 /// Shape inference or binding fails at `symbols`, or the bound graph is not servable.
@@ -2421,25 +2418,24 @@ pub fn probe_bound_graph(
     named: &[(&str, QuantizedBlock<'_>)],
     numeric_policy: NumericPolicy,
     activation_storage: Option<NumericFormat>,
+    facts: &Executes,
 ) -> Result<Vec<BoundOp>, CudaDriverError> {
     let blocks =
         resolve_named_blocks(program, named).map_err(|_| CudaDriverError::UnsupportedGraph {
             node: NodeId(0),
             reason: "named input resolution failed",
         })?;
-    let grant = plan_grant();
-    let (_, (bound, ..)) = lower_for(
+    let (_, (bound, ..)) = lower_under(
+        facts,
+        None,
         program,
         symbols,
         &blocks,
         outputs,
-        (numeric_policy, None),
-        (true, None),
-        activation_storage,
-        None,
-        &grant,
+        (numeric_policy, false),
+        (activation_storage, &[]),
     )?;
-    validate_resolved(&bound.resolved, bound.policy, &grant)?;
+    validate_resolved(&bound.resolved, bound.policy, facts)?;
     Ok(bound.resolved)
 }
 
@@ -6513,7 +6509,7 @@ mod recording_runtime {
         }
 
         fn executes(&self) -> Executes {
-            cuda_executes(&self.target)
+            crate::cuda::executes(&self.target)
         }
 
         fn emit_target(&self) -> Target {
@@ -8154,9 +8150,13 @@ mod bind_lowered_tests {
         Extent, NodeId, Op, QuantizedBlock, ReduceInit, ScalarOp, TensorError, append, infer,
     };
 
-    use super::{BindConfig, Codec, CudaDriverError, LeafFormats, lower_for};
-    use crate::bind_plan::{bind_and_lower, bind_lowered, bind_plan};
-    use crate::cuda::{executes, target::Target};
+    use super::{
+        BindConfig, BoundOp, Codec, CudaDriverError, Executes, LeafFormats, probe_bound_graph,
+        resolve_named_blocks,
+    };
+    use crate::backend::lower_under;
+    use crate::bind_plan::{bind_and_lower, bind_lowered, bind_plan, lower_for};
+    use crate::cuda::{EmitDevice, executes, executes_on, target::Target};
 
     const PACKED_WEIGHT_ELEMENTS: usize = 256;
 
@@ -8456,6 +8456,111 @@ mod bind_lowered_tests {
         assert!(
             compared >= 2 * policies.len() * 3,
             "the refit-shaped call compared too few binds"
+        );
+    }
+
+    const CENSUS_DEVICE: EmitDevice = EmitDevice {
+        multiprocessors: 108,
+    };
+
+    fn named_packed_matmul() -> Vec<Op> {
+        let mut program = Vec::new();
+        for (name, extents) in [("activation", [1, 256]), ("weight", [64, 256])] {
+            append(
+                &mut program,
+                Op::Input {
+                    dtype: activation_dtype(&Codec::default()),
+                    shape: extents
+                        .iter()
+                        .map(|extent| Extent::Static(*extent))
+                        .collect(),
+                    name: Some(String::from(name)),
+                },
+            );
+        }
+        let product = elementwise(
+            &mut program,
+            activation_dtype(&Codec::default()),
+            ScalarOp::Multiply,
+            &[(NodeId(1), "ok->tok"), (NodeId(0), "tk->tok")],
+        )
+        .expect("product appends");
+        reduce_like(
+            &mut program,
+            ScalarOp::Add,
+            ReduceInit::Zero,
+            product,
+            "tok->tok",
+            "to->tok",
+        )
+        .expect("reduce appends");
+        program
+    }
+
+    fn probed_and_planned(
+        program: &[Op],
+        codec: Codec,
+        facts: &Executes,
+    ) -> (Vec<BoundOp>, Vec<BoundOp>) {
+        let activation = vec![0.0; 256];
+        let packed = vec![0u8; codec.packed_len(64 * 256).expect("codec packs the weight")];
+        let named = [
+            ("activation", QuantizedBlock::from(activation.as_slice())),
+            (
+                "weight",
+                QuantizedBlock::Packed {
+                    codec,
+                    bytes: &packed,
+                },
+            ),
+        ];
+        let policy = NumericPolicy::default().with_activation_quantization(true);
+        let probed = probe_bound_graph(program, &[], &[], &named, policy, None, facts)
+            .expect("the probe binds the named matmul");
+        let blocks = resolve_named_blocks(program, &named).expect("named blocks resolve");
+        let (_, (planned, ..)) = lower_under(
+            facts,
+            None,
+            program,
+            &[],
+            &blocks,
+            &[],
+            (policy, false),
+            (None, &[]),
+        )
+        .expect("the plan's entry lowers the named matmul");
+        (probed, planned.resolved)
+    }
+
+    #[test]
+    fn the_probe_lowers_to_the_ops_the_plan_lowers_under_a_real_device_grant() {
+        let program = named_packed_matmul();
+        let facts = executes_on(&Target::CUDA, CENSUS_DEVICE);
+        let mut compared = 0;
+        for codec in packed_codecs() {
+            let (probed, planned) = probed_and_planned(&program, codec, &facts);
+            assert_eq!(probed, planned, "{codec:?}");
+            compared += 1;
+        }
+        assert!(compared > 0, "no packed codec was compared");
+    }
+
+    #[test]
+    fn a_grant_without_the_device_multiprocessors_lowers_the_packed_matmul_differently() {
+        let program = named_packed_matmul();
+        let unknown = executes(&Target::CUDA);
+        let known = executes_on(&Target::CUDA, CENSUS_DEVICE);
+        let differing = packed_codecs()
+            .into_iter()
+            .filter(|codec| {
+                let (without, _) = probed_and_planned(&program, *codec, &unknown);
+                let (with, _) = probed_and_planned(&program, *codec, &known);
+                without != with
+            })
+            .count();
+        assert!(
+            differing > 0,
+            "no codec's lowering read the multiprocessor count, so the old probe grant was harmless"
         );
     }
 

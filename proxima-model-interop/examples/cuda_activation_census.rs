@@ -17,6 +17,7 @@ use std::process::ExitCode;
 
 use memmap2::Mmap;
 use omega::cuda_driver::probe_bound_graph;
+use omega::gpu_runtime::CudarcRuntime;
 use proxima_gguf::parse_complete;
 use proxima_model_interop::LoadedModel;
 use proxima_numeric::{DType, NumericFormat, NumericPolicy};
@@ -110,7 +111,8 @@ fn census(
     named: &[(&str, QuantizedBlock<'_>)],
     policy: NumericPolicy,
 ) -> Result<(), CensusError> {
-    let bound = probe_bound_graph(program, symbols, outputs, named, policy, None).map_err(failed)?;
+    let facts = CudarcRuntime::cuda_grant();
+    let bound = probe_bound_graph(program, symbols, outputs, named, policy, None, &facts).map_err(failed)?;
     let shapes = infer(program, symbols).map_err(failed)?;
     let sources: BTreeMap<NodeId, NodeId> = bound
         .iter()
