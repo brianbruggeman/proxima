@@ -8,10 +8,9 @@
 use proxima_numeric::{DType, NumericFormat, NumericPolicy};
 use proxima_tensor::{BoundOp, ScalarOp};
 
+use super::elementwise_golden_tests::narrow_tanh_op;
 use super::tests::elementwise_tanh_op;
-use super::dialect::Msl;
 use super::*;
-use crate::render::HardwareScalar;
 use crate::reduce_golden_cases_tests::{
     ROWS, WIDE_FOLD, assert_golden, dense_product_reduce, gathered_row_sum, last_axis_reduce,
     middle_axis_sum, packed_weight_product, row_sum_with_bias_epilogue, single_output_sum,
@@ -110,8 +109,7 @@ fn metal_reduce_kernel_text_is_pinned_for_tree_fold_product() {
 
 #[test]
 fn metal_reduce_kernel_text_is_pinned_for_a_narrow_accumulator_tree_fold() {
-    let narrow = HardwareScalar::narrowest(&Msl).expect("metal spells a scalar row");
-    let dtype = DType::Layout(narrow.layout());
+    let dtype = narrow_tanh_op(NumericFormat::every(), elementwise_tanh_op(1).dtype).dtype;
     let bound = last_axis_reduce(dtype, ROWS, WIDE_FOLD, ScalarOp::Maximum);
     assert!(
         folds_as_tree(&bound, NumericPolicy::llama_relaxed()),
@@ -271,4 +269,68 @@ fn metal_reduce_kernel_text_is_pinned_for_rank_one_packed_flat_block_cooperative
         pinned > 0,
         "no block format reached the generic cooperative arm"
     );
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn the_narrow_accumulator_cooperative_max_matches_the_cpu_on_the_device() {
+    use proxima_tensor::test_support::Lcg;
+    use proxima_tensor::{
+        Extent, IndexMap, Keep, NodeId, Op, QuantizedBlock, Reduce, ReduceInit, append, evaluate,
+        projection,
+    };
+
+    fn max_program(dtype: DType) -> (Vec<Op>, NodeId) {
+        let mut program = Vec::new();
+        let input = append(
+            &mut program,
+            Op::Input {
+                dtype,
+                shape: vec![Extent::Static(ROWS), Extent::Static(WIDE_FOLD)],
+                name: None,
+            },
+        );
+        let reduced = append(
+            &mut program,
+            Op::Reduce(Reduce {
+                dtype,
+                body: ScalarOp::Maximum,
+                init: ReduceInit::NegativeInfinity,
+                operand: input,
+                in_map: IndexMap::Affine(projection(2, &[0, 1])),
+                out_map: IndexMap::Affine(projection(2, &[0])),
+                keep: Keep::Reduce,
+                name: None,
+            }),
+        );
+        (program, reduced)
+    }
+
+    let wide = elementwise_tanh_op(1).dtype;
+    let narrow = narrow_tanh_op(NumericFormat::every(), wide).dtype;
+    let mut lcg = Lcg(29);
+    let data: Vec<_> = (0..ROWS * WIDE_FOLD)
+        .map(|_| lcg.next_unit() * 8.0 - 4.0)
+        .collect();
+    let (wide_program, wide_reduced) = max_program(wide);
+    let cpu = evaluate(&wide_program, &[], &[&data], &[wide_reduced]).expect("the cpu max");
+    let (program, reduced) = max_program(narrow);
+    let blocks = [QuantizedBlock::from(&data[..])];
+    let plan = crate::plan(
+        &program,
+        &[],
+        &blocks,
+        &[reduced],
+        NumericPolicy::llama_relaxed(),
+    )
+    .expect("metal plans the narrow max");
+    let run = crate::execute_plan(&plan, &blocks).expect("metal runs the narrow max");
+    assert_eq!(run.root().len(), ROWS as usize, "one maximum per row");
+    for (row, (got, want)) in run.root().iter().zip(cpu.root()).enumerate() {
+        assert!(got.is_finite(), "row {row}: metal produced {got}");
+        assert!(
+            (got - want).abs() <= want.abs() * 2.0e-3 + 1.0e-3,
+            "row {row}: metal {got} disagrees with the cpu {want}"
+        );
+    }
 }

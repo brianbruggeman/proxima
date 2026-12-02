@@ -97,7 +97,7 @@ fn elementwise_program(shape: &[u32], dtype: DType, body: ScalarOp, maps: &[Vec<
 
 /// a tanh over the first float dtype of `formats` that Metal stores as a different scalar than
 /// `wide`, so the kernel text differs from the wide one
-fn narrow_tanh_op(formats: impl Iterator<Item = NumericFormat>, wide: DType) -> BoundOp {
+pub(super) fn narrow_tanh_op(formats: impl Iterator<Item = NumericFormat>, wide: DType) -> BoundOp {
     let narrow = formats
         .filter_map(|format| format.to_dtype())
         .find(|dtype| dtype.is_float() && device_scalar_token(*dtype) != device_scalar_token(wide))
