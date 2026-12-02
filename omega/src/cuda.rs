@@ -6708,7 +6708,7 @@ mod tests {
 
     /// `Σ_k experts[ids[s], r, k] * activation[k]` over `(s, r, k)`: a stacked MoE product
     /// whose one activation row is shared by every routed expert.
-    fn stacked_expert_op(experts: u32, rows: u32, width: u32, slots: u32) -> BoundOp {
+    pub(super) fn stacked_expert_op(experts: u32, rows: u32, width: u32, slots: u32) -> BoundOp {
         stacked_expert_op_with_activation(experts, rows, width, slots, false)
     }
 

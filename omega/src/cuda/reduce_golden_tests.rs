@@ -7,7 +7,7 @@
 use proxima_numeric::{NumericFormat, NumericPolicy};
 use proxima_tensor::{BoundOp, ScalarOp};
 
-use super::tests::{elementwise_tanh_op, gathered_reduce_op, matmul_reduce_op};
+use super::tests::{elementwise_tanh_op, gathered_reduce_op, matmul_reduce_op, stacked_expert_op};
 use super::*;
 use crate::fixture_format::reading_packed;
 use crate::reduce_golden_cases_tests::{
@@ -135,4 +135,25 @@ fn cuda_reduce_kernel_text_is_pinned_for_q8_0_ungathered_lean_fold() {
     let bound = matmul_reduce_op(4, 256, ScalarOp::Add);
     let bound = reading_packed(bound.clone(), bound.operands()[0].0, Codec::Q8_0);
     pin_lean_fold("lean_fold_q8_0_ungathered", &bound);
+}
+
+#[test]
+fn cuda_reduce_kernel_text_is_pinned_for_a_route_compacted_grouped_product() {
+    let slots =
+        u32::try_from(crate::sized::CUDA_GROUPED_CONTRACTION_MIN_TOKENS).expect("minimum fits") + 8;
+    let bound = stacked_expert_op(8, 128, 512, slots);
+    let bound = reading_packed(bound.clone(), bound.operands()[0].0, Codec::Q8_0);
+    let policy = NumericPolicy::llama_relaxed().with_input_rounding(true);
+    let kernel = emit_cuda_with_policy(&bound, policy).expect("the grouped product renders");
+    assert!(
+        kernel.route_compaction_words > 0,
+        "the kernel is route compacted"
+    );
+    assert!(
+        kernel
+            .source
+            .contains("unsigned int* __restrict__ fault,\n    const unsigned int* __restrict__ route_compaction\n"),
+        "the route list parameter follows the fault record in the head"
+    );
+    pin("grouped_route_compaction", &bound, policy);
 }
