@@ -3553,20 +3553,62 @@ fn parse_rss_bsd(text: &str) -> Option<u64> {
     line.split_whitespace().next()?.parse().ok()
 }
 
+/// The timings and process footprint both stage engines report, reduced by the same row builders.
+#[derive(Debug, Clone, PartialEq)]
+struct StageTimings {
+    ttft_cold_ms: f64,
+    ttft_warm_ms: Vec<f64>,
+    decode_ms: Vec<f64>,
+    run_walls_ms: BTreeMap<usize, f64>,
+    process_real_ms: Option<f64>,
+    footprint_bytes: Option<u64>,
+    rss_bytes: Option<u64>,
+}
+
+impl StageTimings {
+    fn from_span(span: &Metrics, text: &str) -> Result<Self, HarnessError> {
+        Ok(Self {
+            ttft_cold_ms: span.ttft_cold_ms.ok_or(HarnessError::MissingLine("cold prefill"))?,
+            ttft_warm_ms: span.ttft_warm_ms.clone(),
+            decode_ms: span.tok_s.iter().map(|rate| 1000.0 / rate).collect(),
+            run_walls_ms: BTreeMap::new(),
+            process_real_ms: parse_real_ms(text),
+            footprint_bytes: parse_footprint_bytes(text).ok(),
+            rss_bytes: parse_rss_bytes(text),
+        })
+    }
+
+    fn prefill_rows(&self, sink: &mut RowSink, prompt_tokens: usize) {
+        let count = count_as_f64(prompt_tokens);
+        let tokens = count.max(1.0);
+        sink.measured(&TOKENIZE_TOKENS, count, "");
+        sink.optional(&PREFILL_MS, warm_runs_mean(&self.ttft_warm_ms).map(|millis| millis / tokens), "no warm prefill step_time lines");
+        sink.measured(&PREFILL_COLD_MS, self.ttft_cold_ms / tokens, "run 0");
+        sink.optional(&DECODE_MS, warm_runs_mean(&self.decode_ms), "no decode span records");
+    }
+
+    fn wall_rows(&self, sink: &mut RowSink, note: &str) {
+        let walls: Vec<_> = [1, 2].iter().filter_map(|run| self.run_walls_ms.get(run).copied()).collect();
+        sink.optional(&E2E_WALL_MS, warm_runs_mean(&walls), note);
+    }
+
+    fn load_rows(&self, sink: &mut RowSink, load_note: &str) {
+        let loop_ms = self.run_walls_ms.values().fold(0.0, |total, wall| total + wall);
+        sink.optional(&LOAD_MS, self.process_real_ms.map(|real| real - loop_ms), load_note);
+        sink.optional(&FIRST_REQUEST_MS, warm_runs_mean(&self.ttft_warm_ms).map(|millis| self.ttft_cold_ms - millis), "needs warm prefill");
+        sink.optional(&FOOTPRINT_BYTES, bytes_value(self.footprint_bytes), "no peak memory footprint line");
+        sink.optional(&RSS_BYTES, bytes_value(self.rss_bytes), "no maximum resident set size line");
+    }
+}
+
 /// Everything one proxima run set observed for one prompt.
 #[derive(Debug, Clone, PartialEq)]
 struct ProximaStage {
     prompt_tokens: usize,
     tokenize_ms: f64,
     detokenize_ms: f64,
-    ttft_cold_ms: f64,
-    ttft_warm_ms: Vec<f64>,
-    decode_ms: Vec<f64>,
-    run_walls_ms: BTreeMap<usize, f64>,
-    process_real_ms: Option<f64>,
+    timings: StageTimings,
     gpu_peak_bytes: Option<u64>,
-    footprint_bytes: Option<u64>,
-    rss_bytes: Option<u64>,
     kv: Option<KvBreakdown>,
     kv_peak_bytes: Option<u64>,
     attention_prefill: Option<OpProfile>,
@@ -3597,12 +3639,7 @@ fn proxima_rows(sink: &mut RowSink, input: &ProximaStage, skip_profiles: bool) {
     sink.measured(&TOKENIZE_WALL_MS, input.tokenize_ms, "in-process, no transport");
     sink.unavailable(&TOKENIZE_FLOOR_MS, "in-process call, no transport to subtract");
     sink.measured(&TOKENIZE_MS, input.tokenize_ms, "");
-    sink.measured(&TOKENIZE_TOKENS, count_as_f64(input.prompt_tokens), "");
-    let tokens = count_as_f64(input.prompt_tokens.max(1));
-    let warm = warm_runs_mean(&input.ttft_warm_ms);
-    sink.optional(&PREFILL_MS, warm.map(|millis| millis / tokens), "no warm prefill step_time lines");
-    sink.measured(&PREFILL_COLD_MS, input.ttft_cold_ms / tokens, "run 0");
-    sink.optional(&DECODE_MS, warm_runs_mean(&input.decode_ms), "no decode span records");
+    input.timings.prefill_rows(sink, input.prompt_tokens);
     let (prefill_missing, decode_missing) = profile_missing_reasons(skip_profiles);
     attention_rows(sink, input.attention_prefill, &ATTN_PREFILL_MS, &ATTN_PREFILL_SHARE, prefill_missing);
     attention_rows(sink, input.attention_decode, &ATTN_DECODE_MS, &ATTN_DECODE_SHARE, decode_missing);
@@ -3613,15 +3650,10 @@ fn proxima_rows(sink: &mut RowSink, input: &ProximaStage, skip_profiles: bool) {
     sink.measured(&DETOKENIZE_WALL_MS, input.detokenize_ms, "in-process, no transport");
     sink.unavailable(&DETOKENIZE_FLOOR_MS, "in-process call, no transport to subtract");
     sink.measured(&DETOKENIZE_MS, input.detokenize_ms, "");
-    let walls: Vec<f64> = [1, 2].iter().filter_map(|run| input.run_walls_ms.get(run).copied()).collect();
-    let wall = warm_runs_mean(&walls);
-    sink.optional(&E2E_WALL_MS, wall, "no run=done wall_ms for runs 1 and 2");
+    input.timings.wall_rows(sink, "no run=done wall_ms for runs 1 and 2");
+    let wall = sink.rows.last().and_then(|row| row.value);
     sink.optional(&E2E_EDGES_MS, wall.map(|millis| millis + input.tokenize_ms + input.detokenize_ms), "needs e2e_wall_ms");
-    let loop_ms: f64 = input.run_walls_ms.values().sum();
-    sink.optional(&LOAD_MS, input.process_real_ms.map(|real| real - loop_ms), "no /usr/bin/time real line");
-    sink.optional(&FIRST_REQUEST_MS, warm.map(|millis| input.ttft_cold_ms - millis), "needs warm prefill");
-    sink.optional(&FOOTPRINT_BYTES, bytes_value(input.footprint_bytes), "no peak memory footprint line");
-    sink.optional(&RSS_BYTES, bytes_value(input.rss_bytes), "no maximum resident set size line");
+    input.timings.load_rows(sink, "no /usr/bin/time real line");
     sink.optional(&GPU_PEAK_BYTES, bytes_value(input.gpu_peak_bytes), "no gpu_peak_bytes in run=done");
 }
 
@@ -3876,14 +3908,8 @@ fn run_proxima_stage(config: &Config, binary: &Path, vocab: &Vocab, prompt: &Sta
         prompt_tokens: prompt.ids.len(),
         tokenize_ms,
         detokenize_ms,
-        ttft_cold_ms: span.ttft_cold_ms.ok_or(HarnessError::MissingLine("cold prefill"))?,
-        ttft_warm_ms: span.ttft_warm_ms.clone(),
-        decode_ms: span.tok_s.iter().map(|rate| 1000.0 / rate).collect(),
-        run_walls_ms: parse_run_walls(&main_log),
-        process_real_ms: parse_real_ms(&main_log),
+        timings: StageTimings { run_walls_ms: parse_run_walls(&main_log), ..StageTimings::from_span(&span, &main_log)? },
         gpu_peak_bytes: span.gpu_peak_bytes,
-        footprint_bytes: parse_footprint_bytes(&main_log).ok(),
-        rss_bytes: parse_rss_bytes(&main_log),
         kv: kv_log.as_deref().and_then(parse_kv_breakdown),
         kv_peak_bytes: kv_log.as_deref().and_then(parse_kv_peak_bytes),
         attention_prefill,
@@ -4314,21 +4340,8 @@ fn fresh_incumbent(config: &Config, prompt: &StagePrompt, logs: &Path, round: us
 #[derive(Debug, Clone, PartialEq)]
 struct InprocStage {
     edges: LlamaTextEdges,
-    ttft_cold_ms: f64,
-    ttft_warm_ms: Vec<f64>,
-    decode_ms: Vec<f64>,
-    run_walls_ms: BTreeMap<usize, f64>,
-    process_real_ms: Option<f64>,
-    footprint_bytes: Option<u64>,
-    rss_bytes: Option<u64>,
+    timings: StageTimings,
     log: LlamaLog,
-}
-
-fn inproc_run_walls(text: &str) -> BTreeMap<usize, f64> {
-    parse_token_records(text)
-        .into_iter()
-        .map(|(run, records)| (run, records.iter().map(|record| per_million(record.elapsed_ns)).sum()))
-        .collect()
 }
 
 fn run_inproc_stage(config: &Config, binary: &Path, prompt: &StagePrompt, logs: &Path, round: usize) -> Result<InprocStage, HarnessError> {
@@ -4342,13 +4355,10 @@ fn run_inproc_stage(config: &Config, binary: &Path, prompt: &StagePrompt, logs: 
     let edges = run_llama_text_edges(config, prompt, &generated)?;
     Ok(InprocStage {
         edges,
-        ttft_cold_ms: metrics.ttft_cold_ms.ok_or(HarnessError::MissingLine("cold prefill"))?,
-        ttft_warm_ms: metrics.ttft_warm_ms,
-        decode_ms: metrics.tok_s.iter().map(|rate| 1000.0 / rate).collect(),
-        run_walls_ms: inproc_run_walls(&text),
-        process_real_ms: parse_real_ms(&text),
-        footprint_bytes: parse_footprint_bytes(&text).ok(),
-        rss_bytes: parse_rss_bytes(&text),
+        timings: StageTimings { run_walls_ms: parse_token_records(&text)
+            .into_iter()
+        .map(|(run, records)| (run, records.iter().map(|record| per_million(record.elapsed_ns)).sum()))
+            .collect(), ..StageTimings::from_span(&metrics, &text)? },
         log: parse_llama_log(&text),
     })
 }
@@ -4363,26 +4373,16 @@ fn inproc_kv_rows(sink: &mut RowSink, log: &LlamaLog) {
 }
 
 fn llama_inproc_rows(sink: &mut RowSink, input: &InprocStage) {
-    let tokens = count_as_f64(input.edges.tokenize_tokens.max(1));
     sink.measured(&TOKENIZE_MS, input.edges.tokenize_ms, "in-process llama_tokenize on a vocab_only model, no transport");
-    sink.measured(&TOKENIZE_TOKENS, count_as_f64(input.edges.tokenize_tokens), "");
-    let warm = warm_runs_mean(&input.ttft_warm_ms);
-    sink.optional(&PREFILL_MS, warm.map(|millis| millis / tokens), "no warm prefill step_time lines");
-    sink.measured(&PREFILL_COLD_MS, input.ttft_cold_ms / tokens, "run 0");
-    sink.optional(&DECODE_MS, warm_runs_mean(&input.decode_ms), "no decode span records");
+    input.timings.prefill_rows(sink, input.edges.tokenize_tokens);
     for spec in [&ATTN_PREFILL_MS, &ATTN_PREFILL_SHARE, &ATTN_DECODE_MS, &ATTN_DECODE_SHARE] {
         sink.unavailable(spec, "libllama exposes no per-op timer through inproc_arm");
     }
     inproc_kv_rows(sink, &input.log);
     sink.optional(&DETOKENIZE_MS, input.edges.generated_detokenize_ms, "no generated ids to detokenize");
     sink.measured(&DETOKENIZE_PROMPT_INPROC_MS, input.edges.detokenize_ms, "vocab_only model, prompt ids");
-    let walls: Vec<f64> = [1, 2].iter().filter_map(|run| input.run_walls_ms.get(run).copied()).collect();
-    sink.optional(&E2E_WALL_MS, warm_runs_mean(&walls), "DERIVED: sum of step_ns of runs 1 and 2, no run wall line");
-    let loop_ms: f64 = input.run_walls_ms.values().sum();
-    sink.optional(&LOAD_MS, input.process_real_ms.map(|real| real - loop_ms), "DERIVED: process real minus the sum of step_ns");
-    sink.optional(&FIRST_REQUEST_MS, warm.map(|millis| input.ttft_cold_ms - millis), "needs warm prefill");
-    sink.optional(&FOOTPRINT_BYTES, bytes_value(input.footprint_bytes), "no peak memory footprint line");
-    sink.optional(&RSS_BYTES, bytes_value(input.rss_bytes), "no maximum resident set size line");
+    input.timings.wall_rows(sink, "DERIVED: sum of step_ns of runs 1 and 2, no run wall line");
+    input.timings.load_rows(sink, "DERIVED: process real minus the sum of step_ns");
     sink.unavailable(&GPU_PEAK_BYTES, "inproc_arm does not report GPU memory");
 }
 
@@ -4961,8 +4961,8 @@ op_profile_kind step=3 kind=cached_attention_merge op_count=35 gpu_ms=0.500 oper
     fn kind_sum(text: &str, kind: &str) -> f64 {
         text.lines()
             .filter(|line| line.contains(&format!("kind={kind} ")))
-            .filter_map(|line| field_value(line, "gpu_ms=")?.parse::<f64>().ok())
-            .sum()
+            .filter_map(|line| field_value(line, "gpu_ms=")?.parse().ok())
+            .fold(0.0, |total, value| [total, value].iter().sum())
     }
 
     #[test]
@@ -5025,14 +5025,16 @@ op_profile_kind step=3 kind=cached_attention_merge op_count=35 gpu_ms=0.500 oper
             prompt_tokens: 26,
             tokenize_ms: 0.1,
             detokenize_ms: 0.05,
-            ttft_cold_ms: span.ttft_cold_ms.expect("cold prefill"),
-            ttft_warm_ms: span.ttft_warm_ms.clone(),
-            decode_ms: span.tok_s.iter().map(|rate| 1000.0 / rate).collect(),
-            run_walls_ms: parse_run_walls(PROX_LOG),
-            process_real_ms: parse_process_times_bsd(PROX_LOG).and_then(real_ms),
+            timings: StageTimings {
+                ttft_cold_ms: span.ttft_cold_ms.expect("cold prefill"),
+                ttft_warm_ms: span.ttft_warm_ms.clone(),
+                decode_ms: span.tok_s.iter().map(|rate| 1000.0 / rate).collect(),
+                run_walls_ms: parse_run_walls(PROX_LOG),
+                process_real_ms: parse_process_times_bsd(PROX_LOG).and_then(real_ms),
+                footprint_bytes: parse_footprint_bsd(PROX_LOG).ok(),
+                rss_bytes: parse_rss_bsd(PROX_LOG),
+            },
             gpu_peak_bytes: span.gpu_peak_bytes,
-            footprint_bytes: parse_footprint_bsd(PROX_LOG).ok(),
-            rss_bytes: parse_rss_bsd(PROX_LOG),
             kv: None,
             kv_peak_bytes: None,
             attention_prefill: None,
@@ -5041,12 +5043,12 @@ op_profile_kind step=3 kind=cached_attention_merge op_count=35 gpu_ms=0.500 oper
         let mut sink = RowSink::new(0, "proxima-new", "84", 1.5);
         proxima_rows(&mut sink, &input, false);
         let load = rows_of(&sink, "model_load_ms")[0].value.expect("load derived");
-        let walls: f64 = input.run_walls_ms.values().sum();
+        let walls = input.timings.run_walls_ms.values().fold(0.0, |total, wall| total + wall);
         assert!((load - (7530.0 - walls)).abs() < 1e-6);
         assert!(rows_of(&sink, "attention_prefill_share")[0].value.is_none());
         assert!(close(rows_of(&sink, "attention_decode_share")[0].value, 0.25));
         assert!(rows_of(&sink, "kv_write_ms_per_step")[0].note.contains("token_breakdown"));
-        assert_eq!(input.run_walls_ms.len(), 3);
+        assert_eq!(input.timings.run_walls_ms.len(), 3);
     }
 
     #[test]
