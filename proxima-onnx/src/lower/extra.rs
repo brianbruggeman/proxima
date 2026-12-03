@@ -746,3 +746,25 @@ pub(super) fn lower_swiglu(
     bind_pointwise(values, node, gate, result);
     Ok(())
 }
+
+/// `Selu(x; alpha = 1.67326, gamma = 1.0507) = gamma * x` for `x > 0`,
+/// `gamma * alpha * (exp(x) - 1)` otherwise: [`lower_elu`]'s select scaled by
+/// `gamma`.
+pub(super) fn lower_selu(
+    program: &mut Vec<Op>,
+    values: &mut alloc::collections::BTreeMap<String, Value>,
+    node: &NodeProto<'_>,
+) -> Result<(), LowerError> {
+    // these literals round to the spec constants 1.67326319217681884765625 and 1.05070102214813232421875
+    let alpha = finite_alpha(node, "alpha", 1.673_263_2)?;
+    let gamma = finite_alpha(node, "gamma", 1.050_701)?;
+    let input = lookup(values, node, 0)?.clone();
+    let rank = real_rank(&input);
+    let gate = positive_gate(program, input.node, rank);
+    let shifted = exponential_minus_one(program, input.node, rank);
+    let negative = pointwise_constant(program, ScalarOp::Multiply, shifted, alpha, rank);
+    let selected = pointwise_select(program, gate, input.node, negative, rank);
+    let result = pointwise_constant(program, ScalarOp::Multiply, selected, gamma, rank);
+    bind_pointwise(values, node, input, result);
+    Ok(())
+}

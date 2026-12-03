@@ -616,3 +616,51 @@ fn onnx_lower_extra_swiglu_rejects_mismatched_shapes() {
         "{outcome:?}"
     );
 }
+
+// node test test_selu_example: alpha = 2, gamma = 3, x = [-1, 0, 1]
+#[test]
+fn onnx_lower_extra_selu_node_example() {
+    assert_activation_on!(
+        "Selu",
+        vec![float_attribute("alpha", 2.0), float_attribute("gamma", 3.0)],
+        [-1.0, 0.0, 1.0],
+        [-3.792_723_2, 0.0, 3.0]
+    );
+}
+
+// gamma * x for x > 0, gamma * alpha * (exp(x) - 1) otherwise; alpha = 2, gamma = 3
+#[test]
+fn onnx_lower_extra_selu_with_alpha_and_gamma() {
+    assert_activation!(
+        "Selu",
+        vec![float_attribute("alpha", 2.0), float_attribute("gamma", 3.0)],
+        [-5.701_277_6, -3.792_723_4, 0.0, 3.0, 7.5]
+    );
+}
+
+#[test]
+fn onnx_lower_extra_selu_defaults_are_the_spec_constants() {
+    assert_activation!(
+        "Selu",
+        Vec::new(),
+        [-1.670_568_7, -1.111_330_7, 0.0, 1.050_701, 2.626_752_6]
+    );
+}
+
+#[test]
+fn onnx_lower_extra_selu_rejects_a_non_finite_gamma() {
+    let outcome = run(
+        vec![node(
+            "Selu",
+            &["x"],
+            "y",
+            vec![float_attribute("gamma", ConstantLiteral::INFINITY)],
+        )],
+        vec![float_tensor("x", &[1], &[1.0])],
+    );
+
+    assert!(
+        matches!(&outcome, Err(LowerError::UnsupportedShape { reason, .. }) if reason.contains("gamma")),
+        "{outcome:?}"
+    );
+}

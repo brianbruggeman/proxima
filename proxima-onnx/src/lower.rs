@@ -542,6 +542,7 @@ pub const SUPPORTED_OPS: &[&str] = &[
     "Mish",
     "Swish",
     "SwiGLU",
+    "Selu",
 ];
 
 fn lower_node(
@@ -624,6 +625,7 @@ fn lower_node(
         "Mish" => extra::lower_mish(program, values, node),
         "Swish" => extra::lower_swish(program, values, node),
         "SwiGLU" => extra::lower_swiglu(program, values, node),
+        "Selu" => extra::lower_selu(program, values, node),
         other => Err(LowerError::UnsupportedOp {
             name: node.name.to_string(),
             op_type: other.to_string(),
