@@ -29,7 +29,8 @@ use omega::bind_plan::{BindConfig, bind_and_lower};
 use omega::msl::executes_for;
 use omega::{Codec, EmitKnobs};
 use proxima_gguf::quant::q4_k::{BLOCK_BYTES, QK_K, dequantize, quantize};
-use proxima_numeric::{DType, NumericPolicy};
+use proxima_numeric::compare::max_abs_diff;
+use proxima_numeric::{DType, NumericFormat, NumericPolicy, PackedRows};
 use proxima_tensor::bind::LeafFormats;
 use proxima_tensor::test_support::Lcg;
 use proxima_tensor::{
@@ -69,13 +70,47 @@ enum Activation {
 struct Cell {
     program: Vec<Op>,
     sum: NodeId,
-    leaves: Vec<Vec<f32>>,
-    effective: Vec<f32>,
+    leaves: Vec<PackedRows>,
+    effective: PackedRows,
 }
 
-fn random_vec(seed: u64, count: usize) -> Vec<f32> {
+macro_rules! rows {
+    ($values:expr) => {
+        PackedRows::from_values(&NumericFormat::host_element(), &$values)
+            .expect("the host element holds its own values")
+    };
+}
+
+macro_rules! decoded {
+    ($rows:expr) => {{
+        let mut out = Vec::new();
+        $rows.decode_all(&mut out).expect("host rows decode");
+        out
+    }};
+}
+
+fn host_dtype(format: &NumericFormat) -> DType {
+    let NumericFormat::Scalar(layout) = format else {
+        panic!("the host element is a scalar layout");
+    };
+    DType::Layout(*layout)
+}
+
+/// The format whose block is exactly what `quantize` writes: the elements and bytes of one
+/// `quantize` block.
+fn quantized_codec(elements: usize, bytes: usize) -> Codec {
+    Codec::every()
+        .find(|format| {
+            usize::from(format.elements_per_block()) == elements
+                && usize::from(format.bytes_per_block()) == bytes
+        })
+        .expect("a described format holds the quantizer's block")
+}
+
+fn random_rows(seed: u64, count: usize) -> PackedRows {
     let mut lcg = Lcg(seed);
-    (0..count).map(|_| lcg.next_unit()).collect()
+    let values: Vec<_> = (0..count).map(|_| lcg.next_unit()).collect();
+    rows!(values)
 }
 
 fn input(program: &mut Vec<Op>, dtype: DType, dims: &[u32]) -> NodeId {
@@ -101,13 +136,14 @@ fn input_names(program: &[Op]) -> Vec<String> {
 
 fn multiply(
     program: &mut Vec<Op>,
+    dtype: DType,
     left: (NodeId, IndexPattern),
     right: (NodeId, IndexPattern),
 ) -> NodeId {
     append(
         program,
         Op::Elementwise {
-            dtype: DType::FLOAT32,
+            dtype,
             body: ScalarOp::Multiply,
             operands: vec![
                 (left.0, IndexMap::Affine(left.1)),
@@ -118,12 +154,12 @@ fn multiply(
     )
 }
 
-fn reduce(program: &mut Vec<Op>, operand: NodeId, rank: u16) -> NodeId {
+fn reduce(program: &mut Vec<Op>, dtype: DType, operand: NodeId, rank: u16) -> NodeId {
     let all: Vec<u16> = (0..rank).collect();
     append(
         program,
         Op::Reduce(Reduce {
-            dtype: DType::FLOAT32,
+            dtype,
             body: ScalarOp::Add,
             init: ReduceInit::Zero,
             operand,
@@ -139,10 +175,11 @@ fn reduce(program: &mut Vec<Op>, operand: NodeId, rank: u16) -> NodeId {
 /// shape's rank, the leaf data it reads and the flat `[rows, K]` values it computes.
 fn activation_node(
     program: &mut Vec<Op>,
+    dtype: DType,
     rows: u32,
     spelling: Spelling,
     activation: Activation,
-) -> (NodeId, Vec<Vec<f32>>, Vec<f32>) {
+) -> (NodeId, Vec<PackedRows>, PackedRows) {
     let count = rows as usize * IN_DIM as usize;
     let natural: Vec<u32> = match spelling {
         Spelling::Real => vec![rows, 1, HEADS, HEAD_DIM],
@@ -150,28 +187,35 @@ fn activation_node(
         Spelling::Flattened => vec![rows, IN_DIM],
     };
     if activation == Activation::Leaf {
-        let node = input(program, DType::FLOAT32, &natural);
-        let data = random_vec(97 + u64::from(rows), count);
+        let node = input(program, dtype, &natural);
+        let data = random_rows(97 + u64::from(rows), count);
         return (node, vec![data.clone()], data);
     }
     let scale_len = match spelling {
         Spelling::Real | Spelling::SizeOneRemoved => HEAD_DIM as usize,
         Spelling::Flattened => IN_DIM as usize,
     };
-    let (first_data, scale, third_data) = (
-        random_vec(11 + u64::from(rows), count),
-        random_vec(13, scale_len),
-        random_vec(17 + u64::from(rows), count),
+    let (first_data, scale_data, third_data) = (
+        random_rows(11 + u64::from(rows), count),
+        random_rows(13, scale_len),
+        random_rows(17 + u64::from(rows), count),
+    );
+    let (first_values, scale, third_values) = (
+        decoded!(first_data),
+        decoded!(scale_data),
+        decoded!(third_data),
     );
     let rank = natural.len() as u16;
     let identity: Vec<u16> = (0..rank).collect();
     if activation == Activation::MultiTermChain {
-        let scale = random_vec(13, IN_DIM as usize);
-        let first = input(program, DType::FLOAT32, &[rows, IN_DIM]);
-        let scale_node = input(program, DType::FLOAT32, &[HEADS, HEAD_DIM]);
-        let third = input(program, DType::FLOAT32, &natural);
+        let scale_data = random_rows(13, IN_DIM as usize);
+        let scale = decoded!(scale_data);
+        let first = input(program, dtype, &[rows, IN_DIM]);
+        let scale_node = input(program, dtype, &[HEADS, HEAD_DIM]);
+        let third = input(program, dtype, &natural);
         let scaled = multiply(
             program,
+            dtype,
             (
                 first,
                 affine(
@@ -192,37 +236,44 @@ fn activation_node(
         );
         let node = multiply(
             program,
+            dtype,
             (scaled, projection(4, &[0, 2, 3])),
             (third, projection(4, &identity)),
         );
-        let effective = (0..count)
-            .map(|at| (first_data[at] * scale[at % IN_DIM as usize]) * third_data[at])
+        let effective: Vec<_> = (0..count)
+            .map(|at| (first_values[at] * scale[at % IN_DIM as usize]) * third_values[at])
             .collect();
-        return (node, vec![first_data, scale, third_data], effective);
+        return (
+            node,
+            vec![first_data, scale_data, third_data],
+            rows!(effective),
+        );
     }
     let (node, effective) = match spelling {
         Spelling::Real => {
-            let first = input(program, DType::FLOAT32, &[rows, HEAD_DIM, HEADS, 1]);
-            let scale_node = input(program, DType::FLOAT32, &[HEAD_DIM]);
-            let third = input(program, DType::FLOAT32, &[rows, HEADS, 1, HEAD_DIM]);
+            let first = input(program, dtype, &[rows, HEAD_DIM, HEADS, 1]);
+            let scale_node = input(program, dtype, &[HEAD_DIM]);
+            let third = input(program, dtype, &[rows, HEADS, 1, HEAD_DIM]);
             let scaled = multiply(
                 program,
+                dtype,
                 (first, projection(4, &identity)),
                 (scale_node, projection(4, &[1])),
             );
             let node = multiply(
                 program,
+                dtype,
                 (scaled, projection(4, &[0, 3, 2, 1])),
                 (third, projection(4, &[0, 2, 1, 3])),
             );
             let (heads, dim, rows_n) = (HEADS as usize, HEAD_DIM as usize, rows as usize);
-            let mut effective = vec![0.0f32; count];
+            let mut effective = vec![0.0; count];
             for token in 0..rows_n {
                 for head in 0..heads {
                     for lane in 0..dim {
-                        let from_first = first_data[(token * dim + lane) * heads + head];
+                        let from_first = first_values[(token * dim + lane) * heads + head];
                         let value = (from_first * scale[lane])
-                            * third_data[(token * heads + head) * dim + lane];
+                            * third_values[(token * heads + head) * dim + lane];
                         effective[token * heads * dim + head * dim + lane] = value;
                     }
                 }
@@ -230,38 +281,44 @@ fn activation_node(
             (node, effective)
         }
         Spelling::SizeOneRemoved | Spelling::Flattened => {
-            let first = input(program, DType::FLOAT32, &natural);
-            let scale_node = input(program, DType::FLOAT32, &[scale_len as u32]);
-            let third = input(program, DType::FLOAT32, &natural);
+            let first = input(program, dtype, &natural);
+            let scale_node = input(program, dtype, &[scale_len as u32]);
+            let third = input(program, dtype, &natural);
             let scaled = multiply(
                 program,
+                dtype,
                 (first, projection(rank, &identity)),
                 (scale_node, projection(rank, &[rank - 1])),
             );
             let node = multiply(
                 program,
+                dtype,
                 (scaled, projection(rank, &identity)),
                 (third, projection(rank, &identity)),
             );
-            let effective = (0..count)
-                .map(|at| (first_data[at] * scale[at % scale_len]) * third_data[at])
+            let effective: Vec<_> = (0..count)
+                .map(|at| (first_values[at] * scale[at % scale_len]) * third_values[at])
                 .collect();
             (node, effective)
         }
     };
-    (node, vec![first_data, scale, third_data], effective)
+    (
+        node,
+        vec![first_data, scale_data, third_data],
+        rows!(effective),
+    )
 }
 
-fn cell(rows: u32, spelling: Spelling, activation: Activation) -> Cell {
+fn cell(dtype: DType, rows: u32, spelling: Spelling, activation: Activation) -> Cell {
     let mut program = Vec::new();
-    input(&mut program, DType::FLOAT32, &[IN_DIM, OUT_DIM]);
+    input(&mut program, dtype, &[IN_DIM, OUT_DIM]);
     let weight = NodeId(0);
     let (activation_node, leaves, effective) =
-        activation_node(&mut program, rows, spelling, activation);
+        activation_node(&mut program, dtype, rows, spelling, activation);
     let ones = append(
         &mut program,
         Op::Constant {
-            dtype: DType::FLOAT32,
+            dtype,
             shape: match spelling {
                 Spelling::Real => vec![
                     Extent::Static(HEADS),
@@ -322,13 +379,14 @@ fn cell(rows: u32, spelling: Spelling, activation: Activation) -> Cell {
             3,
         ),
     };
-    let scaled_weight = multiply(&mut program, (weight, weight_map), (ones, ones_map));
+    let scaled_weight = multiply(&mut program, dtype, (weight, weight_map), (ones, ones_map));
     let product = multiply(
         &mut program,
+        dtype,
         (activation_node, activation_map),
         (scaled_weight, weight_in_product),
     );
-    let sum = reduce(&mut program, product, rank);
+    let sum = reduce(&mut program, dtype, product, rank);
     Cell {
         program,
         sum,
@@ -338,49 +396,43 @@ fn cell(rows: u32, spelling: Spelling, activation: Activation) -> Cell {
 }
 
 /// `OUT_DIM` rows of `IN_DIM` elements in GGUF's `[out, in]` row-major Q4_K layout.
-fn pack_rows(rows: &[Vec<f32>]) -> Vec<u8> {
+fn pack_rows(rows: &[PackedRows]) -> Vec<u8> {
     let row_bytes = IN_DIM as usize / QK_K * BLOCK_BYTES;
     let mut packed = vec![0u8; rows.len() * row_bytes];
     for (row, out) in rows.iter().zip(packed.chunks_exact_mut(row_bytes)) {
-        quantize(row, out).expect("in_dim is a whole multiple of QK_K");
+        quantize(&decoded!(row), out).expect("in_dim is a whole multiple of QK_K");
     }
     packed
 }
 
 /// `expected[token * OUT_DIM + out]`: dequantize each weight row, dot it with each activation row.
-fn reference(packed: &[u8], activation: &[f32]) -> Vec<f32> {
+fn reference(packed: &[u8], activation: &PackedRows) -> PackedRows {
     let row_bytes = IN_DIM as usize / QK_K * BLOCK_BYTES;
     let mut weights = Vec::new();
     for row_packed in packed.chunks_exact(row_bytes) {
-        let mut row = vec![0.0f32; IN_DIM as usize];
+        let mut row = vec![0.0; IN_DIM as usize];
         dequantize(row_packed, &mut row).expect("packed row dequantizes");
         weights.push(row);
     }
+    let activation = decoded!(activation);
     let mut expected = Vec::new();
     for token in activation.as_chunks::<{ IN_DIM as usize }>().0 {
         for row in &weights {
-            let dot: f64 = row
+            let dot = row
                 .iter()
                 .zip(token)
-                .map(|(weight, value)| f64::from(*weight) * f64::from(*value))
-                .sum();
-            expected.push(dot as f32);
+                .fold(libm::fabs(0.0), |sum, (weight, value)| {
+                    libm::fma((*weight).into(), (*value).into(), sum)
+                });
+            expected.push(dot as _);
         }
     }
-    expected
+    rows!(expected)
 }
 
-fn worst_abs(left: &[f32], right: &[f32]) -> f32 {
-    left.iter()
-        .zip(right)
-        .map(|(a, b)| (a - b).abs())
-        .fold(0.0, |worst, delta| {
-            if delta.is_nan() {
-                f32::INFINITY
-            } else {
-                worst.max(delta)
-            }
-        })
+/// The worst absolute difference; a NaN anywhere makes it unbounded.
+fn worst_abs(left: &PackedRows, right: &PackedRows) -> PackedRows {
+    max_abs_diff(left, right).unwrap_or_else(|_| rows!([1.0 / 0.0]))
 }
 
 /// The chosen form, read off the op `bind_and_lower` (the stage `omega::plan` runs) produced.
@@ -411,17 +463,23 @@ fn chosen_form(cell: &Cell, blocks: &[QuantizedBlock<'_>]) -> String {
 }
 
 fn run_cell(spelling: Spelling, activation: Activation, rows: u32) {
-    let weight_rows: Vec<Vec<f32>> = (0..OUT_DIM)
-        .map(|row| random_vec(7_000 + u64::from(row), IN_DIM as usize))
+    let weight_rows: Vec<PackedRows> = (0..OUT_DIM)
+        .map(|row| random_rows(7_000 + u64::from(row), IN_DIM as usize))
         .collect();
     let packed = pack_rows(&weight_rows);
-    let cell = cell(rows, spelling, activation);
+    let dtype = host_dtype(&NumericFormat::host_element());
+    let cell = cell(dtype, rows, spelling, activation);
     let expected = reference(&packed, &cell.effective);
+    let leaves: Vec<Vec<_>> = cell.leaves.iter().map(|leaf| decoded!(leaf)).collect();
     let mut blocks = vec![QuantizedBlock::Packed {
-        codec: Codec::Q4K,
+        codec: quantized_codec(QK_K, BLOCK_BYTES),
         bytes: &packed,
     }];
-    blocks.extend(cell.leaves.iter().map(|leaf| QuantizedBlock::Float32(leaf)));
+    blocks.extend(
+        leaves
+            .iter()
+            .map(|leaf| QuantizedBlock::from(leaf.as_slice())),
+    );
     let form = chosen_form(&cell, &blocks);
 
     let names = input_names(&cell.program);
@@ -458,15 +516,16 @@ fn run_cell(spelling: Spelling, activation: Activation, rows: u32) {
     let label = format!("{spelling:?}/{activation:?} rows={rows}");
     assert_eq!(cpu_root.len(), count, "{label}: cpu produced no output");
     assert_eq!(metal_root.len(), count, "{label}: metal produced no output");
-    let cpu_error = worst_abs(cpu_root, &expected);
-    let metal_error = worst_abs(metal_root, &expected);
-    let metal_vs_cpu = worst_abs(metal_root, cpu_root);
+    let (cpu_rows, metal_rows) = (rows!(cpu_root), rows!(metal_root));
+    let cpu_error = decoded!(worst_abs(&cpu_rows, &expected))[0];
+    let metal_error = decoded!(worst_abs(&metal_rows, &expected))[0];
+    let metal_vs_cpu = decoded!(worst_abs(&metal_rows, &cpu_rows))[0];
     eprintln!(
         "CELL {label} | {form} | max_abs_err metal_vs_reference={metal_error:e} cpu_vs_reference={cpu_error:e} metal_vs_cpu={metal_vs_cpu:e}"
     );
-    let peak = expected
+    let peak = decoded!(expected)
         .iter()
-        .fold(0.0f32, |peak, value| peak.max(value.abs()));
+        .fold(libm::fabsf(0.0), |peak, value| peak.max(value.abs()));
     assert!(
         cpu_error <= 0.02 * peak,
         "{label}: cpu disagrees with the dequantize+dot reference (max_abs_err={cpu_error}, peak={peak}); the reference is not trustworthy"

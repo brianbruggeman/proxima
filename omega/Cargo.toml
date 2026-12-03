@@ -703,6 +703,7 @@ anyhow = "1.0.104"
 conflaguration = { workspace = true, features = ["toml"] }
 criterion.workspace = true
 half = { version = "2.7.1", default-features = false }
+libm = "0.2.16"
 moe_test_json = { version = "1.0.151", package = "serde_json", default-features = false, features = ["alloc"] }
 naga = { version = "30.0.1", features = ["wgsl-in"] }
 proxima = { workspace = true, features = ["test-support", "test-support-tokio"] }

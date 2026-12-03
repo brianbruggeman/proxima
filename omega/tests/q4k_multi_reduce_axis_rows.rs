@@ -16,7 +16,8 @@ use omega::bind_plan::{bind_inputs, bind_lowered};
 use omega::msl::GroupedGemmFormats;
 use proxima_gguf::quant::q4_k::{BLOCK_BYTES, QK_K, dequantize, quantize};
 use proxima_numeric::codec::Codec;
-use proxima_numeric::{DType, NumericPolicy};
+use proxima_numeric::compare::{max_abs_diff, rms_rel};
+use proxima_numeric::{DType, NumericFormat, NumericPolicy, PackedRows};
 use proxima_tensor::bind::LeafFormats;
 use proxima_tensor::test_support::Lcg;
 use proxima_tensor::{
@@ -56,44 +57,80 @@ enum Weight {
     Dense,
 }
 
-fn random_vec(seed: u64, count: usize, scale: f32) -> Vec<f32> {
+macro_rules! rows {
+    ($values:expr) => {
+        PackedRows::from_values(&NumericFormat::host_element(), &$values)
+            .expect("the host element holds its own values")
+    };
+}
+
+macro_rules! decoded {
+    ($rows:expr) => {{
+        let mut out = Vec::new();
+        $rows.decode_all(&mut out).expect("host rows decode");
+        out
+    }};
+}
+
+fn host_dtype(format: &NumericFormat) -> DType {
+    let NumericFormat::Scalar(layout) = format else {
+        panic!("the host element is a scalar layout");
+    };
+    DType::Layout(*layout)
+}
+
+fn tolerance() -> PackedRows {
+    rows!([1e-5])
+}
+
+fn below(metric: &PackedRows, limit: &PackedRows) -> bool {
+    decoded!(metric)[0] < decoded!(limit)[0]
+}
+
+fn shown(metric: &PackedRows) -> String {
+    format!("{:.3e}", decoded!(metric)[0])
+}
+
+fn random_rows(seed: u64, count: usize, scale: &PackedRows) -> PackedRows {
+    let scale = decoded!(scale);
     let mut lcg = Lcg(seed);
-    (0..count)
-        .map(|_| (lcg.next_unit() * 2.0 - 1.0) * scale)
-        .collect()
+    let values: Vec<_> = (0..count)
+        .map(|_| (lcg.next_unit() * 2.0 - 1.0) * scale[0])
+        .collect();
+    rows!(values)
 }
 
 fn tokens_extent() -> Extent {
     Extent::Symbolic(0)
 }
 
-fn leaf(program: &mut Vec<Op>, shape: Vec<Extent>) -> NodeId {
+fn leaf(program: &mut Vec<Op>, dtype: DType, shape: Vec<Extent>) -> NodeId {
     append(
         program,
         Op::Input {
-            dtype: DType::FLOAT32,
+            dtype,
             shape,
             name: None,
         },
     )
 }
 
-fn ones(program: &mut Vec<Op>, shape: &[u32]) -> NodeId {
+fn ones(program: &mut Vec<Op>, dtype: DType, shape: &[u32]) -> NodeId {
     append(
         program,
         Op::Constant {
-            dtype: DType::FLOAT32,
+            dtype,
             shape: shape.iter().map(|&extent| Extent::Static(extent)).collect(),
             value: 1.0,
         },
     )
 }
 
-fn multiply(program: &mut Vec<Op>, operands: Vec<(NodeId, IndexMap)>) -> NodeId {
+fn multiply(program: &mut Vec<Op>, dtype: DType, operands: Vec<(NodeId, IndexMap)>) -> NodeId {
     append(
         program,
         Op::Elementwise {
-            dtype: DType::FLOAT32,
+            dtype,
             body: ScalarOp::Multiply,
             operands,
             name: None,
@@ -101,12 +138,18 @@ fn multiply(program: &mut Vec<Op>, operands: Vec<(NodeId, IndexMap)>) -> NodeId 
     )
 }
 
-fn reduce_to(program: &mut Vec<Op>, operand: NodeId, rank: u16, kept: &[u16]) -> NodeId {
+fn reduce_to(
+    program: &mut Vec<Op>,
+    dtype: DType,
+    operand: NodeId,
+    rank: u16,
+    kept: &[u16],
+) -> NodeId {
     let all: Vec<u16> = (0..rank).collect();
     append(
         program,
         Op::Reduce(Reduce {
-            dtype: DType::FLOAT32,
+            dtype,
             body: ScalarOp::Add,
             init: ReduceInit::Zero,
             operand,
@@ -146,21 +189,23 @@ fn activation_sizes(variant: Variant, tokens: usize) -> Vec<usize> {
     }
 }
 
-fn activation_inputs(variant: Variant, tokens: usize) -> Vec<Vec<f32>> {
+fn activation_inputs(variant: Variant, tokens: usize) -> Vec<PackedRows> {
+    let unit = rows!([1.0]);
     activation_sizes(variant, tokens)
         .into_iter()
         .enumerate()
-        .map(|(slot, count)| random_vec(9_000 + 10 * tokens as u64 + slot as u64, count, 1.0))
+        .map(|(slot, count)| random_rows(9_000 + 10 * tokens as u64 + slot as u64, count, &unit))
         .collect()
 }
 
 /// The `[T, K]` activation the contraction effectively reads, computed on the host.
-fn effective_activation(variant: Variant, inputs: &[Vec<f32>], tokens: usize) -> Vec<f32> {
+fn effective_activation(variant: Variant, inputs: &[PackedRows], tokens: usize) -> PackedRows {
     if !variant.chain {
         return inputs[0].clone();
     }
+    let inputs: Vec<Vec<_>> = inputs.iter().map(|values| decoded!(values)).collect();
     let (heads, dim) = (HEADS as usize, HEAD_DIM as usize);
-    let mut out = vec![0.0f32; tokens * K];
+    let mut out = vec![0.0; tokens * K];
     for token in 0..tokens {
         for head in 0..heads {
             for index in 0..dim {
@@ -172,10 +217,10 @@ fn effective_activation(variant: Variant, inputs: &[Vec<f32>], tokens: usize) ->
             }
         }
     }
-    out
+    rows!(out)
 }
 
-fn build_activation(program: &mut Vec<Op>, variant: Variant) -> NodeId {
+fn build_activation(program: &mut Vec<Op>, dtype: DType, variant: Variant) -> NodeId {
     let unit = u16::from(variant.unit);
     let rank = 3 + unit;
     let (heads_axis, dim_axis) = (1 + unit, 2 + unit);
@@ -192,10 +237,11 @@ fn build_activation(program: &mut Vec<Op>, variant: Variant) -> NodeId {
             vec![Extent::Static(HEADS), Extent::Static(HEAD_DIM)],
         ]
         .concat();
-        return leaf(program, shape);
+        return leaf(program, dtype, shape);
     }
     let n149 = leaf(
         program,
+        dtype,
         [
             vec![tokens, Extent::Static(HEAD_DIM), Extent::Static(HEADS)],
             unit_extent.clone(),
@@ -204,25 +250,31 @@ fn build_activation(program: &mut Vec<Op>, variant: Variant) -> NodeId {
     );
     let n158 = leaf(
         program,
+        dtype,
         [vec![tokens, Extent::Static(HEADS)], unit_extent.clone()].concat(),
     );
-    let n29 = leaf(program, vec![Extent::Static(HEAD_DIM)]);
-    let n51 = leaf(program, vec![tokens, Extent::Static(K as u32)]);
+    let n29 = leaf(program, dtype, vec![Extent::Static(HEAD_DIM)]);
+    let n51 = leaf(program, dtype, vec![tokens, Extent::Static(K as u32)]);
     let mut gate_axes = vec![0, 2];
     if variant.unit {
         gate_axes.push(3);
     }
     let n159 = multiply(
         program,
+        dtype,
         vec![(n149, ids(rank)), (n158, pick(rank, &gate_axes))],
     );
-    let n160 = multiply(program, vec![(n159, ids(rank)), (n29, pick(rank, &[1]))]);
+    let n160 = multiply(
+        program,
+        dtype,
+        vec![(n159, ids(rank)), (n29, pick(rank, &[1]))],
+    );
     let ones_shape: Vec<u32> = if variant.unit {
         vec![HEADS, 1, HEAD_DIM]
     } else {
         vec![HEADS, HEAD_DIM]
     };
-    let n66 = ones(program, &ones_shape);
+    let n66 = ones(program, dtype, &ones_shape);
     let ones_axes: Vec<u16> = (1..rank).collect();
     let mut terms = vec![
         AxisTerm::scaled(1, HEAD_DIM as i32),
@@ -233,6 +285,7 @@ fn build_activation(program: &mut Vec<Op>, variant: Variant) -> NodeId {
     }
     let n70 = multiply(
         program,
+        dtype,
         vec![
             (
                 n51,
@@ -250,6 +303,7 @@ fn build_activation(program: &mut Vec<Op>, variant: Variant) -> NodeId {
     gated_axes.push(dim_axis);
     multiply(
         program,
+        dtype,
         vec![
             (n160, pick(rank, &normed_axes)),
             (n70, pick(rank, &gated_axes)),
@@ -258,13 +312,14 @@ fn build_activation(program: &mut Vec<Op>, variant: Variant) -> NodeId {
 }
 
 /// Weight leaf `[K, N]` first (graph order; packed bytes are N rows of K), then the activation.
-fn build_program(variant: Variant) -> (Vec<Op>, NodeId) {
+fn build_program(dtype: DType, variant: Variant) -> (Vec<Op>, NodeId) {
     let mut program = Vec::new();
     let weight = leaf(
         &mut program,
+        dtype,
         extents(&[Extent::Static(K as u32), Extent::Static(N as u32)]),
     );
-    let act = build_activation(&mut program, variant);
+    let act = build_activation(&mut program, dtype, variant);
     let (heads, dim_stride, row_stride) = (HEADS, HEAD_DIM as i32, K as i32);
     let _ = heads;
     let (rank, spread) = if variant.unit {
@@ -273,7 +328,7 @@ fn build_program(variant: Variant) -> (Vec<Op>, NodeId) {
         } else {
             ([HEADS, 1, HEAD_DIM], 0, 1)
         };
-        let scale = ones(&mut program, &shape);
+        let scale = ones(&mut program, dtype, &shape);
         let terms = [
             AxisTerm::scaled(unit_axis, row_stride),
             AxisTerm::scaled(head_axis, dim_stride),
@@ -281,6 +336,7 @@ fn build_program(variant: Variant) -> (Vec<Op>, NodeId) {
         ];
         let spread = multiply(
             &mut program,
+            dtype,
             vec![
                 (
                     weight,
@@ -301,10 +357,11 @@ fn build_program(variant: Variant) -> (Vec<Op>, NodeId) {
             ),
         )
     } else {
-        let scale = ones(&mut program, &[HEADS, HEAD_DIM]);
+        let scale = ones(&mut program, dtype, &[HEADS, HEAD_DIM]);
         let terms = [AxisTerm::scaled(0, dim_stride), AxisTerm::scaled(1, 1)];
         let spread = multiply(
             &mut program,
+            dtype,
             vec![
                 (
                     weight,
@@ -318,19 +375,33 @@ fn build_program(variant: Variant) -> (Vec<Op>, NodeId) {
     let act_axes: Vec<u16> = (0..rank - 1).collect();
     let product = multiply(
         &mut program,
+        dtype,
         vec![
             (act, pick(rank, &act_axes)),
             (spread.0, pick(rank, &spread.1)),
         ],
     );
-    let root = reduce_to(&mut program, product, rank, &[0, rank - 1]);
+    let root = reduce_to(&mut program, dtype, product, rank, &[0, rank - 1]);
     (program, root)
 }
 
 struct Fixture {
+    dtype: DType,
+    packed_codec: Codec,
     packed: Vec<u8>,
-    dense_kn: Vec<f32>,
-    deq_rows: Vec<Vec<f32>>,
+    dense_kn: PackedRows,
+    deq_rows: Vec<PackedRows>,
+}
+
+/// The format whose block is exactly what `quantize` writes: the elements and bytes of one
+/// `quantize` block.
+fn quantized_codec(elements: usize, bytes: usize) -> Codec {
+    Codec::every()
+        .find(|format| {
+            usize::from(format.elements_per_block()) == elements
+                && usize::from(format.bytes_per_block()) == bytes
+        })
+        .expect("a described format holds the quantizer's block")
 }
 
 /// Rows quantized through the crate's own `quantize`; `dense_kn` is the dequantized
@@ -339,52 +410,62 @@ fn fixture() -> Fixture {
     let blocks_per_row = K / QK_K;
     let mut packed = vec![0u8; N * blocks_per_row * BLOCK_BYTES];
     let mut deq_rows = Vec::with_capacity(N);
+    let weight_scale = rows!([0.1]);
     for (row, bytes) in packed
         .chunks_exact_mut(blocks_per_row * BLOCK_BYTES)
         .enumerate()
     {
-        let values = random_vec(7_000 + row as u64, K, 0.1);
-        quantize(&values, bytes).expect("K is a whole multiple of QK_K");
-        let mut deq = vec![0.0f32; K];
+        let values = random_rows(7_000 + row as u64, K, &weight_scale);
+        quantize(&decoded!(values), bytes).expect("K is a whole multiple of QK_K");
+        let mut deq = vec![0.0; K];
         dequantize(bytes, &mut deq).expect("packed row dequantizes");
-        deq_rows.push(deq);
+        deq_rows.push(rows!(deq));
     }
-    let mut dense_kn = vec![0.0f32; K * N];
+    let mut dense_kn = vec![0.0; K * N];
     for (row, deq) in deq_rows.iter().enumerate() {
-        for (depth, value) in deq.iter().enumerate() {
+        for (depth, value) in decoded!(deq).iter().enumerate() {
             dense_kn[depth * N + row] = *value;
         }
     }
     Fixture {
+        dtype: host_dtype(&NumericFormat::host_element()),
+        packed_codec: quantized_codec(QK_K, BLOCK_BYTES),
         packed,
-        dense_kn,
+        dense_kn: rows!(dense_kn),
         deq_rows,
     }
 }
 
-fn reference(fixture: &Fixture, activation: &[f32], tokens: usize) -> Vec<f32> {
-    (0..tokens)
+fn reference(fixture: &Fixture, activation: &PackedRows, tokens: usize) -> PackedRows {
+    let activation = decoded!(activation);
+    let deq_rows: Vec<Vec<_>> = fixture.deq_rows.iter().map(|deq| decoded!(deq)).collect();
+    let values: Vec<_> = (0..tokens)
         .flat_map(|token| {
             let row = &activation[token * K..(token + 1) * K];
-            fixture.deq_rows.iter().map(move |deq| {
+            deq_rows.iter().map(move |deq| {
                 row.iter()
                     .zip(deq)
-                    .map(|(left, right)| f64::from(*left) * f64::from(*right))
-                    .sum::<f64>() as f32
+                    .fold(libm::fabs(0.0), |sum, (left, right)| {
+                        libm::fma((*left).into(), (*right).into(), sum)
+                    }) as _
             })
         })
-        .collect()
+        .collect();
+    rows!(values)
 }
 
 /// The fixture with each weight row rounded through the layout the tiled kernel stages it in.
 fn weight_tile_staged(fixture: &Fixture, formats: &GroupedGemmFormats) -> Fixture {
     Fixture {
+        dtype: fixture.dtype,
+        packed_codec: fixture.packed_codec,
         packed: Vec::new(),
-        dense_kn: Vec::new(),
+        dense_kn: PackedRows::new(&NumericFormat::host_element())
+            .expect("the host element opens an empty run"),
         deq_rows: fixture
             .deq_rows
             .iter()
-            .map(|row| rounded_through(row, formats.weight_tile))
+            .map(|row| rows!(rounded_through(&decoded!(row), formats.weight_tile)))
             .collect(),
     }
 }
@@ -398,22 +479,12 @@ fn packed_product_form(ops: &[BoundOp], packed: Option<Codec>) -> Option<Contrac
         .and_then(|op| op.contraction_form)
 }
 
-fn rel_l2(candidate: &[f32], oracle: &[f32]) -> f64 {
-    let numerator: f64 = candidate
-        .iter()
-        .zip(oracle)
-        .map(|(left, right)| (f64::from(*left) - f64::from(*right)).powi(2))
-        .sum();
-    let denominator: f64 = oracle.iter().map(|value| f64::from(*value).powi(2)).sum();
-    (numerator / denominator.max(f64::MIN_POSITIVE)).sqrt()
+fn rel_l2(candidate: &PackedRows, oracle: &PackedRows) -> PackedRows {
+    rms_rel(candidate, oracle).expect("the oracle is finite and nonzero")
 }
 
-fn max_abs(candidate: &[f32], oracle: &[f32]) -> f64 {
-    candidate
-        .iter()
-        .zip(oracle)
-        .map(|(left, right)| (f64::from(*left) - f64::from(*right)).abs())
-        .fold(0.0, f64::max)
+fn max_abs(candidate: &PackedRows, oracle: &PackedRows) -> PackedRows {
+    max_abs_diff(candidate, oracle).expect("both runs are finite")
 }
 
 fn kind_name(op: &BoundOp) -> String {
@@ -510,12 +581,12 @@ fn describe_lowering(label: &str, ops: &[BoundOp], policy: NumericPolicy) {
 }
 
 struct Measured {
-    metal_vs_cpu: (f64, f64),
-    metal_vs_ref: [f64; 2],
-    cpu_vs_ref: f64,
+    metal_vs_cpu: (PackedRows, PackedRows),
+    metal_vs_ref: [PackedRows; 2],
+    cpu_vs_ref: PackedRows,
     form: Option<ContractionForm>,
-    metal_head: Vec<f32>,
-    cpu_head: Vec<f32>,
+    metal_head: PackedRows,
+    cpu_head: PackedRows,
     reduce_reads_packed: bool,
     elementwise_over_leaf: bool,
 }
@@ -567,17 +638,23 @@ fn run_case_or_refusal(
     fixture: &Fixture,
 ) -> Result<Measured, (Vec<EmitError>, bool)> {
     install_recorder();
-    let (program, root) = build_program(variant);
+    let (program, root) = build_program(fixture.dtype, variant);
     let inputs = activation_inputs(variant, tokens);
+    let dense = decoded!(fixture.dense_kn);
+    let activations: Vec<Vec<_>> = inputs.iter().map(|values| decoded!(values)).collect();
     let weight_block = match weight_kind {
         Weight::Q4K => QuantizedBlock::Packed {
-            codec: Codec::Q4K,
+            codec: fixture.packed_codec,
             bytes: &fixture.packed,
         },
-        Weight::Dense => QuantizedBlock::Float32(&fixture.dense_kn),
+        Weight::Dense => QuantizedBlock::from(dense.as_slice()),
     };
     let mut blocks = vec![weight_block];
-    blocks.extend(inputs.iter().map(|values| QuantizedBlock::Float32(values)));
+    blocks.extend(
+        activations
+            .iter()
+            .map(|values| QuantizedBlock::from(values.as_slice())),
+    );
     let symbols = [tokens as u64];
     let shapes = proxima_tensor::infer(&program, &symbols).expect("program infers");
     eprintln!("SHAPES {label} tokens={tokens} {:?}", shapes.extents());
@@ -609,22 +686,26 @@ fn run_case_or_refusal(
     let effective = effective_activation(variant, &inputs, tokens);
     let expected = reference(fixture, &effective, tokens);
     let formats = GroupedGemmFormats::default();
-    let (_, staged_activation) = staged_operands(&formats, &[], &effective);
+    let (_, staged_activation) = staged_operands(&formats, &[], &decoded!(effective));
     let staged_expected = reference(
         &weight_tile_staged(fixture, &formats),
-        &staged_activation,
+        &rows!(staged_activation),
         tokens,
     );
+    let (metal_rows, cpu_rows) = (rows!(metal_out), rows!(cpu_out));
     Ok(Measured {
         form: packed_product_form(&ops, blocks[0].format()),
-        metal_vs_cpu: (rel_l2(metal_out, cpu_out), max_abs(metal_out, cpu_out)),
+        metal_vs_cpu: (
+            rel_l2(&metal_rows, &cpu_rows),
+            max_abs(&metal_rows, &cpu_rows),
+        ),
         metal_vs_ref: [
-            rel_l2(metal_out, &expected),
-            rel_l2(metal_out, &staged_expected),
+            rel_l2(&metal_rows, &expected),
+            rel_l2(&metal_rows, &staged_expected),
         ],
-        cpu_vs_ref: rel_l2(cpu_out, &expected),
-        metal_head: metal_out[..4].to_vec(),
-        cpu_head: cpu_out[..4].to_vec(),
+        cpu_vs_ref: rel_l2(&cpu_rows, &expected),
+        metal_head: rows!(metal_out[..4]),
+        cpu_head: rows!(cpu_out[..4]),
         reduce_reads_packed: reduce_reads_packed(&ops, blocks[0].format()),
         elementwise_over_leaf: elementwise_over_leaf(&ops),
     })
@@ -632,15 +713,15 @@ fn run_case_or_refusal(
 
 fn print_row(label: &str, tokens: usize, measured: &Measured) {
     eprintln!(
-        "RESULT {label} T={tokens} form={:?} metal_vs_cpu rel_l2={:.3e} max_abs={:.3e} | metal_vs_f64ref rel_l2={:.3e} | metal_vs_staged_ref rel_l2={:.3e} | cpu_vs_f64ref rel_l2={:.3e} | cpu[0..4]={:?} metal[0..4]={:?}",
+        "RESULT {label} T={tokens} form={:?} metal_vs_cpu rel_l2={} max_abs={} | metal_vs_f64ref rel_l2={} | metal_vs_staged_ref rel_l2={} | cpu_vs_f64ref rel_l2={} | cpu[0..4]={:?} metal[0..4]={:?}",
         measured.form,
-        measured.metal_vs_cpu.0,
-        measured.metal_vs_cpu.1,
-        measured.metal_vs_ref[0],
-        measured.metal_vs_ref[1],
-        measured.cpu_vs_ref,
-        measured.cpu_head,
-        measured.metal_head,
+        shown(&measured.metal_vs_cpu.0),
+        shown(&measured.metal_vs_cpu.1),
+        shown(&measured.metal_vs_ref[0]),
+        shown(&measured.metal_vs_ref[1]),
+        shown(&measured.cpu_vs_ref),
+        decoded!(measured.cpu_head),
+        decoded!(measured.metal_head),
     );
 }
 
@@ -651,9 +732,9 @@ fn q4k_real_chain_matches_cpu_and_keeps_the_packed_weight_fused_at_every_token_c
         let measured = run_case("q4k-real-chain", REAL, Weight::Q4K, tokens, &fixture);
         print_row("q4k-real-chain", tokens, &measured);
         assert!(
-            measured.metal_vs_cpu.0 < 1e-5,
-            "T={tokens}: metal diverges from cpu, rel_l2 {:.3e}",
-            measured.metal_vs_cpu.0
+            below(&measured.metal_vs_cpu.0, &tolerance()),
+            "T={tokens}: metal diverges from cpu, rel_l2 {}",
+            shown(&measured.metal_vs_cpu.0)
         );
         assert!(
             measured.reduce_reads_packed,
@@ -683,20 +764,20 @@ fn q4k_real_chain_at_prefill_token_counts_is_correct_or_refused_by_name() {
                 if measured.form == Some(ContractionForm::Tiled) {
                     tiled_cells += 1;
                     assert!(
-                        measured.metal_vs_ref[1] < 1e-5,
-                        "T={tokens}: tiled metal diverges from the weight-tile-staged reference, rel_l2 {:.3e}",
-                        measured.metal_vs_ref[1]
+                        below(&measured.metal_vs_ref[1], &tolerance()),
+                        "T={tokens}: tiled metal diverges from the weight-tile-staged reference, rel_l2 {}",
+                        shown(&measured.metal_vs_ref[1])
                     );
                     assert!(
-                        measured.cpu_vs_ref < 1e-5,
-                        "T={tokens}: cpu diverges from the unrounded reference, rel_l2 {:.3e}",
-                        measured.cpu_vs_ref
+                        below(&measured.cpu_vs_ref, &tolerance()),
+                        "T={tokens}: cpu diverges from the unrounded reference, rel_l2 {}",
+                        shown(&measured.cpu_vs_ref)
                     );
                 } else {
                     assert!(
-                        measured.metal_vs_cpu.0 < 1e-5,
-                        "T={tokens}: rowwise metal diverges from cpu, rel_l2 {:.3e}",
-                        measured.metal_vs_cpu.0
+                        below(&measured.metal_vs_cpu.0, &tolerance()),
+                        "T={tokens}: rowwise metal diverges from cpu, rel_l2 {}",
+                        shown(&measured.metal_vs_cpu.0)
                     );
                 }
                 assert!(
