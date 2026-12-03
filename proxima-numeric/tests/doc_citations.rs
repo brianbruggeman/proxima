@@ -101,7 +101,7 @@ fn is_incumbent_path(path: &str) -> bool {
 
 fn parse_span(element: &str) -> Option<(usize, usize)> {
     match element.split_once('-') {
-        Some((from, to)) => Some((from.parse().ok()?, to.parse().ok()?)),
+        Some((from, until)) => Some((from.parse().ok()?, until.parse().ok()?)),
         None => element.parse().ok().map(|line| (line, line)),
     }
 }
@@ -209,16 +209,16 @@ where
         .iter()
         .map(|&(first, _)| (first.saturating_sub(2), first + 2))
         .collect();
-    let found = windows.iter().any(|&(from, to)| {
+    let found = windows.iter().any(|&(from, until)| {
         lines
             .iter()
             .skip(from)
-            .take(to - from)
+            .take(until - from)
             .any(|line| contains_word(line, name))
     });
     let ranges: Vec<String> = windows
         .iter()
-        .map(|(from, to)| format!("{}-{}", from + 1, to))
+        .map(|(from, until)| format!("{}-{}", from + 1, until))
         .collect();
     let elsewhere: Vec<String> = lines
         .iter()
