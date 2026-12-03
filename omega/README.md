@@ -7,7 +7,7 @@ omega::backend::plan_named_with_config   config + program + bound data -> Plan +
 omega::backend::execute_plan_named       Plan + bound data             -> Evaluated
 ```
 
-`Engine` (`omega/src/backend.rs:113`) has two variants, `Cpu` and `Gpu`, because there are two places an op runs. Which driver renders the GPU is a second question: `GpuDriver` (`omega/src/backend.rs:187`) is `Metal`, `Wgpu`, or, with the `cuda-driver` feature, `Cuda` and `Hip`. The engine and driver are `RuntimeConfig` fields (`omega/src/config.rs:25` and `:28`), so moving a program from CPU to Metal is a config edit, not a code change.
+`Engine` (`omega/src/backend.rs:152`) has two variants, `Cpu` and `Gpu`, because there are two places an op runs. Which driver renders the GPU is a second question: `GpuDriver` (`omega/src/backend.rs:236`) is `Metal`, `Wgpu`, or, with the `cuda-driver` feature, `Cuda` and `Hip`. The engine and driver are `RuntimeConfig` fields (`omega/src/config.rs:26` and `:29`), so moving a program from CPU to Metal is a config edit, not a code change.
 
 Programs come from `proxima-tensor`: either a `Vec<Op>` you build, or a `ProgramSpec` TOML that `proxima_tensor::spec::ProgramSpec::plan_parts` lowers to the same vector. The CPU evaluator is `proxima_tensor::cpu`; the GPU side emits Metal Shading Language or CUDA C / HIP C++ from the same bound descriptor and drives it through the platform API.
 
