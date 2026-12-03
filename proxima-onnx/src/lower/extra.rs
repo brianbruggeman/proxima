@@ -3,7 +3,8 @@
 //! [`lower_node`](super) arms lack, plus the eight pointwise activations
 //! `Abs`, `Celu`, `Elu`, `HardSigmoid`, `HardSwish`, `LeakyRelu`, `Mish` and
 //! `Swish`, and `SwiGLU`, `Selu`, `Softplus`, `Softsign`, `ThresholdedRelu`,
-//! `Shrink`, `PRelu` and `Clip`, and the reductions `ReduceL1`. Each is a
+//! `Shrink`, `PRelu` and `Clip`, and the reductions `ReduceL1`,
+//! `ReduceL2`. Each is a
 //! composition of the same closed vocabulary the parent module teaches -- `Elementwise`, `Reduce`,
 //! `Constant` over [`ScalarOp`] bodies and [`IndexMap`] addressing -- so no
 //! new `Op` form or `ScalarOp` is introduced (see [`crate`]'s scope note).
@@ -1118,5 +1119,32 @@ pub(super) fn lower_reduce_l1(
     let magnitude = absolute_of(program, plan.input.node, rank);
     let total = reduce_over(program, &plan, ScalarOp::Add, ReduceInit::Zero, magnitude);
     bind_reduced(values, node, &plan, total);
+    Ok(())
+}
+
+fn squared(program: &mut Vec<Op>, source: NodeId, rank: usize) -> NodeId {
+    pointwise_pair(program, ScalarOp::Multiply, source, source, rank)
+}
+
+fn reduce_sum_squares(program: &mut Vec<Op>, plan: &ReducePlan) -> NodeId {
+    let rank = plan.input.shape.len();
+    let squares = squared(program, plan.input.node, rank);
+    reduce_over(program, plan, ScalarOp::Add, ReduceInit::Zero, squares)
+}
+
+/// `ReduceL2(data, axes?; keepdims = 1, noop_with_empty_axes = 0)`:
+/// `sqrt(ReduceSum(x * x))`, the sum over squares [`lower_reduce_l1`]'s
+/// `Reduce(+)` reads and one [`ScalarOp::SquareRoot`] at the kept rank. With
+/// a no-op reduction that is `sqrt(x * x)`, as Operators.md states.
+pub(super) fn lower_reduce_l2(
+    program: &mut Vec<Op>,
+    values: &mut alloc::collections::BTreeMap<String, Value>,
+    fold: &FoldState,
+    node: &NodeProto<'_>,
+) -> Result<(), LowerError> {
+    let plan = reduce_plan(values, fold, node)?;
+    let total = reduce_sum_squares(program, &plan);
+    let norm = pointwise(program, ScalarOp::SquareRoot, total, plan.kept.len());
+    bind_reduced(values, node, &plan, norm);
     Ok(())
 }

@@ -989,3 +989,47 @@ fn onnx_lower_extra_reduce_rejects_an_empty_set() {
 
     assert_rejected(&outcome, "ReduceL1", "zero-extent");
 }
+
+// node test test_reduce_l2_do_not_keepdims_example: axes = [2], keepdims = 0; sqrt(1+4), sqrt(9+16), ...
+#[test]
+fn onnx_lower_extra_reduce_l2_do_not_keepdims() {
+    let (actual, shape) =
+        reduce_example!("ReduceL2", vec![int_attribute("keepdims", 0)], Some(&[2]))
+            .expect("lower ReduceL2");
+
+    assert_close!(
+        "ReduceL2",
+        actual,
+        [
+            2.236_068, 5.0, 7.810_25, 10.630_146, 13.453_624, 16.278_821
+        ]
+    );
+    assert_eq!(shape, vec![3, 2]);
+}
+
+// node test test_reduce_l2_default_axes_keepdims_example: sqrt(650) = sum of squares 1..12
+#[test]
+fn onnx_lower_extra_reduce_l2_empty_axes_input_reduces_every_axis() {
+    let (actual, _) = reduce_example!("ReduceL2", Vec::new(), Some(&[])).expect("lower ReduceL2");
+
+    assert_close!("ReduceL2", actual, [25.495_098]);
+}
+
+// axes = [0, -2] reduce the two leading axes: sqrt(1+9+25+49+81+121) and sqrt(4+16+36+64+100+144)
+#[test]
+fn onnx_lower_extra_reduce_l2_negative_axis_over_the_leading_axes() {
+    let (actual, _) =
+        reduce_example!("ReduceL2", Vec::new(), Some(&[0, -2])).expect("lower ReduceL2");
+
+    assert_close!("ReduceL2", actual, [16.911_535, 19.078_784]);
+}
+
+// noop_with_empty_axes: sqrt(x * x) = |x|
+#[test]
+fn onnx_lower_extra_reduce_l2_noop_with_empty_axes_is_abs() {
+    let attribute = vec![int_attribute("noop_with_empty_axes", 1)];
+    let (actual, _) =
+        reduce!("ReduceL2", attribute, None, &[3], &[-2.0, 3.0, -0.5]).expect("lower ReduceL2");
+
+    assert_close!("ReduceL2", actual, [2.0, 3.0, 0.5]);
+}
