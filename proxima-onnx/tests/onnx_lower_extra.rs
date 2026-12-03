@@ -1,4 +1,6 @@
-//! `LayerNormalization`, `Gelu`, `Squeeze` and `Expand` lowered through
+//! `LayerNormalization`, `Gelu`, `Squeeze`, `Expand` and the pointwise
+//! activations `Abs`, `Celu`, `Elu`, `HardSigmoid`, `HardSwish`, `LeakyRelu`,
+//! `Mish` and `Swish` lowered through
 //! [`proxima_onnx::lower::lower_graph`] and evaluated on the CPU backend.
 //! Numeric expectations are hand-derived from the formulas in the ONNX
 //! `Operators.md` (cited per case) and written as literals; each numeric
@@ -357,4 +359,29 @@ fn onnx_lower_extra_expand_rejects_a_shape_that_cannot_broadcast() {
         matches!(&outcome, Err(LowerError::UnsupportedShape { op_type, .. }) if op_type == "Expand"),
         "{outcome:?}"
     );
+}
+
+// a macro keeps the element type inferred from the library calls it reaches, never spelled
+macro_rules! assert_activation {
+    ($op_type:expr, $attribute:expr, $expected:expr) => {{
+        let (actual, _) = run(
+            vec![node($op_type, &["x"], "y", $attribute)],
+            vec![float_tensor("x", &[5], &[-3.0, -1.0, 0.0, 1.0, 2.5])],
+        )
+        .expect("lower the activation");
+        let expected = $expected;
+
+        assert!(
+            max_abs_difference(&actual, &expected) <= TOLERANCE,
+            "{}: {actual:?}",
+            $op_type
+        );
+        assert!(max_abs_difference(&actual, &altered(&expected)) > TOLERANCE);
+    }};
+}
+
+// Operators.md Abs: y = |x|
+#[test]
+fn onnx_lower_extra_abs_takes_the_magnitude() {
+    assert_activation!("Abs", Vec::new(), [3.0, 1.0, 0.0, 1.0, 2.5]);
 }

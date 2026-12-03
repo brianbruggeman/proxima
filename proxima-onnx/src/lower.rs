@@ -533,6 +533,7 @@ pub const SUPPORTED_OPS: &[&str] = &[
     "Gelu",
     "Squeeze",
     "Expand",
+    "Abs",
 ];
 
 fn lower_node(
@@ -606,6 +607,7 @@ fn lower_node(
         "Gelu" => extra::lower_gelu(program, values, node),
         "Squeeze" => extra::lower_squeeze(program, values, fold, node),
         "Expand" => extra::lower_expand(program, values, fold, node),
+        "Abs" => extra::lower_abs(program, values, node),
         other => Err(LowerError::UnsupportedOp {
             name: node.name.to_string(),
             op_type: other.to_string(),

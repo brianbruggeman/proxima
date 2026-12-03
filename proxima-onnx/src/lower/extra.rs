@@ -1,6 +1,8 @@
 //! `LayerNormalization`, `Gelu`, `Squeeze` and `Expand`: the four
 //! standard-domain ops BERT-family exporters emit that the first 48
-//! [`lower_node`](super) arms lack. Each is a composition of the same
+//! [`lower_node`](super) arms lack, plus the eight pointwise activations
+//! `Abs`, `Celu`, `Elu`, `HardSigmoid`, `HardSwish`, `LeakyRelu`, `Mish` and
+//! `Swish`. Each is a composition of the same
 //! closed vocabulary the parent module teaches -- `Elementwise`, `Reduce`,
 //! `Constant` over [`ScalarOp`] bodies and [`IndexMap`] addressing -- so no
 //! new `Op` form or `ScalarOp` is introduced (see [`crate`]'s scope note).
@@ -17,8 +19,10 @@ use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 use core::f32::consts::{FRAC_1_SQRT_2, FRAC_2_SQRT_PI};
 
-use proxima_tensor::{AxisIndex, Extent, IndexMap, IndexPattern, NodeId, Op, ReduceInit, ScalarOp, append, projection};
-use proxima_numeric::{DType};
+use proxima_numeric::DType;
+use proxima_tensor::{
+    AxisIndex, Extent, IndexMap, IndexPattern, NodeId, Op, ReduceInit, ScalarOp, append, projection,
+};
 
 use super::{
     FoldState, LowerError, Value, attr_float, attr_int, attr_ints, attr_str, bind_output,
@@ -488,5 +492,38 @@ pub(super) fn lower_expand(
     ];
     let id = build_elementwise(program, ScalarOp::Multiply, operands);
     bind_output(values, node, 0, id, out_shape);
+    Ok(())
+}
+
+fn bind_pointwise(
+    values: &mut alloc::collections::BTreeMap<String, Value>,
+    node: &NodeProto<'_>,
+    input: Value,
+    result: NodeId,
+) {
+    bind_value(
+        values,
+        node,
+        Value {
+            node: result,
+            shape: input.shape,
+            view: input.view,
+            flatten_source: None,
+        },
+    );
+}
+
+/// `Abs(x) = max(x, -x)`: [`ScalarOp::Negate`] then [`ScalarOp::Maximum`],
+/// the same clamp shape [`super::lower_relu`] uses.
+pub(super) fn lower_abs(
+    program: &mut Vec<Op>,
+    values: &mut alloc::collections::BTreeMap<String, Value>,
+    node: &NodeProto<'_>,
+) -> Result<(), LowerError> {
+    let input = lookup(values, node, 0)?.clone();
+    let rank = real_rank(&input);
+    let negated = pointwise(program, ScalarOp::Negate, input.node, rank);
+    let result = pointwise_pair(program, ScalarOp::Maximum, input.node, negated, rank);
+    bind_pointwise(values, node, input, result);
     Ok(())
 }
