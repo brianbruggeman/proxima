@@ -6,6 +6,229 @@ Status: partial. The bench compares parsers, not clients. Its incumbent crate ar
 
 The functional gap is larger than any parser delta: proxima-mqtt is v3.1.1 only, has no will, no retained storage, no QoS 2 publish from its client, and its broker delivers every message at QoS 0.
 
+## Use it
+
+Four jobs people use an MQTT crate for: put a broker on a port, connect a client, publish, and subscribe. Each job shows proxima's universal front door first (the `Client` or the `Listener`), then the protocol crate's own API, then a Run line and what proxima adds or lacks. Publish and subscribe have no compiled source through the universal `Client`; they are named gaps below, with the grep that proves it.
+
+How to read the blocks. Proxima blocks are copied from the cited lines of files compiled in this repo; leading indentation and `///` doc-comment markers are stripped and `// ...` marks lines left out, nothing else is changed. No cargo ran for this page, so none of the commands below was run here; each is the command the file documents, or the `required-features` of its manifest entry.
+
+No rumqttc code appears on this page. rumqttc is not in `./Cargo.lock` and no `rumqttc-*` directory is in the cargo registry copy (`grep -n -E '^name = "rumqttc"$' Cargo.lock` returned no line and `ls` of the registry source directory matched no `rumqtt*` name, run 2026-12-03), so there is no locked copy to quote from, and a snippet written from memory is a claim nothing here can check. The incumbent side of every job below is "upstream docs, not verified here".
+
+### The two front doors
+
+proxima has one client and one listener for every protocol. `Client::builder` (`src/client/handle.rs:168`) starts a client, and a method from `ClientProtocolExt` (`src/client/protocol.rs:23`) names the protocol and the dial target as a DSN, a connection string such as `mqtt://[user:pass@]broker[:port]`. `.mqtt(dsn)` is the one used here. `build()` is lazy, so no socket opens until the first `send()` (`src/client/protocol.rs:19-22`). `Client::call` (`src/client/handle.rs:189`) takes a verb and a path and returns a request builder; `send()` runs it.
+
+The listener side is `Listener::builder()`. `.mqtt(handler)` is the typed sugar (`mqtt`, `src/listener/protocol.rs:366`); the open form is `.any()` (`src/listener/handle.rs:232`), which accepts every registered protocol on one port, and `.accept(name)` (`src/listener/handle.rs:252`), which accepts exactly one. The builder still wants an HTTP `.handle(pipe)`, as the example below shows.
+
+`App` (`src/app.rs:31`) is the HTTP application type that [proxima-vs-axum.md](proxima-vs-axum.md) compares to axum's `Router`. It has no MQTT method: `grep -n -i -E 'mqtt' src/app.rs` returns no line (run 2026-12-03). An MQTT broker is mounted on a `Listener`, not on an `App`.
+
+### Serve a broker
+
+rumqttc is a client library (upstream docs, not verified here; the in-tree codec names `rumqttd` as the broker reference, `proxima-protocols/src/mqtt/mod.rs:16`), so there is no rumqttc side of this job. proxima can be the broker. A handler is a `SendPipe`, proxima's one async step type: a request type `In` goes in and `Result<Out, Err>` comes out. For MQTT `In` is `MqttPipeRequest` and `Out` is `MqttPipeReply`. This one answers every `CONNECT` with an accepting `CONNACK`:
+
+```rust
+struct AllowAll;
+
+impl SendPipe for AllowAll {
+    type In = MqttPipeRequest;
+    type Out = MqttPipeReply;
+    type Err = ProximaError;
+
+    async fn call(&self, _request: MqttPipeRequest) -> Result<MqttPipeReply, ProximaError> {
+        Ok(Response::typed(
+            200,
+            MqttReply::ConnAck {
+                session_present: false,
+                return_code: 0,
+            },
+        ))
+    }
+}
+```
+
+Source: `AllowAll` (`examples/protocol_fleet.rs:275-291`), a struct declared inside `mqtt_section` (`examples/protocol_fleet.rs:271`). Mounting it on the universal listener:
+
+```rust
+let bind = free_loopback_addr()?;
+let server = Listener::builder()
+    .bind(bind)
+    .tcp()
+    .handle(into_handle(NullHttp))
+    .mqtt(into_mqtt_handle(AllowAll))
+    .serve()
+    .await?;
+```
+
+Source: `Listener` (`examples/protocol_fleet.rs:293-300`); `NullHttp` and `free_loopback_addr` are helpers in the same file (`examples/protocol_fleet.rs:28-48`). Run: `cargo run -p proxima-lib --example protocol_fleet --features http1-native,memcached-listener,memcached-client,dns-listener,dns-client,kafka-listener,kafka-client,mqtt-listener,mqtt-client,amqp-listener,amqp-client,sync-wrappers`. That is the `required-features` list of the manifest entry (`./Cargo.toml:1950-1958`). The file's own header run line (`examples/protocol_fleet.rs:16-17`) leaves out `sync-wrappers` (`./Cargo.toml:1957`), and no other feature in that list implies it (`grep -n 'sync-wrappers' Cargo.toml` returns only the definition at `:580`, the entry at `:1957` and other entries' `required-features`). The example runs all five protocols in turn and exits on the first failure.
+
+The protocol crate's own API sits one level down: the per-connection driver and the broker, with no `Listener` and no registry. `spawn_server` accepts TCP connections and hands each to `serve_connection`, sharing one `MqttBroker`:
+
+```rust
+async fn spawn_server(handler_pipe: AllowAllExcept) -> std::net::SocketAddr {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let bind_addr = listener.local_addr().expect("local_addr");
+    let handler = proxima_mqtt::into_mqtt_handle(handler_pipe);
+    let broker = Arc::new(MqttBroker::new());
+    let config = Arc::new(MqttServerConfig::default());
+    tokio::spawn(async move {
+        loop {
+            let Ok((stream, _peer)) = listener.accept().await else {
+                return;
+            };
+            let connection = TokioTcpConnection::from_tokio(stream);
+            let handler = handler.clone();
+            let broker = Arc::clone(&broker);
+            let config = Arc::clone(&config);
+            tokio::spawn(async move {
+                let (_shutdown_tx, shutdown_rx) = futures::channel::oneshot::channel();
+                let _ = serve_connection(
+                    connection,
+                    handler,
+                    broker,
+                    &config,
+                    shutdown_rx,
+                    ConnAdmission::unbounded(),
+                )
+                .await;
+            });
+        }
+    });
+    bind_addr
+}
+
+#[derive(Debug)]
+enum Inbound {
+    ConnAck { return_code: u8 },
+    SubAck { granted: Vec<u8> },
+    UnsubAck,
+    Publish { topic: Vec<u8>, payload: Vec<u8> },
+}
+```
+
+Source: `spawn_server` (`proxima-mqtt/tests/pubsub_round_trip.rs:59-97`), in a test that needs no external broker. Run: `cargo test -p proxima-mqtt --features listen --test pubsub_round_trip` (the `[[test]]` entry requires `listen`, `proxima-mqtt/Cargo.toml:104`).
+
+What proxima adds or lacks for this job:
+
+- Adds: a broker at all, mounted on the same listener as every other protocol.
+- Adds: fan-out is `MqttBroker` over `KeyedFanOut` (`proxima-mqtt/src/lib.rs:20-23`).
+- Lacks: v5, retained messages, persistent sessions, QoS 2. The example states its own scope: "v3.1.1 only (no v5), QoS0/1 only (QoS2 downgrades), no retained messages, no persistent sessions across reconnects" (`examples/protocol_fleet.rs:269-270`).
+- Gap: `.accept("mqtt")`. The crate docs say the open listener mounts MQTT through it (`proxima-mqtt/src/lib.rs:16-17`), but no compiled file calls it: `grep -rn -E 'accept\("mqtt"\)' --include='*.rs' .` returns only the two doc comments `proxima-mqtt/src/lib.rs:17` and `proxima-mqtt/src/any_protocol.rs:2` (run 2026-12-03). The compiled path is `.mqtt(handler)`. Missing example: `Listener::builder().accept("mqtt")` serving one `CONNECT`.
+
+### Connect a client
+
+Through the `Client`, connecting is not a call you make: `CONNECT` runs automatically the first time the client dials (`CONNECT`, `proxima-mqtt/src/client/pipe.rs:6-8`), so the first request you send is the first thing on the wire after the handshake. Build the client. This is a doctest; it opens no socket:
+
+```rust
+use proxima::{Client, ClientProtocolExt};
+
+let client = Client::builder().mqtt("mqtt://localhost:1883").build()?;
+```
+
+Source: `mqtt` (`src/client/protocol.rs:76-78`). Run: `cargo test -p proxima-lib --doc --features mqtt-client`, which runs every doctest that feature set enables (the method is gated on `mqtt-client`, `src/client/protocol.rs:81-84`). Then one round trip against the listener above, the `PING` verb with an empty path:
+
+```rust
+let client = Client::builder().mqtt(format!("mqtt://{bind}")).build()?;
+let response = client.call("PING", "").send().await?;
+assert_eq!(response.status(), 200);
+```
+
+Source: `Client` (`examples/protocol_fleet.rs:302-304`). Run: the same `protocol_fleet` command as above; the client is the second half of `mqtt_section`.
+
+The protocol crate's own API takes a transport and a `MqttClientConfig` directly, with no registry and no DSN. `new` never touches the network; the handshake runs on the first `.call()`:
+
+```rust
+use proxima_mqtt::{MqttClientConfig, MqttClientUpstream};
+use proxima_net::prime::PrimeTcpUpstream;
+
+let addr = "127.0.0.1:1883".parse().expect("valid socket address");
+let transport = PrimeTcpUpstream::new(addr);
+let client = MqttClientUpstream::new(transport, MqttClientConfig::default());
+```
+
+Source: `MqttClientUpstream` (`proxima-mqtt/src/client/pipe.rs:73-78`), a doctest. Run: `cargo test -p proxima-mqtt --features client --doc`. The default port is 1883 (`proxima-mqtt/src/client/config.rs:16-18`).
+
+What proxima adds or lacks for this job:
+
+- Adds: the same two lines connect to any protocol. Only the DSN method changes.
+- Adds: the transport is injected (`StreamUpstream`), so the same client runs over prime, tokio or a TLS-wrapped stream (`proxima-mqtt/src/client/pipe.rs:1-4`).
+- Lacks: a client-side test against a third-party broker. The round trip above is proxima's client against proxima's listener.
+
+### Publish
+
+The shape through the `Client` is a verb and a body. `PUBLISH`'s body is NUL-delimited segments, `topic \0 qos \0 retain \0 payload` (`PUBLISH`, `proxima-mqtt/src/client/pipe.rs:14-16`), and the reply payload is the raw MQTT wire bytes (`proxima-mqtt/src/client/pipe.rs:18-19`).
+
+Gap, no snippet. No compiled file calls `Client::call("PUBLISH", ..)` against an MQTT DSN: `grep -rn -E 'call\("(PUBLISH|SUBSCRIBE|UNSUBSCRIBE)"' --include='*.rs' . --exclude-dir=target --exclude-dir=.wt --exclude-dir=.claude` returns one line, `examples/protocol_fleet.rs:360`, which is the AMQP section, not MQTT (run 2026-12-03). The wire-level publish from a raw socket is under Subscribe below. Missing example: `Client::builder().mqtt(dsn)` then `.call("PUBLISH", "")` with a body in the documented segment layout.
+
+What proxima adds or lacks for this job:
+
+- Adds: binary-safe payloads, because the payload is the last of four segments and is split off with `splitn(4, ..)` (`split_publish_body`, `proxima-mqtt/src/client/pipe.rs:224-235`).
+- Lacks: a typed `publish(topic, payload)` method; the body is NUL-joined bytes, as with redis.
+
+### Subscribe
+
+Through the `Client`, a `SUBSCRIBE` does not return one response. It rides `Response.stream`: one re-encoded wire frame per pushed item, first the `SUBACK`, then every subsequent `PUBLISH` (`SUBSCRIBE`, `proxima-mqtt/src/client/pipe.rs:20-22`). It also consumes the client's one cached connection, so the next call after a subscription redials (`proxima-mqtt/src/client/pipe.rs:49-52`). The grep under Publish found no compiled call, so this is the same named gap. Missing example: `.call("SUBSCRIBE", "")` with a `filter \0 qos` body and a loop over `Response.stream`.
+
+What does compile is the broker's side of the same exchange, driven from raw sockets with proxima's codec. One connection subscribes to `news/#`; a second publishes to `news/tech`; the first receives the pushed `PUBLISH`:
+
+```rust
+async fn publish_delivers_to_a_subscribed_connection_across_two_sockets() {
+    let bind_addr = spawn_server(AllowAllExcept {
+        forbidden_client_id: None,
+    })
+    .await;
+
+    let mut subscriber = TcpStream::connect(bind_addr)
+        .await
+        .expect("connect subscriber");
+    let mut subscriber_buf = Vec::new();
+    assert_eq!(
+        connect(&mut subscriber, &mut subscriber_buf, "subscriber").await,
+        0
+    );
+
+    let mut sub_wire = Vec::new();
+    encode_subscribe(1, &[(b"news/#", 0)], &mut sub_wire);
+    subscriber
+        .write_all(&sub_wire)
+        .await
+        .expect("write SUBSCRIBE");
+    match read_one(&mut subscriber, &mut subscriber_buf).await {
+        Inbound::SubAck { granted } => assert_eq!(granted, vec![0]),
+        other => panic!("expected SUBACK, got {other:?}"),
+    }
+
+    let mut publisher = TcpStream::connect(bind_addr)
+        .await
+        .expect("connect publisher");
+    let mut publisher_buf = Vec::new();
+    assert_eq!(
+        connect(&mut publisher, &mut publisher_buf, "publisher").await,
+        0
+    );
+
+    let mut pub_wire = Vec::new();
+    encode_publish(b"news/tech", None, b"hi", 0, false, false, &mut pub_wire);
+    publisher.write_all(&pub_wire).await.expect("write PUBLISH");
+
+    match read_one(&mut subscriber, &mut subscriber_buf).await {
+        Inbound::Publish { topic, payload } => {
+            assert_eq!(topic, b"news/tech");
+            assert_eq!(payload, b"hi");
+        }
+        other => panic!("expected a pushed PUBLISH, got {other:?}"),
+    }
+}
+```
+
+Source: `publish_delivers_to_a_subscribed_connection_across_two_sockets` (`proxima-mqtt/tests/pubsub_round_trip.rs:140-186`); `connect` and `read_one` are the helpers at `proxima-mqtt/tests/pubsub_round_trip.rs:99-137`, and the encoders are the sans-IO functions imported at `proxima-mqtt/tests/pubsub_round_trip.rs:22-24`. Run: `cargo test -p proxima-mqtt --features listen --test pubsub_round_trip publish_delivers_to_a_subscribed_connection_across_two_sockets`. It needs no external broker.
+
+What proxima adds or lacks for this job:
+
+- Adds: a topic-filter match with a `#` wildcard, shown by the `news/#` filter delivering `news/tech`.
+- Adds: the codec is sans-IO, so the test above drives it with `encode_subscribe` and `parse_packet` over any byte stream.
+- Lacks: delivery above QoS 0. The broker's fan-out is always QoS 0 (`proxima-mqtt/Cargo.toml:3`).
+- Gap: a subscription through the universal `Client`, named above.
+
 ## Answer table
 
 | question | proxima-mqtt | rumqttc |
