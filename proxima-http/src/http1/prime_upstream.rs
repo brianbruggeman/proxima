@@ -251,8 +251,11 @@ fn base_path_prefix(path: &str) -> String {
 }
 
 /// Parse a proxy url (`http://host:port`) into the host + port the tunnel
-/// dials. Only the authority matters; the CONNECT target is the origin.
-fn parse_proxy(proxy_url: &str) -> Result<(String, u16), ProximaError> {
+/// dials. Only the authority matters; the CONNECT target is the origin. The one
+/// proxy check shared by [`PrimeHttpPipeFactory`] and the client builder, so a
+/// malformed proxy fails at build time rather than at the first request.
+#[must_use = "the parsed proxy carries the validated dial host and port"]
+pub fn parse_proxy(proxy_url: &str) -> Result<(String, u16), ProximaError> {
     let parsed = Url::parse(proxy_url)
         .map_err(|err| ProximaError::Config(format!("parse proxy url `{proxy_url}`: {err}")))?;
     let host = parsed

@@ -10,6 +10,13 @@ use proxima_primitives::sync::OnceCell;
 
 use proxima_primitives::pipe::SendPipe;
 
+#[cfg(all(
+    any(unix, windows),
+    feature = "http-prime-deps",
+    feature = "runtime-prime"
+))]
+use proxima_http::http1::{parse_h1_upstream_url, prime_upstream::parse_proxy};
+
 use crate::IntoHeaderBytes;
 #[cfg(any(
     feature = "tokio-runtime",
@@ -79,6 +86,7 @@ impl Client {
     /// Build from an inline spec; handle is materialized lazily on first
     /// `send()` so this stays sync.
     pub fn from_value(spec: Value) -> Result<Self, ProximaError> {
+        check_prime_http_spec(&spec)?;
         Ok(Self {
             inner: Arc::new(Inner {
                 spec,
@@ -731,9 +739,11 @@ impl ClientBuilder {
 
     /// Build the immutable client.
     pub fn build(self) -> Result<Client, ProximaError> {
+        let spec = Value::Object(self.spec);
+        check_prime_http_spec(&spec)?;
         Ok(Client {
             inner: Arc::new(Inner {
-                spec: Value::Object(self.spec),
+                spec,
                 handle: OnceCell::new(),
                 injected: None,
                 extra_factories: self.extra_factories,
@@ -772,6 +782,51 @@ impl proxima_config::sugar::SpecBuilder for ClientBuilder {
         }
         self
     }
+}
+
+/// Refuse a spec the prime h1 `http` factory would refuse, at the moment the
+/// client is built rather than at its first request.
+///
+/// Applies only where `load` routes the spec to that factory: an `http` string
+/// key, no `"transport": "quic"` (that goes to `h3-native`), and no
+/// `"wire": "tokio"` while the `http-tokio` factory is registered. It calls the
+/// factory's own parsers (`parse_h1_upstream_url`, `parse_proxy`), so the
+/// builder and the factory cannot disagree and the error text is the factory's.
+/// Compiled only under the cfg that registers the prime `http` factory (see
+/// `load.rs`); other builds have no such factory and accept the spec here,
+/// leaving the check to whichever backend serves it. A caller factory cannot
+/// shadow `http`: the registry refuses a duplicate name (`AlreadyRegistered`,
+/// `proxima-core/src/factory.rs`), so in a prime build this parser is the only one.
+#[cfg(all(
+    any(unix, windows),
+    feature = "http-prime-deps",
+    feature = "runtime-prime"
+))]
+fn check_prime_http_spec(spec: &Value) -> Result<(), ProximaError> {
+    let Some(url) = spec.get("http").and_then(Value::as_str) else {
+        return Ok(());
+    };
+    let transport = spec.get("transport").and_then(Value::as_str);
+    let tokio_wire =
+        cfg!(feature = "http-hyper") && spec.get("wire").and_then(Value::as_str) == Some("tokio");
+    if transport == Some("quic") || tokio_wire {
+        return Ok(());
+    }
+    parse_h1_upstream_url(url, transport)?;
+    spec.get("proxy")
+        .and_then(Value::as_str)
+        .map(parse_proxy)
+        .transpose()?;
+    Ok(())
+}
+
+#[cfg(not(all(
+    any(unix, windows),
+    feature = "http-prime-deps",
+    feature = "runtime-prime"
+)))]
+fn check_prime_http_spec(_spec: &Value) -> Result<(), ProximaError> {
+    Ok(())
 }
 
 /// the process-shared prime runtime for off-worker client calls. one 1-core
@@ -1422,13 +1477,13 @@ mod tests {
         // the IDENTICAL spec (one door). `.tls()` is the `ClientSecurityExt` twin of
         // `transport = "tls"`; both Clients carry the same `inner.spec`.
         let fluent = Client::builder()
-            .http("http://api.example.com")
+            .http("https://api.example.com")
             .tls()
             .proxy("http://127.0.0.1:8080")
             .build()
             .expect("fluent build");
         let config = Client::from_value(json!({
-            "http": "http://api.example.com",
+            "http": "https://api.example.com",
             "transport": "tls",
             "proxy": "http://127.0.0.1:8080",
         }))
@@ -1732,5 +1787,121 @@ mod tests {
             .expect("result set");
         assert_eq!(status, 200);
         assert_eq!(&body[..], b"hello");
+    }
+
+    #[cfg(all(
+        any(unix, windows),
+        feature = "http-prime-deps",
+        feature = "runtime-prime"
+    ))]
+    mod url_check {
+        use super::*;
+
+        fn config_message(outcome: Result<Client, ProximaError>) -> Option<String> {
+            match outcome {
+                Ok(_) => None,
+                Err(ProximaError::Config(text)) => Some(text),
+                Err(other) => panic!("expected a config error, got {other:?}"),
+            }
+        }
+
+        fn parser_message(url: &str, transport: Option<&str>) -> Option<String> {
+            match proxima_http::http1::parse_h1_upstream_url(url, transport) {
+                Ok(_) => None,
+                Err(ProximaError::Config(text)) => Some(text),
+                Err(other) => panic!("expected a config error, got {other:?}"),
+            }
+        }
+
+        #[test]
+        fn client_http_refuses_what_the_factory_refuses_with_its_message() {
+            let cases = [
+                (
+                    "127.0.0.1:11434",
+                    "parse url `127.0.0.1:11434`: relative URL without a base",
+                ),
+                (
+                    "ftp://example.com",
+                    "unsupported url scheme `ftp` (only http / https)",
+                ),
+                (
+                    "unix:/x",
+                    "unsupported url scheme `unix` (only http / https)",
+                ),
+                ("http://", "parse url `http://`: empty host"),
+            ];
+            for (url, message) in cases {
+                let direct = config_message(Client::http(url));
+                let discard = config_message(Client::http_discard(url));
+                let built = config_message(Client::builder().http(url).build());
+                assert_eq!(direct.as_deref(), Some(message), "Client::http {url}");
+                assert_eq!(
+                    discard.as_deref(),
+                    Some(message),
+                    "Client::http_discard {url}"
+                );
+                assert_eq!(built.as_deref(), Some(message), "builder {url}");
+            }
+        }
+
+        #[test]
+        fn tls_assertion_with_an_http_url_is_refused_at_build() {
+            let url = "http://example.com";
+            let message = format!(
+                "url `{url}` is http:// but .tls() asserts the wire must be TLS; use an https:// url"
+            );
+            let built = config_message(Client::builder().http(url).tls().build());
+            assert_eq!(built.as_deref(), Some(message.as_str()));
+        }
+
+        #[test]
+        fn malformed_proxy_is_refused_at_build() {
+            let built = config_message(
+                Client::builder()
+                    .http("https://api.example.test")
+                    .proxy("not a url")
+                    .build(),
+            );
+            assert!(
+                built.is_some_and(|text| text.starts_with("parse proxy url `not a url`")),
+                "a malformed proxy must be refused"
+            );
+        }
+
+        #[test]
+        fn builder_and_parser_agree_on_a_table_of_urls() {
+            let cases = [
+                ("http://127.0.0.1:8080", None),
+                ("https://api.example.com/v1/", None),
+                ("http://[::1]:9000", None),
+                ("https://example.com", Some("tls")),
+                ("127.0.0.1:11434", None),
+                ("ftp://example.com", None),
+                ("http://", None),
+                ("http://example.com", Some("tls")),
+            ];
+            for (url, transport) in cases {
+                let builder = Client::builder().http(url);
+                let builder = if transport.is_some() {
+                    builder.tls()
+                } else {
+                    builder
+                };
+                let built = config_message(builder.build());
+                assert_eq!(built, parser_message(url, transport), "{url} {transport:?}");
+            }
+        }
+
+        #[test]
+        fn quic_routed_spec_skips_the_h1_check() {
+            let client = Client::from_value(json!({"http": "127.0.0.1:4433", "transport": "quic"}));
+            assert!(client.is_ok(), "h3-native owns quic urls");
+        }
+
+        #[test]
+        fn from_value_refuses_a_bad_http_spec() {
+            let outcome = Client::from_value(json!({"http": "no-scheme.example"}));
+            assert!(config_message(outcome).is_some());
+        }
     }
 }
