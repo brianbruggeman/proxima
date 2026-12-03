@@ -265,8 +265,6 @@ mod tests {
     use crate::{PINNED_BUILD_NUMBER, lib_dir_from_env, load};
 
     const GEMMA4_EOG_IDS: [usize; 2] = [1, 106];
-    const MODEL_BLOB: &str =
-        "/Users/brianbruggeman/.ollama/models/blobs/sha256-3646b4c147cd235a44d91df1546d3b7d8e29b547dbe4e1f80856419aa455e6fd";
     const SHORT_PROMPT: &str =
         "<|turn>user\nWhich of these is smaller in size: a hippopotamus or a large office building?<turn|>\n<|turn>model\n";
 
@@ -317,7 +315,8 @@ mod tests {
     fn real_decode_never_emits_an_eog_id_and_first_step_is_the_prefill() {
         let lib = load(&lib_dir_from_env().expect("LLAMA_LIB_DIR must name the pinned release directory")).expect("pinned install must load");
         assert_eq!(lib.report.build_number, PINNED_BUILD_NUMBER);
-        let model_path = Path::new(MODEL_BLOB);
+        let model_blob = std::env::var("AA_MODEL").expect("AA_MODEL must name the gemma4 e2b gguf blob");
+        let model_path = Path::new(&model_blob);
         let prompt = tokenize(&lib.api, model_path, SHORT_PROMPT).expect("tokenize the scoreboard short prompt");
         assert!(prompt.len() > 10, "prompt ids: {prompt:?}");
         let (ids, step_ns, top2) = greedy_decode(&lib.api, model_path, &prompt, 256, 8).expect("greedy decode");

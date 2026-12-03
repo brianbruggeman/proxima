@@ -16,9 +16,6 @@ use std::time::Duration;
 use llama_arm::{LlamaApi, greedy_decode, lib_dir_from_env, load, tokenize};
 use serde_json::{Value, json};
 
-const MODEL: &str = "/Users/brianbruggeman/.ollama/models/blobs/sha256-3646b4c147cd235a44d91df1546d3b7d8e29b547dbe4e1f80856419aa455e6fd";
-const LONG_PROMPT_FILE: &str = "/Users/brianbruggeman/.cache/kvgate/k12/long_prompt.txt";
-const OUT_DIR: &str = "/Users/brianbruggeman/.cache/kvgate/proxnum52";
 const SHORT_PROMPT: &str = "<|turn>user\nWhich of these is smaller in size: a hippopotamus or a large office building?<turn|>\n<|turn>model\n";
 const N_PREDICT: usize = 128;
 const KV_BUCKET: usize = 32;
@@ -26,8 +23,8 @@ const LLAMA_KV_PAD: usize = 256;
 const CONTEXT_LENGTH: usize = 131_072;
 const NOT_QUIET: &str = "not quiet";
 
-fn setting(name: &str, default: &str) -> PathBuf {
-    PathBuf::from(env::var(name).unwrap_or_else(|_| default.to_owned()))
+fn setting(name: &str) -> Result<PathBuf, String> {
+    env::var(name).map(PathBuf::from).map_err(|_| format!("{name} is not set: export it before running aa_ids"))
 }
 
 fn capacity(prompt_ids: usize) -> usize {
@@ -133,12 +130,14 @@ fn compare(name: &str, api: &LlamaApi, dir: &Path, model: &Path, text: &str, out
 }
 
 fn main() -> ExitCode {
-    let model = setting("AA_MODEL", MODEL);
-    let long_text = match fs::read_to_string(setting("AA_LONG_PROMPT", LONG_PROMPT_FILE)) {
+    let (model, prompt_file, out) = match (setting("AA_MODEL"), setting("AA_LONG_PROMPT"), setting("AA_OUT")) {
+        (Ok(model), Ok(prompt_file), Ok(out)) => (model, prompt_file, out),
+        (Err(error), _, _) | (_, Err(error), _) | (_, _, Err(error)) => return fail(&error),
+    };
+    let long_text = match fs::read_to_string(prompt_file) {
         Ok(text) => text.trim_end_matches('\n').to_owned(),
         Err(error) => return fail(&error.to_string()),
     };
-    let out = setting("AA_OUT", OUT_DIR);
     let dir = match lib_dir_from_env() {
         Ok(dir) => dir,
         Err(error) => return fail(&error.to_string()),

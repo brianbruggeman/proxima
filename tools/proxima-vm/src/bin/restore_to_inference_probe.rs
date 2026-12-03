@@ -56,9 +56,12 @@ use std::time::Instant;
 use proxima_tensor::{NodeId, Op};
 use proxima_vm::named_memory::GuestMemoryRegion;
 
-const MODEL_PATH: &str =
-    "/Users/brianbruggeman/repos/others/burn/examples/onnx-inference/src/model/mnist.onnx";
-const DATASET_DIR: &str = "/Users/brianbruggeman/.cache/burn-dataset/mnist";
+fn model_path() -> String {
+    std::env::var("PROXIMA_MNIST_ONNX").unwrap_or_default()
+}
+fn dataset_dir() -> String {
+    std::env::var("PROXIMA_MNIST_DIR").unwrap_or_default()
+}
 const INPUT_PIXELS: usize = 28 * 28;
 const OUTPUT_CLASSES: usize = 10;
 const ITERATIONS_PER_RUN: usize = 20;
@@ -66,7 +69,7 @@ const RUN_COUNT: usize = 5;
 const CORRECTNESS_TOLERANCE: f32 = 1e-6;
 
 fn test_image_path() -> PathBuf {
-    Path::new(DATASET_DIR).join("test/t10k-images-idx3-ubyte")
+    Path::new(&dataset_dir()).join("test/t10k-images-idx3-ubyte")
 }
 
 /// idx3 header parse, mirroring `real_mnist_accuracy.rs::idx_header` — this
@@ -243,20 +246,20 @@ fn report_phase(label: &str, run_p50s: &[u128]) {
 }
 
 fn main() -> Result<(), Box<dyn Error>> {
-    if !Path::new(MODEL_PATH).exists() {
+    if !Path::new(&model_path()).exists() {
         eprintln!(
-            "restore_to_inference_probe: skipping, no host-local mnist.onnx checkout at {MODEL_PATH}"
+            "restore_to_inference_probe: skipping, no host-local mnist.onnx checkout at $PROXIMA_MNIST_ONNX (unset or missing)"
         );
         return Ok(());
     }
     if !test_image_path().exists() {
         eprintln!(
-            "restore_to_inference_probe: skipping, no host-local MNIST idx dataset under {DATASET_DIR}"
+            "restore_to_inference_probe: skipping, no host-local MNIST idx dataset under $PROXIMA_MNIST_DIR (unset or missing)"
         );
         return Ok(());
     }
 
-    let model = load_model(Path::new(MODEL_PATH))?;
+    let model = load_model(Path::new(&model_path()))?;
     let image = load_one_normalized_image(&test_image_path())?;
 
     // PREPARE -- untimed. Real weight buffers, concatenated into one flat
@@ -366,7 +369,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         let mut naive_samples = Vec::with_capacity(ITERATIONS_PER_RUN);
         for iteration in 0..ITERATIONS_PER_RUN {
             let naive_start = Instant::now();
-            let naive_model = load_model(Path::new(MODEL_PATH))?;
+            let naive_model = load_model(Path::new(&model_path()))?;
             let naive_initializers: Vec<(&str, &[f32])> = naive_model
                 .initializers
                 .iter()

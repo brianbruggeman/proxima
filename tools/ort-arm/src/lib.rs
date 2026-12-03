@@ -33,8 +33,6 @@ use thiserror::Error;
 
 use bindings::{OrtApi, OrtLib};
 
-pub const DEFAULT_LIB_DIR: &str =
-    "/Users/brianbruggeman/.hermes/tools/onnxruntime-osx-arm64-1.20.1/onnxruntime-osx-arm64-1.20.1/lib/";
 pub const LIB_DIR_ENV: &str = "ORT_LIB_DIR";
 pub const ORT_LIB_FILE: &str = "libonnxruntime.1.20.1.dylib";
 pub const PINNED_SHA256: &str = "530cdb5a0de774677d369a83ec8912b0242e9769acd12d34b61412ee6ae368ae";
@@ -45,6 +43,8 @@ const HEX_DIGITS: &[u8; 16] = b"0123456789abcdef";
 
 #[derive(Debug, Error)]
 pub enum LoadError {
+    #[error("ORT_LIB_DIR is not set; point it at the onnxruntime 1.20.1 lib directory holding libonnxruntime.1.20.1.dylib")]
+    LibDirUnset,
     #[error("cannot read {path}: {source}")]
     Io { path: PathBuf, source: io::Error },
     #[error("sha256 mismatch for {path}: expected {expected}, actual {actual}")]
@@ -81,10 +81,12 @@ pub struct OrtRuntime {
     pub report: GateReport,
 }
 
-/// `$ORT_LIB_DIR` or the default install dir.
-#[must_use]
-pub fn lib_dir_from_env() -> PathBuf {
-    env::var_os(LIB_DIR_ENV).map_or_else(|| PathBuf::from(DEFAULT_LIB_DIR), PathBuf::from)
+/// the directory named by `$ORT_LIB_DIR`; there is no default.
+///
+/// # Errors
+/// [`LoadError::LibDirUnset`] when the variable is not set.
+pub fn lib_dir_from_env() -> Result<PathBuf, LoadError> {
+    env::var_os(LIB_DIR_ENV).map(PathBuf::from).ok_or(LoadError::LibDirUnset)
 }
 
 /// sha256 hex of the file's bytes.
@@ -178,7 +180,7 @@ mod tests {
     use super::*;
 
     fn pinned_dir() -> PathBuf {
-        lib_dir_from_env()
+        lib_dir_from_env().expect("ORT_LIB_DIR must name the pinned onnxruntime lib directory")
     }
 
     #[test]

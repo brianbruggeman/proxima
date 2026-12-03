@@ -2,7 +2,7 @@
 //! (commit 36745c59, `scripts/onnx_reference/bench.py`) and `proxima-onnx/examples/bge_eval.rs`:
 //! 3 sentences, 1 warmup embed of sentence 0, 5 runs, per-run mean, `CoV` across run means.
 //!
-//! env: `BGE_MODEL_PATH` (required), `ORT_LIB_DIR`, `BGE_ORT_RUNS` (default 5), `BGE_ORT_EMB_DIR`,
+//! env: `BGE_MODEL_PATH`, `ORT_LIB_DIR` and `BGE_ORT_EMB_DIR` (all required), `BGE_ORT_RUNS` (default 5),
 //! `BGE_ORT_PROFILE_PREFIX` (turns on onnxruntime's per-node profiler; the json lands at `<prefix>_<timestamp>.json`).
 
 use std::env;
@@ -17,7 +17,6 @@ const MODEL_PATH_ENV: &str = "BGE_MODEL_PATH";
 const RUNS_ENV: &str = "BGE_ORT_RUNS";
 const EMB_DIR_ENV: &str = "BGE_ORT_EMB_DIR";
 const PROFILE_PREFIX_ENV: &str = "BGE_ORT_PROFILE_PREFIX";
-const DEFAULT_EMB_DIR: &str = "/Users/brianbruggeman/.cache/kvgate/proxnum71";
 const WARMUP_PASSES: usize = 1;
 
 /// token ids copied from `proxima-onnx/examples/bge_eval.rs::sentences()`.
@@ -41,10 +40,10 @@ unsafe extern "C" {
 fn main() -> Result<()> {
     let model_path = PathBuf::from(env::var(MODEL_PATH_ENV).with_context(|| format!("set {MODEL_PATH_ENV}"))?);
     let runs: usize = env::var(RUNS_ENV).ok().and_then(|value| value.parse().ok()).unwrap_or(5);
-    let emb_dir = env::var_os(EMB_DIR_ENV).map_or_else(|| PathBuf::from(DEFAULT_EMB_DIR), PathBuf::from);
+    let emb_dir = PathBuf::from(env::var_os(EMB_DIR_ENV).with_context(|| format!("set {EMB_DIR_ENV}"))?);
     let model_bytes = fs::metadata(&model_path).with_context(|| format!("stat {}", model_path.display()))?.len();
 
-    let runtime = OrtRuntime::load(&lib_dir_from_env())?;
+    let runtime = OrtRuntime::load(&lib_dir_from_env()?)?;
     println!("ort dylib sha256={} version={}", runtime.report.sha256, runtime.report.version);
     println!("model={} bytes={model_bytes} sha256={}", model_path.display(), sha256_hex(&model_path)?);
     println!("config: CPU EP intra_op=1 inter_op=1 sequential batch=1 warmup={WARMUP_PASSES} runs={runs}");
