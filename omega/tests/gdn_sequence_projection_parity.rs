@@ -1,13 +1,15 @@
 #![cfg(all(feature = "metal", target_os = "macos"))]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+use omega::bind_plan::{bind_and_lower, bind_inputs};
 use proxima_gguf::quant::q4_k::{BLOCK_BYTES, QK_K, quantize};
 use proxima_numeric::codec::Codec;
+use proxima_numeric::{DType, NumericPolicy};
+use proxima_tensor::bind::{LeafFormats, coalesce_dims};
 use proxima_tensor::spec::{
     GdnSequenceTail, append_delta_net_sequence_tail_with_taps, count_constant, input_leaf,
 };
-use proxima_tensor::{Extent, Op, QuantizedBlock};
-use proxima_numeric::{DType, NumericPolicy};
+use proxima_tensor::{BoundOpKind, Executes, Extent, Op, QuantizedBlock};
 
 #[test]
 fn qwen35_sequence_tail_projection_matches_cpu_on_packed_weight() {
@@ -119,6 +121,39 @@ fn qwen35_sequence_tail_projection_matches_cpu_on_packed_weight() {
             bytes: weight_blocks.as_slice(),
         },
     ];
+
+    let formats = LeafFormats::from_blocks(&program, &blocks);
+    let facts = Executes::BASE;
+    let (narrowed, config) = bind_inputs(
+        &program,
+        (NumericPolicy::default(), None),
+        (true, None),
+        None,
+        &formats,
+        &facts,
+    );
+    let shapes = proxima_tensor::infer(&narrowed, &[]).expect("program infers");
+    let bound = bind_and_lower(&narrowed, &shapes, &[taps.projected], &config, &facts)
+        .expect("plan bind lowers");
+    // both views: lowering reads the op as bound, metal coalesces it last (prepare_uniforms_pack.rs:311)
+    let reduces: Vec<_> = bound
+        .resolved
+        .iter()
+        .flat_map(|op| [op.clone(), coalesce_dims(op).unwrap_or_else(|| op.clone())])
+        .filter_map(|op| match &op.kind {
+            BoundOpKind::Reduce { output_axes, .. } => {
+                Some((op.node, output_axes.to_vec(), op.extents.to_vec()))
+            }
+            _ => None,
+        })
+        .collect();
+    assert!(!reduces.is_empty(), "the plan binds at least one reduce");
+    for (node, axes, extents) in &reduces {
+        assert!(
+            axes.iter().all(|axis| usize::from(*axis) < extents.len()),
+            "reduce {node:?} output_axes {axes:?} outside extents {extents:?}"
+        );
+    }
 
     let cpu =
         proxima_tensor::cpu::evaluate_quantized_exact(&program, &[], &blocks, &[taps.projected])
