@@ -43,7 +43,7 @@ cd <repo root>/scripts/burn_reference
 ```
 
 - Arguments are image count (default 1000) and round count (default 5), `mnist_bench.rs:87-88`. It prints an `accuracy=` line, per-round lines and a `SUMMARY` line on stderr (`:124`, `:146`, `:161`).
-- The crate has its own `[workspace]` (`scripts/burn_reference/Cargo.toml:1`) and is in the root `exclude` (`Cargo.toml:68-76`). It declares no `[[bin]]` or `required-features`; the default feature is `embedded-model` (`scripts/burn_reference/Cargo.toml:11-12`).
+- The crate has its own `[workspace]` (`scripts/burn_reference/Cargo.toml:1`) and is in the root `exclude` (`./Cargo.toml:68-76`). It declares no `[[bin]]` or `required-features`; the default feature is `embedded-model` (`scripts/burn_reference/Cargo.toml:11-12`).
 - Its burn and burn-import dependencies are absolute path deps on one machine's burn checkout (`scripts/burn_reference/Cargo.toml:19,28`), and `MODEL_PATH` and `DATASET_DIR` in `mnist_bench.rs:29-30` and `scripts/burn_reference/build.rs:5` are absolute too. Edit all of them before running on another machine.
 - It builds NdArray with `default-features = false` (`scripts/burn_reference/Cargo.toml:19`).
 

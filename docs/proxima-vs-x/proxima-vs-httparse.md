@@ -8,7 +8,7 @@ connection state machine around it.
 
 ## Answer table
 
-Incumbent version: httparse 1.10.1 (`Cargo.lock:2290-2291`; registry copy
+Incumbent version: httparse 1.10.1 (`./Cargo.lock:2297-2298`; registry copy
 `<cargo registry src>/*/httparse-1.10.1/`).
 
 | question | proxima | httparse 1.10.1 |
@@ -23,7 +23,7 @@ Incumbent version: httparse 1.10.1 (`Cargo.lock:2290-2291`; registry copy
 | limits | `ParserLimits`: method 16 B, path 8192 B, header line 8192 B, 100 headers, `h1.rs:204-220`; checked after parse in `check_limits`, `h1.rs:326-353` | header count is the length of the caller's slice; no byte caps; proxima's own differential example records the three divergences, `examples/differential/main.rs:163,171,179` |
 | header storage | stack `[EMPTY_HEADER; 100]` in the streaming path, headers surfaced via callback, `h1.rs:283-300` | caller-supplied `&mut [Header]`, `httparse-1.10.1/src/lib.rs:466,472` |
 | error type | own `ParseError` (9 variants) mapped from `httparse::Error`, enum `h1.rs:161-171`, mapping `h1.rs:191-201` | `httparse::Error` |
-| dependency edges | `proxima-protocols` (optional, `proxima-protocols/Cargo.toml:29`), `proxima-http` (`proxima-http/Cargo.toml:30`), root crate (`Cargo.toml:340`) | n/a |
+| dependency edges | `proxima-protocols` (optional, `proxima-protocols/Cargo.toml:29`), `proxima-http` (`proxima-http/Cargo.toml:30`), root crate (`./Cargo.toml:340`) | n/a |
 
 ## Where httparse is called
 
@@ -31,7 +31,7 @@ Incumbent version: httparse 1.10.1 (`Cargo.lock:2290-2291`; registry copy
 |---|---|---|
 | `proxima-protocols` | `proxima-protocols/Cargo.toml:29` (optional, via feature `http1_codec`, `:225`) | yes: `h1.rs:241-243`, `h1.rs:283-288`, `h1_client.rs:121-124` |
 | `proxima-http` | `proxima-http/Cargo.toml:30` (required, feature `std`) | no call site. `grep httparse` over `proxima-http/` returns only the Cargo.toml line. Re-exports the protocols module instead, `proxima-http/src/http1/mod.rs:22` |
-| root crate (`proxima`) | `Cargo.toml:340` (required; comment at `:336-339` says "we do NOT reimplement what it does"); workspace entry `Cargo.toml:182` is `default-features = false` | no call in `src/`. Its only direct call is the `differential` example, `examples/differential/main.rs:187-192`, registered at `Cargo.toml:1760-1762` |
+| root crate (`proxima`) | `./Cargo.toml:340` (required; comment at `:336-339` says "we do NOT reimplement what it does"); workspace entry `./Cargo.toml:182` is `default-features = false` | no call in `src/`. Its only direct call is the `differential` example, `examples/differential/main.rs:187-192`, registered at `./Cargo.toml:1760-1762` |
 
 `grep -rln 'httparse::' --include='*.rs'` over the repo (excluding `target/`,
 `.wt/`, `.claude/`) finds four files: `h1.rs`, `h1_client.rs`, the `differential`
@@ -40,7 +40,7 @@ example, and `proxima-protocols/benches/bench_http1_codec_trait.rs` (`:83-85`).
 Consequence: `proxima-http` has no call site, so its dependency line is not
 needed for its own code. Its only visible effect is `features = ["std"]`
 (`proxima-http/Cargo.toml:30`) on top of the workspace's
-`default-features = false` (`Cargo.toml:182`); httparse's `std` feature is the
+`default-features = false` (`./Cargo.toml:182`); httparse's `std` feature is the
 one in `httparse-1.10.1/src/lib.rs:1`. The root line serves the `differential` example. Whether
 dropping either builds was not tried (no builds in this pass).
 
@@ -76,7 +76,7 @@ cargo bench --bench h1_dispatch
 - `bench_http1_codec_trait` needs `http1_codec-codec-trait`
   (`proxima-protocols/Cargo.toml:506-508`). Criterion output lands in
   `target/criterion/`.
-- `h1_dispatch` (`Cargo.toml:1303-1306`) lists no `required-features`. It
+- `h1_dispatch` (`./Cargo.toml:1303-1306`) lists no `required-features`. It
   times `parse_head`, then a full `Connection` round trip with and without a
   body (`benches/http/h1_dispatch.rs:11-19`).
 - Equivalent in one place: `docs/bench_baselines.md:243,246-252` loops the same

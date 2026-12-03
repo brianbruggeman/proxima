@@ -8,9 +8,9 @@ at a known commit.
 
 ## Answer table
 
-Incumbent version: h2 0.4.15 (`Cargo.lock:2050-2051`; registry copy
+Incumbent version: h2 0.4.15 (`./Cargo.lock:2056-2057`; registry copy
 `<cargo registry src>/*/h2-0.4.15/`). The workspace requirement is `0.4.14`
-(`Cargo.toml:169`).
+(`./Cargo.toml:169`).
 
 | question | proxima | h2 0.4.15 |
 |---|---|---|
@@ -29,10 +29,10 @@ Incumbent version: h2 0.4.15 (`Cargo.lock:2050-2051`; registry copy
 ## What in proxima uses the h2 crate
 
 Nothing in a library path. The root crate declares it optional with
-`features = ["unstable"]` (`Cargo.toml:380`). It is enabled only by the
-`tokio` feature (`Cargo.toml:716,724`), and the comment there says it is "only
+`features = ["unstable"]` (`./Cargo.toml:380`). It is enabled only by the
+`tokio` feature (`./Cargo.toml:716,724`), and the comment there says it is "only
 used by benches/e2e tests comparing proxima's native h2 driver against it
-(never by proxima's own code)" (`Cargo.toml:720-723`). The client call sites
+(never by proxima's own code)" (`./Cargo.toml:720-723`). The client call sites
 are `benches/http/h2_native_vs_h2_crate_e2e.rs:196-252`; the server on the h2
 crate is a bench-only listener, `benches/common/h2_external.rs:46,77`
 (its header says "bench-comparison code, not production code", `:8-9`). The
@@ -90,8 +90,8 @@ cargo bench -p proxima-protocols --bench hpack_huffman --features hpack
 ```
 
 Features are the `required-features` lines in `Cargo.toml`:
-`h2_native_frame` `Cargo.toml:1361`, `h2_native_vs_h2_crate` `:1367`, `..._e2e` `:1373`,
-`..._tail` `:1379`, `..._alloc` `:1385`; and `proxima-protocols/Cargo.toml:483`
+`h2_native_frame` `./Cargo.toml:1358-1361`, `h2_native_vs_h2_crate` `:1364-1367`, `h2_native_vs_h2_crate_e2e` `:1370-1373`,
+`h2_native_vs_h2_crate_tail` `:1376-1379`, `h2_native_vs_h2_crate_alloc` `:1382-1385`; and `proxima-protocols/Cargo.toml:483`
 (`hpack_huffman`). `tail` and `alloc` are not criterion benches; they print
 their own tables (`h2_native_vs_h2_crate_tail.rs:21-23`,
 `h2_native_vs_h2_crate_alloc.rs:12-16`). Not run in this pass.

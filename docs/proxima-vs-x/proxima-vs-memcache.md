@@ -19,7 +19,7 @@ Status: not measured against any incumbent crate. Neither bench has an incumbent
 | TLS | the client documents a TLS-wrapped transport as possible (`proxima-memcached/src/lib.rs:13`, `proxima-memcached/src/client/pipe.rs:3`); no TLS code in `proxima-memcached/src` (grep for `tls` matches only those two doc lines, re-run 2026-12-03). Not tested here | upstream docs, not verified here |
 | connection pooling | none: "pool of one", one cached connection behind a `Mutex` (`proxima-memcached/src/client/pipe.rs:59-61`) | upstream docs, not verified here |
 | UDP mode | codec only: the 8-byte datagram header and an encoder (`proxima-protocols/src/memcached/codec_trait.rs:1-12`); multi-datagram reassembly is out of scope (`:7-11`) | upstream docs, not verified here |
-| server side | yes, feature `listen`: `MemcachedFramedApp` plus `MemcachedAnyProtocol`, mounted through `Listener::builder().accept("memcached")` over the generic `FramedAny` driver (`proxima-memcached/src/lib.rs:15-33`); `quit` and protocol violations close, a shed `noreply` command stays silent (`proxima-memcached/src/framed_app.rs:7-12`, `lib.rs:29-33`) | none, client libraries |
+| server side | yes, feature `listen`: `MemcachedFramedApp` plus `MemcachedAnyProtocol`, mounted through `Listener::builder().accept("memcached")` over the generic `FramedAny` driver (`proxima-memcached/src/lib.rs:15-33`); `quit` and protocol violations close, a shed `noreply` command stays silent (`proxima-memcached/src/framed_app.rs:7-12`, `proxima-memcached/src/lib.rs:29-33`) | none, client libraries |
 | no_std tier | codec: `memcached = ["link-alloc","dep:thiserror"]` (`proxima-protocols/Cargo.toml:94`), in the alloc floor set (`scripts/_floor-crate-matrix.sh:91`). `proxima-memcached --no-default-features` is codec re-exports only; `client` and `listen` imply `std` (`proxima-memcached/src/lib.rs:36-37,52`, `proxima-memcached/Cargo.toml:38-39,44,72`; gate cell `scripts/_floor-crate-matrix.sh:268`). Not built this session | upstream docs, not verified here |
 
 ## Measured
@@ -93,5 +93,5 @@ Run from the repo root.
 |---|---|---|
 | owned request | `MemcachedRequest<T = Bytes>` fields are `Bytes` windows sliced from the parse buffer (`proxima-protocols/src/memcached/pipe_contract.rs:91-131`, `proxima-protocols/src/memcached/frame_codec.rs:229-233`), and multiget keys are one untouched span (`:93-95`) | upstream docs, not verified here |
 | client state | `ClientSession` is a sans-IO FSM, "idle" or "reply pending", no handshake phase (`proxima-memcached/src/client/session.rs:1-12`) | upstream docs, not verified here |
-| server driver | no bespoke accept loop: the generic stateless `FramedAny` driver shared by every request/reply wire (`lib.rs:21-33`) | none |
-| shared codec | the same `parse_command`/`parse_reply` serve the client and server halves (`lib.rs:66-69`) | client library only |
+| server driver | no bespoke accept loop: the generic stateless `FramedAny` driver shared by every request/reply wire (`proxima-memcached/src/lib.rs:21-33`) | none |
+| shared codec | the same `parse_command`/`parse_reply` serve the client and server halves (`proxima-memcached/src/lib.rs:66-69`) | client library only |

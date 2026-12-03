@@ -96,7 +96,7 @@ cargo run --release -p proxima-model-interop --features std,test-support \
 line `unmeasured` (`:2727-2730`).
 `prompt_cache_lookup_cost` is not a model run, so it needs no guard; the
 example's own doc comment names `--features std` only, but
-`Cargo.toml:869-871` also requires `test-support`.
+`proxima-model-interop/Cargo.toml:843-844` also requires `test-support`.
 
 ## Gaps
 

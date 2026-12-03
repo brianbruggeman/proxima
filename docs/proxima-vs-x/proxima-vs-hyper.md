@@ -1,7 +1,7 @@
 # proxima vs hyper
 
 Counterpart: proxima-http's native h1 and h2 server and client, built on the
-sans-IO codecs in proxima-protocols. Incumbent: hyper 1.11.0 (`Cargo.lock:2312-2313`),
+sans-IO codecs in proxima-protocols. Incumbent: hyper 1.11.0 (`./Cargo.lock:2318-2319`),
 read from `<cargo registry src>/index.crates.io-1949cf8c6b5b557f/hyper-1.11.0/`.
 
 Status: the Measured table below is structured and empty. Every value cell reads `rerun pending` until the rerun fills it.
@@ -15,24 +15,24 @@ One row per question. "upstream docs, not verified here" means the incumbent cel
 | what is the h1 server entry point | `serve_connection` (`proxima-http/src/http1/serve.rs:202`) and `serve_h1_connection` (`:143`); generic over `futures::io::AsyncRead + AsyncWrite` (`:26,212`) | `hyper::server::conn::http1` (`hyper-1.11.0/src/server/conn/mod.rs:18`; used at `benches/http/h1_vs_hyper.rs:29`); needs an io adapter, `TokioIo` (`:31`) |
 | what is the h2 server entry point | `serve_h2_connection` (`proxima-http/src/http2/server.rs:124`), one task per connection (`:18-20`) | `hyper::server::conn::http2` (`hyper-1.11.0/src/server/conn/mod.rs:20`; used at `benches/http/h2_vs_hyper.rs:30,125`) |
 | what parses h1 | `httparse` via the `http1_codec` feature (`proxima-protocols/Cargo.toml:225`) | `httparse` behind hyper's feature `http1` (`hyper-1.11.0/Cargo.toml:87-93`) |
-| what does h2 framing and HPACK | in-tree `http2_codec` (`proxima-protocols/src/http2_codec/`) and `hpack`, enabled by `http2-native` (`proxima-http/Cargo.toml:167`) | `h2` crate behind hyper's feature `http2` (`hyper-1.11.0/Cargo.toml:94-99`); `h2` 0.4.15 at `Cargo.lock:2050-2051` |
-| does it need tokio | not for `http1-native` and `http2-native` (`proxima-http/src/http2/server.rs:8-16`). `proxima-http`'s own `http2` feature does pull tokio (`proxima-http/Cargo.toml:168`); the root crate's `http2` feature maps to `http2-native` only (`Cargo.toml:619`) | no runtime in core; the caller supplies one through `hyper::rt` (`hyper-1.11.0/src/rt/`) |
+| what does h2 framing and HPACK | in-tree `http2_codec` (`proxima-protocols/src/http2_codec/`) and `hpack`, enabled by `http2-native` (`proxima-http/Cargo.toml:168`) | `h2` crate behind hyper's feature `http2` (`hyper-1.11.0/Cargo.toml:94-99`); `h2` 0.4.15 at `./Cargo.lock:2056-2057` |
+| does it need tokio | not for `http1-native` and `http2-native` (`proxima-http/src/http2/server.rs:8-16`). `proxima-http`'s own `http2` feature does pull tokio (`proxima-http/Cargo.toml:169`); the root crate's `http2` feature maps to `http2-native` only (`./Cargo.toml:619`) | no runtime in core; the caller supplies one through `hyper::rt` (`hyper-1.11.0/src/rt/`) |
 | what h2 settings does the server announce | max_concurrent_streams 100, window 65,535, frame 16,384 (`proxima-http/src/http2/server.rs:76-82`) | upstream docs, not verified here |
-| is there h3 | native, feature `http3-native` (`proxima-http/Cargo.toml:177`) | upstream docs, not verified here |
-| what is the h1 client | prime-native h1 client: feature `http-prime-deps` enables `proxima-http/http1-stream-client` (`Cargo.toml:640-651`, `proxima-http/Cargo.toml:139`); it is the default `"http"` backend (`Cargo.toml:643-645`) | `hyper-util` legacy `Client`; proxima wraps it at `proxima-http/src/http1/shared_http.rs:4-7` |
+| is there h3 | native, feature `http3-native` (`proxima-http/Cargo.toml:178`) | upstream docs, not verified here |
+| what is the h1 client | prime-native h1 client: feature `http-prime-deps` enables `proxima-http/http1-stream-client` (`./Cargo.toml:640-651`, `proxima-http/Cargo.toml:140`); it is the default `"http"` backend (`./Cargo.toml:643-645`) | `hyper-util` legacy `Client`; proxima wraps it at `proxima-http/src/http1/shared_http.rs:4-7` |
 | what is the h2 client | `H2ClientUpstream` (`proxima-http/src/http2/client.rs:119`) | upstream docs, not verified here |
 
 ### What `http-hyper` is for
 
 `http-hyper = ["tokio", "http1", "dep:hyper", "dep:hyper-util", "tokio-runtime"]`
-(`Cargo.toml:694`). It is an opt-out, not a requirement (`Cargo.toml:690-693`).
+(`./Cargo.toml:694`). It is an opt-out, not a requirement (`./Cargo.toml:690-693`).
 
 | use | where |
 |---|---|
-| restores the hyper-backed `"http"` upstream (`HttpPipeFactory`) where prime is unavailable or opted out | `Cargo.toml:690-693`, `src/load.rs:351-362` |
+| restores the hyper-backed `"http"` upstream (`HttpPipeFactory`) where prime is unavailable or opted out | `./Cargo.toml:690-693`, `src/load.rs:351-362` |
 | registers the hyper factory as `"http-tokio"`, chosen per upstream with `"wire":"tokio"` when both wires are built | `src/load.rs:87-99` (alias type), `:363-374` (registration), `:618-621` (selection) |
-| gates these comparison benches: `bench_runtime_compat`, `network_throughput`, `h1_vs_hyper`, `h1_streaming`, `h2_vs_hyper`, `h2_vs_pingora`, `h2_tail_vs_incumbents`, `h2_native_vs_h2_crate_alloc`, `h2_runtime_swap`, `h2_tail_scaling`, `h2_tail_multi_conn`, `h2_streaming_responses`, `h1_vs_pingora`, `h1_tail_vs_incumbents` | `Cargo.toml:1263,1297,1312,1318,1341,1348,1355,1385,1391,1397,1403,1409,1491,1494,1497`; `scripts/bench-vs-hyper.sh:27-34` |
-| separately, `proxima-http`'s feature `http1` pulls hyper for the legacy client and tokio listener | `proxima-http/Cargo.toml:102-120` |
+| gates these comparison benches: `bench_runtime_compat`, `network_throughput`, `h1_vs_hyper`, `h1_streaming`, `h2_vs_hyper`, `h2_vs_pingora`, `h2_tail_vs_incumbents`, `h2_native_vs_h2_crate_alloc`, `h2_runtime_swap`, `h2_tail_scaling`, `h2_tail_multi_conn`, `h2_streaming_responses`, `h1_vs_pingora`, `h1_tail_vs_incumbents` | `./Cargo.toml:1263,1297,1312,1318,1341,1348,1355,1385,1391,1397,1403,1409,1491,1494,1497`; `scripts/bench-vs-hyper.sh:27-34` |
+| separately, `proxima-http`'s feature `http1` pulls hyper for the legacy client and tokio listener | `proxima-http/Cargo.toml:103-121` |
 
 `http-hyper` alone is plaintext; the hyper client gets TLS only with `tls`
 (`tests/e2e/ptu_https_wire.rs:3-4`).
@@ -99,8 +99,8 @@ Facts about the arms that hold regardless of numbers:
 | compat_libs_multicore_fanin, prime compat | `proxima_prime_compat` (`benches/bench_compat_libraries.rs:1222`) | `hyper_prime_compat` (`benches/bench_compat_libraries.rs:1192`) | rerun pending | rerun pending | rerun pending | lower | rerun pending | rerun pending | rerun pending | rerun pending |
 | compat_libs_multicore_fanin_reuseport, per core | `proxima_reuseport_per_core` (`benches/bench_compat_libraries.rs:1604`) | `hyper_reuseport_per_core` (`benches/bench_compat_libraries.rs:1590`) | rerun pending | rerun pending | rerun pending | lower | rerun pending | rerun pending | rerun pending | rerun pending |
 | compat_libs_multicore_fanin_reuseport, prime compat | `proxima_reuseport_prime_compat` (`benches/bench_compat_libraries.rs:1608`) | `hyper_reuseport_prime_compat` (`benches/bench_compat_libraries.rs:1592`) | rerun pending | rerun pending | rerun pending | lower | rerun pending | rerun pending | rerun pending | rerun pending |
-| h1_client_e2e (client, one row per body size label), collect_all | `composition:collect_all/prime_H1ClientUpstream` (`proxima-http/benches/bench_h1_client_compare.rs:246`) | `design-favors:incumbent/hyper_SharedHttpClient` (`proxima-http/benches/bench_h1_client_compare.rs:204`) | rerun pending | rerun pending | rerun pending | lower | rerun pending | rerun pending | rerun pending | rerun pending |
-| h1_client_e2e (client, one row per body size label), drain_framing | `composition:drain_framing/prime_H1ClientUpstream` (`proxima-http/benches/bench_h1_client_compare.rs:281`) | `design-favors:incumbent/hyper_SharedHttpClient` (`proxima-http/benches/bench_h1_client_compare.rs:204`) | rerun pending | rerun pending | rerun pending | lower | rerun pending | rerun pending | rerun pending | rerun pending |
+| h1_client_e2e (client, one row per body size label), collect_all | `composition:collect_all/prime_H1ClientUpstream` (`proxima-http/benches/bench_h1_client_compare.rs:296`) | `design-favors:incumbent/hyper_SharedHttpClient` (`proxima-http/benches/bench_h1_client_compare.rs:220`) | rerun pending | rerun pending | rerun pending | lower | rerun pending | rerun pending | rerun pending | rerun pending |
+| h1_client_e2e (client, one row per body size label), drain_framing | `composition:drain_framing/prime_H1ClientUpstream` (`proxima-http/benches/bench_h1_client_compare.rs:331`) | `design-favors:incumbent/hyper_SharedHttpClient` (`proxima-http/benches/bench_h1_client_compare.rs:220`) | rerun pending | rerun pending | rerun pending | lower | rerun pending | rerun pending | rerun pending | rerun pending |
 
 ## Run it
 
@@ -116,16 +116,16 @@ Rows the wrapper does not run, from the repo root:
 
 | rows | command | required-features |
 |---|---|---|
-| `h1_vs_pingora_loopback` hyper arm | `cargo bench --bench h1_vs_pingora --features http-hyper` | `Cargo.toml:1491` |
-| `h2_vs_pingora_warm` hyper arm | `cargo bench --bench h2_vs_pingora --features http2,tls,http-hyper` | `Cargo.toml:1348` |
-| `h1_tail_vs_incumbents` | `cargo bench --bench h1_tail_vs_incumbents --features http-hyper` | `Cargo.toml:1497` |
-| `h2_tail_vs_incumbents` | `cargo bench --bench h2_tail_vs_incumbents --features http2,tls,http-hyper` | `Cargo.toml:1355` |
-| `h2_tail_scaling` | `cargo bench --bench h2_tail_scaling --features http2,runtime-tokio,http-hyper` | `Cargo.toml:1397` |
-| `h2_tail_multi_conn` | `cargo bench --bench h2_tail_multi_conn --features http2,runtime-tokio,http-hyper` | `Cargo.toml:1403` |
-| `h2_per_core_vs_hyper_pingora`, `h2_load_5way` | `cargo bench --bench h2_runtime_swap --features http2,runtime-tokio,runtime-prime-executor,runtime-prime-inbox-alloc,runtime-prime-reactor,runtime-prime-bgpool,http-hyper` | `Cargo.toml:1391` |
-| `h2_native_vs_h2_crate_alloc` (allocations and bytes per request) | `cargo bench --bench h2_native_vs_h2_crate_alloc --features http2,tokio,http-hyper` | `Cargo.toml:1385` |
-| `compat_libs_*` | `scripts/bench-tokio-compat.sh` (no `TRIALS` support; its provenance block fills date, machine and commit; its results file parses `compat_libs_single_stream`, `compat_libs_h2_fanin` and `compat_libs_multicore_fanin` only, `scripts/bench-tokio-compat.sh:76-131`, so the `_reuseport` rows come from the criterion output) or `cargo bench --bench bench_compat_libraries --features runtime-tokio,runtime-prime-executor,runtime-prime-inbox-alloc,runtime-prime-reactor,runtime-prime-bgpool,prime-tokio-compat,http2,tcp,http1` | `Cargo.toml:1268` |
-| `h1_client_e2e` (prime h1 client against hyper `SharedHttpClient`, `proxima-http/benches/bench_h1_client_compare.rs:8-18`) | `cargo bench -p proxima-http --bench bench_h1_client_compare --features http1,http1-stream-client` | `proxima-http/Cargo.toml:265` |
+| `h1_vs_pingora_loopback` hyper arm | `cargo bench --bench h1_vs_pingora --features http-hyper` | `./Cargo.toml:1491` |
+| `h2_vs_pingora_warm` hyper arm | `cargo bench --bench h2_vs_pingora --features http2,tls,http-hyper` | `./Cargo.toml:1348` |
+| `h1_tail_vs_incumbents` | `cargo bench --bench h1_tail_vs_incumbents --features http-hyper` | `./Cargo.toml:1497` |
+| `h2_tail_vs_incumbents` | `cargo bench --bench h2_tail_vs_incumbents --features http2,tls,http-hyper` | `./Cargo.toml:1355` |
+| `h2_tail_scaling` | `cargo bench --bench h2_tail_scaling --features http2,runtime-tokio,http-hyper` | `./Cargo.toml:1397` |
+| `h2_tail_multi_conn` | `cargo bench --bench h2_tail_multi_conn --features http2,runtime-tokio,http-hyper` | `./Cargo.toml:1403` |
+| `h2_per_core_vs_hyper_pingora`, `h2_load_5way` | `cargo bench --bench h2_runtime_swap --features http2,runtime-tokio,runtime-prime-executor,runtime-prime-inbox-alloc,runtime-prime-reactor,runtime-prime-bgpool,http-hyper` | `./Cargo.toml:1391` |
+| `h2_native_vs_h2_crate_alloc` (allocations and bytes per request) | `cargo bench --bench h2_native_vs_h2_crate_alloc --features http2,tokio,http-hyper` | `./Cargo.toml:1385` |
+| `compat_libs_*` | `scripts/bench-tokio-compat.sh` (no `TRIALS` support; its provenance block fills date, machine and commit; its results file parses `compat_libs_single_stream`, `compat_libs_h2_fanin` and `compat_libs_multicore_fanin` only, `scripts/bench-tokio-compat.sh:76-131`, so the `_reuseport` rows come from the criterion output) or `cargo bench --bench bench_compat_libraries --features runtime-tokio,runtime-prime-executor,runtime-prime-inbox-alloc,runtime-prime-reactor,runtime-prime-bgpool,prime-tokio-compat,http2,tcp,http1` | `./Cargo.toml:1268` |
+| `h1_client_e2e` (prime h1 client against hyper `SharedHttpClient`, `proxima-http/benches/bench_h1_client_compare.rs:8-18`) | `cargo bench -p proxima-http --bench bench_h1_client_compare --features http1,http1-stream-client` | `proxima-http/Cargo.toml:266` |
 
 None of these has a `TRIALS` mode except through the wrapper; for them the runs cell is the number of invocations, or the criterion sample count the run reports.
 
@@ -146,8 +146,8 @@ Benches or arms that do not exist yet, and what would close each.
 
 | axis | proxima | hyper |
 |---|---|---|
-| layering | sans-IO codecs in `proxima-protocols` (`http1_codec`, `http2_codec`), futures-io drivers in `proxima-http` (`proxima-http/Cargo.toml:102-112`) | one crate; h2 delegated to the `h2` crate (`hyper-1.11.0/Cargo.toml:94-99`) |
+| layering | sans-IO codecs in `proxima-protocols` (`http1_codec`, `http2_codec`), futures-io drivers in `proxima-http` (`proxima-http/Cargo.toml:103-113`) | one crate; h2 delegated to the `h2` crate (`hyper-1.11.0/Cargo.toml:94-99`) |
 | h2 loop | one task per connection; a hand-rolled biased poll replaces `tokio::select!` (`proxima-http/src/http2/server.rs:18-29,108-110`) | connection task inside `h2`; internals: upstream docs, not verified here |
 | h1 request path | `Connection` state machine, zero-copy parse into the connection buffer, per-connection bump arena (`proxima-http/src/http1/serve.rs:195-198`) | internals: upstream docs, not verified here |
-| runtime | chosen by the caller; prime is the default build, tokio is opt-in (`Cargo.toml:531-543`) | chosen by the caller through `hyper::rt` |
+| runtime | chosen by the caller; prime is the default build, tokio is opt-in (`./Cargo.toml:531-543`) | chosen by the caller through `hyper::rt` |
 | dispatch | each h2 stream is one `Pipe::call` (`proxima-http/src/http2/server.rs:120-122`) | upstream docs, not verified here |

@@ -10,10 +10,10 @@ Pinned incumbent: `libonnxruntime.1.20.1.dylib`, sha256 `530cdb5a0de774677d369a8
 |---|---|---|
 | input format | `proxima_onnx` sans-IO `ModelProto` parser, `proxima-onnx/src/lib.rs:1-2` | native; upstream docs, not verified here |
 | execution | parse, then to `Op` by `lower_graph` (`proxima-onnx/src/lower.rs:205`), then `proxima_tensor::cpu::evaluate_named` or a `StaticArena` (`proxima-onnx/examples/bge_eval.rs:1-5`) | a session over a graph the runtime rewrites first; upstream docs, not verified here |
-| ops supported | 52 lower today, `proxima-onnx/docs/op_coverage.md:5`, generated from `lower_node`'s match arms and guarded by `tests/op_coverage_doc_drift.rs` (`op_coverage.md:3`); an op outside the list returns `LowerError::UnsupportedOp` | not checked here |
+| ops supported | 55 lower today, `proxima-onnx/docs/op_coverage.md:5`, generated from `lower_node`'s match arms and guarded by `tests/op_coverage_doc_drift.rs` (`op_coverage.md:3`); an op outside the list returns `LowerError::UnsupportedOp` | not checked here |
 | `no_std` | parser core is `no_std + alloc` and never performs IO, `proxima-onnx/src/lib.rs:12-17`; whether `lower` is `no_std` is not checked | not checked here |
 | new op policy | an op that cannot be composed is a recorded gap, never a new `Op` form, `proxima-onnx/src/lib.rs:8-11` | execution providers per backend; upstream docs, not verified here |
-| CPU kernels | NEON tiles, plus an Accelerate GEMM route that is default-off: `ACCELERATE_GEMM_ENABLED` starts `false` (`proxima-tensor/src/cpu/arena.rs:2865-2866`), switched by `set_accelerate_gemm_enabled` (`arena.rs:2875`) | MLAS; upstream docs, not verified here |
+| CPU kernels | NEON tiles, plus an Accelerate GEMM route that is default-off: `ACCELERATE_GEMM_ENABLED` starts `false` (`proxima-tensor/src/cpu/arena.rs:2865-2866`), switched by `set_accelerate_gemm_enabled` (`proxima-tensor/src/cpu/arena.rs:2875`) | MLAS; upstream docs, not verified here |
 | who is faster | Measured | Measured |
 
 ## Measured
@@ -36,7 +36,7 @@ Model runs go through `scripts/guard-run.sh SECONDS -- COMMAND [ARG...]` (`scrip
 Prerequisites, all outside this repo:
 
 - Model: BGE-small-en-v1.5, public name `BAAI/bge-small-en-v1.5` (https://huggingface.co/BAAI/bge-small-en-v1.5); the repo records the name only (`bge_eval.rs:1`), so the choice of its `onnx/model.onnx` file is an assumption. Set `BGE_MODEL_PATH` to it (`bge_ort.rs:5`; `bge_eval.rs:90`).
-- Incumbent: the prebuilt onnxruntime 1.20.1 CPU library for the host (`onnxruntime-osx-arm64-1.20.1` on Apple silicon), https://github.com/microsoft/onnxruntime/releases. `OrtRuntime::load` hashes the dylib against the pinned sha256 before any symbol is requested, then checks the reported version (`tools/ort-arm/src/lib.rs:138-143`); a mismatch is an error naming expected and actual. Point `ORT_LIB_DIR` at the unpacked `lib/` directory (`lib.rs:38`).
+- Incumbent: the prebuilt onnxruntime 1.20.1 CPU library for the host (`onnxruntime-osx-arm64-1.20.1` on Apple silicon), https://github.com/microsoft/onnxruntime/releases. `OrtRuntime::load` hashes the dylib against the pinned sha256 before any symbol is requested, then checks the reported version (`tools/ort-arm/src/lib.rs:138-143`); a mismatch is an error naming expected and actual. Point `ORT_LIB_DIR` at the unpacked `lib/` directory (`tools/ort-arm/src/lib.rs:38`).
 - `tools/ort-arm` is its own workspace and lockfile, so onnxruntime never reaches the root `Cargo.lock` (`tools/ort-arm/Cargo.toml:8-9`); it dlopens the library and compiles no onnxruntime source (`tools/ort-arm/src/lib.rs:1-4`).
 
 Features: `bge_eval` has no `[[example]]` entry in `proxima-onnx/Cargo.toml`, so it is auto-discovered with no required-features and builds under the default `std` (`proxima-onnx/Cargo.toml:12`). `bge_ort` and `emb_diff` are binaries of `tools/ort-arm` with no features.

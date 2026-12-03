@@ -3,10 +3,10 @@
 Counterpart: the same native h1 and h2 stack as proxima-vs-hyper
 (`proxima-http/src/http2/server.rs:124`, `proxima-http/src/http1/serve.rs:202`),
 used as an h2 edge and reverse proxy. Incumbent: pingora-core 0.8.1
-(`Cargo.lock:3713-3714`), read from
+(`./Cargo.lock:3722-3723`), read from
 `<cargo registry src>/index.crates.io-1949cf8c6b5b557f/pingora-core-0.8.1/`
 (cited below as `pingora-core-0.8.1/`).
-pingora-core is a root dev-dependency only (`Cargo.toml:455`, workspace pin
+pingora-core is a root dev-dependency only (`./Cargo.toml:455`, workspace pin
 `:203`, with `pingora-http` at `:456`, `:204`).
 
 What the benches compare is narrower than a proxy: the pingora arm is
@@ -24,13 +24,13 @@ One row per question. "upstream docs, not verified here" means the incumbent cel
 |---|---|---|
 | what is the h2 server session | `serve_h2_connection`, one `Pipe::call` per stream (`proxima-http/src/http2/server.rs:120-124`) | `http::v2::server::handshake` (`pingora-core-0.8.1/src/protocols/http/v2/server.rs:65`) and `HttpSession` (`:104`) |
 | what is the h2 client | `H2ClientUpstream` (`proxima-http/src/http2/client.rs:119`) | `Http2Session` (`pingora-core-0.8.1/src/protocols/http/v2/client.rs:40`) |
-| what implements h2 | in-tree `http2_codec` and `hpack`, enabled by `http2-native` (`proxima-http/Cargo.toml:167`) | not read here; whether it wraps the `h2` crate: upstream docs, not verified here |
+| what implements h2 | in-tree `http2_codec` and `hpack`, enabled by `http2-native` (`proxima-http/Cargo.toml:168`) | not read here; whether it wraps the `h2` crate: upstream docs, not verified here |
 | is there a reverse proxy | a pipe that hands the request to `proxima::Client` (`examples/proxy/main.rs:1-5,100`); example only | separate crate `pingora-proxy` (`pingora-core-0.8.1/src/lib.rs:33-35`); not in the registry here, not verified |
 | is there load balancing | `RoundRobin`, `WeightedRoundRobin`, `LeastConn`, `WeightedLeastConn` (`proxima-patterns/src/balancer/selection.rs:230,279,395,345`); "failover" is named in the module doc (`proxima-patterns/src/balancer/mod.rs:1`) but no failover type exists in `selection.rs`; health-gated pick in `examples/load-balance/main.rs:7,64-74` | not in pingora-core; separate crate: upstream docs, not verified here |
-| is there an upstream connection pool | `shared_http` wraps the hyper-util `Client`, which pools per `(scheme, host, port)` (`proxima-http/src/http1/shared_http.rs:63-67`); prime-native h1 client otherwise (`Cargo.toml:640-651`) | `connectors/` and `upstreams/peer.rs` (`pingora-core-0.8.1/src/connectors/mod.rs`, `pingora-core-0.8.1/src/upstreams/peer.rs`); `pingora-pool` 0.8.1 in the registry |
-| which TLS backends | rustls via `proxima-tls`, crypto backend aws-lc-rs (`Cargo.toml:624,628-637`) | features `openssl`, `boringssl`, `rustls`, `s2n` (`pingora-core-0.8.1/Cargo.toml:43-67`) |
-| is there h3 | native, feature `http3-native` (`proxima-http/Cargo.toml:177`) | lib docs list "Http 1.x and Http 2" only (`pingora-core-0.8.1/src/lib.rs:28`) |
-| which runtime | prime default, tokio opt-in (`Cargo.toml:531-543`) | tokio via `pingora-runtime` 0.8.1 (registry); not read further |
+| is there an upstream connection pool | `shared_http` wraps the hyper-util `Client`, which pools per `(scheme, host, port)` (`proxima-http/src/http1/shared_http.rs:63-67`); prime-native h1 client otherwise (`./Cargo.toml:640-651`) | `connectors/` and `upstreams/peer.rs` (`pingora-core-0.8.1/src/connectors/mod.rs`, `pingora-core-0.8.1/src/upstreams/peer.rs`); `pingora-pool` 0.8.1 in the registry |
+| which TLS backends | rustls via `proxima-tls`, crypto backend aws-lc-rs (`./Cargo.toml:624,628-637`) | features `openssl`, `boringssl`, `rustls`, `s2n` (`pingora-core-0.8.1/Cargo.toml:43-67`) |
+| is there h3 | native, feature `http3-native` (`proxima-http/Cargo.toml:178`) | lib docs list "Http 1.x and Http 2" only (`pingora-core-0.8.1/src/lib.rs:28`) |
+| which runtime | prime default, tokio opt-in (`./Cargo.toml:531-543`) | tokio via `pingora-runtime` 0.8.1 (registry); not read further |
 
 ### What pingora provides that proxima does not
 
@@ -40,14 +40,14 @@ One row per question. "upstream docs, not verified here" means the incumbent cel
 | response compression modules: gzip, brotli, zstd | `pingora-core-0.8.1/src/protocols/http/compression/{gzip,brotli,zstd}.rs` | not found in an HTTP path: grep `gzip\|brotli\|zstd` over `proxima-http/src` and `src` hits only zstd tunables for recording sinks (`src/settings/mod.rs:120-124`, `src/settings/tuning.rs:123-221`) and a recording sink option (`src/upstreams/record.rs:1002-1013`) |
 | `pingora-proxy` request phases, `pingora-cache`, `pingora-load-balancing` | named only as separate crates | not verified here; not in the registry |
 | production session digests (`UniqueID`, `GetTimingDigest`, `GetProxyDigest`, `GetSocketDigest`, `Peek`, `Ssl`, `Shutdown`) | listed in `docs/bench_baselines.md:63-67` | the same file says proxima does not surface most of them yet (`:67-68`) |
-| boringssl, openssl, s2n TLS | `pingora-core-0.8.1/Cargo.toml:43-67` | rustls only found (`Cargo.toml:628-637`); not exhaustive |
+| boringssl, openssl, s2n TLS | `pingora-core-0.8.1/Cargo.toml:43-67` | rustls only found (`./Cargo.toml:628-637`); not exhaustive |
 
 ### What proxima provides that pingora-core does not
 
 | capability | proxima cite | pingora status |
 |---|---|---|
-| native h3 server | `proxima-http/Cargo.toml:177`, `proxima-http/src/http3/native/listen.rs` | `pingora-core-0.8.1/src/lib.rs:28` lists h1 and h2 |
-| tokio-free h1 and h2 drivers over futures-io | `proxima-http/src/http2/server.rs:8-16`, `proxima-http/Cargo.toml:102-112` | tokio-based: upstream docs, not verified here |
+| native h3 server | `proxima-http/Cargo.toml:178`, `proxima-http/src/http3/native/listen.rs` | `pingora-core-0.8.1/src/lib.rs:28` lists h1 and h2 |
+| tokio-free h1 and h2 drivers over futures-io | `proxima-http/src/http2/server.rs:8-16`, `proxima-http/Cargo.toml:103-113` | tokio-based: upstream docs, not verified here |
 | selection strategies as pipes over upstream refs | `proxima-patterns/src/balancer/mod.rs:1-4` | in `pingora-load-balancing`, not in the registry here |
 | one-core pinned runtime with connection round-robin across cores | `benches/http/h2_tail_multi_conn.rs:17-19` | pingora arm runs on default tokio (`benches/http/h2_tail_multi_conn.rs:19-21`) |
 
@@ -120,14 +120,14 @@ Rows the wrapper does not run, from the repo root:
 
 | rows | command | required-features |
 |---|---|---|
-| `h2_tail_vs_incumbents` (concurrency 1/10/100, own loop with HDR histogram, `benches/http/h2_tail_vs_incumbents.rs:13-15`) | `cargo bench --bench h2_tail_vs_incumbents --features http2,tls,http-hyper` | `Cargo.toml:1355` |
-| `h1_tail_vs_incumbents` | `cargo bench --bench h1_tail_vs_incumbents --features http-hyper` | `Cargo.toml:1497` |
-| `h2_tail_scaling` | `cargo bench --bench h2_tail_scaling --features http2,runtime-tokio,http-hyper` | `Cargo.toml:1397` |
-| `h2_streaming_responses` | `cargo bench --bench h2_streaming_responses --features http2,runtime-tokio,http-hyper` | `Cargo.toml:1409` |
-| `h2_per_core_vs_hyper_pingora`, `h2_load_5way` | `cargo bench --bench h2_runtime_swap --features http2,runtime-tokio,runtime-prime-executor,runtime-prime-inbox-alloc,runtime-prime-reactor,runtime-prime-bgpool,http-hyper` | `Cargo.toml:1391` |
-| `compat_libs_*` | `scripts/bench-tokio-compat.sh` (no `TRIALS` support; its provenance block fills date, machine and commit; its results file parses `compat_libs_single_stream`, `compat_libs_h2_fanin` and `compat_libs_multicore_fanin` only, `scripts/bench-tokio-compat.sh:76-131`, so the `_reuseport` rows come from the criterion output) or `cargo bench --bench bench_compat_libraries --features runtime-tokio,runtime-prime-executor,runtime-prime-inbox-alloc,runtime-prime-reactor,runtime-prime-bgpool,prime-tokio-compat,http2,tcp,http1` | `Cargo.toml:1268` |
+| `h2_tail_vs_incumbents` (concurrency 1/10/100, own loop with HDR histogram, `benches/http/h2_tail_vs_incumbents.rs:13-15`) | `cargo bench --bench h2_tail_vs_incumbents --features http2,tls,http-hyper` | `./Cargo.toml:1355` |
+| `h1_tail_vs_incumbents` | `cargo bench --bench h1_tail_vs_incumbents --features http-hyper` | `./Cargo.toml:1497` |
+| `h2_tail_scaling` | `cargo bench --bench h2_tail_scaling --features http2,runtime-tokio,http-hyper` | `./Cargo.toml:1397` |
+| `h2_streaming_responses` | `cargo bench --bench h2_streaming_responses --features http2,runtime-tokio,http-hyper` | `./Cargo.toml:1409` |
+| `h2_per_core_vs_hyper_pingora`, `h2_load_5way` | `cargo bench --bench h2_runtime_swap --features http2,runtime-tokio,runtime-prime-executor,runtime-prime-inbox-alloc,runtime-prime-reactor,runtime-prime-bgpool,http-hyper` | `./Cargo.toml:1391` |
+| `compat_libs_*` | `scripts/bench-tokio-compat.sh` (no `TRIALS` support; its provenance block fills date, machine and commit; its results file parses `compat_libs_single_stream`, `compat_libs_h2_fanin` and `compat_libs_multicore_fanin` only, `scripts/bench-tokio-compat.sh:76-131`, so the `_reuseport` rows come from the criterion output) or `cargo bench --bench bench_compat_libraries --features runtime-tokio,runtime-prime-executor,runtime-prime-inbox-alloc,runtime-prime-reactor,runtime-prime-bgpool,prime-tokio-compat,http2,tcp,http1` | `./Cargo.toml:1268` |
 
-The wrapper's three benches by the same `cargo bench` form, for a single arm: `h2_vs_pingora` (`cargo bench --bench h2_vs_pingora --features http2,tls,http-hyper`, `Cargo.toml:1348`), `h1_vs_pingora` (`cargo bench --bench h1_vs_pingora --features http-hyper`, `Cargo.toml:1491`), `h2_tail_multi_conn` (`cargo bench --bench h2_tail_multi_conn --features http2,runtime-tokio,http-hyper`, `Cargo.toml:1403`).
+The wrapper's three benches by the same `cargo bench` form, for a single arm: `h2_vs_pingora` (`cargo bench --bench h2_vs_pingora --features http2,tls,http-hyper`, `./Cargo.toml:1348`), `h1_vs_pingora` (`cargo bench --bench h1_vs_pingora --features http-hyper`, `./Cargo.toml:1491`), `h2_tail_multi_conn` (`cargo bench --bench h2_tail_multi_conn --features http2,runtime-tokio,http-hyper`, `./Cargo.toml:1403`).
 
 ## Gaps
 
@@ -135,7 +135,7 @@ Benches or arms that do not exist yet, and what would close each.
 
 | missing | closes it |
 |---|---|
-| no proxy comparison: the pingora arm serves a fixed 200 (`benches/http/h2_vs_pingora.rs:164-220`) | a bench arm using `pingora-proxy` against `examples/proxy/main.rs`'s forwarding pipe; needs `pingora-proxy` added as a dev-dependency (absent from `Cargo.toml:455-456`) |
+| no proxy comparison: the pingora arm serves a fixed 200 (`benches/http/h2_vs_pingora.rs:164-220`) | a bench arm using `pingora-proxy` against `examples/proxy/main.rs`'s forwarding pipe; needs `pingora-proxy` added as a dev-dependency (absent from `./Cargo.toml:455-456`) |
 | no TLS arm in `h2_vs_pingora` (prior-knowledge only, `benches/http/h2_vs_pingora.rs:15`) | an h2 arm over TLS for both sides |
 | zero-downtime upgrade, compression, load balancing and cache have no head-to-head | a feature-parity table filled from `pingora-proxy`, `pingora-cache` and `pingora-load-balancing` sources, none of which are in the registry here |
 | `h2_tail_vs_incumbents` and `h1_tail_vs_incumbents` write HDR reports to stdout, not to a results table (`scripts/bench-vs-pingora.sh` does not run them); `h2_streaming_responses` has a pingora arm too, but `scripts/bench-vs-hyper.sh` runs it and parses its HDR report (`scripts/bench-vs-hyper.sh:186-213`), not this wrapper | add the two tail benches to the wrapper and parse their reports; for `h2_streaming_responses`, read the hyper wrapper's results file |

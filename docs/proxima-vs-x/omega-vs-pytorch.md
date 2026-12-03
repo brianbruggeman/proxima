@@ -63,8 +63,8 @@ cargo bench -p proxima-autograd --bench train_step_lane --features train-step-be
 | aspect | omega / proxima | pytorch |
 |---|---|---|
 | gradient | graph transform over the forward program; `Differentiated` carries the map from a forward node to its gradient node, `adjoint.rs:137`, `gradient_of` at `:163` | recorded at run time, upstream docs, not verified here |
-| parameters | an `Op::Input` re-bound by name each step; `State` is `Vec<(String, Vec<f32>)>`, `train.rs:49` | `nn.Parameter` objects, upstream docs, not verified here |
+| parameters | an `Op::Input` re-bound by name each step; `State` is `Vec<(String, Vec<f32>)>`, `proxima-autograd/src/train.rs:49` | `nn.Parameter` objects, upstream docs, not verified here |
 | optimizer state layout | `first_moment_layout`, `second_moment_layout`, `hyper_layout` are config values over `proxima-numeric` layouts, `docs/omega/03-train.md:30,58` | dtype follows the parameter, upstream docs, not verified here |
 | optimizer config | `AdamConfig::from_file` loads TOML, `optimizer.rs:289`; only Adam has it, SGD, RMSprop and AdamW do not (`03-train.md:103`) | constructor arguments, upstream docs, not verified here |
 | mixed precision | none: activations and gradients are float32, `numerics` is recorded and not read, `03-train.md:105` | `torch.autocast`, upstream docs, not verified here |
-| data loading | `fit` takes every batch in memory, `train.rs:177`; no streaming loader, `03-train.md:104` | `DataLoader`, upstream docs, not verified here |
+| data loading | `fit` takes every batch in memory, `proxima-autograd/src/train.rs:177`; no streaming loader, `03-train.md:104` | `DataLoader`, upstream docs, not verified here |

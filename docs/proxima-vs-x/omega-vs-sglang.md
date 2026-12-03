@@ -61,9 +61,9 @@ Where each row's code and feature gate live, all under
 
 | bench | arm | features, `Cargo.toml` line |
 |---|---|---|
-| `prompt_cache_bench` | mode dispatch `examples/prompt_cache_bench.rs:2050-2055`; `run_ttft` `:1211`, `run_prewarm` `:1532`, `run_follow_up` `:1674`, `run_shift` `:2031`, `run_split` `:1255` | `std`, `metal`: `Cargo.toml:643-645` |
-| `prompt_cache_lookup_cost` | `examples/prompt_cache_lookup_cost.rs:14,38`, over `probes::lookup_cost` re-exported at `src/probes.rs:71` | `std`, `test-support`: `Cargo.toml:869-871` |
-| `speculative_bench` | `run_pairs_mode` `examples/speculative_bench.rs:1849`, `run_prefill_throughput_mode` `:2374`, `run_verify_width_sweep_mode` `:2431`, mode selection `:280-285` | `std`, `metal`: `Cargo.toml:636-638` |
+| `prompt_cache_bench` | mode dispatch `examples/prompt_cache_bench.rs:2050-2055`; `run_ttft` `:1211`, `run_prewarm` `:1532`, `run_follow_up` `:1674`, `run_shift` `:2031`, `run_split` `:1255` | `std`, `metal`: `proxima-model-interop/Cargo.toml:624-625` |
+| `prompt_cache_lookup_cost` | `examples/prompt_cache_lookup_cost.rs:14,38`, over `probes::lookup_cost` re-exported at `src/probes.rs:71` | `std`, `test-support`: `proxima-model-interop/Cargo.toml:843-844` |
+| `speculative_bench` | `run_pairs_mode` `examples/speculative_bench.rs:1849`, `run_prefill_throughput_mode` `:2374`, `run_verify_width_sweep_mode` `:2431`, mode selection `:280-285` | `std`, `metal`: `proxima-model-interop/Cargo.toml:617-618` |
 
 Not listed: `prompt_cache_bench --mode oracle` and `speculative_bench
 --llama-parity` print token-id parity against `llama-server`, not a timing.
@@ -106,7 +106,7 @@ else paired runs (`speculative_bench.rs:280-285`). `speculative_bench` refuses
 a loud box unless `--force`, and then labels every line `unmeasured`
 (`speculative_bench.rs:2721-2723`). `prompt_cache_lookup_cost` is not a model
 run, so it needs no guard; the example's own doc comment names `--features std`
-only, but `Cargo.toml:869-871` also requires `test-support`.
+only, but `proxima-model-interop/Cargo.toml:843-844` also requires `test-support`.
 
 ## Gaps
 

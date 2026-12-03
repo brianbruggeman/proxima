@@ -36,8 +36,8 @@ names the arm that would close it.
 | [proxima-vs-flume-crossbeam](proxima-vs-flume-crossbeam.md) | flume, crossbeam, std and tokio mpsc | prime SPSC inbox, proxima rings, `proxima::sync::mpsc` | exists | rerun pending | `bench_inbox`, `bench_ring`, `bench_sync_compat`, `bench_sync_tail` |
 | [proxima-vs-axum](proxima-vs-axum.md) | axum | `proxima-listen`, `proxima-http` server | h1 only; no h2, h3, routing or websocket arm | rerun pending | `tools/rekt/scripts/bench_h1_matrix.sh` |
 | [proxima-vs-wrk-oha](proxima-vs-wrk-oha.md) | wrk, oha, h2load, hey | `tools/rekt` load tester | wrk and hey only; no oha or h2load arm in the tree | rerun pending | `tools/rekt/scripts/bench_vs_wrk.sh` |
-| [proxima-vs-reqwest](proxima-vs-reqwest.md) | reqwest | `proxima-http` clients, registered upstreams | none; `bench_h1_client_compare` has prime and hyper client arms only | rerun pending | Gaps names the arm |
-| [proxima-vs-tower](proxima-vs-tower.md) | tower | the `Pipe` trait and its combinators | none | rerun pending | Gaps names the bench |
+| [proxima-vs-reqwest](proxima-vs-reqwest.md) | reqwest | `proxima-http` clients, registered upstreams | h1 client GET only: `bench_h1_client_compare` has prime, hyper-util and reqwest (`reqwest_Client`) arms; no ws or h3 arm | rerun pending | `bench_h1_client_compare` |
+| [proxima-vs-tower](proxima-vs-tower.md) | tower | the `Pipe` trait and its combinators | exists: `pipe_vs_tower_dispatch` (proxima `AndThen` against tower `ServiceBuilder`: chain x1, x4, x16, timeout plus map_request, error path); static dispatch only, no boxed arm | rerun pending | `pipe_vs_tower_dispatch` |
 
 ### Protocol clients and servers
 

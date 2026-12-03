@@ -2,7 +2,7 @@
 
 Counterpart: `proxima-mqtt`, an MQTT v3.1.1 facade over the sans-IO codec in `proxima_protocols::mqtt`: an async client pipe (`MqttClientUpstream`) driving a sans-IO `ClientSession`, and a listener-side pub/sub broker (`MqttBroker`, mounted as `MqttAnyProtocol`) (`proxima-mqtt/src/lib.rs:1-23`). Incumbent: rumqttc. No copy of rumqttc is in `<cargo registry src>/*/`, `Cargo.lock` or any `Cargo.toml` (`grep -rniE 'rdkafka|lapin|rumqtt|hickory-(resolver|client|server|net)|trust-dns' --include=Cargo.toml --include=Cargo.lock .`, excluding `.wt/`, `target/`, `.claude/`, matches nothing, run 2026-12-03). Every rumqttc fact is "upstream docs, not verified here".
 
-Status: partial. The bench compares parsers, not clients. Its incumbent crate arm is `mqttbytes` 0.6.0 (`Cargo.lock:3068-3069`, a dev-dependency at `proxima-protocols/Cargo.toml:368`, pin `Cargo.toml:194`). Its registry manifest says "MQTT 4/5 serialization and deserialization" and names the repository `github.com/bytebeamio/rumqtt` (`mqttbytes-0.6.0/Cargo.toml:17,22`). Whether rumqttc embeds this crate is upstream docs, not verified here. `proxima-protocols/src/mqtt/mod.rs:16` names `rumqttd` and `ntex-mqtt` as reference crates; the bench uses neither.
+Status: partial. The bench compares parsers, not clients. Its incumbent crate arm is `mqttbytes` 0.6.0 (`./Cargo.lock:3077-3078`, a dev-dependency at `proxima-protocols/Cargo.toml:368`, pin `./Cargo.toml:194`). Its registry manifest says "MQTT 4/5 serialization and deserialization" and names the repository `github.com/bytebeamio/rumqtt` (`mqttbytes-0.6.0/Cargo.toml:17,22`). Whether rumqttc embeds this crate is upstream docs, not verified here. `proxima-protocols/src/mqtt/mod.rs:16` names `rumqttd` and `ntex-mqtt` as reference crates; the bench uses neither.
 
 The functional gap is larger than any parser delta: proxima-mqtt is v3.1.1 only, has no will, no retained storage, no QoS 2 publish from its client, and its broker delivers every message at QoS 0.
 
@@ -11,18 +11,18 @@ The functional gap is larger than any parser delta: proxima-mqtt is v3.1.1 only,
 | question | proxima-mqtt | rumqttc |
 |---|---|---|
 | MQTT 3.1.1 | yes; CONNECT with protocol level other than 4 is refused (`proxima-mqtt/src/connection.rs:173`) | upstream docs, not verified here |
-| MQTT 5 | absent: "there is no v5 property/reason-code parsing" (`lib.rs:31-32`; `proxima-protocols/src/mqtt/mod.rs:13-14`) | upstream docs, not verified here |
+| MQTT 5 | absent: "there is no v5 property/reason-code parsing" (`proxima-mqtt/src/lib.rs:31-32`; `proxima-protocols/src/mqtt/mod.rs:13-14`) | upstream docs, not verified here |
 | client QoS | publish at 0 and 1; QoS 2 is rejected with `ClientError::Protocol` (`proxima-mqtt/src/client/session.rs:19-22,186`); subscribe takes `(filter, qos)` pairs (`proxima-mqtt/src/client/session.rs:199`) | upstream docs, not verified here |
 | broker QoS in | answers a publisher's QoS 1 with `PUBACK`, QoS 2 with `PUBREC`, `PUBREL` with `PUBCOMP` (`proxima-mqtt/src/connection.rs:210-231,459-462`) | not a broker library |
-| broker QoS out | every delivery is QoS 0 with retain cleared; `SUBACK` granted is always 0 (`proxima-mqtt/src/broker.rs:18-19`, `proxima-mqtt/src/connection.rs:254`, `lib.rs:32-36`) | not a broker library |
-| retained messages | broker stores none: a late subscriber never sees an earlier publish (`lib.rs:37-39`, `proxima-mqtt/src/broker.rs:18-21`); the client can set the retain flag on publish (`proxima-mqtt/src/client/session.rs:163`) | upstream docs, not verified here |
+| broker QoS out | every delivery is QoS 0 with retain cleared; `SUBACK` granted is always 0 (`proxima-mqtt/src/broker.rs:18-19`, `proxima-mqtt/src/connection.rs:254`, `proxima-mqtt/src/lib.rs:32-36`) | not a broker library |
+| retained messages | broker stores none: a late subscriber never sees an earlier publish (`proxima-mqtt/src/lib.rs:37-39`, `proxima-mqtt/src/broker.rs:18-21`); the client can set the retain flag on publish (`proxima-mqtt/src/client/session.rs:163`) | upstream docs, not verified here |
 | will | absent: the broker reads the will topic and message and discards them (`proxima-mqtt/src/connection.rs:141-146`); the client config has no will field and `encode_connect` takes none (`proxima-mqtt/src/client/config.rs:59-107`, `proxima-protocols/src/mqtt/encode.rs:52-59`) | upstream docs, not verified here |
 | persistence | none: no redelivery bookkeeping (`proxima-mqtt/src/broker.rs:18-19`); the client only counts packet ids (`proxima-mqtt/src/client/session.rs:103,128`); `clean_session` is sent in CONNECT and defaults to true (`proxima-mqtt/src/client/config.rs:59-107`) | upstream docs, not verified here |
 | TLS | `mqtts://` is rejected with `MqttConfigError::Tls`, "use a TLS-terminating transport" (`proxima-mqtt/src/client/config.rs:122-127,176-177`); server TLS is the generic `Listener::builder().tls(config)` decorator (`proxima-mqtt/src/pipe.rs:11-14`) | upstream docs, not verified here |
-| auth | username and password in the client config, the password flagged sensitive; broker walks them off CONNECT and hands them to a connect handler (`proxima-mqtt/src/client/config.rs:59-107`, `proxima-mqtt/src/connection.rs:136-160`, `lib.rs:81-84`) | upstream docs, not verified here |
+| auth | username and password in the client config, the password flagged sensitive; broker walks them off CONNECT and hands them to a connect handler (`proxima-mqtt/src/client/config.rs:59-107`, `proxima-mqtt/src/connection.rs:136-160`, `proxima-mqtt/src/lib.rs:81-84`) | upstream docs, not verified here |
 | keep-alive | `keep_alive` (default 60) is sent in CONNECT; ping is an explicit request, `submit_ping` (`proxima-mqtt/src/client/session.rs:224`, `proxima-mqtt/src/client/pipe.rs:99,147`) | upstream docs, not verified here |
-| broker side | `MqttBroker` on `KeyedFanOut` with a wildcard `TopicFilterSet` (`proxima-mqtt/src/broker.rs:12-17,75`, `lib.rs:101`); mounted as `MqttAnyProtocol` (`proxima-mqtt/src/any_protocol.rs:77`) | not a broker library |
-| `no_std` | codec re-exports only; `--no-default-features` is claimed to link on `thumbv7m-none-eabi` (`lib.rs:42-44`); not run here | upstream docs, not verified here |
+| broker side | `MqttBroker` on `KeyedFanOut` with a wildcard `TopicFilterSet` (`proxima-mqtt/src/broker.rs:12-17,75`, `proxima-mqtt/src/lib.rs:101`); mounted as `MqttAnyProtocol` (`proxima-mqtt/src/any_protocol.rs:77`) | not a broker library |
+| `no_std` | codec re-exports only; `--no-default-features` is claimed to link on `thumbv7m-none-eabi` (`proxima-mqtt/src/lib.rs:42-44`); not run here | upstream docs, not verified here |
 
 ## Measured
 
