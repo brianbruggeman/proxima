@@ -385,3 +385,41 @@ macro_rules! assert_activation {
 fn onnx_lower_extra_abs_takes_the_magnitude() {
     assert_activation!("Abs", Vec::new(), [3.0, 1.0, 0.0, 1.0, 2.5]);
 }
+
+// Operators.md Celu: max(0,x) + min(0, alpha*(exp(x/alpha)-1)); alpha = 2
+#[test]
+fn onnx_lower_extra_celu_with_alpha() {
+    assert_activation!(
+        "Celu",
+        vec![float_attribute("alpha", 2.0)],
+        [-1.553_739_7, -0.786_938_7, 0.0, 1.0, 2.5]
+    );
+}
+
+// default alpha = 1: x < 0 gives exp(x) - 1
+#[test]
+fn onnx_lower_extra_celu_default_alpha_is_one() {
+    assert_activation!(
+        "Celu",
+        Vec::new(),
+        [-0.950_212_9, -0.632_120_6, 0.0, 1.0, 2.5]
+    );
+}
+
+#[test]
+fn onnx_lower_extra_celu_rejects_zero_alpha() {
+    let outcome = run(
+        vec![node(
+            "Celu",
+            &["x"],
+            "y",
+            vec![float_attribute("alpha", 0.0)],
+        )],
+        vec![float_tensor("x", &[5], &[-3.0, -1.0, 0.0, 1.0, 2.5])],
+    );
+
+    assert!(
+        matches!(&outcome, Err(LowerError::UnsupportedShape { op_type, .. }) if op_type == "Celu"),
+        "{outcome:?}"
+    );
+}

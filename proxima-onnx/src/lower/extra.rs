@@ -20,6 +20,7 @@ use alloc::vec::Vec;
 use core::f32::consts::{FRAC_1_SQRT_2, FRAC_2_SQRT_PI};
 
 use proxima_numeric::DType;
+use proxima_tensor::op::ConstantLiteral;
 use proxima_tensor::{
     AxisIndex, Extent, IndexMap, IndexPattern, NodeId, Op, ReduceInit, ScalarOp, append, projection,
 };
@@ -495,6 +496,23 @@ pub(super) fn lower_expand(
     Ok(())
 }
 
+/// An activation's float attribute that becomes an `Op::Constant` literal: its spec default
+/// when absent, an error naming it when not finite.
+fn finite_alpha(
+    node: &NodeProto<'_>,
+    name: &str,
+    default: ConstantLiteral,
+) -> Result<ConstantLiteral, LowerError> {
+    let value = attr_float(node, name).unwrap_or(default);
+    if value.is_finite() {
+        return Ok(value);
+    }
+    Err(reject(
+        node,
+        alloc::format!("{} attribute {name} = {value} is not finite", node.op_type),
+    ))
+}
+
 fn bind_pointwise(
     values: &mut alloc::collections::BTreeMap<String, Value>,
     node: &NodeProto<'_>,
@@ -513,6 +531,11 @@ fn bind_pointwise(
     );
 }
 
+fn exponential_minus_one(program: &mut Vec<Op>, source: NodeId, rank: usize) -> NodeId {
+    let exponentiated = pointwise(program, ScalarOp::Exponential, source, rank);
+    pointwise_constant(program, ScalarOp::Add, exponentiated, -1.0, rank)
+}
+
 /// `Abs(x) = max(x, -x)`: [`ScalarOp::Negate`] then [`ScalarOp::Maximum`],
 /// the same clamp shape [`super::lower_relu`] uses.
 pub(super) fn lower_abs(
@@ -524,6 +547,32 @@ pub(super) fn lower_abs(
     let rank = real_rank(&input);
     let negated = pointwise(program, ScalarOp::Negate, input.node, rank);
     let result = pointwise_pair(program, ScalarOp::Maximum, input.node, negated, rank);
+    bind_pointwise(values, node, input, result);
+    Ok(())
+}
+
+/// `Celu(x; alpha = 1) = max(0, x) + min(0, alpha * (exp(x / alpha) - 1))`.
+/// `alpha = 0` divides by zero and is rejected.
+pub(super) fn lower_celu(
+    program: &mut Vec<Op>,
+    values: &mut alloc::collections::BTreeMap<String, Value>,
+    node: &NodeProto<'_>,
+) -> Result<(), LowerError> {
+    let alpha = finite_alpha(node, "alpha", 1.0)?;
+    if alpha == 0.0 {
+        return Err(reject(
+            node,
+            "Celu attribute alpha must be nonzero".to_string(),
+        ));
+    }
+    let input = lookup(values, node, 0)?.clone();
+    let rank = real_rank(&input);
+    let positive = pointwise_constant(program, ScalarOp::Maximum, input.node, 0.0, rank);
+    let divided = pointwise_constant(program, ScalarOp::Divide, input.node, alpha, rank);
+    let shifted = exponential_minus_one(program, divided, rank);
+    let scaled = pointwise_constant(program, ScalarOp::Multiply, shifted, alpha, rank);
+    let negative = pointwise_constant(program, ScalarOp::Minimum, scaled, 0.0, rank);
+    let result = pointwise_pair(program, ScalarOp::Add, positive, negative, rank);
     bind_pointwise(values, node, input, result);
     Ok(())
 }
