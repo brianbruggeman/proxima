@@ -301,7 +301,7 @@ What proxima adds or lacks for this job:
 
 - Adds: existing tokio code keeps compiling and running; the swap is a constructor flag, not a rewrite.
 - Lacks: it is not free. The nested scheduler is the expected cost of `spawn`, measured by `bench_runtime_compat` workload W1 (`benches/bench_runtime_compat.rs:17`); the Measured table below is empty until the rerun.
-- Doc drift: the `prime-tokio-compat` comments in `./Cargo.toml:1087` and `prime/src/os/runtime.rs:107` point at `docs/runtime-prime/discipline-prime-tokio-compat.md`, which is not in the tree (`ls docs/runtime-prime` lists `compat-mode-tradeoffs.md` and no `discipline-*`; that doc's own link at `docs/runtime-prime/compat-mode-tradeoffs.md:10` dangles the same way). The working write-up is `docs/runtime-prime/compat-mode-tradeoffs.md`.
+- Background: the cost write-up is `docs/runtime-prime/compat-mode-tradeoffs.md` and the raw bench logs are under `docs/runtime-prime/bench-logs/`; the original plan log those comments once cited was not carried into this repository.
 
 ## Answer table
 

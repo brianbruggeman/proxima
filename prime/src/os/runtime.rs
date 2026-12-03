@@ -103,8 +103,8 @@ impl PrimeRuntime {
     /// `tokio::sync::*` / `tokio::time::*` API calls from inside a
     /// prime task resolve against the sister runtime.
     ///
-    /// Cost picture, ship-criteria, and the bench matrix live in
-    /// `rust/docs/runtime-prime/discipline-prime-tokio-compat.md`.
+    /// Cost picture and bench numbers live in
+    /// `docs/runtime-prime/compat-mode-tradeoffs.md`.
     #[cfg(feature = "prime-tokio-compat")]
     pub fn new_with_tokio_compat(num_cores: usize) -> Result<Self, ProximaError> {
         Self::new_inner(num_cores, true)

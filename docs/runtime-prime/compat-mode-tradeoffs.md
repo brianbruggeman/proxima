@@ -5,9 +5,9 @@
 titled "what you give up" — bench data on 2026-05-19 changed the
 framing.
 
-> For the full engineering history, bench logs, and root-cause
-> investigation, see
-> [discipline-prime-tokio-compat.md](discipline-prime-tokio-compat.md).
+> The raw bench logs are under [bench-logs/](bench-logs/). The detailed
+> engineering-history and root-cause log this write-up was distilled from
+> was not carried into this repository.
 
 **Audit retraction (2026-05-19).** An earlier draft of this doc
 claimed prime+compat was "structurally faster than default tokio
@@ -35,9 +35,9 @@ workloads (0-6% per Bench B). On **multi-conn h2**, compat costs 15-25%
 vs `TokioPerCoreRuntime` due to thread-budget doubling (Cost D below).
 The mechanism — sister tokio per core + EnterGuard on prime worker —
 is correctness-correct, but the 2N thread architecture is not free
-under multi-connection load. See
-[discipline-prime-tokio-compat.md](discipline-prime-tokio-compat.md)
-Bench B section for the full numbers and engineering history.
+under multi-connection load. The raw "Bench B" numbers are under
+[bench-logs/](bench-logs/); the detailed Bench B log was not carried into
+this repository.
 
 That said, compat is NOT a free abstraction. The costs below are
 empirically validated where measured; predicted-but-not-measured costs
@@ -111,9 +111,8 @@ would surface it." A proper multi-conn rebench is queued.
 > of which accept a foreign `Driver`. The `Park`/`Driver`/`IoHandle`
 > types are `pub(crate)`; `mio::Poll::new()` is unconditional inside
 > `tokio::runtime::io::Driver`. Plugging prime's reactor *as* tokio's
-> driver requires forking tokio. See
-> [discipline-prime-tokio-compat.md](discipline-prime-tokio-compat.md)
-> §C3 for the full investigation.
+> driver requires forking tokio. The detailed investigation log
+> (§C3) was not carried into this repository.
 
 ### Cost B — cross-thread waker hops dominate ONLY on external-thread spawn-heavy producers (measured: W1 is 5.9× slower)
 
@@ -228,7 +227,7 @@ push.
 **Earlier reports** of this workload **hanging** were a prime
 cross-core wake bug — the race-close pattern around `arm_wakeup`
 in `worker_main` didn't re-check the inbox after arming. Fixed
-2026-05-19 (see `discipline-prime-tokio-compat.md` §C4). Post-fix
+2026-05-19 (the detailed §C4 log was not carried into this repository). Post-fix
 the workload completes cleanly with the slow-but-honest numbers
 above.
 
@@ -290,7 +289,7 @@ recommendations — choose based on your actual workload shape.
 
 A clean fix for Cost A requires either (a) a tokio fork that exposes
 a `ParkDriver` injection seam, or (b) waiting for tokio upstream to
-land such a hook. As of the investigation in §C3, no upstream PR is
+land such a hook. As of the investigation behind Cost A (§C3, not carried into this repository), no upstream PR is
 on the path. Until that lands, dual reactors per core is the price
 of API parity.
 

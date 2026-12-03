@@ -7,7 +7,7 @@
 //! P2.b plumbing has landed.
 //!
 //! The harness exists to drive the ship-criteria decision in P2.e — every
-//! number here goes straight into `rust/docs/runtime-prime/discipline-prime-tokio-compat.md`
+//! number here goes straight into `docs/runtime-prime/compat-mode-tradeoffs.md`
 //! with the delta vs. prior. CI is the source of truth; this file produces
 //! the inputs.
 //!

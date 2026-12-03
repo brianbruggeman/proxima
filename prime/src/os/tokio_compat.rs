@@ -43,9 +43,9 @@
 //!   wasted syscall budget for users running pure-tokio I/O on compat.
 //!
 //! The bench harness at `rust/benches/bench_runtime_compat.rs` measures
-//! the cost. The plan's P2 ship criteria (see
-//! `rust/docs/runtime-prime/discipline-prime-tokio-compat.md`) decide
-//! whether compat lands or parks.
+//! the cost. The plan's P2 ship criteria decide whether compat lands or
+//! parks; that detailed plan log was not carried into this repository, and
+//! the measured costs are in `docs/runtime-prime/compat-mode-tradeoffs.md`.
 
 #![cfg(feature = "prime-tokio-compat")]
 

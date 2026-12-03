@@ -46,8 +46,8 @@ runtime beside the host's. Neither is runtime-selectable.
 
 ## 2. Where this slots
 
-`docs/runtime-prime/discipline-prime-tokio-compat.md` tracks the tokio-elimination
-plan. P2 = `prime-tokio-compat` = **prime-hosts-tokio** (landed, parked on its bench
+`docs/runtime-prime/compat-mode-tradeoffs.md` records the measured costs of the
+tokio-elimination plan (the plan log itself was not carried into this repository). P2 = `prime-tokio-compat` = **prime-hosts-tokio** (landed, parked on its bench
 gate). This proposal is the symmetric and superset capability:
 
 - **tokio-hosts-proxima** — a `TokioPerCoreRuntime::from_handle(Handle)` that wraps

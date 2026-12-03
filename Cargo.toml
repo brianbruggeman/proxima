@@ -1084,7 +1084,7 @@ run-prime-tokio-compat = ["prime/prime-tokio-compat"]
 # P2 of the tokio-elimination plan: optional nested-tokio compat mode
 # for users who want to keep their `tokio::{spawn, sync, time}` imports
 # while running on prime. Off by default; only ships once the bench
-# matrix in `docs/runtime-prime/discipline-prime-tokio-compat.md`
+# matrix recorded in `docs/runtime-prime/compat-mode-tradeoffs.md` (raw logs in `docs/runtime-prime/bench-logs/`)
 # clears the plan's ship criteria. No rollup — call sites that want
 # "everything prime" list the four primitives explicitly.
 prime-tokio-compat = [

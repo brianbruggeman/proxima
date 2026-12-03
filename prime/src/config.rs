@@ -463,8 +463,8 @@ impl Builder {
     /// `tokio::time::*` API calls from inside a prime task resolve
     /// against the sister runtime.
     ///
-    /// Cost picture, ship criteria, and bench matrix live in
-    /// `rust/docs/runtime-prime/discipline-prime-tokio-compat.md`. Pure
+    /// Cost picture and bench numbers live in
+    /// `docs/runtime-prime/compat-mode-tradeoffs.md`. Pure
     /// prime is the recommended default; compat mode exists for
     /// consumers who can't or won't migrate their tokio imports.
     #[cfg(feature = "prime-tokio-compat")]
