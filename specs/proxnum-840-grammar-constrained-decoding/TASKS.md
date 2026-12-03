@@ -9,28 +9,28 @@ Order: SPEC.md Dependency order.
 - [x] 840.1 design: option (a), a dense token-level automaton (SPEC.md "840.1 decision"). Design slice, no code, discharges no AC.
 - [ ] 840.2 IR and GBNF lowering with refusals. Discharges AC-1.
 - [ ] 840.3a compile the IR to the token-level automaton. Discharges AC-2.
-- [ ] 840.3b measure the state count, token-class count and deduplicated mask-row count and set the `sized.rs` constants. Needs 840.3a. Discharges AC-3.
-- [ ] 840.3c host zero-allocation proof (R2.3). Needs 840.3a. Discharges AC-8.
-- [ ] 840.4 JSON schema lowers to the same IR. Needs 840.3a. Discharges AC-4.
+- [ ] 840.3b measure the state count, token-class count and deduplicated mask-row count and set the `sized.rs` constants. Discharges AC-3.
+- [ ] 840.3c host zero-allocation proof (R2.3). Discharges AC-8.
+- [ ] 840.4 JSON schema lowers to the same IR. Discharges AC-4.
 
 ## PROXNUM-841 mask seam in the sampler path (R2)
-- [ ] 841.1a the device mask chain over a scalar table. Needs 840.3a, 840.3b. Discharges AC-6a and AC-6c.
-- [ ] 841.1b packed leaf encode and bind. Needs 841.1a. Discharges AC-6b.
-- [ ] 841.0a append the mask node at site 1 once per (source program hash, mask-table row count). Needs 840.3a, 841.1a. Discharges AC-5a.
-- [ ] 841.0b append site 2 and request wiring from settings to bind. Needs 841.0a, 841.1b, 844.1, 840.4. Discharges AC-5b.
+- [ ] 841.1a the device mask chain over a scalar table. Discharges AC-6a and AC-6c.
+- [ ] 841.1b packed leaf encode and bind. Discharges AC-6b.
+- [ ] 841.0a append the mask node at site 1 once per (source program hash, mask-table row count). Discharges AC-5a.
+- [ ] 841.0b append site 2 and request wiring from settings to bind. Discharges AC-5b.
 
 ## PROXNUM-842 advance on commit (R3, R2.3)
-- [ ] 842.1 the decode loop steps the FSM from the committed token only, and binds the per-step row id `row_of(state)` as the row-index input at both sites. Needs 841.0b. Discharges AC-10 and AC-9 (constrained against unconstrained allocation delta).
+- [ ] 842.1 the decode loop steps the FSM from the committed token only, and binds the per-step row id `row_of(state)` as the row-index input at both sites. Discharges AC-10 and AC-9 (constrained against unconstrained allocation delta).
 
 ## PROXNUM-843 speculative reject (R4)
-- [ ] 843.0 the verify loop counts acceptance with `AcceptRule::accepted_rows`. No predecessor in this card. Discharges AC-11a.
-- [ ] 843.2 truncate, then count. Needs 843.0, 841.0b, 842.1. Discharges AC-11b.
+- [ ] 843.0 the verify loop counts acceptance with `AcceptRule::accepted_rows`. Discharges AC-11a.
+- [ ] 843.2 truncate, then count. Discharges AC-11b.
 
 ## PROXNUM-844 config and proof (R5)
-- [ ] 844.1 grammar settings: `Limits`, `GrammarSource` and the mask format in `ServingSettings`. Needs 840.3b. Discharges AC-13.
-- [ ] 844.2 virtual-clock determinism. Needs 841.0b, 842.1. Discharges AC-14.
-- [ ] 844.3 replay. Needs 841.0b, 842.1. Discharges AC-15.
-- [ ] 844.4 llama.cpp GBNF oracle, greedy only, under `scripts/guard-run.sh`. Needs 844.1, 841.0b, 842.1. Discharges AC-12.
+- [ ] 844.1 grammar settings: `Limits`, `GrammarSource` and the mask format in `ServingSettings`. Discharges AC-13.
+- [ ] 844.2 virtual-clock determinism. Discharges AC-14.
+- [ ] 844.3 replay. Discharges AC-15.
+- [ ] 844.4 llama.cpp GBNF oracle, greedy only, under `scripts/guard-run.sh`. Discharges AC-12.
 
 ## PROXNUM-845 zero-allocation decode step (R2.3, D1)
-- [ ] 845.1 remove the decode step's per-step heap allocations so a constrained step allocates 0 (D1, AC-16). Needs 841.0b, 842.1, 843.2. Discharges AC-16.
+- [ ] 845.1 remove the decode step's per-step heap allocations so a constrained step allocates 0 (D1, AC-16). Discharges AC-16.

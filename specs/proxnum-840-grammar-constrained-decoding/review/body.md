@@ -320,3 +320,29 @@ Review count per unit: SPEC.md 6 under D4, TASKS.md 6 under D4. Document only: n
 ### checks
 - greps below.
 - `grep -c door SPEC.md TASKS.md` printed 0 and 0; `grep -c AC-6c SPEC.md TASKS.md seeds/841.md` printed 1, 1, 3; `grep -c "CUDA and WGSL get" SPEC.md` printed 0.
+
+## Round 7 (coherent-review round 7 under D4)
+
+Review count per unit: SPEC.md 7 under D4, TASKS.md 7 under D4. Document only: no cargo, no quiet-box wait. Edits made with the Edit tool and shell appends to the seeds and ledger. No requirement row, AC or slice added. Cites read before editing: tools/llama-arm/Cargo.toml:9, Cargo.toml:76, decode.rs:1723, residency_caches.rs:7453, program_cache.rs:18-36,84-88, greedy_device.rs:104-117, omega/src/render/elementwise.rs:26-27, docs/omega/08-the-ir.md:117.
+
+### applied (12 rows received, 8 applied, 1 applied in part, 3 outside, 0 rejected whole)
+- AC-12 (insufficient): command now `--manifest-path tools/llama-arm/Cargo.toml --test grammar_parity`, count 5; open questions (runner accepts the flag, tests dir absent, proxima side of the run) in seeds/844.md round 7.
+- AC-6a (insufficient): command now `--features std,metal,metal-output-placement`, count 4, matching seeds/841.md:11 (3 on `std` and `std,metal`).
+- 840.1 decision bullets (unnecessary): existing ir and shared lowering cut to names; the cited text moved verbatim to seeds/841.md round 7.
+- Sans-IO bullet (unnecessary): cut to the binding constraint; the rationale moved verbatim to seeds/840.md round 7.
+- Out of scope bullet (unnecessary): mechanics sentence moved verbatim to seeds/841.md round 7.
+- Sans-IO second sentence (claim-error): the placement reason (before `greedy_argmax`, host row never read back, `greedy_device.rs:106-117`) is recorded in seeds/840.md round 7 as the corrected wording of the sentence that the cut moved; the body no longer carries the sentence.
+- TASKS "Needs ..." clauses (claim-error): deleted from every slice row, including 843.0's "No predecessor in this card"; TASKS.md:5 is the only pointer to the DAG.
+- AC-6c (claim-error): ", so a spelled floor fails" deleted; the non-binary32 mask-floor case is an open question in seeds/841.md round 7 for 841.1a.
+- Wiring and keep (insufficient), applied in part: the Sans-IO bullet now says the 841.0b wiring mints no type (plain calls with `?` inside `generate_from_ids`, `decode.rs:1723`, no stage-chain type, no second cache); a gates-table row for the wiring and the keep is added in seeds/840.md round 7; the open question is in seeds/841.md round 7.
+
+### rejected (parts of one row)
+- "wrapped as a Pipe by `LoadedModel`, `residency_caches.rs:7453`": the `Pipe` impl there takes `(String, usize)` and calls `self.generate(&prompt, max_tokens)` (`residency_caches.rs:7453-7465`), not `generate_from_ids`; the clause is not written.
+- "the compiled grammar is kept in the masked-program map, keyed by the same tuple shape": `seeds/841.md:51` keys that map by `(u64 source program hash, usize R)` and it holds programs; the compiled grammar's keep is per (grammar, vocabulary) there, so asserting the same map is a design claim no source shows; it is left as the 841.0b open question.
+
+### outside-diff (recorded in outside.md, not absorbed)
+- door deletion card reach amended (features, 13 tests, door_support, two examples, coreml/sink.rs, onnx_door files); the two door rows received (stage.rs and the owner's complaint) are one card.
+- docs/omega/08-the-ir.md:117 cites elementwise.rs:26, file has :27.
+
+### checks
+- `grep -c door SPEC.md TASKS.md` printed 0 and 0; `grep -c Needs TASKS.md` 0; `grep -c manifest-path SPEC.md` 1; `grep -c metal-output-placement SPEC.md` 1; `grep -c ngram_simple SPEC.md` 0; `grep -c "suppressed ids" SPEC.md` 0; `grep -c "elementwise.rs:26" SPEC.md` 0.
