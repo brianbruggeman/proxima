@@ -858,3 +858,35 @@ pub(super) fn lower_shrink(
     bind_pointwise(values, node, input, result);
     Ok(())
 }
+
+/// `PRelu(x, slope) = x` for `x > 0`, `slope * x` otherwise. `slope` must
+/// broadcast unidirectionally to `x`; the read is [`apply_parameter`]'s, the
+/// one [`lower_layer_normalization`] uses for its scale.
+pub(super) fn lower_prelu(
+    program: &mut Vec<Op>,
+    values: &mut alloc::collections::BTreeMap<String, Value>,
+    node: &NodeProto<'_>,
+) -> Result<(), LowerError> {
+    let input = lookup(values, node, 0)?.clone();
+    let slope = lookup(values, node, 1)?.clone();
+    if input.view.is_some() {
+        return Err(reject(
+            node,
+            "PRelu of a value carrying a virtual (Unsqueeze-inserted) axis view is not lowered"
+                .to_string(),
+        ));
+    }
+    let rank = input.shape.len();
+    let gate = positive_gate(program, input.node, rank);
+    let negative = apply_parameter(
+        program,
+        node,
+        ScalarOp::Multiply,
+        input.node,
+        &slope,
+        &input.shape,
+    )?;
+    let result = pointwise_select(program, gate, input.node, negative, rank);
+    bind_pointwise(values, node, input, result);
+    Ok(())
+}

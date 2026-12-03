@@ -756,3 +756,48 @@ fn onnx_lower_extra_shrink_defaults() {
         [-2.0, 0.0, 0.0, 0.0, 2.0]
     );
 }
+
+macro_rules! run_prelu {
+    ($x_dims:expr, $x:expr, $slope_dims:expr, $slope:expr) => {
+        run(
+            vec![node("PRelu", &["x", "slope"], "y", Vec::new())],
+            vec![
+                float_tensor("x", $x_dims, &$x),
+                float_tensor("slope", $slope_dims, &$slope),
+            ],
+        )
+    };
+}
+
+// x for x > 0, slope * x otherwise, slope of x's shape
+#[test]
+fn onnx_lower_extra_prelu_same_shape_slope() {
+    let (actual, _) =
+        run_prelu!(&[3], [-2.0, -1.0, 3.0], &[3], [0.5, 2.0, 3.0]).expect("lower PRelu");
+
+    assert_close!("PRelu", actual, [-1.0, -2.0, 3.0]);
+}
+
+// slope [3] broadcasts over the rows of x [2, 3] (test_prelu_broadcast shape pattern)
+#[test]
+fn onnx_lower_extra_prelu_broadcasts_slope_over_leading_axes() {
+    let (actual, _) = run_prelu!(
+        &[2, 3],
+        [-3.0, -1.0, 0.0, 1.0, 2.5, -2.0],
+        &[3],
+        [0.1, 0.25, 0.5]
+    )
+    .expect("lower PRelu");
+
+    assert_close!("PRelu", actual, [-0.3, -0.25, 0.0, 1.0, 2.5, -1.0]);
+}
+
+#[test]
+fn onnx_lower_extra_prelu_rejects_a_slope_that_does_not_broadcast_to_x() {
+    let outcome = run_prelu!(&[3], [-2.0, -1.0, 3.0], &[2, 3], [0.5; 6]);
+
+    assert!(
+        matches!(&outcome, Err(LowerError::UnsupportedShape { op_type, .. }) if op_type == "PRelu"),
+        "{outcome:?}"
+    );
+}
