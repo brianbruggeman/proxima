@@ -9,9 +9,10 @@
 //! appears within lines N-1 to N+2 of the cited file.
 //!
 //! A path without a `/` (`backend.rs:490`) is looked up by file name across the workspace and
-//! must match exactly one file. A table row with no path of its own continues the path that was
-//! last cited before the table began, because the page introduces the table's file in the
-//! sentence above it.
+//! must match exactly one file; the omega pages may fall back to a preferred root when several
+//! match, but the comparison pages may not, so they cite `./Cargo.toml:N` or a directory path.
+//! A table row with no path of its own continues the path that was last cited before the table
+//! began, because the page introduces the table's file in the sentence above it.
 //!
 //! A path whose first component is version-rooted (`tokio-1.48.0/src/lib.rs`,
 //! `llama.cpp@f1ea2062/ggml.c`) cites the incumbent's own source, so it is counted as an
@@ -348,13 +349,39 @@ fn preferred_match(root: &Path, candidates: &[PathBuf]) -> Option<PathBuf> {
     })
 }
 
-fn workspace_resolver(root: &Path) -> impl Fn(&str) -> Result<String, String> {
+#[derive(Clone, Copy)]
+enum BareNames {
+    Preferred,
+    Exact,
+}
+
+fn exactly_one_file<'a>(
+    index: &'a HashMap<String, Vec<PathBuf>>,
+    name: &str,
+) -> Result<&'a PathBuf, String> {
+    match index.get(name).map(Vec::as_slice) {
+        Some([only]) => Ok(only),
+        Some(many) => Err(format!(
+            "{name} names {} files in the workspace; cite a path with a directory",
+            many.len()
+        )),
+        None => Err(format!("{name} names no file in the workspace")),
+    }
+}
+
+fn workspace_resolver(
+    root: &Path,
+    bare_names: BareNames,
+) -> impl Fn(&str) -> Result<String, String> {
     let mut index = HashMap::new();
     index_by_file_name(root, &mut index);
     let root = root.to_path_buf();
     move |path: &str| {
         let name = path.rsplit('/').next().unwrap_or(path);
-        let full = if root.join(path).is_file() {
+        let exact_bare = matches!(bare_names, BareNames::Exact) && !path.contains('/');
+        let full = if exact_bare {
+            exactly_one_file(&index, path)?.clone()
+        } else if root.join(path).is_file() {
             root.join(path)
         } else if path.contains('/') {
             let tails: Vec<&PathBuf> = index
@@ -396,9 +423,9 @@ fn markdown_pages(directory: &Path) -> Vec<PathBuf> {
     pages
 }
 
-fn scan_directory(relative: &str) -> (usize, Report) {
+fn scan_directory(relative: &str, bare_names: BareNames) -> (usize, Report) {
     let root = workspace_root();
-    let resolve = workspace_resolver(&root);
+    let resolve = workspace_resolver(&root, bare_names);
     let pages = markdown_pages(&root.join(relative));
     let mut total = Report::default();
     for page in &pages {
@@ -413,8 +440,8 @@ fn scan_directory(relative: &str) -> (usize, Report) {
     (pages.len(), total)
 }
 
-fn assert_directory_citations_are_real(relative: &str) {
-    let (pages, report) = scan_directory(relative);
+fn assert_directory_citations_are_real(relative: &str, bare_names: BareNames) {
+    let (pages, report) = scan_directory(relative, bare_names);
     println!(
         "doc_citations: {relative} checked {} workspace citations and {} incumbent citations across {pages} pages",
         report.checked, report.incumbent
@@ -434,12 +461,12 @@ fn assert_directory_citations_are_real(relative: &str) {
 
 #[test]
 fn every_omega_doc_citation_names_a_real_line() {
-    assert_directory_citations_are_real("docs/omega");
+    assert_directory_citations_are_real("docs/omega", BareNames::Preferred);
 }
 
 #[test]
 fn every_comparison_page_citation_names_a_real_line() {
-    assert_directory_citations_are_real("docs/proxima-vs-x");
+    assert_directory_citations_are_real("docs/proxima-vs-x", BareNames::Exact);
 }
 
 fn fixture_resolver(path: &str) -> Result<String, String> {
@@ -486,7 +513,7 @@ fn citation_past_the_end_of_the_file_fails() {
 #[test]
 fn inverted_range_is_rejected_and_ordered_range_is_accepted_on_a_real_file() {
     let root = workspace_root();
-    let resolve = workspace_resolver(&root);
+    let resolve = workspace_resolver(&root, BareNames::Preferred);
     let path = "proxima-tensor/src/bind/types_layout_boundop.rs";
     let ordered = parse_citation(&format!("{path}:407-410")).expect("an ordered range parses");
     let inverted = parse_citation(&format!("{path}:410-407")).expect("an inverted range parses");
@@ -660,4 +687,53 @@ fn comma_list_passes_when_the_identifier_is_at_a_later_element() {
         &fixture_resolver,
     );
     assert_eq!((report.checked, report.failures), (1, Vec::new()));
+}
+
+fn file_index(entries: &[(&str, &str)]) -> HashMap<String, Vec<PathBuf>> {
+    let mut index: HashMap<String, Vec<PathBuf>> = HashMap::new();
+    for (name, path) in entries {
+        index
+            .entry((*name).to_string())
+            .or_default()
+            .push(PathBuf::from(path));
+    }
+    index
+}
+
+#[test]
+fn a_bare_name_held_by_one_file_resolves_to_that_file() {
+    let index = file_index(&[
+        ("Cargo.toml", "proxima/Cargo.toml"),
+        ("lib.rs", "omega/src/lib.rs"),
+    ]);
+    let found = exactly_one_file(&index, "lib.rs").expect("one file holds the name");
+    assert_eq!(found, &PathBuf::from("omega/src/lib.rs"));
+}
+
+#[test]
+fn a_bare_name_shared_by_two_files_is_refused_naming_two_files() {
+    let index = file_index(&[
+        ("lib.rs", "omega/src/lib.rs"),
+        ("lib.rs", "proxima-numeric/src/lib.rs"),
+    ]);
+    let message = exactly_one_file(&index, "lib.rs").expect_err("two files share the name");
+    assert!(message.contains("lib.rs names 2 files"), "{message}");
+    assert!(
+        message.contains("cite a path with a directory"),
+        "{message}"
+    );
+}
+
+#[test]
+fn a_bare_name_no_file_has_is_refused() {
+    let index = file_index(&[("lib.rs", "omega/src/lib.rs")]);
+    let message = exactly_one_file(&index, "gone.rs").expect_err("no file holds the name");
+    assert_eq!(message, "gone.rs names no file in the workspace");
+}
+
+#[test]
+fn a_dot_slash_citation_keeps_its_path_when_parsed() {
+    let citation = parse_citation("./Cargo.toml:12").expect("a dot-slash citation parses");
+    assert_eq!(citation.path.as_deref(), Some("./Cargo.toml"));
+    assert_eq!(citation.spans, vec![(12, 12)]);
 }
