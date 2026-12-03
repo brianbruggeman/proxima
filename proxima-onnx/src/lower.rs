@@ -544,6 +544,7 @@ pub const SUPPORTED_OPS: &[&str] = &[
     "SwiGLU",
     "Selu",
     "Softplus",
+    "Softsign",
 ];
 
 fn lower_node(
@@ -628,6 +629,7 @@ fn lower_node(
         "SwiGLU" => extra::lower_swiglu(program, values, node),
         "Selu" => extra::lower_selu(program, values, node),
         "Softplus" => extra::lower_softplus(program, values, node),
+        "Softsign" => extra::lower_softsign(program, values, node),
         other => Err(LowerError::UnsupportedOp {
             name: node.name.to_string(),
             op_type: other.to_string(),

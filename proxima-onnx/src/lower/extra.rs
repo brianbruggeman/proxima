@@ -574,6 +574,11 @@ pub(super) fn sigmoid_of(program: &mut Vec<Op>, source: NodeId, rank: usize) -> 
     pointwise(program, ScalarOp::Reciprocal, denominator, rank)
 }
 
+fn absolute_of(program: &mut Vec<Op>, source: NodeId, rank: usize) -> NodeId {
+    let negated = pointwise(program, ScalarOp::Negate, source, rank);
+    pointwise_pair(program, ScalarOp::Maximum, source, negated, rank)
+}
+
 /// `Abs(x) = max(x, -x)`: [`ScalarOp::Negate`] then [`ScalarOp::Maximum`],
 /// the same clamp shape [`super::lower_relu`] uses.
 pub(super) fn lower_abs(
@@ -583,8 +588,7 @@ pub(super) fn lower_abs(
 ) -> Result<(), LowerError> {
     let input = lookup(values, node, 0)?.clone();
     let rank = real_rank(&input);
-    let negated = pointwise(program, ScalarOp::Negate, input.node, rank);
-    let result = pointwise_pair(program, ScalarOp::Maximum, input.node, negated, rank);
+    let result = absolute_of(program, input.node, rank);
     bind_pointwise(values, node, input, result);
     Ok(())
 }
@@ -782,6 +786,21 @@ pub(super) fn lower_softplus(
     let input = lookup(values, node, 0)?.clone();
     let rank = real_rank(&input);
     let result = softplus_of(program, input.node, rank);
+    bind_pointwise(values, node, input, result);
+    Ok(())
+}
+
+/// `Softsign(x) = x / (1 + |x|)`; `|x|` is [`lower_abs`]'s `max(x, -x)`.
+pub(super) fn lower_softsign(
+    program: &mut Vec<Op>,
+    values: &mut alloc::collections::BTreeMap<String, Value>,
+    node: &NodeProto<'_>,
+) -> Result<(), LowerError> {
+    let input = lookup(values, node, 0)?.clone();
+    let rank = real_rank(&input);
+    let magnitude = absolute_of(program, input.node, rank);
+    let denominator = pointwise_constant(program, ScalarOp::Add, magnitude, 1.0, rank);
+    let result = pointwise_pair(program, ScalarOp::Divide, input.node, denominator, rank);
     bind_pointwise(values, node, input, result);
     Ok(())
 }

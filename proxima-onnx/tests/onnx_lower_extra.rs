@@ -694,3 +694,15 @@ fn onnx_lower_extra_softplus() {
         ]
     );
 }
+
+// node test test_softsign_example: x = [-1, 0, 1] -> [-0.5, 0, 0.5]
+#[test]
+fn onnx_lower_extra_softsign_node_example() {
+    assert_activation_on!("Softsign", Vec::new(), [-1.0, 0.0, 1.0], [-0.5, 0.0, 0.5]);
+}
+
+// x / (1 + |x|)
+#[test]
+fn onnx_lower_extra_softsign() {
+    assert_activation!("Softsign", Vec::new(), [-0.75, -0.5, 0.0, 0.5, 0.714_285_7]);
+}
