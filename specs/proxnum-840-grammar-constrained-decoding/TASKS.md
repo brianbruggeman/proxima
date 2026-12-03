@@ -1,6 +1,6 @@
 # PROXNUM-840..845 tasks: grammar-constrained decoding
 
-Spec: `specs/proxnum-840-grammar-constrained-decoding/SPEC.md`. Each code slice is one ticket of 20 minutes or less (a slice that is larger is split into named parts, each its own ticket), lands on its own (worktree -> local main -> origin main), and runs its validation command before it commits. Each code slice names the AC it discharges; the command and the expected count are in the SPEC.md acceptance table, and a count other than the stated one, including 0, is red. The design rows (840.0, 840.1) carry no command and discharge no AC. Real data: grammars vendored from llama.cpp's `grammars/` at the pinned b11671 commit `ba3c05f71`, real JSON schemas, and a real GGUF vocabulary through the tokenizer's `gguf` feature. Mechanics per slice are in `review/todo-seeds/<ticket>.md`.
+Spec: `specs/proxnum-840-grammar-constrained-decoding/SPEC.md`. Each code slice takes 20 minutes or less (a larger slice is split into named parts), lands on its own (worktree -> local main -> origin main), and runs its validation command before it commits. Each code slice names the AC it discharges; the command and the expected count are in the SPEC.md acceptance table, and a count other than the stated one, including 0, is red. The design rows (840.0, 840.1) carry no command and discharge no AC. Real data: grammars vendored from llama.cpp's `grammars/` at the pinned b11671 commit `ba3c05f71`, real JSON schemas, and a real GGUF vocabulary through the tokenizer's `gguf` feature. Mechanics per slice are in `review/todo-seeds/<ticket>.md`.
 
 Order: SPEC.md Dependency order.
 
@@ -34,4 +34,4 @@ Order: SPEC.md Dependency order.
 - [ ] 844.4 llama.cpp GBNF oracle, greedy only, under `scripts/guard-run.sh`. Needs 844.1, 841.0b, 842.1. Discharges AC-12.
 
 ## PROXNUM-845 zero-allocation decode step (R2.3, D1)
-- [ ] 845.1 remove the decode step's per-step heap allocations so a constrained step allocates 0 (D1, AC-16). Needs 841.0b, 842.1. Discharges AC-16.
+- [ ] 845.1 remove the decode step's per-step heap allocations so a constrained step allocates 0 (D1, AC-16). Needs 841.0b, 842.1, 843.2. Discharges AC-16.

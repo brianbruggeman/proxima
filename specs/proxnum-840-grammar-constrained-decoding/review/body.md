@@ -218,3 +218,31 @@ Review count per unit: SPEC.md 2 under D4 (6 reads in total), TASKS.md 2 under D
 ### checks
 - Document-only change; no cargo. Counts asserted by grep (below).
 - One read-only `git status --short .. | head` used a pipe against the no-pipe rule; it changed nothing.
+
+## Round 7 (coherent-review round 3 under D4)
+
+Review count per unit: SPEC.md 3 under D4 (7 reads in total), TASKS.md 3 under D4 (7 in total). Object is a document: no code changed, so no cargo and no quiet-box wait. This round edited and moved; it added no requirement row, AC or slice. Cites re-read before editing: scripts/guard-run.sh:6,13-15, elementwise.rs:25-27, dialect.rs:123, block.rs:1323, greedy_device.rs:39-45 and :59, docs/omega/08-the-ir.md:92-95.
+
+### applied (13 rows received, 13 applied)
+- AC-12 cell: `scripts/guard-run.sh 1200 -- git wt cargo val -p llama-arm --test grammar_parity`, 5 passed.
+- AC-5b and AC-6b: own targets, `grammar_mask_wiring` 3 passed and `grammar_mask_packed` 6 passed, so AC-5a 14 and AC-6a 4 stay re-checkable (seeds/841.md).
+- AC-3 re-pointed to the refutation gate, no longer listed under R1 (seeds/840.md).
+- 845.1 predecessors {841.0b, 842.1, 843.2}: DAG line and TASKS.md edited (seeds/845.md).
+- AC-16 speculative-site coverage: open question in seeds/845.md, SPEC.md unchanged.
+- DAG preamble excepts 840.3b -> 841.1a as the refutation gate.
+- `render::elementwise` cite :26 -> :27 at SPEC.md (two places) and seeds/841.md (two places).
+- `Forbidden` reason and `OutOfVocab`: open question in seeds/840.md, SPEC.md unchanged.
+- TASKS.md:3 preamble matches D4; requirements column renamed `ticket`.
+- fourth-slot clause: packed codec slot, scalar format from the table Input's dtype (08-the-ir.md:92-95).
+- Floor bullet drops AC-6a; open question in seeds/841.md.
+- `Dialect::gather_fetch` (dialect.rs:123) and `render::read` (block.rs:1323) cited.
+- suppress_ids cite: call `:41-45`, function `:59`.
+
+### rejected
+- none.
+
+### outside-diff
+- none new; outside.md unchanged.
+
+### checks
+- `grep -c 'elementwise.rs:26' review/todo-seeds/841.md` printed 0 (exit 1 from grep on zero matches).

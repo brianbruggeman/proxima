@@ -29,7 +29,7 @@ The design is refuted if any of these is observed: a token id the grammar forbid
 
 Each owner bullet maps to the R rows named here; each R maps to at least one AC in the next section.
 
-| id | card | owner bullet | requirement |
+| id | ticket | owner bullet | requirement |
 |---|---|---|---|
 | R1 | PROXNUM-840 | 1 | One grammar IR. GBNF and JSON schema lower into it; nothing downstream reads a surface syntax. The core is sans-IO: `(state, committed_token) -> state`, and each state names its allowed-token mask over the model's vocabulary. |
 | R2.1 | PROXNUM-841 | 2 | The mask is applied on device, as a mask op appended to the device program over the logits row of every logits root `active_logits_root` can take and of the placed-kv loop root, so the first generated token is masked as well as every later one. On Metal this is proven by AC-6b; CUDA and WGSL get the op from the shared lowering with no counted row on this host. |
@@ -51,18 +51,18 @@ Every command is run from the worktree after the quiet-box wait. A count other t
 |---|---|---|---|---|
 | AC-1 | R1 | 840.2 | `git wt cargo val -p proxima-tokenizer --test grammar_gbnf` and the same command with `--no-default-features --features alloc` | 10 passed on each command |
 | AC-2 | R1 | 840.3a | `git wt cargo val -p proxima-tokenizer --test grammar_core --features gguf` | 14 passed |
-| AC-3 | R1 | 840.3b | `git wt cargo val -p proxima-tokenizer --test grammar_tables --features gguf` | 3 passed |
+| AC-3 | refutation gate (last bullet of Dependency order) | 840.3b | `git wt cargo val -p proxima-tokenizer --test grammar_tables --features gguf` | 3 passed |
 | AC-4 | R1 | 840.4 | `git wt cargo val -p proxima-tokenizer --test grammar_json_schema --features hf,gguf` | 12 passed |
 | AC-5a | R2.1, R2.2 | 841.0a | `git wt cargo val -p proxima-model-interop --test grammar_mask_programs --features std` | 14 passed |
-| AC-5b | R2.1 | 841.0b | the AC-5a command | 17 passed |
+| AC-5b | R2.1 | 841.0b | `git wt cargo val -p proxima-model-interop --test grammar_mask_wiring --features std` | 3 passed |
 | AC-6a | R2.1, R2.4 | 841.1a | `git wt cargo val -p proxima-model-interop --test grammar_mask_seam --features std,metal`; and `git wt cargo val -p proxima-numeric --test doc_citations` | 4 passed; `doc_citations` 13 passed |
-| AC-6b | R2.1, R2.4 | 841.1b | the AC-6a seam command | 10 passed |
+| AC-6b | R2.1, R2.4 | 841.1b | `git wt cargo val -p proxima-model-interop --test grammar_mask_packed --features std,metal` | 6 passed |
 | AC-8 | R2.3 | 840.3c | `git wt cargo val -p proxima-tokenizer --test grammar_step_allocs --features gguf` | 1 passed |
 | AC-9 | R2.3 | 841.3 | `git wt cargo val -p proxima-model-interop --test grammar_step_allocs` with each of `--features std`, `--features std,metal` | 1 passed on each |
 | AC-10 | R3 | 842.1 | `git wt cargo val -p proxima-model-interop --test grammar_advance_on_commit --features std` | 4 passed |
 | AC-11a | R4 | 843.0 | `git wt cargo val -p proxima-model-interop --test accept_rows_default --features std` | 2 passed |
 | AC-11b | R4 | 843.2 | `git wt cargo val -p proxima-model-interop --test grammar_speculative_cut --features std` | 4 passed |
-| AC-12 | R5.4 | 844.4 | `git wt cargo val -p llama-arm --test grammar_parity` under `scripts/guard-run.sh` | 5 passed |
+| AC-12 | R5.4 | 844.4 | `scripts/guard-run.sh 1200 -- git wt cargo val -p llama-arm --test grammar_parity` | 5 passed |
 | AC-13 | R5.1 | 844.1 | `git wt cargo val -p proxima-model-interop --test grammar_settings --features std` | 6 passed |
 | AC-14 | R5.2 | 844.2 | `git wt cargo val -p proxima-model-interop --test grammar_determinism --features std` | 2 passed |
 | AC-15 | R5.3 | 844.3 | `git wt cargo val -p proxima-model-interop --test grammar_replay --features std` | 2 passed |
@@ -84,7 +84,7 @@ Every command is run from the worktree after the quiet-box wait. A count other t
 - Non-greedy sampler parity with llama.cpp (the finite floor against llama's -inf); parity is greedy-only, and no check in this card records the sampled gap.
 - `speculative_accept_sampled` (no interop caller) and a masked target distribution for it.
 - Lazy and trigger grammars, which refuse.
-- Converting `suppress_ids` (`greedy_device.rs:39-45`) or unconstrained `ignore_eos`: both stay as they are.
+- Converting `suppress_ids` (call at `greedy_device.rs:41-45`, function at `:59`) or unconstrained `ignore_eos`: both stay as they are.
 
 ## Architecture
 
@@ -95,19 +95,19 @@ The survey of today's seams, the tables, the refusals, the gates per minted type
 Option (a), a dense token-level automaton whose mask rows are indexed by state, lowered from one flat rule IR in `proxima-tokenizer` (sans-IO, `alloc` tier) and applied as a fixed chain of `Elementwise` ops (gather, `Greater`, `Select`) after the logits root at the two append sites, once per (source program hash, R), never per step. Option (b), the XGrammar split, is rejected: its mask is not a function of state and its patch needs a scatter `Reduce`, which every GPU emitter refuses.
 
 - existing ir: `Op::Elementwise` with an `IndexMap::Computed` operand (`embedding_lookup_as`, `proxima-tensor/src/spec/primitives.rs:760-791`), then `ScalarOp::Greater` and `ScalarOp::Select` (`proxima-tensor/src/op.rs:97-104`), appended at the two append sites, not at `greedy_device.rs:41-47`.
-- shared lowering: `render::elementwise` (`omega/src/render/elementwise.rs:26`), the gather through `Dialect::gather_fetch` and the packed read through `render::read`; admission through `admit_formats` (`omega/src/bind_plan.rs:222`); the format reaches the kernel as the bound operand's fourth slot. Every backend gets the mask from the same lowering.
-- Floor: the floor and `greedy_argmax`'s floor and ceiling are derived from the logits root's `FloatLayout` by one new `FloatLayout` method in the shared primitive (841.1a, AC-6a).
-- deletes bespoke: the two `scalar_constant(f32::MIN/f32::MAX)` calls at `proxima-tensor/src/spec/primitives.rs:987-988`, replaced by `scalar_constant_like` over the logits node in 841.1a; it adds and deletes no row of the `docs/omega/08-the-ir.md` section 6 debt map, because the mask renders through `render::elementwise` on every dialect.
+- shared lowering: `render::elementwise` (`omega/src/render/elementwise.rs:27`), the gather through `Dialect::gather_fetch` (`omega/src/render/dialect.rs:123`) and the packed read through `render::read` (`omega/src/render/block.rs:1323`); admission through `admit_formats` (`omega/src/bind_plan.rs:222`); the format is the table leaf's own: the bound operand's fourth slot for a packed codec, the table Input's dtype for a scalar format (`docs/omega/08-the-ir.md:92-95`). Every backend gets the mask from the same lowering.
+- Floor: the floor and `greedy_argmax`'s floor and ceiling are derived from the logits root's `FloatLayout` by one new `FloatLayout` method in the shared primitive (841.1a).
+- deletes bespoke: the two `scalar_constant(f32::MIN/f32::MAX)` calls at `proxima-tensor/src/spec/primitives.rs:987-988`, replaced by `scalar_constant_like` over the logits node in 841.1a; it adds and deletes no row of the `docs/omega/08-the-ir.md` section 6 debt map, because the mask renders through `render::elementwise` (`omega/src/render/elementwise.rs:27`) on every dialect.
 - Refusals are variants of the existing `TokenizerError` (`proxima-tokenizer/src/error.rs:11`) and `InteropError`; `Forbidden` stays its own step-time type.
 
 ## Dependency order
 
-DAG, each edge a dependency its successor reads:
+DAG, each edge a dependency its successor reads, except 840.3b -> 841.1a, which is the refutation gate (last bullet):
 
 - 840.2 (IR, GBNF) -> 840.3a (compile) -> {840.3b (measure), 840.3c (host allocation proof), 840.4}; 840.3b -> 844.1; {840.3a, 840.3b} -> 841.1a -> 841.1b.
 - {840.3a, 841.1a} -> 841.0a; {841.0a, 841.1b, 844.1, 840.4} -> 841.0b.
 - 841.0b -> 842.1; 842.1 -> 841.3.
 - 843.0 has no predecessor in this card and may land first; {843.0, 841.0b, 842.1} -> 843.2.
-- {841.0b, 842.1} -> {844.2, 844.3, 845.1}.
+- {841.0b, 842.1} -> {844.2, 844.3}; {841.0b, 842.1, 843.2} -> 845.1.
 - {844.1, 841.0b, 842.1} -> 844.4.
 - 840.3b gates every 841.* slice (refutation condition), so no 841.* slice starts until 840.3b is green.
