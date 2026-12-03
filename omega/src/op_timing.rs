@@ -10,7 +10,7 @@
 use alloc::string::String;
 use alloc::vec::Vec;
 
-use proxima_tensor::NodeId;
+use proxima_tensor::{ContractionForm, NodeId};
 
 use crate::Codec;
 
@@ -64,4 +64,11 @@ pub struct OpGpuTiming {
     /// row-blocked path, `Some(<rejection debug>)` otherwise. Always `None`
     /// on CUDA, which has no row-blocked classification.
     pub packed_row_block_rejection: Option<String>,
+    /// The form `lower` wrote on this op ([`proxima_tensor::BoundOp::contraction_form`]); `None`
+    /// when the op is not a two-operand product with a weight slot, or on a backend that does
+    /// not report it.
+    pub contraction_form: Option<ContractionForm>,
+    /// Product of the op's token positions, the figure `lower` decides its form from; `None`
+    /// when the op has no product contraction reading.
+    pub token_total: Option<u64>,
 }

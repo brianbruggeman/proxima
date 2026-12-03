@@ -807,6 +807,19 @@ fn packed_row_lane_run(codec: &Codec, policy: NumericPolicy, executes: &Executes
         .map(|_| run_bytes)
 }
 
+/// The token total `lower` decided `op`'s contraction form from: the unit-batched reading's, or
+/// the dense-batched tile's when that is the reading present.
+#[cfg(any(
+    feature = "cuda-driver",
+    all(feature = "metal", feature = "instrument", target_os = "macos")
+))]
+pub(crate) fn contraction_token_total(op: &BoundOp) -> Option<u64> {
+    contraction_slot(op)
+        .and_then(|slot| unit_batched_product_contraction(op, slot))
+        .or_else(|| dense_batched_tile(op))
+        .map(|facts| facts.token_total)
+}
+
 /// The per-matrix contraction of two unpacked operands: the dense-batched reading, whose token
 /// total is the extent of its one tile token axis.
 fn dense_batched_tile(op: &BoundOp) -> Option<ProductContraction> {

@@ -1,5 +1,7 @@
 #[cfg(feature = "instrument")]
 use super::*;
+#[cfg(feature = "instrument")]
+use crate::lowering::contraction_token_total;
 
 /// Shared per-op timing dispatch: [`execute_plan_op_timed`] and
 /// [`execute_plan_with_placements_op_timed`] both need to encode ONE
@@ -316,6 +318,8 @@ pub(super) fn execute_op_timed(
         packed_codec,
         packed_kernel_variant,
         packed_row_block_rejection,
+        contraction_form: bound.contraction_form.or(bound.batched_contraction_form),
+        token_total: contraction_token_total(bound),
     })
 }
 
@@ -895,6 +899,8 @@ pub fn execute_plan_with_placements_dispatch_timed(
                 packed_codec: None,
                 packed_kernel_variant: classify_packed_kernel_variant(bound),
                 packed_row_block_rejection: None,
+                contraction_form: bound.contraction_form.or(bound.batched_contraction_form),
+                token_total: contraction_token_total(bound),
             })
             .collect();
         return Ok((evaluated, timings, "unsupported", None));
@@ -1337,6 +1343,10 @@ pub fn execute_plan_with_placements_dispatch_timed(
             packed_codec,
             packed_kernel_variant,
             packed_row_block_rejection: None,
+            contraction_form: prepared.resolved[position]
+                .contraction_form
+                .or(prepared.resolved[position].batched_contraction_form),
+            token_total: contraction_token_total(&prepared.resolved[position]),
         });
     }
 

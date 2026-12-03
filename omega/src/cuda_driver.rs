@@ -21,6 +21,7 @@ use std::time::{Duration, Instant};
 
 use crate::encode_render::{EncodeRows, RenderedEncode, row_bytes};
 use crate::gpu_runtime::{CudarcRuntime, GpuRuntime, LaunchArguments, LaunchShape};
+use crate::lowering::contraction_token_total;
 use conflaguration::Settings;
 use cudarc::driver::sys as cuda_sys;
 use cudarc::driver::{CudaContext, CudaFunction, CudaModule, DriverError};
@@ -4260,6 +4261,8 @@ where
                 .find_map(|(_, _, _, format)| *format),
             packed_kernel_variant: reduce_path,
             packed_row_block_rejection: None,
+            contraction_form: bound.contraction_form.or(bound.batched_contraction_form),
+            token_total: contraction_token_total(bound),
         })
     }
 

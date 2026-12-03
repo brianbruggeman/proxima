@@ -112,6 +112,14 @@ pub(super) fn report_op_timings(step: usize, timings: &[OpGpuTiming], program: &
             packed_kernel_variant = timing.packed_kernel_variant,
             "op_profile_op: one position's gpu time in the profiled step"
         );
+        debug!(
+            step = step as u64,
+            node = timing.node.0,
+            kind = timing.kind,
+            token_total = ?timing.token_total,
+            contraction_form = ?timing.contraction_form,
+            "op_profile_form: emitted kind beside the form lower chose"
+        );
     }
 
     let mut by_kind: alloc::collections::BTreeMap<&'static str, (u64, u64, u64)> =
@@ -315,17 +323,7 @@ pub(super) fn report_op_timings(step: usize, timings: &[OpGpuTiming], program: &
             Some(name) => strip_layer_index(name),
             None => String::from("(no named operand)"),
         };
-        let entry = by_family.entry(family).or_default();
-        entry.op_count += 1;
-        entry.gpu_ns += timing.gpu_ns;
-        entry.operand_bytes += timing.operand_bytes;
-        entry.min_operand_count = entry.min_operand_count.min(timing.operand_count);
-        entry.max_operand_count = entry.max_operand_count.max(timing.operand_count);
-        match timing.packed_row_block_rejection.as_deref() {
-            Some("PASS") => stats_pass(entry, timing.gpu_ns, timing.operand_bytes),
-            Some(rejection) => stats_reject(entry, rejection, timing.gpu_ns, timing.operand_bytes),
-            None => {}
-        }
+        by_family.entry(family).or_default().record(timing);
     }
     let mut family_ranked: Vec<(&String, &FamilyGpuStats)> = by_family.iter().collect();
     family_ranked.sort_by_key(|(_, stats)| core::cmp::Reverse(stats.gpu_ns));
@@ -336,13 +334,14 @@ pub(super) fn report_op_timings(step: usize, timings: &[OpGpuTiming], program: &
             stats.gpu_ns as f64 / stats.operand_bytes as f64
         };
         eprintln!(
-            "op_profile_family step={step} family={family} op_count={} gpu_ms={:.3} operand_bytes={} row_blocked_count={} rejected_count={} gates={:?}",
+            "op_profile_family step={step} family={family} op_count={} gpu_ms={:.3} operand_bytes={} row_blocked_count={} tiled_count={} kinds={:?} packed_row_gates={:?}",
             stats.op_count,
             stats.gpu_ns as f64 / 1e6,
             stats.operand_bytes,
-            stats.row_blocked_count,
-            stats.rejected_count,
-            stats.packed_row_block_gates,
+            stats.kind_count(KIND_PACKED_ROW_BLOCKED),
+            stats.kind_count(KIND_TILED_GEMM),
+            stats.kind_counts,
+            stats.packed_row_gates,
         );
         info!(
             step = step as u64,
@@ -353,43 +352,12 @@ pub(super) fn report_op_timings(step: usize, timings: &[OpGpuTiming], program: &
             gpu_ns_per_byte,
             min_operand_count = stats.min_operand_count as u64,
             max_operand_count = stats.max_operand_count as u64,
-            row_blocked_count = stats.row_blocked_count,
-            rejected_count = stats.rejected_count,
-            packed_row_block_gates = ?stats.packed_row_block_gates,
+            row_blocked_count = stats.kind_count(KIND_PACKED_ROW_BLOCKED),
+            tiled_count = stats.kind_count(KIND_TILED_GEMM),
+            kinds = ?stats.kind_counts,
+            packed_row_gates = ?stats.packed_row_gates,
             "op_profile_family: gpu op-timing aggregated by weight family"
         );
-        // A family with BOTH a row-blocked verdict AND a rejected verdict
-        // (`ffn_down`/`attn_v`: 28 already-packed `Q4_K` ops PASS, 4
-        // still-dequantized `Q5_K` ops reject) is exactly the case the
-        // aggregate line above cannot answer on its own -- "how much of
-        // this family's cost is the codec gap, not the family" -- so emit
-        // the split explicitly rather than making a reader subtract two
-        // numbers from a set that does not carry counts.
-        if stats.row_blocked_count > 0 && stats.rejected_count > 0 {
-            let passed_gpu_ns_per_byte = if stats.passed_operand_bytes == 0 {
-                0.0
-            } else {
-                stats.passed_gpu_ns as f64 / stats.passed_operand_bytes as f64
-            };
-            let rejected_gpu_ns_per_byte = if stats.rejected_operand_bytes == 0 {
-                0.0
-            } else {
-                stats.rejected_gpu_ns as f64 / stats.rejected_operand_bytes as f64
-            };
-            info!(
-                step = step as u64,
-                family = %family,
-                passed_op_count = stats.row_blocked_count,
-                passed_gpu_ms = stats.passed_gpu_ns as f64 / 1e6,
-                passed_operand_bytes = stats.passed_operand_bytes,
-                passed_gpu_ns_per_byte,
-                rejected_op_count = stats.rejected_count,
-                rejected_gpu_ms = stats.rejected_gpu_ns as f64 / 1e6,
-                rejected_operand_bytes = stats.rejected_operand_bytes,
-                rejected_gpu_ns_per_byte,
-                "op_profile_family_split: codec-gap cost isolated within a mixed family"
-            );
-        }
     }
 }
 
@@ -744,33 +712,15 @@ pub(super) fn kind_filter_from_env() -> &'static str {
 }
 
 #[cfg(all(feature = "instrument", feature = "metal", target_os = "macos"))]
-pub(super) fn stats_pass(entry: &mut FamilyGpuStats, gpu_ns: u64, operand_bytes: u64) {
-    entry.row_blocked_count += 1;
-    entry.passed_gpu_ns += gpu_ns;
-    entry.passed_operand_bytes += operand_bytes;
-    entry.packed_row_block_gates.insert("PASS".to_string());
-}
+pub(super) const KIND_PACKED_ROW_BLOCKED: &str = "reduce-packed-row-blocked";
 
 #[cfg(all(feature = "instrument", feature = "metal", target_os = "macos"))]
-pub(super) fn stats_reject(
-    entry: &mut FamilyGpuStats,
-    rejection: &str,
-    gpu_ns: u64,
-    operand_bytes: u64,
-) {
-    entry.rejected_count += 1;
-    entry.rejected_gpu_ns += gpu_ns;
-    entry.rejected_operand_bytes += operand_bytes;
-    entry.packed_row_block_gates.insert(rejection.to_string());
-}
+pub(super) const KIND_TILED_GEMM: &str = "reduce-tiled-gemm";
 
 /// One tensor family's aggregated per-op GPU cost across every layer that
-/// carries it, plus the DISTINCT set of [`OpGpuTiming::packed_row_block_rejection`]
-/// verdicts its ops reported -- printed as a set (rather than one value)
-/// because a family's own gate can legitimately vary by shape (a family's
-/// `Some("PASS")` alongside a rejection would mean SOME layers took the
-/// fast path and others did not, which the aggregate ns/byte alone cannot
-/// show).
+/// carries it. `kind_counts` counts each op under [`OpGpuTiming::kind`], the
+/// kind its emitter produced, so a family the packed-row gate passed but that
+/// was emitted tiled counts as tiled -- the same source `op_profile_kind` sums.
 #[cfg(all(feature = "instrument", feature = "metal", target_os = "macos"))]
 pub(super) struct FamilyGpuStats {
     pub(super) op_count: u64,
@@ -778,43 +728,42 @@ pub(super) struct FamilyGpuStats {
     pub(super) operand_bytes: u64,
     pub(super) min_operand_count: usize,
     pub(super) max_operand_count: usize,
-    pub(super) row_blocked_count: u64,
-    pub(super) rejected_count: u64,
-    /// Sum of `gpu_ns`/`operand_bytes` over exactly this family's
-    /// row-blocked (`PASS`) ops -- the already-packed slice, isolated from
-    /// [`Self::rejected_gpu_ns`] so a mixed family's aggregate `gpu_ns`
-    /// (which sums both) is never mistaken for either codec's own cost.
-    pub(super) passed_gpu_ns: u64,
-    pub(super) passed_operand_bytes: u64,
-    /// Sum of `gpu_ns`/`operand_bytes` over exactly this family's rejected
-    /// ops. Before `Q5_K`'s own row-blocked kernel landed, `ffn_down`/
-    /// `attn_v` each carried 4 rejected ops (`NotExactlyOnePackedOperand`
-    /// on a weight the loader had already dequantized back to plain
-    /// `f32`) -- this field is what isolated that codec's own cost from
-    /// the 28 already-fast `Q4_K` ops sharing its family (ROW 92). Kept
-    /// as a general split rather than a one-off measurement: any future
-    /// codec gap in a mixed family reproduces this exact shape.
-    pub(super) rejected_gpu_ns: u64,
-    pub(super) rejected_operand_bytes: u64,
-    pub(super) packed_row_block_gates: BTreeSet<String>,
+    pub(super) kind_counts: alloc::collections::BTreeMap<&'static str, u64>,
+    /// The packed-row gate's verdicts, kept apart from `kind_counts` because a verdict is not
+    /// the emitted form; the rejection text names why a gate declined.
+    pub(super) packed_row_gates: BTreeSet<String>,
+}
+
+#[cfg(all(feature = "instrument", feature = "metal", target_os = "macos"))]
+impl FamilyGpuStats {
+    pub(super) fn record(&mut self, timing: &OpGpuTiming) {
+        self.op_count += 1;
+        self.gpu_ns += timing.gpu_ns;
+        self.operand_bytes += timing.operand_bytes;
+        self.min_operand_count = self.min_operand_count.min(timing.operand_count);
+        self.max_operand_count = self.max_operand_count.max(timing.operand_count);
+        *self.kind_counts.entry(timing.kind).or_insert(0) += 1;
+        if let Some(gate) = &timing.packed_row_block_rejection {
+            self.packed_row_gates.insert(gate.clone());
+        }
+    }
+
+    pub(super) fn kind_count(&self, kind: &str) -> u64 {
+        self.kind_counts.get(kind).copied().unwrap_or(0)
+    }
 }
 
 #[cfg(all(feature = "instrument", feature = "metal", target_os = "macos"))]
 impl Default for FamilyGpuStats {
     fn default() -> Self {
         Self {
-            row_blocked_count: 0,
-            rejected_count: 0,
             op_count: 0,
             gpu_ns: 0,
             operand_bytes: 0,
             min_operand_count: usize::MAX,
             max_operand_count: 0,
-            passed_gpu_ns: 0,
-            passed_operand_bytes: 0,
-            rejected_gpu_ns: 0,
-            rejected_operand_bytes: 0,
-            packed_row_block_gates: BTreeSet::new(),
+            kind_counts: alloc::collections::BTreeMap::new(),
+            packed_row_gates: BTreeSet::new(),
         }
     }
 }
@@ -1618,4 +1567,48 @@ pub(crate) fn program_hash(program: &[Op]) -> u64 {
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     program.hash(&mut hasher);
     hasher.finish()
+}
+
+#[cfg(all(
+    test,
+    feature = "instrument",
+    feature = "metal",
+    target_os = "macos"
+))]
+mod family_profile_tests {
+    use super::*;
+    use proxima_tensor::{ContractionForm, NodeId};
+
+    fn routed_expert_timing(node: u32, kind: &'static str) -> OpGpuTiming {
+        OpGpuTiming {
+            node: NodeId(node),
+            kind,
+            extents: vec![8, 1536, 2048],
+            output_axes: vec![0, 1],
+            operand_bytes: 1_769_472,
+            bound_buffer_bytes: 1_769_472,
+            gpu_ns: 540_000,
+            weight_name: Some(format!("blk.{node}.ffn_gate_exps.weight")),
+            operand_count: 2,
+            packed_codec: None,
+            packed_kernel_variant: "other",
+            packed_row_block_rejection: Some("PASS".to_string()),
+            contraction_form: Some(ContractionForm::Grouped),
+            token_total: Some(8),
+        }
+    }
+
+    #[test]
+    fn family_counts_an_op_the_gate_passed_but_the_emitter_tiled_as_tiled() {
+        let mut stats = FamilyGpuStats::default();
+        (0..40)
+            .map(|layer| routed_expert_timing(layer, KIND_TILED_GEMM))
+            .for_each(|timing| stats.record(&timing));
+        stats.record(&routed_expert_timing(40, KIND_PACKED_ROW_BLOCKED));
+
+        assert_eq!(stats.op_count, 41);
+        assert_eq!(stats.kind_count(KIND_TILED_GEMM), 40);
+        assert_eq!(stats.kind_count(KIND_PACKED_ROW_BLOCKED), 1);
+        assert_eq!(stats.packed_row_gates.len(), 1);
+    }
 }
