@@ -6,6 +6,179 @@ driven by an IO adapter in `proxima-http`. This page holds no recorded number:
 every Measured cell is `rerun pending` until the commands under Run it are run
 at a known commit.
 
+## Use it
+
+You know the `h2` crate: you give it an I/O stream, call `handshake`, then accept or open streams and drive the connection yourself. proxima splits the same work differently. A server is a `Listener` that owns the accept loop and calls a handler pipe once per request. A client is `H2ClientUpstream`, a pipe you `call`. This section does the two jobs people use `h2` for, an HTTP/2 server and an HTTP/2 client, h2's own example first and proxima's code second. Every proxima block is copied from an in-tree example, test or library file, and the citation under it gives the file and lines. `// ...` marks lines left out.
+
+### 1. An HTTP/2 server
+
+h2, from the crate's own `examples/server.rs`: accept a TCP connection, `handshake`, accept each stream, answer it.
+
+```rust
+    let listener = TcpListener::bind("127.0.0.1:5928").await?;
+
+    println!("listening on {:?}", listener.local_addr());
+
+    loop {
+        if let Ok((socket, _peer_addr)) = listener.accept().await {
+            tokio::spawn(async move {
+                if let Err(e) = serve(socket).await {
+                    println!("  -> err={:?}", e);
+                }
+            });
+        }
+    }
+// ...
+async fn serve(socket: TcpStream) -> Result<(), Box<dyn Error + Send + Sync>> {
+    let mut connection = server::handshake(socket).await?;
+    println!("H2 connection bound");
+
+    while let Some(result) = connection.accept().await {
+        let (request, respond) = result?;
+        tokio::spawn(async move {
+            if let Err(e) = handle_request(request, respond).await {
+                println!("error while handling request: {}", e);
+            }
+        });
+    }
+
+    println!("~~~~~~~~~~~ H2 connection CLOSE !!!!!! ~~~~~~~~~~~");
+    Ok(())
+}
+// ...
+    let response = http::Response::new(());
+    let mut send = respond.send_response(response, false)?;
+    println!(">>>> send");
+    send.send_data(Bytes::from_static(b"hello "), false)?;
+    send.send_data(Bytes::from_static(b"world\n"), true)?;
+
+    Ok(())
+}
+```
+
+Source: h2 `TcpListener` (`h2-0.4.15/examples/server.rs:13-65`).
+
+proxima: the handler is an ordinary pipe, the same one every proxima listener takes. `.h2()` selects the native, tokio-free h2c listener, and `.serve()` returns once it is listening:
+
+```rust
+struct ConstantOk;
+
+impl SendPipe for ConstantOk {
+    type In = Request<Bytes>;
+    type Out = Response<Bytes>;
+    type Err = ProximaError;
+
+    fn call(
+        &self,
+        _request: Request<Bytes>,
+    ) -> impl Future<Output = Result<Response<Bytes>, ProximaError>> + Send {
+        async move { Ok(Response::new(200).with_body(Bytes::from_static(b"ok"))) }
+    }
+}
+// ...
+    let server = Listener::builder()
+        .bind(bind)
+        .h2()
+        .handle(into_handle(ConstantOk))
+        .serve()
+        .await?;
+```
+
+Source: `ConstantOk` (`examples/h2_native_server.rs:33-78`). Run: `cargo run --example h2_native_server` (`examples/h2_native_server.rs:9`); its manifest entry needs features `http2` and `http-prime-deps` (`./Cargo.toml:1883-1885`), both in `default` (`./Cargo.toml:531-552`). `cargo tree --example h2_native_server -e normal -i tokio` is empty (`examples/h2_native_server.rs:12`).
+
+That is h2 *prior knowledge* over cleartext (h2c). To take h1 and h2 on one port and let proxima sniff each connection, use `.any()`; to refuse everything but h2 on a port, use `.accept("h2")`:
+
+```rust
+    let any_bind = free_loopback_addr()?;
+    let any_server = Listener::builder()
+        .bind(any_bind)
+        .any()
+        .handle(into_handle(ConstantOk))
+        .serve()
+        .await?;
+// ...
+    let pinned_server = Listener::builder()
+        .bind(pinned_bind)
+        .accept("h2")
+        .handle(into_handle(ConstantOk))
+        .serve()
+        .await?;
+```
+
+Source: `Listener::builder` (`examples/any_listener.rs:122-154`). Run: `cargo run --example any_listener --features http1-native` (`examples/any_listener.rs:25`). On the pinned port an h1 client gets no response at all (`examples/any_listener.rs:160-168`).
+
+For h2 over TLS, `.tls(TlsConfig)` decorates the same chain (`Listener::builder`, `examples/sugar_composition.rs:89-95`; feature `tls`, `./Cargo.toml:628`). That example proves the listener comes up; it does not make an h2 TLS request. The example points at `tests/e2e/listener_client_interop.rs` for the handshake proof (`examples/sugar_composition.rs:101-103`).
+
+### 2. An HTTP/2 client
+
+h2, from the crate's own `examples/client.rs`: connect, `handshake`, send the request, drive the connection on a task, read the response.
+
+```rust
+    let tcp = TcpStream::connect("127.0.0.1:5928").await?;
+    let (mut client, h2) = client::handshake(tcp).await?;
+// ...
+    let request = Request::builder()
+        .uri("https://http2.akamai.com/")
+        .body(())
+        .unwrap();
+// ...
+    let (response, mut stream) = client.send_request(request, false).unwrap();
+// ...
+    // Spawn a task to run the conn...
+    tokio::spawn(async move {
+        if let Err(e) = h2.await {
+            println!("GOT ERR={:?}", e);
+        }
+    });
+
+    let response = response.await?;
+    println!("GOT RESPONSE: {:?}", response);
+```
+
+Source: h2 `client::handshake` (`h2-0.4.15/examples/client.rs:12-38`).
+
+proxima: `H2ClientUpstream::new(transport, authority, secure, label)` takes the TCP transport, the `:authority` value, whether the scheme is `https`, and a label for tracing. The example spawns no connection task, and the client connects when you first call it (`StreamUpstream`, `proxima-http/src/http2/client.rs:104-105`). The loop around `call` in this example is defensive, as its own comment says (`examples/h2_native_server.rs:80-82`):
+
+```rust
+    let client = H2ClientUpstream::new(
+        PrimeTcpUpstream::new(bind),
+        format!("{bind}"),
+        false,
+        "h2-native-example",
+    );
+    let mut attempts_left = 100;
+    let response = loop {
+        match client.call(constant_ok_request()?).await {
+            Ok(response) => break response,
+            Err(error) if attempts_left > 0 => {
+                attempts_left -= 1;
+                sleep(Duration::from_millis(20)).await;
+                let _ = error;
+            }
+            Err(error) => return Err(error),
+        }
+    };
+```
+
+Source: `H2ClientUpstream` (`examples/h2_native_server.rs:83-100`). Run: `cargo run --example h2_native_server`. The request is a `Request<Bytes>` built with `Request::builder().method("POST").path("/").body(..).build()` (`Request::builder`, `examples/h2_native_server.rs:61-67`), and the answer is a `Response<Bytes>` with `status` and `payload` (`examples/h2_native_server.rs:102-107`). `H2ClientUpstream::new` and its meaning are at `proxima-http/src/http2/client.rs:127-136`.
+
+### What proxima adds and lacks for these jobs
+
+Lacks, in the order it hurts:
+
+- **No h2-level control from the handler.** h2 gives you the stream: per-chunk `data()`, `release_capacity` flow control (`release_capacity`, `h2-0.4.15/examples/server.rs:55`), `send_response` with an end-of-stream flag (`send_response`, `h2-0.4.15/examples/server.rs:59`), and trailers both ways (`send_trailers`, `h2-0.4.15/examples/client.rs:28`; `trailers`, `h2-0.4.15/examples/client.rs:47`). A proxima handler gets a `Request<Bytes>` with a buffered `payload` and an optional `stream` (`Request`, `proxima-primitives/src/pipe/request.rs:265-282`) and returns a `Response<Bytes>`. No example shows a handler sending trailers or managing flow control: `grep -rlE 'send_trailers|release_capacity|send_reset|\.trailers\(' examples` finds nothing.
+- **No h2 client builder.** `H2ClientUpstream` has "no `H2ClientConfig`, no builder, and no `from_config`"; its settings cannot come from a file or the environment (`proxima-http/src/http2/client.rs:115-118`). h2 has `client::Builder` (`Builder`, `h2-0.4.15/src/client.rs:309`) with its own `handshake` (`handshake`, `h2-0.4.15/src/client.rs:1220`).
+- **No `h2()` on the universal `Client` builder.** `ClientProtocolExt` offers `http` (`http`, `src/client/protocol.rs:33`) through `pgwire` (`pgwire`, `src/client/protocol.rs:178`), and no `h2`. An h2 client is `H2ClientUpstream` by hand. Which wire `Client::http(url)` chooses, no example read here says.
+- **No example of a TLS h2 request.** The missing example: an `https` request through `H2ClientUpstream` or `Client` against a `.tls(..)` listener.
+
+Adds:
+
+- **The server is one builder chain with the other wires.** The same handler serves h2c (`.h2()`), h1 and h2 together (`.any()`), TLS (`.tls(..)`) and h3 (`.quic()`; see [proxima-vs-h3-quinn.md](proxima-vs-h3-quinn.md)).
+- **No tokio.** `h2` requires tokio with `io-util` (`h2-0.4.15/Cargo.toml:102-104`). The example uses the native client over `PrimeTcpUpstream` with no tokio in the request path (`PrimeTcpUpstream`, `examples/h2_native_server.rs:5-6`).
+- **Admission.** A spec key caps in-flight requests and the listener sheds the rest with a real 503: `.spec("max_in_flight_requests", json!(1))` (`max_in_flight_requests`, `examples/any_listener_client_resilience.rs:173`).
+- **Cargo features.** Root feature `http2` is `proxima-http/http2-native` (`./Cargo.toml:619`); it is in `default` (`"http2", "http3"`, `./Cargo.toml:544`). `proxima-http`'s `http2-native` is the tokio-free base and its `http2` adds tokio (`http2-native`, `proxima-http/Cargo.toml:163-169`).
+
+
 ## Answer table
 
 Incumbent version: h2 0.4.15 (`./Cargo.lock:2056-2057`; registry copy
