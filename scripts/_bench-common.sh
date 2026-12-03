@@ -111,9 +111,31 @@ parse_hdr_line() {
     fi
 }
 
+# parse_hdr_summary <log_file> <arm_label> <key>
+# reads KEY=VALUE[ UNIT] from the arm's summary line, skipping the
+# `arm=... phase=...` lines that a phased run prints after it
+parse_hdr_summary() {
+    local log_file="$1"
+    local arm_label="$2"
+    local key="$3"
+    if [[ ! -f "$log_file" ]]; then
+        printf 'pending'
+        return
+    fi
+    local value
+    value="$(grep -F "$arm_label" "$log_file" | grep -v 'phase=' | grep " ${key}=" | tail -1 | \
+        sed -nE "s/.* ${key}=([0-9.]+( ?[^ =0-9][^ =]*)?).*/\1/p")"
+    if [[ -z "$value" ]]; then
+        printf 'pending'
+    else
+        printf '%s' "$value"
+    fi
+}
+
 # parse_hdr_phased(log_file, arm_label, phase, percentile)
 # matches lines like: arm=<arm_label> phase=<phase> p50=Xns ...
 # returns the raw value field (e.g. "412ns") or "pending"
+# a criterion-looped bench prints one block per batch; the last block wins
 parse_hdr_phased() {
     local log_file="$1"
     local arm="$2"
@@ -127,7 +149,7 @@ parse_hdr_phased() {
     value="$(grep "arm=${arm}" "$log_file" 2>/dev/null \
         | grep "phase=${phase}" \
         | sed -nE "s/.*${pct}=([^ ]+).*/\1/p" \
-        | head -1)"
+        | tail -1)"
     if [[ -z "$value" ]]; then
         printf 'pending'
     else
