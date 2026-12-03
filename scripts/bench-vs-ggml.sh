@@ -141,8 +141,8 @@ decode shapes and real quantized weight bytes.
 
 $(provenance_block)
 
-GGML_BUILD_DIR: \`${GGML_BUILD_DIR}\`
-PROXIMA_BENCH_GGUF_PATH: \`${GGUF_PATH}\`
+GGML_BUILD_DIR: \`$(basename "$GGML_BUILD_DIR")\`
+PROXIMA_BENCH_GGUF_PATH: \`$(basename "$GGUF_PATH")\`
 
 ---
 
