@@ -484,3 +484,18 @@ fn onnx_lower_extra_hard_swish() {
         [0.0, -0.333_333_34, 0.0, 0.666_666_7, 2.291_666_7]
     );
 }
+
+// the node suite's test_leakyrelu_example: alpha = 0.1
+#[test]
+fn onnx_lower_extra_leaky_relu_with_alpha() {
+    assert_activation!(
+        "LeakyRelu",
+        vec![float_attribute("alpha", 0.1)],
+        [-0.3, -0.1, 0.0, 1.0, 2.5]
+    );
+}
+
+#[test]
+fn onnx_lower_extra_leaky_relu_default_alpha_is_one_hundredth() {
+    assert_activation!("LeakyRelu", Vec::new(), [-0.03, -0.01, 0.0, 1.0, 2.5]);
+}

@@ -653,3 +653,19 @@ pub(super) fn lower_hard_swish(
     bind_pointwise(values, node, input, result);
     Ok(())
 }
+
+/// `LeakyRelu(x; alpha = 0.01) = x` for `x > 0`, `alpha * x` otherwise.
+pub(super) fn lower_leaky_relu(
+    program: &mut Vec<Op>,
+    values: &mut alloc::collections::BTreeMap<String, Value>,
+    node: &NodeProto<'_>,
+) -> Result<(), LowerError> {
+    let alpha = finite_alpha(node, "alpha", 0.01)?;
+    let input = lookup(values, node, 0)?.clone();
+    let rank = real_rank(&input);
+    let gate = positive_gate(program, input.node, rank);
+    let negative = pointwise_constant(program, ScalarOp::Multiply, input.node, alpha, rank);
+    let result = pointwise_select(program, gate, input.node, negative, rank);
+    bind_pointwise(values, node, input, result);
+    Ok(())
+}
