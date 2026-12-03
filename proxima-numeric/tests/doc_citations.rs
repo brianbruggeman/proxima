@@ -732,7 +732,7 @@ fn a_bare_name_no_file_has_is_refused() {
 }
 
 #[test]
-fn a_dot_slash_citation_keeps_its_path_when_parsed() {
+fn a_current_directory_citation_keeps_its_path_when_parsed() {
     let citation = parse_citation("./Cargo.toml:12").expect("a dot-slash citation parses");
     assert_eq!(citation.path.as_deref(), Some("./Cargo.toml"));
     assert_eq!(citation.spans, vec![(12, 12)]);
