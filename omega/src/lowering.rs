@@ -2044,7 +2044,7 @@ pub(crate) mod tests {
 
         use crate::fixture_format::reading_packed;
         use crate::lowering::tests::reduce_schedule::round_batched;
-        use crate::lowering::{Codec, lower};
+        use crate::lowering::{Codec, contraction_slot, dense_batched_tile, lower};
         use crate::msl::tests::{gathered_matmul_op, tiled_gemm_op};
         use crate::msl::with_contraction_grants;
 
@@ -2272,6 +2272,117 @@ pub(crate) mod tests {
                 "every program lowers a dense batched form: {checked}"
             );
             assert!(tiled > 0, "one program reaches the tiled form: {tiled}");
+        }
+
+        fn contraction_cells() -> Vec<(String, BoundOp)> {
+            let minimum = crate::sized::TILED_GEMM_MIN_TOKENS as u32;
+            let activation = Codec::every()
+                .find(|codec| codec.is_quantized_activation())
+                .expect("the codec table holds a quantized activation format");
+            let mut cells = Vec::new();
+            for codec in Codec::every().filter(|codec| !codec.is_quantized_activation()) {
+                for tokens in [1_u32, 8, minimum - 1, minimum, 64, 512] {
+                    let dense = tiled_gemm_op(tokens, 256, 4);
+                    let other = dense.operands()[1].0;
+                    let weight = dense.operands()[0].0;
+                    let mut broadcast = reading_packed(dense.clone(), weight, codec);
+                    if let BoundOpKind::Reduce {
+                        output_axes,
+                        epilogue_broadcast_axes,
+                        ..
+                    } = &mut broadcast.kind
+                    {
+                        *epilogue_broadcast_axes = output_axes.clone();
+                    }
+                    let pair = reading_packed(
+                        reading_packed(dense.clone(), weight, codec),
+                        other,
+                        activation,
+                    );
+                    let gathered = gathered_matmul_op(tokens, 8, 8, 256);
+                    let gathered =
+                        reading_packed(gathered.clone(), gathered.operands()[0].0, codec);
+                    cells.push((
+                        format!("{codec:?} dense {tokens}"),
+                        packed_weight(dense, codec),
+                    ));
+                    cells.push((format!("{codec:?} broadcast {tokens}"), broadcast));
+                    cells.push((format!("{codec:?} pair {tokens}"), pair));
+                    cells.push((format!("{codec:?} gathered {tokens}"), gathered));
+                }
+            }
+            let dtype = tiled_gemm_op(1, 16, 1).dtype;
+            for (name, program) in dense_batched_programs(dtype) {
+                let shapes = infer(&program, &[]).expect("program infers");
+                let outputs = [NodeId((program.len() - 1) as u32)];
+                let bound = bind(&program, &shapes, &outputs, NumericPolicy::default())
+                    .expect("program binds");
+                cells.extend(bound.into_iter().map(|op| (String::from(name), op)));
+            }
+            cells
+        }
+
+        fn packed_weight(op: BoundOp, codec: Codec) -> BoundOp {
+            let weight = op.operands()[0].0;
+            reading_packed(op, weight, codec)
+        }
+
+        #[test]
+        fn lowered_tiled_form_implies_dense_facts_and_grouped_form_gathered_facts_at_their_minimums()
+         {
+            let facts = with_contraction_grants(Executes::BASE);
+            let limits = facts
+                .contraction
+                .expect("the grants carry contraction limits");
+            let (mut checked, mut tiled, mut grouped, mut batched_tiled) = (0, 0, 0, 0);
+            for (name, op) in contraction_cells() {
+                let mut ops = [op];
+                lower(&mut ops, NumericPolicy::default(), &facts);
+                let [op] = ops;
+                let product = contraction_slot(&op)
+                    .and_then(|slot| unit_batched_product_contraction(&op, slot));
+                match op.contraction_form {
+                    Some(ContractionForm::Tiled) => {
+                        let product = product.expect("a tiled form rests on contraction facts");
+                        assert_eq!(product.gathered_operands, 0, "{name}: tiled is dense");
+                        assert!(
+                            product.token_total >= limits.tiled_min_tokens,
+                            "{name}: {} tokens under the tiled minimum",
+                            product.token_total
+                        );
+                        tiled += 1;
+                    }
+                    Some(ContractionForm::Grouped) => {
+                        let product = product.expect("a grouped form rests on contraction facts");
+                        assert_eq!(product.gathered_operands, 1, "{name}: grouped is gathered");
+                        assert!(
+                            product.token_total >= limits.grouped_min_tokens,
+                            "{name}: {} tokens under the grouped minimum",
+                            product.token_total
+                        );
+                        grouped += 1;
+                    }
+                    Some(ContractionForm::Rowwise) | None => {}
+                }
+                if op.batched_contraction_form == Some(ContractionForm::Tiled) {
+                    let tile =
+                        dense_batched_tile(&op).expect("a batched tiled form rests on a tile");
+                    assert!(
+                        tile.token_total >= limits.tiled_min_tokens,
+                        "{name}: batched tile of {} tokens under the tiled minimum",
+                        tile.token_total
+                    );
+                    batched_tiled += 1;
+                }
+                checked += 1;
+            }
+            assert!(checked > 0, "cells lowered: {checked}");
+            assert!(tiled > 0, "a cell reaches the tiled form: {tiled}");
+            assert!(grouped > 0, "a cell reaches the grouped form: {grouped}");
+            assert!(
+                batched_tiled > 0,
+                "a cell reaches the batched tiled form: {batched_tiled}"
+            );
         }
 
         #[test]
