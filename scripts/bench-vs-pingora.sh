@@ -137,8 +137,8 @@ run_bench_pingora "h1_vs_pingora" "$h1_log"
         mean_fmt="$(format_time_ns "$mean_ns_raw")"
         cov="$(extract_cov "$path")"
         rps="$(parse_rps_from_ns "$path")"
-        p50="$(parse_hdr_line "$h1_log" "$h1_arm" "p50")"
-        p99="$(parse_hdr_line "$h1_log" "$h1_arm" "p99")"
+        p50="$(parse_hdr_summary "$h1_log" "$h1_arm" "p50")"
+        p99="$(parse_hdr_summary "$h1_log" "$h1_arm" "p99")"
         printf '| %s | %s | %s | %s | %s | %s | h1_vs_pingora |\n' \
             "$h1_arm" "$mean_fmt" "$cov" "$rps" "$p50" "$p99"
     done
@@ -159,8 +159,8 @@ run_bench_pingora "h1_vs_pingora" "$h1_log"
         mean_fmt="$(format_time_ns "$mean_ns_raw")"
         cov="$(extract_cov "$path")"
         rps="$(parse_rps_from_ns "$path")"
-        p50="$(parse_hdr_line "$warm_log" "$warm_arm" "p50")"
-        p99="$(parse_hdr_line "$warm_log" "$warm_arm" "p99")"
+        p50="$(parse_hdr_summary "$warm_log" "$warm_arm" "p50")"
+        p99="$(parse_hdr_summary "$warm_log" "$warm_arm" "p99")"
         printf '| %s | %s | %s | %s | %s | %s | h2_vs_pingora |\n' \
             "$warm_arm" "$mean_fmt" "$cov" "$rps" "$p50" "$p99"
     done
@@ -224,11 +224,11 @@ run_bench_pingora "h1_vs_pingora" "$h1_log"
         "hyper_default_tokio" \
         "pingora_default_tokio"
     do
-        hdr_p50="$(parse_hdr_line "$multi_log" "$hdr_arm" "p50")"
-        hdr_p90="$(parse_hdr_line "$multi_log" "$hdr_arm" "p90")"
-        hdr_p99="$(parse_hdr_line "$multi_log" "$hdr_arm" "p99")"
-        hdr_p999="$(parse_hdr_line "$multi_log" "$hdr_arm" "p999")"
-        hdr_max="$(parse_hdr_line "$multi_log" "$hdr_arm" "max")"
+        hdr_p50="$(parse_hdr_summary "$multi_log" "$hdr_arm" "p50")"
+        hdr_p90="$(parse_hdr_summary "$multi_log" "$hdr_arm" "p90")"
+        hdr_p99="$(parse_hdr_summary "$multi_log" "$hdr_arm" "p99")"
+        hdr_p999="$(parse_hdr_summary "$multi_log" "$hdr_arm" "p999")"
+        hdr_max="$(parse_hdr_summary "$multi_log" "$hdr_arm" "max")"
         printf '| %s | %s | %s | %s | %s | %s |\n' \
             "$hdr_arm" "$hdr_p50" "$hdr_p90" "$hdr_p99" "$hdr_p999" "$hdr_max"
     done
