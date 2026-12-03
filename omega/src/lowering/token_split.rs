@@ -81,8 +81,8 @@ pub(crate) fn axes_fold_contiguously(dims: &[u16], extents: &[u64], layout: &Lay
 /// matvecs and takes the single-row body exactly as a shared-activation gate or
 /// up does. Rows that fill the expert-grouped tiles keep the split as
 /// classified, because the tiled path reads its own classification and a
-/// packed-row identity here would replace it. The tiled floor is the device's
-/// `Executes::contraction` fact; a device with none has no tiled path, so nothing collapses.
+/// packed-row identity here would replace it. The floor is the device's grouped
+/// minimum from `Executes::contraction`, the one the gathered form uses; a device with none has no tiled path, so nothing collapses.
 pub(crate) fn routed_axes_leave_one_token_row(
     resolved: &BoundOp,
     weight: usize,
@@ -104,7 +104,7 @@ pub(crate) fn routed_axes_leave_one_token_row(
         .collect();
     if gather_count(resolved) == 0
         || token_total(&token_axes) <= 1
-        || !contraction.is_some_and(|limits| token_total(&routed_rows) < limits.tiled_min_tokens)
+        || !contraction.is_some_and(|limits| token_total(&routed_rows) < limits.grouped_min_tokens)
     {
         return (token_axes, feature_axes);
     }
@@ -163,4 +163,42 @@ pub(crate) fn packed_row_token_total(
         .iter()
         .map(|&axis| resolved.extents[axis as usize])
         .product()
+}
+
+#[cfg(test)]
+mod tests {
+    use alloc::vec;
+
+    use super::*;
+    use crate::msl::tests::gathered_matmul_op;
+
+    const DECODE_ROUTED_ROWS: u32 = 8;
+
+    fn limits(tiled_min_tokens: u64, grouped_min_tokens: u64) -> Option<ContractionLimits> {
+        Some(ContractionLimits {
+            tiled_min_tokens,
+            grouped_min_tokens,
+        })
+    }
+
+    fn split_decode_down_exps(contraction: Option<ContractionLimits>) -> (Vec<u16>, Vec<u16>) {
+        let bound = gathered_matmul_op(DECODE_ROUTED_ROWS, 4, 512, 2048);
+        routed_axes_leave_one_token_row(&bound, 0, vec![0], vec![1], &[0, 1], contraction)
+    }
+
+    #[test]
+    fn gathered_eight_routed_rows_collapse_when_grouped_minimum_is_above_them() {
+        let (token_axes, feature_axes) = split_decode_down_exps(limits(8, 64));
+
+        assert_eq!(token_axes, Vec::<u16>::new());
+        assert_eq!(feature_axes, vec![0, 1]);
+    }
+
+    #[test]
+    fn gathered_eight_routed_rows_keep_the_split_when_grouped_minimum_is_met() {
+        let (token_axes, feature_axes) = split_decode_down_exps(limits(64, 8));
+
+        assert_eq!(token_axes, vec![0]);
+        assert_eq!(feature_axes, vec![1]);
+    }
 }
