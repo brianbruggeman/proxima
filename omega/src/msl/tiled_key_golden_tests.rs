@@ -6,6 +6,7 @@ use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 
+use super::emit_and_classify::tiled_gemm_format_switched_off;
 use super::tests::tiled_gemm_op;
 use super::*;
 use crate::fixture_format::reading_packed;
@@ -15,26 +16,38 @@ const WRITE_VAR: &str = "PROXIMA_WRITE_TILED_KEY_GOLDEN";
 const REDUCTION: u32 = 256;
 const FEATURES: u32 = 4;
 
-fn knob_cells(codec: Codec) -> Vec<(&'static str, EmitKnobs)> {
+fn switched_off_label() -> String {
+    let off = EmitKnobs::default().with_tiled_gemm_q4_0(false);
+    let switched = Codec::every()
+        .find(|codec| tiled_gemm_format_switched_off(&off, *codec))
+        .expect("the tiled switch turns one format off");
+    format!("{switched:?}").to_lowercase()
+}
+
+fn knob_cells(codec: Codec) -> Vec<(String, EmitKnobs)> {
     let own = alloc::vec![codec_cache_key(codec)];
     let other = alloc::vec![String::from("not_a_codec")];
+    let switched = switched_off_label();
     alloc::vec![
-        ("default", EmitKnobs::default()),
-        ("q4_0_off", EmitKnobs::default().with_tiled_gemm_q4_0(false)),
+        (String::from("default"), EmitKnobs::default()),
         (
-            "disable_own",
+            format!("{switched}_off"),
+            EmitKnobs::default().with_tiled_gemm_q4_0(false)
+        ),
+        (
+            String::from("disable_own"),
             EmitKnobs::default().with_tiled_gemm_disable(own.clone())
         ),
         (
-            "disable_other",
+            String::from("disable_other"),
             EmitKnobs::default().with_tiled_gemm_disable(other)
         ),
         (
-            "unsafe_expert",
+            String::from("unsafe_expert"),
             EmitKnobs::default().with_enable_unsafe_metal_expert_sources(true),
         ),
         (
-            "q4_0_off_and_disable_own",
+            format!("{switched}_off_and_disable_own"),
             EmitKnobs::default()
                 .with_tiled_gemm_q4_0(false)
                 .with_tiled_gemm_disable(own),
@@ -71,7 +84,7 @@ fn render_all() -> String {
 }
 
 #[test]
-fn the_tiled_gemm_kernel_cache_key_of_every_codec_token_count_and_knob_equals_the_recorded_text() {
+fn the_tiled_kernel_cache_key_of_every_codec_token_count_and_knob_equals_the_recorded_text() {
     let rendered = render_all();
     if std::env::var_os(WRITE_VAR).is_some() {
         std::fs::write(
