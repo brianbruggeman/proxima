@@ -27,7 +27,7 @@ insensitive).
 | batching | `parallel_sequences` slots, default 1, `serving.rs:765-766,1278`. Interleaved prefill and decode across sequences is documented "not yet implemented", `serving.rs:649-654` | continuous batching, upstream docs, not verified here |
 | chunked prefill | `-b`/`-ub` micro-batches, defaults 2048/512, `serving.rs:135,143,780-792` | not verified here |
 | speculative decoding | llama.cpp's five n-gram drafters as a closed enum, `generate/drafter.rs:1-12`; second-model draft, `generate/draft_model.rs:1-12`; default is `ngram-simple` ON, `serving.rs:441-459,1364` | not verified here |
-| constrained decoding | spec only: `specs/proxnum-840-grammar-constrained-decoding/SPEC.md`. No grammar code: grep for `lower_gbnf`, `GrammarRefusal` and `grammar_mask` over `proxima-model-interop`, `proxima-tensor` and `omega` finds 0 files. (`proxima-model-interop/src/serving_grammar.rs` holds `ReadSpec` and `AssembleStep`, not a grammar.) | grammar-constrained decoding with jump-forward, upstream docs, not verified here |
+| constrained decoding | spec only: `specs/proxnum-840-grammar-constrained-decoding/README.md` and its cards. No grammar code: grep for `lower_gbnf`, `GrammarRefusal` and `grammar_mask` over `proxima-model-interop`, `proxima-tensor` and `omega` finds 0 files. (`proxima-model-interop/src/serving_grammar.rs` holds `ReadSpec` and `AssembleStep`, not a grammar.) | grammar-constrained decoding with jump-forward, upstream docs, not verified here |
 | jump-forward | named as an incumbent to read before designing, `TODO.md:316-317`; "jump-forward over forced spans" is an open item, `TODO.md:321` | feature of SGLang, upstream docs, not verified here |
 | KV layout | per-layer `LayerCache` of packed K-even, K-odd, V rows plus an optional sliding-window ring, `generate/residency_caches.rs:957-967`, `generate/kv_ring.rs:1-10` | not verified here |
 | backends | `Engine::{Cpu, Gpu}`, `omega/src/backend.rs:152-155`; `GpuDriver::{Metal, Wgpu, Cuda, Hip}`, the last two behind `cuda-driver`, `omega/src/backend.rs:236-248`; WGSL is what the `Wgpu` driver renders, `omega/src/wgsl.rs:183` | CUDA-centred, upstream docs, not verified here |
@@ -115,7 +115,7 @@ only, but `Cargo.toml:869-871` also requires `test-support`.
 | any SGLang number | an SGLang install and a harness arm sending the same token ids, as `speculative_bench --incumbent llama-server` and `prompt_cache_bench --llama-server-bin` do for llama-server |
 | radix tree versus block trie lookup cost | an SGLang radix-tree arm beside `prompt_cache_lookup_cost`; today it times only omega's block index against its own linear scan |
 | continuous batching | `PhaseSchedule::prefill_before_decode = false` is unbuilt, `serving.rs:649-654`; a multi-sequence bench needs it |
-| constrained decoding | the grammar spec's slices, `specs/proxnum-840-grammar-constrained-decoding/TASKS.md`; then a llama.cpp GBNF parity run |
+| constrained decoding | the grammar spec's cards 840-845, `specs/proxnum-840-grammar-constrained-decoding/cards/`; then a llama.cpp GBNF parity run |
 | jump-forward | not designed; open item at `TODO.md:321` |
 | a pinned machine and commit per run | the benches print no commit; the run records it from the checkout it ran on |
 
@@ -126,5 +126,5 @@ only, but `Cargo.toml:869-871` also requires `test-support`.
 | unit of reuse | whole `PrefixState` (ids, layer caches, length), `generate/residency_caches.rs:2320-2324`; matched by block hash chain | tree nodes of KV, upstream docs, not verified here |
 | sliding-window layers | ring rows; a rewind past the ring slack needs a stored checkpoint, `proxima-tensor/specs/prefix-cache-reuse/SPEC.md:30-34,48` | not verified here |
 | exactness | the contract is token-identical output to a fresh prefill on every reuse path, chunk shift included, `prefix-cache-reuse/SPEC.md:51`; `prompt_cache_bench --mode oracle` and `--mode shift` are what check it | not verified here |
-| mask on device | grammar mask planned as an op lowered through omega, one row index per state, fixed op count whatever the grammar, grammar spec `specs/proxnum-840-grammar-constrained-decoding/SPEC.md:36-41` (R2.1-R2.4) | not verified here |
-| XGrammar-style split | rejected: its patch needs a scatter `Reduce` that every GPU emitter refuses, grammar `specs/proxnum-840-grammar-constrained-decoding/SPEC.md:99` | not verified here |
+| mask on device | grammar mask planned as an op lowered through omega, one row index per state, fixed op count whatever the grammar, grammar spec `specs/proxnum-840-grammar-constrained-decoding/README.md:16`; an equal op count across grammars is card 841's acceptance, `specs/proxnum-840-grammar-constrained-decoding/cards/841.md:17` | not verified here |
+| XGrammar-style split | rejected: its patch needs a scatter `Reduce` that every GPU emitter refuses, grammar `specs/proxnum-840-grammar-constrained-decoding/README.md:25` | not verified here |
