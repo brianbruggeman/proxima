@@ -15,6 +15,318 @@ transitively, through `axum` (`./Cargo.lock:462`), `tonic`
 --include=Cargo.toml .` over the workspace (excluding `.wt/`, `target/`) finds
 that one manifest entry.
 
+## Use it
+
+You know tower: a `Layer` wraps a `Service`, and `ServiceBuilder` stacks layers. This section does each of those jobs with proxima, tower's own doc example first and proxima's code second. Every proxima block is copied from an in-tree example, test or library file, and the citation under it gives the file and lines. `// ...` marks lines left out. tower's doc examples have their `///` prefixes removed and nothing else changed.
+
+The one idea you need first: proxima has no `Layer` and no `ServiceBuilder` (`grep -rnE 'trait Layer|struct ServiceBuilder' src proxima-primitives/src proxima-patterns/src` finds none). A middleware is a pipe that owns the pipe it wraps, so building a stack means nesting values, outermost first. The wrapper is the layer and the nesting is the builder. The jobs below differ only in which wrapper goes around the inner pipe.
+
+### 1. Timeout
+
+tower:
+
+```rust
+async fn handle(request: &'static str) -> Result<&'static str, BoxError> {
+   Ok(request)
+}
+
+let svc = ServiceBuilder::new()
+    .buffer(1024)
+    .timeout(Duration::from_secs(10))
+    .service_fn(handle);
+```
+
+Source: tower `handle` (`tower-0.5.3/src/builder/mod.rs:520-527`).
+
+proxima has no `Timeout` wrapper pipe. It has a function that races any future against a timer, `proxima::time::timeout` (`timeout`, `proxima-core/src/time/mod.rs:130-134`), re-exported at `src/lib.rs:208`. The one in-tree call:
+
+```rust
+    let _ = proxima::time::timeout(Duration::from_secs(1), published.notified()).await;
+```
+
+Source: `proxima::time::timeout` (`examples/protocol_fleet.rs:365`). It returns `Err(Elapsed)` when the timer fires first (`proxima-core/src/time/mod.rs:128-129`). Run: `cargo run --example protocol_fleet --features http1-native,sync-wrappers,memcached-listener,memcached-client,dns-listener,dns-client,kafka-listener,kafka-client,mqtt-listener,mqtt-client,amqp-listener,amqp-client` (the manifest's own list, `./Cargo.toml:1949-1959`).
+
+When the budget is a point in time shared by several steps rather than one call, use `Deadline` with an injected `Clock`. The example guards a future by hand:
+
+```rust
+struct DeadlineGuard<InnerFuture, ClockImpl: Clock> {
+    inner: InnerFuture,
+    clock: ClockImpl,
+    deadline: Deadline,
+    fired: Signal,
+}
+// ...
+    fn poll(self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<Self::Output> {
+        let this = self.get_mut();
+
+        if let Poll::Ready(output) = Pin::new(&mut this.inner).poll(context) {
+            return Poll::Ready(Ok(output));
+        }
+
+        let now_nanos = this.clock.now_nanos();
+        if this.deadline.expired(now_nanos) {
+            this.fired.fire();
+            return Poll::Ready(Err(DeadlineExceeded { now_nanos }));
+        }
+
+        Poll::Pending
+    }
+```
+
+Source: `DeadlineGuard` (`examples/deadline/main.rs:138-166`). The guard is defined in the example; the library part is `Deadline::new(now_nanos, budget)` (`new`, `proxima-primitives/src/pipe/resilience/deadline.rs:14`) and `Deadline::expired(now_nanos)` (`expired`, `proxima-primitives/src/pipe/resilience/deadline.rs:31`), which read no clock themselves. Run: `cargo run --example deadline` (`examples/deadline/main.rs:20`).
+
+### 2. Retry
+
+tower, a `Policy` that retries errors up to a count, then `ServiceBuilder::retry(policy)` (`pub fn retry<P>`, `tower-0.5.3/src/builder/mod.rs:249`):
+
+```rust
+use tower::retry::Policy;
+use std::future;
+
+type Req = String;
+type Res = String;
+
+struct Attempts(usize);
+
+impl<E> Policy<Req, Res, E> for Attempts {
+    type Future = future::Ready<()>;
+
+    fn retry(&mut self, req: &mut Req, result: &mut Result<Res, E>) -> Option<Self::Future> {
+        match result {
+            Ok(_) => {
+                // Treat all `Response`s as success,
+                // so don't retry...
+                None
+            },
+            Err(_) => {
+                // Treat all errors as failures...
+                // But we limit the number of attempts...
+                if self.0 > 0 {
+                    // Try again!
+                    self.0 -= 1;
+                    Some(future::ready(()))
+                } else {
+                    // Used all our attempts, no retry...
+                    None
+                }
+            }
+        }
+    }
+
+    fn clone_request(&mut self, req: &Req) -> Option<Req> {
+        Some(req.clone())
+    }
+}
+```
+
+Source: tower `Policy` (`tower-0.5.3/src/retry/policy.rs:8-44`).
+
+proxima separates the decision from the loop. `RetryController` holds the rules, the backoff and the attempt cap, and `Retry` wraps a pipe and retries with backoff driven by a clock you pass in (`Retry`, `examples/any_listener_client_resilience.rs:13-17`). Two types are named `Retry`: this one is `proxima_primitives::pipe::resilience::Retry` (`Retry`, `proxima-primitives/src/pipe/resilience/retry_exec.rs:22`), and an HTTP-oriented `Retry<Inner, Clk>` sits beside it in `proxima_primitives::pipe::retry` (`Retry`, `proxima-primitives/src/pipe/retry.rs:135`). The example wraps a real h2 client and retries a 503 the listener shed. One thing to know: `Retry` takes the plain `Pipe` tier and `H2ClientUpstream` is a `SendPipe`, so the example adds a short bridge, `AsPipe`, local to the file (`AsPipe`, `examples/any_listener_client_resilience.rs:106-116`):
+
+```rust
+use proxima_primitives::pipe::clock::TimeClock;
+use proxima_primitives::pipe::rate_limit::{KeyExtractor, RateLimit, TokenBucketConfig};
+use proxima_primitives::pipe::resilience::{Backoff, Jitter, Retry, RetryController};
+use proxima_primitives::pipe::retry_rules::RetryRules;
+use proxima_primitives::pipe::{Pipe, SendPipe};
+// ...
+struct AsPipe<T>(T);
+
+impl<T: SendPipe> Pipe for AsPipe<T> {
+    type In = T::In;
+    type Out = T::Out;
+    type Err = T::Err;
+
+    fn call(&self, input: Self::In) -> impl Future<Output = Result<Self::Out, Self::Err>> {
+        self.0.call(input)
+    }
+}
+// ...
+    let resilient = Retry::new(
+        AsPipe(client),
+        RetryController {
+            rules: RetryRules::default(), // 502/503/504 + real transport errors
+            backoff: Backoff::Exponential {
+                initial: Duration::from_millis(80),
+                factor: 2,
+                max: Duration::from_millis(400),
+            },
+            jitter: Jitter::None,
+            max_attempts: 5,
+            deadline: None,
+        },
+        TimeClock,
+        7,
+    );
+```
+
+Source: `TimeClock` (`examples/any_listener_client_resilience.rs:63-199`). Run: `cargo run --example any_listener_client_resilience --features http1-native` (`examples/any_listener_client_resilience.rs:47`).
+
+The default rules retry 502, 503 and 504 and real transport errors (`examples/any_listener_client_resilience.rs:187`). Nothing is retried on a 200 (`examples/any_listener_client_resilience.rs:216-218`). A no-I/O version that shows each decision, `Done`, `Retry { after }` and `Exhausted`, with no clock and no sleep, is `examples/retry/main.rs`; run it with `cargo run --example retry`.
+
+### 3. Rate limit
+
+tower, rate limiting as one layer in a builder:
+
+```rust
+ServiceBuilder::new()
+    .buffer(5)
+    .concurrency_limit(5)
+    .rate_limit(5, Duration::from_secs(1))
+    .service(svc);
+```
+
+Source: tower `ServiceBuilder` (`tower-0.5.3/src/builder/mod.rs:95-99`).
+
+proxima's `RateLimit` is a keyed token bucket. The key picks the bucket: `ConstantKey` is one global bucket, other `KeyExtractor` values key it per caller. The bucket is refilled by an injected clock; `refill_per_sec: 0` below makes the example count calls and nothing else:
+
+```rust
+#[piped(send, name = Backend)]
+async fn respond_ok(
+    _request: Request<bytes::Bytes>,
+) -> Result<Response<bytes::Bytes>, ProximaError> {
+    Ok(Response::ok("ok"))
+}
+// ...
+    let stack = RateLimit::new(
+        Backend,
+        TokenBucketConfig {
+            capacity: 2,
+            refill_per_sec: 0,
+        },
+        KeyExtractor::ConstantKey("global".into()),
+    );
+```
+
+Source: `piped` (`examples/rate_limit/main.rs:83-103`). Run: `cargo run --example rate_limit` (`examples/rate_limit/main.rs:23`). The third call returns a 429 with a `retry-after` header (`examples/rate_limit/main.rs:112-123`): the limiter answers itself and does not call the inner pipe. A tower `RateLimit` instead returns `Pending` from `poll_ready` while it is limited, so the caller waits (`poll_ready`, `tower-0.5.3/src/limit/rate/service.rs:71-78`).
+
+### 4. map_request
+
+tower:
+
+```rust
+let svc = ServiceBuilder::new()
+     // Add a middleware that adds 1 to each request
+    .map_request(|request: usize| request + 1)
+    .service(svc);
+
+let response = svc.oneshot(1).await?;
+```
+
+Source: tower `map_request` (`tower-0.5.3/src/builder/mod.rs:352-357`).
+
+proxima: `and_then` runs the first pipe, then feeds its output to the second. A request mapper is the first pipe and the service is the second. `pipe!` lifts a closure into a pipe at the spot you write it:
+
+```rust
+async fn and_then_demo() {
+    let increment = pipe!(|input: u64| -> Result<u64, Infallible> { Ok(input + 1) });
+    let double = pipe!(|input: u64| -> Result<u64, Infallible> { Ok(input * 2) });
+    let chain = increment.and_then(double);
+    let out = Pipe::call(&chain, 5).await.expect("infallible");
+    assert_eq!(out, 12);
+    println!("and_then: 5 -> increment -> double -> {out}");
+}
+```
+
+Source: `and_then_demo` (`examples/pipe_ergonomics/main.rs:32-39`). Run: `cargo run --example pipe_ergonomics` (`examples/pipe_ergonomics/main.rs:8`).
+
+### 5. A stack: ServiceBuilder
+
+tower, layers added first see the request first (`tower-0.5.3/src/builder/mod.rs:26-28`):
+
+```rust
+ServiceBuilder::new()
+    .concurrency_limit(10)
+    .buffer(100)
+    .service(svc)
+```
+
+Source: tower `ServiceBuilder` (`tower-0.5.3/src/builder/mod.rs:56-59`).
+
+proxima: the outermost wrapper is the one you construct last, with the next one inside it. This gateway reads outside in as `Auth`, then `RoutingPipe`, then a `RateLimit` around a forwarding pipe:
+
+```rust
+    let api_forward: PipeHandle = into_handle(RateLimit::with_clock(
+        ForwardPipe { client: api_client },
+        TokenBucketConfig {
+            capacity: RATE_LIMIT_CAPACITY,
+            refill_per_sec: 0,
+        },
+        KeyExtractor::ConstantKey("api-upstream".into()),
+        RateLimitCaps::default(),
+        clock.clone(),
+    ));
+// ...
+    let routed = RoutingPipe::new("gateway-router")
+        .route("/api/{*rest}", api_forward)
+        .fallback(web_forward);
+
+    // wraps the router, so a rejected request never reaches routing or the
+    // rate limit at all — the same short-circuit `filter` demonstrated.
+    let gateway_pipe = Auth {
+        inner: into_handle(routed),
+        header: "authorization".to_string(),
+        allow: BTreeSet::from([VALID_TOKEN.to_string()]),
+        realm: Arc::from(b"gateway".as_slice()),
+        on_unauthorized_status: 401,
+        strip_prefix: Some("Bearer ".to_string()),
+    };
+```
+
+Source: `api_forward` (`examples/gateway/main.rs:78-116`). Run: `cargo run --example gateway --features http1-native`. The header says plain `cargo run --example gateway` (`examples/gateway/main.rs:15`); the manifest entry requires `http1-native` (`./Cargo.toml:1998-2000`). A request `Auth` rejects never reaches routing or the rate limit (`examples/gateway/main.rs:107-108`).
+
+A stack can also be ordered from config: `apply_middleware_stack` applies rate limit, then transform, then retry, then each `[[middleware]]` entry in order (`outer-to-inner`, `src/load.rs:1075-1077`).
+
+### 6. filter and fanout
+
+tower's `ServiceBuilder::filter(predicate)` rejects a request before the inner service sees it (`pub fn filter<P>`, `tower-0.5.3/src/builder/mod.rs:280`). tower 0.5.3 ships no code example for it; its module doc is prose (`tower-0.5.3/src/filter/mod.rs:1-8`). proxima's version, a predicate pipe that runs first and either admits or rejects:
+
+```rust
+// ---- 3. filter! + PipeExt::filter gates an inner pipe ----
+#[derive(Debug, PartialEq, Eq)]
+struct Odd;
+
+async fn filter_demo() {
+    let reject_odd = filter!(|input: u64| -> Result<u64, Odd> {
+        if input.is_multiple_of(2) {
+            Ok(input)
+        } else {
+            Err(Odd)
+        }
+    });
+    let double = pipe!(|input: u64| -> Result<u64, Odd> { Ok(input * 2) });
+    let gated = double.filter(reject_odd);
+
+    let admitted = Pipe::call(&gated, 4).await.expect("4 is even");
+    assert_eq!(admitted, 8);
+    let rejected = Pipe::call(&gated, 3).await.expect_err("3 is odd");
+    assert_eq!(rejected, Odd);
+    println!("filter! : 4 -> {admitted}, 3 -> rejected({rejected:?})");
+}
+```
+
+Source: `Odd` (`examples/pipe_ergonomics/main.rs:41-61`). Run: `cargo run --example pipe_ergonomics`.
+
+`fanout!` sends one input to every arm. The example's arms print what they saw (`examples/pipe_ergonomics/main.rs:63-76`). This page does not claim a tower equivalent.
+
+### What proxima adds and lacks for these jobs
+
+Lacks, in the order it hurts:
+
+- **No `Layer` and no `ServiceBuilder`.** A stack is nested values, and the order is the nesting. The only flat list of middleware is the config route in job 5.
+- **No `Timeout` pipe.** Only the future-level `proxima::time::timeout` and the `Deadline` value above (`grep -rnE 'struct (Timeout)' proxima-primitives/src proxima-patterns/src` finds none).
+- **No `poll_ready`.** Backpressure is separate gate pipes (`Demand`, `CreditGate`, `BoundedQueue`); see the Answer table below. tower's rate limit and concurrency limit apply backpressure through `poll_ready` (`poll_ready`, `tower-0.5.3/src/limit/concurrency/service.rs:64`); proxima's `RateLimit` rejects with a 429 instead.
+- **No `Buffer` and no p2c balancer.** The Answer table below has the greps.
+- **`SendPipe` to `Pipe` needs a bridge.** `Retry` and `RateLimit` bound on the plain `Pipe` tier, and an I/O client is `SendPipe`-only; the example writes `AsPipe` for it (`examples/any_listener_client_resilience.rs:18-26`). A second answer is `Arc<Inner>`, which is `SendPipe + Clone` for the `RateLimit` case (`examples/any_listener_client_resilience.rs:124-127`).
+
+Adds:
+
+- **Time is injected.** `Retry`, `RateLimit` and `Deadline` read a `Clock` you pass in, so a test advances a `FakeClock` instead of sleeping (`FakeClock`, `examples/rate_limit/main.rs:162-173`; `FakeClock`, `examples/deadline/main.rs:38-65`). tower's timeout sleeps on tokio's clock (`tower-0.5.3/src/timeout/mod.rs:66`) and its rate limit does too (`tower-0.5.3/src/limit/rate/service.rs:43`).
+- **The retry decision is a pure function.** `RetryController::on_outcome` returns `Done`, `Retry { after }` or `Exhausted` with no I/O (`on_outcome`, `examples/retry/main.rs:130-137`).
+- **The rate is config.** `RateLimitConfig::builder()` builds the same limiter from data (`RateLimitConfig`, `examples/rate_limit/main.rs:129-152`).
+- **The same wrapper wraps a server handler, a client and a forwarder.** `RateLimit` wraps a handler in `rate_limit`, an `H2ClientUpstream` in `any_listener_client_resilience`, and a `Client` forwarder in `gateway`.
+
+
 ## Answer table
 
 | question | proxima | tower 0.5.3 |
