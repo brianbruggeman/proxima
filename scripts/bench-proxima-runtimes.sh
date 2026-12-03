@@ -14,7 +14,13 @@ cd "$crate_dir"
 
 PLATFORM="$(detect_platform)"
 
-FEATURES="runtime-tokio,runtime-prime-full,http1,http2,tcp,tls,prime-tokio-compat"
+# union of the required-features of the four root [[bench]] entries run with it
+# (Cargo.toml: h2_runtime_swap:1388, bench_runtime_compat:1261,
+# bench_spawn_burst:1246, bench_runtime_swap:1241), plus tls and the
+# prime-tokio-compat arms bench_runtime_compat cfg-gates on
+FEATURES="runtime-tokio,runtime-prime-full,runtime-prime-executor,runtime-prime-inbox-alloc,runtime-prime-reactor,runtime-prime-bgpool,http1,http2,http-hyper,tcp,tls,prime-tokio-compat"
+# h3_runtime_swap (Cargo.toml:1430) requires exactly these
+H3_FEATURES="http3,runtime-tokio,http3-quinn-compat"
 RESULTS="benches/RESULTS_bench-proxima-runtimes_${PLATFORM}.md"
 LOGS_DIR="/tmp/bench-proxima-runtimes-logs"
 mkdir -p "$LOGS_DIR"
@@ -45,7 +51,7 @@ run_bench_logged "bench_runtime_swap" "${LOGS_DIR}/bench_runtime_swap.log" \
 
 printf -- '--- h3_runtime_swap ---\n'
 run_bench_logged "h3_runtime_swap" "${LOGS_DIR}/h3_runtime_swap.log" \
-    cargo bench --no-default-features --features "$FEATURES" --bench h3_runtime_swap
+    cargo bench --no-default-features --features "$H3_FEATURES" --bench h3_runtime_swap
 
 # ---------------------------------------------------------------------------
 # parse criterion estimates.json via jq
