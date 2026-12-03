@@ -87,13 +87,13 @@ cargo nextest run -p proxima-autograd \
 
 ```text
 real_mnist_training: 250 batches/epoch x 4 epochs, batch=32, train_examples=8000
-real_mnist_training loss curve: first-epoch-avg=0.4619 last-epoch-avg=0.1352 wall_clock=108.479117375s
-real_mnist_training test accuracy: 0.9180 (918/1000 images), total wall_clock=109.199250708s
+real_mnist_training loss curve: first-epoch-avg=<loss> last-epoch-avg=<loss> wall_clock=<seconds>
+real_mnist_training test accuracy: <accuracy> (<correct>/1000 images), total wall_clock=<seconds>
 ```
 
 nextest rather than `cargo val` because the numbers print on stderr and `cargo val` cannot pass `--no-capture`. It is the same test `cargo val -p proxima-autograd` runs.
 
-918 of 1000 held-out images came out right, and the loss curve is the one above; the 109 seconds is a debug build and is not a claim about speed.
+The test passes only if the loss stays finite, the last epoch's average loss is under half the first epoch's (`proxima-autograd/tests/real_mnist_training.rs:548-551`), and at least 90% of the 1000 held-out images come out right (`:654-657`). The wall clock is a debug build and is not a claim about speed. A recorded result, with its date, machine and commit, belongs on [omega-vs-pytorch](../proxima-vs-x/omega-vs-pytorch.md) or [omega-vs-burn](../proxima-vs-x/omega-vs-burn.md), not here.
 
 The dataset is a host-local path constant (`real_mnist_training.rs:65`); the test skips rather than fails when the files are absent, which is why a green run also means the data was there.
 
