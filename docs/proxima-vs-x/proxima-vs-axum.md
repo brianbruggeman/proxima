@@ -15,6 +15,506 @@ Default features give axum h1 only: `default` lists `http1`, `tokio`, not
 arm is h1. No axum arm exists for h2 or h3: `bench_server_h2` and
 `bench_server_h3` serve proxima only (`tools/rekt/Cargo.toml:93-95,101-103`).
 
+## Use it
+
+You know axum. This section does each job you use it for with proxima, axum's own doc example first and proxima's code second. Every proxima block is copied from an in-tree example, test or library file, and the citation under it gives the file and lines. `// ...` marks lines left out. axum's doc examples have their `//!` and `///` prefixes removed and nothing else changed.
+
+Two facts shape every block:
+
+- A proxima handler takes the whole request and returns the whole response: `async fn(Request<Bytes>) -> Result<Response<Bytes>, ProximaError>`. There are no extractors. The first gap below says what that costs.
+- The default feature set does not register the `"http"` listener the `App` examples bind. `hello` lists `http1-native` under `required-features` "rather than relying on default" (`./Cargo.toml:1672-1680`), so the `cargo run` lines below pass it.
+
+### 1. Hello world
+
+axum:
+
+```rust
+use axum::{
+    routing::get,
+    Router,
+};
+
+#[tokio::main]
+async fn main() {
+    // build our application with a single route
+    let app = Router::new().route("/", get(|| async { "Hello, World!" }));
+
+    // run our app with hyper, listening globally on port 3000
+    let listener = tokio::net::TcpListener::bind("0.0.0.0:3000").await.unwrap();
+    axum::serve(listener, app).await.unwrap();
+}
+```
+
+Source: axum `routing::get` (`axum-0.8.9/src/lib.rs:28-41`).
+
+proxima:
+
+```rust
+use std::net::{Ipv4Addr, SocketAddr};
+
+use bytes::Bytes;
+use proxima::{App, ProximaError, Request, Response, RunConfig};
+// ...
+#[proxima::instrument]
+async fn hello(_request: Request<Bytes>) -> Result<Response<Bytes>, ProximaError> {
+    Ok(Response::ok("hello, proxima\n"))
+}
+
+#[proxima::main]
+async fn main() -> Result<(), ProximaError> {
+    let bind = SocketAddr::from((Ipv4Addr::LOCALHOST, 8080));
+
+    let app = App::new()?;
+    app.mount("/", hello)?;
+
+    // `serve` spawns the listener and returns once it is actually accepting —
+    // no polling, no sleeping, no discovering ECONNREFUSED the hard way.
+    let server = app.serve(RunConfig::http(bind)).await?;
+    println!("listening on http://{bind}");
+
+    // serve until SIGINT/SIGTERM, then stop accepting and let in-flight
+    // requests finish. This is the whole shutdown story — no ceremony.
+    server.run_until_signal().await;
+    Ok(())
+}
+```
+
+Source: `SocketAddr` (`examples/hello/main.rs:26-60`). Run: `cargo run --example hello --features http1-native` (`examples/hello/main.rs:6`), then `curl http://127.0.0.1:8080/` from another shell (`examples/hello/main.rs:8`).
+
+`#[proxima::main]` boots the runtime that axum gets from `#[tokio::main]`. `#[proxima::instrument]` is optional: it wraps the handler in a span (`examples/hello/main.rs:34-38`).
+
+### 2. Routes, path parameters and query strings
+
+axum, two routes with a method each (`get(..).post(..)`):
+
+```rust
+use axum::{Router, routing::get};
+
+// our router
+let app = Router::new()
+    .route("/", get(root))
+    .route("/foo", get(get_foo).post(post_foo))
+    .route("/foo/bar", get(foo_bar));
+```
+
+Source: axum `Router` (`axum-0.8.9/src/lib.rs:52-58`).
+
+axum, the extractors that read the path and the query string:
+
+```rust
+use axum::extract::{Path, Query, Json};
+use std::collections::HashMap;
+
+// `Path` gives you the path parameters and deserializes them.
+async fn path(Path(user_id): Path<u32>) {}
+
+// `Query` gives you the query parameters and deserializes them.
+async fn query(Query(params): Query<HashMap<String, String>>) {}
+```
+
+Source: axum `Path` (`axum-0.8.9/src/lib.rs:82-89`).
+
+proxima routes by pattern and method. The `{id}` in `/items/{id}` lands in `request.context.path_params`, a map of strings you parse yourself:
+
+```rust
+fn item_id(request: &Request<Bytes>) -> Option<u64> {
+    request
+        .context
+        .path_params
+        .get("id")
+        .and_then(|raw| raw.parse().ok())
+}
+// ...
+struct ReadItem {
+    store: Store,
+}
+
+impl SendPipe for ReadItem {
+    type In = Request<Bytes>;
+    type Out = Response<Bytes>;
+    type Err = ProximaError;
+
+    fn call(
+        &self,
+        request: Request<Bytes>,
+    ) -> impl Future<Output = Result<Response<Bytes>, ProximaError>> + Send {
+        let store = self.store.clone();
+        async move {
+            let Some(resource_id) = item_id(&request) else {
+                return Ok(Response::not_found());
+            };
+            match store.lock_items().get(&resource_id) {
+                Some(value) => Ok(Response::ok(value.clone())),
+                None => Ok(Response::not_found()),
+            }
+        }
+    }
+}
+// ...
+    let read_item: PipeHandle = into_handle(ReadItem {
+        store: store.clone(),
+    });
+    app.mount_with_methods(
+        "/items/{id}",
+        read_item,
+        MethodFilter::only(["GET".to_string()]),
+    )?;
+```
+
+Source: `item_id` (`examples/crud/main.rs:56-198`). The handler is `ReadItem` (`examples/crud/main.rs:93-117`) and the route is `read_item` (`examples/crud/main.rs:191-198`). Run: `cargo run --example crud` (`examples/crud/main.rs:11`). It serves on 127.0.0.1:8080, drives all four verbs against itself, then shuts down.
+
+The query string is `request.query`, a header-style list read with `get_str`:
+
+```rust
+async fn handle_list(
+    plane: DynPipelineControlPlane,
+    request: Request<Bytes>,
+) -> Result<Response<Bytes>, ProximaError> {
+    let filter = ListFilter {
+        name: request.query.get_str("name").map(str::to_string),
+        spec_hash_hex: request.query.get_str("spec_hash_hex").map(str::to_string),
+    };
+    let summaries = plane.list(filter).await?;
+    json_response(200, &summaries)
+}
+```
+
+Source: `handle_list` (`src/pipelines/http_routes.rs:141-151`). No example under `examples/` shows query reading on its own, so this is library code, compiled only with feature `tokio` (`src/lib.rs:264-265`). Its test sets a query with `query_param("q", "named")` (`query_param`, `src/pipelines/http_routes.rs:471-473`). Run: `cargo test -p proxima-lib --lib --features tokio resolve_by_name_returns_canonical_id`.
+
+### 3. JSON in, JSON out
+
+axum:
+
+```rust
+async fn create_user(
+    // this argument tells axum to parse the request body
+    // as JSON into a `CreateUser` type
+    Json(payload): Json<CreateUser>,
+) -> (StatusCode, Json<User>) {
+    // insert your application logic here
+    let user = User {
+        id: 1337,
+        username: payload.username,
+    };
+
+    // this will be converted into a JSON response
+    // with a status code of `201 Created`
+    (StatusCode::CREATED, Json(user))
+}
+
+// the input to our `create_user` handler
+#[derive(Deserialize)]
+struct CreateUser {
+    username: String,
+}
+
+// the output to our `create_user` handler
+#[derive(Serialize)]
+struct User {
+    id: u64,
+    username: String,
+}
+```
+
+Source: axum `create_user` (`axum-0.8.9/README.md:58-85`).
+
+proxima has no `Json<T>`. Read the body, run serde yourself, set the content type yourself:
+
+```rust
+    let (_meta, body_bytes) = request.body_bytes().await?;
+// ...
+    let spec: PipelineSpec = if content_type.contains("application/json") {
+        serde_json::from_slice(&body_bytes)
+            .map_err(|err| ProximaError::Config(format!("submit body (json): {err}")))?
+// ...
+    let submission: PipelineSubmission = plane.submit(spec).await?;
+    json_response(201, &submission)
+// ...
+fn json_response<T: Serialize>(status: u16, value: &T) -> Result<Response<Bytes>, ProximaError> {
+    let bytes = serde_json::to_vec(value)
+        .map_err(|err| ProximaError::Encode(format!("pipeline control plane json: {err}")))?;
+    Ok(Response::new(status)
+        .with_header("content-type", "application/json")
+        .with_body(Bytes::from(bytes)))
+}
+```
+
+Source: `body_bytes` (`src/pipelines/http_routes.rs:123-307`); the last six lines are `json_response` (`src/pipelines/http_routes.rs:301-307`). Same status as above: library code behind feature `tokio`, no stand-alone example. The runnable shape with a real model behind it is `serde_json::from_slice(&body)` at `examples/openai_serve_gguf.rs:231-233` and `serde_json::to_vec(&body)` at `examples/openai_serve_gguf.rs:285-290`; it needs a GGUF checkpoint as argument (`argv[1]`, `examples/openai_serve_gguf.rs:298`).
+
+### 4. Shared state
+
+axum:
+
+```rust
+use axum::{
+    extract::State,
+    routing::get,
+    Router,
+};
+use std::sync::Arc;
+
+struct AppState {
+    // ...
+}
+
+let shared_state = Arc::new(AppState { /* ... */ });
+
+let app = Router::new()
+    .route("/", get(handler))
+    .with_state(shared_state);
+
+async fn handler(
+    State(state): State<Arc<AppState>>,
+) {
+    // ...
+}
+```
+
+Source: axum `State` (`axum-0.8.9/src/lib.rs:161-182`).
+
+proxima has no state extractor. The state is a field of the handler struct, cloned once per mount, so every clone shares the same `Arc`:
+
+```rust
+#[derive(Clone)]
+struct Store {
+    items: Arc<Mutex<BTreeMap<u64, Bytes>>>,
+    next_id: Arc<AtomicU64>,
+}
+// ...
+struct CreateItem {
+    store: Store,
+}
+
+impl SendPipe for CreateItem {
+    type In = Request<Bytes>;
+    type Out = Response<Bytes>;
+    type Err = ProximaError;
+
+    fn call(
+        &self,
+        request: Request<Bytes>,
+    ) -> impl Future<Output = Result<Response<Bytes>, ProximaError>> + Send {
+        let store = self.store.clone();
+        async move {
+            let (_, body) = request.body_bytes().await?;
+            let new_id = store.next_id.fetch_add(1, Ordering::Relaxed);
+            store.lock_items().insert(new_id, body.clone());
+            Ok(Response::new(201)
+                .with_header("location", format!("/items/{new_id}"))
+                .with_body(body))
+        }
+    }
+}
+```
+
+Source: `Store` (`examples/crud/main.rs:35-89`); the handler that uses it is `CreateItem` (`examples/crud/main.rs:66-89`). Run: `cargo run --example crud`. The comment at `examples/crud/main.rs:32-34` gives the reason: the router clones a pipe once per mount, and `Arc` makes the clones share state.
+
+### 5. Middleware
+
+axum, a function middleware applied with `route_layer`:
+
+```rust
+async fn auth(
+    // run the `HeaderMap` extractor
+    headers: HeaderMap,
+    // you can also add more extractors here but the last
+    // extractor must implement `FromRequest` which
+    // `Request` does
+    request: Request,
+    next: Next,
+) -> Result<Response, StatusCode> {
+    match get_token(&headers) {
+        Some(token) if token_is_valid(token) => {
+            let response = next.run(request).await;
+            Ok(response)
+        }
+        _ => {
+            Err(StatusCode::UNAUTHORIZED)
+        }
+    }
+}
+// ...
+let app = Router::new()
+    .route("/", get(|| async { /* ... */ }))
+    .route_layer(middleware::from_fn(auth));
+```
+
+Source: axum `auth` (`axum-0.8.9/src/middleware/from_fn.rs:76-108`).
+
+proxima has no `Layer`. A middleware is a pipe that owns the pipe it wraps, and nesting the structs is the stack. Outside in: `Auth` wraps the router, the router picks a `RateLimit`-wrapped forwarder:
+
+```rust
+    let api_client = Client::http(format!("http://{origin_api_bind}"))?;
+    let api_forward: PipeHandle = into_handle(RateLimit::with_clock(
+        ForwardPipe { client: api_client },
+        TokenBucketConfig {
+            capacity: RATE_LIMIT_CAPACITY,
+            refill_per_sec: 0,
+        },
+        KeyExtractor::ConstantKey("api-upstream".into()),
+        RateLimitCaps::default(),
+        clock.clone(),
+    ));
+// ...
+    let routed = RoutingPipe::new("gateway-router")
+        .route("/api/{*rest}", api_forward)
+        .fallback(web_forward);
+
+    // wraps the router, so a rejected request never reaches routing or the
+    // rate limit at all — the same short-circuit `filter` demonstrated.
+    let gateway_pipe = Auth {
+        inner: into_handle(routed),
+        header: "authorization".to_string(),
+        allow: BTreeSet::from([VALID_TOKEN.to_string()]),
+        realm: Arc::from(b"gateway".as_slice()),
+        on_unauthorized_status: 401,
+        strip_prefix: Some("Bearer ".to_string()),
+    };
+// ...
+    gateway_app.mount("/{*rest}", into_handle(gateway_pipe))?;
+```
+
+Source: `RateLimit` (`examples/gateway/main.rs:77-128`). Run: `cargo run --example gateway --features http1-native`. The example's own header says plain `cargo run --example gateway` (`examples/gateway/main.rs:15`), but its manifest entry requires `http1-native` (`./Cargo.toml:1998-2000`). A request rejected by `Auth` never reaches the router (`examples/gateway/main.rs:107-108`).
+
+### 6. Serving on a bound listener
+
+axum binds a socket and hands it over:
+
+```rust
+let router = Router::new().route("/", get(|| async { "Hello, World!" }));
+
+let listener = tokio::net::TcpListener::bind("0.0.0.0:3000").await.unwrap();
+axum::serve(listener, router).await.unwrap();
+```
+
+Source: axum `TcpListener` (`axum-0.8.9/src/serve/mod.rs:41-44`).
+
+proxima has two ways to do the same job. `App::build_listener` binds from an address and returns a handle you shut down later (`build_listener`, `src/app.rs:1135`):
+
+```rust
+    let listener = app.build_listener(ListenerSpec::http(bind))?;
+```
+
+Source: `build_listener` (`examples/crud/main.rs:231`). Run: `cargo run --example crud`.
+
+The universal `Listener` binds one port and takes the wire from the connection. `.any()` sniffs each connection's first bytes and routes it to h1 or h2; `.accept("h2")` pins a port to one candidate:
+
+```rust
+    let any_bind = free_loopback_addr()?;
+    let any_server = Listener::builder()
+        .bind(any_bind)
+        .any()
+        .handle(into_handle(ConstantOk))
+        .serve()
+        .await?;
+// ...
+    let pinned_server = Listener::builder()
+        .bind(pinned_bind)
+        .accept("h2")
+        .handle(into_handle(ConstantOk))
+        .serve()
+        .await?;
+```
+
+Source: `Listener::builder` (`examples/any_listener.rs:122-154`). Run: `cargo run --example any_listener --features http1-native` (`examples/any_listener.rs:25`). The handler is the same `ConstantOk` pipe on both ports (`examples/any_listener.rs:43-58`). `.accept(name)` is sugar over `.accepts(&[name])` (`accept`, `src/listener/handle.rs:252`).
+
+TLS is a decorator on the same chain. axum 0.8.9 has no TLS feature (`grep -n -i tls axum-0.8.9/Cargo.toml` finds nothing), so axum users add a TLS crate:
+
+```rust
+    let server_2 = Listener::builder()
+        .bind(bind_2)
+        .tcp()
+        .tls(TlsConfig::self_signed())
+        .handle(into_handle(FixedOk))
+        .serve()
+        .await?;
+```
+
+Source: `Listener::builder` (`examples/sugar_composition.rs:89-95`). Run: `cargo run --example sugar_composition --features "http1-native,tls,http3,kafka-listener,dns-listener"`, as the header of `sugar_composition` gives it (`sugar_composition`, `examples/sugar_composition.rs:21-22`). `TlsConfig::self_signed()` is for tests; `TlsConfig::pem(..)` and `TlsConfig::files(..)` load real certificates (`docs/tutorials/07-sugar-composition.md:114`). The `.tls(..)` method exists only with feature `tls` (`tls`, `src/listener/handle.rs:412-414`) and the feature is defined at `./Cargo.toml:628`.
+
+### 7. Graceful shutdown
+
+axum takes any future and stops accepting when it completes:
+
+```rust
+let listener = tokio::net::TcpListener::bind("0.0.0.0:3000").await.unwrap();
+axum::serve(listener, router)
+    .with_graceful_shutdown(shutdown_signal())
+    .await
+    .unwrap();
+// ...
+async fn shutdown_signal() {
+    // ...
+}
+```
+
+Source: axum `with_graceful_shutdown` (`axum-0.8.9/src/serve/mod.rs:135-144`).
+
+proxima's `app.serve(..)` returns once the listener is accepting, and `run_until_signal` waits for SIGINT or SIGTERM, then stops accepting and lets in-flight requests finish:
+
+```rust
+    let server = app.serve(RunConfig::http(bind)).await?;
+    println!("listening on http://{bind}");
+
+    // serve until SIGINT/SIGTERM, then stop accepting and let in-flight
+    // requests finish. This is the whole shutdown story — no ceremony.
+    server.run_until_signal().await;
+```
+
+Source: `RunConfig::http` (`examples/hello/main.rs:53-58`). Run: `cargo run --example hello --features http1-native`, then ctrl-c (`examples/hello/main.rs:9`).
+
+`run_until_signal` takes no future (`src/server.rs:94`). To stop on your own trigger, await your future and call `server.stop()` (`stop`, `src/server.rs:125`). For a full drain that returns a report, use `run_until_signal_with_drain` (`src/server.rs:109`). Without `Server`, stop a listener and drain every core yourself:
+
+```rust
+    listener.shutdown();
+    let runtime = app
+        .runtime()
+        .ok_or_else(|| ProximaError::Config("app has no runtime installed".into()))?;
+    let report = ShutdownBarrier::new(runtime).broadcast_drop().await;
+    println!(
+        "drained: cores_acked={} hooks_drained={}",
+        report.cores_acked, report.hooks_drained
+    );
+```
+
+Source: `listener.shutdown` (`examples/crud/main.rs:240-248`). Run: `cargo run --example crud`.
+
+### 8. Call it from Rust (axum has no counterpart)
+
+axum ships no client. proxima's `Client` mirrors `Listener`: `Client::http(url)` is the one-liner (`examples/gateway/main.rs:77`), and the builder takes the same axes:
+
+```rust
+    let client = Client::builder()
+        .http(format!("http://{bind_1}"))
+        .tcp()
+        .build()?;
+    let response = client.call("GET", "/").send().await?;
+    assert_eq!(response.status(), 200);
+```
+
+Source: `Client::builder` (`examples/sugar_composition.rs:75-80`). For HTTPS, `Client::builder().https(url).tls().build()?` builds, but that example only builds it and never sends (`examples/sugar_composition.rs:106-122`). Run: `cargo run --example sugar_composition --features "http1-native,tls,http3,kafka-listener,dns-listener"`.
+
+### What proxima adds and lacks for these jobs
+
+Lacks, in the order it hurts:
+
+- **No extractors.** `grep -rn FromRequest src proxima-primitives/src proxima-http/src proxima-listen/src` finds 0 hits, and `grep -rnE 'trait IntoResponse|trait Extractor|struct (Json|Path|State)<' src proxima-primitives/src proxima-http/src` finds none. Every handler parses its own path strings, query pairs and body, and builds its own `Response`. axum's `FromRequestParts` and `FromRequest` are at `axum-core-0.5.6/src/extract/mod.rs:53,79`, and `Query` rejects an unparsable query string with a 400 (`axum-0.8.9/src/extract/query.rs:37-38`).
+- **No tower ecosystem.** axum takes `tower` and `tower-http` layers (`axum-0.8.9/src/lib.rs:9-16`). proxima pipes are not `tower::Service`: see [proxima-vs-tower.md](proxima-vs-tower.md).
+- **No `Router::layer`, `route_layer`, `nest` or `merge`.** `grep -nE 'fn (layer|route_layer|nest|merge)\b' src/app.rs src/app_builder.rs proxima-primitives/src/pipe/routing.rs` finds none. A middleware is a wrapper struct you nest by hand, or a pipe composed with `and_then`. A middleware stack can also be ordered from config: `apply_middleware_stack` applies them outer to inner (`outer-to-inner`, `src/load.rs:1075`).
+- **No stand-alone query or JSON example.** The two jobs above use library code. The missing examples are a `query` example and a `json` example under `examples/`.
+
+Adds:
+
+- **One handler, any wire.** `.any()` serves h1 and h2 on one port from the same handler (`examples/any_listener.rs:3-8`). `.quic()` serves h3 from the same builder (`examples/sugar_composition.rs:127-134`), feature `http3` (`./Cargo.toml:620`, in `default` at `./Cargo.toml:544`).
+- **No tokio in the default build.** `serve-prime` is the default runtime (`./Cargo.toml:531-545`); `hello` is tokio-free end to end (`examples/hello/main.rs:16-19`). axum's `serve` is gated on feature `tokio` (`axum-0.8.9/src/serve/mod.rs:96`).
+- **Built-in TLS on the listener** with `.tls(TlsConfig)` (`tls`, `src/listener/handle.rs:414`), feature `tls` (`./Cargo.toml:628`).
+- **Admission at the listener.** A cap on in-flight requests is a spec key: `.spec("max_in_flight_requests", json!(1))` makes the listener shed with a real 503 (`examples/any_listener_client_resilience.rs:170-176`).
+- **A per-core drain report** from `ShutdownBarrier::broadcast_drop` (`broadcast_drop`, `proxima-primitives/src/sync/shutdown.rs:173`), with `cores_acked` and `hooks_drained` (`examples/crud/main.rs:245-248`).
+- **A client built from the same axes.** See job 8.
+
+What axum does that this page did not show proxima doing: `Router::nest` and `merge` (`axum-0.8.9/src/routing/mod.rs:209,252`) and typed rejections. For websockets and the routing primitives, see the Answer table below.
+
+
 ## Answer table
 
 | question | proxima | axum 0.8.9 |
