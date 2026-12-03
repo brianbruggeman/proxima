@@ -474,3 +474,13 @@ fn onnx_lower_extra_hard_sigmoid_with_alpha_and_beta() {
 fn onnx_lower_extra_hard_sigmoid_defaults_are_a_fifth_and_a_half() {
     assert_activation!("HardSigmoid", Vec::new(), [0.0, 0.3, 0.5, 0.7, 1.0]);
 }
+
+// x * max(0, min(1, x/6 + 0.5))
+#[test]
+fn onnx_lower_extra_hard_swish() {
+    assert_activation!(
+        "HardSwish",
+        Vec::new(),
+        [0.0, -0.333_333_34, 0.0, 0.666_666_7, 2.291_666_7]
+    );
+}

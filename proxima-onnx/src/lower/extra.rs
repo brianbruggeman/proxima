@@ -639,3 +639,17 @@ pub(super) fn lower_hard_sigmoid(
     bind_pointwise(values, node, input, result);
     Ok(())
 }
+
+/// `HardSwish(x) = x * HardSigmoid<alpha = 1/6, beta = 0.5>(x)`.
+pub(super) fn lower_hard_swish(
+    program: &mut Vec<Op>,
+    values: &mut alloc::collections::BTreeMap<String, Value>,
+    node: &NodeProto<'_>,
+) -> Result<(), LowerError> {
+    let input = lookup(values, node, 0)?.clone();
+    let rank = real_rank(&input);
+    let gate = hard_sigmoid_of(program, input.node, 1.0 / 6.0, 0.5, rank);
+    let result = pointwise_pair(program, ScalarOp::Multiply, input.node, gate, rank);
+    bind_pointwise(values, node, input, result);
+    Ok(())
+}
