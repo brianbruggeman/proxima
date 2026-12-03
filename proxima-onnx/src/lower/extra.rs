@@ -685,9 +685,7 @@ pub(super) fn lower_mish(
 ) -> Result<(), LowerError> {
     let input = lookup(values, node, 0)?.clone();
     let rank = real_rank(&input);
-    let exponentiated = pointwise(program, ScalarOp::Exponential, input.node, rank);
-    let shifted = pointwise_constant(program, ScalarOp::Add, exponentiated, 1.0, rank);
-    let softplus = pointwise(program, ScalarOp::Logarithm, shifted, rank);
+    let softplus = softplus_of(program, input.node, rank);
     let gate = pointwise(program, ScalarOp::Tanh, softplus, rank);
     let result = pointwise_pair(program, ScalarOp::Multiply, input.node, gate, rank);
     bind_pointwise(values, node, input, result);
@@ -765,6 +763,25 @@ pub(super) fn lower_selu(
     let negative = pointwise_constant(program, ScalarOp::Multiply, shifted, alpha, rank);
     let selected = pointwise_select(program, gate, input.node, negative, rank);
     let result = pointwise_constant(program, ScalarOp::Multiply, selected, gamma, rank);
+    bind_pointwise(values, node, input, result);
+    Ok(())
+}
+
+fn softplus_of(program: &mut Vec<Op>, source: NodeId, rank: usize) -> NodeId {
+    let exponentiated = pointwise(program, ScalarOp::Exponential, source, rank);
+    let shifted = pointwise_constant(program, ScalarOp::Add, exponentiated, 1.0, rank);
+    pointwise(program, ScalarOp::Logarithm, shifted, rank)
+}
+
+/// `Softplus(x) = ln(exp(x) + 1)`.
+pub(super) fn lower_softplus(
+    program: &mut Vec<Op>,
+    values: &mut alloc::collections::BTreeMap<String, Value>,
+    node: &NodeProto<'_>,
+) -> Result<(), LowerError> {
+    let input = lookup(values, node, 0)?.clone();
+    let rank = real_rank(&input);
+    let result = softplus_of(program, input.node, rank);
     bind_pointwise(values, node, input, result);
     Ok(())
 }

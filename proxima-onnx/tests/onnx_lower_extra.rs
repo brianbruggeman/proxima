@@ -664,3 +664,33 @@ fn onnx_lower_extra_selu_rejects_a_non_finite_gamma() {
         "{outcome:?}"
     );
 }
+
+// node test test_softplus_example: x = [-1, 0, 1]
+// softplus(0) is ln 2, the literal the spec example prints
+#[allow(clippy::approx_constant)]
+#[test]
+fn onnx_lower_extra_softplus_node_example() {
+    assert_activation_on!(
+        "Softplus",
+        Vec::new(),
+        [-1.0, 0.0, 1.0],
+        [0.313_261_7, 0.693_147_2, 1.313_261_7]
+    );
+}
+
+// ln(exp(x) + 1); the allow is for ln 2 at x = 0, the spec example's own literal
+#[allow(clippy::approx_constant)]
+#[test]
+fn onnx_lower_extra_softplus() {
+    assert_activation!(
+        "Softplus",
+        Vec::new(),
+        [
+            0.048_587_35,
+            0.313_261_7,
+            0.693_147_2,
+            1.313_261_7,
+            2.578_889_7
+        ]
+    );
+}
