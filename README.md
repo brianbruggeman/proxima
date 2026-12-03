@@ -52,7 +52,9 @@ to bottom.
   example source (chapters embed the real files, so prose and code never
   drift).
 - **[`docs/proxima-vs-x/`](docs/proxima-vs-x/README.md)** — coming from
-  hyper, axum, reqwest, tower, pingora, h2 or h3? Each page's
+  tokio, hyper, axum, reqwest, tower, pingora, h2, h3, httparse, rayon,
+  flume or crossbeam, tracing, wrk or oha, or the redis, memcache, lapin,
+  rdkafka, rumqttc, hickory-dns and tokio-postgres clients? Each page's
   `Use it` section puts the incumbent's code beside proxima's universal
   `Client`, `Listener` and `App`, copied from compiled in-tree files, then
   compares features and the benches that measure them.
