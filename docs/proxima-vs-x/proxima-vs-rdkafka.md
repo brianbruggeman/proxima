@@ -8,6 +8,158 @@ What hurts first: proxima-kafka speaks API version 0 of four requests and nothin
 
 Dependency grep, run 2026-12-03: `grep -rniE 'rdkafka|lapin|rumqtt|hickory-(resolver|client|server|net)|trust-dns' --include=Cargo.toml --include=Cargo.lock .` (excluding `.wt/`, `target/`, `.claude/`) matches nothing. The codec crates are different: `kafka-protocol` 0.17.0 is a dev-dependency of `proxima-protocols` (`proxima-protocols/Cargo.toml:367`, pin `./Cargo.toml:188`, `./Cargo.lock:2719-2720`), and its registry copy exists. It is a wire crate, not a client.
 
+## Use it
+
+Three jobs people use rdkafka for: produce a message, consume messages, and serve or share a connection. The second has no compiled proxima source and is a named gap. Each job shows proxima's universal front door first (the `Client` or the `Listener`), then the protocol crate's own API, then a Run line and what proxima adds or lacks. Read the "what hurts first" paragraph above before swapping: proxima-kafka speaks v0 of four requests and is not an rdkafka replacement.
+
+How to read the blocks. Proxima blocks are copied from the cited lines of files compiled in this repo; leading indentation and `///` doc-comment markers are stripped and `// ...` marks lines left out, nothing else is changed. No cargo ran for this page, so none of the commands below was run here; each is the command the file documents, or the `required-features` of its manifest entry.
+
+No rdkafka code appears on this page. rdkafka is not in `./Cargo.lock` or the cargo registry copy (the grep is above; `grep -n -E '^name = "rdkafka"$' Cargo.lock` returned no line again, 2026-12-03), so there is no locked copy to quote, and a snippet written from memory is a claim nothing here can check. The incumbent side of every job below is "upstream docs, not verified here".
+
+### The two front doors
+
+proxima has one client and one listener for every protocol. `Client::builder` (`src/client/handle.rs:168`) starts a client, and a method from `ClientProtocolExt` (`src/client/protocol.rs:23`) names the protocol and the dial target as a DSN, a connection string such as `kafka://broker[:port]`. `build()` is lazy, so no socket opens until the first `send()` (`src/client/protocol.rs:19-22`). `Client::call` (`src/client/handle.rs:189`) takes a verb and a path and returns a request builder; `send()` runs it.
+
+```rust
+use proxima::{Client, ClientProtocolExt};
+
+let client = Client::builder().kafka("kafka://localhost:9092").build()?;
+```
+
+Source: `client` (`src/client/protocol.rs:61-63`), a doctest that opens no socket. Run: `cargo test -p proxima-lib --doc --features kafka-client`, which runs every doctest that feature set enables (the method is gated on `kafka-client`, `src/client/protocol.rs:66-68`).
+
+The listener side is `Listener::builder()`. `.any()` (`src/listener/handle.rs:232`) accepts every registered protocol on one port, and `.accept(name)` (`src/listener/handle.rs:252`) accepts exactly one. `.kafka(handler)` is sugar over the same mechanism: it hands a typed handler to `ListenerBuilder::protocol` (`src/listener/handle.rs:278`), as the module doc says (`src/listener/protocol.rs:6-9`). The builder still wants an HTTP `.handle(pipe)` (`src/listener/handle.rs:225-226`).
+
+### Produce a message
+
+Through the `Client` the verb names the operation, one of `PRODUCE`, `FETCH` or `METADATA` (`proxima-kafka/src/client/pipe.rs:8-9`), and the body is the same binary encoding the real wire uses, built by `RequestBody::encode` (`proxima-kafka/src/client/pipe.rs:10-11`). The caller encodes the request and decodes the reply with `decode_response`; there is no typed `produce` on the `Client` itself.
+
+```rust
+let client = Client::builder().kafka(format!("kafka://{bind}")).build()?;
+let request = RequestBody::Produce(ProduceRequest {
+    acks: 1,
+    timeout_ms: 100,
+    topics: vec![ProduceTopicData {
+        topic: "orders".to_string(),
+        partitions: vec![ProducePartitionData {
+            partition: 0,
+            record_set: bytes::Bytes::new(),
+        }],
+    }],
+});
+let response = client
+    .call("PRODUCE", "")
+    .body(request.encode())
+    .send()
+    .await?;
+let body = response.bytes().await?;
+let decoded = decode_response(ApiKey::Produce.to_i16(), &body)
+    .map_err(|error| ProximaError::Decode(format!("kafka decode: {error}")))?;
+let ResponseBody::Produce(produce_response) = decoded else {
+    return Err(ProximaError::Upstream("expected a Produce reply".into()));
+};
+```
+
+Source: `client` (`examples/protocol_fleet.rs:238-260`). `record_set` is empty here; the facade carries record sets as an opaque blob and never parses them (`proxima-kafka/src/lib.rs:47-53`). `bind` is a loopback address the example's own proxima listener serves, so the produce goes from proxima's client to a proxima handler, not to a Kafka broker.
+
+Run: `cargo run -p proxima-lib --example protocol_fleet --features "http1-native,memcached-listener,memcached-client,dns-listener,dns-client,kafka-listener,kafka-client,mqtt-listener,mqtt-client,amqp-listener,amqp-client,sync-wrappers"`. The list is the manifest's `required-features` (`./Cargo.toml:1948-1958`). The file header's own Run line (`examples/protocol_fleet.rs:16-17`) omits `sync-wrappers`, so following the header alone leaves a required feature off. The example runs every protocol section in turn, not only Kafka.
+
+The protocol crate's own API is one level down. `KafkaClientUpstream` (`proxima-kafka/src/client/pipe.rs:42`) is the async client `Pipe` that `Client` builds for you, and it has typed `produce` (`proxima-kafka/src/client/pipe.rs:85`) and `fetch` (`proxima-kafka/src/client/pipe.rs:102`) methods that take and return the wire structs. Constructing it by hand takes a transport and a config:
+
+```rust
+use proxima_kafka::{KafkaClientConfig, KafkaClientUpstream};
+use proxima_net::prime::PrimeTcpUpstream;
+
+let addr = "127.0.0.1:9092".parse().expect("valid socket address");
+let transport = PrimeTcpUpstream::new(addr);
+let client = KafkaClientUpstream::new(transport, KafkaClientConfig::default());
+# let _ = client;
+```
+
+Source: `KafkaClientUpstream` (`proxima-kafka/src/client/pipe.rs:62-68`). The `# let _ = client;` line is hidden from rustdoc output and is part of the doctest. It never dials: the TCP connect and the `ApiVersions` handshake run on the first call (`proxima-kafka/src/client/pipe.rs:58-59`). Run: `cargo test -p proxima-kafka --features client --doc`. No compiled file calls the typed `produce` or `fetch`, or the blocking `KafkaClient`: `grep -rn -E 'KafkaClient::' --include='*.rs' .` returns no line (run 2026-12-03).
+
+What proxima adds or lacks for this job:
+
+- Adds: one call shape for every protocol; the verb names and the wire body encoding are the only Kafka-specific parts.
+- Lacks: everything beyond API version 0 of Produce, Fetch, Metadata and ApiVersions, including compression, idempotent producers and transactions (`proxima-kafka/src/lib.rs:47-58`).
+- Lacks: SASL and TLS in the crate itself. `KafkaClientConfig` holds `host`, `port` and `client_id` only (`proxima-kafka/src/client/config.rs:34-52`).
+
+### Consume messages
+
+Gap, no snippet. The `Client` has a `FETCH` verb (`proxima-kafka/src/client/pipe.rs:169`) and `KafkaClientUpstream` has a typed `fetch` (`proxima-kafka/src/client/pipe.rs:102`). No compiled file sends it: `grep -rn -E 'call\("(CONSUME|FETCH|METADATA)"' --include='*.rs' .` returns 0 lines (run 2026-12-03). The nearest compiled thing is a sans-IO test that submits a `FetchRequest` to `ClientSession` and feeds it a reply with a wrong correlation id, which is an error-path test, not a consume (`mismatched_correlation_id_is_a_protocol_error`, `proxima-kafka/src/client/session.rs:390`). Consumer groups and offset commit do not exist (`proxima-kafka/src/lib.rs:57-58`), so a `FETCH` reads one named topic, partition and offset and nothing tracks position for you. Missing example: `call("FETCH", ..)` against the example's own listener, decoding the `FetchResponse`.
+
+### Serve the protocol
+
+rdkafka is a client library, so there is no rdkafka side of this job. proxima can also be the server. A handler is a `SendPipe`, proxima's one async step type: a request type `In` goes in and `Result<Out, Err>` comes out. For Kafka `In` is `RequestBody` and `Out` is `ResponseBody`.
+
+```rust
+struct EchoProduce;
+
+impl SendPipe for EchoProduce {
+    type In = RequestBody;
+    type Out = ResponseBody;
+    type Err = ProximaError;
+
+    async fn call(&self, request: RequestBody) -> Result<ResponseBody, ProximaError> {
+        match request {
+            RequestBody::Produce(_) => Ok(ResponseBody::Produce(ProduceResponse::default())),
+            _ => Err(ProximaError::Upstream("unexpected api".into())),
+        }
+    }
+}
+```
+
+Source: `EchoProduce` (`examples/protocol_fleet.rs:214-227`). Mounting it on the universal listener:
+
+```rust
+let bind = free_loopback_addr()?;
+let server = Listener::builder()
+    .bind(bind)
+    .tcp()
+    .handle(into_handle(NullHttp))
+    .kafka(into_kafka_handle(EchoProduce))
+    .serve()
+    .await?;
+```
+
+Source: `Listener` (`examples/protocol_fleet.rs:229-236`). `NullHttp` answers every HTTP request with 404; it satisfies the `.handle(..)` the builder wants (`examples/protocol_fleet.rs:35-48`). Run: the `protocol_fleet` command above, which serves this listener for the round trip in the previous job.
+
+`.kafka(handler)` carries no config argument (`examples/protocol_fleet.rs:13-14`). To pass a `KafkaServerConfig`, build the protocol candidate yourself and give it to `.any().protocol(..)`, the open universal listener's own door:
+
+```rust
+let built = KafkaServerConfig::builder()
+    .max_message_bytes(4096)
+    .advertised_port(9093)
+    .build();
+```
+
+Source: `built` (`examples/protocol_fleet.rs:400-403`). Then the listener that takes it:
+
+```rust
+let configured =
+    KafkaAnyProtocol::new("kafka", into_kafka_handle(EchoProduce)).with_config(built);
+let server = Listener::builder()
+    .bind(bind)
+    .tcp()
+    .handle(into_handle(NullHttp))
+    .any()
+    .protocol(configured)
+    .serve()
+    .await?;
+```
+
+Source: `configured` (`examples/protocol_fleet.rs:443-452`). The same config also loads from a TOML file, and the example asserts the two are equal (`examples/protocol_fleet.rs:406-418`). Run: the `protocol_fleet` command above; this is its last section.
+
+What proxima adds or lacks for this job:
+
+- Adds: an in-memory broker with a per-topic-partition log and a Fetch long-poll (`proxima-kafka/src/broker.rs:21,93`); this section's handler is an echo, not that broker.
+- Adds: server config is data as well as a builder, per the example's own comparison above.
+- Gap: `.accept("kafka")`. The crate docs say the open listener mounts Kafka through `.accept("kafka")` (`proxima-kafka/src/lib.rs:25-26`), but no compiled file calls it: `grep -rn -E 'accept\("(redis|memcached|amqp|kafka)"\)' --include='*.rs' .` returns only doc comments (9 lines, run 2026-12-03). The compiled paths are `.kafka(handler)` and `.any().protocol(..)`. Missing example: `Listener::builder().accept("kafka")` answering one `ApiVersions`.
+
+### Connection sharing
+
+Gap, no snippet. `KafkaClientUpstream` keeps one cached connection, "pool of one" (`proxima-kafka/src/client/pipe.rs:39-41`). `grep -rn -i pool proxima-kafka/src` returns only that doc line (`proxima-kafka/src/client/pipe.rs:40`, run 2026-12-03). Missing example: N concurrent producers against one `Client`, with a decision on whether a pool is wanted at all.
+
 ## Answer table
 
 Absence claims come from `grep -rniE 'compress|sasl|idempot|transaction|consumer.?group|OffsetCommit|OffsetFetch|JoinGroup|FindCoordinator|InitProducerId|snappy|gzip|lz4|zstd|ListOffsets' proxima-kafka/src`. Re-run 2026-12-03, it returned only `proxima-kafka/src/lib.rs:50,56-58`, doc lines that say those features are unimplemented.
