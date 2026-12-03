@@ -97,10 +97,9 @@ h2_percore_cov="$(read_cov  "h2_runtime_swap_proxima_native" "per_core_runtime")
 h2_prime_cov="$(read_cov    "w5_single_stream_get"           "prime")"
 
 # spawn_burst_1k is the canonical dispatch-cost isolator
-sb_default="$(read_raw_ns "spawn_burst_1k" "tokio_per_core")"
 sb_percore="$(read_raw_ns "spawn_burst_1k" "tokio_per_core")"
 sb_prime="$(read_raw_ns   "spawn_burst_1k" "prime")"
-sb_default_cov="$(read_cov "spawn_burst_1k" "tokio_per_core")"
+sb_percore_cov="$(read_cov "spawn_burst_1k" "tokio_per_core")"
 sb_prime_cov="$(read_cov   "spawn_burst_1k" "prime")"
 
 # ---------------------------------------------------------------------------
@@ -111,9 +110,11 @@ cat > "$RESULTS" <<MARKDOWN
 # bench-proxima-runtimes — ${PLATFORM}
 
 This document captures runtime+channel variance for proxima on h2 warm GET
-and spawn-burst (dispatch-cost isolator). Three arms are compared:
+and spawn-burst (dispatch-cost isolator). The h2 table compares three arms:
 default tokio multi-thread (tokio internal channel), per-core tokio (flume),
-and prime native (prime-inbox-alloc). Run the script again after real
+and prime native (prime-inbox-alloc). The spawn-burst bench has no default
+tokio multi-thread arm, so its table lists per-core tokio and prime only.
+Run the script again after real
 measurements to replace \`pending\` cells.
 
 $(provenance_block)
@@ -130,8 +131,7 @@ $(provenance_block)
 
 | runtime | dispatch channel | ${PLATFORM} (mean) | ${PLATFORM} (CoV) | Linux (mean) | Linux (CoV) | unit |
 |---|---|---|---|---|---|---|
-| default tokio multi-thread | tokio internal | ${sb_default} | ${sb_default_cov} | pending | pending | ns/task |
-| per-core tokio | flume | ${sb_percore} | ${sb_default_cov} | pending | pending | ns/task |
+| per-core tokio | flume | ${sb_percore} | ${sb_percore_cov} | pending | pending | ns/task |
 | prime native | prime-inbox-alloc | ${sb_prime} | ${sb_prime_cov} | pending | pending | ns/task |
 MARKDOWN
 
