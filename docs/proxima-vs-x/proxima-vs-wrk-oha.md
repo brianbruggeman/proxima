@@ -28,6 +28,160 @@ version beside its results.
 Incumbent facts below are marked "upstream docs, not verified here" because no
 source checkout of wrk, oha or h2load is in this tree.
 
+## Use it
+
+Three jobs people use wrk or oha for: drive a fixed number of connections at a server for a fixed time and read requests per second, aim the same load at more than one server, and describe a staged run in a file. wrk and oha are not Rust crates and are not in `./Cargo.lock`, so their side of each job is only the command lines the repo's own scripts already run; no script, source or example in the tree runs oha (`grep -rn -w -i 'oha' tools/rekt/scripts tools/rekt/src tools/rekt/examples scripts` returned no line, run 2026-12-03), so no oha command appears here. The only mentions are in the tournament results file, which lists oha as one of its clients (`tools/rekt/benches/RESULTS_tournament_host-b-linux-x86_64.md:11`) and refers to "`-z`'s window" (`:58`), and which is produced by a harness this page says is not in the tree. proxima's side is the load tool `tools/rekt` (package `proxima-rekt`, binary `rek`, `tools/rekt/Cargo.toml:14-16`), which is built on proxima's own pipes.
+
+How to read the blocks. Proxima blocks are copied from the cited lines of files in this repo, shell scripts included; leading indentation and `///` doc-comment markers are stripped and nothing else is changed. No cargo or shell command ran for this page, so none of the commands below was run here; each is the command the file documents, or the `required-features` of its manifest entry.
+
+### The two front doors
+
+proxima has one client and one listener for every protocol, and the load tool is the first place to check how it uses them. The tool's README says the pipe rekt drives is `proxima::Client` (`tools/rekt/README.md:77-85`). The code says otherwise today: the engine's doc comment records that the staged path "used to drive `proxima::Client`" and now drives the raw h1 pipe, `open_h1` over `H1ClientUpstream`; the comment is `tools/rekt/src/engine.rs:125-132` and `open_h1` is at `tools/rekt/src/engine.rs:749`. `grep -n 'Client::from_value' tools/rekt/src` returns no line (run 2026-12-03), and `git log -S'Client::from_value' -- tools/rekt/src` names the commit that removed it, `1c5db40d895`. So the README paragraph and the "client entry" row of this page's design table describe the earlier shape. What a `Listener` is for here: the target. `bench_target` and `bench_server` are proxima servers, and `bench_server_axum` is an axum server, so the same load tool can aim at an axum server and at proxima; [proxima-vs-axum.md](proxima-vs-axum.md) compares the two servers.
+
+### Closed-loop throughput
+
+wrk's shape is threads, total connections and a duration. The script that races it against rekt runs rekt first, then wrk, then hey, each with the same total connection count:
+
+```sh
+run_arm "rekt" ": " "${REKT_BIN}" "${URL}" "${CONNECTIONS}" "${DURATION}" "${THREADS}"
+
+if command -v wrk >/dev/null 2>&1; then
+  run_arm "wrk -t${THREADS} -c${TOTAL_CONNS}" ":" wrk -t"${THREADS}" -c"${TOTAL_CONNS}" -d"${DURATION}s" "${URL}"
+fi
+
+if command -v hey >/dev/null 2>&1; then
+  run_arm "hey -c${TOTAL_CONNS}" ":" hey -c "${TOTAL_CONNS}" -z "${DURATION}s" "${URL}"
+fi
+```
+
+Source: `run_arm` (`tools/rekt/scripts/bench_vs_wrk.sh:100-108`); `TOTAL_CONNS` is `CONNECTIONS * THREADS` (`tools/rekt/scripts/bench_vs_wrk.sh:26`). The wrk line is `wrk -t<threads> -c<total connections> -d<seconds>s <url>`; the hey line is its own flags. The matrix script's wrk arm adds `--latency` to read p50 and p99:
+
+```sh
+run_wrk() {
+    local url="$1" out="$2"
+    wrk -t"${GEN_THREADS}" -c"${TOTAL_CONNS}" -d"${DURATION}s" --latency "${url}" > "${out}" 2>&1
+```
+
+Source: `run_wrk` (`tools/rekt/scripts/bench_h1_matrix.sh:168-170`). rekt's side of the same job is a thin driver over the engine. `cores` is the analog of wrk's threads, and the connections are per core, so `-c` equals `cores * connections` (`tools/rekt/examples/rekt_load.rs:3-5`):
+
+```rust
+match drive_throughput(&url, connections, cores, Duration::from_secs(seconds)) {
+    Ok(throughput) => {
+        println!("rekt: {} cores x {} conns = {} connections, {}s", cores, connections, (cores * connections), seconds);
+        println!("rekt: {} completed, {} errors", rekt::report::completed(&throughput), rekt::report::failed(&throughput));
+        println!("rekt: Requests/sec: {:.2}", rekt::report::per_sec(&throughput));
+    }
+    Err(error) => {
+        eprintln!("rekt_load: {error}");
+        std::process::exit(1);
+    }
+}
+```
+
+Source: `drive_throughput` (`tools/rekt/examples/rekt_load.rs:32-42`); the arguments are parsed at `tools/rekt/examples/rekt_load.rs:14-31`, in the order url, connections per core, seconds, cores. The function it calls:
+
+```rust
+pub fn drive_throughput(url: &str, connections_per_core: usize, cores: usize, duration: Duration) -> Result<Arc<Metrics>, Error> {
+    let url = url.to_string();
+    drive_throughput_on(move || open_h1(&url, &PayloadSpec::default()), connections_per_core, cores, duration)
+}
+```
+
+Source: `drive_throughput` (`tools/rekt/src/engine.rs:667-670`). Its next function, `drive_throughput_on`, takes any pipe opener instead of a URL (`tools/rekt/src/engine.rs:672-686`), which is how a non-HTTP connection could be driven; no compiled non-HTTP caller is on this page, and none was searched for. Run, from `tools/rekt` with a server already listening: `cargo run --release --features scheduler --example rekt_load -- http://127.0.0.1:8080/ <connections_per_core> <duration_secs> <cores>` (`tools/rekt/Cargo.toml:81-83` for the required feature, usage at `tools/rekt/examples/rekt_load.rs:7-8`). To run all three tools against a server the script builds and starts itself: `cd tools/rekt && scripts/bench_vs_wrk.sh 25 5 1 8080`, whose arguments are `connections_per_thread duration_secs threads port` (`tools/rekt/scripts/bench_vs_wrk.sh:11`); it needs `jq` and `curl` (`tools/rekt/scripts/bench_vs_wrk.sh:17`) and skips an arm whose binary is not on `PATH`.
+
+What proxima adds or lacks for this job:
+
+- Adds: one process that is also the load generator's own harness. The script reports the median and coefficient of variation across `TRIALS` runs and never the last trial (`tools/rekt/scripts/bench_vs_wrk.sh:13-14`).
+- Adds: a throughput run that is a scenario whose stage names no rate (`tools/rekt/src/scenario.rs:538-539`), so the closed-loop test and the staged run share one config.
+- Lacks: an oha arm and an h2load arm. This page's own gaps table lists both.
+- Lacks: per-request latency percentiles in `rekt_load`'s own output, which prints completed, errors and requests per second only (`tools/rekt/examples/rekt_load.rs:34-36`); wrk's `--latency` in the matrix script supplies p50 and p99 for the wrk arm.
+
+### Aim the same load at proxima and axum
+
+The matrix script is the compiled place where axum is the other contestant. It builds both servers and loops over them, running wrk and rekt against each at several core counts:
+
+```sh
+for server in proxima axum; do
+    for cores in ${CORES_LIST}; do
+        port=$((PORT_BASE + cell)); cell=$((cell + 1))
+        url="http://127.0.0.1:${port}/"
+
+        assert_port_free "${port}"
+        "$(server_bin "${server}")" "127.0.0.1:${port}" "${cores}" \
+            > "${WORK_DIR}/${server}-${cores}.log" 2>&1 &
+        SERVER_PID=$!
+```
+
+Source: `server` (`tools/rekt/scripts/bench_h1_matrix.sh:197-205`); the header names the two servers, `examples/bench_server` and `examples/bench_server_axum` (`tools/rekt/scripts/bench_h1_matrix.sh:2-3`), and `server_bin` maps the name to the built binary (`tools/rekt/scripts/bench_h1_matrix.sh:63`). The generator load is fixed across cells, so the server's core count is the only variable (`tools/rekt/scripts/bench_h1_matrix.sh:4-5`). Run: `cd tools/rekt && scripts/bench_h1_matrix.sh 10 3`, as this page's Run it section quotes; the script needs `wrk`, `jq`, `curl` and `lsof` (`tools/rekt/scripts/bench_h1_matrix.sh:12`).
+
+What proxima adds or lacks for this job:
+
+- Adds: both servers behind the same URL shape and the same generators, so the comparison is one script.
+- Lacks: any number on this page. This page's measured table is `rerun pending`.
+
+### Describe a staged run in a file
+
+wrk has flags; the ergonomic tools this page's opening names (k6 and others) have scripts or files. `rek` takes a path to a TOML file, parses it into a `LoadPlan`, runs the engine and prints a report, and its exit status says whether the thresholds passed:
+
+```rust
+let text = std::fs::read_to_string(&path)?;
+let plan = LoadPlan::from_toml(&text)?;
+
+#[cfg(feature = "scheduler")]
+let metrics = rekt::engine::run(&plan)?;
+
+// without `scheduler` there is no engine to drive; the run is a parse check.
+#[cfg(not(feature = "scheduler"))]
+let metrics = rekt::report::store();
+
+let (text, passed) = rekt::report::render(&metrics, &plan);
+print!("{text}");
+Ok(passed)
+```
+
+Source: `LoadPlan` (`tools/rekt/src/main.rs:26-38`); the path is the first argument, defaulting to `rek.toml` (`tools/rekt/src/main.rs:23-25`). Without the `scheduler` feature the run is a parse check only (`tools/rekt/src/main.rs:32-34`). The file format that the compiled test parses is two scenarios with a threshold gate:
+
+```toml
+cores = 2
+connections_per_core = 10
+
+[threshold]
+p99 = "250ms"
+error_rate = "0.1%"
+
+[[scenario]]
+name = "browse"
+url = "http://127.0.0.1:8080/"
+
+[scenario.request]
+method = "GET"
+path = "/"
+
+[[scenario.stage]]
+rate = "100/s"
+duration = "30s"
+
+[[scenario]]
+name = "checkout"
+url = "http://127.0.0.1:9090/"
+
+[scenario.request]
+method = "POST"
+path = "/checkout"
+body = "cart=1"
+
+[[scenario.stage]]
+duration = "10s"
+```
+
+Source: `TWO_SCENARIOS` (`tools/rekt/src/scenario.rs:491-522`), the fixture of the unit test `a_file_carries_more_than_one_scenario` (`tools/rekt/src/scenario.rs:525-534`). Run: `cargo test -p proxima-rekt a_file_carries_more_than_one_scenario`. To run it as a load test, put the TOML in a file and pass the path: `cargo run -p proxima-rekt --features scheduler --bin rek -- <file>` (`tools/rekt/src/main.rs:23-27`, feature gate at `tools/rekt/src/main.rs:29`). That command was not run.
+
+What proxima adds or lacks for this job:
+
+- Adds: stages with a rate and a duration, several scenarios with a connection-share weight, and pass/fail thresholds (`p99`, `error_rate`) in one file (`tools/rekt/src/scenario.rs:74-82`, `:102-109`).
+- Gap, the shipped example file. `tools/rekt/rek.toml` (the file the README's run command names, `tools/rekt/README.md:15`) uses a `[target.client]` table, a top-level `[request]` and a top-level `[[stage]]`. The parser's `LoadPlan` accepts `scenario`, `threshold`, `dump` and the machine knobs and is `deny_unknown_fields` (`tools/rekt/src/scenario.rs:47`, `:74-88`), and a `Scenario` requires a `url` (`tools/rekt/src/scenario.rs:111-112`). By reading, `rek.toml` does not fit that shape; the file was not run, and `git log -1 -- tools/rekt/rek.toml` shows it last changed at the history genesis, before the rebuild in `1c5db40d895`. The fixture above is the compiled form.
+- Drift in a dead file: `tools/rekt/src/plan.rs` documents a `LoadPlan` with `target` and `duration_secs`, but `tools/rekt/src/lib.rs:11-13` does not declare a `plan` module, so that file is not compiled (`grep -n 'mod ' tools/rekt/src/lib.rs` lists `error`, `report`, `scenario`, `engine`, `h2load`, `h3load`).
+
 ## Answer table
 
 | question | rekt | incumbents |
