@@ -4,6 +4,244 @@ Counterpart: prime's bounded MPSC inbox built from per-producer SPSC lanes (`pri
 
 Status: no fresh run is recorded. Thirteen arm rows exist in the tree today (Measured lists them).
 
+## Use it
+
+Five jobs people use flume or crossbeam for: send from one thread and receive on another, bound a channel and handle a full one, send and receive from async tasks, wait on several channels at once, and keep a fixed-capacity queue. Each job shows the incumbent's idiomatic code, then proxima's, then what to know before swapping.
+
+How to read the blocks. Proxima blocks are copied from the cited lines of files compiled in this repo; leading indentation is stripped and `// ...` marks lines left out, nothing else is changed. flume and crossbeam blocks are the crates' own examples and doc comments in the locked registry copies (`flume-0.12.0`, `./Cargo.lock:1787-1788`; `crossbeam-queue-0.3.13`, `./Cargo.lock:1260-1261`), with the `///` markers stripped. No cargo ran for this page, so none of the commands below was run here; each is the command the file documents, or its `[[example]]` / `[[test]]` `required-features` entry.
+
+Two proxima channels answer this page, and they are different tools. `proxima::sync::mpsc` is the tokio-shaped async channel, backed by `async-channel` (`proxima-primitives/src/sync/mpsc.rs:1-6`). The prime inbox is the lock-free per-producer-lane queue the runtime uses between cores (`prime/src/core/inbox.rs:1-12`). Neither is an MPMC channel like flume: the inbox has one `Consumer`, and `proxima::sync::mpsc` has a single `Receiver`.
+
+### Send on one thread, receive on another
+
+flume: `unbounded()` returns a cloneable `Sender` and a `Receiver`; the receiver iterates until every sender is dropped.
+
+```rust
+let (tx, rx) = flume::unbounded();
+
+let t = thread::spawn(move || {
+    for msg in rx.iter() {
+        println!("Received: {}", msg);
+    }
+});
+
+tx.send("Hello, world!").unwrap();
+tx.send("How are you today?").unwrap();
+
+drop(tx);
+
+t.join().unwrap();
+```
+
+Source: `main` (`flume-0.12.0/examples/simple.rs:3-18`).
+
+proxima, threads into the prime inbox: each sending thread claims its own lane, so producers never contend. `channel(num_lanes, lane_capacity)` fixes both up front, and `try_send_mpsc` is the call that claims a lane per thread.
+
+```rust
+let (producer, consumer) = channel::<u64>(THREADS + 1, 1024);
+let producer = StdArc::new(producer);
+let mut handles = Vec::with_capacity(THREADS);
+for thread_index in 0..THREADS {
+    let producer = producer.clone();
+    handles.push(std::thread::spawn(move || {
+        for index in 0..PER_THREAD {
+            let value = (thread_index as u64) * (PER_THREAD as u64) + index as u64;
+            loop {
+                match producer.try_send_mpsc(value) {
+                    Ok(()) => break,
+                    Err(SendError::Full(_)) => std::thread::yield_now(),
+                    // ...
+                }
+            }
+        }
+    }));
+}
+```
+
+Source: `try_send_mpsc_routes_each_thread_to_its_own_lane` (`prime/src/core/inbox.rs:982-1008`); the omitted arms are the three `panic!` cases. The receiving side polls, it does not block on an iterator:
+
+```rust
+match consumer.try_recv() {
+    Ok(value) => received.push(value),
+    Err(TryRecvError::Empty) => std::thread::yield_now(),
+```
+
+Source: `consumer` (`prime/src/core/inbox.rs:1012-1014`). Run: `cargo test -p proxima-prime --features runtime-prime-inbox-alloc,std try_send_mpsc_routes_each_thread_to_its_own_lane` (the gate on the lane cache is `std` and `runtime-prime-inbox-alloc`, `prime/src/core/inbox.rs:503`).
+
+What proxima adds or lacks for this job:
+
+- Adds: no producer-side contention by design, and a full lane is a value handed back, not a wait (`prime/src/core/inbox.rs:1-8`).
+- Lacks: a blocking iterator over the receiver (`rx.iter()`) and sender-count shutdown on the inbox. The test above polls with `try_recv` and `yield_now`. Cloning a `Producer` past `num_lanes` panics (`prime/src/core/inbox.rs:10-12`), so the producer count is a number you pick at construction.
+- Lacks: MPMC. One `Consumer` round-robins the lanes (`prime/src/core/inbox.rs:5-6`). A multi-consumer flume channel has no counterpart on this page's proxima side.
+
+### Bounded channel and a full channel
+
+flume: `bounded(cap)`; `send` blocks when full, `try_send` returns an error.
+
+```rust
+let (tx, rx) = flume::bounded(32);
+
+for i in 1..33 {
+    tx.send(i).unwrap();
+}
+assert!(tx.try_send(33).is_err());
+
+assert_eq!(rx.try_iter().sum::<u32>(), (1..33).sum());
+```
+
+Source: `bounded` (`flume-0.12.0/src/lib.rs:1226-1233`).
+
+proxima, `proxima::sync::mpsc`: `try_send` returns `TrySendError::Full` with the value inside:
+
+```rust
+let (sender, _receiver) = channel::<u32>(1);
+sender.try_send(1).expect("first slot");
+match sender.try_send(2) {
+    Err(TrySendError::Full(value)) => assert_eq!(value, 2),
+    other => panic!("expected Full, got {other:?}"),
+}
+```
+
+Source: `bounded_try_send_returns_full_when_at_capacity` (`proxima-primitives/src/sync/mpsc.rs:248-254`). Run: `cargo test -p proxima-primitives bounded_try_send_returns_full_when_at_capacity`.
+
+The prime inbox gives the same answer on its lanes; `SendError::Full` carries the payload back unharmed:
+
+```rust
+for index in 0..4 {
+    producer.try_send(index).expect("fill");
+}
+match producer.try_send(99) {
+    Err(SendError::Full(payload)) => assert_eq!(payload, 99),
+```
+
+Source: `try_send_on_full_returns_payload_unharmed` (`prime/src/core/inbox.rs:833-839`). Run: `cargo test -p proxima-prime --features runtime-prime-inbox-alloc try_send_on_full_returns_payload_unharmed`.
+
+What proxima adds or lacks for this job:
+
+- Adds: on the cross-core path a full inbox is a typed refusal the caller must handle; `spawn_on_core` returns `InboxFull` (`proxima-runtime/src/lib.rs:287-293`).
+- Lacks: `send_timeout` and `send_deadline`. The `proxima::sync::mpsc` file lists `send_timeout` as not shimmed and says to compose with `proxima_core::time::timeout` (`proxima-primitives/src/sync/mpsc.rs:29-31`). A capacity of 0 becomes 1 (`proxima-primitives/src/sync/mpsc.rs:164`), so there is no rendezvous channel.
+
+### Async send and receive
+
+flume: `send_async` and `recv_async` on the same channel, here driven by async-std.
+
+```rust
+let (tx, rx) = flume::bounded(1);
+
+let t = async_std::task::spawn(async move {
+    while let Ok(msg) = rx.recv_async().await {
+        println!("Received: {}", msg);
+    }
+});
+
+tx.send_async("Hello, world!").await.unwrap();
+tx.send_async("How are you today?").await.unwrap();
+
+drop(tx);
+
+t.await;
+```
+
+Source: `main` (`flume-0.12.0/examples/async.rs:3-18`).
+
+proxima: `send` and `recv` are the async calls on `proxima::sync::mpsc`; `recv` resolves to `None` once every sender is dropped.
+
+```rust
+let (sender, mut receiver) = channel::<u32>(4);
+block_on(async move {
+    sender.send(7).await.expect("send");
+    assert_eq!(receiver.recv().await, Some(7));
+});
+```
+
+Source: `bounded_send_recv_roundtrips` (`proxima-primitives/src/sync/mpsc.rs:239-245`). Run: `cargo test -p proxima-primitives send_recv_roundtrips`. `recv_blocking` is the synchronous receive for a thread outside an executor:
+
+```rust
+let (sender, receiver) = channel::<u32>(1);
+sender.try_send(31).expect("value should be accepted");
+assert!(sender.close());
+assert_eq!(receiver.recv_blocking(), Some(31));
+assert_eq!(receiver.recv_blocking(), None);
+```
+
+Source: `mpsc_receiver_blocking_drains_after_sender_close` (`proxima-primitives/src/sync/mpsc.rs:293-299`). Run: `cargo test -p proxima-primitives mpsc_receiver_blocking_drains_after_sender_close`.
+
+What proxima adds or lacks for this job:
+
+- Adds: `Sender::close` (`proxima-primitives/src/sync/mpsc.rs:133`) hands back a send that was waiting for capacity and lets the receiver drain what was accepted (`mpsc_sender_close_returns_pending_send_and_drains_accepted_values`, `proxima-primitives/src/sync/mpsc.rs:270-290`). flume closes only when every handle is dropped.
+- Lacks: one handle type for sync and async. flume's `Sender` has `send` and `send_async`; here the async `send` takes `&self`, and a thread outside an executor uses `recv_blocking` on the receiver (`proxima-primitives/src/sync/mpsc.rs:153`) and `futures::executor::block_on` for sends. The tokio comparison for the same file is on proxima-vs-tokio.
+
+### Wait on several channels at once
+
+flume: `Selector` races two receivers and runs the handler of whichever has a message.
+
+```rust
+let winner = Selector::new()
+    .recv(&red_rx, |msg| msg)
+    .recv(&blue_rx, |msg| msg)
+    .wait()
+    .unwrap();
+```
+
+Source: `winner` (`flume-0.12.0/examples/select.rs:19-23`; it needs flume's `select` feature, `flume-0.12.0/examples/select.rs:1`).
+
+proxima: the equivalent is not a channel feature, it is the fan-in pipe. `FanIn` merges `N` source pipes into one, pull-based and round-robin fair; a source with nothing ready is skipped for that pass, not treated as drained (`examples/fan_in/main.rs:1-6`). `Select` picks which ready source goes next: `RoundRobin` (`proxima-primitives/src/pipe/fan_in.rs:112`), `Fifo` (`:115`) or `Lifo` (`:117`), and `FanInStrategy` is the open trait for your own (`proxima-primitives/src/pipe/fan_in.rs:97-103`).
+
+```rust
+let orders = Upstream::new("orders", [false, true, true], Counter::new(1, 1));
+let payments = Upstream::new("payments", [false, true, true], Counter::new(10, 10));
+let shipping = Upstream::new("shipping", [false, true], Counter::new(100, 100));
+
+let drained = drain_merged(FanIn::new([orders, payments, shipping], Select::RoundRobin));
+```
+
+Source: `orders` (`examples/fan_in/main.rs:30-34`). Run: `cargo run --example fan_in` (`examples/fan_in/main.rs:12`; the `[[example]]` entry has no `required-features`, `./Cargo.toml:1611-1613`). The example drives the merge by polling `Pipe::call(&fan_in, ())` until it returns `Exhausted`, using a no-op `waker` (`examples/fan_in/main.rs:82-97`). `Upstream` and `Counter` are private fixtures in that file, so the example is the shape to copy, not a type to import; `FanIn`, `Select`, `Exhausted` and `FanInStrategy` are the `proxima_primitives::pipe` items it imports (`examples/fan_in/main.rs:25`).
+
+What proxima adds or lacks for this job:
+
+- Adds: the merge is a pipe (source form, `In = ()`), so it composes with the rest of the algebra instead of being a one-off `select` call (`examples/fan_in/main.rs:7-9`).
+- Lacks: a channel-level blocking `select` that waits on `Receiver`s. The sources are pipes, not `proxima::sync::mpsc::Receiver`s. `grep -rln 'FanIn::new' examples tests proxima-primitives/src` lists the `fan_in` and `gate` examples and four files under `proxima-primitives/src/pipe/`, and `grep -c mpsc` over each of those six files is 0, so no example wires a channel receiver as a source.
+
+### A fixed-capacity queue
+
+crossbeam: `ArrayQueue::new(cap)`; `push` hands the value back when full.
+
+```rust
+let q = ArrayQueue::new(2);
+
+assert_eq!(q.push('a'), Ok(()));
+assert_eq!(q.push('b'), Ok(()));
+assert_eq!(q.push('c'), Err('c'));
+assert_eq!(q.pop(), Some('a'));
+```
+
+Source: `q` (`crossbeam-queue-0.3.13/src/array_queue.rs:43-48`).
+
+proxima: `Ring` is the bounded Vyukov ring (`proxima-core/src/ring/mpsc.rs:8-10`). `push` returns `Err(value)` when full and `dequeue` pops one record; both are safe from any number of threads (`proxima-core/src/ring/mpsc.rs:214-232`). A `Drainer` batch-drains into a caller buffer:
+
+```rust
+let ring = Ring::new(4).unwrap();
+assert_eq!(ring.cap(), 4);
+
+for value in 0..4u32 {
+    ring.push(value).unwrap();
+}
+assert_eq!(ring.push(99), Err(99));
+
+let mut out = [0u32; 4];
+let mut drainer = Drainer::new(&ring);
+assert_eq!(drainer.drain_into(&mut out), 4);
+assert_eq!(out, [0, 1, 2, 3]);
+```
+
+Source: `worked_example_fifo_full_at_cap_then_reclaim` (`proxima-core/src/ring/mpsc.rs:516-528`). Run: `cargo test -p proxima-core --features alloc worked_example_fifo_full_at_cap_then_reclaim` (`Ring` and `Drainer` are `alloc`-gated, `proxima-core/src/ring/mod.rs:8-9`; `StaticRing` is the heap-free variant, `proxima-core/src/ring/mod.rs:7`).
+
+What proxima adds or lacks for this job:
+
+- Adds: a `StaticRing<T, N>` with no heap, and a capacity error type for a zero-sized ring (`proxima-core/src/ring/mod.rs:11-14`). The capacity rounds up to a power of two with a minimum of two (`proxima-core/src/ring/mpsc.rs:557`).
+- Lacks: a ring-buffer mode that overwrites. `grep -c force_push proxima-core/src/ring/mpsc.rs` is 0, so a full `Ring` always refuses the push.
+- Lacks: an unbounded queue. crossbeam `SegQueue` has no `Ring` counterpart; unbounded is `proxima::sync::mpsc::unbounded_channel` (`proxima-primitives/src/sync/mpsc.rs:219`).
+
 ## Answer table
 
 | question | proxima | incumbent |
