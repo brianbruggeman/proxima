@@ -17,7 +17,7 @@ cd "$crate_dir"
 
 PLATFORM="$(detect_platform)"
 
-FEATURES="http2,tcp,http1,runtime-tokio,runtime-prime-full,prime-tokio-compat,tls"
+FEATURES="http2,tcp,http1,runtime-tokio,runtime-prime-full,prime-tokio-compat,prime-tokio-compat-inverted,tls,http-hyper,serve-prime"
 RESULTS="benches/RESULTS_bench-tokio-compat_${PLATFORM}.md"
 CRITERION_DIR="${CARGO_TARGET_DIR:-target}/criterion"
 LOGS_DIR="/tmp/bench-tokio-compat-logs"
