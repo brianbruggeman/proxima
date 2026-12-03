@@ -16,9 +16,25 @@
 //!   - `design-favors: neutral`   — H1ClientUpstream<TokioTcpUpstream> against
 //!     the same loopback echo server. Both arms run on the same tokio
 //!     current-thread reactor — isolates client/codec cost, not runtime cost.
+//!   - `design-favors: incumbent` — `reqwest::Client` (reqwest 0.13.5, built
+//!     with `default-features = false`, `http1_only()`, `no_proxy()`) against
+//!     the same loopback echo server, the same `GET /bench` with the same
+//!     `host` and `connection: keep-alive` headers, and the same collected
+//!     body (`Response::bytes`). Connection reuse is reqwest's default pool.
 //!   - `codec_only`               — pure CPU: encode_request_head +
 //!     parse_response_head + BodyDecoder::feed, no socket. Sweeps three
 //!     response body sizes (64 B, 8 KB, 64 KB).
+//!
+//! reqwest differences that cannot be removed: it takes a URL string and
+//! parses it with `url::Url` on every call, then converts to a `hyper::Uri`
+//! (`execute_request`, reqwest `src/async_impl/client.rs:2620-2642`; the hyper
+//! arm parses a `hyper::Uri` directly, prime arms build a path-only
+//! `Request`); every call goes through a `FollowRedirect` tower layer
+//! (`client.rs:70,1022`) whose default policy is on even with all optional
+//! features off; the pool, connector and hyper-util client underneath are the
+//! same ones the hyper arm uses, so the reqwest-over-hyper delta is the
+//! reqwest layer alone. No TLS feature is compiled, so plain `http://` is the
+//! only scheme (as in every other arm).
 //!
 //! Verdict context: the primary consumer (a downstream consumer's corpus download) is
 //! network-bound (tens to thousands of ms per file). Per-request local CPU
@@ -226,6 +242,40 @@ fn bench_e2e(criterion: &mut Criterion) {
                                 .await
                                 .expect("collect body")
                                 .to_bytes();
+                            std::hint::black_box((status, body.len()));
+                        }
+                    });
+                },
+            );
+        }
+
+        // arm 1b: design-favors incumbent (reqwest::Client over hyper-util, pooled)
+        {
+            let url = base_url.clone();
+            let client = runtime.block_on(async {
+                reqwest::Client::builder()
+                    .http1_only()
+                    .no_proxy()
+                    .build()
+                    .expect("reqwest client")
+            });
+            group.bench_with_input(
+                BenchmarkId::new("design-favors:incumbent/reqwest_Client", &label),
+                &url,
+                |bencher, url| {
+                    bencher.to_async(&runtime).iter(|| {
+                        let url = url.clone();
+                        let client = client.clone();
+                        async move {
+                            let resp = client
+                                .get(url)
+                                .header("host", REQUEST_HOST)
+                                .header("connection", "keep-alive")
+                                .send()
+                                .await
+                                .expect("reqwest send");
+                            let status = resp.status().as_u16();
+                            let body = resp.bytes().await.expect("reqwest body");
                             std::hint::black_box((status, body.len()));
                         }
                     });
