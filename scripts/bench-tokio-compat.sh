@@ -162,8 +162,8 @@ $(provenance_block)
 
 | arm | p50 | p90 | p99 | p999 | max |
 |-----|-----|-----|-----|------|-----|
-| hyper_prime_compat | $(parse_hdr_line "$compat_log" "hyper_prime_compat" "p50") | $(parse_hdr_line "$compat_log" "hyper_prime_compat" "p90") | $(parse_hdr_line "$compat_log" "hyper_prime_compat" "p99") | $(parse_hdr_line "$compat_log" "hyper_prime_compat" "p999") | $(parse_hdr_line "$compat_log" "hyper_prime_compat" "max") |
-| proxima_prime_compat | $(parse_hdr_line "$compat_log" "proxima_prime_compat" "p50") | $(parse_hdr_line "$compat_log" "proxima_prime_compat" "p90") | $(parse_hdr_line "$compat_log" "proxima_prime_compat" "p99") | $(parse_hdr_line "$compat_log" "proxima_prime_compat" "p999") | $(parse_hdr_line "$compat_log" "proxima_prime_compat" "max") |
+| hyper_prime_compat | $(parse_hdr_summary "$compat_log" "hyper_prime_compat" "p50") | $(parse_hdr_summary "$compat_log" "hyper_prime_compat" "p90") | $(parse_hdr_summary "$compat_log" "hyper_prime_compat" "p99") | $(parse_hdr_summary "$compat_log" "hyper_prime_compat" "p999") | $(parse_hdr_summary "$compat_log" "hyper_prime_compat" "max") |
+| proxima_prime_compat | $(parse_hdr_summary "$compat_log" "proxima_prime_compat" "p50") | $(parse_hdr_summary "$compat_log" "proxima_prime_compat" "p90") | $(parse_hdr_summary "$compat_log" "proxima_prime_compat" "p99") | $(parse_hdr_summary "$compat_log" "proxima_prime_compat" "p999") | $(parse_hdr_summary "$compat_log" "proxima_prime_compat" "max") |
 
 ---
 
