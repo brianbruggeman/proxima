@@ -9,6 +9,7 @@ Done design records, not slices (no code, no AC): 840.0 survey (2026-12-03 at `1
 ## PROXNUM-840 grammar FSM core (R1, R2.3a)
 - [ ] 840.2 IR and GBNF lowering with refusals. Discharges AC-1.
 - [ ] 840.3a compile the IR to the token-level automaton. Discharges AC-2.
+- [ ] 840.3b measure state, token-class and mask-row counts for the four vendored grammars over a real GGUF vocabulary and set the `Limits` defaults from them; the design gate of SPEC.md's Refutation condition (3 passed), not an AC. Needs 840.3a; gates every 841.* slice.
 - [ ] 840.3c host zero-allocation proof (R2.3a). Discharges AC-8.
 - [ ] 840.4 JSON schema lowers to the same IR. Discharges AC-4.
 

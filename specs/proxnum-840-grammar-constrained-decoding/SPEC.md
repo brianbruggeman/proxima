@@ -16,7 +16,7 @@ Today a proxima decode step samples from the model's whole logits row, so no out
 
 ## Refutation condition
 
-The design is refuted if any of these is observed: a token id the grammar forbids is committed in a greedy constrained run; a constrained greedy run diverges from llama.cpp's grammar sampler on the pinned b11671 build on a trace with zero depth-cut edges; the device program op count or hash differs between two grammars with the same mask-table row count; a counting allocator reports one allocation in the sans-IO core (AC-8) or one more allocation over the constrained steps than over the same steps unconstrained (AC-9); a rejected drafted token leaves the FSM state advanced.
+The design is refuted if any of these is observed: a token id the grammar forbids is committed in a greedy constrained run; a constrained greedy run diverges from llama.cpp's grammar sampler on the pinned b11671 build on a trace with zero depth-cut edges; the device program op count or hash differs between two grammars with the same mask-table row count; a counting allocator reports one allocation in the sans-IO core (AC-8) or one more allocation over the constrained steps than over the same steps unconstrained (AC-9); a rejected drafted token leaves the FSM state advanced; or the 840.3b gate (`git wt cargo val -p proxima-tokenizer --test grammar_tables --features gguf`, 3 passed) finds `StateCap` or `TableBudget` for json.gbnf, arithmetic, list or chess over a real GGUF vocabulary at the stack depth the pinned b11671 build's own constrained output on that grammar needs. The last refutes the 840.1 decision itself: work returns to design and no 841.* slice starts until 840.3b passes. It is a gate on the design, not an acceptance criterion, and stays in the body because a refuted design is a body-level outcome (D4).
 
 ## Owner decisions (defaults taken by the main loop 2026-12-03; the owner may overturn any)
 
@@ -110,6 +110,7 @@ DAG, each edge a dependency its successor reads:
 
 - 840.2 (IR, GBNF) -> 840.3a (compile) -> {840.3c (host allocation proof), 840.4, 844.1, 841.1a}; 841.1a -> 841.1b.
 - {840.3a, 841.1a} -> 841.0a; {841.0a, 841.1b, 844.1, 840.4} -> 841.0b.
+- 840.3a -> 840.3b, and 840.3b gates every 841.* slice (Refutation condition).
 - 841.0b -> 842.1.
 - 843.0 has no predecessor in this card and may land first; {843.0, 841.0b, 842.1} -> 843.2.
 - {841.0b, 842.1} -> {844.2, 844.3}; {841.0b, 842.1, 843.2} -> 845.1.
