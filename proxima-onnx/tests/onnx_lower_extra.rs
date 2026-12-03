@@ -12,6 +12,7 @@
 use proxima_onnx::lower::{LowerError, lower_graph};
 use proxima_onnx::messages::{AttributeProto, GraphProto, NodeProto, TensorProto, ValueInfoProto};
 use proxima_tensor::cpu::evaluate_named;
+use proxima_tensor::op::ConstantLiteral;
 
 const TOLERANCE: f32 = 1e-5;
 const ALTERATION: f32 = 1e-3;
@@ -420,6 +421,43 @@ fn onnx_lower_extra_celu_rejects_zero_alpha() {
 
     assert!(
         matches!(&outcome, Err(LowerError::UnsupportedShape { op_type, .. }) if op_type == "Celu"),
+        "{outcome:?}"
+    );
+}
+
+// the node suite's test_elu_example: alpha = 2 maps -1 to -1.2642411
+#[test]
+fn onnx_lower_extra_elu_with_alpha() {
+    assert_activation!(
+        "Elu",
+        vec![float_attribute("alpha", 2.0)],
+        [-1.900_425_9, -1.264_241_1, 0.0, 1.0, 2.5]
+    );
+}
+
+#[test]
+fn onnx_lower_extra_elu_default_alpha_is_one() {
+    assert_activation!(
+        "Elu",
+        Vec::new(),
+        [-0.950_212_9, -0.632_120_6, 0.0, 1.0, 2.5]
+    );
+}
+
+#[test]
+fn onnx_lower_extra_elu_rejects_a_non_finite_alpha() {
+    let outcome = run(
+        vec![node(
+            "Elu",
+            &["x"],
+            "y",
+            vec![float_attribute("alpha", ConstantLiteral::NAN)],
+        )],
+        vec![float_tensor("x", &[5], &[-3.0, -1.0, 0.0, 1.0, 2.5])],
+    );
+
+    assert!(
+        matches!(&outcome, Err(LowerError::UnsupportedShape { op_type, .. }) if op_type == "Elu"),
         "{outcome:?}"
     );
 }

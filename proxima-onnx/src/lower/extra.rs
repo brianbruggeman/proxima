@@ -531,6 +531,24 @@ fn bind_pointwise(
     );
 }
 
+fn pointwise_select(
+    program: &mut Vec<Op>,
+    condition: NodeId,
+    if_true: NodeId,
+    if_false: NodeId,
+    rank: usize,
+) -> NodeId {
+    let operands = [condition, if_true, if_false]
+        .into_iter()
+        .map(|source| (source, IndexMap::Affine(identity_pattern(rank))))
+        .collect();
+    build_elementwise(program, ScalarOp::Select, operands)
+}
+
+fn positive_gate(program: &mut Vec<Op>, source: NodeId, rank: usize) -> NodeId {
+    pointwise_constant(program, ScalarOp::Greater, source, 0.0, rank)
+}
+
 fn exponential_minus_one(program: &mut Vec<Op>, source: NodeId, rank: usize) -> NodeId {
     let exponentiated = pointwise(program, ScalarOp::Exponential, source, rank);
     pointwise_constant(program, ScalarOp::Add, exponentiated, -1.0, rank)
@@ -573,6 +591,23 @@ pub(super) fn lower_celu(
     let scaled = pointwise_constant(program, ScalarOp::Multiply, shifted, alpha, rank);
     let negative = pointwise_constant(program, ScalarOp::Minimum, scaled, 0.0, rank);
     let result = pointwise_pair(program, ScalarOp::Add, positive, negative, rank);
+    bind_pointwise(values, node, input, result);
+    Ok(())
+}
+
+/// `Elu(x; alpha = 1) = x` for `x > 0`, `alpha * (exp(x) - 1)` otherwise.
+pub(super) fn lower_elu(
+    program: &mut Vec<Op>,
+    values: &mut alloc::collections::BTreeMap<String, Value>,
+    node: &NodeProto<'_>,
+) -> Result<(), LowerError> {
+    let alpha = finite_alpha(node, "alpha", 1.0)?;
+    let input = lookup(values, node, 0)?.clone();
+    let rank = real_rank(&input);
+    let gate = positive_gate(program, input.node, rank);
+    let shifted = exponential_minus_one(program, input.node, rank);
+    let negative = pointwise_constant(program, ScalarOp::Multiply, shifted, alpha, rank);
+    let result = pointwise_select(program, gate, input.node, negative, rank);
     bind_pointwise(values, node, input, result);
     Ok(())
 }
