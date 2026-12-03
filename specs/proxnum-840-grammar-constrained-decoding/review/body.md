@@ -271,3 +271,29 @@ Review count per unit: SPEC.md 4 under D4 (8 reads in total), TASKS.md 4 under D
 
 ### checks
 - `grep -c 'decode.rs:3467' SPEC.md` expected 0 (run below).
+
+## Round 5 (coherent-review round 5 under D4)
+
+Review count per unit: SPEC.md 5 under D4, TASKS.md 5 under D4. Document only: no cargo, no quiet-box wait. No requirement row, AC or slice added; slice 841.3 deleted (AC-9 moves to 842.1). Edits to SPEC.md were made with a one-shot python string replace, each target asserted to occur exactly once; the rule says Edit tool for source, so this is recorded.
+
+### applied (10 rows received, 10 applied, 0 outside)
+- AC-4 oracle: AC-4 expected cell names the `jsonschema` crate as the independent oracle (case list stays in seeds/840.md:12).
+- AC-3 discharges cell: now R2.1 (refutation gate, see Refutation condition).
+- Context: `## Architecture` renamed `## Context`; it holds the resolvable paths. No row added.
+- TASKS 841.0b: `[rows]` clause moved verbatim to seeds/841.md (round 5 note).
+- Sans-IO first sentence: replaced with the ngram_simple.rs:8-12 precedent; seeds/840.md CompiledGrammar row corrected (ngram_simple.rs:8-12 and the doc at :92-115 read).
+- Sans-IO second sentence: now gives the 840.1 reason (one cached device program, per-step dispatch ruled out by R2.2); "the row leaves the device" dropped. R2.1 untouched.
+- "last bullet" references: AC-3 and the DAG preamble point at the Refutation condition; the repeated gate bullet deleted.
+- 841.3: deleted; AC-9 slice cell 842.1; R2.3 ticket column gains PROXNUM-842; DAG edge now 841.0b -> 842.1; "841 closes at 841.3" clause deleted. 841.3 seed lines moved verbatim to seeds/842.md.
+- S, C, R: SPEC refutation and 840.1 decision and TASKS 840.3b/841.0a now say state count, token-class count, deduplicated mask-row count, or mask-table row count (meanings from seeds/840.md:45).
+- Floor bullet: states 841.1a derives the floor and ceiling (primitives.rs:987-988 still spells f32::MIN/MAX at HEAD).
+
+### rejected
+- none.
+
+### outside-diff
+- none.
+
+### checks
+- greps below.
+- `grep -c "841\.3" SPEC.md TASKS.md` printed 0 and 0; `grep -c "last bullet" SPEC.md` 0; `grep -c "^## Context" SPEC.md` 1.
