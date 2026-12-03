@@ -706,3 +706,20 @@ fn onnx_lower_extra_softsign_node_example() {
 fn onnx_lower_extra_softsign() {
     assert_activation!("Softsign", Vec::new(), [-0.75, -0.5, 0.0, 0.5, 0.714_285_7]);
 }
+
+// node test test_thresholdedrelu_example: alpha = 2; x == alpha maps to 0
+#[test]
+fn onnx_lower_extra_thresholded_relu_node_example() {
+    assert_activation_on!(
+        "ThresholdedRelu",
+        vec![float_attribute("alpha", 2.0)],
+        [-1.5, 0.0, 1.2, 2.0, 2.2],
+        [0.0, 0.0, 0.0, 0.0, 2.2]
+    );
+}
+
+// default alpha = 1: x == 1 maps to 0, only 2.5 passes
+#[test]
+fn onnx_lower_extra_thresholded_relu_default_alpha_is_one() {
+    assert_activation!("ThresholdedRelu", Vec::new(), [0.0, 0.0, 0.0, 0.0, 2.5]);
+}

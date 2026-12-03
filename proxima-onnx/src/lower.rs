@@ -545,6 +545,7 @@ pub const SUPPORTED_OPS: &[&str] = &[
     "Selu",
     "Softplus",
     "Softsign",
+    "ThresholdedRelu",
 ];
 
 fn lower_node(
@@ -630,6 +631,7 @@ fn lower_node(
         "Selu" => extra::lower_selu(program, values, node),
         "Softplus" => extra::lower_softplus(program, values, node),
         "Softsign" => extra::lower_softsign(program, values, node),
+        "ThresholdedRelu" => extra::lower_thresholded_relu(program, values, node),
         other => Err(LowerError::UnsupportedOp {
             name: node.name.to_string(),
             op_type: other.to_string(),

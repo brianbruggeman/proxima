@@ -804,3 +804,34 @@ pub(super) fn lower_softsign(
     bind_pointwise(values, node, input, result);
     Ok(())
 }
+
+fn pointwise_select_or_zero(
+    program: &mut Vec<Op>,
+    condition: NodeId,
+    if_true: NodeId,
+    rank: usize,
+) -> NodeId {
+    let zero = constant_scalar(program, 0.0);
+    let operands = alloc::vec![
+        (condition, IndexMap::Affine(identity_pattern(rank))),
+        (if_true, IndexMap::Affine(identity_pattern(rank))),
+        (zero, IndexMap::Affine(scalar_broadcast_pattern(rank))),
+    ];
+    build_elementwise(program, ScalarOp::Select, operands)
+}
+
+/// `ThresholdedRelu(x; alpha = 1) = x` for `x > alpha`, `0` otherwise (a value
+/// equal to `alpha` maps to `0`).
+pub(super) fn lower_thresholded_relu(
+    program: &mut Vec<Op>,
+    values: &mut alloc::collections::BTreeMap<String, Value>,
+    node: &NodeProto<'_>,
+) -> Result<(), LowerError> {
+    let alpha = finite_alpha(node, "alpha", 1.0)?;
+    let input = lookup(values, node, 0)?.clone();
+    let rank = real_rank(&input);
+    let gate = pointwise_constant(program, ScalarOp::Greater, input.node, alpha, rank);
+    let result = pointwise_select_or_zero(program, gate, input.node, rank);
+    bind_pointwise(values, node, input, result);
+    Ok(())
+}
