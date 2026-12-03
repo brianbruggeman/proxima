@@ -6,10 +6,10 @@ use proxima_onnx::census::{Census, census};
 use proxima_onnx::lower::{decode_initializers, lower_graph_pinned_decoded};
 use proxima_onnx::messages::{GraphProto, ModelProto};
 use proxima_onnx::pipe::parse_complete;
+use proxima_onnx::validate::{ValidationError, validate};
 use proxima_onnx::{LowerError, OnnxError};
 use proxima_tensor::Lowered;
 
-use super::validation::ValidationError;
 use crate::door::{Pins, Reader, ReaderWork};
 
 /// What the validate stage keeps: the graph and the op census it passed.
@@ -77,11 +77,9 @@ impl Reader for OnnxReader {
         pins: &Pins,
     ) -> Result<Self::Validated<'bytes>, ValidationError> {
         let graph = parsed.graph.ok_or(ValidationError::NoGraph)?;
+        validate(&graph, pins)?;
         let census = census(&graph);
-        match ValidationError::rejection(&graph, &census, pins) {
-            Some(rejection) => Err(rejection),
-            None => Ok(ValidatedGraph { graph, census }),
-        }
+        Ok(ValidatedGraph { graph, census })
     }
 
     fn lower(&self, validated: &ValidatedGraph<'_>, pins: &Pins) -> Result<Lowered, LowerError> {

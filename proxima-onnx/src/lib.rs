@@ -71,6 +71,7 @@ pub mod parser;
 pub mod pipe;
 pub mod sized;
 pub mod types;
+pub mod validate;
 pub mod writer;
 
 pub use decode::{ModelField, decode_model_field, decode_model_proto};

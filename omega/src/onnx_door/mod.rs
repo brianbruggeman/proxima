@@ -31,15 +31,14 @@ use crate::door::{Door, DoorError as GenericDoorError, DoorStage as GenericDoorS
 
 mod config;
 mod reader;
-mod validation;
 
 pub use crate::door::{
     ComputeUnits, DoorBatch, DoorConfigError, DoorOutput, DoorSettings, DoorStats, NoSink,
     Precision, StageKind,
 };
 pub use config::{DoorConfig, DoorConfigBuilder, door_config_builder};
+pub use proxima_onnx::validate::ValidationError;
 pub use reader::{OnnxReader, ValidatedGraph};
-pub use validation::ValidationError;
 
 /// The one generic [`Door`] reading ONNX and writing nothing.
 pub type OnnxDoor = Door<OnnxReader, NoSink>;
