@@ -8,11 +8,11 @@
 #
 # usage: ./run.sh
 # env:
-#   WHISPER_CPP_CHECKOUT  default ~/repos/others/whisper.cpp
+#   WHISPER_CPP_CHECKOUT  required, path to a built whisper.cpp checkout
 #   WHISPER_CLI           default $WHISPER_CPP_CHECKOUT/build/bin/whisper-cli
-#   MODEL_PATH            default ~/.cache/kvgate/proxnum610/ggml/ggml-tiny.bin
+#   MODEL_PATH            required, path to a ggml whisper model
 #   AUDIO                 default $WHISPER_CPP_CHECKOUT/samples/jfk.wav
-#   WHISPER_REF_OUT       default ~/.cache/kvgate/proxnum610/ref-tiny-run
+#   WHISPER_REF_OUT       required, output directory
 #   TRIALS                default 3; mel/encode/decode are the median across trials
 #
 # writes $WHISPER_REF_OUT/results.md, which starts with the provenance block
@@ -26,11 +26,18 @@ script_dir="$(cd "$(dirname "$0")" && pwd)"
 source "${script_dir}/../_bench-common.sh"
 
 trials="${TRIALS:-3}"
-checkout="${WHISPER_CPP_CHECKOUT:-$HOME/repos/others/whisper.cpp}"
+checkout="${WHISPER_CPP_CHECKOUT:-}"
 cli="${WHISPER_CLI:-$checkout/build/bin/whisper-cli}"
-model="${MODEL_PATH:-$HOME/.cache/kvgate/proxnum610/ggml/ggml-tiny.bin}"
+model="${MODEL_PATH:-}"
 audio="${AUDIO:-$checkout/samples/jfk.wav}"
-out="${WHISPER_REF_OUT:-$HOME/.cache/kvgate/proxnum610/ref-tiny-run}"
+out="${WHISPER_REF_OUT:-}"
+
+for name in WHISPER_CPP_CHECKOUT MODEL_PATH WHISPER_REF_OUT; do
+  if [[ -z "${!name:-}" ]]; then
+    printf 'RED: %s is unset; set it to a path on this machine\n' "$name" >&2
+    exit 1
+  fi
+done
 
 for file in "$cli" "$model" "$audio"; do
   if [[ ! -f "$file" ]]; then
@@ -107,9 +114,9 @@ whisper_commit="$(git -C "$checkout" rev-parse --short=11 HEAD 2>/dev/null || pr
   provenance_block
   printf -- '- whisper.cpp commit: %s\n' "$whisper_commit"
   printf -- '- trials: %s (timings below are the median across all trials)\n\n' "$trials"
-  printf 'checkout=%s\n' "$checkout"
-  printf 'model=%s\n' "$model"
-  printf 'audio=%s\n' "$audio"
+  printf 'checkout=%s\n' "$(basename "$checkout")"
+  printf 'model=%s\n' "$(basename "$model")"
+  printf 'audio=%s\n' "$(basename "$audio")"
   printf 'metal=%s\n' "$metal"
   printf 'transcript=%s\n' "$text"
   printf 'mel_ms=%s\n' "$(median_of_values "${mel_list[@]}")"
@@ -118,6 +125,6 @@ whisper_commit="$(git -C "$checkout" rev-parse --short=11 HEAD 2>/dev/null || pr
   printf 'mel_ms_trials=%s\n' "${mel_list[*]}"
   printf 'encode_ms_trials=%s\n' "${encode_list[*]}"
   printf 'decode_ms_trials=%s\n' "${decode_list[*]}"
-  printf 'logs=%s/ref-<trial>.log\n' "$out"
+  printf 'logs=%s/ref-<trial>.log\n' "$(basename "$out")"
 } | tee "$results"
 printf 'results=%s\n' "$results"
