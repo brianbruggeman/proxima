@@ -2391,25 +2391,26 @@ fn run_proxima(context: &RunContext, cell: &Cell, binary: &Path, row: &mut Row) 
     Ok(())
 }
 
+fn inproc_command(config: &Config, binary: &Path, ids: &[u32], capacity: usize, kv: Kv) -> Result<Command, HarnessError> {
+    let (type_k, type_v) = kv.llama_types().ok_or_else(|| HarnessError::Server("no llama arm for this KV".to_owned()))?;
+    let ids: Vec<String> = ids.iter().map(u32::to_string).collect();
+    let mut command = Command::new(&config.time_bin);
+    command.arg(TimeFormat::current().flag()).arg(binary).arg("--model").arg(&config.model);
+    command.args(["--ids", &ids.join(",")]);
+    command.args(["--n-ctx", &llama_padded_capacity(capacity).to_string()]);
+    command.args(["--n-predict", &MAX_TOKENS.to_string(), "--runs", "3"]);
+    command.args(["--type-k", type_k, "--type-v", type_v]);
+    command.env("LLAMA_LIB_DIR", llama_dir(&config.llama));
+    command.env("GGML_METAL_RESIDENCY_KEEP_ALIVE_S", "1");
+    Ok(command)
+}
+
 /// One `inproc_arm` process under `/usr/bin/time -l`: same prompt ids, `n_predict`, KV types and
 /// padded `-c` as the server arm, libllama taken from the server's own install directory so both
 /// arms load the same build. Its row's `binary_sha256` is the gate's libllama sha256 (I12); the
 /// arm bin's own sha256 goes in the note.
 fn run_inproc(context: &RunContext, cell: &Cell, binary: &Path, row: &mut Row) -> Result<(), HarnessError> {
-    let (type_k, type_v) = cell.kv.llama_types().ok_or_else(|| HarnessError::Server("no llama arm for this KV".to_owned()))?;
-    let ids: Vec<String> = context.prompt.ids.iter().map(u32::to_string).collect();
-    let library_dir = llama_dir(&context.config.llama);
-    let output = Command::new(&context.config.time_bin)
-        .arg(TimeFormat::current().flag())
-        .arg(binary)
-        .arg("--model")
-        .arg(&context.config.model)
-        .args(["--ids", &ids.join(",")])
-        .args(["--n-ctx", &llama_padded_capacity(context.prompt.capacity).to_string()])
-        .args(["--n-predict", &MAX_TOKENS.to_string(), "--runs", "3"])
-        .args(["--type-k", type_k, "--type-v", type_v])
-        .env("LLAMA_LIB_DIR", library_dir)
-        .env("GGML_METAL_RESIDENCY_KEEP_ALIVE_S", "1")
+    let output = inproc_command(context.config, binary, &context.prompt.ids, context.prompt.capacity, cell.kv)?
         .output()
         .map_err(|source| HarnessError::Server(format!("spawn failed: {source}")))?;
     row.exit_code = output.status.code().unwrap_or(-1);
@@ -3907,6 +3908,7 @@ struct LlamaTextEdges {
     tokenize_ms: f64,
     tokenize_tokens: usize,
     detokenize_ms: f64,
+    generated_detokenize_ms: Option<f64>,
     rss_bytes: u64,
 }
 
@@ -4053,25 +4055,37 @@ fn own_rss_bytes() -> Option<u64> {
     Some(kib * 1024)
 }
 
-fn run_llama_text_edges(config: &Config, prompt: &StagePrompt) -> Result<LlamaTextEdges, HarnessError> {
+fn mean_llama_tokenize_ms(model: &LlamaVocabModel<'_>, text: &str) -> Result<(f64, usize), HarnessError> {
+    let mut tokens = Vec::new();
+    let count = model.tokenize(text, &mut tokens)?;
+    let mut failure = None;
+    let millis = mean_call_ms(|| model.tokenize(std::hint::black_box(text), &mut tokens).map_err(|error| failure = Some(error)));
+    failure.map_or(Ok((millis, count)), Err)
+}
+
+fn mean_llama_detokenize_ms(model: &LlamaVocabModel<'_>, ids: &[i32]) -> Result<f64, HarnessError> {
+    let mut text = Vec::new();
+    model.detokenize(ids, &mut text)?;
+    let mut failure = None;
+    let millis = mean_call_ms(|| model.detokenize(std::hint::black_box(ids), &mut text).map_err(|error| failure = Some(error)));
+    failure.map_or(Ok(millis), Err)
+}
+
+fn as_llama_ids(ids: &[u32]) -> Vec<i32> {
+    ids.iter().map(|&id| id as i32).collect()
+}
+
+fn run_llama_text_edges(config: &Config, prompt: &StagePrompt, generated: &[u32]) -> Result<LlamaTextEdges, HarnessError> {
     let api = LlamaApi::open(&llama_library(&config.llama).to_string_lossy())?;
     let model = api.load_vocab_only(&config.model)?;
     let rss_bytes = own_rss_bytes().ok_or_else(|| HarnessError::Server("could not read the harness rss".to_owned()))?;
     if rss_bytes > TEXT_EDGE_RSS_LIMIT_BYTES {
         return Err(rss_error("after the vocab-only load", rss_bytes));
     }
-    let ids: Vec<i32> = prompt.ids.iter().map(|&id| id as i32).collect();
-    let mut tokens = Vec::new();
-    let tokenize_tokens = model.tokenize(&prompt.text, &mut tokens)?;
-    let mut text = Vec::new();
-    model.detokenize(&ids, &mut text)?;
-    let mut failure = None;
-    let tokenize_ms = mean_call_ms(|| model.tokenize(&prompt.text, &mut tokens).map_err(|error| failure = Some(error)));
-    let detokenize_ms = mean_call_ms(|| model.detokenize(&ids, &mut text).map_err(|error| failure = Some(error)));
-    if let Some(error) = failure {
-        return Err(error);
-    }
-    Ok(LlamaTextEdges { tokenize_ms, tokenize_tokens, detokenize_ms, rss_bytes })
+    let (tokenize_ms, tokenize_tokens) = mean_llama_tokenize_ms(&model, &prompt.text)?;
+    let detokenize_ms = mean_llama_detokenize_ms(&model, &as_llama_ids(&prompt.ids))?;
+    let generated_ms = (!generated.is_empty()).then(|| mean_llama_detokenize_ms(&model, &as_llama_ids(generated))).transpose()?;
+    Ok(LlamaTextEdges { tokenize_ms, tokenize_tokens, detokenize_ms, generated_detokenize_ms: generated_ms, rss_bytes })
 }
 
 fn llama_text_edge_rows(sink: &mut RowSink, input: &LlamaTextEdges) {
@@ -4100,7 +4114,7 @@ fn proxima_text_edge_rows(sink: &mut RowSink, tokenize_ms: f64, detokenize_promp
 fn text_edge_round(config: &Config, binary: &(String, PathBuf), vocab: &Vocab, prompt: &StagePrompt, round: usize) -> Vec<StageRow> {
     let load = load1();
     let outcome = if quiet_enough(config) {
-        run_llama_text_edges(config, prompt)
+        run_llama_text_edges(config, prompt, &[])
     } else {
         Err(HarnessError::Server("quiet gate refused".to_owned()))
     };
@@ -4296,10 +4310,107 @@ fn fresh_incumbent(config: &Config, prompt: &StagePrompt, logs: &Path, round: us
     rows
 }
 
+/// Everything one `inproc_arm` process and the in-process vocab-only edges observed for one prompt.
+#[derive(Debug, Clone, PartialEq)]
+struct InprocStage {
+    edges: LlamaTextEdges,
+    ttft_cold_ms: f64,
+    ttft_warm_ms: Vec<f64>,
+    decode_ms: Vec<f64>,
+    run_walls_ms: BTreeMap<usize, f64>,
+    process_real_ms: Option<f64>,
+    footprint_bytes: Option<u64>,
+    rss_bytes: Option<u64>,
+    log: LlamaLog,
+}
+
+fn inproc_run_walls(text: &str) -> BTreeMap<usize, f64> {
+    parse_token_records(text)
+        .into_iter()
+        .map(|(run, records)| (run, records.iter().map(|record| per_million(record.elapsed_ns)).sum()))
+        .collect()
+}
+
+fn run_inproc_stage(config: &Config, binary: &Path, prompt: &StagePrompt, logs: &Path, round: usize) -> Result<InprocStage, HarnessError> {
+    let log_path = logs.join(format!("stage-r{round}-llama-inproc-{}-main.err", prompt.label));
+    let command = inproc_command(config, binary, &prompt.ids, prompt.capacity, config.stage_kv)?;
+    let text = capture_command(command, binary, &log_path)?;
+    let metrics = parse_inproc_span(&text).ok_or(HarnessError::MissingLine("inproc_arm step_time records for 3 runs"))?;
+    let detail = parse_proxima_detail(&text)?;
+    require_prompt_count("llama-inproc", detail.prompt_token_count, prompt.ids.len())?;
+    let generated: Vec<u32> = detail.ids.iter().filter_map(|&id| u32::try_from(id).ok()).collect();
+    let edges = run_llama_text_edges(config, prompt, &generated)?;
+    Ok(InprocStage {
+        edges,
+        ttft_cold_ms: metrics.ttft_cold_ms.ok_or(HarnessError::MissingLine("cold prefill"))?,
+        ttft_warm_ms: metrics.ttft_warm_ms,
+        decode_ms: metrics.tok_s.iter().map(|rate| 1000.0 / rate).collect(),
+        run_walls_ms: inproc_run_walls(&text),
+        process_real_ms: parse_real_ms(&text),
+        footprint_bytes: parse_footprint_bytes(&text).ok(),
+        rss_bytes: parse_rss_bytes(&text),
+        log: parse_llama_log(&text),
+    })
+}
+
+fn inproc_kv_rows(sink: &mut RowSink, log: &LlamaLog) {
+    let kv_bytes = log.kv_buffer_mib * MEBIBYTE;
+    let missing = "inproc_arm stderr carries no libllama KV buffer size line";
+    let per_token = log.n_ctx_seq.filter(|&context| context > 0).map(|context| kv_bytes / count_as_f64(context));
+    sink.optional(&KV_BYTES_PER_TOKEN, per_token.filter(|_| kv_bytes > 0.0), missing);
+    sink.optional(&KV_PEAK_BYTES, Some(kv_bytes).filter(|&bytes| bytes > 0.0), missing);
+    sink.unavailable(&KV_WRITE_MS, "libllama has no per-step KV timer");
+}
+
+fn llama_inproc_rows(sink: &mut RowSink, input: &InprocStage) {
+    let tokens = count_as_f64(input.edges.tokenize_tokens.max(1));
+    sink.measured(&TOKENIZE_MS, input.edges.tokenize_ms, "in-process llama_tokenize on a vocab_only model, no transport");
+    sink.measured(&TOKENIZE_TOKENS, count_as_f64(input.edges.tokenize_tokens), "");
+    let warm = warm_runs_mean(&input.ttft_warm_ms);
+    sink.optional(&PREFILL_MS, warm.map(|millis| millis / tokens), "no warm prefill step_time lines");
+    sink.measured(&PREFILL_COLD_MS, input.ttft_cold_ms / tokens, "run 0");
+    sink.optional(&DECODE_MS, warm_runs_mean(&input.decode_ms), "no decode span records");
+    for spec in [&ATTN_PREFILL_MS, &ATTN_PREFILL_SHARE, &ATTN_DECODE_MS, &ATTN_DECODE_SHARE] {
+        sink.unavailable(spec, "libllama exposes no per-op timer through inproc_arm");
+    }
+    inproc_kv_rows(sink, &input.log);
+    sink.optional(&DETOKENIZE_MS, input.edges.generated_detokenize_ms, "no generated ids to detokenize");
+    sink.measured(&DETOKENIZE_PROMPT_INPROC_MS, input.edges.detokenize_ms, "vocab_only model, prompt ids");
+    let walls: Vec<f64> = [1, 2].iter().filter_map(|run| input.run_walls_ms.get(run).copied()).collect();
+    sink.optional(&E2E_WALL_MS, warm_runs_mean(&walls), "DERIVED: sum of step_ns of runs 1 and 2, no run wall line");
+    let loop_ms: f64 = input.run_walls_ms.values().sum();
+    sink.optional(&LOAD_MS, input.process_real_ms.map(|real| real - loop_ms), "DERIVED: process real minus the sum of step_ns");
+    sink.optional(&FIRST_REQUEST_MS, warm.map(|millis| input.ttft_cold_ms - millis), "needs warm prefill");
+    sink.optional(&FOOTPRINT_BYTES, bytes_value(input.footprint_bytes), "no peak memory footprint line");
+    sink.optional(&RSS_BYTES, bytes_value(input.rss_bytes), "no maximum resident set size line");
+    sink.unavailable(&GPU_PEAK_BYTES, "inproc_arm does not report GPU memory");
+}
+
+fn inproc_rows(config: &Config, prompt: &StagePrompt, logs: &Path, round: usize) -> Vec<StageRow> {
+    let Some(binary) = config.llama_inproc.as_deref() else {
+        return Vec::new();
+    };
+    let load = load1();
+    let outcome = if quiet_enough(config) {
+        run_inproc_stage(config, binary, prompt, logs, round)
+    } else {
+        Err(HarnessError::Server("quiet gate refused".to_owned()))
+    };
+    match outcome {
+        Ok(stage) => {
+            let mut sink = RowSink::new(round, "llama-inproc", &prompt.label, load);
+            llama_inproc_rows(&mut sink, &stage);
+            sink.rows
+        }
+        Err(error) => error_rows(round, "llama-inproc", &prompt.label, load, &error),
+    }
+}
+
 fn stage_round(config: &Config, binary: &(String, PathBuf), vocab: &Vocab, prompt: &StagePrompt, logs: &Path, round: usize) -> Vec<StageRow> {
     let load = load1();
     let keys = incumbent_keys(config, prompt, round);
     let mut rows = cached_incumbent(config, prompt, round, &keys).unwrap_or_else(|| fresh_incumbent(config, prompt, logs, round, &keys));
+    rows.extend(inproc_rows(config, prompt, logs, round));
     let engine = format!("proxima-{}", binary.0);
     let outcome = if quiet_enough(config) {
         run_proxima_stage(config, &binary.1, vocab, prompt, logs, round)
@@ -6145,7 +6256,7 @@ op_profile_kind step=3 kind=cached_attention_merge op_count=35 gpu_ms=0.500 oper
     #[test]
     fn text_edge_arms_report_prompt_detokenize_apart_from_generated_and_carry_rss() {
         let response = parse_llama_response(LLAMA_F32_84_RESPONSE).expect("real llama completion parses");
-        let edges = LlamaTextEdges { tokenize_ms: 2.0, tokenize_tokens: response.ids.len(), detokenize_ms: 2.25, rss_bytes: 600 * 1024 * 1024 };
+        let edges = LlamaTextEdges { tokenize_ms: 2.0, tokenize_tokens: response.ids.len(), detokenize_ms: 2.25, generated_detokenize_ms: None, rss_bytes: 600 * 1024 * 1024 };
         let mut llama = RowSink::new(0, "llama", "84", 1.5);
         llama_text_edge_rows(&mut llama, &edges);
         assert!(close(rows_of(&llama, "tokenize_inproc_ms")[0].value, 2.0));
