@@ -51,7 +51,7 @@ for round in 1 2 3; do
   wait_for_quiet
   loadout | tee -a "${LOG_DIR}/bakeoff-summary.log"
 
-  printf '-- llama-bench round %s --\n' "${round}" | tee -a "${LOG_DIR}/bakeoff-summary.log"
+  printf -- '-- llama-bench round %s --\n' "${round}" | tee -a "${LOG_DIR}/bakeoff-summary.log"
   "${LLAMA_BENCH}" -m "${GGUF}" -n 32 -p 0 -r 5 -t 8 -ngl 99 \
     > "${LOG_DIR}/llama-bench-round${round}.log" 2>&1
   echo "EXIT=$?" >> "${LOG_DIR}/llama-bench-round${round}.log"
