@@ -20,7 +20,7 @@ The design is refuted if any of these is observed: a token id the grammar forbid
 
 ## Owner decisions (defaults taken by the main loop 2026-12-03; the owner may overturn any)
 
-- D1 zero allocation per step is absolute, as bullet 2 states. PROXNUM-841 proves the grammar adds none (AC-9) and the sans-IO core allocates none (AC-8); PROXNUM-845 removes the incumbent decode step's own per-step allocations (`decode.rs:3467,3865,4269,5834,5836,5891`) so a constrained step allocates 0 (AC-16). Bullet 2's third clause is discharged by AC-8, AC-9 and AC-16 together, and by no subset.
+- D1 zero allocation per step is absolute, as bullet 2 states. PROXNUM-841 proves the grammar adds none (AC-9) and the sans-IO core allocates none (AC-8); PROXNUM-845 removes the incumbent decode step's own per-step allocations so a constrained step allocates 0 (AC-16). Bullet 2's third clause is discharged by AC-8, AC-9 and AC-16 together, and by no subset.
 - D2 speculative: truncate, then count (`proxima-core/src/accept_rule.rs:55-62`: the count, then the `min_run` short-circuit that rules out counting first), as the 840.1 decision states.
 - D3 mask format: a settings parameter with no default; this body adds no number format.
 - D4 body level: SPEC.md and TASKS.md state the tickets, requirements, acceptance commands with their counts, and dependencies. Enumerated test cases, line-level append sites and pseudo-code belong to each ticket's todo (`todo/<ticket>.md`), written and reviewed in that ticket's own cycle; detail already in this file that is below body level moves to `review/todo-seeds/<ticket>.md`, never deleted.
@@ -32,10 +32,10 @@ Each owner bullet maps to the R rows named here; each R maps to at least one AC 
 | id | ticket | owner bullet | requirement |
 |---|---|---|---|
 | R1 | PROXNUM-840 | 1 | One grammar IR. GBNF and JSON schema lower into it; nothing downstream reads a surface syntax. The core is sans-IO: `(state, committed_token) -> state`, and each state names its allowed-token mask over the model's vocabulary. |
-| R2.1 | PROXNUM-841 | 2 | The mask is applied on device, as a mask op appended to the device program over the logits row of every logits root `active_logits_root` can take and of the placed-kv loop root, so the first generated token is masked as well as every later one. On Metal this is proven by AC-6b; CUDA and WGSL get the op from the shared lowering with no counted row on this host. |
+| R2.1 | PROXNUM-841 | 2 | The mask is applied on device, as the 840.1 mask chain of existing `Elementwise` ops (gather, `Greater`, `Select`) appended to the device program over the logits row of every logits root `active_logits_root` can take and of the placed-kv loop root, so the first generated token is masked as well as every later one. On Metal this is proven by AC-6b; CUDA and WGSL get the chain from the shared lowering with no counted row on this host. Reading of owner bullet 2's "observed over logits row" (the owner may overturn it, as D1-D4): the seam is the logits-row -> logits-row node (`proxima-tensor/specs/pipeline-as-data/frontier.md:31`, N1) that replaces the logits root at interop's two append sites, which are the call site. |
 | R2.2 | PROXNUM-841 | 2 | O(1) lookup: the mask is found by one row index, no search, and the device program has a fixed op count whatever the grammar (AC-5a). |
 | R2.3 | PROXNUM-840, PROXNUM-841, PROXNUM-845 | 2 | Zero heap allocation per step (D1): AC-8, AC-9 and AC-16. |
-| R2.4 | PROXNUM-841 | 2 | The mask is an op lowered through omega's shared path, never backend-specific kernel text, and its floor value is derived from the logits root's float layout. |
+| R2.4 | PROXNUM-841 | 2 | The mask chain (840.1 decision) is lowered through omega's shared path, never backend-specific kernel text, and its floor value is derived from the logits root's float layout. |
 | R3 | PROXNUM-842 | 3 | Advance on commit: the FSM steps only when a token is committed (sampled and accepted), never on a proposed or drafted token. |
 | R4 | PROXNUM-843 | 4 | Speculative reject: a drafted token the grammar forbids ends the run that `AcceptRule::accepted_rows` counts (truncate, then count, D2), and the FSM state after the round is the state at the accepted count, so a rejected draft never leaves it advanced. |
 | R5.1 | PROXNUM-844 | 5 | The grammar is configured through conflaguration (`Settings` + builder house pattern), config and builder equal. |
@@ -70,8 +70,8 @@ Every command is run from the worktree after the quiet-box wait. A count other t
 
 ## Constraints (binding, from AGENTS.md and the owner's rules)
 
-- Sans-IO (P11): the FSM core is synchronous, awaits nothing, and is not a `Pipe` (`Pipe::call` is async, `proxima-primitives/src/pipe/primitives.rs`). The mask is not a `Pipe` either: it runs inside the lowered device program, where no `Pipe::call` exists. Each type the design mints is gated in `review/todo-seeds/840.md` ("Gates per minted type"), and no new type only relocates a call.
-- Backend chosen last: the mask is an IR op every backend lowers; no Metal-, CUDA- or WGSL-only mask code.
+- Sans-IO (P11): the FSM core is synchronous, awaits nothing, and is not a `Pipe`: its caller `generate_from_ids` (`proxima-model-interop/src/generate/decode.rs:1723`) is synchronous, so `grammar.call((state, token)).await` cannot be written there. The mask is not a `Pipe` impl either: a `Pipe<In = logits row, Out = logits row>` is called on the host once per step, so the row leaves the device and breaks "on device"; the shape is kept as an IR node. Each type the design mints is gated in `review/todo-seeds/840.md` ("Gates per minted type"), and no new type only relocates a call.
+- Backend chosen last: the mask chain (840.1 decision) is existing IR every backend lowers; no Metal-, CUDA- or WGSL-only mask code.
 - Hot path: no heap allocation added per step, no locks, no O(n^2); mask tables are built when the grammar is compiled, never per step.
 - No fixed formats: the mask's storage format is carried by the bound tensor and comes from a settings field required whenever a grammar source is set, with no default, and is never spelled in code. The floor value is derived from the logits root's `FloatLayout`, never `f32::MIN.next_up()`.
 - Tests: `#[proxima::test]`, real data (real GBNF grammars and JSON schemas, a real tokenizer vocabulary), no sleeps, and every count asserted nonzero; runner is `git wt cargo val`.
@@ -84,7 +84,7 @@ Every command is run from the worktree after the quiet-box wait. A count other t
 - Non-greedy sampler parity with llama.cpp (the finite floor against llama's -inf); parity is greedy-only, and no check in this card records the sampled gap.
 - `speculative_accept_sampled` (no interop caller) and a masked target distribution for it.
 - Lazy and trigger grammars, which refuse.
-- Converting `suppress_ids` (call at `greedy_device.rs:41-45`, function at `:59`) or unconstrained `ignore_eos`: both stay as they are.
+- Converting `suppress_ids` or unconstrained `ignore_eos`: both stay as they are.
 
 ## Architecture
 
@@ -96,7 +96,7 @@ Option (a), a dense token-level automaton whose mask rows are indexed by state, 
 
 - existing ir: `Op::Elementwise` with an `IndexMap::Computed` operand (`embedding_lookup_as`, `proxima-tensor/src/spec/primitives.rs:760-791`), then `ScalarOp::Greater` and `ScalarOp::Select` (`proxima-tensor/src/op.rs:97-104`), appended at the two append sites, not at `greedy_device.rs:41-47`.
 - shared lowering: `render::elementwise` (`omega/src/render/elementwise.rs:27`), the gather through `Dialect::gather_fetch` (`omega/src/render/dialect.rs:123`) and the packed read through `render::read` (`omega/src/render/block.rs:1323`); admission through `admit_formats` (`omega/src/bind_plan.rs:222`); the format is the table leaf's own: the bound operand's fourth slot for a packed codec, the table Input's dtype for a scalar format (`docs/omega/08-the-ir.md:92-95`). Every backend gets the mask from the same lowering.
-- Floor: the floor and `greedy_argmax`'s floor and ceiling are derived from the logits root's `FloatLayout` by one new `FloatLayout` method in the shared primitive (841.1a).
+- Floor: `greedy_argmax`'s floor and ceiling come from the logits root's `FloatLayout::max_normal` (`proxima-numeric/src/float_layout.rs:360`); the mask floor comes from one new `FloatLayout` method (841.1a).
 - deletes bespoke: the two `scalar_constant(f32::MIN/f32::MAX)` calls at `proxima-tensor/src/spec/primitives.rs:987-988`, replaced by `scalar_constant_like` over the logits node in 841.1a; it adds and deletes no row of the `docs/omega/08-the-ir.md` section 6 debt map, because the mask renders through `render::elementwise` (`omega/src/render/elementwise.rs:27`) on every dialect.
 - Refusals are variants of the existing `TokenizerError` (`proxima-tokenizer/src/error.rs:11`) and `InteropError`; `Forbidden` stays its own step-time type.
 
@@ -111,3 +111,4 @@ DAG, each edge a dependency its successor reads, except 840.3b -> 841.1a, which 
 - {841.0b, 842.1} -> {844.2, 844.3}; {841.0b, 842.1, 843.2} -> 845.1.
 - {844.1, 841.0b, 842.1} -> 844.4.
 - 840.3b gates every 841.* slice (refutation condition), so no 841.* slice starts until 840.3b is green.
+- The order is the slice DAG, not the ticket list. PROXNUM-841 closes after 842.1, at 841.3. PROXNUM-844 opens before 841.0b, at 844.1, and closes after 842.1, at 844.2-844.4.

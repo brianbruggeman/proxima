@@ -246,3 +246,28 @@ Review count per unit: SPEC.md 3 under D4 (7 reads in total), TASKS.md 3 under D
 
 ### checks
 - `grep -c 'elementwise.rs:26' review/todo-seeds/841.md` printed 0 (exit 1 from grep on zero matches).
+
+## Round 4 (coherent-review round 4 under D4)
+
+Review count per unit: SPEC.md 4 under D4 (8 reads in total), TASKS.md 4 under D4 (8 in total). Document only: no cargo, no quiet-box wait. No requirement row, AC or slice added. Cites read before editing: frontier.md:31, decode.rs:1723, float_layout.rs:360-374, wgpu_driver.rs:874-875,891.
+
+### applied (11 rows received, 10 applied, 1 outside)
+- TASKS 841.3 row: step count cut (stays in seeds/841.md).
+- D1: decode.rs site list dropped (stays in seeds/845.md:5).
+- Out of scope: suppress_ids line cites moved to seeds/841.md.
+- TASKS 841.1a and 840.3a rows reduced to one phrase; mechanics moved to seeds/841.md and seeds/840.md.
+- TASKS 840 heading tag now (R1, R2.3).
+- R2.1 states the observe reading (frontier N1), marked overturnable; Constraints bullet writes the Pipe shape and why it fails (merges the two observe rows).
+- Pipe::call parenthetical replaced by the generate_from_ids (decode.rs:1723) call-site reason.
+- Dependency order: one sentence, ticket order is the slice DAG.
+- "a mask op" / "an op" / "an IR op" replaced by the 840.1 mask chain at R2.1, R2.4 and Constraints.
+- Floor bullet: greedy_argmax from `max_normal`, mask floor from one new method.
+
+### rejected
+- none.
+
+### outside-diff
+- wgpu_driver.rs:874-875 stale doc comment, recorded in outside.md.
+
+### checks
+- `grep -c 'decode.rs:3467' SPEC.md` expected 0 (run below).
