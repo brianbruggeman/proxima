@@ -119,7 +119,7 @@ run_bench_pingora "h1_vs_pingora" "$h1_log"
     printf '> re-run with 5 trials and --save-baseline before publishing.\n\n'
     provenance_block
     printf 'Features: `%s`\n\n' "$FEATURES"
-    printf '---\n\n'
+    printf -- '---\n\n'
 
     printf '## h1 warm GET (h1_vs_pingora)\n\n'
     printf '| arm | mean latency | CoV | RPS (est) | p50 | p99 | bench file |\n'
