@@ -1,9 +1,9 @@
 //! `proxima::task::JoinSet` newtype overhead — A6.b of the tokio-parity plan.
 //!
-//! Compares a local bench shim (`ProximaJoinSet<T>`) that mirrors the exact
-//! newtype shape A6.c will land in `proxima::task`, against the raw
+//! Compares the real `proxima_primitives::sync::task::JoinSet` (what
+//! `proxima::task` re-exports, src/lib.rs:218) against the raw
 //! `tokio::task::JoinSet<T>`.  Both arms run on a `current_thread` tokio
-//! runtime.  Expected delta: zero — the shim is a transparent forwarding
+//! runtime.  Expected delta: zero — the newtype is a transparent forwarding
 //! wrapper with no allocation, fence, or boxing.
 //!
 //! Three workloads:
