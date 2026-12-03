@@ -1,6 +1,6 @@
 export LOGS="${LOGS:-$HOME/.cache/proxima/fsm}"
-export LLAMA=/Users/brianbruggeman/repos/slot-0/proxima-prefix-cache/scratchpad/bin/llama-f1ea2062/bin/llama-server
-export LLAMA_TOKENIZE=/Users/brianbruggeman/repos/slot-0/proxima-prefix-cache/scratchpad/bin/llama-f1ea2062/bin/llama-tokenize
+export LLAMA="${LLAMA:?set LLAMA to the llama-server binary}"
+export LLAMA_TOKENIZE="${LLAMA_TOKENIZE:?set LLAMA_TOKENIZE to the llama-tokenize binary}"
 export GEMMA4_E2B="$HOME/.ollama/models/blobs/sha256-3646b4c147cd235a44d91df1546d3b7d8e29b547dbe4e1f80856419aa455e6fd"
 export GEMMA4="$GEMMA4_E2B"
 export GEMMA4_26B="$HOME/.ollama/models/blobs/sha256-ea549b7688d4c95019754880c21e3f29c58c985a7a1c3b37b9eebd0a95224129"

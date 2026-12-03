@@ -33,13 +33,10 @@ use proxima_tensor::test_support::Lcg;
 use std::hint::black_box;
 
 /// real GGUF checkpoint path, overridable per-operator via
-/// `PROXIMA_BENCH_GGUF_PATH` — the hardcoded default only ever resolved on
-/// one machine, which made this bench unrunnable anywhere else.
+/// `PROXIMA_BENCH_GGUF_PATH`, which is required: there is no default path.
 fn gguf_path() -> String {
-    std::env::var("PROXIMA_BENCH_GGUF_PATH").unwrap_or_else(|_| {
-        "/Users/brianbruggeman/.lmstudio/models/TheBloke/openchat-3.5-1210-GGUF/openchat-3.5-1210.Q4_K_S.gguf"
-            .to_string()
-    })
+    std::env::var("PROXIMA_BENCH_GGUF_PATH")
+        .unwrap_or_else(|_| panic!("set PROXIMA_BENCH_GGUF_PATH to the openchat-3.5 Q4_K_S gguf"))
 }
 
 /// Streams the file in growing prefixes until the parser reports
