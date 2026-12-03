@@ -6,6 +6,180 @@ Status: partial. The codec has bench arms against `redis-protocol` and against a
 
 Proof redis-rs is absent (run 2026-12-03): `grep -n -E '^name = "(redis|redis-async|redis-protocol)"' Cargo.lock` returns only `5803:name = "redis-protocol"`; `grep -rn -E '^\s*redis\s*=' --include=Cargo.toml . --exclude-dir=.wt --exclude-dir=target` returns only `proxima-protocols/Cargo.toml:191`, which is the `redis` codec feature, not a dependency. The redis-protocol baseline is a dev-dependency (`./Cargo.toml:217,458`, `proxima-protocols/Cargo.toml:382`). `proxima-redis/src/client/mod.rs:1-2` says "no `redis` crate".
 
+## Use it
+
+Four jobs people use redis-rs for: send a command, subscribe to a channel, serve the protocol, and share connections. Each job shows proxima's universal front door first (the `Client` or the `Listener`), then the protocol crate's own API, then a Run line and what proxima adds or lacks.
+
+How to read the blocks. Proxima blocks are copied from the cited lines of files compiled in this repo; leading indentation and `///` doc-comment markers are stripped and `// ...` marks lines left out, nothing else is changed. No cargo ran for this page, so none of the commands below was run here; each is the command the file documents, or the `required-features` of its manifest entry.
+
+No redis-rs code appears on this page. The `redis` crate is not in `./Cargo.lock` or the cargo registry copy (`grep -n -E '^name = "redis"$' Cargo.lock` returned no line, run 2026-12-03), so there is no locked copy to quote from, and a snippet written from memory is a claim nothing here can check. The incumbent side of every job below is "upstream docs, not verified here".
+
+### The two front doors
+
+proxima has one client and one listener for every protocol. `Client::builder` (`src/client/handle.rs:168`) starts a client, and a method from `ClientProtocolExt` (`src/client/protocol.rs:23`) names the protocol and the dial target as a DSN, a connection string such as `redis://[user:pass@]host[:port][/db]`. `.redis(dsn)` is the one used here; `.valkey(dsn)` is the same factory under another name. `build()` is lazy, so no socket opens until the first `send()` (`src/client/protocol.rs:19-22`). `Client::call` (`src/client/handle.rs:189`) takes a verb and a path and returns a request builder; `send()` runs it.
+
+The listener side is `Listener::builder()`. `.any()` (`src/listener/handle.rs:232`) accepts every registered protocol on one port, and `.accept(name)` (`src/listener/handle.rs:252`) accepts exactly one. `.redis(handler)` is sugar over the same mechanism: it hands a typed handler to `ListenerBuilder::protocol` (`src/listener/handle.rs:278`), as the module doc says (`src/listener/protocol.rs:6-9`). The builder still wants an HTTP `.handle(pipe)` (`src/listener/handle.rs:225-226`).
+
+### Send a command
+
+The `Client` shape is the same for every protocol: a verb, a path, an optional body. For redis the verb is the command, the body holds the arguments separated by NUL bytes, and the response payload is the raw RESP reply, which the caller decodes with the codec (`src/upstreams/redis.rs:145-151`).
+
+Build the client. This is a doctest; it opens no socket:
+
+```rust
+use proxima::{Client, ClientProtocolExt};
+
+let client = Client::builder().redis("redis://localhost:6379").build()?;
+```
+
+Source: `client` (`src/client/protocol.rs:136-138`). Run: `cargo test -p proxima-lib --doc --features redis-client`, which runs every doctest that feature set enables (the method is gated on `redis-client`, `src/client/protocol.rs:142-145`).
+
+A `SET` then a `GET` against a real server, from the test that does it:
+
+```rust
+let client = crate::Client::builder()
+    .redis(&dsn)
+    .build()
+    .expect("build client");
+// SET proxima:e2e ok — args are NUL-delimited in the body
+let set_bytes = client
+    .call("SET", "/")
+    .body(b"proxima:e2e\0ok".as_slice())
+    .send()
+    .await
+    .expect("set")
+    .bytes()
+    .await
+    .expect("set body");
+let (set_frame, _) = proxima_redis::parse(&set_bytes).expect("parse set reply");
+let set_value = proxima_redis::RespValue::from_frame(&set_frame);
+assert_eq!(set_value.as_str(), Some("OK"));
+let got_bytes = client
+    .call("GET", "/")
+    .body("proxima:e2e")
+    .send()
+    .await
+    .expect("get")
+    .bytes()
+    .await
+    .expect("get body");
+let (got_frame, _) = proxima_redis::parse(&got_bytes).expect("parse get reply");
+proxima_redis::RespValue::from_frame(&got_frame)
+    .as_str()
+    .map(str::to_string)
+```
+
+Source: `client` (`src/upstreams/redis.rs:166-195`); `crate::Client` is how the test spells `proxima::Client`. Run: `REDIS_REAL_HOST=127.0.0.1 REDIS_REAL_PORT=6379 cargo test -p proxima-lib --lib --features redis-client redis_through_client_round_trips_real_server`, against `docker run --rm -p 6379:6379 redis:7` (`proxima-redis/examples/capture_realredis.rs:12-14`). Two traps. With `REDIS_REAL_HOST` unset the test prints a skip line and returns, and cargo counts that as a pass (`src/upstreams/redis.rs:154-161`). And the test is gated on `runtime-prime` (`src/upstreams/redis.rs:152`), which `redis-client` reaches through `http-prime` (`./Cargo.toml:688`), `http-prime-deps` (`./Cargo.toml:661`) and `runtime-prime-inbox-alloc` (`./Cargo.toml:657`).
+
+The protocol crate's own API sits one level down. `RedisClientUpstream` (`proxima-redis/src/client/pipe.rs:36`) takes a transport and a `RedisClientConfig` directly, with no registry and no DSN:
+
+```rust
+let config = RedisClientConfig::builder().host(host).port(port).build();
+let client = RedisClientUpstream::new(TokioTcpUpstream::new(addr), config);
+
+// SET via NUL-delimited body args (verb in method, args in body).
+let set = Request::builder()
+    .method(verb::SET)
+    .path("")
+    .body("proxima:pipe\0world")
+    .build()
+    .expect("request");
+let response = client.call(set).await.expect("set");
+assert_eq!(
+    decode_reply(&response.payload),
+    RespValue::SimpleString("OK".into())
+);
+```
+
+Source: `RedisClientUpstream` (`proxima-redis/tests/client_pipe_realredis.rs:40-54`); `decode_reply` is the helper at `proxima-redis/tests/client_pipe_realredis.rs:17-21` (`parse`, then `RespValue::from_frame`). Run: `REDIS_REAL_HOST=127.0.0.1 REDIS_REAL_PORT=6379 cargo test -p proxima-redis --features client --test client_pipe_realredis`; the file is gated on feature `client` (`proxima-redis/tests/client_pipe_realredis.rs:7`) and skips the same way when the host is unset (`proxima-redis/tests/client_pipe_realredis.rs:25-34`).
+
+What proxima adds or lacks for this job:
+
+- Adds: the call is protocol-neutral. Only the DSN method and the body convention change per protocol; redis's is verb in the method and NUL-delimited arguments in the payload (`proxima-redis/src/client/pipe.rs:1-9`).
+- Adds: Valkey needs no second client; `.valkey(dsn)` lowers to `.redis(dsn)` (`src/client/protocol.rs:248-249`).
+- Lacks: typed command methods. There is no `set(key, value)`; a command is a verb string plus a NUL-joined body, and decoding the reply is the caller's job, as the block above shows.
+
+### Subscribe to a channel
+
+Through the `Client`, a subscription would arrive as pushed frames on `Response.stream` (`proxima-redis/src/client/pipe.rs:6-7`). No example or test does that: `grep -rn -E 'call\("(SUBSCRIBE|PSUBSCRIBE|MONITOR)"' --include='*.rs' .` returns 0 lines (run 2026-12-03), and the one example file that sends `SUBSCRIBE` uses a raw socket. So the front door has a named gap here, listed below. The protocol crate's blocking `RedisClient` has a compiled walkthrough. Its second type parameter is a typestate: `subscribe` consumes an `Active` client and returns a `Subscribed` one, on which `command` does not exist, and `unsubscribe_all` goes back (`proxima-redis/src/client/blocking.rs:7-18`).
+
+```rust
+let subscriber_stream = TcpStream::connect(bind_addr).expect("connect subscriber");
+let active = RedisClient::connect(subscriber_stream, &config).expect("handshake");
+
+// Active -> Subscribed: `subscribe` consumes the Active client and
+// returns a `RedisClient<_, Subscribed>` — `.command(..)` is no longer a
+// method that exists on the returned value (see the compile_fail
+// doctest on `Subscribed`).
+let mut subscribed = active.subscribe(&[b"news"]).expect("subscribe");
+
+let publisher_stream = TcpStream::connect(bind_addr).expect("connect publisher");
+let mut publisher = RedisClient::connect(publisher_stream, &config).expect("handshake");
+let publish_reply = publisher
+    .command(&[b"PUBLISH", b"news", b"hi"])
+    .expect("publish");
+assert_eq!(publish_reply, RespValue::Integer(1));
+
+let pushed = subscribed.next_push().expect("next_push");
+assert_eq!(
+    pushed,
+    RespValue::Array(vec![
+        RespValue::BulkString(b"message".to_vec()),
+        RespValue::BulkString(b"news".to_vec()),
+        RespValue::BulkString(b"hi".to_vec()),
+    ])
+);
+
+// Subscribed -> Active: `unsubscribe_all` consumes the Subscribed client
+// and returns a `RedisClient<_, Active>` — `command` is available again.
+let mut active_again = subscribed.unsubscribe_all().expect("unsubscribe_all");
+let get_reply = active_again.command(&[b"GET", b"k"]).expect("get");
+assert_eq!(get_reply, RespValue::Null);
+```
+
+Source: `RedisClient` (`proxima-redis/tests/blocking_client_typestate.rs:116-146`). Run: `cargo test -p proxima-redis --features client,listen --test blocking_client_typestate active_subscribe_next_push_unsubscribe_all_round_trips_through_every_state`. It needs no Redis server: the test starts proxima's own broker in process (`spawn_server`, `proxima-redis/tests/blocking_client_typestate.rs:66-96`). It uses the blocking driver, so it shows the typestate and not the async `Client` path.
+
+What proxima adds or lacks for this job:
+
+- Adds: calling `command` on a subscribed client is a compile error, not a runtime reply (`proxima-redis/src/client/blocking.rs:16-18`).
+- Lacks: a compiled example of a subscription through the universal `Client`. Missing example: `Client::builder().redis(dsn)` then `call("SUBSCRIBE", ..)` and reading `Response.stream`.
+
+### Serve the protocol
+
+redis-rs is a client library, so there is no redis-rs side of this job. proxima can also be the server. A handler is a `SendPipe`, proxima's one async step type: a request type `In` goes in and `Result<Out, Err>` comes out. For redis `In` is `RedisRequest` and `Out` is `RespValue`. The driver answers `PING`, `SUBSCRIBE` and `PUBLISH` itself, so the handler only sees the commands it must answer (`examples/redis_server.rs:14-16`).
+
+```rust
+impl SendPipe for KvStore {
+    type In = RedisRequest;
+    type Out = RespValue;
+    type Err = ProximaError;
+// ...
+```
+
+Source: `KvStore` (`examples/redis_server.rs:42-45`); the `call` body is a small GET/SET/DEL store, described at `examples/redis_server.rs:32-35`. Mounting it on the universal listener:
+
+```rust
+let handler = proxima_redis::into_redis_handle(KvStore::default());
+// ...
+let server = Listener::builder()
+    .redis(handler)
+    .bind(addr)
+    .handle(proxima::pipe::into_handle(NullHandle))
+    .serve()
+    .await?;
+```
+
+Source: `handler` (`examples/redis_server.rs:147`) and `Listener` (`examples/redis_server.rs:155-160`). Run: `cargo run -p proxima-lib --example redis_server --features redis-listener`; the file header (`examples/redis_server.rs:18`) and the manifest (`./Cargo.toml:1971-1972`) agree. The example drives the server with raw tokio sockets and hand-written RESP, not with `Client`.
+
+What proxima adds or lacks for this job:
+
+- Adds: a server at all, with pub/sub brokering in the driver: `RedisBroker` (`proxima-redis/src/broker.rs:66`).
+- Gap: `.any()` and `.accept("redis")`. The crate docs say the open listener mounts redis through `.accept("redis")` (`proxima-redis/src/lib.rs:17-19`), but no compiled file calls it: `grep -rn -E 'accept\("(redis|memcached|amqp|kafka)"\)' --include='*.rs' .` returns only doc comments (9 lines, run 2026-12-03). The compiled path is `.redis(handler)`. Missing example: `Listener::builder().accept("redis")` serving one `GET`.
+
+### Share a pool of connections
+
+Gap, no snippet. `RedisClientUpstream` keeps one cached authenticated connection, "pool of one" (`proxima-redis/src/client/pipe.rs:30-34`), and a pub/sub or MONITOR stream consumes it so the next call reconnects. `grep -rn -i pool proxima-redis/src` returns only those doc lines (`proxima-redis/src/client/pipe.rs:31,94`, run 2026-12-03). Missing example: N concurrent callers against one `Client`, with a decision on whether a pool is wanted at all.
+
 ## Answer table
 
 | question | proxima | redis-rs |
