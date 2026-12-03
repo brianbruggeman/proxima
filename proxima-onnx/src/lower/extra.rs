@@ -567,6 +567,13 @@ fn hard_sigmoid_of(
     pointwise_constant(program, ScalarOp::Maximum, capped, 0.0, rank)
 }
 
+fn sigmoid_of(program: &mut Vec<Op>, source: NodeId, rank: usize) -> NodeId {
+    let negated = pointwise(program, ScalarOp::Negate, source, rank);
+    let exponentiated = pointwise(program, ScalarOp::Exponential, negated, rank);
+    let denominator = pointwise_constant(program, ScalarOp::Add, exponentiated, 1.0, rank);
+    pointwise(program, ScalarOp::Reciprocal, denominator, rank)
+}
+
 /// `Abs(x) = max(x, -x)`: [`ScalarOp::Negate`] then [`ScalarOp::Maximum`],
 /// the same clamp shape [`super::lower_relu`] uses.
 pub(super) fn lower_abs(
@@ -682,6 +689,22 @@ pub(super) fn lower_mish(
     let shifted = pointwise_constant(program, ScalarOp::Add, exponentiated, 1.0, rank);
     let softplus = pointwise(program, ScalarOp::Logarithm, shifted, rank);
     let gate = pointwise(program, ScalarOp::Tanh, softplus, rank);
+    let result = pointwise_pair(program, ScalarOp::Multiply, input.node, gate, rank);
+    bind_pointwise(values, node, input, result);
+    Ok(())
+}
+
+/// `Swish(x; alpha = 1) = x * sigmoid(alpha * x)`.
+pub(super) fn lower_swish(
+    program: &mut Vec<Op>,
+    values: &mut alloc::collections::BTreeMap<String, Value>,
+    node: &NodeProto<'_>,
+) -> Result<(), LowerError> {
+    let alpha = finite_alpha(node, "alpha", 1.0)?;
+    let input = lookup(values, node, 0)?.clone();
+    let rank = real_rank(&input);
+    let scaled = pointwise_constant(program, ScalarOp::Multiply, input.node, alpha, rank);
+    let gate = sigmoid_of(program, scaled, rank);
     let result = pointwise_pair(program, ScalarOp::Multiply, input.node, gate, rank);
     bind_pointwise(values, node, input, result);
     Ok(())

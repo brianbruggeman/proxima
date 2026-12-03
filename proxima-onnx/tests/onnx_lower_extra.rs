@@ -509,3 +509,22 @@ fn onnx_lower_extra_mish() {
         [-0.145_647_46, -0.303_401_46, 0.0, 0.865_098_4, 2.471_392_3]
     );
 }
+
+// x * sigmoid(alpha * x); alpha = 1.5
+#[test]
+fn onnx_lower_extra_swish_with_alpha() {
+    assert_activation!(
+        "Swish",
+        vec![float_attribute("alpha", 1.5)],
+        [-0.032_960_83, -0.182_425_52, 0.0, 0.817_574_5, 2.442_556_6]
+    );
+}
+
+#[test]
+fn onnx_lower_extra_swish_default_alpha_is_one() {
+    assert_activation!(
+        "Swish",
+        Vec::new(),
+        [-0.142_277_62, -0.268_941_42, 0.0, 0.731_058_6, 2.310_354_6]
+    );
+}
