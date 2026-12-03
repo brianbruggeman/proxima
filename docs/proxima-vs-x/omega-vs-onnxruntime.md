@@ -1,0 +1,94 @@
+# omega vs onnxruntime
+
+Counterpart of onnxruntime 1.20.1 (CPU execution provider): `proxima-onnx` parses an ONNX file and lowers it to `proxima_tensor::Op`, which the `proxima-tensor` CPU evaluator runs; onnxruntime runs the graph through its own optimizer and MLAS kernels. The one model compared is BGE-small-en-v1.5 on CPU, one thread, batch 1. No GPU or omega backend run against onnxruntime exists: every row below is the generic CPU evaluator (`evaluate_named` or the `StaticArena` path), not an omega GPU lowering. This page carries no measured number. Every value cell in Measured reads `rerun pending`; the rerun named under the table fills each one with a fresh run at a known commit.
+
+## Answer table
+
+Pinned incumbent: `libonnxruntime.1.20.1.dylib`, sha256 `530cdb5a0de774677d369a83ec8912b0242e9769acd12d34b61412ee6ae368ae` (`tools/ort-arm/src/lib.rs:39-41`). No onnxruntime source checkout at 1.20.1 is used here, so every onnxruntime cell is "upstream docs, not verified here".
+
+| question | omega / proxima | onnxruntime |
+|---|---|---|
+| input format | `proxima_onnx` sans-IO `ModelProto` parser, `proxima-onnx/src/lib.rs:1-2` | native; upstream docs, not verified here |
+| execution | parse, then to `Op` by `lower_graph` (`proxima-onnx/src/lower.rs:205`), then `proxima_tensor::cpu::evaluate_named` or a `StaticArena` (`proxima-onnx/examples/bge_eval.rs:1-5`) | a session over a graph the runtime rewrites first; upstream docs, not verified here |
+| ops supported | 52 lower today, `proxima-onnx/docs/op_coverage.md:5`, generated from `lower_node`'s match arms and guarded by `tests/op_coverage_doc_drift.rs` (`op_coverage.md:3`); an op outside the list returns `LowerError::UnsupportedOp` | not checked here |
+| `no_std` | parser core is `no_std + alloc` and never performs IO, `proxima-onnx/src/lib.rs:12-17`; whether `lower` is `no_std` is not checked | not checked here |
+| new op policy | an op that cannot be composed is a recorded gap, never a new `Op` form, `proxima-onnx/src/lib.rs:8-11` | execution providers per backend; upstream docs, not verified here |
+| CPU kernels | NEON tiles, plus an Accelerate GEMM route that is default-off: `ACCELERATE_GEMM_ENABLED` starts `false` (`proxima-tensor/src/cpu/arena.rs:2865-2866`), switched by `set_accelerate_gemm_enabled` (`arena.rs:2875`) | MLAS; upstream docs, not verified here |
+| who is faster | Measured | Measured |
+
+## Measured
+
+Model: BGE-small-en-v1.5, three fixed sentences, CLS pool and L2 normalize; both arms run one warm-up embed of sentence 0, then `BGE_*_RUNS` runs (default 5) and report per-run means and CoV across run means (`tools/ort-arm/src/bin/bge_ort.rs:1-3`; omega arm `proxima-onnx/examples/bge_eval.rs:326-329`). onnxruntime CPU EP with `intra_op=1`, `inter_op=1`, sequential (`tools/ort-arm/src/session.rs:110-114`). Numeric is f32 for both. Every value cell, and date, machine, commit and runs, reads `rerun pending`. The rerun fills them all: date, machine, omega commit hash plus the onnxruntime library sha, and run count. Ratio is omega over onnxruntime. A row is qualified by `{numeric, backend, model}` (`AGENTS.md`, "Long runs"). The parity rows come first and gate the timing rows. Cite format: `file:line` of the harness code that produces the cell.
+
+### BGE-small-en-v1.5, f32, CPU
+
+| workload | numeric | backend | omega | incumbent | ratio (omega/incumbent) | better | date | machine | commit | runs |
+|---|---|---|---|---|---|---|---|---|---|---|
+| parity: NEON arm embeddings against onnxruntime, cosine and max abs diff per sentence (`tools/ort-arm/src/bin/emb_diff.rs:1-2`; files `proxima-onnx/examples/bge_eval.rs:91-93`) | f32 | CPU, NEON | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending |
+| parity: Accelerate arm embeddings against onnxruntime (`emb_diff.rs:1-2`; `bge_eval.rs:91-93`) | f32 | CPU, Accelerate | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending |
+| ms per sentence, NEON arm (`bge_eval.rs:346`; incumbent `bge_ort.rs:1-3`) | f32 | CPU, NEON | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending |
+| ms per sentence, Accelerate arm (`bge_eval.rs:57-61,251,346`; incumbent `bge_ort.rs:1-3`) | f32 | CPU, Accelerate | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending |
+
+## Run it
+
+Model runs go through `scripts/guard-run.sh SECONDS -- COMMAND [ARG...]` (`scripts/guard-run.sh:2,4`). Build first, with no model loaded; run the built binaries under the guard.
+
+Prerequisites, all outside this repo:
+
+- Model: BGE-small-en-v1.5, public name `BAAI/bge-small-en-v1.5` (https://huggingface.co/BAAI/bge-small-en-v1.5); the repo records the name only (`bge_eval.rs:1`), so the choice of its `onnx/model.onnx` file is an assumption. Set `BGE_MODEL_PATH` to it (`bge_ort.rs:5`; `bge_eval.rs:90`).
+- Incumbent: the prebuilt onnxruntime 1.20.1 CPU library for the host (`onnxruntime-osx-arm64-1.20.1` on Apple silicon), https://github.com/microsoft/onnxruntime/releases. `OrtRuntime::load` hashes the dylib against the pinned sha256 before any symbol is requested, then checks the reported version (`tools/ort-arm/src/lib.rs:138-143`); a mismatch is an error naming expected and actual. Point `ORT_LIB_DIR` at the unpacked `lib/` directory (`lib.rs:38`).
+- `tools/ort-arm` is its own workspace and lockfile, so onnxruntime never reaches the root `Cargo.lock` (`tools/ort-arm/Cargo.toml:8-9`); it dlopens the library and compiles no onnxruntime source (`tools/ort-arm/src/lib.rs:1-4`).
+
+Features: `bge_eval` has no `[[example]]` entry in `proxima-onnx/Cargo.toml`, so it is auto-discovered with no required-features and builds under the default `std` (`proxima-onnx/Cargo.toml:12`). `bge_ort` and `emb_diff` are binaries of `tools/ort-arm` with no features.
+
+```sh
+cargo build --release -p proxima-onnx --example bge_eval
+cd tools/ort-arm && cargo build --release --bin bge_ort --bin emb_diff
+```
+
+Incumbent arm (env `BGE_MODEL_PATH` required, `ORT_LIB_DIR`, `BGE_ORT_RUNS` default 5, `BGE_ORT_EMB_DIR`, `BGE_ORT_PROFILE_PREFIX` for the per-node profiler; `bge_ort.rs:5-6`):
+
+```sh
+BGE_MODEL_PATH=MODEL.onnx ORT_LIB_DIR=ORT_LIB BGE_ORT_EMB_DIR=EMB_ORT \
+  scripts/guard-run.sh 300 -- tools/ort-arm/target/release/bge_ort
+```
+
+Omega arm, same protocol; it writes `prox_neon_emb_<n>.f32` and `prox_accel_emb_<n>.f32` into `BGE_EVAL_EMB_DIR` (`bge_eval.rs:91-93`) and takes the run count from `BGE_EVAL_RUNS` (`:328`):
+
+```sh
+BGE_MODEL_PATH=MODEL.onnx BGE_EVAL_RUNS=5 BGE_EVAL_EMB_DIR=EMB_PROX \
+  scripts/guard-run.sh 300 -- target/release/examples/bge_eval
+```
+
+Parity: `emb_diff <dir_a> <prefix_a> <dir_b> <prefix_b>` reads `<dir>/<prefix>_{0,1,2}.f32` from each side and prints max abs diff and cosine per sentence (`emb_diff.rs:1-2`). The ort arm writes `ort_emb_<n>.f32` (`tools/ort-arm/src/bin/bge_ort.rs:106`).
+
+```sh
+scripts/guard-run.sh 60 -- tools/ort-arm/target/release/emb_diff EMB_PROX prox_neon_emb EMB_ORT ort_emb
+scripts/guard-run.sh 60 -- tools/ort-arm/target/release/emb_diff EMB_PROX prox_accel_emb EMB_ORT ort_emb
+```
+
+The two arms are alternated by hand; no `proxima-onnx` bench calls the incumbent.
+
+## Gaps
+
+Only arms, harness flags and installs that do not exist yet:
+
+| missing | what closes it |
+|---|---|
+| any omega GPU backend vs onnxruntime | an onnxruntime arm with a GPU execution provider (`coreml` or `cuda`) in `tools/ort-arm`, plus an omega lowering run of the same graph; neither exists |
+| multi-thread onnxruntime | `ort-arm` pins `intra_op=1` (`tools/ort-arm/src/session.rs:112`); a thread-count env on `EmbedSession` would add the arm |
+| sequence-length and batch arms | `bge_ort` and `bge_eval` run the three fixed sentences only; a length and batch sweep with an onnxruntime counterpart does not exist (the old harness path `scripts/onnx_reference/` is not in this tree) |
+| driver that alternates the two arms | one script that runs `bge_eval` and `bge_ort` in alternating rounds, records date, machine and both commits, and calls `emb_diff` |
+| onnxruntime 1.20.1 source | only a 1.30.0 checkout is available locally; the 1.20.1 tag is needed to cite kernels for the measured binary |
+| MNIST vs onnxruntime | `ort-arm`'s `EmbedSession` is BGE-shaped, its `embed` (`tools/ort-arm/src/session.rs:223`) takes token ids; an MNIST session is not written |
+| quantized models | no onnxruntime arm on a quantized graph |
+| download source for the ONNX file | the repo names the model, not the file; a manifest line naming the repository path closes it |
+| tokenization | BGE's token ids are hand-built because `proxima-tokenizer` has no WordPiece (`bge_eval.rs:22-29`); both arms receive the same ids |
+
+## Where the designs differ
+
+| aspect | omega / proxima | onnxruntime |
+|---|---|---|
+| lowering time | `lower_graph_pinned_cached` (`proxima-onnx/src/lower.rs:458`) amortizes the per-call re-decode that `lower_graph_pinned` alone would pay (`bge_eval.rs:17-19`) | graph optimized once at session creation; upstream docs, not verified here |
+| arena | one `StaticArena` per distinct pinned sentence length, with the graph's initializers as constants (`bge_eval.rs:11-17`) | upstream docs, not verified here |
+| Accelerate | default-off route, switched by `set_accelerate_gemm_enabled` (`proxima-tensor/src/cpu/arena.rs:2875`); the `bge_eval` arm runs with it off and on (`bge_eval.rs:57-61,251`) | not used |

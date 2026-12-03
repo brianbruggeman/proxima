@@ -1,0 +1,113 @@
+# proxima vs h2
+
+Counterpart of the `h2` crate: proxima's native HTTP/2 stack, a sans-IO frame
+codec, stream/connection state machine and HPACK in `proxima-protocols`,
+driven by an IO adapter in `proxima-http`. This page holds no recorded number:
+every Measured cell is `rerun pending` until the commands under Run it are run
+at a known commit.
+
+## Answer table
+
+Incumbent version: h2 0.4.15 (`Cargo.lock:2050-2051`; registry copy
+`<cargo registry src>/*/h2-0.4.15/`). The workspace requirement is `0.4.14`
+(`Cargo.toml:169`).
+
+| question | proxima | h2 0.4.15 |
+|---|---|---|
+| is proxima faster end to end | no current number. The e2e and tail benches exist (Measured). Their "h2 crate" arm is a bench-only listener on the h2 crate driven by the same h2-crate client, not the bare crate, `benches/common/h2_external.rs:1-9`, `benches/http/h2_native_vs_h2_crate_e2e.rs:12-15` | n/a |
+| memory per request | no current number. `h2_native_vs_h2_crate_alloc` counts bytes and allocations per request for `proxima_native`, `proxima_h2_crate` and `hyper_http2`, `h2_native_vs_h2_crate_alloc.rs:274-276`. `docs/proxima-h2/alloc-budget.md:36,42` names the one per-request `Vec<(Bytes,Bytes)>` proxima still allocates | n/a |
+| HPACK Huffman | no current number. `hpack_huffman` times encode and decode against a vendored h2 copy, `proxima-protocols/benches/hpack_huffman.rs:56,69,97,109` | private `hpack` module, not importable, `h2-0.4.15/src/lib.rs:111` |
+| what it is | sans-IO codec: frame parse/encode, stream FSM, connection FSM, HPACK, `proxima-protocols/src/http2_codec/mod.rs:1-13` | HTTP/2 client and server over tokio IO, `h2-0.4.15/src/lib.rs` (`pub mod client`, `:127`) |
+| runtime coupling | none in the codec. The std IO adapter is `proxima-http::http2` and keeps tokio at its edge, `http2_codec/mod.rs:34-36` | requires `tokio` with `io-util`, `h2-0.4.15/Cargo.toml:102-104` |
+| `no_std` | `--no-default-features --features http2_codec` is tier-3 (stream FSM only); `http2_codec-alloc` adds frame, stream table, connection, `proxima-protocols/src/http2_codec/mod.rs:18-26`; features at `proxima-protocols/Cargo.toml:257-263` | not offered, upstream docs, not verified here beyond the tokio dependency above |
+| connection FSM | `Connection::feed(&mut self, bytes)`, `http2_codec/connection.rs:250,507` | internal `proto` module, public only under `unstable`, `h2-0.4.15/src/lib.rs:116-118` |
+| frame layer public | `FrameHeader::parse` `proxima-protocols/src/http2_codec/frame.rs:112`, `parse_payload` `:460`, `encode_frame` `:606`, `encode_frame_vectored` `:662` | `frame` is `pub` only with feature `unstable`, `h2-0.4.15/src/lib.rs:123-125`; `Head::parse` `h2-0.4.15/src/frame/head.rs:40`. HPACK stays private (`mod hpack`, `h2-0.4.15/src/lib.rs:111`) |
+| HPACK | `proxima-protocols/src/hpack/{encoder,decoder,dynamic_table,huffman,integer,static_table}.rs` | private `hpack` module, not importable |
+| hpack bench incumbent | compares against a vendored copy of the h2-0.4.14 Huffman table, not the live crate, `proxima-protocols/benches/hpack_huffman.rs:16-19` | n/a |
+| encode output | `encode_frame_vectored` returns segments so DATA payload is not copied (bench group `h2_frame_data_encode`, `benches/http/h2_native_vs_h2_crate.rs:259-313`) | h2 builds frames into its codec buffer, upstream docs, not verified here |
+
+## What in proxima uses the h2 crate
+
+Nothing in a library path. The root crate declares it optional with
+`features = ["unstable"]` (`Cargo.toml:380`). It is enabled only by the
+`tokio` feature (`Cargo.toml:716,724`), and the comment there says it is "only
+used by benches/e2e tests comparing proxima's native h2 driver against it
+(never by proxima's own code)" (`Cargo.toml:720-723`). The client call sites
+are `benches/http/h2_native_vs_h2_crate_e2e.rs:196-252`; the server on the h2
+crate is a bench-only listener, `benches/common/h2_external.rs:46,77`
+(its header says "bench-comparison code, not production code", `:8-9`). The
+frame benches call the h2 crate's `frame` module
+(`h2_native_vs_h2_crate.rs:13-15`). `grep 'h2::'` over `src/` finds no call
+(only `src/settings/tuning.rs:11`, a doc comment).
+
+## Measured
+
+No number on this page comes from an old run. Every cell is `rerun pending`
+until the commands under Run it are run at a known commit; the row then carries
+the date, machine, commit and run count of that run. Ratio is proxima over
+incumbent. Lower is better in every time and bytes row. Each arm cite is the
+`file:line` of the proxima arm and the incumbent arm.
+
+What the "h2 crate" arm is. The frame and HPACK rows time bare crate code
+(the HPACK incumbent is a vendored copy, `hpack_huffman.rs:16-19`). The e2e,
+tail and alloc rows compare proxima's native listener against a bench-only
+listener on the h2 crate (`benches/common/h2_external.rs`), with the same h2
+crate client driving both.
+
+| arm (proxima / incumbent) | proxima | incumbent | ratio | better | date | machine | commit | runs |
+|---|---|---|---|---|---|---|---|---|
+| frame header parse (`h2_native_vs_h2_crate.rs:47` / `:54`) | rerun pending | rerun pending | rerun pending | lower | rerun pending | rerun pending | rerun pending | rerun pending |
+| frame header encode (`benches/http/h2_native_vs_h2_crate.rs:83` / `:92`) | rerun pending | rerun pending | rerun pending | lower | rerun pending | rerun pending | rerun pending | rerun pending |
+| DATA parse, per payload size (`benches/http/h2_native_vs_h2_crate.rs:121` / `:139`) | rerun pending | rerun pending | rerun pending | lower | rerun pending | rerun pending | rerun pending | rerun pending |
+| PING parse (`benches/http/h2_native_vs_h2_crate.rs:169` / `:184`) | rerun pending | rerun pending | rerun pending | lower | rerun pending | rerun pending | rerun pending | rerun pending |
+| SETTINGS parse, per entry count (`benches/http/h2_native_vs_h2_crate.rs:228` / `:243`) | rerun pending | rerun pending | rerun pending | lower | rerun pending | rerun pending | rerun pending | rerun pending |
+| DATA encode, contiguous and vectored vs `h2_crate_head_only`: `proxima_native_contiguous` (`benches/http/h2_native_vs_h2_crate.rs:269`), `proxima_native_vectored` (`:286`) / `h2_crate_head_only` (`:313`; the h2 arm encodes the header only) | rerun pending | rerun pending | rerun pending | lower | rerun pending | rerun pending | rerun pending | rerun pending |
+| SETTINGS encode (`benches/http/h2_native_vs_h2_crate.rs:344` / `:369`) | rerun pending | rerun pending | rerun pending | lower | rerun pending | rerun pending | rerun pending | rerun pending |
+| e2e `best_case_get_minimal`: `proxima_native` (`benches/http/h2_native_vs_h2_crate_e2e.rs:281`) / `h2_crate` (`:272`) | rerun pending | rerun pending | rerun pending | lower | rerun pending | rerun pending | rerun pending | rerun pending |
+| e2e `balanced_browser_get`: `proxima_native` (`benches/http/h2_native_vs_h2_crate_e2e.rs:309`) / `h2_crate` (`:300`) | rerun pending | rerun pending | rerun pending | lower | rerun pending | rerun pending | rerun pending | rerun pending |
+| e2e `worst_case_post_echo_32kib`: `proxima_native` (`benches/http/h2_native_vs_h2_crate_e2e.rs:341`) / `h2_crate` (`:330`) | rerun pending | rerun pending | rerun pending | lower | rerun pending | rerun pending | rerun pending | rerun pending |
+| tail p50 and p99 at concurrency 1, 10, 100 (`h2_native_vs_h2_crate_tail.rs:231` / `:230`) | rerun pending | rerun pending | rerun pending | lower | rerun pending | rerun pending | rerun pending | rerun pending |
+| alloc bytes per request (`h2_native_vs_h2_crate_alloc.rs:275` / `:274`) | rerun pending | rerun pending | rerun pending | lower | rerun pending | rerun pending | rerun pending | rerun pending |
+| alloc allocations per request (`benches/http/h2_native_vs_h2_crate_alloc.rs:275` / `:274`) | rerun pending | rerun pending | rerun pending | lower | rerun pending | rerun pending | rerun pending | rerun pending |
+| HPACK Huffman encode, per payload (`proxima-protocols/benches/hpack_huffman.rs:56` / `:69`) | rerun pending | rerun pending | rerun pending | lower | rerun pending | rerun pending | rerun pending | rerun pending |
+| HPACK Huffman decode, per payload (`hpack_huffman.rs:97` / `:109`) | rerun pending | rerun pending | rerun pending | lower | rerun pending | rerun pending | rerun pending | rerun pending |
+| `h2_native_frame` parse and encode, proxima only (`benches/http/h2_native_frame.rs:50,56,80,117,148,190`) | rerun pending | no arm | n/a | lower | rerun pending | rerun pending | rerun pending | rerun pending |
+
+The alloc bench also has a `hyper_http2` arm (`h2_native_vs_h2_crate_alloc.rs:276`)
+that is not an h2 crate comparison. The command for each row is under Run it.
+
+
+## Run it
+
+```
+cd <repo root>
+cargo bench --bench h2_native_vs_h2_crate        --features http2,tokio
+cargo bench --bench h2_native_vs_h2_crate_e2e    --features http2,tokio,http1
+cargo bench --bench h2_native_vs_h2_crate_tail   --features http2,tokio,http1
+cargo bench --bench h2_native_vs_h2_crate_alloc  --features http2,tokio,http-hyper
+cargo bench --bench h2_native_frame              --features http2,tokio
+cargo bench -p proxima-protocols --bench hpack_huffman --features hpack
+```
+
+Features are the `required-features` lines in `Cargo.toml`:
+`h2_native_frame` `Cargo.toml:1361`, `h2_native_vs_h2_crate` `:1367`, `..._e2e` `:1373`,
+`..._tail` `:1379`, `..._alloc` `:1385`; and `proxima-protocols/Cargo.toml:483`
+(`hpack_huffman`). `tail` and `alloc` are not criterion benches; they print
+their own tables (`h2_native_vs_h2_crate_tail.rs:21-23`,
+`h2_native_vs_h2_crate_alloc.rs:12-16`). Not run in this pass.
+
+## Gaps
+
+| missing comparison | artifact that closes it |
+|---|---|
+| HPACK against the live h2 crate | h2 keeps `hpack` private; the vendored copy (`hpack_huffman.rs:16-19`) can drift from 0.4.15. A bench pinned to the lock version, or a diff check on the vendored table |
+
+## Where the designs differ
+
+| aspect | proxima | h2 crate |
+|---|---|---|
+| layering | frame, stream, connection are separate sans-IO layers; IO adapter sits outside, `http2_codec/mod.rs:6-13,34` | codec, proto and client/server in one tokio-coupled crate |
+| DATA encode | vectored segments, payload `Bytes` shared by refcount, `proxima-protocols/src/http2_codec/frame.rs:662`; bench note at `h2_native_vs_h2_crate.rs:19-22` | not verified here |
+| compared scope in DATA encode | the h2 arm is labelled `h2_crate_head_only` (`h2_native_vs_h2_crate.rs:313`), so it encodes the header only | n/a |
+| header events | owned `Vec<(Bytes,Bytes)>` per request, recycled per connection, `docs/proxima-h2/alloc-budget.md:36,42` | not verified here |
+| feature tiers | `http2_codec` / `-alloc` split, `proxima-protocols/Cargo.toml:257-263` | no |
