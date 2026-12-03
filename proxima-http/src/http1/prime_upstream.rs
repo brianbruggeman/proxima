@@ -117,24 +117,21 @@ fn build_prime_upstream(
     build_prime_upstream_with_tls(url, label, config, response, proxy, transport, None)
 }
 
-fn build_prime_upstream_with_tls(
-    url: &str,
-    label: &str,
-    mut config: crate::http1::http_config::HttpUpstreamConfig,
-    response: crate::http1::response_config::ResponseHandlingConfig,
-    proxy: Option<&str>,
-    transport: Option<&str>,
-    tls_client: Option<&proxima_tls::TlsClientConfig>,
-) -> Result<PipeHandle, ProximaError> {
-    // a bare `host:port` with no `http://`/`https://` scheme (e.g. the
-    // common Ollama-style `"127.0.0.1:11434"`) is a config error, not a
-    // silent normalization to `http://` — `url::Url::parse` already
-    // refuses it ("relative URL without a base"), so this is the existing
-    // behavior, asserted by `build_rejects_bare_host_without_scheme` rather
-    // than left as an accident of the error message.
+/// Parse and validate an h1 upstream base url: the single check shared by
+/// [`PrimeHttpPipeFactory`] and any caller that wants a malformed url to fail
+/// at build time rather than at the first request.
+///
+/// A bare `host:port` with no `http://`/`https://` scheme (the common
+/// Ollama-style `"127.0.0.1:11434"`) is a config error, not a silent
+/// normalization — `url::Url::parse` refuses it ("relative URL without a
+/// base"). `transport == Some("tls")` asserts the wire must be TLS, so an
+/// `http://` url paired with it is refused rather than downgraded to plaintext.
+/// On success the returned [`Url`] is guaranteed to have an `http`/`https`
+/// scheme, a host and a port (explicit or the scheme default).
+#[must_use = "the parsed url carries the validated scheme, host, port and base path"]
+pub fn parse_h1_upstream_url(url: &str, transport: Option<&str>) -> Result<Url, ProximaError> {
     let parsed =
         Url::parse(url).map_err(|err| ProximaError::Config(format!("parse url `{url}`: {err}")))?;
-    config.base_path = base_path_prefix(parsed.path());
     let secure = match parsed.scheme() {
         "https" => true,
         "http" => false,
@@ -144,15 +141,33 @@ fn build_prime_upstream_with_tls(
             )));
         }
     };
-    // `.tls()` asserts the wire MUST be TLS — an `http://` dial url paired
-    // with it is a config error, never a silent plaintext downgrade (the
-    // bug `Transport::Tls` used to hide entirely: `canonical_http` never
-    // forwarded `transport`, so this check was unreachable).
+    // never a silent plaintext downgrade: `.tls()` with an `http://` url is an error.
     if transport == Some("tls") && !secure {
         return Err(ProximaError::Config(format!(
             "url `{url}` is http:// but .tls() asserts the wire must be TLS; use an https:// url"
         )));
     }
+    if parsed.host_str().is_none() {
+        return Err(ProximaError::Config(format!("url `{url}` has no host")));
+    }
+    if parsed.port_or_known_default().is_none() {
+        return Err(ProximaError::Config(format!("url `{url}` has no port")));
+    }
+    Ok(parsed)
+}
+
+fn build_prime_upstream_with_tls(
+    url: &str,
+    label: &str,
+    mut config: crate::http1::http_config::HttpUpstreamConfig,
+    response: crate::http1::response_config::ResponseHandlingConfig,
+    proxy: Option<&str>,
+    transport: Option<&str>,
+    tls_client: Option<&proxima_tls::TlsClientConfig>,
+) -> Result<PipeHandle, ProximaError> {
+    let parsed = parse_h1_upstream_url(url, transport)?;
+    config.base_path = base_path_prefix(parsed.path());
+    let secure = parsed.scheme() == "https";
     let host = parsed
         .host_str()
         .ok_or_else(|| ProximaError::Config(format!("url `{url}` has no host")))?
@@ -461,6 +476,62 @@ mod tests {
             factory.build(&serde_json::json!({"url": "127.0.0.1:11434"}), None),
         );
         assert!(matches!(outcome, Err(ProximaError::Config(_))));
+    }
+
+    #[test]
+    fn parse_h1_upstream_url_accepts_real_urls() {
+        let cases = [
+            ("http://127.0.0.1:8080", "http", "127.0.0.1", 8080, "/"),
+            (
+                "https://api.example.com/v1/",
+                "https",
+                "api.example.com",
+                443,
+                "/v1/",
+            ),
+            ("http://[::1]:9000", "http", "[::1]", 9000, "/"),
+        ];
+        for (input, scheme, host, port, path) in cases {
+            let parsed = parse_h1_upstream_url(input, None).expect("real url must be accepted");
+            assert_eq!(parsed.scheme(), scheme, "{input}");
+            assert_eq!(parsed.host_str(), Some(host), "{input}");
+            assert_eq!(parsed.port_or_known_default(), Some(port), "{input}");
+            assert_eq!(parsed.path(), path, "{input}");
+        }
+    }
+
+    #[test]
+    fn parse_h1_upstream_url_refuses_with_exact_messages() {
+        let cases = [
+            (
+                "127.0.0.1:11434",
+                None,
+                "parse url `127.0.0.1:11434`: relative URL without a base",
+            ),
+            (
+                "ftp://example.com",
+                None,
+                "unsupported url scheme `ftp` (only http / https)",
+            ),
+            (
+                "unix:/x",
+                None,
+                "unsupported url scheme `unix` (only http / https)",
+            ),
+            (
+                "http://example.com",
+                Some("tls"),
+                "url `http://example.com` is http:// but .tls() asserts the wire must be TLS; use an https:// url",
+            ),
+            ("http://", None, "parse url `http://`: empty host"),
+        ];
+        for (input, transport, message) in cases {
+            let err = parse_h1_upstream_url(input, transport).expect_err("must be refused");
+            assert!(
+                matches!(&err, ProximaError::Config(text) if text == message),
+                "{input}: {err:?}"
+            );
+        }
     }
 
     /// The nested-path headline case end to end through the factory: a

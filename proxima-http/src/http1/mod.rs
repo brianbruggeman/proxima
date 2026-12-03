@@ -68,7 +68,7 @@ pub use http_config::{HeaderForward, HttpConfig, HttpHeadersConfig, HttpUpstream
 #[cfg(feature = "http1")]
 pub use listener::H1ListenProtocol;
 #[cfg(feature = "http1-stream-client")]
-pub use prime_upstream::PrimeHttpPipeFactory;
+pub use prime_upstream::{PrimeHttpPipeFactory, parse_h1_upstream_url};
 pub use response_config::{
     ResponseBodyMode, ResponseHandling, ResponseHandlingConfig, ResponseHeaderMode,
 };
