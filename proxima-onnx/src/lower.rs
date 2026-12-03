@@ -536,6 +536,7 @@ pub const SUPPORTED_OPS: &[&str] = &[
     "Abs",
     "Celu",
     "Elu",
+    "HardSigmoid",
 ];
 
 fn lower_node(
@@ -612,6 +613,7 @@ fn lower_node(
         "Abs" => extra::lower_abs(program, values, node),
         "Celu" => extra::lower_celu(program, values, node),
         "Elu" => extra::lower_elu(program, values, node),
+        "HardSigmoid" => extra::lower_hard_sigmoid(program, values, node),
         other => Err(LowerError::UnsupportedOp {
             name: node.name.to_string(),
             op_type: other.to_string(),

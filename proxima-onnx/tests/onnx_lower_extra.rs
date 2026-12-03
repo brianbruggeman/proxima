@@ -461,3 +461,16 @@ fn onnx_lower_extra_elu_rejects_a_non_finite_alpha() {
         "{outcome:?}"
     );
 }
+
+// the node suite's test_hardsigmoid_example: alpha = 0.5, beta = 0.6
+#[test]
+fn onnx_lower_extra_hard_sigmoid_with_alpha_and_beta() {
+    let attribute = vec![float_attribute("alpha", 0.5), float_attribute("beta", 0.6)];
+
+    assert_activation!("HardSigmoid", attribute, [0.0, 0.1, 0.6, 1.0, 1.0]);
+}
+
+#[test]
+fn onnx_lower_extra_hard_sigmoid_defaults_are_a_fifth_and_a_half() {
+    assert_activation!("HardSigmoid", Vec::new(), [0.0, 0.3, 0.5, 0.7, 1.0]);
+}

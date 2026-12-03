@@ -554,6 +554,19 @@ fn exponential_minus_one(program: &mut Vec<Op>, source: NodeId, rank: usize) -> 
     pointwise_constant(program, ScalarOp::Add, exponentiated, -1.0, rank)
 }
 
+fn hard_sigmoid_of(
+    program: &mut Vec<Op>,
+    source: NodeId,
+    alpha: ConstantLiteral,
+    beta: ConstantLiteral,
+    rank: usize,
+) -> NodeId {
+    let scaled = pointwise_constant(program, ScalarOp::Multiply, source, alpha, rank);
+    let shifted = pointwise_constant(program, ScalarOp::Add, scaled, beta, rank);
+    let capped = pointwise_constant(program, ScalarOp::Minimum, shifted, 1.0, rank);
+    pointwise_constant(program, ScalarOp::Maximum, capped, 0.0, rank)
+}
+
 /// `Abs(x) = max(x, -x)`: [`ScalarOp::Negate`] then [`ScalarOp::Maximum`],
 /// the same clamp shape [`super::lower_relu`] uses.
 pub(super) fn lower_abs(
@@ -608,6 +621,21 @@ pub(super) fn lower_elu(
     let shifted = exponential_minus_one(program, input.node, rank);
     let negative = pointwise_constant(program, ScalarOp::Multiply, shifted, alpha, rank);
     let result = pointwise_select(program, gate, input.node, negative, rank);
+    bind_pointwise(values, node, input, result);
+    Ok(())
+}
+
+/// `HardSigmoid(x; alpha = 0.2, beta = 0.5) = max(0, min(1, alpha * x + beta))`.
+pub(super) fn lower_hard_sigmoid(
+    program: &mut Vec<Op>,
+    values: &mut alloc::collections::BTreeMap<String, Value>,
+    node: &NodeProto<'_>,
+) -> Result<(), LowerError> {
+    let alpha = finite_alpha(node, "alpha", 0.2)?;
+    let beta = finite_alpha(node, "beta", 0.5)?;
+    let input = lookup(values, node, 0)?.clone();
+    let rank = real_rank(&input);
+    let result = hard_sigmoid_of(program, input.node, alpha, beta, rank);
     bind_pointwise(values, node, input, result);
     Ok(())
 }
