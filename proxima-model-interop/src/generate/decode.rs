@@ -5,6 +5,7 @@ use std::borrow::Cow;
 #[cfg(all(feature = "instrument", feature = "metal", target_os = "macos"))]
 use std::thread;
 
+use proxima_core::accept_rule::AcceptRule;
 use proxima_core::kv_carry::{
     Appended, Extent, KvCarry, KvCarryError, KvCommand, KvEvent, RowPair,
 };
@@ -398,6 +399,10 @@ fn prefill_one_evaluation_requested(serving_config: &ServingConfig) -> bool {
     (serving_config.prefill_one_evaluation
         || std::env::var_os("PROXIMA_PREFILL_ONE_EVALUATION").is_some())
         && std::env::var_os("PROXIMA_PREFILL_SEQUENTIAL").is_none()
+}
+
+fn exact_token(drafted: &u32, chosen: &u32) -> f32 {
+    if drafted == chosen { 1.0 } else { 0.0 }
 }
 
 /// One step's own token selection, shared by the ordinary single-row decode
@@ -5858,7 +5863,12 @@ not read this cache format; only the single-row decode kernel reads it from the 
                         // selection, `emitted`'s own last element the
                         // correction (a mismatch) or the bonus token (every
                         // draft matched).
-                        let accepted = emitted.len() - 1;
+                        let accept_rule = AcceptRule {
+                            max_rows: u16::try_from(speculative_draft.len()).unwrap_or(u16::MAX),
+                            ..AcceptRule::default()
+                        };
+                        let accepted =
+                            accept_rule.accepted_rows(&speculative_draft, &emitted, exact_token);
                         let drafting_type = drafter_set.active_type().or_else(|| {
                             model_drafted.then_some(crate::SpeculativeType::DraftSimple)
                         });
