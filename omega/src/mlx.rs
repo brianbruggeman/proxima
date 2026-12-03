@@ -41,6 +41,21 @@ pub fn linked() -> bool {
 /// Runs the GDN recurrence through the linked MLX native runtime.
 pub fn run_gdn_prefill_scan(scan: GdnPrefillScan<'_>) -> Result<(), TensorError> {
     let shape = scan.shape;
+    if shape.kv_heads != shape.heads
+        || scan.query_key_head_stride != 1
+        || scan.query_key_dim_stride != shape.heads
+    {
+        return Err(TensorError::UnsupportedGdnPrefillLayout {
+            backend: "mlx",
+            positions: shape.positions,
+            key_dim: shape.key_dim,
+            value_dim: shape.value_dim,
+            heads: shape.heads,
+            kv_heads: shape.kv_heads,
+            head_stride: scan.query_key_head_stride,
+            dim_stride: scan.query_key_dim_stride,
+        });
+    }
     let status = unsafe {
         proxima_mlx_gdn_scan(
             scan.query.as_ptr(),
@@ -79,6 +94,68 @@ mod tests {
     use super::*;
     use proxima_tensor::cpu::run_gdn_prefill_scan as run_cpu;
     use proxima_tensor::gdn::{GdnPrefillScan, GdnPrefillShape};
+
+    fn refused(shape: GdnPrefillShape, head_stride: usize, dim_stride: usize) -> TensorError {
+        let query = vec![0.0; shape.positions * shape.key_dim * shape.kv_heads];
+        let key = query.clone();
+        let value = vec![0.0; shape.output_len()];
+        let gate = vec![0.0; shape.positions * shape.heads];
+        let beta = gate.clone();
+        let mut state = vec![0.0; shape.state_len()];
+        let mut output = vec![0.0; shape.output_len()];
+        run_gdn_prefill_scan(GdnPrefillScan {
+            shape,
+            query: &query,
+            key: &key,
+            query_key_head_stride: head_stride,
+            query_key_dim_stride: dim_stride,
+            value: &value,
+            gate: &gate,
+            beta: &beta,
+            inv_sqrt_key_dim: 0.5,
+            state: &mut state,
+            output: &mut output,
+        })
+        .expect_err("mlx bridge must refuse a layout it cannot compute")
+    }
+
+    #[test]
+    fn mlx_refuses_grouped_kv_heads_and_names_the_shape() {
+        let shape = GdnPrefillShape {
+            positions: 3,
+            key_dim: 4,
+            value_dim: 5,
+            heads: 4,
+            kv_heads: 2,
+        };
+        let error = refused(shape, 1, 2);
+        assert!(matches!(
+            error,
+            TensorError::UnsupportedGdnPrefillLayout {
+                heads: 4,
+                kv_heads: 2,
+                ..
+            }
+        ));
+        let message = error.to_string();
+        assert!(message.contains("heads=4"), "{message}");
+        assert!(message.contains("kv_heads=2"), "{message}");
+    }
+
+    #[test]
+    fn mlx_refuses_non_contiguous_strides_and_names_them() {
+        let shape = GdnPrefillShape {
+            positions: 3,
+            key_dim: 4,
+            value_dim: 5,
+            heads: 2,
+            kv_heads: 2,
+        };
+        let error = refused(shape, 4, 1);
+        let message = error.to_string();
+        assert!(message.contains("query_key_head_stride=4"), "{message}");
+        assert!(message.contains("query_key_dim_stride=1"), "{message}");
+    }
 
     #[test]
     fn mlx_matches_cpu_on_multi_position_scan() {

@@ -488,6 +488,23 @@ pub enum TensorError {
     #[error("invalid gdn prefill scan shape: {reason}")]
     InvalidGdnPrefillShape { reason: &'static str },
 
+    /// A backend that only computes the contiguous, `kv_heads == heads` GDN
+    /// layout was handed a scan outside it; refused with the shape and strides
+    /// rather than reading query/key at the wrong offsets.
+    #[error(
+        "gdn prefill scan unsupported by {backend}: positions={positions} key_dim={key_dim} value_dim={value_dim} heads={heads} kv_heads={kv_heads} query_key_head_stride={head_stride} query_key_dim_stride={dim_stride} (needs kv_heads == heads, head stride 1, dim stride {heads})"
+    )]
+    UnsupportedGdnPrefillLayout {
+        backend: &'static str,
+        positions: usize,
+        key_dim: usize,
+        value_dim: usize,
+        heads: usize,
+        kv_heads: usize,
+        head_stride: usize,
+        dim_stride: usize,
+    },
+
     /// [`crate::spec::sliding_pattern_descriptor_from_gguf`] needed a metadata key or
     /// tensor directory entry the header does not carry (or carries with an
     /// unsupported wire type); `name` is the key or tensor name.

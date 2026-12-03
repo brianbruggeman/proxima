@@ -17,15 +17,15 @@ Incumbent: MLX, no local checkout and no version recorded in the tree. Every MLX
 | model format | writes MLX plain and affine 4-bit directories: `export_mlx_directory`, `proxima-model-interop/src/transform/mlx_directory.rs:61`; `export_affine`, `mlx_affine.rs:284`. Reads MLX plain through the HF path; refuses MLX affine quantized by design, `MlxQuantizedNotLoadable`, `proxima-model-interop/src/error.rs:671`, `TODO.md:269-270` | MLX / mlx-lm directories, upstream docs, not verified here |
 | array API | none; program as data, `omega/README.md:35` | lazy arrays with `eval()`, upstream docs, not verified here beyond the two `eval()` calls at `mlx_bridge.cc:47-48` |
 
-Call site: a search of the tree (excluding `.wt/`, `.claude/` and `target/`) for `run_gdn_prefill_scan` finds the MLX wrapper's own definition and test (`omega/src/mlx.rs:42`, `:121`), the CPU reference, and no other caller of the MLX one. The only other `mlx` module reference is the import at `proxima-model-interop/src/generate/mod.rs:64-65` (under `feature = "mlx-gdn"`); no `mlx::` call follows it in `proxima-model-interop/src`. I found no code that dispatches `GdnPrefillBackend::Mlx` to the bridge.
+Call site: a search of the tree (excluding `.wt/`, `.claude/` and `target/`) for `run_gdn_prefill_scan` finds the MLX wrapper's own definition and tests (`omega/src/mlx.rs:42`, `:106`, `:198`), the CPU reference, and no other caller of the MLX one. The only other `mlx` module reference is the import at `proxima-model-interop/src/generate/mod.rs:64-65` (under `feature = "mlx-gdn"`); no `mlx::` call follows it in `proxima-model-interop/src`. I found no code that dispatches `GdnPrefillBackend::Mlx` to the bridge.
 
 ## Measured
 
-Every cell below reads `rerun pending`: the rerun fills every cell, and no number from an earlier run is carried here. The one arm is an output-agreement test, MLX against the proxima CPU reference on one fixed shape: 3 positions, key_dim 4, value_dim 5, heads 2, kv_heads 2 (`omega/src/mlx.rs:85-91`), asserting state and output differ by at most 1e-5 (`:145-146`). No arm times MLX, so there is no timing row.
+Every cell below reads `rerun pending`: the rerun fills every cell, and no number from an earlier run is carried here. The one arm is an output-agreement test, MLX against the proxima CPU reference on one fixed shape: 3 positions, key_dim 4, value_dim 5, heads 2, kv_heads 2 (`omega/src/mlx.rs:162-168`), asserting state and output differ by at most 1e-5 (`:222-223`). No arm times MLX, so there is no timing row.
 
 | workload | numeric | backend | omega | incumbent | ratio (omega/incumbent) | better | date | machine | commit | runs |
 |---|---|---|---|---|---|---|---|---|---|---|
-| parity: GDN prefill scan state and output, `mlx_matches_cpu_on_multi_position_scan` `omega/src/mlx.rs:83-84` | f32 | cpu (omega reference) vs mlx | rerun pending | rerun pending | rerun pending | agree within 1e-5 | rerun pending | rerun pending | rerun pending | rerun pending |
+| parity: GDN prefill scan state and output, `mlx_matches_cpu_on_multi_position_scan` `omega/src/mlx.rs:160-161` | f32 | cpu (omega reference) vs mlx | rerun pending | rerun pending | rerun pending | agree within 1e-5 | rerun pending | rerun pending | rerun pending | rerun pending |
 
 ## Run it
 
@@ -36,15 +36,15 @@ cd <repo root>
 PROXIMA_MLX_PREFIX=<mlx install prefix> scripts/guard-run.sh 600 -- cargo test -p proxima-omega --features mlx-gdn mlx_matches_cpu_on_multi_position_scan
 ```
 
-- Feature `mlx-gdn`: `omega/Cargo.toml:23`. The test sits in `omega/src/mlx.rs`, so it is gated by `cfg(proxima_mlx)`, not only by the feature (`omega/src/lib.rs:110-111`). The test filter is a substring of the test name at `omega/src/mlx.rs:84`.
+- Feature `mlx-gdn`: `omega/Cargo.toml:23`. The test sits in `omega/src/mlx.rs`, so it is gated by `cfg(proxima_mlx)`, not only by the feature (`omega/src/lib.rs:110-111`). The test filter is a substring of the test name at `omega/src/mlx.rs:161`.
 - The repo's other pages use `cargo val` for omega tests (`docs/omega/03-train.md:67-68`); it is not defined in `.cargo/config.toml`, so the command above uses plain `cargo test`.
 
 ## Gaps
 
 | missing comparison | artifact that closes it |
 |---|---|
-| bridge covers kv_heads < heads | the MLX bridge computes key heads as `key_dim * heads` (`omega/src/mlx_bridge.cc:27`, indexing query and key at `:31-34`) and takes no `kv_heads`: its FFI declaration `proxima_mlx_gdn_scan` (`omega/src/mlx.rs:18-31`) lists only `heads`, while `GdnPrefillShape` (`proxima-tensor/src/gdn.rs:21-27`) carries `kv_heads` and the CPU reference accepts any `kv_heads` that divides `heads` (`gdn.rs:91-96`); today's Rust wrapper `run_gdn_prefill_scan` (`omega/src/mlx.rs:42-79`) forwards `heads` and drops `kv_heads` with no refusal, and no non-test caller exists to refuse earlier (see Call site), so nothing rejects `kv_heads != heads` before the call. Closing it: a parity test with `kv_heads < heads`, plus either a `kv_heads` argument in the bridge or a refusal in the wrapper |
-| bridge honors the scan's strides | `GdnPrefillScan` carries `query_key_head_stride` and `query_key_dim_stride` (the fixture sets 1 and 2, `omega/src/mlx.rs:111-112`); the wrapper does not forward them and the bridge wraps the raw pointers as `{key_dim, heads}` arrays and has no stride input (`mlx_bridge.cc:31-34`); a parity test at a stride pair other than the fixture's closes it |
+| bridge covers kv_heads < heads | the MLX bridge computes key heads as `key_dim * heads` (`omega/src/mlx_bridge.cc:27`, indexing query and key at `:31-34`) and takes no `kv_heads`: its FFI declaration `proxima_mlx_gdn_scan` (`omega/src/mlx.rs:18-31`) lists only `heads`, while `GdnPrefillShape` (`proxima-tensor/src/gdn.rs:21-27`) carries `kv_heads` and the CPU reference accepts any `kv_heads` that divides `heads` (`gdn.rs:91-96`); the Rust wrapper `run_gdn_prefill_scan` (`omega/src/mlx.rs:42-94`) refuses `kv_heads != heads` before the call (`omega/src/mlx.rs:44-46`) with an error naming the shape, `UnsupportedGdnPrefillLayout` (`:48-57`; test `mlx_refuses_grouped_kv_heads_and_names_the_shape`, `:122-123`), so a grouped-head scan gets an error, not a wrong answer. Closing it: a `kv_heads` argument in the bridge and a parity test with `kv_heads < heads` |
+| bridge honors the scan's strides | `GdnPrefillScan` carries `query_key_head_stride` and `query_key_dim_stride` (the fixture sets 1 and 2, `omega/src/mlx.rs:188-189`); the wrapper refuses any pair other than head stride 1 and dim stride `heads` (`omega/src/mlx.rs:44-46`; test `mlx_refuses_non_contiguous_strides_and_names_them`, `:145-146`), because the bridge wraps the raw pointers as `{key_dim, heads}` arrays and has no stride input (`mlx_bridge.cc:31-34`); stride arguments in the bridge and a parity test at another stride pair close it |
 | MLX GDN scan vs omega's Metal GDN kernel, timed | a bench of `omega/src/mlx.rs:42` against `render_gated_delta_net` (`omega/src/msl/signature_tokens_prelude.rs:1082`) on one shape; none exists |
 | any end-to-end omega-vs-MLX number | an MLX arm in `proxima-model-interop/examples/kv_scoreboard.rs`, the cross-engine decode harness, with token ids matched before any timing; none exists |
 | MLX directories read by mlx-lm | the integration check named at `TODO.md:275` (exported directories "never yet loaded by mlx-lm"); no mlx-lm check is in the tree |
