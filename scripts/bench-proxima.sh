@@ -7,13 +7,21 @@
 #
 # outputs: benches/RESULTS_bench-proxima_<platform>.md
 
+# SC2129 is a style note on the per-section header printfs, which interleave with
+# the run_bench rows that also append to RESULTS, so they cannot share one redirect.
+# shellcheck disable=SC2129
 set -euo pipefail
 
 script_dir="$(cd "$(dirname "$0")" && pwd)"
 # shellcheck source=./_bench-common.sh
 source "${script_dir}/_bench-common.sh"
 
-FEATURES="runtime-prime-full,runtime-tokio,http,tls,websocket,websocket-frame,websocket-upstream,redis-listener,memcached-listener,mqtt-listener,amqp-listener,kafka-listener,grpc-framing,protobuf-wire,dns-substrate,h3-upstream,runtime-prime-bgpool-rayon,runtime-prime-bgpool-par,runtime-prime-bgpool-async,rayon,prime-tokio-compat"
+# every bench is built with the required-features of its own [[bench]] entry,
+# in the package that declares it. the old shared umbrella list named `http`,
+# which is not a feature of proxima-lib, and omitted http1/http2/http-hyper,
+# which h2_dispatch, h1_streaming and network_throughput require.
+ROOT_PKG="proxima-lib"          # [[bench]] entries in Cargo.toml (root)
+PROTOCOLS_PKG="proxima-protocols" # [[bench]] entries in proxima-protocols/Cargo.toml
 
 crate_dir="$(cd "$script_dir/.." && pwd)"
 cd "$crate_dir"
@@ -21,12 +29,11 @@ cd "$crate_dir"
 PLATFORM="$(detect_platform)"
 
 RESULTS="benches/RESULTS_bench-proxima_${PLATFORM}.md"
-CRITERION_DIR="target/criterion"
+CRITERION_DIR="${CARGO_TARGET_DIR:-target}/criterion"
 LOGS_DIR="/tmp/bench-proxima-logs"
 mkdir -p "$LOGS_DIR"
 
 printf 'bench-proxima: platform=%s\n' "$PLATFORM"
-printf 'features: %s\n' "$FEATURES"
 printf 'output:   %s\n' "$RESULTS"
 
 # extract_stats <estimates_json_path>
@@ -41,63 +48,51 @@ extract_stats() {
 }
 
 # run one bench and append its result rows to RESULTS
-# usage: run_bench <category> <bench_name> [filter]
+# usage: run_bench <category> <package> <bench_name> <features> [filter]
+#   package   the -p the [[bench]] entry lives in: proxima-lib (root Cargo.toml)
+#             or proxima-protocols (proxima-protocols/Cargo.toml)
+#   features  comma list = that entry's required-features (plus any optional
+#             arms the bench cfg-gates on); "" when the entry requires none
 run_bench() {
   local category="$1"
-  local bench_name="$2"
-  local filter="${3:-}"
+  local package="$2"
+  local bench_name="$3"
+  local features="$4"
+  local filter="${5:-}"
+  local baseline="bench-proxima-${bench_name}"
+  local stamp="${LOGS_DIR}/${bench_name}.stamp"
 
-  printf -- '--- %s / %s%s ---\n' "$category" "$bench_name" "${filter:+ (filter: $filter)}"
+  printf -- '--- %s / %s (%s, features: %s)%s ---\n' \
+    "$category" "$bench_name" "$package" "${features:-none}" "${filter:+ (filter: $filter)}"
 
-  if [[ -n "$filter" ]]; then
-    run_bench_logged "$bench_name" "${LOGS_DIR}/${bench_name}.log" \
-      cargo bench --no-default-features --features "$FEATURES" --bench "$bench_name" \
-      -- "$filter"
-  else
-    run_bench_logged "$bench_name" "${LOGS_DIR}/${bench_name}.log" \
-      cargo bench --no-default-features --features "$FEATURES" --bench "$bench_name"
+  # proxima-protocols keeps its default `alloc` tier (its protocol features such
+  # as dns/redis/hpack only add link-alloc, and the codecs the benches drive
+  # use Vec); proxima-lib is built from --no-default-features plus the entry's list
+  local default_flags=(--no-default-features)
+  if [[ "$package" == "$PROTOCOLS_PKG" ]]; then
+    default_flags=()
   fi
 
-  # walk criterion output for this bench and emit table rows
-  local bench_criterion_dir="${CRITERION_DIR}"
-  if [[ ! -d "$bench_criterion_dir" ]]; then
-    printf '| %s | (no criterion output) | pending | pending | ns | %s |\n' \
-      "$bench_name" "$bench_name" >> "$RESULTS"
-    return
-  fi
+  : > "$stamp"
+  run_bench_logged "$bench_name" "${LOGS_DIR}/${bench_name}.log" \
+    cargo bench -p "$package" ${default_flags[@]+"${default_flags[@]}"} ${features:+--features "$features"} \
+    --bench "$bench_name" -- ${filter:+"$filter"} --save-baseline "$baseline"
 
-  # criterion writes: target/criterion/<group>/<arm>[/new]/estimates.json
-  # group names come from the bench source; walk all subdirs two levels deep
-  local found=0
+  # criterion writes: <target>/criterion/<group>/<arm>/<baseline>/estimates.json;
+  # only files newer than the stamp, from this bench's own baseline, count
+  local found=0 estimates_json arm_dir label formatted cov
   while IFS= read -r -d '' estimates_json; do
-    local arm_dir group_dir
-    arm_dir="$(dirname "$estimates_json")"
-    # handle new/ layout: arm_dir may be the new/ dir; step up if so
-    if [[ "$(basename "$arm_dir")" == "new" ]]; then
-      arm_dir="$(dirname "$arm_dir")"
-    fi
-    group_dir="$(dirname "$arm_dir")"
-    local group arm
-    group="$(basename "$group_dir")"
-    arm="$(basename "$arm_dir")"
-
-    # skip arms that don't match filter when filter is set
-    if [[ -n "$filter" ]]; then
-      if [[ "$arm" != *"$filter"* && "$group" != *"$filter"* ]]; then
-        continue
-      fi
-    fi
-
-    local formatted cov
+    arm_dir="$(dirname "$(dirname "$estimates_json")")"
+    label="${arm_dir#"${CRITERION_DIR}"/}"
     read -r formatted cov < <(extract_stats "$estimates_json")
-    printf '| %s/%s | mean | %s | pending | %s | %s |\n' \
-      "$group" "$arm" "$formatted" "$cov" "$bench_name" >> "$RESULTS"
+    printf '| %s | mean | %s | pending | %s | %s |\n' \
+      "$label" "$formatted" "$cov" "$bench_name" >> "$RESULTS"
     found=$((found + 1))
-  done < <(find "$bench_criterion_dir" -name "estimates.json" -print0 2>/dev/null)
+  done < <(find "$CRITERION_DIR" -path "*/${baseline}/estimates.json" -newer "$stamp" -print0 2>/dev/null)
 
   if [[ $found -eq 0 ]]; then
-    printf '| %s | mean | pending | pending | n/a | %s |\n' \
-      "$bench_name" "$bench_name" >> "$RESULTS"
+    printf '| %s | mean | NO RESULT (see %s) | pending | n/a | %s |\n' \
+      "$bench_name" "${LOGS_DIR}/${bench_name}.log" "$bench_name" >> "$RESULTS"
   fi
 }
 
@@ -107,12 +102,11 @@ cat > "$RESULTS" << HEADER
 # proxima bench results — ${PLATFORM}
 
 Absolute proxima performance across every workload category using the
-canonical ship feature set. No comparison axis — see bench-vs-{hyper,pingora,rayon}
-for competitive numbers.
+each bench's own required-features. No comparison axis — see bench-vs-{hyper,pingora,rayon}
+for competitive numbers. Protocol benches are \`-p ${PROTOCOLS_PKG}\`, the rest \`-p ${ROOT_PKG}\`;
+the per-bench feature list is the run_bench call in this script.
 
-Generated: $(date -u '+%Y-%m-%dT%H:%M:%SZ')
-
-Features: \`${FEATURES}\`
+$(provenance_block)
 
 ---
 
@@ -124,10 +118,14 @@ printf '## HTTP wire\n\n' >> "$RESULTS"
 printf '| workload | metric | %s | linux | unit | bench file |\n' "$PLATFORM" >> "$RESULTS"
 printf '|----------|--------|-----|-------|------|------------|\n' >> "$RESULTS"
 
-for bench in h1_dispatch h2_dispatch h3_dispatch \
-             h2_native_vs_h2_crate h2_native_vs_h2_crate_e2e h2_native_vs_h2_crate_alloc; do
-  run_bench "http-wire" "$bench"
-done
+# Cargo.toml: h1_dispatch declares no required-features but uses proxima::h1,
+# which lib.rs gates on http1 / http1-native / http-prime-deps
+run_bench "http-wire" "$ROOT_PKG" h1_dispatch "http1"
+run_bench "http-wire" "$ROOT_PKG" h2_dispatch "http2,tls"
+run_bench "http-wire" "$ROOT_PKG" h3_dispatch "http3,http3-quinn-compat"
+run_bench "http-wire" "$ROOT_PKG" h2_native_vs_h2_crate "http2,tokio"
+run_bench "http-wire" "$ROOT_PKG" h2_native_vs_h2_crate_e2e "http2,tokio,http1"
+run_bench "http-wire" "$ROOT_PKG" h2_native_vs_h2_crate_alloc "http2,tokio,http-hyper"
 
 # streaming benches: p50 / p99 / p999 columns
 printf '\n### HTTP streaming (p50 / p99 / p999)\n\n' >> "$RESULTS"
@@ -135,10 +133,15 @@ printf '| workload | p50 (%s) | p99 (%s) | p999 (%s) | p50 linux | p99 linux | p
   "$PLATFORM" "$PLATFORM" "$PLATFORM" >> "$RESULTS"
 printf '|----------|----------|----------|-----------|-----------|-----------|------------|------|------------|\n' >> "$RESULTS"
 
-for bench in h1_streaming h2_streaming h2_streaming_responses h2_tail_scaling h3_streaming \
-             h2_native_vs_h2_crate_tail h3_streaming_responses h3_tail_scaling h3_tail_multi_conn; do
-  run_bench "http-wire/streaming" "$bench"
-done
+run_bench "http-wire/streaming" "$ROOT_PKG" h1_streaming "http-hyper"
+run_bench "http-wire/streaming" "$ROOT_PKG" h2_streaming "http2,tls"
+run_bench "http-wire/streaming" "$ROOT_PKG" h2_streaming_responses "http2,runtime-tokio,http-hyper"
+run_bench "http-wire/streaming" "$ROOT_PKG" h2_tail_scaling "http2,runtime-tokio,http-hyper"
+run_bench "http-wire/streaming" "$ROOT_PKG" h3_streaming "http3,http3-quinn-compat"
+run_bench "http-wire/streaming" "$ROOT_PKG" h2_native_vs_h2_crate_tail "http2,tokio,http1"
+run_bench "http-wire/streaming" "$ROOT_PKG" h3_streaming_responses "http3,runtime-tokio,http3-quinn-compat"
+run_bench "http-wire/streaming" "$ROOT_PKG" h3_tail_scaling "http3,runtime-tokio,http3-quinn-compat"
+run_bench "http-wire/streaming" "$ROOT_PKG" h3_tail_multi_conn "http3,runtime-tokio,http3-quinn-compat"
 
 # ── sans-IO parsers ──────────────────────────────────────────────────────────
 
@@ -146,11 +149,19 @@ printf '\n## sans-IO parsers\n\n' >> "$RESULTS"
 printf '| workload | metric | %s | linux | unit | bench file |\n' "$PLATFORM" >> "$RESULTS"
 printf '|----------|--------|-----|-------|------|------------|\n' >> "$RESULTS"
 
-for bench in hpack_block hpack_huffman hpack_integer hpack_static_table \
-             h2_native_frame bench_websocket_frame bench_dns \
-             bench_protobuf_wire proxy_protocol_parse simd_json_decode; do
-  run_bench "sans-io" "$bench"
-done
+# proxima-protocols/Cargo.toml: hpack_integer:476 hpack_huffman:481
+# hpack_static_table:486 hpack_block:491 bench_websocket_frame:466 bench_dns:392
+# bench_protobuf_wire:456
+run_bench "sans-io" "$PROTOCOLS_PKG" hpack_block "hpack-alloc"
+run_bench "sans-io" "$PROTOCOLS_PKG" hpack_huffman "hpack"
+run_bench "sans-io" "$PROTOCOLS_PKG" hpack_integer "hpack"
+run_bench "sans-io" "$PROTOCOLS_PKG" hpack_static_table "hpack"
+run_bench "sans-io" "$ROOT_PKG" h2_native_frame "http2,tokio"
+run_bench "sans-io" "$PROTOCOLS_PKG" bench_websocket_frame "websocket_frame"
+run_bench "sans-io" "$PROTOCOLS_PKG" bench_dns "dns"
+run_bench "sans-io" "$PROTOCOLS_PKG" bench_protobuf_wire "protobuf_wire"
+run_bench "sans-io" "$ROOT_PKG" proxy_protocol_parse ""
+run_bench "sans-io" "$ROOT_PKG" simd_json_decode ""
 
 # ── state protocols ──────────────────────────────────────────────────────────
 
@@ -158,10 +169,16 @@ printf '\n## state protocols\n\n' >> "$RESULTS"
 printf '| workload | metric | %s | linux | unit | bench file |\n' "$PLATFORM" >> "$RESULTS"
 printf '|----------|--------|-----|-------|------|------------|\n' >> "$RESULTS"
 
-for bench in bench_redis bench_memcached bench_mqtt bench_amqp bench_kafka bench_grpc_framing \
-             bench_ws_upstream bench_h3_upstream; do
-  run_bench "state-protocols" "$bench"
-done
+# proxima-protocols/Cargo.toml: bench_redis:565 bench_memcached:426 bench_mqtt:411
+# bench_amqp:416 bench_kafka:421 bench_grpc_framing:446
+run_bench "state-protocols" "$PROTOCOLS_PKG" bench_redis "redis"
+run_bench "state-protocols" "$PROTOCOLS_PKG" bench_memcached "memcached"
+run_bench "state-protocols" "$PROTOCOLS_PKG" bench_mqtt "mqtt"
+run_bench "state-protocols" "$PROTOCOLS_PKG" bench_amqp "amqp"
+run_bench "state-protocols" "$PROTOCOLS_PKG" bench_kafka "kafka"
+run_bench "state-protocols" "$PROTOCOLS_PKG" bench_grpc_framing "grpc_framing"
+run_bench "state-protocols" "$ROOT_PKG" bench_ws_upstream "websocket-upstream"
+run_bench "state-protocols" "$ROOT_PKG" bench_h3_upstream "h3-upstream"
 
 # ── scheduling ───────────────────────────────────────────────────────────────
 
@@ -169,10 +186,14 @@ printf '\n## scheduling\n\n' >> "$RESULTS"
 printf '| workload | metric | %s | linux | unit | bench file |\n' "$PLATFORM" >> "$RESULTS"
 printf '|----------|--------|-----|-------|------|------------|\n' >> "$RESULTS"
 
-for bench in bench_spawn_burst bench_open_loop_driver bench_fairness_imbalanced \
-             bench_timer bench_reactor bench_local_executor bench_h2_spawn_blocking; do
-  run_bench "scheduling" "$bench"
-done
+SCHED_FEATURES="runtime-tokio,runtime-prime-executor,runtime-prime-inbox-alloc,runtime-prime-reactor,runtime-prime-bgpool"
+run_bench "scheduling" "$ROOT_PKG" bench_spawn_burst "$SCHED_FEATURES"
+run_bench "scheduling" "$ROOT_PKG" bench_open_loop_driver "runtime-tokio"
+run_bench "scheduling" "$ROOT_PKG" bench_fairness_imbalanced "${SCHED_FEATURES},http2,tcp,http1"
+run_bench "scheduling" "$ROOT_PKG" bench_timer "runtime-prime-timer,runtime-tokio"
+run_bench "scheduling" "$ROOT_PKG" bench_reactor "runtime-prime-reactor,runtime-tokio"
+run_bench "scheduling" "$ROOT_PKG" bench_local_executor "runtime-prime-executor,runtime-prime-inbox-alloc,runtime-tokio"
+run_bench "scheduling" "$ROOT_PKG" bench_h2_spawn_blocking "${SCHED_FEATURES},http2,tcp,http1"
 
 # ── channels ─────────────────────────────────────────────────────────────────
 
@@ -181,7 +202,7 @@ printf '| workload | metric | %s | linux | unit | bench file |\n' "$PLATFORM" >>
 printf '|----------|--------|-----|-------|------|------------|\n' >> "$RESULTS"
 
 # bench_inbox has multiple arms — filter to proxima arm only
-run_bench "channels" "bench_inbox" "proxima"
+run_bench "channels" "$ROOT_PKG" bench_inbox "runtime-prime-inbox-alloc,runtime-tokio" "proxima"
 
 # ── bgpool ────────────────────────────────────────────────────────────────────
 
@@ -190,7 +211,9 @@ printf '| workload | metric | %s | linux | unit | bench file |\n' "$PLATFORM" >>
 printf '|----------|--------|-----|-------|------|------------|\n' >> "$RESULTS"
 
 # bench_background_pool has multiple arms — filter to proxima arm only
-run_bench "bgpool" "bench_background_pool" "proxima"
+# required-features plus the bgpool-par / bgpool-async arms the bench cfg-gates on
+run_bench "bgpool" "$ROOT_PKG" bench_background_pool \
+  "runtime-prime-bgpool-rayon,rayon,runtime-tokio,runtime-prime-bgpool-par,runtime-prime-bgpool-async" "proxima"
 
 # ── pipeline ────────────────────────────────────────────────────────────────
 
@@ -200,7 +223,7 @@ printf '|----------|--------|-----|-------|------|------------|\n' >> "$RESULTS"
 
 for bench in tee_backpressure tee_sink_primitives substrate_dispatch \
              hot_apply_build swap_under_load; do
-  run_bench "pipeline" "$bench"
+  run_bench "pipeline" "$ROOT_PKG" "$bench" "tokio"
 done
 
 # ── end-to-end ────────────────────────────────────────────────────────────────
@@ -209,9 +232,10 @@ printf '\n## end-to-end\n\n' >> "$RESULTS"
 printf '| workload | metric | %s | linux | unit | bench file |\n' "$PLATFORM" >> "$RESULTS"
 printf '|----------|--------|-----|-------|------|------------|\n' >> "$RESULTS"
 
-for bench in request_path network_throughput per_core_vs_arcswap perf_audit; do
-  run_bench "e2e" "$bench"
-done
+run_bench "e2e" "$ROOT_PKG" request_path "tokio"
+run_bench "e2e" "$ROOT_PKG" network_throughput "http1,tcp,http-hyper"
+run_bench "e2e" "$ROOT_PKG" per_core_vs_arcswap ""
+run_bench "e2e" "$ROOT_PKG" perf_audit "tokio"
 
 # ── done ──────────────────────────────────────────────────────────────────────
 
