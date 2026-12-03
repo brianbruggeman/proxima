@@ -70,8 +70,9 @@ done
 # features --all-targets build can never notice that break.
 # crate:@libtest: is `cargo test --lib --no-run` with default features: the lib's own
 # test target, without the examples and integration tests that need std.
-# crate:@libtestrun:feature-set is `cargo val --lib` plus those features: it RUNS the lib's
+# crate:@libtestrun:feature-set is `cargo val --profile gate --lib` plus those features: it RUNS the lib's
 # tests, because a std-gated test tree that compiles can still be red and nothing else runs it.
+# it runs in the gate profile (release codegen) because real-checkpoint lib tests ran past 16 min unoptimized.
 # crate:@testrun:test-name is `cargo val -p crate --test test-name`: it RUNS one integration test
 # and needs a nonzero passed= count. It is selected whenever any crate is selected, even if its
 # own crate did not change, because its subject is the whole workspace (a source-rules scan).
@@ -373,10 +374,10 @@ while IFS=: read -r crate features tier_features; do
         format_args=()
         if [ -n "$tier_features" ]; then
             label="$crate lib test --features $tier_features"
-            args=(-p "$crate" --lib --features "$tier_features")
+            args=(--profile gate -p "$crate" --lib --features "$tier_features")
         else
             label="$crate lib test (default features)"
-            args=(-p "$crate" --lib)
+            args=(--profile gate -p "$crate" --lib)
         fi
     elif [ "$features" = "@testrun" ]; then
         verb=(val)
