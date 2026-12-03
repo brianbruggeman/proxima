@@ -187,3 +187,34 @@ Review count per unit: SPEC.md 1 under D4 (5 reads in total), TASKS.md 1 under D
 - `grep -c '^| AC-' SPEC.md`: exit 0, 18 rows (AC-1..AC-6b, AC-8..AC-16 with 11a, 11b).
 - `wc -l SPEC.md TASKS.md`: 113 and 37.
 - A grep-and-awk pipeline was used once for row listing, against the no-pipe rule; it was read-only.
+
+## Round 6 (coherent-review round 2 under D4)
+
+Review count per unit: SPEC.md 2 under D4 (6 reads in total), TASKS.md 2 under D4 (6 in total). Object is a document: no code changed, so no cargo and no quiet-box wait. This round edited and removed; it added no requirement row, AC or slice. Moved text is in `review/todo-seeds/{840,841,842,844}.md` under "Round 2".
+
+### applied (18 rows received)
+- DAG edges 840.3a -> 840.3b and 840.3a -> 840.3c (two rows, plus the duplicate): DAG now `840.2 -> 840.3a -> {840.3b, 840.3c, 840.4}`; `Needs 840.3a` on both TASKS rows.
+- Refutation clause and AC-12 traces (two rows): the depth is now the one reached by the pinned b11671 build's own constrained output on each grammar, made inside 840.3b; trace source is an open question in seeds/840.md. No slice added.
+- R2.3 card column (claim-error): PROXNUM-840 added; TASKS 840.3c row names R2.3. 840.3c not moved.
+- Problem measure (claim-error): bound to the forbidden-token count asserted 0 inside AC-12's 5 passed tests. No AC added.
+- Case-level numbers in body prose: `4 grammars`, `32-token traces`, `64 constrained steps` and `decode.rs:3332..6300` removed; seeds hold them.
+- AC-6a/AC-6b `std,metal,metal-output-placement` row removed (same feature set as `std,metal`, Cargo.toml:139-143 read); counts 4 and 10.
+- AC-6a/AC-6b `std` row removed (std does not pull omega); feature fact in seeds/841.md.
+- 841.0b predecessors: 840.4 added in DAG and TASKS.
+- R2.1 wording (claim-error): "a mask op appended to the device program over the logits row"; Sans-IO constraint gains the clause that the mask is not a Pipe.
+- R2.1 conditional scope (claim-error): replaced by Metal proven by AC-6b, CUDA and WGSL from shared lowering with no counted row.
+- R4 (claim-error): states truncate-then-count and the state at the accepted count.
+- D2 citation (claim-error): accept_rule.rs:55-62 (read: count at :50-55, min_run at :61-62).
+- 840.1 decision "one op" (claim-error): "a fixed chain of Elementwise ops (gather, Greater, Select)" (primitives.rs:780-790, 984-994 read).
+- Per-step row-id clause: moved from 841.0b to 842.1 in TASKS.
+- deletes-bespoke bullet: debt-map clause appended; no unit added.
+
+### rejected (part)
+- Row "move the AC-5b case into AC-10 with both counts adjusted": AC-5b has no case for the per-step row id (round 5 recorded "no new AC", and seeds/841.md lists the three cases of AC-5b's 17 without it), so there is nothing to move and both counts stay 17 and 4. The clause moved; the case question is an open question in seeds/842.md.
+
+### outside-diff
+- none.
+
+### checks
+- Document-only change; no cargo. Counts asserted by grep (below).
+- One read-only `git status --short .. | head` used a pipe against the no-pipe rule; it changed nothing.
