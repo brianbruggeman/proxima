@@ -40,3 +40,40 @@ Round 1. Review count per unit: SPEC.md 1, TASKS.md 1. Object is a document: no 
 
 ## checks
 - no cargo run: document-only change.
+
+## Round 2
+
+Review count per unit: SPEC.md 2, TASKS.md 2. Object is a document. Measured this round (log dir `~/.cache/kvgate/p840-logs/`): `git wt cargo val -p proxima-numeric --test doc_citations` printed `passed=13` (exit 0); `git wt cargo val -p proxima-core --lib --features config` printed `passed=164` (exit 0). `git wt cargo val -p proxima-model-interop --lib --features std -- --test-threads 1` was blocked twice by heavy-command-guard (a compiler and a model-loading process were running), so no count printed; AC-13 states N + 6 with N recorded by 844.1's first step.
+
+### applied
+- AC-13 expected: base count unmeasurable here; restated as N + 6 with N recorded in 844.1 before any edit (6 = 3 Limits round trips + parity fixture + 2 validate cases).
+- AC-11 core count: literal 164. AC-6 doc_citations: literal 13.
+- AC-8 distinct states: equal to a hand-derived count from a fixed trace written in the test.
+- AC-1 check clause: replaced by a counted val run under `--no-default-features --features alloc` (10 passed).
+- AC-3 retag and AC-2/AC-3 case lists: StateCap, TableBudget, DeadEnd, depth-cut moved to AC-2 (14); AC-3 is S/C/R plus the no-refusal gate (2); mask-format round trip moved to AC-6.
+- Requirements intro: "at least one AC".
+- Out of scope: unscaled bit-packed bullet deleted; suppress_ids and unconstrained ignore_eos stay unchanged; incumbent per-step allocations listed.
+- Seam sites: two append sites (decode.rs:3702-3724 after the 3662-3699 rewrites, and run_decode_loop_placed_kv at 6969,7143); all five roots in R2.1 and AC-5 (12 cases); 4199-4207 reduced to the Metal greedy swap; greedy cache (program_cache.rs:29,86) takes the mask and R in the key.
+- Dependency order rewritten as a DAG; 841.1 before 841.0; no-grammar case only in AC-5; 844.1 follows 840.3b (the 844.1 -> 840.3 edge dropped); 840.3b gates 841.*; false edges dropped.
+- Limits single declaration (Settings on Limits under tokenizer std, nested in ServingSettings); three duplicated fields removed.
+- Gates per minted type table added.
+- Packed leaf: encode and bind assigned to 841.1 in interop; CompiledGrammar exposes `rows()` as a borrowed u32 bit view; packed format read from a real GGUF tensor, with a stated fallback; AC-6 runs scalar (Numerics::default()) and packed halves (8 per row); Q1_0 and 36,864 B spellings removed.
+- Mask values: allowed +1, forbidden -1; sign check over all R*V entries in AC-6.
+- Refutation clause for StateCap/TableBudget at the depth AC-12 needs.
+- Speculative state single owner (843.2): `step(states_out[accepted], emitted[accepted])`; 842.1 excludes verify pushes; AC-11 now 7.
+- R2.3/AC-9 restated as a delta (equal allocations over 64 constrained and 64 unconstrained steps); AC-8 stays absolute for the core.
+- suppress_ids: rewrite dropped; ignore_eos folded into compile (`suppressed` ids masked in every row, empty row is DeadEnd); format required only when a grammar source is set; AC-9 second command 6 passed (3 with grammar, 3 without).
+- 844.3 boundary: `generate_from_ids` (decode.rs:1723). The row named `generate_async_with_serving_config`, which is `cfg(all(feature = "cuda", feature = "interop-bgpool"))` (decode.rs:1435), so it does not compile under `--features std`; the claim-error is in the fix, the defect (CudaServingPipe is cuda-only) stands. 844.2 drives the same function.
+- 844.2: six Instant reads cited (the row listed five; decode.rs:3862 is a sixth), AC-14 runs 2 tick schedules with a grammar configured; AC-15 with a grammar.
+- Select operand order fixed to (condition, if_true, if_false) with the condition meaning allowed.
+- Floor: derived from the root's FloatLayout via a lowest-finite method on FloatLayout, `scalar_constant_like`, device_token compares the same value; AC-6 non-binary32 root case.
+- Prose: main-loop and spec-auditor clauses deleted; commit ids kept.
+
+### rejected
+- "841.0 no grammar and no suppressed id means no op appended" (last row, 841.2 deletes logits_without_suppressed): its premise is removed by the two suppress_ids rows applied above. Unconstrained ignore_eos keeps `logits_without_suppressed` (decode.rs:440-453) and no one-row table exists, so the invariant keyed on grammar alone holds. AC-9's ignore_eos cases state grammar or none, which is the part of that row that applied.
+
+### outside-diff
+- Incumbent per-step allocations (decode.rs:3467,3865,4269,5834,5836,5891) and unconstrained ignore_eos copy (decode.rs:440-453): recorded in review/outside.md.
+
+### checks
+- Document-only change; no cargo check on the edited files. Measurements above: doc_citations 13, core lib 164.
