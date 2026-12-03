@@ -709,3 +709,40 @@ pub(super) fn lower_swish(
     bind_pointwise(values, node, input, result);
     Ok(())
 }
+
+/// `SwiGLU(A, B; alpha = 1) = Swish_alpha(A) * B = A * sigmoid(alpha * A) * B`
+/// (Operators.md, opset 28): `A` is the gate, `B` the linear value, both of
+/// one shape with no broadcasting. The gate is [`lower_swish`]'s body.
+pub(super) fn lower_swiglu(
+    program: &mut Vec<Op>,
+    values: &mut alloc::collections::BTreeMap<String, Value>,
+    node: &NodeProto<'_>,
+) -> Result<(), LowerError> {
+    let alpha = finite_alpha(node, "alpha", 1.0)?;
+    let gate = lookup(values, node, 0)?.clone();
+    let linear = lookup(values, node, 1)?.clone();
+    if gate.shape != linear.shape {
+        return Err(reject(
+            node,
+            alloc::format!(
+                "SwiGLU inputs must have identical shapes, got {:?} and {:?}",
+                gate.shape,
+                linear.shape
+            ),
+        ));
+    }
+    if gate.view.is_some() || linear.view.is_some() {
+        return Err(reject(
+            node,
+            "SwiGLU of a value carrying a virtual (Unsqueeze-inserted) axis view is not lowered"
+                .to_string(),
+        ));
+    }
+    let rank = gate.shape.len();
+    let scaled = pointwise_constant(program, ScalarOp::Multiply, gate.node, alpha, rank);
+    let sigmoid = sigmoid_of(program, scaled, rank);
+    let swish = pointwise_pair(program, ScalarOp::Multiply, gate.node, sigmoid, rank);
+    let result = pointwise_pair(program, ScalarOp::Multiply, swish, linear.node, rank);
+    bind_pointwise(values, node, gate, result);
+    Ok(())
+}

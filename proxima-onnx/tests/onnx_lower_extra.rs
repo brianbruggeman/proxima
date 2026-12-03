@@ -362,23 +362,38 @@ fn onnx_lower_extra_expand_rejects_a_shape_that_cannot_broadcast() {
     );
 }
 
-// a macro keeps the element type inferred from the library calls it reaches, never spelled
-macro_rules! assert_activation {
-    ($op_type:expr, $attribute:expr, $expected:expr) => {{
-        let (actual, _) = run(
-            vec![node($op_type, &["x"], "y", $attribute)],
-            vec![float_tensor("x", &[5], &[-3.0, -1.0, 0.0, 1.0, 2.5])],
-        )
-        .expect("lower the activation");
+// macros keep the element type inferred from the library calls they reach, never spelled
+macro_rules! assert_close {
+    ($label:expr, $actual:expr, $expected:expr) => {{
+        let actual = $actual;
         let expected = $expected;
 
         assert!(
             max_abs_difference(&actual, &expected) <= TOLERANCE,
             "{}: {actual:?}",
-            $op_type
+            $label
         );
         assert!(max_abs_difference(&actual, &altered(&expected)) > TOLERANCE);
     }};
+}
+
+macro_rules! assert_activation_on {
+    ($op_type:expr, $attribute:expr, $input:expr, $expected:expr) => {{
+        let input = $input;
+        let (actual, _) = run(
+            vec![node($op_type, &["x"], "y", $attribute)],
+            vec![float_tensor("x", &[input.len() as i64], &input)],
+        )
+        .expect("lower the activation");
+
+        assert_close!($op_type, actual, $expected);
+    }};
+}
+
+macro_rules! assert_activation {
+    ($op_type:expr, $attribute:expr, $expected:expr) => {
+        assert_activation_on!($op_type, $attribute, [-3.0, -1.0, 0.0, 1.0, 2.5], $expected)
+    };
 }
 
 // Operators.md Abs: y = |x|
@@ -526,5 +541,78 @@ fn onnx_lower_extra_swish_default_alpha_is_one() {
         "Swish",
         Vec::new(),
         [-0.142_277_62, -0.268_941_42, 0.0, 0.731_058_6, 2.310_354_6]
+    );
+}
+
+macro_rules! run_swiglu {
+    ($attribute:expr, $linear_dims:expr, $linear:expr) => {
+        run(
+            vec![node("SwiGLU", &["a", "b"], "y", $attribute)],
+            vec![
+                float_tensor("a", &[2, 4], &[1.0, -2.0, 3.0, 4.0, -1.0, 2.0, -3.0, 0.5]),
+                float_tensor("b", $linear_dims, &$linear),
+            ],
+        )
+    };
+}
+
+// Operators.md SwiGLU example "alpha": y = a * sigmoid(0.5 * a) * b
+#[test]
+fn onnx_lower_extra_swiglu_with_alpha() {
+    let (actual, _) = run_swiglu!(
+        vec![float_attribute("alpha", 0.5)],
+        &[2, 4],
+        [0.5, 1.0, -1.0, 2.0, 2.0, -1.0, 0.5, 1.0]
+    )
+    .expect("lower SwiGLU");
+
+    assert_close!(
+        "SwiGLU",
+        actual,
+        [
+            0.311_229_67,
+            -0.537_882_84,
+            -2.452_723_4,
+            7.046_376_6,
+            -0.755_081_34,
+            -1.462_117_2,
+            -0.273_638_29,
+            0.281_088_25
+        ]
+    );
+}
+
+#[test]
+fn onnx_lower_extra_swiglu_default_alpha_is_one() {
+    let (actual, _) = run_swiglu!(
+        Vec::new(),
+        &[2, 4],
+        [0.5, 1.0, -1.0, 2.0, 2.0, -1.0, 0.5, 1.0]
+    )
+    .expect("lower SwiGLU");
+
+    assert_close!(
+        "SwiGLU",
+        actual,
+        [
+            0.365_529_3,
+            -0.238_405_84,
+            -2.857_722_4,
+            7.856_11,
+            -0.537_882_84,
+            -1.761_594_2,
+            -0.071_138_81,
+            0.311_229_67
+        ]
+    );
+}
+
+#[test]
+fn onnx_lower_extra_swiglu_rejects_mismatched_shapes() {
+    let outcome = run_swiglu!(Vec::new(), &[4], [0.5, 1.0, -1.0, 2.0]);
+
+    assert!(
+        matches!(&outcome, Err(LowerError::UnsupportedShape { op_type, .. }) if op_type == "SwiGLU"),
+        "{outcome:?}"
     );
 }
