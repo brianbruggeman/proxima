@@ -24,7 +24,7 @@ results_file="benches/RESULTS_bench-vs-rayon_${platform}.md"
 
 # arms we care about per workload group (the groups that exist in bench_background_pool)
 # TODO: extend arm list when proxima_par_each lands (currently only reduce/map shapes)
-declare -a GROUPS=(
+declare -a BENCH_GROUPS=(
     "bg_pool_tiny_jobs"
     "bg_pool_cpu_imbalanced"
     "bg_pool_fork_join"
@@ -61,7 +61,7 @@ run_group() {
 }
 
 # run all three groups sequentially; criterion writes criterion/ output for each
-for group in "${GROUPS[@]}"; do
+for group in "${BENCH_GROUPS[@]}"; do
     run_group "$group"
 done
 
@@ -110,7 +110,7 @@ get_rayon_raw_ns() {
     printf 'Unit: mean wall time from criterion `estimates.json` (lower is better).\n'
     printf 'CoV: std_dev / mean as reported by criterion.\n\n'
 
-    for group in "${GROUPS[@]}"; do
+    for group in "${BENCH_GROUPS[@]}"; do
         printf '## %s\n\n' "$group"
         printf '| arm | %s mean | %s CoV | Linux mean | Linux CoV | notes |\n' \
             "$(printf '%s' "$platform" | tr '[:lower:]' '[:upper:]')" \
