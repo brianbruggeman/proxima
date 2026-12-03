@@ -4,6 +4,138 @@ Counterpart: `proxima-memcached` (text-protocol async client `Pipe` and blocking
 
 Status: not measured against any incumbent crate. Neither bench has an incumbent crate arm. One compares the codec to a hand-rolled parser written in the bench file, the other compares production `own_frame` to a bench-local variant of the same function. `bench_memcached.rs:29-31` states the incumbent list is empty on purpose, and `:23-27` says the client crate it first named is not a parser.
 
+## Use it
+
+Three jobs people use a memcached client crate for: store a value and read it back, serve the protocol, and talk to several servers or keep a pool. The third has no compiled proxima source and is a named gap. Each job shows proxima's universal front door first (the `Client` or the `Listener`), then the protocol crate's own API, then a Run line and what proxima adds or lacks.
+
+How to read the blocks. Proxima blocks are copied from the cited lines of files compiled in this repo; leading indentation and `///` doc-comment markers are stripped and `// ...` marks lines left out, nothing else is changed. No cargo ran for this page, so none of the commands below was run here; each is the command the file documents, or the `required-features` of its manifest entry.
+
+No incumbent code appears on this page. `memcache`, `async-memcached` and `memcache-async` are not in `./Cargo.lock` or the cargo registry copy (the greps are in the opening paragraph; `grep -n -E '^name = "(memcache|memcache-async|async-memcached|memcached)"' Cargo.lock` returned no line again, 2026-12-03), so there is no locked copy to quote, and a snippet written from memory is a claim nothing here can check. The incumbent side of every job below is "upstream docs, not verified here".
+
+### The two front doors
+
+proxima has one client and one listener for every protocol. `Client::builder` (`src/client/handle.rs:168`) starts a client, and a method from `ClientProtocolExt` (`src/client/protocol.rs:23`) names the protocol and the dial target as a DSN, a connection string such as `memcached://host[:port]`. `build()` is lazy, so no socket opens until the first `send()` (`src/client/protocol.rs:19-22`). `Client::call` (`src/client/handle.rs:189`) takes a verb and a path and returns a request builder; `send()` runs it.
+
+```rust
+use proxima::{Client, ClientProtocolExt};
+
+let client = Client::builder().memcached("memcached://localhost:11211").build()?;
+```
+
+Source: `client` (`src/client/protocol.rs:121-123`), a doctest that opens no socket. Run: `cargo test -p proxima-lib --doc --features memcached-client`, which runs every doctest that feature set enables (the method is gated on `memcached-client`, `src/client/protocol.rs:126-128`).
+
+The listener side is `Listener::builder()`. `.any()` (`src/listener/handle.rs:232`) accepts every registered protocol on one port, and `.accept(name)` (`src/listener/handle.rs:252`) accepts exactly one. `.memcached(handler)` is sugar over the same mechanism: it hands a typed handler to `ListenerBuilder::protocol` (`src/listener/handle.rs:278`), as the module doc says (`src/listener/protocol.rs:6-9`). The builder still wants an HTTP `.handle(pipe)` (`src/listener/handle.rs:225-226`).
+
+### Store a value and read it back
+
+For memcached the verb is the method name and the body is a NUL-delimited list of fields whose order depends on the verb: `SET` is key, flags, exptime and value; `GET` is one or more keys (`proxima-memcached/src/client/pipe.rs:20-23`). The reply is the text-protocol reply as response text.
+
+```rust
+let client = Client::builder()
+    .memcached(format!("memcached://{bind}"))
+    .build()?;
+client
+    .call("SET", "")
+    .body("greeting\x000\x000\x00hello-memcached")
+    .send()
+    .await?;
+let get_response = client.call("GET", "").body("greeting").send().await?;
+let get_text = get_response.text().await?;
+assert!(get_text.contains("hello-memcached"), "got: {get_text:?}");
+```
+
+Source: `client` (`examples/protocol_fleet.rs:122-132`). Here `bind` is a loopback address the example's own proxima listener serves, so this round trip is proxima's client against proxima's server, not against a memcached daemon. `"greeting\x000\x000\x00hello-memcached"` is key `greeting`, flags `0`, exptime `0`, value `hello-memcached`.
+
+Run: `cargo run -p proxima-lib --example protocol_fleet --features "http1-native,memcached-listener,memcached-client,dns-listener,dns-client,kafka-listener,kafka-client,mqtt-listener,mqtt-client,amqp-listener,amqp-client,sync-wrappers"`. The list is the manifest's `required-features` (`./Cargo.toml:1948-1958`). The file header's own Run line (`examples/protocol_fleet.rs:16-17`) omits `sync-wrappers`, so following the header alone leaves a required feature off. The example runs every protocol section in turn, not only memcached.
+
+The protocol crate's own API is one level down. `MemcachedClientUpstream` (`proxima-memcached/src/client/pipe.rs:59`) is the async client `Pipe` that `Client` builds for you; constructing it by hand takes a transport and nothing else:
+
+```rust
+use proxima_memcached::MemcachedClientUpstream;
+use proxima_net::prime::PrimeTcpUpstream;
+
+let addr = "127.0.0.1:11211".parse().expect("valid socket address");
+let transport = PrimeTcpUpstream::new(addr);
+let client = MemcachedClientUpstream::new(transport);
+# let _ = client;
+```
+
+Source: `MemcachedClientUpstream` (`proxima-memcached/src/client/pipe.rs:78-84`). The `# let _ = client;` line is hidden from rustdoc output and is part of the doctest. It never dials: the connection opens on the first call (`proxima-memcached/src/client/pipe.rs:72-75`). Run: `cargo test -p proxima-memcached --features client --doc`.
+
+The blocking driver takes any `std::io::Read + Write` stream and a typed `MemcachedRequest` instead of a verb and a body (`proxima-memcached/src/client/blocking.rs:13`). Its compiled example uses a scripted in-memory stream, so it shows the exact bytes written to the wire and needs no server:
+
+```rust
+#[test]
+fn command_sends_the_encoded_request_and_parses_the_reply() {
+    let stream = ScriptedStream {
+        scripted: Cursor::new(b"STORED\r\n".to_vec()),
+        written: Vec::new(),
+    };
+    let mut client = MemcachedClient::new(stream);
+
+    let reply = client
+        .command(&MemcachedRequest::Store {
+            mode: StoreMode::Set,
+            key: Bytes::from_static(b"k"),
+            flags: 0,
+            exptime: 0,
+            value: Bytes::from_static(b"v"),
+            noreply: false,
+        })
+        .expect("command");
+
+    assert_eq!(reply, Reply::Stored);
+    assert_eq!(client.stream.written, b"set k 0 0 1\r\nv\r\n");
+}
+```
+
+Source: `command_sends_the_encoded_request_and_parses_the_reply` (`proxima-memcached/src/client/blocking.rs:118-139`); `ScriptedStream` is the test fixture defined above it in the same module and is private to it. Run: `cargo test -p proxima-memcached --features client --lib command_sends_the_encoded_request_and_parses_the_reply`. No test or example connects `MemcachedClient` to a real socket: `grep -rn -E 'MemcachedClient::(connect|new)' --include='*.rs' .` returns only the two scripted-stream tests at `proxima-memcached/src/client/blocking.rs:124,147` (run 2026-12-03).
+
+What proxima adds or lacks for this job:
+
+- Adds: one call shape for every protocol; the body table above is the only memcached-specific part.
+- Adds: the blocking driver is sans-IO over any `Read + Write`, so a test can script the server's bytes and assert the client's.
+- Lacks: the binary protocol. A client hard-coded to it will not interoperate (`proxima-memcached/src/lib.rs:44-50`).
+- Lacks: `noreply` through `Client`; the boundary answers every call with a `Response`, so it is reachable only through the sans-IO session and the blocking driver (`proxima-memcached/src/client/pipe.rs:32-36`).
+
+### Serve the protocol
+
+Memcached client crates have no server side, so there is no incumbent side of this job. A handler is a `SendPipe`, proxima's one async step type: a request type `In` goes in and `Result<Out, Err>` comes out. For memcached `In` is `MemcachedRequest` and `Out` is `Reply`.
+
+```rust
+impl SendPipe for KvStore {
+    type In = MemcachedRequest;
+    type Out = Reply;
+    type Err = ProximaError;
+
+    async fn call(&self, request: MemcachedRequest) -> Result<Reply, ProximaError> {
+// ...
+```
+
+Source: `KvStore` (`examples/protocol_fleet.rs:76-79`) and `call` (`examples/protocol_fleet.rs:81`); the body, which stores on `Store` and looks up on `Get`, is `examples/protocol_fleet.rs:82-110`. Mounting it on the universal listener:
+
+```rust
+let bind = free_loopback_addr()?;
+let server = Listener::builder()
+    .bind(bind)
+    .tcp()
+    .handle(into_handle(NullHttp))
+    .memcached(into_memcached_handle(KvStore::default()))
+    .serve()
+    .await?;
+```
+
+Source: `Listener` (`examples/protocol_fleet.rs:113-120`). `NullHttp` answers every HTTP request with 404; it satisfies the `.handle(..)` the builder wants (`examples/protocol_fleet.rs:35-48`). Run: the `protocol_fleet` command above, which serves this listener for the round trip in the previous job.
+
+What proxima adds or lacks for this job:
+
+- Adds: a server at all, where `quit` and a protocol violation close the connection and an admission-shed reply keeps it serving (`proxima-memcached/src/framed_app.rs:7-12`).
+- Gap: `.any()` and `.accept("memcached")`. The crate docs say the open listener mounts memcached through `.accept("memcached")` (`proxima-memcached/src/lib.rs:15-19`), but no compiled file calls it: `grep -rn -E 'accept\("(redis|memcached|amqp|kafka)"\)' --include='*.rs' .` returns only doc comments (9 lines, run 2026-12-03). The compiled path is `.memcached(handler)`. Missing example: `Listener::builder().accept("memcached")` serving one `get`.
+
+### Several servers, sharding, and a pool
+
+Gap, no snippet. The config struct `MemcachedClientConfig` (`proxima-memcached/src/client/config.rs:31-43`) holds one host and one port, and `MemcachedClientUpstream` keeps one cached connection, "pool of one" (`proxima-memcached/src/client/pipe.rs:56-58`). `grep -rn -i pool proxima-memcached/src` returns only that doc line (`proxima-memcached/src/client/pipe.rs:57`, run 2026-12-03). Missing example: keys spread over several servers, and N concurrent callers sharing one `Client`.
+
 ## Answer table
 
 | question | proxima | memcache clients |
