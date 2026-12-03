@@ -16,6 +16,122 @@ and no bench forwards to an upstream. Every row below is server session cost, no
 
 Status: the Measured table below is structured and empty. Every value cell reads `rerun pending` until the rerun fills it.
 
+## Use it
+
+One job people use pingora for: a reverse proxy or gateway in front of an origin. Read this section knowing what the incumbent side cannot show: pingora-core's own docs point to `pingora-proxy` for reverse proxies (`pingora-core-0.8.1/src/lib.rs:35`), and `pingora-proxy` is not in the registry copy, so there is no pingora proxy snippet at the locked version. The only pingora code shown is the server skeleton that pingora-core's own example runs.
+
+How to read the blocks. Proxima blocks are copied from the cited lines of files compiled in this repo; leading indentation is stripped and `// ...` marks lines left out, nothing else is changed. No cargo ran for this page, so none of the commands below was run here; each is the file's documented command, or one built from the `required-features` of its `[[example]]` entry. The three examples' own docs say a bare `cargo run --example <name>`, but their `required-features` include `http1-native` (`./Cargo.toml:1995,2000,2005`), which is not in `default` (`./Cargo.toml:531-553`); the gateway tutorial gives `--features http1-native` (`docs/tutorials/build-an-api-gateway.md:6`), so that is used below.
+
+### A reverse proxy in front of an origin
+
+pingora-core: build a `Server`, add services, run. What a service does with a request is the part that lives in `pingora-proxy`.
+
+```rust
+let opt = Opt::parse_args();
+let mut server = Server::new(Some(opt)).unwrap();
+
+// ...
+let bootstrap_handle = server.bootstrap_as_a_service();
+
+// ...
+let service_handle = server.add_service(MyService);
+
+// ...
+service_handle.add_dependency(&bootstrap_handle);
+
+// ...
+server.run_forever();
+```
+
+Source: `server` (`pingora-core-0.8.1/examples/bootstrap_as_a_service.rs:85-101`). Run: `cargo run --example bootstrap_as_a_service --package pingora-core` (`pingora-core-0.8.1/examples/bootstrap_as_a_service.rs:36`).
+
+proxima: a reverse proxy is one pipe whose body hands the inbound request to a `Client` bound to the origin. `Client` is itself a `SendPipe`, so there is no proxy type to learn (`examples/proxy/main.rs:1-5`).
+
+```rust
+struct ProxyPipe {
+    client: Client,
+}
+
+#[piped(send)]
+impl ProxyPipe {
+    async fn call(&self, request: Request<Bytes>) -> Result<Response<Bytes>, ProximaError> {
+        let client = self.client.clone();
+        SendPipe::call(&client, request).await
+    }
+}
+```
+
+Mount it behind a listener; the origin address is the whole config:
+
+```rust
+let client = Client::http(format!("http://{origin_bind}"))?;
+let proxy_app = App::builder()
+    .with_defaults()?
+    .build()?
+    .with_runtime(Arc::new(PrimeRuntime::new(1)?))
+    .with_acceptor_factory(Arc::new(proxima_net::prime::PrimeAcceptorFactory));
+let proxy_pipe: PipeHandle = into_handle(ProxyPipe { client });
+proxy_app.mount("/", proxy_pipe)?;
+
+let proxy_listener = proxy_app.build_listener(ListenerSpec::http(proxy_bind))?;
+```
+
+Source: `ProxyPipe` (`examples/proxy/main.rs:53-63`) and `client` (`examples/proxy/main.rs:94-103`). Run: `cargo run --example proxy --features http1-native` (`examples/proxy/main.rs:8`; `required-features` at `./Cargo.toml:1995`). The example sends one request through the proxy and asserts the origin's status, header and body come back unchanged (`examples/proxy/main.rs:109-122`). The `.with_runtime(..)` and `.with_acceptor_factory(..)` lines exist so each of the two apps in the example gets its own runtime; the file's comment says why (`examples/proxy/main.rs:65-73`). A single-app service skips them: `examples/hello/main.rs:48` is `App::new()?`.
+
+The gateway is that forward pipe with policy pipes composed in front: path routing to one of two upstreams, then a bearer-token check wrapped around the router.
+
+```rust
+let routed = RoutingPipe::new("gateway-router")
+    .route("/api/{*rest}", api_forward)
+    .fallback(web_forward);
+
+// ...
+let gateway_pipe = Auth {
+    inner: into_handle(routed),
+    header: "authorization".to_string(),
+    allow: BTreeSet::from([VALID_TOKEN.to_string()]),
+    realm: Arc::from(b"gateway".as_slice()),
+    on_unauthorized_status: 401,
+    strip_prefix: Some("Bearer ".to_string()),
+};
+```
+
+```rust
+gateway_app.mount("/{*rest}", into_handle(gateway_pipe))?;
+// ...
+let gateway_listener = gateway_app.build_listener(ListenerSpec::http(gateway_bind))?;
+```
+
+Source: `routed` (`examples/gateway/main.rs:103-116`) and `gateway_app` (`examples/gateway/main.rs:128-130`). Run: `cargo run --example gateway --features http1-native` (`docs/tutorials/build-an-api-gateway.md:131`; `required-features` at `./Cargo.toml:2000`). `api_forward` and `web_forward` are each a `RateLimit` around a forward pipe, so a request over budget gets a 429 before it reaches the origin (`examples/gateway/main.rs:77-99`; the walk-through is `docs/tutorials/build-an-api-gateway.md`).
+
+Load balancing across several origins is the same forward, aimed at whichever `Client` a selection picks:
+
+```rust
+fn select_backend(&self) -> Option<Client> {
+    let backend_count = self.backends.len();
+    for _ in 0..backend_count {
+        let index = self.cursor.fetch_add(1, Ordering::SeqCst) % backend_count;
+        let backend = &self.backends[index];
+        if backend.healthy {
+            return Some(backend.client.clone());
+        }
+    }
+    None
+}
+```
+
+Source: `select_backend` (`examples/load-balance/main.rs:92-102`). Run: `cargo run --example load-balance --features http1-native` (`examples/load-balance/main.rs:10`; `./Cargo.toml:2005`). The example hand-rolls its round robin over a `Vec`; it does not use the `RoundRobin` and `LeastConn` types in `proxima-patterns` named in the answer table below.
+
+What proxima adds or lacks for this job:
+
+- Adds: policy is composition, not a callback phase. `Auth`, `RoutingPipe` and `RateLimit` are ordinary pipes stacked outside-in (`examples/gateway/main.rs:1-12`), so a rejected request never reaches the next one, and each is testable alone.
+- Adds: the same `Client` that forwards also reaches non-HTTP upstreams (`examples/protocol_fleet.rs:184,238,302,358`). An https origin goes through `Client::builder().https(..).tls_client(..)`, shown on the proxima-vs-reqwest page.
+- Cargo features: the listener side is `http1-native` (`./Cargo.toml:617`) and, for h2 at the edge, `http2` (`./Cargo.toml:619`); the outbound h1 client is `http-prime-deps` (`./Cargo.toml:649`, in `default`). pingora-core picks its TLS library with `openssl`, `boringssl`, `rustls` or `s2n` (`pingora-core-0.8.1/Cargo.toml:43-67`); proxima uses rustls through `proxima-tls`.
+- Lacks, as examples: none of the three examples above proxies to an `https://` origin or is hit by an h2 client; all three dial `http://127.0.0.1` origins. Missing examples: a proxy whose `Client` is built with `.https(..)` and `.tls_client(..)`; a proxy mounted behind `.any()` that is hit by an h2 client.
+- Lacks: everything in "What pingora provides that proxima does not" below: no equivalent found for zero-downtime upgrade, and no response compression in an HTTP path.
+- Lacks: active health checks. The load-balance example's `healthy` flag is a field the example sets by hand (`examples/load-balance/main.rs:63-69`), not a probe.
+- Not compared: pingora-proxy's request and response phases, caching and retry. The crate is not in the registry here, so none of it was read.
+
 ## Answer table
 
 One row per question. "upstream docs, not verified here" means the incumbent cell was not read in source.
