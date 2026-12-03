@@ -10,6 +10,7 @@ use proxima_primitives::sync::OnceCell;
 
 use proxima_primitives::pipe::SendPipe;
 
+use crate::IntoHeaderBytes;
 #[cfg(any(
     feature = "tokio-runtime",
     all(
@@ -24,6 +25,7 @@ use crate::client::request::RequestBuilder;
 use crate::error::ProximaError;
 use crate::load::{LoadContext, Spec, load};
 use crate::pipe::PipeHandle;
+use crate::pipe::method::Method;
 use crate::pipe_factory::PipeFactory;
 #[cfg(any(
     feature = "tokio-runtime",
@@ -186,37 +188,37 @@ impl Client {
         Self::from_value(json)
     }
 
-    pub fn call(&self, method: impl Into<String>, path: impl Into<String>) -> RequestBuilder {
+    pub fn call(&self, method: impl Into<Method>, path: impl IntoHeaderBytes) -> RequestBuilder {
         RequestBuilder::new(self.clone(), method, path)
     }
 
     /// `GET path` — sugar over [`call`](Self::call).
-    pub fn get(&self, path: impl Into<String>) -> RequestBuilder {
+    pub fn get(&self, path: impl IntoHeaderBytes) -> RequestBuilder {
         self.call("GET", path)
     }
 
     /// `POST path` — sugar over [`call`](Self::call).
-    pub fn post(&self, path: impl Into<String>) -> RequestBuilder {
+    pub fn post(&self, path: impl IntoHeaderBytes) -> RequestBuilder {
         self.call("POST", path)
     }
 
     /// `PUT path` — sugar over [`call`](Self::call).
-    pub fn put(&self, path: impl Into<String>) -> RequestBuilder {
+    pub fn put(&self, path: impl IntoHeaderBytes) -> RequestBuilder {
         self.call("PUT", path)
     }
 
     /// `PATCH path` — sugar over [`call`](Self::call).
-    pub fn patch(&self, path: impl Into<String>) -> RequestBuilder {
+    pub fn patch(&self, path: impl IntoHeaderBytes) -> RequestBuilder {
         self.call("PATCH", path)
     }
 
     /// `DELETE path` — sugar over [`call`](Self::call).
-    pub fn delete(&self, path: impl Into<String>) -> RequestBuilder {
+    pub fn delete(&self, path: impl IntoHeaderBytes) -> RequestBuilder {
         self.call("DELETE", path)
     }
 
     /// `HEAD path` — sugar over [`call`](Self::call).
-    pub fn head(&self, path: impl Into<String>) -> RequestBuilder {
+    pub fn head(&self, path: impl IntoHeaderBytes) -> RequestBuilder {
         self.call("HEAD", path)
     }
 
@@ -1382,7 +1384,7 @@ mod tests {
         .expect("build");
         let request = client.call("GET", "/foo");
         assert_eq!(request.method(), "GET");
-        assert_eq!(request.path(), "/foo");
+        assert_eq!(request.path(), b"/foo");
     }
 
     #[test]

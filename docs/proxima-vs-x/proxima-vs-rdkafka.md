@@ -18,7 +18,7 @@ No rdkafka code appears on this page. rdkafka is not in `./Cargo.lock` or the ca
 
 ### The two front doors
 
-proxima has one client and one listener for every protocol. `Client::builder` (`src/client/handle.rs:168`) starts a client, and a method from `ClientProtocolExt` (`src/client/protocol.rs:23`) names the protocol and the dial target as a DSN, a connection string such as `kafka://broker[:port]`. `build()` is lazy, so no socket opens until the first `send()` (`src/client/protocol.rs:19-22`). `Client::call` (`src/client/handle.rs:189`) takes a verb and a path and returns a request builder; `send()` runs it.
+proxima has one client and one listener for every protocol. `Client::builder` (`src/client/handle.rs:170`) starts a client, and a method from `ClientProtocolExt` (`src/client/protocol.rs:23`) names the protocol and the dial target as a DSN, a connection string such as `kafka://broker[:port]`. `build()` is lazy, so no socket opens until the first `send()` (`src/client/protocol.rs:19-22`). `Client::call` (`src/client/handle.rs:191`) takes a verb and a path and returns a request builder; `send()` runs it.
 
 ```rust
 use proxima::{Client, ClientProtocolExt};

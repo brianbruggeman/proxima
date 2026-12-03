@@ -16,7 +16,7 @@ The jobs people use reqwest for: GET, POST with a body and JSON, TLS roots, time
 
 How to read the blocks. Proxima blocks are copied from the cited lines of files compiled in this repo; leading indentation and `//!` doc-comment markers are stripped and `// ...` marks lines left out, nothing else is changed. No cargo ran for this page, so none of the commands below was run here; each is the command the file documents, or the `required-features` of its `[[example]]` / `[[test]]` entry. The reqwest snippets are the doc examples in the registry copy, with its hidden `# ` lines left out.
 
-The one shape difference to know first: `reqwest::get(url)` takes a full URL per call. proxima's `Client` is bound to a base URL when you build it, and each request names a method and a path (`Client::http` doc, `src/client/handle.rs:139-142`; `Client::get`, `src/client/handle.rs:194`). Two hosts means two `Client`s, which is how `examples/gateway/main.rs:77,89` does it.
+The one shape difference to know first: `reqwest::get(url)` takes a full URL per call. proxima's `Client` is bound to a base URL when you build it, and each request names a method and a path (`Client::http` doc, `src/client/handle.rs:141-144`; `Client::get`, `src/client/handle.rs:196`). Two hosts means two `Client`s, which is how `examples/gateway/main.rs:77,89` does it.
 
 ### GET
 
@@ -92,7 +92,7 @@ let request = client
     .expect("json body");
 ```
 
-Source: `request` (`src/client/handle.rs:1185-1189`). It sits in a test helper that drops the `send()` future on purpose, so it is the request half only. Run: `cargo test --lib off_worker_send_dropped_by_caller_closes_the_upstream_socket` (gated on `http-prime` and the four `runtime-prime-*` features, `src/client/handle.rs:1124-1130` and `:1212-1218`). `json` sets `content-type: application/json` if you did not (`src/client/request.rs:60-68`). The response half:
+Source: `request` (`src/client/handle.rs:1187-1191`). It sits in a test helper that drops the `send()` future on purpose, so it is the request half only. Run: `cargo test --lib off_worker_send_dropped_by_caller_closes_the_upstream_socket` (gated on `http-prime` and the four `runtime-prime-*` features, `src/client/handle.rs:1126-1132` and `:1214-1220`). `json` sets `content-type: application/json` if you did not (`src/client/request.rs:68-76`). The response half:
 
 ```rust
 let client = proxima::Client::from_value(serde_json::json!({
@@ -104,7 +104,7 @@ let body: serde_json::Value = resp.json().await?;
 
 Source: `client` (`src/client/mod.rs:13-17`); a `no_run` doctest, compiled and not run. Run: `cargo test --doc` in the `proxima` crate to compile it.
 
-Gap, POST with a raw body over HTTP: `RequestBuilder::body` exists (`src/client/request.rs:55-58`), and `.body("greeting")` is called in `examples/protocol_fleet.rs:130`, but on a memcached client, not HTTP. No in-tree example or test sends an HTTP POST with `.body(..)` through `Client`, so no snippet is shown. Missing example: an HTTP `POST` with a raw body against a listener that echoes it.
+Gap, POST with a raw body over HTTP: `RequestBuilder::body` exists (`src/client/request.rs:63-66`), and `.body("greeting")` is called in `examples/protocol_fleet.rs:130`, but on a memcached client, not HTTP. No in-tree example or test sends an HTTP POST with `.body(..)` through `Client`, so no snippet is shown. Missing example: an HTTP `POST` with a raw body against a listener that echoes it.
 
 ### TLS roots
 
@@ -146,15 +146,15 @@ let configured = Client::from_value(serde_json::json!({
 .expect("client config file shape");
 ```
 
-Source: `config` (`src/client/handle.rs:1450-1460`) and `configured` (`src/client/handle.rs:1467-1474`). Run: `cargo test --lib tls_client_settings_are_carried_by_the_universal_client_spec` (gated on `http-prime-deps`, `src/client/handle.rs:1447`; it is in `default`, `./Cargo.toml:552`). That test asserts the spec carries the settings; it does not dial a TLS server. The walk from `tls_client` to the verifier is `docs/tutorials/outbound-tls-roots.md`, and a misspelled custom-root path fails when the upstream is built, not on first use (same tutorial, section 2).
+Source: `config` (`src/client/handle.rs:1452-1462`) and `configured` (`src/client/handle.rs:1469-1476`). Run: `cargo test --lib tls_client_settings_are_carried_by_the_universal_client_spec` (gated on `http-prime-deps`, `src/client/handle.rs:1449`; it is in `default`, `./Cargo.toml:552`). That test asserts the spec carries the settings; it does not dial a TLS server. The walk from `tls_client` to the verifier is `docs/tutorials/outbound-tls-roots.md`, and a misspelled custom-root path fails when the upstream is built, not on first use (same tutorial, section 2).
 
 What proxima adds or lacks for these three jobs:
 
-- Adds: JSON both ways on the universal `Client`, as `RequestBuilder::json` and `Response::json` (`src/client/request.rs:60`, `src/client/response.rs:51`), plus `Response::text`, `bytes`, `into_body` and `error_for_status` (`src/client/response.rs:46,35,42,60`).- Adds: client TLS settings are one config value that round-trips between a builder call and a config file (`src/client/handle.rs:1450-1479`).
-- Cargo features: the h1 client is `http-prime-deps` (`./Cargo.toml:649`, in `default`); `tls_client` exists only under it (`src/client/handle.rs:638`); https upstreams on the hyper-backed path need `tls` (`./Cargo.toml:628`), and `http1-tls` (`proxima-http/Cargo.toml:136`) adds `hyper-rustls`. reqwest's equivalents are its `json` (`reqwest-0.13.5/Cargo.toml:143`) and `default-tls` (`reqwest-0.13.5/Cargo.toml:119`) features.
+- Adds: JSON both ways on the universal `Client`, as `RequestBuilder::json` and `Response::json` (`src/client/request.rs:68`, `src/client/response.rs:51`), plus `Response::text`, `bytes`, `into_body` and `error_for_status` (`src/client/response.rs:46,35,42,60`).- Adds: client TLS settings are one config value that round-trips between a builder call and a config file (`src/client/handle.rs:1452-1481`).
+- Cargo features: the h1 client is `http-prime-deps` (`./Cargo.toml:649`, in `default`); `tls_client` exists only under it (`src/client/handle.rs:640`); https upstreams on the hyper-backed path need `tls` (`./Cargo.toml:628`), and `http1-tls` (`proxima-http/Cargo.toml:136`) adds `hyper-rustls`. reqwest's equivalents are its `json` (`reqwest-0.13.5/Cargo.toml:143`) and `default-tls` (`reqwest-0.13.5/Cargo.toml:119`) features.
 - Lacks: the bare `reqwest::get(url)` shape and any multi-host `Client`.
 - Lacks: redirects, cookies and a blocking API; see the answer table below.
-- Lacks: `.form(..)` bodies; `RequestBuilder` offers `header`, `query`, `body`, `json`, `text` and `send` (`src/client/request.rs:43,49,55,60,71,80`).
+- Lacks: `.form(..)` bodies; `RequestBuilder` offers `header`, `query`, `body`, `json`, `text` and `send` (`src/client/request.rs:51,57,63,68,79,89`).
 
 ### Timeouts
 
@@ -172,7 +172,7 @@ let client = H1ClientUpstream::new(upstream, "example.com", "test").with_config(
 
 Source: `config` (`proxima-http/src/http1/client.rs:1493-1497`). The test asserts the call returns `ProximaError::Timeout` against a server that never answers (`proxima-http/src/http1/client.rs:1503-1507`). Run: `cargo test -p proxima-http --lib timeout_against_silent_server_returns_timeout_error`.
 
-Gap, a timeout through the universal `Client`: no example or test builds `Client` with a `timeout` spec key and asserts the error. Missing example: `Client::from_value` with `"timeout"` against a silent origin, asserting `ProximaError::Timeout`. A caller can also drop the `send()` future, which closes the connection (`src/client/handle.rs:1181-1182`).
+Gap, a timeout through the universal `Client`: no example or test builds `Client` with a `timeout` spec key and asserts the error. Missing example: `Client::from_value` with `"timeout"` against a silent origin, asserting `ProximaError::Timeout`. A caller can also drop the `send()` future, which closes the connection (`src/client/handle.rs:1183-1184`).
 
 What proxima adds or lacks for this job:
 
@@ -204,7 +204,7 @@ Every "absent" grep ran case-insensitive over `<scope>` = `proxima-http/src/http
 | blocking API | absent: `grep -niE 'blocking' <scope>` matches only a sync `Mutex` import (`websocket/mod.rs:21`) | `blocking` feature (`reqwest-0.13.5/Cargo.toml:96`, `reqwest-0.13.5/src/lib.rs:373-374`) |
 | wasm | not verified: `grep -n wasm proxima-http/Cargo.toml` finds nothing, workspace has `examples/wasm` (`./Cargo.toml:9`), no wasm32 build of the clients was run | fetch-based client on `wasm32` (`reqwest-0.13.5/src/lib.rs:180-181`, `reqwest-0.13.5/src/wasm/`) |
 | body streaming | response body `Collect` (default) or `Drain` (`http1/response_config.rs:17,20,25-29`); a streamed body returns its connection to the pool when drained (`proxima-http/src/http1/client.rs:723-725`) | `Response::bytes_stream` (`reqwest-0.13.5/src/async_impl/response.rs:351`) |
-| JSON helpers | present on the universal `Client`: `RequestBuilder::json` (`json` in `src/client/request.rs:60`) and `Response::json` (`json` in `src/client/response.rs:51`). Absent on the transport clients in `<scope>` and on `Request`: `grep -n 'fn json' proxima-primitives/src/pipe/request.rs` finds nothing | `RequestBuilder::json` (`reqwest-0.13.5/src/async_impl/request.rs:466`), `Response::json` (`reqwest-0.13.5/src/async_impl/response.rs:269`), feature `json` (`reqwest-0.13.5/Cargo.toml:143`) |
+| JSON helpers | present on the universal `Client`: `RequestBuilder::json` (`json` in `src/client/request.rs:68`) and `Response::json` (`json` in `src/client/response.rs:51`). Absent on the transport clients in `<scope>` and on `Request`: `grep -n 'fn json' proxima-primitives/src/pipe/request.rs` finds nothing | `RequestBuilder::json` (`reqwest-0.13.5/src/async_impl/request.rs:466`), `Response::json` (`reqwest-0.13.5/src/async_impl/response.rs:269`), feature `json` (`reqwest-0.13.5/Cargo.toml:143`) |
 | websocket | `WebSocketUpstream`, feature `websocket-upstream` (`./Cargo.toml:791`) | not on `Client`; `reqwest-0.13.5/src/async_impl/upgrade.rs` exposes an upgraded stream only |
 | config source | `H1ClientConfig` from TOML or env via `from_config` (`proxima-http/src/http1/client.rs:406`); upstreams from JSON specs (`src/load.rs:594-620`) | Rust builder only |
 

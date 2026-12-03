@@ -128,7 +128,7 @@ let resp = client.request(req).await?;
 
 Source: `client` (`hyper-util-0.1.20/examples/client.rs:25-31`). Run, inside `hyper-util`: `cargo run --example client --features full -- http://127.0.0.1:8000/` (`required-features` `client-legacy`, `http1`, `tokio`, `hyper-util-0.1.20/Cargo.toml:119-126`).
 
-proxima: the universal `Client` is bound to a base URL; each request names a method and a path. `Client::http` defaults to the prime h1 backend (`src/client/handle.rs:139-142`).
+proxima: the universal `Client` is bound to a base URL; each request names a method and a path. `Client::http` defaults to the prime h1 backend (`src/client/handle.rs:141-144`).
 
 ```rust
 let client = Client::builder()
