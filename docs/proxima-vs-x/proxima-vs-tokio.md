@@ -4,6 +4,305 @@ Counterpart: `prime` (per-core async runtime: inbox, reactor, executor, timer, b
 
 Status: the Measured table below is structured and empty. Every value cell reads `rerun pending` until the rerun fills it.
 
+## Use it
+
+Five jobs people use tokio for: run an `async fn main` service, spawn tasks and join them, pass values over a channel, bound work with a timer, and keep existing tokio code running when the runtime underneath is proxima's. Each job shows tokio's idiomatic code, then proxima's, then what to know before swapping.
+
+How to read the blocks. Proxima blocks are copied from the cited lines of files compiled in this repo; leading indentation is stripped and `// ...` marks lines left out, nothing else is changed. tokio blocks are the doc-comment examples in the locked registry copy (`tokio-1.53.3`, `./Cargo.lock:6824-6825`), with the `//!` or `///` markers stripped and the doctest's hidden `# ` lines omitted. No cargo ran for this page, so none of the commands below was run here; each is the command the file documents, or its `[[example]]` / `[[test]]` `required-features` entry.
+
+### Run an `async fn main` service
+
+tokio: `#[tokio::main]` builds a runtime and blocks on `main`; you write the accept loop and spawn one task per connection.
+
+```rust
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let listener = TcpListener::bind("127.0.0.1:8080").await?;
+
+    loop {
+        let (mut socket, _) = listener.accept().await?;
+
+        tokio::spawn(async move {
+            // ...
+        });
+    }
+}
+```
+
+Source: `main` (`tokio-1.53.3/src/lib.rs:281-310`; the body of the spawned task is omitted).
+
+proxima, app form: `#[proxima::main]` boots the prime runtime. A handler is a bare `async fn`, `App::mount` registers it, `app.serve` binds and returns once accepting. There is no accept loop and no per-connection spawn to write.
+
+```rust
+#[proxima::instrument]
+async fn hello(_request: Request<Bytes>) -> Result<Response<Bytes>, ProximaError> {
+    Ok(Response::ok("hello, proxima\n"))
+}
+
+#[proxima::main]
+async fn main() -> Result<(), ProximaError> {
+    let bind = SocketAddr::from((Ipv4Addr::LOCALHOST, 8080));
+
+    let app = App::new()?;
+    app.mount("/", hello)?;
+
+    // ...
+    let server = app.serve(RunConfig::http(bind)).await?;
+    println!("listening on http://{bind}");
+
+    // ...
+    server.run_until_signal().await;
+    Ok(())
+}
+```
+
+Source: `hello` (`examples/hello/main.rs:39-60`). Run: `cargo run --example hello --features http1-native` (the file's own doc, `examples/hello/main.rs:6`; `required-features` at `./Cargo.toml:1680`). The example is tokio-free end to end (`examples/hello/main.rs:15-18`).
+
+proxima, listener form: `Listener::builder()` is the second front door onto the same serve path. `.any()` binds one port and classifies each connection by its leading bytes, `.accept("h2")` pins a port to one wire.
+
+```rust
+let any_server = Listener::builder()
+    .bind(any_bind)
+    .any()
+    .handle(into_handle(ConstantOk))
+    .serve()
+    .await?;
+// ...
+let pinned_server = Listener::builder()
+    .bind(pinned_bind)
+    .accept("h2")
+    .handle(into_handle(ConstantOk))
+    .serve()
+    .await?;
+```
+
+Source: `any_bind` (`examples/any_listener.rs:123-128`) and `pinned_bind` (`examples/any_listener.rs:149-154`); the handler `ConstantOk` is a `SendPipe` impl (`examples/any_listener.rs:45-58`). Run: `cargo run --example any_listener --features http1-native` (`examples/any_listener.rs:25`; `required-features` are `http1-native`, `http2`, `http-prime-deps`, `./Cargo.toml:1898`).
+
+proxima, client side: the universal `Client` is bound to a base URL; each request names a method and a path. tokio has no HTTP client, so the incumbent half of this pairing is on the proxima-vs-reqwest and proxima-vs-hyper pages.
+
+```rust
+let client = Client::builder()
+    .http(format!("http://{bind_1}"))
+    .tcp()
+    .build()?;
+let response = client.call("GET", "/").send().await?;
+assert_eq!(response.status(), 200);
+```
+
+Source: `client` (`examples/sugar_composition.rs:75-80`). Run: `cargo run --example sugar_composition --features "http1-native,tls,http3,kafka-listener,dns-listener"` (`examples/sugar_composition.rs:21`).
+
+Picking the runtime under `#[proxima::main]`: the attribute takes `runtime` and `flavor`, so the same `main` can run on tokio.
+
+```rust
+#[proxima::main(runtime = "tokio", flavor = "multi_thread")]
+async fn main() -> ExitCode {
+    let ready = tokio::task::yield_now();
+    ready.await;
+    let computed = async { 6u32 * 7 }.await;
+    assert_eq!(computed, 42);
+    println!("proxima::main(tokio): computed {computed}");
+    ExitCode::SUCCESS
+}
+```
+
+Source: `main` (`examples/proxima_main_tokio_demo.rs:17-25`). Run: `cargo run --example proxima_main_tokio_demo` (`examples/proxima_main_tokio_demo.rs:7`; `required-features` are `macros`, `tokio`, `./Cargo.toml:1637`). The prime form is `#[proxima::main(runtime = "prime")]` (`examples/proxima_main_demo.rs:22`). On prime the body's error type must be `Send`; only tokio accepts a bare `Box<dyn std::error::Error>` (`examples/proxima_main_demo.rs:4-9`).
+
+What proxima adds or lacks for this job:
+
+- Adds: the accept loop, the per-connection spawn and graceful shutdown (`server.run_until_signal()`, `examples/hello/main.rs:58`) are the framework's, not yours. Two runtimes can serve in one process: `examples/multi_runtime/main.rs` runs prime and tokio listeners over one pipe and one shared counter (run: `cargo run --example multi_runtime --features "runtime-tokio tokio"`, `examples/multi_runtime/main.rs:13`; `required-features` at `./Cargo.toml:1667`).
+- Lacks: a tokio `TcpListener` loop is not ported mechanically. A handler is `async fn(Request<Bytes>) -> Result<Response<Bytes>, ProximaError>` or a `SendPipe`; raw-socket work belongs in a protocol listener, not in `main`.
+
+### Spawn tasks and join them
+
+tokio: `JoinSet` owns the spawned tasks, `join_next` yields results as they finish, dropping the set aborts what is left.
+
+```rust
+let mut set = JoinSet::new();
+
+for i in 0..10 {
+    set.spawn(async move { i });
+}
+
+let mut seen = [false; 10];
+while let Some(res) = set.join_next().await {
+    let idx = res.unwrap();
+    seen[idx] = true;
+}
+```
+
+Source: `set` (`tokio-1.53.3/src/task/join_set.rs:36-46`).
+
+proxima: `proxima::task::JoinSet` has the same shape. Its test is the smallest compiled use:
+
+```rust
+#[proxima::test(runtime = "tokio")]
+async fn spawn_then_join_next_returns_value() {
+    let mut set: JoinSet<u32> = JoinSet::new();
+    set.spawn(async { 42 });
+    let outcome = set.join_next().await.expect("one in flight");
+    assert_eq!(outcome.expect("not cancelled"), 42);
+    assert!(set.is_empty());
+}
+```
+
+Source: `spawn_then_join_next_returns_value` (`proxima-primitives/src/sync/task.rs:136-143`). This is a unit test in a library file, so the command is `cargo test -p proxima-primitives --features runtime-tokio spawn_then_join_next_returns_value`; the `runtime-tokio` feature is the `cfg` on that module (`proxima-primitives/src/sync/task.rs:12-20` describes both backings).
+
+For fire-and-forget on the runtime itself, `RuntimeExt::spawn` puts a future on the current core, and `.core(..).spawn(..)` picks a core and surfaces back-pressure as `SpawnError`:
+
+```rust
+erased.core(CoreId(0)).spawn(async {}).expect("chosen core");
+```
+
+Source: `erased` (`proxima-runtime/src/ext.rs:356-357`). Run: `cargo test -p proxima-runtime builder_is_reachable_through_a_trait_object`.
+
+What proxima adds or lacks for this job:
+
+- Adds: a cross-core spawn can say no. `spawn_on_core` returns `SpawnError::InboxFull` or `Disconnected` and consumes the future (`proxima-runtime/src/lib.rs:166-168`, `:287-297`); tokio's `spawn` never refuses.
+- Lacks: a free function `proxima::spawn(..)` that returns a `JoinHandle`. `spawn` (`proxima-runtime/src/ext.rs:52-57`) in the `RuntimeExt` trait returns `()`, and the awaitable results are `JoinSet::join_next` and the background pool's `BackgroundHandle`. The grep run for this page, `grep -rn 'pub fn spawn\b\|pub fn spawn<\|pub fn spawn_local' src proxima-runtime/src proxima-primitives/src proxima-core/src prime/src`, found only `JoinSet::spawn` (`proxima-primitives/src/sync/task.rs:89`, `:259`), the rayon pool's `spawn` (`proxima-runtime/src/background_rayon.rs:60`), the `OnCore` and `Blocking` terminals (`proxima-runtime/src/ext.rs:174`, `:247`) and `spawn_local` on prime's executor (`prime/src/core/local_executor.rs:344`).
+- Lacks: without the `runtime-tokio` feature `JoinSet` is not an executor task set. The portable backing is one OS thread per spawned task running `futures::executor::block_on`, and `abort_all` only stops waiting (`proxima-primitives/src/sync/task.rs:12-20`).
+
+### Channels
+
+tokio: `tokio::sync::mpsc::channel(cap)`; clone the sender per producer.
+
+```rust
+let (tx, mut rx) = mpsc::channel(100);
+
+tokio::spawn(async move {
+    for i in 0..10 {
+        let res = some_computation(i).await;
+        tx.send(res).await.unwrap();
+    }
+});
+
+while let Some(res) = rx.recv().await {
+    println!("got = {}", res);
+}
+```
+
+Source: `rx` (`tokio-1.53.3/src/sync/mod.rs:112-123`).
+
+proxima: `proxima::sync::mpsc` mirrors the tokio shape, bounded and unbounded, and is backed by `async-channel`, not by a tokio type (`proxima-primitives/src/sync/mpsc.rs:1-6`). It needs the `sync-wrappers` feature (`./Cargo.toml:580`).
+
+```rust
+fn bounded_send_recv_roundtrips() {
+    let (sender, mut receiver) = channel::<u32>(4);
+    block_on(async move {
+        sender.send(7).await.expect("send");
+        assert_eq!(receiver.recv().await, Some(7));
+    });
+}
+```
+
+Source: `bounded_send_recv_roundtrips` (`proxima-primitives/src/sync/mpsc.rs:239-245`). Unbounded, where `send` is synchronous:
+
+```rust
+fn unbounded_send_recv_roundtrips() {
+    let (sender, mut receiver) = unbounded_channel::<u32>();
+    sender.send(42).expect("send");
+    block_on(async move {
+        assert_eq!(receiver.recv().await, Some(42));
+    });
+}
+```
+
+Source: `unbounded_send_recv_roundtrips` (`proxima-primitives/src/sync/mpsc.rs:302-308`). Run: `cargo test -p proxima-primitives send_recv_roundtrips`.
+
+What proxima adds or lacks for this job:
+
+- Lacks: `reserve`, `send_timeout`, `try_recv`, `recv_many`, `WeakSender` and capacity introspection are not shimmed; the file lists each with its workaround (`proxima-primitives/src/sync/mpsc.rs:16-51`). A capacity of 0 is raised to 1 (`proxima-primitives/src/sync/mpsc.rs:164`).
+- Same: `proxima::sync` also carries `oneshot`, `watch`, `broadcast`, `Notify`, `Mutex`, `RwLock` and `Semaphore` (`./Cargo.toml:573-577`). The flume and crossbeam comparison is on proxima-vs-flume-crossbeam.
+
+### Timers and timeouts
+
+tokio: `tokio::time::timeout(duration, future)` returns `Err(Elapsed)` if the timer fires first.
+
+```rust
+let (tx, rx) = oneshot::channel();
+
+// Wrap the future with a `Timeout` set to expire in 10 milliseconds.
+if let Err(_) = timeout(Duration::from_millis(10), rx).await {
+    println!("did not receive value within 10 ms");
+}
+```
+
+Source: `oneshot` (`tokio-1.53.3/src/time/timeout.rs:58-64`; the hidden `tx.send(())` line between 58 and 61 is omitted).
+
+proxima: `proxima::time` is `proxima_core::time` re-exported (`src/lib.rs:208`) and always on. `timeout`, `sleep` and `interval` have tokio's signatures (`proxima-core/src/time/mod.rs:131`, `:86`, `:161`). The compiled uses are a bench and an example:
+
+```rust
+let fut = futures_timer::Delay::new(Duration::from_micros(sleep_us));
+let outcome = proxima::time::timeout(TIMEOUT_DURATION, fut).await;
+```
+
+Source: `outcome` (`benches/bench_time_instant_parity.rs:100-101`). Run: `cargo bench --bench bench_time_instant_parity --features sync-wrappers` (`./Cargo.toml:2209-2211`). The same bench's tokio arm is `tokio::time::timeout(TIMEOUT_DURATION, fut)` over `tokio::time::sleep`.
+
+```rust
+sleep(Duration::from_millis(20)).await;
+```
+
+Source: `sleep` (`examples/any_listener.rs:95`; imported from `proxima::time` at `examples/any_listener.rs:39`). Run: the `any_listener` command above.
+
+```rust
+let mut interval =
+    proxima::time::interval(Duration::from_millis(MAINTENANCE_PERIOD_MS));
+for _ in 0..MAINTENANCE_TICKS {
+    interval.next().await;
+```
+
+Source: `interval` (`benches/bench_time_interval_parity.rs:94-98`). Run: `cargo bench --bench bench_time_interval_parity --features sync-wrappers` (`./Cargo.toml:2214-2216`).
+
+What proxima adds or lacks for this job:
+
+- Adds: the timer backend is chosen at build time and bound as one `&'static dyn Driver` (`proxima-core/src/time/mod.rs:1-8`), so the same `timeout` works on prime's per-core wheel, a host thread or a mock clock; tokio's timer needs a tokio runtime (`tokio-1.53.3/src/time/timeout.rs:73-79`).
+- Lacks: an example using `proxima::time::timeout` with a proxima-native sleep future. The one compiled `timeout` call wraps a `futures_timer::Delay`. `grep -rn 'time::timeout(' tests proxima-core/src/time src` finds only `tokio::time::timeout` call sites.
+
+### Run existing tokio code under proxima
+
+The job: keep `tokio::spawn`, `tokio::time::sleep` and `tokio::sync` calls while the host runtime is prime. A vanilla prime worker has no tokio context, so `tokio::spawn` would panic. The compat mode gives each worker a sister tokio current-thread runtime and enters its handle for life. The test that proves it builds the runtime with `.tokio_compat()` and calls plain `tokio::spawn` from a prime task:
+
+```rust
+fn tokio_spawn_inside_prime_task_runs_to_completion_via_compat() {
+    let runtime = PrimeRuntime::builder()
+        .cores(2)
+        .background_inline()
+        .tokio_compat()
+        .build()
+        .expect("build prime-tokio-compat");
+    // ...
+    runtime
+        .spawn_on_core(
+            CoreId(0),
+            Box::pin(async move {
+                // ...
+                let join = tokio::spawn({
+                    let counter = counter_for_outer.clone();
+                    async move {
+                        // ...
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                        counter.fetch_add(1, Ordering::AcqRel);
+                    }
+                });
+                // ...
+                let _ = join.await;
+                done_for_outer.store(1, Ordering::Release);
+            }),
+        )
+        .expect("spawn on prime-tokio-compat");
+    // ...
+}
+```
+
+Source: `tokio_spawn_inside_prime_task_runs_to_completion_via_compat` (`tests/units/prime_tokio_compat.rs:72-122`). Run: `cargo test --test units --features "macros,prime-tokio-compat" tokio_spawn_inside_prime_task_runs_to_completion_via_compat` (`./Cargo.toml:2047-2048` for the `units` test, `tests/units.rs:10-11` for the module, `tests/units/prime_tokio_compat.rs:28` for the `prime-tokio-compat` gate). The rollup feature is `prime-tokio-compat` (`./Cargo.toml:1090`); `prime-tokio-compat-inverted` (`./Cargo.toml:1104`) gives each worker its own sister runtime that the prime executor ticks inside `block_on`, so `tokio::spawn` from a prime task is local (`prime/src/os/core_shard.rs:1211`).
+
+You do not call `new_with_tokio_compat` yourself on the app path: with `serve-prime`, `runtime-prime-reactor` and `tokio` on, `App` selects it (`src/app.rs:205-211`), and without `tokio` it uses the plain prime runtime, so tokio calls in pipes then need `--features tokio` (`src/app.rs:214-216`). The bench wrapper that measures the compat cost is `scripts/bench-tokio-compat.sh`, described in Run it below.
+
+What proxima adds or lacks for this job:
+
+- Adds: existing tokio code keeps compiling and running; the swap is a constructor flag, not a rewrite.
+- Lacks: it is not free. The nested scheduler is the expected cost of `spawn`, measured by `bench_runtime_compat` workload W1 (`benches/bench_runtime_compat.rs:17`); the Measured table below is empty until the rerun.
+- Doc drift: the `prime-tokio-compat` comments in `./Cargo.toml:1087` and `prime/src/os/runtime.rs:107` point at `docs/runtime-prime/discipline-prime-tokio-compat.md`, which is not in the tree (`ls docs/runtime-prime` lists `compat-mode-tradeoffs.md` and no `discipline-*`; that doc's own link at `docs/runtime-prime/compat-mode-tradeoffs.md:10` dangles the same way). The working write-up is `docs/runtime-prime/compat-mode-tradeoffs.md`.
+
 ## Answer table
 
 One row per question. "n/a" in the tokio column means the question has no tokio-side answer.
