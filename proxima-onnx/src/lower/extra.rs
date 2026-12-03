@@ -567,7 +567,7 @@ fn hard_sigmoid_of(
     pointwise_constant(program, ScalarOp::Maximum, capped, 0.0, rank)
 }
 
-fn sigmoid_of(program: &mut Vec<Op>, source: NodeId, rank: usize) -> NodeId {
+pub(super) fn sigmoid_of(program: &mut Vec<Op>, source: NodeId, rank: usize) -> NodeId {
     let negated = pointwise(program, ScalarOp::Negate, source, rank);
     let exponentiated = pointwise(program, ScalarOp::Exponential, negated, rank);
     let denominator = pointwise_constant(program, ScalarOp::Add, exponentiated, 1.0, rank);

@@ -1140,30 +1140,7 @@ fn lower_sigmoid(
 ) -> Result<(), LowerError> {
     let input = lookup(values, node, 0)?.clone();
     let rank = input.shape.len();
-    let negated = build_elementwise(
-        program,
-        ScalarOp::Negate,
-        alloc::vec![(input.node, IndexMap::Affine(identity_pattern(rank)))],
-    );
-    let exponentiated = build_elementwise(
-        program,
-        ScalarOp::Exponential,
-        alloc::vec![(negated, IndexMap::Affine(identity_pattern(rank)))],
-    );
-    let one = constant_scalar(program, 1.0);
-    let denominator = build_elementwise(
-        program,
-        ScalarOp::Add,
-        alloc::vec![
-            (exponentiated, IndexMap::Affine(identity_pattern(rank))),
-            (one, IndexMap::Affine(scalar_broadcast_pattern(rank))),
-        ],
-    );
-    let id = build_elementwise(
-        program,
-        ScalarOp::Reciprocal,
-        alloc::vec![(denominator, IndexMap::Affine(identity_pattern(rank)))],
-    );
+    let id = extra::sigmoid_of(program, input.node, rank);
     bind_output(values, node, 0, id, input.shape);
     Ok(())
 }
