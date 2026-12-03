@@ -144,7 +144,9 @@ fn train_step_arena(
     (loss_value, next_state)
 }
 
-const DATASET_DIR: &str = "/Users/brianbruggeman/.cache/burn-dataset/mnist";
+fn dataset_dir() -> String {
+    std::env::var("PROXIMA_MNIST_DIR").unwrap_or_default()
+}
 const IN_DIM: usize = 28 * 28;
 const HIDDEN_DIM: usize = 128;
 const OUT_DIM: usize = 10;
@@ -155,10 +157,10 @@ const WARMUP_STEPS: usize = 20;
 const MEASURED_STEPS: usize = 100;
 
 fn train_images_path() -> PathBuf {
-    Path::new(DATASET_DIR).join("train/train-images-idx3-ubyte")
+    Path::new(&dataset_dir()).join("train/train-images-idx3-ubyte")
 }
 fn train_labels_path() -> PathBuf {
-    Path::new(DATASET_DIR).join("train/train-labels-idx1-ubyte")
+    Path::new(&dataset_dir()).join("train/train-labels-idx1-ubyte")
 }
 
 fn dataset_present() -> bool {
@@ -924,7 +926,7 @@ fn run_per_node_profile(lane: &TrainingLane) {
 
 fn main() {
     if !dataset_present() {
-        eprintln!("train_step_lane: skipping, no host-local MNIST idx dataset under {DATASET_DIR}");
+        eprintln!("train_step_lane: skipping, no host-local MNIST idx dataset under $PROXIMA_MNIST_DIR (unset or missing)");
         return;
     }
 

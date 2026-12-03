@@ -62,7 +62,9 @@ use proxima_numeric::DType;
 use proxima_tensor::map::{self, IndexMap};
 use proxima_tensor::op::{self, Extent, NodeId, Op, ReduceInit, ScalarOp};
 
-const DATASET_DIR: &str = "/Users/brianbruggeman/.cache/burn-dataset/mnist";
+fn dataset_dir() -> String {
+    std::env::var("PROXIMA_MNIST_DIR").unwrap_or_default()
+}
 const IN_DIM: usize = 28 * 28;
 const HIDDEN_DIM: usize = 128;
 const OUT_DIM: usize = 10;
@@ -79,16 +81,16 @@ fn checkpoint_present() -> bool {
 }
 
 fn train_images_path() -> std::path::PathBuf {
-    std::path::Path::new(DATASET_DIR).join("train/train-images-idx3-ubyte")
+    std::path::Path::new(&dataset_dir()).join("train/train-images-idx3-ubyte")
 }
 fn train_labels_path() -> std::path::PathBuf {
-    std::path::Path::new(DATASET_DIR).join("train/train-labels-idx1-ubyte")
+    std::path::Path::new(&dataset_dir()).join("train/train-labels-idx1-ubyte")
 }
 fn test_images_path() -> std::path::PathBuf {
-    std::path::Path::new(DATASET_DIR).join("test/t10k-images-idx3-ubyte")
+    std::path::Path::new(&dataset_dir()).join("test/t10k-images-idx3-ubyte")
 }
 fn test_labels_path() -> std::path::PathBuf {
-    std::path::Path::new(DATASET_DIR).join("test/t10k-labels-idx1-ubyte")
+    std::path::Path::new(&dataset_dir()).join("test/t10k-labels-idx1-ubyte")
 }
 
 /// Same idx3/idx1 big-endian header `proxima-onnx/tests/real_mnist_accuracy.rs`
@@ -326,7 +328,7 @@ fn argmax(values: &[f32]) -> usize {
 #[test]
 fn real_mnist_mlp_trains_and_classifies_at_reference_accuracy() {
     if !checkpoint_present() {
-        eprintln!("skipping: no host-local MNIST idx dataset under {DATASET_DIR}");
+        eprintln!("skipping: no host-local MNIST idx dataset under $PROXIMA_MNIST_DIR (unset or missing)");
         return;
     }
 
