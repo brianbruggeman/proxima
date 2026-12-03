@@ -77,3 +77,34 @@ Review count per unit: SPEC.md 2, TASKS.md 2. Object is a document. Measured thi
 
 ### checks
 - Document-only change; no cargo check on the edited files. Measurements above: doc_citations 13, core lib 164.
+
+## Round 3
+
+Review count per unit: SPEC.md 3, TASKS.md 3. Object is a document: no code changed, so no cargo check and no quiet-box wait; code read to verify each row's citation before editing (primitives.rs:984-1007, greedy_device.rs:36-42,100-117, program_cache.rs:24-35,84-92, decode.rs:3600-3612,3700-3726,4165-4173, load_model.rs:1615-1621, encode.rs:775-790, numerics.rs:22-40, bind_plan.rs:220-222). Checks: grep for stale `843.1`, `N + 6`, `of its 7`, `accepting` returned only intended hits.
+
+### applied (defect-in-scope and claim-error)
+- R2.3 / AC-9 owner bullet 2: Problem and R2.3 now say plainly the bullet is discharged as a delta, the absolute seam reading is handed to a separate card (outside.md); 841.3 says so.
+- AC-13: literal `6 passed` in a new `--test grammar_settings` target, no unrecorded N; 844.1 first step removed.
+- AC-6: one count per row (8; 9 on metal-output-placement with the `device_token` Some case); cuda and vulkan rows stated as `cargo check` on this Darwin arm64 host; packed half names the LFM2.5 Q4_K_M fixture by path, no bit-width search, `UnsupportedEncode` is a counted refusal.
+- 844.4 / Out of scope / Open: the unchecked "AC-12 records the sampled gap" clause deleted everywhere.
+- Dependency DAG rewritten: 843.0 has no predecessor, 841.1 needs only 840.3a, 844.1 -> 841.0 and 844.4, 842.1 -> 841.3, 843.2 after {843.0, 841.0, 842.1}; TASKS order line matches.
+- 843.1 folded into 841.0 (`[rows]` from `cut`); AC-5 now 15, AC-11 now 6.
+- Request wiring (settings -> lower -> compile -> bind, cached per grammar and vocabulary) given to 841.0 with an AC-5 case.
+- 841.2 cut to the host-site change, plus the greedy-device fourth site (empty suppressed ids to the greedy key); AC-9 third command added.
+- `accepting` removed from the runtime surface.
+- R in the cache key dropped; the key's `program_hash` is the masked program's hash, differs between R=1 and R=2 (AC-5 case).
+- Masked program appended once per (source program hash, R), not per step (to_vec at greedy_device.rs:40 confirmed); AC-5 case.
+- Gates table: `GrammarSource` row added (one enum), `Limits` row rewritten against three loose fields, `CompiledGrammar` row reworded to the sync caller (decode.rs:1723).
+- device read-back row rewritten to greedy_argmax's `Greater(grid, f32::MIN)` count read as `finite == vocab`; Floor bullet and 841.1 change `greedy_argmax` to derive floor and ceiling, mask floor one step above, AC-6 Some case.
+- encode row by row, V multiple of `packed_elements()`, packed-bytes budget with typed refusal.
+- gather output dtype from the root, zero from `scalar_constant_like(0, root)`.
+- `Numerics::default().activation` named at the constraint, AC-6 and 841.1.
+- deletes-bespoke bullet replaced with greedy_argmax's spelled constants.
+- `admit_formats` cite 221 -> 222.
+
+### rejected
+- none.
+
+### outside-diff (recorded in review/outside.md)
+- docs/omega/08-the-ir.md:97 bind_plan cites at 212/220 against 214/222 and doc_citations coverage.
+- greedy device buffer and argmax sized and built at binary32 only.
