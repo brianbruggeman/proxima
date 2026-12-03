@@ -570,13 +570,13 @@ tracing-init = ["dep:tracing-subscriber", "proxima-telemetry/tracing-init"]
 # Default off — opt-in until the core is sealed.
 producer-graph-config = []
 
-# `sync-wrappers` adds the runtime-agnostic `proxima::sync` + `proxima::time`
-# module surfaces (mpsc, watch, broadcast, Notify, Mutex/RwLock/Semaphore/oneshot
-# re-exports, sleep/timeout/interval). Default off — the surfaces are intended
-# to be folded into their own crates during the workspace decomposition
-# (see the cached-tumbling-starlight plan). Until
-# then they live as dead-code modules behind this feature so they're available
-# for the decomposition without affecting default builds.
+# `sync-wrappers` exposes the runtime-agnostic `proxima::sync` re-export
+# (`proxima_primitives::sync`: mpsc, watch, broadcast, Notify,
+# Mutex/RwLock/Semaphore/oneshot) and switches `upstreams::process` and the
+# io_uring listener's quiesce deadline from tokio's Mutex/Instant to
+# `crate::sync::Mutex` / `crate::time::Instant`. `proxima::time` itself is
+# always exported. Default off; the bench_sync_*/bench_time_* benches and
+# the protocol_fleet example require it.
 sync-wrappers = [
     "dep:futures-timer",
 ]
