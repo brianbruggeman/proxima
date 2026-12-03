@@ -222,7 +222,7 @@ pub struct H1ClientUpstream<U: StreamUpstream> {
     // body end. `Arc` so the streamed body (a `'static` stream) can hand the
     // connection back once it drains.
     idle: Arc<ArrayQueue<ConnState<U::Conn>>>,
-    base_host: String,
+    base_host: Bytes,
     label: String,
     config: HttpUpstreamConfig,
     response: ResponseHandlingConfig,
@@ -236,7 +236,7 @@ impl<U: StreamUpstream> H1ClientUpstream<U> {
         Self {
             upstream: Arc::new(upstream),
             idle: Arc::new(ArrayQueue::new(IDLE_CONNECTIONS_MAX)),
-            base_host: host.into(),
+            base_host: Bytes::from(host.into()),
             label: label.into(),
             config: HttpUpstreamConfig::default(),
             response: ResponseHandlingConfig::default(),
@@ -407,7 +407,7 @@ impl<U: StreamUpstream> H1ClientUpstream<U> {
         Self {
             upstream: Arc::new(upstream),
             idle: Arc::new(ArrayQueue::new(IDLE_CONNECTIONS_MAX)),
-            base_host: config.host.clone(),
+            base_host: Bytes::from(config.host.clone()),
             label: config.label.clone(),
             config: HttpUpstreamConfig::default(),
             response: config.response,
@@ -576,7 +576,7 @@ fn request_target(request: &Request<Bytes>) -> String {
 /// Serialize the request head + buffered body into one buffer. Adds
 /// `Host`, `Content-Length`, and `Connection: keep-alive` when the
 /// caller hasn't already supplied them — case-insensitively.
-fn encode_request(request: &Request<Bytes>, base_host: &str, body: &Bytes, out: &mut Vec<u8>) {
+fn encode_request(request: &Request<Bytes>, base_host: &Bytes, body: &Bytes, out: &mut Vec<u8>) {
     out.clear();
     let mut header_pairs: Vec<(Bytes, Bytes)> = request
         .metadata
@@ -584,10 +584,7 @@ fn encode_request(request: &Request<Bytes>, base_host: &str, body: &Bytes, out: 
         .map(|(name, value)| (Bytes::clone(name), Bytes::clone(value)))
         .collect();
     if !request.metadata.contains_key("host") {
-        header_pairs.push((
-            Bytes::from_static(b"host"),
-            Bytes::copy_from_slice(base_host.as_bytes()),
-        ));
+        header_pairs.push((Bytes::from_static(b"host"), base_host.clone()));
     }
     if !request.metadata.contains_key("content-length")
         && !request.metadata.contains_key("transfer-encoding")
@@ -880,9 +877,14 @@ fn fail<C: StreamConnection>(
 
 // the peer shuts the socket after a close reply, so pooling it would fail the next call with no safe replay
 fn response_closes<P>(response: &Response<P>) -> bool {
-    response.metadata.get_str("connection").is_some_and(|value| {
-        value.split(',').any(|token| token.trim().eq_ignore_ascii_case("close"))
-    })
+    response
+        .metadata
+        .get_str("connection")
+        .is_some_and(|value| {
+            value
+                .split(',')
+                .any(|token| token.trim().eq_ignore_ascii_case("close"))
+        })
 }
 
 /// Return a connection at a clean message boundary to the idle queue; a full
@@ -1112,15 +1114,14 @@ impl<U: StreamUpstream> H1ClientUpstream<U> {
                         let conn = state.conn.take().ok_or_else(|| {
                             ProximaError::Upstream("connection slot empty after head".into())
                         })?;
-                        let stream =
-                            body_stream(
-                                conn,
-                                framing,
-                                seed,
-                                state,
-                                Arc::clone(&self.idle),
-                                response_closes(&response),
-                            );
+                        let stream = body_stream(
+                            conn,
+                            framing,
+                            seed,
+                            state,
+                            Arc::clone(&self.idle),
+                            response_closes(&response),
+                        );
                         Ok(response.with_stream(ResponseStream::new(stream)))
                     }
                 }
@@ -1692,7 +1693,9 @@ mod tests {
                 let (mut socket, _) = listener.accept().await.expect("accept");
                 let _ = read_request_head(&mut socket).await;
                 socket
-                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                    )
                     .await
                     .expect("write response");
             });
@@ -1708,7 +1711,10 @@ mod tests {
             if response.stream.is_some() {
                 response.collect_body().await.expect("body drains");
             }
-            assert!(client.idle.is_empty(), "{preset:?} pooled a closing connection");
+            assert!(
+                client.idle.is_empty(),
+                "{preset:?} pooled a closing connection"
+            );
         }
     }
 
