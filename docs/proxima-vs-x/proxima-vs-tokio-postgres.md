@@ -17,6 +17,164 @@ tokio-postgres is a dev-dependency of `proxima-pgwire` (`proxima-pgwire/Cargo.to
 
 The differential test against a real PostgreSQL deliberately does not use it: it drives real PG with proxima's own `PgClient` (`proxima-pgwire/tests/differential_realpg.rs:1-6`). The integration target is `[[test]] integration` with `required-features = ["listen"]` (`proxima-pgwire/Cargo.toml:118-121`).
 
+## Use it
+
+Three jobs people use tokio-postgres for: connect to a server, run a query, and (the side tokio-postgres does not do) be the server. Each job shows proxima's universal front door first (the `Listener` or the `Client`), then the protocol crate's own API, then a Run line and what proxima adds or lacks. The incumbent snippet is tokio-postgres's own crate-level example from the locked registry copy.
+
+How to read the blocks. Proxima blocks are copied from the cited lines of files compiled in this repo; leading indentation and `///` or `//!` doc-comment markers are stripped and `// ...` marks lines left out, nothing else is changed. No cargo ran for this page, so none of the commands below was run here; each is the command the file documents, or the `required-features` of its manifest entry. Running the incumbent snippet needs a PostgreSQL server on localhost; no server was started for this page either.
+
+### The two front doors
+
+proxima has one client and one listener for every protocol. `Client::builder` (`src/client/handle.rs:168`) starts a client, and a method from `ClientProtocolExt` (`src/client/protocol.rs:23`) names the protocol and the dial target as a DSN, a connection string such as `postgres://user:pw@host:port/db`. `.pgwire(dsn)` is the one used here. `build()` is lazy, so no socket opens until the first `send()` (`src/client/protocol.rs:19-22`). `Client::call` (`src/client/handle.rs:189`) takes a verb and a path and returns a request builder; `send()` runs it.
+
+The listener side is `Listener::builder()`. `.pgwire(query)` is the typed sugar (`pgwire`, `src/listener/protocol.rs:567`). The builder still wants an HTTP `.handle(pipe)`, as the example below shows.
+
+`App` (`src/app.rs:31`) is the HTTP application type that [proxima-vs-axum.md](proxima-vs-axum.md) compares to axum's `Router`. It has no pgwire method; the only mentions of pgwire in `src/app.rs` are two comment lines about listener registration (`src/app.rs:330-333`; `grep -n -i 'pgwire' src/app.rs` returns two lines, run 2026-12-03). A PostgreSQL server is mounted on a `Listener`, not on an `App`.
+
+### Connect and query
+
+tokio-postgres connects with `tokio_postgres::connect`, spawns the returned `connection` future on its own task, and queries through the returned `client`. This is the crate's own example, from the locked copy (tokio-postgres 0.7.18, `./Cargo.lock:6851-6852`):
+
+```rust
+#[tokio::main] // By default, tokio_postgres uses the tokio crate as its runtime.
+async fn main() -> Result<(), Error> {
+    // Connect to the database.
+    let (client, connection) =
+        tokio_postgres::connect("host=localhost user=postgres", NoTls).await?;
+
+    // The connection object performs the actual communication with the database,
+    // so spawn it off to run on its own.
+    tokio::spawn(async move {
+        if let Err(e) = connection.await {
+            eprintln!("connection error: {}", e);
+        }
+    });
+
+    // Now we can execute a simple statement that just returns its parameter.
+    let rows = client
+        .query("SELECT $1::TEXT", &[&"hello world"])
+        .await?;
+
+    // And then check that we got back the same string we sent over.
+    let value: &str = rows[0].get(0);
+    assert_eq!(value, "hello world");
+
+    Ok(())
+}
+```
+
+Source: `connect` (`tokio-postgres-0.7.18/src/lib.rs:10-34`). The example is marked `no_run` upstream (`tokio-postgres-0.7.18/src/lib.rs:5`), so the crate compiles it and never runs it.
+
+proxima's version through the `Client`. The verb is `QUERY`, the body is the SQL text, and the reply is JSON with a `kind`, a `columns` array and a `rows` array. This is the test that does it against a real PostgreSQL server:
+
+```rust
+let client = crate::Client::builder()
+    .pgwire(&dsn)
+    .build()
+    .expect("build client");
+let response = client
+    .call("QUERY", "/")
+    .body("select 1")
+    .send()
+    .await
+    .expect("send select 1");
+let bytes = response.bytes().await.expect("select 1 body");
+let reply: Value = serde_json::from_slice(&bytes).expect("decode pgwire reply");
+assert_eq!(
+    reply["kind"], "query",
+    "expected a query reply, got {reply}"
+);
+assert_eq!(
+    reply["columns"].as_array().expect("columns array").len(),
+    1,
+    "select 1 -> one column"
+);
+assert_eq!(
+    reply["rows"].as_array().expect("rows array").len(),
+    1,
+    "one row"
+);
+```
+
+Source: `Client` (`src/upstreams/pgwire.rs:307-332`); `Value` is `serde_json::Value`, imported at `src/upstreams/pgwire.rs:21`. Run: `PGWIRE_REALPG_HOST=127.0.0.1 PGWIRE_REALPG_PORT=5432 PGWIRE_REALPG_PASSWORD=<password> cargo test -p proxima-lib --lib --features pgwire-client,runtime-prime-executor,runtime-prime-inbox-alloc,runtime-prime-reactor,runtime-prime-bgpool pgwire_through_client_queries_real_postgres`. The test needs those four runtime features because `Client` dispatches onto the shared prime runtime (`src/upstreams/pgwire.rs:284-294`). The password defaults to `proxima` and the port to 5432 when unset (`src/upstreams/pgwire.rs:301-303`). Two traps. With `PGWIRE_REALPG_HOST` unset the test prints a skip line and returns, and cargo counts that as a pass (`src/upstreams/pgwire.rs:297-300`). And the DSN user is fixed to `postgres` and the database to `postgres` (`src/upstreams/pgwire.rs:304`).
+
+The protocol crate's own client is blocking and sans-IO: `PgClient` drives the session state machine over any `std::io::Read + Write`, here a plain `TcpStream`, with no runtime. This is the same example's client half, which queries the listener from the next job:
+
+```rust
+let stream = TcpStream::connect(addr)?;
+let mut client = proxima_pgwire::PgClient::connect(stream, "smoke", "", "smokedb")
+    .map_err(|error| ProximaError::Config(format!("pgwire startup + auth: {error}")))?;
+let result = client
+    .simple_query("select 1")
+    .map_err(|error| ProximaError::Config(format!("select 1: {error}")))?;
+```
+
+Source: `PgClient` (`examples/pgwire_server.rs:98-103`). The example's own note is that `PgClient` is synchronous `Read + Write`, not a `Future`, so it runs on its own OS thread (`examples/pgwire_server.rs:91-93`).
+
+What proxima adds or lacks for this job:
+
+- Adds: the same two lines connect to any protocol. Only the DSN method changes.
+- Adds: a blocking client with no runtime at all (`PgClient`), which tokio-postgres is not.
+- Lacks: typed rows. tokio-postgres returns `rows[0].get(0)` as a `&str` (`tokio-postgres-0.7.18/src/lib.rs:30`); proxima's `Client` returns JSON that the caller indexes, as the block above shows.
+- Lacks: bound parameters through the `Client`. The compiled `Client` example sends SQL text as the body and no `$1` parameter. `grep -rn -E 'call\("(QUERY|PARSE|BIND|EXECUTE)' --include='*.rs' .` returns two lines, `examples/protocol_fleet.rs:186` (a DNS query) and `src/upstreams/pgwire.rs:312` (the block above), run 2026-12-03. Missing example: a parameterized query through `Client::call`.
+- Lacks: pipelining as tokio-postgres documents it (`tokio-postgres-0.7.18/src/lib.rs:43-48`). This page does not show a compiled pipelined-query example for proxima.
+
+### Serve PostgreSQL
+
+tokio-postgres is a client only (`tokio-postgres-0.7.18/src/lib.rs:1`), so there is no incumbent side. proxima can be the server, and the SQL engine is a pipe the user supplies: a `QueryRequest` goes in, a `PgReply` comes out. This engine knows one statement, `select 1`:
+
+```rust
+struct EchoPipe;
+
+impl SendPipe for EchoPipe {
+    type In = QueryRequest;
+    type Out = PgReply;
+    type Err = ProximaError;
+
+    async fn call(&self, request: QueryRequest) -> Result<PgReply, ProximaError> {
+        if !matches!(request.verb, Verb::Query) {
+            return Err(ProximaError::Config(format!(
+                "example engine received unexpected request {request:?}"
+            )));
+        }
+        let sql = &request.sql;
+        let reply = if sql.trim().eq_ignore_ascii_case("select 1") {
+            PgReply::Query(QueryReply::rows(
+                vec![ColumnDesc::new("?column?", OID_INT4)],
+                vec![vec![SqlValue::Int(1)]],
+            ))
+        } else {
+            PgReply::Error(ErrorReply::new(
+                "42601",
+                format!("example engine only knows select 1, got: {sql}"),
+            ))
+        };
+        Ok(reply)
+    }
+}
+```
+
+Source: `EchoPipe` (`examples/pgwire_server.rs:37-64`). Mounting it on the universal listener:
+
+```rust
+let bind = free_loopback_addr()?;
+
+let server = Listener::builder()
+    .bind(bind)
+    .pgwire(into_pg_handle(EchoPipe))
+    .handle(into_handle(NeverDispatch))
+    .serve()
+    .await?;
+```
+
+Source: `Listener` (`examples/pgwire_server.rs:125-132`); `NeverDispatch` is the HTTP handler that errors if reached (`examples/pgwire_server.rs:66-78`), because a pgwire listener carrying its own engine never falls back to it (`examples/pgwire_server.rs:31-36`). Run: `cargo run -p proxima-lib --example pgwire_server --features pgwire` (the header, `examples/pgwire_server.rs:8`, and the manifest entry, `./Cargo.toml:1964`, agree). The example then runs the `PgClient` block above against this listener and exits.
+
+What proxima adds or lacks for this job:
+
+- Adds: a PostgreSQL wire server at all, as a `Listener` candidate like every other protocol.
+- Lacks: a database. The engine is whatever pipe the caller writes; this example answers `select 1` and nothing else, and returns SQLSTATE `42601` for any other statement (`examples/pgwire_server.rs:57-60`).
+- Adds: a second compiled copy of the same wiring as a test, `listener_builder_pgwire_serves_a_real_pgclient` (`tests/e2e/listener_pgwire_native.rs:82-112`). Run: `cargo test -p proxima-lib --test e2e --features pgwire,macros,http-hyper,http3-quinn-compat listener_builder_pgwire_serves_a_real_pgclient`. The `e2e` target requires `macros`, `http-hyper` and `http3-quinn-compat` (`./Cargo.toml:2084`), and the module is mounted by `tests/e2e.rs:34-35`.
+
 ## Answer table
 
 | question | proxima | tokio-postgres 0.7.18 |
