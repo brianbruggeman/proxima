@@ -114,7 +114,7 @@ proxima h1/h2 native server vs hyper on hyper's home turf.
 
 Arms: proxima(prime), proxima(per-core tokio), hyper(tokio multi_thread)
 
-Generated: $(date -u '+%Y-%m-%dT%H:%M:%SZ')
+$(provenance_block)
 
 Features: \`${FEATURES}\`
 

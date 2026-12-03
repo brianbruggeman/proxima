@@ -172,3 +172,42 @@ report_bench_failures() {
         exit 1
     fi
 }
+
+# provenance_block
+# prints a markdown list that every results file carries near its top:
+# UTC date, machine, load average at start, commit, rustc. no hostname, user
+# name or absolute paths: the results files are committed to a public repo.
+provenance_block() {
+    local date_utc cpu cores os load commit dirty rustc_ver root
+    date_utc="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+    case "$(uname)" in
+        Darwin)
+            cpu="$(sysctl -n machdep.cpu.brand_string 2>/dev/null || true)"
+            cores="$(sysctl -n hw.ncpu 2>/dev/null || true)"
+            os="macOS $(sw_vers -productVersion 2>/dev/null || true) (Darwin $(uname -r))"
+            load="$(sysctl -n vm.loadavg 2>/dev/null | tr -d '{}' | awk '{ print $1, $2, $3 }')"
+            ;;
+        Linux)
+            cpu="$(awk -F': *' '/^model name/ { print $2; exit }' /proc/cpuinfo 2>/dev/null || true)"
+            cores="$(nproc 2>/dev/null || true)"
+            os="Linux $(uname -r)"
+            load="$(awk '{ print $1, $2, $3 }' /proc/loadavg 2>/dev/null || true)"
+            ;;
+        *)
+            cpu=""; cores=""; os="$(uname -sr)"; load=""
+            ;;
+    esac
+    root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+    commit="$(git -C "$root" rev-parse --short=11 HEAD 2>/dev/null || true)"
+    dirty=""
+    if [[ -n "$commit" ]] && ! git -C "$root" diff --quiet HEAD 2>/dev/null; then
+        dirty=" (+dirty: tracked files modified)"
+    fi
+    rustc_ver="$(rustc --version 2>/dev/null || true)"
+    printf -- '- date: %s\n' "$date_utc"
+    printf -- '- machine: %s, %s cores, %s\n' "${cpu:-unknown cpu}" "${cores:-unknown}" "${os:-unknown os}"
+    printf -- '- load average at start (1/5/15 min): %s\n' "${load:-unknown}"
+    printf -- '- commit: %s%s\n' "${commit:-unknown}" "$dirty"
+    printf -- '- rustc: %s\n' "${rustc_ver:-unknown}"
+    printf '\n'
+}

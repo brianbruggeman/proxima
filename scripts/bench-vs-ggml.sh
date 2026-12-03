@@ -139,7 +139,8 @@ cat > "$RESULTS" << HEADER
 proxima-tensor's packed-int8 kernels vs ggml (Accelerate-backed) on real
 decode shapes and real quantized weight bytes.
 
-Generated: $(date -u '+%Y-%m-%dT%H:%M:%SZ')
+$(provenance_block)
+
 GGML_BUILD_DIR: \`${GGML_BUILD_DIR}\`
 PROXIMA_BENCH_GGUF_PATH: \`${GGUF_PATH}\`
 

@@ -116,6 +116,8 @@ measurements to replace \`pending\` cells.
 |---|---|---|---|---|---|---|
 | default tokio multi-thread | tokio internal | ${h2_default} | ${h2_default_cov} | pending | pending | per-request latency |
 | per-core tokio | flume | ${h2_percore} | ${h2_percore_cov} | pending | pending | per-request latency |
+$(provenance_block)
+
 | prime native | prime-inbox-alloc | ${h2_prime} | ${h2_prime_cov} | pending | pending | per-request latency |
 
 ## spawn-burst (spawn_burst_1k — dispatch-cost isolator)

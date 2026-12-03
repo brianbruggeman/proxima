@@ -146,7 +146,7 @@ Measures whether \`prime+compat\` costs 15-25% on multi-conn h2 vs
 multicore_fanin). \`per_core\` column = TokioPerCoreRuntime; \`compat/per_core\`
 ratio > 1.0x means compat is slower by that factor.
 
-Generated: $(date -u '+%Y-%m-%dT%H:%M:%SZ')
+$(provenance_block)
 
 ---
 

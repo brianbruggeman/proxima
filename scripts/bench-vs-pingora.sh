@@ -117,7 +117,7 @@ run_bench_pingora "h1_vs_pingora" "$h1_log"
     printf 'with multi-connection scaling and tail latency.\n\n'
     printf '> M1 numbers below are single-run; 5-trial-median is the doc-quality bar —\n'
     printf '> re-run with 5 trials and --save-baseline before publishing.\n\n'
-    printf 'Generated: %s\n' "$(date -u '+%Y-%m-%dT%H:%M:%SZ')"
+    provenance_block
     printf 'Features: `%s`\n\n' "$FEATURES"
     printf '---\n\n'
 
