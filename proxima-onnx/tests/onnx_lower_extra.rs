@@ -499,3 +499,13 @@ fn onnx_lower_extra_leaky_relu_with_alpha() {
 fn onnx_lower_extra_leaky_relu_default_alpha_is_one_hundredth() {
     assert_activation!("LeakyRelu", Vec::new(), [-0.03, -0.01, 0.0, 1.0, 2.5]);
 }
+
+// x * tanh(ln(1 + exp(x)))
+#[test]
+fn onnx_lower_extra_mish() {
+    assert_activation!(
+        "Mish",
+        Vec::new(),
+        [-0.145_647_46, -0.303_401_46, 0.0, 0.865_098_4, 2.471_392_3]
+    );
+}

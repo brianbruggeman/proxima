@@ -669,3 +669,20 @@ pub(super) fn lower_leaky_relu(
     bind_pointwise(values, node, input, result);
     Ok(())
 }
+
+/// `Mish(x) = x * tanh(ln(1 + exp(x)))`.
+pub(super) fn lower_mish(
+    program: &mut Vec<Op>,
+    values: &mut alloc::collections::BTreeMap<String, Value>,
+    node: &NodeProto<'_>,
+) -> Result<(), LowerError> {
+    let input = lookup(values, node, 0)?.clone();
+    let rank = real_rank(&input);
+    let exponentiated = pointwise(program, ScalarOp::Exponential, input.node, rank);
+    let shifted = pointwise_constant(program, ScalarOp::Add, exponentiated, 1.0, rank);
+    let softplus = pointwise(program, ScalarOp::Logarithm, shifted, rank);
+    let gate = pointwise(program, ScalarOp::Tanh, softplus, rank);
+    let result = pointwise_pair(program, ScalarOp::Multiply, input.node, gate, rank);
+    bind_pointwise(values, node, input, result);
+    Ok(())
+}
