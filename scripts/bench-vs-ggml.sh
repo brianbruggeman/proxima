@@ -45,14 +45,13 @@
 #   cmake --build ggml/build
 #   export GGML_BUILD_DIR=/path/to/that/ggml
 #
-# PROXIMA_BENCH_GGUF_PATH defaults to the hardcoded path each bench file
-# used to carry verbatim — overriding it is what makes this runnable on any
-# machine that has its own checkpoint, not only the one that hardcoded it.
+# PROXIMA_BENCH_GGUF_PATH has no default: point it at a checkpoint on this
+# machine, or the script exits before building anything.
 #
 # outputs: benches/RESULTS_bench-vs-ggml_<platform>.md
 # env vars:
 #   GGML_BUILD_DIR         — required, no default (see build command above)
-#   PROXIMA_BENCH_GGUF_PATH — optional, defaults to the in-source path
+#   PROXIMA_BENCH_GGUF_PATH — required, no default
 
 set -euo pipefail
 
@@ -77,7 +76,13 @@ if [[ ! -f "${GGML_BUILD_DIR}/build/src/libggml.a" ]]; then
   exit 1
 fi
 
-GGUF_PATH="${PROXIMA_BENCH_GGUF_PATH:-/Users/brianbruggeman/.lmstudio/models/TheBloke/openchat-3.5-1210-GGUF/openchat-3.5-1210.Q4_K_S.gguf}"
+if [[ -z "${PROXIMA_BENCH_GGUF_PATH:-}" ]]; then
+  printf 'RED: PROXIMA_BENCH_GGUF_PATH is unset.\n' >&2
+  printf 'set PROXIMA_BENCH_GGUF_PATH to a GGUF checkpoint on this machine.\n' >&2
+  exit 1
+fi
+
+GGUF_PATH="$PROXIMA_BENCH_GGUF_PATH"
 export PROXIMA_BENCH_GGUF_PATH="$GGUF_PATH"
 
 PLATFORM="$(detect_platform)"
