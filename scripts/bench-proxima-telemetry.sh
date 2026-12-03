@@ -1,12 +1,24 @@
 #!/usr/bin/env bash
-# per-component micro-bench coverage map for proxima-telemetry.
-# measures absolute performance of each telemetry primitive in isolation.
-# cross-cutting end-to-end composition lives in bench-proxima-telemetry-e2e
-# (not yet wired; that is a separate target).
+# head-to-head bench map for proxima-telemetry against its named incumbents:
+# tracing-subscriber EnvFilter (bench_emit_vs_tracing), the OTLP wire encode
+# (bench_trace_native_vs_otlp), and the OpenTelemetry SDK
+# (bench_telemetry_vs_otel_sdk, bench_overflow_vs_otel,
+# bench_concurrent_emit_vs_otel). every [[bench]] below is declared in
+# proxima-telemetry/Cargo.toml and is run with that entry's required-features:
+#   bench_emit_vs_tracing             emit
+#   bench_trace_native_vs_otlp        otlp-http
+#   bench_telemetry_vs_otel_sdk       (none)
+#   bench_overflow_vs_otel            lossless-backpressure (without it
+#                                     OverflowPolicy::Block degrades to Drop,
+#                                     recorder/mod.rs, so the bench would report
+#                                     a lossless arm that silently drops)
+#   bench_concurrent_emit_vs_otel     (none)
+# default features (std) stay on: the Recorder every arm drives needs std.
 #
 # usage: scripts/bench-proxima-telemetry.sh
 #
-# outputs: benches/RESULTS_bench-proxima-telemetry_<platform>.md
+# outputs: benches/RESULTS_bench-proxima-telemetry_<platform>.md, starting with
+# the provenance block (date, machine, load at start, commit, rustc)
 
 set -euo pipefail
 
@@ -20,7 +32,7 @@ cd "$crate_dir"
 PLATFORM="$(detect_platform)"
 
 RESULTS="benches/RESULTS_bench-proxima-telemetry_${PLATFORM}.md"
-CRITERION_DIR="target/criterion"
+CRITERION_DIR="${CARGO_TARGET_DIR:-target}/criterion"
 LOGS_DIR="/tmp/bench-proxima-telemetry-logs"
 mkdir -p "$LOGS_DIR"
 
@@ -37,63 +49,82 @@ extract_stats() {
     printf '%s %s' "$formatted" "$cov"
 }
 
-# run_component <component_tag> <feature> <bench_name>
-#   component_tag  — short label used in output (e.g. "c1-ring")
-#   feature        — cargo feature flag (e.g. "c1-ring")
-#   bench_name     — [[bench]] name from Cargo.toml (e.g. "bench_c1_ring")
-#
-# if the bench file is absent from proxima-telemetry/benches/, the function
-# emits a PENDING row and returns immediately (no cargo invocation).
-run_component() {
-    local component_tag="$1"
-    local feature="$2"
-    local bench_name="$3"
+TRIALS="${TRIALS:-3}"
 
+# run_component <tag> <bench_name> <kind> <features>
+#   tag         short label used in output
+#   bench_name  [[bench]] name in proxima-telemetry/Cargo.toml
+#   kind        criterion: rows come from the saved baseline's estimates.json
+#               report:    custom main() that prints a report; run TRIALS times
+#                          and every trial's report is kept verbatim (the script
+#                          computes no statistic across them)
+#   features    comma list = that [[bench]] entry's required-features, "" for none
+#
+# a bench file that is missing, or a cargo failure, is recorded in
+# BENCH_FAILURES (the script exits 1 at the end); it is never a quiet PENDING row.
+run_component() {
+    local tag="$1" bench_name="$2" kind="$3" features="$4"
     local bench_file="proxima-telemetry/benches/${bench_name}.rs"
 
+    printf -- '--- %s / %s (features: %s) ---\n' "$tag" "$bench_name" "${features:-none}"
+
     if [[ ! -f "$bench_file" ]]; then
-        printf -- '--- %s: bench file absent — PENDING ---\n' "$component_tag"
-        printf '| %s | mean | PENDING | PENDING | n/a | %s |\n' \
-            "$component_tag" "$bench_name" >> "$RESULTS"
+        printf 'bench FAILED: %s: %s does not exist\n' "$bench_name" "$bench_file" >&2
+        BENCH_FAILURES+=("$bench_name")
+        printf '| %s | MISSING | n/a | %s | %s |\n' "$tag" "$bench_name" "${features:-none}" >> "$RESULTS"
         return
     fi
 
-    printf -- '--- %s / %s ---\n' "$component_tag" "$bench_name"
+    if [[ "$kind" == "report" ]]; then
+        run_report_component "$tag" "$bench_name" "$features"
+    else
+        run_criterion_component "$tag" "$bench_name" "$features"
+    fi
+}
+
+run_criterion_component() {
+    local tag="$1" bench_name="$2" features="$3"
+    local baseline="bench-proxima-telemetry-${tag}"
+    local stamp="${LOGS_DIR}/${bench_name}.stamp"
+    : > "$stamp"
 
     run_bench_logged "$bench_name" "${LOGS_DIR}/${bench_name}.log" \
-        cargo bench -p proxima-telemetry --no-default-features --features "$feature" --bench "$bench_name" \
-        -- --save-baseline "bench-proxima-telemetry-${component_tag}"
+        cargo bench -p proxima-telemetry ${features:+--features "$features"} --bench "$bench_name" \
+        -- --save-baseline "$baseline"
 
-    local bench_criterion_dir="${CRITERION_DIR}"
-    if [[ ! -d "$bench_criterion_dir" ]]; then
-        printf '| %s | (no criterion output) | pending | pending | n/a | %s |\n' \
-            "$component_tag" "$bench_name" >> "$RESULTS"
-        return
-    fi
-
-    local found=0
+    local found=0 estimates_json arm_dir label formatted cov
     while IFS= read -r -d '' estimates_json; do
-        local arm_dir group_dir
-        arm_dir="$(dirname "$estimates_json")"
-        if [[ "$(basename "$arm_dir")" == "new" ]]; then
-            arm_dir="$(dirname "$arm_dir")"
-        fi
-        group_dir="$(dirname "$arm_dir")"
-        local group arm
-        group="$(basename "$group_dir")"
-        arm="$(basename "$arm_dir")"
-
-        local formatted cov
+        arm_dir="$(dirname "$(dirname "$estimates_json")")"
+        label="${arm_dir#"${CRITERION_DIR}"/}"
         read -r formatted cov < <(extract_stats "$estimates_json")
-        printf '| %s/%s | mean | %s | pending | %s | %s |\n' \
-            "$group" "$arm" "$formatted" "$cov" "$bench_name" >> "$RESULTS"
+        printf '| %s | %s | %s | %s | %s |\n' \
+            "$label" "$formatted" "$cov" "$bench_name" "${features:-none}" >> "$RESULTS"
         found=$((found + 1))
-    done < <(find "$bench_criterion_dir" -name "estimates.json" -print0 2>/dev/null)
+    done < <(find "$CRITERION_DIR" -path "*/${baseline}/estimates.json" -newer "$stamp" -print0 2>/dev/null)
 
     if [[ $found -eq 0 ]]; then
-        printf '| %s | mean | pending | pending | n/a | %s |\n' \
-            "$component_tag" "$bench_name" >> "$RESULTS"
+        printf 'bench FAILED: %s produced no fresh %s estimates under %s\n' \
+            "$bench_name" "$baseline" "$CRITERION_DIR" >&2
+        BENCH_FAILURES+=("$bench_name")
+        printf '| %s | NO RESULT | n/a | %s | %s |\n' "$tag" "$bench_name" "${features:-none}" >> "$RESULTS"
     fi
+}
+
+run_report_component() {
+    local tag="$1" bench_name="$2" features="$3"
+    local trial log
+    for trial in $(seq 1 "$TRIALS"); do
+        log="${LOGS_DIR}/${bench_name}.trial${trial}.log"
+        run_bench_logged "$bench_name" "$log" \
+            cargo bench -p proxima-telemetry ${features:+--features "$features"} --bench "$bench_name"
+        {
+            printf '### %s, trial %s of %s (features: %s)\n\n```\n' "$tag" "$trial" "$TRIALS" "${features:-none}"
+            grep -v -E '^\s*(Compiling|Finished|Running|Blocking|Fresh|Downloaded)\b' "$log"
+            printf '```\n\n'
+        } >> "$REPORTS"
+    done
+    printf '| %s | report (%s trials, see below) | n/a | %s | %s |\n' \
+        "$tag" "$TRIALS" "$bench_name" "${features:-none}" >> "$RESULTS"
 }
 
 # ── initialise results file ──────────────────────────────────────────────────
@@ -101,38 +132,40 @@ run_component() {
 cat > "$RESULTS" << HEADER
 # proxima-telemetry bench results — ${PLATFORM}
 
-Per-component micro-bench coverage map for proxima-telemetry primitives.
-Each component is benched in isolation behind its own feature flag.
-No comparison axis — this answers "is each primitive fast enough on its own?"
+Head-to-head benches for proxima-telemetry against its named incumbents
+(tracing-subscriber EnvFilter, OTLP encode, OpenTelemetry SDK). Each bench runs
+with the required-features of its [[bench]] entry in proxima-telemetry/Cargo.toml.
+Criterion arms report the mean of one criterion run with its CoV; report-style
+benches print their own tables, kept verbatim for every trial below.
 
-Generated: $(date -u '+%Y-%m-%dT%H:%M:%SZ')
+$(provenance_block)
 
 ---
 
 HEADER
 
-# ── per-component benches ────────────────────────────────────────────────────
+# ── head-to-head benches ─────────────────────────────────────────────────────
 
-printf '## per-component\n\n' >> "$RESULTS"
-printf '| component | metric | %s | linux | CoV | bench file |\n' "$PLATFORM" >> "$RESULTS"
-printf '|-----------|--------|-----|-------|-----|------------|\n' >> "$RESULTS"
+{
+    printf '## head-to-head\n\n'
+    printf '| arm | mean (%s) | CoV | bench file | features |\n' "$PLATFORM"
+    printf '|-----|-----|-----|------------|----------|\n'
+} >> "$RESULTS"
 
-# sealed / gate-green today
-run_component "c1-ring"  "c1-ring"  "bench_c1_ring"
-run_component "c2-id"    "c2-id"    "bench_c2_id"
-run_component "c3-level" "c3-level" "bench_c3_level"
-run_component "c4-attr"  "c4-attr"  "bench_c4_attr"
-run_component "c5-trace" "c5-trace" "bench_c5_trace"
+REPORTS="${LOGS_DIR}/reports.md"
+: > "$REPORTS"
 
-# in flight — bench files not yet present
-run_component "c6-metric-basic"     "c6-metric-basic"     "bench_c6_counter"
-run_component "c7-metric-histogram" "c7-metric-histogram" "bench_c7_histogram"
-run_component "c8-log"              "c8-log"              "bench_c8_log"
+# tag, [[bench]] name, kind, required-features (proxima-telemetry/Cargo.toml)
+run_component "emit-vs-tracing"        "bench_emit_vs_tracing"          criterion "emit"
+run_component "trace-native-vs-otlp"   "bench_trace_native_vs_otlp"     criterion "otlp-http"
+run_component "telemetry-vs-otel-sdk"  "bench_telemetry_vs_otel_sdk"    criterion ""
+run_component "overflow-vs-otel"       "bench_overflow_vs_otel"         report    "lossless-backpressure"
+run_component "concurrent-emit-vs-otel" "bench_concurrent_emit_vs_otel" report    ""
 
-# pending implementation
-run_component "c9-recorder"      "c9-recorder"      "bench_c9_recorder"
-run_component "c10-out-otlp-http" "c10-out-otlp-http" "bench_c10_otlp_http"
-run_component "c12-out-native"   "c12-out-native"   "bench_c12_native"
+{
+    printf '\n## reports\n\n'
+    cat "$REPORTS"
+} >> "$RESULTS"
 
 # ── done ──────────────────────────────────────────────────────────────────────
 
