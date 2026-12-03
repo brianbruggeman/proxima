@@ -7,6 +7,198 @@ and the `proxima-quic` facade. proxima still ships the quinn path behind
 number: every Measured cell is `rerun pending` until the commands under Run it
 are run at a known commit.
 
+## Use it
+
+You know the `h3` stack: `h3` speaks HTTP/3 over any QUIC connection that implements its `quic` traits, `h3-quinn` adapts a `quinn::Connection` to those traits, and `quinn` is the QUIC endpoint under both. You build the endpoint, wrap the connection, then run an `h3` server or client over it. proxima ships its own QUIC and HTTP/3, so the same two jobs, an HTTP/3 server and an HTTP/3 client, need no `quinn`, `h3` or `h3-quinn`. This section does each job with the incumbent's doc example first and proxima's code second. Every proxima block is copied from an in-tree example or test, and the citation under it gives the file and lines. `// ...` marks lines left out. The incumbent's doc examples have their `//!` and `///` prefixes removed and nothing else changed.
+
+In HTTP/3 the wire is chosen by transport, not by a separate name. proxima's builder has no `.h3()`; `.quic()` on the builder selects HTTP/3 (`docs/tutorials/07-sugar-composition.md:116-143`, the reader-facing rule; `examples/sugar_composition.rs:135-138`).
+
+### 1. An HTTP/3 server
+
+h3: the registry copy of `h3` 0.0.8 shows how to accept requests on a QUIC connection `conn` you already have. It does not show how to make the endpoint: `h3-quinn` 0.0.10 has no example, and the `h3` server doc links to a GitHub file instead (`h3-0.0.8/src/server/mod.rs:47-48`). `h3_quinn::Connection::new(conn: quinn::Connection)` is the adapter (`h3-quinn-0.0.10/src/lib.rs:51-53`).
+
+```rust
+async fn doc<C>(conn: C)
+where
+C: h3::quic::Connection<bytes::Bytes> + 'static,
+<C as h3::quic::OpenStreams<bytes::Bytes>>::BidiStream: Send + 'static
+{
+    let mut server_builder = h3::server::builder();
+    // Build the Connection
+    let mut h3_conn = server_builder.build(conn).await.unwrap();
+    loop {
+        // Accept incoming requests
+        match h3_conn.accept().await {
+            Ok(Some(resolver)) => {
+                // spawn a new task to handle the request
+                tokio::spawn(async move {
+                    // get the request
+                    let (req, mut stream) = resolver.resolve_request().await.unwrap();
+                    // build a http response
+                    let response = http::Response::builder().status(http::StatusCode::OK).body(()).unwrap();
+                    // send the response to the wire
+                    stream.send_response(response).await.unwrap();
+                    // send some date
+                    stream.send_data(bytes::Bytes::from("test")).await.unwrap();
+                    // finnish the stream
+                    stream.finish().await.unwrap();
+                });
+            }
+            Ok(None) => {
+                // break if no Request is accepted
+                break;
+            }
+            Err(err) => {
+                break;
+            }
+        }
+    }
+}
+```
+
+Source: h3 `h3::quic::Connection` (`h3-0.0.8/src/server/mod.rs:9-44`).
+
+proxima: `.quic()` binds a UDP socket and runs the native HTTP/3 stack. The handler is the same kind of pipe as every other proxima listener. The two `spec` keys make the listener mint a throwaway self-signed certificate for `localhost`; they are for development:
+
+```rust
+struct FixedOk;
+
+impl SendPipe for FixedOk {
+    type In = Request<Bytes>;
+    type Out = Response<Bytes>;
+    type Err = ProximaError;
+
+    async fn call(&self, _request: Request<Bytes>) -> Result<Response<Bytes>, ProximaError> {
+        Ok(Response::ok("sugar-composition-ok"))
+    }
+}
+// ...
+    let server_3 = Listener::builder()
+        .bind(bind_3)
+        .quic()
+        .spec("dev_self_signed", json!(true))
+        .spec("dev_sans", json!(["localhost"]))
+        .handle(into_handle(FixedOk))
+        .serve()
+        .await?;
+```
+
+Source: `FixedOk` (`examples/sugar_composition.rs:36-134`). Run: `cargo run --example sugar_composition --features "http1-native,tls,http3,kafka-listener,dns-listener"`, as the header of `sugar_composition` gives it (`sugar_composition`, `examples/sugar_composition.rs:21-22`). Feature `http3` is in `default` (`"http2", "http3"`, `./Cargo.toml:544`) and is `quic-native` plus `proxima-http/http3-native` (`./Cargo.toml:620`).
+
+The registry form, without the builder, is the bench server: it registers `H3NativeListenProtocol` in a `ListenRegistry` and attaches the handler to a `ListenerSpec` (`H3NativeListenProtocol`, `examples/bench_server_h3.rs:12-62`). Run: `cargo run --release --example bench_server_h3 --features http3,tracing-init,http-prime-deps -- 127.0.0.1:8094` (the manifest's list, `bench_server_h3`, `./Cargo.toml:1873-1878`). The example's own header says `--features scheduler` (`examples/bench_server_h3.rs:6`), and `grep -nE '^scheduler *=' Cargo.toml` finds no such feature.
+
+### 2. An HTTP/3 client
+
+h3: open a request on a `SendRequest`, finish the send side, read the response. The connection driver runs on its own task:
+
+```rust
+// Prepare the HTTP request to send to the server
+let request = Request::get("https://www.example.com/").body(())?;
+
+// Send the request to the server
+let mut req_stream: RequestStream<_, _> = send_request.send_request(request).await?;
+// Don't forget to end up the request by finishing the send stream.
+req_stream.finish().await?;
+// Receive the response
+let response: Response<()> = req_stream.recv_response().await?;
+```
+```rust
+// Run the driver on a different task
+tokio::spawn(async move {
+    future::poll_fn(|cx| connection.poll_close(cx)).await;
+    Ok::<(), Box<dyn std::error::Error + Send + Sync>>(())
+})
+```
+
+Source: h3 `Request::get` (`h3-0.0.8/src/client/connection.rs:59-67`), h3 `poll_close` (`h3-0.0.8/src/client/connection.rs:299-303`).
+
+proxima: the universal `Client` takes the h3 endpoint as a spec. `insecure` trusts the listener's development certificate. The test builds the client, calls, and reads the body:
+
+```rust
+    let (status, body) = futures::executor::block_on(async {
+        let client = proxima::Client::from_value(serde_json::json!({
+            "type": "h3-native",
+            "addr": bound.to_string(),
+            "server_name": "localhost",
+            "insecure": true,
+        }))
+        .expect("build client");
+        let response = client.call("GET", "/").send().await.expect("send");
+        let status = response.status();
+        let body = response.bytes().await.expect("bytes");
+        (status, body)
+    });
+```
+
+Source: `Client::from_value` (`tests/e2e/native_upstream_socket.rs:362-374`). Run: `cargo test -p proxima-lib --test e2e --features h3-native-upstream native_h3_via_client_spec_round_trips`. The file is gated on feature `h3-native-upstream` (`tests/e2e/native_upstream_socket.rs:15`), which is default off and tokio-free (`Default off`, `./Cargo.toml:850-853`); it is defined at `./Cargo.toml:855`. The comment above the test calls this the "sane semantic client" path (`tests/e2e/native_upstream_socket.rs:352-356`).
+
+The lower-level client is `H3NativeUpstream`, a `SendPipe` (`H3NativeUpstream::with_client_config`, `tests/e2e/native_upstream_socket.rs:182-196`). It needs a rustls client config that offers ALPN `h3` (`alpn_protocols`, `tests/e2e/native_upstream_socket.rs:115`) and, in that test, a prime worker to run on.
+
+### 3. The incumbent client against a proxima server
+
+If you keep `h3` + `h3-quinn` on the client side, they talk to the proxima server as they would to any HTTP/3 server. This is proxima's own interop test, and it also shows the `h3-quinn` glue the registry copy leaves out:
+
+```rust
+    let server = Listener::builder()
+        .bind(bound)
+        .quic()
+        .spec("dev_self_signed", serde_json::json!(true))
+        .spec("dev_sans", serde_json::json!(["localhost"]))
+        .handle(dispatch)
+        .serve()
+        .await
+        .expect("Listener::builder().quic() serve");
+
+    // No bind-wait sleep here either: quinn PTO-retransmits its Initial for
+    // up to 30s (same rationale as `h3_native_listener_round_trip` above).
+    let mut client_endpoint = quinn::Endpoint::client((Ipv4Addr::UNSPECIFIED, 0).into()).unwrap();
+    client_endpoint.set_default_client_config(client_config());
+
+    let connecting = client_endpoint.connect(bound, "localhost").unwrap();
+    let connection = connecting.await.unwrap();
+
+    let h3_conn = h3_quinn::Connection::new(connection);
+    let (mut driver, mut send_request) = h3::client::builder()
+        .build::<_, _, Bytes>(h3_conn)
+        .await
+        .unwrap();
+
+    let driver_task = tokio::spawn(async move {
+        let _ = std::future::poll_fn(|cx| driver.poll_close(cx)).await;
+    });
+
+    let req = http::Request::builder()
+        .method("GET")
+        .uri(format!("https://localhost:{}/", bound.port()))
+        .body(())
+        .unwrap();
+    let mut stream = send_request.send_request(req).await.unwrap();
+    stream.finish().await.unwrap();
+
+    let response = stream.recv_response().await.unwrap();
+    assert_eq!(response.status(), 200);
+```
+
+Source: `Listener::builder` (`tests/e2e/listener_h3_native.rs:222-259`). Run: `cargo test -p proxima-lib --test e2e --features http3-quinn-compat listener_builder_h3_serves_a_real_h3_client`. The file is gated on feature `http3` (`tests/e2e/listener_h3_native.rs:25`); the client half needs `quinn`, `h3` and `h3-quinn`, which are optional dependencies (`h3`, `./Cargo.toml:384`; `h3-quinn`, `./Cargo.toml:386`) pulled by `http3-quinn-compat` (`http3-quinn-compat`, `./Cargo.toml:980`).
+
+### What proxima adds and lacks for these jobs
+
+Lacks, in the order it hurts:
+
+- **No stand-alone HTTP/3 client example.** The client above is a test, and the server is inside a multi-protocol example. The missing examples are an `h3_server` and an `h3_client` under `examples/`.
+- **No send through `Client::builder().http(url).quic()`.** The tutorial says that spelling dials h3 (`docs/tutorials/07-sugar-composition.md:143`), but no example or test in the tree sends a request that way (no `.quic()` in `tests` or `examples` follows a `Client::builder()`); the tested client path is the `{"type":"h3-native"}` spec above.
+- **No WebTransport.** `h3` 0.0.8 has a `webtransport` module (`h3-0.0.8/src/webtransport`), and `grep -rli webtransport proxima-http/src proxima-protocols/src proxima-quic/src src` finds nothing in proxima.
+- **Buffered handlers.** `h3` hands you the stream: `send_response`, `send_data` and `finish` on the server (`send_data`, `h3-0.0.8/src/server/mod.rs:28-32`), and `send_trailers` on the client (`send_trailers`, `h3-0.0.8/src/client/connection.rs:95`). A proxima handler returns a `Response<Bytes>`, as on the h2 page.
+- **No example of an h3 listener with a real certificate.** The listener reads `cert_path` and `key_path` spec keys (`cert_path`, `proxima-http/src/http3/native/listen.rs:1246`; `key_path`, `proxima-http/src/http3/native/listen.rs:1251`), but every in-tree h3 server above uses `dev_self_signed`. The missing example is an h3 server that sets those two keys.
+
+Adds:
+
+- **No quinn in the default build.** `http3` is native. quinn sits behind `quic` (`quic`, `./Cargo.toml:969`) and `http3-quinn-compat` (`http3-quinn-compat`, `./Cargo.toml:980`), and neither is in `default` (`./Cargo.toml:531-552`). The quinn path is kept as the comparison baseline.
+- **One builder for every wire.** `.quic()` is h3, `.h2()` is h2c, `.any()` sniffs h1 and h2, and `.tls(..)` decorates (see [proxima-vs-axum.md](proxima-vs-axum.md) and [proxima-vs-h2.md](proxima-vs-h2.md)).
+- **A named failure for a composition that has no meaning.** `.kafka(..).quic()` and `.grpc().quic()` are `ProximaError::Config` at `.serve()`, not a silent fallback (`ProximaError::Config`, `examples/sugar_composition.rs:14`; `.quic()`, `docs/tutorials/07-sugar-composition.md:205-267`).
+- **No separate connection driver task** in the proxima client test (`tests/e2e/native_upstream_socket.rs:362-374`); the `h3` client needs one (`poll_close`, `h3-0.0.8/src/client/connection.rs:299-303`).
+
+
 ## Answer table
 
 Incumbent versions from `Cargo.lock`: h3 0.0.8 (`./Cargo.lock:2075-2076`), h3-quinn 0.0.10
