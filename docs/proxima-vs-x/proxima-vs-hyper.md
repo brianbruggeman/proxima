@@ -6,6 +6,172 @@ read from `<cargo registry src>/index.crates.io-1949cf8c6b5b557f/hyper-1.11.0/`.
 
 Status: the Measured table below is structured and empty. Every value cell reads `rerun pending` until the rerun fills it.
 
+## Use it
+
+Two jobs people use hyper for: serve HTTP/1 and HTTP/2 on one port, and make a client request. Each job shows hyper's idiomatic code, then proxima's, then what to know before swapping.
+
+How to read the blocks. Proxima blocks are copied from the cited lines of files compiled in this repo; leading indentation and `//!` doc-comment markers are stripped and `// ...` marks lines left out, nothing else is changed. No cargo ran for this page, so none of the commands below was run here; each is the command the file documents, or its `[[example]]` / `[[test]]` `required-features` entry.
+
+hyper 1.11.0's published crate has no `examples/` directory. The runnable hyper examples are in its companion `hyper-util` 0.1.20 (`./Cargo.lock:2370-2371`), so those are the incumbent snippets, cited as `hyper-util-0.1.20/...`.
+
+### Serve HTTP/1 and HTTP/2
+
+hyper: you write the accept loop; hyper-util's auto `Builder` serves either an h1 or an h2 connection (`hyper-util-0.1.20/src/server/conn/auto/mod.rs:55`) and `service_fn` turns the handler into a `Service`.
+
+```rust
+async fn handle_request(
+    _request: Request<Incoming>,
+) -> Result<Response<BoxBody<Bytes, Infallible>>, Infallible> {
+    let response = Response::builder()
+        .header(CONTENT_TYPE, "text/plain")
+        .body(Full::new(Bytes::from("Hello, world!\n")).boxed())
+        .expect("values provided to the builder should be valid");
+
+    Ok(response)
+}
+
+#[tokio::main(flavor = "current_thread")]
+async fn main() -> Result<(), Box<dyn Error + Send + Sync + 'static>> {
+    let listen_addr = "127.0.0.1:8000";
+    let tcp_listener = TcpListener::bind(listen_addr).await?;
+    // ...
+    loop {
+        let (stream, addr) = match tcp_listener.accept().await {
+            // ...
+        };
+
+        let serve_connection = async move {
+            // ...
+            let result = Builder::new(TokioExecutor::new())
+                .serve_connection(TokioIo::new(stream), service_fn(handle_request))
+                .await;
+            // ...
+        };
+
+        join_set.spawn(serve_connection);
+    }
+
+    // ...
+}
+```
+
+Source: `handle_request` (`hyper-util-0.1.20/examples/server.rs:26-35`), `main` (`hyper-util-0.1.20/examples/server.rs:37-75`). Run, inside `hyper-util`: `cargo run --example server --features full` (its `required-features` are `server`, `http1`, `tokio`, `hyper-util-0.1.20/Cargo.toml:128-135`; `full` is a superset, `hyper-util-0.1.20/Cargo.toml:80`).
+
+proxima, app form: a handler is a bare `async fn`, `App::mount` registers it, `app.serve` binds and returns once accepting. `RunConfig::http` names the h1+h2 listener; there is no accept loop to write.
+
+```rust
+#[proxima::instrument]
+async fn hello(_request: Request<Bytes>) -> Result<Response<Bytes>, ProximaError> {
+    Ok(Response::ok("hello, proxima\n"))
+}
+
+#[proxima::main]
+async fn main() -> Result<(), ProximaError> {
+    let bind = SocketAddr::from((Ipv4Addr::LOCALHOST, 8080));
+
+    let app = App::new()?;
+    app.mount("/", hello)?;
+
+    // ...
+    let server = app.serve(RunConfig::http(bind)).await?;
+    println!("listening on http://{bind}");
+
+    // ...
+    server.run_until_signal().await;
+    Ok(())
+}
+```
+
+Source: `hello` (`examples/hello/main.rs:39-60`). Run: `cargo run --example hello --features http1-native` (the file's own doc, `examples/hello/main.rs:6`; `required-features` at `./Cargo.toml:1680`). The feature is required because without it `App::serve(RunConfig::http(..))` fails at run time with `Registry("no listen protocol named 'http'")`, not at compile time (`./Cargo.toml:1677-1679`).
+
+proxima, listener form: `Listener::builder()` is the second front door onto the same serve path. `.any()` binds one port and classifies each connection by its leading bytes, so an h1 client and an h2 prior-knowledge client both reach the same handler. `.accept("h2")` narrows a port to one wire.
+
+```rust
+let any_server = Listener::builder()
+    .bind(any_bind)
+    .any()
+    .handle(into_handle(ConstantOk))
+    .serve()
+    .await?;
+// ...
+let pinned_server = Listener::builder()
+    .bind(pinned_bind)
+    .accept("h2")
+    .handle(into_handle(ConstantOk))
+    .serve()
+    .await?;
+```
+
+Source: `any_bind` (`examples/any_listener.rs:123-128`) and `pinned_bind` (`examples/any_listener.rs:149-154`); the handler `ConstantOk` is a `SendPipe` impl (`examples/any_listener.rs:45-58`). Run: `cargo run --example any_listener --features http1-native` (`examples/any_listener.rs:25`; `required-features` are `http1-native`, `http2`, `http-prime-deps`, `./Cargo.toml:1898`).
+
+What proxima adds or lacks for this job:
+
+- Adds: one handler type serves both wires, and the wire is chosen by the builder, not by code in the handler. `.any()` sniffs, `.accept("h2")` pins, and the app form's `RunConfig::http` is the fixed h1+h2 pair. An h1 client dialing an h2-pinned port gets no HTTP response at all, not an error status (`examples/any_listener.rs:160-168`).
+- Adds: graceful shutdown is one call, `server.run_until_signal()` (`examples/hello/main.rs:58`). hyper's version is a separate example, `hyper-util-0.1.20/examples/server_graceful.rs`, that you wire yourself.
+- Cargo features: `http1-native` (`./Cargo.toml:617`) is the tokio-free h1 driver; `http2` (`./Cargo.toml:619`) maps to `http2-native` (`proxima-http/Cargo.toml:168`). Both are the in-tree codecs, not the `h2` crate. The `http1` feature (`./Cargo.toml:618`) adds the hyper/tokio stack back on top.
+- Lacks: a hyper `Service` or a tower layer is not a proxima handler. `grep -rniE 'tower::Service|tower_service|hyper::service'` over `src`, `proxima-http/src`, `proxima-listen/src` and `proxima-primitives/src` finds nothing, so existing `service_fn` handlers are rewritten as `async fn(Request<Bytes>) -> Result<Response<Bytes>, ProximaError>` or as a `SendPipe`.
+- Lacks: hyper's per-connection h1 builder knobs (`keep_alive`, `title_case_headers`, `max_buf_size`; `Builder` in `hyper-1.11.0/src/server/conn/http1.rs:55-67`). `grep -rniE 'title_case' proxima-http/src src proxima-listen/src` finds nothing, and `http1_max_buf_size` appears only on the hyper-backed client config (`proxima-http/src/http1/shared_http.rs:53`). The native h2 server announces fixed settings (`proxima-http/src/http2/server.rs:76-82`, see the table below).
+
+### Make a client request
+
+hyper: `Client::builder(..).build(HttpConnector::new())` from hyper-util's legacy client, then a `Request` with an explicit body type. The example refuses `https` URLs because TLS needs a connector you pick yourself (`hyper-util-0.1.20/examples/client.rs:17-23`).
+
+```rust
+let client = Client::builder(hyper_util::rt::TokioExecutor::new()).build(HttpConnector::new());
+
+let req = Request::builder()
+    .uri(url)
+    .body(Empty::<bytes::Bytes>::new())?;
+
+let resp = client.request(req).await?;
+```
+
+Source: `client` (`hyper-util-0.1.20/examples/client.rs:25-31`). Run, inside `hyper-util`: `cargo run --example client --features full -- http://127.0.0.1:8000/` (`required-features` `client-legacy`, `http1`, `tokio`, `hyper-util-0.1.20/Cargo.toml:119-126`).
+
+proxima: the universal `Client` is bound to a base URL; each request names a method and a path. `Client::http` defaults to the prime h1 backend (`src/client/handle.rs:139-142`).
+
+```rust
+let client = Client::builder()
+    .http(format!("http://{bind_1}"))
+    .tcp()
+    .build()?;
+let response = client.call("GET", "/").send().await?;
+assert_eq!(response.status(), 200);
+```
+
+Source: `client` (`examples/sugar_composition.rs:75-80`). Run: `cargo run --example sugar_composition --features "http1-native,tls,http3,kafka-listener,dns-listener"` (`examples/sugar_composition.rs:21`; `./Cargo.toml:1935`). The one-liner, `Client::http(url)`, dials the same backend:
+
+```rust
+let client = Client::http(format!("http://127.0.0.1:{port}")).expect("build client");
+```
+
+Source: `client` (`tests/ptu_both_wires.rs:76`). Run: `cargo test --test ptu_both_wires --features "http-hyper,tokio-runtime,runtime-tokio" default_upstream_stays_on_the_prime_wire` (`tests/ptu_both_wires.rs:11`). For HTTPS the client asserts TLS on the URL:
+
+```rust
+Client::builder()
+    .https(format!("https://{bind_2}"))
+    .tls()
+    .build()?;
+```
+
+Source: `bind_2` (`examples/sugar_composition.rs:114-117`), same command as above. That file builds this client but never sends through it (`examples/sugar_composition.rs:106-113`); a send with custom trust roots is on the proxima-vs-reqwest page.
+
+The h2 client is a separate, positional type, `H2ClientUpstream`, not a `Client` axis:
+
+```rust
+let client =
+    H2ClientUpstream::new(PrimeTcpUpstream::new(addr), format!("{addr}"), false, label);
+```
+
+Source: `client` (`examples/any_listener.rs:87-88`), run with `any_listener` above.
+
+What proxima adds or lacks for this job:
+
+- Adds: the same `Client` that dials HTTP also dials kafka, dns, mqtt and amqp by swapping `.http(url)` for `.kafka(dsn)` etc. (`examples/protocol_fleet.rs:184,238,302,358`).
+- Cargo features: `http-prime-deps` (`./Cargo.toml:649`) is the prime h1 client stack and is in `default` (`./Cargo.toml:552`); `tls` (`./Cargo.toml:628`) enables https upstreams.
+- Lacks: you cannot pass a hyper `Request<B>` with your own body type; the request is `Request<Bytes>`. There is no `HttpConnector` to swap: transport is the `.tcp()`, `.udp()`, `.quic()` axes and the `proxy` key (`src/client/transport.rs:56-71`).
+- Lacks: the h2 client has no pool field and no config source (`proxima-http/src/http2/client.rs:114-124`).
+
 ## Answer table
 
 One row per question. "upstream docs, not verified here" means the incumbent cell was not read in source.
