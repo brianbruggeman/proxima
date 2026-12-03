@@ -4,8 +4,10 @@ use std::fs::File;
 use std::io;
 
 fn main() -> io::Result<()> {
-    let model_path = "/Users/brianbruggeman/.ollama/models/blobs/sha256-3646b4c147cd235a44d91df1546d3b7d8e29b547dbe4e1f80856419aa455e6fd";
-    let file = File::open(model_path)?;
+    let model_path = std::env::args()
+        .nth(1)
+        .ok_or_else(|| io::Error::other("argument 1 is required: dump_tensors <model.gguf>"))?;
+    let file = File::open(&model_path)?;
     // SAFETY: the opened model remains read-only while this mapping is used.
     let mmap = unsafe { MmapOptions::new().map(&file) }?;
     let parsed = parse_complete(&mmap)

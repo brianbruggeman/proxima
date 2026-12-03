@@ -34,19 +34,14 @@ use std::time::{Duration, Instant};
 use proxima::prime::PrimeRuntime;
 use proxima::runtime::PrimeServeExt;
 
-const DEFAULT_MODEL_PATH: &str =
-    "/Users/brianbruggeman/repos/others/burn/examples/onnx-inference/src/model/mnist.onnx";
-const DEFAULT_DATASET_DIR: &str = "/Users/brianbruggeman/.cache/burn-dataset/mnist";
 const SAMPLE_COUNT: usize = 50;
 
 fn model_path() -> PathBuf {
-    env::var_os("PROXIMA_MNIST_ONNX")
-        .map_or_else(|| PathBuf::from(DEFAULT_MODEL_PATH), PathBuf::from)
+    env::var_os("PROXIMA_MNIST_ONNX").map_or_else(PathBuf::new, PathBuf::from)
 }
 
 fn dataset_dir() -> PathBuf {
-    env::var_os("PROXIMA_MNIST_DIR")
-        .map_or_else(|| PathBuf::from(DEFAULT_DATASET_DIR), PathBuf::from)
+    env::var_os("PROXIMA_MNIST_DIR").map_or_else(PathBuf::new, PathBuf::from)
 }
 
 fn test_images_path() -> PathBuf {

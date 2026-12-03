@@ -32,12 +32,13 @@ use std::sync::Arc;
 use proxima::prime::PrimeRuntime;
 use proxima::runtime::PrimeServeExt;
 
-const MODEL_PATH: &str =
-    "/Users/brianbruggeman/repos/others/burn/examples/onnx-inference/src/model/mnist.onnx";
+fn model_path() -> String {
+    std::env::var("PROXIMA_MNIST_ONNX").unwrap_or_default()
+}
 
 fn main() -> Result<(), Box<dyn Error>> {
-    let Some(model) = pipeline::load_model(Path::new(MODEL_PATH))? else {
-        eprintln!("wire_to_weights: skipping, no host-local mnist.onnx checkout at {MODEL_PATH}");
+    let Some(model) = pipeline::load_model(Path::new(&model_path()))? else {
+        eprintln!("wire_to_weights: skipping, no host-local mnist.onnx checkout at $PROXIMA_MNIST_ONNX (unset or missing)");
         return Ok(());
     };
 

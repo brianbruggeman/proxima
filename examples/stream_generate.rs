@@ -29,7 +29,10 @@ fn main() {
     let gguf_path = args
         .get(1)
         .cloned()
-        .unwrap_or_else(|| ServingConfig::default().model_path.to_string());
+        .unwrap_or_else(|| match ServingConfig::default().require_model_path() {
+            Ok(path) => path.to_string(),
+            Err(error) => panic!("no gguf path given as argument 1: {error}"),
+        });
     let prompt = args
         .get(2)
         .cloned()
