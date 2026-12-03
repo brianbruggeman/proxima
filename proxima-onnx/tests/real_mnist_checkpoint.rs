@@ -12,11 +12,12 @@
 
 use std::vec::Vec;
 
-const MODEL_PATH: &str =
-    "/Users/brianbruggeman/repos/others/burn/examples/onnx-inference/src/model/mnist.onnx";
+fn model_path() -> String {
+    std::env::var("PROXIMA_MNIST_ONNX").unwrap_or_default()
+}
 
 fn checkpoint_present() -> bool {
-    std::path::Path::new(MODEL_PATH).exists()
+    std::path::Path::new(&model_path()).exists()
 }
 
 /// Parses, lowers, AND evaluates the real checkpoint end to end against an
@@ -46,10 +47,10 @@ fn checkpoint_present() -> bool {
 #[ignore = "depends on a real .onnx checkout outside this repo"]
 fn real_mnist_onnx_parses_lowers_and_evaluates_end_to_end() {
     if !checkpoint_present() {
-        eprintln!("skipping: no host-local mnist.onnx checkout at {MODEL_PATH}");
+        eprintln!("skipping: no host-local mnist.onnx checkout at $PROXIMA_MNIST_ONNX (unset or missing)");
         return;
     }
-    let bytes = std::fs::read(MODEL_PATH).expect("read the real mnist.onnx checkpoint");
+    let bytes = std::fs::read(model_path()).expect("read the real mnist.onnx checkpoint");
     let model =
         proxima_onnx::pipe::parse_complete(&bytes).expect("parse the real mnist.onnx checkpoint");
     let graph = model.graph.as_ref().expect("real mnist model has a graph");

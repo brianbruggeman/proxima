@@ -289,17 +289,20 @@ band_bookkeeping={:.3}us conv1={:.3}us conv2={:.3}us conv3={:.3}us fc1={:.3}us f
     );
 }
 
-const MODEL_PATH: &str =
-    "/Users/brianbruggeman/repos/others/burn/examples/onnx-inference/src/model/mnist.onnx";
-const DATASET_DIR: &str = "/Users/brianbruggeman/.cache/burn-dataset/mnist";
+fn model_path() -> String {
+    std::env::var("PROXIMA_MNIST_ONNX").unwrap_or_default()
+}
+fn dataset_dir() -> String {
+    std::env::var("PROXIMA_MNIST_DIR").unwrap_or_default()
+}
 const BENCH_IMAGES: usize = 50;
 
 fn checkpoint_present() -> bool {
-    Path::new(MODEL_PATH).exists()
+    Path::new(&model_path()).exists()
 }
 
 fn test_images_path() -> PathBuf {
-    Path::new(DATASET_DIR).join("test/t10k-images-idx3-ubyte")
+    Path::new(&dataset_dir()).join("test/t10k-images-idx3-ubyte")
 }
 
 fn dataset_present() -> bool {
@@ -347,7 +350,7 @@ fn bench_whole_forward(criterion: &mut Criterion) {
         return;
     }
 
-    let bytes = fs::read(MODEL_PATH).expect("read the real mnist.onnx checkpoint");
+    let bytes = fs::read(model_path()).expect("read the real mnist.onnx checkpoint");
     let model =
         proxima_onnx::pipe::parse_complete(&bytes).expect("parse the real mnist.onnx checkpoint");
     let graph = model.graph.as_ref().expect("real mnist model has a graph");

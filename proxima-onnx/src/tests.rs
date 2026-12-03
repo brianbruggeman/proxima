@@ -642,9 +642,11 @@ fn unknown_field_numbers_are_skipped_gracefully() {
 #[test]
 #[ignore = "depends on a real .onnx checkout outside this repo"]
 fn parses_a_real_onnx_file_if_one_is_present() {
-    let candidate = std::path::Path::new(
-        "/Users/brianbruggeman/repos/others/burn/examples/onnx-inference/src/model/mnist.onnx",
-    );
+    let Some(candidate) = std::env::var_os("PROXIMA_MNIST_ONNX") else {
+        eprintln!("PROXIMA_MNIST_ONNX is not set, skipping");
+        return;
+    };
+    let candidate = std::path::Path::new(&candidate);
     if !candidate.exists() {
         eprintln!("no real .onnx found at {candidate:?}, skipping");
         return;

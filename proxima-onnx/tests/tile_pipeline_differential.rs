@@ -24,9 +24,12 @@ mod tile_pipeline;
 
 use tile_pipeline::{BandRows, MnistWeights, run_pipeline_forward, run_pipeline_forward_direct};
 
-const MODEL_PATH: &str =
-    "/Users/brianbruggeman/repos/others/burn/examples/onnx-inference/src/model/mnist.onnx";
-const DATASET_DIR: &str = "/Users/brianbruggeman/.cache/burn-dataset/mnist";
+fn model_path() -> String {
+    std::env::var("PROXIMA_MNIST_ONNX").unwrap_or_default()
+}
+fn dataset_dir() -> String {
+    std::env::var("PROXIMA_MNIST_DIR").unwrap_or_default()
+}
 const TEST_IMAGES_COUNT: usize = 1000;
 /// Bound per logit: the reassociation this pipeline introduces is a single
 /// reordering of an 11616-term sum (FC1) plus 3 small (<=144-term) conv
@@ -37,15 +40,15 @@ const TEST_IMAGES_COUNT: usize = 1000;
 const LOGIT_ABSOLUTE_TOLERANCE: f32 = 1e-3;
 
 fn checkpoint_present() -> bool {
-    Path::new(MODEL_PATH).exists()
+    Path::new(&model_path()).exists()
 }
 
 fn test_images_path() -> PathBuf {
-    Path::new(DATASET_DIR).join("test/t10k-images-idx3-ubyte")
+    Path::new(&dataset_dir()).join("test/t10k-images-idx3-ubyte")
 }
 
 fn test_labels_path() -> PathBuf {
-    Path::new(DATASET_DIR).join("test/t10k-labels-idx1-ubyte")
+    Path::new(&dataset_dir()).join("test/t10k-labels-idx1-ubyte")
 }
 
 fn dataset_present() -> bool {
@@ -109,7 +112,7 @@ struct LoadedModel {
 }
 
 fn load_model() -> LoadedModel {
-    let bytes = fs::read(MODEL_PATH).expect("read the real mnist.onnx checkpoint");
+    let bytes = fs::read(model_path()).expect("read the real mnist.onnx checkpoint");
     let model =
         proxima_onnx::pipe::parse_complete(&bytes).expect("parse the real mnist.onnx checkpoint");
     let graph = model.graph.as_ref().expect("real mnist model has a graph");

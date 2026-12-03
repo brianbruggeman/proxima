@@ -19,8 +19,9 @@ use std::time::Instant;
 use proxima_numeric::NumericPolicy;
 use proxima_tensor::{Keep, bind, infer, instrument};
 
-const MODEL_PATH: &str =
-    "/Users/brianbruggeman/repos/others/burn/examples/onnx-inference/src/model/mnist.onnx";
+fn model_path() -> String {
+    std::env::var("PROXIMA_MNIST_ONNX").unwrap_or_default()
+}
 
 /// Sum of `BoundOp::extents` over every `Keep::Reduce` fold in the bound
 /// program -- exactly the pre-reduction iteration space each such node
@@ -48,11 +49,11 @@ fn analytic_mac_count(program: &[proxima_tensor::Op], output: proxima_tensor::No
 }
 
 fn main() {
-    if !Path::new(MODEL_PATH).exists() {
-        eprintln!("skipping: no host-local mnist.onnx checkout");
+    if !Path::new(&model_path()).exists() {
+        eprintln!("skipping: no host-local mnist.onnx checkout at $PROXIMA_MNIST_ONNX (unset or missing)");
         return;
     }
-    let bytes = fs::read(MODEL_PATH).expect("read mnist.onnx");
+    let bytes = fs::read(model_path()).expect("read mnist.onnx");
     let model = proxima_onnx::pipe::parse_complete(&bytes).expect("parse");
     let graph = model.graph.as_ref().expect("graph");
     let lowered = proxima_onnx::lower::lower_graph(graph).expect("lower");

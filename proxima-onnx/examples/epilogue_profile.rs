@@ -25,13 +25,16 @@ use std::path::{Path, PathBuf};
 
 use proxima_tensor::{cpu, instrument};
 
-const MODEL_PATH: &str =
-    "/Users/brianbruggeman/repos/others/burn/examples/onnx-inference/src/model/mnist.onnx";
-const DATASET_DIR: &str = "/Users/brianbruggeman/.cache/burn-dataset/mnist";
+fn model_path() -> String {
+    std::env::var("PROXIMA_MNIST_ONNX").unwrap_or_default()
+}
+fn dataset_dir() -> String {
+    std::env::var("PROXIMA_MNIST_DIR").unwrap_or_default()
+}
 const PROFILE_IMAGES: usize = 200;
 
 fn test_images_path() -> PathBuf {
-    Path::new(DATASET_DIR).join("test/t10k-images-idx3-ubyte")
+    Path::new(&dataset_dir()).join("test/t10k-images-idx3-ubyte")
 }
 
 fn idx_header(bytes: &[u8]) -> (usize, Vec<usize>) {
@@ -68,18 +71,18 @@ fn load_normalized_images(path: &Path, limit: usize) -> Vec<Vec<f32>> {
 }
 
 fn main() {
-    if !Path::new(MODEL_PATH).exists() {
-        eprintln!("epilogue_profile: skipping, no host-local mnist.onnx checkout at {MODEL_PATH}");
+    if !Path::new(&model_path()).exists() {
+        eprintln!("epilogue_profile: skipping, no host-local mnist.onnx checkout at $PROXIMA_MNIST_ONNX (unset or missing)");
         return;
     }
     if !test_images_path().exists() {
         eprintln!(
-            "epilogue_profile: skipping, no host-local MNIST idx dataset under {DATASET_DIR}"
+            "epilogue_profile: skipping, no host-local MNIST idx dataset under $PROXIMA_MNIST_DIR (unset or missing)"
         );
         return;
     }
 
-    let bytes = fs::read(MODEL_PATH).expect("read the real mnist.onnx checkpoint");
+    let bytes = fs::read(model_path()).expect("read the real mnist.onnx checkpoint");
     let model =
         proxima_onnx::pipe::parse_complete(&bytes).expect("parse the real mnist.onnx checkpoint");
     let graph = model.graph.as_ref().expect("real mnist model has a graph");

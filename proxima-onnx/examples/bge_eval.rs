@@ -3,21 +3,16 @@
 //! `StaticArena` fast path -> CLS-pooled, L2-normalized sentence embeddings
 //! -> cosine-similarity sanity check.
 //!
-//! `docs/discipline.md` ROW 217 named this file's own gap: everything
-//! needed to reach the 9.734 ms/sentence `StaticArena` + Accelerate number
-//! was landed in the tree (ROW 214's arena+fusion unification, ROW 212's
-//! Accelerate route, ROW 211's lowering cache, ROW 207's plan-time weight
-//! packing) but this SEALED harness still called plain `cpu::evaluate_named`
-//! and published 16.588 ms. This file closes that gap: it builds one
-//! [`proxima_tensor::cpu::StaticArena`] per distinct pinned sentence length
-//! (the corpus has 3: 7/8/9 tokens), naming the graph's own initializers as
-//! `constant_inputs` (they are constant by construction -- the same
-//! invariant [`proxima_tensor::cpu::build_static_arena_with_constants`]'s
-//! own doc asks a caller to assert), reuses that arena across every call
-//! against the same pinned shape, and keeps
-//! [`proxima_onnx::lower::lower_graph_pinned_cached`] amortizing the
-//! ~26-30ms/call re-decode `lower_graph_pinned` alone would otherwise pay
-//! every time.
+//! It builds one [`proxima_tensor::cpu::StaticArena`] per distinct pinned
+//! sentence length (the corpus has 3: 7/8/9 tokens), naming the graph's own
+//! initializers as `constant_inputs` (they are constant by construction --
+//! the same invariant
+//! [`proxima_tensor::cpu::build_static_arena_with_constants`]'s own doc asks
+//! a caller to assert), reuses that arena across every call against the same
+//! pinned shape, and keeps [`proxima_onnx::lower::lower_graph_pinned_cached`]
+//! amortizing the re-decode `lower_graph_pinned` alone would otherwise pay
+//! on every call. Timings are printed by the run itself; none are recorded
+//! in this header.
 //!
 //! Tokenization: `proxima-tokenizer` is a byte-level BPE tokenizer (see its
 //! own crate doc); BGE's `tokenizer.json` declares `BertNormalizer` /
