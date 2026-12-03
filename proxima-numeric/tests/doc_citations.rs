@@ -1,6 +1,7 @@
-//! Stale-citation scan over `docs/omega/*.md`.
+//! Stale-citation scan over `docs/omega/*.md` and `docs/proxima-vs-x/*.md`.
 //!
-//! The omega pages cite source as backticked `path/to/file.rs:N` or `:A-B`, and a bare `:N` that
+//! The omega and comparison pages cite source as backticked `path/to/file.rs:N` or `:A-B` or a
+//! comma list of both (`:281,287,299`, `:7,9-11`), and a bare `:N` that
 //! continues the last path cited in the same paragraph or table row. Nothing used to fail when a
 //! commit shifted those lines (commit 723a16f12f4 moved 55 of them in `08-the-ir.md`). This scan
 //! asserts three things from the text itself: the cited file exists and has that many lines, a
@@ -11,6 +12,11 @@
 //! must match exactly one file. A table row with no path of its own continues the path that was
 //! last cited before the table began, because the page introduces the table's file in the
 //! sentence above it.
+//!
+//! A path whose first component is version-rooted (`tokio-1.48.0/src/lib.rs`,
+//! `llama.cpp@f1ea2062/ggml.c`) cites the incumbent's own source, so it is counted as an
+//! incumbent citation and never resolved against the workspace. A bare `:N` after one
+//! continues that incumbent path and is an incumbent citation too.
 
 // the helpers outside #[test] fns state their failures through expect messages
 #![allow(clippy::unwrap_used, clippy::expect_used)]
@@ -19,7 +25,10 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-const CITED_EXTENSIONS: [&str; 8] = ["rs", "toml", "md", "sh", "json", "jsonl", "yaml", "yml"];
+const CITED_EXTENSIONS: [&str; 20] = [
+    "rs", "toml", "md", "sh", "json", "jsonl", "yaml", "yml", "c", "h", "cc", "cpp", "hpp", "cu",
+    "cuh", "m", "mm", "metal", "py", "wgsl",
+];
 
 const IDENTIFIER_GAPS: [&str; 6] = [" (", " at ", ", ", " in ", " on ", " | "];
 
@@ -32,13 +41,13 @@ const MINIMUM_CITATIONS: usize = 100;
 #[derive(Debug, PartialEq)]
 struct Citation {
     path: Option<String>,
-    first: usize,
-    last: usize,
+    spans: Vec<(usize, usize)>,
 }
 
 #[derive(Debug, Default)]
 struct Report {
     checked: usize,
+    incumbent: usize,
     failures: Vec<String>,
 }
 
@@ -71,27 +80,45 @@ fn is_cited_extension(name: &str) -> bool {
         .is_some_and(|(_, extension)| CITED_EXTENSIONS.contains(&extension))
 }
 
+fn is_version_directory(component: &str) -> bool {
+    let versioned = component.match_indices('-').any(|(index, _)| {
+        let version = &component[index + 1..];
+        index > 0
+            && version.starts_with(|digit: char| digit.is_ascii_digit())
+            && version.contains('.')
+    });
+    let revisioned = component
+        .split_once('@')
+        .is_some_and(|(name, revision)| !name.is_empty() && !revision.is_empty());
+    versioned || revisioned
+}
+
+fn is_incumbent_path(path: &str) -> bool {
+    path.split_once('/').is_some_and(|(first, _)| {
+        is_version_directory(first) && !workspace_root().join(first).exists()
+    })
+}
+
+fn parse_span(element: &str) -> Option<(usize, usize)> {
+    match element.split_once('-') {
+        Some((from, to)) => Some((from.parse().ok()?, to.parse().ok()?)),
+        None => element.parse().ok().map(|line| (line, line)),
+    }
+}
+
 fn parse_citation(content: &str) -> Option<Citation> {
     let (left, right) = content.rsplit_once(':')?;
-    let (first, last) = match right.split_once('-') {
-        Some((from, to)) => (from.parse::<usize>().ok()?, to.parse::<usize>().ok()?),
-        None => {
-            let line = right.parse::<usize>().ok()?;
-            (line, line)
-        }
-    };
+    let spans = right
+        .split(',')
+        .map(parse_span)
+        .collect::<Option<Vec<_>>>()?;
     if left.is_empty() {
-        return Some(Citation {
-            path: None,
-            first,
-            last,
-        });
+        return Some(Citation { path: None, spans });
     }
     let plain = !left.contains(char::is_whitespace) && !left.contains(':');
     (plain && is_cited_extension(left)).then(|| Citation {
         path: Some(left.to_string()),
-        first,
-        last,
+        spans,
     })
 }
 
@@ -161,31 +188,40 @@ where
 {
     let content = resolve(path)?;
     let line_count = content.lines().count();
-    if citation.first > citation.last {
-        return Err(format!(
-            "{path} citation is inverted, it runs from line {} down to {}",
-            citation.first, citation.last
-        ));
-    }
-    let highest = citation.last;
-    if citation.first == 0 || highest > line_count {
-        return Err(format!(
-            "{path} has {line_count} lines, citation reaches {highest}"
-        ));
+    for &(first, last) in &citation.spans {
+        if first > last {
+            return Err(format!(
+                "{path} citation is inverted, it runs from line {first} down to {last}"
+            ));
+        }
+        if first == 0 || last > line_count {
+            return Err(format!(
+                "{path} has {line_count} lines, citation reaches {last}"
+            ));
+        }
     }
     let Some(name) = identifier else {
         return Ok(());
     };
-    let from = citation.first.saturating_sub(2);
-    let window: Vec<&str> = content
-        .lines()
-        .skip(from)
-        .take(citation.first + 2 - from)
+    let lines: Vec<&str> = content.lines().collect();
+    let windows: Vec<(usize, usize)> = citation
+        .spans
+        .iter()
+        .map(|&(first, _)| (first.saturating_sub(2), first + 2))
         .collect();
-    let found = window.iter().any(|line| contains_word(line, name));
-    let range = format!("{}-{}", from + 1, citation.first + 2);
-    let elsewhere: Vec<String> = content
-        .lines()
+    let found = windows.iter().any(|&(from, to)| {
+        lines
+            .iter()
+            .skip(from)
+            .take(to - from)
+            .any(|line| contains_word(line, name))
+    });
+    let ranges: Vec<String> = windows
+        .iter()
+        .map(|(from, to)| format!("{}-{}", from + 1, to))
+        .collect();
+    let elsewhere: Vec<String> = lines
+        .iter()
         .enumerate()
         .filter(|(_, line)| contains_word(line, name))
         .map(|(index, _)| (index + 1).to_string())
@@ -193,7 +229,8 @@ where
         .collect();
     found.then_some(()).ok_or_else(|| {
         format!(
-            "`{name}` is not in lines {range} of {path} (it appears at lines {})",
+            "`{name}` is not in lines {} of {path} (it appears at lines {})",
+            ranges.join(", "),
             elsewhere.join(", ")
         )
     })
@@ -268,14 +305,19 @@ fn scan_line<R>(
             }
             continue;
         };
-        report.checked += 1;
         if let Some(path) = &citation.path {
             *last_path = Some(path.clone());
         }
         let Some(path) = last_path.clone() else {
+            report.checked += 1;
             report.failures.push(format!("{doc}:{number}: `{content}` is a bare citation with no earlier path in its paragraph or row"));
             continue;
         };
+        if is_incumbent_path(&path) {
+            report.incumbent += 1;
+            continue;
+        }
+        report.checked += 1;
         let identifier = identifier_before(line, &spans, position);
         if let Err(problem) = check_lines(resolve, &citation, &path, identifier) {
             report
@@ -343,44 +385,61 @@ fn workspace_resolver(root: &Path) -> impl Fn(&str) -> Result<String, String> {
     }
 }
 
-#[test]
-fn every_omega_doc_citation_names_a_real_line() {
-    let root = workspace_root();
-    let resolve = workspace_resolver(&root);
-    let mut pages: Vec<PathBuf> = fs::read_dir(root.join("docs/omega"))
-        .expect("docs/omega is readable")
+fn markdown_pages(directory: &Path) -> Vec<PathBuf> {
+    let mut pages: Vec<PathBuf> = fs::read_dir(directory)
+        .expect("the scanned docs directory is readable")
         .flatten()
         .map(|entry| entry.path())
         .filter(|path| path.extension().is_some_and(|extension| extension == "md"))
         .collect();
     pages.sort();
-    let mut checked = 0;
-    let mut failures = Vec::new();
+    pages
+}
+
+fn scan_directory(relative: &str) -> (usize, Report) {
+    let root = workspace_root();
+    let resolve = workspace_resolver(&root);
+    let pages = markdown_pages(&root.join(relative));
+    let mut total = Report::default();
     for page in &pages {
-        let text = fs::read_to_string(page).expect("an omega page is readable");
-        let name = page
-            .file_name()
-            .expect("a page has a name")
-            .to_string_lossy()
-            .into_owned();
-        let report = check_document(&format!("docs/omega/{name}"), &text, &resolve);
-        checked += report.checked;
-        failures.extend(report.failures);
+        let text = fs::read_to_string(page).expect("a scanned page is readable");
+        let name = page.file_name().expect("a page has a name");
+        let doc = format!("{relative}/{}", name.to_string_lossy());
+        let report = check_document(&doc, &text, &resolve);
+        total.checked += report.checked;
+        total.incumbent += report.incumbent;
+        total.failures.extend(report.failures);
     }
+    (pages.len(), total)
+}
+
+fn assert_directory_citations_are_real(relative: &str) {
+    let (pages, report) = scan_directory(relative);
     println!(
-        "doc_citations: checked {checked} citations across {} pages",
-        pages.len()
+        "doc_citations: {relative} checked {} workspace citations and {} incumbent citations across {pages} pages",
+        report.checked, report.incumbent
     );
     assert!(
-        failures.is_empty(),
+        report.failures.is_empty(),
         "{} stale citations:\n{}",
-        failures.len(),
-        failures.join("\n")
+        report.failures.len(),
+        report.failures.join("\n")
     );
     assert!(
-        checked > MINIMUM_CITATIONS,
-        "only {checked} citations found; the scan lost its subject"
+        report.checked > MINIMUM_CITATIONS,
+        "only {} citations found in {relative}; the scan lost its subject",
+        report.checked
     );
+}
+
+#[test]
+fn every_omega_doc_citation_names_a_real_line() {
+    assert_directory_citations_are_real("docs/omega");
+}
+
+#[test]
+fn every_comparison_page_citation_names_a_real_line() {
+    assert_directory_citations_are_real("docs/proxima-vs-x");
 }
 
 fn fixture_resolver(path: &str) -> Result<String, String> {
@@ -497,6 +556,59 @@ fn table_rows_continue_the_path_cited_above_the_table() {
 }
 
 #[test]
+fn registry_rooted_citation_is_counted_as_incumbent_and_not_resolved() {
+    let report = check_document(
+        "fixture.md",
+        "`Tensor` (`candle-core-0.9.1/src/tensor.rs:68`) is candle's.",
+        &fixture_resolver,
+    );
+    assert_eq!(
+        (report.checked, report.incumbent, report.failures),
+        (0, 1, Vec::new())
+    );
+}
+
+#[test]
+fn rev_rooted_citation_is_counted_as_incumbent_and_not_resolved() {
+    let text = "see `llama.cpp@f1ea2062/ggml/src/ggml-metal.m:3281` and `burn@v0.18.0/crates/burn-tensor/src/lib.rs:9`.";
+    let report = check_document("fixture.md", text, &fixture_resolver);
+    assert_eq!(
+        (report.checked, report.incumbent, report.failures),
+        (0, 2, Vec::new())
+    );
+}
+
+#[test]
+fn bare_citation_after_an_incumbent_citation_is_incumbent_and_not_pinned_to_a_workspace_path() {
+    let text = "`Shape` (`crate/src/shape.rs:3`) differs from `llama.cpp@f1ea2062/ggml/src/ggml-metal.m:10`, see `:3281`.";
+    let report = check_document("fixture.md", text, &fixture_resolver);
+    assert_eq!(
+        (report.checked, report.incumbent, report.failures),
+        (1, 2, Vec::new())
+    );
+}
+
+#[test]
+fn unrooted_objective_c_path_that_is_not_in_the_workspace_fails() {
+    let failures = failures_of("see `ggml-metal.m:3281`.");
+    assert_eq!(failures.len(), 1, "{failures:?}");
+    assert!(failures[0].contains("names no file"), "{failures:?}");
+}
+
+#[test]
+fn workspace_rooted_citation_is_unaffected_by_the_incumbent_rule() {
+    let report = check_document(
+        "fixture.md",
+        "`Shape` (`crate/src/shape.rs:3`) owns the rank.",
+        &fixture_resolver,
+    );
+    assert_eq!(
+        (report.checked, report.incumbent, report.failures),
+        (1, 0, Vec::new())
+    );
+}
+
+#[test]
 fn citations_inside_code_fences_are_not_scanned() {
     let report = check_document(
         "fixture.md",
@@ -504,4 +616,48 @@ fn citations_inside_code_fences_are_not_scanned() {
         &fixture_resolver,
     );
     assert_eq!((report.checked, report.failures), (0, Vec::new()));
+}
+
+#[test]
+fn comma_list_with_every_line_in_the_file_passes() {
+    let report = check_document(
+        "fixture.md",
+        "`Shape` (`crate/src/shape.rs:3,5-6,11`) owns the rank.",
+        &fixture_resolver,
+    );
+    assert_eq!((report.checked, report.failures), (1, Vec::new()));
+}
+
+#[test]
+fn comma_list_with_a_line_past_the_end_of_the_file_fails() {
+    let failures = failures_of("see `crate/src/shape.rs:3,12` for the rest.");
+    assert_eq!(failures.len(), 1, "{failures:?}");
+    assert!(
+        failures[0].contains("has 11 lines, citation reaches 12"),
+        "{failures:?}"
+    );
+}
+
+#[test]
+fn bare_comma_list_continues_the_path_cited_earlier() {
+    let text = "`Shape` (`crate/src/shape.rs:3`), then lines (`:3,5-6`).";
+    let report = check_document("fixture.md", text, &fixture_resolver);
+    assert_eq!((report.checked, report.failures), (2, Vec::new()));
+}
+
+#[test]
+fn inverted_range_inside_a_comma_list_is_rejected() {
+    let failures = failures_of("see `crate/src/shape.rs:3,8-5` for the rank.");
+    assert_eq!(failures.len(), 1, "{failures:?}");
+    assert!(failures[0].contains("is inverted"), "{failures:?}");
+}
+
+#[test]
+fn comma_list_passes_when_the_identifier_is_at_a_later_element() {
+    let report = check_document(
+        "fixture.md",
+        "`Shape` (`crate/src/shape.rs:9,3`) owns the rank.",
+        &fixture_resolver,
+    );
+    assert_eq!((report.checked, report.failures), (1, Vec::new()));
 }
