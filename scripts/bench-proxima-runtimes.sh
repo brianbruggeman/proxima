@@ -110,14 +110,14 @@ default tokio multi-thread (tokio internal channel), per-core tokio (flume),
 and prime native (prime-inbox-alloc). Run the script again after real
 measurements to replace \`pending\` cells.
 
+$(provenance_block)
+
 ## h2 warm GET (h2_runtime_swap_proxima_native / w5_single_stream_get)
 
 | runtime | dispatch channel | ${PLATFORM} (mean) | ${PLATFORM} (CoV) | Linux (mean) | Linux (CoV) | unit |
 |---|---|---|---|---|---|---|
 | default tokio multi-thread | tokio internal | ${h2_default} | ${h2_default_cov} | pending | pending | per-request latency |
 | per-core tokio | flume | ${h2_percore} | ${h2_percore_cov} | pending | pending | per-request latency |
-$(provenance_block)
-
 | prime native | prime-inbox-alloc | ${h2_prime} | ${h2_prime_cov} | pending | pending | per-request latency |
 
 ## spawn-burst (spawn_burst_1k — dispatch-cost isolator)
