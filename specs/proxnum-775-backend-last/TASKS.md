@@ -26,6 +26,21 @@ The backend is picked at `omega/src/backend.rs:1376` (`match engine`) and `:1391
 | render::<Dialect> | spelling only | `render/` spells per-format decode, encode and dot only (3 dialects: `msl/dialect.rs:19`, `backend/cuda/dialect.rs:61`, `backend/wgpu/dialect.rs:30`). About 32 backend files still write kernel bodies: 19 in `msl/`, 12 in CUDA plus `cuda_cached_attention_tiled_paired_128.cu`, and `wgsl.rs` (a `push_str` census, not a per-file read) |
 | driver.run | buffers and launch | drivers also emit: CUDA `emit_and_pack` (`cuda_driver.rs:2468`, emits at `:2481`), Metal on pipeline miss (`metal/pipeline_buffers_upload.rs:330,471`) and at plan (`device_buffers_arena_plan.rs:1331`), WGSL at plan validation, `kernel_identities` and execute (`wgpu_driver.rs:484,697,1370`); Metal-only post-plan mutators (`backend.rs:2367-2440`); `fill_candidate_identity` (`backend.rs:1394`) no longer re-infers or re-binds (4.3) |
 
+## Status at 651787887e5 (origin main, 2026-12-03)
+
+Counts from `omega/tests/backend_last_counts.rs:4-12` (baseline -> now -> target): backend decisions 31 -> 31 -> 0, kernel-body files 39 -> 39 -> 0, infer sites 33 -> 22 -> 1, bind sites 12 -> 5 -> 1.
+
+| stage | state |
+|---|---|
+| order (backend last) | done at the entry: 1.6/L6 `78e8e08e463` |
+| infer once | open: 22 sites; this range moved refits, the CUDA probe and interop shape readers onto the entry (`f47139fdda0`, `6d7e5de355c`, `a000d942787`, `67ea6e8eb19`, `8e3e1d044f9`) |
+| bind once | open: 5 sites; the CPU evaluators bind through the step front (`19e078077e9`, `93846e60e9a`, `db8cf74181f`, `2efc1025635`, `57aa0c1f5b6`) |
+| facts | partial: `device_facts` (L1); 1.1 open |
+| lower | partial: 2.1, 2.2, most of 2.3, 2.11 S1-S7c2, 2.12 A1/A1b/A3/A5d, 2.4.1 moved; all 31 counted backend functions still exist |
+| cache | done (L5); 5.2 unticked |
+| render | open: 3.1 body steps, kernel entries and leaf kernels shared for CUDA, Metal and WGSL (`6117bc797ff`, `939493d52cf`, `015b3201589`, `59bacb6ef82`, `82511512819`, `494c7712a3f`, `38079739d3b`), format-derived bindings C0-C4 (`.scratch/p775-format-derived-bindings.md`); 0 of 39 files cleared; C5 and the 2.4.3 `_tgq0` re-record wait on the owner |
+| driver.run | open: 4.1, 4.2 |
+
 Pipe check (AGENTS.md "before adding a type"): `Pipe { In, Out, Err, call }` is `proxima-primitives/src/pipe/primitives.rs:91`. infer, bind and lower are transform pipes; the lowered schedule is fields on the bound op or `Executes` (`non_exhaustive`), not a new type; cache is an `and_then` around lower and render; driver.run is a sink. Not yet proven by code.
 
 ## Todo
