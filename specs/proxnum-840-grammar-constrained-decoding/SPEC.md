@@ -1,4 +1,4 @@
-# PROXNUM-840..844: grammar-constrained decoding
+# PROXNUM-840..845: grammar-constrained decoding
 
 Owner, 2026-12-03, verbatim:
 
@@ -12,11 +12,18 @@ Owner, 2026-12-03, verbatim:
 
 ## Problem
 
-Today a proxima decode step samples from the model's whole logits row, so no output can be held to a GBNF or JSON-schema grammar, and the only suppression (`ignore_eos`) copies the vocabulary row per step on the host. Measure: the count of sampled tokens the grammar forbids over the oracle runs of AC-12 (today undefined, target 0 on every run) and the host allocations per constrained step relative to the same steps unconstrained (AC-9, target 0 extra), and per sans-IO core operation (AC-8, target 0). Owner bullet 2's "zero alloc per step" is met absolutely only in the sans-IO core (AC-8); at the sampler seam it is not discharged, see R2.3.
+Today a proxima decode step samples from the model's whole logits row, so no output can be held to a GBNF or JSON-schema grammar, and the only suppression (`ignore_eos`) copies the vocabulary row per step on the host. Measure: the count of sampled tokens the grammar forbids over the oracle runs of AC-12 (today undefined, target 0 on every run) and the host allocations per constrained step relative to the same steps unconstrained (AC-9, target 0 extra), and per sans-IO core operation (AC-8, target 0). Owner bullet 2's "zero alloc per step" is met by AC-8, AC-9 and AC-16 together (D1).
 
 ## Refutation condition
 
 The design is refuted if any of these is observed: a token id the grammar forbids is committed in a greedy constrained run; a constrained greedy run diverges from llama.cpp's grammar sampler on the pinned b11671 build on a trace with zero depth-cut edges; the device program op count or hash differs between two grammars with the same row count; a counting allocator reports one allocation in the sans-IO core (AC-8) or one more allocation in 64 constrained steps than in the same 64 unconstrained steps (AC-9); a rejected drafted token leaves the FSM state advanced; or 840.3b reports `StateCap` or `TableBudget` for any of the 4 grammars at the `max_stack_depth` that AC-12's 32-token traces need with zero depth-cut edges. The last refutes the 840.1 decision: work returns to design before any 841.* slice starts, so 840.3b gates 841.*.
+
+## Owner decisions (defaults taken by the main loop 2026-12-03; the owner may overturn any)
+
+- D1 zero allocation per step is absolute, as bullet 2 states. PROXNUM-841 proves the grammar adds none (AC-9) and the sans-IO core allocates none (AC-8); PROXNUM-845 removes the incumbent decode step's own per-step allocations (`decode.rs:3467,3865,4269,5834,5836,5891`) so a constrained step allocates 0 (AC-16). Bullet 2's third clause is discharged by AC-8, AC-9 and AC-16 together, and by no subset.
+- D2 speculative: truncate, then count (`proxima-core/src/accept_rule.rs:61-62`), as the 840.1 decision states.
+- D3 mask format: a settings parameter with no default; this body adds no number format.
+- D4 body level: SPEC.md and TASKS.md state the tickets, requirements, acceptance commands with their counts, and dependencies. Enumerated test cases, line-level append sites and pseudo-code belong to each ticket's todo (`todo/<ticket>.md`), written and reviewed in that ticket's own cycle; detail already in this file that is below body level moves to `review/todo-seeds/<ticket>.md`, never deleted.
 
 ## Requirements
 
@@ -27,7 +34,7 @@ Each owner bullet maps to the R rows named here; each R maps to at least one AC 
 | R1 | PROXNUM-840 | 1 | One grammar IR. GBNF and JSON schema lower into it; nothing downstream reads a surface syntax. The core is sans-IO: `(state, committed_token) -> state`, and each state names its allowed-token mask over the model's vocabulary. |
 | R2.1 | PROXNUM-841 | 2 | The mask is applied on device, by an observer over the logits row of every logits root `active_logits_root` can take (`decode.rs:3702-3724`: the recurrent verify forward, `speculative_verify_program`, the one-evaluation prefill programs, `prefill_row_cut_program`, `self.logits_root`) and of the placed-kv loop root (`run_decode_loop_placed_kv`, `decode.rs:6969,7143`), on every backend whose AC-6b row prints a passed count, so the first generated token is masked as well as every later one. A backend whose row is only a compile check (`std,cuda`, and `std,vulkan` when no adapter is present) is not claimed by this requirement until a host with that backend prints the AC-6b count. |
 | R2.2 | PROXNUM-841 | 2 | O(1) lookup: the mask is found by one row index, no search, and the device program has a fixed op count whatever the grammar (AC-5a, the equal op count and equal program hash cases). |
-| R2.3 | PROXNUM-841 | 2 | Zero heap allocation added per step by the grammar: allocations over N constrained steps equal allocations over the same N steps unconstrained, on the host step and on the device seam; the sans-IO core itself allocates 0. The incumbent decode step allocates per step with or without a grammar (`decode.rs:3467,3865,4269,5834,5836,5891`), so this is a delta, not the absolute count owner bullet 2 states. Bullet 2's third clause is therefore NOT discharged at the seam by this card: it needs the owner to restate it as a delta, or a separate card (`review/outside.md`) to remove the incumbent allocations and add an AC that prints an absolute seam count. Until one lands, no document may call bullet 2 discharged. |
+| R2.3 | PROXNUM-841, PROXNUM-845 | 2 | Zero heap allocation per step (D1): the sans-IO core allocates 0 (AC-8), the grammar adds 0 over the same steps unconstrained (AC-9), and the decode step itself allocates 0 per step once PROXNUM-845 removes the incumbent allocations (AC-16). |
 | R2.4 | PROXNUM-841 | 2 | The mask is an op lowered through omega's shared path, never backend-specific kernel text, and its floor value is derived from the logits root's float layout. |
 | R3 | PROXNUM-842 | 3 | Advance on commit: the FSM steps only when a token is committed (sampled and accepted), never on a proposed or drafted token. |
 | R4 | PROXNUM-843 | 4 | Speculative reject: the accepted run counted by `AcceptRule::accepted_rows` cuts the grammar state back, so a rejected draft never leaves the FSM advanced. |
@@ -60,6 +67,7 @@ Every command is run from the worktree after the quiet-box wait. A count other t
 | AC-12 | R5.4 | 844.4 | `git wt cargo val -p llama-arm --test grammar_parity` under `scripts/guard-run.sh` | 5 passed: greedy token ids equal on 4 grammar-and-prompt pairs, each of at least 32 tokens with 0 depth-cut edges; llama.cpp's own constrained output fed through `step` has 0 rejected tokens, counted over the same runs |
 | AC-13 | R5.1 | 844.1 | `git wt cargo val -p proxima-model-interop --test grammar_settings --features std` | 6 passed, counting only the new cases (the target holds nothing else): builder == `from_env` == file parity fixture (1), missing format refused at validate when a grammar source is set (1), no grammar source and no format validates (1), the nested `Limits` round trips from config, builder and env (3) |
 | AC-14 | R5.2 | 844.2 | `git wt cargo val -p proxima-model-interop --test grammar_determinism --features std` | 2 passed, both with a grammar configured: `generate_from_ids` runs inside a task on the virtual-clocked shard, and its `on_token` callback records the shard's virtual time at each token while the harness advances that clock by a tick schedule; across 2 runs under the same seed and 2 different schedules the recorded virtual-time sequences differ (so the varied clock reaches the run) while the 48-token id sequences are equal (1), and the clock-installed assertion (1) |
+| AC-16 | R2.3 | 845.1 | `git wt cargo val -p proxima-model-interop --test decode_step_allocs --features std` | 2 passed: 0 heap allocations over 64 decode steps after the first on the non-speculative sampled host path, once unconstrained and once with a grammar configured, each step count asserted 64 |
 | AC-15 | R5.3 | 844.3 | `git wt cargo val -p proxima-model-interop --test grammar_replay --features std` | 2 passed, both with a grammar configured: 48 token-id rows recorded in the first run, 48 rows verified under `CassetteMode::Verify` in the second |
 
 ## Constraints (binding, from AGENTS.md and the owner's rules)
@@ -78,7 +86,6 @@ Every command is run from the worktree after the quiet-box wait. A count other t
 - Non-greedy sampler parity with llama.cpp (the finite floor against llama's -inf); parity is greedy-only, and no check in this card records the sampled gap.
 - `speculative_accept_sampled` (no interop caller) and a masked target distribution for it.
 - Lazy and trigger grammars, which refuse.
-- Removing the incumbent decode step's own per-step allocations (see R2.3); AC-9 measures the grammar's delta over them.
 - Converting `suppress_ids` (`greedy_device.rs:39-45`) or unconstrained `ignore_eos`: both stay as they are.
 
 ## Context
@@ -167,3 +174,4 @@ DAG, each edge a dependency its successor reads:
 - 841.0b + 842.1 -> {844.2, 844.3}.
 - {844.1, 841.0b, 842.1} -> 844.4: greedy parity over GBNF reads the settings, the mask seam and advance on commit, and none of the proof-only slices (840.4, 841.2, 841.3).
 - 840.3b gates every 841.* slice (refutation condition), so no 841.* slice starts until 840.3b is green.
+- 845.1 removes the incumbent per-step allocations and may land first; its constrained case needs {841.0b, 842.1}.
