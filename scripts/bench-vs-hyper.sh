@@ -122,64 +122,44 @@ Features: \`${FEATURES}\`
 
 HEADER
 
+# one row per criterion arm: only <arm>/new/estimates.json is an arm; base/,
+# change/ and trial-N/ are criterion bookkeeping for the same arm
+criterion_rows() {
+  local group="$1"
+  local estimates_json arm mean_ns
+  while IFS= read -r -d '' estimates_json; do
+    arm="$(basename "$(dirname "$(dirname "$estimates_json")")")"
+    mean_ns="$(get_mean_ns "$group" "$arm")"
+    printf '| %s | %s | %s |\n' "$arm" "$(format_time_ns "$mean_ns")" \
+      "$(extract_cov "$estimates_json")" >> "$RESULTS"
+  done < <(find "${CRITERION_DIR}/${group}" -path '*/new/estimates.json' -print0 2>/dev/null | sort -z || true)
+}
+
 # h1 warm GET
 printf '## h1 warm GET\n\n' >> "$RESULTS"
-printf '| arm | %s mean | %s CoV | linux mean | unit |\n' "$PLATFORM" "$PLATFORM" >> "$RESULTS"
-printf '|-----|---------|--------|------------|------|\n' >> "$RESULTS"
+printf '| arm | %s mean | %s CoV |\n' "$PLATFORM" "$PLATFORM" >> "$RESULTS"
+printf '|-----|---------|--------|\n' >> "$RESULTS"
 
 run_bench "h1_vs_hyper"
-
-while IFS= read -r -d '' estimates_json; do
-  local_arm_dir="$(dirname "$estimates_json")"
-  [[ "$(basename "$local_arm_dir")" == "new" ]] && local_arm_dir="$(dirname "$local_arm_dir")"
-  local_arm="$(basename "$local_arm_dir")"
-  local_group="$(basename "$(dirname "$local_arm_dir")")"
-  mean_ns="$(get_mean_ns "$local_group" "$local_arm")"
-  formatted="$(format_time_ns "$mean_ns")"
-  cov="$(extract_cov "$estimates_json")"
-  printf '| %s | %s | %s | pending | ns |\n' "$local_arm" "$formatted" "$cov" >> "$RESULTS"
-done < <(find "${CRITERION_DIR}/h1_end_to_end" -name "estimates.json" -print0 2>/dev/null || true)
+criterion_rows "h1_end_to_end"
 
 # h2 warm GET
 printf '\n## h2 warm GET\n\n' >> "$RESULTS"
-printf '| arm | %s mean | %s CoV | linux mean | unit |\n' "$PLATFORM" "$PLATFORM" >> "$RESULTS"
-printf '|-----|---------|--------|------------|------|\n' >> "$RESULTS"
+printf '| arm | %s mean | %s CoV |\n' "$PLATFORM" "$PLATFORM" >> "$RESULTS"
+printf '|-----|---------|--------|\n' >> "$RESULTS"
 
 run_bench "h2_vs_hyper"
+criterion_rows "h2_end_to_end_warm"
 
-while IFS= read -r -d '' estimates_json; do
-  local_arm_dir="$(dirname "$estimates_json")"
-  [[ "$(basename "$local_arm_dir")" == "new" ]] && local_arm_dir="$(dirname "$local_arm_dir")"
-  local_arm="$(basename "$local_arm_dir")"
-  local_group="$(basename "$(dirname "$local_arm_dir")")"
-  mean_ns="$(get_mean_ns "$local_group" "$local_arm")"
-  formatted="$(format_time_ns "$mean_ns")"
-  cov="$(extract_cov "$estimates_json")"
-  printf '| %s | %s | %s | pending | ns |\n' "$local_arm" "$formatted" "$cov" >> "$RESULTS"
-done < <(find "${CRITERION_DIR}/h2_end_to_end_warm" -name "estimates.json" -print0 2>/dev/null || true)
-
-# h1 streaming
+# h1 streaming (tail percentiles live in the phased table below)
 printf '\n## h1 streaming\n\n' >> "$RESULTS"
-printf '| arm | %s mean | %s p50 | %s p99 | %s p999 | linux mean | linux p50 | linux p99 | linux p999 | unit |\n' \
-  "$PLATFORM" "$PLATFORM" "$PLATFORM" "$PLATFORM" >> "$RESULTS"
-printf '|-----|---------|--------|--------|---------|------------|-----------|-----------|------------|------|\n' >> "$RESULTS"
+printf '| arm | %s mean | %s CoV |\n' "$PLATFORM" "$PLATFORM" >> "$RESULTS"
+printf '|-----|---------|--------|\n' >> "$RESULTS"
 
 run_bench "h1_streaming"
 
 h1_stream_log="${LOGS_DIR}/h1_streaming.log"
-while IFS= read -r -d '' estimates_json; do
-  local_arm_dir="$(dirname "$estimates_json")"
-  [[ "$(basename "$local_arm_dir")" == "new" ]] && local_arm_dir="$(dirname "$local_arm_dir")"
-  local_arm="$(basename "$local_arm_dir")"
-  local_group="$(basename "$(dirname "$local_arm_dir")")"
-  mean_ns="$(get_mean_ns "$local_group" "$local_arm")"
-  formatted="$(format_time_ns "$mean_ns")"
-  p50="$(parse_hdr_line "$h1_stream_log" "$local_arm" "p50")"
-  p99="$(parse_hdr_line "$h1_stream_log" "$local_arm" "p99")"
-  p999="$(parse_hdr_line "$h1_stream_log" "$local_arm" "p999")"
-  printf '| %s | %s | %s | %s | %s | pending | pending | pending | pending | ns |\n' \
-    "$local_arm" "$formatted" "$p50" "$p99" "$p999" >> "$RESULTS"
-done < <(find "${CRITERION_DIR}/h1_streaming_vs_hyper" -name "estimates.json" -print0 2>/dev/null || true)
+criterion_rows "h1_streaming_vs_hyper"
 
 printf '\n### h1 streaming — phased tail\n\n' >> "$RESULTS"
 printf '| arm | phase | p50 | p90 | p99 | p999 | max | count |\n' >> "$RESULTS"
@@ -199,19 +179,21 @@ done
 
 # h2 streaming responses (standalone binary — no criterion output, HDR only)
 printf '\n## h2 streaming responses\n\n' >> "$RESULTS"
-printf '| arm | %s mean | %s p50 | %s p99 | %s p999 | linux mean | linux p50 | linux p99 | linux p999 | unit |\n' \
+printf '| arm | rps | %s mean | %s p50 | %s p99 | %s p999 |\n' \
   "$PLATFORM" "$PLATFORM" "$PLATFORM" "$PLATFORM" >> "$RESULTS"
-printf '|-----|---------|--------|--------|---------|------------|-----------|-----------|------------|------|\n' >> "$RESULTS"
+printf '|-----|-----|---------|--------|--------|---------|\n' >> "$RESULTS"
 
 run_bench "h2_streaming_responses"
 
 h2_resp_log="${LOGS_DIR}/h2_streaming_responses.log"
 for stream_arm in "proxima_native (default tokio)" "hyper (default tokio)" "pingora (default tokio)"; do
-  p50="$(parse_hdr_line "$h2_resp_log" "$stream_arm" "p50")"
-  p99="$(parse_hdr_line "$h2_resp_log" "$stream_arm" "p99")"
-  p999="$(parse_hdr_line "$h2_resp_log" "$stream_arm" "p999")"
-  printf '| %s | pending | %s | %s | %s | pending | pending | pending | pending | ns |\n' \
-    "$stream_arm" "$p50" "$p99" "$p999" >> "$RESULTS"
+  rps="$(parse_hdr_summary "$h2_resp_log" "$stream_arm" "rps")"
+  mean="$(parse_hdr_summary "$h2_resp_log" "$stream_arm" "mean")"
+  p50="$(parse_hdr_summary "$h2_resp_log" "$stream_arm" "p50")"
+  p99="$(parse_hdr_summary "$h2_resp_log" "$stream_arm" "p99")"
+  p999="$(parse_hdr_summary "$h2_resp_log" "$stream_arm" "p999")"
+  printf '| %s | %s | %s | %s | %s | %s |\n' \
+    "$stream_arm" "$rps" "$mean" "$p50" "$p99" "$p999" >> "$RESULTS"
 done
 
 printf '\n### h2 streaming responses — phased tail\n\n' >> "$RESULTS"
