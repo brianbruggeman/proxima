@@ -16,9 +16,9 @@ use alloc::vec::Vec;
 use core::future::{Future, ready};
 use core::marker::PhantomData;
 
+use proxima_numeric::DType;
 use proxima_primitives::pipe::Pipe;
 use proxima_tensor::{NodeId, Op, Shapes, TensorError};
-use proxima_numeric::{DType};
 
 use crate::census::NoMilForm;
 use crate::sized;
@@ -26,11 +26,13 @@ use crate::weights::{BlobWriter, SourceDType};
 use crate::wire::{Encoder, WireError};
 
 mod contraction;
+mod lowered;
 mod message;
 mod node;
 mod reduce;
 mod views;
 
+pub use lowered::{emit_lowered, package_lowered, verify_package, write_lowered};
 pub use node::emit_node;
 
 use message::{Kind, Name, named_type};

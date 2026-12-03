@@ -1,6 +1,7 @@
-use proxima_mil::census::census_shaped;
 use proxima_mil::weights::SourceDType;
-use proxima_mil::writer::{MilError, MilPackage, MilRequest, MilWriter, WeightView};
+use proxima_mil::writer::{
+    MilError, MilPackage, WeightView, emit_lowered, package_lowered, verify_package,
+};
 use proxima_tensor::{Lowered, Shapes};
 
 use super::Writer;
@@ -30,12 +31,7 @@ impl Writer for MilSink {
     type Error = MilError;
 
     fn emit(&self, lowered: &Lowered) -> Result<Self::Emitted, MilError> {
-        output_name(lowered)?;
-        let (tally, shapes) = census_shaped(&lowered.program, &[])?;
-        let offenders = tally.refused;
-        if !offenders.is_empty() {
-            return Err(MilError::NoMilForm { offenders });
-        }
+        let shapes = emit_lowered(lowered)?;
         Ok((shapes, little_endian_weights(lowered)))
     }
 
@@ -44,29 +40,11 @@ impl Writer for MilSink {
         lowered: &Lowered,
         (shapes, encoded): Self::Emitted,
     ) -> Result<MilPackage, MilError> {
-        let weights = weight_views(lowered, &encoded);
-        let request = MilRequest {
-            program: &lowered.program,
-            shapes: &shapes,
-            weights: &weights,
-            output: output_name(lowered)?,
-        };
-        MilWriter::new().write(&request)
+        package_lowered(lowered, &shapes, &weight_views(lowered, &encoded))
     }
 
     fn verify(&self, package: &MilPackage) -> Result<(), MilError> {
-        match package.files().iter().find(|(_, bytes)| bytes.is_empty()) {
-            Some((path, _)) => Err(MilError::EmptyPackageFile { path }),
-            None => Ok(()),
-        }
-    }
-}
-
-fn output_name(lowered: &Lowered) -> Result<&str, MilError> {
-    let (name, node) = lowered.graph_outputs.first().ok_or(MilError::NoOutput)?;
-    match node.0 as usize + 1 == lowered.program.len() {
-        true => Ok(name),
-        false => Err(MilError::OutputNotFinal { node: *node }),
+        verify_package(package)
     }
 }
 
