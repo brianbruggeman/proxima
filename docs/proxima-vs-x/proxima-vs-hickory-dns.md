@@ -4,6 +4,171 @@ Counterpart: `proxima-dns`, a stub resolver client pipe (`DnsClientUpstream`) an
 
 Status: partial. A codec-level comparison exists against `hickory-proto`; its own header calls it "NOT a like-for-like comparison" and a "sizing reference" (`bench_dns.rs:25-29`). No resolver-vs-resolver or server arm exists.
 
+## Use it
+
+Three jobs people use the hickory family for: answer DNS queries on a port, resolve a name, and decode a DNS message. Each job shows proxima's universal front door first (the `Listener` or the `Client`), then the protocol crate's own API where one exists, then a Run line and what proxima adds or lacks. Only the third job has an incumbent snippet, because only `hickory-proto` is in the lock.
+
+How to read the blocks. Proxima blocks are copied from the cited lines of files compiled in this repo; leading indentation and `///` or `//!` doc-comment markers are stripped and `// ...` marks lines left out, nothing else is changed. No cargo ran for this page, so none of the commands below was run here; each is the command the file documents, or the `required-features` of its manifest entry.
+
+The hickory resolver, client and server are not on this page as code. `hickory-proto` 0.26.1 is the only hickory crate in `./Cargo.lock` (`grep -n -E '^name = "hickory' Cargo.lock` returns only `hickory-proto`) and in the cargo registry copy (`ls` of the registry source directory lists only `hickory-proto-0.26.1`, run 2026-12-03). `hickory-proto` is the wire codec, so it can stand in for the third job and for none of the first two. For those two the incumbent side is "upstream docs, not verified here", and a snippet written from memory is a claim nothing here can check.
+
+### The two front doors
+
+proxima has one client and one listener for every protocol. `Client::builder` (`src/client/handle.rs:168`) starts a client, and a method from `ClientProtocolExt` (`src/client/protocol.rs:23`) names the protocol and the dial target as a DSN, a connection string such as `dns://9.9.9.9:53`. `.dns(dsn)` is the one used here. `build()` is lazy, so no socket opens until the first `send()` (`src/client/protocol.rs:19-22`). `Client::call` (`src/client/handle.rs:189`) takes a verb and a path and returns a request builder; `send()` runs it.
+
+The listener side is `Listener::builder()`. `.dns(handler)` is the typed sugar (`dns`, `src/listener/protocol.rs:720`). It registers a DNS-over-TCP and a DNS-over-UDP candidate under one open listener, so one bind answers both transports (`proxima-dns/src/lib.rs:21-25`). The builder still wants an HTTP `.handle(pipe)`, as the example below shows.
+
+`App` (`src/app.rs:31`) is the HTTP application type that [proxima-vs-axum.md](proxima-vs-axum.md) compares to axum's `Router`. It has no DNS method: `grep -n -i -E 'dns' src/app.rs` returns no line (run 2026-12-03). A DNS server is mounted on a `Listener`, not on an `App`.
+
+### Serve DNS
+
+The hickory server crate is not in the lock (above), so there is no incumbent side. proxima's handler is a `SendPipe`, proxima's one async step type: a request type `In` goes in and `Result<Out, Err>` comes out. For DNS `In` is `DnsPipeRequest` and `Out` is `DnsPipeReply`. This handler answers every query with one A record, `203.0.113.42`:
+
+```rust
+struct StaticA;
+
+impl SendPipe for StaticA {
+    type In = DnsPipeRequest;
+    type Out = DnsPipeReply;
+    type Err = ProximaError;
+
+    async fn call(&self, request: DnsPipeRequest) -> Result<DnsPipeReply, ProximaError> {
+        let answer = DnsAnswer::ok(vec![DnsAnswerRecord {
+            name: request.payload.name.clone(),
+            rtype: 1,
+            rclass: 1,
+            ttl: 60,
+            rdata: ipv4_rdata(std::net::Ipv4Addr::new(203, 0, 113, 42)).to_vec(),
+        }]);
+        Ok(Response::typed(200, answer))
+    }
+}
+
+fn handle() -> DnsPipeHandle {
+    into_dns_handle(StaticA)
+}
+```
+
+Source: `StaticA` (`examples/protocol_fleet.rs:149-170`), declared inside `dns_section` (`examples/protocol_fleet.rs:143`). Mounting it on the universal listener:
+
+```rust
+let bind = free_loopback_addr()?;
+let server = Listener::builder()
+    .bind(bind)
+    .handle(into_handle(NullHttp))
+    .dns(handle())
+    .serve()
+    .await?;
+```
+
+Source: `Listener` (`examples/protocol_fleet.rs:176-182`); `NullHttp` and `free_loopback_addr` are helpers in the same file (`examples/protocol_fleet.rs:28-48`). Run: `cargo run -p proxima-lib --example protocol_fleet --features http1-native,memcached-listener,memcached-client,dns-listener,dns-client,kafka-listener,kafka-client,mqtt-listener,mqtt-client,amqp-listener,amqp-client,sync-wrappers`. That is the `required-features` list of the manifest entry (`./Cargo.toml:1950-1958`). The file's own header run line (`examples/protocol_fleet.rs:16-17`) leaves out `sync-wrappers` (`./Cargo.toml:1957`), and no other feature in that list implies it. The example runs five protocols in turn and exits on the first failure.
+
+What proxima adds or lacks for this job:
+
+- Adds: a DNS server at all in the same builder as every other protocol, with both transports on one port from one `.dns(handler)` call.
+- Lacks: recursion. The example states its scope: "UDP + TCP framing, no DNS-over-QUIC (DoQ), no recursive resolution" and the facade "answers authoritatively from whatever the handler returns" (`examples/protocol_fleet.rs:140-142`).
+- Lacks: any compiled `DnsDatagramProtocol` (the dedicated UDP-only listener, `proxima-dns/src/lib.rs:26-29`) example. `grep -rn 'DnsDatagramProtocol' examples tests` returns no line (run 2026-12-03). Missing example: a UDP-only bind through `DnsDatagramProtocol`.
+
+### Resolve a name
+
+Through the `Client`, a query is a verb, a path and a query parameter: the path (leading `/` dropped) is the name, the `type` key picks the record type and defaults to `A` (`DnsClientPipe`, `src/upstreams/dns.rs:13-18`). The reply is JSON. Against the listener above:
+
+```rust
+let client = Client::builder().dns(format!("dns://{bind}")).build()?;
+let response = client
+    .call("QUERY", "/example.test")
+    .query("type", "A")
+    .send()
+    .await?;
+let json: serde_json::Value = response.json().await?;
+assert_eq!(json["rcode"], 0);
+assert_eq!(
+    json["records"][0]["rdata"],
+    serde_json::json!([203, 0, 113, 42])
+);
+```
+
+Source: `Client` (`examples/protocol_fleet.rs:184-195`). Run: the same `protocol_fleet` command as above; this is the second half of `dns_section`. The client dials UDP (`examples/protocol_fleet.rs:172-175`).
+
+
+Source: `Client` (`examples/protocol_fleet.rs:184-195`). Run: the same `protocol_fleet` command as above; this is the second half of `dns_section`. The client dials UDP (`examples/protocol_fleet.rs:172-175`). Building the client alone is a doctest that opens no socket:
+
+```rust
+use proxima::{Client, ClientProtocolExt};
+
+let client = Client::builder().dns("dns://1.1.1.1:53").build()?;
+```
+
+Source: `dns` (`src/client/protocol.rs:106-108`). Run: `cargo test -p proxima-lib --doc --features dns-client`, which runs every doctest that feature set enables (the method is gated on `dns-client`, `src/client/protocol.rs:111-114`).
+
+Which resolver to ask is data, not code. `DnsResolverConfig` is one type that is the bon builder, the serde shape and the `DNS_RESOLVER_*` environment surface (`proxima-dns/src/client/config.rs:36-42`, `:66`), and the doctest builds it both ways and asserts the two are equal:
+
+```rust
+let via_builder = DnsResolverConfig::builder()
+    .resolver_ip("9.9.9.9")
+    .max_attempts(3)
+    .build();
+```
+
+Source: `DnsResolverConfig` (`proxima-dns/src/client/config.rs:49-52`). The defaults are resolver `1.1.1.1`, port 53, 2000 ms query timeout and 2 send attempts (`proxima-dns/src/client/config.rs:75,81,88,96`). Run: `cargo test -p proxima-dns --features client --doc` (the `client` feature, `proxima-dns/Cargo.toml:54`).
+
+The protocol crate's own API takes a datagram factory and that config directly, with no registry and no DSN. `new` never touches the network; a UDP socket opens on the first query:
+
+```rust
+use std::sync::Arc;
+use proxima_dns::{DnsClientUpstream, DnsResolverConfig};
+use proxima_net::prime::PrimeDatagramFactory;
+
+let resolver = DnsClientUpstream::new(Arc::new(PrimeDatagramFactory), DnsResolverConfig::default());
+```
+
+Source: `DnsClientUpstream` (`proxima-dns/src/client/pipe.rs:65-69`), a doctest. Run: the same `cargo test -p proxima-dns --features client --doc`.
+
+What proxima adds or lacks for this job:
+
+- Adds: the same two lines resolve over any protocol's client; only the DSN method changes. The reply is JSON with an `rcode` and a `records` array (`examples/protocol_fleet.rs:190-195`).
+- Adds: a retry count in the config, because UDP has no delivery guarantee (`proxima-dns/src/client/config.rs:93-95`).
+- Lacks: a resolver as hickory-resolver is usually understood. The crate's own absence check, re-run 2026-12-03, `grep -rniE '\bcach|resolv\.conf|root hint|iterative|dnssec|rrsig|dnskey|edns' proxima-dns/src proxima-protocols/src/dns`, hits only a doc comment about a receive buffer (`proxima-dns/src/client/pipe.rs:32-33`, per this page's answer table). So there is no cache, no system resolver file read, no iterative resolution and no DNSSEC.
+- Lacks: a typed answer. The `Client` path returns JSON and the caller indexes it, as the block above shows.
+
+### Decode a DNS message
+
+This job has an incumbent snippet, because `hickory-proto` is in the lock (`./Cargo.lock:2219-2220`). hickory-proto decodes a whole message into an owned, typed `Message`:
+
+```rust
+pub fn from_vec(buffer: &[u8]) -> Result<Self, DecodeError> {
+    let mut decoder = BinDecoder::new(buffer);
+    Self::read(&mut decoder)
+}
+```
+
+Source: `from_vec` (`hickory-proto-0.26.1/src/op/message.rs:493-496`), read from the locked registry copy. proxima's sans-IO codec walks the same bytes with borrowed views, one function per layer. This is the "count the A records" arm of the codec bench, which gives both libraries the same input and the same output type (`proxima-protocols/benches/bench_dns.rs:340-347`):
+
+```rust
+fn workload_count_a_records_proxima(msg: &[u8]) -> usize {
+    use proxima_protocols::dns::{RData, parse_header, parse_question, parse_record};
+    let header = parse_header(msg).expect("header");
+    let (_question, q_used) = parse_question(msg, 12).expect("question");
+    let mut cursor = 12 + q_used;
+    let mut count = 0usize;
+    for _ in 0..header.ancount {
+        let (record, used) = parse_record(msg, cursor).expect("record");
+        if matches!(record.rdata, RData::A(_)) {
+            count += 1;
+        }
+        cursor += used;
+    }
+    count
+}
+```
+
+Source: `workload_count_a_records_proxima` (`proxima-protocols/benches/bench_dns.rs:348-362`). The hickory arm of the same bench is the compiled call site of the incumbent (`proxima-protocols/benches/bench_dns.rs:364-372`). Run: `cargo bench -p proxima-protocols --bench bench_dns --features dns` (`proxima-protocols/Cargo.toml:391-394`). No number is quoted here; the bench's own header calls the comparison "NOT a like-for-like comparison" and a "sizing reference" (`proxima-protocols/benches/bench_dns.rs:25-29`).
+
+What proxima adds or lacks for this job:
+
+- Adds: borrowed records instead of an owned tree. The bench header says "proxima walks borrowed records; hickory parses to owned + filters by RecordType" (`proxima-protocols/benches/bench_dns.rs:31-33`).
+- Lacks: the typed `Message` of hickory. The caller loops `parse_record` by hand and matches `RData`, as the block above shows.
+
 ## Answer table
 
 Absence claims come from `grep -rniE '\bcach|resolv\.conf|root hint|iterative|dnssec|rrsig|dnskey|edns' proxima-dns/src proxima-protocols/src/dns`, re-run 2026-12-03. Its only hit is a doc comment about a receive buffer (`proxima-dns/src/client/pipe.rs:32-33`).
