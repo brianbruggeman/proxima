@@ -212,6 +212,7 @@ proxima-runtime = { workspace = true, features = ["tokio"] }
 # tests use tokio::time::{sleep, timeout, advance, start_paused} for cancel-token
 # race + paused-clock interval tests, plus JoinSet/LocalSet swap-registry tests.
 tokio = { workspace = true, features = ["macros", "sync", "rt", "rt-multi-thread", "time", "test-util"] }
+tower = { version = "0.5", default-features = false, features = ["util", "timeout"] }
 
 [[bench]]
 name = "pipe_bench_http_construction"
@@ -254,6 +255,11 @@ harness = false
 name = "sync_bench_runtime_shaped"
 harness = false
 required-features = ["runtime-shaped-mutex"]
+
+[[bench]]
+name = "pipe_vs_tower_dispatch"
+harness = false
+required-features = ["std"]
 
 # every other crate in the workspace inherits; `cfg(loom)` is declared by
 # build.rs (`cargo::rustc-check-cfg=cfg(loom)`), so the forked `[lints.rust]`
