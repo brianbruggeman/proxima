@@ -51,6 +51,11 @@ to bottom.
   gallery. `mdbook serve book` renders the curriculum from the verified
   example source (chapters embed the real files, so prose and code never
   drift).
+- **[`docs/proxima-vs-x/`](docs/proxima-vs-x/README.md)** — coming from
+  hyper, axum, reqwest, tower, pingora, h2 or h3? Each page's
+  `Use it` section puts the incumbent's code beside proxima's universal
+  `Client`, `Listener` and `App`, copied from compiled in-tree files, then
+  compares features and the benches that measure them.
 
 ### hello, running
 
