@@ -3229,6 +3229,7 @@ const TEXT_EDGE_REPS: usize = 20;
 const MEBIBYTE: f64 = 1_048_576.0;
 const STAGE_BASE_PORT: u16 = BASE_PORT + 500;
 const SKIPPED_PROFILES: &str = "skipped by --skip-profiles";
+const WARM_LINE_KEY: &str = "warm_model_buffers=";
 const PROFILE_PREFILL_STEP: &str = "0";
 const PROFILE_DECODE_STEP: &str = "3";
 const PROFILE_DECODE_TOKENS: usize = 5;
@@ -3281,10 +3282,10 @@ const TOKENIZE_TOKENS: Metric = metric(Stage::Tokenization, "tokenize_tokens", "
 const PREFILL_MS: Metric = metric(Stage::Prefill, "prefill_ms_per_prompt_token", "ms/token", "warm prefill ms / prompt tokens. proxima: mean over runs 1 and 2 of the prefill step_time step_ns / prompt tokens. llama: timings.prompt_ms of request 2 / timings.prompt_n");
 const PREFILL_COLD_MS: Metric = metric(Stage::Prefill, "prefill_cold_ms_per_prompt_token", "ms/token", "first-request prefill ms / prompt tokens. proxima: run 0 prefill step_ns. llama: timings.prompt_ms of request 1");
 const DECODE_MS: Metric = metric(Stage::Decode, "decode_ms_per_token", "ms/token", "proxima: mean over runs 1 and 2 of decode_span_ms_per_token over step_time records (decode index>=1). llama: timings.predicted_per_token_ms of request 2 (server timing, includes server overhead)");
-const ATTN_PREFILL_MS: Metric = metric(Stage::Attention, "attention_prefill_gpu_ms", "ms", "proxima: sum of gpu_ms over op_profile_kind kinds containing 'attention' in a separate process with PROXIMA_METAL_OP_PROFILE_STEP=0 (one command buffer per op, so slower than the unprofiled step; kinds not named attention are not counted)");
-const ATTN_PREFILL_SHARE: Metric = metric(Stage::Attention, "attention_prefill_share", "fraction", "attention_prefill_gpu_ms / sum of gpu_ms over every op_profile_kind of the same profiled step");
+const ATTN_PREFILL_MS: Metric = metric(Stage::Attention, "attention_prefill_gpu_ms", "ms", "proxima: sum of gpu_ms over op_profile_kind kinds containing 'attention' in every op_profile block the measured prompt itself produced (blocks before the warm_model_buffers line are the load-time warm-up chunks and are skipped), in a separate process with PROXIMA_METAL_OP_PROFILE_STEP=0 (one command buffer per op, so slower than the unprofiled step)");
+const ATTN_PREFILL_SHARE: Metric = metric(Stage::Attention, "attention_prefill_share", "fraction", "attention_prefill_gpu_ms / sum of gpu_ms over every op_profile_kind of the same blocks");
 const ATTN_DECODE_MS: Metric = metric(Stage::Attention, "attention_decode_gpu_ms", "ms", "as attention_prefill_gpu_ms with PROXIMA_METAL_OP_PROFILE_STEP=3 and 5 tokens");
-const ATTN_DECODE_SHARE: Metric = metric(Stage::Attention, "attention_decode_share", "fraction", "attention_decode_gpu_ms / sum of gpu_ms over every op_profile_kind of the same profiled step");
+const ATTN_DECODE_SHARE: Metric = metric(Stage::Attention, "attention_decode_share", "fraction", "attention_decode_gpu_ms / sum of gpu_ms over every op_profile_kind of the same blocks");
 const FA_PREFILL_PROXY: Metric = metric(Stage::Attention, "fa_off_minus_on_prefill_ms_per_token", "ms/token", "llama proxy, not attention time: warm prefill ms/token with -fa off minus -fa on; the graph also changes KV layout and softmax materialisation, so this bounds attention cost only loosely");
 const FA_DECODE_PROXY: Metric = metric(Stage::Attention, "fa_off_minus_on_decode_ms_per_token", "ms/token", "llama proxy, not attention time: timings.predicted_per_token_ms with -fa off minus -fa on");
 const KV_BYTES_PER_TOKEN: Metric = metric(Stage::Kv, "kv_bytes_per_token", "bytes", "KV bytes per token position across all layers. proxima: mean layer_cache_append_bytes over token_breakdown decode steps. llama: load-log 'KV buffer size' bytes / n_ctx_seq");
@@ -3446,16 +3447,11 @@ struct OpProfile {
 }
 
 fn parse_op_profile(text: &str) -> Option<OpProfile> {
+    let after_warm = text.lines().skip_while(|line| !line.contains(WARM_LINE_KEY)).skip(1);
     let mut profile = OpProfile { attention_ms: 0.0, total_ms: 0.0 };
     let mut lines = 0_usize;
-    // the engine prints the profile once per profiled evaluation (a real log carries two blocks); the first block is one step
-    for line in text.lines().filter(|line| line.starts_with("op_profile step=") || line.contains("op_profile_kind step=")) {
-        if line.starts_with("op_profile step=") {
-            if lines > 0 {
-                break;
-            }
-            continue;
-        }
+    // blocks printed before the warm_at_load line are the load-time warm-up prefill chunks (warm_load.rs:40-44), not the prompt
+    for line in after_warm.filter(|line| line.contains("op_profile_kind step=")) {
         let (Some(kind), Some(gpu_ms)) =
             (field_value(line, "kind="), field_value(line, "gpu_ms=").and_then(|token| token.parse::<f64>().ok()))
         else {
@@ -4814,34 +4810,37 @@ op_profile_kind step=3 kind=cached_attention_merge op_count=35 gpu_ms=0.500 oper
     const UNFUSED_2024: &str = include_str!("fixtures/op_profile_flint_unfused_2024.err");
     const KV_EVENTS: &str = include_str!("fixtures/kv_write_events_flint_device_kv.log");
 
-    fn kind_line(text: &str, kind: &str) -> (usize, f64) {
-        let line = text
-            .lines()
-            .find(|line| line.contains(&format!("kind={kind} ")))
-            .expect("kind present in the first profile block");
-        (
-            field_value(line, "op_count=").and_then(|token| token.parse().ok()).expect("op_count"),
-            field_value(line, "gpu_ms=").and_then(|token| token.parse().ok()).expect("gpu_ms"),
-        )
+    const WARM_LINE: &str = "decode_gbps_baseline warm_model_buffers=true warmed_buffers=1 warmed_rows=510 warm_ms=1.0\n";
+
+    fn after_warm(text: &str) -> String {
+        format!("op_profile step=0 op_count=1 total_gpu_ms=9999.000 operand_bytes=1\n{WARM_LINE}{text}")
+    }
+
+    fn kind_sum(text: &str, kind: &str) -> f64 {
+        text.lines()
+            .filter(|line| line.contains(&format!("kind={kind} ")))
+            .filter_map(|line| field_value(line, "gpu_ms=")?.parse::<f64>().ok())
+            .sum()
     }
 
     #[test]
-    fn real_fused_2024_prefill_profile_reads_the_first_block_only() {
-        let profile = parse_op_profile(FUSED_2024).expect("real flint profile parses");
-        assert!((profile.total_ms - 2678.585).abs() < 0.1, "total {}", profile.total_ms);
-        let (op_count, attention_ms) = kind_line(FUSED_2024, "cached_attention");
-        assert_eq!(op_count, 49);
-        assert!((profile.attention_ms - attention_ms).abs() < 1e-9);
-        assert!((353.0..355.0).contains(&profile.attention_ms), "attention {}", profile.attention_ms);
-        let share = profile.attention_ms / profile.total_ms;
-        assert!((share - 0.13).abs() < 0.01, "share {share}");
+    fn real_fused_2024_prefill_profile_sums_every_block_after_the_warm_line() {
+        let profile = parse_op_profile(&after_warm(FUSED_2024)).expect("real flint profile parses");
+        assert!((profile.total_ms - (2678.585 + 2676.361)).abs() < 1.0, "total {}", profile.total_ms);
+        assert!((profile.attention_ms - kind_sum(FUSED_2024, "cached_attention")).abs() < 1e-9);
+        assert!(profile.attention_ms > 600.0, "attention {}", profile.attention_ms);
     }
 
     #[test]
-    fn real_unfused_2024_prefill_profile_reads_the_first_block_only() {
-        let profile = parse_op_profile(UNFUSED_2024).expect("real unfused profile parses");
-        assert!((profile.total_ms - 12981.844).abs() < 1.0, "total {}", profile.total_ms);
+    fn real_unfused_2024_prefill_profile_sums_every_block_after_the_warm_line() {
+        let profile = parse_op_profile(&after_warm(UNFUSED_2024)).expect("real unfused profile parses");
+        assert!((profile.total_ms - (12981.844 + 12925.762)).abs() < 2.0, "total {}", profile.total_ms);
         assert!(profile.attention_ms > 0.0 && profile.attention_ms < profile.total_ms);
+    }
+
+    #[test]
+    fn a_profile_log_without_the_warm_line_has_no_prompt_blocks() {
+        assert!(parse_op_profile(FUSED_2024).is_none());
     }
 
     #[test]
@@ -4870,7 +4869,7 @@ op_profile_kind step=3 kind=cached_attention_merge op_count=35 gpu_ms=0.500 oper
 
     #[test]
     fn op_profile_counts_every_attention_kind_and_shares_over_the_whole_step() {
-        let profile = parse_op_profile(OP_PROFILE_LINES).expect("op profile lines parse");
+        let profile = parse_op_profile(&after_warm(OP_PROFILE_LINES)).expect("op profile lines parse");
         assert!((profile.attention_ms - 2.0).abs() < 1e-9);
         assert!((profile.total_ms - 8.0).abs() < 1e-9);
         assert!(parse_op_profile("no profile lines here").is_none());
@@ -4894,7 +4893,7 @@ op_profile_kind step=3 kind=cached_attention_merge op_count=35 gpu_ms=0.500 oper
             rss_bytes: parse_rss_bsd(PROX_LOG),
             kv: None,
             attention_prefill: None,
-            attention_decode: parse_op_profile(OP_PROFILE_LINES),
+            attention_decode: parse_op_profile(&after_warm(OP_PROFILE_LINES)),
         };
         let mut sink = RowSink::new(0, "proxima-new", "84", 1.5);
         proxima_rows(&mut sink, &input, false);
