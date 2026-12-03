@@ -38,8 +38,12 @@ checkout's `samples/jfk.wav` (16 kHz mono).
 ```
 
 `MODEL_PATH=.../ggml-large-v3-turbo.bin ./run.sh` runs the large model through
-the same flags. The printed lines are `checkout`, `model`, `audio`, `metal`,
-`transcript`, `mel_ms`, `encode_ms`, `decode_ms`, `log`.
+the same flags. The run repeats `TRIALS` times (default 3) and writes
+`$WHISPER_REF_OUT/results.md`, which starts with the provenance block (date,
+machine, load, commit, rustc) and carries the printed lines: `checkout`,
+`model`, `audio`, `metal`, `transcript`, `mel_ms`, `encode_ms`, `decode_ms` (each
+the median across trials, with the per-trial values on `*_trials` lines) and
+`logs`. It needs `jq`.
 
 ## The f32 oracle
 

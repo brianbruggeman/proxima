@@ -6,16 +6,18 @@
 # Not part of any CI gate -- a measurement harness, run manually.
 set -uo pipefail
 
-GGUF="/Users/brianbruggeman/.lmstudio/models/TheBloke/openchat-3.5-1210-GGUF/openchat-3.5-1210.Q4_K_S.gguf"
-LLAMA_BENCH="/Users/brianbruggeman/repos/others/llama.cpp/build/bin/llama-bench"
-LOG_DIR="/private/tmp/claude-501/-Users-brianbruggeman-repos-slot-0/6e203711-bd50-48cc-9ade-409668bdafdd/scratchpad/splitk-logs"
+# env: SPLITK_GGUF, SPLITK_LLAMA_BENCH, SPLITK_LOG_DIR, and one test binary per
+# arm: SPLITK_BIN_DEFAULT, SPLITK_BIN_4096, SPLITK_BIN_1024, SPLITK_BIN_0 (all required)
+GGUF="${SPLITK_GGUF:?set SPLITK_GGUF to the openchat-3.5 Q4_K_S gguf}"
+LLAMA_BENCH="${SPLITK_LLAMA_BENCH:?set SPLITK_LLAMA_BENCH to the llama-bench binary}"
+LOG_DIR="${SPLITK_LOG_DIR:?set SPLITK_LOG_DIR to a scratch directory for the run logs}"
 mkdir -p "${LOG_DIR}"
 
 declare -A ARM_BIN=(
-  [default]="/Users/brianbruggeman/repos/slot-0/proxima-wt-splitkrows/target-arms/default/release/deps/proxima_model_interop-cde21533ced4e3ef"
-  [splitk-4096]="/Users/brianbruggeman/repos/slot-0/proxima-wt-splitkrows/target-arms/splitk-4096/release/deps/proxima_model_interop-4a2c155b41d76c50"
-  [splitk-1024]="/Users/brianbruggeman/repos/slot-0/proxima-wt-splitkrows/target-arms/splitk-1024/release/deps/proxima_model_interop-4a2c155b41d76c50"
-  [splitk-0]="/Users/brianbruggeman/repos/slot-0/proxima-wt-splitkrows/target-arms/splitk-0/release/deps/proxima_model_interop-4a2c155b41d76c50"
+  [default]="${SPLITK_BIN_DEFAULT:?set SPLITK_BIN_DEFAULT to the default-arm test binary}"
+  [splitk-4096]="${SPLITK_BIN_4096:?set SPLITK_BIN_4096 to the splitk-4096 test binary}"
+  [splitk-1024]="${SPLITK_BIN_1024:?set SPLITK_BIN_1024 to the splitk-1024 test binary}"
+  [splitk-0]="${SPLITK_BIN_0:?set SPLITK_BIN_0 to the splitk-0 test binary}"
 )
 ARM_ORDER=(default splitk-4096 splitk-1024 splitk-0)
 

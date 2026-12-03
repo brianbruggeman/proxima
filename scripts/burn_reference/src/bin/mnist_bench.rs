@@ -26,16 +26,20 @@ use burn::tensor::Tensor;
 
 use burn_reference::mnist::Model;
 
-const MODEL_PATH: &str = "/Users/brianbruggeman/repos/others/burn/examples/onnx-inference/src/model/mnist.onnx";
-const DATASET_DIR: &str = "/Users/brianbruggeman/.cache/burn-dataset/mnist";
+const MODEL_ENV: &str = "PROXIMA_MNIST_ONNX";
+const DATASET_ENV: &str = "PROXIMA_MNIST_DIR";
 const DEFAULT_IMAGE_COUNT: usize = 1000;
 
+fn env_path(name: &str) -> PathBuf {
+    PathBuf::from(std::env::var_os(name).unwrap_or_else(|| panic!("{name} is not set: export it before running this bench")))
+}
+
 fn test_images_path() -> PathBuf {
-    Path::new(DATASET_DIR).join("test/t10k-images-idx3-ubyte")
+    env_path(DATASET_ENV).join("test/t10k-images-idx3-ubyte")
 }
 
 fn test_labels_path() -> PathBuf {
-    Path::new(DATASET_DIR).join("test/t10k-labels-idx1-ubyte")
+    env_path(DATASET_ENV).join("test/t10k-labels-idx1-ubyte")
 }
 
 fn idx_header(bytes: &[u8]) -> (usize, Vec<usize>) {
@@ -87,8 +91,9 @@ fn main() {
     let image_count = args().nth(1).and_then(|value| value.parse::<usize>().ok()).unwrap_or(DEFAULT_IMAGE_COUNT);
     let round_count = args().nth(2).and_then(|value| value.parse::<usize>().ok()).unwrap_or(5);
 
-    assert!(Path::new(MODEL_PATH).exists(), "expected mnist.onnx at {MODEL_PATH}");
-    assert!(test_images_path().exists() && test_labels_path().exists(), "expected t10k idx dataset under {DATASET_DIR}");
+    let model_path = env_path(MODEL_ENV);
+    assert!(model_path.exists(), "expected mnist.onnx at {model_path:?} (from {MODEL_ENV})");
+    assert!(test_images_path().exists() && test_labels_path().exists(), "expected t10k idx dataset under {DATASET_ENV}");
 
     let device = <Backend as burn::tensor::backend::Backend>::Device::default();
     let model: Model<Backend> = Model::default();

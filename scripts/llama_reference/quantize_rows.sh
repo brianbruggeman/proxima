@@ -4,7 +4,7 @@
 # harness is built with -ffp-contract=on (clang's default, as the existing fixtures); the quantizer is the prebuilt libggml-base.
 set -eu
 repo=$(cd "$(dirname "$0")/../.." && pwd)
-llama=${LLAMA_CPP:-/Users/brianbruggeman/repos/others/llama.cpp}
+llama=${LLAMA_CPP:?set LLAMA_CPP to the llama.cpp checkout}
 build=${GGML_BUILD:-${XDG_CACHE_HOME:-$HOME/.cache}/proxima/llama-ggml-build/bin}
 out=$repo/proxima-model-interop/tests/fixtures/llama_quantize
 tmp=$(mktemp -d)

@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-REPO_ROOT="/Users/brianbruggeman/repos/slot-0/proxima-wt-seal"
-SLOT_ZERO_ROOT="/Users/brianbruggeman/repos/slot-0"
-PROXIMA_MAIN_ROOT="/Users/brianbruggeman/repos/slot-0/proxima"
+REPO_ROOT="${SEALED_PASS_REPO_ROOT:?set SEALED_PASS_REPO_ROOT to the sealing worktree}"
+SLOT_ZERO_ROOT="${SEALED_PASS_SLOT_ZERO_ROOT:?set SEALED_PASS_SLOT_ZERO_ROOT to the directory holding the proxima worktrees}"
+PROXIMA_MAIN_ROOT="${SEALED_PASS_PROXIMA_MAIN_ROOT:?set SEALED_PASS_PROXIMA_MAIN_ROOT to the main proxima checkout}"
 
 LOAD_ONE_MINUTE_THRESHOLD="${SEALED_PASS_LOAD_THRESHOLD:-5.0}"
 QUIET_BOX_WAIT_TIMEOUT_SECONDS="${SEALED_PASS_WAIT_TIMEOUT_SECONDS:-600}"
@@ -16,8 +16,8 @@ BUILDER_EXECUTABLE_NAMES='cargo|rustc|cc|clang|ld'
 # as a builder even if a future name collision slips past -x.
 PERSISTENT_DAEMON_NAMES='cdb-daemon|sccache|rust-analyzer'
 
-LLAMA_BENCH_BINARY="/Users/brianbruggeman/repos/others/llama.cpp/build/bin/llama-bench"
-OPENCHAT_GGUF_MODEL="/Users/brianbruggeman/.lmstudio/models/TheBloke/openchat-3.5-1210-GGUF/openchat-3.5-1210.Q4_K_S.gguf"
+LLAMA_BENCH_BINARY="${SEALED_PASS_LLAMA_BENCH:?set SEALED_PASS_LLAMA_BENCH to the llama-bench binary}"
+OPENCHAT_GGUF_MODEL="${SEALED_PASS_OPENCHAT_GGUF:?set SEALED_PASS_OPENCHAT_GGUF to the openchat-3.5 Q4_K_S gguf}"
 
 ORCH2_WORKTREE="$SLOT_ZERO_ROOT/proxima-wt-orch2"
 NANOFIX_WORKTREE="$SLOT_ZERO_ROOT/proxima-wt-nanofix"

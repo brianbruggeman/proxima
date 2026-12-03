@@ -2,8 +2,8 @@
 # regenerates proxima-numeric/tests/fixtures/llama_dequant from llama.cpp's own quantize + to_float
 set -eu
 repo=$(cd "$(dirname "$0")/../.." && pwd)
-llama=${LLAMA_CPP:-/Users/brianbruggeman/repos/others/llama.cpp}
-model=${MODEL:-/Users/brianbruggeman/models/granite-4.0-350m/granite-4.0-350m-bf16.gguf}
+llama=${LLAMA_CPP:?set LLAMA_CPP to the llama.cpp checkout}
+model=${MODEL:?set MODEL to the granite-4.0-350m bf16 gguf}
 build=${BUILD_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/proxima/llama-ggml-build}
 out=$repo/proxima-numeric/tests/fixtures/llama_dequant
 tmp=$(mktemp -d)
