@@ -4,6 +4,222 @@ Counterpart: `proxima-telemetry` (`#[proxima::instrument]`, the `info!`/`debug!`
 
 Status: no fresh run is recorded. 26 bench files in `proxima-telemetry/benches/` plus a root-crate copy of `bench_e2e_composition` carry an incumbent arm (Measured lists each). Several incumbent arms are not the incumbent's real pipeline; the Measured table says which.
 
+## Use it
+
+Five jobs people use tracing and OpenTelemetry for: wrap a function in a span, emit log events, record metrics, install a subscriber so something prints, and export to console, file and a collector. Each job shows the incumbent's idiomatic code, then proxima's, then what to know before swapping.
+
+How to read the blocks. Proxima blocks are copied from the cited lines of files compiled in this repo; leading indentation and `//!` markers are stripped and `// ...` marks lines left out, nothing else is changed. tracing, tracing-subscriber and opentelemetry blocks are the crates' own doc-comment examples in the locked registry copies (`tracing-0.1.44`, `tracing-subscriber-0.3.23`, `opentelemetry-0.32.0`; versions at the top of this page), with the `//!` markers stripped. No cargo ran for this page, so none of the commands below was run here; each is the command the file documents, or its `[[example]]` `required-features` entry.
+
+Two incumbents the job list implies are not in `./Cargo.lock`: `tracing-opentelemetry` and `opentelemetry-otlp` (`grep -n 'name = "tracing-opentelemetry"\|name = "opentelemetry-otlp"' ./Cargo.lock` returns no line). There is no locked source to cite for the `tracing-opentelemetry` layer or for an OTLP exporter setup, so the exporter job below shows proxima's side only.
+
+### Wrap a function in a span
+
+tracing: `#[instrument]` opens a span named after the function and records the arguments as fields.
+
+```rust
+use tracing::{Level, event, instrument};
+
+#[instrument]
+pub fn my_function(my_arg: usize) {
+    // This event will be recorded inside a span named `my_function` with the
+    // field `my_arg`.
+    event!(Level::INFO, "inside my_function!");
+    // ...
+}
+```
+
+Source: `instrument` (`tracing-0.1.44/src/lib.rs:161-169`).
+
+proxima: the same attribute spelling, `#[proxima::instrument]`. One attribute yields the span, and the log and metric pillars ride the same recorder. It is re-exported from `proxima-macros` (`src/lib.rs:331`). The smallest compiled use is the `hello` handler:
+
+```rust
+#[proxima::instrument]
+async fn hello(_request: Request<Bytes>) -> Result<Response<Bytes>, ProximaError> {
+```
+
+Source: `hello` (`examples/hello/main.rs:39-41`). Run: `cargo run --example hello --features http1-native`.
+
+The span-metric-log trio is shown by the `instrument` example, which names the recorder explicitly instead of looking it up ambiently:
+
+```rust
+#[proxima::telemetry::instrument(name = "load_user", recorder = rec)]
+fn load_user(rec: &Recorder, user_id: u64) -> u64 {
+    // ...
+    rec.log()
+        .message("loaded user record")
+        .tag("user_id", user_id)
+        .emit();
+    user_id * 2
+}
+```
+
+Source: `load_user` (`examples/instrument/main.rs:36-48`). Run: `cargo run --example instrument --features instrument-metrics` (`examples/instrument/main.rs:19`; `required-features` are `macros` and `instrument-metrics`, `./Cargo.toml:1700`).
+
+What proxima adds or lacks for this job:
+
+- Adds: a span's duration is folded into a per-name histogram, but only when a consumer has asked for span metrics. The example proves both sides of that gate, metric count 0 and 1 on the identical function (`examples/instrument/main.rs:11-17`). The metric is opt-in at build time through `instrument-metrics`, not automatic.
+
+### Emit log events
+
+tracing: `debug!`, `warn!` and friends take `name = value` fields and a message.
+
+```rust
+debug!(excitement = "yay!", "hello! I'm gonna shave a yak.");
+if yak == 3 {
+    warn!("could not locate yak!");
+```
+
+Source: `debug` (`tracing-0.1.44/src/lib.rs:498-500`).
+
+proxima: the same five macros, `trace!`, `debug!`, `info!`, `warn!`, `error!`, from `proxima::telemetry`, with `%value` for `Display` and `?value` for `Debug`. A runtime level filter, the same grammar as `RUST_LOG`, gates each callsite before it reaches the recorder:
+
+```rust
+trace!(%peer, "per-datagram noise nobody asked for");
+debug!(handle = 7u64, %peer, "worker picked up job");
+info!(route = "checkout", jobs_processed = 42u64, "batch complete");
+warn!(?err, attempt, "retrying after transient failure");
+error!(reason = "max_retries_exceeded", "job abandoned");
+```
+
+Source: `trace` (`examples/logs/main.rs:86-90`). Run: `cargo run --example logs` (`examples/logs/main.rs:28`; `required-features` is `macros`, `./Cargo.toml:1584`).
+
+What proxima adds or lacks for this job:
+
+- Adds: a log is a record on a `Recorder` and the sink is a pipe, so one log fans out to console and file with a per-sink level filter (`examples/logs/main.rs:13-18`).
+- Lacks: `tracing`'s `event!(Level::INFO, ..)` generic form is not shown in any example on this page; the five level macros are. `grep -n 'event!' examples/logs/main.rs examples/instrument/main.rs examples/init_telemetry.rs` finds nothing.
+
+### Record metrics
+
+OpenTelemetry: get a meter from a provider, build an instrument, add a measurement with attributes.
+
+```rust
+use opentelemetry::{global, KeyValue};
+
+// Get a meter from a provider.
+let meter = global::meter("my_service");
+
+// Create an instrument (in this case, a Counter).
+let counter = meter.u64_counter("request.count").build();
+
+// Record a measurement by passing the value and a set of attributes.
+counter.add(1, &[KeyValue::new("http.client_ip", "83.164.160.102")]);
+```
+
+Source: `meter` (`opentelemetry-0.32.0/src/lib.rs:116-125`).
+
+proxima: instruments are `static` values and `counter!`, `gauge!`, `histogram!` fold into them.
+
+```rust
+static REQUESTS_TOTAL: Counter = Counter::new("requests_total");
+static QUEUE_DEPTH: Gauge = Gauge::new("queue_depth");
+static REQUEST_LATENCY_MS: Histogram<f64> = Histogram::new("request_latency_ms");
+```
+
+```rust
+counter!(REQUESTS_TOTAL, 1);
+gauge!(QUEUE_DEPTH, queue_depth_after);
+```
+
+Source: `REQUESTS_TOTAL` (`examples/metrics/main.rs:13-15`) and `counter` (`examples/metrics/main.rs:21-22`). Run: `cargo run --example metrics` (`examples/metrics/main.rs:8`; `required-features` is `histogram`, `./Cargo.toml:1798`).
+
+The static macros only update the local accumulator, which you read back; they do not reach an exporter. `counter!(INSTRUMENT, delta)` expands to `$instrument.add($value, &[])` (`proxima-telemetry/src/metric/mod.rs:37-39`). The forms that mirror into a recorder are `counter!(INSTRUMENT, delta, recorder = rec)` (`proxima-telemetry/src/metric/mod.rs:40-44`) and the recorder-scoped instruments, which `drain()` routes through the exporters:
+
+```rust
+recorder.counter("requests_total").add(3, &[]);
+recorder.gauge("queue_depth").set_u64(7, &[]);
+```
+
+Source: `recorder` (`examples/export/main.rs:115-116`). Run: see the exporters job below.
+
+What proxima adds or lacks for this job:
+
+- Adds: `Counter`, `Gauge` and `UpDownCounter` are always built; `Histogram` needs the `histogram` feature (`proxima-telemetry/src/metric/mod.rs:5-6,15-18`).
+- Lacks: callback (observable) instruments. The OpenTelemetry example registers an `ObservableCounter` with a callback (`opentelemetry-0.32.0/src/lib.rs:127-135`); the instrument set on the proxima side (`proxima-telemetry/src/metric/mod.rs:12-18`) is `Counter`, `Gauge`, `UpDownCounter` and `Histogram`, and `grep -rli observable proxima-telemetry/src` lists only `recorder/mod.rs` and `metric/instrument_config.rs`, whose hits are not an instrument type.
+- Doc drift: the comment in `examples/export/main.rs:110-114` says the ambient macros back onto a registry stub in `proxima-telemetry/src/metric/registry.rs`. That file does not exist (`ls proxima-telemetry/src/metric` lists `counter.rs`, `exemplar.rs`, `gauge.rs`, `histogram.rs`, `instrument_config.rs`, `mod.rs`, `sample.rs`, `updown.rs`). The behavior the comment describes matches the macro at `proxima-telemetry/src/metric/mod.rs:37-39`; the file name is stale.
+
+### Install a subscriber so something prints
+
+tracing: `tracing_subscriber::fmt::init()` installs a console subscriber that honors `RUST_LOG`.
+
+```rust
+use tracing_subscriber;
+
+tracing_subscriber::fmt::init();
+```
+
+Source: `init` (`tracing-subscriber-0.3.23/src/fmt/mod.rs:25-27`).
+
+proxima: `proxima::init_telemetry()` is the one call. Zero required arguments and zero required features: console output, `RUST_LOG` honored, the ambient recorder registered and the background drain running.
+
+```rust
+proxima::init_telemetry().expect("install console telemetry");
+
+proxima_telemetry::info!("service starting");
+proxima_telemetry::error!("this always shows, even with RUST_LOG unset (default floor)");
+```
+
+Source: `init_telemetry` (`examples/init_telemetry.rs:15-18`). Run: `RUST_LOG=info cargo run --example init_telemetry` (`examples/init_telemetry.rs:12`). `init_telemetry` and `init_telemetry_with` are re-exported at `src/lib.rs:508`.
+
+With `--features tracing-init`, `tracing::` events from other crates are also bridged into the same recorder, so a dependency that logs through `tracing` shows up next to proxima's own events (`examples/init_telemetry.rs:8-10,20-21`; the feature is `tracing-subscriber` plus `proxima-telemetry/tracing-init`, `./Cargo.toml:561`). That bridge is the closest thing to a `tracing-opentelemetry` layer in this tree: it moves `tracing` events into proxima's recorder, not into an OpenTelemetry SDK.
+
+### Export to console, file and a collector
+
+Console and file are in-process sinks that cost nothing. OTLP is added to them, never substituted for them: a collector that is down or an endpoint that is wrong would otherwise drop every record with it (`examples/export/main.rs:10-16`). The sink is a pipe, `Pipe<In = TelemetryRecord, Out = ()>`, and `fan_exporters` fans one stream to N of them (`examples/export/main.rs:3-8`).
+
+```rust
+let console_handle =
+    into_telemetry_handle(FormatterPipe::new(std::io::stdout(), LogFormat::Human));
+let file_handle = into_telemetry_handle(FormatterPipe::new(
+    File::create(&file_path).expect("create file sink"),
+    LogFormat::Human,
+));
+#[cfg_attr(not(feature = "otlp-http"), allow(unused_mut))]
+let mut sinks: Vec<TelemetryPipeHandle> = vec![console_handle, file_handle];
+```
+
+With the `otlp-http` feature the third sink is added to the same vector:
+
+```rust
+#[cfg(feature = "otlp-http")]
+let otlp_pipe = Arc::new(OtlpHttpPipe::new("http://otel-collector.internal:4318"));
+#[cfg(feature = "otlp-http")]
+sinks.push(Arc::clone(&otlp_pipe) as TelemetryPipeHandle);
+```
+
+```rust
+let fanned = fan_exporters(sinks);
+```
+
+```rust
+let recorder = Recorder::builder()
+    .export(Exporter::pipe(fanned))
+    .expect("fanned exporter composes")
+    .core_count(1)
+    .start()
+    .expect("recorder starts");
+```
+
+Source: `console_handle` (`examples/export/main.rs:45-52`), `otlp_pipe` (`examples/export/main.rs:62-64`), `fanned` (`examples/export/main.rs:73`) and `recorder` (`examples/export/main.rs:79-84`). Run: `cargo run --example export --features "otlp-http,tracing-init"` (`required-features` are `otlp-http` and `tracing-init`, `./Cargo.toml:1777`).
+
+For a single sink the builders are one-liners on `Exporter`: `stdout()` (`proxima-telemetry/src/export.rs:184`), `stderr()` (`:190`), `std()` for trace/debug/info to stdout and warn/error to stderr (`:197`), `file(path)` (`:203`), `file_rotating(path, max_bytes, max_files)` (`:211`), `writer(w)` (`:220`) and `pipe(handle)` for any custom sink or OTLP client (`:229`). In use:
+
+```rust
+let recorder = Recorder::builder()
+    .export(Exporter::stdout())
+    .expect("stdout exporter composes")
+    .core_count(1)
+    .install()
+    .expect("recorder installs as the process default");
+```
+
+Source: `recorder` (`examples/logs/main.rs:74-79`). Run: `cargo run --example logs`. `Exporter::file(path)` has no compiled example in the default-feature examples; the compiled uses are in `proxima-model-interop`, where the recorder is built with `.export(Exporter::file(path))` (`proxima-model-interop/examples/prefill_queueing.rs:61`; `required-features` are `std`, `metal`, `instrument`, `proxima-model-interop/Cargo.toml:669`).
+
+What proxima adds or lacks for this job:
+
+- Adds: console, file and OTLP are one fan-out, and a per-sink level filter is a pipe in front of the sink (`examples/logs/main.rs:102-109`). A file that rolls by size is `Exporter::file_rotating` (`proxima-telemetry/src/export.rs:211`).
+- Lacks: an OTLP network client inside the telemetry crate. OTLP is encode-only: proto encode plus gRPC and HTTP framing; it never opens a socket, and a real deployment hangs an HTTP client off the codec's downstream slot (`examples/export/main.rs:54-58`). The collector POST needs a client you wire; `proxima::otlp::OtlpClient` is the one the example names.
+- Doc drift: the example's header says `cargo run --example export` runs without features (`examples/export/main.rs:18`), but its `[[example]]` entry requires `otlp-http` and `tracing-init` (`./Cargo.toml:1777`), so the plain command skips the example. Use the command with both features.
+
 ## Answer table
 
 | question | proxima | incumbent |
