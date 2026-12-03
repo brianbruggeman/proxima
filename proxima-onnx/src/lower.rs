@@ -549,6 +549,7 @@ pub const SUPPORTED_OPS: &[&str] = &[
     "Shrink",
     "PRelu",
     "Clip",
+    "ReduceL1",
 ];
 
 fn lower_node(
@@ -638,6 +639,7 @@ fn lower_node(
         "Shrink" => extra::lower_shrink(program, values, node),
         "PRelu" => extra::lower_prelu(program, values, node),
         "Clip" => extra::lower_clip(program, values, node),
+        "ReduceL1" => extra::lower_reduce_l1(program, values, fold, node),
         other => Err(LowerError::UnsupportedOp {
             name: node.name.to_string(),
             op_type: other.to_string(),

@@ -889,3 +889,103 @@ fn onnx_lower_extra_clip_rejects_a_non_finite_attribute_bound() {
         "{outcome:?}"
     );
 }
+
+// macros keep the element type inferred from float_tensor and run, never spelled
+macro_rules! reduce {
+    ($op_type:expr, $attribute:expr, $axes:expr, $shape:expr, $data:expr) => {{
+        let axes: Option<&[i64]> = $axes;
+        let mut initializer = vec![float_tensor("x", $shape, $data)];
+        let mut inputs = vec!["x"];
+        if let Some(axes) = axes {
+            initializer.push(int64_tensor("axes", axes));
+            inputs.push("axes");
+        }
+        run(vec![node($op_type, &inputs, "y", $attribute)], initializer)
+    }};
+}
+
+macro_rules! reduce_example {
+    ($op_type:expr, $attribute:expr, $axes:expr) => {
+        reduce!(
+            $op_type,
+            $attribute,
+            $axes,
+            &[3, 2, 2],
+            &[
+                1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0, 11.0, 12.0
+            ]
+        )
+    };
+}
+
+fn assert_rejected<T: core::fmt::Debug>(
+    outcome: &Result<(T, Vec<u64>), LowerError>,
+    op_type: &str,
+    reason: &str,
+) {
+    assert!(
+        matches!(outcome, Err(LowerError::UnsupportedShape { op_type: found, reason: text, .. }) if found == op_type && text.contains(reason)),
+        "{outcome:?}"
+    );
+}
+
+// node test test_reduce_l1_do_not_keepdims_example: axes = [2], keepdims = 0
+#[test]
+fn onnx_lower_extra_reduce_l1_do_not_keepdims() {
+    let (actual, shape) =
+        reduce_example!("ReduceL1", vec![int_attribute("keepdims", 0)], Some(&[2]))
+            .expect("lower ReduceL1");
+
+    assert_close!("ReduceL1", actual, [3.0, 7.0, 11.0, 15.0, 19.0, 23.0]);
+    assert_eq!(shape, vec![3, 2]);
+}
+
+// node test test_reduce_l1_negative_axes_keep_dims_example: axes = [-1], keepdims = 1 (default)
+#[test]
+fn onnx_lower_extra_reduce_l1_negative_axis_keepdims() {
+    let (actual, _) = reduce_example!("ReduceL1", Vec::new(), Some(&[-1])).expect("lower ReduceL1");
+
+    assert_close!("ReduceL1", actual, [3.0, 7.0, 11.0, 15.0, 19.0, 23.0]);
+}
+
+// node test test_reduce_l1_default_axes_keepdims_example: an empty axes input reduces every axis
+#[test]
+fn onnx_lower_extra_reduce_l1_empty_axes_input_reduces_every_axis() {
+    let (actual, _) = reduce_example!("ReduceL1", Vec::new(), Some(&[])).expect("lower ReduceL1");
+
+    assert_close!("ReduceL1", actual, [78.0]);
+}
+
+// opset < 18 form: axes attribute, |x| summed over the middle axis
+#[test]
+fn onnx_lower_extra_reduce_l1_axes_attribute() {
+    let attribute = vec![ints_attribute("axes", &[1]), int_attribute("keepdims", 0)];
+    let (actual, _) = reduce_example!("ReduceL1", attribute, None).expect("lower ReduceL1");
+
+    assert_close!("ReduceL1", actual, [4.0, 6.0, 12.0, 14.0, 20.0, 22.0]);
+}
+
+// Operators.md noop_with_empty_axes: the reduction is the identity, the abs step remains
+#[test]
+fn onnx_lower_extra_reduce_l1_noop_with_empty_axes_is_abs() {
+    let attribute = vec![int_attribute("noop_with_empty_axes", 1)];
+    let (actual, shape) =
+        reduce!("ReduceL1", attribute, None, &[3], &[-2.0, 3.0, -0.5]).expect("lower ReduceL1");
+
+    assert_close!("ReduceL1", actual, [2.0, 3.0, 0.5]);
+    assert_eq!(shape, vec![3]);
+}
+
+#[test]
+fn onnx_lower_extra_reduce_rejects_an_axis_out_of_range() {
+    let outcome = reduce_example!("ReduceL1", Vec::new(), Some(&[3]));
+
+    assert_rejected(&outcome, "ReduceL1", "axis 3");
+}
+
+#[test]
+fn onnx_lower_extra_reduce_rejects_an_empty_set() {
+    let outcome = reduce!("ReduceL1", Vec::new(), Some(&[1]), &[2, 0, 4], &[]);
+
+    assert_rejected(&outcome, "ReduceL1", "zero-extent");
+}

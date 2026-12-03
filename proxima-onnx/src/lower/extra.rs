@@ -3,8 +3,8 @@
 //! [`lower_node`](super) arms lack, plus the eight pointwise activations
 //! `Abs`, `Celu`, `Elu`, `HardSigmoid`, `HardSwish`, `LeakyRelu`, `Mish` and
 //! `Swish`, and `SwiGLU`, `Selu`, `Softplus`, `Softsign`, `ThresholdedRelu`,
-//! `Shrink`, `PRelu` and `Clip`. Each is a composition of the same
-//! closed vocabulary the parent module teaches -- `Elementwise`, `Reduce`,
+//! `Shrink`, `PRelu` and `Clip`, and the reductions `ReduceL1`. Each is a
+//! composition of the same closed vocabulary the parent module teaches -- `Elementwise`, `Reduce`,
 //! `Constant` over [`ScalarOp`] bodies and [`IndexMap`] addressing -- so no
 //! new `Op` form or `ScalarOp` is introduced (see [`crate`]'s scope note).
 //!
@@ -963,5 +963,160 @@ pub(super) fn lower_clip(
         result = clamp_by(program, ScalarOp::Minimum, result, bound, rank);
     }
     bind_pointwise(values, node, input, result);
+    Ok(())
+}
+
+/// The axes a `Reduce*` node reduces, resolved once for the whole family:
+/// `axes` from the second input (opset 18) or the attribute (earlier),
+/// negatives wrapped, an empty set meaning every axis unless
+/// `noop_with_empty_axes` is set, in which case `axes` stays empty and
+/// [`reduce_over`] passes its source through. `kept` is the complement, the
+/// axes the physical [`Op::Reduce`] keeps, exactly [`super::lower_reduce`]'s.
+struct ReducePlan {
+    input: Value,
+    axes: Vec<usize>,
+    kept: Vec<u16>,
+    keepdims: bool,
+}
+
+fn reduce_axes(node: &NodeProto<'_>, fold: &FoldState) -> Result<Vec<i64>, LowerError> {
+    if optional_input(node, 1).is_some() {
+        return constant_operand(node, fold, 1);
+    }
+    Ok(attr_ints(node, "axes")
+        .map(<[i64]>::to_vec)
+        .unwrap_or_default())
+}
+
+fn reduce_plan(
+    values: &alloc::collections::BTreeMap<String, Value>,
+    fold: &FoldState,
+    node: &NodeProto<'_>,
+) -> Result<ReducePlan, LowerError> {
+    let input = lookup(values, node, 0)?.clone();
+    if input.view.is_some() {
+        return Err(reject(
+            node,
+            alloc::format!(
+                "{} of a value carrying a virtual (Unsqueeze-inserted) axis view is not lowered",
+                node.op_type
+            ),
+        ));
+    }
+    let rank = input.shape.len();
+    let mut axes: Vec<usize> = reduce_axes(node, fold)?
+        .iter()
+        .map(|&axis| normalized_axis(node, axis, rank))
+        .collect::<Result<_, _>>()?;
+    axes.sort_unstable();
+    axes.dedup();
+    if axes.is_empty() && attr_int(node, "noop_with_empty_axes").unwrap_or(0) == 0 {
+        axes = (0..rank).collect();
+    }
+    if let Some(&axis) = axes.iter().find(|&&axis| input.shape[axis] == 0) {
+        return Err(reject(
+            node,
+            alloc::format!(
+                "{} over the zero-extent axis {axis} (an empty set) is not lowered",
+                node.op_type
+            ),
+        ));
+    }
+    let kept = (0..rank as u16)
+        .filter(|axis| !axes.contains(&(*axis as usize)))
+        .collect();
+    let keepdims = attr_int(node, "keepdims").unwrap_or(1) != 0;
+    Ok(ReducePlan {
+        input,
+        axes,
+        kept,
+        keepdims,
+    })
+}
+
+fn reduce_over(
+    program: &mut Vec<Op>,
+    plan: &ReducePlan,
+    body: ScalarOp,
+    init: ReduceInit,
+    source: NodeId,
+) -> NodeId {
+    if plan.axes.is_empty() {
+        return source;
+    }
+    let rank = plan.input.shape.len();
+    build_reduce(
+        program,
+        body,
+        init,
+        source,
+        identity_pattern(rank),
+        projection(rank as u16, &plan.kept),
+        None,
+    )
+}
+
+/// Binds a reduction's result. `keepdims = 0` binds the kept-axes shape;
+/// `keepdims = 1` reinserts the reduced axes as virtual size-1 axes through
+/// [`Value::view`], the aliasing [`super::lower_reduce_mean`] uses, so the
+/// physical node (and a graph output reading it directly) keeps the pruned
+/// shape.
+fn bind_reduced(
+    values: &mut alloc::collections::BTreeMap<String, Value>,
+    node: &NodeProto<'_>,
+    plan: &ReducePlan,
+    result: NodeId,
+) {
+    let kept_shape: Vec<u64> = plan
+        .kept
+        .iter()
+        .map(|&axis| plan.input.shape[axis as usize])
+        .collect();
+    if plan.axes.is_empty() || !plan.keepdims {
+        bind_output(values, node, 0, result, kept_shape);
+        return;
+    }
+    let mut kept_index = 0u16;
+    let (shape, view): (Vec<u64>, Vec<Option<u16>>) = plan
+        .input
+        .shape
+        .iter()
+        .enumerate()
+        .map(|(axis, &extent)| {
+            if plan.axes.contains(&axis) {
+                return (1, None);
+            }
+            kept_index += 1;
+            (extent, Some(kept_index - 1))
+        })
+        .unzip();
+    bind_value(
+        values,
+        node,
+        Value {
+            node: result,
+            shape,
+            view: Some(view),
+            flatten_source: None,
+        },
+    );
+}
+
+/// `ReduceL1(data, axes?; keepdims = 1, noop_with_empty_axes = 0)`:
+/// `ReduceSum(abs(x))`, `abs` being [`lower_abs`]'s `max(x, -x)` at the
+/// input's rank and the sum the same `Reduce(+)` [`super::lower_reduce`]
+/// builds. With an empty axes set and `noop_with_empty_axes` the reduction
+/// is the identity and the result is `abs(x)`, as Operators.md states.
+pub(super) fn lower_reduce_l1(
+    program: &mut Vec<Op>,
+    values: &mut alloc::collections::BTreeMap<String, Value>,
+    fold: &FoldState,
+    node: &NodeProto<'_>,
+) -> Result<(), LowerError> {
+    let plan = reduce_plan(values, fold, node)?;
+    let rank = plan.input.shape.len();
+    let magnitude = absolute_of(program, plan.input.node, rank);
+    let total = reduce_over(program, &plan, ScalarOp::Add, ReduceInit::Zero, magnitude);
+    bind_reduced(values, node, &plan, total);
     Ok(())
 }
