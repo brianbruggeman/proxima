@@ -14182,15 +14182,20 @@ fn refused_packed_matvecs(
 
 #[cfg(feature = "metal")]
 #[test]
-fn lower_refuses_a_packed_matvec_whose_reduce_dims_do_not_fold_contiguously() {
+fn a_packed_matvec_whose_reduce_dims_do_not_fold_contiguously_declines_to_the_cooperative_kernel() {
+    // PROXNUM-775 FIX-36: the cooperative kernel serves these ops with CPU parity, so the
+    // decline writes no packed_row_refusal (qwen35 sequence tail projection, node 21).
     let fixture = two_reduce_dim_permuted_weight_op(8, 64, 4);
-    let expected = PackedRowBlockRejection::ReduceDimsNotContiguous {
-        reduce_dims: Vec::new(),
-    };
-    let refused = refused_packed_matvecs(&fixture, 0, &EmitKnobs::default(), &expected);
+    let declined = declines_without_a_refusal(
+        &fixture,
+        |_| EmitKnobs::default(),
+        &PackedRowBlockRejection::ReduceDimsNotContiguous {
+            reduce_dims: Vec::new(),
+        },
+    );
     assert!(
-        refused > 0,
-        "no codec was refused for non-contiguous reduce dims"
+        declined > 0,
+        "no codec declined for non-contiguous reduce dims"
     );
 }
 
@@ -14307,22 +14312,20 @@ fn lower_writes_no_refusal_when_a_tiled_lane_run_or_staged_form_serves_the_op() 
             EmitKnobs::default(),
         ),
     ];
-    let mut refused = 0;
+    let mut checked = 0;
     for (name, fixture, policy, knobs) in &fixtures {
         let weight_node = fixture.operands()[0].0;
         for codec in Codec::every() {
             let bound = reading_packed(fixture.clone(), weight_node, codec);
             let lowered_op = lowered(&bound, *policy, knobs);
-            if lowered_op.packed_row_refusal.is_some() {
-                assert!(
-                    !served_by_another_form(&lowered_op),
-                    "{name} {codec:?}: refused an op another form serves"
-                );
-                refused += 1;
-            }
+            assert_eq!(
+                lowered_op.packed_row_refusal, None,
+                "{name} {codec:?}: refused an op the cooperative kernel or another form serves"
+            );
+            checked += 1;
         }
     }
-    assert!(refused > 0, "no op was refused, so the guard is vacuous");
+    assert!(checked > 0, "no fixture was lowered");
 }
 
 #[cfg(feature = "metal")]

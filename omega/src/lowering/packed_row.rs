@@ -140,20 +140,18 @@ pub enum PackedRowBlockRejection {
 
 impl PackedRowBlockRejection {
     /// The missing fit when this reason is one the row-blocked body refuses outright: `Some` for
-    /// the two reasons that name a shape the op lacks and the row-blocked body requires, `None`
-    /// for the fourteen that leave the cooperative kernel correct. Of those, a ragged extent, a
-    /// multi-row body, an unrendered block body, an unrendered level body and a codec outside the
-    /// row-blocked table stay declines until a row-blocked body exists for their shapes. Exhaustive, so a new gate must pick a side.
+    /// the one reason naming a shape the op lacks and the row-blocked body requires, `None` for
+    /// the fifteen that leave the cooperative kernel correct (reduce dims that do not fold
+    /// contiguously among them: it serves them with CPU parity, PROXNUM-775 FIX-36). Those stay
+    /// declines until a row-blocked body exists for their shapes. Exhaustive, so a new gate must pick a side.
     #[must_use]
     pub(crate) const fn refusal(&self) -> Option<&'static str> {
         match self {
-            Self::ReduceDimsNotContiguous { .. } => {
-                Some("reduce dims that fold as one contiguous run in both operands")
-            }
             Self::NonUnitWeightStride { .. } => {
                 Some("a weight whose innermost reduce dim has stride 1")
             }
-            Self::LevelBodyNotRendered
+            Self::ReduceDimsNotContiguous { .. }
+            | Self::LevelBodyNotRendered
             | Self::NotKQuantCodec
             | Self::ExtentNotBlockMultiple { .. }
             | Self::MultiRowBodyMissing
