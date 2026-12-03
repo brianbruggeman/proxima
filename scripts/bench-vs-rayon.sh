@@ -16,7 +16,7 @@ cd "$crate_dir"
 platform="$(detect_platform)"
 
 FEATURES="http1,http2,tcp,tls,runtime-tokio,runtime-prime-full,runtime-prime-bgpool-rayon,runtime-prime-bgpool-par,runtime-prime-bgpool-async,rayon"
-CRITERION_DIR="target/criterion"
+CRITERION_DIR="${CARGO_TARGET_DIR:-target}/criterion"
 LOGS_DIR="/tmp/bench-vs-rayon-logs"
 mkdir -p "$LOGS_DIR"
 

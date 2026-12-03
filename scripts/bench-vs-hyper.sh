@@ -40,7 +40,7 @@ cd "$crate_dir"
 PLATFORM="$(detect_platform)"
 
 RESULTS="benches/RESULTS_bench-vs-hyper_${PLATFORM}.md"
-CRITERION_DIR="target/criterion"
+CRITERION_DIR="${CARGO_TARGET_DIR:-target}/criterion"
 LOGS_DIR="/tmp/bench-vs-hyper-logs"
 mkdir -p "$LOGS_DIR"
 

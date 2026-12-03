@@ -34,7 +34,7 @@ TRIALS="${TRIALS:-1}"
 # swallowed that -- the bench had never actually run.
 FEATURES="http1,http2,tcp,runtime-tokio,runtime-prime-full,tls,http-hyper"
 RESULTS="benches/RESULTS_bench-vs-pingora_${PLATFORM}.md"
-CRITERION_DIR="target/criterion"
+CRITERION_DIR="${CARGO_TARGET_DIR:-target}/criterion"
 LOGS_DIR="/tmp/bench-vs-pingora-logs"
 mkdir -p "$LOGS_DIR"
 

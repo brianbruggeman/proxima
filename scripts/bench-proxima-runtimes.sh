@@ -55,7 +55,7 @@ run_bench_logged "h3_runtime_swap" "${LOGS_DIR}/h3_runtime_swap.log" \
 #       the directory layout), update CRITERION_DIR and the group/arm paths.
 # ---------------------------------------------------------------------------
 
-CRITERION_DIR="target/criterion"
+CRITERION_DIR="${CARGO_TARGET_DIR:-target}/criterion"
 
 read_mean_fmt() {
     local group="$1"

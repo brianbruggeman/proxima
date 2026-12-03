@@ -19,7 +19,7 @@ PLATFORM="$(detect_platform)"
 
 FEATURES="http2,tcp,http1,runtime-tokio,runtime-prime-full,prime-tokio-compat,tls"
 RESULTS="benches/RESULTS_bench-tokio-compat_${PLATFORM}.md"
-CRITERION_DIR="target/criterion"
+CRITERION_DIR="${CARGO_TARGET_DIR:-target}/criterion"
 LOGS_DIR="/tmp/bench-tokio-compat-logs"
 mkdir -p "$LOGS_DIR"
 

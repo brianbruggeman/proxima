@@ -82,7 +82,7 @@ export PROXIMA_BENCH_GGUF_PATH="$GGUF_PATH"
 
 PLATFORM="$(detect_platform)"
 RESULTS="benches/RESULTS_bench-vs-ggml_${PLATFORM}.md"
-CRITERION_DIR="target/criterion"
+CRITERION_DIR="${CARGO_TARGET_DIR:-target}/criterion"
 LOGS_DIR="/tmp/bench-vs-ggml-logs"
 mkdir -p "$LOGS_DIR"
 
