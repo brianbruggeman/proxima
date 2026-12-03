@@ -4,6 +4,183 @@ Counterpart: the data-parallel layer `prime::os::par` over `ProximaBackgroundPoo
 
 Status: the Measured table below is structured and empty. Every value cell reads `rerun pending` until the rerun fills it.
 
+## Use it
+
+Four jobs people use rayon for: run an iterator chain in parallel, sort a slice in parallel, run work on a pool you chose, and push work onto a background pool. Each job shows rayon's idiomatic code, then proxima's, then what to know before swapping.
+
+How to read the blocks. Proxima blocks are copied from the cited lines of files compiled in this repo; leading indentation is stripped and `// ...` marks lines left out, nothing else is changed. rayon blocks are the doc-comment examples in the locked registry copies (`rayon-1.12.0`, `rayon-core-1.13.0`; `./Cargo.lock:5780-5781`, `./Cargo.lock:5790-5791`), with the `//!` or `///` markers stripped. No cargo ran for this page, so none of the commands below was run here.
+
+The proxima `par.rs` surface is async: each combinator takes a `&Arc<ProximaBackgroundPool>` and returns a future, so the call ends in `.await`, not in a blocking return. Its tests below are `#[proxima::test]` bodies in `prime/src/os/par.rs` (module `par` of the `prime` library, package `proxima-prime`, `prime/Cargo.toml:2`), gated on `runtime-prime-bgpool-par` (`prime/src/os/par.rs:31`).
+
+### Parallel iterator
+
+rayon: turn `.iter()` into `.par_iter()`; the call blocks and returns the value.
+
+```rust
+use rayon::prelude::*;
+fn sum_of_squares(input: &[i32]) -> i32 {
+    input.par_iter()
+         .map(|i| i * i)
+         .sum()
+}
+```
+
+Source: `par_iter` (`rayon-1.12.0/src/iter/mod.rs:14-20`).
+
+proxima: `par_iter(&pool)` returns a builder, `.map` and `.sum` extend it, `.await` runs it on the pool and returns a `Result`.
+
+```rust
+async fn par_iter_map_sum_matches_sequential() {
+    let pool = build_pool(4);
+    const LEN: u32 = 50_000;
+    let data: Arc<[u32]> = (0..LEN).collect::<Vec<_>>().into();
+    let parallel_sum: u64 = data
+        .par_iter(&pool)
+        .map(|&item| u64::from(item))
+        .sum()
+        .await
+        .expect("par_iter map sum");
+    let expected: u64 = (0..LEN).map(u64::from).sum();
+    assert_eq!(parallel_sum, expected);
+}
+```
+
+Source: `par_iter_map_sum_matches_sequential` (`prime/src/os/par.rs:2013-2026`). Run: `cargo test -p proxima-prime --features runtime-prime-bgpool-par par_iter_map_sum_matches_sequential` (the feature at `prime/Cargo.toml:120`).
+
+The by-hand form under that trait shim is `par_reduce`, which takes an identity, a per-item function and a combine function:
+
+```rust
+let sum = par_reduce(
+    &pool,
+    data,
+    || 0u64,
+    |&item| u64::from(item),
+    |left, right| left.wrapping_add(right),
+)
+.await
+.expect("par_reduce small slice");
+```
+
+Source: `par_reduce_sum_small_slice` (`prime/src/os/par.rs:1841-1852`), same command with `par_reduce_sum_small_slice`.
+
+What proxima adds or lacks for this job:
+
+- Adds: every combinator is a `pub async fn` or returns a future, for example `par_sort_by` (`prime/src/os/par.rs:1442`), so a per-core task awaits the result instead of blocking its thread.
+- Lacks: the full adaptor chain. `par.rs` lists `filter_map`, `flat_map` and `partition` as not supported (`prime/src/os/par.rs:20-21`), and `rayon::join` is replaced by `futures::join!` (`prime/src/os/par.rs:19`). The builder has `map`, `map_async` and `with_threshold` (`prime/src/os/par.rs:705,710,858`).
+
+### Parallel sort
+
+rayon: `par_sort_by` sorts in place.
+
+```rust
+let mut v = [5, 4, 1, 3, 2];
+v.par_sort_by(|a, b| a.cmp(b));
+assert_eq!(v, [1, 2, 3, 4, 5]);
+```
+
+Source: `par_sort_by` (`rayon-1.12.0/src/slice/mod.rs:445-447`).
+
+proxima: `par_sort_by` takes the `Vec` by value and returns the sorted `Vec`.
+
+```rust
+async fn par_sort_by_descending_matches_std() {
+    let pool = build_pool(4);
+    let data: Vec<u32> = (0..1_000_u32).rev().collect();
+    let mut expected = data.clone();
+    expected.sort_by(|a, b| b.cmp(a));
+    let sorted = par_sort_by(&pool, data, |a, b| b.cmp(a))
+        .await
+        .expect("par_sort_by descending");
+    assert_eq!(sorted, expected);
+}
+```
+
+Source: `par_sort_by_descending_matches_std` (`prime/src/os/par.rs:2586-2595`). Run: `cargo test -p proxima-prime --features runtime-prime-bgpool-par par_sort_by_descending_matches_std`. The sort is a free function, not a slice method, so `v.par_sort_by(..)` call sites change shape (`prime/src/os/par.rs:1442`).
+
+### Run work on a chosen pool
+
+rayon: `ThreadPool::install` runs the closure on that pool, so a `par_iter` or `join` inside uses its workers.
+
+```rust
+let pool = rayon::ThreadPoolBuilder::new().num_threads(8).build().unwrap();
+let n = pool.install(|| fib(20));
+```
+
+Source: `install` (`rayon-core-1.13.0/src/thread_pool/mod.rs:124-125`).
+
+proxima: `install(pool, work)` is not the same operation. It stores the pool in a thread-local for the duration of the closure and `installed_pool()` reads it back; it does not move the closure onto a pool worker (`prime/src/os/par.rs:1757-1771`). Every `par.rs` combinator still takes its pool as an argument.
+
+```rust
+let pool = Arc::new(ProximaBackgroundPool::with_threads(2).expect("build pool"));
+let pool_workers = pool.workers();
+let seen_workers = install(pool, || {
+    installed_pool().map(|installed| installed.workers())
+});
+assert_eq!(seen_workers, Some(pool_workers));
+```
+
+Source: `install_pool_visible_inside_closure` (`prime/src/os/par.rs:2690-2696`). Run: the `par_iter` command above with `install_pool_visible_inside_closure`.
+
+Scoped spawns with an end barrier have the same shape in both: `scope(&pool, |proxima_scope| { proxima_scope.spawn(..) }).await` (`prime/src/os/par.rs:2664-2672`). Multi-spawn scopes that borrow the caller's stack are not supported (`prime/src/os/par.rs:22-23`).
+
+### Background pool: offload and await the result
+
+rayon: `rayon::spawn` is fire-and-forget on the global pool; there is no handle to await, so a result goes back through a channel you build.
+
+```rust
+rayon::spawn(move || {
+    GLOBAL_COUNTER.fetch_add(1, Ordering::SeqCst);
+});
+```
+
+Source: `spawn` (`rayon-core-1.13.0/src/spawn/mod.rs:54-56`).
+
+proxima: `ProximaBackgroundPool::spawn` returns a future for the closure's `Result`; the bench submits 1000 jobs and awaits each handle.
+
+```rust
+handles
+    .push(pool.spawn(move || Ok::<u32, proxima::ProximaError>(index * 2)));
+}
+for handle in handles {
+    let _ = handle.await;
+}
+```
+
+Source: `spawn` (`benches/bench_background_pool.rs:108-113`; the first line of the loop is omitted). Run: `cargo bench --bench bench_background_pool --features runtime-prime-bgpool-rayon,rayon,runtime-tokio -- bg_pool_tiny_jobs` (`./Cargo.toml:1227-1229`; `benches/bench_background_pool.rs:17`).
+
+From a `Runtime` handle the fluent form is `blocking(work).spawn()`, which hands the work to the background pool and returns the concrete result type:
+
+```rust
+let fut = erased.blocking(|| Ok(7u32)).spawn();
+let value = block_on(fut).expect("background work");
+```
+
+Source: `fut` (`proxima-runtime/src/ext.rs:515-516`). Run: `cargo test -p proxima-runtime blocking_returns_the_concrete_type_not_an_any_box`.
+
+What the arm named `rayon` in the benches really is. It is not rayon's own API. It is proxima's `RayonBackgroundPool`, a `BackgroundPool` that wraps a `rayon::ThreadPool`. Rayon is the backing pool; the surface under test is proxima's:
+
+```rust
+let pool = Arc::new(RayonBackgroundPool::with_threads(4).expect("build pool"));
+```
+
+Source: `rayon` (`benches/bench_background_pool.rs:121-122`). Each job goes through `pool.spawn(make_work(index))` (`benches/bench_background_pool.rs:133`), where `make_work` returns a `Box<dyn FnOnce() -> Result<Box<dyn Any + Send>, ProximaError> + Send>` (`benches/bench_background_pool.rs:51-55`); the wrapper adds a `futures::channel::oneshot` pair around rayon's `pool.spawn`:
+
+```rust
+let (tx, rx) = oneshot::channel();
+self.pool.spawn(move || {
+    let result = work();
+    let _ = tx.send(result);
+});
+```
+
+Source: `spawn` (`proxima-runtime/src/background_rayon.rs:68-72`). The bench's raw rayon arms are the fork-join group's `rayon_par_iter`, `rayon_par_iter_filter`, `rayon_par_sort_by`, `rayon_par_chunks_mut` and `rayon_par_bridge`; the `rayon` arm in the other four groups is the boxed wrapper (the Gaps table lists the missing raw arm).
+
+What proxima adds or lacks for this job:
+
+- Adds: awaitable results and a back-end choice. A runtime can store either pool, `ProximaBackgroundPool` or `RayonBackgroundPool`, behind `BackgroundPool` (`proxima-runtime/src/background_rayon.rs:1-14`). Rayon is a `rayon` feature of `proxima-runtime`, so rayon is optional.
+- Lacks: rayon's work-stealing. `ProximaBackgroundPool` workers steal only from one shared injector (`prime/src/os/background.rs:1-4`); the design-favors labels in the bench say where that shows (`benches/bench_background_pool.rs:10-15`).
+- Lacks: a free `rayon::spawn` on a global pool. Every spawn names a pool or a `Runtime`.
+
 ## Answer table
 
 One row per question. "n/a" in the rayon column means the question has no rayon-side answer.
