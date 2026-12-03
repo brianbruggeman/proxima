@@ -648,7 +648,9 @@ fn build_prime_run_runtime(placement: Vec<usize>, pin: bool) -> Result<PrimeRunt
     feature = "runtime-prime-executor",
     feature = "runtime-prime-inbox-alloc",
     feature = "runtime-prime-reactor",
-    feature = "runtime-prime-bgpool"
+    feature = "runtime-prime-bgpool",
+    feature = "serve-prime",
+    any(target_os = "linux", target_os = "macos", target_os = "windows")
 ))]
 struct AdoptedRuntime {
     inner: Arc<PrimeRuntime>,
@@ -659,7 +661,9 @@ struct AdoptedRuntime {
     feature = "runtime-prime-executor",
     feature = "runtime-prime-inbox-alloc",
     feature = "runtime-prime-reactor",
-    feature = "runtime-prime-bgpool"
+    feature = "runtime-prime-bgpool",
+    feature = "serve-prime",
+    any(target_os = "linux", target_os = "macos", target_os = "windows")
 ))]
 impl Runtime for AdoptedRuntime {
     fn spawn_on_current_core(&self, future: std::pin::Pin<Box<dyn Future<Output = ()> + 'static>>) {
