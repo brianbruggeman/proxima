@@ -33,6 +33,10 @@ pub struct ProductContraction {
     pub gathered_operands: usize,
     /// Whether the weight operand is the one that reads through a gather.
     pub weight_gathered: bool,
+    /// Whether the op is a [`BoundOpKind::RoundBatchedReduce`] read as its per-round fold: the
+    /// round axis rides the z axis a tiled or grouped body would also take, so
+    /// [`contraction_form`] declines it unless [`Form::RoundBatchedContraction`] is granted.
+    pub round_batched: bool,
 }
 
 impl ProductContraction {
@@ -119,7 +123,11 @@ pub fn is_product_of(body: &ComposedBody, first: u16, second: u16) -> bool {
 /// How many of the op's operands read through a gather.
 #[must_use]
 pub fn gathered_operand_count(bound: &BoundOp) -> usize {
-    bound.operands().iter().filter(|(_, _, gather, _)| gather.is_some()).count()
+    bound
+        .operands()
+        .iter()
+        .filter(|(_, _, gather, _)| gather.is_some())
+        .count()
 }
 
 fn is_plain_product(body: &ComposedBody) -> bool {
@@ -160,7 +168,11 @@ fn split_axes(
     let mut routed_feature_positions = Vec::new();
     for (position, &axis) in output_axes.iter().enumerate() {
         let routed = route_stride(route, axis) != 0;
-        match (weight_layout.stride(axis) != 0, activation_layout.stride(axis) != 0, routed) {
+        match (
+            weight_layout.stride(axis) != 0,
+            activation_layout.stride(axis) != 0,
+            routed,
+        ) {
             (true, false, false) => feature_positions.push(position),
             (true, false, true) => {
                 feature_positions.push(position);
@@ -182,11 +194,17 @@ fn split_axes(
             _ => return None,
         }
     }
-    let token_axes: Vec<u16> = token_positions.iter().map(|&position| output_axes[position]).collect();
+    let token_axes: Vec<u16> = token_positions
+        .iter()
+        .map(|&position| output_axes[position])
+        .collect();
     let selection_axes: Vec<u16> = (0..extents.len() as u16)
         .filter(|axis| !output_axes.contains(axis) && route_stride(route, *axis) != 0)
         .collect();
-    let token_total = token_axes.iter().map(|&axis| extents[axis as usize]).product();
+    let token_total = token_axes
+        .iter()
+        .map(|&axis| extents[axis as usize])
+        .product();
     let reduction_extent = (0..extents.len() as u16)
         .filter(|dim| !output_axes.contains(dim))
         .map(|dim| extents[dim as usize])
@@ -218,8 +236,13 @@ pub fn product_contraction(bound: &BoundOp, weight: usize) -> Option<ProductCont
 /// extent of one (a leading unit batch such as conv1's `[1, ..]`): they contribute coordinate 0
 /// and change no tile, so a backend's tiled body serves them as it serves the plain product.
 #[must_use]
-pub fn unit_batched_product_contraction(bound: &BoundOp, weight: usize) -> Option<ProductContraction> {
-    let BoundOpKind::Reduce { output_axes, .. } = &bound.kind else {
+pub fn unit_batched_product_contraction(
+    bound: &BoundOp,
+    weight: usize,
+) -> Option<ProductContraction> {
+    let (BoundOpKind::Reduce { output_axes, .. }
+    | BoundOpKind::RoundBatchedReduce { output_axes, .. }) = &bound.kind
+    else {
         return None;
     };
     product_facts(bound, weight).filter(|facts| {
@@ -243,11 +266,16 @@ pub fn unit_batched_product_contraction(bound: &BoundOp, weight: usize) -> Optio
 /// output of `non_causal_attention_heads`.
 #[must_use]
 pub fn dense_batched_contraction(bound: &BoundOp) -> Option<(usize, ProductContraction)> {
-    let BoundOpKind::Reduce {
+    let (BoundOpKind::Reduce {
         output_axes,
         operands,
         ..
-    } = &bound.kind
+    }
+    | BoundOpKind::RoundBatchedReduce {
+        output_axes,
+        operands,
+        ..
+    }) = &bound.kind
     else {
         return None;
     };
@@ -268,11 +296,16 @@ pub fn dense_batched_contraction(bound: &BoundOp) -> Option<(usize, ProductContr
 }
 
 fn product_facts(bound: &BoundOp, weight: usize) -> Option<ProductContraction> {
-    let BoundOpKind::Reduce {
+    let (BoundOpKind::Reduce {
         reduce_op: ScalarOp::Add,
         init: ReduceInit::Zero,
         ..
-    } = &bound.kind
+    }
+    | BoundOpKind::RoundBatchedReduce {
+        reduce_op: ScalarOp::Add,
+        init: ReduceInit::Zero,
+        ..
+    }) = &bound.kind
     else {
         return None;
     };
@@ -293,12 +326,18 @@ fn product_facts(bound: &BoundOp, weight: usize) -> Option<ProductContraction> {
 /// a plain product applies that gate itself, as [`product_contraction`] does.
 #[must_use]
 pub fn axis_ownership(bound: &BoundOp, weight: usize) -> Option<ProductContraction> {
-    let BoundOpKind::Reduce {
+    let (BoundOpKind::Reduce {
         keep: Keep::Reduce,
         output_axes,
         operands,
         ..
-    } = &bound.kind
+    }
+    | BoundOpKind::RoundBatchedReduce {
+        keep: Keep::Reduce,
+        output_axes,
+        operands,
+        ..
+    }) = &bound.kind
     else {
         return None;
     };
@@ -308,9 +347,19 @@ pub fn axis_ownership(bound: &BoundOp, weight: usize) -> Option<ProductContracti
     if weight > 1 {
         return None;
     }
-    let (weight_operand, activation_operand) = if weight == 0 { (first, second) } else { (second, first) };
+    let (weight_operand, activation_operand) = if weight == 0 {
+        (first, second)
+    } else {
+        (second, first)
+    };
     let route = weight_operand.2.as_ref().map(|lookup| &lookup.index_layout);
-    let split = split_axes(&bound.extents, output_axes, &weight_operand.1, &activation_operand.1, route)?;
+    let split = split_axes(
+        &bound.extents,
+        output_axes,
+        &weight_operand.1,
+        &activation_operand.1,
+        route,
+    )?;
     Some(ProductContraction {
         feature_positions: split.feature_positions,
         token_positions: split.token_positions,
@@ -323,6 +372,7 @@ pub fn axis_ownership(bound: &BoundOp, weight: usize) -> Option<ProductContracti
         reduction_extent: split.reduction_extent,
         gathered_operands: gathered_operand_count(bound),
         weight_gathered: weight_operand.2.is_some(),
+        round_batched: matches!(bound.kind, BoundOpKind::RoundBatchedReduce { .. }),
     })
 }
 
@@ -345,6 +395,7 @@ const BELOW_TILED_MINIMUM: &str = "token total below the tiled minimum";
 const BELOW_GROUPED_MINIMUM: &str = "token total below the grouped minimum";
 const MULTIPLE_GATHERED_OPERANDS: &str = "more than one gathered operand";
 const WEIGHT_NOT_GATHERED: &str = "the weight is not the gathered operand";
+const ROUND_BATCHED_NOT_GRANTED: &str = "round-batched contraction form not granted";
 
 /// The one choice between tiled, grouped and row-wise execution: a gathered
 /// weight, the only gathered operand, whose route follows the token axes takes the grouped form, a dense weight the
@@ -374,6 +425,9 @@ fn contraction_outcome(
     executes: &Executes,
 ) -> Result<ContractionForm, &'static str> {
     let limits = executes.contraction.ok_or(NO_CONTRACTION_LIMITS)?;
+    if facts.round_batched && !executes.forms.contains(Form::RoundBatchedContraction) {
+        return Err(ROUND_BATCHED_NOT_GRANTED);
+    }
     if facts.gathered_operands > 0 {
         if facts.gathered_operands != 1 {
             return Err(MULTIPLE_GATHERED_OPERANDS);
@@ -413,15 +467,39 @@ mod tests {
         }
     }
 
-    fn dense_split(extents: &[u64], weight_strides: &[i64], activation_strides: &[i64]) -> Option<(Vec<usize>, Vec<usize>, u64, u64)> {
-        split_axes(extents, &[0, 1], &layout(weight_strides), &layout(activation_strides), None)
-            .map(|split| (split.feature_positions, split.token_positions, split.token_total, split.reduction_extent))
+    fn dense_split(
+        extents: &[u64],
+        weight_strides: &[i64],
+        activation_strides: &[i64],
+    ) -> Option<(Vec<usize>, Vec<usize>, u64, u64)> {
+        split_axes(
+            extents,
+            &[0, 1],
+            &layout(weight_strides),
+            &layout(activation_strides),
+            None,
+        )
+        .map(|split| {
+            (
+                split.feature_positions,
+                split.token_positions,
+                split.token_total,
+                split.reduction_extent,
+            )
+        })
     }
 
     #[test]
     fn a_route_moving_along_a_token_axis_reports_it_routed() {
         let route = layout(&[0, 1, 0]);
-        let split = split_axes(&[8, 4, 32], &[0, 1], &layout(&[32, 0, 1]), &layout(&[0, 0, 1]), Some(&route)).expect("routed");
+        let split = split_axes(
+            &[8, 4, 32],
+            &[0, 1],
+            &layout(&[32, 0, 1]),
+            &layout(&[0, 0, 1]),
+            Some(&route),
+        )
+        .expect("routed");
         assert_eq!(split.feature_positions, vec![0]);
         assert_eq!(split.token_positions, vec![1]);
         assert_eq!(split.routed_positions, vec![1]);
@@ -461,7 +539,8 @@ mod tests {
 
     #[test]
     fn a_dense_product_splits_feature_and_token_axes_and_totals_both_extents() {
-        let (features, tokens, token_total, reduction) = dense_split(&[8, 4, 32], &[32, 0, 1], &[0, 32, 1]).expect("dense");
+        let (features, tokens, token_total, reduction) =
+            dense_split(&[8, 4, 32], &[32, 0, 1], &[0, 32, 1]).expect("dense");
         assert_eq!(features, vec![0]);
         assert_eq!(tokens, vec![1]);
         assert_eq!(token_total, 4);
@@ -470,14 +549,16 @@ mod tests {
 
     #[test]
     fn a_single_token_product_has_a_token_total_of_one() {
-        let (_, tokens, token_total, _) = dense_split(&[8, 1, 32], &[32, 0, 1], &[0, 32, 1]).expect("single token");
+        let (_, tokens, token_total, _) =
+            dense_split(&[8, 1, 32], &[32, 0, 1], &[0, 32, 1]).expect("single token");
         assert_eq!(tokens, vec![1]);
         assert_eq!(token_total, 1);
     }
 
     #[test]
     fn swapping_which_operand_is_the_weight_swaps_feature_and_token_positions() {
-        let (features, tokens, token_total, _) = dense_split(&[8, 4, 32], &[0, 32, 1], &[32, 0, 1]).expect("swapped");
+        let (features, tokens, token_total, _) =
+            dense_split(&[8, 4, 32], &[0, 32, 1], &[32, 0, 1]).expect("swapped");
         assert_eq!(features, vec![1]);
         assert_eq!(tokens, vec![0]);
         assert_eq!(token_total, 8);
@@ -600,7 +681,8 @@ mod tests {
     fn bound_contraction(program: &[Op]) -> BoundOp {
         let shapes = shape::infer(program, &[]).expect("the program infers");
         let output = NodeId((program.len() - 1) as u32);
-        let mut built = bind(program, &shapes, &[output], NumericPolicy::bit_exact()).expect("the program binds");
+        let mut built = bind(program, &shapes, &[output], NumericPolicy::bit_exact())
+            .expect("the program binds");
         assert_eq!(built.len(), 1, "the product fuses into its reduce");
         built.remove(0)
     }
@@ -714,7 +796,12 @@ mod tests {
     #[test]
     fn a_bound_single_token_product_has_a_token_total_of_one() {
         let bound = bound_contraction(&contraction_program(1));
-        assert_eq!(product_contraction(&bound, 1).expect("a decode product").token_total, 1);
+        assert_eq!(
+            product_contraction(&bound, 1)
+                .expect("a decode product")
+                .token_total,
+            1
+        );
     }
 
     fn gathered_program() -> Vec<Op> {
@@ -765,7 +852,12 @@ mod tests {
     fn a_bound_gathered_weight_counts_one_gathered_operand() {
         let bound = bound_contraction(&gathered_program());
         assert_eq!(gathered_operand_count(&bound), 1);
-        assert_eq!(product_contraction(&bound, 0).expect("a gathered product").gathered_operands, 1);
+        assert_eq!(
+            product_contraction(&bound, 0)
+                .expect("a gathered product")
+                .gathered_operands,
+            1
+        );
     }
 
     fn contraction_executes(min_tokens: u64) -> Executes {
@@ -786,38 +878,62 @@ mod tests {
     fn a_gathered_weight_with_routed_token_axes_is_grouped_under_a_granting_executor() {
         let facts = facts_of(&gathered_program(), 0);
         assert_eq!(facts.routed_positions, vec![0]);
-        assert_eq!(contraction_form(&facts, &contraction_executes(2)), ContractionForm::Grouped);
+        assert_eq!(
+            contraction_form(&facts, &contraction_executes(2)),
+            ContractionForm::Grouped
+        );
     }
 
     #[test]
     fn a_gathered_weight_is_rowwise_under_an_executor_that_grants_neither_form() {
         let facts = facts_of(&gathered_program(), 0);
-        assert_eq!(contraction_form(&facts, &Executes::BASE), ContractionForm::Rowwise);
+        assert_eq!(
+            contraction_form(&facts, &Executes::BASE),
+            ContractionForm::Rowwise
+        );
         let tiled_only = Executes::BASE
             .with(Form::TiledContraction)
             .with_contraction(ContractionLimits::tiled_only(1));
-        assert_eq!(contraction_form(&facts, &tiled_only), ContractionForm::Rowwise);
+        assert_eq!(
+            contraction_form(&facts, &tiled_only),
+            ContractionForm::Rowwise
+        );
     }
 
     #[test]
     fn a_gathered_weight_is_flagged_and_a_second_gathered_operand_is_rowwise() {
         let facts = facts_of(&gathered_program(), 0);
         assert!(facts.weight_gathered);
-        let two = ProductContraction { gathered_operands: 2, ..facts };
-        assert_eq!(contraction_form(&two, &contraction_executes(2)), ContractionForm::Rowwise);
+        let two = ProductContraction {
+            gathered_operands: 2,
+            ..facts
+        };
+        assert_eq!(
+            contraction_form(&two, &contraction_executes(2)),
+            ContractionForm::Rowwise
+        );
     }
 
     #[test]
     fn a_gathered_activation_with_a_dense_weight_is_rowwise() {
         let facts = facts_of(&gathered_program(), 0);
-        let activation_gathered = ProductContraction { weight_gathered: false, ..facts };
-        assert_eq!(contraction_form(&activation_gathered, &contraction_executes(2)), ContractionForm::Rowwise);
+        let activation_gathered = ProductContraction {
+            weight_gathered: false,
+            ..facts
+        };
+        assert_eq!(
+            contraction_form(&activation_gathered, &contraction_executes(2)),
+            ContractionForm::Rowwise
+        );
     }
 
     #[test]
     fn a_gathered_weight_below_the_grouped_minimum_is_rowwise() {
         let facts = facts_of(&gathered_program(), 0);
-        assert_eq!(contraction_form(&facts, &contraction_executes(3)), ContractionForm::Rowwise);
+        assert_eq!(
+            contraction_form(&facts, &contraction_executes(3)),
+            ContractionForm::Rowwise
+        );
     }
 
     #[test]
@@ -825,16 +941,25 @@ mod tests {
         let executes = contraction_executes(4);
         let below = facts_of(&contraction_program(3), 1);
         let at = facts_of(&contraction_program(4), 1);
-        assert_eq!(contraction_form(&below, &executes), ContractionForm::Rowwise);
+        assert_eq!(
+            contraction_form(&below, &executes),
+            ContractionForm::Rowwise
+        );
         assert_eq!(contraction_form(&at, &executes), ContractionForm::Tiled);
     }
 
     #[test]
     fn a_dense_product_is_rowwise_without_the_tiled_grant() {
         let facts = facts_of(&contraction_program(4), 1);
-        assert_eq!(contraction_form(&facts, &Executes::BASE), ContractionForm::Rowwise);
+        assert_eq!(
+            contraction_form(&facts, &Executes::BASE),
+            ContractionForm::Rowwise
+        );
         let limits_only = Executes::BASE.with_contraction(ContractionLimits::tiled_only(1));
-        assert_eq!(contraction_form(&facts, &limits_only), ContractionForm::Rowwise);
+        assert_eq!(
+            contraction_form(&facts, &limits_only),
+            ContractionForm::Rowwise
+        );
     }
 
     #[test]

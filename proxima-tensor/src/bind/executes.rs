@@ -94,6 +94,10 @@ pub enum Form {
     /// reduce reads the format's block layout and level table. A backend without it runs every
     /// level-codec op on the cooperative kernel.
     LevelCodecRowBody,
+    /// A [`RoundBatchedReduce`](Self::RoundBatchedReduce) whose per-round product takes the tiled
+    /// or grouped form: the round axis composes with the tiled or grouped z axis. A backend that
+    /// does not grant it renders every round of the fold row-wise whatever its per-round form.
+    RoundBatchedContraction,
 }
 
 impl Form {
@@ -798,7 +802,7 @@ impl Executes {
             unsafe_expert_sources: self.unsafe_expert_sources,
             packed_row_disabled: self.packed_row_disabled,
             tiled_gemm_disabled: self.tiled_gemm_disabled,
-attention_group_threads_max: self.attention_group_threads_max,
+            attention_group_threads_max: self.attention_group_threads_max,
             elementwise_coordinate_bytes: self.elementwise_coordinate_bytes,
             elementwise_reciprocal_min: self.elementwise_reciprocal_min,
             elementwise_reciprocal_max: self.elementwise_reciprocal_max,
@@ -838,7 +842,7 @@ attention_group_threads_max: self.attention_group_threads_max,
             unsafe_expert_sources: self.unsafe_expert_sources,
             packed_row_disabled: self.packed_row_disabled,
             tiled_gemm_disabled: self.tiled_gemm_disabled,
-attention_group_threads_max: self.attention_group_threads_max,
+            attention_group_threads_max: self.attention_group_threads_max,
             elementwise_coordinate_bytes: self.elementwise_coordinate_bytes,
             elementwise_reciprocal_min: self.elementwise_reciprocal_min,
             elementwise_reciprocal_max: self.elementwise_reciprocal_max,
@@ -879,7 +883,7 @@ attention_group_threads_max: self.attention_group_threads_max,
             unsafe_expert_sources: self.unsafe_expert_sources,
             packed_row_disabled: self.packed_row_disabled,
             tiled_gemm_disabled: self.tiled_gemm_disabled,
-attention_group_threads_max: self.attention_group_threads_max,
+            attention_group_threads_max: self.attention_group_threads_max,
             elementwise_coordinate_bytes: self.elementwise_coordinate_bytes,
             elementwise_reciprocal_min: self.elementwise_reciprocal_min,
             elementwise_reciprocal_max: self.elementwise_reciprocal_max,
@@ -921,7 +925,7 @@ attention_group_threads_max: self.attention_group_threads_max,
             unsafe_expert_sources: self.unsafe_expert_sources,
             packed_row_disabled: self.packed_row_disabled,
             tiled_gemm_disabled: self.tiled_gemm_disabled,
-attention_group_threads_max: self.attention_group_threads_max,
+            attention_group_threads_max: self.attention_group_threads_max,
             elementwise_coordinate_bytes: self.elementwise_coordinate_bytes,
             elementwise_reciprocal_min: self.elementwise_reciprocal_min,
             elementwise_reciprocal_max: self.elementwise_reciprocal_max,
@@ -962,7 +966,7 @@ attention_group_threads_max: self.attention_group_threads_max,
             unsafe_expert_sources: self.unsafe_expert_sources,
             packed_row_disabled: self.packed_row_disabled,
             tiled_gemm_disabled: self.tiled_gemm_disabled,
-attention_group_threads_max: self.attention_group_threads_max,
+            attention_group_threads_max: self.attention_group_threads_max,
             elementwise_coordinate_bytes: self.elementwise_coordinate_bytes,
             elementwise_reciprocal_min: self.elementwise_reciprocal_min,
             elementwise_reciprocal_max: self.elementwise_reciprocal_max,
@@ -1311,7 +1315,7 @@ attention_group_threads_max: self.attention_group_threads_max,
             unsafe_expert_sources: self.unsafe_expert_sources,
             packed_row_disabled: self.packed_row_disabled,
             tiled_gemm_disabled: self.tiled_gemm_disabled,
-attention_group_threads_max: self.attention_group_threads_max,
+            attention_group_threads_max: self.attention_group_threads_max,
             elementwise_coordinate_bytes: self.elementwise_coordinate_bytes,
             elementwise_reciprocal_min: self.elementwise_reciprocal_min,
             elementwise_reciprocal_max: self.elementwise_reciprocal_max,
@@ -1465,8 +1469,7 @@ attention_group_threads_max: self.attention_group_threads_max,
                 (Some(left), Some(right)) if left == right => Some(left),
                 _ => None,
             },
-            top_fraction_min_rows: match (self.top_fraction_min_rows, other.top_fraction_min_rows)
-            {
+            top_fraction_min_rows: match (self.top_fraction_min_rows, other.top_fraction_min_rows) {
                 (Some(left), Some(right)) => Some(if left > right { left } else { right }),
                 _ => None,
             },
@@ -1571,9 +1574,15 @@ mod tests {
             ..AttentionSchedule::NEUTRAL
         };
 
-        assert_eq!(Executes::BASE.attention_schedule, AttentionSchedule::NEUTRAL);
+        assert_eq!(
+            Executes::BASE.attention_schedule,
+            AttentionSchedule::NEUTRAL
+        );
         assert_eq!(Executes::CPU.attention_schedule, AttentionSchedule::NEUTRAL);
-        assert_ne!(Executes::BASE, Executes::BASE.with_attention_schedule(asked));
+        assert_ne!(
+            Executes::BASE,
+            Executes::BASE.with_attention_schedule(asked)
+        );
         assert_eq!(
             Executes::BASE
                 .with_attention_schedule(asked)

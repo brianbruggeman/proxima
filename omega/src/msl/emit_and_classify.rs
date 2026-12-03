@@ -526,6 +526,8 @@ pub(crate) fn round_zero_reduce_bound(resolved: &BoundOp) -> BoundOp {
         reduce_unroll: resolved.reduce_unroll,
         reduce_epilogue_unroll: resolved.reduce_epilogue_unroll,
         reduce_lane_run: resolved.reduce_lane_run,
+        contraction_form: resolved.contraction_form,
+        batched_contraction_form: resolved.batched_contraction_form,
         ..BoundOp::new(
             resolved.node,
             resolved.dtype,
@@ -4839,10 +4841,11 @@ pub(super) fn dense_batched_gemm_depth(
 
 /// The one place [`GridSpec::depth`] is decided for ANY op -- folds together
 /// [`reduce_round_count`] (`RoundBatchedReduce`'s own z-addressed round
-/// table) and [`dense_batched_gemm_depth`] (this landing's z-addressed batch
-/// axis); both default to `1`, and the two are mutually exclusive by
-/// construction (a `RoundBatchedReduce` is never a plain two-dense-operand
-/// `Reduce`), so there is no ordering hazard between them.
+/// table), [`expert_group_depth`] and [`dense_batched_gemm_depth`] (this landing's
+/// z-addressed batch axis); each defaults to `1`. They are exclusive because `lower`
+/// writes a `RoundBatchedReduce` the `Rowwise` contraction form unless the device grants
+/// `Form::RoundBatchedContraction` (no backend does), and the grouped and dense-batched
+/// depths read that form; the round count is read first, so the order is not a hazard.
 pub(super) fn grid_depth_for(
     resolved: &BoundOp,
     quantized: &[Option<Codec>],

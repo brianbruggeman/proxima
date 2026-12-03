@@ -810,11 +810,16 @@ fn packed_row_lane_run(codec: &Codec, policy: NumericPolicy, executes: &Executes
 /// The per-matrix contraction of two unpacked operands: the dense-batched reading, whose token
 /// total is the extent of its one tile token axis.
 fn dense_batched_tile(op: &BoundOp) -> Option<ProductContraction> {
-    let BoundOpKind::Reduce {
+    let (BoundOpKind::Reduce {
         keep: Keep::Reduce,
         output_axes,
         ..
-    } = &op.kind
+    }
+    | BoundOpKind::RoundBatchedReduce {
+        keep: Keep::Reduce,
+        output_axes,
+        ..
+    }) = &op.kind
     else {
         return None;
     };
@@ -836,12 +841,7 @@ fn dense_batched_tile(op: &BoundOp) -> Option<ProductContraction> {
 /// The weight slot of a two-operand product reduce: the packed operand, or for two unpacked
 /// operands the slot whose rows are flat. `None` for any other op.
 fn contraction_slot(op: &BoundOp) -> Option<usize> {
-    let BoundOpKind::Reduce {
-        keep: Keep::Reduce,
-        output_axes,
-        ..
-    } = &op.kind
-    else {
+    let (Keep::Reduce, _, output_axes) = fold_fields(op)? else {
         return None;
     };
     let mut formats = op.operand_formats();
@@ -2030,6 +2030,7 @@ pub(crate) mod tests {
         };
 
         use crate::fixture_format::reading_packed;
+        use crate::lowering::tests::reduce_schedule::round_batched;
         use crate::lowering::{Codec, lower};
         use crate::msl::tests::{gathered_matmul_op, tiled_gemm_op};
         use crate::msl::with_contraction_grants;
@@ -2261,6 +2262,55 @@ pub(crate) mod tests {
         }
 
         #[test]
+        fn a_round_batched_fold_lowers_rowwise_where_its_per_round_reduce_takes_a_form() {
+            let minimum = crate::sized::TILED_GEMM_MIN_TOKENS;
+            let facts = Executes::BASE
+                .with(Form::TiledContraction)
+                .with(Form::GroupedContraction)
+                .with_contraction(ContractionLimits {
+                    tiled_min_tokens: minimum,
+                    grouped_min_tokens: minimum,
+                });
+            let (mut checked, mut grouped, mut tiled) = (0, 0, 0);
+            for codec in Codec::every().filter(|codec| !codec.is_quantized_activation()) {
+                for tokens in [1_u32, 8, 63, 64, 65, 512] {
+                    let sources = [
+                        ("gathered", gathered_matmul_op(tokens, 4, 8, 256)),
+                        ("dense", tiled_gemm_op(tokens, 256, 4)),
+                    ];
+                    for (name, source) in sources {
+                        let weight = source.operands()[0].0;
+                        let per_round = reading_packed(source, weight, codec);
+                        let rolled = round_batched(per_round.clone());
+                        let plain = lowered(&per_round, &facts);
+                        assert_eq!(
+                            lowered(&rolled, &facts),
+                            plain.map(|_| ContractionForm::Rowwise),
+                            "{name} at {tokens} tokens"
+                        );
+                        let reaches = u64::from(tokens) >= minimum;
+                        grouped += usize::from(
+                            plain == Some(ContractionForm::Grouped)
+                                && name == "gathered"
+                                && reaches,
+                        );
+                        tiled += usize::from(plain == Some(ContractionForm::Tiled));
+                        checked += usize::from(plain.is_some());
+                    }
+                }
+            }
+            assert!(checked > 0, "cells lowered: {checked}");
+            assert!(
+                grouped > 0,
+                "a per-round reduce reaches the grouped form: {grouped}"
+            );
+            assert!(
+                tiled > 0,
+                "a per-round reduce reaches the tiled form: {tiled}"
+            );
+        }
+
+        #[test]
         fn facts_without_contraction_limits_lower_every_program_rowwise() {
             let mut checked = 0;
             for (name, op, _) in programs() {
@@ -2315,7 +2365,7 @@ pub(crate) mod tests {
             }
         }
 
-        fn round_batched(reduce: BoundOp) -> BoundOp {
+        pub(super) fn round_batched(reduce: BoundOp) -> BoundOp {
             let BoundOpKind::Reduce {
                 element_body,
                 reduce_op,
