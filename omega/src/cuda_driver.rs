@@ -21,6 +21,7 @@ use std::time::{Duration, Instant};
 
 use crate::encode_render::{EncodeRows, RenderedEncode, row_bytes};
 use crate::gpu_runtime::{CudarcRuntime, GpuRuntime, LaunchArguments, LaunchShape};
+#[cfg(feature = "instrument")]
 use crate::lowering::contraction_token_total;
 use conflaguration::Settings;
 use cudarc::driver::sys as cuda_sys;

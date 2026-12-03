@@ -810,7 +810,7 @@ fn packed_row_lane_run(codec: &Codec, policy: NumericPolicy, executes: &Executes
 /// The token total `lower` decided `op`'s contraction form from: the unit-batched reading's, or
 /// the dense-batched tile's when that is the reading present.
 #[cfg(any(
-    feature = "cuda-driver",
+    all(feature = "cuda-driver", feature = "instrument"),
     all(feature = "metal", feature = "instrument", target_os = "macos")
 ))]
 pub(crate) fn contraction_token_total(op: &BoundOp) -> Option<u64> {
