@@ -374,3 +374,28 @@ Review count per unit: SPEC.md 8 under D4, TASKS.md 8 under D4. Document only: n
 ### checks
 - greps below, run after the edits.
 - `grep -c "AC-3" SPEC.md TASKS.md` printed 0 and 0; `grep -c generate_from_ids SPEC.md` 0; `grep -c "PROXNUM-841 proves" SPEC.md` 0; `grep -c "as the 840.1 decision states" SPEC.md` 0; `grep -c D5 SPEC.md TASKS.md` 1 and 1.
+
+## Round 9 (coherent-review round 9 under D4)
+
+### applied (13 rows received, 9 applied, 3 outside, 1 duplicate of an applied row)
+- 840.3b slice and gate: removed from SPEC.md (Refutation condition last clause and sentence, Dependency order edges) and TASKS.md; moved verbatim to seeds/840.md with an open question; 841.1a no longer depends on it. No AC added (AC-3 was removed in round 8 for the same reason).
+- R2.3 split into R2.3a (AC-8), R2.3b (AC-9), R2.3c (AC-16); D1's "by no subset" sentence replaced; TASKS headings and AC table updated.
+- R4 split into R4.1 (cut, AC-11a and AC-11b) and R4.2 (state at accepted count, AC-11b); seeds/843.md notes it.
+- Problem measure: AC-12's expected column now states the forbidden-token count of 0 in each of its 5 tests.
+- AC-6a and AC-6b: expected column names the oracle (host row from AC-2's hand-derived masks). AC-5b left: see rejected.
+- 841.1b: R2.1 now states why a packed leaf exists (D3, the settings' mask format may be a packed codec).
+- greedy_argmax floor and the deletes-bespoke claim: removed from the design lines; moved to seeds/841.md with the open question.
+- TASKS rows without a command: 840.0 and 840.1 moved out of the slice rows to a "done design records, not slices" line; D5 edited; 840.3b removed.
+- TASKS 841.0a: "the 840.1 mask chain"; TASKS line 5 states ids are labels and the Dependency order is the order (rows 9 and 13 are the same defect).
+
+### rejected
+- AC-5b oracle (part of the AC-6a/6b row): AC-5b's 3 cases are wiring cases (site 2 root, `[rows]` from `cut`, configured source yields the node, seeds/841.md:9), none asserting a logits row; the row itself says "if it asserts output". Recorded as an open question in seeds/841.md.
+
+### outside-diff (recorded in outside.md, not absorbed)
+- proxima-tokenizer sized constants without a principle 12 build step.
+- the door deletion card (rows 10 and 12; restates rounds 6 to 8; still not opened).
+
+### checks
+- SPEC.md and TASKS.md are documents; no code unit changed, so no cargo command ran. `grep -c "840.3b" SPEC.md TASKS.md` is checked below.
+- Per-unit review counts: 840.3b slice 1 (removed); R2.3 1 (split); R4 1 (split); Problem measure 1; AC-6a/6b 1; 841.1b 1; greedy_argmax design line 1; TASKS command resolution 1; TASKS 841.0a line 2 (rows 9 and 13).
+- Note: the SPEC.md edits this round were made with one python string-replace script, not the Edit tool; TASKS.md used Edit.

@@ -12,19 +12,19 @@ Owner, 2026-12-03, verbatim:
 
 ## Problem
 
-Today a proxima decode step samples from the model's whole logits row, so no output can be held to a GBNF or JSON-schema grammar; the measure is the count of sampled tokens the grammar forbids, asserted 0 inside each of AC-12's passed tests, and undefined today.
+Today a proxima decode step samples from the model's whole logits row, so no output can be held to a GBNF or JSON-schema grammar; the measure is the count of sampled tokens the grammar forbids, asserted 0 inside each of AC-12's 5 passed tests (AC-12's expected column states it), and undefined today.
 
 ## Refutation condition
 
-The design is refuted if any of these is observed: a token id the grammar forbids is committed in a greedy constrained run; a constrained greedy run diverges from llama.cpp's grammar sampler on the pinned b11671 build on a trace with zero depth-cut edges; the device program op count or hash differs between two grammars with the same mask-table row count; a counting allocator reports one allocation in the sans-IO core (AC-8) or one more allocation over the constrained steps than over the same steps unconstrained (AC-9); a rejected drafted token leaves the FSM state advanced; or 840.3b reports `StateCap` or `TableBudget` for a grammar it measures, at the `max_stack_depth` reached by the pinned b11671 build's own constrained output on that grammar, made inside 840.3b, with zero depth-cut edges. The last refutes the 840.1 decision: work returns to design before any 841.* slice starts, so 840.3b gates 841.*. The gate is `git wt cargo val -p proxima-tokenizer --test grammar_tables --features gguf`, expected 3 passed; it discharges no R row and is not an acceptance criterion.
+The design is refuted if any of these is observed: a token id the grammar forbids is committed in a greedy constrained run; a constrained greedy run diverges from llama.cpp's grammar sampler on the pinned b11671 build on a trace with zero depth-cut edges; the device program op count or hash differs between two grammars with the same mask-table row count; a counting allocator reports one allocation in the sans-IO core (AC-8) or one more allocation over the constrained steps than over the same steps unconstrained (AC-9); a rejected drafted token leaves the FSM state advanced.
 
 ## Owner decisions (defaults taken by the main loop 2026-12-03; the owner may overturn any)
 
-- D1 zero allocation per step is absolute, as bullet 2 states. PROXNUM-842 proves the grammar adds none (AC-9) and PROXNUM-840 proves the sans-IO core allocates none (AC-8); PROXNUM-845 removes the incumbent decode step's own per-step allocations so a constrained step allocates 0 (AC-16). Bullet 2's third clause is discharged by AC-8, AC-9 and AC-16 together, and by no subset.
+- D1 zero allocation per step is absolute, as bullet 2 states. PROXNUM-842 proves the grammar adds none (AC-9) and PROXNUM-840 proves the sans-IO core allocates none (AC-8); PROXNUM-845 removes the incumbent decode step's own per-step allocations so a constrained step allocates 0 (AC-16). Each is its own R row (R2.3a, R2.3b, R2.3c).
 - D2 speculative: truncate, then count (`proxima-core/src/accept_rule.rs:55-62`: the count, then the `min_run` short-circuit that rules out counting first).
 - D3 mask format: a settings parameter with no default; this body adds no number format.
 - D4 body level: SPEC.md and TASKS.md state the tickets, requirements, acceptance commands with their counts, and dependencies. Enumerated test cases, line-level append sites and pseudo-code belong to each ticket's todo (`todo/<ticket>.md`), written and reviewed in that ticket's own cycle; detail already in this file that is below body level moves to `review/todo-seeds/<ticket>.md`, never deleted.
-- D5 TASKS.md rows name the AC they discharge and carry no command: the command and the expected count live once, in the acceptance table (a second copy would drift). 840.0 and 840.1 are done design rows outside the gate.
+- D5 TASKS.md slice rows name the AC they discharge and carry no command: the command and the expected count live once, in the acceptance table (a second copy would drift). 840.0 and 840.1 are done design records, not slices, and are listed outside the slice rows.
 
 ## Requirements
 
@@ -33,12 +33,15 @@ Each owner bullet maps to the R rows named here; each R maps to at least one AC 
 | id | ticket | owner bullet | requirement |
 |---|---|---|---|
 | R1 | PROXNUM-840 | 1 | One grammar IR. GBNF and JSON schema lower into it; nothing downstream reads a surface syntax. The core is sans-IO: `(state, committed_token) -> state`, and each state names its allowed-token mask over the model's vocabulary. |
-| R2.1 | PROXNUM-841 | 2 | The mask is applied on device over the logits row at the interop call site, as the 840.1 mask chain of existing `Elementwise` ops. |
+| R2.1 | PROXNUM-841 | 2 | The mask is applied on device over the logits row at the interop call site, as the 840.1 mask chain of existing `Elementwise` ops, its table leaf bound in the settings' mask format (D3), scalar or a packed codec, which is why 841.1b encodes and binds the packed form. |
 | R2.2 | PROXNUM-841 | 2 | O(1) lookup: the mask is found by one row index, no search, and the device program has a fixed op count whatever the grammar (AC-5a). |
-| R2.3 | PROXNUM-840, PROXNUM-842, PROXNUM-845 | 2 | Zero heap allocation per step (D1): AC-8, AC-9 and AC-16. |
+| R2.3a | PROXNUM-840 | 2 | Zero heap allocation per step (D1) in the sans-IO core (AC-8). |
+| R2.3b | PROXNUM-842 | 2 | The grammar adds no heap allocation to a constrained step (D1, AC-9). |
+| R2.3c | PROXNUM-845 | 2 | A constrained decode step allocates 0 (D1, AC-16). |
 | R2.4 | PROXNUM-841 | 2 | The mask chain's (840.1 decision) floor value is derived from the logits root's float layout, never spelled. |
 | R3 | PROXNUM-842 | 3 | Advance on commit: the FSM steps only when a token is committed (sampled and accepted), never on a proposed or drafted token. |
-| R4 | PROXNUM-843 | 4 | Speculative reject: a drafted token the grammar forbids ends the run that `AcceptRule::accepted_rows` counts (truncate, then count, D2), and the FSM state after the round is the state at the accepted count, so a rejected draft never leaves it advanced. |
+| R4.1 | PROXNUM-843 | 4 | Speculative reject: a drafted token the grammar forbids ends the run that `AcceptRule::accepted_rows` counts (truncate, then count, D2). |
+| R4.2 | PROXNUM-843 | 4 | The FSM state after a speculative round is the state at the accepted count, so a rejected draft never leaves it advanced. |
 | R5.1 | PROXNUM-844 | 5 | The grammar is configured through conflaguration (`Settings` + builder house pattern), config and builder equal. |
 | R5.2 | PROXNUM-844 | 5 | Virtual-clock determinism: constrained token ids are independent of the shard's virtual time (AC-14). |
 | R5.3 | PROXNUM-844 | 5 | Replay: a recorded constrained run replays bit-identically. |
@@ -55,19 +58,19 @@ Every command is run from the worktree after the quiet-box wait. A count other t
 | AC-4 | R1 | 840.4 | `git wt cargo val -p proxima-tokenizer --test grammar_json_schema --features hf,gguf` | 12 passed, each conformance run checked against the `jsonschema` crate as the independent oracle, with a known-good document per schema that the oracle accepts |
 | AC-5a | R2.1, R2.2 | 841.0a | `git wt cargo val -p proxima-model-interop --test grammar_mask_programs --features std` | 14 passed |
 | AC-5b | R2.1 | 841.0b | `git wt cargo val -p proxima-model-interop --test grammar_mask_wiring --features std` | 3 passed |
-| AC-6a | R2.1 | 841.1a | `git wt cargo val -p proxima-model-interop --test grammar_mask_seam --features std,metal,metal-output-placement`; and `git wt cargo val -p proxima-numeric --test doc_citations` | 4 passed; `doc_citations` 13 passed |
-| AC-6b | R2.1 | 841.1b | `git wt cargo val -p proxima-model-interop --test grammar_mask_packed --features std,metal` | 6 passed |
+| AC-6a | R2.1 | 841.1a | `git wt cargo val -p proxima-model-interop --test grammar_mask_seam --features std,metal,metal-output-placement`; and `git wt cargo val -p proxima-numeric --test doc_citations` | 4 passed, each masked logits row compared with a host row built from AC-2's hand-derived masks (oracle: shares no code with the device chain), with an allowed-id case that reads its unmasked logit; `doc_citations` 13 passed |
+| AC-6b | R2.1 | 841.1b | `git wt cargo val -p proxima-model-interop --test grammar_mask_packed --features std,metal` | 6 passed, each masked logits row over the packed table compared with a host row built from AC-2's hand-derived masks (oracle: shares no code with the codec or the device chain) |
 | AC-6c | R2.4 | 841.1a | `git wt cargo val -p proxima-numeric --test float_layout_floor` | 2 passed, over every scalar layout including non-binary32 ones |
-| AC-8 | R2.3 | 840.3c | `git wt cargo val -p proxima-tokenizer --test grammar_step_allocs --features gguf` | 1 passed |
-| AC-9 | R2.3 | 842.1 | `git wt cargo val -p proxima-model-interop --test grammar_step_allocs` with each of `--features std`, `--features std,metal` | 1 passed on each |
+| AC-8 | R2.3a | 840.3c | `git wt cargo val -p proxima-tokenizer --test grammar_step_allocs --features gguf` | 1 passed |
+| AC-9 | R2.3b | 842.1 | `git wt cargo val -p proxima-model-interop --test grammar_step_allocs` with each of `--features std`, `--features std,metal` | 1 passed on each |
 | AC-10 | R3 | 842.1 | `git wt cargo val -p proxima-model-interop --test grammar_advance_on_commit --features std` | 4 passed, state sequences checked against a hand-derived worked grammar (oracle: shares no code with the decode loop) |
-| AC-11a | R4 | 843.0 | `git wt cargo val -p proxima-model-interop --test accept_rows_default --features std` | 2 passed |
-| AC-11b | R4 | 843.2 | `git wt cargo val -p proxima-model-interop --test grammar_speculative_cut --features std` | 4 passed, accepted counts and states checked against a hand-derived worked grammar (oracle: shares no code with the cut) |
-| AC-12 | R5.4 | 844.4 | `scripts/guard-run.sh 1200 -- git wt cargo val --manifest-path tools/llama-arm/Cargo.toml --test grammar_parity` | 5 passed, with a known-good control per test: llama.cpp's own constrained output on the same trace is accepted by the grammar |
+| AC-11a | R4.1 | 843.0 | `git wt cargo val -p proxima-model-interop --test accept_rows_default --features std` | 2 passed |
+| AC-11b | R4.1, R4.2 | 843.2 | `git wt cargo val -p proxima-model-interop --test grammar_speculative_cut --features std` | 4 passed, accepted counts and states checked against a hand-derived worked grammar (oracle: shares no code with the cut) |
+| AC-12 | R5.4 | 844.4 | `scripts/guard-run.sh 1200 -- git wt cargo val --manifest-path tools/llama-arm/Cargo.toml --test grammar_parity` | 5 passed, each asserting a forbidden-token count of 0 over the sampled tokens, with a known-good control per test: llama.cpp's own constrained output on the same trace is accepted by the grammar |
 | AC-13 | R5.1 | 844.1 | `git wt cargo val -p proxima-model-interop --test grammar_settings --features std` | 6 passed |
 | AC-14 | R5.2 | 844.2 | `git wt cargo val -p proxima-model-interop --test grammar_determinism --features std` | 2 passed |
 | AC-15 | R5.3 | 844.3 | `git wt cargo val -p proxima-model-interop --test grammar_replay --features std` | 2 passed |
-| AC-16 | R2.3 | 845.1 | `git wt cargo val -p proxima-model-interop --test decode_step_allocs` with each of `--features std`, `--features std,metal` | 2 passed on each |
+| AC-16 | R2.3c | 845.1 | `git wt cargo val -p proxima-model-interop --test decode_step_allocs` with each of `--features std`, `--features std,metal` | 2 passed on each |
 
 ## Constraints (binding, from AGENTS.md and the owner's rules)
 
@@ -97,15 +100,15 @@ Option (a), a dense token-level automaton whose mask rows are indexed by state, 
 
 - existing ir: `Op::Elementwise` (`proxima-tensor/src/op.rs:227`) with an `IndexMap::Computed` operand (`proxima-tensor/src/map.rs:164-167`), then `ScalarOp::Greater` and `ScalarOp::Select` (`proxima-tensor/src/op.rs:77`), appended at the two append sites.
 - shared lowering: `render::elementwise` (`omega/src/render/elementwise.rs:27`), whose gather fetch goes through `Dialect::gather_fetch` (`omega/src/render/dialect.rs:123`), which Msl, Cuda and Wgsl all spell; the format is the table leaf's own, never chosen by code.
-- Floor: 841.1a derives `greedy_argmax`'s floor and ceiling from the logits root's `FloatLayout::max_normal` (`proxima-numeric/src/float_layout.rs:360`), and the mask floor from one new `FloatLayout` method.
-- deletes bespoke: the two `scalar_constant(f32::MIN/f32::MAX)` calls at `proxima-tensor/src/spec/primitives.rs:987-988`, replaced by `scalar_constant_like` over the logits node in 841.1a; it adds and deletes no row of the `docs/omega/08-the-ir.md` section 6 debt map, because the mask renders through `render::elementwise` (`omega/src/render/elementwise.rs:27`) on every dialect.
+- Floor: 841.1a derives the mask floor from one new `FloatLayout` method over the logits root's layout (`proxima-numeric/src/float_layout.rs:360`).
+- deletes bespoke: none; it adds and deletes no row of the `docs/omega/08-the-ir.md` section 6 debt map, because the mask renders through `render::elementwise` (`omega/src/render/elementwise.rs:27`) on every dialect.
 - Refusals are variants of the existing `TokenizerError` (`proxima-tokenizer/src/error.rs:11`) and `InteropError`; `Forbidden` stays its own step-time type.
 
 ## Dependency order
 
-DAG, each edge a dependency its successor reads, except 840.3b -> 841.1a, which is the refutation gate (Refutation condition):
+DAG, each edge a dependency its successor reads:
 
-- 840.2 (IR, GBNF) -> 840.3a (compile) -> {840.3b (measure), 840.3c (host allocation proof), 840.4}; 840.3b -> 844.1; {840.3a, 840.3b} -> 841.1a -> 841.1b.
+- 840.2 (IR, GBNF) -> 840.3a (compile) -> {840.3c (host allocation proof), 840.4, 844.1, 841.1a}; 841.1a -> 841.1b.
 - {840.3a, 841.1a} -> 841.0a; {841.0a, 841.1b, 844.1, 840.4} -> 841.0b.
 - 841.0b -> 842.1.
 - 843.0 has no predecessor in this card and may land first; {843.0, 841.0b, 842.1} -> 843.2.
