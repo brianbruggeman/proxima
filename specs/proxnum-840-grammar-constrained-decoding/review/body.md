@@ -297,3 +297,26 @@ Review count per unit: SPEC.md 5 under D4, TASKS.md 5 under D4. Document only: n
 ### checks
 - greps below.
 - `grep -c "841\.3" SPEC.md TASKS.md` printed 0 and 0; `grep -c "last bullet" SPEC.md` 0; `grep -c "^## Context" SPEC.md` 1.
+
+## Round 6 (coherent-review round 6 under D4)
+
+Review count per unit: SPEC.md 6 under D4, TASKS.md 6 under D4. Document only: no cargo, no quiet-box wait. Edits made with the Edit tool. One acceptance criterion added (AC-6c) to close the insufficient R2.4 row, naming owner bullet 2; no slice added. Cites read before editing: decode.rs:4165-4172, greedy_device.rs:38-46,90-94.
+
+### applied (14 rows received, 8 applied, 6 outside, 0 rejected)
+- R2.4 floor half (insufficient): new AC-6c, `git wt cargo val -p proxima-numeric --test float_layout_floor`, 2 passed, owner bullet 2; TASKS 841.1a discharges AC-6a and AC-6c; the "never backend-specific kernel text" half is removed from R2.4 (it stays in Constraints "Backend chosen last", no counted row claimed); AC-6a and AC-6b no longer list R2.4. Cases moved to seeds/841.md round 6.
+- R2.1 CUDA/WGSL clause (claim-error): removed; open item stays in seeds/841.md.
+- AC-3 discharges cell (two rows, SPEC.md:54): now "none: refutation gate (Refutation condition)"; no R row added.
+- TASKS 842 heading (two rows): now (R3, R2.3).
+- SPEC.md:98 last sentence (claim-error): replaced by the render::elementwise / Msl-probe statement with pointer to outside.md row 1.
+- SPEC.md:87 Out of scope (claim-error): suppress_ids and ignore_eos stay for unconstrained runs; a constrained run passes no suppressed ids; mechanics in seeds/841.md round 6 (841.0b open item).
+
+### rejected
+- none.
+
+### outside-diff (recorded in outside.md, not absorbed)
+- ledger round numbering and edit method.
+- omega door: DoorStage/Door loops; Reader, Writer, NoSink; DoorBatch f32 and named_blocks; DoorConfig; the door overview row (one entry, merged with the DoorStage row's cite set).
+
+### checks
+- greps below.
+- `grep -c door SPEC.md TASKS.md` printed 0 and 0; `grep -c AC-6c SPEC.md TASKS.md seeds/841.md` printed 1, 1, 3; `grep -c "CUDA and WGSL get" SPEC.md` printed 0.

@@ -14,12 +14,12 @@ Order: SPEC.md Dependency order.
 - [ ] 840.4 JSON schema lowers to the same IR. Needs 840.3a. Discharges AC-4.
 
 ## PROXNUM-841 mask seam in the sampler path (R2)
-- [ ] 841.1a the device mask chain over a scalar table. Needs 840.3a, 840.3b. Discharges AC-6a.
+- [ ] 841.1a the device mask chain over a scalar table. Needs 840.3a, 840.3b. Discharges AC-6a and AC-6c.
 - [ ] 841.1b packed leaf encode and bind. Needs 841.1a. Discharges AC-6b.
 - [ ] 841.0a append the mask node at site 1 once per (source program hash, mask-table row count). Needs 840.3a, 841.1a. Discharges AC-5a.
 - [ ] 841.0b append site 2 and request wiring from settings to bind. Needs 841.0a, 841.1b, 844.1, 840.4. Discharges AC-5b.
 
-## PROXNUM-842 advance on commit (R3)
+## PROXNUM-842 advance on commit (R3, R2.3)
 - [ ] 842.1 the decode loop steps the FSM from the committed token only, and binds the per-step row id `row_of(state)` as the row-index input at both sites. Needs 841.0b. Discharges AC-10 and AC-9 (constrained against unconstrained allocation delta).
 
 ## PROXNUM-843 speculative reject (R4)

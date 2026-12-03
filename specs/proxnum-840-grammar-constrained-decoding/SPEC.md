@@ -32,10 +32,10 @@ Each owner bullet maps to the R rows named here; each R maps to at least one AC 
 | id | ticket | owner bullet | requirement |
 |---|---|---|---|
 | R1 | PROXNUM-840 | 1 | One grammar IR. GBNF and JSON schema lower into it; nothing downstream reads a surface syntax. The core is sans-IO: `(state, committed_token) -> state`, and each state names its allowed-token mask over the model's vocabulary. |
-| R2.1 | PROXNUM-841 | 2 | The mask is applied on device, as the 840.1 mask chain of existing `Elementwise` ops (gather, `Greater`, `Select`) appended to the device program over the logits row of every logits root `active_logits_root` can take and of the placed-kv loop root, so the first generated token is masked as well as every later one. On Metal this is proven by AC-6b; CUDA and WGSL get the chain from the shared lowering with no counted row on this host. Reading of owner bullet 2's "observed over logits row" (the owner may overturn it, as D1-D4): the seam is the logits-row -> logits-row node (`proxima-tensor/specs/pipeline-as-data/frontier.md:31`, N1) that replaces the logits root at interop's two append sites, which are the call site. |
+| R2.1 | PROXNUM-841 | 2 | The mask is applied on device, as the 840.1 mask chain of existing `Elementwise` ops (gather, `Greater`, `Select`) appended to the device program over the logits row of every logits root `active_logits_root` can take and of the placed-kv loop root, so the first generated token is masked as well as every later one. On Metal this is proven by AC-6b. Reading of owner bullet 2's "observed over logits row" (the owner may overturn it, as D1-D4): the seam is the logits-row -> logits-row node (`proxima-tensor/specs/pipeline-as-data/frontier.md:31`, N1) that replaces the logits root at interop's two append sites, which are the call site. |
 | R2.2 | PROXNUM-841 | 2 | O(1) lookup: the mask is found by one row index, no search, and the device program has a fixed op count whatever the grammar (AC-5a). |
 | R2.3 | PROXNUM-840, PROXNUM-841, PROXNUM-842, PROXNUM-845 | 2 | Zero heap allocation per step (D1): AC-8, AC-9 and AC-16. |
-| R2.4 | PROXNUM-841 | 2 | The mask chain (840.1 decision) is lowered through omega's shared path, never backend-specific kernel text, and its floor value is derived from the logits root's float layout. |
+| R2.4 | PROXNUM-841 | 2 | The mask chain's (840.1 decision) floor value is derived from the logits root's float layout, never spelled. |
 | R3 | PROXNUM-842 | 3 | Advance on commit: the FSM steps only when a token is committed (sampled and accepted), never on a proposed or drafted token. |
 | R4 | PROXNUM-843 | 4 | Speculative reject: a drafted token the grammar forbids ends the run that `AcceptRule::accepted_rows` counts (truncate, then count, D2), and the FSM state after the round is the state at the accepted count, so a rejected draft never leaves it advanced. |
 | R5.1 | PROXNUM-844 | 5 | The grammar is configured through conflaguration (`Settings` + builder house pattern), config and builder equal. |
@@ -51,12 +51,13 @@ Every command is run from the worktree after the quiet-box wait. A count other t
 |---|---|---|---|---|
 | AC-1 | R1 | 840.2 | `git wt cargo val -p proxima-tokenizer --test grammar_gbnf` and the same command with `--no-default-features --features alloc` | 10 passed on each command |
 | AC-2 | R1 | 840.3a | `git wt cargo val -p proxima-tokenizer --test grammar_core --features gguf` | 14 passed |
-| AC-3 | R2.1 (refutation gate, see Refutation condition) | 840.3b | `git wt cargo val -p proxima-tokenizer --test grammar_tables --features gguf` | 3 passed |
+| AC-3 | none: refutation gate (Refutation condition) | 840.3b | `git wt cargo val -p proxima-tokenizer --test grammar_tables --features gguf` | 3 passed |
 | AC-4 | R1 | 840.4 | `git wt cargo val -p proxima-tokenizer --test grammar_json_schema --features hf,gguf` | 12 passed, each conformance run checked against the `jsonschema` crate as the independent oracle |
 | AC-5a | R2.1, R2.2 | 841.0a | `git wt cargo val -p proxima-model-interop --test grammar_mask_programs --features std` | 14 passed |
 | AC-5b | R2.1 | 841.0b | `git wt cargo val -p proxima-model-interop --test grammar_mask_wiring --features std` | 3 passed |
-| AC-6a | R2.1, R2.4 | 841.1a | `git wt cargo val -p proxima-model-interop --test grammar_mask_seam --features std,metal`; and `git wt cargo val -p proxima-numeric --test doc_citations` | 4 passed; `doc_citations` 13 passed |
-| AC-6b | R2.1, R2.4 | 841.1b | `git wt cargo val -p proxima-model-interop --test grammar_mask_packed --features std,metal` | 6 passed |
+| AC-6a | R2.1 | 841.1a | `git wt cargo val -p proxima-model-interop --test grammar_mask_seam --features std,metal`; and `git wt cargo val -p proxima-numeric --test doc_citations` | 4 passed; `doc_citations` 13 passed |
+| AC-6b | R2.1 | 841.1b | `git wt cargo val -p proxima-model-interop --test grammar_mask_packed --features std,metal` | 6 passed |
+| AC-6c | R2.4 (owner bullet 2) | 841.1a | `git wt cargo val -p proxima-numeric --test float_layout_floor` | 2 passed, over every scalar layout including non-binary32 ones, so a spelled floor fails |
 | AC-8 | R2.3 | 840.3c | `git wt cargo val -p proxima-tokenizer --test grammar_step_allocs --features gguf` | 1 passed |
 | AC-9 | R2.3 | 842.1 | `git wt cargo val -p proxima-model-interop --test grammar_step_allocs` with each of `--features std`, `--features std,metal` | 1 passed on each |
 | AC-10 | R3 | 842.1 | `git wt cargo val -p proxima-model-interop --test grammar_advance_on_commit --features std` | 4 passed |
@@ -84,7 +85,7 @@ Every command is run from the worktree after the quiet-box wait. A count other t
 - Non-greedy sampler parity with llama.cpp (the finite floor against llama's -inf); parity is greedy-only, and no check in this card records the sampled gap.
 - `speculative_accept_sampled` (no interop caller) and a masked target distribution for it.
 - Lazy and trigger grammars, which refuse.
-- Converting `suppress_ids` or unconstrained `ignore_eos`: both stay as they are.
+- Converting `suppress_ids` or unconstrained `ignore_eos`: both stay as they are for unconstrained runs. A constrained run passes no suppressed ids to the greedy key, because `compile` already forbids the eog ids in every mask row under `ignore_eos`, so the constrained device program has one mask chain and no `f32::MIN.next_up()`.
 
 ## Context
 
@@ -95,7 +96,7 @@ The survey of today's seams, the tables, the refusals, the gates per minted type
 Option (a), a dense token-level automaton whose mask rows are indexed by state, lowered from one flat rule IR in `proxima-tokenizer` (sans-IO, `alloc` tier) and applied as a fixed chain of `Elementwise` ops (gather, `Greater`, `Select`) after the logits root at the two append sites, once per (source program hash, mask-table row count), never per step. Option (b), the XGrammar split, is rejected: its mask is not a function of state and its patch needs a scatter `Reduce`, which every GPU emitter refuses.
 
 - existing ir: `Op::Elementwise` with an `IndexMap::Computed` operand (`embedding_lookup_as`, `proxima-tensor/src/spec/primitives.rs:760-791`), then `ScalarOp::Greater` and `ScalarOp::Select` (`proxima-tensor/src/op.rs:97-104`), appended at the two append sites, not at `greedy_device.rs:41-47`.
-- shared lowering: `render::elementwise` (`omega/src/render/elementwise.rs:27`), the gather through `Dialect::gather_fetch` (`omega/src/render/dialect.rs:123`) and the packed read through `render::read` (`omega/src/render/block.rs:1323`); admission through `admit_formats` (`omega/src/bind_plan.rs:222`); the format is the table leaf's own: the bound operand's fourth slot for a packed codec, the table Input's dtype for a scalar format (`docs/omega/08-the-ir.md:92-95`). Every backend gets the mask from the same lowering.
+- shared lowering: `render::elementwise` (`omega/src/render/elementwise.rs:27`), the gather through `Dialect::gather_fetch` (`omega/src/render/dialect.rs:123`) and the packed read through `render::read` (`omega/src/render/block.rs:1323`); admission through `admit_formats` (`omega/src/bind_plan.rs:222`); the format is the table leaf's own: the bound operand's fourth slot for a packed codec, the table Input's dtype for a scalar format (`docs/omega/08-the-ir.md:92-95`). Every dialect renders the chain through `render::elementwise`. Packed-table admission is the Msl probe (`reads_format`, `omega/src/bind_plan.rs:214-219`), so on CUDA and WGSL only a packed AC-6b run would prove the packed table; the missing shared piece is `review/outside.md` row 1.
 - Floor: 841.1a derives `greedy_argmax`'s floor and ceiling from the logits root's `FloatLayout::max_normal` (`proxima-numeric/src/float_layout.rs:360`), and the mask floor from one new `FloatLayout` method.
 - deletes bespoke: the two `scalar_constant(f32::MIN/f32::MAX)` calls at `proxima-tensor/src/spec/primitives.rs:987-988`, replaced by `scalar_constant_like` over the logits node in 841.1a; it adds and deletes no row of the `docs/omega/08-the-ir.md` section 6 debt map, because the mask renders through `render::elementwise` (`omega/src/render/elementwise.rs:27`) on every dialect.
 - Refusals are variants of the existing `TokenizerError` (`proxima-tokenizer/src/error.rs:11`) and `InteropError`; `Forbidden` stays its own step-time type.
