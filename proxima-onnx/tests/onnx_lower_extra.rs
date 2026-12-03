@@ -1,6 +1,7 @@
 //! `LayerNormalization`, `Gelu`, `Squeeze`, `Expand` and the pointwise
 //! activations `Abs`, `Celu`, `Elu`, `HardSigmoid`, `HardSwish`, `LeakyRelu`,
-//! `Mish` and `Swish` lowered through
+//! `Mish`, `Swish`, `SwiGLU`, `Selu`, `Softplus`, `Softsign`, `ThresholdedRelu`,
+//! `Shrink`, `PRelu` and `Clip` lowered through
 //! [`proxima_onnx::lower::lower_graph`] and evaluated on the CPU backend.
 //! Numeric expectations are hand-derived from the formulas in the ONNX
 //! `Operators.md` (cited per case) and written as literals; each numeric
@@ -798,6 +799,93 @@ fn onnx_lower_extra_prelu_rejects_a_slope_that_does_not_broadcast_to_x() {
 
     assert!(
         matches!(&outcome, Err(LowerError::UnsupportedShape { op_type, .. }) if op_type == "PRelu"),
+        "{outcome:?}"
+    );
+}
+
+macro_rules! run_clip {
+    ($inputs:expr, $attribute:expr, $bounds:expr) => {{
+        let mut initializer = vec![float_tensor("x", &[3], &[-2.0, 0.0, 2.0])];
+        initializer.extend(
+            $bounds
+                .iter()
+                .map(|&(name, bound)| float_tensor(name, &[], &[bound])),
+        );
+        run(vec![node("Clip", $inputs, "y", $attribute)], initializer)
+    }};
+}
+
+// node test test_clip_example: min = -1, max = 1
+#[test]
+fn onnx_lower_extra_clip_node_example() {
+    let (actual, _) = run_clip!(
+        &["x", "min", "max"],
+        Vec::new(),
+        [("min", -1.0), ("max", 1.0)]
+    )
+    .expect("lower Clip");
+
+    assert_close!("Clip", actual, [-1.0, 0.0, 1.0]);
+}
+
+// absent bound inputs (empty name) leave that side open
+#[test]
+fn onnx_lower_extra_clip_min_only() {
+    let (actual, _) = run_clip!(&["x", "min"], Vec::new(), [("min", -1.0)]).expect("lower Clip");
+
+    assert_close!("Clip", actual, [-1.0, 0.0, 2.0]);
+}
+
+#[test]
+fn onnx_lower_extra_clip_max_only() {
+    let (actual, _) = run_clip!(&["x", "", "max"], Vec::new(), [("max", 1.0)]).expect("lower Clip");
+
+    assert_close!("Clip", actual, [-2.0, 0.0, 1.0]);
+}
+
+// spec: min > max sets every element to max
+#[test]
+fn onnx_lower_extra_clip_min_greater_than_max_yields_max() {
+    let (actual, _) = run_clip!(
+        &["x", "min", "max"],
+        Vec::new(),
+        [("min", 2.0), ("max", 1.0)]
+    )
+    .expect("lower Clip");
+
+    assert_close!("Clip", actual, [1.0, 1.0, 1.0]);
+}
+
+// opset 6 form: bounds are attributes
+#[test]
+fn onnx_lower_extra_clip_attribute_bounds() {
+    let (actual, _) = run_clip!(
+        &["x"],
+        vec![float_attribute("min", -1.0), float_attribute("max", 1.0)],
+        [("", 0.0); 0]
+    )
+    .expect("lower Clip");
+
+    assert_close!("Clip", actual, [-1.0, 0.0, 1.0]);
+}
+
+#[test]
+fn onnx_lower_extra_clip_without_bounds_is_the_identity() {
+    let (actual, _) = run_clip!(&["x"], Vec::new(), [("", 0.0); 0]).expect("lower Clip");
+
+    assert_close!("Clip", actual, [-2.0, 0.0, 2.0]);
+}
+
+#[test]
+fn onnx_lower_extra_clip_rejects_a_non_finite_attribute_bound() {
+    let outcome = run_clip!(
+        &["x"],
+        vec![float_attribute("max", ConstantLiteral::NAN)],
+        [("", 0.0); 0]
+    );
+
+    assert!(
+        matches!(&outcome, Err(LowerError::UnsupportedShape { reason, .. }) if reason.contains("max")),
         "{outcome:?}"
     );
 }

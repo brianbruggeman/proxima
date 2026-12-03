@@ -2,7 +2,8 @@
 //! standard-domain ops BERT-family exporters emit that the first 48
 //! [`lower_node`](super) arms lack, plus the eight pointwise activations
 //! `Abs`, `Celu`, `Elu`, `HardSigmoid`, `HardSwish`, `LeakyRelu`, `Mish` and
-//! `Swish`. Each is a composition of the same
+//! `Swish`, and `SwiGLU`, `Selu`, `Softplus`, `Softsign`, `ThresholdedRelu`,
+//! `Shrink`, `PRelu` and `Clip`. Each is a composition of the same
 //! closed vocabulary the parent module teaches -- `Elementwise`, `Reduce`,
 //! `Constant` over [`ScalarOp`] bodies and [`IndexMap`] addressing -- so no
 //! new `Op` form or `ScalarOp` is introduced (see [`crate`]'s scope note).
@@ -887,6 +888,80 @@ pub(super) fn lower_prelu(
         &input.shape,
     )?;
     let result = pointwise_select(program, gate, input.node, negative, rank);
+    bind_pointwise(values, node, input, result);
+    Ok(())
+}
+
+fn optional_finite(
+    node: &NodeProto<'_>,
+    name: &str,
+) -> Result<Option<ConstantLiteral>, LowerError> {
+    match attr_float(node, name) {
+        Some(value) if !value.is_finite() => Err(reject(
+            node,
+            alloc::format!("Clip attribute {name} = {value} is not finite"),
+        )),
+        other => Ok(other),
+    }
+}
+
+fn clip_bound(
+    program: &mut Vec<Op>,
+    values: &alloc::collections::BTreeMap<String, Value>,
+    node: &NodeProto<'_>,
+    index: usize,
+    name: &str,
+) -> Result<Option<NodeId>, LowerError> {
+    if optional_input(node, index).is_none() {
+        return Ok(optional_finite(node, name)?.map(|bound| constant_scalar(program, bound)));
+    }
+    let bound = lookup(values, node, index)?;
+    if !bound.shape.is_empty() {
+        return Err(reject(
+            node,
+            alloc::format!(
+                "Clip input {index} must be a scalar, got shape {:?}",
+                bound.shape
+            ),
+        ));
+    }
+    Ok(Some(bound.node))
+}
+
+fn clamp_by(
+    program: &mut Vec<Op>,
+    body: ScalarOp,
+    source: NodeId,
+    bound: NodeId,
+    rank: usize,
+) -> NodeId {
+    let operands = alloc::vec![
+        (source, IndexMap::Affine(identity_pattern(rank))),
+        (bound, IndexMap::Affine(scalar_broadcast_pattern(rank))),
+    ];
+    build_elementwise(program, body, operands)
+}
+
+/// `Clip(x, min?, max?) = Minimum(max, Maximum(x, min))`. The bounds are the
+/// optional scalar inputs (opset 11+) or, absent those, the `min` / `max`
+/// float attributes (opset 6); a missing bound is no bound. `min > max`
+/// yields `max` everywhere, as the spec states.
+pub(super) fn lower_clip(
+    program: &mut Vec<Op>,
+    values: &mut alloc::collections::BTreeMap<String, Value>,
+    node: &NodeProto<'_>,
+) -> Result<(), LowerError> {
+    let input = lookup(values, node, 0)?.clone();
+    let rank = real_rank(&input);
+    let lower = clip_bound(program, values, node, 1, "min")?;
+    let upper = clip_bound(program, values, node, 2, "max")?;
+    let mut result = input.node;
+    if let Some(bound) = lower {
+        result = clamp_by(program, ScalarOp::Maximum, result, bound, rank);
+    }
+    if let Some(bound) = upper {
+        result = clamp_by(program, ScalarOp::Minimum, result, bound, rank);
+    }
     bind_pointwise(values, node, input, result);
     Ok(())
 }
