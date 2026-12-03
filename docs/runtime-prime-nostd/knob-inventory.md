@@ -10,14 +10,17 @@ scratch, competing against **named incumbents** on the incumbent's **home
 turf** (per disciplined-component gate point 13). The Cargo features compose
 the primitives; the primitives are the work.
 
-Reference: `rust/docs/telemetry/discipline.md`.
+Current head-to-head numbers live in `docs/proxima-vs-x/`, each with its
+date, machine and commit; this inventory carries none.
 
   - C1 ring: SPSC ring vs flume::bounded / crossbeam_queue::ArrayQueue /
-    tokio::sync::mpsc / CausalIndex Vec<Mutex<Vec<_>>>. Measured **11.6× faster
-    than crossbeam at 1k cap, 4.4× faster at 1M**. ~3.3 ns/item at 1M cap.
+    tokio::sync::mpsc / CausalIndex Vec<Mutex<Vec<_>>>
+    (`proxima-core/benches/bench_ring.rs`; results in
+    `docs/proxima-vs-x/proxima-vs-flume-crossbeam.md`).
   - C2 id: W3C traceparent parser vs faster-hex (SIMD) / hex (scalar) /
-    opentelemetry::trace::TraceContextExt. Measured **5.4× faster than
-    opentelemetry parse**; matches NEON faster-hex on 16-byte payload.
+    an opentelemetry hand-split plus `TraceId::from_hex`; opentelemetry has no
+    traceparent parser (`proxima-telemetry/benches/bench_id.rs`; results in
+    `docs/proxima-vs-x/proxima-vs-tracing-opentelemetry.md`).
   - C3-C15: each carries its own discipline-log row, bench numbers, opt-sweep
     table, and design-favors labels. `legacy` module preserves the
     pre-component surface for compatibility.
