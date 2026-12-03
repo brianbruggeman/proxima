@@ -231,7 +231,7 @@ pub(crate) fn classify_packed_row_block_facts(
         if packed_row_block_token_total(&block, &resolved.extents) > 1 {
             return Err(PackedRowBlockRejection::MultiRowBodyMissing);
         }
-        if !block_row_body_rendered(resolved, &block) {
+        if !block_row_body_rendered(resolved, &block, executes) {
             return Err(PackedRowBlockRejection::BlockBodyNotRendered);
         }
     }
@@ -247,20 +247,28 @@ pub(crate) fn classify_packed_row_block_facts(
 pub(crate) fn activation_buffer_is_word(dtype: DType, executes: &Executes) -> bool {
     let layout = match dtype {
         DType::Layout(layout) => Some(layout),
-        DType::Bool => executes.word_layout,
+        _ => executes.word_layout,
     };
     layout
         .and_then(|layout| executes.buffer_row(&layout))
         .is_some_and(|row| executes.is_word(&row))
 }
 
-pub(crate) fn block_row_body_rendered(resolved: &BoundOp, block: &PackedRowBlock) -> bool {
+fn dtype_is_word(dtype: DType, executes: &Executes) -> bool {
+    matches!(dtype, DType::Layout(layout) if executes.is_word(&layout))
+}
+
+pub(crate) fn block_row_body_rendered(
+    resolved: &BoundOp,
+    block: &PackedRowBlock,
+    executes: &Executes,
+) -> bool {
     let BoundOpKind::Reduce { reduce_op, .. } = &resolved.kind else {
         return false;
     };
     block_codec_row_body_rendered(
         is_plain_product_reduce(resolved, *reduce_op, block.weight, block.other),
-        resolved.dtype == DType::FLOAT32,
+        dtype_is_word(resolved.dtype, executes),
     )
 }
 
@@ -274,7 +282,7 @@ pub(crate) fn level_row_body_rendered(
     };
     level_codec_row_body_rendered(
         is_plain_product_reduce(resolved, *reduce_op, block.weight, block.other),
-        resolved.dtype == DType::FLOAT32,
+        dtype_is_word(resolved.dtype, executes),
         executes,
     )
 }
@@ -585,7 +593,9 @@ const COVER_BYTE_BITS: u32 = 8;
 
 pub(crate) fn level_run_shape(table: &LevelTable) -> (usize, usize) {
     match table {
-        LevelTable::SignedGrid { lanes, .. } => (usize::from(*lanes), SIGNED_GRID_THREADS_PER_BLOCK),
+        LevelTable::SignedGrid { lanes, .. } => {
+            (usize::from(*lanes), SIGNED_GRID_THREADS_PER_BLOCK)
+        }
         _ => (LEVEL_RUN_ELEMENTS, LEVEL_THREADS_PER_BLOCK),
     }
 }
@@ -598,43 +608,76 @@ pub(crate) fn sub_block_cover(
     lanes: usize,
 ) -> Result<(usize, usize, usize, usize), &'static str> {
     let sub = layout.sub.as_ref().ok_or("no sub-blocks")?;
-    require_cover(layout.scale_runs.is_none() && layout.multiplier == 1, "plain code multiplier")?;
+    require_cover(
+        layout.scale_runs.is_none() && layout.multiplier == 1,
+        "plain code multiplier",
+    )?;
     require_cover(layout.min.is_none() && sub.min.is_none(), "no min")?;
     require_cover(layout.element.packed_radix == 0, "plane coded element")?;
     let scale_plane = sub.scale.low;
     let scale_digit = scale_plane.digits[0];
-    let signed_bytes = sub.scale.code == FloatLayout::INT8;
-    require_cover(!signed_bytes || sub.scale_multiplier == 1, "plain Q6_K scale")?;
+    let signed_bytes = sub.scale.code.is_signed_integer();
+    require_cover(
+        !signed_bytes || sub.scale_multiplier == 1,
+        "plain Q6_K scale",
+    )?;
     if signed_bytes {
-        require_cover(sub.scale.high.is_none() && sub.scale.bias == 0, "whole sub-block scale code")?;
+        require_cover(
+            sub.scale.high.is_none() && sub.scale.bias == 0,
+            "whole sub-block scale code",
+        )?;
         require_cover(
             scale_plane.bits == 8
                 && scale_digit.radix == sub.count
                 && u32::from(scale_digit.stride_bits) == COVER_BYTE_BITS,
             "one scale byte per sub-block",
         )?;
-        require_cover(scale_plane.base_bits.is_multiple_of(COVER_BYTE_BITS), "scale bytes are aligned")?;
+        require_cover(
+            scale_plane.base_bits.is_multiple_of(COVER_BYTE_BITS),
+            "scale bytes are aligned",
+        )?;
     }
     let lane_digit = layout.element.low.digits[0];
     match grid_lanes {
         Some(grid) => {
-            require_cover(lane_digit.stride_bits == 0 && lane_digit.radix == u16::from(grid), "a grid code covers its lanes")?;
+            require_cover(
+                lane_digit.stride_bits == 0 && lane_digit.radix == u16::from(grid),
+                "a grid code covers its lanes",
+            )?;
             require_cover(run == usize::from(grid), "a grid run is its lanes")?;
         }
-        None => require_cover(u32::from(lane_digit.stride_bits) == COVER_BYTE_BITS, "lane digit steps one byte")?,
+        None => require_cover(
+            u32::from(lane_digit.stride_bits) == COVER_BYTE_BITS,
+            "lane digit steps one byte",
+        )?,
     }
     let lane_elements = usize::from(lane_digit.radix);
-    require_cover(lane_elements.is_multiple_of(run), "run divides the lane digit")?;
+    require_cover(
+        lane_elements.is_multiple_of(run),
+        "run divides the lane digit",
+    )?;
     let lane_runs = lane_elements / run;
-    require_cover(threads_per_block.is_multiple_of(lane_runs) && lanes.is_multiple_of(threads_per_block), "threads tile the block")?;
+    require_cover(
+        threads_per_block.is_multiple_of(lane_runs) && lanes.is_multiple_of(threads_per_block),
+        "threads tile the block",
+    )?;
     let owned = threads_per_block / lane_runs;
     let elements = usize::from(layout.elements);
     let rest = elements / lane_elements;
-    require_cover(rest.is_multiple_of(owned) && owned >= 1, "threads divide the rest digits")?;
+    require_cover(
+        rest.is_multiple_of(owned) && owned >= 1,
+        "threads divide the rest digits",
+    )?;
     let covered = rest / owned;
     let span = elements / usize::from(sub.count);
-    require_cover(run <= span && span.is_multiple_of(run), "sub-blocks hold whole runs")?;
-    require_cover(!signed_bytes || lane_elements.is_multiple_of(span), "sub-blocks hold whole lane digits")?;
+    require_cover(
+        run <= span && span.is_multiple_of(run),
+        "sub-blocks hold whole runs",
+    )?;
+    require_cover(
+        !signed_bytes || lane_elements.is_multiple_of(span),
+        "sub-blocks hold whole lane digits",
+    )?;
     Ok((lane_elements, lane_runs, owned, covered))
 }
 

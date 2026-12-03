@@ -502,9 +502,11 @@ pub(crate) fn push_kernel_entry<Spelled: AsRef<str>>(
             "    const {element_type}* __restrict__ epi{index},\n"
         ));
     }
+    let cuda = Cuda { target };
+    let index_element = cuda.scalar(cuda.word()).unwrap_or_default();
     for slot in 0..gather_count {
         source.push_str(&format!(
-            "    const float* __restrict__ gather_idx{slot},\n"
+            "    const {index_element}* __restrict__ gather_idx{slot},\n"
         ));
     }
     source.push_str(&format!("    {element_type}* __restrict__ out,\n"));

@@ -3010,7 +3010,7 @@ pub(super) fn classify_packed_row_block(
         if packed_row_block_token_total(&block, &resolved.extents) > 1 {
             return Err(PackedRowBlockRejection::MultiRowBodyMissing);
         }
-        if !block_row_body_rendered(resolved, &block) {
+        if !block_row_body_rendered(resolved, &block, &facts) {
             return Err(PackedRowBlockRejection::BlockBodyNotRendered);
         }
     }
@@ -3339,8 +3339,7 @@ pub(super) fn classify_tiled_gemm(
         // limit" was this fold, not yet written).
         let weight_layout = &resolved.operands()[weight].1;
         let other_layout = &resolved.operands()[other].1;
-        let (_, token_axes, feature_axes) =
-            split_tiled_axes(resolved, weight, output_axes)?;
+        let (_, token_axes, feature_axes) = split_tiled_axes(resolved, weight, output_axes)?;
         if token_axes.is_empty() || feature_axes.is_empty() {
             return Err(TiledGemmRejection::AxisOwnershipAmbiguous);
         }
@@ -3524,8 +3523,7 @@ fn grouped_token_axes_fit(token_axes: &[u16]) -> Result<(), TiledGemmRejection> 
 /// [`EmitKnobs::tiled_gemm_disable`], or it is `Q4_0` while [`EmitKnobs::tiled_gemm_q4_0`] is
 /// off. The classifier and `executes_for`'s `tiled_gemm_disabled` fact read this one predicate.
 pub(super) fn tiled_gemm_format_switched_off(knobs: &EmitKnobs, codec: Codec) -> bool {
-    (codec == Codec::Q4_0 && !knobs.tiled_gemm_q4_0)
-        || tiled_gemm_codec_disabled(knobs, codec)
+    (codec == Codec::Q4_0 && !knobs.tiled_gemm_q4_0) || tiled_gemm_codec_disabled(knobs, codec)
 }
 
 /// `true` only when [`push_tiled_gemm_body`] actually renders its `Codec::

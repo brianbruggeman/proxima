@@ -1312,25 +1312,38 @@ fn run_element_msl(layout: &BlockLayout, name: &str, lane: usize) -> String {
 
 #[cfg(test)]
 mod hardware_type_tests {
-    use super::{HardwareType, buffer_scalar_name, hardware_type};
+    use super::{
+        BUFFER_SCALARS, HardwareType, SCALAR_SPELLINGS, WORD, buffer_scalar_name, hardware_type,
+    };
     use crate::msl::device_scalar_token;
     use crate::msl::dialect::Msl;
     use crate::render::HardwareScalar;
+    use moe_test_json as serde_json;
     use proxima_numeric::DType;
     use proxima_numeric::float_layout::HARDWARE;
 
+    fn row_name(row: HardwareScalar) -> Option<&'static str> {
+        SCALAR_SPELLINGS[row.index()].map(|(name, _)| name)
+    }
+
     #[test]
     fn buffer_scalar_is_the_half_row_for_half_fields_and_the_word_for_every_other_layout() {
+        let word = row_name(WORD);
         for layout in HARDWARE {
-            let before = match hardware_type(&layout) {
-                Some("half") => "half",
-                _ => "float",
-            };
+            let before = hardware_type(&layout)
+                .filter(|name| {
+                    BUFFER_SCALARS
+                        .iter()
+                        .any(|row| row_name(*row) == Some(*name))
+                })
+                .or(word);
 
-            assert_eq!(buffer_scalar_name(&layout), Some(before), "{layout:?}");
-            assert_eq!(device_scalar_token(DType::Layout(layout)), Some(before));
+            assert_eq!(buffer_scalar_name(&layout), before, "{layout:?}");
+            assert_eq!(device_scalar_token(DType::Layout(layout)), before);
         }
-        assert_eq!(device_scalar_token(DType::Bool), Some("float"));
+        let mask =
+            serde_json::from_str::<DType>("\"bool\"").expect("a mask dtype is a config value");
+        assert_eq!(device_scalar_token(mask), word);
     }
 
     #[test]
