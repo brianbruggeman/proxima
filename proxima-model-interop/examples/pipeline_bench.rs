@@ -4,10 +4,10 @@
 //!
 //! ```text
 //! CARGO_TARGET_DIR=/mnt/data3/cargo-target-cuda-spec \
-//! LD_LIBRARY_PATH=/home/bix/proxima-cuda-runtime/lib \
-//! PROXIMA_CUDA_INCLUDE_PATH=/home/bix/proxima-cuda-runtime/include \
+//! LD_LIBRARY_PATH=$CUDA_RUNTIME/lib \
+//! PROXIMA_CUDA_INCLUDE_PATH=$CUDA_RUNTIME/include \
 //! cargo run -p proxima-model-interop --features cuda --example pipeline_bench -- \
-//!     /home/bix/models/qwen3-0.6b-q8_0.gguf "The capital of France is" 8 [repeats]
+//!     $MODELS/qwen3-0.6b-q8_0.gguf "The capital of France is" 8 [repeats]
 //! ```
 //!
 //! Usage: `pipeline_bench <model.gguf> [prompt] [tokens] [repeats]` (repeats
@@ -77,9 +77,8 @@ const BATCH: u32 = 512;
 const CHILD_ENV: &str = "PIPELINE_BENCH_CHILD";
 const QUANTIZATION_ENV: &str = "DECODE_COMPARE_ACTIVATION_QUANTIZATION";
 const KERNEL_CACHE_ENV: &str = "PROXIMA_CUDA_KERNEL_CACHE_DIR";
-const DEFAULT_LLAMA_DIR: &str = "/home/bix/repos/llama.cpp-incumbent/build/bin";
-const DEFAULT_LLAMA_LD: &str =
-    "/usr/local/lib/ollama.stale-0.5.7.bak:/home/bix/repos/llama.cpp-incumbent/build/bin";
+const LLAMA_DIR_ENV: &str = "PIPELINE_BENCH_LLAMA_DIR";
+const LLAMA_LD_ENV: &str = "PIPELINE_BENCH_LLAMA_LD";
 const WARMUP_TOKENS: usize = 2;
 const PROMPT_TOKENS_ENV: &str = "PIPELINE_BENCH_PROMPT_TOKENS";
 const PARAGRAPH: &str = "The history of computing is a story of steady abstraction. Early machines \
@@ -768,13 +767,15 @@ fn last_lines(text: &str, count: usize) -> String {
 }
 
 fn llama_dir() -> String {
-    env::var("PIPELINE_BENCH_LLAMA_DIR").unwrap_or_else(|_| DEFAULT_LLAMA_DIR.to_owned())
+    env::var(LLAMA_DIR_ENV)
+        .unwrap_or_else(|_| panic!("{LLAMA_DIR_ENV} is not set: export it as the llama.cpp build/bin directory"))
 }
 
 fn llama_env() -> [(&'static str, String); 1] {
     [(
         "LD_LIBRARY_PATH",
-        env::var("PIPELINE_BENCH_LLAMA_LD").unwrap_or_else(|_| DEFAULT_LLAMA_LD.to_owned()),
+        env::var(LLAMA_LD_ENV)
+            .unwrap_or_else(|_| panic!("{LLAMA_LD_ENV} is not set: export it as the llama.cpp LD_LIBRARY_PATH")),
     )]
 }
 

@@ -34,7 +34,7 @@ use proxima_tensor::{NodeId, bind_with_fusion, infer, prune_dead};
 use proxima_numeric::NumericPolicy;
 
 #[cfg(all(feature = "metal", target_os = "macos"))]
-const REAL_GEMMA4_E2B_GGUF_PATH: &str = "/Users/brianbruggeman/.ollama/models/blobs/sha256-3646b4c147cd235a44d91df1546d3b7d8e29b547dbe4e1f80856419aa455e6fd";
+const GGUF_PATH_ENV: &str = "PROXIMA_GEMMA4_E2B_GGUF";
 
 #[cfg(all(feature = "metal", target_os = "macos"))]
 fn default_output_dir() -> String {
@@ -143,7 +143,9 @@ fn main() {
         .unwrap_or(0);
     fs::create_dir_all(&output_dir).unwrap_or_else(|error| panic!("create {output_dir}: {error}"));
 
-    let file = File::open(REAL_GEMMA4_E2B_GGUF_PATH).expect("open the real gemma4-E2B checkpoint");
+    let gguf_path = std::env::var(GGUF_PATH_ENV)
+        .unwrap_or_else(|_| panic!("set {GGUF_PATH_ENV} to the gemma4-E2B gguf"));
+    let file = File::open(gguf_path).expect("open the real gemma4-E2B checkpoint");
     // SAFETY: the checkpoint file is not written or truncated by any other
     // process for the duration of this read-only mapping.
     let mapping = unsafe { Mmap::map(&file) }.expect("mmap the real gemma4-E2B checkpoint");

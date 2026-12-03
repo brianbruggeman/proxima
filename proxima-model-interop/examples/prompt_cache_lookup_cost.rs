@@ -7,7 +7,7 @@
 //! `prompt_cache_lookup_cost [shared_header_tokens ...]` (default: `0 512`,
 //! no shared opening and a shared 512-token system prompt).
 //!
-//! `cargo run -p proxima-model-interop --release --features std --example prompt_cache_lookup_cost`
+//! `cargo run -p proxima-model-interop --release --features std,test-support --example prompt_cache_lookup_cost`
 
 use std::process::ExitCode;
 

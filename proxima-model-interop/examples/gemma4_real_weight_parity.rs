@@ -279,8 +279,7 @@ fn ffn_taps(program: &[Op], layer: u32) -> LayerFfnTaps {
 
 fn main() {
     let path = env::args().nth(1).unwrap_or_else(|| {
-        "/Users/brianbruggeman/.ollama/models/blobs/sha256-ea549b7688d4c95019754880c21e3f29c58c985a7a1c3b37b9eebd0a95224129"
-            .to_string()
+        panic!("gemma4_real_weight_parity: the gguf path is required; pass it as the first argument")
     });
     let prompt = env::args()
         .nth(2)

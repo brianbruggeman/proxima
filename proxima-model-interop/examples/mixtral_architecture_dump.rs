@@ -22,7 +22,7 @@ use proxima_model_interop::architecture_from_metadata;
 
 fn main() {
     let path = env::args().nth(1).unwrap_or_else(|| {
-        "/Users/brianbruggeman/.lmstudio/models/NousResearch/Nous-Hermes-2-Mixtral-8x7B-DPO-GGUF/Nous-Hermes-2-Mixtral-8x7B-DPO.Q4_K_S.gguf".to_string()
+        panic!("mixtral_architecture_dump: the mixtral gguf path is required; pass it as the first argument")
     });
     let file_bytes = fs::read(&path).expect("read mixtral gguf");
     let parsed = parse_complete(&file_bytes).expect("parse mixtral gguf");

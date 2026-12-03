@@ -242,7 +242,7 @@ fn max_abs_diff(ours: &[f32], theirs: &[f32]) -> (f32, usize) {
 
 fn main() {
     let model_path = env::args().nth(1).unwrap_or_else(|| {
-        "/Users/brianbruggeman/.lmstudio/models/LiquidAI/LFM2.5-8B-A1B-GGUF/LFM2.5-8B-A1B-Q4_K_M.gguf".to_string()
+        panic!("lfm2_moe_route_diff: the LFM2.5-8B-A1B gguf path is required; pass it as the first argument")
     });
     let oracle_dir = env::args().nth(2).unwrap_or_else(|| {
         panic!("argv[2] is required: directory holding ffn_moe_topk-<layer>.f32 (plus optionally ffn_moe_logits/probs/probs_biased-<layer>.f32 and model.layers.{{}}.* intra-layer dumps) written by the external llama.h oracle-dump probe hooking build_moe_ffn callbacks on LFM2.5-8B-A1B-Q4_K_M.gguf")

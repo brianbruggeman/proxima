@@ -173,13 +173,11 @@ fn fnv64(text: &str) -> u64 {
     hash
 }
 
-const MODEL_PATH: &str = "/Users/brianbruggeman/.ollama/models/blobs/\
-sha256-3646b4c147cd235a44d91df1546d3b7d8e29b547dbe4e1f80856419aa455e6fd";
+const MODEL_PATH_ENV: &str = "PROXIMA_DECODE_MODEL_GGUF";
 
-/// `PROXIMA_DECODE_MODEL_GGUF` names the checkpoint to decode; unset keeps the
-/// gemma4 E2B blob every earlier baseline binary measured.
+/// `PROXIMA_DECODE_MODEL_GGUF` names the checkpoint to decode; it is required.
 fn model_path() -> String {
-    std::env::var("PROXIMA_DECODE_MODEL_GGUF").unwrap_or_else(|_| MODEL_PATH.to_string())
+    std::env::var(MODEL_PATH_ENV).unwrap_or_else(|_| panic!("set {MODEL_PATH_ENV} to the gguf to decode"))
 }
 
 /// Bytes the compiled driver's device has allocated right now; zero where it

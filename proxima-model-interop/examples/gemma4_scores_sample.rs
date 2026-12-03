@@ -5,9 +5,10 @@ use std::path::Path;
 use proxima_gguf::value::{MetadataArray, MetadataValue};
 
 fn main() -> std::io::Result<()> {
-    let candidate = Path::new(
-        "/Users/brianbruggeman/.ollama/models/blobs/sha256-ea549b7688d4c95019754880c21e3f29c58c985a7a1c3b37b9eebd0a95224129",
-    );
+    let argument = std::env::args()
+        .nth(1)
+        .unwrap_or_else(|| panic!("gemma4_scores_sample: the gemma4 gguf path is required; pass it as the first argument"));
+    let candidate = Path::new(&argument);
     let mut file = File::open(candidate)?;
     let mut header_buf = Vec::new();
     let mut grown = None;

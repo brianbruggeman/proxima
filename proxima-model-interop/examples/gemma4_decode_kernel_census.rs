@@ -28,7 +28,7 @@
 //!
 //! # Run
 //! ```sh
-//! cd /Users/brianbruggeman/repos/slot-0/proxima && \
+//! cd <proxima checkout> && \
 //! CARGO_TARGET_DIR=/private/tmp/cargo_target_lc_m0 cargo run --release -p proxima-model-interop \
 //!   --features std,metal,instrument --example gemma4_decode_kernel_census
 //! ```
@@ -50,8 +50,11 @@ use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
 #[cfg(all(feature = "metal", target_os = "macos"))]
-const MODEL_PATH: &str = "/Users/brianbruggeman/.ollama/models/blobs/\
-sha256-3646b4c147cd235a44d91df1546d3b7d8e29b547dbe4e1f80856419aa455e6fd";
+const MODEL_PATH_ENV: &str = "M0_MODEL_GGUF";
+#[cfg(all(feature = "metal", target_os = "macos"))]
+fn model_path() -> String {
+    std::env::var(MODEL_PATH_ENV).unwrap_or_else(|_| panic!("set {MODEL_PATH_ENV} to the gemma4-E2B gguf"))
+}
 #[cfg(all(feature = "metal", target_os = "macos"))]
 const DEFAULT_OUT_DIR: &str = "target/gemma4-decode-kernel-census";
 #[cfg(all(feature = "metal", target_os = "macos"))]
@@ -471,7 +474,7 @@ mod harness {
     }
 
     fn decode(config: &Config) -> (usize, String) {
-        let model_path = std::env::var("M0_MODEL_GGUF").unwrap_or_else(|_| MODEL_PATH.to_string());
+        let model_path = model_path();
         let file =
             File::open(&model_path).unwrap_or_else(|error| panic!("open {model_path}: {error}"));
         // SAFETY: read-only mapping of a checkpoint no other process writes.
@@ -1519,7 +1522,7 @@ mod real_program_names {
     fn emitted_facts(
         fused: bool,
     ) -> Vec<(u32, String, &'static str, Vec<(u32, String)>, Vec<u64>)> {
-        let file = File::open(MODEL_PATH).expect("real gemma4-E2B blob must exist for this test");
+        let file = File::open(model_path()).expect("real gemma4-E2B blob must exist for this test");
         // SAFETY: read-only mapping of a checkpoint no other process writes.
         let mapping = unsafe { Mmap::map(&file) }.expect("mmap the real checkpoint");
         let parsed = parse_complete(&mapping).expect("parse the real checkpoint header");

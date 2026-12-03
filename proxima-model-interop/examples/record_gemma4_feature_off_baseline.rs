@@ -26,8 +26,6 @@ mod recorder {
     use proxima_model_interop::{GPU_LAYERS_ALL, LoadedModel, ServingConfig};
     use serde_json::Value;
 
-    const GEMMA4_E2B_DEFAULT_PATH: &str = "/Users/brianbruggeman/.ollama/models/blobs/\
-         sha256-3646b4c147cd235a44d91df1546d3b7d8e29b547dbe4e1f80856419aa455e6fd";
 
     const EOG_IDS: [u32; 3] = [1, 106, 50];
 
@@ -174,7 +172,7 @@ mod recorder {
     pub fn run() -> Result<(), String> {
         let records = load_oracle_records()?;
         let path = std::env::var("PROXIMA_GEMMA4_E2B_GGUF")
-            .unwrap_or_else(|_| GEMMA4_E2B_DEFAULT_PATH.to_string());
+            .map_err(|_| "set PROXIMA_GEMMA4_E2B_GGUF to the gemma4-E2B gguf".to_string())?;
         let file = File::open(&path).map_err(|error| {
             format!("no host-local gguf fixture at {path}: set PROXIMA_GEMMA4_E2B_GGUF to a valid checkpoint path ({error})")
         })?;

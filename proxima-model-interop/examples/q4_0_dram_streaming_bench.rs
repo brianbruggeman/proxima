@@ -101,8 +101,11 @@ use proxima_tensor::{BoundOpKind, Extent, IndexMap, Keep, NodeId, Op, QuantizedB
 use proxima_numeric::{DType, NumericPolicy};
 
 #[cfg(all(feature = "metal", feature = "instrument", target_os = "macos"))]
-const MODEL_PATH: &str = "/Users/brianbruggeman/.ollama/models/blobs/\
-sha256-3646b4c147cd235a44d91df1546d3b7d8e29b547dbe4e1f80856419aa455e6fd";
+const MODEL_PATH_ENV: &str = "PROXIMA_GEMMA4_E2B_GGUF";
+
+fn model_path() -> String {
+    std::env::var(MODEL_PATH_ENV).unwrap_or_else(|_| panic!("set {MODEL_PATH_ENV} to the gemma4-E2B gguf"))
+}
 
 /// Full forward-order passes encoded into ONE command buffer -- amortizes
 /// the per-command-buffer floor below 1% (task brief's own target).
@@ -120,7 +123,7 @@ const Q4_0_BLOCK_BYTES: usize = 18;
 fn model_bytes() -> &'static [u8] {
     static BYTES: OnceLock<Mmap> = OnceLock::new();
     &BYTES.get_or_init(|| {
-        let file = File::open(MODEL_PATH).expect("open gemma4-E2B blob");
+        let file = File::open(model_path()).expect("open gemma4-E2B blob");
         // SAFETY: mapping lives in a process-lifetime `OnceLock`, same
         // convention every real-checkpoint bench in this crate uses.
         unsafe { MmapOptions::new().map(&file) }.expect("mmap gemma4-E2B blob")

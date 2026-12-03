@@ -18,8 +18,11 @@ use memmap2::{Mmap, MmapOptions};
 use proxima_gguf::parse_complete;
 use proxima_tokenizer::vocab::Vocab;
 
-const MODEL_PATH: &str = "/Users/brianbruggeman/.ollama/models/blobs/\
-sha256-3646b4c147cd235a44d91df1546d3b7d8e29b547dbe4e1f80856419aa455e6fd";
+const MODEL_PATH_ENV: &str = "PROXIMA_GEMMA4_E2B_GGUF";
+
+fn model_path() -> String {
+    std::env::var(MODEL_PATH_ENV).unwrap_or_else(|_| panic!("set {MODEL_PATH_ENV} to the gemma4-E2B gguf"))
+}
 
 // mirrors `proxima-model-interop::generate::residency_caches::wants_bos`,
 // which is crate-private and unreachable from an example binary
@@ -36,7 +39,7 @@ fn main() {
         .expect("read prompt from stdin");
     let prompt = prompt.trim_end_matches('\n');
 
-    let file = File::open(MODEL_PATH).expect("open gemma4-E2B blob");
+    let file = File::open(model_path()).expect("open gemma4-E2B blob");
     // SAFETY: `file` is dropped at the end of this scope, but the mapping
     // stays valid past that -- POSIX `mmap`/`munmap` semantics, same
     // pattern every real-checkpoint example in this crate already uses.

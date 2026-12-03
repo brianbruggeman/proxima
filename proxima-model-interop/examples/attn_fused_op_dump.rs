@@ -17,7 +17,7 @@ use proxima_tensor::bind::BoundOpKind;
 use proxima_tensor::{bind_with_fusion, infer, prune_dead};
 use proxima_numeric::{NumericPolicy};
 
-const REAL_GEMMA4_E2B_GGUF_PATH: &str = "/Users/brianbruggeman/.ollama/models/blobs/sha256-3646b4c147cd235a44d91df1546d3b7d8e29b547dbe4e1f80856419aa455e6fd";
+const GGUF_PATH_ENV: &str = "PROXIMA_GEMMA4_E2B_GGUF";
 
 const OUTPUT_FILE_NAME: &str = "gemma_fused_op.metal";
 
@@ -37,7 +37,9 @@ const NEW_COUNT: usize = 1;
 const KV_BUCKET_EXTENT: usize = 32;
 
 fn main() {
-    let file = std::fs::File::open(REAL_GEMMA4_E2B_GGUF_PATH)
+    let gguf_path = std::env::var(GGUF_PATH_ENV)
+        .unwrap_or_else(|_| panic!("set {GGUF_PATH_ENV} to the gemma4-E2B gguf"));
+    let file = std::fs::File::open(gguf_path)
         .expect("open the real gemma4-E2B checkpoint");
     let mapping = unsafe { Mmap::map(&file) }.expect("mmap the real gemma4-E2B checkpoint");
     let bytes: &[u8] = &mapping;

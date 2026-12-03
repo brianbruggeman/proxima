@@ -142,8 +142,7 @@ use proxima_numeric::{DType, NumericPolicy};
 
 /// `gemma4:e2b-it-qat`'s real blob (task brief).
 #[cfg(all(feature = "metal", target_os = "macos"))]
-const MODEL_PATH: &str = "/Users/brianbruggeman/.ollama/models/blobs/\
-sha256-3646b4c147cd235a44d91df1546d3b7d8e29b547dbe4e1f80856419aa455e6fd";
+const MODEL_ENV: &str = "PROXIMA_GEMMA4_E2B_GGUF";
 
 /// Verify/prefill widths this slice sweeps — task brief's own set.
 #[cfg(all(feature = "metal", target_os = "macos"))]
@@ -190,7 +189,9 @@ const LAYER_PROBE_VOCAB: u32 = 32;
 fn model_bytes() -> &'static [u8] {
     static BYTES: OnceLock<Mmap> = OnceLock::new();
     BYTES.get_or_init(|| {
-        let file = File::open(MODEL_PATH).expect("open gemma4-E2B blob");
+        let model_path = std::env::var(MODEL_ENV)
+            .unwrap_or_else(|_| panic!("{MODEL_ENV} is not set: export it as the gemma4-E2B gguf path"));
+        let file = File::open(model_path).expect("open gemma4-E2B blob");
         // SAFETY: `file` is dropped at the end of this closure, but the
         // mapping stays valid past that -- mmap does not depend on the fd
         // remaining open once mapped (POSIX `mmap`/`munmap` semantics), and

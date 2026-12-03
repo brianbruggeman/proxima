@@ -32,7 +32,6 @@ mod profile {
 
     const OPENCHAT_PROMPT: &str = "GPT4 Correct User: Write a Python function that returns the nth Fibonacci number.<|end_of_turn|>GPT4 Correct Assistant:";
     const PREFIX: &str = "To Sherlock Holmes she is always THE woman. I have seldom heard him mention her under any other name. In his eyes she eclipses and predominates the whole of her sex. It was not that he felt any emotion akin to love for Irene Adler. All emotions, and that one particularly, were abhorrent to his cold, precise but admirably balanced mind. He was, I take it, the most perfect reasoning and observing machine that the world has seen, but as a lover he would have placed himself in a false position. He never spoke of the softer passions, save with a gibe and a sneer. They were admirable things for the observer—excellent for drawing the veil from men's motives and actions. But for the trained reasoner to admit such intrusions into his own delicate and finely adjusted temperament was to introduce a distracting factor which might throw a doubt upon all his mental results.\n";
-    const QWEN3_BLOB: &str = "/Users/brianbruggeman/.ollama/models/blobs/sha256-3d0b790534fe4b79525fc3692950408dca41171676ed7e21db57af5c65ef6ab6";
 
     fn openchat_config() -> ServingConfig<'static> {
         ServingConfig {
@@ -93,8 +92,13 @@ mod profile {
     }
 
     fn openchat(step: &str, max_tokens: usize) -> Result<(), String> {
-        let model_path = std::env::var("PROXIMA_OPENCHAT_GGUF")
-            .unwrap_or_else(|_| ServingConfig::default().model_path.to_string());
+        let model_path = match std::env::var("PROXIMA_OPENCHAT_GGUF") {
+            Ok(path) => path,
+            Err(_) => ServingConfig::default()
+                .require_model_path()
+                .map_err(|error| format!("PROXIMA_OPENCHAT_GGUF is not set: {error}"))?
+                .to_string(),
+        };
         let telemetry = real_model_probe::telemetry::install_stdout_telemetry()?;
         let mapped = real_model_probe::map_checkpoint(&model_path, "PROXIMA_OPENCHAT_GGUF")?;
         let file_bytes: &[u8] = &mapped;
@@ -125,7 +129,7 @@ mod profile {
 
     fn qwen3_prefill() -> Result<(), String> {
         let model_path =
-            std::env::var("PROXIMA_QWEN3_GGUF").unwrap_or_else(|_| QWEN3_BLOB.to_string());
+            std::env::var("PROXIMA_QWEN3_GGUF").map_err(|_| "set PROXIMA_QWEN3_GGUF to the qwen3 gguf".to_string())?;
         let mapped = real_model_probe::map_checkpoint(&model_path, "PROXIMA_QWEN3_GGUF")?;
         let file_bytes: &[u8] = &mapped;
         let parsed = proxima_gguf::pipe::parse_complete(file_bytes)

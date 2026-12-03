@@ -77,9 +77,6 @@ use proxima_tensor::process_usage;
 use proxima_tokenizer::vocab::Vocab;
 
 #[cfg(all(unix, any(target_os = "macos", target_os = "linux")))]
-const DEFAULT_MODEL_PATH: &str = "/Users/brianbruggeman/.ollama/models/blobs/\
-sha256-3646b4c147cd235a44d91df1546d3b7d8e29b547dbe4e1f80856419aa455e6fd";
-#[cfg(all(unix, any(target_os = "macos", target_os = "linux")))]
 const DEFAULT_MAX_TOKENS: usize = 48;
 #[cfg(all(unix, any(target_os = "macos", target_os = "linux")))]
 const DEFAULT_PAIRS: usize = 5;
@@ -275,7 +272,7 @@ fn parse_args() -> BenchArgs {
     let model_path = positionals
         .into_iter()
         .next()
-        .unwrap_or_else(|| DEFAULT_MODEL_PATH.to_string());
+        .unwrap_or_else(|| panic!("speculative_bench: the model path is required; pass the GGUF path as the first positional argument"));
 
     let mode = match (llama_parity, widths, prefill_char_counts) {
         (true, _, _) => BenchMode::LlamaParity,
@@ -2953,9 +2950,9 @@ mod tests {
 
     #[test]
     fn build_process_detection_uses_executable_name_instead_of_install_directory() {
-        assert!(is_build_process("/Users/brianbruggeman/.cargo/bin/cargo"));
+        assert!(is_build_process("/opt/toolchain/.cargo/bin/cargo"));
         assert!(is_build_process(
-            "/Users/brianbruggeman/.cargo/bin/cargo-nextest"
+            "/opt/toolchain/.cargo/bin/cargo-nextest"
         ));
         assert!(is_build_process("/toolchains/stable/bin/rustc"));
         assert!(is_build_process(
@@ -2964,7 +2961,7 @@ mod tests {
         assert!(is_build_process(
             "/private/tmp/cargo_target_long_ctx/release/deps/proxima_tensor-1234567890abcdef"
         ));
-        assert!(!is_build_process("/home/builder/.cargo/bin/sccache"));
+        assert!(!is_build_process("/srv/builder/.cargo/bin/sccache"));
         assert!(!is_build_process("/tmp/cargo_target/debug/hello"));
         assert!(!is_build_process("COMM"));
     }

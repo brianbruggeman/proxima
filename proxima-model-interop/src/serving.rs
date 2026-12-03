@@ -623,10 +623,11 @@ impl Default for PromptCacheConfig {
     }
 }
 
-/// The forward test's former hardcoded `FIXTURE_PATH`, kept as the
-/// [`ServingConfig::default`] `model_path` so existing tests keep running
-/// unmodified when no caller supplies their own checkpoint.
-pub const DEFAULT_MODEL_PATH: &str = "/Users/brianbruggeman/.lmstudio/models/TheBloke/openchat-3.5-1210-GGUF/openchat-3.5-1210.Q4_K_S.gguf";
+/// The [`ServingConfig::default`] `model_path`: empty, meaning no checkpoint was
+/// supplied. A caller that opens the file goes through
+/// [`ServingConfig::require_model_path`], which refuses an empty path and names
+/// `PROXIMA_SERVING_MODEL_PATH` and `-m`.
+pub const DEFAULT_MODEL_PATH: &str = "";
 
 /// I11's request-admission scheduling level: whether a request is accepted
 /// at all before it occupies a sequence slot. Consulted at exactly one
@@ -1197,6 +1198,21 @@ pub struct ServingConfig<'model> {
 }
 
 impl<'model> ServingConfig<'model> {
+    /// The checkpoint path, or an error when none was supplied.
+    ///
+    /// # Errors
+    ///
+    /// [`InteropError::UnsupportedServingConfig`] when `model_path` is empty,
+    /// naming `PROXIMA_SERVING_MODEL_PATH` and `-m`.
+    pub fn require_model_path(&self) -> Result<&'model str, InteropError> {
+        if self.model_path.is_empty() {
+            return Err(InteropError::UnsupportedServingConfig(
+                "model_path is unset: set PROXIMA_SERVING_MODEL_PATH or pass -m <model.gguf>".into(),
+            ));
+        }
+        Ok(self.model_path)
+    }
+
     /// The fluent surface guiding-principle 4 asks every config type carry
     /// alongside its data surface: `ServingConfig { weight_precision: rules,
     /// ..config }` expressed as a chainable call instead of a struct-update

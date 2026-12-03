@@ -62,7 +62,7 @@ fn read_oracle_logits(path: &PathBuf) -> Vec<f32> {
 
 fn main() {
     let model_dir = env::args().nth(1).unwrap_or_else(|| {
-        "/Users/brianbruggeman/.lmstudio/models/HuggingFaceTB/SmolLM2-135M-Instruct".to_string()
+        panic!("smollm2_logit_oracle_diff: the SmolLM2-135M-Instruct directory is required; pass it as the first argument")
     });
     let oracle_path = env::args().nth(2).unwrap_or_else(|| {
         panic!("argv[2] is required: path to final_logits.f32, the raw llama_get_logits_ith dump written by the external llama.h probe run against the f16 SmolLM2-135M-Instruct GGUF on the same BOS-forced prompt")

@@ -106,7 +106,7 @@ fn layer_boundary_node_id(
 
 fn main() {
     let model_dir = env::args().nth(1).unwrap_or_else(|| {
-        "/Users/brianbruggeman/.lmstudio/models/HuggingFaceTB/SmolLM2-135M-Instruct".to_string()
+        panic!("smollm2_layer_oracle_diff: the SmolLM2-135M-Instruct directory is required; pass it as the first argument")
     });
     let oracle_dir = env::args().nth(2).unwrap_or_else(|| {
         panic!("argv[2] is required: directory of llama.cpp per-layer residual dumps (l_out-<n>.f32, inp_embd.f32) written by the external llama.h oracle-dump probe run against the f16 SmolLM2-135M-Instruct GGUF")

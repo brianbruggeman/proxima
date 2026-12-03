@@ -2,8 +2,7 @@
 //! checkpoint, through the public `Pipe::call` path: one `LoadedModel::load`,
 //! one call of `max_tokens` (default 24), the per-token mean printed.
 //!
-//! `PROXIMA_OPENCHAT_GGUF` names the checkpoint (default: `ServingConfig`'s
-//! own model path); `PROXIMA_PROMPT`, `PROXIMA_MAX_TOKENS` and
+//! `PROXIMA_OPENCHAT_GGUF` names the checkpoint (required); `PROXIMA_PROMPT`, `PROXIMA_MAX_TOKENS` and
 //! `PROXIMA_PREFAULT=1` shape the run. With `--features instrument` it also
 //! prints the matmul-arm and cohort breakdown the run accumulated.
 //!
@@ -32,8 +31,13 @@ fn main() -> ExitCode {
 }
 
 fn run() -> Result<(), String> {
-    let model_path = std::env::var("PROXIMA_OPENCHAT_GGUF")
-        .unwrap_or_else(|_| ServingConfig::default().model_path.to_string());
+    let model_path = match std::env::var("PROXIMA_OPENCHAT_GGUF") {
+        Ok(path) => path,
+        Err(_) => ServingConfig::default()
+            .require_model_path()
+            .map_err(|error| format!("PROXIMA_OPENCHAT_GGUF is not set: {error}"))?
+            .to_string(),
+    };
     let mapped = real_model_probe::map_checkpoint(&model_path, "PROXIMA_OPENCHAT_GGUF")?;
     let file_bytes: &[u8] = &mapped;
     let parsed = proxima_gguf::pipe::parse_complete(file_bytes)

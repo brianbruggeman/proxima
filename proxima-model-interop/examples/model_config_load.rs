@@ -23,7 +23,7 @@ use proxima_model_interop::{
 };
 use proxima_tensor::spec::{ForwardProgram, ModelDescriptor, build_forward};
 
-const DEFAULT_CHECKPOINT: &str = "/Users/brianbruggeman/.ollama/models/blobs/sha256-cd60b3e8bb445d4c05e0b0b99b1bb41e8bb77211b161e783c71931168131df80";
+const CHECKPOINT_ENV: &str = "PROXIMA_ARCH_GRANITE_MOE_GGUF";
 
 fn fixture(relative: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -53,8 +53,8 @@ fn llama_case() -> (Vec<u32>, Vec<u32>) {
 }
 
 fn main() {
-    let checkpoint = std::env::var("PROXIMA_ARCH_GRANITE_MOE_GGUF")
-        .unwrap_or_else(|_| DEFAULT_CHECKPOINT.to_owned());
+    let checkpoint = std::env::var(CHECKPOINT_ENV)
+        .unwrap_or_else(|_| panic!("set {CHECKPOINT_ENV} to the granite moe gguf"));
     let file = File::open(&checkpoint).expect("the granite checkpoint is staged");
     let mapping = unsafe { Mmap::map(&file) }.expect("maps the checkpoint read-only");
     let parsed = parse_complete(&mapping).expect("parses the GGUF header");

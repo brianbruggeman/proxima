@@ -155,7 +155,7 @@ fn max_abs(values: &[f32]) -> f32 {
 
 fn main() {
     let model_path = env::args().nth(1).unwrap_or_else(|| {
-        "/Users/brianbruggeman/.lmstudio/models/LiquidAI/LFM2.5-8B-A1B-GGUF/LFM2.5-8B-A1B-Q4_K_M.gguf".to_string()
+        panic!("lfm2_layer_oracle_diff: the LFM2.5-8B-A1B gguf path is required; pass it as the first argument")
     });
     let oracle_dir = env::args().nth(2).unwrap_or_else(|| {
         panic!("argv[2] is required: directory of llama.cpp per-layer residual dumps (l_out-<n>.f32, model.embed_tokens.f32) written by the external llama.h oracle-dump probe run against LFM2.5-8B-A1B-Q4_K_M.gguf")

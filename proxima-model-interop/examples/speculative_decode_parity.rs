@@ -562,7 +562,7 @@ fn main() {
         .map(|(_, arg)| arg);
     let model_path = args
         .next()
-        .unwrap_or_else(|| "/Users/brianbruggeman/.ollama/models/blobs/sha256-3646b4c147cd235a44d91df1546d3b7d8e29b547dbe4e1f80856419aa455e6fd".to_string());
+        .unwrap_or_else(|| panic!("speculative_decode_parity: the gemma4-E2B gguf path is required; pass it as the first positional argument"));
     let explicit_prompt = args.next();
     let require_verification = explicit_prompt.is_none();
     let explicit_max_tokens: Option<usize> = args.next().and_then(|value| value.parse().ok());

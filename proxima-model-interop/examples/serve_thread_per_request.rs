@@ -32,8 +32,7 @@ use proxima_model_interop::{
 use proxima_numeric::NumericFormat;
 use proxima_tensor::process_usage;
 
-const MODEL_PATH: &str = "/Users/brianbruggeman/.ollama/models/blobs/\
-sha256-3646b4c147cd235a44d91df1546d3b7d8e29b547dbe4e1f80856419aa455e6fd";
+const MODEL_PATH_ENV: &str = "PROXIMA_DECODE_MODEL_GGUF";
 const DEFAULT_MAX_TOKENS: usize = 48;
 const DEFAULT_REQUESTS: usize = 3;
 const DEFAULT_PROMPT: &str = "<|turn>user\nWhich of these is smaller in size: a hippopotamus or a large office building?<turn|>\n<|turn>model\n";
@@ -181,7 +180,7 @@ fn serve_request(
 
 fn main() -> Result<()> {
     let model_file =
-        std::env::var("PROXIMA_DECODE_MODEL_GGUF").unwrap_or_else(|_| MODEL_PATH.to_string());
+        std::env::var(MODEL_PATH_ENV).unwrap_or_else(|_| panic!("set {MODEL_PATH_ENV} to the gguf to serve"));
     let prompt_override = std::env::var("PROXIMA_PROMPT").ok();
     let prompt: &str = prompt_override.as_deref().unwrap_or(DEFAULT_PROMPT);
     let max_tokens: usize = env_parsed("PROXIMA_MAX_TOKENS", DEFAULT_MAX_TOKENS)?;

@@ -50,8 +50,11 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::{Value, json};
 
-const MODEL_PATH: &str = "/Users/brianbruggeman/.ollama/models/blobs/\
-sha256-3646b4c147cd235a44d91df1546d3b7d8e29b547dbe4e1f80856419aa455e6fd";
+const MODEL_PATH_ENV: &str = "PROXIMA_GEMMA4_E2B_GGUF";
+
+fn model_path() -> String {
+    std::env::var(MODEL_PATH_ENV).unwrap_or_else(|_| panic!("set {MODEL_PATH_ENV} to the gemma4-E2B gguf"))
+}
 const PEER_NAMES: [&str; 7] = [
     "census",
     "decode_gbps",
@@ -129,7 +132,7 @@ fn parse_arguments() -> Arguments {
         arms: Vec::new(),
         arm_envs: Vec::new(),
         llama_server: None,
-        model: MODEL_PATH.to_string(),
+        model: model_path(),
         cases: Vec::new(),
         dump_llama_ids: None,
     };

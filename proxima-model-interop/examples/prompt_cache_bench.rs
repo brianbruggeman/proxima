@@ -59,8 +59,7 @@ use serde_json::{Value, json};
 
 const CORPUS: &str = include_str!("data/speculative_corpus.jsonl");
 const TRANSCRIPT: &str = include_str!("data/prompt_cache_transcript.jsonl");
-const DEFAULT_MODEL_PATH: &str = "/Users/brianbruggeman/.ollama/models/blobs/\
-sha256-3646b4c147cd235a44d91df1546d3b7d8e29b547dbe4e1f80856419aa455e6fd";
+const MODEL_PATH_ENV: &str = "PROXIMA_GEMMA4_E2B_GGUF";
 const LLAMA_PORT_ON: u16 = 18490;
 const LLAMA_PORT_OFF: u16 = 18491;
 const LLAMA_CONTEXT_HEADROOM_TOKENS: usize = 512;
@@ -112,8 +111,8 @@ fn parse_list<T: std::str::FromStr>(value: &str) -> Vec<T> {
 fn parse_args() -> Args {
     let mut args = Args {
         mode: Mode::Ttft,
-        model_path: env::var("PROXIMA_GEMMA4_E2B_GGUF")
-            .unwrap_or_else(|_| DEFAULT_MODEL_PATH.to_string()),
+        model_path: env::var(MODEL_PATH_ENV)
+            .unwrap_or_else(|_| panic!("set {MODEL_PATH_ENV} to the gemma4-E2B gguf")),
         llama_bin: None,
         pairs: 10,
         max_tokens: 32,

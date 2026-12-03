@@ -46,8 +46,11 @@ use proxima_model_interop::{
 use proxima_telemetry::export::Exporter;
 use proxima_telemetry::recorder::Recorder;
 
-const MODEL_PATH: &str = "/Users/brianbruggeman/.ollama/models/blobs/\
-sha256-3646b4c147cd235a44d91df1546d3b7d8e29b547dbe4e1f80856419aa455e6fd";
+const MODEL_PATH_ENV: &str = "PROXIMA_GEMMA4_E2B_GGUF";
+
+fn model_path() -> String {
+    std::env::var(MODEL_PATH_ENV).unwrap_or_else(|_| panic!("set {MODEL_PATH_ENV} to the gemma4-E2B gguf"))
+}
 
 fn install_console_telemetry() -> (Arc<Recorder>, Arc<AtomicUsize>) {
     proxima_telemetry::emit::global::install(proxima_telemetry::emit::EnvFilter::parse("debug"));
@@ -108,7 +111,7 @@ fn profile_step(model: &LoadedModel<'_>, step: usize, max_tokens: usize, prompt:
 fn main() {
     let (_recorder, drained_total) = install_console_telemetry();
 
-    let file = File::open(MODEL_PATH).expect("open gemma4-E2B blob");
+    let file = File::open(model_path()).expect("open gemma4-E2B blob");
     // SAFETY: `file` is dropped at the end of this scope, but the mapping
     // stays valid past that -- POSIX `mmap`/`munmap` semantics, same
     // pattern every real-checkpoint example in this crate already uses.

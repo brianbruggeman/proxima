@@ -18,9 +18,8 @@ mod real_model_probe;
 fn run() -> Result<(), String> {
     use proxima_model_interop::probes;
 
-    let path = std::env::var("PROXIMA_QWEN35MOE_GGUF").unwrap_or_else(|_| {
-        "/Users/brianbruggeman/.ollama/models/blobs/sha256-f5ee307a2982106a6eb82b62b2c00b575c9072145a759ae4660378acda8dcf2d".to_string()
-    });
+    let path = std::env::var("PROXIMA_QWEN35MOE_GGUF")
+        .map_err(|_| "set PROXIMA_QWEN35MOE_GGUF to the qwen3.5 moe gguf".to_string())?;
     let mapping = real_model_probe::map_checkpoint(&path, "PROXIMA_QWEN35MOE_GGUF")?;
     let bytes: &[u8] = &mapping;
     let stages = probes::residency_ladder(bytes)

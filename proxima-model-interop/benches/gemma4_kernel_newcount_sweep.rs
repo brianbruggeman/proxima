@@ -95,8 +95,7 @@ use proxima_numeric::{DType, NumericPolicy};
 /// decomposition bench and `omega/tests/q4_0_real_checkpoint_parity.rs`
 /// both read.
 #[cfg(all(feature = "metal", feature = "instrument", target_os = "macos"))]
-const MODEL_PATH: &str = "/Users/brianbruggeman/.ollama/models/blobs/\
-sha256-3646b4c147cd235a44d91df1546d3b7d8e29b547dbe4e1f80856419aa455e6fd";
+const MODEL_ENV: &str = "PROXIMA_GEMMA4_E2B_GGUF";
 
 /// The task brief's own sweep set.
 #[cfg(all(feature = "metal", feature = "instrument", target_os = "macos"))]
@@ -127,7 +126,9 @@ const ATTENTION_SCORE_DEFAULT_KEYS: u32 = 256;
 fn model_bytes() -> &'static [u8] {
     static BYTES: OnceLock<Mmap> = OnceLock::new();
     BYTES.get_or_init(|| {
-        let file = File::open(MODEL_PATH).expect("open gemma4-E2B blob");
+        let model_path = std::env::var(MODEL_ENV)
+            .unwrap_or_else(|_| panic!("{MODEL_ENV} is not set: export it as the gemma4-E2B gguf path"));
+        let file = File::open(model_path).expect("open gemma4-E2B blob");
         // SAFETY: same justification as `gemma4_forward_decomposition.rs`'s
         // own `model_bytes` -- the mapping outlives the fd close and lives
         // in a process-lifetime `OnceLock`.

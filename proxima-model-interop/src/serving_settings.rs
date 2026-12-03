@@ -187,9 +187,7 @@ pub enum WeightPrecisionRuleSettings {
 #[serde(default)]
 pub struct ServingSettings {
     /// `ServingConfig::model_path`: `-m`, the model file.
-    #[setting(
-        default = "/Users/brianbruggeman/.lmstudio/models/TheBloke/openchat-3.5-1210-GGUF/openchat-3.5-1210.Q4_K_S.gguf"
-    )]
+    #[setting(default = "")]
     #[builder(default = DEFAULT_MODEL_PATH.to_owned())]
     pub model_path: String,
     /// `ServingConfig::context_length`: `-c`; `0` serves the model's native length.
@@ -1444,14 +1442,14 @@ target = "q8_0"
 
     #[test]
     fn weight_store_dir_expands_a_leading_tilde_defaults_unset_and_turns_an_empty_value_off() {
-        let home = || Some(OsString::from("/home/proxima"));
+        let home = || Some(OsString::from("/srv/proxima"));
         let unset = ServingSettings::default();
         let tilde = ServingSettings::builder().weight_store("~/stores/weights".to_owned()).build();
         let off = ServingSettings::builder().weight_store(String::new()).build();
         let named = ServingSettings::builder().weight_store("/var/cache/proxima/weights".to_owned()).build();
 
-        assert_eq!(unset.weight_store_dir_with_home(home()), Some("/home/proxima/.cache/proxima/weights".into()));
-        assert_eq!(tilde.weight_store_dir_with_home(home()), Some("/home/proxima/stores/weights".into()));
+        assert_eq!(unset.weight_store_dir_with_home(home()), Some("/srv/proxima/.cache/proxima/weights".into()));
+        assert_eq!(tilde.weight_store_dir_with_home(home()), Some("/srv/proxima/stores/weights".into()));
         assert_eq!(off.weight_store_dir_with_home(home()), None, "an empty value is off");
         assert_eq!(unset.weight_store_dir_with_home(None), None, "no home, no default");
         assert_eq!(tilde.weight_store_dir_with_home(None), None, "no home, no expansion");

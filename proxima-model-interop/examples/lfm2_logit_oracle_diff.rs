@@ -63,7 +63,7 @@ fn read_oracle_logits(path: &PathBuf) -> Vec<f32> {
 
 fn main() {
     let model_path = env::args().nth(1).unwrap_or_else(|| {
-        "/Users/brianbruggeman/.lmstudio/models/LiquidAI/LFM2.5-8B-A1B-GGUF/LFM2.5-8B-A1B-Q4_K_M.gguf".to_string()
+        panic!("lfm2_logit_oracle_diff: the LFM2.5-8B-A1B gguf path is required; pass it as the first argument")
     });
     let oracle_path = env::args().nth(2).unwrap_or_else(|| {
         panic!("argv[2] is required: path to final_logits.f32, the raw llama_get_logits_ith dump written by the external llama.h oracle-dump probe run against LFM2.5-8B-A1B-Q4_K_M.gguf on the same BOS-forced prompt")

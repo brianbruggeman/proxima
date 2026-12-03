@@ -53,26 +53,19 @@ pub(crate) fn dispatch_type_from_env() -> omega::DispatchType {
 }
 
 /// `PROXIMA_OPENCHAT_GGUF` read the same way `omega/tests/device_streaming_ceiling.rs`
-/// already reads it: unset keeps every caller pointed at
-/// [`crate::serving::ServingConfig::default`]'s own `model_path`
-/// (`serving.rs`'s `DEFAULT_MODEL_PATH`) exactly as before this knob
-/// existed, set swaps in a different host-local gguf checkout (a
-/// different quantization variant, most often) without touching
-/// `ServingConfig` or any non-test source.
+/// already reads it: unset panics naming the variable; set names the
+/// host-local gguf checkout.
 /// `PROXIMA_GEMMA4_E2B_GGUF` read the way [`openchat_gguf_path`] reads
-/// `PROXIMA_OPENCHAT_GGUF`: unset keeps every caller pointed at the ollama blob
-/// for the E2B checkpoint on this host.
+/// `PROXIMA_OPENCHAT_GGUF`: unset panics naming the variable.
 #[cfg(all(feature = "metal", target_os = "macos"))]
 pub(crate) fn gemma4_e2b_gguf_path() -> String {
     std::env::var("PROXIMA_GEMMA4_E2B_GGUF").unwrap_or_else(|_| {
-        String::from(
-            "/Users/brianbruggeman/.ollama/models/blobs/sha256-3646b4c147cd235a44d91df1546d3b7d8e29b547dbe4e1f80856419aa455e6fd",
-        )
+        panic!("PROXIMA_GEMMA4_E2B_GGUF is not set: export it as the gemma4 e2b gguf path")
     })
 }
 
-const GRANITE_MOE_BLOB: &str = "/Users/brianbruggeman/.ollama/models/blobs/sha256-cd60b3e8bb445d4c05e0b0b99b1bb41e8bb77211b161e783c71931168131df80";
-const GEMMA4_E2B_BLOB: &str = "/Users/brianbruggeman/.ollama/models/blobs/sha256-3646b4c147cd235a44d91df1546d3b7d8e29b547dbe4e1f80856419aa455e6fd";
+const GRANITE_MOE_BLOB: &str = "sha256-cd60b3e8bb445d4c05e0b0b99b1bb41e8bb77211b161e783c71931168131df80";
+const GEMMA4_E2B_BLOB: &str = "sha256-3646b4c147cd235a44d91df1546d3b7d8e29b547dbe4e1f80856419aa455e6fd";
 
 /// `PROXIMA_ARCH_GRANITE_MOE_GGUF` names the granite-3.1-1b-a400m-moe checkpoint
 /// (sha256 cd60b3e8...df80); unset keeps the ollama blob on the author's host.
@@ -101,9 +94,7 @@ pub(crate) fn gemma4_e2b_arch_gguf_path() -> String {
 #[cfg(unix)]
 pub(crate) fn openchat_gguf_path() -> String {
     std::env::var("PROXIMA_OPENCHAT_GGUF").unwrap_or_else(|_| {
-        crate::serving::ServingConfig::default()
-            .model_path
-            .to_string()
+        panic!("PROXIMA_OPENCHAT_GGUF is not set: export it as the openchat gguf path")
     })
 }
 
@@ -117,9 +108,7 @@ pub(crate) fn openchat_gguf_path() -> String {
 #[cfg(all(feature = "metal", target_os = "macos"))]
 pub(crate) fn qwen3_gguf_path() -> String {
     std::env::var("PROXIMA_QWEN3_GGUF").unwrap_or_else(|_| {
-        "/Users/brianbruggeman/.ollama/models/blobs/\
-         sha256-3d0b790534fe4b79525fc3692950408dca41171676ed7e21db57af5c65ef6ab6"
-            .to_string()
+        panic!("PROXIMA_QWEN3_GGUF is not set: export it as the checkpoint gguf path")
     })
 }
 
@@ -133,9 +122,7 @@ pub(crate) fn qwen3_gguf_path() -> String {
 #[cfg(unix)]
 pub(crate) fn qwen3moe_30b_gguf_path() -> String {
     std::env::var("PROXIMA_QWEN3MOE_GGUF").unwrap_or_else(|_| {
-        "/Users/brianbruggeman/.ollama/models/blobs/\
-         sha256-58574f2e94b99fb9e4391408b57e5aeaaaec10f6384e9a699fc2cb43a5c8eabf"
-            .to_string()
+        panic!("PROXIMA_QWEN3MOE_GGUF is not set: export it as the checkpoint gguf path")
     })
 }
 
@@ -148,9 +135,7 @@ pub(crate) fn qwen3moe_30b_gguf_path() -> String {
 #[cfg(all(test, feature = "metal-output-placement", target_os = "macos"))]
 pub(crate) fn qwen35moe_gguf_path() -> String {
     std::env::var("PROXIMA_QWEN35MOE_GGUF").unwrap_or_else(|_| {
-        "/Users/brianbruggeman/.ollama/models/blobs/\
-         sha256-f5ee307a2982106a6eb82b62b2c00b575c9072145a759ae4660378acda8dcf2d"
-            .to_string()
+        panic!("PROXIMA_QWEN35MOE_GGUF is not set: export it as the checkpoint gguf path")
     })
 }
 
