@@ -4,6 +4,8 @@
 //! `PROXIMA_WRITE_CUDA_REDUCE_GOLDEN` to re-record them. The scan case is a single outer line:
 //! Metal's multi-line scan resets its accumulator per line where CUDA carries it.
 
+use std::path::Path;
+
 use proxima_numeric::{NumericFormat, NumericPolicy};
 use proxima_tensor::{BoundOp, ScalarOp};
 
@@ -116,44 +118,67 @@ fn pin_lean_fold(name: &str, bound: &BoundOp) {
     pin(name, bound, NumericPolicy::llama_relaxed());
 }
 
-#[test]
-fn cuda_reduce_kernel_text_is_pinned_for_q8_0_gathered_lean_fold() {
-    let bound = gathered_reduce_op(16, 64, 4, false);
-    let bound = reading_packed(bound.clone(), bound.operands()[0].0, Codec::Q8_0);
-    pin_lean_fold("lean_fold_q8_0_gathered", &bound);
+/// every codec with a recorded golden, paired with that golden's name; `name_of` spells the name
+/// from the codec's lowercase name
+fn recorded_codecs(name_of: impl Fn(&str) -> String) -> Vec<(Codec, String)> {
+    Codec::every()
+        .filter_map(|codec| {
+            let name = name_of(&format!("{codec:?}").to_lowercase());
+            let path = format!(
+                "{}/src/cuda_reduce_golden/{name}.cu",
+                env!("CARGO_MANIFEST_DIR")
+            );
+            Path::new(&path).exists().then_some((codec, name))
+        })
+        .collect()
 }
 
 #[test]
-fn cuda_reduce_kernel_text_is_pinned_for_q6k_gathered_lean_fold() {
-    let bound = gathered_reduce_op(16, 64, 4, false);
-    let bound = reading_packed(bound.clone(), bound.operands()[0].0, Codec::Q6K);
-    pin_lean_fold("lean_fold_q6k_gathered", &bound);
+fn cuda_reduce_kernel_text_is_pinned_for_every_recorded_gathered_lean_fold() {
+    let recorded = recorded_codecs(|codec| format!("lean_fold_{codec}_gathered"));
+    assert!(!recorded.is_empty(), "no gathered lean fold is recorded");
+    for (codec, name) in recorded {
+        let bound = gathered_reduce_op(16, 64, 4, false);
+        let bound = reading_packed(bound.clone(), bound.operands()[0].0, codec);
+        pin_lean_fold(&name, &bound);
+    }
 }
 
 #[test]
-fn cuda_reduce_kernel_text_is_pinned_for_q8_0_ungathered_lean_fold() {
-    let bound = matmul_reduce_op(4, 256, ScalarOp::Add);
-    let bound = reading_packed(bound.clone(), bound.operands()[0].0, Codec::Q8_0);
-    pin_lean_fold("lean_fold_q8_0_ungathered", &bound);
+fn cuda_reduce_kernel_text_is_pinned_for_every_recorded_ungathered_lean_fold() {
+    let recorded = recorded_codecs(|codec| format!("lean_fold_{codec}_ungathered"));
+    assert!(!recorded.is_empty(), "no ungathered lean fold is recorded");
+    for (codec, name) in recorded {
+        let bound = matmul_reduce_op(4, 256, ScalarOp::Add);
+        let bound = reading_packed(bound.clone(), bound.operands()[0].0, codec);
+        pin_lean_fold(&name, &bound);
+    }
 }
 
 #[test]
 fn cuda_reduce_kernel_text_is_pinned_for_a_route_compacted_grouped_product() {
+    let recorded = recorded_codecs(|codec| format!("grouped_route_compaction_{codec}"));
+    assert!(
+        !recorded.is_empty(),
+        "no route compacted product is recorded"
+    );
     let slots =
         u32::try_from(crate::sized::CUDA_GROUPED_CONTRACTION_MIN_TOKENS).expect("minimum fits") + 8;
-    let bound = stacked_expert_op(8, 128, 512, slots);
-    let bound = reading_packed(bound.clone(), bound.operands()[0].0, Codec::Q8_0);
-    let policy = NumericPolicy::llama_relaxed().with_input_rounding(true);
-    let kernel = emit_cuda_with_policy(&bound, policy).expect("the grouped product renders");
-    assert!(
-        kernel.route_compaction_words > 0,
-        "the kernel is route compacted"
-    );
-    assert!(
-        kernel
-            .source
-            .contains("unsigned int* __restrict__ fault,\n    const unsigned int* __restrict__ route_compaction\n"),
-        "the route list parameter follows the fault record in the head"
-    );
-    pin("grouped_route_compaction", &bound, policy);
+    for (codec, name) in recorded {
+        let bound = stacked_expert_op(8, 128, 512, slots);
+        let bound = reading_packed(bound.clone(), bound.operands()[0].0, codec);
+        let policy = NumericPolicy::llama_relaxed().with_input_rounding(true);
+        let kernel = emit_cuda_with_policy(&bound, policy).expect("the grouped product renders");
+        assert!(
+            kernel.route_compaction_words > 0,
+            "the kernel is route compacted"
+        );
+        assert!(
+            kernel
+                .source
+                .contains("unsigned int* __restrict__ fault,\n    const unsigned int* __restrict__ route_compaction\n"),
+            "the route list parameter follows the fault record in the head"
+        );
+        pin(&name, &bound, policy);
+    }
 }

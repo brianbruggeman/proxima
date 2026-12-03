@@ -8,12 +8,14 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use proxima_numeric::{DType, NumericPolicy};
+use proxima_tensor::op::ConstantLiteral;
 use proxima_tensor::{BoundOp, Extent, NodeId, Op, bind, infer};
 
 use crate::reduce_golden_cases_tests::assert_golden;
+use crate::render::{Dialect, HardwareScalar};
 
 const EXTENT: u32 = 6;
-const FINITE: f32 = 0.5;
+const FINITE: ConstantLiteral = 0.5;
 
 pub(crate) struct LeafCase {
     pub(crate) name: &'static str,
@@ -37,7 +39,7 @@ fn iota(dtype: DType) -> BoundOp {
     })
 }
 
-fn constant(dtype: DType, value: f32) -> BoundOp {
+fn constant(dtype: DType, value: ConstantLiteral) -> BoundOp {
     bind_leaf(Op::Constant {
         dtype,
         shape: vec![Extent::Static(EXTENT)],
@@ -45,18 +47,24 @@ fn constant(dtype: DType, value: f32) -> BoundOp {
     })
 }
 
-/// the leaf cases every backend pins, the non-f32 ones at `narrow`, a dtype the backend accepts for leaves
-pub(crate) fn leaf_cases(narrow: DType) -> Vec<LeafCase> {
-    let wide = DType::FLOAT32;
+/// the leaf cases every backend pins: the wide ones at the dialect's word row, the narrow ones at
+/// the narrowest row it spells
+pub(crate) fn leaf_cases<D: Dialect>(dialect: &D) -> Vec<LeafCase> {
+    let wide = DType::Layout(dialect.word().layout());
+    let narrow = HardwareScalar::narrowest(dialect).expect("the dialect spells a narrow row");
+    let narrow = DType::Layout(narrow.layout());
     let case = |name, bound| LeafCase { name, bound };
     vec![
         case("iota_f32", iota(wide)),
         case("constant_finite_f32", constant(wide, FINITE)),
-        case("constant_nan_f32", constant(wide, f32::NAN)),
-        case("constant_infinity_f32", constant(wide, f32::INFINITY)),
+        case("constant_nan_f32", constant(wide, ConstantLiteral::NAN)),
+        case(
+            "constant_infinity_f32",
+            constant(wide, ConstantLiteral::INFINITY),
+        ),
         case(
             "constant_negative_infinity_f32",
-            constant(wide, f32::NEG_INFINITY),
+            constant(wide, ConstantLiteral::NEG_INFINITY),
         ),
         case("iota_narrow", iota(narrow)),
         case("constant_finite_narrow", constant(narrow, FINITE)),
@@ -64,14 +72,14 @@ pub(crate) fn leaf_cases(narrow: DType) -> Vec<LeafCase> {
 }
 
 /// pins every case's rendered text under `directory`, returning how many were compared
-pub(crate) fn assert_leaf_goldens(
+pub(crate) fn assert_leaf_goldens<D: Dialect>(
     write_var: &str,
     directory: &str,
     extension: &str,
-    narrow: DType,
+    dialect: &D,
     render: impl Fn(&LeafCase) -> String,
 ) -> usize {
-    let cases = leaf_cases(narrow);
+    let cases = leaf_cases(dialect);
     for case in &cases {
         let path = format!(
             "{}/src/{directory}/{}.{extension}",
