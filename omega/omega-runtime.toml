@@ -180,6 +180,12 @@ block_k = 32
 # `feature = "metal-grouped-gemm"`-only; the tile shape itself (64 rows by 32
 # tokens by 32 deep, 4 simdgroups) is ggml-metal's `kernel_mul_mm_id` geometry,
 # fixed in `push_expert_grouped_gemm_body`, not a tunable.
+# routed-token minimum for a gathered (expert) weight to take the grouped form; a dense weight
+# reads `[tiled_gemm] min_tokens` instead. separate keys because lowering the tiled minimum to 8
+# sped a 30-token prefill 1590-2284 -> 230-233 ms but slowed decode 3.57-3.61 -> 5.24-5.40 s per
+# 128 tokens, as the shared value also changed top-8 routed expert ops at token_total 8. emitted
+# with `[tiled_gemm] min_tokens` (the `metal-tiled-gemm` gate, which `metal-grouped-gemm` implies).
+min_tokens = 64
 # Contiguous segments the flat token range (the route) is cut into; one
 # threadgroup per (expert, row tile, segment) scans only its segment and walks
 # that segment's tokens of its expert tile by tile. Route loads per threadgroup

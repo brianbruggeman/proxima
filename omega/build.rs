@@ -25,7 +25,11 @@ fn emit_lower_front() {
     let enabled = |name: &str| env::var_os(format!("CARGO_FEATURE_{name}")).is_some();
     let on_macos = env::var("CARGO_CFG_TARGET_OS").is_ok_and(|target| target == "macos");
     let metal = enabled("METAL") && on_macos;
-    if metal || ["CPU", "WGPU_BACKEND", "CUDA_DRIVER"].into_iter().any(enabled) {
+    if metal
+        || ["CPU", "WGPU_BACKEND", "CUDA_DRIVER"]
+            .into_iter()
+            .any(enabled)
+    {
         println!("cargo:rustc-cfg=proxima_lower_front");
     }
 }
@@ -451,6 +455,14 @@ fn emit_sizing_consts() {
         );
         out.push_str(&format!(
             "pub const TILED_GEMM_MIN_TOKENS: u64 = {min_tokens};\n"
+        ));
+
+        let grouped_min_tokens = require_nonzero(
+            "grouped_gemm.min_tokens",
+            resolve_int(&root, "grouped_gemm", "min_tokens"),
+        );
+        out.push_str(&format!(
+            "pub const GROUPED_GEMM_MIN_TOKENS: u64 = {grouped_min_tokens};\n"
         ));
 
         let dense_min_threadgroups = require_nonzero(
