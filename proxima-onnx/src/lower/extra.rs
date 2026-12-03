@@ -835,3 +835,26 @@ pub(super) fn lower_thresholded_relu(
     bind_pointwise(values, node, input, result);
     Ok(())
 }
+
+/// `Shrink(x; lambd = 0.5, bias = 0)`: `x + bias` for `x < -lambd`, `x - bias`
+/// for `x > lambd`, `0` between. `x < -lambd` is read as `-x > lambd` so both
+/// gates are [`ScalarOp::Greater`] against a constant.
+pub(super) fn lower_shrink(
+    program: &mut Vec<Op>,
+    values: &mut alloc::collections::BTreeMap<String, Value>,
+    node: &NodeProto<'_>,
+) -> Result<(), LowerError> {
+    let lambd = finite_alpha(node, "lambd", 0.5)?;
+    let bias = finite_alpha(node, "bias", 0.0)?;
+    let input = lookup(values, node, 0)?.clone();
+    let rank = real_rank(&input);
+    let above = pointwise_constant(program, ScalarOp::Greater, input.node, lambd, rank);
+    let lowered = pointwise_constant(program, ScalarOp::Add, input.node, -bias, rank);
+    let upper = pointwise_select_or_zero(program, above, lowered, rank);
+    let negated = pointwise(program, ScalarOp::Negate, input.node, rank);
+    let below = pointwise_constant(program, ScalarOp::Greater, negated, lambd, rank);
+    let raised = pointwise_constant(program, ScalarOp::Add, input.node, bias, rank);
+    let result = pointwise_select(program, below, raised, upper, rank);
+    bind_pointwise(values, node, input, result);
+    Ok(())
+}

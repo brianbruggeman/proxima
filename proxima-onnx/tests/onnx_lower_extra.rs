@@ -723,3 +723,36 @@ fn onnx_lower_extra_thresholded_relu_node_example() {
 fn onnx_lower_extra_thresholded_relu_default_alpha_is_one() {
     assert_activation!("ThresholdedRelu", Vec::new(), [0.0, 0.0, 0.0, 0.0, 2.5]);
 }
+
+// node test test_shrink_hard: lambd = 1.5
+#[test]
+fn onnx_lower_extra_shrink_node_hard() {
+    assert_activation_on!(
+        "Shrink",
+        vec![float_attribute("lambd", 1.5)],
+        [-2.0, -1.0, 0.0, 1.0, 2.0],
+        [-2.0, 0.0, 0.0, 0.0, 2.0]
+    );
+}
+
+// node test test_shrink_soft: lambd = 1.5, bias = 1.5
+#[test]
+fn onnx_lower_extra_shrink_node_soft() {
+    assert_activation_on!(
+        "Shrink",
+        vec![float_attribute("lambd", 1.5), float_attribute("bias", 1.5)],
+        [-2.0, -1.0, 0.0, 1.0, 2.0],
+        [-0.5, 0.0, 0.0, 0.0, 0.5]
+    );
+}
+
+// defaults lambd = 0.5, bias = 0: the boundary values +-0.5 map to 0
+#[test]
+fn onnx_lower_extra_shrink_defaults() {
+    assert_activation_on!(
+        "Shrink",
+        Vec::new(),
+        [-2.0, -0.5, 0.3, 0.5, 2.0],
+        [-2.0, 0.0, 0.0, 0.0, 2.0]
+    );
+}
