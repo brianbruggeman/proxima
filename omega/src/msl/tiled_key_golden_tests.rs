@@ -16,18 +16,16 @@ const WRITE_VAR: &str = "PROXIMA_WRITE_TILED_KEY_GOLDEN";
 const REDUCTION: u32 = 256;
 const FEATURES: u32 = 4;
 
-fn switched_off_label() -> String {
+fn switched_off_label() -> Option<String> {
     let off = EmitKnobs::default().with_tiled_gemm_q4_0(false);
-    let switched = Codec::every()
+    Codec::every()
         .find(|codec| tiled_gemm_format_switched_off(&off, *codec))
-        .expect("the tiled switch turns one format off");
-    format!("{switched:?}").to_lowercase()
+        .map(|switched| format!("{switched:?}").to_lowercase())
 }
 
-fn knob_cells(codec: Codec) -> Vec<(String, EmitKnobs)> {
+fn knob_cells(codec: Codec, switched: &str) -> Vec<(String, EmitKnobs)> {
     let own = alloc::vec![codec_cache_key(codec)];
     let other = alloc::vec![String::from("not_a_codec")];
-    let switched = switched_off_label();
     alloc::vec![
         (String::from("default"), EmitKnobs::default()),
         (
@@ -70,11 +68,11 @@ fn render_cell(codec: Codec, tokens: u32, knobs: &EmitKnobs) -> String {
     }
 }
 
-fn render_all() -> String {
+fn render_all(switched: &str) -> String {
     let mut text = String::new();
     for codec in Codec::every().filter(|codec| codec.packed_len(REDUCTION as usize).is_some()) {
         for tokens in token_cells() {
-            for (label, knobs) in knob_cells(codec) {
+            for (label, knobs) in knob_cells(codec, switched) {
                 let key = render_cell(codec, tokens, &knobs);
                 text.push_str(&format!("{codec:?} tokens={tokens} knobs={label} {key}\n"));
             }
@@ -85,7 +83,8 @@ fn render_all() -> String {
 
 #[test]
 fn the_tiled_kernel_cache_key_of_every_codec_token_count_and_knob_equals_the_recorded_text() {
-    let rendered = render_all();
+    let switched = switched_off_label().expect("the tiled switch turns one format off");
+    let rendered = render_all(&switched);
     if std::env::var_os(WRITE_VAR).is_some() {
         std::fs::write(
             concat!(env!("CARGO_MANIFEST_DIR"), "/src/msl/tiled_key_golden.txt"),
