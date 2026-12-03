@@ -18,3 +18,10 @@ pub const MAX_INPUT_BYTES: usize = 1 << 20;
 /// window larger than this routes through the general path instead of
 /// overflowing the array.
 pub const MAX_RECENT_TOKENS: usize = 256;
+
+/// Most repetitions one GBNF item may unroll into, and the ceiling on the
+/// product of nested repetition counts. Mirrors llama.cpp's
+/// `MAX_REPETITION_THRESHOLD` (`src/llama-grammar.cpp:13`, 2000): each
+/// repetition is desugared into that many flat rules, so an unbounded count
+/// is a memory-exhaustion surface. Policy, not a format fact.
+pub const MAX_GRAMMAR_REPETITION: usize = 2000;

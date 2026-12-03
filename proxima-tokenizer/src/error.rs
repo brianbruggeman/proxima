@@ -72,4 +72,32 @@ pub enum TokenizerError {
 
     #[error("hf tokenizer.json pre_tokenizer is not one this crate expresses exactly: {kind}")]
     UnsupportedHfPreTokenizer { kind: String },
+
+    #[error("gbnf syntax error at byte {offset}: expecting {expected}")]
+    Syntax {
+        offset: usize,
+        expected: &'static str,
+    },
+
+    #[error("gbnf grammar references rule '{name}', which is never defined")]
+    UndefinedRule { name: String },
+
+    #[error("gbnf grammar has no 'root' rule")]
+    MissingRootRule,
+
+    #[error("gbnf rule '{rule}' is left-recursive, which a token-level automaton cannot express")]
+    LeftRecursion { rule: String },
+
+    #[error("gbnf repetition of {count} exceeds the limit of {limit}")]
+    RepetitionTooLarge { count: u64, limit: usize },
+
+    #[error(
+        "gbnf token terminal at byte {offset} needs a vocabulary, which the rule ir does not carry"
+    )]
+    TokenTerminal { offset: usize },
+
+    #[error(
+        "lazy grammar with {triggers} trigger pattern(s) is not supported: constraint is applied from the first token"
+    )]
+    LazyGrammar { triggers: usize },
 }
