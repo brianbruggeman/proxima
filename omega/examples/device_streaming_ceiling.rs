@@ -59,19 +59,12 @@ mod ceiling {
         MTLSize,
     };
 
-    /// Same literal path `proxima-model-interop::serving::ServingConfig::
-    /// DEFAULT_MODEL_PATH` carries -- duplicated rather than depended on, since
-    /// `omega` has no (and must not gain) a dependency on `proxima-model-interop`
-    /// (that dependency runs the other way). Overridable so this test is not
-    /// nailed to one machine's home directory.
+    /// The openchat-3.5 Q4_K_S gguf named by `PROXIMA_OPENCHAT_GGUF`, which is
+    /// required: there is no default path.
     fn checkpoint_path() -> std::path::PathBuf {
         std::env::var("PROXIMA_OPENCHAT_GGUF")
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(|_| {
-            std::path::PathBuf::from(
-                "/Users/brianbruggeman/.lmstudio/models/TheBloke/openchat-3.5-1210-GGUF/openchat-3.5-1210.Q4_K_S.gguf",
-            )
-        })
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|_| panic!("set PROXIMA_OPENCHAT_GGUF to the openchat-3.5 Q4_K_S gguf"))
     }
 
     /// A read-only `mmap` of the fixture file -- the same `rustix::mm::mmap`

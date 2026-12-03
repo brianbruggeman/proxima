@@ -206,7 +206,7 @@ fn error_summary(got: &[f32], want: &[f64]) -> (f64, f64) {
 }
 
 fn main() -> Result<(), String> {
-    let path = env_or("Q8_GGUF", "/Users/brianbruggeman/models/llm/flint-gguf/flint-UD-Q4_K_XL.gguf");
+    let path = std::env::var("Q8_GGUF").map_err(|_| "set Q8_GGUF to the gguf holding the Q8_0 tensor".to_string())?;
     let mut file = File::open(&path).map_err(|error| error.to_string())?;
     let (parsed, file_len) = parse_header(&mut file)?;
     if std::env::var("Q8_LIST").is_ok() {

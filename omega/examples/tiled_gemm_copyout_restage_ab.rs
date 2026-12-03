@@ -62,7 +62,11 @@ fn run() -> anyhow::Result<()> {
     use proxima_tensor::{Extent, IndexMap, Keep, NodeId, Op, Reduce, ReduceInit, ScalarOp, append, bind, correct_packed_matmul_layouts, infer, projection, test_support::Lcg};
     use proxima_numeric::{DType, NumericPolicy};
 
-    const REAL_GEMMA4_GGUF_PATH: &str = "/Users/brianbruggeman/.ollama/models/blobs/sha256-3646b4c147cd235a44d91df1546d3b7d8e29b547dbe4e1f80856419aa455e6fd";
+    const REAL_GEMMA4_GGUF_ENV: &str = "PROXIMA_GEMMA4_E2B_GGUF";
+
+    fn real_gemma4_gguf_path() -> String {
+        std::env::var(REAL_GEMMA4_GGUF_ENV).unwrap_or_else(|_| panic!("set {REAL_GEMMA4_GGUF_ENV} to the gemma4-E2B gguf"))
+    }
     const ITERS: usize = 16;
     const WARMUP: usize = 4;
     // captured tail (from the last threadgroup barrier onward) of the
@@ -844,7 +848,7 @@ fn run() -> anyhow::Result<()> {
         const FEED_FORWARD: u32 = 6144;
 
         let (parsed, file_len, mut file) =
-            real_gguf_header(std::path::Path::new(REAL_GEMMA4_GGUF_PATH))?
+            real_gguf_header(std::path::Path::new(&real_gemma4_gguf_path()))?
                 .context("real gemma4-E2B gguf header parses")?;
         let weight_bytes =
             real_tensor_bytes(&mut file, &parsed, file_len, "blk.0.ffn_gate.weight")?;

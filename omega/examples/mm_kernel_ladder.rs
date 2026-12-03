@@ -59,9 +59,6 @@ mod ladder {
     type Pipeline = Retained<ProtocolObject<dyn MTLComputePipelineState>>;
     type Buffer = Retained<ProtocolObject<dyn MTLBuffer>>;
 
-    const DEFAULT_GGML_DIR: &str =
-        "/Users/brianbruggeman/repos/others/llama.cpp/ggml/src/ggml-metal";
-
     const GGML_VARIANT_SHARED_BYTES: usize = 8192;
 
     struct Config {
@@ -107,7 +104,8 @@ mod ladder {
                 variants: path_list("LADDER_VARIANTS"),
                 ggml_variants: path_list("LADDER_GGML_VARIANTS"),
                 ggml_dir: std::env::var("LADDER_GGML_DIR")
-                    .map_or_else(|_| PathBuf::from(DEFAULT_GGML_DIR), PathBuf::from),
+                    .map(PathBuf::from)
+                    .map_err(|_| anyhow::anyhow!("set LADDER_GGML_DIR to the llama.cpp ggml/src/ggml-metal directory"))?,
                 dump: std::env::var("LADDER_DUMP").ok().map(PathBuf::from),
             })
         }

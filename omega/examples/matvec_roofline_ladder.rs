@@ -192,10 +192,8 @@ mod ladder {
     /// real checkpoint bytes), restated per-binary per that file's own doc on
     /// why (each `omega/tests/*.rs` is a separate integration-test crate).
     fn checkpoint_path() -> String {
-        std::env::var("PROXIMA_BENCH_GGUF_PATH").unwrap_or_else(|_| {
-        "/Users/brianbruggeman/.lmstudio/models/TheBloke/openchat-3.5-1210-GGUF/openchat-3.5-1210.Q4_K_S.gguf"
-            .to_string()
-    })
+        std::env::var("PROXIMA_BENCH_GGUF_PATH")
+            .unwrap_or_else(|_| panic!("set PROXIMA_BENCH_GGUF_PATH to the openchat-3.5 Q4_K_S gguf"))
     }
 
     /// A read-only `mmap` of the fixture file -- same `rustix::mm::mmap` call,

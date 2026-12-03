@@ -64,7 +64,11 @@ fn run() {
     use proxima_tensor::{Extent, IndexMap, Keep, NodeId, Op, QuantizedBlock, Reduce, ReduceInit, ScalarOp, append, projection};
     use proxima_numeric::{DType, NumericPolicy};
 
-    const REAL_GEMMA4_GGUF_PATH: &str = "/Users/brianbruggeman/.ollama/models/blobs/sha256-3646b4c147cd235a44d91df1546d3b7d8e29b547dbe4e1f80856419aa455e6fd";
+    const REAL_GEMMA4_GGUF_ENV: &str = "PROXIMA_GEMMA4_E2B_GGUF";
+
+    fn real_gemma4_gguf_path() -> String {
+        std::env::var(REAL_GEMMA4_GGUF_ENV).unwrap_or_else(|_| panic!("set {REAL_GEMMA4_GGUF_ENV} to the gemma4-E2B gguf"))
+    }
     const MIN_STREAM_BYTES: f64 = 2.0e9;
     const TOKEN_GROUP: usize = 8;
     const WARMUP_PAIRS: usize = 2;
@@ -287,9 +291,10 @@ fn run() {
         );
     }
 
-    let path = std::path::Path::new(REAL_GEMMA4_GGUF_PATH);
+    let path_string = real_gemma4_gguf_path();
+    let path = std::path::Path::new(&path_string);
     let Some((parsed, file_len, mut file)) = real_gguf_header(path) else {
-        println!("real gguf file not found at {REAL_GEMMA4_GGUF_PATH}; probe skipped");
+        println!("real gguf file not found at {path_string}; probe skipped");
         return;
     };
 
