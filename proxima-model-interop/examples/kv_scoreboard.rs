@@ -1612,12 +1612,16 @@ fn tsv_line(row: &Row, peer: Option<&Row>, facts: &Facts) -> String {
         .join("\t")
 }
 
+const CELL_SIGNIFICANT_FIGURES: i32 = 4;
+
 fn stat_cell(values: &[f64]) -> String {
-    match sample_mean_cov(values) {
-        None => "-".to_owned(),
-        Some((center, Some(cov))) => format!("{center:.2} ({cov:.1}%) n={}", values.len()),
-        Some((center, None)) => format!("{center:.2} (n/a) n={}", values.len()),
-    }
+    let Some((center, cov)) = sample_mean_cov(values) else {
+        return "-".to_owned();
+    };
+    let magnitude = center.abs().log10().floor() as i32;
+    let places = usize::try_from((CELL_SIGNIFICANT_FIGURES - 1).saturating_sub(magnitude).clamp(2, 12)).unwrap_or(2);
+    let spread = cov.map_or_else(|| "n/a".to_owned(), |percent| format!("{percent:.1}%"));
+    format!("{center:.places$} ({spread}) n={}", values.len())
 }
 
 /// Means pool only rows that exited 0 and whose parity record holds 11/11 (or n/a).
@@ -3698,7 +3702,7 @@ fn load_stage_prompts(config: &Config, directory: &Path) -> Result<(Vocab, Vec<S
 }
 
 fn mean_call_ms<T>(mut action: impl FnMut() -> T) -> f64 {
-    action();
+    std::hint::black_box(action());
     let started = Instant::now();
     for _ in 0..TEXT_EDGE_REPS {
         std::hint::black_box(action());
@@ -3839,8 +3843,8 @@ fn run_proxima_stage(config: &Config, binary: &Path, vocab: &Vocab, prompt: &Sta
     let detail = parse_proxima_detail(&main_log)?;
     require_prompt_count("proxima", detail.prompt_token_count, prompt.ids.len())?;
     let generated: Vec<u32> = detail.ids.iter().filter_map(|&id| u32::try_from(id).ok()).collect();
-    let tokenize_ms = mean_call_ms(|| tokenize_like_proxima(&prompt.text, vocab));
-    let detokenize_ms = mean_call_ms(|| proxima_tokenizer::decode(&generated, vocab));
+    let tokenize_ms = mean_call_ms(|| tokenize_like_proxima(std::hint::black_box(&prompt.text), vocab));
+    let detokenize_ms = mean_call_ms(|| proxima_tokenizer::decode(std::hint::black_box(&generated), vocab));
     Ok(ProximaStage {
         prompt_tokens: prompt.ids.len(),
         tokenize_ms,
@@ -4057,7 +4061,7 @@ fn rss_error(stage: &str, bytes: u64) -> HarnessError {
 /// proxima's decode into a caller-owned `String` (`decode_into`), allocated before the timed closure, matching the llama arm's reused output buffer.
 fn detokenize_prompt_ms(ids: &[u32], vocab: &Vocab) -> f64 {
     let mut text = String::with_capacity(ids.len() * 8);
-    mean_call_ms(|| proxima_tokenizer::decode_into(ids, vocab, &mut text))
+    mean_call_ms(|| proxima_tokenizer::decode_into(std::hint::black_box(ids), vocab, &mut text))
 }
 
 fn proxima_text_edge_rows(sink: &mut RowSink, tokenize_ms: f64, detokenize_prompt_ms: f64, prompt_tokens: usize) {
@@ -4082,7 +4086,7 @@ fn text_edge_round(config: &Config, binary: &(String, PathBuf), vocab: &Vocab, p
         Err(error) => error_rows(round, "llama", &prompt.label, load, &error),
     };
     let mut sink = RowSink::new(round, &format!("proxima-{}", binary.0), &prompt.label, load);
-    let tokenize_ms = mean_call_ms(|| tokenize_like_proxima(&prompt.text, vocab));
+    let tokenize_ms = mean_call_ms(|| tokenize_like_proxima(std::hint::black_box(&prompt.text), vocab));
     let detokenize_ms = detokenize_prompt_ms(&prompt.ids, vocab);
     proxima_text_edge_rows(&mut sink, tokenize_ms, detokenize_ms, prompt.ids.len());
     rows.extend(sink.rows);
