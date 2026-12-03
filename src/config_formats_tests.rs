@@ -533,7 +533,9 @@ const MUTATE_WHEN_PROB: f64 = 0.5;
 const MUTATE_WHEN_SEED: u64 = 7;
 const FILTER_GATE_PROB: f64 = 0.25;
 const FILTER_GATE_SEED: u64 = 11;
+#[cfg(feature = "tokio")]
 const PROCESS_STDOUT_LINE_TIMEOUT_MS: u64 = 7500;
+#[cfg(feature = "tokio")]
 const PROCESS_TCP_TIMEOUT_MS: u64 = 4500;
 
 fn sized_64mb() -> Option<SizeValue> {

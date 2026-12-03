@@ -1831,6 +1831,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "tokio")]
     #[test]
     fn ctl_format_read_stage_output_typed() {
         let value = reads_fixture(include_str!(
