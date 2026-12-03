@@ -108,3 +108,43 @@ Review count per unit: SPEC.md 3, TASKS.md 3. Object is a document: no code chan
 ### outside-diff (recorded in review/outside.md)
 - docs/omega/08-the-ir.md:97 bind_plan cites at 212/220 against 214/222 and doc_citations coverage.
 - greedy device buffer and argmax sized and built at binary32 only.
+
+## Round 4
+
+Review count per unit: SPEC.md 4, TASKS.md 4. Object is a document: no code changed, so the only checks are greps and file reads. The quiet-box wait was started and never printed READY (`model-procs --timed` returned 1 for the whole round), so no cargo command ran, including the wgpu probe.
+
+### applied (defect-in-scope and claim-error), 29 rows
+- Bullet 2 third clause (claim-error): R2.3 states the delta once and says bullet 2's third clause is NOT discharged at the seam until the owner restates it or a separate card adds an absolute-count AC; Problem and Out of scope now point to R2.3; TASKS 841.3 points to it. Duplicated prose cut (the row on duplication).
+- AC-6 cuda and vulkan counted rows: R2.1 narrowed to backends whose AC-6b row prints a count; AC-6c keeps `std,cuda` as a check; `std,vulkan` is a 9-passed row where `wgpu_smoke` reports an adapter, and the probe was not run (box not quiet).
+- AC-6 packed fixture: the LFM2 path is absent (`ls` failed); fixture is now `/Users/brianbruggeman/.hermes/models/Qwen3.6-35B-A3B-UD-Q4_K_M.gguf`, tensor `blk.3.ffn_gate_exps.weight`, type 12 (Q4_K) read from the GGUF header with a read-only parser, V 248,320 = 970 * 256, present before the command runs. Citation to the absent test dropped.
+- AC-4 feature: `hf` named in both AC-4 and the 840.1 decision (Cargo.toml:29), `--features hf,gguf`; generator named (seeded `step` walk over a real GGUF vocabulary); edge narrowed to 840.3a -> 840.4.
+- AC-2 count: `empty` and `UNUSED` listed as 1 + 1; list now sums to 14.
+- TASKS preamble exempts design and folded rows.
+- 841.1 and 841.0 marked split: 841.1a / 841.1b (AC-6a 3, AC-6b 9) and 841.0a / 841.0b (AC-5a 14, AC-5b 17), each with predecessors and counts.
+- Predecessors of 841.1 are {840.3a, 840.3b} in TASKS order line, SPEC decision and DAG; the refutation text keeps "before any 841.* slice starts".
+- 844.4 edge replaced by {844.1, 841.0b, 842.1}; "each edge a real dependency" reworded.
+- 841.2 `suppressed` clause deleted (841.0b owns it).
+- 841.4 and AC-7 folded into 841.0a / AC-5a; the unsourced "no re-plan on row id value" claim dropped (no plan-cache key read).
+- `Limits`: 840.3a defines no `Default`; 840.3b adds `sized.rs` constants and seeds defaults; AC-3 now 3 passed (defaults track the sized floor).
+- Alloc-tier check for `grammar::compile` added to AC-2 (a build claim only; prints no count).
+- WGSL open item (two rows) and AC-6 vulkan: claim edited to stay open on this host until a wgpu host prints 9; fix goes in omega shared lowering.
+- `Store` parameter dropped from `CompiledGrammar`.
+- Gates table: encode refusals as `InteropError` variants, cache key tuple `(u64, usize)`, mask format `Option<NumericFormat>` (resolution to be read in 844.1).
+- R5.2 / AC-14 restated so the varied clock is observed reaching the run (virtual time recorded in `on_token`).
+- AC-11 split: AC-11a (843.0, `accept_rows_default`, 2) and AC-11b (843.2, 4); core lib command removed.
+- Floor bullet: lowest finite is the negation of `max_normal` (float_layout.rs:360), only the one-step-above is new; cite :360.
+- Literal carrier: exact only for roots fitting binary32 (op.rs:303), typed refusal added.
+- Non-binary32 root source: moved to a `float_layout` unit test iterating `NumericFormat::ALL` (format.rs:499), 2 new cases in AC-6a.
+- deletes-bespoke line restated to the two `scalar_constant` calls at primitives.rs:987-988.
+- shared lowering line: why every backend gets it, plus the Msl-only admission note (cites checked: elementwise.rs:139-143,154-156, wgpu/dialect.rs:326, wgsl.rs:709, wgpu_driver.rs:862, bind_plan.rs:214-222).
+- mask builder location: `proxima-tensor/src/spec/primitives.rs` beside `greedy_argmax` (`produced_dtype` is private at :211).
+
+### rejected
+- none.
+
+### outside-diff (recorded in review/outside.md)
+- none new this round.
+
+### checks
+- `grep -no` over SPEC.md and TASKS.md for stale `841.4`, bare `AC-5`, `AC-6`, `AC-11`, `841.0`, `841.1`, `LFM2`, `Store`: no remaining stale reference after the edits above.
+- Measured and not run: wgpu adapter probe (box not quiet), AC-6 and the other AC commands (no code exists yet).
