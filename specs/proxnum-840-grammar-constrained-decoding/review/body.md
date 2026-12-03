@@ -346,3 +346,31 @@ Review count per unit: SPEC.md 7 under D4, TASKS.md 7 under D4. Document only: n
 
 ### checks
 - `grep -c door SPEC.md TASKS.md` printed 0 and 0; `grep -c Needs TASKS.md` 0; `grep -c manifest-path SPEC.md` 1; `grep -c metal-output-placement SPEC.md` 1; `grep -c ngram_simple SPEC.md` 0; `grep -c "suppressed ids" SPEC.md` 0; `grep -c "elementwise.rs:26" SPEC.md` 0.
+
+## Round 8 (coherent-review round 8 under D4)
+
+Review count per unit: SPEC.md 8 under D4, TASKS.md 8 under D4. Document only: no cargo, no quiet-box wait, so no code check ran. Edits made with the Edit tool and shell appends to seeds and ledger. No requirement row or slice added; AC-3 removed (not added). Cites read before editing: decode.rs:1723-1731,1848-1861,2703,2733,2755-2792; op.rs:77,227; map.rs:160-167; elementwise.rs:27; dialect.rs:123; door/stage.rs:88-99; door/sink_mil.rs:1-6; door/mod.rs:159-163.
+
+### applied (14 rows received, 11 applied, 3 outside, 0 rejected)
+- AC-2, AC-10, AC-11b oracle (insufficient): expected column names a hand-derived worked grammar as the oracle; AC-4 adds a known-good document per schema the oracle accepts; AC-12 adds a known-good control (llama.cpp's own output accepted). Case lists and the oracle choice in seeds 840/841/844 round 8. The llama.cpp grammar-sampler alternative for AC-2/10/11b is an open item in seeds/841.md, not in the body.
+- AC-3 (claim-error): row removed from the table; its command and count (3 passed) now sit in the Refutation condition as 840.3b's gate, discharging no R; TASKS 840.3b says so. Case list stays in seeds/840.md.
+- R2.1 (claim-error): cut to the owner-bullet requirement; the reading, root enumeration and first-token clause moved verbatim to seeds/841.md round 8.
+- R5.2 trailing clause (claim-error): deleted; moved to seeds/844.md round 8 as an open question.
+- TASKS G5 (claim-error): took the pointer option, recorded as D5; 840.0 and 840.1 stated as done design rows outside the gate; AC-6c discharges cell is now `R2.4`.
+- Sans-IO bullet (defect-in-scope): clause 'inside generate_from_ids (decode.rs:1723)' removed; corrected site recorded as an open item in seeds/841.md, and the AC-14/AC-15 note in seeds/844.md. I read decode.rs:1859 (`true`), :2780 (`!force_two_range`) and :2733; the row holds.
+- D1 (claim-error): ticket names corrected (842 for AC-9, 840 for AC-8).
+- R2.3 ticket column and TASKS 841 heading (claim-error): 841 removed from R2.3; heading now (R2.1, R2.2, R2.4).
+- D2 (claim-error): ', as the 840.1 decision states' deleted.
+- 840.1 decision bullets (claim-error): file:line added to `existing ir` and `shared lowering`, no new unit. The map.rs:164-167 cite is the `IndexMap` doc comment that names `Computed`; read at map.rs:164-167.
+
+### rejected
+- none.
+
+### outside-diff (recorded in outside.md, not absorbed)
+- door deletion card not yet opened (two rows): the procedure says record, not absorb, so no spec dir was created; the row text stays as a card candidate.
+- door `sink_mil.rs` has no destination: amended reach added to outside.md.
+- door state machine incoherence cites added to outside.md.
+
+### checks
+- greps below, run after the edits.
+- `grep -c "AC-3" SPEC.md TASKS.md` printed 0 and 0; `grep -c generate_from_ids SPEC.md` 0; `grep -c "PROXNUM-841 proves" SPEC.md` 0; `grep -c "as the 840.1 decision states" SPEC.md` 0; `grep -c D5 SPEC.md TASKS.md` 1 and 1.

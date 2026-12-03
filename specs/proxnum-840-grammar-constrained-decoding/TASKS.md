@@ -1,6 +1,6 @@
 # PROXNUM-840..845 tasks: grammar-constrained decoding
 
-Spec: `specs/proxnum-840-grammar-constrained-decoding/SPEC.md`. Each code slice takes 20 minutes or less (a larger slice is split into named parts), lands on its own (worktree -> local main -> origin main), and runs its validation command before it commits. Each code slice names the AC it discharges; the command and the expected count are in the SPEC.md acceptance table, and a count other than the stated one, including 0, is red. The design rows (840.0, 840.1) carry no command and discharge no AC. Real data: grammars vendored from llama.cpp's `grammars/` at the pinned b11671 commit `ba3c05f71`, real JSON schemas, and a real GGUF vocabulary through the tokenizer's `gguf` feature. Mechanics per slice are in `review/todo-seeds/<ticket>.md`.
+Spec: `specs/proxnum-840-grammar-constrained-decoding/SPEC.md`. Each code slice takes 20 minutes or less (a larger slice is split into named parts), lands on its own (worktree -> local main -> origin main), and runs its validation command before it commits. Each code slice names the AC it discharges; the command and the expected count are in the SPEC.md acceptance table only (D5), and a count other than the stated one, including 0, is red. The design rows (840.0, 840.1) carry no command and discharge no AC. Real data: grammars vendored from llama.cpp's `grammars/` at the pinned b11671 commit `ba3c05f71`, real JSON schemas, and a real GGUF vocabulary through the tokenizer's `gguf` feature. Mechanics per slice are in `review/todo-seeds/<ticket>.md`.
 
 Order: SPEC.md Dependency order.
 
@@ -9,11 +9,11 @@ Order: SPEC.md Dependency order.
 - [x] 840.1 design: option (a), a dense token-level automaton (SPEC.md "840.1 decision"). Design slice, no code, discharges no AC.
 - [ ] 840.2 IR and GBNF lowering with refusals. Discharges AC-1.
 - [ ] 840.3a compile the IR to the token-level automaton. Discharges AC-2.
-- [ ] 840.3b measure the state count, token-class count and deduplicated mask-row count and set the `sized.rs` constants. Discharges AC-3.
+- [ ] 840.3b measure the state count, token-class count and deduplicated mask-row count and set the `sized.rs` constants. The refutation gate for 841.1a (SPEC.md Refutation condition); discharges no AC.
 - [ ] 840.3c host zero-allocation proof (R2.3). Discharges AC-8.
 - [ ] 840.4 JSON schema lowers to the same IR. Discharges AC-4.
 
-## PROXNUM-841 mask seam in the sampler path (R2)
+## PROXNUM-841 mask seam in the sampler path (R2.1, R2.2, R2.4)
 - [ ] 841.1a the device mask chain over a scalar table. Discharges AC-6a and AC-6c.
 - [ ] 841.1b packed leaf encode and bind. Discharges AC-6b.
 - [ ] 841.0a append the mask node at site 1 once per (source program hash, mask-table row count). Discharges AC-5a.
