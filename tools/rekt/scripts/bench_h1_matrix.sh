@@ -6,7 +6,11 @@
 #
 # per bench point: rps median + CoV over TRIALS, wrk p50/p99, a warm
 # single-request TTFB from curl (the number the load client hides), server
-# CPU% and peak RSS sampled during the run, and an error gate.
+# CPU% and peak RSS sampled during the run, and an error gate. every reported
+# statistic (rps, p50, p99, cpu, rss) is the median across ALL trials; errors
+# are summed across all trials. the results file starts with the provenance
+# block from scripts/_bench-common.sh (date, machine, load at start, commit +
+# dirty marker, rustc). needs wrk, jq, curl, lsof.
 #
 # on a small loopback host the top cells oversubscribe generator + server;
 # treat local numbers as harness validation — the bench box is authoritative.
@@ -25,7 +29,13 @@ PORT_BASE="${PORT_BASE:-8180}"
 TOTAL_CONNS=$((GEN_THREADS * CONNS_PER_THREAD))
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-TARGET_DIR="${CARGO_TARGET_DIR:-${ROOT}/target}"
+# shellcheck source=../../../scripts/_bench-common.sh
+source "${ROOT}/../../scripts/_bench-common.sh"
+# captured before any build so the load average is the box at start, not ours
+PROVENANCE="$(provenance_block)"
+command -v jq >/dev/null || { echo "jq not found"; exit 1; }
+# proxima-rekt is a workspace member, so its target dir is the workspace's, not tools/rekt/target
+TARGET_DIR="${CARGO_TARGET_DIR:-$(cd "${ROOT}" && cargo metadata --format-version 1 --no-deps | jq -r .target_directory)}"
 PLATFORM="$(uname -s | tr '[:upper:]' '[:lower:]')-$(uname -m)"
 RESULTS="${ROOT}/benches/RESULTS_h1_matrix_${PLATFORM}.md"
 WORK_DIR="$(mktemp -d)"
@@ -43,9 +53,9 @@ trap cleanup EXIT
 command -v wrk >/dev/null || { echo "wrk not found"; exit 1; }
 
 echo "building (release)..."
-(cd "${ROOT}" && cargo build --release --features scheduler \
+(cd "${ROOT}" && cargo build --release -p proxima-rekt --features scheduler \
     --example bench_server --example rekt_load >/dev/null)
-(cd "${ROOT}" && cargo build --release --example bench_server_axum >/dev/null)
+(cd "${ROOT}" && cargo build --release -p proxima-rekt --example bench_server_axum >/dev/null)
 
 server_bin() {
     case "$1" in
@@ -142,6 +152,19 @@ median_and_cov() {
         }'
 }
 
+# median_fmt <printf-format> <values...>: median of the numeric values, "-" when
+# none are numeric (rekt reports no latency percentiles)
+median_fmt() {
+    local fmt="$1"
+    shift
+    printf '%s\n' "$@" | awk '$1 ~ /^[0-9]+(\.[0-9]+)?$/ { print $1 }' | sort -n | awk -v fmt="${fmt}" '
+        { values[NR] = $1 }
+        END {
+            if (NR == 0) { print "-"; exit }
+            printf fmt "\n", (NR % 2) ? values[(NR + 1) / 2] : (values[NR / 2] + values[NR / 2 + 1]) / 2
+        }'
+}
+
 run_wrk() {
     local url="$1" out="$2"
     wrk -t"${GEN_THREADS}" -c"${TOTAL_CONNS}" -d"${DURATION}s" --latency "${url}" > "${out}" 2>&1
@@ -186,18 +209,23 @@ for server in proxima axum; do
         ttfb="$(curl_ttfb_ms "${url}")"
 
         for gen in wrk rekt; do
-            rps_list=() p50="-" p99="-" cpu="-" rss="-" errors=0
+            rps_list=() p50_list=() p99_list=() cpu_list=() rss_list=() errors=0
             for trial in $(seq 1 "${TRIALS}"); do
                 start_sampler
                 read -r rps trial_p50 trial_p99 trial_errors \
                     < <(run_${gen} "${url}" "${WORK_DIR}/${gen}-${server}-${cores}-${trial}.log")
-                read -r cpu rss < <(stop_sampler)
+                read -r trial_cpu trial_rss < <(stop_sampler)
                 rps_list+=("${rps}")
-                p50="${trial_p50}"; p99="${trial_p99}"
+                p50_list+=("${trial_p50}"); p99_list+=("${trial_p99}")
+                cpu_list+=("${trial_cpu}"); rss_list+=("${trial_rss}")
                 errors=$((errors + trial_errors))
                 sleep 1
             done
             read -r rps_median rps_cov < <(median_and_cov "${rps_list[@]}")
+            p50="$(median_fmt '%.2f' "${p50_list[@]}")"
+            p99="$(median_fmt '%.2f' "${p99_list[@]}")"
+            cpu="$(median_fmt '%.0f' "${cpu_list[@]}")"
+            rss="$(median_fmt '%.1f' "${rss_list[@]}")"
             printf '%-8s %d cores  %-4s  %8s rps (cov %s%%)  p50 %-8s p99 %-8s ttfb %sms  cpu %s%%  rss %sMB  errors %s\n' \
                 "${server}" "${cores}" "${gen}" "${rps_median}" "${rps_cov}" \
                 "${p50}" "${p99}" "${ttfb}" "${cpu}" "${rss}" "${errors}"
@@ -215,9 +243,9 @@ done
 {
     echo "# h1 matrix: proxima vs axum (${PLATFORM})"
     echo
-    echo "- date: $(date '+%Y-%m-%d %H:%M')"
-    echo "- load: ${GEN_THREADS} threads x ${CONNS_PER_THREAD} conns = ${TOTAL_CONNS}, ${DURATION}s, ${TRIALS} trial(s), median rps"
-    echo "- host: $(sysctl -n hw.ncpu 2>/dev/null || nproc) cpus, loadavg $(uptime | awk -F'load averages?: ' '{ print $2 }')"
+    echo
+    echo "${PROVENANCE}"
+    echo "- load: ${GEN_THREADS} threads x ${CONNS_PER_THREAD} conns = ${TOTAL_CONNS}, ${DURATION}s, ${TRIALS} trial(s); rps, p50, p99, cpu, rss are medians across all trials, errors are summed"
     echo "- latency p50/p99 from wrk --latency; ttfb = warm single-request curl median (5 shots)"
     echo
     echo "| server | cores | gen | rps | cov% | p50 ms | p99 ms | ttfb ms | cpu% | rss MB | errors |"
