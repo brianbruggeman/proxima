@@ -3233,11 +3233,13 @@ const TEXT_EDGE_REPS: usize = 20;
 const MEBIBYTE: f64 = 1_048_576.0;
 const STAGE_BASE_PORT: u16 = BASE_PORT + 500;
 const SKIPPED_PROFILES: &str = "skipped by --skip-profiles";
+const KV_ATTRIBUTION_FILTER: &str = "proxima_model_interop::generate=info,proxima_model_interop::generate::resident_plans=debug";
 const WARM_LINE_KEY: &str = "warm_model_buffers=";
 const PROFILE_PREFILL_STEP: &str = "0";
 const PROFILE_DECODE_STEP: &str = "3";
 const PROFILE_DECODE_TOKENS: usize = 5;
 const STAGE_HEADER: &str = "round\tengine\tprompt\tstage\tmetric\tvalue\tunit\tstatus\tload1\tdefinition\tnote";
+const NO_KV_PEAK: &str = "no resident_plans_held event: the library keeps KV byte size in resident_plans.rs:520 kv_bytes, pub(super), unreachable from decode_gbps_baseline, and logs it only at debug when device KV buffers are kept after a run";
 const NO_LLAMA_OP_TIMER: &str = "llama-server exposes no per-op timer and none is invented here; the closest real proxy is the llama-fa-delta rows (--fa-off-arm on)";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -3293,7 +3295,7 @@ const ATTN_DECODE_SHARE: Metric = metric(Stage::Attention, "attention_decode_sha
 const FA_PREFILL_PROXY: Metric = metric(Stage::Attention, "fa_off_minus_on_prefill_ms_per_token", "ms/token", "llama proxy, not attention time: warm prefill ms/token with -fa off minus -fa on; the graph also changes KV layout and softmax materialisation, so this bounds attention cost only loosely");
 const FA_DECODE_PROXY: Metric = metric(Stage::Attention, "fa_off_minus_on_decode_ms_per_token", "ms/token", "llama proxy, not attention time: timings.predicted_per_token_ms with -fa off minus -fa on");
 const KV_BYTES_PER_TOKEN: Metric = metric(Stage::Kv, "kv_bytes_per_token", "bytes", "KV bytes per token position across all layers. proxima: mean layer_cache_append_bytes over token_breakdown decode steps. llama: load-log 'KV buffer size' bytes / n_ctx_seq");
-const KV_PEAK_BYTES: Metric = metric(Stage::Kv, "kv_peak_bytes", "bytes", "llama: sum of the load-log 'KV buffer size' lines, allocated up front for the padded -c so it is also the peak. proxima: no KV-only peak is logged");
+const KV_PEAK_BYTES: Metric = metric(Stage::Kv, "kv_peak_bytes", "bytes", "llama: sum of the load-log 'KV buffer size' lines, allocated up front for the padded -c so it is also the peak. proxima: kv_bytes of the resident_plans_held debug event (resident_plans.rs:501), the device KV buffers kept after the run, from the KV attribution process; absent when the run keeps none");
 const KV_WRITE_MS: Metric = metric(Stage::Kv, "kv_write_ms_per_step", "ms", "proxima: mean over token_breakdown decode steps (step>=1) of named_blocks_kv_ms + layer_cache_append_ms + that step's device_kv_narrow narrow_ms when logged, the encode-side KV timing. llama: no per-step KV timer");
 const DETOKENIZE_MS: Metric = metric(Stage::Detokenization, "detokenize_ms", "ms", "the 128 generated ids to text. proxima: mean of 20 in-process proxima_tokenizer::decode calls after 1 discarded call. llama: client wall of POST /detokenize minus detokenize_http_floor_ms");
 const DETOKENIZE_WALL_MS: Metric = metric(Stage::Detokenization, "detokenize_wall_ms", "ms", "llama: client wall of POST /detokenize on the generated ids, HTTP included. proxima: the in-process call, equal to detokenize_ms");
@@ -3470,6 +3472,14 @@ fn parse_op_profile(text: &str) -> Option<OpProfile> {
     (lines > 0).then_some(profile)
 }
 
+fn parse_kv_peak_bytes(text: &str) -> Option<u64> {
+    text.lines()
+        .filter(|line| line.contains("resident_plans_held"))
+        .filter_map(|line| field_value(line, "kv_bytes=")?.parse::<u64>().ok())
+        .next_back()
+        .filter(|&bytes| bytes > 0)
+}
+
 /// Per-decode-step means of the `token_breakdown` event.
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct KvBreakdown {
@@ -3557,6 +3567,7 @@ struct ProximaStage {
     footprint_bytes: Option<u64>,
     rss_bytes: Option<u64>,
     kv: Option<KvBreakdown>,
+    kv_peak_bytes: Option<u64>,
     attention_prefill: Option<OpProfile>,
     attention_decode: Option<OpProfile>,
 }
@@ -3594,9 +3605,9 @@ fn proxima_rows(sink: &mut RowSink, input: &ProximaStage, skip_profiles: bool) {
     let (prefill_missing, decode_missing) = profile_missing_reasons(skip_profiles);
     attention_rows(sink, input.attention_prefill, &ATTN_PREFILL_MS, &ATTN_PREFILL_SHARE, prefill_missing);
     attention_rows(sink, input.attention_decode, &ATTN_DECODE_MS, &ATTN_DECODE_SHARE, decode_missing);
-    let no_breakdown = "no token_breakdown lines in the run's output (event not emitted at this log level)";
+    let no_breakdown = "no token_breakdown lines in the KV attribution process's output (RUST_LOG proxima_model_interop::generate=info)";
     sink.optional(&KV_BYTES_PER_TOKEN, input.kv.map(|found| found.append_bytes), no_breakdown);
-    sink.unavailable(&KV_PEAK_BYTES, "decode_gbps_baseline logs no KV-only peak; gpu_peak_bytes is whole-process");
+    sink.optional(&KV_PEAK_BYTES, bytes_value(input.kv_peak_bytes), NO_KV_PEAK);
     sink.optional(&KV_WRITE_MS, input.kv.map(|found| found.write_ms), no_breakdown);
     sink.measured(&DETOKENIZE_WALL_MS, input.detokenize_ms, "in-process, no transport");
     sink.unavailable(&DETOKENIZE_FLOOR_MS, "in-process call, no transport to subtract");
@@ -3819,7 +3830,17 @@ fn proxima_command(config: &Config, binary: &Path, text: &str, profile: Option<&
 }
 
 fn capture_proxima(config: &Config, binary: &Path, text: &str, profile: Option<&str>, log_path: &Path) -> Result<String, HarnessError> {
-    let mut command = proxima_command(config, binary, text, profile);
+    capture_command(proxima_command(config, binary, text, profile), binary, log_path)
+}
+
+fn kv_attribution_command(config: &Config, binary: &Path, text: &str) -> Command {
+    let mut command = proxima_command(config, binary, text, None);
+    command.env("PROXIMA_RUNS", "1");
+    command.env("RUST_LOG", KV_ATTRIBUTION_FILTER);
+    command
+}
+
+fn capture_command(mut command: Command, binary: &Path, log_path: &Path) -> Result<String, HarnessError> {
     let output = command.output().map_err(|source| HarnessError::Server(format!("spawn failed: {source}")))?;
     let combined = format!("{}\n{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
     fs::write(log_path, &combined).map_err(io_error(log_path))?;
@@ -3830,6 +3851,10 @@ fn capture_proxima(config: &Config, binary: &Path, text: &str, profile: Option<&
     }
 }
 
+fn kv_attribution(config: &Config, binary: &Path, prompt: &StagePrompt, log_path: &Path) -> Option<String> {
+    capture_command(kv_attribution_command(config, binary, &prompt.text), binary, log_path).ok()
+}
+
 fn run_proxima_stage(config: &Config, binary: &Path, vocab: &Vocab, prompt: &StagePrompt, logs: &Path, round: usize) -> Result<ProximaStage, HarnessError> {
     let log_for = |kind: &str| logs.join(format!("stage-r{round}-proxima-{}-{kind}.err", prompt.label));
     let main_log = capture_proxima(config, binary, &prompt.text, None, &log_for("main"))?;
@@ -3838,6 +3863,7 @@ fn run_proxima_stage(config: &Config, binary: &Path, vocab: &Vocab, prompt: &Sta
     };
     let attention_prefill = (!config.skip_profiles).then(|| profile(PROFILE_PREFILL_STEP, "profile-prefill")).flatten();
     let attention_decode = (!config.skip_profiles).then(|| profile(PROFILE_DECODE_STEP, "profile-decode")).flatten();
+    let kv_log = kv_attribution(config, binary, prompt, &log_for("kv"));
     let legacy = parse_proxima(&main_log)?;
     let span = parse_proxima_span(&main_log, &legacy).unwrap_or(legacy);
     let detail = parse_proxima_detail(&main_log)?;
@@ -3857,7 +3883,8 @@ fn run_proxima_stage(config: &Config, binary: &Path, vocab: &Vocab, prompt: &Sta
         gpu_peak_bytes: span.gpu_peak_bytes,
         footprint_bytes: parse_footprint_bytes(&main_log).ok(),
         rss_bytes: parse_rss_bytes(&main_log),
-        kv: parse_kv_breakdown(&main_log),
+        kv: kv_log.as_deref().and_then(parse_kv_breakdown),
+        kv_peak_bytes: kv_log.as_deref().and_then(parse_kv_peak_bytes),
         attention_prefill,
         attention_decode,
     })
@@ -4896,6 +4923,7 @@ op_profile_kind step=3 kind=cached_attention_merge op_count=35 gpu_ms=0.500 oper
             footprint_bytes: parse_footprint_bsd(PROX_LOG).ok(),
             rss_bytes: parse_rss_bsd(PROX_LOG),
             kv: None,
+            kv_peak_bytes: None,
             attention_prefill: None,
             attention_decode: parse_op_profile(&after_warm(OP_PROFILE_LINES)),
         };
