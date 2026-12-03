@@ -74,10 +74,10 @@ pub mod types;
 pub mod validate;
 pub mod writer;
 
-pub use decode::{ModelField, decode_model_field, decode_model_proto};
+pub use decode::{ModelField, decode_model_field, decode_model_proto, decode_tensor};
 pub use error::OnnxError;
 pub use lift::{LiftError, LiftInput, lift_graph, lift_model};
-pub use lower::{LowerError, Lowered, lower_graph};
+pub use lower::{LowerError, Lowered, decode_numeric_tensor, lower_graph};
 pub use messages::{
     AttributeProto, Dimension, DimensionValue, GraphProto, ModelProto, NodeProto,
     OperatorSetIdProto, TensorProto, TensorShapeProto, TypeProto, TypeProtoMap, TypeProtoTensor,

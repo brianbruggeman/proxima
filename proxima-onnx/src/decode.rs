@@ -385,7 +385,15 @@ fn decode_node(buf: &[u8]) -> Result<NodeProto<'_>, OnnxError> {
     Ok(out)
 }
 
-fn decode_tensor(buf: &[u8]) -> Result<TensorProto<'_>, OnnxError> {
+/// Decodes one bare `TensorProto` message, the framing of an ONNX backend
+/// test `input_<i>.pb` / `output_<i>.pb` file: the same decoder
+/// [`decode_model_proto`] drives for every nested tensor, exposed so a caller
+/// never writes a second one.
+///
+/// # Errors
+///
+/// Any [`OnnxError`] the field decoders surface for malformed wire content.
+pub fn decode_tensor(buf: &[u8]) -> Result<TensorProto<'_>, OnnxError> {
     let mut out = TensorProto::default();
     each_field(buf, |field| {
         match field.field_number() {

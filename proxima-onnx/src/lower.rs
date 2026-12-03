@@ -45,9 +45,12 @@ use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
+use proxima_numeric::DType;
 pub use proxima_tensor::Lowered;
-use proxima_tensor::{AxisIndex, AxisTerm, Extent, IndexMap, IndexPattern, Keep, NodeId, Op, Reduce, ReduceInit, ScalarOp, append, projection};
-use proxima_numeric::{DType};
+use proxima_tensor::{
+    AxisIndex, AxisTerm, Extent, IndexMap, IndexPattern, Keep, NodeId, Op, Reduce, ReduceInit,
+    ScalarOp, append, projection,
+};
 use thiserror::Error;
 
 use crate::messages::{
@@ -7230,7 +7233,12 @@ fn onnx_dtype_to_op_dtype(data_type: i32) -> DType {
 /// regardless of logical dtype (see [`onnx_dtype_to_op_dtype`]'s doc), so an
 /// integer initializer's *value* is what a gather's `indices` operand needs
 /// to read back, not its raw bit representation.
-fn decode_numeric_tensor(tensor: &TensorProto<'_>) -> Result<Vec<f32>, LowerError> {
+///
+/// # Errors
+///
+/// [`LowerError::UndecodableInitializer`] when no payload field this decoder
+/// understands is present.
+pub fn decode_numeric_tensor(tensor: &TensorProto<'_>) -> Result<Vec<f32>, LowerError> {
     if !tensor.float_data.is_empty() {
         return Ok(tensor.float_data.clone());
     }

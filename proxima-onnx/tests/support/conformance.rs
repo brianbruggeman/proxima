@@ -1,0 +1,620 @@
+//! Conformance runner over ONNX's backend node tests.
+//!
+//! One test directory is laid out as `model.onnx` plus
+//! `test_data_set_<k>/input_<i>.pb` and `output_<i>.pb`, each file one bare
+//! `TensorProto`. [`run_node_test`] composes the pieces this crate already
+//! ships and adds no evaluator and no decoder of its own: [`parse_complete`]
+//! for the model, [`decode_tensor`] for each `.pb`, [`lower_graph`] to a
+//! [`proxima_tensor::Lowered`] and [`proxima_tensor::cpu::evaluate_named`]
+//! for the CPU reference, bound the way `examples/bge_eval.rs` binds it.
+//!
+//! The runner is the instrument, not the fix: an op `lower_graph` lacks is
+//! [`Outcome::Unsupported`], an evaluator rejection is [`Outcome::Error`] at
+//! [`Stage::Evaluate`] (or [`Outcome::Panic`] if it panicked), and a test whose expected output is not `FLOAT` is
+//! [`Outcome::Error`] at [`Stage::Compare`] -- the evaluator carries every
+//! buffer as one float width, so a non-float comparison would be a guess, never a pass.
+//!
+//! Teaching pointer: run it over a whole suite with
+//! `cargo run -p proxima-onnx --example onnx_conformance -- <node-dir>`.
+
+// each includer (the example, the runner test) uses a different part
+#![allow(dead_code)]
+
+use core::fmt;
+use std::any::Any;
+use std::fs;
+use std::io;
+use std::panic::{self, AssertUnwindSafe};
+use std::path::{Path, PathBuf};
+
+use proxima_onnx::{
+    LowerError, Lowered, OnnxError, TensorProto, decode_numeric_tensor, decode_tensor, lower_graph,
+    parse_complete,
+};
+use proxima_tensor::cpu::{Evaluated, evaluate_named};
+
+const FLOAT_DATA_TYPE: i32 = 1;
+const DATA_SET_PREFIX: &str = "test_data_set_";
+
+/// The pipeline stage an [`Outcome::Error`] was raised at.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Stage {
+    Read,
+    Parse,
+    Lower,
+    Decode,
+    Evaluate,
+    Compare,
+}
+
+impl Stage {
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Read => "read",
+            Self::Parse => "parse",
+            Self::Lower => "lower",
+            Self::Decode => "decode",
+            Self::Evaluate => "evaluate",
+            Self::Compare => "compare",
+        }
+    }
+}
+
+/// What running one node test directory produced.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Outcome {
+    Pass,
+    Fail {
+        output: usize,
+        index: usize,
+        got: String,
+        want: String,
+    },
+    ShapeFail {
+        output: usize,
+        got: Vec<u64>,
+        want: Vec<i64>,
+    },
+    Unsupported {
+        op_type: String,
+    },
+    Error {
+        stage: Stage,
+        message: String,
+    },
+    Panic {
+        stage: Stage,
+        message: String,
+    },
+}
+
+impl fmt::Display for Outcome {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Pass => write!(formatter, "pass"),
+            Self::Fail {
+                output,
+                index,
+                got,
+                want,
+            } => write!(
+                formatter,
+                "fail output={output} index={index} got={got} want={want}"
+            ),
+            Self::ShapeFail { output, got, want } => write!(
+                formatter,
+                "fail output={output} shape got={got:?} want={want:?}"
+            ),
+            Self::Unsupported { op_type } => write!(formatter, "unsupported op_type={op_type}"),
+            Self::Error { stage, message } => {
+                let line = message.replace('\n', " ");
+                write!(formatter, "error stage={} message={line}", stage.name())
+            }
+            Self::Panic { stage, message } => {
+                let line = message.replace('\n', " ");
+                write!(formatter, "error stage={} panic={line}", stage.name())
+            }
+        }
+    }
+}
+
+fn panicked(stage: Stage, message: String) -> Outcome {
+    Outcome::Panic { stage, message }
+}
+
+fn error(stage: Stage, message: impl fmt::Display) -> Outcome {
+    Outcome::Error {
+        stage,
+        message: message.to_string(),
+    }
+}
+
+/// Runs one node test directory: every `test_data_set_<k>` in name order,
+/// stopping at the first outcome that is not [`Outcome::Pass`].
+#[must_use]
+pub fn run_node_test(dir: &Path) -> Outcome {
+    let model_bytes = match fs::read(dir.join("model.onnx")) {
+        Ok(bytes) => bytes,
+        Err(source) => return error(Stage::Read, source),
+    };
+    let model = match parse_complete(&model_bytes) {
+        Ok(model) => model,
+        Err(source) => return error(Stage::Parse, source),
+    };
+    let Some(graph) = model.graph.as_ref() else {
+        return error(Stage::Parse, "model has no graph");
+    };
+    let lowered = match guarded(|| lower_graph(graph)) {
+        Ok(Ok(lowered)) => lowered,
+        Ok(Err(LowerError::UnsupportedOp { op_type, .. })) => {
+            return Outcome::Unsupported { op_type };
+        }
+        Ok(Err(source)) => return error(Stage::Lower, source),
+        Err(message) => return panicked(Stage::Lower, message),
+    };
+    let data_sets = match data_set_dirs(dir) {
+        Ok(data_sets) if !data_sets.is_empty() => data_sets,
+        Ok(_) => return error(Stage::Read, "no test_data_set_* directory"),
+        Err(source) => return error(Stage::Read, source),
+    };
+    data_sets
+        .iter()
+        .map(|data_set| run_data_set(&lowered, data_set))
+        .find(|outcome| *outcome != Outcome::Pass)
+        .unwrap_or(Outcome::Pass)
+}
+
+/// Runs every subdirectory of `root` that holds a `model.onnx`, in name
+/// order, returning `(test name, outcome)` per directory.
+///
+/// # Errors
+///
+/// The [`io::Error`] raised listing `root`.
+pub fn run_suite(root: &Path) -> io::Result<Vec<(String, Outcome)>> {
+    let mut dirs = fs::read_dir(root)?
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .filter(|path| path.join("model.onnx").is_file())
+        .collect::<Vec<PathBuf>>();
+    dirs.sort();
+    Ok(dirs
+        .iter()
+        .map(|path| {
+            let name = path
+                .file_name()
+                .map_or_else(String::new, |name| name.to_string_lossy().into_owned());
+            (name, run_node_test(path))
+        })
+        .collect())
+}
+
+fn data_set_dirs(dir: &Path) -> io::Result<Vec<PathBuf>> {
+    let mut data_sets = fs::read_dir(dir)?
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .filter(|path| {
+            path.is_dir()
+                && path
+                    .file_name()
+                    .is_some_and(|name| name.to_string_lossy().starts_with(DATA_SET_PREFIX))
+        })
+        .collect::<Vec<PathBuf>>();
+    data_sets.sort();
+    Ok(data_sets)
+}
+
+fn pb_files(data_set: &Path, prefix: &str) -> io::Result<Vec<Vec<u8>>> {
+    let mut paths = fs::read_dir(data_set)?
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .filter(|path| {
+            path.file_name().is_some_and(|name| {
+                let name = name.to_string_lossy();
+                name.starts_with(prefix) && name.ends_with(".pb")
+            })
+        })
+        .collect::<Vec<PathBuf>>();
+    paths.sort_by_key(|path| pb_index(path));
+    paths.iter().map(fs::read).collect()
+}
+
+fn pb_index(path: &Path) -> usize {
+    path.file_stem()
+        .map(|stem| stem.to_string_lossy().into_owned())
+        .and_then(|stem| {
+            stem.rsplit('_')
+                .next()
+                .and_then(|digits| digits.parse().ok())
+        })
+        .unwrap_or(usize::MAX)
+}
+
+fn decode_all(files: &[Vec<u8>]) -> Result<Vec<TensorProto<'_>>, OnnxError> {
+    files.iter().map(|bytes| decode_tensor(bytes)).collect()
+}
+
+fn run_data_set(lowered: &Lowered, data_set: &Path) -> Outcome {
+    let (input_files, output_files) =
+        match (pb_files(data_set, "input_"), pb_files(data_set, "output_")) {
+            (Ok(inputs), Ok(outputs)) => (inputs, outputs),
+            (Err(source), _) | (_, Err(source)) => return error(Stage::Read, source),
+        };
+    let inputs = match decode_all(&input_files) {
+        Ok(inputs) => inputs,
+        Err(source) => return error(Stage::Decode, format!("input: {source}")),
+    };
+    let wants = match decode_all(&output_files) {
+        Ok(wants) => wants,
+        Err(source) => return error(Stage::Decode, format!("output: {source}")),
+    };
+    let input_values = match inputs
+        .iter()
+        .map(decode_numeric_tensor)
+        .collect::<Result<Vec<_>, _>>()
+    {
+        Ok(values) => values,
+        Err(source) => return error(Stage::Decode, format!("input: {source}")),
+    };
+    if input_values.len() != lowered.graph_inputs.len() {
+        return error(
+            Stage::Decode,
+            format!(
+                "{} input files for {} graph inputs",
+                input_values.len(),
+                lowered.graph_inputs.len()
+            ),
+        );
+    }
+    if wants.len() != lowered.graph_outputs.len() {
+        return error(
+            Stage::Decode,
+            format!(
+                "{} output files for {} graph outputs",
+                wants.len(),
+                lowered.graph_outputs.len()
+            ),
+        );
+    }
+    let named = lowered
+        .initializers
+        .iter()
+        .map(|(name, data)| (name.as_str(), data.as_slice()))
+        .chain(
+            lowered
+                .graph_inputs
+                .iter()
+                .zip(&input_values)
+                .map(|(name, data)| (name.as_str(), data.as_slice())),
+        )
+        .collect::<Vec<_>>();
+    let nodes = lowered
+        .graph_outputs
+        .iter()
+        .map(|(_, node)| *node)
+        .collect::<Vec<_>>();
+    let evaluated = match guarded(|| evaluate_named(&lowered.program, &[], &named, &nodes)) {
+        Ok(Ok(evaluated)) => evaluated,
+        Ok(Err(source)) => return error(Stage::Evaluate, source),
+        Err(message) => return panicked(Stage::Evaluate, message),
+    };
+    compare_outputs(lowered, &evaluated, &wants)
+}
+
+fn compare_outputs(lowered: &Lowered, evaluated: &Evaluated, wants: &[TensorProto<'_>]) -> Outcome {
+    for (output, ((name, node), want_tensor)) in lowered.graph_outputs.iter().zip(wants).enumerate()
+    {
+        if want_tensor.data_type != FLOAT_DATA_TYPE {
+            return error(
+                Stage::Compare,
+                format!("data_type={} output {name}", want_tensor.data_type),
+            );
+        }
+        let want = match decode_numeric_tensor(want_tensor) {
+            Ok(want) => want,
+            Err(source) => return error(Stage::Decode, format!("output: {source}")),
+        };
+        let Some((got, got_shape)) = evaluated.get(*node) else {
+            return error(Stage::Evaluate, format!("output {name} was not returned"));
+        };
+        let shape_matches = got_shape.len() == want_tensor.dims.len()
+            && got_shape
+                .iter()
+                .zip(&want_tensor.dims)
+                .all(|(&extent, &expected)| i64::try_from(extent) == Ok(expected));
+        if !shape_matches {
+            return Outcome::ShapeFail {
+                output,
+                got: got_shape.to_vec(),
+                want: want_tensor.dims.clone(),
+            };
+        }
+        if got.len() != want.len() {
+            return error(
+                Stage::Compare,
+                format!(
+                    "output {name} has {} elements, expected {}",
+                    got.len(),
+                    want.len()
+                ),
+            );
+        }
+        // onnx backend-test tolerance: |got - want| <= atol + rtol * |want|; equal values and NaN pairs are close, as numpy assert_allclose does
+        let mismatch = got.iter().zip(&want).position(|(&got_value, &want_value)| {
+            let close = got_value == want_value
+                || (got_value.is_nan() && want_value.is_nan())
+                || (got_value - want_value).abs() <= 1e-7 + 1e-3 * want_value.abs();
+            !close
+        });
+        if let Some(index) = mismatch {
+            return Outcome::Fail {
+                output,
+                index,
+                got: got[index].to_string(),
+                want: want[index].to_string(),
+            };
+        }
+    }
+    Outcome::Pass
+}
+
+// a panic inside the evaluator must cost one test, not the whole suite run
+fn guarded<T>(work: impl FnOnce() -> T) -> Result<T, String> {
+    panic::catch_unwind(AssertUnwindSafe(work)).map_err(|payload| panic_message(payload.as_ref()))
+}
+
+fn panic_message(payload: &(dyn Any + Send)) -> String {
+    payload
+        .downcast_ref::<&str>()
+        .map(|message| (*message).to_owned())
+        .or_else(|| payload.downcast_ref::<String>().cloned())
+        .unwrap_or_else(|| "non-string payload".to_owned())
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use tempfile::TempDir;
+
+    use super::*;
+    use proxima_onnx::{
+        Dimension, DimensionValue, GraphProto, ModelProto, NodeProto, OperatorSetIdProto,
+        TensorShapeProto, TypeProto, TypeProtoTensor, TypeValue, ValueInfoProto, write_model_proto,
+    };
+
+    const SHAPE: [i64; 2] = [2, 3];
+    // element type is inferred from TensorProto::float_data, never spelled here
+    fn left() -> TensorProto<'static> {
+        TensorProto {
+            float_data: vec![0.5, -1.25, 2.0, 3.5, -0.75, 10.0],
+            ..TensorProto::default()
+        }
+    }
+
+    fn right() -> TensorProto<'static> {
+        TensorProto {
+            float_data: vec![1.5, 0.25, -2.0, 0.5, 4.75, -6.0],
+            ..TensorProto::default()
+        }
+    }
+
+    fn sum() -> TensorProto<'static> {
+        TensorProto {
+            float_data: vec![2.0, -1.0, 0.0, 4.0, 4.0, 4.0],
+            ..TensorProto::default()
+        }
+    }
+
+    fn float_input(name: &'static str) -> ValueInfoProto<'static> {
+        let dim = |extent: i64| Dimension {
+            value: Some(DimensionValue::Value(extent)),
+            denotation: "",
+        };
+        ValueInfoProto {
+            name,
+            r#type: Some(TypeProto {
+                value: Some(TypeValue::Tensor(TypeProtoTensor {
+                    elem_type: 1,
+                    shape: Some(TensorShapeProto {
+                        dim: SHAPE.iter().map(|&extent| dim(extent)).collect(),
+                    }),
+                })),
+                denotation: "",
+            }),
+            doc_string: "",
+        }
+    }
+
+    fn model_bytes(op_type: &'static str, inputs: &[&'static str]) -> Vec<u8> {
+        let node = NodeProto {
+            input: inputs.to_vec(),
+            output: vec!["sum"],
+            name: "node_0",
+            op_type,
+            ..NodeProto::default()
+        };
+        let graph = GraphProto {
+            node: vec![node],
+            name: "test_graph",
+            input: inputs.iter().map(|&name| float_input(name)).collect(),
+            output: vec![ValueInfoProto {
+                name: "sum",
+                ..ValueInfoProto::default()
+            }],
+            ..GraphProto::default()
+        };
+        write_model_proto(&ModelProto {
+            ir_version: 8,
+            opset_import: vec![OperatorSetIdProto {
+                domain: "",
+                version: 13,
+            }],
+            producer_name: "backend-test",
+            graph: Some(graph),
+            ..ModelProto::default()
+        })
+    }
+
+    // the TensorProto layout the suite's own input_0.pb files use: unpacked
+    // dims (field 1), data_type (2), raw_data (9); every length here is < 128
+    fn tensor_bytes(dims: &[i64], tensor: &TensorProto<'_>) -> Vec<u8> {
+        let raw = tensor
+            .float_data
+            .iter()
+            .flat_map(|value| value.to_le_bytes())
+            .collect::<Vec<u8>>();
+        let mut bytes = dims
+            .iter()
+            .flat_map(|&extent| [0x08, extent as u8])
+            .collect::<Vec<u8>>();
+        bytes.extend([0x10, 0x01, 0x4a, raw.len() as u8]);
+        bytes.extend(raw);
+        bytes
+    }
+
+    fn write_test_dir(
+        model: &[u8],
+        inputs: &[TensorProto<'_>],
+        outputs: &[TensorProto<'_>],
+    ) -> TempDir {
+        write_test_dir_with_output_dims(model, inputs, outputs, &SHAPE)
+    }
+
+    fn write_test_dir_with_output_dims(
+        model: &[u8],
+        inputs: &[TensorProto<'_>],
+        outputs: &[TensorProto<'_>],
+        output_dims: &[i64],
+    ) -> TempDir {
+        let root = tempfile::tempdir().expect("tempdir");
+        fs::write(root.path().join("model.onnx"), model).expect("write model");
+        let data_set = root.path().join("test_data_set_0");
+        fs::create_dir(&data_set).expect("create data set");
+        for (index, values) in inputs.iter().enumerate() {
+            let path = data_set.join(format!("input_{index}.pb"));
+            fs::write(path, tensor_bytes(&SHAPE, values)).expect("write input");
+        }
+        for (index, values) in outputs.iter().enumerate() {
+            let path = data_set.join(format!("output_{index}.pb"));
+            fs::write(path, tensor_bytes(output_dims, values)).expect("write output");
+        }
+        root
+    }
+
+    #[test]
+    fn an_add_model_with_its_real_tensor_files_passes() {
+        let dir = write_test_dir(
+            &model_bytes("Add", &["x", "y"]),
+            &[left(), right()],
+            &[sum()],
+        );
+
+        assert_eq!(run_node_test(dir.path()), Outcome::Pass);
+    }
+
+    #[test]
+    fn a_wrong_expected_output_reports_the_first_mismatching_index() {
+        let mut wrong = sum();
+        wrong.float_data[4] = 9.0;
+        let dir = write_test_dir(
+            &model_bytes("Add", &["x", "y"]),
+            &[left(), right()],
+            &[wrong],
+        );
+
+        assert_eq!(
+            run_node_test(dir.path()),
+            Outcome::Fail {
+                output: 0,
+                index: 4,
+                got: "4".to_owned(),
+                want: "9".to_owned()
+            }
+        );
+    }
+
+    #[test]
+    fn matching_values_with_a_different_expected_shape_fail_on_shape() {
+        let dir = write_test_dir_with_output_dims(
+            &model_bytes("Add", &["x", "y"]),
+            &[left(), right()],
+            &[sum()],
+            &[3, 2],
+        );
+
+        assert_eq!(
+            run_node_test(dir.path()),
+            Outcome::ShapeFail {
+                output: 0,
+                got: vec![2, 3],
+                want: vec![3, 2]
+            }
+        );
+    }
+
+    #[test]
+    fn a_panic_renders_as_a_panic_line_never_an_ordinary_error() {
+        let outcome = panicked(Stage::Evaluate, "index out of bounds".to_owned());
+
+        assert_eq!(
+            outcome.to_string(),
+            "error stage=evaluate panic=index out of bounds"
+        );
+    }
+
+    #[test]
+    fn a_guarded_panic_carries_its_message() {
+        let result = guarded(|| -> u8 { panic!("boom") });
+
+        assert_eq!(result, Err("boom".to_owned()));
+    }
+
+    #[test]
+    fn an_op_lower_graph_lacks_is_unsupported_with_its_op_type() {
+        let dir = write_test_dir(&model_bytes("Sin", &["x"]), &[left()], &[sum()]);
+
+        assert_eq!(
+            run_node_test(dir.path()),
+            Outcome::Unsupported {
+                op_type: "Sin".to_owned()
+            }
+        );
+    }
+
+    #[test]
+    fn a_directory_without_a_model_is_a_read_error() {
+        let dir = tempfile::tempdir().expect("tempdir");
+
+        let outcome = run_node_test(dir.path());
+
+        assert!(matches!(
+            outcome,
+            Outcome::Error {
+                stage: Stage::Read,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn run_suite_names_each_test_directory_and_its_outcome() {
+        let suite = tempfile::tempdir().expect("tempdir");
+        let passing = write_test_dir(
+            &model_bytes("Add", &["x", "y"]),
+            &[left(), right()],
+            &[sum()],
+        );
+        fs::rename(passing.path(), suite.path().join("test_add")).expect("move test dir");
+        let unsupported = write_test_dir(&model_bytes("Sin", &["x"]), &[left()], &[sum()]);
+        fs::rename(unsupported.path(), suite.path().join("test_sin")).expect("move test dir");
+
+        let results = run_suite(suite.path()).expect("suite");
+
+        let names = results
+            .iter()
+            .map(|(name, _)| name.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(names, ["test_add", "test_sin"]);
+        assert_eq!(results[0].1, Outcome::Pass);
+    }
+}
