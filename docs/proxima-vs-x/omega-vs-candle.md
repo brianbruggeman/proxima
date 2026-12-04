@@ -176,7 +176,7 @@ Nothing to run: `candle-core` is not a dependency of any workspace crate. It ent
 | missing comparison | artifact that closes it |
 |---|---|
 | candle on the page-03 MLP | a `candle-core` binary with a 784-128-10 MLP on the same idx files the autograd tests read, reporting first-epoch mean loss, last-epoch mean loss and test accuracy (the three numbers of `docs/omega/03-train.md:89-91`); a harness crate beside `scripts/burn_reference` with its own `[workspace]` |
-| candle decode vs omega | a candle GGUF load of a checkpoint omega also runs, added as an arm of `proxima-model-interop/examples/kv_scoreboard.rs` (`required-features = ["std"]`, `proxima-model-interop/Cargo.toml:585-586`), the cross-engine decode harness; no candle arm is in it today; token ids matched before any timing |
+| candle decode vs omega | a candle GGUF load of a checkpoint omega also runs, added as an arm of `proxima-model-interop/examples/kv_scoreboard.rs` (`required-features = ["std"]`, `proxima-model-interop/Cargo.toml:569-570`), the cross-engine decode harness; no candle arm is in it today; token ids matched before any timing |
 | candle on Metal vs omega on Metal | the same two arms with `candle-core` built with its `metal` feature (`candle-core-0.9.1/Cargo.toml:48-52`) |
 | quantized coverage | which of omega's codecs candle reads: candle's list is 14 `GgmlDType` variants (`candle-core-0.9.1/src/quantized/mod.rs:134-149`); the omega count is not read here |
 | `candle-nn` optimizers | the crate is not in the local registry; fetching it is a network step, not done here |
