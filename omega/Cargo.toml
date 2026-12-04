@@ -569,6 +569,10 @@ name = "wgpu_smoke"
 required-features = ["wgpu-backend"]
 
 [[example]]
+name = "q4k_multi_row_crossover"
+required-features = ["instrument"]
+
+[[example]]
 name = "attn_fused_replay"
 required-features = ["metal"]
 
