@@ -813,3 +813,69 @@ fn layer_normalization_of_an_unsqueezed_input_standardizes_each_row() -> TestRes
     );
     Ok(())
 }
+
+fn viewed_bias() -> Vec<NodeProto<'static>> {
+    vec![mean_over("b", "bias", &[0])]
+}
+
+/// The bias is the mean of [1,2,3] kept as a [1] view over a rank-0 node: 2.
+/// Unsqueeze([0]) of columns() weighed by a [1,2,1] kernel of (1, 10) is
+/// [31,62,93], and the bias adds 2 to each.
+#[test]
+fn convolution_1d_with_a_viewed_bias_adds_the_bias() -> TestResult {
+    let parameters = vec![
+        columns(),
+        float_tensor("k", &[1, 2, 1], &[1.0, 10.0]),
+        float_tensor("b", &[3], &[1.0, 2.0, 3.0]),
+    ];
+    let mut nodes = viewed_bias();
+    nodes.push(unsqueeze("x", "u", &[0]));
+    nodes.push(node("Conv", &["u", "k", "bias"], "y", vec![]));
+
+    let actual = run(nodes, parameters)?;
+
+    assert_close!("viewed", actual, [33.0, 64.0, 95.0], &[1, 1, 3]);
+    Ok(())
+}
+
+/// A [1,1,1,1,2] volume of (1, 2) scaled by a 1x1x1 kernel of 2 is (2, 4);
+/// the viewed bias of 2 makes (4, 6).
+#[test]
+fn convolution_3d_with_a_viewed_bias_adds_the_bias() -> TestResult {
+    let parameters = vec![
+        float_tensor("x", &[1, 1, 1, 1, 2], &[1.0, 2.0]),
+        float_tensor("k", &[1, 1, 1, 1, 1], &[2.0]),
+        float_tensor("b", &[3], &[1.0, 2.0, 3.0]),
+    ];
+    let mut nodes = viewed_bias();
+    nodes.push(node("Conv", &["x", "k", "bias"], "y", vec![]));
+
+    let actual = run(nodes, parameters)?;
+
+    assert_close!("viewed", actual, [4.0, 6.0], &[1, 1, 1, 1, 2]);
+    Ok(())
+}
+
+/// A 1x1 kernel of 2 doubles columns() ([1,1,2,3] after Unsqueeze) and the
+/// viewed bias of 2 is added: [4,6,8,8,14,20].
+#[test]
+fn convolution_2d_with_a_viewed_bias_adds_the_bias() -> TestResult {
+    let parameters = vec![
+        columns(),
+        float_tensor("k", &[1, 1, 1, 1], &[2.0]),
+        float_tensor("b", &[3], &[1.0, 2.0, 3.0]),
+    ];
+    let mut nodes = viewed_bias();
+    nodes.push(unsqueeze("x", "u", &[0, 1]));
+    nodes.push(node("Conv", &["u", "k", "bias"], "y", vec![]));
+
+    let actual = run(nodes, parameters)?;
+
+    assert_close!(
+        "viewed",
+        actual,
+        [4.0, 6.0, 8.0, 8.0, 14.0, 20.0],
+        &[1, 1, 2, 3]
+    );
+    Ok(())
+}

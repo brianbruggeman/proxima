@@ -1618,6 +1618,19 @@ fn operand_value(
     materialize_view(program, node, value)
 }
 
+/// A conv arm's optional bias input, read through [`operand_value`] like its image and weight.
+fn optional_bias(
+    program: &mut Vec<Op>,
+    values: &BTreeMap<String, Value>,
+    node: &NodeProto<'_>,
+) -> Result<Option<Value>, LowerError> {
+    let Some(bias_name) = node.input.get(2) else {
+        return Ok(None);
+    };
+    let bias = lookup_by_name(values, bias_name, node.op_type, node.name)?;
+    operand_value(program, node, bias).map(Some)
+}
+
 fn lookup_materialized(
     program: &mut Vec<Op>,
     values: &BTreeMap<String, Value>,
@@ -5304,14 +5317,7 @@ fn lower_convtranspose(
         });
     }
 
-    let bias = match node.input.get(2) {
-        Some(bias_name) => Some(operand_value(
-            program,
-            node,
-            lookup_by_name(values, bias_name, node.op_type, node.name)?,
-        )?),
-        None => None,
-    };
+    let bias = optional_bias(program, values, node)?;
     if let Some(bias) = &bias
         && bias.shape != alloc::vec![total_out_channels]
     {
@@ -6380,12 +6386,7 @@ fn lower_conv1d(
     let group = group as u64;
 
     let attrs = parse_conv1d_attrs(node, image.shape[2], weight.shape[2])?;
-    let bias = match node.input.get(2) {
-        Some(bias_name) => {
-            Some(lookup_by_name(values, bias_name, node.op_type, node.name)?.clone())
-        }
-        None => None,
-    };
+    let bias = optional_bias(program, values, node)?;
 
     if group == 1 {
         let in_channels = image.shape[1];
@@ -6873,12 +6874,7 @@ fn lower_conv3d(
         weight.shape[3],
         weight.shape[4],
     )?;
-    let bias = match node.input.get(2) {
-        Some(bias_name) => {
-            Some(lookup_by_name(values, bias_name, node.op_type, node.name)?.clone())
-        }
-        None => None,
-    };
+    let bias = optional_bias(program, values, node)?;
 
     if group == 1 {
         if weight_in_channels != in_channels {
@@ -7037,14 +7033,7 @@ fn lower_conv(
     let total_out_channels = weight.shape[0];
     let weight_in_channels = weight.shape[1];
 
-    let bias = match node.input.get(2) {
-        Some(bias_name) => Some(operand_value(
-            program,
-            node,
-            lookup_by_name(values, bias_name, node.op_type, node.name)?,
-        )?),
-        None => None,
-    };
+    let bias = optional_bias(program, values, node)?;
 
     if group == 1 {
         if weight_in_channels != in_channels {
