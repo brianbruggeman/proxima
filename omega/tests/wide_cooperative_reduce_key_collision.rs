@@ -12,11 +12,7 @@
 //! Every test here requires a real Metal device and this feature on --
 //! neither skips.
 
-#![cfg(all(
-    feature = "metal",
-    feature = "metal-wide-cooperative-reduce",
-    target_os = "macos"
-))]
+#![cfg(all(feature = "metal", target_os = "macos"))]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use proxima_telemetry::emit::EnvFilter;

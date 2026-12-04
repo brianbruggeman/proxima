@@ -89,7 +89,7 @@ metal-core = ["alloc"]
 # (infer/annotate/lower) is alloc-tier already and needs no such thing.
 # winners of the 2026-09-04 sweep 3 arm B1 (43.052 ms/token, CoV 0.56%,
 # 2.443x vs llama.cpp; op_count 938; text identical): `metal-output-placement`
-# and `metal-wide-cooperative-reduce` fold in here too, so `cargo nextest run
+# and the wide cooperative reduce fold in here too, so `cargo nextest run
 # -p proxima-omega --features metal` exercises the same default decode path as
 # proxima-model-interop's `metal` feature.
 # The paired-nibble/paired-lane decode body (`msl.rs`'s `q4k_pair_dot`/
@@ -180,7 +180,6 @@ metal = [
     "dep:block2",
     "proxima-tensor/std",
     "metal-output-placement",
-    "metal-wide-cooperative-reduce",
     "metal-plan-stable-buffers",
     "cached-attention-streaming",
     "metal-packed-row-nsg2",
@@ -278,22 +277,6 @@ metal-tiled-gemm = ["metal"]
 # mechanism argument alone (see `docs/discipline.md`, row assigned
 # centrally).
 metal-q4k-mask-fma = ["metal"]
-# Widens the cooperative-reduce (`msl.rs`'s `push_cooperative_reduce_body`)
-# threadgroup dispatch from a hardcoded `SIMD_WIDTH` (32) to
-# `cooperative_reduce_width`'s reduction-extent-scaled width, plus the
-# two-level `simd_sum`-then-`threadgroup`-fold tail that width requires
-# (`push_cooperative_reduce_tail`). Measured defect this closes:
-# `docs/discipline.md`'s row for this initiative — a 4096-element RMS-norm
-# sum dispatched 32 threads, each looping 128 times serially, 5.4x the
-# ~4us dispatch floor. Default-off: this is a second, riskier dispatch
-# shape for the reduce family (same framing `metal-tiled-gemm` above
-# carries for the GEMM family) and does not earn the production default
-# until an e2e bench shows the full stack wins with it on. Depends on
-# `metal` only (not `metal-tiled-gemm`): the two features touch disjoint
-# arms of `push_cooperative_reduce_body` (this one skips
-# `q4k_super_block_tiled`'s arm entirely, by construction) and compose
-# independently.
-metal-wide-cooperative-reduce = ["metal"]
 # Thread-local pool for op-OUTPUT device buffers (`allocate_buffer`'s callers
 # in `encode_op`) reused ACROSS `execute_plan` calls -- see `metal.rs`'s
 # `OUTPUT_BUFFER_POOL` doc for the liveness argument (buffers are reclaimed

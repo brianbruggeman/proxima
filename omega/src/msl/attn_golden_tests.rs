@@ -225,7 +225,7 @@ pub fn rendered(op: &BoundOp, policy: NumericPolicy) -> String {
 /// rows, head_dim 256, the cached range at `cached_key_rows`. Layouts are the
 /// recognizer's for that op: cached scores keyed `[key, row]`, new scores
 /// `[row]`, new value `[row, dim]`.
-#[cfg(feature = "metal-wide-cooperative-reduce")]
+#[cfg(feature = "metal")]
 pub fn softmax_weights_op(cached_key_rows: u64) -> BoundOp {
     let layout = |strides: &[i64]| Layout {
         base: 0,
@@ -253,7 +253,7 @@ pub fn softmax_weights_op(cached_key_rows: u64) -> BoundOp {
     )
 }
 
-#[cfg(feature = "metal-wide-cooperative-reduce")]
+#[cfg(feature = "metal")]
 pub fn softmax_weights_golden_cases() -> Vec<(&'static str, BoundOp)> {
     vec![
         ("csw_k1_cached32", softmax_weights_op(32)),
@@ -262,7 +262,7 @@ pub fn softmax_weights_golden_cases() -> Vec<(&'static str, BoundOp)> {
     ]
 }
 
-#[cfg(feature = "metal-wide-cooperative-reduce")]
+#[cfg(feature = "metal")]
 pub fn softmax_weights_rendered(op: &BoundOp) -> String {
     let kernel =
         emit(op, NumericPolicy::bit_exact()).expect("the softmax weights golden fixture emits");

@@ -242,7 +242,7 @@ let recorder = Recorder::builder()
     .expect("recorder installs as the process default");
 ```
 
-Source: `recorder` (`examples/logs/main.rs:74-79`). Run: `cargo run --example logs`. `Exporter::file(path)` has no compiled example in the default-feature examples; the compiled uses are in `proxima-model-interop`, where the recorder is built with `.export(Exporter::file(path))` (`proxima-model-interop/examples/prefill_queueing.rs:61`; `required-features` are `std`, `metal`, `instrument`, `proxima-model-interop/Cargo.toml:669`).
+Source: `recorder` (`examples/logs/main.rs:74-79`). Run: `cargo run --example logs`. `Exporter::file(path)` has no compiled example in the default-feature examples; the compiled uses are in `proxima-model-interop`, where the recorder is built with `.export(Exporter::file(path))` (`proxima-model-interop/examples/prefill_queueing.rs:61`; `required-features` are `std`, `metal`, `instrument`, `proxima-model-interop/Cargo.toml:666`).
 
 What proxima adds or lacks for this job:
 

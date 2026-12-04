@@ -243,10 +243,9 @@ pub(super) fn grid_threads_with_schedule(
                 knobs,
             ) {
                 // one cooperative-reduce threadgroup per output element,
-                // `cooperative_reduce_width` lanes wide (SIMD_WIDTH with
-                // `metal-wide-cooperative-reduce` off, matching
-                // the width every build before that feature used) — see
-                // that function's own doc for the scaling policy.
+                // `cooperative_reduce_width` lanes wide (SIMD_WIDTH when the
+                // facts grant no widening) — see that function's own doc
+                // for the scaling policy.
                 let lanes = cooperative_reduce_width(resolved);
                 checked_product(resolved.node, [output_total, lanes])?
             } else {

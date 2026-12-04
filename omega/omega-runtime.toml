@@ -264,7 +264,7 @@ prepass_entries = 128
 
 [wide_cooperative_reduce]
 # upper bound on the threadgroup width `msl::cooperative_reduce_width` picks
-# for a cooperative reduce (`feature = "metal-wide-cooperative-reduce"` only)
+# for a cooperative reduce
 # — NOT a query of the device's real `maxTotalThreadsPerThreadgroup`, which
 # emission has no handle to (see sized::SIMD_WIDTH's own doc for the same
 # constraint on the hardware-fixed 32). `crate::metal::dispatch` clamps

@@ -1,5 +1,5 @@
 //! Cooperative-reduce dispatch width -- `SIMD_WIDTH` (32, incumbent shape)
-//! vs `metal-wide-cooperative-reduce`'s reduction-extent-scaled width, on
+//! vs the wide cooperative reduce's reduction-extent-scaled width, on
 //! the exact op class the sealed decode-step measurement named
 //! (`reduce-cooperative`, `docs/discipline.md`'s row for this initiative):
 //! `op_count=385 gpu_ms=8.625 gpu_ns_per_op=22401.9 operand_bytes=12,509,184`
@@ -14,7 +14,7 @@
 //! CARGO_TARGET_DIR=<scratch> cargo bench -p proxima-omega --bench wide_cooperative_reduce \
 //!   --features metal -- --save-baseline off
 //! CARGO_TARGET_DIR=<scratch> cargo bench -p proxima-omega --bench wide_cooperative_reduce \
-//!   --features metal,metal-wide-cooperative-reduce -- --save-baseline on --baseline off
+//!   --features metal -- --save-baseline on --baseline off
 //! ```
 //!
 //! TWO-SIZE MARGINAL method (`proxima-tensor/docs/discipline.md` ROW 71):

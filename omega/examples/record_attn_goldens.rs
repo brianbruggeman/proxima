@@ -11,7 +11,7 @@
 use std::path::Path;
 use std::process::ExitCode;
 
-#[cfg(feature = "metal-wide-cooperative-reduce")]
+#[cfg(feature = "metal")]
 use omega::msl::attn_golden_tests::{softmax_weights_golden_cases, softmax_weights_rendered};
 
 use omega::msl::attn_golden_tests::{
@@ -45,7 +45,7 @@ fn record_main_goldens(directory: &Path) -> Result<(), String> {
     Ok(())
 }
 
-#[cfg(feature = "metal-wide-cooperative-reduce")]
+#[cfg(feature = "metal")]
 fn record_softmax_weights_goldens(directory: &Path) -> Result<(), String> {
     let cases = softmax_weights_golden_cases();
     if cases.is_empty() {
@@ -60,7 +60,7 @@ fn record_softmax_weights_goldens(directory: &Path) -> Result<(), String> {
     Ok(())
 }
 
-#[cfg(not(feature = "metal-wide-cooperative-reduce"))]
+#[cfg(not(feature = "metal"))]
 fn record_softmax_weights_goldens(_directory: &Path) -> Result<(), String> {
     Ok(())
 }

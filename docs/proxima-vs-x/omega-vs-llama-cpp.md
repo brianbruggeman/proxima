@@ -90,7 +90,7 @@ llama.cpp: the in-tree scoreboard harness starts `llama-server` itself. This is 
 .args(["--host", "127.0.0.1", "--port", &port.to_string(), "-lv", "4"])
 ```
 
-Source: `llama` (`proxima-model-interop/examples/kv_scoreboard.rs:2223-2231`; the `Command::new` line is `:2221` and the binary is `config.llama`, `:2223`). Run: `cargo build --release -p proxima-model-interop --example kv_scoreboard --features std` (`proxima-model-interop/Cargo.toml:572-573`), then the commands in Run it.
+Source: `llama` (`proxima-model-interop/examples/kv_scoreboard.rs:2223-2231`; the `Command::new` line is `:2221` and the binary is `config.llama`, `:2223`). Run: `cargo build --release -p proxima-model-interop --example kv_scoreboard --features std` (`proxima-model-interop/Cargo.toml:569-570`), then the commands in Run it.
 
 proxima: `examples/openai_serve_gguf.rs` serves an OpenAI-compatible `POST /v1/chat/completions` (`CHAT_COMPLETIONS_PATH`, `examples/openai_serve_gguf.rs:85`) from a real GGUF checkpoint. The model is parsed and loaded once at startup into a `ChatCompletions` pipe (a `SendPipe`, `examples/openai_serve_gguf.rs:217-220`); `into_handle` wraps the pipe, a `PrimeRuntime` is built, and `serve_http` binds it.
 
@@ -382,7 +382,7 @@ Prerequisites, all outside this repo:
 - Models: `openbmb/MiniCPM5-2B` is the public MiniCPM5 repository (`proxima-tokenizer/tests/minicpm5_hf_ids.rs:2`). The ggml benches need a Q4_K GGUF of openchat-3.5-1210 (`proxima-tensor/benches/bench_q4k_matmul.rs:1-3`). The other GGUFs have no recorded download source (see Gaps).
 - Stage prompts: `DIR/wp_84.txt`, `wp_510.txt`, `wp_2024.txt`, `wp_4069.txt` (`kv_scoreboard.rs:49-50`); not vendored.
 
-Features: `kv_scoreboard` requires `std` (`proxima-model-interop/Cargo.toml:572-573`).
+Features: `kv_scoreboard` requires `std` (`proxima-model-interop/Cargo.toml:569-570`).
 The proxima child is `decode_gbps_baseline`, required-features `std`
 (`proxima-model-interop/Cargo.toml:560-561`), plus the backend feature `metal` or `cuda`
 (`kv_scoreboard.rs:67-70`); `bench_local` (`std`, `proxima-model-interop/Cargo.toml:460-461`) is the
@@ -423,7 +423,7 @@ to llama's `-ngl 0` (`kv_scoreboard.rs:2077-2083`, test `:6556-6562`), and use
 the `bench_local` child.
 
 Packed matvec table. `packed_matvec_timing` has an `[[example]]` entry in
-`omega/Cargo.toml` that requires only `cpu` (`omega/Cargo.toml:594-595`); the
+`omega/Cargo.toml` that requires only `cpu` (`omega/Cargo.toml:577-578`); the
 doc header (`omega/examples/packed_matvec_timing.rs:11`) gives the CUDA feature set, and the kernel-only CUDA column
 needs `cuda-driver` and `instrument` (`:17-19`):
 

@@ -1204,7 +1204,7 @@ fn softmax_weights_rows_op(rows: u64, cached_key_rows: u64) -> BoundOp {
     )
 }
 
-#[cfg(feature = "metal-wide-cooperative-reduce")]
+#[cfg(feature = "metal")]
 #[test]
 fn the_k_row_softmax_weights_kernel_folds_the_new_range_in_key_order() {
     let mut emitted = 0_u32;
@@ -1270,7 +1270,7 @@ fn the_k_row_softmax_weights_kernel_rejects_a_layout_not_collapsed_to_the_row_ax
     );
 }
 
-#[cfg(feature = "metal-wide-cooperative-reduce")]
+#[cfg(feature = "metal")]
 #[test]
 fn the_one_row_softmax_weights_kernel_is_unchanged_with_the_rows_feature_on() {
     use super::attn_golden_tests::{

@@ -25,11 +25,11 @@
 # graph requires a feature, it is on, and there is no subtraction operator.
 # Probed directly (`cargo build -p proxima-omega --no-default-features --features
 # metal -v`, grepped for `feature="..."` in rustc's invocation): every one
-# of the 5 flags `metal` folds in on its own line (`metal-output-placement`,
-# `metal-wide-cooperative-reduce`, `metal-q5k-pair-dot`,
+# of the 4 flags `metal` folds in on its own line (`metal-output-placement`,
+# `metal-q5k-pair-dot`,
 # `metal-plan-stable-buffers`, `cached-attention-streaming`) is UNREACHABLE
 # to subtract while `metal` is selected -- `metal`'s own `[features]` entry
-# hardwires them, so any path that turns on `metal` turns on all five,
+# hardwires them, so any path that turns on `metal` turns on all four,
 # regardless of entry point. `std` is likewise unreachable to subtract:
 # both `metal` and `cpu` (the other two members of `default`) re-add it
 # unconditionally. Only `cpu` and `metal` themselves are subtractable from
@@ -88,7 +88,7 @@ if [ "${1:-}" = "--list" ]; then
     printf '   [cell3] default minus cpu\n'
     printf '   [cell3] default minus metal\n'
     cell_count=$((cell_count + 2))
-    for forced_flag in std metal-output-placement metal-wide-cooperative-reduce metal-q5k-pair-dot metal-plan-stable-buffers cached-attention-streaming; do
+    for forced_flag in std metal-output-placement metal-q5k-pair-dot metal-plan-stable-buffers cached-attention-streaming; do
         printf '   [cell3] default minus %s -- SKIP (unreachable, additive features)\n' "${forced_flag}"
         cell_count=$((cell_count + 1))
     done
@@ -207,7 +207,7 @@ run_nextest_cell "cell3: default minus cpu" --no-default-features --features std
 run_nextest_cell "cell3: default minus metal" --no-default-features --features std,cpu
 skip_cell "cell3: default minus std" \
     "UNREACHABLE: both metal and cpu (the other two members of default) re-add std unconditionally (metal = [\"std\", ...], cpu = [\"std\", ...]); Cargo features are additive-only"
-for forced_flag in metal-output-placement metal-wide-cooperative-reduce metal-q5k-pair-dot metal-plan-stable-buffers cached-attention-streaming; do
+for forced_flag in metal-output-placement metal-q5k-pair-dot metal-plan-stable-buffers cached-attention-streaming; do
     skip_cell "cell3: default minus ${forced_flag}" \
         "UNREACHABLE: metal's own [features] entry hardwires ${forced_flag} into every build that selects metal; probed via 'cargo build -p proxima-omega --no-default-features --features metal -v', ${forced_flag} appeared in the resolved feature set regardless of entry point"
 done

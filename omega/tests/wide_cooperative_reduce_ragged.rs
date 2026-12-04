@@ -1,15 +1,11 @@
-//! GPU-vs-CPU parity gate for `metal-wide-cooperative-reduce`'s ragged
+//! GPU-vs-CPU parity gate for the wide cooperative reduce's ragged
 //! cases -- the guard `msl::push_cooperative_reduce_tail`'s two-level fold
 //! exists for (`docs/discipline.md`'s row for this initiative): a reduction
 //! extent that is not a whole multiple of the chosen threadgroup width, and
 //! one smaller than a single simdgroup (`SIMD_WIDTH`, 32). Every test here
 //! requires a real Metal device and this feature on -- none of them skip.
 
-#![cfg(all(
-    feature = "metal",
-    feature = "metal-wide-cooperative-reduce",
-    target_os = "macos"
-))]
+#![cfg(all(feature = "metal", target_os = "macos"))]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use proxima_tensor::test_support::Lcg;

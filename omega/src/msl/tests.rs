@@ -5973,7 +5973,7 @@ fn every_axis_that_changes_emitted_source_also_changes_kernel_cache_key() {
 
     // cooperative-reduce width -- ROW 290's own defect, at the same two
     // reduce lengths that test proved COOPERATIVE_REDUCE_MIN_LEN against.
-    #[cfg(feature = "metal-wide-cooperative-reduce")]
+    #[cfg(feature = "metal")]
     {
         let narrow = single_axis_sum_op(34);
         let wide = single_axis_sum_op(4096);
@@ -8212,7 +8212,7 @@ fn cached_softmax_weights_op(attention_rows: u64, cached_key_rows: u64, head_dim
 /// narrow shape's direct `simd_max`/`simd_sum`, `push_cooperative_fold`'s
 /// own doc). Both texts are also saved to a temp dir as a readable artifact
 /// of what got gated here.
-#[cfg(feature = "metal-wide-cooperative-reduce")]
+#[cfg(feature = "metal")]
 #[test]
 fn cached_softmax_weights_render_is_deterministic_and_width_dependent() {
     let knobs = EmitKnobs::default();
@@ -8502,16 +8502,12 @@ mod flat_grid_form {
 
     use super::*;
 
-    #[cfg(any(
-        target_os = "macos",
-        feature = "metal-wide-cooperative-reduce",
-        feature = "metal-tiled-gemm"
-    ))]
+    #[cfg(any(target_os = "macos", feature = "metal-tiled-gemm"))]
     const FLAT_MARKER: &str = "ulong wide_group_index";
-    #[cfg(feature = "metal-wide-cooperative-reduce")]
+    #[cfg(feature = "metal")]
     const LINEAR_SIGNATURE: &str = "uint gid [[thread_position_in_grid]]";
 
-    #[cfg(feature = "metal-wide-cooperative-reduce")]
+    #[cfg(feature = "metal")]
     struct FlatCase {
         label: &'static str,
         bound: BoundOp,
@@ -8519,7 +8515,7 @@ mod flat_grid_form {
         policy: NumericPolicy,
     }
 
-    #[cfg(feature = "metal-wide-cooperative-reduce")]
+    #[cfg(feature = "metal")]
     fn elementwise_tanh_op_2d(rows: u32, columns: u32) -> BoundOp {
         let mut program = Vec::new();
         let source = append(
@@ -8557,7 +8553,7 @@ mod flat_grid_form {
     /// the tiled GEMM now (it has a `tiled_decode` description), so this fixture
     /// stands the shape with a BF16 weight, which has none and stays a
     /// cooperative reduce at the lowered `reduce_width` lanes.
-    #[cfg(feature = "metal-wide-cooperative-reduce")]
+    #[cfg(feature = "metal")]
     fn per_layer_projection_op(rows: u32, reduction: u32, features: u32) -> BoundOp {
         let mut program = Vec::new();
         let weights = append(
@@ -8628,7 +8624,7 @@ mod flat_grid_form {
         bound.into_iter().next().expect("one fused bound emitted")
     }
 
-    #[cfg(feature = "metal-wide-cooperative-reduce")]
+    #[cfg(feature = "metal")]
     fn unpacked(
         label: &'static str,
         bound: BoundOp,
@@ -8643,7 +8639,7 @@ mod flat_grid_form {
         }
     }
 
-    #[cfg(feature = "metal-wide-cooperative-reduce")]
+    #[cfg(feature = "metal")]
     fn gated_delta_net_op(num_v_heads: u64) -> BoundOp {
         let operands = (0..6)
             .map(|index| {
@@ -8677,14 +8673,14 @@ mod flat_grid_form {
         )
     }
 
-    #[cfg(feature = "metal-wide-cooperative-reduce")]
+    #[cfg(feature = "metal")]
     fn cached_attention_with_query_vectors(query_vectors: u64) -> BoundOp {
         let mut bound = cached_attention_op_dynamic(0, 8);
         bound.extents = vec![query_vectors, 1, 1, 4];
         bound
     }
 
-    #[cfg(feature = "metal-wide-cooperative-reduce")]
+    #[cfg(feature = "metal")]
     fn position_only_op(kind: BoundOpKind, extent: u64) -> BoundOp {
         BoundOp::new(NodeId(0), DType::FLOAT32, vec![extent, extent], kind)
     }
@@ -8693,7 +8689,7 @@ mod flat_grid_form {
     /// narrow)` pair: the same op structure at a shape past `u32::MAX` threads
     /// and at one that fits. The wide shapes only ever reach `emit` and
     /// `kernel_dispatch_shape`, so no tensor data exists for any of them.
-    #[cfg(feature = "metal-wide-cooperative-reduce")]
+    #[cfg(feature = "metal")]
     fn flat_cases() -> Vec<FlatCase> {
         let packed_row = packed_row_multi_token_op(1, 256, 4_000_000_000);
         let packed_narrow = packed_row_multi_token_op(1, 256, 64);
@@ -8765,7 +8761,7 @@ mod flat_grid_form {
             .collect()
     }
 
-    #[cfg(feature = "metal-wide-cooperative-reduce")]
+    #[cfg(feature = "metal")]
     #[test]
     fn every_kernel_past_the_thread_index_renders_and_dispatches_the_flat_form_together() {
         let limit = u64::from(u32::MAX);
@@ -8885,7 +8881,7 @@ mod flat_grid_form {
         }
     }
 
-    #[cfg(feature = "metal-wide-cooperative-reduce")]
+    #[cfg(feature = "metal")]
     #[test]
     fn the_flat_form_gets_its_own_pipeline_identity_and_the_linear_sibling_keeps_its_own() {
         for case in flat_cases() {
@@ -8900,7 +8896,7 @@ mod flat_grid_form {
         }
     }
 
-    #[cfg(feature = "metal-wide-cooperative-reduce")]
+    #[cfg(feature = "metal")]
     #[test]
     fn a_grid_that_fits_a_32_bit_thread_index_keeps_the_linear_form() {
         let bound = per_layer_projection_op(1872, 1536, 8960);
@@ -9013,7 +9009,7 @@ mod flat_grid_form {
         );
     }
 
-    #[cfg(feature = "metal-wide-cooperative-reduce")]
+    #[cfg(feature = "metal")]
     #[test]
     fn expert_source_substitution_refuses_the_flat_form() {
         let bound = per_layer_projection_op(1873, 1536, 8960);

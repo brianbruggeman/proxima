@@ -163,7 +163,7 @@ fn a_block_read_that_is_not_an_offset_decode_is_left_alone() {
     assert_eq!(narrow_packed_read(source), source);
 }
 
-#[cfg(feature = "metal-wide-cooperative-reduce")]
+#[cfg(feature = "metal")]
 mod norm_rows {
     use super::super::cooperative_fold_tests::normalization_rows::rmsnorm_over_row;
     use super::*;

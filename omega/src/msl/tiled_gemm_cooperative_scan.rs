@@ -2713,7 +2713,7 @@ pub(super) fn push_cooperative_reduce_body(
     // the row-blocked packed path owns its own preamble: `output_index` is a
     // GROUP index there, not an output index, so the guard below would be
     // wrong for it. It always dispatches at SIMD_WIDTH regardless of
-    // `metal-wide-cooperative-reduce` -- ROW-BLOCKED is a separate,
+    // the widening facts -- ROW-BLOCKED is a separate,
     // untouched investigation (see this file's own history), not the
     // reduction-extent-driven scaling below. Covers both the plain
     // single-activation-row shape and the multi-row fold
@@ -3149,9 +3149,8 @@ fn broadcast_folds_partials_with_simd() -> bool {
 /// `width == SIMD_WIDTH` (32, one simdgroup, the byte-identical prior
 /// shape): a single `simd_sum`-class fold and a lane-0 store, unchanged.
 ///
-/// `width > SIMD_WIDTH` (`metal-wide-cooperative-reduce` only --
-/// [`cooperative_reduce_width`] never returns a wider value with the
-/// feature off): a two-level fold. Each simdgroup folds its own 32 lanes
+/// `width > SIMD_WIDTH` (the lowered `reduce_width` is wider than a
+/// simdgroup only when the facts grant widening): a two-level fold. Each simdgroup folds its own 32 lanes
 /// with `simd_combine_fn`, its lane 0 stores that partial into a
 /// `threadgroup` array sized to the EXACT simdgroup count this kernel
 /// dispatches (`width / SIMD_WIDTH`, baked into the source as a literal --

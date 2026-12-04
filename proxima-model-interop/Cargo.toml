@@ -98,7 +98,7 @@ instrument-metrics = ["instrument", "proxima-telemetry/instrument-metrics"]
 # `omega` gates its own re-exports.
 # winners of the 2026-09-04 sweep 3 arm B1 (43.052 ms/token, CoV 0.56%,
 # 2.443x vs llama.cpp; op_count 938; text identical): `metal-output-placement`
-# and `metal-wide-cooperative-reduce` fold into the default decode path here,
+# and the wide cooperative reduce fold into the default decode path here,
 # `proxima-tensor/docs/discipline.md` ROW recorded. `kv-capacity-bucket`
 # joined on the 2026-09-04 quiet round 1 sweep (bucket 32: wall 40.89 vs
 # off 42.54 ms/token, hits 5/8; bucket 64: 41.18, hits 6/8; bucket 256:
@@ -141,7 +141,6 @@ metal = [
     "rustix",
     "omega/metal",
     "metal-output-placement",
-    "metal-wide-cooperative-reduce",
     "kv-capacity-bucket",
     "metal-plan-stable-buffers",
     "cached-attention-streaming",
@@ -268,8 +267,6 @@ metal-output-placement = ["metal", "omega?/metal-output-placement"]
 metal-buffer-pool = ["omega?/metal-buffer-pool"]
 # passthrough to `omega/metal-plan-stable-buffers` so the decode harness can measure that arm.
 metal-plan-stable-buffers = ["omega?/metal-plan-stable-buffers"]
-# passthrough to `omega/metal-wide-cooperative-reduce` so the decode harness can measure that arm.
-metal-wide-cooperative-reduce = ["omega?/metal-wide-cooperative-reduce"]
 # passthrough to `omega/metal-q4k-mask-fma` so the decode harness can measure that arm.
 metal-q4k-mask-fma = ["omega?/metal-q4k-mask-fma"]
 # passthrough to `omega/metal-packed-row-nsg2` so the decode harness can measure that arm.
