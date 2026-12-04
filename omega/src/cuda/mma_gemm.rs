@@ -263,11 +263,8 @@ pub(super) fn mma_gemm_plan_for(
             codec,
             staging,
             plain_weight,
-            single_activation: admit(numeric_policy, NumericRewrite::ActivationQuantization)
-                .is_ok()
-                || (admit(numeric_policy, NumericRewrite::InputRounding).is_ok()
-                    && !plain_weight
-                    && Some(codec) == target.mma_operand_codec()),
+            single_activation: tiled_form
+                && admit(numeric_policy, NumericRewrite::InputRounding).is_ok(),
             int8,
             feature_positions,
             token_positions,

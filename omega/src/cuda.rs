@@ -6890,8 +6890,7 @@ mod tests {
     }
 
     #[test]
-    fn a_stored_mma_operand_weight_gemm_rounds_the_activation_once_under_either_rounding_permission()
-     {
+    fn a_stored_mma_operand_weight_gemm_rounds_the_activation_once_only_under_input_rounding() {
         let bound = dense_expert_free_op(128, 512, 200);
         let codec = Target::CUDA
             .mma_operand_codec()
@@ -6913,18 +6912,17 @@ mod tests {
         assert!(single(
             NumericPolicy::llama_relaxed().with_input_rounding(true)
         ));
-        assert!(single(
+        assert!(!single(
             NumericPolicy::llama_relaxed().with_activation_quantization(true)
         ));
         assert!(!single(NumericPolicy::llama_relaxed()));
     }
 
     #[test]
-    fn input_rounding_rounds_an_mma_activation_once_only_for_a_weight_in_the_operand_format() {
+    fn every_mma_staging_rounds_the_activation_once_exactly_when_input_rounding_is_admitted() {
         let grant = executes(&Target::CUDA);
         let base = dense_expert_free_op(128, 512, 200);
-        let operand = Target::CUDA.mma_operand_codec();
-        let (mut planned, mut single_rounded, mut single_quantized) = (0usize, 0usize, 0usize);
+        let (mut planned, mut by_rounding, mut by_quantization) = (0usize, 0usize, 0usize);
         for format in Codec::ALL {
             let bound = reading_packed(base.clone(), base.operands()[0].0, format);
             let quantized = bound.operand_formats().collect::<Vec<_>>();
@@ -6943,22 +6941,130 @@ mod tests {
                 continue;
             };
             planned += 1;
-            assert_eq!(
-                rounded.single_activation,
-                Some(format) == operand,
-                "{format:?} splits the activation unless it is the operand format"
-            );
-            single_rounded += usize::from(rounded.single_activation);
+            by_rounding += usize::from(rounded.single_activation);
             if let Some(plan) = plan_under(quantization) {
-                single_quantized += usize::from(plan.single_activation);
+                by_quantization += usize::from(plan.single_activation);
             }
         }
         assert!(planned >= 10, "mma plans checked: {planned}");
-        assert_eq!(single_rounded, 1, "only the operand format rounds once");
         assert_eq!(
-            single_quantized, planned,
-            "activation quantization rounds every mma activation once"
+            by_rounding, planned,
+            "input rounding rounds the activation for every staging"
         );
+        assert_eq!(
+            by_quantization, 0,
+            "activation quantization alone never rounds an mma activation to the plan layout"
+        );
+    }
+
+    fn llama_scale_policy() -> NumericPolicy {
+        let table: toml::Table = include_str!("../tests/fixtures/llama_numeric_policy.toml")
+            .parse()
+            .expect("the llama policy fixture is toml");
+        let rows = table["numeric_policy"]["reciprocal_activation_scale_above_rows"]
+            .as_integer()
+            .expect("the fixture names the row limit");
+        NumericPolicy::bit_exact()
+            .with_reassociation(true)
+            .with_reciprocal_activation_scale_above_rows(Some(
+                usize::try_from(rows).expect("a row limit is a count"),
+            ))
+            .with_activation_scale_arithmetic(
+                table["numeric_policy"]["activation_scale_arithmetic"]
+                    .clone()
+                    .try_into()
+                    .expect("the fixture names the arithmetic"),
+            )
+    }
+
+    /// The tiled mma plan of every mma-admitted weight whose int8 reading is `int8_read`, over
+    /// `features` rows of a `depth`-deep contraction at `tokens` rows, with whether it was planned
+    /// for the single f16 activation.
+    fn staged_dense_plans(
+        policy: NumericPolicy,
+        int8_read: bool,
+        (features, depth, tokens): (u32, u32, u32),
+    ) -> Vec<(Codec, bool)> {
+        let grant = executes(&Target::CUDA);
+        let base = dense_expert_free_op(features, depth, tokens);
+        grouped_codecs()
+            .filter(|codec| {
+                !codec.is_quantized_activation()
+                    && is_int8_weight(Target::CUDA, *codec) == int8_read
+            })
+            .filter_map(|codec| {
+                let bound = reading_packed(base.clone(), base.operands()[0].0, codec);
+                let quantized = bound.operand_formats().collect::<Vec<_>>();
+                let plan = mma_gemm_plan(
+                    Target::CUDA,
+                    &lowered(&bound, policy, &grant),
+                    &quantized,
+                    policy,
+                    &grant,
+                )
+                .filter(|plan| plan.int8.is_none())?;
+                Some((codec, plan.single_activation))
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_dense_prefill_rounds_the_activation_once_only_when_input_rounding_is_granted() {
+        let scaled = llama_scale_policy();
+        let shape = (1024, 1024, 512);
+        let on = staged_dense_plans(scaled.with_input_rounding(true), true, shape);
+        let off = staged_dense_plans(scaled, true, shape);
+
+        assert!(on.len() >= 2, "int8-readable weights planned: {on:?}");
+        assert!(on.iter().all(|(_, single)| *single), "{on:?}");
+        assert!(off.iter().all(|(_, single)| !*single), "{off:?}");
+    }
+
+    #[test]
+    fn a_dense_prefill_under_activation_quantization_alone_splits_a_weight_the_int8_form_cannot_read()
+     {
+        let quantizing = llama_scale_policy().with_activation_quantization(true);
+        for tokens in [3, 128] {
+            let plans = staged_dense_plans(quantizing, false, (256, 512, tokens));
+            assert!(!plans.is_empty(), "{tokens} tokens: no weight planned");
+            assert!(
+                plans.iter().all(|(_, single)| !*single),
+                "{tokens} tokens: {plans:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_grouped_expert_product_under_input_rounding_keeps_the_split_activation_for_every_int8_weight()
+     {
+        let slots = u32::try_from(crate::sized::CUDA_GROUPED_CONTRACTION_MIN_TOKENS)
+            .expect("minimum fits")
+            + 16;
+        let bound = stacked_expert_op(8, 128, 512, slots);
+        let policy = NumericPolicy::bit_exact()
+            .with_reassociation(true)
+            .with_input_rounding(true);
+        let grant = executes(&Target::CUDA);
+        let mut checked = 0usize;
+        for codec in int8_grouped_codecs() {
+            let bound = reading_packed(bound.clone(), bound.operands()[0].0, codec);
+            let quantized = bound.operand_formats().collect::<Vec<_>>();
+            let Some(plan) = grouped_gemm_plan(
+                Target::CUDA,
+                &lowered(&bound, policy, &grant),
+                &quantized,
+                policy,
+                &grant,
+            ) else {
+                continue;
+            };
+            checked += 1;
+            assert!(
+                !plan.gemm.single_activation,
+                "{codec:?}: the grouped tile keeps the activation split under input rounding"
+            );
+        }
+        assert!(checked >= 2, "grouped weights checked: {checked}");
     }
 
     #[test]
