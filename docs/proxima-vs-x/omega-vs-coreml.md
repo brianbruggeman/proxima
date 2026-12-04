@@ -49,7 +49,7 @@ scripts/guard-run.sh 900 -- cargo test --release -p proxima-mil --features alloc
 scripts/guard-run.sh 900 -- cargo run -p proxima-omega --features onnx-door,mil-writer --example door_walkthrough -- mil
 ```
 
-The census test is gated by `mil-writer` (`omega/tests/mil_census.rs:7`); the allocation test by `alloc-count` (`proxima-mil/tests/mil_alloc.rs:8`); the example is `[[example]] door_walkthrough`, `required-features = ["onnx-door", "mil-writer"]`, `omega/Cargo.toml:700-702`, command from `omega/examples/door_walkthrough.rs:11`.
+The census test is gated by `mil-writer` (`omega/tests/mil_census.rs:7`); the allocation test by `alloc-count` (`proxima-mil/tests/mil_alloc.rs:8`); the example is `[[example]] door_walkthrough`, `required-features = ["onnx-door", "mil-writer"]`, `omega/Cargo.toml:685-687`, command from `omega/examples/door_walkthrough.rs:11`.
 
 ## Gaps
 
