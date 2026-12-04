@@ -89,6 +89,10 @@ pub fn drive_throughput(url: &str, connections_per_core: usize, cores: usize, du
 
 Source: `drive_throughput` (`tools/rekt/src/engine.rs:667-670`). Its next function, `drive_throughput_on`, takes any pipe opener instead of a URL (`tools/rekt/src/engine.rs:672-686`), which is how a non-HTTP connection could be driven; no compiled non-HTTP caller is on this page, and none was searched for. Run, from `tools/rekt` with a server already listening: `cargo run --release --features scheduler --example rekt_load -- http://127.0.0.1:8080/ <connections_per_core> <duration_secs> <cores>` (`tools/rekt/Cargo.toml:81-83` for the required feature, usage at `tools/rekt/examples/rekt_load.rs:7-8`). To run all three tools against a server the script builds and starts itself: `cd tools/rekt && scripts/bench_vs_wrk.sh 25 5 1 8080`, whose arguments are `connections_per_thread duration_secs threads port` (`tools/rekt/scripts/bench_vs_wrk.sh:11`); it needs `jq` and `curl` (`tools/rekt/scripts/bench_vs_wrk.sh:17`) and skips an arm whose binary is not on `PATH`.
 
+Microbench:
+
+rerun pending. The bench exists, `tools/rekt/scripts/bench_vs_wrk.sh` (rekt, wrk and hey against `bench_target`, `:100-108`) and `tools/rekt/scripts/bench_h1_matrix.sh:168-190`, but this run's data has no line for it: no rekt, wrk or oha output was collected. Each arm must time requests per second at the same connection count and duration against the same server.
+
 What proxima adds or lacks for this job:
 
 - Adds: one process that is also the load generator's own harness. The script reports the median and coefficient of variation across `TRIALS` runs and never the last trial (`tools/rekt/scripts/bench_vs_wrk.sh:13-14`).
@@ -113,6 +117,10 @@ for server in proxima axum; do
 ```
 
 Source: `server` (`tools/rekt/scripts/bench_h1_matrix.sh:197-205`); the header names the two servers, `examples/bench_server` and `examples/bench_server_axum` (`tools/rekt/scripts/bench_h1_matrix.sh:2-3`), and `server_bin` maps the name to the built binary (`tools/rekt/scripts/bench_h1_matrix.sh:63`). The generator load is fixed across cells, so the server's core count is the only variable (`tools/rekt/scripts/bench_h1_matrix.sh:4-5`). Run: `cd tools/rekt && scripts/bench_h1_matrix.sh 10 3`, as this page's Run it section quotes; the script needs `wrk`, `jq`, `curl` and `lsof` (`tools/rekt/scripts/bench_h1_matrix.sh:12`).
+
+Microbench:
+
+rerun pending. `tools/rekt/scripts/bench_h1_matrix.sh:197-205` runs wrk and rekt against `bench_server` and `bench_server_axum` at server cores 1 2 4 8, but this run's data has no line for it.
 
 What proxima adds or lacks for this job:
 
@@ -175,6 +183,8 @@ duration = "10s"
 ```
 
 Source: `TWO_SCENARIOS` (`tools/rekt/src/scenario.rs:491-522`), the fixture of the unit test `a_file_carries_more_than_one_scenario` (`tools/rekt/src/scenario.rs:525-534`). Run: `cargo test -p proxima-rekt a_file_carries_more_than_one_scenario`. To run it as a load test, put the TOML in a file and pass the path: `cargo run -p proxima-rekt --features scheduler --bin rek -- <file>` (`tools/rekt/src/main.rs:23-27`, feature gate at `tools/rekt/src/main.rs:29`). That command was not run.
+
+Microbench: none in the tree yet. A bench must time loading a `rek.toml` staged plan and starting the run through `LoadPlan` (rekt) and through the incumbent tool's own scenario or script file (oha has flags only), same total requests.
 
 What proxima adds or lacks for this job:
 
