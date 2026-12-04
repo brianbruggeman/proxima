@@ -3,7 +3,7 @@
 //! recorded files in `src/msl_reduce_golden/` are what that body must reproduce for Metal. Set
 //! `PROXIMA_WRITE_MSL_REDUCE_GOLDEN` to re-record them. Metal's scan text is not
 //! pinned: `render::scan` is the one scan body CUDA and WGSL pin, and the `metal_scan_parity` test
-//! holds it to the CPU oracle's carried accumulator.
+//! holds it to the CPU oracle's per-line restart.
 
 use proxima_numeric::{NumericFormat, NumericPolicy};
 use proxima_tensor::{BoundOp, ScalarOp};

@@ -24,9 +24,9 @@ struct Uniforms {
 fn omega_wgsl_scan_r1_ax0_n1_identity_add_zero_wide(@builtin(global_invocation_id) global_id: vec3<u32>, @builtin(num_workgroups) num_workgroups: vec3<u32>) {
     let gid: i32 = i32(global_id.x + global_id.y * num_workgroups.x * 64u);
     if (gid != 0) { return; }
-    var accumulator: f32 = 0.0;
-    var seeded: bool = true;
     for (var outer: i32 = 0; outer < u.outer_total; outer = outer + 1) {
+        var accumulator: f32 = 0.0;
+        var seeded: bool = true;
         var running0: i32 = u.operand_base[0];
         var out_running: i32 = u.out_base;
         for (var step: i32 = 0; step < u.inner_len; step = step + 1) {

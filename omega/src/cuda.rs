@@ -31,8 +31,8 @@
 //! - **Elementwise**, **`Keep::Reduce`** (serial per-output-element fold, plus
 //!   a warp-shuffle cooperative fold for the associative/commutative
 //!   `ScalarOp`s — see `BoundOp::reduce_folds_as_tree`), and **`Keep::Scan`**
-//!   (one thread, serial over every outer line — matching
-//!   `proxima_tensor::cpu::run_scan`'s persistent accumulator, the same shape
+//!   (one thread, serial over every outer line, the accumulator restarting at
+//!   each line — matching `proxima_tensor::cpu::run_scan`, the same shape
 //!   `crate::render::scan` renders for every backend).
 //! - **Gather.** A fault buffer records an out-of-range fetched index (the
 //!   `atomicOr`-based flag `push_gather_fetch` emits) the same way

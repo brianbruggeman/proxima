@@ -2,7 +2,7 @@
 //! `executes_for_caps`, then `emit_wgsl`) before the reduce family moves onto one shared
 //! `render::reduce` body. The recorded files in `src/wgsl_reduce_golden/` are what that body must
 //! reproduce for WGSL. Set `PROXIMA_WRITE_WGSL_REDUCE_GOLDEN` to re-record them. The scan case is a
-//! single outer line: Metal's multi-line scan resets its accumulator per line where WGSL carries it.
+//! single outer line; the multi-line restart is pinned by `metal_scan_parity` against the CPU oracle.
 
 use proxima_numeric::{NumericFormat, NumericPolicy};
 use proxima_tensor::{BoundOp, ScalarOp};

@@ -1,5 +1,5 @@
-//! A `Keep::Scan` fold carries ONE accumulator across every outer line, in line order: that is
-//! `proxima_tensor::cpu::evaluate`'s `run_scan` (`accumulator` and `seeded` are declared before
+//! A `Keep::Scan` fold restarts its accumulator at every outer line: that is
+//! `proxima_tensor::cpu::evaluate`'s `run_scan` (`accumulator` and `seeded` are declared inside
 //! its outer-line loop). Metal must compute the same result for any number of outer lines.
 
 #![cfg(all(feature = "metal", target_os = "macos"))]
@@ -100,13 +100,13 @@ fn a_metal_scan_over_one_outer_line_matches_the_cpu() -> TestResult {
 }
 
 #[test]
-fn a_metal_scan_over_two_outer_lines_carries_the_accumulator_like_the_cpu() -> TestResult {
+fn a_metal_scan_over_two_outer_lines_restarts_the_accumulator_like_the_cpu() -> TestResult {
     check(&[2], 16, ScalarOp::Add, ReduceInit::Zero)?;
     check(&[2], 16, ScalarOp::Maximum, ReduceInit::NegativeInfinity)
 }
 
 #[test]
-fn a_metal_scan_over_several_outer_lines_carries_the_accumulator_like_the_cpu() -> TestResult {
+fn a_metal_scan_over_several_outer_lines_restarts_the_accumulator_like_the_cpu() -> TestResult {
     check(&[3], 16, ScalarOp::Add, ReduceInit::Zero)?;
     check(&[16], 128, ScalarOp::Add, ReduceInit::Zero)?;
     check(&[16], 128, ScalarOp::Maximum, ReduceInit::NegativeInfinity)?;

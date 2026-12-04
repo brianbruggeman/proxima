@@ -801,8 +801,8 @@ pub(super) fn kernel_head<D: Dialect>(
 }
 
 /// The scan kernel of `resolved` from its uniforms struct to its closing brace, in `dialect`: one
-/// thread walks every outer line in order and carries one accumulator across all of them, the way
-/// the CPU oracle's `run_scan` does, writing the running value to each element of the scanned
+/// thread walks every outer line in order and restarts the accumulator at each line, the way
+/// the CPU oracle's `run_scan` does, writing that line's own running prefix to each element of the scanned
 /// (last) axis. An operand that gathers fetches its row per step through [`Dialect::gather_fetch`]
 /// over `full_coord`, so a dialect that spells none refuses a gathered scan. `operand_types` is
 /// the scalar each plain buffer holds when it is not `element_type`. Whatever precedes the
@@ -883,19 +883,19 @@ pub fn scan<D: Dialect>(
     } else {
         "true"
     };
-    source.push_str(&format!(
-        "    {}\n",
-        dialect.variable(element_type, "accumulator", &init_expr)
-    ));
-    source.push_str(&format!(
-        "    {}\n",
-        dialect.variable("bool", "seeded", seeded)
-    ));
     let outer_head = dialect
         .counted_loop("outer", "u.outer_total")
         .ok_or(Refusal::NoSpelling("counted loop"))?;
     source.push_str(&format!("    {outer_head}\n"));
     let outer_indent = "        ";
+    source.push_str(&format!(
+        "{outer_indent}{}\n",
+        dialect.variable(element_type, "accumulator", &init_expr)
+    ));
+    source.push_str(&format!(
+        "{outer_indent}{}\n",
+        dialect.variable("bool", "seeded", seeded)
+    ));
     if outer_rank > 0 {
         source.push_str(&format!(
             "{outer_indent}{}\n",

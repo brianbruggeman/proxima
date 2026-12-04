@@ -950,6 +950,11 @@ fn softmax_sum_program(dtype: DType) -> (Vec<Op>, Vec<NodeId>, NodeId) {
 
 /// The dtype the run buffers hold, read off the element type the buffers are
 /// inferred to carry (pinned by the executor's slice bound) rather than spelled.
+/// The dtype a slice of run data carries, read off its element type.
+fn slice_dtype<Value: Element>(_data: &[Value]) -> DType {
+    Value::DTYPE
+}
+
 fn buffer_dtype<Value: Element>(_buffers: &[Option<Vec<Value>>]) -> DType {
     Value::DTYPE
 }
@@ -3195,6 +3200,52 @@ fn scan_width_unary_stride_two_matches_a_running_sum_reference() {
             .collect::<Vec<_>>(),
         "fast path must be bit-identical to the scalar reference for a stride-2 operand"
     );
+}
+
+#[test]
+fn scan_with_a_strided_output_restarts_on_every_outer_line() {
+    let data = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0];
+    let dtype = slice_dtype(&data);
+    let resolved = BoundOp::new(
+        NodeId(1),
+        dtype,
+        alloc::vec![2, 3],
+        BoundOpKind::Reduce {
+            element_body: ComposedBody {
+                steps: alloc::vec![step(ScalarOp::Identity, &[StepArg::Operand(0)])],
+            },
+            reduce_op: ScalarOp::Add,
+            init: ReduceInit::Zero,
+            keep: Keep::Scan,
+            operands: alloc::vec![(
+                NodeId(0),
+                bind::Layout {
+                    base: 0,
+                    strides: smallvec::smallvec![3, 1],
+                },
+                None,
+                None
+            )],
+            output_axes: smallvec::smallvec![0, 1],
+            out_layout: bind::Layout {
+                base: 0,
+                strides: smallvec::smallvec![1, 2],
+            },
+            out_scatter: None,
+            epilogue_body: ComposedBody {
+                steps: alloc::vec![step(ScalarOp::Identity, &[StepArg::Operand(0)])],
+            },
+            epilogue_operands: Vec::new(),
+            epilogue_broadcast_axes: smallvec::smallvec![],
+            accumulator: dtype,
+        },
+    );
+
+    let mut actual = [0.0; 6];
+    run_scan(&resolved, &[Some(data.as_slice())], &mut actual).expect("strided-output scan runs");
+
+    let restarted_transposed = [1.0, 4.0, 3.0, 9.0, 6.0, 15.0];
+    assert_eq!(actual, restarted_transposed);
 }
 
 /// A minimal [`BoundOp`] carrying `body` and one operand per stride in
@@ -6416,6 +6467,80 @@ fn cumsum_matches_a_running_sum_reference() {
         })
         .collect();
     assert_eq!(evaluated.root(), reference.as_slice());
+}
+
+/// A `Keep::Scan` over a `[2, 3]` operand along axis 1, so there are two outer lines.
+fn row_scan_program(dtype: DType, body: ScalarOp, init: ReduceInit) -> Vec<Op> {
+    let mut program = Vec::new();
+    let source = block(&mut program, dtype, &[Extent::Static(2), Extent::Static(3)]);
+    append(
+        &mut program,
+        Op::Reduce(Reduce {
+            dtype,
+            body,
+            init,
+            operand: source,
+            in_map: IndexMap::Affine(map::projection(2, &[0, 1])),
+            out_map: IndexMap::Affine(map::projection(2, &[0, 1])),
+            keep: Keep::Scan,
+            name: None,
+        }),
+    );
+    program
+}
+
+#[test]
+fn cumsum_over_axis_one_of_a_two_by_three_matrix_restarts_on_every_row() {
+    let data = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0];
+    let program = row_scan_program(slice_dtype(&data), ScalarOp::Add, ReduceInit::Zero);
+    let evaluated = evaluate(&program, &[], &[&data], &[]).expect("row cumsum evaluates");
+
+    let restarted = [1.0, 3.0, 6.0, 4.0, 9.0, 15.0];
+    let carried = [1.0, 3.0, 6.0, 10.0, 15.0, 21.0];
+    assert_eq!(evaluated.root(), restarted.as_slice());
+    assert_ne!(
+        evaluated.root(),
+        carried.as_slice(),
+        "control: the old carried-accumulator values must no longer match"
+    );
+}
+
+#[test]
+fn running_maximum_seeded_from_the_first_element_reseeds_on_every_row() {
+    let data = [3.0, 1.0, 2.0, 0.0, 5.0, 4.0];
+    let program = row_scan_program(
+        slice_dtype(&data),
+        ScalarOp::Maximum,
+        ReduceInit::FirstElement,
+    );
+    let evaluated = evaluate(&program, &[], &[&data], &[]).expect("row running max evaluates");
+
+    let restarted = [3.0, 3.0, 3.0, 0.0, 5.0, 5.0];
+    let carried = [3.0, 3.0, 3.0, 3.0, 5.0, 5.0];
+    assert_eq!(evaluated.root(), restarted.as_slice());
+    assert_ne!(
+        evaluated.root(),
+        carried.as_slice(),
+        "control: row 1 must start from its own first element, not row 0's maximum"
+    );
+}
+
+#[test]
+fn evaluate_typed_integer_cumsum_over_axis_one_restarts_on_every_row() {
+    let values: Vec<i32> = alloc::vec![1, 2, 3, 4, 5, 6];
+    let program = row_scan_program(slice_dtype(&values), ScalarOp::Add, ReduceInit::Zero);
+    let blocks = [TypedBuffer::Int32(values)];
+    let results = evaluate_typed(&program, &[], &blocks, &[]).expect("typed row cumsum evaluates");
+
+    assert_eq!(
+        results[0].2,
+        TypedBuffer::Int32(alloc::vec![1, 3, 6, 4, 9, 15])
+    );
+    assert_ne!(
+        results[0].2,
+        TypedBuffer::Int32(alloc::vec![1, 3, 6, 10, 15, 21]),
+        "control: the old carried-accumulator values must no longer match"
+    );
 }
 
 #[test]

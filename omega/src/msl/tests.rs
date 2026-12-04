@@ -6507,6 +6507,26 @@ fn cumsum_op_emits_a_scan_kernel_with_one_thread_per_line() {
 }
 
 #[test]
+fn a_scan_kernel_restarts_its_accumulator_inside_the_outer_line_loop() {
+    let bound = cumsum_op(8);
+    let source = emit(&bound, NumericPolicy::default())
+        .expect("cumsum emits")
+        .source;
+
+    let outer_loop = source.find("outer = 0").expect("the outer line loop");
+    let accumulator = source.find("accumulator").expect("the accumulator declaration");
+    let seeded = source.find("seeded").expect("the seeded declaration");
+    assert!(
+        outer_loop < accumulator && outer_loop < seeded,
+        "accumulator and seeded must be declared per outer line:\n{source}"
+    );
+    assert!(
+        source.find("step = 0").is_some_and(|inner| accumulator < inner),
+        "the declaration must precede the inner step loop it seeds:\n{source}"
+    );
+}
+
+#[test]
 fn a_gathered_scan_fetches_each_step_through_the_shared_gather_form() {
     let mut bound = cumsum_op(8);
     let index_layout = Layout {

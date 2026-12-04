@@ -1160,9 +1160,11 @@ pub(super) fn elementwise_width_binary_monomorphic_strided<F>(
 /// `op`/`reduce_op` dispatch — all replaced by [`OperandSpan`] reads and a
 /// once-per-call monomorphized closure pair, restricted to the same four
 /// accelerated `reduce_op`s ROW 4 used (`Add`/`Multiply`/`Maximum`/
-/// `Minimum`). The `!seeded` special case for the very first element of
-/// the very first call (across the whole scan, `seeded` is never reset
-/// mid-run) is resolved ONCE before the loop, not re-checked per element.
+/// `Minimum`). The `!seeded` special case for the first element of the
+/// call (one call per outer line, and `run_scan` seeds each line afresh, so no
+/// accumulator crosses from one line to the next) is resolved ONCE before the
+/// loop, not re-checked per element. It writes every prefix of its own line
+/// and returns nothing: the final accumulator has no consumer.
 ///
 /// `state` bundles `seeded`/`accumulator` — they always travel together —
 /// keeping this under clippy's argument-count lint the same way
@@ -1181,7 +1183,7 @@ pub(super) fn scan_width_fast(
     strides: &[i64],
     out: &mut [f32],
     state: ScanState,
-) -> f32 {
+) {
     let ScanState {
         seeded,
         accumulator,
@@ -1220,7 +1222,7 @@ pub(super) fn scan_width_unary(
     out: &mut [f32],
     seeded: bool,
     accumulator: f32,
-) -> f32 {
+) {
     macro_rules! unary_op_arm {
         ($f:expr) => {
             match reduce_op {
@@ -1282,7 +1284,7 @@ pub(super) fn scan_width_unary_monomorphic<F, R>(
     out: &mut [f32],
     seeded: bool,
     accumulator: f32,
-) -> f32
+)
 where
     F: Fn(f32) -> f32,
     R: Fn(f32, f32) -> f32,
@@ -1298,7 +1300,8 @@ where
         start = 1;
     }
     if span.is_strided() {
-        return scan_width_unary_monomorphic_strided(op, reduce, span, out, start, acc);
+        scan_width_unary_monomorphic_strided(op, reduce, span, out, start, acc);
+        return;
     }
     if span.stride == 1 {
         let slice = &span.data[span.base..span.base + width];
@@ -1313,7 +1316,6 @@ where
             *slot = acc;
         }
     }
-    acc
 }
 
 /// Continues [`scan_width_unary_monomorphic`]'s fold from `start` via
@@ -1328,7 +1330,7 @@ pub(super) fn scan_width_unary_monomorphic_strided<F, R>(
     out: &mut [f32],
     start: usize,
     accumulator: f32,
-) -> f32
+)
 where
     F: Fn(f32) -> f32,
     R: Fn(f32, f32) -> f32,
@@ -1338,7 +1340,6 @@ where
         acc = reduce(acc, op(span.at(position)));
         *slot = acc;
     }
-    acc
 }
 
 pub(super) fn scan_width_unary_scalar_dispatch(
@@ -1348,7 +1349,7 @@ pub(super) fn scan_width_unary_scalar_dispatch(
     out: &mut [f32],
     seeded: bool,
     accumulator: f32,
-) -> f32 {
+) {
     let width = out.len();
     let mut acc = accumulator;
     let mut seeded = seeded;
@@ -1358,7 +1359,6 @@ pub(super) fn scan_width_unary_scalar_dispatch(
         seeded = true;
         *slot = acc;
     }
-    acc
 }
 
 pub(super) fn scan_width_binary(
@@ -1369,7 +1369,7 @@ pub(super) fn scan_width_binary(
     out: &mut [f32],
     seeded: bool,
     accumulator: f32,
-) -> f32 {
+) {
     macro_rules! binary_op_arm {
         ($f:expr) => {
             match reduce_op {
@@ -1439,7 +1439,7 @@ pub(super) fn scan_width_binary_monomorphic<F, R>(
     out: &mut [f32],
     seeded: bool,
     accumulator: f32,
-) -> f32
+)
 where
     F: Fn(f32, f32) -> f32,
     R: Fn(f32, f32) -> f32,
@@ -1453,7 +1453,8 @@ where
         start = 1;
     }
     if a.is_strided() || b.is_strided() {
-        return scan_width_binary_monomorphic_strided(op, reduce, a, b, out, start, acc);
+        scan_width_binary_monomorphic_strided(op, reduce, a, b, out, start, acc);
+        return;
     }
     match (a.stride == 1, b.stride == 1) {
         (true, true) => {
@@ -1493,7 +1494,6 @@ where
             }
         }
     }
-    acc
 }
 
 /// Continues [`scan_width_binary_monomorphic`]'s fold from `start` via
@@ -1508,7 +1508,7 @@ pub(super) fn scan_width_binary_monomorphic_strided<F, R>(
     out: &mut [f32],
     start: usize,
     accumulator: f32,
-) -> f32
+)
 where
     F: Fn(f32, f32) -> f32,
     R: Fn(f32, f32) -> f32,
@@ -1518,7 +1518,6 @@ where
         acc = reduce(acc, op(a.at(position), b.at(position)));
         *slot = acc;
     }
-    acc
 }
 
 pub(super) fn scan_width_binary_scalar_dispatch(
@@ -1529,7 +1528,7 @@ pub(super) fn scan_width_binary_scalar_dispatch(
     out: &mut [f32],
     seeded: bool,
     accumulator: f32,
-) -> f32 {
+) {
     let width = out.len();
     let mut acc = accumulator;
     let mut seeded = seeded;
@@ -1539,7 +1538,6 @@ pub(super) fn scan_width_binary_scalar_dispatch(
         seeded = true;
         *slot = acc;
     }
-    acc
 }
 
 /// Evaluates a (possibly fused) [`ComposedBody`] for one iteration step:

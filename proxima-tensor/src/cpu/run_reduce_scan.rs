@@ -2840,9 +2840,6 @@ pub(super) fn run_scan<B: Deref<Target = [f32]>>(
     let mut gather_cursors: Vec<Option<GatherCursor>> = (0..raw.len()).map(|_| None).collect();
     let mut outer_coordinate = vec![0u64; outer_extents.len()];
 
-    let mut accumulator = initial_value(*init).unwrap_or(0.0);
-    let mut seeded = !matches!(init, ReduceInit::FirstElement);
-
     // Same operand-side gate as `run_elementwise`/`run_reduce`, plus one
     // scan-specific condition: the fast path writes into a contiguous
     // `&mut [f32]` output slice, so it additionally requires the output's
@@ -2854,13 +2851,17 @@ pub(super) fn run_scan<B: Deref<Target = [f32]>>(
     for outer_flat in 0..odometer_len(outer_extents) {
         unflatten_into(outer_flat, outer_extents, &mut outer_coordinate);
         fill_running_offsets(resolved, &outer_coordinate, &mut running);
+        // each outer line is its own prefix sequence: nothing carries in from the previous one
+        let mut accumulator = initial_value(*init).unwrap_or(0.0);
+        let mut seeded = !matches!(init, ReduceInit::FirstElement);
+
         let out_running = out_layout.offset_of(&outer_coordinate);
         let out_stride = out_layout.stride(innermost_dim);
 
         if operand_fast_path && out_stride == 1 {
             let out_base = out_running as usize;
             let out_slice = &mut output[out_base..out_base + inner_len];
-            accumulator = scan_width_fast(
+            scan_width_fast(
                 &shape,
                 *reduce_op,
                 &raw,
@@ -2872,7 +2873,6 @@ pub(super) fn run_scan<B: Deref<Target = [f32]>>(
                     accumulator,
                 },
             );
-            seeded = true;
             continue;
         }
 

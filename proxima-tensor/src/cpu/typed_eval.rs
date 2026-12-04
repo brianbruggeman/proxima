@@ -1703,9 +1703,6 @@ pub(super) fn run_scan_generic<T: Element>(
         (0..raw.len()).map(|_| None).collect();
     let mut outer_coordinate = vec![0u64; outer_extents.len()];
 
-    let mut accumulator = T::reduce_seed(*init).unwrap_or_default();
-    let mut seeded = !matches!(init, ReduceInit::FirstElement);
-
     for outer_flat in 0..odometer_len(outer_extents) {
         unflatten_into(outer_flat, outer_extents, &mut outer_coordinate);
         fill_running_offsets(resolved, &outer_coordinate, &mut running);
@@ -1718,6 +1715,9 @@ pub(super) fn run_scan_generic<T: Element>(
         )?;
         let mut out_running = out_layout.offset_of(&outer_coordinate);
         let out_stride = out_layout.stride(innermost_dim);
+        // each outer line is its own prefix sequence: nothing carries in from the previous one
+        let mut accumulator = T::reduce_seed(*init).unwrap_or_default();
+        let mut seeded = !matches!(init, ReduceInit::FirstElement);
 
         for _ in 0..inner_len {
             for (index, data) in raw.iter().enumerate() {

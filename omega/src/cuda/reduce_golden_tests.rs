@@ -1,8 +1,8 @@
 //! The CUDA reduce kernel text, pinned at the lowered emit path (`emit_cuda_with_policy` lowers under
 //! CUDA's own facts first) before the reduce family moves onto one shared `render::reduce` body. The
 //! recorded files in `src/cuda_reduce_golden/` are what that body must reproduce for CUDA. Set
-//! `PROXIMA_WRITE_CUDA_REDUCE_GOLDEN` to re-record them. The scan case is a single outer line:
-//! Metal's multi-line scan resets its accumulator per line where CUDA carries it.
+//! `PROXIMA_WRITE_CUDA_REDUCE_GOLDEN` to re-record them. The scan case is a single outer line;
+//! the multi-line restart is pinned by `metal_scan_parity` against the CPU oracle.
 
 use std::path::Path;
 

@@ -21,10 +21,10 @@
 //!   serial).
 //! - **`Keep::Scan`** (prefix fold): ONE thread, serial over every outer
 //!   line and along the folded (innermost) dim within each — matching
-//!   `proxima_tensor::cpu::run_scan`'s own accumulator, which persists
-//!   across outer lines rather than resetting per line (see
-//!   `render::scan`'s own doc). Not embarrassingly parallel the way a
-//!   reduce is; v1 does not attempt a parallel prefix-sum reformulation.
+//!   `proxima_tensor::cpu::run_scan`'s own accumulator, which restarts
+//!   at each outer line (see `render::scan`'s own doc). v1 walks the lines
+//!   serially in one thread and does not attempt a parallel prefix-sum
+//!   reformulation.
 //! - **`f32`, plus `f16` compute when the adapter offers it.** `Float16`
 //!   renders through WGSL's `enable f16;` extension when [`WgslCaps::shader_f16`]
 //!   is set (`crate::wgpu_driver::plan` sets it exactly when the acquired
@@ -434,7 +434,7 @@ fn validate(resolved: &BoundOp) -> Result<(), EmitError> {
                     node: resolved.node,
                 });
             }
-            // scan's accumulator persists across every outer line (see
+            // scan's accumulator restarts at every outer line (see
             // `render::scan`'s own doc) -- gather and packed-operand support
             // are the dialect hooks (`gather_fetch`, `operand_setup`) this
             // module's v1 scan has not been granted, see the module doc.
@@ -482,9 +482,9 @@ fn grid_threads(resolved: &BoundOp) -> Result<u64, EmitError> {
                 extents_product()
             }
         }
-        // exactly one thread -- see `render::scan`'s own doc on why a scan's
-        // accumulator persists across every outer line rather than resetting
-        // per line, which rules out one thread per line.
+        // exactly one thread -- see `render::scan`'s own doc: v1 walks the outer
+        // lines serially in one thread; the lines are independent, so one thread per
+        // line is possible but this renderer does not do it.
         BoundOpKind::Reduce {
             keep: Keep::Scan, ..
         } => Ok(1),
