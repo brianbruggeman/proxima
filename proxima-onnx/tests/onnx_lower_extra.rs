@@ -1367,6 +1367,64 @@ fn onnx_lower_extra_max_of_three_inputs_broadcasts_multidirectionally() -> Resul
     Ok(())
 }
 
+// node test test_min_example: three inputs of one shape
+#[test]
+fn onnx_lower_extra_min_of_three_inputs() -> Result<(), LowerError> {
+    let (actual, shape) = variadic(
+        "Min",
+        vec![
+            float_tensor("a", &[3], &[3.0, 2.0, 1.0]),
+            float_tensor("b", &[3], &[1.0, 4.0, 4.0]),
+            float_tensor("c", &[3], &[2.0, 5.0, 0.0]),
+        ],
+    )?;
+
+    assert_close!("Min", actual, [1.0, 2.0, 0.0]);
+    assert_eq!(shape, vec![3]);
+    Ok(())
+}
+
+// node test test_min_two_inputs: the first two inputs only
+#[test]
+fn onnx_lower_extra_min_of_two_inputs() -> Result<(), LowerError> {
+    let (actual, _) = variadic(
+        "Min",
+        vec![
+            float_tensor("a", &[3], &[3.0, 2.0, 1.0]),
+            float_tensor("b", &[3], &[1.0, 4.0, 4.0]),
+        ],
+    )?;
+
+    assert_close!("Min", actual, [1.0, 2.0, 1.0]);
+    Ok(())
+}
+
+// node test test_min_one_input: the input unchanged
+#[test]
+fn onnx_lower_extra_min_of_one_input_is_the_input() -> Result<(), LowerError> {
+    let (actual, _) = variadic("Min", vec![float_tensor("a", &[3], &[3.0, 2.0, 1.0])])?;
+
+    assert_close!("Min", actual, [3.0, 2.0, 1.0]);
+    Ok(())
+}
+
+// multidirectional broadcast of [2, 3], [3] and [2, 1]
+#[test]
+fn onnx_lower_extra_min_of_three_inputs_broadcasts_multidirectionally() -> Result<(), LowerError> {
+    let (actual, shape) = variadic(
+        "Min",
+        vec![
+            float_tensor("a", &[2, 3], &[1.0, 2.0, 3.0, 4.0, 5.0, 6.0]),
+            float_tensor("b", &[3], &[3.0, 1.0, 5.0]),
+            float_tensor("c", &[2, 1], &[2.0, 4.0]),
+        ],
+    )?;
+
+    assert_close!("Min", actual, [1.0, 1.0, 2.0, 3.0, 1.0, 4.0]);
+    assert_eq!(shape, vec![2, 3]);
+    Ok(())
+}
+
 const HARDMAX_INPUT: [ConstantLiteral; 9] = [1.0, 5.0, 2.0, 4.0, 5.0, 0.0, 4.0, 1.0, 9.0];
 
 fn hardmax(

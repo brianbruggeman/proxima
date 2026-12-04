@@ -777,7 +777,7 @@ fn lower_node(
         "Identity" => lower_unary(program, values, node, ScalarOp::Identity),
         "Erf" => lower_unary(program, values, node, ScalarOp::Erf),
         "Max" => extra::lower_variadic(program, values, node, ScalarOp::Maximum),
-        "Min" => lower_binary(program, values, node, ScalarOp::Minimum),
+        "Min" => extra::lower_variadic(program, values, node, ScalarOp::Minimum),
         "Greater" => lower_binary(program, values, node, ScalarOp::Greater),
         "Equal" => lower_binary(program, values, node, ScalarOp::Equal),
         "MatMul" => lower_matmul(program, values, node),
