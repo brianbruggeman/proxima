@@ -93,6 +93,19 @@ assert_eq!(
 
 Source: `RedisClientUpstream` (`proxima-redis/tests/client_pipe_realredis.rs:40-54`); `decode_reply` is the helper at `proxima-redis/tests/client_pipe_realredis.rs:17-21` (`parse`, then `RespValue::from_frame`). Run: `REDIS_REAL_HOST=127.0.0.1 REDIS_REAL_PORT=6379 cargo test -p proxima-redis --features client --test client_pipe_realredis`; the file is gated on feature `client` (`proxima-redis/tests/client_pipe_realredis.rs:7`) and skips the same way when the host is unset (`proxima-redis/tests/client_pipe_realredis.rs:25-34`).
 
+Microbench:
+
+| arm (proxima / incumbent) | what both arms time | proxima | incumbent | ratio | date | machine | commit | runs |
+|---|---|---|---|---|---|---|---|---|
+| `redis_parse_proxima/simple_string` (`proxima-protocols/benches/bench_redis.rs:81`, label `proxima-protocols/benches/bench_redis.rs:64`) / `redis_parse_redis_protocol/simple_string` (`proxima-protocols/benches/bench_redis.rs:218`; crate `redis-protocol`) | decode one simple-string reply from bytes; no socket | 12.193 ns | 54.809 ns | 0.22 | 2026-12-04 | i7-9700K 8 cores, Linux 7.3.5-zen1 | 930bb0fcb18 | 100 |
+| `redis_parse_proxima/error` (`proxima-protocols/benches/bench_redis.rs:81`, label `proxima-protocols/benches/bench_redis.rs:65`) / `redis_parse_redis_protocol/error` (`proxima-protocols/benches/bench_redis.rs:218`; crate `redis-protocol`) | decode one error reply from bytes; no socket | 25.463 ns | 63.499 ns | 0.40 | 2026-12-04 | i7-9700K 8 cores, Linux 7.3.5-zen1 | 930bb0fcb18 | 100 |
+| `redis_parse_proxima/integer` (`proxima-protocols/benches/bench_redis.rs:81`, label `proxima-protocols/benches/bench_redis.rs:66`) / `redis_parse_redis_protocol/integer` (`proxima-protocols/benches/bench_redis.rs:218`; crate `redis-protocol`) | decode one integer reply from bytes; no socket | 14.789 ns | 55.817 ns | 0.26 | 2026-12-04 | i7-9700K 8 cores, Linux 7.3.5-zen1 | 930bb0fcb18 | 100 |
+| `redis_parse_proxima/blob_short` (`proxima-protocols/benches/bench_redis.rs:81`, label `proxima-protocols/benches/bench_redis.rs:67`) / `redis_parse_redis_protocol/blob_short` (`proxima-protocols/benches/bench_redis.rs:218`; crate `redis-protocol`) | decode one short bulk-string reply from bytes; no socket | 17.978 ns | 65.429 ns | 0.27 | 2026-12-04 | i7-9700K 8 cores, Linux 7.3.5-zen1 | 930bb0fcb18 | 100 |
+| `redis_parse_proxima/array_of_blobs` (`proxima-protocols/benches/bench_redis.rs:81`, label `proxima-protocols/benches/bench_redis.rs:69`) / `redis_parse_redis_protocol/array_of_blobs` (`proxima-protocols/benches/bench_redis.rs:218`; crate `redis-protocol`) | decode one array-of-bulk-strings reply from bytes; no socket | 69.445 ns | 227.53 ns | 0.31 | 2026-12-04 | i7-9700K 8 cores, Linux 7.3.5-zen1 | 930bb0fcb18 | 100 |
+| `redis_parse_proxima/blob_1kb` (`proxima-protocols/benches/bench_redis.rs:81`, label `proxima-protocols/benches/bench_redis.rs:72`) / `redis_parse_redis_protocol/blob_1kb` (`proxima-protocols/benches/bench_redis.rs:218`; crate `redis-protocol`) | decode one 1 KB bulk-string reply from bytes; no socket | 35.652 ns | 78.533 ns | 0.45 | 2026-12-04 | i7-9700K 8 cores, Linux 7.3.5-zen1 | 930bb0fcb18 | 100 |
+
+Named part of the job: decode the reply value the client reads back. Encoding the command and the socket are not timed. The incumbent arm is `redis-protocol` 6.0.0, a RESP codec crate, not redis-rs; it decodes the full RESP2/RESP3 spec, so the delta includes a scope difference (`proxima-protocols/benches/bench_redis.rs:292`).
+
 What proxima adds or lacks for this job:
 
 - Adds: the call is protocol-neutral. Only the DSN method and the body convention change per protocol; redis's is verb in the method and NUL-delimited arguments in the payload (`proxima-redis/src/client/pipe.rs:1-9`).
@@ -139,6 +152,8 @@ assert_eq!(get_reply, RespValue::Null);
 
 Source: `RedisClient` (`proxima-redis/tests/blocking_client_typestate.rs:116-146`). Run: `cargo test -p proxima-redis --features client,listen --test blocking_client_typestate active_subscribe_next_push_unsubscribe_all_round_trips_through_every_state`. It needs no Redis server: the test starts proxima's own broker in process (`spawn_server`, `proxima-redis/tests/blocking_client_typestate.rs:66-96`). It uses the blocking driver, so it shows the typestate and not the async `Client` path.
 
+Microbench: none in the tree yet. A bench must time, on each side, decoding one pushed pub/sub message and returning channel and payload to the caller: proxima's `RedisClient` push path and an incumbent subscriber, on the same push bytes.
+
 What proxima adds or lacks for this job:
 
 - Adds: calling `command` on a subscribed client is a compile error, not a runtime reply (`proxima-redis/src/client/blocking.rs:16-18`).
@@ -171,6 +186,15 @@ let server = Listener::builder()
 
 Source: `handler` (`examples/redis_server.rs:147`) and `Listener` (`examples/redis_server.rs:155-160`). Run: `cargo run -p proxima-lib --example redis_server --features redis-listener`; the file header (`examples/redis_server.rs:18`) and the manifest (`./Cargo.toml:1971-1972`) agree. The example drives the server with raw tokio sockets and hand-written RESP, not with `Client`.
 
+Microbench:
+
+| arm (proxima / incumbent) | what both arms time | proxima | incumbent | ratio | date | machine | commit | runs |
+|---|---|---|---|---|---|---|---|---|
+| `redis_workload_classify_command/proxima` (`proxima-protocols/benches/bench_redis.rs:318`) / `redis_workload_classify_command/redis_protocol` (`proxima-protocols/benches/bench_redis.rs:324`; crate `redis-protocol`; parse plus verb match on `*2 GET foo`) | decode one `*2 GET foo` array and match its verb; no socket | 77.690 ns | 240.00 ns | 0.32 | 2026-12-04 | i7-9700K 8 cores, Linux 7.3.5-zen1 | 930bb0fcb18 | 100 |
+| `redis_parse_proxima/array_of_blobs` (`proxima-protocols/benches/bench_redis.rs:81`, label `proxima-protocols/benches/bench_redis.rs:69`) / `redis_parse_redis_protocol/array_of_blobs` (`proxima-protocols/benches/bench_redis.rs:218`; crate `redis-protocol`) | decode one array-of-bulk-strings value from bytes; no socket | decode one array-of-bulk-strings reply from bytes; no socket | 69.445 ns | 227.53 ns | 2026-12-04 | i7-9700K 8 cores, Linux 7.3.5-zen1 | 930bb0fcb18 | 100 |
+
+Named part of the job: the listener decodes an inbound command array and picks the verb. The incumbent arm is `redis-protocol` 6.0.0, not redis-rs. The classify row asserts both arms return the same verb (`proxima-protocols/benches/bench_redis.rs:318-324`); the other row decodes an array of bulk strings, the shape of a command. Reply encoding and the handler are not timed.
+
 What proxima adds or lacks for this job:
 
 - Adds: a server at all, with pub/sub brokering in the driver: `RedisBroker` (`proxima-redis/src/broker.rs:66`).
@@ -179,6 +203,8 @@ What proxima adds or lacks for this job:
 ### Share a pool of connections
 
 Gap, no snippet. `RedisClientUpstream` keeps one cached authenticated connection, "pool of one" (`proxima-redis/src/client/pipe.rs:30-34`), and a pub/sub or MONITOR stream consumes it so the next call reconnects. `grep -rn -i pool proxima-redis/src` returns only those doc lines (`proxima-redis/src/client/pipe.rs:31,94`, run 2026-12-03). Missing example: N concurrent callers against one `Client`, with a decision on whether a pool is wanted at all.
+
+Microbench: none in the tree yet. A bench must time, on each side, N concurrent callers issuing one command each through one client handle against a loopback Redis: proxima's `Client` over `RedisClientUpstream` and an incumbent pooled client.
 
 ## Answer table
 
@@ -198,27 +224,27 @@ Gap, no snippet. `RedisClientUpstream` keeps one cached authenticated connection
 
 ## Measured
 
-Fresh-run table. Every value cell reads `rerun pending` until the separate bench-rerun ticket fills it from a run at a known commit, with date, machine and commit hash; no number from an earlier run is carried on this page. `B` is `proxima-protocols/benches/bench_redis.rs`. The incumbent arm is one of two kinds, named per row: `redis-protocol` 6.0.0 (the crate, `redis_protocol::resp3::decode::complete::decode`, `B:292`) or `parity`, a hand-rolled parser for 5 frame types written in the bench file (`B:98-195`), which is not an incumbent crate. `redis-protocol` decodes the full RESP2/RESP3 spec to owned frames, so its arm does more work than proxima's (`B:22-26`). Time rows, criterion interval midpoint in ns; lower is better. Each loop-built row cites the `bench_function` line and the line that names its payload.
+Fresh-run table. Every number comes from one run at commit `930bb0fcb18` on `i7-9700K 8 cores, Linux 7.3.5-zen1`, dated in each row; no number from an earlier run is carried on this page. `B` is `proxima-protocols/benches/bench_redis.rs`. The incumbent arm is one of two kinds, named per row: `redis-protocol` 6.0.0 (the crate, `redis_protocol::resp3::decode::complete::decode`, `B:292`) or `parity`, a hand-rolled parser for 5 frame types written in the bench file (`B:98-195`), which is not an incumbent crate. `redis-protocol` decodes the full RESP2/RESP3 spec to owned frames, so its arm does more work than proxima's (`B:22-26`). Time rows, criterion interval midpoint in ns; lower is better. Each loop-built row cites the `bench_function` line and the line that names its payload.
 
 | arm (proxima / incumbent) | proxima | incumbent | ratio | better | date | machine | commit | runs |
 |---|---|---|---|---|---|---|---|---|
-| `redis_parse_proxima/simple_string` (`B:81`, label `B:64`) / `redis_parse_parity_baseline/simple_string` (`B:202`; hand-rolled parser) | rerun pending | rerun pending | rerun pending | lower | rerun pending | rerun pending | rerun pending | rerun pending |
-| `redis_parse_proxima/error` (`B:81`, label `B:65`) / `redis_parse_parity_baseline/error` (`B:202`; hand-rolled parser) | rerun pending | rerun pending | rerun pending | lower | rerun pending | rerun pending | rerun pending | rerun pending |
-| `redis_parse_proxima/integer` (`B:81`, label `B:66`) / `redis_parse_parity_baseline/integer` (`B:202`; hand-rolled parser) | rerun pending | rerun pending | rerun pending | lower | rerun pending | rerun pending | rerun pending | rerun pending |
-| `redis_parse_proxima/blob_short` (`B:81`, label `B:67`) / `redis_parse_parity_baseline/blob_short` (`B:202`; hand-rolled parser) | rerun pending | rerun pending | rerun pending | lower | rerun pending | rerun pending | rerun pending | rerun pending |
-| `redis_parse_proxima/array_of_blobs` (`B:81`, label `B:69`) / `redis_parse_parity_baseline/array_of_blobs` (`B:202`; hand-rolled parser) | rerun pending | rerun pending | rerun pending | lower | rerun pending | rerun pending | rerun pending | rerun pending |
-| `redis_parse_proxima/blob_1kb` (`B:81`, label `B:72`) / `redis_parse_parity_baseline/blob_1kb` (`B:202`; hand-rolled parser) | rerun pending | rerun pending | rerun pending | lower | rerun pending | rerun pending | rerun pending | rerun pending |
-| `redis_parse_proxima/simple_string` (`B:81`, label `B:64`) / `redis_parse_redis_protocol/simple_string` (`B:218`; crate `redis-protocol`) | rerun pending | rerun pending | rerun pending | lower | rerun pending | rerun pending | rerun pending | rerun pending |
-| `redis_parse_proxima/error` (`B:81`, label `B:65`) / `redis_parse_redis_protocol/error` (`B:218`; crate `redis-protocol`) | rerun pending | rerun pending | rerun pending | lower | rerun pending | rerun pending | rerun pending | rerun pending |
-| `redis_parse_proxima/integer` (`B:81`, label `B:66`) / `redis_parse_redis_protocol/integer` (`B:218`; crate `redis-protocol`) | rerun pending | rerun pending | rerun pending | lower | rerun pending | rerun pending | rerun pending | rerun pending |
-| `redis_parse_proxima/blob_short` (`B:81`, label `B:67`) / `redis_parse_redis_protocol/blob_short` (`B:218`; crate `redis-protocol`) | rerun pending | rerun pending | rerun pending | lower | rerun pending | rerun pending | rerun pending | rerun pending |
-| `redis_parse_proxima/array_of_blobs` (`B:81`, label `B:69`) / `redis_parse_redis_protocol/array_of_blobs` (`B:218`; crate `redis-protocol`) | rerun pending | rerun pending | rerun pending | lower | rerun pending | rerun pending | rerun pending | rerun pending |
-| `redis_parse_proxima/blob_1kb` (`B:81`, label `B:72`) / `redis_parse_redis_protocol/blob_1kb` (`B:218`; crate `redis-protocol`) | rerun pending | rerun pending | rerun pending | lower | rerun pending | rerun pending | rerun pending | rerun pending |
-| `redis_workload_classify_command/proxima` (`B:318`) / `redis_workload_classify_command/redis_protocol` (`B:324`; crate `redis-protocol`; parse plus verb match on `*2 GET foo`) | rerun pending | rerun pending | rerun pending | lower | rerun pending | rerun pending | rerun pending | rerun pending |
-| `redis_round_trip_proxima/simple_string` (`B:245`, label `B:233`) / no incumbent arm | rerun pending | no arm | n/a | lower | rerun pending | rerun pending | rerun pending | rerun pending |
-| `redis_round_trip_proxima/integer` (`B:245`, label `B:234`) / no incumbent arm | rerun pending | no arm | n/a | lower | rerun pending | rerun pending | rerun pending | rerun pending |
-| `redis_round_trip_proxima/blob_short` (`B:245`, label `B:235`) / no incumbent arm | rerun pending | no arm | n/a | lower | rerun pending | rerun pending | rerun pending | rerun pending |
-| `redis_round_trip_proxima/array_of_blobs` (`B:245`, label `B:237`) / no incumbent arm | rerun pending | no arm | n/a | lower | rerun pending | rerun pending | rerun pending | rerun pending |
+| `redis_parse_proxima/simple_string` (`B:81`, label `B:64`) / `redis_parse_parity_baseline/simple_string` (`B:202`; hand-rolled parser) | 12.193 ns | 7.0112 ns | 1.74 | lower | 2026-12-04 | i7-9700K 8 cores, Linux 7.3.5-zen1 | 930bb0fcb18 | 100 |
+| `redis_parse_proxima/error` (`B:81`, label `B:65`) / `redis_parse_parity_baseline/error` (`B:202`; hand-rolled parser) | 25.463 ns | 13.239 ns | 1.92 | lower | 2026-12-04 | i7-9700K 8 cores, Linux 7.3.5-zen1 | 930bb0fcb18 | 100 |
+| `redis_parse_proxima/integer` (`B:81`, label `B:66`) / `redis_parse_parity_baseline/integer` (`B:202`; hand-rolled parser) | 14.789 ns | 11.197 ns | 1.32 | lower | 2026-12-04 | i7-9700K 8 cores, Linux 7.3.5-zen1 | 930bb0fcb18 | 100 |
+| `redis_parse_proxima/blob_short` (`B:81`, label `B:67`) / `redis_parse_parity_baseline/blob_short` (`B:202`; hand-rolled parser) | 17.978 ns | 11.549 ns | 1.56 | lower | 2026-12-04 | i7-9700K 8 cores, Linux 7.3.5-zen1 | 930bb0fcb18 | 100 |
+| `redis_parse_proxima/array_of_blobs` (`B:81`, label `B:69`) / `redis_parse_parity_baseline/array_of_blobs` (`B:202`; hand-rolled parser) | 69.445 ns | 48.327 ns | 1.44 | lower | 2026-12-04 | i7-9700K 8 cores, Linux 7.3.5-zen1 | 930bb0fcb18 | 100 |
+| `redis_parse_proxima/blob_1kb` (`B:81`, label `B:72`) / `redis_parse_parity_baseline/blob_1kb` (`B:202`; hand-rolled parser) | 35.652 ns | 15.540 ns | 2.29 | lower | 2026-12-04 | i7-9700K 8 cores, Linux 7.3.5-zen1 | 930bb0fcb18 | 100 |
+| `redis_parse_proxima/simple_string` (`B:81`, label `B:64`) / `redis_parse_redis_protocol/simple_string` (`B:218`; crate `redis-protocol`) | 12.193 ns | 54.809 ns | 0.22 | lower | 2026-12-04 | i7-9700K 8 cores, Linux 7.3.5-zen1 | 930bb0fcb18 | 100 |
+| `redis_parse_proxima/error` (`B:81`, label `B:65`) / `redis_parse_redis_protocol/error` (`B:218`; crate `redis-protocol`) | 25.463 ns | 63.499 ns | 0.40 | lower | 2026-12-04 | i7-9700K 8 cores, Linux 7.3.5-zen1 | 930bb0fcb18 | 100 |
+| `redis_parse_proxima/integer` (`B:81`, label `B:66`) / `redis_parse_redis_protocol/integer` (`B:218`; crate `redis-protocol`) | 14.789 ns | 55.817 ns | 0.26 | lower | 2026-12-04 | i7-9700K 8 cores, Linux 7.3.5-zen1 | 930bb0fcb18 | 100 |
+| `redis_parse_proxima/blob_short` (`B:81`, label `B:67`) / `redis_parse_redis_protocol/blob_short` (`B:218`; crate `redis-protocol`) | 17.978 ns | 65.429 ns | 0.27 | lower | 2026-12-04 | i7-9700K 8 cores, Linux 7.3.5-zen1 | 930bb0fcb18 | 100 |
+| `redis_parse_proxima/array_of_blobs` (`B:81`, label `B:69`) / `redis_parse_redis_protocol/array_of_blobs` (`B:218`; crate `redis-protocol`) | 69.445 ns | 227.53 ns | 0.31 | lower | 2026-12-04 | i7-9700K 8 cores, Linux 7.3.5-zen1 | 930bb0fcb18 | 100 |
+| `redis_parse_proxima/blob_1kb` (`B:81`, label `B:72`) / `redis_parse_redis_protocol/blob_1kb` (`B:218`; crate `redis-protocol`) | 35.652 ns | 78.533 ns | 0.45 | lower | 2026-12-04 | i7-9700K 8 cores, Linux 7.3.5-zen1 | 930bb0fcb18 | 100 |
+| `redis_workload_classify_command/proxima` (`B:318`) / `redis_workload_classify_command/redis_protocol` (`B:324`; crate `redis-protocol`; parse plus verb match on `*2 GET foo`) | 77.690 ns | 240.00 ns | 0.32 | lower | 2026-12-04 | i7-9700K 8 cores, Linux 7.3.5-zen1 | 930bb0fcb18 | 100 |
+| `redis_round_trip_proxima/simple_string` (`B:245`, label `B:233`) / no incumbent arm | 24.124 ns | no arm | n/a | lower | 2026-12-04 | i7-9700K 8 cores, Linux 7.3.5-zen1 | 930bb0fcb18 | 100 |
+| `redis_round_trip_proxima/integer` (`B:245`, label `B:234`) / no incumbent arm | 31.025 ns | no arm | n/a | lower | 2026-12-04 | i7-9700K 8 cores, Linux 7.3.5-zen1 | 930bb0fcb18 | 100 |
+| `redis_round_trip_proxima/blob_short` (`B:245`, label `B:235`) / no incumbent arm | 40.867 ns | no arm | n/a | lower | 2026-12-04 | i7-9700K 8 cores, Linux 7.3.5-zen1 | 930bb0fcb18 | 100 |
+| `redis_round_trip_proxima/array_of_blobs` (`B:245`, label `B:237`) / no incumbent arm | 157.96 ns | no arm | n/a | lower | 2026-12-04 | i7-9700K 8 cores, Linux 7.3.5-zen1 | 930bb0fcb18 | 100 |
 
 17 rows. None of them measures client or server throughput.
 
