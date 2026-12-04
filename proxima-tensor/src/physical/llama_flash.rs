@@ -819,6 +819,7 @@ mod threading_tests {
             .collect()
     }
 
+    #[cfg(target_arch = "aarch64")]
     fn fnv1a_64(words: &[u32]) -> u64 {
         words.iter().flat_map(|word| word.to_le_bytes()).fold(0xcbf2_9ce4_8422_2325u64, |hash, byte| {
             (hash ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01b3)
