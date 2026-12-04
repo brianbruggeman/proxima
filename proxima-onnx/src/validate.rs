@@ -115,22 +115,25 @@ mod tests {
     ) -> ValueInfoProto<'static> {
         ValueInfoProto {
             name,
-            r#type: Some(TypeProto {
-                value: Some(TypeValue::Tensor(TypeProtoTensor {
-                    elem_type: 1,
-                    shape: Some(TensorShapeProto {
-                        dim: dims
-                            .into_iter()
-                            .map(|value| Dimension {
-                                value: Some(value),
-                                denotation: "",
-                            })
-                            .collect(),
-                    }),
-                })),
-                denotation: "",
-            }),
+            r#type: Some(float_tensor_type(dims)),
             doc_string: "",
+        }
+    }
+
+    fn float_tensor_type(dims: Vec<DimensionValue<'static>>) -> TypeProto<'static> {
+        let dim = dims
+            .into_iter()
+            .map(|value| Dimension {
+                value: Some(value),
+                denotation: "",
+            })
+            .collect();
+        TypeProto {
+            value: Some(TypeValue::Tensor(TypeProtoTensor {
+                elem_type: 1,
+                shape: Some(TensorShapeProto { dim }),
+            })),
+            denotation: "",
         }
     }
 
