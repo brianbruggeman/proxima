@@ -152,6 +152,7 @@ extern "C" __global__ void __launch_bounds__(256, 2) omega_cuda_reduce_r3_ax0_1_
     const long long weight_row = u.operand_base[0] + grouped_expert * u.gather_element_stride[0] + load_feature * u.reduction_total;
     __shared__ __align__(16) __half weight_q[64][40];
     __shared__ __align__(16) __half act_high[128][40];
+    __shared__ __align__(16) __half act_low[128][40];
     __shared__ float weight_scale[64][2];
     float acc0[4] = {0.0f, 0.0f, 0.0f, 0.0f};
     float acc1[4] = {0.0f, 0.0f, 0.0f, 0.0f};
@@ -243,23 +244,29 @@ extern "C" __global__ void __launch_bounds__(256, 2) omega_cuda_reduce_r3_ax0_1_
         }
         {
         __align__(16) __half2 high_pairs[4];
+        __align__(16) __half2 low_pairs[4];
         #pragma unroll
         for (int pair = 0; pair < 4; pair++) {
             __half high_a = __float2half_rn(act_values0[2 * pair]);
             __half high_b = __float2half_rn(act_values0[2 * pair + 1]);
             high_pairs[pair] = __halves2half2(high_a, high_b);
+            low_pairs[pair] = __halves2half2(__float2half_rn(act_values0[2 * pair] - __half2float(high_a)), __float2half_rn(act_values0[2 * pair + 1] - __half2float(high_b)));
         }
         *(uint4 *)&act_high[load_row + 0][load_segment] = *(const uint4 *)high_pairs;
+        *(uint4 *)&act_low[load_row + 0][load_segment] = *(const uint4 *)low_pairs;
         }
         {
         __align__(16) __half2 high_pairs[4];
+        __align__(16) __half2 low_pairs[4];
         #pragma unroll
         for (int pair = 0; pair < 4; pair++) {
             __half high_a = __float2half_rn(act_values1[2 * pair]);
             __half high_b = __float2half_rn(act_values1[2 * pair + 1]);
             high_pairs[pair] = __halves2half2(high_a, high_b);
+            low_pairs[pair] = __halves2half2(__float2half_rn(act_values1[2 * pair] - __half2float(high_a)), __float2half_rn(act_values1[2 * pair + 1] - __half2float(high_b)));
         }
         *(uint4 *)&act_high[load_row + 64][load_segment] = *(const uint4 *)high_pairs;
+        *(uint4 *)&act_low[load_row + 64][load_segment] = *(const uint4 *)low_pairs;
         }
         __syncthreads();
         if (stage_first + 32 < u.reduction_total) {
@@ -323,34 +330,42 @@ extern "C" __global__ void __launch_bounds__(256, 2) omega_cuda_reduce_r3_ax0_1_
                 if (0 + warp_token * 64 + 0 < tile_count) {
                     const int token_row = warp_token * 64 + 0 + group;
                     mma_m16n8k8(scratch0, a_low, a_high, *(const unsigned int *)&act_high[token_row][0 + quad * 2]);
+                    mma_m16n8k8(scratch0, a_low, a_high, *(const unsigned int *)&act_low[token_row][0 + quad * 2]);
                 }
                 if (0 + warp_token * 64 + 8 < tile_count) {
                     const int token_row = warp_token * 64 + 8 + group;
                     mma_m16n8k8(scratch1, a_low, a_high, *(const unsigned int *)&act_high[token_row][0 + quad * 2]);
+                    mma_m16n8k8(scratch1, a_low, a_high, *(const unsigned int *)&act_low[token_row][0 + quad * 2]);
                 }
                 if (0 + warp_token * 64 + 16 < tile_count) {
                     const int token_row = warp_token * 64 + 16 + group;
                     mma_m16n8k8(scratch2, a_low, a_high, *(const unsigned int *)&act_high[token_row][0 + quad * 2]);
+                    mma_m16n8k8(scratch2, a_low, a_high, *(const unsigned int *)&act_low[token_row][0 + quad * 2]);
                 }
                 if (0 + warp_token * 64 + 24 < tile_count) {
                     const int token_row = warp_token * 64 + 24 + group;
                     mma_m16n8k8(scratch3, a_low, a_high, *(const unsigned int *)&act_high[token_row][0 + quad * 2]);
+                    mma_m16n8k8(scratch3, a_low, a_high, *(const unsigned int *)&act_low[token_row][0 + quad * 2]);
                 }
                 if (0 + warp_token * 64 + 32 < tile_count) {
                     const int token_row = warp_token * 64 + 32 + group;
                     mma_m16n8k8(scratch4, a_low, a_high, *(const unsigned int *)&act_high[token_row][0 + quad * 2]);
+                    mma_m16n8k8(scratch4, a_low, a_high, *(const unsigned int *)&act_low[token_row][0 + quad * 2]);
                 }
                 if (0 + warp_token * 64 + 40 < tile_count) {
                     const int token_row = warp_token * 64 + 40 + group;
                     mma_m16n8k8(scratch5, a_low, a_high, *(const unsigned int *)&act_high[token_row][0 + quad * 2]);
+                    mma_m16n8k8(scratch5, a_low, a_high, *(const unsigned int *)&act_low[token_row][0 + quad * 2]);
                 }
                 if (0 + warp_token * 64 + 48 < tile_count) {
                     const int token_row = warp_token * 64 + 48 + group;
                     mma_m16n8k8(scratch6, a_low, a_high, *(const unsigned int *)&act_high[token_row][0 + quad * 2]);
+                    mma_m16n8k8(scratch6, a_low, a_high, *(const unsigned int *)&act_low[token_row][0 + quad * 2]);
                 }
                 if (0 + warp_token * 64 + 56 < tile_count) {
                     const int token_row = warp_token * 64 + 56 + group;
                     mma_m16n8k8(scratch7, a_low, a_high, *(const unsigned int *)&act_high[token_row][0 + quad * 2]);
+                    mma_m16n8k8(scratch7, a_low, a_high, *(const unsigned int *)&act_low[token_row][0 + quad * 2]);
                 }
             }
             {
@@ -359,34 +374,42 @@ extern "C" __global__ void __launch_bounds__(256, 2) omega_cuda_reduce_r3_ax0_1_
                 if (0 + warp_token * 64 + 0 < tile_count) {
                     const int token_row = warp_token * 64 + 0 + group;
                     mma_m16n8k8(scratch0, a_low, a_high, *(const unsigned int *)&act_high[token_row][8 + quad * 2]);
+                    mma_m16n8k8(scratch0, a_low, a_high, *(const unsigned int *)&act_low[token_row][8 + quad * 2]);
                 }
                 if (0 + warp_token * 64 + 8 < tile_count) {
                     const int token_row = warp_token * 64 + 8 + group;
                     mma_m16n8k8(scratch1, a_low, a_high, *(const unsigned int *)&act_high[token_row][8 + quad * 2]);
+                    mma_m16n8k8(scratch1, a_low, a_high, *(const unsigned int *)&act_low[token_row][8 + quad * 2]);
                 }
                 if (0 + warp_token * 64 + 16 < tile_count) {
                     const int token_row = warp_token * 64 + 16 + group;
                     mma_m16n8k8(scratch2, a_low, a_high, *(const unsigned int *)&act_high[token_row][8 + quad * 2]);
+                    mma_m16n8k8(scratch2, a_low, a_high, *(const unsigned int *)&act_low[token_row][8 + quad * 2]);
                 }
                 if (0 + warp_token * 64 + 24 < tile_count) {
                     const int token_row = warp_token * 64 + 24 + group;
                     mma_m16n8k8(scratch3, a_low, a_high, *(const unsigned int *)&act_high[token_row][8 + quad * 2]);
+                    mma_m16n8k8(scratch3, a_low, a_high, *(const unsigned int *)&act_low[token_row][8 + quad * 2]);
                 }
                 if (0 + warp_token * 64 + 32 < tile_count) {
                     const int token_row = warp_token * 64 + 32 + group;
                     mma_m16n8k8(scratch4, a_low, a_high, *(const unsigned int *)&act_high[token_row][8 + quad * 2]);
+                    mma_m16n8k8(scratch4, a_low, a_high, *(const unsigned int *)&act_low[token_row][8 + quad * 2]);
                 }
                 if (0 + warp_token * 64 + 40 < tile_count) {
                     const int token_row = warp_token * 64 + 40 + group;
                     mma_m16n8k8(scratch5, a_low, a_high, *(const unsigned int *)&act_high[token_row][8 + quad * 2]);
+                    mma_m16n8k8(scratch5, a_low, a_high, *(const unsigned int *)&act_low[token_row][8 + quad * 2]);
                 }
                 if (0 + warp_token * 64 + 48 < tile_count) {
                     const int token_row = warp_token * 64 + 48 + group;
                     mma_m16n8k8(scratch6, a_low, a_high, *(const unsigned int *)&act_high[token_row][8 + quad * 2]);
+                    mma_m16n8k8(scratch6, a_low, a_high, *(const unsigned int *)&act_low[token_row][8 + quad * 2]);
                 }
                 if (0 + warp_token * 64 + 56 < tile_count) {
                     const int token_row = warp_token * 64 + 56 + group;
                     mma_m16n8k8(scratch7, a_low, a_high, *(const unsigned int *)&act_high[token_row][8 + quad * 2]);
+                    mma_m16n8k8(scratch7, a_low, a_high, *(const unsigned int *)&act_low[token_row][8 + quad * 2]);
                 }
             }
             const float scale_low = weight_scale[warp_feature * 16 + group][0];
@@ -455,34 +478,42 @@ extern "C" __global__ void __launch_bounds__(256, 2) omega_cuda_reduce_r3_ax0_1_
                 if (0 + warp_token * 64 + 0 < tile_count) {
                     const int token_row = warp_token * 64 + 0 + group;
                     mma_m16n8k8(scratch0, a_low, a_high, *(const unsigned int *)&act_high[token_row][16 + quad * 2]);
+                    mma_m16n8k8(scratch0, a_low, a_high, *(const unsigned int *)&act_low[token_row][16 + quad * 2]);
                 }
                 if (0 + warp_token * 64 + 8 < tile_count) {
                     const int token_row = warp_token * 64 + 8 + group;
                     mma_m16n8k8(scratch1, a_low, a_high, *(const unsigned int *)&act_high[token_row][16 + quad * 2]);
+                    mma_m16n8k8(scratch1, a_low, a_high, *(const unsigned int *)&act_low[token_row][16 + quad * 2]);
                 }
                 if (0 + warp_token * 64 + 16 < tile_count) {
                     const int token_row = warp_token * 64 + 16 + group;
                     mma_m16n8k8(scratch2, a_low, a_high, *(const unsigned int *)&act_high[token_row][16 + quad * 2]);
+                    mma_m16n8k8(scratch2, a_low, a_high, *(const unsigned int *)&act_low[token_row][16 + quad * 2]);
                 }
                 if (0 + warp_token * 64 + 24 < tile_count) {
                     const int token_row = warp_token * 64 + 24 + group;
                     mma_m16n8k8(scratch3, a_low, a_high, *(const unsigned int *)&act_high[token_row][16 + quad * 2]);
+                    mma_m16n8k8(scratch3, a_low, a_high, *(const unsigned int *)&act_low[token_row][16 + quad * 2]);
                 }
                 if (0 + warp_token * 64 + 32 < tile_count) {
                     const int token_row = warp_token * 64 + 32 + group;
                     mma_m16n8k8(scratch4, a_low, a_high, *(const unsigned int *)&act_high[token_row][16 + quad * 2]);
+                    mma_m16n8k8(scratch4, a_low, a_high, *(const unsigned int *)&act_low[token_row][16 + quad * 2]);
                 }
                 if (0 + warp_token * 64 + 40 < tile_count) {
                     const int token_row = warp_token * 64 + 40 + group;
                     mma_m16n8k8(scratch5, a_low, a_high, *(const unsigned int *)&act_high[token_row][16 + quad * 2]);
+                    mma_m16n8k8(scratch5, a_low, a_high, *(const unsigned int *)&act_low[token_row][16 + quad * 2]);
                 }
                 if (0 + warp_token * 64 + 48 < tile_count) {
                     const int token_row = warp_token * 64 + 48 + group;
                     mma_m16n8k8(scratch6, a_low, a_high, *(const unsigned int *)&act_high[token_row][16 + quad * 2]);
+                    mma_m16n8k8(scratch6, a_low, a_high, *(const unsigned int *)&act_low[token_row][16 + quad * 2]);
                 }
                 if (0 + warp_token * 64 + 56 < tile_count) {
                     const int token_row = warp_token * 64 + 56 + group;
                     mma_m16n8k8(scratch7, a_low, a_high, *(const unsigned int *)&act_high[token_row][16 + quad * 2]);
+                    mma_m16n8k8(scratch7, a_low, a_high, *(const unsigned int *)&act_low[token_row][16 + quad * 2]);
                 }
             }
             {
@@ -491,34 +522,42 @@ extern "C" __global__ void __launch_bounds__(256, 2) omega_cuda_reduce_r3_ax0_1_
                 if (0 + warp_token * 64 + 0 < tile_count) {
                     const int token_row = warp_token * 64 + 0 + group;
                     mma_m16n8k8(scratch0, a_low, a_high, *(const unsigned int *)&act_high[token_row][24 + quad * 2]);
+                    mma_m16n8k8(scratch0, a_low, a_high, *(const unsigned int *)&act_low[token_row][24 + quad * 2]);
                 }
                 if (0 + warp_token * 64 + 8 < tile_count) {
                     const int token_row = warp_token * 64 + 8 + group;
                     mma_m16n8k8(scratch1, a_low, a_high, *(const unsigned int *)&act_high[token_row][24 + quad * 2]);
+                    mma_m16n8k8(scratch1, a_low, a_high, *(const unsigned int *)&act_low[token_row][24 + quad * 2]);
                 }
                 if (0 + warp_token * 64 + 16 < tile_count) {
                     const int token_row = warp_token * 64 + 16 + group;
                     mma_m16n8k8(scratch2, a_low, a_high, *(const unsigned int *)&act_high[token_row][24 + quad * 2]);
+                    mma_m16n8k8(scratch2, a_low, a_high, *(const unsigned int *)&act_low[token_row][24 + quad * 2]);
                 }
                 if (0 + warp_token * 64 + 24 < tile_count) {
                     const int token_row = warp_token * 64 + 24 + group;
                     mma_m16n8k8(scratch3, a_low, a_high, *(const unsigned int *)&act_high[token_row][24 + quad * 2]);
+                    mma_m16n8k8(scratch3, a_low, a_high, *(const unsigned int *)&act_low[token_row][24 + quad * 2]);
                 }
                 if (0 + warp_token * 64 + 32 < tile_count) {
                     const int token_row = warp_token * 64 + 32 + group;
                     mma_m16n8k8(scratch4, a_low, a_high, *(const unsigned int *)&act_high[token_row][24 + quad * 2]);
+                    mma_m16n8k8(scratch4, a_low, a_high, *(const unsigned int *)&act_low[token_row][24 + quad * 2]);
                 }
                 if (0 + warp_token * 64 + 40 < tile_count) {
                     const int token_row = warp_token * 64 + 40 + group;
                     mma_m16n8k8(scratch5, a_low, a_high, *(const unsigned int *)&act_high[token_row][24 + quad * 2]);
+                    mma_m16n8k8(scratch5, a_low, a_high, *(const unsigned int *)&act_low[token_row][24 + quad * 2]);
                 }
                 if (0 + warp_token * 64 + 48 < tile_count) {
                     const int token_row = warp_token * 64 + 48 + group;
                     mma_m16n8k8(scratch6, a_low, a_high, *(const unsigned int *)&act_high[token_row][24 + quad * 2]);
+                    mma_m16n8k8(scratch6, a_low, a_high, *(const unsigned int *)&act_low[token_row][24 + quad * 2]);
                 }
                 if (0 + warp_token * 64 + 56 < tile_count) {
                     const int token_row = warp_token * 64 + 56 + group;
                     mma_m16n8k8(scratch7, a_low, a_high, *(const unsigned int *)&act_high[token_row][24 + quad * 2]);
+                    mma_m16n8k8(scratch7, a_low, a_high, *(const unsigned int *)&act_low[token_row][24 + quad * 2]);
                 }
             }
             const float scale_low = weight_scale[warp_feature * 16 + group][1];

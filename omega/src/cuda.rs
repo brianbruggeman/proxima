@@ -6890,7 +6890,8 @@ mod tests {
     }
 
     #[test]
-    fn a_stored_mma_operand_weight_gemm_rounds_the_activation_once_only_under_input_rounding() {
+    fn a_stored_mma_operand_weight_gemm_rounds_the_activation_once_under_either_rounding_permission()
+     {
         let bound = dense_expert_free_op(128, 512, 200);
         let codec = Target::CUDA
             .mma_operand_codec()
@@ -6912,17 +6913,18 @@ mod tests {
         assert!(single(
             NumericPolicy::llama_relaxed().with_input_rounding(true)
         ));
-        assert!(!single(
+        assert!(single(
             NumericPolicy::llama_relaxed().with_activation_quantization(true)
         ));
         assert!(!single(NumericPolicy::llama_relaxed()));
     }
 
     #[test]
-    fn every_mma_staging_rounds_the_activation_once_exactly_when_input_rounding_is_admitted() {
+    fn input_rounding_rounds_an_mma_activation_once_only_for_a_weight_in_the_operand_format() {
         let grant = executes(&Target::CUDA);
         let base = dense_expert_free_op(128, 512, 200);
-        let (mut planned, mut by_rounding, mut by_quantization) = (0usize, 0usize, 0usize);
+        let operand = Target::CUDA.mma_operand_codec();
+        let (mut planned, mut single_rounded, mut single_quantized) = (0usize, 0usize, 0usize);
         for format in Codec::ALL {
             let bound = reading_packed(base.clone(), base.operands()[0].0, format);
             let quantized = bound.operand_formats().collect::<Vec<_>>();
@@ -6941,19 +6943,21 @@ mod tests {
                 continue;
             };
             planned += 1;
-            by_rounding += usize::from(rounded.single_activation);
+            assert_eq!(
+                rounded.single_activation,
+                Some(format) == operand,
+                "{format:?} splits the activation unless it is the operand format"
+            );
+            single_rounded += usize::from(rounded.single_activation);
             if let Some(plan) = plan_under(quantization) {
-                by_quantization += usize::from(plan.single_activation);
+                single_quantized += usize::from(plan.single_activation);
             }
         }
         assert!(planned >= 10, "mma plans checked: {planned}");
+        assert_eq!(single_rounded, 1, "only the operand format rounds once");
         assert_eq!(
-            by_rounding, planned,
-            "input rounding rounds the activation for every staging"
-        );
-        assert_eq!(
-            by_quantization, 0,
-            "activation quantization alone never rounds an mma activation to the plan layout"
+            single_quantized, planned,
+            "activation quantization rounds every mma activation once"
         );
     }
 
