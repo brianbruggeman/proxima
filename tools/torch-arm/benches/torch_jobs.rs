@@ -43,6 +43,7 @@
 use std::fmt::Display;
 use std::hint::black_box;
 use std::path::{Path, PathBuf};
+use std::sync::Once;
 use std::time::{Duration, Instant};
 
 use bytemuck::Pod;
@@ -75,6 +76,9 @@ const CONTRACTION_SHAPES: [(&str, usize, usize, usize); 3] = [
 ];
 const WEIGHT_LENGTHS: [(&str, usize); 2] = [("24_elems", 24), ("4Mi_elems", 4 << 20)];
 const ARANGE_LIMIT: usize = 12;
+const ADD_LEN: usize = 4;
+const ADD_LABEL: &str = "add_4";
+static INTEROP_ONCE: Once = Once::new();
 
 // the workload of `proxima-autograd/benches/train_step_lane.rs`
 const IN_DIM: usize = 28 * 28;
@@ -104,6 +108,8 @@ fn cpu_config() -> RuntimeConfig {
 
 fn one_thread() {
     tch::set_num_threads(1);
+    // libtorch rejects a second interop-pool resize once work has run
+    INTEROP_ONCE.call_once(|| tch::set_num_interop_threads(1));
 }
 
 fn centered(index: usize) -> i32 {
@@ -304,11 +310,38 @@ fn bench_contraction_shape(
     });
 }
 
+// the elementwise add of `omega/examples/omega_hello_tensor.rs`, four elements per operand
+fn bench_add(group: &mut BenchmarkGroup<'_, WallTime>, dtype: DType) {
+    let left = values(ADD_LEN);
+    let right: Vec<_> = left.iter().rev().copied().collect();
+    let mut program = Program::new(dtype);
+    let lhs = program.input("a", &[ADD_LEN]);
+    let rhs = program.input("b", &[ADD_LEN]);
+    let sum = program.elementwise(ScalarOp::Add, vec![(lhs, identity(1)), (rhs, identity(1))]);
+    let named = [("a", block(&left)), ("b", block(&right))];
+    let (mut plan, _) = plan_named_with_config(&cpu_config(), &program.ops, &[], &named, &[sum])
+        .expect("add plans on the cpu engine");
+    let torch_left = Tensor::from_slice(&left);
+    let torch_right = Tensor::from_slice(&right);
+    let want = tensor_values(&(&torch_left + &torch_right));
+    let got = execute_plan_named(&mut plan, &named).expect("omega add executes");
+    assert_eq!(got.shape(), [ADD_LEN as u64], "omega output shape");
+    assert_close(ADD_LABEL, got.root(), &want, KERNEL_TOLERANCE_INVERSE);
+    group.bench_function(BenchmarkId::new("proxima", ADD_LABEL), |bencher| {
+        bencher
+            .iter(|| black_box(execute_plan_named(&mut plan, &named).expect("omega add executes")));
+    });
+    group.bench_function(BenchmarkId::new("torch", ADD_LABEL), |bencher| {
+        bencher.iter(|| black_box(&torch_left + &torch_right));
+    });
+}
+
 fn bench_tensor_math(criterion: &mut Criterion) {
     one_thread();
     let dir = tempfile::tempdir().expect("tempdir");
     let dtype = float_dtype(dir.path());
     let mut group = criterion.benchmark_group("torch_jobs/tensor_math");
+    bench_add(&mut group, dtype);
     for (label, rows, inner, columns) in CONTRACTION_SHAPES {
         bench_contraction_shape(&mut group, dtype, label, (rows, inner, columns));
     }
