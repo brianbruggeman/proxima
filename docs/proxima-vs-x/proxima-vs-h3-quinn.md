@@ -87,6 +87,8 @@ Source: `FixedOk` (`examples/sugar_composition.rs:36-134`). Run: `cargo run --ex
 
 The registry form, without the builder, is the bench server: it registers `H3NativeListenProtocol` in a `ListenRegistry` and attaches the handler to a `ListenerSpec` (`H3NativeListenProtocol`, `examples/bench_server_h3.rs:12-62`). Run: `cargo run --release --example bench_server_h3 --features http3,tracing-init,http-prime-deps -- 127.0.0.1:8094` (the manifest's list, `bench_server_h3`, `./Cargo.toml:1873-1878`). The example's own header says `--features scheduler` (`examples/bench_server_h3.rs:6`), and `grep -nE '^scheduler *=' Cargo.toml` finds no such feature.
 
+Microbench: none in the tree yet. The h3 listener benches (`h3_tail_scaling`, `h3_tail_multi_conn`, `h3_runtime_swap`) time proxima only (`benches/http/h3_tail_scaling.rs:12`). A bench must time one h3 request answered by the native listener and by an `h3` plus `h3-quinn` server with the same fixed response.
+
 ### 2. An HTTP/3 client
 
 h3: open a request on a `SendRequest`, finish the send side, read the response. The connection driver runs on its own task:
@@ -134,6 +136,16 @@ Source: `Client::from_value` (`tests/e2e/native_upstream_socket.rs:362-374`). Ru
 
 The lower-level client is `H3NativeUpstream`, a `SendPipe` (`H3NativeUpstream::with_client_config`, `tests/e2e/native_upstream_socket.rs:182-196`). It needs a rustls client config that offers ALPN `h3` (`alpn_protocols`, `tests/e2e/native_upstream_socket.rs:115`) and, in that test, a prime worker to run on.
 
+Microbench:
+
+| arm (proxima / incumbent) | what both arms time | proxima | incumbent | ratio | date | machine | commit | runs |
+|---|---|---|---|---|---|---|---|---|
+| `native_warm` (`benches/h3_native_vs_quinn.rs:104`) / `quinn_warm` (`benches/h3_native_vs_quinn.rs:105`); `H3NativeUpstream` against quinn `Http3Upstream` | one h3 request on a reused connection, mean per call | 402.4 µs | 689.9 µs | 0.58 (lower is better) | 2026-12-03 | i7-9700K 8 cores, Linux 7.3.5-zen1 | 930bb0fcb18 | n=6 warm calls, mean (min 349.9 µs, max 507.0 µs native; 546.3 µs, 971.7 µs quinn) |
+| `native_cold` (`benches/h3_native_vs_quinn.rs:106`) / `quinn_cold` (`benches/h3_native_vs_quinn.rs:107`) | one h3 request on a fresh upstream per call, mean; the bench says COLD is not a verdict (`benches/h3_native_vs_quinn.rs:127`) | 5275.1 µs | 6856.6 µs | 0.77 (lower is better) | 2026-12-03 | i7-9700K 8 cores, Linux 7.3.5-zen1 | 930bb0fcb18 | n=50 cold calls |
+| `h3_upstream_proxima/call` (`benches/bench_h3_upstream.rs:230`) / `h3_upstream_parity/call` (`benches/bench_h3_upstream.rs:303`); the incumbent arm is the `h3` plus `h3-quinn` crates called directly | one h3 call over quinn, both arms on quinn | 43.2 µs | 44.16 µs | 0.98 (lower is better) | 2026-12-03 | i7-9700K 8 cores, Linux 7.3.5-zen1 | 930bb0fcb18 | 100 criterion samples |
+
+Quinn is the transport for the incumbent arms; the native arm replaces quinn too, so the warm and cold rows time the whole client stack, not the h3 layer alone.
+
 ### 3. The incumbent client against a proxima server
 
 If you keep `h3` + `h3-quinn` on the client side, they talk to the proxima server as they would to any HTTP/3 server. This is proxima's own interop test, and it also shows the `h3-quinn` glue the registry copy leaves out:
@@ -180,6 +192,8 @@ If you keep `h3` + `h3-quinn` on the client side, they talk to the proxima serve
 ```
 
 Source: `Listener::builder` (`tests/e2e/listener_h3_native.rs:222-259`). Run: `cargo test -p proxima-lib --test e2e --features http3-quinn-compat listener_builder_h3_serves_a_real_h3_client`. The file is gated on feature `http3` (`tests/e2e/listener_h3_native.rs:25`); the client half needs `quinn`, `h3` and `h3-quinn`, which are optional dependencies (`h3`, `./Cargo.toml:384`; `h3-quinn`, `./Cargo.toml:386`) pulled by `http3-quinn-compat` (`http3-quinn-compat`, `./Cargo.toml:980`).
+
+Microbench: none in the tree yet. A bench must time one request from an `h3` plus `h3-quinn` client to the proxima native listener and to an incumbent server, same fixed response; the client arms in `h3_native_vs_quinn` dial their own upstream, not a proxima listener from the incumbent client.
 
 ### What proxima adds and lacks for these jobs
 
