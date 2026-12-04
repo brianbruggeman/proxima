@@ -462,6 +462,28 @@ mod tests {
     }
 
     #[test]
+    fn entry_never_fires_before_its_deadline_tick_at_any_level() {
+        for step in [1_u64, 7, 255, 256, 300] {
+            for deadline in [1_u64, 255, 256, 257, 1000, 65_535, 65_536, 70_000] {
+                let (mut wheel, _clock, fire_count) = fresh();
+                wheel.register(deadline, waker_for(&fire_count));
+                let mut now = 0_u64;
+                while now + step < deadline {
+                    now += step;
+                    wheel.advance(now);
+                    assert_eq!(
+                        fire_count.load(Ordering::Acquire),
+                        0,
+                        "fired early at tick {now} for deadline {deadline} (step {step})"
+                    );
+                }
+                wheel.advance(deadline);
+                assert_eq!(fire_count.load(Ordering::Acquire), 1, "deadline {deadline}");
+            }
+        }
+    }
+
+    #[test]
     fn cancel_before_fire_prevents_wake() {
         let (mut wheel, _clock, fire_count) = fresh();
         let key = wheel.register(20, waker_for(&fire_count));
