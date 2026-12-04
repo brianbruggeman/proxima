@@ -18,6 +18,40 @@ use std::path::Path as FsPath;
 
 use proxima_tensor::cpu;
 
+/// `cpu::width_tile_counters` and its siblings exist only on aarch64 with the tensor `instrument` feature; elsewhere the census reads zeros, as `bge_eval.rs` does.
+#[cfg(target_arch = "aarch64")]
+fn width_tile_counters() -> (u64, u64, u64) {
+    cpu::width_tile_counters()
+}
+#[cfg(not(target_arch = "aarch64"))]
+fn width_tile_counters() -> (u64, u64, u64) {
+    (0, 0, 0)
+}
+#[cfg(target_arch = "aarch64")]
+fn neon_tile_counters() -> (u64, u64, u64) {
+    cpu::neon_tile_counters()
+}
+#[cfg(not(target_arch = "aarch64"))]
+fn neon_tile_counters() -> (u64, u64, u64) {
+    (0, 0, 0)
+}
+#[cfg(target_arch = "aarch64")]
+fn width_tile_row_remainder_invocations() -> u64 {
+    cpu::width_tile_row_remainder_invocations()
+}
+#[cfg(not(target_arch = "aarch64"))]
+fn width_tile_row_remainder_invocations() -> u64 {
+    0
+}
+#[cfg(target_arch = "aarch64")]
+fn width_tile_row_remainder_elements() -> u64 {
+    cpu::width_tile_row_remainder_elements()
+}
+#[cfg(not(target_arch = "aarch64"))]
+fn width_tile_row_remainder_elements() -> u64 {
+    0
+}
+
 const MODEL_PATH_ENV: &str = "BGE_MODEL_PATH";
 const SEQUENCE_LENGTH: usize = 128;
 const WARMUP_CALLS: usize = 3;
@@ -155,10 +189,10 @@ fn census_one_batch(graph: &proxima_onnx::messages::GraphProto<'_>, batch: u64) 
     proxima_tensor::instrument::reset_reduce_gemm_path();
     proxima_tensor::instrument::reset_width_tile_decline();
     let (width_gate_before, width_invocations_before, width_fallback_before) =
-        cpu::width_tile_counters();
-    let (neon_gate_before, neon_invocations_before, _) = cpu::neon_tile_counters();
-    let row_remainder_invocations_before = cpu::width_tile_row_remainder_invocations();
-    let row_remainder_elements_before = cpu::width_tile_row_remainder_elements();
+        width_tile_counters();
+    let (neon_gate_before, neon_invocations_before, _) = neon_tile_counters();
+    let row_remainder_invocations_before = width_tile_row_remainder_invocations();
+    let row_remainder_elements_before = width_tile_row_remainder_elements();
 
     for _ in 0..MEASURED_CALLS {
         run_one(&lowered, output, &rows);
@@ -177,10 +211,10 @@ fn census_one_batch(graph: &proxima_onnx::messages::GraphProto<'_>, batch: u64) 
     let total_gemm = dot_fast_calls + width_fast_calls + conv_tile_calls + generic_calls;
 
     let (width_gate_after, width_invocations_after, width_fallback_after) =
-        cpu::width_tile_counters();
-    let (neon_gate_after, neon_invocations_after, _) = cpu::neon_tile_counters();
-    let row_remainder_invocations_after = cpu::width_tile_row_remainder_invocations();
-    let row_remainder_elements_after = cpu::width_tile_row_remainder_elements();
+        width_tile_counters();
+    let (neon_gate_after, neon_invocations_after, _) = neon_tile_counters();
+    let row_remainder_invocations_after = width_tile_row_remainder_invocations();
+    let row_remainder_elements_after = width_tile_row_remainder_elements();
 
     let width_gate_delta = width_gate_after - width_gate_before;
     let width_invocations_delta = width_invocations_after - width_invocations_before;
