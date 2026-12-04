@@ -41,7 +41,7 @@ let input = ((input / 255) - 0.1307) / 0.3081;
 let output = model.forward(input);
 ```
 
-Source: `NdArray` (`scripts/burn_reference/src/bin/mnist_bench.rs:89,98-99`) and `from_floats` (`scripts/burn_reference/src/bin/mnist_bench.rs:119-122`). Run, from `scripts/burn_reference`: `cargo run --release --bin mnist_bench -- 1000 5` (arguments `mnist_bench.rs:91-92`). That crate's burn dependencies are machine-local path dependencies (`scripts/burn_reference/Cargo.toml:19,28`), and the model and dataset paths come from `PROXIMA_MNIST_ONNX` and `PROXIMA_MNIST_DIR`, so export them first (see Run it).
+Source: `NdArray` (`scripts/burn_reference/src/bin/mnist_bench.rs:89,98-99`) and `from_floats` (`scripts/burn_reference/src/bin/mnist_bench.rs:119-122`). Run, from `scripts/burn_reference`: `cargo run --release --bin mnist_bench -- 1000 5` (arguments `mnist_bench.rs:91-92`). That crate's burn dependencies are git dependencies pinned to one burn revision, fetched by cargo (`scripts/burn_reference/Cargo.toml:17,26`), and the model and dataset paths come from `PROXIMA_MNIST_ONNX` and `PROXIMA_MNIST_DIR`, so export them first (see Run it).
 
 proxima: the same ONNX file is parsed, lowered to `Op`, and evaluated by the `proxima-tensor` CPU evaluator. The backend is not a type parameter.
 
@@ -67,7 +67,7 @@ What omega and proxima add or lack for this job:
 
 - Adds: no `Tensor<B, D>` type to thread through your code. A program is a `Vec<Op>` (`proxima-autograd/src/lib.rs:3`, `omega/README.md:35`), so the backend is a `RuntimeConfig` field (`omega/README.md:10`), not a generic parameter.
 - Lacks: burn's typed tensors. Burn's tensor type is `Tensor<B, const D: usize, K = Float>` (`burn@993e212d/crates/burn-tensor/src/tensor/api/base.rs:73`), so backend and rank are in the type; a `Vec<Op>` carries its shape as data, `Extent` in `Op::Input` (`omega/examples/omega_hello_tensor.rs:21-25`).
-- Caveat: this proxima arm is the CPU evaluator, not an omega GPU lowering, and burn's arm is single-threaded NdArray (`scripts/burn_reference/Cargo.toml:19`). It is a surface comparison, not a speed claim; the page's Measured table holds the numbers.
+- Caveat: this proxima arm is the CPU evaluator, not an omega GPU lowering, and burn's arm is single-threaded NdArray (`scripts/burn_reference/Cargo.toml:17`). It is a surface comparison, not a speed claim; the page's Measured table holds the numbers.
 
 ### Train with autodiff
 
@@ -122,8 +122,8 @@ cd <repo root>/scripts/burn_reference
 
 - Arguments are image count (default 1000) and round count (default 5), `mnist_bench.rs:91-92`. It prints an `accuracy=` line, per-round lines and a `SUMMARY` line on stderr (`:129`, `:151`, `:166`).
 - The crate has its own `[workspace]` (`scripts/burn_reference/Cargo.toml:1`) and is in the root `exclude` (`./Cargo.toml:68-76`). It declares no `[[bin]]` or `required-features`; the default feature is `embedded-model` (`scripts/burn_reference/Cargo.toml:11-12`).
-- Its burn and burn-import dependencies are path deps on a burn checkout beside this repo (`scripts/burn_reference/Cargo.toml:19,28`), and the model and dataset locations come from `PROXIMA_MNIST_ONNX` and `PROXIMA_MNIST_DIR` (`MODEL_ENV` and `DATASET_ENV` in `mnist_bench.rs:29-30`, `MODEL_ENV` in `scripts/burn_reference/build.rs:5`). Export both before running; the binary panics when either is unset.
-- It builds NdArray with `default-features = false` (`scripts/burn_reference/Cargo.toml:19`).
+- Its burn and burn-import dependencies are git deps pinned to one burn revision that cargo fetches (`scripts/burn_reference/Cargo.toml:17,26`), and the model and dataset locations come from `PROXIMA_MNIST_ONNX` and `PROXIMA_MNIST_DIR` (`MODEL_ENV` and `DATASET_ENV` in `mnist_bench.rs:29-30`, `MODEL_ENV` in `scripts/burn_reference/build.rs:5`). Export both before running; the binary panics when either is unset.
+- It builds NdArray with `default-features = false` (`scripts/burn_reference/Cargo.toml:17`).
 
 Proxima arm (CPU, same `mnist.onnx` and idx files), command from `proxima-onnx/benches/mnist_f32_lane.rs:21`, `[[bench]]` at `proxima-onnx/Cargo.toml:92-95` with `required-features = ["mnist-f32-bench"]`, feature at `:23`:
 
@@ -138,7 +138,7 @@ scripts/guard-run.sh 900 -- cargo bench -p proxima-onnx --bench mnist_f32_lane -
 
 | missing comparison | artifact that closes it |
 |---|---|
-| portable harness paths | the model and dataset paths come from `PROXIMA_MNIST_ONNX` and `PROXIMA_MNIST_DIR` in both arms (`mnist_f32_lane.rs:32-37`, `mnist_bench.rs:29-30`, `scripts/burn_reference/build.rs:5`), but the burn crates are path dependencies on a checkout beside this repo (`scripts/burn_reference/Cargo.toml:19,28`) with no environment or config override |
+| portable harness paths | the model and dataset paths come from `PROXIMA_MNIST_ONNX` and `PROXIMA_MNIST_DIR` in both arms (`mnist_f32_lane.rs:32-37`, `mnist_bench.rs:29-30`, `scripts/burn_reference/build.rs:5`), and the burn crates are git dependencies pinned by revision (`scripts/burn_reference/Cargo.toml:17,26`), so no sibling checkout is needed |
 | training, same workload | a burn arm configured to 784-128-10, 8,000 examples, batch 32, 4 epochs, built by editing `burn@993e212d/examples/mnist/src/model.rs` and `training.rs`, reporting the three numbers of `docs/omega/03-train.md:89-91` (first-epoch mean loss, last-epoch mean loss, test accuracy) |
 | burn at its default features | `scripts/burn_reference` disables rayon and SIMD (`mnist_bench.rs:10-17`); an arm with burn-ndarray's defaults (`std`, `simd`, `multi-threads`) is not in the tree |
 | omega GPU vs burn wgpu or cuda | no arm exists on either side; both existing arms are CPU |

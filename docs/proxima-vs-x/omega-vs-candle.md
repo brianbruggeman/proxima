@@ -4,7 +4,7 @@ Counterpart of `candle-core` 0.9.1: a Rust tensor library with an eager `Tensor`
 
 ## Answer table
 
-Incumbent: `candle-core` 0.9.1, the cargo registry copy (version at `candle-core-0.9.1/Cargo.toml:15` in that copy). Paths in the right column are relative to that directory. The only other candle in this tree is `candle-core` 0.9.2, resolved in `scripts/burn_reference/Cargo.lock:734-735` through burn-import's default features (`scripts/burn_reference/Cargo.toml:22-27`, comment); that copy is not in the registry here.
+Incumbent: `candle-core` 0.9.1, the cargo registry copy (version at `candle-core-0.9.1/Cargo.toml:15` in that copy). Paths in the right column are relative to that directory. The only other candle in this tree is `candle-core` 0.9.2, resolved in `scripts/burn_reference/Cargo.lock:734-735` through burn-import's default features (`scripts/burn_reference/Cargo.toml:20-25`, comment); that copy is not in the registry here.
 
 | question | omega / proxima | candle-core 0.9.1 |
 |---|---|---|
@@ -169,7 +169,7 @@ No head-to-head arm exists: a search of the tree (excluding `.wt/`, `.claude/` a
 
 ## Run it
 
-Nothing to run: `candle-core` is not a dependency of any workspace crate. It enters only through the excluded `scripts/burn_reference` crate as a transitive dependency of `burn-import`'s default `safetensors` feature (`scripts/burn_reference/Cargo.toml:22-23`), which that crate turns off (`:28`). When an arm exists, model and GPU runs go through `scripts/guard-run.sh <seconds> -- <command>`.
+Nothing to run: `candle-core` is not a dependency of any workspace crate. It enters only through the excluded `scripts/burn_reference` crate as a transitive dependency of `burn-import`'s default `safetensors` feature (`scripts/burn_reference/Cargo.toml:20-21`), which that crate turns off (`:26`). When an arm exists, model and GPU runs go through `scripts/guard-run.sh <seconds> -- <command>`.
 
 ## Gaps
 
