@@ -22,11 +22,11 @@ use std::path::Path as FsPath;
 use proxima_tensor::cpu;
 
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-fn set_accelerate_gemm_enabled(enabled: bool) {
+fn use_accelerate(enabled: bool) {
     cpu::set_accelerate_gemm_enabled(enabled);
 }
 #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
-fn set_accelerate_gemm_enabled(_enabled: bool) {}
+fn use_accelerate(_enabled: bool) {}
 
 #[cfg(target_arch = "aarch64")]
 fn width_tile_counters() -> (u64, u64, u64) {
@@ -162,7 +162,7 @@ fn time_cell(
     rows: &[Vec<i64>],
     accelerate: bool,
 ) -> Vec<f64> {
-    set_accelerate_gemm_enabled(accelerate);
+    use_accelerate(accelerate);
     for _ in 0..WARMUP_CALLS {
         run_one(lowered, output, rows);
     }
@@ -172,7 +172,7 @@ fn time_cell(
         run_one(lowered, output, rows);
         times_ms.push(start.elapsed().as_secs_f64() * 1000.0);
     }
-    set_accelerate_gemm_enabled(false);
+    use_accelerate(false);
     times_ms
 }
 
