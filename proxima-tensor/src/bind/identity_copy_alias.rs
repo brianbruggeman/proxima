@@ -8,7 +8,15 @@ use super::*;
 /// extents, same iteration order), so any reader's own layout/lookup keeps
 /// working unchanged once redirected at the source.
 fn is_canonical_layout(layout: &Layout, extents: &[u64]) -> bool {
-    layout.base == 0 && layout.strides.as_slice() == row_major_strides(extents).as_slice()
+    let canonical = row_major_strides(extents);
+    layout.base == 0
+        && layout.strides.len() == canonical.len()
+        && layout
+            .strides
+            .iter()
+            .zip(&canonical)
+            .zip(extents)
+            .all(|((stride, expected), extent)| *extent == 1 || stride == expected)
 }
 
 /// `true` when `bound` is a pure-copy identity: one [`BoundOpKind::Elementwise`]
@@ -272,5 +280,37 @@ mod tests {
             NodeId(10),
             "the consumer keeps reading the identity node, not its source"
         );
+    }
+
+    fn viewed_identity(extents: [u64; 2], strides: [i64; 2]) -> BoundOp {
+        let mut bound = identity_op(10, 1);
+        bound.extents = extents.to_vec();
+        if let BoundOpKind::Elementwise { operands, .. } = &mut bound.kind {
+            operands[0].1 = Layout {
+                base: 0,
+                strides: strides.into_iter().collect(),
+            };
+        }
+        bound
+    }
+
+    #[test]
+    fn identity_read_through_a_virtual_unit_axis_is_folded() -> Result<(), String> {
+        let built = alloc::vec![viewed_identity([1, 4], [0, 1]), consumer_op(20, 10, 99)];
+
+        let rewritten = apply_identity_copy_alias(built, &[NodeId(20)], &[]);
+
+        assert_eq!(rewritten.len(), 1, "the unsqueeze copy dispatch is dropped");
+        Ok(())
+    }
+
+    #[test]
+    fn identity_read_with_a_wrong_stride_on_a_real_axis_is_kept() -> Result<(), String> {
+        let built = alloc::vec![viewed_identity([1, 4], [0, 2]), consumer_op(20, 10, 99)];
+
+        let rewritten = apply_identity_copy_alias(built, &[NodeId(20)], &[]);
+
+        assert_eq!(rewritten.len(), 2, "a strided real axis is a real copy");
+        Ok(())
     }
 }

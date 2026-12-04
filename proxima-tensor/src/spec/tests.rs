@@ -9641,9 +9641,17 @@ fn fused_qkv_reduce_adds_one_dispatch_per_layer_relative_to_the_baseline() {
          to the baseline -- q's, k's, and v's three independent reduces collapsing into one \
          fused reduce"
     );
+    // the alias pass folds the q extract (an identity read at stride 6144 on its extent-1 axis)
+    // once per layer; the layer count is the reduce delta over the two removed per layer
+    let layers = (baseline_reduce_total - fused_reduce_total) / 2;
+    let folded_copies = if cfg!(feature = "identity-copy-alias") {
+        layers
+    } else {
+        0
+    };
     assert_eq!(
         fused_total - baseline_total,
-        34,
+        34 - folded_copies,
         "fused_qkv_reduce must ADD exactly one dispatch per layer (32 layers -> +32) plus the \
          two one-time Op::Constant shape hints built once for the whole program (+2), 34 \
          total -- 3 reduces removed, 1 fused reduce added, 3 shape-constant extracts added \
