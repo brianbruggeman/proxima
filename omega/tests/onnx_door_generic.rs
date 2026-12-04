@@ -3,7 +3,7 @@
 //! `execute_plan_named` calls on CPU and Metal. Top-1 is scored over the first 1000 images of the MNIST
 //! `t10k` split.
 
-#![cfg(feature = "onnx-door")]
+#![cfg(feature = "cpu")]
 
 use std::env;
 use std::fs;

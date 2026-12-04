@@ -1,10 +1,10 @@
-//! The two-layer MLP the door tests share, built as `proxima_onnx` message
-//! structs and encoded with `write_model_proto`, so a door parses real wire
+//! The two-layer MLP the model tests share, built as `proxima_onnx` message
+//! structs and encoded with `write_model_proto`, so the shared path parses real wire
 //! bytes.
 
-use std::collections::BTreeMap;
+// each test binary that mounts this file reads a subset of it
+#![allow(dead_code)]
 
-use omega::door::DoorBatch;
 use proxima_onnx::messages::{
     AttributeProto, Dimension, DimensionValue, GraphProto, ModelProto, NodeProto, TensorProto,
     TensorShapeProto, TypeProto, TypeProtoTensor, TypeValue, ValueInfoProto,
@@ -13,7 +13,7 @@ use proxima_onnx::write_model_proto;
 
 pub const MLP_INPUT: [f32; 6] = [1.0, 0.5, -1.0, 0.0, 2.0, 1.0];
 
-fn float_bytes(values: &[f32]) -> Vec<u8> {
+pub fn float_bytes(values: &[f32]) -> Vec<u8> {
     values
         .iter()
         .flat_map(|value| value.to_le_bytes())
@@ -23,6 +23,13 @@ fn float_bytes(values: &[f32]) -> Vec<u8> {
 pub fn fixed(extent: i64) -> Dimension<'static> {
     Dimension {
         value: Some(DimensionValue::Value(extent)),
+        denotation: "",
+    }
+}
+
+pub fn symbolic(name: &'static str) -> Dimension<'static> {
+    Dimension {
+        value: Some(DimensionValue::Param(name)),
         denotation: "",
     }
 }
@@ -106,9 +113,17 @@ pub fn two_layer_mlp_bytes() -> Vec<u8> {
     })
 }
 
-pub fn mlp_batch() -> DoorBatch {
-    DoorBatch {
-        pins: BTreeMap::new(),
-        inputs: vec![("x".to_owned(), MLP_INPUT.to_vec())],
+pub fn untyped_output(name: &'static str) -> ValueInfoProto<'static> {
+    ValueInfoProto {
+        name,
+        ..ValueInfoProto::default()
     }
+}
+
+pub fn encode(graph: GraphProto<'_>) -> Vec<u8> {
+    write_model_proto(&ModelProto {
+        ir_version: 8,
+        graph: Some(graph),
+        ..ModelProto::default()
+    })
 }

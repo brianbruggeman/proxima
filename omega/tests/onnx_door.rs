@@ -5,12 +5,12 @@
 //! Models are built as `proxima_onnx` message structs and encoded with `write_model_proto`, so the
 //! shared path parses real wire bytes.
 
-#![cfg(feature = "onnx-door")]
+#![cfg(feature = "cpu")]
 // every expect below runs against a model this file builds itself; a failure
 // there IS the test failing, not a case to recover.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-#[path = "support/mlp.rs"]
+#[path = "door_support/mod.rs"]
 mod mlp;
 #[path = "support/shared_path.rs"]
 mod shared_path;

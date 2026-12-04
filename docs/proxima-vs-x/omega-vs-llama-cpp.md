@@ -446,7 +446,7 @@ to llama's `-ngl 0` (`kv_scoreboard.rs:2077-2083`, test `:6556-6562`), and use
 the `bench_local` child.
 
 Packed matvec table. `packed_matvec_timing` has an `[[example]]` entry in
-`omega/Cargo.toml` that requires only `cpu` (`omega/Cargo.toml:577-578`); the
+`omega/Cargo.toml` that requires only `cpu` (`omega/Cargo.toml:562-564`); the
 doc header (`omega/examples/packed_matvec_timing.rs:11`) gives the CUDA feature set, and the kernel-only CUDA column
 needs `cuda-driver` and `instrument` (`:17-19`):
 

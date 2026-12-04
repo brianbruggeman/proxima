@@ -1,6 +1,6 @@
 # bge-small fixtures
 
-Real-model fixtures of the ONNX door (`proxima-tensor/specs/onnx-door/SPEC.md`, requirement R6).
+Real-model fixtures for the shared ONNX path (`omega/tests/onnx_bge_parity.rs`; `proxima-tensor/specs/onnx-door/SPEC.md`, requirement R6).
 
 ## the model
 

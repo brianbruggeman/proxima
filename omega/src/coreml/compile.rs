@@ -82,11 +82,9 @@ impl Compiled {
 /// The edge that runs `xcrun coremlcompiler compile` and caches by content.
 ///
 /// It consumes the [`MilPackage`] that [`proxima_mil::writer::MilWriter`]
-/// produced and is what the door's Verify stage calls once the `coreml-lane`
-/// feature is on. The cache key is [`package_sha256`], so a changed program
-/// recompiles and an unchanged one spawns nothing; compose it directly when
-/// you hold a package and want the `.mlmodelc`, or through the door when you
-/// hold a model file.
+/// produced, once the `coreml-lane` feature is on. The cache key is
+/// [`package_sha256`], so a changed program recompiles and an unchanged one
+/// spawns nothing; call it on the package `write_lowered` returns.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Compiler {
     tool: PathBuf,
@@ -167,7 +165,7 @@ impl Compiler {
 }
 
 /// `$HOME/.cache/proxima/coreml-lane`, where compiled models are kept unless
-/// the door's `model_cache_dir` names another directory.
+/// the caller names another directory.
 ///
 /// # Errors
 ///

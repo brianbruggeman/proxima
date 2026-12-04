@@ -5,18 +5,17 @@
 //! with the vendored Apple protos, and the operator sequence below was derived
 //! from the lowered program before the writer existed.
 
-#![cfg(feature = "mil-writer")]
 // fixtures are hand-built to succeed; an expect failure here IS the test failing.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-// the shared door fixture serves several binaries and this one reads only the MLP bytes.
-#[allow(dead_code)]
-mod door_support;
+// the shared fixture serves several binaries and this one reads only the MLP bytes.
+#[path = "door_support/mod.rs"]
+mod mlp;
 // the helper module serves two binaries and each uses part of it.
 #[allow(dead_code)]
 mod mil_support;
 
-use door_support::two_layer_mlp_bytes;
+use mlp::two_layer_mlp_bytes;
 use half::f16;
 use mil_support::{operator_sequence, protoc_decode};
 use proxima_mil::sized::{OPSET, SPECIFICATION_VERSION};

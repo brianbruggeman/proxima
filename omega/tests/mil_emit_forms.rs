@@ -4,7 +4,6 @@
 //! head-merging `reshape`), each decoded by `protoc` and counted from the
 //! decoded operations.
 
-#![cfg(feature = "mil-writer")]
 // fixtures are hand-built to succeed; an expect failure here IS the test failing.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
@@ -16,9 +15,11 @@ mod bge;
 #[allow(dead_code)]
 mod mil_support;
 
+use std::collections::BTreeMap;
+
 use mil_support::{operator_sequence, protoc_decode};
-use omega::door::{Pins, Reader};
-use omega::onnx_door::OnnxReader;
+use proxima_onnx::lower::lower_graph_pinned;
+use proxima_onnx::pipe::parse_complete;
 use proxima_mil::weights::SourceDType;
 use proxima_mil::writer::{MilError, MilPackage, MilRequest, MilWriter, WeightView};
 use proxima_numeric::DType;
@@ -119,15 +120,11 @@ fn mil_emit_integer_identity_over_a_float_operand_is_a_cast_not_an_identity() {
 
 #[test]
 fn mil_emit_bge_small_pinned_batch1_seq16_has_96_matmul_39_gather_and_12_head_merges() {
-    let pins = Pins::from([
-        ("batch_size".to_owned(), 1),
-        ("sequence_length".to_owned(), 16),
-    ]);
-    let reader = OnnxReader::new();
+    let pins = BTreeMap::from([("batch_size", 1), ("sequence_length", 16)]);
     let bytes = bge::read_model().expect("the bge-small model is cached");
-    let parsed = reader.parse(&bytes).expect("the model parses");
-    let validated = reader.validate(parsed, &pins).expect("the pins validate");
-    let lowered = reader.lower(&validated, &pins).expect("the model lowers");
+    let model = parse_complete(&bytes).expect("the model parses");
+    let graph = model.graph.as_ref().expect("the model has a graph");
+    let lowered = lower_graph_pinned(graph, &pins).expect("the model lowers");
     let encoded: Vec<(String, Vec<u8>)> = lowered
         .initializers
         .iter()

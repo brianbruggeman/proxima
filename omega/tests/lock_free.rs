@@ -1,49 +1,14 @@
-//! The MIL lane holds no lock: `proxima-mil` names no lock type and no Apple
-//! framework, and the door that owns the plan cache is not `Sync`,
-//! the single-writer cache that the Core ML handle will live beside.
+//! The MIL lane holds no lock: `proxima-mil` names no lock type and no Apple framework.
 
-#![cfg(all(feature = "onnx-door", feature = "mil-writer"))]
 // fixtures read this repository's own files; a failed read IS the test failing.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::fs;
-use std::marker::PhantomData;
 use std::path::Path;
-
-use omega::door::{Door, MilSink};
-use omega::onnx_door::OnnxReader;
 
 const MIL_ROOT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../proxima-mil");
 const LOCK_NAMES: [&str; 4] = ["Mutex", "RwLock", "parking_lot", "spin"];
 const FRAMEWORK_NAME: &str = "objc2";
-
-struct Probe<Subject>(PhantomData<Subject>);
-
-trait WhenSync {
-    fn is_sync(&self) -> bool;
-}
-
-impl<Subject: Sync> WhenSync for Probe<Subject> {
-    fn is_sync(&self) -> bool {
-        true
-    }
-}
-
-trait Otherwise {
-    fn is_sync(&self) -> bool;
-}
-
-impl<Subject> Otherwise for &Probe<Subject> {
-    fn is_sync(&self) -> bool {
-        false
-    }
-}
-
-macro_rules! is_sync {
-    ($subject:ty) => {
-        (&Probe::<$subject>(PhantomData)).is_sync()
-    };
-}
 
 fn rust_files(directory: &Path) -> Vec<String> {
     fs::read_dir(directory)
@@ -99,12 +64,6 @@ fn lock_free_counter_control_counts_a_lock_name() {
         0
     );
     assert_eq!(occurrences("use parking_lot::RwLock;", &LOCK_NAMES), 2);
-}
-
-#[test]
-fn lock_free_door_is_not_sync_single_writer_plan_cache() {
-    assert!(is_sync!(u64), "the probe must report a Sync type as Sync");
-    assert!(!is_sync!(Door<OnnxReader, MilSink>));
 }
 
 #[test]

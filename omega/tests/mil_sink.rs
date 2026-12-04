@@ -1,20 +1,21 @@
-//! `MilSink` is the door's writing half over `MilWriter`: emit refuses what MIL
-//! has no form for, package is `MilWriter`'s own bytes, and each refusal names
-//! the node or file it is about.
+//! The writing half over a lowered program, as the plain functions `proxima_mil::writer` exports:
+//! `emit_lowered` refuses what MIL has no form for, `package_lowered` is `MilWriter`'s own bytes, and
+//! each refusal names the node or file it is about.
 
-#![cfg(feature = "mil-writer")]
 // fixtures are hand-built to succeed; an expect failure here IS the test failing.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-// the shared door fixture serves several binaries and this one reads only the MLP bytes.
-#[allow(dead_code)]
-mod door_support;
+// the shared fixture serves several binaries and this one reads only the MLP bytes.
+#[path = "door_support/mod.rs"]
+mod mlp;
 
-use door_support::two_layer_mlp_bytes;
-use omega::door::{MilSink, Writer};
+use mlp::two_layer_mlp_bytes;
 use proxima_mil::census::Refusal;
 use proxima_mil::weights::SourceDType;
-use proxima_mil::writer::{MilError, MilPackage, MilRequest, MilWriter, WeightView};
+use proxima_mil::writer::{
+    MilError, MilPackage, MilRequest, MilWriter, WeightView, emit_lowered, package_lowered,
+    verify_package,
+};
 use proxima_numeric::DType;
 use proxima_onnx::lower::lower_graph;
 use proxima_onnx::pipe::parse_complete;
@@ -27,6 +28,27 @@ fn lowered_mlp() -> Lowered {
     let model = parse_complete(&bytes).expect("the mlp parses");
     let graph = model.graph.expect("the mlp carries a graph");
     lower_graph(&graph).expect("the mlp lowers")
+}
+
+fn little_endian(lowered: &Lowered) -> Vec<Vec<u8>> {
+    lowered
+        .initializers
+        .iter()
+        .map(|(_, values)| values.iter().flat_map(|value| value.to_le_bytes()).collect())
+        .collect()
+}
+
+fn views<'a>(lowered: &'a Lowered, encoded: &'a [Vec<u8>]) -> Vec<WeightView<'a>> {
+    lowered
+        .initializers
+        .iter()
+        .zip(encoded)
+        .map(|((name, _), bytes)| WeightView {
+            name,
+            dtype: SourceDType::Float32,
+            bytes,
+        })
+        .collect()
 }
 
 fn input(extent: Extent) -> Op {
@@ -63,33 +85,15 @@ fn program_of(program: Vec<Op>, outputs: Vec<(String, NodeId)>) -> Lowered {
 }
 
 fn error_of<T>(result: Result<T, MilError>) -> MilError {
-    result.err().expect("the sink must refuse this program")
+    result.err().expect("the writer must refuse this program")
 }
 
 #[test]
-fn mil_sink_package_equals_the_bytes_of_calling_the_writer_directly() {
+fn mil_lowered_package_equals_the_bytes_of_calling_the_writer_directly() {
     let lowered = lowered_mlp();
     let shapes = infer(&lowered.program, &[]).expect("the mlp has shapes");
-    let encoded: Vec<Vec<u8>> = lowered
-        .initializers
-        .iter()
-        .map(|(_, values)| {
-            values
-                .iter()
-                .flat_map(|value| value.to_le_bytes())
-                .collect()
-        })
-        .collect();
-    let weights: Vec<WeightView<'_>> = lowered
-        .initializers
-        .iter()
-        .zip(&encoded)
-        .map(|((name, _), bytes)| WeightView {
-            name,
-            dtype: SourceDType::Float32,
-            bytes,
-        })
-        .collect();
+    let encoded = little_endian(&lowered);
+    let weights = views(&lowered, &encoded);
     let request = MilRequest {
         program: &lowered.program,
         shapes: &shapes,
@@ -100,45 +104,44 @@ fn mil_sink_package_equals_the_bytes_of_calling_the_writer_directly() {
         .write(&request)
         .expect("the writer emits the mlp");
 
-    let emitted = MilSink.emit(&lowered).expect("the sink emits the mlp");
-    let through_sink = MilSink
-        .package(&lowered, emitted)
-        .expect("the sink packages the mlp");
+    let shapes = emit_lowered(&lowered).expect("the mlp emits");
+    let through_functions =
+        package_lowered(&lowered, &shapes, &weights).expect("the mlp packages");
 
-    assert_eq!(through_sink, direct);
+    assert_eq!(through_functions, direct);
 }
 
 #[test]
-fn mil_sink_emit_without_a_declared_output_is_no_output() {
+fn mil_lowered_emit_without_a_declared_output_is_no_output() {
     let lowered = program_of(vec![input(Extent::Static(2))], Vec::new());
 
-    let error = error_of(MilSink.emit(&lowered));
+    let error = error_of(emit_lowered(&lowered));
 
     assert_eq!(error, MilError::NoOutput);
 }
 
 #[test]
-fn mil_sink_emit_names_an_output_that_is_not_the_final_node() {
+fn mil_lowered_emit_names_an_output_that_is_not_the_final_node() {
     let program = vec![
         input(Extent::Static(2)),
         scan(ScalarOp::Add, ReduceInit::Zero),
     ];
     let lowered = program_of(program, vec![("y".to_owned(), NodeId(0))]);
 
-    let error = error_of(MilSink.emit(&lowered));
+    let error = error_of(emit_lowered(&lowered));
 
     assert_eq!(error, MilError::OutputNotFinal { node: NodeId(0) });
 }
 
 #[test]
-fn mil_sink_emit_refuses_a_scan_body_mil_has_no_operator_for() {
+fn mil_lowered_emit_refuses_a_scan_body_mil_has_no_operator_for() {
     let program = vec![
         input(Extent::Static(2)),
         scan(ScalarOp::Maximum, ReduceInit::NegativeInfinity),
     ];
     let lowered = program_of(program, vec![("y".to_owned(), NodeId(1))]);
 
-    let error = error_of(MilSink.emit(&lowered));
+    let error = error_of(emit_lowered(&lowered));
 
     let MilError::NoMilForm { offenders } = error else {
         panic!("expected a typed refusal, got {error:?}");
@@ -153,29 +156,27 @@ fn mil_sink_emit_refuses_a_scan_body_mil_has_no_operator_for() {
 }
 
 #[test]
-fn mil_sink_emit_reports_a_program_whose_shapes_cannot_resolve() {
+fn mil_lowered_emit_reports_a_program_whose_shapes_cannot_resolve() {
     let lowered = program_of(
         vec![input(Extent::Symbolic(0))],
         vec![("y".to_owned(), NodeId(0))],
     );
 
-    let error = error_of(MilSink.emit(&lowered));
+    let error = error_of(emit_lowered(&lowered));
 
     assert!(matches!(error, MilError::Shape(_)), "{error:?}");
 }
 
 #[test]
-fn mil_sink_package_reports_a_form_the_writer_does_not_emit() {
+fn mil_lowered_package_reports_a_form_the_writer_does_not_emit() {
     let program = vec![
         input(Extent::Static(2)),
         scan(ScalarOp::Add, ReduceInit::Zero),
     ];
     let lowered = program_of(program, vec![("y".to_owned(), NodeId(1))]);
-    let emitted = MilSink
-        .emit(&lowered)
-        .expect("the census maps a cumulative sum");
+    let shapes = emit_lowered(&lowered).expect("the census maps a cumulative sum");
 
-    let error = error_of(MilSink.package(&lowered, emitted));
+    let error = error_of(package_lowered(&lowered, &shapes, &[]));
 
     assert!(
         matches!(
@@ -190,19 +191,19 @@ fn mil_sink_package_reports_a_form_the_writer_does_not_emit() {
 }
 
 #[test]
-fn mil_sink_verify_accepts_a_written_package_and_names_an_empty_file() {
+fn mil_lowered_verify_accepts_a_written_package_and_names_an_empty_file() {
     let lowered = lowered_mlp();
-    let emitted = MilSink.emit(&lowered).expect("the sink emits the mlp");
-    let package = MilSink
-        .package(&lowered, emitted)
-        .expect("the sink packages the mlp");
+    let shapes = emit_lowered(&lowered).expect("the mlp emits");
+    let encoded = little_endian(&lowered);
+    let weights = views(&lowered, &encoded);
+    let package = package_lowered(&lowered, &shapes, &weights).expect("the mlp packages");
     let emptied = MilPackage {
         weights: Vec::new(),
         ..package.clone()
     };
 
-    let accepted = MilSink.verify(&package);
-    let refused = error_of(MilSink.verify(&emptied));
+    let accepted = verify_package(&package);
+    let refused = error_of(verify_package(&emptied));
 
     assert_eq!(accepted, Ok(()));
     assert_eq!(

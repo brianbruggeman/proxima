@@ -2,7 +2,7 @@
 //! through the shared path (`parse_complete`, `lower_graph_pinned_decoded`, `plan_named`, `execute_plan_named`).
 //! The model is 133 MB and is never vendored; the repository holds its first 4096 bytes and its sha256.
 
-#![cfg(feature = "onnx-door")]
+#![cfg(feature = "cpu")]
 
 #[path = "support/bge.rs"]
 mod bge;

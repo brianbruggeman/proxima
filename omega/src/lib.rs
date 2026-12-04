@@ -92,8 +92,6 @@ pub use derived_quantize::ActivationRefusal;
 pub mod cuda_kernel_cache;
 #[cfg(feature = "cuda-driver")]
 pub mod cuda_ptx_store;
-#[cfg(feature = "door")]
-pub mod door;
 #[cfg(feature = "alloc")]
 pub mod encode_render;
 #[cfg(feature = "alloc")]
@@ -145,8 +143,6 @@ mod leaf_golden_cases_tests;
 mod cpu_bind_differential;
 #[cfg(feature = "alloc")]
 pub mod msl;
-#[cfg(feature = "onnx-door")]
-pub mod onnx_door;
 #[cfg(feature = "alloc")]
 pub mod render;
 pub mod sized;

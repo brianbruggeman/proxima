@@ -4,7 +4,6 @@
 //! programs built from the algebra's own constructors and on the real bge-small
 //! and mnist checkpoints.
 
-#![cfg(feature = "mil-writer")]
 // fixtures are hand-built to succeed; an expect failure here IS the test failing.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
@@ -13,12 +12,13 @@
 #[path = "support/bge.rs"]
 mod bge;
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::PathBuf;
 
-use anyhow::{Context, Result, ensure};
-use omega::door::{Pins, Reader};
-use omega::onnx_door::OnnxReader;
+use anyhow::{Context, Result, anyhow, ensure};
+use proxima_onnx::lower::lower_graph_pinned;
+use proxima_onnx::pipe::parse_complete;
 use proxima_mil::census::{MilCensus, MilForm, Refusal, SCALAR_OPS, census, scalar_form};
 use proxima_tensor::{AxisTerm, Extent, IndexMap, Keep, NodeId, Op, Reduce, ReduceInit, ScalarOp, affine, append, projection};
 use proxima_numeric::{DType};
@@ -470,19 +470,17 @@ fn mil_census_empty_program_is_nodes_0_mapped_0_refused_0() -> Result<()> {
     Ok(())
 }
 
-fn lower_pinned(bytes: &[u8], pins: &Pins) -> Result<Vec<Op>> {
-    let reader = OnnxReader::new();
-    let parsed = reader.parse(bytes)?;
-    let validated = reader.validate(parsed, pins)?;
-    Ok(reader.lower(&validated, pins)?.program)
+fn lower_pinned(bytes: &[u8], pins: &BTreeMap<&str, u64>) -> Result<Vec<Op>> {
+    let model = parse_complete(bytes).map_err(|error| anyhow!("parse: {error}"))?;
+    let graph = model.graph.as_ref().context("the model has a graph")?;
+    Ok(lower_graph_pinned(graph, pins)
+        .map_err(|error| anyhow!("lower: {error}"))?
+        .program)
 }
 
 #[test]
 fn mil_census_bge_small_pinned_batch1_seq16_refused_0() -> Result<()> {
-    let pins = Pins::from([
-        ("batch_size".to_owned(), 1),
-        ("sequence_length".to_owned(), 16),
-    ]);
+    let pins = BTreeMap::from([("batch_size", 1), ("sequence_length", 16)]);
     let program = lower_pinned(&bge::read_model()?, &pins)?;
 
     let result = census(&program, &[])?;
@@ -511,7 +509,7 @@ fn mil_census_bge_small_pinned_batch1_seq16_refused_0() -> Result<()> {
 fn mil_census_mnist_mapped_plus_refused_equals_nodes() -> Result<()> {
     let model = std::env::var(MNIST_MODEL_ENV).unwrap_or_default();
     let bytes = fs::read(&model).with_context(|| format!("read {model:?} (set {MNIST_MODEL_ENV})"))?;
-    let program = lower_pinned(&bytes, &Pins::new())?;
+    let program = lower_pinned(&bytes, &BTreeMap::new())?;
 
     let result = census(&program, &[])?;
 

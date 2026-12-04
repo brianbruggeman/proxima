@@ -449,21 +449,8 @@ test-support = ["std"]
 # `GroupedGateUp` regression (docs/discipline.md ROW 543-545) came from.
 # Default-off: no default-path caller.
 metal-moe-mul-mat-id = ["metal"]
-# the door (`door`): one pipe over parse, validate, lower, emit, package, verify, plan, execute,
-# generic over the format. default-off so a build that never reads a model format compiles no door.
-door = [
-    "std",
-    "cpu",
-    "dep:proxima-telemetry",
-    "proxima-telemetry/std",
-    "proxima-telemetry/emit",
-]
-# the ONNX door (`onnx_door`): the door instantiated with the ONNX reader.
-onnx-door = ["door", "dep:proxima-onnx", "dep:sha2", "dep:bon"]
-# the MIL writer lane (`proxima-mil`): the sans-IO census, encoder and package assembler the door's Emit and Package stages plug in.
-mil-writer = ["door", "dep:proxima-mil"]
 # the Core ML edge (`coreml`): compiles the written package with `xcrun coremlcompiler` and caches the result by package sha256; macOS only.
-coreml-lane = ["mil-writer", "dep:sha2"]
+coreml-lane = ["std", "dep:proxima-mil", "dep:sha2"]
 # the training seam (`crate::train`): graphs built by `proxima-autograd`
 # (differentiate_wanted + Adam/AdamW) planned and executed through the same
 # plan/execute pair as inference, with the parameter/optimizer state owned
@@ -506,7 +493,6 @@ sha2 = { workspace = true, optional = true }
 proxima-tensor = { version = "0.1.0", path = "../proxima-tensor", default-features = false, features = ["alloc"] }
 const_format = { version = "0.2.36", default-features = false }
 bon = { workspace = true, optional = true, features = ["experimental-overwritable"] }
-proxima-onnx = { version = "0.1.0", path = "../proxima-onnx", features = ["std"], optional = true }
 proxima-mil = { version = "0.1.0", path = "../proxima-mil", features = ["std"], optional = true }
 proxima-core = { workspace = true, features = ["alloc"] }
 arc-swap.workspace = true
@@ -743,14 +729,6 @@ name = "real_forward_emit_probe"
 required-features = ["alloc"]
 
 [[example]]
-name = "door_walkthrough"
-required-features = ["onnx-door", "mil-writer"]
-
-[[example]]
-name = "onnx_door_walkthrough"
-required-features = ["onnx-door"]
-
-[[example]]
 name = "record_attn_goldens"
 required-features = ["test-support"]
 
@@ -777,6 +755,7 @@ naga = { version = "30.0.1", features = ["wgsl-in"] }
 proxima = { workspace = true, features = ["test-support", "test-support-tokio"] }
 proxima-autograd = { path = "../proxima-autograd", version = "0.1.0" }
 proxima-gguf = { path = "../proxima-gguf", version = "0.1.0", features = ["std", "test-support"] }
+proxima-mil = { path = "../proxima-mil", features = ["std"] }
 proxima-onnx = { path = "../proxima-onnx", version = "0.1.0" }
 proxima-safetensors = { path = "../proxima-safetensors", version = "0.1.0" }
 proxima-telemetry = { workspace = true, features = ["alloc", "scoped-counters"] }
@@ -790,6 +769,7 @@ proxima-tensor = { path = "../proxima-tensor", version = "0.1.0", features = ["c
 proxima-test = { path = "../proxima-test", version = "0.1.0", features = ["alloc-count"] }
 rayon.workspace = true
 rustix.workspace = true
+sha2.workspace = true
 temp-env.workspace = true
 tempfile.workspace = true
 toml.workspace = true
