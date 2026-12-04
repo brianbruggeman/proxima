@@ -61,6 +61,7 @@ pub mod encode_rule;
 pub mod error;
 pub mod float_layout;
 pub mod float_layout_codec;
+mod layout_exactness;
 pub mod flow_match;
 pub mod schedule;
 pub mod fit_scalar;

@@ -1,4 +1,4 @@
-use crate::float_layout::FloatLayout;
+use crate::float_layout::{FloatLayout, SignEncoding};
 use crate::format::NumericFormat;
 
 /// Element encoding carried by a tensor operation.
@@ -132,6 +132,22 @@ impl DType {
         }
     }
 
+    /// Whether every value of `self` is a value of `target`, so converting loses nothing: derived
+    /// from the layouts by [`FloatLayout::represents_exactly`], with `Bool` taken as the one-bit
+    /// unsigned integer it stores. A pair that is not exact needs its values checked one by one.
+    #[must_use]
+    pub const fn represents_exactly(self, target: Self) -> bool {
+        self.exactness_layout()
+            .represents_exactly(&target.exactness_layout())
+    }
+
+    const fn exactness_layout(self) -> FloatLayout {
+        match self {
+            Self::Layout(layout) => layout,
+            Self::Bool => FloatLayout::integer(1, SignEncoding::Absent),
+        }
+    }
+
     /// The `NumericFormat` that describes the same elements: a layout is its `Scalar`, `Bool` is
     /// the two-level ladder [`NumericFormat::Bool`]. Total, so a caller migrates by calling
     /// this once at the boundary.
@@ -192,7 +208,7 @@ impl<'de> serde::Deserialize<'de> for DType {
 
 #[cfg(all(test, feature = "config"))]
 mod tests {
-    use crate::float_layout::{FloatLayout, SignEncoding, Specials};
+    use crate::float_layout::{FloatLayout, NAMED_LAYOUTS, SignEncoding, Specials};
 
     use super::DType;
 
@@ -293,6 +309,54 @@ mod tests {
             assert!(!dtype.is_float());
             assert_eq!(dtype.is_signed_integer(), signed);
         }
+    }
+
+    #[test]
+    fn bool_is_exact_exactly_where_a_one_bit_unsigned_integer_is() -> Result<(), serde_json::Error>
+    {
+        let boolean: DType = serde_json::from_str("\"bool\"")?;
+        let byte: DType = serde_json::from_str("\"int8\"")?;
+        let bit = FloatLayout::integer(1, SignEncoding::Absent);
+        let mut compared = 0usize;
+
+        for (layout, name) in NAMED_LAYOUTS {
+            compared += 1;
+            let dtype = DType::Layout(layout);
+            assert_eq!(
+                boolean.represents_exactly(dtype),
+                bit.represents_exactly(&layout),
+                "bool into {name}"
+            );
+            assert_eq!(
+                dtype.represents_exactly(boolean),
+                layout.represents_exactly(&bit),
+                "{name} into bool"
+            );
+        }
+
+        assert_eq!(compared, NAMED_LAYOUTS.len());
+        assert!(boolean.represents_exactly(boolean));
+        assert!(boolean.represents_exactly(byte));
+        assert!(!byte.represents_exactly(boolean));
+        Ok(())
+    }
+
+    #[test]
+    fn dtype_exactness_is_the_layout_exactness_for_every_named_pair() {
+        let mut compared = 0usize;
+
+        for (source, _) in NAMED_LAYOUTS {
+            for (target, name) in NAMED_LAYOUTS {
+                compared += 1;
+                assert_eq!(
+                    DType::Layout(source).represents_exactly(DType::Layout(target)),
+                    source.represents_exactly(&target),
+                    "{source:?} into {name}"
+                );
+            }
+        }
+
+        assert_eq!(compared, NAMED_LAYOUTS.len() * NAMED_LAYOUTS.len());
     }
 
     #[test]
