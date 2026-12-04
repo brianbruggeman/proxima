@@ -43,16 +43,18 @@ Option (a): a dense token-level automaton, one mask row per state, lowered from 
 - [845](cards/845.md) zero-allocation decode step (needs 841, 842, 843)
 - [844](cards/844.md) settings, determinism, replay, llama.cpp oracle (844.1 needs 840; the rest need 841, 842)
 
-## Outside this set
+## Owned elsewhere
 
-- omega/src/render/block.rs:1268-1276; omega/src/bind_plan.rs:212-217: `reads_format` probes only Msl, so WGSL or CUDA admission can pass a format the dialect refuses.
-- proxima-model-interop/src/generate/decode.rs:440-453: unconstrained `ignore_eos` copies the row per step in `logits_without_suppressed`.
-- docs/omega/08-the-ir.md:97,117: cites `bind_plan.rs:212,220` (file has :214,:222) and `elementwise.rs:26` (is :27); `doc_citations` does not hold them.
-- proxima-model-interop/src/generate/program_cache.rs:83,95; proxima-tensor/src/spec/primitives.rs:943-1007: placed logits buffer and `greedy_argmax` assume binary32.
-- proxima-model-interop/src/generate/greedy_device.rs:93: `suppress_ids` floor is `f32::MIN.next_up()`, hand-picked and binary32-only.
-- omega/src/wgpu_driver.rs:874-875 against :891: doc comment says "v1 has no gather" but the body calls `push_gather_uniforms`.
-- omega/src/door/stage.rs:17-98; omega/src/door/mod.rs:107-180: `DoorStage` hand-builds the chain `AndThen` (`proxima-primitives/src/pipe/primitives.rs:202-219`) already is.
-- omega/src/door/reader.rs:30-71; omega/src/door/writer.rs:13-65: `Reader`, `Writer`, `NoSink` re-spell Pipe.
-- omega/src/door/mod.rs:74-81; omega/src/door/stage.rs:192-203: inputs carried as f32 and every tensor wrapped `QuantizedBlock::Float32`, picking the format in code.
-- omega/src/onnx_door/config.rs:31-65,107-185: `DoorConfig` String fields and a spelled default `precision`.
-- proxima-tokenizer/src/sized.rs:1-20: hand-typed constants, no build step or sizing TOML (principle 12); same in `proxima-gguf/src/sized.rs`.
+Each bullet names its lane; the lines live in `specs/proxnum-775-backend-last/TASKS.md`, "Left behind, now owned".
+
+- omega/src/render/block.rs:1268-1276; omega/src/bind_plan.rs:212-217: `reads_format` probes only Msl, so WGSL or CUDA admission can pass a format the dialect refuses. Owner: TASKS LB-b3 (render formats lane).
+- proxima-model-interop/src/generate/decode.rs:440-453: unconstrained `ignore_eos` copies the row per step in `logits_without_suppressed`. Owner: TASKS LB-c3 (interop format lane).
+- docs/omega/08-the-ir.md:97,117: cites `bind_plan.rs:212,220` (file has :214,:222) and `elementwise.rs:26` (is :27); `doc_citations` does not hold them. Fixed in `card/p775-left-behind`: the `bind_plan.rs` cites already read :214,:222 and `elementwise.rs` is now :27.
+- proxima-model-interop/src/generate/program_cache.rs:83,95; proxima-tensor/src/spec/primitives.rs:943-1007: placed logits buffer and `greedy_argmax` assume binary32. Owner: TASKS LB-c1 (interop format lane).
+- proxima-model-interop/src/generate/greedy_device.rs:93: `suppress_ids` floor is `f32::MIN.next_up()`, hand-picked and binary32-only. Owner: TASKS LB-c2 (interop format lane).
+- omega/src/wgpu_driver.rs:874-875 against :891: doc comment says "v1 has no gather" but the body calls `push_gather_uniforms`. Fixed in `card/p775-left-behind`: the comment now says the gather fields are appended.
+- omega/src/door/stage.rs:17-98; omega/src/door/mod.rs:107-180: `DoorStage` hand-builds the chain `AndThen` (`proxima-primitives/src/pipe/primitives.rs:202-219`) already is. Owner: `card/p775-onnx-format` S5 (TASKS LB-f2).
+- omega/src/door/reader.rs:30-71; omega/src/door/writer.rs:13-65: `Reader`, `Writer`, `NoSink` re-spell Pipe. Owner: `card/p775-onnx-format` S5 (TASKS LB-f2).
+- omega/src/door/mod.rs:74-81; omega/src/door/stage.rs:192-203: inputs carried as f32 and every tensor wrapped `QuantizedBlock::Float32`, picking the format in code. Owner: `card/p775-onnx-format` F1-F4 then S5 (TASKS LB-f2).
+- omega/src/onnx_door/config.rs:31-65,107-185: `DoorConfig` String fields and a spelled default `precision`. Owner: `card/p775-onnx-format` S5 (TASKS LB-f2).
+- proxima-tokenizer/src/sized.rs:1-20: hand-typed constants, no build step or sizing TOML (principle 12); same in `proxima-gguf/src/sized.rs`. Owner: the tokenizer half is 840.3b in `card/p840-3a`; the gguf half is TASKS LB-e1.
