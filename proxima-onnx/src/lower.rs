@@ -1253,10 +1253,6 @@ struct PhysicalRead {
 }
 
 impl PhysicalRead {
-    fn iter_rank(&self) -> usize {
-        self.extents.len()
-    }
-
     fn output(&self, node: NodeId) -> Value {
         Value {
             node,
@@ -1308,11 +1304,11 @@ fn physical_axis_pattern(value: &Value, out_shape: &[u64], covered: &[usize]) ->
     }
 }
 
-fn flat_source(value: &Value) -> Option<(&[u64], usize)> {
-    value
-        .flatten_source
-        .as_ref()
-        .map(|(real_shape, split)| (real_shape.as_slice(), *split))
+fn first_flattened<'a>(shaped: &[&'a Value]) -> Option<(&'a Value, (&'a [u64], usize))> {
+    shaped.iter().find_map(|value| {
+        let (real_shape, split) = value.flatten_source.as_ref()?;
+        Some((*value, (real_shape.as_slice(), *split)))
+    })
 }
 
 fn require_same_source(
@@ -1343,10 +1339,6 @@ fn group_axis_index(real_shape: &[u64], group: core::ops::Range<usize>) -> AxisI
     flat_axis_index(&real_shape[group], &axes)
 }
 
-fn flat_group(out_axis: usize, split: usize, rank: usize) -> core::ops::Range<usize> {
-    if out_axis == 0 { 0..split } else { split..rank }
-}
-
 fn flat_axis(
     value: &Value,
     out_shape: &[u64],
@@ -1362,7 +1354,11 @@ fn flat_axis(
     if value.shape[index] == 1 && out_shape[out_axis] != 1 {
         return Some((real, AxisIndex::default()));
     }
-    let group = flat_group(out_axis, split, real_shape.len());
+    let group = if out_axis == 0 {
+        0..split
+    } else {
+        split..real_shape.len()
+    };
     Some((real, group_axis_index(real_shape, group)))
 }
 
@@ -1372,19 +1368,22 @@ fn flat_operand_pattern(
     flattened: &Value,
     source: (&[u64], usize),
 ) -> IndexPattern {
-    let rank = source.0.len();
     if value.shape.is_empty() {
-        return scalar_broadcast_pattern(rank);
+        return scalar_broadcast_pattern(source.0.len());
     }
     if value.flatten_source == flattened.flatten_source {
-        return identity_pattern(rank);
+        return identity_pattern(source.0.len());
     }
+    flat_group_pattern(value, out_shape, source)
+}
+
+fn flat_group_pattern(value: &Value, out_shape: &[u64], source: (&[u64], usize)) -> IndexPattern {
     let mut axes: Vec<(u16, AxisIndex)> = (0..value.shape.len())
         .filter_map(|index| flat_axis(value, out_shape, index, source))
         .collect();
     axes.sort_by_key(|(real_axis, _)| *real_axis);
     IndexPattern {
-        iter_rank: rank as u16,
+        iter_rank: source.0.len() as u16,
         axes: axes.into_iter().map(|(_, axis_index)| axis_index).collect(),
     }
 }
@@ -1492,9 +1491,7 @@ fn physical_read(node: &NodeProto<'_>, operands: &[&Value]) -> Result<PhysicalRe
         .copied()
         .filter(|value| !value.shape.is_empty())
         .collect();
-    let flattened = shaped
-        .iter()
-        .find_map(|value| Some((*value, flat_source(value)?)));
+    let flattened = first_flattened(&shaped);
     match flattened {
         Some((value, source)) => flattened_read(node, operands, value, source),
         None => union_read(node, operands, &shaped),
@@ -3883,7 +3880,12 @@ fn pow_by_count(
         let one = plain_value(constant_scalar(program, 1.0), Vec::new());
         return broadcast_materialize(program, node, &one, &read.extents);
     }
-    Ok(extra::integer_power(program, base, count, read.iter_rank()))
+    Ok(extra::integer_power(
+        program,
+        base,
+        count,
+        read.extents.len(),
+    ))
 }
 
 /// `exp(exponent * ln(base))`, valid for a strictly positive `base` only.
@@ -3893,7 +3895,7 @@ fn pow_by_logarithm(
     base: NodeId,
     exponent: ConstantLiteral,
 ) -> NodeId {
-    let rank = read.iter_rank();
+    let rank = read.extents.len();
     let logarithm = extra::pointwise(program, ScalarOp::Logarithm, base, rank);
     let scaled = extra::pointwise_constant(program, ScalarOp::Multiply, logarithm, exponent, rank);
     extra::pointwise(program, ScalarOp::Exponential, scaled, rank)
