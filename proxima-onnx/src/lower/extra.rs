@@ -897,11 +897,7 @@ fn prelu_negative(
     input: NodeId,
     slope: NodeId,
 ) -> NodeId {
-    let operands = alloc::vec![
-        (input, IndexMap::Affine(read.patterns[0].clone())),
-        (slope, IndexMap::Affine(read.patterns[1].clone())),
-    ];
-    build_elementwise(program, ScalarOp::Multiply, operands)
+    super::build_pointwise(program, ScalarOp::Multiply, [input, slope], read)
 }
 
 fn require_unidirectional(
@@ -1268,20 +1264,6 @@ fn variadic_operands(
         .collect()
 }
 
-fn add_read(
-    program: &mut Vec<Op>,
-    body: ScalarOp,
-    inputs: &[&Value],
-    read: &PhysicalRead,
-) -> NodeId {
-    let operands = inputs
-        .iter()
-        .zip(&read.patterns)
-        .map(|(value, pattern)| (value.node, IndexMap::Affine(pattern.clone())))
-        .collect();
-    build_elementwise(program, body, operands)
-}
-
 fn require_identity_reads(node: &NodeProto<'_>, read: &PhysicalRead) -> Result<(), LowerError> {
     let identity = identity_pattern(read.extents.len());
     if read.patterns.iter().all(|pattern| *pattern == identity) {
@@ -1311,7 +1293,7 @@ fn broadcast_fold(
         .ok_or_else(|| reject(node, "no inputs".to_string()))?;
     for next in operands {
         let read = physical_read(node, &[&total, &next])?;
-        let id = add_read(program, body, &[&total, &next], &read);
+        let id = super::build_pointwise(program, body, [total.node, next.node], &read);
         total = read.output(id);
     }
     Ok(total)
@@ -1350,7 +1332,8 @@ pub(super) fn lower_mean(
     let scale = 1.0 / node.input.len() as ConstantLiteral;
     let factor = plain_value(constant_scalar(program, scale), Vec::new());
     let read = physical_read(node, &[&total, &factor])?;
-    let id = add_read(program, ScalarOp::Multiply, &[&total, &factor], &read);
+    let operands = [total.node, factor.node];
+    let id = super::build_pointwise(program, ScalarOp::Multiply, operands, &read);
     bind_value(values, node, read.output(id));
     Ok(())
 }

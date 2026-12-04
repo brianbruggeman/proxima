@@ -1520,6 +1520,22 @@ fn plain_value(node: NodeId, shape: Vec<u64>) -> Value {
     }
 }
 
+/// The one pointwise build: `body` over `nodes`, each read through its pattern
+/// of `read`, the [`physical_read`] of the same operands in the same order.
+fn build_pointwise(
+    program: &mut Vec<Op>,
+    body: ScalarOp,
+    nodes: impl IntoIterator<Item = NodeId>,
+    read: &PhysicalRead,
+) -> NodeId {
+    let operands = nodes
+        .into_iter()
+        .zip(&read.patterns)
+        .map(|(node, pattern)| (node, IndexMap::Affine(pattern.clone())))
+        .collect();
+    build_elementwise(program, body, operands)
+}
+
 /// One elementwise `body` over `inputs`, read through [`physical_read`] and
 /// bound with the layout it forwards.
 fn lower_pointwise(
@@ -1530,12 +1546,7 @@ fn lower_pointwise(
     inputs: &[&Value],
 ) -> Result<(), LowerError> {
     let read = physical_read(node, inputs)?;
-    let operands = inputs
-        .iter()
-        .zip(&read.patterns)
-        .map(|(value, pattern)| (value.node, IndexMap::Affine(pattern.clone())))
-        .collect();
-    let id = build_elementwise(program, body, operands);
+    let id = build_pointwise(program, body, inputs.iter().map(|value| value.node), &read);
     extra::bind_value(values, node, read.output(id));
     Ok(())
 }
