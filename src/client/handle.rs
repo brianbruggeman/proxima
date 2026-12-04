@@ -1084,7 +1084,7 @@ mod tests {
         if let Err(error) = result {
             assert!(
                 !is_already_registered(&error),
-                "double registration: {error}"
+                "registered twice: {error}"
             );
         }
     }
@@ -1105,7 +1105,7 @@ mod tests {
         if let Err(error) = result {
             assert!(
                 !is_already_registered(&error),
-                "double registration: {error}"
+                "registered twice: {error}"
             );
         }
     }
