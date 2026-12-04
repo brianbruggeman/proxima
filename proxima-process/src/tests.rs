@@ -888,8 +888,8 @@ fn const_absolute_path_accepts_valid() {
 #[test]
 fn const_absolute_path_accepts_dotted_filenames() {
     // `.bashrc` is fine — only `..` as a SEGMENT is forbidden.
-    let path = AbsolutePath::new_const("/home/user/.bashrc");
-    assert_eq!(path.as_str(), "/home/user/.bashrc");
+    let path = AbsolutePath::new_const("/srv/user/.bashrc");
+    assert_eq!(path.as_str(), "/srv/user/.bashrc");
 }
 
 #[test]
