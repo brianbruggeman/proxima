@@ -551,6 +551,7 @@ pub const SUPPORTED_OPS: &[&str] = &[
     "GlobalLpPool",
     "LpPool",
     "LRN",
+    "InstanceNormalization",
 ];
 
 fn lower_node(
@@ -654,6 +655,7 @@ fn lower_node(
         "GlobalLpPool" => extra::lower_global_lp_pool(program, values, node),
         "LpPool" => extra::lower_lp_pool(program, values, node),
         "LRN" => extra::lower_lrn(program, values, node),
+        "InstanceNormalization" => extra::lower_instance_normalization(program, values, node),
         other => Err(LowerError::UnsupportedOp {
             name: node.name.to_string(),
             op_type: other.to_string(),

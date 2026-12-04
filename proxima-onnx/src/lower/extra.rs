@@ -1759,3 +1759,68 @@ pub(super) fn lower_lrn(
     bind_output(values, node, 0, result, input.shape);
     Ok(())
 }
+
+fn channel_parameter(
+    program: &mut Vec<Op>,
+    node: &NodeProto<'_>,
+    body: ScalarOp,
+    normalized: NodeId,
+    parameter: &Value,
+    shape: &[u64],
+) -> Result<NodeId, LowerError> {
+    if parameter.view.is_some() || parameter.shape.as_slice() != [shape[1]] {
+        return Err(reject(
+            node,
+            alloc::format!(
+                "{} parameter shape {:?} is not the channel count [{}]",
+                node.op_type,
+                parameter.shape,
+                shape[1]
+            ),
+        ));
+    }
+    let operands = alloc::vec![
+        (normalized, IndexMap::Affine(identity_pattern(shape.len()))),
+        (
+            parameter.node,
+            IndexMap::Affine(projection(shape.len() as u16, &[1]))
+        ),
+    ];
+    Ok(build_elementwise(program, body, operands))
+}
+
+/// `InstanceNormalization(X, scale, B; epsilon = 1e-5)`: `scale[c] * (x -
+/// mean) / sqrt(variance + epsilon) + B[c]` with mean and variance over the
+/// spatial axes `[2, rank)` of each `(n, c)`. The statistics are
+/// [`lower_layer_normalization`]'s [`standardize`] with `axis = 2`, the
+/// leading `(n, c)` axes kept; `scale` and `B` are length-`C` vectors read
+/// along axis 1 by [`channel_parameter`] (a numpy trailing broadcast, which
+/// [`apply_parameter`] does, would align `C` with the last spatial axis).
+pub(super) fn lower_instance_normalization(
+    program: &mut Vec<Op>,
+    values: &mut alloc::collections::BTreeMap<String, Value>,
+    node: &NodeProto<'_>,
+) -> Result<(), LowerError> {
+    let input = lookup(values, node, 0)?.clone();
+    let scale = lookup(values, node, 1)?.clone();
+    let bias = lookup(values, node, 2)?.clone();
+    if input.view.is_some() || input.shape.len() < 3 {
+        return Err(reject(
+            node,
+            "InstanceNormalization needs a rank >= 3 value without an axis view".to_string(),
+        ));
+    }
+    let epsilon = attr_float(node, "epsilon").unwrap_or(DEFAULT_EPSILON);
+    let standardized = standardize(program, input.node, &input.shape, 2, epsilon);
+    let scaled = channel_parameter(
+        program,
+        node,
+        ScalarOp::Multiply,
+        standardized,
+        &scale,
+        &input.shape,
+    )?;
+    let result = channel_parameter(program, node, ScalarOp::Add, scaled, &bias, &input.shape)?;
+    bind_output(values, node, 0, result, input.shape);
+    Ok(())
+}

@@ -1725,3 +1725,76 @@ fn onnx_lower_extra_lrn_rejects_a_missing_size() {
 
     assert_rejected(&outcome, "LRN", "requires a size attribute");
 }
+
+macro_rules! instance_norm {
+    ($attribute:expr, $shape:expr, $input:expr, $scale:expr, $bias:expr) => {
+        run(
+            vec![node(
+                "InstanceNormalization",
+                &["x", "scale", "bias"],
+                "y",
+                $attribute,
+            )],
+            vec![
+                float_tensor("x", $shape, $input),
+                float_tensor("scale", &[($scale).len() as i64], $scale),
+                float_tensor("bias", &[($bias).len() as i64], $bias),
+            ],
+        )
+    };
+}
+
+// node test test_instancenorm_example: channel 0 of [-1, 0, 1] and channel 1 of [2, 3, 4]
+#[test]
+fn onnx_lower_extra_instance_normalization_node_example() {
+    let input = [-1.0, 0.0, 1.0, 2.0, 3.0, 4.0];
+    let (actual, shape) =
+        instance_norm!(Vec::new(), &[1, 2, 1, 3], &input, &[1.0, 1.5], &[0.0, 1.0])
+            .expect("lower InstanceNormalization");
+
+    assert_close!("InstanceNormalization", actual, [-1.224_736, 0.0, 1.224_736, -0.837_103_5, 1.0, 2.837_103]);
+    assert_eq!(shape, vec![1, 2, 1, 3]);
+}
+
+// epsilon = 1: [1, 3] has mean 2 and variance 1, so (x - 2) / sqrt(2) * 2 + 1
+#[test]
+fn onnx_lower_extra_instance_normalization_honours_epsilon() {
+    let attribute = vec![float_attribute("epsilon", 1.0)];
+    let (actual, _) = instance_norm!(attribute, &[1, 1, 1, 2], &[1.0, 3.0], &[2.0], &[1.0])
+        .expect("lower InstanceNormalization");
+
+    assert_close!("InstanceNormalization", actual, [-0.414_213_6, 2.414_213_6]);
+}
+
+// statistics are per (batch, channel): the two batches normalize independently to the same values
+#[test]
+fn onnx_lower_extra_instance_normalization_is_per_batch() {
+    let input = [1.0, 3.0, 10.0, 30.0];
+    let (actual, _) = instance_norm!(
+        vec![float_attribute("epsilon", 0.0)],
+        &[2, 1, 1, 2],
+        &input,
+        &[1.0],
+        &[0.0]
+    )
+    .expect("lower InstanceNormalization");
+
+    assert_close!("InstanceNormalization", actual, [-1.0, 1.0, -1.0, 1.0]);
+}
+
+#[test]
+fn onnx_lower_extra_instance_normalization_rejects_a_scale_that_is_not_per_channel() {
+    let outcome = instance_norm!(
+        Vec::new(),
+        &[1, 2, 1, 2],
+        &[1.0, 2.0, 3.0, 4.0],
+        &[1.0],
+        &[0.0, 0.0]
+    );
+
+    assert_rejected(
+        &outcome,
+        "InstanceNormalization",
+        "not the channel count [2]",
+    );
+}
