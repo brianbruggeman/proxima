@@ -47,11 +47,12 @@
 //! immediately rather than being silently dropped from the offered rate. The
 //! clock is injected so the pacing is testable in virtual time.
 //!
-//! NOT yet open-loop: the staged path awaits each send before pacing the next,
-//! so a slow reply still delays subsequent arrivals on that connection. Closing
-//! that needs a connection pool (which `adaptive_core` already has) plus an
-//! in-flight bound; until then the grid caps the rate but a stalling target can
-//! still pull the achieved rate below it.
+//! A paced stage is open-loop: `open_loop` keeps the sends it has offered in a
+//! `FuturesUnordered` and polls them while it waits for the next arrival, so a
+//! reply is timed when it lands and an arrival that comes due with every
+//! connection busy is shed rather than delayed. A stage with no rate has no grid
+//! to defend: it pulls the next arrival only when a connection is free, a closed
+//! loop that never sheds and still yields to the reactor.
 
 use core::cell::Cell;
 use std::future::Future;
@@ -61,7 +62,8 @@ use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
-use futures::FutureExt;
+use futures::future::{Either, select};
+use futures::pin_mut;
 use futures::stream::{FuturesUnordered, StreamExt};
 use proxima::SendPipe;
 use proxima::pipe::Pipe;
@@ -174,6 +176,13 @@ impl<Clk: Clock> Arrivals<Clk> {
             due_nanos: Cell::new(started),
             index: Cell::new(0),
         }
+    }
+
+    /// Whether the stage names a rate. A paced stage defends its grid and sheds
+    /// what it cannot dispatch; an unpaced one is a closed loop.
+    #[must_use]
+    pub fn is_paced(&self) -> bool {
+        self.mean_nanos > 0
     }
 }
 
@@ -436,7 +445,7 @@ where
 
     for (index, stage) in scenario.stages.iter().enumerate() {
         let arrivals = Arrivals::of(stage, clock.clone());
-        open_loop(&pool, &item, &arrivals, &fan, &name, index).await;
+        open_loop(&pool, &item, &arrivals, arrivals.is_paced(), &fan, &name, index).await;
     }
 }
 
@@ -488,7 +497,7 @@ where
             };
             for (index, stage) in plan.iter().enumerate() {
                 let arrivals = Arrivals::of(stage, clock.clone());
-                open_loop(&pool, &item, &arrivals, &fan, &scenario, index).await;
+                open_loop(&pool, &item, &arrivals, arrivals.is_paced(), &fan, &scenario, index).await;
             }
             // drain before the run is called done. Without this the bounded queue
             // still holds whatever the drain worker had not written and the dump
@@ -525,8 +534,9 @@ where
 /// would queue behind the first while looking like parallelism. When every
 /// connection is busy the arrival is SHED — recorded in its own bucket — rather
 /// than delayed. A shed arrival is a fact about the target's capacity; a delayed
-/// one is a lie about the offered rate.
-async fn open_loop<Conn, Src>(pool: &[Conn], item: &Conn::In, arrivals: &Src, fan: &report::Fan, scenario: &Arc<str>, stage: usize)
+/// one is a lie about the offered rate. A stage with no rate (`paced == false`)
+/// offers no rate to lie about, so it waits for a free connection instead.
+async fn open_loop<Conn, Src>(pool: &[Conn], item: &Conn::In, arrivals: &Src, paced: bool, fan: &report::Fan, scenario: &Arc<str>, stage: usize)
 where
     Conn: Pipe,
     Conn::In: Clone,
@@ -536,11 +546,36 @@ where
     let mut inflight = FuturesUnordered::new();
     let mut next = 0usize;
 
-    while arrivals.call(()).await.is_ok() {
-        // reap whatever finished while we were waiting for this arrival to be
-        // due; `now_or_never` keeps that off the critical path.
-        while let Some(Some(observed)) = inflight.next().now_or_never() {
+    loop {
+        // a flat-out stage has no grid to defend, so it takes the next arrival
+        // only once a connection is free; this await is also what lets the
+        // reactor run when the source itself never yields.
+        while !paced && inflight.len() >= pool.len() {
+            let Some(observed) = inflight.next().await else {
+                break;
+            };
             let _ = fan.call(observed).await;
+        }
+
+        // the arrival future stays pinned across the wait: dropping it would
+        // lose the pull, and the in-flight set is polled with the task's real
+        // waker so a reply is timed when it lands, not at the next arrival.
+        let arrival = arrivals.call(());
+        pin_mut!(arrival);
+        let pulled = loop {
+            if inflight.is_empty() {
+                break arrival.as_mut().await;
+            }
+            match select(arrival.as_mut(), inflight.next()).await {
+                Either::Left((pulled, _)) => break pulled,
+                Either::Right((Some(observed), _)) => {
+                    let _ = fan.call(observed).await;
+                }
+                Either::Right((None, _)) => {}
+            }
+        };
+        if pulled.is_err() {
+            break;
         }
 
         if inflight.len() >= pool.len() {
@@ -1304,6 +1339,65 @@ mod tests {
         let narrow = shed_with(1);
         let wide = shed_with(8);
         assert!(wide < narrow, "8 connections shed {wide}, 1 connection shed {narrow} — a deeper pool must absorb more");
+    }
+
+    #[test]
+    fn a_flat_out_stage_completes_sends_instead_of_shedding_them() {
+        // no rate means a zero gap, so the source never awaits. The drive must
+        // still let the reactor run so a pipe that needs it can answer; the old
+        // loop spun, completed nothing before the deadline and shed every
+        // arrival once the pool was full.
+        let metrics = Arc::new(report::store());
+        let stage = vec![Stage {
+            rate_per_sec: None,
+            duration: Duration::from_millis(50),
+            arrival: Arrival::Even,
+        }];
+        drive_stages(vec![Slow(Duration::from_millis(1))], (), TimeClock, "flat", &stage, &metrics, None).expect("drive");
+
+        let served = report::replies(&metrics, "flat", 0, "\"late\"");
+        let shed = report::replies_failed(&metrics, "flat", 0, "shed");
+        assert!(served > 1, "a 1ms pipe flat out for 50ms should complete several sends, served {served}");
+        assert_eq!(shed, 0, "a flat-out stage waits for a free connection; it never sheds, shed {shed}");
+    }
+
+    #[test]
+    fn a_paced_stage_over_a_pipe_slower_than_its_gap_sheds() {
+        // 100/s is a 10ms gap against a 30ms pipe and one connection: arrivals
+        // that come due while it is busy are shed, and every offered arrival is
+        // either served or shed.
+        let metrics = Arc::new(report::store());
+        let stage = vec![Stage {
+            rate_per_sec: Some(100.0),
+            duration: Duration::from_millis(200),
+            arrival: Arrival::Even,
+        }];
+        drive_stages(vec![Slow(Duration::from_millis(30))], (), TimeClock, "paced-slow", &stage, &metrics, None).expect("drive");
+
+        let offered = report::arrivals(&metrics, "paced-slow", 0);
+        let shed = report::replies_failed(&metrics, "paced-slow", 0, "shed");
+        let served = report::replies(&metrics, "paced-slow", 0, "\"late\"");
+        assert!(shed > 0, "a 30ms pipe behind one connection at a 10ms gap must shed, shed {shed}");
+        assert!(served > 0, "the pipe still serves between sheds, served {served}");
+        assert_eq!(served + shed, offered, "served {served} + shed {shed} must account for offered {offered}");
+    }
+
+    #[test]
+    fn a_reply_between_slow_arrivals_is_timed_when_it_lands() {
+        // 2/s is a 500ms gap. A 5ms pipe answers long before the next arrival,
+        // so its recorded latency is about 5ms. The old loop only looked at the
+        // in-flight set once per arrival, so the reply was stamped with the gap.
+        let metrics = Arc::new(report::store());
+        let stage = vec![Stage {
+            rate_per_sec: Some(2.0),
+            duration: Duration::from_secs(1),
+            arrival: Arrival::Even,
+        }];
+        drive_stages(vec![Slow(Duration::from_millis(5))], (), TimeClock, "gap", &stage, &metrics, None).expect("drive");
+
+        let summary = report::latency(&metrics, "gap", 0).expect("latency recorded");
+        assert!(summary.count > 0, "the stage recorded sends");
+        assert!(summary.max < 50_000.0, "latency is microseconds; a 5ms reply must not read as the 500ms gap, max {}us", summary.max);
     }
 
     #[test]

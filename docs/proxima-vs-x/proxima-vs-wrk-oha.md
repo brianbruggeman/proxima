@@ -87,7 +87,7 @@ pub fn drive_throughput(url: &str, connections_per_core: usize, cores: usize, du
 }
 ```
 
-Source: `drive_throughput` (`tools/rekt/src/engine.rs:667-670`). Its next function, `drive_throughput_on`, takes any pipe opener instead of a URL (`tools/rekt/src/engine.rs:672-686`), which is how a non-HTTP connection could be driven; no compiled non-HTTP caller is on this page, and none was searched for. Run, from `tools/rekt` with a server already listening: `cargo run --release --features scheduler --example rekt_load -- http://127.0.0.1:8080/ <connections_per_core> <duration_secs> <cores>` (`tools/rekt/Cargo.toml:81-83` for the required feature, usage at `tools/rekt/examples/rekt_load.rs:7-8`). To run all three tools against a server the script builds and starts itself: `cd tools/rekt && scripts/bench_vs_wrk.sh 25 5 1 8080`, whose arguments are `connections_per_thread duration_secs threads port` (`tools/rekt/scripts/bench_vs_wrk.sh:11`); it needs `jq` and `curl` (`tools/rekt/scripts/bench_vs_wrk.sh:17`) and skips an arm whose binary is not on `PATH`.
+Source: `drive_throughput` (`tools/rekt/src/engine.rs:702-705`). Its next function, `drive_throughput_on`, takes any pipe opener instead of a URL (`tools/rekt/src/engine.rs:672-686`), which is how a non-HTTP connection could be driven; no compiled non-HTTP caller is on this page, and none was searched for. Run, from `tools/rekt` with a server already listening: `cargo run --release --features scheduler --example rekt_load -- http://127.0.0.1:8080/ <connections_per_core> <duration_secs> <cores>` (`tools/rekt/Cargo.toml:81-83` for the required feature, usage at `tools/rekt/examples/rekt_load.rs:7-8`). To run all three tools against a server the script builds and starts itself: `cd tools/rekt && scripts/bench_vs_wrk.sh 25 5 1 8080`, whose arguments are `connections_per_thread duration_secs threads port` (`tools/rekt/scripts/bench_vs_wrk.sh:11`); it needs `jq` and `curl` (`tools/rekt/scripts/bench_vs_wrk.sh:17`) and skips an arm whose binary is not on `PATH`.
 
 Microbench:
 
@@ -300,7 +300,7 @@ Arms and benches that do not exist yet.
 | h2load arm for `rekt_h2` | a script that runs `h2load` against `bench_server_h2` at the same total connections and streams |
 | h2load-h3 arm for `rekt_h3` | a script that runs an h3-built `h2load` against `bench_server_h3` (needs the QUIC build, `tournament:99-108`) |
 | tournament and campaign harnesses are not in the tree | check `tournament.sh` and `h3_rerun.sh` (named at `tournament:351`) into `tools/rekt/scripts/` |
-| latency percentile for rekt's raw closed-loop drivers | per-request `Instant` sample in `drive_replicated` (`tools/rekt/src/engine.rs:606`), as the tournament proposes (`tournament:53-55`) |
+| latency percentile for rekt's raw closed-loop drivers | per-request `Instant` sample in `drive_replicated` (`tools/rekt/src/engine.rs:641`), as the tournament proposes (`tournament:53-55`) |
 | open-loop head-to-head: no wrk2 or rate-limited oha arm | install wrk2, add an arm at a fixed offered rate, record shed counts |
 | k6, vegeta, locust arms though the README names them | an arm each with the same target and a fixed rate |
 

@@ -604,12 +604,16 @@ pub fn replies_failed(metrics: &Metrics, scenario: &str, stage: usize, bucket: &
         .unwrap_or(0)
 }
 
+/// One stage's latency distribution, in microseconds.
+#[must_use]
+pub fn latency(metrics: &Metrics, scenario: &str, stage: usize) -> Option<HistogramSummary> {
+    metrics.histogram_summary(LATENCY, &Labels::from_pairs(&[("scenario", scenario), ("stage", &stage.to_string())]))
+}
+
 /// Arrivals recorded for a stage.
 #[must_use]
 pub fn arrivals(metrics: &Metrics, scenario: &str, stage: usize) -> u64 {
-    metrics
-        .histogram_summary(LATENCY, &Labels::from_pairs(&[("scenario", scenario), ("stage", &stage.to_string())]))
-        .map_or(0, |summary| summary.count)
+    latency(metrics, scenario, stage).map_or(0, |summary| summary.count)
 }
 
 #[cfg(test)]
