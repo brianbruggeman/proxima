@@ -307,7 +307,7 @@ pub(super) fn lower_gelu(
     Ok(())
 }
 
-fn constant_operand(
+pub(super) fn constant_operand(
     node: &NodeProto<'_>,
     fold: &FoldState,
     index: usize,
@@ -987,7 +987,7 @@ struct ReducePlan {
     keepdims: bool,
 }
 
-fn reduce_axes(node: &NodeProto<'_>, fold: &FoldState) -> Result<Vec<i64>, LowerError> {
+pub(super) fn reduce_axes(node: &NodeProto<'_>, fold: &FoldState) -> Result<Vec<i64>, LowerError> {
     if optional_input(node, 1).is_some() {
         return constant_operand(node, fold, 1);
     }

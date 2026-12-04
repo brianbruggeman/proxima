@@ -14,7 +14,7 @@ Incumbent: PyTorch. No PyTorch source or install exists in this tree, so every P
 | train loop | `train_step` `proxima-autograd/src/train.rs:69`, `fit` `:171`; omega adds a `TrainConfig` seam behind the default-off `train` feature, `omega/Cargo.toml:507` | `loss.backward(); opt.step()`, upstream docs, not verified here |
 | backends | `Engine::{Cpu, Gpu}` `omega/src/backend.rs:152`; `GpuDriver::{Metal, Wgpu, Cuda, Hip}` `:236` (Cuda and Hip behind `cuda-driver`); emitters `omega/src/msl/`, `omega/src/wgsl.rs`, `omega/src/cuda.rs` | CUDA, ROCm, MPS, CPU, upstream docs, not verified here |
 | backend selection | config edit (`RuntimeConfig` engine and driver), not a code change, `omega/README.md:10` | `.to(device)` on tensors, upstream docs, not verified here |
-| model interchange in | ONNX: `proxima_onnx::lower::lower_graph` (`proxima-onnx/src/lower.rs:205`) to `proxima_tensor::Op`; GGUF type table `GgmlType`, `proxima-gguf/src/types.rs:111`. MLIR / torch import: none, see below | `torch.onnx.export`, `torch.load`, upstream docs, not verified here |
+| model interchange in | ONNX: `proxima_onnx::lower::lower_graph` (`proxima-onnx/src/lower.rs:211`) to `proxima_tensor::Op`; GGUF type table `GgmlType`, `proxima-gguf/src/types.rs:111`. MLIR / torch import: none, see below | `torch.onnx.export`, `torch.load`, upstream docs, not verified here |
 | MLIR | `proxima-mlir` is a stub: `src/lib.rs` is one line (`#![cfg_attr(not(feature = "std"), no_std)]`) and `torch` occurs in the crate only in two description strings, `proxima-mlir/Cargo.toml:3` and `proxima-mlir/README.md:3`, which promise Linalg export plus torch and StableHLO import. `TODO.md:285` says "none; card above" | `torch.export`, upstream docs, not verified here |
 
 The `proxima-mlir` README and Cargo description promise a torch import path. The code does not contain one. The import card is `TODO.md:246`: count how many ops of a torch-mlir dump map to omega's op set with no new op. The only test file in the crate is `proxima-mlir/tests/mlir_tool.rs`, a pinned `mlir-opt` / `mlir-runner` harness (`mlir_tool.rs:1-2`), which exercises the tools, not an importer.
@@ -128,7 +128,7 @@ Source: `load_with_serving` (`examples/gguf_generate.rs:621-630`). Run: `cargo r
 
 What proxima adds or lacks for this job:
 
-- Adds: ONNX in through `proxima_onnx::lower::lower_graph` (`proxima-onnx/src/lower.rs:205`).
+- Adds: ONNX in through `proxima_onnx::lower::lower_graph` (`proxima-onnx/src/lower.rs:211`).
 - Lacks: any torch import. `proxima-mlir` promises one in its description strings but contains none (see the MLIR row above and `TODO.md:246`).
 
 ## Measured

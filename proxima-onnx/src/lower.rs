@@ -164,12 +164,18 @@ struct Value {
     flatten_source: Option<(Vec<u64>, usize)>,
 }
 
+/// Decoded tensor payloads by name: the element form of a graph initializer
+/// ([`decode_initializers`]) and of a pinned lower-time input
+/// ([`lower_graph_pinned_with_values`]).
+pub type NamedTensors = BTreeMap<String, Vec<ConstantLiteral>>;
+
 /// Every lower-time-constant side table [`lower_node`] and its callees
 /// thread through the whole pass, bundled into one struct purely to keep
 /// each function's own argument count within `clippy::too_many_arguments`
 /// -- four independently-evolving pieces of state (decoded initializer
 /// data, `Constant`-node-folded scalars/arrays/shapes) that happen to
 /// always travel together, never a new domain concept.
+#[derive(Default)]
 struct FoldState {
     /// Decoded `TensorProto` payloads for every graph initializer, keyed by
     /// name -- read-only after [`lower_graph_pinned`]'s own initializer
@@ -248,173 +254,42 @@ pub fn lower_graph_pinned_decoded(
     pins: &BTreeMap<&str, u64>,
     decoded: &BTreeMap<String, Vec<f32>>,
 ) -> Result<Lowered, LowerError> {
-    let mut program: Vec<Op> = Vec::new();
-    let mut values: BTreeMap<String, Value> = BTreeMap::new();
+    lower_graph_pinned_values_decoded(graph, pins, decoded, &BTreeMap::new())
+}
 
-    // `Reshape`'s `shape` operand is consumed only as *values* this pass
-    // reads directly (see `lower_reshape`) -- its `NodeId` is never named by
-    // any `Op` in the program. A shape-only initializer that appears
-    // *nowhere else* therefore does not need a live `Op::Input` leaf: one
-    // would sit dead in `program` forever, and a non-`Float32` dead leaf
-    // (real ONNX `Reshape` shape tensors are `int64`) trips
-    // `cpu::reject_non_float32`'s whole-program scan, which does not prune
-    // unreachable nodes. Skipping the leaf for names used ONLY this way
-    // keeps every genuinely consumed initializer (weights, `Gather`
-    // indices, ...) on the same live-leaf path as before.
-    let shape_only_names: alloc::collections::BTreeSet<&str> = graph
-        .node
-        .iter()
-        .filter(|node| takes_constant_operand(node, 1))
-        .filter_map(|node| node.input.get(1).copied())
-        .filter(|&name| {
-            let used_elsewhere = graph.node.iter().any(|node| {
-                node.input.iter().enumerate().any(|(index, &input_name)| {
-                    input_name == name && !takes_constant_operand(node, index)
-                })
-            });
-            let is_graph_output = graph.output.iter().any(|output| output.name == name);
-            !used_elsewhere && !is_graph_output
-        })
-        .collect();
+/// [`lower_graph_pinned`], plus a value for every graph input the lowering
+/// reads only at lower time ([`lower_time_inputs`]): ONNX node tests feed
+/// `Reshape`'s shape, `Slice`'s bounds or a reduction's axes as runtime
+/// inputs, so each is pinned by value the way a symbolic dimension is pinned
+/// by extent. `values` maps an input name to its decoded tensor
+/// ([`decode_initializers`]'s element form); a pinned input becomes fold data
+/// exactly as a real initializer does, holds no leaf and is absent from
+/// [`Lowered::graph_inputs`]. A lower-time input missing from `values` is an
+/// error naming the input and the slot that reads it.
+pub fn lower_graph_pinned_with_values(
+    graph: &GraphProto<'_>,
+    pins: &BTreeMap<&str, u64>,
+    values: &NamedTensors,
+) -> Result<Lowered, LowerError> {
+    let decoded = decode_initializers(graph)?;
+    lower_graph_pinned_values_decoded(graph, pins, &decoded, values)
+}
 
-    let mut fold = FoldState {
-        initializer_data: BTreeMap::new(),
-        constant_values: BTreeMap::new(),
-        constant_arrays: BTreeMap::new(),
-        constant_tensor_shapes: BTreeMap::new(),
-        initializers: Vec::new(),
-    };
-    for tensor in &graph.initializer {
-        let shape = tensor_shape(tensor);
-        let data = decoded.get(tensor.name).cloned().ok_or_else(|| {
-            LowerError::UndecodableInitializer {
-                name: tensor.name.to_string(),
-                data_type: tensor.data_type,
-            }
-        })?;
-        fold.initializer_data
-            .insert(tensor.name.to_string(), data.clone());
-        if shape_only_names.contains(tensor.name) {
-            continue;
-        }
-        let node = append(
-            &mut program,
-            Op::Input {
-                dtype: onnx_dtype_to_op_dtype(tensor.data_type),
-                shape: shape
-                    .iter()
-                    .map(|&extent| Extent::Static(extent as u32))
-                    .collect(),
-                name: Some(tensor.name.to_string()),
-            },
-        );
-        values.insert(
-            tensor.name.to_string(),
-            Value {
-                node,
-                shape,
-                view: None,
-                flatten_source: None,
-            },
-        );
-        fold.initializers.push((tensor.name.to_string(), data));
-    }
-
-    let mut graph_inputs = Vec::new();
-    for input in &graph.input {
-        if values.contains_key(input.name) {
-            continue;
-        }
-        let shape = value_info_shape(input, pins)?;
-        // `graph_input_feeds_gather_indices` (not `value_info_dtype` alone)
-        // picks the dtype: `cpu::reject_non_float32`'s whole-program scan
-        // (see `concat_pair`'s own doc) exempts an `Int32` node only when it
-        // is reachable specifically as a `Computed.indices` reference, never
-        // as an ordinary elementwise operand. A BERT-style `attention_mask`
-        // input declares the same ONNX `int64` type as `input_ids` but is
-        // consumed purely as elementwise mask arithmetic (`Cast`/`Sub`/
-        // `Mul`), never as a `Gather` index -- tagging it `Int32` from its
-        // ONNX declaration alone would trip that scan for no reason this
-        // pass's own f32-storage convention needs.
-        let dtype = if graph_input_feeds_gather_indices(graph, input.name) {
-            value_info_dtype(input)
-        } else {
-            DType::FLOAT32
-        };
-        let node = append(
-            &mut program,
-            Op::Input {
-                dtype,
-                shape: shape
-                    .iter()
-                    .map(|&extent| Extent::Static(extent as u32))
-                    .collect(),
-                name: Some(input.name.to_string()),
-            },
-        );
-        values.insert(
-            input.name.to_string(),
-            Value {
-                node,
-                shape,
-                view: None,
-                flatten_source: None,
-            },
-        );
-        graph_inputs.push(input.name.to_string());
-    }
-
-    if graph.node.is_empty() {
-        return Err(LowerError::EmptyGraph {
-            name: graph.name.to_string(),
-        });
-    }
-
-    let mut matmul_names = Vec::new();
-    for node in &graph.node {
-        lower_node(&mut program, &mut values, &mut fold, node)?;
-        if node.op_type == "MatMul"
-            && let Some(output_name) = node.output.first()
-            && let Some(value) = values.get(*output_name)
-        {
-            matmul_names.push((value.node, (*output_name).to_string()));
-        }
-    }
-
-    let mut graph_outputs = Vec::new();
-    for output in &graph.output {
-        let node = match lookup_by_name(&values, output.name, "graph_output", graph.name) {
-            Ok(value) => value.node,
-            // A graph output that is ITSELF a lower-time constant (a
-            // `Shape`/`Gather`/`Concat` fold chain, this module's own doc)
-            // never gets a live `Op` internally -- materialize one here,
-            // the same named `Op::Input` + `initializers` entry
-            // [`lower_slice`]'s own constant-data fallback already builds,
-            // so a caller always gets a real `NodeId` for every declared
-            // graph output.
-            Err(_) => {
-                let flat = resolve_constant_array(
-                    output.name,
-                    &fold.initializer_data,
-                    &fold.constant_values,
-                    &fold.constant_arrays,
-                )
-                .ok_or_else(|| LowerError::UnknownValue {
-                    name: graph.name.to_string(),
-                    op_type: "graph_output".to_string(),
-                    value: output.name.to_string(),
-                })?;
-                let shape = fold
-                    .constant_tensor_shapes
-                    .get(output.name)
-                    .cloned()
-                    .unwrap_or_else(|| alloc::vec![flat.len() as u64]);
-                bind_folded_leaf(&mut program, &mut fold, output.name, &shape, flat)
-            }
-        };
-        graph_outputs.push((output.name.to_string(), node));
-    }
-
+/// [`lower_graph_pinned_with_values`] over initializers
+/// [`decode_initializers`] already decoded from the same `graph`; the form
+/// [`lower_graph_pinned_decoded`] delegates to with no pinned values.
+pub fn lower_graph_pinned_values_decoded(
+    graph: &GraphProto<'_>,
+    pins: &BTreeMap<&str, u64>,
+    decoded: &NamedTensors,
+    pinned_values: &NamedTensors,
+) -> Result<Lowered, LowerError> {
+    let (mut program, mut values) = (Vec::new(), BTreeMap::new());
+    let mut fold = FoldState::default();
+    let inputs = (graph, pins, decoded, pinned_values);
+    let graph_inputs = bind_leaves(inputs, &mut program, &mut values, &mut fold)?;
+    let matmul_names = lower_nodes(graph, &mut program, &mut values, &mut fold)?;
+    let graph_outputs = bind_graph_outputs(graph, &mut program, &values, &mut fold)?;
     Ok(Lowered {
         program,
         initializers: fold.initializers,
@@ -422,6 +297,218 @@ pub fn lower_graph_pinned_decoded(
         graph_outputs,
         matmul_names,
     })
+}
+
+/// The graph's pinned values, initializers and live inputs, in that order;
+/// returns the live input names.
+fn bind_leaves(
+    (graph, pins, decoded, pinned_values): (
+        &GraphProto<'_>,
+        &BTreeMap<&str, u64>,
+        &NamedTensors,
+        &NamedTensors,
+    ),
+    program: &mut Vec<Op>,
+    values: &mut BTreeMap<String, Value>,
+    fold: &mut FoldState,
+) -> Result<Vec<String>, LowerError> {
+    let pinned_inputs = bind_pinned_inputs(graph, pinned_values, fold)?;
+    bind_initializers(graph, decoded, program, values, fold)?;
+    bind_graph_inputs(graph, pins, &pinned_inputs, program, values)
+}
+
+/// Appends an `Op::Input` leaf named `name` and records it in `values`.
+fn bind_input_leaf(
+    program: &mut Vec<Op>,
+    values: &mut BTreeMap<String, Value>,
+    name: &str,
+    dtype: DType,
+    shape: Vec<u64>,
+) {
+    let extents = shape.iter().map(|&extent| Extent::Static(extent as u32));
+    let leaf = Op::Input {
+        dtype,
+        shape: extents.collect(),
+        name: Some(name.to_string()),
+    };
+    let node = append(program, leaf);
+    values.insert(name.to_string(), Value::leaf(node, shape));
+}
+
+impl Value {
+    fn leaf(node: NodeId, shape: Vec<u64>) -> Self {
+        let (view, flatten_source) = (None, None);
+        Self {
+            node,
+            shape,
+            view,
+            flatten_source,
+        }
+    }
+}
+
+/// Records every initializer as fold data and, unless it is read only in a
+/// constant slot, as a live leaf. A slot-only initializer needs no leaf: it
+/// would sit dead in `program`, and a non-`Float32` dead leaf (real `Reshape`
+/// shape tensors are `int64`) trips `cpu::reject_non_float32`'s whole-program
+/// scan, which does not prune unreachable nodes.
+fn bind_initializers(
+    graph: &GraphProto<'_>,
+    decoded: &NamedTensors,
+    program: &mut Vec<Op>,
+    values: &mut BTreeMap<String, Value>,
+    fold: &mut FoldState,
+) -> Result<(), LowerError> {
+    let slot_only = slot_only_names(graph);
+    for tensor in &graph.initializer {
+        let live = !slot_only.contains(tensor.name);
+        bind_initializer(tensor, decoded, live, program, values, fold)?;
+    }
+    Ok(())
+}
+
+fn bind_initializer(
+    tensor: &TensorProto<'_>,
+    decoded: &NamedTensors,
+    live: bool,
+    program: &mut Vec<Op>,
+    values: &mut BTreeMap<String, Value>,
+    fold: &mut FoldState,
+) -> Result<(), LowerError> {
+    let name = tensor.name.to_string();
+    let data = decoded.get(tensor.name).cloned();
+    let data = data.ok_or_else(|| undecodable(tensor))?;
+    fold.initializer_data.insert(name.clone(), data.clone());
+    if live {
+        let dtype = onnx_dtype_to_op_dtype(tensor.data_type);
+        bind_input_leaf(program, values, tensor.name, dtype, tensor_shape(tensor));
+        fold.initializers.push((name, data));
+    }
+    Ok(())
+}
+
+fn undecodable(tensor: &TensorProto<'_>) -> LowerError {
+    LowerError::UndecodableInitializer {
+        name: tensor.name.to_string(),
+        data_type: tensor.data_type,
+    }
+}
+
+/// A live leaf for every graph input that is neither an initializer nor
+/// pinned by value; returns their names in graph order.
+fn bind_graph_inputs(
+    graph: &GraphProto<'_>,
+    pins: &BTreeMap<&str, u64>,
+    pinned_inputs: &alloc::collections::BTreeSet<&str>,
+    program: &mut Vec<Op>,
+    values: &mut BTreeMap<String, Value>,
+) -> Result<Vec<String>, LowerError> {
+    let mut graph_inputs = Vec::new();
+    for input in &graph.input {
+        if values.contains_key(input.name) || pinned_inputs.contains(input.name) {
+            continue;
+        }
+        bind_live_input(graph, pins, input, program, values)?;
+        graph_inputs.push(input.name.to_string());
+    }
+    Ok(graph_inputs)
+}
+
+// `graph_input_feeds_gather_indices` picks the dtype: `cpu::reject_non_float32`
+// exempts an `Int32` node only as a `Computed.indices` reference, so an
+// `attention_mask` declared `int64` but used as elementwise arithmetic stays f32.
+fn bind_live_input(
+    graph: &GraphProto<'_>,
+    pins: &BTreeMap<&str, u64>,
+    input: &ValueInfoProto<'_>,
+    program: &mut Vec<Op>,
+    values: &mut BTreeMap<String, Value>,
+) -> Result<(), LowerError> {
+    let shape = value_info_shape(input, pins)?;
+    let dtype = if graph_input_feeds_gather_indices(graph, input.name) {
+        value_info_dtype(input)
+    } else {
+        DType::FLOAT32
+    };
+    bind_input_leaf(program, values, input.name, dtype, shape);
+    Ok(())
+}
+
+/// Lowers every node in order; returns the `MatMul` outputs by node id.
+fn lower_nodes(
+    graph: &GraphProto<'_>,
+    program: &mut Vec<Op>,
+    values: &mut BTreeMap<String, Value>,
+    fold: &mut FoldState,
+) -> Result<Vec<(NodeId, String)>, LowerError> {
+    let mut matmul_names = Vec::new();
+    for node in &graph.node {
+        lower_node(program, values, fold, node)?;
+        if node.op_type == "MatMul"
+            && let Some(output_name) = node.output.first()
+            && let Some(value) = values.get(*output_name)
+        {
+            matmul_names.push((value.node, (*output_name).to_string()));
+        }
+    }
+    Ok(matmul_names)
+}
+
+/// The node of every declared graph output. An output that is itself a
+/// lower-time constant (a `Shape`/`Gather`/`Concat` fold chain) has no live
+/// `Op`, so one is materialized as a named leaf.
+fn bind_graph_outputs(
+    graph: &GraphProto<'_>,
+    program: &mut Vec<Op>,
+    values: &BTreeMap<String, Value>,
+    fold: &mut FoldState,
+) -> Result<Vec<(String, NodeId)>, LowerError> {
+    let mut graph_outputs = Vec::new();
+    for output in &graph.output {
+        let node = match lookup_by_name(values, output.name, "graph_output", graph.name) {
+            Ok(value) => value.node,
+            Err(_) => materialize_output(graph, output.name, program, fold)?,
+        };
+        graph_outputs.push((output.name.to_string(), node));
+    }
+    Ok(graph_outputs)
+}
+
+/// A named leaf plus `initializers` entry for a graph output that only
+/// exists as folded constant data.
+fn materialize_output(
+    graph: &GraphProto<'_>,
+    name: &str,
+    program: &mut Vec<Op>,
+    fold: &mut FoldState,
+) -> Result<NodeId, LowerError> {
+    let (shape, flat) = folded_output(graph, name, fold)?;
+    Ok(bind_folded_leaf(program, fold, name, &shape, flat))
+}
+
+fn folded_output(
+    graph: &GraphProto<'_>,
+    name: &str,
+    fold: &FoldState,
+) -> Result<(Vec<u64>, Vec<ConstantLiteral>), LowerError> {
+    let flat = resolve_constant_array(
+        name,
+        &fold.initializer_data,
+        &fold.constant_values,
+        &fold.constant_arrays,
+    );
+    let flat = flat.ok_or_else(|| unknown_output(graph, name))?;
+    let shape = fold.constant_tensor_shapes.get(name).cloned();
+    let shape = shape.unwrap_or_else(|| alloc::vec![flat.len() as u64]);
+    Ok((shape, flat))
+}
+
+fn unknown_output(graph: &GraphProto<'_>, name: &str) -> LowerError {
+    LowerError::UnknownValue {
+        name: graph.name.to_string(),
+        op_type: "graph_output".to_string(),
+        value: name.to_string(),
+    }
 }
 
 /// [`lower_graph_pinned`], plus one capability it does not have on its own:
@@ -459,11 +546,120 @@ pub fn lower_graph_pinned_cached<'cache>(
     }
 }
 
-/// Whether `node` reads its input at `index` only as a lower-time constant
-/// (`Reshape`'s target shape, `Squeeze`'s axes, `Expand`'s target shape), so
-/// an initializer used nowhere else needs no live `Op::Input` leaf.
+/// The one table of lower-time constant slots: `(op_type, input indices)`
+/// each lowering reads from the fold state ([`FoldState`]) instead of as a
+/// live tensor. [`takes_constant_operand`], [`slot_only_names`] (so the dead
+/// leaf is dropped), [`lower_time_inputs`] (so a graph input in a slot is
+/// pinned by value) and `reads_as_tensor` all read this table; an op ticket
+/// that adds a lower-time read adds its row here and nowhere else. Ops with
+/// no lowering yet (Tile, Pad, Split, TopK) are listed so their operands pin
+/// the day their lowering lands.
+const CONSTANT_SLOTS: &[(&str, &[usize])] = &[
+    ("Reshape", &[1]),
+    ("Squeeze", &[1]),
+    ("Unsqueeze", &[1]),
+    ("Expand", &[1]),
+    ("Slice", &[1, 2, 3, 4]),
+    ("ReduceSum", &[1]),
+    ("ReduceMax", &[1]),
+    ("ReduceMin", &[1]),
+    ("ReduceProd", &[1]),
+    ("ReduceMean", &[1]),
+    ("ReduceL1", &[1]),
+    ("ReduceL2", &[1]),
+    ("ReduceLogSum", &[1]),
+    ("ReduceLogSumExp", &[1]),
+    ("ReduceSumSquare", &[1]),
+    ("Tile", &[1]),
+    ("Pad", &[1, 2, 3]),
+    ("Split", &[1]),
+    ("TopK", &[1]),
+    ("Pow", &[1]),
+    ("Dropout", &[1, 2]),
+];
+
+/// Whether `node` reads its input at `index` only as a lower-time constant,
+/// per [`CONSTANT_SLOTS`].
 fn takes_constant_operand(node: &NodeProto<'_>, index: usize) -> bool {
-    index == 1 && matches!(node.op_type, "Reshape" | "Squeeze" | "Expand")
+    CONSTANT_SLOTS
+        .iter()
+        .any(|&(op_type, slots)| op_type == node.op_type && slots.contains(&index))
+}
+
+/// Every `(input name, reading node, input index)` that sits in a constant
+/// slot of [`CONSTANT_SLOTS`].
+fn slot_reads<'graph, 'proto>(
+    graph: &'graph GraphProto<'proto>,
+) -> impl Iterator<Item = (&'proto str, &'graph NodeProto<'proto>, usize)> {
+    graph.node.iter().flat_map(|node| {
+        node.input
+            .iter()
+            .enumerate()
+            .filter(move |&(index, name)| !name.is_empty() && takes_constant_operand(node, index))
+            .map(move |(index, &name)| (name, node, index))
+    })
+}
+
+/// Names read in a constant slot and nowhere else (not as data by any node,
+/// not a graph output): their live `Op::Input` leaf would sit dead in the
+/// program.
+fn slot_only_names<'proto>(
+    graph: &GraphProto<'proto>,
+) -> alloc::collections::BTreeSet<&'proto str> {
+    let read_as_data = |name: &str| {
+        graph.node.iter().any(|node| {
+            node.input
+                .iter()
+                .enumerate()
+                .any(|(index, &input)| input == name && !takes_constant_operand(node, index))
+        })
+    };
+    let is_graph_output = |name: &str| graph.output.iter().any(|output| output.name == name);
+    slot_reads(graph)
+        .map(|(name, _, _)| name)
+        .filter(|&name| !read_as_data(name) && !is_graph_output(name))
+        .collect()
+}
+
+/// Graph inputs the lowering consumes only through constant slots
+/// ([`CONSTANT_SLOTS`]) and that are not initializers: ONNX node tests feed a
+/// `Reshape` shape, a `Slice` bound or a reduction's axes this way. Each must
+/// be pinned by value ([`lower_graph_pinned_with_values`]); an input also
+/// read as data is not listed and stays a live input.
+pub fn lower_time_inputs<'proto>(
+    graph: &GraphProto<'proto>,
+) -> alloc::collections::BTreeSet<&'proto str> {
+    let slot_only = slot_only_names(graph);
+    graph
+        .input
+        .iter()
+        .map(|input| input.name)
+        .filter(|name| slot_only.contains(name))
+        .filter(|name| !graph.initializer.iter().any(|tensor| tensor.name == *name))
+        .collect()
+}
+
+/// Records the supplied value of every [`lower_time_inputs`] name as fold
+/// data, exactly where a real initializer's decoded data goes. A name with no
+/// supplied value is an error naming the input and the slot that reads it.
+fn bind_pinned_inputs<'proto>(
+    graph: &GraphProto<'proto>,
+    supplied: &NamedTensors,
+    fold: &mut FoldState,
+) -> Result<alloc::collections::BTreeSet<&'proto str>, LowerError> {
+    let pinned = lower_time_inputs(graph);
+    for (name, node, index) in slot_reads(graph).filter(|(name, _, _)| pinned.contains(name)) {
+        let data = supplied.get(name).ok_or_else(|| LowerError::UnsupportedShape {
+            name: node.name.to_string(),
+            op_type: node.op_type.to_string(),
+            reason: format!(
+                "graph input {name:?} feeds lower-time slot {index} of {}; its value must be pinned (lower_graph_pinned_with_values)",
+                node.op_type
+            ),
+        })?;
+        fold.initializer_data.insert(name.to_string(), data.clone());
+    }
+    Ok(pinned)
 }
 
 /// Every op type the dispatching match below lowers, in match order; the
@@ -590,16 +786,17 @@ fn lower_node(
         "LogSoftmax" => lower_logsoftmax(program, values, node),
         "Transpose" => lower_transpose(program, values, node),
         "Gather" => lower_gather(program, values, fold, node),
-        "Unsqueeze" => lower_unsqueeze(program, values, &mut fold.constant_arrays, node),
+        "Unsqueeze" => lower_unsqueeze(program, values, fold, node),
         "Constant" => lower_constant(program, values, fold, node),
         "Where" => lower_where(program, values, node),
         "If" => lower_if(program, values, fold, node),
         "Scan" => lower_scan(program, values, fold, node),
         "Loop" => lower_loop(program, values, fold, node),
-        "ReduceSum" => lower_reduce(program, values, node, ScalarOp::Add, ReduceInit::Zero),
+        "ReduceSum" => lower_reduce(program, values, fold, node, ScalarOp::Add, ReduceInit::Zero),
         "ReduceMax" => lower_reduce(
             program,
             values,
+            fold,
             node,
             ScalarOp::Maximum,
             ReduceInit::NegativeInfinity,
@@ -607,12 +804,20 @@ fn lower_node(
         "ReduceMin" => lower_reduce(
             program,
             values,
+            fold,
             node,
             ScalarOp::Minimum,
             ReduceInit::PositiveInfinity,
         ),
-        "ReduceProd" => lower_reduce(program, values, node, ScalarOp::Multiply, ReduceInit::One),
-        "ReduceMean" => lower_reduce_mean(program, values, node),
+        "ReduceProd" => lower_reduce(
+            program,
+            values,
+            fold,
+            node,
+            ScalarOp::Multiply,
+            ReduceInit::One,
+        ),
+        "ReduceMean" => lower_reduce_mean(program, values, fold, node),
         "Reshape" => lower_reshape(program, values, fold, node),
         "Flatten" => lower_flatten(values, node),
         "Concat" => lower_concat(program, values, fold, node),
@@ -715,13 +920,13 @@ fn reads_as_tensor(values: &BTreeMap<String, Value>, node: &NodeProto<'_>, index
         .input
         .first()
         .is_some_and(|first| !values.contains_key(*first));
+    if takes_constant_operand(node, index) {
+        return false;
+    }
     match node.op_type {
         "Slice" | "Unsqueeze" | "If" | "Loop" => false,
         "Gather" => !data_folded && index <= 1,
         "Concat" => !data_folded,
-        "Reshape" | "Squeeze" | "Expand" | "Pow" | "Clip" | "Dropout" | "ReduceSum"
-        | "ReduceMax" | "ReduceMin" | "ReduceProd" | "ReduceMean" | "ReduceL1" | "ReduceL2"
-        | "ReduceSumSquare" | "ReduceLogSum" | "ReduceLogSumExp" => index == 0,
         _ => true,
     }
 }
@@ -2333,7 +2538,7 @@ fn lower_gather(
 fn lower_unsqueeze(
     _program: &mut Vec<Op>,
     values: &mut BTreeMap<String, Value>,
-    constant_arrays: &mut BTreeMap<String, Vec<f32>>,
+    fold: &mut FoldState,
     node: &NodeProto<'_>,
 ) -> Result<(), LowerError> {
     let input_name = node
@@ -2351,28 +2556,29 @@ fn lower_unsqueeze(
         // over one just carries the same lower-time array forward under the
         // new output name, unchanged: inserting a logical size-1 axis has no
         // effect on the flat element list this fold-only path tracks.
-        let array =
-            constant_arrays
-                .get(input_name)
-                .cloned()
-                .ok_or_else(|| LowerError::UnknownValue {
-                    name: node.name.to_string(),
-                    op_type: node.op_type.to_string(),
-                    value: input_name.to_string(),
-                })?;
+        let array = fold
+            .constant_arrays
+            .get(input_name)
+            .cloned()
+            .ok_or_else(|| LowerError::UnknownValue {
+                name: node.name.to_string(),
+                op_type: node.op_type.to_string(),
+                value: input_name.to_string(),
+            })?;
         if let Some(output_name) = node.output.first() {
-            constant_arrays.insert((*output_name).to_string(), array);
+            fold.constant_arrays
+                .insert((*output_name).to_string(), array);
         }
         return Ok(());
     }
     let input = lookup(values, node, 0)?.clone();
-    let mut axes: Vec<u16> = attr_ints(node, "axes")
-        .unwrap_or(&[])
+    let declared = unsqueeze_axes(node, fold)?;
+    let out_rank = input.shape.len() + declared.len();
+    let mut axes: Vec<u16> = declared
         .iter()
-        .map(|&value| value as u16)
+        .map(|&axis| if axis < 0 { axis + out_rank as i64 } else { axis } as u16)
         .collect();
     axes.sort_unstable();
-    let out_rank = input.shape.len() + axes.len();
     let mut out_shape = Vec::with_capacity(out_rank);
     let mut view: Vec<Option<u16>> = Vec::with_capacity(out_rank);
     let mut input_axis = 0usize;
@@ -2402,6 +2608,17 @@ fn lower_unsqueeze(
         );
     }
     Ok(())
+}
+
+/// `Unsqueeze`'s axes: the second input (opset 13+, a lower-time constant)
+/// or the `axes` attribute (earlier opsets).
+fn unsqueeze_axes(node: &NodeProto<'_>, fold: &FoldState) -> Result<Vec<i64>, LowerError> {
+    if optional_input(node, 1).is_some() {
+        return extra::constant_operand(node, fold, 1);
+    }
+    Ok(attr_ints(node, "axes")
+        .map(<[i64]>::to_vec)
+        .unwrap_or_default())
 }
 
 /// `Constant(value: TensorProto)`: this pass only supports a *uniform*
@@ -3025,6 +3242,7 @@ fn lower_loop(
 fn lower_reduce(
     program: &mut Vec<Op>,
     values: &mut BTreeMap<String, Value>,
+    fold: &FoldState,
     node: &NodeProto<'_>,
     body: ScalarOp,
     init: ReduceInit,
@@ -3039,7 +3257,7 @@ fn lower_reduce(
             reason: "reduce lowering supports keepdims=0 only".to_string(),
         });
     }
-    let axes: Vec<usize> = attr_ints(node, "axes").unwrap_or(&[]).iter().map(|&value| if value < 0 { value + rank as i64 } else { value } as usize).collect();
+    let axes: Vec<usize> = extra::reduce_axes(node, fold)?.iter().map(|&value| if value < 0 { value + rank as i64 } else { value } as usize).collect();
     let kept: Vec<u16> = (0..rank as u16)
         .filter(|axis| !axes.contains(&(*axis as usize)))
         .collect();
@@ -3076,12 +3294,13 @@ fn lower_reduce(
 fn lower_reduce_mean(
     program: &mut Vec<Op>,
     values: &mut BTreeMap<String, Value>,
+    fold: &FoldState,
     node: &NodeProto<'_>,
 ) -> Result<(), LowerError> {
     let input = lookup(values, node, 0)?.clone();
     let rank = input.shape.len();
     let keepdims = attr_int(node, "keepdims").unwrap_or(1);
-    let mut axes: Vec<usize> = attr_ints(node, "axes").unwrap_or(&[]).iter().map(|&value| if value < 0 { value + rank as i64 } else { value } as usize).collect();
+    let mut axes: Vec<usize> = extra::reduce_axes(node, fold)?.iter().map(|&value| if value < 0 { value + rank as i64 } else { value } as usize).collect();
     if axes.is_empty() {
         axes = (0..rank).collect();
     }
