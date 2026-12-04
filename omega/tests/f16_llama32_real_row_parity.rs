@@ -9,7 +9,7 @@
 //! the row-blocked body with `BlockBodyNotRendered` (needs `instrument`, which exports the
 //! diagnostic seam).
 //!
-//! Skips (does not fail) when the checkpoint is absent on this host, matching
+//! Fails, naming the env var, when the var is unset or the file or tensor is absent, matching
 //! `q5_0_real_checkpoint_parity.rs`; once the file is present a tensor that is not F16 fails.
 
 #![cfg(all(feature = "metal", target_os = "macos"))]
@@ -81,7 +81,7 @@ fn real_gguf_header(path: &std::path::Path) -> Option<(ParsedGguf, u64, std::fs:
 }
 
 fn real_tensor_rows(file: &mut std::fs::File, parsed: &ParsedGguf, file_len: u64, name: &str, rows: usize) -> (Vec<u8>, usize) {
-    let tensor = parsed.tensors.iter().find(|candidate| candidate.name == name).unwrap_or_else(|| panic!("{name} is in the llama-3.2 f16 checkpoint"));
+    let tensor = parsed.tensors.iter().find(|candidate| candidate.name == name).unwrap_or_else(|| panic!("tensor {name} is absent from the checkpoint named by PROXIMA_LLAMA32_F16_GGUF"));
     assert_eq!(tensor.ggml_type, GgmlType::F16, "{name} is F16 in the llama-3.2 f16 checkpoint");
     let in_dim = tensor.dims[0] as usize;
     let out_dim = tensor.dims[1] as usize;
@@ -152,10 +152,9 @@ fn relative_difference(actual: &[f32], expected: &[f64]) -> (f64, f64) {
 fn parity_case(tensor_name: &str, rows_to_check: usize) {
     let path_buf = real_llama32_f16_gguf_path();
     let path = std::path::Path::new(&path_buf);
-    let Some((parsed, file_len, mut file)) = real_gguf_header(path) else {
-        eprintln!("real gguf file not found at {path_buf:?} (set PROXIMA_LLAMA32_F16_GGUF); test skipped");
-        return;
-    };
+    let (parsed, file_len, mut file) = real_gguf_header(path).unwrap_or_else(|| {
+        panic!("PROXIMA_LLAMA32_F16_GGUF is not set or names a missing or unparseable gguf: export it as the checkpoint path")
+    });
     let (weight_bytes, in_dim) = real_tensor_rows(&mut file, &parsed, file_len, tensor_name, rows_to_check);
     assert_eq!(in_dim, HIDDEN, "{tensor_name} reduces over the llama-3.2 hidden size");
     let rows = weight_bytes.len() / (in_dim * 2);

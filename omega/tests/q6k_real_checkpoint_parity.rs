@@ -7,7 +7,7 @@
 //! 524 MB of f32 before Metal ever saw it. This is the shape this landing
 //! exists for.
 //!
-//! Skips (does not fail) when the real file is not present on this host --
+//! Fails, naming the env var, when the var is unset or the file or tensor is absent --
 //! matching `proxima-tensor/src/cpu.rs`'s own `REAL_OPENCHAT_GGUF_PATH`
 //! tests, which this file's fixture-reading code mirrors (that helper is
 //! private to `cpu.rs`'s test module, so it is restated here rather than
@@ -90,17 +90,17 @@ fn real_tensor_bytes(
     file_len: u64,
     name: &str,
     expect_type: GgmlType,
-) -> Option<(Vec<u8>, usize, usize)> {
+) -> (Vec<u8>, usize, usize) {
     let tensor = parsed
         .tensors
         .iter()
-        .find(|candidate| candidate.name == name)?;
+        .find(|candidate| candidate.name == name)
+        .unwrap_or_else(|| panic!("tensor {name} is absent from the checkpoint named by PROXIMA_OPENCHAT_GGUF"));
     if tensor.ggml_type != expect_type {
-        eprintln!(
-            "real_tensor_bytes: {name} is {:?} in this file, not {expect_type:?} -- test skipped, not faked",
+        panic!(
+            "tensor {name} is {:?} in the checkpoint named by PROXIMA_OPENCHAT_GGUF, not {expect_type:?}",
             tensor.ggml_type
         );
-        return None;
     }
     let in_dim = tensor.dims[0] as usize;
     let out_dim = tensor.dims[1] as usize;
@@ -112,7 +112,7 @@ fn real_tensor_bytes(
         .expect("seek to tensor data");
     file.read_exact(&mut buf)
         .expect("read exact tensor byte range");
-    Some((buf, in_dim, out_dim))
+    (buf, in_dim, out_dim)
 }
 
 /// `[rows, k] x [k, 1] -> [rows, 1]`, `weight_dtype` distinguishing "packed
@@ -173,22 +173,20 @@ fn matmul_program(rows: u32, k: u32, weight_dtype: DType) -> (Vec<Op>, NodeId) {
 const ROWS_TO_CHECK: usize = 64;
 
 #[test]
+#[ignore = "needs PROXIMA_OPENCHAT_GGUF: a host checkpoint file; run with --run-ignored only"]
 fn metal_matmul_on_real_output_weight_q6k_bytes_matches_the_dequantized_f32_cpu_path() {
     let path_buf = real_openchat_gguf_path();
     let path = std::path::Path::new(&path_buf);
-    let Some((parsed, file_len, mut file)) = real_gguf_header(path) else {
-        eprintln!("real gguf file not found at {path_buf:?} (set PROXIMA_OPENCHAT_GGUF); test skipped");
-        return;
-    };
-    let Some((weight_bytes, in_dim, out_dim)) = real_tensor_bytes(
+    let (parsed, file_len, mut file) = real_gguf_header(path).unwrap_or_else(|| {
+        panic!("PROXIMA_OPENCHAT_GGUF is not set or names a missing or unparseable gguf: export it as the checkpoint path")
+    });
+    let (weight_bytes, in_dim, out_dim) = real_tensor_bytes(
         &mut file,
         &parsed,
         file_len,
         "output.weight",
         GgmlType::Q6_K,
-    ) else {
-        return;
-    };
+    );
 
     let blocks_per_row = in_dim / q6_k::QK_K;
     assert_eq!(

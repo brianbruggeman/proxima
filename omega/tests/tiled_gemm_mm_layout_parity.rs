@@ -132,11 +132,10 @@ fn real_tensor_bytes(
         return Ok(None);
     };
     if tensor.ggml_type != expect_type {
-        eprintln!(
-            "real_tensor_bytes: {name} is {:?} in this file, not {expect_type:?} -- test skipped, not faked",
+        return Err(format!(
+            "tensor {name} is {:?} in the checkpoint, not {expect_type:?}",
             tensor.ggml_type
-        );
-        return Ok(None);
+        ));
     }
     let in_dim = tensor.dims[0] as usize;
     let out_dim = tensor.dims[1] as usize;
@@ -296,16 +295,13 @@ fn run_lever_byte_identity(
 fn check_q4_0(tensor_name: &str, case: &Case) -> TestResult<()> {
     let path_buf = real_gemma4_gguf_path();
     let path = std::path::Path::new(&path_buf);
-    let Some((parsed, file_len, mut file)) = real_gguf_header(path)? else {
-        eprintln!("real gguf file not found at {path_buf:?} (set PROXIMA_GEMMA4_E2B_GGUF); test skipped");
-        return Ok(());
-    };
-    let Some((weight_bytes, in_dim, out_dim)) =
-        real_tensor_bytes(&mut file, &parsed, file_len, tensor_name, GgmlType::Q4_0)?
-    else {
-        eprintln!("{tensor_name} not found or not Q4_0 in this checkpoint; test skipped");
-        return Ok(());
-    };
+    let (parsed, file_len, mut file) = real_gguf_header(path)?.ok_or_else(|| {
+        "PROXIMA_GEMMA4_E2B_GGUF is not set or names a missing or unparseable gguf: export it as the checkpoint path".to_string()
+    })?;
+    let (weight_bytes, in_dim, out_dim) =
+        real_tensor_bytes(&mut file, &parsed, file_len, tensor_name, GgmlType::Q4_0)?.ok_or_else(|| {
+            format!("tensor {tensor_name} is absent from the checkpoint named by PROXIMA_GEMMA4_E2B_GGUF")
+        })?;
     let row_bytes = in_dim / q4_0::QK4_0 * q4_0::BLOCK_BYTES;
     let rows = case.rows_wanted.min(out_dim);
     run_lever_byte_identity(
@@ -320,16 +316,13 @@ fn check_q4_0(tensor_name: &str, case: &Case) -> TestResult<()> {
 fn check_q4k(tensor_name: &str, case: &Case) -> TestResult<()> {
     let path_string = real_q4k_gguf_path();
     let path = std::path::Path::new(&path_string);
-    let Some((parsed, file_len, mut file)) = real_gguf_header(path)? else {
-        eprintln!("real gguf file not found at {path_string}; test skipped");
-        return Ok(());
-    };
-    let Some((weight_bytes, in_dim, out_dim)) =
-        real_tensor_bytes(&mut file, &parsed, file_len, tensor_name, GgmlType::Q4_K)?
-    else {
-        eprintln!("{tensor_name} not found or not Q4_K in this checkpoint; test skipped");
-        return Ok(());
-    };
+    let (parsed, file_len, mut file) = real_gguf_header(path)?.ok_or_else(|| {
+        "PROXIMA_OPENCHAT_GGUF is not set or names a missing or unparseable gguf: export it as the checkpoint path".to_string()
+    })?;
+    let (weight_bytes, in_dim, out_dim) =
+        real_tensor_bytes(&mut file, &parsed, file_len, tensor_name, GgmlType::Q4_K)?.ok_or_else(|| {
+            format!("tensor {tensor_name} is absent from the checkpoint named by PROXIMA_OPENCHAT_GGUF")
+        })?;
     let row_bytes = in_dim / q4_k::QK_K * q4_k::BLOCK_BYTES;
     let rows = case.rows_wanted.min(out_dim);
     run_lever_byte_identity(
@@ -434,6 +427,7 @@ fn q4_0_mm_layout_matches_row_major_on_the_generic_activation_read() -> TestResu
 }
 
 #[test]
+#[ignore = "needs PROXIMA_OPENCHAT_GGUF: a host checkpoint file; run with --run-ignored only"]
 fn q4k_mm_layout_matches_row_major_with_a_full_tile_grid() -> TestResult<()> {
     let case = Case {
         tokens: 512,
@@ -446,6 +440,7 @@ fn q4k_mm_layout_matches_row_major_with_a_full_tile_grid() -> TestResult<()> {
 }
 
 #[test]
+#[ignore = "needs PROXIMA_OPENCHAT_GGUF: a host checkpoint file; run with --run-ignored only"]
 fn q4k_mm_layout_matches_row_major_with_partial_tiles() -> TestResult<()> {
     let case = Case {
         tokens: 510,
@@ -497,6 +492,7 @@ fn q4_0_dynamic_threadgroup_memory_matches_the_declared_array_on_the_row_major_l
 }
 
 #[test]
+#[ignore = "needs PROXIMA_OPENCHAT_GGUF: a host checkpoint file; run with --run-ignored only"]
 fn q4k_dynamic_threadgroup_memory_matches_the_declared_array_with_partial_tiles() -> TestResult<()>
 {
     let case = Case {

@@ -20,8 +20,7 @@
 //! `tiled_gemm_direct_store_parity.rs` reads; `Q4_K` from the same
 //! `openchat-3.5-1210.Q4_K_S.gguf` checkpoint `q4k_real_checkpoint_parity.rs`
 //! reads (overridable via `PROXIMA_OPENCHAT_GGUF`), per guiding-principles
-//! §9. Skips (does not fail) when a real file or tensor is not present on
-//! this host, matching every other real-checkpoint test's posture.
+//! §9. Fails, naming the env var, when the var is unset or the file or tensor is absent, matching every other real-checkpoint test's posture.
 
 #![cfg(all(feature = "metal", feature = "metal-tiled-gemm", target_os = "macos"))]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
@@ -104,17 +103,18 @@ fn real_tensor_bytes(
     file_len: u64,
     name: &str,
     expect_type: GgmlType,
-) -> Option<(Vec<u8>, usize, usize)> {
+    checkpoint_var: &str,
+) -> (Vec<u8>, usize, usize) {
     let tensor = parsed
         .tensors
         .iter()
-        .find(|candidate| candidate.name == name)?;
+        .find(|candidate| candidate.name == name)
+        .unwrap_or_else(|| panic!("tensor {name} is absent from the checkpoint named by {checkpoint_var}"));
     if tensor.ggml_type != expect_type {
-        eprintln!(
-            "real_tensor_bytes: {name} is {:?} in this file, not {expect_type:?} -- test skipped, not faked",
+        panic!(
+            "tensor {name} is {:?} in the checkpoint named by {checkpoint_var}, not {expect_type:?}",
             tensor.ggml_type
         );
-        return None;
     }
     let in_dim = tensor.dims[0] as usize;
     let out_dim = tensor.dims[1] as usize;
@@ -126,7 +126,7 @@ fn real_tensor_bytes(
         .expect("seek to tensor data");
     file.read_exact(&mut buf)
         .expect("read exact tensor byte range");
-    Some((buf, in_dim, out_dim))
+    (buf, in_dim, out_dim)
 }
 
 /// Same iteration-space convention as `tiled_gemm_direct_store_parity.rs`'s
@@ -294,16 +294,10 @@ fn check_q4_0(
 ) {
     let path_buf = real_gemma4_gguf_path();
     let path = std::path::Path::new(&path_buf);
-    let Some((parsed, file_len, mut file)) = real_gguf_header(path) else {
-        eprintln!("real gguf file not found at {path_buf:?} (set PROXIMA_GEMMA4_E2B_GGUF); test skipped");
-        return;
-    };
-    let Some((weight_bytes, in_dim, out_dim)) =
-        real_tensor_bytes(&mut file, &parsed, file_len, tensor_name, GgmlType::Q4_0)
-    else {
-        eprintln!("{tensor_name} not found or not Q4_0 in this checkpoint; test skipped");
-        return;
-    };
+    let (parsed, file_len, mut file) = real_gguf_header(path).unwrap_or_else(|| {
+        panic!("PROXIMA_GEMMA4_E2B_GGUF is not set or names a missing or unparseable gguf: export it as the checkpoint path")
+    });
+    let (weight_bytes, in_dim, out_dim) = real_tensor_bytes(&mut file, &parsed, file_len, tensor_name, GgmlType::Q4_0, "PROXIMA_GEMMA4_E2B_GGUF");
 
     let blocks_per_row = in_dim / q4_0::QK4_0;
     let row_bytes = blocks_per_row * q4_0::BLOCK_BYTES;
@@ -330,16 +324,10 @@ fn check_q4k(
 ) {
     let path_string = real_q4k_gguf_path();
     let path = std::path::Path::new(&path_string);
-    let Some((parsed, file_len, mut file)) = real_gguf_header(path) else {
-        eprintln!("real gguf file not found at {path_string}; test skipped");
-        return;
-    };
-    let Some((weight_bytes, in_dim, out_dim)) =
-        real_tensor_bytes(&mut file, &parsed, file_len, tensor_name, GgmlType::Q4_K)
-    else {
-        eprintln!("{tensor_name} not found or not Q4_K in this checkpoint; test skipped");
-        return;
-    };
+    let (parsed, file_len, mut file) = real_gguf_header(path).unwrap_or_else(|| {
+        panic!("PROXIMA_OPENCHAT_GGUF is not set or names a missing or unparseable gguf: export it as the checkpoint path")
+    });
+    let (weight_bytes, in_dim, out_dim) = real_tensor_bytes(&mut file, &parsed, file_len, tensor_name, GgmlType::Q4_K, "PROXIMA_OPENCHAT_GGUF");
 
     let blocks_per_row = in_dim / q4_k::QK_K;
     let row_bytes = blocks_per_row * q4_k::BLOCK_BYTES;
@@ -394,6 +382,7 @@ fn q4_0_wide_weight_stage_matches_default_path_combined_with_direct_store() {
 /// `4096` a whole multiple of both `TILED_GEMM_BLOCK_K` (32) and
 /// `TILED_GEMM_BLOCK_M` (64).
 #[test]
+#[ignore = "needs PROXIMA_OPENCHAT_GGUF: a host checkpoint file; run with --run-ignored only"]
 fn q4k_wide_weight_stage_matches_default_path_at_a_fully_interior_shape() {
     check_q4k("blk.0.attn_q.weight", 32, 128, false, "fully_interior");
 }
@@ -402,6 +391,7 @@ fn q4k_wide_weight_stage_matches_default_path_at_a_fully_interior_shape() {
 /// partial-edge-tile shape [`q4_0_wide_weight_stage_matches_default_path_
 /// with_a_partial_edge_tile`] exercises for `Q4_0`.
 #[test]
+#[ignore = "needs PROXIMA_OPENCHAT_GGUF: a host checkpoint file; run with --run-ignored only"]
 fn q4k_wide_weight_stage_matches_default_path_with_a_partial_edge_tile() {
     check_q4k("blk.0.attn_q.weight", 32, 100, false, "partial_edge_tile");
 }

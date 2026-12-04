@@ -16,7 +16,7 @@
 //! `bits << 16` reinterpreted, no rounding table). This test proves that
 //! kernel is bit-correct against real checkpoint bytes.
 //!
-//! Skips (does not fail) when the real file is not present on this host --
+//! Fails, naming the env var, when the var is unset or the file or tensor is absent --
 //! matching every other `*_real_checkpoint_parity.rs` test in this
 //! workspace's posture.
 
@@ -124,17 +124,16 @@ fn matmul_program(rows: u32, k: u32, weight_dtype: DType) -> (Vec<Op>, NodeId) {
 }
 
 #[test]
+#[ignore = "needs PROXIMA_QWEN3_MLX_SAFETENSORS: a host checkpoint file; run with --run-ignored only"]
 fn metal_matmul_on_real_mlp_gate_biases_bf16_bytes_matches_the_dequantized_f32_cpu_path() {
     let path_buf = real_qwen3_safetensors_path();
     let path = std::path::Path::new(&path_buf);
-    let Some((manifest, data_start, mut file)) = real_manifest(path) else {
-        eprintln!("real safetensors file not found at {path_buf:?} (set PROXIMA_QWEN3_MLX_SAFETENSORS); test skipped");
-        return;
-    };
-    let Some(entry) = manifest.tensor(TARGET_TENSOR) else {
-        eprintln!("{TARGET_TENSOR} not present in this checkpoint; test skipped");
-        return;
-    };
+    let (manifest, data_start, mut file) = real_manifest(path).unwrap_or_else(|| {
+        panic!("PROXIMA_QWEN3_MLX_SAFETENSORS is not set or names a missing or unparseable safetensors file: export it as the checkpoint path")
+    });
+    let entry = manifest.tensor(TARGET_TENSOR).unwrap_or_else(|| {
+        panic!("tensor {TARGET_TENSOR} is absent from the checkpoint named by PROXIMA_QWEN3_MLX_SAFETENSORS")
+    });
     assert_eq!(
         entry.dtype,
         DType::BFLOAT16,

@@ -9,7 +9,7 @@
 //! tolerance `q4_0_real_checkpoint_parity.rs` uses, and carries a control: the same device output
 //! compared against an oracle whose neighbouring rows are swapped must exceed that tolerance.
 //!
-//! Skips (does not fail) when the real file is not present on this host, matching
+//! Fails, naming the env var, when the var is unset or the file or tensor is absent, matching
 //! `q4_0_real_checkpoint_parity.rs`; once the file is present a tensor that is not `Q5_0` fails.
 
 #![cfg(all(feature = "metal", target_os = "macos"))]
@@ -79,7 +79,7 @@ fn real_tensor_bytes(file: &mut std::fs::File, parsed: &ParsedGguf, file_len: u6
         .tensors
         .iter()
         .find(|candidate| candidate.name == name)
-        .unwrap_or_else(|| panic!("{name} is in the qwen2.5 blob"));
+        .unwrap_or_else(|| panic!("tensor {name} is absent from the checkpoint named by PROXIMA_QWEN25_Q5_0_GGUF"));
     assert_eq!(tensor.ggml_type, GgmlType::Q5_0, "{name} is Q5_0 in the qwen2.5 blob");
     let in_dim = tensor.dims[0] as usize;
     let out_dim = tensor.dims[1] as usize;
@@ -137,10 +137,9 @@ fn relative_difference(actual: &[f32], expected: &[f32]) -> (f32, f32) {
 fn parity_case(tensor_name: &str, rows_to_check: usize) {
     let path_buf = real_qwen25_gguf_path();
     let path = std::path::Path::new(&path_buf);
-    let Some((parsed, file_len, mut file)) = real_gguf_header(path) else {
-        eprintln!("real gguf file not found at {path_buf:?} (set PROXIMA_QWEN25_Q5_0_GGUF); test skipped");
-        return;
-    };
+    let (parsed, file_len, mut file) = real_gguf_header(path).unwrap_or_else(|| {
+        panic!("PROXIMA_QWEN25_Q5_0_GGUF is not set or names a missing or unparseable gguf: export it as the checkpoint path")
+    });
     let (weight_bytes, in_dim, out_dim) = real_tensor_bytes(&mut file, &parsed, file_len, tensor_name);
     assert_eq!(in_dim, 896, "{tensor_name} reduces over the qwen2.5 hidden size, 28 blocks and not a multiple of 256");
     let row_bytes = (in_dim / q5_0::QK5_0) * q5_0::BLOCK_BYTES;
