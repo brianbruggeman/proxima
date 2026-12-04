@@ -1416,3 +1416,88 @@ pub(super) fn lower_hardmax(
     bind_output(values, node, 0, one_hot, input.shape);
     Ok(())
 }
+
+fn plan_over(
+    node: &NodeProto<'_>,
+    input: Value,
+    axes: Vec<usize>,
+) -> Result<ReducePlan, LowerError> {
+    if input.view.is_some() {
+        return Err(reject(
+            node,
+            alloc::format!(
+                "{} of a value carrying a virtual (Unsqueeze-inserted) axis view is not lowered",
+                node.op_type
+            ),
+        ));
+    }
+    if let Some(&axis) = axes.iter().find(|&&axis| input.shape[axis] == 0) {
+        return Err(reject(
+            node,
+            alloc::format!(
+                "{} over the zero-extent axis {axis} (an empty set) is not lowered",
+                node.op_type
+            ),
+        ));
+    }
+    let kept = (0..input.shape.len() as u16)
+        .filter(|axis| !axes.contains(&usize::from(*axis)))
+        .collect();
+    Ok(ReducePlan {
+        input,
+        axes,
+        kept,
+        keepdims: true,
+    })
+}
+
+fn global_plan(
+    values: &alloc::collections::BTreeMap<String, Value>,
+    node: &NodeProto<'_>,
+) -> Result<ReducePlan, LowerError> {
+    let input = lookup(values, node, 0)?.clone();
+    let rank = input.shape.len();
+    if rank < 3 {
+        return Err(reject(
+            node,
+            alloc::format!(
+                "{} needs rank >= 3 (N, C, spatial axes), got rank {rank}",
+                node.op_type
+            ),
+        ));
+    }
+    plan_over(node, input, (2..rank).collect())
+}
+
+fn mean_of(program: &mut Vec<Op>, plan: &ReducePlan, source: NodeId) -> NodeId {
+    let total = reduce_over(program, plan, ScalarOp::Add, ReduceInit::Zero, source);
+    let count: u64 = plan
+        .axes
+        .iter()
+        .map(|&axis| plan.input.shape[axis])
+        .product();
+    pointwise_constant(
+        program,
+        ScalarOp::Divide,
+        total,
+        count as _,
+        plan.kept.len(),
+    )
+}
+
+/// `GlobalAveragePool(X)`: the mean over every spatial axis `[2, rank)`,
+/// kept as size-1 axes. A [`ReducePlan`] over the spatial axes feeds
+/// [`reduce_over`]'s `Reduce(+)` and one divide by the constant `count`
+/// at the kept rank, the same sum-then-scale [`super::lower_reduce_mean`]
+/// builds; [`bind_reduced`] reinserts the spatial axes as virtual size-1
+/// axes. Rank below 3 and a zero-extent spatial axis are typed errors.
+pub(super) fn lower_global_average_pool(
+    program: &mut Vec<Op>,
+    values: &mut alloc::collections::BTreeMap<String, Value>,
+    node: &NodeProto<'_>,
+) -> Result<(), LowerError> {
+    let plan = global_plan(values, node)?;
+    let mean = mean_of(program, &plan, plan.input.node);
+    bind_reduced(values, node, &plan, mean);
+    Ok(())
+}

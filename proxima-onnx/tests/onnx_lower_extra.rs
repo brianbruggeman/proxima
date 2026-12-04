@@ -1429,3 +1429,54 @@ fn onnx_lower_extra_hardmax_rejects_an_axis_out_of_range() {
 
     assert_rejected(&outcome, "Hardmax", "axis 3");
 }
+
+macro_rules! single_input {
+    ($op_type:expr, $attribute:expr, $shape:expr, $data:expr) => {
+        run(
+            vec![node($op_type, &["x"], "y", $attribute)],
+            vec![float_tensor("x", $shape, $data)],
+        )
+    };
+}
+
+// node test test_globalaveragepool_precomputed: the mean of 1..9 is 5
+#[test]
+fn onnx_lower_extra_global_average_pool_node_precomputed() {
+    let input = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0];
+    let (actual, _) = single_input!("GlobalAveragePool", Vec::new(), &[1, 1, 3, 3], &input)
+        .expect("lower GlobalAveragePool");
+
+    assert_close!("GlobalAveragePool", actual, [5.0]);
+}
+
+// two channels over a 2x2 plane: [1, 2, 3, 4] and [10, 20, 30, 40]
+#[test]
+fn onnx_lower_extra_global_average_pool_means_each_channel() {
+    let input = [1.0, 2.0, 3.0, 4.0, 10.0, 20.0, 30.0, 40.0];
+    let (actual, _) = single_input!("GlobalAveragePool", Vec::new(), &[1, 2, 2, 2], &input)
+        .expect("lower GlobalAveragePool");
+
+    assert_close!("GlobalAveragePool", actual, [2.5, 25.0]);
+}
+
+// rank 3 has one spatial axis: batch of one, channels [1, 2, 3] and [5, 5, 5]
+#[test]
+fn onnx_lower_extra_global_average_pool_over_one_spatial_axis() {
+    let input = [1.0, 2.0, 3.0, 5.0, 5.0, 5.0];
+    let (actual, _) = single_input!("GlobalAveragePool", Vec::new(), &[1, 2, 3], &input)
+        .expect("lower GlobalAveragePool");
+
+    assert_close!("GlobalAveragePool", actual, [2.0, 5.0]);
+}
+
+#[test]
+fn onnx_lower_extra_global_average_pool_rejects_rank_two() {
+    let outcome = single_input!(
+        "GlobalAveragePool",
+        Vec::new(),
+        &[2, 3],
+        &[1.0, 2.0, 3.0, 4.0, 5.0, 6.0]
+    );
+
+    assert_rejected(&outcome, "GlobalAveragePool", "needs rank >= 3");
+}
