@@ -92,7 +92,7 @@ Under the hood this expands to a fresh, unnamed tuple struct — `struct __Proxi
 
 What tier(s) the resulting value reaches depends entirely on the closure's own shape, and this is where `pipe!` and `#[proxima::piped]` genuinely diverge, not just in spelling:
 
-- **A plain (non-`async`) closure** — `|input: u64| -> Result<u64, Infallible> { .. }` — is wrapped in `core::future::ready`, whose future is `Unpin` unconditionally. It reaches `Pipe` *and* `UnpinPipe` by default, and — write `pipe!(.., send)` and nothing else changes about the closure — climbs to all four: `Pipe`, `SendPipe`, `UnpinPipe`, `UnpinSendPipe` in one expansion (`pipe_bang.rs:369–377`, `sync_closure_with_send_emits_all_four_tiers`), exactly the impl-all closure `#[proxima::piped]` computes (section 6).
+- **A plain (non-`async`) closure** — `|input: u64| -> Result<u64, Infallible> { .. }` — is wrapped in `core::future::ready`, whose future is `Unpin` unconditionally. It reaches `Pipe` *and* `UnpinPipe` by default, and — write `pipe!(.., send)` and nothing else changes about the closure — climbs to all four: `Pipe`, `SendPipe`, `UnpinPipe`, `UnpinSendPipe` in one expansion (`pipe_bang.rs:394–402`, `sync_closure_with_send_emits_all_four_tiers`), exactly the impl-all closure `#[proxima::piped]` computes (section 6).
 - **An `async` closure** — `async move |input: u64| -> Result<u64, Infallible> { .. }`, stable since Rust 1.85 — is called straight through with no wrapper, zero extra cost. It reaches **`Pipe` only**, and two climbs are refused outright, each for a distinct, real reason (`pipe_bang.rs:216–227`, and proven by a real compile error below):
 
 ```rust,compile_fail
@@ -115,7 +115,7 @@ This is a sharper distinction than "async closures are just more limited." An `a
 
 `unpin` on an async closure is refused for an unrelated, equally real reason — this bridge is deliberately **zero-box**: it never reaches for `Box::pin` the way `#[proxima::piped(unpin, boxed)]` can (Foundations §7). An async closure's body is a compiler-generated state machine, which is `!Unpin` by construction, and there is no escape hatch here to make it `Unpin` without a heap allocation. If you need that climb, the macro's own error tells you the exit: hand-write the closure as a real `async fn` and lift *that* with `#[proxima::piped(unpin, boxed)]`, paying the one allocation per call explicitly, at the one macro that offers it.
 
-A closure lifted either way must spell out its return type — `-> Result<Out, Err>` — because the macro reads that annotation; it does no type inference of its own (`pipe_bang.rs:255–264`). And passing an expression that is *not* a closure literal (an already-built pipe value) passes through unchanged — there is nothing to lift.
+A closure lifted either way must spell out its return type — `-> Result<Out, Err>` — because the macro reads that annotation; it does no type inference of its own (`pipe_bang.rs:246–257`). And passing an expression that is *not* a closure literal (an already-built pipe value) passes through unchanged — there is nothing to lift.
 
 ## 5. `filter!`, `fanout!`, `fanin!`: the same bridge, three shapes
 
@@ -293,8 +293,8 @@ impl App {
 
 The four shapes, each a real, already-tested call site:
 
-- **`ViaPipe`** — a handler-shaped pipe: anything implementing `Handler` (which is blanket-implemented for every `SendPipe<In = Request<Bytes>, Out = Response<Bytes>, Err = ProximaError>`, per Foundations §13) — a `#[proxima::piped(send)]`-generated struct, or a hand-written one. `src/app.rs:1465–1472`.
-- **`ViaFn`** — a *bare* `async fn(Request<Bytes>) -> Result<Response<Bytes>, ProximaError>`, with no `#[proxima::piped]` at all. `mount` wraps it in a small internal `FnHandler` adapter to reach `Handler` the same way `ViaPipe` does (`src/app.rs:1474–1506`) — the one sanctioned app-edge blanket this design needs, never library machinery.
+- **`ViaPipe`** — a handler-shaped pipe: anything implementing `Handler` (which is blanket-implemented for every `SendPipe<In = Request<Bytes>, Out = Response<Bytes>, Err = ProximaError>`, per Foundations §13) — a `#[proxima::piped(send)]`-generated struct, or a hand-written one. `src/app.rs:1488–1495`.
+- **`ViaFn`** — a *bare* `async fn(Request<Bytes>) -> Result<Response<Bytes>, ProximaError>`, with no `#[proxima::piped]` at all. `mount` wraps it in a small internal `FnHandler` adapter to reach `Handler` the same way `ViaPipe` does (`src/app.rs:1497–1529`) — the one sanctioned app-edge blanket this design needs, never library machinery.
 - **`ViaName`** — a registered pipe name, `&str` or `String`, looked up in the app's own registry at mount time. Real usage: `app.mount("/foo", "cache")` (`src/app.rs:1814–1820`, test `unmatched_path_returns_404`).
 - **`ViaTarget`** — an already-built `MountTarget` passed straight through, unchanged — the shape the daemon control plane uses when it has already resolved a handle or a name itself (`src/app.rs:1459–1463`).
 
