@@ -9897,9 +9897,10 @@ fn matmul_q4k_q8k_f32_agrees_with_dequantize_then_matmul_within_a_measured_toler
 #[cfg(feature = "q4k-int8-dot")]
 #[test]
 fn matmul_q4k_f32_matches_an_f64_dequant_reference_tighter_than_the_int8_path_on_a_real_row() {
-    let path = std::path::Path::new(REAL_OPENCHAT_GGUF_PATH);
+    let openchat = real_openchat_gguf_path();
+    let path = std::path::Path::new(&openchat);
     let Some((parsed, file_len, mut file)) = real_gguf_header(path) else {
-        eprintln!("real gguf file not found at {REAL_OPENCHAT_GGUF_PATH}; test skipped");
+        eprintln!("real gguf file not found: set PROXIMA_OPENCHAT_GGUF to its path; test skipped");
         return;
     };
     let Some((weight_bytes, in_dim, out_dim)) = real_tensor_bytes(
@@ -10569,9 +10570,10 @@ fn quant_dot_rejects_a_codec_with_no_int8_dot_kernel() {
 #[cfg(all(q4k_dotprod, feature = "q4k-int8-dot"))]
 #[test]
 fn mins_correction_neon_agrees_with_get_scale_min_k4_scalar_route_on_real_gguf_bytes() {
-    let path = std::path::Path::new(REAL_OPENCHAT_GGUF_PATH);
+    let openchat = real_openchat_gguf_path();
+    let path = std::path::Path::new(&openchat);
     let Some((parsed, file_len, mut file)) = real_gguf_header(path) else {
-        eprintln!("real gguf file not found at {REAL_OPENCHAT_GGUF_PATH}; test skipped");
+        eprintln!("real gguf file not found: set PROXIMA_OPENCHAT_GGUF to its path; test skipped");
         return;
     };
     let Some((weight_bytes, _in_dim, _out_dim)) = real_tensor_bytes(
@@ -10639,9 +10641,10 @@ fn mins_correction_neon_agrees_with_get_scale_min_k4_scalar_route_on_real_gguf_b
 #[cfg(all(q4k_dotprod, feature = "q5k-int8-dot"))]
 #[test]
 fn q5k_mins_correction_neon_agrees_with_get_scale_min_k4_scalar_route_on_real_gguf_bytes() {
-    let path = std::path::Path::new(REAL_OPENCHAT_GGUF_PATH);
+    let openchat = real_openchat_gguf_path();
+    let path = std::path::Path::new(&openchat);
     let Some((parsed, file_len, mut file)) = real_gguf_header(path) else {
-        eprintln!("real gguf file not found at {REAL_OPENCHAT_GGUF_PATH}; test skipped");
+        eprintln!("real gguf file not found: set PROXIMA_OPENCHAT_GGUF to its path; test skipped");
         return;
     };
     let Some((weight_bytes, _in_dim, _out_dim)) = real_tensor_bytes(
@@ -13823,7 +13826,9 @@ fn real_tensor_bytes(
     feature = "q5k-int8-dot",
     feature = "q6k-int8-dot"
 ))]
-const REAL_OPENCHAT_GGUF_PATH: &str = "/Users/brianbruggeman/.lmstudio/models/TheBloke/openchat-3.5-1210-GGUF/openchat-3.5-1210.Q4_K_S.gguf";
+fn real_openchat_gguf_path() -> String {
+    std::env::var("PROXIMA_OPENCHAT_GGUF").unwrap_or_default()
+}
 
 /// [`matmul_q5k_q8k_f32`]/[`matmul_q5k_q8k_portable_f32`] agree with
 /// [`matmul_q5k_f32`] (the dequantize-then-fold reference path) on the
@@ -13836,9 +13841,10 @@ const REAL_OPENCHAT_GGUF_PATH: &str = "/Users/brianbruggeman/.lmstudio/models/Th
 #[cfg(feature = "q5k-int8-dot")]
 #[test]
 fn matmul_q5k_q8k_f32_agrees_with_dequantize_then_fold_on_real_gguf_bytes() {
-    let path = std::path::Path::new(REAL_OPENCHAT_GGUF_PATH);
+    let openchat = real_openchat_gguf_path();
+    let path = std::path::Path::new(&openchat);
     let Some((parsed, file_len, mut file)) = real_gguf_header(path) else {
-        eprintln!("real gguf file not found at {REAL_OPENCHAT_GGUF_PATH}; test skipped");
+        eprintln!("real gguf file not found: set PROXIMA_OPENCHAT_GGUF to its path; test skipped");
         return;
     };
     let Some((weight_bytes, in_dim, out_dim)) = real_tensor_bytes(
@@ -13913,9 +13919,10 @@ fn matmul_q5k_q8k_f32_agrees_with_dequantize_then_fold_on_real_gguf_bytes() {
 #[cfg(feature = "q5k-int8-dot")]
 #[test]
 fn matmul_q5k_q8k_f32_agrees_with_dequantize_then_fold_on_real_gguf_bytes_ffn_down() {
-    let path = std::path::Path::new(REAL_OPENCHAT_GGUF_PATH);
+    let openchat = real_openchat_gguf_path();
+    let path = std::path::Path::new(&openchat);
     let Some((parsed, file_len, mut file)) = real_gguf_header(path) else {
-        eprintln!("real gguf file not found at {REAL_OPENCHAT_GGUF_PATH}; test skipped");
+        eprintln!("real gguf file not found: set PROXIMA_OPENCHAT_GGUF to its path; test skipped");
         return;
     };
     let Some((weight_bytes, in_dim, out_dim)) = real_tensor_bytes(
@@ -13977,9 +13984,10 @@ fn matmul_q5k_q8k_f32_agrees_with_dequantize_then_fold_on_real_gguf_bytes_ffn_do
 #[cfg(feature = "q6k-int8-dot")]
 #[test]
 fn matmul_q6k_q8k_f32_agrees_with_dequantize_then_fold_on_real_gguf_bytes() {
-    let path = std::path::Path::new(REAL_OPENCHAT_GGUF_PATH);
+    let openchat = real_openchat_gguf_path();
+    let path = std::path::Path::new(&openchat);
     let Some((parsed, file_len, mut file)) = real_gguf_header(path) else {
-        eprintln!("real gguf file not found at {REAL_OPENCHAT_GGUF_PATH}; test skipped");
+        eprintln!("real gguf file not found: set PROXIMA_OPENCHAT_GGUF to its path; test skipped");
         return;
     };
     let Some((weight_bytes, in_dim, out_dim)) = real_tensor_bytes(
@@ -14064,9 +14072,10 @@ fn matmul_q6k_q8k_f32_agrees_with_dequantize_then_fold_on_real_gguf_bytes() {
 #[cfg(feature = "q4k-int8-dot")]
 #[test]
 fn matmul_q4k_q8k_f32_wide_matches_leading_total_separate_narrow_calls_on_real_gguf_bytes() {
-    let path = std::path::Path::new(REAL_OPENCHAT_GGUF_PATH);
+    let openchat = real_openchat_gguf_path();
+    let path = std::path::Path::new(&openchat);
     let Some((parsed, file_len, mut file)) = real_gguf_header(path) else {
-        eprintln!("real gguf file not found at {REAL_OPENCHAT_GGUF_PATH}; test skipped");
+        eprintln!("real gguf file not found: set PROXIMA_OPENCHAT_GGUF to its path; test skipped");
         return;
     };
     let Some((weight_bytes, in_dim, out_dim)) = real_tensor_bytes(
@@ -14122,9 +14131,10 @@ fn matmul_q4k_q8k_f32_wide_matches_leading_total_separate_narrow_calls_on_real_g
 #[cfg(feature = "q4k-int8-dot")]
 #[test]
 fn matmul_q4k_q8k_f32_wide_matches_narrow_calls_at_prefill_widths_on_real_gguf_bytes() {
-    let path = std::path::Path::new(REAL_OPENCHAT_GGUF_PATH);
+    let openchat = real_openchat_gguf_path();
+    let path = std::path::Path::new(&openchat);
     let Some((parsed, file_len, mut file)) = real_gguf_header(path) else {
-        eprintln!("real gguf file not found at {REAL_OPENCHAT_GGUF_PATH}; test skipped");
+        eprintln!("real gguf file not found: set PROXIMA_OPENCHAT_GGUF to its path; test skipped");
         return;
     };
     let Some((weight_bytes, in_dim, out_dim)) = real_tensor_bytes(
@@ -14190,9 +14200,10 @@ fn matmul_q4k_q8k_f32_wide_matches_narrow_calls_at_prefill_widths_on_real_gguf_b
 #[cfg(feature = "q5k-int8-dot")]
 #[test]
 fn matmul_q5k_q8k_f32_wide_matches_leading_total_separate_narrow_calls_on_real_gguf_bytes() {
-    let path = std::path::Path::new(REAL_OPENCHAT_GGUF_PATH);
+    let openchat = real_openchat_gguf_path();
+    let path = std::path::Path::new(&openchat);
     let Some((parsed, file_len, mut file)) = real_gguf_header(path) else {
-        eprintln!("real gguf file not found at {REAL_OPENCHAT_GGUF_PATH}; test skipped");
+        eprintln!("real gguf file not found: set PROXIMA_OPENCHAT_GGUF to its path; test skipped");
         return;
     };
     let Some((weight_bytes, in_dim, out_dim)) = real_tensor_bytes(
@@ -14248,9 +14259,10 @@ fn matmul_q5k_q8k_f32_wide_matches_leading_total_separate_narrow_calls_on_real_g
 #[cfg(feature = "q6k-int8-dot")]
 #[test]
 fn matmul_q6k_q8k_f32_wide_matches_leading_total_separate_narrow_calls_on_real_gguf_bytes() {
-    let path = std::path::Path::new(REAL_OPENCHAT_GGUF_PATH);
+    let openchat = real_openchat_gguf_path();
+    let path = std::path::Path::new(&openchat);
     let Some((parsed, file_len, mut file)) = real_gguf_header(path) else {
-        eprintln!("real gguf file not found at {REAL_OPENCHAT_GGUF_PATH}; test skipped");
+        eprintln!("real gguf file not found: set PROXIMA_OPENCHAT_GGUF to its path; test skipped");
         return;
     };
     let Some((weight_bytes, in_dim, out_dim)) = real_tensor_bytes(
