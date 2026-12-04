@@ -107,6 +107,17 @@ enum Inbound {
 
 Source: `spawn_server` (`proxima-mqtt/tests/pubsub_round_trip.rs:59-97`), in a test that needs no external broker. Run: `cargo test -p proxima-mqtt --features listen --test pubsub_round_trip` (the `[[test]]` entry requires `listen`, `proxima-mqtt/Cargo.toml:104`).
 
+Microbench:
+
+| arm (proxima / incumbent) | what both arms time | proxima | incumbent | ratio | date | machine | commit | runs |
+|---|---|---|---|---|---|---|---|---|
+| `mqtt_real/proxima_connect` (`proxima-protocols/benches/bench_mqtt.rs:331`) / `mqtt_real/mqttbytes_connect` (`proxima-protocols/benches/bench_mqtt.rs:337`; crate `mqttbytes` 0.6.0) | decode one CONNECT packet from bytes; no socket | 9.3231 ns | 99.697 ns | 0.09 | 2026-12-04 | i7-9700K 8 cores, Linux 7.3.5-zen1 | 930bb0fcb18 | 100 |
+| `mqtt_real/proxima_publish_qos0` (`proxima-protocols/benches/bench_mqtt.rs:301`) / `mqtt_real/mqttbytes_publish_qos0` (`proxima-protocols/benches/bench_mqtt.rs:307`; crate `mqttbytes` 0.6.0) | decode one QoS 0 PUBLISH packet from bytes; no socket | 9.3083 ns | 71.392 ns | 0.13 | 2026-12-04 | i7-9700K 8 cores, Linux 7.3.5-zen1 | 930bb0fcb18 | 100 |
+| `mqtt_real/proxima_publish_qos1` (`proxima-protocols/benches/bench_mqtt.rs:316`) / `mqtt_real/mqttbytes_publish_qos1` (`proxima-protocols/benches/bench_mqtt.rs:322`; crate `mqttbytes` 0.6.0) | decode one QoS 1 PUBLISH packet from bytes; no socket | 9.7160 ns | 73.491 ns | 0.13 | 2026-12-04 | i7-9700K 8 cores, Linux 7.3.5-zen1 | 930bb0fcb18 | 100 |
+| `mqtt_workload_route_publish/proxima` (`proxima-protocols/benches/bench_mqtt.rs:395`) / `mqtt_workload_route_publish/mqttbytes` (`proxima-protocols/benches/bench_mqtt.rs:401`; crate `mqttbytes` 0.6.0; route a PUBLISH by topic prefix) | decode one PUBLISH and route it by topic prefix; both arms assert the same answer | 6.5370 ns | 63.071 ns | 0.10 | 2026-12-04 | i7-9700K 8 cores, Linux 7.3.5-zen1 | 930bb0fcb18 | 100 |
+
+Named part of the job: the broker decodes the packets a client sends and routes a PUBLISH by topic. The incumbent arm is `mqttbytes` 0.6.0 (`mqttbytes::v4::read`), the packet crate, not rumqttc itself; it allocates owned typed packets, so the bench header calls these rows incumbent-favouring (`proxima-protocols/benches/bench_mqtt.rs:15-28`) and the delta includes a scope difference. Encode, acks and sockets are not timed.
+
 What proxima adds or lacks for this job:
 
 - Adds: a broker at all, mounted on the same listener as every other protocol.
@@ -147,6 +158,14 @@ let client = MqttClientUpstream::new(transport, MqttClientConfig::default());
 
 Source: `MqttClientUpstream` (`proxima-mqtt/src/client/pipe.rs:73-78`), a doctest. Run: `cargo test -p proxima-mqtt --features client --doc`. The default port is 1883 (`proxima-mqtt/src/client/config.rs:16-18`).
 
+Microbench:
+
+| arm (proxima / incumbent) | what both arms time | proxima | incumbent | ratio | date | machine | commit | runs |
+|---|---|---|---|---|---|---|---|---|
+| `mqtt_real/proxima_connect` (`proxima-protocols/benches/bench_mqtt.rs:331`) / `mqtt_real/mqttbytes_connect` (`proxima-protocols/benches/bench_mqtt.rs:337`; crate `mqttbytes` 0.6.0) | decode one CONNECT packet from bytes; no socket | decode one CONNECT packet from bytes; no socket | 9.3231 ns | 99.697 ns | 2026-12-04 | i7-9700K 8 cores, Linux 7.3.5-zen1 | 930bb0fcb18 | 100 |
+
+Named part of the job: decode the CONNECT packet a client sends on connect, the broker's side of the handshake. The incumbent arm is `mqttbytes` 0.6.0 (`mqttbytes::v4::read`), the packet crate, not rumqttc itself; it allocates owned typed packets, so the bench header calls these rows incumbent-favouring (`proxima-protocols/benches/bench_mqtt.rs:15-28`) and the delta includes a scope difference. Encoding the CONNECT, the CONNACK reply and the socket are not timed.
+
 What proxima adds or lacks for this job:
 
 - Adds: the same two lines connect to any protocol. Only the DSN method changes.
@@ -158,6 +177,15 @@ What proxima adds or lacks for this job:
 The shape through the `Client` is a verb and a body. `PUBLISH`'s body is NUL-delimited segments, `topic \0 qos \0 retain \0 payload` (`PUBLISH`, `proxima-mqtt/src/client/pipe.rs:14-16`), and the reply payload is the raw MQTT wire bytes (`proxima-mqtt/src/client/pipe.rs:18-19`).
 
 Gap, no snippet. No compiled file calls `Client::call("PUBLISH", ..)` against an MQTT DSN: `grep -rn -E 'call\("(PUBLISH|SUBSCRIBE|UNSUBSCRIBE)"' --include='*.rs' . --exclude-dir=target --exclude-dir=.wt --exclude-dir=.claude` returns one line, `examples/protocol_fleet.rs:360`, which is the AMQP section, not MQTT (run 2026-12-03). The wire-level publish from a raw socket is under Subscribe below. Missing example: `Client::builder().mqtt(dsn)` then `.call("PUBLISH", "")` with a body in the documented segment layout.
+
+Microbench:
+
+| arm (proxima / incumbent) | what both arms time | proxima | incumbent | ratio | date | machine | commit | runs |
+|---|---|---|---|---|---|---|---|---|
+| `mqtt_real/proxima_publish_qos0` (`proxima-protocols/benches/bench_mqtt.rs:301`) / `mqtt_real/mqttbytes_publish_qos0` (`proxima-protocols/benches/bench_mqtt.rs:307`; crate `mqttbytes` 0.6.0) | decode one QoS 0 PUBLISH packet from bytes; no socket | decode one QoS 0 PUBLISH packet from bytes; no socket | 9.3083 ns | 71.392 ns | 2026-12-04 | i7-9700K 8 cores, Linux 7.3.5-zen1 | 930bb0fcb18 | 100 |
+| `mqtt_real/proxima_publish_qos1` (`proxima-protocols/benches/bench_mqtt.rs:316`) / `mqtt_real/mqttbytes_publish_qos1` (`proxima-protocols/benches/bench_mqtt.rs:322`; crate `mqttbytes` 0.6.0) | decode one QoS 1 PUBLISH packet from bytes; no socket | decode one QoS 1 PUBLISH packet from bytes; no socket | 9.7160 ns | 73.491 ns | 2026-12-04 | i7-9700K 8 cores, Linux 7.3.5-zen1 | 930bb0fcb18 | 100 |
+
+Named part of the job: decode the PUBLISH packet a publisher puts on the wire. The incumbent arm is `mqttbytes` 0.6.0 (`mqttbytes::v4::read`), the packet crate, not rumqttc itself; it allocates owned typed packets, so the bench header calls these rows incumbent-favouring (`proxima-protocols/benches/bench_mqtt.rs:15-28`) and the delta includes a scope difference. Encoding the PUBLISH, the PUBACK for QoS 1 and the socket are not timed.
 
 What proxima adds or lacks for this job:
 
@@ -222,6 +250,8 @@ async fn publish_delivers_to_a_subscribed_connection_across_two_sockets() {
 
 Source: `publish_delivers_to_a_subscribed_connection_across_two_sockets` (`proxima-mqtt/tests/pubsub_round_trip.rs:140-186`); `connect` and `read_one` are the helpers at `proxima-mqtt/tests/pubsub_round_trip.rs:99-137`, and the encoders are the sans-IO functions imported at `proxima-mqtt/tests/pubsub_round_trip.rs:22-24`. Run: `cargo test -p proxima-mqtt --features listen --test pubsub_round_trip publish_delivers_to_a_subscribed_connection_across_two_sockets`. It needs no external broker.
 
+Microbench: none in the tree yet. A bench must time, on each side, decoding one SUBSCRIBE packet, matching it against a stored topic filter and building the SUBACK and the forwarded PUBLISH: proxima's broker path and an incumbent broker, on the same packets. The existing route row only matches a PUBLISH by topic prefix.
+
 What proxima adds or lacks for this job:
 
 - Adds: a topic-filter match with a `#` wildcard, shown by the `news/#` filter delivering `news/tech`.
@@ -249,19 +279,19 @@ What proxima adds or lacks for this job:
 
 ## Measured
 
-Fresh-run table. Every value cell reads `rerun pending` until the separate bench-rerun ticket fills it from a run at a known commit, with date, machine and commit hash; no number from an earlier run is carried on this page. Time rows, criterion interval midpoint; lower is better. `B` is `proxima-protocols/benches/bench_mqtt.rs`.
+Fresh-run table. Every number comes from one run at commit `930bb0fcb18` on `i7-9700K 8 cores, Linux 7.3.5-zen1`, dated in each row; no number from an earlier run is carried on this page. Time rows, criterion interval midpoint; lower is better. `B` is `proxima-protocols/benches/bench_mqtt.rs`.
 
 The incumbent arm is one of two kinds, named per row. `mqttbytes` is the crate `mqttbytes` 0.6.0, `mqttbytes::v4::read` on a `BytesMut` cursor (`B:289-345`); it allocates owned typed packets, so the file header calls its rows incumbent-favouring and the delta includes a scope difference (`B:15-28`). `parity` is a hand-rolled parser written in the same file (`ParityPacket`, `B:42`), not an incumbent. The route row asserts both arms return the same answer before timing (`B:393`).
 
 | arm (proxima / incumbent) | proxima | incumbent | ratio | better | date | machine | commit | runs |
 |---|---|---|---|---|---|---|---|---|
-| `mqtt_publish_qos0/proxima` (`B:222`) / `mqtt_publish_qos0/parity` (`B:234`; hand-rolled parser) | rerun pending | rerun pending | rerun pending | lower | rerun pending | rerun pending | rerun pending | rerun pending |
-| `mqtt_publish_qos1/proxima` (`B:254`) / `mqtt_publish_qos1/parity` (`B:260`; hand-rolled parser) | rerun pending | rerun pending | rerun pending | lower | rerun pending | rerun pending | rerun pending | rerun pending |
-| `mqtt_connect/proxima` (`B:274`) / `mqtt_connect/parity` (`B:280`; hand-rolled parser) | rerun pending | rerun pending | rerun pending | lower | rerun pending | rerun pending | rerun pending | rerun pending |
-| `mqtt_real/proxima_publish_qos0` (`B:301`) / `mqtt_real/mqttbytes_publish_qos0` (`B:307`; crate `mqttbytes` 0.6.0) | rerun pending | rerun pending | rerun pending | lower | rerun pending | rerun pending | rerun pending | rerun pending |
-| `mqtt_real/proxima_publish_qos1` (`B:316`) / `mqtt_real/mqttbytes_publish_qos1` (`B:322`; crate `mqttbytes` 0.6.0) | rerun pending | rerun pending | rerun pending | lower | rerun pending | rerun pending | rerun pending | rerun pending |
-| `mqtt_real/proxima_connect` (`B:331`) / `mqtt_real/mqttbytes_connect` (`B:337`; crate `mqttbytes` 0.6.0) | rerun pending | rerun pending | rerun pending | lower | rerun pending | rerun pending | rerun pending | rerun pending |
-| `mqtt_workload_route_publish/proxima` (`B:395`) / `mqtt_workload_route_publish/mqttbytes` (`B:401`; crate `mqttbytes` 0.6.0; route a PUBLISH by topic prefix) | rerun pending | rerun pending | rerun pending | lower | rerun pending | rerun pending | rerun pending | rerun pending |
+| `mqtt_publish_qos0/proxima` (`B:222`) / `mqtt_publish_qos0/parity` (`B:234`; hand-rolled parser) | 5.2209 ns | 6.0090 ns | 0.87 | lower | 2026-12-04 | i7-9700K 8 cores, Linux 7.3.5-zen1 | 930bb0fcb18 | 100 |
+| `mqtt_publish_qos1/proxima` (`B:254`) / `mqtt_publish_qos1/parity` (`B:260`; hand-rolled parser) | 8.7512 ns | 8.2933 ns | 1.06 | lower | 2026-12-04 | i7-9700K 8 cores, Linux 7.3.5-zen1 | 930bb0fcb18 | 100 |
+| `mqtt_connect/proxima` (`B:274`) / `mqtt_connect/parity` (`B:280`; hand-rolled parser) | 8.2951 ns | 8.3384 ns | 0.99 | lower | 2026-12-04 | i7-9700K 8 cores, Linux 7.3.5-zen1 | 930bb0fcb18 | 100 |
+| `mqtt_real/proxima_publish_qos0` (`B:301`) / `mqtt_real/mqttbytes_publish_qos0` (`B:307`; crate `mqttbytes` 0.6.0) | 9.3083 ns | 71.392 ns | 0.13 | lower | 2026-12-04 | i7-9700K 8 cores, Linux 7.3.5-zen1 | 930bb0fcb18 | 100 |
+| `mqtt_real/proxima_publish_qos1` (`B:316`) / `mqtt_real/mqttbytes_publish_qos1` (`B:322`; crate `mqttbytes` 0.6.0) | 9.7160 ns | 73.491 ns | 0.13 | lower | 2026-12-04 | i7-9700K 8 cores, Linux 7.3.5-zen1 | 930bb0fcb18 | 100 |
+| `mqtt_real/proxima_connect` (`B:331`) / `mqtt_real/mqttbytes_connect` (`B:337`; crate `mqttbytes` 0.6.0) | 9.3231 ns | 99.697 ns | 0.09 | lower | 2026-12-04 | i7-9700K 8 cores, Linux 7.3.5-zen1 | 930bb0fcb18 | 100 |
+| `mqtt_workload_route_publish/proxima` (`B:395`) / `mqtt_workload_route_publish/mqttbytes` (`B:401`; crate `mqttbytes` 0.6.0; route a PUBLISH by topic prefix) | 6.5370 ns | 63.071 ns | 0.10 | lower | 2026-12-04 | i7-9700K 8 cores, Linux 7.3.5-zen1 | 930bb0fcb18 | 100 |
 
 7 rows.
 
