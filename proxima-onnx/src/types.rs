@@ -45,6 +45,13 @@ pub enum DataType {
 impl DataType {
     #[must_use]
     pub fn from_wire(raw: i32) -> Option<Self> {
+        match raw {
+            0..=11 => Self::from_low_wire(raw),
+            _ => Self::from_high_wire(raw),
+        }
+    }
+
+    fn from_low_wire(raw: i32) -> Option<Self> {
         Some(match raw {
             0 => Self::Undefined,
             1 => Self::Float,
@@ -58,6 +65,12 @@ impl DataType {
             9 => Self::Bool,
             10 => Self::Float16,
             11 => Self::Double,
+            _ => return None,
+        })
+    }
+
+    fn from_high_wire(raw: i32) -> Option<Self> {
+        Some(match raw {
             12 => Self::Uint32,
             13 => Self::Uint64,
             14 => Self::Complex64,
