@@ -21,6 +21,148 @@ Incumbent: `candle-core` 0.9.1, the cargo registry copy (version at `candle-core
 
 The omega cells that say "narrower" are from `TODO.md`, a plan file, not from a parity run: "no parity run on this box" for cuda and wgpu (`TODO.md:278`).
 
+## Use it
+
+Three jobs people use candle for: do tensor math, take a gradient, and load saved weights. Each job shows candle's code, then omega's, then what to know before swapping.
+
+How to read the blocks. Omega and proxima blocks are copied from the cited lines of files compiled in this repo; leading indentation is stripped and `// ...` marks lines left out, nothing else is changed. Candle blocks are copied from the registry copy `candle-core-0.9.1` (`candle-core-0.9.1/Cargo.toml:14-15`); no lockfile in this tree locks 0.9.1, only 0.9.2 in `scripts/burn_reference/Cargo.lock:734-735`. The crate-level doc example in `src/lib.rs` has its `//!` markers stripped. No cargo ran for this page's commands, so none of them was run here. The tree's one model server is `examples/openai_serve_gguf.rs`: GGUF only, one route, started through `serve_http` (`examples/openai_serve_gguf.rs:365-374`); the llama.cpp page's "Serve a model over HTTP" job shows it, so this page has no serving job of its own.
+
+### Tensor math
+
+candle: make tensors on a `Device`, call methods; each call runs at once and returns a `Result`.
+
+```rust
+use candle_core::{Tensor, DType, Device};
+// ...
+let a = Tensor::arange(0f32, 6f32, &Device::Cpu)?.reshape((2, 3))?;
+let b = Tensor::arange(0f32, 12f32, &Device::Cpu)?.reshape((3, 4))?;
+let c = a.matmul(&b)?;
+```
+
+Source: `Tensor` (`candle-core-0.9.1/src/lib.rs:4,8-10`).
+
+omega: there is no tensor value. The program is a `Vec<Op>` built first, bound to named buffers, planned once from a `RuntimeConfig`, then executed.
+
+```rust
+let input = |name: &str| Op::Input {
+    dtype: DType::FLOAT32,
+    shape: vec![Extent::Static(4)],
+    name: Some(name.into()),
+};
+let identity = || IndexMap::Affine(map::projection(1, &[0]));
+let program = vec![
+    input("a"),
+    input("b"),
+    Op::Elementwise {
+        dtype: DType::FLOAT32,
+        body: ScalarOp::Add,
+        operands: vec![(NodeId(0), identity()), (NodeId(1), identity())],
+        name: None,
+    },
+];
+let left = [1.0_f32, 2.0, 3.0, 4.0];
+let right = [10.0_f32, 20.0, 30.0, 40.0];
+let named = [
+    ("a", QuantizedBlock::Float32(&left)),
+    ("b", QuantizedBlock::Float32(&right)),
+];
+
+let (mut plan, report) = plan_named_with_config(&config, &program, &[], &named, &[NodeId(2)])?;
+let result = execute_plan_named(&mut plan, &named)?;
+```
+
+Source: `input` (`omega/examples/omega_hello_tensor.rs:21-45`; `config` is loaded at `:19` from a two-line TOML, `engine = "cpu"` and `gpu_driver = "auto"`, `omega/examples/omega_hello_tensor.toml:1-2`). Run: `cargo run -p proxima-omega --example omega_hello_tensor` (package name `omega/Cargo.toml:2`; the example has no `[[example]]` entry or required feature, `omega/examples/omega_hello_tensor.rs:5`).
+
+What omega adds or lacks for this job:
+
+- Adds: the whole program is visible before anything runs, so planning sees all of it (`docs/omega/08-the-ir.md:99`); candle runs one op per call (`candle-core-0.9.1/src/tensor.rs:547`).
+- Adds: the backend is a config edit. `engine` and `gpu_driver` are `RuntimeConfig` fields (`omega/README.md:10`); candle takes a `Device` at tensor creation.
+- Lacks: candle's method syntax. Omega has "no tensor object and no operators" (`omega/README.md:35`), so `a.matmul(&b)` has no spelling; you build `Op` values.
+
+### Gradient
+
+candle: mark inputs as `Var`, build the expression, call `backward`, read the gradient out of the returned store.
+
+```rust
+let x = Var::new(&[3f32, 1., 4.], device)?;
+let x = x.as_tensor();
+let y = (((x * x)? + x * 5f64)? + 4f64)?;
+let grads = y.backward()?;
+let grad_x = grads.get(x).context("no grad for x")?;
+```
+
+Source: `simple_grad` (`candle-core-0.9.1/tests/grad_tests.rs:6-10`).
+
+proxima: `differentiate` takes the program and the loss node and returns a new backward program, built once; nothing is recorded per step. Gradients are looked up by the name of the leaf.
+
+```rust
+let network = build_network();
+let differentiated =
+    differentiate(&network.program, network.loss).expect("scalar loss differentiates");
+let grad_w1 = differentiated
+    .gradient_of_named("w1")
+    .expect("w1 feeds the loss");
+let grad_b1 = differentiated
+    .gradient_of_named("b1")
+    .expect("b1 feeds the loss");
+```
+
+Source: `fit_trains_the_same_mlp_training_loop_rs_trains_by_hand` (`proxima-autograd/tests/train_fit.rs:154-162`). Run: `cargo test -p proxima-autograd --test train_fit fit_trains_the_same_mlp_training_loop_rs_trains_by_hand` (package `proxima-autograd/Cargo.toml:2`; no `required-features` on that test). `differentiate` is `proxima-autograd/src/adjoint.rs:214`.
+
+What proxima adds or lacks for this job:
+
+- Adds: the backward pass is a program like the forward one, so it plans and lowers the same way (`docs/omega/03-train.md:24`).
+- Adds: Adam is a graph over `(param, grad, m, v)`, not an optimizer object (`proxima-autograd/src/optimizer.rs:1-8`). Candle keeps optimizers in `candle-nn`, which is not in the local registry (upstream docs, not verified here).
+- Lacks: an eager `backward()` on a value. `differentiate` needs the whole forward program and a loss node first.
+
+### Load saved weights
+
+candle: write or read a safetensors file into a map of tensors on a chosen `Device`.
+
+```rust
+let t = Tensor::arange(0f32, 24f32, &candle_core::Device::Cpu)?;
+t.save_safetensors("t", &tmp_file)?;
+// Load from file.
+let st = candle_core::safetensors::load(&tmp_file, &candle_core::Device::Cpu)?;
+```
+
+Source: `safetensors` (`candle-core-0.9.1/tests/serialization_tests.rs:57-60`).
+
+proxima: the checkpoint most people load is a GGUF. `parse_complete` reads the sans-IO header and tensor directory, then `LoadedModel::load_with_serving` binds the weights under a `ServingConfig`.
+
+```rust
+let parsed = match parse_complete(file_bytes) {
+    Ok(parsed) => parsed,
+    Err(error) => {
+        println!("GGUF PARSE FAILED: {error}");
+        println!("GGUF PARSE FAILED (debug): {error:?}");
+        return;
+    }
+};
+```
+
+Source: `parse_complete` (`examples/gguf_generate.rs:603-610`).
+
+```rust
+let load_config =
+    supported_serving_config(gguf_path, requested_backend.gpu_layers(), &settings);
+let mut model = match LoadedModel::load_with_serving(&parsed, file_bytes, &load_config) {
+    Ok(model) => model,
+    Err(error) => {
+        println!("WEIGHT LOAD FAILED: {error}");
+        println!("WEIGHT LOAD FAILED (debug): {error:?}");
+        return;
+    }
+};
+```
+
+Source: `load_with_serving` (`examples/gguf_generate.rs:621-630`). Run: `cargo run -p proxima-lib --example gguf_generate -- <gguf-path> <prompt> <max-tokens> cpu` (package `./Cargo.toml:279`; the example has no `required-features`, `./Cargo.toml:2023-2025`; arguments `examples/gguf_generate.rs:31-32`). It needs a GGUF file that is not in this repo.
+
+What proxima adds or lacks for this job:
+
+- Adds: GGUF in and out, HF safetensors in and out, and ONNX in are listed in `TODO.md:267-274`, a plan file, not a parity run; the GGUF type table is `GgmlType` (`proxima-gguf/src/types.rs:111`). Candle reads GGUF through `quantized::gguf_file` (`candle-core-0.9.1/src/quantized/gguf_file.rs:395`).
+- Lacks: a one-line safetensors round trip in the compiled examples cited here. The safetensors path in this tree is `proxima-safetensors`, which `proxima-autograd` takes as an optional dependency (`proxima-autograd/Cargo.toml:63`); no example of it is cited on this page.
+
 ## Measured
 
 No head-to-head arm exists: a search of the tree (excluding `.wt/`, `.claude/` and `target/`) finds `candle` only in `scripts/burn_reference/Cargo.toml` and `Cargo.lock` (as a transitive build dependency), in prose docs, and in data fixtures, so no bench, example or harness runs candle and there is no table here. The rerun adds one when an arm exists (see Gaps).
