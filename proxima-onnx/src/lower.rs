@@ -1599,6 +1599,20 @@ fn materialize_view(
     Ok(plain_value(id, value.shape.clone()))
 }
 
+/// A matrix or window arm's operand: a merged value stays as it is (the arm
+/// widens its own iteration space over the real axes), any other viewed value
+/// is read through [`materialize_view`] so the arm patterns a physical node.
+fn operand_value(
+    program: &mut Vec<Op>,
+    node: &NodeProto<'_>,
+    value: &Value,
+) -> Result<Value, LowerError> {
+    if value.flatten_source.is_some() {
+        return Ok(value.clone());
+    }
+    materialize_view(program, node, value)
+}
+
 fn lookup_materialized(
     program: &mut Vec<Op>,
     values: &BTreeMap<String, Value>,
@@ -1786,8 +1800,8 @@ fn lower_matmul(
     values: &mut BTreeMap<String, Value>,
     node: &NodeProto<'_>,
 ) -> Result<(), LowerError> {
-    let lhs = lookup(values, node, 0)?.clone();
-    let rhs = lookup(values, node, 1)?.clone();
+    let lhs = operand_value(program, node, lookup(values, node, 0)?)?;
+    let rhs = operand_value(program, node, lookup(values, node, 1)?)?;
     if lhs.shape.len() < 2 || rhs.shape.len() < 2 {
         return Err(LowerError::UnsupportedShape {
             name: node.name.to_string(),
@@ -2164,8 +2178,8 @@ fn lower_gemm(
     values: &mut BTreeMap<String, Value>,
     node: &NodeProto<'_>,
 ) -> Result<(), LowerError> {
-    let a = lookup(values, node, 0)?.clone();
-    let b = lookup(values, node, 1)?.clone();
+    let a = operand_value(program, node, lookup(values, node, 0)?)?;
+    let b = operand_value(program, node, lookup(values, node, 1)?)?;
     if a.shape.len() != 2 || b.shape.len() != 2 {
         return Err(LowerError::UnsupportedShape {
             name: node.name.to_string(),
@@ -2314,7 +2328,11 @@ fn lower_gemm(
 
     let result = match node.input.get(2) {
         Some(c_name) => {
-            let c_value = lookup_by_name(values, c_name, node.op_type, node.name)?.clone();
+            let c_value = operand_value(
+                program,
+                node,
+                lookup_by_name(values, c_name, node.op_type, node.name)?,
+            )?;
             let beta_node = constant_scalar(program, beta);
             // Scale `c` by beta at its OWN rank first (fully resolved by
             // `c`'s own pure projection), then broadcast the *result* into
@@ -5201,8 +5219,8 @@ fn lower_convtranspose(
     values: &mut BTreeMap<String, Value>,
     node: &NodeProto<'_>,
 ) -> Result<(), LowerError> {
-    let image = lookup(values, node, 0)?.clone();
-    let weight = lookup(values, node, 1)?.clone();
+    let image = operand_value(program, node, lookup(values, node, 0)?)?;
+    let weight = operand_value(program, node, lookup(values, node, 1)?)?;
     let name = node.name.to_string();
     let op_type = node.op_type.to_string();
 
@@ -5270,7 +5288,11 @@ fn lower_convtranspose(
 
     let bias = match node.input.get(2) {
         Some(bias_name) => {
-            Some(lookup_by_name(values, bias_name, node.op_type, node.name)?.clone())
+            Some(operand_value(
+                program,
+                node,
+                lookup_by_name(values, bias_name, node.op_type, node.name)?,
+            )?)
         }
         None => None,
     };
@@ -6958,8 +6980,8 @@ fn lower_conv(
     values: &mut BTreeMap<String, Value>,
     node: &NodeProto<'_>,
 ) -> Result<(), LowerError> {
-    let image = lookup(values, node, 0)?.clone();
-    let weight = lookup(values, node, 1)?.clone();
+    let image = operand_value(program, node, lookup(values, node, 0)?)?;
+    let weight = operand_value(program, node, lookup(values, node, 1)?)?;
     let name = node.name.to_string();
     let op_type = node.op_type.to_string();
 
@@ -7001,7 +7023,11 @@ fn lower_conv(
 
     let bias = match node.input.get(2) {
         Some(bias_name) => {
-            Some(lookup_by_name(values, bias_name, node.op_type, node.name)?.clone())
+            Some(operand_value(
+                program,
+                node,
+                lookup_by_name(values, bias_name, node.op_type, node.name)?,
+            )?)
         }
         None => None,
     };
@@ -7555,7 +7581,7 @@ fn lower_maxpool(
     values: &mut BTreeMap<String, Value>,
     node: &NodeProto<'_>,
 ) -> Result<(), LowerError> {
-    let image = lookup(values, node, 0)?.clone();
+    let image = operand_value(program, node, lookup(values, node, 0)?)?;
     if image.shape.len() == 5 {
         return lower_maxpool3d(program, values, node);
     }
@@ -7662,7 +7688,7 @@ fn lower_averagepool(
     values: &mut BTreeMap<String, Value>,
     node: &NodeProto<'_>,
 ) -> Result<(), LowerError> {
-    let image = lookup(values, node, 0)?.clone();
+    let image = operand_value(program, node, lookup(values, node, 0)?)?;
     if image.shape.len() == 5 {
         return lower_averagepool3d(program, values, node);
     }

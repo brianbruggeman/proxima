@@ -556,3 +556,75 @@ fn transpose_of_a_flatten_feeds_a_gemm_through_the_merged_read() -> TestResult {
     assert_matches_and_control(&actual, &[-2.0, 12.0], &[1, 2]);
     Ok(())
 }
+
+/// Unsqueeze([0]) of columns() is [1,2,3]; a column of ones sums each row:
+/// 1+2+3=6 and 3+6+9=18.
+#[test]
+fn product_of_an_unsqueezed_input_sums_each_row() -> TestResult {
+    let ones = float_tensor("w", &[3, 1], &[1.0, 1.0, 1.0]);
+    let nodes = vec![
+        unsqueeze("x", "u", &[0]),
+        node("MatMul", &["u", "w"], "y", vec![]),
+    ];
+
+    let actual = run(nodes, vec![columns(), ones])?;
+
+    assert_matches_and_control(&actual, &[6.0, 18.0], &[1, 2, 1]);
+    Ok(())
+}
+
+/// ReduceMean over axis 0 keeps a [1,3] view of [2,4,6]; ones [3,1] sum it
+/// to 12 and a bias of 1 makes 13.
+#[test]
+fn dense_layer_of_a_keepdims_mean_sums_the_means_plus_bias() -> TestResult {
+    let parameters = vec![
+        columns(),
+        float_tensor("w", &[3, 1], &[1.0, 1.0, 1.0]),
+        float_tensor("c", &[1], &[1.0]),
+    ];
+    let nodes = vec![
+        mean_over("x", "m", &[0]),
+        node("Gemm", &["m", "w", "c"], "y", vec![]),
+    ];
+
+    let actual = run(nodes, parameters)?;
+
+    assert_matches_and_control(&actual, &[13.0], &[1, 1]);
+    Ok(())
+}
+
+/// Unsqueeze([0,1]) of columns() is [1,1,2,3]; a 1x1 kernel of 2 doubles it:
+/// [2,4,6,6,12,18].
+#[test]
+fn convolution_of_an_unsqueezed_input_scales_each_cell() -> TestResult {
+    let parameters = vec![columns(), float_tensor("k", &[1, 1, 1, 1], &[2.0])];
+    let nodes = vec![
+        unsqueeze("x", "u", &[0, 1]),
+        node("Conv", &["u", "k"], "y", vec![]),
+    ];
+
+    let actual = run(nodes, parameters)?;
+
+    assert_matches_and_control(&actual, &[2.0, 4.0, 6.0, 6.0, 12.0, 18.0], &[1, 1, 2, 3]);
+    Ok(())
+}
+
+/// A 1x2 window over [[1,2,3],[3,6,9]] keeps the larger of each pair:
+/// max(1,2)=2, max(2,3)=3, max(3,6)=6, max(6,9)=9.
+#[test]
+fn max_pool_of_an_unsqueezed_input_takes_each_window_maximum() -> TestResult {
+    let nodes = vec![
+        unsqueeze("x", "u", &[0, 1]),
+        node(
+            "MaxPool",
+            &["u"],
+            "y",
+            vec![ints_attribute("kernel_shape", &[1, 2])],
+        ),
+    ];
+
+    let actual = run(nodes, vec![columns()])?;
+
+    assert_matches_and_control(&actual, &[2.0, 3.0, 6.0, 9.0], &[1, 1, 2, 2]);
+    Ok(())
+}
