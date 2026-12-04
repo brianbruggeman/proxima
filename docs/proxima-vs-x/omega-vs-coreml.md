@@ -13,7 +13,7 @@ Incumbent: `coremltools` and Core ML. No `coremltools` install, source or versio
 | `no_std` | `#![no_std]`, `proxima-mil/src/lib.rs:10`; `alloc` and `std` features, `proxima-mil/Cargo.toml:13-14` | Python |
 | compile and validate | `xcrun coremlcompiler` runs at the Verify stage; the compiled directory is named by the package sha256 (`omega/src/coreml/compile.rs:54-58`) under the relative cache path `.cache/proxima/coreml-lane` (`:12`); stages in `omega/src/coreml/mod.rs:1-11` | the same compiler is the oracle: the spec records operators it rejects by name, `proxima-tensor/specs/coreml-ane-lane/SPEC.md:77` |
 | door wiring | `LaneError` joins `MilError` (emit, package) and `CompileError` (verify), `omega/src/coreml/sink.rs:7-14` | n/a |
-| features | `mil-writer = ["door", "dep:proxima-mil"]`, `coreml-lane = ["mil-writer", "dep:sha2"]` (macOS), `omega/Cargo.toml:500-502` | n/a |
+| features | `mil-writer = ["door", "dep:proxima-mil"]`, `coreml-lane = ["mil-writer", "dep:sha2"]` (macOS), `omega/Cargo.toml:464-466` | n/a |
 | compute unit placement | spec R6: `cpuOnly`, `cpuAndNeuralEngine`, `all`; an ANE arm whose plan places zero ops on the ANE is VOID, `proxima-tensor/specs/coreml-ane-lane/SPEC.md:44`. The Rust predict harness is not in the tree | `MLComputeUnits`, decided by Core ML at load, upstream docs, not verified here |
 | operator coverage | `omega/tests/mil_census.rs` checks the scalar table against the compiler-verified probe fixture `omega/tests/fixtures/coreml-lane/mil_ops_probe.txt` and classifies every node of the real bge-small and mnist programs exactly once (`mil_census.rs:1-5`) | not verified here |
 | allocation | encoding one node and writing one weight allocate nothing, and a package is exactly three buffers (model, weights, manifest), asserted by `proxima-mil/tests/mil_alloc.rs:1-6` under feature `alloc-count` (`proxima-mil/Cargo.toml:15`) | Python, not comparable |
@@ -38,7 +38,7 @@ cd <repo root>
 scripts/guard-run.sh 900 -- cargo test -p proxima-omega --features onnx-door,coreml-lane --test mil_compile
 ```
 
-- Feature gate: `#![cfg(all(feature = "coreml-lane", feature = "onnx-door", target_os = "macos"))]`, `omega/tests/mil_compile.rs:7`; features defined at `omega/Cargo.toml:498-502`. `omega`'s default features already include `cpu` (`omega/Cargo.toml:21`).
+- Feature gate: `#![cfg(all(feature = "coreml-lane", feature = "onnx-door", target_os = "macos"))]`, `omega/tests/mil_compile.rs:7`; features defined at `omega/Cargo.toml:464-466`. `omega`'s default features already include `cpu` (`omega/Cargo.toml:21`).
 - Needs macOS with `xcrun coremlcompiler` (`omega/src/coreml/compile.rs:220,238`), `protoc` (`omega/tests/mil_support/mod.rs:14,49`) on `PATH`, and the bge-small ONNX checkpoint in the Hugging Face hub cache (`omega/tests/support/bge.rs:10`).
 - Omega-only checks with no Core ML side (writer census, allocation budget, state-machine walkthrough), for a reader who wants the writer alone:
 
@@ -49,7 +49,7 @@ scripts/guard-run.sh 900 -- cargo test --release -p proxima-mil --features alloc
 scripts/guard-run.sh 900 -- cargo run -p proxima-omega --features onnx-door,mil-writer --example door_walkthrough -- mil
 ```
 
-The census test is gated by `mil-writer` (`omega/tests/mil_census.rs:7`); the allocation test by `alloc-count` (`proxima-mil/tests/mil_alloc.rs:8`); the example is `[[example]] door_walkthrough`, `required-features = ["onnx-door", "mil-writer"]`, `omega/Cargo.toml:685-687`, command from `omega/examples/door_walkthrough.rs:11`.
+The census test is gated by `mil-writer` (`omega/tests/mil_census.rs:7`); the allocation test by `alloc-count` (`proxima-mil/tests/mil_alloc.rs:8`); the example is `[[example]] door_walkthrough`, `required-features = ["onnx-door", "mil-writer"]`, `omega/Cargo.toml:745-747`, command from `omega/examples/door_walkthrough.rs:11`.
 
 ## Gaps
 
