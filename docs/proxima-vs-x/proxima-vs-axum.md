@@ -83,6 +83,17 @@ Source: `SocketAddr` (`examples/hello/main.rs:26-60`). Run: `cargo run --example
 
 `#[proxima::main]` boots the runtime that axum gets from `#[tokio::main]`. `#[proxima::instrument]` is optional: it wraps the handler in a span (`examples/hello/main.rs:34-38`).
 
+Microbench:
+
+| arm (proxima / incumbent) | what both arms time | proxima | incumbent | ratio | date | machine | commit | runs |
+|---|---|---|---|---|---|---|---|---|
+| `proxima` (`benches/http/h1_tail_vs_incumbents.rs:302`) / `hyper` (`benches/http/h1_tail_vs_incumbents.rs:303`), concurrency 1, p50; hyper stands in for axum, which serves through hyper (axum has no arm in this run) | one minimal h1 GET over loopback TCP, keep-alive, fixed response, client-observed latency | 7.05 us | 8.40 us | 0.84 (lower is better) | 2026-12-03 | i7-9700K 8 cores, Linux 7.3.5-zen1 | 930bb0fcb18 | harness count 398437 / 346543, 3 s window |
+| `proxima` (`benches/http/h1_tail_vs_incumbents.rs:302`) / `hyper` (`benches/http/h1_tail_vs_incumbents.rs:303`), concurrency 10, p50; hyper stands in for axum, which serves through hyper (axum has no arm in this run) | one minimal h1 GET over loopback TCP, keep-alive, fixed response, client-observed latency | 35.33 us | 42.53 us | 0.83 (lower is better) | 2026-12-03 | i7-9700K 8 cores, Linux 7.3.5-zen1 | 930bb0fcb18 | harness count 841589 / 700898, 3 s window |
+| `proxima` (`benches/http/h1_tail_vs_incumbents.rs:302`) / `hyper` (`benches/http/h1_tail_vs_incumbents.rs:303`), concurrency 100, p50; hyper stands in for axum, which serves through hyper (axum has no arm in this run) | one minimal h1 GET over loopback TCP, keep-alive, fixed response, client-observed latency | 351.49 us | 414.72 us | 0.85 (lower is better) | 2026-12-03 | i7-9700K 8 cores, Linux 7.3.5-zen1 | 930bb0fcb18 | harness count 838099 / 712834, 3 s window |
+| `proxima::Connection (duplex transport, async server task)` (`benches/http/h1_vs_hyper.rs:151`) / `hyper::server::conn::http1 (duplex transport)` (`benches/http/h1_vs_hyper.rs:76`); hyper stands in for axum | one warm h1 GET over an in-process duplex pipe, no socket, fixed response | 1.333 µs (1.328 µs to 1.401 µs) | 2.015 µs (1.981 µs to 2.06 µs) | 0.66 (lower is better) | 2026-12-03 to 2026-12-04 | i7-9700K 8 cores, Linux 7.3.5-zen1 | 930bb0fcb18 | 5 trials, median shown with min to max, 100 criterion samples each |
+
+Both arms answer a fixed response, so they cover the serve path under the handler, not the route table or the handler code. The axum arm of `bench_h1_matrix.sh` (rps, p50, p99) was not run in this data: rerun pending.
+
 ### 2. Routes, path parameters and query strings
 
 axum, two routes with a method each (`get(..).post(..)`):
@@ -181,6 +192,8 @@ async fn handle_list(
 
 Source: `handle_list` (`src/pipelines/http_routes.rs:141-151`). No example under `examples/` shows query reading on its own, so this is library code, compiled only with feature `tokio` (`src/lib.rs:264-265`). Its test sets a query with `query_param("q", "named")` (`query_param`, `src/pipelines/http_routes.rs:471-473`). Run: `cargo test -p proxima-lib --lib --features tokio resolve_by_name_returns_canonical_id`.
 
+Microbench: none in the tree yet. A bench must time one GET with a path parameter and a query string through proxima's route table (`RoutingPipe`) and through axum's `Router` with `Path` and `Query` extractors, same response on both sides.
+
 ### 3. JSON in, JSON out
 
 axum:
@@ -240,6 +253,8 @@ fn json_response<T: Serialize>(status: u16, value: &T) -> Result<Response<Bytes>
 ```
 
 Source: `body_bytes` (`src/pipelines/http_routes.rs:123-307`); the last six lines are `json_response` (`src/pipelines/http_routes.rs:301-307`). Same status as above: library code behind feature `tokio`, no stand-alone example. The runnable shape with a real model behind it is `serde_json::from_slice(&body)` at `examples/openai_serve_gguf.rs:231-233` and `serde_json::to_vec(&body)` at `examples/openai_serve_gguf.rs:285-290`; it needs a GGUF checkpoint as argument (`argv[1]`, `examples/openai_serve_gguf.rs:298`).
+
+Microbench: none in the tree yet. A bench must time one POST with a JSON body decoded into a struct and a JSON response encoded, through proxima's `body_bytes` and `json_response` and through axum's `Json` extractor and responder.
 
 ### 4. Shared state
 
@@ -309,6 +324,8 @@ impl SendPipe for CreateItem {
 
 Source: `Store` (`examples/crud/main.rs:35-89`); the handler that uses it is `CreateItem` (`examples/crud/main.rs:66-89`). Run: `cargo run --example crud`. The comment at `examples/crud/main.rs:32-34` gives the reason: the router clones a pipe once per mount, and `Arc` makes the clones share state.
 
+Microbench: none in the tree yet. A bench must time one request that reads and writes shared state (a map behind the handler) through proxima's `Store` handler and through axum's `State<S>` extractor, same state type.
+
 ### 5. Middleware
 
 axum, a function middleware applied with `route_layer`:
@@ -376,6 +393,18 @@ proxima has no `Layer`. A middleware is a pipe that owns the pipe it wraps, and 
 
 Source: `RateLimit` (`examples/gateway/main.rs:77-128`). Run: `cargo run --example gateway --features http1-native`. The example's own header says plain `cargo run --example gateway` (`examples/gateway/main.rs:15`), but its manifest entry requires `http1-native` (`./Cargo.toml:1998-2000`). A request rejected by `Auth` never reaches the router (`examples/gateway/main.rs:107-108`).
 
+Microbench:
+
+| arm (proxima / incumbent) | what both arms time | proxima | incumbent | ratio | date | machine | commit | runs |
+|---|---|---|---|---|---|---|---|---|
+| `design-favors:ours/proxima_AndThen/x1` (`proxima-primitives/benches/pipe_vs_tower_dispatch.rs:418`) / `design-favors:incumbent/tower_ServiceBuilder_ready_call/x1` (`proxima-primitives/benches/pipe_vs_tower_dispatch.rs:423`); tower stands in for axum's layer machinery, which is tower | one call through a chain of 1 increment stages, no socket, no body | 1.45 ns | 2.07 ns | 0.70 (lower is better) | 2026-12-03 | i7-9700K 8 cores, Linux 7.3.5-zen1 | 930bb0fcb18 | 100 criterion samples |
+| `design-favors:ours/proxima_AndThen/x4` (`proxima-primitives/benches/pipe_vs_tower_dispatch.rs:418`) / `design-favors:incumbent/tower_ServiceBuilder_ready_call/x4` (`proxima-primitives/benches/pipe_vs_tower_dispatch.rs:423`); tower stands in for axum's layer machinery, which is tower | one call through a chain of 4 increment stages, no socket, no body | 9.58 ns | 2.07 ns | 4.62 (lower is better) | 2026-12-03 | i7-9700K 8 cores, Linux 7.3.5-zen1 | 930bb0fcb18 | 100 criterion samples |
+| `design-favors:ours/proxima_AndThen/x16` (`proxima-primitives/benches/pipe_vs_tower_dispatch.rs:418`) / `design-favors:incumbent/tower_ServiceBuilder_ready_call/x16` (`proxima-primitives/benches/pipe_vs_tower_dispatch.rs:423`); tower stands in for axum's layer machinery, which is tower | one call through a chain of 16 increment stages, no socket, no body | 34.8 ns | 2.07 ns | 16.82 (lower is better) | 2026-12-03 | i7-9700K 8 cores, Linux 7.3.5-zen1 | 930bb0fcb18 | 100 criterion samples |
+| `proxima_Deadline_AndThen/x1` (`proxima-primitives/benches/pipe_vs_tower_dispatch.rs:470`) / `tower_timeout_map_request_ready_call/x1` (`proxima-primitives/benches/pipe_vs_tower_dispatch.rs:476`); tower stands in for axum's layer machinery | one call through a timeout layer plus a request-mapping layer, no socket | 19.5 ns | 38.4 ns | 0.51 (lower is better) | 2026-12-03 | i7-9700K 8 cores, Linux 7.3.5-zen1 | 930bb0fcb18 | 100 criterion samples |
+| `proxima_AndThen_reject/x4` (`proxima-primitives/benches/pipe_vs_tower_dispatch.rs:490`) / `tower_ServiceBuilder_reject_ready_call/x4` (`proxima-primitives/benches/pipe_vs_tower_dispatch.rs:496`); tower stands in for axum's layer machinery | one call through 4 stages where the last stage rejects, error path | 9.17 ns | 1.86 ns | 4.92 (lower is better) | 2026-12-03 | i7-9700K 8 cores, Linux 7.3.5-zen1 | 930bb0fcb18 | 100 criterion samples |
+
+These time layer dispatch only. The job's own layers (`Retry`, `RateLimit` against `from_fn` auth) are not timed: no bench runs those.
+
 ### 6. Serving on a bound listener
 
 axum binds a socket and hands it over:
@@ -432,6 +461,8 @@ TLS is a decorator on the same chain. axum 0.8.9 has no TLS feature (`grep -n -i
 
 Source: `Listener::builder` (`examples/sugar_composition.rs:89-95`). Run: `cargo run --example sugar_composition --features "http1-native,tls,http3,kafka-listener,dns-listener"`, as the header of `sugar_composition` gives it (`sugar_composition`, `examples/sugar_composition.rs:21-22`). `TlsConfig::self_signed()` is for tests; `TlsConfig::pem(..)` and `TlsConfig::files(..)` load real certificates (`docs/tutorials/07-sugar-composition.md:114`). The `.tls(..)` method exists only with feature `tls` (`tls`, `src/listener/handle.rs:412-414`) and the feature is defined at `./Cargo.toml:628`.
 
+Microbench: none in the tree yet. A bench must time bind plus first accepted connection through `Listener::builder().bind(..).serve()` and through `tokio::net::TcpListener::bind` plus `axum::serve`; the loopback benches above start their servers outside the timed loop.
+
 ### 7. Graceful shutdown
 
 axum takes any future and stops accepting when it completes:
@@ -479,6 +510,8 @@ Source: `RunConfig::http` (`examples/hello/main.rs:53-58`). Run: `cargo run --ex
 
 Source: `listener.shutdown` (`examples/crud/main.rs:240-248`). Run: `cargo run --example crud`.
 
+Microbench: none in the tree yet. A bench must time shutdown with one request in flight, from the signal to the last connection closed, through `server.run_until_signal()` and through axum's `with_graceful_shutdown`.
+
 ### 8. Call it from Rust (axum has no counterpart)
 
 axum ships no client. proxima's `Client` mirrors `Listener`: `Client::http(url)` is the one-liner (`examples/gateway/main.rs:77`), and the builder takes the same axes:
@@ -493,6 +526,8 @@ axum ships no client. proxima's `Client` mirrors `Listener`: `Client::http(url)`
 ```
 
 Source: `Client::builder` (`examples/sugar_composition.rs:75-80`). For HTTPS, `Client::builder().https(url).tls().build()?` builds, but that example only builds it and never sends (`examples/sugar_composition.rs:106-122`). Run: `cargo run --example sugar_composition --features "http1-native,tls,http3,kafka-listener,dns-listener"`.
+
+Microbench: none in the tree yet. axum has no client, so there is no incumbent arm on this page; the h1 client against hyper and reqwest is on the proxima-vs-hyper and proxima-vs-reqwest pages.
 
 ### What proxima adds and lacks for these jobs
 
