@@ -514,6 +514,7 @@ proxima-safetensors = { path = "proxima-safetensors" }
 serde_json = { version = "1.0.151", default-features = false, features = ["alloc", "float_roundtrip"] }
 tar = "0.4.46"
 flate2 = "1.1.10"
+reqwest = { version = "0.13.5", default-features = false, features = ["json", "rustls"] }
 
 [lints]
 workspace = true
@@ -2249,3 +2250,11 @@ name = "h2_client_jobs"
 path = "benches/http/h2_client_jobs.rs"
 harness = false
 required-features = ["http2", "tokio"]
+
+# proxima-vs-reqwest page, client jobs: POST with a JSON body, TLS roots and
+# timeouts, `proxima::Client` (and the cited h1 client) against reqwest 0.13.5.
+[[bench]]
+name = "reqwest_jobs"
+path = "benches/http/reqwest_jobs.rs"
+harness = false
+required-features = ["tokio", "tls"]

@@ -136,7 +136,7 @@ counter!(REQUESTS_TOTAL, 1);
 gauge!(QUEUE_DEPTH, queue_depth_after);
 ```
 
-Source: `REQUESTS_TOTAL` (`examples/metrics/main.rs:13-15`) and `counter` (`examples/metrics/main.rs:21-22`). Run: `cargo run --example metrics` (`examples/metrics/main.rs:8`; `required-features` is `histogram`, `./Cargo.toml:1798`).
+Source: `REQUESTS_TOTAL` (`examples/metrics/main.rs:13-15`) and `counter` (`examples/metrics/main.rs:21-22`). Run: `cargo run --example metrics` (`examples/metrics/main.rs:8`; `required-features` is `histogram`, `./Cargo.toml:1799`).
 
 The static macros only update the local accumulator, which you read back; they do not reach an exporter. `counter!(INSTRUMENT, delta)` expands to `$instrument.add($value, &[])` (`proxima-telemetry/src/metric/mod.rs:37-39`). The forms that mirror into a recorder are `counter!(INSTRUMENT, delta, recorder = rec)` (`proxima-telemetry/src/metric/mod.rs:40-44`) and the recorder-scoped instruments, which `drain()` routes through the exporters:
 

@@ -161,7 +161,7 @@ let configured = Client::from_value(serde_json::json!({
 .expect("client config file shape");
 ```
 
-Source: `config` (`src/client/handle.rs:1549-1559`) and `configured` (`src/client/handle.rs:1566-1573`). Run: `cargo test --lib tls_client_settings_are_carried_by_the_universal_client_spec` (gated on `http-prime-deps`, `src/client/handle.rs:1546`; it is in `default`, `./Cargo.toml:552`). That test asserts the spec carries the settings; it does not dial a TLS server. The walk from `tls_client` to the verifier is `docs/tutorials/outbound-tls-roots.md`, and a misspelled custom-root path fails when the upstream is built, not on first use (same tutorial, section 2).
+Source: `config` (`src/client/handle.rs:1549-1559`) and `configured` (`src/client/handle.rs:1566-1573`). Run: `cargo test --lib tls_client_settings_are_carried_by_the_universal_client_spec` (gated on `http-prime-deps`, `src/client/handle.rs:1546`; it is in `default`, `./Cargo.toml:553`). That test asserts the spec carries the settings; it does not dial a TLS server. The walk from `tls_client` to the verifier is `docs/tutorials/outbound-tls-roots.md`, and a misspelled custom-root path fails when the upstream is built, not on first use (same tutorial, section 2).
 
 Microbench: none in the tree yet. A bench must time the first https request, handshake included, through reqwest with a custom root certificate and through proxima's `Client` with its tls settings, same server certificate.
 

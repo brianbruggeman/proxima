@@ -540,7 +540,7 @@ Lacks, in the order it hurts:
 
 Adds:
 
-- **One handler, any wire.** `.any()` serves h1 and h2 on one port from the same handler (`examples/any_listener.rs:3-8`). `.quic()` serves h3 from the same builder (`examples/sugar_composition.rs:127-134`), feature `http3` (`./Cargo.toml:620`, in `default` at `./Cargo.toml:544`).
+- **One handler, any wire.** `.any()` serves h1 and h2 on one port from the same handler (`examples/any_listener.rs:3-8`). `.quic()` serves h3 from the same builder (`examples/sugar_composition.rs:127-134`), feature `http3` (`./Cargo.toml:620`, in `default` at `./Cargo.toml:545`).
 - **No tokio in the default build.** `serve-prime` is the default runtime (`./Cargo.toml:531-545`); `hello` is tokio-free end to end (`examples/hello/main.rs:16-19`). axum's `serve` is gated on feature `tokio` (`axum-0.8.9/src/serve/mod.rs:96`).
 - **Built-in TLS on the listener** with `.tls(TlsConfig)` (`tls`, `src/listener/handle.rs:414`), feature `tls` (`./Cargo.toml:628`).
 - **Admission at the listener.** A cap on in-flight requests is a spec key: `.spec("max_in_flight_requests", json!(1))` makes the listener shed with a real 503 (`examples/any_listener_client_resilience.rs:170-176`).

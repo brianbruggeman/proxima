@@ -234,7 +234,7 @@ Source: `unbounded_send_recv_roundtrips` (`proxima-primitives/src/sync/mpsc.rs:3
 What proxima adds or lacks for this job:
 
 - Lacks: `reserve`, `send_timeout`, `try_recv`, `recv_many`, `WeakSender` and capacity introspection are not shimmed; the file lists each with its workaround (`proxima-primitives/src/sync/mpsc.rs:16-51`). A capacity of 0 is raised to 1 (`proxima-primitives/src/sync/mpsc.rs:164`).
-- Same: `proxima::sync` also carries `oneshot`, `watch`, `broadcast`, `Notify`, `Mutex`, `RwLock` and `Semaphore` (`./Cargo.toml:573-577`). The flume and crossbeam comparison is on proxima-vs-flume-crossbeam.
+- Same: `proxima::sync` also carries `oneshot`, `watch`, `broadcast`, `Notify`, `Mutex`, `RwLock` and `Semaphore` (`./Cargo.toml:574-578`). The flume and crossbeam comparison is on proxima-vs-flume-crossbeam.
 
 Microbench:
 

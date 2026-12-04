@@ -204,7 +204,7 @@ The hyper arm is hyper-util's legacy `Client` through proxima's `SharedHttpClien
 What proxima adds or lacks for this job:
 
 - Adds: the same `Client` that dials HTTP also dials kafka, dns, mqtt and amqp by swapping `.http(url)` for `.kafka(dsn)` etc. (`examples/protocol_fleet.rs:184,238,302,358`).
-- Cargo features: `http-prime-deps` (`./Cargo.toml:649`) is the prime h1 client stack and is in `default` (`./Cargo.toml:552`); `tls` (`./Cargo.toml:628`) enables https upstreams.
+- Cargo features: `http-prime-deps` (`./Cargo.toml:649`) is the prime h1 client stack and is in `default` (`./Cargo.toml:553`); `tls` (`./Cargo.toml:628`) enables https upstreams.
 - Lacks: you cannot pass a hyper `Request<B>` with your own body type; the request is `Request<Bytes>`. There is no `HttpConnector` to swap: transport is the `.tcp()`, `.udp()`, `.quic()` axes and the `proxy` key (`src/client/transport.rs:56-71`).
 - Lacks: the h2 client has no pool field and no config source (`proxima-http/src/http2/client.rs:114-124`).
 
