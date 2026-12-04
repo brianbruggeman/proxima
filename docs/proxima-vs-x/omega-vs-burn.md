@@ -17,6 +17,84 @@ Incumbent: burn 0.19.1, a local checkout (workspace version at `burn@993e212d/Ca
 | ONNX in | `proxima_onnx::lower::lower_graph` to `Op`, `proxima-onnx/src/lower.rs:197-205`; "48 ops" is `TODO.md:271`, a plan file, not re-counted here | `burn-import` code-generates a Rust model from `.onnx` at build time, `scripts/burn_reference/build.rs:7-14` |
 | fusion | a pass over the algebra, not a recognizer (owner goal, `TODO.md:290`) | `fusion` feature, `burn@993e212d/crates/burn/Cargo.toml:107`; nothing further verified |
 
+## Use it
+
+Two jobs people use burn for: run a model on a backend you pick, and train one with autodiff. Each job shows burn's code, then omega's, then what to know before swapping.
+
+How to read the blocks. Omega and proxima blocks are copied from the cited lines of files compiled in this repo; leading indentation is stripped and `// ...` marks lines left out, nothing else is changed. Burn blocks are copied from `scripts/burn_reference/src/bin/mnist_bench.rs`, an in-tree binary that calls burn (package `burn-reference`, `scripts/burn_reference/Cargo.toml:4`), not from a burn checkout. No cargo ran for this page's commands, so none of them was run here. The tree's one model server is `examples/openai_serve_gguf.rs`: GGUF only, one route, started through `serve_http` (`examples/openai_serve_gguf.rs:365-374`); the llama.cpp page's "Serve a model over HTTP" job shows it, so this page has no serving job of its own.
+
+### Run a model on a chosen backend
+
+burn: the backend is a type. `NdArray<f32>` is the CPU backend; the model is generic over it and every tensor carries it.
+
+```rust
+type Backend = NdArray<f32>;
+// ...
+let device = <Backend as burn::tensor::backend::Backend>::Device::default();
+let model: Model<Backend> = Model::default();
+```
+
+```rust
+let image_data: Vec<f32> = raw_image.iter().map(|&pixel| pixel as f32).collect();
+let input = Tensor::<Backend, 1>::from_floats(image_data.as_slice(), &device).reshape([1, 1, 28, 28]);
+let input = ((input / 255) - 0.1307) / 0.3081;
+let output = model.forward(input);
+```
+
+Source: `NdArray` (`scripts/burn_reference/src/bin/mnist_bench.rs:85,93-94`) and `from_floats` (`scripts/burn_reference/src/bin/mnist_bench.rs:114-117`). Run, from `scripts/burn_reference`: `cargo run --release --bin mnist_bench -- 1000 5` (arguments `mnist_bench.rs:87-88`). That crate's burn dependencies are machine-local path dependencies (`scripts/burn_reference/Cargo.toml:19,28`), and the model and dataset paths in the binary are absolute, so edit them first (see Run it).
+
+proxima: the same ONNX file is parsed, lowered to `Op`, and evaluated by the `proxima-tensor` CPU evaluator. The backend is not a type parameter.
+
+```rust
+let model =
+    proxima_onnx::pipe::parse_complete(&bytes).expect("parse the real mnist.onnx checkpoint");
+let graph = model.graph.as_ref().expect("real mnist model has a graph");
+let lowered =
+    proxima_onnx::lower::lower_graph(graph).expect("lower the real mnist.onnx graph to Op");
+```
+
+Source: `parse_complete` (`proxima-onnx/benches/mnist_f32_lane.rs:148-152`).
+
+```rust
+let evaluated =
+    proxima_tensor::cpu::evaluate_named(&lowered.program, &[], &named, &[output_node])
+        .expect("evaluate real mnist image");
+```
+
+Source: `evaluate_named` (`proxima-onnx/benches/mnist_f32_lane.rs:189-191`). Run: `cargo bench -p proxima-onnx --bench mnist_f32_lane --features mnist-f32-bench` (`proxima-onnx/Cargo.toml:92-95`, feature at `:23`, package `:2`). It needs `mnist.onnx` and idx files at absolute paths, and clean-skips when they are missing (`proxima-onnx/benches/mnist_f32_lane.rs:139-143`).
+
+What omega and proxima add or lack for this job:
+
+- Adds: no `Tensor<B, D>` type to thread through your code. A program is a `Vec<Op>` (`proxima-autograd/src/lib.rs:3`, `omega/README.md:35`), so the backend is a `RuntimeConfig` field (`omega/README.md:10`), not a generic parameter.
+- Lacks: burn's typed tensors. Burn's tensor type is `Tensor<B, const D: usize, K = Float>` (`burn@993e212d/crates/burn-tensor/src/tensor/api/base.rs:73`), so backend and rank are in the type; a `Vec<Op>` carries its shape as data, `Extent` in `Op::Input` (`omega/examples/omega_hello_tensor.rs:21-25`).
+- Caveat: this proxima arm is the CPU evaluator, not an omega GPU lowering, and burn's arm is single-threaded NdArray (`scripts/burn_reference/Cargo.toml:19`). It is a surface comparison, not a speed claim; the page's Measured table holds the numbers.
+
+### Train with autodiff
+
+burn: autodiff is a backend decorator, `Autodiff<B>`, wrapped around any backend (`burn@993e212d/crates/burn-autodiff/src/backend.rs:16-19`). No in-tree script trains with burn, so no burn training code is shown; upstream docs, not verified here.
+
+proxima: `differentiate` takes the program and the loss node and returns a new backward program, built once. Gradients are looked up by the leaf's name.
+
+```rust
+let network = build_network();
+let differentiated =
+    differentiate(&network.program, network.loss).expect("scalar loss differentiates");
+let grad_w1 = differentiated
+    .gradient_of_named("w1")
+    .expect("w1 feeds the loss");
+let grad_b1 = differentiated
+    .gradient_of_named("b1")
+    .expect("b1 feeds the loss");
+```
+
+Source: `fit_trains_the_same_mlp_training_loop_rs_trains_by_hand` (`proxima-autograd/tests/train_fit.rs:154-162`). Run: `cargo test -p proxima-autograd --test train_fit fit_trains_the_same_mlp_training_loop_rs_trains_by_hand` (package `proxima-autograd/Cargo.toml:2`; no `required-features`). `differentiate` is `proxima-autograd/src/adjoint.rs:214`.
+
+What proxima adds or lacks for this job:
+
+- Adds: the backward pass is a program, planned and lowered like the forward one, rather than a decorator over a backend.
+- Adds: Adam is a graph over `(param, grad, m, v)`, `proxima-autograd/src/optimizer.rs:1-8`.
+- Training has no head-to-head arm: burn's own MNIST example is a different network from the one omega trains (see the page header).
+
 ## Measured
 
 Every cell below reads `rerun pending`: the rerun fills every cell, and no number from an earlier run is carried here. The proxima side is the generic CPU evaluator `proxima_tensor::cpu::evaluate_named` (`proxima-onnx/benches/mnist_f32_lane.rs:241`), not omega's GPU path. The burn side is NdArray with burn's default features off, so single-thread and no SIMD, a choice its source records (`scripts/burn_reference/src/bin/mnist_bench.rs:10-17`). Both arms read the same `mnist.onnx` and the same t10k idx files, 1000 images (`mnist_f32_lane.rs:35`, `mnist_bench.rs:31`). Each run also records the commit of the burn checkout beside the proxima commit.
