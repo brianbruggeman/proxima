@@ -111,6 +111,8 @@ let result = client
 
 Source: `PgClient` (`examples/pgwire_server.rs:98-103`). The example's own note is that `PgClient` is synchronous `Read + Write`, not a `Future`, so it runs on its own OS thread (`examples/pgwire_server.rs:91-93`).
 
+Microbench: none in the tree yet. A bench must time, on each side, a client opening a connection to the same canned loopback server and running one `SELECT`: proxima's `Client` over the pgwire upstream and `tokio_postgres::connect` plus `query`. The existing pgwire benches are server-side codec rows, with the `pgwire` crate as comparator, and no client is compared.
+
 What proxima adds or lacks for this job:
 
 - Adds: the same two lines connect to any protocol. Only the DSN method changes.
@@ -169,6 +171,21 @@ let server = Listener::builder()
 
 Source: `Listener` (`examples/pgwire_server.rs:125-132`); `NeverDispatch` is the HTTP handler that errors if reached (`examples/pgwire_server.rs:66-78`), because a pgwire listener carrying its own engine never falls back to it (`examples/pgwire_server.rs:31-36`). Run: `cargo run -p proxima-lib --example pgwire_server --features pgwire` (the header, `examples/pgwire_server.rs:8`, and the manifest entry, `./Cargo.toml:1964`, agree). The example then runs the `PgClient` block above against this listener and exits.
 
+Microbench:
+
+| arm (proxima / incumbent) | what both arms time | proxima | incumbent | ratio | date | machine | commit | runs |
+|---|---|---|---|---|---|---|---|---|
+| `parse_startup/proxima/startup` (`proxima-protocols/benches/bench_pgwire_codec.rs:450`) / `parse_startup/pgwire028/startup` (`proxima-protocols/benches/bench_pgwire_codec.rs:459`; crate `pgwire` 0.28.0) | parse one startup message from bytes; no socket | 33.579 ns | 298.13 ns | 0.11 | 2026-12-04 | i7-9700K 8 cores, Linux 7.3.5-zen1 | 930bb0fcb18 | 100 |
+| `encode_auth_ok_ready_sequence/proxima/5msgs` (`proxima-protocols/benches/bench_pgwire_codec.rs:498`) / `encode_auth_ok_ready_sequence/pgwire028/5msgs` (`proxima-protocols/benches/bench_pgwire_codec.rs:532`; crate `pgwire` 0.28.0) | encode the 5-message auth-ok and ready sequence to bytes; no socket | 51.145 ns | 45.528 ns | 1.12 | 2026-12-04 | i7-9700K 8 cores, Linux 7.3.5-zen1 | 930bb0fcb18 | 100 |
+| `decode_query_simple/proxima/query` (`proxima-protocols/benches/bench_pgwire_codec.rs:310`) / `decode_query_simple/pgwire028/query` (`proxima-protocols/benches/bench_pgwire_codec.rs:319`; crate `pgwire` 0.28.0) | decode one simple Query message from bytes; no socket | 14.945 ns | 93.269 ns | 0.16 | 2026-12-04 | i7-9700K 8 cores, Linux 7.3.5-zen1 | 930bb0fcb18 | 100 |
+| `decode_extended_pipeline/proxima/5msg` (`proxima-protocols/benches/bench_pgwire_codec.rs:270`) / `decode_extended_pipeline/pgwire028/5msg` (`proxima-protocols/benches/bench_pgwire_codec.rs:284`; crate `pgwire` 0.28.0) | decode a 5-message extended-protocol pipeline from bytes; no socket | 94.565 ns | 281.64 ns | 0.34 | 2026-12-04 | i7-9700K 8 cores, Linux 7.3.5-zen1 | 930bb0fcb18 | 100 |
+| `encode_rowdescription/proxima/6fields` (`proxima-protocols/benches/bench_pgwire_codec.rs:418`) / `encode_rowdescription/pgwire028/6fields` (`proxima-protocols/benches/bench_pgwire_codec.rs:430`; crate `pgwire` 0.28.0) | encode one RowDescription with 6 fields to bytes; no socket | 93.362 ns | 303.52 ns | 0.31 | 2026-12-04 | i7-9700K 8 cores, Linux 7.3.5-zen1 | 930bb0fcb18 | 100 |
+| `encode_datarow/proxima/narrow_4col` (`proxima-protocols/benches/bench_pgwire_codec.rs:392`, label `proxima-protocols/benches/bench_pgwire_codec.rs:385`) / `encode_datarow/pgwire028/narrow_4col` (`proxima-protocols/benches/bench_pgwire_codec.rs:400`; crate `pgwire` 0.28.0) | encode one DataRow of 4 narrow columns to bytes; no socket | 13.599 ns | 170.54 ns | 0.08 | 2026-12-04 | i7-9700K 8 cores, Linux 7.3.5-zen1 | 930bb0fcb18 | 100 |
+| `encode_datarow/proxima/wide_16col` (`proxima-protocols/benches/bench_pgwire_codec.rs:392`, label `proxima-protocols/benches/bench_pgwire_codec.rs:386`) / `encode_datarow/pgwire028/wide_16col` (`proxima-protocols/benches/bench_pgwire_codec.rs:400`; crate `pgwire` 0.28.0) | encode one DataRow of 16 columns to bytes; no socket | 52.971 ns | 288.93 ns | 0.18 | 2026-12-04 | i7-9700K 8 cores, Linux 7.3.5-zen1 | 930bb0fcb18 | 100 |
+| `encode_datarow/proxima/large_1col_1kb` (`proxima-protocols/benches/bench_pgwire_codec.rs:392`, label `proxima-protocols/benches/bench_pgwire_codec.rs:387`) / `encode_datarow/pgwire028/large_1col_1kb` (`proxima-protocols/benches/bench_pgwire_codec.rs:400`; crate `pgwire` 0.28.0) | encode one DataRow of one 1 KB column to bytes; no socket | 12.402 ns | 168.57 ns | 0.07 | 2026-12-04 | i7-9700K 8 cores, Linux 7.3.5-zen1 | 930bb0fcb18 | 100 |
+
+The incumbent arm is the `pgwire` 0.28.0 crate's server-side codec, not tokio-postgres, which is a client and has no server. Rows cover the messages a listener decodes and encodes on a connection: startup, a simple query, an extended pipeline, the auth-ok and ready sequence, a row description and data rows. `reject_malformed/*` and `scram_kdf/server_new_pbkdf2_4096` have no incumbent arm and are in Measured; the listener's handler and the socket are not timed.
+
 What proxima adds or lacks for this job:
 
 - Adds: a PostgreSQL wire server at all, as a `Listener` candidate like every other protocol.
@@ -196,24 +213,24 @@ What proxima adds or lacks for this job:
 
 ## Measured
 
-Fresh-run table. Every value cell reads `rerun pending` until the separate bench-rerun ticket fills it from a run at a known commit, with date, machine and commit hash; no number from an earlier run is carried on this page. Time rows, criterion interval midpoint in ns; lower is better. `B` is `proxima-protocols/benches/bench_pgwire_codec.rs` and `K` is `proxima-pgwire/benches/bench_scram_kdf.rs`.
+Fresh-run table. Every number comes from one run at commit `930bb0fcb18` on `i7-9700K 8 cores, Linux 7.3.5-zen1`, dated in each row; no number from an earlier run is carried on this page. Time rows, criterion interval midpoint, unit in each cell; lower is better. `B` is `proxima-protocols/benches/bench_pgwire_codec.rs` and `K` is `proxima-pgwire/benches/bench_scram_kdf.rs`.
 
 The incumbent arm is the crate `pgwire` 0.28.0, labelled `pgwire028` in the bench: decode rows call `pgwire::messages::PgWireFrontendMessage::decode` (`B:289,323`) and encode rows call the crate's `DataRow::encode` and siblings (`B:350`). It is a server-side wire codec, not tokio-postgres, and no hand-rolled parser arm exists in this bench. No row compares a client. The `datarow` rows are loop-built, so each cites the `bench_function` line and the line that names its shape.
 
 | arm (proxima / incumbent) | proxima | incumbent | ratio | better | date | machine | commit | runs |
 |---|---|---|---|---|---|---|---|---|
-| `decode_extended_pipeline/proxima/5msg` (`B:270`) / `decode_extended_pipeline/pgwire028/5msg` (`B:284`; crate `pgwire` 0.28.0) | rerun pending | rerun pending | rerun pending | lower | rerun pending | rerun pending | rerun pending | rerun pending |
-| `decode_query_simple/proxima/query` (`B:310`) / `decode_query_simple/pgwire028/query` (`B:319`; crate `pgwire` 0.28.0) | rerun pending | rerun pending | rerun pending | lower | rerun pending | rerun pending | rerun pending | rerun pending |
-| `encode_datarow/proxima/narrow_4col` (`B:392`, label `B:385`) / `encode_datarow/pgwire028/narrow_4col` (`B:400`; crate `pgwire` 0.28.0) | rerun pending | rerun pending | rerun pending | lower | rerun pending | rerun pending | rerun pending | rerun pending |
-| `encode_datarow/proxima/wide_16col` (`B:392`, label `B:386`) / `encode_datarow/pgwire028/wide_16col` (`B:400`; crate `pgwire` 0.28.0) | rerun pending | rerun pending | rerun pending | lower | rerun pending | rerun pending | rerun pending | rerun pending |
-| `encode_datarow/proxima/large_1col_1kb` (`B:392`, label `B:387`) / `encode_datarow/pgwire028/large_1col_1kb` (`B:400`; crate `pgwire` 0.28.0) | rerun pending | rerun pending | rerun pending | lower | rerun pending | rerun pending | rerun pending | rerun pending |
-| `encode_rowdescription/proxima/6fields` (`B:418`) / `encode_rowdescription/pgwire028/6fields` (`B:430`; crate `pgwire` 0.28.0) | rerun pending | rerun pending | rerun pending | lower | rerun pending | rerun pending | rerun pending | rerun pending |
-| `parse_startup/proxima/startup` (`B:450`) / `parse_startup/pgwire028/startup` (`B:459`; crate `pgwire` 0.28.0) | rerun pending | rerun pending | rerun pending | lower | rerun pending | rerun pending | rerun pending | rerun pending |
-| `encode_auth_ok_ready_sequence/proxima/5msgs` (`B:498`) / `encode_auth_ok_ready_sequence/pgwire028/5msgs` (`B:532`; crate `pgwire` 0.28.0) | rerun pending | rerun pending | rerun pending | lower | rerun pending | rerun pending | rerun pending | rerun pending |
-| `reject_malformed/unknown_tag_0x99` (`B:594`) / no incumbent arm | rerun pending | no arm | n/a | lower | rerun pending | rerun pending | rerun pending | rerun pending |
-| `reject_malformed/truncated_bind` (`B:601`) / no incumbent arm | rerun pending | no arm | n/a | lower | rerun pending | rerun pending | rerun pending | rerun pending |
-| `reject_malformed/bind_invalid_format_code` (`B:608`) / no incumbent arm | rerun pending | no arm | n/a | lower | rerun pending | rerun pending | rerun pending | rerun pending |
-| `scram_kdf/server_new_pbkdf2_4096` (`K:24`; `ScramServer::new`, PBKDF2-HMAC-SHA256, 4096 iterations, ns per auth) / no incumbent arm | rerun pending | no arm | n/a | lower | rerun pending | rerun pending | rerun pending | rerun pending |
+| `decode_extended_pipeline/proxima/5msg` (`B:270`) / `decode_extended_pipeline/pgwire028/5msg` (`B:284`; crate `pgwire` 0.28.0) | 94.565 ns | 281.64 ns | 0.34 | lower | 2026-12-04 | i7-9700K 8 cores, Linux 7.3.5-zen1 | 930bb0fcb18 | 100 |
+| `decode_query_simple/proxima/query` (`B:310`) / `decode_query_simple/pgwire028/query` (`B:319`; crate `pgwire` 0.28.0) | 14.945 ns | 93.269 ns | 0.16 | lower | 2026-12-04 | i7-9700K 8 cores, Linux 7.3.5-zen1 | 930bb0fcb18 | 100 |
+| `encode_datarow/proxima/narrow_4col` (`B:392`, label `B:385`) / `encode_datarow/pgwire028/narrow_4col` (`B:400`; crate `pgwire` 0.28.0) | 13.599 ns | 170.54 ns | 0.08 | lower | 2026-12-04 | i7-9700K 8 cores, Linux 7.3.5-zen1 | 930bb0fcb18 | 100 |
+| `encode_datarow/proxima/wide_16col` (`B:392`, label `B:386`) / `encode_datarow/pgwire028/wide_16col` (`B:400`; crate `pgwire` 0.28.0) | 52.971 ns | 288.93 ns | 0.18 | lower | 2026-12-04 | i7-9700K 8 cores, Linux 7.3.5-zen1 | 930bb0fcb18 | 100 |
+| `encode_datarow/proxima/large_1col_1kb` (`B:392`, label `B:387`) / `encode_datarow/pgwire028/large_1col_1kb` (`B:400`; crate `pgwire` 0.28.0) | 12.402 ns | 168.57 ns | 0.07 | lower | 2026-12-04 | i7-9700K 8 cores, Linux 7.3.5-zen1 | 930bb0fcb18 | 100 |
+| `encode_rowdescription/proxima/6fields` (`B:418`) / `encode_rowdescription/pgwire028/6fields` (`B:430`; crate `pgwire` 0.28.0) | 93.362 ns | 303.52 ns | 0.31 | lower | 2026-12-04 | i7-9700K 8 cores, Linux 7.3.5-zen1 | 930bb0fcb18 | 100 |
+| `parse_startup/proxima/startup` (`B:450`) / `parse_startup/pgwire028/startup` (`B:459`; crate `pgwire` 0.28.0) | 33.579 ns | 298.13 ns | 0.11 | lower | 2026-12-04 | i7-9700K 8 cores, Linux 7.3.5-zen1 | 930bb0fcb18 | 100 |
+| `encode_auth_ok_ready_sequence/proxima/5msgs` (`B:498`) / `encode_auth_ok_ready_sequence/pgwire028/5msgs` (`B:532`; crate `pgwire` 0.28.0) | 51.145 ns | 45.528 ns | 1.12 | lower | 2026-12-04 | i7-9700K 8 cores, Linux 7.3.5-zen1 | 930bb0fcb18 | 100 |
+| `reject_malformed/unknown_tag_0x99` (`B:594`) / no incumbent arm | 2.5919 ns | no arm | n/a | lower | 2026-12-04 | i7-9700K 8 cores, Linux 7.3.5-zen1 | 930bb0fcb18 | 100 |
+| `reject_malformed/truncated_bind` (`B:601`) / no incumbent arm | 2.6064 ns | no arm | n/a | lower | 2026-12-04 | i7-9700K 8 cores, Linux 7.3.5-zen1 | 930bb0fcb18 | 100 |
+| `reject_malformed/bind_invalid_format_code` (`B:608`) / no incumbent arm | 17.379 ns | no arm | n/a | lower | 2026-12-04 | i7-9700K 8 cores, Linux 7.3.5-zen1 | 930bb0fcb18 | 100 |
+| `scram_kdf/server_new_pbkdf2_4096` (`K:24`; `ScramServer::new`, PBKDF2-HMAC-SHA256, 4096 iterations, time per auth) / no incumbent arm | 1.8964 ms | no arm | n/a | lower | 2026-12-04 | i7-9700K 8 cores, Linux 7.3.5-zen1 | 930bb0fcb18 | 100 |
 
 12 rows.
 
