@@ -137,7 +137,7 @@ UPDATE and DELETE are the identical shape again, `item_id` plus a `lock_items()`
 
 ## 3. Route by method + path
 
-Mount one handler per (path, method) with `mount_with_methods` + `MethodFilter` (`src/app.rs:743`, `proxima-primitives/src/pipe/routing.rs:74-85`): `mount_with_methods` dispatches a request only when both the path *and* the method match, and `MethodFilter::only([...])` is the list of methods that are allowed through — the method+path `Decide` (the **filter** idiom) wired into the router. Each handler still goes through `into_handle` the way Foundations taught. The real file factors this into its own `mount_routes` function (`crud/main.rs:181-217`); the same shape, mounting the two handlers built above:
+Mount one handler per (path, method) with `mount_with_methods` + `MethodFilter` (`src/app.rs:749–754`, `proxima-primitives/src/pipe/routing.rs:74-85`): `mount_with_methods` dispatches a request only when both the path *and* the method match, and `MethodFilter::only([...])` is the list of methods that are allowed through — the method+path `Decide` (the **filter** idiom) wired into the router. Each handler still goes through `into_handle` the way Foundations taught. The real file factors this into its own `mount_routes` function (`crud/main.rs:181-217`); the same shape, mounting the two handlers built above:
 
 ```rust
 fn mount_routes(app: &App, store: Store) -> Result<(), ProximaError> {
@@ -197,7 +197,7 @@ async fn start(bind: SocketAddr) -> Result<(), ProximaError> {
 }
 ```
 
-`build_listener` (`src/app.rs:1114`) blocks only until the accept lane has acked ready, the same synchronous listener setup the [multi-runtime](./build-a-multi-runtime-service.md) and [gateway](./build-an-api-gateway.md) tutorials use — no polling, no sleeping. `listener.shutdown()` (`proxima-listen/src/handle.rs:602`) consumes the handle and stops accepting; `ShutdownBarrier::broadcast_drop()` (`proxima-primitives/src/sync/shutdown.rs:157`) then drains every core and background hook the runtime is holding, reporting how many of each it caught. The real file's `main` runs this exact sequence, plus a `run_crud_flow` step in between that drives the full CRUD lifecycle over loopback HTTP/1 — create, read, update, re-read, delete, re-read — plus the sad paths (update/delete on a deleted item → 404), asserting each (`crud/main.rs:256-315`):
+`build_listener` (`src/app.rs:1135`) blocks only until the accept lane has acked ready, the same synchronous listener setup the [multi-runtime](./build-a-multi-runtime-service.md) and [gateway](./build-an-api-gateway.md) tutorials use — no polling, no sleeping. `listener.shutdown()` (`proxima-listen/src/handle.rs:636`) consumes the handle and stops accepting; `ShutdownBarrier::broadcast_drop()` (`proxima-primitives/src/sync/shutdown.rs:173`) then drains every core and background hook the runtime is holding, reporting how many of each it caught. The real file's `main` runs this exact sequence, plus a `run_crud_flow` step in between that drives the full CRUD lifecycle over loopback HTTP/1 — create, read, update, re-read, delete, re-read — plus the sad paths (update/delete on a deleted item → 404), asserting each (`crud/main.rs:256-315`):
 
 ```
 cargo run --example crud --features http1-native
