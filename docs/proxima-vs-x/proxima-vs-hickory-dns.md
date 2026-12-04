@@ -130,7 +130,7 @@ Microbench: none in the tree yet. A bench must time, on each side, building one 
 
 What proxima adds or lacks for this job:
 
-- Adds: the same two lines resolve over any protocol's client; only the DSN method changes. The reply is JSON with an `rcode` and a `records` array (`examples/protocol_fleet.rs:190-195`).
+- Adds: the same two lines resolve over any protocol's client; only the DSN method changes. The reply is JSON with an `rcode` and a `records` array (`examples/protocol_fleet.rs:191-198`).
 - Adds: a retry count in the config, because UDP has no delivery guarantee (`proxima-dns/src/client/config.rs:93-95`).
 - Lacks: a resolver as hickory-resolver is usually understood. The crate's own absence check, re-run 2026-12-03, `grep -rniE '\bcach|resolv\.conf|root hint|iterative|dnssec|rrsig|dnskey|edns' proxima-dns/src proxima-protocols/src/dns`, hits only a doc comment about a receive buffer (`proxima-dns/src/client/pipe.rs:32-33`, per this page's answer table). So there is no cache, no system resolver file read, no iterative resolution and no DNSSEC.
 - Lacks: a typed answer. The `Client` path returns JSON and the caller indexes it, as the block above shows.

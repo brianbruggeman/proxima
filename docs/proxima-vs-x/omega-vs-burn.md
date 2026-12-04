@@ -8,7 +8,7 @@ Incumbent: burn 0.19.1, a local checkout (workspace version at `burn@993e212d/Ca
 
 | question | omega / proxima | burn 0.19.1 |
 |---|---|---|
-| tensor type | none; a program is a `Vec<Op>`, `proxima-autograd/src/lib.rs:3`, `omega/README.md:35` | `Tensor<B, const D: usize, K = Float>`, `burn@993e212d/crates/burn-tensor/src/tensor/api/base.rs:73` |
+| tensor type | none; a program is a `Vec<Op>`, `proxima-autograd/src/lib.rs:4-6`, `omega/README.md:35` | `Tensor<B, const D: usize, K = Float>`, `burn@993e212d/crates/burn-tensor/src/tensor/api/base.rs:73` |
 | autograd | graph transform `differentiate`, `proxima-autograd/src/adjoint.rs:214` | `Autodiff<B, C = NoCheckpointing>`, "a backend decorator, extending the functionality of any backend with backpropagation", `burn@993e212d/crates/burn-autodiff/src/backend.rs:16-19` |
 | backends | `Engine::{Cpu, Gpu}` `omega/src/backend.rs:152`; `GpuDriver::{Metal, Wgpu, Cuda, Hip}` `:236` | feature-selected crates: `ndarray`, `wgpu`, `cuda`, `rocm`, `tch`, `candle`, `cpu`, `vulkan`, `webgpu`, `metal`, `burn@993e212d/crates/burn/Cargo.toml:127-138` |
 | model definition | `Vec<Op>` with `Op::Input` leaves; no `Module` | `#[derive(Module)]` structs generic over `B: Backend`, `burn@993e212d/examples/mnist/src/model.rs:13-14` |
@@ -65,7 +65,7 @@ Source: `evaluate_named` (`proxima-onnx/benches/mnist_f32_lane.rs:192-194`). Run
 
 What omega and proxima add or lack for this job:
 
-- Adds: no `Tensor<B, D>` type to thread through your code. A program is a `Vec<Op>` (`proxima-autograd/src/lib.rs:3`, `omega/README.md:35`), so the backend is a `RuntimeConfig` field (`omega/README.md:10`), not a generic parameter.
+- Adds: no `Tensor<B, D>` type to thread through your code. A program is a `Vec<Op>` (`proxima-autograd/src/lib.rs:4-6`, `omega/README.md:35`), so the backend is a `RuntimeConfig` field (`omega/README.md:10`), not a generic parameter.
 - Lacks: burn's typed tensors. Burn's tensor type is `Tensor<B, const D: usize, K = Float>` (`burn@993e212d/crates/burn-tensor/src/tensor/api/base.rs:73`), so backend and rank are in the type; a `Vec<Op>` carries its shape as data, `Extent` in `Op::Input` (`omega/examples/omega_hello_tensor.rs:21-25`).
 - Caveat: this proxima arm is the CPU evaluator, not an omega GPU lowering, and burn's arm is single-threaded NdArray (`scripts/burn_reference/Cargo.toml:17`). It is a surface comparison, not a speed claim; the page's Measured table holds the numbers.
 

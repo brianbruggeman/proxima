@@ -84,7 +84,7 @@ What proxima adds or lacks for this job:
 
 - Adds: one call shape for every protocol; the verb names and the wire body encoding are the only Kafka-specific parts.
 - Lacks: everything beyond API version 0 of Produce, Fetch, Metadata and ApiVersions, including compression, idempotent producers and transactions (`proxima-kafka/src/lib.rs:47-58`).
-- Lacks: SASL and TLS in the crate itself. `KafkaClientConfig` holds `host`, `port` and `client_id` only (`proxima-kafka/src/client/config.rs:34-52`).
+- Lacks: SASL and TLS in the crate itself. `KafkaClientConfig` holds `host`, `port` and `client_id` only (`proxima-kafka/src/client/config.rs:48-53`).
 
 ### Consume messages
 

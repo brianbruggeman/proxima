@@ -141,7 +141,27 @@ fn backtick_spans(line: &str) -> Vec<(usize, usize)> {
         .collect()
 }
 
+fn innermost_type(content: &str) -> &str {
+    match content.rfind('<') {
+        Some(open) if content.ends_with('>') && !content.contains(char::is_whitespace) => {
+            content[open + 1..].trim_end_matches('>')
+        }
+        _ => content,
+    }
+}
+
+fn is_identifier_gap(gap: &str) -> bool {
+    let one_word = gap
+        .strip_prefix(' ')
+        .and_then(|rest| rest.strip_suffix(" ("))
+        .is_some_and(|word| {
+            !word.is_empty() && word.chars().all(|letter| letter.is_ascii_lowercase())
+        });
+    IDENTIFIER_GAPS.contains(&gap) || one_word
+}
+
 fn identifier_of(content: &str) -> Option<&str> {
+    let content = innermost_type(content);
     let name = content.strip_suffix("()").unwrap_or(content);
     let name = name.rsplit("::").next()?;
     let mut chars = name.chars();
@@ -173,7 +193,7 @@ fn identifier_before<'a>(
     let (open, _) = spans[position];
     let gap = &line[previous_close + 1..open];
     let previous = &line[previous_open + 1..previous_close];
-    (IDENTIFIER_GAPS.contains(&gap) && parse_citation(previous).is_none())
+    (is_identifier_gap(gap) && parse_citation(previous).is_none())
         .then(|| identifier_of(previous))
         .flatten()
 }
@@ -736,4 +756,64 @@ fn a_current_directory_citation_keeps_its_path_when_parsed() {
     let citation = parse_citation("./Cargo.toml:12").expect("a dot-slash citation parses");
     assert_eq!(citation.path.as_deref(), Some("./Cargo.toml"));
     assert_eq!(citation.spans, vec![(12, 12)]);
+}
+
+#[test]
+fn generic_identifier_is_checked_against_the_cited_window() {
+    let report = check_document(
+        "fixture.md",
+        "`Option<Shape>` (`crate/src/shape.rs:3`) holds the shape.",
+        &fixture_resolver,
+    );
+    assert_eq!((report.checked, report.failures), (1, Vec::new()));
+}
+
+#[test]
+fn a_command_line_ending_in_a_placeholder_names_no_identifier() {
+    let report = check_document(
+        "fixture.md",
+        "`run --path <cores>` (`crate/src/shape.rs:9`) is how it starts.",
+        &fixture_resolver,
+    );
+    assert_eq!((report.checked, report.failures), (1, Vec::new()));
+}
+
+#[test]
+fn generic_identifier_missing_from_the_cited_window_fails() {
+    let failures = failures_of("`Vec<Shape>` (`crate/src/shape.rs:9`) holds the shape.");
+    assert_eq!(failures.len(), 1, "{failures:?}");
+    assert!(
+        failures[0].contains("`Shape` is not in lines 8-11"),
+        "{failures:?}"
+    );
+}
+
+#[test]
+fn one_word_gap_identifier_is_checked_against_the_cited_window() {
+    let report = check_document(
+        "fixture.md",
+        "`Shape` fact (`crate/src/shape.rs:3`) owns the rank.",
+        &fixture_resolver,
+    );
+    assert_eq!((report.checked, report.failures), (1, Vec::new()));
+}
+
+#[test]
+fn one_word_gap_identifier_missing_from_the_cited_window_fails() {
+    let failures = failures_of("`Shape` field (`crate/src/shape.rs:9`) owns the rank.");
+    assert_eq!(failures.len(), 1, "{failures:?}");
+    assert!(
+        failures[0].contains("`Shape` is not in lines 8-11"),
+        "{failures:?}"
+    );
+}
+
+#[test]
+fn two_word_gap_leaves_the_identifier_unchecked() {
+    let report = check_document(
+        "fixture.md",
+        "`Shape` fact table (`crate/src/shape.rs:9`) owns the rank.",
+        &fixture_resolver,
+    );
+    assert_eq!((report.checked, report.failures), (1, Vec::new()));
 }

@@ -614,7 +614,7 @@ needs `wrk`, `jq`, `curl` and `lsof` on PATH (`:13`, `:36`, `:53`), refuses a
 port that already has a listener (`:67-75`), and writes
 `tools/rekt/benches/RESULTS_h1_matrix_<platform>.md` (the script, `tools/rekt/scripts/bench_h1_matrix.sh:40`). The proxima
 build line passes `--features scheduler` (`:56-57`), the feature
-`bench_server` requires (`tools/rekt/Cargo.toml:89-91`); the axum build line
+`bench_server` requires (`tools/rekt/Cargo.toml:96-98`); the axum build line
 passes none (`tools/rekt/scripts/bench_h1_matrix.sh:58`).
 
 ```sh

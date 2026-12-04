@@ -281,7 +281,7 @@ so the h3 parity arm is a proxy for reqwest's transport, not a reqwest run.
 
 | axis | proxima | reqwest |
 |---|---|---|
-| shape | the client is one transform pipe, `Request<Bytes>` to `Response<Bytes>` (`proxima-http/src/http1/client.rs:12-24`) | builder-driven `Client`, `Request`, `Response` |
+| shape | the client is one transform pipe, `Request<Bytes>` to `Response<Bytes>` (`proxima-http/src/http1/client.rs:15-24`) | builder-driven `Client`, `Request`, `Response` |
 | transport | any `StreamUpstream`; the client never names a socket type (`proxima-http/src/http1/client.rs:205-210`) | hyper-util connector, TLS chosen by feature (`reqwest-0.13.5/src/connect.rs`) |
 | policy | retry, rate limit, transform are separate pipes stacked by `apply_middleware_stack` (`src/load.rs:1078-1100`) | policy inside the `Client`, composed on tower layers (`reqwest-0.13.5/src/async_impl/client.rs:61-62`) |
 | status handling | 404 and 503 return `Ok`; a verdict is a composed pipe (`proxima-http/src/http1/client.rs:965-968`) | `error_for_status` is opt-in (`reqwest-0.13.5/src/async_impl/response.rs:378`) |

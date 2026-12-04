@@ -224,7 +224,7 @@ Source: `orders` (`examples/fan_in/main.rs:30-34`). Run: `cargo run --example fa
 
 What proxima adds or lacks for this job:
 
-- Adds: the merge is a pipe (source form, `In = ()`), so it composes with the rest of the algebra instead of being a one-off `select` call (`examples/fan_in/main.rs:7-9`).
+- Adds: the merge is a pipe (source form, `In = ()`), so it composes with the rest of the algebra instead of being a one-off `select` call (`examples/fan_in/main.rs:34`).
 - Lacks: a channel-level blocking `select` that waits on `Receiver`s. The sources are pipes, not `proxima::sync::mpsc::Receiver`s. `grep -rln 'FanIn::new' examples tests proxima-primitives/src` lists the `fan_in` and `gate` examples and four files under `proxima-primitives/src/pipe/`, and `grep -c mpsc` over each of those six files is 0, so no example wires a channel receiver as a source.
 
 Microbench: none in the tree yet. The proxima side is `examples/fan_in/main.rs:30-34`; a bench must time `select` over N ready channels on each side, proxima's fan-in against `flume::Selector` (`flume-0.12.0/examples/select.rs:19-23`), with the same producer count and message count.
@@ -283,7 +283,7 @@ Microbench:
 
 | question | proxima | incumbent |
 |---|---|---|
-| shape | bounded MPSC: each `Producer` owns one SPSC lane, one `Consumer` round-robins the lanes; cloning past `num_lanes` panics (`prime/src/core/inbox.rs:1-12`) | flume: MPMC, bounded and unbounded (`flume-0.12.0/src/lib.rs:1198`, `:1235`; "multi-producer, multi-consumer" `:3`). crossbeam `ArrayQueue` bounded, `SegQueue` unbounded (`crossbeam-queue-0.3.13/src/array_queue.rs:50`, `crossbeam-queue-0.3.13/src/seg_queue.rs:157`). tokio: `channel(buffer)`, `unbounded_channel()` (`tokio-1.53.3/src/sync/mpsc/bounded.rs:159`, `tokio-1.53.3/src/sync/mpsc/unbounded.rs:95`) |
+| shape | bounded MPSC: each `Producer` owns one SPSC lane, one `Consumer` round-robins the lanes; cloning past `num_lanes` panics (`prime/src/core/inbox.rs:4-12`) | flume: MPMC, bounded and unbounded (`flume-0.12.0/src/lib.rs:1198`, `:1235`; "multi-producer, multi-consumer" `:3`). crossbeam `ArrayQueue` bounded, `SegQueue` unbounded (`crossbeam-queue-0.3.13/src/array_queue.rs:50`, `crossbeam-queue-0.3.13/src/seg_queue.rs:157`). tokio: `channel(buffer)`, `unbounded_channel()` (`tokio-1.53.3/src/sync/mpsc/bounded.rs:159`, `tokio-1.53.3/src/sync/mpsc/unbounded.rs:95`) |
 | producer cost | a single uncontended `Release` store per `try_send` (`prime/src/core/inbox.rs:5-6`) | upstream docs, not verified here |
 | backpressure | a full lane is an error to the caller, no waiting: `try_send` returns `SendError::Full` (`prime/src/core/inbox.rs:70-72,564`); `spawn_on_core` returns `InboxFull` (`proxima-runtime/src/lib.rs:287-293`) | flume `bounded` blocks or awaits: upstream docs, not verified here |
 | fan-in scaling | per-producer lanes, so no producer-side contention by design (`prime/src/core/inbox.rs:7-8`); the lane count is fixed at construction (`:10-12`) | MPMC queues share a head or tail: upstream design, not verified here |
