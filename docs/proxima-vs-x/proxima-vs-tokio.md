@@ -261,7 +261,7 @@ if let Err(_) = timeout(Duration::from_millis(10), rx).await {
 
 Source: `oneshot` (`tokio-1.53.3/src/time/timeout.rs:58-64`; the hidden `tx.send(())` line between 58 and 61 is omitted).
 
-proxima: `proxima::time` is `proxima_core::time` re-exported (`src/lib.rs:208`) and always on. `timeout`, `sleep` and `interval` have tokio's signatures (`proxima-core/src/time/mod.rs:131`, `:86`, `:161`). The compiled uses are a bench and an example:
+proxima: `proxima::time` is `proxima_core::time` re-exported (`src/lib.rs:208`) and always on. `timeout`, `sleep` and `interval` have tokio's signatures (`proxima-core/src/time/mod.rs:152`, `:106`, `:187`). The compiled uses are a bench and an example:
 
 ```rust
 let fut = futures_timer::Delay::new(Duration::from_micros(sleep_us));
@@ -382,7 +382,7 @@ One row per question. "n/a" in the tokio column means the question has no tokio-
 | what does compat cost | one extra OS thread and one tokio runtime per core (`prime/src/os/tokio_compat.rs:29-39`) | n/a |
 | where does blocking work go | `BackgroundPool` trait (`proxima-runtime/src/lib.rs:134`); prime's pool is a shared `crossbeam_deque::Injector`, no per-worker deques (`prime/src/os/background.rs:1-4`) | `spawn_blocking` (`tokio-1.53.3/src/task/blocking.rs:220`) |
 | is there a `tokio::sync` equivalent | `proxima::sync`: Mutex, RwLock, Semaphore, Notify, OnceCell, mpsc, watch, broadcast, oneshot (`proxima-primitives/src/sync/mod.rs:34-72`, `:85-96`), backed by futures / async-lock / event-listener / async-broadcast, no tokio (`:1-5`) | the originals |
-| is there a `tokio::time` equivalent | `proxima::time`: `sleep`, `sleep_until`, `timeout`, `timeout_at`, `interval` (`proxima-core/src/time/mod.rs:86,94,131,146,161`); re-exported unconditionally (`src/lib.rs:208`) | the originals |
+| is there a `tokio::time` equivalent | `proxima::time`: `sleep`, `sleep_until`, `timeout`, `timeout_at`, `interval` (`proxima-core/src/time/mod.rs:106,114,152,168,187`); re-exported unconditionally (`src/lib.rs:208`) | the originals |
 | is there a `tokio::task::JoinSet` equivalent | `proxima::task::JoinSet`: under `runtime-tokio` a newtype over `tokio::task::JoinSet`; without it a portable one-OS-thread-per-task backing (`proxima-primitives/src/sync/task.rs:12-20,60-61,63-78`) | `tokio::task::JoinSet` |
 | what gates `proxima::sync` | `proxima::sync` is re-exported only under `sync-wrappers` (`src/lib.rs:215-216`); the feature itself only adds `futures-timer` (`./Cargo.toml:581-583`) | n/a |
 | does the runtime trait crate work without std | yes: `proxima-runtime` is `no_std` without `std` (`proxima-runtime/src/lib.rs:8`); feature `alloc` adds the `Runtime` trait (`proxima-runtime/README.md:33`) | tokio 1.53.3 has no `no_std` or `alloc` feature: grep `no_std\|no-std\|alloc` over `tokio/Cargo.toml` and `tokio-1.53.3/src/lib.rs` returns no hit |

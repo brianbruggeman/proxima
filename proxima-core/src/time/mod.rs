@@ -15,7 +15,7 @@
 
 use core::future::Future;
 use core::pin::Pin;
-use core::task::{Context, Poll};
+use core::task::{Context, Poll, Waker};
 use core::time::Duration;
 
 use futures::stream::Stream;
@@ -52,13 +52,17 @@ pub struct Elapsed(());
 /// active driver's `now()` reaches `deadline`.
 pub struct Sleep {
     deadline: Instant,
+    armed: Option<Waker>,
 }
 
 impl Sleep {
     /// Construct from an absolute deadline.
     #[must_use]
     pub fn until(deadline: Instant) -> Self {
-        Self { deadline }
+        Self {
+            deadline,
+            armed: None,
+        }
     }
 
     /// The deadline this `Sleep` is waiting on.
@@ -74,10 +78,26 @@ impl Future for Sleep {
         if BOUND_DRIVER.now() >= self.deadline {
             Poll::Ready(())
         } else {
-            BOUND_DRIVER.schedule_wake(self.deadline, context.waker().clone());
+            let this = self.get_mut();
+            arm(&mut this.armed, this.deadline, context);
             Poll::Pending
         }
     }
+}
+
+/// Queue a driver wake for `deadline` unless the same task is already armed.
+/// A future's deadline never moves while armed, so a stored waker that
+/// `will_wake` the current one means the queued entry still covers this poll.
+fn arm(armed: &mut Option<Waker>, deadline: Instant, context: &mut Context<'_>) {
+    if armed
+        .as_ref()
+        .is_some_and(|stored| stored.will_wake(context.waker()))
+    {
+        return;
+    }
+    let waker = context.waker().clone();
+    BOUND_DRIVER.schedule_wake(deadline, waker.clone());
+    *armed = Some(waker);
 }
 
 /// Resolves after `duration` has elapsed on the bound driver's clock.
@@ -105,6 +125,7 @@ pin_project! {
         #[pin]
         future: Fut,
         deadline: Instant,
+        armed: Option<Waker>,
     }
 }
 
@@ -121,7 +142,7 @@ impl<Fut: Future> Future for Timeout<Fut> {
             return Poll::Ready(Err(Elapsed(())));
         }
 
-        BOUND_DRIVER.schedule_wake(*this.deadline, context.waker().clone());
+        arm(this.armed, *this.deadline, context);
         Poll::Pending
     }
 }
@@ -138,6 +159,7 @@ where
     Timeout {
         future,
         deadline: now() + duration,
+        armed: None,
     }
 }
 
@@ -150,7 +172,11 @@ pub fn timeout_at<Fut>(
 where
     Fut: Future,
 {
-    Timeout { future, deadline }
+    Timeout {
+        future,
+        deadline,
+        armed: None,
+    }
 }
 
 /// Stream + tick-future hybrid that yields every `period`, with the
@@ -163,6 +189,7 @@ pub fn interval(period: Duration) -> Interval {
         period,
         next_deadline: None,
         missed_tick_behavior: MissedTickBehavior::default(),
+        armed: None,
     }
 }
 
@@ -174,6 +201,7 @@ pub fn interval_at(start: Instant, period: Duration) -> Interval {
         period,
         next_deadline: Some(start),
         missed_tick_behavior: MissedTickBehavior::default(),
+        armed: None,
     }
 }
 
@@ -185,6 +213,8 @@ pub struct Interval {
     /// "first tick should fire immediately" (post-construction state).
     next_deadline: Option<Instant>,
     missed_tick_behavior: MissedTickBehavior,
+    /// Waker already queued with the driver for `next_deadline`.
+    armed: Option<Waker>,
 }
 
 impl Interval {
@@ -233,7 +263,7 @@ impl Future for Tick<'_> {
         };
 
         if now < deadline {
-            BOUND_DRIVER.schedule_wake(deadline, context.waker().clone());
+            arm(&mut interval.armed, deadline, context);
             return Poll::Pending;
         }
 
@@ -253,6 +283,7 @@ impl Future for Tick<'_> {
             }
         };
         interval.next_deadline = Some(next_deadline);
+        interval.armed = None;
         Poll::Ready(fired_at)
     }
 }
@@ -285,6 +316,14 @@ mod tests {
         let start = now();
         block_on(sleep(Duration::from_millis(30)));
         assert!(now().saturating_duration_since(start) >= Duration::from_millis(25));
+    }
+
+    #[test]
+    fn sleep_with_sub_millisecond_part_completes_without_waking_early() {
+        let start = now();
+        let wait = Duration::new(0, 2_500_000);
+        block_on(sleep(wait));
+        assert!(now().saturating_duration_since(start) >= wait);
     }
 
     #[test]

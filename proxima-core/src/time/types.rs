@@ -26,7 +26,10 @@ pub trait Driver: Sync {
     /// Current monotonic time according to this driver.
     fn now(&self) -> Instant;
 
-    /// Arrange for `waker` to be woken at or after `deadline`. Drivers must be
+    /// Arrange for `waker` to be woken at or after `deadline`. A wake before
+    /// `deadline` is a contract violation: `Sleep`, `Timeout` and `Interval`
+    /// queue one wake per task and will not re-queue after an early one, so the
+    /// task would hang. Drivers with a coarser unit must round the deadline UP. Drivers must be
     /// tolerant of multiple registrations from the same waker; `Waker::wake` is
     /// idempotent for already-pending tasks.
     fn schedule_wake(&self, deadline: Instant, waker: Waker);

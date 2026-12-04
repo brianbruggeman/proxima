@@ -95,3 +95,33 @@ impl Driver for MockDriver {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alloc::sync::Arc;
+    use alloc::task::Wake;
+    use core::sync::atomic::{AtomicUsize, Ordering};
+
+    struct WakeCount(AtomicUsize);
+
+    impl Wake for WakeCount {
+        fn wake(self: Arc<Self>) {
+            self.0.fetch_add(1, Ordering::AcqRel);
+        }
+    }
+
+    #[test]
+    fn mock_driver_never_wakes_before_the_deadline() {
+        let driver = MockDriver::new();
+        let counter = Arc::new(WakeCount(AtomicUsize::new(0)));
+        let deadline = Instant::from_monotonic(Duration::from_micros(10_500));
+        driver.schedule_wake(deadline, Waker::from(counter.clone()));
+
+        driver.advance(Duration::from_nanos(10_499_999));
+        assert_eq!(counter.0.load(Ordering::Acquire), 0, "woken one ns early");
+
+        driver.advance(Duration::from_nanos(1));
+        assert_eq!(counter.0.load(Ordering::Acquire), 1, "not woken at deadline");
+    }
+}

@@ -18,10 +18,10 @@
 //! fn proxima_time_fire();
 //! ```
 //!
-//! Over-firing is always safe: every [`Sleep`](crate::time::Sleep) re-checks
-//! `now() >= deadline` on each poll, so a spurious `proxima_time_fire`
-//! costs one extra poll and nothing else. The host need only fire at or
-//! after the earliest requested deadline.
+//! Under-firing is NOT safe: [`Sleep`](crate::time::Sleep), `Timeout` and
+//! `Interval` queue one wake per task and do not re-queue it on a later poll,
+//! so a wake delivered before the deadline is never repeated. The host must
+//! fire at or after the earliest requested deadline (over-firing is harmless).
 
 use alloc::vec::Vec;
 use core::task::Waker;
