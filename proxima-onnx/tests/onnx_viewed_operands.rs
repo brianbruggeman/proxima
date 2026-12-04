@@ -476,3 +476,18 @@ fn gather_of_unsqueezed_indices_reads_the_viewed_indices() -> TestResult {
     assert_matches_and_control(&actual, &[3.0, 6.0, 9.0, 1.0, 2.0, 3.0], &[2, 3]);
     Ok(())
 }
+
+#[test]
+fn relu_of_a_reshape_that_drops_a_real_unit_axis() -> TestResult {
+    let row = float_tensor("x", &[1, 3], &[1.0, -2.0, 3.0]);
+    let nodes = vec![
+        unsqueeze("x", "u", &[0]),
+        node("Reshape", &["u", "target"], "r", vec![]),
+        node("Relu", &["r"], "y", vec![]),
+    ];
+
+    let actual = run(nodes, vec![row, int64_tensor("target", &[3])])?;
+
+    assert_matches_and_control(&actual, &[1.0, 0.0, 3.0], &[3]);
+    Ok(())
+}

@@ -819,7 +819,7 @@ fn lower_node(
         ),
         "ReduceMean" => lower_reduce_mean(program, values, fold, node),
         "Reshape" => lower_reshape(program, values, fold, node),
-        "Flatten" => lower_flatten(values, node),
+        "Flatten" => lower_flatten(program, values, node),
         "Concat" => lower_concat(program, values, fold, node),
         "Conv" => lower_conv(program, values, node),
         "ConvTranspose" => lower_convtranspose(program, values, node),
@@ -4265,17 +4265,13 @@ fn lower_reshape(
         });
     }
 
+    let (input, composed) = reshape_source(program, node, input, &out_shape)?;
     if let Some(output_name) = node.output.first() {
         let value = if input.view.is_some() {
-            let view = compose_reshape_view(&input, &out_shape).ok_or_else(|| LowerError::UnsupportedShape {
-                name: node.name.to_string(),
-                op_type: node.op_type.to_string(),
-                reason: "Reshape of a value carrying a virtual (Unsqueeze-inserted) axis view must not merge or split any of its real axes -- only inserting/dropping size-1 axes composes with the existing view".to_string(),
-            })?;
             Value {
                 node: input.node,
                 shape: out_shape,
-                view,
+                view: composed,
                 flatten_source: None,
             }
         } else if input.shape == out_shape {
@@ -4316,6 +4312,13 @@ fn lower_reshape(
     Ok(())
 }
 
+fn real_extents(value: &Value, view: &[Option<u16>]) -> Vec<(u64, u16)> {
+    let pairs = value.shape.iter().zip(view);
+    pairs
+        .filter_map(|(&extent, axis)| Some((extent, (*axis)?)))
+        .collect()
+}
+
 /// Recomposes `value.view` (see [`Value`]'s own doc) across a reshape to
 /// `out_shape`, so a `Reshape`/`Flatten` chained after an `Unsqueeze` keeps
 /// addressing the real producing node correctly instead of silently
@@ -4330,49 +4333,102 @@ fn lower_reshape(
 /// output's view can be rebuilt with a two-pointer walk over `value`'s real
 /// (view-stripped) shape and `out_shape`: matching extents advance both
 /// pointers and copy the real axis across, an output extent of `1` is a
-/// fresh virtual axis, and a real extent of `1` with no matching output
-/// axis is a dropped virtual-equivalent axis. Any other divergence means the
-/// reshape merges or splits a *real* (non-1) axis, which this single-axis
-/// view representation cannot express -- the caller raises
-/// [`LowerError::UnsupportedShape`] for that case rather than binding a
-/// silently wrong view.
+/// fresh virtual axis, and a real axis that no output axis matches (a dropped, merged
+/// or split real axis, unit or not) cannot be named by this single-axis view
+/// representation, so it is `None` and [`reshape_source`] materializes.
 fn compose_reshape_view(value: &Value, out_shape: &[u64]) -> Option<Option<Vec<Option<u16>>>> {
     let Some(view) = &value.view else {
         return Some(None);
     };
-
-    let real_shape: Vec<u64> = value
-        .shape
+    let mut pending = real_extents(value, view).into_iter().peekable();
+    let new_view = out_shape
         .iter()
-        .zip(view.iter())
-        .filter_map(|(&extent, axis)| axis.map(|_| extent))
-        .collect();
-    let real_axes: Vec<u16> = view.iter().filter_map(|axis| *axis).collect();
+        .map(
+            |&extent| match pending.next_if(|(real_extent, _)| *real_extent == extent) {
+                Some((_, axis)) => Some(Some(axis)),
+                None if extent == 1 => Some(None),
+                None => None,
+            },
+        )
+        .collect::<Option<Vec<Option<u16>>>>()?;
+    pending.next().is_none().then_some(Some(new_view))
+}
 
-    let mut new_view: Vec<Option<u16>> = Vec::with_capacity(out_shape.len());
-    let mut real_index = 0usize;
-    let mut out_index = 0usize;
-    while out_index < out_shape.len() {
-        if real_index < real_shape.len() && real_shape[real_index] == out_shape[out_index] {
-            new_view.push(Some(real_axes[real_index]));
-            real_index += 1;
-            out_index += 1;
-        } else if out_shape[out_index] == 1 {
-            new_view.push(None);
-            out_index += 1;
-        } else if real_index < real_shape.len() && real_shape[real_index] == 1 {
-            real_index += 1;
+/// Per real axis of a viewed value, the output axis it keeps; `None` for a real
+/// unit axis `out_shape` drops. `None` overall when a non-unit real axis is
+/// merged or split, which no read of the real node can express.
+fn unit_drop_plan(real: &[(u64, u16)], out_shape: &[u64]) -> Option<Vec<Option<usize>>> {
+    let mut next = 0;
+    let mut plan = Vec::new();
+    for &(extent, _) in real {
+        let unit_gap = out_shape[next..].iter().take_while(|&&out| out == 1);
+        next += unit_gap.count() * usize::from(extent != 1);
+        if out_shape.get(next) == Some(&extent) {
+            plan.push(Some(next));
+            next += 1;
+        } else if extent == 1 {
+            plan.push(None);
         } else {
             return None;
         }
     }
-    while real_index < real_shape.len() && real_shape[real_index] == 1 {
-        real_index += 1;
+    out_shape[next..]
+        .iter()
+        .all(|&extent| extent == 1)
+        .then_some(plan)
+}
+
+fn unit_drop_pattern(plan: &[Option<usize>], kept: &[usize]) -> IndexPattern {
+    let axis_of = |slot: &Option<usize>| {
+        let position = slot.and_then(|out| kept.iter().position(|&axis| axis == out));
+        position.map_or_else(AxisIndex::default, |at| single_term_axis(at as u16))
+    };
+    IndexPattern {
+        iter_rank: kept.len() as u16,
+        axes: plan.iter().map(axis_of).collect(),
     }
-    if real_index != real_shape.len() {
-        return None;
+}
+
+/// Copies `input`'s real axes into a new node that omits the real unit axes
+/// `out_shape` drops, the way `extra::lower_squeeze` materializes a dropped
+/// real axis; the output axes no real axis feeds stay virtual.
+fn drop_real_unit_axes(program: &mut Vec<Op>, input: &Value, out_shape: &[u64]) -> Option<Value> {
+    let real = real_extents(input, input.view.as_ref()?);
+    let plan = unit_drop_plan(&real, out_shape)?;
+    let kept: Vec<usize> = plan.iter().flatten().copied().collect();
+    let pattern = unit_drop_pattern(&plan, &kept);
+    let operands = alloc::vec![(input.node, IndexMap::Affine(pattern))];
+    let node = build_elementwise(program, ScalarOp::Identity, operands);
+    let view = layout_view(&kept, out_shape.len());
+    Some(Value {
+        node,
+        shape: out_shape.to_vec(),
+        view,
+        flatten_source: None,
+    })
+}
+
+/// The view a reshape leaves on its output: `None` when every axis is real.
+type ReshapedView = Option<Vec<Option<u16>>>;
+
+/// A reshape's source and the view it composes: `input` itself when its view
+/// carries across the new shape, the [`drop_real_unit_axes`] copy when only
+/// real unit axes go, and an error when a non-unit real axis would merge or
+/// split -- a view never drops a real axis.
+fn reshape_source(
+    program: &mut Vec<Op>,
+    node: &NodeProto<'_>,
+    input: Value,
+    out_shape: &[u64],
+) -> Result<(Value, ReshapedView), LowerError> {
+    if let Some(view) = compose_reshape_view(&input, out_shape) {
+        return Ok((input, view));
     }
-    Some(Some(new_view))
+    let reason = "Reshape of a value carrying a virtual (Unsqueeze-inserted) axis view must not merge or split any of its real axes -- only inserting/dropping size-1 axes composes with the existing view";
+    let copy = drop_real_unit_axes(program, &input, out_shape)
+        .ok_or_else(|| unsupported(node, reason.to_string()))?;
+    let view = copy.view.clone();
+    Ok((copy, view))
 }
 
 /// `Flatten(axis)`: the two-axis special case of a contiguous reshape --
@@ -4380,6 +4436,7 @@ fn compose_reshape_view(value: &Value, out_shape: &[u64]) -> Option<Option<Vec<O
 /// already-known source shape, no `shape` input to decode. Same view-alias
 /// treatment as [`lower_reshape`]: layout, not compute.
 fn lower_flatten(
+    program: &mut Vec<Op>,
     values: &mut BTreeMap<String, Value>,
     node: &NodeProto<'_>,
 ) -> Result<(), LowerError> {
@@ -4400,11 +4457,7 @@ fn lower_flatten(
     let out_shape = alloc::vec![leading, trailing];
 
     if let Some(output_name) = node.output.first() {
-        let view = compose_reshape_view(&input, &out_shape).ok_or_else(|| LowerError::UnsupportedShape {
-            name: node.name.to_string(),
-            op_type: node.op_type.to_string(),
-            reason: "Flatten of a value carrying a virtual (Unsqueeze-inserted) axis view must not merge or split any of its real axes -- only inserting/dropping size-1 axes composes with the existing view".to_string(),
-        })?;
+        let (input, view) = reshape_source(program, node, input, &out_shape)?;
         // `view.is_none()` and a genuine shape change means this Flatten
         // merges `input.node`'s REAL (non-1) axes -- record which ones, so
         // the one consumer that needs the real rank back
