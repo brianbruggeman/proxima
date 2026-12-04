@@ -33,6 +33,9 @@ pub struct ProductContraction {
     pub gathered_operands: usize,
     /// Whether the weight operand is the one that reads through a gather.
     pub weight_gathered: bool,
+    /// Experts the gathered weight's route picks among: the gathered axis's extent, `1` for a
+    /// weight read without a gather. `32` for a 32-expert mixture-of-experts stack.
+    pub expert_count: u64,
     /// Whether the op is a [`BoundOpKind::RoundBatchedReduce`] read as its per-round fold: the
     /// round axis rides the z axis a tiled or grouped body would also take, so
     /// [`contraction_form`] declines it unless [`Form::RoundBatchedContraction`] is granted.
@@ -51,6 +54,15 @@ impl ProductContraction {
             && self.replicated_positions.is_empty()
             && self.routed_feature_positions.is_empty())
         .then_some(self)
+    }
+
+    /// Token rows one expert's weight is read against when the route spreads `token_total` rows
+    /// evenly over `expert_count` experts, rounded up: a decode step's 8 routed rows over 32
+    /// experts is 1, a 1000-token prefill with 8 slots each is 250. A dense weight is its own one
+    /// expert, so this is `token_total`.
+    #[must_use]
+    pub fn expected_tokens_per_expert(&self) -> u64 {
+        self.token_total.div_ceil(self.expert_count.max(1))
     }
 
     /// The one feature position a tiled matmul walks: the last position the weight owns.
@@ -375,6 +387,10 @@ pub fn axis_ownership(bound: &BoundOp, weight: usize) -> Option<ProductContracti
         reduction_extent: split.reduction_extent,
         gathered_operands: gathered_operand_count(bound),
         weight_gathered: weight_operand.2.is_some(),
+        expert_count: weight_operand
+            .2
+            .as_ref()
+            .map_or(1, |lookup| lookup.extent.max(1)),
         round_batched: matches!(bound.kind, BoundOpKind::RoundBatchedReduce { .. }),
         weight_format: bound.operand_formats().nth(weight).flatten(),
     })
@@ -396,7 +412,7 @@ const NO_CONTRACTION_LIMITS: &str = "device states no contraction limits";
 const TILED_NOT_GRANTED: &str = "tiled form not granted";
 const GROUPED_NOT_GRANTED: &str = "grouped form not granted";
 const BELOW_TILED_MINIMUM: &str = "token total below the tiled minimum";
-const BELOW_GROUPED_MINIMUM: &str = "token total below the grouped minimum";
+const BELOW_GROUPED_MINIMUM: &str = "expected tokens per expert below the grouped minimum";
 const MULTIPLE_GATHERED_OPERANDS: &str = "more than one gathered operand";
 const WEIGHT_NOT_GATHERED: &str = "the weight is not the gathered operand";
 const UNSAFE_EXPERT_SOURCES: &str = "device runs the unsafe expert sources";
@@ -453,7 +469,7 @@ fn contraction_outcome(
         if !executes.forms.contains(Form::GroupedContraction) {
             return Err(GROUPED_NOT_GRANTED);
         }
-        return if facts.token_total >= limits.grouped_min_tokens {
+        return if facts.expected_tokens_per_expert() >= limits.grouped_min_tokens {
             Ok(ContractionForm::Grouped)
         } else {
             Err(BELOW_GROUPED_MINIMUM)
@@ -462,7 +478,7 @@ fn contraction_outcome(
     if !executes.forms.contains(Form::TiledContraction) {
         return Err(TILED_NOT_GRANTED);
     }
-    if facts.token_total >= limits.tiled_min_tokens {
+    if facts.token_total >= limits.tiled_min_tokens_for(facts.weight_format.as_ref()) {
         Ok(ContractionForm::Tiled)
     } else {
         Err(BELOW_TILED_MINIMUM)
@@ -879,11 +895,7 @@ mod tests {
         Executes::BASE
             .with(Form::TiledContraction)
             .with(Form::GroupedContraction)
-            .with_contraction(ContractionLimits {
-                tiled_min_tokens: min_tokens,
-                grouped_min_tokens: min_tokens,
-                mma_operand: None,
-            })
+            .with_contraction(ContractionLimits::new(min_tokens, min_tokens))
     }
 
     fn facts_of(program: &[Op], weight: usize) -> ProductContraction {
@@ -895,9 +907,59 @@ mod tests {
         let facts = facts_of(&gathered_program(), 0);
         assert_eq!(facts.routed_positions, vec![0]);
         assert_eq!(
-            contraction_form(&facts, &contraction_executes(2)),
+            contraction_form(&facts, &contraction_executes(1)),
             ContractionForm::Grouped
         );
+    }
+
+    #[test]
+    fn a_gathered_weight_reads_its_expert_count_from_the_gathered_axis() {
+        let facts = facts_of(&gathered_program(), 0);
+        assert_eq!(facts.expert_count, 3);
+        assert_eq!(facts.token_total, 2);
+        assert_eq!(facts.expected_tokens_per_expert(), 1);
+        assert_eq!(facts_of(&contraction_program(5), 1).expert_count, 1);
+    }
+
+    #[test]
+    fn expected_tokens_per_expert_rounds_up_and_a_dense_weight_is_its_own_expert() {
+        let decode = ProductContraction {
+            token_total: 8,
+            expert_count: 32,
+            ..facts_of(&gathered_program(), 0)
+        };
+        let prefill = ProductContraction {
+            token_total: 8000,
+            expert_count: 32,
+            ..facts_of(&gathered_program(), 0)
+        };
+        let dense = facts_of(&contraction_program(5), 1);
+        assert_eq!(decode.expected_tokens_per_expert(), 1);
+        assert_eq!(prefill.expected_tokens_per_expert(), 250);
+        assert_eq!(dense.expected_tokens_per_expert(), dense.token_total);
+    }
+
+    #[test]
+    fn a_decode_step_over_many_experts_is_rowwise_though_its_routed_total_reaches_the_minimum() {
+        let decode = ProductContraction {
+            token_total: 8,
+            expert_count: 32,
+            ..facts_of(&gathered_program(), 0)
+        };
+        let executes = contraction_executes(2);
+        assert_eq!(
+            contraction_form(&decode, &executes),
+            ContractionForm::Rowwise
+        );
+        assert_eq!(
+            contraction_form_cause(Some(&decode), &executes),
+            Some(BELOW_GROUPED_MINIMUM)
+        );
+        let wide = ProductContraction {
+            token_total: 64,
+            ..decode
+        };
+        assert_eq!(contraction_form(&wide, &executes), ContractionForm::Grouped);
     }
 
     #[test]
@@ -947,7 +1009,7 @@ mod tests {
     fn a_gathered_weight_below_the_grouped_minimum_is_rowwise() {
         let facts = facts_of(&gathered_program(), 0);
         assert_eq!(
-            contraction_form(&facts, &contraction_executes(3)),
+            contraction_form(&facts, &contraction_executes(2)),
             ContractionForm::Rowwise
         );
     }
@@ -962,6 +1024,64 @@ mod tests {
             ContractionForm::Rowwise
         );
         assert_eq!(contraction_form(&at, &executes), ContractionForm::Tiled);
+    }
+
+    #[test]
+    fn an_early_tiled_format_tiles_below_the_shared_minimum_and_other_formats_do_not() {
+        let [early, other] = [NumericFormat::ALL[0], NumericFormat::ALL[1]];
+        let executes = Executes::BASE
+            .with(Form::TiledContraction)
+            .with_contraction(ContractionLimits::new(4, 4).with_early_tiled(&[early], 2));
+        let facts = |format| ProductContraction {
+            weight_format: Some(format),
+            ..facts_of(&contraction_program(2), 1)
+        };
+
+        assert_eq!(
+            contraction_form(&facts(early), &executes),
+            ContractionForm::Tiled
+        );
+        assert_eq!(
+            contraction_form(&facts(other), &executes),
+            ContractionForm::Rowwise
+        );
+        assert_eq!(
+            contraction_form_cause(Some(&facts(other)), &executes),
+            Some(BELOW_TILED_MINIMUM)
+        );
+    }
+
+    #[test]
+    fn an_early_tiled_format_still_waits_for_its_own_early_minimum() {
+        let early = NumericFormat::ALL[0];
+        let executes = Executes::BASE
+            .with(Form::TiledContraction)
+            .with_contraction(ContractionLimits::new(8, 8).with_early_tiled(&[early], 3));
+        let facts = |tokens| ProductContraction {
+            weight_format: Some(early),
+            ..facts_of(&contraction_program(tokens), 1)
+        };
+
+        assert_eq!(
+            contraction_form(&facts(2), &executes),
+            ContractionForm::Rowwise
+        );
+        assert_eq!(
+            contraction_form(&facts(3), &executes),
+            ContractionForm::Tiled
+        );
+    }
+
+    #[test]
+    fn intersecting_limits_keeps_an_early_format_only_when_both_name_it() {
+        let [first, second] = [NumericFormat::ALL[0], NumericFormat::ALL[1]];
+        let left = ContractionLimits::new(8, 8).with_early_tiled(&[first, second], 2);
+        let right = ContractionLimits::new(4, 4).with_early_tiled(&[first], 3);
+        let both = left.intersect(right);
+
+        assert_eq!(both.tiled_min_tokens_for(Some(&first)), 3);
+        assert_eq!(both.tiled_min_tokens_for(Some(&second)), 8);
+        assert_eq!(both.tiled_min_tokens_for(None), 8);
     }
 
     #[test]
@@ -1093,6 +1213,7 @@ mod tests {
             let gathered = ProductContraction {
                 weight_format: Some(format),
                 token_total: 4,
+                expert_count: 1,
                 ..facts_of(&gathered_program(), 0)
             };
             assert_eq!(contraction_form(&dense, &executes), ContractionForm::Tiled);

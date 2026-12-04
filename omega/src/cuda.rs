@@ -6719,10 +6719,12 @@ mod tests {
     #[test]
     fn a_gathered_expert_product_above_the_grouped_minimum_renders_a_prepass_and_a_grouped_kernel_for_every_decoded_codec()
      {
+        let experts = 8;
         let slots = u32::try_from(crate::sized::CUDA_GROUPED_CONTRACTION_MIN_TOKENS)
             .expect("minimum fits")
+            * experts
             + 8;
-        let bound = stacked_expert_op(8, 128, 512, slots);
+        let bound = stacked_expert_op(experts, 128, 512, slots);
         assert!(
             grouped_codecs().count() > 0,
             "the decode table accepts codecs"
@@ -6801,10 +6803,12 @@ mod tests {
     #[test]
     fn a_gathered_expert_product_over_a_prequantized_activation_renders_the_grouped_kernel_on_the_int8_tile()
      {
+        let experts = 8;
         let slots = u32::try_from(crate::sized::CUDA_GROUPED_CONTRACTION_MIN_TOKENS)
             .expect("minimum fits")
+            * experts
             + 8;
-        let bound = stacked_expert_op(8, 128, 512, slots);
+        let bound = stacked_expert_op(experts, 128, 512, slots);
         assert!(
             int8_grouped_codecs().count() > 0,
             "the int8 table accepts codecs"
@@ -6852,10 +6856,12 @@ mod tests {
     #[test]
     fn the_plain_emit_of_a_grouped_product_is_the_grouped_kernel_with_its_prepass_as_the_prologue()
     {
+        let experts = 8;
         let slots = u32::try_from(crate::sized::CUDA_GROUPED_CONTRACTION_MIN_TOKENS)
             .expect("minimum fits")
+            * experts
             + 8;
-        let bound = stacked_expert_op(8, 128, 512, slots);
+        let bound = stacked_expert_op(experts, 128, 512, slots);
         for codec in grouped_codecs() {
             let bound = reading_packed(bound.clone(), bound.operands()[0].0, codec);
             let kernel = emit_cuda_with_policy(

@@ -773,7 +773,14 @@ fn debug_rowwise_contraction(
         if facts.gathered_operands > 0 {
             limits.grouped_min_tokens
         } else {
-            limits.tiled_min_tokens
+            limits.tiled_min_tokens_for(facts.weight_format.as_ref())
+        }
+    });
+    let compared = facts.map(|facts| {
+        if facts.gathered_operands > 0 {
+            facts.expected_tokens_per_expert()
+        } else {
+            facts.token_total
         }
     });
     proxima_telemetry::debug!(
@@ -781,6 +788,7 @@ fn debug_rowwise_contraction(
         site = site,
         cause = cause,
         token_total = ?facts.map(|facts| facts.token_total),
+        compared_tokens = ?compared,
         min_tokens = ?minimum,
         "contraction form lowered rowwise; cause names the decline"
     );
@@ -2161,11 +2169,7 @@ pub(crate) mod tests {
             let facts = Executes::BASE
                 .with(Form::TiledContraction)
                 .with(Form::GroupedContraction)
-                .with_contraction(ContractionLimits {
-                    tiled_min_tokens: 2,
-                    grouped_min_tokens: 2,
-                    mma_operand: None,
-                });
+                .with_contraction(ContractionLimits::new(2, 2));
             let ops = programs();
             let form = |name: &str| {
                 let (_, op, _) = ops
@@ -2454,11 +2458,7 @@ pub(crate) mod tests {
             let dtype = tiled_gemm_op(1, 16, 1).dtype;
             let low = Executes::BASE
                 .with(Form::TiledContraction)
-                .with_contraction(ContractionLimits {
-                    tiled_min_tokens: 2,
-                    grouped_min_tokens: 2,
-                    mma_operand: None,
-                });
+                .with_contraction(ContractionLimits::new(2, 2));
             let mut checked = 0;
             let mut tiled = 0;
             for (name, program) in dense_batched_programs(dtype) {
@@ -2560,7 +2560,8 @@ pub(crate) mod tests {
                         let product = product.expect("a tiled form rests on contraction facts");
                         assert_eq!(product.gathered_operands, 0, "{name}: tiled is dense");
                         assert!(
-                            product.token_total >= limits.tiled_min_tokens,
+                            product.token_total
+                                >= limits.tiled_min_tokens_for(product.weight_format.as_ref()),
                             "{name}: {} tokens under the tiled minimum",
                             product.token_total
                         );
@@ -2570,9 +2571,9 @@ pub(crate) mod tests {
                         let product = product.expect("a grouped form rests on contraction facts");
                         assert_eq!(product.gathered_operands, 1, "{name}: grouped is gathered");
                         assert!(
-                            product.token_total >= limits.grouped_min_tokens,
-                            "{name}: {} tokens under the grouped minimum",
-                            product.token_total
+                            product.expected_tokens_per_expert() >= limits.grouped_min_tokens,
+                            "{name}: {} expected tokens per expert under the grouped minimum",
+                            product.expected_tokens_per_expert()
                         );
                         grouped += 1;
                     }
@@ -2605,11 +2606,7 @@ pub(crate) mod tests {
             let facts = Executes::BASE
                 .with(Form::TiledContraction)
                 .with(Form::GroupedContraction)
-                .with_contraction(ContractionLimits {
-                    tiled_min_tokens: minimum,
-                    grouped_min_tokens: minimum,
-                    mma_operand: None,
-                });
+                .with_contraction(ContractionLimits::new(minimum, minimum));
             let (mut checked, mut grouped, mut tiled) = (0, 0, 0);
             for codec in Codec::every().filter(|codec| !codec.is_quantized_activation()) {
                 for tokens in [1_u32, 8, 63, 64, 65, 512] {
@@ -2656,11 +2653,7 @@ pub(crate) mod tests {
                 .with(Form::TiledContraction)
                 .with(Form::GroupedContraction)
                 .with(Form::RoundBatchedContraction)
-                .with_contraction(ContractionLimits {
-                    tiled_min_tokens: minimum,
-                    grouped_min_tokens: minimum,
-                    mma_operand: None,
-                });
+                .with_contraction(ContractionLimits::new(minimum, minimum));
             let codec = Codec::every()
                 .find(|codec| !codec.is_quantized_activation())
                 .expect("the codec table holds a weight codec");

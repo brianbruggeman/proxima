@@ -161,13 +161,13 @@ fn run_bits(
     // case with `tokens >= TILED_GEMM_MIN_TOKENS` still routes through the
     // row-blocked `push_packed_row_multi_row_body` this file's unroll knob
     // lives in, rather than silently diverting to the tiled path.
-    // `PROXIMA_TILED_GEMM_DISABLE` does the same for the Q8_0 and Q6_K cases,
-    // whose `tiled_decode` descriptions admit them to the tiled path at that
-    // width too.
+    // `PROXIMA_TILED_GEMM_DISABLE` does the same for the Q8_0, Q6_K and Q4_K
+    // cases, whose `tiled_decode` descriptions admit them to the tiled path at
+    // that width too (Q4_K from `[tiled_gemm] early_min_tokens` rows).
     let output = temp_env::with_vars(
         [
             ("PROXIMA_TILED_GEMM_Q4_0", Some("0")),
-            ("PROXIMA_TILED_GEMM_DISABLE", Some("q8_0,q6k")),
+            ("PROXIMA_TILED_GEMM_DISABLE", Some("q8_0,q6k,q4k")),
             ("PROXIMA_Q4_0_MULTI_ROW_PAIR_LANE", Some("0")),
         ],
         || {
@@ -179,65 +179,6 @@ fn run_bits(
         },
     );
     output.root().iter().map(|value| value.to_bits()).collect()
-}
-
-fn plan_kernel_keys(
-    codec: TestCodec,
-    tokens: usize,
-    in_dim: usize,
-    out_dim: usize,
-    seed: u64,
-    unroll_env: Option<&str>,
-) -> Vec<String> {
-    let rows: Vec<Vec<f32>> = (0..out_dim)
-        .map(|row| random_vec(seed + row as u64, in_dim))
-        .collect();
-    let packed = pack_rows(codec, &rows, in_dim);
-    let activation = random_vec(seed + 9973, tokens * in_dim);
-    let (program, sum) = matmul_program(tokens as u32, in_dim as u32, out_dim as u32);
-    let blocks = [
-        QuantizedBlock::Packed {
-            codec: codec.codec(),
-            bytes: &packed,
-        },
-        QuantizedBlock::Float32(&activation),
-    ];
-    temp_env::with_vars(
-        [
-            ("PROXIMA_TILED_GEMM_Q4_0", Some("0")),
-            ("PROXIMA_TILED_GEMM_DISABLE", Some("q8_0,q6k")),
-            ("PROXIMA_Q4_0_MULTI_ROW_PAIR_LANE", Some("0")),
-        ],
-        || {
-            temp_env::with_var("PROXIMA_MULTI_ROW_UNROLL", unroll_env, || {
-                let plan = omega::plan(&program, &[], &blocks, &[sum], NumericPolicy::default())
-                    .expect("metal plans the multi-token packed matmul");
-                plan.kernel_keys()
-                    .expect("plan reports its own kernel cache keys")
-            })
-        },
-    )
-}
-
-/// A codec whose current generic-arm multi-row body is a fast codec body
-/// (`fast_q4k_active`, not the generic arm this unroll experiment
-/// reproduces) must NEVER be admitted -- `multi_row_generic_arm_current`'s
-/// own doc names this residual, shared with tg-share/register-tile. Proves non-admission
-/// three ways: the cache key never carries `_u`, the cache key is
-/// IDENTICAL whether the override is set, and (trivially, since the same
-/// kernel renders either way) the output bits are identical too.
-fn assert_unroll_not_admitted(codec: TestCodec, tokens: usize, k: usize, rows: usize, seed: u64) {
-    let baseline_keys = plan_kernel_keys(codec, tokens, k, rows, seed, None);
-    let shared_keys = plan_kernel_keys(codec, tokens, k, rows, seed, Some("1"));
-    assert!(
-        !shared_keys.iter().any(|key| key.contains("_u")),
-        "a fast-body codec's cache key must never carry _u even with the override set: {shared_keys:?}"
-    );
-    assert_eq!(
-        baseline_keys, shared_keys,
-        "a fast-body codec's cache key must be identical whether PROXIMA_MULTI_ROW_UNROLL is set"
-    );
-    assert_unroll_bit_exact(codec, tokens, k, rows, seed);
 }
 
 /// One `(codec, tokens, K, rows)` case: `PROXIMA_MULTI_ROW_UNROLL=1`
@@ -263,18 +204,6 @@ macro_rules! unroll_ab_case {
         #[test]
         fn $name() {
             assert_unroll_bit_exact($codec, $tokens, $k, $rows, $seed);
-        }
-    };
-}
-
-/// Fast-body codecs (`Q4_K`'s `fast_q4k_active` pair-dot body at M>1) must
-/// assert NON-admission, not bit-exact equality across the override --
-/// [`assert_unroll_not_admitted`]'s own doc.
-macro_rules! unroll_ab_not_admitted_case {
-    ($name:ident, $codec:expr, $tokens:expr, $k:expr, $rows:expr, $seed:expr) => {
-        #[test]
-        fn $name() {
-            assert_unroll_not_admitted($codec, $tokens, $k, $rows, $seed);
         }
     };
 }
@@ -361,24 +290,24 @@ unroll_ab_case!(
     577
 );
 
-unroll_ab_not_admitted_case!(
-    q4k_tokens27_k1536_rows12288_not_admitted,
+unroll_ab_case!(
+    q4k_tokens27_k1536_rows12288,
     TestCodec::Q4K,
     27,
     1536,
     12288,
     587
 );
-unroll_ab_not_admitted_case!(
-    q4k_tokens600_k1536_rows12288_not_admitted,
+unroll_ab_case!(
+    q4k_tokens600_k1536_rows12288,
     TestCodec::Q4K,
     600,
     1536,
     12288,
     593
 );
-unroll_ab_not_admitted_case!(
-    q4k_tokens9_k1536_rows6144_tail_not_admitted,
+unroll_ab_case!(
+    q4k_tokens9_k1536_rows6144_tail,
     TestCodec::Q4K,
     9,
     1536,

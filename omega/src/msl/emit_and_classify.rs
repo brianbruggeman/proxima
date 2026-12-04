@@ -1501,15 +1501,14 @@ fn q4_0_multi_row_pair_lane_active(
 /// excluded here for exactly the reason it is excluded there), a `float`
 /// element type, a packed (not merely unquantized) weight with an
 /// unquantized, un-gathered activation, and -- critically -- that the
-/// render site's OWN fast-body gates ([`fast_q4k_active`]/
-/// [`fast_q4_0_active`], called as functions here rather than re-derived)
+/// render site's OWN fast-body gates ([`fast_q4_0_active`]/
+/// [`fast_q6k_active`], called as functions here rather than re-derived)
 /// do NOT admit a codec-specific fast body for this op. A fast body
-/// (`Q4_K`'s pair-dot, `Q4_0`'s header-hoist) reorders the per-lane decode
-/// into a shape whose k-partition and accumulation order differ from the
-/// generic arm every multi-row experiment reproduces -- admitting an
+/// (`Q4_0`'s header-hoist, `Q6_K`'s layout-driven body) reorders the per-lane
+/// decode into a shape whose k-partition and accumulation order differ from
+/// the generic arm every multi-row experiment reproduces -- admitting an
 /// experiment whenever a fast body would instead render means comparing
-/// against the WRONG current generic arm order (measured: `Q4_K`'s `fast_q4k` body
-/// failed the tg-share byte gate this way).
+/// against the WRONG current generic arm order.
 fn multi_row_generic_arm_current(
     resolved: &BoundOp,
     quantized: &[Option<Codec>],
@@ -1537,16 +1536,14 @@ fn multi_row_generic_arm_current(
     let BoundOpKind::Reduce { reduce_op, .. } = &resolved.kind else {
         return None;
     };
-    if fast_q4k_active(resolved, quantized, &block, *reduce_op, expert_source_mode)
-        || fast_q4_0_active(
-            resolved,
-            quantized,
-            &block,
-            *reduce_op,
-            knobs,
-            expert_source_mode,
-        )
-        || fast_q6k_active(resolved, quantized, &block, *reduce_op, expert_source_mode)
+    if fast_q4_0_active(
+        resolved,
+        quantized,
+        &block,
+        *reduce_op,
+        knobs,
+        expert_source_mode,
+    ) || fast_q6k_active(resolved, quantized, &block, *reduce_op, expert_source_mode)
     {
         return None;
     }
@@ -1751,30 +1748,6 @@ pub(super) fn coord_index32_extents_fit(resolved: &BoundOp, output_axes: &[u16])
         let extent = resolved.extents[axis as usize];
         extent >= 1 && extent <= u64::from(u32::MAX)
     })
-}
-
-/// [`push_packed_row_multi_row_body`]'s own `fast_q4k` local gate
-/// (`elementwise_reduce_core.rs`), called as a function rather than
-/// re-derived so [`multi_row_generic_arm_current`] can never disagree with the
-/// render site about whether the `Q4_K` pair-dot body is what actually
-/// renders for this op.
-pub(super) fn fast_q4k_active(
-    resolved: &BoundOp,
-    quantized: &[Option<Codec>],
-    block: &PackedRowBlock,
-    reduce_op: ScalarOp,
-    expert_source_mode: bool,
-) -> bool {
-    let Ok(element_type) = type_token(resolved.node, resolved.dtype) else {
-        return false;
-    };
-    !expert_source_mode
-        && gather_slots(resolved)[block.weight].is_none()
-        && block.codec == Codec::Q4K
-        && element_type == "float"
-        && quantized[block.weight] == Some(Codec::Q4K)
-        && quantized[block.other].is_none()
-        && is_plain_product_reduce(resolved, reduce_op, block.weight, block.other)
 }
 
 /// [`push_packed_row_multi_row_body`]'s own `fast_q4_0` local gate

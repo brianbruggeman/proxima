@@ -33,7 +33,9 @@ mod grouped_gemm_oracle;
 use grouped_gemm_oracle::{kernel_weight_stage, production_formats, staged_operands};
 use omega::msl::GroupedGemmFormats;
 
-const MIN_TOKENS_FOR_TILES: usize = omega::sized::TILED_GEMM_MIN_TOKENS as usize;
+/// The grouped minimum counts expected tokens per expert, so the routed rows that stay under it
+/// scale with the expert count.
+const GROUPED_MIN_TOKENS_PER_EXPERT: usize = omega::sized::GROUPED_GEMM_MIN_TOKENS as usize;
 const RELATIVE_TOLERANCE: f32 = 2.0e-3;
 
 struct Shape {
@@ -408,12 +410,13 @@ fn a_fused_epilogue_reads_its_operands_at_the_scattered_token() {
 }
 
 #[test]
-fn below_the_tiled_token_minimum_the_dense_gather_kernel_runs() {
+fn below_the_grouped_per_expert_minimum_the_dense_gather_kernel_runs() {
+    let experts = 8;
     let shape = Shape {
-        tokens: MIN_TOKENS_FOR_TILES - 1,
+        tokens: (GROUPED_MIN_TOKENS_PER_EXPERT - 1) * experts,
         rows: 128,
         k: 256,
-        experts: 8,
+        experts,
     };
     let route = heavy_expert_route(shape.tokens, shape.experts);
     let outputs = run(&Case {
@@ -423,7 +426,7 @@ fn below_the_tiled_token_minimum_the_dense_gather_kernel_runs() {
     });
     assert!(
         !grouped_kernel_ran(&outputs.kernel_keys),
-        "a prefill shorter than the tiled minimum must not take the grouped kernel: {:?}",
+        "routed rows under the grouped per-expert minimum must not take the grouped kernel: {:?}",
         outputs.kernel_keys
     );
 }
@@ -523,14 +526,16 @@ fn control_an_oracle_routed_to_other_experts_disagrees_by_a_gross_factor() {
 }
 
 /// The bytes of threadgroup memory a compacted expert-grouped kernel declares:
-/// exactly the `tg_shared` staging tile (64 rows x 32 depth of `half` weights
-/// plus 32 tokens x 32 depth of `float` activations = 8192), the same figure
-/// llama.cpp's `kernel_mul_mm_id` declares. Read off the compiled
+/// exactly the `tg_shared` staging tile (64 rows x 32 depth of weights at the lowered stage
+/// plus 32 tokens x 32 depth of `float` activations: 8192 at a `half` stage, the figure
+/// llama.cpp's `kernel_mul_mm_id` declares, and 12288 at an `f32` stage a refusing policy keeps). Read off the compiled
 /// `MTLComputePipelineState`, not derived from the source.
 #[cfg(feature = "instrument")]
 #[test]
 fn the_compacted_pipeline_declares_exactly_the_staging_tile_of_threadgroup_memory() {
-    const STAGING_TILE_BYTES: usize = 8192;
+    const TILE_ROWS: usize = 64;
+    const TILE_DEPTH: usize = 32;
+    const ACTIVATION_TILE_BYTES: usize = 32 * TILE_DEPTH * 4;
     if !omega::sized::GROUPED_GEMM_ROUTE_COMPACTED {
         return;
     }
@@ -566,7 +571,9 @@ fn the_compacted_pipeline_declares_exactly_the_staging_tile_of_threadgroup_memor
         "degenerate: no grouped pipeline was compiled"
     );
     for (key, length) in &lengths {
-        assert_eq!(*length, STAGING_TILE_BYTES, "{key}");
+        let stage_bytes = weight_tile_bytes(key);
+        let expected = TILE_ROWS * TILE_DEPTH * stage_bytes + ACTIVATION_TILE_BYTES;
+        assert_eq!(*length, expected, "{key}");
     }
 }
 
@@ -808,4 +815,18 @@ mod iq4_xs_binding_origin {
             aligned.output.len()
         );
     }
+}
+
+/// Bytes of one staged weight element: the `gweight_tile_<format>` part of a pipeline key names a
+/// stage that differs from the device operand, and a key without it stages at the operand.
+#[cfg(feature = "instrument")]
+fn weight_tile_bytes(key: &str) -> usize {
+    let name = key
+        .split("gweight_tile_")
+        .nth(1)
+        .and_then(|rest| rest.split('_').next())
+        .unwrap_or(omega::sized::METAL_MMA_OPERAND);
+    let format = proxima_numeric::NumericFormat::from_name(name)
+        .expect("the weight tile name is a numeric format");
+    format.bits() / 8
 }

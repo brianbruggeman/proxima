@@ -250,25 +250,80 @@ impl ActivationLimits {
 /// in [`Executes`] so plan identity hashes them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct ContractionLimits {
+    /// Token rows sharing one dense weight.
     pub tiled_min_tokens: u64,
+    /// Expected token rows sharing ONE expert's weight
+    /// ([`ProductContraction::expected_tokens_per_expert`]), not the routed total: the grouped
+    /// tile amortises a weight read only over the tokens that land on the same expert.
     pub grouped_min_tokens: u64,
+    /// Bit `index` is set when `NumericFormat::ALL[index]` takes the tiled form from
+    /// [`Self::early_tiled_min_tokens`] instead of [`Self::tiled_min_tokens`]: a format whose
+    /// row-wise body loses to the tiled body at fewer rows than the shared minimum. `0` for
+    /// none. Compare formats through [`Self::tiled_min_tokens_for`], never by spelling.
+    pub early_tiled_formats: u64,
+    /// Token rows sharing one dense weight of an early-tiled format.
+    pub early_tiled_min_tokens: u64,
     /// The format the target's matrix-multiply unit takes as a weight operand; `None` when the
     /// device states none, which keeps a weight at its decoded layout.
     pub mma_operand: Option<NumericFormat>,
 }
 
 impl ContractionLimits {
-    /// Limits for a backend that grants only [`Form::TiledContraction`].
+    /// Limits with the one tiled minimum for every format.
     #[must_use]
-    pub const fn tiled_only(tiled_min_tokens: u64) -> Self {
+    pub const fn new(tiled_min_tokens: u64, grouped_min_tokens: u64) -> Self {
         Self {
             tiled_min_tokens,
-            grouped_min_tokens: u64::MAX,
+            grouped_min_tokens,
+            early_tiled_formats: 0,
+            early_tiled_min_tokens: 0,
             mma_operand: None,
         }
     }
 
-    /// The tighter of two limits, field by field.
+    /// Limits for a backend that grants only [`Form::TiledContraction`].
+    #[must_use]
+    pub const fn tiled_only(tiled_min_tokens: u64) -> Self {
+        Self::new(tiled_min_tokens, u64::MAX)
+    }
+
+    /// Names the format the target's matrix-multiply unit takes as a weight operand.
+    #[must_use]
+    pub const fn with_mma_operand(self, mma_operand: Option<NumericFormat>) -> Self {
+        Self { mma_operand, ..self }
+    }
+
+    /// Lets each of `formats` take the tiled form from `min_tokens` rows; a format outside
+    /// `NumericFormat::ALL` has no bit and cannot be listed.
+    #[must_use]
+    pub fn with_early_tiled(self, formats: &[NumericFormat], min_tokens: u64) -> Self {
+        let mask = formats
+            .iter()
+            .filter_map(|format| NumericFormat::ALL.iter().position(|row| row == format))
+            .fold(0_u64, |mask, index| mask | (1_u64 << index));
+        Self {
+            early_tiled_formats: mask,
+            early_tiled_min_tokens: min_tokens,
+            ..self
+        }
+    }
+
+    /// The token rows `format` needs to take the tiled form; `None` is a weight with no packed
+    /// format, which reads the shared minimum.
+    #[must_use]
+    pub fn tiled_min_tokens_for(&self, format: Option<&NumericFormat>) -> u64 {
+        let early = format
+            .and_then(|format| NumericFormat::ALL.iter().position(|row| row == format))
+            .is_some_and(|index| (self.early_tiled_formats >> index) & 1 == 1);
+        if early {
+            self.early_tiled_min_tokens
+        } else {
+            self.tiled_min_tokens
+        }
+    }
+
+    /// The tighter of two limits, field by field. A format is early-tiled only when both limits
+    /// say so, at the larger of their early minimums.
     #[must_use]
     pub const fn intersect(self, other: Self) -> Self {
         Self {
@@ -281,6 +336,12 @@ impl ContractionLimits {
                 self.grouped_min_tokens
             } else {
                 other.grouped_min_tokens
+            },
+            early_tiled_formats: self.early_tiled_formats & other.early_tiled_formats,
+            early_tiled_min_tokens: if self.early_tiled_min_tokens > other.early_tiled_min_tokens {
+                self.early_tiled_min_tokens
+            } else {
+                other.early_tiled_min_tokens
             },
             mma_operand: match (self.mma_operand, other.mma_operand) {
                 (Some(left), Some(right)) if left.is_identity_of(&right) => Some(left),

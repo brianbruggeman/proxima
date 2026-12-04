@@ -98,11 +98,14 @@ lane_run_bytes = 0
 # when the `cuda` feature is active. 2 is the first count that is more than one row.
 cuda_tiled_min_tokens = 2
 
-# the CUDA expert-grouped form (`cuda::grouped_gemm`) runs once at least this many routed token
-# rows share one dispatch; below it the cooperative gathered reduce runs. emitted only when the
-# `cuda` feature is active. 64 is `[tiled_gemm] min_tokens`: the grouped path pays a prepass launch
-# and a tile per expert, which the same row count repays on Metal.
-grouped_min_tokens = 64
+# the CUDA expert-grouped form (`cuda::grouped_gemm`) runs once the expected token rows sharing ONE
+# expert (routed rows / experts, rounded up) reach this count; below it the cooperative gathered
+# reduce runs. emitted only when the `cuda` feature is active. 8 is the per-expert figure that keeps
+# the gate where it was: it was 64 routed rows in total, and the 8-expert shapes the CUDA goldens
+# and tests render are 64 / 8. UNMEASURED in this unit: no CUDA device was available for this
+# change, so the value carries the prior gate, not a measurement. Pending a measurement on the
+# RTX 2070 owner's device with `packed_expert_crossover`'s CUDA counterpart.
+grouped_min_tokens = 8
 
 # the numeric format name the CUDA tensor-core instruction accepts as a multiplicand, split into a
 # high and a low part so an f32 operand keeps its accuracy. A device fact `Target::mma_operand`
@@ -158,6 +161,21 @@ min_tokens = 64
 # targets that fills a tile at all. `feature = "metal-tiled-gemm"`-only, like `min_tokens`.
 dense_min_threadgroups = 32
 
+# the activation rows at which the formats named in `early_formats` take the tiled path instead of
+# waiting for `min_tokens`, because their row-wise multi-row body loses to the tiled body at fewer
+# rows than the shared minimum. 2 is the first count that is more than one row. Q4_K, 4096x4096
+# synthetic weight, token-major, release, Metal, op-timed GPU us per dispatch, median of n=7
+# rounds x 3 runs (2026-12-11, Apple M1 Max, `q4k_multi_row_crossover --format q4_k`, commit
+# baf6af510; logs ~/.cache/proxima-onnx/logs-p775-lbd1/): R=2/3/4/8/30 tiled 325/325/325/327/332
+# against the generic row-wise body's 346/396/395/528/1913 (the tiled minimum raised above R), so
+# tiled is faster at every R from 2 (6% at R=2, CoV <= 1 permille in 2 of 3 runs); the sum of R
+# single-row dispatches is 91 / 136 / 182 / 348 / 1331 (single-arm CoV up to 128 permille, and the
+# generic-arm runs read 72 / 107 / 143 / 288 / 1080 for the same plans), so tiled does not beat R
+# single rows below R=8 and is 4x faster at R=30, and tiled is the best of the forms lowering can
+# choose from R=2.
+early_min_tokens = 2
+early_formats = "q4_k"
+
 # per-threadgroup output tile shape (ROW 109 redesign) — ports
 # `ggml-metal.metal:6487` (`BLOCK_SIZE_M`). Must be a multiple of 16 (2
 # simdgroup row-halves x TILE_DIM(8) x THREAD_MAT_M) — see
@@ -186,12 +204,25 @@ block_k = 32
 # `feature = "metal-grouped-gemm"`-only; the tile shape itself (64 rows by 32
 # tokens by 32 deep, 4 simdgroups) is ggml-metal's `kernel_mul_mm_id` geometry,
 # fixed in `push_expert_grouped_gemm_body`, not a tunable.
-# routed-token minimum for a gathered (expert) weight to take the grouped form; a dense weight
-# reads `[tiled_gemm] min_tokens` instead. separate keys because lowering the tiled minimum to 8
-# sped a 30-token prefill 1590-2284 -> 230-233 ms but slowed decode 3.57-3.61 -> 5.24-5.40 s per
-# 128 tokens, as the shared value also changed top-8 routed expert ops at token_total 8. emitted
-# with `[tiled_gemm] min_tokens` (the `metal-tiled-gemm` gate, which `metal-grouped-gemm` implies).
-min_tokens = 64
+# expected token rows sharing ONE expert (routed rows / experts, rounded up) at which a gathered
+# (expert) weight takes the grouped form; a dense weight reads `[tiled_gemm] min_tokens` instead.
+# per expert, not the routed total, because the grouped tile amortises a weight read only over the
+# tokens that land on the same expert: a decode step's 8 routed rows over 32 experts fill one tile
+# column per expert. separate keys because lowering the tiled minimum to 8 sped a 30-token prefill
+# 1590-2284 -> 230-233 ms but slowed decode 3.57-3.61 -> 5.24-5.40 s per 128 tokens, as the shared
+# value also changed top-8 routed expert ops at token_total 8. emitted with `[tiled_gemm]
+# min_tokens` (the `metal-tiled-gemm` gate, which `metal-grouped-gemm` implies).
+# 3: gathered Q4_K, 32 experts, rows 1024, k 512, balanced route, release, Metal, op-timed GPU us
+# per dispatch, median of n=7 rounds x 3 runs (2026-12-11, Apple M1 Max, `packed_expert_crossover
+# --format q4_k`, commit baf6af510, grouped form forced by min 1 against the row-wise body forced
+# by min 10^6; logs ~/.cache/proxima-onnx/logs-p775-lbd1/). routed rows R (per expert) grouped /
+# row-wise: 8 (1) 138 / 74; 16 (1) 204 / 98; 32 (1) 298 / 178; 33 (2) 301 / 183; 48 (2) 254 / 260;
+# 56 (2) 301 / 296; 64 (2) 305 / 337; 96 (3) 256 / 253; 128 (4) 258 / 333; 256 (8) 260 / 659; 2048
+# (64) 612 / 5175. Row-wise is faster through R=33 (1.6x at 33), the two tie at R=48-56 and at R=96,
+# and grouped is faster from R=64 (10%) and from 4 per expert (22%). So 2 would pick the grouped
+# form for R 33-47 where row-wise is up to 1.6x faster, and 3 mis-picks only R 57-64, where grouped
+# is up to 10% faster.
+min_tokens = 3
 # Contiguous segments the flat token range (the route) is cut into; one
 # threadgroup per (expert, row tile, segment) scans only its segment and walks
 # that segment's tokens of its expert tile by tile. Route loads per threadgroup

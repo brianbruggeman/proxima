@@ -315,10 +315,20 @@ fn a_routed_q8_0_expert_projection_divides_its_flat_row_in_unsigned_32_bit() {
     assert!(cache_key(&bound).contains("_c32"));
 }
 
+/// The most routed rows over `experts` experts that leave each expert under the grouped minimum,
+/// which counts expected tokens per expert: these tests pin the row-blocked body, so they must sit
+/// below it.
+#[cfg(feature = "metal-grouped-gemm")]
+fn rows_under_the_grouped_minimum(experts: u32) -> u32 {
+    (crate::sized::GROUPED_GEMM_MIN_TOKENS as u32 - 1) * experts
+}
+
 #[cfg(feature = "metal-grouped-gemm")]
 #[test]
 fn a_routed_expert_projection_one_row_group_inside_u32_still_narrows() {
-    let bound = gathered_matmul_op(63, 2, 67_108_864, 1024);
+    let tokens = rows_under_the_grouped_minimum(2);
+    let rows = (u32::MAX / tokens) / 8 * 8;
+    let bound = gathered_matmul_op(tokens, 2, rows, 1024);
     let bound = packed_table(&bound, Codec::Q8_0);
 
     let source = emitted(&bound, true);
@@ -333,11 +343,7 @@ fn a_routed_expert_projection_one_row_group_inside_u32_still_narrows() {
 #[cfg(feature = "metal-grouped-gemm")]
 #[test]
 fn a_routed_expert_projection_with_outputs_past_u32_keeps_the_64_bit_divides() {
-    let tokens = 63;
-    assert!(
-        u64::from(tokens) < crate::sized::TILED_GEMM_MIN_TOKENS,
-        "this test pins the row-blocked body, so its token count must sit under the tiled minimum"
-    );
+    let tokens = rows_under_the_grouped_minimum(2);
     let rows = (u32::MAX / tokens + 1).next_multiple_of(8);
     let bound = gathered_matmul_op(tokens, 2, rows, 1024);
     let bound = packed_table(&bound, Codec::Q8_0);

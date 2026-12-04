@@ -162,10 +162,13 @@ fn cuda_reduce_kernel_text_is_pinned_for_a_route_compacted_grouped_product() {
         !recorded.is_empty(),
         "no route compacted product is recorded"
     );
-    let slots =
-        u32::try_from(crate::sized::CUDA_GROUPED_CONTRACTION_MIN_TOKENS).expect("minimum fits") + 8;
+    let experts = 8;
+    let slots = u32::try_from(crate::sized::CUDA_GROUPED_CONTRACTION_MIN_TOKENS)
+        .expect("minimum fits")
+        * experts
+        + 8;
     for (codec, name) in recorded {
-        let bound = stacked_expert_op(8, 128, 512, slots);
+        let bound = stacked_expert_op(experts, 128, 512, slots);
         let bound = reading_packed(bound.clone(), bound.operands()[0].0, codec);
         let policy = NumericPolicy::llama_relaxed().with_input_rounding(true);
         let kernel = emit_cuda_with_policy(&bound, policy).expect("the grouped product renders");

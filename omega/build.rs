@@ -473,6 +473,18 @@ fn emit_sizing_consts() {
             "pub const TILED_GEMM_MIN_TOKENS: u64 = {min_tokens};\n"
         ));
 
+        let early_min_tokens = require_nonzero(
+            "tiled_gemm.early_min_tokens",
+            resolve_int(&root, "tiled_gemm", "early_min_tokens"),
+        );
+        out.push_str(&format!(
+            "pub const TILED_GEMM_EARLY_MIN_TOKENS: u64 = {early_min_tokens};\n"
+        ));
+        let early_formats = resolve_str(&root, "tiled_gemm", "early_formats");
+        out.push_str(&format!(
+            "pub const TILED_GEMM_EARLY_FORMATS: &str = {early_formats:?};\n"
+        ));
+
         let grouped_min_tokens = require_nonzero(
             "grouped_gemm.min_tokens",
             resolve_int(&root, "grouped_gemm", "min_tokens"),

@@ -1673,7 +1673,7 @@ pub(super) mod classify_kind_packed_row_marker_tests {
     }
 
     /// Same gap, the batched (`m>1`) multi-row body
-    /// (`push_packed_row_multi_row_body`'s generic, non-`fast_q4k` loop),
+    /// (`push_packed_row_multi_row_body`'s generic loop),
     /// which renders through `operand_read` (`q4_0_element(in`/
     /// `q8_0_element(in`) rather than the single-row body's named helpers
     /// (`q4_0_super_element(blk`/`q8_0_super_element(blk`) -- a distinct

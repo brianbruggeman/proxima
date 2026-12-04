@@ -45,7 +45,7 @@ pub(super) fn prepass_entry(entry: &str) -> String {
 }
 
 /// `Some` when the grouped emitter plans this op: a gathered weight whose route follows the token
-/// axes, at least `grouped_min_tokens` routed rows, and a codec the tensor-core body decodes.
+/// axes, at least `grouped_min_tokens` expected routed rows per expert, and a codec the tensor-core body decodes.
 pub(super) fn grouped_gemm_plan(
     target: Target,
     resolved: &BoundOp,

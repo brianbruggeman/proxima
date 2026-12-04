@@ -39,7 +39,7 @@ fn allow_list(contraction: Option<ContractionLimits>) -> [(Allowed, usize); 2] {
         (Allowed::RoutedSelAxisTheActivationDoesNotStride, 26),
         (
             Allowed::RoutedCollapseBelowTiledMinimum,
-            if contraction.is_some() { 26 } else { 0 },
+            if contraction.is_some() { 25 } else { 0 },
         ),
     ]
 }

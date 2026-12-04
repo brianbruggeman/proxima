@@ -925,30 +925,16 @@ pub(super) fn push_packed_row_multi_row_body(
     source.push_str(&format!(
         "    long other_stride = u.operand_strides[{other}][{reduce_dim}];\n"
     ));
-    // Q4_K FAST PATH (`docs/discipline.md` ROW 389): the weight block's
-    // header/nibble decode is shared across the whole `cap`-token activation
-    // group via `q4k_pair_dot_mr` (this file's own multi-row generalization
-    // of the M=1 decode path's `q4k_pair_dot`), instead of the per-element
-    // `operand_read` below paying that decode once per token. `Q6_K` has its
-    // own twin (`fast_q6k` below); `Q3_K`/`Q5_K` keep the generic loop -- they
-    // have no multi-row port yet.
-    // A gathered weight is excluded here -- `q4k_pair_dot_mr` hoists one
-    // decode shared across every token slot, which is only sound when every
-    // slot reads the SAME expert row; the generic loop below re-reads per
-    // slot instead, which a routed weight requires regardless of codec.
-    // Delegates to [`fast_q4k_active`] rather than repeating its structural
-    // checks inline -- the SAME function [`multi_row_generic_arm_current`]
-    // calls to decide whether THIS op's current body is the pair-dot fast
-    // body rather than the generic arm, so the two can never disagree.
-    let fast_q4k = fast_q4k_active(resolved, quantized, block, reduce_op, expert_source_mode);
-    // `Q4_0` sibling of the `fast_q4k` gate above (`docs/discipline.md`,
-    // prefill header-decode hoist): same admission shape (plain product,
-    // unquantized activation, un-gathered weight), plus the
+    // `Q6_K` has a layout-driven multi-row body (`fast_q6k` below); a `Q4_K`
+    // multi-row group at or above its tiled minimum takes the tiled form
+    // instead, so no hand-written pair-dot body exists for it.
+    // `Q4_0` fast arm (`docs/discipline.md`, prefill header-decode hoist):
+    // plain product, unquantized activation, un-gathered weight, plus the
     // `PROXIMA_Q4_0_MULTI_ROW_HOIST=1` A/B switch so the unset-env emit stays
     // byte-identical to today's generic loop -- see
     // `push_packed_row_multi_row_q4_0_body`'s own doc for what it changes.
-    // Delegates to [`fast_q4_0_active`] for the same reason `fast_q4k` now
-    // delegates to [`fast_q4k_active`].
+    // Delegates to [`fast_q4_0_active`] so [`multi_row_generic_arm_current`]
+    // can never disagree about which body renders.
     let fast_q4_0 = fast_q4_0_active(
         resolved,
         quantized,
@@ -958,17 +944,7 @@ pub(super) fn push_packed_row_multi_row_body(
         expert_source_mode,
     );
     let fast_q6k = fast_q6k_active(resolved, quantized, block, reduce_op, expert_source_mode);
-    if fast_q4k {
-        push_packed_row_multi_row_q4k_body(
-            source,
-            weight,
-            other,
-            rows,
-            cap,
-            codec_block_bytes(block.codec),
-            metal,
-        );
-    } else if pair_lane_active {
+    if pair_lane_active {
         push_packed_row_multi_row_q4_0_pair_lane_body(
             source,
             other,
@@ -1251,68 +1227,6 @@ fn push_multi_row_lane_epilogue(
         source.push_str("    }\n");
     }
     Ok(())
-}
-
-/// Renders [`push_packed_row_multi_row_body`]'s `Q4_K` fast-path reduction
-/// loop: the SAME lane split (`ix`/`it`/`iq`/`ir`, `lanes_per_block = 8`) and
-/// row-pointer hoist `sub_block_matvec_msl`/the M=1 `plain_product` arm
-/// already use, generalized to a `cap`-token activation group. Each weight
-/// block's header/nibble words are read ONCE per `(ib, q)` inside
-/// `q4k_pair_dot_mr` and folded against every one of the `cap` activation
-/// rows -- but the activation gather itself happens ONE token at a time,
-/// inside `q4k_pair_dot_mr`'s own `s` loop, off `other_base`/`other_stride`/
-/// `other_ib_offset` (all scalars/a `cap`-long array of `long`s, not floats)
-/// rather than this function pre-gathering `yl_group[cap][16]`/
-/// `yh_group[cap][16]` and handing those arrays in. See `q4k_pair_dot_mr`'s
-/// own doc for why that pre-gather (256 live private floats at `cap = 8`)
-/// measured SLOWER than the generic body this fast path replaced.
-pub(super) fn push_packed_row_multi_row_q4k_body(
-    source: &mut String,
-    weight: usize,
-    other: usize,
-    rows: usize,
-    cap: usize,
-    block_bytes: usize,
-    metal: &MetalOnlyExtras,
-) {
-    let reduction_bound = packed_row_reduction_bound_token(metal);
-    source.push_str("    uint ix = (uint)lane / 8u;\n");
-    source.push_str("    uint it = (uint)lane % 8u;\n");
-    source.push_str("    uint iq = it / 4u;\n    uint ir = it % 4u;\n");
-    source.push_str(&format!(
-        "    int super_blocks = (int){reduction_bound} / {Q4K_BLOCK_ELEMENTS};\n"
-    ));
-    source.push_str("    int ib_first = (int)ix;\n    int ib_step = 4;\n");
-    source.push_str(&format!(
-        "    long blk_step = (long)ib_step * {block_bytes};\n"
-    ));
-    source.push_str(&format!("    device const uchar *blk_ptr[{rows}];\n"));
-    source.push_str(&format!("    for (int q = 0; q < {rows}; ++q) {{\n"));
-    source.push_str(&format!(
-        "        blk_ptr[q] = in{weight} + ((long)((int)weight_base[q] / {Q4K_BLOCK_ELEMENTS}) + (long)ib_first) * {block_bytes};\n"
-    ));
-    source.push_str("    }\n");
-    source.push_str(&format!(
-        "    long y4_step = (long)ib_step * {Q4K_BLOCK_ELEMENTS} * other_stride;\n"
-    ));
-    source.push_str(&format!(
-        "    long other_ib_offset = (long)ib_first * {Q4K_BLOCK_ELEMENTS} * other_stride;\n"
-    ));
-    source.push_str("    for (int ib = ib_first; ib < super_blocks; ib += ib_step) {\n");
-    source.push_str(&format!("        for (int q = 0; q < {rows}; ++q) {{\n"));
-    source.push_str(&format!("            float result[{cap}];\n"));
-    source.push_str(&format!(
-        "            q4k_pair_dot_mr(blk_ptr[q], iq, ir, in{other}, other_base, other_stride, other_ib_offset, {cap}u, result);\n"
-    ));
-    source.push_str(&format!(
-        "            for (int s = 0; s < {cap}; ++s) {{ sumf[s][q] = sumf[s][q] + result[s]; }}\n"
-    ));
-    source.push_str("        }\n");
-    source.push_str(&format!(
-        "        for (int q = 0; q < {rows}; ++q) {{ blk_ptr[q] += blk_step; }}\n"
-    ));
-    source.push_str("        other_ib_offset += y4_step;\n");
-    source.push_str("    }\n");
 }
 
 /// Renders [`push_packed_row_multi_row_body`]'s `Codec::Q4_0` reduction loop
@@ -1890,10 +1804,6 @@ pub(crate) const PACKED_ROW_BODY_MARKERS: &[&str] = &[
     "q3k_pair_dot(blk",
     "q3k_element(blk",
     "q4k_pair_dot(blk",
-    // `push_packed_row_multi_row_body`'s own Q4_K-specific staged decode
-    // (landed on main while this fix was in flight, found again at rebase
-    // time by this same list) -- same gap, same fix, one more marker.
-    "q4k_pair_dot_mr(blk",
     "q4k_run8(blk",
     "q5k_pair_dot(blk",
     "q5k_value(blk",
@@ -1926,7 +1836,7 @@ pub(crate) const PACKED_ROW_BODY_MARKERS: &[&str] = &[
     // `"reduce-cooperative"`.
     "q4_0_pair_dot(blk",
     "packed_pair = (uint)(*(device const ushort *)(blk",
-    // `push_packed_row_multi_row_body`'s generic (non-`fast_q4k`) loop reads
+    // `push_packed_row_multi_row_body`'s generic loop reads
     // through `signature_tokens_prelude::operand_read` instead of the
     // single-row body's named helpers -- for `Q4_0`/`Q8_0` that renders
     // `q4_0_element(in`/`q8_0_element(in` (no `blk` local, unlike the
@@ -1934,6 +1844,9 @@ pub(crate) const PACKED_ROW_BODY_MARKERS: &[&str] = &[
     "q4_0_element(in",
     "q8_0_element(in",
     "q2k_element(in",
+    // the `Q4_K` multi-row group now renders this generic loop (the hand-written pair-dot body
+    // is gone), so it needs the same operand_read marker `Q2_K` has.
+    "q4k_element(in",
     "scaled_e3m2_super_element(blk",
     "scaled_e3m2_quad_dot(blk",
     "scaled_e3m2_element(in",

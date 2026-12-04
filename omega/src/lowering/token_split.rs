@@ -82,7 +82,8 @@ pub(crate) fn axes_fold_contiguously(dims: &[u16], extents: &[u64], layout: &Lay
 /// up does. Rows that fill the expert-grouped tiles keep the split as
 /// classified, because the tiled path reads its own classification and a
 /// packed-row identity here would replace it. The floor is the device's grouped
-/// minimum from `Executes::contraction`, the one the gathered form uses; a device with none has no tiled path, so nothing collapses.
+/// minimum from `Executes::contraction`, the one the gathered form uses, read against the
+/// expected tokens per expert; a device with none has no tiled path, so nothing collapses.
 pub(crate) fn routed_axes_leave_one_token_row(
     resolved: &BoundOp,
     weight: usize,
@@ -102,9 +103,12 @@ pub(crate) fn routed_axes_leave_one_token_row(
         .copied()
         .filter(|&axis| weight_layout.stride(axis) == 0)
         .collect();
+    let experts = weight_expert_count(resolved, weight);
     if gather_count(resolved) == 0
         || token_total(&token_axes) <= 1
-        || !contraction.is_some_and(|limits| token_total(&routed_rows) < limits.grouped_min_tokens)
+        || !contraction.is_some_and(|limits| {
+            token_total(&routed_rows).div_ceil(experts) < limits.grouped_min_tokens
+        })
     {
         return (token_axes, feature_axes);
     }
@@ -118,6 +122,15 @@ pub(crate) fn routed_axes_leave_one_token_row(
     } else {
         (token_axes, feature_axes)
     }
+}
+
+/// Experts the gathered weight operand `weight` picks among: the lookup's extent, `1` for an
+/// operand with no gather. The same fact `ProductContraction::expert_count` carries.
+fn weight_expert_count(resolved: &BoundOp, weight: usize) -> u64 {
+    resolved.operands()[weight]
+        .2
+        .as_ref()
+        .map_or(1, |lookup| lookup.extent.max(1))
 }
 
 /// The route index stride of output axis `axis` for the gathered weight
@@ -175,11 +188,7 @@ mod tests {
     const DECODE_ROUTED_ROWS: u32 = 8;
 
     fn limits(tiled_min_tokens: u64, grouped_min_tokens: u64) -> Option<ContractionLimits> {
-        Some(ContractionLimits {
-            tiled_min_tokens,
-            grouped_min_tokens,
-            mma_operand: None,
-        })
+        Some(ContractionLimits::new(tiled_min_tokens, grouped_min_tokens))
     }
 
     fn split_decode_down_exps(contraction: Option<ContractionLimits>) -> (Vec<u16>, Vec<u16>) {
@@ -196,10 +205,28 @@ mod tests {
     }
 
     #[test]
-    fn gathered_eight_routed_rows_keep_the_split_when_grouped_minimum_is_met() {
-        let (token_axes, feature_axes) = split_decode_down_exps(limits(64, 8));
+    fn gathered_eight_routed_rows_keep_the_split_when_each_expert_meets_the_grouped_minimum() {
+        let (token_axes, feature_axes) = split_decode_down_exps(limits(64, 2));
 
         assert_eq!(token_axes, vec![0]);
         assert_eq!(feature_axes, vec![1]);
+    }
+
+    #[test]
+    fn gathered_eight_routed_rows_over_four_experts_collapse_just_above_two_per_expert() {
+        let (token_axes, _) = split_decode_down_exps(limits(64, 3));
+
+        assert_eq!(token_axes, Vec::<u16>::new());
+    }
+
+    #[test]
+    fn gathered_eight_routed_rows_over_thirty_two_experts_collapse_though_eight_reaches_the_minimum()
+     {
+        let bound = gathered_matmul_op(DECODE_ROUTED_ROWS, 32, 512, 2048);
+        let (token_axes, feature_axes) =
+            routed_axes_leave_one_token_row(&bound, 0, vec![0], vec![1], &[0, 1], limits(64, 2));
+
+        assert_eq!(token_axes, Vec::<u16>::new());
+        assert_eq!(feature_axes, vec![0, 1]);
     }
 }

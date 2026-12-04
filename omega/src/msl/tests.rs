@@ -9706,6 +9706,9 @@ mod expert_grouped_gemm {
     const ROWS: u32 = 192;
     const REDUCTION: u32 = 512;
     const OUTPUT_AXES: [u16; 2] = [0, 1];
+    /// The most routed rows that still leave each of the experts under the grouped minimum:
+    /// the minimum counts expected tokens per expert, so it scales with the expert count.
+    const BELOW_GROUPED_ROWS: u32 = (crate::sized::GROUPED_GEMM_MIN_TOKENS as u32 - 1) * EXPERTS;
 
     fn gathered_q8_0(tokens: u32) -> BoundOp {
         let bound = gathered_matmul_op(tokens, EXPERTS, ROWS, REDUCTION);
@@ -9983,8 +9986,8 @@ mod expert_grouped_gemm {
     }
 
     #[test]
-    fn below_the_tiled_token_minimum_the_gather_stays_on_the_dense_kernel() {
-        let bound = gathered_q8_0(crate::sized::TILED_GEMM_MIN_TOKENS as u32 - 1);
+    fn below_the_grouped_per_expert_minimum_the_gather_stays_on_the_dense_kernel() {
+        let bound = gathered_q8_0(BELOW_GROUPED_ROWS);
 
         let rejection = classify(&bound)
             .err()
@@ -10121,8 +10124,8 @@ mod expert_grouped_gemm {
 
     #[cfg(not(feature = "metal-gathered-packed-row"))]
     #[test]
-    fn routed_rows_below_the_tiled_minimum_are_single_row_matvecs_each_on_its_own_expert() {
-        for tokens in [2, 3, 4, crate::sized::TILED_GEMM_MIN_TOKENS as u32 - 1] {
+    fn routed_rows_below_the_grouped_minimum_are_single_row_matvecs_each_on_its_own_expert() {
+        for tokens in [2, 3, 4, BELOW_GROUPED_ROWS] {
             let bound = gathered_q8_0(tokens);
 
             let block = packed_row_block_of(&bound)
@@ -10149,8 +10152,8 @@ mod expert_grouped_gemm {
     }
 
     #[test]
-    fn a_stacked_down_below_the_tiled_minimum_is_single_row_matvecs_at_every_width() {
-        for sequence in [1, 2, 3, 4] {
+    fn a_stacked_down_below_the_grouped_minimum_is_single_row_matvecs_at_every_width() {
+        for sequence in 1..=BELOW_GROUPED_ROWS / SELECTED {
             let bound = stacked_q8_0(sequence, true);
 
             let block = packed_row_block_of(&bound)
@@ -13953,10 +13956,17 @@ fn super_block_tiled_fixtures_emit_the_lane_owned_block_walk_for_every_run_admit
         let wave = executes_for(&knobs)
             .wave_width
             .expect("metal states a wave width");
+        let below_tiled_minimum = executes_for(&knobs)
+            .contraction
+            .map_or(16, |limits| limits.tiled_min_tokens_for(Some(&format)) - 1)
+            .clamp(1, 16);
         let fixtures: [(&str, BoundOp); 3] = [
             ("one super-block", tiled_gemm_op(1, 256, 4)),
             ("four super-blocks", tiled_gemm_op(1, 1024, 4)),
-            ("prefill tokens", tiled_gemm_op(16, 512, 4)),
+            (
+                "prefill tokens",
+                tiled_gemm_op(u32::try_from(below_tiled_minimum).expect("at most 16"), 512, 4),
+            ),
         ];
         for (name, dense) in fixtures {
             let weight_node = dense.operands()[0].0;

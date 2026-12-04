@@ -179,13 +179,18 @@ const TILED_GEMM_MARKER: &str = "simdgroup_multiply_accumulate";
 /// gate). At `m` in `{256}` every family's emitted source carries
 /// `weight_tile`/`simdgroup_multiply_accumulate` and NOT `feature_first`,
 /// while `m == 1` still carries each codec's original marker.
+/// The minimum is the format's own: `[tiled_gemm] early_formats` take the tiled form from
+/// `early_min_tokens` rows, so the cell is decided by the limits Metal states, not by the shared
+/// minimum alone.
 #[cfg(feature = "metal-tiled-gemm")]
-fn takes_tiled_gemm(m: u32) -> bool {
-    u64::from(m) >= omega::sized::TILED_GEMM_MIN_TOKENS
+fn takes_tiled_gemm(m: u32, codec: Codec) -> bool {
+    omega::msl::executes()
+        .contraction
+        .is_some_and(|limits| u64::from(m) >= limits.tiled_min_tokens_for(Some(&codec)))
 }
 
 #[cfg(not(feature = "metal-tiled-gemm"))]
-fn takes_tiled_gemm(_m: u32) -> bool {
+fn takes_tiled_gemm(_m: u32, _codec: Codec) -> bool {
     false
 }
 
@@ -278,7 +283,7 @@ fn assert_census_cell(m: u32) {
             .unwrap_or_else(|error| panic!("{}: emit failed: {error:?}", family.name));
         let expected_marker = if m == 1 {
             codec_marker(family.codec)
-        } else if takes_tiled_gemm(m) {
+        } else if takes_tiled_gemm(m, family.codec) {
             TILED_GEMM_MARKER
         } else {
             MULTI_ROW_MARKER

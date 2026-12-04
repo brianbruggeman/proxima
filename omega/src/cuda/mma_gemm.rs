@@ -148,11 +148,13 @@ pub(super) fn grouped_contraction_grant(target: Target, base: Executes) -> Execu
     base.with(Form::TiledContraction)
         .with(Form::PositionTiledPacked)
         .with(Form::GroupedContraction)
-        .with_contraction(ContractionLimits {
-            tiled_min_tokens: crate::sized::CUDA_TILED_CONTRACTION_MIN_TOKENS,
-            grouped_min_tokens: crate::sized::CUDA_GROUPED_CONTRACTION_MIN_TOKENS,
-            mma_operand: target.mma_operand_codec(),
-        })
+        .with_contraction(
+            ContractionLimits::new(
+                crate::sized::CUDA_TILED_CONTRACTION_MIN_TOKENS,
+                crate::sized::CUDA_GROUPED_CONTRACTION_MIN_TOKENS,
+            )
+            .with_mma_operand(target.mma_operand_codec()),
+        )
 }
 
 /// `Some` when this reduce is a plain `weight * activation` sum with more than
