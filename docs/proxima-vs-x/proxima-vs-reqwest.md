@@ -105,7 +105,7 @@ let request = client
     .expect("json body");
 ```
 
-Source: `request` (`src/client/handle.rs:1284-1288`). It sits in a test helper that drops the `send()` future on purpose, so it is the request half only. Run: `cargo test --lib off_worker_send_dropped_by_caller_closes_the_upstream_socket` (gated on `http-prime` and the four `runtime-prime-*` features, `src/client/handle.rs:1223-1229` and `:1311-1317`). `json` sets `content-type: application/json` if you did not (`src/client/request.rs:68-76`). The response half:
+Source: `request` (`src/client/handle.rs:1379-1383`). It sits in a test helper that drops the `send()` future on purpose, so it is the request half only. Run: `cargo test --lib off_worker_send_dropped_by_caller_closes_the_upstream_socket` (gated on `http-prime` and the four `runtime-prime-*` features, `src/client/handle.rs:1318-1324` and `:1406-1412`). `json` sets `content-type: application/json` if you did not (`src/client/request.rs:68-76`). The response half:
 
 ```rust
 let client = proxima::Client::from_value(serde_json::json!({
@@ -161,13 +161,13 @@ let configured = Client::from_value(serde_json::json!({
 .expect("client config file shape");
 ```
 
-Source: `config` (`src/client/handle.rs:1549-1559`) and `configured` (`src/client/handle.rs:1566-1573`). Run: `cargo test --lib tls_client_settings_are_carried_by_the_universal_client_spec` (gated on `http-prime-deps`, `src/client/handle.rs:1546`; it is in `default`, `./Cargo.toml:553`). That test asserts the spec carries the settings; it does not dial a TLS server. The walk from `tls_client` to the verifier is `docs/tutorials/outbound-tls-roots.md`, and a misspelled custom-root path fails when the upstream is built, not on first use (same tutorial, section 2).
+Source: `config` (`src/client/handle.rs:1644-1654`) and `configured` (`src/client/handle.rs:1661-1668`). Run: `cargo test --lib tls_client_settings_are_carried_by_the_universal_client_spec` (gated on `http-prime-deps`, `src/client/handle.rs:1641`; it is in `default`, `./Cargo.toml:553`). That test asserts the spec carries the settings; it does not dial a TLS server. The walk from `tls_client` to the verifier is `docs/tutorials/outbound-tls-roots.md`, and a misspelled custom-root path fails when the upstream is built, not on first use (same tutorial, section 2).
 
 Microbench: none in the tree yet. A bench must time the first https request, handshake included, through reqwest with a custom root certificate and through proxima's `Client` with its tls settings, same server certificate.
 
 What proxima adds or lacks for these three jobs:
 
-- Adds: JSON both ways on the universal `Client`, as `RequestBuilder::json` and `Response::json` (`src/client/request.rs:68`, `src/client/response.rs:51`), plus `Response::text`, `bytes`, `into_body` and `error_for_status` (`src/client/response.rs:46,35,42,60`).- Adds: client TLS settings are one config value that round-trips between a builder call and a config file (`src/client/handle.rs:1452-1481`).
+- Adds: JSON both ways on the universal `Client`, as `RequestBuilder::json` and `Response::json` (`src/client/request.rs:68`, `src/client/response.rs:51`), plus `Response::text`, `bytes`, `into_body` and `error_for_status` (`src/client/response.rs:46,35,42,60`).- Adds: client TLS settings are one config value that round-trips between a builder call and a config file (`src/client/handle.rs:1547-1576`).
 - Cargo features: the h1 client is `http-prime-deps` (`./Cargo.toml:649`, in `default`); `tls_client` exists only under it (`src/client/handle.rs:640`); https upstreams on the hyper-backed path need `tls` (`./Cargo.toml:628`), and `http1-tls` (`proxima-http/Cargo.toml:136`) adds `hyper-rustls`. reqwest's equivalents are its `json` (`reqwest-0.13.5/Cargo.toml:143`) and `default-tls` (`reqwest-0.13.5/Cargo.toml:119`) features.
 - Lacks: the bare `reqwest::get(url)` shape and any multi-host `Client`.
 - Lacks: redirects, cookies and a blocking API; see the answer table below.
@@ -189,7 +189,7 @@ let client = H1ClientUpstream::new(upstream, "example.com", "test").with_config(
 
 Source: `config` (`proxima-http/src/http1/client.rs:1494-1498`). The test asserts the call returns `ProximaError::Timeout` against a server that never answers (`proxima-http/src/http1/client.rs:1504-1508`). Run: `cargo test -p proxima-http --lib timeout_against_silent_server_returns_timeout_error`.
 
-Gap, a timeout through the universal `Client`: no example or test builds `Client` with a `timeout` spec key and asserts the error. Missing example: `Client::from_value` with `"timeout"` against a silent origin, asserting `ProximaError::Timeout`. A caller can also drop the `send()` future, which closes the connection (`src/client/handle.rs:1183-1184`).
+Gap, a timeout through the universal `Client`: no example or test builds `Client` with a `timeout` spec key and asserts the error. Missing example: `Client::from_value` with `"timeout"` against a silent origin, asserting `ProximaError::Timeout`. A caller can also drop the `send()` future, which closes the connection (`src/client/handle.rs:1278-1279`).
 
 Microbench: none in the tree yet. A bench must time a request against a server that never answers, from send to the timeout error, through reqwest's `timeout` and proxima's timeout setting, with the same limit.
 

@@ -96,7 +96,7 @@ assert_eq!(
 );
 ```
 
-Source: `Client` (`src/upstreams/pgwire.rs:307-332`); `Value` is `serde_json::Value`, imported at `src/upstreams/pgwire.rs:21`. Run: `PGWIRE_REALPG_HOST=127.0.0.1 PGWIRE_REALPG_PORT=5432 PGWIRE_REALPG_PASSWORD=<password> cargo test -p proxima-lib --lib --features pgwire-client,runtime-prime-executor,runtime-prime-inbox-alloc,runtime-prime-reactor,runtime-prime-bgpool pgwire_through_client_queries_real_postgres`. The test needs those four runtime features because `Client` dispatches onto the shared prime runtime (`src/upstreams/pgwire.rs:284-294`). The password defaults to `proxima` and the port to 5432 when unset (`src/upstreams/pgwire.rs:301-303`). Two traps. With `PGWIRE_REALPG_HOST` unset the test prints a skip line and returns, and cargo counts that as a pass (`src/upstreams/pgwire.rs:297-300`). And the DSN user is fixed to `postgres` and the database to `postgres` (`src/upstreams/pgwire.rs:304`).
+Source: `Client` (`src/upstreams/pgwire.rs:311-336`); `Value` is `serde_json::Value`, imported at `src/upstreams/pgwire.rs:21`. Run: `PGWIRE_REALPG_HOST=127.0.0.1 PGWIRE_REALPG_PORT=5432 PGWIRE_REALPG_PASSWORD=<password> cargo test -p proxima-lib --lib --features pgwire-client,runtime-prime-executor,runtime-prime-inbox-alloc,runtime-prime-reactor,runtime-prime-bgpool pgwire_through_client_queries_real_postgres`. The test needs those four runtime features because `Client` dispatches onto the shared prime runtime (`src/upstreams/pgwire.rs:288-298`). The password defaults to `proxima` and the port to 5432 when unset (`src/upstreams/pgwire.rs:305-307`). Two traps. With `PGWIRE_REALPG_HOST` unset the test prints a skip line and returns, and cargo counts that as a pass (`src/upstreams/pgwire.rs:301-304`). And the DSN user is fixed to `postgres` and the database to `postgres` (`src/upstreams/pgwire.rs:308`).
 
 The protocol crate's own client is blocking and sans-IO: `PgClient` drives the session state machine over any `std::io::Read + Write`, here a plain `TcpStream`, with no runtime. This is the same example's client half, which queries the listener from the next job:
 
@@ -118,7 +118,7 @@ What proxima adds or lacks for this job:
 - Adds: the same two lines connect to any protocol. Only the DSN method changes.
 - Adds: a blocking client with no runtime at all (`PgClient`), which tokio-postgres is not.
 - Lacks: typed rows. tokio-postgres returns `rows[0].get(0)` as a `&str` (`tokio-postgres-0.7.18/src/lib.rs:30`); proxima's `Client` returns JSON that the caller indexes, as the block above shows.
-- Lacks: bound parameters through the `Client`. The compiled `Client` example sends SQL text as the body and no `$1` parameter. `grep -rn -E 'call\("(QUERY|PARSE|BIND|EXECUTE)' --include='*.rs' .` returns two lines, `examples/protocol_fleet.rs:186` (a DNS query) and `src/upstreams/pgwire.rs:312` (the block above), run 2026-12-03. Missing example: a parameterized query through `Client::call`.
+- Lacks: bound parameters through the `Client`. The compiled `Client` example sends SQL text as the body and no `$1` parameter. `grep -rn -E 'call\("(QUERY|PARSE|BIND|EXECUTE)' --include='*.rs' .` returns two lines, `examples/protocol_fleet.rs:186` (a DNS query) and `src/upstreams/pgwire.rs:316` (the block above), run 2026-12-03. Missing example: a parameterized query through `Client::call`.
 - Lacks: pipelining as tokio-postgres documents it (`tokio-postgres-0.7.18/src/lib.rs:43-48`). This page does not show a compiled pipelined-query example for proxima.
 
 ### Serve PostgreSQL

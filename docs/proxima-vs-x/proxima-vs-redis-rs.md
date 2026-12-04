@@ -22,7 +22,7 @@ The listener side is `Listener::builder()`. `.any()` (`src/listener/handle.rs:23
 
 ### Send a command
 
-The `Client` shape is the same for every protocol: a verb, a path, an optional body. For redis the verb is the command, the body holds the arguments separated by NUL bytes, and the response payload is the raw RESP reply, which the caller decodes with the codec (`src/upstreams/redis.rs:145-151`).
+The `Client` shape is the same for every protocol: a verb, a path, an optional body. For redis the verb is the command, the body holds the arguments separated by NUL bytes, and the response payload is the raw RESP reply, which the caller decodes with the codec (`src/upstreams/redis.rs:149-155`).
 
 Build the client. This is a doctest; it opens no socket:
 
@@ -69,7 +69,7 @@ proxima_redis::RespValue::from_frame(&got_frame)
     .map(str::to_string)
 ```
 
-Source: `client` (`src/upstreams/redis.rs:166-195`); `crate::Client` is how the test spells `proxima::Client`. Run: `REDIS_REAL_HOST=127.0.0.1 REDIS_REAL_PORT=6379 cargo test -p proxima-lib --lib --features redis-client redis_through_client_round_trips_real_server`, against `docker run --rm -p 6379:6379 redis:7` (`proxima-redis/examples/capture_realredis.rs:12-14`). Two traps. With `REDIS_REAL_HOST` unset the test prints a skip line and returns, and cargo counts that as a pass (`src/upstreams/redis.rs:154-161`). And the test is gated on `runtime-prime` (`src/upstreams/redis.rs:152`), which `redis-client` reaches through `http-prime` (`./Cargo.toml:688`), `http-prime-deps` (`./Cargo.toml:661`) and `runtime-prime-inbox-alloc` (`./Cargo.toml:657`).
+Source: `client` (`src/upstreams/redis.rs:170-199`); `crate::Client` is how the test spells `proxima::Client`. Run: `REDIS_REAL_HOST=127.0.0.1 REDIS_REAL_PORT=6379 cargo test -p proxima-lib --lib --features redis-client redis_through_client_round_trips_real_server`, against `docker run --rm -p 6379:6379 redis:7` (`proxima-redis/examples/capture_realredis.rs:12-14`). Two traps. With `REDIS_REAL_HOST` unset the test prints a skip line and returns, and cargo counts that as a pass (`src/upstreams/redis.rs:158-165`). And the test is gated on `runtime-prime` (`src/upstreams/redis.rs:156`), which `redis-client` reaches through `http-prime` (`./Cargo.toml:688`), `http-prime-deps` (`./Cargo.toml:661`) and `runtime-prime-inbox-alloc` (`./Cargo.toml:657`).
 
 The protocol crate's own API sits one level down. `RedisClientUpstream` (`proxima-redis/src/client/pipe.rs:36`) takes a transport and a `RedisClientConfig` directly, with no registry and no DSN:
 

@@ -96,6 +96,10 @@ impl ClientProtocol for RedisClientProtocol {
     fn factory(&self) -> Arc<dyn PipeFactory> {
         Arc::new(RedisPipeFactory::new())
     }
+
+    fn is_default_registered(&self) -> bool {
+        true
+    }
 }
 
 #[cfg(test)]

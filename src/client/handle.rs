@@ -643,6 +643,15 @@ pub trait ClientProtocol {
     /// The factory that resolves the spec's terminal, registered on top of the
     /// defaults for this client.
     fn factory(&self) -> Arc<dyn PipeFactory>;
+    /// `true` when this crate's default registry already registers this
+    /// protocol's factory (`load.rs` `default_pipe_factory_registry`), so
+    /// [`ClientBuilder::protocol`] must not register it a second time. The
+    /// registry refuses a duplicate name, so a protocol that returns `true` for a
+    /// factory the defaults lack never resolves. Out-of-crate protocols keep the
+    /// default `false`.
+    fn is_default_registered(&self) -> bool {
+        false
+    }
 }
 
 impl ClientBuilder {
@@ -701,7 +710,9 @@ impl ClientBuilder {
                 self.spec.insert(key, value);
             }
         }
-        self.extra_factories.push(protocol.factory());
+        if !protocol.is_default_registered() {
+            self.extra_factories.push(protocol.factory());
+        }
         self
     }
 
@@ -1050,6 +1061,90 @@ mod tests {
         assert_eq!(body, "mock-protocol-reply");
     }
 
+    fn is_already_registered(error: &ProximaError) -> bool {
+        matches!(
+            error,
+            ProximaError::RegistryKind(proxima_core::RegistryError::AlreadyRegistered { .. })
+        )
+    }
+
+    #[cfg(all(
+        feature = "pgwire-client",
+        any(target_os = "linux", target_os = "macos", target_os = "windows")
+    ))]
+    #[test]
+    fn pgwire_sugar_builds_handle_without_registering_the_factory_twice() {
+        let result = futures::executor::block_on(async {
+            let client = Client::builder()
+                .pgwire("postgres://u:p@127.0.0.1:1/db")
+                .build()
+                .expect("build");
+            client.handle().await.map(|_| ())
+        });
+        if let Err(error) = result {
+            assert!(
+                !is_already_registered(&error),
+                "double registration: {error}"
+            );
+        }
+    }
+
+    #[cfg(all(
+        feature = "redis-client",
+        any(target_os = "linux", target_os = "macos", target_os = "windows")
+    ))]
+    #[test]
+    fn redis_sugar_builds_handle_without_registering_the_factory_twice() {
+        let result = futures::executor::block_on(async {
+            let client = Client::builder()
+                .redis("redis://127.0.0.1:1")
+                .build()
+                .expect("build");
+            client.handle().await.map(|_| ())
+        });
+        if let Err(error) = result {
+            assert!(
+                !is_already_registered(&error),
+                "double registration: {error}"
+            );
+        }
+    }
+
+    struct CollidingFactory;
+
+    impl crate::pipe_factory::PipeFactory for CollidingFactory {
+        fn name(&self) -> &str {
+            "pgwire"
+        }
+
+        fn build(
+            &self,
+            _spec: &Value,
+            _inner: Option<PipeHandle>,
+        ) -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = Result<PipeHandle, ProximaError>> + Send + '_>,
+        > {
+            Box::pin(async move { Ok(crate::pipe::into_handle(MockPipe)) })
+        }
+    }
+
+    #[cfg(all(
+        feature = "pgwire-client",
+        any(target_os = "linux", target_os = "macos", target_os = "windows")
+    ))]
+    #[test]
+    fn foreign_factory_colliding_with_a_default_name_is_refused() {
+        let error = futures::executor::block_on(async {
+            let client = Client::builder()
+                .factory(Arc::new(CollidingFactory))
+                .spec("type", json!("pgwire"))
+                .build()
+                .expect("build");
+            client.handle().await.map(|_| ())
+        })
+        .expect_err("a foreign factory must not shadow a default");
+        assert!(is_already_registered(&error), "wrong error: {error}");
+    }
     #[test]
     fn from_pipe_dispatches_to_an_in_process_pipe_with_no_spec() {
         // the in-process seam: a client built straight from a mounted pipe routes

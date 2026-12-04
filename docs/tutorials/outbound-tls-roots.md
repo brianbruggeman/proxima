@@ -35,7 +35,7 @@ let client = Client::builder()
     .expect("client build");
 ```
 
-`build_for_client` validates root and ALPN settings without requiring an SNI name yet. `ClientBuilder::tls_client` serializes this config under the client's `tls_client` spec key ([`src/client/handle.rs:550-564`](../../src/client/handle.rs#L550)); that lets the URL-aware factory fill in the destination name later. The same settings can be provided in a value-based client configuration under `tls_client` ([`src/client/handle.rs:1135-1166`](../../src/client/handle.rs#L1135)).
+`build_for_client` validates root and ALPN settings without requiring an SNI name yet. `ClientBuilder::tls_client` serializes this config under the client's `tls_client` spec key ([`src/client/handle.rs:550-564`](../../src/client/handle.rs#L550)); that lets the URL-aware factory fill in the destination name later. The same settings can be provided in a value-based client configuration under `tls_client` ([`src/client/handle.rs:1230-1261`](../../src/client/handle.rs#L1135)).
 
 ## 2. The HTTP and gRPC factories turn policy into verification
 

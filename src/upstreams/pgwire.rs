@@ -192,6 +192,10 @@ impl ClientProtocol for PgwireClientProtocol {
     fn factory(&self) -> Arc<dyn PipeFactory> {
         Arc::new(PgwirePipeFactory::new())
     }
+
+    fn is_default_registered(&self) -> bool {
+        true
+    }
 }
 
 #[cfg(test)]
