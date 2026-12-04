@@ -46,7 +46,7 @@ extract_stats() {
     mean_ns="$(extract_mean_ns "$json_path")"
     cov="$(extract_cov "$json_path")"
     formatted="$(format_time_ns "$mean_ns")"
-    printf '%s %s' "$formatted" "$cov"
+    printf '%s %s\n' "$formatted" "$cov"
 }
 
 TRIALS="${TRIALS:-3}"
