@@ -2241,3 +2241,11 @@ required-features = ["runtime-prime-executor", "runtime-prime-inbox-alloc", "run
 name = "bench_serve_http_concurrent"
 harness = false
 required-features = ["runtime-prime-executor", "runtime-prime-inbox-alloc", "runtime-prime-reactor", "runtime-prime-bgpool", "http1"]
+
+# proxima-vs-h2 page, "An HTTP/2 client": proxima's H2ClientUpstream (connect
+# per call) against the h2 crate client (warm and connect-per-call) on one server.
+[[bench]]
+name = "h2_client_jobs"
+path = "benches/http/h2_client_jobs.rs"
+harness = false
+required-features = ["http2", "tokio"]
