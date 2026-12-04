@@ -189,7 +189,12 @@ Microbench: group `h2_client_get` (`benches/http/h2_client_jobs.rs:151`), three 
 - `proxima_H2ClientUpstream_connect_per_call` (`benches/http/h2_client_jobs.rs:158`): `H2ClientUpstream::call`, which connects and handshakes on every call. proxima has no warm-connection counterpart.
 - `h2_crate_connect_per_call` (`benches/http/h2_client_jobs.rs:163`): the `h2` crate handshaken per request, the like-for-like scope of the proxima arm.
 
-Run: `cargo bench --bench h2_client_jobs --features http2,tokio` (`[[bench]] name = "h2_client_jobs"`, `./Cargo.toml:2255`). No values are recorded here; they come from the next fresh run, with its date, machine and commit.
+| arm (proxima / incumbent) | what both arms time | proxima | incumbent | ratio | date | machine | commit | runs |
+|---|---|---|---|---|---|---|---|---|
+| `h2_client_get/proxima_H2ClientUpstream_connect_per_call` (`benches/http/h2_client_jobs.rs:158`) / `h2_client_get/h2_crate_connect_per_call` (`benches/http/h2_client_jobs.rs:163`); both arms connect and handshake on every call | one GET against an in-process h2 server, a new connection and handshake per call | 82.595 µs | 72.977 µs | 1.13 (lower is better); proxima is slower | 2026-12-04 | i7-9700K 8 cores, Linux 7.3.5-zen1 | 75a16b1baea | 1 criterion run, 5 s measurement time (`benches/http/h2_client_jobs.rs:152`) |
+| `h2_client_get/proxima_H2ClientUpstream_connect_per_call` (`benches/http/h2_client_jobs.rs:158`) / `h2_client_get/h2_crate_warm_connection` (`benches/http/h2_client_jobs.rs:154`); the incumbent arm reuses one handshaken connection, proxima has no such mode | one GET against an in-process h2 server, proxima connecting per call against the `h2` crate on a warm connection | 82.595 µs | 29.110 µs | 2.84 (lower is better); proxima is slower | 2026-12-04 | i7-9700K 8 cores, Linux 7.3.5-zen1 | 75a16b1baea | 1 criterion run, 5 s measurement time (`benches/http/h2_client_jobs.rs:152`) |
+
+Values are criterion's middle estimate. The ranges around them were 74.607 to 91.184 µs for the proxima arm, 72.759 to 73.203 µs for `h2_crate_connect_per_call` and 24.823 to 35.010 µs for the warm arm. The warm arm and the proxima arm both vary widely inside this one run; the like-for-like arm is the narrow one. Run: `cargo bench --bench h2_client_jobs --features http2,tokio` (`[[bench]] name = "h2_client_jobs"`, `./Cargo.toml:2255`).
 
 ### What proxima adds and lacks for these jobs
 
