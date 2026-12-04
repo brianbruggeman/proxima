@@ -1,6 +1,6 @@
 # omega vs candle
 
-Counterpart of `candle-core` 0.9.1: a Rust tensor library with an eager `Tensor`, a `Device` enum (CPU, CUDA, Metal) and built-in GGUF and quantized-tensor support. Omega takes a program-as-data and lowers it per backend. Nothing in this tree runs candle, so this page compares surfaces only and carries no number.
+Counterpart of `candle-core` 0.9.1: a Rust tensor library with an eager `Tensor`, a `Device` enum (CPU, CUDA, Metal) and built-in GGUF and quantized-tensor support. Omega takes a program-as-data and lowers it per backend. `tools/candle-arm` runs candle against omega on the three jobs below; the value cells of its tables are `rerun pending`, so this page carries no number yet.
 
 ## Answer table
 
@@ -79,6 +79,16 @@ What omega adds or lacks for this job:
 - Adds: the backend is a config edit. `engine` and `gpu_driver` are `RuntimeConfig` fields (`omega/README.md:10`); candle takes a `Device` at tensor creation.
 - Lacks: candle's method syntax. Omega has "no tensor object and no operators" (`omega/README.md:35`), so `a.matmul(&b)` has no spelling; you build `Op` values.
 
+Microbench:
+
+| arm (proxima / incumbent) | what both arms time | proxima | incumbent | ratio | date | machine | commit | runs |
+|---|---|---|---|---|---|---|---|---|
+| `execute_plan_named` (`tools/candle-arm/benches/candle_jobs.rs:219`) / `matmul` (`tools/candle-arm/benches/candle_jobs.rs:223`), shape 2x3 by 3x4 (bench id `proxima/2x3_by_3x4` against `candle/2x3_by_3x4`) | one matrix product of two prebuilt inputs on the CPU. Proxima executes a plan built before the timer, with the inputs bound as blocks; candle has no plan step and the timer covers its whole `matmul` call | rerun pending | rerun pending | rerun pending (lower is better) | rerun pending | rerun pending | rerun pending | rerun pending |
+| `execute_plan_named` (`tools/candle-arm/benches/candle_jobs.rs:219`) / `matmul` (`tools/candle-arm/benches/candle_jobs.rs:223`), shape 64x64 by 64x64 (`proxima/64x64` against `candle/64x64`) | same as the row above | rerun pending | rerun pending | rerun pending (lower is better) | rerun pending | rerun pending | rerun pending | rerun pending |
+| `execute_plan_named` (`tools/candle-arm/benches/candle_jobs.rs:219`) / `matmul` (`tools/candle-arm/benches/candle_jobs.rs:223`), shape 256x256 by 256x256 (`proxima/256x256` against `candle/256x256`) | same as the row above | rerun pending | rerun pending | rerun pending (lower is better) | rerun pending | rerun pending | rerun pending | rerun pending |
+
+Proxima has no matmul op here. `contraction_program` (`tools/candle-arm/benches/candle_jobs.rs:173-189`) spells it as an Elementwise Multiply over a 3-D (row, column, inner) space, then a Reduce Add over the inner axis. The plan is built once, outside the timer, by `plan_named_with_config` (`tools/candle-arm/benches/candle_jobs.rs:201`) on the CPU engine (`cpu_config`, `tools/candle-arm/benches/candle_jobs.rs:43-48`), so planning cost is in neither number; a program run once pays it and these rows do not show that. Before any timing, `assert_close` (`tools/candle-arm/benches/candle_jobs.rs:73-83`) checks the two outputs agree to 1e-4 relative. The arm is its own cargo workspace, `tools/candle-arm`, and runs with `cargo bench --manifest-path tools/candle-arm/Cargo.toml --bench candle_jobs`.
+
 ### Gradient
 
 candle: mark inputs as `Var`, build the expression, call `backward`, read the gradient out of the returned store.
@@ -114,6 +124,17 @@ What proxima adds or lacks for this job:
 - Adds: the backward pass is a program like the forward one, so it plans and lowers the same way (`docs/omega/03-train.md:24`).
 - Adds: Adam is a graph over `(param, grad, m, v)`, not an optimizer object (`proxima-autograd/src/optimizer.rs:1-8`). Candle keeps optimizers in `candle-nn`, which is not in the local registry (upstream docs, not verified here).
 - Lacks: an eager `backward()` on a value. `differentiate` needs the whole forward program and a loss node first.
+
+Microbench:
+
+| arm (proxima / incumbent) | what both arms time | proxima | incumbent | ratio | date | machine | commit | runs |
+|---|---|---|---|---|---|---|---|---|
+| `execute_plan_named` (`tools/candle-arm/benches/candle_jobs.rs:332`) / `candle_gradient` (`tools/candle-arm/benches/candle_jobs.rs:341`), length 3 (bench id `proxima/3` against `candle/3`) | the gradient of y = x*x + 5x + 4 summed to a scalar, 2x + 5 per element, on x = [3, 1, 4]. Proxima times only the execute of a backward program that `differentiate` and the planner built before the timer, with x bound as a prebuilt block. Candle's timer copies x into a new `Var`, builds the forward expression, runs `backward` and clones the gradient out, on every iteration | rerun pending | rerun pending | rerun pending (lower is better) | rerun pending | rerun pending | rerun pending | rerun pending |
+| `proxima_gradient` (`tools/candle-arm/benches/candle_jobs.rs:337`) / `candle_gradient` (`tools/candle-arm/benches/candle_jobs.rs:341`), length 3 (`proxima_with_differentiate/3` against `candle/3`) | same expression and input. Proxima's timer holds `differentiate`, `gradient_of_named`, planning and execute, so it carries the work that candle's timer carries as forward build plus `backward`; x is bound by wrapping the slice, not copying it | rerun pending | rerun pending | rerun pending (lower is better) | rerun pending | rerun pending | rerun pending | rerun pending |
+| `execute_plan_named` (`tools/candle-arm/benches/candle_jobs.rs:332`) / `candle_gradient` (`tools/candle-arm/benches/candle_jobs.rs:341`), length 4096 (`proxima/4096` against `candle/4096`) | same as the length 3 row, on a 4096-element x | rerun pending | rerun pending | rerun pending (lower is better) | rerun pending | rerun pending | rerun pending | rerun pending |
+| `proxima_gradient` (`tools/candle-arm/benches/candle_jobs.rs:337`) / `candle_gradient` (`tools/candle-arm/benches/candle_jobs.rs:341`), length 4096 (`proxima_with_differentiate/4096` against `candle/4096`) | same as the length 3 `proxima_with_differentiate` row, on a 4096-element x | rerun pending | rerun pending | rerun pending (lower is better) | rerun pending | rerun pending | rerun pending | rerun pending |
+
+The two proxima rows bracket the honest comparison: the first is the per-step cost once the backward program exists, the second adds building it, which candle never separates because it records its tape as it runs. Candle's side, `candle_gradient` (`tools/candle-arm/benches/candle_jobs.rs:278-287`), copies x into a `Var` inside the timer where proxima's `execute_plan_named` rows bind a block built outside it, so the candle number includes a copy that the first proxima row does not. Both arms are checked against 2x + 5 by `assert_close` before timing (`tools/candle-arm/benches/candle_jobs.rs:316-318`).
 
 ### Load saved weights
 
@@ -163,13 +184,22 @@ What proxima adds or lacks for this job:
 - Adds: GGUF in and out, HF safetensors in and out, and ONNX in are listed in `TODO.md:267-274`, a plan file, not a parity run; the GGUF type table is `GgmlType` (`proxima-gguf/src/types.rs:111`). Candle reads GGUF through `quantized::gguf_file` (`candle-core-0.9.1/src/quantized/gguf_file.rs:395`).
 - Lacks: a one-line safetensors round trip in the compiled examples cited here. The safetensors path in this tree is `proxima-safetensors`, which `proxima-autograd` takes as an optional dependency (`proxima-autograd/Cargo.toml:63`); no example of it is cited on this page.
 
+Microbench:
+
+| arm (proxima / incumbent) | what both arms time | proxima | incumbent | ratio | date | machine | commit | runs |
+|---|---|---|---|---|---|---|---|---|
+| `load_proxima` (`tools/candle-arm/benches/candle_jobs.rs:421`) / `safetensors::load` (`tools/candle-arm/benches/candle_jobs.rs:425`), 24 elements (bench id `proxima/24_elems` against `candle/24_elems`) | loading a safetensors file, written by candle, with one tensor named `t`. Proxima reads the whole file, parses the header with `parse_complete` and copies each tensor's bytes into an owned `Vec`; candle's `load` returns a map of `Tensor` on `Device::Cpu`. The two end in different containers | rerun pending | rerun pending | rerun pending (lower is better) | rerun pending | rerun pending | rerun pending | rerun pending |
+| `load_proxima` (`tools/candle-arm/benches/candle_jobs.rs:421`) / `safetensors::load` (`tools/candle-arm/benches/candle_jobs.rs:425`), 4Mi elements (`proxima/4Mi_elems` against `candle/4Mi_elems`) | same as the 24-element row, on a file of 4 << 20 elements | rerun pending | rerun pending | rerun pending (lower is better) | rerun pending | rerun pending | rerun pending | rerun pending |
+
+This is a safetensors load, not the GGUF load shown above: candle writes the file, so both arms read the same bytes, and GGUF would need a checkpoint that is not in the repo. Proxima's side is `load_proxima` (`tools/candle-arm/benches/candle_jobs.rs:361-385`) and uses `proxima-safetensors`, not `LoadedModel::load_with_serving`, so it times the read and parse and no weight binding into a serving config. The bench does not drop the OS file cache between iterations. Tensor names, shapes and values are checked equal before timing (`assert_load_parity`, `tools/candle-arm/benches/candle_jobs.rs:387-407`). This group runs 30 samples (`sample_size`, `tools/candle-arm/benches/candle_jobs.rs:433`).
+
 ## Measured
 
-No head-to-head arm exists: a search of the tree (excluding `.wt/`, `.claude/` and `target/`) finds `candle` only in `scripts/burn_reference/Cargo.toml` and `Cargo.lock` (as a transitive build dependency), in prose docs, and in data fixtures, so no bench, example or harness runs candle and there is no table here. The rerun adds one when an arm exists (see Gaps).
+The three jobs above have a head-to-head arm, `tools/candle-arm`, a separate cargo workspace excluded from the root one, with 16 bench ids in `candle_jobs/{tensor_math,gradient,load_weights}`. Their Microbench tables carry `rerun pending` in every value cell: no timed run is recorded, and no run of the arm at this base is recorded either. No decode, MLP-training or Metal arm exists: outside `tools/candle-arm`, a search of the tree (excluding `.wt/`, `.claude/` and `target/`) finds `candle` only in `scripts/burn_reference/Cargo.toml` and `Cargo.lock` (as a transitive build dependency), in prose docs, and in data fixtures (see Gaps).
 
 ## Run it
 
-Nothing to run: `candle-core` is not a dependency of any workspace crate. It enters only through the excluded `scripts/burn_reference` crate as a transitive dependency of `burn-import`'s default `safetensors` feature (`scripts/burn_reference/Cargo.toml:20-21`), which that crate turns off (`:26`). When an arm exists, model and GPU runs go through `scripts/guard-run.sh <seconds> -- <command>`.
+The arm is `tools/candle-arm`, its own workspace with its own lockfile: `cargo bench --manifest-path tools/candle-arm/Cargo.toml --bench candle_jobs`, and add `-- --test` to run every id once without timing. `candle-core` is not a dependency of any crate in the root workspace; the only other place it appears is the excluded `scripts/burn_reference` crate, as a transitive dependency of `burn-import`'s default `safetensors` feature (`scripts/burn_reference/Cargo.toml:20-21`), which that crate turns off (`:26`). Model and GPU runs go through `scripts/guard-run.sh <seconds> -- <command>`.
 
 ## Gaps
 
