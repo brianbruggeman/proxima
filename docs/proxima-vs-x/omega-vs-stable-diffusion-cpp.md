@@ -93,7 +93,7 @@ scripts/guard-run.sh 300 -- cargo run --release -p proxima-model-interop --examp
 ```
 
 Per-stage micro-bench: bench target `flux2_klein`, `harness = false`,
-`required-features = ["std", "metal"]` (`proxima-model-interop/Cargo.toml:704-707`);
+`required-features = ["std"]` (`proxima-model-interop/Cargo.toml:682-684`);
 it reads `PROXIMA_FLUX2_KLEIN_DIR` (`benches/flux2_klein.rs:75`). It has no
 sd.cpp counterpart, so it fills no row of the table above:
 
