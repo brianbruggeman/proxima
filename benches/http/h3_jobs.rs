@@ -17,6 +17,9 @@
 //! `h3_jobs/server_fixed_200/<server>` times request start to response
 //! status (the "fixed 200"); the body is drained after the timer stops.
 //!
+//! `h3_jobs/quinn_client/<server>` times the whole request from the incumbent
+//! client, send to last body byte, against each server.
+//!
 //! Parity is asserted before timing: same status, same body bytes.
 
 use std::future::Future;
@@ -232,5 +235,46 @@ fn server_fixed_200(criterion: &mut Criterion) {
     runtime.shutdown_timeout(Duration::from_millis(200));
 }
 
-criterion_group!(benches, server_fixed_200);
+
+/// job 3: the incumbent client's whole request, send to last body byte, against each server.
+fn quinn_client(criterion: &mut Criterion) {
+    h3_setup::install_crypto_provider();
+    let runtime = h3_setup::build_runtime();
+    let (proxima_addr, proxima_server) = runtime.block_on(start_proxima_server());
+    let (incumbent_addr, incumbent_endpoint) = runtime.block_on(start_h3_quinn_server());
+
+    let mut group = criterion.benchmark_group("h3_jobs/quinn_client");
+    group.measurement_time(Duration::from_secs(5));
+    let arms = [
+        ("proxima_server", proxima_addr),
+        ("h3_quinn_server", incumbent_addr),
+    ];
+    let mut endpoints = Vec::new();
+    for (name, addr) in arms {
+        let (endpoint, client, uri) = connect(&runtime, addr);
+        group.bench_function(name, |bencher| {
+            bencher.to_async(&runtime).iter(|| {
+                let mut client = client.clone();
+                let uri = uri.clone();
+                async move {
+                    let mut stream = open_get(&mut client, &uri).await;
+                    let response = stream.recv_response().await.expect("recv_response");
+                    assert_eq!(response.status(), 200);
+                    assert_eq!(drain_body(&mut stream).await, BODY);
+                }
+            });
+        });
+        endpoints.push(endpoint);
+    }
+    group.finish();
+
+    for endpoint in &endpoints {
+        endpoint.close(0u32.into(), b"done");
+    }
+    proxima_server.stop();
+    incumbent_endpoint.close(0u32.into(), b"done");
+    runtime.shutdown_timeout(Duration::from_millis(200));
+}
+
+criterion_group!(benches, server_fixed_200, quinn_client);
 criterion_main!(benches);
