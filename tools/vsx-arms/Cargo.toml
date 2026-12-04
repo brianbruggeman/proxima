@@ -1,0 +1,33 @@
+[package]
+name = "vsx-arms"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "bench-only incumbent arms for the proxima-vs-x pages; never a dependency of proxima"
+
+# own workspace and lockfile: redis, a memcache client, hickory-server, lapin
+# and rdkafka must not reach the root Cargo.lock
+[workspace]
+
+[lib]
+path = "src/lib.rs"
+
+[[bench]]
+name = "redis_jobs"
+harness = false
+
+[dependencies]
+async-trait = "0.1.92"
+bytes = "1.12.2"
+criterion = { version = "0.8.2", features = ["async_tokio"] }
+futures = "0.3.34"
+hickory-server = "0.26.4"
+lapin = { version = "4.13.0", default-features = false, features = ["tokio"] }
+memcache = { version = "0.21.0", default-features = false }
+proxima-amqp = { version = "0.1.0", path = "../../proxima-amqp" }
+proxima-dns = { version = "0.1.0", path = "../../proxima-dns" }
+proxima-lib = { version = "0.1.0", path = "../..", features = ["redis-client", "memcached-client", "dns-listener", "dns-client", "amqp-listener", "amqp-client", "http1-native", "tokio", "runtime-prime-executor", "runtime-prime-reactor", "runtime-prime-bgpool", "runtime-prime-inbox-alloc"] }
+proxima-protocols = { version = "0.1.0", path = "../../proxima-protocols", features = ["dns"] }
+redis = { version = "1.8.3", features = ["tokio-comp"] }
+serde_json = "1.0.154"
+tokio = { version = "1.54.1", features = ["rt-multi-thread", "net", "io-util", "time", "macros"] }
