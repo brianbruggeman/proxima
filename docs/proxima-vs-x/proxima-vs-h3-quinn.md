@@ -93,7 +93,7 @@ Microbench: the older h3 listener benches (`h3_tail_scaling`, `h3_tail_multi_con
 |---|---|---|---|---|---|---|---|---|
 | `h3_jobs/server_fixed_200/proxima` (`benches/http/h3_jobs.rs:208-225`, timed span `:215-218`) / `h3_jobs/server_fixed_200/h3_quinn` (same closure, `benches/http/h3_jobs.rs:208-225`; `h3` + `h3-quinn` + `quinn` server, `:101-145`) | one GET on a warm connection from the incumbent's own client, request start to response status 200; the body is drained after the timer stops (`benches/http/h3_jobs.rs:17-18`) | 47.761 µs | 39.448 µs | 1.21 (lower is better; proxima is slower) | 2026-12-04 | i7-9700K 8 cores, Linux 7.3.5-zen1 | 75a16b1baea | 1 criterion run |
 
-Both ranges are inside ±15% (proxima 47.356-48.283 µs, incumbent 38.889-40.080 µs) and do not overlap, so on this run the native listener is about 21% slower than the `h3-quinn` server. The bench header marks the job design-favors incumbent: the client is the incumbent's own stack on a warm connection (`benches/http/h3_jobs.rs:13-15`). Parity is asserted before timing, same status and same body (`benches/http/h3_jobs.rs:23`).
+Both ranges are inside ±15% (proxima 47.356-48.283 µs, incumbent 38.889-40.080 µs) and do not overlap, so on this run the native listener is about 21% slower than the `h3-quinn` server (run of 2026-12-04, i7-9700K 8 cores, Linux 7.3.5-zen1, commit 75a16b1baea). The bench header marks the job design-favors incumbent: the client is the incumbent's own stack on a warm connection (`benches/http/h3_jobs.rs:13-15`). Parity is asserted before timing, same status and same body (`benches/http/h3_jobs.rs:23`).
 
 ### 2. An HTTP/3 client
 
@@ -205,7 +205,7 @@ Microbench: the client arms in `h3_native_vs_quinn` dial their own upstream, not
 |---|---|---|---|---|---|---|---|---|
 | `h3_jobs/quinn_client/proxima_server` (`benches/http/h3_jobs.rs:255-266`) / `h3_jobs/quinn_client/h3_quinn_server` (same closure, `benches/http/h3_jobs.rs:255-266`) | one GET from the `h3` + `h3-quinn` client on a warm connection against each server, send to last body byte, status 200 and body bytes asserted inside the timed closure (`benches/http/h3_jobs.rs:239,261-263`) | 50.345 µs | 44.841 µs | 1.12 (lower is better; proxima is slower) | 2026-12-04 | i7-9700K 8 cores, Linux 7.3.5-zen1 | 75a16b1baea | 1 criterion run |
 
-Both ranges are inside ±15% (proxima 48.955-51.899 µs, incumbent 43.553-46.048 µs) and do not overlap: the proxima server is about 12% slower for the incumbent's client, over the whole request.
+Both ranges are inside ±15% (proxima 48.955-51.899 µs, incumbent 43.553-46.048 µs) and do not overlap: the proxima server is about 12% slower for the incumbent's client, over the whole request (run of 2026-12-04, i7-9700K 8 cores, Linux 7.3.5-zen1, commit 75a16b1baea).
 
 ### What proxima adds and lacks for these jobs
 

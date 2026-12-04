@@ -138,7 +138,7 @@ Microbench:
 |---|---|---|---|---|---|---|---|---|
 | `dns_job_resolve-a-name/proxima` (`proxima-protocols/benches/bench_dns.rs:482-488`) / `dns_job_resolve-a-name/hickory_proto` (`proxima-protocols/benches/bench_dns.rs:489-495`; `hickory-proto` `Message`) | encode one A query for `example.test` and decode a canned two-address reply to an address list; no socket, no resolver; the query bytes and the addresses are asserted equal before timing (`proxima-protocols/benches/bench_dns.rs:477-479`) | 60.315 ns | 565.85 ns | 0.107 (lower is better) | 2026-12-04 | i7-9700K 8 cores, Linux 7.3.5-zen1 | 75a16b1baea | 1 criterion run |
 
-Both ranges are inside ±15% (proxima 60.019-60.642 ns, incumbent 563.32-568.72 ns). This row times the codec on each side, not proxima's `Client` `.dns(..)` path nor `hickory-resolver`: hickory builds an owned `Message` and proxima walks borrowed records.
+Both ranges are inside ±15% (proxima 60.019-60.642 ns, incumbent 563.32-568.72 ns; run of 2026-12-04, i7-9700K 8 cores, Linux 7.3.5-zen1, commit 75a16b1baea). This row times the codec on each side, not proxima's `Client` `.dns(..)` path nor `hickory-resolver`: hickory builds an owned `Message` and proxima walks borrowed records.
 
 What proxima adds or lacks for this job:
 

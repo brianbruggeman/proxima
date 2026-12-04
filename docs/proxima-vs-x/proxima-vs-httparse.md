@@ -141,7 +141,7 @@ Microbench:
 |---|---|---|---|---|---|---|---|---|
 | `h1_job_bound-the-head/proxima` (`proxima-protocols/benches/bench_http1_codec_trait.rs:193-195`, closure `proxima_bound` `:110`) / `h1_job_bound-the-head/httparse` (`proxima-protocols/benches/bench_http1_codec_trait.rs:196-198`, closure `httparse_bound` `:115`; crate `httparse`) | parse one 3-header head with a budget of 2 headers down to the typed too-many-headers error: `parse_head_with_limits` with `ParserLimits` against `Request::parse` into a 2-slot slice (`proxima-protocols/benches/bench_http1_codec_trait.rs:103-104`) | 107.65 ns | 53.256 ns | 2.02 (lower is better; proxima is slower) | 2026-12-04 | i7-9700K 8 cores, Linux 7.3.5-zen1 | 75a16b1baea | 1 criterion run |
 
-Proxima is about twice as slow as httparse on this row. Both ranges are inside ±15% (proxima 107.07-108.25 ns, httparse 52.937-53.637 ns) and do not overlap. Both arms assert their own typed error before timing (`proxima-protocols/benches/bench_http1_codec_trait.rs:189-190`). This bench does not say where proxima's extra time goes; no profile was taken.
+Proxima is about twice as slow as httparse on this row (run of 2026-12-04, i7-9700K 8 cores, Linux 7.3.5-zen1, commit 75a16b1baea). Both ranges are inside ±15% (proxima 107.07-108.25 ns, httparse 52.937-53.637 ns) and do not overlap. Both arms assert their own typed error before timing (`proxima-protocols/benches/bench_http1_codec_trait.rs:189-190`). This bench does not say where proxima's extra time goes; no profile was taken.
 
 What proxima adds or lacks for this job:
 
@@ -219,7 +219,7 @@ Microbench: the `h1_dispatch` benches time proxima's connection wrapper (parse, 
 |---|---|---|---|---|---|---|---|---|
 | `h1_job_parse-inside-a-connection/proxima` (`proxima-protocols/benches/bench_http1_codec_trait.rs:215-220`, closure `proxima_serve` `:120`; `Connection`) / `h1_job_parse-inside-a-connection/httparse_plus_hand_framing` (`proxima-protocols/benches/bench_http1_codec_trait.rs:221-226`, closure `HandFraming::serve` `:161`; `httparse::Request::parse` plus hand-written framing and response writer) | one 3-header GET head in and one `200` with a 2-byte body out, body framing and keep-alive reset included, no socket; both outputs are asserted equal to the expected bytes (`proxima-protocols/benches/bench_http1_codec_trait.rs:207-212`) | 169.78 ns | 131.69 ns | 1.29 (lower is better; proxima is slower) | 2026-12-04 | i7-9700K 8 cores, Linux 7.3.5-zen1 | 75a16b1baea | 1 criterion run |
 
-Proxima is about 29% slower than the hand-built httparse loop on this row. Both ranges are inside ±15% (proxima 169.10-170.54 ns, incumbent 131.04-132.39 ns) and do not overlap. The incumbent loop is the bench's own code, not a library (`proxima-protocols/benches/bench_http1_codec_trait.rs:136-185`), so this row compares `Connection` with that loop, not with a shipped httparse server. No profile was taken.
+Proxima is about 29% slower than the hand-built httparse loop on this row (run of 2026-12-04, i7-9700K 8 cores, Linux 7.3.5-zen1, commit 75a16b1baea). Both ranges are inside ±15% (proxima 169.10-170.54 ns, incumbent 131.04-132.39 ns) and do not overlap. The incumbent loop is the bench's own code, not a library (`proxima-protocols/benches/bench_http1_codec_trait.rs:136-185`), so this row compares `Connection` with that loop, not with a shipped httparse server. No profile was taken.
 
 What proxima adds or lacks for this job:
 
