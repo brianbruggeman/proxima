@@ -1,0 +1,28 @@
+[package]
+name = "candle-arm"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "bench-only candle arms for the omega-vs-candle page; never a dependency of proxima"
+
+# own workspace and lockfile: candle must not reach the root Cargo.lock
+[workspace]
+
+[lib]
+path = "src/lib.rs"
+
+[[bench]]
+name = "candle_jobs"
+harness = false
+
+[dependencies]
+bytemuck = { version = "1", features = ["extern_crate_alloc"] }
+candle-core = "=0.9.1"
+criterion = "0.8.2"
+num-traits = "0.2.19"
+proxima-autograd = { version = "0.1.0", path = "../../proxima-autograd" }
+proxima-numeric = { version = "0.1.0", path = "../../proxima-numeric" }
+proxima-omega = { version = "0.1.0", path = "../../omega", default-features = false, features = ["std", "cpu"] }
+proxima-safetensors = { version = "0.1.0", path = "../../proxima-safetensors" }
+proxima-tensor = { version = "0.1.0", path = "../../proxima-tensor" }
+tempfile = "3.27"
