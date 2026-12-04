@@ -160,7 +160,15 @@ What proxima adds or lacks for this job:
 
 Gap, no snippet. The config struct `MemcachedClientConfig` (`proxima-memcached/src/client/config.rs:31-43`) holds one host and one port, and `MemcachedClientUpstream` keeps one cached connection, "pool of one" (`proxima-memcached/src/client/pipe.rs:56-58`). `grep -rn -i pool proxima-memcached/src` returns only that doc line (`proxima-memcached/src/client/pipe.rs:57`, run 2026-12-03). Missing example: keys spread over several servers, and N concurrent callers sharing one `Client`.
 
-Microbench: none in the tree yet. A bench must time, on each side, N concurrent callers issuing one `get` each through one client handle against a loopback memcached: proxima's `Client` over `MemcachedClientUpstream` and an incumbent client with a pool.
+Microbench:
+
+| arm (proxima / incumbent) | what both arms time | proxima | incumbent | ratio | date | machine | commit | runs |
+|---|---|---|---|---|---|---|---|---|
+| `memcache_jobs/pool/proxima/1` (`tools/vsx-arms/benches/memcache_jobs.rs:101-103`) / `memcache_jobs/pool/memcache/1` (`tools/vsx-arms/benches/memcache_jobs.rs:108-110`) | 1 GET through one client handle against a canned loopback memcached text-protocol server, wall clock per batch | 38.425 µs | 28.947 µs | 1.33 (proxima slower) | 2026-12-04 | i7-9700K 8 cores, Linux 7.3.5-zen1 | 75a16b1baea | 1 |
+| `memcache_jobs/pool/proxima/8` (`tools/vsx-arms/benches/memcache_jobs.rs:101-103`) / `memcache_jobs/pool/memcache/8` (`tools/vsx-arms/benches/memcache_jobs.rs:108-110`) | 8 concurrent GETs through one client handle, same server | 207.10 µs | 406.67 µs | 0.509 (proxima faster) | 2026-12-04 | i7-9700K 8 cores, Linux 7.3.5-zen1 | 75a16b1baea | 1 |
+| `memcache_jobs/pool/proxima/64` (`tools/vsx-arms/benches/memcache_jobs.rs:101-103`) / `memcache_jobs/pool/memcache/64` (`tools/vsx-arms/benches/memcache_jobs.rs:108-110`) | 64 concurrent GETs through one client handle, same server | 1.3160 ms | 483.15 µs | 2.72 (proxima slower) | 2026-12-04 | i7-9700K 8 cores, Linux 7.3.5-zen1 | 75a16b1baea | 1 |
+
+Proxima is slower at 1 caller (1.33 times) and at 64 callers (2.72 times), and faster at 8 (0.509 times). The incumbent is the real `memcache` crate with an r2d2 pool of N connections, driven by N persistent worker threads because the crate is blocking, and the file marks that design as favoring the incumbent (`tools/vsx-arms/benches/memcache_jobs.rs:3-8`). Proxima's `Client` keeps one cached connection (`tools/vsx-arms/benches/memcache_jobs.rs:3-5`). Parity is asserted before timing: both arms read `hello` for every call (`tools/vsx-arms/benches/memcache_jobs.rs:8-9`). The incumbent interval at 8 is 352.14 to 457.56 µs, inside 15% of the middle value.
 
 ## Answer table
 
@@ -241,7 +249,7 @@ Run from the repo root.
 
 | missing bench or arm | what closes it |
 |---|---|
-| any client crate arm: get, set, multiget latency against a local memcached | add one candidate crate as a dev-dependency of a bench in `proxima-memcached`, both clients against one `memcached` process; none exists. Read the crate from the registry first and cite its `Cargo.toml` |
+| a client crate arm for set and multiget latency against a local memcached | the only client-crate arm is the pooled GET job against a canned server (`tools/vsx-arms/benches/memcache_jobs.rs:108-110`); no arm times set or multiget, and none runs against a real `memcached` process |
 | server-side arm: `MemcachedFramedApp` through the listener against a real `memcached` under one client load | a harness driving both servers with one client; none exists. `memcached_frame_end_to_end` uses a stand-in handler, not `MemcachedFramedApp` |
 | noreply, pipelined and UDP-mode paths | no bench exists for any of them |
 

@@ -78,7 +78,13 @@ let client = KafkaClientUpstream::new(transport, KafkaClientConfig::default());
 
 Source: `KafkaClientUpstream` (`proxima-kafka/src/client/pipe.rs:62-68`). The `# let _ = client;` line is hidden from rustdoc output and is part of the doctest. It never dials: the TCP connect and the `ApiVersions` handshake run on the first call (`proxima-kafka/src/client/pipe.rs:58-59`). Run: `cargo test -p proxima-kafka --features client --doc`. No compiled file calls the typed `produce` or `fetch`, or the blocking `KafkaClient`: `grep -rn -E 'KafkaClient::' --include='*.rs' .` returns no line (run 2026-12-03).
 
-Microbench: none in the tree yet. A bench must time, on each side, building one PRODUCE request (header plus an empty record set) and decoding the broker's reply: proxima's `KafkaClientUpstream` encode and decode and an incumbent kafka client given the same topic and payload. The existing kafka benches decode a request header only.
+Microbench:
+
+| arm (proxima / incumbent) | what both arms time | proxima | incumbent | ratio | date | machine | commit | runs |
+|---|---|---|---|---|---|---|---|---|
+| `kafka_job_produce-a-message/proxima` (`proxima-protocols/benches/bench_kafka.rs:450-456`) / `kafka_job_produce-a-message/kafka_protocol` (`proxima-protocols/benches/bench_kafka.rs:457-463`; crate `kafka-protocol`) | encode one PRODUCE request for topic `orders` and decode its canned reply, each codec at the lowest version it speaks (proxima v0, kafka-protocol v3, `proxima-protocols/benches/bench_kafka.rs:216-217`); no socket | 180.32 ns | 248.88 ns | 0.725 | 2026-12-04 | i7-9700K 8 cores, Linux 7.3.5-zen1 | 75a16b1baea | 1 |
+
+Parity is asserted before timing: both codecs decode the other's request to the same ask and both replies to the same answer (`proxima-protocols/benches/bench_kafka.rs:446-447`). The incumbent arm is the `kafka-protocol` codec, not rdkafka, and the two arms speak different API versions, so the delta includes that difference. The low-to-high range of both rows is inside 15% of the middle value.
 
 What proxima adds or lacks for this job:
 
@@ -90,7 +96,13 @@ What proxima adds or lacks for this job:
 
 Gap, no snippet. The `Client` has a `FETCH` verb (`proxima-kafka/src/client/pipe.rs:169`) and `KafkaClientUpstream` has a typed `fetch` (`proxima-kafka/src/client/pipe.rs:102`). No compiled file sends it: `grep -rn -E 'call\("(CONSUME|FETCH|METADATA)"' --include='*.rs' .` returns 0 lines (run 2026-12-03). The nearest compiled thing is a sans-IO test that submits a `FetchRequest` to `ClientSession` and feeds it a reply with a wrong correlation id, which is an error-path test, not a consume (`mismatched_correlation_id_is_a_protocol_error`, `proxima-kafka/src/client/session.rs:390`). Consumer groups and offset commit do not exist (`proxima-kafka/src/lib.rs:57-58`), so a `FETCH` reads one named topic, partition and offset and nothing tracks position for you. Missing example: `call("FETCH", ..)` against the example's own listener, decoding the `FetchResponse`.
 
-Microbench: none in the tree yet. A bench must time, on each side, building one FETCH request and decoding the reply's record batches into messages, proxima's typed `fetch` and an incumbent consumer, on the same reply bytes.
+Microbench:
+
+| arm (proxima / incumbent) | what both arms time | proxima | incumbent | ratio | date | machine | commit | runs |
+|---|---|---|---|---|---|---|---|---|
+| `kafka_job_consume-messages/proxima` (`proxima-protocols/benches/bench_kafka.rs:475-481`) / `kafka_job_consume-messages/kafka_protocol` (`proxima-protocols/benches/bench_kafka.rs:482-488`; crate `kafka-protocol`) | encode one FETCH request and decode its canned reply to records, each codec at the lowest version it speaks (proxima v0, kafka-protocol v4, `proxima-protocols/benches/bench_kafka.rs:216,218`); no socket | 195.31 ns | 289.70 ns | 0.674 | 2026-12-04 | i7-9700K 8 cores, Linux 7.3.5-zen1 | 75a16b1baea | 1 |
+
+Parity is asserted before timing: both codecs decode the other's request to the same ask and both replies to the same answer (`proxima-protocols/benches/bench_kafka.rs:471-472`). The incumbent arm is the `kafka-protocol` codec, not an rdkafka consumer, and the API versions differ. The low-to-high range of both rows is inside 15% of the middle value.
 
 ### Serve the protocol
 
@@ -175,7 +187,15 @@ What proxima adds or lacks for this job:
 
 Gap, no snippet. `KafkaClientUpstream` keeps one cached connection, "pool of one" (`proxima-kafka/src/client/pipe.rs:39-41`). `grep -rn -i pool proxima-kafka/src` returns only that doc line (`proxima-kafka/src/client/pipe.rs:40`, run 2026-12-03). Missing example: N concurrent producers against one `Client`, with a decision on whether a pool is wanted at all.
 
-Microbench: none in the tree yet. A bench must time, on each side, N concurrent producers sending one message each through one client handle against the same loopback broker: proxima's `Client` over `KafkaClientUpstream` and an incumbent producer.
+Microbench:
+
+| arm (proxima / incumbent) | what both arms time | proxima | incumbent | ratio | date | machine | commit | runs |
+|---|---|---|---|---|---|---|---|---|
+| `kafka_jobs/connection_share/proxima/1` (`tools/vsx-arms/benches/kafka_jobs.rs:291-293`) / `kafka_jobs/connection_share/rdkafka/1` (`tools/vsx-arms/benches/kafka_jobs.rs:295-297`) | 1 producer sends 1 message through one client handle to a loopback broker, wall clock until the ack is back | 44.449 µs | 38.315 µs (range 31.144 to 47.788 µs, wider than ±15%) | 1.16 (proxima slower) | 2026-12-04 | i7-9700K 8 cores, Linux 7.3.5-zen1 | 75a16b1baea | 1 |
+| `kafka_jobs/connection_share/proxima/8` (`tools/vsx-arms/benches/kafka_jobs.rs:291-293`) / `kafka_jobs/connection_share/rdkafka/8` (`tools/vsx-arms/benches/kafka_jobs.rs:295-297`) | 8 concurrent producers, one message each, same broker | 239.26 µs | 45.510 µs (range 33.707 to 60.725 µs, wider than ±15%) | 5.26 (proxima slower) | 2026-12-04 | i7-9700K 8 cores, Linux 7.3.5-zen1 | 75a16b1baea | 1 |
+| `kafka_jobs/connection_share/proxima/64` (`tools/vsx-arms/benches/kafka_jobs.rs:291-293`) / `kafka_jobs/connection_share/rdkafka/64` (`tools/vsx-arms/benches/kafka_jobs.rs:295-297`) | 64 concurrent producers, one message each, same broker | 1.4249 ms | 100.62 µs | 14.2 (proxima slower) | 2026-12-04 | i7-9700K 8 cores, Linux 7.3.5-zen1 | 75a16b1baea | 1 |
+
+Proxima is slower at every concurrency, and the gap grows from 1.16 times at 1 producer to 14.2 times at 64. The bench file states the design: proxima's `Client` keeps one cached connection behind a lock, so N producers serialize on it, while rdkafka feeds one producer handle into a background IO thread, which the file marks as favoring the incumbent (`tools/vsx-arms/benches/kafka_jobs.rs:6-11`). Parity is asserted before timing: the broker handler counted exactly the messages sent, each carrying `hello-kafka` (`tools/vsx-arms/benches/kafka_jobs.rs:10-12`). The rdkafka arm is registered only when it delivers (`tools/vsx-arms/benches/kafka_jobs.rs:294`); in this run it did. The proxima 64 interval is 1.2858 to 1.5921 ms, inside 15% of the middle value.
 
 ## Answer table
 
@@ -232,8 +252,8 @@ Criterion output lands in `target/criterion/`.
 
 | missing bench or arm | what closes it |
 |---|---|
-| any rdkafka arm | an rdkafka dev-dependency and a produce/fetch round-trip bench against `KafkaBroker`; neither exists |
-| a produce or fetch body codec arm | the benches cover the length prefix, the frame and the request header only; no bench decodes a Produce or Fetch body against `kafka-protocol` |
+| an rdkafka arm for produce and consume | only the connection-sharing job has an rdkafka arm (`tools/vsx-arms/benches/kafka_jobs.rs:295`); the produce and consume rows compare against the `kafka-protocol` codec, not rdkafka |
+| a produce or fetch body codec arm at the same API version | the produce and consume rows run proxima at v0 and `kafka-protocol` at v3 and v4 (`proxima-protocols/benches/bench_kafka.rs:216-218`); no row compares both at one version |
 | versions above v0, consumer groups, offset commit, compression, SASL, TLS, idempotence, transactions | not implemented; port the feature, then add the arm |
 | rdkafka feature list and versions | upstream docs; nothing local |
 

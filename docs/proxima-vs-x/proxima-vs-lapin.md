@@ -59,7 +59,13 @@ Source: `AmqpClientUpstream` (`proxima-amqp/src/client/pipe.rs:60-66`). The `# l
 
 The blocking driver, `AmqpClient` (`proxima-amqp/src/client/blocking.rs:25`), has `publish` (`proxima-amqp/src/client/blocking.rs:48`) and `consume` (`proxima-amqp/src/client/blocking.rs:65`) over any `Read + Write` stream. No compiled file calls either: `grep -rn -E 'AmqpClient::' --include='*.rs' .` returns only a doc-comment link (`proxima-amqp/src/client/blocking.rs:13`, run 2026-12-03). Missing example: `AmqpClient::publish` over a scripted stream, as the memcached blocking driver has.
 
-Microbench: none in the tree yet. A bench must time, on each side, building one basic.publish (method frame, content header frame, body frame) and writing the bytes: proxima's `AmqpClientUpstream` encode path and an incumbent encoder given the same exchange, routing key and body. The existing amqp benches only decode.
+Microbench:
+
+| arm (proxima / incumbent) | what both arms time | proxima | incumbent | ratio | date | machine | commit | runs |
+|---|---|---|---|---|---|---|---|---|
+| `amqp_job_publish-a-message/proxima` (`proxima-protocols/benches/bench_amqp.rs:470-475`) / `amqp_job_publish-a-message/amq_protocol` (`proxima-protocols/benches/bench_amqp.rs:476-481`; crate `amq-protocol`) | encode one basic.publish (method frame, content header frame, body frame) into a reused buffer; no socket | 58.687 ns | 138.69 ns | 0.423 | 2026-12-04 | i7-9700K 8 cores, Linux 7.3.5-zen1 | 75a16b1baea | 1 |
+
+Parity is asserted before timing: both arms emit identical bytes (`proxima-protocols/benches/bench_amqp.rs:466-467`). The incumbent arm is the `amq-protocol` codec encoding pre-built frames, not the lapin client (`proxima-protocols/benches/bench_amqp.rs:393-399`). The low-to-high range of both rows is inside 15% of the middle value.
 
 What proxima adds or lacks for this job:
 
@@ -71,7 +77,13 @@ What proxima adds or lacks for this job:
 
 Gap, no snippet through the front door. The `Client` has a `CONSUME` verb, whose reply streams each delivery's body as one chunk on `Response.stream` (`proxima-amqp/src/client/pipe.rs:13-14`), and `exchange` dispatches it (`proxima-amqp/src/client/pipe.rs:82`). No compiled file sends it: `grep -rn -E 'call\("(CONSUME|FETCH|METADATA)"' --include='*.rs' .` returns 0 lines (run 2026-12-03). The nearest compiled thing is a sans-IO test that feeds scripted bytes into `ClientSession` and reads back `ConsumeOk` and `Delivery` steps, with no transport (`consume_ok_and_delivery_round_trip`, `proxima-amqp/src/client/session.rs:487`). Missing example: `Client::builder().amqp(dsn)`, `call("CONSUME", ..)` against the example's own listener, reading `Response.stream`.
 
-Microbench: none in the tree yet. A bench must time, on each side, decoding one basic.deliver method frame, its content header and its body into a message the caller can read: proxima's frame envelope plus caller loop and an incumbent decoder, on the same three frames. The existing amqp benches decode a connection.close-ok method frame, a body frame and a heartbeat, not basic.deliver.
+Microbench:
+
+| arm (proxima / incumbent) | what both arms time | proxima | incumbent | ratio | date | machine | commit | runs |
+|---|---|---|---|---|---|---|---|---|
+| `amqp_job_receive-messages/proxima` (`proxima-protocols/benches/bench_amqp.rs:497-499`; helper `:429`) / `amqp_job_receive-messages/amq_protocol` (`proxima-protocols/benches/bench_amqp.rs:500-502`; helper `:446-457`; crate `amq-protocol`) | decode one basic.deliver method frame, its content header and its body from the same bytes into exchange, routing key and body; no socket | 34.467 ns | 217.90 ns | 0.158 | 2026-12-04 | i7-9700K 8 cores, Linux 7.3.5-zen1 | 75a16b1baea | 1 |
+
+Parity is asserted before timing: both arms return the same exchange, routing key and body (`proxima-protocols/benches/bench_amqp.rs:489-494`). The incumbent arm is the `amq-protocol` codec, not the lapin client, and it parses method arguments into typed values. The low-to-high range of both rows is inside 15% of the middle value.
 
 ### Serve the protocol
 
@@ -138,7 +150,15 @@ What proxima adds or lacks for this job:
 
 Gap, no snippet. `AmqpClientUpstream` keeps one cached, already-handshaken connection, "pool of one", and a `CONSUME` takes it for the life of the returned stream (`proxima-amqp/src/client/pipe.rs:37-43`). The session has one fixed channel (`proxima-amqp/src/client/session.rs:33-36`). `grep -rn -i pool proxima-amqp/src` returns only that doc line (`proxima-amqp/src/client/pipe.rs:39`, run 2026-12-03). Missing example: N concurrent publishers against one `Client`, with a decision on whether a pool and multiple channels are wanted at all.
 
-Microbench: none in the tree yet. A bench must time, on each side, N concurrent callers each publishing one message through one client handle: proxima's `Client` over `AmqpClientUpstream` and an incumbent pooled connection, against the same loopback broker.
+Microbench:
+
+| arm (proxima / incumbent) | what both arms time | proxima | incumbent | ratio | date | machine | commit | runs |
+|---|---|---|---|---|---|---|---|---|
+| `amqp_jobs/pool/proxima/1` (`tools/vsx-arms/benches/amqp_jobs.rs:152-154`) / `amqp_jobs/pool/lapin/1` (`tools/vsx-arms/benches/amqp_jobs.rs:155-157`) | 1 basic.publish through one client handle to a loopback broker, no broker ack awaited, wall clock per batch | 6.6080 µs | 9.3604 µs | 0.706 (proxima faster) | 2026-12-04 | i7-9700K 8 cores, Linux 7.3.5-zen1 | 75a16b1baea | 1 |
+| `amqp_jobs/pool/proxima/8` (`tools/vsx-arms/benches/amqp_jobs.rs:152-154`) / `amqp_jobs/pool/lapin/8` (`tools/vsx-arms/benches/amqp_jobs.rs:155-157`) | 8 concurrent basic.publish through one client handle, same broker | 38.322 µs | 20.095 µs | 1.91 (proxima slower) | 2026-12-04 | i7-9700K 8 cores, Linux 7.3.5-zen1 | 75a16b1baea | 1 |
+| `amqp_jobs/pool/proxima/64` (`tools/vsx-arms/benches/amqp_jobs.rs:152-154`) / `amqp_jobs/pool/lapin/64` (`tools/vsx-arms/benches/amqp_jobs.rs:155-157`) | 64 concurrent basic.publish through one client handle, same broker | 301.88 µs | 148.17 µs | 2.04 (proxima slower) | 2026-12-04 | i7-9700K 8 cores, Linux 7.3.5-zen1 | 75a16b1baea | 1 |
+
+The bench file has a lapin arm, one connection with a channel per publisher, which it marks as favoring the incumbent (`tools/vsx-arms/benches/amqp_jobs.rs:6-8`). Proxima is faster at 1 publisher (0.706 times) and slower at 8 (1.91 times) and 64 (2.04 times). Both arms publish without waiting for a broker ack (`tools/vsx-arms/benches/amqp_jobs.rs:8-9`). Every interval is inside 15% of the middle value.
 
 ## Answer table
 
@@ -195,7 +215,7 @@ Criterion output lands in `target/criterion/`.
 
 | missing bench or arm | what closes it |
 |---|---|
-| any lapin arm: connect, declare, publish, consume round trip | a lapin dev-dependency and a bench against `AmqpBroker`; neither exists. proxima's client cannot declare a queue, so the round trip needs the client extended first |
+| a lapin arm for declare and consume | the pool arm only publishes; proxima's client cannot declare a queue, so a round trip needs the client extended first |
 | a broker-side arm: `AmqpBroker` fan-out against a real AMQP broker under one client load | a harness driving both with one client; none exists |
 | broker semantics: persistence, confirms, acks, `headers` exchange, `basic.get`, tx | not implemented (`proxima-amqp/src/lib.rs:53-75`); port the feature, then add the arm |
 | lapin feature list | upstream docs; nothing local |

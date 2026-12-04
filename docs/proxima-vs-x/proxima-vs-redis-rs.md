@@ -152,7 +152,13 @@ assert_eq!(get_reply, RespValue::Null);
 
 Source: `RedisClient` (`proxima-redis/tests/blocking_client_typestate.rs:116-146`). Run: `cargo test -p proxima-redis --features client,listen --test blocking_client_typestate active_subscribe_next_push_unsubscribe_all_round_trips_through_every_state`. It needs no Redis server: the test starts proxima's own broker in process (`spawn_server`, `proxima-redis/tests/blocking_client_typestate.rs:66-96`). It uses the blocking driver, so it shows the typestate and not the async `Client` path.
 
-Microbench: none in the tree yet. A bench must time, on each side, decoding one pushed pub/sub message and returning channel and payload to the caller: proxima's `RedisClient` push path and an incumbent subscriber, on the same push bytes.
+Microbench:
+
+| arm (proxima / incumbent) | what both arms time | proxima | incumbent | ratio | date | machine | commit | runs |
+|---|---|---|---|---|---|---|---|---|
+| `redis_job_subscribe-to-a-channel/proxima` (`proxima-protocols/benches/bench_redis.rs:384-386`; helper `:345-359`) / `redis_job_subscribe-to-a-channel/redis_protocol` (`proxima-protocols/benches/bench_redis.rs:387-389`; helper `:361-375`; crate `redis-protocol`) | decode one pushed pub/sub message (`*3 message news hi`) from the same RESP bytes to an owned (channel, payload) pair; no socket | 139.70 ns | 321.42 ns | 0.435 | 2026-12-04 | i7-9700K 8 cores, Linux 7.3.5-zen1 | 75a16b1baea | 1 |
+
+Parity is asserted before timing: both arms return `(news, hi)` (`proxima-protocols/benches/bench_redis.rs:379-381`). The incumbent arm is the `redis-protocol` codec, not the redis-rs client, and it decodes the full RESP2/RESP3 spec to owned frames. The low-to-high range of both rows is inside 15% of the middle value.
 
 What proxima adds or lacks for this job:
 
@@ -204,7 +210,15 @@ What proxima adds or lacks for this job:
 
 Gap, no snippet. `RedisClientUpstream` keeps one cached authenticated connection, "pool of one" (`proxima-redis/src/client/pipe.rs:30-34`), and a pub/sub or MONITOR stream consumes it so the next call reconnects. `grep -rn -i pool proxima-redis/src` returns only those doc lines (`proxima-redis/src/client/pipe.rs:31,94`, run 2026-12-03). Missing example: N concurrent callers against one `Client`, with a decision on whether a pool is wanted at all.
 
-Microbench: none in the tree yet. A bench must time, on each side, N concurrent callers issuing one command each through one client handle against a loopback Redis: proxima's `Client` over `RedisClientUpstream` and an incumbent pooled client.
+Microbench:
+
+| arm (proxima / incumbent) | what both arms time | proxima | incumbent | ratio | date | machine | commit | runs |
+|---|---|---|---|---|---|---|---|---|
+| `redis_jobs/pool/proxima/1` (`tools/vsx-arms/benches/redis_jobs.rs:74-76`) / `redis_jobs/pool/redis_rs/1` (`tools/vsx-arms/benches/redis_jobs.rs:77-79`) | 1 GET through one client handle against a canned loopback RESP server, wall clock per batch | 38.877 µs | 36.188 µs (range 25.423 to 48.732 µs, wider than ±15%) | 1.07 (proxima slower) | 2026-12-04 | i7-9700K 8 cores, Linux 7.3.5-zen1 | 75a16b1baea | 1 |
+| `redis_jobs/pool/proxima/8` (`tools/vsx-arms/benches/redis_jobs.rs:74-76`) / `redis_jobs/pool/redis_rs/8` (`tools/vsx-arms/benches/redis_jobs.rs:77-79`) | 8 concurrent GETs through one client handle, same server | 203.99 µs | 44.378 µs (range 33.353 to 58.339 µs, wider than ±15%) | 4.60 (proxima slower) | 2026-12-04 | i7-9700K 8 cores, Linux 7.3.5-zen1 | 75a16b1baea | 1 |
+| `redis_jobs/pool/proxima/64` (`tools/vsx-arms/benches/redis_jobs.rs:74-76`) / `redis_jobs/pool/redis_rs/64` (`tools/vsx-arms/benches/redis_jobs.rs:77-79`) | 64 concurrent GETs through one client handle, same server | 1.0094 ms | 95.465 µs | 10.6 (proxima slower) | 2026-12-04 | i7-9700K 8 cores, Linux 7.3.5-zen1 | 75a16b1baea | 1 |
+
+Proxima is slower at every concurrency, and the gap grows from 1.07 times at 1 caller to 10.6 times at 64. The bench file states the design: proxima's `Client` keeps one cached connection and redis-rs shares one `MultiplexedConnection` across tasks, which the file marks as favoring the incumbent (`tools/vsx-arms/benches/redis_jobs.rs:3-6`). Parity is asserted before timing: both arms read `hello` for every call (`tools/vsx-arms/benches/redis_jobs.rs:6-7`). The incumbent here is the real redis-rs client. Rows 1 and 8 of the incumbent have a wide interval, so read the ratio there as direction only.
 
 ## Answer table
 
