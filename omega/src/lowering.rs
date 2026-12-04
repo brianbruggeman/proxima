@@ -2435,6 +2435,36 @@ pub(crate) mod tests {
         }
 
         #[test]
+        fn a_granted_round_axis_lets_the_round_fold_take_the_form_of_its_per_round_reduce() {
+            let minimum = crate::sized::TILED_GEMM_MIN_TOKENS;
+            let facts = Executes::BASE
+                .with(Form::TiledContraction)
+                .with(Form::GroupedContraction)
+                .with(Form::RoundBatchedContraction)
+                .with_contraction(ContractionLimits {
+                    tiled_min_tokens: minimum,
+                    grouped_min_tokens: minimum,
+                });
+            let codec = Codec::every()
+                .find(|codec| !codec.is_quantized_activation())
+                .expect("the codec table holds a weight codec");
+            let tokens = u32::try_from(minimum).expect("the tiled minimum fits a token extent");
+            let mut checked = 0;
+            for source in [
+                gathered_matmul_op(tokens, 4, 8, 256),
+                tiled_gemm_op(tokens, 256, 4),
+            ] {
+                let weight = source.operands()[0].0;
+                let per_round = reading_packed(source, weight, codec);
+                let rolled = round_batched(per_round.clone());
+                let plain = lowered(&per_round, &facts);
+                assert_eq!(lowered(&rolled, &facts), plain);
+                checked += usize::from(plain.is_some());
+            }
+            assert!(checked > 0, "no cell lowered a contraction form: {checked}");
+        }
+
+        #[test]
         fn facts_without_contraction_limits_lower_every_program_rowwise() {
             let mut checked = 0;
             for (name, op, _) in programs() {
