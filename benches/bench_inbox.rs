@@ -29,11 +29,17 @@
     clippy::default_constructed_unit_structs
 )]
 
+use std::future::Future;
+use std::hint::black_box;
+use std::pin::Pin;
+use std::task::{Context, Poll, Waker};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use criterion::{Criterion, Throughput, criterion_group, criterion_main};
+use proxima::pipe::{Exhausted, FanIn, Select, UnpinPipe};
 use proxima::runtime::prime::core::inbox;
+use proxima_core::markers::DropSafe;
 
 const CAPACITY: usize = 1024;
 const ITEMS_PER_TRIAL: usize = 20_000;
@@ -331,6 +337,162 @@ fn bench_mpsc_fanin_32(criterion: &mut Criterion) {
     bench_mpsc_fanin(criterion, 32);
 }
 
+// ---------- wait on several channels at once: proxima FanIn vs flume::Selector ----------
+
+const SELECT_CHANNELS: usize = 4;
+const SELECT_PER_CHANNEL: u64 = 1024;
+
+/// source role for `FanIn`: `In = ()`, each call hands out the next ready
+/// item from one inbox channel; an empty channel whose producers are gone
+/// retires (`Exhausted`), an empty-but-live one pends.
+struct InboxSource {
+    consumer: inbox::Consumer<u64>,
+}
+
+impl DropSafe for InboxSource {}
+
+struct SourceCall(Poll<Result<u64, Exhausted>>);
+
+impl Future for SourceCall {
+    type Output = Result<u64, Exhausted>;
+
+    fn poll(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Self::Output> {
+        self.0
+    }
+}
+
+impl UnpinPipe for InboxSource {
+    type In = ();
+    type Out = u64;
+    type Err = Exhausted;
+
+    fn call(&self, (): ()) -> impl Future<Output = Result<u64, Exhausted>> + Unpin {
+        SourceCall(match self.consumer.try_recv() {
+            Ok(value) => Poll::Ready(Ok(value)),
+            Err(inbox::TryRecvError::Empty) => Poll::Pending,
+            Err(inbox::TryRecvError::Disconnected) => Poll::Ready(Err(Exhausted)),
+        })
+    }
+}
+
+fn select_expected_sum() -> u64 {
+    SELECT_CHANNELS as u64 * (0..SELECT_PER_CHANNEL).sum::<u64>()
+}
+
+fn proxima_fan_in_drain() -> (u64, u64) {
+    let sources: [InboxSource; SELECT_CHANNELS] = core::array::from_fn(|_| {
+        let (producer, consumer) = inbox::channel::<u64>(1, CAPACITY);
+        for index in 0..SELECT_PER_CHANNEL {
+            producer.try_send(index).expect("prefill");
+        }
+        InboxSource { consumer }
+    });
+    let fan_in = FanIn::new(sources, Select::RoundRobin);
+    let mut context = Context::from_waker(Waker::noop());
+    let (mut count, mut sum) = (0u64, 0u64);
+    loop {
+        let mut call = UnpinPipe::call(&fan_in, ());
+        match Pin::new(&mut call).poll(&mut context) {
+            Poll::Ready(Ok(value)) => {
+                count += 1;
+                sum += value;
+            }
+            Poll::Ready(Err(Exhausted)) => return (count, sum),
+            Poll::Pending => {}
+        }
+    }
+}
+
+fn flume_selector_drain() -> (u64, u64) {
+    // senders stay alive for the whole drain: a Selector reports a disconnected
+    // channel as an immediate `Err` arm even while it still holds queued items,
+    // so the drain ends on the message count, not on disconnection.
+    let (senders, receivers): (Vec<flume::Sender<u64>>, Vec<flume::Receiver<u64>>) =
+        (0..SELECT_CHANNELS)
+            .map(|_| {
+                let (sender, receiver) = flume::bounded::<u64>(CAPACITY);
+                for index in 0..SELECT_PER_CHANNEL {
+                    sender.try_send(index).expect("prefill");
+                }
+                (sender, receiver)
+            })
+            .unzip();
+    let (mut count, mut sum) = (0u64, 0u64);
+    // a Selector is consumed by wait(), so one is built per message; that is
+    // flume's own design (flume-0.12.0/examples/select.rs:19-23).
+    while count < SELECT_PER_CHANNEL * SELECT_CHANNELS as u64 {
+        let mut selector = flume::Selector::new();
+        for receiver in &receivers {
+            selector = selector.recv(receiver, |received| received);
+        }
+        let value = selector.wait().expect("senders are alive");
+        count += 1;
+        sum += value;
+    }
+    drop(senders);
+    (count, sum)
+}
+
+// design-favors: incumbent for flume (Selector is flume's multi-channel wait);
+// proxima's FanIn is a poll-scan over sources, no parking. Not the same scope:
+// every channel is pre-filled and ready, so the Selector never parks and the
+// FanIn never pends. Neither arm counts allocations; the Selector allocates per
+// wait by construction.
+fn bench_select_ready_channels(criterion: &mut Criterion) {
+    let expected_count = SELECT_PER_CHANNEL * SELECT_CHANNELS as u64;
+    assert_eq!(proxima_fan_in_drain(), (expected_count, select_expected_sum()));
+    assert_eq!(flume_selector_drain(), (expected_count, select_expected_sum()));
+
+    let mut group = criterion.benchmark_group("select_ready_channels");
+    configure_group(&mut group);
+    group.throughput(Throughput::Elements(expected_count));
+    group.bench_function("proxima_fan_in", |bencher| bencher.iter(proxima_fan_in_drain));
+    group.bench_function("flume_selector", |bencher| bencher.iter(flume_selector_drain));
+    group.finish();
+}
+
+// ---------- try_send into a full channel: Full with the payload intact ----------
+
+const FULL_CAPACITY: usize = 8;
+const FULL_PAYLOAD: u64 = 0xDEAD_BEEF;
+
+fn bench_try_send_full(criterion: &mut Criterion) {
+    let (producer, _consumer) = inbox::channel::<u64>(1, FULL_CAPACITY);
+    for index in 0..FULL_CAPACITY as u64 {
+        producer.try_send(index).expect("fill");
+    }
+    match producer.try_send(FULL_PAYLOAD) {
+        Err(inbox::SendError::Full(payload)) => assert_eq!(payload, FULL_PAYLOAD),
+        other => panic!("expected Full, got {other:?}"),
+    }
+
+    let (sender, _receiver) = flume::bounded::<u64>(FULL_CAPACITY);
+    for index in 0..FULL_CAPACITY as u64 {
+        sender.try_send(index).expect("fill");
+    }
+    match sender.try_send(FULL_PAYLOAD) {
+        Err(flume::TrySendError::Full(payload)) => assert_eq!(payload, FULL_PAYLOAD),
+        other => panic!("expected Full, got {other:?}"),
+    }
+
+    let mut group = criterion.benchmark_group("try_send_full");
+    configure_group(&mut group);
+    group.throughput(Throughput::Elements(1));
+    group.bench_function("proxima_inbox", |bencher| {
+        bencher.iter(|| match producer.try_send(black_box(FULL_PAYLOAD)) {
+            Err(inbox::SendError::Full(payload)) => payload,
+            _ => unreachable!("channel is full"),
+        });
+    });
+    group.bench_function("flume_bounded", |bencher| {
+        bencher.iter(|| match sender.try_send(black_box(FULL_PAYLOAD)) {
+            Err(flume::TrySendError::Full(payload)) => payload,
+            _ => unreachable!("channel is full"),
+        });
+    });
+    group.finish();
+}
+
 criterion_group!(
     benches,
     bench_spsc_throughput,
@@ -338,5 +500,7 @@ criterion_group!(
     bench_mpsc_fanin_8,
     bench_mpsc_fanin_16,
     bench_mpsc_fanin_32,
+    bench_select_ready_channels,
+    bench_try_send_full,
 );
 criterion_main!(benches);

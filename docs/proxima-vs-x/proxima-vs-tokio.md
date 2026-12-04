@@ -240,11 +240,11 @@ Microbench:
 
 | arm (proxima / incumbent) | what both arms time | proxima | incumbent | ratio | date | machine | commit | runs |
 |---|---|---|---|---|---|---|---|---|
-| `proxima` (`benches/bench_inbox.rs:131`) / `tokio_mpsc` (`benches/bench_inbox.rs:197`) `inbox_spsc_throughput`; proxima side is prime's inbox lane, not the `proxima::sync::mpsc` the code blocks show | one producer thread sends 20,000 items (`ITEMS_PER_TRIAL`, `:39`) through a capacity-1024 (`CAPACITY`, `:38`) bounded queue to one consumer. Times a bounded send and receive only; no bench times `proxima::sync::mpsc` against tokio's. | 256.74 µs | 2.5844 ms | 0.10 | 2026-12-03 | i7-9700K 8 cores, Linux 7.3.5-zen1 | 930bb0fcb18 | 30 |
-| `proxima` (`benches/bench_inbox.rs:232`) / `tokio_mpsc` (`benches/bench_inbox.rs:289`) `inbox_mpsc_fanin_4`; same proxima-side note | 4 producer threads into one consumer, capacity 1024. | 170.24 µs | 3.2461 ms | 0.05 | 2026-12-03 | i7-9700K 8 cores, Linux 7.3.5-zen1 | 930bb0fcb18 | 30 |
-| `proxima` (`benches/bench_inbox.rs:232`) / `tokio_mpsc` (`benches/bench_inbox.rs:289`) `inbox_mpsc_fanin_8` | 8 producers into one consumer. | 596.71 µs | 3.1491 ms | 0.19 | 2026-12-03 | i7-9700K 8 cores, Linux 7.3.5-zen1 | 930bb0fcb18 | 30 |
-| `proxima` (`benches/bench_inbox.rs:232`) / `tokio_mpsc` (`benches/bench_inbox.rs:289`) `inbox_mpsc_fanin_16` | 16 producers into one consumer. | 698.22 µs | 3.2146 ms | 0.22 | 2026-12-03 | i7-9700K 8 cores, Linux 7.3.5-zen1 | 930bb0fcb18 | 30 |
-| `proxima` (`benches/bench_inbox.rs:232`) / `tokio_mpsc` (`benches/bench_inbox.rs:289`) `inbox_mpsc_fanin_32` | 32 producers into one consumer. | 2.0989 ms | 3.4950 ms | 0.60 | 2026-12-03 | i7-9700K 8 cores, Linux 7.3.5-zen1 | 930bb0fcb18 | 30 |
+| `proxima` (`benches/bench_inbox.rs:137`) / `tokio_mpsc` (`benches/bench_inbox.rs:203`) `inbox_spsc_throughput`; proxima side is prime's inbox lane, not the `proxima::sync::mpsc` the code blocks show | one producer thread sends 20,000 items (`ITEMS_PER_TRIAL`, `:45`) through a capacity-1024 (`CAPACITY`, `:44`) bounded queue to one consumer. Times a bounded send and receive only; no bench times `proxima::sync::mpsc` against tokio's. | 256.74 µs | 2.5844 ms | 0.10 | 2026-12-03 | i7-9700K 8 cores, Linux 7.3.5-zen1 | 930bb0fcb18 | 30 |
+| `proxima` (`benches/bench_inbox.rs:238`) / `tokio_mpsc` (`benches/bench_inbox.rs:295`) `inbox_mpsc_fanin_4`; same proxima-side note | 4 producer threads into one consumer, capacity 1024. | 170.24 µs | 3.2461 ms | 0.05 | 2026-12-03 | i7-9700K 8 cores, Linux 7.3.5-zen1 | 930bb0fcb18 | 30 |
+| `proxima` (`benches/bench_inbox.rs:238`) / `tokio_mpsc` (`benches/bench_inbox.rs:295`) `inbox_mpsc_fanin_8` | 8 producers into one consumer. | 596.71 µs | 3.1491 ms | 0.19 | 2026-12-03 | i7-9700K 8 cores, Linux 7.3.5-zen1 | 930bb0fcb18 | 30 |
+| `proxima` (`benches/bench_inbox.rs:238`) / `tokio_mpsc` (`benches/bench_inbox.rs:295`) `inbox_mpsc_fanin_16` | 16 producers into one consumer. | 698.22 µs | 3.2146 ms | 0.22 | 2026-12-03 | i7-9700K 8 cores, Linux 7.3.5-zen1 | 930bb0fcb18 | 30 |
+| `proxima` (`benches/bench_inbox.rs:238`) / `tokio_mpsc` (`benches/bench_inbox.rs:295`) `inbox_mpsc_fanin_32` | 32 producers into one consumer. | 2.0989 ms | 3.4950 ms | 0.60 | 2026-12-03 | i7-9700K 8 cores, Linux 7.3.5-zen1 | 930bb0fcb18 | 30 |
 
 ### Timers and timeouts
 
@@ -406,11 +406,11 @@ Reading notes that hold regardless of numbers:
 
 | workload | proxima arm | incumbent arm | proxima | incumbent | ratio (proxima/incumbent) | better | date | machine | commit | runs |
 |---|---|---|---|---|---|---|---|---|---|---|
-| inbox_spsc_throughput | `proxima` (`benches/bench_inbox.rs:131`) | `tokio_mpsc` (`benches/bench_inbox.rs:197`) | 256.74 µs | 2.5844 ms | 0.10 | lower | 2026-12-03 | i7-9700K 8 cores, Linux 7.3.5-zen1 | 930bb0fcb18 | 30 |
-| inbox_mpsc_fanin_4 | `proxima` (`benches/bench_inbox.rs:232`) | `tokio_mpsc` (`benches/bench_inbox.rs:289`) | 170.24 µs | 3.2461 ms | 0.05 | lower | 2026-12-03 | i7-9700K 8 cores, Linux 7.3.5-zen1 | 930bb0fcb18 | 30 |
-| inbox_mpsc_fanin_8 | `proxima` (`benches/bench_inbox.rs:232`) | `tokio_mpsc` (`benches/bench_inbox.rs:289`) | 596.71 µs | 3.1491 ms | 0.19 | lower | 2026-12-03 | i7-9700K 8 cores, Linux 7.3.5-zen1 | 930bb0fcb18 | 30 |
-| inbox_mpsc_fanin_16 | `proxima` (`benches/bench_inbox.rs:232`) | `tokio_mpsc` (`benches/bench_inbox.rs:289`) | 698.22 µs | 3.2146 ms | 0.22 | lower | 2026-12-03 | i7-9700K 8 cores, Linux 7.3.5-zen1 | 930bb0fcb18 | 30 |
-| inbox_mpsc_fanin_32 | `proxima` (`benches/bench_inbox.rs:232`) | `tokio_mpsc` (`benches/bench_inbox.rs:289`) | 2.0989 ms | 3.4950 ms | 0.60 | lower | 2026-12-03 | i7-9700K 8 cores, Linux 7.3.5-zen1 | 930bb0fcb18 | 30 |
+| inbox_spsc_throughput | `proxima` (`benches/bench_inbox.rs:137`) | `tokio_mpsc` (`benches/bench_inbox.rs:203`) | 256.74 µs | 2.5844 ms | 0.10 | lower | 2026-12-03 | i7-9700K 8 cores, Linux 7.3.5-zen1 | 930bb0fcb18 | 30 |
+| inbox_mpsc_fanin_4 | `proxima` (`benches/bench_inbox.rs:238`) | `tokio_mpsc` (`benches/bench_inbox.rs:295`) | 170.24 µs | 3.2461 ms | 0.05 | lower | 2026-12-03 | i7-9700K 8 cores, Linux 7.3.5-zen1 | 930bb0fcb18 | 30 |
+| inbox_mpsc_fanin_8 | `proxima` (`benches/bench_inbox.rs:238`) | `tokio_mpsc` (`benches/bench_inbox.rs:295`) | 596.71 µs | 3.1491 ms | 0.19 | lower | 2026-12-03 | i7-9700K 8 cores, Linux 7.3.5-zen1 | 930bb0fcb18 | 30 |
+| inbox_mpsc_fanin_16 | `proxima` (`benches/bench_inbox.rs:238`) | `tokio_mpsc` (`benches/bench_inbox.rs:295`) | 698.22 µs | 3.2146 ms | 0.22 | lower | 2026-12-03 | i7-9700K 8 cores, Linux 7.3.5-zen1 | 930bb0fcb18 | 30 |
+| inbox_mpsc_fanin_32 | `proxima` (`benches/bench_inbox.rs:238`) | `tokio_mpsc` (`benches/bench_inbox.rs:295`) | 2.0989 ms | 3.4950 ms | 0.60 | lower | 2026-12-03 | i7-9700K 8 cores, Linux 7.3.5-zen1 | 930bb0fcb18 | 30 |
 | timer_register_throughput | `proxima` (`benches/bench_timer.rs:77`) | `tokio_time` (`benches/bench_timer.rs:90`) | 46.947 µs | 324.02 µs | 0.14 | lower | 2026-12-03 | i7-9700K 8 cores, Linux 7.3.5-zen1 | 930bb0fcb18 | 30 |
 | timer_drain_throughput | `proxima` (`benches/bench_timer.rs:132`) | `tokio_time_joinall` (`benches/bench_timer.rs:152`) | 25.907 µs | 131.07 ms | <0.01 | lower | 2026-12-03 | i7-9700K 8 cores, Linux 7.3.5-zen1 | 930bb0fcb18 | 30 |
 | reactor_wake_latency | `proxima` (`benches/bench_reactor.rs:102`) | `tokio_unix` (`benches/bench_reactor.rs:124`) | 1.2110 µs | 2.1074 µs | 0.57 | lower | 2026-12-03 | i7-9700K 8 cores, Linux 7.3.5-zen1 | 930bb0fcb18 | 30 |
