@@ -75,6 +75,26 @@ pub enum TensorError {
     #[error("output {0} does not name a node in the program")]
     UnknownOutput(NodeId),
 
+    #[error("node {node} reads a {found:?} slot where {expected:?} is required")]
+    FormatMismatch {
+        node: NodeId,
+        expected: DType,
+        found: DType,
+    },
+
+    #[error("node {node} has no slot to read")]
+    SlotMissing { node: NodeId },
+
+    #[error("input {input} element {index} is byte {byte}, which is neither 0 nor 1")]
+    InvalidBoolByte {
+        input: alloc::string::String,
+        index: usize,
+        byte: u8,
+    },
+
+    #[error("node {node} cannot store a value that {dtype:?} does not represent")]
+    NotRepresentable { node: NodeId, dtype: DType },
+
     #[error("expected {expected} input operands but got {found}")]
     InputCountMismatch { expected: usize, found: usize },
 
