@@ -59,6 +59,8 @@ Source: `AmqpClientUpstream` (`proxima-amqp/src/client/pipe.rs:60-66`). The `# l
 
 The blocking driver, `AmqpClient` (`proxima-amqp/src/client/blocking.rs:25`), has `publish` (`proxima-amqp/src/client/blocking.rs:48`) and `consume` (`proxima-amqp/src/client/blocking.rs:65`) over any `Read + Write` stream. No compiled file calls either: `grep -rn -E 'AmqpClient::' --include='*.rs' .` returns only a doc-comment link (`proxima-amqp/src/client/blocking.rs:13`, run 2026-12-03). Missing example: `AmqpClient::publish` over a scripted stream, as the memcached blocking driver has.
 
+Microbench: none in the tree yet. A bench must time, on each side, building one basic.publish (method frame, content header frame, body frame) and writing the bytes: proxima's `AmqpClientUpstream` encode path and an incumbent encoder given the same exchange, routing key and body. The existing amqp benches only decode.
+
 What proxima adds or lacks for this job:
 
 - Adds: one call shape for every protocol; only the DSN method and the NUL-delimited body convention are AMQP-specific.
@@ -68,6 +70,8 @@ What proxima adds or lacks for this job:
 ### Receive messages
 
 Gap, no snippet through the front door. The `Client` has a `CONSUME` verb, whose reply streams each delivery's body as one chunk on `Response.stream` (`proxima-amqp/src/client/pipe.rs:13-14`), and `exchange` dispatches it (`proxima-amqp/src/client/pipe.rs:82`). No compiled file sends it: `grep -rn -E 'call\("(CONSUME|FETCH|METADATA)"' --include='*.rs' .` returns 0 lines (run 2026-12-03). The nearest compiled thing is a sans-IO test that feeds scripted bytes into `ClientSession` and reads back `ConsumeOk` and `Delivery` steps, with no transport (`consume_ok_and_delivery_round_trip`, `proxima-amqp/src/client/session.rs:487`). Missing example: `Client::builder().amqp(dsn)`, `call("CONSUME", ..)` against the example's own listener, reading `Response.stream`.
+
+Microbench: none in the tree yet. A bench must time, on each side, decoding one basic.deliver method frame, its content header and its body into a message the caller can read: proxima's frame envelope plus caller loop and an incumbent decoder, on the same three frames. The existing amqp benches decode a connection.close-ok method frame, a body frame and a heartbeat, not basic.deliver.
 
 ### Serve the protocol
 
@@ -113,6 +117,17 @@ assert_eq!(recorded[0].body, b"hello-amqp");
 
 Source: `recorded` (`examples/protocol_fleet.rs:366-375`). Run: the `protocol_fleet` command above; this listener and the publish in the previous job are one round trip. The in-tree `AmqpBroker` (`proxima-amqp/src/lib.rs:30-34`) is the other server shape; it is mounted through `AmqpAnyProtocol` (`proxima-amqp/src/lib.rs:35-37`); this section shows the handler form only.
 
+Microbench:
+
+| arm (proxima / incumbent) | what both arms time | proxima | incumbent | ratio | date | machine | commit | runs |
+|---|---|---|---|---|---|---|---|---|
+| `amqp_real/proxima_method` (`proxima-protocols/benches/bench_amqp.rs:223`) / `amqp_real/amq_protocol_method` (`proxima-protocols/benches/bench_amqp.rs:229`; crate `amq-protocol` 7.2.3) | decode one method frame (connection.close-ok); frame envelope only, no socket | 5.3915 ns | 32.713 ns | 0.16 | 2026-12-04 | i7-9700K 8 cores, Linux 7.3.5-zen1 | 930bb0fcb18 | 100 |
+| `amqp_real/proxima_body` (`proxima-protocols/benches/bench_amqp.rs:236`) / `amqp_real/amq_protocol_body` (`proxima-protocols/benches/bench_amqp.rs:242`; crate `amq-protocol` 7.2.3) | decode one body frame; no socket | 5.2202 ns | 26.691 ns | 0.20 | 2026-12-04 | i7-9700K 8 cores, Linux 7.3.5-zen1 | 930bb0fcb18 | 100 |
+| `amqp_real/proxima_heartbeat` (`proxima-protocols/benches/bench_amqp.rs:249`) / `amqp_real/amq_protocol_heartbeat` (`proxima-protocols/benches/bench_amqp.rs:255`; crate `amq-protocol` 7.2.3) | decode one heartbeat frame; no socket | 5.2223 ns | 18.176 ns | 0.29 | 2026-12-04 | i7-9700K 8 cores, Linux 7.3.5-zen1 | 930bb0fcb18 | 100 |
+| `amqp_workload_classify_method/proxima` (`proxima-protocols/benches/bench_amqp.rs:320`) / `amqp_workload_classify_method/amq_protocol` (`proxima-protocols/benches/bench_amqp.rs:326`; crate `amq-protocol` 7.2.3) | decode one method frame and return its class id; both arms assert the same class before timing | 2.2761 ns | 32.391 ns | 0.07 | 2026-12-04 | i7-9700K 8 cores, Linux 7.3.5-zen1 | 930bb0fcb18 | 100 |
+
+Named part of the job: the listener decodes the frames a client sends. The frames are connection.close-ok (method), a body frame and a heartbeat, not basic.publish. The incumbent arm is `amq-protocol` 7.2.3, a wire crate that the bench file says lapin uses (`proxima-protocols/benches/bench_amqp.rs:210-213`); lapin itself is not benched. The method and body rows are scope-mismatched by the bench's own comment (`proxima-protocols/benches/bench_amqp.rs:211-216`): amq-protocol parses method arguments into typed values and proxima leaves them as borrowed slices.
+
 What proxima adds or lacks for this job:
 
 - Adds: a server at all, with direct, fanout and topic exchanges (`proxima-amqp/src/broker.rs:46-50`).
@@ -122,6 +137,8 @@ What proxima adds or lacks for this job:
 ### Connection pool and channels
 
 Gap, no snippet. `AmqpClientUpstream` keeps one cached, already-handshaken connection, "pool of one", and a `CONSUME` takes it for the life of the returned stream (`proxima-amqp/src/client/pipe.rs:37-43`). The session has one fixed channel (`proxima-amqp/src/client/session.rs:33-36`). `grep -rn -i pool proxima-amqp/src` returns only that doc line (`proxima-amqp/src/client/pipe.rs:39`, run 2026-12-03). Missing example: N concurrent publishers against one `Client`, with a decision on whether a pool and multiple channels are wanted at all.
+
+Microbench: none in the tree yet. A bench must time, on each side, N concurrent callers each publishing one message through one client handle: proxima's `Client` over `AmqpClientUpstream` and an incumbent pooled connection, against the same loopback broker.
 
 ## Answer table
 
@@ -142,19 +159,19 @@ Gap, no snippet. `AmqpClientUpstream` keeps one cached, already-handshaken conne
 
 ## Measured
 
-Fresh-run table. Every value cell reads `rerun pending` until the separate bench-rerun ticket fills it from a run at a known commit, with date, machine and commit hash; no number from an earlier run is carried on this page. Time rows, criterion interval midpoint; lower is better. `B` is `proxima-protocols/benches/bench_amqp.rs`.
+Fresh-run table. Every number comes from one run at commit `930bb0fcb18` on `i7-9700K 8 cores, Linux 7.3.5-zen1`, dated in each row; no number from an earlier run is carried on this page. Time rows, criterion interval midpoint; lower is better. `B` is `proxima-protocols/benches/bench_amqp.rs`.
 
 The incumbent arm is one of two kinds, named per row. `amq_protocol` is the crate `amq-protocol` 7.2.3, `amq_protocol::frame::parse_frame` (`B:210-263`). `parity` is a hand-rolled parser written in the same file (`ParityFrame`, `B:33`), not an incumbent. The `amq_protocol` arm parses method arguments into typed values while proxima leaves them as borrowed slices, so the bench file calls it scope-mismatched (`B:211-216`). The classify row asserts both arms return the same class id before timing (`B:318`).
 
 | arm (proxima / incumbent) | proxima | incumbent | ratio | better | date | machine | commit | runs |
 |---|---|---|---|---|---|---|---|---|
-| `amqp_method/proxima` (`B:147`) / `amqp_method/parity` (`B:153`; hand-rolled parser) | rerun pending | rerun pending | rerun pending | lower | rerun pending | rerun pending | rerun pending | rerun pending |
-| `amqp_body/proxima` (`B:167`) / `amqp_body/parity` (`B:177`; hand-rolled parser) | rerun pending | rerun pending | rerun pending | lower | rerun pending | rerun pending | rerun pending | rerun pending |
-| `amqp_heartbeat/proxima` (`B:195`) / `amqp_heartbeat/parity` (`B:201`; hand-rolled parser) | rerun pending | rerun pending | rerun pending | lower | rerun pending | rerun pending | rerun pending | rerun pending |
-| `amqp_real/proxima_method` (`B:223`) / `amqp_real/amq_protocol_method` (`B:229`; crate `amq-protocol` 7.2.3) | rerun pending | rerun pending | rerun pending | lower | rerun pending | rerun pending | rerun pending | rerun pending |
-| `amqp_real/proxima_body` (`B:236`) / `amqp_real/amq_protocol_body` (`B:242`; crate `amq-protocol` 7.2.3) | rerun pending | rerun pending | rerun pending | lower | rerun pending | rerun pending | rerun pending | rerun pending |
-| `amqp_real/proxima_heartbeat` (`B:249`) / `amqp_real/amq_protocol_heartbeat` (`B:255`; crate `amq-protocol` 7.2.3) | rerun pending | rerun pending | rerun pending | lower | rerun pending | rerun pending | rerun pending | rerun pending |
-| `amqp_workload_classify_method/proxima` (`B:320`) / `amqp_workload_classify_method/amq_protocol` (`B:326`; crate `amq-protocol` 7.2.3) | rerun pending | rerun pending | rerun pending | lower | rerun pending | rerun pending | rerun pending | rerun pending |
+| `amqp_method/proxima` (`B:147`) / `amqp_method/parity` (`B:153`; hand-rolled parser) | 5.3727 ns | 2.8948 ns | 1.86 | lower | 2026-12-04 | i7-9700K 8 cores, Linux 7.3.5-zen1 | 930bb0fcb18 | 100 |
+| `amqp_body/proxima` (`B:167`) / `amqp_body/parity` (`B:177`; hand-rolled parser) | 1.4563 ns | 1.4514 ns | 1.00 | lower | 2026-12-04 | i7-9700K 8 cores, Linux 7.3.5-zen1 | 930bb0fcb18 | 100 |
+| `amqp_heartbeat/proxima` (`B:195`) / `amqp_heartbeat/parity` (`B:201`; hand-rolled parser) | 5.1977 ns | 2.2841 ns | 2.28 | lower | 2026-12-04 | i7-9700K 8 cores, Linux 7.3.5-zen1 | 930bb0fcb18 | 100 |
+| `amqp_real/proxima_method` (`B:223`) / `amqp_real/amq_protocol_method` (`B:229`; crate `amq-protocol` 7.2.3) | 5.3915 ns | 32.713 ns | 0.16 | lower | 2026-12-04 | i7-9700K 8 cores, Linux 7.3.5-zen1 | 930bb0fcb18 | 100 |
+| `amqp_real/proxima_body` (`B:236`) / `amqp_real/amq_protocol_body` (`B:242`; crate `amq-protocol` 7.2.3) | 5.2202 ns | 26.691 ns | 0.20 | lower | 2026-12-04 | i7-9700K 8 cores, Linux 7.3.5-zen1 | 930bb0fcb18 | 100 |
+| `amqp_real/proxima_heartbeat` (`B:249`) / `amqp_real/amq_protocol_heartbeat` (`B:255`; crate `amq-protocol` 7.2.3) | 5.2223 ns | 18.176 ns | 0.29 | lower | 2026-12-04 | i7-9700K 8 cores, Linux 7.3.5-zen1 | 930bb0fcb18 | 100 |
+| `amqp_workload_classify_method/proxima` (`B:320`) / `amqp_workload_classify_method/amq_protocol` (`B:326`; crate `amq-protocol` 7.2.3) | 2.2761 ns | 32.391 ns | 0.07 | lower | 2026-12-04 | i7-9700K 8 cores, Linux 7.3.5-zen1 | 930bb0fcb18 | 100 |
 
 7 rows.
 
