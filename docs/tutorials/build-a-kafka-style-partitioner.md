@@ -89,7 +89,7 @@ that reads the record, or something that only ever sees a control value
 derived from it — a key, an index, a count. proxima's source code states the
 difference as a lint, verbatim, in the doc comment above the trait that
 chooses which ready source a merge takes next
-(`proxima-primitives/src/pipe/fan_in.rs:88–90`):
+(`proxima-primitives/src/pipe/fan_in.rs:92–94`):
 
 > The line, and it is readable straight off the signature: **if the item
 > passes through it, it is a pipe; if it only answers a control question and
@@ -160,14 +160,14 @@ family: N sources merged into one item stream"
 `FanIn` **is** a pipe — in the source form (§1: `In = ()`, it produces
 without consuming). Concretely it implements two of the sibling traits
 mentioned in §1: `Pipe` and `UnpinPipe`
-(`proxima-primitives/src/pipe/fan_in.rs:272–284` and `:286–298`):
+(`proxima-primitives/src/pipe/fan_in.rs:340–353` and `:355–368`):
 
 ```rust
 // real source, quoted verbatim, the elided body given a real placeholder:
 // the actual body returns `FanInCall { fan: self }`, a private struct that
 // polls `self.sources`/`self.live`/`self.cursor` — all private fields this
 // excerpt has no access to from outside fan_in.rs, so the real algorithm
-// cannot be reproduced here (see `fan_in.rs:171-220` for it in full). What
+// cannot be reproduced here (see `fan_in.rs:232-284` for it in full). What
 // this DOES prove, genuinely compiled against the real, foreign `FanIn`:
 // the signature and trait bounds shown are exactly right.
 impl<S, Strategy, const N: usize> Pipe for FanIn<S, Strategy, N>
@@ -180,12 +180,12 @@ where
     type Err = Exhausted;
 
     fn call(&self, (): ()) -> impl Future<Output = Result<Self::Out, Exhausted>> {
-        async move { todo!("see fan_in.rs:171-220 for the real FanInCall body") }
+        async move { todo!("see fan_in.rs:232-284 for the real FanInCall body") }
     }
 }
 ```
 
-`Exhausted` (`fan_in.rs:65–67`) is the merge's termination signal — a source
+`Exhausted` (`fan_in.rs:65–71`) is the merge's termination signal — a source
 that will never produce again resolves it instead of a second
 `Poll<Option<_>>` protocol next to `Pipe`. Every merged source has to
 implement `UnpinPipe`, not the plain `Pipe` from §1 — `UnpinPipe` is the
@@ -203,12 +203,12 @@ Because `FanIn` implements `Pipe`, a `FanIn` can itself be one of the sources
 inside a *bigger* `FanIn` — a merge of merges, e.g. per-broker partition
 merges rolled up into a per-consumer merge — with no adapter type, proven by
 a real test: `fan_in_nests_inside_a_bigger_fan_in`
-(`fan_in.rs:577–596`).
+(`fan_in.rs:874–896`).
 
 This claim — "`FanIn` is a pipe" — is not asserted only in prose. It is
 checked by the compiler on every build, in a test-only module whose whole
 job is to fail to *compile* the moment it stops being true
-(`proxima-primitives/src/pipe/mod.rs:297–334`, `mod algebra_claims`):
+(`proxima-primitives/src/pipe/mod.rs:323–371`, `mod algebra_claims`):
 
 ```rust
 // real source, quoted verbatim: `super::` (only resolves inside
@@ -233,13 +233,13 @@ where
 
 `FanIn`, `FanInStrategy`, `Select`, and `Exhausted` are all public:
 `proxima_primitives::pipe::{FanIn, FanInStrategy, Select, Exhausted}`
-(re-exported at `proxima-primitives/src/pipe/mod.rs:202`).
+(re-exported at `proxima-primitives/src/pipe/mod.rs:222`).
 
 ## 4. Which partition wins is a strategy: `FanInStrategy` and `Select`
 
 A merge can find more than one source ready in the same scan. *Which* one it
 takes is answered by a separate seam, `FanInStrategy`
-(`fan_in.rs:93–99`):
+(`fan_in.rs:97–103`):
 
 ```rust
 pub trait FanInStrategy {
@@ -274,12 +274,12 @@ priority order — put the sources in the order you want them preferred, and
 notice there is deliberately no separate `Priority` variant: `Fifo` over an
 ordered array already *is* priority order, and a `Priority` arm "would be a
 second name for a choice you already made when you built the array"
-(`fan_in.rs:76–78`). `FanIn::new` takes the sources and the strategy
-together, always both (`fan_in.rs:143`):
+(`fan_in.rs:80–82`). `FanIn::new` takes the sources and the strategy
+together, always both (`fan_in.rs:188`):
 
 ```rust
 // `FanIn` redeclared locally, mirroring the real fields verbatim
-// (`fan_in.rs:131-137`): its real fields are private, and Rust forbids an
+// (`fan_in.rs:171-178`): its real fields are private, and Rust forbids an
 // inherent impl for a foreign type (E0116) regardless, so this constructor
 // can never be added to the REAL `proxima::FanIn` from outside its crate no
 // matter how the excerpt is wrapped. Guarded in the awk transform's
@@ -404,7 +404,7 @@ both arms received the one request, independently processed: fan-out proven
 
 `FanOut` and `FanPolicy` are public:
 `proxima_primitives::pipe::{FanOut, FanPolicy, AllOrNothing, BestEffort, IgnoreErrors}`
-(`proxima-primitives/src/pipe/mod.rs:247`).
+(`proxima-primitives/src/pipe/mod.rs:273`).
 
 ## 6. The ack policy is a strategy: `FanPolicy`
 
@@ -414,7 +414,7 @@ it is a strategy under §1's rule for an even stronger reason than
 `FanInStrategy`: it never runs at all as a function over data. It is a
 marker trait carrying two `const`s, so the failure reaction folds away at
 compile time — no runtime branch on the hot path
-(`proxima-primitives/src/pipe/fanout.rs:26–39`):
+(`proxima-primitives/src/pipe/fanout.rs:28–41`):
 
 ```rust
 pub trait FanPolicy: Send + Sync + 'static {
@@ -518,7 +518,7 @@ impl Pipe for PartitionKey {
 ```
 
 (`Record` is the record type every strategy in this section stays blind to,
-`main.rs:161–164`. `fnv1a` is a small dependency-free hash defined in the same file,
+`main.rs:161–165`. `fnv1a` is a small dependency-free hash defined in the same file,
 `main.rs:184–191` — a real fleet would use the same hash on every producer,
 the way Kafka's own default uses murmur2, so the mapping agrees everywhere.)
 
@@ -786,9 +786,9 @@ The payoff — every piece of the vocabulary you started with, classified:
 
 | your vocabulary | proxima classification | primitive | cite |
 |---|---|---|---|
-| consumer-group partition merge (pull from N assigned partitions) | pipe (`Pipe`/`UnpinPipe`) | `FanIn<S, Strategy, N>` | `fan_in.rs:131,272,286` |
-| fair partition consumption (no partition starves) | strategy | `Select::RoundRobin` | `fan_in.rs:106–108,119` |
-| static priority / ordered preference | strategy | `Select::Fifo` / `Select::Lifo` | `fan_in.rs:109–113,120–121` |
+| consumer-group partition merge (pull from N assigned partitions) | pipe (`Pipe`/`UnpinPipe`) | `FanIn<S, Strategy, N>` | `fan_in.rs:171,340,355` |
+| fair partition consumption (no partition starves) | strategy | `Select::RoundRobin` | `fan_in.rs:110–112,123` |
+| static priority / ordered preference | strategy | `Select::Fifo` / `Select::Lifo` | `fan_in.rs:113–117,124–125` |
 | custom assignor (e.g. cooperative-sticky) | strategy, open trait | your `impl FanInStrategy` (e.g. `StickyThen`) | `fan_in.rs:780–789` |
 | replication to every in-sync replica / mirroring | pipe (`Pipe`/`SendPipe`) | `FanOut<S, Policy>` | `fanout.rs:75,140,189` |
 | `acks=all` / `acks=1` / fire-and-forget | strategy, open trait, compile-time | `FanPolicy` (`AllOrNothing`/`BestEffort`/`IgnoreErrors`) | `fanout.rs:32–67` |
