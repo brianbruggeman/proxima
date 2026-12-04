@@ -75,7 +75,7 @@ fn wire_console_and_file_telemetry(
 process find it automatically (`proxima-telemetry/src/export.rs:292-305`).
 A counter is the direct-instrument fast path — one `AtomicU64::fetch_add`
 per call, no ring, no allocation (`proxima-telemetry/src/recorder/
-mod.rs:1553`):
+mod.rs:1600–1602`):
 
 ```rust
 fn bump_counter(requests_total: &proxima::telemetry::metric::Counter) {
