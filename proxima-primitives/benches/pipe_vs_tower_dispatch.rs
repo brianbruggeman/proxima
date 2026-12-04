@@ -65,8 +65,11 @@ use criterion::{
 };
 use proxima_core::ProximaError;
 use proxima_core::time::timeout;
+use proxima_macros::piped;
 use proxima_primitives::pipe::capabilities::{Clock, Retryable};
-use proxima_primitives::pipe::rate_limit::{KeyExtractor, RateLimit, RateLimitCaps, TokenBucketConfig};
+use proxima_primitives::pipe::rate_limit::{
+    KeyExtractor, RateLimit, RateLimitCaps, TokenBucketConfig,
+};
 use proxima_primitives::pipe::resilience::{Backoff, Jitter, Retry, RetryController};
 use proxima_primitives::pipe::retry_rules::RetryRules;
 use proxima_primitives::pipe::{AllOrNothing, FanOut, Pipe, PipeExt, Request, Response, SendPipe};
@@ -556,20 +559,13 @@ fn tower_retry() -> impl Service<u64, Response = u32, Error = &'static str> {
 
 const RATE_ADMIT: u64 = 8;
 
-#[derive(Clone)]
-struct Backend;
+// the default 100k-key table allocates ~262k slots per limiter and the bench
+// rebuilds one per round, which made setup dwarf the timed requests.
+const LIMITER_MAX_KEYS: usize = 16;
 
-impl SendPipe for Backend {
-    type In = Request<Bytes>;
-    type Out = Response<Bytes>;
-    type Err = ProximaError;
-
-    fn call(
-        &self,
-        _request: Request<Bytes>,
-    ) -> impl Future<Output = Result<Response<Bytes>, ProximaError>> + Send {
-        ready(Ok(Response::ok("ok")))
-    }
+#[piped(send, name = Backend)]
+async fn respond_ok(_request: Request<Bytes>) -> Result<Response<Bytes>, ProximaError> {
+    Ok(Response::ok("ok"))
 }
 
 fn get_request() -> Request<Bytes> {
@@ -588,7 +584,10 @@ fn proxima_limiter() -> RateLimit<Backend, KeyExtractor, NoopClock> {
             refill_per_sec: 0,
         },
         KeyExtractor::ConstantKey("global".into()),
-        RateLimitCaps::default(),
+        RateLimitCaps {
+            max_keys: LIMITER_MAX_KEYS,
+            ..RateLimitCaps::default()
+        },
         NoopClock,
     )
 }
@@ -788,7 +787,10 @@ fn assert_job_arms_agree(runtime: &Runtime) {
 
     let winning_attempt = RETRY_FAILURES + 1;
     let proxima_retried = runtime.block_on(async { proxima_retry().call(probe).await.ok() });
-    assert_eq!(proxima_retried.map(|out| out.attempt), Some(winning_attempt));
+    assert_eq!(
+        proxima_retried.map(|out| out.attempt),
+        Some(winning_attempt)
+    );
     assert_eq!(proxima_retried.and_then(|out| out.status), None);
     let tower_retried = runtime.block_on(async {
         let mut service = tower_retry();
@@ -812,14 +814,21 @@ fn assert_job_arms_agree(runtime: &Runtime) {
 fn assert_filter_fanout_agree(runtime: &Runtime) {
     let proxima_counters = new_counters();
     let pipe = proxima_filter_fanout(&proxima_counters);
-    let proxima_results: Vec<bool> =
-        runtime.block_on(async { collect_ok(&pipe, 0..4).await });
+    let proxima_results: Vec<bool> = runtime.block_on(async { collect_ok(&pipe, 0..4).await });
     let tower_counters = new_counters();
     let mut service = tower_filter_fanout(&tower_counters);
     let tower_results: Vec<bool> = runtime.block_on(async {
         let mut results = Vec::new();
         for input in 0..4_u64 {
-            results.push(service.ready().await.expect("ready").call(input).await.is_ok());
+            results.push(
+                service
+                    .ready()
+                    .await
+                    .expect("ready")
+                    .call(input)
+                    .await
+                    .is_ok(),
+            );
         }
         results
     });
