@@ -628,3 +628,17 @@ fn max_pool_of_an_unsqueezed_input_takes_each_window_maximum() -> TestResult {
     assert_matches_and_control(&actual, &[2.0, 3.0, 6.0, 9.0], &[1, 1, 2, 2]);
     Ok(())
 }
+
+/// The column means are [2,4,6]; their sum with themselves is [4,8,12].
+#[test]
+fn sum_of_two_keepdims_means_adds_columnwise() -> TestResult {
+    let nodes = vec![
+        mean_over("x", "m", &[0]),
+        node("Sum", &["m", "m"], "y", vec![]),
+    ];
+
+    let actual = run(nodes, vec![columns()])?;
+
+    assert_matches_and_control(&actual, &[4.0, 8.0, 12.0], &[3]);
+    Ok(())
+}

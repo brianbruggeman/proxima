@@ -1324,7 +1324,7 @@ fn require_same_source(
     let Some(other) = mismatched else {
         return Ok(());
     };
-    Err(unsupported(
+    Err(extra::reject(
         node,
         format!(
             "flattened operands of shape {:?} and {:?} merge different real axes: no affine read covers both",
@@ -1401,7 +1401,7 @@ fn flattened_read(
         .collect();
     let out_shape = joined_shape(node, &shaped)?;
     if out_shape != flattened.shape {
-        return Err(unsupported(
+        return Err(extra::reject(
             node,
             format!(
                 "operands broadcast to {out_shape:?}, not the flattened operand's shape {:?}: the merged axes have no affine read",
@@ -1420,14 +1420,6 @@ fn flattened_read(
         view: None,
         flatten_source: flattened.flatten_source.clone(),
     })
-}
-
-fn unsupported(node: &NodeProto<'_>, reason: String) -> LowerError {
-    LowerError::UnsupportedShape {
-        name: node.name.to_string(),
-        op_type: node.op_type.to_string(),
-        reason,
-    }
 }
 
 fn layout_view(covered: &[usize], out_rank: usize) -> Option<Vec<Option<u16>>> {
@@ -1500,12 +1492,6 @@ fn physical_read(node: &NodeProto<'_>, operands: &[&Value]) -> Result<PhysicalRe
     }
 }
 
-fn bind_layout(values: &mut BTreeMap<String, Value>, node: &NodeProto<'_>, value: Value) {
-    if let Some(output_name) = node.output.first() {
-        values.insert((*output_name).to_string(), value);
-    }
-}
-
 fn plain_value(node: NodeId, shape: Vec<u64>) -> Value {
     Value {
         node,
@@ -1531,7 +1517,7 @@ fn lower_pointwise(
         .map(|(value, pattern)| (value.node, IndexMap::Affine(pattern.clone())))
         .collect();
     let id = build_elementwise(program, body, operands);
-    bind_layout(values, node, read.output(id));
+    extra::bind_value(values, node, read.output(id));
     Ok(())
 }
 
@@ -1574,7 +1560,7 @@ fn refuse_flattened(node: &NodeProto<'_>, value: &Value) -> Result<(), LowerErro
     let Some((real_shape, _)) = &value.flatten_source else {
         return Ok(());
     };
-    Err(unsupported(
+    Err(extra::reject(
         node,
         format!(
             "a flattened operand of shape {:?} (real shape {real_shape:?}) cannot be read at its logical rank: the merged axes have no affine read",
@@ -1780,7 +1766,7 @@ fn lower_sigmoid(
     let input = lookup(values, node, 0)?.clone();
     let read = physical_read(node, &[&input])?;
     let id = extra::sigmoid_of(program, input.node, &read.patterns[0]);
-    bind_layout(values, node, read.output(id));
+    extra::bind_value(values, node, read.output(id));
     Ok(())
 }
 
@@ -2558,7 +2544,7 @@ fn transpose_flattened(
 ) -> Result<(), LowerError> {
     let (real_shape, split) = input.flatten_source.clone().unwrap_or_default();
     if perm != [1, 0] {
-        return Err(unsupported(
+        return Err(extra::reject(
             node,
             format!(
                 "perm {perm:?} of a flattened operand of shape {:?} (real shape {real_shape:?}) has no affine read",
@@ -2591,7 +2577,7 @@ fn transpose_flattened(
         view: None,
         flatten_source: Some((swapped, rank - split)),
     };
-    bind_layout(values, node, layout);
+    extra::bind_value(values, node, layout);
     Ok(())
 }
 
@@ -2717,7 +2703,7 @@ fn lower_gather(
     let covered = gather_covered(axis, data.shape.len(), &indices);
     let id = gather_op(program, node, &data, &indices, (axis, &covered))?;
     let output = gathered_value(id, &data, &indices, (axis, &covered));
-    bind_layout(values, node, output);
+    extra::bind_value(values, node, output);
     Ok(())
 }
 
@@ -2783,14 +2769,14 @@ fn folded_gather_inputs(
     })?;
     let reason = "Gather over a lower-time constant array requires lower-time-constant indices too";
     let indices = folded_array(fold, gather_input(node, 1)?)
-        .ok_or_else(|| unsupported(node, reason.to_string()))?;
+        .ok_or_else(|| extra::reject(node, reason.to_string()))?;
     Ok((data, indices))
 }
 
 fn gather_axis(node: &NodeProto<'_>, data_rank: usize) -> Result<usize, LowerError> {
     if data_rank == 0 {
         let reason = "Gather requires data of rank >= 1".to_string();
-        return Err(unsupported(node, reason));
+        return Err(extra::reject(node, reason));
     }
     let axis = attr_int(node, "axis").unwrap_or(0);
     let normalized = if axis < 0 {
@@ -2800,7 +2786,7 @@ fn gather_axis(node: &NodeProto<'_>, data_rank: usize) -> Result<usize, LowerErr
     };
     if normalized < 0 || normalized as usize >= data_rank {
         let reason = format!("Gather axis {axis} is out of range for data rank {data_rank}");
-        return Err(unsupported(node, reason));
+        return Err(extra::reject(node, reason));
     }
     Ok(normalized as usize)
 }
@@ -3835,7 +3821,7 @@ fn lower_pow(
     let exponent = pow_exponent(fold, node)?;
     let read = physical_read(node, &[&base])?;
     let id = pow_node(program, node, &read, base.node, exponent)?;
-    bind_layout(values, node, read.output(id));
+    extra::bind_value(values, node, read.output(id));
     Ok(())
 }
 
@@ -3852,9 +3838,9 @@ fn pow_node(
         let operands = alloc::vec![(base, IndexMap::Affine(read.patterns[0].clone()))];
         Ok(build_elementwise(program, ScalarOp::SquareRoot, operands))
     } else if exponent == (exponent as i64) as ConstantLiteral && (0.0..=64.0).contains(&exponent) {
-        integer_power(program, node, read, base, exponent as u32)
+        pow_by_count(program, node, read, base, exponent as u32)
     } else {
-        Ok(exp_of_scaled_log(program, read, base, exponent))
+        Ok(pow_by_logarithm(program, read, base, exponent))
     }
 }
 
@@ -3869,16 +3855,16 @@ fn pow_exponent(fold: &FoldState, node: &NodeProto<'_>) -> Result<ConstantLitera
             index: 1,
         })?;
     constant_scalar_value(name, &fold.initializer_data, &fold.constant_values).ok_or_else(|| {
-        unsupported(
+        extra::reject(
             node,
             "Pow lowering requires a lower-time-constant exponent".to_string(),
         )
     })
 }
 
-/// `base^count` as `count - 1` multiplies over the physical read; a zero
-/// count is [`broadcast_materialize`] of a scalar one over the physical extents.
-fn integer_power(
+/// `base^count`; a zero count is [`broadcast_materialize`] of a scalar one
+/// over the physical extents, any other count is [`extra::integer_power`].
+fn pow_by_count(
     program: &mut Vec<Op>,
     node: &NodeProto<'_>,
     read: &PhysicalRead,
@@ -3889,45 +3875,20 @@ fn integer_power(
         let one = plain_value(constant_scalar(program, 1.0), Vec::new());
         return broadcast_materialize(program, node, &one, &read.extents);
     }
-    let pattern = read.patterns[0].clone();
-    Ok((1..count).fold(base, |accumulator, _| {
-        let operands = alloc::vec![
-            (accumulator, IndexMap::Affine(pattern.clone())),
-            (base, IndexMap::Affine(pattern.clone()))
-        ];
-        build_elementwise(program, ScalarOp::Multiply, operands)
-    }))
+    Ok(extra::integer_power(program, base, count, read.iter_rank()))
 }
 
 /// `exp(exponent * ln(base))`, valid for a strictly positive `base` only.
-fn exp_of_scaled_log(
+fn pow_by_logarithm(
     program: &mut Vec<Op>,
     read: &PhysicalRead,
     base: NodeId,
     exponent: ConstantLiteral,
 ) -> NodeId {
-    let pattern = read.patterns[0].clone();
-    let logarithm = build_elementwise(
-        program,
-        ScalarOp::Logarithm,
-        alloc::vec![(base, IndexMap::Affine(pattern.clone()))],
-    );
-    let scaled = scale_by(program, read, logarithm, exponent);
-    let operands = alloc::vec![(scaled, IndexMap::Affine(pattern))];
-    build_elementwise(program, ScalarOp::Exponential, operands)
-}
-
-fn scale_by(
-    program: &mut Vec<Op>,
-    read: &PhysicalRead,
-    source: NodeId,
-    factor: ConstantLiteral,
-) -> NodeId {
-    let factor_node = constant_scalar(program, factor);
-    let scalar = IndexMap::Affine(scalar_broadcast_pattern(read.iter_rank()));
-    let pattern = IndexMap::Affine(read.patterns[0].clone());
-    let operands = alloc::vec![(source, pattern), (factor_node, scalar)];
-    build_elementwise(program, ScalarOp::Multiply, operands)
+    let rank = read.iter_rank();
+    let logarithm = extra::pointwise(program, ScalarOp::Logarithm, base, rank);
+    let scaled = extra::pointwise_constant(program, ScalarOp::Multiply, logarithm, exponent, rank);
+    extra::pointwise(program, ScalarOp::Exponential, scaled, rank)
 }
 
 /// `Cast(to)`: every backend this crate's evaluator ships carries every
@@ -4559,7 +4520,7 @@ fn reshape_source(
     }
     let reason = "Reshape of a value carrying a virtual (Unsqueeze-inserted) axis view must not merge or split any of its real axes -- only inserting/dropping size-1 axes composes with the existing view";
     let copy = drop_real_unit_axes(program, &input, out_shape)
-        .ok_or_else(|| unsupported(node, reason.to_string()))?;
+        .ok_or_else(|| extra::reject(node, reason.to_string()))?;
     let view = copy.view.clone();
     Ok((copy, view))
 }

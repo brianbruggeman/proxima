@@ -34,8 +34,9 @@ use proxima_tensor::{
 
 use super::{
     FoldState, LowerError, PoolPlan, Value, WindowSpec, attr_float, attr_int, attr_ints, attr_str,
-    binary_value, bind_output, broadcast_shapes, build_elementwise, build_reduce, constant_scalar,
-    identity_pattern, lookup, operand_pattern, optional_input, pad_axis, plan_pool,
+    bind_output, broadcast_shapes, build_elementwise, build_reduce, constant_scalar,
+    PhysicalRead, identity_pattern, lookup, operand_pattern, optional_input, pad_axis, physical_read,
+    plan_pool,
     resolve_constant_array, scalar_broadcast_pattern, single_term_axis, window_axis,
     window_materialize,
 };
@@ -45,7 +46,7 @@ const GELU_CUBIC_COEFFICIENT: f32 = 0.044_715;
 const SQRT_TWO_OVER_PI: f32 = FRAC_2_SQRT_PI * FRAC_1_SQRT_2;
 const DEFAULT_EPSILON: f32 = 1e-5;
 
-fn reject(node: &NodeProto<'_>, reason: String) -> LowerError {
+pub(super) fn reject(node: &NodeProto<'_>, reason: String) -> LowerError {
     LowerError::UnsupportedShape {
         name: node.name.to_string(),
         op_type: node.op_type.to_string(),
@@ -53,14 +54,7 @@ fn reject(node: &NodeProto<'_>, reason: String) -> LowerError {
     }
 }
 
-fn real_rank(value: &Value) -> usize {
-    value
-        .view
-        .as_ref()
-        .map_or(value.shape.len(), |view| view.iter().flatten().count())
-}
-
-fn bind_value(
+pub(super) fn bind_value(
     values: &mut alloc::collections::BTreeMap<String, Value>,
     node: &NodeProto<'_>,
     value: Value,
@@ -70,7 +64,7 @@ fn bind_value(
     }
 }
 
-fn pointwise(program: &mut Vec<Op>, body: ScalarOp, source: NodeId, rank: usize) -> NodeId {
+pub(super) fn pointwise(program: &mut Vec<Op>, body: ScalarOp, source: NodeId, rank: usize) -> NodeId {
     pointwise_over(program, body, source, &identity_pattern(rank))
 }
 
@@ -98,7 +92,7 @@ fn pointwise_pair(
     build_elementwise(program, body, operands)
 }
 
-fn pointwise_constant(
+pub(super) fn pointwise_constant(
     program: &mut Vec<Op>,
     body: ScalarOp,
     source: NodeId,
@@ -295,7 +289,8 @@ pub(super) fn lower_gelu(
     node: &NodeProto<'_>,
 ) -> Result<(), LowerError> {
     let input = lookup(values, node, 0)?.clone();
-    let rank = real_rank(&input);
+    let read = physical_read(node, &[&input])?;
+    let rank = read.iter_rank();
     let gate = match attr_str(node, "approximate").unwrap_or(b"none") {
         b"none" | b"" => erf_gate(program, input.node, rank),
         b"tanh" => tanh_gate(program, input.node, rank),
@@ -520,24 +515,6 @@ fn finite_alpha(
     ))
 }
 
-fn bind_pointwise(
-    values: &mut alloc::collections::BTreeMap<String, Value>,
-    node: &NodeProto<'_>,
-    input: Value,
-    result: NodeId,
-) {
-    bind_value(
-        values,
-        node,
-        Value {
-            node: result,
-            shape: input.shape,
-            view: input.view,
-            flatten_source: None,
-        },
-    );
-}
-
 fn pointwise_select(
     program: &mut Vec<Op>,
     condition: NodeId,
@@ -594,9 +571,10 @@ pub(super) fn lower_abs(
     node: &NodeProto<'_>,
 ) -> Result<(), LowerError> {
     let input = lookup(values, node, 0)?.clone();
-    let rank = real_rank(&input);
+    let read = physical_read(node, &[&input])?;
+    let rank = read.iter_rank();
     let result = absolute_of(program, input.node, rank);
-    bind_pointwise(values, node, input, result);
+    bind_value(values, node, read.output(result));
     Ok(())
 }
 
@@ -615,14 +593,15 @@ pub(super) fn lower_celu(
         ));
     }
     let input = lookup(values, node, 0)?.clone();
-    let rank = real_rank(&input);
+    let read = physical_read(node, &[&input])?;
+    let rank = read.iter_rank();
     let positive = pointwise_constant(program, ScalarOp::Maximum, input.node, 0.0, rank);
     let divided = pointwise_constant(program, ScalarOp::Divide, input.node, alpha, rank);
     let shifted = exponential_minus_one(program, divided, rank);
     let scaled = pointwise_constant(program, ScalarOp::Multiply, shifted, alpha, rank);
     let negative = pointwise_constant(program, ScalarOp::Minimum, scaled, 0.0, rank);
     let result = pointwise_pair(program, ScalarOp::Add, positive, negative, rank);
-    bind_pointwise(values, node, input, result);
+    bind_value(values, node, read.output(result));
     Ok(())
 }
 
@@ -634,12 +613,13 @@ pub(super) fn lower_elu(
 ) -> Result<(), LowerError> {
     let alpha = finite_alpha(node, "alpha", 1.0)?;
     let input = lookup(values, node, 0)?.clone();
-    let rank = real_rank(&input);
+    let read = physical_read(node, &[&input])?;
+    let rank = read.iter_rank();
     let gate = positive_gate(program, input.node, rank);
     let shifted = exponential_minus_one(program, input.node, rank);
     let negative = pointwise_constant(program, ScalarOp::Multiply, shifted, alpha, rank);
     let result = pointwise_select(program, gate, input.node, negative, rank);
-    bind_pointwise(values, node, input, result);
+    bind_value(values, node, read.output(result));
     Ok(())
 }
 
@@ -652,9 +632,10 @@ pub(super) fn lower_hard_sigmoid(
     let alpha = finite_alpha(node, "alpha", 0.2)?;
     let beta = finite_alpha(node, "beta", 0.5)?;
     let input = lookup(values, node, 0)?.clone();
-    let rank = real_rank(&input);
+    let read = physical_read(node, &[&input])?;
+    let rank = read.iter_rank();
     let result = hard_sigmoid_of(program, input.node, alpha, beta, rank);
-    bind_pointwise(values, node, input, result);
+    bind_value(values, node, read.output(result));
     Ok(())
 }
 
@@ -665,10 +646,11 @@ pub(super) fn lower_hard_swish(
     node: &NodeProto<'_>,
 ) -> Result<(), LowerError> {
     let input = lookup(values, node, 0)?.clone();
-    let rank = real_rank(&input);
+    let read = physical_read(node, &[&input])?;
+    let rank = read.iter_rank();
     let gate = hard_sigmoid_of(program, input.node, 1.0 / 6.0, 0.5, rank);
     let result = pointwise_pair(program, ScalarOp::Multiply, input.node, gate, rank);
-    bind_pointwise(values, node, input, result);
+    bind_value(values, node, read.output(result));
     Ok(())
 }
 
@@ -680,11 +662,12 @@ pub(super) fn lower_leaky_relu(
 ) -> Result<(), LowerError> {
     let alpha = finite_alpha(node, "alpha", 0.01)?;
     let input = lookup(values, node, 0)?.clone();
-    let rank = real_rank(&input);
+    let read = physical_read(node, &[&input])?;
+    let rank = read.iter_rank();
     let gate = positive_gate(program, input.node, rank);
     let negative = pointwise_constant(program, ScalarOp::Multiply, input.node, alpha, rank);
     let result = pointwise_select(program, gate, input.node, negative, rank);
-    bind_pointwise(values, node, input, result);
+    bind_value(values, node, read.output(result));
     Ok(())
 }
 
@@ -695,11 +678,12 @@ pub(super) fn lower_mish(
     node: &NodeProto<'_>,
 ) -> Result<(), LowerError> {
     let input = lookup(values, node, 0)?.clone();
-    let rank = real_rank(&input);
+    let read = physical_read(node, &[&input])?;
+    let rank = read.iter_rank();
     let softplus = softplus_of(program, input.node, rank);
     let gate = pointwise(program, ScalarOp::Tanh, softplus, rank);
     let result = pointwise_pair(program, ScalarOp::Multiply, input.node, gate, rank);
-    bind_pointwise(values, node, input, result);
+    bind_value(values, node, read.output(result));
     Ok(())
 }
 
@@ -711,11 +695,12 @@ pub(super) fn lower_swish(
 ) -> Result<(), LowerError> {
     let alpha = finite_alpha(node, "alpha", 1.0)?;
     let input = lookup(values, node, 0)?.clone();
-    let rank = real_rank(&input);
+    let read = physical_read(node, &[&input])?;
+    let rank = read.iter_rank();
     let scaled = pointwise_constant(program, ScalarOp::Multiply, input.node, alpha, rank);
     let gate = sigmoid_of(program, scaled, &identity_pattern(rank));
     let result = pointwise_pair(program, ScalarOp::Multiply, input.node, gate, rank);
-    bind_pointwise(values, node, input, result);
+    bind_value(values, node, read.output(result));
     Ok(())
 }
 
@@ -740,19 +725,14 @@ pub(super) fn lower_swiglu(
             ),
         ));
     }
-    if gate.view.is_some() || linear.view.is_some() {
-        return Err(reject(
-            node,
-            "SwiGLU of a value carrying a virtual (Unsqueeze-inserted) axis view is not lowered"
-                .to_string(),
-        ));
-    }
-    let rank = gate.shape.len();
+    let read = physical_read(node, &[&gate, &linear])?;
+    let rank = read.iter_rank();
+    require_identity_reads(node, &read)?;
     let scaled = pointwise_constant(program, ScalarOp::Multiply, gate.node, alpha, rank);
     let sigmoid = sigmoid_of(program, scaled, &identity_pattern(rank));
     let swish = pointwise_pair(program, ScalarOp::Multiply, gate.node, sigmoid, rank);
     let result = pointwise_pair(program, ScalarOp::Multiply, swish, linear.node, rank);
-    bind_pointwise(values, node, gate, result);
+    bind_value(values, node, read.output(result));
     Ok(())
 }
 
@@ -768,13 +748,14 @@ pub(super) fn lower_selu(
     let alpha = finite_alpha(node, "alpha", 1.673_263_2)?;
     let gamma = finite_alpha(node, "gamma", 1.050_701)?;
     let input = lookup(values, node, 0)?.clone();
-    let rank = real_rank(&input);
+    let read = physical_read(node, &[&input])?;
+    let rank = read.iter_rank();
     let gate = positive_gate(program, input.node, rank);
     let shifted = exponential_minus_one(program, input.node, rank);
     let negative = pointwise_constant(program, ScalarOp::Multiply, shifted, alpha, rank);
     let selected = pointwise_select(program, gate, input.node, negative, rank);
     let result = pointwise_constant(program, ScalarOp::Multiply, selected, gamma, rank);
-    bind_pointwise(values, node, input, result);
+    bind_value(values, node, read.output(result));
     Ok(())
 }
 
@@ -791,9 +772,10 @@ pub(super) fn lower_softplus(
     node: &NodeProto<'_>,
 ) -> Result<(), LowerError> {
     let input = lookup(values, node, 0)?.clone();
-    let rank = real_rank(&input);
+    let read = physical_read(node, &[&input])?;
+    let rank = read.iter_rank();
     let result = softplus_of(program, input.node, rank);
-    bind_pointwise(values, node, input, result);
+    bind_value(values, node, read.output(result));
     Ok(())
 }
 
@@ -804,11 +786,12 @@ pub(super) fn lower_softsign(
     node: &NodeProto<'_>,
 ) -> Result<(), LowerError> {
     let input = lookup(values, node, 0)?.clone();
-    let rank = real_rank(&input);
+    let read = physical_read(node, &[&input])?;
+    let rank = read.iter_rank();
     let magnitude = absolute_of(program, input.node, rank);
     let denominator = pointwise_constant(program, ScalarOp::Add, magnitude, 1.0, rank);
     let result = pointwise_pair(program, ScalarOp::Divide, input.node, denominator, rank);
-    bind_pointwise(values, node, input, result);
+    bind_value(values, node, read.output(result));
     Ok(())
 }
 
@@ -836,10 +819,11 @@ pub(super) fn lower_thresholded_relu(
 ) -> Result<(), LowerError> {
     let alpha = finite_alpha(node, "alpha", 1.0)?;
     let input = lookup(values, node, 0)?.clone();
-    let rank = real_rank(&input);
+    let read = physical_read(node, &[&input])?;
+    let rank = read.iter_rank();
     let gate = pointwise_constant(program, ScalarOp::Greater, input.node, alpha, rank);
     let result = pointwise_select_or_zero(program, gate, input.node, rank);
-    bind_pointwise(values, node, input, result);
+    bind_value(values, node, read.output(result));
     Ok(())
 }
 
@@ -854,7 +838,8 @@ pub(super) fn lower_shrink(
     let lambd = finite_alpha(node, "lambd", 0.5)?;
     let bias = finite_alpha(node, "bias", 0.0)?;
     let input = lookup(values, node, 0)?.clone();
-    let rank = real_rank(&input);
+    let read = physical_read(node, &[&input])?;
+    let rank = read.iter_rank();
     let above = pointwise_constant(program, ScalarOp::Greater, input.node, lambd, rank);
     let lowered = pointwise_constant(program, ScalarOp::Add, input.node, -bias, rank);
     let upper = pointwise_select_or_zero(program, above, lowered, rank);
@@ -862,7 +847,7 @@ pub(super) fn lower_shrink(
     let below = pointwise_constant(program, ScalarOp::Greater, negated, lambd, rank);
     let raised = pointwise_constant(program, ScalarOp::Add, input.node, bias, rank);
     let result = pointwise_select(program, below, raised, upper, rank);
-    bind_pointwise(values, node, input, result);
+    bind_value(values, node, read.output(result));
     Ok(())
 }
 
@@ -883,7 +868,8 @@ pub(super) fn lower_prelu(
                 .to_string(),
         ));
     }
-    let rank = input.shape.len();
+    let read = physical_read(node, &[&input])?;
+    let rank = read.iter_rank();
     let gate = positive_gate(program, input.node, rank);
     let negative = apply_parameter(
         program,
@@ -894,7 +880,7 @@ pub(super) fn lower_prelu(
         &input.shape,
     )?;
     let result = pointwise_select(program, gate, input.node, negative, rank);
-    bind_pointwise(values, node, input, result);
+    bind_value(values, node, read.output(result));
     Ok(())
 }
 
@@ -958,7 +944,8 @@ pub(super) fn lower_clip(
     node: &NodeProto<'_>,
 ) -> Result<(), LowerError> {
     let input = lookup(values, node, 0)?.clone();
-    let rank = real_rank(&input);
+    let read = physical_read(node, &[&input])?;
+    let rank = read.iter_rank();
     let lower = clip_bound(program, values, node, 1, "min")?;
     let upper = clip_bound(program, values, node, 2, "max")?;
     let mut result = input.node;
@@ -968,7 +955,7 @@ pub(super) fn lower_clip(
     if let Some(bound) = upper {
         result = clamp_by(program, ScalarOp::Minimum, result, bound, rank);
     }
-    bind_pointwise(values, node, input, result);
+    bind_value(values, node, read.output(result));
     Ok(())
 }
 
@@ -1253,10 +1240,37 @@ fn variadic_operands(
         .collect()
 }
 
-/// Left fold of `body` over the inputs with numpy multidirectional
-/// broadcast: each step is [`binary_value`], the pair [`super::lower_binary`]
-/// builds, over the running total and the next operand. One input is
-/// returned as is.
+fn add_read(
+    program: &mut Vec<Op>,
+    body: ScalarOp,
+    inputs: &[&Value],
+    read: &PhysicalRead,
+) -> NodeId {
+    let operands = inputs
+        .iter()
+        .zip(&read.patterns)
+        .map(|(value, pattern)| (value.node, IndexMap::Affine(pattern.clone())))
+        .collect();
+    build_elementwise(program, body, operands)
+}
+
+fn require_identity_reads(node: &NodeProto<'_>, read: &PhysicalRead) -> Result<(), LowerError> {
+    let identity = identity_pattern(read.iter_rank());
+    if read.patterns.iter().all(|pattern| *pattern == identity) {
+        return Ok(());
+    }
+    Err(reject(
+        node,
+        alloc::format!(
+            "operands of shape {:?} lay their real axes out differently: no shared read",
+            read.shape
+        ),
+    ))
+}
+
+/// The left fold behind [`lower_variadic`] and [`lower_mean`]: a left fold of
+/// `body`, each step reading the running total and the next
+/// operand through [`physical_read`]. One input is returned as is.
 fn broadcast_fold(
     program: &mut Vec<Op>,
     values: &alloc::collections::BTreeMap<String, Value>,
@@ -1268,7 +1282,9 @@ fn broadcast_fold(
         .next()
         .ok_or_else(|| reject(node, "no inputs".to_string()))?;
     for next in operands {
-        total = binary_value(program, node, body, &total, &next)?;
+        let read = physical_read(node, &[&total, &next])?;
+        let id = add_read(program, body, &[&total, &next], &read);
+        total = read.output(id);
     }
     Ok(total)
 }
@@ -1514,13 +1530,13 @@ pub(super) fn lower_global_max_pool(
 
 const MAX_NORM_ORDER: u32 = 64;
 
-fn integer_power(program: &mut Vec<Op>, source: NodeId, order: u32, rank: usize) -> NodeId {
+pub(super) fn integer_power(program: &mut Vec<Op>, source: NodeId, order: u32, rank: usize) -> NodeId {
     (1..order).fold(source, |accumulator, _| {
         pointwise_pair(program, ScalarOp::Multiply, accumulator, source, rank)
     })
 }
 
-fn root_of(program: &mut Vec<Op>, source: NodeId, order: u32, rank: usize) -> NodeId {
+pub(super) fn root_of(program: &mut Vec<Op>, source: NodeId, order: u32, rank: usize) -> NodeId {
     match order {
         1 => source,
         2 => pointwise(program, ScalarOp::SquareRoot, source, rank),
