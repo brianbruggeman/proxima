@@ -3,8 +3,8 @@
 //! Measures per-step latency of one real training step -- forward, backward,
 //! and one Adam update for every parameter -- on the same `784-128-10` MLP,
 //! batch 32, real MNIST digits `proxima-autograd/tests/real_mnist_training.rs`
-//! trains, against the PyTorch incumbent recorded in ROW 157
-//! (`proxima-onnx/scripts/torch_reference/train_bench.py --threads 1`).
+//! trains, against the PyTorch incumbent ROW 157 recorded (its python harness
+//! is gone; now `tools/torch-arm/benches/torch_jobs.rs`, id `torch_jobs/train_step`).
 //!
 //! `train-step-bench`, default-off: presence-guarded on
 //! `~/.cache/burn-dataset/mnist`, clean skip (prints and returns) when
