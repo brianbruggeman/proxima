@@ -21,6 +21,8 @@
 //! label in its description below.
 
 use std::net::SocketAddr;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -201,7 +203,186 @@ fn post_json(criterion: &mut Criterion) {
     group.finish();
 }
 
+struct TlsFixture {
+    addr: SocketAddr,
+    accepted: Arc<AtomicUsize>,
+    ca_pem: Vec<u8>,
+    ca_path: std::path::PathBuf,
+    _directory: tempfile::TempDir,
+}
+
+/// A real CA plus a "localhost" leaf signed by it, the shape
+/// `proxima-tls/src/connector.rs` `generate_ca_and_leaf` uses for its own
+/// trust tests. Returns (ca pem, leaf pem, leaf key pem).
+fn generate_ca_and_leaf() -> (Vec<u8>, Vec<u8>, Vec<u8>) {
+    use rcgen::{
+        BasicConstraints, CertificateParams, DistinguishedName, DnType, ExtendedKeyUsagePurpose,
+        IsCa, Issuer, KeyPair, KeyUsagePurpose,
+    };
+    let name = |common: &str| {
+        let mut distinguished = DistinguishedName::new();
+        distinguished.push(DnType::CommonName, common);
+        distinguished
+    };
+    let mut ca_params = CertificateParams::new(Vec::<String>::new()).expect("CA parameters");
+    ca_params.distinguished_name = name("reqwest-jobs bench root CA");
+    ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+    ca_params.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
+    let ca_key = KeyPair::generate().expect("CA key");
+    let ca_certificate = ca_params.self_signed(&ca_key).expect("self-sign CA");
+    let issuer = Issuer::new(ca_params, ca_key);
+    let mut leaf_params =
+        CertificateParams::new(vec!["localhost".to_string()]).expect("leaf parameters");
+    leaf_params.distinguished_name = name("localhost");
+    leaf_params.key_usages = vec![KeyUsagePurpose::DigitalSignature];
+    leaf_params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
+    let leaf_key = KeyPair::generate().expect("leaf key");
+    let leaf = leaf_params.signed_by(&leaf_key, &issuer).expect("sign leaf");
+    (
+        ca_certificate.pem().into_bytes(),
+        leaf.pem().into_bytes(),
+        leaf_key.serialize_pem().into_bytes(),
+    )
+}
+
+const TLS_REPLY_BODY: &[u8] = b"hello over tls";
+
+/// https server, one request per connection (`connection: close`), counting
+/// accepted TCP connections so each arm can prove it handshook every time.
+fn spawn_tls_server(runtime: &tokio::runtime::Runtime) -> TlsFixture {
+    let (ca_pem, leaf_pem, key_pem) = generate_ca_and_leaf();
+    let acceptor =
+        proxima::tls::build_acceptor(&proxima::tls::TlsConfig::pem(leaf_pem, key_pem)).expect("acceptor");
+    let (listener, addr) = runtime.block_on(bind_loopback());
+    let accepted = Arc::new(AtomicUsize::new(0));
+    let counter = Arc::clone(&accepted);
+    runtime.spawn(async move {
+        while let Ok((socket, _)) = listener.accept().await {
+            counter.fetch_add(1, Ordering::SeqCst);
+            let _ = socket.set_nodelay(true);
+            let acceptor = acceptor.clone();
+            tokio::spawn(async move {
+                let Ok(mut stream) = acceptor.accept(socket).await else {
+                    return;
+                };
+                if read_request(&mut stream).await.is_some() {
+                    let reply = format!(
+                        "HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                        TLS_REPLY_BODY.len()
+                    );
+                    let _ = stream.write_all(reply.as_bytes()).await;
+                    let _ = stream.write_all(TLS_REPLY_BODY).await;
+                }
+                let _ = stream.shutdown().await;
+            });
+        }
+    });
+    let directory = tempfile::tempdir().expect("tempdir");
+    let ca_path = directory.path().join("bench-root-ca.pem");
+    std::fs::write(&ca_path, &ca_pem).expect("write CA pem");
+    TlsFixture { addr, accepted, ca_pem, ca_path, _directory: directory }
+}
+
+fn proxima_tls_client(fixture: &TlsFixture) -> proxima::Client {
+    let config = proxima::tls::TlsClientConfig::layered()
+        .with_root_source(proxima::tls::RootSource::CustomOnly)
+        .with_ca_bundle_paths(vec![fixture.ca_path.clone()])
+        .build_for_client()
+        .expect("TLS client config");
+    proxima::Client::builder()
+        .https(format!("https://localhost:{}", fixture.addr.port()))
+        .tls_client(config)
+        .expect("attach TLS client config")
+        .build()
+        .expect("proxima client")
+}
+
+fn reqwest_tls_client(fixture: &TlsFixture) -> reqwest::Client {
+    let root = reqwest::Certificate::from_pem(&fixture.ca_pem).expect("CA certificate");
+    reqwest::Client::builder()
+        .tls_certs_only([root])
+        .no_proxy()
+        .build()
+        .expect("reqwest tls client")
+}
+
+async fn proxima_tls_get(client: &proxima::Client) -> (u16, Bytes) {
+    let response = client.get("/").send().await.expect("proxima https get");
+    (response.status(), response.bytes().await.expect("body"))
+}
+
+async fn reqwest_tls_get(client: &reqwest::Client, url: &str) -> (u16, Bytes) {
+    let response = client.get(url).send().await.expect("reqwest https get");
+    (response.status().as_u16(), response.bytes().await.expect("body"))
+}
+
+fn assert_tls_parity(label: &str, outcome: (u16, Bytes)) {
+    assert_eq!(outcome.0, 200, "{label}: status");
+    assert_eq!(outcome.1.as_ref(), TLS_REPLY_BODY, "{label}: body bytes");
+}
+
+/// One https GET against a server whose certificate chains to a generated CA
+/// trusted only through the client's custom-root setting. Two scenarios, both
+/// handshake included (the server closes after each reply):
+///   - `fresh_client_first_get`: build the client (loads the root) and send the
+///     first request, as the page's "first https request";
+///   - `redial_get`: client already built, every request redials and handshakes.
+///
+/// design-favors: neutral. Neither side's home turf is a cold handshake; it is
+/// the job the page names. The reqwest arm uses `tls_certs_only`
+/// (`reqwest-0.13.5/src/async_impl/client.rs:1902`); proxima uses
+/// `RootSource::CustomOnly` (`proxima-tls/src/imp.rs:32-39`).
+fn tls_roots(criterion: &mut Criterion) {
+    let runtime = build_runtime();
+    let fixture = spawn_tls_server(&runtime);
+    let url = format!("https://localhost:{}/", fixture.addr.port());
+
+    let before = fixture.accepted.load(Ordering::SeqCst);
+    runtime.block_on(async {
+        assert_tls_parity("proxima", proxima_tls_get(&proxima_tls_client(&fixture)).await);
+        assert_tls_parity(
+            "reqwest",
+            reqwest_tls_get(&reqwest_tls_client(&fixture), &url).await,
+        );
+        let proxima_redial = proxima_tls_client(&fixture);
+        let reqwest_redial = reqwest_tls_client(&fixture);
+        for _ in 0..2 {
+            assert_tls_parity("proxima redial", proxima_tls_get(&proxima_redial).await);
+            assert_tls_parity("reqwest redial", reqwest_tls_get(&reqwest_redial, &url).await);
+        }
+    });
+    assert_eq!(
+        fixture.accepted.load(Ordering::SeqCst) - before,
+        2 + 2 * 2,
+        "every request must have performed its own TCP+TLS connection"
+    );
+
+    let mut group = criterion.benchmark_group("reqwest_jobs_tls_roots");
+    group.measurement_time(Duration::from_secs(5));
+    group.throughput(Throughput::Elements(1));
+    group.bench_function(BenchmarkId::new("fresh_client_first_get", "proxima"), |bencher| {
+        bencher.to_async(&runtime).iter(|| async {
+            proxima_tls_get(&proxima_tls_client(&fixture)).await
+        });
+    });
+    group.bench_function(BenchmarkId::new("fresh_client_first_get", "reqwest"), |bencher| {
+        bencher.to_async(&runtime).iter(|| async {
+            reqwest_tls_get(&reqwest_tls_client(&fixture), &url).await
+        });
+    });
+    let proxima_client = proxima_tls_client(&fixture);
+    let reqwest_client = reqwest_tls_client(&fixture);
+    group.bench_function(BenchmarkId::new("redial_get", "proxima"), |bencher| {
+        bencher.to_async(&runtime).iter(|| proxima_tls_get(&proxima_client));
+    });
+    group.bench_function(BenchmarkId::new("redial_get", "reqwest"), |bencher| {
+        bencher
+            .to_async(&runtime)
+            .iter(|| reqwest_tls_get(&reqwest_client, &url));
+    });
+    group.finish();
+}
 
 
-criterion_group!(benches, post_json);
+criterion_group!(benches, post_json, tls_roots);
 criterion_main!(benches);
