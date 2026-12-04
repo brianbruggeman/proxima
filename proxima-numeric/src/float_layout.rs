@@ -454,23 +454,14 @@ impl FloatLayout {
 /// because the scalar codec instantiates itself once per row at compile time
 /// ([`crate::float_layout_codec`]): `named_layout_table!(callback!(prefix...))` expands to
 /// `callback! { prefix... [ (NAME, "spelling"), ... ] }`, so a new named format is one row here and
-/// both [`NAMED_LAYOUTS`] and the codec's instantiations follow.
+/// both [`NAMED_LAYOUTS`] and the codec's instantiations follow. Floats come first, then integers:
+/// a new float row goes before the integer rows and a new integer row after them, so no float's
+/// position (and so no [`HARDWARE`] index) moves.
 macro_rules! named_layout_table {
     ($callback:ident ! ( $($prefix:tt)* )) => {
         $callback! {
             $($prefix)*
             [
-                (INT8, "int8"),
-                (UINT8, "uint8"),
-                (INT16, "int16"),
-                (UINT16, "uint16"),
-                (INT32, "int32"),
-                (UINT32, "uint32"),
-                (INT64, "int64"),
-                (UINT64, "uint64"),
-                (INT128, "int128"),
-                (UINT128, "uint128"),
-                (SIGN_MAGNITUDE_INT8, "sign_magnitude_int8"),
                 (BF32, "float32"),
                 (F64, "float64"),
                 (F16, "float16"),
@@ -484,6 +475,18 @@ macro_rules! named_layout_table {
                 (E2M3, "e2m3"),
                 (E2M2, "e2m2"),
                 (E2M1, "e2m1"),
+                (F8_E8M0, "float8_e8m0"),
+                (INT8, "int8"),
+                (UINT8, "uint8"),
+                (INT16, "int16"),
+                (UINT16, "uint16"),
+                (INT32, "int32"),
+                (UINT32, "uint32"),
+                (INT64, "int64"),
+                (UINT64, "uint64"),
+                (INT128, "int128"),
+                (UINT128, "uint128"),
+                (SIGN_MAGNITUDE_INT8, "sign_magnitude_int8"),
                 (UINT1, "uint1"),
                 (UINT2, "uint2"),
                 (UINT3, "uint3"),
@@ -491,7 +494,6 @@ macro_rules! named_layout_table {
                 (UINT5, "uint5"),
                 (UINT6, "uint6"),
                 (INT4, "int4"),
-                (F8_E8M0, "float8_e8m0"),
             ]
         }
     };
@@ -501,7 +503,7 @@ pub(crate) use named_layout_table;
 
 macro_rules! named_layouts_array {
     ([$(($name:ident, $text:literal)),* $(,)?]) => {
-        /// Every layout with a spelling. One table serves serde for both [`FloatLayout`] and
+        /// Every layout with a spelling, floats first and then integers. One table serves serde for both [`FloatLayout`] and
         /// [`crate::DType`], so a new named format is one row in `named_layout_table!` and nothing
         /// else.
         pub const NAMED_LAYOUTS: [(FloatLayout, &str); [$($text),*].len()] =
@@ -552,7 +554,8 @@ const fn hardware_table() -> [FloatLayout; HARDWARE_COUNT] {
 }
 
 /// The hardware layouts, in `NAMED_LAYOUTS` order: the rows a device scalar type can equal field
-/// by field.
+/// by field. Floats come first, then integers; no integer layout is a hardware row today, so a
+/// dialect's spelling table marks any integer row `None` and its index never follows a float's.
 pub const HARDWARE: [FloatLayout; HARDWARE_COUNT] = hardware_table();
 
 #[cfg(test)]
@@ -601,6 +604,49 @@ mod tests {
         *state ^= *state >> 7;
         *state ^= *state << 17;
         *state
+    }
+
+    #[test]
+    fn named_layouts_list_every_exponent_row_before_every_integer() {
+        let first_integer = NAMED_LAYOUTS
+            .iter()
+            .position(|(layout, _)| !layout.is_float())
+            .expect("the table has integer rows");
+        let last_exponent_row = NAMED_LAYOUTS
+            .iter()
+            .rposition(|(layout, _)| layout.is_float())
+            .expect("the table has rows with an exponent");
+
+        assert!(last_exponent_row < first_integer);
+        assert!(
+            NAMED_LAYOUTS[first_integer..]
+                .iter()
+                .all(|(layout, _)| layout.is_integer())
+        );
+    }
+
+    #[test]
+    fn hardware_rows_all_precede_the_first_integer_row() {
+        let table_positions: Vec<usize> = HARDWARE
+            .iter()
+            .map(|row| {
+                NAMED_LAYOUTS
+                    .iter()
+                    .position(|(layout, _)| layout == row)
+                    .expect("a hardware row is a named layout")
+            })
+            .collect();
+        let first_integer = NAMED_LAYOUTS
+            .iter()
+            .position(|(layout, _)| !layout.is_float())
+            .expect("the table has integer rows");
+
+        assert!(table_positions.windows(2).all(|pair| pair[0] < pair[1]));
+        assert!(
+            table_positions
+                .iter()
+                .all(|position| *position < first_integer)
+        );
     }
 
     #[test]

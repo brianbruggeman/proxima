@@ -509,7 +509,10 @@ fn every_named_layout_resolves_except_the_five_wider_than_32_bits() {
         .collect();
 
     assert_eq!(NAMED_LAYOUTS.len(), 32);
-    assert_eq!(unresolved, ["int64", "uint64", "int128", "uint128", "float64"]);
+    assert_eq!(
+        unresolved,
+        ["float64", "int64", "uint64", "int128", "uint128"]
+    );
 }
 
 #[test]
