@@ -14,7 +14,7 @@ The hickory resolver, client and server are not on this page as code. `hickory-p
 
 ### The two front doors
 
-proxima has one client and one listener for every protocol. `Client::builder` (`src/client/handle.rs:168`) starts a client, and a method from `ClientProtocolExt` (`src/client/protocol.rs:23`) names the protocol and the dial target as a DSN, a connection string such as `dns://9.9.9.9:53`. `.dns(dsn)` is the one used here. `build()` is lazy, so no socket opens until the first `send()` (`src/client/protocol.rs:19-22`). `Client::call` (`src/client/handle.rs:189`) takes a verb and a path and returns a request builder; `send()` runs it.
+proxima has one client and one listener for every protocol. `Client::builder` (`src/client/handle.rs:188`) starts a client, and a method from `ClientProtocolExt` (`src/client/protocol.rs:23`) names the protocol and the dial target as a DSN, a connection string such as `dns://9.9.9.9:53`. `.dns(dsn)` is the one used here. `build()` is lazy, so no socket opens until the first `send()` (`src/client/protocol.rs:22-23`). `Client::call` (`src/client/handle.rs:209`) takes a verb and a path and returns a request builder; `send()` runs it.
 
 The listener side is `Listener::builder()`. `.dns(handler)` is the typed sugar (`dns`, `src/listener/protocol.rs:720`). It registers a DNS-over-TCP and a DNS-over-UDP candidate under one open listener, so one bind answers both transports (`proxima-dns/src/lib.rs:21-25`). The builder still wants an HTTP `.handle(pipe)`, as the example below shows.
 

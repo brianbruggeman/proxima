@@ -16,7 +16,7 @@ No rumqttc code appears on this page. rumqttc is not in `./Cargo.lock` and no `r
 
 ### The two front doors
 
-proxima has one client and one listener for every protocol. `Client::builder` (`src/client/handle.rs:168`) starts a client, and a method from `ClientProtocolExt` (`src/client/protocol.rs:23`) names the protocol and the dial target as a DSN, a connection string such as `mqtt://[user:pass@]broker[:port]`. `.mqtt(dsn)` is the one used here. `build()` is lazy, so no socket opens until the first `send()` (`src/client/protocol.rs:19-22`). `Client::call` (`src/client/handle.rs:189`) takes a verb and a path and returns a request builder; `send()` runs it.
+proxima has one client and one listener for every protocol. `Client::builder` (`src/client/handle.rs:188`) starts a client, and a method from `ClientProtocolExt` (`src/client/protocol.rs:23`) names the protocol and the dial target as a DSN, a connection string such as `mqtt://[user:pass@]broker[:port]`. `.mqtt(dsn)` is the one used here. `build()` is lazy, so no socket opens until the first `send()` (`src/client/protocol.rs:22-23`). `Client::call` (`src/client/handle.rs:209`) takes a verb and a path and returns a request builder; `send()` runs it.
 
 The listener side is `Listener::builder()`. `.mqtt(handler)` is the typed sugar (`mqtt`, `src/listener/protocol.rs:366`); the open form is `.any()` (`src/listener/handle.rs:232`), which accepts every registered protocol on one port, and `.accept(name)` (`src/listener/handle.rs:252`), which accepts exactly one. The builder still wants an HTTP `.handle(pipe)`, as the example below shows.
 

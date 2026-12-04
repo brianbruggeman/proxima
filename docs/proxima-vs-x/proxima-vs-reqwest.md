@@ -16,7 +16,7 @@ The jobs people use reqwest for: GET, POST with a body and JSON, TLS roots, time
 
 How to read the blocks. Proxima blocks are copied from the cited lines of files compiled in this repo; leading indentation and `//!` doc-comment markers are stripped and `// ...` marks lines left out, nothing else is changed. No cargo ran for this page, so none of the commands below was run here; each is the command the file documents, or the `required-features` of its `[[example]]` / `[[test]]` entry. The reqwest snippets are the doc examples in the registry copy, with its hidden `# ` lines left out.
 
-The one shape difference to know first: `reqwest::get(url)` takes a full URL per call. proxima's `Client` is bound to a base URL when you build it, and each request names a method and a path (`Client::http` doc, `src/client/handle.rs:141-144`; `Client::get`, `src/client/handle.rs:196`). Two hosts means two `Client`s, which is how `examples/gateway/main.rs:77,89` does it.
+The one shape difference to know first: `reqwest::get(url)` takes a full URL per call. proxima's `Client` is bound to a base URL when you build it, and each request names a method and a path (`Client::http` doc, `src/client/handle.rs:141-144`; `Client::get`, `src/client/handle.rs:214`). Two hosts means two `Client`s, which is how `examples/gateway/main.rs:77,89` does it.
 
 ### GET
 
@@ -105,7 +105,7 @@ let request = client
     .expect("json body");
 ```
 
-Source: `request` (`src/client/handle.rs:1187-1191`). It sits in a test helper that drops the `send()` future on purpose, so it is the request half only. Run: `cargo test --lib off_worker_send_dropped_by_caller_closes_the_upstream_socket` (gated on `http-prime` and the four `runtime-prime-*` features, `src/client/handle.rs:1126-1132` and `:1214-1220`). `json` sets `content-type: application/json` if you did not (`src/client/request.rs:68-76`). The response half:
+Source: `request` (`src/client/handle.rs:1284-1288`). It sits in a test helper that drops the `send()` future on purpose, so it is the request half only. Run: `cargo test --lib off_worker_send_dropped_by_caller_closes_the_upstream_socket` (gated on `http-prime` and the four `runtime-prime-*` features, `src/client/handle.rs:1223-1229` and `:1311-1317`). `json` sets `content-type: application/json` if you did not (`src/client/request.rs:68-76`). The response half:
 
 ```rust
 let client = proxima::Client::from_value(serde_json::json!({
@@ -161,7 +161,7 @@ let configured = Client::from_value(serde_json::json!({
 .expect("client config file shape");
 ```
 
-Source: `config` (`src/client/handle.rs:1452-1462`) and `configured` (`src/client/handle.rs:1469-1476`). Run: `cargo test --lib tls_client_settings_are_carried_by_the_universal_client_spec` (gated on `http-prime-deps`, `src/client/handle.rs:1449`; it is in `default`, `./Cargo.toml:552`). That test asserts the spec carries the settings; it does not dial a TLS server. The walk from `tls_client` to the verifier is `docs/tutorials/outbound-tls-roots.md`, and a misspelled custom-root path fails when the upstream is built, not on first use (same tutorial, section 2).
+Source: `config` (`src/client/handle.rs:1549-1559`) and `configured` (`src/client/handle.rs:1566-1573`). Run: `cargo test --lib tls_client_settings_are_carried_by_the_universal_client_spec` (gated on `http-prime-deps`, `src/client/handle.rs:1546`; it is in `default`, `./Cargo.toml:552`). That test asserts the spec carries the settings; it does not dial a TLS server. The walk from `tls_client` to the verifier is `docs/tutorials/outbound-tls-roots.md`, and a misspelled custom-root path fails when the upstream is built, not on first use (same tutorial, section 2).
 
 Microbench: none in the tree yet. A bench must time the first https request, handshake included, through reqwest with a custom root certificate and through proxima's `Client` with its tls settings, same server certificate.
 

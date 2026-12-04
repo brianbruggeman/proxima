@@ -18,7 +18,7 @@ No rdkafka code appears on this page. rdkafka is not in `./Cargo.lock` or the ca
 
 ### The two front doors
 
-proxima has one client and one listener for every protocol. `Client::builder` (`src/client/handle.rs:170`) starts a client, and a method from `ClientProtocolExt` (`src/client/protocol.rs:23`) names the protocol and the dial target as a DSN, a connection string such as `kafka://broker[:port]`. `build()` is lazy, so no socket opens until the first `send()` (`src/client/protocol.rs:19-22`). `Client::call` (`src/client/handle.rs:191`) takes a verb and a path and returns a request builder; `send()` runs it.
+proxima has one client and one listener for every protocol. `Client::builder` (`src/client/handle.rs:188`) starts a client, and a method from `ClientProtocolExt` (`src/client/protocol.rs:23`) names the protocol and the dial target as a DSN, a connection string such as `kafka://broker[:port]`. `build()` is lazy, so no socket opens until the first `send()` (`src/client/protocol.rs:22-23`). `Client::call` (`src/client/handle.rs:209`) takes a verb and a path and returns a request builder; `send()` runs it.
 
 ```rust
 use proxima::{Client, ClientProtocolExt};
@@ -26,7 +26,7 @@ use proxima::{Client, ClientProtocolExt};
 let client = Client::builder().kafka("kafka://localhost:9092").build()?;
 ```
 
-Source: `client` (`src/client/protocol.rs:61-63`), a doctest that opens no socket. Run: `cargo test -p proxima-lib --doc --features kafka-client`, which runs every doctest that feature set enables (the method is gated on `kafka-client`, `src/client/protocol.rs:66-68`).
+Source: `client` (`src/client/protocol.rs:66-68`), a doctest that opens no socket. Run: `cargo test -p proxima-lib --doc --features kafka-client`, which runs every doctest that feature set enables (the method is gated on `kafka-client`, `src/client/protocol.rs:71-73`).
 
 The listener side is `Listener::builder()`. `.any()` (`src/listener/handle.rs:232`) accepts every registered protocol on one port, and `.accept(name)` (`src/listener/handle.rs:252`) accepts exactly one. `.kafka(handler)` is sugar over the same mechanism: it hands a typed handler to `ListenerBuilder::protocol` (`src/listener/handle.rs:278`), as the module doc says (`src/listener/protocol.rs:6-9`). The builder still wants an HTTP `.handle(pipe)` (`src/listener/handle.rs:225-226`).
 
