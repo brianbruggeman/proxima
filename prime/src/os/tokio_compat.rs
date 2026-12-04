@@ -17,9 +17,9 @@
 //!    runtime's lifetime.
 //! 2. Stash each sister runtime's `Handle` on the matching prime worker
 //!    via [`core_shard::launch_with_lanes_and_setup`](crate::os::core_shard::launch_with_lanes_and_setup)'s `WorkerSetup`
-//!    hook. The worker leaks the `Handle` to get `&'static Handle`, calls
-//!    `.enter()` to obtain `EnterGuard<'static>`, and holds the guard on
-//!    its stack for the rest of its life.
+//!    hook. The worker boxes the `Handle`, calls `.enter()` to obtain an
+//!    `EnterGuard` borrowing it, and holds both on its stack for the rest
+//!    of its life; the token frees the handle when the worker exits.
 //! 3. With the guard live, `tokio::runtime::Handle::current()` returns the
 //!    sister's handle. `tokio::spawn(future)` dispatches `future` to the
 //!    sister's executor (running on the sister OS thread); `tokio::time::*`
@@ -142,11 +142,10 @@ impl TokioCompatHandles {
     /// so the prime worker
     /// thread enters the sister tokio handle for its lifetime.
     ///
-    /// The closure leaks one `Box<tokio::runtime::Handle>` (a single
-    /// `Arc` clone of the sister runtime — a few dozen bytes) so the
-    /// `EnterGuard` can be `'static`. The runtime itself is owned by
-    /// `TokioCompatHandles`, so the leaked handle stays valid until
-    /// process exit.
+    /// The closure boxes one `tokio::runtime::Handle` clone so the `EnterGuard`
+    /// can borrow it for the worker's lifetime; the returned token frees the box
+    /// when the worker exits, so the sister runtime's driver fds close once the
+    /// runtime itself is dropped.
     #[cfg(all(
         feature = "runtime-prime-executor",
         feature = "runtime-prime-reactor",
@@ -156,14 +155,40 @@ impl TokioCompatHandles {
     pub fn worker_setup(&self, core_id: CoreId) -> Option<WorkerSetup> {
         let handle = self.cores.get(core_id.0).map(|core| core.handle.clone())?;
         Some(Box::new(move || -> Box<dyn std::any::Any> {
-            // leak the Handle clone so the EnterGuard's borrow is
-            // 'static. one leak per prime worker; bounded by num_cores.
             // EnterGuard is !Send (manipulates a tokio thread-local),
             // which is the exact reason WorkerSetup's returned token
             // is not Send-bound.
-            let leaked: &'static tokio::runtime::Handle = Box::leak(Box::new(handle));
-            Box::new(leaked.enter())
+            Box::new(EnteredHandle::enter(handle))
         }))
+    }
+}
+
+/// A sister runtime `Handle` entered on the current thread. Owns the handle the
+/// guard borrows and frees it on drop, after the guard is released.
+struct EnteredHandle {
+    guard: Option<tokio::runtime::EnterGuard<'static>>,
+    handle: *mut tokio::runtime::Handle,
+}
+
+impl EnteredHandle {
+    fn enter(handle: tokio::runtime::Handle) -> Self {
+        let handle = Box::into_raw(Box::new(handle));
+        // SAFETY: `handle` is a live allocation owned by the returned value;
+        // `Drop` releases the guard before freeing it, so the borrow never outlives it.
+        let guard = unsafe { &*handle }.enter();
+        Self {
+            guard: Some(guard),
+            handle,
+        }
+    }
+}
+
+impl Drop for EnteredHandle {
+    fn drop(&mut self) {
+        drop(self.guard.take());
+        // SAFETY: `handle` came from `Box::into_raw` in `enter` and its only
+        // borrower, `guard`, was dropped above.
+        drop(unsafe { Box::from_raw(self.handle) });
     }
 }
 
