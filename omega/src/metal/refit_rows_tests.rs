@@ -290,9 +290,21 @@ fn a_named_metal_plan_binds_cached_attention_fused_and_refits_across_a_cached_le
         NumericPolicy::default(),
     )
     .expect("the named metal plan builds");
+    // `else` is reachable exactly when `Plan` has a variant besides `Metal`
+    #[cfg(any(
+        feature = "cpu",
+        feature = "wgpu-backend",
+        feature = "cuda-driver"
+    ))]
     let crate::backend::Plan::Metal(mut plan) = planned else {
         panic!("a metal engine plans a metal plan");
     };
+    #[cfg(not(any(
+        feature = "cpu",
+        feature = "wgpu-backend",
+        feature = "cuda-driver"
+    )))]
+    let crate::backend::Plan::Metal(mut plan) = planned;
 
     let fused = plan
         .prepared
