@@ -1110,3 +1110,28 @@ fn flatten_of_a_viewed_value_merges_its_real_axes() -> TestResult {
     assert_close!("viewed", actual, [91.0], &[1, 1]);
     Ok(())
 }
+
+/// Flatten at axis 0 of the [2,3] ramp is the single row [1..6] of shape
+/// [1,6], whose leading unit axis has no real axis behind it. Adding the
+/// bias [10,20,30,40,50,60] and reshaping to [1,6] copies that merged value
+/// out, giving [11,22,33,44,55,66].
+#[test]
+fn flatten_at_axis_zero_then_add_a_row_bias_copies_the_unit_leading_axis() -> TestResult {
+    let nodes = vec![
+        node("Flatten", &["x"], "f", vec![int_attribute("axis", 0)]),
+        node("Add", &["f", "bias"], "s", vec![]),
+        node("Reshape", &["s", "target"], "y", vec![]),
+    ];
+    let bias = float_tensor("bias", &[1, 6], &[10.0, 20.0, 30.0, 40.0, 50.0, 60.0]);
+    let parameters = vec![ramp("x", &[2, 3]), bias, int64_tensor("target", &[1, 6])];
+
+    let actual = run(nodes, parameters)?;
+
+    assert_close!(
+        "viewed",
+        actual,
+        [11.0, 22.0, 33.0, 44.0, 55.0, 66.0],
+        &[1, 6]
+    );
+    Ok(())
+}

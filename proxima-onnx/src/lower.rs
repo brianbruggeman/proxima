@@ -1655,15 +1655,28 @@ fn materialize_merged(
 ) -> Result<Value, LowerError> {
     let (real_shape, groups) = merged_source(value)
         .ok_or_else(|| extra::reject(node, "materialize of an unmerged value".to_string()))?;
-    if groups.contains(&0) {
-        let reason = format!(
-            "a merged operand of shape {:?} (real shape {real_shape:?}, runs {groups:?}) has a unit axis no real axis feeds, so it has no copy to materialize",
-            value.shape
-        );
-        return Err(extra::reject(node, reason));
-    }
     let current = merge_all_runs(program, node, value.node, real_shape, groups)?;
-    Ok(plain_value(current, value.shape.clone()))
+    let merged = plain_value(current, value.shape.clone());
+    if !groups.contains(&0) {
+        return Ok(merged);
+    }
+    let view = Some(unit_axis_view(groups));
+    materialize_view(program, node, &Value { view, ..merged })
+}
+
+/// The view of a merged copy whose empty runs are extent-1 axes: each
+/// non-empty run is the next real axis, each empty one is virtual.
+fn unit_axis_view(groups: &[usize]) -> Vec<Option<u16>> {
+    let mut next = 0;
+    groups
+        .iter()
+        .map(|&run| {
+            (run > 0).then(|| {
+                next += 1;
+                next - 1
+            })
+        })
+        .collect()
 }
 
 fn merge_all_runs(
@@ -1675,7 +1688,7 @@ fn merge_all_runs(
 ) -> Result<NodeId, LowerError> {
     let mut shape = real_shape.to_vec();
     let mut current = source;
-    for (position, &run) in groups.iter().enumerate() {
+    for (position, &run) in groups.iter().filter(|&&run| run > 0).enumerate() {
         if run > 1 {
             current = merge_run(program, node, current, &shape, position, run)?;
             let merged: u64 = shape[position..position + run].iter().product();
