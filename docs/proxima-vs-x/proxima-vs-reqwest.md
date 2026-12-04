@@ -56,6 +56,19 @@ let root_body = root_response.text().await.expect("response text");
 
 Source: `client` (`tests/e2e/listener_client_interop.rs:83-91`). Run: `cargo test --test e2e --features "macros,http-hyper,http3-quinn-compat" listener_builder_serves_what_client_builder_dials` (`./Cargo.toml:2084`).
 
+Microbench:
+
+| arm (proxima / incumbent) | what both arms time | proxima | incumbent | ratio | date | machine | commit | runs |
+|---|---|---|---|---|---|---|---|---|
+| `composition:collect_all/prime_H1ClientUpstream/64b` (`proxima-http/benches/bench_h1_client_compare.rs:296`) / `design-favors:incumbent/reqwest_Client/64b` (`proxima-http/benches/bench_h1_client_compare.rs:263`); reqwest over hyper-util, `http1_only()`, `no_proxy()` | one h1 GET over loopback TCP to an echo server, keep-alive, body of 64b collected with `Response::bytes` | 8.739 µs | 17.74 µs | 0.49 (lower is better) | 2026-12-03 | i7-9700K 8 cores, Linux 7.3.5-zen1 | 930bb0fcb18 | 100 criterion samples |
+| `composition:drain_framing/prime_H1ClientUpstream/64b` (`proxima-http/benches/bench_h1_client_compare.rs:331`) / `design-favors:incumbent/reqwest_Client/64b` (`proxima-http/benches/bench_h1_client_compare.rs:263`); reqwest over hyper-util | one h1 GET over loopback TCP, body of 64b; proxima drains by framing, reqwest collects | 7.966 µs | 17.74 µs | 0.45 (lower is better) | 2026-12-03 | i7-9700K 8 cores, Linux 7.3.5-zen1 | 930bb0fcb18 | 100 criterion samples |
+| `composition:collect_all/prime_H1ClientUpstream/8192b` (`proxima-http/benches/bench_h1_client_compare.rs:296`) / `design-favors:incumbent/reqwest_Client/8192b` (`proxima-http/benches/bench_h1_client_compare.rs:263`); reqwest over hyper-util, `http1_only()`, `no_proxy()` | one h1 GET over loopback TCP to an echo server, keep-alive, body of 8192b collected with `Response::bytes` | 10.72 µs | 19.43 µs | 0.55 (lower is better) | 2026-12-03 | i7-9700K 8 cores, Linux 7.3.5-zen1 | 930bb0fcb18 | 100 criterion samples |
+| `composition:drain_framing/prime_H1ClientUpstream/8192b` (`proxima-http/benches/bench_h1_client_compare.rs:331`) / `design-favors:incumbent/reqwest_Client/8192b` (`proxima-http/benches/bench_h1_client_compare.rs:263`); reqwest over hyper-util | one h1 GET over loopback TCP, body of 8192b; proxima drains by framing, reqwest collects | 9.204 µs | 19.43 µs | 0.47 (lower is better) | 2026-12-03 | i7-9700K 8 cores, Linux 7.3.5-zen1 | 930bb0fcb18 | 100 criterion samples |
+| `composition:collect_all/prime_H1ClientUpstream/65536b` (`proxima-http/benches/bench_h1_client_compare.rs:296`) / `design-favors:incumbent/reqwest_Client/65536b` (`proxima-http/benches/bench_h1_client_compare.rs:263`); reqwest over hyper-util, `http1_only()`, `no_proxy()` | one h1 GET over loopback TCP to an echo server, keep-alive, body of 65536b collected with `Response::bytes` | 24.84 µs | 28.59 µs | 0.87 (lower is better) | 2026-12-03 | i7-9700K 8 cores, Linux 7.3.5-zen1 | 930bb0fcb18 | 100 criterion samples |
+| `composition:drain_framing/prime_H1ClientUpstream/65536b` (`proxima-http/benches/bench_h1_client_compare.rs:331`) / `design-favors:incumbent/reqwest_Client/65536b` (`proxima-http/benches/bench_h1_client_compare.rs:263`); reqwest over hyper-util | one h1 GET over loopback TCP, body of 65536b; proxima drains by framing, reqwest collects | 18.67 µs | 28.59 µs | 0.65 (lower is better) | 2026-12-03 | i7-9700K 8 cores, Linux 7.3.5-zen1 | 930bb0fcb18 | 100 criterion samples |
+
+Plain `http://` only: no TLS feature is compiled in this bench (`proxima-http/benches/bench_h1_client_compare.rs:36`), so the https URL in reqwest's example is not timed. reqwest parses a URL string on every call; proxima's `Client` front is not in the timed loop.
+
 ### POST with a body, and JSON
 
 reqwest, raw body and JSON:
@@ -106,6 +119,8 @@ Source: `client` (`src/client/mod.rs:13-17`); a `no_run` doctest, compiled and n
 
 Gap, POST with a raw body over HTTP: `RequestBuilder::body` exists (`src/client/request.rs:63-66`), and `.body("greeting")` is called in `examples/protocol_fleet.rs:130`, but on a memcached client, not HTTP. No in-tree example or test sends an HTTP POST with `.body(..)` through `Client`, so no snippet is shown. Missing example: an HTTP `POST` with a raw body against a listener that echoes it.
 
+Microbench: none in the tree yet. A bench must time one POST with a JSON body through `reqwest::Client::post(..).json(..)` and through proxima's `Client` request with a body, same body bytes and same server.
+
 ### TLS roots
 
 reqwest: load a PEM into a `Certificate`, then hand it to the builder. `tls_certs_merge` adds to the built-in roots and `tls_certs_only` replaces them (`reqwest-0.13.5/src/async_impl/client.rs:1877,1902`).
@@ -148,6 +163,8 @@ let configured = Client::from_value(serde_json::json!({
 
 Source: `config` (`src/client/handle.rs:1452-1462`) and `configured` (`src/client/handle.rs:1469-1476`). Run: `cargo test --lib tls_client_settings_are_carried_by_the_universal_client_spec` (gated on `http-prime-deps`, `src/client/handle.rs:1449`; it is in `default`, `./Cargo.toml:552`). That test asserts the spec carries the settings; it does not dial a TLS server. The walk from `tls_client` to the verifier is `docs/tutorials/outbound-tls-roots.md`, and a misspelled custom-root path fails when the upstream is built, not on first use (same tutorial, section 2).
 
+Microbench: none in the tree yet. A bench must time the first https request, handshake included, through reqwest with a custom root certificate and through proxima's `Client` with its tls settings, same server certificate.
+
 What proxima adds or lacks for these three jobs:
 
 - Adds: JSON both ways on the universal `Client`, as `RequestBuilder::json` and `Response::json` (`src/client/request.rs:68`, `src/client/response.rs:51`), plus `Response::text`, `bytes`, `into_body` and `error_for_status` (`src/client/response.rs:46,35,42,60`).- Adds: client TLS settings are one config value that round-trips between a builder call and a config file (`src/client/handle.rs:1452-1481`).
@@ -173,6 +190,8 @@ let client = H1ClientUpstream::new(upstream, "example.com", "test").with_config(
 Source: `config` (`proxima-http/src/http1/client.rs:1494-1498`). The test asserts the call returns `ProximaError::Timeout` against a server that never answers (`proxima-http/src/http1/client.rs:1504-1508`). Run: `cargo test -p proxima-http --lib timeout_against_silent_server_returns_timeout_error`.
 
 Gap, a timeout through the universal `Client`: no example or test builds `Client` with a `timeout` spec key and asserts the error. Missing example: `Client::from_value` with `"timeout"` against a silent origin, asserting `ProximaError::Timeout`. A caller can also drop the `send()` future, which closes the connection (`src/client/handle.rs:1183-1184`).
+
+Microbench: none in the tree yet. A bench must time a request against a server that never answers, from send to the timeout error, through reqwest's `timeout` and proxima's timeout setting, with the same limit.
 
 What proxima adds or lacks for this job:
 
