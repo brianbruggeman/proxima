@@ -183,12 +183,19 @@ proxima: `H2ClientUpstream::new(transport, authority, secure, label)` takes the 
 
 Source: `H2ClientUpstream` (`examples/h2_native_server.rs:83-100`). Run: `cargo run --example h2_native_server`. The request is a `Request<Bytes>` built with `Request::builder().method("POST").path("/").body(..).build()` (`Request::builder`, `examples/h2_native_server.rs:61-67`), and the answer is a `Response<Bytes>` with `status` and `payload` (`examples/h2_native_server.rs:102-107`). `H2ClientUpstream::new` and its meaning are at `proxima-http/src/http2/client.rs:127-136`.
 
-Microbench: none in the tree yet. A bench must time one h2 request through `H2ClientUpstream::call` and through `h2::client::handshake` plus `send_request` against the same server. The e2e and tail benches drive both servers with the h2 crate client, so the client side is not timed.
+Microbench: group `h2_client_get` (`benches/http/h2_client_jobs.rs:151`), three ids, all against one in-process h2 server and parity-checked before timing (`benches/http/h2_client_jobs.rs:145-149`):
+
+- `h2_crate_warm_connection` (`benches/http/h2_client_jobs.rs:154`): the `h2` crate client on one handshaken connection, which is its design point.
+- `proxima_H2ClientUpstream_connect_per_call` (`benches/http/h2_client_jobs.rs:158`): `H2ClientUpstream::call`, which connects and handshakes on every call. proxima has no warm-connection counterpart.
+- `h2_crate_connect_per_call` (`benches/http/h2_client_jobs.rs:163`): the `h2` crate handshaken per request, the like-for-like scope of the proxima arm.
+
+Run: `cargo bench --bench h2_client_jobs --features http2,tokio` (`[[bench]] name = "h2_client_jobs"`, `./Cargo.toml:2249`). No values are recorded here; they come from the next fresh run, with its date, machine and commit.
 
 ### What proxima adds and lacks for these jobs
 
 Lacks, in the order it hurts:
 
+- **A new connection on every call.** `H2ClientUpstream` dials and handshakes per call: `drive_unary` runs `upstream.connect()` and then `Connection::new_client(..)` inside each call (`proxima-http/src/http2/client.rs:196-205`). The module doc calls connection reuse and stream multiplexing "a later layer" (`proxima-http/src/http2/client.rs:25-28`). h2 handshakes once and multiplexes streams on that connection (`h2-0.4.15/examples/client.rs:12-38`).
 - **No h2-level control from the handler.** h2 gives you the stream: per-chunk `data()`, `release_capacity` flow control (`release_capacity`, `h2-0.4.15/examples/server.rs:55`), `send_response` with an end-of-stream flag (`send_response`, `h2-0.4.15/examples/server.rs:59`), and trailers both ways (`send_trailers`, `h2-0.4.15/examples/client.rs:28`; `trailers`, `h2-0.4.15/examples/client.rs:47`). A proxima handler gets a `Request<Bytes>` with a buffered `payload` and an optional `stream` (`Request`, `proxima-primitives/src/pipe/request.rs:265-282`) and returns a `Response<Bytes>`. No example shows a handler sending trailers or managing flow control: `grep -rlE 'send_trailers|release_capacity|send_reset|\.trailers\(' examples` finds nothing.
 - **No h2 client builder.** `H2ClientUpstream` has "no `H2ClientConfig`, no builder, and no `from_config`"; its settings cannot come from a file or the environment (`proxima-http/src/http2/client.rs:115-118`). h2 has `client::Builder` (`Builder`, `h2-0.4.15/src/client.rs:309`) with its own `handshake` (`handshake`, `h2-0.4.15/src/client.rs:1220`).
 - **No `h2()` on the universal `Client` builder.** `ClientProtocolExt` offers `http` (`http`, `src/client/protocol.rs:33`) through `pgwire` (`pgwire`, `src/client/protocol.rs:178`), and no `h2`. An h2 client is `H2ClientUpstream` by hand. Which wire `Client::http(url)` chooses, no example read here says.
