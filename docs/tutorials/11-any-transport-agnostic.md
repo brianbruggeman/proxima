@@ -186,15 +186,15 @@ async fn datagram_candidates_are_priority_arbitrated(bind: SocketAddr) -> Result
 tied-a/tied-b share both a literal AND a priority: the datagram is DROPPED (no reply within 500ms), never routed to either one
 ```
 
-`hipri`/`lopri` answer their own disjoint literals independently of registration or priority order. `tied-a`/`tied-b` share both a literal and a priority — the listener's own dispatch (`proxima_http::any_listener::classify_and_drive_plaintext`'s `ClassifyOutcome::AmbiguousMatch` arm, `proxima-http/src/any_listener.rs:1489–1507`) logs the collision and drops the datagram rather than guessing. This is reachable from EITHER transport `.any()` binds — a stream candidate set with a genuine priority collision behaves identically.
+`hipri`/`lopri` answer their own disjoint literals independently of registration or priority order. `tied-a`/`tied-b` share both a literal and a priority — the listener's own dispatch (`proxima_http::any_listener::classify_and_drive_plaintext`'s `ClassifyOutcome::AmbiguousMatch` arm, `proxima-http/src/any_listener.rs:1492–1507`) logs the collision and drops the datagram rather than guessing. This is reachable from EITHER transport `.any()` binds — a stream candidate set with a genuine priority collision behaves identically.
 
 ## 6. The honest constraint this hides but cannot eliminate
 
-**One port number, two sockets, invisible to the caller.** `.any()`'s own doc says this plainly (`proxima-listen/src/any/probe.rs:266–272`): a candidate that opts into `wants_datagram` needs `.any()` to ALSO bind a UDP socket on the SAME port number for it to be reachable. TCP:N and UDP:N are two distinct sockets at the OS level — different protocol, different kernel object, different bind call — and this API hides that seam behind one `.bind(addr)`, but it cannot make the two sockets into one. When no candidate wants a datagram, `.any()` binds exactly the one TCP socket it always did (`AcceptDriver::Plain`, internal — see §8); the moment one does, it binds both (`AcceptDriver::Fanned`, also internal), racing a TCP accept against a UDP receive with `FanIn`/`Select` (`proxima-http/src/any_listener.rs:863–892`).
+**One port number, two sockets, invisible to the caller.** `.any()`'s own doc says this plainly (`proxima-listen/src/any/probe.rs:266–272`): a candidate that opts into `wants_datagram` needs `.any()` to ALSO bind a UDP socket on the SAME port number for it to be reachable. TCP:N and UDP:N are two distinct sockets at the OS level — different protocol, different kernel object, different bind call — and this API hides that seam behind one `.bind(addr)`, but it cannot make the two sockets into one. When no candidate wants a datagram, `.any()` binds exactly the one TCP socket it always did (`AcceptDriver::Plain`, internal — see §8); the moment one does, it binds both (`AcceptDriver::Fanned`, also internal), racing a TCP accept against a UDP receive with `FanIn`/`Select` (`proxima-http/src/any_listener.rs:862–892`).
 
 Two consequences worth stating plainly:
 
-- **TLS + a datagram candidate is a config error, not a silent gap.** TLS assumes a multi-round-trip byte stream; a UDP-sourced connection is one already-complete datagram with no handshake to terminate. `.any()` refuses this combination at `.serve()` time rather than pretending to secure it (`proxima-http/src/any_listener.rs:947–956`).
+- **TLS + a datagram candidate is a config error, not a silent gap.** TLS assumes a multi-round-trip byte stream; a UDP-sourced connection is one already-complete datagram with no handshake to terminate. `.any()` refuses this combination at `.serve()` time rather than pretending to secure it (`proxima-http/src/any_listener.rs:946–956`).
 - **`.quic()` is still rejected under `.any()`; `.udp()` is not.** QUIC multiplexes many logical connections over one UDP socket by Destination Connection ID (DCID) — a completely different demultiplexing mechanism from this byte-prefix classifier, out of scope here (`src/listener/handle.rs:683–701`). `.udp()`, by contrast, no longer means anything to `.any()` at all: a registered candidate's own `wants_datagram()` already decides whether a UDP socket gets bound, so pairing `.any()` with `.udp()` is redundant, never an error.
 
 ## 7. The concrete payoff: `.dns(handler)` needed no branch at all
@@ -205,7 +205,7 @@ Two consequences worth stating plainly:
 
 Three things make this work under the hood, and none is public API — you cannot `use` them, and you never need to:
 
-- `proxima_http::any_listener::AcceptSource` (private, `proxima-http/src/any_listener.rs:699`) — the fan-in's two variants, `Tcp` and `Datagram`.
+- `proxima_http::any_listener::AcceptSource` (private, `proxima-http/src/any_listener.rs:698`) — the fan-in's two variants, `Tcp` and `Datagram`.
 - `proxima_http::any_listener::DatagramAsStream` (private, `:779`) — the one-shot `StreamConnection` adapter §3 described.
 - `proxima_http::any_listener::AcceptDriver` (private, `:869`) — `Plain` (the byte-identical TCP-only path) or `Fanned` (`FanIn<AcceptSource, Select, 2>`), chosen once at `.serve()` time from whether any candidate's `wants_datagram()` is `true`.
 

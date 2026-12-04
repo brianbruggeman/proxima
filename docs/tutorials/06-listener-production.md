@@ -215,7 +215,7 @@ async fn serve_with_request_cap(admission_bind: SocketAddr) -> Result<(), Proxim
 }
 ```
 
-`proxima-http/src/any_listener.rs:579-583` reads that spec key and builds a
+`proxima-http/src/any_listener.rs:578-582` reads that spec key and builds a
 listener-wide `ConnAdmission::new(n)` — cloned into every accepted
 connection so the cap is shared across all of them, not per-connection.
 Both native candidates enforce it: h2 calls `admission.request_admit()` at

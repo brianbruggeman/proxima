@@ -56,7 +56,6 @@ use serde_json::Value;
 use proxima_core::ProximaError;
 use proxima_core::io::{FromFutures, IntoFutures, Prepend};
 use proxima_core::markers::DropSafe;
-use proxima_core::time::sleep;
 use proxima_listen::admission::{
     Admission, BlacklistTable, ConnAdmission, ConnectionHandle, DrainOutcome, ListenerCore,
     ShedReason,
@@ -1231,47 +1230,51 @@ fn accept_error_is_per_connection(error: &io::Error) -> bool {
 /// Drain phase: wait for BOTH the connection table (`core`) and the
 /// request-level counter (`admission`) to reach zero, bounded by `timeout`
 /// — a stuck connection or a stuck in-flight request can't hang shutdown
-/// indefinitely.
+/// indefinitely. Wakes on a connection release, on the in-flight count
+/// reaching zero ([`ConnAdmission::requests_idle`]), or on the one deadline
+/// timer; nothing polls.
 async fn drain_both(
     core: &mut ListenerCore,
     admission: &ConnAdmission,
     release_rx: &mut mpsc::Receiver<ConnectionHandle>,
     timeout: std::time::Duration,
 ) {
-    let started = std::time::Instant::now();
+    let deadline = proxima_core::time::now() + timeout;
+    let timed_out = proxima_core::time::sleep_until(deadline).fuse();
+    let requests_idle = admission.requests_idle().fuse();
+    futures::pin_mut!(timed_out, requests_idle);
     while !core.is_closed() || admission.in_flight() > 0 {
-        if started.elapsed() >= timeout {
-            warn!(
-                remaining_connections = core.live(),
-                remaining_requests = admission.in_flight(),
-                "any listener drain timeout exceeded; abandoning in-flight work"
-            );
-            return;
-        }
         futures::select_biased! {
+            () = timed_out => {
+                warn!(
+                    remaining_connections = core.live(),
+                    remaining_requests = admission.in_flight(),
+                    "any listener drain timeout exceeded; abandoning in-flight work"
+                );
+                return;
+            }
             released = release_rx.next().fuse() => match released {
                 Some(handle) => { core.release(handle); }
                 None => return,
             },
-            () = sleep(std::time::Duration::from_millis(20)).fuse() => {}
+            () = requests_idle => {}
         }
     }
 }
 
 /// Sibling of [`drain_both`] for the (common) case where `begin_drain`
 /// found nothing in the connection table at all — still bound-wait on the
-/// request counter alone.
+/// request counter alone, woken by the count reaching zero.
 async fn drain_requests_only(admission: &ConnAdmission, timeout: std::time::Duration) {
-    let started = std::time::Instant::now();
-    while admission.in_flight() > 0 {
-        if started.elapsed() >= timeout {
+    let deadline = proxima_core::time::now() + timeout;
+    futures::select_biased! {
+        () = admission.requests_idle().fuse() => {}
+        () = proxima_core::time::sleep_until(deadline).fuse() => {
             warn!(
                 remaining_requests = admission.in_flight(),
                 "any listener drain timeout exceeded; abandoning in-flight requests"
             );
-            return;
         }
-        sleep(std::time::Duration::from_millis(20)).await;
     }
 }
 

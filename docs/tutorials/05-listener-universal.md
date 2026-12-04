@@ -35,7 +35,7 @@ preface, so telling them apart never needs a negotiation, only a look.
 (Layering `.tls(cfg)` on top adds one shortcut on top of the SAME fallback:
 ALPN gets first look, and a candidate it names wins outright without ever
 reaching the classifier — but an absent or unmatched ALPN result still falls
-through to the identical byte-sniff, `proxima-http/src/any_listener.rs:1369-1415`.
+through to the identical byte-sniff, `proxima-http/src/any_listener.rs:1372-1418`.
 Out of scope here — this page stays plaintext throughout.)
 
 `.any()` is that identical classifier, generalized: instead of a hardcoded
