@@ -253,10 +253,10 @@ itself, just its index. That is the whole reason `FanInStrategy` is a trait
 and not a pipe: it never has the record to read, so there is nothing for it
 to be a pipe *of*. Picking an index runs once per source per scan on the hot
 path; a pipe would build and poll a future to compute a `usize`
-(`fan_in.rs:90–92`).
+(`fan_in.rs:94–96`).
 
 The built-in strategies cover the common consumer-group assignment shapes,
-`Select` (`fan_in.rs:104–114`, trimmed):
+`Select` (`fan_in.rs:108–118`, trimmed):
 
 ```rust
 pub enum Select {
@@ -349,19 +349,19 @@ one input to N sink `SendPipe`s (a 1→N tee)"
 
 Concretely, `FanOut` implements all four sibling traits from §1's family —
 `Pipe`, `SendPipe`, `UnpinPipe`, `UnpinSendPipe`
-(`proxima-primitives/src/pipe/fanout.rs:185`, `:136`, `:378`, `:399`). The
+(`proxima-primitives/src/pipe/fanout.rs:189`, `:140`, `:382`, `:403`). The
 base-tier `impl Pipe for FanOut` is a deliberate byte-for-byte mirror of the
 `SendPipe` arm — its own comment says why: "the base-tier mirror of the
 `SendPipe` impl above — same broadcast, no `Send` bound on the sinks or the
 returned future, so `PipeExt` (which only ever assumes `Pipe`) reaches
 `FanOut` too. Kept byte-for-byte parallel to the `SendPipe` arm on purpose:
-one broadcast law, two tiers" (`fanout.rs:181–184`). This satisfies §1's
+one broadcast law, two tiers" (`fanout.rs:185–188`). This satisfies §1's
 rule on either tier — the input passes through every sink, so `FanOut` is
 unambiguously on the pipe side of the pipe/strategy line, whichever trait a
 caller reaches for.
 
 The codebase's compile-checked proof (§3's `algebra_claims` module,
-`mod.rs:304–313`) currently exercises only the cross-core tier — its own
+`mod.rs:330–339`) currently exercises only the cross-core tier — its own
 comment predates the base-tier `impl Pipe` above:
 `// fan-out IS a pipe, for any sink and any fan policy.` — checked with
 `assert_send_pipe`, not `assert_pipe`:
@@ -383,7 +383,7 @@ where
 ```
 
 That the compile-checked claim exercises only `SendPipe` does not mean
-`Pipe` goes unimplemented — reading `fanout.rs:185` directly settles it:
+`Pipe` goes unimplemented — reading `fanout.rs:189` directly settles it:
 there is a second, real `impl Pipe for FanOut` next to the `SendPipe` one
 this test checks. The index is not the thing; a compile-checked test is a
 pointer to one fact about `FanOut`, not an inventory of every trait it
@@ -391,7 +391,7 @@ implements.
 
 The input reaches every sink with the minimum number of clones — moved into
 the last sink, cloned into the earlier ones, so N sinks cost N−1 clones, not
-N (`fanout.rs:12–15`). Run it (`examples/fan_out/main.rs`, one
+N (`fanout.rs:14–15`). Run it (`examples/fan_out/main.rs`, one
 `"checkout order 42"` message, two arms — `primary` and `mirror`):
 
 ```
@@ -423,7 +423,7 @@ pub trait FanPolicy: Send + Sync + 'static {
 }
 ```
 
-Three built-ins (`fanout.rs:41–65`), constructed by name at the call site
+Three built-ins (`fanout.rs:43–67`), constructed by name at the call site
 instead of a turbofish (`FanOut::all_or_nothing(sinks)`,
 `FanOut::best_effort(sinks)`, `FanOut::ignore_errors(sinks)`):
 
@@ -667,7 +667,7 @@ arguments). Two real, working proofs, neither touching the library:
 
 `StickyThen`, defined inside a `#[cfg(test)]` module in `fan_in.rs` itself —
 "a strategy the library never heard of," pinning one source first, then
-falling back to round-robin (`fan_in.rs:480–489`):
+falling back to round-robin (`fan_in.rs:780–789`):
 
 ```rust
 struct StickyThen(usize);
@@ -772,7 +772,7 @@ hardwired into `drain_each`, not a pluggable seam
 has no `Policy` type either — `push_all` and `push_best_effort` are two fixed
 methods, not implementors of an open trait the way `FanPolicy` is. Both are
 public (`proxima_primitives::pipe::{DrainFanIn, DrainSource, DrainFanOut,
-DrainSink, RingSource, RingSink}`, `pipe/mod.rs:200–201`), both are
+DrainSink, RingSource, RingSink}`, `pipe/mod.rs:220–221`), both are
 production-ready for what they do today, and both would need real design
 work — not a small patch — to gain the same open seam `FanIn`/`FanOut`
 already have. If your kernel-bypass consumer needs Kafka-style key affinity
@@ -789,9 +789,9 @@ The payoff — every piece of the vocabulary you started with, classified:
 | consumer-group partition merge (pull from N assigned partitions) | pipe (`Pipe`/`UnpinPipe`) | `FanIn<S, Strategy, N>` | `fan_in.rs:131,272,286` |
 | fair partition consumption (no partition starves) | strategy | `Select::RoundRobin` | `fan_in.rs:106–108,119` |
 | static priority / ordered preference | strategy | `Select::Fifo` / `Select::Lifo` | `fan_in.rs:109–113,120–121` |
-| custom assignor (e.g. cooperative-sticky) | strategy, open trait | your `impl FanInStrategy` (e.g. `StickyThen`) | `fan_in.rs:480–489` |
-| replication to every in-sync replica / mirroring | pipe (`Pipe`/`SendPipe`) | `FanOut<S, Policy>` | `fanout.rs:71,136,185` |
-| `acks=all` / `acks=1` / fire-and-forget | strategy, open trait, compile-time | `FanPolicy` (`AllOrNothing`/`BestEffort`/`IgnoreErrors`) | `fanout.rs:26–65` |
+| custom assignor (e.g. cooperative-sticky) | strategy, open trait | your `impl FanInStrategy` (e.g. `StickyThen`) | `fan_in.rs:780–789` |
+| replication to every in-sync replica / mirroring | pipe (`Pipe`/`SendPipe`) | `FanOut<S, Policy>` | `fanout.rs:75,140,189` |
+| `acks=all` / `acks=1` / fire-and-forget | strategy, open trait, compile-time | `FanPolicy` (`AllOrNothing`/`BestEffort`/`IgnoreErrors`) | `fanout.rs:32–67` |
 | key-hash producer partitioner (`hash(key) % n`) | split: pipe (read key) + strategy (key → partition) | `PartitionKey` (pipe) + `HashAffinity` (strategy) | `examples/fan_out_affinity/main.rs:63–92` |
 | keyless round-robin partitioner | strategy (example, consumer-side) | `RoundRobin` | `main.rs:96–114` |
 | sticky partitioner (2.4+) | strategy, library never heard of it (example) | `Sticky` | `main.rs:120–145` |
