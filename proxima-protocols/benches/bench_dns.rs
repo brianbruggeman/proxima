@@ -403,11 +403,106 @@ fn workload_count_a_records(criterion: &mut Criterion) {
     group.finish();
 }
 
+mod job {
+    use std::net::Ipv4Addr;
+    use std::time::Duration;
+
+    use criterion::Criterion;
+    use hickory_proto::op::{Message, MessageType, OpCode, Query};
+    use hickory_proto::rr::rdata::A;
+    use hickory_proto::rr::{Name, RData, Record, RecordType};
+    use proxima_protocols::dns::{
+        EncodeQuestion, RData as ProximaRData, encode_query, parse_header, parse_question,
+        parse_record,
+    };
+
+    const NAME: &str = "example.test";
+    const QUERY_ID: u16 = 1234;
+    const ADDRESSES: [Ipv4Addr; 2] = [Ipv4Addr::new(203, 0, 113, 42), Ipv4Addr::new(203, 0, 113, 43)];
+
+    fn proxima_query(out: &mut Vec<u8>) {
+        out.clear();
+        let question = EncodeQuestion { name: NAME, qtype: 1, qclass: 1 };
+        encode_query(QUERY_ID, true, question, out).expect("proxima encode");
+    }
+
+    fn hickory_query() -> Vec<u8> {
+        let mut message = Message::new(QUERY_ID, MessageType::Query, OpCode::Query);
+        message.metadata.recursion_desired = true;
+        let name = Name::from_ascii(NAME).expect("name");
+        message.add_query(Query::query(name, RecordType::A));
+        message.to_vec().expect("hickory encode")
+    }
+
+    fn canned_reply() -> Vec<u8> {
+        let mut message = Message::new(QUERY_ID, MessageType::Response, OpCode::Query);
+        message.metadata.recursion_desired = true;
+        let name = Name::from_ascii(NAME).expect("name");
+        message.add_query(Query::query(name.clone(), RecordType::A));
+        for address in ADDRESSES {
+            message.add_answer(Record::from_rdata(name.clone(), 300, RData::A(A(address))));
+        }
+        message.to_vec().expect("hickory encode")
+    }
+
+    fn proxima_addresses(msg: &[u8]) -> Vec<Ipv4Addr> {
+        let header = parse_header(msg).expect("header");
+        let (_question, question_len) = parse_question(msg, 12).expect("question");
+        let mut cursor = 12 + question_len;
+        let mut addresses = Vec::with_capacity(usize::from(header.ancount));
+        for _ in 0..header.ancount {
+            let (record, used) = parse_record(msg, cursor).expect("record");
+            if let ProximaRData::A(address) = record.rdata {
+                addresses.push(address);
+            }
+            cursor += used;
+        }
+        addresses
+    }
+
+    fn hickory_addresses(msg: &[u8]) -> Vec<Ipv4Addr> {
+        let message = Message::from_vec(msg).expect("hickory decode");
+        let address = |record: &Record| match &record.data {
+            RData::A(A(address)) => Some(*address),
+            _ => None,
+        };
+        message.answers.iter().filter_map(address).collect()
+    }
+
+    // times encoding one A query and decoding the canned reply to an address list
+    pub fn bench_resolve(criterion: &mut Criterion) {
+        let reply = canned_reply();
+        let mut proxima_out = Vec::with_capacity(64);
+        proxima_query(&mut proxima_out);
+        assert_eq!(proxima_out, hickory_query(), "query bytes differ");
+        assert_eq!(proxima_addresses(&reply), ADDRESSES);
+        assert_eq!(hickory_addresses(&reply), ADDRESSES);
+        let mut group = criterion.benchmark_group("dns_job_resolve-a-name");
+        group.measurement_time(Duration::from_secs(2));
+        group.bench_function("proxima", |bencher| {
+            bencher.iter(|| {
+                proxima_query(&mut proxima_out);
+                let addresses = proxima_addresses(std::hint::black_box(&reply));
+                std::hint::black_box((&proxima_out, addresses));
+            });
+        });
+        group.bench_function("hickory_proto", |bencher| {
+            bencher.iter(|| {
+                let query = hickory_query();
+                let addresses = hickory_addresses(std::hint::black_box(&reply));
+                std::hint::black_box((query, addresses));
+            });
+        });
+        group.finish();
+    }
+}
+
 criterion_group!(
     benches,
     proxima_parse,
     parity_parse,
     hickory_parse,
-    workload_count_a_records
+    workload_count_a_records,
+    job::bench_resolve
 );
 criterion_main!(benches);
