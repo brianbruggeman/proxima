@@ -1,11 +1,10 @@
 # Vendored GBNF grammars
 
 Source: llama.cpp (https://github.com/ggml-org/llama.cpp), `grammars/`.
-Commit: `f1ea206218210afb913ae2f5d2c51faed35915da` (tag `b11236`).
+Commit: `ba3c05f71da85cd0439e84ba42b0478b24d5db16` (tag `b11671`).
 License: MIT (llama.cpp `LICENSE`); the files are copied unmodified.
 
 Files: `json.gbnf`, `arithmetic.gbnf`, `list.gbnf`, `chess.gbnf`.
 
-The spec pins llama.cpp `b11671` for the later oracle test. That tag was not
-available in the local clone when these were vendored, so they come from
-`b11236`; re-vendor from `b11671` when it is fetched.
+`b11671` is the pin the spec names for the oracle test. These four files are
+byte-identical at `b11236`, so re-vendoring changed no grammar text.

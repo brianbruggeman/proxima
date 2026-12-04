@@ -90,6 +90,43 @@ fn repetition_past_the_sized_limit_is_refused() {
     );
 }
 
+// llama.cpp b11671 `llama_grammar_parser::parse`, run on the same text: an
+// empty `[]` or `[^]` is ACCEPTED and pushes no element, so `"a" [] "b"` is
+// one rule `[a] [b]`.
+#[test]
+fn empty_character_class_lowers_to_nothing_as_llama_cpp_does() {
+    for text in ["root ::= \"a\" [] \"b\"\n", "root ::= \"a\" [^] \"b\"\n"] {
+        let grammar = lower(text).expect("llama.cpp accepts an empty class");
+
+        assert_eq!(grammar.rules.len(), 1, "{text}");
+        assert_eq!(single_chars(&grammar.rules[0].alternatives[0]), vec![97, 98], "{text}");
+    }
+    let alone = lower("root ::= []\n").expect("llama.cpp accepts a rule that is only []");
+    assert_eq!(alone.rules[0].alternatives, vec![Vec::new()]);
+}
+
+// llama.cpp: `"a" []*` is "expecting preceding item to */+/?/{": the empty
+// class is still an item boundary, so the repetition has nothing to repeat.
+#[test]
+fn repetition_after_an_empty_character_class_is_refused_as_syntax() {
+    let result = lower("root ::= \"a\" []*\n");
+
+    assert!(matches!(result, Err(TokenizerError::Syntax { .. })), "{result:?}");
+}
+
+// llama.cpp: `std::stoull` throws out_of_range, the parse returns false.
+#[test]
+fn repetition_count_that_overflows_u64_is_refused_as_llama_cpp_rejects_it() {
+    for count in ["99999999999999999999", "1,99999999999999999999"] {
+        let result = lower(&format!("root ::= \"a\"{{{count}}}\n"));
+
+        assert!(
+            matches!(result, Err(TokenizerError::RepetitionTooLarge { .. })),
+            "{count}: {result:?}"
+        );
+    }
+}
+
 #[test]
 fn vocabulary_token_terminal_is_refused_at_its_offset() {
     let result = lower("root ::= \"a\" <[1234]>\n");

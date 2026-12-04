@@ -332,13 +332,15 @@ impl<'a> Parser<'a> {
             }
             ranges.push(CharRange { lo, hi });
         }
-        if ranges.is_empty() {
-            return Err(syntax(pos, "character class member"));
-        }
         sequence.begin_unit();
-        sequence
-            .items
-            .push(Element::Chars(CharSet { negated, ranges }));
+        // llama.cpp pushes nothing for `[]` and `[^]`: the class vanishes from
+        // the sequence (it does not match nothing), and a repetition applied
+        // to it is the "item before repetition" refusal.
+        if !ranges.is_empty() {
+            sequence
+                .items
+                .push(Element::Chars(CharSet { negated, ranges }));
+        }
         Ok(self.space(pos + 1, nested))
     }
 
