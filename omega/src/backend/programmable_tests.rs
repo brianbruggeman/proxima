@@ -3,6 +3,7 @@ use crate::config::ResourceConstraints;
 use proxima_numeric::DType;
 use proxima_numeric::codec::Codec;
 use proxima_numeric::packed_rows::PackedRows;
+use proxima_telemetry::metric::Counter;
 use proxima_tensor::bind::LeafFormats;
 use proxima_tensor::map::{self, IndexMap};
 use proxima_tensor::{Extent, ScalarOp, bind_unfused, bind_with_fusion, infer};
@@ -53,9 +54,8 @@ fn cpu_plan_mut(plan: &mut Plan) -> &mut CpuPlan {
 fn config_plan_cpu_executes_named_two_outputs() {
     let (program, outputs) = fixture();
     let named = named(&[1.0, -2.0, 3.0, -4.0], &[10.0, 20.0, 30.0, 40.0]);
-    let (mut plan, report) =
-        plan_named_with_config(&cpu_config(), &program, &[], &named, &outputs)
-            .expect("configured CPU fixture must plan");
+    let (mut plan, report) = plan_named_with_config(&cpu_config(), &program, &[], &named, &outputs)
+        .expect("configured CPU fixture must plan");
     assert_eq!(report.len(), 1);
     assert_eq!(report[0].resolved_op_count, 2);
     assert_outputs(
@@ -87,11 +87,17 @@ fn measuring_a_cpu_candidate_binds_once_across_identity_and_executes() {
         plan_configured_candidate(&config, Engine::Cpu, None, &program, &[], &named, &outputs)
     });
     let mut seeded = planned.expect("the CPU candidate must plan");
-    assert_eq!(plan_binds, 1, "the entry's one lowering is the plan's only bind");
-    let (executed, execute_binds) = crate::bind_plan::BIND_AND_LOWER_CALLS
-        .scoped(|| execute_plan_named(&mut seeded, &named));
+    assert_eq!(
+        plan_binds, 1,
+        "the entry's one lowering is the plan's only bind"
+    );
+    let (executed, execute_binds) =
+        crate::bind_plan::BIND_AND_LOWER_CALLS.scoped(|| execute_plan_named(&mut seeded, &named));
     executed.expect("the seeded CPU plan must execute");
-    assert_eq!(execute_binds, 0, "the first execute takes the lowered program");
+    assert_eq!(
+        execute_binds, 0,
+        "the first execute takes the lowered program"
+    );
 
     let (measured, binds) = crate::bind_plan::BIND_AND_LOWER_CALLS.scoped(|| {
         let mut plan =
@@ -252,9 +258,8 @@ fn host_element_packed_input_matches_decoded_values_bit_for_bit() {
 fn config_plan_cpu_reuses_same_shape_with_fresh_data() {
     let (program, outputs) = fixture();
     let first = named(&[1.0, -2.0, 3.0, -4.0], &[10.0, 20.0, 30.0, 40.0]);
-    let (mut plan, _) =
-        plan_named_with_config(&cpu_config(), &program, &[], &first, &outputs)
-            .expect("CPU repeat fixture must plan");
+    let (mut plan, _) = plan_named_with_config(&cpu_config(), &program, &[], &first, &outputs)
+        .expect("CPU repeat fixture must plan");
     assert_outputs(
         &execute_plan_named(&mut plan, &first).expect("first call"),
         &[11.0, 18.0, 33.0, 36.0],
@@ -325,9 +330,8 @@ fn config_plan_numeric_bits_reach_cpu_binder() {
 fn config_plan_fusion_false_keeps_chain_nodes() {
     let (program, outputs) = fixture();
     let named = named(&[1.0, -2.0, 3.0, -4.0], &[10.0, 20.0, 30.0, 40.0]);
-    let (plan, report) =
-        plan_named_with_config(&cpu_config(), &program, &[], &named, &outputs)
-            .expect("unfused fixture must plan");
+    let (plan, report) = plan_named_with_config(&cpu_config(), &program, &[], &named, &outputs)
+        .expect("unfused fixture must plan");
     assert!(
         !cpu_plan(&plan)
             .execution_config
@@ -408,9 +412,8 @@ fn config_plan_npu_ane_vulkan_names_are_rejected() {
 fn config_plan_changed_input_codec_fails_before_mutation() {
     let (program, outputs) = fixture();
     let first = named(&[1.0, -2.0, 3.0, -4.0], &[10.0, 20.0, 30.0, 40.0]);
-    let (mut plan, _) =
-        plan_named_with_config(&cpu_config(), &program, &[], &first, &outputs)
-            .expect("input contract fixture");
+    let (mut plan, _) = plan_named_with_config(&cpu_config(), &program, &[], &first, &outputs)
+        .expect("input contract fixture");
     let before = cpu_plan(&plan)
         .free_buffers
         .0
@@ -519,9 +522,8 @@ fn sample_row(engine: Engine, driver: Option<GpuDriver>, samples: &[u128]) -> Ca
 fn config_selection_configured_executes_no_trials() {
     let (program, outputs) = fixture();
     let named = named(&[1.0, -2.0, 3.0, -4.0], &[10.0, 20.0, 30.0, 40.0]);
-    let (_, report) =
-        plan_named_with_config(&cpu_config(), &program, &[], &named, &outputs)
-            .expect("configured mode");
+    let (_, report) = plan_named_with_config(&cpu_config(), &program, &[], &named, &outputs)
+        .expect("configured mode");
     assert_eq!(report.len(), 1);
     assert!(report[0].warmup_ns.is_empty());
     assert!(report[0].execution_ns.is_empty());
@@ -970,8 +972,11 @@ fn config_metal_affine_matmul_named_program() {
 #[cfg(all(feature = "metal", target_os = "macos"))]
 #[test]
 fn config_metal_cap_failure_precedes_upload_and_dispatch() {
-    #[cfg(feature = "instrument")]
-    let before = metal::metal_stage_totals();
+    Counter::isolated(config_metal_cap_failure_precedes_upload_and_dispatch_body);
+}
+
+#[cfg(all(feature = "metal", target_os = "macos"))]
+fn config_metal_cap_failure_precedes_upload_and_dispatch_body() {
     let (program, outputs) = fixture();
     let named = named(&[1.0, -2.0, 3.0, -4.0], &[10.0, 20.0, 30.0, 40.0]);
     let config = metal_config()
@@ -991,13 +996,10 @@ fn config_metal_cap_failure_precedes_upload_and_dispatch() {
     #[cfg(feature = "instrument")]
     {
         let after = metal::metal_stage_totals();
-        assert_eq!(before.output_buffer_allocations, 0);
-        assert_eq!(before.block_upload_calls, 0);
-        assert_eq!(before.encode_dispatch_calls, 0);
         assert_eq!(after.output_buffer_allocations, 0);
         assert_eq!(after.block_upload_calls, 0);
         assert_eq!(after.encode_dispatch_calls, 0);
-        println!("metal_refusal_stages_before={before:?} after={after:?}");
+        println!("metal_refusal_stages after={after:?}");
     }
 }
 
@@ -1129,8 +1131,11 @@ fn config_wgpu_affine_matmul_named_program() {
 #[cfg(feature = "wgpu-backend")]
 #[test]
 fn config_wgpu_cap_failure_precedes_upload_and_dispatch() {
-    #[cfg(feature = "instrument")]
-    assert_eq!(wgpu_driver::wgpu_stage_totals(), (0, 0, 0, 0));
+    Counter::isolated(config_wgpu_cap_failure_precedes_upload_and_dispatch_body);
+}
+
+#[cfg(feature = "wgpu-backend")]
+fn config_wgpu_cap_failure_precedes_upload_and_dispatch_body() {
     let (program, outputs) = fixture();
     let named = named(&[1.0, -2.0, 3.0, -4.0], &[10.0, 20.0, 30.0, 40.0]);
     let mut config = wgpu_config();
@@ -1174,8 +1179,11 @@ fn config_wgpu_cap_failure_precedes_upload_and_dispatch() {
 #[cfg(feature = "wgpu-backend")]
 #[test]
 fn config_wgpu_same_shape_execution_resource_census() {
-    #[cfg(feature = "instrument")]
-    assert_eq!(wgpu_driver::wgpu_stage_totals(), (0, 0, 0, 0));
+    Counter::isolated(config_wgpu_same_shape_execution_resource_census_body);
+}
+
+#[cfg(feature = "wgpu-backend")]
+fn config_wgpu_same_shape_execution_resource_census_body() {
     let (program, outputs) = fixture();
     let named = named(&[1.0, -2.0, 3.0, -4.0], &[10.0, 20.0, 30.0, 40.0]);
     let (mut plan, _) = plan_named_with_config(&wgpu_config(), &program, &[], &named, &outputs)
@@ -1390,6 +1398,10 @@ fn config_cuda_same_shape_execution_resource_census() {
 
 #[test]
 fn a_gpu_upload_of_named_blocks_moves_the_shared_copied_bytes_by_their_byte_length() {
+    Counter::isolated(a_gpu_upload_of_named_blocks_body);
+}
+
+fn a_gpu_upload_of_named_blocks_body() {
     if GpuDriver::for_target().is_none() {
         return;
     }

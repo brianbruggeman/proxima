@@ -175,9 +175,11 @@ deferred-metric-fold = ["instrument-metrics", "lossless-backpressure"]
 otlp-http    = ["std", "dep:prost"]
 otlp-grpc    = ["otlp-http"]
 macros       = ["dep:proxima-macros"]
-# scoped-counters: `Counter::scoped`, a per-thread delta for parallel tests. Adds a
-# thread-local check to every `Counter::add`, so it is for test builds only
-# (enable via a dev-dependency); off, `add` is a single atomic fetch_add.
+# scoped-counters: `Counter::scoped` (a per-thread delta) and `Counter::isolated`
+# (thread-private accumulators, so a snapshot-and-reset reader sees only its own
+# thread) for parallel tests. Adds thread-local checks to every `Counter::add`
+# and a thread-local read to `get` and `snapshot_and_reset`, so it is for test
+# builds only (enable via a dev-dependency); off, `add` is a single atomic fetch_add.
 scoped-counters = ["std"]
 tee-generic  = ["std"]
 tracing-init = ["std", "dep:tracing-subscriber"]

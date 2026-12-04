@@ -25,9 +25,11 @@
 ))]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+use proxima_numeric::{DType, NumericPolicy};
+#[cfg(feature = "instrument")]
+use proxima_telemetry::metric::Counter;
 use proxima_tensor::spec::{append_delta_net_step, elementwise};
 use proxima_tensor::{BoundOpKind, Extent, NodeId, Op, ScalarOp, append};
-use proxima_numeric::{DType, NumericPolicy};
 
 /// Deterministic, non-degenerate fill -- real-shaped small values, never
 /// all-zero/all-one filler (guiding-principle 9).
@@ -313,13 +315,15 @@ fn a_warm_unplaced_state_out_step_allocates_no_device_buffers() {
     )
     .expect("plans the fused gated delta net step");
 
-    let _ = omega::metal::metal_stage_totals();
-    let cold = omega::execute_plan_with_placements(&plan, &blocks, &[], &[], &mut Vec::new())
-        .expect("cold step resolves the plan and runs");
-    let cold_totals = omega::metal::metal_stage_totals();
-    let warm = omega::execute_plan_with_placements(&plan, &blocks, &[], &[], &mut Vec::new())
-        .expect("warm step runs");
-    let warm_totals = omega::metal::metal_stage_totals();
+    let (cold, cold_totals, warm, warm_totals) = Counter::isolated(|| {
+        let _ = omega::metal::metal_stage_totals();
+        let cold = omega::execute_plan_with_placements(&plan, &blocks, &[], &[], &mut Vec::new())
+            .expect("cold step resolves the plan and runs");
+        let cold_totals = omega::metal::metal_stage_totals();
+        let warm = omega::execute_plan_with_placements(&plan, &blocks, &[], &[], &mut Vec::new())
+            .expect("warm step runs");
+        (cold, cold_totals, warm, omega::metal::metal_stage_totals())
+    });
 
     assert!(
         cold_totals.output_buffer_allocations > 0,

@@ -3789,22 +3789,24 @@ async fn a_carried_kv_cache_is_copied_to_the_device_once_and_the_second_decode_s
     );
     let row_bytes = std::mem::size_of_val(first_row.as_slice()) as u64;
     let cache_bytes = std::mem::size_of_val(cache_block.as_slice()) as u64;
-    let _ = omega::backend::stage_totals();
+    let (first, second) = proxima_telemetry::metric::Counter::isolated(|| {
+        let _ = omega::backend::stage_totals();
 
-    let first_named: Vec<(&str, QuantizedBlock<'_>)> = vec![
-        ("cache", QuantizedBlock::from(cache_block.as_slice())),
-        ("row", QuantizedBlock::from(first_row.as_slice())),
-    ];
-    execute_plan_named(&mut plan, &first_named).expect("first decode step executes");
-    let first = omega::backend::stage_totals();
+        let first_named: Vec<(&str, QuantizedBlock<'_>)> = vec![
+            ("cache", QuantizedBlock::from(cache_block.as_slice())),
+            ("row", QuantizedBlock::from(first_row.as_slice())),
+        ];
+        execute_plan_named(&mut plan, &first_named).expect("first decode step executes");
+        let first = omega::backend::stage_totals();
 
-    let second_row = appended_row_values(1);
-    let second_named: Vec<(&str, QuantizedBlock<'_>)> = vec![
-        ("cache", QuantizedBlock::from(&cache_block[..0])),
-        ("row", QuantizedBlock::from(second_row.as_slice())),
-    ];
-    execute_plan_named(&mut plan, &second_named).expect("second decode step executes");
-    let second = omega::backend::stage_totals();
+        let second_row = appended_row_values(1);
+        let second_named: Vec<(&str, QuantizedBlock<'_>)> = vec![
+            ("cache", QuantizedBlock::from(&cache_block[..0])),
+            ("row", QuantizedBlock::from(second_row.as_slice())),
+        ];
+        execute_plan_named(&mut plan, &second_named).expect("second decode step executes");
+        (first, omega::backend::stage_totals())
+    });
 
     assert_eq!(
         first.block_copied_bytes,

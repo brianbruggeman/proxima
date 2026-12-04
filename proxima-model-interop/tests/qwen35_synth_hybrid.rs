@@ -21,11 +21,13 @@
 mod fixture;
 
 use proxima_gguf::types::GgmlType;
-use proxima_numeric::NumericFormat;
 use proxima_gguf::writer::{GgufModel, write_complete};
 #[cfg(all(feature = "metal", target_os = "macos"))]
 use proxima_model_interop::GPU_LAYERS_ALL;
 use proxima_model_interop::{ContextLength, LoadedModel, ServingConfig};
+use proxima_numeric::NumericFormat;
+#[cfg(all(feature = "metal", feature = "instrument", target_os = "macos"))]
+use proxima_telemetry::metric::Counter;
 
 fn build_fixture_bytes() -> Vec<u8> {
     let mut metadata = fixture::architecture_metadata();
@@ -199,11 +201,13 @@ async fn qwen35_full_graph_metal_places_state_and_bounds_readback() {
 
     let loaded_first =
         LoadedModel::load(&parsed, &file_bytes).expect("load synthetic qwen35 checkpoint");
-    let _ = omega::metal::metal_stage_totals();
-    let (first_ids, _, _) = loaded_first
-        .generate_with_serving_config("hi", token_count, config)
-        .expect("synthetic qwen35 full-graph metal forward failed (first run)");
-    let totals = omega::metal::metal_stage_totals();
+    let (first_ids, totals) = Counter::isolated(|| {
+        let _ = omega::metal::metal_stage_totals();
+        let (first_ids, _, _) = loaded_first
+            .generate_with_serving_config("hi", token_count, config)
+            .expect("synthetic qwen35 full-graph metal forward failed (first run)");
+        (first_ids, omega::metal::metal_stage_totals())
+    });
 
     let loaded_second =
         LoadedModel::load(&parsed, &file_bytes).expect("load synthetic qwen35 checkpoint");
@@ -216,6 +220,9 @@ async fn qwen35_full_graph_metal_places_state_and_bounds_readback() {
         first_ids, second_ids,
         "placed full-graph decode must be bit-identical across repeated runs of the same fixture"
     );
+    // decode drains the counters every step (decode.rs snapshot-and-reset), so
+    // the scope holds only what the final step left; the bound is a ceiling on
+    // that residue, not the whole run's readbacks
     assert!(
         totals.readback_calls <= first_ids.len() as u64,
         "readback_calls={} exceeds the token count ({}); state/KV roots are \
@@ -244,14 +251,20 @@ async fn qwen35_hybrid_metal_places_state_and_matches_cpu_ids() {
     let mut config = supported_config(GPU_LAYERS_ALL);
     config.moe_pre_gather = false;
     let metal_loaded = LoadedModel::load(&parsed, &file_bytes).expect("load synthetic checkpoint");
-    let _ = omega::metal::metal_stage_totals();
-    let (metal_ids, _, _) = metal_loaded
-        .generate_with_serving_config("hi", token_count, config)
-        .expect("metal forward must select the placed arm, not fail with NoDecodeArm");
-    let totals = omega::metal::metal_stage_totals();
+    let (metal_ids, totals) = Counter::isolated(|| {
+        let _ = omega::metal::metal_stage_totals();
+        let (metal_ids, _, _) = metal_loaded
+            .generate_with_serving_config("hi", token_count, config)
+            .expect("metal forward must select the placed arm, not fail with NoDecodeArm");
+        (metal_ids, omega::metal::metal_stage_totals())
+    });
 
     assert!(!metal_ids.is_empty());
-    assert_eq!(metal_ids, cpu_ids, "placed Metal decode must equal the CPU engine's ids");
+    assert_eq!(
+        metal_ids, cpu_ids,
+        "placed Metal decode must equal the CPU engine's ids"
+    );
+    // same residue-only reading as the full-graph test above
     assert!(
         totals.readback_calls <= metal_ids.len() as u64,
         "readback_calls={} exceeds token count {}: state is crossing the host",

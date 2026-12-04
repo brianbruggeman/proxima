@@ -23,12 +23,16 @@
 ))]
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::too_many_lines)]
 
+use proxima_numeric::{DType, NumericPolicy};
+#[cfg(feature = "instrument")]
+use proxima_telemetry::metric::Counter;
 use proxima_tensor::spec::{
     elementwise, gathered_expert_product, input_leaf, reduce, scalar_constant,
 };
 use proxima_tensor::test_support::Lcg;
-use proxima_tensor::{BoundOpKind, Extent, NodeId, Op, QuantizedBlock, ReduceInit, ScalarOp, append};
-use proxima_numeric::{DType, NumericPolicy};
+use proxima_tensor::{
+    BoundOpKind, Extent, NodeId, Op, QuantizedBlock, ReduceInit, ScalarOp, append,
+};
 
 const EMBEDDING: u32 = 256;
 const EXPERT_HIDDEN: u32 = 64;
@@ -479,8 +483,8 @@ fn round_batched_launch_forms(fixture: &RoutesFirstProgram) -> Vec<&'static str>
         .iter()
         .filter(|op| matches!(op.kind, BoundOpKind::RoundBatchedReduce { .. }))
         .map(|op| {
-            let kernel = omega::emit(op, NumericPolicy::default())
-                .expect("round-batched reduce emits");
+            let kernel =
+                omega::emit(op, NumericPolicy::default()).expect("round-batched reduce emits");
             match kernel.grid.grid2d {
                 Some(_) => "flat",
                 None => "linear",
@@ -512,13 +516,15 @@ fn a_warm_round_batched_step_allocates_no_device_buffers() {
     )
     .expect("metal plans the routes-first moe projections");
 
-    let _ = omega::metal::metal_stage_totals();
-    let cold = omega::execute_plan_named_with_placements(&plan, &named, &[], &[])
-        .expect("cold step resolves the folds and runs");
-    let cold_totals = omega::metal::metal_stage_totals();
-    let warm =
-        omega::execute_plan_named_with_placements(&plan, &named, &[], &[]).expect("warm step runs");
-    let warm_totals = omega::metal::metal_stage_totals();
+    let (cold, cold_totals, warm, warm_totals) = Counter::isolated(|| {
+        let _ = omega::metal::metal_stage_totals();
+        let cold = omega::execute_plan_named_with_placements(&plan, &named, &[], &[])
+            .expect("cold step resolves the folds and runs");
+        let cold_totals = omega::metal::metal_stage_totals();
+        let warm = omega::execute_plan_named_with_placements(&plan, &named, &[], &[])
+            .expect("warm step runs");
+        (cold, cold_totals, warm, omega::metal::metal_stage_totals())
+    });
 
     assert!(
         cold_totals.output_buffer_allocations > 0,

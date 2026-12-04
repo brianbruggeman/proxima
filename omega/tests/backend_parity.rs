@@ -15,6 +15,8 @@ use omega::backend::{Engine, GpuDriver, execute_plan_named, plan_named};
 #[cfg(feature = "instrument")]
 use omega::metal::metal_stage_totals;
 use proxima_numeric::NumericPolicy;
+#[cfg(feature = "instrument")]
+use proxima_telemetry::metric::Counter;
 
 mod support;
 use support::{as_named_blocks, gpu_oracle_numeric_policy, real_forward_fixture};
@@ -126,10 +128,12 @@ fn metal_wrapper_reuses_resolved_dispatches_and_output_storage() {
     let raw_plan =
         omega::metal::plan_named(&program, &symbols, &named, &roots, NumericPolicy::default())
             .expect("raw Metal plan resolves the real forward");
-    let _ = metal_stage_totals();
-    let raw = omega::metal::execute_plan_named(&raw_plan, &named)
-        .expect("the unplaced executor runs the real forward");
-    let raw_totals = metal_stage_totals();
+    let (raw, raw_totals) = Counter::isolated(|| {
+        let _ = metal_stage_totals();
+        let raw = omega::metal::execute_plan_named(&raw_plan, &named)
+            .expect("the unplaced executor runs the real forward");
+        (raw, metal_stage_totals())
+    });
 
     let mut stable_plan = plan_named(
         Engine::Gpu,
@@ -141,13 +145,15 @@ fn metal_wrapper_reuses_resolved_dispatches_and_output_storage() {
         NumericPolicy::default(),
     )
     .expect("backend wrapper plans the same real forward");
-    let _ = metal_stage_totals();
-    let first = execute_plan_named(&mut stable_plan, &named)
-        .expect("the stable executor runs the first step");
-    let first_totals = metal_stage_totals();
-    let second = execute_plan_named(&mut stable_plan, &named)
-        .expect("the stable executor runs the second step");
-    let second_totals = metal_stage_totals();
+    let (first, first_totals, second, second_totals) = Counter::isolated(|| {
+        let _ = metal_stage_totals();
+        let first = execute_plan_named(&mut stable_plan, &named)
+            .expect("the stable executor runs the first step");
+        let first_totals = metal_stage_totals();
+        let second = execute_plan_named(&mut stable_plan, &named)
+            .expect("the stable executor runs the second step");
+        (first, first_totals, second, metal_stage_totals())
+    });
 
     assert_eq!(first.root(), raw.root());
     assert_eq!(second.root(), raw.root());

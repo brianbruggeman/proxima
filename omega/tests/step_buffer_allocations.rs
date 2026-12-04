@@ -12,13 +12,17 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use omega::metal::metal_stage_totals;
+use proxima_telemetry::metric::Counter;
 
 mod lookup {
     use omega::MetalError;
-    use proxima_tensor::{AxisIndex, AxisTerm, Extent, IndexMap, IndexPattern, NodeId, Op, QuantizedBlock, ScalarOp, TensorError, append, projection};
     use proxima_numeric::{DType, NumericPolicy};
+    use proxima_tensor::{
+        AxisIndex, AxisTerm, Extent, IndexMap, IndexPattern, NodeId, Op, QuantizedBlock, ScalarOp,
+        TensorError, append, projection,
+    };
 
-    use super::metal_stage_totals;
+    use super::{Counter, metal_stage_totals};
 
     fn embedding_lookup_program(vocab: u32, dim: u32, seq: u32) -> (Vec<Op>, NodeId) {
         let mut program = Vec::new();
@@ -95,11 +99,13 @@ mod lookup {
             omega::execute_plan_named_with_placements(&plan, &lookup_blocks(&table, ids), &[], &[])
         };
 
-        let _ = metal_stage_totals();
-        run(&in_range).expect("first valid step runs and returns its fault buffer to the pool");
-        let cold_totals = metal_stage_totals();
-        let warm = run(&in_range).expect("second valid step runs");
-        let warm_totals = metal_stage_totals();
+        let (cold_totals, warm, warm_totals) = Counter::isolated(|| {
+            let _ = metal_stage_totals();
+            run(&in_range).expect("first valid step runs and returns its fault buffer to the pool");
+            let cold_totals = metal_stage_totals();
+            let warm = run(&in_range).expect("second valid step runs");
+            (cold_totals, warm, metal_stage_totals())
+        });
         assert!(
             cold_totals.output_buffer_allocations > 0,
             "the cold step must allocate its fault buffer, or the warm count proves nothing"
@@ -133,14 +139,14 @@ mod lookup {
 }
 
 mod routed_moe {
-    use super::metal_stage_totals;
+    use super::{Counter, metal_stage_totals};
     use omega::DispatchType;
+    use proxima_numeric::{DType, NumericPolicy};
     use proxima_tensor::spec::{
         Activation, ExpertGatingFunc, MoeFfnSpec, MoeProjectionStrategy, MoeRouter, append_moe_ffn,
         input_leaf, scalar_constant,
     };
     use proxima_tensor::{Extent, NodeId, Op, QuantizedBlock};
-    use proxima_numeric::{DType, NumericPolicy};
 
     const EXPERT_COUNT: u32 = 32;
     const EXPERTS_USED: u32 = 8;
@@ -226,13 +232,17 @@ mod routed_moe {
         )
         .expect("plans the full routed moe step");
 
-        let _ = metal_stage_totals();
-        let cold = omega::execute_plan_with_placements(&plan, &blocks, &[], &[], &mut Vec::new())
-            .expect("cold step builds the arena and runs");
-        let cold_totals = metal_stage_totals();
-        let warm = omega::execute_plan_with_placements(&plan, &blocks, &[], &[], &mut Vec::new())
-            .expect("warm step runs against the plan-owned buffers");
-        let warm_totals = metal_stage_totals();
+        let (cold, cold_totals, warm, warm_totals) = Counter::isolated(|| {
+            let _ = metal_stage_totals();
+            let cold =
+                omega::execute_plan_with_placements(&plan, &blocks, &[], &[], &mut Vec::new())
+                    .expect("cold step builds the arena and runs");
+            let cold_totals = metal_stage_totals();
+            let warm =
+                omega::execute_plan_with_placements(&plan, &blocks, &[], &[], &mut Vec::new())
+                    .expect("warm step runs against the plan-owned buffers");
+            (cold, cold_totals, warm, metal_stage_totals())
+        });
 
         assert!(
             cold_totals.output_buffer_allocations > 0 && cold_totals.physical_dispatch_calls > 0,
@@ -278,13 +288,17 @@ mod routed_moe {
         )
         .expect("plans the same step for the whole-slot layout");
 
-        let _ = metal_stage_totals();
-        let cold = omega::execute_plan_with_placements(&serial, &blocks, &[], &[], &mut Vec::new())
-            .expect("cold serial step builds the packed arena and runs");
-        let cold_totals = metal_stage_totals();
-        let warm = omega::execute_plan_with_placements(&serial, &blocks, &[], &[], &mut Vec::new())
-            .expect("warm serial step runs against the packed arena");
-        let warm_totals = metal_stage_totals();
+        let (cold, cold_totals, warm, warm_totals) = Counter::isolated(|| {
+            let _ = metal_stage_totals();
+            let cold =
+                omega::execute_plan_with_placements(&serial, &blocks, &[], &[], &mut Vec::new())
+                    .expect("cold serial step builds the packed arena and runs");
+            let cold_totals = metal_stage_totals();
+            let warm =
+                omega::execute_plan_with_placements(&serial, &blocks, &[], &[], &mut Vec::new())
+                    .expect("warm serial step runs against the packed arena");
+            (cold, cold_totals, warm, metal_stage_totals())
+        });
         let reference =
             omega::execute_plan_with_placements(&concurrent, &blocks, &[], &[], &mut Vec::new())
                 .expect("the concurrent whole-slot plan runs the same step");
