@@ -4,7 +4,7 @@
 //! `Abs`, `Celu`, `Elu`, `HardSigmoid`, `HardSwish`, `LeakyRelu`, `Mish` and
 //! `Swish`, and `SwiGLU`, `Selu`, `Softplus`, `Softsign`, `ThresholdedRelu`,
 //! `Shrink`, `PRelu` and `Clip`, and the reductions `ReduceL1`,
-//! `ReduceL2`. Each is a
+//! `ReduceL2`, `ReduceSumSquare`. Each is a
 //! composition of the same closed vocabulary the parent module teaches -- `Elementwise`, `Reduce`,
 //! `Constant` over [`ScalarOp`] bodies and [`IndexMap`] addressing -- so no
 //! new `Op` form or `ScalarOp` is introduced (see [`crate`]'s scope note).
@@ -1146,5 +1146,20 @@ pub(super) fn lower_reduce_l2(
     let total = reduce_sum_squares(program, &plan);
     let norm = pointwise(program, ScalarOp::SquareRoot, total, plan.kept.len());
     bind_reduced(values, node, &plan, norm);
+    Ok(())
+}
+
+/// `ReduceSumSquare(data, axes?; keepdims = 1, noop_with_empty_axes = 0)`:
+/// `ReduceSum(x * x)`, [`lower_reduce_l2`] without its square root. With a
+/// no-op reduction that is the square of the input, as Operators.md states.
+pub(super) fn lower_reduce_sum_square(
+    program: &mut Vec<Op>,
+    values: &mut alloc::collections::BTreeMap<String, Value>,
+    fold: &FoldState,
+    node: &NodeProto<'_>,
+) -> Result<(), LowerError> {
+    let plan = reduce_plan(values, fold, node)?;
+    let total = reduce_sum_squares(program, &plan);
+    bind_reduced(values, node, &plan, total);
     Ok(())
 }

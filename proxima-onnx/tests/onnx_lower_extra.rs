@@ -1033,3 +1033,50 @@ fn onnx_lower_extra_reduce_l2_noop_with_empty_axes_is_abs() {
 
     assert_close!("ReduceL2", actual, [2.0, 3.0, 0.5]);
 }
+
+// node test test_reduce_sum_square_do_not_keepdims_example: axes = [2], keepdims = 0
+#[test]
+fn onnx_lower_extra_reduce_sum_square_do_not_keepdims() {
+    let attribute = vec![int_attribute("keepdims", 0)];
+    let (actual, shape) =
+        reduce_example!("ReduceSumSquare", attribute, Some(&[2])).expect("lower ReduceSumSquare");
+
+    assert_close!(
+        "ReduceSumSquare",
+        actual,
+        [5.0, 25.0, 61.0, 113.0, 181.0, 265.0]
+    );
+    assert_eq!(shape, vec![3, 2]);
+}
+
+// node test test_reduce_sum_square_keepdims_example: axes = [2], keepdims = 1
+#[test]
+fn onnx_lower_extra_reduce_sum_square_keepdims() {
+    let (actual, _) =
+        reduce_example!("ReduceSumSquare", Vec::new(), Some(&[2])).expect("lower ReduceSumSquare");
+
+    assert_close!(
+        "ReduceSumSquare",
+        actual,
+        [5.0, 25.0, 61.0, 113.0, 181.0, 265.0]
+    );
+}
+
+// node test test_reduce_sum_square_default_axes_keepdims_example: 1^2 + ... + 12^2
+#[test]
+fn onnx_lower_extra_reduce_sum_square_empty_axes_input_reduces_every_axis() {
+    let (actual, _) =
+        reduce_example!("ReduceSumSquare", Vec::new(), Some(&[])).expect("lower ReduceSumSquare");
+
+    assert_close!("ReduceSumSquare", actual, [650.0]);
+}
+
+// noop_with_empty_axes: the square of the input
+#[test]
+fn onnx_lower_extra_reduce_sum_square_noop_with_empty_axes_is_the_square() {
+    let attribute = vec![int_attribute("noop_with_empty_axes", 1)];
+    let (actual, _) = reduce!("ReduceSumSquare", attribute, None, &[3], &[-2.0, 3.0, -0.5])
+        .expect("lower ReduceSumSquare");
+
+    assert_close!("ReduceSumSquare", actual, [4.0, 9.0, 0.25]);
+}

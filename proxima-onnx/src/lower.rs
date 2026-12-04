@@ -551,6 +551,7 @@ pub const SUPPORTED_OPS: &[&str] = &[
     "Clip",
     "ReduceL1",
     "ReduceL2",
+    "ReduceSumSquare",
 ];
 
 fn lower_node(
@@ -642,6 +643,7 @@ fn lower_node(
         "Clip" => extra::lower_clip(program, values, node),
         "ReduceL1" => extra::lower_reduce_l1(program, values, fold, node),
         "ReduceL2" => extra::lower_reduce_l2(program, values, fold, node),
+        "ReduceSumSquare" => extra::lower_reduce_sum_square(program, values, fold, node),
         other => Err(LowerError::UnsupportedOp {
             name: node.name.to_string(),
             op_type: other.to_string(),
