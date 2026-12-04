@@ -12,11 +12,11 @@ default = ["embedded-model"]
 embedded-model = []
 
 [dependencies]
-# machine-local path dep: requires a checkout of tracel-ai/burn at
-# ~/repos/others/burn (same precedent as scripts/torch_reference's external
+# relative path dep: requires a checkout of tracel-ai/burn at
+# ../../../../others/burn (relative to this directory, i.e. <repos>/others/burn beside the proxima checkout) (same precedent as scripts/torch_reference's external
 # checkout). Not vendored, not fetched by this build -- clone it yourself
 # first (see discipline.md ROW 187 for the SHA this row measured against).
-burn = { path = "/Users/brianbruggeman/repos/others/burn/crates/burn", default-features = false, features = ["std", "ndarray", "dataset", "vision"] }
+burn = { path = "../../../../others/burn/crates/burn", default-features = false, features = ["std", "ndarray", "dataset", "vision"] }
 
 [build-dependencies]
 # default-features off: burn-import's default set includes "safetensors",
@@ -25,4 +25,4 @@ burn = { path = "/Users/brianbruggeman/repos/others/burn/crates/burn", default-f
 # break burn-import's own non-exhaustive match; see discipline.md ROW 187
 # notes). "onnx" alone is sufficient for ModelGen and does not depend on
 # candle-core at all.
-burn-import = { path = "/Users/brianbruggeman/repos/others/burn/crates/burn-import", default-features = false, features = ["onnx"] }
+burn-import = { path = "../../../../others/burn/crates/burn-import", default-features = false, features = ["onnx"] }
