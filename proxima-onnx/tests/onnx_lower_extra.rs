@@ -1337,3 +1337,95 @@ fn onnx_lower_extra_mean_broadcasts_multidirectionally() {
     assert_close!("Mean", actual, [5.5, 11.0, 16.5, 7.0, 12.5, 18.0]);
     assert_eq!(shape, vec![2, 3]);
 }
+
+const HARDMAX_INPUT: [ConstantLiteral; 9] = [1.0, 5.0, 2.0, 4.0, 5.0, 0.0, 4.0, 1.0, 9.0];
+
+fn hardmax(
+    attribute: Vec<AttributeProto<'static>>,
+    shape: &[i64],
+    data: &[ConstantLiteral],
+) -> Result<(Vec<ConstantLiteral>, Vec<u64>), LowerError> {
+    run(
+        vec![node("Hardmax", &["x"], "y", attribute)],
+        vec![float_tensor("x", shape, data)],
+    )
+}
+
+// node test test_hardmax_example: one-hot at each row's maximum (default axis -1)
+#[test]
+fn onnx_lower_extra_hardmax_node_example() {
+    let input = [
+        3.0, 0.0, 1.0, 2.0, 2.0, 5.0, 1.0, 0.0, 0.0, 1.0, 3.0, 2.0, 0.0, 1.0, 2.0, 3.0,
+    ];
+    let (actual, shape) = hardmax(Vec::new(), &[4, 4], &input).expect("lower Hardmax");
+
+    let expected = [
+        1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0,
+    ];
+    assert_close!("Hardmax", actual, expected);
+    assert_eq!(shape, vec![4, 4]);
+}
+
+// node test test_hardmax_one_hot: ties resolve to the first occurrence
+#[test]
+fn onnx_lower_extra_hardmax_ties_pick_the_first_occurrence() {
+    let (actual, _) = hardmax(Vec::new(), &[1, 4], &[3.0, 3.0, 3.0, 1.0]).expect("lower Hardmax");
+
+    assert_close!("Hardmax", actual, [1.0, 0.0, 0.0, 0.0]);
+}
+
+// default axis -1: rows [1, 5, 2], [4, 5, 0], [4, 1, 9] peak at columns 1, 1, 2
+#[test]
+fn onnx_lower_extra_hardmax_default_axis_is_the_last() {
+    let (actual, _) = hardmax(Vec::new(), &[3, 3], &HARDMAX_INPUT).expect("lower Hardmax");
+
+    assert_close!(
+        "Hardmax",
+        actual,
+        [0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]
+    );
+}
+
+// node test test_hardmax_axis_0: column 0 [1, 4, 4] ties at rows 1 and 2, column 1 [5, 5, 1] at rows 0 and 1
+#[test]
+fn onnx_lower_extra_hardmax_axis_zero_picks_per_column() {
+    let (actual, _) =
+        hardmax(vec![int_attribute("axis", 0)], &[3, 3], &HARDMAX_INPUT).expect("lower Hardmax");
+
+    assert_close!(
+        "Hardmax",
+        actual,
+        [0.0, 1.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0]
+    );
+}
+
+// node test test_hardmax_negative_axis: axis = -2 is axis 0 of a rank-2 input
+#[test]
+fn onnx_lower_extra_hardmax_negative_axis() {
+    let (actual, _) =
+        hardmax(vec![int_attribute("axis", -2)], &[3, 3], &HARDMAX_INPUT).expect("lower Hardmax");
+
+    assert_close!(
+        "Hardmax",
+        actual,
+        [0.0, 1.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0]
+    );
+}
+
+// rank 3, axis = 1: the middle axis picks per (batch, column)
+#[test]
+fn onnx_lower_extra_hardmax_middle_axis_of_rank_three() {
+    let input = [1.0, 2.0, 3.0, 4.0, 8.0, 7.0, 6.0, 5.0];
+    let (actual, shape) =
+        hardmax(vec![int_attribute("axis", 1)], &[2, 2, 2], &input).expect("lower Hardmax");
+
+    assert_close!("Hardmax", actual, [0.0, 0.0, 1.0, 1.0, 1.0, 1.0, 0.0, 0.0]);
+    assert_eq!(shape, vec![2, 2, 2]);
+}
+
+#[test]
+fn onnx_lower_extra_hardmax_rejects_an_axis_out_of_range() {
+    let outcome = hardmax(vec![int_attribute("axis", 3)], &[3, 3], &HARDMAX_INPUT);
+
+    assert_rejected(&outcome, "Hardmax", "axis 3");
+}

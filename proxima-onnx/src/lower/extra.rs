@@ -5,7 +5,8 @@
 //! `Swish`, and `SwiGLU`, `Selu`, `Softplus`, `Softsign`, `ThresholdedRelu`,
 //! `Shrink`, `PRelu` and `Clip`, and the reductions `ReduceL1`,
 //! `ReduceL2`, `ReduceSumSquare`,
-//! `ReduceLogSum`, `ReduceLogSumExp`, and the variadic `Sum` and `Mean`. Each is a
+//! `ReduceLogSum`, `ReduceLogSumExp`, and the variadic `Sum` and `Mean`, and
+//! `Hardmax`. Each is a
 //! composition of the same closed vocabulary the parent module teaches -- `Elementwise`, `Reduce`,
 //! `Constant` over [`ScalarOp`] bodies and [`IndexMap`] addressing -- so no
 //! new `Op` form or `ScalarOp` is introduced (see [`crate`]'s scope note).
@@ -1328,5 +1329,90 @@ pub(super) fn lower_mean(
         rank,
     );
     bind_output(values, node, 0, mean, total.shape);
+    Ok(())
+}
+
+/// `Hardmax(input; axis = -1)`: `1` at the first maximum along `axis`, `0`
+/// elsewhere, in the input's float dtype (Operators.md, opset 13 semantics).
+/// The first-occurrence rule is a composition, no argmax `ScalarOp` needed:
+/// `Reduce(maximum)` gives the row maximum, `Equal` against it marks every
+/// tie, `Select` keeps the [`Op::Iota`] position of each tie (the axis extent
+/// elsewhere), `Reduce(minimum)` keeps the smallest, and `Equal` of the
+/// position against that is the one-hot. The max is read back through the
+/// kept-axes projection the way [`super::lower_softmax`] does.
+pub(super) fn lower_hardmax(
+    program: &mut Vec<Op>,
+    values: &mut alloc::collections::BTreeMap<String, Value>,
+    node: &NodeProto<'_>,
+) -> Result<(), LowerError> {
+    let input = lookup(values, node, 0)?.clone();
+    if input.view.is_some() {
+        return Err(reject(
+            node,
+            "Hardmax of a value carrying a virtual (Unsqueeze-inserted) axis view is not lowered"
+                .to_string(),
+        ));
+    }
+    let rank = input.shape.len();
+    let axis = normalized_axis(node, attr_int(node, "axis").unwrap_or(-1), rank)?;
+    let extent = input.shape[axis];
+    if extent == 0 {
+        return Err(reject(
+            node,
+            alloc::format!("Hardmax axis {axis} has extent 0"),
+        ));
+    }
+    let kept: Vec<u16> = (0..rank as u16)
+        .filter(|&other| usize::from(other) != axis)
+        .collect();
+    let across = || IndexMap::Affine(projection(rank as u16, &kept));
+    let along = || IndexMap::Affine(projection(rank as u16, &[axis as u16]));
+    let everywhere = || IndexMap::Affine(identity_pattern(rank));
+    let maximum = build_reduce(
+        program,
+        ScalarOp::Maximum,
+        ReduceInit::NegativeInfinity,
+        input.node,
+        identity_pattern(rank),
+        projection(rank as u16, &kept),
+        None,
+    );
+    let tied = build_elementwise(
+        program,
+        ScalarOp::Equal,
+        alloc::vec![(input.node, everywhere()), (maximum, across())],
+    );
+    let positions = append(
+        program,
+        Op::Iota {
+            dtype: super::dtype_or_error(program, input.node, node)?,
+            extent: Extent::Static(extent as u32),
+        },
+    );
+    let beyond = constant_scalar(program, extent as ConstantLiteral);
+    let candidates = build_elementwise(
+        program,
+        ScalarOp::Select,
+        alloc::vec![
+            (tied, everywhere()),
+            (positions, along()),
+            (beyond, IndexMap::Affine(scalar_broadcast_pattern(rank))),
+        ],
+    );
+    let first = build_reduce(
+        program,
+        ScalarOp::Minimum,
+        ReduceInit::PositiveInfinity,
+        candidates,
+        identity_pattern(rank),
+        projection(rank as u16, &kept),
+        None,
+    );
+    let one_hot = build_elementwise(
+        program,
+        ScalarOp::Equal,
+        alloc::vec![(positions, along()), (first, across())],
+    );
+    bind_output(values, node, 0, one_hot, input.shape);
     Ok(())
 }
