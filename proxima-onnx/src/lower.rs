@@ -1662,8 +1662,19 @@ fn materialize_merged(
         );
         return Err(extra::reject(node, reason));
     }
+    let current = merge_all_runs(program, node, value.node, real_shape, groups)?;
+    Ok(plain_value(current, value.shape.clone()))
+}
+
+fn merge_all_runs(
+    program: &mut Vec<Op>,
+    node: &NodeProto<'_>,
+    source: NodeId,
+    real_shape: &[u64],
+    groups: &[usize],
+) -> Result<NodeId, LowerError> {
     let mut shape = real_shape.to_vec();
-    let mut current = value.node;
+    let mut current = source;
     for (position, &run) in groups.iter().enumerate() {
         if run > 1 {
             current = merge_run(program, node, current, &shape, position, run)?;
@@ -1671,7 +1682,7 @@ fn materialize_merged(
             shape.splice(position..position + run, [merged]);
         }
     }
-    Ok(plain_value(current, value.shape.clone()))
+    Ok(current)
 }
 
 /// `source` (shaped `shape`) with the `run` axes from `position` scattered
@@ -1686,6 +1697,25 @@ fn merge_run(
     run: usize,
 ) -> Result<NodeId, LowerError> {
     let dtype = dtype_or_error(program, source, node)?;
+    let out_map = merge_out_map(program, shape, position, run);
+    let reduce = scatter_sum(dtype, source, shape.len(), out_map);
+    Ok(append(program, Op::Reduce(reduce)))
+}
+
+fn scatter_sum(dtype: DType, source: NodeId, rank: usize, out_map: IndexMap) -> Reduce {
+    Reduce {
+        dtype,
+        body: ScalarOp::Add,
+        init: ReduceInit::Zero,
+        operand: source,
+        in_map: IndexMap::Affine(identity_pattern(rank)),
+        out_map,
+        keep: Keep::Reduce,
+        name: None,
+    }
+}
+
+fn merge_out_map(program: &mut Vec<Op>, shape: &[u64], position: usize, run: usize) -> IndexMap {
     let extents = &shape[position..position + run];
     let indices = flat_index_tensor(program, extents);
     let rank = shape.len() as u16;
@@ -1694,7 +1724,13 @@ fn merge_run(
         iter_rank: rank,
         axes: run_axes.collect(),
     };
-    let kept: Vec<(u16, AxisIndex)> = (0..shape.len() + 1 - run)
+    let kept = merge_kept_axes(shape.len(), position, run);
+    let extent = extents.iter().product::<u64>() as u32;
+    IndexMap::scatter(indices, index_map, rank, &kept, position as u16, extent)
+}
+
+fn merge_kept_axes(rank: usize, position: usize, run: usize) -> Vec<(u16, AxisIndex)> {
+    (0..rank + 1 - run)
         .filter(|&axis| axis != position)
         .map(|axis| {
             let iteration = if axis < position {
@@ -1704,20 +1740,7 @@ fn merge_run(
             };
             (axis as u16, single_term_axis(iteration as u16))
         })
-        .collect();
-    let extent = extents.iter().product::<u64>() as u32;
-    let out_map = IndexMap::scatter(indices, index_map, rank, &kept, position as u16, extent);
-    let reduce = Reduce {
-        dtype,
-        body: ScalarOp::Add,
-        init: ReduceInit::Zero,
-        operand: source,
-        in_map: IndexMap::Affine(identity_pattern(shape.len())),
-        out_map,
-        keep: Keep::Reduce,
-        name: None,
-    };
-    Ok(append(program, Op::Reduce(reduce)))
+        .collect()
 }
 
 /// A conv arm's optional bias input, read through [`materialize_view`] like its image and weight.
@@ -1925,19 +1948,34 @@ fn lower_matmul(
     let (lhs_batch, rhs_batch) = contract_batches(node, &lhs, &rhs)?;
     let out_batch = broadcast_shapes(node, lhs_batch, rhs_batch)?;
     let groups = ContractGroups::of(node, &lhs, &rhs)?;
-    let (lhs_pattern, rhs_pattern) = groups.patterns(lhs_batch, rhs_batch, &out_batch);
+    let (lhs_pattern, rhs_pattern) = groups.patterns((lhs_batch, rhs_batch), &out_batch);
     let iter_rank = lhs_pattern.iter_rank;
-    let product = build_elementwise(
-        program,
-        ScalarOp::Multiply,
-        alloc::vec![
-            (lhs.node, IndexMap::Affine(lhs_pattern)),
-            (rhs.node, IndexMap::Affine(rhs_pattern))
-        ],
-    );
-    let kept = groups.kept_axes(out_batch.len());
-    let out_map = projection(iter_rank, &kept);
-    let reduced = build_reduce(
+    let product = multiply_patterns(program, (lhs.node, lhs_pattern), (rhs.node, rhs_pattern));
+    let out_map = projection(iter_rank, &groups.kept_axes(out_batch.len()));
+    let reduced = sum_product(program, product, iter_rank, out_map);
+    extra::bind_value(values, node, groups.output(reduced, &out_batch));
+    Ok(())
+}
+
+fn multiply_patterns(
+    program: &mut Vec<Op>,
+    lhs: (NodeId, IndexPattern),
+    rhs: (NodeId, IndexPattern),
+) -> NodeId {
+    let operands = alloc::vec![
+        (lhs.0, IndexMap::Affine(lhs.1)),
+        (rhs.0, IndexMap::Affine(rhs.1))
+    ];
+    build_elementwise(program, ScalarOp::Multiply, operands)
+}
+
+fn sum_product(
+    program: &mut Vec<Op>,
+    product: NodeId,
+    iter_rank: u16,
+    out_map: IndexPattern,
+) -> NodeId {
+    build_reduce(
         program,
         ScalarOp::Add,
         ReduceInit::Zero,
@@ -1945,9 +1983,7 @@ fn lower_matmul(
         identity_pattern(iter_rank as usize),
         out_map,
         Some("matmul".to_string()),
-    );
-    extra::bind_value(values, node, groups.output(reduced, &out_batch));
-    Ok(())
+    )
 }
 
 fn contract_batches<'a>(
@@ -1955,6 +1991,14 @@ fn contract_batches<'a>(
     lhs: &'a Value,
     rhs: &'a Value,
 ) -> Result<(&'a [u64], &'a [u64]), LowerError> {
+    require_contractible(node, lhs, rhs)?;
+    Ok((
+        &lhs.shape[..lhs.shape.len() - 2],
+        &rhs.shape[..rhs.shape.len() - 2],
+    ))
+}
+
+fn require_contractible(node: &NodeProto<'_>, lhs: &Value, rhs: &Value) -> Result<(), LowerError> {
     if lhs.shape.len() < 2 || rhs.shape.len() < 2 {
         let reason = "MatMul lowering requires both operands to be at least rank 2";
         return Err(extra::reject(node, reason.to_string()));
@@ -1966,10 +2010,7 @@ fn contract_batches<'a>(
             format!("contracted dim mismatch: lhs contributes {k}, rhs contributes {k_rhs}");
         return Err(extra::reject(node, reason));
     }
-    Ok((
-        &lhs.shape[..lhs.shape.len() - 2],
-        &rhs.shape[..rhs.shape.len() - 2],
-    ))
+    Ok(())
 }
 
 /// The real-axis extents behind logical axis `axis` of `value`: its merged
@@ -1996,22 +2037,19 @@ struct ContractGroups {
 
 impl ContractGroups {
     fn of(node: &NodeProto<'_>, lhs: &Value, rhs: &Value) -> Result<Self, LowerError> {
-        if lhs.flatten_source.is_some() && rhs.flatten_source.is_some() {
-            let reason = "MatMul with both operands produced by a real-axis-merging Reshape is not supported";
-            return Err(extra::reject(node, reason.to_string()));
-        }
+        require_one_merged_side(node, lhs, rhs)?;
         require_unmerged_batch(node, lhs)?;
         require_unmerged_batch(node, rhs)?;
         let (lhs_rank, rhs_rank) = (lhs.shape.len(), rhs.shape.len());
         let rhs_merged = rhs.flatten_source.is_some();
-        let k = if rhs_merged {
-            group_extents(rhs, rhs_rank - 2)
+        let (k_value, k_axis) = if rhs_merged {
+            (rhs, rhs_rank - 2)
         } else {
-            group_extents(lhs, lhs_rank - 1)
+            (lhs, lhs_rank - 1)
         };
         Ok(Self {
             m: group_extents(lhs, lhs_rank - 2),
-            k,
+            k: group_extents(k_value, k_axis),
             n: group_extents(rhs, rhs_rank - 1),
             lhs_merged: lhs.flatten_source.is_some(),
             rhs_merged,
@@ -2032,34 +2070,22 @@ impl ContractGroups {
 
     fn patterns(
         &self,
-        lhs_batch: &[u64],
-        rhs_batch: &[u64],
+        batches: (&[u64], &[u64]),
         out_batch: &[u64],
     ) -> (IndexPattern, IndexPattern) {
         let [m_axes, k_axes, n_axes] = self.sub_axes(out_batch.len());
-        let iter_rank = (out_batch.len() + m_axes.len() + k_axes.len() + n_axes.len()) as u16;
-        let side = |owned: bool, extents: &[u64], axes: &[u16]| {
-            if owned {
-                owned_axis_indices(axes)
-            } else {
-                alloc::vec![flat_axis_index(extents, axes)]
-            }
-        };
-        let mut lhs_axes = broadcast_pattern(lhs_batch, out_batch).axes;
-        lhs_axes.extend(side(self.lhs_merged, &self.m, &m_axes));
-        lhs_axes.extend(side(self.lhs_merged, &self.k, &k_axes));
-        let mut rhs_axes = broadcast_pattern(rhs_batch, out_batch).axes;
-        rhs_axes.extend(side(self.rhs_merged, &self.k, &k_axes));
-        rhs_axes.extend(side(self.rhs_merged, &self.n, &n_axes));
+        let rank = (out_batch.len() + m_axes.len() + k_axes.len() + n_axes.len()) as u16;
+        let lhs_sides = [
+            (self.lhs_merged, self.m.as_slice(), m_axes.as_slice()),
+            (self.lhs_merged, self.k.as_slice(), k_axes.as_slice()),
+        ];
+        let rhs_sides = [
+            (self.rhs_merged, self.k.as_slice(), k_axes.as_slice()),
+            (self.rhs_merged, self.n.as_slice(), n_axes.as_slice()),
+        ];
         (
-            IndexPattern {
-                iter_rank,
-                axes: lhs_axes,
-            },
-            IndexPattern {
-                iter_rank,
-                axes: rhs_axes,
-            },
+            side_pattern(rank, batches.0, out_batch, lhs_sides),
+            side_pattern(rank, batches.1, out_batch, rhs_sides),
         )
     }
 
@@ -2079,7 +2105,16 @@ impl ContractGroups {
         if self.m.len() == 1 && self.n.len() == 1 {
             return plain_value(node, shape);
         }
-        let real: Vec<u64> = out_batch
+        Value {
+            node,
+            shape,
+            view: None,
+            flatten_source: Some(self.output_source(out_batch)),
+        }
+    }
+
+    fn output_source(&self, out_batch: &[u64]) -> (Vec<u64>, Vec<usize>) {
+        let real = out_batch
             .iter()
             .chain(&self.m)
             .chain(&self.n)
@@ -2089,13 +2124,38 @@ impl ContractGroups {
             .into_iter()
             .chain([self.m.len(), self.n.len()])
             .collect();
-        Value {
-            node,
-            shape,
-            view: None,
-            flatten_source: Some((real, groups)),
+        (real, groups)
+    }
+}
+
+fn side_pattern(
+    iter_rank: u16,
+    batch: &[u64],
+    out_batch: &[u64],
+    sides: [(bool, &[u64], &[u16]); 2],
+) -> IndexPattern {
+    let mut axes = broadcast_pattern(batch, out_batch).axes;
+    for (owned, extents, iter_axes) in sides {
+        if owned {
+            axes.extend(owned_axis_indices(iter_axes));
+        } else {
+            axes.push(flat_axis_index(extents, iter_axes));
         }
     }
+    IndexPattern { iter_rank, axes }
+}
+
+fn require_one_merged_side(
+    node: &NodeProto<'_>,
+    lhs: &Value,
+    rhs: &Value,
+) -> Result<(), LowerError> {
+    if lhs.flatten_source.is_some() && rhs.flatten_source.is_some() {
+        let reason =
+            "MatMul with both operands produced by a real-axis-merging Reshape is not supported";
+        return Err(extra::reject(node, reason.to_string()));
+    }
+    Ok(())
 }
 
 fn require_unmerged_batch(node: &NodeProto<'_>, value: &Value) -> Result<(), LowerError> {
@@ -2124,14 +2184,7 @@ fn matmul2d(
     rhs_pattern: IndexPattern,
     name: Option<String>,
 ) -> NodeId {
-    let product = build_elementwise(
-        program,
-        ScalarOp::Multiply,
-        alloc::vec![
-            (lhs, IndexMap::Affine(lhs_pattern)),
-            (rhs, IndexMap::Affine(rhs_pattern))
-        ],
-    );
+    let product = multiply_patterns(program, (lhs, lhs_pattern), (rhs, rhs_pattern));
     build_reduce(
         program,
         ScalarOp::Add,
@@ -2266,77 +2319,67 @@ fn materialize_reshape_split(
 /// The row-major flat position of every cell of a tensor shaped `tail`, as an
 /// `Int32` node a gather reads or a scatter writes through.
 fn flat_index_tensor(program: &mut Vec<Op>, tail: &[u64]) -> NodeId {
-    // Every scaled position stays at its OWN rank-1 real shape until the
-    // moment it joins the shared `sub_rank` space -- `unify_iteration_space`
-    // resolves an axis's extent only from a *pure* projection somewhere in
-    // the SAME op, so a lone rank-1 operand broadcast into a wider pattern
-    // ahead of time (nothing else in that op to resolve the other axes)
-    // is exactly the unconstrained-axis bug this function exists to avoid.
-    // Folding pairwise instead, each step combines the REAL accumulated
-    // rank (`identity_pattern`, already resolved from the accumulator's own
-    // inferred shape) with exactly one new rank-1 operand (`single_term_axis`
-    // at the next axis) -- two operands, two axes worth of pure
-    // projections, every step self-resolving.
-    let sub_rank = tail.len() as u16;
-    let mut scaled_positions = Vec::with_capacity(tail.len());
-    for (sub_index, &extent) in tail.iter().enumerate() {
-        let position = append(
-            program,
-            Op::Iota {
-                dtype: DType::FLOAT32,
-                extent: Extent::Static(extent as u32),
-            },
-        );
-        let stride: u64 = tail[sub_index + 1..].iter().product();
-        let scaled = if stride == 1 {
-            position
-        } else {
-            let stride_const = constant_scalar(program, stride as f32);
-            build_elementwise(
-                program,
-                ScalarOp::Multiply,
-                alloc::vec![
-                    (position, IndexMap::Affine(identity_pattern(1))),
-                    (stride_const, IndexMap::Affine(scalar_broadcast_pattern(1)))
-                ],
-            )
-        };
-        scaled_positions.push(scaled);
-    }
-    let mut combined = scaled_positions[0];
-    let mut accumulated_rank: u16 = 1;
-    for &next in &scaled_positions[1..] {
-        let widened_rank = accumulated_rank + 1;
-        let accumulator_pattern = identity_pattern(accumulated_rank as usize);
-        let next_pattern = IndexPattern {
-            iter_rank: widened_rank,
-            axes: alloc::vec![single_term_axis(accumulated_rank)],
-        };
-        combined = build_elementwise(
-            program,
-            ScalarOp::Add,
-            alloc::vec![
-                (
-                    combined,
-                    IndexMap::Affine(IndexPattern {
-                        iter_rank: widened_rank,
-                        axes: accumulator_pattern.axes
-                    })
-                ),
-                (next, IndexMap::Affine(next_pattern)),
-            ],
-        );
-        accumulated_rank = widened_rank;
-    }
+    let positions: Vec<NodeId> = (0..tail.len())
+        .map(|sub_index| scaled_position(program, tail, sub_index))
+        .collect();
+    let combined = positions[1..]
+        .iter()
+        .enumerate()
+        .fold(positions[0], |sum, (index, &next)| {
+            widen_sum(program, sum, index as u16 + 1, next)
+        });
+    let read = IndexMap::Affine(identity_pattern(tail.len()));
     build_elementwise_dtype(
         program,
         DType::INT32,
         ScalarOp::Identity,
-        alloc::vec![(
-            combined,
-            IndexMap::Affine(identity_pattern(sub_rank as usize))
-        )],
+        alloc::vec![(combined, read)],
     )
+}
+
+/// Axis `sub_index` of `tail` as its own rank-1 iota times the row-major
+/// stride to its right.
+fn scaled_position(program: &mut Vec<Op>, tail: &[u64], sub_index: usize) -> NodeId {
+    let extent = Extent::Static(tail[sub_index] as u32);
+    let position = append(
+        program,
+        Op::Iota {
+            dtype: DType::FLOAT32,
+            extent,
+        },
+    );
+    let stride: u64 = tail[sub_index + 1..].iter().product();
+    if stride == 1 {
+        return position;
+    }
+    let stride_const = constant_scalar(program, stride as f32);
+    let operands = alloc::vec![
+        (position, IndexMap::Affine(identity_pattern(1))),
+        (stride_const, IndexMap::Affine(scalar_broadcast_pattern(1)))
+    ];
+    build_elementwise(program, ScalarOp::Multiply, operands)
+}
+
+/// `sum` (already `rank` axes wide) plus the rank-1 `next` along a new
+/// trailing axis. Each rank-1 operand joins one pairwise step at a time so
+/// both operands carry a pure projection that resolves their own extent; a
+/// lone rank-1 operand broadcast into a wider pattern early would leave the
+/// other axes unconstrained.
+fn widen_sum(program: &mut Vec<Op>, sum: NodeId, rank: u16, next: NodeId) -> NodeId {
+    let widened = rank + 1;
+    let sum_pattern = IndexPattern {
+        iter_rank: widened,
+        axes: identity_pattern(rank as usize).axes,
+    };
+    let next_pattern = IndexPattern {
+        iter_rank: widened,
+        axes: alloc::vec![single_term_axis(rank)],
+    };
+    let operands = alloc::vec![
+        (sum, IndexMap::Affine(sum_pattern)),
+        (next, IndexMap::Affine(next_pattern)),
+    ];
+    build_elementwise(program, ScalarOp::Add, operands)
 }
 
 /// [`lower_reshape`]'s deferred MERGE path: `real_shape`'s trailing run of
@@ -2809,20 +2852,35 @@ fn permute_merged(
     let (real_shape, groups) = merged_source(input)
         .ok_or_else(|| extra::reject(node, "transpose of an unmerged value".to_string()))?;
     let (permuted, runs, inverse) = permuted_groups(real_shape, groups, perm);
-    let dtype = dtype_or_error(program, input.node, node)?;
-    let read = IndexMap::Affine(projection(real_shape.len() as u16, &inverse));
-    let operands = alloc::vec![(input.node, read)];
-    let id = build_elementwise_dtype(program, dtype, ScalarOp::Identity, operands);
-    let shape = perm
-        .iter()
-        .map(|&axis| input.shape[axis as usize])
-        .collect();
+    let id = copy_permuted(program, node, input.node, real_shape.len(), &inverse)?;
     Ok(Value {
         node: id,
-        shape,
+        shape: permuted_shape(&input.shape, perm),
         view: None,
         flatten_source: Some((permuted, runs)),
     })
+}
+
+fn copy_permuted(
+    program: &mut Vec<Op>,
+    node: &NodeProto<'_>,
+    source: NodeId,
+    real_rank: usize,
+    inverse: &[u16],
+) -> Result<NodeId, LowerError> {
+    let dtype = dtype_or_error(program, source, node)?;
+    let read = IndexMap::Affine(projection(real_rank as u16, inverse));
+    let operands = alloc::vec![(source, read)];
+    Ok(build_elementwise_dtype(
+        program,
+        dtype,
+        ScalarOp::Identity,
+        operands,
+    ))
+}
+
+fn permuted_shape(shape: &[u64], perm: &[u16]) -> Vec<u64> {
+    perm.iter().map(|&axis| shape[axis as usize]).collect()
 }
 
 fn require_perm(node: &NodeProto<'_>, input: &Value, perm: &[u16]) -> Result<(), LowerError> {
@@ -4813,9 +4871,18 @@ fn reshape_source(
     if let Some(view) = compose_reshape_view(&input, out_shape) {
         return Ok((input, view));
     }
-    let copy = match drop_real_unit_axes(program, &input, out_shape) {
+    copy_for_reshape(program, node, &input, out_shape)
+}
+
+fn copy_for_reshape(
+    program: &mut Vec<Op>,
+    node: &NodeProto<'_>,
+    input: &Value,
+    out_shape: &[u64],
+) -> Result<(Value, ReshapedView), LowerError> {
+    let copy = match drop_real_unit_axes(program, input, out_shape) {
         Some(copy) => copy,
-        None => materialize_view(program, node, &input)?,
+        None => materialize_view(program, node, input)?,
     };
     let view = copy.view.clone();
     Ok((copy, view))
@@ -8954,6 +9021,70 @@ mod tests {
         );
     }
 
+    fn unsqueeze_then_flatten_graph() -> GraphProto<'static> {
+        let x_initializer = TensorProto {
+            dims: vec![2, 3],
+            data_type: 1,
+            float_data: vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0],
+            name: "x",
+            ..TensorProto::default()
+        };
+        let nodes = vec![unsqueeze_axis_one_node(), reshape_to_six_node()];
+        unsqueeze_reshape_graph(nodes, vec![x_initializer, flat_six_shape()])
+    }
+
+    fn unsqueeze_axis_one_node() -> NodeProto<'static> {
+        let axes = AttributeProto {
+            name: "axes",
+            ints: vec![1],
+            ..AttributeProto::default()
+        };
+        NodeProto {
+            input: vec!["x"],
+            output: vec!["u"],
+            op_type: "Unsqueeze",
+            name: "unsqueeze",
+            attribute: vec![axes],
+            ..NodeProto::default()
+        }
+    }
+
+    fn reshape_to_six_node() -> NodeProto<'static> {
+        NodeProto {
+            input: vec!["u", "shape"],
+            output: vec!["y"],
+            op_type: "Reshape",
+            name: "reshape",
+            ..NodeProto::default()
+        }
+    }
+
+    fn flat_six_shape() -> TensorProto<'static> {
+        TensorProto {
+            dims: vec![1],
+            data_type: 7,
+            int64_data: vec![6],
+            name: "shape",
+            ..TensorProto::default()
+        }
+    }
+
+    fn unsqueeze_reshape_graph(
+        node: Vec<NodeProto<'static>>,
+        initializer: Vec<TensorProto<'static>>,
+    ) -> GraphProto<'static> {
+        GraphProto {
+            node,
+            name: "unsqueeze_reshape_merge_graph",
+            initializer,
+            output: vec![ValueInfoProto {
+                name: "y",
+                ..ValueInfoProto::default()
+            }],
+            ..GraphProto::default()
+        }
+    }
+
     /// A `Reshape` chained after `Unsqueeze` that genuinely merges a real,
     /// non-1 axis (`[2, 1, 3]` down to a flat `[6]`) cannot be represented by
     /// the single-axis [`Value::view`] this module carries -- it reads the
@@ -8961,44 +9092,7 @@ mod tests {
     /// in row-major order.
     #[test]
     fn reshape_after_unsqueeze_that_merges_a_real_axis_materializes_the_view() {
-        let x_initializer = f32_initializer("x", &[2, 3], &[1.0, 2.0, 3.0, 4.0, 5.0, 6.0]);
-        let unsqueeze_axes = AttributeProto {
-            name: "axes",
-            ints: vec![1],
-            ..AttributeProto::default()
-        };
-        let unsqueeze = NodeProto {
-            input: vec!["x"],
-            output: vec!["u"],
-            op_type: "Unsqueeze",
-            name: "unsqueeze",
-            attribute: vec![unsqueeze_axes],
-            ..NodeProto::default()
-        };
-        let shape_initializer = TensorProto {
-            dims: vec![1],
-            data_type: 7,
-            int64_data: vec![6],
-            name: "shape",
-            ..TensorProto::default()
-        };
-        let reshape = NodeProto {
-            input: vec!["u", "shape"],
-            output: vec!["y"],
-            op_type: "Reshape",
-            name: "reshape",
-            ..NodeProto::default()
-        };
-        let graph = GraphProto {
-            node: vec![unsqueeze, reshape],
-            name: "unsqueeze_reshape_merge_graph",
-            initializer: vec![x_initializer, shape_initializer],
-            output: vec![ValueInfoProto {
-                name: "y",
-                ..ValueInfoProto::default()
-            }],
-            ..GraphProto::default()
-        };
+        let graph = unsqueeze_then_flatten_graph();
 
         let lowered = lower_graph(&graph).expect("a merge across a view materializes the view");
         let named: Vec<_> = lowered
