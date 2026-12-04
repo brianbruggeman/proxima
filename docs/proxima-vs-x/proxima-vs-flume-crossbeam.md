@@ -137,7 +137,7 @@ Microbench:
 | arm (proxima / incumbent) | what both arms time | proxima | incumbent | ratio | date | machine | commit | runs |
 |---|---|---|---|---|---|---|---|---|
 | `proxima` (`benches/bench_inbox.rs:131`) / `flume_bounded` (`benches/bench_inbox.rs:163`) `inbox_spsc_throughput`; part of the job: the bounded queue's send and receive | 20,000 items through a capacity-1024 bounded queue on each side (prime's inbox lane against `flume::bounded`). The `Full` return itself is not timed on its own. | 256.74 µs | 1.6362 ms | 0.16 | 2026-12-03 | i7-9700K 8 cores, Linux 7.3.5-zen1 | 930bb0fcb18 | 30 |
-| `proxima_sync_mpsc` (`benches/bench_sync_compat.rs:160`) / `tokio` (`benches/bench_sync_compat.rs:135`) `proxima::sync::mpsc` bounded 1p1c; incumbent is tokio mpsc, not flume | 1,024 messages at capacity 32 (`benches/bench_sync_compat.rs:53-54`) through `proxima::sync::mpsc`, the type the second block shows. | rerun running | rerun running | rerun running | rerun running | rerun running | rerun running | rerun running |
+| `proxima_sync_mpsc` (`benches/bench_sync_compat.rs:160`) / `tokio` (`benches/bench_sync_compat.rs:135`) `proxima::sync::mpsc` bounded 1p1c; incumbent is tokio mpsc, not flume | 1,024 messages at capacity 32 (`benches/bench_sync_compat.rs:53-54`) through `proxima::sync::mpsc`, the type the second block shows. | 260.64 µs | 296.53 µs | 0.88 | 2026-12-04 | i7-9700K 8 cores, Linux 7.3.5-zen1 | 930bb0fcb18 | 100 |
 
 ### Async send and receive
 
@@ -193,8 +193,8 @@ Microbench:
 
 | arm (proxima / incumbent) | what both arms time | proxima | incumbent | ratio | date | machine | commit | runs |
 |---|---|---|---|---|---|---|---|---|
-| `proxima_sync_mpsc` (`benches/bench_sync_compat.rs:160`) / `tokio` (`benches/bench_sync_compat.rs:135`) `proxima::sync::mpsc` bounded 1p1c; incumbent is tokio mpsc, not flume | async send and receive of 1,024 messages at capacity 32 (`benches/bench_sync_compat.rs:53-54`). | rerun running | rerun running | rerun running | rerun running | rerun running | rerun running | rerun running |
-| `mpsc_proxima_one_chunk` (`benches/bench_sync_tail.rs:104`) / `mpsc_tokio_one_chunk` (`benches/bench_sync_tail.rs:92`) per-chunk send-to-recv latency histogram; incumbent is tokio mpsc, not flume | the latency of one chunk from async send to async recv, tail rather than mean. | rerun running | rerun running | rerun running | rerun running | rerun running | rerun running | rerun running |
+| `proxima_sync_mpsc` (`benches/bench_sync_compat.rs:160`) / `tokio` (`benches/bench_sync_compat.rs:135`) `proxima::sync::mpsc` bounded 1p1c; incumbent is tokio mpsc, not flume | async send and receive of 1,024 messages at capacity 32 (`benches/bench_sync_compat.rs:53-54`). | 260.64 µs | 296.53 µs | 0.88 | 2026-12-04 | i7-9700K 8 cores, Linux 7.3.5-zen1 | 930bb0fcb18 | 100 |
+| `mpsc_proxima_one_chunk` (`benches/bench_sync_tail.rs:104`) / `mpsc_tokio_one_chunk` (`benches/bench_sync_tail.rs:92`) per-chunk send-to-recv latency histogram; incumbent is tokio mpsc, not flume | the latency of one chunk from async send to async recv, tail rather than mean. | mean 82 ns (p99 87 ns) | mean 90 ns (p99 624 ns) | 0.91 on mean (0.14 on p99) | 2026-12-04 | i7-9700K 8 cores, Linux 7.3.5-zen1 | 930bb0fcb18 | count=16175072 / 13565457 (3 s per arm) |
 
 ### Wait on several channels at once
 
@@ -311,7 +311,7 @@ Outside prime: `proxima-core` takes `crossbeam-queue` under `std` (`proxima-core
 
 ## Measured
 
-Every number here comes from a fresh run. Value cells are filled from the Linux run at commit 930bb0fcb18 (2026-12-03); cells that read `rerun running` wait for a rerun that has not finished. Nothing recorded earlier is repeated here, including the comment-only multipliers in `bench_ring.rs`, `replay.rs` and `docs/runtime-prime-nostd/knob-inventory.md`.
+Every number here comes from a fresh run. Value cells are filled from the Linux run at commit 930bb0fcb18 (2026-12-03); the bench_sync rows come from the rerun of 2026-12-04 on the same machine and commit. Nothing recorded earlier is repeated here, including the comment-only multipliers in `bench_ring.rs`, `replay.rs` and `docs/runtime-prime-nostd/knob-inventory.md`.
 
 One row per arm that exists today, each incumbent arm opened and confirmed. Ratio is proxima over incumbent.
 
@@ -328,8 +328,8 @@ One row per arm that exists today, each incumbent arm opened and confirmed. Rati
 | ring: `proxima_ring_single_producer` vs `tokio_mpsc_bounded` (`proxima-core/benches/bench_ring.rs:115`) | 15.838 µs / 16.551 ms | 58.805 µs / 59.627 ms | 0.27 / 0.28 | lower time | 2026-12-03 | i7-9700K 8 cores, Linux 7.3.5-zen1 | 930bb0fcb18 | 100 |
 | ring drain to register vs crossbeam hoisted: `proxima_drain_to_register` (`proxima-core/benches/bench_ring_decompose.rs:140`) vs `crossbeam_hoisted` (`:167`) | 64.612 µs / 259.30 µs / 1.0396 ms / 4.1602 ms / 16.903 ms | 68.920 µs / 276.60 µs / 1.1129 ms / 4.4469 ms / 18.095 ms | 0.94 / 0.94 / 0.93 / 0.94 / 0.93 | lower time | 2026-12-03 | i7-9700K 8 cores, Linux 7.3.5-zen1 | 930bb0fcb18 | 100 |
 | `BoundedQueue` vs inline `ArrayQueue`, passthrough: `generic_passthrough` (`proxima-primitives/benches/pipe_bounded_batch_parity.rs:81`) vs `inline_passthrough` (`:87`); overflow: `generic_overflow` (`:98`) vs `inline_overflow` (`:101`, `force_push`); allocation counts per arm from `report_alloc_parity` (`:51`) | 13.716 ns / 14.171 ns | 14.934 ns / 22.513 ns | 0.92 / 0.63 | lower time; lower allocations | 2026-12-03 | i7-9700K 8 cores, Linux 7.3.5-zen1 | 930bb0fcb18 | 100 |
-| `proxima::sync::mpsc` vs tokio mpsc, bounded 1p1c, capacity 32, 1,024 messages (`benches/bench_sync_compat.rs:53-54`): `proxima_sync_mpsc` (`:160`) vs `tokio` (`:135`, `tokio::sync::mpsc::channel`, `:139`) | rerun running | rerun running | rerun running | lower time | rerun running | rerun running | rerun running | rerun running |
-| `proxima::sync::mpsc` vs tokio mpsc, per-chunk send-to-recv latency histogram: `mpsc_proxima_one_chunk` (`benches/bench_sync_tail.rs:104`, `:132-141`) vs `mpsc_tokio_one_chunk` (`:92`, `:119-128`); custom `main`, `sweep_mpsc_tail` (`:116`) | rerun running | rerun running | rerun running | lower latency | rerun running | rerun running | rerun running | rerun running |
+| `proxima::sync::mpsc` vs tokio mpsc, bounded 1p1c, capacity 32, 1,024 messages (`benches/bench_sync_compat.rs:53-54`): `proxima_sync_mpsc` (`:160`) vs `tokio` (`:135`, `tokio::sync::mpsc::channel`, `:139`) | 260.64 µs | 296.53 µs | 0.88 | lower time | 2026-12-04 | i7-9700K 8 cores, Linux 7.3.5-zen1 | 930bb0fcb18 | 100 |
+| `proxima::sync::mpsc` vs tokio mpsc, per-chunk send-to-recv latency histogram: `mpsc_proxima_one_chunk` (`benches/bench_sync_tail.rs:104`, `:132-141`) vs `mpsc_tokio_one_chunk` (`:92`, `:119-128`); custom `main`, `sweep_mpsc_tail` (`:116`) | mean 82 ns (p99 87 ns) | mean 90 ns (p99 624 ns) | 0.91 on mean (0.14 on p99) | lower latency | 2026-12-04 | i7-9700K 8 cores, Linux 7.3.5-zen1 | 930bb0fcb18 | count=16175072 / 13565457 (3 s per arm) |
 
 The inbox fan-in groups are labelled `design-favors: incumbent` in the bench header (`benches/bench_inbox.rs:10-13`), and the SPSC group `design-favors: prime`, "a win here is expected, not the load-bearing claim" (`:120-125`).
 
