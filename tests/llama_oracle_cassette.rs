@@ -23,10 +23,18 @@ use proxima::{PipeHandle, ProximaError};
 use proxima_primitives::pipe::SendPipe;
 
 const BIN_DIR_VAR: &str = "PROXIMA_LLAMA_BIN_DIR";
-const MODEL: &str = "/home/bix/models/qwen3-0.6b-q8_0.gguf";
+const MODEL_VAR: &str = "PROXIMA_QWEN3_0_6B_Q8_GGUF";
 const ABSENT_BIN_DIR: &str = "/nonexistent/llama-bin";
 const PROMPT: &str = "The capital of France is";
 const GREEDY_TOKENS: usize = 6;
+
+fn model_path() -> Result<String, ProximaError> {
+    std::env::var(MODEL_VAR).map_err(|_| {
+        ProximaError::Record(format!(
+            "{MODEL_VAR} is not set; point it at the qwen3-0.6b q8_0 gguf the incumbent loads"
+        ))
+    })
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct TokenIds {
@@ -157,11 +165,12 @@ impl LlamaOracle {
     }
 
     fn tokenize(&self, text: &str) -> Result<Vec<u32>, ProximaError> {
+        let model = model_path()?;
         let stdout = self.run(
             "llama-tokenize",
             &[
                 "-m",
-                MODEL,
+                model.as_str(),
                 "--ids",
                 "--no-bos",
                 "--log-disable",
@@ -191,8 +200,9 @@ impl LlamaOracle {
 
     fn spawn_server(&self, port: u16) -> Result<Child, ProximaError> {
         let program = self.bin_dir()?.join("llama-server");
+        let model = model_path()?;
         Command::new(&program)
-            .args(["-m", MODEL, "--host", "127.0.0.1", "--no-webui", "-np", "1"])
+            .args(["-m", model.as_str(), "--host", "127.0.0.1", "--no-webui", "-np", "1"])
             .args(["-c", "512", "--port", &port.to_string()])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
