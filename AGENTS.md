@@ -106,6 +106,7 @@ if you catch yourself generating a tree, you have skipped the primitive. See
   feature, and metadata edits are fine.
 - no `unwrap()` outside tests and derive macros; no `panic!` / `todo!` /
   `unimplemented!` in production paths.
+- edit source only with an editor tool, never `sed -i`, `perl -pi` or a script rewrite.
 - no `allow(...)`. If genuinely unavoidable, a one-line comment states why.
 - no `ref` if it can be avoided. No `cfg(debug_assertions)` scaffolding in source.
 - all imports at module top; never inline `std::path::PathBuf` in a body; no `use`
