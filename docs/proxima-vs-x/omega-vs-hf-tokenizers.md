@@ -33,7 +33,7 @@ Model: the MiniCPM5-2B tokenizer, `openbmb/MiniCPM5-2B`'s `tokenizer.json`, sha2
 
 | workload | numeric | backend | omega | incumbent | ratio (omega/incumbent) | better | date | machine | commit | runs |
 |---|---|---|---|---|---|---|---|---|---|---|
-| parity: ids for 7 inputs equal HF `tokenizers` ids, `PreType::MiniCpm5` (`proxima-tokenizer/tests/minicpm5_hf_ids.rs:58-60`; vocab from `vocab_from_tokenizer_json`, `proxima-tokenizer/src/hf.rs:53`) | integer ids | CPU | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending |
+| parity: ids for 7 inputs equal HF `tokenizers` ids, `PreType::MiniCpm5` (`proxima-tokenizer/tests/minicpm5_hf_ids.rs:53-58`; vocab from `vocab_from_tokenizer_json`, `proxima-tokenizer/src/hf.rs:53`) | integer ids | CPU | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending | rerun pending |
 
 ## Run it
 
