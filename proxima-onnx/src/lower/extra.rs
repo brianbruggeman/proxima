@@ -226,9 +226,7 @@ pub(super) fn lower_layer_normalization(
             "LayerNormalization lowering produces Y only, not Mean or InvStdDev".to_string(),
         ));
     }
-    if input.view.is_some() {
-        return Err(reject(node, "LayerNormalization of a value carrying a virtual (Unsqueeze-inserted) axis view is not lowered".to_string()));
-    }
+    let input = super::materialize_view(program, node, &input)?;
     let axis = normalized_axis(
         node,
         attr_int(node, "axis").unwrap_or(-1),
@@ -1020,20 +1018,12 @@ pub(super) fn reduce_axes(node: &NodeProto<'_>, fold: &FoldState) -> Result<Vec<
 }
 
 fn reduce_plan(
+    program: &mut Vec<Op>,
     values: &alloc::collections::BTreeMap<String, Value>,
     fold: &FoldState,
     node: &NodeProto<'_>,
 ) -> Result<ReducePlan, LowerError> {
-    let input = lookup(values, node, 0)?.clone();
-    if input.view.is_some() {
-        return Err(reject(
-            node,
-            alloc::format!(
-                "{} of a value carrying a virtual (Unsqueeze-inserted) axis view is not lowered",
-                node.op_type
-            ),
-        ));
-    }
+    let input = super::lookup_materialized(program, values, node, 0)?;
     let rank = input.shape.len();
     let mut axes: Vec<usize> = reduce_axes(node, fold)?
         .iter()
@@ -1144,7 +1134,7 @@ pub(super) fn lower_reduce_l1(
     fold: &FoldState,
     node: &NodeProto<'_>,
 ) -> Result<(), LowerError> {
-    let plan = reduce_plan(values, fold, node)?;
+    let plan = reduce_plan(program, values, fold, node)?;
     let rank = plan.input.shape.len();
     let magnitude = absolute_of(program, plan.input.node, rank);
     let total = reduce_over(program, &plan, ScalarOp::Add, ReduceInit::Zero, magnitude);
@@ -1172,7 +1162,7 @@ pub(super) fn lower_reduce_l2(
     fold: &FoldState,
     node: &NodeProto<'_>,
 ) -> Result<(), LowerError> {
-    let plan = reduce_plan(values, fold, node)?;
+    let plan = reduce_plan(program, values, fold, node)?;
     let total = reduce_sum_squares(program, &plan);
     let norm = pointwise(program, ScalarOp::SquareRoot, total, plan.kept.len());
     bind_reduced(values, node, &plan, norm);
@@ -1188,7 +1178,7 @@ pub(super) fn lower_reduce_sum_square(
     fold: &FoldState,
     node: &NodeProto<'_>,
 ) -> Result<(), LowerError> {
-    let plan = reduce_plan(values, fold, node)?;
+    let plan = reduce_plan(program, values, fold, node)?;
     let total = reduce_sum_squares(program, &plan);
     bind_reduced(values, node, &plan, total);
     Ok(())
@@ -1204,7 +1194,7 @@ pub(super) fn lower_reduce_log_sum(
     fold: &FoldState,
     node: &NodeProto<'_>,
 ) -> Result<(), LowerError> {
-    let plan = reduce_plan(values, fold, node)?;
+    let plan = reduce_plan(program, values, fold, node)?;
     let total = reduce_over(
         program,
         &plan,
@@ -1229,7 +1219,7 @@ pub(super) fn lower_reduce_log_sum_exp(
     fold: &FoldState,
     node: &NodeProto<'_>,
 ) -> Result<(), LowerError> {
-    let plan = reduce_plan(values, fold, node)?;
+    let plan = reduce_plan(program, values, fold, node)?;
     let rank = plan.input.shape.len();
     let source = plan.input.node;
     let maximum = reduce_over(
@@ -1379,13 +1369,7 @@ pub(super) fn lower_hardmax(
     node: &NodeProto<'_>,
 ) -> Result<(), LowerError> {
     let input = lookup(values, node, 0)?.clone();
-    if input.view.is_some() {
-        return Err(reject(
-            node,
-            "Hardmax of a value carrying a virtual (Unsqueeze-inserted) axis view is not lowered"
-                .to_string(),
-        ));
-    }
+    let input = super::materialize_view(program, node, &input)?;
     let rank = input.shape.len();
     let axis = normalized_axis(node, attr_int(node, "axis").unwrap_or(-1), rank)?;
     let extent = input.shape[axis];
@@ -1450,19 +1434,6 @@ pub(super) fn lower_hardmax(
     Ok(())
 }
 
-fn require_no_view(node: &NodeProto<'_>, input: &Value) -> Result<(), LowerError> {
-    if input.view.is_none() {
-        return Ok(());
-    }
-    Err(reject(
-        node,
-        alloc::format!(
-            "{} of a value carrying a virtual (Unsqueeze-inserted) axis view is not lowered",
-            node.op_type
-        ),
-    ))
-}
-
 fn require_nonempty(node: &NodeProto<'_>, input: &Value, axes: &[usize]) -> Result<(), LowerError> {
     let Some(&axis) = axes.iter().find(|&&axis| input.shape[axis] == 0) else {
         return Ok(());
@@ -1477,12 +1448,13 @@ fn require_nonempty(node: &NodeProto<'_>, input: &Value, axes: &[usize]) -> Resu
 }
 
 fn plan_over(
+    program: &mut Vec<Op>,
     node: &NodeProto<'_>,
     input: Value,
     axes: Vec<usize>,
 ) -> Result<ReducePlan, LowerError> {
-    require_no_view(node, &input)?;
     require_nonempty(node, &input, &axes)?;
+    let input = super::materialize_view(program, node, &input)?;
     let kept = (0..input.shape.len() as u16)
         .filter(|axis| !axes.contains(&usize::from(*axis)))
         .collect();
@@ -1495,6 +1467,7 @@ fn plan_over(
 }
 
 fn global_plan(
+    program: &mut Vec<Op>,
     values: &alloc::collections::BTreeMap<String, Value>,
     node: &NodeProto<'_>,
 ) -> Result<ReducePlan, LowerError> {
@@ -1509,7 +1482,7 @@ fn global_plan(
             ),
         ));
     }
-    plan_over(node, input, (2..rank).collect())
+    plan_over(program, node, input, (2..rank).collect())
 }
 
 fn mean_of(program: &mut Vec<Op>, plan: &ReducePlan, source: NodeId) -> NodeId {
@@ -1539,7 +1512,7 @@ pub(super) fn lower_global_average_pool(
     values: &mut alloc::collections::BTreeMap<String, Value>,
     node: &NodeProto<'_>,
 ) -> Result<(), LowerError> {
-    let plan = global_plan(values, node)?;
+    let plan = global_plan(program, values, node)?;
     let mean = mean_of(program, &plan, plan.input.node);
     bind_reduced(values, node, &plan, mean);
     Ok(())
@@ -1555,7 +1528,7 @@ pub(super) fn lower_global_max_pool(
     values: &mut alloc::collections::BTreeMap<String, Value>,
     node: &NodeProto<'_>,
 ) -> Result<(), LowerError> {
-    let plan = global_plan(values, node)?;
+    let plan = global_plan(program, values, node)?;
     let maximum = reduce_over(
         program,
         &plan,
@@ -1620,7 +1593,7 @@ pub(super) fn lower_global_lp_pool(
     values: &mut alloc::collections::BTreeMap<String, Value>,
     node: &NodeProto<'_>,
 ) -> Result<(), LowerError> {
-    let plan = global_plan(values, node)?;
+    let plan = global_plan(program, values, node)?;
     let order = norm_order(node)?;
     let rank = plan.input.shape.len();
     let magnitude = absolute_of(program, plan.input.node, rank);
@@ -1797,6 +1770,7 @@ pub(super) fn lower_lrn(
     let size = lrn_size(node)?;
     let rank = input.shape.len();
     require_channel_axis(node, &input)?;
+    let input = super::materialize_view(program, node, &input)?;
     let constants = lrn_constants(node)?;
     let squares = squared(program, input.node, rank);
     let dtype = super::dtype_or_error(program, squares, node)?;
@@ -1809,12 +1783,12 @@ pub(super) fn lower_lrn(
 
 fn require_channel_axis(node: &NodeProto<'_>, input: &Value) -> Result<(), LowerError> {
     let rank = input.shape.len();
-    if rank >= 2 && input.view.is_none() {
+    if rank >= 2 {
         return Ok(());
     }
     Err(reject(
         node,
-        alloc::format!("LRN needs a rank >= 2 value without an axis view, got rank {rank}"),
+        alloc::format!("LRN needs a rank >= 2 value, got rank {rank}"),
     ))
 }
 
@@ -1867,15 +1841,12 @@ fn require_channel_vector(
 }
 
 fn require_spatial_input(node: &NodeProto<'_>, input: &Value) -> Result<(), LowerError> {
-    if input.view.is_none() && input.shape.len() >= 3 {
+    if input.shape.len() >= 3 {
         return Ok(());
     }
     Err(reject(
         node,
-        alloc::format!(
-            "{} needs a rank >= 3 value without an axis view",
-            node.op_type
-        ),
+        alloc::format!("{} needs a rank >= 3 value", node.op_type),
     ))
 }
 
@@ -1906,6 +1877,7 @@ pub(super) fn lower_instance_normalization(
     let scale = lookup(values, node, 1)?.clone();
     let bias = lookup(values, node, 2)?.clone();
     require_spatial_input(node, &input)?;
+    let input = super::materialize_view(program, node, &input)?;
     let epsilon = attr_float(node, "epsilon").unwrap_or(DEFAULT_EPSILON);
     let standardized = standardize(program, input.node, &input.shape, 2, epsilon);
     let parameters = (&scale, &bias);
@@ -1968,7 +1940,7 @@ pub(super) fn lower_mean_variance_normalization(
     let input = lookup(values, node, 0)?.clone();
     let axes = attr_ints(node, "axes").map_or_else(|| alloc::vec![0, 2, 3], <[i64]>::to_vec);
     let resolved = normalized_axes(node, &axes, input.shape.len())?;
-    let plan = plan_over(node, input, resolved)?;
+    let plan = plan_over(program, node, input, resolved)?;
     let kept_rank = plan.kept.len();
     let mean = mean_of(program, &plan, plan.input.node);
     let variance = variance_of(program, &plan, mean);
@@ -2024,7 +1996,7 @@ pub(super) fn lower_lp_normalization(
         attr_int(node, "axis").unwrap_or(-1),
         input.shape.len(),
     )?;
-    let plan = plan_over(node, input, alloc::vec![axis])?;
+    let plan = plan_over(program, node, input, alloc::vec![axis])?;
     let norm = lp_norm(program, &plan, order);
     let divisor = replace_zero_with_one(program, norm, plan.kept.len());
     let result = read_kept(program, &plan, ScalarOp::Divide, plan.input.node, divisor);
@@ -2320,6 +2292,7 @@ pub(super) fn lower_group_normalization(
     let scale = lookup(values, node, 1)?.clone();
     let bias = lookup(values, node, 2)?.clone();
     require_group_input(node, &input)?;
+    let input = super::materialize_view(program, node, &input)?;
     let groups = group_count(node, input.shape[1])?;
     let identifier = group_identifier(program, node, &input, groups)?;
     let (scale, bias) =
@@ -2348,7 +2321,7 @@ pub(super) fn lower_rms_normalization(
     require_float_stash(node)?;
     let rank = input.shape.len();
     let axis = normalized_axis(node, attr_int(node, "axis").unwrap_or(-1), rank)?;
-    let plan = plan_over(node, input, (axis..rank).collect())?;
+    let plan = plan_over(program, node, input, (axis..rank).collect())?;
     let result = rms_normalize(program, node, &plan, &scale)?;
     bind_output(values, node, 0, result, plan.input.shape);
     Ok(())

@@ -763,3 +763,53 @@ fn convolution_1d_of_an_unsqueezed_input_weighs_each_channel() -> TestResult {
     assert_close!("viewed", actual, [31.0, 62.0, 93.0], &[1, 1, 3]);
     Ok(())
 }
+
+/// The column means of columns() are [2,4,6], kept as a [1,3] view; the L2
+/// norm over axis 1 is sqrt(4 + 16 + 36). The output reports the physical
+/// node's shape, [1].
+#[test]
+fn reduce_l2_of_a_keepdims_mean_takes_the_norm_of_the_means() -> TestResult {
+    let nodes = vec![
+        mean_over("x", "m", &[0]),
+        node(
+            "ReduceL2",
+            &["m"],
+            "y",
+            vec![ints_attribute("axes", &[1]), int_attribute("keepdims", 0)],
+        ),
+    ];
+
+    let actual = run(nodes, vec![columns()])?;
+
+    assert_close!("viewed", actual, [7.483_315], &[1]);
+    Ok(())
+}
+
+/// Unsqueeze([0]) of columns() is [1,2,3]; each row standardizes to
+/// (x - mean) / sqrt(variance + 1e-5) with a unit scale: row [1,2,3] has
+/// variance 2/3, row [3,6,9] has variance 6.
+#[test]
+fn layer_normalization_of_an_unsqueezed_input_standardizes_each_row() -> TestResult {
+    let nodes = vec![
+        unsqueeze("x", "u", &[0]),
+        node("LayerNormalization", &["u", "g"], "y", vec![]),
+    ];
+    let parameters = vec![columns(), float_tensor("g", &[3], &[1.0, 1.0, 1.0])];
+
+    let actual = run(nodes, parameters)?;
+
+    assert_close!(
+        "viewed",
+        actual,
+        [
+            -1.224_735_7,
+            0.0,
+            1.224_735_7,
+            -1.224_743_9,
+            0.0,
+            1.224_743_9
+        ],
+        &[1, 2, 3]
+    );
+    Ok(())
+}
