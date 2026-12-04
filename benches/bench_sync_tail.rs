@@ -247,12 +247,7 @@ fn sweep_broadcast_tail(runtime: &tokio::runtime::Runtime) {
         for _ in 0..BROADCAST_SUBSCRIBERS {
             let mut receiver = sender.subscribe();
             consumers.push(tokio::spawn(async move {
-                loop {
-                    match receiver.recv().await {
-                        Ok(_value) => {}
-                        Err(_) => break,
-                    }
-                }
+                while receiver.recv().await.is_ok() {}
             }));
         }
         let deadline = Instant::now() + SAMPLE_WINDOW;

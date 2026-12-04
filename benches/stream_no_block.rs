@@ -6,15 +6,15 @@
 //! Two ways to do it:
 //!
 //!   - inline   — run the blocking write ON the core. The cooperative executor
-//!                cannot run the victim until the write returns. This is the
-//!                current downstream-consumer shape (sync compaction on the serve core) and the
-//!                starvation half of the jetsam saga.
+//!     cannot run the victim until the write returns. This is the
+//!     current downstream-consumer shape (sync compaction on the serve core) and the
+//!     starvation half of the jetsam saga.
 //!   - offload  — `pool.spawn(write).await`. The blocking work runs on the
-//!                background pool; the `.await` YIELDS the core, so the victim
-//!                runs while the write proceeds (and writes parallelize across
-//!                the pool). This is what `spawn_background_blocking` buys —
-//!                "blocking" describes the OFFLOADED WORK, not the caller; the
-//!                caller never blocks, it awaits.
+//!     background pool; the `.await` YIELDS the core, so the victim
+//!     runs while the write proceeds (and writes parallelize across
+//!     the pool). This is what `spawn_background_blocking` buys —
+//!     "blocking" describes the OFFLOADED WORK, not the caller; the
+//!     caller never blocks, it awaits.
 //!
 //! Metric (apples-to-apples, same core, same N writes, same per-write cost):
 //!   - victim_iters: how many times the request path got to run during the
