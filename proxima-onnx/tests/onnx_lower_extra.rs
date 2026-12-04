@@ -1647,6 +1647,21 @@ macro_rules! lrn_input {
     };
 }
 
+macro_rules! lrn_size_three_window_expected {
+    () => {
+        [
+            0.577_350_3,
+            -1.284_322_6,
+            1.703_885_5,
+            0.297_482_1,
+            -0.466_252_4,
+            1.096_817,
+            2.079_501,
+            -1.651_445_6,
+        ]
+    };
+}
+
 // four channels of two positions: size 3 sums [c - 1, c + 1] clipped, alpha 0.3, beta 0.5, bias 2
 #[test]
 fn onnx_lower_extra_lrn_size_three_window() {
@@ -1659,17 +1674,23 @@ fn onnx_lower_extra_lrn_size_three_window() {
     let (actual, shape) =
         single_input!("LRN", attribute, &[1, 4, 1, 2], &lrn_input!()).expect("lower LRN");
 
-    assert_close!("LRN", actual, [
-        0.577_350_3,
-        -1.284_322_6,
-        1.703_885_5,
-        0.297_482_1,
-        -0.466_252_4,
-        1.096_817,
-        2.079_501,
-        -1.651_445_6,
-    ]);
+    assert_close!("LRN", actual, lrn_size_three_window_expected!());
     assert_eq!(shape, vec![1, 4, 1, 2]);
+}
+
+macro_rules! lrn_even_size_window_looks_forward_expected {
+    () => {
+        [
+            0.534_522_5,
+            -1.231_498_1,
+            1.603_567_5,
+            0.307_874_5,
+            -0.468_807_2,
+            1.006_309_2,
+            1.906_925_2,
+            -1.639_075,
+        ]
+    };
 }
 
 // an even size is asymmetric: size 2 sums [c, c + 1] (floor(1 / 2) = 0 before, ceil(1 / 2) = 1 after)
@@ -1684,16 +1705,26 @@ fn onnx_lower_extra_lrn_even_size_window_looks_forward() {
     let (actual, _) =
         single_input!("LRN", attribute, &[1, 4, 1, 2], &lrn_input!()).expect("lower LRN");
 
-    assert_close!("LRN", actual, [
-        0.534_522_5,
-        -1.231_498_1,
-        1.603_567_5,
-        0.307_874_5,
-        -0.468_807_2,
-        1.006_309_2,
-        1.906_925_2,
-        -1.639_075,
-    ]);
+    assert_close!(
+        "LRN",
+        actual,
+        lrn_even_size_window_looks_forward_expected!()
+    );
+}
+
+macro_rules! lrn_defaults_follow_the_spec_expected {
+    () => {
+        [
+            0.999_750_1,
+            -1.999_787_5,
+            2.999_175_3,
+            0.499_896_9,
+            -0.999_350_5,
+            1.999_337_8,
+            3.998_300_8,
+            -2.999_025_4,
+        ]
+    };
 }
 
 // node test test_lrn_default: only size is given, so alpha = 1e-4, beta = 0.75, bias = 1
@@ -1707,16 +1738,7 @@ fn onnx_lower_extra_lrn_defaults_follow_the_spec() {
     )
     .expect("lower LRN");
 
-    assert_close!("LRN", actual, [
-        0.999_750_1,
-        -1.999_787_5,
-        2.999_175_3,
-        0.499_896_9,
-        -0.999_350_5,
-        1.999_337_8,
-        3.998_300_8,
-        -2.999_025_4,
-    ]);
+    assert_close!("LRN", actual, lrn_defaults_follow_the_spec_expected!());
 }
 
 #[test]
@@ -1752,7 +1774,11 @@ fn onnx_lower_extra_instance_normalization_node_example() {
         instance_norm!(Vec::new(), &[1, 2, 1, 3], &input, &[1.0, 1.5], &[0.0, 1.0])
             .expect("lower InstanceNormalization");
 
-    assert_close!("InstanceNormalization", actual, [-1.224_736, 0.0, 1.224_736, -0.837_103_5, 1.0, 2.837_103]);
+    assert_close!(
+        "InstanceNormalization",
+        actual,
+        [-1.224_736, 0.0, 1.224_736, -0.837_103_5, 1.0, 2.837_103]
+    );
     assert_eq!(shape, vec![1, 2, 1, 3]);
 }
 
@@ -1799,38 +1825,78 @@ fn onnx_lower_extra_instance_normalization_rejects_a_scale_that_is_not_per_chann
     );
 }
 
+macro_rules! mean_variance_normalization_node_example_input {
+    () => {
+        [
+            0.843_968_3,
+            0.566_514_4,
+            0.058_367_35,
+            0.029_163_67,
+            0.129_642_7,
+            0.506_019_7,
+            0.795_383,
+            0.941_134_6,
+            0.954_657_3,
+            0.177_309_4,
+            0.461_920_9,
+            0.264_804_5,
+            0.674_684_2,
+            0.016_652_57,
+            0.624_730_8,
+            0.924_084_4,
+            0.972_234_1,
+            0.119_657,
+            0.413_561_6,
+            0.912_937_3,
+            0.593_300_8,
+            0.819_299_3,
+            0.786_260_4,
+            0.117_998,
+            0.692_484_4,
+            0.541_194_1,
+            0.075_132_23,
+        ]
+    };
+}
+
+macro_rules! mean_variance_normalization_node_example_expected {
+    () => {
+        [
+            1.354_642,
+            0.330_535,
+            -1.545_081,
+            -1.210_676,
+            -0.892_595_2,
+            0.298_881_4,
+            0.380_830_9,
+            0.818_087_9,
+            0.858_656_3,
+            -1.106_055,
+            -0.055_528_77,
+            -0.783_103_3,
+            0.832_813_6,
+            -1.250_282,
+            0.674_678_6,
+            0.766_937_2,
+            0.911_386_9,
+            -1.646_358,
+            -0.234_027_6,
+            1.609_213,
+            0.429_405_9,
+            1.290_614,
+            1.186_024,
+            -0.929_458_3,
+            0.072_133_4,
+            -0.381_74,
+            -1.779_933,
+        ]
+    };
+}
+
 // node test test_mvn: [3, 3, 3, 1] with the default axes [0, 2, 3], one mean and variance per channel
 #[test]
 fn onnx_lower_extra_mean_variance_normalization_node_example() {
-    let input = [
-        0.843_968_3,
-        0.566_514_4,
-        0.058_367_35,
-        0.029_163_67,
-        0.129_642_7,
-        0.506_019_7,
-        0.795_383,
-        0.941_134_6,
-        0.954_657_3,
-        0.177_309_4,
-        0.461_920_9,
-        0.264_804_5,
-        0.674_684_2,
-        0.016_652_57,
-        0.624_730_8,
-        0.924_084_4,
-        0.972_234_1,
-        0.119_657,
-        0.413_561_6,
-        0.912_937_3,
-        0.593_300_8,
-        0.819_299_3,
-        0.786_260_4,
-        0.117_998,
-        0.692_484_4,
-        0.541_194_1,
-        0.075_132_23,
-    ];
+    let input = mean_variance_normalization_node_example_input!();
     let (actual, shape) = single_input!(
         "MeanVarianceNormalization",
         Vec::new(),
@@ -1839,35 +1905,11 @@ fn onnx_lower_extra_mean_variance_normalization_node_example() {
     )
     .expect("lower MeanVarianceNormalization");
 
-    assert_close!("MeanVarianceNormalization", actual, [
-        1.354_642,
-        0.330_535,
-        -1.545_081,
-        -1.210_676,
-        -0.892_595_2,
-        0.298_881_4,
-        0.380_830_9,
-        0.818_087_9,
-        0.858_656_3,
-        -1.106_055,
-        -0.055_528_77,
-        -0.783_103_3,
-        0.832_813_6,
-        -1.250_282,
-        0.674_678_6,
-        0.766_937_2,
-        0.911_386_9,
-        -1.646_358,
-        -0.234_027_6,
-        1.609_213,
-        0.429_405_9,
-        1.290_614,
-        1.186_024,
-        -0.929_458_3,
-        0.072_133_4,
-        -0.381_74,
-        -1.779_933,
-    ]);
+    assert_close!(
+        "MeanVarianceNormalization",
+        actual,
+        mean_variance_normalization_node_example_expected!()
+    );
     assert_eq!(shape, vec![3, 3, 3, 1]);
 }
 
@@ -1915,27 +1957,45 @@ fn onnx_lower_extra_mean_variance_normalization_rejects_the_default_axes_on_rank
     );
 }
 
+macro_rules! lp_normalization_node_default_input {
+    () => {
+        [1.0, 2.0, 2.0, 3.0, 4.0, 0.0, 0.0, 5.0, 5.0, 6.0, 8.0, 0.0]
+    };
+}
+
+macro_rules! lp_normalization_node_default_expected {
+    ($unit:expr) => {
+        [
+            0.333_333_3,
+            0.666_666_7,
+            0.666_666_7,
+            0.6,
+            0.8,
+            0.0,
+            0.0,
+            $unit,
+            $unit,
+            0.6,
+            0.8,
+            0.0,
+        ]
+    };
+}
+
 // node test test_lpnormalization_default: p = 2 along the last axis; the [3, 4, 0] rows keep their zero entries
 #[test]
 fn onnx_lower_extra_lp_normalization_node_default() {
-    let input = [1.0, 2.0, 2.0, 3.0, 4.0, 0.0, 0.0, 5.0, 5.0, 6.0, 8.0, 0.0];
+    let input = lp_normalization_node_default_input!();
     let (actual, shape) = single_input!("LpNormalization", Vec::new(), &[2, 2, 3], &input)
         .expect("lower LpNormalization");
 
-    assert_close!("LpNormalization", actual, [
-        0.333_333_3,
-        0.666_666_7,
-        0.666_666_7,
-        0.6,
-        0.8,
-        0.0,
-        0.0,
-        0.353_553_4 * 2.0,
-        0.353_553_4 * 2.0,
-        0.6,
-        0.8,
-        0.0,
-    ]);
+    let row_norm = (input[7] * input[7] + input[8] * input[8]).sqrt();
+    let unit = input[7] / row_norm;
+    assert_close!(
+        "LpNormalization",
+        actual,
+        lp_normalization_node_default_expected!(unit)
+    );
     assert_eq!(shape, vec![2, 2, 3]);
 }
 
@@ -2065,6 +2125,61 @@ macro_rules! group_norm_bias {
     };
 }
 
+macro_rules! group_normalization_node_example_expected {
+    () => {
+        [
+            -1.899462e0,
+            2.529234e-1,
+            -6.601447e-1,
+            -2.651973e0,
+            -1.385213e0,
+            -7.934201e-1,
+            -1.194358e0,
+            -9.652312e-1,
+            1.061583e0,
+            4.158516e-2,
+            5.707334e-1,
+            -2.030253e0,
+            6.987644e-1,
+            1.503737e-1,
+            4.267192e-1,
+            3.322086e-1,
+            -2.722957e0,
+            -4.065081e-1,
+            -1.112968e0,
+            4.781_42e-1,
+            -7.449843e-1,
+            -1.321204e0,
+            -1.359088e0,
+            -1.070385e0,
+            -1.441394e0,
+            1.577051e0,
+            3.611821e-1,
+            5.499848e-1,
+            7.808494e-1,
+            7.586398e-1,
+            2.983375e-1,
+            3.765067e-1,
+            6.680413e-1,
+            2.449824e0,
+            -2.120_39e-1,
+            -1.034065e0,
+            -1.480_38,
+            -1.474382e0,
+            -1.132_78,
+            -1.151_05,
+            4.286_7e-1,
+            7.150112e-1,
+            9.356667e-1,
+            -1.883341e0,
+            4.104251e-1,
+            4.342646e-1,
+            1.629164e-1,
+            8.391163e-1,
+        ]
+    };
+}
+
 // node test test_group_normalization_example: num_groups = 2 over 4 channels, scale and bias per channel
 #[test]
 fn onnx_lower_extra_group_normalization_node_example() {
@@ -2072,57 +2187,67 @@ fn onnx_lower_extra_group_normalization_node_example() {
     let (actual, shape) = group_norm!(attribute, &group_norm_scale!(), &group_norm_bias!())
         .expect("lower GroupNormalization");
 
-    assert_close!("GroupNormalization", actual, [
-        -1.899462e0,
-        2.529234e-1,
-        -6.601447e-1,
-        -2.651973e0,
-        -1.385213e0,
-        -7.934201e-1,
-        -1.194358e0,
-        -9.652312e-1,
-        1.061583e0,
-        4.158516e-2,
-        5.707334e-1,
-        -2.030253e0,
-        6.987644e-1,
-        1.503737e-1,
-        4.267192e-1,
-        3.322086e-1,
-        -2.722957e0,
-        -4.065081e-1,
-        -1.112968e0,
-        4.781_42e-1,
-        -7.449843e-1,
-        -1.321204e0,
-        -1.359088e0,
-        -1.070385e0,
-        -1.441394e0,
-        1.577051e0,
-        3.611821e-1,
-        5.499848e-1,
-        7.808494e-1,
-        7.586398e-1,
-        2.983375e-1,
-        3.765067e-1,
-        6.680413e-1,
-        2.449824e0,
-        -2.120_39e-1,
-        -1.034065e0,
-        -1.480_38,
-        -1.474382e0,
-        -1.132_78,
-        -1.151_05,
-        4.286_7e-1,
-        7.150112e-1,
-        9.356667e-1,
-        -1.883341e0,
-        4.104251e-1,
-        4.342646e-1,
-        1.629164e-1,
-        8.391163e-1,
-    ]);
+    assert_close!(
+        "GroupNormalization",
+        actual,
+        group_normalization_node_example_expected!()
+    );
     assert_eq!(shape, vec![3, 4, 2, 2]);
+}
+
+macro_rules! group_normalization_node_epsilon_expected {
+    () => {
+        [
+            -1.892878e0,
+            2.493019e-1,
+            -6.594365e-1,
+            -2.641819e0,
+            -1.384243e0,
+            -7.952563e-1,
+            -1.194293e0,
+            -9.662527e-1,
+            1.035778e0,
+            3.993_31e-2,
+            5.565513e-1,
+            -1.982845e0,
+            6.923606e-1,
+            1.569557e-1,
+            4.267575e-1,
+            3.344848e-1,
+            -2.715115e0,
+            -4.068778e-1,
+            -1.110834e0,
+            4.746363e-1,
+            -7.465286e-1,
+            -1.320706e0,
+            -1.358455e0,
+            -1.070776e0,
+            -1.435646e0,
+            1.570522e0,
+            3.595985e-1,
+            5.476333e-1,
+            7.794156e-1,
+            7.572963e-1,
+            2.988663e-1,
+            3.767175e-1,
+            6.620793e-1,
+            2.434_85,
+            -2.135_5e-1,
+            -1.031419e0,
+            -1.478864e0,
+            -1.472897e0,
+            -1.133022e0,
+            -1.151_2,
+            4.269883e-1,
+            7.122754e-1,
+            9.321188e-1,
+            -1.876512e0,
+            4.104_91e-1,
+            4.342427e-1,
+            1.638933e-1,
+            8.376043e-1,
+        ]
+    };
 }
 
 // node test test_group_normalization_epsilon: epsilon = 0.01
@@ -2135,56 +2260,11 @@ fn onnx_lower_extra_group_normalization_node_epsilon() {
     let (actual, _) = group_norm!(attribute, &group_norm_scale!(), &group_norm_bias!())
         .expect("lower GroupNormalization");
 
-    assert_close!("GroupNormalization", actual, [
-        -1.892878e0,
-        2.493019e-1,
-        -6.594365e-1,
-        -2.641819e0,
-        -1.384243e0,
-        -7.952563e-1,
-        -1.194293e0,
-        -9.662527e-1,
-        1.035778e0,
-        3.993_31e-2,
-        5.565513e-1,
-        -1.982845e0,
-        6.923606e-1,
-        1.569557e-1,
-        4.267575e-1,
-        3.344848e-1,
-        -2.715115e0,
-        -4.068778e-1,
-        -1.110834e0,
-        4.746363e-1,
-        -7.465286e-1,
-        -1.320706e0,
-        -1.358455e0,
-        -1.070776e0,
-        -1.435646e0,
-        1.570522e0,
-        3.595985e-1,
-        5.476333e-1,
-        7.794156e-1,
-        7.572963e-1,
-        2.988663e-1,
-        3.767175e-1,
-        6.620793e-1,
-        2.434_85,
-        -2.135_5e-1,
-        -1.031419e0,
-        -1.478864e0,
-        -1.472897e0,
-        -1.133022e0,
-        -1.151_2,
-        4.269883e-1,
-        7.122754e-1,
-        9.321188e-1,
-        -1.876512e0,
-        4.104_91e-1,
-        4.342427e-1,
-        1.638933e-1,
-        8.376043e-1,
-    ]);
+    assert_close!(
+        "GroupNormalization",
+        actual,
+        group_normalization_node_epsilon_expected!()
+    );
 }
 
 // opset 18 per-group parameters [a, b] mean per-channel [a, a, b, b] with two channels per group
@@ -2271,6 +2351,25 @@ macro_rules! rms_norm_input {
     };
 }
 
+macro_rules! rms_normalization_node_axis_one_expected {
+    () => {
+        [
+            1.427057e0,
+            3.163694e-1,
+            -2.492678e-1,
+            -4.454_36e-1,
+            1.983293e0,
+            -1.014296e0,
+            -3.176484e-1,
+            3.949574e-2,
+            -1.669269e-1,
+            6.489611e-1,
+            -7.333834e-2,
+            -5.778935e-1,
+        ]
+    };
+}
+
 // node test test_rms_normalization_2d_axis1: the mean of squares runs over axis 1, scale of shape [4]
 #[test]
 fn onnx_lower_extra_rms_normalization_node_axis_one() {
@@ -2284,145 +2383,189 @@ fn onnx_lower_extra_rms_normalization_node_axis_one() {
     )
     .expect("lower RMSNormalization");
 
-    assert_close!("RMSNormalization", actual, [
-        1.427057e0,
-        3.163694e-1,
-        -2.492678e-1,
-        -4.454_36e-1,
-        1.983293e0,
-        -1.014296e0,
-        -3.176484e-1,
-        3.949574e-2,
-        -1.669269e-1,
-        6.489611e-1,
-        -7.333834e-2,
-        -5.778935e-1,
-    ]);
+    assert_close!(
+        "RMSNormalization",
+        actual,
+        rms_normalization_node_axis_one_expected!()
+    );
     assert_eq!(shape, vec![3, 4]);
+}
+
+macro_rules! rms_normalization_node_three_dimensions_with_epsilon_input {
+    () => {
+        [
+            1.764052e0,
+            4.001572e-1,
+            9.787_38e-1,
+            2.240893e0,
+            1.867558e0,
+            -9.772779e-1,
+            9.500884e-1,
+            -1.513572e-1,
+            -1.032189e-1,
+            4.105985e-1,
+            1.440436e-1,
+            1.454273e0,
+            7.610377e-1,
+            1.216_75e-1,
+            4.438632e-1,
+            3.336743e-1,
+            1.494079e0,
+            -2.051583e-1,
+            3.130677e-1,
+            -8.540958e-1,
+            -2.552_99,
+            6.536186e-1,
+            8.644362e-1,
+            -7.421_65e-1,
+            2.269755e0,
+            -1.454366e0,
+            4.575852e-2,
+            -1.871839e-1,
+            1.532779e0,
+            1.469359e0,
+        ]
+    };
+}
+
+macro_rules! rms_normalization_node_three_dimensions_with_epsilon_expected {
+    () => {
+        [
+            -6.282173e-1,
+            4.320785e-1,
+            1.800555e-1,
+            1.933116e0,
+            5.878596e-1,
+            -6.099271e-1,
+            8.811643e-3,
+            -2.387568e-1,
+            -1.157084e-2,
+            1.457923e-1,
+            2.395972e-1,
+            -1.731255e0,
+            -8.540404e-1,
+            1.041851e-1,
+            -4.599341e-1,
+            -1.046917e-1,
+            1.421335e0,
+            -3.325215e-2,
+            2.379391e-1,
+            -2.368628e-1,
+            -1.403782e0,
+            5.340822e-3,
+            1.201369e0,
+            -7.329883e-2,
+            7.100469e-1,
+            -2.131338e0,
+            -4.799298e-2,
+            1.850681e-1,
+            1.156311e0,
+            -1.341421e0,
+        ]
+    };
+}
+
+macro_rules! rms_normalization_node_three_dimensions_with_epsilon_scale {
+    () => {
+        [
+            -4.031769e-1,
+            1.222445e0,
+            2.082_75e-1,
+            9.766_39e-1,
+            3.563664e-1,
+            7.065732e-1,
+            1.050002e-2,
+            1.785871e0,
+            1.269121e-1,
+            4.019894e-1,
+            1.883151e0,
+            -1.347759e0,
+            -1.270485e0,
+            9.693967e-1,
+            -1.173123e0,
+        ]
+    };
 }
 
 // node test test_rms_normalization_3d_axis1_epsilon: axes 1 and 2 of [2, 3, 5] with epsilon = 0.1 and scale [3, 5]
 #[test]
 fn onnx_lower_extra_rms_normalization_node_three_dimensions_with_epsilon() {
-    let input = [
-        1.764052e0,
-        4.001572e-1,
-        9.787_38e-1,
-        2.240893e0,
-        1.867558e0,
-        -9.772779e-1,
-        9.500884e-1,
-        -1.513572e-1,
-        -1.032189e-1,
-        4.105985e-1,
-        1.440436e-1,
-        1.454273e0,
-        7.610377e-1,
-        1.216_75e-1,
-        4.438632e-1,
-        3.336743e-1,
-        1.494079e0,
-        -2.051583e-1,
-        3.130677e-1,
-        -8.540958e-1,
-        -2.552_99,
-        6.536186e-1,
-        8.644362e-1,
-        -7.421_65e-1,
-        2.269755e0,
-        -1.454366e0,
-        4.575852e-2,
-        -1.871839e-1,
-        1.532779e0,
-        1.469359e0,
-    ];
-    let scale = [
-        -4.031769e-1,
-        1.222445e0,
-        2.082_75e-1,
-        9.766_39e-1,
-        3.563664e-1,
-        7.065732e-1,
-        1.050002e-2,
-        1.785871e0,
-        1.269121e-1,
-        4.019894e-1,
-        1.883151e0,
-        -1.347759e0,
-        -1.270485e0,
-        9.693967e-1,
-        -1.173123e0,
-    ];
+    let input = rms_normalization_node_three_dimensions_with_epsilon_input!();
+    let scale = rms_normalization_node_three_dimensions_with_epsilon_scale!();
     let attribute = vec![int_attribute("axis", 1), float_attribute("epsilon", 0.1)];
     let (actual, shape) =
         rms_norm!(attribute, &[2, 3, 5], &input, &[3, 5], &scale).expect("lower RMSNormalization");
 
-    assert_close!("RMSNormalization", actual, [
-        -6.282173e-1,
-        4.320785e-1,
-        1.800555e-1,
-        1.933116e0,
-        5.878596e-1,
-        -6.099271e-1,
-        8.811643e-3,
-        -2.387568e-1,
-        -1.157084e-2,
-        1.457923e-1,
-        2.395972e-1,
-        -1.731255e0,
-        -8.540404e-1,
-        1.041851e-1,
-        -4.599341e-1,
-        -1.046917e-1,
-        1.421335e0,
-        -3.325215e-2,
-        2.379391e-1,
-        -2.368628e-1,
-        -1.403782e0,
-        5.340822e-3,
-        1.201369e0,
-        -7.329883e-2,
-        7.100469e-1,
-        -2.131338e0,
-        -4.799298e-2,
-        1.850681e-1,
-        1.156311e0,
-        -1.341421e0,
-    ]);
+    assert_close!(
+        "RMSNormalization",
+        actual,
+        rms_normalization_node_three_dimensions_with_epsilon_expected!()
+    );
     assert_eq!(shape, vec![2, 3, 5]);
+}
+
+macro_rules! rms_normalization_node_negative_axis_input {
+    () => {
+        [
+            1.764052e0,
+            4.001572e-1,
+            9.787_38e-1,
+            2.240893e0,
+            1.867558e0,
+            -9.772779e-1,
+            9.500884e-1,
+            -1.513572e-1,
+            -1.032189e-1,
+            4.105985e-1,
+            1.440436e-1,
+            1.454273e0,
+        ]
+    };
+}
+
+macro_rules! rms_normalization_node_negative_axis_expected {
+    () => {
+        [
+            3.370456e0,
+            -4.898944e-1,
+            3.769959e-2,
+            -3.530919e-1,
+            2.409639e0,
+            -1.208771e0,
+            1.239215e-1,
+            -4.818144e-2,
+            7.713747e-2,
+            -6.846292e-1,
+            -4.218535e-2,
+            1.913989e-1,
+        ]
+    };
+}
+
+macro_rules! rms_normalization_node_negative_axis_scale {
+    () => {
+        [
+            2.269755e0,
+            -1.454366e0,
+            4.575852e-2,
+            -1.871839e-1,
+            1.532779e0,
+            1.469359e0,
+            1.549474e-1,
+            3.781625e-1,
+            -8.877857e-1,
+            -1.980796e0,
+            -3.479122e-1,
+            1.563_49e-1,
+        ]
+    };
 }
 
 // node test test_rms_normalization_2d_axis_negative_2: axis = -2 normalizes over every element of [3, 4]
 #[test]
 fn onnx_lower_extra_rms_normalization_node_negative_axis() {
-    let input = [
-        1.764052e0,
-        4.001572e-1,
-        9.787_38e-1,
-        2.240893e0,
-        1.867558e0,
-        -9.772779e-1,
-        9.500884e-1,
-        -1.513572e-1,
-        -1.032189e-1,
-        4.105985e-1,
-        1.440436e-1,
-        1.454273e0,
-    ];
-    let scale = [
-        2.269755e0,
-        -1.454366e0,
-        4.575852e-2,
-        -1.871839e-1,
-        1.532779e0,
-        1.469359e0,
-        1.549474e-1,
-        3.781625e-1,
-        -8.877857e-1,
-        -1.980796e0,
-        -3.479122e-1,
-        1.563_49e-1,
-    ];
+    let input = rms_normalization_node_negative_axis_input!();
+    let scale = rms_normalization_node_negative_axis_scale!();
     let (actual, _) = rms_norm!(
         vec![int_attribute("axis", -2)],
         &[3, 4],
@@ -2432,20 +2575,11 @@ fn onnx_lower_extra_rms_normalization_node_negative_axis() {
     )
     .expect("lower RMSNormalization");
 
-    assert_close!("RMSNormalization", actual, [
-        3.370456e0,
-        -4.898944e-1,
-        3.769959e-2,
-        -3.530919e-1,
-        2.409639e0,
-        -1.208771e0,
-        1.239215e-1,
-        -4.818144e-2,
-        7.713747e-2,
-        -6.846292e-1,
-        -4.218535e-2,
-        1.913989e-1,
-    ]);
+    assert_close!(
+        "RMSNormalization",
+        actual,
+        rms_normalization_node_negative_axis_expected!()
+    );
 }
 
 // default axis -1 and epsilon 1e-5 on the row [3, 4]: mean of squares 12.50001, so 3 / 3.5355353 and 4 / 3.5355353 * 2

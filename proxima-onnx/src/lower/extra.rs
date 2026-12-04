@@ -1422,29 +1422,39 @@ pub(super) fn lower_hardmax(
     Ok(())
 }
 
+fn require_no_view(node: &NodeProto<'_>, input: &Value) -> Result<(), LowerError> {
+    if input.view.is_none() {
+        return Ok(());
+    }
+    Err(reject(
+        node,
+        alloc::format!(
+            "{} of a value carrying a virtual (Unsqueeze-inserted) axis view is not lowered",
+            node.op_type
+        ),
+    ))
+}
+
+fn require_nonempty(node: &NodeProto<'_>, input: &Value, axes: &[usize]) -> Result<(), LowerError> {
+    let Some(&axis) = axes.iter().find(|&&axis| input.shape[axis] == 0) else {
+        return Ok(());
+    };
+    Err(reject(
+        node,
+        alloc::format!(
+            "{} over the zero-extent axis {axis} (an empty set) is not lowered",
+            node.op_type
+        ),
+    ))
+}
+
 fn plan_over(
     node: &NodeProto<'_>,
     input: Value,
     axes: Vec<usize>,
 ) -> Result<ReducePlan, LowerError> {
-    if input.view.is_some() {
-        return Err(reject(
-            node,
-            alloc::format!(
-                "{} of a value carrying a virtual (Unsqueeze-inserted) axis view is not lowered",
-                node.op_type
-            ),
-        ));
-    }
-    if let Some(&axis) = axes.iter().find(|&&axis| input.shape[axis] == 0) {
-        return Err(reject(
-            node,
-            alloc::format!(
-                "{} over the zero-extent axis {axis} (an empty set) is not lowered",
-                node.op_type
-            ),
-        ));
-    }
+    require_no_view(node, &input)?;
+    require_nonempty(node, &input, &axes)?;
     let kept = (0..input.shape.len() as u16)
         .filter(|axis| !axes.contains(&usize::from(*axis)))
         .collect();
@@ -1616,29 +1626,37 @@ pub(super) fn lower_lp_pool(
 ) -> Result<(), LowerError> {
     let image = lookup(values, node, 0)?.clone();
     let order = norm_order(node)?;
+    let powered = powered_magnitude(program, &image, order);
+    let plan = plan_pool(program, node, &powered, 0.0)?;
+    let windowed = window_materialize(program, &plan.padded, window_spec(&plan));
+    let total = sum_pool_windows(program, windowed.node);
+    let norm = root_of(program, total, order, 4);
+    bind_output(values, node, 0, norm, plan.out_shape);
+    Ok(())
+}
+
+fn powered_magnitude(program: &mut Vec<Op>, image: &Value, order: u32) -> Value {
     let rank = image.shape.len();
     let magnitude = absolute_of(program, image.node, rank);
     let powered = integer_power(program, magnitude, order, rank);
-    let powered_image = Value {
+    Value {
         node: powered,
         shape: image.shape.clone(),
         view: None,
         flatten_source: None,
-    };
-    let plan = plan_pool(program, node, &powered_image, 0.0)?;
-    let windowed = window_materialize(program, &plan.padded, window_spec(&plan));
-    let total = build_reduce(
+    }
+}
+
+fn sum_pool_windows(program: &mut Vec<Op>, windowed: NodeId) -> NodeId {
+    build_reduce(
         program,
         ScalarOp::Add,
         ReduceInit::Zero,
-        windowed.node,
+        windowed,
         identity_pattern(6),
         projection(6, &[0, 1, 2, 3]),
         Some("lppool2d".to_string()),
-    );
-    let norm = root_of(program, total, order, 4);
-    bind_output(values, node, 0, norm, plan.out_shape);
-    Ok(())
+    )
 }
 
 fn pad_channels(program: &mut Vec<Op>, squares: NodeId, shape: &[u64], size: u64) -> Value {
@@ -1745,22 +1763,36 @@ pub(super) fn lower_lrn(
     let input = lookup(values, node, 0)?.clone();
     let size = lrn_size(node)?;
     let rank = input.shape.len();
-    if rank < 2 || input.view.is_some() {
-        return Err(reject(
-            node,
-            alloc::format!("LRN needs a rank >= 2 value without an axis view, got rank {rank}"),
-        ));
-    }
-    let alpha = finite_alpha(node, "alpha", 1e-4)?;
-    let beta = finite_alpha(node, "beta", 0.75)?;
-    let bias = finite_alpha(node, "bias", 1.0)?;
+    require_channel_axis(node, &input)?;
+    let constants = lrn_constants(node)?;
     let squares = squared(program, input.node, rank);
     let dtype = super::dtype_or_error(program, squares, node)?;
     let sums = channel_window_sum(program, squares, &input.shape, size, dtype);
-    let denominator = lrn_denominator(program, sums, (alpha, beta, bias), size, rank);
+    let denominator = lrn_denominator(program, sums, constants, size, rank);
     let result = pointwise_pair(program, ScalarOp::Divide, input.node, denominator, rank);
     bind_output(values, node, 0, result, input.shape);
     Ok(())
+}
+
+fn require_channel_axis(node: &NodeProto<'_>, input: &Value) -> Result<(), LowerError> {
+    let rank = input.shape.len();
+    if rank >= 2 && input.view.is_none() {
+        return Ok(());
+    }
+    Err(reject(
+        node,
+        alloc::format!("LRN needs a rank >= 2 value without an axis view, got rank {rank}"),
+    ))
+}
+
+fn lrn_constants(
+    node: &NodeProto<'_>,
+) -> Result<(ConstantLiteral, ConstantLiteral, ConstantLiteral), LowerError> {
+    Ok((
+        finite_alpha(node, "alpha", 1e-4)?,
+        finite_alpha(node, "beta", 0.75)?,
+        finite_alpha(node, "bias", 1.0)?,
+    ))
 }
 
 fn channel_parameter(
@@ -1771,17 +1803,7 @@ fn channel_parameter(
     parameter: &Value,
     shape: &[u64],
 ) -> Result<NodeId, LowerError> {
-    if parameter.view.is_some() || parameter.shape.as_slice() != [shape[1]] {
-        return Err(reject(
-            node,
-            alloc::format!(
-                "{} parameter shape {:?} is not the channel count [{}]",
-                node.op_type,
-                parameter.shape,
-                shape[1]
-            ),
-        ));
-    }
+    require_channel_vector(node, parameter, shape)?;
     let operands = alloc::vec![
         (normalized, IndexMap::Affine(identity_pattern(shape.len()))),
         (
@@ -1790,6 +1812,49 @@ fn channel_parameter(
         ),
     ];
     Ok(build_elementwise(program, body, operands))
+}
+
+fn require_channel_vector(
+    node: &NodeProto<'_>,
+    parameter: &Value,
+    shape: &[u64],
+) -> Result<(), LowerError> {
+    if parameter.view.is_none() && parameter.shape.as_slice() == [shape[1]] {
+        return Ok(());
+    }
+    Err(reject(
+        node,
+        alloc::format!(
+            "{} parameter shape {:?} is not the channel count [{}]",
+            node.op_type,
+            parameter.shape,
+            shape[1]
+        ),
+    ))
+}
+
+fn require_spatial_input(node: &NodeProto<'_>, input: &Value) -> Result<(), LowerError> {
+    if input.view.is_none() && input.shape.len() >= 3 {
+        return Ok(());
+    }
+    Err(reject(
+        node,
+        alloc::format!(
+            "{} needs a rank >= 3 value without an axis view",
+            node.op_type
+        ),
+    ))
+}
+
+fn scale_and_shift(
+    program: &mut Vec<Op>,
+    node: &NodeProto<'_>,
+    normalized: NodeId,
+    (scale, bias): (&Value, &Value),
+    shape: &[u64],
+) -> Result<NodeId, LowerError> {
+    let scaled = channel_parameter(program, node, ScalarOp::Multiply, normalized, scale, shape)?;
+    channel_parameter(program, node, ScalarOp::Add, scaled, bias, shape)
 }
 
 /// `InstanceNormalization(X, scale, B; epsilon = 1e-5)`: `scale[c] * (x -
@@ -1807,23 +1872,11 @@ pub(super) fn lower_instance_normalization(
     let input = lookup(values, node, 0)?.clone();
     let scale = lookup(values, node, 1)?.clone();
     let bias = lookup(values, node, 2)?.clone();
-    if input.view.is_some() || input.shape.len() < 3 {
-        return Err(reject(
-            node,
-            "InstanceNormalization needs a rank >= 3 value without an axis view".to_string(),
-        ));
-    }
+    require_spatial_input(node, &input)?;
     let epsilon = attr_float(node, "epsilon").unwrap_or(DEFAULT_EPSILON);
     let standardized = standardize(program, input.node, &input.shape, 2, epsilon);
-    let scaled = channel_parameter(
-        program,
-        node,
-        ScalarOp::Multiply,
-        standardized,
-        &scale,
-        &input.shape,
-    )?;
-    let result = channel_parameter(program, node, ScalarOp::Add, scaled, &bias, &input.shape)?;
+    let parameters = (&scale, &bias);
+    let result = scale_and_shift(program, node, standardized, parameters, &input.shape)?;
     bind_output(values, node, 0, result, input.shape);
     Ok(())
 }
@@ -1883,24 +1936,29 @@ pub(super) fn lower_mean_variance_normalization(
     let axes = attr_ints(node, "axes").map_or_else(|| alloc::vec![0, 2, 3], <[i64]>::to_vec);
     let resolved = normalized_axes(node, &axes, input.shape.len())?;
     let plan = plan_over(node, input, resolved)?;
-    let (rank, kept_rank) = (plan.input.shape.len(), plan.kept.len());
+    let kept_rank = plan.kept.len();
     let mean = mean_of(program, &plan, plan.input.node);
-    let squares = squared(program, plan.input.node, rank);
-    let mean_square = mean_of(program, &plan, squares);
-    let square_mean = squared(program, mean, kept_rank);
-    let variance = pointwise_pair(
-        program,
-        ScalarOp::Subtract,
-        mean_square,
-        square_mean,
-        kept_rank,
-    );
+    let variance = variance_of(program, &plan, mean);
     let deviation = pointwise(program, ScalarOp::SquareRoot, variance, kept_rank);
     let stabilized = pointwise_constant(program, ScalarOp::Add, deviation, 1e-9, kept_rank);
     let centered = read_kept(program, &plan, ScalarOp::Subtract, plan.input.node, mean);
     let result = read_kept(program, &plan, ScalarOp::Divide, centered, stabilized);
     bind_output(values, node, 0, result, plan.input.shape);
     Ok(())
+}
+
+fn variance_of(program: &mut Vec<Op>, plan: &ReducePlan, mean: NodeId) -> NodeId {
+    let kept_rank = plan.kept.len();
+    let squares = squared(program, plan.input.node, plan.input.shape.len());
+    let mean_square = mean_of(program, plan, squares);
+    let square_mean = squared(program, mean, kept_rank);
+    pointwise_pair(
+        program,
+        ScalarOp::Subtract,
+        mean_square,
+        square_mean,
+        kept_rank,
+    )
 }
 
 fn replace_zero_with_one(program: &mut Vec<Op>, source: NodeId, rank: usize) -> NodeId {
@@ -1927,58 +1985,71 @@ pub(super) fn lower_lp_normalization(
     node: &NodeProto<'_>,
 ) -> Result<(), LowerError> {
     let input = lookup(values, node, 0)?.clone();
-    let order = attr_int(node, "p").unwrap_or(2);
-    if !matches!(order, 1 | 2) {
-        return Err(reject(
-            node,
-            alloc::format!("LpNormalization p = {order} is neither 1 nor 2"),
-        ));
-    }
+    let order = lp_order(node)?;
     let axis = normalized_axis(
         node,
         attr_int(node, "axis").unwrap_or(-1),
         input.shape.len(),
     )?;
     let plan = plan_over(node, input, alloc::vec![axis])?;
-    let rank = plan.input.shape.len();
-    let norm = if order == 1 {
-        let magnitude = absolute_of(program, plan.input.node, rank);
-        reduce_over(program, &plan, ScalarOp::Add, ReduceInit::Zero, magnitude)
-    } else {
-        let total = reduce_sum_squares(program, &plan);
-        pointwise(program, ScalarOp::SquareRoot, total, plan.kept.len())
-    };
+    let norm = lp_norm(program, &plan, order);
     let divisor = replace_zero_with_one(program, norm, plan.kept.len());
     let result = read_kept(program, &plan, ScalarOp::Divide, plan.input.node, divisor);
     bind_output(values, node, 0, result, plan.input.shape);
     Ok(())
 }
 
+fn lp_order(node: &NodeProto<'_>) -> Result<i64, LowerError> {
+    let order = attr_int(node, "p").unwrap_or(2);
+    if matches!(order, 1 | 2) {
+        return Ok(order);
+    }
+    Err(reject(
+        node,
+        alloc::format!("LpNormalization p = {order} is neither 1 nor 2"),
+    ))
+}
+
+fn lp_norm(program: &mut Vec<Op>, plan: &ReducePlan, order: i64) -> NodeId {
+    if order == 1 {
+        let rank = plan.input.shape.len();
+        let magnitude = absolute_of(program, plan.input.node, rank);
+        return reduce_over(program, plan, ScalarOp::Add, ReduceInit::Zero, magnitude);
+    }
+    let total = reduce_sum_squares(program, plan);
+    pointwise(program, ScalarOp::SquareRoot, total, plan.kept.len())
+}
+
 fn group_identifier(
     program: &mut Vec<Op>,
-    dtype: DType,
-    channels: u64,
+    node: &NodeProto<'_>,
+    input: &Value,
     groups: u64,
-) -> NodeId {
+) -> Result<NodeId, LowerError> {
+    let dtype = super::dtype_or_error(program, input.node, node)?;
+    let channels = input.shape[1];
     let size = channels / groups;
-    let positions = append(
+    let positions = iota_axis(program, dtype, channels);
+    Ok(count_boundaries(program, positions, size, groups))
+}
+
+fn count_boundaries(program: &mut Vec<Op>, positions: NodeId, size: u64, groups: u64) -> NodeId {
+    let seed = pointwise_constant(program, ScalarOp::Multiply, positions, 0.0, 1);
+    (1..groups).fold(seed, |identifier, group| {
+        let edge = (group * size - 1) as _;
+        let boundary = pointwise_constant(program, ScalarOp::Greater, positions, edge, 1);
+        pointwise_pair(program, ScalarOp::Add, identifier, boundary, 1)
+    })
+}
+
+fn iota_axis(program: &mut Vec<Op>, dtype: DType, extent: u64) -> NodeId {
+    append(
         program,
         Op::Iota {
             dtype,
-            extent: Extent::Static(channels as u32),
+            extent: Extent::Static(extent as u32),
         },
-    );
-    let seed = pointwise_constant(program, ScalarOp::Multiply, positions, 0.0, 1);
-    (1..groups).fold(seed, |identifier, group| {
-        let boundary = pointwise_constant(
-            program,
-            ScalarOp::Greater,
-            positions,
-            (group * size - 1) as _,
-            1,
-        );
-        pointwise_pair(program, ScalarOp::Add, identifier, boundary, 1)
-    })
+    )
 }
 
 fn group_membership(program: &mut Vec<Op>, identifier: NodeId) -> NodeId {
@@ -2000,7 +2071,12 @@ fn group_average(
         (membership, IndexMap::Affine(projection(3, &[1, 2]))),
     ];
     let weighted = build_elementwise(program, ScalarOp::Multiply, operands);
-    let total = build_reduce(
+    let total = sum_members(program, weighted);
+    pointwise_constant(program, ScalarOp::Divide, total, size as _, 2)
+}
+
+fn sum_members(program: &mut Vec<Op>, weighted: NodeId) -> NodeId {
+    build_reduce(
         program,
         ScalarOp::Add,
         ReduceInit::Zero,
@@ -2008,8 +2084,7 @@ fn group_average(
         identity_pattern(3),
         projection(3, &[0, 1]),
         None,
-    );
-    pointwise_constant(program, ScalarOp::Divide, total, size as _, 2)
+    )
 }
 
 fn expand_group_parameter(
@@ -2019,21 +2094,7 @@ fn expand_group_parameter(
     identifier: NodeId,
     groups: u64,
 ) -> NodeId {
-    let ordinals = append(
-        program,
-        Op::Iota {
-            dtype,
-            extent: Extent::Static(groups as u32),
-        },
-    );
-    let assigned = build_elementwise(
-        program,
-        ScalarOp::Equal,
-        alloc::vec![
-            (identifier, IndexMap::Affine(projection(2, &[0]))),
-            (ordinals, IndexMap::Affine(projection(2, &[1]))),
-        ],
-    );
+    let assigned = group_assignment(program, dtype, identifier, groups);
     let weighted = build_elementwise(
         program,
         ScalarOp::Multiply,
@@ -2042,6 +2103,27 @@ fn expand_group_parameter(
             (parameter, IndexMap::Affine(projection(2, &[1]))),
         ],
     );
+    sum_groups(program, weighted)
+}
+
+fn group_assignment(
+    program: &mut Vec<Op>,
+    dtype: DType,
+    identifier: NodeId,
+    groups: u64,
+) -> NodeId {
+    let ordinals = iota_axis(program, dtype, groups);
+    build_elementwise(
+        program,
+        ScalarOp::Equal,
+        alloc::vec![
+            (identifier, IndexMap::Affine(projection(2, &[0]))),
+            (ordinals, IndexMap::Affine(projection(2, &[1]))),
+        ],
+    )
+}
+
+fn sum_groups(program: &mut Vec<Op>, weighted: NodeId) -> NodeId {
     build_reduce(
         program,
         ScalarOp::Add,
@@ -2087,6 +2169,11 @@ fn require_float_stash(node: &NodeProto<'_>) -> Result<(), LowerError> {
     }
 }
 
+fn require_group_input(node: &NodeProto<'_>, input: &Value) -> Result<(), LowerError> {
+    require_spatial_input(node, input)?;
+    require_float_stash(node)
+}
+
 fn per_channel_parameter(
     program: &mut Vec<Op>,
     node: &NodeProto<'_>,
@@ -2099,23 +2186,83 @@ fn per_channel_parameter(
     if parameter.shape.as_slice() == [channels] {
         return Ok(parameter.clone());
     }
-    if parameter.shape.as_slice() != [groups] {
-        return Err(reject(
-            node,
-            alloc::format!(
-                "{} parameter length {:?} is neither the channel count {channels} (per channel) nor num_groups {groups} (per group)",
-                node.op_type,
-                parameter.shape
-            ),
-        ));
-    }
+    require_group_length(node, parameter, channels, groups)?;
     let expanded = expand_group_parameter(program, dtype, parameter.node, identifier, groups);
-    Ok(Value {
-        node: expanded,
+    Ok(channel_vector(expanded, channels))
+}
+
+fn require_group_length(
+    node: &NodeProto<'_>,
+    parameter: &Value,
+    channels: u64,
+    groups: u64,
+) -> Result<(), LowerError> {
+    if parameter.shape.as_slice() == [groups] {
+        return Ok(());
+    }
+    Err(reject(
+        node,
+        alloc::format!(
+            "{} parameter length {:?} is neither the channel count {channels} (per channel) nor num_groups {groups} (per group)",
+            node.op_type,
+            parameter.shape
+        ),
+    ))
+}
+
+fn channel_vector(node: NodeId, channels: u64) -> Value {
+    Value {
+        node,
         shape: alloc::vec![channels],
         view: None,
         flatten_source: None,
-    })
+    }
+}
+
+fn group_parameters(
+    program: &mut Vec<Op>,
+    node: &NodeProto<'_>,
+    (scale, bias): (&Value, &Value),
+    (identifier, groups): (NodeId, u64),
+    input: &Value,
+) -> Result<(Value, Value), LowerError> {
+    let shape = input.shape.as_slice();
+    let dtype = super::dtype_or_error(program, identifier, node)?;
+    let grouping = (groups, dtype);
+    let mut expand = |parameter: &Value| {
+        per_channel_parameter(program, node, parameter, identifier, shape, grouping)
+    };
+    Ok((expand(scale)?, expand(bias)?))
+}
+
+fn group_variance(
+    program: &mut Vec<Op>,
+    centered: NodeId,
+    shape: &[u64],
+    (membership, size): (NodeId, u64),
+) -> NodeId {
+    let squares = squared(program, centered, shape.len());
+    let channel_variance = mean_over_tail(program, squares, shape, 2);
+    group_average(program, channel_variance, membership, size)
+}
+
+fn group_standardize(
+    program: &mut Vec<Op>,
+    node: &NodeProto<'_>,
+    input: &Value,
+    identifier: NodeId,
+    groups: u64,
+) -> NodeId {
+    let shape = input.shape.as_slice();
+    let grouping = (group_membership(program, identifier), shape[1] / groups);
+    let channel_mean = mean_over_tail(program, input.node, shape, 2);
+    let mean = group_average(program, channel_mean, grouping.0, grouping.1);
+    let centered = read_with_statistic(program, ScalarOp::Subtract, input.node, mean, shape, 2);
+    let variance = group_variance(program, centered, shape, grouping);
+    let epsilon = attr_float(node, "epsilon").unwrap_or(DEFAULT_EPSILON);
+    let stabilized = pointwise_constant(program, ScalarOp::Add, variance, epsilon, 2);
+    let deviation = pointwise(program, ScalarOp::SquareRoot, stabilized, 2);
+    read_with_statistic(program, ScalarOp::Divide, centered, deviation, shape, 2)
 }
 
 /// `GroupNormalization(X, scale, bias; epsilon = 1e-5, num_groups, stash_type
@@ -2137,44 +2284,15 @@ pub(super) fn lower_group_normalization(
     node: &NodeProto<'_>,
 ) -> Result<(), LowerError> {
     let input = lookup(values, node, 0)?.clone();
-    let (scale, bias) = (
-        lookup(values, node, 1)?.clone(),
-        lookup(values, node, 2)?.clone(),
-    );
-    if input.view.is_some() || input.shape.len() < 3 {
-        return Err(reject(
-            node,
-            "GroupNormalization needs a rank >= 3 value without an axis view".to_string(),
-        ));
-    }
-    require_float_stash(node)?;
-    let shape = input.shape.clone();
-    let groups = group_count(node, shape[1])?;
-    let dtype = super::dtype_or_error(program, input.node, node)?;
-    let identifier = group_identifier(program, dtype, shape[1], groups);
-    let scale = per_channel_parameter(program, node, &scale, identifier, &shape, (groups, dtype))?;
-    let bias = per_channel_parameter(program, node, &bias, identifier, &shape, (groups, dtype))?;
-    let membership = group_membership(program, identifier);
-    let size = shape[1] / groups;
-    let channel_mean = mean_over_tail(program, input.node, &shape, 2);
-    let mean = group_average(program, channel_mean, membership, size);
-    let centered = read_with_statistic(program, ScalarOp::Subtract, input.node, mean, &shape, 2);
-    let squares = squared(program, centered, shape.len());
-    let channel_variance = mean_over_tail(program, squares, &shape, 2);
-    let variance = group_average(program, channel_variance, membership, size);
-    let epsilon = attr_float(node, "epsilon").unwrap_or(DEFAULT_EPSILON);
-    let stabilized = pointwise_constant(program, ScalarOp::Add, variance, epsilon, 2);
-    let deviation = pointwise(program, ScalarOp::SquareRoot, stabilized, 2);
-    let normalized = read_with_statistic(program, ScalarOp::Divide, centered, deviation, &shape, 2);
-    let scaled = channel_parameter(
-        program,
-        node,
-        ScalarOp::Multiply,
-        normalized,
-        &scale,
-        &shape,
-    )?;
-    let result = channel_parameter(program, node, ScalarOp::Add, scaled, &bias, &shape)?;
+    let scale = lookup(values, node, 1)?.clone();
+    let bias = lookup(values, node, 2)?.clone();
+    require_group_input(node, &input)?;
+    let groups = group_count(node, input.shape[1])?;
+    let identifier = group_identifier(program, node, &input, groups)?;
+    let (scale, bias) =
+        group_parameters(program, node, (&scale, &bias), (identifier, groups), &input)?;
+    let normalized = group_standardize(program, node, &input, identifier, groups);
+    let result = scale_and_shift(program, node, normalized, (&scale, &bias), &input.shape)?;
     bind_output(values, node, 0, result, input.shape);
     Ok(())
 }
@@ -2198,21 +2316,28 @@ pub(super) fn lower_rms_normalization(
     let rank = input.shape.len();
     let axis = normalized_axis(node, attr_int(node, "axis").unwrap_or(-1), rank)?;
     let plan = plan_over(node, input, (axis..rank).collect())?;
-    let kept_rank = plan.kept.len();
-    let squares = squared(program, plan.input.node, rank);
-    let mean_square = mean_of(program, &plan, squares);
-    let epsilon = attr_float(node, "epsilon").unwrap_or(DEFAULT_EPSILON);
-    let stabilized = pointwise_constant(program, ScalarOp::Add, mean_square, epsilon, kept_rank);
-    let rms = pointwise(program, ScalarOp::SquareRoot, stabilized, kept_rank);
-    let normalized = read_kept(program, &plan, ScalarOp::Divide, plan.input.node, rms);
-    let result = apply_parameter(
-        program,
-        node,
-        ScalarOp::Multiply,
-        normalized,
-        &scale,
-        &plan.input.shape,
-    )?;
+    let result = rms_normalize(program, node, &plan, &scale)?;
     bind_output(values, node, 0, result, plan.input.shape);
     Ok(())
+}
+
+fn root_mean_square(program: &mut Vec<Op>, node: &NodeProto<'_>, plan: &ReducePlan) -> NodeId {
+    let kept_rank = plan.kept.len();
+    let squares = squared(program, plan.input.node, plan.input.shape.len());
+    let mean_square = mean_of(program, plan, squares);
+    let epsilon = attr_float(node, "epsilon").unwrap_or(DEFAULT_EPSILON);
+    let stabilized = pointwise_constant(program, ScalarOp::Add, mean_square, epsilon, kept_rank);
+    pointwise(program, ScalarOp::SquareRoot, stabilized, kept_rank)
+}
+
+fn rms_normalize(
+    program: &mut Vec<Op>,
+    node: &NodeProto<'_>,
+    plan: &ReducePlan,
+    scale: &Value,
+) -> Result<NodeId, LowerError> {
+    let rms = root_mean_square(program, node, plan);
+    let normalized = read_kept(program, plan, ScalarOp::Divide, plan.input.node, rms);
+    let shape = &plan.input.shape;
+    apply_parameter(program, node, ScalarOp::Multiply, normalized, scale, shape)
 }
