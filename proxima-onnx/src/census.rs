@@ -32,7 +32,9 @@ impl Census<'_> {
     /// Number of distinct op types in the graph.
     #[must_use]
     pub fn distinct(&self) -> usize {
-        self.op_counts.len()
+        let distinct = self.op_counts.keys().count();
+        debug_assert_eq!(distinct, self.op_counts.len());
+        distinct
     }
 }
 
@@ -76,6 +78,7 @@ pub fn render_census(census: &Census<'_>) -> String {
 
 #[cfg(test)]
 mod tests {
+    use alloc::string::String;
     use alloc::vec;
     use alloc::vec::Vec;
 
@@ -87,6 +90,10 @@ mod tests {
     use crate::pipe::parse_complete;
 
     const LOWER_RS_SOURCE: &str = include_str!("lower.rs");
+    const EXPECTED_UNLOWERABLE: [(&str, usize); 2] = [("LSTM", 3), ("NonMaxSuppression", 3)];
+    const EXPECTED_UNLOWERABLE_RENDER: &str = "census nodes=7 distinct=3 unlowerable=2\n\
+         unlowerable op=LSTM nodes=3\n\
+         unlowerable op=NonMaxSuppression nodes=3\n";
 
     fn node(op_type: &'static str, name: &'static str) -> NodeProto<'static> {
         NodeProto {
@@ -126,26 +133,22 @@ mod tests {
     }
 
     #[test]
-    fn onnx_census_names_every_unlowerable_op_once() {
+    fn onnx_census_names_every_unlowerable_op_once() -> Result<(), String> {
+        let counted = census(&graph_of(repeated_unlowerable_nodes()));
+
+        assert_eq!(counted.unlowerable, EXPECTED_UNLOWERABLE);
+        assert_eq!(render_census(&counted), EXPECTED_UNLOWERABLE_RENDER);
+        Ok(())
+    }
+
+    fn repeated_unlowerable_nodes() -> Vec<NodeProto<'static>> {
         let mut nodes: Vec<NodeProto<'static>> = Vec::new();
         for _ in 0..3 {
             nodes.push(node("LSTM", "recurrent"));
             nodes.push(node("NonMaxSuppression", "detector"));
         }
         nodes.push(node("Add", "residual"));
-
-        let counted = census(&graph_of(nodes));
-
-        assert_eq!(
-            counted.unlowerable,
-            vec![("LSTM", 3), ("NonMaxSuppression", 3)]
-        );
-        assert_eq!(
-            render_census(&counted),
-            "census nodes=7 distinct=3 unlowerable=2\n\
-             unlowerable op=LSTM nodes=3\n\
-             unlowerable op=NonMaxSuppression nodes=3\n"
-        );
+        nodes
     }
 
     #[test]
