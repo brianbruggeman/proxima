@@ -69,6 +69,14 @@ What omega and proxima add or lack for this job:
 - Lacks: burn's typed tensors. Burn's tensor type is `Tensor<B, const D: usize, K = Float>` (`burn@993e212d/crates/burn-tensor/src/tensor/api/base.rs:73`), so backend and rank are in the type; a `Vec<Op>` carries its shape as data, `Extent` in `Op::Input` (`omega/examples/omega_hello_tensor.rs:21-25`).
 - Caveat: this proxima arm is the CPU evaluator, not an omega GPU lowering, and burn's arm is single-threaded NdArray (`scripts/burn_reference/Cargo.toml:17`). It is a surface comparison, not a speed claim; the page's Measured table holds the numbers.
 
+Microbench:
+
+| arm (proxima / incumbent) | what both arms time | proxima | incumbent | ratio | date | machine | commit | runs |
+|---|---|---|---|---|---|---|---|---|
+| `evaluate_named` (`proxima-onnx/benches/mnist_f32_lane.rs:247-249`) / `forward` (`scripts/burn_reference/src/bin/mnist_bench.rs:142`), per-image mean and p50 | one MNIST image through the same `mnist.onnx`, f32, CPU, batch 1, 1000 t10k images; the burn window also builds and normalizes the input tensor (`scripts/burn_reference/src/bin/mnist_bench.rs:139-144`), the proxima window does not (the images are normalized before the loop) | rerun pending | rerun pending | rerun pending (lower is better) | rerun pending | rerun pending | rerun pending | rerun pending |
+
+Measured below holds the same two loops as its inference rows.
+
 ### Train with autodiff
 
 burn: autodiff is a backend decorator, `Autodiff<B>`, wrapped around any backend (`burn@993e212d/crates/burn-autodiff/src/backend.rs:16-19`). No in-tree script trains with burn, so no burn training code is shown; upstream docs, not verified here.
@@ -94,6 +102,8 @@ What proxima adds or lacks for this job:
 - Adds: the backward pass is a program, planned and lowered like the forward one, rather than a decorator over a backend.
 - Adds: Adam is a graph over `(param, grad, m, v)`, `proxima-autograd/src/optimizer.rs:1-8`.
 - Training has no head-to-head arm: burn's own MNIST example is a different network from the one omega trains (see the page header).
+
+Microbench: none in the tree yet. A bench must time one training step (forward, backward, Adam update) through proxima's `differentiate` program run by `train_step` and through burn's `Autodiff` backend with an Adam optimizer step, same 784-128-10 MLP, batch 32, f32, CPU. The proxima side exists: `train_step` is timed at `proxima-autograd/benches/train_step_lane.rs:619`. No burn side does.
 
 ## Measured
 
@@ -139,7 +149,7 @@ scripts/guard-run.sh 900 -- cargo bench -p proxima-onnx --bench mnist_f32_lane -
 | missing comparison | artifact that closes it |
 |---|---|
 | portable harness paths | the model and dataset paths come from `PROXIMA_MNIST_ONNX` and `PROXIMA_MNIST_DIR` in both arms (`mnist_f32_lane.rs:32-37`, `mnist_bench.rs:29-30`, `scripts/burn_reference/build.rs:5`), and the burn crates are git dependencies pinned by revision (`scripts/burn_reference/Cargo.toml:17,26`), so no sibling checkout is needed |
-| training, same workload | a burn arm configured to 784-128-10, 8,000 examples, batch 32, 4 epochs, built by editing `burn@993e212d/examples/mnist/src/model.rs` and `training.rs`, reporting the three numbers of `docs/omega/03-train.md:89-91` (first-epoch mean loss, last-epoch mean loss, test accuracy) |
+| training, same workload; also the Microbench of "Train with autodiff" | a burn arm (a second bin in `scripts/burn_reference`, per-step timer around one `Autodiff` step) configured to 784-128-10, 8,000 examples, batch 32, 4 epochs, built by editing `burn@993e212d/examples/mnist/src/model.rs` and `training.rs`, reporting the three numbers of `docs/omega/03-train.md:89-91` (first-epoch mean loss, last-epoch mean loss, test accuracy) |
 | burn at its default features | `scripts/burn_reference` disables rayon and SIMD (`mnist_bench.rs:10-17`); an arm with burn-ndarray's defaults (`std`, `simd`, `multi-threads`) is not in the tree |
 | omega GPU vs burn wgpu or cuda | no arm exists on either side; both existing arms are CPU |
 | MNIST bench on the burn side as a criterion bench | the burn arm is a hand-timed binary, the proxima arm has criterion; a matching harness shape does not exist |
