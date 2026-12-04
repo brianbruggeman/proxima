@@ -581,7 +581,6 @@ fn plan_trace_named_reports_fusion_flip_when_an_intermediate_becomes_an_output()
 /// `run_reduce` directly -- bypassing `run_node_into`'s own
 /// `apply_reduce_epilogue` call entirely -- so `g` silently came back as
 /// raw `z`, never sigmoided.
-#[cfg(target_arch = "aarch64")]
 fn reduce_with_sigmoid_epilogue_program() -> (Vec<Op>, NodeId, NodeId) {
     let mut program = Vec::new();
     let x = append(
