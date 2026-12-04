@@ -1,6 +1,6 @@
 # omega vs burn
 
-Counterpart of burn 0.19.1: omega lowers a program-as-data (`proxima-tensor` ops) to Metal, CUDA, WGSL or CPU; burn is a generic `Tensor<B, D>` over swappable `Backend` types, with autodiff as a backend decorator. One head-to-head lane exists in the tree: ONNX MNIST inference, proxima's CPU evaluator against burn's single-thread NdArray, through `scripts/burn_reference` on one side and `proxima-onnx`'s `mnist_f32_lane` bench on the other. Training has no head-to-head arm: burn's own MNIST example is a different network from the one omega trains.
+Counterpart of burn 0.19.1: omega lowers a program-as-data (`proxima-tensor` ops) to Metal, CUDA, WGSL or CPU; burn is a generic `Tensor<B, D>` over swappable `Backend` types, with autodiff as a backend decorator. Two head-to-head lanes exist in the tree, both proxima's CPU evaluator against burn's single-thread NdArray, both through `scripts/burn_reference` on the burn side: ONNX MNIST inference (against `proxima-onnx`'s `mnist_f32_lane` bench) and one Adam training step (`train_bench` against `proxima-autograd`'s `train_step_lane` bench). The 4-epoch training workload of `docs/omega/03-train.md:89-91` has no burn arm: burn's own MNIST example is a different network from the one omega trains.
 
 ## Answer table
 
@@ -21,7 +21,7 @@ Incumbent: burn 0.19.1, a local checkout (workspace version at `burn@993e212d/Ca
 
 Two jobs people use burn for: run a model on a backend you pick, and train one with autodiff. Each job shows burn's code, then omega's, then what to know before swapping.
 
-How to read the blocks. Omega and proxima blocks are copied from the cited lines of files compiled in this repo; leading indentation is stripped and `// ...` marks lines left out, nothing else is changed. Burn blocks are copied from `scripts/burn_reference/src/bin/mnist_bench.rs`, an in-tree binary that calls burn (package `burn-reference`, `scripts/burn_reference/Cargo.toml:4`), not from a burn checkout. No cargo ran for this page's commands, so none of them was run here. The tree's one model server is `examples/openai_serve_gguf.rs`: GGUF only, one route, started through `serve_http` (`examples/openai_serve_gguf.rs:374`); the llama.cpp page's "Serve a model over HTTP" job shows it, so this page has no serving job of its own.
+How to read the blocks. Omega and proxima blocks are copied from the cited lines of files compiled in this repo; leading indentation is stripped and `// ...` marks lines left out, nothing else is changed. Burn blocks are copied from `scripts/burn_reference/src/bin/mnist_bench.rs` and `train_bench.rs`, in-tree binaries that call burn (package `burn-reference`, `scripts/burn_reference/Cargo.toml:4`), not from a burn checkout. Of this page's commands only the two training-parity commands under Run it were run for it (Microbench, "Train with autodiff"); the others were not. The tree's one model server is `examples/openai_serve_gguf.rs`: GGUF only, one route, started through `serve_http` (`examples/openai_serve_gguf.rs:374`); the llama.cpp page's "Serve a model over HTTP" job shows it, so this page has no serving job of its own.
 
 ### Run a model on a chosen backend
 
@@ -79,7 +79,32 @@ Measured below holds the same two loops as its inference rows.
 
 ### Train with autodiff
 
-burn: autodiff is a backend decorator, `Autodiff<B>`, wrapped around any backend (`burn@993e212d/crates/burn-autodiff/src/backend.rs:16-19`). No in-tree script trains with burn, so no burn training code is shown; upstream docs, not verified here.
+burn: autodiff is a backend decorator, `Autodiff<B>`, wrapped around any backend (`burn@993e212d/crates/burn-autodiff/src/backend.rs:16-19`). `scripts/burn_reference/src/bin/train_bench.rs` trains the same 784-128-10 MLP with it: the backend is `Autodiff<NdArray>`, and Adam is a burn optimizer built from `AdamConfig`.
+
+```rust
+type Inner = NdArray;
+type Backend = Autodiff<Inner>;
+// ...
+let mut optimizer = AdamConfig::new()
+    .with_beta_1(BETA_1)
+    .with_beta_2(BETA_2)
+    .with_epsilon(EPSILON)
+    .init::<Backend, Mlp<Backend>>();
+```
+
+```rust
+let input =
+    Tensor::<Backend, 1>::from_floats(batch.images.as_slice(), device).reshape([BATCH, IN_DIM]);
+let target = Tensor::<Backend, 1>::from_floats(batch.one_hot.as_slice(), device)
+    .reshape([BATCH, OUT_DIM]);
+let log_probabilities = log_softmax(model.forward(input), 1);
+let loss = (target * log_probabilities).sum().neg() / (BATCH as Real);
+let loss_value = loss.clone().into_scalar();
+let gradients = GradientsParams::from_grads(loss.backward(), &model);
+(optimizer.step(LEARNING_RATE, model, gradients), loss_value)
+```
+
+Source: `Backend` (`scripts/burn_reference/src/bin/train_bench.rs:32-33`), the optimizer (`:326-330`) and the step (`:222-230`, inside `train_step` at `:216-231`). `.backward()` runs on the loss tensor and `optimizer.step` consumes the model and returns the updated one. Run, from `scripts/burn_reference`: see Run it. The crate's burn dependency enables `autodiff` (`scripts/burn_reference/Cargo.toml:17`).
 
 proxima: `differentiate` takes the program and the loss node and returns a new backward program, built once. Gradients are looked up by the leaf's name.
 
@@ -101,9 +126,19 @@ What proxima adds or lacks for this job:
 
 - Adds: the backward pass is a program, planned and lowered like the forward one, rather than a decorator over a backend.
 - Adds: Adam is a graph over `(param, grad, m, v)`, `proxima-autograd/src/optimizer.rs:1-8`.
-- Training has no head-to-head arm: burn's own MNIST example is a different network from the one omega trains (see the page header).
+- The 4-epoch training workload of `docs/omega/03-train.md:89-91` has no burn arm: burn's own MNIST example is a different network from the one omega trains (see the page header). The per-step arm below is a narrower comparison.
 
-Microbench: none in the tree yet. A bench must time one training step (forward, backward, Adam update) through proxima's `differentiate` program run by `train_step` and through burn's `Autodiff` backend with an Adam optimizer step, same 784-128-10 MLP, batch 32, f32, CPU. The proxima side exists: `train_step` is timed at `proxima-autograd/benches/train_step_lane.rs:620`. No burn side does.
+Microbench:
+
+| arm (proxima / incumbent) | what both arms time | proxima | incumbent | ratio | date | machine | commit | runs |
+|---|---|---|---|---|---|---|---|---|
+| timer window `proxima-autograd/benches/train_step_lane.rs:619-622` (the `train_step` call at `:620`) / `scripts/burn_reference/src/bin/train_bench.rs:345-347`, per-step mean and p50 | one Adam training step on the same 784-128-10 MLP, batch 32, real MNIST train digits, f32, CPU, one thread, 20 warmup and 100 measured steps (`train_bench.rs:49-50`); both windows cover forward, loss, backward, the Adam update of every parameter, and the loss read on the host (proxima `train_step`, `proxima-autograd/src/train.rs:69`; burn `train_step`, `train_bench.rs:216-231`) | rerun pending | rerun pending | rerun pending (lower is better) | rerun pending | rerun pending | rerun pending | rerun pending |
+| parity: per-step loss, proxima's `losses.txt` against burn's loss at the same step, same initial weights and batches; `proxima-autograd/benches/train_step_lane.rs:939` writes, `scripts/burn_reference/src/bin/train_bench.rs:237-260` compares | `max_abs_diff` over the steps both arms ran, printed by `report_parity` (`train_bench.rs:237-260`) | `max_abs_diff=2.2053719e-6` over 120 steps, worst at step 11; first-step losses `proxima_first=2.4001122e0`, `burn_first=2.400112e0` | the same line, printed by `train_bench` | n/a, an absolute difference of per-step losses | 2026-12-04 | Apple M1 Max 10 cores, macOS 15.8 | b8f2897a22e | 1 |
+
+Two things differ between the windows, one sentence each:
+
+- (a) proxima's window also copies the next state back to host: `train_step` calls `evaluate_named` (`proxima-autograd/src/train.rs:79`) and then `to_vec()`s every `rebind` buffer, the new weights and Adam moments, into an owned next-state list (`proxima-autograd/src/train.rs:84-90`), where burn's `optimizer.step` returns the updated model as tensors with no copy-out (`train_bench.rs:230`).
+- (b) proxima floors the softmax probabilities at `1e-7` before the logarithm (`PROBABILITY_FLOOR`, `proxima-autograd/src/loss.rs:110`, `Maximum` at `:119`, reached through `softmax_cross_entropy` at `train_step_lane.rs:323`), while burn's `log_softmax` (`train_bench.rs:226`) subtracts the log of the summed exponentials from the shifted logits with no floor (`burn@993e212d/crates/burn-tensor/src/tensor/activation/base.rs:250-257`).
 
 ## Measured
 
@@ -144,12 +179,27 @@ scripts/guard-run.sh 900 -- cargo bench -p proxima-onnx --bench mnist_f32_lane -
 
 `proxima-onnx/benches/mnist_f32_lane.rs` reads the same two variables through `model_path` (`:32-34`) and `dataset_dir` (`:35-37`) and clean-skips when either is missing (`:139-147`); a skipped run measured nothing. Run the two arms in one interleaved window on a quiet host (`mnist_f32_lane.rs:19-20`).
 
+Training-step parity, then the burn step bench. Order matters: the proxima lane in parity-writer mode writes the initial weights and its per-step losses (`proxima-autograd/benches/train_step_lane.rs:975-978`, `write_parity_vectors` at `:939`) and returns before any timing; `train_bench` reads them (`train_bench.rs:9-10`, `:299`) and prints its `PARITY` line (`:256-259`). Both arms need `PROXIMA_MNIST_DIR`; the burn crate's `build.rs` needs `PROXIMA_MNIST_ONNX` for any bin (`scripts/burn_reference/build.rs:5`).
+
+```
+cd <repo root>
+export PROXIMA_MNIST_DIR=<mnist dir>
+export PROXIMA_MNIST_ONNX=<mnist.onnx>
+export PROXIMA_TRAIN_PARITY_DIR=<scratch dir for the parity files>
+scripts/guard-run.sh 900 -- cargo bench -p proxima-autograd --bench train_step_lane --features train-step-bench
+cd scripts/burn_reference
+<repo root>/scripts/guard-run.sh 900 -- cargo run --release --bin train_bench -- 20 100
+```
+
+- Unset `PROXIMA_TRAIN_PARITY_DIR` to time the proxima lane instead (`train_step_lane.rs:975`); with it set, the lane writes files and measures nothing. `train_bench` panics when it is unset (`train_bench.rs:71-76`, `:299`).
+- `train_bench` arguments are warmup steps and measured steps, defaults 20 and 100 (`train_bench.rs:49-50`, `:291-298`). It prints a `PARITY` line and a `SUMMARY` line on stdout (`:256`, `:281`).
+
 ## Gaps
 
 | missing comparison | artifact that closes it |
 |---|---|
 | portable harness paths | the model and dataset paths come from `PROXIMA_MNIST_ONNX` and `PROXIMA_MNIST_DIR` in both arms (`mnist_f32_lane.rs:32-37`, `mnist_bench.rs:29-30`, `scripts/burn_reference/build.rs:5`), and the burn crates are git dependencies pinned by revision (`scripts/burn_reference/Cargo.toml:17,26`), so no sibling checkout is needed |
-| training, same workload; also the Microbench of "Train with autodiff" | a burn arm (a second bin in `scripts/burn_reference`, per-step timer around one `Autodiff` step) configured to 784-128-10, 8,000 examples, batch 32, 4 epochs, built by editing `burn@993e212d/examples/mnist/src/model.rs` and `training.rs`, reporting the three numbers of `docs/omega/03-train.md:89-91` (first-epoch mean loss, last-epoch mean loss, test accuracy) |
+| training, same 4-epoch workload (the per-step arm `train_bench.rs` exists; its Microbench rows read `rerun pending` for timing) | a burn arm configured to 784-128-10, 8,000 examples, batch 32, 4 epochs (`train_bench.rs` trains 4,096 examples, `train_bench.rs:44`, and times single steps), reporting the three numbers of `docs/omega/03-train.md:89-91` (first-epoch mean loss, last-epoch mean loss, test accuracy) |
 | burn at its default features | `scripts/burn_reference` disables rayon and SIMD (`mnist_bench.rs:10-17`); an arm with burn-ndarray's defaults (`std`, `simd`, `multi-threads`) is not in the tree |
 | omega GPU vs burn wgpu or cuda | no arm exists on either side; both existing arms are CPU |
 | MNIST bench on the burn side as a criterion bench | the burn arm is a hand-timed binary, the proxima arm has criterion; a matching harness shape does not exist |
