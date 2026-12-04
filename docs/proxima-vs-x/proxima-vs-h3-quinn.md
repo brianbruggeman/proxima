@@ -4,8 +4,8 @@ Counterpart of the `h3` + `h3-quinn` + `quinn` stack: proxima's native sans-IO
 QUIC (`proxima-protocols::quic`), HTTP/3 + QPACK (`proxima-protocols::http3_codec`)
 and the `proxima-quic` facade. proxima still ships the quinn path behind
 `http3-quinn-compat` as the comparison baseline. This page holds no recorded
-number: every Measured cell is `rerun pending` until the commands under Run it
-are run at a known commit.
+number from an earlier run. The Measured table is filled from the linux run of commit 930bb0fcb18 (i7-9700K 8 cores, Linux 7.3.5-zen1, 2026-12-03 to 2026-12-04).
+Cells that are not a latency say so.
 
 ## Use it
 
@@ -237,31 +237,31 @@ requirements: `./Cargo.toml:170,171,210`.
 
 ## Measured
 
-No number on this page comes from an old run. Every cell is `rerun pending`
-until the commands under Run it are run at a known commit; the row then carries
+No number on this page comes from an old run. Every cell with a data line is filled; a cell reads `not a latency` where the criterion estimate is a percentile divided by the iteration count.
+The commands under Run it produced them; each row carries
 the date, machine, commit and run count of that run. Ratio is proxima over
 incumbent. Lower is better in every time row. Each arm cite is the `file:line`
 of the proxima arm and the incumbent arm.
 
 | arm (proxima / incumbent) | proxima | incumbent | ratio | better | date | machine | commit | runs |
 |---|---|---|---|---|---|---|---|---|
-| h3 client, WARM, one reused connection: `H3NativeUpstream` / quinn `Http3Upstream`: `native_warm` (`benches/h3_native_vs_quinn.rs:104`) / `quinn_warm` (`:105`) | rerun pending | rerun pending | rerun pending | lower | rerun pending | rerun pending | rerun pending | rerun pending |
-| h3 client, COLD, fresh upstream per call (`h3_native_vs_quinn.rs:106` / `:107`); the bench says COLD is "NOT a verdict" (`:127`) | rerun pending | rerun pending | rerun pending | lower | rerun pending | rerun pending | rerun pending | rerun pending |
-| `Http3Upstream::call` / direct `h3` `send_request`, both on quinn (`benches/bench_h3_upstream.rs:230` / `:303`) | rerun pending | rerun pending | rerun pending | lower | rerun pending | rerun pending | rerun pending | rerun pending |
-| varint single encode (`proxima-protocols/benches/quic_bench_c1_varint.rs:56` / `:68`) | rerun pending | rerun pending | rerun pending | lower | rerun pending | rerun pending | rerun pending | rerun pending |
-| varint single decode (`quic_bench_c1_varint.rs:93` / `:104`) | rerun pending | rerun pending | rerun pending | lower | rerun pending | rerun pending | rerun pending | rerun pending |
-| varint stream encode (`quic_bench_c1_varint.rs:125` / `:143`) | rerun pending | rerun pending | rerun pending | lower | rerun pending | rerun pending | rerun pending | rerun pending |
-| varint stream decode (`quic_bench_c1_varint.rs:180` / `:197`) | rerun pending | rerun pending | rerun pending | lower | rerun pending | rerun pending | rerun pending | rerun pending |
-| varint truncated-input reject (`quic_bench_c1_varint.rs:220` / `:226`) | rerun pending | rerun pending | rerun pending | lower | rerun pending | rerun pending | rerun pending | rerun pending |
-| packet header parse, Initial (`quic_bench_c2_packet_header.rs:70` / `:76`) | rerun pending | rerun pending | rerun pending | lower | rerun pending | rerun pending | rerun pending | rerun pending |
-| packet header parse, Short (`quic_bench_c2_packet_header.rs:101` / `:108`) | rerun pending | rerun pending | rerun pending | lower | rerun pending | rerun pending | rerun pending | rerun pending |
-| packet header encode Initial and Retry round trip, proxima only (`quic_bench_c2_packet_header.rs:141,170`) | rerun pending | no arm | n/a | lower | rerun pending | rerun pending | rerun pending | rerun pending |
-| NewReno on_sent x1000 (`quic_bench_c15_newreno.rs:118` / `:134`), group `c15_compare_on_sent_1000` (`:115`); quinn's `on_sent` is a no-op, so the arms do different work (`:130-132`) | rerun pending | rerun pending | rerun pending | lower | rerun pending | rerun pending | rerun pending | rerun pending |
-| NewReno single loss event (`quic_bench_c15_newreno.rs:153` / `:169`), group `c15_compare_loss_event_single` (`:151`) | rerun pending | rerun pending | rerun pending | lower | rerun pending | rerun pending | rerun pending | rerun pending |
-| NewReno send budget vs `Controller::window`: `proxima_send_budget` (`quic_bench_c15_newreno.rs:188`) / `quinn_proto_window` (`:199`), group `c15_compare_window` (`:186`); quinn's window has no in-flight tracking (`:196-197`) | rerun pending | rerun pending | rerun pending | lower | rerun pending | rerun pending | rerun pending | rerun pending |
-| h3 listener on warm connection under two runtimes, proxima only (`benches/h3_runtime_swap.rs:194`) | rerun pending | no arm | n/a | lower | rerun pending | rerun pending | rerun pending | rerun pending |
-| h3 tail latency by concurrency, proxima only (`benches/http/h3_tail_scaling.rs:70`; the file says "proxima-only", `:12`) | rerun pending | no arm | n/a | lower | rerun pending | rerun pending | rerun pending | rerun pending |
-| h3 tail latency by connection count, proxima only (`benches/http/h3_tail_multi_conn.rs:76`) | rerun pending | no arm | n/a | lower | rerun pending | rerun pending | rerun pending | rerun pending |
+| h3 client, WARM, one reused connection: `H3NativeUpstream` / quinn `Http3Upstream`: `native_warm` (`benches/h3_native_vs_quinn.rs:104`) / `quinn_warm` (`:105`) | 402.4 µs | 689.9 µs | 0.58 | lower | 2026-12-03 | i7-9700K 8 cores, Linux 7.3.5-zen1 | 930bb0fcb18 | n=6 warm calls, mean of per-call times |
+| h3 client, COLD, fresh upstream per call (`h3_native_vs_quinn.rs:106` / `:107`); the bench says COLD is "NOT a verdict" (`:127`) | 5275.1 µs | 6856.6 µs | 0.77 | lower | 2026-12-03 | i7-9700K 8 cores, Linux 7.3.5-zen1 | 930bb0fcb18 | n=50 cold calls, mean of per-call times |
+| `Http3Upstream::call` / direct `h3` `send_request`, both on quinn (`benches/bench_h3_upstream.rs:230` / `:303`) | 43.2 µs | 44.16 µs | 0.98 | lower | 2026-12-03 | i7-9700K 8 cores, Linux 7.3.5-zen1 | 930bb0fcb18 | 100 criterion samples |
+| varint single encode (`proxima-protocols/benches/quic_bench_c1_varint.rs:56` / `:68`) | v37 829 ps; v15293 1.45 ns; v494878333 1.86 ns; v151288809941952652 1.87 ns | v37 4.28 ns; v15293 5.09 ns; v494878333 4.61 ns; v151288809941952652 4.79 ns | v37 0.19; v15293 0.29; v494878333 0.40; v151288809941952652 0.39 | lower | 2026-12-03 | i7-9700K 8 cores, Linux 7.3.5-zen1 | 930bb0fcb18 | 100 criterion samples |
+| varint single decode (`quic_bench_c1_varint.rs:93` / `:104`) | v37 830 ps; v15293 1.19 ns; v494878333 1.65 ns; v151288809941952652 1.5 ns | v37 1.24 ns; v15293 1.87 ns; v494878333 2.28 ns; v151288809941952652 2.07 ns | v37 0.67; v15293 0.64; v494878333 0.72; v151288809941952652 0.73 | lower | 2026-12-03 | i7-9700K 8 cores, Linux 7.3.5-zen1 | 930bb0fcb18 | 100 criterion samples |
+| varint stream encode (`quic_bench_c1_varint.rs:125` / `:143`) | n16 5.59 ns; n1024 299 ns; n8192 2.337 µs; n65536 18.66 µs | n16 10.1 ns; n1024 593 ns; n8192 4.676 µs; n65536 37.45 µs | n16 0.55; n1024 0.50; n8192 0.50; n65536 0.50 | lower | 2026-12-03 | i7-9700K 8 cores, Linux 7.3.5-zen1 | 930bb0fcb18 | 100 criterion samples |
+| varint stream decode (`quic_bench_c1_varint.rs:180` / `:197`) | n16 4.14 ns; n1024 243 ns; n8192 1.916 µs; n65536 15.27 µs | n16 3.82 ns; n1024 217 ns; n8192 1.7 µs; n65536 13.57 µs | n16 1.08; n1024 1.12; n8192 1.13; n65536 1.13 | lower | 2026-12-03 | i7-9700K 8 cores, Linux 7.3.5-zen1 | 930bb0fcb18 | 100 criterion samples |
+| varint truncated-input reject (`quic_bench_c1_varint.rs:220` / `:226`) | 1.02 ns | 1.09 ns | 0.94 | lower | 2026-12-03 | i7-9700K 8 cores, Linux 7.3.5-zen1 | 930bb0fcb18 | 100 criterion samples |
+| packet header parse, Initial (`quic_bench_c2_packet_header.rs:70` / `:76`) | 13.4 ns | 78.3 ns | 0.17 | lower | 2026-12-03 | i7-9700K 8 cores, Linux 7.3.5-zen1 | 930bb0fcb18 | 100 criterion samples |
+| packet header parse, Short (`quic_bench_c2_packet_header.rs:101` / `:108`) | 1.69 ns | 59 ns | 0.03 | lower | 2026-12-03 | i7-9700K 8 cores, Linux 7.3.5-zen1 | 930bb0fcb18 | 100 criterion samples |
+| packet header encode Initial and Retry round trip, proxima only (`quic_bench_c2_packet_header.rs:141,170`) | initial 18.9 ns; retry round trip 8.11 ns | no arm | n/a | lower | 2026-12-03 | i7-9700K 8 cores, Linux 7.3.5-zen1 | 930bb0fcb18 | 100 criterion samples |
+| NewReno on_sent x1000 (`quic_bench_c15_newreno.rs:118` / `:134`), group `c15_compare_on_sent_1000` (`:115`); quinn's `on_sent` is a no-op, so the arms do different work (`:130-132`) | 414 ns | 231 ns | 1.79 | lower | 2026-12-03 | i7-9700K 8 cores, Linux 7.3.5-zen1 | 930bb0fcb18 | 100 criterion samples |
+| NewReno single loss event (`quic_bench_c15_newreno.rs:153` / `:169`), group `c15_compare_loss_event_single` (`:151`) | 4.58 ns | 24.6 ns | 0.19 | lower | 2026-12-03 | i7-9700K 8 cores, Linux 7.3.5-zen1 | 930bb0fcb18 | 100 criterion samples |
+| NewReno send budget vs `Controller::window`: `proxima_send_budget` (`quic_bench_c15_newreno.rs:188`) / `quinn_proto_window` (`:199`), group `c15_compare_window` (`:186`); quinn's window has no in-flight tracking (`:196-197`) | 207 ps | 207 ps | 1.00 | lower | 2026-12-03 | i7-9700K 8 cores, Linux 7.3.5-zen1 | 930bb0fcb18 | 100 criterion samples |
+| h3 listener on warm connection under two runtimes, proxima only (`benches/h3_runtime_swap.rs:194`) | default tokio 81.59 µs; per core 43.26 µs | no arm | n/a | lower | 2026-12-03 | i7-9700K 8 cores, Linux 7.3.5-zen1 | 930bb0fcb18 | 100 criterion samples |
+| h3 tail latency by concurrency, proxima only (`benches/http/h3_tail_scaling.rs:70`; the file says "proxima-only", `:12`) | not a latency (iter_custom percentile / iters) | no arm | n/a | lower | 2026-12-03 | i7-9700K 8 cores, Linux 7.3.5-zen1 | 930bb0fcb18 | cite benches/http/h2_tail_multi_conn.rs:386-395 (same iter_custom pattern); the log prints no harness percentile lines |
+| h3 tail latency by connection count, proxima only (`benches/http/h3_tail_multi_conn.rs:76`) | not a latency (iter_custom percentile / iters) | no arm | n/a | lower | 2026-12-03 | i7-9700K 8 cores, Linux 7.3.5-zen1 | 930bb0fcb18 | cite benches/http/h2_tail_multi_conn.rs:386-395 (same iter_custom pattern); the log prints no harness percentile lines |
 
 The `h3_native_vs_quinn` arms are manual-timing (not criterion), so their run
 count is set by the bench's own `WARM` and `COLD` constants
