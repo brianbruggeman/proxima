@@ -121,6 +121,7 @@ matrix=(
     "proxima-numeric:config"
     "proxima-numeric:@testrun:source_rules_scan"
     "proxima-numeric:@testrun:doc_citations"
+    "proxima-telemetry:@libtestrun:scoped-counters"
     "proxima-tensor:@doc:"
     "proxima-numeric:@doc:"
     "proxima-omega:@doc:"
