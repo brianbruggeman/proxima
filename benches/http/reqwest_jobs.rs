@@ -23,12 +23,13 @@
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use proxima::ClientProtocolExt;
 use criterion::{BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
 use serde_json::{Value, json};
+use proxima_net::tokio::tokio_stream_upstream::TokioTcpUpstream;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
@@ -383,6 +384,148 @@ fn tls_roots(criterion: &mut Criterion) {
     group.finish();
 }
 
+/// Accepts connections and never answers; each is held until the client
+/// closes it, so a timed-out request does not leak a task.
+fn spawn_silent_server(runtime: &tokio::runtime::Runtime) -> SocketAddr {
+    let (listener, addr) = runtime.block_on(bind_loopback());
+    runtime.spawn(async move {
+        while let Ok((mut socket, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let mut sink = [0_u8; 4096];
+                while matches!(socket.read(&mut sink).await, Ok(read) if read > 0) {}
+            });
+        }
+    });
+    addr
+}
 
-criterion_group!(benches, post_json, tls_roots);
+async fn proxima_h1_timeout(client: &proxima_http::http1::client::H1ClientUpstream<TokioTcpUpstream>) -> Duration {
+    use proxima_primitives::pipe::SendPipe;
+    let request = proxima::request::Request::builder()
+        .method("GET")
+        .path("/")
+        .build()
+        .expect("request");
+    let started = Instant::now();
+    let outcome = SendPipe::call(client, request).await;
+    let elapsed = started.elapsed();
+    assert!(
+        matches!(outcome, Err(proxima::ProximaError::Timeout(_))),
+        "expected ProximaError::Timeout, got {outcome:?}"
+    );
+    elapsed
+}
+
+async fn proxima_universal_timeout(client: &proxima::Client) -> Duration {
+    let started = Instant::now();
+    let outcome = client.get("/").send().await;
+    let elapsed = started.elapsed();
+    assert!(
+        matches!(outcome, Err(proxima::ProximaError::Timeout(_))),
+        "expected ProximaError::Timeout, got {:?}",
+        outcome.map(|response| response.status())
+    );
+    elapsed
+}
+
+async fn reqwest_timeout(client: &reqwest::Client, url: &str) -> Duration {
+    let started = Instant::now();
+    let outcome = client.get(url).send().await;
+    let elapsed = started.elapsed();
+    let error = outcome.expect_err("silent server must time out");
+    assert!(error.is_timeout(), "expected a timeout error, got {error}");
+    elapsed
+}
+
+fn report_overshoot(arm: &str, limit: Duration, samples: &mut [Duration]) {
+    samples.sort();
+    let count = samples.len();
+    let mean = samples.iter().sum::<Duration>() / count as u32;
+    let p99 = samples[(count * 99 / 100).min(count - 1)];
+    eprintln!(
+        "timeout_overshoot arm={arm} limit={limit:?} n={count} min={:?} mean={mean:?} p99={p99:?} max={:?} mean_overshoot={:?}",
+        samples[0],
+        samples[count - 1],
+        mean.saturating_sub(limit),
+    );
+}
+
+fn run_arm<F, Fut>(
+    group: &mut criterion::BenchmarkGroup<'_, criterion::measurement::WallTime>,
+    runtime: &tokio::runtime::Runtime,
+    label: &str,
+    arm: &str,
+    limit: Duration,
+    call: F,
+) where
+    F: Fn() -> Fut,
+    Fut: std::future::Future<Output = Duration>,
+{
+    let samples = std::sync::Mutex::new(Vec::<Duration>::new());
+    group.bench_function(BenchmarkId::new(label, arm), |bencher| {
+        bencher.to_async(runtime).iter_custom(|iters| {
+            let (call, samples) = (&call, &samples);
+            async move {
+                let mut total = Duration::ZERO;
+                for _ in 0..iters {
+                    let elapsed = call().await;
+                    samples.lock().expect("samples").push(elapsed);
+                    total += elapsed;
+                }
+                total
+            }
+        });
+    });
+    report_overshoot(arm, limit, &mut samples.lock().expect("samples"));
+}
+
+/// One request to a server that never answers, from send to the timeout
+/// error. Reports criterion's mean per arm and prints the overshoot past the
+/// limit (`timeout_overshoot ...` lines on stderr). design-favors: neutral;
+/// the only axis is how closely each stack honors the limit.
+///   - `proxima_H1ClientUpstream`: the cited client and config
+///     (`proxima-http/src/http1/client.rs:1494-1498`), tokio transport;
+///   - `proxima_Client_spec_timeout`: the universal `Client` with the
+///     `timeout` spec key (`proxima-http/src/http1/http_config.rs:94-97`),
+///     prime transport, includes the worker hop;
+///   - `reqwest_timeout`: `ClientBuilder::timeout`
+///     (`reqwest-0.13.5/src/async_impl/client.rs:1450`).
+fn timeouts(criterion: &mut Criterion) {
+    let runtime = build_runtime();
+    let addr = spawn_silent_server(&runtime);
+    let url = format!("http://{addr}/");
+
+    let mut group = criterion.benchmark_group("reqwest_jobs_timeout");
+    group.sample_size(20);
+    group.measurement_time(Duration::from_secs(5));
+    for (label, limit) in [("10ms", Duration::from_millis(10)), ("50ms", Duration::from_millis(50))] {
+        let config = proxima_http::http1::http_config::HttpUpstreamConfig {
+            timeout: Some(limit),
+            ..Default::default()
+        };
+        let h1 = proxima_http::http1::client::H1ClientUpstream::new(TokioTcpUpstream::new(addr), "example.com", "bench")
+            .with_config(config);
+        let universal = proxima::Client::builder()
+            .http(format!("http://{addr}"))
+            .spec("timeout", json!(label))
+            .build()
+            .expect("proxima client");
+        let reqwest_client = reqwest::Client::builder()
+            .timeout(limit)
+            .no_proxy()
+            .build()
+            .expect("reqwest client");
+        runtime.block_on(async {
+            proxima_h1_timeout(&h1).await;
+            proxima_universal_timeout(&universal).await;
+            reqwest_timeout(&reqwest_client, &url).await;
+        });
+        run_arm(&mut group, &runtime, label, "proxima_H1ClientUpstream", limit, || proxima_h1_timeout(&h1));
+        run_arm(&mut group, &runtime, label, "proxima_Client_spec_timeout", limit, || proxima_universal_timeout(&universal));
+        run_arm(&mut group, &runtime, label, "reqwest_timeout", limit, || reqwest_timeout(&reqwest_client, &url));
+    }
+    group.finish();
+}
+
+criterion_group!(benches, post_json, tls_roots, timeouts);
 criterion_main!(benches);
