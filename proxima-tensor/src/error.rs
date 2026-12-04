@@ -63,6 +63,15 @@ pub enum TensorError {
     #[error("node {node} dim {dim} reaches an index outside the operand's extent")]
     IndexOutOfBounds { node: NodeId, dim: u16 },
 
+    #[error(
+        "node {node} reads operand {operand} through a pattern axis {dim} past the operand's rank"
+    )]
+    PatternAxisPastRank {
+        node: NodeId,
+        operand: NodeId,
+        dim: u16,
+    },
+
     #[error("node {node} cannot be bound to an executable op: {reason}")]
     NotLowerable { node: NodeId, reason: &'static str },
 

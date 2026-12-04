@@ -345,6 +345,13 @@ impl ShapeTable {
                 if entry.skip_axis == Some(axis_index as u16) {
                     continue;
                 }
+                if axis_index >= operand_shape.len() {
+                    return Err(TensorError::PatternAxisPastRank {
+                        node: here,
+                        operand: entry.node,
+                        dim: axis_index as u16,
+                    });
+                }
                 // `len` forces this axis through the bounds check below even
                 // when its address is an otherwise-pure `coeff == 1`,
                 // `offset == 0` projection — it declared its own extent
@@ -1741,11 +1748,61 @@ mod tests {
 
         let error = infer(&program, &[]).expect_err("a rank-mismatched operand must be rejected");
         assert!(
-            matches!(error, TensorError::IndexOutOfBounds { dim: 1, .. }),
-            "rank mismatch must become a typed bounds error: {error}"
+            matches!(error, TensorError::PatternAxisPastRank { dim: 1, .. }),
+            "rank mismatch must become a typed rank error: {error}"
         );
     }
 
+    #[test]
+    fn a_pattern_axis_past_the_operand_rank_is_refused_not_panicked_on() -> Result<(), TensorError>
+    {
+        let mut program = Vec::new();
+        let short = leaf(&mut program, &[Extent::Static(4)]);
+        let full = leaf(&mut program, &[Extent::Static(4), Extent::Static(3)]);
+        let dtype = program[full.0 as usize].dtype();
+        append(
+            &mut program,
+            Op::Elementwise {
+                dtype,
+                body: ScalarOp::Add,
+                operands: alloc::vec![
+                    (short, IndexMap::Affine(map::projection(2, &[0, 1]))),
+                    (full, IndexMap::Affine(map::projection(2, &[0, 1]))),
+                ],
+                name: None,
+            },
+        );
+
+        let error = infer(&program, &[]).expect_err("axis 1 is past the rank-1 operand");
+        assert!(
+            matches!(error, TensorError::PatternAxisPastRank { operand, dim: 1, .. } if operand == short),
+            "{error}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_pattern_shorter_than_its_operand_rank_stays_legal() -> Result<(), TensorError> {
+        let mut program = Vec::new();
+        let scalar = leaf(&mut program, &[]);
+        let full = leaf(&mut program, &[Extent::Static(4)]);
+        let dtype = program[full.0 as usize].dtype();
+        append(
+            &mut program,
+            Op::Elementwise {
+                dtype,
+                body: ScalarOp::Add,
+                operands: alloc::vec![
+                    (scalar, IndexMap::Affine(map::projection(1, &[]))),
+                    (full, IndexMap::Affine(map::projection(1, &[0]))),
+                ],
+                name: None,
+            },
+        );
+
+        infer(&program, &[])?;
+        Ok(())
+    }
     #[test]
     fn scan_output_shape_equals_the_input_shape() {
         let mut program = Vec::new();
