@@ -33,12 +33,11 @@ use proxima_tensor::{
 };
 
 use super::{
-    FoldState, LowerError, PoolPlan, Value, WindowSpec, attr_float, attr_int, attr_ints, attr_str,
-    bind_output, broadcast_shapes, build_elementwise, build_reduce, constant_scalar,
-    PhysicalRead, identity_pattern, lookup, operand_pattern, optional_input, pad_axis, physical_read,
-    plan_pool,
-    resolve_constant_array, scalar_broadcast_pattern, single_term_axis, window_axis,
-    window_materialize,
+    FoldState, LowerError, PhysicalRead, PoolPlan, Value, WindowSpec, attr_float, attr_int,
+    attr_ints, attr_str, bind_output, broadcast_shapes, build_elementwise, build_reduce,
+    constant_scalar, identity_pattern, lookup, operand_pattern, optional_input, pad_axis,
+    physical_read, plan_pool, resolve_constant_array, scalar_broadcast_pattern, single_term_axis,
+    window_axis, window_materialize,
 };
 use crate::messages::NodeProto;
 
@@ -64,7 +63,12 @@ pub(super) fn bind_value(
     }
 }
 
-pub(super) fn pointwise(program: &mut Vec<Op>, body: ScalarOp, source: NodeId, rank: usize) -> NodeId {
+pub(super) fn pointwise(
+    program: &mut Vec<Op>,
+    body: ScalarOp,
+    source: NodeId,
+    rank: usize,
+) -> NodeId {
     pointwise_over(program, body, source, &identity_pattern(rank))
 }
 
@@ -1530,7 +1534,12 @@ pub(super) fn lower_global_max_pool(
 
 const MAX_NORM_ORDER: u32 = 64;
 
-pub(super) fn integer_power(program: &mut Vec<Op>, source: NodeId, order: u32, rank: usize) -> NodeId {
+pub(super) fn integer_power(
+    program: &mut Vec<Op>,
+    source: NodeId,
+    order: u32,
+    rank: usize,
+) -> NodeId {
     (1..order).fold(source, |accumulator, _| {
         pointwise_pair(program, ScalarOp::Multiply, accumulator, source, rank)
     })

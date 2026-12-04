@@ -1309,8 +1309,10 @@ fn physical_axis_pattern(value: &Value, out_shape: &[u64], covered: &[usize]) ->
 }
 
 fn flat_source(value: &Value) -> Option<(&[u64], usize)> {
-    let (real_shape, split) = value.flatten_source.as_ref()?;
-    Some((real_shape.as_slice(), *split))
+    value
+        .flatten_source
+        .as_ref()
+        .map(|(real_shape, split)| (real_shape.as_slice(), *split))
 }
 
 fn require_same_source(
@@ -1387,6 +1389,21 @@ fn flat_operand_pattern(
     }
 }
 
+fn require_flat_shape(
+    node: &NodeProto<'_>,
+    out_shape: &[u64],
+    flattened: &Value,
+) -> Result<(), LowerError> {
+    if out_shape == flattened.shape {
+        return Ok(());
+    }
+    let reason = format!(
+        "operands broadcast to {out_shape:?}, not the flattened operand's shape {:?}: the merged axes have no affine read",
+        flattened.shape
+    );
+    Err(extra::reject(node, reason))
+}
+
 fn flattened_read(
     node: &NodeProto<'_>,
     operands: &[&Value],
@@ -1397,18 +1414,10 @@ fn flattened_read(
     let shaped: Vec<&Value> = operands
         .iter()
         .copied()
-        .filter(|value| !value.shape.is_empty())
+        .filter(|v| !v.shape.is_empty())
         .collect();
     let out_shape = joined_shape(node, &shaped)?;
-    if out_shape != flattened.shape {
-        return Err(extra::reject(
-            node,
-            format!(
-                "operands broadcast to {out_shape:?}, not the flattened operand's shape {:?}: the merged axes have no affine read",
-                flattened.shape
-            ),
-        ));
-    }
+    require_flat_shape(node, &out_shape, flattened)?;
     let patterns = operands
         .iter()
         .map(|value| flat_operand_pattern(value, &out_shape, flattened, source))
@@ -2532,9 +2541,20 @@ fn transpose_perm(node: &NodeProto<'_>, rank: usize) -> Vec<u16> {
     }
 }
 
+/// The swapped real shape of a two-group merged value, and for each real axis
+/// the iteration axis that holds it after the swap.
+fn swapped_groups(real_shape: &[u64], split: usize) -> (Vec<u64>, Vec<u16>) {
+    let rank = real_shape.len();
+    let swapped = [&real_shape[split..], &real_shape[..split]].concat();
+    let mut inverse = alloc::vec![0u16; rank];
+    for (position, source) in (split..rank).chain(0..split).enumerate() {
+        inverse[source] = position as u16;
+    }
+    (swapped, inverse)
+}
+
 /// A two-axis merged value transposed swaps its two real-axis groups, so the
-/// output is again a merged value over the swapped real shape and each real
-/// axis is read from the iteration axis that holds it after the swap.
+/// output is again a merged value over the swapped real shape.
 fn transpose_flattened(
     program: &mut Vec<Op>,
     values: &mut BTreeMap<String, Value>,
@@ -2544,40 +2564,29 @@ fn transpose_flattened(
 ) -> Result<(), LowerError> {
     let (real_shape, split) = input.flatten_source.clone().unwrap_or_default();
     if perm != [1, 0] {
-        return Err(extra::reject(
-            node,
-            format!(
-                "perm {perm:?} of a flattened operand of shape {:?} (real shape {real_shape:?}) has no affine read",
-                input.shape
-            ),
-        ));
+        let reason = format!(
+            "perm {perm:?} of a flattened operand of shape {:?} (real shape {real_shape:?}) has no affine read",
+            input.shape
+        );
+        return Err(extra::reject(node, reason));
     }
-    let rank = real_shape.len();
-    let swapped: Vec<u64> = [&real_shape[split..], &real_shape[..split]].concat();
-    let order: Vec<u16> = (split..rank)
-        .chain(0..split)
-        .map(|axis| axis as u16)
-        .collect();
-    let mut inverse = alloc::vec![0u16; rank];
-    for (position, &source) in order.iter().enumerate() {
-        inverse[source as usize] = position as u16;
-    }
+    let (swapped, inverse) = swapped_groups(&real_shape, split);
     let dtype = dtype_or_error(program, input.node, node)?;
-    let read = IndexMap::Affine(projection(rank as u16, &inverse));
-    let id = build_elementwise_dtype(
-        program,
-        dtype,
-        ScalarOp::Identity,
-        alloc::vec![(input.node, read)],
-    );
+    let read = IndexMap::Affine(projection(real_shape.len() as u16, &inverse));
+    let operands = alloc::vec![(input.node, read)];
+    let id = build_elementwise_dtype(program, dtype, ScalarOp::Identity, operands);
     let shape = alloc::vec![input.shape[1], input.shape[0]];
-    let layout = Value {
-        node: id,
-        shape,
-        view: None,
-        flatten_source: Some((swapped, rank - split)),
-    };
-    extra::bind_value(values, node, layout);
+    let flatten_source = Some((swapped, real_shape.len() - split));
+    extra::bind_value(
+        values,
+        node,
+        Value {
+            node: id,
+            shape,
+            view: None,
+            flatten_source,
+        },
+    );
     Ok(())
 }
 
@@ -2812,16 +2821,14 @@ fn gather_covered(axis: usize, data_rank: usize, indices: &Value) -> Vec<usize> 
         .collect()
 }
 
-fn iter_position(covered: &[usize], out_axis: usize) -> Option<u16> {
-    let position = covered.iter().position(|&axis| axis == out_axis);
-    position.map(|at| at as u16)
-}
-
 fn gather_index_map(axis: usize, indices: &Value, covered: &[usize]) -> IndexPattern {
     let mut real: Vec<(u16, u16)> = (0..indices.shape.len())
         .filter_map(|offset| {
             let real_axis = real_axis_of(indices, offset)?;
-            Some((real_axis, iter_position(covered, axis + offset)?))
+            Some((
+                real_axis,
+                covered.iter().position(|&kept| kept == axis + offset)? as u16,
+            ))
         })
         .collect();
     real.sort_by_key(|(real_axis, _)| *real_axis);
@@ -2843,7 +2850,8 @@ fn gather_base_axis(
     } else {
         data_axis - 1 + indices_rank
     };
-    iter_position(covered, out_axis).map_or_else(AxisIndex::default, single_term_axis)
+    let position = covered.iter().position(|&kept| kept == out_axis);
+    position.map_or_else(AxisIndex::default, |at| single_term_axis(at as u16))
 }
 
 fn gather_base(
@@ -4281,6 +4289,120 @@ fn lower_dropout(
 /// own convention for a constant-folded target shape); `0` copies the
 /// source extent (unless `allowzero`) and at most one `-1` is inferred from
 /// the total element count, both per the ONNX `Reshape` spec.
+fn reshape_shape_input(
+    fold: &FoldState,
+    node: &NodeProto<'_>,
+) -> Result<Vec<ConstantLiteral>, LowerError> {
+    let name = node.input.get(1).ok_or_else(|| LowerError::MissingInput {
+        name: node.name.to_string(),
+        op_type: node.op_type.to_string(),
+        index: 1,
+    })?;
+    let tables = (
+        &fold.initializer_data,
+        &fold.constant_values,
+        &fold.constant_arrays,
+    );
+    resolve_constant_array(name, tables.0, tables.1, tables.2).ok_or_else(|| {
+        let reason = "Reshape lowering requires the shape input to be a lower-time constant";
+        extra::reject(node, reason.to_string())
+    })
+}
+
+fn copy_zero_entries(
+    node: &NodeProto<'_>,
+    input: &Value,
+    target: &mut [i64],
+) -> Result<(), LowerError> {
+    for (axis, value) in target.iter_mut().enumerate().filter(|(_, v)| **v == 0) {
+        let copied = input.shape.get(axis).ok_or_else(|| {
+            extra::reject(
+                node,
+                format!("shape entry 0 at axis {axis} has no matching source axis to copy"),
+            )
+        })?;
+        *value = *copied as i64;
+    }
+    Ok(())
+}
+
+fn infer_negative_entry(
+    node: &NodeProto<'_>,
+    target: &mut [i64],
+    total: i64,
+) -> Result<(), LowerError> {
+    let slots = target.iter().filter(|&&value| value == -1).count();
+    if slots > 1 {
+        let reason = "Reshape shape has more than one -1 entry";
+        return Err(extra::reject(node, reason.to_string()));
+    }
+    let known: i64 = target.iter().filter(|&&value| value != -1).product();
+    let inferred = if known == 0 { 0 } else { total / known };
+    target
+        .iter_mut()
+        .filter(|value| **value == -1)
+        .for_each(|value| *value = inferred);
+    Ok(())
+}
+
+fn reshape_target(
+    node: &NodeProto<'_>,
+    fold: &FoldState,
+    input: &Value,
+) -> Result<Vec<u64>, LowerError> {
+    let allowzero = attr_int(node, "allowzero").unwrap_or(0) != 0;
+    let shape_data = reshape_shape_input(fold, node)?;
+    let mut target: Vec<i64> = shape_data.iter().map(|&value| value as i64).collect();
+    if !allowzero {
+        copy_zero_entries(node, input, &mut target)?;
+    }
+    let total: i64 = input.shape.iter().product::<u64>() as i64;
+    infer_negative_entry(node, &mut target, total)?;
+    let out_shape: Vec<u64> = target.iter().map(|&value| value as u64).collect();
+    if out_shape.iter().product::<u64>() as i64 != total {
+        let reason =
+            format!("Reshape target element count does not match source ({total} elements)");
+        return Err(extra::reject(node, reason));
+    }
+    Ok(out_shape)
+}
+
+/// A real-axis merge has no affine read to materialize with, so it is
+/// deferred as a `flatten_source` for the consumer that widens over the real axes.
+fn reshape_value(
+    program: &mut Vec<Op>,
+    node: &NodeProto<'_>,
+    input: Value,
+    out_shape: Vec<u64>,
+    composed: Option<Vec<Option<u16>>>,
+) -> Result<Value, LowerError> {
+    if input.view.is_some() {
+        let flatten_source = None;
+        return Ok(Value {
+            node: input.node,
+            shape: out_shape,
+            view: composed,
+            flatten_source,
+        });
+    }
+    if input.shape == out_shape {
+        return Ok(plain_value(input.node, out_shape));
+    }
+    if let Some(split) = materialize_reshape_split(program, &input, &out_shape) {
+        return Ok(split);
+    }
+    let Some(flatten_source) = reshape_merge_boundary(&input.shape, &out_shape) else {
+        let reason = "Reshape lowering supports a trailing real-axis split (materialized) or a single trailing real-axis merge (deferred to MatMul/Gemm) when the input carries no existing view";
+        return Err(extra::reject(node, reason.to_string()));
+    };
+    Ok(Value {
+        node: input.node,
+        shape: out_shape,
+        view: None,
+        flatten_source: Some(flatten_source),
+    })
+}
+
 fn lower_reshape(
     program: &mut Vec<Op>,
     values: &mut BTreeMap<String, Value>,
@@ -4288,121 +4410,10 @@ fn lower_reshape(
     node: &NodeProto<'_>,
 ) -> Result<(), LowerError> {
     let input = lookup(values, node, 0)?.clone();
-    let shape_name = node.input.get(1).ok_or_else(|| LowerError::MissingInput {
-        name: node.name.to_string(),
-        op_type: node.op_type.to_string(),
-        index: 1,
-    })?;
-    // `resolve_constant_array` (not `initializer_data` alone) so a `shape`
-    // operand assembled at lower time -- the `Shape -> Gather -> Unsqueeze ->
-    // Concat` chain [`lower_shape`]'s own doc names, the shape a BERT
-    // multi-head reshape's target dims take -- resolves exactly like a plain
-    // graph-initializer shape tensor always has.
-    let shape_data = resolve_constant_array(
-        shape_name,
-        &fold.initializer_data,
-        &fold.constant_values,
-        &fold.constant_arrays,
-    )
-    .ok_or_else(|| LowerError::UnsupportedShape {
-        name: node.name.to_string(),
-        op_type: node.op_type.to_string(),
-        reason: "Reshape lowering requires the shape input to be a lower-time constant".to_string(),
-    })?;
-
-    let allowzero = attr_int(node, "allowzero").unwrap_or(0) != 0;
-    let mut target: Vec<i64> = shape_data.iter().map(|&value| value as i64).collect();
-    for (axis, value) in target.iter_mut().enumerate() {
-        if *value == 0 && !allowzero {
-            *value = *input
-                .shape
-                .get(axis)
-                .ok_or_else(|| LowerError::UnsupportedShape {
-                    name: node.name.to_string(),
-                    op_type: node.op_type.to_string(),
-                    reason: format!(
-                        "shape entry 0 at axis {axis} has no matching source axis to copy"
-                    ),
-                })? as i64;
-        }
-    }
-    let negative_slots = target.iter().filter(|&&value| value == -1).count();
-    if negative_slots > 1 {
-        return Err(LowerError::UnsupportedShape {
-            name: node.name.to_string(),
-            op_type: node.op_type.to_string(),
-            reason: "Reshape shape has more than one -1 entry".to_string(),
-        });
-    }
-    let total: i64 = input.shape.iter().product::<u64>() as i64;
-    if negative_slots == 1 {
-        let known_product: i64 = target.iter().filter(|&&value| value != -1).product();
-        let inferred = if known_product == 0 {
-            0
-        } else {
-            total / known_product
-        };
-        for value in &mut target {
-            if *value == -1 {
-                *value = inferred;
-            }
-        }
-    }
-    let out_shape: Vec<u64> = target.iter().map(|&value| value as u64).collect();
-    if out_shape.iter().product::<u64>() as i64 != total {
-        return Err(LowerError::UnsupportedShape {
-            name: node.name.to_string(),
-            op_type: node.op_type.to_string(),
-            reason: format!(
-                "Reshape target element count does not match source ({total} elements)"
-            ),
-        });
-    }
-
+    let out_shape = reshape_target(node, fold, &input)?;
     let (input, composed) = reshape_source(program, node, input, &out_shape)?;
-    if let Some(output_name) = node.output.first() {
-        let value = if input.view.is_some() {
-            Value {
-                node: input.node,
-                shape: out_shape,
-                view: composed,
-                flatten_source: None,
-            }
-        } else if input.shape == out_shape {
-            Value {
-                node: input.node,
-                shape: out_shape,
-                view: None,
-                flatten_source: None,
-            }
-        } else if let Some(split) = materialize_reshape_split(program, &input, &out_shape) {
-            split
-        } else if let Some(flatten_source) = reshape_merge_boundary(&input.shape, &out_shape) {
-            // A real-axis MERGE (several trailing real axes into one logical
-            // axis) has no [`IndexMap::Affine`] representation to
-            // materialize with (the read side would need floor-div/mod,
-            // which this ISA's 17 [`ScalarOp`] bodies do not have -- see
-            // [`flat_axis_index`]'s own doc for the affine SPLIT direction
-            // this function's `materialize_reshape_split` sibling uses
-            // instead). Deferred exactly like [`lower_flatten`]'s own
-            // `flatten_source`: [`lower_matmul`]'s flatten-aware branch
-            // widens ITS OWN iteration space to read the pre-merge real axes
-            // directly, never materializing the merge at all.
-            Value {
-                node: input.node,
-                shape: out_shape,
-                view: None,
-                flatten_source: Some(flatten_source),
-            }
-        } else {
-            return Err(LowerError::UnsupportedShape {
-                name: node.name.to_string(),
-                op_type: node.op_type.to_string(),
-                reason: "Reshape lowering supports a trailing real-axis split (materialized) or a single trailing real-axis merge (deferred to MatMul/Gemm) when the input carries no existing view".to_string(),
-            });
-        };
-        values.insert((*output_name).to_string(), value);
-    }
+    let value = reshape_value(program, node, input, out_shape, composed)?;
+    extra::bind_value(values, node, value);
     Ok(())
 }
 
@@ -4529,50 +4540,37 @@ fn reshape_source(
 /// `[prod(dims[:axis]), prod(dims[axis:])]` -- computed straight from the
 /// already-known source shape, no `shape` input to decode. Same view-alias
 /// treatment as [`lower_reshape`]: layout, not compute.
+fn flatten_split(node: &NodeProto<'_>, axis: i64, rank: usize) -> Result<usize, LowerError> {
+    let normalized = if axis < 0 { axis + rank as i64 } else { axis };
+    if normalized < 0 || normalized as usize > rank {
+        let reason = format!("Flatten axis {axis} is out of range for rank {rank}");
+        return Err(extra::reject(node, reason));
+    }
+    Ok(normalized as usize)
+}
+
 fn lower_flatten(
     program: &mut Vec<Op>,
     values: &mut BTreeMap<String, Value>,
     node: &NodeProto<'_>,
 ) -> Result<(), LowerError> {
     let input = lookup(values, node, 0)?.clone();
-    let rank = input.shape.len();
     let axis = attr_int(node, "axis").unwrap_or(1);
-    let normalized_axis = if axis < 0 { axis + rank as i64 } else { axis };
-    if normalized_axis < 0 || normalized_axis as usize > rank {
-        return Err(LowerError::UnsupportedShape {
-            name: node.name.to_string(),
-            op_type: node.op_type.to_string(),
-            reason: format!("Flatten axis {axis} is out of range for rank {rank}"),
-        });
-    }
-    let split = normalized_axis as usize;
+    let split = flatten_split(node, axis, input.shape.len())?;
     let leading: u64 = input.shape[..split].iter().product();
     let trailing: u64 = input.shape[split..].iter().product();
     let out_shape = alloc::vec![leading, trailing];
-
-    if let Some(output_name) = node.output.first() {
-        let (input, view) = reshape_source(program, node, input, &out_shape)?;
-        // `view.is_none()` and a genuine shape change means this Flatten
-        // merges `input.node`'s REAL (non-1) axes -- record which ones, so
-        // the one consumer that needs the real rank back
-        // ([`lower_gemm`]/[`gemm_operand_pattern`]) can address `node`
-        // directly instead of the (wrong, rank-mismatched) logical shape.
-        // See [`Value::flatten_source`]'s own doc.
-        let flatten_source = if input.view.is_none() && input.shape != out_shape {
-            Some((input.shape.clone(), split))
-        } else {
-            None
-        };
-        values.insert(
-            (*output_name).to_string(),
-            Value {
-                node: input.node,
-                shape: out_shape,
-                view,
-                flatten_source,
-            },
-        );
-    }
+    let (input, view) = reshape_source(program, node, input, &out_shape)?;
+    // merging real non-1 axes has no view: the consumer reads them at the real rank
+    let merged = input.view.is_none() && input.shape != out_shape;
+    let flatten_source = merged.then(|| (input.shape.clone(), split));
+    let value = Value {
+        node: input.node,
+        shape: out_shape,
+        view,
+        flatten_source,
+    };
+    extra::bind_value(values, node, value);
     Ok(())
 }
 
@@ -5248,13 +5246,11 @@ fn lower_convtranspose(
     }
 
     let bias = match node.input.get(2) {
-        Some(bias_name) => {
-            Some(operand_value(
-                program,
-                node,
-                lookup_by_name(values, bias_name, node.op_type, node.name)?,
-            )?)
-        }
+        Some(bias_name) => Some(operand_value(
+            program,
+            node,
+            lookup_by_name(values, bias_name, node.op_type, node.name)?,
+        )?),
         None => None,
     };
     if let Some(bias) = &bias
@@ -6983,13 +6979,11 @@ fn lower_conv(
     let weight_in_channels = weight.shape[1];
 
     let bias = match node.input.get(2) {
-        Some(bias_name) => {
-            Some(operand_value(
-                program,
-                node,
-                lookup_by_name(values, bias_name, node.op_type, node.name)?,
-            )?)
-        }
+        Some(bias_name) => Some(operand_value(
+            program,
+            node,
+            lookup_by_name(values, bias_name, node.op_type, node.name)?,
+        )?),
         None => None,
     };
 
