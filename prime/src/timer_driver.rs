@@ -4,7 +4,7 @@
 //! proxima-core cannot cargo-depend on prime — prime depends on
 //! proxima-core directly (`prime/Cargo.toml`), so a `proxima-core -> prime`
 //! edge would cycle. The prime-wheel driver is therefore wired by LINKAGE, not by a
-//! dep: proxima-core's `time` module declares two `extern "Rust"` symbols
+//! dep: proxima-core's `time` module declares three `extern "Rust"` symbols
 //! and calls them through its `ExternalDriver`; prime defines them here
 //! with `#[unsafe(no_mangle)]`. The linker ties the two crates together in
 //! the final binary with zero dependency edge — the `#[global_allocator]`
@@ -76,6 +76,18 @@ pub extern "Rust" fn proxima_time_external_schedule_wake(deadline_millis: u64, w
         core_shard::schedule_wake(deadline_millis, waker);
     } else {
         fallback_schedule_wake(deadline_millis, waker);
+    }
+}
+
+/// Backs `proxima_core::time`'s `cancel_wake` — removes the registration
+/// `proxima_time_external_schedule_wake` made on the calling worker's wheel.
+/// Off a worker the fallback timer thread already owns its waker clone until
+/// its delay ends, so there is nothing to remove.
+#[cfg(not(test))]
+#[unsafe(no_mangle)]
+pub extern "Rust" fn proxima_time_external_cancel_wake(deadline_millis: u64, waker: &Waker) {
+    if core_shard::on_worker() {
+        core_shard::cancel_wake(deadline_millis, waker);
     }
 }
 

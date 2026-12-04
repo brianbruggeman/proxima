@@ -1566,6 +1566,22 @@ impl std::os::fd::AsRawFd for InvertedWakeFd {
     }
 }
 
+/// Cancel the wake `schedule_wake` registered for `waker` at `deadline`. The
+/// released waker is dropped after the wheel borrow ends: dropping it can drop
+/// a task that holds another timer future, which borrows the wheel again.
+pub fn cancel_wake(deadline: Tick, waker: &core::task::Waker) {
+    let released = CURRENT_TIMER.with(|cell| {
+        let raw = cell.get();
+        if raw.is_null() {
+            return None;
+        }
+        // SAFETY: same as schedule_wake.
+        let timer_ref = unsafe { &*raw };
+        timer_ref.borrow_mut().cancel_waker(deadline, waker)
+    });
+    drop(released);
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {

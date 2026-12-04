@@ -1,11 +1,15 @@
 //! Host fallback driver — one long-lived timer thread serves every wake.
 //!
-//! `schedule_wake` pushes `(deadline, waker)` onto a deadline-ordered heap and
-//! signals a condvar when the new entry becomes the earliest; the single timer
-//! thread (started lazily on the first wake) sleeps until the head deadline,
-//! fires every due waker, and parks again. The OS thread count is fixed at one
-//! no matter how many wakes are scheduled; a wake whose future already
-//! finished costs a queued entry until its deadline, never a thread.
+//! `schedule_wake` inserts the waker into a `BTreeMap` keyed by `(deadline,
+//! insertion sequence)` and signals a condvar when the new entry becomes the
+//! earliest; the single timer thread (started lazily on the first wake) sleeps
+//! until the first key's deadline, fires every due waker, and parks again. The
+//! OS thread count is fixed at one no matter how many wakes are scheduled.
+//!
+//! A future dropped before its deadline calls `cancel_wake`, which looks only
+//! at the keys sharing that deadline and removes the matching waker: O(log n)
+//! plus the entries sharing the deadline, with no stale entry left behind, so
+//! the queue never holds the waker, or what the waker owns, past the drop.
 //!
 //! The right driver under heavy timer workloads is still `prime-wheel` or
 //! `embassy-time`; this one trades throughput for needing nothing but `std`.
@@ -15,20 +19,21 @@
 //! reach) and the timer thread is a real parked thread, the one case a
 //! blocking lock plus condvar exists for. The module is std-gated.
 
-use std::cmp::Ordering;
-use std::collections::BinaryHeap;
+use std::collections::BTreeMap;
 use std::sync::{Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::task::Waker;
 use std::time::Duration;
 
 use crate::time::{Driver, Instant};
 
+type Key = (std::time::Instant, u64);
+
 /// Singleton driver instance — referenced by the static binding emitted
 /// by `proxima-core`'s `build.rs` when `timer = "std-thread"`.
 pub static DRIVER: StdThreadDriver = StdThreadDriver {
     epoch: OnceLock::new(),
     queue: Mutex::new(TimerQueue {
-        heap: BinaryHeap::new(),
+        wakes: BTreeMap::new(),
         next_sequence: 0,
         thread_started: false,
     }),
@@ -45,38 +50,27 @@ pub struct StdThreadDriver {
 }
 
 struct TimerQueue {
-    heap: BinaryHeap<Entry>,
+    wakes: BTreeMap<Key, Waker>,
     next_sequence: u64,
     thread_started: bool,
 }
 
-struct Entry {
-    target: std::time::Instant,
-    sequence: u64,
-    waker: Waker,
-}
-
-impl PartialEq for Entry {
-    fn eq(&self, other: &Self) -> bool {
-        self.target == other.target && self.sequence == other.sequence
+impl TimerQueue {
+    fn pop_due(&mut self, now: std::time::Instant) -> Option<Waker> {
+        let first = self.wakes.first_entry()?;
+        if first.key().0 > now {
+            return None;
+        }
+        Some(first.remove())
     }
-}
 
-impl Eq for Entry {}
-
-impl PartialOrd for Entry {
-    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-        Some(self.cmp(other))
-    }
-}
-
-impl Ord for Entry {
-    // reversed so the std max-heap pops the earliest deadline first
-    fn cmp(&self, other: &Self) -> Ordering {
-        other
-            .target
-            .cmp(&self.target)
-            .then_with(|| other.sequence.cmp(&self.sequence))
+    fn remove_matching(&mut self, target: std::time::Instant, waker: &Waker) -> Option<Waker> {
+        let key = self
+            .wakes
+            .range((target, 0)..=(target, u64::MAX))
+            .find(|(_, held)| held.will_wake(waker))
+            .map(|(key, _)| *key)?;
+        self.wakes.remove(&key)
     }
 }
 
@@ -105,10 +99,8 @@ impl StdThreadDriver {
         loop {
             let now = std::time::Instant::now();
             let mut due = Vec::new();
-            while queue.heap.peek().is_some_and(|entry| entry.target <= now) {
-                if let Some(entry) = queue.heap.pop() {
-                    due.push(entry.waker);
-                }
+            while let Some(waker) = queue.pop_due(now) {
+                due.push(waker);
             }
             if !due.is_empty() {
                 drop(queue);
@@ -116,7 +108,7 @@ impl StdThreadDriver {
                 queue = self.lock();
                 continue;
             }
-            let head = queue.heap.peek().map(|entry| entry.target);
+            let head = queue.wakes.first_key_value().map(|(key, _)| key.0);
             queue = match head {
                 Some(target) => self.wait_until(queue, target.saturating_duration_since(now)),
                 None => self
@@ -140,6 +132,13 @@ impl StdThreadDriver {
 }
 
 impl Driver for StdThreadDriver {
+    fn cancel_wake(&self, deadline: Instant, waker: &Waker) {
+        let target = self.epoch() + deadline.into_monotonic();
+        let cancelled = self.lock().remove_matching(target, waker);
+        // a waker can own a task holding another timer future, whose drop locks the queue
+        drop(cancelled);
+    }
+
     fn now(&self) -> Instant {
         let elapsed = std::time::Instant::now().saturating_duration_since(self.epoch());
         Instant::from_monotonic(elapsed)
@@ -157,15 +156,100 @@ impl Driver for StdThreadDriver {
         }
         let sequence = queue.next_sequence;
         queue.next_sequence = sequence.wrapping_add(1);
-        let becomes_head = queue.heap.peek().is_none_or(|head| target < head.target);
-        queue.heap.push(Entry {
-            target,
-            sequence,
-            waker,
-        });
+        let becomes_head = queue
+            .wakes
+            .first_key_value()
+            .is_none_or(|(head, _)| target < head.0);
+        queue.wakes.insert((target, sequence), waker);
         drop(queue);
         if becomes_head {
             self.wakeup.notify_one();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::task::Wake;
+
+    struct Counting(AtomicUsize);
+
+    impl Wake for Counting {
+        fn wake(self: Arc<Self>) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    fn counting() -> Arc<Counting> {
+        Arc::new(Counting(AtomicUsize::new(0)))
+    }
+
+    fn far_deadline(driver: &StdThreadDriver, seconds: u64) -> Instant {
+        driver.now() + Duration::from_secs(seconds)
+    }
+
+    #[test]
+    fn cancel_removes_only_the_matching_entry_and_releases_the_waker() {
+        let driver = &DRIVER;
+        let kept = counting();
+        let dropped = counting();
+        let deadline = far_deadline(driver, 3600);
+        driver.schedule_wake(deadline, Waker::from(kept.clone()));
+        driver.schedule_wake(deadline, Waker::from(dropped.clone()));
+
+        driver.cancel_wake(deadline, &Waker::from(dropped.clone()));
+
+        assert_eq!(Arc::strong_count(&dropped), 1, "queue released its clone");
+        assert_eq!(Arc::strong_count(&kept), 2, "other waker stays queued");
+        driver.cancel_wake(deadline, &Waker::from(kept.clone()));
+        assert_eq!(Arc::strong_count(&kept), 1);
+    }
+
+    #[test]
+    fn cancel_at_a_different_deadline_leaves_the_entry_queued() {
+        let driver = &DRIVER;
+        let owner = counting();
+        let waker = Waker::from(owner.clone());
+        let deadline = far_deadline(driver, 3601);
+        driver.schedule_wake(deadline, waker.clone());
+
+        driver.cancel_wake(far_deadline(driver, 3602), &waker);
+        assert_eq!(Arc::strong_count(&owner), 3, "entry still queued");
+
+        driver.cancel_wake(deadline, &waker);
+        assert_eq!(Arc::strong_count(&owner), 2);
+    }
+
+    #[test]
+    fn due_entries_pop_in_deadline_then_insertion_order() {
+        let mut queue = TimerQueue {
+            wakes: BTreeMap::new(),
+            next_sequence: 0,
+            thread_started: false,
+        };
+        let base = std::time::Instant::now();
+        let order = [counting(), counting(), counting()];
+        queue.wakes.insert(
+            (base + Duration::from_secs(2), 0),
+            Waker::from(order[0].clone()),
+        );
+        queue.wakes.insert(
+            (base + Duration::from_secs(1), 1),
+            Waker::from(order[1].clone()),
+        );
+        queue.wakes.insert(
+            (base + Duration::from_secs(1), 2),
+            Waker::from(order[2].clone()),
+        );
+
+        let now = base + Duration::from_secs(1);
+        for expected in [&order[1], &order[2]] {
+            let popped = queue.pop_due(now).expect("due entry");
+            assert!(popped.will_wake(&Waker::from(expected.clone())));
+        }
+        assert!(queue.pop_due(now).is_none(), "later deadline stays");
     }
 }

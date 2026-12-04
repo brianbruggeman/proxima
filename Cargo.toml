@@ -2264,3 +2264,8 @@ name = "reqwest_jobs"
 path = "benches/http/reqwest_jobs.rs"
 harness = false
 required-features = ["tokio", "tls"]
+
+# the sister tokio runtime is built only under `tokio`; without it nothing here can leak its driver fds.
+[[test]]
+name = "app_lifecycle_fds"
+required-features = ["serve-prime", "http1-native", "tokio"]

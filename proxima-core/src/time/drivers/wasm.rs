@@ -106,6 +106,24 @@ fn ceil_micros(deadline: core::time::Duration) -> u64 {
     u64::try_from(rounded).unwrap_or(u64::MAX)
 }
 
+/// Remove and return the first entry registered for `deadline_micros` whose
+/// waker `will_wake` the given one. The caller drops the returned waker after
+/// releasing the registry lock, since dropping a waker can re-enter the driver.
+#[cfg_attr(
+    not(target_arch = "wasm32"),
+    allow(dead_code) // see drain_due
+)]
+fn remove_matching(
+    entries: &mut Vec<(u64, Waker)>,
+    deadline_micros: u64,
+    waker: &Waker,
+) -> Option<Waker> {
+    let index = entries
+        .iter()
+        .position(|(deadline, held)| *deadline == deadline_micros && held.will_wake(waker))?;
+    Some(entries.remove(index).1)
+}
+
 /// Earliest still-pending deadline, if any — what the host should be
 /// asked to fire next after a drain.
 #[cfg_attr(
@@ -138,6 +156,12 @@ impl Driver for WasmDriver {
         Instant::from_monotonic(core::time::Duration::from_micros(micros))
     }
 
+    fn cancel_wake(&self, deadline: Instant, waker: &Waker) {
+        let deadline_micros = ceil_micros(deadline.into_monotonic());
+        let cancelled = REGISTRY.with(|entries| remove_matching(entries, deadline_micros, waker));
+        drop(cancelled);
+    }
+
     fn schedule_wake(&self, deadline: Instant, waker: Waker) {
         let deadline_micros = ceil_micros(deadline.into_monotonic());
         let now_micros = unsafe { proxima_time_now_micros() };
@@ -166,6 +190,14 @@ pub extern "C" fn proxima_time_fire() {
 mod tests {
     use super::*;
     use core::task::{RawWaker, RawWakerVTable, Waker};
+
+    struct CountWake(core::sync::atomic::AtomicUsize);
+
+    impl alloc::task::Wake for CountWake {
+        fn wake(self: alloc::sync::Arc<Self>) {
+            self.0.fetch_add(1, core::sync::atomic::Ordering::AcqRel);
+        }
+    }
 
     fn noop_waker() -> Waker {
         fn clone(_: *const ()) -> RawWaker {
@@ -220,5 +252,31 @@ mod tests {
         let entries: Vec<(u64, Waker)> = Vec::new();
 
         assert_eq!(next_deadline(&entries), None);
+    }
+
+    #[test]
+    fn remove_matching_takes_only_the_matching_deadline_and_waker() {
+        let target = noop_waker();
+        let mut entries = alloc::vec![(100_u64, noop_waker()), (200, target.clone())];
+
+        assert!(remove_matching(&mut entries, 100, &target).is_some());
+        assert_eq!(
+            entries.len(),
+            1,
+            "vtable-equal waker removed at its deadline"
+        );
+        assert!(remove_matching(&mut entries, 100, &target).is_none());
+        assert!(remove_matching(&mut entries, 200, &target).is_some());
+        assert!(entries.is_empty());
+    }
+
+    #[test]
+    fn remove_matching_ignores_a_different_waker() {
+        let owner = alloc::sync::Arc::new(CountWake(Default::default()));
+        let other = alloc::sync::Arc::new(CountWake(Default::default()));
+        let mut entries = alloc::vec![(100_u64, Waker::from(owner))];
+
+        assert!(remove_matching(&mut entries, 100, &Waker::from(other)).is_none());
+        assert_eq!(entries.len(), 1);
     }
 }

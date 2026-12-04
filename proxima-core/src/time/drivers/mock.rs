@@ -84,6 +84,18 @@ impl Driver for MockDriver {
         Instant::from_monotonic(state.now)
     }
 
+    fn cancel_wake(&self, deadline: Instant, waker: &Waker) {
+        let cancelled = {
+            let mut state = self.state.lock().unwrap_or_else(|err| err.into_inner());
+            let position = state.pending.iter().position(|(held_deadline, held)| {
+                *held_deadline == deadline && held.will_wake(waker)
+            });
+            position.map(|index| state.pending.remove(index))
+        };
+        // dropping a waker can re-enter this driver, so it happens after the unlock
+        drop(cancelled);
+    }
+
     fn schedule_wake(&self, deadline: Instant, waker: Waker) {
         let mut state = self.state.lock().unwrap_or_else(|err| err.into_inner());
         let now = Instant::from_monotonic(state.now);
@@ -122,6 +134,42 @@ mod tests {
         assert_eq!(counter.0.load(Ordering::Acquire), 0, "woken one ns early");
 
         driver.advance(Duration::from_nanos(1));
-        assert_eq!(counter.0.load(Ordering::Acquire), 1, "not woken at deadline");
+        assert_eq!(
+            counter.0.load(Ordering::Acquire),
+            1,
+            "not woken at deadline"
+        );
+    }
+
+    #[test]
+    fn cancelled_wake_never_fires_and_releases_the_waker() {
+        let driver = MockDriver::new();
+        let counter = Arc::new(WakeCount(AtomicUsize::new(0)));
+        let waker = Waker::from(counter.clone());
+        let deadline = Instant::from_monotonic(Duration::from_millis(40));
+        driver.schedule_wake(deadline, waker.clone());
+        assert_eq!(Arc::strong_count(&counter), 3, "driver holds a clone");
+
+        driver.cancel_wake(deadline, &waker);
+        driver.advance(Duration::from_millis(50));
+
+        assert_eq!(counter.0.load(Ordering::Acquire), 0, "cancelled wake fired");
+        assert_eq!(Arc::strong_count(&counter), 2, "driver released its clone");
+    }
+
+    #[test]
+    fn cancel_leaves_other_wakers_at_the_same_deadline() {
+        let driver = MockDriver::new();
+        let kept = Arc::new(WakeCount(AtomicUsize::new(0)));
+        let dropped = Arc::new(WakeCount(AtomicUsize::new(0)));
+        let deadline = Instant::from_monotonic(Duration::from_millis(40));
+        driver.schedule_wake(deadline, Waker::from(kept.clone()));
+        driver.schedule_wake(deadline, Waker::from(dropped.clone()));
+
+        driver.cancel_wake(deadline, &Waker::from(dropped.clone()));
+        driver.advance(Duration::from_millis(40));
+
+        assert_eq!(kept.0.load(Ordering::Acquire), 1);
+        assert_eq!(dropped.0.load(Ordering::Acquire), 0);
     }
 }

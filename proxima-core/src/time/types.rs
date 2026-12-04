@@ -33,6 +33,13 @@ pub trait Driver: Sync {
     /// tolerant of multiple registrations from the same waker; `Waker::wake` is
     /// idempotent for already-pending tasks.
     fn schedule_wake(&self, deadline: Instant, waker: Waker);
+
+    /// Forget the registrations `schedule_wake` made for `waker` at `deadline`.
+    /// A future that is dropped before its deadline calls this so a driver that
+    /// queues wakers does not keep them, and whatever they own, alive until the
+    /// deadline. The default does nothing, which is correct for a driver that
+    /// does not retain wakers.
+    fn cancel_wake(&self, _deadline: Instant, _waker: &Waker) {}
 }
 
 /// Monotonic point in time. Internally a `Duration` since the active driver's

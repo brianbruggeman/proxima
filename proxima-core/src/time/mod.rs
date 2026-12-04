@@ -75,19 +75,26 @@ impl Sleep {
 impl Future for Sleep {
     type Output = ();
     fn poll(self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<()> {
-        if BOUND_DRIVER.now() >= self.deadline {
+        let this = self.get_mut();
+        if BOUND_DRIVER.now() >= this.deadline {
             Poll::Ready(())
         } else {
-            let this = self.get_mut();
             arm(&mut this.armed, this.deadline, context);
             Poll::Pending
         }
     }
 }
 
+impl Drop for Sleep {
+    fn drop(&mut self) {
+        disarm(self.deadline, &mut self.armed);
+    }
+}
+
 /// Queue a driver wake for `deadline` unless the same task is already armed.
 /// A future's deadline never moves while armed, so a stored waker that
 /// `will_wake` the current one means the queued entry still covers this poll.
+/// A different waker replaces the stored one and the old entry is cancelled.
 fn arm(armed: &mut Option<Waker>, deadline: Instant, context: &mut Context<'_>) {
     if armed
         .as_ref()
@@ -97,7 +104,19 @@ fn arm(armed: &mut Option<Waker>, deadline: Instant, context: &mut Context<'_>) 
     }
     let waker = context.waker().clone();
     BOUND_DRIVER.schedule_wake(deadline, waker.clone());
-    *armed = Some(waker);
+    if let Some(stale) = armed.replace(waker) {
+        BOUND_DRIVER.cancel_wake(deadline, &stale);
+    }
+}
+
+/// Cancel what `arm` queued, unless the deadline already passed and the
+/// driver has fired it or is about to.
+fn disarm(deadline: Instant, armed: &mut Option<Waker>) {
+    if let Some(waker) = armed.take()
+        && BOUND_DRIVER.now() < deadline
+    {
+        BOUND_DRIVER.cancel_wake(deadline, &waker);
+    }
 }
 
 /// Resolves after `duration` has elapsed on the bound driver's clock.
@@ -126,6 +145,13 @@ pin_project! {
         future: Fut,
         deadline: Instant,
         armed: Option<Waker>,
+    }
+
+    impl<Fut> PinnedDrop for Timeout<Fut> {
+        fn drop(this: Pin<&mut Self>) {
+            let this = this.project();
+            disarm(*this.deadline, this.armed);
+        }
     }
 }
 
@@ -241,6 +267,14 @@ impl Interval {
     }
 }
 
+impl Drop for Interval {
+    fn drop(&mut self) {
+        if let Some(deadline) = self.next_deadline {
+            disarm(deadline, &mut self.armed);
+        }
+    }
+}
+
 /// Future returned by [`Interval::tick`].
 pub struct Tick<'a> {
     interval: &'a mut Interval,
@@ -352,5 +386,92 @@ mod tests {
             // first tick is immediate; remaining 2 take ~40ms
             assert!(now().saturating_duration_since(start) >= Duration::from_millis(30));
         });
+    }
+}
+
+// the self-hosted external test driver holds each waker on a sleeping thread, so it cannot observe a cancel
+#[cfg(all(test, feature = "time-driver-std-thread", not(proxima_external_driver)))]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod cancel_tests {
+    use super::*;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::task::Wake;
+
+    #[derive(Default)]
+    struct Counting(AtomicUsize);
+
+    impl Wake for Counting {
+        fn wake(self: Arc<Self>) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    fn poll_once<Fut: Future>(future: Pin<&mut Fut>, waker: &Waker) -> Poll<Fut::Output> {
+        future.poll(&mut Context::from_waker(waker))
+    }
+
+    #[test]
+    fn dropping_a_pending_sleep_releases_the_waker_the_driver_queued() {
+        let owner: Arc<Counting> = Arc::default();
+        let waker = Waker::from(owner.clone());
+        let mut pending = Box::pin(sleep(Duration::from_secs(3600)));
+
+        assert!(poll_once(pending.as_mut(), &waker).is_pending());
+        assert!(Arc::strong_count(&owner) > 2, "driver queued the waker");
+        drop(pending);
+
+        assert_eq!(Arc::strong_count(&owner), 2, "only owner and waker remain");
+    }
+
+    #[test]
+    fn dropping_a_pending_timeout_releases_the_waker_the_driver_queued() {
+        let owner: Arc<Counting> = Arc::default();
+        let waker = Waker::from(owner.clone());
+        let mut pending = Box::pin(timeout(
+            Duration::from_secs(3600),
+            core::future::pending::<()>(),
+        ));
+
+        assert!(poll_once(pending.as_mut(), &waker).is_pending());
+        assert!(Arc::strong_count(&owner) > 2, "driver queued the waker");
+        drop(pending);
+
+        assert_eq!(Arc::strong_count(&owner), 2, "only owner and waker remain");
+    }
+
+    #[test]
+    fn repolling_a_sleep_does_not_leave_the_first_registration_behind() {
+        let owner: Arc<Counting> = Arc::default();
+        let first = Waker::from(owner.clone());
+        let second = Waker::from(Arc::new(Counting::default()));
+        let mut pending = Box::pin(sleep(Duration::from_secs(3600)));
+
+        assert!(poll_once(pending.as_mut(), &first).is_pending());
+        assert!(poll_once(pending.as_mut(), &second).is_pending());
+        drop(pending);
+
+        assert_eq!(Arc::strong_count(&owner), 2, "first waker was cancelled");
+    }
+
+    #[test]
+    fn dropping_a_pending_interval_releases_the_waker_the_driver_queued() {
+        let owner: Arc<Counting> = Arc::default();
+        let waker = Waker::from(owner.clone());
+        let mut ticking = interval(Duration::from_secs(3600));
+        let mut first = Box::pin(ticking.tick());
+        assert!(
+            poll_once(first.as_mut(), &waker).is_ready(),
+            "first tick is immediate"
+        );
+        drop(first);
+        let mut second = Box::pin(ticking.tick());
+
+        assert!(poll_once(second.as_mut(), &waker).is_pending());
+        assert!(Arc::strong_count(&owner) > 2, "driver queued the waker");
+        drop(second);
+        drop(ticking);
+
+        assert_eq!(Arc::strong_count(&owner), 2, "only owner and waker remain");
     }
 }

@@ -419,8 +419,35 @@ impl<C: Clock> TimerWheel<C> {
         }
         fired
     }
-}
 
+    /// cancel the live timer registered for `deadline` whose waker
+    /// `will_wake` `waker`, returning the released waker so the caller can drop
+    /// it after releasing any borrow of the wheel. looks only in the one slot
+    /// per level that `deadline` maps to, so the cost is the lengths of those
+    /// slot lists, never the whole slab.
+    pub fn cancel_waker(&mut self, deadline: Tick, waker: &Waker) -> Option<Waker> {
+        let index = (0..LEVELS).find_map(|level| self.find_in_slot(level, deadline, waker))?;
+        self.slab[index as usize].waker.take()
+    }
+
+    fn find_in_slot(&self, level: usize, deadline: Tick, waker: &Waker) -> Option<u32> {
+        let slot = ((deadline >> (level as u32 * self.shift_per_level)) & self.slot_mask) as usize;
+        let mut cursor = self.levels[level][slot];
+        while cursor != NONE {
+            let entry = &self.slab[cursor as usize];
+            if entry.deadline == deadline
+                && entry
+                    .waker
+                    .as_ref()
+                    .is_some_and(|held| held.will_wake(waker))
+            {
+                return Some(cursor);
+            }
+            cursor = entry.next;
+        }
+        None
+    }
+}
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
@@ -668,5 +695,45 @@ mod tests {
         let key = wheel.register(u64::MAX, waker_for(&fire_count));
         assert!(wheel.cancel(key), "cancel before fire");
         assert_eq!(fire_count.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn cancel_waker_releases_the_waker_and_prevents_the_wake() {
+        let (mut wheel, _clock, fire_count) = fresh();
+        let waker = waker_for(&fire_count);
+        wheel.register(300, waker.clone());
+
+        let released = wheel.cancel_waker(300, &waker);
+
+        assert!(released.is_some(), "matching entry found");
+        drop(released);
+        assert_eq!(wheel.advance(400), 0, "cancelled entry does not fire");
+        assert_eq!(fire_count.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn cancel_waker_finds_entries_at_every_level_and_skips_other_wakers() {
+        let (mut wheel, _clock, fire_count) = fresh();
+        let waker = waker_for(&fire_count);
+        let other = waker_for(&fire_count);
+        for deadline in [5_u64, 70_000, 20_000_000, 5_000_000_000] {
+            wheel.register(deadline, waker.clone());
+            assert!(
+                wheel.cancel_waker(deadline, &other).is_none(),
+                "other waker"
+            );
+            assert!(
+                wheel.cancel_waker(deadline + 1, &waker).is_none(),
+                "other deadline"
+            );
+            assert!(
+                wheel.cancel_waker(deadline, &waker).is_some(),
+                "deadline {deadline}"
+            );
+            assert!(
+                wheel.cancel_waker(deadline, &waker).is_none(),
+                "already cancelled"
+            );
+        }
     }
 }

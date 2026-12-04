@@ -1,5 +1,5 @@
-//! Link-time external driver. `now` / `schedule_wake` are provided by
-//! *another crate* in the final binary via two `extern "Rust"` symbols —
+//! Link-time external driver. `now` / `schedule_wake` / `cancel_wake` are provided by
+//! *another crate* in the final binary via three `extern "Rust"` symbols —
 //! there is NO cargo dependency edge, so a per-core runtime (prime) can
 //! back `proxima_core::time`'s timer without the `prime -> proxima-pipe ->
 //! proxima-core -> prime` cycle a direct dep would form. This is the
@@ -20,6 +20,7 @@ unsafe extern "Rust" {
     // monotonic milliseconds on the providing runtime's clock.
     fn proxima_time_external_now_millis() -> u64;
     fn proxima_time_external_schedule_wake(deadline_millis: u64, waker: Waker);
+    fn proxima_time_external_cancel_wake(deadline_millis: u64, waker: &Waker);
 }
 
 /// Singleton — referenced by the build.rs binding when a link-injected
@@ -34,6 +35,11 @@ impl Driver for ExternalDriver {
     fn now(&self) -> Instant {
         let millis = unsafe { proxima_time_external_now_millis() };
         Instant::from_monotonic(Duration::from_millis(millis))
+    }
+
+    fn cancel_wake(&self, deadline: Instant, waker: &Waker) {
+        let deadline_millis = ceil_millis(deadline.into_monotonic());
+        unsafe { proxima_time_external_cancel_wake(deadline_millis, waker) }
     }
 
     fn schedule_wake(&self, deadline: Instant, waker: Waker) {
@@ -85,7 +91,7 @@ mod tests {
 #[cfg(all(test, proxima_external_driver))]
 mod test_host {
     use core::task::Waker;
-    use std::sync::OnceLock;
+    use std::sync::{Mutex, OnceLock};
     use std::time::{Duration, Instant};
 
     fn epoch() -> Instant {
@@ -106,5 +112,32 @@ mod test_host {
             std::thread::sleep(delay);
             waker.wake();
         });
+    }
+
+    pub(super) static CANCELLED_DEADLINES: Mutex<Vec<u64>> = Mutex::new(Vec::new());
+
+    #[unsafe(no_mangle)]
+    extern "Rust" fn proxima_time_external_cancel_wake(deadline_millis: u64, _waker: &Waker) {
+        CANCELLED_DEADLINES
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(deadline_millis);
+    }
+}
+
+#[cfg(all(test, proxima_external_driver))]
+mod cancel_tests {
+    use super::*;
+
+    #[test]
+    fn cancel_wake_forwards_the_millisecond_ceiling_of_the_deadline() {
+        let deadline = Instant::from_monotonic(Duration::from_micros(7_250_500));
+
+        ExternalDriver.cancel_wake(deadline, Waker::noop());
+
+        let seen = test_host::CANCELLED_DEADLINES
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        assert!(seen.contains(&7_251), "ceil of 7250.5 ms, saw {seen:?}");
     }
 }
