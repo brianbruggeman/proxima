@@ -25,7 +25,7 @@ How to read the blocks. Proxima blocks are copied from the cited lines of files 
 
 ### The two front doors
 
-proxima has one client and one listener for every protocol. `Client::builder` (`src/client/handle.rs:188`) starts a client, and a method from `ClientProtocolExt` (`src/client/protocol.rs:23`) names the protocol and the dial target as a DSN, a connection string such as `postgres://user:pw@host:port/db`. `.pgwire(dsn)` is the one used here. `build()` is lazy, so no socket opens until the first `send()` (`src/client/protocol.rs:22-23`). `Client::call` (`src/client/handle.rs:209`) takes a verb and a path and returns a request builder; `send()` runs it.
+proxima has one client and one listener for every protocol. `Client::builder` (`src/client/handle.rs:188`) starts a client, and a method from `ClientProtocolExt` (`src/client/protocol.rs:25`) names the protocol and the dial target as a DSN, a connection string such as `postgres://user:pw@host:port/db`. `.pgwire(dsn)` is the one used here. `build()` is lazy, so no socket opens until the first `send()` (`src/client/protocol.rs:22-23`). `Client::call` (`src/client/handle.rs:209`) takes a verb and a path and returns a request builder; `send()` runs it.
 
 The listener side is `Listener::builder()`. `.pgwire(query)` is the typed sugar (`pgwire`, `src/listener/protocol.rs:567`). The builder still wants an HTTP `.handle(pipe)`, as the example below shows.
 
@@ -169,7 +169,7 @@ let server = Listener::builder()
     .await?;
 ```
 
-Source: `Listener` (`examples/pgwire_server.rs:125-132`); `NeverDispatch` is the HTTP handler that errors if reached (`examples/pgwire_server.rs:66-78`), because a pgwire listener carrying its own engine never falls back to it (`examples/pgwire_server.rs:31-36`). Run: `cargo run -p proxima-lib --example pgwire_server --features pgwire` (the header, `examples/pgwire_server.rs:8`, and the manifest entry, `./Cargo.toml:1970`, agree). The example then runs the `PgClient` block above against this listener and exits.
+Source: `Listener` (`examples/pgwire_server.rs:125-132`); `NeverDispatch` is the HTTP handler that errors if reached (`examples/pgwire_server.rs:66-78`), because a pgwire listener carrying its own engine never falls back to it (`examples/pgwire_server.rs:31-36`). Run: `cargo run -p proxima-lib --example pgwire_server --features pgwire` (the header, `examples/pgwire_server.rs:8`, and the manifest entry, `./Cargo.toml:1975-1977`, agree). The example then runs the `PgClient` block above against this listener and exits.
 
 Microbench:
 
@@ -190,7 +190,7 @@ What proxima adds or lacks for this job:
 
 - Adds: a PostgreSQL wire server at all, as a `Listener` candidate like every other protocol.
 - Lacks: a database. The engine is whatever pipe the caller writes; this example answers `select 1` and nothing else, and returns SQLSTATE `42601` for any other statement (`examples/pgwire_server.rs:57-60`).
-- Adds: a second compiled copy of the same wiring as a test, `listener_builder_pgwire_serves_a_real_pgclient` (`tests/e2e/listener_pgwire_native.rs:82-112`). Run: `cargo test -p proxima-lib --test e2e --features pgwire,macros,http-hyper,http3-quinn-compat listener_builder_pgwire_serves_a_real_pgclient`. The `e2e` target requires `macros`, `http-hyper` and `http3-quinn-compat` (`./Cargo.toml:2090`), and the module is mounted by `tests/e2e.rs:34-35`.
+- Adds: a second compiled copy of the same wiring as a test, `listener_builder_pgwire_serves_a_real_pgclient` (`tests/e2e/listener_pgwire_native.rs:82-112`). Run: `cargo test -p proxima-lib --test e2e --features pgwire,macros,http-hyper,http3-quinn-compat listener_builder_pgwire_serves_a_real_pgclient`. The `e2e` target requires `macros`, `http-hyper` and `http3-quinn-compat` (`./Cargo.toml:2095-2097`), and the module is mounted by `tests/e2e.rs:34-35`.
 
 ## Answer table
 
