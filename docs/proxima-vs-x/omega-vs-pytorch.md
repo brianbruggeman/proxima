@@ -1,6 +1,6 @@
 # omega vs pytorch
 
-Counterpart of PyTorch's tensor, autograd and optimizer stack: `proxima-tensor` (the op algebra, a program as data), `proxima-autograd` (reverse-mode adjoint transform, Adam as a graph) and `omega` (lowering to Metal, CUDA, WGSL, CPU). Both halves of the head-to-head lanes are in the tree: `tools/torch-arm/benches/torch_jobs.rs` times proxima and PyTorch (libtorch through the `tch` crate) side by side on each job. No timed run has happened, so this page carries no timing number until one is run.
+Counterpart of PyTorch's tensor, autograd and optimizer stack: `proxima-tensor` (the op algebra, a program as data), `proxima-autograd` (reverse-mode adjoint transform, Adam as a graph) and `omega` (lowering to Metal, CUDA, WGSL, CPU). Both halves of the head-to-head lanes are in the tree: `tools/torch-arm/benches/torch_jobs.rs` times proxima and PyTorch (libtorch through the `tch` crate) side by side on each job. One timed run of all 16 ids is recorded (2026-12-04, commit 22edf3026c4, Apple M1 Max 10 cores, macOS 15.8, taken while another session loaded the machine). On it, proxima is 147 to 153 times slower than libtorch on the 64x64 and 256x256 matmuls and 7.85 times slower on the training step, and within 16% on loading weights.
 
 ## Answer table
 
@@ -66,14 +66,14 @@ What omega adds or lacks for this job:
 - Adds: the backend is a config edit, not a `.to(device)` call on each tensor (`omega/README.md:10`).
 - Lacks: any tensor object or operator. Omega has "no tensor object and no operators" (`omega/README.md:35`), so you build `Op` values.
 
-Microbench: `tools/torch-arm/benches/torch_jobs.rs`, group `torch_jobs/tensor_math`. Both arms run on CPU, one intra-op thread and one interop thread (`one_thread`, `torch_jobs.rs:109-113`), and a parity assert runs before any timing. The add is `bench_add` (`torch_jobs.rs:314`): `execute_plan_named` on the program of `omega/examples/omega_hello_tensor.rs:21-45`, planned by `plan_named_with_config` outside the timer (`torch_jobs.rs:322`), against a `tch` add on prebuilt tensors (`torch_jobs.rs:334-336`). The matmul ids are `bench_contraction_shape` (`torch_jobs.rs:281`), planned outside the timer the same way (`torch_jobs.rs:291`). Every cell below is a placeholder: no timed run has happened, and the correctness run's parity values are in Measured.
+Microbench: `tools/torch-arm/benches/torch_jobs.rs`, group `torch_jobs/tensor_math`. Both arms run on CPU, one intra-op thread and one interop thread (`one_thread`, `torch_jobs.rs:109-113`), and a parity assert runs before any timing. The add is `bench_add` (`torch_jobs.rs:314`): `execute_plan_named` on the program of `omega/examples/omega_hello_tensor.rs:21-45`, planned by `plan_named_with_config` outside the timer (`torch_jobs.rs:322`), against a `tch` add on prebuilt tensors (`torch_jobs.rs:334-336`). The matmul ids are `bench_contraction_shape` (`torch_jobs.rs:281`), planned outside the timer the same way (`torch_jobs.rs:291`). The cells below come from one timed run (2026-12-04, commit 22edf3026c4, Apple M1 Max 10 cores, macOS 15.8), and the correctness run's parity values are in Measured.
 
 | id | what both arms time | proxima | torch | ratio | date | machine | commit | runs |
 |---|---|---|---|---|---|---|---|---|
-| `torch_jobs/tensor_math/{proxima,torch}/add_4` | elementwise add of two 4-element vectors (`torch_jobs.rs:330-336`) | rerun pending | rerun pending | rerun pending (lower is better) | 2026-12-04 | Apple M1 Max 10 cores, macOS 15.8 | 47bdab6e012 | rerun pending |
-| `torch_jobs/tensor_math/{proxima,torch}/2x3_by_3x4` | matmul (`torch_jobs.rs:303-310`) | rerun pending | rerun pending | rerun pending (lower is better) | 2026-12-04 | Apple M1 Max 10 cores, macOS 15.8 | 47bdab6e012 | rerun pending |
-| `torch_jobs/tensor_math/{proxima,torch}/64x64` | matmul (`torch_jobs.rs:303-310`) | rerun pending | rerun pending | rerun pending (lower is better) | 2026-12-04 | Apple M1 Max 10 cores, macOS 15.8 | 47bdab6e012 | rerun pending |
-| `torch_jobs/tensor_math/{proxima,torch}/256x256` | matmul (`torch_jobs.rs:303-310`) | rerun pending | rerun pending | rerun pending (lower is better) | 2026-12-04 | Apple M1 Max 10 cores, macOS 15.8 | 47bdab6e012 | rerun pending |
+| `torch_jobs/tensor_math/{proxima,torch}/add_4` | elementwise add of two 4-element vectors (`torch_jobs.rs:330-336`) | 3.0030 µs | 564.50 ns | 5.32 (lower is better; proxima is slower) | 2026-12-04 | Apple M1 Max 10 cores, macOS 15.8 | 22edf3026c4 | 1 criterion run |
+| `torch_jobs/tensor_math/{proxima,torch}/2x3_by_3x4` | matmul (`torch_jobs.rs:303-310`) | 5.8229 µs | 574.89 ns | 10.1 (lower is better; proxima is slower) | 2026-12-04 | Apple M1 Max 10 cores, macOS 15.8 | 22edf3026c4 | 1 criterion run |
+| `torch_jobs/tensor_math/{proxima,torch}/64x64` | matmul (`torch_jobs.rs:303-310`) | 252.20 µs (range 192.26 to 337.58 µs, wide) | 1.6458 µs | 153 (lower is better; proxima is slower) | 2026-12-04 | Apple M1 Max 10 cores, macOS 15.8 | 22edf3026c4 | 1 criterion run |
+| `torch_jobs/tensor_math/{proxima,torch}/256x256` | matmul (`torch_jobs.rs:303-310`) | 5.2465 ms | 35.616 µs | 147 (lower is better; proxima is slower) | 2026-12-04 | Apple M1 Max 10 cores, macOS 15.8 | 22edf3026c4 | 1 criterion run |
 
 ### Train a network
 
@@ -105,7 +105,7 @@ Microbench: `tools/torch-arm/benches/torch_jobs.rs`, group `torch_jobs/train_ste
 
 | id | what both arms time | proxima | torch | ratio | date | machine | commit | runs |
 |---|---|---|---|---|---|---|---|---|
-| `torch_jobs/train_step/{proxima,torch}/mlp_784-128-10_batch_32` | one step: forward, backward, Adam update of every parameter (`torch_jobs.rs:719-722`, `:736-738`) | rerun pending | rerun pending | rerun pending (lower is better) | 2026-12-04 | Apple M1 Max 10 cores, macOS 15.8 | 47bdab6e012 | rerun pending |
+| `torch_jobs/train_step/{proxima,torch}/mlp_784-128-10_batch_32` | one step: forward, backward, Adam update of every parameter (`torch_jobs.rs:719-722`, `:736-738`) | 2.6803 ms | 341.65 µs (range 242.44 to 459.17 µs, wide) | 7.85 (lower is better; proxima is slower) | 2026-12-04 | Apple M1 Max 10 cores, macOS 15.8 | 22edf3026c4 | 1 criterion run |
 
 Loss parity before timing, from the `--test` correctness run of 2026-12-04 at commit 47bdab6e012 (`smoke.log` lines 300-301): first step proxima 2.4001122, torch 2.400112; step 20 proxima 1.1441125, torch 1.1441122; max relative diff over the 20 steps 0.00000047683716 (tolerance 1/1000). The same run printed `parity add_4`, `2x3_by_3x4`, `64x64` and `256x256` at max relative diff 0 (lines 279, 284, 289, 294) and `parity` of every tensor of the three load files at 0 (lines 307, 312, 317-320).
 
@@ -152,13 +152,13 @@ Microbench: `tools/torch-arm/benches/torch_jobs.rs`, group `torch_jobs/load_weig
 
 | id | what both arms time | proxima | torch | ratio | date | machine | commit | runs |
 |---|---|---|---|---|---|---|---|---|
-| `torch_jobs/load_weights/{proxima,torch}/24_elems` | one safetensors file of 24 elements, disk to tensors in memory (`torch_jobs.rs:805-811`) | rerun pending | rerun pending | rerun pending (lower is better) | 2026-12-04 | Apple M1 Max 10 cores, macOS 15.8 | 47bdab6e012 | rerun pending |
-| `torch_jobs/load_weights/{proxima,torch}/4Mi_elems` | one safetensors file of 4Mi elements (`torch_jobs.rs:77`) | rerun pending | rerun pending | rerun pending (lower is better) | 2026-12-04 | Apple M1 Max 10 cores, macOS 15.8 | 47bdab6e012 | rerun pending |
-| `torch_jobs/load_weights/{proxima,torch}/mlp_784-128-10_batch_32` | one safetensors file of the four MLP parameters (`torch_jobs.rs:826-831`) | rerun pending | rerun pending | rerun pending (lower is better) | 2026-12-04 | Apple M1 Max 10 cores, macOS 15.8 | 47bdab6e012 | rerun pending |
+| `torch_jobs/load_weights/{proxima,torch}/24_elems` | one safetensors file of 24 elements, disk to tensors in memory (`torch_jobs.rs:805-811`) | 15.729 µs | 13.507 µs | 1.16 (lower is better; proxima is slower) | 2026-12-04 | Apple M1 Max 10 cores, macOS 15.8 | 22edf3026c4 | 1 criterion run |
+| `torch_jobs/load_weights/{proxima,torch}/4Mi_elems` | one safetensors file of 4Mi elements (`torch_jobs.rs:77`) | 5.1057 ms | 4.6532 ms | 1.10 (lower is better; proxima is slower) | 2026-12-04 | Apple M1 Max 10 cores, macOS 15.8 | 22edf3026c4 | 1 criterion run |
+| `torch_jobs/load_weights/{proxima,torch}/mlp_784-128-10_batch_32` | one safetensors file of the four MLP parameters (`torch_jobs.rs:826-831`) | 50.835 µs | 58.575 µs | 0.868 (lower is better; proxima is faster) | 2026-12-04 | Apple M1 Max 10 cores, macOS 15.8 | 22edf3026c4 | 1 criterion run |
 
 ## Measured
 
-Every timing cell reads `rerun pending`: no timed run has happened, and no number from an earlier run is carried here. The incumbent arm is `tools/torch-arm/benches/torch_jobs.rs`; the train-lane bench header points at it (`proxima-autograd/benches/train_step_lane.rs:6-7`). The proxima side runs `train_step` on the `proxima-tensor` CPU evaluator, not an omega GPU path. Workload: MLP 784-128-10, batch 32, Adam, real MNIST (`train_step_lane.rs:150-154`), 20 warm-up and 100 measured steps per sweep (`:157-158`).
+The Microbench tables above carry one criterion run of `torch_jobs`: 2026-12-04, commit 22edf3026c4, Apple M1 Max 10 cores, macOS 15.8, started while another session held the 1-minute load average at 23.62, so ranges wider than ±15% are marked `wide`. Every parity check in that run printed a max relative difference of 0, except the train-step loss at 4.77e-7. The row below still reads `rerun pending`: it needs a timed `train_step_lane` sweep, and no number from an earlier run is carried here. The incumbent arm is `tools/torch-arm/benches/torch_jobs.rs`; the train-lane bench header points at it (`proxima-autograd/benches/train_step_lane.rs:6-7`). The proxima side runs `train_step` on the `proxima-tensor` CPU evaluator, not an omega GPU path. Workload: MLP 784-128-10, batch 32, Adam, real MNIST (`train_step_lane.rs:150-154`), 20 warm-up and 100 measured steps per sweep (`:157-158`).
 
 | workload | numeric | backend | omega | incumbent | ratio (omega/incumbent) | better | date | machine | commit | runs |
 |---|---|---|---|---|---|---|---|---|---|---|
@@ -195,7 +195,7 @@ cargo bench -p proxima-autograd --bench train_step_lane --features train-step-be
 
 | missing comparison | artifact that closes it |
 |---|---|
-| timed run | `cargo bench` of `torch_jobs` on a quiet machine with `--save-baseline torch-jobs` (Run it); every timing cell above reads `rerun pending` until it is done |
+| quiet-machine run | `torch_jobs` ran once at a 1-minute load average of 23.62 (Run it); a run on a quiet machine would narrow the two `wide` rows (64x64 matmul, train step). The `train_step_lane` sweep row under Measured still reads `rerun pending` |
 | GGUF load | a `tch`-side reader for the GGUF file `load_with_serving` binds (`examples/gguf_generate.rs:621-630`), or the same weights exported to a format both sides read; `load_weights` times only the weights-file step on safetensors |
 | allocation counts | an allocation count per arm for every id; no counter is wired into `torch_jobs.rs` |
 | PyTorch row on the page-03 workload | the same harness run for four epochs over 8,000 training images, reporting first-epoch mean loss, last-epoch mean loss and test accuracy, the three numbers of `docs/omega/03-train.md:89-91` |
