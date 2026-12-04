@@ -16,7 +16,7 @@ use bytes::Bytes;
 use futures::io::{AsyncReadExt, AsyncWriteExt};
 use proxima::h2::connection::{Connection, ConnectionEvent};
 use proxima::h2::frame::StandardSettings;
-use proxima::{PrimeTcpUpstream, StreamUpstreamExt};
+use proxima::PrimeTcpUpstream;
 
 use core::convert::Infallible;
 
