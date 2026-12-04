@@ -71,7 +71,16 @@ fn bind_value(
 }
 
 fn pointwise(program: &mut Vec<Op>, body: ScalarOp, source: NodeId, rank: usize) -> NodeId {
-    let operands = alloc::vec![(source, IndexMap::Affine(identity_pattern(rank)))];
+    pointwise_over(program, body, source, &identity_pattern(rank))
+}
+
+fn pointwise_over(
+    program: &mut Vec<Op>,
+    body: ScalarOp,
+    source: NodeId,
+    pattern: &IndexPattern,
+) -> NodeId {
+    let operands = alloc::vec![(source, IndexMap::Affine(pattern.clone()))];
     build_elementwise(program, body, operands)
 }
 
@@ -96,13 +105,21 @@ fn pointwise_constant(
     constant: f32,
     rank: usize,
 ) -> NodeId {
+    pointwise_constant_over(program, body, source, constant, &identity_pattern(rank))
+}
+
+fn pointwise_constant_over(
+    program: &mut Vec<Op>,
+    body: ScalarOp,
+    source: NodeId,
+    constant: ConstantLiteral,
+    pattern: &IndexPattern,
+) -> NodeId {
     let constant_id = constant_scalar(program, constant);
+    let scalar = scalar_broadcast_pattern(pattern.iter_rank as usize);
     let operands = alloc::vec![
-        (source, IndexMap::Affine(identity_pattern(rank))),
-        (
-            constant_id,
-            IndexMap::Affine(scalar_broadcast_pattern(rank))
-        ),
+        (source, IndexMap::Affine(pattern.clone())),
+        (constant_id, IndexMap::Affine(scalar)),
     ];
     build_elementwise(program, body, operands)
 }
@@ -481,26 +498,7 @@ pub(super) fn lower_expand(
         bind_value(values, node, input);
         return Ok(());
     }
-    let ones_dtype = super::dtype_or_error(program, input.node, node)?;
-    let ones = append(
-        program,
-        Op::Constant {
-            dtype: ones_dtype,
-            shape: out_shape
-                .iter()
-                .map(|&extent| Extent::Static(extent as u32))
-                .collect(),
-            value: 1.0,
-        },
-    );
-    let operands = alloc::vec![
-        (
-            input.node,
-            IndexMap::Affine(operand_pattern(&input, &out_shape))
-        ),
-        (ones, IndexMap::Affine(identity_pattern(out_shape.len()))),
-    ];
-    let id = build_elementwise(program, ScalarOp::Multiply, operands);
+    let id = super::broadcast_materialize(program, node, &input, &out_shape)?;
     bind_output(values, node, 0, id, out_shape);
     Ok(())
 }
@@ -576,11 +574,11 @@ fn hard_sigmoid_of(
     pointwise_constant(program, ScalarOp::Maximum, capped, 0.0, rank)
 }
 
-pub(super) fn sigmoid_of(program: &mut Vec<Op>, source: NodeId, rank: usize) -> NodeId {
-    let negated = pointwise(program, ScalarOp::Negate, source, rank);
-    let exponentiated = pointwise(program, ScalarOp::Exponential, negated, rank);
-    let denominator = pointwise_constant(program, ScalarOp::Add, exponentiated, 1.0, rank);
-    pointwise(program, ScalarOp::Reciprocal, denominator, rank)
+pub(super) fn sigmoid_of(program: &mut Vec<Op>, source: NodeId, pattern: &IndexPattern) -> NodeId {
+    let negated = pointwise_over(program, ScalarOp::Negate, source, pattern);
+    let exponentiated = pointwise_over(program, ScalarOp::Exponential, negated, pattern);
+    let denominator = pointwise_constant_over(program, ScalarOp::Add, exponentiated, 1.0, pattern);
+    pointwise_over(program, ScalarOp::Reciprocal, denominator, pattern)
 }
 
 fn absolute_of(program: &mut Vec<Op>, source: NodeId, rank: usize) -> NodeId {
@@ -715,7 +713,7 @@ pub(super) fn lower_swish(
     let input = lookup(values, node, 0)?.clone();
     let rank = real_rank(&input);
     let scaled = pointwise_constant(program, ScalarOp::Multiply, input.node, alpha, rank);
-    let gate = sigmoid_of(program, scaled, rank);
+    let gate = sigmoid_of(program, scaled, &identity_pattern(rank));
     let result = pointwise_pair(program, ScalarOp::Multiply, input.node, gate, rank);
     bind_pointwise(values, node, input, result);
     Ok(())
@@ -751,7 +749,7 @@ pub(super) fn lower_swiglu(
     }
     let rank = gate.shape.len();
     let scaled = pointwise_constant(program, ScalarOp::Multiply, gate.node, alpha, rank);
-    let sigmoid = sigmoid_of(program, scaled, rank);
+    let sigmoid = sigmoid_of(program, scaled, &identity_pattern(rank));
     let swish = pointwise_pair(program, ScalarOp::Multiply, gate.node, sigmoid, rank);
     let result = pointwise_pair(program, ScalarOp::Multiply, swish, linear.node, rank);
     bind_pointwise(values, node, gate, result);

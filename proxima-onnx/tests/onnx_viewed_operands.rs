@@ -1,0 +1,421 @@
+//! Operands that carry a `view` (a `keepdims` mean's unit axes, an
+//! `Unsqueeze`'s inserted axes) read by `Pow`, `Sub` and `Relu` lowered
+//! through [`proxima_onnx::lower::lower_graph`] and evaluated on the CPU
+//! backend. Expectations are hand-derived literals; each case has a control
+//! that alters the expected value and must fail.
+
+use std::error::Error;
+
+use proxima_onnx::lower::{Lowered, lower_graph};
+use proxima_onnx::messages::{AttributeProto, GraphProto, NodeProto, TensorProto, ValueInfoProto};
+use proxima_tensor::cpu::evaluate_named;
+use proxima_tensor::op::ConstantLiteral;
+
+const TOLERANCE: ConstantLiteral = 1e-4;
+const ALTERATION: ConstantLiteral = 1e-3;
+
+type TestResult = Result<(), Box<dyn Error>>;
+
+fn float_tensor(
+    name: &'static str,
+    dims: &[i64],
+    data: &[ConstantLiteral],
+) -> TensorProto<'static> {
+    TensorProto {
+        dims: dims.to_vec(),
+        data_type: 1,
+        float_data: data.to_vec(),
+        name,
+        ..TensorProto::default()
+    }
+}
+
+fn node(
+    op_type: &'static str,
+    input: &[&'static str],
+    output: &'static str,
+    attribute: Vec<AttributeProto<'static>>,
+) -> NodeProto<'static> {
+    NodeProto {
+        input: input.to_vec(),
+        output: vec![output],
+        op_type,
+        name: op_type,
+        attribute,
+        ..NodeProto::default()
+    }
+}
+
+fn ints_attribute(name: &'static str, values: &[i64]) -> AttributeProto<'static> {
+    AttributeProto {
+        name,
+        ints: values.to_vec(),
+        ..AttributeProto::default()
+    }
+}
+
+fn scalar_constant(output: &'static str, value: ConstantLiteral) -> NodeProto<'static> {
+    let attribute = AttributeProto {
+        name: "value",
+        t: Some(float_tensor("", &[], &[value])),
+        ..AttributeProto::default()
+    };
+    node("Constant", &[], output, vec![attribute])
+}
+
+fn mean_over(input: &'static str, output: &'static str, axes: &[i64]) -> NodeProto<'static> {
+    node(
+        "ReduceMean",
+        &[input],
+        output,
+        vec![ints_attribute("axes", axes)],
+    )
+}
+
+fn run(
+    nodes: Vec<NodeProto<'static>>,
+    initializer: Vec<TensorProto<'static>>,
+) -> Result<(Vec<ConstantLiteral>, Vec<u64>), Box<dyn Error>> {
+    let graph = GraphProto {
+        node: nodes,
+        name: "viewed_operands",
+        initializer,
+        output: vec![ValueInfoProto {
+            name: "y",
+            ..ValueInfoProto::default()
+        }],
+        ..GraphProto::default()
+    };
+    let lowered = lower_graph(&graph)?;
+    evaluate(&lowered)
+}
+
+fn evaluate(lowered: &Lowered) -> Result<(Vec<ConstantLiteral>, Vec<u64>), Box<dyn Error>> {
+    let named: Vec<(&str, &[ConstantLiteral])> = lowered
+        .initializers
+        .iter()
+        .map(|(name, data)| (name.as_str(), data.as_slice()))
+        .collect();
+    let output = lowered.graph_outputs[0].1;
+    let evaluated = evaluate_named(&lowered.program, &[], &named, &[output])?;
+    let (data, shape) = evaluated.get(output).ok_or("the graph output is absent")?;
+    Ok((data.to_vec(), shape.to_vec()))
+}
+
+fn max_abs_difference(actual: &[ConstantLiteral], expected: &[ConstantLiteral]) -> ConstantLiteral {
+    assert_eq!(actual.len(), expected.len(), "element counts differ");
+    actual
+        .iter()
+        .zip(expected)
+        .map(|(left, right)| (left - right).abs())
+        .fold(0.0, ConstantLiteral::max)
+}
+
+fn altered(expected: &[ConstantLiteral]) -> Vec<ConstantLiteral> {
+    let mut copy = expected.to_vec();
+    copy[0] += ALTERATION;
+    copy
+}
+
+fn assert_matches_and_control(
+    actual: &(Vec<ConstantLiteral>, Vec<u64>),
+    expected: &[ConstantLiteral],
+    expected_shape: &[u64],
+) {
+    assert_eq!(actual.1, expected_shape, "output shape");
+    assert!(
+        max_abs_difference(&actual.0, expected) <= TOLERANCE,
+        "{:?} != {expected:?}",
+        actual.0
+    );
+    assert!(max_abs_difference(&actual.0, &altered(expected)) > TOLERANCE);
+}
+
+fn columns() -> TensorProto<'static> {
+    float_tensor("x", &[2, 3], &[1.0, 2.0, 3.0, 3.0, 6.0, 9.0])
+}
+
+#[test]
+fn pow_of_a_keepdims_mean_squares_the_means() -> TestResult {
+    let nodes = vec![
+        scalar_constant("e", 2.0),
+        mean_over("x", "m", &[0]),
+        node("Pow", &["m", "e"], "y", vec![]),
+    ];
+
+    let actual = run(nodes, vec![columns()])?;
+
+    assert_matches_and_control(&actual, &[4.0, 16.0, 36.0], &[3]);
+    Ok(())
+}
+
+#[test]
+fn sub_of_two_keepdims_means_subtracts_columnwise() -> TestResult {
+    let nodes = vec![
+        scalar_constant("e", 2.0),
+        node("Pow", &["x", "e"], "xs", vec![]),
+        mean_over("xs", "exs", &[0]),
+        mean_over("x", "m", &[0]),
+        node("Sub", &["exs", "m"], "y", vec![]),
+    ];
+
+    let actual = run(nodes, vec![columns()])?;
+
+    assert_matches_and_control(&actual, &[3.0, 16.0, 39.0], &[3]);
+    Ok(())
+}
+
+#[test]
+fn variance_chain_matches_hand_computed_columns() -> TestResult {
+    let nodes = vec![
+        scalar_constant("e", 2.0),
+        mean_over("x", "m", &[0]),
+        node("Pow", &["x", "e"], "xs", vec![]),
+        mean_over("xs", "exs", &[0]),
+        node("Pow", &["m", "e"], "ms", vec![]),
+        node("Sub", &["exs", "ms"], "y", vec![]),
+    ];
+
+    let actual = run(nodes, vec![columns()])?;
+
+    assert_matches_and_control(&actual, &[1.0, 4.0, 9.0], &[3]);
+    Ok(())
+}
+
+#[test]
+fn relu_of_a_keepdims_mean_clamps_the_means() -> TestResult {
+    let signed = float_tensor("x", &[2, 3], &[1.0, -2.0, 3.0, 3.0, -6.0, 9.0]);
+    let nodes = vec![mean_over("x", "m", &[0]), node("Relu", &["m"], "y", vec![])];
+
+    let actual = run(nodes, vec![signed])?;
+
+    assert_matches_and_control(&actual, &[2.0, 0.0, 6.0], &[3]);
+    Ok(())
+}
+
+#[test]
+fn sub_of_keepdims_means_over_different_axes_keeps_both_views() -> TestResult {
+    let cube: Vec<ConstantLiteral> = (0..24)
+        .map(|index| (100 * (index / 12) + 10 * ((index / 4) % 3) + index % 4) as ConstantLiteral)
+        .collect();
+    let nodes = vec![
+        mean_over("x", "by_n", &[0]),
+        mean_over("x", "by_nc", &[0, 1]),
+        node("Sub", &["by_n", "by_nc"], "y", vec![]),
+    ];
+
+    let actual = run(nodes, vec![float_tensor("x", &[2, 3, 4], &cube)])?;
+
+    let mut expected = vec![-10.0; 4];
+    expected.extend([0.0; 4]);
+    expected.extend([10.0; 4]);
+    assert_matches_and_control(&actual, &expected, &[3, 4]);
+    Ok(())
+}
+
+fn constant_channel_means() -> Vec<ConstantLiteral> {
+    let bases: [ConstantLiteral; 3] = [0.5, 1.0, 2.0];
+    let scales: [ConstantLiteral; 3] = [1.0, 2.0, 3.0];
+    (0..27)
+        .map(|index| {
+            let channel = (index / 3) % 3;
+            let row = (index % 3) as ConstantLiteral;
+            bases[channel] + (row - 1.0) * scales[channel]
+        })
+        .collect()
+}
+
+#[test]
+fn expanded_mean_variance_normalization_standardizes_each_channel() -> TestResult {
+    let nodes = vec![
+        scalar_constant("exponent", 2.0),
+        scalar_constant("epsilon", 1e-9),
+        mean_over("x", "x_rm", &[0, 2, 3]),
+        node("Pow", &["x_rm", "exponent"], "ex_squared", vec![]),
+        node("Pow", &["x", "exponent"], "x_squared", vec![]),
+        mean_over("x_squared", "e_xsquared", &[0, 2, 3]),
+        node("Sub", &["e_xsquared", "ex_squared"], "variance", vec![]),
+        node("Sqrt", &["variance"], "std", vec![]),
+        node("Sub", &["x", "x_rm"], "x_variance", vec![]),
+        node("Add", &["std", "epsilon"], "processed_std", vec![]),
+        node("Div", &["x_variance", "processed_std"], "y", vec![]),
+    ];
+    let image = float_tensor("x", &[3, 3, 3, 1], &constant_channel_means());
+
+    let actual = run(nodes, vec![image])?;
+
+    let unit: ConstantLiteral = 1.224_744_9;
+    let expected: Vec<ConstantLiteral> = (0..27)
+        .map(|index| ((index % 3) as ConstantLiteral - 1.0) * unit)
+        .collect();
+    assert_matches_and_control(&actual, &expected, &[3, 3, 3, 1]);
+    Ok(())
+}
+
+fn int_attribute(name: &'static str, value: i64) -> AttributeProto<'static> {
+    AttributeProto {
+        name,
+        i: value,
+        ..AttributeProto::default()
+    }
+}
+
+fn mean_then(
+    op_type: &'static str,
+    inputs: &[&'static str],
+    attribute: Vec<AttributeProto<'static>>,
+) -> Result<(Vec<ConstantLiteral>, Vec<u64>), Box<dyn Error>> {
+    let nodes = vec![
+        mean_over("x", "m", &[0]),
+        node(op_type, inputs, "y", attribute),
+    ];
+    run(nodes, vec![columns()])
+}
+
+#[test]
+fn tanh_of_a_keepdims_mean_reads_through_the_view() -> TestResult {
+    let actual = mean_then("Tanh", &["m"], vec![])?;
+    assert_matches_and_control(&actual, &[0.964_027_6, 0.999_329_3, 0.999_987_7], &[3]);
+    Ok(())
+}
+
+#[test]
+fn sigmoid_of_a_keepdims_mean_squashes_the_means() -> TestResult {
+    let actual = mean_then("Sigmoid", &["m"], vec![])?;
+    assert_matches_and_control(&actual, &[0.880_797_1, 0.982_013_8, 0.997_527_4], &[3]);
+    Ok(())
+}
+
+#[test]
+fn reduce_sum_of_a_keepdims_mean_adds_the_means() -> TestResult {
+    let actual = mean_then("ReduceSum", &["m"], vec![ints_attribute("axes", &[1])])?;
+    assert_matches_and_control(&actual, &[12.0], &[1]);
+    Ok(())
+}
+
+#[test]
+fn reduce_mean_of_a_keepdims_mean_averages_the_means() -> TestResult {
+    let actual = mean_then("ReduceMean", &["m"], vec![ints_attribute("axes", &[1])])?;
+    assert_matches_and_control(&actual, &[4.0], &[1]);
+    Ok(())
+}
+
+#[test]
+fn softmax_of_a_keepdims_mean_normalizes_the_means() -> TestResult {
+    let actual = mean_then("Softmax", &["m"], vec![int_attribute("axis", 1)])?;
+    assert_matches_and_control(&actual, &[0.015_876_24, 0.117_310_43, 0.866_813_3], &[1, 3]);
+    Ok(())
+}
+
+#[test]
+fn log_softmax_of_a_keepdims_mean_normalizes_the_means() -> TestResult {
+    let actual = mean_then("LogSoftmax", &["m"], vec![int_attribute("axis", 1)])?;
+    assert_matches_and_control(&actual, &[-4.142_93, -2.142_93, -0.142_93], &[1, 3]);
+    Ok(())
+}
+
+#[test]
+fn transpose_of_a_keepdims_mean_swaps_its_axes() -> TestResult {
+    let actual = mean_then("Transpose", &["m"], vec![ints_attribute("perm", &[1, 0])])?;
+    assert_matches_and_control(&actual, &[2.0, 4.0, 6.0], &[3, 1]);
+    Ok(())
+}
+
+#[test]
+fn concat_of_two_keepdims_means_joins_them() -> TestResult {
+    let actual = mean_then("Concat", &["m", "m"], vec![int_attribute("axis", 1)])?;
+    assert_matches_and_control(&actual, &[2.0, 4.0, 6.0, 2.0, 4.0, 6.0], &[1, 6]);
+    Ok(())
+}
+
+fn int64_tensor(name: &'static str, values: &[i64]) -> TensorProto<'static> {
+    TensorProto {
+        dims: vec![values.len() as i64],
+        data_type: 7,
+        int64_data: values.to_vec(),
+        name,
+        ..TensorProto::default()
+    }
+}
+
+fn unsqueeze(input: &'static str, output: &'static str, axes: &[i64]) -> NodeProto<'static> {
+    node(
+        "Unsqueeze",
+        &[input],
+        output,
+        vec![ints_attribute("axes", axes)],
+    )
+}
+
+#[test]
+fn where_of_a_viewed_condition_and_a_viewed_branch_selects_per_cell() -> TestResult {
+    let nodes = vec![
+        scalar_constant("three", 3.0),
+        scalar_constant("zero", 0.0),
+        mean_over("x", "m", &[0]),
+        node("Greater", &["m", "three"], "c", vec![]),
+        mean_over("x", "r", &[1]),
+        node("Where", &["c", "r", "zero"], "y", vec![]),
+    ];
+
+    let actual = run(nodes, vec![columns()])?;
+
+    assert_matches_and_control(&actual, &[0.0, 2.0, 2.0, 0.0, 6.0, 6.0], &[2, 3]);
+    Ok(())
+}
+
+#[test]
+fn batch_normalization_of_an_unsqueezed_input_normalizes_each_channel() -> TestResult {
+    let image = float_tensor("x", &[2, 3], &[1.0, 2.0, 3.0, 4.0, 5.0, 6.0]);
+    let parameters = vec![
+        float_tensor("scale", &[3], &[1.0, 1.0, 1.0]),
+        float_tensor("bias", &[3], &[0.0, 0.0, 0.0]),
+        float_tensor("mean", &[3], &[2.5, 3.5, 4.5]),
+        float_tensor("var", &[3], &[2.25, 2.25, 2.25]),
+    ];
+    let nodes = vec![
+        unsqueeze("x", "u", &[2]),
+        node(
+            "BatchNormalization",
+            &["u", "scale", "bias", "mean", "var"],
+            "y",
+            vec![],
+        ),
+    ];
+
+    let actual = run(nodes, [vec![image], parameters].concat())?;
+
+    assert_matches_and_control(&actual, &[-1.0, -1.0, -1.0, 1.0, 1.0, 1.0], &[2, 3, 1]);
+    Ok(())
+}
+
+#[test]
+fn gather_of_an_unsqueezed_table_reads_the_viewed_data() -> TestResult {
+    let nodes = vec![
+        unsqueeze("x", "u", &[0]),
+        node("Gather", &["u", "idx"], "y", vec![int_attribute("axis", 1)]),
+    ];
+
+    let actual = run(nodes, vec![columns(), int64_tensor("idx", &[1, 0])])?;
+
+    assert_matches_and_control(&actual, &[3.0, 6.0, 9.0, 1.0, 2.0, 3.0], &[1, 2, 3]);
+    Ok(())
+}
+
+#[test]
+fn slice_of_a_keepdims_mean_keeps_the_sliced_columns() -> TestResult {
+    let nodes = vec![
+        mean_over("x", "m", &[0]),
+        node("Slice", &["m", "starts", "ends", "axes"], "y", vec![]),
+    ];
+    let bounds = vec![
+        int64_tensor("starts", &[1]),
+        int64_tensor("ends", &[3]),
+        int64_tensor("axes", &[1]),
+    ];
+
+    let actual = run(nodes, [vec![columns()], bounds].concat())?;
+
+    assert_matches_and_control(&actual, &[4.0, 6.0], &[1, 2]);
+    Ok(())
+}

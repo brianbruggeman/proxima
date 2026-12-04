@@ -1235,51 +1235,220 @@ fn operand_pattern(value: &Value, out_shape: &[u64]) -> IndexPattern {
     }
 }
 
-fn lower_binary(
-    program: &mut Vec<Op>,
-    values: &mut BTreeMap<String, Value>,
+/// One elementwise body's read of its operands at their shared PHYSICAL
+/// iteration space, the single view-aware read every pointwise arm
+/// ([`lower_binary`], [`lower_unary`], [`lower_relu`], [`lower_pow`],
+/// [`lower_sigmoid`], [`lower_where`]) goes through. `patterns` addresses
+/// each operand's real node (never the wider logical rank its
+/// [`Value::view`] or [`Value::flatten_source`] presents), `extents` is the
+/// iteration space those patterns share, and `shape`/`view`/`flatten_source`
+/// are the layout the output carries forward so whatever reads it downstream
+/// still sees the same logical axes over freshly computed data.
+struct PhysicalRead {
+    patterns: Vec<IndexPattern>,
+    extents: Vec<u64>,
+    shape: Vec<u64>,
+    view: Option<Vec<Option<u16>>>,
+    flatten_source: Option<(Vec<u64>, usize)>,
+}
+
+impl PhysicalRead {
+    fn iter_rank(&self) -> usize {
+        self.extents.len()
+    }
+
+    fn output(&self, node: NodeId) -> Value {
+        Value {
+            node,
+            shape: self.shape.clone(),
+            view: self.view.clone(),
+            flatten_source: self.flatten_source.clone(),
+        }
+    }
+}
+
+fn is_real_axis(value: &Value, out_rank: usize, axis: usize) -> bool {
+    let lead = out_rank - value.shape.len();
+    axis >= lead
+        && value
+            .view
+            .as_ref()
+            .is_none_or(|view| view[axis - lead].is_some())
+}
+
+fn physical_axis(
+    value: &Value,
+    index: usize,
+    out_shape: &[u64],
+    covered: &[usize],
+) -> Option<(u16, AxisIndex)> {
+    let lead = out_shape.len() - value.shape.len();
+    let real = match &value.view {
+        Some(view) => view[index]?,
+        None => index as u16,
+    };
+    let position = covered.iter().position(|&axis| axis == lead + index)?;
+    let broadcast = value.shape[index] == 1 && out_shape[lead + index] != 1;
+    let axis_index = if broadcast {
+        AxisIndex::default()
+    } else {
+        single_term_axis(position as u16)
+    };
+    Some((real, axis_index))
+}
+
+fn physical_axis_pattern(value: &Value, out_shape: &[u64], covered: &[usize]) -> IndexPattern {
+    let mut axes: Vec<(u16, AxisIndex)> = (0..value.shape.len())
+        .filter_map(|index| physical_axis(value, index, out_shape, covered))
+        .collect();
+    axes.sort_by_key(|(real_axis, _)| *real_axis);
+    IndexPattern {
+        iter_rank: covered.len() as u16,
+        axes: axes.into_iter().map(|(_, axis_index)| axis_index).collect(),
+    }
+}
+
+fn same_layout(left: &Value, right: &Value) -> bool {
+    left.shape == right.shape
+        && left.view == right.view
+        && left.flatten_source == right.flatten_source
+}
+
+fn require_same_layout(
     node: &NodeProto<'_>,
-    body: ScalarOp,
+    operands: &[&Value],
+    flattened: &Value,
 ) -> Result<(), LowerError> {
-    let lhs = lookup(values, node, 0)?.clone();
-    let rhs = lookup(values, node, 1)?.clone();
-    let value = binary_value(program, node, body, &lhs, &rhs)?;
+    let mismatched = operands
+        .iter()
+        .find(|value| !value.shape.is_empty() && !same_layout(value, flattened));
+    let Some(other) = mismatched else {
+        return Ok(());
+    };
+    Err(unsupported(
+        node,
+        format!(
+            "an operand of shape {:?} cannot be read beside a flattened operand of shape {:?}: the merged axes have no affine read",
+            other.shape, flattened.shape
+        ),
+    ))
+}
+
+fn flattened_patterns(operands: &[&Value], rank: usize) -> Vec<IndexPattern> {
+    let pattern_of = |value: &&Value| {
+        if value.shape.is_empty() {
+            scalar_broadcast_pattern(rank)
+        } else {
+            identity_pattern(rank)
+        }
+    };
+    operands.iter().map(pattern_of).collect()
+}
+
+fn flattened_read(
+    node: &NodeProto<'_>,
+    operands: &[&Value],
+    flattened: &Value,
+    real_shape: &[u64],
+) -> Result<PhysicalRead, LowerError> {
+    require_same_layout(node, operands, flattened)?;
+    Ok(PhysicalRead {
+        patterns: flattened_patterns(operands, real_shape.len()),
+        extents: real_shape.to_vec(),
+        shape: flattened.shape.clone(),
+        view: None,
+        flatten_source: flattened.flatten_source.clone(),
+    })
+}
+
+fn unsupported(node: &NodeProto<'_>, reason: String) -> LowerError {
+    LowerError::UnsupportedShape {
+        name: node.name.to_string(),
+        op_type: node.op_type.to_string(),
+        reason,
+    }
+}
+
+fn layout_view(covered: &[usize], out_rank: usize) -> Option<Vec<Option<u16>>> {
+    (covered.len() != out_rank).then(|| {
+        (0..out_rank)
+            .map(|axis| {
+                covered
+                    .iter()
+                    .position(|&kept| kept == axis)
+                    .map(|at| at as u16)
+            })
+            .collect()
+    })
+}
+
+fn covered_axes(shaped: &[&Value], out_rank: usize) -> Vec<usize> {
+    (0..out_rank)
+        .filter(|&axis| {
+            shaped
+                .iter()
+                .any(|value| is_real_axis(value, out_rank, axis))
+        })
+        .collect()
+}
+
+fn joined_shape(node: &NodeProto<'_>, shaped: &[&Value]) -> Result<Vec<u64>, LowerError> {
+    shaped.iter().try_fold(Vec::new(), |shape, value| {
+        broadcast_shapes(node, &shape, &value.shape)
+    })
+}
+
+fn union_read(
+    node: &NodeProto<'_>,
+    operands: &[&Value],
+    shaped: &[&Value],
+) -> Result<PhysicalRead, LowerError> {
+    let out_shape = joined_shape(node, shaped)?;
+    let covered = covered_axes(shaped, out_shape.len());
+    let patterns = operands
+        .iter()
+        .map(|value| physical_axis_pattern(value, &out_shape, &covered))
+        .collect();
+    Ok(PhysicalRead {
+        patterns,
+        extents: covered.iter().map(|&axis| out_shape[axis]).collect(),
+        view: layout_view(&covered, out_shape.len()),
+        shape: out_shape,
+        flatten_source: None,
+    })
+}
+
+/// The shared read: iterates only the logical axes at least one operand
+/// holds as a REAL axis (an unviewed operand holds all of its own), so a
+/// virtual size-1 axis (an `Unsqueeze`-inserted or `keepdims` unit axis) is
+/// never an unconstrained iteration axis. Operands of differing views are
+/// addressed at the union of their real axes; a flattened operand beside a
+/// differently laid-out one is refused naming both shapes.
+fn physical_read(node: &NodeProto<'_>, operands: &[&Value]) -> Result<PhysicalRead, LowerError> {
+    let shaped: Vec<&Value> = operands
+        .iter()
+        .copied()
+        .filter(|value| !value.shape.is_empty())
+        .collect();
+    let flattened = shaped.iter().find_map(|value| {
+        value
+            .flatten_source
+            .as_ref()
+            .map(|(real, _)| (*value, real))
+    });
+    match flattened {
+        Some((value, real_shape)) => flattened_read(node, operands, value, real_shape),
+        None => union_read(node, operands, &shaped),
+    }
+}
+
+fn bind_layout(values: &mut BTreeMap<String, Value>, node: &NodeProto<'_>, value: Value) {
     if let Some(output_name) = node.output.first() {
         values.insert((*output_name).to_string(), value);
     }
-    Ok(())
-}
-/// One numpy-broadcast step of `body` over two operands, the pair
-/// [`lower_binary`] binds and the variadic fold ([`extra::lower_variadic`])
-/// repeats per operand.
-fn binary_value(
-    program: &mut Vec<Op>,
-    node: &NodeProto<'_>,
-    body: ScalarOp,
-    lhs: &Value,
-    rhs: &Value,
-) -> Result<Value, LowerError> {
-    if let Some(value) = scalar_sibling_value(program, body, lhs, rhs) {
-        return Ok(value);
-    }
-    let shape = broadcast_shapes(node, &lhs.shape, &rhs.shape)?;
-    Ok(pair_value(program, body, lhs, rhs, shape))
 }
 
-/// `body` over `lhs` and `rhs`, each read through [`operand_pattern`]
-/// against the broadcast `shape`.
-fn pair_value(
-    program: &mut Vec<Op>,
-    body: ScalarOp,
-    lhs: &Value,
-    rhs: &Value,
-    shape: Vec<u64>,
-) -> Value {
-    let operands = alloc::vec![
-        (lhs.node, IndexMap::Affine(operand_pattern(lhs, &shape))),
-        (rhs.node, IndexMap::Affine(operand_pattern(rhs, &shape))),
-    ];
-    let node = build_elementwise(program, body, operands);
+fn plain_value(node: NodeId, shape: Vec<u64>) -> Value {
     Value {
         node,
         shape,
@@ -1288,91 +1457,112 @@ fn pair_value(
     }
 }
 
-/// A genuine scalar (rank-0) sibling never contributes real axis data,
-/// so when the OTHER operand carries a `Value::view` with a virtual
-/// (Unsqueeze-inserted) axis and nothing else in this expression pins
-/// it, the ordinary broadcast/`operand_pattern` composition leaves
-/// that axis unresolved (`shape::infer` names it
-/// `TensorError::UnconstrainedDim`) -- BERT's own extended-attention-mask
-/// `Sub(1, mask)` / `Mul(mask, -10000)` steps are exactly this shape
-/// (the mask does not rejoin a full-rank sibling until the later
-/// `Add(scores, extended_mask)`, where `operand_pattern`'s ordinary path
-/// works exactly like [`lower_batchnorm`]'s channel broadcast). Operating
-/// at the viewed operand's REAL rank and passing its view straight
-/// through (see [`lower_cast`]'s own doc for the same single-operand
-/// constraint) sidesteps the unresolved axis entirely -- a scalar
-/// broadcasts identically regardless of rank, so this is exact, not an
-/// approximation. `None` when neither operand is that scalar-beside-view pair.
-fn scalar_sibling_value(
+/// One elementwise `body` over `inputs`, read through [`physical_read`] and
+/// bound with the layout it forwards.
+fn lower_pointwise(
     program: &mut Vec<Op>,
+    values: &mut BTreeMap<String, Value>,
+    node: &NodeProto<'_>,
     body: ScalarOp,
-    lhs: &Value,
-    rhs: &Value,
-) -> Option<Value> {
-    if rhs.shape.is_empty() && lhs.view.is_some() {
-        return Some(lower_binary_scalar_preserving_view(
-            program, body, lhs, rhs.node, false,
-        ));
-    }
-    if lhs.shape.is_empty() && rhs.view.is_some() {
-        return Some(lower_binary_scalar_preserving_view(
-            program, body, rhs, lhs.node, true,
-        ));
-    }
-    None
+    inputs: &[&Value],
+) -> Result<(), LowerError> {
+    let read = physical_read(node, inputs)?;
+    let operands = inputs
+        .iter()
+        .zip(&read.patterns)
+        .map(|(value, pattern)| (value.node, IndexMap::Affine(pattern.clone())))
+        .collect();
+    let id = build_elementwise(program, body, operands);
+    bind_layout(values, node, read.output(id));
+    Ok(())
 }
 
-/// The scalar-sibling, view-preserving path [`lower_binary`]'s own doc
-/// names: `viewed` is read at its REAL rank only (never the wider logical
-/// rank its `Value::view` presents), `scalar_node` broadcasts against that
-/// same real rank via [`scalar_broadcast_pattern`], and the result carries
-/// `viewed`'s exact `shape`/`view` forward onto the new physical node --
-/// whatever reads this output downstream still sees the identical virtual
-/// axes, just over freshly computed data.
-fn lower_binary_scalar_preserving_view(
+/// The one broadcast-materialize: `value` read through [`operand_pattern`]
+/// at `out_shape`, multiplied by an all-ones constant of `out_shape`. A lone
+/// broadcast or viewed operand leaves its widened axes with nothing pinning
+/// their extent (`shape::infer` rejects it), and the constant supplies them;
+/// `x * 1` is bit-exact and the shared bind's `eliminate_identity_multiply`
+/// removes it. Both the constant and the `Multiply` take the operand's dtype.
+/// [`extra::lower_expand`], [`materialize_view`] and a zero-power `Pow` call it.
+fn ones_of_shape(program: &mut Vec<Op>, dtype: DType, extents: &[u64]) -> NodeId {
+    let shape = extents
+        .iter()
+        .map(|&extent| Extent::Static(extent as u32))
+        .collect();
+    let constant = Op::Constant {
+        dtype,
+        shape,
+        value: 1.0,
+    };
+    append(program, constant)
+}
+
+fn broadcast_materialize(
     program: &mut Vec<Op>,
-    body: ScalarOp,
-    viewed: &Value,
-    scalar_node: NodeId,
-    scalar_is_lhs: bool,
-) -> Value {
-    let real_rank = match &viewed.view {
-        Some(view) => view.iter().filter(|axis| axis.is_some()).count(),
-        None => viewed.shape.len(),
+    node: &NodeProto<'_>,
+    value: &Value,
+    out_shape: &[u64],
+) -> Result<NodeId, LowerError> {
+    let dtype = dtype_or_error(program, value.node, node)?;
+    let ones = ones_of_shape(program, dtype, out_shape);
+    let read = IndexMap::Affine(operand_pattern(value, out_shape));
+    let pin = IndexMap::Affine(identity_pattern(out_shape.len()));
+    let operands = alloc::vec![(value.node, read), (ones, pin)];
+    let id = build_elementwise_dtype(program, dtype, ScalarOp::Multiply, operands);
+    Ok(id)
+}
+
+fn refuse_flattened(node: &NodeProto<'_>, value: &Value) -> Result<(), LowerError> {
+    let Some((real_shape, _)) = &value.flatten_source else {
+        return Ok(());
     };
-    let pattern = identity_pattern(real_rank);
-    let operands = if scalar_is_lhs {
-        alloc::vec![
-            (
-                scalar_node,
-                IndexMap::Affine(scalar_broadcast_pattern(real_rank))
-            ),
-            (viewed.node, IndexMap::Affine(pattern))
-        ]
-    } else {
-        alloc::vec![
-            (viewed.node, IndexMap::Affine(pattern)),
-            (
-                scalar_node,
-                IndexMap::Affine(scalar_broadcast_pattern(real_rank))
-            )
-        ]
-    };
-    let id = build_elementwise(program, body, operands);
-    Value {
-        node: id,
-        shape: viewed.shape.clone(),
-        view: viewed.view.clone(),
-        flatten_source: None,
+    Err(unsupported(
+        node,
+        format!(
+            "a flattened operand of shape {:?} (real shape {real_shape:?}) cannot be read at its logical rank: the merged axes have no affine read",
+            value.shape
+        ),
+    ))
+}
+
+/// A structural arm's read of a viewed operand: the value's own node when it
+/// has no view, otherwise [`broadcast_materialize`] at its logical shape, so
+/// the arm sees a physical node at the logical rank it patterns against.
+fn materialize_view(
+    program: &mut Vec<Op>,
+    node: &NodeProto<'_>,
+    value: &Value,
+) -> Result<Value, LowerError> {
+    refuse_flattened(node, value)?;
+    if value.view.is_none() {
+        return Ok(value.clone());
     }
+    let id = broadcast_materialize(program, node, value, &value.shape)?;
+    Ok(plain_value(id, value.shape.clone()))
+}
+
+fn lookup_materialized(
+    program: &mut Vec<Op>,
+    values: &BTreeMap<String, Value>,
+    node: &NodeProto<'_>,
+    index: usize,
+) -> Result<Value, LowerError> {
+    materialize_view(program, node, lookup(values, node, index)?)
+}
+
+fn lower_binary(
+    program: &mut Vec<Op>,
+    values: &mut BTreeMap<String, Value>,
+    node: &NodeProto<'_>,
+    body: ScalarOp,
+) -> Result<(), LowerError> {
+    let lhs = lookup(values, node, 0)?.clone();
+    let rhs = lookup(values, node, 1)?.clone();
+    lower_pointwise(program, values, node, body, &[&lhs, &rhs])
 }
 
 /// Every plain single-operand `ScalarOp` (`Tanh`/`Exp`/`Log`/`Sqrt`/`Neg`/
-/// `Reciprocal`/`Identity`/`Erf`). A single-operand `Elementwise` has no
-/// sibling to pin a *virtual* (`Value::view`) axis's extent (see
-/// [`lower_cast`]'s own doc, the same constraint), so this reads `input` at
-/// its REAL rank and passes `shape`/`view` straight through onto the new
-/// output rather than `identity_pattern` against the full logical rank.
+/// `Reciprocal`/`Identity`/`Erf`), read through [`physical_read`].
 fn lower_unary(
     program: &mut Vec<Op>,
     values: &mut BTreeMap<String, Value>,
@@ -1380,28 +1570,7 @@ fn lower_unary(
     body: ScalarOp,
 ) -> Result<(), LowerError> {
     let input = lookup(values, node, 0)?.clone();
-    let real_rank = match &input.view {
-        Some(view) => view.iter().filter(|axis| axis.is_some()).count(),
-        None => input.shape.len(),
-    };
-    let pattern = identity_pattern(real_rank);
-    let id = build_elementwise(
-        program,
-        body,
-        alloc::vec![(input.node, IndexMap::Affine(pattern))],
-    );
-    if let Some(output_name) = node.output.first() {
-        values.insert(
-            (*output_name).to_string(),
-            Value {
-                node: id,
-                shape: input.shape,
-                view: input.view,
-                flatten_source: None,
-            },
-        );
-    }
-    Ok(())
+    lower_pointwise(program, values, node, body, &[&input])
 }
 
 /// `Relu(x) = max(x, 0)` -- one [`ScalarOp::Maximum`] against a rank-0
@@ -1413,15 +1582,8 @@ fn lower_relu(
     node: &NodeProto<'_>,
 ) -> Result<(), LowerError> {
     let input = lookup(values, node, 0)?.clone();
-    let rank = input.shape.len();
-    let zero = constant_scalar(program, 0.0);
-    let operands = alloc::vec![
-        (input.node, IndexMap::Affine(identity_pattern(rank))),
-        (zero, IndexMap::Affine(scalar_broadcast_pattern(rank))),
-    ];
-    let id = build_elementwise(program, ScalarOp::Maximum, operands);
-    bind_output(values, node, 0, id, input.shape);
-    Ok(())
+    let zero = plain_value(constant_scalar(program, 0.0), Vec::new());
+    lower_pointwise(program, values, node, ScalarOp::Maximum, &[&input, &zero])
 }
 
 /// `BatchNormalization` (inference mode, `training_mode=0` -- the only mode
@@ -1450,11 +1612,11 @@ fn lower_batchnorm(
                 .to_string(),
         });
     }
-    let input = lookup(values, node, 0)?.clone();
-    let scale = lookup(values, node, 1)?.clone();
-    let bias = lookup(values, node, 2)?.clone();
-    let mean = lookup(values, node, 3)?.clone();
-    let var = lookup(values, node, 4)?.clone();
+    let input = lookup_materialized(program, values, node, 0)?;
+    let scale = lookup_materialized(program, values, node, 1)?;
+    let bias = lookup_materialized(program, values, node, 2)?;
+    let mean = lookup_materialized(program, values, node, 3)?;
+    let var = lookup_materialized(program, values, node, 4)?;
     let rank = input.shape.len();
     if rank < 2 {
         return Err(LowerError::UnsupportedShape {
@@ -1544,9 +1706,9 @@ fn lower_sigmoid(
     node: &NodeProto<'_>,
 ) -> Result<(), LowerError> {
     let input = lookup(values, node, 0)?.clone();
-    let rank = input.shape.len();
-    let id = extra::sigmoid_of(program, input.node, rank);
-    bind_output(values, node, 0, id, input.shape);
+    let read = physical_read(node, &[&input])?;
+    let id = extra::sigmoid_of(program, input.node, &read.patterns[0]);
+    bind_layout(values, node, read.output(id));
     Ok(())
 }
 
@@ -2147,7 +2309,7 @@ fn lower_softmax(
     values: &mut BTreeMap<String, Value>,
     node: &NodeProto<'_>,
 ) -> Result<(), LowerError> {
-    let input = lookup(values, node, 0)?.clone();
+    let input = lookup_materialized(program, values, node, 0)?;
     let rank = input.shape.len();
     if rank == 0 {
         return Err(LowerError::UnsupportedShape {
@@ -2227,7 +2389,7 @@ fn lower_logsoftmax(
     values: &mut BTreeMap<String, Value>,
     node: &NodeProto<'_>,
 ) -> Result<(), LowerError> {
-    let input = lookup(values, node, 0)?.clone();
+    let input = lookup_materialized(program, values, node, 0)?;
     let rank = input.shape.len();
     if rank == 0 {
         return Err(LowerError::UnsupportedShape {
@@ -2309,7 +2471,7 @@ fn lower_transpose(
     values: &mut BTreeMap<String, Value>,
     node: &NodeProto<'_>,
 ) -> Result<(), LowerError> {
-    let input = lookup(values, node, 0)?.clone();
+    let input = lookup_materialized(program, values, node, 0)?;
     let rank = input.shape.len();
     let perm: Vec<u16> = match find_attr(node, "perm") {
         Some(attribute) if !attribute.ints.is_empty() => {
@@ -2475,8 +2637,8 @@ fn lower_gather(
         return Ok(());
     }
 
-    let data = lookup(values, node, 0)?.clone();
-    let indices = lookup(values, node, 1)?.clone();
+    let data = lookup_materialized(program, values, node, 0)?;
+    let indices = lookup_materialized(program, values, node, 1)?;
     if data.shape.is_empty() {
         return Err(LowerError::UnsupportedShape {
             name: node.name.to_string(),
@@ -2829,28 +2991,13 @@ fn lower_where(
     let cond = lookup(values, node, 0)?.clone();
     let lhs = lookup(values, node, 1)?.clone();
     let rhs = lookup(values, node, 2)?.clone();
-    let out_shape = broadcast_shapes(
+    lower_pointwise(
+        program,
+        values,
         node,
-        &broadcast_shapes(node, &cond.shape, &lhs.shape)?,
-        &rhs.shape,
-    )?;
-    let operands = alloc::vec![
-        (
-            cond.node,
-            IndexMap::Affine(operand_pattern(&cond, &out_shape))
-        ),
-        (
-            lhs.node,
-            IndexMap::Affine(operand_pattern(&lhs, &out_shape))
-        ),
-        (
-            rhs.node,
-            IndexMap::Affine(operand_pattern(&rhs, &out_shape))
-        ),
-    ];
-    let id = build_elementwise(program, ScalarOp::Select, operands);
-    bind_output(values, node, 0, id, out_shape);
-    Ok(())
+        ScalarOp::Select,
+        &[&cond, &lhs, &rhs],
+    )
 }
 
 /// An ONNX optional input: `node.input[index]` is either absent (the list
@@ -3365,7 +3512,7 @@ fn lower_reduce(
     body: ScalarOp,
     init: ReduceInit,
 ) -> Result<(), LowerError> {
-    let input = lookup(values, node, 0)?.clone();
+    let input = lookup_materialized(program, values, node, 0)?;
     let rank = input.shape.len();
     let keepdims = attr_int(node, "keepdims").unwrap_or(0);
     if keepdims != 0 {
@@ -3415,7 +3562,7 @@ fn lower_reduce_mean(
     fold: &FoldState,
     node: &NodeProto<'_>,
 ) -> Result<(), LowerError> {
-    let input = lookup(values, node, 0)?.clone();
+    let input = lookup_materialized(program, values, node, 0)?;
     let rank = input.shape.len();
     let keepdims = attr_int(node, "keepdims").unwrap_or(1);
     let mut axes: Vec<usize> = extra::reduce_axes(node, fold)?.iter().map(|&value| if value < 0 { value + rank as i64 } else { value } as usize).collect();
@@ -3510,7 +3657,34 @@ fn lower_pow(
     node: &NodeProto<'_>,
 ) -> Result<(), LowerError> {
     let base = lookup(values, node, 0)?.clone();
-    let exponent_name = node
+    let exponent = pow_exponent(fold, node)?;
+    let read = physical_read(node, &[&base])?;
+    let id = pow_node(program, node, &read, base.node, exponent)?;
+    bind_layout(values, node, read.output(id));
+    Ok(())
+}
+
+// `as i64` round-trips every literal in `0..=64` exactly; `fract` is
+// std-only and this tier is `no_std + alloc`
+fn pow_node(
+    program: &mut Vec<Op>,
+    node: &NodeProto<'_>,
+    read: &PhysicalRead,
+    base: NodeId,
+    exponent: ConstantLiteral,
+) -> Result<NodeId, LowerError> {
+    if exponent == 0.5 {
+        let operands = alloc::vec![(base, IndexMap::Affine(read.patterns[0].clone()))];
+        Ok(build_elementwise(program, ScalarOp::SquareRoot, operands))
+    } else if exponent == (exponent as i64) as ConstantLiteral && (0.0..=64.0).contains(&exponent) {
+        integer_power(program, node, read, base, exponent as u32)
+    } else {
+        Ok(exp_of_scaled_log(program, read, base, exponent))
+    }
+}
+
+fn pow_exponent(fold: &FoldState, node: &NodeProto<'_>) -> Result<ConstantLiteral, LowerError> {
+    let name = node
         .input
         .get(1)
         .copied()
@@ -3519,81 +3693,66 @@ fn lower_pow(
             op_type: node.op_type.to_string(),
             index: 1,
         })?;
-    let exponent =
-        constant_scalar_value(exponent_name, &fold.initializer_data, &fold.constant_values)
-            .ok_or_else(|| LowerError::UnsupportedShape {
-                name: node.name.to_string(),
-                op_type: node.op_type.to_string(),
-                reason: "Pow lowering requires a lower-time-constant exponent".to_string(),
-            })?;
-    let rank = base.shape.len();
-    let pattern = identity_pattern(rank);
+    constant_scalar_value(name, &fold.initializer_data, &fold.constant_values).ok_or_else(|| {
+        unsupported(
+            node,
+            "Pow lowering requires a lower-time-constant exponent".to_string(),
+        )
+    })
+}
 
-    let id = if exponent == 0.5 {
-        build_elementwise(
-            program,
-            ScalarOp::SquareRoot,
-            alloc::vec![(base.node, IndexMap::Affine(pattern))],
-        )
-    } else if exponent == (exponent as i64) as f32 && (0.0..=64.0).contains(&exponent) {
-        // `exponent == (exponent as i64) as f32` (not `f32::fract`, a
-        // `std`-only intrinsic this `no_std + alloc` tier does not have)
-        // -- an `as i64` truncation round-trips exactly for every f32
-        // value this bound (`0..=64`) can hold.
-        let count = exponent as u32;
-        if count == 0 {
-            append(
-                program,
-                Op::Constant {
-                    dtype: DType::FLOAT32,
-                    shape: base
-                        .shape
-                        .iter()
-                        .map(|&extent| Extent::Static(extent as u32))
-                        .collect(),
-                    value: 1.0,
-                },
-            )
-        } else {
-            let mut accumulator = base.node;
-            for _ in 1..count {
-                accumulator = build_elementwise(
-                    program,
-                    ScalarOp::Multiply,
-                    alloc::vec![
-                        (accumulator, IndexMap::Affine(pattern.clone())),
-                        (base.node, IndexMap::Affine(pattern.clone()))
-                    ],
-                );
-            }
-            accumulator
-        }
-    } else {
-        let logarithm = build_elementwise(
-            program,
-            ScalarOp::Logarithm,
-            alloc::vec![(base.node, IndexMap::Affine(pattern.clone()))],
-        );
-        let exponent_node = constant_scalar(program, exponent);
-        let scaled = build_elementwise(
-            program,
-            ScalarOp::Multiply,
-            alloc::vec![
-                (logarithm, IndexMap::Affine(pattern.clone())),
-                (
-                    exponent_node,
-                    IndexMap::Affine(scalar_broadcast_pattern(rank))
-                )
-            ],
-        );
-        build_elementwise(
-            program,
-            ScalarOp::Exponential,
-            alloc::vec![(scaled, IndexMap::Affine(pattern))],
-        )
-    };
-    bind_output(values, node, 0, id, base.shape);
-    Ok(())
+/// `base^count` as `count - 1` multiplies over the physical read; a zero
+/// count is [`broadcast_materialize`] of a scalar one over the physical extents.
+fn integer_power(
+    program: &mut Vec<Op>,
+    node: &NodeProto<'_>,
+    read: &PhysicalRead,
+    base: NodeId,
+    count: u32,
+) -> Result<NodeId, LowerError> {
+    if count == 0 {
+        let one = plain_value(constant_scalar(program, 1.0), Vec::new());
+        return broadcast_materialize(program, node, &one, &read.extents);
+    }
+    let pattern = read.patterns[0].clone();
+    Ok((1..count).fold(base, |accumulator, _| {
+        let operands = alloc::vec![
+            (accumulator, IndexMap::Affine(pattern.clone())),
+            (base, IndexMap::Affine(pattern.clone()))
+        ];
+        build_elementwise(program, ScalarOp::Multiply, operands)
+    }))
+}
+
+/// `exp(exponent * ln(base))`, valid for a strictly positive `base` only.
+fn exp_of_scaled_log(
+    program: &mut Vec<Op>,
+    read: &PhysicalRead,
+    base: NodeId,
+    exponent: ConstantLiteral,
+) -> NodeId {
+    let pattern = read.patterns[0].clone();
+    let logarithm = build_elementwise(
+        program,
+        ScalarOp::Logarithm,
+        alloc::vec![(base, IndexMap::Affine(pattern.clone()))],
+    );
+    let scaled = scale_by(program, read, logarithm, exponent);
+    let operands = alloc::vec![(scaled, IndexMap::Affine(pattern))];
+    build_elementwise(program, ScalarOp::Exponential, operands)
+}
+
+fn scale_by(
+    program: &mut Vec<Op>,
+    read: &PhysicalRead,
+    source: NodeId,
+    factor: ConstantLiteral,
+) -> NodeId {
+    let factor_node = constant_scalar(program, factor);
+    let scalar = IndexMap::Affine(scalar_broadcast_pattern(read.iter_rank()));
+    let pattern = IndexMap::Affine(read.patterns[0].clone());
+    let operands = alloc::vec![(source, pattern), (factor_node, scalar)];
+    build_elementwise(program, ScalarOp::Multiply, operands)
 }
 
 /// `Cast(to)`: every backend this crate's evaluator ships carries every
@@ -3859,7 +4018,7 @@ fn lower_slice(
         return Ok(());
     }
 
-    let data = lookup(values, node, 0)?.clone();
+    let data = lookup_materialized(program, values, node, 0)?;
     let rank = data.shape.len();
 
     let resolve = |index: usize, what: &str| -> Result<Vec<f32>, LowerError> {
@@ -4274,7 +4433,7 @@ fn lower_concat(
         }
         return Ok(());
     }
-    let first = lookup(values, node, 0)?.clone();
+    let first = lookup_materialized(program, values, node, 0)?;
     let rank = first.shape.len();
     let axis = attr_int(node, "axis").ok_or_else(|| LowerError::UnsupportedShape {
         name: node.name.to_string(),
@@ -4293,7 +4452,7 @@ fn lower_concat(
 
     let mut accumulator = first;
     for index in 1..node.input.len() {
-        let next = lookup(values, node, index)?.clone();
+        let next = lookup_materialized(program, values, node, index)?;
         accumulator = concat_pair(program, node, &accumulator, &next, axis)?;
     }
     bind_output(values, node, 0, accumulator.node, accumulator.shape);
@@ -11000,7 +11159,7 @@ mod tests {
         // the two virtual axes only exist in this pass's own `Value`
         // bookkeeping (`Value::view`'s own doc), invisible outside a
         // consumer that composes through it (e.g. a broadcast `Add`, the
-        // shape [`lower_binary_scalar_preserving_view`]'s own doc covers).
+        // shape [`physical_read`] covers).
         // The regression this test is for is the VALUES, not the reported
         // shape: `identity_pattern` against the full logical rank used to
         // read past this node's real rank entirely.
