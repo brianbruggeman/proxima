@@ -1308,54 +1308,115 @@ fn physical_axis_pattern(value: &Value, out_shape: &[u64], covered: &[usize]) ->
     }
 }
 
-fn same_layout(left: &Value, right: &Value) -> bool {
-    left.shape == right.shape
-        && left.view == right.view
-        && left.flatten_source == right.flatten_source
+fn flat_source(value: &Value) -> Option<(&[u64], usize)> {
+    let (real_shape, split) = value.flatten_source.as_ref()?;
+    Some((real_shape.as_slice(), *split))
 }
 
-fn require_same_layout(
+fn require_same_source(
     node: &NodeProto<'_>,
     operands: &[&Value],
     flattened: &Value,
 ) -> Result<(), LowerError> {
-    let mismatched = operands
-        .iter()
-        .find(|value| !value.shape.is_empty() && !same_layout(value, flattened));
+    let mismatched = operands.iter().find(|value| {
+        value.flatten_source.is_some() && value.flatten_source != flattened.flatten_source
+    });
     let Some(other) = mismatched else {
         return Ok(());
     };
     Err(unsupported(
         node,
         format!(
-            "an operand of shape {:?} cannot be read beside a flattened operand of shape {:?}: the merged axes have no affine read",
+            "flattened operands of shape {:?} and {:?} merge different real axes: no affine read covers both",
             other.shape, flattened.shape
         ),
     ))
 }
 
-fn flattened_patterns(operands: &[&Value], rank: usize) -> Vec<IndexPattern> {
-    let pattern_of = |value: &&Value| {
-        if value.shape.is_empty() {
-            scalar_broadcast_pattern(rank)
-        } else {
-            identity_pattern(rank)
-        }
+fn group_axis_index(real_shape: &[u64], group: core::ops::Range<usize>) -> AxisIndex {
+    let axes: Vec<u16> = group.clone().map(|axis| axis as u16).collect();
+    if axes.is_empty() {
+        return AxisIndex::default();
+    }
+    flat_axis_index(&real_shape[group], &axes)
+}
+
+fn flat_group(out_axis: usize, split: usize, rank: usize) -> core::ops::Range<usize> {
+    if out_axis == 0 { 0..split } else { split..rank }
+}
+
+fn flat_axis(
+    value: &Value,
+    out_shape: &[u64],
+    index: usize,
+    source: (&[u64], usize),
+) -> Option<(u16, AxisIndex)> {
+    let (real_shape, split) = source;
+    let real = match &value.view {
+        Some(view) => view[index]?,
+        None => index as u16,
     };
-    operands.iter().map(pattern_of).collect()
+    let out_axis = out_shape.len() - value.shape.len() + index;
+    if value.shape[index] == 1 && out_shape[out_axis] != 1 {
+        return Some((real, AxisIndex::default()));
+    }
+    let group = flat_group(out_axis, split, real_shape.len());
+    Some((real, group_axis_index(real_shape, group)))
+}
+
+fn flat_operand_pattern(
+    value: &Value,
+    out_shape: &[u64],
+    flattened: &Value,
+    source: (&[u64], usize),
+) -> IndexPattern {
+    let rank = source.0.len();
+    if value.shape.is_empty() {
+        return scalar_broadcast_pattern(rank);
+    }
+    if value.flatten_source == flattened.flatten_source {
+        return identity_pattern(rank);
+    }
+    let mut axes: Vec<(u16, AxisIndex)> = (0..value.shape.len())
+        .filter_map(|index| flat_axis(value, out_shape, index, source))
+        .collect();
+    axes.sort_by_key(|(real_axis, _)| *real_axis);
+    IndexPattern {
+        iter_rank: rank as u16,
+        axes: axes.into_iter().map(|(_, axis_index)| axis_index).collect(),
+    }
 }
 
 fn flattened_read(
     node: &NodeProto<'_>,
     operands: &[&Value],
     flattened: &Value,
-    real_shape: &[u64],
+    source: (&[u64], usize),
 ) -> Result<PhysicalRead, LowerError> {
-    require_same_layout(node, operands, flattened)?;
+    require_same_source(node, operands, flattened)?;
+    let shaped: Vec<&Value> = operands
+        .iter()
+        .copied()
+        .filter(|value| !value.shape.is_empty())
+        .collect();
+    let out_shape = joined_shape(node, &shaped)?;
+    if out_shape != flattened.shape {
+        return Err(unsupported(
+            node,
+            format!(
+                "operands broadcast to {out_shape:?}, not the flattened operand's shape {:?}: the merged axes have no affine read",
+                flattened.shape
+            ),
+        ));
+    }
+    let patterns = operands
+        .iter()
+        .map(|value| flat_operand_pattern(value, &out_shape, flattened, source))
+        .collect();
     Ok(PhysicalRead {
-        patterns: flattened_patterns(operands, real_shape.len()),
-        extents: real_shape.to_vec(),
-        shape: flattened.shape.clone(),
+        patterns,
+        extents: source.0.to_vec(),
+        shape: out_shape,
         view: None,
         flatten_source: flattened.flatten_source.clone(),
     })
@@ -1430,14 +1491,11 @@ fn physical_read(node: &NodeProto<'_>, operands: &[&Value]) -> Result<PhysicalRe
         .copied()
         .filter(|value| !value.shape.is_empty())
         .collect();
-    let flattened = shaped.iter().find_map(|value| {
-        value
-            .flatten_source
-            .as_ref()
-            .map(|(real, _)| (*value, real))
-    });
+    let flattened = shaped
+        .iter()
+        .find_map(|value| Some((*value, flat_source(value)?)));
     match flattened {
-        Some((value, real_shape)) => flattened_read(node, operands, value, real_shape),
+        Some((value, source)) => flattened_read(node, operands, value, source),
         None => union_read(node, operands, &shaped),
     }
 }
@@ -2461,6 +2519,64 @@ fn lower_logsoftmax(
     Ok(())
 }
 
+fn transpose_perm(node: &NodeProto<'_>, rank: usize) -> Vec<u16> {
+    match find_attr(node, "perm") {
+        Some(attribute) if !attribute.ints.is_empty() => {
+            attribute.ints.iter().map(|&value| value as u16).collect()
+        }
+        _ => (0..rank as u16).rev().collect(),
+    }
+}
+
+/// A two-axis merged value transposed swaps its two real-axis groups, so the
+/// output is again a merged value over the swapped real shape and each real
+/// axis is read from the iteration axis that holds it after the swap.
+fn transpose_flattened(
+    program: &mut Vec<Op>,
+    values: &mut BTreeMap<String, Value>,
+    node: &NodeProto<'_>,
+    input: &Value,
+    perm: &[u16],
+) -> Result<(), LowerError> {
+    let (real_shape, split) = input.flatten_source.clone().unwrap_or_default();
+    if perm != [1, 0] {
+        return Err(unsupported(
+            node,
+            format!(
+                "perm {perm:?} of a flattened operand of shape {:?} (real shape {real_shape:?}) has no affine read",
+                input.shape
+            ),
+        ));
+    }
+    let rank = real_shape.len();
+    let swapped: Vec<u64> = [&real_shape[split..], &real_shape[..split]].concat();
+    let order: Vec<u16> = (split..rank)
+        .chain(0..split)
+        .map(|axis| axis as u16)
+        .collect();
+    let mut inverse = alloc::vec![0u16; rank];
+    for (position, &source) in order.iter().enumerate() {
+        inverse[source as usize] = position as u16;
+    }
+    let dtype = dtype_or_error(program, input.node, node)?;
+    let read = IndexMap::Affine(projection(rank as u16, &inverse));
+    let id = build_elementwise_dtype(
+        program,
+        dtype,
+        ScalarOp::Identity,
+        alloc::vec![(input.node, read)],
+    );
+    let shape = alloc::vec![input.shape[1], input.shape[0]];
+    let layout = Value {
+        node: id,
+        shape,
+        view: None,
+        flatten_source: Some((swapped, rank - split)),
+    };
+    bind_layout(values, node, layout);
+    Ok(())
+}
+
 /// `Transpose(perm)`: a permuted [`IndexMap`] over an
 /// [`ScalarOp::Identity`] elementwise op -- no data movement in the
 /// algebra, only in whichever backend materializes the result, exactly the
@@ -2471,14 +2587,13 @@ fn lower_transpose(
     values: &mut BTreeMap<String, Value>,
     node: &NodeProto<'_>,
 ) -> Result<(), LowerError> {
-    let input = lookup_materialized(program, values, node, 0)?;
-    let rank = input.shape.len();
-    let perm: Vec<u16> = match find_attr(node, "perm") {
-        Some(attribute) if !attribute.ints.is_empty() => {
-            attribute.ints.iter().map(|&value| value as u16).collect()
-        }
-        _ => (0..rank as u16).rev().collect(),
-    };
+    let raw = lookup(values, node, 0)?.clone();
+    let rank = raw.shape.len();
+    let perm = transpose_perm(node, rank);
+    if raw.flatten_source.is_some() {
+        return transpose_flattened(program, values, node, &raw, &perm);
+    }
+    let input = materialize_view(program, node, &raw)?;
     if perm.len() != rank {
         return Err(LowerError::UnsupportedShape {
             name: node.name.to_string(),
