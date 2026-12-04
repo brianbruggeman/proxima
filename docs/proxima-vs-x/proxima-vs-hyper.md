@@ -82,7 +82,7 @@ async fn main() -> Result<(), ProximaError> {
 }
 ```
 
-Source: `hello` (`examples/hello/main.rs:39-60`). Run: `cargo run --example hello --features http1-native` (the file's own doc, `examples/hello/main.rs:6`; `required-features` at `./Cargo.toml:1686`). The feature is required because without it `App::serve(RunConfig::http(..))` fails at run time with `Registry("no listen protocol named 'http'")`, not at compile time (`./Cargo.toml:1683-1685`).
+Source: `hello` (`examples/hello/main.rs:39-60`). Run: `cargo run --example hello --features http1-native` (the file's own doc, `examples/hello/main.rs:6`; `required-features` at `./Cargo.toml:1693`). The feature is required because without it `App::serve(RunConfig::http(..))` fails at run time with `Registry("no listen protocol named 'http'")`, not at compile time (`./Cargo.toml:1690-1692`).
 
 proxima, listener form: `Listener::builder()` is the second front door onto the same serve path. `.any()` binds one port and classifies each connection by its leading bytes, so an h1 client and an h2 prior-knowledge client both reach the same handler. `.accept("h2")` narrows a port to one wire.
 
@@ -102,7 +102,7 @@ let pinned_server = Listener::builder()
     .await?;
 ```
 
-Source: `any_bind` (`examples/any_listener.rs:123-128`) and `pinned_bind` (`examples/any_listener.rs:149-154`); the handler `ConstantOk` is a `SendPipe` impl (`examples/any_listener.rs:45-58`). Run: `cargo run --example any_listener --features http1-native` (`examples/any_listener.rs:25`; `required-features` are `http1-native`, `http2`, `http-prime-deps`, `./Cargo.toml:1904`).
+Source: `any_bind` (`examples/any_listener.rs:123-128`) and `pinned_bind` (`examples/any_listener.rs:149-154`); the handler `ConstantOk` is a `SendPipe` impl (`examples/any_listener.rs:45-58`). Run: `cargo run --example any_listener --features http1-native` (`examples/any_listener.rs:25`; `required-features` are `http1-native`, `http2`, `http-prime-deps`, `./Cargo.toml:1911`).
 
 Microbench:
 
@@ -131,7 +131,7 @@ What proxima adds or lacks for this job:
 
 - Adds: one handler type serves both wires, and the wire is chosen by the builder, not by code in the handler. `.any()` sniffs, `.accept("h2")` pins, and the app form's `RunConfig::http` is the fixed h1+h2 pair. An h1 client dialing an h2-pinned port gets no HTTP response at all, not an error status (`examples/any_listener.rs:160-168`).
 - Adds: graceful shutdown is one call, `server.run_until_signal()` (`examples/hello/main.rs:58`). hyper's version is a separate example, `hyper-util-0.1.20/examples/server_graceful.rs`, that you wire yourself.
-- Cargo features: `http1-native` (`./Cargo.toml:618`) is the tokio-free h1 driver; `http2` (`./Cargo.toml:620`) maps to `http2-native` (`proxima-http/Cargo.toml:168`). Both are the in-tree codecs, not the `h2` crate. The `http1` feature (`./Cargo.toml:619`) adds the hyper/tokio stack back on top.
+- Cargo features: `http1-native` (`./Cargo.toml:619`) is the tokio-free h1 driver; `http2` (`./Cargo.toml:621`) maps to `http2-native` (`proxima-http/Cargo.toml:168`). Both are the in-tree codecs, not the `h2` crate. The `http1` feature (`./Cargo.toml:620`) adds the hyper/tokio stack back on top.
 - Lacks: a hyper `Service` or a tower layer is not a proxima handler. `grep -rniE 'tower::Service|tower_service|hyper::service'` over `src`, `proxima-http/src`, `proxima-listen/src` and `proxima-primitives/src` finds nothing, so existing `service_fn` handlers are rewritten as `async fn(Request<Bytes>) -> Result<Response<Bytes>, ProximaError>` or as a `SendPipe`.
 - Lacks: hyper's per-connection h1 builder knobs (`keep_alive`, `title_case_headers`, `max_buf_size`; `Builder` in `hyper-1.11.0/src/server/conn/http1.rs:55-67`). `grep -rniE 'title_case' proxima-http/src src proxima-listen/src` finds nothing, and `http1_max_buf_size` appears only on the hyper-backed client config (`proxima-http/src/http1/shared_http.rs:53`). The native h2 server announces fixed settings (`proxima-http/src/http2/server.rs:76-82`, see the table below).
 
@@ -162,7 +162,7 @@ let response = client.call("GET", "/").send().await?;
 assert_eq!(response.status(), 200);
 ```
 
-Source: `client` (`examples/sugar_composition.rs:75-80`). Run: `cargo run --example sugar_composition --features "http1-native,tls,http3,kafka-listener,dns-listener"` (`examples/sugar_composition.rs:21`; `./Cargo.toml:1941`). The one-liner, `Client::http(url)`, dials the same backend:
+Source: `client` (`examples/sugar_composition.rs:75-80`). Run: `cargo run --example sugar_composition --features "http1-native,tls,http3,kafka-listener,dns-listener"` (`examples/sugar_composition.rs:21`; `./Cargo.toml:1948`). The one-liner, `Client::http(url)`, dials the same backend:
 
 ```rust
 let client = Client::http(format!("http://127.0.0.1:{port}")).expect("build client");
@@ -204,8 +204,8 @@ The hyper arm is hyper-util's legacy `Client` through proxima's `SharedHttpClien
 What proxima adds or lacks for this job:
 
 - Adds: the same `Client` that dials HTTP also dials kafka, dns, mqtt and amqp by swapping `.http(url)` for `.kafka(dsn)` etc. (`examples/protocol_fleet.rs:184,238,302,358`).
-- Cargo features: `http-prime-deps` (`./Cargo.toml:650`) is the prime h1 client stack and is in `default` (`./Cargo.toml:554`); `tls` (`./Cargo.toml:629`) enables https upstreams.
-- Lacks: you cannot pass a hyper `Request<B>` with your own body type; the request is `Request<Bytes>`. There is no `HttpConnector` to swap: transport is the `.tcp()`, `.udp()`, `.quic()` axes and the `proxy` key (`src/client/transport.rs:59-71`).
+- Cargo features: `http-prime-deps` (`./Cargo.toml:651`) is the prime h1 client stack and is in `default` (`./Cargo.toml:554`); `tls` (`./Cargo.toml:630`) enables https upstreams.
+- Lacks: you cannot pass a hyper `Request<B>` with your own body type; the request is `Request<Bytes>`. There is no `HttpConnector` to swap: transport is the `.tcp()`, `.udp()`, `.quic()` axes and the `proxy` key (`src/client/transport.rs:16-74`).
 - Lacks: the h2 client has no pool field and no config source (`proxima-http/src/http2/client.rs:114-124`).
 
 ## Answer table
@@ -218,22 +218,22 @@ One row per question. "upstream docs, not verified here" means the incumbent cel
 | what is the h2 server entry point | `serve_h2_connection` (`proxima-http/src/http2/server.rs:126`), one task per connection (`:18-20`) | `hyper::server::conn::http2` (`hyper-1.11.0/src/server/conn/mod.rs:20`; used at `benches/http/h2_vs_hyper.rs:30,125`) |
 | what parses h1 | `httparse` via the `http1_codec` feature (`proxima-protocols/Cargo.toml:225`) | `httparse` behind hyper's feature `http1` (`hyper-1.11.0/Cargo.toml:87-93`) |
 | what does h2 framing and HPACK | in-tree `http2_codec` (`proxima-protocols/src/http2_codec/`) and `hpack`, enabled by `http2-native` (`proxima-http/Cargo.toml:168`) | `h2` crate behind hyper's feature `http2` (`hyper-1.11.0/Cargo.toml:94-99`); `h2` 0.4.15 at `./Cargo.lock:2056-2057` |
-| does it need tokio | not for `http1-native` and `http2-native` (`proxima-http/src/http2/server.rs:8-16`). `proxima-http`'s own `http2` feature does pull tokio (`proxima-http/Cargo.toml:169`); the root crate's `http2` feature maps to `http2-native` only (`./Cargo.toml:620`) | no runtime in core; the caller supplies one through `hyper::rt` (`hyper-1.11.0/src/rt/`) |
+| does it need tokio | not for `http1-native` and `http2-native` (`proxima-http/src/http2/server.rs:8-16`). `proxima-http`'s own `http2` feature does pull tokio (`proxima-http/Cargo.toml:169`); the root crate's `http2` feature maps to `http2-native` only (`./Cargo.toml:621`) | no runtime in core; the caller supplies one through `hyper::rt` (`hyper-1.11.0/src/rt/`) |
 | what h2 settings does the server announce | max_concurrent_streams 100, window 65,535, frame 16,384 (`proxima-http/src/http2/server.rs:76-82`) | upstream docs, not verified here |
 | is there h3 | native, feature `http3-native` (`proxima-http/Cargo.toml:178`) | upstream docs, not verified here |
-| what is the h1 client | prime-native h1 client: feature `http-prime-deps` enables `proxima-http/http1-stream-client` (`./Cargo.toml:641-652`, `proxima-http/Cargo.toml:140`); it is the default `"http"` backend (`./Cargo.toml:644-646`) | `hyper-util` legacy `Client`; proxima wraps it at `proxima-http/src/http1/shared_http.rs:4-7` |
+| what is the h1 client | prime-native h1 client: feature `http-prime-deps` enables `proxima-http/http1-stream-client` (`./Cargo.toml:642-652`, `proxima-http/Cargo.toml:140`); it is the default `"http"` backend (`./Cargo.toml:645-647`) | `hyper-util` legacy `Client`; proxima wraps it at `proxima-http/src/http1/shared_http.rs:4-7` |
 | what is the h2 client | `H2ClientUpstream` (`proxima-http/src/http2/client.rs:119`) | upstream docs, not verified here |
 
 ### What `http-hyper` is for
 
 `http-hyper = ["tokio", "http1", "dep:hyper", "dep:hyper-util", "tokio-runtime"]`
-(`./Cargo.toml:695`). It is an opt-out, not a requirement (`./Cargo.toml:691-694`).
+(`./Cargo.toml:696`). It is an opt-out, not a requirement (`./Cargo.toml:692-695`).
 
 | use | where |
 |---|---|
-| restores the hyper-backed `"http"` upstream (`HttpPipeFactory`) where prime is unavailable or opted out | `./Cargo.toml:691-694`, `src/load.rs:351-362` |
+| restores the hyper-backed `"http"` upstream (`HttpPipeFactory`) where prime is unavailable or opted out | `./Cargo.toml:692-695`, `src/load.rs:351-362` |
 | registers the hyper factory as `"http-tokio"`, chosen per upstream with `"wire":"tokio"` when both wires are built | `src/load.rs:87-99` (alias type), `:363-374` (registration), `:618-621` (selection) |
-| gates these comparison benches: `bench_runtime_compat`, `network_throughput`, `h1_vs_hyper`, `h1_streaming`, `h2_vs_hyper`, `h2_vs_pingora`, `h2_tail_vs_incumbents`, `h2_native_vs_h2_crate_alloc`, `h2_runtime_swap`, `h2_tail_scaling`, `h2_tail_multi_conn`, `h2_streaming_responses`, `h1_vs_pingora`, `h1_tail_vs_incumbents` | `./Cargo.toml:1269,1303,1318,1324,1347,1354,1361,1391,1397,1403,1409,1415,1503,1506,1509`; `scripts/bench-vs-hyper.sh:27-34` |
+| gates these comparison benches: `bench_runtime_compat`, `network_throughput`, `h1_vs_hyper`, `h1_streaming`, `h2_vs_hyper`, `h2_vs_pingora`, `h2_tail_vs_incumbents`, `h2_native_vs_h2_crate_alloc`, `h2_runtime_swap`, `h2_tail_scaling`, `h2_tail_multi_conn`, `h2_streaming_responses`, `h1_vs_pingora`, `h1_tail_vs_incumbents` | `./Cargo.toml:1269,1303,1318,1324,1348,1355,1362,1391,1397,1403,1409,1415,1503,1509`; `scripts/bench-vs-hyper.sh:27-34` |
 | separately, `proxima-http`'s feature `http1` pulls hyper for the legacy client and tokio listener | `proxima-http/Cargo.toml:103-121` |
 
 `http-hyper` alone is plaintext; the hyper client gets TLS only with `tls`
@@ -318,10 +318,10 @@ Rows the wrapper does not run, from the repo root:
 
 | rows | command | required-features |
 |---|---|---|
-| `h1_vs_pingora_loopback` hyper arm | `cargo bench --bench h1_vs_pingora --features http-hyper` | `./Cargo.toml:1497` |
-| `h2_vs_pingora_warm` hyper arm | `cargo bench --bench h2_vs_pingora --features http2,tls,http-hyper` | `./Cargo.toml:1354` |
-| `h1_tail_vs_incumbents` | `cargo bench --bench h1_tail_vs_incumbents --features http-hyper` | `./Cargo.toml:1503` |
-| `h2_tail_vs_incumbents` | `cargo bench --bench h2_tail_vs_incumbents --features http2,tls,http-hyper` | `./Cargo.toml:1361` |
+| `h1_vs_pingora_loopback` hyper arm | `cargo bench --bench h1_vs_pingora --features http-hyper` | `./Cargo.toml:1503` |
+| `h2_vs_pingora_warm` hyper arm | `cargo bench --bench h2_vs_pingora --features http2,tls,http-hyper` | `./Cargo.toml:1355` |
+| `h1_tail_vs_incumbents` | `cargo bench --bench h1_tail_vs_incumbents --features http-hyper` | `./Cargo.toml:1509` |
+| `h2_tail_vs_incumbents` | `cargo bench --bench h2_tail_vs_incumbents --features http2,tls,http-hyper` | `./Cargo.toml:1362` |
 | `h2_tail_scaling` | `cargo bench --bench h2_tail_scaling --features http2,runtime-tokio,http-hyper` | `./Cargo.toml:1403` |
 | `h2_tail_multi_conn` | `cargo bench --bench h2_tail_multi_conn --features http2,runtime-tokio,http-hyper` | `./Cargo.toml:1409` |
 | `h2_per_core_vs_hyper_pingora`, `h2_load_5way` | `cargo bench --bench h2_runtime_swap --features http2,runtime-tokio,runtime-prime-executor,runtime-prime-inbox-alloc,runtime-prime-reactor,runtime-prime-bgpool,http-hyper` | `./Cargo.toml:1397` |
@@ -351,5 +351,5 @@ Benches or arms that do not exist yet, and what would close each.
 | layering | sans-IO codecs in `proxima-protocols` (`http1_codec`, `http2_codec`), futures-io drivers in `proxima-http` (`proxima-http/Cargo.toml:103-113`) | one crate; h2 delegated to the `h2` crate (`hyper-1.11.0/Cargo.toml:94-99`) |
 | h2 loop | one task per connection; a hand-rolled biased poll replaces `tokio::select!` (`proxima-http/src/http2/server.rs:18-29,108-110`) | connection task inside `h2`; internals: upstream docs, not verified here |
 | h1 request path | `Connection` state machine, zero-copy parse into the connection buffer, per-connection bump arena (`proxima-http/src/http1/serve.rs:195-198`) | internals: upstream docs, not verified here |
-| runtime | chosen by the caller; prime is the default build, tokio is opt-in (`./Cargo.toml:532-544`) | chosen by the caller through `hyper::rt` |
+| runtime | chosen by the caller; prime is the default build, tokio is opt-in (`./Cargo.toml:533-545`) | chosen by the caller through `hyper::rt` |
 | dispatch | each h2 stream is one `Pipe::call` (`proxima-http/src/http2/server.rs:122-124`) | upstream docs, not verified here |
