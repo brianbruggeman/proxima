@@ -1979,3 +1979,263 @@ fn onnx_lower_extra_lp_normalization_rejects_p_three() {
 
     assert_rejected(&outcome, "LpNormalization", "neither 1 nor 2");
 }
+
+macro_rules! group_norm_input {
+    () => {
+        [
+            1.764052e0,
+            4.001572e-1,
+            9.787_38e-1,
+            2.240893e0,
+            1.867558e0,
+            -9.772779e-1,
+            9.500884e-1,
+            -1.513572e-1,
+            -1.032189e-1,
+            4.105985e-1,
+            1.440436e-1,
+            1.454273e0,
+            7.610377e-1,
+            1.216_75e-1,
+            4.438632e-1,
+            3.336743e-1,
+            1.494079e0,
+            -2.051583e-1,
+            3.130677e-1,
+            -8.540958e-1,
+            -2.552_99,
+            6.536186e-1,
+            8.644362e-1,
+            -7.421_65e-1,
+            2.269755e0,
+            -1.454366e0,
+            4.575852e-2,
+            -1.871839e-1,
+            1.532779e0,
+            1.469359e0,
+            1.549474e-1,
+            3.781625e-1,
+            -8.877857e-1,
+            -1.980796e0,
+            -3.479122e-1,
+            1.563_49e-1,
+            1.230291e0,
+            1.202_38,
+            -3.873268e-1,
+            -3.023027e-1,
+            -1.048553e0,
+            -1.420018e0,
+            -1.706_27,
+            1.950775e0,
+            -5.096522e-1,
+            -4.380743e-1,
+            -1.252795e0,
+            7.774904e-1,
+        ]
+    };
+}
+
+macro_rules! group_norm {
+    ($attribute:expr, $scale:expr, $bias:expr) => {
+        run(
+            vec![node(
+                "GroupNormalization",
+                &["x", "scale", "bias"],
+                "y",
+                $attribute,
+            )],
+            vec![
+                float_tensor("x", &[3, 4, 2, 2], &group_norm_input!()),
+                float_tensor("scale", &[($scale).len() as i64], $scale),
+                float_tensor("bias", &[($bias).len() as i64], $bias),
+            ],
+        )
+    };
+}
+
+macro_rules! group_norm_scale {
+    () => {
+        [-1.613898e0, -2.127403e-1, -8.954666e-1, 3.869025e-1]
+    };
+}
+
+macro_rules! group_norm_bias {
+    () => {
+        [-5.108051e-1, -1.180632e0, -2.818223e-2, 4.283319e-1]
+    };
+}
+
+// node test test_group_normalization_example: num_groups = 2 over 4 channels, scale and bias per channel
+#[test]
+fn onnx_lower_extra_group_normalization_node_example() {
+    let attribute = vec![int_attribute("num_groups", 2)];
+    let (actual, shape) = group_norm!(attribute, &group_norm_scale!(), &group_norm_bias!())
+        .expect("lower GroupNormalization");
+
+    assert_close!("GroupNormalization", actual, [
+        -1.899462e0,
+        2.529234e-1,
+        -6.601447e-1,
+        -2.651973e0,
+        -1.385213e0,
+        -7.934201e-1,
+        -1.194358e0,
+        -9.652312e-1,
+        1.061583e0,
+        4.158516e-2,
+        5.707334e-1,
+        -2.030253e0,
+        6.987644e-1,
+        1.503737e-1,
+        4.267192e-1,
+        3.322086e-1,
+        -2.722957e0,
+        -4.065081e-1,
+        -1.112968e0,
+        4.781_42e-1,
+        -7.449843e-1,
+        -1.321204e0,
+        -1.359088e0,
+        -1.070385e0,
+        -1.441394e0,
+        1.577051e0,
+        3.611821e-1,
+        5.499848e-1,
+        7.808494e-1,
+        7.586398e-1,
+        2.983375e-1,
+        3.765067e-1,
+        6.680413e-1,
+        2.449824e0,
+        -2.120_39e-1,
+        -1.034065e0,
+        -1.480_38,
+        -1.474382e0,
+        -1.132_78,
+        -1.151_05,
+        4.286_7e-1,
+        7.150112e-1,
+        9.356667e-1,
+        -1.883341e0,
+        4.104251e-1,
+        4.342646e-1,
+        1.629164e-1,
+        8.391163e-1,
+    ]);
+    assert_eq!(shape, vec![3, 4, 2, 2]);
+}
+
+// node test test_group_normalization_epsilon: epsilon = 0.01
+#[test]
+fn onnx_lower_extra_group_normalization_node_epsilon() {
+    let attribute = vec![
+        float_attribute("epsilon", 0.01),
+        int_attribute("num_groups", 2),
+    ];
+    let (actual, _) = group_norm!(attribute, &group_norm_scale!(), &group_norm_bias!())
+        .expect("lower GroupNormalization");
+
+    assert_close!("GroupNormalization", actual, [
+        -1.892878e0,
+        2.493019e-1,
+        -6.594365e-1,
+        -2.641819e0,
+        -1.384243e0,
+        -7.952563e-1,
+        -1.194293e0,
+        -9.662527e-1,
+        1.035778e0,
+        3.993_31e-2,
+        5.565513e-1,
+        -1.982845e0,
+        6.923606e-1,
+        1.569557e-1,
+        4.267575e-1,
+        3.344848e-1,
+        -2.715115e0,
+        -4.068778e-1,
+        -1.110834e0,
+        4.746363e-1,
+        -7.465286e-1,
+        -1.320706e0,
+        -1.358455e0,
+        -1.070776e0,
+        -1.435646e0,
+        1.570522e0,
+        3.595985e-1,
+        5.476333e-1,
+        7.794156e-1,
+        7.572963e-1,
+        2.988663e-1,
+        3.767175e-1,
+        6.620793e-1,
+        2.434_85,
+        -2.135_5e-1,
+        -1.031419e0,
+        -1.478864e0,
+        -1.472897e0,
+        -1.133022e0,
+        -1.151_2,
+        4.269883e-1,
+        7.122754e-1,
+        9.321188e-1,
+        -1.876512e0,
+        4.104_91e-1,
+        4.342427e-1,
+        1.638933e-1,
+        8.376043e-1,
+    ]);
+}
+
+// opset 18 per-group parameters [a, b] mean per-channel [a, a, b, b] with two channels per group
+#[test]
+fn onnx_lower_extra_group_normalization_per_group_parameters_expand_to_channels() {
+    let attribute = || vec![int_attribute("num_groups", 2)];
+    let (per_group, _) = group_norm!(attribute(), &[2.0, -1.5], &[0.5, 1.0])
+        .expect("lower per-group GroupNormalization");
+    let (per_channel, _) = group_norm!(attribute(), &[2.0, 2.0, -1.5, -1.5], &[0.5, 0.5, 1.0, 1.0])
+        .expect("lower per-channel GroupNormalization");
+
+    assert_close!("GroupNormalization", per_group, per_channel);
+}
+
+#[test]
+fn onnx_lower_extra_group_normalization_rejects_a_group_count_that_does_not_divide_the_channels() {
+    let outcome = group_norm!(
+        vec![int_attribute("num_groups", 3)],
+        &group_norm_scale!(),
+        &group_norm_bias!()
+    );
+
+    assert_rejected(
+        &outcome,
+        "GroupNormalization",
+        "does not divide the 4 channels",
+    );
+}
+
+#[test]
+fn onnx_lower_extra_group_normalization_rejects_a_parameter_that_is_neither_channels_nor_groups() {
+    let outcome = group_norm!(
+        vec![int_attribute("num_groups", 2)],
+        &[1.0, 2.0, 3.0],
+        &[0.0, 0.0, 0.0]
+    );
+
+    assert_rejected(
+        &outcome,
+        "GroupNormalization",
+        "neither the channel count 4",
+    );
+}
+
+#[test]
+fn onnx_lower_extra_group_normalization_rejects_a_stash_type_other_than_float() {
+    let attribute = vec![
+        int_attribute("num_groups", 2),
+        int_attribute("stash_type", 10),
+    ];
+    let outcome = group_norm!(attribute, &group_norm_scale!(), &group_norm_bias!());
+
+    assert_rejected(&outcome, "GroupNormalization", "stash_type = 10");
+}

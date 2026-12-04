@@ -1950,3 +1950,228 @@ pub(super) fn lower_lp_normalization(
     bind_output(values, node, 0, result, plan.input.shape);
     Ok(())
 }
+
+fn group_identifier(
+    program: &mut Vec<Op>,
+    dtype: DType,
+    channels: u64,
+    groups: u64,
+) -> NodeId {
+    let size = channels / groups;
+    let positions = append(
+        program,
+        Op::Iota {
+            dtype,
+            extent: Extent::Static(channels as u32),
+        },
+    );
+    let seed = pointwise_constant(program, ScalarOp::Multiply, positions, 0.0, 1);
+    (1..groups).fold(seed, |identifier, group| {
+        let boundary = pointwise_constant(
+            program,
+            ScalarOp::Greater,
+            positions,
+            (group * size - 1) as _,
+            1,
+        );
+        pointwise_pair(program, ScalarOp::Add, identifier, boundary, 1)
+    })
+}
+
+fn group_membership(program: &mut Vec<Op>, identifier: NodeId) -> NodeId {
+    let operands = alloc::vec![
+        (identifier, IndexMap::Affine(projection(2, &[0]))),
+        (identifier, IndexMap::Affine(projection(2, &[1]))),
+    ];
+    build_elementwise(program, ScalarOp::Equal, operands)
+}
+
+fn group_average(
+    program: &mut Vec<Op>,
+    statistic: NodeId,
+    membership: NodeId,
+    size: u64,
+) -> NodeId {
+    let operands = alloc::vec![
+        (statistic, IndexMap::Affine(projection(3, &[0, 2]))),
+        (membership, IndexMap::Affine(projection(3, &[1, 2]))),
+    ];
+    let weighted = build_elementwise(program, ScalarOp::Multiply, operands);
+    let total = build_reduce(
+        program,
+        ScalarOp::Add,
+        ReduceInit::Zero,
+        weighted,
+        identity_pattern(3),
+        projection(3, &[0, 1]),
+        None,
+    );
+    pointwise_constant(program, ScalarOp::Divide, total, size as _, 2)
+}
+
+fn expand_group_parameter(
+    program: &mut Vec<Op>,
+    dtype: DType,
+    parameter: NodeId,
+    identifier: NodeId,
+    groups: u64,
+) -> NodeId {
+    let ordinals = append(
+        program,
+        Op::Iota {
+            dtype,
+            extent: Extent::Static(groups as u32),
+        },
+    );
+    let assigned = build_elementwise(
+        program,
+        ScalarOp::Equal,
+        alloc::vec![
+            (identifier, IndexMap::Affine(projection(2, &[0]))),
+            (ordinals, IndexMap::Affine(projection(2, &[1]))),
+        ],
+    );
+    let weighted = build_elementwise(
+        program,
+        ScalarOp::Multiply,
+        alloc::vec![
+            (assigned, IndexMap::Affine(identity_pattern(2))),
+            (parameter, IndexMap::Affine(projection(2, &[1]))),
+        ],
+    );
+    build_reduce(
+        program,
+        ScalarOp::Add,
+        ReduceInit::Zero,
+        weighted,
+        identity_pattern(2),
+        projection(2, &[0]),
+        None,
+    )
+}
+
+fn group_count(node: &NodeProto<'_>, channels: u64) -> Result<u64, LowerError> {
+    let groups = attr_int(node, "num_groups").ok_or_else(|| {
+        reject(
+            node,
+            alloc::format!("{} requires a num_groups attribute", node.op_type),
+        )
+    })?;
+    u64::try_from(groups)
+        .ok()
+        .filter(|&candidate| candidate >= 1 && channels.is_multiple_of(candidate))
+        .ok_or_else(|| {
+            reject(
+                node,
+                alloc::format!(
+                    "{} num_groups = {groups} does not divide the {channels} channels",
+                    node.op_type
+                ),
+            )
+        })
+}
+
+fn require_float_stash(node: &NodeProto<'_>) -> Result<(), LowerError> {
+    match attr_int(node, "stash_type").unwrap_or(1) {
+        1 => Ok(()),
+        other => Err(reject(
+            node,
+            alloc::format!(
+                "{} stash_type = {other}: only stash_type 1 lowers",
+                node.op_type
+            ),
+        )),
+    }
+}
+
+fn per_channel_parameter(
+    program: &mut Vec<Op>,
+    node: &NodeProto<'_>,
+    parameter: &Value,
+    identifier: NodeId,
+    shape: &[u64],
+    (groups, dtype): (u64, DType),
+) -> Result<Value, LowerError> {
+    let channels = shape[1];
+    if parameter.shape.as_slice() == [channels] {
+        return Ok(parameter.clone());
+    }
+    if parameter.shape.as_slice() != [groups] {
+        return Err(reject(
+            node,
+            alloc::format!(
+                "{} parameter length {:?} is neither the channel count {channels} (per channel) nor num_groups {groups} (per group)",
+                node.op_type,
+                parameter.shape
+            ),
+        ));
+    }
+    let expanded = expand_group_parameter(program, dtype, parameter.node, identifier, groups);
+    Ok(Value {
+        node: expanded,
+        shape: alloc::vec![channels],
+        view: None,
+        flatten_source: None,
+    })
+}
+
+/// `GroupNormalization(X, scale, bias; epsilon = 1e-5, num_groups, stash_type
+/// = 1)`: `scale * (x - mean) / sqrt(variance + epsilon) + bias`, with mean
+/// and variance over the channels of each group and the spatial axes. Opset
+/// 18 carries `scale` and `bias` of length `num_groups`, opset 21 of length
+/// `C`; with no opset here the rule is the length: `C` is per channel,
+/// `num_groups` (when it differs) per group, anything else an error naming
+/// both. The group statistic is the per-channel [`mean_over_tail`] averaged
+/// over the group's channels by [`group_average`], a `Reduce(+)` against a
+/// `[C, C]` [`group_membership`] indicator built from [`ScalarOp::Greater`]
+/// steps over an iota (a split of the channel axis needs floor division,
+/// which an affine read lacks), then [`lower_instance_normalization`]'s
+/// elementwise tail. The variance is the mean of squared deviations, as
+/// [`standardize`] computes it. `stash_type` other than 1 is a typed error.
+pub(super) fn lower_group_normalization(
+    program: &mut Vec<Op>,
+    values: &mut alloc::collections::BTreeMap<String, Value>,
+    node: &NodeProto<'_>,
+) -> Result<(), LowerError> {
+    let input = lookup(values, node, 0)?.clone();
+    let (scale, bias) = (
+        lookup(values, node, 1)?.clone(),
+        lookup(values, node, 2)?.clone(),
+    );
+    if input.view.is_some() || input.shape.len() < 3 {
+        return Err(reject(
+            node,
+            "GroupNormalization needs a rank >= 3 value without an axis view".to_string(),
+        ));
+    }
+    require_float_stash(node)?;
+    let shape = input.shape.clone();
+    let groups = group_count(node, shape[1])?;
+    let dtype = super::dtype_or_error(program, input.node, node)?;
+    let identifier = group_identifier(program, dtype, shape[1], groups);
+    let scale = per_channel_parameter(program, node, &scale, identifier, &shape, (groups, dtype))?;
+    let bias = per_channel_parameter(program, node, &bias, identifier, &shape, (groups, dtype))?;
+    let membership = group_membership(program, identifier);
+    let size = shape[1] / groups;
+    let channel_mean = mean_over_tail(program, input.node, &shape, 2);
+    let mean = group_average(program, channel_mean, membership, size);
+    let centered = read_with_statistic(program, ScalarOp::Subtract, input.node, mean, &shape, 2);
+    let squares = squared(program, centered, shape.len());
+    let channel_variance = mean_over_tail(program, squares, &shape, 2);
+    let variance = group_average(program, channel_variance, membership, size);
+    let epsilon = attr_float(node, "epsilon").unwrap_or(DEFAULT_EPSILON);
+    let stabilized = pointwise_constant(program, ScalarOp::Add, variance, epsilon, 2);
+    let deviation = pointwise(program, ScalarOp::SquareRoot, stabilized, 2);
+    let normalized = read_with_statistic(program, ScalarOp::Divide, centered, deviation, &shape, 2);
+    let scaled = channel_parameter(
+        program,
+        node,
+        ScalarOp::Multiply,
+        normalized,
+        &scale,
+        &shape,
+    )?;
+    let result = channel_parameter(program, node, ScalarOp::Add, scaled, &bias, &shape)?;
+    bind_output(values, node, 0, result, input.shape);
+    Ok(())
+}
