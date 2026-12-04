@@ -1,6 +1,6 @@
 //! Round-trips a REAL tensor's REAL bytes -- not a synthetic fixture --
 //! through [`write_complete`] and back through [`parse_complete`], against
-//! `~/.lmstudio/models/HuggingFaceTB/SmolLM2-135M-Instruct/model.safetensors`
+//! `SmolLM2-135M-Instruct/model.safetensors` under `PROXIMA_SMOLLM2_DIR`
 //! (269,060,552 bytes on this host, `header_len` 30528, 272 `BF16` tensors,
 //! `__metadata__: {"format":"pt"}`; checked directly on this file with
 //! `xxd`/manual header decode, 2026-08-23).
@@ -24,8 +24,10 @@ use proxima_safetensors::{
 };
 use proxima_numeric::DType;
 
-const REAL_SMOLLM2_SAFETENSORS_PATH: &str =
-    "/Users/brianbruggeman/.lmstudio/models/HuggingFaceTB/SmolLM2-135M-Instruct/model.safetensors";
+fn real_smollm2_safetensors_path() -> std::path::PathBuf {
+    let directory = std::env::var("PROXIMA_SMOLLM2_DIR").unwrap_or_default();
+    std::path::Path::new(&directory).join("model.safetensors")
+}
 
 /// Small (1152-byte), non-degenerate, real on-disk tensor: BF16, shape
 /// [576] -- big enough that a byte-order or offset bug would show up, small
@@ -76,10 +78,10 @@ fn real_manifest(path: &std::path::Path) -> Option<(Manifest, u64, std::fs::File
 
 #[test]
 fn write_complete_round_trips_a_real_tensors_real_bytes_byte_identical() {
-    let path = std::path::Path::new(REAL_SMOLLM2_SAFETENSORS_PATH);
-    let Some((manifest, data_start, mut file)) = real_manifest(path) else {
+    let path = real_smollm2_safetensors_path();
+    let Some((manifest, data_start, mut file)) = real_manifest(&path) else {
         eprintln!(
-            "real safetensors file not found at {REAL_SMOLLM2_SAFETENSORS_PATH}; test skipped"
+            "real safetensors file not found at {path:?}; set PROXIMA_SMOLLM2_DIR; test skipped"
         );
         return;
     };

@@ -26,7 +26,9 @@ use std::io::{Read, Seek, SeekFrom};
 use proxima_safetensors::{Manifest, SafetensorsParser};
 use proxima_numeric::DType;
 
-const REAL_QWEN3_SAFETENSORS_PATH: &str = "/Users/brianbruggeman/.lmstudio/models/lmstudio-community/Qwen3-30B-A3B-MLX-4bit/model-00001-of-00004.safetensors";
+fn real_qwen3_safetensors_path() -> String {
+    std::env::var("PROXIMA_QWEN3_MLX_SAFETENSORS").unwrap_or_default()
+}
 
 const TARGET_TENSOR: &str = "model.layers.0.mlp.gate.biases";
 
@@ -75,9 +77,10 @@ fn real_manifest(path: &std::path::Path) -> Option<(Manifest, u64, std::fs::File
 
 #[test]
 fn matmul_bf16_f32_on_real_mlp_gate_biases_bytes_matches_an_independent_bf16_decode() {
-    let path = std::path::Path::new(REAL_QWEN3_SAFETENSORS_PATH);
+    let path_string = real_qwen3_safetensors_path();
+    let path = std::path::Path::new(&path_string);
     let Some((manifest, data_start, mut file)) = real_manifest(path) else {
-        eprintln!("real safetensors file not found at {REAL_QWEN3_SAFETENSORS_PATH}; test skipped");
+        eprintln!("real safetensors file not found at {path_string:?}; set PROXIMA_QWEN3_MLX_SAFETENSORS; test skipped");
         return;
     };
     let Some(entry) = manifest.tensor(TARGET_TENSOR) else {
