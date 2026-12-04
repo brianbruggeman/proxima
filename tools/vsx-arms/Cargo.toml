@@ -20,6 +20,10 @@ harness = false
 name = "memcache_jobs"
 harness = false
 
+[[bench]]
+name = "amqp_jobs"
+harness = false
+
 [dependencies]
 async-trait = "0.1.92"
 bytes = "1.12.2"
