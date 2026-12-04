@@ -128,7 +128,7 @@ assert_eq!(tokio_acked, 2);
 
 `App::builder().with_defaults()?.build()?` builds the app the same way Foundations' `App::new()` does, just spelled out through the builder so `.with_runtime(...)` and `.with_acceptor_factory(...)` can immediately override the defaults it installs. `with_runtime` + `with_acceptor_factory` is the *only* difference between serving on prime vs tokio — the pipe is identical.
 
-Because each `build_listener` call returns as soon as *that* listener is accepting — and the serving itself then runs on the runtime's own worker threads, not on the thread that called `build_listener` — both listeners end up running concurrently on their separate runtimes by the time the second call returns. `ListenerHandle::shutdown` (`proxima-listen/src/handle.rs:602`) consumes the handle and stops accepting; `ShutdownBarrier::broadcast_drop` (`proxima-primitives/src/sync/shutdown.rs:157`) then drains every core each runtime is holding — `cores_acked` above is `2` for both because each runtime owns 2 cores, and every one of them acks the drop signal.
+Because each `build_listener` call returns as soon as *that* listener is accepting — and the serving itself then runs on the runtime's own worker threads, not on the thread that called `build_listener` — both listeners end up running concurrently on their separate runtimes by the time the second call returns. `ListenerHandle::shutdown` (`proxima-listen/src/handle.rs:636`) consumes the handle and stops accepting; `ShutdownBarrier::broadcast_drop` (`proxima-primitives/src/sync/shutdown.rs:173`) then drains every core each runtime is holding — `cores_acked` above is `2` for both because each runtime owns 2 cores, and every one of them acks the drop signal.
 
 ## 3. Shared state across the boundary
 
