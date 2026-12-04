@@ -195,15 +195,7 @@ fn apply_parameter(
     parameter: &Value,
     shape: &[u64],
 ) -> Result<NodeId, LowerError> {
-    if broadcast_shapes(node, shape, &parameter.shape)? != shape {
-        return Err(reject(
-            node,
-            alloc::format!(
-                "parameter shape {:?} does not broadcast unidirectionally to input shape {shape:?}",
-                parameter.shape
-            ),
-        ));
-    }
+    require_unidirectional(node, shape, &parameter.shape)?;
     let operands = alloc::vec![
         (normalized, IndexMap::Affine(identity_pattern(shape.len()))),
         (
@@ -294,33 +286,31 @@ pub(super) fn lower_gelu(
 ) -> Result<(), LowerError> {
     let input = lookup(values, node, 0)?.clone();
     let read = physical_read(node, &[&input])?;
-    let rank = read.iter_rank();
-    let gate = match attr_str(node, "approximate").unwrap_or(b"none") {
-        b"none" | b"" => erf_gate(program, input.node, rank),
-        b"tanh" => tanh_gate(program, input.node, rank),
-        other => {
-            return Err(reject(
-                node,
-                alloc::format!(
-                    "Gelu approximate {:?} is neither \"none\" nor \"tanh\"",
-                    String::from_utf8_lossy(other)
-                ),
-            ));
-        }
-    };
+    let rank = read.extents.len();
+    let gate = gelu_gate(program, node, input.node, rank)?;
     let half_input = pointwise_constant(program, ScalarOp::Multiply, input.node, 0.5, rank);
     let result = pointwise_pair(program, ScalarOp::Multiply, half_input, gate, rank);
-    bind_value(
-        values,
-        node,
-        Value {
-            node: result,
-            shape: input.shape,
-            view: input.view,
-            flatten_source: None,
-        },
-    );
+    bind_value(values, node, read.output(result));
     Ok(())
+}
+
+fn gelu_gate(
+    program: &mut Vec<Op>,
+    node: &NodeProto<'_>,
+    source: NodeId,
+    rank: usize,
+) -> Result<NodeId, LowerError> {
+    match attr_str(node, "approximate").unwrap_or(b"none") {
+        b"none" | b"" => Ok(erf_gate(program, source, rank)),
+        b"tanh" => Ok(tanh_gate(program, source, rank)),
+        other => Err(reject(
+            node,
+            alloc::format!(
+                "Gelu approximate {:?} is neither \"none\" nor \"tanh\"",
+                String::from_utf8_lossy(other)
+            ),
+        )),
+    }
 }
 
 pub(super) fn constant_operand(
@@ -576,7 +566,7 @@ pub(super) fn lower_abs(
 ) -> Result<(), LowerError> {
     let input = lookup(values, node, 0)?.clone();
     let read = physical_read(node, &[&input])?;
-    let rank = read.iter_rank();
+    let rank = read.extents.len();
     let result = absolute_of(program, input.node, rank);
     bind_value(values, node, read.output(result));
     Ok(())
@@ -589,16 +579,10 @@ pub(super) fn lower_celu(
     values: &mut alloc::collections::BTreeMap<String, Value>,
     node: &NodeProto<'_>,
 ) -> Result<(), LowerError> {
-    let alpha = finite_alpha(node, "alpha", 1.0)?;
-    if alpha == 0.0 {
-        return Err(reject(
-            node,
-            "Celu attribute alpha must be nonzero".to_string(),
-        ));
-    }
+    let alpha = nonzero_alpha(node)?;
     let input = lookup(values, node, 0)?.clone();
     let read = physical_read(node, &[&input])?;
-    let rank = read.iter_rank();
+    let rank = read.extents.len();
     let positive = pointwise_constant(program, ScalarOp::Maximum, input.node, 0.0, rank);
     let divided = pointwise_constant(program, ScalarOp::Divide, input.node, alpha, rank);
     let shifted = exponential_minus_one(program, divided, rank);
@@ -607,6 +591,17 @@ pub(super) fn lower_celu(
     let result = pointwise_pair(program, ScalarOp::Add, positive, negative, rank);
     bind_value(values, node, read.output(result));
     Ok(())
+}
+
+fn nonzero_alpha(node: &NodeProto<'_>) -> Result<ConstantLiteral, LowerError> {
+    let alpha = finite_alpha(node, "alpha", 1.0)?;
+    if alpha == 0.0 {
+        return Err(reject(
+            node,
+            "Celu attribute alpha must be nonzero".to_string(),
+        ));
+    }
+    Ok(alpha)
 }
 
 /// `Elu(x; alpha = 1) = x` for `x > 0`, `alpha * (exp(x) - 1)` otherwise.
@@ -618,7 +613,7 @@ pub(super) fn lower_elu(
     let alpha = finite_alpha(node, "alpha", 1.0)?;
     let input = lookup(values, node, 0)?.clone();
     let read = physical_read(node, &[&input])?;
-    let rank = read.iter_rank();
+    let rank = read.extents.len();
     let gate = positive_gate(program, input.node, rank);
     let shifted = exponential_minus_one(program, input.node, rank);
     let negative = pointwise_constant(program, ScalarOp::Multiply, shifted, alpha, rank);
@@ -637,7 +632,7 @@ pub(super) fn lower_hard_sigmoid(
     let beta = finite_alpha(node, "beta", 0.5)?;
     let input = lookup(values, node, 0)?.clone();
     let read = physical_read(node, &[&input])?;
-    let rank = read.iter_rank();
+    let rank = read.extents.len();
     let result = hard_sigmoid_of(program, input.node, alpha, beta, rank);
     bind_value(values, node, read.output(result));
     Ok(())
@@ -651,7 +646,7 @@ pub(super) fn lower_hard_swish(
 ) -> Result<(), LowerError> {
     let input = lookup(values, node, 0)?.clone();
     let read = physical_read(node, &[&input])?;
-    let rank = read.iter_rank();
+    let rank = read.extents.len();
     let gate = hard_sigmoid_of(program, input.node, 1.0 / 6.0, 0.5, rank);
     let result = pointwise_pair(program, ScalarOp::Multiply, input.node, gate, rank);
     bind_value(values, node, read.output(result));
@@ -667,7 +662,7 @@ pub(super) fn lower_leaky_relu(
     let alpha = finite_alpha(node, "alpha", 0.01)?;
     let input = lookup(values, node, 0)?.clone();
     let read = physical_read(node, &[&input])?;
-    let rank = read.iter_rank();
+    let rank = read.extents.len();
     let gate = positive_gate(program, input.node, rank);
     let negative = pointwise_constant(program, ScalarOp::Multiply, input.node, alpha, rank);
     let result = pointwise_select(program, gate, input.node, negative, rank);
@@ -683,7 +678,7 @@ pub(super) fn lower_mish(
 ) -> Result<(), LowerError> {
     let input = lookup(values, node, 0)?.clone();
     let read = physical_read(node, &[&input])?;
-    let rank = read.iter_rank();
+    let rank = read.extents.len();
     let softplus = softplus_of(program, input.node, rank);
     let gate = pointwise(program, ScalarOp::Tanh, softplus, rank);
     let result = pointwise_pair(program, ScalarOp::Multiply, input.node, gate, rank);
@@ -700,12 +695,30 @@ pub(super) fn lower_swish(
     let alpha = finite_alpha(node, "alpha", 1.0)?;
     let input = lookup(values, node, 0)?.clone();
     let read = physical_read(node, &[&input])?;
-    let rank = read.iter_rank();
+    let rank = read.extents.len();
     let scaled = pointwise_constant(program, ScalarOp::Multiply, input.node, alpha, rank);
     let gate = sigmoid_of(program, scaled, &identity_pattern(rank));
     let result = pointwise_pair(program, ScalarOp::Multiply, input.node, gate, rank);
     bind_value(values, node, read.output(result));
     Ok(())
+}
+
+fn require_same_shape(
+    node: &NodeProto<'_>,
+    gate: &Value,
+    linear: &Value,
+) -> Result<(), LowerError> {
+    if gate.shape == linear.shape {
+        return Ok(());
+    }
+    Err(reject(
+        node,
+        alloc::format!(
+            "SwiGLU inputs must have identical shapes, got {:?} and {:?}",
+            gate.shape,
+            linear.shape
+        ),
+    ))
 }
 
 /// `SwiGLU(A, B; alpha = 1) = Swish_alpha(A) * B = A * sigmoid(alpha * A) * B`
@@ -719,18 +732,9 @@ pub(super) fn lower_swiglu(
     let alpha = finite_alpha(node, "alpha", 1.0)?;
     let gate = lookup(values, node, 0)?.clone();
     let linear = lookup(values, node, 1)?.clone();
-    if gate.shape != linear.shape {
-        return Err(reject(
-            node,
-            alloc::format!(
-                "SwiGLU inputs must have identical shapes, got {:?} and {:?}",
-                gate.shape,
-                linear.shape
-            ),
-        ));
-    }
+    require_same_shape(node, &gate, &linear)?;
     let read = physical_read(node, &[&gate, &linear])?;
-    let rank = read.iter_rank();
+    let rank = read.extents.len();
     require_identity_reads(node, &read)?;
     let scaled = pointwise_constant(program, ScalarOp::Multiply, gate.node, alpha, rank);
     let sigmoid = sigmoid_of(program, scaled, &identity_pattern(rank));
@@ -753,7 +757,7 @@ pub(super) fn lower_selu(
     let gamma = finite_alpha(node, "gamma", 1.050_701)?;
     let input = lookup(values, node, 0)?.clone();
     let read = physical_read(node, &[&input])?;
-    let rank = read.iter_rank();
+    let rank = read.extents.len();
     let gate = positive_gate(program, input.node, rank);
     let shifted = exponential_minus_one(program, input.node, rank);
     let negative = pointwise_constant(program, ScalarOp::Multiply, shifted, alpha, rank);
@@ -777,7 +781,7 @@ pub(super) fn lower_softplus(
 ) -> Result<(), LowerError> {
     let input = lookup(values, node, 0)?.clone();
     let read = physical_read(node, &[&input])?;
-    let rank = read.iter_rank();
+    let rank = read.extents.len();
     let result = softplus_of(program, input.node, rank);
     bind_value(values, node, read.output(result));
     Ok(())
@@ -791,7 +795,7 @@ pub(super) fn lower_softsign(
 ) -> Result<(), LowerError> {
     let input = lookup(values, node, 0)?.clone();
     let read = physical_read(node, &[&input])?;
-    let rank = read.iter_rank();
+    let rank = read.extents.len();
     let magnitude = absolute_of(program, input.node, rank);
     let denominator = pointwise_constant(program, ScalarOp::Add, magnitude, 1.0, rank);
     let result = pointwise_pair(program, ScalarOp::Divide, input.node, denominator, rank);
@@ -824,7 +828,7 @@ pub(super) fn lower_thresholded_relu(
     let alpha = finite_alpha(node, "alpha", 1.0)?;
     let input = lookup(values, node, 0)?.clone();
     let read = physical_read(node, &[&input])?;
-    let rank = read.iter_rank();
+    let rank = read.extents.len();
     let gate = pointwise_constant(program, ScalarOp::Greater, input.node, alpha, rank);
     let result = pointwise_select_or_zero(program, gate, input.node, rank);
     bind_value(values, node, read.output(result));
@@ -843,7 +847,7 @@ pub(super) fn lower_shrink(
     let bias = finite_alpha(node, "bias", 0.0)?;
     let input = lookup(values, node, 0)?.clone();
     let read = physical_read(node, &[&input])?;
-    let rank = read.iter_rank();
+    let rank = read.extents.len();
     let above = pointwise_constant(program, ScalarOp::Greater, input.node, lambd, rank);
     let lowered = pointwise_constant(program, ScalarOp::Add, input.node, -bias, rank);
     let upper = pointwise_select_or_zero(program, above, lowered, rank);
@@ -856,8 +860,7 @@ pub(super) fn lower_shrink(
 }
 
 /// `PRelu(x, slope) = x` for `x > 0`, `slope * x` otherwise. `slope` must
-/// broadcast unidirectionally to `x`; the read is [`apply_parameter`]'s, the
-/// one [`lower_layer_normalization`] uses for its scale.
+/// broadcast unidirectionally to `x`; both are read through [`physical_read`].
 pub(super) fn lower_prelu(
     program: &mut Vec<Op>,
     values: &mut alloc::collections::BTreeMap<String, Value>,
@@ -865,27 +868,58 @@ pub(super) fn lower_prelu(
 ) -> Result<(), LowerError> {
     let input = lookup(values, node, 0)?.clone();
     let slope = lookup(values, node, 1)?.clone();
-    if input.view.is_some() {
-        return Err(reject(
-            node,
-            "PRelu of a value carrying a virtual (Unsqueeze-inserted) axis view is not lowered"
-                .to_string(),
-        ));
-    }
-    let read = physical_read(node, &[&input])?;
-    let rank = read.iter_rank();
-    let gate = positive_gate(program, input.node, rank);
-    let negative = apply_parameter(
-        program,
-        node,
-        ScalarOp::Multiply,
-        input.node,
-        &slope,
-        &input.shape,
-    )?;
-    let result = pointwise_select(program, gate, input.node, negative, rank);
+    require_unidirectional(node, &input.shape, &slope.shape)?;
+    let read = physical_read(node, &[&input, &slope])?;
+    let result = prelu_select(program, &read, input.node, slope.node);
     bind_value(values, node, read.output(result));
     Ok(())
+}
+
+fn prelu_select(
+    program: &mut Vec<Op>,
+    read: &PhysicalRead,
+    input: NodeId,
+    slope: NodeId,
+) -> NodeId {
+    let source = &read.patterns[0];
+    let gate = pointwise_constant_over(program, ScalarOp::Greater, input, 0.0, source);
+    let negative = prelu_negative(program, read, input, slope);
+    let identity = identity_pattern(read.extents.len());
+    let operands = alloc::vec![
+        (gate, IndexMap::Affine(identity.clone())),
+        (input, IndexMap::Affine(source.clone())),
+        (negative, IndexMap::Affine(identity)),
+    ];
+    build_elementwise(program, ScalarOp::Select, operands)
+}
+
+fn prelu_negative(
+    program: &mut Vec<Op>,
+    read: &PhysicalRead,
+    input: NodeId,
+    slope: NodeId,
+) -> NodeId {
+    let operands = alloc::vec![
+        (input, IndexMap::Affine(read.patterns[0].clone())),
+        (slope, IndexMap::Affine(read.patterns[1].clone())),
+    ];
+    build_elementwise(program, ScalarOp::Multiply, operands)
+}
+
+fn require_unidirectional(
+    node: &NodeProto<'_>,
+    shape: &[u64],
+    parameter: &[u64],
+) -> Result<(), LowerError> {
+    if broadcast_shapes(node, shape, parameter)? == shape {
+        return Ok(());
+    }
+    Err(reject(
+        node,
+        alloc::format!(
+            "parameter shape {parameter:?} does not broadcast unidirectionally to input shape {shape:?}"
+        ),
+    ))
 }
 
 fn optional_finite(
@@ -949,7 +983,7 @@ pub(super) fn lower_clip(
 ) -> Result<(), LowerError> {
     let input = lookup(values, node, 0)?.clone();
     let read = physical_read(node, &[&input])?;
-    let rank = read.iter_rank();
+    let rank = read.extents.len();
     let lower = clip_bound(program, values, node, 1, "min")?;
     let upper = clip_bound(program, values, node, 2, "max")?;
     let mut result = input.node;
@@ -1259,7 +1293,7 @@ fn add_read(
 }
 
 fn require_identity_reads(node: &NodeProto<'_>, read: &PhysicalRead) -> Result<(), LowerError> {
-    let identity = identity_pattern(read.iter_rank());
+    let identity = identity_pattern(read.extents.len());
     if read.patterns.iter().all(|pattern| *pattern == identity) {
         return Ok(());
     }

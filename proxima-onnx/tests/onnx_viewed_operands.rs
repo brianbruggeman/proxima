@@ -665,3 +665,33 @@ fn max_of_two_keepdims_means_takes_the_larger_per_cell() -> TestResult {
     assert_matches_and_control(&actual, &expected, &[3, 4]);
     Ok(())
 }
+
+fn signed_columns() -> TensorProto<'static> {
+    float_tensor("x", &[2, 3], &[1.0, -2.0, 3.0, 3.0, -6.0, 9.0])
+}
+
+/// The column means are [2, -4, 6]; a slope of 0.5 halves the negative one.
+#[test]
+fn prelu_of_a_keepdims_mean_scales_only_the_negative_mean() -> TestResult {
+    let slope = float_tensor("s", &[1], &[0.5]);
+    let nodes = vec![
+        mean_over("x", "m", &[0]),
+        node("PRelu", &["m", "s"], "y", vec![]),
+    ];
+
+    let actual = run(nodes, vec![signed_columns(), slope])?;
+
+    assert_matches_and_control(&actual, &[2.0, -2.0, 6.0], &[3]);
+    Ok(())
+}
+
+/// Celu with alpha 1 keeps 2 and 6 and maps -4 to exp(-4) - 1.
+#[test]
+fn celu_of_a_keepdims_mean_saturates_the_negative_mean() -> TestResult {
+    let nodes = vec![mean_over("x", "m", &[0]), node("Celu", &["m"], "y", vec![])];
+
+    let actual = run(nodes, vec![signed_columns()])?;
+
+    assert_matches_and_control(&actual, &[2.0, -0.981_684_4, 6.0], &[3]);
+    Ok(())
+}
