@@ -5,11 +5,11 @@
 
 use alloc::vec::Vec;
 
+#[cfg(feature = "std")]
+use alloc::borrow::Cow;
 use proxima_numeric::{
     DType, DecodePlan, FloatLayout, NumericFormat, NumericPolicy, NumericRewrite, admit,
 };
-#[cfg(feature = "std")]
-use alloc::borrow::Cow;
 use proxima_tensor::bind::{LeafFormats, bind_with_fusion_and_leaf_formats};
 #[cfg(feature = "std")]
 use proxima_tensor::bind::{
@@ -194,13 +194,13 @@ pub fn bind_plan(
         bind_unfused(program, shapes, outputs, policy, config.formats)?
     };
     admit_formats(&bound, executes)?;
-    Ok(finish_bound(
+    finish_bound(
         prune_dead(bound, outputs),
         program,
         shapes,
         config,
         executes,
-    ))
+    )
 }
 
 /// The [`TensorError::NotLowerable`] reason [`bind_plan`] gives an operand whose format lowers
@@ -272,16 +272,19 @@ fn bind_fused(
 }
 
 /// The post-bind passes alone, for a refit that rebinds nothing.
-#[must_use]
+///
+/// # Errors
+/// A packed operand whose axis roles its contraction does not determine.
+#[must_use = "a refusal means a packed operand keeps its declared layout"]
 pub fn finish_bound(
     mut resolved: Vec<BoundOp>,
     program: &[Op],
     shapes: &Shapes,
     config: &BindConfig<'_>,
     executes: &Executes,
-) -> Bound {
+) -> Result<Bound, TensorError> {
     let policy = binding_policy(config.numeric, executes);
-    correct_packed_matmul_layouts(&mut resolved);
+    correct_packed_matmul_layouts(&mut resolved)?;
     if executes.forms.contains(Form::Int8DotReduce) {
         resolved = derive_activation_quantize(
             resolved,
@@ -293,11 +296,11 @@ pub fn finish_bound(
         );
     }
     let operand_dtypes = bound_operand_dtypes(program, &resolved);
-    Bound {
+    Ok(Bound {
         resolved,
         operand_dtypes,
         policy,
-    }
+    })
 }
 
 /// The plain activation in a packed routed weight-times-activation contraction.

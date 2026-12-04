@@ -16528,7 +16528,7 @@ fn transposed_packed_program(k: u32, n: u32) -> (Vec<Op>, [NodeId; 3]) {
 }
 
 #[test]
-fn arena_materializes_a_transposed_packed_operand_by_row_shape() {
+fn arena_materializes_a_packed_operand_flat_and_reads_it_at_its_packed_layout() {
     const K: usize = 32;
     const N: usize = 3;
     let (program, [weight, product, sum]) = transposed_packed_program(K as u32, N as u32);
@@ -16556,14 +16556,10 @@ fn arena_materializes_a_transposed_packed_operand_by_row_shape() {
             bytes: &weight_bytes,
         },
     )]);
-    let reads: Vec<_> = non_primary_operand_reads(&resolved, &weights)
-        .filter(|(computed, operand, _)| computed.node == product && *operand == weight)
-        .map(|(_, _, row_shape)| row_shape)
-        .collect();
-    assert_eq!(
-        reads,
-        [Some((N, K))],
-        "the product reads the weight through a transposing row shape"
+    assert!(
+        non_primary_operand_reads(&resolved, &weights)
+            .any(|(computed, operand)| computed.node == product && operand == weight),
+        "the product still reads the weight through a materialized buffer"
     );
 
     let named = [
@@ -18854,5 +18850,144 @@ fn atanh_matches_the_node_example_diverges_at_the_edges_and_is_nan_outside() {
     assert!(
         (found[0] - altered[0]).abs() > 1e-3,
         "an altered expectation must not match"
+#[test]
+fn a_materialized_packed_product_evaluates_as_the_fused_one_at_every_token_count() {
+    use crate::test_support::{ParityRun, compare_rows_relative_to_norm};
+    use proxima_numeric::Numerics;
+    use proxima_numeric::packed_rows::PackedRows;
+
+    const IN_DIM: u32 = 256;
+    const ROWS: u32 = 3;
+    let numerics = Numerics::default();
+    let dense = numerics
+        .activation
+        .to_dtype()
+        .expect("the reference activation is a scalar format");
+    let leaf = numerics
+        .weights
+        .to_dtype()
+        .expect("the reference weights are a scalar format");
+    let scaled = |seed: u64, count: usize| -> Vec<_> {
+        random_vec(seed, count)
+            .into_iter()
+            .map(|value| value * 4.0 - 2.0)
+            .collect()
+    };
+    let weight_values = scaled(0x7750, (ROWS * IN_DIM) as usize);
+
+    let mut compared = 0;
+    for tokens in [2_u32, 3] {
+        let activation_values = scaled(0x7751 + u64::from(tokens), (tokens * IN_DIM) as usize);
+        for format in Codec::ALL
+            .into_iter()
+            .filter(|format| format.block_layout().is_some())
+        {
+            let Ok(rows) = PackedRows::from_values(&format, &weight_values) else {
+                continue;
+            };
+            let mut decoded = Vec::new();
+            rows.decode_all(&mut decoded)
+                .expect("rows the encoder produced decode");
+
+            let mut program = Vec::new();
+            let weight = block(
+                &mut program,
+                leaf,
+                &[Extent::Static(IN_DIM), Extent::Static(ROWS)],
+            );
+            let activation = block(
+                &mut program,
+                dense,
+                &[Extent::Static(tokens), Extent::Static(IN_DIM)],
+            );
+            let view = append(
+                &mut program,
+                Op::Elementwise {
+                    dtype: dense,
+                    body: ScalarOp::Identity,
+                    operands: alloc::vec![(weight, IndexMap::Affine(map::projection(2, &[0, 1])))],
+                    name: None,
+                },
+            );
+            let product = append(
+                &mut program,
+                Op::Elementwise {
+                    dtype: dense,
+                    body: ScalarOp::Multiply,
+                    operands: alloc::vec![
+                        (view, IndexMap::Affine(map::projection(3, &[1, 2]))),
+                        (activation, IndexMap::Affine(map::projection(3, &[0, 1]))),
+                    ],
+                    name: None,
+                },
+            );
+            let sum = append(
+                &mut program,
+                Op::Reduce(Reduce {
+                    dtype: dense,
+                    body: ScalarOp::Add,
+                    init: ReduceInit::Zero,
+                    operand: product,
+                    in_map: IndexMap::Affine(map::projection(3, &[0, 1, 2])),
+                    out_map: IndexMap::Affine(map::projection(3, &[0, 2])),
+                    keep: Keep::Reduce,
+                    name: None,
+                }),
+            );
+            let blocks = [
+                QuantizedBlock::Packed {
+                    codec: format,
+                    bytes: rows.as_bytes(),
+                },
+                QuantizedBlock::from(activation_values.as_slice()),
+            ];
+
+            let Ok(fused) = evaluate_quantized(&program, &[], &blocks, &[sum]) else {
+                continue;
+            };
+            let fused = fused.root().to_vec();
+            let materialized = evaluate_quantized(&program, &[], &blocks, &[view, sum])
+                .expect("a format the fused product evaluates also evaluates materialized")
+                .get(sum)
+                .expect("the reduce output was requested")
+                .0
+                .to_vec();
+            let reference: Vec<_> = (0..tokens as usize)
+                .flat_map(|token| (0..ROWS as usize).map(move |row| (token, row)))
+                .map(|(token, row)| {
+                    (0..IN_DIM as usize).fold(0.0, |total, depth| {
+                        total
+                            + activation_values[token * IN_DIM as usize + depth]
+                                * decoded[row * IN_DIM as usize + depth]
+                    })
+                })
+                .collect();
+
+            let failures = compare_rows_relative_to_norm(
+                &std::format!("{format:?} at {tokens} tokens"),
+                tokens as usize,
+                1e-3,
+                &ParityRun {
+                    label: "reference",
+                    values: &reference,
+                },
+                &[
+                    ParityRun {
+                        label: "fused",
+                        values: &fused,
+                    },
+                    ParityRun {
+                        label: "materialized",
+                        values: &materialized,
+                    },
+                ],
+            );
+            assert!(failures.is_empty(), "{failures:?}");
+            compared += 1;
+        }
+    }
+    assert!(
+        compared > 0,
+        "some packed format evaluated at both token counts"
     );
 }

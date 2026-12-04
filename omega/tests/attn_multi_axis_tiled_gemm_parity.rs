@@ -16,10 +16,13 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use proxima_gguf::quant::q4_k::{BLOCK_BYTES, QK_K, dequantize, quantize};
+use proxima_numeric::DType;
 use proxima_tensor::cpu::evaluate_quantized;
 use proxima_tensor::test_support::Lcg;
-use proxima_tensor::{Extent, IndexMap, Keep, NodeId, Op, QuantizedBlock, Reduce, ReduceInit, ScalarOp, append, projection};
-use proxima_numeric::{DType};
+use proxima_tensor::{
+    Extent, IndexMap, Keep, NodeId, Op, QuantizedBlock, Reduce, ReduceInit, ScalarOp, append,
+    projection,
+};
 
 fn random_vec(seed: u64, count: usize) -> Vec<f32> {
     let mut lcg = Lcg(seed);
@@ -235,16 +238,14 @@ fn metal_takes_the_tiled_path_and_agrees_with_the_independent_reference_on_a_two
         proxima_numeric::NumericPolicy::default(),
     )
     .expect("the synthetic program binds");
-    proxima_tensor::correct_packed_matmul_layouts(&mut bound);
+    proxima_tensor::correct_packed_matmul_layouts(&mut bound)
+        .expect("packed operands address at their native layout");
     let resolved = bound
         .iter()
         .find(|op| op.node == sum)
         .expect("the reduce node is bound");
-    let kernel = omega::emit(
-        resolved,
-        proxima_numeric::NumericPolicy::default(),
-    )
-    .expect("the synthetic program emits");
+    let kernel = omega::emit(resolved, proxima_numeric::NumericPolicy::default())
+        .expect("the synthetic program emits");
     assert!(
         kernel.source.contains("simdgroup_multiply_accumulate"),
         "degenerate gate: this shape must take the tiled-gemm path, not row-blocked or generic \
@@ -344,16 +345,14 @@ fn metal_decode_shaped_attention_matmul_stays_on_the_row_blocked_vector_path() {
         proxima_numeric::NumericPolicy::default(),
     )
     .expect("the synthetic program binds");
-    proxima_tensor::correct_packed_matmul_layouts(&mut bound);
+    proxima_tensor::correct_packed_matmul_layouts(&mut bound)
+        .expect("packed operands address at their native layout");
     let resolved = bound
         .iter()
         .find(|op| op.node == sum)
         .expect("the reduce node is bound");
-    let kernel = omega::emit(
-        resolved,
-        proxima_numeric::NumericPolicy::default(),
-    )
-    .expect("the synthetic program emits");
+    let kernel = omega::emit(resolved, proxima_numeric::NumericPolicy::default())
+        .expect("the synthetic program emits");
 
     assert!(
         !kernel.source.contains("simdgroup_multiply_accumulate"),

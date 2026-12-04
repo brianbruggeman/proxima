@@ -172,30 +172,10 @@ pub trait Dialect {
     fn divide_assign(&self, target: &str, divisor: &str) -> String {
         format!("{target} /= {divisor}")
     }
-    /// The uniform fields, each already a [`Dialect::array`] declaration, that a dialect whose
-    /// packed operands convert an element offset at run time carries; none by default.
-    fn packed_row_fields(
-        &self,
-        _quantized: &[Option<Codec>],
-        _operand_count: usize,
-    ) -> Vec<String> {
-        Vec::new()
-    }
     /// The statement adding the once-per-output gather base of operand `index` to `offset`, for a
     /// lane fold whose kernel fetched each gathered row before the loop; `None` when the dialect
     /// fetches inside the loop ([`Dialect::gather_fetch`]).
     fn hoisted_gather_base(&self, _index: usize, _offset: &str, _indent: &str) -> Option<String> {
-        None
-    }
-    /// The statements that must precede the read of operand `index` at `offset`, each indented one
-    /// level and newline terminated, or `None` when the read needs none.
-    fn operand_setup(
-        &self,
-        _quantized: &[Option<Codec>],
-        _index: usize,
-        _offset: &str,
-        _indent: &str,
-    ) -> Option<String> {
         None
     }
     /// `op` applied to `args` as one expression, or `None` when the dialect has not moved to the

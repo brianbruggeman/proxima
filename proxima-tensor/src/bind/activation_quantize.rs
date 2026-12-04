@@ -632,7 +632,8 @@ mod tests {
             &Executes::CPU,
         )
         .expect("binds");
-        correct_packed_matmul_layouts(&mut resolved);
+        correct_packed_matmul_layouts(&mut resolved)
+            .expect("packed operands address at their native layout");
         resolved
     }
 

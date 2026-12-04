@@ -11,7 +11,9 @@ use std::path::PathBuf;
 
 use omega::Codec;
 use proxima_numeric::{DType, NumericPolicy};
-use proxima_tensor::{Extent, IndexMap, Keep, NodeId, Op, Reduce, ReduceInit, ScalarOp, append, projection};
+use proxima_tensor::{
+    Extent, IndexMap, Keep, NodeId, Op, Reduce, ReduceInit, ScalarOp, append, projection,
+};
 
 /// Set to rewrite the pinned fixtures from the emitter after a deliberate text change, then read `git diff` of the fixture directory.
 const REGENERATE: &str = "OMEGA_REGENERATE_PACKED_ROW_CODECS";
@@ -22,8 +24,22 @@ const OUT_ROWS: u32 = 24;
 
 fn matvec_program(negated: bool) -> (Vec<Op>, NodeId) {
     let mut program = Vec::new();
-    let weight = append(&mut program, Op::Input { dtype: DType::UINT8, shape: vec![Extent::Static(OUT_ROWS), Extent::Static(IN_DIM)], name: None });
-    let activation = append(&mut program, Op::Input { dtype: DType::FLOAT32, shape: vec![Extent::Static(TOKENS), Extent::Static(IN_DIM)], name: None });
+    let weight = append(
+        &mut program,
+        Op::Input {
+            dtype: DType::UINT8,
+            shape: vec![Extent::Static(OUT_ROWS), Extent::Static(IN_DIM)],
+            name: None,
+        },
+    );
+    let activation = append(
+        &mut program,
+        Op::Input {
+            dtype: DType::FLOAT32,
+            shape: vec![Extent::Static(TOKENS), Extent::Static(IN_DIM)],
+            name: None,
+        },
+    );
     let product = append(
         &mut program,
         Op::Elementwise {
@@ -68,16 +84,27 @@ fn matvec_program(negated: bool) -> (Vec<Op>, NodeId) {
 fn emit_msl(codec: Codec, negated: bool) -> omega::Kernel {
     let (program, sum) = matvec_program(negated);
     let shapes = proxima_tensor::infer(&program, &[]).expect("the synthetic program infers");
-    let bound = proxima_tensor::bind(&program, &shapes, &[sum], NumericPolicy::default()).expect("binds");
-    let mut bound: Vec<_> = bound.into_iter().map(|op| fixture_format::reading_packed(op, NodeId(0), codec)).collect();
-    proxima_tensor::correct_packed_matmul_layouts(&mut bound);
-    let resolved = bound.iter().find(|op| op.node == sum).expect("the reduce node is bound");
+    let bound =
+        proxima_tensor::bind(&program, &shapes, &[sum], NumericPolicy::default()).expect("binds");
+    let mut bound: Vec<_> = bound
+        .into_iter()
+        .map(|op| fixture_format::reading_packed(op, NodeId(0), codec))
+        .collect();
+    proxima_tensor::correct_packed_matmul_layouts(&mut bound)
+        .expect("packed operands address at their native layout");
+    let resolved = bound
+        .iter()
+        .find(|op| op.node == sum)
+        .expect("the reduce node is bound");
     omega::emit(resolved, NumericPolicy::default()).expect("emits")
 }
 
 fn fixture(file_name: &str) -> String {
-    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/packed_row_codecs").join(file_name);
-    std::fs::read_to_string(&path).unwrap_or_else(|error| panic!("fixture {} is readable: {error}", path.display()))
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/packed_row_codecs")
+        .join(file_name);
+    std::fs::read_to_string(&path)
+        .unwrap_or_else(|error| panic!("fixture {} is readable: {error}", path.display()))
 }
 
 fn first_difference(actual: &str, expected: &str) -> Option<String> {
@@ -87,9 +114,14 @@ fn first_difference(actual: &str, expected: &str) -> Option<String> {
     loop {
         line_number += 1;
         match (actual_lines.next(), expected_lines.next()) {
-            (None, None) => return (actual != expected).then(|| "line endings or trailing bytes differ".to_string()),
+            (None, None) => {
+                return (actual != expected)
+                    .then(|| "line endings or trailing bytes differ".to_string());
+            }
             (got, want) if got != want => {
-                return Some(format!("line {line_number}: emitted {got:?} but fixture has {want:?}"));
+                return Some(format!(
+                    "line {line_number}: emitted {got:?} but fixture has {want:?}"
+                ));
             }
             _ => {}
         }
@@ -124,7 +156,8 @@ const K_SPLIT_MARKER: &str = "partial_sums";
 #[case::iq3s_plain("iq3s_plain", Codec::Iq3S, false, true)]
 #[case::iq3s_negated_declines_row_blocked("iq3s_negated", Codec::Iq3S, true, false)]
 #[case::f16_plain_takes_the_scalar_run_body("f16_plain", Codec::Float16, false, true)]
-#[case::bf16_plain_takes_the_scalar_run_body("bf16_plain", Codec::BFloat16, false, true)]async fn single_token_matvec_emits_byte_identical_msl_to_the_pinned_fixture(
+#[case::bf16_plain_takes_the_scalar_run_body("bf16_plain", Codec::BFloat16, false, true)]
+async fn single_token_matvec_emits_byte_identical_msl_to_the_pinned_fixture(
     #[case] name: &str,
     #[case] codec: Codec,
     #[case] negated: bool,
@@ -132,14 +165,18 @@ const K_SPLIT_MARKER: &str = "partial_sums";
 ) {
     let kernel = emit_msl(codec, negated);
     if std::env::var_os(REGENERATE).is_some() {
-        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/packed_row_codecs").join(format!("{name}.msl"));
+        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/packed_row_codecs")
+            .join(format!("{name}.msl"));
         std::fs::write(&path, &kernel.source).expect("fixture rewrites");
         return;
     }
     let expected = fixture(&format!("{name}.msl"));
 
     if let Some(difference) = first_difference(&kernel.source, &expected) {
-        panic!("{name}: MSL drifted from tests/fixtures/packed_row_codecs/{name}.msl, first difference at {difference}");
+        panic!(
+            "{name}: MSL drifted from tests/fixtures/packed_row_codecs/{name}.msl, first difference at {difference}"
+        );
     }
     assert_eq!(
         kernel.source.contains(ROW_BLOCKED_MARKER) || kernel.source.contains(K_SPLIT_MARKER),
@@ -150,7 +187,8 @@ const K_SPLIT_MARKER: &str = "partial_sums";
 
 #[test]
 fn first_difference_names_the_line_of_the_first_mismatch() {
-    let difference = first_difference("alpha\nbeta\ngamma\n", "alpha\nbeta\ndelta\n").expect("the third line differs");
+    let difference = first_difference("alpha\nbeta\ngamma\n", "alpha\nbeta\ndelta\n")
+        .expect("the third line differs");
     assert!(difference.starts_with("line 3:"), "{difference}");
     assert_eq!(first_difference("alpha\nbeta\n", "alpha\nbeta\n"), None);
 }

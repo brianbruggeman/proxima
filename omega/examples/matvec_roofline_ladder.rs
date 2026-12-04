@@ -153,7 +153,6 @@ mod fixture_format;
 mod ladder {
     use super::fixture_format;
 
-
     use core::ffi::c_void;
     use core::ptr::NonNull;
     use std::collections::{BTreeMap, BTreeSet};
@@ -180,9 +179,12 @@ mod ladder {
     use proxima_gguf::quant::{QuantError, q4_k, q5_k, q6_k};
     use proxima_gguf::types::GgmlType;
     use proxima_numeric::codec::Codec;
-    use proxima_tensor::test_support::Lcg;
-    use proxima_tensor::{BoundOp, BoundOpKind, Extent, IndexMap, Keep, NodeId, Op, QuantizedBlock, Reduce, ReduceInit, ScalarOp, append, bind, correct_packed_matmul_layouts, infer, map};
     use proxima_numeric::{DType, NumericPolicy};
+    use proxima_tensor::test_support::Lcg;
+    use proxima_tensor::{
+        BoundOp, BoundOpKind, Extent, IndexMap, Keep, NodeId, Op, QuantizedBlock, Reduce,
+        ReduceInit, ScalarOp, append, bind, correct_packed_matmul_layouts, infer, map,
+    };
 
     use crate::support::production_numeric_policy;
 
@@ -3615,7 +3617,8 @@ kernel void q6k_matvec_l3_shape(
             .into_iter()
             .map(|op| fixture_format::reading_packed(op, weight_node, codec))
             .collect();
-        correct_packed_matmul_layouts(&mut bound_ops);
+        correct_packed_matmul_layouts(&mut bound_ops)
+            .expect("packed operands address at their native layout");
         let bound = bound_ops
             .into_iter()
             .find(|op| op.node == sums[0])

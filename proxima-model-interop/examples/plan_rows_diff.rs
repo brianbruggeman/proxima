@@ -12,12 +12,13 @@ use memmap2::Mmap;
 use omega::emit_cuda_with_policy;
 use proxima_gguf::{GgmlType, parse_complete};
 use proxima_model_interop::{Codec, KvLayout, bind_checkpoint_with_kv_layout};
-use proxima_tensor::spec::LayerCacheRoots;
+use proxima_numeric::NumericPolicy;
 use proxima_tensor::bind::{LeafFormats, bind_with_fusion_and_leaf_formats};
+use proxima_tensor::spec::LayerCacheRoots;
 use proxima_tensor::{
-    BoundOp, Executes, NodeId, Op, QuantizedBlock, block_node_ids, correct_packed_matmul_layouts, infer, prune_dead,
+    BoundOp, Executes, NodeId, Op, QuantizedBlock, block_node_ids, correct_packed_matmul_layouts,
+    infer, prune_dead,
 };
-use proxima_numeric::{NumericPolicy};
 
 const ROW_COUNTS: [u64; 5] = [2, 17, 277, 511, 512];
 
@@ -74,8 +75,8 @@ fn skeleton_and_numbers(text: &str) -> (String, Vec<i128>) {
     let characters: Vec<char> = text.chars().collect();
     let mut index = 0;
     while index < characters.len() {
-        let negative = characters[index] == '-'
-            && characters.get(index + 1).is_some_and(char::is_ascii_digit);
+        let negative =
+            characters[index] == '-' && characters.get(index + 1).is_some_and(char::is_ascii_digit);
         if characters[index].is_ascii_digit() || negative {
             let start = index;
             index += 1;
@@ -94,14 +95,12 @@ fn skeleton_and_numbers(text: &str) -> (String, Vec<i128>) {
 }
 
 fn text_hash(text: &str) -> u64 {
-    text.bytes()
-        .fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3))
+    text.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
+        (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
+    })
 }
 
-fn digest(
-    resolved: &BoundOp,
-    policy: NumericPolicy,
-) -> Result<OpDigest, DiffError> {
+fn digest(resolved: &BoundOp, policy: NumericPolicy) -> Result<OpDigest, DiffError> {
     let (skeleton, numbers) = skeleton_and_numbers(&format!("{resolved:?}"));
     let kernel = emit_cuda_with_policy(resolved, policy).map_err(failed)?;
     Ok(OpDigest {
@@ -133,7 +132,10 @@ fn print_gemm_operands(
                 format!("node{} codec={format:?} layout={layout:?} {head}", node.0)
             })
             .collect();
-        println!("gemm entry={} dtype={:?} operands={operands:#?}", kernel.entry, op.dtype);
+        println!(
+            "gemm entry={} dtype={:?} operands={operands:#?}",
+            kernel.entry, op.dtype
+        );
     }
     Ok(())
 }
@@ -157,7 +159,7 @@ fn bind_at(
     )
     .map_err(failed)?;
     let mut resolved = prune_dead(bound, outputs);
-    correct_packed_matmul_layouts(&mut resolved);
+    correct_packed_matmul_layouts(&mut resolved).map_err(failed)?;
     if env::var_os("PLAN_ROWS_DIFF_GEMM").is_some() && symbols[0] == 512 {
         print_gemm_operands(program, policy, &resolved)?;
     }
@@ -191,8 +193,13 @@ fn compare(label: &str, per_rows: &[(u64, Vec<OpDigest>)]) -> Tally {
     let mut tally = Tally::default();
     let reference = &per_rows[0].1;
     if per_rows.iter().any(|(_, ops)| ops.len() != reference.len()) {
-        let counts: Vec<_> = per_rows.iter().map(|(rows, ops)| (*rows, ops.len())).collect();
-        tally.details.push(format!("{label}: op counts differ {counts:?}"));
+        let counts: Vec<_> = per_rows
+            .iter()
+            .map(|(rows, ops)| (*rows, ops.len()))
+            .collect();
+        tally
+            .details
+            .push(format!("{label}: op counts differ {counts:?}"));
         return tally;
     }
     tally.ops = reference.len();
@@ -202,13 +209,22 @@ fn compare(label: &str, per_rows: &[(u64, Vec<OpDigest>)]) -> Tally {
     tally
 }
 
-fn compare_position(label: &str, position: usize, per_rows: &[(u64, Vec<OpDigest>)], tally: &mut Tally) {
+fn compare_position(
+    label: &str,
+    position: usize,
+    per_rows: &[(u64, Vec<OpDigest>)],
+    tally: &mut Tally,
+) {
     let base = &per_rows[0].1[position];
     let at = |rows_index: usize| &per_rows[rows_index].1[position];
-    let differs = |field: &dyn Fn(&OpDigest) -> bool| (1..per_rows.len()).any(|index| field(at(index)));
+    let differs =
+        |field: &dyn Fn(&OpDigest) -> bool| (1..per_rows.len()).any(|index| field(at(index)));
     if differs(&|op| op.kind != base.kind || op.skeleton != base.skeleton) {
         tally.skeleton_differs += 1;
-        tally.details.push(format!("{label} op {position} {}: skeleton differs", base.kind));
+        tally.details.push(format!(
+            "{label} op {position} {}: skeleton differs",
+            base.kind
+        ));
         return;
     }
     tally.count_differs += usize::from(differs(&|op| op.numbers.len() != base.numbers.len()));
@@ -218,7 +234,10 @@ fn compare_position(label: &str, position: usize, per_rows: &[(u64, Vec<OpDigest
             .iter()
             .map(|(rows, ops)| (*rows, ops[position].entry.as_str()))
             .collect();
-        tally.details.push(format!("{label} op {position} {}: kernel entry {entries:?}", base.kind));
+        tally.details.push(format!(
+            "{label} op {position} {}: kernel entry {entries:?}",
+            base.kind
+        ));
     }
     tally.source_differs += usize::from(differs(&|op| op.source_hash != base.source_hash));
     let threads: Vec<(u64, i128)> = per_rows
@@ -227,7 +246,10 @@ fn compare_position(label: &str, position: usize, per_rows: &[(u64, Vec<OpDigest
         .collect();
     if !affine(&threads) {
         tally.threads_non_affine += 1;
-        tally.details.push(format!("{label} op {position} {}: grid threads {threads:?}", base.kind));
+        tally.details.push(format!(
+            "{label} op {position} {}: grid threads {threads:?}",
+            base.kind
+        ));
     }
     for field in 0..base.numbers.len() {
         let values: Vec<(u64, i128)> = per_rows
@@ -239,7 +261,10 @@ fn compare_position(label: &str, position: usize, per_rows: &[(u64, Vec<OpDigest
             tally.varying_fields += 1;
             if !affine(&values) {
                 tally.non_affine_fields += 1;
-                tally.details.push(format!("{label} op {position} {} field {field}: {values:?}", base.kind));
+                tally.details.push(format!(
+                    "{label} op {position} {} field {field}: {values:?}",
+                    base.kind
+                ));
             }
         }
     }
@@ -259,22 +284,36 @@ fn report(label: &str, tally: &Tally) {
         tally.non_affine_fields,
         tally.threads_non_affine,
     );
-    tally.details.iter().filter(|line| line.contains("kernel entry") || line.contains("skeleton")).take(6).for_each(|line| println!("  {line}"));
+    tally
+        .details
+        .iter()
+        .filter(|line| line.contains("kernel entry") || line.contains("skeleton"))
+        .take(6)
+        .for_each(|line| println!("  {line}"));
 }
 
 fn run() -> Result<(), DiffError> {
     let mut args = env::args().skip(1);
     let path = args.next().ok_or(DiffError::Usage)?;
-    let capacity: u64 = args.next().map_or(Ok(1376), |text| text.parse().map_err(failed))?;
+    let capacity: u64 = args
+        .next()
+        .map_or(Ok(1376), |text| text.parse().map_err(failed))?;
     let file = File::open(&path).map_err(failed)?;
     let mapping = unsafe { Mmap::map(&file) }.map_err(failed)?;
     let parsed = parse_complete(&mapping).map_err(failed)?;
-    let tensors: BTreeMap<String, GgmlType> =
-        parsed.tensors.iter().map(|info| (info.name.clone(), info.ggml_type)).collect();
-    let bound = bind_checkpoint_with_kv_layout(&parsed, &mapping, KvLayout::SlidingRing).map_err(failed)?;
+    let tensors: BTreeMap<String, GgmlType> = parsed
+        .tensors
+        .iter()
+        .map(|info| (info.name.clone(), info.ggml_type))
+        .collect();
+    let bound =
+        bind_checkpoint_with_kv_layout(&parsed, &mapping, KvLayout::SlidingRing).map_err(failed)?;
     let program = &bound.program;
     let formats = leaf_formats(program, &tensors);
-    let packed_inputs = block_node_ids(program).iter().filter(|node| formats.get(**node).is_some()).count();
+    let packed_inputs = block_node_ids(program)
+        .iter()
+        .filter(|node| formats.get(**node).is_some())
+        .count();
     let policy = NumericPolicy::llama_relaxed()
         .with_epilogue_sources(true)
         .with_activation_quantization(true)
@@ -289,11 +328,21 @@ fn run() -> Result<(), DiffError> {
         .collect();
     let mut with_logits = cache_roots.clone();
     with_logits.push(bound.logits_root);
-    println!("model={path} program_ops={} packed_inputs={} kv_capacity={capacity}", program.len(), packed_inputs);
+    println!(
+        "model={path} program_ops={} packed_inputs={} kv_capacity={capacity}",
+        program.len(),
+        packed_inputs
+    );
     for (label, outputs) in [("no_logits", &cache_roots), ("with_logits", &with_logits)] {
         let mut per_rows = Vec::new();
         for rows in ROW_COUNTS {
-            let digests = bind_at(program, &[rows, capacity, capacity], outputs, &formats, policy)?;
+            let digests = bind_at(
+                program,
+                &[rows, capacity, capacity],
+                outputs,
+                &formats,
+                policy,
+            )?;
             per_rows.push((rows, digests));
         }
         report(label, &compare(label, &per_rows));

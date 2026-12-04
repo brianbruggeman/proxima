@@ -49,7 +49,7 @@ pub struct CpuStepPlan {
         StepOptions,
         &bind::LeafFormats,
     ) -> Result<Vec<BoundOp>, TensorError>,
-    finish: fn(&mut [BoundOp], NumericPolicy),
+    finish: fn(&mut [BoundOp], NumericPolicy) -> Result<(), TensorError>,
 }
 
 impl Default for CpuStepPlan {
@@ -126,7 +126,7 @@ impl CpuStepPlan {
             StepOptions,
             &bind::LeafFormats,
         ) -> Result<Vec<BoundOp>, TensorError>,
-        finish: fn(&mut [BoundOp], NumericPolicy),
+        finish: fn(&mut [BoundOp], NumericPolicy) -> Result<(), TensorError>,
     ) -> Self {
         self.binder = binder;
         self.finish = finish;
@@ -270,7 +270,7 @@ impl CpuStepPlan {
         match refit_unadjusted(&state, ops, &next_shapes) {
             Ok(mut unadjusted) => {
                 self.refits += 1;
-                (self.finish)(&mut unadjusted, state.options.numeric_policy);
+                (self.finish)(&mut unadjusted, state.options.numeric_policy)?;
                 let PlanState {
                     program_key,
                     outputs,
@@ -405,7 +405,7 @@ fn bind_class(
         StepOptions,
         &bind::LeafFormats,
     ) -> Result<Vec<BoundOp>, TensorError>,
-    finish: impl Fn(&mut [BoundOp], NumericPolicy),
+    finish: impl Fn(&mut [BoundOp], NumericPolicy) -> Result<(), TensorError>,
 ) -> Result<StepPrepared, TensorError> {
     let (ops, symbols, inferred) = request;
     let shapes = match inferred {
@@ -480,7 +480,10 @@ pub fn probe_kv_padding_for(
 
 /// Without cached-attention streaming nothing is fused, so no cache range can bind padded.
 #[cfg(not(feature = "cached-attention-streaming"))]
-#[expect(clippy::missing_errors_doc, reason = "the streaming-enabled build documents the errors")]
+#[expect(
+    clippy::missing_errors_doc,
+    reason = "the streaming-enabled build documents the errors"
+)]
 pub fn probe_kv_padding(
     _program: &[Op],
     _symbols: &[u64],
@@ -492,7 +495,10 @@ pub fn probe_kv_padding(
 
 /// Without cached-attention streaming nothing is fused, for any target.
 #[cfg(not(feature = "cached-attention-streaming"))]
-#[expect(clippy::missing_errors_doc, reason = "the streaming-enabled build documents the errors")]
+#[expect(
+    clippy::missing_errors_doc,
+    reason = "the streaming-enabled build documents the errors"
+)]
 pub fn probe_kv_padding_for(
     _program: &[Op],
     _symbols: &[u64],
@@ -508,10 +514,10 @@ pub fn probe_kv_padding_for(
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
-    use core::sync::atomic::{AtomicUsize, Ordering};
-    use proxima_numeric::DType;
     use crate::map::{self, IndexMap};
     use crate::op::{Extent, Keep, ReduceInit, append};
+    use core::sync::atomic::{AtomicUsize, Ordering};
+    use proxima_numeric::DType;
 
     const INNER: usize = 8;
     const COLUMNS: usize = 4;
@@ -662,8 +668,12 @@ mod tests {
         bind_step_ops(program, shapes, planning_outputs, options, leaf_formats)
     }
 
-    fn counting_finish(_ops: &mut [BoundOp], _numeric_policy: NumericPolicy) {
+    fn counting_finish(
+        _ops: &mut [BoundOp],
+        _numeric_policy: NumericPolicy,
+    ) -> Result<(), TensorError> {
         FINISH_CALLS.fetch_add(1, Ordering::Relaxed);
+        Ok(())
     }
 
     #[test]
@@ -741,7 +751,8 @@ mod tests {
     }
 
     #[test]
-    fn a_relaxed_plan_binds_the_ops_a_bit_exact_plan_binds_and_hands_only_its_kernels_the_permissions() {
+    fn a_relaxed_plan_binds_the_ops_a_bit_exact_plan_binds_and_hands_only_its_kernels_the_permissions()
+     {
         let (program, _, sum) = matmul();
         let relaxed = NumericPolicy::fast().with_flash_narrowing(true);
         let exact = NumericPolicy::bit_exact().with_flash_narrowing(true);
@@ -754,15 +765,25 @@ mod tests {
             let relaxed_state = relaxed_plan.state.as_ref().expect("relaxed plan is bound");
             let exact_state = exact_plan.state.as_ref().expect("exact plan is bound");
 
-            assert_eq!(relaxed_state.options.numeric_policy, exact,
-                "the bind policy of a relaxed plan is bit exact plus its flash narrowing at {rows} rows");
-            assert_eq!(relaxed_state.prepared.unadjusted, exact_state.prepared.unadjusted,
-                "the bound ops do not depend on the kernel permissions at {rows} rows");
-            assert_eq!(relaxed_state.prepared.numeric_policy, relaxed,
-                "the kernels of a relaxed plan keep its permissions at {rows} rows");
+            assert_eq!(
+                relaxed_state.options.numeric_policy, exact,
+                "the bind policy of a relaxed plan is bit exact plus its flash narrowing at {rows} rows"
+            );
+            assert_eq!(
+                relaxed_state.prepared.unadjusted, exact_state.prepared.unadjusted,
+                "the bound ops do not depend on the kernel permissions at {rows} rows"
+            );
+            assert_eq!(
+                relaxed_state.prepared.numeric_policy, relaxed,
+                "the kernels of a relaxed plan keep its permissions at {rows} rows"
+            );
             assert_eq!(exact_state.prepared.numeric_policy, exact);
         }
-        assert_eq!((relaxed_plan.binds(), relaxed_plan.refits()), (1, 1), "the second width patches, not rebinds");
+        assert_eq!(
+            (relaxed_plan.binds(), relaxed_plan.refits()),
+            (1, 1),
+            "the second width patches, not rebinds"
+        );
     }
 
     #[test]
@@ -777,8 +798,15 @@ mod tests {
         for policy in policies {
             let mut plan = CpuStepPlan::with_numeric_policy(policy);
             planned(&mut plan, 7, &program, 3, &[sum]).expect("bind under the policy");
-            let bound = plan.state.as_ref().map(|state| state.prepared.numeric_policy);
-            assert_eq!(bound, Some(policy), "the bound step carries the plan's policy");
+            let bound = plan
+                .state
+                .as_ref()
+                .map(|state| state.prepared.numeric_policy);
+            assert_eq!(
+                bound,
+                Some(policy),
+                "the bound step carries the plan's policy"
+            );
         }
     }
 
@@ -801,7 +829,11 @@ mod tests {
             &mut program,
             Op::Input {
                 dtype,
-                shape: vec![Extent::Symbolic(0), Extent::Symbolic(1), Extent::Symbolic(2)],
+                shape: vec![
+                    Extent::Symbolic(0),
+                    Extent::Symbolic(1),
+                    Extent::Symbolic(2),
+                ],
                 name: Some("scores".into()),
             },
         );
@@ -861,7 +893,11 @@ mod tests {
             .collect();
         let shifts: Vec<_> = scores
             .chunks(keys)
-            .map(|row| row.iter().copied().fold(row[0], |best, value| best.max(value)))
+            .map(|row| {
+                row.iter()
+                    .copied()
+                    .fold(row[0], |best, value| best.max(value))
+            })
             .collect();
         let expected: Vec<_> = scores
             .chunks(keys)
@@ -899,14 +935,26 @@ mod tests {
 
         let exact_bits: Vec<_> = exact.iter().map(|value| value.to_bits()).collect();
         let expected_bits: Vec<_> = expected.iter().map(|value| value.to_bits()).collect();
-        assert_eq!(exact_bits, expected_bits, "an exact policy keeps libm exp and the k-order sum");
+        assert_eq!(
+            exact_bits, expected_bits,
+            "an exact policy keeps libm exp and the k-order sum"
+        );
         let worst = relaxed
             .iter()
             .zip(&expected)
             .map(|(got, want)| ((got - want) / want).abs())
-            .fold(0.0, |worst, error| if error > worst { error } else { worst });
-        assert!(worst <= 5.0e-6, "relaxed sum of exp drifted {worst} relative to libm");
-        assert_ne!(relaxed, exact, "the relaxed policy never reached the approximate exp");
+            .fold(
+                0.0,
+                |worst, error| if error > worst { error } else { worst },
+            );
+        assert!(
+            worst <= 5.0e-6,
+            "relaxed sum of exp drifted {worst} relative to libm"
+        );
+        assert_ne!(
+            relaxed, exact,
+            "the relaxed policy never reached the approximate exp"
+        );
     }
 
     #[test]

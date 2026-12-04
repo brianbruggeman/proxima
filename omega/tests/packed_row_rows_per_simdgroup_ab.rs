@@ -14,9 +14,12 @@
 
 mod fixture_format;
 
-use proxima_tensor::test_support::Lcg;
-use proxima_tensor::{Extent, IndexMap, Keep, NodeId, Op, QuantizedBlock, Reduce, ReduceInit, ScalarOp, append, projection};
 use proxima_numeric::{DType, NumericPolicy};
+use proxima_tensor::test_support::Lcg;
+use proxima_tensor::{
+    Extent, IndexMap, Keep, NodeId, Op, QuantizedBlock, Reduce, ReduceInit, ScalarOp, append,
+    projection,
+};
 
 fn random_vec(seed: u64, count: usize) -> Vec<f32> {
     let mut lcg = Lcg(seed);
@@ -186,7 +189,8 @@ fn default_env_emits_node_94_shape_for_diffing_against_the_capture() {
         .into_iter()
         .map(|op| fixture_format::reading_packed(op, NodeId(0), omega::Codec::Q4_0))
         .collect();
-    proxima_tensor::correct_packed_matmul_layouts(&mut bound);
+    proxima_tensor::correct_packed_matmul_layouts(&mut bound)
+        .expect("packed operands address at their native layout");
     let resolved = bound
         .iter()
         .find(|op| op.node == sum)

@@ -59,8 +59,11 @@ fn run() -> anyhow::Result<()> {
     use proxima_gguf::parser::{GgufEvent, GgufParser};
     use proxima_gguf::pipe::ParsedGguf;
     use proxima_gguf::types::GgmlType;
-    use proxima_tensor::{Extent, IndexMap, Keep, NodeId, Op, Reduce, ReduceInit, ScalarOp, append, bind, correct_packed_matmul_layouts, infer, projection, test_support::Lcg};
     use proxima_numeric::{DType, NumericPolicy};
+    use proxima_tensor::{
+        Extent, IndexMap, Keep, NodeId, Op, Reduce, ReduceInit, ScalarOp, append, bind,
+        correct_packed_matmul_layouts, infer, projection, test_support::Lcg,
+    };
 
     const REAL_GEMMA4_GGUF_ENV: &str = "PROXIMA_GEMMA4_E2B_GGUF";
 
@@ -864,7 +867,7 @@ fn run() -> anyhow::Result<()> {
             .into_iter()
             .map(|op| fixture_format::reading_packed(op, weight_node, omega::Codec::Q4_0))
             .collect();
-        correct_packed_matmul_layouts(&mut bound_ops);
+        correct_packed_matmul_layouts(&mut bound_ops)?;
         let bound = bound_ops
             .into_iter()
             .find(|op| op.node == gate_node)
@@ -911,10 +914,7 @@ fn run() -> anyhow::Result<()> {
                     ("PROXIMA_TILED_GEMM_WIDE_WEIGHT_STAGE", Some("1")),
                     ("PROXIMA_TILED_GEMM_DIRECT_STORE", dstore_env),
                 ],
-                || {
-                    omega::emit(&bound, numeric_policy)
-                        .context("Q4_0 new-copyout kernel emits")
-                },
+                || omega::emit(&bound, numeric_policy).context("Q4_0 new-copyout kernel emits"),
             )?;
             let (old_source, params) = render_old_copyout(&kernel_new.source)?;
             println!(

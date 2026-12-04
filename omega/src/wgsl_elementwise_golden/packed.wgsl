@@ -116,8 +116,6 @@ struct Uniforms {
     extents: array<i32, 1>,
     operand_base: array<i32, 1>,
     operand_strides: array<array<i32, 1>, 1>,
-    packed_row_count: array<i32, 1>,
-    packed_contraction_width: array<i32, 1>,
 };
 
 @group(0) @binding(0) var<storage, read> in0: array<u32>;
@@ -134,8 +132,7 @@ fn omega_wgsl_elementwise_r1_n1_identity_wide_cY85c28a19efc8f729(@builtin(global
     var off0: i32 = u.operand_base[0];
     off0 += coord[0] * u.operand_strides[0][0];
     var scratch: array<f32, 1>;
-    let off0_physical: i32 = (off0 % u.packed_row_count[0]) * u.packed_contraction_width[0] + off0 / u.packed_row_count[0];
-    scratch[0] = packed_element_0(u32((((u32(off0_physical)) / 256u) * 144u)), u32(((u32(off0_physical)) % 256u)));
+    scratch[0] = packed_element_0(u32((((u32(off0)) / 256u) * 144u)), u32(((u32(off0)) % 256u)));
     let step0: f32 = scratch[0];
     out[gid] = step0;
 }

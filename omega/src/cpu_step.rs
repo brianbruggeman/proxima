@@ -29,9 +29,13 @@ pub fn cpu_step_binder(
 
 /// Brings ops a refit patched to what [`cpu_step_binder`] produces: the shared layout
 /// correction and [`lower`](crate::lowering::lower), both idempotent on ops the binder finished.
-pub fn cpu_step_finish(ops: &mut [BoundOp], policy: NumericPolicy) {
-    correct_packed_matmul_layouts(ops);
+///
+/// # Errors
+/// A packed operand whose axis roles its contraction does not determine.
+pub fn cpu_step_finish(ops: &mut [BoundOp], policy: NumericPolicy) -> Result<(), TensorError> {
+    correct_packed_matmul_layouts(ops)?;
     crate::lowering::lower(ops, policy, &Executes::CPU);
+    Ok(())
 }
 
 /// A [`CpuStepPlan`] that binds through [`cpu_step_binder`] and finishes refit patches with

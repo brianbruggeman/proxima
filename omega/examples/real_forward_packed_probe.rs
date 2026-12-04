@@ -25,9 +25,9 @@ mod fixture_format;
 
 use std::collections::BTreeSet;
 
+use proxima_numeric::NumericPolicy;
 use proxima_tensor::spec::gqa_cached_forward_program;
 use proxima_tensor::{BoundOpKind, Keep, NodeId, bind, correct_packed_matmul_layouts, infer};
-use proxima_numeric::{NumericPolicy};
 
 /// One row of step 1's rejection table: how many ops in this (tensor family,
 /// gate) bucket share this shape, and the shape itself -- printed rather than
@@ -132,12 +132,13 @@ fn main() {
     bound = bound
         .into_iter()
         .map(|op| {
-            q4k_operands
-                .iter()
-                .fold(op, |described, node| fixture_format::reading_packed(described, *node, weight_format))
+            q4k_operands.iter().fold(op, |described, node| {
+                fixture_format::reading_packed(described, *node, weight_format)
+            })
         })
         .collect();
-    correct_packed_matmul_layouts(&mut bound);
+    correct_packed_matmul_layouts(&mut bound)
+        .expect("packed operands address at their native layout");
 
     let mut reduce_with_packed_operand = 0usize;
     let mut row_blocked = 0usize;
@@ -215,7 +216,9 @@ fn main() {
                         .iter()
                         .find(|(candidate, _, _, _)| *candidate == node)
                 })
-                .map(|(_, layout, _, _)| reduce_dims.iter().map(|&dim| layout.stride(dim)).collect())
+                .map(|(_, layout, _, _)| {
+                    reduce_dims.iter().map(|&dim| layout.stride(dim)).collect()
+                })
                 .unwrap_or_default();
 
             let reason = match omega::msl::diagnose_packed_row_block(op, &quantized) {
@@ -235,11 +238,8 @@ fn main() {
             entry.count += 1;
         }
 
-        let kernel = omega::emit(
-            op,
-            proxima_numeric::NumericPolicy::default(),
-        )
-        .expect("the real forward's own bound ops emit");
+        let kernel = omega::emit(op, proxima_numeric::NumericPolicy::default())
+            .expect("the real forward's own bound ops emit");
         // `q4k_run8`/`q4k_element`'s own FUNCTION DEFINITIONS are always
         // part of the emitted prelude regardless of which path a given
         // reduce body takes, so the marker has to be the CALL SITE, not the

@@ -55,7 +55,6 @@ pub fn elementwise<D: Dialect>(
         array(&index, "operand_base", &[operand_count])?,
         array(&index, "operand_strides", &[operand_count, rank_len])?,
     ];
-    fields.extend(dialect.packed_row_fields(quantized, operand_count));
     if gathers > 0 {
         fields.push(array(&index, "gather_index_base", &[gathers])?);
         fields.push(array(&index, "gather_index_strides", &[gathers, rank_len])?);
@@ -148,9 +147,6 @@ pub fn elementwise<D: Dialect>(
     source.push_str(&format!("    {scratch}\n"));
     for (position, codec) in quantized.iter().enumerate() {
         let offset = format!("off{position}");
-        if let Some(setup) = dialect.operand_setup(quantized, position, &offset, "    ") {
-            source.push_str(&setup);
-        }
         let read = dialect
             .operand_read(quantized, position, &offset, element_type)
             .ok_or(Refusal::NoSpelling("operand read"))?;

@@ -37,9 +37,11 @@ mod fixture_format;
 
 use std::collections::BTreeSet;
 
+use proxima_numeric::NumericPolicy;
 use proxima_tensor::spec::gqa_cached_forward_program;
-use proxima_tensor::{BoundOpKind, Keep, NodeId, Op, ScalarOp, bind, correct_packed_matmul_layouts, infer};
-use proxima_numeric::{NumericPolicy};
+use proxima_tensor::{
+    BoundOpKind, Keep, NodeId, Op, ScalarOp, bind, correct_packed_matmul_layouts, infer,
+};
 
 #[cfg(feature = "instrument")]
 struct RejectionShape {
@@ -118,12 +120,13 @@ fn main() {
     bound = bound
         .into_iter()
         .map(|op| {
-            q4k_operands
-                .iter()
-                .fold(op, |described, node| fixture_format::reading_packed(described, *node, omega::Codec::Q4K))
+            q4k_operands.iter().fold(op, |described, node| {
+                fixture_format::reading_packed(described, *node, omega::Codec::Q4K)
+            })
         })
         .collect();
-    correct_packed_matmul_layouts(&mut bound);
+    correct_packed_matmul_layouts(&mut bound)
+        .expect("packed operands address at their native layout");
 
     #[cfg(feature = "instrument")]
     let mut rejection_table: std::collections::BTreeMap<
@@ -193,10 +196,8 @@ fn main() {
 
         #[cfg(feature = "instrument")]
         {
-            let quantized: Vec<Option<omega::Codec>> = operands
-                .iter()
-                .map(|(_, _, _, format)| *format)
-                .collect();
+            let quantized: Vec<Option<omega::Codec>> =
+                operands.iter().map(|(_, _, _, format)| *format).collect();
             let packed_reason = match omega::msl::diagnose_packed_row_block(op, &quantized) {
                 Ok(()) => "PASS (row-blocked)".to_string(),
                 Err(rejection) => format!("packed_row_block: {rejection:?}"),

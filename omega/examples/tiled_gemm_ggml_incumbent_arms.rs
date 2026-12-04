@@ -84,8 +84,11 @@ fn run() -> anyhow::Result<()> {
     use proxima_gguf::parser::{GgufEvent, GgufParser};
     use proxima_gguf::pipe::ParsedGguf;
     use proxima_gguf::types::GgmlType;
-    use proxima_tensor::{Extent, IndexMap, Keep, NodeId, Op, QuantizedBlock, Reduce, ReduceInit, ScalarOp, append, bind, correct_packed_matmul_layouts, infer, projection};
     use proxima_numeric::{DType, NumericPolicy};
+    use proxima_tensor::{
+        Extent, IndexMap, Keep, NodeId, Op, QuantizedBlock, Reduce, ReduceInit, ScalarOp, append,
+        bind, correct_packed_matmul_layouts, infer, projection,
+    };
 
     const REAL_GEMMA4_GGUF_ENV: &str = "PROXIMA_GEMMA4_E2B_GGUF";
 
@@ -629,7 +632,7 @@ fn run() -> anyhow::Result<()> {
         .into_iter()
         .map(|op| fixture_format::reading_packed(op, weight_node, omega::Codec::Q4_0))
         .collect();
-    correct_packed_matmul_layouts(&mut bound_ops);
+    correct_packed_matmul_layouts(&mut bound_ops)?;
     let bound = bound_ops
         .into_iter()
         .find(|op| op.node == gate_node)

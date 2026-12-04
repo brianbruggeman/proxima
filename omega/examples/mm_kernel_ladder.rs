@@ -50,9 +50,12 @@ mod ladder {
         MTLLibrary, MTLMathMode, MTLResourceOptions, MTLSize,
     };
     use proxima_gguf::quant::q4_0::{BLOCK_BYTES, QK4_0, quantize};
-    use proxima_tensor::test_support::Lcg;
-    use proxima_tensor::{Extent, IndexMap, Keep, NodeId, Op, Reduce, ReduceInit, ScalarOp, append, bind, correct_packed_matmul_layouts, infer, projection};
     use proxima_numeric::{DType, NumericPolicy};
+    use proxima_tensor::test_support::Lcg;
+    use proxima_tensor::{
+        Extent, IndexMap, Keep, NodeId, Op, Reduce, ReduceInit, ScalarOp, append, bind,
+        correct_packed_matmul_layouts, infer, projection,
+    };
 
     type Device = Retained<ProtocolObject<dyn MTLDevice>>;
     type Queue = Retained<ProtocolObject<dyn MTLCommandQueue>>;
@@ -196,7 +199,7 @@ mod ladder {
             .into_iter()
             .map(|op| fixture_format::reading_packed(op, weight_node, omega::Codec::Q4_0))
             .collect();
-        correct_packed_matmul_layouts(&mut bound_ops);
+        correct_packed_matmul_layouts(&mut bound_ops)?;
         let bound = bound_ops
             .into_iter()
             .find(|op| op.node == sum_node)

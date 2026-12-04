@@ -114,8 +114,6 @@ struct Uniforms {
     reduction_extents: array<i32, 1>,
     operand_base: array<i32, 2>,
     operand_strides: array<array<i32, 2>, 2>,
-    packed_row_count: array<i32, 2>,
-    packed_contraction_width: array<i32, 2>,
     out_base: i32,
     out_strides: array<i32, 2>,
 };
@@ -150,8 +148,7 @@ fn omega_wgsl_reduce_r2_ax0_n2_multiply_add_zero_wide_cY85d76a19efdb1cd3f(@built
         off1 += full_coord[0] * u.operand_strides[1][0];
         off1 += full_coord[1] * u.operand_strides[1][1];
         var scratch: array<f32, 2>;
-        let off0_physical: i32 = (off0 % u.packed_row_count[0]) * u.packed_contraction_width[0] + off0 / u.packed_row_count[0];
-        scratch[0] = packed_element_0(u32((((u32(off0_physical)) / 256u) * 84u)), u32(((u32(off0_physical)) % 256u)));
+        scratch[0] = packed_element_0(u32((((u32(off0)) / 256u) * 84u)), u32(((u32(off0)) % 256u)));
         scratch[1] = in1[off1];
         let step0: f32 = (scratch[0] * scratch[1]);
         let value: f32 = step0;

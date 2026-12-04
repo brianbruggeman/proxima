@@ -2522,7 +2522,7 @@ fn correct_packed_matmul_layouts_derives_ggml_native_strides_for_a_two_axis_outp
         NumericPolicy::bit_exact(),
     )
     .expect("two-axis output group binds");
-    correct_packed_matmul_layouts(&mut built);
+    correct_packed_matmul_layouts(&mut built).expect("the packed operand roles are derivable");
 
     let reduce = built
         .iter()
@@ -2653,7 +2653,7 @@ fn correct_packed_matmul_layouts_derives_ggml_native_strides_for_a_multi_axis_co
         NumericPolicy::bit_exact(),
     )
     .expect("multi-axis contraction group binds");
-    correct_packed_matmul_layouts(&mut built);
+    correct_packed_matmul_layouts(&mut built).expect("the packed operand roles are derivable");
 
     let reduce = built
         .iter()
@@ -2797,7 +2797,7 @@ fn correct_packed_matmul_layouts_leaves_a_routed_reduced_axis_out_of_the_row_wid
         NumericPolicy::bit_exact(),
     )
     .expect("selection fold binds");
-    correct_packed_matmul_layouts(&mut built);
+    correct_packed_matmul_layouts(&mut built).expect("the packed operand roles are derivable");
 
     let reduce = built
         .iter()

@@ -16,10 +16,13 @@
 
 mod fixture_format;
 
+use proxima_numeric::{DType, NumericPolicy};
 use proxima_tensor::cpu::evaluate_quantized;
 use proxima_tensor::test_support::Lcg;
-use proxima_tensor::{Extent, IndexMap, Keep, NodeId, Op, QuantizedBlock, Reduce, ReduceInit, ScalarOp, append, projection};
-use proxima_numeric::{DType, NumericPolicy};
+use proxima_tensor::{
+    Extent, IndexMap, Keep, NodeId, Op, QuantizedBlock, Reduce, ReduceInit, ScalarOp, append,
+    projection,
+};
 
 #[derive(Clone, Copy)]
 enum Codec {
@@ -207,16 +210,14 @@ fn run_case(codec: Codec, tokens: usize) {
         .into_iter()
         .map(|op| fixture_format::reading_packed(op, NodeId(0), codec.packed()))
         .collect();
-    proxima_tensor::correct_packed_matmul_layouts(&mut bound);
+    proxima_tensor::correct_packed_matmul_layouts(&mut bound)
+        .expect("packed operands address at their native layout");
     let resolved = bound
         .iter()
         .find(|op| op.node == sum)
         .expect("the reduce node is bound");
-    let kernel = omega::emit(
-        resolved,
-        proxima_numeric::NumericPolicy::default(),
-    )
-    .expect("the synthetic program emits");
+    let kernel = omega::emit(resolved, proxima_numeric::NumericPolicy::default())
+        .expect("the synthetic program emits");
     // `metal-tiled-gemm` (`crate::sized::TILED_GEMM_MIN_TOKENS`, default 8)
     // is checked FIRST in `push_cooperative_reduce_body`'s own arm order and
     // legitimately supersedes this path once `tokens` clears that

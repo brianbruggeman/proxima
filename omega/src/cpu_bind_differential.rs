@@ -1,7 +1,7 @@
 //! Pins how the reference executor's own bind differs from the shared
 //! [`bind_and_lower`] stage under [`Executes::CPU`], so a switch of the CPU onto the stage knows
 //! what changes. The CPU's sequence is `bind_step_ops` then `assemble_step`'s
-//! `correct_materialized_packed_matmul_layouts` (proxima-tensor/src/cpu/quantized_eval.rs).
+//! `correct_packed_matmul_layouts` (proxima-tensor/src/cpu/quantized_eval.rs).
 
 use std::collections::BTreeMap;
 
@@ -331,7 +331,8 @@ fn cpu_ops(
         bind_unfused(&fixture.program, shapes, &fixture.outputs, numeric, formats)
     }
     .expect("the cpu bind succeeds");
-    proxima_tensor::bind::correct_materialized_packed_matmul_layouts(&mut ops);
+    proxima_tensor::bind::correct_packed_matmul_layouts(&mut ops)
+        .expect("the cpu bind's packed operands have derivable axis roles");
     ops
 }
 
@@ -647,7 +648,7 @@ mod step_plan {
     use proxima_numeric::DType;
     use proxima_numeric::NumericPolicy;
     use proxima_tensor::bind::{
-        LeafFormats, correct_materialized_packed_matmul_layouts, refresh_bound_ops, touches_changed,
+        LeafFormats, correct_packed_matmul_layouts, refresh_bound_ops, touches_changed,
     };
     use proxima_tensor::config::TensorExecutionConfig;
     use proxima_tensor::cpu::{
@@ -797,7 +798,7 @@ mod step_plan {
 
         let mut patched = refresh_bound_ops(&bound, &program, &[sum], &after, &masks, 1, numeric)
             .expect("the patch is accepted");
-        cpu_step_finish(&mut patched, numeric);
+        cpu_step_finish(&mut patched, numeric).expect("the patched ops finish");
 
         let fresh = cpu_step_binder(&program, &after, &[sum], step_options(numeric), &formats)
             .expect("binds at five rows");
@@ -821,14 +822,15 @@ mod step_plan {
                 )
                 .expect("the shared binder binds");
                 let mut finished = bound.clone();
-                cpu_step_finish(&mut finished, numeric);
+                cpu_step_finish(&mut finished, numeric).expect("the finish accepts bound ops");
                 assert_eq!(
                     finished, bound,
                     "{}: the finish is idempotent",
                     fixture.name
                 );
                 let mut assembled = bound.clone();
-                correct_materialized_packed_matmul_layouts(&mut assembled);
+                correct_packed_matmul_layouts(&mut assembled)
+                    .expect("assemble's correction accepts bound ops");
                 assert_eq!(
                     assembled, bound,
                     "{}: assemble's correction is idempotent",

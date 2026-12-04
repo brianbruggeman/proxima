@@ -703,7 +703,7 @@ pub struct StaticArena {
     /// Packed nodes some resolved node reads as a plain f32 operand or a
     /// caller requested as an output; dequantized into their resident slot
     /// once per call. Every other packed node has no f32 slot at all.
-    pub(super) materialize_packed: BTreeMap<NodeId, Option<(usize, usize)>>,
+    pub(super) materialize_packed: BTreeSet<NodeId>,
 }
 
 // `StaticArena::dead`'s own computation -- every `resolved` node neither
@@ -922,7 +922,7 @@ pub(super) fn build_static_arena_with_packed(
     let materialize_packed = packed_nodes_to_materialize(&resolved, &effective_outputs, packed);
     for node in packed_nodes
         .iter()
-        .filter(|node| !materialize_packed.contains_key(node))
+        .filter(|node| !materialize_packed.contains(node))
     {
         buffers[node.0 as usize] = None;
     }
@@ -1159,16 +1159,12 @@ pub(super) fn packed_nodes_to_materialize(
     resolved: &[BoundOp],
     effective_outputs: &[NodeId],
     packed: &BTreeMap<NodeId, QuantizedBlock<'_>>,
-) -> BTreeMap<NodeId, Option<(usize, usize)>> {
-    let mut materialize = BTreeMap::new();
+) -> BTreeSet<NodeId> {
     non_primary_operand_reads(resolved, packed)
-        .map(|(_, operand, row_shape)| (operand, row_shape))
-        .chain(effective_outputs.iter().map(|node| (*node, None)))
-        .filter(|(node, _)| packed.contains_key(node))
-        .for_each(|(node, row_shape)| {
-            materialize.entry(node).or_insert(row_shape);
-        });
-    materialize
+        .map(|(_, operand)| operand)
+        .chain(effective_outputs.iter().copied())
+        .filter(|node| packed.contains_key(node))
+        .collect()
 }
 
 /// Runs `arena`'s already-[`bind::bind`]-resolved program once against this
@@ -1343,7 +1339,7 @@ fn materialize_packed_inputs(
     arena: &mut StaticArena,
     packed: &BTreeMap<NodeId, QuantizedBlock<'_>>,
 ) -> Result<(), TensorError> {
-    for (node, row_shape) in &arena.materialize_packed {
+    for node in &arena.materialize_packed {
         let block = packed.get(node).ok_or_else(|| {
             TensorError::UnboundInputName(format!(
                 "packed node {} named by the plan has no packed operand this call",
@@ -1356,7 +1352,7 @@ fn materialize_packed_inputs(
                 node: *node,
                 reason: "static arena has no f32 slot for this packed node -- the plan did not list it for materialization",
             })?;
-        dequantize_weight_into(*node, block, *row_shape, slot)?;
+        dequantize_weight_into(*node, block, slot)?;
     }
     Ok(())
 }

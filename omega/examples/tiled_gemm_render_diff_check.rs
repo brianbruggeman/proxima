@@ -31,8 +31,11 @@ fn run() -> anyhow::Result<()> {
     use anyhow::Context;
     use std::collections::BTreeMap;
 
-    use proxima_tensor::{Extent, IndexMap, Keep, NodeId, Op, Reduce, ReduceInit, ScalarOp, append, bind, correct_packed_matmul_layouts, infer, projection};
     use proxima_numeric::{DType, NumericPolicy};
+    use proxima_tensor::{
+        Extent, IndexMap, Keep, NodeId, Op, Reduce, ReduceInit, ScalarOp, append, bind,
+        correct_packed_matmul_layouts, infer, projection,
+    };
 
     // -- Q4_0 tiled program: restated verbatim from
     // `tiled_gemm_ggml_incumbent_arms.rs::gate_program` (this repo's own
@@ -156,14 +159,17 @@ fn run() -> anyhow::Result<()> {
             Ok((name, codec))
         })
         .collect::<anyhow::Result<_>>()?;
-    anyhow::ensure!(!codecs.is_empty(), "name at least one weight format as an argument");
+    anyhow::ensure!(
+        !codecs.is_empty(),
+        "name at least one weight format as an argument"
+    );
     // layout correction only needs the weight operand to read a packed leaf; every swept codec
     // below re-describes it
     q4_bound_ops = q4_bound_ops
         .into_iter()
         .map(|op| fixture_format::reading_packed(op, q4_weight, codecs[0].1))
         .collect();
-    correct_packed_matmul_layouts(&mut q4_bound_ops);
+    correct_packed_matmul_layouts(&mut q4_bound_ops)?;
     let q4_bound = q4_bound_ops
         .into_iter()
         .find(|op| op.node == q4_gate)
@@ -200,11 +206,9 @@ fn run() -> anyhow::Result<()> {
                 renders.insert(format!("{codec_label}_{label}"), source);
             }
             let dense_source = temp_env::with_vars(env, || -> anyhow::Result<String> {
-                Ok(
-                    omega::emit(&dense_bound, numeric_policy)
-                        .context("dense kernel emits")?
-                        .source,
-                )
+                Ok(omega::emit(&dense_bound, numeric_policy)
+                    .context("dense kernel emits")?
+                    .source)
             })?;
             renders.insert(format!("dense_{label}"), dense_source);
         }

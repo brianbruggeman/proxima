@@ -6,9 +6,13 @@
 //! a deliberate text change: run the module with `OMEGA_REGENERATE_INT8_EMIT=1` to rewrite them from the emitter;
 //! the tests still catch any other drift.
 
-use proxima_tensor::bind::{LeafFormats, bind_with_fusion_and_leaf_formats};
-use proxima_tensor::{BoundOp, BoundOpKind, Executes, Extent, IndexMap, Keep, NodeId, Op, QuantizedBlock, Reduce, ReduceInit, ScalarOp, append, block_node_ids, correct_packed_matmul_layouts, derive_activation_quantize, infer, projection};
 use proxima_numeric::{DType, NumericPolicy, ScaleArithmetic};
+use proxima_tensor::bind::{LeafFormats, bind_with_fusion_and_leaf_formats};
+use proxima_tensor::{
+    BoundOp, BoundOpKind, Executes, Extent, IndexMap, Keep, NodeId, Op, QuantizedBlock, Reduce,
+    ReduceInit, ScalarOp, append, block_node_ids, correct_packed_matmul_layouts,
+    derive_activation_quantize, infer, projection,
+};
 
 use crate::cuda::emit_cuda_with_policy;
 use crate::lowering::Codec;
@@ -50,7 +54,11 @@ fn gemm_program(tokens: u32) -> (Vec<Op>, NodeId, NodeId) {
 }
 
 fn input(dtype: DType, rows: u32) -> Op {
-    Op::Input { dtype, shape: vec![Extent::Static(rows), Extent::Static(DEPTH)], name: None }
+    Op::Input {
+        dtype,
+        shape: vec![Extent::Static(rows), Extent::Static(DEPTH)],
+        name: None,
+    }
 }
 
 const REGENERATE: &str = "OMEGA_REGENERATE_INT8_EMIT";
@@ -74,24 +82,51 @@ fn derived_ops(codec: Codec, tokens: u32, policy: NumericPolicy) -> Vec<BoundOp>
         })
         .collect();
     let formats = LeafFormats::from_blocks(&program, &blocks);
-    let mut resolved = bind_with_fusion_and_leaf_formats(&program, &shapes, &[sum], policy.reassociation, policy, &formats, &Executes::CPU).expect("binds");
-    correct_packed_matmul_layouts(&mut resolved);
-    derive_activation_quantize(resolved, &program, &shapes, policy, &crate::cuda::executes(&crate::cuda::target::Target::CUDA), None)
+    let mut resolved = bind_with_fusion_and_leaf_formats(
+        &program,
+        &shapes,
+        &[sum],
+        policy.reassociation,
+        policy,
+        &formats,
+        &Executes::CPU,
+    )
+    .expect("binds");
+    correct_packed_matmul_layouts(&mut resolved)
+        .expect("packed operands address at their native layout");
+    derive_activation_quantize(
+        resolved,
+        &program,
+        &shapes,
+        policy,
+        &crate::cuda::executes(&crate::cuda::target::Target::CUDA),
+        None,
+    )
 }
 
 fn emitted_sources(codec: Codec, tokens: u32, policy: NumericPolicy) -> String {
-    derived_ops(codec, tokens, policy).iter().map(|bound| emitted(bound, policy)).collect()
+    derived_ops(codec, tokens, policy)
+        .iter()
+        .map(|bound| emitted(bound, policy))
+        .collect()
 }
 
 fn emitted(bound: &BoundOp, policy: NumericPolicy) -> String {
     let kernel = emit_cuda_with_policy(bound, policy).expect("snapshot op emits");
-    let prologue: String = kernel.prologue.iter().map(|stage| stage.source.as_str()).collect();
+    let prologue: String = kernel
+        .prologue
+        .iter()
+        .map(|stage| stage.source.as_str())
+        .collect();
     format!("{prologue}{}", kernel.source)
 }
 
 fn check_fixtures(cases: &[(&str, Codec, u32)]) {
     for (name, codec, tokens) in cases {
-        let path = format!("{}/tests/fixtures/int8_emit/{name}.cu", env!("CARGO_MANIFEST_DIR"));
+        let path = format!(
+            "{}/tests/fixtures/int8_emit/{name}.cu",
+            env!("CARGO_MANIFEST_DIR")
+        );
         let actual = emitted_sources(*codec, *tokens, default_policy());
         if std::env::var_os(REGENERATE).is_some() {
             std::fs::write(&path, &actual).expect("fixture rewrites");
@@ -132,9 +167,22 @@ fn k_quant_cases() -> [(&'static str, Codec, u32); 6] {
 
 #[test]
 fn the_snapshot_forms_are_the_int8_forms() {
-    for codec in [Codec::Q8_0, Codec::Q5_0, Codec::Pq2_0, Codec::Q4K, Codec::Q5K, Codec::Q6K] {
-        assert!(emitted_sources(codec, 1, default_policy()).contains("__dp4a"), "{codec:?} matvec is not the dp4a form");
-        assert!(emitted_sources(codec, TOKENS, default_policy()).contains("mma.sync"), "{codec:?} gemm is not the int8 mma form");
+    for codec in [
+        Codec::Q8_0,
+        Codec::Q5_0,
+        Codec::Pq2_0,
+        Codec::Q4K,
+        Codec::Q5K,
+        Codec::Q6K,
+    ] {
+        assert!(
+            emitted_sources(codec, 1, default_policy()).contains("__dp4a"),
+            "{codec:?} matvec is not the dp4a form"
+        );
+        assert!(
+            emitted_sources(codec, TOKENS, default_policy()).contains("mma.sync"),
+            "{codec:?} gemm is not the int8 mma form"
+        );
     }
 }
 
@@ -154,25 +202,53 @@ fn quantize_arithmetic(derived: &[BoundOp]) -> ScaleArithmetic {
 fn no_configuration_binds_the_layout_rules_arithmetic() {
     for tokens in [1, TOKENS] {
         let derived = derived_ops(k_quant_cases()[0].1, tokens, default_policy());
-        assert_eq!(quantize_arithmetic(&derived), ScaleArithmetic::InverseOfScale, "{tokens} rows");
-        assert_eq!(ScaleArithmetic::for_rows(u64::from(tokens), default_policy()), ScaleArithmetic::InverseOfScale);
+        assert_eq!(
+            quantize_arithmetic(&derived),
+            ScaleArithmetic::InverseOfScale,
+            "{tokens} rows"
+        );
+        assert_eq!(
+            ScaleArithmetic::for_rows(u64::from(tokens), default_policy()),
+            ScaleArithmetic::InverseOfScale
+        );
     }
 }
 
 #[test]
 fn the_emitted_quantize_text_follows_the_bound_arithmetic() {
     let signatures = [
-        (ScaleArithmetic::InverseOfScale, "d_inv = d == 0.0f ? 0.0f", "x / d"),
+        (
+            ScaleArithmetic::InverseOfScale,
+            "d_inv = d == 0.0f ? 0.0f",
+            "x / d",
+        ),
         (ScaleArithmetic::Quotient, "x / d", "d_inv"),
-        (ScaleArithmetic::ReciprocalMultiply, "d = 1.0f / d_inv;", "d_inv = d == 0.0f"),
+        (
+            ScaleArithmetic::ReciprocalMultiply,
+            "d = 1.0f / d_inv;",
+            "d_inv = d == 0.0f",
+        ),
     ];
     for (arithmetic, present, absent) in signatures {
         let policy = default_policy().with_activation_scale_arithmetic(arithmetic);
         let derived = derived_ops(k_quant_cases()[0].1, TOKENS, policy);
-        assert_eq!(quantize_arithmetic(&derived), arithmetic, "bound arithmetic follows the policy");
-        let quantize = derived.iter().find(|bound| matches!(bound.kind, BoundOpKind::BlockQuantize { .. })).expect("quantize op");
+        assert_eq!(
+            quantize_arithmetic(&derived),
+            arithmetic,
+            "bound arithmetic follows the policy"
+        );
+        let quantize = derived
+            .iter()
+            .find(|bound| matches!(bound.kind, BoundOpKind::BlockQuantize { .. }))
+            .expect("quantize op");
         let text = emitted(quantize, policy);
-        assert!(text.contains(present), "{arithmetic:?} text lacks `{present}`");
-        assert!(!text.contains(absent), "{arithmetic:?} text carries `{absent}`");
+        assert!(
+            text.contains(present),
+            "{arithmetic:?} text lacks `{present}`"
+        );
+        assert!(
+            !text.contains(absent),
+            "{arithmetic:?} text carries `{absent}`"
+        );
     }
 }

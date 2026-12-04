@@ -28,74 +28,152 @@ use crate::op::Extent;
 /// side, axes nest in the order the declared layout strides them -- only
 /// which side sits inside (contiguous) and which sits outside flips.
 ///
-/// A no-op for any operand not in `packed_operands`, and for any `BoundOp`
-/// that is not a `Reduce` (a packed weight only ever reaches this crate as
-/// one operand of a `Multiply`-then-`Add` fold -- see
-/// `proxima-model-interop::bind_matmul_weight`'s own doc).
-pub fn correct_packed_matmul_layouts(resolved: &mut [BoundOp]) {
-    correct_materialized_packed_matmul_layouts(resolved);
-    for bound in resolved.iter_mut() {
-        let extents = bound.extents.clone();
+/// A formatted operand a `Reduce` reads directly is rewritten in place. A
+/// formatted operand read by an `Elementwise` that a `Reduce` consumes
+/// (directly or through a chain of `Elementwise` producers) takes its roles
+/// from that `Reduce`: each producer axis is matched to the consumer axis with
+/// the same extent whose [`Layout`] stride equals the producer's own
+/// row-major stride, and the producer axes whose match is a consumer output
+/// axis are the producer's output axes. A producer axis of extent above one
+/// that matches no consumer axis, or matches axes that disagree on being an
+/// output axis, has no derivable role and is refused.
+///
+/// A no-op for any operand that carries no format and for any `BoundOp` that
+/// is neither a `Reduce` nor an `Elementwise` feeding one.
+///
+/// # Errors
+/// [`TensorError::NotLowerable`] naming the producer node whose axis roles
+/// cannot be derived.
+#[must_use = "a refusal means a packed operand keeps its declared layout"]
+pub fn correct_packed_matmul_layouts(resolved: &mut [BoundOp]) -> Result<(), TensorError> {
+    let positions: BTreeMap<NodeId, usize> = resolved
+        .iter()
+        .enumerate()
+        .map(|(position, bound)| (bound.node, position))
+        .collect();
+    for position in 0..resolved.len() {
+        let extents = resolved[position].extents.clone();
         let BoundOpKind::Reduce {
             operands,
             output_axes,
             ..
-        } = &mut bound.kind
+        } = &mut resolved[position].kind
         else {
             continue;
         };
-        for (_, layout, _lookup, format) in operands.iter_mut() {
+        let output_axes = output_axes.clone();
+        let mut producers = Vec::new();
+        for (producer, layout, lookup, format) in operands.iter_mut() {
             if format.is_some() {
                 *layout = native_packed_layout(&extents, output_axes.as_slice(), layout);
+            } else if lookup.is_none() {
+                producers.push((*producer, layout.clone()));
             }
         }
+        for (producer, layout) in producers {
+            address_producer(
+                resolved,
+                &positions,
+                producer,
+                (extents.as_slice(), output_axes.as_slice()),
+                &layout,
+            )?;
+        }
     }
+    Ok(())
 }
 
-/// Preserve native packed addressing when a product materializes before its fold.
-pub fn correct_materialized_packed_matmul_layouts(resolved: &mut [BoundOp]) {
-    let contractions: BTreeMap<_, _> = resolved
-        .iter()
-        .filter_map(|bound| {
-            let BoundOpKind::Reduce {
-                element_body: body,
-                operands,
-                output_axes,
-                ..
-            } = &bound.kind
-            else {
-                return None;
-            };
-            let [(producer, layout, None, _)] = operands.as_slice() else {
-                return None;
-            };
-            if body.steps.len() != 1
-                || body.steps[0].op != ScalarOp::Identity
-                || body.steps[0].args.as_slice() != [StepArg::Operand(0)]
-                || layout.base != 0
-                || layout.strides.as_slice() != row_major_strides(&bound.extents)
-            {
-                return None;
-            }
-            Some((*producer, (bound.extents.clone(), output_axes.clone())))
-        })
-        .collect();
-    for bound in resolved {
-        let Some((extents, output_axes)) = contractions.get(&bound.node) else {
-            continue;
-        };
-        if bound.extents != *extents {
+fn reads_packed_leaf(
+    resolved: &[BoundOp],
+    positions: &BTreeMap<NodeId, usize>,
+    node: NodeId,
+) -> bool {
+    let Some(&position) = positions.get(&node) else {
+        return false;
+    };
+    let BoundOpKind::Elementwise { operands, .. } = &resolved[position].kind else {
+        return false;
+    };
+    operands.iter().any(|(source, _, lookup, format)| {
+        lookup.is_none() && (format.is_some() || reads_packed_leaf(resolved, positions, *source))
+    })
+}
+
+fn address_producer(
+    resolved: &mut [BoundOp],
+    positions: &BTreeMap<NodeId, usize>,
+    producer: NodeId,
+    consumer: (&[u64], &[u16]),
+    layout: &Layout,
+) -> Result<(), TensorError> {
+    let Some(&position) = positions.get(&producer) else {
+        return Ok(());
+    };
+    if !reads_packed_leaf(resolved, positions, producer) {
+        return Ok(());
+    }
+    let extents = resolved[position].extents.clone();
+    let output_axes = producer_output_axes(producer, &extents, consumer, layout)?;
+    let BoundOpKind::Elementwise { operands, .. } = &mut resolved[position].kind else {
+        return Ok(());
+    };
+    let mut sources = Vec::new();
+    for (source, source_layout, lookup, format) in operands.iter_mut() {
+        if lookup.is_some() {
             continue;
         }
-        let BoundOpKind::Elementwise { operands, .. } = &mut bound.kind else {
-            continue;
-        };
-        for (_, layout, _, format) in operands {
-            if format.is_some() {
-                *layout = native_packed_layout(extents, output_axes, layout);
-            }
+        if format.is_some() {
+            *source_layout = native_packed_layout(&extents, &output_axes, source_layout);
+        } else {
+            sources.push((*source, source_layout.clone()));
         }
     }
+    for (source, source_layout) in sources {
+        address_producer(
+            resolved,
+            positions,
+            source,
+            (extents.as_slice(), output_axes.as_slice()),
+            &source_layout,
+        )?;
+    }
+    Ok(())
+}
+
+fn producer_output_axes(
+    producer: NodeId,
+    extents: &[u64],
+    consumer: (&[u64], &[u16]),
+    layout: &Layout,
+) -> Result<Vec<u16>, TensorError> {
+    let (consumer_extents, consumer_output) = consumer;
+    let refuse = |reason: &'static str| TensorError::NotLowerable {
+        node: producer,
+        reason,
+    };
+    let mut output_axes = Vec::new();
+    for (axis, (extent, stride)) in extents.iter().zip(row_major_strides(extents)).enumerate() {
+        if *extent <= 1 {
+            continue;
+        }
+        let mut roles = (0..consumer_extents.len() as u16)
+            .filter(|matched| {
+                consumer_extents[*matched as usize] == *extent && layout.stride(*matched) == stride
+            })
+            .map(|matched| consumer_output.contains(&matched));
+        let first = roles
+            .next()
+            .ok_or_else(|| refuse("packed operand axis matches no axis of its consuming reduce"))?;
+        if roles.any(|role| role != first) {
+            return Err(refuse(
+                "packed operand axis matches both an output and a reduction axis of its consuming reduce",
+            ));
+        }
+        if first {
+            output_axes.push(axis as u16);
+        }
+    }
+    Ok(output_axes)
 }
 
 /// The stride computation [`correct_packed_matmul_layouts`] applies per
@@ -3208,5 +3286,270 @@ mod kv_padding_tests {
             &[NodeId(0)],
             is_kv
         ));
+    }
+}
+
+#[cfg(all(test, feature = "std"))]
+mod packed_addressing_tests {
+    use super::*;
+    use crate::Executes;
+    use crate::cpu::QuantizedBlock;
+    use crate::op::{Extent, append};
+    use proxima_numeric::Numerics;
+
+    const TOKENS: u32 = 2;
+    const IN_DIM: u32 = 256;
+    const ROWS: u32 = 3;
+
+    fn packed_formats() -> Vec<NumericFormat> {
+        NumericFormat::ALL
+            .into_iter()
+            .filter(|format| format.block_layout().is_some())
+            .collect()
+    }
+
+    fn formats_with_packed(program: &[Op], packed: NodeId, format: NumericFormat) -> LeafFormats {
+        let blocks: Vec<QuantizedBlock> = crate::block_node_ids(program)
+            .iter()
+            .map(|node| {
+                if *node == packed {
+                    QuantizedBlock::Packed {
+                        codec: format,
+                        bytes: &[],
+                    }
+                } else {
+                    QuantizedBlock::Int32(&[])
+                }
+            })
+            .collect();
+        LeafFormats::from_blocks(program, &blocks)
+    }
+
+    fn view_of(program: &mut Vec<Op>, dtype: DType, source: NodeId, body: ScalarOp) -> NodeId {
+        append(
+            program,
+            Op::Elementwise {
+                dtype,
+                body,
+                operands: vec![(source, IndexMap::Affine(map::projection(2, &[0, 1])))],
+                name: None,
+            },
+        )
+    }
+
+    fn contraction_over(program: &mut Vec<Op>, dense: DType, weight_side: NodeId) -> NodeId {
+        let activation = append(
+            program,
+            Op::Input {
+                dtype: dense,
+                shape: vec![Extent::Static(TOKENS), Extent::Static(IN_DIM)],
+                name: None,
+            },
+        );
+        let product = append(
+            program,
+            Op::Elementwise {
+                dtype: dense,
+                body: ScalarOp::Multiply,
+                operands: vec![
+                    (weight_side, IndexMap::Affine(map::projection(3, &[1, 2]))),
+                    (activation, IndexMap::Affine(map::projection(3, &[0, 1]))),
+                ],
+                name: None,
+            },
+        );
+        append(
+            program,
+            Op::Reduce(Reduce {
+                dtype: dense,
+                body: ScalarOp::Add,
+                init: ReduceInit::Zero,
+                operand: product,
+                in_map: IndexMap::Affine(map::projection(3, &[0, 1, 2])),
+                out_map: IndexMap::Affine(map::projection(3, &[0, 2])),
+                keep: Keep::Reduce,
+                name: None,
+            }),
+        )
+    }
+
+    fn contraction_weight(program: &mut Vec<Op>, leaf: DType) -> NodeId {
+        append(
+            program,
+            Op::Input {
+                dtype: leaf,
+                shape: vec![Extent::Static(IN_DIM), Extent::Static(ROWS)],
+                name: None,
+            },
+        )
+    }
+
+    fn weight_layout_in(bound: &[BoundOp], reader: NodeId, weight: NodeId) -> Option<Layout> {
+        let (_, layout, ..) = bound
+            .iter()
+            .find(|op| op.node == reader)?
+            .operands()
+            .iter()
+            .find(|(node, ..)| *node == weight)?;
+        Some(layout.clone())
+    }
+
+    fn reference_dtypes() -> Option<(DType, DType)> {
+        let numerics = Numerics::default();
+        Some((
+            numerics.activation.to_dtype()?,
+            numerics.weights.to_dtype()?,
+        ))
+    }
+
+    #[test]
+    fn a_materialized_packed_product_addresses_its_leaf_at_the_native_packed_strides() {
+        let (dense, leaf) = reference_dtypes().expect("the reference numerics name scalar formats");
+        let mut checked = 0;
+        for format in packed_formats() {
+            let mut program = Vec::new();
+            let weight = contraction_weight(&mut program, leaf);
+            let view = view_of(&mut program, dense, weight, ScalarOp::Identity);
+            let sum = contraction_over(&mut program, dense, view);
+            let shapes = shape::infer(&program, &[]).expect("the contraction infers");
+            let formats = formats_with_packed(&program, weight, format);
+            let mut bound = bind_with_fusion_and_leaf_formats(
+                &program,
+                &shapes,
+                &[view, sum],
+                false,
+                NumericPolicy::bit_exact(),
+                &formats,
+                &Executes::CPU,
+            )
+            .expect("the contraction binds");
+
+            correct_packed_matmul_layouts(&mut bound).expect("the roles are derivable");
+
+            let layout =
+                weight_layout_in(&bound, view, weight).expect("the view reads the packed leaf");
+            assert_eq!(
+                layout.stride(0),
+                1,
+                "{format:?}: the contraction axis is contiguous"
+            );
+            assert_eq!(
+                layout.stride(1),
+                i64::from(IN_DIM),
+                "{format:?}: a row is one whole contraction run"
+            );
+            checked += 1;
+        }
+        assert!(checked > 0, "some numeric format has a block layout");
+    }
+
+    #[test]
+    fn the_roles_reach_a_packed_leaf_through_a_chain_of_elementwise_producers() {
+        let (dense, leaf) = reference_dtypes().expect("the reference numerics name scalar formats");
+        let mut program = Vec::new();
+        let weight = contraction_weight(&mut program, leaf);
+        let view = view_of(&mut program, dense, weight, ScalarOp::Identity);
+        let negated = view_of(&mut program, dense, view, ScalarOp::Negate);
+        let sum = contraction_over(&mut program, dense, negated);
+        let shapes = shape::infer(&program, &[]).expect("the chain infers");
+        let format = packed_formats()[0];
+        let formats = formats_with_packed(&program, weight, format);
+        let mut bound = bind_unfused(
+            &program,
+            &shapes,
+            &[sum],
+            NumericPolicy::bit_exact(),
+            &formats,
+        )
+        .expect("the chain binds");
+
+        correct_packed_matmul_layouts(&mut bound).expect("the roles are derivable");
+
+        let layout =
+            weight_layout_in(&bound, view, weight).expect("the view reads the packed leaf");
+        assert_eq!(layout.stride(0), 1, "the contraction axis is contiguous");
+        assert_eq!(
+            layout.stride(1),
+            i64::from(IN_DIM),
+            "a row is one whole contraction run"
+        );
+    }
+
+    #[test]
+    fn a_sliding_window_read_of_a_packed_leaf_is_refused_because_its_roles_are_not_derivable() {
+        let (dense, leaf) = reference_dtypes().expect("the reference numerics name scalar formats");
+        let mut program = Vec::new();
+        let weight = append(
+            &mut program,
+            Op::Input {
+                dtype: leaf,
+                shape: vec![Extent::Static(6)],
+                name: None,
+            },
+        );
+        let window = append(
+            &mut program,
+            Op::Elementwise {
+                dtype: dense,
+                body: ScalarOp::Identity,
+                operands: vec![(weight, IndexMap::Affine(map::projection(1, &[0])))],
+                name: None,
+            },
+        );
+        let activation = append(
+            &mut program,
+            Op::Input {
+                dtype: dense,
+                shape: vec![Extent::Static(3), Extent::Static(4)],
+                name: None,
+            },
+        );
+        let sliding = IndexMap::Affine(map::affine(
+            2,
+            &[(&[AxisTerm::scaled(0, 1), AxisTerm::scaled(1, 1)], 0)],
+        ));
+        let product = append(
+            &mut program,
+            Op::Elementwise {
+                dtype: dense,
+                body: ScalarOp::Multiply,
+                operands: vec![
+                    (window, sliding),
+                    (activation, IndexMap::Affine(map::projection(2, &[0, 1]))),
+                ],
+                name: None,
+            },
+        );
+        let sum = append(
+            &mut program,
+            Op::Reduce(Reduce {
+                dtype: dense,
+                body: ScalarOp::Add,
+                init: ReduceInit::Zero,
+                operand: product,
+                in_map: IndexMap::Affine(map::projection(2, &[0, 1])),
+                out_map: IndexMap::Affine(map::projection(2, &[0])),
+                keep: Keep::Reduce,
+                name: None,
+            }),
+        );
+        let shapes = shape::infer(&program, &[]).expect("the window infers");
+        let formats = formats_with_packed(&program, weight, packed_formats()[0]);
+        let mut bound = bind_unfused(
+            &program,
+            &shapes,
+            &[sum],
+            NumericPolicy::bit_exact(),
+            &formats,
+        )
+        .expect("the window binds");
+
+        let refusal = correct_packed_matmul_layouts(&mut bound)
+            .expect_err("an axis matching nothing in its consumer has no role");
+
+        assert!(
+            matches!(refusal, TensorError::NotLowerable { node, .. } if node == window),
+            "the refusal names the producer node: {refusal:?}"
+        );
     }
 }

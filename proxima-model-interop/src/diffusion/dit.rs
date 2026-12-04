@@ -994,7 +994,7 @@ mod linear2_binding {
             proxima_numeric::NumericPolicy::default(),
         )
         .map_err(|why| why.to_string())?;
-        proxima_tensor::correct_packed_matmul_layouts(&mut bound);
+        proxima_tensor::correct_packed_matmul_layouts(&mut bound).map_err(|why| why.to_string())?;
         omega::lower(
             &mut bound,
             proxima_numeric::NumericPolicy::default(),

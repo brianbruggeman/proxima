@@ -221,7 +221,7 @@ fn a_negated_f16_product_declines_the_row_blocked_body() {
     let quantized = [Some(Codec::Float16), None];
     let bound = proxima_tensor::bind(&program, &shapes, &[sum], NumericPolicy::default()).expect("binds");
     let mut bound = reading_packed_weight(bound, &quantized);
-    proxima_tensor::correct_packed_matmul_layouts(&mut bound);
+    proxima_tensor::correct_packed_matmul_layouts(&mut bound).expect("packed operands address at their native layout");
     let resolved = bound.iter().find(|op| op.node == sum).expect("the reduce node is bound");
 
     let rejection = omega::msl::diagnose_packed_row_block(resolved, &quantized);
@@ -236,7 +236,7 @@ fn a_plain_f16_product_at_reduce_2048_takes_the_row_blocked_body() {
     let quantized = [Some(Codec::Float16), None];
     let bound = proxima_tensor::bind(&program, &shapes, &[sum], NumericPolicy::default()).expect("binds");
     let mut bound = reading_packed_weight(bound, &quantized);
-    proxima_tensor::correct_packed_matmul_layouts(&mut bound);
+    proxima_tensor::correct_packed_matmul_layouts(&mut bound).expect("packed operands address at their native layout");
     let resolved = bound.iter().find(|op| op.node == sum).expect("the reduce node is bound");
 
     assert_eq!(omega::msl::diagnose_packed_row_block(resolved, &quantized), Ok(()));

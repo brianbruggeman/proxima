@@ -37,8 +37,10 @@
 
 mod fixture_format;
 
-use proxima_tensor::{Extent, IndexMap, Keep, NodeId, Op, Reduce, ReduceInit, ScalarOp, append, projection};
 use proxima_numeric::{DType, NumericPolicy};
+use proxima_tensor::{
+    Extent, IndexMap, Keep, NodeId, Op, Reduce, ReduceInit, ScalarOp, append, projection,
+};
 
 const QK_K: usize = 256;
 
@@ -142,19 +144,18 @@ fn single_activation_row_q4k_matvec_emits_byte_identical_msl_to_the_pre_fold_bod
         .into_iter()
         .map(|op| fixture_format::reading_packed(op, NodeId(0), omega::Codec::Q4K))
         .collect();
-    proxima_tensor::correct_packed_matmul_layouts(&mut bound);
+    proxima_tensor::correct_packed_matmul_layouts(&mut bound)
+        .expect("packed operands address at their native layout");
     let resolved = bound
         .iter()
         .find(|op| op.node == sum)
         .expect("the reduce node is bound");
-    let kernel = omega::emit(
-        resolved,
-        proxima_numeric::NumericPolicy::default(),
-    )
-    .expect("the synthetic program emits");
+    let kernel = omega::emit(resolved, proxima_numeric::NumericPolicy::default())
+        .expect("the synthetic program emits");
 
     if std::env::var_os("OMEGA_REGENERATE_PACKED_ROW_S1").is_some() {
-        let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/packed_row_blocked_s1_q4k.msl");
+        let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/packed_row_blocked_s1_q4k.msl");
         std::fs::write(&path, &kernel.source).expect("fixture rewrites");
         return;
     }

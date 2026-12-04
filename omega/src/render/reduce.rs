@@ -321,9 +321,6 @@ fn push_fold_step<D: Dialect>(
             .then(|| dialect.unit_walk_cursor(position))
             .flatten()
             .unwrap_or_else(|| format!("off{position}"));
-        if let Some(setup) = dialect.operand_setup(quantized, position, &offset, body_indent) {
-            source.push_str(&setup);
-        }
         let read = dialect
             .fold_read(quantized, position, &offset, element_type)
             .ok_or(Refusal::NoSpelling("operand read"))?;
@@ -442,9 +439,6 @@ fn static_fold<D: Dialect>(
     source.push_str(&format!("{level_indent}{scratch}\n"));
     for position in 0..operand_count {
         let offset = format!("off{position}");
-        if let Some(setup) = dialect.operand_setup(quantized, position, &offset, &level_indent) {
-            source.push_str(&setup);
-        }
         let read = dialect
             .fold_read(quantized, position, &offset, element_type)
             .ok_or(Refusal::NoSpelling("operand read"))?;
@@ -655,7 +649,6 @@ pub fn reduce_serial<D: Dialect>(
         array("operand_base", &[operand_count])?,
         array("operand_strides", &[operand_count, rank_len])?,
     ];
-    fields.extend(dialect.packed_row_fields(quantized, operand_count));
     fields.push(array("out_base", &[])?);
     fields.push(array("out_strides", &[rank_len])?);
     if epilogues > 0 {
@@ -982,9 +975,6 @@ pub fn scan<D: Dialect>(
             }
             None => running.clone(),
         };
-        if let Some(setup) = dialect.operand_setup(quantized, position, &offset, step_indent) {
-            source.push_str(&setup);
-        }
         let read = dialect
             .fold_read(quantized, position, &offset, element_type)
             .ok_or(Refusal::NoSpelling("operand read"))?;

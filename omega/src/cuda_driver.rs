@@ -2594,7 +2594,22 @@ fn refresh_bound_resolved(
     )?;
     let config =
         BindConfig::new(numeric_policy, true, formats).with_activation_storage(activation_storage);
-    let finished = finish_bound(refreshed, program, shapes, &config, grant);
+    let nodes: Vec<NodeId> = refreshed.iter().map(|bound| bound.node).collect();
+    let finished = finish_bound(refreshed, program, shapes, &config, grant).map_err(|source| {
+        let node = match &source {
+            TensorError::NotLowerable { node, .. } => *node,
+            _ => NodeId(0),
+        };
+        let position = nodes
+            .iter()
+            .position(|candidate| *candidate == node)
+            .unwrap_or(0);
+        RefreshRefusal::ShapeError {
+            position,
+            node,
+            source,
+        }
+    })?;
     let mut resolved = finished.resolved;
     crate::lowering::lower(&mut resolved, numeric_policy, grant);
     Ok((resolved, touched))

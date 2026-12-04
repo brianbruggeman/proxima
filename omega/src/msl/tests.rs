@@ -1133,7 +1133,8 @@ pub(crate) fn stacked_moe_layers(
         NumericPolicy::default(),
     )
     .expect("stacked routed ffn binds");
-    correct_packed_matmul_layouts(&mut bound);
+    correct_packed_matmul_layouts(&mut bound)
+        .expect("packed operands address at their native layout");
     lower(&mut bound, NumericPolicy::default(), &executes());
     bound
 }
@@ -1200,7 +1201,8 @@ fn permuted_reduction_matmul_op(weight_format: Codec) -> BoundOp {
         NumericPolicy::default(),
     )
     .expect("permuted reduction matmul lowers");
-    proxima_tensor::correct_packed_matmul_layouts(&mut resolved);
+    proxima_tensor::correct_packed_matmul_layouts(&mut resolved)
+        .expect("packed operands address at their native layout");
     lower(&mut resolved, NumericPolicy::default(), &executes());
     resolved
         .into_iter()

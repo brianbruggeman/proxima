@@ -5,10 +5,12 @@ mod fixture_format;
 
 use omega::emit;
 use proxima_numeric::codec::Codec as PrimitiveCodec;
+use proxima_numeric::{DType, NumericPolicy};
 use proxima_tensor::cpu::{QuantizedBlock, evaluate_quantized};
 use proxima_tensor::spec::{gathered_expert_product, input_leaf};
-use proxima_tensor::{Extent, IndexMap, Keep, NodeId, Op, Reduce, ReduceInit, ScalarOp, append, bind, infer, map};
-use proxima_numeric::{DType, NumericPolicy};
+use proxima_tensor::{
+    Extent, IndexMap, Keep, NodeId, Op, Reduce, ReduceInit, ScalarOp, append, bind, infer, map,
+};
 
 const BF8_BYTES: [u8; 12] = [
     0x3c, 0x38, 0xbc, 0x40, 0x3e, 0xb8, 0xc0, 0x3e, 0x38, 0xb8, 0x40, 0xbe,
@@ -100,7 +102,8 @@ fn assert_direct_packed_kernel(codec: PrimitiveCodec, program: &[Op], output: No
         .find(|operation| operation.node == output)
         .expect("root reduce binds");
     let mut bound = fixture_format::reading_packed(bound, NodeId(0), codec);
-    proxima_tensor::correct_packed_matmul_layouts(core::slice::from_mut(&mut bound));
+    proxima_tensor::correct_packed_matmul_layouts(core::slice::from_mut(&mut bound))
+        .expect("packed operands address at their native layout");
     let packed_layout = &bound
         .operands()
         .iter()
@@ -112,8 +115,7 @@ fn assert_direct_packed_kernel(codec: PrimitiveCodec, program: &[Op], output: No
         &[0_i64, 1, 3],
         "native [out,in] storage maps p = expert_base + output * in_dim + input"
     );
-    let kernel = emit(&bound, NumericPolicy::default())
-        .expect("packed gather kernel emits");
+    let kernel = emit(&bound, NumericPolicy::default()).expect("packed gather kernel emits");
     assert!(
         kernel.source.contains("device const uchar* in0"),
         "kernel must bind the original packed bytes directly"
@@ -122,7 +124,10 @@ fn assert_direct_packed_kernel(codec: PrimitiveCodec, program: &[Op], output: No
         !kernel.source.contains("device const float* in0"),
         "packed weights must not be widened into an FP32 input buffer"
     );
-    assert!(matches!(codec, PrimitiveCodec::Bf8E5M2 | PrimitiveCodec::Bf4E2M1), "fixture only accepts BF8 and BF4 codecs");
+    assert!(
+        matches!(codec, PrimitiveCodec::Bf8E5M2 | PrimitiveCodec::Bf4E2M1),
+        "fixture only accepts BF8 and BF4 codecs"
+    );
     let decoder = "packed_element_0(in0,";
     assert!(
         kernel.source.contains(decoder),

@@ -222,7 +222,7 @@ pub(super) fn materialize_quantized_weights_read_by_non_primary_operands(
     buffers: &mut [Option<Cow<'_, [f32]>>],
     pool: &mut Vec<Vec<f32>>,
 ) -> Result<(), TensorError> {
-    for (computed, operand, row_shape) in non_primary_operand_reads(resolved, quantized_weights) {
+    for (computed, operand) in non_primary_operand_reads(resolved, quantized_weights) {
         #[cfg(not(feature = "instrument"))]
         let _ = computed;
         #[cfg(feature = "instrument")]
@@ -239,60 +239,15 @@ pub(super) fn materialize_quantized_weights_read_by_non_primary_operands(
                 "quantized operand selected for materialization"
             );
         }
-        let row_shape = row_shape.or_else(|| lone_operand_row_shape(computed, shapes.of(operand)));
-        materialize_quantized_weight_output(
-            operand,
-            shapes,
-            quantized_weights,
-            row_shape,
-            buffers,
-            pool,
-        )?;
+        materialize_quantized_weight_output(operand, shapes, quantized_weights, buffers, pool)?;
     }
     Ok(())
-}
-
-/// A single-operand elementwise read of a packed weight -- the reshape a
-/// builder's broadcast-multiply-by-ones leaves behind once the planner folds the
-/// multiply away -- hands [`packed_operand_row_shape`] no second operand to find
-/// the contraction axes from. Such a weight is declared contraction axis first,
-/// `[k, rows]` (every matmul projection's convention), while its packed bytes are
-/// `rows` runs of `k` contiguous elements, so it materializes transposed. The
-/// reduce that would read it directly takes the packed fast path and never
-/// reaches here, which is why a one-position program does not show the defect and
-/// a multi-position one, whose reshape no longer folds into the reduce, does.
-fn lone_operand_row_shape(computed: &BoundOp, declared: &[u64]) -> Option<(usize, usize)> {
-    let lone = matches!(computed.kind, BoundOpKind::Elementwise { .. })
-        && matches!(computed.operands(), [(_, _, None, _)]);
-    match declared {
-        [contraction, rows]
-            if lone && reads_declared_axes_in_order(computed) && *contraction > 1 && *rows > 1 =>
-        {
-            Some((*rows as usize, *contraction as usize))
-        }
-        _ => None,
-    }
-}
-
-/// A lone read that makes the declared last axis its fastest iteration axis keeps the
-/// declared order, so the leaf follows the contraction-first convention. A read that
-/// transposes the leaf (the fused short-conv projection's input-by-output views) was
-/// declared in stored order, which the packed bytes already match.
-fn reads_declared_axes_in_order(computed: &BoundOp) -> bool {
-    let [(_, layout, None, _)] = computed.operands() else {
-        return false;
-    };
-    (0..computed.extents.len() as u16)
-        .filter(|axis| computed.extents[*axis as usize] > 1)
-        .map(|axis| layout.stride(axis))
-        .rfind(|stride| *stride != 0)
-        == Some(1)
 }
 
 pub(super) fn non_primary_operand_reads<'resolved>(
     resolved: &'resolved [BoundOp],
     quantized_weights: &BTreeMap<NodeId, QuantizedBlock>,
-) -> impl Iterator<Item = (&'resolved BoundOp, NodeId, Option<(usize, usize)>)> {
+) -> impl Iterator<Item = (&'resolved BoundOp, NodeId)> {
     resolved
         .iter()
         .filter(|computed| packed_gather_read(computed, Some(quantized_weights)).is_none())
@@ -316,19 +271,9 @@ pub(super) fn non_primary_operand_reads<'resolved>(
                 | BoundOpKind::Iota
                 | BoundOpKind::Constant { .. } => &[],
             };
-            let consumer_is_elementwise = matches!(
-                computed.kind,
-                BoundOpKind::Elementwise { .. } | BoundOpKind::ElementwiseTwin { .. }
-            );
             sources
                 .iter()
-                .enumerate()
-                .map(move |(index, (operand, ..))| {
-                    let row_shape = consumer_is_elementwise
-                        .then(|| packed_operand_row_shape(computed, index))
-                        .flatten();
-                    (computed, *operand, row_shape)
-                })
+                .map(move |(operand, ..)| (computed, *operand))
         })
 }
 
@@ -873,7 +818,7 @@ pub(super) fn prepare_step(
         StepOptions,
         &bind::LeafFormats,
     ) -> Result<Vec<BoundOp>, TensorError>,
-    finish: impl Fn(&mut [BoundOp], NumericPolicy),
+    finish: impl Fn(&mut [BoundOp], NumericPolicy) -> Result<(), TensorError>,
 ) -> Result<StepPrepared, TensorError> {
     let (root, effective_outputs) = effective_step_outputs(program, outputs)?;
     let quantized_weight_nodes: BTreeSet<NodeId> = quantized_weights.keys().copied().collect();
@@ -887,7 +832,7 @@ pub(super) fn prepare_step(
         options,
         &bind::LeafFormats::from_block_map(quantized_weights),
     )?;
-    finish(&mut unadjusted, options.numeric_policy);
+    finish(&mut unadjusted, options.numeric_policy)?;
     Ok(assemble_step(
         program,
         quantized_weights,
@@ -898,8 +843,14 @@ pub(super) fn prepare_step(
 }
 
 /// The default plan's finish: re-applies the layout correction [`bind_step_ops`] ran, to ops a refit patched.
-pub(super) fn finish_step_ops(ops: &mut [BoundOp], _numeric_policy: NumericPolicy) {
-    bind::correct_materialized_packed_matmul_layouts(ops);
+///
+/// # Errors
+/// A packed operand whose axis roles the contraction does not determine.
+pub(super) fn finish_step_ops(
+    ops: &mut [BoundOp],
+    _numeric_policy: NumericPolicy,
+) -> Result<(), TensorError> {
+    bind::correct_packed_matmul_layouts(ops)
 }
 
 /// The CPU step's own bind: what a [`CpuStepPlan`] runs unless its caller supplies another.
@@ -932,7 +883,7 @@ pub fn bind_step_ops(
             leaf_formats,
         )
     }?;
-    bind::correct_materialized_packed_matmul_layouts(&mut bound);
+    bind::correct_packed_matmul_layouts(&mut bound)?;
     Ok(bound)
 }
 
@@ -1028,7 +979,6 @@ pub(super) fn materialize_step_inputs(
             output,
             &prepared.shapes,
             quantized_weights,
-            None,
             buffers,
             free_buffers,
         )?;

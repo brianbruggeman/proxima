@@ -8,7 +8,6 @@
 use alloc::borrow::Cow;
 use alloc::format;
 use alloc::string::String;
-use alloc::vec::Vec;
 
 use proxima_numeric::DType;
 use proxima_tensor::{ReduceInit, ScalarOp};
@@ -317,19 +316,6 @@ impl Dialect for Wgsl {
         Some(format!("struct Uniforms {{\n{body}}};\n\n"))
     }
 
-    fn packed_row_fields(&self, quantized: &[Option<Codec>], operand_count: usize) -> Vec<String> {
-        let Some(index) = self
-            .index()
-            .filter(|_| quantized.iter().any(Option::is_some))
-        else {
-            return Vec::new();
-        };
-        ["packed_row_count", "packed_contraction_width"]
-            .into_iter()
-            .filter_map(|name| self.array(&index, name, &[operand_count]))
-            .collect()
-    }
-
     fn packed_buffer_element(&self) -> Option<Cow<'static, str>> {
         self.unsigned(self.word().bytes())
     }
@@ -366,19 +352,6 @@ impl Dialect for Wgsl {
         Some(source)
     }
 
-    fn operand_setup(
-        &self,
-        quantized: &[Option<Codec>],
-        index: usize,
-        _offset: &str,
-        indent: &str,
-    ) -> Option<String> {
-        quantized.get(index).copied().flatten()?;
-        let mut source = String::new();
-        self.push_packed_physical_offset(&mut source, indent, index);
-        Some(source)
-    }
-
     fn operand_read(
         &self,
         quantized: &[Option<Codec>],
@@ -389,10 +362,9 @@ impl Dialect for Wgsl {
         let codec = quantized.get(index).copied().flatten();
         Some(match codec {
             None => self.operand_expression(index, offset, None),
-            Some(_) => self.read_storage(
-                element_type,
-                &self.operand_expression(index, &format!("{offset}_physical"), codec),
-            ),
+            Some(_) => {
+                self.read_storage(element_type, &self.operand_expression(index, offset, codec))
+            }
         })
     }
 
@@ -681,26 +653,6 @@ impl Wgsl {
         ));
         source.push_str(&format!(
             "    {offset_var} += fetched{operand_index} * u.gather_element_stride[{gather_slot}];\n"
-        ));
-    }
-
-    /// Emits the runtime physical-offset conversion every packed-operand read
-    /// at operand `index` must use instead of the caller's own canonical
-    /// `off{index}` — `packed_row_shape`'s own formula, but reading
-    /// `u.packed_row_count[index]`/`u.packed_contraction_width[index]` from the
-    /// UNIFORM buffer (filled per dispatch by `crate::wgpu_driver::pack_reduce_
-    /// uniforms`/`pack_elementwise_uniforms`) rather than baking either value
-    /// into the WGSL text — see `packed_row_shape`'s own doc for why: this
-    /// keeps the emitted SOURCE identical (and therefore safely shareable
-    /// across the pipeline cache) for every node with the same structural
-    /// shape, regardless of their differing actual head counts. `(1, 1)` is
-    /// the identity pair (`off % 1 == 0`, `off / 1 == off`), so this formula is
-    /// unconditionally safe to emit for every packed operand, including one
-    /// `packed_row_shape` found nothing to convert for.
-    fn push_packed_physical_offset(&self, source: &mut String, indent: &str, index: usize) {
-        let signed = self.word_signed();
-        source.push_str(&format!(
-            "{indent}let off{index}_physical: {signed} = (off{index} % u.packed_row_count[{index}]) * u.packed_contraction_width[{index}] + off{index} / u.packed_row_count[{index}];\n"
         ));
     }
 

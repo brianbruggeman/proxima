@@ -10,12 +10,13 @@ use std::fmt::Write;
 use std::fs;
 
 use moe_test_json as serde_json;
-use proxima_numeric::FloatLayout;
 use omega::backend::{Engine, GpuDriver, Plan, execute_plan_named, plan_named};
 use omega::{Codec, emit};
 use proxima_autograd::adjoint::{Differentiated, GatheredContribution, differentiate};
 use proxima_autograd::optimizer::{AdamConfig, AdamOperands, adam_step, step_input};
 use proxima_autograd::sparse::dedupe_and_sum_rows;
+use proxima_numeric::FloatLayout;
+use proxima_numeric::{DType, NumericPolicy};
 use proxima_tensor::cpu::{
     BufferPools, ExpertEntry, ExpertSource, QuantizedBlock,
     evaluate_quantized_named_with_scratch_and_experts,
@@ -24,7 +25,6 @@ use proxima_tensor::map::{AxisIndex, AxisTerm, IndexPattern};
 use proxima_tensor::op::{self, Keep, NodeId, Op, Reduce, ReduceInit, ScalarOp};
 use proxima_tensor::spec::gathered_expert_product;
 use proxima_tensor::{Extent, IndexMap, map};
-use proxima_numeric::{DType, NumericPolicy};
 
 #[path = "../../proxima-autograd/examples/low_precision_moe_training_pilot.rs"]
 pub mod pilot;
@@ -325,14 +325,18 @@ fn assert_msl_reads_packed_bytes(fixture: &Fixture, differentiated: &Differentia
         .into_iter()
         .map(|op| fixture_format::reading_packed(op, fixture.expert_stack, codec))
         .collect();
-    proxima_tensor::correct_packed_matmul_layouts(&mut bound);
+    proxima_tensor::correct_packed_matmul_layouts(&mut bound)
+        .expect("packed operands address at their native layout");
     let resolved = bound
         .iter()
         .find(|bound_op| bound_op.node == fixture.product)
         .expect("the gathered product has a bound MSL operation");
-    let kernel = emit(resolved, NumericPolicy::default())
-        .expect("the packed gathered product emits MSL");
-    assert!(matches!(codec, Codec::Bf8E5M2 | Codec::Bf4E2M1), "fixture only uses BF8 E5M2 and BF4 E2M1");
+    let kernel =
+        emit(resolved, NumericPolicy::default()).expect("the packed gathered product emits MSL");
+    assert!(
+        matches!(codec, Codec::Bf8E5M2 | Codec::Bf4E2M1),
+        "fixture only uses BF8 E5M2 and BF4 E2M1"
+    );
     let decoder = "packed_element_0(in0,";
     assert!(
         kernel.source.contains("device const uchar* in0"),
@@ -472,7 +476,8 @@ fn run_adam_state_row(
             v: moment_two,
         },
         step,
-    ).expect("step layouts are supported");
+    )
+    .expect("step layouts are supported");
     let evaluated = proxima_tensor::cpu::evaluate_named(
         &program,
         &[],
@@ -690,14 +695,13 @@ fn scalar_loop_step(
         for element_index in 0..4 {
             let index = expert_index * 4 + element_index;
             let gradient = coalesced_gradients[index];
-            updated_first[index] =
-                beta1 * first_moments[index] + (1.0 - beta1) * gradient;
-            updated_second[index] = beta2 * second_moments[index]
-                + (1.0 - beta2) * gradient * gradient;
+            updated_first[index] = beta1 * first_moments[index] + (1.0 - beta1) * gradient;
+            updated_second[index] =
+                beta2 * second_moments[index] + (1.0 - beta2) * gradient * gradient;
             let corrected_first = updated_first[index] / correction_one;
             let corrected_second = updated_second[index] / correction_two;
-            updated_masters[index] -= learning_rate * corrected_first
-                / (corrected_second.sqrt() + epsilon);
+            updated_masters[index] -=
+                learning_rate * corrected_first / (corrected_second.sqrt() + epsilon);
         }
     }
     ReferenceValues {
@@ -1287,14 +1291,18 @@ fn run_pilot_batch(
                 .into_iter()
                 .map(|op| fixture_format::reading_packed(op, fixture.expert_stack, codec))
                 .collect();
-            proxima_tensor::correct_packed_matmul_layouts(&mut bound);
+            proxima_tensor::correct_packed_matmul_layouts(&mut bound)
+                .expect("packed operands address at their native layout");
             let resolved = bound
                 .iter()
                 .find(|item| item.node == fixture.packed_gather)
                 .expect("packed pilot gather binds");
-            let kernel = emit(resolved, NumericPolicy::default())
-                .expect("pilot packed kernel emits");
-            assert!(matches!(codec, Codec::Bf8E5M2 | Codec::Bf4E2M1), "pilot uses BF8/BF4");
+            let kernel =
+                emit(resolved, NumericPolicy::default()).expect("pilot packed kernel emits");
+            assert!(
+                matches!(codec, Codec::Bf8E5M2 | Codec::Bf4E2M1),
+                "pilot uses BF8/BF4"
+            );
             let decoder = "packed_element_0(in0,";
             assert!(
                 kernel.source.contains(decoder),
@@ -1409,14 +1417,17 @@ fn plan_pilot_metal(
         .into_iter()
         .map(|op| fixture_format::reading_packed(op, fixture.expert_stack, codec))
         .collect();
-    proxima_tensor::correct_packed_matmul_layouts(&mut bound);
+    proxima_tensor::correct_packed_matmul_layouts(&mut bound)
+        .expect("packed operands address at their native layout");
     let resolved = bound
         .iter()
         .find(|item| item.node == fixture.packed_gather)
         .expect("64-step packed gather binds");
-    let kernel = emit(resolved, NumericPolicy::default())
-        .expect("64-step packed kernel emits");
-    assert!(matches!(codec, Codec::Bf8E5M2 | Codec::Bf4E2M1), "64-step pilot uses BF8/BF4");
+    let kernel = emit(resolved, NumericPolicy::default()).expect("64-step packed kernel emits");
+    assert!(
+        matches!(codec, Codec::Bf8E5M2 | Codec::Bf4E2M1),
+        "64-step pilot uses BF8/BF4"
+    );
     let decoder = "packed_element_0(in0,";
     assert!(
         kernel.source.contains(decoder),

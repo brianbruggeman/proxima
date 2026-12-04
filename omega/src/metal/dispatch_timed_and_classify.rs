@@ -44,14 +44,16 @@ pub(super) fn execute_op_timed(
     cpu_reference: Option<&BTreeMap<NodeId, alloc::vec::Vec<f32>>>,
     diagnostics: &MetalDiagnostics,
 ) -> Result<OpGpuTiming, MetalError> {
-    validate_selected_expert_routes(device_buffers, prepared, program, bound, expert_buffers, diagnostics)?;
-    let bounded_cpu = evaluate_selected_bound_cpu(
+    validate_selected_expert_routes(
         device_buffers,
         prepared,
         program,
         bound,
+        expert_buffers,
         diagnostics,
     )?;
+    let bounded_cpu =
+        evaluate_selected_bound_cpu(device_buffers, prepared, program, bound, diagnostics)?;
     // this operand's own TENSOR bytes, not the shared buffer's `length()` --
     // see `operand_tensor_bytes`'s own doc: a checkpoint-mapping-offset bind
     // shares ONE buffer across every packed weight, so `buffer.length()`
@@ -94,10 +96,11 @@ pub(super) fn execute_op_timed(
         .iter()
         .find_map(|(_, _, _, format)| *format);
 
-    let command_buffer = new_labeled_command_buffer(queue, "omega.single.execute_op_timed", diagnostics)
-        .ok_or_else(|| MetalError::CompileFailed {
-            log: "command queue refused to hand out a command buffer".to_string(),
-        })?;
+    let command_buffer =
+        new_labeled_command_buffer(queue, "omega.single.execute_op_timed", diagnostics)
+            .ok_or_else(|| MetalError::CompileFailed {
+                log: "command queue refused to hand out a command buffer".to_string(),
+            })?;
     let encoder = EncoderGuard::new(command_buffer.computeCommandEncoder().ok_or_else(|| {
         MetalError::CompileFailed {
             log: "command buffer refused to hand out a compute encoder".to_string(),
@@ -1029,7 +1032,10 @@ pub fn execute_plan_with_placements_dispatch_timed(
         let (position_chunk, position_local) = if split_at.is_some() {
             (0, position)
         } else {
-            (position / positions_per_buffer, position % positions_per_buffer)
+            (
+                position / positions_per_buffer,
+                position % positions_per_buffer,
+            )
         };
         let placement = match output_placed.get(&bound.node).copied() {
             Some(placement) => Some(placement),
@@ -1133,8 +1139,9 @@ pub fn execute_plan_with_placements_dispatch_timed(
                     let opened = command_buffer
                         .computeCommandEncoderWithDescriptor(&descriptor)
                         .ok_or_else(|| MetalError::CompileFailed {
-                            log: "command buffer refused to hand out a stage-sampled compute encoder"
-                                .to_string(),
+                            log:
+                                "command buffer refused to hand out a stage-sampled compute encoder"
+                                    .to_string(),
                         })?;
                     stage_encoder = Some(EncoderGuard::new(opened.clone()));
                     opened
@@ -1481,9 +1488,7 @@ pub(super) fn classify_kind(bound: &BoundOp) -> &'static str {
 }
 
 #[cfg(feature = "instrument")]
-pub(super) fn classify_packed_kernel_variant(
-    bound: &BoundOp,
-) -> &'static str {
+pub(super) fn classify_packed_kernel_variant(bound: &BoundOp) -> &'static str {
     let Ok(kernel) = emit(bound, NumericPolicy::default()) else {
         return "unclassified";
     };
@@ -1524,8 +1529,11 @@ pub(super) mod classify_kind_packed_row_marker_tests {
 
     use alloc::vec;
 
-    use proxima_tensor::{AxisIndex, AxisTerm, BoundOp, Extent, IndexMap, IndexPattern, Op, Reduce, ReduceInit, ScalarOp, append, bind, bind_with_fusion, infer, map};
     use proxima_numeric::{DType, NumericPolicy};
+    use proxima_tensor::{
+        AxisIndex, AxisTerm, BoundOp, Extent, IndexMap, IndexPattern, Op, Reduce, ReduceInit,
+        ScalarOp, append, bind, bind_with_fusion, infer, map,
+    };
 
     use proxima_tensor::NodeId;
     use proxima_tensor::spec::{
@@ -1534,9 +1542,9 @@ pub(super) mod classify_kind_packed_row_marker_tests {
     };
 
     use super::classify_kind;
-    use crate::msl::{diagnose_packed_row_block, emit};
     use crate::Codec;
     use crate::fixture_format::reading_packed;
+    use crate::msl::{diagnose_packed_row_block, emit};
 
     /// The last node `program` builds -- see `msl::tests::terminal`'s own
     /// doc (ROW 541, `proxima-tensor/docs/discipline.md`): every fixture
@@ -1749,8 +1757,8 @@ pub(super) mod classify_kind_packed_row_marker_tests {
     fn q4_0_two_token_index32_dispatch_classifies_as_packed_row_blocked() {
         let bound = multi_token_matmul(2, 6144, 1536);
         let bound = reading_weight(bound, Codec::Q4_0);
-        let kernel = emit(&bound, NumericPolicy::llama_relaxed())
-            .expect("two-token q4_0 matmul emits");
+        let kernel =
+            emit(&bound, NumericPolicy::llama_relaxed()).expect("two-token q4_0 matmul emits");
         assert!(
             kernel.source.contains("device const uchar *wblk0 = in0"),
             "precondition: default index32 must render the block-origin read"
@@ -1994,7 +2002,9 @@ pub(super) mod classify_kind_packed_row_marker_tests {
         resolved = [expert_w_gate_node, expert_w_up_node, expert_w_down_node]
             .into_iter()
             .fold(resolved, |ops, node| {
-                ops.into_iter().map(|op| reading_packed(op, node, Codec::Q4K)).collect()
+                ops.into_iter()
+                    .map(|op| reading_packed(op, node, Codec::Q4K))
+                    .collect()
             });
 
         // `bind_with_fusion`'s own `layout_of` assumes every operand is
@@ -2005,7 +2015,8 @@ pub(super) mod classify_kind_packed_row_marker_tests {
         // `resolved`; skipping it here made every one of gate/up/down
         // decline with `NonUnitWeightStride` against the UNCORRECTED
         // declared-shape layout, not against the real production layout.
-        proxima_tensor::correct_packed_matmul_layouts(&mut resolved);
+        proxima_tensor::correct_packed_matmul_layouts(&mut resolved)
+            .expect("packed operands address at their native layout");
 
         let mut expert_reduce_kinds = Vec::new();
         for bound in &resolved {
@@ -2116,10 +2127,15 @@ pub(super) mod classify_kind_packed_row_marker_tests {
             let mut resolved =
                 bind_with_fusion(&program, &shapes, &[root], true, NumericPolicy::default())
                     .expect("the stacked block binds");
-            resolved = [gate_node, up_node, down_node].into_iter().fold(resolved, |ops, node| {
-                ops.into_iter().map(|op| reading_packed(op, node, Codec::Q8_0)).collect()
-            });
-            proxima_tensor::correct_packed_matmul_layouts(&mut resolved);
+            resolved = [gate_node, up_node, down_node]
+                .into_iter()
+                .fold(resolved, |ops, node| {
+                    ops.into_iter()
+                        .map(|op| reading_packed(op, node, Codec::Q8_0))
+                        .collect()
+                });
+            proxima_tensor::correct_packed_matmul_layouts(&mut resolved)
+                .expect("packed operands address at their native layout");
 
             let mut expert_reduce_kinds = Vec::new();
             for bound in &resolved {
@@ -2252,14 +2268,17 @@ pub(super) mod classify_kind_packed_row_marker_tests {
         resolved = [expert_w_gate_node, expert_w_up_node, expert_w_down_node]
             .into_iter()
             .fold(resolved, |ops, node| {
-                ops.into_iter().map(|op| reading_packed(op, node, Codec::Q4K)).collect()
+                ops.into_iter()
+                    .map(|op| reading_packed(op, node, Codec::Q4K))
+                    .collect()
             });
 
         // `omega::metal::prepare` (`metal.rs:6530`) always runs this
         // correction before `emit`/`classify_kind` ever see `resolved` --
         // production's own layout, not the declared-shape layout every
         // packed weight would otherwise wrongly decline against.
-        proxima_tensor::correct_packed_matmul_layouts(&mut resolved);
+        proxima_tensor::correct_packed_matmul_layouts(&mut resolved)
+            .expect("packed operands address at their native layout");
 
         let mut expert_reduce_kinds = Vec::new();
         for bound in &resolved {
@@ -2318,10 +2337,7 @@ pub(super) mod classify_kind_packed_row_marker_tests {
 /// when the dense-batched `simdgroup_matrix` kernel takes it, the rejection's
 /// `Debug` text otherwise, `"NotReduce"` for an op that is not a reduce at all.
 #[cfg(feature = "instrument")]
-pub(super) fn diagnose_dense_kind(
-    bound: &BoundOp,
-    numeric_policy: NumericPolicy,
-) -> String {
+pub(super) fn diagnose_dense_kind(bound: &BoundOp, numeric_policy: NumericPolicy) -> String {
     let BoundOpKind::Reduce {
         reduce_op,
         init,
