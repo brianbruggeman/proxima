@@ -146,14 +146,15 @@ struct Value {
     node: NodeId,
     shape: Vec<u64>,
     view: Option<Vec<Option<u16>>>,
-    /// Set by [`lower_flatten`] when `shape` merges REAL, non-1 axes of
-    /// `node` that `view` (a 1:1 real-axis correspondence, see [`Value`]'s
-    /// own doc above) cannot express -- the plain `Flatten`-into-`Gemm` case
-    /// a LeNet-style export produces (`[N, C, H, W] -> [N, C*H*W]`).
-    /// `(real_shape, split)`: `node`'s REAL physical shape, and the boundary
-    /// between `shape`'s two logical axes (`shape[0]` covers real axes
-    /// `[0, split)`, `shape[1]` covers `[split, real_shape.len())`).
-    /// [`lower_gemm`] is the one consumer that reads this: rather than
+    /// Set by [`lower_flatten`] and [`reshape_merge_boundary`] when `shape`
+    /// merges REAL, non-1 axes of `node` that `view` (a 1:1 real-axis
+    /// correspondence, see [`Value`]'s own doc above) cannot express -- the
+    /// plain `Flatten`-into-`Gemm` case a LeNet-style export produces
+    /// (`[N, C, H, W] -> [N, C*H*W]`).
+    /// `(real_shape, groups)`: `node`'s REAL physical shape, and one run
+    /// length per logical axis of `shape` (`groups[axis]` consecutive real
+    /// axes, in order, make up that logical axis; a run of 0 is a unit axis).
+    /// [`lower_gemm`] and [`lower_matmul`] read this: rather than
     /// materializing a new physically-reshaped node (which the *read* side
     /// of this algebra has no primitive for -- `IndexMap::Computed` gathers
     /// one axis at a time, never merges several), it widens the matmul's own
@@ -161,7 +162,7 @@ struct Value {
     /// addresses `node` directly at its real rank, exactly the way
     /// convolution's own `h*stride + r*dilation` already sums multiple
     /// [`AxisTerm`]s into one operand axis -- see [`gemm_operand_pattern`].
-    flatten_source: Option<(Vec<u64>, usize)>,
+    flatten_source: Option<(Vec<u64>, Vec<usize>)>,
 }
 
 /// Decoded tensor payloads by name: the element form of a graph initializer
@@ -1249,7 +1250,7 @@ struct PhysicalRead {
     extents: Vec<u64>,
     shape: Vec<u64>,
     view: Option<Vec<Option<u16>>>,
-    flatten_source: Option<(Vec<u64>, usize)>,
+    flatten_source: Option<(Vec<u64>, Vec<usize>)>,
 }
 
 impl PhysicalRead {
@@ -1304,11 +1305,23 @@ fn physical_axis_pattern(value: &Value, out_shape: &[u64], covered: &[usize]) ->
     }
 }
 
-fn first_flattened<'a>(shaped: &[&'a Value]) -> Option<(&'a Value, (&'a [u64], usize))> {
-    shaped.iter().find_map(|value| {
-        let (real_shape, split) = value.flatten_source.as_ref()?;
-        Some((*value, (real_shape.as_slice(), *split)))
-    })
+/// A merged value's real shape and its run of real axes per logical axis.
+type MergedSource<'a> = (&'a [u64], &'a [usize]);
+
+fn merged_source(value: &Value) -> Option<MergedSource<'_>> {
+    let (real_shape, groups) = value.flatten_source.as_ref()?;
+    Some((real_shape.as_slice(), groups.as_slice()))
+}
+
+fn first_flattened<'a>(shaped: &[&'a Value]) -> Option<(&'a Value, MergedSource<'a>)> {
+    shaped
+        .iter()
+        .find_map(|value| Some((*value, merged_source(value)?)))
+}
+
+fn group_range(groups: &[usize], axis: usize) -> core::ops::Range<usize> {
+    let start: usize = groups[..axis].iter().sum();
+    start..start + groups[axis]
 }
 
 fn require_same_source(
@@ -1343,7 +1356,7 @@ fn flat_axis(
     value: &Value,
     out_shape: &[u64],
     index: usize,
-    source: (&[u64], usize),
+    source: MergedSource<'_>,
 ) -> Option<(u16, AxisIndex)> {
     let real = match &value.view {
         Some(view) => view[index]?,
@@ -1356,21 +1369,16 @@ fn flat_axis(
     Some((real, merged_group_index(out_axis, source)))
 }
 
-fn merged_group_index(out_axis: usize, source: (&[u64], usize)) -> AxisIndex {
-    let (real_shape, split) = source;
-    let group = if out_axis == 0 {
-        0..split
-    } else {
-        split..real_shape.len()
-    };
-    group_axis_index(real_shape, group)
+fn merged_group_index(out_axis: usize, source: MergedSource<'_>) -> AxisIndex {
+    let (real_shape, groups) = source;
+    group_axis_index(real_shape, group_range(groups, out_axis))
 }
 
 fn flat_operand_pattern(
     value: &Value,
     out_shape: &[u64],
     flattened: &Value,
-    source: (&[u64], usize),
+    source: MergedSource<'_>,
 ) -> IndexPattern {
     if value.shape.is_empty() {
         return scalar_broadcast_pattern(source.0.len());
@@ -1381,7 +1389,7 @@ fn flat_operand_pattern(
     flat_group_pattern(value, out_shape, source)
 }
 
-fn flat_group_pattern(value: &Value, out_shape: &[u64], source: (&[u64], usize)) -> IndexPattern {
+fn flat_group_pattern(value: &Value, out_shape: &[u64], source: MergedSource<'_>) -> IndexPattern {
     let mut axes: Vec<(u16, AxisIndex)> = (0..value.shape.len())
         .filter_map(|index| flat_axis(value, out_shape, index, source))
         .collect();
@@ -1426,7 +1434,7 @@ fn flattened_read(
     node: &NodeProto<'_>,
     operands: &[&Value],
     flattened: &Value,
-    source: (&[u64], usize),
+    source: MergedSource<'_>,
 ) -> Result<PhysicalRead, LowerError> {
     require_same_source(node, operands, flattened)?;
     let out_shape = flat_out_shape(node, operands, flattened)?;
@@ -1831,89 +1839,11 @@ fn lower_matmul(
 ) -> Result<(), LowerError> {
     let lhs = operand_value(program, node, lookup(values, node, 0)?)?;
     let rhs = operand_value(program, node, lookup(values, node, 1)?)?;
-    if lhs.shape.len() < 2 || rhs.shape.len() < 2 {
-        return Err(LowerError::UnsupportedShape {
-            name: node.name.to_string(),
-            op_type: node.op_type.to_string(),
-            reason: "MatMul lowering requires both operands to be at least rank 2".to_string(),
-        });
-    }
-    let lhs_batch = &lhs.shape[..lhs.shape.len() - 2];
-    let rhs_batch = &rhs.shape[..rhs.shape.len() - 2];
+    let (lhs_batch, rhs_batch) = contract_batches(node, &lhs, &rhs)?;
     let out_batch = broadcast_shapes(node, lhs_batch, rhs_batch)?;
-    let batch_rank = out_batch.len();
-
-    let m = lhs.shape[lhs.shape.len() - 2];
-    let k = lhs.shape[lhs.shape.len() - 1];
-    let k_rhs = rhs.shape[rhs.shape.len() - 2];
-    let n = rhs.shape[rhs.shape.len() - 1];
-    if k != k_rhs {
-        return Err(LowerError::UnsupportedShape {
-            name: node.name.to_string(),
-            op_type: node.op_type.to_string(),
-            reason: format!(
-                "contracted dim mismatch: lhs contributes {k}, rhs contributes {k_rhs}"
-            ),
-        });
-    }
-
-    if lhs.flatten_source.is_some() && rhs.flatten_source.is_some() {
-        return Err(LowerError::UnsupportedShape {
-            name: node.name.to_string(),
-            op_type: node.op_type.to_string(),
-            reason:
-                "MatMul with both operands produced by a real-axis-merging Reshape is not supported"
-                    .to_string(),
-        });
-    }
-
-    // `K` widens from one iteration axis to one per real axis a
-    // [`Value::flatten_source`]-merged operand's contracted group covers --
-    // the multi-head-attention "concat heads back to hidden, MatMul into
-    // the output dense layer" shape [`reshape_merge_boundary`]'s own doc
-    // names, generalizing [`lower_gemm`]'s identical flatten-widening
-    // (`flat_axis_index`/`k_subaxes`) from its fixed rank-2 case to
-    // `MatMul`'s batched one.
-    let m_axis = batch_rank as u16;
-    let k_extents: Vec<u64> = match (&lhs.flatten_source, &rhs.flatten_source) {
-        (Some((real_shape, split)), None) | (None, Some((real_shape, split))) => {
-            real_shape[*split..].to_vec()
-        }
-        _ => alloc::vec![k],
-    };
-    let flattened = lhs.flatten_source.is_some() || rhs.flatten_source.is_some();
-    let k_subaxes: Vec<u16> = (m_axis + 1..m_axis + 1 + k_extents.len() as u16).collect();
-    let n_axis = m_axis + 1 + k_extents.len() as u16;
-    let iter_rank = n_axis + 1;
-
-    let lhs_pattern = {
-        let mut axes = broadcast_pattern(lhs_batch, &out_batch).axes;
-        axes.push(single_term_axis(m_axis));
-        if lhs.flatten_source.is_some() {
-            axes.extend(owned_axis_indices(&k_subaxes));
-        } else if flattened {
-            axes.push(flat_axis_index(&k_extents, &k_subaxes));
-        } else {
-            axes.push(single_term_axis(k_subaxes[0]));
-        }
-        IndexPattern { iter_rank, axes }
-    };
-    let rhs_pattern = {
-        let mut axes = broadcast_pattern(rhs_batch, &out_batch).axes;
-        if rhs.flatten_source.is_some() {
-            axes.extend(owned_axis_indices(&k_subaxes));
-        } else if flattened {
-            axes.push(flat_axis_index(&k_extents, &k_subaxes));
-        } else {
-            axes.push(single_term_axis(k_subaxes[0]));
-        }
-        axes.push(single_term_axis(n_axis));
-        IndexPattern { iter_rank, axes }
-    };
-
-    let out_shape: Vec<u64> = out_batch.iter().copied().chain([m, n]).collect();
-    let out_kept: Vec<u16> = (0..batch_rank as u16).chain([m_axis, n_axis]).collect();
-
+    let groups = ContractGroups::of(node, &lhs, &rhs)?;
+    let (lhs_pattern, rhs_pattern) = groups.patterns(lhs_batch, rhs_batch, &out_batch);
+    let iter_rank = lhs_pattern.iter_rank;
     let product = build_elementwise(
         program,
         ScalarOp::Multiply,
@@ -1922,17 +1852,182 @@ fn lower_matmul(
             (rhs.node, IndexMap::Affine(rhs_pattern))
         ],
     );
-    let id = build_reduce(
+    let kept = groups.kept_axes(out_batch.len());
+    let out_map = projection(iter_rank, &kept);
+    let reduced = build_reduce(
         program,
         ScalarOp::Add,
         ReduceInit::Zero,
         product,
         identity_pattern(iter_rank as usize),
-        projection(iter_rank, &out_kept),
+        out_map,
         Some("matmul".to_string()),
     );
-    bind_output(values, node, 0, id, out_shape);
+    extra::bind_value(values, node, groups.output(reduced, &out_batch));
     Ok(())
+}
+
+fn contract_batches<'a>(
+    node: &NodeProto<'_>,
+    lhs: &'a Value,
+    rhs: &'a Value,
+) -> Result<(&'a [u64], &'a [u64]), LowerError> {
+    if lhs.shape.len() < 2 || rhs.shape.len() < 2 {
+        let reason = "MatMul lowering requires both operands to be at least rank 2";
+        return Err(extra::reject(node, reason.to_string()));
+    }
+    let k = lhs.shape[lhs.shape.len() - 1];
+    let k_rhs = rhs.shape[rhs.shape.len() - 2];
+    if k != k_rhs {
+        let reason =
+            format!("contracted dim mismatch: lhs contributes {k}, rhs contributes {k_rhs}");
+        return Err(extra::reject(node, reason));
+    }
+    Ok((
+        &lhs.shape[..lhs.shape.len() - 2],
+        &rhs.shape[..rhs.shape.len() - 2],
+    ))
+}
+
+/// The real-axis extents behind logical axis `axis` of `value`: its merged
+/// group, or the one extent of an unmerged value.
+fn group_extents(value: &Value, axis: usize) -> Vec<u64> {
+    match merged_source(value) {
+        Some((real_shape, groups)) => real_shape[group_range(groups, axis)].to_vec(),
+        None => alloc::vec![value.shape[axis]],
+    }
+}
+
+/// A `MatMul`'s iteration space: the batch axes, then one axis per real axis
+/// of the lhs rows (`m`), of the contracted run (`k`) and of the rhs columns
+/// (`n`). A merged operand widens its own groups, so a plain operand reads
+/// the merged run through [`flat_axis_index`] and the output is again a
+/// merged value whenever `m` or `n` span other than one real axis.
+struct ContractGroups {
+    m: Vec<u64>,
+    k: Vec<u64>,
+    n: Vec<u64>,
+    lhs_merged: bool,
+    rhs_merged: bool,
+}
+
+impl ContractGroups {
+    fn of(node: &NodeProto<'_>, lhs: &Value, rhs: &Value) -> Result<Self, LowerError> {
+        if lhs.flatten_source.is_some() && rhs.flatten_source.is_some() {
+            let reason = "MatMul with both operands produced by a real-axis-merging Reshape is not supported";
+            return Err(extra::reject(node, reason.to_string()));
+        }
+        require_unmerged_batch(node, lhs)?;
+        require_unmerged_batch(node, rhs)?;
+        let (lhs_rank, rhs_rank) = (lhs.shape.len(), rhs.shape.len());
+        let rhs_merged = rhs.flatten_source.is_some();
+        let k = if rhs_merged {
+            group_extents(rhs, rhs_rank - 2)
+        } else {
+            group_extents(lhs, lhs_rank - 1)
+        };
+        Ok(Self {
+            m: group_extents(lhs, lhs_rank - 2),
+            k,
+            n: group_extents(rhs, rhs_rank - 1),
+            lhs_merged: lhs.flatten_source.is_some(),
+            rhs_merged,
+        })
+    }
+
+    fn sub_axes(&self, batch_rank: usize) -> [Vec<u16>; 3] {
+        let m_start = batch_rank as u16;
+        let k_start = m_start + self.m.len() as u16;
+        let n_start = k_start + self.k.len() as u16;
+        let n_end = n_start + self.n.len() as u16;
+        [
+            (m_start..k_start).collect(),
+            (k_start..n_start).collect(),
+            (n_start..n_end).collect(),
+        ]
+    }
+
+    fn patterns(
+        &self,
+        lhs_batch: &[u64],
+        rhs_batch: &[u64],
+        out_batch: &[u64],
+    ) -> (IndexPattern, IndexPattern) {
+        let [m_axes, k_axes, n_axes] = self.sub_axes(out_batch.len());
+        let iter_rank = (out_batch.len() + m_axes.len() + k_axes.len() + n_axes.len()) as u16;
+        let side = |owned: bool, extents: &[u64], axes: &[u16]| {
+            if owned {
+                owned_axis_indices(axes)
+            } else {
+                alloc::vec![flat_axis_index(extents, axes)]
+            }
+        };
+        let mut lhs_axes = broadcast_pattern(lhs_batch, out_batch).axes;
+        lhs_axes.extend(side(self.lhs_merged, &self.m, &m_axes));
+        lhs_axes.extend(side(self.lhs_merged, &self.k, &k_axes));
+        let mut rhs_axes = broadcast_pattern(rhs_batch, out_batch).axes;
+        rhs_axes.extend(side(self.rhs_merged, &self.k, &k_axes));
+        rhs_axes.extend(side(self.rhs_merged, &self.n, &n_axes));
+        (
+            IndexPattern {
+                iter_rank,
+                axes: lhs_axes,
+            },
+            IndexPattern {
+                iter_rank,
+                axes: rhs_axes,
+            },
+        )
+    }
+
+    fn kept_axes(&self, batch_rank: usize) -> Vec<u16> {
+        let [m_axes, _, n_axes] = self.sub_axes(batch_rank);
+        (0..batch_rank as u16).chain(m_axes).chain(n_axes).collect()
+    }
+
+    fn output(&self, node: NodeId, out_batch: &[u64]) -> Value {
+        let m_total: u64 = self.m.iter().product();
+        let n_total: u64 = self.n.iter().product();
+        let shape: Vec<u64> = out_batch
+            .iter()
+            .copied()
+            .chain([m_total, n_total])
+            .collect();
+        if self.m.len() == 1 && self.n.len() == 1 {
+            return plain_value(node, shape);
+        }
+        let real: Vec<u64> = out_batch
+            .iter()
+            .chain(&self.m)
+            .chain(&self.n)
+            .copied()
+            .collect();
+        let groups = alloc::vec![1; out_batch.len()]
+            .into_iter()
+            .chain([self.m.len(), self.n.len()])
+            .collect();
+        Value {
+            node,
+            shape,
+            view: None,
+            flatten_source: Some((real, groups)),
+        }
+    }
+}
+
+fn require_unmerged_batch(node: &NodeProto<'_>, value: &Value) -> Result<(), LowerError> {
+    let Some((_, groups)) = merged_source(value) else {
+        return Ok(());
+    };
+    let batch = value.shape.len() - 2;
+    if groups[..batch].iter().all(|&run| run == 1) {
+        return Ok(());
+    }
+    let reason = format!(
+        "MatMul batch axes of the merged operand of shape {:?} must each be one real axis, got runs {groups:?}",
+        value.shape
+    );
+    Err(extra::reject(node, reason))
 }
 
 /// The shared matmul core [`lower_matmul`] and [`lower_gemm`] both build:
@@ -2162,9 +2257,10 @@ fn materialize_reshape_split(
 /// `flatten_source` shape (`(real_shape, split)`, `real_shape[..split]`
 /// covering the unchanged prefix, `real_shape[split..]` the merged group),
 /// generalized from `Flatten`'s fixed two-output-axis case to any
-/// `out_shape` rank whose LAST axis is the merge target. `None` when
-/// `out_shape` does not fit this exact shape.
-fn reshape_merge_boundary(real_shape: &[u64], out_shape: &[u64]) -> Option<(Vec<u64>, usize)> {
+/// `out_shape` rank whose LAST axis is the merge target: one real axis per
+/// leading logical axis, then the merged run. `None` when `out_shape` does
+/// not fit this exact shape.
+fn reshape_merge_boundary(real_shape: &[u64], out_shape: &[u64]) -> Option<(Vec<u64>, Vec<usize>)> {
     if out_shape.is_empty() || real_shape.len() <= out_shape.len() {
         return None;
     }
@@ -2175,7 +2271,11 @@ fn reshape_merge_boundary(real_shape: &[u64], out_shape: &[u64]) -> Option<(Vec<
     if real_shape[prefix..].iter().product::<u64>() != out_shape[prefix] {
         return None;
     }
-    Some((real_shape.to_vec(), prefix))
+    let groups = alloc::vec![1; prefix]
+        .into_iter()
+        .chain([real_shape.len() - prefix])
+        .collect();
+    Some((real_shape.to_vec(), groups))
 }
 
 fn single_term_axis(axis: u16) -> AxisIndex {
@@ -2258,7 +2358,7 @@ fn lower_gemm(
         }
         (a_flatten, b_flatten) => {
             let a_owns = a_flatten.is_some();
-            let (real_shape, split) =
+            let (real_shape, groups) =
                 a_flatten.as_ref().or(b_flatten.as_ref()).ok_or_else(|| {
                     LowerError::UnsupportedShape {
                         name: node.name.to_string(),
@@ -2275,16 +2375,14 @@ fn lower_gemm(
                         .to_string(),
                 });
             }
-            let k_extents: Vec<u64> = if a_owns {
-                real_shape[*split..].to_vec()
+            let (rows, columns) = (group_range(groups, 0), group_range(groups, 1));
+            let (k_range, own_range) = if a_owns {
+                (columns, rows)
             } else {
-                real_shape[..*split].to_vec()
+                (rows, columns)
             };
-            let own_extent = if a_owns {
-                &real_shape[..*split]
-            } else {
-                &real_shape[*split..]
-            };
+            let k_extents: Vec<u64> = real_shape[k_range].to_vec();
+            let own_extent = &real_shape[own_range];
             if own_extent.len() != 1 {
                 return Err(LowerError::UnsupportedShape {
                     name: node.name.to_string(),
@@ -2611,15 +2709,16 @@ fn swap_flattened(
     input: &Value,
     perm: &[u16],
 ) -> Result<(), LowerError> {
-    let (real_shape, split) = input.flatten_source.clone().unwrap_or_default();
+    let (real_shape, groups) = input.flatten_source.clone().unwrap_or_default();
     require_swap_perm(node, input, perm, &real_shape)?;
+    let split = groups.first().copied().unwrap_or_default();
     let (swapped, inverse) = swapped_groups(&real_shape, split);
     let dtype = dtype_or_error(program, input.node, node)?;
     let read = IndexMap::Affine(projection(real_shape.len() as u16, &inverse));
     let operands = alloc::vec![(input.node, read)];
     let id = build_elementwise_dtype(program, dtype, ScalarOp::Identity, operands);
     let shape = alloc::vec![input.shape[1], input.shape[0]];
-    let flatten_source = Some((swapped, real_shape.len() - split));
+    let flatten_source = Some((swapped, alloc::vec![real_shape.len() - split, split]));
     let value = swapped_value(id, shape, flatten_source);
     extra::bind_value(values, node, value);
     Ok(())
@@ -2628,7 +2727,7 @@ fn swap_flattened(
 fn swapped_value(
     node: NodeId,
     shape: Vec<u64>,
-    flatten_source: Option<(Vec<u64>, usize)>,
+    flatten_source: Option<(Vec<u64>, Vec<usize>)>,
 ) -> Value {
     Value {
         node,
@@ -4663,7 +4762,8 @@ fn flatten_value(
 ) -> Value {
     // merging real non-1 axes has no view: the consumer reads them at the real rank
     let merged = input.view.is_none() && input.shape != out_shape;
-    let flatten_source = merged.then(|| (input.shape.clone(), split));
+    let groups = alloc::vec![split, input.shape.len() - split];
+    let flatten_source = merged.then(|| (input.shape.clone(), groups));
     Value {
         node: input.node,
         shape: out_shape,

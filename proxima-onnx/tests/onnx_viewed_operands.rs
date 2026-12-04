@@ -941,3 +941,54 @@ fn identity_transpose_of_a_flatten_keeps_the_merged_read() -> TestResult {
     assert_close!("viewed", actual, [-2.0, -10.0, 12.0, 28.0], &[2, 2]);
     Ok(())
 }
+
+fn ramp(name: &'static str, dims: &[i64]) -> TensorProto<'static> {
+    let count: i64 = dims.iter().product();
+    let data: Vec<ConstantLiteral> = (1..=count).map(|value| value as ConstantLiteral).collect();
+    float_tensor(name, dims, &data)
+}
+
+/// The reshape reads rows [1,2,3,4] and [5,6,7,8]; adding [10,20,30,40] and
+/// [50,60,70,80] gives [11,22,33,44] and [55,66,77,88], and the column
+/// [1,2,3,4] sums them: 11+44+99+176=330 and 55+132+231+352=770.
+#[test]
+fn add_on_a_rank_three_reshape_merged_value_reads_the_merged_axis() -> TestResult {
+    let other = float_tensor(
+        "other",
+        &[1, 2, 4],
+        &[10.0, 20.0, 30.0, 40.0, 50.0, 60.0, 70.0, 80.0],
+    );
+    let nodes = vec![
+        node("Reshape", &["x", "target"], "r", vec![]),
+        node("Add", &["r", "other"], "s", vec![]),
+        node("MatMul", &["s", "w"], "y", vec![]),
+    ];
+    let parameters = vec![
+        ramp("x", &[1, 2, 2, 2]),
+        int64_tensor("target", &[1, 2, 4]),
+        other,
+        ramp("w", &[4, 1]),
+    ];
+
+    let actual = run(nodes, parameters)?;
+
+    assert_close!("viewed", actual, [330.0, 770.0], &[1, 2, 1]);
+    Ok(())
+}
+
+/// Flatten at axis 2 of a [2,2,2,2] ramp is four rows [1..4], [5..8],
+/// [9..12], [13..16]; the column [1,2,3,4] gives 30, 70, 110 and 150, and
+/// the product keeps its two row axes as the real shape [2,2,1].
+#[test]
+fn flatten_axis_two_of_rank_four_feeds_a_product_over_both_row_axes() -> TestResult {
+    let nodes = vec![
+        node("Flatten", &["x"], "f", vec![int_attribute("axis", 2)]),
+        node("MatMul", &["f", "w"], "y", vec![]),
+    ];
+    let parameters = vec![ramp("x", &[2, 2, 2, 2]), ramp("w", &[4, 1])];
+
+    let actual = run(nodes, parameters)?;
+
+    assert_close!("viewed", actual, [30.0, 70.0, 110.0, 150.0], &[2, 2, 1]);
+    Ok(())
+}
