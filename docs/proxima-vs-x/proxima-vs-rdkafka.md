@@ -78,6 +78,8 @@ let client = KafkaClientUpstream::new(transport, KafkaClientConfig::default());
 
 Source: `KafkaClientUpstream` (`proxima-kafka/src/client/pipe.rs:62-68`). The `# let _ = client;` line is hidden from rustdoc output and is part of the doctest. It never dials: the TCP connect and the `ApiVersions` handshake run on the first call (`proxima-kafka/src/client/pipe.rs:58-59`). Run: `cargo test -p proxima-kafka --features client --doc`. No compiled file calls the typed `produce` or `fetch`, or the blocking `KafkaClient`: `grep -rn -E 'KafkaClient::' --include='*.rs' .` returns no line (run 2026-12-03).
 
+Microbench: none in the tree yet. A bench must time, on each side, building one PRODUCE request (header plus an empty record set) and decoding the broker's reply: proxima's `KafkaClientUpstream` encode and decode and an incumbent kafka client given the same topic and payload. The existing kafka benches decode a request header only.
+
 What proxima adds or lacks for this job:
 
 - Adds: one call shape for every protocol; the verb names and the wire body encoding are the only Kafka-specific parts.
@@ -87,6 +89,8 @@ What proxima adds or lacks for this job:
 ### Consume messages
 
 Gap, no snippet. The `Client` has a `FETCH` verb (`proxima-kafka/src/client/pipe.rs:169`) and `KafkaClientUpstream` has a typed `fetch` (`proxima-kafka/src/client/pipe.rs:102`). No compiled file sends it: `grep -rn -E 'call\("(CONSUME|FETCH|METADATA)"' --include='*.rs' .` returns 0 lines (run 2026-12-03). The nearest compiled thing is a sans-IO test that submits a `FetchRequest` to `ClientSession` and feeds it a reply with a wrong correlation id, which is an error-path test, not a consume (`mismatched_correlation_id_is_a_protocol_error`, `proxima-kafka/src/client/session.rs:390`). Consumer groups and offset commit do not exist (`proxima-kafka/src/lib.rs:57-58`), so a `FETCH` reads one named topic, partition and offset and nothing tracks position for you. Missing example: `call("FETCH", ..)` against the example's own listener, decoding the `FetchResponse`.
+
+Microbench: none in the tree yet. A bench must time, on each side, building one FETCH request and decoding the reply's record batches into messages, proxima's typed `fetch` and an incumbent consumer, on the same reply bytes.
 
 ### Serve the protocol
 
@@ -150,6 +154,17 @@ let server = Listener::builder()
 
 Source: `configured` (`examples/protocol_fleet.rs:443-452`). The same config also loads from a TOML file, and the example asserts the two are equal (`examples/protocol_fleet.rs:406-418`). Run: the `protocol_fleet` command above; this is its last section.
 
+Microbench:
+
+| arm (proxima / incumbent) | what both arms time | proxima | incumbent | ratio | date | machine | commit | runs |
+|---|---|---|---|---|---|---|---|---|
+| `kafka_header_parse/proxima` (`proxima-protocols/benches/bench_kafka.rs:170`) / `kafka_header_parse/kafka_protocol` (`proxima-protocols/benches/bench_kafka.rs:185`; crate `kafka-protocol` 0.17.0) | decode one request header (api key, version, correlation id, client id) from the same payload bytes; no socket | 2.4898 ns | 30.122 ns | 0.08 | 2026-12-04 | i7-9700K 8 cores, Linux 7.3.5-zen1 | 930bb0fcb18 | 100 |
+| `kafka_header_parse/proxima` (`proxima-protocols/benches/bench_kafka.rs:170`) / `kafka_header_parse/parity` (`proxima-protocols/benches/bench_kafka.rs:176`; hand-rolled parser) | same header decode against the hand-rolled parser (not an incumbent) | 2.4898 ns | 2.0719 ns | 1.20 | 2026-12-04 | i7-9700K 8 cores, Linux 7.3.5-zen1 | 930bb0fcb18 | 100 |
+| `kafka_frame_parse/proxima` (`proxima-protocols/benches/bench_kafka.rs:145`) / `kafka_frame_parse/parity` (`proxima-protocols/benches/bench_kafka.rs:151`; hand-rolled parser) | read the length prefix and slice one frame; hand-rolled parser (not an incumbent) | 1.0502 ns | 1.0881 ns | 0.97 | 2026-12-04 | i7-9700K 8 cores, Linux 7.3.5-zen1 | 930bb0fcb18 | 100 |
+| `kafka_peek_size/proxima` (`proxima-protocols/benches/bench_kafka.rs:125`) / `kafka_peek_size/parity` (`proxima-protocols/benches/bench_kafka.rs:131`; hand-rolled parser) | read the 4-byte length prefix only; hand-rolled parser (not an incumbent) | 830.89 ps | 827.99 ps | 1.00 | 2026-12-04 | i7-9700K 8 cores, Linux 7.3.5-zen1 | 930bb0fcb18 | 100 |
+
+Named part of the job: the listener reads the length prefix, slices one frame and decodes the request header of what a producer sends. Only the `kafka_header_parse/kafka_protocol` row has an incumbent crate, `kafka-protocol` 0.17.0, not rdkafka; the bench header marks that group incumbent-favouring because the crate decodes to an owned `RequestHeader` (`proxima-protocols/benches/bench_kafka.rs:29-32`). The other rows compare against a hand-rolled parser in the bench file, not an incumbent.
+
 What proxima adds or lacks for this job:
 
 - Adds: an in-memory broker with a per-topic-partition log and a Fetch long-poll (`proxima-kafka/src/broker.rs:21,93`); this section's handler is an echo, not that broker.
@@ -159,6 +174,8 @@ What proxima adds or lacks for this job:
 ### Connection sharing
 
 Gap, no snippet. `KafkaClientUpstream` keeps one cached connection, "pool of one" (`proxima-kafka/src/client/pipe.rs:39-41`). `grep -rn -i pool proxima-kafka/src` returns only that doc line (`proxima-kafka/src/client/pipe.rs:40`, run 2026-12-03). Missing example: N concurrent producers against one `Client`, with a decision on whether a pool is wanted at all.
+
+Microbench: none in the tree yet. A bench must time, on each side, N concurrent producers sending one message each through one client handle against the same loopback broker: proxima's `Client` over `KafkaClientUpstream` and an incumbent producer.
 
 ## Answer table
 
@@ -182,16 +199,16 @@ Absence claims come from `grep -rniE 'compress|sasl|idempot|transaction|consumer
 
 ## Measured
 
-Fresh-run table. Every value cell reads `rerun pending` until the separate bench-rerun ticket fills it from a run at a known commit, with date, machine and commit hash; no number from an earlier run is carried on this page. Time rows, criterion interval midpoint; lower is better. `B` is `proxima-protocols/benches/bench_kafka.rs`.
+Fresh-run table. Every number comes from one run at commit `930bb0fcb18` on `i7-9700K 8 cores, Linux 7.3.5-zen1`, dated in each row; no number from an earlier run is carried on this page. Time rows, criterion interval midpoint; lower is better. `B` is `proxima-protocols/benches/bench_kafka.rs`.
 
 The incumbent arm is one of two kinds, named per row. `kafka_protocol` is the crate `kafka-protocol` 0.17.0, `kafka_protocol::messages::RequestHeader::decode` (`B:160-194`). `parity` is a hand-written parser in the same file, not an incumbent. The file header says `kafka_header_parse` favours the incumbent, because the incumbent decodes to an owned `RequestHeader` and the delta includes scope reduction (`B:29-32`). Nothing exercises rdkafka, a produce round trip or a broker.
 
 | arm (proxima / incumbent) | proxima | incumbent | ratio | better | date | machine | commit | runs |
 |---|---|---|---|---|---|---|---|---|
-| `kafka_peek_size/proxima` (`B:125`) / `kafka_peek_size/parity` (`B:131`; hand-rolled parser) | rerun pending | rerun pending | rerun pending | lower | rerun pending | rerun pending | rerun pending | rerun pending |
-| `kafka_frame_parse/proxima` (`B:145`) / `kafka_frame_parse/parity` (`B:151`; hand-rolled parser) | rerun pending | rerun pending | rerun pending | lower | rerun pending | rerun pending | rerun pending | rerun pending |
-| `kafka_header_parse/proxima` (`B:170`) / `kafka_header_parse/parity` (`B:176`; hand-rolled parser) | rerun pending | rerun pending | rerun pending | lower | rerun pending | rerun pending | rerun pending | rerun pending |
-| `kafka_header_parse/proxima` (`B:170`) / `kafka_header_parse/kafka_protocol` (`B:185`; crate `kafka-protocol` 0.17.0) | rerun pending | rerun pending | rerun pending | lower | rerun pending | rerun pending | rerun pending | rerun pending |
+| `kafka_peek_size/proxima` (`B:125`) / `kafka_peek_size/parity` (`B:131`; hand-rolled parser) | 830.89 ps | 827.99 ps | 1.00 | lower | 2026-12-04 | i7-9700K 8 cores, Linux 7.3.5-zen1 | 930bb0fcb18 | 100 |
+| `kafka_frame_parse/proxima` (`B:145`) / `kafka_frame_parse/parity` (`B:151`; hand-rolled parser) | 1.0502 ns | 1.0881 ns | 0.97 | lower | 2026-12-04 | i7-9700K 8 cores, Linux 7.3.5-zen1 | 930bb0fcb18 | 100 |
+| `kafka_header_parse/proxima` (`B:170`) / `kafka_header_parse/parity` (`B:176`; hand-rolled parser) | 2.4898 ns | 2.0719 ns | 1.20 | lower | 2026-12-04 | i7-9700K 8 cores, Linux 7.3.5-zen1 | 930bb0fcb18 | 100 |
+| `kafka_header_parse/proxima` (`B:170`) / `kafka_header_parse/kafka_protocol` (`B:185`; crate `kafka-protocol` 0.17.0) | 2.4898 ns | 30.122 ns | 0.08 | lower | 2026-12-04 | i7-9700K 8 cores, Linux 7.3.5-zen1 | 930bb0fcb18 | 100 |
 
 4 rows.
 
