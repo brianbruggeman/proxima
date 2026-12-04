@@ -75,6 +75,12 @@ struct DeadlineGuard<InnerFuture, ClockImpl: Clock> {
 
 Source: `DeadlineGuard` (`examples/deadline/main.rs:138-166`). The guard is defined in the example; the library part is `Deadline::new(now_nanos, budget)` (`new`, `proxima-primitives/src/pipe/resilience/deadline.rs:14`) and `Deadline::expired(now_nanos)` (`expired`, `proxima-primitives/src/pipe/resilience/deadline.rs:31`), which read no clock themselves. Run: `cargo run --example deadline` (`examples/deadline/main.rs:20`).
 
+Microbench:
+
+| arm (proxima / incumbent) | what both arms time | proxima | incumbent | ratio | date | machine | commit | runs |
+|---|---|---|---|---|---|---|---|---|
+| `Deadline_AndThen` (`proxima-primitives/benches/pipe_vs_tower_dispatch.rs:470`) / `tower_timeout_map_request_ready_call` (`proxima-primitives/benches/pipe_vs_tower_dispatch.rs:476`) `pipe_vs_tower_stack_timeout_map_request` at x1; proxima's `Deadline` is bench-local over `Increment.and_then(Passthrough)`, tower's is `ServiceBuilder::new().timeout(..).map_request(..)` | a timeout wrapper around a request that finishes on first poll. Neither timer is armed, so it times wrapper construction and the first-poll check, not timer firing (the bench's own header). Only that part of the job. | 19.506 ns | 38.360 ns | 0.51 | 2026-12-03 | i7-9700K 8 cores, Linux 7.3.5-zen1 | 930bb0fcb18 | 100 |
+
 ### 2. Retry
 
 tower, a `Policy` that retries errors up to a count, then `ServiceBuilder::retry(policy)` (`pub fn retry<P>`, `tower-0.5.3/src/builder/mod.rs:249`):
@@ -164,6 +170,8 @@ Source: `TimeClock` (`examples/any_listener_client_resilience.rs:63-199`). Run: 
 
 The default rules retry 502, 503 and 504 and real transport errors (`examples/any_listener_client_resilience.rs:187`). Nothing is retried on a 200 (`examples/any_listener_client_resilience.rs:216-218`). A no-I/O version that shows each decision, `Done`, `Retry { after }` and `Exhausted`, with no clock and no sleep, is `examples/retry/main.rs`; run it with `cargo run --example retry`.
 
+Microbench: none in the tree yet. The proxima side is `TimeClock` (`examples/any_listener_client_resilience.rs:63-199`) with `Retry` (`proxima-primitives/src/pipe/retry.rs:135`); a bench must time N failed attempts then one success under the same backoff policy and a no-op clock on each side, against tower's `Retry` with the `Policy` shown (`tower-0.5.3/src/retry/policy.rs:8-44`).
+
 ### 3. Rate limit
 
 tower, rate limiting as one layer in a builder:
@@ -200,6 +208,8 @@ async fn respond_ok(
 
 Source: `piped` (`examples/rate_limit/main.rs:83-103`). Run: `cargo run --example rate_limit` (`examples/rate_limit/main.rs:23`). The third call returns a 429 with a `retry-after` header (`examples/rate_limit/main.rs:112-123`): the limiter answers itself and does not call the inner pipe. A tower `RateLimit` instead returns `Pending` from `poll_ready` while it is limited, so the caller waits (`poll_ready`, `tower-0.5.3/src/limit/rate/service.rs:71-78`).
 
+Microbench: none in the tree yet. The proxima side is `piped` (`examples/rate_limit/main.rs:83-103`); a bench must time N requests through the rate limiter, admitted and rejected, on each side, against tower's `RateLimit` with the same rate (`tower-0.5.3/src/builder/mod.rs:95-99`).
+
 ### 4. map_request
 
 tower:
@@ -229,6 +239,13 @@ async fn and_then_demo() {
 ```
 
 Source: `and_then_demo` (`examples/pipe_ergonomics/main.rs:32-39`). Run: `cargo run --example pipe_ergonomics` (`examples/pipe_ergonomics/main.rs:8`).
+
+Microbench:
+
+| arm (proxima / incumbent) | what both arms time | proxima | incumbent | ratio | date | machine | commit | runs |
+|---|---|---|---|---|---|---|---|---|
+| `proxima_AndThen` (`proxima-primitives/benches/pipe_vs_tower_dispatch.rs:418`) / `tower_ServiceBuilder_ready_call` (`proxima-primitives/benches/pipe_vs_tower_dispatch.rs:423`) `pipe_vs_tower_chain` at x1, x4, x16 in that order (one value per depth); tower driven as its contract requires, `ready().await?.call(..)` | `PipeExt::and_then` of x `Increment` stages against `map_request` layers over `service_fn`, one `u64` request through the stack, on one current-thread tokio runtime. | 1.4496 ns / 9.5782 ns / 34.833 ns | 2.0685 ns / 2.0722 ns / 2.0707 ns | 0.70 / 4.62 / 16.82 | 2026-12-03 | i7-9700K 8 cores, Linux 7.3.5-zen1 | 930bb0fcb18 | 100 |
+| `proxima_AndThen` (`proxima-primitives/benches/pipe_vs_tower_dispatch.rs:418`) / `tower_ServiceBuilder_call_only` (`proxima-primitives/benches/pipe_vs_tower_dispatch.rs:430`) `pipe_vs_tower_chain` at x1, x4, x16; tower with `poll_ready` skipped, its best case and not a contract-valid drive | the same chains. | 1.4496 ns / 9.5782 ns / 34.833 ns | 1.4495 ns / 1.4501 ns / 1.4493 ns | 1.00 / 6.61 / 24.03 | 2026-12-03 | i7-9700K 8 cores, Linux 7.3.5-zen1 | 930bb0fcb18 | 100 |
 
 ### 5. A stack: ServiceBuilder
 
@@ -277,6 +294,14 @@ Source: `api_forward` (`examples/gateway/main.rs:78-116`). Run: `cargo run --exa
 
 A stack can also be ordered from config: `apply_middleware_stack` applies rate limit, then transform, then retry, then each `[[middleware]]` entry in order (`outer-to-inner`, `src/load.rs:1075-1077`).
 
+Microbench:
+
+| arm (proxima / incumbent) | what both arms time | proxima | incumbent | ratio | date | machine | commit | runs |
+|---|---|---|---|---|---|---|---|---|
+| `Deadline_AndThen` (`proxima-primitives/benches/pipe_vs_tower_dispatch.rs:470`) / `tower_timeout_map_request_ready_call` (`proxima-primitives/benches/pipe_vs_tower_dispatch.rs:476`) `pipe_vs_tower_stack_timeout_map_request` at x1, a timeout over a map-request over a terminal; proxima's `Deadline` is bench-local | the layered stack, success path, no timer armed. | 19.506 ns | 38.360 ns | 0.51 | 2026-12-03 | i7-9700K 8 cores, Linux 7.3.5-zen1 | 930bb0fcb18 | 100 |
+| `proxima_AndThen_reject` (`proxima-primitives/benches/pipe_vs_tower_dispatch.rs:490`) / `tower_ServiceBuilder_reject_ready_call` (`proxima-primitives/benches/pipe_vs_tower_dispatch.rs:496`) `pipe_vs_tower_error_path` at x4 | three increments then a stage that returns `Err`; the error crosses every stage on both sides. The stack's rejection path. | 9.1744 ns | 1.8648 ns | 4.92 | 2026-12-03 | i7-9700K 8 cores, Linux 7.3.5-zen1 | 930bb0fcb18 | 100 |
+| `proxima_AndThen` (`proxima-primitives/benches/pipe_vs_tower_dispatch.rs:418`) / `tower_ServiceBuilder_ready_call` (`proxima-primitives/benches/pipe_vs_tower_dispatch.rs:423`) `pipe_vs_tower_chain` at x1, x4, x16; success path through a `ServiceBuilder` stack of that many layers | the same chain rows as job 4. | 1.4496 ns / 9.5782 ns / 34.833 ns | 2.0685 ns / 2.0722 ns / 2.0707 ns | 0.70 / 4.62 / 16.82 | 2026-12-03 | i7-9700K 8 cores, Linux 7.3.5-zen1 | 930bb0fcb18 | 100 |
+
 ### 6. filter and fanout
 
 tower's `ServiceBuilder::filter(predicate)` rejects a request before the inner service sees it (`pub fn filter<P>`, `tower-0.5.3/src/builder/mod.rs:280`). tower 0.5.3 ships no code example for it; its module doc is prose (`tower-0.5.3/src/filter/mod.rs:1-8`). proxima's version, a predicate pipe that runs first and either admits or rejects:
@@ -309,6 +334,8 @@ Source: `Odd` (`examples/pipe_ergonomics/main.rs:41-61`). Run: `cargo run --exam
 
 `fanout!` sends one input to every arm. The example's arms print what they saw (`examples/pipe_ergonomics/main.rs:63-76`). This page does not claim a tower equivalent.
 
+Microbench: none in the tree yet. The proxima side is `Odd` (`examples/pipe_ergonomics/main.rs:41-61`); a bench must time `filter` then fan-out to N sinks on each side, against tower's `filter` and a hand-written fan-out `Service` (tower has no fan-out layer; the page's incumbent code names which), with the same predicate and sink count.
+
 ### What proxima adds and lacks for these jobs
 
 Lacks, in the order it hurts:
@@ -331,7 +358,7 @@ Adds:
 
 | question | proxima | tower 0.5.3 |
 |---|---|---|
-| is proxima faster than tower | not measured yet: `proxima-primitives/benches/pipe_vs_tower_dispatch.rs` has proxima and tower arms, and every cell is `rerun pending` (Measured). Gaps names what it still does not cover | tower 0.5.3 |
+| is proxima faster than tower | measured once, at commit 930bb0fcb18 on 2026-12-03: `proxima-primitives/benches/pipe_vs_tower_dispatch.rs` has proxima and tower arms, and the Measured table carries the numbers (the worst row is a 16-stage chain, 16.82x tower with `poll_ready`). Gaps names what it still does not cover | tower 0.5.3 |
 | do I get `poll_ready` backpressure | no. proxima has no `poll_ready`; backpressure is separate gate pipes, `Demand`, `CreditGate`, `BoundedQueue` (row below) | yes, part of `Service`, `tower-service-0.3.3/src/lib.rs:340` |
 | do I get `Layer`, `Timeout`, `Buffer`, p2c balancer | no `Layer` trait, no `Timeout` pipe, no `Buffer` service, no p2c balancer in proxima (greps in the rows below) | yes: `tower-layer-0.3.3/src/lib.rs:95`, `tower-0.5.3/src/timeout/mod.rs:19`, `tower-0.5.3/src/buffer/service.rs:19`, `tower-0.5.3/src/balance/p2c/service.rs:28` |
 | core trait | `trait Pipe { type In; type Out; type Err: Debug + 'static; fn call(&self, input: In) -> impl Future<Output = Result<Out, Err>>; }` (`proxima-primitives/src/pipe/primitives.rs:91-101`) | `trait Service<Request> { type Response; type Error; type Future: Future<Output = Result<Response, Error>>; fn poll_ready(&mut self, cx) -> Poll<Result<(), Error>>; fn call(&mut self, req) -> Future; }` (`tower-service-0.3.3/src/lib.rs:311-355`) |
@@ -354,21 +381,21 @@ Adds:
 
 No number on this page comes from an old run. One bench in the tree has tower
 arms: `proxima-primitives/benches/pipe_vs_tower_dispatch.rs`. Its rows are
-listed below and every cell is `rerun pending` until the command under Run it
-is run at a known commit. The two older dispatch benches have no tower arm, so
+listed below with the numbers from one run of the command under Run it,
+at commit 930bb0fcb18. The two older dispatch benches have no tower arm, so
 their incumbent cell is `no arm`. Lower is better in every row (time per call).
 Each arm cite is the `file:line` of the arm.
 
 | arm (proxima / incumbent) | proxima | incumbent | ratio | better | date | machine | commit | runs |
 |---|---|---|---|---|---|---|---|---|
-| `pipe_vs_tower_chain` x1, x4, x16: `Increment` stages joined by `PipeExt::and_then` / `ServiceBuilder` `map_request` layers over `service_fn`, driven as `ready().await?.call(..)` (`proxima-primitives/benches/pipe_vs_tower_dispatch.rs:407-461`) | rerun pending | rerun pending | rerun pending | lower | rerun pending | rerun pending | rerun pending | rerun pending |
-| same chains, tower driven with `poll_ready` skipped (`call_only`, tower's best case) (`proxima-primitives/benches/pipe_vs_tower_dispatch.rs:428-434`) | rerun pending | rerun pending | rerun pending | lower | rerun pending | rerun pending | rerun pending | rerun pending |
-| `pipe_vs_tower_stack_timeout_map_request`: bench-local `Deadline` over `Increment.and_then(Passthrough)` / `ServiceBuilder::new().timeout(..).map_request(..)` (`proxima-primitives/benches/pipe_vs_tower_dispatch.rs:464-482`) | rerun pending | rerun pending | rerun pending | lower | rerun pending | rerun pending | rerun pending | rerun pending |
-| `pipe_vs_tower_error_path` x4: three increments then a stage that returns `Err` / the same on `ServiceBuilder`, both in `bench_error_path` (`proxima-primitives/benches/pipe_vs_tower_dispatch.rs:484-502`) | rerun pending | rerun pending | rerun pending | lower | rerun pending | rerun pending | rerun pending | rerun pending |
-| `SendPipe::call` through `noop_mw_x{depth}` middleware, depths 0, 1, 3, 5, 10 (`benches/substrate_dispatch.rs:104,106,107`) / no tower arm | rerun pending | no arm | n/a | lower | rerun pending | rerun pending | rerun pending | rerun pending |
-| same 3-deep chain at concurrency 1, 4, 16, 64 (`benches/substrate_dispatch.rs:131,132,134`) / no tower arm | rerun pending | no arm | n/a | lower | rerun pending | rerun pending | rerun pending | rerun pending |
-| `request_path/synth_only` (`benches/request_path.rs:45`) / no tower arm | rerun pending | no arm | n/a | lower | rerun pending | rerun pending | rerun pending | rerun pending |
-| `request_path/cache_hit` (`benches/request_path.rs:92`) / no tower arm | rerun pending | no arm | n/a | lower | rerun pending | rerun pending | rerun pending | rerun pending |
+| `pipe_vs_tower_chain` x1, x4, x16: `Increment` stages joined by `PipeExt::and_then` / `ServiceBuilder` `map_request` layers over `service_fn`, driven as `ready().await?.call(..)` (`proxima-primitives/benches/pipe_vs_tower_dispatch.rs:407-461`) | 1.4496 ns / 9.5782 ns / 34.833 ns | 2.0685 ns / 2.0722 ns / 2.0707 ns | 0.70 / 4.62 / 16.82 | lower | 2026-12-03 | i7-9700K 8 cores, Linux 7.3.5-zen1 | 930bb0fcb18 | 100 |
+| same chains, tower driven with `poll_ready` skipped (`call_only`, tower's best case) (`proxima-primitives/benches/pipe_vs_tower_dispatch.rs:428-434`) | 1.4496 ns / 9.5782 ns / 34.833 ns | 1.4495 ns / 1.4501 ns / 1.4493 ns | 1.00 / 6.61 / 24.03 | lower | 2026-12-03 | i7-9700K 8 cores, Linux 7.3.5-zen1 | 930bb0fcb18 | 100 |
+| `pipe_vs_tower_stack_timeout_map_request`: bench-local `Deadline` over `Increment.and_then(Passthrough)` / `ServiceBuilder::new().timeout(..).map_request(..)` (`proxima-primitives/benches/pipe_vs_tower_dispatch.rs:464-482`) | 19.506 ns | 38.360 ns | 0.51 | lower | 2026-12-03 | i7-9700K 8 cores, Linux 7.3.5-zen1 | 930bb0fcb18 | 100 |
+| `pipe_vs_tower_error_path` x4: three increments then a stage that returns `Err` / the same on `ServiceBuilder`, both in `bench_error_path` (`proxima-primitives/benches/pipe_vs_tower_dispatch.rs:484-502`) | 9.1744 ns | 1.8648 ns | 4.92 | lower | 2026-12-03 | i7-9700K 8 cores, Linux 7.3.5-zen1 | 930bb0fcb18 | 100 |
+| `SendPipe::call` through `noop_mw_x{depth}` middleware, depths 0, 1, 3, 5, 10 (`benches/substrate_dispatch.rs:104,106,107`) / no tower arm | 229.12 ns / 286.00 ns / 407.96 ns / 544.61 ns / 899.81 ns | no arm | n/a | lower | 2026-12-03 | i7-9700K 8 cores, Linux 7.3.5-zen1 | 930bb0fcb18 | 100 |
+| same 3-deep chain at concurrency 1, 4, 16, 64 (`benches/substrate_dispatch.rs:131,132,134`) / no tower arm | 5.7942 µs / 8.2452 µs / 14.645 µs / 31.792 µs | no arm | n/a | lower | 2026-12-03 | i7-9700K 8 cores, Linux 7.3.5-zen1 | 930bb0fcb18 | 100 |
+| `request_path/synth_only` (`benches/request_path.rs:45`) / no tower arm | 237.04 ns | no arm | n/a | lower | 2026-12-03 | i7-9700K 8 cores, Linux 7.3.5-zen1 | 930bb0fcb18 | 100 |
+| `request_path/cache_hit` (`benches/request_path.rs:92`) / no tower arm | 1.4715 µs | no arm | n/a | lower | 2026-12-03 | i7-9700K 8 cores, Linux 7.3.5-zen1 | 930bb0fcb18 | 100 |
 
 `pipe_vs_tower_dispatch` runs on one tokio current-thread runtime with the time
 driver on both sides (`proxima-primitives/benches/pipe_vs_tower_dispatch.rs:400-405`)
@@ -405,7 +432,7 @@ arm there.
 | chain depths and runtimes differ: the tower bench uses x1, x4, x16 on a current-thread runtime; `substrate_dispatch` uses depths 0, 1, 3, 5, 10 on 4 workers | the numbers of the two benches are not comparable to each other; read the tower rows only against the other arm in the same group |
 | `poll_ready` vs `Demand` / `CreditGate` cost | the tower side has `ready_call` and `call_only` arms, but the proxima side has no gate arm; add a `Demand` or `CreditGate` stage to the proxima chain |
 | timer firing: the timeout row never arms a timer | an arm whose inner future is pending on first poll, so both timers register |
-| no measured cell: every tower row is `rerun pending` | run the command above at a known commit and fill date, machine, commit and runs |
+| the tower rows come from one run at one commit | repeat the command above before reading a ratio as more than direction |
 
 ## Where the designs differ
 
