@@ -38,6 +38,10 @@ else
 fi
 cd "$repo_root"
 
+# machine-local checkpoint paths (cargo val does not apply cargo config [env]); see docs/model-interop/discipline.md
+# shellcheck source=scripts/host-checkpoint-env.sh
+. "$repo_root/scripts/host-checkpoint-env.sh"
+
 # one source of truth for the target: `git wt cargo` (tools/main-only-worktrees/policy.py)
 # sets CARGO_TARGET_DIR to <worktree>/target itself, so the gate delegates instead of copying the path
 case "$repo_root" in

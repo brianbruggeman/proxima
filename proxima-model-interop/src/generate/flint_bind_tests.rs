@@ -7,8 +7,7 @@
 //! sibling test there would silently change AC13's expected count from two to
 //! three -- measured, after it did exactly that.
 //!
-//! Requires the real checkpoint: `PROXIMA_FLINT_GGUF`, defaulting to the path
-//! the capture used.
+//! Requires the real checkpoint: `PROXIMA_FLINT_GGUF` (unset panics, naming it).
 
 #![allow(clippy::expect_used)]
 

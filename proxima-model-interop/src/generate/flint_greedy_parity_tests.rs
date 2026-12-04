@@ -15,8 +15,8 @@
 //! `oracle_fixtures`' digests. `flint_oracle_control_ids_pass_the_parity_comparator`
 //! is the control that the comparator can report a divergence at all.
 //!
-//! Requires the real 23 GiB checkpoint: `PROXIMA_FLINT_GGUF`, defaulting to the
-//! path the capture used.
+//! Requires the real 23 GiB checkpoint: `PROXIMA_FLINT_GGUF` (unset panics,
+//! naming it).
 
 #![allow(clippy::expect_used)]
 

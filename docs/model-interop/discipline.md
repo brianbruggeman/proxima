@@ -3,6 +3,43 @@
 Correctness is the first gate for this initiative; performance is second and
 RAM is third. The active component is the WGPU broadcast-reduce execution path.
 
+## Host-local checkpoints for real-checkpoint tests
+
+Tests that read a real checkpoint take its location from an environment variable, never from a path in the
+repository. An unset or wrong variable fails the test with a panic naming the variable; it never skips. Set them
+once per machine in a cargo config above your checkouts (an `[env]` table of `NAME = "<absolute path>"` in
+`<parent of the checkouts>/.cargo/config.toml`), which cargo and nextest apply to every checkout and worktree
+beneath it. `cargo val` runs test binaries itself and ignores that table, so `scripts/feature-target-gate.sh`
+sources `scripts/host-checkpoint-env.sh`, which exports the same table into the process; source it in your own
+shell before a manual `cargo val`. Do not commit the config file.
+
+| variable | points at |
+| --- | --- |
+| `PROXIMA_MODEL_DIRS` | colon-separated directories searched by file name for checkpoints resolved through `proxima_gguf::checkpoint_resolver` (the flint, ollama-blob and level-codec parity tests in `proxima-omega`) |
+| `PROXIMA_LLAMA_CPP_DIR` | a llama.cpp checkout; its `models/` holds the vocab-only ggufs |
+| `PROXIMA_MNIST_ONNX` | `mnist.onnx` (`proxima-onnx`, `proxima-omega`, `proxima-autograd`, the burn reference) |
+| `PROXIMA_MNIST_DIR` | the MNIST idx dataset directory holding `train/` and `test/` |
+| `PROXIMA_FLINT_GGUF` | the flint `UD-Q4_K_XL` gguf |
+| `PROXIMA_GEMMA4_E2B_GGUF` | the gemma4 e2b gguf (ollama blob) |
+| `PROXIMA_GEMMA4_GGUF` | the gemma4 26B-A4B MoE gguf (ollama blob) |
+| `PROXIMA_QWEN3_GGUF` | the qwen3:1.7b gguf used by the prefill and quality tests |
+| `PROXIMA_QWEN3_8B_GGUF` | the qwen3:8b Q4_K_M ollama blob (`proxima-gguf` quant `qwen3_path`, `q2_k` round trip) |
+| `PROXIMA_QWEN3_0_6B_Q8_GGUF` | qwen3-0.6b q8_0 gguf |
+| `PROXIMA_QWEN35MOE_GGUF` | the qwen3.5 MoE gguf |
+| `PROXIMA_ARCH_GRANITE_MOE_GGUF` | the granite MoE gguf |
+| `PROXIMA_HOBBIT_GGUF` | granite-4.0-350m gguf (hobbit gate) |
+| `PROXIMA_ARCH_LFM2_GGUF` | the LFM2.5 gguf |
+| `PROXIMA_OPENCHAT_GGUF` | openchat-3.5 `Q4_K_S` gguf (also the q4k benches) |
+| `PROXIMA_MIXTRAL_GGUF` | Nous-Hermes-2-Mixtral `Q4_K_S` gguf |
+| `PROXIMA_DEEPSEEK_CODER_33B_GGUF` | deepseek-coder-33b `Q4_K_S` gguf |
+| `PROXIMA_QWEN25_Q5_0_GGUF` | qwen2.5 `Q5_0` gguf (ollama blob) |
+| `PROXIMA_LLAMA32_F16_GGUF` | Llama-3.2-1B-Instruct f16 gguf |
+| `PROXIMA_RELEASE_GATE_GGUF` | the release-gate gguf (ollama blob) |
+| `PROXIMA_LLAMA_BPE_VOCAB_GGUF` | llama.cpp `ggml-vocab-llama-bpe.gguf` |
+| `PROXIMA_SMOLLM2_DIR` | the SmolLM2-135M-Instruct directory |
+| `PROXIMA_QWEN3_MLX_SAFETENSORS` | the first shard of Qwen3-30B-A3B MLX 4-bit |
+| `PROXIMA_WHISPER_WAV` | the whisper.cpp `jfk.wav` sample |
+
 ## Semantic smoke prompts
 
 Every generative model/backend cell should include these fixed prompts in

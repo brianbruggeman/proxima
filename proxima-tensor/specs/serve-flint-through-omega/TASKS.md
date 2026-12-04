@@ -257,7 +257,7 @@ asserts a `Float32` carrier stays legal and `Iq4Xs` stays packed on device.
   helpers. It was left untouched rather than hand-rewritten. The sibling `main_ds_preamble.msl` was re-recorded by the
   example and differs by exactly the two IQ helpers (+114 lines, diffed line by line).
 - **The three real-checkpoint tests in this crate are not `#[ignore]`d.** They need the 25 GiB checkpoint
-  (`PROXIMA_FLINT_GGUF`, defaulting to the capture path) and panic naming it when absent, because an arm that silently
+  (`PROXIMA_FLINT_GGUF`, no default path) and panic naming it when absent, because an arm that silently
   does not run cannot discharge AC13. AC13's filter selects two of them; a plain `-p proxima-model-interop --lib` run
   sees three red on a host without the blob (the third is `flint_bind_tests`' bind acceptance), not skips. The
   alternative -- a silent skip -- is the failure mode this spec has already paid for once (slice 13/14's daemon ACs
