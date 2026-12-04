@@ -31,6 +31,8 @@ const METRIC_REJECTED: &str = "proxima.rate_limit.rejected_total";
 const METRIC_ADMITTED: &str = "proxima.rate_limit.admitted_total";
 
 const MISSING_HEADER_KEY: &str = "__missing__";
+const RETRY_AFTER_HEADER: &[u8] = b"retry-after";
+const U64_DECIMAL_DIGITS: usize = 20;
 
 // ── HTTP key extractor ────────────────────────────────────────────────────────
 
@@ -509,9 +511,25 @@ fn rejected_response(action: &ExceededAction) -> Response<Bytes> {
     match action {
         ExceededAction::Reject429 { retry_after_ms } => {
             let retry_after_seconds = retry_after_ms.div_ceil(1000).max(1);
+            let mut digits = [0u8; U64_DECIMAL_DIGITS];
             Response::new(429)
-                .with_header("retry-after", retry_after_seconds.to_string())
+                .with_header(
+                    Bytes::from_static(RETRY_AFTER_HEADER),
+                    Bytes::copy_from_slice(format_decimal(retry_after_seconds, &mut digits)),
+                )
                 .with_body("rate limit exceeded")
+        }
+    }
+}
+
+fn format_decimal(mut value: u64, digits: &mut [u8; U64_DECIMAL_DIGITS]) -> &[u8] {
+    let mut start = digits.len();
+    loop {
+        start -= 1;
+        digits[start] = b'0' + (value % 10) as u8;
+        value /= 10;
+        if value == 0 {
+            return &digits[start..];
         }
     }
 }
@@ -736,6 +754,23 @@ mod tests {
             format!("{:?}", from_value.on_exceeded),
             format!("{:?}", from_builder.on_exceeded)
         );
+    }
+
+    #[test]
+    fn rejection_bytes_match_decimal_to_string_for_every_rounding_case() {
+        let cases = [0, 1, 999, 1000, 1001, 2000, 2500, 60_000, u64::MAX];
+        for retry_after_ms in cases {
+            let response = rejected_response(&ExceededAction::Reject429 { retry_after_ms });
+            let expected = retry_after_ms.div_ceil(1000).max(1).to_string();
+            assert_eq!(response.status, 429, "status for {retry_after_ms} ms");
+            assert_eq!(
+                response.metadata.get_str("retry-after"),
+                Some(expected.as_str()),
+                "retry-after for {retry_after_ms} ms"
+            );
+            assert_eq!(response.metadata.len(), 1, "only retry-after is set");
+            assert_eq!(&response.payload[..], b"rate limit exceeded");
+        }
     }
 
     #[proxima::test]
