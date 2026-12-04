@@ -227,7 +227,11 @@ What proxima adds or lacks for this job:
 - Adds: the merge is a pipe (source form, `In = ()`), so it composes with the rest of the algebra instead of being a one-off `select` call (`examples/fan_in/main.rs:34`).
 - Lacks: a channel-level blocking `select` that waits on `Receiver`s. The sources are pipes, not `proxima::sync::mpsc::Receiver`s. `grep -rln 'FanIn::new' examples tests proxima-primitives/src` lists the `fan_in` and `gate` examples and four files under `proxima-primitives/src/pipe/`, and `grep -c mpsc` over each of those six files is 0, so no example wires a channel receiver as a source.
 
-Microbench: none in the tree yet. The proxima side is `examples/fan_in/main.rs:30-34`; a bench must time `select` over N ready channels on each side, proxima's fan-in against `flume::Selector` (`flume-0.12.0/examples/select.rs:19-23`), with the same producer count and message count.
+Microbench:
+
+| arm (proxima / incumbent) | what both arms time | proxima | incumbent | ratio | date | machine | commit | runs |
+|---|---|---|---|---|---|---|---|---|
+| `select_ready_channels/proxima_fan_in` (`benches/bench_inbox.rs:382-404`, timed at `:449`) / `select_ready_channels/flume_selector` (`benches/bench_inbox.rs:406-431`, timed at `:450`); design-favors: incumbent (`benches/bench_inbox.rs:434-437`) | drain 4 pre-filled channels of 1,024 messages each, 4,096 messages total (`benches/bench_inbox.rs:342-343`), every channel always ready so nothing parks; proxima polls `FanIn` with `Select::RoundRobin`, flume builds one `Selector` per message and calls `wait()`. Channel capacity 1,024 (`benches/bench_inbox.rs:44`). | 47.383 µs | 554.27 µs | 0.0855 | 2026-12-04 | i7-9700K 8 cores, Linux 7.3.5-zen1 | 75a16b1baea | 1 criterion run |
 
 ### A fixed-capacity queue
 

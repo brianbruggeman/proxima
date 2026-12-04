@@ -138,7 +138,11 @@ Source: `install_pool_visible_inside_closure` (`prime/src/os/par.rs:2690-2696`).
 
 Scoped spawns with an end barrier have the same shape in both: `scope(&pool, |proxima_scope| { proxima_scope.spawn(..) }).await` (`prime/src/os/par.rs:2664-2672`). Multi-spawn scopes that borrow the caller's stack are not supported (`prime/src/os/par.rs:22-23`).
 
-Microbench: none in the tree yet. The proxima side is `install(pool, work)` (`prime/src/os/par.rs:2690-2696`, the test the job shows); a bench must time `install` of a closure that runs a parallel job on a named pool on each side, against `ThreadPool::install` (`rayon-core-1.13.0/src/thread_pool/mod.rs:124-125`), at equal thread counts.
+Microbench:
+
+| arm (proxima / incumbent) | what both arms time | proxima | incumbent | ratio | date | machine | commit | runs |
+|---|---|---|---|---|---|---|---|---|
+| `bg_pool_install_chosen_pool/proxima_install` (`benches/bench_background_pool.rs:1452-1465`, timed at `:1479-1481`) / `bg_pool_install_chosen_pool/rayon_install` (`benches/bench_background_pool.rs:1445-1451`, timed at `:1476-1478`); design-favors: incumbent (`benches/bench_background_pool.rs:16`) | `install` of a parallel map-reduce over 100,000 elements (`benches/bench_background_pool.rs:789`) on a named 4-thread pool, same result asserted before timing; proxima uses `install` then `par_reduce` on `installed_pool()`, rayon uses `ThreadPool::install` then `par_iter`. | 1.4851 ms | 1.4849 ms | 1.00 | 2026-12-04 | i7-9700K 8 cores, Linux 7.3.5-zen1 | 75a16b1baea | 1 criterion run; the ranges overlap (proxima 1.4785-1.4932 ms, rayon 1.4786-1.4907 ms), so the run does not separate them |
 
 ### Background pool: offload and await the result
 
