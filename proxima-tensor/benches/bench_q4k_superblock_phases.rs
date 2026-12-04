@@ -64,11 +64,11 @@ use core::arch::aarch64::{
 };
 
 /// real GGUF checkpoint path, overridable per-operator via
-/// `PROXIMA_BENCH_GGUF_PATH`, which is required: there is no default path.
+/// `PROXIMA_OPENCHAT_GGUF`, which is required: there is no default path.
 #[cfg(target_arch = "aarch64")]
 fn gguf_path() -> String {
-    std::env::var("PROXIMA_BENCH_GGUF_PATH")
-        .unwrap_or_else(|_| panic!("set PROXIMA_BENCH_GGUF_PATH to the openchat-3.5 Q4_K_S gguf"))
+    std::env::var("PROXIMA_OPENCHAT_GGUF")
+        .unwrap_or_else(|_| panic!("set PROXIMA_OPENCHAT_GGUF to the openchat-3.5 Q4_K_S gguf"))
 }
 
 /// `cpu.rs` keeps its `Q4_K`/`Q8_K` layout constants private, so they are

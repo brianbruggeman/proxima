@@ -130,7 +130,7 @@ fn compare(name: &str, api: &LlamaApi, dir: &Path, model: &Path, text: &str, out
 }
 
 fn main() -> ExitCode {
-    let (model, prompt_file, out) = match (setting("AA_MODEL"), setting("AA_LONG_PROMPT"), setting("AA_OUT")) {
+    let (model, prompt_file, out) = match (setting("PROXIMA_GEMMA4_E2B_GGUF"), setting("AA_LONG_PROMPT"), setting("AA_OUT")) {
         (Ok(model), Ok(prompt_file), Ok(out)) => (model, prompt_file, out),
         (Err(error), _, _) | (_, Err(error), _) | (_, _, Err(error)) => return fail(&error),
     };

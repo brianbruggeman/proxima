@@ -21,7 +21,7 @@ use proxima_model_interop::{GPU_LAYERS_ALL, LoadedModel, ServingConfig};
 use proxima_primitives::pipe::SendPipe;
 use serde::{Deserialize, Serialize};
 
-const GEMMA4_E2B_ENV: &str = "PROXIMA_ARCH_GEMMA4_E2B_GGUF";
+const GEMMA4_E2B_ENV: &str = "PROXIMA_GEMMA4_E2B_GGUF";
 const GRANITE_MOE_ENV: &str = "PROXIMA_ARCH_GRANITE_MOE_GGUF";
 
 const PROMPT: &str = "The capital of France is";

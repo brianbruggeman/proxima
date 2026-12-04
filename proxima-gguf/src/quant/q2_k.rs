@@ -770,7 +770,7 @@ mod tests {
         #[test]
         fn q2_k_round_trip_on_real_ffn_down_weights() {
             let path = crate::checkpoint_resolver::require_checkpoint(
-                "PROXIMA_QWEN3_GGUF",
+                "PROXIMA_QWEN3_8B_GGUF",
                 REAL_GGUF_PATH,
                 REAL_GGUF_BYTES,
             );

@@ -67,8 +67,8 @@ mod mac {
     const FLOAT_TOLERANCE: f32 = 0.1; // sgemm accumulation order vs scalar reference
 
     pub fn gguf_path() -> String {
-        std::env::var("PROXIMA_BENCH_GGUF_PATH")
-            .unwrap_or_else(|_| panic!("set PROXIMA_BENCH_GGUF_PATH to the openchat-3.5 Q4_K_S gguf"))
+        std::env::var("PROXIMA_OPENCHAT_GGUF")
+            .unwrap_or_else(|_| panic!("set PROXIMA_OPENCHAT_GGUF to the openchat-3.5 Q4_K_S gguf"))
     }
 
     fn parse_header(path: &Path) -> (ParsedGguf, u64) {

@@ -123,7 +123,7 @@ Oracles, stated because e3m2 has no incumbent (ggml's `ggml_type` enum as read h
 
 ## acceptance criteria
 
-Paths, bound by this assignment block (the `GRANITE` and `E2B` env overrides are `PROXIMA_ARCH_GRANITE_MOE_GGUF` and `PROXIMA_ARCH_GEMMA4_E2B_GGUF`; `PATTERN11` is bound in this block and explained under "command blocks"):
+Paths, bound by this assignment block (the `GRANITE` and `E2B` env overrides are `PROXIMA_ARCH_GRANITE_MOE_GGUF` and `PROXIMA_GEMMA4_E2B_GGUF`; `PATTERN11` is bound in this block and explained under "command blocks"):
 
 ```sh
 GRANITE=/Users/brianbruggeman/.ollama/models/blobs/sha256-cd60b3e8bb445d4c05e0b0b99b1bb41e8bb77211b161e783c71931168131df80

@@ -4,7 +4,7 @@
 //! checkpoint. Does not go through the model loader and does not call
 //! `proxima_gguf::quant` on the independent side.
 //!
-//! Usage: `GEMMA4_GGUF=<path> cargo run --example gemma4_quant_independent_check`
+//! Usage: `PROXIMA_GEMMA4_GGUF=<path> cargo run --example gemma4_quant_independent_check`
 
 use std::env;
 use std::error::Error;
@@ -236,8 +236,8 @@ fn compare_q5_1(
 }
 
 fn main() -> CheckResult<()> {
-    let gguf_path = env::var("GEMMA4_GGUF")
-        .map_err(|_| "GEMMA4_GGUF is not set: export it as the path to the gemma4 gguf")?;
+    let gguf_path = env::var("PROXIMA_GEMMA4_GGUF")
+        .map_err(|_| "PROXIMA_GEMMA4_GGUF is not set: export it as the path to the gemma4 gguf")?;
     let gguf_path = Path::new(&gguf_path);
     assert!(gguf_path.exists(), "gguf path {gguf_path:?} does not exist");
 

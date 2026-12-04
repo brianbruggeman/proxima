@@ -127,12 +127,12 @@ pub(crate) mod real_weights {
 
     /// `Qwen3 8B`, `Q4_K_M` ollama blob (sha256 a3de86cd...686f), resolved by
     /// `checkpoint_resolver::resolve_checkpoint` -- overridable through
-    /// `PROXIMA_QWEN3_GGUF` so a host without this exact blob can point at
+    /// `PROXIMA_QWEN3_8B_GGUF` so a host without this exact blob can point at
     /// any local `Q4_K_M`-class checkpoint with a `token_embd.weight`
     /// (`Q4_K`) and `output.weight` (`Q6_K`) tensor.
     fn qwen3_path() -> std::string::String {
         crate::checkpoint_resolver::resolve_checkpoint(
-            "PROXIMA_QWEN3_GGUF",
+            "PROXIMA_QWEN3_8B_GGUF",
             QWEN3_BLOB,
             QWEN3_BLOB_BYTES,
         )
@@ -150,14 +150,14 @@ pub(crate) mod real_weights {
     /// synthetic stand-in.
     ///
     /// # Panics
-    /// If the fixture file is missing (set `PROXIMA_QWEN3_GGUF` or stage
+    /// If the fixture file is missing (set `PROXIMA_QWEN3_8B_GGUF` or stage
     /// one at the default path), has no `token_embd.weight` tensor, or
     /// that tensor is not `Q4_K` -- loud failure, never a silent skip.
     pub(crate) fn qwen3_token_embd_f32(min_elements: usize) -> Vec<f32> {
         let path = qwen3_path();
         assert!(
             Path::new(&path).exists(),
-            "no host-local qwen3 gguf fixture at {path}: set PROXIMA_QWEN3_GGUF or stage one"
+            "no host-local qwen3 gguf fixture at {path}: set PROXIMA_QWEN3_8B_GGUF or stage one"
         );
         let (mut file, parsed, file_len) = open_gguf(Path::new(&path));
         let tensor = parsed

@@ -374,7 +374,7 @@ fn hobbit_real_dense_checkpoint_rule_changes_bound_names_and_program() {
 /// family branch anywhere in this test.
 #[test]
 fn hobbit_real_moe_checkpoint_rule_changes_bound_names() {
-    let path = real_checkpoint("PROXIMA_HOBBIT_MOE_GGUF");
+    let path = real_checkpoint("PROXIMA_ARCH_GRANITE_MOE_GGUF");
     let (_file, map) = mapped(&path);
     let bytes: &[u8] = &map;
     let parsed = proxima_gguf::pipe::parse_complete(bytes).expect("parse real MoE checkpoint");

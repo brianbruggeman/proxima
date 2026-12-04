@@ -1457,7 +1457,7 @@ mod real_models {
         // dense layers. The visible contrast case for `GROUP_PATTERNS`
         // (built from dense/Mixtral names) and for `print_expert_layout`
         // (Mixtral's stacked `ffn_gate_exps.weight` vs whatever this ships).
-        "PROXIMA_LFM2_GGUF",
+        "PROXIMA_ARCH_LFM2_GGUF",
     ];
 
     /// Growth ladder for the header-region read. A ~1000-tensor model's KV

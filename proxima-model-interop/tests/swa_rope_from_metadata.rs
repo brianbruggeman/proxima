@@ -79,7 +79,7 @@ fn assert_swa_rope_matches_oracle(name: &str, env: &str, path: &str) {
 fn swa_rope_from_metadata_gemma4_e2b() {
     assert_swa_rope_matches_oracle(
         "gemma4_e2b",
-        "PROXIMA_ARCH_GEMMA4_E2B_GGUF",
+        "PROXIMA_GEMMA4_E2B_GGUF",
         "sha256-3646b4c147cd235a44d91df1546d3b7d8e29b547dbe4e1f80856419aa455e6fd",
     );
 }

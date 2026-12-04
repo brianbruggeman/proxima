@@ -451,7 +451,7 @@ read one (`:103-107`). It runs six benches (`:151-157`); `bench_q4k_cold_cache` 
 It needs a static ggml build:
 
 ```sh
-GGML_BUILD_DIR=PATH/ggml PROXIMA_BENCH_GGUF_PATH=PATH/model.gguf \
+GGML_BUILD_DIR=PATH/ggml PROXIMA_OPENCHAT_GGUF=PATH/model.gguf \
   scripts/guard-run.sh 3000 -- scripts/bench-vs-ggml.sh
 ```
 

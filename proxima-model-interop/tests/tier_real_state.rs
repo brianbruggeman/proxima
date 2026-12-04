@@ -14,7 +14,7 @@ mod block_write;
 
 use block_write::write_block_file;
 
-const CHECKPOINT_ENV: &str = "PROXIMA_ARCH_GEMMA4_E2B_GGUF";
+const CHECKPOINT_ENV: &str = "PROXIMA_GEMMA4_E2B_GGUF";
 const PROOF_DIGEST: [u8; 16] = [0x7e; 16];
 const CONTENT_KEY: u64 = 7;
 

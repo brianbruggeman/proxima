@@ -34,7 +34,7 @@
 # gate. Named here so its absence is a decision on the record, not an oversight.
 # The local-only execution path (this is a CI-unsatisfiable dependency, not a
 # missing wire) is `scripts/bench-vs-ggml.sh` -- read its header for the exact
-# GGML_BUILD_DIR/PROXIMA_BENCH_GGUF_PATH re-prove command.
+# GGML_BUILD_DIR/PROXIMA_OPENCHAT_GGUF re-prove command.
 #
 # Usage:  bash scripts/proxima-tensor-gate.sh
 # Exits 0 if every cell passes, non-zero (after running them all) otherwise.

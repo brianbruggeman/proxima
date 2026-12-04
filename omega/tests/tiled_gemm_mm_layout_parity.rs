@@ -20,7 +20,7 @@
 //!
 //! Real weight bytes: `Q4_0` from the ollama gemma4-E2B blob, `Q4_K` from the
 //! `openchat-3.5-1210.Q4_K_S.gguf` checkpoint (overridable via
-//! `PROXIMA_BENCH_GGUF_PATH`), per guiding-principles section 9. Skips (does
+//! `PROXIMA_OPENCHAT_GGUF`), per guiding-principles section 9. Skips (does
 //! not fail) when a real file or tensor is not present on this host, matching
 //! every other real-checkpoint test's posture; each test prints the word count
 //! it compared, so a skip is visible as the absence of that line.
@@ -47,7 +47,7 @@ fn real_gemma4_gguf_path() -> String {
 }
 
 fn real_q4k_gguf_path() -> String {
-    std::env::var("PROXIMA_BENCH_GGUF_PATH").unwrap_or_default()
+    std::env::var("PROXIMA_OPENCHAT_GGUF").unwrap_or_default()
 }
 
 type TestResult<T> = Result<T, String>;

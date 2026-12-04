@@ -27,7 +27,7 @@ use proxima_model_interop::{
     DEFAULT_UBATCH_SIZE, GPU_LAYERS_ALL, LoadedModel, PromptCacheConfig, ServingConfig,
 };
 
-const GEMMA4_E2B_ENV: &str = "PROXIMA_ARCH_GEMMA4_E2B_GGUF";
+const GEMMA4_E2B_ENV: &str = "PROXIMA_GEMMA4_E2B_GGUF";
 const GRANITE_MOE_ENV: &str = "PROXIMA_ARCH_GRANITE_MOE_GGUF";
 
 const PROMPT_TOKENS: usize = 971;

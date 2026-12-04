@@ -79,11 +79,11 @@ pub(crate) fn granite_moe_gguf_path() -> String {
     .into_owned()
 }
 
-/// `PROXIMA_ARCH_GEMMA4_E2B_GGUF` names the gemma4 e2b checkpoint (sha256
+/// `PROXIMA_GEMMA4_E2B_GGUF` names the gemma4 e2b checkpoint (sha256
 /// 3646b4c1...e6fd); unset keeps the ollama blob on the author's host.
 pub(crate) fn gemma4_e2b_arch_gguf_path() -> String {
     resolve_checkpoint(
-        "PROXIMA_ARCH_GEMMA4_E2B_GGUF",
+        "PROXIMA_GEMMA4_E2B_GGUF",
         GEMMA4_E2B_BLOB,
         3_349_514_112,
     )

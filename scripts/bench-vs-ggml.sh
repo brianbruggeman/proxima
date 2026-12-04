@@ -35,7 +35,7 @@
 #
 # usage:
 #   GGML_BUILD_DIR=/path/to/built/ggml \
-#   PROXIMA_BENCH_GGUF_PATH=/path/to/checkpoint.gguf \
+#   PROXIMA_OPENCHAT_GGUF=/path/to/checkpoint.gguf \
 #     scripts/bench-vs-ggml.sh
 #
 # building a static ggml checkout (the exact command this repo's own
@@ -45,13 +45,13 @@
 #   cmake --build ggml/build
 #   export GGML_BUILD_DIR=/path/to/that/ggml
 #
-# PROXIMA_BENCH_GGUF_PATH has no default: point it at a checkpoint on this
+# PROXIMA_OPENCHAT_GGUF has no default: point it at a checkpoint on this
 # machine, or the script exits before building anything.
 #
 # outputs: benches/RESULTS_bench-vs-ggml_<platform>.md
 # env vars:
 #   GGML_BUILD_DIR         — required, no default (see build command above)
-#   PROXIMA_BENCH_GGUF_PATH — required, no default
+#   PROXIMA_OPENCHAT_GGUF — required, no default
 
 set -euo pipefail
 
@@ -76,14 +76,14 @@ if [[ ! -f "${GGML_BUILD_DIR}/build/src/libggml.a" ]]; then
   exit 1
 fi
 
-if [[ -z "${PROXIMA_BENCH_GGUF_PATH:-}" ]]; then
-  printf 'RED: PROXIMA_BENCH_GGUF_PATH is unset.\n' >&2
-  printf 'set PROXIMA_BENCH_GGUF_PATH to a GGUF checkpoint on this machine.\n' >&2
+if [[ -z "${PROXIMA_OPENCHAT_GGUF:-}" ]]; then
+  printf 'RED: PROXIMA_OPENCHAT_GGUF is unset.\n' >&2
+  printf 'set PROXIMA_OPENCHAT_GGUF to a GGUF checkpoint on this machine.\n' >&2
   exit 1
 fi
 
-GGUF_PATH="$PROXIMA_BENCH_GGUF_PATH"
-export PROXIMA_BENCH_GGUF_PATH="$GGUF_PATH"
+GGUF_PATH="$PROXIMA_OPENCHAT_GGUF"
+export PROXIMA_OPENCHAT_GGUF="$GGUF_PATH"
 
 PLATFORM="$(detect_platform)"
 RESULTS="benches/RESULTS_bench-vs-ggml_${PLATFORM}.md"
@@ -93,7 +93,7 @@ mkdir -p "$LOGS_DIR"
 
 printf 'bench-vs-ggml: platform=%s\n' "$PLATFORM"
 printf 'GGML_BUILD_DIR=%s\n' "$GGML_BUILD_DIR"
-printf 'PROXIMA_BENCH_GGUF_PATH=%s\n' "$GGUF_PATH"
+printf 'PROXIMA_OPENCHAT_GGUF=%s\n' "$GGUF_PATH"
 printf 'output: %s\n' "$RESULTS"
 
 # run_bench <bench_name> <features> <needs_gguf>
@@ -107,7 +107,7 @@ run_bench() {
 
   if [[ "$needs_gguf" == "yes" && ! -f "$GGUF_PATH" ]]; then
     printf 'RED: %s needs a real GGUF checkpoint at %s (not found).\n' "$bench_name" "$GGUF_PATH" >&2
-    printf 'set PROXIMA_BENCH_GGUF_PATH to a checkpoint on this machine.\n' >&2
+    printf 'set PROXIMA_OPENCHAT_GGUF to a checkpoint on this machine.\n' >&2
     exit 1
   fi
 
@@ -147,7 +147,7 @@ decode shapes and real quantized weight bytes.
 $(provenance_block)
 
 GGML_BUILD_DIR: \`$(basename "$GGML_BUILD_DIR")\`
-PROXIMA_BENCH_GGUF_PATH: \`$(basename "$GGUF_PATH")\`
+PROXIMA_OPENCHAT_GGUF: \`$(basename "$GGUF_PATH")\`
 
 ---
 

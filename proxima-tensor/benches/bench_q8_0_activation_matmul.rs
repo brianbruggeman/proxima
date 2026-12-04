@@ -1,5 +1,5 @@
 //! Multi-row quantized-activation matmuls on real weights sliced from a GGUF
-//! checkpoint (`PROXIMA_BENCH_GGUF_PATH`): `matmul_q8_0_activation_f32` on Q5_0 /
+//! checkpoint (`PROXIMA_OPENCHAT_GGUF`): `matmul_q8_0_activation_f32` on Q5_0 /
 //! Q8_0 tensors and the Q4_K / Q6_K wide folds on `ffn_down`, at
 //! `PROXIMA_BENCH_POSITIONS` activation rows (default 512). Prints min-of-N wall
 //! time, GMAC/s, and an FNV hash of the output bits so two builds can be
@@ -40,7 +40,7 @@ fn run(ggml_type: GgmlType, weights: &[u8], rows: usize, activation: &[f32], pos
 }
 
 fn main() {
-    let path = std::env::var("PROXIMA_BENCH_GGUF_PATH").expect("PROXIMA_BENCH_GGUF_PATH names a qwen2 gguf");
+    let path = std::env::var("PROXIMA_OPENCHAT_GGUF").expect("PROXIMA_OPENCHAT_GGUF names a qwen2 gguf");
     let positions = env_usize("PROXIMA_BENCH_POSITIONS", 512);
     let iterations = env_usize("PROXIMA_BENCH_ITERATIONS", 7);
     let bytes = std::fs::read(&path).expect("read gguf");

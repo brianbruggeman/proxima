@@ -15137,7 +15137,7 @@ Zero new allocations on the hot path: `dead: BTreeSet<NodeId>` is built ONCE ins
 
 ## ROW 168 -- q4_k int8 dot re-seal: ROW61's `1.29-1.40x behind ggml` is STALE, current gap already closed to near-parity by un-cross-referenced intervening commits; one new lever (paired accumulators) tried, NO measurable win under host noise, ROLLED BACK
 
-Repo: `/Users/brianbruggeman/repos/slot-0/proxima-wt-fuse`, branch `perf/q4k-ggml-gap`, off `main` `f0f173d`. Host: Apple Silicon (aarch64-apple-darwin), macOS. Build: `release` for all timed numbers (`cargo build --release -p proxima-tensor --bench bench_q4k_matmul --features ggml-bench,q4k-int8-dot`, binary invoked directly with `--bench attn_q_4096x4096`); `test` profile for nextest. `GGML_BUILD_DIR=/Users/brianbruggeman/repos/others/llama.cpp/ggml` (pre-built static `libggml.a`, read-only host asset per this session's brief, not vendored in-repo), `PROXIMA_BENCH_GGUF_PATH=/Users/brianbruggeman/.lmstudio/models/TheBloke/openchat-3.5-1210-GGUF/openchat-3.5-1210.Q4_K_S.gguf` (real 4.1GiB checkpoint, same fixture ROW61 used). **Host loadout: HEAVILY multi-tenant throughout this session** -- `uptime` load average 37.78/32.81/25.51 at session start, settling to 25.47/31.04/26.51 during the quiet baseline window, rising back to 34.26/31.10/27.73 during the post-lever window; `ps -eo pcpu,comm -r` topped by 5-6 resident `snapshot-probe`/`psci-dispatch-probe` processes at 60-100% CPU each (not this worktree's, not killed, per this session's isolation contract). Budget: 45-minute hard ceiling, micro-vetted.
+Repo: `$HOME/repos/slot-0/proxima-wt-fuse`, branch `perf/q4k-ggml-gap`, off `main` `f0f173d`. Host: Apple Silicon (aarch64-apple-darwin), macOS. Build: `release` for all timed numbers (`cargo build --release -p proxima-tensor --bench bench_q4k_matmul --features ggml-bench,q4k-int8-dot`, binary invoked directly with `--bench attn_q_4096x4096`); `test` profile for nextest. `GGML_BUILD_DIR=$HOME/repos/others/llama.cpp/ggml` (pre-built static `libggml.a`, read-only host asset per this session's brief, not vendored in-repo), `PROXIMA_OPENCHAT_GGUF=$HOME/.lmstudio/models/TheBloke/openchat-3.5-1210-GGUF/openchat-3.5-1210.Q4_K_S.gguf` (real 4.1GiB checkpoint, same fixture ROW61 used). **Host loadout: HEAVILY multi-tenant throughout this session** -- `uptime` load average 37.78/32.81/25.51 at session start, settling to 25.47/31.04/26.51 during the quiet baseline window, rising back to 34.26/31.10/27.73 during the post-lever window; `ps -eo pcpu,comm -r` topped by 5-6 resident `snapshot-probe`/`psci-dispatch-probe` processes at 60-100% CPU each (not this worktree's, not killed, per this session's isolation contract). Budget: 45-minute hard ceiling, micro-vetted.
 
 ### Fresh re-seal (both sides, same session, `attn_q_4096x4096`, macs/call = 16,777,216)
 
@@ -15229,7 +15229,7 @@ The pre-registered `1.36x behind` framing this row's own task brief carried forw
 
 ### Re-prove
 
-- Both-sides re-seal: `CARGO_TARGET_DIR=<scratch> GGML_BUILD_DIR=<built ggml>/ PROXIMA_BENCH_GGUF_PATH=<gguf> cargo build --release -p proxima-tensor --bench bench_q4k_matmul --features ggml-bench,q4k-int8-dot`, then run the produced binary with `--bench attn_q_4096x4096` 3-5x; ns/mac = reported time / 16,777,216, `attn_q_4096x4096_ggml_q4k_mulmat_t1` vs `attn_q_4096x4096_proxima_matmul_q4k_q8k_dispatched_t1`.
+- Both-sides re-seal: `CARGO_TARGET_DIR=<scratch> GGML_BUILD_DIR=<built ggml>/ PROXIMA_OPENCHAT_GGUF=<gguf> cargo build --release -p proxima-tensor --bench bench_q4k_matmul --features ggml-bench,q4k-int8-dot`, then run the produced binary with `--bench attn_q_4096x4096` 3-5x; ns/mac = reported time / 16,777,216, `attn_q_4096x4096_ggml_q4k_mulmat_t1` vs `attn_q_4096x4096_proxima_matmul_q4k_q8k_dispatched_t1`.
 - Parity: `cargo nextest run -p proxima-tensor --features q4k-int8-dot,test-support -E 'test(q4k)'` -- expect 16/16, 0 failed.
 - Source diff for the staleness finding: `git diff 9b9413d c5e983c -- proxima-tensor/src/cpu.rs` (shows the `get_scale_min_k4`-per-sub-block -> `mins_correction_neon` rewrite).
 - `CARGO_TARGET_DIR=<scratch> cargo bench -p proxima-autograd --bench train_step_lane --features train-step-bench` (dataset must exist under `~/.cache/burn-dataset/mnist`) -- expect the `train_step_arena` manual-sweep line to print `bit-identical` and a p50 near 2.0-2.2ms on a similarly-loaded host, ~2.8ms on a genuinely quiet one (per ROW166's own host-noise finding, reconfirmed here, not re-litigated).
@@ -21675,7 +21675,7 @@ CARGO_TARGET_DIR=/Users/brianbruggeman/repos/slot-0/proxima-wt-s6e2-ladder/targe
   cargo test -p proxima-omega --release --features metal --test matvec_roofline_ladder -- \
   --ignored --nocapture matvec_roofline_ladder_l0_through_l3_and_shape_sweep
 ```
-Requires `PROXIMA_BENCH_GGUF_PATH` (defaults to a host-local openchat-3.5-1210 Q4_K_S checkpoint)
+Requires `PROXIMA_OPENCHAT_GGUF` (defaults to a host-local openchat-3.5-1210 Q4_K_S checkpoint)
 and a Metal device; `#[ignore]`d, same convention as `q4k_real_checkpoint_parity.rs`/
 `device_streaming_ceiling.rs`. Re-run at least 3x and report the CoV range if any arm exceeds 5% --
 per this row, expect that it will, on a loaded host.

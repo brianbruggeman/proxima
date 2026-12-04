@@ -232,8 +232,8 @@ mod tests {
     #[cfg(feature = "std")]
     #[test]
     fn onnx_census_mnist_reports_13_nodes_6_distinct_0_unlowerable() {
-        let path = std::env::var("MNIST_MODEL")
-            .expect("set MNIST_MODEL to the path of a local mnist.onnx");
+        let path = std::env::var("PROXIMA_MNIST_ONNX")
+            .expect("set PROXIMA_MNIST_ONNX to the path of a local mnist.onnx");
 
         let rendered = census_line_of(&path);
 

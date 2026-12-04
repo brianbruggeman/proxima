@@ -19,7 +19,7 @@
 //! Real weight bytes: `Q4_0` from the same ollama gemma4-E2B blob
 //! `tiled_gemm_direct_store_parity.rs` reads; `Q4_K` from the same
 //! `openchat-3.5-1210.Q4_K_S.gguf` checkpoint `q4k_real_checkpoint_parity.rs`
-//! reads (overridable via `PROXIMA_BENCH_GGUF_PATH`), per guiding-principles
+//! reads (overridable via `PROXIMA_OPENCHAT_GGUF`), per guiding-principles
 //! §9. Skips (does not fail) when a real file or tensor is not present on
 //! this host, matching every other real-checkpoint test's posture.
 
@@ -42,7 +42,7 @@ fn real_gemma4_gguf_path() -> String {
 }
 
 fn real_q4k_gguf_path() -> String {
-    std::env::var("PROXIMA_BENCH_GGUF_PATH").unwrap_or_default()
+    std::env::var("PROXIMA_OPENCHAT_GGUF").unwrap_or_default()
 }
 
 fn real_gguf_header(path: &std::path::Path) -> Option<(ParsedGguf, u64, std::fs::File)> {

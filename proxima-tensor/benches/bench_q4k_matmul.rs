@@ -32,10 +32,10 @@ use proxima_tensor::test_support::Lcg;
 use std::hint::black_box;
 
 /// real GGUF checkpoint path, overridable per-operator via
-/// `PROXIMA_BENCH_GGUF_PATH`, which is required: there is no default path.
+/// `PROXIMA_OPENCHAT_GGUF`, which is required: there is no default path.
 fn gguf_path() -> String {
-    std::env::var("PROXIMA_BENCH_GGUF_PATH")
-        .unwrap_or_else(|_| panic!("set PROXIMA_BENCH_GGUF_PATH to the openchat-3.5 Q4_K_S gguf"))
+    std::env::var("PROXIMA_OPENCHAT_GGUF")
+        .unwrap_or_else(|_| panic!("set PROXIMA_OPENCHAT_GGUF to the openchat-3.5 Q4_K_S gguf"))
 }
 
 /// Streams the file in growing prefixes until the parser reports

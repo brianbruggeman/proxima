@@ -41,7 +41,7 @@ fn real_gemma4_gguf_path() -> String {
 }
 
 fn real_q4k_gguf_path() -> String {
-    std::env::var("PROXIMA_BENCH_GGUF_PATH").unwrap_or_default()
+    std::env::var("PROXIMA_OPENCHAT_GGUF").unwrap_or_default()
 }
 
 fn real_gguf_header(path: &std::path::Path) -> Option<(ParsedGguf, u64, std::fs::File)> {

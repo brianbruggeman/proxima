@@ -71,7 +71,7 @@ const GEMMA4_26B: Checkpoint = Checkpoint {
 };
 const GEMMA4_E2B: Checkpoint = Checkpoint {
     name: "gemma4_e2b",
-    env: "PROXIMA_ARCH_GEMMA4_E2B_GGUF",
+    env: "PROXIMA_GEMMA4_E2B_GGUF",
     path: "sha256-3646b4c147cd235a44d91df1546d3b7d8e29b547dbe4e1f80856419aa455e6fd",
     architecture: "gemma4",
     routed: false,

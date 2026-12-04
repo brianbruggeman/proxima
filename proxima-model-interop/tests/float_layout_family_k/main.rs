@@ -163,7 +163,7 @@ fn float_layout_family_k_descriptors_state_sub_block_fields() {
 #[test]
 fn float_layout_family_k_llama_agreement_gemma4_e2b() {
     let rate = agreement::run(
-        "PROXIMA_ARCH_GEMMA4_E2B_GGUF",
+        "PROXIMA_GEMMA4_E2B_GGUF",
         "gemma4_e2b",
         k_targets::k_target,
     );

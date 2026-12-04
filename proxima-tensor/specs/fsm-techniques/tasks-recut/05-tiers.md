@@ -1192,7 +1192,7 @@ stamp 0; cold {0}, hot {1, 2}.
   - `block_file.rs::MappedBlockFile` (FT5.5), `tests/support/block_write.rs::write_block_file` (FT5.4) and `PrefixState::{to_block_file, from_block_file}` (FT5.8, FT5.9);
 - change:
   1. `proxima-model-interop/tests/tier_real_state.rs` (new, `#![cfg(feature = "std")]`, `#![allow(clippy::unwrap_used, clippy::expect_used)]`): a checkpoint
-     with env `PROXIMA_ARCH_GEMMA4_E2B_GGUF` and default path
+     with env `PROXIMA_GEMMA4_E2B_GGUF` and default path
      `/Users/brianbruggeman/.ollama/models/blobs/sha256-3646b4c147cd235a44d91df1546d3b7d8e29b547dbe4e1f80856419aa455e6fd`
      that fails, never skips, when the file is absent (an `assert!` on `Path::exists` naming the path and the env var, then `File::open` and
      `unsafe { memmap2::Mmap::map(&file) }`, as `Checkpoint::open` does); a `std::sync::OnceLock<(Vec<u32>, usize, Vec<u8>)>` holding
@@ -1240,7 +1240,7 @@ stamp 0; cold {0}, hot {1, 2}.
      `use core::ops::ControlFlow;`, `use std::sync::Arc;`, `use proxima_model_interop::block_file::MappedBlockFile;` and `use proxima_model_interop::{CachePath, CacheReport, ColdTier, InteropError, LoadedModel, PrefixState, PromptCacheConfig, ServingConfig};`
      then `#[path = "support/block_write.rs"] mod block_write;`, `#[path = "support/block_keys.rs"] mod block_keys;`, `use block_write::write_block_file;`, `use block_keys::chained_keys;` and
      `#[path = "support/disk_tier.rs"] mod disk_tier;` (the disk tier reads those names through `super`); a `struct Checkpoint { name: &'static str, env: &'static str, path: &'static str }`
-     with the E2B constant (`name: "gemma4_e2b"`, env `PROXIMA_ARCH_GEMMA4_E2B_GGUF`, the path of FT5.13) and an `open()` that fails, never skips, as in FT5.13; `const PROOF_DIGEST: [u8; 16] = [0x7e; 16];`;
+     with the E2B constant (`name: "gemma4_e2b"`, env `PROXIMA_GEMMA4_E2B_GGUF`, the path of FT5.13) and an `open()` that fails, never skips, as in FT5.13; `const PROOF_DIGEST: [u8; 16] = [0x7e; 16];`;
      and a helper `fn follow_up_from_disk(checkpoint: &Checkpoint) -> FollowUp`, where `FollowUp` is a test-local struct of
      `{ report: CacheReport, restored_ids: Vec<u32>, control_ids: Vec<u32>, files_after_eviction: Vec<String>, case_prompt_len: usize, split: usize, vendored_ids: Vec<u32> }`. The helper:
      1. reads `tests/fixtures/llama-parity/<name>/llama_ids.json` with `serde_json` into records of `prompt_ids` and `generated_ids`; the case is the first record with at least 8 prompt ids and at

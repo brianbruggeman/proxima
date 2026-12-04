@@ -77,7 +77,7 @@ fn float_layout_family_linear_llama_agreement_granite() {
 #[test]
 fn float_layout_family_linear_llama_agreement_gemma4_e2b() {
     let rate = agreement::run(
-        "PROXIMA_ARCH_GEMMA4_E2B_GGUF",
+        "PROXIMA_GEMMA4_E2B_GGUF",
         "gemma4_e2b",
         linear_targets::linear_target,
     );

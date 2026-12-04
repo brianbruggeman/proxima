@@ -19,7 +19,7 @@
 //! matching `q5k_real_checkpoint_parity.rs`/`q6k_real_checkpoint_parity.rs`'s
 //! own posture, which this file's fixture-reading code restates rather
 //! than shares across the integration-test-binary boundary. The checkpoint
-//! path is overridable via `PROXIMA_BENCH_GGUF_PATH`, the same env var
+//! path is overridable via `PROXIMA_OPENCHAT_GGUF`, the same env var
 //! `proxima-tensor`'s benches read (commit `3a58a51`), so this test is
 //! runnable on another machine.
 
@@ -37,12 +37,12 @@ use proxima_tensor::test_support::Lcg;
 use proxima_tensor::{Extent, IndexMap, Keep, NodeId, Op, QuantizedBlock, Reduce, ReduceInit, ScalarOp, append, evaluate, map};
 use proxima_numeric::{DType, NumericPolicy};
 
-/// real GGUF checkpoint path, overridable via `PROXIMA_BENCH_GGUF_PATH` --
+/// real GGUF checkpoint path, overridable via `PROXIMA_OPENCHAT_GGUF` --
 /// the hardcoded default only ever resolves on the machine it was captured
 /// on, so an override makes this test runnable elsewhere (same shape as
 /// `proxima-tensor`'s benches, commit `3a58a51`).
 fn real_gguf_path() -> String {
-    std::env::var("PROXIMA_BENCH_GGUF_PATH").unwrap_or_default()
+    std::env::var("PROXIMA_OPENCHAT_GGUF").unwrap_or_default()
 }
 
 fn real_gguf_header(path: &std::path::Path) -> Option<(ParsedGguf, u64, std::fs::File)> {

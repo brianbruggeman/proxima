@@ -14,7 +14,7 @@ present = true
 [[checkpoint]]
 name = "gemma4_e2b"
 path = "sha256-3646b4c147cd235a44d91df1546d3b7d8e29b547dbe4e1f80856419aa455e6fd"
-env = "PROXIMA_ARCH_GEMMA4_E2B_GGUF"
+env = "PROXIMA_GEMMA4_E2B_GGUF"
 architecture = "gemma4"
 sha256 = "3646b4c147cd235a44d91df1546d3b7d8e29b547dbe4e1f80856419aa455e6fd"
 size_bytes = 3349514112

@@ -131,7 +131,7 @@
 //! slice, not this build slice.
 //!
 //! Each ladder is selected by name on the command line; the two that read
-//! the host-local openchat GGUF checkout (set `PROXIMA_BENCH_GGUF_PATH`) exit
+//! the host-local openchat GGUF checkout (set `PROXIMA_OPENCHAT_GGUF`) exit
 //! nonzero when it is missing. Run with
 //! `cargo run -p proxima-omega --release --features metal --example matvec_roofline_ladder -- <ladder>`
 //! where `<ladder>` is one of the names in `main`'s match.
@@ -186,14 +186,14 @@ mod ladder {
 
     use crate::support::production_numeric_policy;
 
-    /// Real GGUF checkpoint path, overridable via `PROXIMA_BENCH_GGUF_PATH` --
+    /// Real GGUF checkpoint path, overridable via `PROXIMA_OPENCHAT_GGUF` --
     /// same env var and same default host path `q4k_real_checkpoint_parity.rs`
     /// reads, since this file is closest kin to that one (a `Q4_K` matvec over
     /// real checkpoint bytes), restated per-binary per that file's own doc on
     /// why (each `omega/tests/*.rs` is a separate integration-test crate).
     fn checkpoint_path() -> String {
-        std::env::var("PROXIMA_BENCH_GGUF_PATH")
-            .unwrap_or_else(|_| panic!("set PROXIMA_BENCH_GGUF_PATH to the openchat-3.5 Q4_K_S gguf"))
+        std::env::var("PROXIMA_OPENCHAT_GGUF")
+            .unwrap_or_else(|_| panic!("set PROXIMA_OPENCHAT_GGUF to the openchat-3.5 Q4_K_S gguf"))
     }
 
     /// A read-only `mmap` of the fixture file -- same `rustix::mm::mmap` call,
