@@ -9,8 +9,7 @@
 //! (K=4096=512x8) folded across a synthetic (kv_head, group, head_dim) split
 //! that reproduces the repro's rank-5 `ax0_4` shape on real bytes.
 //!
-//! Skips (does not fail) when the real file or a named tensor is not present
-//! on this host, matching every other real-checkpoint test in this crate.
+//! Fails, naming the env var, when the var is unset or the file or tensor is absent, matching every other real-checkpoint test in this crate.
 
 #![cfg(all(
     feature = "metal",
@@ -20,6 +19,7 @@
 ))]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+use std::collections::BTreeSet;
 use std::io::{Read, Seek, SeekFrom};
 
 use proxima_gguf::parser::{GgufEvent, GgufParser};
@@ -98,18 +98,19 @@ fn real_tensor_bytes(
     parsed: &ParsedGguf,
     file_len: u64,
     name: &str,
-) -> Option<(Vec<u8>, usize, usize)> {
+) -> (Vec<u8>, usize, usize) {
     let tensor = parsed
         .tensors
         .iter()
-        .find(|candidate| candidate.name == name)?;
-    if tensor.ggml_type != GgmlType::Q4_0 {
-        eprintln!(
-            "real_tensor_bytes: {name} is {:?} in this file, not Q4_0 -- test skipped, not faked",
-            tensor.ggml_type
-        );
-        return None;
-    }
+        .find(|candidate| candidate.name == name)
+        .unwrap_or_else(|| {
+            panic!("tensor {name} is absent from the gguf named by PROXIMA_GEMMA4_E2B_GGUF")
+        });
+    assert!(
+        tensor.ggml_type == GgmlType::Q4_0,
+        "tensor {name} is {:?}, not Q4_0, in the gguf named by PROXIMA_GEMMA4_E2B_GGUF",
+        tensor.ggml_type
+    );
     let in_dim = tensor.dims[0] as usize;
     let out_dim = tensor.dims[1] as usize;
     let range = parsed
@@ -120,7 +121,7 @@ fn real_tensor_bytes(
         .expect("seek to tensor data");
     file.read_exact(&mut buf)
         .expect("read exact tensor byte range");
-    Some((buf, in_dim, out_dim))
+    (buf, in_dim, out_dim)
 }
 
 /// `[tokens, in_dim] x [in_dim, out_dim] -> [tokens, out_dim]`, single reduce
@@ -393,82 +394,91 @@ fn assert_bit_exact_and_oracle_agreement(operand: &CollisionOperand) {
     }
 }
 
-fn run_on_fresh_thread<F: FnOnce() + Send + 'static>(body: F) {
-    std::thread::Builder::new()
-        .spawn(body)
-        .expect("spawn a fresh thread for pipeline-cache isolation")
-        .join()
-        .expect("fresh-thread pipeline-cache body panicked");
+const HITS_PER_OP: u32 = 3;
+
+fn run_order(order: [&'static str; 2], build: fn(&str) -> CollisionOperand) {
+    temp_env::with_var("PROXIMA_REDUCTION_LITERAL", Some("1"), || {
+        temp_env::with_var("PROXIMA_PIPELINE_KEY_AUDIT", Some("1"), || {
+            for label in order {
+                let operand = build(label);
+                let blocks = operand.blocks();
+                for _ in 0..(1 + HITS_PER_OP) {
+                    omega::execute(
+                        &operand.program,
+                        &[],
+                        &blocks,
+                        &[operand.sum],
+                        NumericPolicy::default(),
+                    )
+                    .expect("metal executes the packed-row-blocked matvec");
+                }
+            }
+        });
+    });
 }
 
-/// Both insertion orders through ONE `PIPELINE_CACHE` (one per spawned
-/// thread -- there is no way to reset a thread's own cache from outside it,
-/// so a fresh thread is this test's own cache reset, documented here rather
-/// than assumed) must produce exactly 2 distinct keys and exactly 2 misses
-/// (`PROXIMA_PIPELINE_KEY_AUDIT=1`'s own `audited` counter only increments on
-/// a HIT, so `audited == hits_per_op * 2` after `1 miss + hits_per_op hits`
-/// each proves the miss count indirectly: `pipeline_cache_keys().len() == 2`
-/// is the direct miss-count proof, since every key only ever enters the
-/// cache on the miss that compiles it).
+fn cache_keys() -> BTreeSet<String> {
+    omega::pipeline_cache_keys().into_iter().collect()
+}
+
+/// The pipeline cache is per device and shared across threads, so both
+/// insertion orders run on this test's own thread against one cache, and
+/// `cargo val` (one process per test) is what hands this function an empty
+/// one: the first order must add exactly 2 keys (one `_rl<K>` per shape,
+/// one miss each), the reverse order must add none and leave the key set
+/// unchanged. The audit tally is device-wide: order one is 2 ops x
+/// (1 miss + `HITS_PER_OP` hits) = `HITS_PER_OP * 2` audited hits, order two
+/// is 2 ops x (1 + `HITS_PER_OP`) hits on keys already cached, so the total is
+/// `HITS_PER_OP * 2 + (1 + HITS_PER_OP) * 2` with zero mismatches.
 fn assert_insertion_order_independent(
     first: &'static str,
     second: &'static str,
     build: fn(&str) -> CollisionOperand,
 ) {
-    const HITS_PER_OP: u32 = 3;
-    for order in [[first, second], [second, first]] {
-        run_on_fresh_thread(move || {
-            temp_env::with_var("PROXIMA_REDUCTION_LITERAL", Some("1"), || {
-                temp_env::with_var("PROXIMA_PIPELINE_KEY_AUDIT", Some("1"), || {
-                    for label in order {
-                        let operand = build(label);
-                        let blocks = operand.blocks();
-                        for _ in 0..(1 + HITS_PER_OP) {
-                            omega::execute(
-                                &operand.program,
-                                &[],
-                                &blocks,
-                                &[operand.sum],
-                                NumericPolicy::default(),
-                            )
-                            .expect("metal executes the packed-row-blocked matvec");
-                        }
-                    }
-                    let keys = omega::pipeline_cache_keys();
-                    let (audited, mismatched) = omega::pipeline_key_audit_counts();
-                    eprintln!(
-                        "insertion order {order:?}: distinct_keys={} keys={keys:?} audited={audited} mismatched={mismatched}",
-                        keys.len()
-                    );
-                    assert_eq!(
-                        keys.len(),
-                        2,
-                        "order {order:?}: expected exactly 2 distinct pipeline-cache keys (one \
-                         miss per distinct shape), got {}: {keys:?}",
-                        keys.len()
-                    );
-                    assert_eq!(
-                        audited,
-                        u64::from(HITS_PER_OP) * 2,
-                        "order {order:?}: expected {} audited hits (3 hits x 2 ops)",
-                        u64::from(HITS_PER_OP) * 2
-                    );
-                    assert_eq!(
-                        mismatched, 0,
-                        "order {order:?}: pipeline key audit found {mismatched} key-completeness mismatches"
-                    );
-                });
-            });
-        });
-    }
+    let keys_before = cache_keys();
+    let (audited_before, mismatched_before) = omega::pipeline_key_audit_counts();
+
+    run_order([first, second], build);
+    let keys_after_first = cache_keys();
+    let added: Vec<&String> = keys_after_first.difference(&keys_before).collect();
+    assert_eq!(
+        added.len(),
+        2,
+        "order {first} then {second}: expected exactly 2 new pipeline-cache keys (one per \
+         distinct shape), got {added:?}"
+    );
+    assert!(
+        added.iter().all(|key| key.contains("_rl")),
+        "order {first} then {second}: every new key must carry its `_rl<K>` reduction literal, \
+         got {added:?}"
+    );
+
+    run_order([second, first], build);
+    assert_eq!(
+        cache_keys(),
+        keys_after_first,
+        "order {second} then {first}: the reverse order must add no key and change none"
+    );
+
+    let (audited_after, mismatched_after) = omega::pipeline_key_audit_counts();
+    let expected_audited = u64::from(HITS_PER_OP) * 2 + u64::from(1 + HITS_PER_OP) * 2;
+    assert_eq!(
+        audited_after - audited_before,
+        expected_audited,
+        "expected {expected_audited} audited hits across both orders (3 hits x 2 ops, then 4 hits x 2 ops)"
+    );
+    assert_eq!(
+        mismatched_after - mismatched_before,
+        0,
+        "pipeline key audit found key-completeness mismatches"
+    );
 }
 
 fn ffn_down_operand(label: &str) -> CollisionOperand {
     let path_buf = real_gemma4_gguf_path();
     let path = std::path::Path::new(&path_buf);
     let (parsed, file_len, mut file) = real_gguf_header(path).expect("real gguf file present");
-    let (weight_bytes, in_dim, out_dim) = real_tensor_bytes(&mut file, &parsed, file_len, label)
-        .unwrap_or_else(|| panic!("{label} present and Q4_0"));
+    let (weight_bytes, in_dim, out_dim) = real_tensor_bytes(&mut file, &parsed, file_len, label);
     let rows = ROWS_TO_CHECK.min(out_dim);
     let sliced_weight = weight_bytes[..rows * (in_dim / q4_0::QK4_0) * q4_0::BLOCK_BYTES].to_vec();
     let mut lcg = Lcg(7001 + in_dim as u64);
@@ -489,8 +499,7 @@ fn attn_output_multi_axis_operand(label: &str) -> CollisionOperand {
     let path_buf = real_gemma4_gguf_path();
     let path = std::path::Path::new(&path_buf);
     let (parsed, file_len, mut file) = real_gguf_header(path).expect("real gguf file present");
-    let (weight_bytes, in_dim, out_dim) = real_tensor_bytes(&mut file, &parsed, file_len, label)
-        .unwrap_or_else(|| panic!("{label} present and Q4_0"));
+    let (weight_bytes, in_dim, out_dim) = real_tensor_bytes(&mut file, &parsed, file_len, label);
     let head_dim = in_dim / 8;
     assert_eq!(
         head_dim * 8,
@@ -517,20 +526,17 @@ fn attn_output_multi_axis_operand(label: &str) -> CollisionOperand {
     }
 }
 
-fn real_gguf_present() -> bool {
+fn require_real_gguf() {
     let path_buf = real_gemma4_gguf_path();
-    let present = real_gguf_header(std::path::Path::new(&path_buf)).is_some();
-    if !present {
-        eprintln!("real gguf file not found at {path_buf:?} (set PROXIMA_GEMMA4_E2B_GGUF); test skipped");
-    }
-    present
+    assert!(
+        real_gguf_header(std::path::Path::new(&path_buf)).is_some(),
+        "PROXIMA_GEMMA4_E2B_GGUF is not set or names a missing or unparseable gguf: export it as the checkpoint path"
+    );
 }
 
 #[test]
 fn q4_0_ffn_down_narrow_vs_wide_collision() {
-    if !real_gguf_present() {
-        return;
-    }
+    require_real_gguf();
     let narrow = ffn_down_operand("blk.0.ffn_down.weight");
     let wide = ffn_down_operand("blk.15.ffn_down.weight");
     assert_eq!(
@@ -543,18 +549,11 @@ fn q4_0_ffn_down_narrow_vs_wide_collision() {
     );
     assert_bit_exact_and_oracle_agreement(&narrow);
     assert_bit_exact_and_oracle_agreement(&wide);
-    assert_insertion_order_independent(
-        "blk.0.ffn_down.weight",
-        "blk.15.ffn_down.weight",
-        ffn_down_operand,
-    );
 }
 
 #[test]
 fn q4_0_attn_k_vs_proj_collision() {
-    if !real_gguf_present() {
-        return;
-    }
+    require_real_gguf();
     let wide = ffn_down_operand("blk.0.attn_k.weight");
     let narrow = ffn_down_operand("blk.0.proj.weight");
     assert_eq!(
@@ -567,18 +566,11 @@ fn q4_0_attn_k_vs_proj_collision() {
     );
     assert_bit_exact_and_oracle_agreement(&wide);
     assert_bit_exact_and_oracle_agreement(&narrow);
-    assert_insertion_order_independent(
-        "blk.0.attn_k.weight",
-        "blk.0.proj.weight",
-        ffn_down_operand,
-    );
 }
 
 #[test]
 fn q4_0_attn_output_multi_axis_fold_collision() {
-    if !real_gguf_present() {
-        return;
-    }
+    require_real_gguf();
     let narrow = attn_output_multi_axis_operand("blk.0.attn_output.weight");
     let wide = attn_output_multi_axis_operand("blk.4.attn_output.weight");
     assert_eq!(
@@ -591,10 +583,35 @@ fn q4_0_attn_output_multi_axis_fold_collision() {
     );
     assert_bit_exact_and_oracle_agreement(&narrow);
     assert_bit_exact_and_oracle_agreement(&wide);
+}
+
+#[test]
+fn q4_0_attn_k_proj_insertion_order_adds_one_literal_key_per_shape() {
+    require_real_gguf();
+    assert_insertion_order_independent(
+        "blk.0.attn_k.weight",
+        "blk.0.proj.weight",
+        ffn_down_operand,
+    );
+}
+
+#[test]
+fn q4_0_attn_output_insertion_order_adds_one_literal_key_per_shape() {
+    require_real_gguf();
     assert_insertion_order_independent(
         "blk.0.attn_output.weight",
         "blk.4.attn_output.weight",
         attn_output_multi_axis_operand,
+    );
+}
+
+#[test]
+fn q4_0_ffn_down_insertion_order_adds_one_literal_key_per_shape() {
+    require_real_gguf();
+    assert_insertion_order_independent(
+        "blk.0.ffn_down.weight",
+        "blk.15.ffn_down.weight",
+        ffn_down_operand,
     );
 }
 
@@ -700,9 +717,7 @@ fn run_multi_row(
 /// 1` sibling the spec names as still open.
 #[test]
 fn q4_0_multi_row_prefill_shaped_literal_matches_runtime() {
-    if !real_gguf_present() {
-        return;
-    }
+    require_real_gguf();
     let tokens = omega::sized::PACKED_ROW_ACTIVATION_GROUP as u32;
     assert!(
         tokens > 1,
@@ -714,8 +729,7 @@ fn q4_0_multi_row_prefill_shaped_literal_matches_runtime() {
     let path_buf = real_gemma4_gguf_path();
     let path = std::path::Path::new(&path_buf);
     let (parsed, file_len, mut file) = real_gguf_header(path).expect("real gguf file present");
-    let (weight_bytes, in_dim, out_dim) = real_tensor_bytes(&mut file, &parsed, file_len, label)
-        .unwrap_or_else(|| panic!("{label} present and Q4_0"));
+    let (weight_bytes, in_dim, out_dim) = real_tensor_bytes(&mut file, &parsed, file_len, label);
     let rows = ROWS_TO_CHECK.min(out_dim);
     let sliced_weight = weight_bytes[..rows * (in_dim / q4_0::QK4_0) * q4_0::BLOCK_BYTES].to_vec();
     let mut lcg = Lcg(31_337 + in_dim as u64);
