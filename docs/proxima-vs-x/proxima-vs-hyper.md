@@ -205,7 +205,7 @@ What proxima adds or lacks for this job:
 
 - Adds: the same `Client` that dials HTTP also dials kafka, dns, mqtt and amqp by swapping `.http(url)` for `.kafka(dsn)` etc. (`examples/protocol_fleet.rs:184,238,302,358`).
 - Cargo features: `http-prime-deps` (`./Cargo.toml:651`) is the prime h1 client stack and is in `default` (`./Cargo.toml:554`); `tls` (`./Cargo.toml:630`) enables https upstreams.
-- Lacks: you cannot pass a hyper `Request<B>` with your own body type; the request is `Request<Bytes>`. There is no `HttpConnector` to swap: transport is the `.tcp()`, `.udp()`, `.quic()` axes and the `proxy` key (`src/client/transport.rs:16-74`).
+- Lacks: you cannot pass a hyper `Request<B>` with your own body type; the request is `Request<Bytes>`. There is no `HttpConnector` to swap: transport is the `.tcp()`, `.udp()`, `.quic()` axes and the `proxy` key (`src/client/transport.rs:12-74`).
 - Lacks: the h2 client has no pool field and no config source (`proxima-http/src/http2/client.rs:114-124`).
 
 ## Answer table
