@@ -31,7 +31,9 @@ use proxima_tensor::{Extent, IndexMap, Keep, NodeId, Op, QuantizedBlock, Reduce,
 #[cfg(feature = "instrument")]
 mod fixture_format;
 
-const REAL_LLAMA32_F16_GGUF_PATH: &str = "/Users/brianbruggeman/models/Llama-3.2-1B-Instruct/Llama-3.2-1B-Instruct-f16.gguf";
+fn real_llama32_f16_gguf_path() -> String {
+    std::env::var("PROXIMA_LLAMA32_F16_GGUF").unwrap_or_default()
+}
 const TOLERANCE: f64 = 1e-6;
 const HIDDEN: usize = 2048;
 
@@ -148,9 +150,10 @@ fn relative_difference(actual: &[f32], expected: &[f64]) -> (f64, f64) {
 }
 
 fn parity_case(tensor_name: &str, rows_to_check: usize) {
-    let path = std::path::Path::new(REAL_LLAMA32_F16_GGUF_PATH);
+    let path_buf = real_llama32_f16_gguf_path();
+    let path = std::path::Path::new(&path_buf);
     let Some((parsed, file_len, mut file)) = real_gguf_header(path) else {
-        eprintln!("real gguf file not found at {REAL_LLAMA32_F16_GGUF_PATH}; test skipped");
+        eprintln!("real gguf file not found at {path_buf:?} (set PROXIMA_LLAMA32_F16_GGUF); test skipped");
         return;
     };
     let (weight_bytes, in_dim) = real_tensor_rows(&mut file, &parsed, file_len, tensor_name, rows_to_check);

@@ -42,10 +42,7 @@ use proxima_numeric::{DType, NumericPolicy};
 /// on, so an override makes this test runnable elsewhere (same shape as
 /// `proxima-tensor`'s benches, commit `3a58a51`).
 fn real_gguf_path() -> String {
-    std::env::var("PROXIMA_BENCH_GGUF_PATH").unwrap_or_else(|_| {
-        "/Users/brianbruggeman/.lmstudio/models/TheBloke/openchat-3.5-1210-GGUF/openchat-3.5-1210.Q4_K_S.gguf"
-            .to_string()
-    })
+    std::env::var("PROXIMA_BENCH_GGUF_PATH").unwrap_or_default()
 }
 
 fn real_gguf_header(path: &std::path::Path) -> Option<(ParsedGguf, u64, std::fs::File)> {

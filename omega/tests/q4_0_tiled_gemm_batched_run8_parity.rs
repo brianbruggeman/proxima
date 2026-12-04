@@ -35,7 +35,9 @@ use proxima_tensor::test_support::Lcg;
 use proxima_tensor::{Extent, IndexMap, Keep, NodeId, Op, QuantizedBlock, Reduce, ReduceInit, ScalarOp, append, evaluate, projection};
 use proxima_numeric::{DType, NumericPolicy};
 
-const REAL_GEMMA4_GGUF_PATH: &str = "/Users/brianbruggeman/.ollama/models/blobs/sha256-3646b4c147cd235a44d91df1546d3b7d8e29b547dbe4e1f80856419aa455e6fd";
+fn real_gemma4_gguf_path() -> String {
+    std::env::var("PROXIMA_GEMMA4_E2B_GGUF").unwrap_or_default()
+}
 
 // Real weight rows compared per tensor -- bounded the same way
 // `q4_0_real_checkpoint_parity.rs::ROWS_TO_CHECK` bounds its own device
@@ -221,9 +223,10 @@ fn differing_word_count(a: &[f32], b: &[f32]) -> (usize, f32) {
 /// oracle. Returns early (no assertion) if the tensor is absent, matching
 /// this file's own real-checkpoint skip posture.
 fn check_real_tensor_at_token_count(tensor_name: &str, tokens: usize) {
-    let path = std::path::Path::new(REAL_GEMMA4_GGUF_PATH);
+    let path_buf = real_gemma4_gguf_path();
+    let path = std::path::Path::new(&path_buf);
     let Some((parsed, file_len, mut file)) = real_gguf_header(path) else {
-        eprintln!("real gguf file not found at {REAL_GEMMA4_GGUF_PATH}; test skipped");
+        eprintln!("real gguf file not found at {path_buf:?} (set PROXIMA_GEMMA4_E2B_GGUF); test skipped");
         return;
     };
     let Some((weight_bytes, in_dim, out_dim)) =
@@ -378,9 +381,10 @@ fn check_real_tensor_at_token_count(tensor_name: &str, tokens: usize) {
 /// [`msl::tests::q4_0_broadcast_epilogue_declines_tiled_gemm_admission_without_erroring`]
 /// drives in `omega`'s own unit tests.
 fn check_real_tensor_epilogue_at_token_count(tensor_name: &str, tokens: usize) {
-    let path = std::path::Path::new(REAL_GEMMA4_GGUF_PATH);
+    let path_buf = real_gemma4_gguf_path();
+    let path = std::path::Path::new(&path_buf);
     let Some((parsed, file_len, mut file)) = real_gguf_header(path) else {
-        eprintln!("real gguf file not found at {REAL_GEMMA4_GGUF_PATH}; test skipped");
+        eprintln!("real gguf file not found at {path_buf:?} (set PROXIMA_GEMMA4_E2B_GGUF); test skipped");
         return;
     };
     let Some((weight_bytes, in_dim, out_dim)) =

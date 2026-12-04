@@ -24,8 +24,7 @@ use proxima_tensor::{AxisTerm, Extent, IndexMap, Keep, NodeId, Op, Reduce, Reduc
 use proxima_numeric::{DType};
 
 const BGE_MATMUL_NODES: usize = 96;
-const MNIST_MODEL: &str =
-    "/Users/brianbruggeman/repos/others/burn/examples/onnx-inference/src/model/mnist.onnx";
+const MNIST_MODEL_ENV: &str = "PROXIMA_MNIST_ONNX";
 
 fn fixture(name: &str) -> Result<String> {
     let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -509,7 +508,8 @@ fn mil_census_bge_small_pinned_batch1_seq16_refused_0() -> Result<()> {
 
 #[test]
 fn mil_census_mnist_mapped_plus_refused_equals_nodes() -> Result<()> {
-    let bytes = fs::read(MNIST_MODEL).with_context(|| format!("read {MNIST_MODEL}"))?;
+    let model = std::env::var(MNIST_MODEL_ENV).unwrap_or_default();
+    let bytes = fs::read(&model).with_context(|| format!("read {model:?} (set {MNIST_MODEL_ENV})"))?;
     let program = lower_pinned(&bytes, &Pins::new())?;
 
     let result = census(&program, &[])?;

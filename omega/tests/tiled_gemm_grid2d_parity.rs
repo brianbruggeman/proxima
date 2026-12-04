@@ -36,13 +36,12 @@ use proxima_tensor::test_support::Lcg;
 use proxima_tensor::{Extent, IndexMap, Keep, NodeId, Op, QuantizedBlock, Reduce, ReduceInit, ScalarOp, append, projection};
 use proxima_numeric::{DType, NumericPolicy};
 
-const REAL_GEMMA4_GGUF_PATH: &str = "/Users/brianbruggeman/.ollama/models/blobs/sha256-3646b4c147cd235a44d91df1546d3b7d8e29b547dbe4e1f80856419aa455e6fd";
+fn real_gemma4_gguf_path() -> String {
+    std::env::var("PROXIMA_GEMMA4_E2B_GGUF").unwrap_or_default()
+}
 
 fn real_q4k_gguf_path() -> String {
-    std::env::var("PROXIMA_BENCH_GGUF_PATH").unwrap_or_else(|_| {
-        "/Users/brianbruggeman/.lmstudio/models/TheBloke/openchat-3.5-1210-GGUF/openchat-3.5-1210.Q4_K_S.gguf"
-            .to_string()
-    })
+    std::env::var("PROXIMA_BENCH_GGUF_PATH").unwrap_or_default()
 }
 
 fn real_gguf_header(path: &std::path::Path) -> Option<(ParsedGguf, u64, std::fs::File)> {
@@ -291,9 +290,10 @@ fn check_q4_0(
     direct_store: bool,
     label: &str,
 ) {
-    let path = std::path::Path::new(REAL_GEMMA4_GGUF_PATH);
+    let path_buf = real_gemma4_gguf_path();
+    let path = std::path::Path::new(&path_buf);
     let Some((parsed, file_len, mut file)) = real_gguf_header(path) else {
-        eprintln!("real gguf file not found at {REAL_GEMMA4_GGUF_PATH}; test skipped");
+        eprintln!("real gguf file not found at {path_buf:?} (set PROXIMA_GEMMA4_E2B_GGUF); test skipped");
         return;
     };
     let Some((weight_bytes, in_dim, out_dim)) =

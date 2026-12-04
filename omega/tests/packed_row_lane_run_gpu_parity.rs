@@ -25,7 +25,7 @@ use proxima_numeric::{DType, NumericPolicy};
 use proxima_tensor::test_support::Lcg;
 use proxima_tensor::{Extent, IndexMap, Keep, NodeId, Op, QuantizedBlock, Reduce, ReduceInit, ScalarOp, append, map};
 
-const FLINT_PATH: &str = "/Users/brianbruggeman/models/llm/flint-gguf/flint-UD-Q4_K_XL.gguf";
+const FLINT_PATH: &str = "flint-UD-Q4_K_XL.gguf";
 const K_SPLIT_ENV: &str = "PROXIMA_PACKED_K_SPLIT";
 const LANE_RUN_ENV: &str = "PROXIMA_PACKED_LANE_RUN_BYTES";
 const ACTIVATION_SEED: u64 = 2026;

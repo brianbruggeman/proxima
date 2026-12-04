@@ -31,7 +31,9 @@ use proxima_tensor::test_support::Lcg;
 use proxima_tensor::{Extent, IndexMap, Keep, NodeId, Op, QuantizedBlock, Reduce, ReduceInit, ScalarOp, append, projection};
 use proxima_numeric::{DType, NumericPolicy};
 
-const REAL_GEMMA4_GGUF_PATH: &str = "/Users/brianbruggeman/.ollama/models/blobs/sha256-3646b4c147cd235a44d91df1546d3b7d8e29b547dbe4e1f80856419aa455e6fd";
+fn real_gemma4_gguf_path() -> String {
+    std::env::var("PROXIMA_GEMMA4_E2B_GGUF").unwrap_or_default()
+}
 
 // Real weight rows compared per tensor -- bounded the same way
 // `q4_0_real_checkpoint_parity.rs::ROWS_TO_CHECK` bounds its own device
@@ -462,7 +464,8 @@ fn assert_insertion_order_independent(
 }
 
 fn ffn_down_operand(label: &str) -> CollisionOperand {
-    let path = std::path::Path::new(REAL_GEMMA4_GGUF_PATH);
+    let path_buf = real_gemma4_gguf_path();
+    let path = std::path::Path::new(&path_buf);
     let (parsed, file_len, mut file) = real_gguf_header(path).expect("real gguf file present");
     let (weight_bytes, in_dim, out_dim) = real_tensor_bytes(&mut file, &parsed, file_len, label)
         .unwrap_or_else(|| panic!("{label} present and Q4_0"));
@@ -483,7 +486,8 @@ fn ffn_down_operand(label: &str) -> CollisionOperand {
 }
 
 fn attn_output_multi_axis_operand(label: &str) -> CollisionOperand {
-    let path = std::path::Path::new(REAL_GEMMA4_GGUF_PATH);
+    let path_buf = real_gemma4_gguf_path();
+    let path = std::path::Path::new(&path_buf);
     let (parsed, file_len, mut file) = real_gguf_header(path).expect("real gguf file present");
     let (weight_bytes, in_dim, out_dim) = real_tensor_bytes(&mut file, &parsed, file_len, label)
         .unwrap_or_else(|| panic!("{label} present and Q4_0"));
@@ -514,9 +518,10 @@ fn attn_output_multi_axis_operand(label: &str) -> CollisionOperand {
 }
 
 fn real_gguf_present() -> bool {
-    let present = real_gguf_header(std::path::Path::new(REAL_GEMMA4_GGUF_PATH)).is_some();
+    let path_buf = real_gemma4_gguf_path();
+    let present = real_gguf_header(std::path::Path::new(&path_buf)).is_some();
     if !present {
-        eprintln!("real gguf file not found at {REAL_GEMMA4_GGUF_PATH}; test skipped");
+        eprintln!("real gguf file not found at {path_buf:?} (set PROXIMA_GEMMA4_E2B_GGUF); test skipped");
     }
     present
 }
@@ -706,7 +711,8 @@ fn q4_0_multi_row_prefill_shaped_literal_matches_runtime() {
     );
 
     let label = "blk.0.ffn_down.weight";
-    let path = std::path::Path::new(REAL_GEMMA4_GGUF_PATH);
+    let path_buf = real_gemma4_gguf_path();
+    let path = std::path::Path::new(&path_buf);
     let (parsed, file_len, mut file) = real_gguf_header(path).expect("real gguf file present");
     let (weight_bytes, in_dim, out_dim) = real_tensor_bytes(&mut file, &parsed, file_len, label)
         .unwrap_or_else(|| panic!("{label} present and Q4_0"));

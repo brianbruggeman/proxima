@@ -41,7 +41,9 @@ use proxima_tensor::test_support::Lcg;
 use proxima_tensor::{Extent, IndexMap, Keep, NodeId, Op, QuantizedBlock, Reduce, ReduceInit, ScalarOp, append, evaluate, map};
 use proxima_numeric::{DType, NumericPolicy};
 
-const REAL_MIXTRAL_GGUF_PATH: &str = "/Users/brianbruggeman/.lmstudio/models/NousResearch/Nous-Hermes-2-Mixtral-8x7B-DPO-GGUF/Nous-Hermes-2-Mixtral-8x7B-DPO.Q4_K_S.gguf";
+fn real_mixtral_gguf_path() -> String {
+    std::env::var("PROXIMA_MIXTRAL_GGUF").unwrap_or_default()
+}
 
 fn real_gguf_header(path: &std::path::Path) -> Option<(ParsedGguf, u64, std::fs::File)> {
     let mut file = std::fs::File::open(path).ok()?;
@@ -186,9 +188,10 @@ const ROWS_TO_CHECK: usize = 64;
 
 #[test]
 fn metal_matmul_on_real_attn_k_q8_0_bytes_matches_the_dequantized_f32_cpu_path() {
-    let path = std::path::Path::new(REAL_MIXTRAL_GGUF_PATH);
+    let path_buf = real_mixtral_gguf_path();
+    let path = std::path::Path::new(&path_buf);
     let Some((parsed, file_len, mut file)) = real_gguf_header(path) else {
-        eprintln!("real gguf file not found at {REAL_MIXTRAL_GGUF_PATH}; test skipped");
+        eprintln!("real gguf file not found at {path_buf:?} (set PROXIMA_MIXTRAL_GGUF); test skipped");
         return;
     };
     let Some((weight_bytes, in_dim, out_dim)) = real_tensor_bytes(

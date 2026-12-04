@@ -13,9 +13,7 @@ use anyhow::{Context, Result, anyhow, ensure};
 use omega::onnx_door::{DoorBatch, DoorConfig, OnnxDoor};
 use proxima_primitives::pipe::Pipe;
 
-const MODEL_PATH_ENV: &str = "MNIST_MODEL";
-const MODEL_DEFAULT_PATH: &str =
-    "/Users/brianbruggeman/repos/others/burn/examples/onnx-inference/src/model/mnist.onnx";
+const MODEL_PATH_ENV: &str = "PROXIMA_MNIST_ONNX";
 const DATASET_RELATIVE_DIRECTORY: &str = ".cache/burn-dataset/mnist/test";
 const IMAGES_FILE: &str = "t10k-images-idx3-ubyte";
 const LABELS_FILE: &str = "t10k-labels-idx1-ubyte";
@@ -57,7 +55,7 @@ impl Target {
 }
 
 fn model_path() -> PathBuf {
-    env::var_os(MODEL_PATH_ENV).map_or_else(|| PathBuf::from(MODEL_DEFAULT_PATH), PathBuf::from)
+    env::var_os(MODEL_PATH_ENV).map(PathBuf::from).unwrap_or_default()
 }
 
 fn read_dataset_file(name: &str) -> Result<Vec<u8>> {
@@ -142,7 +140,7 @@ fn argmax(scores: &[f32]) -> Result<usize> {
 
 fn build_door(target: Target) -> Result<OnnxDoor> {
     let path = model_path();
-    let bytes = fs::read(&path).with_context(|| format!("read model {}", path.display()))?;
+    let bytes = fs::read(&path).with_context(|| format!("read model {} (set {MODEL_PATH_ENV})", path.display()))?;
     OnnxDoor::from_bytes(bytes, &target.config())
         .map_err(|error| anyhow!("{} door config: {error}", target.label()))
 }

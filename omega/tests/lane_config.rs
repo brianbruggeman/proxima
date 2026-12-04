@@ -11,7 +11,7 @@ use std::path::PathBuf;
 
 use omega::onnx_door::{ComputeUnits, DoorConfig, DoorConfigError, Precision};
 
-const PACKAGE_DIR: &str = "/Users/brianbruggeman/.cache/proxima/coreml-lane";
+const PACKAGE_DIR: &str = "/opt/proxima/cache/coreml-lane";
 
 const LANE_VARIABLES: [&str; 3] = [
     "OMEGA_ONNX_DOOR_COMPUTE_UNITS",

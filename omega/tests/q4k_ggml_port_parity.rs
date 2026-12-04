@@ -30,10 +30,7 @@ use proxima_tensor::{Extent, IndexMap, Keep, NodeId, Op, QuantizedBlock, Reduce,
 use proxima_numeric::{DType, NumericPolicy};
 
 fn real_gguf_path() -> String {
-    std::env::var("PROXIMA_BENCH_GGUF_PATH").unwrap_or_else(|_| {
-        "/Users/brianbruggeman/.lmstudio/models/TheBloke/openchat-3.5-1210-GGUF/openchat-3.5-1210.Q4_K_S.gguf"
-            .to_string()
-    })
+    std::env::var("PROXIMA_BENCH_GGUF_PATH").unwrap_or_default()
 }
 
 fn real_gguf_header(path: &std::path::Path) -> Option<(ParsedGguf, u64, std::fs::File)> {

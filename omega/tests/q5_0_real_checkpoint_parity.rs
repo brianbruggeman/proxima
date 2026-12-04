@@ -26,7 +26,9 @@ use proxima_numeric::{DType, NumericPolicy};
 use proxima_tensor::test_support::Lcg;
 use proxima_tensor::{Extent, IndexMap, Keep, NodeId, Op, QuantizedBlock, Reduce, ReduceInit, ScalarOp, append, evaluate, map};
 
-const REAL_QWEN25_GGUF_PATH: &str = "/Users/brianbruggeman/.ollama/models/blobs/sha256-c5396e06af294bd101b30dce59131a76d2b773e76950acc870eda801d3ab0515";
+fn real_qwen25_gguf_path() -> String {
+    std::env::var("PROXIMA_QWEN25_Q5_0_GGUF").unwrap_or_default()
+}
 const TOLERANCE: f32 = 1e-5;
 
 fn real_gguf_header(path: &std::path::Path) -> Option<(ParsedGguf, u64, std::fs::File)> {
@@ -133,9 +135,10 @@ fn relative_difference(actual: &[f32], expected: &[f32]) -> (f32, f32) {
 }
 
 fn parity_case(tensor_name: &str, rows_to_check: usize) {
-    let path = std::path::Path::new(REAL_QWEN25_GGUF_PATH);
+    let path_buf = real_qwen25_gguf_path();
+    let path = std::path::Path::new(&path_buf);
     let Some((parsed, file_len, mut file)) = real_gguf_header(path) else {
-        eprintln!("real gguf file not found at {REAL_QWEN25_GGUF_PATH}; test skipped");
+        eprintln!("real gguf file not found at {path_buf:?} (set PROXIMA_QWEN25_Q5_0_GGUF); test skipped");
         return;
     };
     let (weight_bytes, in_dim, out_dim) = real_tensor_bytes(&mut file, &parsed, file_len, tensor_name);

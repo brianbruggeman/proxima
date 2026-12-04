@@ -21,8 +21,8 @@ use proxima_numeric::{DType, NumericPolicy};
 use proxima_tensor::test_support::Lcg;
 use proxima_tensor::{Extent, IndexMap, Keep, Op, QuantizedBlock, Reduce, ReduceInit, ScalarOp, append, map};
 
-const FLINT_PATH: &str = "/Users/brianbruggeman/models/llm/flint-gguf/flint-UD-Q4_K_XL.gguf";
-const OLLAMA_PATH: &str = "/Users/brianbruggeman/.ollama/models/blobs/sha256-ea549b7688d4c95019754880c21e3f29c58c985a7a1c3b37b9eebd0a95224129";
+const FLINT_PATH: &str = "flint-UD-Q4_K_XL.gguf";
+const OLLAMA_PATH: &str = "sha256-ea549b7688d4c95019754880c21e3f29c58c985a7a1c3b37b9eebd0a95224129";
 const ACTIVATION_SEED: u64 = 2026;
 const QK_K: usize = 256;
 

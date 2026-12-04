@@ -19,7 +19,7 @@ const DEFAULT_KERNEL_CACHE_DIR: &str = "~/.cache/proxima/cuda-ptx";
 #[serde(default, deny_unknown_fields)]
 pub struct KernelCacheConfig {
     /// Directory holding one PTX file per kernel cache key, such as
-    /// `/home/bix/.cache/proxima/cuda-ptx`. `None` keeps kernels in memory only;
+    /// `~/.cache/proxima/cuda-ptx`. `None` keeps kernels in memory only;
     /// the env spelling of `None` is an empty value.
     #[setting(
         resolve_with = "parse_kernel_cache_dir",

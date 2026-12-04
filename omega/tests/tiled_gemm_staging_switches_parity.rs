@@ -35,7 +35,9 @@ use proxima_tensor::test_support::Lcg;
 use proxima_tensor::{Extent, IndexMap, Keep, NodeId, Op, QuantizedBlock, Reduce, ReduceInit, ScalarOp, append, evaluate, projection};
 use proxima_numeric::{DType, NumericPolicy};
 
-const REAL_GEMMA4_GGUF_PATH: &str = "/Users/brianbruggeman/.ollama/models/blobs/sha256-3646b4c147cd235a44d91df1546d3b7d8e29b547dbe4e1f80856419aa455e6fd";
+fn real_gemma4_gguf_path() -> String {
+    std::env::var("PROXIMA_GEMMA4_E2B_GGUF").unwrap_or_default()
+}
 
 const ROWS_TO_CHECK: usize = 64;
 
@@ -235,9 +237,10 @@ const COMBOS: &[SwitchCombo] = &[
 /// shapes -- so both comparisons use the same relative bound). Returns
 /// early (no assertion) if the tensor is absent.
 fn check_real_tensor_at_token_count(tensor_name: &str, tokens: usize) {
-    let path = std::path::Path::new(REAL_GEMMA4_GGUF_PATH);
+    let path_buf = real_gemma4_gguf_path();
+    let path = std::path::Path::new(&path_buf);
     let Some((parsed, file_len, mut file)) = real_gguf_header(path) else {
-        eprintln!("real gguf file not found at {REAL_GEMMA4_GGUF_PATH}; test skipped");
+        eprintln!("real gguf file not found at {path_buf:?} (set PROXIMA_GEMMA4_E2B_GGUF); test skipped");
         return;
     };
     let Some((weight_bytes, in_dim, out_dim)) =

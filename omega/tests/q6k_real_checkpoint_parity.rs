@@ -27,7 +27,9 @@ use proxima_tensor::test_support::Lcg;
 use proxima_tensor::{Extent, IndexMap, Keep, NodeId, Op, QuantizedBlock, Reduce, ReduceInit, ScalarOp, append, evaluate, map};
 use proxima_numeric::{DType, NumericPolicy};
 
-const REAL_OPENCHAT_GGUF_PATH: &str = "/Users/brianbruggeman/.lmstudio/models/TheBloke/openchat-3.5-1210-GGUF/openchat-3.5-1210.Q4_K_S.gguf";
+fn real_openchat_gguf_path() -> String {
+    std::env::var("PROXIMA_OPENCHAT_GGUF").unwrap_or_default()
+}
 
 fn real_gguf_header(path: &std::path::Path) -> Option<(ParsedGguf, u64, std::fs::File)> {
     let mut file = std::fs::File::open(path).ok()?;
@@ -172,9 +174,10 @@ const ROWS_TO_CHECK: usize = 64;
 
 #[test]
 fn metal_matmul_on_real_output_weight_q6k_bytes_matches_the_dequantized_f32_cpu_path() {
-    let path = std::path::Path::new(REAL_OPENCHAT_GGUF_PATH);
+    let path_buf = real_openchat_gguf_path();
+    let path = std::path::Path::new(&path_buf);
     let Some((parsed, file_len, mut file)) = real_gguf_header(path) else {
-        eprintln!("real gguf file not found at {REAL_OPENCHAT_GGUF_PATH}; test skipped");
+        eprintln!("real gguf file not found at {path_buf:?} (set PROXIMA_OPENCHAT_GGUF); test skipped");
         return;
     };
     let Some((weight_bytes, in_dim, out_dim)) = real_tensor_bytes(
