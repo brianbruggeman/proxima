@@ -40,8 +40,8 @@ benches a future head-to-head would reuse are listed below. Every value cell
 reads `rerun pending` until a run lands; a ratio is omega over incumbent.
 
 The only incumbent arm these benches carry is llama.cpp's `llama-server`
-(`speculative_bench.rs:1859` accepts only `--incumbent llama-server`;
-`prompt_cache_bench.rs:134` takes `--llama-server-bin`). That comparison is
+(`speculative_bench.rs:1853-1858` accepts only `--incumbent llama-server`;
+`prompt_cache_bench.rs:133` takes `--llama-server-bin`). That comparison is
 `omega-vs-llama-cpp.md`'s, not this page's.
 
 | workload | numeric | backend | omega | incumbent | ratio | better | date | machine | commit | runs |
