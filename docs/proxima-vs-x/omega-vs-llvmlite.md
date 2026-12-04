@@ -46,11 +46,11 @@ scripts/guard-run.sh 300 -- cargo run -p proxima-omega --example cuda_smoke --fe
 scripts/guard-run.sh 300 -- cargo run -p proxima-omega --example wgpu_smoke --features wgpu-backend
 ```
 
-Feature gates: `real_forward_packed_probe` `omega/Cargo.toml:678-679`
+Feature gates: `real_forward_packed_probe` `omega/Cargo.toml:738-739`
 (`alloc`; it reads a real checkpoint and prints the emitted Q4_K kernel
-bodies), `cuda_smoke` `omega/Cargo.toml:590-591` (needs a CUDA device; without one it reports
+bodies), `cuda_smoke` `omega/Cargo.toml:573-574` (needs a CUDA device; without one it reports
 a typed error and exits successfully, `omega/examples/cuda_smoke.rs:1-4`),
-`wgpu_smoke` `omega/Cargo.toml:598-599`. The package name `proxima-omega` is
+`wgpu_smoke` `omega/Cargo.toml:581-582`. The package name `proxima-omega` is
 `omega/Cargo.toml:2`. The Metal disk cache is controlled by
 `OMEGA_PIPELINE_CACHE`, `OMEGA_PIPELINE_CACHE_DIR` and
 `OMEGA_PIPELINE_CACHE_MAX_BYTES` (`omega/src/config.rs:1031-1033`).
