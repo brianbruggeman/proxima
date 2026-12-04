@@ -2588,8 +2588,23 @@ fn swapped_groups(real_shape: &[u64], split: usize) -> (Vec<u64>, Vec<u16>) {
 }
 
 /// A two-axis merged value transposed swaps its two real-axis groups, so the
-/// output is again a merged value over the swapped real shape.
+/// output is again a merged value over the swapped real shape; the identity
+/// perm passes the value through unchanged.
 fn transpose_flattened(
+    program: &mut Vec<Op>,
+    values: &mut BTreeMap<String, Value>,
+    node: &NodeProto<'_>,
+    input: &Value,
+    perm: &[u16],
+) -> Result<(), LowerError> {
+    if perm == [0, 1] {
+        extra::bind_value(values, node, input.clone());
+        return Ok(());
+    }
+    swap_flattened(program, values, node, input, perm)
+}
+
+fn swap_flattened(
     program: &mut Vec<Op>,
     values: &mut BTreeMap<String, Value>,
     node: &NodeProto<'_>,

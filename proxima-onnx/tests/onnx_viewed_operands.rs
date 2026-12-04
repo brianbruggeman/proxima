@@ -919,3 +919,25 @@ fn pow_with_exponent_zero_keeps_the_integer_dtype_of_its_base() -> TestResult {
     assert_eq!(Some(lowered.program[output.0 as usize].dtype()), input);
     Ok(())
 }
+
+/// The identity perm leaves the flatten's rows [1,-2,3,-4] and [5,6,-7,8]
+/// as they are, so the gemm sums them against [1,1,1,1] and [1,2,3,4]:
+/// -2, 1-4+9-16=-10 and 12, 5+12-21+32=28.
+#[test]
+fn identity_transpose_of_a_flatten_keeps_the_merged_read() -> TestResult {
+    let nodes = vec![
+        node("Flatten", &["x"], "f", vec![int_attribute("axis", 1)]),
+        node(
+            "Transpose",
+            &["f"],
+            "t",
+            vec![ints_attribute("perm", &[0, 1])],
+        ),
+        node("Gemm", &["t", "b"], "y", vec![]),
+    ];
+
+    let actual = run(nodes, flatten_gemm_parameters())?;
+
+    assert_close!("viewed", actual, [-2.0, -10.0, 12.0, 28.0], &[2, 2]);
+    Ok(())
+}
