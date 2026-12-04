@@ -1080,3 +1080,54 @@ fn onnx_lower_extra_reduce_sum_square_noop_with_empty_axes_is_the_square() {
 
     assert_close!("ReduceSumSquare", actual, [4.0, 9.0, 0.25]);
 }
+
+// node test test_reduce_log_sum_asc_axes pattern: axes = [2], keepdims = 0; ln of the pair sums 3, 7, ..., 23
+#[test]
+fn onnx_lower_extra_reduce_log_sum_do_not_keepdims() {
+    let attribute = vec![int_attribute("keepdims", 0)];
+    let (actual, shape) =
+        reduce_example!("ReduceLogSum", attribute, Some(&[2])).expect("lower ReduceLogSum");
+
+    assert_close!(
+        "ReduceLogSum",
+        actual,
+        [
+            1.098_612, 1.945_91, 2.397_895, 2.708_05, 2.944_439, 3.135_494
+        ]
+    );
+    assert_eq!(shape, vec![3, 2]);
+}
+
+// node test test_reduce_log_sum_negative_axes pattern: axes = [-2], keepdims = 1; ln(1+3), ln(2+4), ...
+#[test]
+fn onnx_lower_extra_reduce_log_sum_negative_axis_keepdims() {
+    let (actual, _) =
+        reduce_example!("ReduceLogSum", Vec::new(), Some(&[-2])).expect("lower ReduceLogSum");
+
+    assert_close!(
+        "ReduceLogSum",
+        actual,
+        [
+            1.386_294, 1.791_759, 2.484_907, 2.639_057, 2.995_732, 3.091_042
+        ]
+    );
+}
+
+// an empty axes input reduces every axis: ln(78)
+#[test]
+fn onnx_lower_extra_reduce_log_sum_empty_axes_input_reduces_every_axis() {
+    let (actual, _) =
+        reduce_example!("ReduceLogSum", Vec::new(), Some(&[])).expect("lower ReduceLogSum");
+
+    assert_close!("ReduceLogSum", actual, [4.356_709]);
+}
+
+// noop_with_empty_axes: ReduceLogSum returns the Log of the input tensor
+#[test]
+fn onnx_lower_extra_reduce_log_sum_noop_with_empty_axes_is_the_log() {
+    let attribute = vec![int_attribute("noop_with_empty_axes", 1)];
+    let (actual, _) = reduce!("ReduceLogSum", attribute, None, &[3], &[1.0, 3.0, 5.0])
+        .expect("lower ReduceLogSum");
+
+    assert_close!("ReduceLogSum", actual, [0.0, 1.098_612, 1.609_438]);
+}
