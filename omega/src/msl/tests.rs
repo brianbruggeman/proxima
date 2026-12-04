@@ -3214,9 +3214,14 @@ fn programmable_tiled_unsupported_codec_is_rejected_by_dense_classifier() {
         panic!("dense fixture reduces")
     };
     for codec in [Codec::Q4K, Codec::Q8_0] {
+        let packed = lowered(
+            &reading_packed(bound.clone(), bound.operands()[0].0, codec),
+            NumericPolicy::llama_relaxed(),
+            &EmitKnobs::default(),
+        );
         assert!(matches!(
             classify_dense_batched_gemm(
-                &bound,
+                &packed,
                 &[Some(codec), None],
                 NumericPolicy::llama_relaxed(),
                 reduce_op,
@@ -3224,7 +3229,7 @@ fn programmable_tiled_unsupported_codec_is_rejected_by_dense_classifier() {
                 output_axes,
                 &EmitKnobs::default(),
             ),
-            Err(DenseBatchedGemmRejection::OperandIsPacked)
+            Err(DenseBatchedGemmRejection::LoweredFormRowwise)
         ));
     }
     assert!(
@@ -3636,8 +3641,13 @@ fn dense_admission_is_derived_from_the_description_and_admits_fp8() {
         panic!("dense fixture reduces")
     };
     let admitted = |codec: Codec| {
+        let packed = lowered(
+            &reading_packed(bound.clone(), bound.operands()[1].0, codec),
+            NumericPolicy::llama_relaxed(),
+            &EmitKnobs::default(),
+        );
         classify_dense_batched_gemm(
-            &bound,
+            &packed,
             &[None, Some(codec)],
             NumericPolicy::llama_relaxed(),
             reduce_op,
@@ -5089,8 +5099,12 @@ fn grid2d_kernel_attribute_form_and_dispatched_grid_always_agree() {
 fn q4_0_never_takes_the_tiled_gemm_path_with_the_switch_explicitly_off() {
     let bound = tiled_gemm_op(TILED_ADMITTED_TOKENS, 256, 4);
     let weight_node = bound.operands()[0].0;
-    let bound = reading_packed(bound, weight_node, Codec::Q4_0);
     let knobs = EmitKnobs::default().with_tiled_gemm_q4_0(false);
+    let bound = lowered(
+        &reading_packed(bound, weight_node, Codec::Q4_0),
+        NumericPolicy::default(),
+        &knobs,
+    );
 
     assert!(
         tiled_gemm_block(
@@ -6521,14 +6535,18 @@ fn a_scan_kernel_restarts_its_accumulator_inside_the_outer_line_loop() {
         .source;
 
     let outer_loop = source.find("outer = 0").expect("the outer line loop");
-    let accumulator = source.find("accumulator").expect("the accumulator declaration");
+    let accumulator = source
+        .find("accumulator")
+        .expect("the accumulator declaration");
     let seeded = source.find("seeded").expect("the seeded declaration");
     assert!(
         outer_loop < accumulator && outer_loop < seeded,
         "accumulator and seeded must be declared per outer line:\n{source}"
     );
     assert!(
-        source.find("step = 0").is_some_and(|inner| accumulator < inner),
+        source
+            .find("step = 0")
+            .is_some_and(|inner| accumulator < inner),
         "the declaration must precede the inner step loop it seeds:\n{source}"
     );
 }
@@ -10911,6 +10929,7 @@ mod tiled_decode_description {
         let q8_0 = reading_packed(bound.clone(), bound.operands()[0].0, Codec::Q8_0);
         let knobs = EmitKnobs::default().with_tiled_gemm_q4_0(false);
         let classify = |packed: &BoundOp| {
+            let packed = &lowered(packed, NumericPolicy::default(), &knobs);
             classify_tiled_gemm(
                 packed,
                 &packed.operand_formats().collect::<Vec<_>>(),
@@ -10924,7 +10943,7 @@ mod tiled_decode_description {
 
         assert_eq!(
             classify(&q4_0),
-            Some(TiledGemmRejection::CodecSwitchedOff { codec: "q4_0" })
+            Some(TiledGemmRejection::LoweredFormRowwise)
         );
         assert_eq!(classify(&q8_0), None, "the Q4_0 switch is Q4_0's alone");
     }
@@ -10947,6 +10966,7 @@ mod tiled_decode_description {
             let knobs = EmitKnobs::default().with_tiled_gemm_disable(
                 disable.iter().map(|listed| (*listed).to_owned()).collect(),
             );
+            let bound = lowered(&bound, NumericPolicy::default(), &knobs);
             classify_tiled_gemm(
                 &bound,
                 &bound.operand_formats().collect::<Vec<_>>(),
@@ -10966,9 +10986,7 @@ mod tiled_decode_description {
         );
         assert_eq!(
             classify(&["q4_0", name, "q4k"]),
-            Some(TiledGemmRejection::CodecSwitchedOff {
-                codec: codec.name().unwrap_or("unnamed"),
-            }),
+            Some(TiledGemmRejection::LoweredFormRowwise),
             "{codec:?}: a listed codec is kept off"
         );
         assert_eq!(

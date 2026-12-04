@@ -141,11 +141,11 @@ fn render_row(
     let diagnose_tiled = diagnose_tiled_gemm_block(bound, &codecs, reduce_op, init, &axes);
     let diagnose_dense =
         diagnose_dense_batched_gemm_block(bound, &codecs, numeric, reduce_op, init, &axes);
-    let class_tiled = classify_tiled_gemm(bound, &codecs, reduce_op, init, &axes, knobs).map(drop);
-    let class_dense =
-        classify_dense_batched_gemm(bound, &codecs, numeric, reduce_op, init, &axes, knobs)
-            .map(drop);
     let low = lowered(bound, numeric, knobs);
+    let class_tiled = classify_tiled_gemm(&low, &codecs, reduce_op, init, &axes, knobs).map(drop);
+    let class_dense =
+        classify_dense_batched_gemm(&low, &codecs, numeric, reduce_op, init, &axes, knobs)
+            .map(drop);
     format!(
         "{cell} codec={codec} policy={policy_label} knobs={knob_label} \
          form={:?} batched_form={:?} diagnose_tiled={diagnose_tiled:?} \

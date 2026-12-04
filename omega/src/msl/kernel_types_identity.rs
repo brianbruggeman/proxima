@@ -2038,7 +2038,7 @@ pub(super) fn packed_row_codec_disabled(knobs: &EmitKnobs, codec: Codec) -> bool
 /// The tiled-GEMM disable knob: a list of codec names ([`codec_cache_token`]
 /// spellings: `q8_0`, `q5_0`, `q5_1`, `f16`, `q3k`, `q4k`, `q5k`, `q6k`, ...) kept off the
 /// tiled and expert-grouped GEMM, so their ops render on the row-blocked or generic kernel
-/// instead (`TiledGemmRejection::CodecSwitchedOff`). The same-binary A/B control
+/// instead (`executes_for`'s `tiled_gemm_disabled`). The same-binary A/B control
 /// [`EmitKnobs::tiled_gemm_q4_0`] is for `Q4_0`, for every codec with a [`tiled_decode`]
 /// description. Empty disables nothing (the default). Read from
 /// [`EmitKnobs::tiled_gemm_disable`], the one place the environment is parsed.

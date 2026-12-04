@@ -3118,13 +3118,6 @@ pub enum TiledGemmRejection {
     /// `classify_packed_row_block` itself rejected first; the tiled path
     /// can only narrow that gate's `Ok`, never rescue its `Err`.
     NotPackedRowBlock(PackedRowBlockRejection),
-    /// The codec's tiled admission is switched off at runtime:
-    /// `EmitKnobs::tiled_gemm_q4_0 = false` keeps `Q4_0` on the row-blocked kernel, and
-    /// `EmitKnobs::tiled_gemm_disable` names any codec to keep off, the same-binary
-    /// A/B controls `classify_tiled_gemm` and `tiled_gemm_codec_disabled`
-    /// document. A codec with no `tiled_decode` description is rejected
-    /// earlier, as `NotPackedRowBlock(NotKQuantCodec)`.
-    CodecSwitchedOff { codec: &'static str },
     /// The weight is a flat scalar array whose layout is not the resolved dequant target, and
     /// either `EmitKnobs::grouped_gemm_dequant_out` does not ask for a compute layout (the widening
     /// decode runs only where configuration names one, so every other model keeps its route) or the
@@ -3133,12 +3126,6 @@ pub enum TiledGemmRejection {
     /// The resolved dequant target has no Metal hardware type, so the weight tile has no element
     /// type to be declared or sized in.
     WeightStageHasNoHardwareType,
-    /// `reduce_op`/`init` are not the plain `Add`-from-`Zero` shape
-    /// `simdgroup_matrix` accumulation requires.
-    NotAddZeroReduce,
-    /// `is_plain_product_reduce` is false -- the fused body carries more
-    /// than a bare `weight * activation` product.
-    NotPlainProductReduce,
     /// Every output axis partitions into a token group (activation-owned)
     /// and a feature group (weight-owned) by nonzero-stride ownership; an
     /// axis neither or both operands depend on, an empty group, or the two
@@ -3162,11 +3149,7 @@ pub enum TiledGemmRejection {
     /// (non-broadcast) epilogue is admitted and rendered generically by
     /// `push_tiled_gemm_body`'s own reuse of `render::reduce_epilogue_write`
     /// (see that call site's doc) -- this variant is reached only for the
-    /// one epilogue shape the tail still cannot handle, and structurally
-    /// this and `NotPlainProductReduce` should never both be false for the
-    /// same op (a broadcast epilogue's own fold body is never a bare
-    /// `weight * activation` product), but the check is kept independent
-    /// rather than relied upon as a side effect.
+    /// one epilogue shape the tail still cannot handle.
     BroadcastEpilogueNotSupported,
     /// `crate::sized::TILED_GEMM_BLOCK_K` is neither `<=` this codec's own
     /// staging chunk width (`tiled_gemm_codec_chunk_width`) nor a whole
@@ -3181,10 +3164,6 @@ pub enum TiledGemmRejection {
     /// so a future change to either rule (or a third packed codec with a
     /// different chunk width) cannot silently reopen the overrun.
     BlockKNotChunkAligned { block_k: u64, chunk_width: u64 },
-    /// The weight operand gathers an expert slab, and the activation also
-    /// gathers or a second operand does: the expert-grouped path selects
-    /// tokens by ONE route index and has nothing to say about a second.
-    GatheredOperandCount { gathered: usize },
     /// The ACTIVATION is the gathered operand, not the weight.
     GatheredActivation,
     /// The token group holds more axes than the grouped kernel decomposes a
@@ -3309,34 +3288,13 @@ pub(super) fn classify_tiled_gemm(
         )
         .map_err(TiledGemmRejection::NotPackedRowBlock)?;
         let mut gathered = classify_expert_gather(resolved, weight)?;
-        // Every codec with a `tiled_decode` description is admitted by the
-        // gate above (that table is the whitelist). The runtime switches are
-        // same-binary A/B controls: `EmitKnobs::tiled_gemm_q4_0` (default ON:
-        // only an explicit off falls back) which the row-blocked
-        // `Q4_0` tests rely on, and `EmitKnobs::tiled_gemm_disable`, the same
-        // control for any codec.
-        if tiled_gemm_format_switched_off(knobs, codec) {
-            return Err(TiledGemmRejection::CodecSwitchedOff {
-                codec: codec.name().unwrap_or("unnamed"),
-            });
-        }
+        let _ = (reduce_op, init);
         if !scalar_weight_admitted(codec, knobs)
             || (gathered.is_some() && scalar_weight_widens(codec, knobs))
         {
             return Err(TiledGemmRejection::ScalarWeightNotWidened {
                 codec: codec.name().unwrap_or("unnamed"),
             });
-        }
-        // `simdgroup_multiply_accumulate` IS a sum-of-products -- there is
-        // no hardware knob for `Maximum`/`Subtract`/etc, so this only ever
-        // applies to the exact shape a real matmul takes: an `Add`-reduce
-        // over a plain `weight * activation` body, seeded from zero. Every
-        // other combination keeps taking the row-blocked or generic path.
-        if reduce_op != ScalarOp::Add || init != ReduceInit::Zero {
-            return Err(TiledGemmRejection::NotAddZeroReduce);
-        }
-        if !is_plain_product_reduce(resolved, reduce_op, weight, other) {
-            return Err(TiledGemmRejection::NotPlainProductReduce);
         }
         // A plain matmul: every output axis is EITHER token (activation-
         // owned) or feature (weight-owned) -- never both, never neither.
@@ -3487,8 +3445,7 @@ fn classify_expert_gather(
     resolved: &BoundOp,
     weight: usize,
 ) -> Result<Option<ExpertGather>, TiledGemmRejection> {
-    let gathered = gather_count(resolved);
-    if gathered == 0 {
+    if gather_count(resolved) == 0 {
         return Ok(None);
     }
     if !cfg!(feature = "metal-grouped-gemm") {
@@ -3499,9 +3456,6 @@ fn classify_expert_gather(
     let Some(slot) = gather_slots(resolved)[weight] else {
         return Err(TiledGemmRejection::GatheredActivation);
     };
-    if gathered != 1 {
-        return Err(TiledGemmRejection::GatheredOperandCount { gathered });
-    }
     Ok(Some(ExpertGather {
         slot,
         route_flat: true,
@@ -4466,20 +4420,6 @@ pub enum DenseBatchedGemmRejection {
     NumericPolicyDenied(NumericRewrite),
     /// Not a `Reduce { keep: Keep::Reduce, .. }` at all.
     NotReduceKeepReduce,
-    /// `quantized.len() != 2` -- not a two-operand op.
-    OperandCountNotTwo,
-    /// At least one operand is packed -- the packed-weight paths
-    /// (`classify_packed_row_block`/`classify_tiled_gemm`) own that
-    /// shape; this path is for two DENSE (neither quantized) operands only.
-    OperandIsPacked,
-    /// `reduce_op`/`init` are not the plain `Add`-from-`Zero` shape
-    /// `simdgroup_matrix` accumulation requires.
-    NotAddZeroReduce,
-    /// The fused body carries more than a bare `weight * activation`
-    /// product.
-    NotPlainProductReduce,
-    /// An operand gathers -- this path has no gather-fetch machinery.
-    Gathered,
     /// Every axis in `resolved.extents` is an output axis -- there is no
     /// reduction axis at all.
     NoReduceDim,
@@ -4606,29 +4546,12 @@ pub(super) fn classify_dense_batched_gemm(
         else {
             return Err(DenseBatchedGemmRejection::NotReduceKeepReduce);
         };
-        if quantized.len() != 2 {
-            return Err(DenseBatchedGemmRejection::OperandCountNotTwo);
-        }
-        if quantized.iter().any(|codec| match codec {
-            None => false,
-            Some(codec) => codec.one_element_float_layout().is_none(),
-        }) {
-            return Err(DenseBatchedGemmRejection::OperandIsPacked);
-        }
         for rewrite in [NumericRewrite::FmaContraction, NumericRewrite::TreeReduce] {
             if admit(numeric_policy, rewrite).is_err() {
                 return Err(DenseBatchedGemmRejection::NumericPolicyDenied(rewrite));
             }
         }
-        if reduce_op != ScalarOp::Add || init != ReduceInit::Zero {
-            return Err(DenseBatchedGemmRejection::NotAddZeroReduce);
-        }
-        if !is_plain_product_reduce(resolved, reduce_op, 0, 1) {
-            return Err(DenseBatchedGemmRejection::NotPlainProductReduce);
-        }
-        if gather_slots(resolved).iter().any(Option::is_some) {
-            return Err(DenseBatchedGemmRejection::Gathered);
-        }
+        let _ = (reduce_op, init);
         let reduce_dims: Vec<u16> = (0..resolved.extents.len() as u16)
             .filter(|dim| !output_axes.contains(dim))
             .collect();
@@ -4702,8 +4625,8 @@ pub(super) fn classify_dense_batched_gemm(
         Ok(DenseBatchedGemmBlock {
             weight,
             other,
-            weight_codec: quantized[weight],
-            other_codec: quantized[other],
+            weight_codec: quantized.get(weight).copied().flatten(),
+            other_codec: quantized.get(other).copied().flatten(),
             reduce_dim: reduce_dim as usize,
             feature_axes,
             token_axes,
