@@ -155,7 +155,7 @@ Only arms, harness flags and installs that do not exist yet:
 |---|---|
 | any omega GPU backend vs onnxruntime | an onnxruntime arm with a GPU execution provider (`coreml` or `cuda`) in `tools/ort-arm`, plus an omega lowering run of the same graph; neither exists |
 | multi-thread onnxruntime | `ort-arm` pins `intra_op=1` (`tools/ort-arm/src/session.rs:112`); a thread-count env on `EmbedSession` would add the arm |
-| thread count on both sides | closes the Microbench of "Choose threads and execution mode": read whether the proxima CPU evaluator takes a thread count (not checked), then a `bge_eval` flag and a thread-count env on `EmbedSession` run at the same count |
+| thread count on both sides | closes the Microbench of "Choose threads and execution mode": onnxruntime already takes one (`BGE_ORT_THREADS`), but the proxima CPU evaluator has none for f32 graphs (see that job), so it needs a worker count on the f32 path through `run_resolved_nodes_in_arena`, then a `bge_eval` setting run at the same count |
 | sequence-length and batch arms | `bge_ort` and `bge_eval` run the three fixed sentences only; a length and batch sweep with an onnxruntime counterpart does not exist (the old harness path `scripts/onnx_reference/` is not in this tree) |
 | driver that alternates the two arms | one script that runs `bge_eval` and `bge_ort` in alternating rounds, records date, machine and both commits, and calls `emb_diff` |
 | onnxruntime 1.20.1 source | only a 1.30.0 checkout is available locally; the 1.20.1 tag is needed to cite kernels for the measured binary |
