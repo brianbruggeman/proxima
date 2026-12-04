@@ -144,7 +144,7 @@ pub trait PluginRegistry: Sized {
 }
 ```
 
-One method, `with_upstream_factory(self, factory) -> Result<Self, ProximaError>`, that takes a factory and hands back the same builder with it registered (or an error, e.g. a duplicate name). `DynPipeFactory` is `Arc<dyn PipeFactory>` (`proxima-primitives/src/pipe/pipe_factory.rs:34`) — the type-erased form, since the registry holds many factories for many different pipe types side by side. The app's builder type, `AppBuilder`, implements `PluginRegistry` (`src/app_builder.rs:228-232`), so anything written against the trait works against a real app.
+One method, `with_upstream_factory(self, factory) -> Result<Self, ProximaError>`, that takes a factory and hands back the same builder with it registered (or an error, e.g. a duplicate name). `DynPipeFactory` is `Arc<dyn PipeFactory>` (`proxima-primitives/src/pipe/pipe_factory.rs:48`) — the type-erased form, since the registry holds many factories for many different pipe types side by side. The app's builder type, `AppBuilder`, implements `PluginRegistry` (`src/app_builder.rs:262-266`), so anything written against the trait works against a real app.
 
 The convention plugin crates expose: a `register` function, generic over any `PluginRegistry`, that adds the factory to a builder and returns it. Copied verbatim from `plugin-skeleton/src/lib.rs:105-107`:
 
@@ -182,10 +182,10 @@ compose_app().expect("compose app");
 
 Read it left to right:
 
-- `App::builder()` — a new concept this tutorial introduces: the builder form of `App::new()` (Foundations section 13). Same `App`, but assembled step by step so a plugin can add to it before it is built. `App::builder()` is defined at `src/app.rs:882`, and returns an `AppBuilder` (`src/app_builder.rs:56`).
-- `.with_defaults()?` — fills in the builder's default pipes and settings (`src/app_builder.rs:106`); `?` propagates a `ProximaError` if that fails.
+- `App::builder()` — a new concept this tutorial introduces: the builder form of `App::new()` (Foundations section 13). Same `App`, but assembled step by step so a plugin can add to it before it is built. `App::builder()` is defined at `src/app.rs:893`, and returns an `AppBuilder` (`src/app_builder.rs:73`).
+- `.with_defaults()?` — fills in the builder's default pipes and settings (`src/app_builder.rs:127`); `?` propagates a `ProximaError` if that fails.
 - `register(...)?` (`my_plugin::register(...)?` from outside the crate) — hands the builder to your plugin, which registers its factory and returns the builder, or a `ProximaError` if registration failed.
-- `.build()?` — turns the finished builder into a real `App` (`src/app_builder.rs:330`), ready to `mount` and serve.
+- `.build()?` — turns the finished builder into a real `App` (`src/app_builder.rs:365`), ready to `mount` and serve.
 
 ## What you built
 
