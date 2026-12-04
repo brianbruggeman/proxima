@@ -19,6 +19,118 @@ Incumbent: PyTorch. No PyTorch source or install exists in this tree, so every P
 
 The `proxima-mlir` README and Cargo description promise a torch import path. The code does not contain one. The import card is `TODO.md:246`: count how many ops of a torch-mlir dump map to omega's op set with no new op. The only test file in the crate is `proxima-mlir/tests/mlir_tool.rs`, a pinned `mlir-opt` / `mlir-runner` harness (`mlir_tool.rs:1-2`), which exercises the tools, not an importer.
 
+## Use it
+
+Three jobs people use PyTorch for: do tensor math, train a network, and load a saved model. Each job shows omega's and proxima's code and what to know before swapping. No copy of PyTorch is on this machine (no python source, install or script in the tree imports it), so every PyTorch side reads "no copy of PyTorch on this machine; upstream docs, not verified here" and carries no code.
+
+Omega and proxima blocks are copied from the cited lines of files compiled in this repo; leading indentation is stripped and `// ...` marks lines left out, nothing else is changed. No cargo ran for this page's commands, so none of them was run here. The tree's one model server is `examples/openai_serve_gguf.rs`: GGUF only, one route, started through `serve_http` (`examples/openai_serve_gguf.rs:365-374`); the llama.cpp page's "Serve a model over HTTP" job shows it, so this page has no serving job of its own.
+
+### Tensor math
+
+PyTorch: no copy of PyTorch on this machine; upstream docs, not verified here.
+
+omega: there is no tensor value. The program is a `Vec<Op>` built first, bound to named buffers, planned once from a `RuntimeConfig`, then executed.
+
+```rust
+let input = |name: &str| Op::Input {
+    dtype: DType::FLOAT32,
+    shape: vec![Extent::Static(4)],
+    name: Some(name.into()),
+};
+let identity = || IndexMap::Affine(map::projection(1, &[0]));
+let program = vec![
+    input("a"),
+    input("b"),
+    Op::Elementwise {
+        dtype: DType::FLOAT32,
+        body: ScalarOp::Add,
+        operands: vec![(NodeId(0), identity()), (NodeId(1), identity())],
+        name: None,
+    },
+];
+let left = [1.0_f32, 2.0, 3.0, 4.0];
+let right = [10.0_f32, 20.0, 30.0, 40.0];
+let named = [
+    ("a", QuantizedBlock::Float32(&left)),
+    ("b", QuantizedBlock::Float32(&right)),
+];
+
+let (mut plan, report) = plan_named_with_config(&config, &program, &[], &named, &[NodeId(2)])?;
+let result = execute_plan_named(&mut plan, &named)?;
+```
+
+Source: `input` (`omega/examples/omega_hello_tensor.rs:21-45`; `config` comes from a two-line TOML, `engine = "cpu"` and `gpu_driver = "auto"`, `omega/examples/omega_hello_tensor.toml:1-2`). Run: `cargo run -p proxima-omega --example omega_hello_tensor` (package `omega/Cargo.toml:2`; no `[[example]]` entry or required feature, `omega/examples/omega_hello_tensor.rs:5`).
+
+What omega adds or lacks for this job:
+
+- Adds: the backend is a config edit, not a `.to(device)` call on each tensor (`omega/README.md:10`).
+- Lacks: any tensor object or operator. Omega has "no tensor object and no operators" (`omega/README.md:35`), so you build `Op` values.
+
+### Train a network
+
+PyTorch: no copy of PyTorch on this machine; upstream docs, not verified here.
+
+proxima: `differentiate` takes the forward program and the loss node and returns a backward program, built once; nothing is recorded per step. Gradients are looked up by the leaf's name.
+
+```rust
+let network = build_network();
+let differentiated =
+    differentiate(&network.program, network.loss).expect("scalar loss differentiates");
+let grad_w1 = differentiated
+    .gradient_of_named("w1")
+    .expect("w1 feeds the loss");
+let grad_b1 = differentiated
+    .gradient_of_named("b1")
+    .expect("b1 feeds the loss");
+```
+
+Source: `fit_trains_the_same_mlp_training_loop_rs_trains_by_hand` (`proxima-autograd/tests/train_fit.rs:154-162`). Run: `cargo test -p proxima-autograd --test train_fit fit_trains_the_same_mlp_training_loop_rs_trains_by_hand` (package `proxima-autograd/Cargo.toml:2`; no `required-features`). `differentiate` is `proxima-autograd/src/adjoint.rs:214`; the loop helpers are `train_step` (`proxima-autograd/src/train.rs:69`) and `fit` (`:171`).
+
+What proxima adds or lacks for this job:
+
+- Adds: nothing is recorded while the forward runs; the backward program is built once (`docs/omega/03-train.md:24`).
+- Adds: Adam is nine elementwise nodes over `(param, grad, m, v)`, with no optimizer trait (`proxima-autograd/src/optimizer.rs:1-8`).
+- Lacks: an imperative `loss.backward(); opt.step()` pair on live values. You build the programs, then run them.
+
+### Load a saved model
+
+PyTorch: no copy of PyTorch on this machine; upstream docs, not verified here.
+
+proxima: the checkpoint is a GGUF or an ONNX file, not a pickle. `parse_complete` reads the sans-IO header and tensor directory, then `LoadedModel::load_with_serving` binds the weights under a `ServingConfig`.
+
+```rust
+let parsed = match parse_complete(file_bytes) {
+    Ok(parsed) => parsed,
+    Err(error) => {
+        println!("GGUF PARSE FAILED: {error}");
+        println!("GGUF PARSE FAILED (debug): {error:?}");
+        return;
+    }
+};
+```
+
+Source: `parse_complete` (`examples/gguf_generate.rs:603-610`).
+
+```rust
+let load_config =
+    supported_serving_config(gguf_path, requested_backend.gpu_layers(), &settings);
+let mut model = match LoadedModel::load_with_serving(&parsed, file_bytes, &load_config) {
+    Ok(model) => model,
+    Err(error) => {
+        println!("WEIGHT LOAD FAILED: {error}");
+        println!("WEIGHT LOAD FAILED (debug): {error:?}");
+        return;
+    }
+};
+```
+
+Source: `load_with_serving` (`examples/gguf_generate.rs:621-630`). Run: `cargo run -p proxima-lib --example gguf_generate -- <gguf-path> <prompt> <max-tokens> cpu` (package `./Cargo.toml:279`; no `required-features`, `./Cargo.toml:2023-2025`; arguments `examples/gguf_generate.rs:31-32`). It needs a GGUF file that is not in this repo.
+
+What proxima adds or lacks for this job:
+
+- Adds: ONNX in through `proxima_onnx::lower::lower_graph` (`proxima-onnx/src/lower.rs:205`).
+- Lacks: any torch import. `proxima-mlir` promises one in its description strings but contains none (see the MLIR row above and `TODO.md:246`).
+
 ## Measured
 
 Every cell below reads `rerun pending`: the rerun fills every cell, and no number from an earlier run is carried here. The one arm is the proxima side of the train-step lane; the PyTorch harness it is meant to be compared with is named by the bench header (`proxima-autograd/benches/train_step_lane.rs:6-7`, `proxima-onnx/scripts/torch_reference/train_bench.py`) and is not in the tree (the directory `proxima-onnx/scripts/` does not exist), so the incumbent cell cannot be filled until Gaps' first item is closed. The proxima side runs `train_step` on the `proxima-tensor` CPU evaluator, not an omega GPU path. Workload: MLP 784-128-10, batch 32, Adam, real MNIST (`train_step_lane.rs:148-151`), 20 warm-up and 100 measured steps per sweep (`:154-155`).
