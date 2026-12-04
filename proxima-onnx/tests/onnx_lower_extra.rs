@@ -1480,3 +1480,40 @@ fn onnx_lower_extra_global_average_pool_rejects_rank_two() {
 
     assert_rejected(&outcome, "GlobalAveragePool", "needs rank >= 3");
 }
+
+// node test test_globalmaxpool_precomputed: the maximum of 1..9 is 9
+#[test]
+fn onnx_lower_extra_global_max_pool_node_precomputed() {
+    let input = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0];
+    let (actual, _) = single_input!("GlobalMaxPool", Vec::new(), &[1, 1, 3, 3], &input)
+        .expect("lower GlobalMaxPool");
+
+    assert_close!("GlobalMaxPool", actual, [9.0]);
+}
+
+// an all-negative plane keeps its largest element, not the zero a zero-initialised max would give
+#[test]
+fn onnx_lower_extra_global_max_pool_keeps_negative_maxima() {
+    let input = [-3.0, -1.0, -2.0, -5.0, 4.0, -9.0, 2.0, 2.0];
+    let (actual, _) = single_input!("GlobalMaxPool", Vec::new(), &[1, 2, 2, 2], &input)
+        .expect("lower GlobalMaxPool");
+
+    assert_close!("GlobalMaxPool", actual, [-1.0, 4.0]);
+}
+
+// two batches, one channel each, over a single spatial axis
+#[test]
+fn onnx_lower_extra_global_max_pool_per_batch_and_channel() {
+    let input = [1.0, 7.0, 3.0, 9.0, 2.0, 8.0];
+    let (actual, _) = single_input!("GlobalMaxPool", Vec::new(), &[2, 1, 3], &input)
+        .expect("lower GlobalMaxPool");
+
+    assert_close!("GlobalMaxPool", actual, [7.0, 9.0]);
+}
+
+#[test]
+fn onnx_lower_extra_global_max_pool_rejects_rank_two() {
+    let outcome = single_input!("GlobalMaxPool", Vec::new(), &[2, 2], &[1.0, 2.0, 3.0, 4.0]);
+
+    assert_rejected(&outcome, "GlobalMaxPool", "needs rank >= 3");
+}

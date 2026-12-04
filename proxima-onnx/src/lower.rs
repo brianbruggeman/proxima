@@ -547,6 +547,7 @@ pub const SUPPORTED_OPS: &[&str] = &[
     "Mean",
     "Hardmax",
     "GlobalAveragePool",
+    "GlobalMaxPool",
 ];
 
 fn lower_node(
@@ -646,6 +647,7 @@ fn lower_node(
         "Mean" => extra::lower_mean(program, values, node),
         "Hardmax" => extra::lower_hardmax(program, values, node),
         "GlobalAveragePool" => extra::lower_global_average_pool(program, values, node),
+        "GlobalMaxPool" => extra::lower_global_max_pool(program, values, node),
         other => Err(LowerError::UnsupportedOp {
             name: node.name.to_string(),
             op_type: other.to_string(),

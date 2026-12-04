@@ -1501,3 +1501,25 @@ pub(super) fn lower_global_average_pool(
     bind_reduced(values, node, &plan, mean);
     Ok(())
 }
+
+/// `GlobalMaxPool(X)`: the maximum over every spatial axis `[2, rank)`, kept
+/// as size-1 axes. The same [`global_plan`] as [`lower_global_average_pool`]
+/// feeding [`reduce_over`]'s `Reduce(maximum)` from negative infinity, the
+/// body [`super::lower_reduce`] uses for `ReduceMax`, so an all-negative
+/// plane still reports its largest element rather than zero.
+pub(super) fn lower_global_max_pool(
+    program: &mut Vec<Op>,
+    values: &mut alloc::collections::BTreeMap<String, Value>,
+    node: &NodeProto<'_>,
+) -> Result<(), LowerError> {
+    let plan = global_plan(values, node)?;
+    let maximum = reduce_over(
+        program,
+        &plan,
+        ScalarOp::Maximum,
+        ReduceInit::NegativeInfinity,
+        plan.input.node,
+    );
+    bind_reduced(values, node, &plan, maximum);
+    Ok(())
+}
