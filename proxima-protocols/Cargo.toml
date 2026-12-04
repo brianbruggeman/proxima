@@ -361,6 +361,7 @@ quic-tls-rustls = ["quic-alloc", "quic-std", "dep:rustls", "dep:webpki-roots"]
 
 [dev-dependencies]
 amq-protocol = { workspace = true }
+proxima-amqp = { workspace = true }
 bytes = { workspace = true }
 criterion = { workspace = true, features = ["html_reports"] }
 hickory-proto = { workspace = true }

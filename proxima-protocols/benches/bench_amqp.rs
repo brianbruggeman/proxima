@@ -332,12 +332,186 @@ fn bench_workload_classify_method(criterion: &mut Criterion) {
     group.finish();
 }
 
+mod job {
+    use std::time::Duration;
+
+    use amq_protocol::frame::{AMQPContentHeader, AMQPFrame, WriteContext, gen_frame};
+    use amq_protocol::protocol::{AMQPClass, basic};
+    use criterion::Criterion;
+    use proxima_amqp::frame::{encode_body_frames, encode_header_frame, encode_method_frame};
+    use proxima_amqp::method::{Method, decode};
+    use proxima_protocols::amqp::{Frame, parse_frame};
+
+    const CHANNEL: u16 = 1;
+    const BASIC_CLASS: u16 = 60;
+    const FRAME_MAX: usize = 131_072;
+    const EXCHANGE: &str = "";
+    const ROUTING_KEY: &str = "orders";
+    const BODY: &[u8] = b"hello-amqp";
+
+    fn proxima_publish(out: &mut Vec<u8>, body: &[u8]) {
+        out.clear();
+        let method = Method::BasicPublish {
+            exchange: EXCHANGE.as_bytes().to_vec(),
+            routing_key: ROUTING_KEY.as_bytes().to_vec(),
+            mandatory: false,
+            immediate: false,
+        };
+        encode_method_frame(out, CHANNEL, &method);
+        encode_header_frame(out, CHANNEL, BASIC_CLASS, body.len() as u64, &[0, 0]);
+        encode_body_frames(out, CHANNEL, body, FRAME_MAX);
+    }
+
+    fn amq_frames_bytes(frames: &[AMQPFrame]) -> Vec<u8> {
+        let mut out = Vec::new();
+        for frame in frames {
+            let ctx = gen_frame(frame)(WriteContext::from(Vec::new())).expect("amq encode");
+            out.extend_from_slice(&ctx.write);
+        }
+        out
+    }
+
+    fn amq_publish_frames(body: &[u8]) -> [AMQPFrame; 3] {
+        let publish = basic::Publish {
+            exchange: EXCHANGE.into(),
+            routing_key: ROUTING_KEY.into(),
+            mandatory: false,
+            immediate: false,
+        };
+        let header = AMQPContentHeader {
+            class_id: BASIC_CLASS,
+            body_size: body.len() as u64,
+            properties: basic::AMQPProperties::default(),
+        };
+        [
+            AMQPFrame::Method(CHANNEL, AMQPClass::Basic(basic::AMQPMethod::Publish(publish))),
+            AMQPFrame::Header(CHANNEL, BASIC_CLASS, Box::new(header)),
+            AMQPFrame::Body(CHANNEL, body.to_vec()),
+        ]
+    }
+
+    fn amq_publish(frames: &[AMQPFrame], out: &mut Vec<u8>) {
+        out.clear();
+        for frame in frames {
+            let ctx = gen_frame(frame)(WriteContext::from(std::mem::take(out))).expect("encode");
+            *out = ctx.write;
+        }
+    }
+
+    fn amq_deliver_frames(body: &[u8]) -> [AMQPFrame; 3] {
+        let deliver = basic::Deliver {
+            consumer_tag: "ctag".into(),
+            delivery_tag: 1,
+            redelivered: false,
+            exchange: EXCHANGE.into(),
+            routing_key: ROUTING_KEY.into(),
+        };
+        let mut frames = amq_publish_frames(body);
+        frames[0] = AMQPFrame::Method(CHANNEL, AMQPClass::Basic(basic::AMQPMethod::Deliver(deliver)));
+        frames
+    }
+
+    fn proxima_deliver_bytes(body: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        let method = Method::BasicDeliver {
+            consumer_tag: b"ctag".to_vec(),
+            delivery_tag: 1,
+            redelivered: false,
+            exchange: EXCHANGE.as_bytes().to_vec(),
+            routing_key: ROUTING_KEY.as_bytes().to_vec(),
+        };
+        encode_method_frame(&mut out, CHANNEL, &method);
+        encode_header_frame(&mut out, CHANNEL, BASIC_CLASS, body.len() as u64, &[0, 0]);
+        encode_body_frames(&mut out, CHANNEL, body, FRAME_MAX);
+        out
+    }
+
+    fn proxima_receive(buf: &[u8]) -> (Vec<u8>, Vec<u8>, &[u8]) {
+        let (method, used) = parse_frame(buf).expect("method frame");
+        let Frame::Method { class_id, method_id, args, .. } = method else {
+            panic!("first frame is not a method");
+        };
+        let Ok(Method::BasicDeliver { exchange, routing_key, .. }) = decode(class_id, method_id, args)
+        else {
+            panic!("not basic.deliver");
+        };
+        let (_header, header_used) = parse_frame(&buf[used..]).expect("header frame");
+        let (body, _) = parse_frame(&buf[used + header_used..]).expect("body frame");
+        let Frame::Body { payload, .. } = body else {
+            panic!("third frame is not a body");
+        };
+        (exchange, routing_key, payload)
+    }
+
+    fn amq_receive(buf: &[u8]) -> (String, String, Vec<u8>) {
+        let (rest, method) = amq_protocol::frame::parse_frame(buf).expect("method frame");
+        let AMQPFrame::Method(_, AMQPClass::Basic(basic::AMQPMethod::Deliver(deliver))) = method else {
+            panic!("not basic.deliver");
+        };
+        let (rest, _header) = amq_protocol::frame::parse_frame(rest).expect("header frame");
+        let (_, body) = amq_protocol::frame::parse_frame(rest).expect("body frame");
+        let AMQPFrame::Body(_, payload) = body else {
+            panic!("third frame is not a body");
+        };
+        (deliver.exchange.to_string(), deliver.routing_key.to_string(), payload)
+    }
+
+    // times encoding one basic.publish (method + content header + body frames)
+    pub fn bench_publish(criterion: &mut Criterion) {
+        let frames = amq_publish_frames(BODY);
+        let mut proxima_out = Vec::with_capacity(128);
+        let mut amq_out = Vec::with_capacity(128);
+        proxima_publish(&mut proxima_out, BODY);
+        amq_publish(&frames, &mut amq_out);
+        assert_eq!(proxima_out, amq_out, "publish bytes differ");
+        assert_eq!(proxima_out, amq_frames_bytes(&frames));
+        let mut group = criterion.benchmark_group("amqp_job_publish-a-message");
+        group.measurement_time(Duration::from_secs(2));
+        group.bench_function("proxima", |bencher| {
+            bencher.iter(|| {
+                proxima_publish(&mut proxima_out, std::hint::black_box(BODY));
+                std::hint::black_box(&proxima_out);
+            });
+        });
+        group.bench_function("amq_protocol", |bencher| {
+            bencher.iter(|| {
+                amq_publish(std::hint::black_box(&frames), &mut amq_out);
+                std::hint::black_box(&amq_out);
+            });
+        });
+        group.finish();
+    }
+
+    // times decoding basic.deliver + content header + body into exchange, routing key, body
+    pub fn bench_receive(criterion: &mut Criterion) {
+        let buf = proxima_deliver_bytes(BODY);
+        assert_eq!(buf, amq_frames_bytes(&amq_deliver_frames(BODY)), "deliver bytes differ");
+        let (p_exchange, p_key, p_body) = proxima_receive(&buf);
+        let (a_exchange, a_key, a_body) = amq_receive(&buf);
+        assert_eq!(p_exchange, a_exchange.as_bytes());
+        assert_eq!(p_key, a_key.as_bytes());
+        assert_eq!(p_body, a_body.as_slice());
+        assert_eq!((p_key.as_slice(), p_body), (ROUTING_KEY.as_bytes(), BODY));
+        let mut group = criterion.benchmark_group("amqp_job_receive-messages");
+        group.measurement_time(Duration::from_secs(2));
+        group.bench_function("proxima", |bencher| {
+            bencher.iter(|| std::hint::black_box(proxima_receive(std::hint::black_box(&buf))));
+        });
+        group.bench_function("amq_protocol", |bencher| {
+            bencher.iter(|| std::hint::black_box(amq_receive(std::hint::black_box(&buf))));
+        });
+        group.finish();
+    }
+}
+
 criterion_group!(
     benches,
     bench_method,
     bench_body,
     bench_heartbeat,
     bench_real_amq_protocol,
-    bench_workload_classify_method
+    bench_workload_classify_method,
+    job::bench_publish,
+    job::bench_receive
 );
 criterion_main!(benches);

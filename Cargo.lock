@@ -5163,6 +5163,7 @@ dependencies = [
  "pgwire",
  "proptest",
  "prost",
+ "proxima-amqp",
  "proxima-build",
  "proxima-codec",
  "proxima-core",
