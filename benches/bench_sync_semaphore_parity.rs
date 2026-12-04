@@ -132,8 +132,8 @@ fn bench_semaphore_bounded_concurrency(criterion: &mut Criterion) {
                                 for _ in 0..ROUNDS_PER_TASK {
                                     loop {
                                         let current = in_flight.load(Ordering::Acquire);
-                                        if current < cap {
-                                            if in_flight
+                                        if current < cap
+                                            && in_flight
                                                 .compare_exchange(
                                                     current,
                                                     current + 1,
@@ -141,9 +141,8 @@ fn bench_semaphore_bounded_concurrency(criterion: &mut Criterion) {
                                                     Ordering::Acquire,
                                                 )
                                                 .is_ok()
-                                            {
-                                                break;
-                                            }
+                                        {
+                                            break;
                                         }
                                         tokio::task::yield_now().await;
                                     }
