@@ -16,13 +16,13 @@ No redis-rs code appears on this page. The `redis` crate is not in `./Cargo.lock
 
 ### The two front doors
 
-proxima has one client and one listener for every protocol. `Client::builder` (`src/client/handle.rs:188`) starts a client, and a method from `ClientProtocolExt` (`src/client/protocol.rs:23`) names the protocol and the dial target as a DSN, a connection string such as `redis://[user:pass@]host[:port][/db]`. `.redis(dsn)` is the one used here; `.valkey(dsn)` is the same factory under another name. `build()` is lazy, so no socket opens until the first `send()` (`src/client/protocol.rs:22-23`). `Client::call` (`src/client/handle.rs:209`) takes a verb and a path and returns a request builder; `send()` runs it.
+proxima has one client and one listener for every protocol. `Client::builder` (`src/client/handle.rs:188`) starts a client, and a method from `ClientProtocolExt` (`src/client/protocol.rs:25`) names the protocol and the dial target as a DSN, a connection string such as `redis://[user:pass@]host[:port][/db]`. `.redis(dsn)` is the one used here; `.valkey(dsn)` is the same factory under another name. `build()` is lazy, so no socket opens until the first `send()` (`src/client/protocol.rs:22-23`). `Client::call` (`src/client/handle.rs:209`) takes a verb and a path and returns a request builder; `send()` runs it.
 
 The listener side is `Listener::builder()`. `.any()` (`src/listener/handle.rs:232`) accepts every registered protocol on one port, and `.accept(name)` (`src/listener/handle.rs:252`) accepts exactly one. `.redis(handler)` is sugar over the same mechanism: it hands a typed handler to `ListenerBuilder::protocol` (`src/listener/handle.rs:278`), as the module doc says (`src/listener/protocol.rs:6-9`). The builder still wants an HTTP `.handle(pipe)` (`src/listener/handle.rs:225-226`).
 
 ### Send a command
 
-The `Client` shape is the same for every protocol: a verb, a path, an optional body. For redis the verb is the command, the body holds the arguments separated by NUL bytes, and the response payload is the raw RESP reply, which the caller decodes with the codec (`src/upstreams/redis.rs:149-155`).
+The `Client` shape is the same for every protocol: a verb, a path, an optional body. For redis the verb is the command, the body holds the arguments separated by NUL bytes, and the response payload is the raw RESP reply, which the caller decodes with the codec (`src/upstreams/redis.rs:150-155`).
 
 Build the client. This is a doctest; it opens no socket:
 
@@ -69,7 +69,7 @@ proxima_redis::RespValue::from_frame(&got_frame)
     .map(str::to_string)
 ```
 
-Source: `client` (`src/upstreams/redis.rs:170-199`); `crate::Client` is how the test spells `proxima::Client`. Run: `REDIS_REAL_HOST=127.0.0.1 REDIS_REAL_PORT=6379 cargo test -p proxima-lib --lib --features redis-client redis_through_client_round_trips_real_server`, against `docker run --rm -p 6379:6379 redis:7` (`proxima-redis/examples/capture_realredis.rs:12-14`). Two traps. With `REDIS_REAL_HOST` unset the test prints a skip line and returns, and cargo counts that as a pass (`src/upstreams/redis.rs:158-165`). And the test is gated on `runtime-prime` (`src/upstreams/redis.rs:156`), which `redis-client` reaches through `http-prime` (`./Cargo.toml:689`), `http-prime-deps` (`./Cargo.toml:662`) and `runtime-prime-inbox-alloc` (`./Cargo.toml:658`).
+Source: `client` (`src/upstreams/redis.rs:170-199`); `crate::Client` is how the test spells `proxima::Client`. Run: `REDIS_REAL_HOST=127.0.0.1 REDIS_REAL_PORT=6379 cargo test -p proxima-lib --lib --features redis-client redis_through_client_round_trips_real_server`, against `docker run --rm -p 6379:6379 redis:7` (`proxima-redis/examples/capture_realredis.rs:12-14`). Two traps. With `REDIS_REAL_HOST` unset the test prints a skip line and returns, and cargo counts that as a pass (`src/upstreams/redis.rs:159-165`). And the test is gated on `runtime-prime` (`src/upstreams/redis.rs:156`), which `redis-client` reaches through `http-prime` (`./Cargo.toml:690`), `http-prime-deps` (`./Cargo.toml:663`) and `runtime-prime-inbox-alloc` (`./Cargo.toml:659`).
 
 The protocol crate's own API sits one level down. `RedisClientUpstream` (`proxima-redis/src/client/pipe.rs:36`) takes a transport and a `RedisClientConfig` directly, with no registry and no DSN:
 
@@ -109,7 +109,7 @@ Named part of the job: decode the reply value the client reads back. Encoding th
 What proxima adds or lacks for this job:
 
 - Adds: the call is protocol-neutral. Only the DSN method and the body convention change per protocol; redis's is verb in the method and NUL-delimited arguments in the payload (`proxima-redis/src/client/pipe.rs:1-9`).
-- Adds: Valkey needs no second client; `.valkey(dsn)` lowers to `.redis(dsn)` (`src/client/protocol.rs:248-249`).
+- Adds: Valkey needs no second client; `.valkey(dsn)` lowers to `.redis(dsn)` (`src/client/protocol.rs:253-254`).
 - Lacks: typed command methods. There is no `set(key, value)`; a command is a verb string plus a NUL-joined body, and decoding the reply is the caller's job, as the block above shows.
 
 ### Subscribe to a channel
@@ -184,7 +184,7 @@ let server = Listener::builder()
     .await?;
 ```
 
-Source: `handler` (`examples/redis_server.rs:147`) and `Listener` (`examples/redis_server.rs:155-160`). Run: `cargo run -p proxima-lib --example redis_server --features redis-listener`; the file header (`examples/redis_server.rs:18`) and the manifest (`./Cargo.toml:1977-1978`) agree. The example drives the server with raw tokio sockets and hand-written RESP, not with `Client`.
+Source: `handler` (`examples/redis_server.rs:147`) and `Listener` (`examples/redis_server.rs:155-160`). Run: `cargo run -p proxima-lib --example redis_server --features redis-listener`; the file header (`examples/redis_server.rs:18`) and the manifest (`./Cargo.toml:1984-1985`) agree. The example drives the server with raw tokio sockets and hand-written RESP, not with `Client`.
 
 Microbench:
 
