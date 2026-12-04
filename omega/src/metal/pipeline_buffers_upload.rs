@@ -181,8 +181,9 @@ impl DispatchType {
 /// [`pipeline_for`]/[`pipeline_for_kernel`]'s own creation record for a
 /// compiled pipeline -- the identity a dispatch-site capture must reuse on
 /// a cache HIT instead of recomputing `msl_sha256` from a different string.
-/// See [`super::device_buffers_arena_plan::PIPELINE_CAPTURE`]'s own doc for
-/// why this is keyed by pointer, not by [`PIPELINE_CACHE`]'s string key.
+/// Records live on the [`MetalDevice`], keyed by the compiled pipeline's
+/// object pointer rather than the string key: a dispatch site holds only the
+/// `Retained` pipeline, never a recomputed cache key.
 #[cfg(feature = "instrument")]
 #[derive(Debug, Clone)]
 pub(super) struct PipelineCaptureRecord {
@@ -268,22 +269,21 @@ fn capture_pipeline_source(kernel: &Kernel, cache_key: &str, math_mode: MathMode
 
 #[cfg(feature = "instrument")]
 fn register_pipeline_capture(
+    shared: &MetalDevice,
     pipeline: &Retained<ProtocolObject<dyn MTLComputePipelineState>>,
     cache_key: &str,
     entry: &str,
     msl_sha256: String,
 ) {
     let pointer = Retained::as_ptr(pipeline) as usize;
-    super::device_buffers_arena_plan::PIPELINE_CAPTURE.with(|capture| {
-        capture.borrow_mut().insert(
-            pointer,
-            PipelineCaptureRecord {
-                cache_key: cache_key.to_string(),
-                entry: entry.to_string(),
-                msl_sha256,
-            },
-        );
-    });
+    shared.register_capture(
+        pointer,
+        PipelineCaptureRecord {
+            cache_key: cache_key.to_string(),
+            entry: entry.to_string(),
+            msl_sha256,
+        },
+    );
 }
 
 /// `PROXIMA_PIPELINE_KEY_AUDIT=1`: `pipeline_for` re-emits `bound`'s own
@@ -301,10 +301,10 @@ fn pipeline_key_audit_enabled() -> bool {
 
 /// Re-emits `bound`'s kernel and compares its sha256 against the
 /// [`PipelineCaptureRecord`] this pipeline's pointer was registered under at
-/// compile time. `Ok(())` when the audit is off, when no record exists for
-/// this pointer (a pipeline built through [`pipeline_for_kernel`]'s own path
-/// rather than this function's `emit`-driven one), or when the two hashes
-/// agree.
+/// compile time on the device, whichever thread compiled it. `Ok(())` when
+/// the audit is off or the two hashes agree; a hit with no record is
+/// [`MetalError::PipelineKeyAuditMissingRecord`], since every compiled
+/// pipeline is registered before it is published.
 #[cfg(feature = "instrument")]
 fn audit_pipeline_key_on_hit(
     pipeline: &Retained<ProtocolObject<dyn MTLComputePipelineState>>,
@@ -318,15 +318,12 @@ fn audit_pipeline_key_on_hit(
     if !pipeline_key_audit_enabled() {
         return Ok(());
     }
-    let recorded = super::device_buffers_arena_plan::PIPELINE_CAPTURE.with(|capture| {
-        capture
-            .borrow()
-            .get(&(Retained::as_ptr(pipeline) as usize))
-            .cloned()
-    });
-    let Some(recorded) = recorded else {
-        return Ok(());
-    };
+    let shared = MetalDevice::current()?;
+    let recorded = shared
+        .capture_record(Retained::as_ptr(pipeline) as usize)
+        .ok_or_else(|| MetalError::PipelineKeyAuditMissingRecord {
+            cache_key: cache_key.to_string(),
+        })?;
     let kernel = crate::msl::emit_inner_with_mma_selection_and_layout(
         bound,
         numeric_policy,
@@ -336,11 +333,9 @@ fn audit_pipeline_key_on_hit(
         dense_mma_input_layout,
     )?;
     let recomputed_sha256 = sha256_hex(kernel.source.as_bytes());
-    super::device_buffers_arena_plan::PIPELINE_KEY_AUDIT_AUDITED
-        .with(|counter| counter.set(counter.get() + 1));
+    shared.tally_audited();
     if recorded.msl_sha256 != recomputed_sha256 {
-        super::device_buffers_arena_plan::PIPELINE_KEY_AUDIT_MISMATCHED
-            .with(|counter| counter.set(counter.get() + 1));
+        shared.tally_mismatched();
         return Err(MetalError::PipelineKeyAuditMismatch {
             cache_key: cache_key.to_string(),
             recorded_sha256: recorded.msl_sha256,
@@ -531,7 +526,13 @@ pub(super) fn pipeline_for(
     {
         counter!(PIPELINE_MISSES, 1);
         counter!(PIPELINE_COMPILE_TICKS, elapsed_ticks(compile_started));
-        register_pipeline_capture(&pipeline, cache_key, &kernel.entry, captured_sha256);
+        register_pipeline_capture(
+            &shared,
+            &pipeline,
+            cache_key,
+            &kernel.entry,
+            captured_sha256,
+        );
         debug!(
             entry = %kernel.entry,
             cache_key = %cache_key,
@@ -566,7 +567,13 @@ pub(super) fn pipeline_for_kernel(
     let captured_sha256 = capture_pipeline_source(kernel, cache_key, math_mode);
     let pipeline = compile_pipeline(device, kernel, math_mode)?;
     #[cfg(feature = "instrument")]
-    register_pipeline_capture(&pipeline, cache_key, &kernel.entry, captured_sha256);
+    register_pipeline_capture(
+        &shared,
+        &pipeline,
+        cache_key,
+        &kernel.entry,
+        captured_sha256,
+    );
     Ok(shared.insert_pipeline(cache_key, pipeline))
 }
 

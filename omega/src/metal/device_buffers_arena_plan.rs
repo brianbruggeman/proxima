@@ -508,6 +508,12 @@ pub enum MetalError {
         recorded_sha256: String,
         recomputed_sha256: String,
     },
+    /// a pipeline cache hit under `PROXIMA_PIPELINE_KEY_AUDIT=1` found no
+    /// creation record on the device; every compiled pipeline is registered
+    /// before it is published, so a missing record is a bug, not a skip.
+    #[cfg(feature = "instrument")]
+    #[error("pipeline key audit: cache_key {cache_key:?} hit a pipeline with no creation record")]
+    PipelineKeyAuditMissingRecord { cache_key: String },
 }
 
 /// The plan-time description of one expert payload in an
@@ -563,30 +569,6 @@ pub(super) type DeviceAndQueue = (
 );
 
 thread_local! {
-    /// `pipeline_for`/`pipeline_for_kernel`'s own creation record, keyed by
-    /// the compiled pipeline's object pointer (`Retained::as_ptr`) rather
-    /// than `PIPELINE_CACHE`'s string key -- a dispatch site holds only the
-    /// `Retained` pipeline itself (via `ResolvedStep::pipeline` on the
-    /// plan-cache-hit fast path, which never recomputes a cache key), so
-    /// pointer identity is the one thing every caller of a compiled pipeline
-    /// can produce to recover its original creation record without
-    /// recomputing the MSL source hash from a different string.
-    #[cfg(feature = "instrument")]
-    pub(super) static PIPELINE_CAPTURE: RefCell<BTreeMap<usize, PipelineCaptureRecord>> =
-        const { RefCell::new(BTreeMap::new()) };
-
-    /// `PROXIMA_PIPELINE_KEY_AUDIT=1`'s own tally: every
-    /// [`MetalDevice`] pipeline cache hit `pipeline_for` re-emits and sha256-compares increments the first
-    /// counter; a disagreement (see [`MetalError::PipelineKeyAuditMismatch`])
-    /// increments the second. Thread-local because the audit tallies
-    /// the calling thread's own hits.
-    #[cfg(feature = "instrument")]
-    pub(super) static PIPELINE_KEY_AUDIT_AUDITED: core::cell::Cell<u64> =
-        const { core::cell::Cell::new(0) };
-    #[cfg(feature = "instrument")]
-    pub(super) static PIPELINE_KEY_AUDIT_MISMATCHED: core::cell::Cell<u64> =
-        const { core::cell::Cell::new(0) };
-
     /// Staged HOBBIT payloads persist across token steps on this Metal
     /// execution thread. Segment programs intentionally reuse local `NodeId`s
     /// across layers, so the plan address is part of the key; otherwise one
@@ -655,15 +637,13 @@ pub fn pipeline_cache_len() -> usize {
 }
 
 /// `PROXIMA_PIPELINE_KEY_AUDIT=1`'s own tally, `(audited, mismatched)` --
-/// see [`PIPELINE_KEY_AUDIT_AUDITED`]/[`PIPELINE_KEY_AUDIT_MISMATCHED`]'s own
-/// doc. `(0, 0)` when the audit never ran on this thread.
+/// every [`MetalDevice`] cache hit `pipeline_for` re-emitted and sha256-compared
+/// counts as audited, each disagreement as mismatched; the tallies live on the
+/// device, so they cover every thread. `(0, 0)` when the audit never ran.
 #[cfg(feature = "instrument")]
 #[must_use]
 pub fn pipeline_key_audit_counts() -> (u64, u64) {
-    (
-        PIPELINE_KEY_AUDIT_AUDITED.with(core::cell::Cell::get),
-        PIPELINE_KEY_AUDIT_MISMATCHED.with(core::cell::Cell::get),
-    )
+    MetalDevice::current().map_or((0, 0), |device| device.audit_counts())
 }
 
 /// The decode loop's own per-step counter (`_step` in

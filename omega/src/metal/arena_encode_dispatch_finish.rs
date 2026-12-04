@@ -1425,7 +1425,7 @@ pub(super) fn resolve_steps(
 /// per matched `bound.node`, right before the sole `dispatchThreads` call
 /// site (`resident_nocopy_cache::dispatch`) actually submits it -- the
 /// production launch record: cache key, entry name and MSL sha256 (recovered
-/// from [`pipeline_buffers_upload::PIPELINE_CAPTURE`] by the compiled
+/// from the [`MetalDevice`]'s capture records by the compiled
 /// pipeline's own pointer, so a plan-cache HIT still reports the ORIGINAL
 /// creation record rather than nothing), the actual grid/threadgroup this op
 /// dispatches, and every bound buffer's identity/offset/length. Reads two
@@ -1527,12 +1527,9 @@ fn capture_dispatch(
         dtype = ?bound.dtype,
         "bound_op"
     );
-    let record = PIPELINE_CAPTURE.with(|capture| {
-        capture
-            .borrow()
-            .get(&(Retained::as_ptr(pipeline) as usize))
-            .cloned()
-    });
+    let record = MetalDevice::current()
+        .ok()
+        .and_then(|device| device.capture_record(Retained::as_ptr(pipeline) as usize));
     let (cache_key, entry, msl_sha256) = match &record {
         Some(record) => (
             record.cache_key.clone(),

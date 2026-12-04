@@ -18,6 +18,8 @@ use alloc::collections::BTreeMap;
 use alloc::string::String;
 use alloc::sync::Arc;
 use core::cell::RefCell;
+#[cfg(feature = "instrument")]
+use core::sync::atomic::{AtomicU64, Ordering};
 use std::sync::OnceLock;
 
 use arc_swap::ArcSwap;
@@ -26,9 +28,14 @@ use objc2::runtime::ProtocolObject;
 use objc2_metal::{MTLComputePipelineState, MTLCreateSystemDefaultDevice, MTLDevice};
 
 use super::MetalError;
+#[cfg(feature = "instrument")]
+use super::pipeline_buffers_upload::PipelineCaptureRecord;
 use crate::msl::Kernel;
 
 type PipelineMap = BTreeMap<String, Retained<ProtocolObject<dyn MTLComputePipelineState>>>;
+
+#[cfg(feature = "instrument")]
+type CaptureMap = BTreeMap<usize, PipelineCaptureRecord>;
 
 thread_local! {
     /// The active context's device, swapped in by `MetalContext::activate`.
@@ -41,6 +48,15 @@ static SYSTEM_DEFAULT: OnceLock<MetalDevice> = OnceLock::new();
 struct DeviceShared {
     device: Retained<ProtocolObject<dyn MTLDevice>>,
     pipelines: ArcSwap<PipelineMap>,
+    /// creation record per compiled pipeline, keyed by object pointer, published
+    /// with `rcu` like `pipelines` so every thread's hit finds the record of the
+    /// thread that compiled it.
+    #[cfg(feature = "instrument")]
+    captures: ArcSwap<CaptureMap>,
+    #[cfg(feature = "instrument")]
+    audited: AtomicU64,
+    #[cfg(feature = "instrument")]
+    mismatched: AtomicU64,
     mixed_kernels: ArcSwap<BTreeMap<String, Kernel>>,
 }
 
@@ -55,6 +71,12 @@ impl MetalDevice {
         Self(Arc::new(DeviceShared {
             device,
             pipelines: ArcSwap::from_pointee(PipelineMap::new()),
+            #[cfg(feature = "instrument")]
+            captures: ArcSwap::from_pointee(CaptureMap::new()),
+            #[cfg(feature = "instrument")]
+            audited: AtomicU64::new(0),
+            #[cfg(feature = "instrument")]
+            mismatched: AtomicU64::new(0),
             mixed_kernels: ArcSwap::from_pointee(BTreeMap::new()),
         }))
     }
@@ -113,6 +135,43 @@ impl MetalDevice {
             next
         });
         self.pipeline(key).unwrap_or(pipeline)
+    }
+
+    /// Records how `pipeline` was compiled, before it is published, so a hit
+    /// from any thread finds the record of the thread that compiled it.
+    #[cfg(feature = "instrument")]
+    pub(super) fn register_capture(&self, pointer: usize, record: PipelineCaptureRecord) {
+        self.0.captures.rcu(|current| {
+            let mut next = CaptureMap::clone(current);
+            next.insert(pointer, record.clone());
+            next
+        });
+    }
+
+    #[cfg(feature = "instrument")]
+    #[must_use]
+    pub(super) fn capture_record(&self, pointer: usize) -> Option<PipelineCaptureRecord> {
+        self.0.captures.load().get(&pointer).cloned()
+    }
+
+    #[cfg(feature = "instrument")]
+    pub(super) fn tally_audited(&self) {
+        self.0.audited.fetch_add(1, Ordering::Relaxed);
+    }
+
+    #[cfg(feature = "instrument")]
+    pub(super) fn tally_mismatched(&self) {
+        self.0.mismatched.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// `(audited, mismatched)` across every thread that hit this device's cache.
+    #[cfg(feature = "instrument")]
+    #[must_use]
+    pub(super) fn audit_counts(&self) -> (u64, u64) {
+        (
+            self.0.audited.load(Ordering::Relaxed),
+            self.0.mismatched.load(Ordering::Relaxed),
+        )
     }
 
     /// A lock-free lookup of the mixed-expert kernel rendered under `key`.
