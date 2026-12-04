@@ -3113,6 +3113,44 @@ pub fn execute_plan_named_cuda_op_timed(
     }
 }
 
+/// Times each op of a plan on the GPU driver that planned it: `execute_plan_named_metal_op_timed`
+/// for a [`Plan::Metal`], `execute_plan_named_cuda_op_timed` for a [`Plan::Cuda`], and the one
+/// [`crate::OpGpuTiming`] record either returns. A caller that benches a plan built through
+/// [`plan_named`] with no driver override names no backend: the platform's default driver
+/// ([`GpuDriver::for_target`]) decided it. Diagnostic only; serving never calls it.
+///
+/// `resident_names` marks caller-owned weights resident on either driver before the launches.
+///
+/// # Errors
+/// Propagates the driver's execution and timing failures; reports a plan of any other driver as
+/// [`BackendError::NotImplemented`].
+#[cfg(feature = "instrument")]
+pub fn execute_plan_named_op_timed(
+    plan: &mut Plan,
+    _named: &[(&str, QuantizedBlock<'_>)],
+    _resident_names: Option<&BTreeSet<&str>>,
+) -> Result<(Evaluated, Vec<crate::OpGpuTiming>), BackendError> {
+    match plan {
+        #[cfg(all(feature = "metal", target_os = "macos"))]
+        Plan::Metal(metal_plan) => {
+            if let Some(names) = _resident_names {
+                metal_plan.mark_resident(names);
+            }
+            Ok(metal::execute_plan_named_op_timed(metal_plan, _named, None)?)
+        }
+        #[cfg(feature = "cuda-driver")]
+        Plan::Cuda(cuda_plan) => Ok(cuda_plan
+            .execute_named_op_timed(_named, _resident_names)
+            .map_err(map_cuda_configuration_error)?),
+        #[cfg(feature = "cpu")]
+        Plan::Cpu(_) => Err(BackendError::NotImplemented { backend: "cpu" }),
+        #[cfg(feature = "wgpu-backend")]
+        Plan::Wgpu(_) => Err(BackendError::NotImplemented { backend: "wgpu" }),
+        #[cfg(feature = "cuda-driver")]
+        Plan::Rocm(_) => Err(BackendError::NotImplemented { backend: "hip" }),
+    }
+}
+
 /// Keeps the listed `(state input, state output)` pairs on the device across
 /// [`execute_plan_named_with_resident_names`] calls of a [`Plan::Cuda`]. Returns
 /// whether the plan carries them; every other backend returns `false`.
