@@ -384,8 +384,8 @@ Prerequisites, all outside this repo:
 
 Features: `kv_scoreboard` requires `std` (`proxima-model-interop/Cargo.toml:569-570`).
 The proxima child is `decode_gbps_baseline`, required-features `std`
-(`proxima-model-interop/Cargo.toml:560-561`), plus the backend feature `metal` or `cuda`
-(`kv_scoreboard.rs:67-70`); `bench_local` (`std`, `proxima-model-interop/Cargo.toml:460-461`) is the
+(`proxima-model-interop/Cargo.toml:557-558`), plus the backend feature `metal` or `cuda`
+(`kv_scoreboard.rs:67-70`); `bench_local` (`std`, `proxima-model-interop/Cargo.toml:457-458`) is the
 CPU child. Build, with no model loaded:
 
 ```sh
