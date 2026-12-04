@@ -643,13 +643,11 @@ fn unknown_field_numbers_are_skipped_gracefully() {
 #[ignore = "depends on a real .onnx checkout outside this repo"]
 fn parses_a_real_onnx_file_if_one_is_present() {
     let Some(candidate) = std::env::var_os("PROXIMA_MNIST_ONNX") else {
-        eprintln!("PROXIMA_MNIST_ONNX is not set, skipping");
-        return;
+        panic!("PROXIMA_MNIST_ONNX is not set: export it as the path to mnist.onnx");
     };
     let candidate = std::path::Path::new(&candidate);
     if !candidate.exists() {
-        eprintln!("no real .onnx found at {candidate:?}, skipping");
-        return;
+        panic!("no real .onnx found at {candidate:?}; set PROXIMA_MNIST_ONNX");
     }
     let bytes = std::fs::read(candidate).expect("read real onnx file");
     let model = parse_complete(&bytes).expect("parse real onnx file");

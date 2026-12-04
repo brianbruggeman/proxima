@@ -874,10 +874,10 @@ fn checked_indices(len: usize) -> impl Iterator<Item = usize> {
 /// absent, measure the loss break, fine-tune the surviving graph, and
 /// check whether greedy sampling still reproduces the corpus.
 #[proxima::test]
+#[ignore = "needs PROXIMA_SMOLLM2_DIR: a host checkpoint file; run with --run-ignored only"]
 async fn pruned_ffn_bands_degrade_loss_then_recover_with_fine_tuning() {
     if !checkpoint_present() {
-        eprintln!("skipping: no host-local SmolLM2 tokenizer.json fixture under $PROXIMA_SMOLLM2_DIR (unset or missing)");
-        return;
+        panic!("no host-local SmolLM2 tokenizer.json fixture under $PROXIMA_SMOLLM2_DIR (unset or missing)");
     }
     let vocab = real_vocab();
     let corpus = tokenize_corpus(&vocab);

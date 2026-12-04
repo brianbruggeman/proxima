@@ -747,10 +747,10 @@ fn combine_table_gradient(
 /// (embedding, attention projections, FFN, tied LM head folded back into
 /// the embedding) against central difference over the real loss.
 #[proxima::test]
+#[ignore = "needs PROXIMA_SMOLLM2_DIR: a host checkpoint file; run with --run-ignored only"]
 async fn whole_model_gradient_check_matches_central_difference_on_every_tensor() {
     if !checkpoint_present() {
-        eprintln!("skipping: no host-local SmolLM2 tokenizer.json fixture under $PROXIMA_SMOLLM2_DIR (unset or missing)");
-        return;
+        panic!("no host-local SmolLM2 tokenizer.json fixture under $PROXIMA_SMOLLM2_DIR (unset or missing)");
     }
     let vocab = real_vocab();
     let corpus = tokenize_corpus(&vocab);
@@ -1055,10 +1055,10 @@ fn append_adam(
 /// pass criterion below is deliberately a near-zero floor, not merely "it
 /// decreased".
 #[proxima::test]
+#[ignore = "needs PROXIMA_SMOLLM2_DIR: a host checkpoint file; run with --run-ignored only"]
 async fn adam_training_overfits_the_real_corpus_toward_near_zero_loss() {
     if !checkpoint_present() {
-        eprintln!("skipping: no host-local SmolLM2 tokenizer.json fixture under $PROXIMA_SMOLLM2_DIR (unset or missing)");
-        return;
+        panic!("no host-local SmolLM2 tokenizer.json fixture under $PROXIMA_SMOLLM2_DIR (unset or missing)");
     }
     let vocab = real_vocab();
     let corpus = tokenize_corpus(&vocab);

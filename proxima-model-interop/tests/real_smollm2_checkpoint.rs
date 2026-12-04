@@ -3,8 +3,8 @@
 //! run end to end through the crate's public `Pipe` surface -- the first
 //! time this crate's safetensors/HF path (`ceeb75b`/`ae74f42`/`c30b8a5`) has
 //! ever been driven against a real HuggingFace checkpoint rather than a
-//! synthetic fixture. `#[ignore]`d, and returns success with a "skipping" line
-//! when the host-local download is absent (unlike `bind.rs::real_openchat_file`,
+//! synthetic fixture. `#[ignore]`d, and panics naming `PROXIMA_SMOLLM2_DIR`
+//! when the host-local download is absent (like `bind.rs::real_openchat_file`,
 //! which fails loudly via `require_fixture`).
 //!
 //! This checkpoint ships `tie_word_embeddings: true` (its real
@@ -177,8 +177,7 @@ fn load_real_model(file_bytes: &[u8]) -> LoadedModel<'_> {
 #[ignore = "depends on a host-local SmolLM2-135M-Instruct safetensors download outside this repo"]
 fn runs_one_real_forward_pass_and_greedy_picks_a_real_token() {
     if !checkpoint_present() {
-        eprintln!("skipping: no host-local smollm2 safetensors checkpoint: set PROXIMA_SMOLLM2_DIR to its directory");
-        return;
+        panic!("no host-local smollm2 safetensors checkpoint: set PROXIMA_SMOLLM2_DIR to its directory");
     }
     let file_bytes = std::fs::read(alloc_format(&model_dir(), "model.safetensors"))
         .expect("read real model.safetensors");
@@ -207,8 +206,7 @@ fn runs_one_real_forward_pass_and_greedy_picks_a_real_token() {
 #[ignore = "depends on a host-local SmolLM2-135M-Instruct safetensors download outside this repo"]
 fn greedy_decode_is_deterministic_across_two_independent_loads() {
     if !checkpoint_present() {
-        eprintln!("skipping: no host-local smollm2 safetensors checkpoint: set PROXIMA_SMOLLM2_DIR to its directory");
-        return;
+        panic!("no host-local smollm2 safetensors checkpoint: set PROXIMA_SMOLLM2_DIR to its directory");
     }
     let file_bytes = std::fs::read(alloc_format(&model_dir(), "model.safetensors"))
         .expect("read real model.safetensors");
@@ -251,8 +249,7 @@ fn greedy_decode_is_deterministic_across_two_independent_loads() {
 #[ignore = "depends on a host-local SmolLM2-135M-Instruct safetensors download outside this repo"]
 fn one_shot_prefill_after_the_matches_the_cached_decode_step_and_the_real_oracle() {
     if !checkpoint_present() {
-        eprintln!("skipping: no host-local smollm2 safetensors checkpoint: set PROXIMA_SMOLLM2_DIR to its directory");
-        return;
+        panic!("no host-local smollm2 safetensors checkpoint: set PROXIMA_SMOLLM2_DIR to its directory");
     }
     let file_bytes = std::fs::read(alloc_format(&model_dir(), "model.safetensors"))
         .expect("read real model.safetensors");

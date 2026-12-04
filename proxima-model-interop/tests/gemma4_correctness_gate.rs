@@ -142,8 +142,7 @@ async fn gemma4_e2b_answers_all_four_correctness_checks_greedy_at_serving_defaul
 fn run_gate(key_quant: NumericFormat, value_quant: NumericFormat) {
     println!("kv_cache_key_quant={key_quant:?} kv_cache_value_quant={value_quant:?}");
     let Ok(file) = File::open(real_gemma4_e2b_gguf_path()) else {
-        eprintln!("skipping: real gemma4-E2B blob not found: set PROXIMA_GEMMA4_E2B_GGUF to its path");
-        return;
+        panic!("real gemma4-E2B blob not found: set PROXIMA_GEMMA4_E2B_GGUF to its path");
     };
     // SAFETY: the checkpoint file is not written or truncated by any other
     // process for the duration of this read-only mapping.

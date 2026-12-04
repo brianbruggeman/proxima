@@ -1002,20 +1002,15 @@ mod tests {
         #[ignore = "depends on a host-local real gguf checkpoint and an out-of-band oracle dump"]
         fn q3_k_real_dequantize_matches_llama_cpp_gguf_py_oracle() {
             let Ok(gguf_path) = std::env::var("PROXIMA_Q3K_GGUF") else {
-                eprintln!("skipping: PROXIMA_Q3K_GGUF not set");
-                return;
+                panic!("PROXIMA_Q3K_GGUF is not set");
             };
             let Ok(oracle_path) = std::env::var("PROXIMA_Q3K_ORACLE") else {
-                eprintln!("skipping: PROXIMA_Q3K_ORACLE not set");
-                return;
+                panic!("PROXIMA_Q3K_ORACLE is not set");
             };
             let gguf_path = Path::new(&gguf_path);
             let oracle_path = Path::new(&oracle_path);
             if !gguf_path.exists() || !oracle_path.exists() {
-                eprintln!(
-                    "skipping: gguf ({gguf_path:?}) or oracle ({oracle_path:?}) missing on this host"
-                );
-                return;
+                panic!("gguf ({gguf_path:?}) or oracle ({oracle_path:?}) missing: set PROXIMA_Q3K_GGUF and PROXIMA_Q3K_ORACLE");
             }
 
             let mut file = std::fs::File::open(gguf_path).expect("open real gguf checkpoint");

@@ -371,8 +371,7 @@ fn evaluate_accuracy(
 #[test]
 fn trained_mlp_survives_a_save_load_round_trip_at_identical_accuracy() {
     if !checkpoint_present() {
-        eprintln!("skipping: no host-local MNIST idx dataset under $PROXIMA_MNIST_DIR (unset or missing)");
-        return;
+        panic!("no host-local MNIST idx dataset under $PROXIMA_MNIST_DIR (unset or missing)");
     }
 
     let network = build_network();

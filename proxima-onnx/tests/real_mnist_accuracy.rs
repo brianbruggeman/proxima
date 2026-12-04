@@ -115,12 +115,10 @@ fn argmax(values: &[f32]) -> usize {
 #[ignore = "depends on a real .onnx checkout and the real MNIST idx dataset outside this repo"]
 fn real_mnist_onnx_classifies_real_test_images_at_reference_accuracy() {
     if !checkpoint_present() {
-        eprintln!("skipping: no host-local mnist.onnx checkout at $PROXIMA_MNIST_ONNX (unset or missing)");
-        return;
+        panic!("no host-local mnist.onnx checkout at $PROXIMA_MNIST_ONNX (unset or missing)");
     }
     if !dataset_present() {
-        eprintln!("skipping: no host-local MNIST idx dataset under $PROXIMA_MNIST_DIR (unset or missing)");
-        return;
+        panic!("no host-local MNIST idx dataset under $PROXIMA_MNIST_DIR (unset or missing)");
     }
     // ROW 188 accelerate-gemm oracle gate (temporary -- reverted before
     // commit, see discipline.md ROW 188): `PROXIMA_ACCELERATE_GEMM=1`

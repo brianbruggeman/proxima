@@ -546,6 +546,7 @@ mod real_file {
     const SAMPLE_CAP_BYTES: usize = 2 * 1024 * 1024;
 
     #[test]
+    #[ignore = "needs PROXIMA_OPENCHAT_GGUF: a host checkpoint file; run with --run-ignored only"]
     fn dequantizes_a_real_q4_k_tensor_slice() {
         let path = openchat_path();
         let path = path.as_path();
@@ -639,6 +640,7 @@ mod real_file {
     const Q8_0_SAMPLE_CAP_BYTES: usize = 2 * 1024 * 1024;
 
     #[test]
+    #[ignore = "needs PROXIMA_Q8_0_GGUF: a host checkpoint file; run with --run-ignored only"]
     fn dequantizes_a_real_q8_0_tensor_slice() {
         let path = q8_0_path();
         let path = path.as_path();
@@ -743,6 +745,7 @@ mod real_file {
     const Q6_K_SAMPLE_CAP_BYTES: usize = 2 * 1024 * 1024;
 
     #[test]
+    #[ignore = "needs PROXIMA_Q3_K_M_GGUF: a host checkpoint file; run with --run-ignored only"]
     fn dequantizes_a_real_q6_k_tensor_slice() {
         let path = q3_k_m_path();
         let path = path.as_path();
@@ -836,6 +839,7 @@ mod real_file {
     const Q5_K_SAMPLE_CAP_BYTES: usize = 2 * 1024 * 1024;
 
     #[test]
+    #[ignore = "needs PROXIMA_Q3_K_M_GGUF: a host checkpoint file; run with --run-ignored only"]
     fn dequantizes_a_real_q5_k_tensor_slice() {
         let path = q3_k_m_path();
         let path = path.as_path();
@@ -933,6 +937,7 @@ mod real_file {
     /// bytes. Reports the type histogram and the total so a future format
     /// gap shows up as a named, counted `GgmlType`, not a silent skip.
     #[test]
+    #[ignore = "needs PROXIMA_MIXTRAL_GGUF: a host checkpoint file; run with --run-ignored only"]
     fn every_mixtral_tensor_has_a_codec_or_is_native() {
         let path = mixtral_path();
         let path = path.as_path();
@@ -1162,6 +1167,7 @@ mod real_file {
     /// (`quant::policy`'s real-file coverage tests) doesn't contaminate
     /// the "plain `Q4_K`" sample for those two roles.
     #[test]
+    #[ignore = "needs PROXIMA_MIXTRAL_GGUF: a host checkpoint file; run with --run-ignored only"]
     fn role_precision_error_vs_bytes_curve_from_real_tensors() {
         let mixtral_path = mixtral_path();
         let mixtral_path = mixtral_path.as_path();
@@ -1280,6 +1286,7 @@ mod real_file {
     /// the load-bearing check for a paired gate/up reduce over one
     /// concatenated weight buffer (zero-copy only if adjacent).
     #[test]
+    #[ignore = "needs PROXIMA_OPENCHAT_GGUF: a host checkpoint file; run with --run-ignored only"]
     fn ffn_gate_and_up_adjacency_per_layer() {
         let path = openchat_path();
         let path = path.as_path();
@@ -1347,6 +1354,7 @@ mod real_file {
     /// only tensor-range validity, not the (false, for this checkpoint)
     /// adjacency/codec claim -- see `debug!`'s own fields for the numbers.
     #[test]
+    #[ignore = "needs PROXIMA_OPENCHAT_GGUF: a host checkpoint file; run with --run-ignored only"]
     fn attn_q_k_v_adjacency_per_layer() {
         let path = openchat_path();
         let path = path.as_path();

@@ -28,8 +28,7 @@ fn checkpoint_present() -> bool {
 #[ignore = "depends on a ~5 GB host-local lfm2 gguf checkout outside this repo"]
 fn lfm2_architecture_from_metadata_matches_the_real_checkpoints_own_llama_cli_dump() {
     if !checkpoint_present() {
-        eprintln!("skipping: no host-local lfm2 gguf fixture: set PROXIMA_ARCH_LFM2_GGUF to its path");
-        return;
+        panic!("no host-local lfm2 gguf fixture: set PROXIMA_ARCH_LFM2_GGUF to its path");
     }
     let file_bytes = std::fs::read(model_path()).expect("read the real lfm2 gguf checkpoint");
     let parsed = proxima_gguf::pipe::parse_complete(&file_bytes)

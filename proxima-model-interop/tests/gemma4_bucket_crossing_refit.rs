@@ -68,8 +68,7 @@ fn resolve(
 #[proxima::test]
 async fn gemma4_bucket_crossing_is_local_to_cached_attention_and_refits_exactly() {
     let Ok(file) = File::open(real_gemma4_e2b_gguf_path()) else {
-        eprintln!("skipping: real gemma4-E2B blob not found: set PROXIMA_GEMMA4_E2B_GGUF to its path");
-        return;
+        panic!("real gemma4-E2B blob not found: set PROXIMA_GEMMA4_E2B_GGUF to its path");
     };
     // SAFETY: the checkpoint is a read-only mapping no other process writes.
     let mapping = unsafe { Mmap::map(&file) }.expect("mmap the real gemma4-E2B checkpoint");

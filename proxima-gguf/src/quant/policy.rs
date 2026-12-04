@@ -401,6 +401,7 @@ mod real_file {
     /// (224/256 = 87.5%) rather than 100%, with the exact miss count
     /// reported so the gap is visible, not hidden.
     #[test]
+    #[ignore = "needs PROXIMA_MIXTRAL_GGUF: a host checkpoint file; run with --run-ignored only"]
     fn policy_matches_real_mixtral_tensor_types_by_role() {
         let parsed = parse_metadata(
             "PROXIMA_MIXTRAL_GGUF",
@@ -465,6 +466,7 @@ mod real_file {
     /// each have a small layer-conditional minority llama.cpp bumps to
     /// `Q5_K`, reported rather than asserted at 100% for those two.
     #[test]
+    #[ignore = "needs PROXIMA_OPENCHAT_GGUF: a host checkpoint file; run with --run-ignored only"]
     fn policy_matches_real_openchat_tensor_types_by_role() {
         let parsed = parse_metadata(
             "PROXIMA_OPENCHAT_GGUF",

@@ -261,8 +261,7 @@ mod tests {
     fn probe_per_gib_range_pattern_on_the_real_qwen35moe_checkpoint() {
         let path = std::env::var("PROXIMA_QWEN35MOE_GGUF").unwrap_or_default();
         if !std::path::Path::new(&path).exists() {
-            eprintln!("skipping: no checkpoint at {path} (set PROXIMA_QWEN35MOE_GGUF)");
-            return;
+            panic!("no checkpoint at {path}: set PROXIMA_QWEN35MOE_GGUF");
         }
         let file =
             std::fs::File::open(&path).unwrap_or_else(|error| panic!("open {path}: {error}"));

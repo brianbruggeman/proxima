@@ -635,8 +635,7 @@ fn argmax(values: &[f32]) -> usize {
 #[test]
 fn real_mnist_conv_trains_and_classifies() {
     if !checkpoint_present() {
-        eprintln!("skipping: no host-local MNIST idx dataset under $PROXIMA_MNIST_DIR (unset or missing)");
-        return;
+        panic!("no host-local MNIST idx dataset under $PROXIMA_MNIST_DIR (unset or missing)");
     }
 
     let config = test_config();

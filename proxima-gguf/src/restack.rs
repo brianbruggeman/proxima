@@ -582,8 +582,8 @@ mod tests {
 
     // -- Real Mixtral-8x7B experts, not a synthetic fixture. `#[ignore]`d:
     // this 25 GB model cache is specific to this host. unlike
-    // `crate::tests::real_file`, an absent fixture returns success with a
-    // "skipping" line, so a host without the cache passes having checked nothing.
+    // `crate::tests::real_file`, an absent fixture panics naming the env var,
+    // so a host without the cache fails rather than passing having checked nothing.
     // Only the metadata/tensor-directory prefix and each of the 8 experts'
     // own `Q4_K` byte range for one layer's `ffn_gate` projection are read
     // via direct `seek`+`read` -- never the whole file.
@@ -604,8 +604,7 @@ mod tests {
             let fixture = std::env::var(FIXTURE_ENV).unwrap_or_default();
             let path = std::path::Path::new(&fixture);
             if !path.exists() {
-                eprintln!("skipping: no mixtral gguf at {fixture:?}; set {FIXTURE_ENV}");
-                return;
+                panic!("no mixtral gguf at {fixture:?}; set {FIXTURE_ENV}");
             }
 
             let mut file = std::fs::File::open(path).expect("open host-local mixtral gguf fixture");

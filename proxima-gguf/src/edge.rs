@@ -84,8 +84,7 @@ mod tests {
         let vocab = std::env::var("PROXIMA_LLAMA_BPE_VOCAB_GGUF").unwrap_or_default();
         let candidate = Path::new(&vocab);
         if !candidate.exists() {
-            eprintln!("no real .gguf found at {candidate:?}, skipping; set PROXIMA_LLAMA_BPE_VOCAB_GGUF");
-            return;
+            panic!("no real .gguf found at {candidate:?}; set PROXIMA_LLAMA_BPE_VOCAB_GGUF");
         }
         let (parsed, _bytes) = read_file(candidate).expect("parse real gguf file");
         let architecture = parsed

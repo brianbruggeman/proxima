@@ -136,12 +136,10 @@ fn load_normalized_images(path: &Path, limit: usize) -> Vec<Vec<f32>> {
 #[ignore = "depends on a real .onnx checkout and the real MNIST idx dataset outside this repo"]
 fn fused_eval_loop_allocation_count_over_100_plus_images() {
     if !checkpoint_present() {
-        eprintln!("skipping: no host-local mnist.onnx checkout at $PROXIMA_MNIST_ONNX (unset or missing)");
-        return;
+        panic!("no host-local mnist.onnx checkout at $PROXIMA_MNIST_ONNX (unset or missing)");
     }
     if !dataset_present() {
-        eprintln!("skipping: no host-local MNIST idx dataset under $PROXIMA_MNIST_DIR (unset or missing)");
-        return;
+        panic!("no host-local MNIST idx dataset under $PROXIMA_MNIST_DIR (unset or missing)");
     }
 
     let bytes = fs::read(model_path()).expect("read the real mnist.onnx checkpoint");

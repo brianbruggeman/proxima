@@ -47,8 +47,7 @@ fn checkpoint_present() -> bool {
 #[ignore = "depends on a real .onnx checkout outside this repo"]
 fn real_mnist_onnx_parses_lowers_and_evaluates_end_to_end() {
     if !checkpoint_present() {
-        eprintln!("skipping: no host-local mnist.onnx checkout at $PROXIMA_MNIST_ONNX (unset or missing)");
-        return;
+        panic!("no host-local mnist.onnx checkout at $PROXIMA_MNIST_ONNX (unset or missing)");
     }
     let bytes = std::fs::read(model_path()).expect("read the real mnist.onnx checkpoint");
     let model =

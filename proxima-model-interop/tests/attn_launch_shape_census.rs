@@ -106,8 +106,7 @@ fn write_launch_shapes(
 #[proxima::test]
 async fn attn_launch_shape_census() {
     let Ok(file) = File::open(real_gemma4_e2b_gguf_path()) else {
-        eprintln!("skipping: real gemma4-E2B blob not found: set PROXIMA_GEMMA4_E2B_GGUF to its path");
-        return;
+        panic!("real gemma4-E2B blob not found: set PROXIMA_GEMMA4_E2B_GGUF to its path");
     };
     // SAFETY: the checkpoint file is not written or truncated by any other
     // process for the duration of this read-only mapping.
@@ -190,8 +189,7 @@ const ON_CSV_DECODE_NAME: &str = "launch_shapes_on_decode.csv";
 #[proxima::test]
 async fn attn_launch_shape_census_decode_shaped() {
     let Ok(file) = File::open(real_gemma4_e2b_gguf_path()) else {
-        eprintln!("skipping: real gemma4-E2B blob not found: set PROXIMA_GEMMA4_E2B_GGUF to its path");
-        return;
+        panic!("real gemma4-E2B blob not found: set PROXIMA_GEMMA4_E2B_GGUF to its path");
     };
     // SAFETY: the checkpoint file is not written or truncated by any other
     // process for the duration of this read-only mapping.

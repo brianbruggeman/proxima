@@ -195,8 +195,7 @@ fn format_top5(logits: &[f32]) -> String {
 #[test]
 fn gemma4_e2b_tiled_gemm_defaults_vs_all_off_full_logit_vector_diff() {
     let Ok(file) = File::open(real_gemma4_e2b_gguf_path()) else {
-        eprintln!("skipping: real gemma4-E2B blob not found: set PROXIMA_GEMMA4_E2B_GGUF to its path");
-        return;
+        panic!("real gemma4-E2B blob not found: set PROXIMA_GEMMA4_E2B_GGUF to its path");
     };
     // SAFETY: the checkpoint file is not written or truncated by any other
     // process for the duration of this read-only mapping.
