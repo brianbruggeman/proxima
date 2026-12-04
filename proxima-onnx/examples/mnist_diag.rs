@@ -16,6 +16,7 @@ use std::fs;
 use std::path::Path;
 use std::time::Instant;
 
+use proxima_numeric::NumericPolicy;
 use proxima_tensor::{Keep, bind, infer, instrument};
 
 const MODEL_PATH: &str =
@@ -33,7 +34,8 @@ const MODEL_PATH: &str =
 /// this number, only for the cross-check and the path breakdown below.
 fn analytic_mac_count(program: &[proxima_tensor::Op], output: proxima_tensor::NodeId) -> u64 {
     let shapes = infer(program, &[]).expect("shape inference over the real mnist program");
-    let bound = bind::bind(program, &shapes, &[output]).expect("bind the real mnist program");
+    let bound = bind::bind(program, &shapes, &[output], NumericPolicy::bit_exact())
+        .expect("bind the real mnist program");
     bound
         .iter()
         .filter_map(|op| match &op.kind {
