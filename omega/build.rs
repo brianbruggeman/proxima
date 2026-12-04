@@ -449,6 +449,10 @@ fn emit_sizing_consts() {
     }
 
     if env::var_os("CARGO_FEATURE_METAL_TILED_GEMM").is_some() {
+        let metal_mma_operand = resolve_str(&root, "contraction", "metal_mma_operand");
+        out.push_str(&format!(
+            "pub const METAL_MMA_OPERAND: &str = {metal_mma_operand:?};\n"
+        ));
         let min_tokens = require_nonzero(
             "tiled_gemm.min_tokens",
             resolve_int(&root, "tiled_gemm", "min_tokens"),

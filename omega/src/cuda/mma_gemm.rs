@@ -132,20 +132,26 @@ fn bytes_per_element(format: &NumericFormat) -> u16 {
     format.packed_bytes() / format.packed_elements().max(1)
 }
 
+/// The format a plain float operand is split into for the tensor-core tile, read from the grant's fact.
+fn operand_codec(grant: &Executes) -> Option<Codec> {
+    grant.contraction.and_then(|limits| limits.mma_operand)
+}
+
 /// The contraction grant of the tensor-core path, shared by `mma_gemm_plan` and `crate::cuda::executes`.
 /// The grouped form rides with it: the driver launches the route prepass ahead of the grouped kernel.
-pub(super) const fn mma_contraction_grant(base: Executes) -> Executes {
-    grouped_contraction_grant(base)
+pub(super) fn mma_contraction_grant(target: Target, base: Executes) -> Executes {
+    grouped_contraction_grant(target, base)
 }
 
 /// What the grouped emitter plans against: the tiled grant plus [`Form::GroupedContraction`] at `[contraction] grouped_min_tokens`.
-pub(super) const fn grouped_contraction_grant(base: Executes) -> Executes {
+pub(super) fn grouped_contraction_grant(target: Target, base: Executes) -> Executes {
     base.with(Form::TiledContraction)
         .with(Form::PositionTiledPacked)
         .with(Form::GroupedContraction)
         .with_contraction(ContractionLimits {
             tiled_min_tokens: crate::sized::CUDA_TILED_CONTRACTION_MIN_TOKENS,
             grouped_min_tokens: crate::sized::CUDA_GROUPED_CONTRACTION_MIN_TOKENS,
+            mma_operand: target.mma_operand_codec(),
         })
 }
 
@@ -196,7 +202,7 @@ pub(super) fn mma_gemm_plan_for(
         Some((weight, codec, prequantized)) => (weight, codec, prequantized, false),
         None if form == ContractionForm::Tiled && first.is_none() && second.is_none() => {
             let weight = plain_weight_slot(resolved, output_axes)?;
-            (weight, target.mma_operand_codec()?, None, true)
+            (weight, operand_codec(grant)?, None, true)
         }
         None => return None,
     };
@@ -206,7 +212,7 @@ pub(super) fn mma_gemm_plan_for(
     if !plain_weight && !mma_admits(&codec, grant) {
         return None;
     }
-    let operand = target.mma_operand_codec();
+    let operand = operand_codec(grant);
     let staging = if plain_weight {
         Staging::Values
     } else {

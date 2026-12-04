@@ -109,6 +109,12 @@ grouped_min_tokens = 64
 # resolves through `Codec::from_name`; emitted only when the `cuda` feature is active.
 cuda_mma_operand = "float16"
 
+# the numeric format name Metal's simdgroup matrix multiply takes as the weight (A) operand.
+# lowering stages a weight through it only when the policy grants input rounding; otherwise the
+# weight stages at its decoded layout. A device fact `ContractionLimits::mma_operand` resolves
+# through `Codec::from_name`; emitted only when the `metal-tiled-gemm` feature is active.
+metal_mma_operand = "float16"
+
 # the integer layout name every runtime `Uniforms` field and 64-bit index occupies in emitted
 # card-C. A device fact `Target::word` resolves through `FloatLayout::from_name`; the host writes
 # `width / 8` bytes per field and the device struct spells a type of exactly that width. emitted

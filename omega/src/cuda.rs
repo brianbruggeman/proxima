@@ -531,8 +531,9 @@ pub(crate) fn emit_grouped_on_target(
         // CUDA grouped kernels read f32 storage. Both floating MMA components then
         // stage through half, and the split cannot recover an overflowing high part.
         let storage = device_scalar(DType::Layout(input.source()));
-        let staged = target
-            .mma_operand_codec()
+        let staged = grant
+            .contraction
+            .and_then(|limits| limits.mma_operand)
             .and_then(|codec| codec.to_dtype());
         let staging_admitted =
             matches!(staged, Some(DType::Layout(layout)) if input.accepts(layout));
@@ -4068,6 +4069,7 @@ pub fn executes(target: &Target) -> Executes {
         .with(Form::ReduceEpilogue);
     let forms = if target.card_asm {
         mma_contraction_grant(
+            *target,
             base.with(Form::CachedAttention)
                 .with(Form::WholeAttention)
                 .with_int8_dot(ActivationLimits {

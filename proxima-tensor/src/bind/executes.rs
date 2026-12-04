@@ -252,6 +252,9 @@ impl ActivationLimits {
 pub struct ContractionLimits {
     pub tiled_min_tokens: u64,
     pub grouped_min_tokens: u64,
+    /// The format the target's matrix-multiply unit takes as a weight operand; `None` when the
+    /// device states none, which keeps a weight at its decoded layout.
+    pub mma_operand: Option<NumericFormat>,
 }
 
 impl ContractionLimits {
@@ -261,6 +264,7 @@ impl ContractionLimits {
         Self {
             tiled_min_tokens,
             grouped_min_tokens: u64::MAX,
+            mma_operand: None,
         }
     }
 
@@ -277,6 +281,10 @@ impl ContractionLimits {
                 self.grouped_min_tokens
             } else {
                 other.grouped_min_tokens
+            },
+            mma_operand: match (self.mma_operand, other.mma_operand) {
+                (Some(left), Some(right)) if left.is_identity_of(&right) => Some(left),
+                _ => None,
             },
         }
     }

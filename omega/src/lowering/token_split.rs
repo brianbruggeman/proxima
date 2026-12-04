@@ -178,6 +178,7 @@ mod tests {
         Some(ContractionLimits {
             tiled_min_tokens,
             grouped_min_tokens,
+            mma_operand: None,
         })
     }
 

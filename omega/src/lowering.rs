@@ -2128,6 +2128,7 @@ pub(crate) mod tests {
                 .with_contraction(ContractionLimits {
                     tiled_min_tokens: 2,
                     grouped_min_tokens: 2,
+                    mma_operand: None,
                 });
             let ops = programs();
             let form = |name: &str| {
@@ -2244,6 +2245,7 @@ pub(crate) mod tests {
                 .with_contraction(ContractionLimits {
                     tiled_min_tokens: 2,
                     grouped_min_tokens: 2,
+                    mma_operand: None,
                 });
             let mut checked = 0;
             let mut tiled = 0;
@@ -2394,6 +2396,7 @@ pub(crate) mod tests {
                 .with_contraction(ContractionLimits {
                     tiled_min_tokens: minimum,
                     grouped_min_tokens: minimum,
+                    mma_operand: None,
                 });
             let (mut checked, mut grouped, mut tiled) = (0, 0, 0);
             for codec in Codec::every().filter(|codec| !codec.is_quantized_activation()) {
@@ -2444,6 +2447,7 @@ pub(crate) mod tests {
                 .with_contraction(ContractionLimits {
                     tiled_min_tokens: minimum,
                     grouped_min_tokens: minimum,
+                    mma_operand: None,
                 });
             let codec = Codec::every()
                 .find(|codec| !codec.is_quantized_activation())

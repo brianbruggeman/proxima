@@ -882,6 +882,7 @@ mod tests {
             .with_contraction(ContractionLimits {
                 tiled_min_tokens: min_tokens,
                 grouped_min_tokens: min_tokens,
+                mma_operand: None,
             })
     }
 
