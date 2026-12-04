@@ -1,0 +1,28 @@
+[package]
+name = "torch-arm"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "bench-only pytorch (tch / libtorch) arms for the omega-vs-pytorch page; never a dependency of proxima"
+
+# own workspace and lockfile: libtorch must not reach the root Cargo.lock
+[workspace]
+
+[lib]
+path = "src/lib.rs"
+
+[[bench]]
+name = "torch_jobs"
+harness = false
+
+[dependencies]
+bytemuck = { version = "1.25.2", features = ["extern_crate_alloc"] }
+criterion = "0.8.2"
+num-traits = "0.2.19"
+proxima-autograd = { version = "0.1.0", path = "../../proxima-autograd" }
+proxima-numeric = { version = "0.1.0", path = "../../proxima-numeric" }
+proxima-omega = { version = "0.1.0", path = "../../omega", default-features = false, features = ["std", "cpu"] }
+proxima-safetensors = { version = "0.1.0", path = "../../proxima-safetensors" }
+proxima-tensor = { version = "0.1.0", path = "../../proxima-tensor" }
+tch = "=0.27.0"
+tempfile = "3.27.0"
