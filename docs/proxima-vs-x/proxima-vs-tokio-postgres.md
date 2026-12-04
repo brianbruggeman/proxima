@@ -169,7 +169,7 @@ let server = Listener::builder()
     .await?;
 ```
 
-Source: `Listener` (`examples/pgwire_server.rs:125-132`); `NeverDispatch` is the HTTP handler that errors if reached (`examples/pgwire_server.rs:66-78`), because a pgwire listener carrying its own engine never falls back to it (`examples/pgwire_server.rs:31-36`). Run: `cargo run -p proxima-lib --example pgwire_server --features pgwire` (the header, `examples/pgwire_server.rs:8`, and the manifest entry, `./Cargo.toml:1964`, agree). The example then runs the `PgClient` block above against this listener and exits.
+Source: `Listener` (`examples/pgwire_server.rs:125-132`); `NeverDispatch` is the HTTP handler that errors if reached (`examples/pgwire_server.rs:66-78`), because a pgwire listener carrying its own engine never falls back to it (`examples/pgwire_server.rs:31-36`). Run: `cargo run -p proxima-lib --example pgwire_server --features pgwire` (the header, `examples/pgwire_server.rs:8`, and the manifest entry, `./Cargo.toml:1970`, agree). The example then runs the `PgClient` block above against this listener and exits.
 
 Microbench:
 
@@ -190,7 +190,7 @@ What proxima adds or lacks for this job:
 
 - Adds: a PostgreSQL wire server at all, as a `Listener` candidate like every other protocol.
 - Lacks: a database. The engine is whatever pipe the caller writes; this example answers `select 1` and nothing else, and returns SQLSTATE `42601` for any other statement (`examples/pgwire_server.rs:57-60`).
-- Adds: a second compiled copy of the same wiring as a test, `listener_builder_pgwire_serves_a_real_pgclient` (`tests/e2e/listener_pgwire_native.rs:82-112`). Run: `cargo test -p proxima-lib --test e2e --features pgwire,macros,http-hyper,http3-quinn-compat listener_builder_pgwire_serves_a_real_pgclient`. The `e2e` target requires `macros`, `http-hyper` and `http3-quinn-compat` (`./Cargo.toml:2084`), and the module is mounted by `tests/e2e.rs:34-35`.
+- Adds: a second compiled copy of the same wiring as a test, `listener_builder_pgwire_serves_a_real_pgclient` (`tests/e2e/listener_pgwire_native.rs:82-112`). Run: `cargo test -p proxima-lib --test e2e --features pgwire,macros,http-hyper,http3-quinn-compat listener_builder_pgwire_serves_a_real_pgclient`. The `e2e` target requires `macros`, `http-hyper` and `http3-quinn-compat` (`./Cargo.toml:2090`), and the module is mounted by `tests/e2e.rs:34-35`.
 
 ## Answer table
 

@@ -69,7 +69,7 @@ proxima_redis::RespValue::from_frame(&got_frame)
     .map(str::to_string)
 ```
 
-Source: `client` (`src/upstreams/redis.rs:170-199`); `crate::Client` is how the test spells `proxima::Client`. Run: `REDIS_REAL_HOST=127.0.0.1 REDIS_REAL_PORT=6379 cargo test -p proxima-lib --lib --features redis-client redis_through_client_round_trips_real_server`, against `docker run --rm -p 6379:6379 redis:7` (`proxima-redis/examples/capture_realredis.rs:12-14`). Two traps. With `REDIS_REAL_HOST` unset the test prints a skip line and returns, and cargo counts that as a pass (`src/upstreams/redis.rs:158-165`). And the test is gated on `runtime-prime` (`src/upstreams/redis.rs:156`), which `redis-client` reaches through `http-prime` (`./Cargo.toml:688`), `http-prime-deps` (`./Cargo.toml:661`) and `runtime-prime-inbox-alloc` (`./Cargo.toml:657`).
+Source: `client` (`src/upstreams/redis.rs:170-199`); `crate::Client` is how the test spells `proxima::Client`. Run: `REDIS_REAL_HOST=127.0.0.1 REDIS_REAL_PORT=6379 cargo test -p proxima-lib --lib --features redis-client redis_through_client_round_trips_real_server`, against `docker run --rm -p 6379:6379 redis:7` (`proxima-redis/examples/capture_realredis.rs:12-14`). Two traps. With `REDIS_REAL_HOST` unset the test prints a skip line and returns, and cargo counts that as a pass (`src/upstreams/redis.rs:158-165`). And the test is gated on `runtime-prime` (`src/upstreams/redis.rs:156`), which `redis-client` reaches through `http-prime` (`./Cargo.toml:689`), `http-prime-deps` (`./Cargo.toml:662`) and `runtime-prime-inbox-alloc` (`./Cargo.toml:658`).
 
 The protocol crate's own API sits one level down. `RedisClientUpstream` (`proxima-redis/src/client/pipe.rs:36`) takes a transport and a `RedisClientConfig` directly, with no registry and no DSN:
 
@@ -184,7 +184,7 @@ let server = Listener::builder()
     .await?;
 ```
 
-Source: `handler` (`examples/redis_server.rs:147`) and `Listener` (`examples/redis_server.rs:155-160`). Run: `cargo run -p proxima-lib --example redis_server --features redis-listener`; the file header (`examples/redis_server.rs:18`) and the manifest (`./Cargo.toml:1971-1972`) agree. The example drives the server with raw tokio sockets and hand-written RESP, not with `Client`.
+Source: `handler` (`examples/redis_server.rs:147`) and `Listener` (`examples/redis_server.rs:155-160`). Run: `cargo run -p proxima-lib --example redis_server --features redis-listener`; the file header (`examples/redis_server.rs:18`) and the manifest (`./Cargo.toml:1977-1978`) agree. The example drives the server with raw tokio sockets and hand-written RESP, not with `Client`.
 
 Microbench:
 

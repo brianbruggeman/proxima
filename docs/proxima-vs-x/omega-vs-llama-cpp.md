@@ -68,7 +68,7 @@ let outcome =
     model.generate_streaming(&generation_prompt, max_tokens, config, &mut on_token);
 ```
 
-Source: `generate_streaming` (`examples/gguf_generate.rs:808-809`). Run: `cargo run -p proxima-lib --example gguf_generate -- <gguf-path> <prompt> <max-tokens> cpu` (package `./Cargo.toml:279`; no `required-features`, `./Cargo.toml:2023-2025`; arguments `examples/gguf_generate.rs:31-32`). It needs a GGUF file that is not in this repo.
+Source: `generate_streaming` (`examples/gguf_generate.rs:808-809`). Run: `cargo run -p proxima-lib --example gguf_generate -- <gguf-path> <prompt> <max-tokens> cpu` (package `./Cargo.toml:279`; no `required-features`, `./Cargo.toml:2029-2031`; arguments `examples/gguf_generate.rs:31-32`). It needs a GGUF file that is not in this repo.
 
 What proxima adds or lacks for this job:
 
@@ -129,7 +129,7 @@ fn render_prompt(messages: &[ChatMessage]) -> String {
 }
 ```
 
-Source: `render_prompt` (`examples/openai_serve_gguf.rs:126-133`). The example does not render the checkpoint's chat template; it only logs whether one was present (`examples/openai_serve_gguf.rs:21-28`). Run: `cargo run -p proxima-lib --example openai_serve_gguf --features http1-native,runtime-prime-executor,runtime-prime-inbox-alloc,runtime-prime-reactor,runtime-prime-bgpool -- <gguf-path> [bind-addr] [max-tokens]` (package `./Cargo.toml:279`; the five features are the example's `required-features`, `./Cargo.toml:1554-1560`; arguments `examples/openai_serve_gguf.rs:40-43`). The example's own doc header lists two more features, `serve-prime` and `macros` (`examples/openai_serve_gguf.rs:40-42`); the manifest list is the one cargo enforces. It needs a GGUF file that is not in this repo.
+Source: `render_prompt` (`examples/openai_serve_gguf.rs:126-133`). The example does not render the checkpoint's chat template; it only logs whether one was present (`examples/openai_serve_gguf.rs:21-28`). Run: `cargo run -p proxima-lib --example openai_serve_gguf --features http1-native,runtime-prime-executor,runtime-prime-inbox-alloc,runtime-prime-reactor,runtime-prime-bgpool -- <gguf-path> [bind-addr] [max-tokens]` (package `./Cargo.toml:279`; the five features are the example's `required-features`, `./Cargo.toml:1560-1566`; arguments `examples/openai_serve_gguf.rs:40-43`). The example's own doc header lists two more features, `serve-prime` and `macros` (`examples/openai_serve_gguf.rs:40-42`); the manifest list is the one cargo enforces. It needs a GGUF file that is not in this repo.
 
 Is `serve_http` the universal `Listener`? No, not the sniffing builder shown next. `PrimeServeExt::serve_http` (`src/runtime.rs:390-405`) does not call `Listener::builder()`. It builds a registry holding only `HttpListenProtocol` (`src/runtime.rs:376-380`) and runs the pipe through the lower-level spec:
 
@@ -154,7 +154,7 @@ let any_server = Listener::builder()
     .await?;
 ```
 
-Source: `Listener::builder` (`examples/any_listener.rs:123-128`). Run: `cargo run -p proxima-lib --example any_listener --features http1-native,http2,http-prime-deps` (package `./Cargo.toml:279`; features from `required-features`, `./Cargo.toml:1898`).
+Source: `Listener::builder` (`examples/any_listener.rs:123-128`). Run: `cargo run -p proxima-lib --example any_listener --features http1-native,http2,http-prime-deps` (package `./Cargo.toml:279`; features from `required-features`, `./Cargo.toml:1904`).
 
 ```rust
 let client = Client::builder()
@@ -164,7 +164,7 @@ let client = Client::builder()
 let response = client.call("GET", "/").send().await?;
 ```
 
-Source: `Client::builder` (`examples/sugar_composition.rs:75-79`). Run: `cargo run -p proxima-lib --example sugar_composition --features http1-native,tls,http3,kafka-listener,dns-listener` (`./Cargo.toml:1935`).
+Source: `Client::builder` (`examples/sugar_composition.rs:75-79`). Run: `cargo run -p proxima-lib --example sugar_composition --features http1-native,tls,http3,kafka-listener,dns-listener` (`./Cargo.toml:1941`).
 
 The handler in `any_listener` is `ConstantOk`, a `SendPipe` that returns a fixed `200` (`examples/any_listener.rs:43-58`); `ChatCompletions` in `openai_serve_gguf` is the same shape with a model behind it. No example in this tree calls the model server with `Client`.
 

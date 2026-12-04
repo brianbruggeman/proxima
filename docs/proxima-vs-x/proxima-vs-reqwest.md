@@ -54,7 +54,7 @@ assert_eq!(root_response.status(), 200);
 let root_body = root_response.text().await.expect("response text");
 ```
 
-Source: `client` (`tests/e2e/listener_client_interop.rs:83-91`). Run: `cargo test --test e2e --features "macros,http-hyper,http3-quinn-compat" listener_builder_serves_what_client_builder_dials` (`./Cargo.toml:2084`).
+Source: `client` (`tests/e2e/listener_client_interop.rs:83-91`). Run: `cargo test --test e2e --features "macros,http-hyper,http3-quinn-compat" listener_builder_serves_what_client_builder_dials` (`./Cargo.toml:2090`).
 
 Microbench:
 
@@ -161,14 +161,14 @@ let configured = Client::from_value(serde_json::json!({
 .expect("client config file shape");
 ```
 
-Source: `config` (`src/client/handle.rs:1644-1654`) and `configured` (`src/client/handle.rs:1661-1668`). Run: `cargo test --lib tls_client_settings_are_carried_by_the_universal_client_spec` (gated on `http-prime-deps`, `src/client/handle.rs:1641`; it is in `default`, `./Cargo.toml:553`). That test asserts the spec carries the settings; it does not dial a TLS server. The walk from `tls_client` to the verifier is `docs/tutorials/outbound-tls-roots.md`, and a misspelled custom-root path fails when the upstream is built, not on first use (same tutorial, section 2).
+Source: `config` (`src/client/handle.rs:1644-1654`) and `configured` (`src/client/handle.rs:1661-1668`). Run: `cargo test --lib tls_client_settings_are_carried_by_the_universal_client_spec` (gated on `http-prime-deps`, `src/client/handle.rs:1641`; it is in `default`, `./Cargo.toml:554`). That test asserts the spec carries the settings; it does not dial a TLS server. The walk from `tls_client` to the verifier is `docs/tutorials/outbound-tls-roots.md`, and a misspelled custom-root path fails when the upstream is built, not on first use (same tutorial, section 2).
 
 Microbench: none in the tree yet. A bench must time the first https request, handshake included, through reqwest with a custom root certificate and through proxima's `Client` with its tls settings, same server certificate.
 
 What proxima adds or lacks for these three jobs:
 
 - Adds: JSON both ways on the universal `Client`, as `RequestBuilder::json` and `Response::json` (`src/client/request.rs:68`, `src/client/response.rs:51`), plus `Response::text`, `bytes`, `into_body` and `error_for_status` (`src/client/response.rs:46,35,42,60`).- Adds: client TLS settings are one config value that round-trips between a builder call and a config file (`src/client/handle.rs:1547-1576`).
-- Cargo features: the h1 client is `http-prime-deps` (`./Cargo.toml:649`, in `default`); `tls_client` exists only under it (`src/client/handle.rs:640`); https upstreams on the hyper-backed path need `tls` (`./Cargo.toml:628`), and `http1-tls` (`proxima-http/Cargo.toml:136`) adds `hyper-rustls`. reqwest's equivalents are its `json` (`reqwest-0.13.5/Cargo.toml:143`) and `default-tls` (`reqwest-0.13.5/Cargo.toml:119`) features.
+- Cargo features: the h1 client is `http-prime-deps` (`./Cargo.toml:650`, in `default`); `tls_client` exists only under it (`src/client/handle.rs:640`); https upstreams on the hyper-backed path need `tls` (`./Cargo.toml:629`), and `http1-tls` (`proxima-http/Cargo.toml:136`) adds `hyper-rustls`. reqwest's equivalents are its `json` (`reqwest-0.13.5/Cargo.toml:143`) and `default-tls` (`reqwest-0.13.5/Cargo.toml:119`) features.
 - Lacks: the bare `reqwest::get(url)` shape and any multi-host `Client`.
 - Lacks: redirects, cookies and a blocking API; see the answer table below.
 - Lacks: `.form(..)` bodies; `RequestBuilder` offers `header`, `query`, `body`, `json`, `text` and `send` (`src/client/request.rs:51,57,63,68,79,89`).
@@ -216,7 +216,7 @@ Every "absent" grep ran case-insensitive over `<scope>` = `proxima-http/src/http
 | cookies | absent: `grep -niE 'cookie' <scope>` finds nothing | `cookies` feature (`reqwest-0.13.5/Cargo.toml:109`), `cookie_store` (`reqwest-0.13.5/src/async_impl/client.rs:1195`) |
 | TLS backend | caller supplies the transport; `proxima_tls` wrapper (`proxima-http/src/http1/client.rs:207-209`); hyper `HttpUpstream` uses `hyper-rustls` under `http1-tls` (`proxima-http/Cargo.toml:135`, `shared_http.rs:57-58`); h3 uses rustls, webpki-roots, ALPN `h3` (`http3/upstream.rs:94-101`) | `default-tls = ["rustls"]` (`reqwest-0.13.5/Cargo.toml:119`); `native-tls` selectable (`:151`) |
 | HTTP/2 | native `H2ClientUpstream`, positional config only, no file or env source (`http2/client.rs:114-118`); hyper pool carries h2 knobs (`shared_http.rs:25-56`) | default feature set (`reqwest-0.13.5/Cargo.toml:113-118`), with `http2` (`:130`); `http2_prior_knowledge` (`reqwest-0.13.5/src/async_impl/client.rs:1580`) |
-| HTTP/3 | `Http3Upstream` on quinn (`http3/upstream.rs:32`); feature `h3-upstream` (`./Cargo.toml:846`) | `http3` feature, `h3` + `h3-quinn` (`reqwest-0.13.5/Cargo.toml:136-142`); `http3_prior_knowledge` (`reqwest-0.13.5/src/async_impl/client.rs:1588`) |
+| HTTP/3 | `Http3Upstream` on quinn (`http3/upstream.rs:32`); feature `h3-upstream` (`./Cargo.toml:847`) | `http3` feature, `h3` + `h3-quinn` (`reqwest-0.13.5/Cargo.toml:136-142`); `http3_prior_knowledge` (`reqwest-0.13.5/src/async_impl/client.rs:1588`) |
 | proxies | partial: `ClientBuilder::proxy(url)` writes the `proxy` spec key (`proxy` in `src/client/transport.rs:71`, `:87`), an HTTP CONNECT tunnel dialed before the upstream (`src/client/transport.rs:58-59`, `ConnectTunneledUpstream` in `proxima-http/src/http1/prime_upstream.rs:186`). No SOCKS and no env-var proxy: `grep -niE 'socks\|http_proxy\|https_proxy\|all_proxy' <scope>` finds nothing | `Proxy::http`, `Proxy::all`, socks4/5 schemes (`reqwest-0.13.5/src/proxy.rs:30-51`, `:130`); `NO_PROXY` (`:477`); `system-proxy` is a default feature (`reqwest-0.13.5/Cargo.toml:117`) |
 | retries | h1 client replays once on a stale reused idempotent connection (`proxima-http/src/http1/client.rs:1048-1053`); general retry is the separate `Retry` pipe with a budget (`proxima-primitives/src/pipe/retry.rs:135-144`), attached by the `"retry"` spec key (`src/load.rs:1083-1086`) | `ClientBuilder::retry`, budgeted `retry::Builder` over `tower::retry::Retry` (`reqwest-0.13.5/src/async_impl/client.rs:1411`, `:1031`; `reqwest-0.13.5/src/retry.rs:1-12`) |
 | timeouts | per-request `timeout` in `HttpUpstreamConfig` (`proxima-http/src/http1/http_config.rs:50-52`), bounds connect + request + response head, not the body (`proxima-http/src/http1/client.rs:990-997`, `:1004-1008`); error is `ProximaError::Timeout` | `timeout` (`reqwest-0.13.5/src/async_impl/client.rs:1450`), `read_timeout` (`:1462`), `connect_timeout` (`:1475`); per request (`reqwest-0.13.5/src/async_impl/request.rs:294`) |
@@ -224,7 +224,7 @@ Every "absent" grep ran case-insensitive over `<scope>` = `proxima-http/src/http
 | wasm | not verified: `grep -n wasm proxima-http/Cargo.toml` finds nothing, workspace has `examples/wasm` (`./Cargo.toml:9`), no wasm32 build of the clients was run | fetch-based client on `wasm32` (`reqwest-0.13.5/src/lib.rs:180-181`, `reqwest-0.13.5/src/wasm/`) |
 | body streaming | response body `Collect` (default) or `Drain` (`http1/response_config.rs:17,20,25-29`); a streamed body returns its connection to the pool when drained (`proxima-http/src/http1/client.rs:720-722`) | `Response::bytes_stream` (`reqwest-0.13.5/src/async_impl/response.rs:351`) |
 | JSON helpers | present on the universal `Client`: `RequestBuilder::json` (`json` in `src/client/request.rs:68`) and `Response::json` (`json` in `src/client/response.rs:51`). Absent on the transport clients in `<scope>` and on `Request`: `grep -n 'fn json' proxima-primitives/src/pipe/request.rs` finds nothing | `RequestBuilder::json` (`reqwest-0.13.5/src/async_impl/request.rs:466`), `Response::json` (`reqwest-0.13.5/src/async_impl/response.rs:269`), feature `json` (`reqwest-0.13.5/Cargo.toml:143`) |
-| websocket | `WebSocketUpstream`, feature `websocket-upstream` (`./Cargo.toml:791`) | not on `Client`; `reqwest-0.13.5/src/async_impl/upgrade.rs` exposes an upgraded stream only |
+| websocket | `WebSocketUpstream`, feature `websocket-upstream` (`./Cargo.toml:792`) | not on `Client`; `reqwest-0.13.5/src/async_impl/upgrade.rs` exposes an upgraded stream only |
 | config source | `H1ClientConfig` from TOML or env via `from_config` (`proxima-http/src/http1/client.rs:406`); upstreams from JSON specs (`src/load.rs:594-620`) | Rust builder only |
 
 ## Upstream pipes the root crate registers
@@ -266,8 +266,8 @@ so the h3 parity arm is a proxy for reqwest's transport, not a reqwest run.
 | target | command | required-features |
 |---|---|---|
 | `bench_h1_client_compare` | `cargo bench -p proxima-http --bench bench_h1_client_compare --features http1,http1-stream-client` | `proxima-http/Cargo.toml:266` |
-| `bench_ws_upstream` | `cargo bench --bench bench_ws_upstream --features websocket-upstream,tokio` | `./Cargo.toml:1188` |
-| `bench_h3_upstream` | `cargo bench --bench bench_h3_upstream --features h3-upstream` | `./Cargo.toml:1195` |
+| `bench_ws_upstream` | `cargo bench --bench bench_ws_upstream --features websocket-upstream,tokio` | `./Cargo.toml:1189` |
+| `bench_h3_upstream` | `cargo bench --bench bench_h3_upstream --features h3-upstream` | `./Cargo.toml:1201` |
 
 ## Gaps
 
@@ -285,4 +285,4 @@ so the h3 parity arm is a proxy for reqwest's transport, not a reqwest run.
 | transport | any `StreamUpstream`; the client never names a socket type (`proxima-http/src/http1/client.rs:205-210`) | hyper-util connector, TLS chosen by feature (`reqwest-0.13.5/src/connect.rs`) |
 | policy | retry, rate limit, transform are separate pipes stacked by `apply_middleware_stack` (`src/load.rs:1078-1100`) | policy inside the `Client`, composed on tower layers (`reqwest-0.13.5/src/async_impl/client.rs:61-62`) |
 | status handling | 404 and 503 return `Ok`; a verdict is a composed pipe (`proxima-http/src/http1/client.rs:965-968`) | `error_for_status` is opt-in (`reqwest-0.13.5/src/async_impl/response.rs:378`) |
-| runtime | prime default, tokio opt-in (`./Cargo.toml:531-541`) | tokio (`TokioExecutor`, reqwest `reqwest-0.13.5/src/async_impl/client.rs:942`) |
+| runtime | prime default, tokio opt-in (`./Cargo.toml:532-542`) | tokio (`TokioExecutor`, reqwest `reqwest-0.13.5/src/async_impl/client.rs:942`) |

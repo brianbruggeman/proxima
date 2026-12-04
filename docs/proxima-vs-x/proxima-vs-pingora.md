@@ -20,7 +20,7 @@ Status: the Measured table below is filled from the linux run of commit 930bb0fc
 
 One job people use pingora for: a reverse proxy or gateway in front of an origin. Read this section knowing what the incumbent side cannot show: pingora-core's own docs point to `pingora-proxy` for reverse proxies (`pingora-core-0.8.1/src/lib.rs:35`), and `pingora-proxy` is not in the registry copy, so there is no pingora proxy snippet at the locked version. The only pingora code shown is the server skeleton that pingora-core's own example runs.
 
-How to read the blocks. Proxima blocks are copied from the cited lines of files compiled in this repo; leading indentation is stripped and `// ...` marks lines left out, nothing else is changed. No cargo ran for this page, so none of the commands below was run here; each is the file's documented command, or one built from the `required-features` of its `[[example]]` entry. The three examples' own docs say a bare `cargo run --example <name>`, but their `required-features` include `http1-native` (`./Cargo.toml:1995,2000,2005`), which is not in `default` (`./Cargo.toml:531-553`); the gateway tutorial gives `--features http1-native` (`docs/tutorials/build-an-api-gateway.md:6`), so that is used below.
+How to read the blocks. Proxima blocks are copied from the cited lines of files compiled in this repo; leading indentation is stripped and `// ...` marks lines left out, nothing else is changed. No cargo ran for this page, so none of the commands below was run here; each is the file's documented command, or one built from the `required-features` of its `[[example]]` entry. The three examples' own docs say a bare `cargo run --example <name>`, but their `required-features` include `http1-native` (`./Cargo.toml:2001,2006,2011`), which is not in `default` (`./Cargo.toml:532-554`); the gateway tutorial gives `--features http1-native` (`docs/tutorials/build-an-api-gateway.md:6`), so that is used below.
 
 ### A reverse proxy in front of an origin
 
@@ -76,7 +76,7 @@ proxy_app.mount("/", proxy_pipe)?;
 let proxy_listener = proxy_app.build_listener(ListenerSpec::http(proxy_bind))?;
 ```
 
-Source: `ProxyPipe` (`examples/proxy/main.rs:53-63`) and `client` (`examples/proxy/main.rs:94-103`). Run: `cargo run --example proxy --features http1-native` (`examples/proxy/main.rs:8`; `required-features` at `./Cargo.toml:1995`). The example sends one request through the proxy and asserts the origin's status, header and body come back unchanged (`examples/proxy/main.rs:109-122`). The `.with_runtime(..)` and `.with_acceptor_factory(..)` lines exist so each of the two apps in the example gets its own runtime; the file's comment says why (`examples/proxy/main.rs:65-73`). A single-app service skips them: `examples/hello/main.rs:48` is `App::new()?`.
+Source: `ProxyPipe` (`examples/proxy/main.rs:53-63`) and `client` (`examples/proxy/main.rs:94-103`). Run: `cargo run --example proxy --features http1-native` (`examples/proxy/main.rs:8`; `required-features` at `./Cargo.toml:2001`). The example sends one request through the proxy and asserts the origin's status, header and body come back unchanged (`examples/proxy/main.rs:109-122`). The `.with_runtime(..)` and `.with_acceptor_factory(..)` lines exist so each of the two apps in the example gets its own runtime; the file's comment says why (`examples/proxy/main.rs:65-73`). A single-app service skips them: `examples/hello/main.rs:48` is `App::new()?`.
 
 The gateway is that forward pipe with policy pipes composed in front: path routing to one of two upstreams, then a bearer-token check wrapped around the router.
 
@@ -102,7 +102,7 @@ gateway_app.mount("/{*rest}", into_handle(gateway_pipe))?;
 let gateway_listener = gateway_app.build_listener(ListenerSpec::http(gateway_bind))?;
 ```
 
-Source: `routed` (`examples/gateway/main.rs:103-116`) and `gateway_app` (`examples/gateway/main.rs:128-130`). Run: `cargo run --example gateway --features http1-native` (`docs/tutorials/build-an-api-gateway.md:131`; `required-features` at `./Cargo.toml:2000`). `api_forward` and `web_forward` are each a `RateLimit` around a forward pipe, so a request over budget gets a 429 before it reaches the origin (`examples/gateway/main.rs:77-99`; the walk-through is `docs/tutorials/build-an-api-gateway.md`).
+Source: `routed` (`examples/gateway/main.rs:103-116`) and `gateway_app` (`examples/gateway/main.rs:128-130`). Run: `cargo run --example gateway --features http1-native` (`docs/tutorials/build-an-api-gateway.md:131`; `required-features` at `./Cargo.toml:2006`). `api_forward` and `web_forward` are each a `RateLimit` around a forward pipe, so a request over budget gets a 429 before it reaches the origin (`examples/gateway/main.rs:77-99`; the walk-through is `docs/tutorials/build-an-api-gateway.md`).
 
 Load balancing across several origins is the same forward, aimed at whichever `Client` a selection picks:
 
@@ -120,7 +120,7 @@ fn select_backend(&self) -> Option<Client> {
 }
 ```
 
-Source: `select_backend` (`examples/load-balance/main.rs:92-102`). Run: `cargo run --example load-balance --features http1-native` (`examples/load-balance/main.rs:10`; `./Cargo.toml:2005`). The example hand-rolls its round robin over a `Vec`; it does not use the `RoundRobin` and `LeastConn` types in `proxima-patterns` named in the answer table below.
+Source: `select_backend` (`examples/load-balance/main.rs:92-102`). Run: `cargo run --example load-balance --features http1-native` (`examples/load-balance/main.rs:10`; `./Cargo.toml:2011`). The example hand-rolls its round robin over a `Vec`; it does not use the `RoundRobin` and `LeastConn` types in `proxima-patterns` named in the answer table below.
 
 Microbench:
 
@@ -145,7 +145,7 @@ What proxima adds or lacks for this job:
 
 - Adds: policy is composition, not a callback phase. `Auth`, `RoutingPipe` and `RateLimit` are ordinary pipes stacked outside-in (`examples/gateway/main.rs:1-12`), so a rejected request never reaches the next one, and each is testable alone.
 - Adds: the same `Client` that forwards also reaches non-HTTP upstreams (`examples/protocol_fleet.rs:184,238,302,358`). An https origin goes through `Client::builder().https(..).tls_client(..)`, shown on the proxima-vs-reqwest page.
-- Cargo features: the listener side is `http1-native` (`./Cargo.toml:617`) and, for h2 at the edge, `http2` (`./Cargo.toml:619`); the outbound h1 client is `http-prime-deps` (`./Cargo.toml:649`, in `default`). pingora-core picks its TLS library with `openssl`, `boringssl`, `rustls` or `s2n` (`pingora-core-0.8.1/Cargo.toml:43-67`); proxima uses rustls through `proxima-tls`.
+- Cargo features: the listener side is `http1-native` (`./Cargo.toml:618`) and, for h2 at the edge, `http2` (`./Cargo.toml:620`); the outbound h1 client is `http-prime-deps` (`./Cargo.toml:650`, in `default`). pingora-core picks its TLS library with `openssl`, `boringssl`, `rustls` or `s2n` (`pingora-core-0.8.1/Cargo.toml:43-67`); proxima uses rustls through `proxima-tls`.
 - Lacks, as examples: none of the three examples above proxies to an `https://` origin or is hit by an h2 client; all three dial `http://127.0.0.1` origins. Missing examples: a proxy whose `Client` is built with `.https(..)` and `.tls_client(..)`; a proxy mounted behind `.any()` that is hit by an h2 client.
 - Lacks: everything in "What pingora provides that proxima does not" below: no equivalent found for zero-downtime upgrade, and no response compression in an HTTP path.
 - Lacks: active health checks. The load-balance example's `healthy` flag is a field the example sets by hand (`examples/load-balance/main.rs:63-69`), not a probe.
@@ -162,10 +162,10 @@ One row per question. "upstream docs, not verified here" means the incumbent cel
 | what implements h2 | in-tree `http2_codec` and `hpack`, enabled by `http2-native` (`proxima-http/Cargo.toml:168`) | not read here; whether it wraps the `h2` crate: upstream docs, not verified here |
 | is there a reverse proxy | a pipe that hands the request to `proxima::Client` (`examples/proxy/main.rs:1-5,100`); example only | separate crate `pingora-proxy` (`pingora-core-0.8.1/src/lib.rs:33-35`); not in the registry here, not verified |
 | is there load balancing | `RoundRobin`, `WeightedRoundRobin`, `LeastConn`, `WeightedLeastConn` (`proxima-patterns/src/balancer/selection.rs:230,279,395,345`); "failover" is named in the module doc (`proxima-patterns/src/balancer/mod.rs:1`) but no failover type exists in `selection.rs`; health-gated pick in `examples/load-balance/main.rs:7,64-74` | not in pingora-core; separate crate: upstream docs, not verified here |
-| is there an upstream connection pool | `shared_http` wraps the hyper-util `Client`, which pools per `(scheme, host, port)` (`proxima-http/src/http1/shared_http.rs:63-67`); prime-native h1 client otherwise (`./Cargo.toml:640-651`) | `connectors/` and `upstreams/peer.rs` (`pingora-core-0.8.1/src/connectors/mod.rs`, `pingora-core-0.8.1/src/upstreams/peer.rs`); `pingora-pool` 0.8.1 in the registry |
-| which TLS backends | rustls via `proxima-tls`, crypto backend aws-lc-rs (`./Cargo.toml:624,628-637`) | features `openssl`, `boringssl`, `rustls`, `s2n` (`pingora-core-0.8.1/Cargo.toml:43-67`) |
+| is there an upstream connection pool | `shared_http` wraps the hyper-util `Client`, which pools per `(scheme, host, port)` (`proxima-http/src/http1/shared_http.rs:63-67`); prime-native h1 client otherwise (`./Cargo.toml:641-652`) | `connectors/` and `upstreams/peer.rs` (`pingora-core-0.8.1/src/connectors/mod.rs`, `pingora-core-0.8.1/src/upstreams/peer.rs`); `pingora-pool` 0.8.1 in the registry |
+| which TLS backends | rustls via `proxima-tls`, crypto backend aws-lc-rs (`./Cargo.toml:625,629-638`) | features `openssl`, `boringssl`, `rustls`, `s2n` (`pingora-core-0.8.1/Cargo.toml:43-67`) |
 | is there h3 | native, feature `http3-native` (`proxima-http/Cargo.toml:178`) | lib docs list "Http 1.x and Http 2" only (`pingora-core-0.8.1/src/lib.rs:28`) |
-| which runtime | prime default, tokio opt-in (`./Cargo.toml:531-543`) | tokio via `pingora-runtime` 0.8.1 (registry); not read further |
+| which runtime | prime default, tokio opt-in (`./Cargo.toml:532-544`) | tokio via `pingora-runtime` 0.8.1 (registry); not read further |
 
 ### What pingora provides that proxima does not
 
@@ -175,7 +175,7 @@ One row per question. "upstream docs, not verified here" means the incumbent cel
 | response compression modules: gzip, brotli, zstd | `pingora-core-0.8.1/src/protocols/http/compression/{gzip,brotli,zstd}.rs` | not found in an HTTP path: grep `gzip\|brotli\|zstd` over `proxima-http/src` and `src` hits only zstd tunables for recording sinks (`src/settings/mod.rs:120-124`, `src/settings/tuning.rs:123-221`) and a recording sink option (`src/upstreams/record.rs:1002-1013`) |
 | `pingora-proxy` request phases, `pingora-cache`, `pingora-load-balancing` | named only as separate crates | not verified here; not in the registry |
 | production session digests (`UniqueID`, `GetTimingDigest`, `GetProxyDigest`, `GetSocketDigest`, `Peek`, `Ssl`, `Shutdown`) | listed in `docs/bench_baselines.md:63-67` | the same file says proxima does not surface most of them yet (`:67-68`) |
-| boringssl, openssl, s2n TLS | `pingora-core-0.8.1/Cargo.toml:43-67` | rustls only found (`./Cargo.toml:628-637`); not exhaustive |
+| boringssl, openssl, s2n TLS | `pingora-core-0.8.1/Cargo.toml:43-67` | rustls only found (`./Cargo.toml:629-638`); not exhaustive |
 
 ### What proxima provides that pingora-core does not
 
@@ -255,14 +255,14 @@ Rows the wrapper does not run, from the repo root:
 
 | rows | command | required-features |
 |---|---|---|
-| `h2_tail_vs_incumbents` (concurrency 1/10/100, own loop with HDR histogram, `benches/http/h2_tail_vs_incumbents.rs:13-15`) | `cargo bench --bench h2_tail_vs_incumbents --features http2,tls,http-hyper` | `./Cargo.toml:1355` |
-| `h1_tail_vs_incumbents` | `cargo bench --bench h1_tail_vs_incumbents --features http-hyper` | `./Cargo.toml:1497` |
-| `h2_tail_scaling` | `cargo bench --bench h2_tail_scaling --features http2,runtime-tokio,http-hyper` | `./Cargo.toml:1397` |
-| `h2_streaming_responses` | `cargo bench --bench h2_streaming_responses --features http2,runtime-tokio,http-hyper` | `./Cargo.toml:1409` |
-| `h2_per_core_vs_hyper_pingora`, `h2_load_5way` | `cargo bench --bench h2_runtime_swap --features http2,runtime-tokio,runtime-prime-executor,runtime-prime-inbox-alloc,runtime-prime-reactor,runtime-prime-bgpool,http-hyper` | `./Cargo.toml:1391` |
-| `compat_libs_*` | `scripts/bench-tokio-compat.sh` (no `TRIALS` support; its provenance block fills date, machine and commit; its results file parses `compat_libs_single_stream`, `compat_libs_h2_fanin` and `compat_libs_multicore_fanin` only, `scripts/bench-tokio-compat.sh:76-131`, so the `_reuseport` rows come from the criterion output) or `cargo bench --bench bench_compat_libraries --features runtime-tokio,runtime-prime-executor,runtime-prime-inbox-alloc,runtime-prime-reactor,runtime-prime-bgpool,prime-tokio-compat,http2,tcp,http1` | `./Cargo.toml:1268` |
+| `h2_tail_vs_incumbents` (concurrency 1/10/100, own loop with HDR histogram, `benches/http/h2_tail_vs_incumbents.rs:13-15`) | `cargo bench --bench h2_tail_vs_incumbents --features http2,tls,http-hyper` | `./Cargo.toml:1361` |
+| `h1_tail_vs_incumbents` | `cargo bench --bench h1_tail_vs_incumbents --features http-hyper` | `./Cargo.toml:1503` |
+| `h2_tail_scaling` | `cargo bench --bench h2_tail_scaling --features http2,runtime-tokio,http-hyper` | `./Cargo.toml:1403` |
+| `h2_streaming_responses` | `cargo bench --bench h2_streaming_responses --features http2,runtime-tokio,http-hyper` | `./Cargo.toml:1415` |
+| `h2_per_core_vs_hyper_pingora`, `h2_load_5way` | `cargo bench --bench h2_runtime_swap --features http2,runtime-tokio,runtime-prime-executor,runtime-prime-inbox-alloc,runtime-prime-reactor,runtime-prime-bgpool,http-hyper` | `./Cargo.toml:1397` |
+| `compat_libs_*` | `scripts/bench-tokio-compat.sh` (no `TRIALS` support; its provenance block fills date, machine and commit; its results file parses `compat_libs_single_stream`, `compat_libs_h2_fanin` and `compat_libs_multicore_fanin` only, `scripts/bench-tokio-compat.sh:76-131`, so the `_reuseport` rows come from the criterion output) or `cargo bench --bench bench_compat_libraries --features runtime-tokio,runtime-prime-executor,runtime-prime-inbox-alloc,runtime-prime-reactor,runtime-prime-bgpool,prime-tokio-compat,http2,tcp,http1` | `./Cargo.toml:1274` |
 
-The wrapper's three benches by the same `cargo bench` form, for a single arm: `h2_vs_pingora` (`cargo bench --bench h2_vs_pingora --features http2,tls,http-hyper`, `./Cargo.toml:1348`), `h1_vs_pingora` (`cargo bench --bench h1_vs_pingora --features http-hyper`, `./Cargo.toml:1491`), `h2_tail_multi_conn` (`cargo bench --bench h2_tail_multi_conn --features http2,runtime-tokio,http-hyper`, `./Cargo.toml:1403`).
+The wrapper's three benches by the same `cargo bench` form, for a single arm: `h2_vs_pingora` (`cargo bench --bench h2_vs_pingora --features http2,tls,http-hyper`, `./Cargo.toml:1354`), `h1_vs_pingora` (`cargo bench --bench h1_vs_pingora --features http-hyper`, `./Cargo.toml:1497`), `h2_tail_multi_conn` (`cargo bench --bench h2_tail_multi_conn --features http2,runtime-tokio,http-hyper`, `./Cargo.toml:1409`).
 
 ## Gaps
 

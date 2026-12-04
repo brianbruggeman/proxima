@@ -156,7 +156,7 @@ let mut model = match LoadedModel::load_with_serving(&parsed, file_bytes, &load_
 };
 ```
 
-Source: `load_with_serving` (`examples/gguf_generate.rs:621-630`). Run: `cargo run -p proxima-lib --example gguf_generate -- <gguf-path> <prompt> <max-tokens> cpu` (package `./Cargo.toml:279`; the example has no `required-features`, `./Cargo.toml:2023-2025`; arguments `examples/gguf_generate.rs:31-32`). It needs a GGUF file that is not in this repo.
+Source: `load_with_serving` (`examples/gguf_generate.rs:621-630`). Run: `cargo run -p proxima-lib --example gguf_generate -- <gguf-path> <prompt> <max-tokens> cpu` (package `./Cargo.toml:279`; the example has no `required-features`, `./Cargo.toml:2029-2031`; arguments `examples/gguf_generate.rs:31-32`). It needs a GGUF file that is not in this repo.
 
 What proxima adds or lacks for this job:
 

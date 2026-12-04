@@ -22,7 +22,7 @@ You know axum. This section does each job you use it for with proxima, axum's ow
 Two facts shape every block:
 
 - A proxima handler takes the whole request and returns the whole response: `async fn(Request<Bytes>) -> Result<Response<Bytes>, ProximaError>`. There are no extractors. The first gap below says what that costs.
-- The default feature set does not register the `"http"` listener the `App` examples bind. `hello` lists `http1-native` under `required-features` "rather than relying on default" (`./Cargo.toml:1672-1680`), so the `cargo run` lines below pass it.
+- The default feature set does not register the `"http"` listener the `App` examples bind. `hello` lists `http1-native` under `required-features` "rather than relying on default" (`./Cargo.toml:1678-1686`), so the `cargo run` lines below pass it.
 
 ### 1. Hello world
 
@@ -391,7 +391,7 @@ proxima has no `Layer`. A middleware is a pipe that owns the pipe it wraps, and 
     gateway_app.mount("/{*rest}", into_handle(gateway_pipe))?;
 ```
 
-Source: `RateLimit` (`examples/gateway/main.rs:77-128`). Run: `cargo run --example gateway --features http1-native`. The example's own header says plain `cargo run --example gateway` (`examples/gateway/main.rs:15`), but its manifest entry requires `http1-native` (`./Cargo.toml:1998-2000`). A request rejected by `Auth` never reaches the router (`examples/gateway/main.rs:107-108`).
+Source: `RateLimit` (`examples/gateway/main.rs:77-128`). Run: `cargo run --example gateway --features http1-native`. The example's own header says plain `cargo run --example gateway` (`examples/gateway/main.rs:15`), but its manifest entry requires `http1-native` (`./Cargo.toml:2004-2006`). A request rejected by `Auth` never reaches the router (`examples/gateway/main.rs:107-108`).
 
 Microbench:
 
@@ -459,7 +459,7 @@ TLS is a decorator on the same chain. axum 0.8.9 has no TLS feature (`grep -n -i
         .await?;
 ```
 
-Source: `Listener::builder` (`examples/sugar_composition.rs:89-95`). Run: `cargo run --example sugar_composition --features "http1-native,tls,http3,kafka-listener,dns-listener"`, as the header of `sugar_composition` gives it (`sugar_composition`, `examples/sugar_composition.rs:21-22`). `TlsConfig::self_signed()` is for tests; `TlsConfig::pem(..)` and `TlsConfig::files(..)` load real certificates (`docs/tutorials/07-sugar-composition.md:114`). The `.tls(..)` method exists only with feature `tls` (`tls`, `src/listener/handle.rs:412-414`) and the feature is defined at `./Cargo.toml:628`.
+Source: `Listener::builder` (`examples/sugar_composition.rs:89-95`). Run: `cargo run --example sugar_composition --features "http1-native,tls,http3,kafka-listener,dns-listener"`, as the header of `sugar_composition` gives it (`sugar_composition`, `examples/sugar_composition.rs:21-22`). `TlsConfig::self_signed()` is for tests; `TlsConfig::pem(..)` and `TlsConfig::files(..)` load real certificates (`docs/tutorials/07-sugar-composition.md:114`). The `.tls(..)` method exists only with feature `tls` (`tls`, `src/listener/handle.rs:412-414`) and the feature is defined at `./Cargo.toml:629`.
 
 Microbench: none in the tree yet. A bench must time bind plus first accepted connection through `Listener::builder().bind(..).serve()` and through `tokio::net::TcpListener::bind` plus `axum::serve`; the loopback benches above start their servers outside the timed loop.
 
@@ -540,9 +540,9 @@ Lacks, in the order it hurts:
 
 Adds:
 
-- **One handler, any wire.** `.any()` serves h1 and h2 on one port from the same handler (`examples/any_listener.rs:3-8`). `.quic()` serves h3 from the same builder (`examples/sugar_composition.rs:127-134`), feature `http3` (`./Cargo.toml:620`, in `default` at `./Cargo.toml:545`).
-- **No tokio in the default build.** `serve-prime` is the default runtime (`./Cargo.toml:531-545`); `hello` is tokio-free end to end (`examples/hello/main.rs:16-19`). axum's `serve` is gated on feature `tokio` (`axum-0.8.9/src/serve/mod.rs:96`).
-- **Built-in TLS on the listener** with `.tls(TlsConfig)` (`tls`, `src/listener/handle.rs:414`), feature `tls` (`./Cargo.toml:628`).
+- **One handler, any wire.** `.any()` serves h1 and h2 on one port from the same handler (`examples/any_listener.rs:3-8`). `.quic()` serves h3 from the same builder (`examples/sugar_composition.rs:127-134`), feature `http3` (`./Cargo.toml:621`, in `default` at `./Cargo.toml:546`).
+- **No tokio in the default build.** `serve-prime` is the default runtime (`./Cargo.toml:532-546`); `hello` is tokio-free end to end (`examples/hello/main.rs:16-19`). axum's `serve` is gated on feature `tokio` (`axum-0.8.9/src/serve/mod.rs:96`).
+- **Built-in TLS on the listener** with `.tls(TlsConfig)` (`tls`, `src/listener/handle.rs:414`), feature `tls` (`./Cargo.toml:629`).
 - **Admission at the listener.** A cap on in-flight requests is a spec key: `.spec("max_in_flight_requests", json!(1))` makes the listener shed with a real 503 (`examples/any_listener_client_resilience.rs:170-176`).
 - **A per-core drain report** from `ShutdownBarrier::broadcast_drop` (`broadcast_drop`, `proxima-primitives/src/sync/shutdown.rs:173`), with `cores_acked` and `hooks_drained` (`examples/crud/main.rs:245-248`).
 - **A client built from the same axes.** See job 8.
@@ -561,7 +561,7 @@ What axum does that this page did not show proxima doing: `Router::nest` and `me
 | state | no state extractor found; the bench handler is a struct implementing `SendPipe` and owns its fields (`tools/rekt/examples/bench_server.rs:21-34`); per-listener `ServeContext` carries telemetry, runtime, factories (`proxima-listen/src/registry.rs:46-68`) | `State<S>` (`axum-0.8.9/src/extract/state.rs:301`), set with `Router::with_state` (`axum-0.8.9/src/routing/mod.rs:408`) |
 | websockets | `WebSocketListener` implementing `StreamListener` (`proxima-http/src/websocket/mod.rs:166,188`); feature `websocket` pulls tokio and `proxima-net/tokio` (`proxima-http/Cargo.toml:207`) | `WebSocketUpgrade` extractor (`axum-0.8.9/src/extract/ws.rs:135`); feature `ws`, off by default (`axum-0.8.9/Cargo.toml:133`) |
 | h2 and h3 | h2: `serve_h2_connection`, one `Pipe::call` per stream (`proxima-http/src/http2/server.rs:120-124`); h3: native `H3NativeListenProtocol` (`proxima-http/src/http3/native/listen.rs:186`) | h2 behind feature `http2`, off by default (`axum-0.8.9/Cargo.toml:102`); no h3 mention in `axum-0.8.9/README.md` or `axum-0.8.9/src/lib.rs` (grep for `http3`, `h3`, `quic`: 0 hits) |
-| runtime | prime by default, tokio opt-in (`./Cargo.toml:531-543`); h1 bench server uses `PrimeRuntime::new(cores)` (`tools/rekt/examples/bench_server.rs:50`) | tokio only: `serve` is gated on feature `tokio` (`axum-0.8.9/src/serve/mod.rs:96`); bench arm uses `tokio::runtime::Builder::new_multi_thread` (`tools/rekt/examples/bench_server_axum.rs:31-34`) |
+| runtime | prime by default, tokio opt-in (`./Cargo.toml:532-544`); h1 bench server uses `PrimeRuntime::new(cores)` (`tools/rekt/examples/bench_server.rs:50`) | tokio only: `serve` is gated on feature `tokio` (`axum-0.8.9/src/serve/mod.rs:96`); bench arm uses `tokio::runtime::Builder::new_multi_thread` (`tools/rekt/examples/bench_server_axum.rs:31-34`) |
 | no_std | `proxima-listen` base tier is `no_std` + no alloc: the admission FSM and preface classifier only (`proxima-listen/src/lib.rs:3-10`); the registry and serve surface need `std`. `proxima-http` has no `no_std` attribute (grep of `proxima-http/src/lib.rs`: 0 hits) | no `no_std` attribute in `src/lib.rs` (grep: 0 hits); depends on hyper and tokio |
 
 ## Measured
@@ -657,4 +657,4 @@ Arms that do not exist yet.
 | route lookup | ordered scan, first match wins (`proxima-primitives/src/pipe/routing.rs:244-248`) | upstream docs, not verified here |
 | listening | `ListenProtocol` objects in a registry, one per protocol; the `serve` future is built on the destination core (`proxima-listen/src/registry.rs:190-206,412`) | one `serve(listener, make_service)` over a tokio `TcpListener` (`tools/rekt/examples/bench_server_axum.rs:38-40`) |
 | request body | `Request<Bytes>` buffered, plus optional `stream` for uploads (`proxima-primitives/src/pipe/request.rs:275-280`) | upstream docs, not verified here |
-| runtime coupling | prime default, tokio optional (`./Cargo.toml:531-543`) | tokio required for `serve` (`axum-0.8.9/src/serve/mod.rs:96`) |
+| runtime coupling | prime default, tokio optional (`./Cargo.toml:532-544`) | tokio required for `serve` (`axum-0.8.9/src/serve/mod.rs:96`) |

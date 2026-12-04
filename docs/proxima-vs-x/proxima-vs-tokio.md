@@ -56,7 +56,7 @@ async fn main() -> Result<(), ProximaError> {
 }
 ```
 
-Source: `hello` (`examples/hello/main.rs:39-60`). Run: `cargo run --example hello --features http1-native` (the file's own doc, `examples/hello/main.rs:6`; `required-features` at `./Cargo.toml:1680`). The example is tokio-free end to end (`examples/hello/main.rs:15-18`).
+Source: `hello` (`examples/hello/main.rs:39-60`). Run: `cargo run --example hello --features http1-native` (the file's own doc, `examples/hello/main.rs:6`; `required-features` at `./Cargo.toml:1686`). The example is tokio-free end to end (`examples/hello/main.rs:15-18`).
 
 proxima, listener form: `Listener::builder()` is the second front door onto the same serve path. `.any()` binds one port and classifies each connection by its leading bytes, `.accept("h2")` pins a port to one wire.
 
@@ -76,7 +76,7 @@ let pinned_server = Listener::builder()
     .await?;
 ```
 
-Source: `any_bind` (`examples/any_listener.rs:123-128`) and `pinned_bind` (`examples/any_listener.rs:149-154`); the handler `ConstantOk` is a `SendPipe` impl (`examples/any_listener.rs:45-58`). Run: `cargo run --example any_listener --features http1-native` (`examples/any_listener.rs:25`; `required-features` are `http1-native`, `http2`, `http-prime-deps`, `./Cargo.toml:1898`).
+Source: `any_bind` (`examples/any_listener.rs:123-128`) and `pinned_bind` (`examples/any_listener.rs:149-154`); the handler `ConstantOk` is a `SendPipe` impl (`examples/any_listener.rs:45-58`). Run: `cargo run --example any_listener --features http1-native` (`examples/any_listener.rs:25`; `required-features` are `http1-native`, `http2`, `http-prime-deps`, `./Cargo.toml:1904`).
 
 proxima, client side: the universal `Client` is bound to a base URL; each request names a method and a path. tokio has no HTTP client, so the incumbent half of this pairing is on the proxima-vs-reqwest and proxima-vs-hyper pages.
 
@@ -105,11 +105,11 @@ async fn main() -> ExitCode {
 }
 ```
 
-Source: `main` (`examples/proxima_main_tokio_demo.rs:17-25`). Run: `cargo run --example proxima_main_tokio_demo` (`examples/proxima_main_tokio_demo.rs:7`; `required-features` are `macros`, `tokio`, `./Cargo.toml:1637`). The prime form is `#[proxima::main(runtime = "prime")]` (`examples/proxima_main_demo.rs:22`). On prime the body's error type must be `Send`; only tokio accepts a bare `Box<dyn std::error::Error>` (`examples/proxima_main_demo.rs:4-9`).
+Source: `main` (`examples/proxima_main_tokio_demo.rs:17-25`). Run: `cargo run --example proxima_main_tokio_demo` (`examples/proxima_main_tokio_demo.rs:7`; `required-features` are `macros`, `tokio`, `./Cargo.toml:1643`). The prime form is `#[proxima::main(runtime = "prime")]` (`examples/proxima_main_demo.rs:22`). On prime the body's error type must be `Send`; only tokio accepts a bare `Box<dyn std::error::Error>` (`examples/proxima_main_demo.rs:4-9`).
 
 What proxima adds or lacks for this job:
 
-- Adds: the accept loop, the per-connection spawn and graceful shutdown (`server.run_until_signal()`, `examples/hello/main.rs:58`) are the framework's, not yours. Two runtimes can serve in one process: `examples/multi_runtime/main.rs` runs prime and tokio listeners over one pipe and one shared counter (run: `cargo run --example multi_runtime --features "runtime-tokio tokio"`, `examples/multi_runtime/main.rs:13`; `required-features` at `./Cargo.toml:1667`).
+- Adds: the accept loop, the per-connection spawn and graceful shutdown (`server.run_until_signal()`, `examples/hello/main.rs:58`) are the framework's, not yours. Two runtimes can serve in one process: `examples/multi_runtime/main.rs` runs prime and tokio listeners over one pipe and one shared counter (run: `cargo run --example multi_runtime --features "runtime-tokio tokio"`, `examples/multi_runtime/main.rs:13`; `required-features` at `./Cargo.toml:1673`).
 - Lacks: a tokio `TcpListener` loop is not ported mechanically. A handler is `async fn(Request<Bytes>) -> Result<Response<Bytes>, ProximaError>` or a `SendPipe`; raw-socket work belongs in a protocol listener, not in `main`.
 
 Microbench:
@@ -205,7 +205,7 @@ while let Some(res) = rx.recv().await {
 
 Source: `rx` (`tokio-1.53.3/src/sync/mod.rs:112-123`).
 
-proxima: `proxima::sync::mpsc` mirrors the tokio shape, bounded and unbounded, and is backed by `async-channel`, not by a tokio type (`proxima-primitives/src/sync/mpsc.rs:1-6`). It needs the `sync-wrappers` feature (`./Cargo.toml:580`).
+proxima: `proxima::sync::mpsc` mirrors the tokio shape, bounded and unbounded, and is backed by `async-channel`, not by a tokio type (`proxima-primitives/src/sync/mpsc.rs:1-6`). It needs the `sync-wrappers` feature (`./Cargo.toml:581`).
 
 ```rust
 fn bounded_send_recv_roundtrips() {
@@ -234,7 +234,7 @@ Source: `unbounded_send_recv_roundtrips` (`proxima-primitives/src/sync/mpsc.rs:3
 What proxima adds or lacks for this job:
 
 - Lacks: `reserve`, `send_timeout`, `try_recv`, `recv_many`, `WeakSender` and capacity introspection are not shimmed; the file lists each with its workaround (`proxima-primitives/src/sync/mpsc.rs:16-51`). A capacity of 0 is raised to 1 (`proxima-primitives/src/sync/mpsc.rs:164`).
-- Same: `proxima::sync` also carries `oneshot`, `watch`, `broadcast`, `Notify`, `Mutex`, `RwLock` and `Semaphore` (`./Cargo.toml:574-578`). The flume and crossbeam comparison is on proxima-vs-flume-crossbeam.
+- Same: `proxima::sync` also carries `oneshot`, `watch`, `broadcast`, `Notify`, `Mutex`, `RwLock` and `Semaphore` (`./Cargo.toml:575-579`). The flume and crossbeam comparison is on proxima-vs-flume-crossbeam.
 
 Microbench:
 
@@ -268,7 +268,7 @@ let fut = futures_timer::Delay::new(Duration::from_micros(sleep_us));
 let outcome = proxima::time::timeout(TIMEOUT_DURATION, fut).await;
 ```
 
-Source: `outcome` (`benches/bench_time_instant_parity.rs:100-101`). Run: `cargo bench --bench bench_time_instant_parity --features sync-wrappers,tokio` (`./Cargo.toml:2209-2211`). The same bench's tokio arm is `tokio::time::timeout(TIMEOUT_DURATION, fut)` over `tokio::time::sleep`.
+Source: `outcome` (`benches/bench_time_instant_parity.rs:100-101`). Run: `cargo bench --bench bench_time_instant_parity --features sync-wrappers,tokio` (`./Cargo.toml:2215-2217`). The same bench's tokio arm is `tokio::time::timeout(TIMEOUT_DURATION, fut)` over `tokio::time::sleep`.
 
 ```rust
 sleep(Duration::from_millis(20)).await;
@@ -283,7 +283,7 @@ for _ in 0..MAINTENANCE_TICKS {
     interval.next().await;
 ```
 
-Source: `interval` (`benches/bench_time_interval_parity.rs:94-98`). Run: `cargo bench --bench bench_time_interval_parity --features sync-wrappers,tokio` (`./Cargo.toml:2214-2216`).
+Source: `interval` (`benches/bench_time_interval_parity.rs:94-98`). Run: `cargo bench --bench bench_time_interval_parity --features sync-wrappers,tokio` (`./Cargo.toml:2220-2222`).
 
 What proxima adds or lacks for this job:
 
@@ -340,7 +340,7 @@ fn tokio_spawn_inside_prime_task_runs_to_completion_via_compat() {
 }
 ```
 
-Source: `tokio_spawn_inside_prime_task_runs_to_completion_via_compat` (`tests/units/prime_tokio_compat.rs:72-122`). Run: `cargo test --test units --features "macros,prime-tokio-compat" tokio_spawn_inside_prime_task_runs_to_completion_via_compat` (`./Cargo.toml:2047-2048` for the `units` test, `tests/units.rs:10-11` for the module, `tests/units/prime_tokio_compat.rs:28` for the `prime-tokio-compat` gate). The rollup feature is `prime-tokio-compat` (`./Cargo.toml:1090`); `prime-tokio-compat-inverted` (`./Cargo.toml:1104`) gives each worker its own sister runtime that the prime executor ticks inside `block_on`, so `tokio::spawn` from a prime task is local (`prime/src/os/core_shard.rs:1211`).
+Source: `tokio_spawn_inside_prime_task_runs_to_completion_via_compat` (`tests/units/prime_tokio_compat.rs:72-122`). Run: `cargo test --test units --features "macros,prime-tokio-compat" tokio_spawn_inside_prime_task_runs_to_completion_via_compat` (`./Cargo.toml:2053-2054` for the `units` test, `tests/units.rs:10-11` for the module, `tests/units/prime_tokio_compat.rs:28` for the `prime-tokio-compat` gate). The rollup feature is `prime-tokio-compat` (`./Cargo.toml:1091`); `prime-tokio-compat-inverted` (`./Cargo.toml:1105`) gives each worker its own sister runtime that the prime executor ticks inside `block_on`, so `tokio::spawn` from a prime task is local (`prime/src/os/core_shard.rs:1211`).
 
 You do not call `new_with_tokio_compat` yourself on the app path: with `serve-prime`, `runtime-prime-reactor` and `tokio` on, `App` selects it (`src/app.rs:205-211`), and without `tokio` it uses the plain prime runtime, so tokio calls in pipes then need `--features tokio` (`src/app.rs:214-216`). The bench wrapper that measures the compat cost is `scripts/bench-tokio-compat.sh`, described in Run it below.
 
@@ -375,16 +375,16 @@ One row per question. "n/a" in the tokio column means the question has no tokio-
 | how does the runtime schedule tasks | per-core, shared-nothing: one executor per worker, cross-core spawn through each core's per-producer SPSC inbox (`prime/src/os/runtime.rs:5-7`, `prime/src/core/inbox.rs:1-4`); futures from `spawn_on_current_core` are `!Send` and stay on their core (`proxima-runtime/src/lib.rs:272-281`) | multi-thread flavor is a work-stealing pool (`tokio-1.53.3/src/runtime/scheduler/multi_thread/mod.rs:51`); `Builder::new_current_thread` is the single-thread flavor (`tokio-1.53.3/src/runtime/builder.rs:261`) |
 | does a cross-core spawn push back when the target is full | yes: `spawn_on_core` returns `SpawnError::InboxFull` or `Disconnected` (`proxima-runtime/src/lib.rs:166-168`) and consumes the future on `Err` (`:287-297`) | upstream docs, not verified here |
 | are workers pinned to cores | no by default: workers float unless the builder sets affinity (`prime/src/os/runtime.rs:41-49`) | n/a |
-| can tokio be the engine under proxima code | yes: `TokioPerCoreRuntime`, N current-thread tokio runtimes, one pinned per core, "no work-stealing on the chain" (`proxima-runtime/src/tokio/mod.rs:1-2`); feature `tokio` (`proxima-runtime/Cargo.toml:34`); umbrella feature `runtime-tokio` (`./Cargo.toml:1002`) swaps the `Runtime` impl under proxima code | not a tokio type; built on `Builder::new_current_thread` |
-| does the default `proxima` build link tokio | no: default build links zero tokio; tokio is opt-in (`docs/runtime-coupling.md:3-9`); features `tokio` (`./Cargo.toml:716`) and `runtime-tokio` (`./Cargo.toml:1002`) | n/a |
-| can tokio code run on prime | yes, with compat: features `prime-tokio-compat` (`./Cargo.toml:1090-1098`) and `prime-tokio-compat-inverted` (`./Cargo.toml:1104-1107`); crate-level `prime/prime-tokio-compat` (`prime/Cargo.toml:159`); constructors `PrimeRuntime::new_with_tokio_compat` (`prime/src/os/runtime.rs:109`) and `new_with_tokio_compat_inverted` (`:63`) | without compat, tokio APIs panic inside a prime task: no current runtime (`prime/src/os/tokio_compat.rs:3-8`) |
+| can tokio be the engine under proxima code | yes: `TokioPerCoreRuntime`, N current-thread tokio runtimes, one pinned per core, "no work-stealing on the chain" (`proxima-runtime/src/tokio/mod.rs:1-2`); feature `tokio` (`proxima-runtime/Cargo.toml:34`); umbrella feature `runtime-tokio` (`./Cargo.toml:1003`) swaps the `Runtime` impl under proxima code | not a tokio type; built on `Builder::new_current_thread` |
+| does the default `proxima` build link tokio | no: default build links zero tokio; tokio is opt-in (`docs/runtime-coupling.md:3-9`); features `tokio` (`./Cargo.toml:717`) and `runtime-tokio` (`./Cargo.toml:1003`) | n/a |
+| can tokio code run on prime | yes, with compat: features `prime-tokio-compat` (`./Cargo.toml:1091-1099`) and `prime-tokio-compat-inverted` (`./Cargo.toml:1105-1108`); crate-level `prime/prime-tokio-compat` (`prime/Cargo.toml:159`); constructors `PrimeRuntime::new_with_tokio_compat` (`prime/src/os/runtime.rs:109`) and `new_with_tokio_compat_inverted` (`:63`) | without compat, tokio APIs panic inside a prime task: no current runtime (`prime/src/os/tokio_compat.rs:3-8`) |
 | how does compat work | per prime core, one sister tokio current-thread runtime on its own OS thread; `Handle::enter()` held on the worker so `tokio::spawn` / `tokio::time` find a runtime; `tokio::spawn` runs on the sister thread (`prime/src/os/tokio_compat.rs:10-28`). Inverted: the worker owns the sister and ticks prime inside `block_on`, so `tokio::spawn` is local (`prime/src/os/runtime.rs:52-62`) | n/a |
 | what does compat cost | one extra OS thread and one tokio runtime per core (`prime/src/os/tokio_compat.rs:29-39`) | n/a |
 | where does blocking work go | `BackgroundPool` trait (`proxima-runtime/src/lib.rs:134`); prime's pool is a shared `crossbeam_deque::Injector`, no per-worker deques (`prime/src/os/background.rs:1-4`) | `spawn_blocking` (`tokio-1.53.3/src/task/blocking.rs:220`) |
 | is there a `tokio::sync` equivalent | `proxima::sync`: Mutex, RwLock, Semaphore, Notify, OnceCell, mpsc, watch, broadcast, oneshot (`proxima-primitives/src/sync/mod.rs:34-72`, `:85-96`), backed by futures / async-lock / event-listener / async-broadcast, no tokio (`:1-5`) | the originals |
 | is there a `tokio::time` equivalent | `proxima::time`: `sleep`, `sleep_until`, `timeout`, `timeout_at`, `interval` (`proxima-core/src/time/mod.rs:86,94,131,146,161`); re-exported unconditionally (`src/lib.rs:208`) | the originals |
 | is there a `tokio::task::JoinSet` equivalent | `proxima::task::JoinSet`: under `runtime-tokio` a newtype over `tokio::task::JoinSet`; without it a portable one-OS-thread-per-task backing (`proxima-primitives/src/sync/task.rs:12-20,60-61,63-78`) | `tokio::task::JoinSet` |
-| what gates `proxima::sync` | `proxima::sync` is re-exported only under `sync-wrappers` (`src/lib.rs:215-216`); the feature itself only adds `futures-timer` (`./Cargo.toml:580-582`) | n/a |
+| what gates `proxima::sync` | `proxima::sync` is re-exported only under `sync-wrappers` (`src/lib.rs:215-216`); the feature itself only adds `futures-timer` (`./Cargo.toml:581-583`) | n/a |
 | does the runtime trait crate work without std | yes: `proxima-runtime` is `no_std` without `std` (`proxima-runtime/src/lib.rs:8`); feature `alloc` adds the `Runtime` trait (`proxima-runtime/README.md:33`) | tokio 1.53.3 has no `no_std` or `alloc` feature: grep `no_std\|no-std\|alloc` over `tokio/Cargo.toml` and `tokio-1.53.3/src/lib.rs` returns no hit |
 | does prime work without std or a heap | `alloc` tier (`prime/Cargo.toml:83`); `wasm` feature = executor + inbox (`prime/Cargo.toml:146`); `runtime-prime-inbox-const` is the heap-free floor (`prime/Cargo.toml:85-90`, `prime/README.md:46`). CI gate that the floor links no tokio: `scripts/tokio-free-floor.sh:1-6` | see the row above |
 
@@ -396,9 +396,9 @@ Every cell is filled by the rerun: no cell on this page comes from an earlier ru
 Reading notes that hold regardless of numbers:
 
 - Arms named `prime`, `prime_typed`, `proxima`, `proxima_runtime` and `proxima_sync_*` are proxima's side. `tokio_per_core` is `TokioPerCoreRuntime` (N current-thread tokio runtimes, one per core), not a multi-thread tokio.
-- `prime_tokio_compat` and `prime_tokio_compat_batched` need feature `prime-tokio-compat`; `prime_tokio_compat_inverted` needs `prime-tokio-compat-inverted` (`./Cargo.toml:1090-1107`; the second feature implies the first). The `scripts/bench-tokio-compat.sh` feature list (`:20`) carries both `prime-tokio-compat` and `prime-tokio-compat-inverted`, so the inverted arms compile under that script. The `scripts/bench-proxima-runtimes.sh` feature list (`:21`) has `prime-tokio-compat` only, so its `bench_runtime_compat` step builds without the inverted arms (the bench gates them on `prime-tokio-compat-inverted`, `benches/bench_runtime_compat.rs:199`).
+- `prime_tokio_compat` and `prime_tokio_compat_batched` need feature `prime-tokio-compat`; `prime_tokio_compat_inverted` needs `prime-tokio-compat-inverted` (`./Cargo.toml:1091-1108`; the second feature implies the first). The `scripts/bench-tokio-compat.sh` feature list (`:20`) carries both `prime-tokio-compat` and `prime-tokio-compat-inverted`, so the inverted arms compile under that script. The `scripts/bench-proxima-runtimes.sh` feature list (`:21`) has `prime-tokio-compat` only, so its `bench_runtime_compat` step builds without the inverted arms (the bench gates them on `prime-tokio-compat-inverted`, `benches/bench_runtime_compat.rs:199`).
 - In `bench_compat_libraries` the arms are named `<library>_<runtime>`. This page only pairs the `proxima_*` arms with each other (prime compat against a tokio runtime); the proxima-against-hyper and proxima-against-pingora pairs of the same arms are on the hyper and pingora pages.
-- In the `*_parity` benches `proxima_sync_*` and `proxima_time_*` are proxima's `proxima::sync` / `proxima::time` types. For `bench_task_join_set_parity` the proxima arm `tokio_join_set_via_newtype` builds `proxima_primitives::sync::task::JoinSet` (`benches/bench_task_join_set_parity.rs:64`), which is a newtype over `tokio::task::JoinSet` only under `runtime-tokio` and a one-OS-thread-per-task backing otherwise (answer table, JoinSet row). That bench's `required-features` is `tokio`, not `runtime-tokio` (`./Cargo.toml:2221`), so which backing the arm builds depends on the features the run resolves; the rerun records the feature set next to the row. The bench's own module doc calls the proxima arm a local shim (`benches/bench_task_join_set_parity.rs:3`); the import at `benches/bench_task_join_set_parity.rs:64` is the source of truth.
+- In the `*_parity` benches `proxima_sync_*` and `proxima_time_*` are proxima's `proxima::sync` / `proxima::time` types. For `bench_task_join_set_parity` the proxima arm `tokio_join_set_via_newtype` builds `proxima_primitives::sync::task::JoinSet` (`benches/bench_task_join_set_parity.rs:64`), which is a newtype over `tokio::task::JoinSet` only under `runtime-tokio` and a one-OS-thread-per-task backing otherwise (answer table, JoinSet row). That bench's `required-features` is `tokio`, not `runtime-tokio` (`./Cargo.toml:2227`), so which backing the arm builds depends on the features the run resolves; the rerun records the feature set next to the row. The bench's own module doc calls the proxima arm a local shim (`benches/bench_task_join_set_parity.rs:3`); the import at `benches/bench_task_join_set_parity.rs:64` is the source of truth.
 - `bench_time_interval_parity` has two tokio arms per group (`tokio_time_interval_skip` and `tokio_time_interval_burst`, the missed-tick behaviors); each gets a row.
 - `bench_background_pool` also carries `tokio_spawn_blocking` as a control arm in each group. The proxima-against-`rayon` rows of that bench are on the rayon page.
 
@@ -500,29 +500,29 @@ scripts/bench-proxima-runtimes.sh
 ```
 
 - `scripts/bench-tokio-compat.sh`: runs `bench_runtime_compat` and `bench_compat_libraries` (`:33-38`) with features `http2,tcp,http1,runtime-tokio,runtime-prime-full,prime-tokio-compat,prime-tokio-compat-inverted,tls,http-hyper,serve-prime` (`:20`); output `RESULTS_bench-tokio-compat_<platform>.md` in `benches` (`:7`, `:21`); needs `jq` (parses criterion `estimates.json`, `scripts/_bench-common.sh:40,60`). Its results file has one table per `bench_compat_libraries` group: `compat_libs_single_stream`, `compat_libs_h2_fanin` and `compat_libs_multicore_fanin` (group reads `scripts/bench-tokio-compat.sh:76-131`, template `:153-186`), plus an HDR table for the `hyper_prime_compat` and `proxima_prime_compat` arms (`:161-166`). So it fills the `compat_libs_*` rows of the "Compat cost" table except `compat_libs_multicore_fanin_reuseport`, which it does not read. The `bench_runtime_compat` rows, including the `_inverted` arms, run under it (`:36-38`) but are not parsed into its results file; read them from the criterion output or from the per-bench log under its `LOGS_DIR` (`scripts/bench-tokio-compat.sh:23,37`).
-- `scripts/bench-proxima-runtimes.sh`: runs `h2_runtime_swap` (group `h2_runtime_swap_proxima_native` only), `bench_runtime_compat` (prime arm filter), `bench_spawn_burst`, `bench_runtime_swap` and `h3_runtime_swap`, in order at `:34-54`, with features `runtime-tokio,runtime-prime-full,runtime-prime-executor,runtime-prime-inbox-alloc,runtime-prime-reactor,runtime-prime-bgpool,http1,http2,http-hyper,tcp,tls,prime-tokio-compat` (`:21`); output `RESULTS_bench-proxima-runtimes_<platform>.md` in `benches` (`:24`). The `h3_runtime_swap` step has its own feature list, `H3_FEATURES="http3,runtime-tokio,http3-quinn-compat"` (`:23`, used at `:54`), which equals that bench's `required-features` (`./Cargo.toml:1433`). The script's own results file holds two tables, h2 warm GET and `spawn_burst_1k` (`scripts/bench-proxima-runtimes.sh:128-134`); the `bench_runtime_swap` and `h3_runtime_swap` steps run but are not parsed into it, so read those from the criterion output or the per-bench logs under its `LOGS_DIR` (`:25`).
+- `scripts/bench-proxima-runtimes.sh`: runs `h2_runtime_swap` (group `h2_runtime_swap_proxima_native` only), `bench_runtime_compat` (prime arm filter), `bench_spawn_burst`, `bench_runtime_swap` and `h3_runtime_swap`, in order at `:34-54`, with features `runtime-tokio,runtime-prime-full,runtime-prime-executor,runtime-prime-inbox-alloc,runtime-prime-reactor,runtime-prime-bgpool,http1,http2,http-hyper,tcp,tls,prime-tokio-compat` (`:21`); output `RESULTS_bench-proxima-runtimes_<platform>.md` in `benches` (`:24`). The `h3_runtime_swap` step has its own feature list, `H3_FEATURES="http3,runtime-tokio,http3-quinn-compat"` (`:23`, used at `:54`), which equals that bench's `required-features` (`./Cargo.toml:1439`). The script's own results file holds two tables, h2 warm GET and `spawn_burst_1k` (`scripts/bench-proxima-runtimes.sh:128-134`); the `bench_runtime_swap` and `h3_runtime_swap` steps run but are not parsed into it, so read those from the criterion output or the per-bench logs under its `LOGS_DIR` (`:25`).
 
 No wrapper exists for the rest, so each is a plain `cargo bench` line with the `--features` of its `[[bench]]`:
 
 | table rows | command |
 |---|---|
-| `inbox_*` | `cargo bench --bench bench_inbox --features runtime-prime-inbox-alloc,runtime-tokio` (`./Cargo.toml:1181-1183`) |
-| `timer_*` | `cargo bench --bench bench_timer --features runtime-prime-timer,runtime-tokio` (`./Cargo.toml:1212-1214`) |
-| `reactor_wake_latency` | `cargo bench --bench bench_reactor --features runtime-prime-reactor,runtime-tokio` (`./Cargo.toml:1217-1219`) |
-| `local_exec_*` | `cargo bench --bench bench_local_executor --features runtime-prime-executor,runtime-prime-inbox-alloc,runtime-tokio` (`./Cargo.toml:1222-1224`) |
-| `spawn_*` | `cargo bench --bench bench_spawn_burst --features runtime-tokio,runtime-prime-executor,runtime-prime-inbox-alloc,runtime-prime-reactor,runtime-prime-bgpool` (`./Cargo.toml:1246-1248`) |
-| `runtime_swap_cross_core_spawn` | same features as spawn burst, `--bench bench_runtime_swap` (`./Cargo.toml:1241-1243`) |
-| `h2_runtime_swap_*`, `h2_load_5way` | `cargo bench --bench h2_runtime_swap --features http2,runtime-tokio,runtime-prime-executor,runtime-prime-inbox-alloc,runtime-prime-reactor,runtime-prime-bgpool,http-hyper` (`./Cargo.toml:1388-1391`) |
-| Compat cost, `bench_runtime_compat` rows without the wrapper | `cargo bench --bench bench_runtime_compat --features runtime-tokio,runtime-prime-executor,runtime-prime-inbox-alloc,runtime-prime-reactor,runtime-prime-bgpool,http2,tcp,http1,http-hyper,prime-tokio-compat-inverted` (`./Cargo.toml:1261-1263`; the last feature is added so the `_inverted` arms compile, `./Cargo.toml:1104-1107`) |
-| Compat cost, `bench_compat_libraries` rows without the wrapper | `cargo bench --bench bench_compat_libraries --features runtime-tokio,runtime-prime-executor,runtime-prime-inbox-alloc,runtime-prime-reactor,runtime-prime-bgpool,prime-tokio-compat,http2,tcp,http1` (`./Cargo.toml:1266-1268`) |
-| `serve` | `cargo bench --bench bench_serve_prime_vs_tokio --features runtime-prime-executor,runtime-prime-inbox-alloc,runtime-prime-reactor,runtime-prime-bgpool,http1,tokio` (`./Cargo.toml:2226-2228`) |
-| `bg_pool_*` (blocking offload) | `cargo bench --bench bench_background_pool --features runtime-prime-bgpool-rayon,rayon,runtime-tokio` (`./Cargo.toml:1227-1229`) |
-| `mutex_parity_*` | `cargo bench --bench bench_sync_mutex_parity --features sync-wrappers,tokio` (`./Cargo.toml:2194-2196`) |
-| `semaphore_bounded_concurrency` | `cargo bench --bench bench_sync_semaphore_parity --features sync-wrappers,tokio` (`./Cargo.toml:2199-2201`) |
-| `once_cell_parity_*` | `cargo bench --bench bench_sync_once_cell_parity --features sync-wrappers,tokio` (`./Cargo.toml:2204-2206`) |
-| `time_parity_*` | `cargo bench --bench bench_time_instant_parity --features sync-wrappers,tokio` (`./Cargo.toml:2209-2211`) |
-| `interval_*` | `cargo bench --bench bench_time_interval_parity --features sync-wrappers,tokio` (`./Cargo.toml:2214-2216`) |
-| `task_join_set_*` | `cargo bench --bench bench_task_join_set_parity --features tokio` (`./Cargo.toml:2219-2221`) |
+| `inbox_*` | `cargo bench --bench bench_inbox --features runtime-prime-inbox-alloc,runtime-tokio` (`./Cargo.toml:1182-1184`) |
+| `timer_*` | `cargo bench --bench bench_timer --features runtime-prime-timer,runtime-tokio` (`./Cargo.toml:1218-1220`) |
+| `reactor_wake_latency` | `cargo bench --bench bench_reactor --features runtime-prime-reactor,runtime-tokio` (`./Cargo.toml:1223-1225`) |
+| `local_exec_*` | `cargo bench --bench bench_local_executor --features runtime-prime-executor,runtime-prime-inbox-alloc,runtime-tokio` (`./Cargo.toml:1228-1230`) |
+| `spawn_*` | `cargo bench --bench bench_spawn_burst --features runtime-tokio,runtime-prime-executor,runtime-prime-inbox-alloc,runtime-prime-reactor,runtime-prime-bgpool` (`./Cargo.toml:1252-1254`) |
+| `runtime_swap_cross_core_spawn` | same features as spawn burst, `--bench bench_runtime_swap` (`./Cargo.toml:1247-1249`) |
+| `h2_runtime_swap_*`, `h2_load_5way` | `cargo bench --bench h2_runtime_swap --features http2,runtime-tokio,runtime-prime-executor,runtime-prime-inbox-alloc,runtime-prime-reactor,runtime-prime-bgpool,http-hyper` (`./Cargo.toml:1394-1397`) |
+| Compat cost, `bench_runtime_compat` rows without the wrapper | `cargo bench --bench bench_runtime_compat --features runtime-tokio,runtime-prime-executor,runtime-prime-inbox-alloc,runtime-prime-reactor,runtime-prime-bgpool,http2,tcp,http1,http-hyper,prime-tokio-compat-inverted` (`./Cargo.toml:1267-1269`; the last feature is added so the `_inverted` arms compile, `./Cargo.toml:1105-1108`) |
+| Compat cost, `bench_compat_libraries` rows without the wrapper | `cargo bench --bench bench_compat_libraries --features runtime-tokio,runtime-prime-executor,runtime-prime-inbox-alloc,runtime-prime-reactor,runtime-prime-bgpool,prime-tokio-compat,http2,tcp,http1` (`./Cargo.toml:1272-1274`) |
+| `serve` | `cargo bench --bench bench_serve_prime_vs_tokio --features runtime-prime-executor,runtime-prime-inbox-alloc,runtime-prime-reactor,runtime-prime-bgpool,http1,tokio` (`./Cargo.toml:2232-2234`) |
+| `bg_pool_*` (blocking offload) | `cargo bench --bench bench_background_pool --features runtime-prime-bgpool-rayon,rayon,runtime-tokio` (`./Cargo.toml:1233-1235`) |
+| `mutex_parity_*` | `cargo bench --bench bench_sync_mutex_parity --features sync-wrappers,tokio` (`./Cargo.toml:2200-2202`) |
+| `semaphore_bounded_concurrency` | `cargo bench --bench bench_sync_semaphore_parity --features sync-wrappers,tokio` (`./Cargo.toml:2205-2207`) |
+| `once_cell_parity_*` | `cargo bench --bench bench_sync_once_cell_parity --features sync-wrappers,tokio` (`./Cargo.toml:2210-2212`) |
+| `time_parity_*` | `cargo bench --bench bench_time_instant_parity --features sync-wrappers,tokio` (`./Cargo.toml:2215-2217`) |
+| `interval_*` | `cargo bench --bench bench_time_interval_parity --features sync-wrappers,tokio` (`./Cargo.toml:2220-2222`) |
+| `task_join_set_*` | `cargo bench --bench bench_task_join_set_parity --features tokio` (`./Cargo.toml:2225-2227`) |
 
 ## Gaps
 

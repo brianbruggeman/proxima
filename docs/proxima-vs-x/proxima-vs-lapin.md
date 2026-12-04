@@ -41,7 +41,7 @@ client
 
 Source: `client` (`examples/protocol_fleet.rs:358-363`). The body is an empty exchange, routing key `orders` and message `hello-amqp`. Here `bind` is a loopback address the example's own proxima listener serves, so the publish goes from proxima's client to a proxima handler, not to a RabbitMQ broker.
 
-Run: `cargo run -p proxima-lib --example protocol_fleet --features "http1-native,memcached-listener,memcached-client,dns-listener,dns-client,kafka-listener,kafka-client,mqtt-listener,mqtt-client,amqp-listener,amqp-client,sync-wrappers"`. The list is the manifest's `required-features` (`./Cargo.toml:1948-1958`). The file header's own Run line (`examples/protocol_fleet.rs:16-17`) omits `sync-wrappers`, so following the header alone leaves a required feature off. The example runs every protocol section in turn, not only AMQP.
+Run: `cargo run -p proxima-lib --example protocol_fleet --features "http1-native,memcached-listener,memcached-client,dns-listener,dns-client,kafka-listener,kafka-client,mqtt-listener,mqtt-client,amqp-listener,amqp-client,sync-wrappers"`. The list is the manifest's `required-features` (`./Cargo.toml:1954-1964`). The file header's own Run line (`examples/protocol_fleet.rs:16-17`) omits `sync-wrappers`, so following the header alone leaves a required feature off. The example runs every protocol section in turn, not only AMQP.
 
 The protocol crate's own API is one level down. `AmqpClientUpstream` (`proxima-amqp/src/client/pipe.rs:44`) is the async client `Pipe` that `Client` builds for you; constructing it by hand takes a transport and a config:
 

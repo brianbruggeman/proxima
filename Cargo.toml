@@ -515,6 +515,7 @@ serde_json = { version = "1.0.151", default-features = false, features = ["alloc
 tar = "0.4.46"
 flate2 = "1.1.10"
 reqwest = { version = "0.13.5", default-features = false, features = ["json", "rustls"] }
+tokio-postgres.workspace = true
 
 [lints]
 workspace = true
@@ -1187,6 +1188,11 @@ required-features = ["runtime-prime-inbox-alloc", "runtime-tokio"]
 name = "bench_ws_upstream"
 harness = false
 required-features = ["websocket-upstream", "tokio"]
+
+[[bench]]
+name = "bench_vsx_pgwire"
+harness = false
+required-features = ["pgwire-client", "tokio", "runtime-prime-executor", "runtime-prime-reactor", "runtime-prime-bgpool", "runtime-prime-inbox-alloc"]
 
 
 

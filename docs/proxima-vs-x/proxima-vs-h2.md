@@ -82,7 +82,7 @@ impl SendPipe for ConstantOk {
         .await?;
 ```
 
-Source: `ConstantOk` (`examples/h2_native_server.rs:33-78`). Run: `cargo run --example h2_native_server` (`examples/h2_native_server.rs:9`); its manifest entry needs features `http2` and `http-prime-deps` (`./Cargo.toml:1883-1885`), both in `default` (`./Cargo.toml:531-552`). `cargo tree --example h2_native_server -e normal -i tokio` is empty (`examples/h2_native_server.rs:12`).
+Source: `ConstantOk` (`examples/h2_native_server.rs:33-78`). Run: `cargo run --example h2_native_server` (`examples/h2_native_server.rs:9`); its manifest entry needs features `http2` and `http-prime-deps` (`./Cargo.toml:1889-1891`), both in `default` (`./Cargo.toml:532-553`). `cargo tree --example h2_native_server -e normal -i tokio` is empty (`examples/h2_native_server.rs:12`).
 
 That is h2 *prior knowledge* over cleartext (h2c). To take h1 and h2 on one port and let proxima sniff each connection, use `.any()`; to refuse everything but h2 on a port, use `.accept("h2")`:
 
@@ -105,7 +105,7 @@ That is h2 *prior knowledge* over cleartext (h2c). To take h1 and h2 on one port
 
 Source: `Listener::builder` (`examples/any_listener.rs:122-154`). Run: `cargo run --example any_listener --features http1-native` (`examples/any_listener.rs:25`). On the pinned port an h1 client gets no response at all (`examples/any_listener.rs:160-168`).
 
-For h2 over TLS, `.tls(TlsConfig)` decorates the same chain (`Listener::builder`, `examples/sugar_composition.rs:89-95`; feature `tls`, `./Cargo.toml:628`). That example proves the listener comes up; it does not make an h2 TLS request. The example points at `tests/e2e/listener_client_interop.rs` for the handshake proof (`examples/sugar_composition.rs:101-103`).
+For h2 over TLS, `.tls(TlsConfig)` decorates the same chain (`Listener::builder`, `examples/sugar_composition.rs:89-95`; feature `tls`, `./Cargo.toml:629`). That example proves the listener comes up; it does not make an h2 TLS request. The example points at `tests/e2e/listener_client_interop.rs` for the handshake proof (`examples/sugar_composition.rs:101-103`).
 
 Microbench:
 
@@ -189,7 +189,7 @@ Microbench: group `h2_client_get` (`benches/http/h2_client_jobs.rs:151`), three 
 - `proxima_H2ClientUpstream_connect_per_call` (`benches/http/h2_client_jobs.rs:158`): `H2ClientUpstream::call`, which connects and handshakes on every call. proxima has no warm-connection counterpart.
 - `h2_crate_connect_per_call` (`benches/http/h2_client_jobs.rs:163`): the `h2` crate handshaken per request, the like-for-like scope of the proxima arm.
 
-Run: `cargo bench --bench h2_client_jobs --features http2,tokio` (`[[bench]] name = "h2_client_jobs"`, `./Cargo.toml:2249`). No values are recorded here; they come from the next fresh run, with its date, machine and commit.
+Run: `cargo bench --bench h2_client_jobs --features http2,tokio` (`[[bench]] name = "h2_client_jobs"`, `./Cargo.toml:2255`). No values are recorded here; they come from the next fresh run, with its date, machine and commit.
 
 ### What proxima adds and lacks for these jobs
 
@@ -206,7 +206,7 @@ Adds:
 - **The server is one builder chain with the other wires.** The same handler serves h2c (`.h2()`), h1 and h2 together (`.any()`), TLS (`.tls(..)`) and h3 (`.quic()`; see [proxima-vs-h3-quinn.md](proxima-vs-h3-quinn.md)).
 - **No tokio.** `h2` requires tokio with `io-util` (`h2-0.4.15/Cargo.toml:102-104`). The example uses the native client over `PrimeTcpUpstream` with no tokio in the request path (`PrimeTcpUpstream`, `examples/h2_native_server.rs:5-6`).
 - **Admission.** A spec key caps in-flight requests and the listener sheds the rest with a real 503: `.spec("max_in_flight_requests", json!(1))` (`max_in_flight_requests`, `examples/any_listener_client_resilience.rs:173`).
-- **Cargo features.** Root feature `http2` is `proxima-http/http2-native` (`./Cargo.toml:619`); it is in `default` (`"http2", "http3"`, `./Cargo.toml:544`). `proxima-http`'s `http2-native` is the tokio-free base and its `http2` adds tokio (`http2-native`, `proxima-http/Cargo.toml:163-169`).
+- **Cargo features.** Root feature `http2` is `proxima-http/http2-native` (`./Cargo.toml:620`); it is in `default` (`"http2", "http3"`, `./Cargo.toml:545`). `proxima-http`'s `http2-native` is the tokio-free base and its `http2` adds tokio (`http2-native`, `proxima-http/Cargo.toml:163-169`).
 
 
 ## Answer table
@@ -233,9 +233,9 @@ Incumbent version: h2 0.4.15 (`./Cargo.lock:2056-2057`; registry copy
 
 Nothing in a library path. The root crate declares it optional with
 `features = ["unstable"]` (`./Cargo.toml:380`). It is enabled only by the
-`tokio` feature (`./Cargo.toml:716,724`), and the comment there says it is "only
+`tokio` feature (`./Cargo.toml:717,725`), and the comment there says it is "only
 used by benches/e2e tests comparing proxima's native h2 driver against it
-(never by proxima's own code)" (`./Cargo.toml:720-723`). The client call sites
+(never by proxima's own code)" (`./Cargo.toml:721-724`). The client call sites
 are `benches/http/h2_native_vs_h2_crate_e2e.rs:196-252`; the server on the h2
 crate is a bench-only listener, `benches/common/h2_external.rs:46,77`
 (its header says "bench-comparison code, not production code", `:8-9`). The
@@ -293,7 +293,7 @@ cargo bench -p proxima-protocols --bench hpack_huffman --features hpack
 ```
 
 Features are the `required-features` lines in `Cargo.toml`:
-`h2_native_frame` `./Cargo.toml:1358-1361`, `h2_native_vs_h2_crate` `:1364-1367`, `h2_native_vs_h2_crate_e2e` `:1370-1373`,
+`h2_native_frame` `./Cargo.toml:1364-1367`, `h2_native_vs_h2_crate` `:1364-1367`, `h2_native_vs_h2_crate_e2e` `:1370-1373`,
 `h2_native_vs_h2_crate_tail` `:1376-1379`, `h2_native_vs_h2_crate_alloc` `:1382-1385`; and `proxima-protocols/Cargo.toml:485`
 (`hpack_huffman`). `tail` and `alloc` are not criterion benches; they print
 their own tables (`h2_native_vs_h2_crate_tail.rs:21-23`,

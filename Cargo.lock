@@ -4637,6 +4637,7 @@ dependencies = [
  "thread_local",
  "time",
  "tokio",
+ "tokio-postgres",
  "tokio-rustls",
  "tokio-uring",
  "tokio-util",

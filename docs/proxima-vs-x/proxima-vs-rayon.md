@@ -163,7 +163,7 @@ for handle in handles {
 }
 ```
 
-Source: `spawn` (`benches/bench_background_pool.rs:108-113`; the first line of the loop is omitted). Run: `cargo bench --bench bench_background_pool --features runtime-prime-bgpool-rayon,rayon,runtime-tokio -- bg_pool_tiny_jobs` (`./Cargo.toml:1227-1229`; `benches/bench_background_pool.rs:17`).
+Source: `spawn` (`benches/bench_background_pool.rs:108-113`; the first line of the loop is omitted). Run: `cargo bench --bench bench_background_pool --features runtime-prime-bgpool-rayon,rayon,runtime-tokio -- bg_pool_tiny_jobs` (`./Cargo.toml:1233-1235`; `benches/bench_background_pool.rs:17`).
 
 From a `Runtime` handle the fluent form is `blocking(work).spawn()`, which hands the work to the background pool and returns the concrete result type:
 
@@ -225,7 +225,7 @@ One row per question. "n/a" in the rayon column means the question has no rayon-
 | can work run on a chosen pool | `install(pool, work)`, `installed_pool()` thread-local (`prime/src/os/par.rs:1760,1774`) | `ThreadPool::install` (`rayon-core-1.13.0/src/thread_pool/mod.rs:137`) |
 | how is split depth controlled | `chunk_threshold`, default 4 leaves per worker (`prime/src/os/par.rs:4-5`); `default_threshold_for` (`:63`) | upstream docs, not verified here |
 | can proxima use rayon's pool | yes: `RayonBackgroundPool` implements `BackgroundPool` over rayon's pool (`proxima-runtime/src/background_rayon.rs:1-14`), feature `rayon` (`proxima-runtime/Cargo.toml:24`) | n/a |
-| which features turn this on | umbrella `rayon` = `dep:rayon`, `proxima-runtime/rayon`, `prime?/rayon` (`./Cargo.toml:1012`); `runtime-prime-bgpool-rayon` (`./Cargo.toml:1060`, `prime/Cargo.toml:119`); `runtime-prime-bgpool-par` and `runtime-prime-bgpool-async` (`./Cargo.toml:1065,1070`, `prime/Cargo.toml:120,123`); `par.rs` is gated on `runtime-prime-bgpool-par` (`prime/src/os/par.rs:31`) | n/a |
+| which features turn this on | umbrella `rayon` = `dep:rayon`, `proxima-runtime/rayon`, `prime?/rayon` (`./Cargo.toml:1013`); `runtime-prime-bgpool-rayon` (`./Cargo.toml:1061`, `prime/Cargo.toml:119`); `runtime-prime-bgpool-par` and `runtime-prime-bgpool-async` (`./Cargo.toml:1066,1071`, `prime/Cargo.toml:120,123`); `par.rs` is gated on `runtime-prime-bgpool-par` (`prime/src/os/par.rs:31`) | n/a |
 | does it work without std | no: the pool needs `std` (`prime/Cargo.toml:118`); `proxima-runtime`'s `rayon` feature implies `std` (`proxima-runtime/Cargo.toml:24`) | no `no_std` feature: grep `no_std\|no-std` over `rayon-1.12.0/Cargo.toml`, `rayon-1.12.0/src/lib.rs` and `rayon-core-1.13.0/Cargo.toml` returns no hit |
 | is there async fan-out | `ProximaParStreamExt::par_stream`, gated on `runtime-prime-bgpool-async` (`prime/src/os/par.rs:985-987`), then `ProximaParStream::then` (`:1046`) and `then_ordered` (`:1075`); `map_async` (`:858`) | not verified here |
 | can blocking work leave a cooperative core | yes: `pool.spawn(write).await` yields the core while the pool runs the write (`benches/stream_no_block.rs:12-17`) | n/a (no async surface read here) |
@@ -241,7 +241,7 @@ Read this before the table, because the arm called `rayon` is not raw rayon in f
 - `proxima_rayon_backed` runs on rayon's own pool, so it measures proxima's wrapper over rayon, not proxima's pool.
 - Control, not a rayon pair: `tokio_spawn_blocking` is present in the first four groups (`:202,397,543,739`); its rows are on the tokio page.
 - Source-labelled design bias: `bg_pool_tiny_jobs` and `bg_pool_latency` are "design-favors: neither" (`:11,13`); `bg_pool_cpu_imbalanced`, `bg_pool_multi_producer` and `bg_pool_fork_join` are "design-favors: incumbent" (`:12,14,15`).
-- The `proxima_par_*` arms exist only with `runtime-prime-bgpool-par` (and the `map_async` and `par_stream` arms also with `runtime-prime-bgpool-async`); the bench's `required-features` omit both (`./Cargo.toml:1229`), and `scripts/bench-vs-rayon.sh` enables both (`scripts/bench-vs-rayon.sh:18`).
+- The `proxima_par_*` arms exist only with `runtime-prime-bgpool-par` (and the `map_async` and `par_stream` arms also with `runtime-prime-bgpool-async`); the bench's `required-features` omit both (`./Cargo.toml:1235`), and `scripts/bench-vs-rayon.sh` enables both (`scripts/bench-vs-rayon.sh:18`).
 - `proxima_par_iter_map_collect` builds a `Vec` and `rayon_par_iter` sums, so the pair is the nearest counterpart, not the same output; no rayon `par_iter().collect()` arm exists (see Gaps).
 - The tiny-jobs group runs `JOBS_PER_TRIAL = 1000` jobs (`:41`), criterion `sample_size(30)`, 1 s warm-up, 3 s measurement (`:46-48`).
 
@@ -294,10 +294,10 @@ The script does not run `bg_pool_latency` or `bg_pool_multi_producer`, so those 
 
 | rows | command |
 |---|---|
-| `bg_pool_latency`, `bg_pool_multi_producer` (pool arms only) | `cargo bench --bench bench_background_pool --features runtime-prime-bgpool-rayon,rayon,runtime-tokio -- bg_pool_latency` and the same with `-- bg_pool_multi_producer` (`./Cargo.toml:1227-1229`; group names at `benches/bench_background_pool.rs:431,575`) |
-| all groups without the script | `cargo bench --bench bench_background_pool --features runtime-prime-bgpool-rayon,runtime-prime-bgpool-par,runtime-prime-bgpool-async,rayon,runtime-tokio`; the `par.rs` arms are `#[cfg(feature = "runtime-prime-bgpool-par")]` (`benches/bench_background_pool.rs:1008,1048,1082,1225,1277,1321,1372`) and `par.rs` itself is gated on that feature (`prime/src/os/par.rs:31`); the `map_async` and `par_stream` arms also need `runtime-prime-bgpool-async` (`benches/bench_background_pool.rs:1155,1192`; `./Cargo.toml:1070`) |
+| `bg_pool_latency`, `bg_pool_multi_producer` (pool arms only) | `cargo bench --bench bench_background_pool --features runtime-prime-bgpool-rayon,rayon,runtime-tokio -- bg_pool_latency` and the same with `-- bg_pool_multi_producer` (`./Cargo.toml:1233-1235`; group names at `benches/bench_background_pool.rs:431,575`) |
+| all groups without the script | `cargo bench --bench bench_background_pool --features runtime-prime-bgpool-rayon,runtime-prime-bgpool-par,runtime-prime-bgpool-async,rayon,runtime-tokio`; the `par.rs` arms are `#[cfg(feature = "runtime-prime-bgpool-par")]` (`benches/bench_background_pool.rs:1008,1048,1082,1225,1277,1321,1372`) and `par.rs` itself is gated on that feature (`prime/src/os/par.rs:31`); the `map_async` and `par_stream` arms also need `runtime-prime-bgpool-async` (`benches/bench_background_pool.rs:1155,1192`; `./Cargo.toml:1071`) |
 | one group | append `-- bg_pool_tiny_jobs` (group names at `benches/bench_background_pool.rs:62,260,431,575,806`) |
-| `stream_no_block` (inline against offloaded blocking write; not a pair row) | `cargo bench --bench stream_no_block --features runtime-tokio,runtime-prime-bgpool,runtime-prime-bgpool-rayon,rayon` (`./Cargo.toml:1231-1233`; the bench's own comment, `benches/stream_no_block.rs:24`, space-separates them) |
+| `stream_no_block` (inline against offloaded blocking write; not a pair row) | `cargo bench --bench stream_no_block --features runtime-tokio,runtime-prime-bgpool,runtime-prime-bgpool-rayon,rayon` (`./Cargo.toml:1237-1239`; the bench's own comment, `benches/stream_no_block.rs:24`, space-separates them) |
 
 ## Gaps
 
@@ -312,7 +312,7 @@ Benches or arms that do not exist yet, and what would close each.
 | `bg_pool_latency` and `bg_pool_multi_producer` are not in `scripts/bench-vs-rayon.sh`'s group list (`:27-31`) | add them to `BENCH_GROUPS` |
 | allocation or profile evidence for the typed-against-boxed explanation of the tiny-jobs rows | an allocation count per arm for `bg_pool_tiny_jobs` |
 | no `TRIALS` mode | add one like `scripts/bench-vs-hyper.sh:35`, `:73` and `:84` |
-| stale comment | `./Cargo.toml:1066-1069` says `runtime-prime-bgpool-async` gives each worker a tokio `current_thread` runtime; `prime/Cargo.toml:121-123` says it drives futures with `futures::executor::block_on` and stays tokio-free. Fix the root comment |
+| stale comment | `./Cargo.toml:1067-1070` says `runtime-prime-bgpool-async` gives each worker a tokio `current_thread` runtime; `prime/Cargo.toml:121-123` says it drives futures with `futures::executor::block_on` and stays tokio-free. Fix the root comment |
 
 ## Where the designs differ
 
