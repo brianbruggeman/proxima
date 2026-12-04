@@ -18,7 +18,7 @@ No rdkafka code appears on this page. rdkafka is not in `./Cargo.lock` or the ca
 
 ### The two front doors
 
-proxima has one client and one listener for every protocol. `Client::builder` (`src/client/handle.rs:188`) starts a client, and a method from `ClientProtocolExt` (`src/client/protocol.rs:23`) names the protocol and the dial target as a DSN, a connection string such as `kafka://broker[:port]`. `build()` is lazy, so no socket opens until the first `send()` (`src/client/protocol.rs:22-23`). `Client::call` (`src/client/handle.rs:209`) takes a verb and a path and returns a request builder; `send()` runs it.
+proxima has one client and one listener for every protocol. `Client::builder` (`src/client/handle.rs:188`) starts a client, and a method from `ClientProtocolExt` (`src/client/protocol.rs:25`) names the protocol and the dial target as a DSN, a connection string such as `kafka://broker[:port]`. `build()` is lazy, so no socket opens until the first `send()` (`src/client/protocol.rs:22-23`). `Client::call` (`src/client/handle.rs:209`) takes a verb and a path and returns a request builder; `send()` runs it.
 
 ```rust
 use proxima::{Client, ClientProtocolExt};
@@ -62,7 +62,7 @@ let ResponseBody::Produce(produce_response) = decoded else {
 
 Source: `client` (`examples/protocol_fleet.rs:238-260`). `record_set` is empty here; the facade carries record sets as an opaque blob and never parses them (`proxima-kafka/src/lib.rs:47-53`). `bind` is a loopback address the example's own proxima listener serves, so the produce goes from proxima's client to a proxima handler, not to a Kafka broker.
 
-Run: `cargo run -p proxima-lib --example protocol_fleet --features "http1-native,memcached-listener,memcached-client,dns-listener,dns-client,kafka-listener,kafka-client,mqtt-listener,mqtt-client,amqp-listener,amqp-client,sync-wrappers"`. The list is the manifest's `required-features` (`./Cargo.toml:1954-1964`). The file header's own Run line (`examples/protocol_fleet.rs:16-17`) omits `sync-wrappers`, so following the header alone leaves a required feature off. The example runs every protocol section in turn, not only Kafka.
+Run: `cargo run -p proxima-lib --example protocol_fleet --features "http1-native,memcached-listener,memcached-client,dns-listener,dns-client,kafka-listener,kafka-client,mqtt-listener,mqtt-client,amqp-listener,amqp-client,sync-wrappers"`. The list is the manifest's `required-features` (`./Cargo.toml:1963-1971`). The file header's own Run line (`examples/protocol_fleet.rs:16-17`) omits `sync-wrappers`, so following the header alone leaves a required feature off. The example runs every protocol section in turn, not only Kafka.
 
 The protocol crate's own API is one level down. `KafkaClientUpstream` (`proxima-kafka/src/client/pipe.rs:42`) is the async client `Pipe` that `Client` builds for you, and it has typed `produce` (`proxima-kafka/src/client/pipe.rs:85`) and `fetch` (`proxima-kafka/src/client/pipe.rs:102`) methods that take and return the wire structs. Constructing it by hand takes a transport and a config:
 
