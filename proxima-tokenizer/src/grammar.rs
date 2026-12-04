@@ -49,31 +49,42 @@ impl CharSet {
         inside != self.negated
     }
 
-    /// Whether any code point in `lo..=hi` matches.
-    #[must_use]
-    pub fn intersects(&self, lo: u32, hi: u32) -> bool {
-        if !self.negated {
-            return self.ranges.iter().any(|range| range.lo <= hi && lo <= range.hi);
-        }
-        // negated: some point in lo..=hi must escape every range
+    /// How much of `lo..=hi` this class matches.
+    pub(crate) fn coverage(&self, lo: u32, hi: u32) -> Coverage {
         let mut spans: Vec<(u32, u32)> = self.ranges.iter().map(|range| (range.lo, range.hi)).collect();
         spans.sort_unstable();
-        let mut next = lo;
+        let any = spans.iter().any(|&(start, end)| start <= hi && lo <= end);
+        let mut next = Some(lo);
         for (start, end) in spans {
-            if start > next {
-                break;
-            }
-            if end >= next {
-                match end.checked_add(1) {
-                    Some(after) => next = after,
-                    None => return false,
-                }
-            }
-            if next > hi {
-                return false;
+            match next {
+                Some(from) if start <= from && end >= from => next = end.checked_add(1),
+                _ => {}
             }
         }
-        next <= hi
+        let all = next.is_none_or(|from| from > hi);
+        if self.negated {
+            Coverage::of(!all, !any)
+        } else {
+            Coverage::of(any, all)
+        }
+    }
+}
+
+/// How much of a code point interval a [`CharSet`] matches.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Coverage {
+    None,
+    Partial,
+    All,
+}
+
+impl Coverage {
+    fn of(any: bool, all: bool) -> Self {
+        match (any, all) {
+            (_, true) => Self::All,
+            (true, false) => Self::Partial,
+            (false, false) => Self::None,
+        }
     }
 }
 

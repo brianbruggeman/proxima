@@ -8,7 +8,7 @@ use alloc::rc::Rc;
 use alloc::vec;
 use alloc::vec::Vec;
 
-use crate::grammar::{Element, Grammar, RuleId};
+use crate::grammar::{Coverage, Element, Grammar, RuleId};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 struct Pos {
@@ -28,16 +28,31 @@ struct Utf8 {
     acc: u32,
     remaining: u8,
     total: u8,
+    // every completion of the prefix leads to the same stacks, which were
+    // already advanced when the lead byte was read; only the count of
+    // continuation bytes is left, so `acc` and `total` are zero and equal
+    // prefixes of any lead byte are one key
+    settled: bool,
 }
 
 enum Fed {
     Invalid,
+    Settled,
     Pending(Utf8),
     Char(u32),
 }
 
 impl Utf8 {
     fn feed(self, byte: u8) -> Fed {
+        if self.settled {
+            if byte & 0xC0 != 0x80 {
+                return Fed::Invalid;
+            }
+            return match self.remaining {
+                1 => Fed::Settled,
+                _ => Fed::Pending(Self { remaining: self.remaining - 1, ..self }),
+            };
+        }
         if self.remaining == 0 {
             return match byte {
                 0x00..=0x7F => Fed::Char(u32::from(byte)),
@@ -52,7 +67,7 @@ impl Utf8 {
         }
         let acc = (self.acc << 6) | u32::from(byte & 0x3F);
         if self.remaining > 1 {
-            return Fed::Pending(Self { acc, remaining: self.remaining - 1, total: self.total });
+            return Fed::Pending(Self { acc, remaining: self.remaining - 1, ..self });
         }
         let long_enough = acc >= MIN_FOR_LENGTH[usize::from(self.total)];
         if long_enough && char::from_u32(acc).is_some() {
@@ -63,7 +78,7 @@ impl Utf8 {
     }
 
     fn open(acc: u8, remaining: u8) -> Fed {
-        Fed::Pending(Self { acc: u32::from(acc), remaining, total: remaining })
+        Fed::Pending(Self { acc: u32::from(acc), remaining, total: remaining, settled: false })
     }
 }
 
@@ -106,9 +121,9 @@ impl<'g> Machine<'g> {
     pub(super) fn advance(&self, key: &Key, byte: u8) -> Option<Key> {
         match key.utf8.feed(byte) {
             Fed::Invalid => None,
-            Fed::Pending(utf8) => self
-                .prefix_can_match(&key.stacks, utf8)
-                .then(|| Key { stacks: Rc::clone(&key.stacks), utf8 }),
+            Fed::Settled => Some(Key { stacks: Rc::clone(&key.stacks), utf8: Utf8::default() }),
+            Fed::Pending(utf8) if utf8.settled => Some(Key { stacks: Rc::clone(&key.stacks), utf8 }),
+            Fed::Pending(utf8) => self.pend(key, utf8),
             Fed::Char(code_point) => {
                 let stacks = self.step_char(&key.stacks, code_point);
                 (!stacks.is_empty()).then(|| Key { stacks: Rc::new(stacks), utf8: Utf8::default() })
@@ -116,20 +131,39 @@ impl<'g> Machine<'g> {
         }
     }
 
-    // llama.cpp rejects a partial UTF-8 sequence no live stack could finish
-    // (`llama_grammar_match_partial_char`); keeping it would intern a dead
-    // state per lead byte.
-    fn prefix_can_match(&self, stacks: &StackSet, utf8: Utf8) -> bool {
+    // A partial UTF-8 sequence is refused when no live stack could finish it
+    // (`llama_grammar_match_partial_char`), which keeps a dead state per lead
+    // byte out of the table. When every live stack top treats the whole span
+    // of code points the prefix can still become alike, the stacks are
+    // advanced now and only the continuation count is kept: a negated class
+    // would otherwise intern one state per distinct prefix, tens of
+    // thousands over the 3 and 4 byte leads.
+    fn pend(&self, key: &Key, utf8: Utf8) -> Option<Key> {
         let shift = 6 * u32::from(utf8.remaining);
         let low = (utf8.acc << shift).max(MIN_FOR_LENGTH[usize::from(utf8.total)]);
         let high = ((utf8.acc << shift) | ((1 << shift) - 1)).min(MAX_CODE_POINT);
-        low <= high
-            && stacks.iter().any(|stack| {
-                let element = stack
-                    .last()
-                    .and_then(|&top| self.alternative(top).and_then(|alt| alt.get(top.elem as usize)));
-                matches!(element, Some(Element::Chars(set)) if set.intersects(low, high))
-            })
+        if low > high {
+            return None;
+        }
+        let mut seen_all = false;
+        for stack in key.stacks.iter() {
+            let element = stack
+                .last()
+                .and_then(|&top| self.alternative(top).and_then(|alt| alt.get(top.elem as usize)));
+            if let Some(Element::Chars(set)) = element {
+                match set.coverage(low, high) {
+                    Coverage::None => {}
+                    Coverage::All => seen_all = true,
+                    Coverage::Partial => return Some(Key { stacks: Rc::clone(&key.stacks), utf8 }),
+                }
+            }
+        }
+        if !seen_all {
+            return None;
+        }
+        let stacks = self.step_char(&key.stacks, low);
+        let settled = Utf8 { acc: 0, remaining: utf8.remaining, total: 0, settled: true };
+        (!stacks.is_empty()).then(|| Key { stacks: Rc::new(stacks), utf8: settled })
     }
 
     fn alternative(&self, pos: Pos) -> Option<&'g [Element]> {
