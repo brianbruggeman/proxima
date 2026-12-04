@@ -72,19 +72,12 @@ const FLASH_LIMITS: FlashLimits = FlashLimits {
 };
 
 /// One lane per four reduced elements, held between a simdgroup and the build-time caps.
-#[cfg(feature = "metal-wide-cooperative-reduce")]
 fn with_reduce_widening(granted: Executes) -> Executes {
     granted.with_reduce_widening(
         Some(4),
         u32::try_from(crate::sized::WIDE_COOPERATIVE_REDUCE_MAX_WIDTH).ok(),
         u32::try_from(crate::sized::BROADCAST_REDUCE_MAX_WIDTH).ok(),
     )
-}
-
-/// Feature off: every cooperative reduce stays one simdgroup wide.
-#[cfg(not(feature = "metal-wide-cooperative-reduce"))]
-fn with_reduce_widening(granted: Executes) -> Executes {
-    granted
 }
 
 /// What the Metal renderer executes, as the value the binder admits fusions by.

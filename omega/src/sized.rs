@@ -158,7 +158,7 @@ pub const SIMD_WIDTH: u64 = 32;
 // `COOPERATIVE_REDUCE_PREFETCH_REGISTERS` is the per-lane register budget a
 // broadcast epilogue's operand prefetch shares across its operands.
 
-// `BROADCAST_REDUCE_MAX_WIDTH` (only with `metal-wide-cooperative-reduce`) and
+// `BROADCAST_REDUCE_MAX_WIDTH` and
 // `COOPERATIVE_REDUCE_BROADCAST_SIMD_FOLD` come in through the `include!`
 // above -- the width cap and the partial-combine structure of a reduce that
 // carries a broadcast epilogue (a row normalization); see

@@ -555,28 +555,26 @@ fn emit_sizing_consts() {
         ));
     }
 
-    if env::var_os("CARGO_FEATURE_METAL_WIDE_COOPERATIVE_REDUCE").is_some() {
-        let max_width = require_multiple_of_thirty_two(
+    let max_width = require_multiple_of_thirty_two(
+        "wide_cooperative_reduce.max_width",
+        require_nonzero(
             "wide_cooperative_reduce.max_width",
-            require_nonzero(
-                "wide_cooperative_reduce.max_width",
-                resolve_int(&root, "wide_cooperative_reduce", "max_width"),
-            ),
-        );
-        out.push_str(&format!(
-            "pub const WIDE_COOPERATIVE_REDUCE_MAX_WIDTH: u64 = {max_width};\n"
-        ));
-        let broadcast_max_width = require_multiple_of_thirty_two(
+            resolve_int(&root, "wide_cooperative_reduce", "max_width"),
+        ),
+    );
+    out.push_str(&format!(
+        "pub const WIDE_COOPERATIVE_REDUCE_MAX_WIDTH: u64 = {max_width};\n"
+    ));
+    let broadcast_max_width = require_multiple_of_thirty_two(
+        "wide_cooperative_reduce.broadcast_max_width",
+        require_nonzero(
             "wide_cooperative_reduce.broadcast_max_width",
-            require_nonzero(
-                "wide_cooperative_reduce.broadcast_max_width",
-                resolve_int(&root, "wide_cooperative_reduce", "broadcast_max_width"),
-            ),
-        );
-        out.push_str(&format!(
-            "pub const BROADCAST_REDUCE_MAX_WIDTH: u64 = {broadcast_max_width};\n"
-        ));
-    }
+            resolve_int(&root, "wide_cooperative_reduce", "broadcast_max_width"),
+        ),
+    );
+    out.push_str(&format!(
+        "pub const BROADCAST_REDUCE_MAX_WIDTH: u64 = {broadcast_max_width};\n"
+    ));
 
     let linear_thread_limit = require_within_u32(
         "grid.linear_thread_limit",
