@@ -75,6 +75,12 @@ What proxima adds or lacks for this job:
 - Adds: tokens arrive through the `on_token` callback of `generate_streaming`, so a caller sees each token as it is decoded.
 - Lacks: llama.cpp's own command-line tool; this is a library call wrapped in an example, and its settings come from `PROXIMA_*` environment variables (`examples/gguf_generate.rs:73-75`).
 
+Microbench: the proxima child in `kv_scoreboard` is `decode_gbps_baseline`, not `gguf_generate`; it times the same `generate_streaming` call.
+
+| arm (proxima / incumbent) | what both arms time | proxima | incumbent | ratio | date | machine | commit | runs |
+|---|---|---|---|---|---|---|---|---|
+| `generate_streaming` (`proxima-model-interop/examples/decode_gbps_baseline.rs:547`) / `llama_decode` (`tools/llama-arm/src/decode.rs:234`), in-process arm spawned by `run_inproc` (`proxima-model-interop/examples/kv_scoreboard.rs:2412`) | decode ms per token, greedy, same GGUF, same prompt token ids, token budget, KV types and context size; both reduced by `decode_span_ms_per_token` over per-step records (`proxima-model-interop/examples/kv_scoreboard.rs:693`); the in-process arm offloads every layer (`GPU_LAYERS`, `tools/llama-arm/src/decode.rs:69`) | rerun pending | rerun pending | rerun pending (lower is better) | rerun pending | rerun pending | rerun pending | rerun pending |
+
 ### Serve a model over HTTP
 
 llama.cpp: the in-tree scoreboard harness starts `llama-server` itself. This is how it builds the command line (model, flash attention, parallel slots, batch sizes, context, KV types, host and port).
@@ -176,6 +182,8 @@ What proxima adds or lacks for this job:
 - Lacks: model switching. One model is loaded at startup and held for the process lifetime (`examples/openai_serve_gguf.rs:30-38`, `:352-357`).
 - Not shown here: the incumbent's behaviour on any of these three points; this page has no `llama-server` source to cite for them (upstream docs, not verified here).
 
+Microbench: none in the tree yet. A bench must time one completion request, from request sent to last token, through proxima's `serve_http` running `ChatCompletions` and through `llama-server`, same GGUF, same prompt token ids, same token budget. The `llama-server` side is already timed over HTTP by `run_llama` (`proxima-model-interop/examples/kv_scoreboard.rs:2300`); the proxima side is not, because `kv_scoreboard` runs proxima as a child that calls `generate_streaming` with no HTTP server in the loop.
+
 ### Choose GPU layers
 
 llama.cpp: the harness turns a layer count into `-ngl`, with `all` for "every layer".
@@ -202,6 +210,13 @@ What proxima adds or lacks for this job:
 
 - Adds: the harness maps `gpu_layers = 0` to llama's `-ngl 0`, so one `ServingConfig` drives both arms (`proxima-model-interop/examples/kv_scoreboard.rs:2085-2088`).
 - Lacks: partial offload on the example's command line; its backend argument is `cpu` or `gpu` only (`examples/gguf_generate.rs:31-32`).
+
+Microbench: the offload is applied on the `llama-server` arm only; the in-process arm always loads with 99 layers (`GPU_LAYERS`, `tools/llama-arm/src/decode.rs:69`), so it has no CPU row here.
+
+| arm (proxima / incumbent) | what both arms time | proxima | incumbent | ratio | date | machine | commit | runs |
+|---|---|---|---|---|---|---|---|---|
+| `gpu_layers` (`proxima-model-interop/examples/decode_gbps_baseline.rs:369`) / `llama_gpu_layers_args` (`proxima-model-interop/examples/kv_scoreboard.rs:2218`), `gpu_layers` 0 against `-ngl 0` | decode ms per token on CPU, same GGUF, same prompt token ids, greedy; incumbent is the `llama-server` timer, which includes server overhead, definition at `DECODE_MS` (`proxima-model-interop/examples/kv_scoreboard.rs:3291`) | rerun pending | rerun pending | rerun pending (lower is better) | rerun pending | rerun pending | rerun pending | rerun pending |
+| `gpu_layers` (`proxima-model-interop/examples/decode_gbps_baseline.rs:369`) / `llama_gpu_layers_args` (`proxima-model-interop/examples/kv_scoreboard.rs:2218`), `gpu_layers` below 0 against `-ngl all` | decode ms per token with every layer on the GPU (Metal or CUDA), same GGUF, same prompt token ids, greedy; incumbent is the `llama-server` timer, definition at `DECODE_MS` (`proxima-model-interop/examples/kv_scoreboard.rs:3291`) | rerun pending | rerun pending | rerun pending (lower is better) | rerun pending | rerun pending | rerun pending | rerun pending |
 
 ## Measured
 
@@ -468,6 +483,7 @@ Only arms, harness flags and installs that do not exist yet:
 | stage prompt files | `wp_84.txt` to `wp_4069.txt` are read from `DIR` (`kv_scoreboard.rs:49-50`) and not vendored; commit a generator or the files |
 | incumbent build that loads every MiniCPM GGUF | the harness pins b11671 for the in-process arm only; which llama.cpp commit loads each MiniCPM file is not recorded; the rerun's I12 row records the build used |
 | in-process llama arm on CUDA and CPU | `tools/llama-arm` pins a macOS dylib name (`tools/llama-arm/src/lib.rs:35`); a Linux library name and sha are not defined |
+| proxima HTTP serve arm | a client that sends the same token-id prompt to `openai_serve_gguf` (started through `serve_http`, `examples/openai_serve_gguf.rs:374`) and records time to first token and decode per token, beside the two `POST /completion` requests `run_llama` sends (`proxima-model-interop/examples/kv_scoreboard.rs:2300`); closes the Microbench of "Serve a model over HTTP" |
 | arms on other omega backends | no WGSL or HIP arm against llama.cpp |
 
 ## Where the designs differ
