@@ -657,6 +657,83 @@ required-features = ["alloc"]
 name = "training_api"
 required-features = ["cpu", "train"]
 
+# these tests read `tests/support`, whose oracle is `omega::cpu_step`
+[[test]]
+name = "cached_attention_coop_load_parity"
+required-features = ["cpu"]
+
+[[test]]
+name = "cached_attention_decode_split_parity"
+required-features = ["cpu"]
+
+[[test]]
+name = "cached_attention_generic_forms_narrow_cache_parity"
+required-features = ["cpu"]
+
+[[test]]
+name = "cached_attention_merged_row_tiled_parity"
+required-features = ["cpu"]
+
+[[test]]
+name = "cached_attention_partial_rotary_parity"
+required-features = ["cpu"]
+
+[[test]]
+name = "cached_attention_row_tiled_cpu_gate"
+required-features = ["cpu"]
+
+[[test]]
+name = "cached_attention_sink_parity"
+required-features = ["cpu"]
+
+[[test]]
+name = "cached_attention_sink_rows_parity"
+required-features = ["cpu"]
+
+[[test]]
+name = "cached_attention_two_pass_wiring_dump"
+required-features = ["cpu"]
+
+[[test]]
+name = "cached_attention_whole_planes_parity"
+required-features = ["cpu"]
+
+[[test]]
+name = "cached_softmax_weights_rows_parity"
+required-features = ["cpu"]
+
+[[test]]
+name = "metal_cached_attention_group_width_parity"
+required-features = ["cpu"]
+
+[[test]]
+name = "metal_real_forward"
+required-features = ["cpu"]
+
+[[test]]
+name = "plan_refit_parity"
+required-features = ["cpu"]
+
+[[test]]
+name = "qwen3_gqa_qk_norm_two_range_parity"
+required-features = ["cpu"]
+
+[[test]]
+name = "reduce_epilogue_fusion_parity"
+required-features = ["cpu"]
+
+[[test]]
+name = "rmsnorm_epilogue_bit_identity"
+required-features = ["cpu"]
+
+[[test]]
+name = "rmsnorm_fused_epilogue_cost"
+required-features = ["cpu"]
+
+[[test]]
+name = "row_376_cached_attention_batched"
+required-features = ["cpu"]
+
 [[example]]
 name = "real_forward_packed_probe"
 required-features = ["alloc"]
@@ -680,6 +757,14 @@ required-features = ["test-support"]
 [[example]]
 name = "record_scaled_e3m2_fixtures"
 required-features = ["test-support"]
+
+[[example]]
+name = "matvec_roofline_ladder"
+required-features = ["cpu"]
+
+[[example]]
+name = "row_376_cached_attention_timed_cells"
+required-features = ["cpu"]
 
 [dev-dependencies]
 anyhow = "1.0.104"
