@@ -150,9 +150,15 @@ impl Client {
     /// The backend (prime h1 by default) resolves through the same registry
     /// as every other spec, so the body streams lazily. Reach for `builder()`
     /// when you also need a proxy, retry, or an injected runtime.
-    pub fn http(url: impl Into<String>) -> Result<Self, ProximaError> {
+    ///
+    /// The url is taken as bytes: a `&'static str` or a moved `String` is not
+    /// copied at the call. It is checked as UTF-8 and parsed once, here, so a
+    /// malformed url is refused now rather than at the first request. A
+    /// borrowed non-static `&str` needs `.to_owned()`.
+    pub fn http(url: impl Into<Bytes>) -> Result<Self, ProximaError> {
+        let bytes: Bytes = url.into();
         let mut spec = serde_json::Map::new();
-        spec.insert("http".to_string(), Value::String(url.into()));
+        spec.insert("http".to_string(), Value::from(url_str("http", &bytes)?));
         Self::from_value(Value::Object(spec))
     }
 
@@ -162,9 +168,13 @@ impl Client {
     /// payload. The one-liner for a load generator / liveness prober that
     /// cares about completion, not content. Maps to the spec
     /// `{"http": url, "response": {"body": "drain", "headers": "framing"}}`.
-    pub fn http_discard(url: impl Into<String>) -> Result<Self, ProximaError> {
+    pub fn http_discard(url: impl Into<Bytes>) -> Result<Self, ProximaError> {
+        let bytes: Bytes = url.into();
         let mut spec = serde_json::Map::new();
-        spec.insert("http".to_string(), Value::String(url.into()));
+        spec.insert(
+            "http".to_string(),
+            Value::from(url_str("http_discard", &bytes)?),
+        );
         spec.insert(
             "response".to_string(),
             serde_json::json!({ "body": "drain", "headers": "framing" }),
@@ -505,6 +515,12 @@ impl SendPipe for Client {
 #[derive(Default)]
 pub struct ClientBuilder {
     spec: serde_json::Map<String, Value>,
+    /// the `http`/`https` url as the caller gave it, with the method's name for
+    /// error text; held as bytes (no copy of a `&'static str` or a moved
+    /// `String`) until `build()` checks and writes it once.
+    http_url: Option<(&'static str, Bytes)>,
+    /// the `proxy` url, held the same way until `build()`.
+    proxy_url: Option<Bytes>,
     extra_factories: Vec<Arc<dyn PipeFactory>>,
     #[cfg(any(
         feature = "tokio-runtime",
@@ -516,6 +532,12 @@ pub struct ClientBuilder {
         )
     ))]
     runtime: Option<Arc<dyn Runtime>>,
+}
+
+/// Check held url bytes as UTF-8 without copying; the error names the method.
+fn url_str<'a>(method: &str, bytes: &'a Bytes) -> Result<&'a str, ProximaError> {
+    core::str::from_utf8(bytes)
+        .map_err(|err| ProximaError::Config(format!("`.{method}()` url is not valid UTF-8: {err}")))
 }
 
 /// A protocol defined outside this crate, plugged into `Client` (the
@@ -634,6 +656,19 @@ impl ClientBuilder {
     // into scope — the method is on the page because you imported it. The
     // `.auth(ClientAuth)` escape hatch stays inherent.
 
+    /// Hold the dial url as bytes for `build()` — the one door `.http()` and
+    /// `.https()` share. `method` names the caller in a non-UTF-8 error.
+    pub(crate) fn hold_http_url(mut self, method: &'static str, url: Bytes) -> Self {
+        self.http_url = Some((method, url));
+        self
+    }
+
+    /// Hold the egress proxy url as bytes for `build()`.
+    pub(crate) fn hold_proxy_url(mut self, url: Bytes) -> Self {
+        self.proxy_url = Some(url);
+        self
+    }
+
     /// Merge an arbitrary spec key (retry, synth, name, …) — same shape as a
     /// `[[pipe]]` entry. Lets the builder express anything `from_value` can.
     #[must_use]
@@ -739,7 +774,14 @@ impl ClientBuilder {
 
     /// Build the immutable client.
     pub fn build(self) -> Result<Client, ProximaError> {
-        let spec = Value::Object(self.spec);
+        let mut map = self.spec;
+        if let Some((method, bytes)) = &self.http_url {
+            map.insert("http".to_string(), Value::from(url_str(method, bytes)?));
+        }
+        if let Some(bytes) = &self.proxy_url {
+            map.insert("proxy".to_string(), Value::from(url_str("proxy", bytes)?));
+        }
+        let spec = Value::Object(map);
         check_prime_http_spec(&spec)?;
         Ok(Client {
             inner: Arc::new(Inner {
@@ -1787,6 +1829,54 @@ mod tests {
             .expect("result set");
         assert_eq!(status, 200);
         assert_eq!(&body[..], b"hello");
+    }
+
+    #[test]
+    fn builder_holds_a_static_str_url_without_copying_it() {
+        const URL: &str = "http://example.test/v1";
+        let builder = Client::builder().http(URL);
+        let (method, held) = builder.http_url.as_ref().expect("url held until build");
+        assert_eq!(*method, "http");
+        assert!(
+            std::ptr::eq(held.as_ptr(), URL.as_ptr()),
+            "no copy at the call"
+        );
+        let proxy: &'static str = "http://proxy.test:3128";
+        let builder = Client::builder().proxy(proxy);
+        let held = builder.proxy_url.as_ref().expect("proxy held until build");
+        assert!(
+            std::ptr::eq(held.as_ptr(), proxy.as_ptr()),
+            "no copy at the call"
+        );
+    }
+
+    #[test]
+    fn non_utf8_url_is_a_build_error_naming_the_method() {
+        let bad: &'static [u8] = &[0x68, 0x74, 0x74, 0x70, 0x3a, 0xff];
+        let message = |outcome: Result<Client, ProximaError>| match outcome {
+            Err(ProximaError::Config(text)) => text,
+            other => panic!("expected a config error, got {:?}", other.map(|_| ())),
+        };
+        let http = message(Client::builder().http(bad).build());
+        assert!(
+            http.starts_with("`.http()` url is not valid UTF-8"),
+            "{http}"
+        );
+        let https = message(Client::builder().https(bad).build());
+        assert!(
+            https.starts_with("`.https()` url is not valid UTF-8"),
+            "{https}"
+        );
+        let proxy = message(Client::builder().http("http://a.test").proxy(bad).build());
+        assert!(
+            proxy.starts_with("`.proxy()` url is not valid UTF-8"),
+            "{proxy}"
+        );
+        let direct = message(Client::http(bad));
+        assert!(
+            direct.starts_with("`.http()` url is not valid UTF-8"),
+            "{direct}"
+        );
     }
 
     #[cfg(all(

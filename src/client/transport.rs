@@ -4,6 +4,8 @@
 //! route. Lowers to the `transport` / `proxy` spec keys [`mod@crate::load`]'s
 //! factory dispatch reads.
 
+use bytes::Bytes;
+
 use crate::client::handle::ClientBuilder;
 use proxima_config::sugar::SpecBuilder;
 
@@ -68,7 +70,7 @@ pub trait ClientTransportExt: Sized {
     /// # Ok::<(), proxima::ProximaError>(())
     /// ```
     #[must_use]
-    fn proxy(self, url: impl Into<String>) -> Self;
+    fn proxy(self, url: impl Into<Bytes>) -> Self;
 }
 
 impl ClientTransportExt for ClientBuilder {
@@ -84,8 +86,8 @@ impl ClientTransportExt for ClientBuilder {
         self.set("transport", "quic")
     }
 
-    fn proxy(self, url: impl Into<String>) -> Self {
-        self.set("proxy", url.into())
+    fn proxy(self, url: impl Into<Bytes>) -> Self {
+        self.hold_proxy_url(url.into())
     }
 }
 

@@ -9,6 +9,8 @@
 //! including `redis`/`pgwire`, migrated off their old bespoke inherent
 //! methods (Section E of the builder-sugar design).
 
+use bytes::Bytes;
+
 use crate::client::handle::ClientBuilder;
 use proxima_config::sugar::SpecBuilder;
 
@@ -21,7 +23,10 @@ use proxima_config::sugar::SpecBuilder;
 /// `.send()`), so every example here is a complete, side-effect-free proof
 /// of composition: no socket is ever touched.
 pub trait ClientProtocolExt: Sized {
-    /// Point at an HTTP upstream base url (the `http` key).
+    /// Point at an HTTP upstream base url (the `http` key). The url is held as
+    /// bytes (`&'static str`, `String` and `Bytes` are not copied at the call)
+    /// and checked when `.build()` runs; a borrowed non-static `&str` needs
+    /// `.to_owned()`.
     ///
     /// ```
     /// use proxima::{Client, ClientProtocolExt};
@@ -30,7 +35,7 @@ pub trait ClientProtocolExt: Sized {
     /// # Ok::<(), proxima::ProximaError>(())
     /// ```
     #[must_use]
-    fn http(self, url: impl Into<String>) -> Self;
+    fn http(self, url: impl Into<Bytes>) -> Self;
 
     /// HTTPS base url — the `http` key with an `https` scheme; TLS falls out
     /// of the scheme, so this is `.http()` with an https url.
@@ -42,7 +47,7 @@ pub trait ClientProtocolExt: Sized {
     /// # Ok::<(), proxima::ProximaError>(())
     /// ```
     #[must_use]
-    fn https(self, url: impl Into<String>) -> Self;
+    fn https(self, url: impl Into<Bytes>) -> Self;
 
     /// Point at a gRPC upstream base url (the `grpc` key — gRPC over h2).
     ///
@@ -179,12 +184,12 @@ pub trait ClientProtocolExt: Sized {
 }
 
 impl ClientProtocolExt for ClientBuilder {
-    fn http(self, url: impl Into<String>) -> Self {
-        self.set("http", url.into())
+    fn http(self, url: impl Into<Bytes>) -> Self {
+        self.hold_http_url("http", url.into())
     }
 
-    fn https(self, url: impl Into<String>) -> Self {
-        self.set("http", url.into())
+    fn https(self, url: impl Into<Bytes>) -> Self {
+        self.hold_http_url("https", url.into())
     }
 
     fn grpc(self, url: impl Into<String>) -> Self {

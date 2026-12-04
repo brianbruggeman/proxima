@@ -62,7 +62,7 @@ fn measure_prime_vs_wire_tokio_dial_latency() {
         })
     };
 
-    let prime = dial(Client::http(&url).expect("prime client"));
+    let prime = dial(Client::http(url.clone()).expect("prime client"));
     let tokio_wire = dial(
         Client::builder()
             .spec("http", json!(url))
