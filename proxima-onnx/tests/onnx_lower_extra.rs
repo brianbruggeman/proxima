@@ -15,8 +15,11 @@ use proxima_onnx::messages::{AttributeProto, GraphProto, NodeProto, TensorProto,
 use proxima_tensor::cpu::evaluate_named;
 use proxima_tensor::op::ConstantLiteral;
 
-const TOLERANCE: f32 = 1e-5;
-const ALTERATION: f32 = 1e-3;
+#[macro_use]
+#[path = "support/compare.rs"]
+mod compare;
+
+use compare::{TOLERANCE, altered, max_abs_difference};
 
 fn float_tensor(name: &'static str, dims: &[i64], data: &[f32]) -> TensorProto<'static> {
     TensorProto {
@@ -111,21 +114,6 @@ fn run(
         .expect("the lowered program evaluates on the cpu backend");
     let (data, shape) = evaluated.get(output).expect("the graph output is present");
     Ok((data.to_vec(), shape.to_vec()))
-}
-
-fn max_abs_difference(actual: &[f32], expected: &[f32]) -> f32 {
-    assert_eq!(actual.len(), expected.len(), "element counts differ");
-    actual
-        .iter()
-        .zip(expected)
-        .map(|(left, right)| (left - right).abs())
-        .fold(0.0, f32::max)
-}
-
-fn altered(expected: &[f32]) -> Vec<f32> {
-    let mut copy = expected.to_vec();
-    copy[0] += ALTERATION;
-    copy
 }
 
 const LAYER_NORM_INPUT: [f32; 8] = [1.0, 2.0, 3.0, 4.0, 2.0, 4.0, 6.0, 8.0];
@@ -361,21 +349,6 @@ fn onnx_lower_extra_expand_rejects_a_shape_that_cannot_broadcast() {
         matches!(&outcome, Err(LowerError::UnsupportedShape { op_type, .. }) if op_type == "Expand"),
         "{outcome:?}"
     );
-}
-
-// macros keep the element type inferred from the library calls they reach, never spelled
-macro_rules! assert_close {
-    ($label:expr, $actual:expr, $expected:expr) => {{
-        let actual = $actual;
-        let expected = $expected;
-
-        assert!(
-            max_abs_difference(&actual, &expected) <= TOLERANCE,
-            "{}: {actual:?}",
-            $label
-        );
-        assert!(max_abs_difference(&actual, &altered(&expected)) > TOLERANCE);
-    }};
 }
 
 macro_rules! assert_activation_on {
@@ -1000,9 +973,7 @@ fn onnx_lower_extra_reduce_l2_do_not_keepdims() {
     assert_close!(
         "ReduceL2",
         actual,
-        [
-            2.236_068, 5.0, 7.810_25, 10.630_146, 13.453_624, 16.278_821
-        ]
+        [2.236_068, 5.0, 7.810_25, 10.630_146, 13.453_624, 16.278_821]
     );
     assert_eq!(shape, vec![3, 2]);
 }
