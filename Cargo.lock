@@ -5285,6 +5285,7 @@ dependencies = [
  "bon",
  "bytes",
  "conflaguration",
+ "criterion",
  "futures",
  "proxima-lib",
  "proxima-net",
@@ -5299,6 +5300,7 @@ dependencies = [
  "tempfile",
  "tokio",
  "toml 0.8.23",
+ "tower",
 ]
 
 [[package]]
