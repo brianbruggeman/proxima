@@ -5,18 +5,20 @@ use core::ops::ControlFlow;
 #[cfg(feature = "gpu")]
 use omega::config::{KvPaddingPolicy, RuntimeConfig, SelectionMode};
 
-use super::*;
+#[cfg(feature = "cuda")]
+use super::cuda_resident_plans::{
+    CudaPlanIdentity, CudaPlanKey, CudaResidentPlans, same_width_class,
+};
 #[cfg(feature = "gpu")]
 use super::warm_up::WarmUp;
-#[cfg(feature = "cuda")]
-use super::cuda_resident_plans::{CudaPlanIdentity, CudaPlanKey, CudaResidentPlans, same_width_class};
+use super::*;
 #[cfg(all(feature = "cuda", feature = "interop-bgpool"))]
 use crate::cuda_async::{
     CudaGpuService, CudaPlanOptions, OwnedBlock, OwnedGpuInputs, validate_cuda_plan_options,
 };
+use crate::rope_scaling::rope_cos_sin;
 #[cfg(all(feature = "cuda", feature = "interop-bgpool"))]
 use omega::device_owner::{PlanLease, PlanRegistryError};
-use crate::rope_scaling::rope_cos_sin;
 #[cfg(all(feature = "cuda", feature = "interop-bgpool"))]
 use proxima_core::ProximaError;
 use proxima_core::ServingState;
@@ -105,26 +107,42 @@ pub(crate) fn validate_omega_runtime_config(config: &ServingConfig) -> Result<()
 mod configured_runtime_tests {
     use super::*;
     use crate::generate::prompt_cache_key::CacheKey;
-    use proxima_tensor::map::{self, IndexMap};
-    use proxima_tensor::{ScalarOp};
-    use proxima_numeric::{DType};
     #[cfg(all(feature = "metal-output-placement", target_os = "macos"))]
     use omega::config::DenseMmaInputLayout;
+    use proxima_numeric::DType;
     #[cfg(all(feature = "metal-output-placement", target_os = "macos"))]
     use proxima_numeric::float_layout::FloatLayout;
+    use proxima_telemetry::metric::Counter;
+    use proxima_tensor::ScalarOp;
+    use proxima_tensor::map::{self, IndexMap};
 
     #[test]
     fn kv_padding_decision_refuses_a_padded_width_on_an_unfused_plan() {
-        assert_eq!(kv_padding_decision(KvPaddingPolicy::Auto, None, true), Ok(true));
-        assert_eq!(kv_padding_decision(KvPaddingPolicy::Auto, Some(true), false), Err(()));
-        assert_eq!(kv_padding_decision(KvPaddingPolicy::Padded, None, true), Ok(true));
-        assert_eq!(kv_padding_decision(KvPaddingPolicy::Padded, None, false), Err(()));
+        assert_eq!(
+            kv_padding_decision(KvPaddingPolicy::Auto, None, true),
+            Ok(true)
+        );
+        assert_eq!(
+            kv_padding_decision(KvPaddingPolicy::Auto, Some(true), false),
+            Err(())
+        );
+        assert_eq!(
+            kv_padding_decision(KvPaddingPolicy::Padded, None, true),
+            Ok(true)
+        );
+        assert_eq!(
+            kv_padding_decision(KvPaddingPolicy::Padded, None, false),
+            Err(())
+        );
         assert_eq!(
             kv_padding_decision(KvPaddingPolicy::Exact, Some(true), true),
             Ok(true),
             "the width was already bound padded, so the decision must keep that width"
         );
-        assert_eq!(kv_padding_decision(KvPaddingPolicy::Exact, Some(false), false), Ok(false));
+        assert_eq!(
+            kv_padding_decision(KvPaddingPolicy::Exact, Some(false), false),
+            Ok(false)
+        );
     }
 
     #[test]
@@ -139,11 +157,17 @@ mod configured_runtime_tests {
         let from_config = BackendRuntime::new(&configured).dense_mma_input_layout;
         let from_default = BackendRuntime::new(&ServingConfig::default()).dense_mma_input_layout;
 
-        assert_eq!(from_config, Some(DenseMmaInputLayout::explicit(FloatLayout::BF16)));
+        assert_eq!(
+            from_config,
+            Some(DenseMmaInputLayout::explicit(FloatLayout::BF16))
+        );
         assert_eq!(from_default, None);
         let oracle_policy =
             DenseMmaInputLayout::explicit(FloatLayout::BF16).apply_to(configured.numeric_policy);
-        assert!(oracle_policy.input_rounding, "the cpu oracle gets the grant the plan gets");
+        assert!(
+            oracle_policy.input_rounding,
+            "the cpu oracle gets the grant the plan gets"
+        );
         assert!(!configured.numeric_policy.input_rounding);
     }
 
@@ -189,8 +213,14 @@ mod configured_runtime_tests {
 
     #[test]
     fn warm_is_idempotent_and_leaves_evaluation_results_unchanged() {
-        let cold = ServingConfig { gpu_layers: 0, ..ServingConfig::default() };
-        let warmed = ServingConfig { gpu_layers: crate::GPU_LAYERS_ALL, ..ServingConfig::default() };
+        let cold = ServingConfig {
+            gpu_layers: 0,
+            ..ServingConfig::default()
+        };
+        let warmed = ServingConfig {
+            gpu_layers: crate::GPU_LAYERS_ALL,
+            ..ServingConfig::default()
+        };
         let unwarmed_bits = evaluated_bits(&mut BackendRuntime::new(&cold));
 
         let driver = omega::backend::GpuDriver::for_target();
@@ -199,7 +229,10 @@ mod configured_runtime_tests {
         let mut runtime = BackendRuntime::new(&warmed);
         let warmed_bits = evaluated_bits(&mut runtime);
 
-        assert_eq!(first, second, "a second warm must report what the first did");
+        assert_eq!(
+            first, second,
+            "a second warm must report what the first did"
+        );
         assert_eq!(
             warmed_bits, unwarmed_bits,
             "warming must not change a single output bit"
@@ -209,7 +242,10 @@ mod configured_runtime_tests {
 
     #[test]
     fn a_new_runtime_starts_warm_up_exactly_when_it_has_a_driver_to_warm() {
-        let config = ServingConfig { gpu_layers: crate::GPU_LAYERS_ALL, ..ServingConfig::default() };
+        let config = ServingConfig {
+            gpu_layers: crate::GPU_LAYERS_ALL,
+            ..ServingConfig::default()
+        };
         let mut runtime = BackendRuntime::new(&config);
 
         assert_eq!(
@@ -218,7 +254,10 @@ mod configured_runtime_tests {
             "a worker starts for a runtime that selected a driver, and only then"
         );
         runtime.settle_warm();
-        assert!(runtime.warmed(), "settling joins the worker and leaves the runtime warm");
+        assert!(
+            runtime.warmed(),
+            "settling joins the worker and leaves the runtime warm"
+        );
         runtime.settle_warm();
         assert!(runtime.warmed(), "a second settle is a no-op");
     }
@@ -302,18 +341,20 @@ mod configured_runtime_tests {
         values: QuantizedBlock<'_>,
     ) -> (Evaluated, u64) {
         let declared = BTreeSet::from(["values"]);
-        let _ = omega::backend::stage_totals();
-        let evaluated = runtime
-            .evaluate_segment(
-                program,
-                &[1, 1],
-                &[("values", values)],
-                &[NodeId(1)],
-                &declared,
-                None,
-            )
-            .expect("negate segment evaluates");
-        (evaluated, omega::backend::stage_totals().block_copied_bytes)
+        Counter::isolated(|| {
+            let _ = omega::backend::stage_totals();
+            let evaluated = runtime
+                .evaluate_segment(
+                    program,
+                    &[1, 1],
+                    &[("values", values)],
+                    &[NodeId(1)],
+                    &declared,
+                    None,
+                )
+                .expect("negate segment evaluates");
+            (evaluated, omega::backend::stage_totals().block_copied_bytes)
+        })
     }
 
     fn wide_negate_program() -> Vec<Op> {
@@ -445,14 +486,22 @@ mod configured_runtime_tests {
                     None,
                 )
                 .expect("a two-element elementwise program evaluates");
-            evaluated.get(NodeId(1)).expect("the output node").0.to_vec()
+            evaluated
+                .get(NodeId(1))
+                .expect("the output node")
+                .0
+                .to_vec()
         };
 
         let negated = evaluate(&negate_program);
         let identity = evaluate(&identity_program);
 
         assert_eq!(negated, [-3.0, 4.0]);
-        assert_eq!(identity, [3.0, -4.0], "the second program ran the first one's plan");
+        assert_eq!(
+            identity,
+            [3.0, -4.0],
+            "the second program ran the first one's plan"
+        );
     }
 
     #[cfg(all(feature = "cuda", not(target_os = "macos")))]
@@ -474,7 +523,11 @@ mod configured_runtime_tests {
                 .expect("a two-element elementwise program evaluates");
             (
                 program.as_ptr() as usize,
-                evaluated.get(NodeId(1)).expect("the output node").0.to_vec(),
+                evaluated
+                    .get(NodeId(1))
+                    .expect("the output node")
+                    .0
+                    .to_vec(),
             )
         };
 
@@ -657,7 +710,8 @@ mod narrow_cache_refusal_tests {
     fn a_binary32_cache_needs_no_fused_reader() {
         let plan = unfused_reader_plan();
 
-        refuse_narrow_cache_without_fused_reader(&plan, (None, None)).expect("binary32 reads anywhere");
+        refuse_narrow_cache_without_fused_reader(&plan, (None, None))
+            .expect("binary32 reads anywhere");
     }
 
     #[test]
@@ -1026,7 +1080,12 @@ impl LayerCache {
 
     /// # Errors
     /// [`InteropError::Numeric`] when a row is not whole blocks of its format.
-    pub(super) fn append(&mut self, even: &[f32], odd: &[f32], value: &[f32]) -> Result<(), InteropError> {
+    pub(super) fn append(
+        &mut self,
+        even: &[f32],
+        odd: &[f32],
+        value: &[f32],
+    ) -> Result<(), InteropError> {
         self.k_even.extend(even)?;
         self.k_odd.extend(odd)?;
         self.v.extend(value)?;
@@ -1161,8 +1220,12 @@ mod layer_cache_truncate_tests {
             .iter()
             .flat_map(|(_, _, value)| value.clone())
             .collect();
-        speculative.append(&even_batch, &odd_batch, &value_batch).expect("kv rows store");
-        speculative.truncate(2, even_odd_row, v_row).expect("kv rows store");
+        speculative
+            .append(&even_batch, &odd_batch, &value_batch)
+            .expect("kv rows store");
+        speculative
+            .truncate(2, even_odd_row, v_row)
+            .expect("kv rows store");
 
         assert_eq!(speculative.k_even, incremental.k_even);
         assert_eq!(speculative.k_odd, incremental.k_odd);
@@ -1174,7 +1237,9 @@ mod layer_cache_truncate_tests {
     #[test]
     fn truncate_at_full_length_is_a_no_op() {
         let mut cache = LayerCache::test_new();
-        cache.append(&[1.0, 2.0], &[3.0, 4.0], &[5.0]).expect("kv rows store");
+        cache
+            .append(&[1.0, 2.0], &[3.0, 4.0], &[5.0])
+            .expect("kv rows store");
         let before = cache.clone();
 
         cache.truncate(1, 2, 1).expect("kv rows store");
@@ -1189,7 +1254,9 @@ mod layer_cache_truncate_tests {
     #[test]
     fn truncate_to_zero_positions_empties_every_leaf() {
         let mut cache = LayerCache::test_new();
-        cache.append(&[1.0, 2.0], &[3.0, 4.0], &[5.0, 6.0]).expect("kv rows store");
+        cache
+            .append(&[1.0, 2.0], &[3.0, 4.0], &[5.0, 6.0])
+            .expect("kv rows store");
 
         cache.truncate(0, 2, 2).expect("kv rows store");
 
@@ -1274,7 +1341,8 @@ mod layer_cache_sealing_tests {
         summarize: Option<BlockSummarizer>,
     ) {
         let widths = widths_for(layers);
-        seal_attention_layers(layers, &widths, block_tokens, horizon_rows, summarize).expect("kv rows store");
+        seal_attention_layers(layers, &widths, block_tokens, horizon_rows, summarize)
+            .expect("kv rows store");
     }
 
     fn value_sum(_k_even: &[f32], _k_odd: &[f32], value: &[f32], _even_odd_row: usize) -> Vec<f32> {
@@ -1285,7 +1353,9 @@ mod layer_cache_sealing_tests {
         let mut cache = LayerCache::test_ring(KvRing::new(4, 0, 2, 1, 0), 8);
         for position in 0..8 {
             let (even, odd, value) = row_at(position);
-            cache.append_at(position, &even, &odd, &value).expect("kv rows store");
+            cache
+                .append_at(position, &even, &odd, &value)
+                .expect("kv rows store");
         }
         cache
     }
@@ -1369,7 +1439,9 @@ mod layer_cache_sealing_tests {
 
         for position in 5..10 {
             let (row_even, row_odd, row_value) = row_at(position);
-            attention(&mut layers, 0).append(&row_even, &row_odd, &row_value).expect("kv rows store");
+            attention(&mut layers, 0)
+                .append(&row_even, &row_odd, &row_value)
+                .expect("kv rows store");
         }
         seal(&mut layers, 4, 1, None);
 
@@ -1479,13 +1551,19 @@ mod layer_cache_sealing_tests {
         let mut cache = cache_with_rows(9);
         cache.seal(2, 4, 1);
 
-        cache.summarize_sealed(2, 1, value_sum).expect("kv rows store");
+        cache
+            .summarize_sealed(2, 1, value_sum)
+            .expect("kv rows store");
         assert_eq!(cache.block_summaries, vec![vec![60.0f32], vec![220.0f32]]);
-        cache.summarize_sealed(2, 1, value_sum).expect("kv rows store");
+        cache
+            .summarize_sealed(2, 1, value_sum)
+            .expect("kv rows store");
         assert_eq!(cache.block_summaries, vec![vec![60.0f32], vec![220.0f32]]);
 
         cache.truncate(5, 2, 1).expect("kv rows store");
-        cache.summarize_sealed(2, 1, value_sum).expect("kv rows store");
+        cache
+            .summarize_sealed(2, 1, value_sum)
+            .expect("kv rows store");
         assert_eq!(cache.block_summaries, vec![vec![60.0f32]]);
     }
 
@@ -1548,7 +1626,9 @@ mod layer_cache_sealing_tests {
         let (even, odd, value) = row_at(position);
         cache.append(&even, &odd, &value).expect("kv rows store");
         cache.seal(2, 4, 1);
-        cache.summarize_sealed(2, 1, key_minmax).expect("kv rows store");
+        cache
+            .summarize_sealed(2, 1, key_minmax)
+            .expect("kv rows store");
     }
 
     #[test]
@@ -2273,7 +2353,8 @@ pub(super) fn layer_cache_checksum(cache: &LayerCacheState) -> (usize, f64) {
         |values: &[f32]| -> f64 { values.iter().map(|value| f64::from(value.abs())).sum() };
     let sum_abs_packed = |rows: &PackedRows| -> f64 {
         let mut values = Vec::new();
-        rows.decode_all(&mut values).map_or(0.0, |()| sum_abs(&values))
+        rows.decode_all(&mut values)
+            .map_or(0.0, |()| sum_abs(&values))
     };
     match cache {
         LayerCacheState::Attention(cache) => (
@@ -2281,7 +2362,10 @@ pub(super) fn layer_cache_checksum(cache: &LayerCacheState) -> (usize, f64) {
             sum_abs_packed(&cache.k_even) + sum_abs_packed(&cache.k_odd) + sum_abs_packed(&cache.v),
         ),
         LayerCacheState::DenseAttention(cache) => (
-            cache.k_first.elements() + cache.k_second.elements() + cache.k_pass.elements() + cache.v.elements(),
+            cache.k_first.elements()
+                + cache.k_second.elements()
+                + cache.k_pass.elements()
+                + cache.v.elements(),
             sum_abs_packed(&cache.k_first)
                 + sum_abs_packed(&cache.k_second)
                 + sum_abs_packed(&cache.k_pass)
@@ -2760,9 +2844,8 @@ pub(super) fn push_kv_named_blocks<'call>(
                 let shape = KvPadShape::for_cache(cache, kv_bound_extent, *even_odd_row, *v_row);
                 if device_resident.get(layer).copied().unwrap_or(false) {
                     let resident_leaf = |codec: Option<Codec>| {
-                        codec.map_or(QuantizedBlock::Float32(&[]), |codec| QuantizedBlock::Packed {
-                            codec,
-                            bytes: &[],
+                        codec.map_or(QuantizedBlock::Float32(&[]), |codec| {
+                            QuantizedBlock::Packed { codec, bytes: &[] }
                         })
                     };
                     let (key_codec, value_codec) = device_codec;
@@ -3575,7 +3658,10 @@ impl BackendRuntime {
         let Some(identity) = self.resident_home else {
             return;
         };
-        if !self.decode_plans.is_empty() || !self.placed_plans.is_empty() || !self.kv_buffers.is_empty() {
+        if !self.decode_plans.is_empty()
+            || !self.placed_plans.is_empty()
+            || !self.kv_buffers.is_empty()
+        {
             return;
         }
         let resident = resident_plans::take(&identity);
@@ -3807,7 +3893,10 @@ impl BackendRuntime {
         let finished_early = self.warm_up.warmed();
         self.warm_up.settle();
         if !finished_early {
-            debug!(wait_us = started.elapsed().as_micros() as u64, "evaluation waited for driver warm-up");
+            debug!(
+                wait_us = started.elapsed().as_micros() as u64,
+                "evaluation waited for driver warm-up"
+            );
         }
     }
 
@@ -3934,8 +4023,8 @@ impl BackendRuntime {
                 &grant,
                 is_kv_input,
             )
-                .map(|pads| self.kv_padding.resolves(pads))
-                .map_err(Into::into)
+            .map(|pads| self.kv_padding.resolves(pads))
+            .map_err(Into::into)
         };
         match probed {
             Ok(pads) => {
@@ -3987,7 +4076,11 @@ impl BackendRuntime {
     /// Selects the `(cache input, new-rows output)` pairs whose attention KV the following
     /// evaluations keep on the device, `cached_rows` being the valid host rows at the first
     /// upload; an empty set restores host round trips and requires a prior drain.
-    pub(crate) fn set_kv_carry(&mut self, pairs: Vec<(NodeId, NodeId, NumericFormat)>, cached_rows: u64) {
+    pub(crate) fn set_kv_carry(
+        &mut self,
+        pairs: Vec<(NodeId, NodeId, NumericFormat)>,
+        cached_rows: u64,
+    ) {
         self.kv_carry_pairs = pairs;
         self.kv_carry_cached_rows = cached_rows;
         self.kv_carry_accepted = false;
@@ -4006,7 +4099,11 @@ impl BackendRuntime {
     /// by moving the valid-row count back.
     pub(super) fn accept_kv_rows(&mut self, kept: u64) -> Result<(), InteropError> {
         #[cfg(feature = "cuda")]
-        if let Some(plan) = self.active_cuda_shape.as_ref().and_then(|shape| self.plans.get_mut(shape)) {
+        if let Some(plan) = self
+            .active_cuda_shape
+            .as_ref()
+            .and_then(|shape| self.plans.get_mut(shape))
+        {
             omega::backend::accept_cuda_rows(plan, kept)?;
         }
         #[cfg(not(feature = "cuda"))]
@@ -4019,7 +4116,11 @@ impl BackendRuntime {
         #[cfg(feature = "cuda")]
         {
             let mut drained = Vec::new();
-            for plan in self.plans.values_mut().chain(self.segment_plans.values_mut()) {
+            for plan in self
+                .plans
+                .values_mut()
+                .chain(self.segment_plans.values_mut())
+            {
                 drained.extend(omega::backend::drain_cuda_appended_rows(plan)?);
             }
             Ok(drained)
@@ -4201,11 +4302,17 @@ impl BackendRuntime {
             let freshly_built = self.plan_misses != misses_before;
             #[cfg(not(feature = "cuda"))]
             let freshly_built = false;
-            if matches!(self.engine, Engine::Gpu) && (freshly_built || !self.kv_pad.contains_key(&key)) {
+            if matches!(self.engine, Engine::Gpu)
+                && (freshly_built || !self.kv_pad.contains_key(&key))
+            {
                 let graph_pads = omega::backend::plan_pads_kv(plan, |name| {
                     name.starts_with(KV_CACHE_INPUT_PREFIX)
                 });
-                match kv_padding_decision(self.kv_padding, self.kv_pad.get(&key).copied(), graph_pads) {
+                match kv_padding_decision(
+                    self.kv_padding,
+                    self.kv_pad.get(&key).copied(),
+                    graph_pads,
+                ) {
                     Ok(pads) => {
                         self.kv_pad.insert(key, pads);
                     }
@@ -4398,9 +4505,7 @@ impl BackendRuntime {
                 .map(String::as_str)
                 .chain(resident_names.iter().copied())
                 .collect::<BTreeSet<_>>();
-            service
-                .release_resident_names(&invalidated_names)
-                .await?;
+            service.release_resident_names(&invalidated_names).await?;
             let owned = if resident.is_empty() {
                 None
             } else {
@@ -5967,7 +6072,10 @@ impl BackendRuntime {
     }
 
     pub(super) fn resolve_kept_plan<'cache, PlanType>(
-        cache: &'cache mut alloc::collections::BTreeMap<(usize, usize, Vec<NodeId>, bool, u64), PlanType>,
+        cache: &'cache mut alloc::collections::BTreeMap<
+            (usize, usize, Vec<NodeId>, bool, u64),
+            PlanType,
+        >,
         plan_hits: &mut usize,
         plan_misses: &mut usize,
         shape: (usize, usize, Vec<NodeId>, bool, u64),
@@ -6353,11 +6461,20 @@ impl BackendRuntime {
     /// Full binds the retained CPU steps have performed, summed over classes.
     #[cfg(test)]
     pub(super) fn cpu_plan_binds(&self) -> u64 {
-        self.cpu_plans.values().map(proxima_tensor::cpu::CpuStepPlan::binds).sum()
+        self.cpu_plans
+            .values()
+            .map(proxima_tensor::cpu::CpuStepPlan::binds)
+            .sum()
     }
 
-    #[cfg(all(feature = "metal", feature = "metal-output-placement", target_os = "macos"))]
-    pub(super) fn bind_grant(&self) -> Result<proxima_tensor::Executes, omega::backend::BackendError> {
+    #[cfg(all(
+        feature = "metal",
+        feature = "metal-output-placement",
+        target_os = "macos"
+    ))]
+    pub(super) fn bind_grant(
+        &self,
+    ) -> Result<proxima_tensor::Executes, omega::backend::BackendError> {
         Ok(proxima_tensor::Executes::CPU)
     }
 
@@ -6419,7 +6536,12 @@ impl BackendRuntime {
         Ok(Vec::new())
     }
 
-    pub(crate) fn set_kv_carry(&mut self, _pairs: Vec<(NodeId, NodeId, NumericFormat)>, _cached_rows: u64) {}
+    pub(crate) fn set_kv_carry(
+        &mut self,
+        _pairs: Vec<(NodeId, NodeId, NumericFormat)>,
+        _cached_rows: u64,
+    ) {
+    }
 
     pub(crate) fn set_kv_cached_rows(&mut self, _cached_rows: u64) {}
 
@@ -6541,16 +6663,18 @@ impl BackendRuntime {
                 expert_sources,
             )?);
         }
-        Ok(proxima_tensor::cpu::evaluate_quantized_named_with_kernel_policy(
-            program,
-            symbols,
-            named,
-            outputs,
-            (&mut self.free_buffers, &mut self.validated_weight_nodes),
-            expert_sources,
-            false,
-            self.cpu_numeric_policy,
-        )?)
+        Ok(
+            proxima_tensor::cpu::evaluate_quantized_named_with_kernel_policy(
+                program,
+                symbols,
+                named,
+                outputs,
+                (&mut self.free_buffers, &mut self.validated_weight_nodes),
+                expert_sources,
+                false,
+                self.cpu_numeric_policy,
+            )?,
+        )
     }
 }
 
@@ -6632,7 +6756,10 @@ mod resident_strided_identity_tests {
         let second_identity = resident_source_identity(block);
         let payload_unchanged = resident_payload_matches(&owned.blocks[0].block, block);
 
-        assert_eq!(second_identity, cached_identity, "identity is stable across calls");
+        assert_eq!(
+            second_identity, cached_identity,
+            "identity is stable across calls"
+        );
         assert!(
             payload_unchanged,
             "the gathered Packed bytes the cuda path owns equal the strided source's runs"
@@ -6682,10 +6809,10 @@ mod omega_async_serving_tests {
     use prime::os::core_shard::{current_core, spawn_on_current_core};
     use prime::os::runtime::PrimeRuntime;
     use proxima::CoreId;
-    use proxima_primitives::pipe::CreditAcquireError;
-    use proxima_tensor::map::{self, IndexMap};
-    use proxima_tensor::{ScalarOp};
     use proxima_numeric::{DType, NumericPolicy};
+    use proxima_primitives::pipe::CreditAcquireError;
+    use proxima_tensor::ScalarOp;
+    use proxima_tensor::map::{self, IndexMap};
     use std::boxed::Box;
     use std::sync::mpsc;
     use std::time::Duration;
@@ -6899,7 +7026,11 @@ mod omega_async_serving_tests {
                 ..RuntimeConfig::default()
             };
 
-            let checked = validate_cuda_plan_options(runtime.numeric, runtime.exact_activations, Some(&runtime));
+            let checked = validate_cuda_plan_options(
+                runtime.numeric,
+                runtime.exact_activations,
+                Some(&runtime),
+            );
 
             assert!(checked.is_ok(), "{name} must be accepted: {checked:?}");
         }
@@ -8362,7 +8493,10 @@ where
     )
 }
 
-#[cfg(all(feature = "cuda", not(all(feature = "metal-output-placement", target_os = "macos"))))]
+#[cfg(all(
+    feature = "cuda",
+    not(all(feature = "metal-output-placement", target_os = "macos"))
+))]
 impl Drop for BackendRuntime {
     fn drop(&mut self) {
         if let Some((home, identity)) = self.cuda_home.take() {
@@ -8392,7 +8526,11 @@ mod host_cache_format_tests {
             packed_rows_bytes(&PackedRows::from_values(&half, plane).expect("binary16 encodes"))
         };
         let host = held(&even_plane) + held(&odd_plane) + held(&value_row);
-        let device = kv_cache_format::step_write_bytes((&half, &half), 1, [(SLIDING_HEAD_DIM / 2, SLIDING_HEAD_DIM)]);
+        let device = kv_cache_format::step_write_bytes(
+            (&half, &half),
+            1,
+            [(SLIDING_HEAD_DIM / 2, SLIDING_HEAD_DIM)],
+        );
 
         assert_eq!(host, 2 * 2 * SLIDING_HEAD_DIM);
         assert_eq!(device, 2 * 2 * SLIDING_HEAD_DIM);

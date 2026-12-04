@@ -500,9 +500,7 @@ pub(super) fn pipeline_for(
             .transpose()?
         {
             let rows = geometry.rows_per_simdgroup;
-            if let Ok((_, grid)) =
-                crate::msl::kernel_dispatch_shape(bound, numeric_policy, knobs)
-            {
+            if let Ok((_, grid)) = crate::msl::kernel_dispatch_shape(bound, numeric_policy, knobs) {
                 let feature_total: u64 = block
                     .feature_axes
                     .iter()
@@ -1265,6 +1263,7 @@ pub fn shared_stage_totals() -> crate::backend::StageTotals {
 #[cfg(all(test, feature = "instrument"))]
 pub(super) mod host_bookkeeping_instrument_tests {
     use proxima_telemetry::counter;
+    use proxima_telemetry::metric::Counter;
 
     use super::{
         EXPERT_BUFFERS_LOOKUP_CALLS, EXPERT_BUFFERS_LOOKUP_TICKS, RETIRE_SCAN_CALLS,
@@ -1276,39 +1275,24 @@ pub(super) mod host_bookkeeping_instrument_tests {
     /// snapshot after a run sees them printed in the struct's OWN fields, not
     /// silently zeroed out. `metal_stage_totals()` snapshot-and-resets
     /// process-global `Counter` statics that real dispatch code (and other
-    /// concurrently running tests) also increments, so this asserts a FLOOR
-    /// (this test's own contribution can only ever be added to by a
-    /// concurrent writer, never subtracted) instead of an exact value against
-    /// a shared, resettable counter — no lock, no serialization needed.
+    /// concurrently running tests) also moves, and a concurrent swap can zero
+    /// a value between this test's add and its read. The read therefore runs
+    /// inside [`Counter::isolated`], where the counters are private to this
+    /// thread and the totals are exact.
     #[test]
     fn new_host_bookkeeping_fields_print_in_stage_totals() {
-        counter!(RETIRE_SCAN_CALLS, 3);
-        counter!(RETIRE_SCAN_TICKS, 7);
-        counter!(EXPERT_BUFFERS_LOOKUP_CALLS, 1);
-        counter!(EXPERT_BUFFERS_LOOKUP_TICKS, 2);
+        let totals = Counter::isolated(|| {
+            counter!(RETIRE_SCAN_CALLS, 3);
+            counter!(RETIRE_SCAN_TICKS, 7);
+            counter!(EXPERT_BUFFERS_LOOKUP_CALLS, 1);
+            counter!(EXPERT_BUFFERS_LOOKUP_TICKS, 2);
+            metal_stage_totals()
+        });
 
-        let totals = metal_stage_totals();
-
-        assert!(
-            totals.retire_scan_calls >= 3,
-            "expected at least this test's own 3, got {}",
-            totals.retire_scan_calls
-        );
-        assert!(
-            totals.retire_scan_ticks >= 7,
-            "expected at least this test's own 7, got {}",
-            totals.retire_scan_ticks
-        );
-        assert!(
-            totals.expert_buffers_lookup_calls >= 1,
-            "expected at least this test's own 1, got {}",
-            totals.expert_buffers_lookup_calls
-        );
-        assert!(
-            totals.expert_buffers_lookup_ticks >= 2,
-            "expected at least this test's own 2, got {}",
-            totals.expert_buffers_lookup_ticks
-        );
+        assert_eq!(totals.retire_scan_calls, 3);
+        assert_eq!(totals.retire_scan_ticks, 7);
+        assert_eq!(totals.expert_buffers_lookup_calls, 1);
+        assert_eq!(totals.expert_buffers_lookup_ticks, 2);
     }
 }
 
@@ -1398,7 +1382,12 @@ pub(super) fn upload_block(
         // `Vec<f16>` this allocates is dropped every call regardless.
         Some("half") => upload_block_as_half(device, data).map(|buffer| (buffer, 0)),
         Some(_) => upload_block_as_float(device, data, resident_name),
-        None => Err(EmitError::UnsupportedDType { node, dtype, backend: "metal" }.into()),
+        None => Err(EmitError::UnsupportedDType {
+            node,
+            dtype,
+            backend: "metal",
+        }
+        .into()),
     }
 }
 
@@ -2179,8 +2168,13 @@ pub(super) mod checkpoint_mapping_release_tests {
 
         upload_packed_bytes_in(None, &device, &mapping_bytes[8..72], Some("first.weight"))
             .expect("first tensor uploads as a view");
-        upload_packed_bytes_in(None, &device, &mapping_bytes[72..136], Some("second.weight"))
-            .expect("second tensor uploads as a view");
+        upload_packed_bytes_in(
+            None,
+            &device,
+            &mapping_bytes[72..136],
+            Some("second.weight"),
+        )
+        .expect("second tensor uploads as a view");
         assert_eq!(
             held_mapping_residency_allocations(),
             vec![(CHECKPOINT_MAPPING_NOCOPY_NAME.to_string(), 1)],
