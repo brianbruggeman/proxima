@@ -186,7 +186,7 @@ async fn datagram_candidates_are_priority_arbitrated(bind: SocketAddr) -> Result
 tied-a/tied-b share both a literal AND a priority: the datagram is DROPPED (no reply within 500ms), never routed to either one
 ```
 
-`hipri`/`lopri` answer their own disjoint literals independently of registration or priority order. `tied-a`/`tied-b` share both a literal and a priority — the listener's own dispatch (`proxima_http::any_listener::classify_and_drive_plaintext`'s `ClassifyOutcome::AmbiguousMatch` arm, `proxima-http/src/any_listener.rs:1492–1507`) logs the collision and drops the datagram rather than guessing. This is reachable from EITHER transport `.any()` binds — a stream candidate set with a genuine priority collision behaves identically.
+`hipri`/`lopri` answer their own disjoint literals independently of registration or priority order. `tied-a`/`tied-b` share both a literal and a priority — the listener's own dispatch (`proxima_http::any_listener::classify_and_drive_plaintext`'s `ClassifyOutcome::AmbiguousMatch` arm, `proxima-http/src/any_listener.rs:1590–1602`) logs the collision and drops the datagram rather than guessing. This is reachable from EITHER transport `.any()` binds — a stream candidate set with a genuine priority collision behaves identically.
 
 ## 6. The honest constraint this hides but cannot eliminate
 
