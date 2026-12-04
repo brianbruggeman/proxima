@@ -21,6 +21,10 @@ name = "memcache_jobs"
 harness = false
 
 [[bench]]
+name = "dns_jobs"
+harness = false
+
+[[bench]]
 name = "amqp_jobs"
 harness = false
 
