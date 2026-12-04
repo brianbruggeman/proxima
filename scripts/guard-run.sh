@@ -16,7 +16,8 @@ fi
 seconds="$1"
 shift 2
 
-perl -e 'setpgrp(0, 0); exec @ARGV' "$@" &
+# exec only returns on failure, so report it and exit 127 instead of a clean 0
+perl -e 'setpgrp(0, 0); exec @ARGV; print STDERR "guard-run: cannot start $ARGV[0]: $!\n"; exit 127' "$@" &
 pid=$!
 
 (
