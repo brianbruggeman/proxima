@@ -233,7 +233,7 @@ One row per question. "upstream docs, not verified here" means the incumbent cel
 |---|---|
 | restores the hyper-backed `"http"` upstream (`HttpPipeFactory`) where prime is unavailable or opted out | `./Cargo.toml:690-693`, `src/load.rs:351-362` |
 | registers the hyper factory as `"http-tokio"`, chosen per upstream with `"wire":"tokio"` when both wires are built | `src/load.rs:87-99` (alias type), `:363-374` (registration), `:618-621` (selection) |
-| gates these comparison benches: `bench_runtime_compat`, `network_throughput`, `h1_vs_hyper`, `h1_streaming`, `h2_vs_hyper`, `h2_vs_pingora`, `h2_tail_vs_incumbents`, `h2_native_vs_h2_crate_alloc`, `h2_runtime_swap`, `h2_tail_scaling`, `h2_tail_multi_conn`, `h2_streaming_responses`, `h1_vs_pingora`, `h1_tail_vs_incumbents` | `./Cargo.toml:1263,1297,1312,1318,1341,1348,1355,1385,1391,1397,1403,1409,1491,1494,1497`; `scripts/bench-vs-hyper.sh:27-34` |
+| gates these comparison benches: `bench_runtime_compat`, `network_throughput`, `h1_vs_hyper`, `h1_streaming`, `h2_vs_hyper`, `h2_vs_pingora`, `h2_tail_vs_incumbents`, `h2_native_vs_h2_crate_alloc`, `h2_runtime_swap`, `h2_tail_scaling`, `h2_tail_multi_conn`, `h2_streaming_responses`, `h1_vs_pingora`, `h1_tail_vs_incumbents` | `./Cargo.toml:1263,1297,1312,1318,1341,1348,1355,1385,1391,1397,1403,1409,1497,1500,1503`; `scripts/bench-vs-hyper.sh:27-34` |
 | separately, `proxima-http`'s feature `http1` pulls hyper for the legacy client and tokio listener | `proxima-http/Cargo.toml:103-121` |
 
 `http-hyper` alone is plaintext; the hyper client gets TLS only with `tls`

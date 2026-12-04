@@ -1445,6 +1445,12 @@ harness = false
 required-features = ["http3", "runtime-tokio", "http3-quinn-compat"]
 
 [[bench]]
+name = "h3_jobs"
+path = "benches/http/h3_jobs.rs"
+harness = false
+required-features = ["http3", "http3-quinn-compat"]
+
+[[bench]]
 name = "h3_native_vs_quinn"
 path = "benches/h3_native_vs_quinn.rs"
 harness = false
