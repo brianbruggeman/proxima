@@ -47,6 +47,7 @@ use alloc::vec::Vec;
 
 use proxima_numeric::DType;
 pub use proxima_tensor::Lowered;
+use proxima_tensor::op::ConstantLiteral;
 use proxima_tensor::{
     AxisIndex, AxisTerm, Extent, IndexMap, IndexPattern, Keep, NodeId, Op, Reduce, ReduceInit,
     ScalarOp, append, projection,
@@ -408,19 +409,7 @@ pub fn lower_graph_pinned_decoded(
                     .get(output.name)
                     .cloned()
                     .unwrap_or_else(|| alloc::vec![flat.len() as u64]);
-                let id = append(
-                    &mut program,
-                    Op::Input {
-                        dtype: DType::FLOAT32,
-                        shape: shape
-                            .iter()
-                            .map(|&extent| Extent::Static(extent as u32))
-                            .collect(),
-                        name: Some(output.name.to_string()),
-                    },
-                );
-                fold.initializers.push((output.name.to_string(), flat));
-                id
+                bind_folded_leaf(&mut program, &mut fold, output.name, &shape, flat)
             }
         };
         graph_outputs.push((output.name.to_string(), node));
@@ -675,6 +664,29 @@ fn lookup<'value>(
             index,
         })?;
     lookup_by_name(values, name, node.op_type, node.name)
+}
+
+/// Binds folded data as one named `Op::Input` leaf plus its `initializers`
+/// entry, the pair every lower-time value uses to become a data operand. The
+/// leaf stays float-tagged: `lower_gather` re-tags its own indices operand.
+fn bind_folded_leaf(
+    program: &mut Vec<Op>,
+    fold: &mut FoldState,
+    name: &str,
+    shape: &[u64],
+    data: Vec<ConstantLiteral>,
+) -> NodeId {
+    let extents = shape
+        .iter()
+        .map(|&extent| Extent::Static(extent as u32))
+        .collect();
+    let leaf = Op::Input {
+        dtype: DType::FLOAT32,
+        shape: extents,
+        name: Some(name.to_string()),
+    };
+    fold.initializers.push((name.to_string(), data));
+    append(program, leaf)
 }
 
 fn lookup_by_name<'value>(
@@ -3373,24 +3385,7 @@ fn lower_slice(
             .output
             .first()
             .ok_or_else(|| unsupported("Slice node declares no output".to_string()))?;
-        // `Float32`, not `Int32`: [`cpu::reject_non_float32`] rejects any
-        // `Int32`-tagged node reachable outside a `Computed.indices`
-        // reference, and this materialized leaf's own consumers are not
-        // knowable here -- [`lower_gather`] now re-tags its own `indices`
-        // operand to `Int32` at the point of need (that function's own
-        // doc), so this leaf staying `Float32` is exactly as usable there
-        // as it is for a caller that reads it directly.
-        let id = append(
-            program,
-            Op::Input {
-                dtype: DType::FLOAT32,
-                shape: out_shape
-                    .iter()
-                    .map(|&extent| Extent::Static(extent as u32))
-                    .collect(),
-                name: Some((*output_name).to_string()),
-            },
-        );
+        let id = bind_folded_leaf(program, fold, output_name, &out_shape, sliced);
         values.insert(
             (*output_name).to_string(),
             Value {
@@ -3400,7 +3395,6 @@ fn lower_slice(
                 flatten_source: None,
             },
         );
-        fold.initializers.push(((*output_name).to_string(), sliced));
         return Ok(());
     }
 
