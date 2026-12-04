@@ -113,8 +113,8 @@ picked up +1 over its word count).
 
 **RESULT (negative, load-bearing)**: `compile_ns`/`exec_ns` read **zero on
 every sample** for this component. Root cause, mechanically confirmed by
-reading the artifact: `proxima-model-interop/src/generate/decode.rs:2930`
-and `:4196` (the SAME `token_stages`/`prefill_batch_stages` log lines this
+reading the artifact: `proxima-model-interop/src/generate/decode.rs:5291`
+and `:7102` (the SAME `token_stages`/`prefill_batch_stages` log lines this
 slice was asked to verify) call `metal_stage_totals()` THEMSELVES, inside
 `prefill_prefix`'s own call graph, under the SAME `feature = "instrument"`
 this bench also turns on — and `metal_stage_totals()` is a

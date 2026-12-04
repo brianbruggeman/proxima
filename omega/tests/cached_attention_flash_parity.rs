@@ -88,7 +88,7 @@ fn fixture_with_query_heads(rows: u64, cached_len: u64, window: Option<u32>, hea
 
 /// `ring` lays every windowed layer out as flint's serving path does: its cache leaves are bounded by the
 /// sliding symbol at the whole window (`proxima-model-interop/src/generate/kv_ring.rs:76`, bound at
-/// `decode.rs:2324`), a 513-row extent whatever the live rows, and its mask reads `cached_len_swa`.
+/// `decode.rs:1064`), a 513-row extent whatever the live rows, and its mask reads `cached_len_swa`.
 fn fixture_with_ring(rows: u64, cached_len: u64, window: Option<u32>, head_dim: u32, query_heads: u32, ring: bool) -> Fixture {
     let (program, logits, _cache_roots, _moe_sites, _head_repeats) =
         scheduled_two_range_cached_forward_program_with_experts(

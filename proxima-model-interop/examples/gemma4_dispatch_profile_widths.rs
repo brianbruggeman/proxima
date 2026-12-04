@@ -8,7 +8,7 @@
 //! reads" section).
 //!
 //! Reuses `decode.rs`'s own `PROXIMA_METAL_DISPATCH_PROFILE_STEP` env-var
-//! convention (already wired, `generate/decode.rs:4126-4157`) and
+//! convention (already wired, `generate/decode.rs:4905, :7037`) and
 //! `report_op_timings`'s own `info!`/`eprintln!` emission
 //! (`generate/load_model.rs:74`) -- this file adds zero new instrumentation,
 //! only a runnable entry point plus a console telemetry sink so the

@@ -480,7 +480,7 @@ fn round_plan(rounds: usize, sizes: &[usize]) -> Vec<(usize, usize)> {
 
 /// The KV capacity proxima allocates for a prompt: `kv_extent(positions_needed, context, bucket)`
 /// from `generate/load_model.rs`, with `positions_needed = prompt ids + max tokens` and no
-/// speculative draft (`decode.rs:3718-3731`). This becomes llama's `-c`.
+/// speculative draft (`decode.rs:2874-2885`). This becomes llama's `-c`.
 fn kv_capacity(prompt_ids: usize, max_tokens: usize, bucket: usize, context: usize) -> usize {
     (prompt_ids + max_tokens)
         .div_ceil(bucket)
@@ -1972,7 +1972,7 @@ struct PromptData {
 }
 
 /// Mirrors `generate::residency_caches::wants_bos` and the `encode_with_bos_eos` call at
-/// `decode.rs:3420-3428`; both are unreachable from an example.
+/// `decode.rs:1534-1539`; both are unreachable from an example.
 fn tokenize_like_proxima(text: &str, vocab: &Vocab) -> Result<Vec<u32>, HarnessError> {
     let add_bos = wants_bos(vocab);
     let wants_eos = vocab.add_eos_token().unwrap_or(false);

@@ -1,5 +1,5 @@
-//! Closes the residual `PROXIMA_LOGITS_DIAG` (`src/generate/decode.rs:5019,
-//! 5207-5212`) left open: that diagnostic FNV-hashes the step-0 logits
+//! Closes the residual `PROXIMA_LOGITS_DIAG` (`src/generate/decode.rs:6076,
+//! 6275-6285`) left open: that diagnostic FNV-hashes the step-0 logits
 //! vector and found the four `PROXIMA_TILED_GEMM_{Q4_0,DENSE,WIDE_ACT_LOAD,
 //! SLIM_TGMEM}` switches (default ON since `omega/Cargo.toml`'s own
 //! `metal` feature list, `omega/Cargo.toml:189`) change the hash from decode
@@ -224,7 +224,7 @@ fn gemma4_e2b_tiled_gemm_defaults_vs_all_off_full_logit_vector_diff() {
     markdown.push_str("# gemma4-E2B tiled-GEMM defaults vs all-off: full logit-vector diff\n\n");
     markdown.push_str(&format!(
         "Method: `LoadedModel::forward_logits_on_backend` \
-         (`proxima-model-interop/src/generate/decode.rs:6294`), one-shot \
+         (`proxima-model-interop/src/generate/decode.rs:7604`), one-shot \
          forward over the whole prompt, last-position logits (full \
          `vocab_size`-wide vector, see the per-prompt table's `bit_diff` \
          denominator below), all three arms run in one process on the SAME \

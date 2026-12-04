@@ -847,7 +847,7 @@ fn resident_payload_matches(owned: &OwnedBlock, source: QuantizedBlock<'_>) -> b
 }
 
 /// GAP.md's own residual: the `resolve_cached_plan` `BTreeMap` lookup runs
-/// between `evaluate_started` (`decode.rs:3847`) and `step_encode_start`
+/// between `evaluate_started` (`decode.rs:4878`) and `step_encode_start`
 /// (`omega/src/metal/placements_execute_named.rs:762`), a span no printed
 /// field covered. Owned here (the plan cache), not folded into
 /// `omega::metal::MetalStageTotals` (Metal dispatch, a different crate's

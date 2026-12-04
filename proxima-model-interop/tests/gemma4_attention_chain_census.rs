@@ -89,7 +89,7 @@ fn find_named_node(named: &BTreeMap<NodeId, &str>, name: &str) -> Option<NodeId>
 }
 
 /// [`decode.rs`]'s own `roots` assembly for a plain, non-speculative,
-/// non-monolithic-prefill decode step (`generate/decode.rs:2595-2679`):
+/// non-monolithic-prefill decode step (`generate/decode.rs:4273-4371`):
 /// `[logits_root]` then, per layer in order, the real cache-owning layer's
 /// `(even, odd, value)` triple or nothing for a shared-KV layer.
 fn production_step_outputs(logits_root: NodeId, layer_roots: &[LayerCacheRoots]) -> Vec<NodeId> {

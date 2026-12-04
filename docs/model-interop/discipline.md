@@ -222,7 +222,7 @@ race, not a deterministic defect.
    sometimes token-0 zero-fill. Not a reliable pass.
 2. Hamlet soliloquy -> additionally blocked upstream: gemma4 needs its own
    `<|turn>role...<turn|>` chat template applied by the caller
-   (`encode_with_bos_eos` takes a raw pre-rendered string, `decode.rs:1143`;
+   (`encode_with_bos_eos` takes a raw pre-rendered string, `decode.rs:1534`;
    OpenChat/Mixtral pre-render in their own fixtures, `bind.rs:5080`/`7555`).
    No committed harness renders gemma4's template; that is the consuming
    application's prompt-policy responsibility, not proxima's. Raw-prompt runs

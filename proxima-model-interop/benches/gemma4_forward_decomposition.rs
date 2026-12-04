@@ -23,7 +23,7 @@
 //! `metal_stage_totals()` is a thread-local snapshot-AND-RESET
 //! (`pipeline_buffers_upload.rs`'s own doc on why): every component below
 //! calls it once right after its own timed call, exactly the pattern
-//! `proxima-model-interop/src/generate/decode.rs:2930`/`:4196` (the
+//! `proxima-model-interop/src/generate/decode.rs:5291`/`:7102` (the
 //! `token_stages`/`prefill_batch_stages` log lines this bench's Component 1
 //! result is checked against) already establishes as correct.
 //!

@@ -246,7 +246,7 @@ instrumentation). Kinds: reduce 903, elementwise 488, constant 262, iota 8.
 1. Constant leaves hoisted out of the per-step stream: **already
    implemented** — `Plan::mark_plan_time_constants_resident`
    (`omega/src/metal/device_buffers_arena_plan.rs:1563`) is called for decode
-   (`proxima-model-interop/src/generate/decode.rs:304,722,860`) and
+   (`proxima-model-interop/src/generate/generate/residency_caches.rs:4169,4732,4939,6163,6248`) and
    `resident_skip` (`placements_execute_named.rs:1126`) skips the 262
    dispatches on warm calls. Removes nothing further.
 2. Inline scalar constants as literals in consuming bodies: removes 262
