@@ -35,9 +35,10 @@ use proxima_tensor::{
 use super::{
     FoldState, LowerError, PhysicalRead, PoolPlan, Value, WindowSpec, attr_float, attr_int,
     attr_ints, attr_str, bind_output, broadcast_shapes, build_elementwise, build_reduce,
-    constant_scalar, identity_pattern, lookup, materialize_view, operand_pattern, optional_input,
-    pad_axis, physical_read, plain_value, plan_pool, require_merged, resolve_constant_array,
-    scalar_broadcast_pattern, single_term_axis, window_axis, window_materialize,
+    constant_scalar, identity_pattern, lookup, lookup_materialized, materialize_view,
+    operand_pattern, optional_input, pad_axis, physical_read, plain_value, plan_pool,
+    require_merged, resolve_constant_array, scalar_broadcast_pattern, single_term_axis,
+    window_axis, window_materialize,
 };
 use crate::messages::NodeProto;
 
@@ -1641,7 +1642,7 @@ pub(super) fn lower_lp_pool(
     values: &mut alloc::collections::BTreeMap<String, Value>,
     node: &NodeProto<'_>,
 ) -> Result<(), LowerError> {
-    let image = lookup(values, node, 0)?.clone();
+    let image = lookup_materialized(program, values, node, 0)?;
     let order = norm_order(node)?;
     let powered = powered_magnitude(program, &image, order);
     let plan = plan_pool(program, node, &powered, 0.0)?;

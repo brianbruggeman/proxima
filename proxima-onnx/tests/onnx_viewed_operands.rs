@@ -1198,3 +1198,24 @@ fn squeeze_of_a_flatten_at_axis_zero_keeps_the_row() -> TestResult {
     assert_close!("viewed", actual, [1.0, 2.0, 3.0, 4.0, 5.0, 6.0], &[6]);
     Ok(())
 }
+
+/// Unsqueeze leaves the [3,3] ramp viewed as [1,1,3,3]; the order-one norm
+/// over each 2x2 window sums the window: 1+2+4+5, 2+3+5+6, 4+5+7+8, 5+6+8+9.
+#[test]
+fn lp_pool_of_an_unsqueezed_image_sums_each_window() -> TestResult {
+    let pool = node(
+        "LpPool",
+        &["u"],
+        "y",
+        vec![
+            ints_attribute("kernel_shape", &[2, 2]),
+            int_attribute("p", 1),
+        ],
+    );
+    let nodes = vec![unsqueeze("x", "u", &[0, 1]), pool];
+
+    let actual = run(nodes, vec![ramp("x", &[3, 3])])?;
+
+    assert_close!("viewed", actual, [12.0, 16.0, 24.0, 28.0], &[1, 1, 2, 2]);
+    Ok(())
+}
