@@ -512,6 +512,16 @@ pub struct ApiVersionsResponse {
 }
 
 impl ApiVersionsResponse {
+    /// The KIP-511 reply to an `ApiVersions` request at a version this
+    /// facade does not speak: still the v0 body, error 35, real ranges.
+    #[must_use]
+    pub fn unsupported_version() -> Self {
+        Self {
+            error_code: error_code::UNSUPPORTED_VERSION,
+            ..Self::supported()
+        }
+    }
+
     /// The facade's own truth: exactly [`SUPPORTED_API_VERSIONS`], no error.
     #[must_use]
     pub fn supported() -> Self {

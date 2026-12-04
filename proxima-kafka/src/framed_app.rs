@@ -72,9 +72,12 @@ fn resolve_violation(violation: &Violation) -> KafkaOutcome {
             body,
         } => {
             warn!(correlation_id, "kafka unsupported api_version");
-            KafkaOutcome::Reply {
-                correlation_id: *correlation_id,
-                body: body.clone(),
+            match body {
+                Some(body) => KafkaOutcome::Reply {
+                    correlation_id: *correlation_id,
+                    body: body.clone(),
+                },
+                None => KafkaOutcome::Close,
             }
         }
     }
@@ -185,9 +188,12 @@ async fn dispatch(
         },
         Err(handler_error) => {
             error!(error = %handler_error, api_key, "kafka handler error");
-            KafkaOutcome::CloseWithReply {
-                correlation_id,
-                body: empty_response_for(api_key),
+            match empty_response_for(api_key) {
+                Some(body) => KafkaOutcome::CloseWithReply {
+                    correlation_id,
+                    body,
+                },
+                None => KafkaOutcome::Close,
             }
         }
     }
@@ -217,9 +223,12 @@ pub fn shed_reply(reason: ShedReason, input: &KafkaOwnedFrame) -> KafkaOutcome {
                 ?reason,
                 "kafka request shed under admission policy"
             );
-            KafkaOutcome::Reply {
-                correlation_id: *correlation_id,
-                body: empty_response_for(*api_key),
+            match empty_response_for(*api_key) {
+                Some(body) => KafkaOutcome::Reply {
+                    correlation_id: *correlation_id,
+                    body,
+                },
+                None => KafkaOutcome::Close,
             }
         }
     }
@@ -350,7 +359,7 @@ mod tests {
         let outcome = app()
             .call(KafkaOwnedFrame::Violation(Violation::UnsupportedVersion {
                 correlation_id: 9,
-                body: ResponseBody::Produce(wire::ProduceResponse::default()),
+                body: Some(ResponseBody::Produce(wire::ProduceResponse::default())),
             }))
             .await
             .expect("call");

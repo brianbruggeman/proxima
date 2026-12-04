@@ -64,12 +64,13 @@ pub enum Violation {
     /// `connection::dispatch`'s catch-all `FrameOutcome::Close`.
     MalformedBody,
     /// The envelope, header, and `api_key` all resolved fine, but the
-    /// client declared an `api_version` this facade does not support —
-    /// a well-formed, data-free reply under the same `correlation_id`;
-    /// the connection stays open.
+    /// client declared an `api_version` this facade does not support.
+    /// `ApiVersions` alone carries `Some` body (a v0 reply with error 35,
+    /// KIP-511); every other key is `None` and closes, since the broker
+    /// cannot encode a response in a version it does not speak.
     UnsupportedVersion {
         correlation_id: i32,
-        body: ResponseBody,
+        body: Option<ResponseBody>,
     },
 }
 
@@ -223,43 +224,48 @@ impl OwnFrame for KafkaCodec {
                     Err(WireError::UnsupportedVersion { api_key, .. }) => {
                         KafkaOwnedFrame::Violation(Violation::UnsupportedVersion {
                             correlation_id: header.correlation_id,
-                            body: empty_response_for(api_key),
+                            body: unsupported_version_response_for(api_key),
                         })
                     }
                     Err(_malformed_body) => KafkaOwnedFrame::Violation(Violation::MalformedBody),
                 }
             }
             KafkaFrame::Violation(violation) => KafkaOwnedFrame::Violation(violation.clone()),
-            KafkaFrame::Reply { .. } => {
-                // `own_frame`'s own contract (see `codec_pipe::OwnFrame`'s
-                // doc) is "given the Bytes window it was PARSED from" —
-                // `parse_frame` never produces a `Reply` frame, so this
-                // arm is unreachable by construction, not by convention.
-                unreachable!("own_frame is only ever called on parse_frame's own output")
-            }
+            // parse_frame never yields a Reply; close rather than panic if one is handed in
+            KafkaFrame::Reply { .. } => KafkaOwnedFrame::Violation(Violation::Protocol),
         }
     }
 }
 
-/// A data-free but well-formed response for `api_key` — used both when a
-/// client's declared `api_version` is unsupported ([`OwnFrame::own_frame`])
-/// and when the handler pipe itself errors (`crate::framed_app::dispatch`),
-/// matching the deleted `connection::empty_response_for` exactly. Every
-/// caller already has `api_key` confirmed present in
-/// [`wire::SUPPORTED_API_VERSIONS`] (Produce/Fetch/Metadata/ApiVersions) —
-/// `ApiKey::Other` is unreachable by construction, not by convention.
-pub(crate) fn empty_response_for(api_key: i16) -> ResponseBody {
+/// A data-free but well-formed v0 response for `api_key`, used when the
+/// handler pipe errors or admission sheds (`crate::framed_app`). `None` for
+/// a key this facade does not serve: there is no body to encode, so the
+/// caller closes instead of sending a mismatched one.
+pub(crate) fn empty_response_for(api_key: i16) -> Option<ResponseBody> {
     match ApiKey::from_i16(api_key) {
-        ApiKey::Produce => ResponseBody::Produce(wire::ProduceResponse::default()),
-        ApiKey::Fetch => ResponseBody::Fetch(wire::FetchResponse::default()),
-        ApiKey::Metadata => ResponseBody::Metadata(wire::MetadataResponse::default()),
-        ApiKey::ApiVersions => ResponseBody::ApiVersions(wire::ApiVersionsResponse::supported()),
-        ApiKey::Other(other) => unreachable!(
-            "empty_response_for called with api_key {other}, which is not present in \
-             SUPPORTED_API_VERSIONS — every caller already confirmed this before calling"
-        ),
+        ApiKey::Produce => Some(ResponseBody::Produce(wire::ProduceResponse::default())),
+        ApiKey::Fetch => Some(ResponseBody::Fetch(wire::FetchResponse::default())),
+        ApiKey::Metadata => Some(ResponseBody::Metadata(wire::MetadataResponse::default())),
+        ApiKey::ApiVersions => Some(ResponseBody::ApiVersions(
+            wire::ApiVersionsResponse::supported(),
+        )),
+        ApiKey::Other(_) => None,
     }
 }
+
+/// The reply to a request at an unsupported version (KIP-511): only
+/// `ApiVersions` has one, a v0 body with error 35 and the supported ranges
+/// so the client can retry. Every other key gets `None` and the connection
+/// closes.
+fn unsupported_version_response_for(api_key: i16) -> Option<ResponseBody> {
+    match ApiKey::from_i16(api_key) {
+        ApiKey::ApiVersions => Some(ResponseBody::ApiVersions(
+            wire::ApiVersionsResponse::unsupported_version(),
+        )),
+        _ => None,
+    }
+}
+
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
@@ -366,7 +372,7 @@ mod tests {
             owned,
             KafkaOwnedFrame::Violation(Violation::UnsupportedVersion {
                 correlation_id: 5,
-                body: ResponseBody::Produce(wire::ProduceResponse::default()),
+                body: None,
             })
         );
     }

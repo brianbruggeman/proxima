@@ -183,8 +183,8 @@ Absence claims come from `grep -rniE 'compress|sasl|idempot|transaction|consumer
 
 | question | proxima-kafka | rdkafka |
 |---|---|---|
-| API keys | Produce 0, Fetch 1, Metadata 3, ApiVersions 18 (`proxima-kafka/src/wire.rs:34-60`); any other key is `WireError::UnknownApiKey` (`proxima-kafka/src/wire.rs:763-765`) | upstream docs, not verified here |
-| API versions | v0 only: `SUPPORTED_API_VERSIONS` is `(key, 0, 0)` for all four (`proxima-kafka/src/wire.rs:70-75`); another version is `WireError::UnsupportedVersion` (`proxima-kafka/src/wire.rs:766-768`, test `proxima-kafka/src/wire.rs:913-922`) | upstream docs, not verified here |
+| API keys | Produce 0, Fetch 1, Metadata 3, ApiVersions 18 (`proxima-kafka/src/wire.rs:34-60`); any other key is `WireError::UnknownApiKey` (`proxima-kafka/src/wire.rs:773-775`) | upstream docs, not verified here |
+| API versions | v0 only: `SUPPORTED_API_VERSIONS` is `(key, 0, 0)` for all four (`proxima-kafka/src/wire.rs:70-75`); another version is `WireError::UnsupportedVersion` (`proxima-kafka/src/wire.rs:776-778`, test `proxima-kafka/src/wire.rs:923-932`) | upstream docs, not verified here |
 | consumer groups | absent (grep above; `proxima-kafka/src/lib.rs:57-58`) | upstream docs, not verified here |
 | offset commit and fetch | absent (grep above); the client has no OffsetCommit, OffsetFetch or ListOffsets request | upstream docs, not verified here |
 | compression | absent; `record_set` is an opaque `Bytes` blob, never parsed (`proxima-kafka/src/lib.rs:47-57`) | upstream docs, not verified here |

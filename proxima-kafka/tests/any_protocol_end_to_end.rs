@@ -11,6 +11,7 @@
 //! message-too-large/admission-shed) through the new driver instead.
 
 use std::net::{Ipv4Addr, SocketAddr};
+use std::time::Duration;
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
@@ -22,7 +23,9 @@ use proxima_net::tokio::tokio_stream_listener::TokioTcpConnection;
 use proxima_primitives::pipe::SendPipe;
 use proxima_primitives::stream::StreamConnection;
 
-use proxima_kafka::wire::{ApiKey, ProduceResponse, RequestBody, ResponseBody};
+use proxima_kafka::wire::{
+    self, ApiKey, ProduceResponse, RequestBody, ResponseBody, SUPPORTED_API_VERSIONS, error_code,
+};
 use proxima_kafka::{KafkaAnyProtocol, KafkaPipeHandle, KafkaServerConfig, into_kafka_handle};
 
 fn encode_request(api_key: i16, api_version: i16, correlation_id: i32, body: &[u8]) -> Vec<u8> {
@@ -175,12 +178,11 @@ async fn a_produce_request_reaches_the_handler_and_replies() {
     server.await.expect("server task").expect("drive");
 }
 
-/// An unsupported `api_version` for a recognized `api_key` answers a
-/// well-formed, data-free reply under the request's own `correlation_id`
-/// WITHOUT reaching the handler — mirrors the deleted `connection.rs`'s
-/// `unsupported_version_gets_a_well_formed_empty_reply_not_a_dropped_connection`.
+/// KIP-511: an `ApiVersions` request at a version the broker does not
+/// speak gets a v0 body with error 35 and the supported ranges, so the
+/// client can retry at a version it can use. v3 is librdkafka's default.
 #[proxima::test(runtime = "tokio")]
-async fn unsupported_version_replies_without_reaching_the_handler() {
+async fn api_versions_at_an_unsupported_version_replies_v0_with_error_35() {
     let (listener, addr) = bind_loopback().await;
     let protocol = KafkaAnyProtocol::new("kafka", handler_that_must_not_be_called());
     let server = tokio::spawn(accept_and_drive(
@@ -190,16 +192,74 @@ async fn unsupported_version_replies_without_reaching_the_handler() {
     ));
 
     let mut stream = tokio::net::TcpStream::connect(addr).await.expect("connect");
-    let request = encode_request(ApiKey::Produce.to_i16(), 9, 3, b"");
+    let request = encode_request(ApiKey::ApiVersions.to_i16(), 3, 7, b"");
     stream.write_all(&request).await.expect("write");
-    stream.shutdown().await.expect("shutdown write half");
+    stream.shutdown().await.expect("shutdown write side");
     let mut reply = Vec::new();
     stream.read_to_end(&mut reply).await.expect("read to eof");
-    assert!(
-        !reply.is_empty(),
-        "connection must reply, not silently close"
-    );
-    assert_eq!(read_correlation_id(&reply), 3);
+    assert_eq!(read_correlation_id(&reply), 7);
+    let decoded = wire::decode_response(ApiKey::ApiVersions.to_i16(), &reply[8..]).expect("decode");
+    let ResponseBody::ApiVersions(response) = decoded else {
+        panic!("expected an ApiVersions body");
+    };
+    assert_eq!(response.error_code, error_code::UNSUPPORTED_VERSION);
+    assert_eq!(response.api_versions.len(), SUPPORTED_API_VERSIONS.len());
+    for (range, &(api_key, min_version, max_version)) in
+        response.api_versions.iter().zip(SUPPORTED_API_VERSIONS)
+    {
+        assert_eq!(range.api_key, api_key);
+        assert_eq!(range.min_version, min_version);
+        assert_eq!(range.max_version, max_version);
+    }
+    server.await.expect("server task").expect("drive");
+}
+
+/// A supported-version `ApiVersions` request still answers with error 0.
+#[proxima::test(runtime = "tokio")]
+async fn api_versions_v0_still_replies_with_error_0() {
+    let (listener, addr) = bind_loopback().await;
+    let protocol = KafkaAnyProtocol::new("kafka", handler_that_must_not_be_called());
+    let server = tokio::spawn(accept_and_drive(
+        listener,
+        protocol,
+        ConnAdmission::unbounded(),
+    ));
+
+    let mut stream = tokio::net::TcpStream::connect(addr).await.expect("connect");
+    stream
+        .write_all(&api_versions_request(8))
+        .await
+        .expect("write");
+    stream.shutdown().await.expect("shutdown write side");
+    let mut reply = Vec::new();
+    stream.read_to_end(&mut reply).await.expect("read to eof");
+    let decoded = wire::decode_response(ApiKey::ApiVersions.to_i16(), &reply[8..]).expect("decode");
+    let ResponseBody::ApiVersions(response) = decoded else {
+        panic!("expected an ApiVersions body");
+    };
+    assert_eq!(response.error_code, error_code::NONE);
+    server.await.expect("server task").expect("drive");
+}
+
+/// Any other key at an unsupported version closes with no reply: the
+/// broker cannot encode a body in a version it does not speak.
+#[proxima::test(runtime = "tokio")]
+async fn unsupported_version_of_another_key_closes_without_a_reply() {
+    let (listener, addr) = bind_loopback().await;
+    let protocol = KafkaAnyProtocol::new("kafka", handler_that_must_not_be_called());
+    let server = tokio::spawn(accept_and_drive(
+        listener,
+        protocol,
+        ConnAdmission::unbounded(),
+    ));
+
+    let mut stream = tokio::net::TcpStream::connect(addr).await.expect("connect");
+    let request = encode_request(ApiKey::Produce.to_i16(), 3, 3, b"");
+    stream.write_all(&request).await.expect("write");
+    let mut reply = Vec::new();
+    let closed = tokio::time::timeout(Duration::from_secs(3), stream.read_to_end(&mut reply)).await;
+    assert!(closed.is_ok(), "server must close the connection, got {} reply bytes", reply.len());
+    assert_eq!(reply, b"", "no mismatched body may be sent");
     server.await.expect("server task").expect("drive");
 }
 
