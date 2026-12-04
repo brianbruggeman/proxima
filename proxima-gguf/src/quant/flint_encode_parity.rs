@@ -16,7 +16,7 @@ use proxima_numeric::{BlockLayout, CodeRounding, EncodeRule};
 use crate::quant::real_weights::{open_gguf, read_tensor_prefix};
 use crate::quant::{QuantError, dispatch, pq2_0, q1_0, q2_0, q4_0, q5_0, q8_0, reference_encoders};
 
-const FLINT_PATH: &str = "/Users/brianbruggeman/models/llm/flint-gguf/flint-UD-Q4_K_XL.gguf";
+const FLINT_ENV: &str = "PROXIMA_FLINT_GGUF";
 const PREFIX_BYTES: usize = 3 << 20;
 const TENSORS_PER_TYPE: usize = 3;
 
@@ -44,8 +44,9 @@ fn formats() -> [Format; 6] {
 
 /// Decoded rows of the first tensors of each storage type the flint file holds.
 fn flint_rows() -> (Vec<f32>, usize, BTreeSet<&'static str>) {
-    assert!(Path::new(FLINT_PATH).exists(), "flint fixture missing at {FLINT_PATH}");
-    let (mut file, parsed, file_len) = open_gguf(Path::new(FLINT_PATH));
+    let flint = std::env::var(FLINT_ENV).unwrap_or_default();
+    assert!(Path::new(&flint).exists(), "flint fixture missing at {flint:?}; set {FLINT_ENV}");
+    let (mut file, parsed, file_len) = open_gguf(Path::new(&flint));
     let mut rows = Vec::new();
     let mut tensors = 0usize;
     let mut types = BTreeSet::new();

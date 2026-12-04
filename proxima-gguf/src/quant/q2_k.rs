@@ -7,7 +7,7 @@
 //! 4-bit code) already covers every value a `Q2_K` sub-block scale/min
 //! needs.
 //!
-//! Layout, from llama.cpp (`/Users/brianbruggeman/repos/others/llama.cpp`):
+//! Layout, from llama.cpp (`<llama.cpp checkout>`):
 //! `ggml/src/ggml-common.h` — `block_q2_K` is 84 bytes per 256 elements
 //! (`uint8_t scales[16]` (`QK_K/16`, one byte per sub-block: low nibble
 //! scale code, high nibble min code), `uint8_t qs[64]` (`QK_K/4`, 2-bit
@@ -737,7 +737,7 @@ mod tests {
         use crate::quant::{q4_k, q6_k};
         use crate::types::GgmlType;
 
-        const REAL_GGUF_PATH: &str = "/Users/brianbruggeman/.ollama/models/blobs/sha256-a3de86cd1c132c822487ededd47a324c50491393e6565cd14bafa40d0b8e686f";
+        const REAL_GGUF_PATH: &str = "sha256-a3de86cd1c132c822487ededd47a324c50491393e6565cd14bafa40d0b8e686f";
         const REAL_GGUF_BYTES: u64 = 5_225_374_496;
 
         fn parse_header(file: &mut std::fs::File) -> crate::pipe::ParsedGguf {

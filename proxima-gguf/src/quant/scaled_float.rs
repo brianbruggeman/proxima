@@ -165,8 +165,7 @@ mod tests {
     use crate::quant::{q8_0, real_weights};
     use crate::types::GgmlType;
 
-    const GRANITE_DEFAULT: &str = "/Users/brianbruggeman/.ollama/models/blobs/\
-         sha256-cd60b3e8bb445d4c05e0b0b99b1bb41e8bb77211b161e783c71931168131df80";
+    const GRANITE_DEFAULT: &str = "sha256-cd60b3e8bb445d4c05e0b0b99b1bb41e8bb77211b161e783c71931168131df80";
     const GRANITE_BYTES: u64 = 1_422_239_776;
     const MAX_NORMAL_RATIO: f32 = 28.0;
     const SUBNORMAL_HALF_SPACING: f32 = 0.03125;

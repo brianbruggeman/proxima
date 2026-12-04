@@ -81,11 +81,10 @@ mod tests {
     #[test]
     #[ignore = "depends on a real .gguf checkout outside this repo"]
     fn parses_a_real_gguf_file_if_one_is_present() {
-        let candidate = Path::new(
-            "/Users/brianbruggeman/repos/others/llama.cpp/models/ggml-vocab-llama-bpe.gguf",
-        );
+        let vocab = std::env::var("PROXIMA_LLAMA_BPE_VOCAB_GGUF").unwrap_or_default();
+        let candidate = Path::new(&vocab);
         if !candidate.exists() {
-            eprintln!("no real .gguf found at {candidate:?}, skipping");
+            eprintln!("no real .gguf found at {candidate:?}, skipping; set PROXIMA_LLAMA_BPE_VOCAB_GGUF");
             return;
         }
         let (parsed, _bytes) = read_file(candidate).expect("parse real gguf file");

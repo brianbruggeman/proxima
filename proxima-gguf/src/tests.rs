@@ -496,13 +496,13 @@ mod real_file {
     use crate::quant::{q4_k, q5_k, q6_k, q8_0};
     use crate::types::GgmlType;
 
-    const FIXTURE_PATH: &str = "/Users/brianbruggeman/.lmstudio/models/TheBloke/openchat-3.5-1210-GGUF/openchat-3.5-1210.Q4_K_S.gguf";
+    const FIXTURE_PATH: &str = "openchat-3.5-1210.Q4_K_S.gguf";
 
     /// A Mixtral-8x7B checkpoint whose `attn_k`/`attn_v` tensors are
     /// stored as `Q8_0` (verified by inspection: `Q4_K_S` quantizes most
     /// tensors but leaves attention key/value projections at 8-bit),
     /// unlike [`FIXTURE_PATH`]'s dense 7B model, which has none.
-    const Q8_0_FIXTURE_PATH: &str = "/Users/brianbruggeman/.lmstudio/models/NousResearch/Nous-Hermes-2-Mixtral-8x7B-DPO-GGUF/Nous-Hermes-2-Mixtral-8x7B-DPO.Q4_K_S.gguf";
+    const Q8_0_FIXTURE_PATH: &str = "Nous-Hermes-2-Mixtral-8x7B-DPO.Q4_K_S.gguf";
 
     const OPENCHAT_BYTES: u64 = 4_140_385_376;
 
@@ -511,7 +511,7 @@ mod real_file {
     fn q8_0_path() -> std::path::PathBuf {
         crate::checkpoint_resolver::require_checkpoint(
             "PROXIMA_Q8_0_GGUF",
-            "/Users/brianbruggeman/models/qwen3-0.6b-q8_0.gguf",
+            "qwen3-0.6b-q8_0.gguf",
             639_446_688,
         )
     }
@@ -520,7 +520,7 @@ mod real_file {
     fn q3_k_m_path() -> std::path::PathBuf {
         crate::checkpoint_resolver::require_checkpoint(
             "PROXIMA_Q3_K_M_GGUF",
-            "/Users/brianbruggeman/models/qwen2.5-7b-instruct-q3_k_m.gguf",
+            "qwen2.5-7b-instruct-q3_k_m.gguf",
             3_808_391_072,
         )
     }
@@ -1447,17 +1447,17 @@ mod real_models {
     use crate::types::GgmlType;
     use crate::value::{MetadataArray, MetadataValue};
 
-    const MODEL_PATHS: [&str; 4] = [
-        "/Users/brianbruggeman/.lmstudio/models/TheBloke/openchat-3.5-1210-GGUF/openchat-3.5-1210.Q4_K_S.gguf",
-        "/Users/brianbruggeman/.lmstudio/models/TheBloke/deepseek-coder-33B-instruct-GGUF/deepseek-coder-33b-instruct.Q4_K_S.gguf",
-        "/Users/brianbruggeman/.lmstudio/models/NousResearch/Nous-Hermes-2-Mixtral-8x7B-DPO-GGUF/Nous-Hermes-2-Mixtral-8x7B-DPO.Q4_K_S.gguf",
+    const MODEL_ENVS: [&str; 4] = [
+        "PROXIMA_OPENCHAT_GGUF",
+        "PROXIMA_DEEPSEEK_CODER_33B_GGUF",
+        "PROXIMA_MIXTRAL_GGUF",
         // LFM2.5-8B-A1B: hybrid conv/attention MoE (`Lfm2MoeForCausalLM`) --
         // 18 of 24 layers are short-convolution, only 6 are attention, and
         // the FFN is fine-grained MoE (top-4 of 32) on all but the first 2
         // dense layers. The visible contrast case for `GROUP_PATTERNS`
         // (built from dense/Mixtral names) and for `print_expert_layout`
         // (Mixtral's stacked `ffn_gate_exps.weight` vs whatever this ships).
-        "/Users/brianbruggeman/.lmstudio/models/LiquidAI/LFM2.5-8B-A1B-GGUF/LFM2.5-8B-A1B-Q4_K_M.gguf",
+        "PROXIMA_LFM2_GGUF",
     ];
 
     /// Growth ladder for the header-region read. A ~1000-tensor model's KV
@@ -1720,10 +1720,11 @@ mod real_models {
     #[test]
     #[ignore = "point-in-time report against host-local multi-GB gguf files; run with --ignored --nocapture"]
     fn reports_real_models() {
-        for path_str in MODEL_PATHS {
-            let path = Path::new(path_str);
+        for env_name in MODEL_ENVS {
+            let path_str = std::env::var(env_name).unwrap_or_default();
+            let path = Path::new(&path_str);
             if !path.exists() {
-                println!("\n==== SKIP {path_str} (not present on this host) ====");
+                println!("\n==== SKIP {env_name}: no gguf at {path_str:?}; set it to a local checkpoint ====");
                 continue;
             }
             println!("\n======== {path_str} ========");

@@ -122,8 +122,7 @@ pub(crate) mod real_weights {
     use crate::pipe::{ParsedGguf, parse_complete};
     use crate::tensor::TensorInfo;
 
-    const QWEN3_BLOB: &str = "/Users/brianbruggeman/.ollama/models/blobs/\
-         sha256-a3de86cd1c132c822487ededd47a324c50491393e6565cd14bafa40d0b8e686f";
+    const QWEN3_BLOB: &str = "sha256-a3de86cd1c132c822487ededd47a324c50491393e6565cd14bafa40d0b8e686f";
     const QWEN3_BLOB_BYTES: u64 = 5_225_374_496;
 
     /// `Qwen3 8B`, `Q4_K_M` ollama blob (sha256 a3de86cd...686f), resolved by

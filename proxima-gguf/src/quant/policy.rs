@@ -361,8 +361,8 @@ mod real_file {
 
     use super::{PrecisionPolicy, TensorRole};
 
-    const MIXTRAL_PATH: &str = "/Users/brianbruggeman/.lmstudio/models/NousResearch/Nous-Hermes-2-Mixtral-8x7B-DPO-GGUF/Nous-Hermes-2-Mixtral-8x7B-DPO.Q4_K_S.gguf";
-    const OPENCHAT_PATH: &str = "/Users/brianbruggeman/.lmstudio/models/TheBloke/openchat-3.5-1210-GGUF/openchat-3.5-1210.Q4_K_S.gguf";
+    const MIXTRAL_PATH: &str = "Nous-Hermes-2-Mixtral-8x7B-DPO.Q4_K_S.gguf";
+    const OPENCHAT_PATH: &str = "openchat-3.5-1210.Q4_K_S.gguf";
 
     const OPENCHAT_BYTES: u64 = 4_140_385_376;
 

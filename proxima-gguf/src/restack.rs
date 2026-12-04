@@ -596,14 +596,15 @@ mod tests {
         use super::*;
         use crate::pipe::parse_complete;
 
-        const FIXTURE_PATH: &str = "/Users/brianbruggeman/.lmstudio/models/NousResearch/Nous-Hermes-2-Mixtral-8x7B-DPO-GGUF/Nous-Hermes-2-Mixtral-8x7B-DPO.Q4_K_S.gguf";
+        const FIXTURE_ENV: &str = "PROXIMA_MIXTRAL_GGUF";
 
         #[test]
         #[ignore = "depends on a 25 GB host-local mixtral gguf checkout outside this repo"]
         fn restacks_one_real_layers_ffn_gate_experts() {
-            let path = std::path::Path::new(FIXTURE_PATH);
+            let fixture = std::env::var(FIXTURE_ENV).unwrap_or_default();
+            let path = std::path::Path::new(&fixture);
             if !path.exists() {
-                eprintln!("skipping: no host-local mixtral gguf fixture at {FIXTURE_PATH}");
+                eprintln!("skipping: no mixtral gguf at {fixture:?}; set {FIXTURE_ENV}");
                 return;
             }
 
