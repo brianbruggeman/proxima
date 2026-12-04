@@ -58,6 +58,14 @@ What proxima adds or lacks for this job:
 - Lacks: ops outside the generated coverage list. They return `LowerError::UnsupportedOp` (`proxima-onnx/docs/op_coverage.md:3`).
 - Lacks: onnxruntime's graph optimizer. Whether onnxruntime rewrites the graph first is upstream docs, not verified here.
 
+Microbench: both timers start after the model is open, so opening (`CreateSession`, `parse_complete` plus `lower_graph`) is not timed; they time one run of BGE-small.
+
+| arm (proxima / incumbent) | what both arms time | proxima | incumbent | ratio | date | machine | commit | runs |
+|---|---|---|---|---|---|---|---|---|
+| `evaluate_named_with_arena` (`proxima-onnx/examples/bge_eval.rs:288`) / `embed` (`tools/ort-arm/src/bin/bge_ort.rs:66`) | one BGE-small-en-v1.5 sentence, f32, CPU, batch 1, three fixed sentences with one warm-up; the onnxruntime window includes building the input tensors and the CLS pool plus L2 normalize (`embed`, `tools/ort-arm/src/session.rs:223`), the proxima window ends before `cls_normalize` (`proxima-onnx/examples/bge_eval.rs:302`) | rerun pending | rerun pending | rerun pending (lower is better) | rerun pending | rerun pending | rerun pending | rerun pending |
+
+The Measured table below holds the same two loops as its ms-per-sentence rows.
+
 ### Choose threads and execution mode
 
 onnxruntime: set options before creating the session. This is how the arm pins one thread and sequential execution.
@@ -83,6 +91,8 @@ What proxima adds or lacks for this job:
 
 - Adds: moving from CPU to a GPU driver is a config edit (`omega/README.md:10`).
 - Not checked: thread-count control. The two lines above are the whole example config and set no thread count; whether `RuntimeConfig` has such a field was not read for this page.
+
+Microbench: none in the tree yet. A bench must time one BGE-small sentence embed at a stated thread count through proxima's CPU evaluator and through onnxruntime with `SetIntraOpNumThreads` set to the same count, same sentence, f32. The onnxruntime side is fixed at one thread (`SetIntraOpNumThreads`, `tools/ort-arm/src/session.rs:112`); the proxima side has no thread-count setting that the page has checked.
 
 ## Measured
 
@@ -145,6 +155,7 @@ Only arms, harness flags and installs that do not exist yet:
 |---|---|
 | any omega GPU backend vs onnxruntime | an onnxruntime arm with a GPU execution provider (`coreml` or `cuda`) in `tools/ort-arm`, plus an omega lowering run of the same graph; neither exists |
 | multi-thread onnxruntime | `ort-arm` pins `intra_op=1` (`tools/ort-arm/src/session.rs:112`); a thread-count env on `EmbedSession` would add the arm |
+| thread count on both sides | closes the Microbench of "Choose threads and execution mode": read whether the proxima CPU evaluator takes a thread count (not checked), then a `bge_eval` flag and a thread-count env on `EmbedSession` run at the same count |
 | sequence-length and batch arms | `bge_ort` and `bge_eval` run the three fixed sentences only; a length and batch sweep with an onnxruntime counterpart does not exist (the old harness path `scripts/onnx_reference/` is not in this tree) |
 | driver that alternates the two arms | one script that runs `bge_eval` and `bge_ort` in alternating rounds, records date, machine and both commits, and calls `emb_diff` |
 | onnxruntime 1.20.1 source | only a 1.30.0 checkout is available locally; the 1.20.1 tag is needed to cite kernels for the measured binary |
