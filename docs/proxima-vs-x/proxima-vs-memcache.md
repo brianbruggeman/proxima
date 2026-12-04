@@ -91,6 +91,15 @@ fn command_sends_the_encoded_request_and_parses_the_reply() {
 
 Source: `command_sends_the_encoded_request_and_parses_the_reply` (`proxima-memcached/src/client/blocking.rs:118-139`); `ScriptedStream` is the test fixture defined above it in the same module and is private to it. Run: `cargo test -p proxima-memcached --features client --lib command_sends_the_encoded_request_and_parses_the_reply`. No test or example connects `MemcachedClient` to a real socket: `grep -rn -E 'MemcachedClient::(connect|new)' --include='*.rs' .` returns only the two scripted-stream tests at `proxima-memcached/src/client/blocking.rs:124,147` (run 2026-12-03).
 
+Microbench:
+
+| arm (proxima / incumbent) | what both arms time | proxima | incumbent | ratio | date | machine | commit | runs |
+|---|---|---|---|---|---|---|---|---|
+| `memcached_get/proxima` (`proxima-protocols/benches/bench_memcached.rs:184`) / `memcached_get/parity` (`proxima-protocols/benches/bench_memcached.rs:195`; hand-rolled parser) | parse the request `get mykey\r\n` to a command with borrowed keys; same output on both arms, no socket | 9.0513 ns | 10.373 ns | 0.87 | 2026-12-04 | i7-9700K 8 cores, Linux 7.3.5-zen1 | 930bb0fcb18 | 100 |
+| `memcached_set/proxima` (`proxima-protocols/benches/bench_memcached.rs:213`) / `memcached_set/parity` (`proxima-protocols/benches/bench_memcached.rs:228`; hand-rolled parser) | parse the request `set mykey 0 60 64\r\n<64 bytes>\r\n` to a command with a borrowed value; no socket | 26.599 ns | 31.455 ns | 0.85 | 2026-12-04 | i7-9700K 8 cores, Linux 7.3.5-zen1 | 930bb0fcb18 | 100 |
+
+Named part of the job: parse the text-protocol request the client's `SET` and `GET` put on the wire, as the server side reads it. The comparator is a hand-rolled parser in the bench file, not a memcached client crate; the bench header says no maintained crate exists at this scope (`proxima-protocols/benches/bench_memcached.rs:29-31`). The reply parse and the socket are not timed.
+
 What proxima adds or lacks for this job:
 
 - Adds: one call shape for every protocol; the body table above is the only memcached-specific part.
@@ -127,6 +136,21 @@ let server = Listener::builder()
 
 Source: `Listener` (`examples/protocol_fleet.rs:113-120`). `NullHttp` answers every HTTP request with 404; it satisfies the `.handle(..)` the builder wants (`examples/protocol_fleet.rs:35-48`). Run: the `protocol_fleet` command above, which serves this listener for the round trip in the previous job.
 
+Microbench:
+
+| arm (proxima / incumbent) | what both arms time | proxima | incumbent | ratio | date | machine | commit | runs |
+|---|---|---|---|---|---|---|---|---|
+| `memcached_delete/proxima` (`proxima-protocols/benches/bench_memcached.rs:245`) / `memcached_delete/parity` (`proxima-protocols/benches/bench_memcached.rs:255`; hand-rolled parser) | parse the request `delete mykey\r\n` to a command; no socket | 11.699 ns | 16.173 ns | 0.72 | 2026-12-04 | i7-9700K 8 cores, Linux 7.3.5-zen1 | 930bb0fcb18 | 100 |
+| `memcached_own_frame_owned_vec/get_16b` (`proxima-protocols/benches/bench_memcached_frame_ownership.rs:372`, label `proxima-protocols/benches/bench_memcached_frame_ownership.rs:179`) / `memcached_own_frame_zero_copy/get_16b` (`proxima-protocols/benches/bench_memcached_frame_ownership.rs:397`; bench-local variant, not a crate) | own one parsed `get` frame (16-byte key): production `own_frame` copy versus bench-local zero-copy slice | 28.651 ns | 39.456 ns | 0.73 | 2026-12-04 | i7-9700K 8 cores, Linux 7.3.5-zen1 | 930bb0fcb18 | 30 |
+| `memcached_own_frame_owned_vec/set_1kb_value` (`proxima-protocols/benches/bench_memcached_frame_ownership.rs:372`, label `proxima-protocols/benches/bench_memcached_frame_ownership.rs:184`) / `memcached_own_frame_zero_copy/set_1kb_value` (`proxima-protocols/benches/bench_memcached_frame_ownership.rs:397`; bench-local variant, not a crate) | own one parsed `set` frame with a 1 KB value; same two variants | 38.977 ns | 36.187 ns | 1.08 | 2026-12-04 | i7-9700K 8 cores, Linux 7.3.5-zen1 | 930bb0fcb18 | 30 |
+| `memcached_own_frame_owned_vec/set_8kb_value` (`proxima-protocols/benches/bench_memcached_frame_ownership.rs:372`, label `proxima-protocols/benches/bench_memcached_frame_ownership.rs:189`) / `memcached_own_frame_zero_copy/set_8kb_value` (`proxima-protocols/benches/bench_memcached_frame_ownership.rs:397`; bench-local variant, not a crate) | own one parsed `set` frame with an 8 KB value; same two variants | 39.247 ns | 36.190 ns | 1.08 | 2026-12-04 | i7-9700K 8 cores, Linux 7.3.5-zen1 | 930bb0fcb18 | 30 |
+| `memcached_own_frame_owned_vec/set_64kb_value` (`proxima-protocols/benches/bench_memcached_frame_ownership.rs:372`, label `proxima-protocols/benches/bench_memcached_frame_ownership.rs:194`) / `memcached_own_frame_zero_copy/set_64kb_value` (`proxima-protocols/benches/bench_memcached_frame_ownership.rs:397`; bench-local variant, not a crate) | own one parsed `set` frame with a 64 KB value; same two variants | 38.819 ns | 36.685 ns | 1.06 | 2026-12-04 | i7-9700K 8 cores, Linux 7.3.5-zen1 | 930bb0fcb18 | 30 |
+| `memcached_own_frame_owned_vec/multiget_20keys` (`proxima-protocols/benches/bench_memcached_frame_ownership.rs:372`, label `proxima-protocols/benches/bench_memcached_frame_ownership.rs:199`) / `memcached_own_frame_zero_copy/multiget_20keys` (`proxima-protocols/benches/bench_memcached_frame_ownership.rs:397`; bench-local variant, not a crate) | own one parsed 20-key multiget frame; same two variants | 28.774 ns | 360.39 ns | 0.08 | 2026-12-04 | i7-9700K 8 cores, Linux 7.3.5-zen1 | 930bb0fcb18 | 30 |
+| `memcached_own_frame_owned_vec/malformed_unknown_verb` (`proxima-protocols/benches/bench_memcached_frame_ownership.rs:372`, label `proxima-protocols/benches/bench_memcached_frame_ownership.rs:204`) / `memcached_own_frame_zero_copy/malformed_unknown_verb` (`proxima-protocols/benches/bench_memcached_frame_ownership.rs:397`; bench-local variant, not a crate) | own the frame of a rejected unknown-verb request; same two variants | 17.114 ns | 17.576 ns | 0.97 | 2026-12-04 | i7-9700K 8 cores, Linux 7.3.5-zen1 | 930bb0fcb18 | 30 |
+| `memcached_own_frame_owned_vec/malformed_oversized` (`proxima-protocols/benches/bench_memcached_frame_ownership.rs:372`, label `proxima-protocols/benches/bench_memcached_frame_ownership.rs:209`) / `memcached_own_frame_zero_copy/malformed_oversized` (`proxima-protocols/benches/bench_memcached_frame_ownership.rs:397`; bench-local variant, not a crate) | own the frame of a rejected oversized request; same two variants | 17.471 ns | 17.328 ns | 1.01 | 2026-12-04 | i7-9700K 8 cores, Linux 7.3.5-zen1 | 930bb0fcb18 | 30 |
+
+Named parts of the job: parse an inbound delete request, and lift a parsed frame into an owned value (`own_frame`) as the framed listener does. The comparator is a hand-rolled parser or a bench-local counterfactual (`Bytes::slice_ref` instead of `.to_vec()`), never a crate. The `memcached_parse_frame` and `memcached_frame_end_to_end` rows have no second arm and are in Measured.
+
 What proxima adds or lacks for this job:
 
 - Adds: a server at all, where `quit` and a protocol violation close the connection and an admission-shed reply keeps it serving (`proxima-memcached/src/framed_app.rs:7-12`).
@@ -135,6 +159,8 @@ What proxima adds or lacks for this job:
 ### Several servers, sharding, and a pool
 
 Gap, no snippet. The config struct `MemcachedClientConfig` (`proxima-memcached/src/client/config.rs:31-43`) holds one host and one port, and `MemcachedClientUpstream` keeps one cached connection, "pool of one" (`proxima-memcached/src/client/pipe.rs:56-58`). `grep -rn -i pool proxima-memcached/src` returns only that doc line (`proxima-memcached/src/client/pipe.rs:57`, run 2026-12-03). Missing example: keys spread over several servers, and N concurrent callers sharing one `Client`.
+
+Microbench: none in the tree yet. A bench must time, on each side, N concurrent callers issuing one `get` each through one client handle against a loopback memcached: proxima's `Client` over `MemcachedClientUpstream` and an incumbent client with a pool.
 
 ## Answer table
 
@@ -156,7 +182,7 @@ Gap, no snippet. The config struct `MemcachedClientConfig` (`proxima-memcached/s
 
 ## Measured
 
-Fresh-run table. Every value cell reads `rerun pending` until the separate bench-rerun ticket fills it from a run at a known commit, with date, machine and commit hash; no number from an earlier run is carried on this page. Time rows, criterion interval midpoint in ns; lower is better. `B` is `proxima-protocols/benches/bench_memcached.rs` and `F` is `proxima-protocols/benches/bench_memcached_frame_ownership.rs`. Each loop-built row cites the `bench_function` line and the line that names its workload.
+Fresh-run table. Every number comes from one run at commit `930bb0fcb18` on `i7-9700K 8 cores, Linux 7.3.5-zen1`, dated in each row; no number from an earlier run is carried on this page. Time rows, criterion interval midpoint, unit in each cell; lower is better. `B` is `proxima-protocols/benches/bench_memcached.rs` and `F` is `proxima-protocols/benches/bench_memcached_frame_ownership.rs`. Each loop-built row cites the `bench_function` line and the line that names its workload.
 
 No row has an incumbent crate. The comparator is named per row:
 
@@ -166,30 +192,30 @@ No row has an incumbent crate. The comparator is named per row:
 
 | arm (proxima / incumbent) | proxima | incumbent | ratio | better | date | machine | commit | runs |
 |---|---|---|---|---|---|---|---|---|
-| `memcached_get/proxima` (`B:184`) / `memcached_get/parity` (`B:195`; hand-rolled parser) | rerun pending | rerun pending | rerun pending | lower | rerun pending | rerun pending | rerun pending | rerun pending |
-| `memcached_set/proxima` (`B:213`) / `memcached_set/parity` (`B:228`; hand-rolled parser) | rerun pending | rerun pending | rerun pending | lower | rerun pending | rerun pending | rerun pending | rerun pending |
-| `memcached_delete/proxima` (`B:245`) / `memcached_delete/parity` (`B:255`; hand-rolled parser) | rerun pending | rerun pending | rerun pending | lower | rerun pending | rerun pending | rerun pending | rerun pending |
-| `memcached_own_frame_production/get_16b` (`F:372`, label `F:179`) / `memcached_own_frame_zero_copy/get_16b` (`F:397`; bench-local variant, not a crate) | rerun pending | rerun pending | rerun pending | lower | rerun pending | rerun pending | rerun pending | rerun pending |
-| `memcached_own_frame_production/set_1kb_value` (`F:372`, label `F:184`) / `memcached_own_frame_zero_copy/set_1kb_value` (`F:397`; bench-local variant, not a crate) | rerun pending | rerun pending | rerun pending | lower | rerun pending | rerun pending | rerun pending | rerun pending |
-| `memcached_own_frame_production/set_8kb_value` (`F:372`, label `F:189`) / `memcached_own_frame_zero_copy/set_8kb_value` (`F:397`; bench-local variant, not a crate) | rerun pending | rerun pending | rerun pending | lower | rerun pending | rerun pending | rerun pending | rerun pending |
-| `memcached_own_frame_production/set_64kb_value` (`F:372`, label `F:194`) / `memcached_own_frame_zero_copy/set_64kb_value` (`F:397`; bench-local variant, not a crate) | rerun pending | rerun pending | rerun pending | lower | rerun pending | rerun pending | rerun pending | rerun pending |
-| `memcached_own_frame_production/multiget_20keys` (`F:372`, label `F:199`) / `memcached_own_frame_zero_copy/multiget_20keys` (`F:397`; bench-local variant, not a crate) | rerun pending | rerun pending | rerun pending | lower | rerun pending | rerun pending | rerun pending | rerun pending |
-| `memcached_own_frame_production/malformed_unknown_verb` (`F:372`, label `F:204`) / `memcached_own_frame_zero_copy/malformed_unknown_verb` (`F:397`; bench-local variant, not a crate) | rerun pending | rerun pending | rerun pending | lower | rerun pending | rerun pending | rerun pending | rerun pending |
-| `memcached_own_frame_production/malformed_oversized` (`F:372`, label `F:209`) / `memcached_own_frame_zero_copy/malformed_oversized` (`F:397`; bench-local variant, not a crate) | rerun pending | rerun pending | rerun pending | lower | rerun pending | rerun pending | rerun pending | rerun pending |
-| `memcached_parse_frame/get_16b` (`F:352`, label `F:179`) / no incumbent arm | rerun pending | no arm | n/a | lower | rerun pending | rerun pending | rerun pending | rerun pending |
-| `memcached_parse_frame/set_1kb_value` (`F:352`, label `F:184`) / no incumbent arm | rerun pending | no arm | n/a | lower | rerun pending | rerun pending | rerun pending | rerun pending |
-| `memcached_parse_frame/set_8kb_value` (`F:352`, label `F:189`) / no incumbent arm | rerun pending | no arm | n/a | lower | rerun pending | rerun pending | rerun pending | rerun pending |
-| `memcached_parse_frame/set_64kb_value` (`F:352`, label `F:194`) / no incumbent arm | rerun pending | no arm | n/a | lower | rerun pending | rerun pending | rerun pending | rerun pending |
-| `memcached_parse_frame/multiget_20keys` (`F:352`, label `F:199`) / no incumbent arm | rerun pending | no arm | n/a | lower | rerun pending | rerun pending | rerun pending | rerun pending |
-| `memcached_parse_frame/malformed_unknown_verb` (`F:352`, label `F:204`) / no incumbent arm | rerun pending | no arm | n/a | lower | rerun pending | rerun pending | rerun pending | rerun pending |
-| `memcached_parse_frame/malformed_oversized` (`F:352`, label `F:209`) / no incumbent arm | rerun pending | no arm | n/a | lower | rerun pending | rerun pending | rerun pending | rerun pending |
-| `memcached_frame_end_to_end/get_16b` (`F:422`, label `F:179`) / no incumbent arm | rerun pending | no arm | n/a | lower | rerun pending | rerun pending | rerun pending | rerun pending |
-| `memcached_frame_end_to_end/set_1kb_value` (`F:422`, label `F:184`) / no incumbent arm | rerun pending | no arm | n/a | lower | rerun pending | rerun pending | rerun pending | rerun pending |
-| `memcached_frame_end_to_end/set_8kb_value` (`F:422`, label `F:189`) / no incumbent arm | rerun pending | no arm | n/a | lower | rerun pending | rerun pending | rerun pending | rerun pending |
-| `memcached_frame_end_to_end/set_64kb_value` (`F:422`, label `F:194`) / no incumbent arm | rerun pending | no arm | n/a | lower | rerun pending | rerun pending | rerun pending | rerun pending |
-| `memcached_frame_end_to_end/multiget_20keys` (`F:422`, label `F:199`) / no incumbent arm | rerun pending | no arm | n/a | lower | rerun pending | rerun pending | rerun pending | rerun pending |
-| `memcached_frame_end_to_end/malformed_unknown_verb` (`F:422`, label `F:204`) / no incumbent arm | rerun pending | no arm | n/a | lower | rerun pending | rerun pending | rerun pending | rerun pending |
-| `memcached_frame_end_to_end/malformed_oversized` (`F:422`, label `F:209`) / no incumbent arm | rerun pending | no arm | n/a | lower | rerun pending | rerun pending | rerun pending | rerun pending |
+| `memcached_get/proxima` (`B:184`) / `memcached_get/parity` (`B:195`; hand-rolled parser) | 9.0513 ns | 10.373 ns | 0.87 | lower | 2026-12-04 | i7-9700K 8 cores, Linux 7.3.5-zen1 | 930bb0fcb18 | 100 |
+| `memcached_set/proxima` (`B:213`) / `memcached_set/parity` (`B:228`; hand-rolled parser) | 26.599 ns | 31.455 ns | 0.85 | lower | 2026-12-04 | i7-9700K 8 cores, Linux 7.3.5-zen1 | 930bb0fcb18 | 100 |
+| `memcached_delete/proxima` (`B:245`) / `memcached_delete/parity` (`B:255`; hand-rolled parser) | 11.699 ns | 16.173 ns | 0.72 | lower | 2026-12-04 | i7-9700K 8 cores, Linux 7.3.5-zen1 | 930bb0fcb18 | 100 |
+| `memcached_own_frame_owned_vec/get_16b` (`F:372`, label `F:179`) / `memcached_own_frame_zero_copy/get_16b` (`F:397`; bench-local variant, not a crate) | 28.651 ns | 39.456 ns | 0.73 | lower | 2026-12-04 | i7-9700K 8 cores, Linux 7.3.5-zen1 | 930bb0fcb18 | 30 |
+| `memcached_own_frame_owned_vec/set_1kb_value` (`F:372`, label `F:184`) / `memcached_own_frame_zero_copy/set_1kb_value` (`F:397`; bench-local variant, not a crate) | 38.977 ns | 36.187 ns | 1.08 | lower | 2026-12-04 | i7-9700K 8 cores, Linux 7.3.5-zen1 | 930bb0fcb18 | 30 |
+| `memcached_own_frame_owned_vec/set_8kb_value` (`F:372`, label `F:189`) / `memcached_own_frame_zero_copy/set_8kb_value` (`F:397`; bench-local variant, not a crate) | 39.247 ns | 36.190 ns | 1.08 | lower | 2026-12-04 | i7-9700K 8 cores, Linux 7.3.5-zen1 | 930bb0fcb18 | 30 |
+| `memcached_own_frame_owned_vec/set_64kb_value` (`F:372`, label `F:194`) / `memcached_own_frame_zero_copy/set_64kb_value` (`F:397`; bench-local variant, not a crate) | 38.819 ns | 36.685 ns | 1.06 | lower | 2026-12-04 | i7-9700K 8 cores, Linux 7.3.5-zen1 | 930bb0fcb18 | 30 |
+| `memcached_own_frame_owned_vec/multiget_20keys` (`F:372`, label `F:199`) / `memcached_own_frame_zero_copy/multiget_20keys` (`F:397`; bench-local variant, not a crate) | 28.774 ns | 360.39 ns | 0.08 | lower | 2026-12-04 | i7-9700K 8 cores, Linux 7.3.5-zen1 | 930bb0fcb18 | 30 |
+| `memcached_own_frame_owned_vec/malformed_unknown_verb` (`F:372`, label `F:204`) / `memcached_own_frame_zero_copy/malformed_unknown_verb` (`F:397`; bench-local variant, not a crate) | 17.114 ns | 17.576 ns | 0.97 | lower | 2026-12-04 | i7-9700K 8 cores, Linux 7.3.5-zen1 | 930bb0fcb18 | 30 |
+| `memcached_own_frame_owned_vec/malformed_oversized` (`F:372`, label `F:209`) / `memcached_own_frame_zero_copy/malformed_oversized` (`F:397`; bench-local variant, not a crate) | 17.471 ns | 17.328 ns | 1.01 | lower | 2026-12-04 | i7-9700K 8 cores, Linux 7.3.5-zen1 | 930bb0fcb18 | 30 |
+| `memcached_parse_frame/get_16b` (`F:352`, label `F:179`) / no incumbent arm | 16.433 ns | no arm | n/a | lower | 2026-12-04 | i7-9700K 8 cores, Linux 7.3.5-zen1 | 930bb0fcb18 | 30 |
+| `memcached_parse_frame/set_1kb_value` (`F:352`, label `F:184`) / no incumbent arm | 34.366 ns | no arm | n/a | lower | 2026-12-04 | i7-9700K 8 cores, Linux 7.3.5-zen1 | 930bb0fcb18 | 30 |
+| `memcached_parse_frame/set_8kb_value` (`F:352`, label `F:189`) / no incumbent arm | 34.753 ns | no arm | n/a | lower | 2026-12-04 | i7-9700K 8 cores, Linux 7.3.5-zen1 | 930bb0fcb18 | 30 |
+| `memcached_parse_frame/set_64kb_value` (`F:352`, label `F:194`) / no incumbent arm | 35.811 ns | no arm | n/a | lower | 2026-12-04 | i7-9700K 8 cores, Linux 7.3.5-zen1 | 930bb0fcb18 | 30 |
+| `memcached_parse_frame/multiget_20keys` (`F:352`, label `F:199`) / no incumbent arm | 64.499 ns | no arm | n/a | lower | 2026-12-04 | i7-9700K 8 cores, Linux 7.3.5-zen1 | 930bb0fcb18 | 30 |
+| `memcached_parse_frame/malformed_unknown_verb` (`F:352`, label `F:204`) / no incumbent arm | 10.886 ns | no arm | n/a | lower | 2026-12-04 | i7-9700K 8 cores, Linux 7.3.5-zen1 | 930bb0fcb18 | 30 |
+| `memcached_parse_frame/malformed_oversized` (`F:352`, label `F:209`) / no incumbent arm | 33.329 ns | no arm | n/a | lower | 2026-12-04 | i7-9700K 8 cores, Linux 7.3.5-zen1 | 930bb0fcb18 | 30 |
+| `memcached_frame_end_to_end/get_16b` (`F:422`, label `F:179`) / no incumbent arm | 112.63 ns | no arm | n/a | lower | 2026-12-04 | i7-9700K 8 cores, Linux 7.3.5-zen1 | 930bb0fcb18 | 30 |
+| `memcached_frame_end_to_end/set_1kb_value` (`F:422`, label `F:184`) / no incumbent arm | 114.35 ns | no arm | n/a | lower | 2026-12-04 | i7-9700K 8 cores, Linux 7.3.5-zen1 | 930bb0fcb18 | 30 |
+| `memcached_frame_end_to_end/set_8kb_value` (`F:422`, label `F:189`) / no incumbent arm | 114.18 ns | no arm | n/a | lower | 2026-12-04 | i7-9700K 8 cores, Linux 7.3.5-zen1 | 930bb0fcb18 | 30 |
+| `memcached_frame_end_to_end/set_64kb_value` (`F:422`, label `F:194`) / no incumbent arm | 114.52 ns | no arm | n/a | lower | 2026-12-04 | i7-9700K 8 cores, Linux 7.3.5-zen1 | 930bb0fcb18 | 30 |
+| `memcached_frame_end_to_end/multiget_20keys` (`F:422`, label `F:199`) / no incumbent arm | 657.53 ns | no arm | n/a | lower | 2026-12-04 | i7-9700K 8 cores, Linux 7.3.5-zen1 | 930bb0fcb18 | 30 |
+| `memcached_frame_end_to_end/malformed_unknown_verb` (`F:422`, label `F:204`) / no incumbent arm | 58.195 ns | no arm | n/a | lower | 2026-12-04 | i7-9700K 8 cores, Linux 7.3.5-zen1 | 930bb0fcb18 | 30 |
+| `memcached_frame_end_to_end/malformed_oversized` (`F:422`, label `F:209`) / no incumbent arm | 79.936 ns | no arm | n/a | lower | 2026-12-04 | i7-9700K 8 cores, Linux 7.3.5-zen1 | 930bb0fcb18 | 30 |
 
 24 rows. The `F` bench also prints an allocation table from the same invocation (`print_alloc_report`, `F:439`; run once by `alloc_report_bench`, `F:506`); allocation counts are asserted by the test `memcached_frame_ownership_alloc` (`proxima-protocols/Cargo.toml:435-438`).
 
