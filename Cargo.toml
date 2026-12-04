@@ -2269,3 +2269,9 @@ required-features = ["tokio", "tls"]
 [[test]]
 name = "app_lifecycle_fds"
 required-features = ["serve-prime", "http1-native", "tokio"]
+
+# Times full HTTP round trips with proxima's own `Client`; the client half of
+# scripts/bench-serve-vs-llama.sh.
+[[example]]
+name = "http_timing_client"
+required-features = ["http1-native", "macros"]
