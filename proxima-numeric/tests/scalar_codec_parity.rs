@@ -508,7 +508,7 @@ fn every_named_layout_resolves_except_the_five_wider_than_32_bits() {
         .map(|(_, name)| *name)
         .collect();
 
-    assert_eq!(NAMED_LAYOUTS.len(), 29);
+    assert_eq!(NAMED_LAYOUTS.len(), 32);
     assert_eq!(unresolved, ["int64", "uint64", "int128", "uint128", "float64"]);
 }
 
@@ -532,7 +532,7 @@ fn slice_encode_equals_per_element_encode_for_every_supported_named_layout_and_i
         checked_layouts += 1;
     }
 
-    assert_eq!(checked_layouts, 24);
+    assert_eq!(checked_layouts, 27);
     assert!(inputs.len() > 1_000_000, "the stride sweep covers about 2^20 patterns, got {}", inputs.len());
 }
 
@@ -560,7 +560,7 @@ fn slice_decode_equals_per_element_decode_for_every_supported_named_layout_and_i
         checked_layouts += 1;
     }
 
-    assert_eq!(checked_layouts, 24);
+    assert_eq!(checked_layouts, 27);
 }
 
 #[test]

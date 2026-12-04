@@ -57,6 +57,7 @@ fn reference_decode(code: u64, layout: FloatLayout) -> f64 {
     let mantissa = magnitude_code & mantissa_ones(layout);
     let reserved = match layout.specials {
         Specials::None => false,
+        Specials::FiniteNegZeroNan => negative && magnitude_code == 0,
         Specials::NanOnly => {
             exponent == exponent_all_ones(layout) && mantissa == mantissa_ones(layout)
         }
@@ -65,7 +66,7 @@ fn reference_decode(code: u64, layout: FloatLayout) -> f64 {
         }
     };
     let magnitude = match (reserved, mantissa) {
-        (true, 0) => f64::INFINITY,
+        (true, 0) if layout.specials != Specials::FiniteNegZeroNan => f64::INFINITY,
         (true, _) => f64::NAN,
         (false, _) => grid_value(magnitude_code, layout),
     };
@@ -75,7 +76,9 @@ fn reference_decode(code: u64, layout: FloatLayout) -> f64 {
 fn top_code(layout: FloatLayout) -> u64 {
     let ones = exponent_all_ones(layout);
     match layout.specials {
-        Specials::None => (ones << layout.mantissa_bits) | mantissa_ones(layout),
+        Specials::None | Specials::FiniteNegZeroNan => {
+            (ones << layout.mantissa_bits) | mantissa_ones(layout)
+        }
         Specials::NanOnly => (ones << layout.mantissa_bits) | (mantissa_ones(layout) - 1),
         Specials::SaturateOnOverflow => {
             ((ones - 1) << layout.mantissa_bits) | mantissa_ones(layout)

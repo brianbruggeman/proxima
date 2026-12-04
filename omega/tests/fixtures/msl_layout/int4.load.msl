@@ -1,0 +1,5 @@
+
+static inline float probe(uint code) {
+    uint mantissa = code & 0x7u;
+    return ((float)((int)mantissa - (int)(((code >> 3u) & 1u) << 3u))) * 1e0f;
+}

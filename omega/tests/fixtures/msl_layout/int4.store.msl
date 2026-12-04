@@ -1,0 +1,7 @@
+
+static inline uint probe(float value) {
+    float scaled = value * 1e0f;
+    float rounded = (as_type<uint>(value) & 0x7fffffffu) > 0x7f800000u ? 0.0f : rint(scaled);
+    int clamped = (int)clamp(rounded, -8.0f, 7.0f);
+    return rounded > 7.0f ? 0x7u : ((uint)clamped & 0xfu);
+}

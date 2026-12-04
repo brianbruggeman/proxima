@@ -19,6 +19,11 @@ pub enum Specials {
     /// The top mantissa code under the all-ones exponent is NaN; other codes under that exponent
     /// remain finite (OCP E4M3FN), and overflow saturates to the largest finite value.
     NanOnly,
+    /// Every exponent code is finite and no code is infinite; the one NaN is the code a sign bit
+    /// over an all-zero magnitude would otherwise be, so there is no negative zero (ONNX float8e4m3fnuz
+    /// and float8e5m2fnuz, docs/docsgen/source/technical/float8.md "E4M3FNUZ and E5M2FNUZ"). Overflow
+    /// and infinity saturate to the largest finite value.
+    FiniteNegZeroNan,
 }
 
 /// How the sign of a stored number is encoded.
@@ -115,6 +120,7 @@ const fn specials_index(specials: Specials) -> u8 {
         Specials::SaturateOnOverflow => 1,
         Specials::InfinityOnOverflow => 2,
         Specials::NanOnly => 3,
+        Specials::FiniteNegZeroNan => 4,
     }
 }
 
@@ -153,6 +159,14 @@ impl FloatLayout {
         Self::ieee_like(5, 2, Specials::SaturateOnOverflow).with_nan(NanPolicy::FLOAT8);
     /// IEEE 754 binary16: bias 15, inf and nan reserved, max normal 65504.0.
     pub const F16: Self = Self::ieee_like(5, 10, Specials::InfinityOnOverflow);
+    /// ONNX float8e4m3fnuz: bias 8, one NaN at 0x80, no negative zero, max finite 240.
+    pub const E4M3FNUZ: Self = Self::ieee_like(4, 3, Specials::FiniteNegZeroNan)
+        .with_bias(8)
+        .with_nan(NanPolicy::FLOAT8);
+    /// ONNX float8e5m2fnuz: bias 16, one NaN at 0x80, no negative zero, max finite 57344.
+    pub const E5M2FNUZ: Self = Self::ieee_like(5, 2, Specials::FiniteNegZeroNan)
+        .with_bias(16)
+        .with_nan(NanPolicy::FLOAT8);
     pub const E2M1: Self = Self::ieee_like(2, 1, Specials::None);
     /// Proxima cold-storage E2M2: bias 1, no inf or nan, max normal 7.0.
     pub const E2M2: Self = Self::ieee_like(2, 2, Specials::None);
@@ -166,6 +180,7 @@ impl FloatLayout {
     pub const BF8: Self = Self::E5M2;
     pub const BF4: Self = Self::E2M1;
     pub const INT8: Self = Self::integer(8, SignEncoding::TwosComplement);
+    pub const INT4: Self = Self::integer(4, SignEncoding::TwosComplement);
     pub const UINT8: Self = Self::integer(8, SignEncoding::Absent);
     pub const INT16: Self = Self::integer(16, SignEncoding::TwosComplement);
     pub const UINT16: Self = Self::integer(16, SignEncoding::Absent);
@@ -210,6 +225,11 @@ impl FloatLayout {
             sign: SignEncoding::Magnitude,
             nan: NanPolicy::IEEE,
         }
+    }
+
+    const fn with_bias(mut self, bias: i16) -> Self {
+        self.bias_override = Some(bias);
+        self
     }
 
     const fn with_nan(mut self, nan: NanPolicy) -> Self {
@@ -360,7 +380,7 @@ impl FloatLayout {
     pub const fn max_normal(&self) -> f32 {
         let exponent_codes = (1i32 << self.exponent_bits) - 1;
         let top_code = match self.specials {
-            Specials::None | Specials::NanOnly => exponent_codes,
+            Specials::None | Specials::NanOnly | Specials::FiniteNegZeroNan => exponent_codes,
             Specials::SaturateOnOverflow | Specials::InfinityOnOverflow => exponent_codes - 1,
         };
         let significand = match self.specials {
@@ -458,6 +478,8 @@ macro_rules! named_layout_table {
                 (E5M2_SATURATING, "bfloat8"),
                 (E5M2, "float8_e5m2"),
                 (E4M3FN, "float8_e4m3fn"),
+                (E4M3FNUZ, "float8_e4m3fnuz"),
+                (E5M2FNUZ, "float8_e5m2fnuz"),
                 (E3M2, "fp6_e3m2"),
                 (E2M3, "e2m3"),
                 (E2M2, "e2m2"),
@@ -468,6 +490,7 @@ macro_rules! named_layout_table {
                 (UINT4, "uint4"),
                 (UINT5, "uint5"),
                 (UINT6, "uint6"),
+                (INT4, "int4"),
                 (F8_E8M0, "float8_e8m0"),
             ]
         }

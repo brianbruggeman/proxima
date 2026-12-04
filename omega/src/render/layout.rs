@@ -55,7 +55,7 @@ const fn max_normal_code(layout: &FloatLayout) -> u32 {
         return (infinity_code(layout) | mantissa_mask(layout)) - 1;
     }
     let top = match layout.specials {
-        Specials::None | Specials::NanOnly => infinity_code(layout),
+        Specials::None | Specials::NanOnly | Specials::FiniteNegZeroNan => infinity_code(layout),
         Specials::SaturateOnOverflow | Specials::InfinityOnOverflow => {
             infinity_code(layout) - (1u32 << layout.mantissa_bits)
         }
@@ -66,9 +66,10 @@ const fn max_normal_code(layout: &FloatLayout) -> u32 {
 const fn overflow_code(layout: &FloatLayout) -> u32 {
     match layout.specials {
         Specials::InfinityOnOverflow => infinity_code(layout),
-        Specials::None | Specials::NanOnly | Specials::SaturateOnOverflow => {
-            max_normal_code(layout)
-        }
+        Specials::None
+        | Specials::NanOnly
+        | Specials::SaturateOnOverflow
+        | Specials::FiniteNegZeroNan => max_normal_code(layout),
     }
 }
 
@@ -155,6 +156,9 @@ impl<'dialect, D: Dialect> Tokens<'dialect, D> {
     }
 
     fn admit(&self, layout: &FloatLayout) -> Result<(), Refusal> {
+        if layout.specials == Specials::FiniteNegZeroNan {
+            return Err(Refusal::NoSpelling("negative-zero NaN special"));
+        }
         if u32::from(layout.width()) > self.word_bits() {
             return Err(Refusal::CodeWiderThanWord {
                 width: layout.width(),
@@ -610,6 +614,7 @@ pub fn store_nan_branch<D: Dialect>(
     layout: &FloatLayout,
 ) -> Result<String, Refusal> {
     let tokens = Tokens::new(dialect, wide)?;
+    tokens.admit(layout)?;
     let suffix = tokens.suffix;
     let nan = field_store_nan(&tokens, layout);
     let bits = dialect.declare(&tokens.word, "bits", &tokens.to_bits(tokens.wide, "value")?);

@@ -84,7 +84,9 @@ const fn infinity_code(layout: &FloatLayout) -> u32 {
 
 const fn max_normal_code(layout: &FloatLayout) -> u32 {
     match layout.specials {
-        Specials::None => infinity_code(layout) | mantissa_mask(layout),
+        Specials::None | Specials::FiniteNegZeroNan => {
+            infinity_code(layout) | mantissa_mask(layout)
+        }
         Specials::NanOnly if layout.mantissa_bits == 0 => infinity_code(layout) - 1,
         Specials::NanOnly => infinity_code(layout) | (mantissa_mask(layout) - 1),
         Specials::SaturateOnOverflow | Specials::InfinityOnOverflow => {
@@ -96,10 +98,16 @@ const fn max_normal_code(layout: &FloatLayout) -> u32 {
 const fn overflow_code(layout: &FloatLayout) -> u32 {
     match layout.specials {
         Specials::InfinityOnOverflow => infinity_code(layout),
-        Specials::None | Specials::NanOnly | Specials::SaturateOnOverflow => {
-            max_normal_code(layout)
-        }
+        Specials::None
+        | Specials::NanOnly
+        | Specials::SaturateOnOverflow
+        | Specials::FiniteNegZeroNan => max_normal_code(layout),
     }
+}
+
+// the code a sign bit over a zero magnitude would be: the one NaN of a layout with no negative zero
+const fn negative_zero_code(layout: &FloatLayout) -> u32 {
+    1 << sign_shift(layout)
 }
 
 const fn quiet_bit(layout: &FloatLayout) -> u32 {
@@ -206,6 +214,7 @@ const fn magnitude_code(
 const fn nan_code(bits: u32, layout: &FloatLayout) -> u32 {
     match layout.specials {
         Specials::None => max_normal_code(layout),
+        Specials::FiniteNegZeroNan => negative_zero_code(layout),
         Specials::NanOnly => {
             ((bits >> 31) << sign_shift(layout)) | infinity_code(layout) | mantissa_mask(layout)
         }
@@ -390,7 +399,16 @@ pub fn encode_with(
     if is_nan {
         nan_code(bits, &layout)
     } else {
-        sign | magnitude
+        signed_code(sign, magnitude, &layout)
+    }
+}
+
+// a layout whose negative-zero code is its NaN stores a value that rounds to zero as +0, whatever its sign
+#[inline(always)]
+const fn signed_code(sign: u32, magnitude: u32, layout: &FloatLayout) -> u32 {
+    match layout.specials {
+        Specials::FiniteNegZeroNan if magnitude == 0 => 0,
+        _ => sign | magnitude,
     }
 }
 
@@ -641,6 +659,7 @@ const fn decode_fields(code: u32, layout: FloatLayout) -> f32 {
     let exponent = (code >> layout.mantissa_bits) & exponent_ones(&layout);
     let reserved = match layout.specials {
         Specials::None => false,
+        Specials::FiniteNegZeroNan => code & width_mask(&layout) == negative_zero_code(&layout),
         Specials::NanOnly => {
             exponent == exponent_ones(&layout) && mantissa == mantissa_mask(&layout)
         }
@@ -648,7 +667,7 @@ const fn decode_fields(code: u32, layout: FloatLayout) -> f32 {
             exponent == exponent_ones(&layout)
         }
     };
-    let reserved_bits = if mantissa == 0 && !matches!(layout.specials, Specials::NanOnly) {
+    let reserved_bits = if mantissa == 0 && reserves_infinity(&layout) {
         F32_INFINITY_BITS
     } else if drops_nan_payload(&layout) {
         F32_INFINITY_BITS | F32_QUIET_BIT
@@ -665,6 +684,18 @@ const fn decode_fields(code: u32, layout: FloatLayout) -> f32 {
     let magnitude_bits = if reserved { reserved_bits } else { finite_bits };
     let sign = (code >> sign_shift(&layout)) & 1;
     f32::from_bits(magnitude_bits | (sign << 31))
+}
+
+const fn width_mask(layout: &FloatLayout) -> u32 {
+    ((1u64 << layout.width()) - 1) as u32
+}
+
+// the all-ones exponent with a zero mantissa is an infinity only where the layout reserves it
+const fn reserves_infinity(layout: &FloatLayout) -> bool {
+    matches!(
+        layout.specials,
+        Specials::SaturateOnOverflow | Specials::InfinityOnOverflow
+    )
 }
 
 const fn drops_nan_payload(layout: &FloatLayout) -> bool {
