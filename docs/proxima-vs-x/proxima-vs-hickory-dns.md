@@ -14,7 +14,7 @@ The hickory resolver, client and server are not on this page as code. `hickory-p
 
 ### The two front doors
 
-proxima has one client and one listener for every protocol. `Client::builder` (`src/client/handle.rs:188`) starts a client, and a method from `ClientProtocolExt` (`src/client/protocol.rs:23`) names the protocol and the dial target as a DSN, a connection string such as `dns://9.9.9.9:53`. `.dns(dsn)` is the one used here. `build()` is lazy, so no socket opens until the first `send()` (`src/client/protocol.rs:22-23`). `Client::call` (`src/client/handle.rs:209`) takes a verb and a path and returns a request builder; `send()` runs it.
+proxima has one client and one listener for every protocol. `Client::builder` (`src/client/handle.rs:188`) starts a client, and a method from `ClientProtocolExt` (`src/client/protocol.rs:25`) names the protocol and the dial target as a DSN, a connection string such as `dns://9.9.9.9:53`. `.dns(dsn)` is the one used here. `build()` is lazy, so no socket opens until the first `send()` (`src/client/protocol.rs:22-23`). `Client::call` (`src/client/handle.rs:209`) takes a verb and a path and returns a request builder; `send()` runs it.
 
 The listener side is `Listener::builder()`. `.dns(handler)` is the typed sugar (`dns`, `src/listener/protocol.rs:720`). It registers a DNS-over-TCP and a DNS-over-UDP candidate under one open listener, so one bind answers both transports (`proxima-dns/src/lib.rs:21-25`). The builder still wants an HTTP `.handle(pipe)`, as the example below shows.
 
@@ -61,7 +61,7 @@ let server = Listener::builder()
     .await?;
 ```
 
-Source: `Listener` (`examples/protocol_fleet.rs:176-182`); `NullHttp` and `free_loopback_addr` are helpers in the same file (`examples/protocol_fleet.rs:28-48`). Run: `cargo run -p proxima-lib --example protocol_fleet --features http1-native,memcached-listener,memcached-client,dns-listener,dns-client,kafka-listener,kafka-client,mqtt-listener,mqtt-client,amqp-listener,amqp-client,sync-wrappers`. That is the `required-features` list of the manifest entry (`./Cargo.toml:1956-1964`). The file's own header run line (`examples/protocol_fleet.rs:16-17`) leaves out `sync-wrappers` (`./Cargo.toml:1963`), and no other feature in that list implies it. The example runs five protocols in turn and exits on the first failure.
+Source: `Listener` (`examples/protocol_fleet.rs:176-182`); `NullHttp` and `free_loopback_addr` are helpers in the same file (`examples/protocol_fleet.rs:28-48`). Run: `cargo run -p proxima-lib --example protocol_fleet --features http1-native,memcached-listener,memcached-client,dns-listener,dns-client,kafka-listener,kafka-client,mqtt-listener,mqtt-client,amqp-listener,amqp-client,sync-wrappers`. That is the `required-features` list of the manifest entry (`./Cargo.toml:1963-1971`). The file's own header run line (`examples/protocol_fleet.rs:16-17`) leaves out `sync-wrappers` (`./Cargo.toml:1970`), and no other feature in that list implies it. The example runs five protocols in turn and exits on the first failure.
 
 Microbench: none in the tree yet. A bench must time, on each side, one UDP query datagram in and the reply bytes out through a listener that runs a handler, proxima's `Listener` and an incumbent DNS server fed the same query; the page cites no incumbent server code.
 
