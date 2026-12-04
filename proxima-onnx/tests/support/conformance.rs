@@ -22,16 +22,19 @@
 
 use core::fmt;
 use std::any::Any;
+use std::collections::BTreeMap;
 use std::fs;
 use std::io;
 use std::panic::{self, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 
+use proxima_onnx::lower::{NamedTensors, lower_graph_pinned_with_values, lower_time_inputs};
 use proxima_onnx::{
-    LowerError, Lowered, OnnxError, TensorProto, decode_numeric_tensor, decode_tensor, lower_graph,
+    GraphProto, LowerError, Lowered, OnnxError, TensorProto, decode_numeric_tensor, decode_tensor,
     parse_complete,
 };
 use proxima_tensor::cpu::{Evaluated, evaluate_named};
+use proxima_tensor::op::ConstantLiteral;
 
 const FLOAT_DATA_TYPE: i32 = 1;
 const DATA_SET_PREFIX: &str = "test_data_set_";
@@ -142,16 +145,16 @@ pub fn run_node_test(dir: &Path) -> Outcome {
         Ok(model) => model,
         Err(source) => return error(Stage::Parse, source),
     };
-    let Some(graph) = model.graph.as_ref() else {
-        return error(Stage::Parse, "model has no graph");
-    };
-    let lowered = match guarded(|| lower_graph(graph)) {
-        Ok(Ok(lowered)) => lowered,
-        Ok(Err(LowerError::UnsupportedOp { op_type, .. })) => {
-            return Outcome::Unsupported { op_type };
-        }
-        Ok(Err(source)) => return error(Stage::Lower, source),
-        Err(message) => return panicked(Stage::Lower, message),
+    match model.graph.as_ref() {
+        Some(graph) => run_graph(graph, dir),
+        None => error(Stage::Parse, "model has no graph"),
+    }
+}
+
+fn run_graph(graph: &GraphProto<'_>, dir: &Path) -> Outcome {
+    let fixed = match lower_fixed(graph) {
+        Ok(fixed) => fixed,
+        Err(outcome) => return outcome,
     };
     let data_sets = match data_set_dirs(dir) {
         Ok(data_sets) if !data_sets.is_empty() => data_sets,
@@ -160,9 +163,17 @@ pub fn run_node_test(dir: &Path) -> Outcome {
     };
     data_sets
         .iter()
-        .map(|data_set| run_data_set(&lowered, data_set))
+        .map(|data_set| run_data_set(graph, fixed.as_ref(), data_set))
         .find(|outcome| *outcome != Outcome::Pass)
         .unwrap_or(Outcome::Pass)
+}
+
+// a graph with no lower-time input lowers once; otherwise each data set lowers its own
+fn lower_fixed(graph: &GraphProto<'_>) -> Result<Option<Lowered>, Outcome> {
+    if !lower_time_inputs(graph).is_empty() {
+        return Ok(None);
+    }
+    lower_with(graph, &BTreeMap::new()).map(Some)
 }
 
 /// Runs every subdirectory of `root` that holds a `model.onnx`, in name
@@ -234,71 +245,150 @@ fn decode_all(files: &[Vec<u8>]) -> Result<Vec<TensorProto<'_>>, OnnxError> {
     files.iter().map(|bytes| decode_tensor(bytes)).collect()
 }
 
-fn run_data_set(lowered: &Lowered, data_set: &Path) -> Outcome {
+fn feed_names<'graph>(graph: &GraphProto<'graph>) -> Vec<&'graph str> {
+    graph
+        .input
+        .iter()
+        .map(|input| input.name)
+        .filter(|name| !graph.initializer.iter().any(|tensor| tensor.name == *name))
+        .collect()
+}
+
+fn lower_with(graph: &GraphProto<'_>, pinned: &NamedTensors) -> Result<Lowered, Outcome> {
+    match guarded(|| lower_graph_pinned_with_values(graph, &BTreeMap::new(), pinned)) {
+        Ok(Ok(lowered)) => Ok(lowered),
+        Ok(Err(LowerError::UnsupportedOp { op_type, .. })) => Err(Outcome::Unsupported { op_type }),
+        Ok(Err(source)) => Err(error(Stage::Lower, source)),
+        Err(message) => Err(panicked(Stage::Lower, message)),
+    }
+}
+
+fn run_data_set(graph: &GraphProto<'_>, fixed: Option<&Lowered>, data_set: &Path) -> Outcome {
     let (input_files, output_files) =
         match (pb_files(data_set, "input_"), pb_files(data_set, "output_")) {
             (Ok(inputs), Ok(outputs)) => (inputs, outputs),
             (Err(source), _) | (_, Err(source)) => return error(Stage::Read, source),
         };
-    let inputs = match decode_all(&input_files) {
-        Ok(inputs) => inputs,
-        Err(source) => return error(Stage::Decode, format!("input: {source}")),
-    };
     let wants = match decode_all(&output_files) {
         Ok(wants) => wants,
         Err(source) => return error(Stage::Decode, format!("output: {source}")),
     };
-    let input_values = match inputs
+    let input_values = match decode_input_values(&input_files) {
+        Ok(values) => values,
+        Err(outcome) => return outcome,
+    };
+    match split_inputs(graph, input_values) {
+        Ok((pinned, live)) => run_lowered(graph, fixed, &pinned, &live, &wants),
+        Err(outcome) => outcome,
+    }
+}
+
+fn decode_input_values(files: &[Vec<u8>]) -> Result<Vec<Vec<ConstantLiteral>>, Outcome> {
+    let inputs =
+        decode_all(files).map_err(|source| error(Stage::Decode, format!("input: {source}")))?;
+    inputs
         .iter()
         .map(decode_numeric_tensor)
         .collect::<Result<Vec<_>, _>>()
-    {
-        Ok(values) => values,
-        Err(source) => return error(Stage::Decode, format!("input: {source}")),
-    };
-    if input_values.len() != lowered.graph_inputs.len() {
+        .map_err(|source| error(Stage::Decode, format!("input: {source}")))
+}
+
+// the lower-time inputs, by name, and the remaining feeds in graph order
+fn split_inputs(
+    graph: &GraphProto<'_>,
+    input_values: Vec<Vec<ConstantLiteral>>,
+) -> Result<(NamedTensors, Vec<Vec<ConstantLiteral>>), Outcome> {
+    let names = feed_names(graph);
+    check_feed_count(names.len(), input_values.len())?;
+    let lower_time = lower_time_inputs(graph);
+    let (pinned, live): (Vec<_>, Vec<_>) = names
+        .into_iter()
+        .zip(input_values)
+        .partition(|(name, _)| lower_time.contains(name));
+    let pinned = pinned
+        .into_iter()
+        .map(|(name, data)| (name.to_string(), data))
+        .collect();
+    Ok((pinned, live.into_iter().map(|(_, data)| data).collect()))
+}
+
+fn check_feed_count(graph_inputs: usize, files: usize) -> Result<(), Outcome> {
+    if files == graph_inputs {
+        return Ok(());
+    }
+    let message = format!("{files} input files for {graph_inputs} graph inputs");
+    Err(error(Stage::Decode, message))
+}
+
+fn run_lowered(
+    graph: &GraphProto<'_>,
+    fixed: Option<&Lowered>,
+    pinned: &NamedTensors,
+    live: &[Vec<ConstantLiteral>],
+    wants: &[TensorProto<'_>],
+) -> Outcome {
+    match fixed {
+        Some(lowered) => evaluate_and_compare(lowered, live, wants),
+        None => match lower_with(graph, pinned) {
+            Ok(lowered) => evaluate_and_compare(&lowered, live, wants),
+            Err(outcome) => outcome,
+        },
+    }
+}
+
+fn evaluate_and_compare(
+    lowered: &Lowered,
+    live: &[Vec<ConstantLiteral>],
+    wants: &[TensorProto<'_>],
+) -> Outcome {
+    if live.len() != lowered.graph_inputs.len() || wants.len() != lowered.graph_outputs.len() {
         return error(
             Stage::Decode,
-            format!(
-                "{} input files for {} graph inputs",
-                input_values.len(),
-                lowered.graph_inputs.len()
-            ),
+            count_mismatch(lowered, live.len(), wants.len()),
         );
     }
-    if wants.len() != lowered.graph_outputs.len() {
-        return error(
-            Stage::Decode,
-            format!(
-                "{} output files for {} graph outputs",
-                wants.len(),
-                lowered.graph_outputs.len()
-            ),
-        );
+    match evaluate_lowered(lowered, live) {
+        Ok(evaluated) => compare_outputs(lowered, &evaluated, wants),
+        Err(outcome) => outcome,
     }
-    let named = lowered
+}
+
+fn count_mismatch(lowered: &Lowered, live: usize, wants: usize) -> String {
+    format!(
+        "{live} live input files for {} graph inputs, {wants} output files for {} graph outputs",
+        lowered.graph_inputs.len(),
+        lowered.graph_outputs.len()
+    )
+}
+
+fn named_feeds<'a>(
+    lowered: &'a Lowered,
+    live: &'a [Vec<ConstantLiteral>],
+) -> Vec<(&'a str, &'a [ConstantLiteral])> {
+    let fed = lowered.graph_inputs.iter().zip(live);
+    lowered
         .initializers
         .iter()
         .map(|(name, data)| (name.as_str(), data.as_slice()))
-        .chain(
-            lowered
-                .graph_inputs
-                .iter()
-                .zip(&input_values)
-                .map(|(name, data)| (name.as_str(), data.as_slice())),
-        )
-        .collect::<Vec<_>>();
+        .chain(fed.map(|(name, data)| (name.as_str(), data.as_slice())))
+        .collect()
+}
+
+fn evaluate_lowered(
+    lowered: &Lowered,
+    live: &[Vec<ConstantLiteral>],
+) -> Result<Evaluated, Outcome> {
+    let named = named_feeds(lowered, live);
     let nodes = lowered
         .graph_outputs
         .iter()
         .map(|(_, node)| *node)
         .collect::<Vec<_>>();
-    let evaluated = match guarded(|| evaluate_named(&lowered.program, &[], &named, &nodes)) {
-        Ok(Ok(evaluated)) => evaluated,
-        Ok(Err(source)) => return error(Stage::Evaluate, source),
-        Err(message) => return panicked(Stage::Evaluate, message),
-    };
-    compare_outputs(lowered, &evaluated, &wants)
+    match guarded(|| evaluate_named(&lowered.program, &[], &named, &nodes)) {
+        Ok(Ok(evaluated)) => Ok(evaluated),
+        Ok(Err(source)) => Err(error(Stage::Evaluate, source)),
+        Err(message) => Err(panicked(Stage::Evaluate, message)),
+    }
 }
 
 fn compare_outputs(lowered: &Lowered, evaluated: &Evaluated, wants: &[TensorProto<'_>]) -> Outcome {
