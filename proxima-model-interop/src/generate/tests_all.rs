@@ -2418,13 +2418,16 @@ pub(super) mod tests {
             }
         }
 
-        const FIXTURE_PATH: &str = "/Users/brianbruggeman/.ollama/models/blobs/sha256-3e4cb14174460404e7a233e531675303b2fbf7749c02f91864fe311ab6344e4f";
+        fn fixture_path() -> String {
+            std::env::var("PROXIMA_RELEASE_GATE_GGUF").unwrap_or_default()
+        }
 
         #[test]
         #[ignore = "depends on a host-local ollama gguf blob outside this repo"]
         fn dropping_a_loaded_model_releases_its_device_buffers() {
-            crate::test_support::require_fixture(FIXTURE_PATH, None);
-            let path = std::path::Path::new(FIXTURE_PATH);
+            crate::test_support::require_fixture(&fixture_path(), Some("PROXIMA_RELEASE_GATE_GGUF"));
+            let fixture = fixture_path();
+            let path = std::path::Path::new(&fixture);
 
             let before_load = omega::metal::current_allocated_size();
             let before_load_footprint = super::super::phys_footprint_bytes();
@@ -4320,7 +4323,9 @@ pub(super) mod memory_fit_gate_tests {
         use super::super::{BackendRuntime, ControlFlow, LoadedModel, LogitsSink, NodeValuesSink};
         use crate::serving::ServingConfig;
 
-        const REAL_GEMMA4_E2B_GGUF_PATH: &str = "/Users/brianbruggeman/.ollama/models/blobs/sha256-3646b4c147cd235a44d91df1546d3b7d8e29b547dbe4e1f80856419aa455e6fd";
+        fn real_gemma4_e2b_gguf_path() -> String {
+            std::env::var("PROXIMA_GEMMA4_E2B_GGUF").unwrap_or_default()
+        }
 
         /// One arm's full per-step logits, run through the SAME
         /// `run_decode_loop_observed_seeded` entry [`super::super::apply_dispatch_type_override`]'s
@@ -4432,9 +4437,9 @@ pub(super) mod memory_fit_gate_tests {
         /// would miss.
         #[test]
         fn serial_vs_concurrent_logits_word_for_word_on_the_real_gemma4_e2b_checkpoint() {
-            let Ok(file) = std::fs::File::open(REAL_GEMMA4_E2B_GGUF_PATH) else {
+            let Ok(file) = std::fs::File::open(real_gemma4_e2b_gguf_path()) else {
                 std::eprintln!(
-                    "skipping: real gemma4-E2B blob not found at {REAL_GEMMA4_E2B_GGUF_PATH}"
+                    "skipping: real gemma4-E2B blob not found: set PROXIMA_GEMMA4_E2B_GGUF to its path"
                 );
                 return;
             };
@@ -4528,7 +4533,9 @@ pub(super) mod memory_fit_gate_tests {
         use super::super::LoadedModel;
         use crate::lowering::symbols;
 
-        const REAL_GEMMA4_E2B_GGUF_PATH: &str = "/Users/brianbruggeman/.ollama/models/blobs/sha256-3646b4c147cd235a44d91df1546d3b7d8e29b547dbe4e1f80856419aa455e6fd";
+        fn real_gemma4_e2b_gguf_path() -> String {
+            std::env::var("PROXIMA_GEMMA4_E2B_GGUF").unwrap_or_default()
+        }
 
         /// The symbols the decode loop binds at `kv_bound_extent`: the new-position
         /// count, the full-attention extent, and the sliding ring's extent (the
@@ -4686,7 +4693,7 @@ pub(super) mod memory_fit_gate_tests {
         }
 
         fn assert_mask_matches_change_at_crossing(low_kv: usize, high_kv: usize) -> (usize, usize) {
-            let Ok(file) = std::fs::File::open(REAL_GEMMA4_E2B_GGUF_PATH) else {
+            let Ok(file) = std::fs::File::open(real_gemma4_e2b_gguf_path()) else {
                 return (0, 0);
             };
             // SAFETY: the checkpoint file is not written or truncated by any
@@ -4785,7 +4792,7 @@ pub(super) mod memory_fit_gate_tests {
         /// positions it does not count, and why (`field_diff`).
         #[test]
         fn footprint_signature_undercounts_the_full_boundop_diff_at_32_to_64() {
-            let Ok(file) = std::fs::File::open(REAL_GEMMA4_E2B_GGUF_PATH) else {
+            let Ok(file) = std::fs::File::open(real_gemma4_e2b_gguf_path()) else {
                 return;
             };
             // SAFETY: the checkpoint file is not written or truncated by any
@@ -4870,7 +4877,7 @@ pub(super) mod memory_fit_gate_tests {
         ) -> Option<RefreshAccounting> {
             use proxima_tensor::bind::{RefreshRefusal, refresh_bound_ops};
 
-            let Ok(file) = std::fs::File::open(REAL_GEMMA4_E2B_GGUF_PATH) else {
+            let Ok(file) = std::fs::File::open(real_gemma4_e2b_gguf_path()) else {
                 return None;
             };
             // SAFETY: the checkpoint file is not written or truncated by any
@@ -5015,7 +5022,7 @@ pub(super) mod memory_fit_gate_tests {
         fn micro_measure_bind_with_fusion_versus_infer_plus_completed_refresh_at_32_to_64() {
             use proxima_tensor::bind::refresh_bound_ops;
 
-            let Ok(file) = std::fs::File::open(REAL_GEMMA4_E2B_GGUF_PATH) else {
+            let Ok(file) = std::fs::File::open(real_gemma4_e2b_gguf_path()) else {
                 return;
             };
             // SAFETY: the checkpoint file is not written or truncated by any

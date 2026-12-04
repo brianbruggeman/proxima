@@ -19,16 +19,14 @@ use proxima_numeric::float_layout::FloatLayout;
 use proxima_safetensors::{SafetensorsModel, TensorPayload as SafetensorsPayload};
 use proxima_numeric::DType;
 
-const GRANITE_DEFAULT: &str = "/Users/brianbruggeman/.ollama/models/blobs/\
-     sha256-cd60b3e8bb445d4c05e0b0b99b1bb41e8bb77211b161e783c71931168131df80";
 const TENSOR_NAME: &str = "blk.0.ffn_gate.weight";
 
 fn granite_q8_0_weights() -> Vec<f32> {
     let path =
-        std::env::var("PROXIMA_ARCH_GRANITE_MOE_GGUF").unwrap_or_else(|_| GRANITE_DEFAULT.into());
+        std::env::var("PROXIMA_ARCH_GRANITE_MOE_GGUF").unwrap_or_default();
     assert!(
         Path::new(&path).exists(),
-        "no granite gguf at {path}: set PROXIMA_ARCH_GRANITE_MOE_GGUF or stage the blob"
+        "no granite gguf at {path}: set PROXIMA_ARCH_GRANITE_MOE_GGUF"
     );
     let (parsed, bytes) =
         proxima_gguf::edge::read_file(Path::new(&path)).expect("granite blob must parse as gguf");

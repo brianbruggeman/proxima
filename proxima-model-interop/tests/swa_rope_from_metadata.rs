@@ -43,10 +43,12 @@ fn assert_swa_rope_matches_oracle(name: &str, env: &str, path: &str) {
         .parse()
         .expect("oracle dimension_count_swa is an integer");
 
-    let resolved = std::env::var(env).unwrap_or_else(|_| path.to_owned());
+    let resolved = proxima_model_interop::checkpoint_resolver::resolve_checkpoint(env, path, 0)
+        .to_string_lossy()
+        .into_owned();
     assert!(
         Path::new(&resolved).exists(),
-        "checkpoint {name} is missing at {resolved}: stage it there or set {env}"
+        "checkpoint {name} is missing at {resolved}: set {env}"
     );
     let file = File::open(&resolved).expect("open the real checkpoint");
     let mapping = unsafe { memmap2::Mmap::map(&file) }.expect("mmap the real checkpoint read-only");
@@ -78,7 +80,7 @@ fn swa_rope_from_metadata_gemma4_e2b() {
     assert_swa_rope_matches_oracle(
         "gemma4_e2b",
         "PROXIMA_ARCH_GEMMA4_E2B_GGUF",
-        "/Users/brianbruggeman/.ollama/models/blobs/sha256-3646b4c147cd235a44d91df1546d3b7d8e29b547dbe4e1f80856419aa455e6fd",
+        "sha256-3646b4c147cd235a44d91df1546d3b7d8e29b547dbe4e1f80856419aa455e6fd",
     );
 }
 
@@ -87,6 +89,6 @@ fn swa_rope_from_metadata_gemma4_26b() {
     assert_swa_rope_matches_oracle(
         "gemma4_26b",
         "PROXIMA_ARCH_GEMMA4_26B_GGUF",
-        "/Users/brianbruggeman/.ollama/models/blobs/sha256-ea549b7688d4c95019754880c21e3f29c58c985a7a1c3b37b9eebd0a95224129",
+        "sha256-ea549b7688d4c95019754880c21e3f29c58c985a7a1c3b37b9eebd0a95224129",
     );
 }

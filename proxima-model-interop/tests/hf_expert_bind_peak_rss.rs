@@ -19,7 +19,6 @@ use proxima_tensor::spec::build_forward;
 const EXPORT_ENV: &str = "PROXIMA_GRANITE_PLAIN_EXPORT";
 const GGUF_ENV: &str = "PROXIMA_GRANITE_GGUF";
 const CHILD_ENV: &str = "PROXIMA_BIND_RSS_CHILD";
-const DEFAULT_GGUF: &str = "/Users/brianbruggeman/.ollama/models/blobs/sha256-cd60b3e8bb445d4c05e0b0b99b1bb41e8bb77211b161e783c71931168131df80";
 const TEST_NAME: &str =
     "hf_expert_stack_bind_peak_rss_stays_within_the_measured_bound_of_the_gguf_bind";
 const MARKER: &str = "BIND_RSS";
@@ -32,7 +31,7 @@ fn peak_rss_bytes() -> u64 {
 }
 
 fn gguf_path() -> PathBuf {
-    PathBuf::from(std::env::var(GGUF_ENV).unwrap_or_else(|_| DEFAULT_GGUF.into()))
+    PathBuf::from(std::env::var(GGUF_ENV).unwrap_or_default())
 }
 
 fn map(path: &Path) -> Mmap {

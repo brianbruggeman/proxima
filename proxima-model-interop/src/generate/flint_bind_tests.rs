@@ -20,9 +20,7 @@ use proxima_gguf::parse_complete;
 use crate::LoadedModel;
 
 fn flint_path() -> String {
-    std::env::var("PROXIMA_FLINT_GGUF").unwrap_or_else(|_| {
-        String::from("/Users/brianbruggeman/models/llm/flint-gguf/flint-UD-Q4_K_XL.gguf")
-    })
+    std::env::var("PROXIMA_FLINT_GGUF").unwrap_or_default()
 }
 
 fn load_flint() -> LoadedModel<'static> {

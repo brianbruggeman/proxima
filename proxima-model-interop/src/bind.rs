@@ -5518,7 +5518,9 @@ mod real_mixtral_file {
 
     use super::*;
 
-    const FIXTURE_PATH: &str = "/Users/brianbruggeman/.lmstudio/models/NousResearch/Nous-Hermes-2-Mixtral-8x7B-DPO-GGUF/Nous-Hermes-2-Mixtral-8x7B-DPO.Q4_K_S.gguf";
+    fn fixture_path() -> String {
+        std::env::var("PROXIMA_MIXTRAL_GGUF").unwrap_or_default()
+    }
 
     /// Grows `header_buf` and re-parses until [`parse_complete`] stops
     /// reporting truncation, the same growing loop `restack.rs`'s own real
@@ -5554,8 +5556,9 @@ mod real_mixtral_file {
     #[test]
     #[ignore = "depends on a 25 GB host-local mixtral gguf checkout outside this repo"]
     fn architecture_from_metadata_reads_the_real_mixtral_expert_config() {
-        crate::test_support::require_fixture(FIXTURE_PATH, None);
-        let path = std::path::Path::new(FIXTURE_PATH);
+        crate::test_support::require_fixture(&fixture_path(), Some("PROXIMA_MIXTRAL_GGUF"));
+        let fixture = fixture_path();
+        let path = std::path::Path::new(&fixture);
 
         let mut file = std::fs::File::open(path).expect("open host-local mixtral gguf fixture");
         let mut header_buf: Vec<u8> = Vec::new();
@@ -5585,8 +5588,9 @@ mod real_mixtral_file {
     #[test]
     #[ignore = "depends on a 25 GB host-local mixtral gguf checkout outside this repo"]
     fn inventories_the_real_checkpoints_tensor_codecs_and_chat_template() {
-        crate::test_support::require_fixture(FIXTURE_PATH, None);
-        let path = std::path::Path::new(FIXTURE_PATH);
+        crate::test_support::require_fixture(&fixture_path(), Some("PROXIMA_MIXTRAL_GGUF"));
+        let fixture = fixture_path();
+        let path = std::path::Path::new(&fixture);
 
         let mut file = std::fs::File::open(path).expect("open host-local mixtral gguf fixture");
         let mut header_buf: Vec<u8> = Vec::new();
@@ -5657,8 +5661,9 @@ mod real_mixtral_file {
     #[test]
     #[ignore = "depends on a 25 GB host-local mixtral gguf checkout outside this repo"]
     fn binds_one_real_layers_ffn_gate_experts_and_matches_independent_dequantize() {
-        crate::test_support::require_fixture(FIXTURE_PATH, None);
-        let path = std::path::Path::new(FIXTURE_PATH);
+        crate::test_support::require_fixture(&fixture_path(), Some("PROXIMA_MIXTRAL_GGUF"));
+        let fixture = fixture_path();
+        let path = std::path::Path::new(&fixture);
 
         let mut file = std::fs::File::open(path).expect("open host-local mixtral gguf fixture");
         let file_len = file.metadata().expect("stat gguf fixture").len();
@@ -5754,8 +5759,9 @@ mod real_mixtral_file {
     #[test]
     #[ignore = "depends on a 25 GB host-local mixtral gguf checkout outside this repo"]
     fn binds_the_real_f16_router_weight_packed_and_matches_independent_f16_decode() {
-        crate::test_support::require_fixture(FIXTURE_PATH, None);
-        let path = std::path::Path::new(FIXTURE_PATH);
+        crate::test_support::require_fixture(&fixture_path(), Some("PROXIMA_MIXTRAL_GGUF"));
+        let fixture = fixture_path();
+        let path = std::path::Path::new(&fixture);
 
         let mut file = std::fs::File::open(path).expect("open host-local mixtral gguf fixture");
         let file_len = file.metadata().expect("stat gguf fixture").len();
@@ -5960,8 +5966,9 @@ mod real_mixtral_file {
     #[test]
     #[ignore = "depends on a 25 GB host-local mixtral gguf checkout outside this repo"]
     fn attempts_a_real_mixtral_forward_pass_and_reports_the_outcome() {
-        crate::test_support::require_fixture(FIXTURE_PATH, None);
-        let path = std::path::Path::new(FIXTURE_PATH);
+        crate::test_support::require_fixture(&fixture_path(), Some("PROXIMA_MIXTRAL_GGUF"));
+        let fixture = fixture_path();
+        let path = std::path::Path::new(&fixture);
 
         let prompt = "<|im_start|>user\nWrite one sentence about the ocean.<|im_end|>\n<|im_start|>assistant\n";
 

@@ -54,7 +54,7 @@ impl Model {
 
 const GRANITE: Model = Model {
     name: "granite",
-    gguf: "/Users/brianbruggeman/.ollama/models/blobs/sha256-cd60b3e8bb445d4c05e0b0b99b1bb41e8bb77211b161e783c71931168131df80",
+    gguf: "sha256-cd60b3e8bb445d4c05e0b0b99b1bb41e8bb77211b161e783c71931168131df80",
     gguf_env: "PROXIMA_MLX_GRANITE_GGUF",
     gguf_length: 1_422_239_776,
     reference: "granite-3.1-1b-a400m-moe",
@@ -63,7 +63,7 @@ const GRANITE: Model = Model {
 
 const E2B: Model = Model {
     name: "e2b",
-    gguf: "/Users/brianbruggeman/.ollama/models/blobs/sha256-3646b4c147cd235a44d91df1546d3b7d8e29b547dbe4e1f80856419aa455e6fd",
+    gguf: "sha256-3646b4c147cd235a44d91df1546d3b7d8e29b547dbe4e1f80856419aa455e6fd",
     gguf_env: "PROXIMA_MLX_E2B_GGUF",
     gguf_length: 3_349_514_112,
     reference: "gemma4-e2b",

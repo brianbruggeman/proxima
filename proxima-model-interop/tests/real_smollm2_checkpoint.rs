@@ -63,8 +63,9 @@ use proxima_model_interop::{LoadedModel, architecture_from_hf_config, parse_hf_c
 use proxima_primitives::pipe::Pipe;
 use proxima_tokenizer::Vocab;
 
-const MODEL_DIR: &str =
-    "/Users/brianbruggeman/.lmstudio/models/HuggingFaceTB/SmolLM2-135M-Instruct";
+fn model_dir() -> String {
+    std::env::var("PROXIMA_SMOLLM2_DIR").unwrap_or_default()
+}
 
 /// Drives a leaf [`Pipe::call`] future to completion -- the same shape
 /// `bind.rs::real_openchat_file::block_on` uses, copied rather than reused
@@ -85,7 +86,7 @@ fn block_on<Fut: Future>(future: Fut) -> Fut::Output {
 }
 
 fn checkpoint_present() -> bool {
-    std::path::Path::new(MODEL_DIR)
+    std::path::Path::new(&model_dir())
         .join("model.safetensors")
         .exists()
 }
@@ -94,7 +95,7 @@ fn checkpoint_present() -> bool {
 /// plain JSON rather than adding a dedicated struct for two integers this
 /// crate has no other use for.
 fn read_generation_config_ids() -> (Option<u32>, Option<u32>) {
-    let bytes = std::fs::read(alloc_format(MODEL_DIR, "generation_config.json"))
+    let bytes = std::fs::read(alloc_format(&model_dir(), "generation_config.json"))
         .expect("read generation_config.json");
     let value: serde_json::Value =
         serde_json::from_slice(&bytes).expect("generation_config.json parses");
@@ -124,7 +125,7 @@ fn safetensors_data_start(file_bytes: &[u8]) -> u64 {
 
 fn load_real_model(file_bytes: &[u8]) -> LoadedModel<'_> {
     let config_bytes =
-        std::fs::read(alloc_format(MODEL_DIR, "config.json")).expect("read config.json");
+        std::fs::read(alloc_format(&model_dir(), "config.json")).expect("read config.json");
     let hf_config = parse_hf_config(&config_bytes).expect("parse real smollm2 config.json");
     let architecture = architecture_from_hf_config(&hf_config)
         .expect("derive architecture from real smollm2 config.json");
@@ -134,7 +135,7 @@ fn load_real_model(file_bytes: &[u8]) -> LoadedModel<'_> {
     );
 
     let tokenizer_bytes =
-        std::fs::read(alloc_format(MODEL_DIR, "tokenizer.json")).expect("read tokenizer.json");
+        std::fs::read(alloc_format(&model_dir(), "tokenizer.json")).expect("read tokenizer.json");
     let (bos_token_id, eos_token_id) = read_generation_config_ids();
     let vocab: Vocab = proxima_tokenizer::hf::vocab_from_tokenizer_json(
         &tokenizer_bytes,
@@ -176,10 +177,10 @@ fn load_real_model(file_bytes: &[u8]) -> LoadedModel<'_> {
 #[ignore = "depends on a host-local SmolLM2-135M-Instruct safetensors download outside this repo"]
 fn runs_one_real_forward_pass_and_greedy_picks_a_real_token() {
     if !checkpoint_present() {
-        eprintln!("skipping: no host-local smollm2 safetensors checkpoint at {MODEL_DIR}");
+        eprintln!("skipping: no host-local smollm2 safetensors checkpoint: set PROXIMA_SMOLLM2_DIR to its directory");
         return;
     }
-    let file_bytes = std::fs::read(alloc_format(MODEL_DIR, "model.safetensors"))
+    let file_bytes = std::fs::read(alloc_format(&model_dir(), "model.safetensors"))
         .expect("read real model.safetensors");
     let model = load_real_model(&file_bytes);
 
@@ -206,10 +207,10 @@ fn runs_one_real_forward_pass_and_greedy_picks_a_real_token() {
 #[ignore = "depends on a host-local SmolLM2-135M-Instruct safetensors download outside this repo"]
 fn greedy_decode_is_deterministic_across_two_independent_loads() {
     if !checkpoint_present() {
-        eprintln!("skipping: no host-local smollm2 safetensors checkpoint at {MODEL_DIR}");
+        eprintln!("skipping: no host-local smollm2 safetensors checkpoint: set PROXIMA_SMOLLM2_DIR to its directory");
         return;
     }
-    let file_bytes = std::fs::read(alloc_format(MODEL_DIR, "model.safetensors"))
+    let file_bytes = std::fs::read(alloc_format(&model_dir(), "model.safetensors"))
         .expect("read real model.safetensors");
     let prompt = "The capital of France is";
 
@@ -250,10 +251,10 @@ fn greedy_decode_is_deterministic_across_two_independent_loads() {
 #[ignore = "depends on a host-local SmolLM2-135M-Instruct safetensors download outside this repo"]
 fn one_shot_prefill_after_the_matches_the_cached_decode_step_and_the_real_oracle() {
     if !checkpoint_present() {
-        eprintln!("skipping: no host-local smollm2 safetensors checkpoint at {MODEL_DIR}");
+        eprintln!("skipping: no host-local smollm2 safetensors checkpoint: set PROXIMA_SMOLLM2_DIR to its directory");
         return;
     }
-    let file_bytes = std::fs::read(alloc_format(MODEL_DIR, "model.safetensors"))
+    let file_bytes = std::fs::read(alloc_format(&model_dir(), "model.safetensors"))
         .expect("read real model.safetensors");
     let model = load_real_model(&file_bytes);
     let (ids, text, _) = block_on(Pipe::call(

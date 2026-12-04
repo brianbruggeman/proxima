@@ -53,7 +53,7 @@ struct Model {
 const GRANITE: Model = Model {
     name: "granite",
     gguf_env: "PROXIMA_GRANITE_GGUF",
-    gguf_path: "/Users/brianbruggeman/.ollama/models/blobs/sha256-cd60b3e8bb445d4c05e0b0b99b1bb41e8bb77211b161e783c71931168131df80",
+    gguf_path: "sha256-cd60b3e8bb445d4c05e0b0b99b1bb41e8bb77211b161e783c71931168131df80",
     layout: STANDARD_LAYOUT,
     hf_prefix: "model.",
     fixture: "llama-parity/granite_moe/llama_ids.json",
@@ -64,7 +64,7 @@ const GRANITE: Model = Model {
 const E2B: Model = Model {
     name: "e2b",
     gguf_env: "PROXIMA_GEMMA4_E2B_GGUF",
-    gguf_path: "/Users/brianbruggeman/.ollama/models/blobs/sha256-3646b4c147cd235a44d91df1546d3b7d8e29b547dbe4e1f80856419aa455e6fd",
+    gguf_path: "sha256-3646b4c147cd235a44d91df1546d3b7d8e29b547dbe4e1f80856419aa455e6fd",
     layout: SANDWICH_NORM_LAYOUT,
     hf_prefix: "language_model.model.",
     fixture: "gemma4_e2b_llama_greedy_ids.json",
@@ -145,7 +145,7 @@ fn peak_rss_bytes() -> u64 {
 }
 
 fn gguf_path(model: &Model) -> PathBuf {
-    PathBuf::from(std::env::var(model.gguf_env).unwrap_or_else(|_| model.gguf_path.into()))
+    proxima_model_interop::checkpoint_resolver::resolve_checkpoint(model.gguf_env, model.gguf_path, 0)
 }
 
 fn map(path: &Path) -> Mmap {

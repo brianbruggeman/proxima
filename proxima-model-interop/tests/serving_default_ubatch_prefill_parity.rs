@@ -27,9 +27,7 @@ use proxima_model_interop::{
     DEFAULT_UBATCH_SIZE, GPU_LAYERS_ALL, LoadedModel, PromptCacheConfig, ServingConfig,
 };
 
-const GEMMA4_E2B_PATH: &str = "/Users/brianbruggeman/.ollama/models/blobs/sha256-3646b4c147cd235a44d91df1546d3b7d8e29b547dbe4e1f80856419aa455e6fd";
 const GEMMA4_E2B_ENV: &str = "PROXIMA_ARCH_GEMMA4_E2B_GGUF";
-const GRANITE_MOE_PATH: &str = "/Users/brianbruggeman/.ollama/models/blobs/sha256-cd60b3e8bb445d4c05e0b0b99b1bb41e8bb77211b161e783c71931168131df80";
 const GRANITE_MOE_ENV: &str = "PROXIMA_ARCH_GRANITE_MOE_GGUF";
 
 const PROMPT_TOKENS: usize = 971;
@@ -73,11 +71,11 @@ fn serving_config(ubatch_size: u32) -> ServingConfig<'static> {
     }
 }
 
-fn assert_default_chunk_matches_single_pass(name: &str, env: &str, default_path: &str) {
-    let path = std::env::var(env).unwrap_or_else(|_| default_path.to_string());
+fn assert_default_chunk_matches_single_pass(name: &str, env: &str) {
+    let path = std::env::var(env).unwrap_or_default();
     assert!(
         Path::new(&path).exists(),
-        "checkpoint {name} is missing at {path}: stage it there or set {env}"
+        "checkpoint {name} is missing at {path}: set {env}"
     );
     let file = File::open(&path).expect("open the real checkpoint");
     // SAFETY: the checkpoint file is not written or truncated by any other
@@ -117,10 +115,10 @@ fn assert_default_chunk_matches_single_pass(name: &str, env: &str, default_path:
 
 #[proxima::test]
 async fn gemma4_e2b_default_ubatch_prefill_ids_equal_the_single_pass_on_971_tokens() {
-    assert_default_chunk_matches_single_pass("gemma4_e2b", GEMMA4_E2B_ENV, GEMMA4_E2B_PATH);
+    assert_default_chunk_matches_single_pass("gemma4_e2b", GEMMA4_E2B_ENV);
 }
 
 #[proxima::test]
 async fn granite_moe_default_ubatch_prefill_ids_equal_the_single_pass_on_971_tokens() {
-    assert_default_chunk_matches_single_pass("granite_moe", GRANITE_MOE_ENV, GRANITE_MOE_PATH);
+    assert_default_chunk_matches_single_pass("granite_moe", GRANITE_MOE_ENV);
 }

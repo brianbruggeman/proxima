@@ -284,14 +284,13 @@ fn prose_checkpoint(names: &[&str]) -> ParsedGguf {
     }
 }
 
-fn real_checkpoint(env_key: &str, default: &str) -> PathBuf {
+fn real_checkpoint(env_key: &str) -> PathBuf {
     let path = std::env::var_os(env_key)
         .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(default));
+        .unwrap_or_default();
     assert!(
         path.is_file(),
-        "HOBBIT's real-checkpoint gate needs a GGUF at {env_key} or {default}; \
-         set {env_key} to a real checkpoint. This gate fails loudly rather than skipping."
+        "HOBBIT's real-checkpoint gate needs a GGUF: set {env_key} to a real checkpoint. This gate fails loudly rather than skipping."
     );
     path
 }
@@ -307,10 +306,7 @@ fn mapped(path: &std::path::Path) -> (std::fs::File, memmap2::Mmap) {
 /// leaves the program hash and the recoded census untouched.
 #[test]
 fn hobbit_real_dense_checkpoint_rule_changes_bound_names_and_program() {
-    let path = real_checkpoint(
-        "PROXIMA_HOBBIT_GGUF",
-        "/Users/brianbruggeman/models/granite-4.0-350m/granite-4.0-350m-Q4_K_M.gguf",
-    );
+    let path = real_checkpoint("PROXIMA_HOBBIT_GGUF");
     let (_file, map) = mapped(&path);
     let bytes: &[u8] = &map;
     let parsed = proxima_gguf::pipe::parse_complete(bytes).expect("parse real dense checkpoint");
@@ -378,10 +374,7 @@ fn hobbit_real_dense_checkpoint_rule_changes_bound_names_and_program() {
 /// family branch anywhere in this test.
 #[test]
 fn hobbit_real_moe_checkpoint_rule_changes_bound_names() {
-    let path = real_checkpoint(
-        "PROXIMA_HOBBIT_MOE_GGUF",
-        "/Users/brianbruggeman/.ollama/models/blobs/sha256-cd60b3e8bb445d4c05e0b0b99b1bb41e8bb77211b161e783c71931168131df80",
-    );
+    let path = real_checkpoint("PROXIMA_HOBBIT_MOE_GGUF");
     let (_file, map) = mapped(&path);
     let bytes: &[u8] = &map;
     let parsed = proxima_gguf::pipe::parse_complete(bytes).expect("parse real MoE checkpoint");
@@ -420,10 +413,7 @@ fn hobbit_real_moe_checkpoint_rule_changes_bound_names() {
 
 #[test]
 fn hobbit_real_checkpoint_sensitivity_rankings_match_twice() {
-    let path = real_checkpoint(
-        "PROXIMA_HOBBIT_GGUF",
-        "/Users/brianbruggeman/models/granite-4.0-350m/granite-4.0-350m-Q4_K_M.gguf",
-    );
+    let path = real_checkpoint("PROXIMA_HOBBIT_GGUF");
     let (_file, map) = mapped(&path);
     let bytes: &[u8] = &map;
     let parsed = proxima_gguf::pipe::parse_complete(bytes).expect("parse real dense checkpoint");

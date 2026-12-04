@@ -259,11 +259,7 @@ mod tests {
     #[test]
     #[ignore = "requires the real, local qwen3.6:35b-a3b GGUF blob; set PROXIMA_QWEN35MOE_GGUF"]
     fn probe_per_gib_range_pattern_on_the_real_qwen35moe_checkpoint() {
-        let path = std::env::var("PROXIMA_QWEN35MOE_GGUF").unwrap_or_else(|_| {
-            "/Users/brianbruggeman/.ollama/models/blobs/\
-             sha256-f5ee307a2982106a6eb82b62b2c00b575c9072145a759ae4660378acda8dcf2d"
-                .to_string()
-        });
+        let path = std::env::var("PROXIMA_QWEN35MOE_GGUF").unwrap_or_default();
         if !std::path::Path::new(&path).exists() {
             eprintln!("skipping: no checkpoint at {path} (set PROXIMA_QWEN35MOE_GGUF)");
             return;

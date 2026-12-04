@@ -1037,7 +1037,8 @@ mod second_request_real_model {
     }
 
     fn probe_second_request(armed: bool, tokens: usize) -> Result<(), String> {
-        let bytes = std::fs::read("/home/bix/models/qwen3-0.6b-q8_0.gguf").expect("read qwen3");
+        let bytes = std::fs::read(std::env::var("PROXIMA_QWEN3_0_6B_Q8_GGUF").unwrap_or_default())
+            .expect("read qwen3: set PROXIMA_QWEN3_0_6B_Q8_GGUF");
         let parsed = parse_complete(&bytes).expect("parse qwen3");
         let model = if armed {
             let decode = header_descriptor(&parsed, KvLayout::Full).expect("header");

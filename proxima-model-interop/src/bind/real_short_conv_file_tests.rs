@@ -4,8 +4,9 @@ use proxima_gguf::pipe::parse_complete;
 
 use super::*;
 
-const FIXTURE_PATH: &str =
-    "/Users/brianbruggeman/.lmstudio/models/LiquidAI/LFM2.5-8B-A1B-GGUF/LFM2.5-8B-A1B-Q4_K_M.gguf";
+fn fixture_path() -> String {
+    std::env::var("PROXIMA_ARCH_LFM2_GGUF").unwrap_or_default()
+}
 
 macro_rules! parse_header_region {
     ($file:expr, $header_buf:ident) => {{
@@ -40,8 +41,9 @@ macro_rules! parse_header_region {
 #[test]
 #[ignore = "depends on a ~5 GB host-local lfm2 gguf checkout outside this repo"]
 fn architecture_from_metadata_names_the_heterogeneous_kv_heads_honestly() {
-    crate::test_support::require_fixture(FIXTURE_PATH, None);
-    let path = std::path::Path::new(FIXTURE_PATH);
+    crate::test_support::require_fixture(&fixture_path(), Some("PROXIMA_ARCH_LFM2_GGUF"));
+    let fixture = fixture_path();
+    let path = std::path::Path::new(&fixture);
 
     let mut file = std::fs::File::open(path).expect("open host-local lfm2 gguf fixture");
     let mut header_buf: Vec<u8> = Vec::new();
@@ -89,8 +91,9 @@ fn architecture_from_metadata_names_the_heterogeneous_kv_heads_honestly() {
 #[test]
 #[ignore = "depends on a ~5 GB host-local lfm2 gguf checkout outside this repo"]
 fn rope_dimension_count_absent_derives_the_real_lfm2_head_dim() {
-    crate::test_support::require_fixture(FIXTURE_PATH, None);
-    let path = std::path::Path::new(FIXTURE_PATH);
+    crate::test_support::require_fixture(&fixture_path(), Some("PROXIMA_ARCH_LFM2_GGUF"));
+    let fixture = fixture_path();
+    let path = std::path::Path::new(&fixture);
 
     let mut file = std::fs::File::open(path).expect("open host-local lfm2 gguf fixture");
     let mut header_buf: Vec<u8> = Vec::new();

@@ -15,15 +15,14 @@ mod block_write;
 use block_write::write_block_file;
 
 const CHECKPOINT_ENV: &str = "PROXIMA_ARCH_GEMMA4_E2B_GGUF";
-const CHECKPOINT_PATH: &str = "/Users/brianbruggeman/.ollama/models/blobs/sha256-3646b4c147cd235a44d91df1546d3b7d8e29b547dbe4e1f80856419aa455e6fd";
 const PROOF_DIGEST: [u8; 16] = [0x7e; 16];
 const CONTENT_KEY: u64 = 7;
 
 fn open_checkpoint() -> memmap2::Mmap {
-    let path = std::env::var(CHECKPOINT_ENV).unwrap_or_else(|_| CHECKPOINT_PATH.to_string());
+    let path = std::env::var(CHECKPOINT_ENV).unwrap_or_default();
     assert!(
         Path::new(&path).exists(),
-        "gemma4_e2b checkpoint is missing at {path}: stage it there or set {CHECKPOINT_ENV}"
+        "gemma4_e2b checkpoint is missing at {path}: set {CHECKPOINT_ENV}"
     );
     let file = File::open(&path).unwrap_or_else(|error| panic!("open {path}: {error}"));
     unsafe { memmap2::Mmap::map(&file) }.expect("mmap the real checkpoint read-only")

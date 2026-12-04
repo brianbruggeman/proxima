@@ -33,9 +33,6 @@ use proxima_model_interop::{GPU_LAYERS_ALL, LoadedModel, ServingConfig};
 use proxima_model_interop::{SpeculativeConfig, SpeculativeDecodeStats, TokenEvent};
 use serde_json::Value;
 
-const GEMMA4_E2B_DEFAULT_PATH: &str = "/Users/brianbruggeman/.ollama/models/blobs/\
-     sha256-3646b4c147cd235a44d91df1546d3b7d8e29b547dbe4e1f80856419aa455e6fd";
-
 /// End-of-generation ids of the gemma4 vocabulary: `<eos>`, `<turn|>` and
 /// the tool-response closer. llama.cpp records the id that stopped it as the
 /// last oracle id; this crate excludes the stop token from returned ids, so
@@ -230,10 +227,10 @@ fn decode(model: &LoadedModel<'_>, record: &OracleRecord) -> (Vec<u32>, String) 
 
 fn with_mapped_blob<T>(body: impl FnOnce(&[u8]) -> T) -> T {
     let path = std::env::var("PROXIMA_GEMMA4_E2B_GGUF")
-        .unwrap_or_else(|_| GEMMA4_E2B_DEFAULT_PATH.to_string());
+        .unwrap_or_default();
     assert!(
         std::path::Path::new(&path).exists(),
-        "no host-local gguf fixture at {path}: set PROXIMA_GEMMA4_E2B_GGUF to a valid checkpoint path, or stage one at this default path"
+        "no host-local gguf fixture at {path}: set PROXIMA_GEMMA4_E2B_GGUF to a valid checkpoint path"
     );
     let file = File::open(&path).unwrap_or_else(|error| panic!("open {path}: {error}"));
     // SAFETY: the checkpoint file is not written or truncated by any other

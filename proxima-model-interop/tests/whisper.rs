@@ -986,9 +986,7 @@ mod golden {
     }
 
     pub fn wav_path() -> PathBuf {
-        PathBuf::from(std::env::var("PROXIMA_WHISPER_WAV").unwrap_or_else(|_| {
-            "/Users/brianbruggeman/repos/others/whisper.cpp/samples/jfk.wav".into()
-        }))
+        PathBuf::from(std::env::var("PROXIMA_WHISPER_WAV").unwrap_or_default())
     }
 }
 

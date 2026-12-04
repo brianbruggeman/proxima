@@ -30,7 +30,9 @@ use proxima_numeric::{NumericPolicy};
 
 const SLIDING_WINDOW: usize = 512;
 
-const REAL_GEMMA4_E2B_GGUF_PATH: &str = "/Users/brianbruggeman/.ollama/models/blobs/sha256-3646b4c147cd235a44d91df1546d3b7d8e29b547dbe4e1f80856419aa455e6fd";
+fn real_gemma4_e2b_gguf_path() -> String {
+    std::env::var("PROXIMA_GEMMA4_E2B_GGUF").unwrap_or_default()
+}
 
 fn production_step_outputs(logits_root: NodeId, layer_roots: &[LayerCacheRoots]) -> Vec<NodeId> {
     let mut outputs = vec![logits_root];
@@ -65,8 +67,8 @@ fn resolve(
 
 #[proxima::test]
 async fn gemma4_bucket_crossing_is_local_to_cached_attention_and_refits_exactly() {
-    let Ok(file) = File::open(REAL_GEMMA4_E2B_GGUF_PATH) else {
-        eprintln!("skipping: real gemma4-E2B blob not found at {REAL_GEMMA4_E2B_GGUF_PATH}");
+    let Ok(file) = File::open(real_gemma4_e2b_gguf_path()) else {
+        eprintln!("skipping: real gemma4-E2B blob not found: set PROXIMA_GEMMA4_E2B_GGUF to its path");
         return;
     };
     // SAFETY: the checkpoint is a read-only mapping no other process writes.

@@ -154,7 +154,7 @@ pub(crate) fn require_fixture(path: &str, env_var: Option<&str>) {
     }
     match env_var {
         Some(name) => panic!(
-            "no host-local gguf fixture at {path}: set {name} to a valid checkpoint path, or stage one at this default path"
+            "no host-local gguf fixture at {path}: set {name} to a valid checkpoint path"
         ),
         None => panic!(
             "no host-local gguf fixture at {path}: stage one at this hardcoded path (no environment override exists)"

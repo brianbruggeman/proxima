@@ -49,9 +49,7 @@ fn config(gpu_layers: i32) -> ServingConfig<'static> {
 }
 
 fn flint_path() -> String {
-    std::env::var("PROXIMA_FLINT_GGUF").unwrap_or_else(|_| {
-        String::from("/Users/brianbruggeman/models/llm/flint-gguf/flint-UD-Q4_K_XL.gguf")
-    })
+    std::env::var("PROXIMA_FLINT_GGUF").unwrap_or_default()
 }
 
 /// Loads the real checkpoint, or panics naming the environment variable that

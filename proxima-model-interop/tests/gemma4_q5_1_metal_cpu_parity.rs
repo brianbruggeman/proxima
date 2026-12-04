@@ -145,11 +145,9 @@ fn alloc_vec(dims: &[u32]) -> Vec<Extent> {
 /// `rows` real output rows, sliced from the FRONT of the tensor's own byte
 /// range, is a byte-exact contiguous prefix needing no repacking at all.
 fn real_q5_1_down_projection_rows(rows: usize) -> (Vec<u8>, usize) {
-    let path = env::var("GEMMA4_GGUF_PATH").unwrap_or_else(|_| {
-        "/Users/brianbruggeman/.ollama/models/blobs/sha256-ea549b7688d4c95019754880c21e3f29c58c985a7a1c3b37b9eebd0a95224129"
-            .to_string()
-    });
-    let file = File::open(&path).expect("open real gemma4 gguf checkpoint");
+    let path = env::var("PROXIMA_GEMMA4_GGUF").unwrap_or_default();
+    let file = File::open(&path)
+        .unwrap_or_else(|error| panic!("open real gemma4 gguf checkpoint {path}: set PROXIMA_GEMMA4_GGUF: {error}"));
     let mapping = unsafe { memmap2::Mmap::map(&file) }.expect("mmap real gemma4 gguf checkpoint");
     let file_bytes: &[u8] = &mapping;
     let parsed = parse_complete(file_bytes).expect("parse real gemma4 gguf header");

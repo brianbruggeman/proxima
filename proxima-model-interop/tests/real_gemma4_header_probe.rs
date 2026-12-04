@@ -15,19 +15,15 @@
 //! - `batiai/gemma4-26b:latest` -- the MoE 26B-A4B checkpoint
 //!   (`general.architecture = gemma4`, `expert_count = 128`), blob digest
 //!   `sha256-ea549b7688d4c95019754880c21e3f29c58c985a7a1c3b37b9eebd0a95224129`
-//!   (13,286,728,576 bytes). [`GEMMA4_MOE_DEFAULT_PATH`] hardcodes that
-//!   digest's blob path the same way `test_support.rs`'s own
-//!   `qwen35moe_gguf_path` hardcodes its real blob; `PROXIMA_GEMMA4_GGUF`
-//!   overrides it.
+//!   (13,286,728,576 bytes). `PROXIMA_GEMMA4_GGUF` names that digest's blob.
 //! - `library/gemma4:e2b-it-qat` -- the dense, matformer-style E2B
 //!   checkpoint (`expert_count = 0`, per-layer `feed_forward_length`
 //!   array), blob digest
 //!   `sha256-3646b4c147cd235a44d91df1546d3b7d8e29b547dbe4e1f80856419aa455e6fd`
-//!   (3,349,514,112 bytes). [`GEMMA4_E2B_DEFAULT_PATH`] hardcodes that
-//!   digest's blob path; `PROXIMA_GEMMA4_E2B_GGUF` overrides it.
+//!   (3,349,514,112 bytes). `PROXIMA_GEMMA4_E2B_GGUF` names that digest's blob.
 //!
-//! Each test resolves its own env var and, when neither the override nor the
-//! default path exists on this host, fails loudly naming the env var and the
+//! Each test resolves its own env var and, when the env var is unset or
+//! its path is missing on this host, fails loudly naming the env var and the
 //! path ([`require_fixture`], the integration-test copy of the crate-private
 //! `src/test_support.rs::require_fixture` that `f412eefe` introduced): an
 //! `#[ignore]`d test only runs when explicitly asked for, so returning
@@ -46,26 +42,20 @@ use proxima_tensor::spec::ScheduleSource;
 
 /// `batiai/gemma4-26b:latest` manifest's own model layer digest -- see this
 /// module's own doc for the manifest path and byte count.
-const GEMMA4_MOE_DEFAULT_PATH: &str = "/Users/brianbruggeman/.ollama/models/blobs/\
-     sha256-ea549b7688d4c95019754880c21e3f29c58c985a7a1c3b37b9eebd0a95224129";
-
 /// `library/gemma4:e2b-it-qat` manifest's own model layer digest -- see this
 /// module's own doc for the manifest path and byte count.
-const GEMMA4_E2B_DEFAULT_PATH: &str = "/Users/brianbruggeman/.ollama/models/blobs/\
-     sha256-3646b4c147cd235a44d91df1546d3b7d8e29b547dbe4e1f80856419aa455e6fd";
-
 fn gemma4_moe_gguf_path() -> String {
-    std::env::var("PROXIMA_GEMMA4_GGUF").unwrap_or_else(|_| GEMMA4_MOE_DEFAULT_PATH.to_string())
+    std::env::var("PROXIMA_GEMMA4_GGUF").unwrap_or_default()
 }
 
 fn gemma4_e2b_gguf_path() -> String {
-    std::env::var("PROXIMA_GEMMA4_E2B_GGUF").unwrap_or_else(|_| GEMMA4_E2B_DEFAULT_PATH.to_string())
+    std::env::var("PROXIMA_GEMMA4_E2B_GGUF").unwrap_or_default()
 }
 
 fn require_fixture(path: &str, env_var: &str) {
     assert!(
         std::path::Path::new(path).exists(),
-        "no host-local gguf fixture at {path}: set {env_var} to a valid checkpoint path, or stage one at this default path"
+        "no host-local gguf fixture at {path}: set {env_var} to a valid checkpoint path"
     );
 }
 

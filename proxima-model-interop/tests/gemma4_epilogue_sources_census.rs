@@ -32,9 +32,6 @@ use proxima_tensor::spec::LayerCacheRoots;
 use proxima_tensor::{NodeId, Op, bind_with_fusion, infer, prune_dead};
 use proxima_numeric::{NumericPolicy};
 
-const GEMMA4_E2B_DEFAULT_PATH: &str = "/Users/brianbruggeman/.ollama/models/blobs/\
-     sha256-3646b4c147cd235a44d91df1546d3b7d8e29b547dbe4e1f80856419aa455e6fd";
-
 const NEW_COUNT: usize = 1;
 const KV_BUCKET_EXTENT: usize = 32;
 
@@ -48,13 +45,13 @@ const PER_LAYER_TAILS: usize = 3 + 1 + 1;
 const PER_OWN_KV_LAYER_TAILS: usize = 2;
 
 fn gemma4_e2b_gguf_path() -> String {
-    std::env::var("PROXIMA_GEMMA4_E2B_GGUF").unwrap_or_else(|_| GEMMA4_E2B_DEFAULT_PATH.to_string())
+    std::env::var("PROXIMA_GEMMA4_E2B_GGUF").unwrap_or_default()
 }
 
 fn require_fixture(path: &str, env_var: &str) {
     assert!(
         Path::new(path).exists(),
-        "no host-local gguf fixture at {path}: set {env_var} to a valid checkpoint path, or stage one at this default path"
+        "no host-local gguf fixture at {path}: set {env_var} to a valid checkpoint path"
     );
 }
 

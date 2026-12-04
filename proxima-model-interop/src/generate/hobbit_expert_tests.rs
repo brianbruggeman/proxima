@@ -15,16 +15,11 @@ use crate::{bind_checkpoint, metadata_str};
 fn hobbit_expert_real_qwen35moe_exposes_routed_boundaries() {
     let path = std::env::var_os("PROXIMA_QWEN35MOE_GGUF")
         .map(std::path::PathBuf::from)
-        .unwrap_or_else(|| {
-            std::path::PathBuf::from(
-                "/Users/brianbruggeman/.ollama/models/blobs/sha256-f5ee307a2982106a6eb82b62b2c00b575c9072145a759ae4660378acda8dcf2d",
-            )
-        });
+        .unwrap_or_default();
     assert!(
         path.is_file(),
-        "the HOBBIT expert gate needs the real qwen35moe GGUF at PROXIMA_QWEN35MOE_GGUF or {}; \
-         this gate fails loudly rather than skipping",
-        path.display()
+        "the HOBBIT expert gate needs the real qwen35moe GGUF at PROXIMA_QWEN35MOE_GGUF; \
+         this gate fails loudly rather than skipping"
     );
     let file = std::fs::File::open(&path).expect("open qwen35moe");
     let mapping = unsafe { memmap2::Mmap::map(&file) }.expect("map qwen35moe");

@@ -65,35 +65,35 @@ const STACKED_EXPERTS: bool = cfg!(feature = "moe-stacked-experts");
 const GEMMA4_26B: Checkpoint = Checkpoint {
     name: "gemma4_26b",
     env: "PROXIMA_ARCH_GEMMA4_26B_GGUF",
-    path: "/Users/brianbruggeman/.ollama/models/blobs/sha256-ea549b7688d4c95019754880c21e3f29c58c985a7a1c3b37b9eebd0a95224129",
+    path: "sha256-ea549b7688d4c95019754880c21e3f29c58c985a7a1c3b37b9eebd0a95224129",
     architecture: "gemma4",
     routed: true,
 };
 const GEMMA4_E2B: Checkpoint = Checkpoint {
     name: "gemma4_e2b",
     env: "PROXIMA_ARCH_GEMMA4_E2B_GGUF",
-    path: "/Users/brianbruggeman/.ollama/models/blobs/sha256-3646b4c147cd235a44d91df1546d3b7d8e29b547dbe4e1f80856419aa455e6fd",
+    path: "sha256-3646b4c147cd235a44d91df1546d3b7d8e29b547dbe4e1f80856419aa455e6fd",
     architecture: "gemma4",
     routed: false,
 };
 const OPENCHAT: Checkpoint = Checkpoint {
     name: "openchat",
     env: "PROXIMA_ARCH_OPENCHAT_GGUF",
-    path: "/Users/brianbruggeman/.lmstudio/models/TheBloke/openchat-3.5-1210-GGUF/openchat-3.5-1210.Q4_K_S.gguf",
+    path: "openchat-3.5-1210.Q4_K_S.gguf",
     architecture: "llama",
     routed: false,
 };
 const QWEN2: Checkpoint = Checkpoint {
     name: "qwen2",
     env: "PROXIMA_ARCH_QWEN2_GGUF",
-    path: "/Users/brianbruggeman/.ollama/models/blobs/sha256-c5396e06af294bd101b30dce59131a76d2b773e76950acc870eda801d3ab0515",
+    path: "sha256-c5396e06af294bd101b30dce59131a76d2b773e76950acc870eda801d3ab0515",
     architecture: "qwen2",
     routed: false,
 };
 const QWEN3: Checkpoint = Checkpoint {
     name: "qwen3",
     env: "PROXIMA_ARCH_QWEN3_GGUF",
-    path: "/Users/brianbruggeman/.ollama/models/blobs/sha256-a3de86cd1c132c822487ededd47a324c50491393e6565cd14bafa40d0b8e686f",
+    path: "sha256-a3de86cd1c132c822487ededd47a324c50491393e6565cd14bafa40d0b8e686f",
     architecture: "qwen3",
     routed: false,
 };
@@ -107,14 +107,14 @@ const QWEN35: Checkpoint = Checkpoint {
 const QWEN35MOE: Checkpoint = Checkpoint {
     name: "qwen35moe",
     env: "PROXIMA_ARCH_QWEN35MOE_GGUF",
-    path: "/Users/brianbruggeman/.ollama/models/blobs/sha256-f5ee307a2982106a6eb82b62b2c00b575c9072145a759ae4660378acda8dcf2d",
+    path: "sha256-f5ee307a2982106a6eb82b62b2c00b575c9072145a759ae4660378acda8dcf2d",
     architecture: "qwen35moe",
     routed: true,
 };
 const GRANITE_MOE: Checkpoint = Checkpoint {
     name: "granite_moe",
     env: "PROXIMA_ARCH_GRANITE_MOE_GGUF",
-    path: "/Users/brianbruggeman/.ollama/models/blobs/sha256-cd60b3e8bb445d4c05e0b0b99b1bb41e8bb77211b161e783c71931168131df80",
+    path: "sha256-cd60b3e8bb445d4c05e0b0b99b1bb41e8bb77211b161e783c71931168131df80",
     architecture: "granitemoe",
     routed: true,
 };
@@ -122,7 +122,7 @@ const GRANITE_MOE: Checkpoint = Checkpoint {
 const LFM2: Checkpoint = Checkpoint {
     name: "lfm2",
     env: "PROXIMA_ARCH_LFM2_GGUF",
-    path: "/Users/brianbruggeman/.lmstudio/models/LiquidAI/LFM2.5-8B-A1B-GGUF/LFM2.5-8B-A1B-Q4_K_M.gguf",
+    path: "LFM2.5-8B-A1B-Q4_K_M.gguf",
     architecture: "lfm2moe",
     routed: false,
 };

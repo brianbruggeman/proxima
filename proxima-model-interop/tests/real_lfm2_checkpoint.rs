@@ -10,11 +10,12 @@
 
 use proxima_model_interop::short_conv_architecture_from_metadata;
 
-const MODEL_PATH: &str =
-    "/Users/brianbruggeman/.lmstudio/models/LiquidAI/LFM2.5-8B-A1B-GGUF/LFM2.5-8B-A1B-Q4_K_M.gguf";
+fn model_path() -> String {
+    std::env::var("PROXIMA_ARCH_LFM2_GGUF").unwrap_or_default()
+}
 
 fn checkpoint_present() -> bool {
-    std::path::Path::new(MODEL_PATH).exists()
+    std::path::Path::new(&model_path()).exists()
 }
 
 /// The real checkpoint's own hparams, read once and printed -- the same
@@ -27,10 +28,10 @@ fn checkpoint_present() -> bool {
 #[ignore = "depends on a ~5 GB host-local lfm2 gguf checkout outside this repo"]
 fn lfm2_architecture_from_metadata_matches_the_real_checkpoints_own_llama_cli_dump() {
     if !checkpoint_present() {
-        eprintln!("skipping: no host-local lfm2 gguf fixture at {MODEL_PATH}");
+        eprintln!("skipping: no host-local lfm2 gguf fixture: set PROXIMA_ARCH_LFM2_GGUF to its path");
         return;
     }
-    let file_bytes = std::fs::read(MODEL_PATH).expect("read the real lfm2 gguf checkpoint");
+    let file_bytes = std::fs::read(model_path()).expect("read the real lfm2 gguf checkpoint");
     let parsed = proxima_gguf::pipe::parse_complete(&file_bytes)
         .expect("parse the real lfm2 gguf checkpoint");
 

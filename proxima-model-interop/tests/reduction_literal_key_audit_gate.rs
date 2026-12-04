@@ -25,11 +25,13 @@ use proxima_gguf::parse_complete;
 use proxima_numeric::NumericFormat;
 use proxima_model_interop::{GPU_LAYERS_ALL, LoadedModel, ServingConfig};
 
-const REAL_GEMMA4_E2B_GGUF_PATH: &str = "/Users/brianbruggeman/.ollama/models/blobs/sha256-3646b4c147cd235a44d91df1546d3b7d8e29b547dbe4e1f80856419aa455e6fd";
+fn real_gemma4_e2b_gguf_path() -> String {
+    std::env::var("PROXIMA_GEMMA4_E2B_GGUF").unwrap_or_default()
+}
 
 fn run_one_prompt_and_read_audit_counts(reduction_literal_env: Option<&str>) -> Option<(u64, u64)> {
-    let Ok(file) = File::open(REAL_GEMMA4_E2B_GGUF_PATH) else {
-        eprintln!("skipping: real gemma4-E2B blob not found at {REAL_GEMMA4_E2B_GGUF_PATH}");
+    let Ok(file) = File::open(real_gemma4_e2b_gguf_path()) else {
+        eprintln!("skipping: real gemma4-E2B blob not found: set PROXIMA_GEMMA4_E2B_GGUF to its path");
         return None;
     };
     // SAFETY: the checkpoint file is not written or truncated by any other

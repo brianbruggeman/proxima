@@ -78,9 +78,9 @@
 //! kv_scoreboard compare --out ~/.cache/kvgate/compare \
 //!   --baseline-metal BASE/decode_gbps_baseline --candidate-metal CAND/decode_gbps_baseline \
 //!   --baseline-cpu BASE/bench_local --candidate-cpu CAND/bench_local \
-//!   --model granite=/Users/brianbruggeman/.ollama/models/blobs/sha256-cd60b3e8bb445d4c05e0b0b99b1bb41e8bb77211b161e783c71931168131df80 \
-//!   --model gemma4=/Users/brianbruggeman/.ollama/models/blobs/sha256-3646b4c147cd235a44d91df1546d3b7d8e29b547dbe4e1f80856419aa455e6fd \
-//!   --model flint=/Users/brianbruggeman/models/llm/flint-gguf/flint-UD-Q4_K_XL.gguf
+//!   --model granite=<models-dir>/sha256-cd60b3e8bb445d4c05e0b0b99b1bb41e8bb77211b161e783c71931168131df80 \
+//!   --model gemma4=<models-dir>/sha256-3646b4c147cd235a44d91df1546d3b7d8e29b547dbe4e1f80856419aa455e6fd \
+//!   --model flint=<models-dir>/flint-UD-Q4_K_XL.gguf
 //! ```
 //!
 //! Optional: `--rounds 3 --cpu-rounds 1 --runs 2 --max-tokens 128 --cpu-tokens 16 --cpu-prompt TEXT`.
@@ -6296,7 +6296,7 @@ op_profile_kind step=3 kind=cached_attention_merge op_count=35 gpu_ms=0.500 oper
     const GRANITE_DONE_0: &str = "decode_gbps_baseline run=done run_index=0 wall_ms=2299.042 cpu_user_ms=289.707 cpu_sys_ms=163.703 cpu_ms=453.410 cpu_pct=19.72 tokens_generated=128 prompt_token_count=36 text_hash=fd64fab40cc5300b stopped_by_eos=false decode_ms_per_token=7.048 decode_step_ms_per_token=6.996893 ttft_ms=1404 ttft_ms_precise=1404.338666 gpu_peak_bytes=1449721856";
     const GRANITE_DONE_1_A: &str = "decode_gbps_baseline run=done run_index=1 wall_ms=641.283 cpu_user_ms=124.377 cpu_sys_ms=65.697 cpu_ms=190.074 cpu_pct=29.64 tokens_generated=128 prompt_token_count=36 text_hash=fd64fab40cc5300b stopped_by_eos=false decode_ms_per_token=4.742 decode_step_ms_per_token=4.681809 ttft_ms=39 ttft_ms_precise=39.920334 gpu_peak_bytes=1449721856";
     const GRANITE_DONE_1_B: &str = "decode_gbps_baseline run=done run_index=1 wall_ms=639.883 cpu_user_ms=116.291 cpu_sys_ms=71.565 cpu_ms=187.856 cpu_pct=29.36 tokens_generated=128 prompt_token_count=36 text_hash=fd64fab40cc5300b stopped_by_eos=false decode_ms_per_token=4.723 decode_step_ms_per_token=4.674664 ttft_ms=40 ttft_ms_precise=40.380833 gpu_peak_bytes=1449721856";
-    const GRANITE_CPU_JSON: &str = r#"{"model":"/Users/brianbruggeman/.ollama/models/blobs/sha256-cd60b3e8bb445d4c05e0b0b99b1bb41e8bb77211b161e783c71931168131df80","model_bytes":1422239776,"backend":"cpu","generated_tokens":16,"ttft_ms":7065.017958,"stopped_by_eos":false,"ids":[46, 110, 389, 48, 496, 78, 96, 46, 110, 389, 48, 496, 78, 96, 46, 110],"text":"<|turn>user\\n<|turn>user\\n<|","verification":null}"#;
+    const GRANITE_CPU_JSON: &str = r#"{"model":"/models/sha256-cd60b3e8bb445d4c05e0b0b99b1bb41e8bb77211b161e783c71931168131df80","model_bytes":1422239776,"backend":"cpu","generated_tokens":16,"ttft_ms":7065.017958,"stopped_by_eos":false,"ids":[46, 110, 389, 48, 496, 78, 96, 46, 110, 389, 48, 496, 78, 96, 46, 110],"text":"<|turn>user\\n<|turn>user\\n<|","verification":null}"#;
 
     fn metal_sample(round: usize, side: Side, exit_code: Option<i32>, lines: &[&str]) -> MetalSample {
         MetalSample { round, side, exit_code, records: parse_done_records(&lines.join("\n")) }

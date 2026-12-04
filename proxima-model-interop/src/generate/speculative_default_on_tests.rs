@@ -10,7 +10,9 @@ use proxima_numeric::NumericFormat;
 use crate::serving::{GPU_LAYERS_ALL, ServingConfig, SpeculativeConfig};
 use crate::{LoadedModel, SpeculativeDecodeStats, TokenEvent};
 
-const REAL_GEMMA4_E2B_GGUF_PATH: &str = "/Users/brianbruggeman/.ollama/models/blobs/sha256-3646b4c147cd235a44d91df1546d3b7d8e29b547dbe4e1f80856419aa455e6fd";
+fn real_gemma4_e2b_gguf_path() -> String {
+    std::env::var("PROXIMA_GEMMA4_E2B_GGUF").unwrap_or_default()
+}
 
 const MAX_TOKENS: usize = 40;
 
@@ -81,8 +83,8 @@ fn decode(
 }
 
 fn assert_default_matches_off(config: ServingConfig<'_>, label: &str) {
-    crate::test_support::require_fixture(REAL_GEMMA4_E2B_GGUF_PATH, None);
-    let file = File::open(REAL_GEMMA4_E2B_GGUF_PATH).expect("open the real gemma4-E2B checkpoint");
+    crate::test_support::require_fixture(&real_gemma4_e2b_gguf_path(), Some("PROXIMA_GEMMA4_E2B_GGUF"));
+    let file = File::open(real_gemma4_e2b_gguf_path()).expect("open the real gemma4-E2B checkpoint");
     // SAFETY: read-only mapping of a file nothing else writes during the test.
     let mapping = unsafe { Mmap::map(&file) }.expect("mmap the real gemma4-E2B checkpoint");
     let bytes: &[u8] = &mapping;

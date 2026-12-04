@@ -32,7 +32,6 @@ use sha2::{Digest, Sha256};
 #[path = "../examples/cell_resources/cell.rs"]
 mod cell_resources;
 
-const GRANITE_MOE_PATH: &str = "/Users/brianbruggeman/.ollama/models/blobs/sha256-cd60b3e8bb445d4c05e0b0b99b1bb41e8bb77211b161e783c71931168131df80";
 const GRANITE_MOE_ENV: &str = "PROXIMA_ARCH_GRANITE_MOE_GGUF";
 const GRANITE_EXPECTED_SHA256: &str =
     "cd60b3e8bb445d4c05e0b0b99b1bb41e8bb77211b161e783c71931168131df80";
@@ -140,7 +139,7 @@ fn serving_config(attention_variant: Option<AttentionVariant>) -> ServingConfig<
 }
 
 fn granite_checkpoint_path() -> String {
-    let path = std::env::var(GRANITE_MOE_ENV).unwrap_or_else(|_| GRANITE_MOE_PATH.to_string());
+    let path = std::env::var(GRANITE_MOE_ENV).unwrap_or_default();
     assert!(
         Path::new(&path).exists(),
         "Granite checkpoint is missing at {path}"

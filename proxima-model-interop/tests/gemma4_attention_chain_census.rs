@@ -57,7 +57,9 @@ use proxima_tensor::spec::LayerCacheRoots;
 use proxima_tensor::{NodeId, Op, bind_with_fusion, infer, prune_dead};
 use proxima_numeric::{NumericPolicy};
 
-const REAL_GEMMA4_E2B_GGUF_PATH: &str = "/Users/brianbruggeman/.ollama/models/blobs/sha256-3646b4c147cd235a44d91df1546d3b7d8e29b547dbe4e1f80856419aa455e6fd";
+fn real_gemma4_e2b_gguf_path() -> String {
+    std::env::var("PROXIMA_GEMMA4_E2B_GGUF").unwrap_or_default()
+}
 
 const ABSORBED_NODES_LOG_NAME: &str = "absorbed_nodes.txt";
 
@@ -341,8 +343,8 @@ fn run_one_bind(
 
 #[proxima::test]
 async fn gemma4_attention_chain_census() {
-    let Ok(file) = File::open(REAL_GEMMA4_E2B_GGUF_PATH) else {
-        eprintln!("skipping: real gemma4-E2B blob not found at {REAL_GEMMA4_E2B_GGUF_PATH}");
+    let Ok(file) = File::open(real_gemma4_e2b_gguf_path()) else {
+        eprintln!("skipping: real gemma4-E2B blob not found: set PROXIMA_GEMMA4_E2B_GGUF to its path");
         return;
     };
     // SAFETY: the checkpoint file is not written or truncated by any other
