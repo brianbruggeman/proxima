@@ -13,9 +13,30 @@
 #                                     recorder/mod.rs, so the bench would report
 #                                     a lossless arm that silently drops)
 #   bench_concurrent_emit_vs_otel     (none)
+#   bench_trace_crossover             (none)   report: W=1..32 scan, 500 ms x5
+#   bench_trace_load                  (none)
+#   bench_trace_soak                  (none)   report: 3 s soak windows
+#   bench_tracing_bridge              tracing-init
+#   bench_otlp_grpc                   otlp-grpc
+#   bench_native                      (none)
+#   bench_tag                         (none)
+#   bench_level                       (none)
+#   bench_macros                      macros
+#   bench_id                          (none)
+#   bench_request_context             (none)
+#   bench_terminal_sinks              (none)
+#   bench_filter_view_pipes           (none)
+#   bench_sampler_pre_alloc_gate      (none)
+# the tag for each is the bench name without "bench_", underscores as dashes
+# (e.g. trace-crossover); the report-kind ones are run TRIALS times.
 # default features (std) stay on: the Recorder every arm drives needs std.
 #
 # usage: scripts/bench-proxima-telemetry.sh
+#   ONLY=tag1,tag2   run only these tags (default: all)
+#   RESULTS=<path>   results file (default benches/RESULTS_..._<platform>.md,
+#                    relative to the repo root)
+#   LOGS_DIR=<dir>   per-bench logs + reports.md (default /tmp/bench-proxima-telemetry-logs)
+#   TRIALS=<n>       trials for report-kind benches (default 3)
 #
 # outputs: benches/RESULTS_bench-proxima-telemetry_<platform>.md, starting with
 # the provenance block (date, machine, load at start, commit, rustc)
@@ -31,10 +52,10 @@ cd "$crate_dir"
 
 PLATFORM="$(detect_platform)"
 
-RESULTS="benches/RESULTS_bench-proxima-telemetry_${PLATFORM}.md"
+RESULTS="${RESULTS:-benches/RESULTS_bench-proxima-telemetry_${PLATFORM}.md}"
 CRITERION_DIR="${CARGO_TARGET_DIR:-target}/criterion"
-LOGS_DIR="/tmp/bench-proxima-telemetry-logs"
-mkdir -p "$LOGS_DIR"
+LOGS_DIR="${LOGS_DIR:-/tmp/bench-proxima-telemetry-logs}"
+mkdir -p "$LOGS_DIR" "$(dirname "$RESULTS")"
 
 printf 'bench-proxima-telemetry: platform=%s\n' "$PLATFORM"
 printf 'output: %s\n' "$RESULTS"
@@ -60,11 +81,19 @@ TRIALS="${TRIALS:-3}"
 #                          computes no statistic across them)
 #   features    comma list = that [[bench]] entry's required-features, "" for none
 #
+# env ONLY=tag1,tag2 (comma list of <tag>) runs just those tags; any other tag
+# prints "skipped" and runs nothing, so a run can be split into chunks.
+#
 # a bench file that is missing, or a cargo failure, is recorded in
 # BENCH_FAILURES (the script exits 1 at the end); it is never a quiet PENDING row.
 run_component() {
     local tag="$1" bench_name="$2" kind="$3" features="$4"
     local bench_file="proxima-telemetry/benches/${bench_name}.rs"
+
+    if [[ -n "${ONLY:-}" && ",${ONLY}," != *",${tag},"* ]]; then
+        printf -- '--- %s skipped (not in ONLY) ---\n' "$tag"
+        return
+    fi
 
     printf -- '--- %s / %s (features: %s) ---\n' "$tag" "$bench_name" "${features:-none}"
 
@@ -161,6 +190,20 @@ run_component "trace-native-vs-otlp"   "bench_trace_native_vs_otlp"     criterio
 run_component "telemetry-vs-otel-sdk"  "bench_telemetry_vs_otel_sdk"    criterion ""
 run_component "overflow-vs-otel"       "bench_overflow_vs_otel"         report    "lossless-backpressure"
 run_component "concurrent-emit-vs-otel" "bench_concurrent_emit_vs_otel" report    ""
+run_component "trace-crossover"        "bench_trace_crossover"         report    ""
+run_component "trace-load"             "bench_trace_load"              criterion ""
+run_component "trace-soak"             "bench_trace_soak"              report    ""
+run_component "tracing-bridge"         "bench_tracing_bridge"          criterion "tracing-init"
+run_component "otlp-grpc"              "bench_otlp_grpc"               criterion "otlp-grpc"
+run_component "native"                 "bench_native"                  criterion ""
+run_component "tag"                    "bench_tag"                     criterion ""
+run_component "level"                  "bench_level"                   criterion ""
+run_component "macros"                 "bench_macros"                  criterion "macros"
+run_component "id"                     "bench_id"                      criterion ""
+run_component "request-context"        "bench_request_context"         criterion ""
+run_component "terminal-sinks"         "bench_terminal_sinks"          criterion ""
+run_component "filter-view-pipes"      "bench_filter_view_pipes"       criterion ""
+run_component "sampler-pre-alloc-gate" "bench_sampler_pre_alloc_gate"  criterion ""
 
 {
     printf '\n## reports\n\n'
