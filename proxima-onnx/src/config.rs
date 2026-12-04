@@ -37,12 +37,16 @@ pub struct OnnxParserConfig {
 }
 
 fn default_max_len_delimited_field() -> u64 {
-    crate::sized::MAX_LEN_DELIMITED_FIELD
+    let floor = crate::sized::MAX_LEN_DELIMITED_FIELD;
+    debug_assert!(floor > 0);
+    floor
 }
 
 impl Default for OnnxParserConfig {
     fn default() -> Self {
-        Self::builder().build()
+        let config = Self::builder().build();
+        debug_assert!(config.validate().is_ok());
+        config
     }
 }
 
@@ -67,10 +71,20 @@ mod tests {
     use super::*;
     use crate::parser::OnnxParser;
 
+    const LOWERED_CAP: u64 = 1024;
+    const OVER_CAP_LEN: u64 = 2048;
+    const GRAPH_FIELD: u32 = 7;
+    const LEN_WIRE_TYPE: u8 = 2;
+
     #[test]
-    fn default_config_validates() {
+    fn default_config_validates() -> conflaguration::Result<()> {
         let config = OnnxParserConfig::default();
-        assert!(config.validate().is_ok(), "default config should validate");
+        config.validate()?;
+        assert_eq!(
+            config.max_len_delimited_field,
+            crate::sized::MAX_LEN_DELIMITED_FIELD
+        );
+        Ok(())
     }
 
     // the whole bridge: the runtime default must be SEEDED from the
@@ -128,33 +142,35 @@ mod tests {
     // an inert struct: a lowered cap rejects a declared length the
     // sized-floor default would have accepted.
     #[test]
-    fn with_config_lowers_the_cap_and_rejects_a_previously_accepted_length() {
+    fn with_config_lowers_the_cap_and_rejects_a_previously_accepted_length()
+    -> Result<(), crate::error::OnnxError> {
         let config = OnnxParserConfig::builder()
-            .max_len_delimited_field(1024)
+            .max_len_delimited_field(LOWERED_CAP)
             .build();
         let mut parser = OnnxParser::with_config(&config);
-
-        // field 7 (graph), len-delimited, declares 2048 bytes -- under the
-        // sized-floor default (2^40) but over this config's 1024-byte cap.
-        let mut bytes = alloc::vec::Vec::new();
-        push_tag(7, 2, &mut bytes);
-        push_varint(2048, &mut bytes);
-        parser.feed(&bytes);
-        let err = parser
-            .poll()
-            .expect_err("declared length exceeds config cap");
+        parser.feed(&over_cap_stream());
         assert!(matches!(
-            err,
-            crate::error::OnnxError::DeclaredLengthTooLarge {
-                declared: 2048,
-                cap: 1024,
+            parser.poll(),
+            Err(crate::error::OnnxError::DeclaredLengthTooLarge {
+                declared: OVER_CAP_LEN,
+                cap: LOWERED_CAP,
                 ..
-            }
+            })
         ));
+        Ok(())
+    }
+
+    fn over_cap_stream() -> alloc::vec::Vec<u8> {
+        let mut bytes = alloc::vec::Vec::new();
+        push_tag(GRAPH_FIELD, LEN_WIRE_TYPE, &mut bytes);
+        push_varint(OVER_CAP_LEN, &mut bytes);
+        bytes
     }
 
     fn push_tag(field_number: u32, wire_type: u8, out: &mut alloc::vec::Vec<u8>) {
-        push_varint(u64::from((field_number << 3) | u32::from(wire_type)), out);
+        debug_assert!(wire_type < 8);
+        let tag = (field_number << 3) | u32::from(wire_type);
+        push_varint(u64::from(tag), out);
     }
 
     fn push_varint(mut value: u64, out: &mut alloc::vec::Vec<u8>) {
