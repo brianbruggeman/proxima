@@ -642,3 +642,26 @@ fn sum_of_two_keepdims_means_adds_columnwise() -> TestResult {
     assert_matches_and_control(&actual, &[4.0, 8.0, 12.0], &[3]);
     Ok(())
 }
+
+/// The cube's means over axis 0 are 50 + 10 * c + j (shape [3, 4]); over
+/// axes 0 and 1 they are 60 + j (shape [4]). Their broadcast maximum is
+/// 60 + j for c = 0 and 1, and 70 + j for c = 2.
+#[test]
+fn max_of_two_keepdims_means_takes_the_larger_per_cell() -> TestResult {
+    let cube: Vec<ConstantLiteral> = (0..24)
+        .map(|index| (100 * (index / 12) + 10 * ((index / 4) % 3) + index % 4) as ConstantLiteral)
+        .collect();
+    let nodes = vec![
+        mean_over("x", "by_n", &[0]),
+        mean_over("x", "by_nc", &[0, 1]),
+        node("Max", &["by_n", "by_nc"], "y", vec![]),
+    ];
+
+    let actual = run(nodes, vec![float_tensor("x", &[2, 3, 4], &cube)])?;
+
+    let mut expected = vec![60.0, 61.0, 62.0, 63.0];
+    expected.extend([60.0, 61.0, 62.0, 63.0]);
+    expected.extend([70.0, 71.0, 72.0, 73.0]);
+    assert_matches_and_control(&actual, &expected, &[3, 4]);
+    Ok(())
+}
