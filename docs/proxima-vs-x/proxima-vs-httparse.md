@@ -74,6 +74,16 @@ fn body_bytes_after_consumed_marker_are_left_untouched() {
 
 Source: `status` (`proxima-protocols/src/http1_codec/h1.rs:406-417`): the first test is the partial head, the second reads `consumed` and shows the body bytes left untouched. Run: `cargo test -p proxima-protocols --features http1_codec-alloc --lib simple_get_borrows_method_and_path_into_input_buffer`, and the same line with `partial_input_returns_partial_status_with_no_error` or `body_bytes_after_consumed_marker_are_left_untouched`. The tests are gated on `all(test, feature = "http1_codec-alloc")` (`proxima-protocols/src/http1_codec/h1.rs:355`).
 
+Microbench:
+
+| arm (proxima / incumbent) | what both arms time | proxima | incumbent | ratio | date | machine | commit | runs |
+|---|---|---|---|---|---|---|---|---|
+| `h1_codec_trait_decode/concrete/6` (`proxima-protocols/benches/bench_http1_codec_trait.rs:56`) / `h1_codec_trait_decode/httparse/6` (`proxima-protocols/benches/bench_http1_codec_trait.rs:79`; crate `httparse`) | parse one request head, 6 headers, to a borrowed head; no body, no socket | 198.05 ns | 182.85 ns | 1.08 | 2026-12-03 | i7-9700K 8 cores, Linux 7.3.5-zen1 | 930bb0fcb18 | 100 |
+| `h1_codec_trait_decode/concrete/30` (`proxima-protocols/benches/bench_http1_codec_trait.rs:56`) / `h1_codec_trait_decode/httparse/30` (`proxima-protocols/benches/bench_http1_codec_trait.rs:79`; crate `httparse`) | parse one request head, 30 headers, to a borrowed head; no body, no socket | 570.23 ns | 522.22 ns | 1.09 | 2026-12-03 | i7-9700K 8 cores, Linux 7.3.5-zen1 | 930bb0fcb18 | 100 |
+| `h1_codec_trait_decode/concrete/80` (`proxima-protocols/benches/bench_http1_codec_trait.rs:56`) / `h1_codec_trait_decode/httparse/80` (`proxima-protocols/benches/bench_http1_codec_trait.rs:79`; crate `httparse`) | parse one request head, 80 headers, to a borrowed head; no body, no socket | 1.3398 µs | 1.2366 µs | 1.08 | 2026-12-03 | i7-9700K 8 cores, Linux 7.3.5-zen1 | 930bb0fcb18 | 100 |
+
+Both arms parse the same `POST` head bytes (6, 30 or 80 headers) in one process, no socket. The `httparse` arm is the crate itself and the bench calls it its home turf (`proxima-protocols/benches/bench_http1_codec_trait.rs:19-22`). The proxima arm is the concrete `parse_head`, which the first code block calls with a head buffer; the trait path is in the last job.
+
 What proxima adds or lacks for this job:
 
 - Adds: a typed head. `head.method`, `head.path` and `head.version` are read directly, and `head.header("content-length")` looks a header up case-insensitively (`proxima-protocols/src/http1_codec/h1.rs:396-403`).
@@ -124,6 +134,8 @@ fn header_count_above_limit_rejected() {
 ```
 
 Source: `header_count_above_limit_rejected` (`proxima-protocols/src/http1_codec/h1.rs:446-456`). Run: `cargo test -p proxima-protocols --features http1_codec-alloc --lib header_count_above_limit_rejected`; the sibling `method_longer_than_budget_is_rejected` (`proxima-protocols/src/http1_codec/h1.rs:434-444`) does the same for the method.
+
+Microbench: none in the tree yet. A bench must time, on each side, parsing a head that breaks the limit and returning the error: proxima's `parse_head_with_limits` against `ParserLimits` and httparse's `Request::parse` into a slot slice shorter than the header count (`TooManyHeaders`).
 
 What proxima adds or lacks for this job:
 
@@ -195,11 +207,13 @@ loop {
 
 Source: `Connection` (`proxima-protocols/src/http1_codec/h1_connection.rs:14-54`). Run: `cargo test -p proxima-protocols --features http1_codec-alloc --doc` (the module is gated on `http1_codec-alloc`, `proxima-protocols/src/http1_codec/mod.rs:61-62`). It is a doctest, so it runs with every other doctest that feature set enables.
 
+Microbench: none in the tree yet. The `h1_dispatch` benches time proxima's connection wrapper (parse, body, response write) with no incumbent arm; httparse stops at the end of the head. A bench must time, on each side, one request in and one response out on the same bytes: proxima's `Connection` and a hand-built loop around `httparse::Request::parse` with the same body framing and response writer.
+
 What proxima adds or lacks for this job:
 
 - Adds: body framing, a response writer and keep-alive handling in the same crate, as the doctest shows with `begin_response`, `write_chunk` and `reset_for_next_request`.
 - Adds: pipelined requests reuse one buffer through a cursor, per the module's own description (`proxima-protocols/src/http1_codec/h1_connection.rs:3-8`).
-- Lacks: any claim here about speed. The doctest proves behaviour, and no number is quoted on this page.
+- Lacks: any claim here about speed. The doctest proves behaviour; no arm times a connection against httparse.
 
 ### Head to head on the same bytes
 
@@ -243,7 +257,17 @@ group.bench_with_input(
 );
 ```
 
-Source: `bench_with_input` (`proxima-protocols/benches/bench_http1_codec_trait.rs:55-89`), whose arms are `concrete` at `:56`, `trait` at `:68` and `httparse` at `:79`; the three arms are named at `proxima-protocols/benches/bench_http1_codec_trait.rs:15-22`, with 6, 30 and 80 headers (`proxima-protocols/benches/bench_http1_codec_trait.rs:51`). Run: `cargo bench -p proxima-protocols --bench bench_http1_codec_trait --features http1_codec-codec-trait` (`proxima-protocols/Cargo.toml:506-508`). No number is quoted here; this page's measured table is `rerun pending`.
+Source: `bench_with_input` (`proxima-protocols/benches/bench_http1_codec_trait.rs:55-89`), whose arms are `concrete` at `:56`, `trait` at `:68` and `httparse` at `:79`; the three arms are named at `proxima-protocols/benches/bench_http1_codec_trait.rs:15-22`, with 6, 30 and 80 headers (`proxima-protocols/benches/bench_http1_codec_trait.rs:51`). Run: `cargo bench -p proxima-protocols --bench bench_http1_codec_trait --features http1_codec-codec-trait` (`proxima-protocols/Cargo.toml:506-508`). The numbers are in the table under this job and in Measured.
+
+Microbench:
+
+| arm (proxima / incumbent) | what both arms time | proxima | incumbent | ratio | date | machine | commit | runs |
+|---|---|---|---|---|---|---|---|---|
+| `h1_codec_trait_decode/trait/6` (`proxima-protocols/benches/bench_http1_codec_trait.rs:68`) / `h1_codec_trait_decode/httparse/6` (`proxima-protocols/benches/bench_http1_codec_trait.rs:79`; crate `httparse`) | parse one request head, 6 headers, through the FrameCodec trait; no socket | 191.48 ns | 182.85 ns | 1.05 | 2026-12-03 | i7-9700K 8 cores, Linux 7.3.5-zen1 | 930bb0fcb18 | 100 |
+| `h1_codec_trait_decode/trait/30` (`proxima-protocols/benches/bench_http1_codec_trait.rs:68`) / `h1_codec_trait_decode/httparse/30` (`proxima-protocols/benches/bench_http1_codec_trait.rs:79`; crate `httparse`) | parse one request head, 30 headers, through the FrameCodec trait; no socket | 566.23 ns | 522.22 ns | 1.08 | 2026-12-03 | i7-9700K 8 cores, Linux 7.3.5-zen1 | 930bb0fcb18 | 100 |
+| `h1_codec_trait_decode/trait/80` (`proxima-protocols/benches/bench_http1_codec_trait.rs:68`) / `h1_codec_trait_decode/httparse/80` (`proxima-protocols/benches/bench_http1_codec_trait.rs:79`; crate `httparse`) | parse one request head, 80 headers, through the FrameCodec trait; no socket | 1.3313 µs | 1.2366 µs | 1.08 | 2026-12-03 | i7-9700K 8 cores, Linux 7.3.5-zen1 | 930bb0fcb18 | 100 |
+
+The `trait` arm runs the same parse through `H1RequestCodec::parse_frame`, so it also builds the frame result the trait returns. Same bytes as the `concrete` rows above; no socket is opened.
 
 What proxima adds or lacks for this job:
 
@@ -258,7 +282,7 @@ Incumbent version: httparse 1.10.1 (`./Cargo.lock:2297-2298`; registry copy
 | question | proxima | httparse 1.10.1 |
 |---|---|---|
 | can I pick one over the other | no. choosing proxima's h1 codec also compiles httparse: `http1_codec` includes `dep:httparse`, `proxima-protocols/Cargo.toml:225` | httparse is the parser inside the codec, `h1.rs:1-5` |
-| which is faster | not measured. no run of the bare-httparse arm exists, so proxima's wrapper cost is unknown (see Measured) | not measured |
+| which is faster | the bare head parse is measured in Measured: `concrete` and `trait` against `httparse` at 6, 30 and 80 headers, one run, 2026-12-03, `930bb0fcb18`; the connection wrapper has no httparse arm, so its cost over httparse is unknown | measured on the same bytes, home turf per the bench |
 | what is it | sans-IO h1 codec: head parse, body framing, response writer, connection FSM, `proxima-protocols/src/http1_codec/h1.rs:1-23` | "A push library for parsing HTTP/1.x requests and responses", `src/lib.rs:11` |
 | does proxima have its own head parser | no. `parse_head_with_limits` calls `httparse::Request::parse`, `h1.rs:241-243`; the streaming variant does the same, `h1.rs:283-288` | n/a |
 | response head | wraps `httparse::Response::parse`, `proxima-protocols/src/http1_codec/h1_client.rs:121-124` | `Response::parse`, `httparse-1.10.1/src/lib.rs:630` |
@@ -290,18 +314,20 @@ dropping either builds was not tried (no builds in this pass).
 
 ## Measured
 
-No number on this page comes from an old run. Every cell is `rerun pending`
-until the command under the table is run at a known commit; the row then
-carries the date, machine, commit and run count of that run. Lower is better
+No number on this page comes from an old run. Every number comes from one run at commit `930bb0fcb18` on `i7-9700K 8 cores, Linux 7.3.5-zen1`; each row carries its date and run count. Lower is better
 in every row (time per parse). Each bench-arm cite is `file:line` of the arm.
 
 | arm (proxima / incumbent) | proxima | incumbent | ratio | better | date | machine | commit | runs |
 |---|---|---|---|---|---|---|---|---|
-| `concrete` (`proxima-protocols/benches/bench_http1_codec_trait.rs:56`) / `httparse` (`:79`), 6, 30 and 80 headers (`:51`) | rerun pending | rerun pending | rerun pending | lower | rerun pending | rerun pending | rerun pending | rerun pending |
-| `trait` (`bench_http1_codec_trait.rs:68`) / `httparse` (`:79`), 6, 30 and 80 headers | rerun pending | rerun pending | rerun pending | lower | rerun pending | rerun pending | rerun pending | rerun pending |
-| `h1_parse_head/small_get_5_headers` (`benches/http/h1_dispatch.rs:50,53`) / no httparse arm | rerun pending | no arm | n/a | lower | rerun pending | rerun pending | rerun pending | rerun pending |
-| `h1_connection_round_trip_no_body/get_then_200_ok` (`h1_dispatch.rs:69,73`) / no incumbent arm | rerun pending | no arm | n/a | lower | rerun pending | rerun pending | rerun pending | rerun pending |
-| `h1_connection_round_trip_post_with_body` (`h1_dispatch.rs:106,111`) / no incumbent arm | rerun pending | no arm | n/a | lower | rerun pending | rerun pending | rerun pending | rerun pending |
+| `h1_codec_trait_decode/concrete/6` (`proxima-protocols/benches/bench_http1_codec_trait.rs:56`) / `h1_codec_trait_decode/httparse/6` (`proxima-protocols/benches/bench_http1_codec_trait.rs:79`; crate `httparse`) | 198.05 ns | 182.85 ns | 1.08 | lower | 2026-12-03 | i7-9700K 8 cores, Linux 7.3.5-zen1 | 930bb0fcb18 | 100 |
+| `h1_codec_trait_decode/concrete/30` (`proxima-protocols/benches/bench_http1_codec_trait.rs:56`) / `h1_codec_trait_decode/httparse/30` (`proxima-protocols/benches/bench_http1_codec_trait.rs:79`; crate `httparse`) | 570.23 ns | 522.22 ns | 1.09 | lower | 2026-12-03 | i7-9700K 8 cores, Linux 7.3.5-zen1 | 930bb0fcb18 | 100 |
+| `h1_codec_trait_decode/concrete/80` (`proxima-protocols/benches/bench_http1_codec_trait.rs:56`) / `h1_codec_trait_decode/httparse/80` (`proxima-protocols/benches/bench_http1_codec_trait.rs:79`; crate `httparse`) | 1.3398 µs | 1.2366 µs | 1.08 | lower | 2026-12-03 | i7-9700K 8 cores, Linux 7.3.5-zen1 | 930bb0fcb18 | 100 |
+| `h1_codec_trait_decode/trait/6` (`proxima-protocols/benches/bench_http1_codec_trait.rs:68`) / `h1_codec_trait_decode/httparse/6` (`proxima-protocols/benches/bench_http1_codec_trait.rs:79`; crate `httparse`) | 191.48 ns | 182.85 ns | 1.05 | lower | 2026-12-03 | i7-9700K 8 cores, Linux 7.3.5-zen1 | 930bb0fcb18 | 100 |
+| `h1_codec_trait_decode/trait/30` (`proxima-protocols/benches/bench_http1_codec_trait.rs:68`) / `h1_codec_trait_decode/httparse/30` (`proxima-protocols/benches/bench_http1_codec_trait.rs:79`; crate `httparse`) | 566.23 ns | 522.22 ns | 1.08 | lower | 2026-12-03 | i7-9700K 8 cores, Linux 7.3.5-zen1 | 930bb0fcb18 | 100 |
+| `h1_codec_trait_decode/trait/80` (`proxima-protocols/benches/bench_http1_codec_trait.rs:68`) / `h1_codec_trait_decode/httparse/80` (`proxima-protocols/benches/bench_http1_codec_trait.rs:79`; crate `httparse`) | 1.3313 µs | 1.2366 µs | 1.08 | lower | 2026-12-03 | i7-9700K 8 cores, Linux 7.3.5-zen1 | 930bb0fcb18 | 100 |
+| `h1_parse_head/small_get_5_headers` (`benches/http/h1_dispatch.rs:50,53`) / no httparse arm | 164.17 ns | no arm | n/a | lower | 2026-12-03 | i7-9700K 8 cores, Linux 7.3.5-zen1 | 930bb0fcb18 | 100 |
+| `h1_connection_round_trip_no_body/get_then_200_ok` (`h1_dispatch.rs:69,73`) / no incumbent arm | 264.80 ns | no arm | n/a | lower | 2026-12-03 | i7-9700K 8 cores, Linux 7.3.5-zen1 | 930bb0fcb18 | 100 |
+| `h1_connection_round_trip_post_with_body/post_with_5_byte_body_then_200_echo` (`h1_dispatch.rs:106,111`) / no incumbent arm | 258.75 ns | no arm | n/a | lower | 2026-12-03 | i7-9700K 8 cores, Linux 7.3.5-zen1 | 930bb0fcb18 | 100 |
 
 The `h1_dispatch` rows time proxima's wrapper plus httparse together. They
 cannot be split into "httparse cost" and "proxima cost"; only the `httparse`
@@ -326,7 +352,7 @@ cargo bench --bench h1_dispatch
 - Equivalent in one place: `docs/bench_baselines.md:243,246-252` loops the same
   `--bench` names.
 
-Not run in this pass. `-p proxima-protocols` selects the crate that owns the
+Run at `930bb0fcb18` on the machine named in Measured. `-p proxima-protocols` selects the crate that owns the
 bench; the root crate has no `bench_http1_codec_trait` target.
 
 ## Gaps
