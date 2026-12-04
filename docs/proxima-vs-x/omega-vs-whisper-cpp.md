@@ -98,7 +98,7 @@ Prerequisites, all outside this repo:
 - jfk.wav, 16 kHz mono, `samples/jfk.wav` in the whisper.cpp checkout (`scripts/whisper_reference/README.md`, "Model and audio").
 
 `whisper` example: required-features `std`, `proxima-autograd`
-(`proxima-model-interop/Cargo.toml:815-816`). Arguments `--wav`, `--model`,
+(`proxima-model-interop/Cargo.toml:812-813`). Arguments `--wav`, `--model`,
 `--lang`, `--gpu-layers`, `--repeat`, `--noise` (`proxima-model-interop/examples/whisper.rs:34-52`). It prints
 `ids=` and, per repeat, `mel_us encode_us decode_us ttft_us ttlt_us` (`:102,110`)
 and never reads the oracle (`:1-6`). Add `metal` or `cuda` for a GPU build
@@ -138,7 +138,7 @@ The two engines are run back to back by hand; no script alternates them.
 
 `whisper_encoder_op_timed` gives the per-op breakdown behind the mel and
 encode rows, required-features `std`, `proxima-autograd`, `instrument`
-(`proxima-model-interop/Cargo.toml:819-820`). Same `--wav` and `--model`, plus `--passes N` (alias
+(`proxima-model-interop/Cargo.toml:816-817`). Same `--wav` and `--model`, plus `--passes N` (alias
 `--repeat`, default 5) and `--cpu-policy`
 (`proxima-model-interop/examples/whisper_encoder_op_timed.rs:22-24,58-70`).
 CPU runs need `PROXIMA_ARENA_PER_NODE=1` and `PROXIMA_SERVING_GPU_LAYERS=0`
