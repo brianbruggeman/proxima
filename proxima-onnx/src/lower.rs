@@ -1611,27 +1611,11 @@ fn refuse_flattened(node: &NodeProto<'_>, value: &Value) -> Result<(), LowerErro
     ))
 }
 
-/// A structural arm's read of a viewed operand: the value's own node when it
-/// has no view, otherwise [`broadcast_materialize`] at its logical shape, so
-/// the arm sees a physical node at the logical rank it patterns against.
+/// A structural arm's read of a viewed or merged operand: the value's own
+/// node when it has neither, [`materialize_merged`] for a merged value, and
+/// otherwise [`broadcast_materialize`] at its logical shape, so the arm sees a
+/// physical node at the logical rank it patterns against.
 fn materialize_view(
-    program: &mut Vec<Op>,
-    node: &NodeProto<'_>,
-    value: &Value,
-) -> Result<Value, LowerError> {
-    refuse_flattened(node, value)?;
-    if value.view.is_none() {
-        return Ok(value.clone());
-    }
-    let id = broadcast_materialize(program, node, value, &value.shape)?;
-    Ok(plain_value(id, value.shape.clone()))
-}
-
-/// A window arm's operand (conv, pool, a bias): a physical node at the
-/// logical rank. A merged value is copied through [`materialize_merged`] and
-/// any other viewed value through [`materialize_view`], since the arm patterns
-/// the node it is given.
-fn operand_value(
     program: &mut Vec<Op>,
     node: &NodeProto<'_>,
     value: &Value,
@@ -1639,7 +1623,11 @@ fn operand_value(
     if value.flatten_source.is_some() {
         return materialize_merged(program, node, value);
     }
-    materialize_view(program, node, value)
+    if value.view.is_none() {
+        return Ok(value.clone());
+    }
+    let id = broadcast_materialize(program, node, value, &value.shape)?;
+    Ok(plain_value(id, value.shape.clone()))
 }
 
 /// A contraction arm's operand: a merged value stays as it is (the arm
@@ -1732,7 +1720,7 @@ fn merge_run(
     Ok(append(program, Op::Reduce(reduce)))
 }
 
-/// A conv arm's optional bias input, read through [`operand_value`] like its image and weight.
+/// A conv arm's optional bias input, read through [`materialize_view`] like its image and weight.
 fn optional_bias(
     program: &mut Vec<Op>,
     values: &BTreeMap<String, Value>,
@@ -1742,7 +1730,7 @@ fn optional_bias(
         return Ok(None);
     };
     let bias = lookup_by_name(values, bias_name, node.op_type, node.name)?;
-    operand_value(program, node, bias).map(Some)
+    materialize_view(program, node, bias).map(Some)
 }
 
 fn lookup_materialized(
@@ -2555,7 +2543,7 @@ fn lower_gemm(
 
     let result = match node.input.get(2) {
         Some(c_name) => {
-            let c_value = operand_value(
+            let c_value = materialize_view(
                 program,
                 node,
                 lookup_by_name(values, c_name, node.op_type, node.name)?,
@@ -4818,7 +4806,7 @@ fn reshape_source(
     out_shape: &[u64],
 ) -> Result<(Value, ReshapedView), LowerError> {
     let input = if input.flatten_source.is_some() {
-        operand_value(program, node, &input)?
+        materialize_merged(program, node, &input)?
     } else {
         input
     };
@@ -5485,8 +5473,8 @@ fn lower_convtranspose(
     values: &mut BTreeMap<String, Value>,
     node: &NodeProto<'_>,
 ) -> Result<(), LowerError> {
-    let image = operand_value(program, node, lookup(values, node, 0)?)?;
-    let weight = operand_value(program, node, lookup(values, node, 1)?)?;
+    let image = materialize_view(program, node, lookup(values, node, 0)?)?;
+    let weight = materialize_view(program, node, lookup(values, node, 1)?)?;
     let name = node.name.to_string();
     let op_type = node.op_type.to_string();
 
@@ -7227,8 +7215,8 @@ fn lower_conv(
     values: &mut BTreeMap<String, Value>,
     node: &NodeProto<'_>,
 ) -> Result<(), LowerError> {
-    let image = operand_value(program, node, lookup(values, node, 0)?)?;
-    let weight = operand_value(program, node, lookup(values, node, 1)?)?;
+    let image = materialize_view(program, node, lookup(values, node, 0)?)?;
+    let weight = materialize_view(program, node, lookup(values, node, 1)?)?;
     let name = node.name.to_string();
     let op_type = node.op_type.to_string();
 
@@ -7819,7 +7807,7 @@ fn lower_maxpool(
     values: &mut BTreeMap<String, Value>,
     node: &NodeProto<'_>,
 ) -> Result<(), LowerError> {
-    let image = operand_value(program, node, lookup(values, node, 0)?)?;
+    let image = materialize_view(program, node, lookup(values, node, 0)?)?;
     if image.shape.len() == 5 {
         return lower_maxpool3d(program, values, node, image);
     }
@@ -7926,7 +7914,7 @@ fn lower_averagepool(
     values: &mut BTreeMap<String, Value>,
     node: &NodeProto<'_>,
 ) -> Result<(), LowerError> {
-    let image = operand_value(program, node, lookup(values, node, 0)?)?;
+    let image = materialize_view(program, node, lookup(values, node, 0)?)?;
     if image.shape.len() == 5 {
         return lower_averagepool3d(program, values, node, image);
     }
