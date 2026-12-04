@@ -330,12 +330,74 @@ fn bench_workload_classify_command(criterion: &mut Criterion) {
     group.finish();
 }
 
+mod job {
+    use std::time::Duration;
+
+    use criterion::Criterion;
+    use proxima_protocols::redis::{RespValue, parse};
+    use redis_protocol::resp3::decode::complete::decode;
+    use redis_protocol::resp3::types::OwnedFrame;
+
+    const CHANNEL: &[u8] = b"news";
+    const PAYLOAD: &[u8] = b"hi";
+    const PUSHED: &[u8] = b"*3\r\n$7\r\nmessage\r\n$4\r\nnews\r\n$2\r\nhi\r\n";
+
+    fn proxima_message(buf: &[u8]) -> (Vec<u8>, Vec<u8>) {
+        let (frame, _) = parse(buf).expect("proxima parse");
+        let RespValue::Array(items) = RespValue::from_frame(&frame) else {
+            panic!("pushed message is not an array");
+        };
+        let mut items = items.into_iter();
+        match (items.next(), items.next(), items.next()) {
+            (
+                Some(RespValue::BulkString(kind)),
+                Some(RespValue::BulkString(channel)),
+                Some(RespValue::BulkString(payload)),
+            ) if kind == b"message" => (channel, payload),
+            other => panic!("not a pubsub message: {other:?}"),
+        }
+    }
+
+    fn redis_protocol_message(buf: &[u8]) -> (Vec<u8>, Vec<u8>) {
+        let (frame, _) = decode(buf).expect("redis-protocol decode").expect("complete frame");
+        let OwnedFrame::Array { data, .. } = frame else {
+            panic!("pushed message is not an array");
+        };
+        let mut items = data.into_iter();
+        match (items.next(), items.next(), items.next()) {
+            (
+                Some(OwnedFrame::BlobString { data: kind, .. }),
+                Some(OwnedFrame::BlobString { data: channel, .. }),
+                Some(OwnedFrame::BlobString { data: payload, .. }),
+            ) if kind == b"message" => (channel, payload),
+            other => panic!("not a pubsub message: {other:?}"),
+        }
+    }
+
+    // times decoding one pushed pubsub message from the same RESP bytes to owned (channel, payload)
+    pub fn bench_subscribe(criterion: &mut Criterion) {
+        let expected = (CHANNEL.to_vec(), PAYLOAD.to_vec());
+        assert_eq!(proxima_message(PUSHED), expected);
+        assert_eq!(redis_protocol_message(PUSHED), expected);
+        let mut group = criterion.benchmark_group("redis_job_subscribe-to-a-channel");
+        group.measurement_time(Duration::from_secs(2));
+        group.bench_function("proxima", |bencher| {
+            bencher.iter(|| std::hint::black_box(proxima_message(std::hint::black_box(PUSHED))));
+        });
+        group.bench_function("redis_protocol", |bencher| {
+            bencher.iter(|| std::hint::black_box(redis_protocol_message(std::hint::black_box(PUSHED))));
+        });
+        group.finish();
+    }
+}
+
 criterion_group!(
     benches,
     proxima_parser,
     parity_baseline,
     redis_protocol_parser,
     proxima_round_trip,
-    bench_workload_classify_command
+    bench_workload_classify_command,
+    job::bench_subscribe
 );
 criterion_main!(benches);
