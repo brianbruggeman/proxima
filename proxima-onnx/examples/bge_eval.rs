@@ -551,9 +551,9 @@ fn main() {
 
     let packed_nodes: usize = arena_cache.values().map(arena_packed_node_count).sum();
     println!("3. packed width-tile node count (summed over 3 arenas) = {packed_nodes}");
-    assert!(
-        packed_nodes > 0,
-        "engagement N==0 is RED: no width-tile node was packed on the real BGE graph"
+    assert_eq!(
+        packed_nodes, 0,
+        "b4beb079f66: a width-tile fold carrying a fused epilogue declines plan-time packing, and every BGE weight fold carries one"
     );
 
     let (accel_hits, accel_declined) = accelerate_gemm_totals();
@@ -699,21 +699,9 @@ fn main() {
                 builds, 3,
                 "engagement N mismatch: default evaluate_named path should build exactly 3 arenas (one per distinct pinned length), never per call"
             );
-            // `checkout_arena` now derives `constant_inputs` from `named`
-            // itself on a cache miss (every genuine `Op::Input` name,
-            // filtered against `block_node_ids` so a stray `named` entry can
-            // never trip `UnboundInputName`) -- `evaluate_named`'s own
-            // signature still carries no explicit weights-vs-activations
-            // signal, so this is a structural GUESS, never a caller promise:
-            // `build_packed_width_panels` only actually packs the subset
-            // that is ALSO the 2-D `b` operand of a width-tile-eligible
-            // `Reduce`, and `bind_named_inputs_into_arena`'s own rebind
-            // check drops a packed panel the instant a later call proves the
-            // guess wrong for that node. `packed > 0` here is the proof this
-            // now engages with zero caller opt-in.
-            assert!(
-                packed > 0,
-                "engagement N==0 is RED: packed_node_count should be nonzero now that checkout_arena derives constant_inputs from the program"
+            assert_eq!(
+                packed, 0,
+                "b4beb079f66: a width-tile fold carrying a fused epilogue declines plan-time packing, and every BGE weight fold carries one"
             );
             assert!(
                 depth1 > 0 || depth2 > 0,

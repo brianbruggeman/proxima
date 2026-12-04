@@ -304,9 +304,9 @@ fn main() {
         arm_c_ln_hits > 0,
         "engagement N==0 is RED: layer-norm cluster fusion never fired at runtime in the arena path"
     );
-    assert!(
-        arm_c_packed_nodes > 0,
-        "engagement N==0 is RED: no width-tile node was packed on the real BGE graph"
+    assert_eq!(
+        arm_c_packed_nodes, 0,
+        "b4beb079f66: a width-tile fold carrying a fused epilogue declines plan-time packing, and every BGE weight fold carries one"
     );
     assert_eq!(build_count_b, items.len());
     assert_eq!(build_count_c, items.len());
