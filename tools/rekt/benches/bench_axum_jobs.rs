@@ -1,4 +1,4 @@
-// the proxima-vs-axum page's jobs 1-5, each run as the page's two code paths on the same request.
+// the proxima-vs-axum page's jobs 1-6, each run as the page's two code paths on the same request.
 //   in_process: one request, no socket. axum: tower `oneshot` on a router clone. proxima: `SendPipe::call` on
 //               the App's router handle with a `Request<Bytes>`. request construction is excluded from the
 //               timing (iter_batched); the timing covers dispatch plus collecting the full response body.
@@ -8,6 +8,12 @@
 // worker threads: axum's tokio runtime has 1 worker. proxima's App is built with `with_runtime_cores(1)`, and
 //   `App::serve` spawns the listener on CoreId(0) only (src/app.rs run_until_signal), so each connection is
 //   served on that one core; the single worker keeps the two servers on equal thread budgets.
+// serve (job 6): per iteration, bind a fresh port, connect, and read one full response on a new connection. proxima:
+//   `App::build_listener(ListenerSpec::http(addr))` (examples/crud/main.rs:231), which returns once every accept lane
+//   is ready. axum: `tokio::net::TcpListener::bind` plus `axum::serve` spawned on the runtime. the timed window runs
+//   from the bind call to the last response byte; app, router and runtime construction are excluded. the per-phase
+//   means (bind, bind to connect, bind to response) print to stderr after the group. "first accept" is the client-side
+//   connect, which completes in the kernel backlog before either server task runs accept.
 // before timing, each pair must return the same status and body bytes or the bench exits non-zero.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -16,7 +22,7 @@ use std::hint::black_box;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use axum::Json;
 use axum::Router;
@@ -30,7 +36,7 @@ use criterion::{BatchSize, Criterion, criterion_group, criterion_main};
 use futures::executor::block_on;
 use proxima::mount::MethodFilter;
 use proxima::server::Server;
-use proxima::{App, Auth, PipeHandle, ProximaError, Request, Response, RunConfig, SendPipe, into_handle};
+use proxima::{App, Auth, ListenerSpec, PipeHandle, ProximaError, Request, Response, RunConfig, SendPipe, into_handle};
 use serde::{Deserialize, Serialize};
 use tower::ServiceExt;
 
@@ -465,10 +471,14 @@ fn fill(stream: &mut TcpStream, buf: &mut Vec<u8>, want: usize) -> Result<(), St
 }
 
 fn exchange(stream: &mut TcpStream, request: &[u8], buf: &mut Vec<u8>) -> Result<(u16, usize), String> {
-    buf.clear();
     stream
         .write_all(request)
         .map_err(|error| error.to_string())?;
+    read_reply(stream, buf)
+}
+
+fn read_reply(stream: &mut TcpStream, buf: &mut Vec<u8>) -> Result<(u16, usize), String> {
+    buf.clear();
     let mut head_end = None;
     while head_end.is_none() {
         let want = buf.len() + 1;
@@ -539,6 +549,113 @@ fn bench_job(c: &mut Criterion, job: Job) {
     bench_loopback(c, job, proxima_addr, axum_server.addr);
 }
 
+#[derive(Default, Clone, Copy)]
+struct Phases {
+    bound: Duration,
+    accepted: Duration,
+    replied: Duration,
+}
+
+impl Phases {
+    fn add(&mut self, other: Phases) {
+        self.bound += other.bound;
+        self.accepted += other.accepted;
+        self.replied += other.replied;
+    }
+}
+
+fn axum_runtime() -> tokio::runtime::Runtime {
+    or_fail(
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build(),
+    )
+}
+
+fn serve_proxima_once(app: &App, raw: &[u8]) -> (Phases, Reply) {
+    let addr = free_addr();
+    let started = Instant::now();
+    let listener = or_fail(app.build_listener(ListenerSpec::http(addr)));
+    let bound = started.elapsed();
+    let mut stream = connect(addr);
+    let accepted = started.elapsed();
+    let reply = wire_reply(&mut stream, raw);
+    let replied = started.elapsed();
+    drop(stream);
+    listener.shutdown();
+    (Phases { bound, accepted, replied }, reply)
+}
+
+fn serve_axum_once(runtime: &tokio::runtime::Runtime, router: &Router, raw: &[u8]) -> (Phases, Reply) {
+    let started = Instant::now();
+    let listener = or_fail(runtime.block_on(tokio::net::TcpListener::bind("127.0.0.1:0")));
+    let addr = or_fail(listener.local_addr());
+    let serving = router.clone();
+    let task = runtime.spawn(async move {
+        let _ = axum::serve(listener, serving).await;
+    });
+    let bound = started.elapsed();
+    let mut stream = connect(addr);
+    let accepted = started.elapsed();
+    let reply = wire_reply(&mut stream, raw);
+    let replied = started.elapsed();
+    drop(stream);
+    task.abort();
+    (Phases { bound, accepted, replied }, reply)
+}
+
+fn time_serves(iters: u64, phases: &mut Phases, mut once: impl FnMut() -> Phases) -> Duration {
+    let mut total = Duration::ZERO;
+    for _ in 0..iters {
+        let sample = once();
+        total += sample.replied;
+        phases.add(sample);
+    }
+    total
+}
+
+fn report_phases(arm: &str, phases: Phases, iters: u64) {
+    let count = u32::try_from(iters.max(1)).unwrap_or(u32::MAX);
+    eprintln!(
+        "axum_jobs/serve/{arm} phases, mean over {iters}: bind {:?}, bind to connect {:?}, bind to full response {:?}",
+        phases.bound / count,
+        phases.accepted / count,
+        phases.replied / count
+    );
+}
+
+fn bench_serve(c: &mut Criterion) {
+    let job = Job::Hello;
+    let raw = raw_bytes(&job.spec());
+    let app = or_fail(proxima_app(job));
+    let router = axum_router(job);
+    let runtime = axum_runtime();
+    let (_, proxima) = serve_proxima_once(&app, &raw);
+    let (_, axum) = serve_axum_once(&runtime, &router, &raw);
+    assert_same_reply(job, &job.spec(), &proxima, &axum);
+    let mut group = c.benchmark_group("axum_jobs/serve");
+    let mut proxima_phases = Phases::default();
+    let mut proxima_iters = 0;
+    group.bench_function("proxima", |b| {
+        b.iter_custom(|iters| {
+            proxima_iters += iters;
+            time_serves(iters, &mut proxima_phases, || serve_proxima_once(&app, &raw).0)
+        })
+    });
+    let mut axum_phases = Phases::default();
+    let mut axum_iters = 0;
+    group.bench_function("axum", |b| {
+        b.iter_custom(|iters| {
+            axum_iters += iters;
+            time_serves(iters, &mut axum_phases, || serve_axum_once(&runtime, &router, &raw).0)
+        })
+    });
+    group.finish();
+    report_phases("proxima", proxima_phases, proxima_iters);
+    report_phases("axum", axum_phases, axum_iters);
+}
+
 fn bench_jobs(c: &mut Criterion) {
     for job in JOBS {
         bench_job(c, job);
@@ -548,6 +665,6 @@ fn bench_jobs(c: &mut Criterion) {
 criterion_group! {
     name = benches;
     config = Criterion::default().warm_up_time(Duration::from_secs(1)).measurement_time(Duration::from_secs(3));
-    targets = bench_jobs
+    targets = bench_jobs, bench_serve
 }
 criterion_main!(benches);
