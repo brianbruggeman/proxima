@@ -1627,10 +1627,25 @@ fn materialize_view(
     Ok(plain_value(id, value.shape.clone()))
 }
 
-/// A matrix or window arm's operand: a merged value stays as it is (the arm
-/// widens its own iteration space over the real axes), any other viewed value
-/// is read through [`materialize_view`] so the arm patterns a physical node.
+/// A window arm's operand (conv, pool, a bias): a physical node at the
+/// logical rank. A merged value is copied through [`materialize_merged`] and
+/// any other viewed value through [`materialize_view`], since the arm patterns
+/// the node it is given.
 fn operand_value(
+    program: &mut Vec<Op>,
+    node: &NodeProto<'_>,
+    value: &Value,
+) -> Result<Value, LowerError> {
+    if value.flatten_source.is_some() {
+        return materialize_merged(program, node, value);
+    }
+    materialize_view(program, node, value)
+}
+
+/// A contraction arm's operand: a merged value stays as it is (the arm
+/// widens its own iteration space over the real axes), any other viewed value
+/// is read through [`materialize_view`].
+fn contract_operand(
     program: &mut Vec<Op>,
     node: &NodeProto<'_>,
     value: &Value,
@@ -1639,6 +1654,82 @@ fn operand_value(
         return Ok(value.clone());
     }
     materialize_view(program, node, value)
+}
+
+/// A merged value copied into a node at its logical shape: each run of real
+/// axes scatters into one axis at its row-major flat position, the write-side
+/// twin of the gather [`materialize_reshape_split`] reads with. An affine read
+/// cannot merge axes (no div/mod), so the merge writes instead.
+fn materialize_merged(
+    program: &mut Vec<Op>,
+    node: &NodeProto<'_>,
+    value: &Value,
+) -> Result<Value, LowerError> {
+    let (real_shape, groups) = merged_source(value)
+        .ok_or_else(|| extra::reject(node, "materialize of an unmerged value".to_string()))?;
+    if groups.contains(&0) {
+        let reason = format!(
+            "a merged operand of shape {:?} (real shape {real_shape:?}, runs {groups:?}) has a unit axis no real axis feeds, so it has no copy to materialize",
+            value.shape
+        );
+        return Err(extra::reject(node, reason));
+    }
+    let mut shape = real_shape.to_vec();
+    let mut current = value.node;
+    for (position, &run) in groups.iter().enumerate() {
+        if run > 1 {
+            current = merge_run(program, node, current, &shape, position, run)?;
+            let merged: u64 = shape[position..position + run].iter().product();
+            shape.splice(position..position + run, [merged]);
+        }
+    }
+    Ok(plain_value(current, value.shape.clone()))
+}
+
+/// `source` (shaped `shape`) with the `run` axes from `position` scattered
+/// into one axis: iterating every cell, writing it at its flat position
+/// within the run. Each destination cell is written once into a zero base.
+fn merge_run(
+    program: &mut Vec<Op>,
+    node: &NodeProto<'_>,
+    source: NodeId,
+    shape: &[u64],
+    position: usize,
+    run: usize,
+) -> Result<NodeId, LowerError> {
+    let dtype = dtype_or_error(program, source, node)?;
+    let extents = &shape[position..position + run];
+    let indices = flat_index_tensor(program, extents);
+    let rank = shape.len() as u16;
+    let run_axes = (position..position + run).map(|axis| single_term_axis(axis as u16));
+    let index_map = IndexPattern {
+        iter_rank: rank,
+        axes: run_axes.collect(),
+    };
+    let kept: Vec<(u16, AxisIndex)> = (0..shape.len() + 1 - run)
+        .filter(|&axis| axis != position)
+        .map(|axis| {
+            let iteration = if axis < position {
+                axis
+            } else {
+                axis + run - 1
+            };
+            (axis as u16, single_term_axis(iteration as u16))
+        })
+        .collect();
+    let extent = extents.iter().product::<u64>() as u32;
+    let out_map = IndexMap::scatter(indices, index_map, rank, &kept, position as u16, extent);
+    let reduce = Reduce {
+        dtype,
+        body: ScalarOp::Add,
+        init: ReduceInit::Zero,
+        operand: source,
+        in_map: IndexMap::Affine(identity_pattern(shape.len())),
+        out_map,
+        keep: Keep::Reduce,
+        name: None,
+    };
+    Ok(append(program, Op::Reduce(reduce)))
 }
 
 /// A conv arm's optional bias input, read through [`operand_value`] like its image and weight.
@@ -1841,8 +1932,8 @@ fn lower_matmul(
     values: &mut BTreeMap<String, Value>,
     node: &NodeProto<'_>,
 ) -> Result<(), LowerError> {
-    let lhs = operand_value(program, node, lookup(values, node, 0)?)?;
-    let rhs = operand_value(program, node, lookup(values, node, 1)?)?;
+    let lhs = contract_operand(program, node, lookup(values, node, 0)?)?;
+    let rhs = contract_operand(program, node, lookup(values, node, 1)?)?;
     let (lhs_batch, rhs_batch) = contract_batches(node, &lhs, &rhs)?;
     let out_batch = broadcast_shapes(node, lhs_batch, rhs_batch)?;
     let groups = ContractGroups::of(node, &lhs, &rhs)?;
@@ -2153,7 +2244,40 @@ fn materialize_reshape_split(
     if tail.len() < 2 {
         return None;
     }
+    let combined = flat_index_tensor(program, tail);
 
+    let out_rank = out_shape.len() as u16;
+    let sub_iter_axes: Vec<u16> = (prefix as u16..out_rank).collect();
+    let index_map = IndexPattern {
+        iter_rank: out_rank,
+        axes: sub_iter_axes
+            .iter()
+            .map(|&axis| single_term_axis(axis))
+            .collect(),
+    };
+    let base = concat_base_pattern(out_rank, real_rank, prefix);
+    let gathered_map = IndexMap::Computed {
+        indices: combined,
+        index_map,
+        base,
+        gathered_dim: prefix as u16,
+    };
+    let id = build_elementwise(
+        program,
+        ScalarOp::Identity,
+        alloc::vec![(input.node, gathered_map)],
+    );
+    Some(Value {
+        node: id,
+        shape: out_shape.to_vec(),
+        view: None,
+        flatten_source: None,
+    })
+}
+
+/// The row-major flat position of every cell of a tensor shaped `tail`, as an
+/// `Int32` node a gather reads or a scatter writes through.
+fn flat_index_tensor(program: &mut Vec<Op>, tail: &[u64]) -> NodeId {
     // Every scaled position stays at its OWN rank-1 real shape until the
     // moment it joins the shared `sub_rank` space -- `unify_iteration_space`
     // resolves an axis's extent only from a *pure* projection somewhere in
@@ -2216,7 +2340,7 @@ fn materialize_reshape_split(
         );
         accumulated_rank = widened_rank;
     }
-    let combined = build_elementwise_dtype(
+    build_elementwise_dtype(
         program,
         DType::INT32,
         ScalarOp::Identity,
@@ -2224,35 +2348,7 @@ fn materialize_reshape_split(
             combined,
             IndexMap::Affine(identity_pattern(sub_rank as usize))
         )],
-    );
-
-    let out_rank = out_shape.len() as u16;
-    let sub_iter_axes: Vec<u16> = (prefix as u16..out_rank).collect();
-    let index_map = IndexPattern {
-        iter_rank: out_rank,
-        axes: sub_iter_axes
-            .iter()
-            .map(|&axis| single_term_axis(axis))
-            .collect(),
-    };
-    let base = concat_base_pattern(out_rank, real_rank, prefix);
-    let gathered_map = IndexMap::Computed {
-        indices: combined,
-        index_map,
-        base,
-        gathered_dim: prefix as u16,
-    };
-    let id = build_elementwise(
-        program,
-        ScalarOp::Identity,
-        alloc::vec![(input.node, gathered_map)],
-    );
-    Some(Value {
-        node: id,
-        shape: out_shape.to_vec(),
-        view: None,
-        flatten_source: None,
-    })
+    )
 }
 
 /// [`lower_reshape`]'s deferred MERGE path: `real_shape`'s trailing run of
@@ -2311,8 +2407,8 @@ fn lower_gemm(
     values: &mut BTreeMap<String, Value>,
     node: &NodeProto<'_>,
 ) -> Result<(), LowerError> {
-    let a = operand_value(program, node, lookup(values, node, 0)?)?;
-    let b = operand_value(program, node, lookup(values, node, 1)?)?;
+    let a = contract_operand(program, node, lookup(values, node, 0)?)?;
+    let b = contract_operand(program, node, lookup(values, node, 1)?)?;
     if a.shape.len() != 2 || b.shape.len() != 2 {
         return Err(LowerError::UnsupportedShape {
             name: node.name.to_string(),
@@ -4712,20 +4808,27 @@ type ReshapedView = Option<Vec<Option<u16>>>;
 
 /// A reshape's source and the view it composes: `input` itself when its view
 /// carries across the new shape, the [`drop_real_unit_axes`] copy when only
-/// real unit axes go, and an error when a non-unit real axis would merge or
-/// split -- a view never drops a real axis.
+/// real unit axes go, and the [`materialize_view`] copy when a non-unit real
+/// axis would merge or split -- a view never drops a real axis. An already
+/// merged input is copied first, since its logical shape is not its real one.
 fn reshape_source(
     program: &mut Vec<Op>,
     node: &NodeProto<'_>,
     input: Value,
     out_shape: &[u64],
 ) -> Result<(Value, ReshapedView), LowerError> {
+    let input = if input.flatten_source.is_some() {
+        operand_value(program, node, &input)?
+    } else {
+        input
+    };
     if let Some(view) = compose_reshape_view(&input, out_shape) {
         return Ok((input, view));
     }
-    let reason = "Reshape of a value carrying a virtual (Unsqueeze-inserted) axis view must not merge or split any of its real axes -- only inserting/dropping size-1 axes composes with the existing view";
-    let copy = drop_real_unit_axes(program, &input, out_shape)
-        .ok_or_else(|| extra::reject(node, reason.to_string()))?;
+    let copy = match drop_real_unit_axes(program, &input, out_shape) {
+        Some(copy) => copy,
+        None => materialize_view(program, node, &input)?,
+    };
     let view = copy.view.clone();
     Ok((copy, view))
 }
@@ -8865,10 +8968,11 @@ mod tests {
 
     /// A `Reshape` chained after `Unsqueeze` that genuinely merges a real,
     /// non-1 axis (`[2, 1, 3]` down to a flat `[6]`) cannot be represented by
-    /// the single-axis [`Value::view`] this module carries -- it must raise
-    /// [`LowerError::UnsupportedShape`], never silently bind a wrong view.
+    /// the single-axis [`Value::view`] this module carries -- it reads the
+    /// viewed value through a physical copy first, so x's six cells survive
+    /// in row-major order.
     #[test]
-    fn reshape_after_unsqueeze_that_merges_a_real_axis_is_a_named_error() {
+    fn reshape_after_unsqueeze_that_merges_a_real_axis_materializes_the_view() {
         let x_initializer = f32_initializer("x", &[2, 3], &[1.0, 2.0, 3.0, 4.0, 5.0, 6.0]);
         let unsqueeze_axes = AttributeProto {
             name: "axes",
@@ -8908,12 +9012,17 @@ mod tests {
             ..GraphProto::default()
         };
 
-        let error =
-            lower_graph(&graph).expect_err("merging real axes across a view cannot compose");
-        assert!(
-            matches!(error, LowerError::UnsupportedShape { .. }),
-            "expected UnsupportedShape, got {error:?}"
-        );
+        let lowered = lower_graph(&graph).expect("a merge across a view materializes the view");
+        let named: Vec<_> = lowered
+            .initializers
+            .iter()
+            .map(|(name, data)| (name.as_str(), data.as_slice()))
+            .collect();
+        let output = lowered.graph_outputs[0].1;
+        let evaluated = evaluate_named(&lowered.program, &[], &named, &[output])
+            .expect("evaluate Unsqueeze -> Reshape merge");
+        let (data, _) = evaluated.get(output).expect("y present");
+        assert_eq!(data, &[1.0, 2.0, 3.0, 4.0, 5.0, 6.0]);
     }
 
     /// `BatchNormalization` (inference), `NCHW` input `[1, 2, 1, 2]`:

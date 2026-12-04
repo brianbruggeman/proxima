@@ -1049,3 +1049,64 @@ fn rank_three_perm_of_a_merged_value_moves_the_merged_group_first() -> TestResul
     assert_close!("viewed", actual, expected, &[2, 3, 2, 2]);
     Ok(())
 }
+
+/// A [1,2,2,3] ramp merges its last two axes to [1,2,6]: channel 0 holds
+/// 1..6 and channel 1 holds 7..12. A width-two unit kernel sums both
+/// channels over each pair of neighbours: (l+1)+(l+2)+(l+7)+(l+8) = 4l+18,
+/// giving 18, 22, 26, 30 and 34.
+#[test]
+fn conv_reads_an_image_merged_by_a_reshape() -> TestResult {
+    let nodes = vec![
+        node("Reshape", &["x", "target"], "r", vec![]),
+        node("Conv", &["r", "w"], "y", vec![]),
+    ];
+    let parameters = vec![
+        ramp("x", &[1, 2, 2, 3]),
+        int64_tensor("target", &[1, 2, 6]),
+        float_tensor("w", &[1, 2, 2], &[1.0; 4]),
+    ];
+
+    let actual = run(nodes, parameters)?;
+
+    assert_close!("viewed", actual, [18.0, 22.0, 26.0, 30.0, 34.0], &[1, 1, 5]);
+    Ok(())
+}
+
+/// Unit weights pass the image [1,2] through, and the bias [2,3] merged to
+/// [6] adds 1..6 per output channel: channel o holds 1+o+1 and 2+o+1.
+#[test]
+fn conv_adds_a_bias_merged_by_a_reshape() -> TestResult {
+    let nodes = vec![
+        node("Reshape", &["grid", "target"], "bias", vec![]),
+        node("Conv", &["x", "w", "bias"], "y", vec![]),
+    ];
+    let parameters = vec![
+        float_tensor("x", &[1, 1, 2], &[1.0, 2.0]),
+        float_tensor("w", &[6, 1, 1], &[1.0; 6]),
+        ramp("grid", &[2, 3]),
+        int64_tensor("target", &[6]),
+    ];
+
+    let actual = run(nodes, parameters)?;
+
+    let expected = [2.0, 3.0, 3.0, 4.0, 4.0, 5.0, 5.0, 6.0, 6.0, 7.0, 7.0, 8.0];
+    assert_close!("viewed", actual, expected, &[1, 6, 2]);
+    Ok(())
+}
+
+/// Unsqueeze leaves [1,2,3] viewed over the [2,3] ramp; flattening it from
+/// axis 1 merges two real axes, and the column [1..6] gives 1+4+9+16+25+36=91.
+#[test]
+fn flatten_of_a_viewed_value_merges_its_real_axes() -> TestResult {
+    let nodes = vec![
+        unsqueeze("x", "u", &[0]),
+        node("Flatten", &["u"], "f", vec![int_attribute("axis", 1)]),
+        node("Gemm", &["f", "w"], "y", vec![]),
+    ];
+    let parameters = vec![ramp("x", &[2, 3]), ramp("w", &[6, 1])];
+
+    let actual = run(nodes, parameters)?;
+
+    assert_close!("viewed", actual, [91.0], &[1, 1]);
+    Ok(())
+}
