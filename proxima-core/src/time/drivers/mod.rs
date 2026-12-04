@@ -13,7 +13,7 @@
 
 pub mod unbound;
 
-#[cfg(feature = "time-driver-std-thread")]
+#[cfg(feature = "time-std")]
 pub mod std_thread;
 
 #[cfg(feature = "time-driver-mock")]

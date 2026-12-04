@@ -2,9 +2,9 @@
 //!
 //! `schedule_wake` inserts the waker into a `BTreeMap` keyed by `(deadline,
 //! insertion sequence)` and signals a condvar when the new entry becomes the
-//! earliest; the single timer thread (started lazily on the first wake) sleeps
-//! until the first key's deadline, fires every due waker, and parks again. The
-//! OS thread count is fixed at one no matter how many wakes are scheduled.
+//! earliest; the single timer thread (one per driver instance, started lazily on
+//! the first wake, holding an `Arc` of the instance's queue) sleeps until the first key's deadline, fires every due waker, and parks
+//! again. The OS thread count is fixed at one no matter how many wakes are scheduled.
 //!
 //! A future dropped before its deadline calls `cancel_wake`, which looks only
 //! at the keys sharing that deadline and removes the matching waker: O(log n)
@@ -20,7 +20,7 @@
 //! blocking lock plus condvar exists for. The module is std-gated.
 
 use std::collections::BTreeMap;
-use std::sync::{Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::task::Waker;
 use std::time::Duration;
 
@@ -30,21 +30,20 @@ type Key = (std::time::Instant, u64);
 
 /// Singleton driver instance — referenced by the static binding emitted
 /// by `proxima-core`'s `build.rs` when `timer = "std-thread"`.
-pub static DRIVER: StdThreadDriver = StdThreadDriver {
-    epoch: OnceLock::new(),
-    queue: Mutex::new(TimerQueue {
-        wakes: BTreeMap::new(),
-        next_sequence: 0,
-        thread_started: false,
-    }),
-    wakeup: Condvar::new(),
-};
+pub static DRIVER: StdThreadDriver = StdThreadDriver::new();
 
-/// State for the host-thread driver. The epoch is captured lazily on
-/// first use and the timer thread is spawned lazily on the first wake, so
-/// the driver remains construct-in-static-context.
+/// State for the host-thread driver. The epoch and the shared queue are
+/// created lazily on first use and the timer thread is spawned lazily on the
+/// first wake, so the driver remains construct-in-static-context. Every
+/// instance owns its own queue and thread.
 pub struct StdThreadDriver {
     epoch: OnceLock<std::time::Instant>,
+    shared: OnceLock<Arc<Shared>>,
+}
+
+/// What the timer thread and the callers both touch; the thread owns an `Arc`
+/// clone, so it never needs a `'static` borrow of the driver.
+struct Shared {
     queue: Mutex<TimerQueue>,
     wakeup: Condvar,
 }
@@ -74,24 +73,9 @@ impl TimerQueue {
     }
 }
 
-impl StdThreadDriver {
-    fn epoch(&self) -> std::time::Instant {
-        *self.epoch.get_or_init(std::time::Instant::now)
-    }
-
+impl Shared {
     fn lock(&self) -> MutexGuard<'_, TimerQueue> {
         self.queue.lock().unwrap_or_else(PoisonError::into_inner)
-    }
-
-    fn start_thread(&'static self, queue: &mut TimerQueue) -> bool {
-        if queue.thread_started {
-            return true;
-        }
-        let spawned = std::thread::Builder::new()
-            .name("proxima-timer".into())
-            .spawn(move || self.run());
-        queue.thread_started = spawned.is_ok();
-        queue.thread_started
     }
 
     fn run(&self) {
@@ -131,10 +115,75 @@ impl StdThreadDriver {
     }
 }
 
+impl StdThreadDriver {
+    /// Const-constructible so a crate can own its own `static` queue and timer
+    /// thread (prime's off-worker fallback does) without binding it as the
+    /// crate's time driver; binding is chosen by `time-driver-*` features.
+    pub const fn new() -> Self {
+        Self {
+            epoch: OnceLock::new(),
+            shared: OnceLock::new(),
+        }
+    }
+
+    /// Wakes currently queued; cancelled wakes leave no entry behind.
+    pub fn pending(&self) -> usize {
+        self.shared
+            .get()
+            .map_or(0, |shared| shared.lock().wakes.len())
+    }
+
+    /// OS timer threads this instance has started: 0 before the first wake,
+    /// then exactly 1 no matter how many wakes are pending.
+    pub fn timer_threads(&self) -> usize {
+        self.shared
+            .get()
+            .map_or(0, |shared| usize::from(shared.lock().thread_started))
+    }
+
+    fn epoch(&self) -> std::time::Instant {
+        *self.epoch.get_or_init(std::time::Instant::now)
+    }
+
+    fn shared(&self) -> &Arc<Shared> {
+        self.shared.get_or_init(|| {
+            Arc::new(Shared {
+                queue: Mutex::new(TimerQueue {
+                    wakes: BTreeMap::new(),
+                    next_sequence: 0,
+                    thread_started: false,
+                }),
+                wakeup: Condvar::new(),
+            })
+        })
+    }
+
+    fn start_thread(shared: &Arc<Shared>, queue: &mut TimerQueue) -> bool {
+        if queue.thread_started {
+            return true;
+        }
+        let owned = Arc::clone(shared);
+        let spawned = std::thread::Builder::new()
+            .name("proxima-timer".into())
+            .spawn(move || owned.run());
+        queue.thread_started = spawned.is_ok();
+        queue.thread_started
+    }
+}
+
+impl Default for StdThreadDriver {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl Driver for StdThreadDriver {
     fn cancel_wake(&self, deadline: Instant, waker: &Waker) {
+        let Some(shared) = self.shared.get() else {
+            return;
+        };
         let target = self.epoch() + deadline.into_monotonic();
-        let cancelled = self.lock().remove_matching(target, waker);
+        let cancelled = shared.lock().remove_matching(target, waker);
         // a waker can own a task holding another timer future, whose drop locks the queue
         drop(cancelled);
     }
@@ -146,10 +195,9 @@ impl Driver for StdThreadDriver {
 
     fn schedule_wake(&self, deadline: Instant, waker: Waker) {
         let target = self.epoch() + deadline.into_monotonic();
-        let mut queue = self.lock();
-        // `self` is only ever the `DRIVER` static: fields are private and there
-        // is no constructor, so the timer thread may borrow it for 'static.
-        if !DRIVER.start_thread(&mut queue) {
+        let shared = self.shared();
+        let mut queue = shared.lock();
+        if !Self::start_thread(shared, &mut queue) {
             drop(queue);
             waker.wake();
             return;
@@ -163,7 +211,7 @@ impl Driver for StdThreadDriver {
         queue.wakes.insert((target, sequence), waker);
         drop(queue);
         if becomes_head {
-            self.wakeup.notify_one();
+            shared.wakeup.notify_one();
         }
     }
 }
@@ -171,7 +219,6 @@ impl Driver for StdThreadDriver {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::task::Wake;
 
