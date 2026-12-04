@@ -554,6 +554,7 @@ fn lower_node(
     fold: &mut FoldState,
     node: &NodeProto<'_>,
 ) -> Result<(), LowerError> {
+    materialize_folded_operands(program, values, fold, node)?;
     match node.op_type {
         "Add" => lower_binary(program, values, node, ScalarOp::Add),
         "Sub" => lower_binary(program, values, node, ScalarOp::Subtract),
@@ -648,6 +649,107 @@ fn lower_node(
             op_type: other.to_string(),
         }),
     }
+}
+
+/// Binds every input of `node` that only exists in the fold state (a `Shape`
+/// output, a `Constant` array, a shape-only initializer) and that the op
+/// reads as a live tensor, so [`lookup`] finds it in `values`. Every arm of
+/// [`lower_node`] resolves its inputs through [`lookup`], so this one pass
+/// serves all of them; an input no fold entry names is left for [`lookup`]
+/// to report as [`LowerError::UnknownValue`].
+fn materialize_folded_operands(
+    program: &mut Vec<Op>,
+    values: &mut BTreeMap<String, Value>,
+    fold: &mut FoldState,
+    node: &NodeProto<'_>,
+) -> Result<(), LowerError> {
+    for (index, name) in node.input.iter().enumerate() {
+        if name.is_empty() || values.contains_key(*name) || !reads_as_tensor(values, node, index) {
+            continue;
+        }
+        if let Some(data) = folded_array(fold, name) {
+            materialize_folded(program, values, fold, node, name, data)?;
+        }
+    }
+    Ok(())
+}
+
+fn folded_array(fold: &FoldState, name: &str) -> Option<Vec<ConstantLiteral>> {
+    resolve_constant_array(
+        name,
+        &fold.initializer_data,
+        &fold.constant_values,
+        &fold.constant_arrays,
+    )
+}
+
+/// Whether `node`'s input `index` is consumed as a live tensor. The other
+/// slots are lower-time operands the arm reads from the fold state
+/// (`Reshape` target shape, `Slice` bounds, reduce axes) or a folded
+/// `data` the arm folds itself (`Gather`, `Concat`, `Unsqueeze`, `Slice`),
+/// so binding a node for them would leave a dead leaf in the program.
+fn reads_as_tensor(values: &BTreeMap<String, Value>, node: &NodeProto<'_>, index: usize) -> bool {
+    let data_folded = node
+        .input
+        .first()
+        .is_some_and(|first| !values.contains_key(*first));
+    match node.op_type {
+        "Slice" | "Unsqueeze" | "If" | "Loop" => false,
+        "Gather" => !data_folded && index <= 1,
+        "Concat" => !data_folded,
+        "Reshape" | "Squeeze" | "Expand" | "Pow" | "Clip" | "Dropout" | "ReduceSum"
+        | "ReduceMax" | "ReduceMin" | "ReduceProd" | "ReduceMean" | "ReduceL1" | "ReduceL2"
+        | "ReduceSumSquare" | "ReduceLogSum" | "ReduceLogSumExp" => index == 0,
+        _ => true,
+    }
+}
+
+/// One shared binding for a folded value: the named leaf plus initializer
+/// pair [`bind_folded_leaf`] builds, because `Op::Constant` carries one
+/// literal, not per-element data. The fold-state entry stays, so the
+/// lower-time readers still see it; later consumers find `values` bound and
+/// reuse the node.
+fn materialize_folded(
+    program: &mut Vec<Op>,
+    values: &mut BTreeMap<String, Value>,
+    fold: &mut FoldState,
+    node: &NodeProto<'_>,
+    name: &str,
+    data: Vec<ConstantLiteral>,
+) -> Result<(), LowerError> {
+    let shape = folded_shape(fold, node, name, data.len())?;
+    let id = bind_folded_leaf(program, fold, name, &shape, data);
+    let value = Value {
+        node: id,
+        shape,
+        view: None,
+        flatten_source: None,
+    };
+    values.insert(name.to_string(), value);
+    Ok(())
+}
+
+/// The declared dims of a folded value, else rank 1 of its length (a `Shape`
+/// output). An empty array or a length that disagrees with the dims has no
+/// tensor form and is an error naming the value.
+fn folded_shape(
+    fold: &FoldState,
+    node: &NodeProto<'_>,
+    name: &str,
+    length: usize,
+) -> Result<Vec<u64>, LowerError> {
+    let declared = fold.constant_tensor_shapes.get(name).cloned();
+    let shape = declared.unwrap_or_else(|| alloc::vec![length as u64]);
+    if length > 0 && shape.iter().product::<u64>() == length as u64 {
+        return Ok(shape);
+    }
+    Err(LowerError::UnsupportedShape {
+        name: node.name.to_string(),
+        op_type: node.op_type.to_string(),
+        reason: format!(
+            "folded value {name:?} has {length} elements for shape {shape:?}; no tensor form exists"
+        ),
+    })
 }
 
 fn lookup<'value>(
