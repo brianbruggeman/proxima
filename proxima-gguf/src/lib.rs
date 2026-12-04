@@ -25,7 +25,7 @@
 //!
 //! # Layout source
 //!
-//! Read from llama.cpp (`/Users/brianbruggeman/repos/others/llama.cpp`,
+//! Read from llama.cpp (`<llama.cpp checkout>`,
 //! present on this host): `ggml/include/gguf.h` (wire shape + type enum)
 //! and `ggml/src/gguf.cpp` (`gguf_init_from_file_impl`, the exact
 //! validation order this parser mirrors) plus the block-quantization

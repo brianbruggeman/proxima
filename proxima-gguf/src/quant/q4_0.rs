@@ -3,7 +3,7 @@
 //! (nibble - 8)` per element (`dequantize_row_q4_0`,
 //! `ggml-quants.c:249-267`, cited on [`dequantize_block`]).
 //!
-//! Layout, from llama.cpp (`/Users/brianbruggeman/repos/others/llama.cpp`):
+//! Layout, from llama.cpp (`<llama.cpp checkout>`):
 //! `ggml/src/ggml-common.h:167-172`:
 //! ```c
 //! #define QK4_0 32

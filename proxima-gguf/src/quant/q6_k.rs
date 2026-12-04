@@ -3,7 +3,7 @@
 //! sub-block, `q` a 6-bit value biased by 32 into `[-32, 31]`
 //! (`ggml-quants.c:1684-1713`, cited on [`dequantize_block`]).
 //!
-//! Layout, from llama.cpp (`/Users/brianbruggeman/repos/others/llama.cpp`):
+//! Layout, from llama.cpp (`<llama.cpp checkout>`):
 //! `ggml/src/ggml-common.h:320-326` — `block_q6_K` is 210 bytes per 256
 //! elements (`uint8_t ql[128]` (`QK_K/2`, low 4 bits), `uint8_t qh[64]`
 //! (`QK_K/4`, high 2 bits), `int8_t scales[16]` (`QK_K/16`), `ggml_half

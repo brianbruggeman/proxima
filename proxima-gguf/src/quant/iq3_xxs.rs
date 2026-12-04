@@ -6,7 +6,7 @@
 //! (`dequantize_row_iq3_xxs`, `ggml-quants.c:2278-2306`, cited on
 //! [`dequantize_block`]).
 //!
-//! Layout, from llama.cpp (`/Users/brianbruggeman/repos/others/llama.cpp`):
+//! Layout, from llama.cpp (`<llama.cpp checkout>`):
 //! `ggml/src/ggml-common.h:362-369`:
 //! ```c
 //! typedef struct {

@@ -3,7 +3,7 @@
 //! dmin*m` per sub-block (`ggml-quants.c:1281-1292`, cited on
 //! [`dequantize_block`]).
 //!
-//! Layout, from llama.cpp (`/Users/brianbruggeman/repos/others/llama.cpp`):
+//! Layout, from llama.cpp (`<llama.cpp checkout>`):
 //! `ggml/src/ggml-common.h:281-296` — `block_q4_K` is 144 bytes per 256
 //! elements (`ggml_half d`, `ggml_half dmin`, `uint8_t scales[12]`
 //! (`K_SCALE_SIZE`), `uint8_t qs[128]` (`QK_K/2`)). `QK_K` is 256 and

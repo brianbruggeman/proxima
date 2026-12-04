@@ -7,7 +7,7 @@
 //! `f1ea20621` -- the tree on this host; line numbers here are that tree's,
 //! the function names are the stable citation), cited on [`dequantize_block`].
 //!
-//! Layout, from llama.cpp (`/Users/brianbruggeman/repos/others/llama.cpp`,
+//! Layout, from llama.cpp (`<llama.cpp checkout>`,
 //! `f1ea20621`): `ggml/src/ggml-common.h:454-460` (typedef 454-459,
 //! `static_assert` 460):
 //! ```c

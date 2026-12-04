@@ -6,7 +6,7 @@
 //! assembled from a `qs` nibble and one `qh` bit (`ggml-quants.c:1476-1501`,
 //! cited on [`dequantize_block`]).
 //!
-//! Layout, from llama.cpp (`/Users/brianbruggeman/repos/others/llama.cpp`):
+//! Layout, from llama.cpp (`<llama.cpp checkout>`):
 //! `ggml/src/ggml-common.h:302-313` -- `block_q5_K` is 176 bytes per 256
 //! elements (`ggml_half d`, `ggml_half dmin`, `uint8_t scales[12]`
 //! (`K_SCALE_SIZE`), `uint8_t qh[32]` (`QK_K/8`), `uint8_t qs[128]`

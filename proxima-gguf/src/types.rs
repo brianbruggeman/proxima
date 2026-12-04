@@ -1,7 +1,7 @@
 //! The two wire-level enums GGUF stores as `int32_t`: the metadata value
 //! type tag and the tensor element type tag.
 //!
-//! Layout taken from llama.cpp (`/Users/brianbruggeman/repos/others/llama.cpp`):
+//! Layout taken from llama.cpp (`<llama.cpp checkout>`):
 //! `ggml/include/gguf.h:53-68` (`enum gguf_type`) and
 //! `ggml/include/ggml.h:352-391` (`enum ggml_type`).
 

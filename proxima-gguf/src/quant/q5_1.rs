@@ -3,7 +3,7 @@
 //! (`dequantize_row_q5_1`, `ggml-quants.c:316-341`, cited on
 //! [`dequantize_block`]).
 //!
-//! Layout, from llama.cpp (`/Users/brianbruggeman/repos/others/llama.cpp`):
+//! Layout, from llama.cpp (`<llama.cpp checkout>`):
 //! `ggml/src/ggml-common.h:196-207`:
 //! ```c
 //! #define QK5_1 32

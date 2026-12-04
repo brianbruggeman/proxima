@@ -4,7 +4,7 @@
 //! (`dequantize_row_iq4_nl`, `ggml-quants.c:2428-2444`, cited on
 //! [`dequantize_block`]).
 //!
-//! Layout, from llama.cpp (`/Users/brianbruggeman/repos/others/llama.cpp`):
+//! Layout, from llama.cpp (`<llama.cpp checkout>`):
 //! `ggml/src/ggml-common.h:405-410`:
 //! ```c
 //! #define QK4_NL 32

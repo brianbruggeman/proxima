@@ -7,7 +7,7 @@
 //! high bit is clear and `q` directly when it is set
 //! (`ggml-quants.c:1050-1098`, cited on [`dequantize_block`]).
 //!
-//! Layout, from llama.cpp (`/Users/brianbruggeman/repos/others/llama.cpp`):
+//! Layout, from llama.cpp (`<llama.cpp checkout>`):
 //! `ggml/src/ggml-common.h:273-278` — `block_q3_K` is 110 bytes per 256
 //! elements (`uint8_t hmask[32]` (`QK_K/8`, one high bit per element),
 //! `uint8_t qs[64]` (`QK_K/4`, low 2 bits), `uint8_t scales[12]`

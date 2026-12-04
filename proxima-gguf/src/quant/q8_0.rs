@@ -2,7 +2,7 @@
 //! no sub-block scales, no bit-packing. `x = q*d` per element
 //! (`ggml-quants.c:343-357`, cited on [`dequantize_block`]).
 //!
-//! Layout, from llama.cpp (`/Users/brianbruggeman/repos/others/llama.cpp`):
+//! Layout, from llama.cpp (`<llama.cpp checkout>`):
 //! `ggml/src/ggml-common.h:209-214` — `block_q8_0` is 34 bytes per 32
 //! elements (`ggml_half d`, `int8_t qs[32]` (`QK8_0`)). `QK8_0` is 32
 //! (`ggml-common.h:209`). Deliberately not `block_q8_1`

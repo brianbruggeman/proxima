@@ -9,7 +9,7 @@
 //!
 //! cited on [`dequantize_block`].
 //!
-//! Layout, from llama.cpp (`/Users/brianbruggeman/repos/others/llama.cpp`,
+//! Layout, from llama.cpp (`<llama.cpp checkout>`,
 //! `f1ea20621`): `ggml/src/ggml-common.h:415-422` (typedef 415-421,
 //! `static_assert` 422):
 //! ```c
