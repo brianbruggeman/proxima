@@ -23,6 +23,186 @@ outcome questions point at the Measured table that will answer them.
 | ggml kernels on CPU | Measured, ggml kernel benches; omega here means the `proxima-tensor` evaluator, not an omega backend (`proxima-tensor/benches/bench_q4k_matmul.rs:1-2`) | `ggml_mul_mat` on the same packed bytes |
 | output parity | the first row of every model table; an invalid parity row excludes the model's timing rows (`kv_scoreboard.rs:27-34`) | the reference |
 
+## Use it
+
+Three jobs people use llama.cpp for: generate text from a GGUF, serve a GGUF over HTTP, and choose how many layers go to the GPU. Each job shows the incumbent's side where an in-tree script calls it, then proxima's, then what to know before swapping.
+
+How to read the blocks. Proxima blocks are copied from the cited lines of files compiled in this repo; leading indentation is stripped and `// ...` marks lines left out, nothing else is changed. llama.cpp is not vendored in this repo and has no registry copy, so an incumbent block appears only where an in-tree script or harness builds the llama.cpp command line; where none does, the page says so and shows no llama.cpp code. No cargo ran for this page's commands, so none of them was run here.
+
+### Generate text from a GGUF
+
+llama.cpp: no in-tree script or vendored copy of llama.cpp calls `llama-cli`; upstream docs, not verified here.
+
+proxima: `parse_complete` reads the sans-IO header and tensor directory, `LoadedModel::load_with_serving` binds the weights under a `ServingConfig`, then `generate_streaming` decodes.
+
+```rust
+let parsed = match parse_complete(file_bytes) {
+    Ok(parsed) => parsed,
+    Err(error) => {
+        println!("GGUF PARSE FAILED: {error}");
+        println!("GGUF PARSE FAILED (debug): {error:?}");
+        return;
+    }
+};
+```
+
+Source: `parse_complete` (`examples/gguf_generate.rs:603-610`).
+
+```rust
+let load_config =
+    supported_serving_config(gguf_path, requested_backend.gpu_layers(), &settings);
+let mut model = match LoadedModel::load_with_serving(&parsed, file_bytes, &load_config) {
+    Ok(model) => model,
+    Err(error) => {
+        println!("WEIGHT LOAD FAILED: {error}");
+        println!("WEIGHT LOAD FAILED (debug): {error:?}");
+        return;
+    }
+};
+```
+
+Source: `load_with_serving` (`examples/gguf_generate.rs:621-630`).
+
+```rust
+let outcome =
+    model.generate_streaming(&generation_prompt, max_tokens, config, &mut on_token);
+```
+
+Source: `generate_streaming` (`examples/gguf_generate.rs:808-809`). Run: `cargo run -p proxima-lib --example gguf_generate -- <gguf-path> <prompt> <max-tokens> cpu` (package `./Cargo.toml:279`; no `required-features`, `./Cargo.toml:2023-2025`; arguments `examples/gguf_generate.rs:31-32`). It needs a GGUF file that is not in this repo.
+
+What proxima adds or lacks for this job:
+
+- Adds: tokens arrive through the `on_token` callback of `generate_streaming`, so a caller sees each token as it is decoded.
+- Lacks: llama.cpp's own command-line tool; this is a library call wrapped in an example, and its settings come from `PROXIMA_*` environment variables (`examples/gguf_generate.rs:73-75`).
+
+### Serve a model over HTTP
+
+llama.cpp: the in-tree scoreboard harness starts `llama-server` itself. This is how it builds the command line (model, flash attention, parallel slots, batch sizes, context, KV types, host and port).
+
+```rust
+.arg("-m")
+.arg(&config.model)
+.args(&offload)
+.args(&device_args)
+.args(["-fa", flash, "-np", "1", "--no-warmup", "--seed", "1"])
+.args(["-b", &batch, "-ub", &ubatch])
+.args(["-c", &capacity.to_string(), "-ctk", key, "-ctv", value])
+.args(["--host", "127.0.0.1", "--port", &port.to_string(), "-lv", "4"])
+```
+
+Source: `llama` (`proxima-model-interop/examples/kv_scoreboard.rs:2220-2227`; the `Command::new` line is `:2217` and the binary is `config.llama`, `:2219`). Run: `cargo build --release -p proxima-model-interop --example kv_scoreboard --features std` (`proxima-model-interop/Cargo.toml:572-573`), then the commands in Run it.
+
+proxima: `examples/openai_serve_gguf.rs` serves an OpenAI-compatible `POST /v1/chat/completions` (`CHAT_COMPLETIONS_PATH`, `examples/openai_serve_gguf.rs:85`) from a real GGUF checkpoint. The model is parsed and loaded once at startup into a `ChatCompletions` pipe (a `SendPipe`, `examples/openai_serve_gguf.rs:217-220`); `into_handle` wraps the pipe, a `PrimeRuntime` is built, and `serve_http` binds it.
+
+```rust
+let handle_pipe = into_handle(pipe);
+
+let runtime = Arc::new(
+    PrimeRuntime::builder()
+        .cores(1)
+        .background_inline()
+        .build()?,
+);
+let addr = bind_addr.parse()?;
+let handle = runtime.serve_http(addr, handle_pipe)?;
+```
+
+Source: `into_handle` (`examples/openai_serve_gguf.rs:365-374`). The request handler checks the route first; anything but `POST /v1/chat/completions` is a 404:
+
+```rust
+if request.method != "POST" || request.path.as_ref() != CHAT_COMPLETIONS_PATH.as_bytes()
+{
+    return Ok(Response::not_found());
+}
+```
+
+Source: `CHAT_COMPLETIONS_PATH` (`examples/openai_serve_gguf.rs:227-230`). The prompt is built by plain concatenation, one `role: content` line per message, then `assistant: `:
+
+```rust
+fn render_prompt(messages: &[ChatMessage]) -> String {
+    let mut prompt = String::new();
+    for message in messages {
+        let _ = writeln!(prompt, "{}: {}", message.role, message.content);
+    }
+    prompt.push_str("assistant: ");
+    prompt
+}
+```
+
+Source: `render_prompt` (`examples/openai_serve_gguf.rs:126-133`). The example does not render the checkpoint's chat template; it only logs whether one was present (`examples/openai_serve_gguf.rs:21-28`). Run: `cargo run -p proxima-lib --example openai_serve_gguf --features http1-native,runtime-prime-executor,runtime-prime-inbox-alloc,runtime-prime-reactor,runtime-prime-bgpool -- <gguf-path> [bind-addr] [max-tokens]` (package `./Cargo.toml:279`; the five features are the example's `required-features`, `./Cargo.toml:1554-1560`; arguments `examples/openai_serve_gguf.rs:40-43`). The example's own doc header lists two more features, `serve-prime` and `macros` (`examples/openai_serve_gguf.rs:40-42`); the manifest list is the one cargo enforces. It needs a GGUF file that is not in this repo.
+
+Is `serve_http` the universal `Listener`? No, not the sniffing builder shown next. `PrimeServeExt::serve_http` (`src/runtime.rs:390-405`) does not call `Listener::builder()`. It builds a registry holding only `HttpListenProtocol` (`src/runtime.rs:376-380`) and runs the pipe through the lower-level spec:
+
+```rust
+ListenerSpec::http(bind).attach(pipe).run_with_runtime(
+    &registry,
+    NoopTelemetry::handle(),
+    Some(runtime),
+    Some(acceptor),
+    None,
+)
+```
+
+Source: `ListenerSpec` (`src/runtime.rs:398-404`). `Listener` is the type that `ListenerSpec::attach` produces, and `Listener::builder()` is the entry point that mirrors `Client::builder()` (`src/listener/handle.rs:21-32`). So the two are two doors onto the same listen-side primitive: `serve_http` fixes the wire to HTTP, while the builder below can also pick the wire from the connection's first bytes. The universal `Listener` and `Client` blocks, with a fixed-reply handler instead of a model:
+
+```rust
+let any_server = Listener::builder()
+    .bind(any_bind)
+    .any()
+    .handle(into_handle(ConstantOk))
+    .serve()
+    .await?;
+```
+
+Source: `Listener::builder` (`examples/any_listener.rs:123-128`). Run: `cargo run -p proxima-lib --example any_listener --features http1-native,http2,http-prime-deps` (package `./Cargo.toml:279`; features from `required-features`, `./Cargo.toml:1898`).
+
+```rust
+let client = Client::builder()
+    .http(format!("http://{bind_1}"))
+    .tcp()
+    .build()?;
+let response = client.call("GET", "/").send().await?;
+```
+
+Source: `Client::builder` (`examples/sugar_composition.rs:75-79`). Run: `cargo run -p proxima-lib --example sugar_composition --features http1-native,tls,http3,kafka-listener,dns-listener` (`./Cargo.toml:1935`).
+
+The handler in `any_listener` is `ConstantOk`, a `SendPipe` that returns a fixed `200` (`examples/any_listener.rs:43-58`); `ChatCompletions` in `openai_serve_gguf` is the same shape with a model behind it. No example in this tree calls the model server with `Client`.
+
+What proxima adds or lacks for this job:
+
+- Adds: the handler is a `SendPipe`, so the model server composes with the same pipes as any other handler; the universal `Listener` also serves h1 and h2 on one port by sniffing the first bytes (`examples/any_listener.rs:1-6`).
+- Lacks: more than one route. The example answers `POST /v1/chat/completions` and returns 404 for anything else (`examples/openai_serve_gguf.rs:227-230`).
+- Lacks: chat-template rendering. Every request is rendered by plain `role: content` concatenation (`examples/openai_serve_gguf.rs:21-28`, `:126-133`).
+- Lacks: model switching. One model is loaded at startup and held for the process lifetime (`examples/openai_serve_gguf.rs:30-38`, `:352-357`).
+- Not shown here: the incumbent's behaviour on any of these three points; this page has no `llama-server` source to cite for them (upstream docs, not verified here).
+
+### Choose GPU layers
+
+llama.cpp: the harness turns a layer count into `-ngl`, with `all` for "every layer".
+
+```rust
+fn llama_gpu_layers_args(gpu_layers: i32) -> [String; 2] {
+    let value = if gpu_layers < 0 { LLAMA_ALL_LAYERS.to_owned() } else { gpu_layers.to_string() };
+    ["-ngl".to_owned(), value]
+}
+```
+
+Source: `llama_gpu_layers_args` (`proxima-model-interop/examples/kv_scoreboard.rs:2081-2084`).
+
+proxima: the same number is `gpu_layers` in the `ServingConfig`. The example's `cpu` argument sets `gpu_layers = 0` and `gpu` sets `GPU_LAYERS_ALL` (`examples/gguf_generate.rs:46-47`):
+
+```rust
+let config =
+    supported_serving_config(gguf_path, RequestedBackend::Cpu.gpu_layers(), &settings);
+```
+
+Source: `supported_serving_config` (`examples/gguf_generate.rs:806-807`). Run as in the first job, with `cpu` or `gpu` as the fourth argument.
+
+What proxima adds or lacks for this job:
+
+- Adds: the harness maps `gpu_layers = 0` to llama's `-ngl 0`, so one `ServingConfig` drives both arms (`proxima-model-interop/examples/kv_scoreboard.rs:2081-2084`).
+- Lacks: partial offload on the example's command line; its backend argument is `cpu` or `gpu` only (`examples/gguf_generate.rs:31-32`).
+
 ## Measured
 
 Every value cell, and date, machine, commit and runs, reads `rerun pending`.
