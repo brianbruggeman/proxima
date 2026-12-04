@@ -21,5 +21,7 @@ use crate::messages::ModelProto;
 /// Any [`OnnxError`] [`decode_model_proto`] surfaces for malformed wire
 /// content.
 pub fn parse_complete(input: &[u8]) -> Result<ModelProto<'_>, OnnxError> {
-    decode_model_proto(input)
+    let model = decode_model_proto(input)?;
+    debug_assert!(!input.is_empty() || model.graph.is_none());
+    Ok(model)
 }
