@@ -396,7 +396,7 @@ fn sweep_idle_at(buckets: &BucketTable<AtomicBucket>, now_micros: u64, idle_ttl:
 }
 
 async fn run_rate_limit<In, Out, Err, Key, Call, Fut>(
-    args: RunArgs<In, Key>,
+    args: RunArgs<'_, In, Key>,
     call_inner: Call,
 ) -> Result<Out, Err>
 where
@@ -413,7 +413,7 @@ where
         now_nanos,
     } = args;
     let telemetry = input.telemetry();
-    let key = input.rate_key(&extractor);
+    let key = input.rate_key(extractor);
     let admitted = bucket.try_take(MICROS_PER_TOKEN, now_nanos);
     if telemetry.is_active() {
         let label_key_str = std::str::from_utf8(key.as_ref()).unwrap_or("");
@@ -428,8 +428,8 @@ where
     }
 }
 
-struct RunArgs<In, Key> {
-    extractor: Key,
+struct RunArgs<'a, In, Key> {
+    extractor: &'a Key,
     input: In,
     bucket: Arc<AtomicBucket>,
     action: ExceededAction,
@@ -458,7 +458,7 @@ where
         let inner = self.inner.clone();
         run_rate_limit(
             RunArgs {
-                extractor: self.extractor.clone(),
+                extractor: &self.extractor,
                 input,
                 bucket,
                 action: self.on_exceeded,
@@ -491,7 +491,7 @@ where
         let inner = self.inner.clone();
         run_rate_limit(
             RunArgs {
-                extractor: self.extractor.clone(),
+                extractor: &self.extractor,
                 input,
                 bucket,
                 action: self.on_exceeded,

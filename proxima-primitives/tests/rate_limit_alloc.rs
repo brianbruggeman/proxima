@@ -21,8 +21,8 @@ use proxima_test::alloc_count::{CountingAllocator, allocations, reset};
 #[global_allocator]
 static ALLOCATOR: CountingAllocator = CountingAllocator;
 
-const ADMITTED_ALLOCATIONS: usize = 1;
-const REFUSED_ALLOCATIONS: usize = 4;
+const ADMITTED_ALLOCATIONS: usize = 0;
+const REFUSED_ALLOCATIONS: usize = 3;
 const INNER_ONLY_ALLOCATIONS: usize = 0;
 
 #[derive(Clone)]
