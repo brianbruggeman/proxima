@@ -42,7 +42,7 @@ let lowered =
     proxima_onnx::lower::lower_graph(graph).expect("lower the real mnist.onnx graph to Op");
 ```
 
-Source: `parse_complete` (`proxima-onnx/benches/mnist_f32_lane.rs:154-156`).
+Source: `parse_complete` (`proxima-onnx/benches/mnist_f32_lane.rs:151-153`).
 
 ```rust
 let evaluated =
@@ -50,7 +50,7 @@ let evaluated =
         .expect("evaluate real mnist image");
 ```
 
-Source: `evaluate_named` (`proxima-onnx/benches/mnist_f32_lane.rs:196-198`). Run: `cargo bench -p proxima-onnx --bench mnist_f32_lane --features mnist-f32-bench` (`proxima-onnx/Cargo.toml:92-95`, feature at `:23`, package `:2`). It needs `mnist.onnx` and idx files at the paths in `PROXIMA_MNIST_ONNX` and `PROXIMA_MNIST_DIR` and clean-skips when they are missing (`proxima-onnx/benches/mnist_f32_lane.rs:142-150`).
+Source: `evaluate_named` (`proxima-onnx/benches/mnist_f32_lane.rs:200-202`). Run: `cargo bench -p proxima-onnx --bench mnist_f32_lane --features mnist-f32-bench` (`proxima-onnx/Cargo.toml:92-95`, feature at `:23`, package `:2`). It needs `mnist.onnx` and idx files at the paths in `PROXIMA_MNIST_ONNX` and `PROXIMA_MNIST_DIR` and clean-skips when they are missing (`proxima-onnx/benches/mnist_f32_lane.rs:139-147`).
 
 What proxima adds or lacks for this job:
 
@@ -62,7 +62,7 @@ Microbench: both timers start after the model is open, so opening (`CreateSessio
 
 | arm (proxima / incumbent) | what both arms time | proxima | incumbent | ratio | date | machine | commit | runs |
 |---|---|---|---|---|---|---|---|---|
-| `evaluate_named_with_arena` (`proxima-onnx/examples/bge_eval.rs:288`) / `embed` (`tools/ort-arm/src/bin/bge_ort.rs:66`) | one BGE-small-en-v1.5 sentence, f32, CPU, batch 1, three fixed sentences with one warm-up; the onnxruntime window includes building the input tensors and the CLS pool plus L2 normalize (`embed`, `tools/ort-arm/src/session.rs:223`), the proxima window ends before `cls_normalize` (`proxima-onnx/examples/bge_eval.rs:302`) | rerun pending | rerun pending | rerun pending (lower is better) | rerun pending | rerun pending | rerun pending | rerun pending |
+| timer window `proxima-onnx/examples/bge_eval.rs:279-291` / `tools/ort-arm/src/bin/bge_ort.rs:65-67` | one BGE-small-en-v1.5 sentence, f32, CPU, batch 1, three fixed sentences with one warm-up; both windows cover the token id slice, the input tensors, the run, the CLS pool plus L2 normalize, and the embedding on the host (proxima: `dynamic_inputs` (`bge_eval.rs:280`) through `cls_normalize` (`bge_eval.rs:290`); onnxruntime: `embed`, `tools/ort-arm/src/session.rs:223`) | rerun pending | rerun pending | rerun pending (lower is better) | rerun pending | rerun pending | rerun pending | rerun pending |
 
 The Measured table below holds the same two loops as its ms-per-sentence rows.
 

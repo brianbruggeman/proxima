@@ -53,7 +53,7 @@ let lowered =
     proxima_onnx::lower::lower_graph(graph).expect("lower the real mnist.onnx graph to Op");
 ```
 
-Source: `parse_complete` (`proxima-onnx/benches/mnist_f32_lane.rs:154-156`).
+Source: `parse_complete` (`proxima-onnx/benches/mnist_f32_lane.rs:151-153`).
 
 ```rust
 let evaluated =
@@ -61,7 +61,7 @@ let evaluated =
         .expect("evaluate real mnist image");
 ```
 
-Source: `evaluate_named` (`proxima-onnx/benches/mnist_f32_lane.rs:196-198`). Run: `cargo bench -p proxima-onnx --bench mnist_f32_lane --features mnist-f32-bench` (`proxima-onnx/Cargo.toml:92-95`, feature at `:23`, package `:2`). It needs `mnist.onnx` and idx files at the paths in `PROXIMA_MNIST_ONNX` and `PROXIMA_MNIST_DIR`, and clean-skips when they are missing (`proxima-onnx/benches/mnist_f32_lane.rs:142-150`).
+Source: `evaluate_named` (`proxima-onnx/benches/mnist_f32_lane.rs:200-202`). Run: `cargo bench -p proxima-onnx --bench mnist_f32_lane --features mnist-f32-bench` (`proxima-onnx/Cargo.toml:92-95`, feature at `:23`, package `:2`). It needs `mnist.onnx` and idx files at the paths in `PROXIMA_MNIST_ONNX` and `PROXIMA_MNIST_DIR`, and clean-skips when they are missing (`proxima-onnx/benches/mnist_f32_lane.rs:139-147`).
 
 What omega and proxima add or lack for this job:
 
@@ -73,7 +73,7 @@ Microbench:
 
 | arm (proxima / incumbent) | what both arms time | proxima | incumbent | ratio | date | machine | commit | runs |
 |---|---|---|---|---|---|---|---|---|
-| `evaluate_named` (`proxima-onnx/benches/mnist_f32_lane.rs:247-249`) / `forward` (`scripts/burn_reference/src/bin/mnist_bench.rs:142`), per-image mean and p50 | one MNIST image through the same `mnist.onnx`, f32, CPU, batch 1, 1000 t10k images; the burn window also builds and normalizes the input tensor (`scripts/burn_reference/src/bin/mnist_bench.rs:139-144`), the proxima window does not (the images are normalized before the loop) | rerun pending | rerun pending | rerun pending (lower is better) | rerun pending | rerun pending | rerun pending | rerun pending |
+| timer window `proxima-onnx/benches/mnist_f32_lane.rs:249-261` / `scripts/burn_reference/src/bin/mnist_bench.rs:138-144`, per-image mean and p50 | one MNIST image through the same `mnist.onnx`, f32, CPU, batch 1, 1000 t10k images; both windows cover one image's raw idx pixel bytes, the conversion and normalization (proxima `normalize_pixels`, `mnist_f32_lane.rs:177-181` called at `:250`; burn `from_floats` and the divide and mean/std steps, `mnist_bench.rs:139-141`), the run (`evaluate_named` `mnist_f32_lane.rs:253-255` / `forward` `mnist_bench.rs:142`), and the logits read on the host (`get` `mnist_f32_lane.rs:256-258` / `into_data` `mnist_bench.rs:143`) | rerun pending | rerun pending | rerun pending (lower is better) | rerun pending | rerun pending | rerun pending | rerun pending |
 
 Measured below holds the same two loops as its inference rows.
 
@@ -107,15 +107,15 @@ Microbench: none in the tree yet. A bench must time one training step (forward, 
 
 ## Measured
 
-Every cell below reads `rerun pending`: the rerun fills every cell, and no number from an earlier run is carried here. The proxima side is the generic CPU evaluator `proxima_tensor::cpu::evaluate_named` (`proxima-onnx/benches/mnist_f32_lane.rs:248`), not omega's GPU path. The burn side is NdArray with burn's default features off, so single-thread and no SIMD, a choice its source records (`scripts/burn_reference/src/bin/mnist_bench.rs:10-17`). Both arms read the same `mnist.onnx` and the same t10k idx files, 1000 images (`mnist_f32_lane.rs:38`, `mnist_bench.rs:31`). Each run also records the commit of the burn checkout beside the proxima commit.
+Every cell below reads `rerun pending`: the rerun fills every cell, and no number from an earlier run is carried here. The proxima side is the generic CPU evaluator `proxima_tensor::cpu::evaluate_named` (`proxima-onnx/benches/mnist_f32_lane.rs:253-255`), not omega's GPU path. The burn side is NdArray with burn's default features off, so single-thread and no SIMD, a choice its source records (`scripts/burn_reference/src/bin/mnist_bench.rs:10-17`). Both arms read the same `mnist.onnx` and the same t10k idx files, 1000 images (`mnist_f32_lane.rs:38`, `mnist_bench.rs:31`). Each run also records the commit of the burn checkout beside the proxima commit.
 
 | workload | numeric | backend | omega | incumbent | ratio (omega/incumbent) | better | date | machine | commit | runs |
 |---|---|---|---|---|---|---|---|---|---|---|
-| parity: ONNX MNIST t10k accuracy, 1000 images; harness `mnist_f32_lane.rs:206-210` vs `mnist_bench.rs:129` | f32 | cpu | rerun pending | rerun pending | rerun pending | equal | rerun pending | rerun pending | rerun pending | rerun pending |
-| ONNX MNIST inference, per image, mean; `mnist_f32_lane.rs:263-269` vs `mnist_bench.rs:166` | f32 | cpu | rerun pending | rerun pending | rerun pending | lower | rerun pending | rerun pending | rerun pending | rerun pending |
+| parity: ONNX MNIST t10k accuracy, 1000 images; harness `mnist_f32_lane.rs:210-214` vs `mnist_bench.rs:129` | f32 | cpu | rerun pending | rerun pending | rerun pending | equal | rerun pending | rerun pending | rerun pending | rerun pending |
+| ONNX MNIST inference, per image, mean; `mnist_f32_lane.rs:272-278` vs `mnist_bench.rs:166` | f32 | cpu | rerun pending | rerun pending | rerun pending | lower | rerun pending | rerun pending | rerun pending | rerun pending |
 | ONNX MNIST inference, per image, p50; same lines | f32 | cpu | rerun pending | rerun pending | rerun pending | lower | rerun pending | rerun pending | rerun pending | rerun pending |
 
-The proxima bench asserts accuracy at or above `MIN_ACCURACY` (`mnist_f32_lane.rs:44`, assert at `:211-215`) and prints the value; the burn harness prints its accuracy once, before the timed rounds (`mnist_bench.rs:129`). The two must agree before any timing row is read. Burn runs `round_count` rounds, default 5 (`mnist_bench.rs:92`), and prints a mean and p50 per round plus a `SUMMARY` line; the proxima bench prints one manual sweep line plus criterion's own estimate. Which proxima figure sits against which burn figure is decided when the rerun is written down, so both are recorded.
+The proxima bench asserts accuracy at or above `MIN_ACCURACY` (`mnist_f32_lane.rs:44`, assert at `:215-219`) and prints the value; the burn harness prints its accuracy once, before the timed rounds (`mnist_bench.rs:129`). The two must agree before any timing row is read. Burn runs `round_count` rounds, default 5 (`mnist_bench.rs:92`), and prints a mean and p50 per round plus a `SUMMARY` line; the proxima bench prints one manual sweep line plus criterion's own estimate. Which proxima figure sits against which burn figure is decided when the rerun is written down, so both are recorded.
 
 Burn's own MNIST training example (`examples/mnist` in the burn checkout) is not an arm of this lane: it trains a two-convolution CNN with dropout and AdamW (`burn@993e212d/examples/mnist/src/model.rs:13-22`), while omega's page-03 workload is a 784-128-10 MLP (`docs/omega/03-train.md:81`). Different network, schedule and optimizer, so no row exists for it.
 
@@ -142,7 +142,7 @@ cd <repo root>
 scripts/guard-run.sh 900 -- cargo bench -p proxima-onnx --bench mnist_f32_lane --features mnist-f32-bench -- --save-baseline mnist-f32-lane
 ```
 
-`proxima-onnx/benches/mnist_f32_lane.rs` reads the same two variables through `model_path` (`:32-34`) and `dataset_dir` (`:35-37`) and clean-skips when either is missing (`:142-150`); a skipped run measured nothing. Run the two arms in one interleaved window on a quiet host (`mnist_f32_lane.rs:19-20`).
+`proxima-onnx/benches/mnist_f32_lane.rs` reads the same two variables through `model_path` (`:32-34`) and `dataset_dir` (`:35-37`) and clean-skips when either is missing (`:139-147`); a skipped run measured nothing. Run the two arms in one interleaved window on a quiet host (`mnist_f32_lane.rs:19-20`).
 
 ## Gaps
 
