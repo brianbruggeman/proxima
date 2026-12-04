@@ -83,9 +83,9 @@ impl SendPipe for FixedOk {
         .await?;
 ```
 
-Source: `FixedOk` (`examples/sugar_composition.rs:36-134`). Run: `cargo run --example sugar_composition --features "http1-native,tls,http3,kafka-listener,dns-listener"`, as the header of `sugar_composition` gives it (`sugar_composition`, `examples/sugar_composition.rs:21-22`). Feature `http3` is in `default` (`"http2", "http3"`, `./Cargo.toml:545`) and is `quic-native` plus `proxima-http/http3-native` (`./Cargo.toml:621`).
+Source: `FixedOk` (`examples/sugar_composition.rs:36-134`). Run: `cargo run --example sugar_composition --features "http1-native,tls,http3,kafka-listener,dns-listener"`, as the header of `sugar_composition` gives it (`sugar_composition`, `examples/sugar_composition.rs:21-22`). Feature `http3` is in `default` (`"http2", "http3"`, `./Cargo.toml:546`) and is `quic-native` plus `proxima-http/http3-native` (`./Cargo.toml:622`).
 
-The registry form, without the builder, is the bench server: it registers `H3NativeListenProtocol` in a `ListenRegistry` and attaches the handler to a `ListenerSpec` (`H3NativeListenProtocol`, `examples/bench_server_h3.rs:12-62`). Run: `cargo run --release --example bench_server_h3 --features http3,tracing-init,http-prime-deps -- 127.0.0.1:8094` (the manifest's list, `bench_server_h3`, `./Cargo.toml:1885-1890`). The example's own header says `--features scheduler` (`examples/bench_server_h3.rs:6`), and `grep -nE '^scheduler *=' Cargo.toml` finds no such feature.
+The registry form, without the builder, is the bench server: it registers `H3NativeListenProtocol` in a `ListenRegistry` and attaches the handler to a `ListenerSpec` (`H3NativeListenProtocol`, `examples/bench_server_h3.rs:12-62`). Run: `cargo run --release --example bench_server_h3 --features http3,tracing-init,http-prime-deps -- 127.0.0.1:8094` (the manifest's list, `bench_server_h3`, `./Cargo.toml:1885-1891`). The example's own header says `--features scheduler` (`examples/bench_server_h3.rs:6`), and `grep -nE '^scheduler *=' Cargo.toml` finds no such feature.
 
 Microbench: none in the tree yet. The h3 listener benches (`h3_tail_scaling`, `h3_tail_multi_conn`, `h3_runtime_swap`) time proxima only (`benches/http/h3_tail_scaling.rs:12`). A bench must time one h3 request answered by the native listener and by an `h3` plus `h3-quinn` server with the same fixed response.
 
@@ -132,7 +132,7 @@ proxima: the universal `Client` takes the h3 endpoint as a spec. `insecure` trus
     });
 ```
 
-Source: `Client::from_value` (`tests/e2e/native_upstream_socket.rs:362-374`). Run: `cargo test -p proxima-lib --test e2e --features h3-native-upstream native_h3_via_client_spec_round_trips`. The file is gated on feature `h3-native-upstream` (`tests/e2e/native_upstream_socket.rs:15`), which is default off and tokio-free (`Default off`, `./Cargo.toml:851-854`); it is defined at `./Cargo.toml:856`. The comment above the test calls this the "sane semantic client" path (`tests/e2e/native_upstream_socket.rs:352-356`).
+Source: `Client::from_value` (`tests/e2e/native_upstream_socket.rs:362-374`). Run: `cargo test -p proxima-lib --test e2e --features h3-native-upstream native_h3_via_client_spec_round_trips`. The file is gated on feature `h3-native-upstream` (`tests/e2e/native_upstream_socket.rs:15`), which is default off and tokio-free (`Default off`, `./Cargo.toml:852-855`); it is defined at `./Cargo.toml:857`. The comment above the test calls this the "sane semantic client" path (`tests/e2e/native_upstream_socket.rs:352-356`).
 
 The lower-level client is `H3NativeUpstream`, a `SendPipe` (`H3NativeUpstream::with_client_config`, `tests/e2e/native_upstream_socket.rs:182-196`). It needs a rustls client config that offers ALPN `h3` (`alpn_protocols`, `tests/e2e/native_upstream_socket.rs:115`) and, in that test, a prime worker to run on.
 
@@ -191,7 +191,7 @@ If you keep `h3` + `h3-quinn` on the client side, they talk to the proxima serve
     assert_eq!(response.status(), 200);
 ```
 
-Source: `Listener::builder` (`tests/e2e/listener_h3_native.rs:222-259`). Run: `cargo test -p proxima-lib --test e2e --features http3-quinn-compat listener_builder_h3_serves_a_real_h3_client`. The file is gated on feature `http3` (`tests/e2e/listener_h3_native.rs:25`); the client half needs `quinn`, `h3` and `h3-quinn`, which are optional dependencies (`h3`, `./Cargo.toml:384`; `h3-quinn`, `./Cargo.toml:386`) pulled by `http3-quinn-compat` (`http3-quinn-compat`, `./Cargo.toml:981`).
+Source: `Listener::builder` (`tests/e2e/listener_h3_native.rs:222-259`). Run: `cargo test -p proxima-lib --test e2e --features http3-quinn-compat listener_builder_h3_serves_a_real_h3_client`. The file is gated on feature `http3` (`tests/e2e/listener_h3_native.rs:25`); the client half needs `quinn`, `h3` and `h3-quinn`, which are optional dependencies (`h3`, `./Cargo.toml:384`; `h3-quinn`, `./Cargo.toml:386`) pulled by `http3-quinn-compat` (`http3-quinn-compat`, `./Cargo.toml:982`).
 
 Microbench: none in the tree yet. A bench must time one request from an `h3` plus `h3-quinn` client to the proxima native listener and to an incumbent server, same fixed response; the client arms in `h3_native_vs_quinn` dial their own upstream, not a proxima listener from the incumbent client.
 
@@ -207,7 +207,7 @@ Lacks, in the order it hurts:
 
 Adds:
 
-- **No quinn in the default build.** `http3` is native. quinn sits behind `quic` (`quic`, `./Cargo.toml:970`) and `http3-quinn-compat` (`http3-quinn-compat`, `./Cargo.toml:981`), and neither is in `default` (`./Cargo.toml:532-553`). The quinn path is kept as the comparison baseline.
+- **No quinn in the default build.** `http3` is native. quinn sits behind `quic` (`quic`, `./Cargo.toml:971`) and `http3-quinn-compat` (`http3-quinn-compat`, `./Cargo.toml:982`), and neither is in `default` (`./Cargo.toml:533-555`). The quinn path is kept as the comparison baseline.
 - **One builder for every wire.** `.quic()` is h3, `.h2()` is h2c, `.any()` sniffs h1 and h2, and `.tls(..)` decorates (see [proxima-vs-axum.md](proxima-vs-axum.md) and [proxima-vs-h2.md](proxima-vs-h2.md)).
 - **A named failure for a composition that has no meaning.** `.kafka(..).quic()` and `.grpc().quic()` are `ProximaError::Config` at `.serve()`, not a silent fallback (`ProximaError::Config`, `examples/sugar_composition.rs:14`; `.quic()`, `docs/tutorials/07-sugar-composition.md:205-267`).
 - **No separate connection driver task** in the proxima client test (`tests/e2e/native_upstream_socket.rs:362-374`); the `h3` client needs one (`poll_close`, `h3-0.0.8/src/client/connection.rs:299-303`).
@@ -225,13 +225,13 @@ requirements: `./Cargo.toml:170,171,210`.
 | is native h3 faster than quinn | no current number. The head-to-head arm exists: `H3NativeUpstream` against quinn's `Http3Upstream` on one native listener, `benches/h3_native_vs_quinn.rs:104-107` | quinn `Http3Upstream` arm, `h3_native_vs_quinn.rs:40,105` |
 | is the `Http3Upstream` wrapper free over raw h3 | no current number. `bench_h3_upstream` times `Http3Upstream::call` against a direct `h3` `send_request` on the same connection, `benches/bench_h3_upstream.rs:19-26` | direct `h3` `send_request`, `bench_h3_upstream.rs:22-26` |
 | is the QUIC codec faster than quinn-proto | no current number. `quic_bench_c1_varint`, `quic_bench_c2_packet_header` and `quic_bench_c15_newreno` carry a `quinn_proto` arm, `proxima-protocols/benches/quic_bench_c1_varint.rs:15,68`, `quic_bench_c2_packet_header.rs:14,76`, `quic_bench_c15_newreno.rs:29,134` | `quinn_proto::VarInt`, `PartialDecode`, `congestion::NewReno` |
-| default build | `http3` = `quic-native` + `proxima-http/http3-native`, `./Cargo.toml:621`; listed in `default` (`./Cargo.toml:532`, entry `:544`) | n/a |
-| can I still use quinn | yes: `quic` (`./Cargo.toml:970`), `quinn-compat = ["quic"]` (`:976`), `http3-quinn-compat` (`:980`); `proxima-quic` feature `quinn-compat` (`proxima-quic/Cargo.toml:31`) | n/a |
+| default build | `http3` = `quic-native` + `proxima-http/http3-native`, `./Cargo.toml:622`; listed in `default` (`./Cargo.toml:533`, entry `:546`) | n/a |
+| can I still use quinn | yes: `quic` (`./Cargo.toml:971`), `quinn-compat = ["quic"]` (`:978`), `http3-quinn-compat` (`:982`); `proxima-quic` feature `quinn-compat` (`proxima-quic/Cargo.toml:31`) | n/a |
 | QUIC state machine | sans-IO, "No `async`. No `tokio`. No `std::net`", `proxima-protocols/src/quic/mod.rs:1-7` | quinn-proto 0.11.16: "fully deterministic ... no networking code", `quinn-proto-0.11.16/src/lib.rs:3-4`; `Endpoint::handle` `quinn-proto-0.11.16/src/endpoint.rs:146`, `Connection::poll_transmit` `quinn-proto-0.11.16/src/connection/mod.rs:452` |
 | socket and runtime | `proxima-quic` facade over a UDP socket, `poll_*` methods, prime in production, tokio behind `tokio-compat`, `proxima-quic/src/native.rs:1-14`; `proxima-quic/Cargo.toml:25-27` | quinn 0.11.11 defaults to `runtime-tokio` plus `rustls-ring`, `quinn-0.11.11/Cargo.toml:54-60` |
 | HTTP/3 layer | `proxima-protocols/src/http3_codec/` (frame, QPACK, client, server), sans-IO, `http3_codec/mod.rs:1-11`, no `async` (`:7`) | h3 0.0.8, "An async HTTP/3 implementation", `h3-0.0.8/Cargo.toml:27` |
 | glue to QUIC | in-tree: `proxima-http` features `http3-native`, `proxima-http/Cargo.toml:178-182` | h3-quinn 0.0.10, "QUIC transport implementation based on Quinn", `h3-quinn-0.0.10/Cargo.toml:24` |
-| quinn-compat needs tokio | yes, `quic` requires `tokio` (`./Cargo.toml:970`) | quinn requires `runtime-tokio` for the proxima build (`./Cargo.toml:352`) |
+| quinn-compat needs tokio | yes, `quic` requires `tokio` (`./Cargo.toml:971`) | quinn requires `runtime-tokio` for the proxima build (`./Cargo.toml:352`) |
 | `no_std` | codec leaves are tier-3 per the module docs, `quic/mod.rs:12,54-56`, `http3_codec/mod.rs:12,34-36` | not verified here |
 | optional deps in root crate | `quinn` `./Cargo.toml:352`, `h3` `:384`, `quinn-proto` `:385`, `h3-quinn` `:386` | n/a |
 
@@ -283,8 +283,8 @@ cargo bench -p proxima-protocols --bench quic_bench_c15_newreno --features quic
 ```
 
 Features are each bench's `required-features` in `Cargo.toml`:
-`./Cargo.toml:1454-1457` (`h3_native_vs_quinn`), `:1193-1195` (`bench_h3_upstream`), `:1430-1433`
-(`h3_runtime_swap`), `:1436-1439` (`h3_tail_scaling`), `:1442-1445` (`h3_tail_multi_conn`);
+`./Cargo.toml:1460-1463` (`h3_native_vs_quinn`), `:1199-1201` (`bench_h3_upstream`), `:1436-1439`
+(`h3_runtime_swap`), `:1442-1445` (`h3_tail_scaling`), `:1448-1451` (`h3_tail_multi_conn`);
 `proxima-protocols/Cargo.toml:584` (`quic_bench_c1_varint`), `:589`
 (`quic_bench_c2_packet_header`) and `:642` (`quic_bench_c15_newreno`).
 Notes:
@@ -317,6 +317,6 @@ Notes:
 | layering | QUIC, h3, and the socket facade are three layers; the first two take bytes and a clock and return events, `quic/mod.rs:5-8`, `http3_codec/mod.rs:6-8`, `proxima-quic/src/native.rs:7-14` | quinn-proto is the deterministic core; quinn adds tokio sockets; h3 adds HTTP/3 over a transport trait; h3-quinn adapts the two (descriptions above) |
 | runtime | executor-agnostic `poll_*` facade, prime in production, tokio only through `tokio-compat`, `proxima-quic/src/native.rs:3-5`, `proxima-quic/Cargo.toml:25-27` | tokio only in the proxima build (`./Cargo.toml:352`) |
 | TLS | `quic-tls-rustls` feature of `proxima-protocols`, `proxima-http/Cargo.toml:180` | `rustls-aws-lc-rs` feature in proxima's quinn dependency, `./Cargo.toml:352` |
-| coexistence | both h3 backends compile side by side behind `http3-quinn-compat` ("selectable side-by-side", `./Cargo.toml:847-850`); `proxima-quic` keeps `quinn-compat` "until the Phase D2 cutover", `proxima-quic/Cargo.toml:28-31` | n/a |
+| coexistence | both h3 backends compile side by side behind `http3-quinn-compat` ("selectable side-by-side", `./Cargo.toml:849-851`); `proxima-quic` keeps `quinn-compat` "until the Phase D2 cutover", `proxima-quic/Cargo.toml:28-31` | n/a |
 | allocation policy | hot-path budget tracked per module, `docs/proxima-quic/alloc-budget.md`; gate "0 per alloc-budget.md", `perf-targets.md:22` | not verified here |
 | interop edge | native h3 server rejects `h2load-h3` unless `--h3` is passed (nginx and curl accept it), `2026-07-01-incumbent-matrix.md:201` | n/a |
