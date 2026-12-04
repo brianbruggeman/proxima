@@ -16,6 +16,74 @@ Pinned incumbent: `libonnxruntime.1.20.1.dylib`, sha256 `530cdb5a0de774677d369a8
 | CPU kernels | NEON tiles, plus an Accelerate GEMM route that is default-off: `ACCELERATE_GEMM_ENABLED` starts `false` (`proxima-tensor/src/cpu/arena.rs:2865-2866`), switched by `set_accelerate_gemm_enabled` (`proxima-tensor/src/cpu/arena.rs:2875`) | MLAS; upstream docs, not verified here |
 | who is faster | Measured | Measured |
 
+## Use it
+
+Two jobs people use onnxruntime for: open an ONNX file and run it, and choose how it executes. Each job shows onnxruntime's code, then proxima's, then what to know before swapping.
+
+How to read the blocks. Proxima blocks are copied from the cited lines of files compiled in this repo; leading indentation is stripped and `// ...` marks lines left out, nothing else is changed. The onnxruntime blocks are the in-tree wrapper `tools/ort-arm/src/session.rs`, which calls the pinned onnxruntime 1.20.1 C API through its function table (`tools/ort-arm/src/lib.rs:1-4`); it is a script that calls the incumbent, not onnxruntime's own source, and none of onnxruntime's source is on this page. The `ort` crate 2.0.0-rc.15 is in the cargo registry on this machine, but no lockfile in the root workspace locks it and this page does not copy from it. No cargo ran for this page's commands, so none of them was run here. The tree's one model server is `examples/openai_serve_gguf.rs`, and it serves GGUF checkpoints, not ONNX models, so there is no ONNX serving example and this page has no serving job; that server is started through `serve_http` (`examples/openai_serve_gguf.rs:365-374`) and the llama.cpp page's "Serve a model over HTTP" job shows it.
+
+### Open a model and run it
+
+onnxruntime: create a session over the file path. This wrapper does it through the C API, checking each status.
+
+```rust
+check(api, "CreateSession", create_session(this.env, path.as_ptr(), this.options, &raw mut this.session))?;
+```
+
+Source: `CreateSession` (`tools/ort-arm/src/session.rs:119`). Build and run: `cd tools/ort-arm && cargo build --release --bin bge_ort`, then the command in Run it (`tools/ort-arm` is its own workspace, `tools/ort-arm/Cargo.toml:8-9`; the package is `ort-arm`, `tools/ort-arm/Cargo.toml:2`).
+
+proxima: parse the file with the sans-IO parser, lower the graph to `Op`, then evaluate it on the CPU.
+
+```rust
+let model =
+    proxima_onnx::pipe::parse_complete(&bytes).expect("parse the real mnist.onnx checkpoint");
+let graph = model.graph.as_ref().expect("real mnist model has a graph");
+let lowered =
+    proxima_onnx::lower::lower_graph(graph).expect("lower the real mnist.onnx graph to Op");
+```
+
+Source: `parse_complete` (`proxima-onnx/benches/mnist_f32_lane.rs:148-152`).
+
+```rust
+let evaluated =
+    proxima_tensor::cpu::evaluate_named(&lowered.program, &[], &named, &[output_node])
+        .expect("evaluate real mnist image");
+```
+
+Source: `evaluate_named` (`proxima-onnx/benches/mnist_f32_lane.rs:189-191`). Run: `cargo bench -p proxima-onnx --bench mnist_f32_lane --features mnist-f32-bench` (`proxima-onnx/Cargo.toml:92-95`, feature at `:23`, package `:2`). It needs `mnist.onnx` and idx files at absolute paths and clean-skips when they are missing (`proxima-onnx/benches/mnist_f32_lane.rs:139-143`).
+
+What proxima adds or lacks for this job:
+
+- Adds: the parser core is `no_std + alloc` and never performs IO (`proxima-onnx/src/lib.rs:12-17`).
+- Lacks: ops outside the generated coverage list. They return `LowerError::UnsupportedOp` (`proxima-onnx/docs/op_coverage.md:3`).
+- Lacks: onnxruntime's graph optimizer. Whether onnxruntime rewrites the graph first is upstream docs, not verified here.
+
+### Choose threads and execution mode
+
+onnxruntime: set options before creating the session. This is how the arm pins one thread and sequential execution.
+
+```rust
+check(api, "SetIntraOpNumThreads", set_intra(this.options, 1))?;
+check(api, "SetInterOpNumThreads", set_inter(this.options, 1))?;
+check(api, "SetSessionExecutionMode", set_mode(this.options, ExecutionMode_ORT_SEQUENTIAL))?;
+```
+
+Source: `SetIntraOpNumThreads` (`tools/ort-arm/src/session.rs:112-114`).
+
+proxima: the engine and driver are data in a `RuntimeConfig`, not calls.
+
+```toml
+engine = "cpu"
+gpu_driver = "auto"
+```
+
+Source: `engine` (`omega/examples/omega_hello_tensor.toml:1-2`), loaded by `RuntimeConfig::from_file` (`omega/examples/omega_hello_tensor.rs:19`). Run: `cargo run -p proxima-omega --example omega_hello_tensor` (package `omega/Cargo.toml:2`).
+
+What proxima adds or lacks for this job:
+
+- Adds: moving from CPU to a GPU driver is a config edit (`omega/README.md:10`).
+- Not checked: thread-count control. The two lines above are the whole example config and set no thread count; whether `RuntimeConfig` has such a field was not read for this page.
+
 ## Measured
 
 Model: BGE-small-en-v1.5, three fixed sentences, CLS pool and L2 normalize; both arms run one warm-up embed of sentence 0, then `BGE_*_RUNS` runs (default 5) and report per-run means and CoV across run means (`tools/ort-arm/src/bin/bge_ort.rs:1-3`; omega arm `proxima-onnx/examples/bge_eval.rs:326-329`). onnxruntime CPU EP with `intra_op=1`, `inter_op=1`, sequential (`tools/ort-arm/src/session.rs:110-114`). Numeric is f32 for both. Every value cell, and date, machine, commit and runs, reads `rerun pending`. The rerun fills them all: date, machine, omega commit hash plus the onnxruntime library sha, and run count. Ratio is omega over onnxruntime. A row is qualified by `{numeric, backend, model}` (`AGENTS.md`, "Long runs"). The parity rows come first and gate the timing rows. Cite format: `file:line` of the harness code that produces the cell.
