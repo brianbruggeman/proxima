@@ -7,7 +7,10 @@
 use std::error::Error;
 
 use proxima_onnx::lower::{Lowered, lower_graph};
-use proxima_onnx::messages::{AttributeProto, GraphProto, NodeProto, TensorProto, ValueInfoProto};
+use proxima_onnx::messages::{
+    AttributeProto, Dimension, DimensionValue, GraphProto, NodeProto, TensorProto,
+    TensorShapeProto, TypeProto, TypeProtoTensor, TypeValue, ValueInfoProto,
+};
 use proxima_tensor::cpu::evaluate_named;
 use proxima_tensor::op::ConstantLiteral;
 
@@ -91,10 +94,18 @@ fn run(
 }
 
 fn evaluate(lowered: &Lowered) -> Result<(Vec<ConstantLiteral>, Vec<u64>), Box<dyn Error>> {
+    evaluate_with(lowered, &[])
+}
+
+fn evaluate_with(
+    lowered: &Lowered,
+    feeds: &[(&str, &[ConstantLiteral])],
+) -> Result<(Vec<ConstantLiteral>, Vec<u64>), Box<dyn Error>> {
     let named: Vec<(&str, &[ConstantLiteral])> = lowered
         .initializers
         .iter()
         .map(|(name, data)| (name.as_str(), data.as_slice()))
+        .chain(feeds.iter().copied())
         .collect();
     let output = lowered.graph_outputs[0].1;
     let evaluated = evaluate_named(&lowered.program, &[], &named, &[output])?;
@@ -417,5 +428,51 @@ fn slice_of_a_keepdims_mean_keeps_the_sliced_columns() -> TestResult {
     let actual = run(nodes, [vec![columns()], bounds].concat())?;
 
     assert_matches_and_control(&actual, &[4.0, 6.0], &[1, 2]);
+    Ok(())
+}
+
+fn graph_input(name: &'static str, dims: &[i64], elem_type: i32) -> ValueInfoProto<'static> {
+    let dim = |extent: &i64| Dimension {
+        value: Some(DimensionValue::Value(*extent)),
+        ..Dimension::default()
+    };
+    ValueInfoProto {
+        name,
+        r#type: Some(TypeProto {
+            value: Some(TypeValue::Tensor(TypeProtoTensor {
+                elem_type,
+                shape: Some(TensorShapeProto {
+                    dim: dims.iter().map(dim).collect(),
+                }),
+            })),
+            ..TypeProto::default()
+        }),
+        ..ValueInfoProto::default()
+    }
+}
+
+#[test]
+fn gather_of_unsqueezed_indices_reads_the_viewed_indices() -> TestResult {
+    let nodes = vec![
+        unsqueeze("idx", "u", &[0]),
+        node("Gather", &["x", "u"], "y", vec![int_attribute("axis", 0)]),
+    ];
+    let graph = GraphProto {
+        node: nodes,
+        name: "viewed_indices",
+        initializer: vec![columns()],
+        input: vec![graph_input("idx", &[2], 7)],
+        output: vec![ValueInfoProto {
+            name: "y",
+            ..ValueInfoProto::default()
+        }],
+        ..GraphProto::default()
+    };
+    let lowered = lower_graph(&graph)?;
+    let feeds: Vec<(&str, &[ConstantLiteral])> = vec![("idx", &[1.0, 0.0])];
+
+    let actual = evaluate_with(&lowered, &feeds)?;
+
+    assert_matches_and_control(&actual, &[3.0, 6.0, 9.0, 1.0, 2.0, 3.0], &[2, 3]);
     Ok(())
 }

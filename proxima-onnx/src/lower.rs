@@ -2573,150 +2573,192 @@ fn lower_gather(
     fold: &mut FoldState,
     node: &NodeProto<'_>,
 ) -> Result<(), LowerError> {
-    let data_name = node
-        .input
-        .first()
+    let data_name = gather_input(node, 0)?;
+    if !values.contains_key(data_name) {
+        return gather_folded(fold, node, data_name);
+    }
+    let data = lookup_materialized(program, values, node, 0)?;
+    let indices = lookup(values, node, 1)?.clone();
+    refuse_flattened(node, &indices)?;
+    let axis = gather_axis(node, data.shape.len())?;
+    let covered = gather_covered(axis, data.shape.len(), &indices);
+    let id = gather_op(program, node, &data, &indices, (axis, &covered))?;
+    let output = gathered_value(id, &data, &indices, (axis, &covered));
+    bind_layout(values, node, output);
+    Ok(())
+}
+
+fn gathered_value(
+    id: NodeId,
+    data: &Value,
+    indices: &Value,
+    (axis, covered): (usize, &[usize]),
+) -> Value {
+    let mut shape = data.shape[..axis].to_vec();
+    shape.extend_from_slice(&indices.shape);
+    shape.extend_from_slice(&data.shape[axis + 1..]);
+    let view = layout_view(covered, shape.len());
+    Value {
+        node: id,
+        shape,
+        view,
+        flatten_source: None,
+    }
+}
+
+fn gather_input<'node>(node: &NodeProto<'node>, index: usize) -> Result<&'node str, LowerError> {
+    node.input
+        .get(index)
         .copied()
         .ok_or_else(|| LowerError::MissingInput {
             name: node.name.to_string(),
             op_type: node.op_type.to_string(),
-            index: 0,
-        })?;
-    if !values.contains_key(data_name) {
-        // `data` is a lower-time-only array (see `lower_shape`'s doc) -- no
-        // `IndexMap::Computed` op is needed, the gather is just an index into
-        // the already-known flat element list, done here at lower time.
-        let data = resolve_constant_array(
-            data_name,
-            &fold.initializer_data,
-            &fold.constant_values,
-            &fold.constant_arrays,
-        )
-        .ok_or_else(|| LowerError::UnknownValue {
-            name: node.name.to_string(),
-            op_type: node.op_type.to_string(),
-            value: data_name.to_string(),
-        })?;
-        let indices_name = node
-            .input
-            .get(1)
-            .copied()
-            .ok_or_else(|| LowerError::MissingInput {
-                name: node.name.to_string(),
-                op_type: node.op_type.to_string(),
-                index: 1,
-            })?;
-        let indices = resolve_constant_array(
-            indices_name,
-            &fold.initializer_data,
-            &fold.constant_values,
-            &fold.constant_arrays,
-        )
-        .ok_or_else(|| LowerError::UnsupportedShape {
-            name: node.name.to_string(),
-            op_type: node.op_type.to_string(),
-            reason:
-                "Gather over a lower-time constant array requires lower-time-constant indices too"
-                    .to_string(),
-        })?;
-        let gathered: Vec<f32> = indices
-            .iter()
-            .map(|&raw_index| {
-                let index = if raw_index < 0.0 {
-                    raw_index + data.len() as f32
-                } else {
-                    raw_index
-                };
-                data[index as usize]
-            })
-            .collect();
-        if let Some(output_name) = node.output.first() {
-            fold.constant_arrays
-                .insert((*output_name).to_string(), gathered);
-        }
-        return Ok(());
-    }
+            index,
+        })
+}
 
-    let data = lookup_materialized(program, values, node, 0)?;
-    let indices = lookup_materialized(program, values, node, 1)?;
-    if data.shape.is_empty() {
-        return Err(LowerError::UnsupportedShape {
-            name: node.name.to_string(),
-            op_type: node.op_type.to_string(),
-            reason: "Gather requires data of rank >= 1".to_string(),
-        });
+/// A gather whose `data` is a lower-time-only array (see `lower_shape`'s
+/// doc): no `IndexMap::Computed` op is needed, the gather is an index into
+/// the already-known flat element list, done here at lower time.
+fn gather_folded(
+    fold: &mut FoldState,
+    node: &NodeProto<'_>,
+    data_name: &str,
+) -> Result<(), LowerError> {
+    let (data, indices) = folded_gather_inputs(fold, node, data_name)?;
+    let wrapped = |raw: ConstantLiteral| {
+        let length = data.len() as ConstantLiteral;
+        (if raw < 0.0 { raw + length } else { raw }) as usize
+    };
+    let gathered: Vec<ConstantLiteral> = indices.iter().map(|&raw| data[wrapped(raw)]).collect();
+    if let Some(output_name) = node.output.first() {
+        fold.constant_arrays
+            .insert((*output_name).to_string(), gathered);
     }
-    let data_rank = data.shape.len();
+    Ok(())
+}
+
+fn folded_gather_inputs(
+    fold: &FoldState,
+    node: &NodeProto<'_>,
+    data_name: &str,
+) -> Result<(Vec<ConstantLiteral>, Vec<ConstantLiteral>), LowerError> {
+    let data = folded_array(fold, data_name).ok_or_else(|| LowerError::UnknownValue {
+        name: node.name.to_string(),
+        op_type: node.op_type.to_string(),
+        value: data_name.to_string(),
+    })?;
+    let reason = "Gather over a lower-time constant array requires lower-time-constant indices too";
+    let indices = folded_array(fold, gather_input(node, 1)?)
+        .ok_or_else(|| unsupported(node, reason.to_string()))?;
+    Ok((data, indices))
+}
+
+fn gather_axis(node: &NodeProto<'_>, data_rank: usize) -> Result<usize, LowerError> {
+    if data_rank == 0 {
+        let reason = "Gather requires data of rank >= 1".to_string();
+        return Err(unsupported(node, reason));
+    }
     let axis = attr_int(node, "axis").unwrap_or(0);
-    let normalized_axis = if axis < 0 {
+    let normalized = if axis < 0 {
         axis + data_rank as i64
     } else {
         axis
     };
-    if normalized_axis < 0 || normalized_axis as usize >= data_rank {
-        return Err(LowerError::UnsupportedShape {
-            name: node.name.to_string(),
-            op_type: node.op_type.to_string(),
-            reason: format!("Gather axis {axis} is out of range for data rank {data_rank}"),
-        });
+    if normalized < 0 || normalized as usize >= data_rank {
+        let reason = format!("Gather axis {axis} is out of range for data rank {data_rank}");
+        return Err(unsupported(node, reason));
     }
-    let axis = normalized_axis as usize;
+    Ok(normalized as usize)
+}
 
+fn real_axis_of(value: &Value, index: usize) -> Option<u16> {
+    match &value.view {
+        Some(view) => view[index],
+        None => Some(index as u16),
+    }
+}
+
+/// The output axes the gather iterates: every one except an `indices` axis
+/// that is virtual in `indices`' view (an `Unsqueeze`-inserted unit axis has
+/// no real axis to read, so it is dropped from the iteration space and
+/// forwarded as a virtual axis of the output instead).
+fn gather_covered(axis: usize, data_rank: usize, indices: &Value) -> Vec<usize> {
     let indices_rank = indices.shape.len();
-    let iter_rank = (data_rank - 1 + indices_rank) as u16;
-    let index_map = projection(
-        iter_rank,
-        &(0..indices_rank as u16)
-            .map(|offset| axis as u16 + offset)
-            .collect::<Vec<_>>(),
-    );
+    (0..data_rank - 1 + indices_rank)
+        .filter(|&out_axis| match out_axis.checked_sub(axis) {
+            Some(offset) if offset < indices_rank => real_axis_of(indices, offset).is_some(),
+            _ => true,
+        })
+        .collect()
+}
 
-    let mut base_axes: Vec<AxisIndex> = Vec::with_capacity(data_rank);
-    for data_axis in 0..data_rank {
-        if data_axis == axis {
-            base_axes.push(AxisIndex::default());
-        } else if data_axis < axis {
-            base_axes.push(AxisIndex {
-                terms: core::iter::once(AxisTerm::projection(data_axis as u16)).collect(),
-                offset: 0,
-                len: None,
-            });
-        } else {
-            let iter_axis = (data_axis - 1 + indices_rank) as u16;
-            base_axes.push(AxisIndex {
-                terms: core::iter::once(AxisTerm::projection(iter_axis)).collect(),
-                offset: 0,
-                len: None,
-            });
-        }
+fn iter_position(covered: &[usize], out_axis: usize) -> Option<u16> {
+    let position = covered.iter().position(|&axis| axis == out_axis);
+    position.map(|at| at as u16)
+}
+
+fn gather_index_map(axis: usize, indices: &Value, covered: &[usize]) -> IndexPattern {
+    let mut real: Vec<(u16, u16)> = (0..indices.shape.len())
+        .filter_map(|offset| {
+            let real_axis = real_axis_of(indices, offset)?;
+            Some((real_axis, iter_position(covered, axis + offset)?))
+        })
+        .collect();
+    real.sort_by_key(|(real_axis, _)| *real_axis);
+    let iter_axes: Vec<u16> = real.into_iter().map(|(_, iter_axis)| iter_axis).collect();
+    projection(covered.len() as u16, &iter_axes)
+}
+
+fn gather_base_axis(
+    data_axis: usize,
+    axis: usize,
+    indices_rank: usize,
+    covered: &[usize],
+) -> AxisIndex {
+    if data_axis == axis {
+        return AxisIndex::default();
     }
-    let base = IndexPattern {
-        iter_rank,
-        axes: base_axes,
+    let out_axis = if data_axis < axis {
+        data_axis
+    } else {
+        data_axis - 1 + indices_rank
     };
+    iter_position(covered, out_axis).map_or_else(AxisIndex::default, single_term_axis)
+}
+
+fn gather_base(
+    data_rank: usize,
+    indices_rank: usize,
+    (axis, covered): (usize, &[usize]),
+) -> IndexPattern {
+    IndexPattern {
+        iter_rank: covered.len() as u16,
+        axes: (0..data_rank)
+            .map(|data_axis| gather_base_axis(data_axis, axis, indices_rank, covered))
+            .collect(),
+    }
+}
+
+fn gather_op(
+    program: &mut Vec<Op>,
+    node: &NodeProto<'_>,
+    data: &Value,
+    indices: &Value,
+    (axis, covered): (usize, &[usize]),
+) -> Result<NodeId, LowerError> {
     dtype_or_error(program, indices.node, node)?;
-    let indices_node = as_index(program, indices.node, indices_rank);
+    let real_rank = (0..indices.shape.len())
+        .filter(|&at| real_axis_of(indices, at).is_some())
+        .count();
     let gathered_map = IndexMap::Computed {
-        indices: indices_node,
-        index_map,
-        base,
+        indices: as_index(program, indices.node, real_rank),
+        index_map: gather_index_map(axis, indices, covered),
+        base: gather_base(data.shape.len(), indices.shape.len(), (axis, covered)),
         gathered_dim: axis as u16,
     };
-
-    let id = append(
-        program,
-        Op::Elementwise {
-            dtype: DType::FLOAT32,
-            body: ScalarOp::Identity,
-            operands: alloc::vec![(data.node, gathered_map)],
-            name: None,
-        },
-    );
-    let mut out_shape = data.shape[..axis].to_vec();
-    out_shape.extend_from_slice(&indices.shape);
-    out_shape.extend_from_slice(&data.shape[axis + 1..]);
-    bind_output(values, node, 0, id, out_shape);
-    Ok(())
+    let operands = alloc::vec![(data.node, gathered_map)];
+    Ok(build_elementwise(program, ScalarOp::Identity, operands))
 }
 
 /// `Unsqueeze(axes)`: inserts a size-1 dimension at each position in `axes`
