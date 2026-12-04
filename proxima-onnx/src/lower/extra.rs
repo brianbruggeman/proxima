@@ -1824,3 +1824,78 @@ pub(super) fn lower_instance_normalization(
     bind_output(values, node, 0, result, input.shape);
     Ok(())
 }
+
+fn read_kept(
+    program: &mut Vec<Op>,
+    plan: &ReducePlan,
+    body: ScalarOp,
+    wide: NodeId,
+    statistic: NodeId,
+) -> NodeId {
+    let rank = plan.input.shape.len();
+    let operands = alloc::vec![
+        (wide, IndexMap::Affine(identity_pattern(rank))),
+        (
+            statistic,
+            IndexMap::Affine(projection(rank as u16, &plan.kept))
+        ),
+    ];
+    build_elementwise(program, body, operands)
+}
+
+fn normalized_axes(
+    node: &NodeProto<'_>,
+    axes: &[i64],
+    rank: usize,
+) -> Result<Vec<usize>, LowerError> {
+    let mut resolved: Vec<usize> = axes
+        .iter()
+        .map(|&axis| normalized_axis(node, axis, rank))
+        .collect::<Result<_, _>>()?;
+    resolved.sort_unstable();
+    resolved.dedup();
+    if resolved.is_empty() {
+        return Err(reject(
+            node,
+            alloc::format!("{} axes is empty", node.op_type),
+        ));
+    }
+    Ok(resolved)
+}
+
+/// `MeanVarianceNormalization(X; axes = [0, 2, 3])`: the spec's function
+/// body, `(x - ReduceMean(x)) / (sqrt(ReduceMean(x^2) - ReduceMean(x)^2) +
+/// 1e-9)`, with the means taken over `axes` by [`mean_of`] (a [`ReducePlan`]
+/// of those axes) and read back at full rank by [`read_kept`], the way
+/// [`super::lower_softmax`] reads its row maximum. The squares are
+/// [`squared`]'s `x * x`, the spec's `Pow(x, 2)`. Out-of-range axes and an
+/// empty `axes` list are typed errors; a default `axes` on an input that is
+/// not rank 4 fails as an out-of-range axis.
+pub(super) fn lower_mean_variance_normalization(
+    program: &mut Vec<Op>,
+    values: &mut alloc::collections::BTreeMap<String, Value>,
+    node: &NodeProto<'_>,
+) -> Result<(), LowerError> {
+    let input = lookup(values, node, 0)?.clone();
+    let axes = attr_ints(node, "axes").map_or_else(|| alloc::vec![0, 2, 3], <[i64]>::to_vec);
+    let resolved = normalized_axes(node, &axes, input.shape.len())?;
+    let plan = plan_over(node, input, resolved)?;
+    let (rank, kept_rank) = (plan.input.shape.len(), plan.kept.len());
+    let mean = mean_of(program, &plan, plan.input.node);
+    let squares = squared(program, plan.input.node, rank);
+    let mean_square = mean_of(program, &plan, squares);
+    let square_mean = squared(program, mean, kept_rank);
+    let variance = pointwise_pair(
+        program,
+        ScalarOp::Subtract,
+        mean_square,
+        square_mean,
+        kept_rank,
+    );
+    let deviation = pointwise(program, ScalarOp::SquareRoot, variance, kept_rank);
+    let stabilized = pointwise_constant(program, ScalarOp::Add, deviation, 1e-9, kept_rank);
+    let centered = read_kept(program, &plan, ScalarOp::Subtract, plan.input.node, mean);
+    let result = read_kept(program, &plan, ScalarOp::Divide, centered, stabilized);
+    bind_output(values, node, 0, result, plan.input.shape);
+    Ok(())
+}

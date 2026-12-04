@@ -1798,3 +1798,119 @@ fn onnx_lower_extra_instance_normalization_rejects_a_scale_that_is_not_per_chann
         "not the channel count [2]",
     );
 }
+
+// node test test_mvn: [3, 3, 3, 1] with the default axes [0, 2, 3], one mean and variance per channel
+#[test]
+fn onnx_lower_extra_mean_variance_normalization_node_example() {
+    let input = [
+        0.843_968_3,
+        0.566_514_4,
+        0.058_367_35,
+        0.029_163_67,
+        0.129_642_7,
+        0.506_019_7,
+        0.795_383,
+        0.941_134_6,
+        0.954_657_3,
+        0.177_309_4,
+        0.461_920_9,
+        0.264_804_5,
+        0.674_684_2,
+        0.016_652_57,
+        0.624_730_8,
+        0.924_084_4,
+        0.972_234_1,
+        0.119_657,
+        0.413_561_6,
+        0.912_937_3,
+        0.593_300_8,
+        0.819_299_3,
+        0.786_260_4,
+        0.117_998,
+        0.692_484_4,
+        0.541_194_1,
+        0.075_132_23,
+    ];
+    let (actual, shape) = single_input!(
+        "MeanVarianceNormalization",
+        Vec::new(),
+        &[3, 3, 3, 1],
+        &input
+    )
+    .expect("lower MeanVarianceNormalization");
+
+    assert_close!("MeanVarianceNormalization", actual, [
+        1.354_642,
+        0.330_535,
+        -1.545_081,
+        -1.210_676,
+        -0.892_595_2,
+        0.298_881_4,
+        0.380_830_9,
+        0.818_087_9,
+        0.858_656_3,
+        -1.106_055,
+        -0.055_528_77,
+        -0.783_103_3,
+        0.832_813_6,
+        -1.250_282,
+        0.674_678_6,
+        0.766_937_2,
+        0.911_386_9,
+        -1.646_358,
+        -0.234_027_6,
+        1.609_213,
+        0.429_405_9,
+        1.290_614,
+        1.186_024,
+        -0.929_458_3,
+        0.072_133_4,
+        -0.381_74,
+        -1.779_933,
+    ]);
+    assert_eq!(shape, vec![3, 3, 3, 1]);
+}
+
+// axes = [1] on [[1, 2], [3, 6]]: each row has variance (0.5)^2 or (1.5)^2, so both rows normalize to [-1, 1]
+#[test]
+fn onnx_lower_extra_mean_variance_normalization_over_one_axis() {
+    let (actual, _) = single_input!(
+        "MeanVarianceNormalization",
+        vec![ints_attribute("axes", &[1])],
+        &[2, 2],
+        &[1.0, 2.0, 3.0, 6.0]
+    )
+    .expect("lower MeanVarianceNormalization");
+
+    assert_close!("MeanVarianceNormalization", actual, [-1.0, 1.0, -1.0, 1.0]);
+}
+
+// a negative axis counts from the back: axes = [-2] on the same input normalizes each column, [1, 3] -> [-1, 1]
+#[test]
+fn onnx_lower_extra_mean_variance_normalization_negative_axis() {
+    let (actual, _) = single_input!(
+        "MeanVarianceNormalization",
+        vec![ints_attribute("axes", &[-2])],
+        &[2, 2],
+        &[1.0, 2.0, 3.0, 6.0]
+    )
+    .expect("lower MeanVarianceNormalization");
+
+    assert_close!("MeanVarianceNormalization", actual, [-1.0, -1.0, 1.0, 1.0]);
+}
+
+#[test]
+fn onnx_lower_extra_mean_variance_normalization_rejects_the_default_axes_on_rank_two() {
+    let outcome = single_input!(
+        "MeanVarianceNormalization",
+        Vec::new(),
+        &[2, 2],
+        &[1.0, 2.0, 3.0, 6.0]
+    );
+
+    assert_rejected(
+        &outcome,
+        "MeanVarianceNormalization",
+        "axis 2 is out of range for rank 2",
+    );
+}
