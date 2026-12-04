@@ -121,9 +121,7 @@ get_rayon_raw_ns() {
 
     for group in "${BENCH_GROUPS[@]}"; do
         printf '## %s\n\n' "$group"
-        printf '| arm | %s mean | %s CoV | Linux mean | Linux CoV | notes |\n' \
-            "$(printf '%s' "$platform" | tr '[:lower:]' '[:upper:]')" \
-            "$(printf '%s' "$platform" | tr '[:lower:]' '[:upper:]')"
+        printf '| arm | M1 mean | M1 CoV | Linux mean | Linux CoV | notes |\n'
         printf '|-----|---------|--------|------------|-----------|-------|\n'
 
         for arm in "${RAYON_ARMS[@]}"; do
