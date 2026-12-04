@@ -80,7 +80,7 @@ pub mod vocab;
 
 pub use draft::{NgramSimpleConfig, Verified, ngram_simple_draft, verify_greedy};
 pub use error::TokenizerError;
-pub use grammar::{CharRange, CharSet, Element, Grammar, Rule, RuleId, lower_gbnf};
+pub use grammar::{Automaton, CharRange, CharSet, Element, Grammar, Limits, Rule, RuleId, compile, lower_gbnf};
 pub use pipe::{decode, decode_into, drain_lossy_utf8, encode, encode_with_bos_eos};
 pub use sample::{SamplingConfig, greedy_pick, greedy_top_k_probability, sample_next_token};
 pub use vocab::{TokenType, Vocab};

@@ -7,12 +7,17 @@
 //! description, not a compute IR: a later stage compiles it to a token-level
 //! automaton. [`lower_gbnf`] is the first surface syntax lowered into it.
 
+mod automaton;
+mod compile;
 mod gbnf;
 mod left_recursion;
+mod machine;
 
 use alloc::string::String;
 use alloc::vec::Vec;
 
+pub use automaton::{Automaton, Limits};
+pub use compile::compile;
 pub use gbnf::lower_gbnf;
 
 /// Index of a rule in [`Grammar::rules`].
@@ -42,6 +47,33 @@ impl CharSet {
             .iter()
             .any(|range| range.lo <= code_point && code_point <= range.hi);
         inside != self.negated
+    }
+
+    /// Whether any code point in `lo..=hi` matches.
+    #[must_use]
+    pub fn intersects(&self, lo: u32, hi: u32) -> bool {
+        if !self.negated {
+            return self.ranges.iter().any(|range| range.lo <= hi && lo <= range.hi);
+        }
+        // negated: some point in lo..=hi must escape every range
+        let mut spans: Vec<(u32, u32)> = self.ranges.iter().map(|range| (range.lo, range.hi)).collect();
+        spans.sort_unstable();
+        let mut next = lo;
+        for (start, end) in spans {
+            if start > next {
+                break;
+            }
+            if end >= next {
+                match end.checked_add(1) {
+                    Some(after) => next = after,
+                    None => return false,
+                }
+            }
+            if next > hi {
+                return false;
+            }
+        }
+        next <= hi
     }
 }
 

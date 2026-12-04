@@ -100,4 +100,10 @@ pub enum TokenizerError {
         "lazy grammar with {triggers} trigger pattern(s) is not supported: constraint is applied from the first token"
     )]
     LazyGrammar { triggers: usize },
+
+    #[error("grammar automaton needs more than the {cap} states it is capped at")]
+    StateCap { cap: usize },
+
+    #[error("grammar automaton tables need {bytes} bytes, over the budget of {budget}")]
+    TableBudget { bytes: usize, budget: usize },
 }
