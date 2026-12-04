@@ -2,7 +2,7 @@
 
 //! `NumericFormat::Iq4Xs` and `NumericFormat::Iq3S` describe llama.cpp's `block_iq4_xs` and
 //! `block_iq3_s` as data. Every expectation below is a struct member of `ggml-common.h`
-//! (`/Users/brianbruggeman/repos/others/llama.cpp`, tree `f1ea20621`): `block_iq3_s` is
+//! (`<llama.cpp checkout>`, tree `f1ea20621`): `block_iq3_s` is
 //! :415-421 with its `static_assert` at :422, `block_iq4_xs` is :454-459 with :460.
 //!
 //! Nothing here decodes: decoding is proxima-gguf's job, checked against llama.cpp's own output by

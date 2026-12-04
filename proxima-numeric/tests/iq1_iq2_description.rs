@@ -2,7 +2,7 @@
 
 //! `NumericFormat::{Iq1S, Iq1M, Iq2Xxs, Iq2S}` describe llama.cpp's `block_iq1_s`, `block_iq1_m`,
 //! `block_iq2_xxs` and `block_iq2_s` as data. Every expectation below is a struct member of
-//! `ggml-common.h` (`/Users/brianbruggeman/repos/others/llama-flint`, tree `e95426f16`):
+//! `ggml-common.h` (`<llama-flint checkout>`, tree `e95426f16`):
 //! `block_iq2_xxs` :381-384 (`static_assert` :385), `block_iq2_s` :396-401 (:402), `block_iq1_s`
 //! :425-429 (:430), `block_iq1_m` :433-437 (:438), indexed the way `dequantize_row_iq2_xxs`
 //! (`ggml-quants.c:2504-2528`), `dequantize_row_iq2_s` (:2559-2587), `dequantize_row_iq1_s`

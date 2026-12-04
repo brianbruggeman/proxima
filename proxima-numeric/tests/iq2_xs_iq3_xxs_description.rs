@@ -2,7 +2,7 @@
 
 //! `NumericFormat::{Iq2Xs, Iq3Xxs}` describe llama.cpp's `block_iq2_xs` and `block_iq3_xxs` as
 //! data. Every expectation below is a struct member of `ggml-common.h`
-//! (`/Users/brianbruggeman/repos/others/llama-flint`, tree `e95426f16`): `block_iq2_xs` :387-392
+//! (`<llama-flint checkout>`, tree `e95426f16`): `block_iq2_xs` :387-392
 //! (`static_assert` :393), `block_iq3_xxs` :405-410 (:411), indexed the way `dequantize_row_iq2_xs`
 //! (`ggml-quants.c:2532-2557`) and `dequantize_row_iq3_xxs` (:2591-2620) index them.
 //!

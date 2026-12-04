@@ -1,5 +1,5 @@
 //! `IQ1_S` / `IQ1_M` grid lookup table, copied verbatim from llama.cpp
-//! (`/Users/brianbruggeman/repos/others/llama-flint/ggml/src/ggml-common.h`, tree `e95426f16`)
+//! (`<llama-flint checkout>/ggml/src/ggml-common.h`, tree `e95426f16`)
 //! -- attribution per guiding-principles principle 10.
 //!
 //! [`IQ1S_GRID`]: `ggml-common.h:1135-1648`, `GGML_TABLE_BEGIN(uint64_t, iq1s_grid, NGRID_IQ1S)`

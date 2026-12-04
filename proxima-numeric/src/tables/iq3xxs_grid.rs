@@ -1,5 +1,5 @@
 //! `IQ3_XXS` grid lookup table, copied verbatim from llama.cpp
-//! (`/Users/brianbruggeman/repos/others/llama.cpp/ggml/src/ggml-common.h`)
+//! (`<llama.cpp checkout>/ggml/src/ggml-common.h`)
 //! -- attribution per guiding-principles principle 10.
 //!
 //! [`IQ3XXS_GRID`]: `ggml-common.h:975-1007`, `GGML_TABLE_BEGIN(uint32_t,
