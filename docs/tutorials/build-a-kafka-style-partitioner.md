@@ -279,28 +279,38 @@ together, always both (`fan_in.rs:188`):
 
 ```rust
 // `FanIn` redeclared locally, mirroring the real fields verbatim
-// (`fan_in.rs:171-178`): its real fields are private, and Rust forbids an
-// inherent impl for a foreign type (E0116) regardless, so this constructor
-// can never be added to the REAL `proxima::FanIn` from outside its crate no
-// matter how the excerpt is wrapped. Guarded in the awk transform's
-// shadow-name list, so this redeclaration is never forwarded past this
-// block.
-struct FanIn<S, Strategy, const N: usize> {
+// (`fan_in.rs:171-178`) and both constructors (`fan_in.rs:180-205`): its
+// real fields are private, and Rust forbids an inherent impl for a foreign
+// type (E0116) regardless, so this constructor can never be added to the
+// REAL `proxima::FanIn` from outside its crate no matter how the excerpt is
+// wrapped. Guarded in the awk transform's shadow-name list, so this
+// redeclaration is never forwarded past this block.
+use proxima_primitives::pipe::fan_in::Quorum;
+
+struct FanIn<S, Strategy, const N: usize, Completion = Quorum> {
     sources: [S; N],
     live: [AtomicBool; N],
     remaining: AtomicUsize,
     cursor: AtomicUsize,
     strategy: Strategy,
+    completion: Completion,
 }
 
-impl<S, Strategy, const N: usize> FanIn<S, Strategy, N> {
+impl<S, Strategy, const N: usize> FanIn<S, Strategy, N, Quorum> {
     pub fn new(sources: [S; N], strategy: Strategy) -> Self {
+        Self::with_completion(sources, strategy, Quorum(N))
+    }
+}
+
+impl<S, Strategy, const N: usize, Completion> FanIn<S, Strategy, N, Completion> {
+    pub fn with_completion(sources: [S; N], strategy: Strategy, completion: Completion) -> Self {
         Self {
             sources,
             live: core::array::from_fn(|_| AtomicBool::new(true)),
             remaining: AtomicUsize::new(N),
             cursor: AtomicUsize::new(0),
             strategy,
+            completion,
         }
     }
 }
