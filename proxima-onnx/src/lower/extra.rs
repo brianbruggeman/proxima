@@ -36,8 +36,8 @@ use super::{
     FoldState, LowerError, PhysicalRead, PoolPlan, Value, WindowSpec, attr_float, attr_int,
     attr_ints, attr_str, bind_output, broadcast_shapes, build_elementwise, build_reduce,
     constant_scalar, identity_pattern, lookup, operand_pattern, optional_input, pad_axis,
-    physical_read, plan_pool, resolve_constant_array, scalar_broadcast_pattern, single_term_axis,
-    window_axis, window_materialize,
+    physical_read, plain_value, plan_pool, resolve_constant_array, scalar_broadcast_pattern,
+    single_term_axis, window_axis, window_materialize,
 };
 use crate::messages::NodeProto;
 
@@ -1357,10 +1357,11 @@ pub(super) fn lower_mean(
         bind_value(values, node, total);
         return Ok(());
     }
-    let rank = total.shape.len();
     let scale = 1.0 / node.input.len() as ConstantLiteral;
-    let mean = pointwise_constant(program, ScalarOp::Multiply, total.node, scale, rank);
-    bind_output(values, node, 0, mean, total.shape);
+    let factor = plain_value(constant_scalar(program, scale), Vec::new());
+    let read = physical_read(node, &[&total, &factor])?;
+    let id = add_read(program, ScalarOp::Multiply, &[&total, &factor], &read);
+    bind_value(values, node, read.output(id));
     Ok(())
 }
 

@@ -701,3 +701,49 @@ fn celu_of_a_keepdims_mean_saturates_the_negative_mean() -> TestResult {
     assert_close!("viewed", actual, [2.0, -0.981_684_4, 6.0], &[3]);
     Ok(())
 }
+
+/// The cube's means over axis 0 are 50 + 10 * c + j and over axes 0 and 1
+/// 60 + j; their mean is 55 + 5 * c + j (shape [3, 4]).
+#[test]
+fn mean_of_two_keepdims_means_averages_them_per_cell() -> TestResult {
+    let cube: Vec<ConstantLiteral> = (0..24)
+        .map(|index| (100 * (index / 12) + 10 * ((index / 4) % 3) + index % 4) as ConstantLiteral)
+        .collect();
+    let nodes = vec![
+        mean_over("x", "by_n", &[0]),
+        mean_over("x", "by_nc", &[0, 1]),
+        node("Mean", &["by_n", "by_nc"], "y", vec![]),
+    ];
+
+    let actual = run(nodes, vec![float_tensor("x", &[2, 3, 4], &cube)])?;
+
+    let expected: Vec<ConstantLiteral> = (0..12)
+        .map(|index| (55 + 5 * (index / 4) + index % 4) as ConstantLiteral)
+        .collect();
+    assert_close!("viewed", actual, expected, &[3, 4]);
+    Ok(())
+}
+
+/// A flatten of the cube is rows [1,-2,3,-4] and [5,6,-7,8]; the mean with
+/// a [1,2,3,4] bias is [1,0,3,0] and [3,4,-2,6]. The output reports the physical
+/// node's shape, the cube's [2,2,2].
+/// (graph outputs at the ONNX shape are ticket 66.)
+#[test]
+fn mean_of_a_flatten_and_a_bias_averages_each_cell() -> TestResult {
+    let mut parameters = flatten_gemm_parameters();
+    parameters.push(float_tensor("bias", &[4], &[1.0, 2.0, 3.0, 4.0]));
+    let nodes = vec![
+        node("Flatten", &["x"], "f", vec![int_attribute("axis", 1)]),
+        node("Mean", &["f", "bias"], "y", vec![]),
+    ];
+
+    let actual = run(nodes, parameters)?;
+
+    assert_close!(
+        "viewed",
+        actual,
+        [1.0, 0.0, 3.0, 0.0, 3.0, 4.0, -2.0, 6.0],
+        &[2, 2, 2]
+    );
+    Ok(())
+}
