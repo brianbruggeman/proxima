@@ -37,6 +37,9 @@ pub struct ProductContraction {
     /// round axis rides the z axis a tiled or grouped body would also take, so
     /// [`contraction_form`] declines it unless [`Form::RoundBatchedContraction`] is granted.
     pub round_batched: bool,
+    /// The format the weight operand reads: `Some` only for a packed leaf, `None` for an unpacked
+    /// weight. [`contraction_form`] reads it against [`Executes::tiled_gemm_disables`].
+    pub weight_format: Option<NumericFormat>,
 }
 
 impl ProductContraction {
@@ -373,6 +376,7 @@ pub fn axis_ownership(bound: &BoundOp, weight: usize) -> Option<ProductContracti
         gathered_operands: gathered_operand_count(bound),
         weight_gathered: weight_operand.2.is_some(),
         round_batched: matches!(bound.kind, BoundOpKind::RoundBatchedReduce { .. }),
+        weight_format: bound.operand_formats().nth(weight).flatten(),
     })
 }
 
@@ -395,6 +399,8 @@ const BELOW_TILED_MINIMUM: &str = "token total below the tiled minimum";
 const BELOW_GROUPED_MINIMUM: &str = "token total below the grouped minimum";
 const MULTIPLE_GATHERED_OPERANDS: &str = "more than one gathered operand";
 const WEIGHT_NOT_GATHERED: &str = "the weight is not the gathered operand";
+const UNSAFE_EXPERT_SOURCES: &str = "device runs the unsafe expert sources";
+const TILED_GEMM_DISABLED_FOR_FORMAT: &str = "device keeps the weight's format off the tiled gemm";
 const ROUND_BATCHED_NOT_GRANTED: &str = "round-batched contraction form not granted";
 
 /// The one choice between tiled, grouped and row-wise execution: a gathered
@@ -425,6 +431,15 @@ fn contraction_outcome(
     executes: &Executes,
 ) -> Result<ContractionForm, &'static str> {
     let limits = executes.contraction.ok_or(NO_CONTRACTION_LIMITS)?;
+    if executes.unsafe_expert_sources {
+        return Err(UNSAFE_EXPERT_SOURCES);
+    }
+    if facts
+        .weight_format
+        .is_some_and(|format| executes.tiled_gemm_disables(&format))
+    {
+        return Err(TILED_GEMM_DISABLED_FOR_FORMAT);
+    }
     if facts.round_batched && !executes.forms.contains(Form::RoundBatchedContraction) {
         return Err(ROUND_BATCHED_NOT_GRANTED);
     }
@@ -1016,6 +1031,77 @@ mod tests {
         distinct.sort_unstable();
         distinct.dedup();
         assert_eq!(distinct.len(), cases.len());
+    }
+
+    #[test]
+    fn unsafe_expert_sources_refuse_the_tiled_and_grouped_forms_with_their_cause() {
+        let executes = contraction_executes(2).with_unsafe_expert_sources(true);
+        for facts in [
+            facts_of(&contraction_program(4), 1),
+            facts_of(&gathered_program(), 0),
+        ] {
+            assert_eq!(
+                contraction_form(&facts, &executes),
+                ContractionForm::Rowwise
+            );
+            assert_eq!(
+                contraction_form_cause(Some(&facts), &executes),
+                Some(UNSAFE_EXPERT_SOURCES)
+            );
+        }
+    }
+
+    #[test]
+    fn a_disabled_weight_format_refuses_the_tiled_and_grouped_forms_with_its_cause() {
+        for format in NumericFormat::ALL {
+            let executes = contraction_executes(2).with_tiled_gemm_disabled(&[format]);
+            for facts in [
+                facts_of(&contraction_program(4), 1),
+                facts_of(&gathered_program(), 0),
+            ] {
+                let facts = ProductContraction {
+                    weight_format: Some(format),
+                    ..facts
+                };
+                assert_eq!(
+                    contraction_form(&facts, &executes),
+                    ContractionForm::Rowwise
+                );
+                assert_eq!(
+                    contraction_form_cause(Some(&facts), &executes),
+                    Some(TILED_GEMM_DISABLED_FOR_FORMAT)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn an_enabled_weight_format_is_tiled_or_grouped_at_and_above_the_minimum() {
+        let disabled = NumericFormat::ALL[0];
+        let executes = contraction_executes(4).with_tiled_gemm_disabled(&[disabled]);
+        let enabled = NumericFormat::ALL
+            .iter()
+            .copied()
+            .filter(|format| !executes.tiled_gemm_disables(format));
+        let mut checked = 0;
+        for format in enabled {
+            let dense = ProductContraction {
+                weight_format: Some(format),
+                ..facts_of(&contraction_program(5), 1)
+            };
+            let gathered = ProductContraction {
+                weight_format: Some(format),
+                token_total: 4,
+                ..facts_of(&gathered_program(), 0)
+            };
+            assert_eq!(contraction_form(&dense, &executes), ContractionForm::Tiled);
+            assert_eq!(
+                contraction_form(&gathered, &executes),
+                ContractionForm::Grouped
+            );
+            checked += 1;
+        }
+        assert!(checked > 0);
     }
 
     #[test]
