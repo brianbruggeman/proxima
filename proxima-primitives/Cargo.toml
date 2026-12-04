@@ -212,7 +212,7 @@ proxima-runtime = { workspace = true, features = ["tokio"] }
 # tests use tokio::time::{sleep, timeout, advance, start_paused} for cancel-token
 # race + paused-clock interval tests, plus JoinSet/LocalSet swap-registry tests.
 tokio = { workspace = true, features = ["macros", "sync", "rt", "rt-multi-thread", "time", "test-util"] }
-tower = { version = "0.5", default-features = false, features = ["util", "timeout"] }
+tower = { version = "0.5", default-features = false, features = ["util", "timeout", "retry", "limit", "filter"] }
 
 [[bench]]
 name = "pipe_bench_http_construction"
