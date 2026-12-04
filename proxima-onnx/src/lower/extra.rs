@@ -21,7 +21,6 @@ use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 use core::f32::consts::{FRAC_1_SQRT_2, FRAC_2_SQRT_PI};
 
-use proxima_numeric::DType;
 use proxima_tensor::op::ConstantLiteral;
 use proxima_tensor::{
     AxisIndex, Extent, IndexMap, IndexPattern, NodeId, Op, ReduceInit, ScalarOp, append, projection,
@@ -475,10 +474,11 @@ pub(super) fn lower_expand(
         bind_value(values, node, input);
         return Ok(());
     }
+    let ones_dtype = super::dtype_or_error(program, input.node, node)?;
     let ones = append(
         program,
         Op::Constant {
-            dtype: DType::FLOAT32,
+            dtype: ones_dtype,
             shape: out_shape
                 .iter()
                 .map(|&extent| Extent::Static(extent as u32))

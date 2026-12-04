@@ -1960,6 +1960,55 @@ fn lower_transpose(
     Ok(())
 }
 
+/// The dtype of the op that produced `node`, read from the program itself so
+/// a generated value takes its dtype from the data it meets (never a default
+/// format). `None` only for a node that is not in `program`.
+pub(super) fn dtype_of(program: &[Op], node: NodeId) -> Option<DType> {
+    program.get(node.0 as usize).map(Op::dtype)
+}
+
+/// [`dtype_of`] for a lowering: a missing node is a lowering bug, reported
+/// against `proto` rather than answered with a default format.
+pub(super) fn dtype_or_error(
+    program: &[Op],
+    node: NodeId,
+    proto: &NodeProto<'_>,
+) -> Result<DType, LowerError> {
+    dtype_of(program, node).ok_or_else(|| LowerError::UnsupportedShape {
+        name: proto.name.to_string(),
+        op_type: proto.op_type.to_string(),
+        reason: format!("operand node {} has no producing op in the program", node.0),
+    })
+}
+
+/// Retag `node` as an `IndexMap::Computed` index operand.
+// `IndexMap::Computed`'s own doc requires an integer `indices` `DType`.
+// Most producers (a graph input feeding `Gather` directly, or
+// [`slice_axis_range`]'s own index construction) already tag their
+// output `Int32` -- reusing `node` directly there keeps it
+// exempt from `cpu::reject_non_float32`'s scan (only a node reachable
+// AS a `Computed.indices` reference is exempt, `concat_pair`'s own
+// doc). Wrapping it in a re-tagging identity UNCONDITIONALLY would
+// strip that exemption from the ORIGINAL node (now an ordinary
+// elementwise operand of the wrapper, not itself a `Computed.indices`
+// reference) -- the miscompile a lift/lower round trip through an
+// already-`Int32` indices producer exposed. So this only wraps a
+// producer that is NOT already `Int32` -- [`lower_slice`]'s
+// constant-data fallback (materialized `Float32` since its consumer is
+// not knowable there, that function's own doc) is the one case that
+// needs it.
+pub(super) fn as_index(program: &mut Vec<Op>, node: NodeId, rank: usize) -> NodeId {
+    if dtype_of(program, node) == Some(DType::INT32) {
+        return node;
+    }
+    build_elementwise_dtype(
+        program,
+        DType::INT32,
+        ScalarOp::Identity,
+        alloc::vec![(node, IndexMap::Affine(identity_pattern(rank)))],
+    )
+}
+
 /// `Gather(data, indices, axis)`: [`IndexMap::Computed`] over
 /// [`ScalarOp::Identity`], the same "gather (read-side)" row
 /// `proxima-tensor/src/map.rs`'s doc table names and
@@ -2098,38 +2147,8 @@ fn lower_gather(
         iter_rank,
         axes: base_axes,
     };
-    // `IndexMap::Computed`'s own doc requires an integer `indices` `DType`.
-    // Most producers (a graph input feeding `Gather` directly, or
-    // [`slice_axis_range`]'s own index construction) already tag their
-    // output `Int32` -- reusing `indices.node` directly there keeps it
-    // exempt from `cpu::reject_non_float32`'s scan (only a node reachable
-    // AS a `Computed.indices` reference is exempt, `concat_pair`'s own
-    // doc). Wrapping it in a re-tagging identity UNCONDITIONALLY would
-    // strip that exemption from the ORIGINAL node (now an ordinary
-    // elementwise operand of the wrapper, not itself a `Computed.indices`
-    // reference) -- the miscompile a lift/lower round trip through an
-    // already-`Int32` indices producer exposed. So this only wraps a
-    // producer that is NOT already `Int32` -- [`lower_slice`]'s
-    // constant-data fallback (materialized `Float32` since its consumer is
-    // not knowable there, that function's own doc) is the one case that
-    // needs it.
-    let indices_dtype = program
-        .get(indices.node.0 as usize)
-        .map(proxima_tensor::Op::dtype)
-        .unwrap_or(DType::FLOAT32);
-    let indices_node = if indices_dtype == DType::INT32 {
-        indices.node
-    } else {
-        build_elementwise_dtype(
-            program,
-            DType::INT32,
-            ScalarOp::Identity,
-            alloc::vec![(
-                indices.node,
-                IndexMap::Affine(identity_pattern(indices_rank))
-            )],
-        )
-    };
+    dtype_or_error(program, indices.node, node)?;
+    let indices_node = as_index(program, indices.node, indices_rank);
     let gathered_map = IndexMap::Computed {
         indices: indices_node,
         index_map,
@@ -11084,5 +11103,28 @@ mod tests {
             2,
             "a genuinely new shape grows the cache by exactly one entry"
         );
+    }
+
+    #[test]
+    fn dtype_of_a_missing_node_is_none() {
+        let program: Vec<Op> = Vec::new();
+
+        assert_eq!(dtype_of(&program, NodeId(7)), None);
+    }
+
+    #[test]
+    fn missing_operand_node_error_names_the_node_and_the_op() {
+        let program: Vec<Op> = Vec::new();
+        let node = NodeProto {
+            op_type: "Expand",
+            name: "expand_missing",
+            ..NodeProto::default()
+        };
+
+        let error = dtype_or_error(&program, NodeId(7), &node).expect_err("node 7 is absent");
+
+        let message = error.to_string();
+        assert!(message.contains("expand_missing"), "{message}");
+        assert!(message.contains("operand node 7"), "{message}");
     }
 }
