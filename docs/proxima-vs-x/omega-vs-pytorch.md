@@ -94,7 +94,7 @@ What proxima adds or lacks for this job:
 - Adds: Adam is nine elementwise nodes over `(param, grad, m, v)`, with no optimizer trait (`proxima-autograd/src/optimizer.rs:1-8`).
 - Lacks: an imperative `loss.backward(); opt.step()` pair on live values. You build the programs, then run them.
 
-Microbench: none in the tree yet. A bench must time one training step (forward, backward, Adam update) through proxima's `train_step` and through `tch` (`backward` and an Adam step), same 784-128-10 MLP, batch 32, f32, CPU, one thread. The proxima side exists: `train_step` is timed at `proxima-autograd/benches/train_step_lane.rs:619`. `tools/torch-arm` does not.
+Microbench: none in the tree yet. A bench must time one training step (forward, backward, Adam update) through proxima's `train_step` and through `tch` (`backward` and an Adam step), same 784-128-10 MLP, batch 32, f32, CPU, one thread. The proxima side exists: `train_step` is timed at `proxima-autograd/benches/train_step_lane.rs:620`. `tools/torch-arm` does not.
 
 ### Load a saved model
 
@@ -139,14 +139,14 @@ Microbench: none in the tree yet. A bench must time loading one saved network, f
 
 ## Measured
 
-Every cell below reads `rerun pending`: the rerun fills every cell, and no number from an earlier run is carried here. The one arm is the proxima side of the train-step lane; the bench header still names a Python harness (`proxima-autograd/benches/train_step_lane.rs:6-7`, `proxima-onnx/scripts/torch_reference/train_bench.py`); that path is not in the tree (the directory `proxima-onnx/scripts/` does not exist) and is not the arm to build, which is a `tch` binary, `tools/torch-arm`. The incumbent cell cannot be filled until Gaps' first item is closed. The proxima side runs `train_step` on the `proxima-tensor` CPU evaluator, not an omega GPU path. Workload: MLP 784-128-10, batch 32, Adam, real MNIST (`train_step_lane.rs:148-151`), 20 warm-up and 100 measured steps per sweep (`:154-155`).
+Every cell below reads `rerun pending`: the rerun fills every cell, and no number from an earlier run is carried here. The one arm is the proxima side of the train-step lane; the bench header still names a Python harness (`proxima-autograd/benches/train_step_lane.rs:6-7`, `proxima-onnx/scripts/torch_reference/train_bench.py`); that path is not in the tree (the directory `proxima-onnx/scripts/` does not exist) and is not the arm to build, which is a `tch` binary, `tools/torch-arm`. The incumbent cell cannot be filled until Gaps' first item is closed. The proxima side runs `train_step` on the `proxima-tensor` CPU evaluator, not an omega GPU path. Workload: MLP 784-128-10, batch 32, Adam, real MNIST (`train_step_lane.rs:150-154`), 20 warm-up and 100 measured steps per sweep (`:157-158`).
 
 | workload | numeric | backend | omega | incumbent | ratio (omega/incumbent) | better | date | machine | commit | runs |
 |---|---|---|---|---|---|---|---|---|---|---|
 | parity: per-step loss against PyTorch on the same batches | f32 | cpu | rerun pending | rerun pending | rerun pending | n/a | rerun pending | rerun pending | rerun pending | rerun pending |
-| train step p50, baseline sweep `train_step`, `sweep_baseline` `proxima-autograd/benches/train_step_lane.rs:603` | f32 | cpu | rerun pending | rerun pending | rerun pending | lower | rerun pending | rerun pending | rerun pending | rerun pending |
+| train step p50, baseline sweep `train_step`, `sweep_baseline` `proxima-autograd/benches/train_step_lane.rs:606` | f32 | cpu | rerun pending | rerun pending | rerun pending | lower | rerun pending | rerun pending | rerun pending | rerun pending |
 
-The parity row has no producer on the PyTorch side yet. The bench's own convergence gate (loss must drop over the measured steps) and its arena-versus-baseline bit-identity assert (`assert_arena_bit_identical_to_baseline`, `train_step_lane.rs:721`, called at `:937`) are proxima-internal checks, not agreement with PyTorch. The bench also times a `scratch` arm and an `arena` arm (`sweep_scratch` `:637`, `sweep_arena` `:683`, `report_sweep` `:783`); they are variants of the proxima step with no PyTorch counterpart, so they have no row.
+The parity row has no producer on the PyTorch side yet. The bench's own convergence gate (loss must drop over the measured steps) and its arena-versus-baseline bit-identity assert (`assert_arena_bit_identical_to_baseline`, `train_step_lane.rs:724`, called at `:984`) are proxima-internal checks, not agreement with PyTorch. The bench also times a `scratch` arm and an `arena` arm (`sweep_scratch` `:640`, `sweep_arena` `:686`, `report_sweep` `:786`); they are variants of the proxima step with no PyTorch counterpart, so they have no row.
 
 `omega/benches/train_step_llama.rs` (`omega/Cargo.toml:797-800`) is not a PyTorch arm: it is configured to llama.cpp's finetune defaults (`train_step_llama.rs:1-12`).
 
@@ -160,7 +160,7 @@ cargo bench -p proxima-autograd --bench train_step_lane --features train-step-be
 ```
 
 - `[[bench]] train_step_lane`, `required-features = ["train-step-bench"]`: `proxima-autograd/Cargo.toml:84-87`; the feature is defined at `:40`. The command is the bench's own header, `train_step_lane.rs:26`.
-- The bench reads MNIST idx files from the absolute path in `DATASET_DIR`, `train_step_lane.rs:147`, and clean-skips with a message when it is absent (`:926-929`). A skipped run measured nothing and is not a run.
+- The bench reads MNIST idx files from the absolute path in `DATASET_DIR`, `train_step_lane.rs:147`, and clean-skips with a message when it is absent (`:969-972`). A skipped run measured nothing and is not a run.
 - Run it on a quiet host (`train_step_lane.rs:24`).
 - The accuracy test of the same network, omega side only (no PyTorch run to set beside it): `cargo nextest run -p proxima-autograd -E 'test(real_mnist_mlp_trains_and_classifies_at_reference_accuracy)' --no-capture`, command from `docs/omega/03-train.md:84-85`, test at `proxima-autograd/tests/real_mnist_training.rs:327`.
 - Metal parity tests for a training step are GPU runs: `scripts/guard-run.sh 300 -- cargo val -p proxima-omega --features metal -E 'test(a_training_step_runs_on_metal_at_cpu_parity)'` (command shape from `docs/omega/03-train.md:67-68`). They compare omega's Metal step with omega's CPU step, not with PyTorch.

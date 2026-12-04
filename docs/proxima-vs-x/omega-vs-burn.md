@@ -103,7 +103,7 @@ What proxima adds or lacks for this job:
 - Adds: Adam is a graph over `(param, grad, m, v)`, `proxima-autograd/src/optimizer.rs:1-8`.
 - Training has no head-to-head arm: burn's own MNIST example is a different network from the one omega trains (see the page header).
 
-Microbench: none in the tree yet. A bench must time one training step (forward, backward, Adam update) through proxima's `differentiate` program run by `train_step` and through burn's `Autodiff` backend with an Adam optimizer step, same 784-128-10 MLP, batch 32, f32, CPU. The proxima side exists: `train_step` is timed at `proxima-autograd/benches/train_step_lane.rs:619`. No burn side does.
+Microbench: none in the tree yet. A bench must time one training step (forward, backward, Adam update) through proxima's `differentiate` program run by `train_step` and through burn's `Autodiff` backend with an Adam optimizer step, same 784-128-10 MLP, batch 32, f32, CPU. The proxima side exists: `train_step` is timed at `proxima-autograd/benches/train_step_lane.rs:620`. No burn side does.
 
 ## Measured
 
