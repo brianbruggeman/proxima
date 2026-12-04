@@ -992,3 +992,60 @@ fn flatten_axis_two_of_rank_four_feeds_a_product_over_both_row_axes() -> TestRes
     assert_close!("viewed", actual, [30.0, 70.0, 110.0, 150.0], &[2, 2, 1]);
     Ok(())
 }
+
+fn transpose_perm(input: &'static str, output: &'static str, perm: &[i64]) -> NodeProto<'static> {
+    node(
+        "Transpose",
+        &[input],
+        output,
+        vec![ints_attribute("perm", perm)],
+    )
+}
+
+/// The sce structure at small size: a [2,2,2,2,2] ramp merges its last three
+/// axes to [2,2,8] and transposes to [2,8,2], whose entry [a][j][b] is
+/// 16a+8b+j+1. The column [1,2] contracts b: 3j+19 for a=0 and 3j+67 for
+/// a=1, one value per row of eight, with the merged rows kept as real axes.
+#[test]
+fn transpose_of_a_merge_under_a_kept_prefix_feeds_a_product() -> TestResult {
+    let nodes = vec![
+        node("Reshape", &["x", "target"], "r", vec![]),
+        transpose_perm("r", "t", &[0, 2, 1]),
+        node("MatMul", &["t", "w"], "y", vec![]),
+    ];
+    let parameters = vec![
+        ramp("x", &[2, 2, 2, 2, 2]),
+        int64_tensor("target", &[2, 2, 8]),
+        ramp("w", &[2, 1]),
+    ];
+
+    let actual = run(nodes, parameters)?;
+
+    let expected = [
+        19.0, 22.0, 25.0, 28.0, 31.0, 34.0, 37.0, 40.0, 67.0, 70.0, 73.0, 76.0, 79.0, 82.0, 85.0,
+        88.0,
+    ];
+    assert_close!("viewed", actual, expected, &[2, 2, 2, 2, 1]);
+    Ok(())
+}
+
+/// A [2,2,2,3] ramp merges its last two axes to [2,2,6]; perm [2,0,1] reads
+/// entry [c][a][b] as 12a+6b+c+1, listed by c then a then b, over the real
+/// shape [2,3,2,2] the merged group leads.
+#[test]
+fn rank_three_perm_of_a_merged_value_moves_the_merged_group_first() -> TestResult {
+    let nodes = vec![
+        node("Reshape", &["x", "target"], "r", vec![]),
+        transpose_perm("r", "y", &[2, 0, 1]),
+    ];
+    let parameters = vec![ramp("x", &[2, 2, 2, 3]), int64_tensor("target", &[2, 2, 6])];
+
+    let actual = run(nodes, parameters)?;
+
+    let expected = [
+        1.0, 7.0, 13.0, 19.0, 2.0, 8.0, 14.0, 20.0, 3.0, 9.0, 15.0, 21.0, 4.0, 10.0, 16.0, 22.0,
+        5.0, 11.0, 17.0, 23.0, 6.0, 12.0, 18.0, 24.0,
+    ];
+    assert_close!("viewed", actual, expected, &[2, 3, 2, 2]);
+    Ok(())
+}

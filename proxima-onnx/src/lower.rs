@@ -1308,6 +1308,10 @@ fn physical_axis_pattern(value: &Value, out_shape: &[u64], covered: &[usize]) ->
 /// A merged value's real shape and its run of real axes per logical axis.
 type MergedSource<'a> = (&'a [u64], &'a [usize]);
 
+/// A permuted merged layout: real shape, runs per logical axis, and where each
+/// original real axis now sits.
+type MergedLayout = (Vec<u64>, Vec<usize>, Vec<u16>);
+
 fn merged_source(value: &Value) -> Option<MergedSource<'_>> {
     let (real_shape, groups) = value.flatten_source.as_ref()?;
     Some((real_shape.as_slice(), groups.as_slice()))
@@ -2673,21 +2677,24 @@ fn transpose_perm(node: &NodeProto<'_>, rank: usize) -> Vec<u16> {
     }
 }
 
-/// The swapped real shape of a two-group merged value, and for each real axis
-/// the iteration axis that holds it after the swap.
-fn swapped_groups(real_shape: &[u64], split: usize) -> (Vec<u64>, Vec<u16>) {
-    let rank = real_shape.len();
-    let swapped = [&real_shape[split..], &real_shape[..split]].concat();
-    let mut inverse = alloc::vec![0u16; rank];
-    for (position, source) in (split..rank).chain(0..split).enumerate() {
-        inverse[source] = position as u16;
+/// A merged value's real shape and groups after `perm` reorders its logical
+/// axes, and for each real axis the iteration axis that holds it afterwards.
+fn permuted_groups(real_shape: &[u64], groups: &[usize], perm: &[u16]) -> MergedLayout {
+    let mut inverse = alloc::vec![0u16; real_shape.len()];
+    let mut permuted = Vec::with_capacity(real_shape.len());
+    for &axis in perm {
+        for source in group_range(groups, axis as usize) {
+            inverse[source] = permuted.len() as u16;
+            permuted.push(real_shape[source]);
+        }
     }
-    (swapped, inverse)
+    let runs = perm.iter().map(|&axis| groups[axis as usize]).collect();
+    (permuted, runs, inverse)
 }
 
-/// A two-axis merged value transposed swaps its two real-axis groups, so the
-/// output is again a merged value over the swapped real shape; the identity
-/// perm passes the value through unchanged.
+/// A merged value transposed permutes its real-axis groups with its logical
+/// axes, so the output is again a merged value over the permuted real shape;
+/// the identity perm passes the value through unchanged.
 fn transpose_flattened(
     program: &mut Vec<Op>,
     values: &mut BTreeMap<String, Value>,
@@ -2695,59 +2702,58 @@ fn transpose_flattened(
     input: &Value,
     perm: &[u16],
 ) -> Result<(), LowerError> {
-    if perm == [0, 1] {
-        extra::bind_value(values, node, input.clone());
-        return Ok(());
-    }
-    swap_flattened(program, values, node, input, perm)
-}
-
-fn swap_flattened(
-    program: &mut Vec<Op>,
-    values: &mut BTreeMap<String, Value>,
-    node: &NodeProto<'_>,
-    input: &Value,
-    perm: &[u16],
-) -> Result<(), LowerError> {
-    let (real_shape, groups) = input.flatten_source.clone().unwrap_or_default();
-    require_swap_perm(node, input, perm, &real_shape)?;
-    let split = groups.first().copied().unwrap_or_default();
-    let (swapped, inverse) = swapped_groups(&real_shape, split);
-    let dtype = dtype_or_error(program, input.node, node)?;
-    let read = IndexMap::Affine(projection(real_shape.len() as u16, &inverse));
-    let operands = alloc::vec![(input.node, read)];
-    let id = build_elementwise_dtype(program, dtype, ScalarOp::Identity, operands);
-    let shape = alloc::vec![input.shape[1], input.shape[0]];
-    let flatten_source = Some((swapped, alloc::vec![real_shape.len() - split, split]));
-    let value = swapped_value(id, shape, flatten_source);
+    require_perm(node, input, perm)?;
+    let identity = perm
+        .iter()
+        .enumerate()
+        .all(|(axis, &source)| axis == source as usize);
+    let value = if identity {
+        input.clone()
+    } else {
+        permute_merged(program, node, input, perm)?
+    };
     extra::bind_value(values, node, value);
     Ok(())
 }
 
-fn swapped_value(
-    node: NodeId,
-    shape: Vec<u64>,
-    flatten_source: Option<(Vec<u64>, Vec<usize>)>,
-) -> Value {
-    Value {
-        node,
-        shape,
-        view: None,
-        flatten_source,
-    }
-}
-
-fn require_swap_perm(
+fn permute_merged(
+    program: &mut Vec<Op>,
     node: &NodeProto<'_>,
     input: &Value,
     perm: &[u16],
-    real_shape: &[u64],
-) -> Result<(), LowerError> {
-    if perm == [1, 0] {
+) -> Result<Value, LowerError> {
+    let (real_shape, groups) = merged_source(input)
+        .ok_or_else(|| extra::reject(node, "transpose of an unmerged value".to_string()))?;
+    let (permuted, runs, inverse) = permuted_groups(real_shape, groups, perm);
+    let dtype = dtype_or_error(program, input.node, node)?;
+    let read = IndexMap::Affine(projection(real_shape.len() as u16, &inverse));
+    let operands = alloc::vec![(input.node, read)];
+    let id = build_elementwise_dtype(program, dtype, ScalarOp::Identity, operands);
+    let shape = perm
+        .iter()
+        .map(|&axis| input.shape[axis as usize])
+        .collect();
+    Ok(Value {
+        node: id,
+        shape,
+        view: None,
+        flatten_source: Some((permuted, runs)),
+    })
+}
+
+fn require_perm(node: &NodeProto<'_>, input: &Value, perm: &[u16]) -> Result<(), LowerError> {
+    let rank = input.shape.len();
+    let mut seen = alloc::vec![false; rank];
+    let valid = perm.len() == rank
+        && perm.iter().all(|&axis| {
+            seen.get_mut(axis as usize)
+                .is_some_and(|slot| !core::mem::replace(slot, true))
+        });
+    if valid {
         return Ok(());
     }
     let reason = format!(
-        "perm {perm:?} of a flattened operand of shape {:?} (real shape {real_shape:?}) has no affine read",
+        "perm {perm:?} is not a permutation of the {rank} axes of the merged operand of shape {:?}",
         input.shape
     );
     Err(extra::reject(node, reason))
