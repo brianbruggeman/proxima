@@ -1640,3 +1640,88 @@ fn onnx_lower_extra_lp_pool_rejects_rank_three() {
 
     assert_rejected(&outcome, "LpPool", "rank-4 NCHW");
 }
+
+macro_rules! lrn_input {
+    () => {
+        [1.0, -2.0, 3.0, 0.5, -1.0, 2.0, 4.0, -3.0]
+    };
+}
+
+// four channels of two positions: size 3 sums [c - 1, c + 1] clipped, alpha 0.3, beta 0.5, bias 2
+#[test]
+fn onnx_lower_extra_lrn_size_three_window() {
+    let attribute = vec![
+        float_attribute("alpha", 0.3),
+        float_attribute("beta", 0.5),
+        float_attribute("bias", 2.0),
+        int_attribute("size", 3),
+    ];
+    let (actual, shape) =
+        single_input!("LRN", attribute, &[1, 4, 1, 2], &lrn_input!()).expect("lower LRN");
+
+    assert_close!("LRN", actual, [
+        0.577_350_3,
+        -1.284_322_6,
+        1.703_885_5,
+        0.297_482_1,
+        -0.466_252_4,
+        1.096_817,
+        2.079_501,
+        -1.651_445_6,
+    ]);
+    assert_eq!(shape, vec![1, 4, 1, 2]);
+}
+
+// an even size is asymmetric: size 2 sums [c, c + 1] (floor(1 / 2) = 0 before, ceil(1 / 2) = 1 after)
+#[test]
+fn onnx_lower_extra_lrn_even_size_window_looks_forward() {
+    let attribute = vec![
+        float_attribute("alpha", 0.3),
+        float_attribute("beta", 0.5),
+        float_attribute("bias", 2.0),
+        int_attribute("size", 2),
+    ];
+    let (actual, _) =
+        single_input!("LRN", attribute, &[1, 4, 1, 2], &lrn_input!()).expect("lower LRN");
+
+    assert_close!("LRN", actual, [
+        0.534_522_5,
+        -1.231_498_1,
+        1.603_567_5,
+        0.307_874_5,
+        -0.468_807_2,
+        1.006_309_2,
+        1.906_925_2,
+        -1.639_075,
+    ]);
+}
+
+// node test test_lrn_default: only size is given, so alpha = 1e-4, beta = 0.75, bias = 1
+#[test]
+fn onnx_lower_extra_lrn_defaults_follow_the_spec() {
+    let (actual, _) = single_input!(
+        "LRN",
+        vec![int_attribute("size", 3)],
+        &[1, 4, 1, 2],
+        &lrn_input!()
+    )
+    .expect("lower LRN");
+
+    assert_close!("LRN", actual, [
+        0.999_750_1,
+        -1.999_787_5,
+        2.999_175_3,
+        0.499_896_9,
+        -0.999_350_5,
+        1.999_337_8,
+        3.998_300_8,
+        -2.999_025_4,
+    ]);
+}
+
+#[test]
+fn onnx_lower_extra_lrn_rejects_a_missing_size() {
+    let outcome = single_input!("LRN", Vec::new(), &[1, 4, 1, 2], &lrn_input!());
+
+    assert_rejected(&outcome, "LRN", "requires a size attribute");
+}

@@ -23,6 +23,7 @@ use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 use core::f32::consts::{FRAC_1_SQRT_2, FRAC_2_SQRT_PI};
 
+use proxima_numeric::DType;
 use proxima_tensor::op::ConstantLiteral;
 use proxima_tensor::{
     AxisIndex, Extent, IndexMap, IndexPattern, NodeId, Op, ReduceInit, ScalarOp, append, projection,
@@ -31,8 +32,9 @@ use proxima_tensor::{
 use super::{
     FoldState, LowerError, PoolPlan, Value, WindowSpec, attr_float, attr_int, attr_ints, attr_str,
     bind_output, broadcast_shapes, build_elementwise, build_reduce, constant_scalar,
-    identity_pattern, lookup, operand_pattern, optional_input, plan_pool, resolve_constant_array,
-    scalar_broadcast_pattern, single_term_axis, window_materialize,
+    identity_pattern, lookup, operand_pattern, optional_input, pad_axis, plan_pool,
+    resolve_constant_array, scalar_broadcast_pattern, single_term_axis, window_axis,
+    window_materialize,
 };
 use crate::messages::NodeProto;
 
@@ -1633,5 +1635,127 @@ pub(super) fn lower_lp_pool(
     );
     let norm = root_of(program, total, order, 4);
     bind_output(values, node, 0, norm, plan.out_shape);
+    Ok(())
+}
+
+fn pad_channels(program: &mut Vec<Op>, squares: NodeId, shape: &[u64], size: u64) -> Value {
+    let before = (size - 1) / 2;
+    let image = Value {
+        node: squares,
+        shape: shape.to_vec(),
+        view: None,
+        flatten_source: None,
+    };
+    pad_axis(program, &image, 1, before, size - 1 - before, 0.0)
+}
+
+fn window_ones(program: &mut Vec<Op>, dtype: DType, shape: &[u64], size: u64) -> NodeId {
+    let extents = alloc::vec![Extent::Static(shape[1] as u32), Extent::Static(size as u32)];
+    append(
+        program,
+        Op::Constant {
+            dtype,
+            shape: extents,
+            value: 1.0,
+        },
+    )
+}
+
+fn channel_window_sum(
+    program: &mut Vec<Op>,
+    squares: NodeId,
+    shape: &[u64],
+    size: u64,
+    dtype: DType,
+) -> NodeId {
+    let rank = shape.len() as u16;
+    let padded = pad_channels(program, squares, shape, size);
+    let leading: Vec<u16> = (0..rank).collect();
+    let mut reading = projection(rank + 1, &leading);
+    reading.axes[1] = window_axis(1, rank, 1, 1);
+    let stamp = window_ones(program, dtype, shape, size);
+    let operands = alloc::vec![
+        (padded.node, IndexMap::Affine(reading)),
+        (stamp, IndexMap::Affine(projection(rank + 1, &[1, rank]))),
+    ];
+    let windowed = build_elementwise(program, ScalarOp::Multiply, operands);
+    sum_windows(program, windowed, rank)
+}
+
+fn sum_windows(program: &mut Vec<Op>, windowed: NodeId, rank: u16) -> NodeId {
+    let leading: Vec<u16> = (0..rank).collect();
+    let space = identity_pattern(usize::from(rank) + 1);
+    build_reduce(
+        program,
+        ScalarOp::Add,
+        ReduceInit::Zero,
+        windowed,
+        space,
+        projection(rank + 1, &leading),
+        None,
+    )
+}
+
+fn lrn_size(node: &NodeProto<'_>) -> Result<u64, LowerError> {
+    let size = attr_int(node, "size")
+        .ok_or_else(|| reject(node, "LRN requires a size attribute".to_string()))?;
+    u64::try_from(size)
+        .ok()
+        .filter(|&candidate| candidate >= 1)
+        .ok_or_else(|| {
+            reject(
+                node,
+                alloc::format!("LRN size = {size} is not a positive channel count"),
+            )
+        })
+}
+
+fn lrn_denominator(
+    program: &mut Vec<Op>,
+    sums: NodeId,
+    (alpha, beta, bias): (ConstantLiteral, ConstantLiteral, ConstantLiteral),
+    size: u64,
+    rank: usize,
+) -> NodeId {
+    let scaled = pointwise_constant(program, ScalarOp::Multiply, sums, alpha, rank);
+    let averaged = pointwise_constant(program, ScalarOp::Divide, scaled, size as _, rank);
+    let biased = pointwise_constant(program, ScalarOp::Add, averaged, bias, rank);
+    let logarithm = pointwise(program, ScalarOp::Logarithm, biased, rank);
+    let exponent = pointwise_constant(program, ScalarOp::Multiply, logarithm, beta, rank);
+    pointwise(program, ScalarOp::Exponential, exponent, rank)
+}
+
+/// `LRN(X; size, alpha = 1e-4, beta = 0.75, bias = 1)`: `x / (bias + alpha /
+/// size * square_sum) ^ beta`, `square_sum` over the channel window
+/// `[c - floor((size - 1) / 2), c + ceil((size - 1) / 2)]` clipped to
+/// `[0, C)`. The squares are [`pad_axis`]-padded with zero on the channel
+/// axis (clipping), read through [`window_axis`]'s two-term `c + k` axis
+/// stamped by an all-ones `[C, size]` constant, the same trick
+/// [`super::lower_averagepool`]'s [`window_materialize`] uses, then
+/// `Reduce(+)` over `k`. The power is [`super::lower_pow`]'s general
+/// `exp(beta * ln(s))`; `s` is positive for the spec's non-negative `bias`.
+pub(super) fn lower_lrn(
+    program: &mut Vec<Op>,
+    values: &mut alloc::collections::BTreeMap<String, Value>,
+    node: &NodeProto<'_>,
+) -> Result<(), LowerError> {
+    let input = lookup(values, node, 0)?.clone();
+    let size = lrn_size(node)?;
+    let rank = input.shape.len();
+    if rank < 2 || input.view.is_some() {
+        return Err(reject(
+            node,
+            alloc::format!("LRN needs a rank >= 2 value without an axis view, got rank {rank}"),
+        ));
+    }
+    let alpha = finite_alpha(node, "alpha", 1e-4)?;
+    let beta = finite_alpha(node, "beta", 0.75)?;
+    let bias = finite_alpha(node, "bias", 1.0)?;
+    let squares = squared(program, input.node, rank);
+    let dtype = super::dtype_or_error(program, squares, node)?;
+    let sums = channel_window_sum(program, squares, &input.shape, size, dtype);
+    let denominator = lrn_denominator(program, sums, (alpha, beta, bias), size, rank);
+    let result = pointwise_pair(program, ScalarOp::Divide, input.node, denominator, rank);
+    bind_output(values, node, 0, result, input.shape);
     Ok(())
 }
