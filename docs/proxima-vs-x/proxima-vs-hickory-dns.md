@@ -63,6 +63,8 @@ let server = Listener::builder()
 
 Source: `Listener` (`examples/protocol_fleet.rs:176-182`); `NullHttp` and `free_loopback_addr` are helpers in the same file (`examples/protocol_fleet.rs:28-48`). Run: `cargo run -p proxima-lib --example protocol_fleet --features http1-native,memcached-listener,memcached-client,dns-listener,dns-client,kafka-listener,kafka-client,mqtt-listener,mqtt-client,amqp-listener,amqp-client,sync-wrappers`. That is the `required-features` list of the manifest entry (`./Cargo.toml:1950-1958`). The file's own header run line (`examples/protocol_fleet.rs:16-17`) leaves out `sync-wrappers` (`./Cargo.toml:1957`), and no other feature in that list implies it. The example runs five protocols in turn and exits on the first failure.
 
+Microbench: none in the tree yet. A bench must time, on each side, one UDP query datagram in and the reply bytes out through a listener that runs a handler, proxima's `Listener` and an incumbent DNS server fed the same query; the page cites no incumbent server code.
+
 What proxima adds or lacks for this job:
 
 - Adds: a DNS server at all in the same builder as every other protocol, with both transports on one port from one `.dns(handler)` call.
@@ -124,6 +126,8 @@ let resolver = DnsClientUpstream::new(Arc::new(PrimeDatagramFactory), DnsResolve
 
 Source: `DnsClientUpstream` (`proxima-dns/src/client/pipe.rs:65-69`), a doctest. Run: the same `cargo test -p proxima-dns --features client --doc`.
 
+Microbench: none in the tree yet. A bench must time, on each side, building one A query, sending it to a canned loopback UDP responder, and decoding the reply into addresses, proxima's `Client` `.dns(..)` path and an incumbent resolver against the same responder; the page cites no incumbent resolver code.
+
 What proxima adds or lacks for this job:
 
 - Adds: the same two lines resolve over any protocol's client; only the DSN method changes. The reply is JSON with an `rcode` and a `records` array (`examples/protocol_fleet.rs:190-195`).
@@ -162,7 +166,16 @@ fn workload_count_a_records_proxima(msg: &[u8]) -> usize {
 }
 ```
 
-Source: `workload_count_a_records_proxima` (`proxima-protocols/benches/bench_dns.rs:348-362`). The hickory arm of the same bench is the compiled call site of the incumbent (`proxima-protocols/benches/bench_dns.rs:364-372`). Run: `cargo bench -p proxima-protocols --bench bench_dns --features dns` (`proxima-protocols/Cargo.toml:391-394`). No number is quoted here; the bench's own header calls the comparison "NOT a like-for-like comparison" and a "sizing reference" (`proxima-protocols/benches/bench_dns.rs:25-29`).
+Source: `workload_count_a_records_proxima` (`proxima-protocols/benches/bench_dns.rs:348-362`). The hickory arm of the same bench is the compiled call site of the incumbent (`proxima-protocols/benches/bench_dns.rs:364-372`). Run: `cargo bench -p proxima-protocols --bench bench_dns --features dns` (`proxima-protocols/Cargo.toml:391-394`). The numbers are in the table under this job. The bench's own header calls the comparison "NOT a like-for-like comparison" and a "sizing reference" (`proxima-protocols/benches/bench_dns.rs:25-29`).
+
+Microbench:
+
+| arm (proxima / incumbent) | what both arms time | proxima | incumbent | ratio | date | machine | commit | runs |
+|---|---|---|---|---|---|---|---|---|
+| `dns_workload_count_a/proxima` (`proxima-protocols/benches/bench_dns.rs:391`) / `dns_workload_count_a/hickory` (`proxima-protocols/benches/bench_dns.rs:397`; crate `hickory-proto` 0.26.1; count A records in one response) | decode one response and count its A records; both arms assert the same count before timing; no socket | 95.282 ns | 567.86 ns | 0.17 | 2026-12-04 | i7-9700K 8 cores, Linux 7.3.5-zen1 | 930bb0fcb18 | 100 |
+| `dns_parse_proxima/response_full` (`proxima-protocols/benches/bench_dns.rs:75`) / `dns_parse_hickory/response_full` (`proxima-protocols/benches/bench_dns.rs:280`; crate `hickory-proto` 0.26.1) | decode one full response message to a parsed form; proxima borrows, hickory owns; no socket | 28.497 ns | 187.26 ns | 0.15 | 2026-12-04 | i7-9700K 8 cores, Linux 7.3.5-zen1 | 930bb0fcb18 | 100 |
+
+Both arms see the same bytes in one process and no socket is opened. The hickory arm is `hickory-proto` `Message::from_vec`, the crate the job's incumbent snippet quotes. Both bench groups are marked incumbent-favouring by the bench header (`proxima-protocols/benches/bench_dns.rs:25-34`), so the 0.17 and 0.15 ratios include a scope difference: hickory builds an owned typed message and proxima returns borrowed views.
 
 What proxima adds or lacks for this job:
 
@@ -192,15 +205,15 @@ Absence claims come from `grep -rniE '\bcach|resolv\.conf|root hint|iterative|dn
 
 ## Measured
 
-Fresh-run table. Every value cell reads `rerun pending` until the separate bench-rerun ticket fills it from a run at a known commit, with date, machine and commit hash; no number from an earlier run is carried on this page. Time rows, criterion interval midpoint; lower is better. `B` is `proxima-protocols/benches/bench_dns.rs`.
+Fresh-run table. Every number comes from one run at commit `930bb0fcb18` on `i7-9700K 8 cores, Linux 7.3.5-zen1`, dated in each row; no number from an earlier run is carried on this page. Time rows, criterion interval midpoint; lower is better. `B` is `proxima-protocols/benches/bench_dns.rs`.
 
 The incumbent arm is one of two kinds, named per row. `dns_parse_hickory` and `dns_workload_count_a/hickory` are the crate `hickory-proto` 0.26.1, `Message::from_vec` (`B:274-287`). It builds owned typed records, so the file header marks both groups incumbent-favouring and calls the first a sizing reference, not a like-for-like comparison (`B:25-34`). `dns_parse_parity` is a hand-rolled parser (`mod parity`, `B:96`), not an incumbent. The count-A row asserts both arms return the same count before timing (`B:387-390`).
 
 | arm (proxima / incumbent) | proxima | incumbent | ratio | better | date | machine | commit | runs |
 |---|---|---|---|---|---|---|---|---|
-| `dns_parse_proxima/response_full` (`B:75`) / `dns_parse_parity/response_full` (`B:260`; hand-rolled parser) | rerun pending | rerun pending | rerun pending | lower | rerun pending | rerun pending | rerun pending | rerun pending |
-| `dns_parse_proxima/response_full` (`B:75`) / `dns_parse_hickory/response_full` (`B:280`; crate `hickory-proto` 0.26.1) | rerun pending | rerun pending | rerun pending | lower | rerun pending | rerun pending | rerun pending | rerun pending |
-| `dns_workload_count_a/proxima` (`B:391`) / `dns_workload_count_a/hickory` (`B:397`; crate `hickory-proto` 0.26.1; count A records in one response) | rerun pending | rerun pending | rerun pending | lower | rerun pending | rerun pending | rerun pending | rerun pending |
+| `dns_parse_proxima/response_full` (`B:75`) / `dns_parse_parity/response_full` (`B:260`; hand-rolled parser) | 28.497 ns | 19.228 ns | 1.48 | lower | 2026-12-04 | i7-9700K 8 cores, Linux 7.3.5-zen1 | 930bb0fcb18 | 100 |
+| `dns_parse_proxima/response_full` (`B:75`) / `dns_parse_hickory/response_full` (`B:280`; crate `hickory-proto` 0.26.1) | 28.497 ns | 187.26 ns | 0.15 | lower | 2026-12-04 | i7-9700K 8 cores, Linux 7.3.5-zen1 | 930bb0fcb18 | 100 |
+| `dns_workload_count_a/proxima` (`B:391`) / `dns_workload_count_a/hickory` (`B:397`; crate `hickory-proto` 0.26.1; count A records in one response) | 95.282 ns | 567.86 ns | 0.17 | lower | 2026-12-04 | i7-9700K 8 cores, Linux 7.3.5-zen1 | 930bb0fcb18 | 100 |
 
 3 rows. No row exercises the DoH path (feature `doh`, `proxima-dns/Cargo.toml:68`).
 
