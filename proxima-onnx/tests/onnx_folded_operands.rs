@@ -12,8 +12,9 @@ use proxima_tensor::Op;
 use proxima_tensor::cpu::evaluate_named;
 use proxima_tensor::op::ConstantLiteral;
 
-const TOLERANCE: ConstantLiteral = 1e-5;
-const ALTERATION: ConstantLiteral = 1e-3;
+#[macro_use]
+#[path = "support/compare.rs"]
+mod compare;
 
 type TestResult = Result<(), Box<dyn Error>>;
 
@@ -91,29 +92,6 @@ fn run(
     evaluate(&lowered)
 }
 
-fn max_abs_difference(actual: &[ConstantLiteral], expected: &[ConstantLiteral]) -> ConstantLiteral {
-    assert_eq!(actual.len(), expected.len(), "element counts differ");
-    actual
-        .iter()
-        .zip(expected)
-        .map(|(left, right)| (left - right).abs())
-        .fold(0.0, ConstantLiteral::max)
-}
-
-fn altered(expected: &[ConstantLiteral]) -> Vec<ConstantLiteral> {
-    let mut copy = expected.to_vec();
-    copy[0] += ALTERATION;
-    copy
-}
-
-fn assert_matches_and_control(actual: &[ConstantLiteral], expected: &[ConstantLiteral]) {
-    assert!(
-        max_abs_difference(actual, expected) <= TOLERANCE,
-        "{actual:?} != {expected:?}"
-    );
-    assert!(max_abs_difference(actual, &altered(expected)) > TOLERANCE);
-}
-
 fn image() -> TensorProto<'static> {
     float_tensor("x", &[2, 3], &[1.0, 2.0, 3.0, 4.0, 5.0, 6.0])
 }
@@ -127,7 +105,7 @@ fn shape_output_feeds_cast_as_a_data_operand() -> TestResult {
 
     let actual = run(nodes, vec![image()])?;
 
-    assert_matches_and_control(&actual, &[2.0, 3.0]);
+    assert_close!("folded", actual, [2.0, 3.0]);
     Ok(())
 }
 
@@ -141,7 +119,7 @@ fn shape_output_feeds_div_as_a_data_operand() -> TestResult {
 
     let actual = run(nodes, vec![image(), divisor])?;
 
-    assert_matches_and_control(&actual, &[1.0, 1.5]);
+    assert_close!("folded", actual, [1.0, 1.5]);
     Ok(())
 }
 
@@ -155,7 +133,7 @@ fn shape_output_feeds_gather_as_the_indices() -> TestResult {
 
     let actual = run(nodes, vec![image(), table])?;
 
-    assert_matches_and_control(&actual, &[30.0, 40.0]);
+    assert_close!("folded", actual, [30.0, 40.0]);
     Ok(())
 }
 
@@ -174,7 +152,7 @@ fn constant_array_feeds_add_as_a_data_operand() -> TestResult {
 
     let actual = run(nodes, vec![weights])?;
 
-    assert_matches_and_control(&actual, &[11.0, 22.0, 33.0]);
+    assert_close!("folded", actual, [11.0, 22.0, 33.0]);
     Ok(())
 }
 
@@ -210,7 +188,7 @@ fn two_consumers_of_one_folded_value_share_one_named_leaf() -> TestResult {
         leaves != 2,
         "control: two leaves would mean the second consumer re-materialized"
     );
-    assert_matches_and_control(&evaluate(&lowered)?, &[10.0, 11.0]);
+    assert_close!("folded", evaluate(&lowered)?, [10.0, 11.0]);
     Ok(())
 }
 

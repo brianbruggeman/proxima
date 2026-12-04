@@ -13,8 +13,9 @@ use proxima_onnx::messages::{AttributeProto, GraphProto, NodeProto, TensorProto,
 use proxima_tensor::cpu::evaluate_named;
 use proxima_tensor::op::ConstantLiteral;
 
-const TOLERANCE: ConstantLiteral = 1e-5;
-const ALTERATION: ConstantLiteral = 1e-3;
+#[macro_use]
+#[path = "support/compare.rs"]
+mod compare;
 
 fn float_tensor(
     name: &'static str,
@@ -110,24 +111,6 @@ fn run(graph: &GraphProto<'static>, values: &NamedTensors) -> Outcome<Vec<Consta
     evaluate(&lowered)
 }
 
-fn max_abs_difference(actual: &[ConstantLiteral], expected: &[ConstantLiteral]) -> ConstantLiteral {
-    assert_eq!(actual.len(), expected.len(), "element counts differ");
-    actual
-        .iter()
-        .zip(expected)
-        .map(|(left, right)| (left - right).abs())
-        .fold(0.0, ConstantLiteral::max)
-}
-
-fn assert_matches_and_control(actual: &[ConstantLiteral], expected: &[ConstantLiteral]) {
-    assert!(
-        max_abs_difference(actual, expected) <= TOLERANCE,
-        "{actual:?} != {expected:?}"
-    );
-    let altered: Vec<ConstantLiteral> = expected.iter().map(|value| value + ALTERATION).collect();
-    assert!(max_abs_difference(actual, &altered) > TOLERANCE);
-}
-
 fn six() -> TensorProto<'static> {
     let data = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0];
     let dims = [2, 3];
@@ -145,7 +128,7 @@ fn reshape_shape_as_a_graph_input_reshapes_by_the_pinned_value() -> Outcome {
 
     let actual = run(&graph, &pinned(&[("shp", &[2.0, 3.0, 1.0])]))?;
 
-    assert_matches_and_control(&actual, &[11.0, 12.0, 13.0, 14.0, 15.0, 16.0]);
+    assert_close!("pinned", actual, [11.0, 12.0, 13.0, 14.0, 15.0, 16.0]);
     Ok(())
 }
 
@@ -157,7 +140,7 @@ fn slice_starts_and_ends_as_graph_inputs_cut_by_the_pinned_values() -> Outcome {
 
     let actual = run(&graph, &pinned(&[("starts", &[1.0]), ("ends", &[4.0])]))?;
 
-    assert_matches_and_control(&actual, &[2.0, 3.0, 4.0]);
+    assert_close!("pinned", actual, [2.0, 3.0, 4.0]);
     Ok(())
 }
 
@@ -168,7 +151,7 @@ fn reduce_sum_axes_as_a_graph_input_reduces_over_the_pinned_axis() -> Outcome {
 
     let actual = run(&graph, &pinned(&[("axes", &[1.0])]))?;
 
-    assert_matches_and_control(&actual, &[6.0, 15.0]);
+    assert_close!("pinned", actual, [6.0, 15.0]);
     Ok(())
 }
 

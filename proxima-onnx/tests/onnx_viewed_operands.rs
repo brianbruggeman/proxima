@@ -14,9 +14,9 @@ use proxima_onnx::messages::{
 use proxima_tensor::cpu::evaluate_named;
 use proxima_tensor::op::ConstantLiteral;
 
-const TOLERANCE: ConstantLiteral = 1e-4;
-const ALTERATION: ConstantLiteral = 1e-3;
-
+#[macro_use]
+#[path = "support/compare.rs"]
+mod compare;
 type TestResult = Result<(), Box<dyn Error>>;
 
 fn float_tensor(
@@ -113,35 +113,6 @@ fn evaluate_with(
     Ok((data.to_vec(), shape.to_vec()))
 }
 
-fn max_abs_difference(actual: &[ConstantLiteral], expected: &[ConstantLiteral]) -> ConstantLiteral {
-    assert_eq!(actual.len(), expected.len(), "element counts differ");
-    actual
-        .iter()
-        .zip(expected)
-        .map(|(left, right)| (left - right).abs())
-        .fold(0.0, ConstantLiteral::max)
-}
-
-fn altered(expected: &[ConstantLiteral]) -> Vec<ConstantLiteral> {
-    let mut copy = expected.to_vec();
-    copy[0] += ALTERATION;
-    copy
-}
-
-fn assert_matches_and_control(
-    actual: &(Vec<ConstantLiteral>, Vec<u64>),
-    expected: &[ConstantLiteral],
-    expected_shape: &[u64],
-) {
-    assert_eq!(actual.1, expected_shape, "output shape");
-    assert!(
-        max_abs_difference(&actual.0, expected) <= TOLERANCE,
-        "{:?} != {expected:?}",
-        actual.0
-    );
-    assert!(max_abs_difference(&actual.0, &altered(expected)) > TOLERANCE);
-}
-
 fn columns() -> TensorProto<'static> {
     float_tensor("x", &[2, 3], &[1.0, 2.0, 3.0, 3.0, 6.0, 9.0])
 }
@@ -156,7 +127,7 @@ fn pow_of_a_keepdims_mean_squares_the_means() -> TestResult {
 
     let actual = run(nodes, vec![columns()])?;
 
-    assert_matches_and_control(&actual, &[4.0, 16.0, 36.0], &[3]);
+    assert_close!("viewed", actual, [4.0, 16.0, 36.0], &[3]);
     Ok(())
 }
 
@@ -172,7 +143,7 @@ fn sub_of_two_keepdims_means_subtracts_columnwise() -> TestResult {
 
     let actual = run(nodes, vec![columns()])?;
 
-    assert_matches_and_control(&actual, &[3.0, 16.0, 39.0], &[3]);
+    assert_close!("viewed", actual, [3.0, 16.0, 39.0], &[3]);
     Ok(())
 }
 
@@ -189,7 +160,7 @@ fn variance_chain_matches_hand_computed_columns() -> TestResult {
 
     let actual = run(nodes, vec![columns()])?;
 
-    assert_matches_and_control(&actual, &[1.0, 4.0, 9.0], &[3]);
+    assert_close!("viewed", actual, [1.0, 4.0, 9.0], &[3]);
     Ok(())
 }
 
@@ -200,7 +171,7 @@ fn relu_of_a_keepdims_mean_clamps_the_means() -> TestResult {
 
     let actual = run(nodes, vec![signed])?;
 
-    assert_matches_and_control(&actual, &[2.0, 0.0, 6.0], &[3]);
+    assert_close!("viewed", actual, [2.0, 0.0, 6.0], &[3]);
     Ok(())
 }
 
@@ -220,7 +191,7 @@ fn sub_of_keepdims_means_over_different_axes_keeps_both_views() -> TestResult {
     let mut expected = vec![-10.0; 4];
     expected.extend([0.0; 4]);
     expected.extend([10.0; 4]);
-    assert_matches_and_control(&actual, &expected, &[3, 4]);
+    assert_close!("viewed", actual, expected, &[3, 4]);
     Ok(())
 }
 
@@ -259,7 +230,7 @@ fn expanded_mean_variance_normalization_standardizes_each_channel() -> TestResul
     let expected: Vec<ConstantLiteral> = (0..27)
         .map(|index| ((index % 3) as ConstantLiteral - 1.0) * unit)
         .collect();
-    assert_matches_and_control(&actual, &expected, &[3, 3, 3, 1]);
+    assert_close!("viewed", actual, expected, &[3, 3, 3, 1]);
     Ok(())
 }
 
@@ -286,56 +257,76 @@ fn mean_then(
 #[test]
 fn tanh_of_a_keepdims_mean_reads_through_the_view() -> TestResult {
     let actual = mean_then("Tanh", &["m"], vec![])?;
-    assert_matches_and_control(&actual, &[0.964_027_6, 0.999_329_3, 0.999_987_7], &[3]);
+    assert_close!(
+        "viewed",
+        actual,
+        &[0.964_027_6, 0.999_329_3, 0.999_987_7],
+        &[3]
+    );
     Ok(())
 }
 
 #[test]
 fn sigmoid_of_a_keepdims_mean_squashes_the_means() -> TestResult {
     let actual = mean_then("Sigmoid", &["m"], vec![])?;
-    assert_matches_and_control(&actual, &[0.880_797_1, 0.982_013_8, 0.997_527_4], &[3]);
+    assert_close!(
+        "viewed",
+        actual,
+        &[0.880_797_1, 0.982_013_8, 0.997_527_4],
+        &[3]
+    );
     Ok(())
 }
 
 #[test]
 fn reduce_sum_of_a_keepdims_mean_adds_the_means() -> TestResult {
     let actual = mean_then("ReduceSum", &["m"], vec![ints_attribute("axes", &[1])])?;
-    assert_matches_and_control(&actual, &[12.0], &[1]);
+    assert_close!("viewed", actual, [12.0], &[1]);
     Ok(())
 }
 
 #[test]
 fn reduce_mean_of_a_keepdims_mean_averages_the_means() -> TestResult {
     let actual = mean_then("ReduceMean", &["m"], vec![ints_attribute("axes", &[1])])?;
-    assert_matches_and_control(&actual, &[4.0], &[1]);
+    assert_close!("viewed", actual, [4.0], &[1]);
     Ok(())
 }
 
 #[test]
 fn softmax_of_a_keepdims_mean_normalizes_the_means() -> TestResult {
     let actual = mean_then("Softmax", &["m"], vec![int_attribute("axis", 1)])?;
-    assert_matches_and_control(&actual, &[0.015_876_24, 0.117_310_43, 0.866_813_3], &[1, 3]);
+    assert_close!(
+        "viewed",
+        actual,
+        &[0.015_876_24, 0.117_310_43, 0.866_813_3],
+        &[1, 3]
+    );
     Ok(())
 }
 
 #[test]
 fn log_softmax_of_a_keepdims_mean_normalizes_the_means() -> TestResult {
     let actual = mean_then("LogSoftmax", &["m"], vec![int_attribute("axis", 1)])?;
-    assert_matches_and_control(&actual, &[-4.142_93, -2.142_93, -0.142_93], &[1, 3]);
+    assert_close!(
+        "viewed",
+        actual,
+        &[-4.142_93, -2.142_93, -0.142_93],
+        &[1, 3]
+    );
     Ok(())
 }
 
 #[test]
 fn transpose_of_a_keepdims_mean_swaps_its_axes() -> TestResult {
     let actual = mean_then("Transpose", &["m"], vec![ints_attribute("perm", &[1, 0])])?;
-    assert_matches_and_control(&actual, &[2.0, 4.0, 6.0], &[3, 1]);
+    assert_close!("viewed", actual, [2.0, 4.0, 6.0], &[3, 1]);
     Ok(())
 }
 
 #[test]
 fn concat_of_two_keepdims_means_joins_them() -> TestResult {
     let actual = mean_then("Concat", &["m", "m"], vec![int_attribute("axis", 1)])?;
-    assert_matches_and_control(&actual, &[2.0, 4.0, 6.0, 2.0, 4.0, 6.0], &[1, 6]);
+    assert_close!("viewed", actual, [2.0, 4.0, 6.0, 2.0, 4.0, 6.0], &[1, 6]);
     Ok(())
 }
 
@@ -371,7 +362,7 @@ fn where_of_a_viewed_condition_and_a_viewed_branch_selects_per_cell() -> TestRes
 
     let actual = run(nodes, vec![columns()])?;
 
-    assert_matches_and_control(&actual, &[0.0, 2.0, 2.0, 0.0, 6.0, 6.0], &[2, 3]);
+    assert_close!("viewed", actual, [0.0, 2.0, 2.0, 0.0, 6.0, 6.0], &[2, 3]);
     Ok(())
 }
 
@@ -396,7 +387,12 @@ fn batch_normalization_of_an_unsqueezed_input_normalizes_each_channel() -> TestR
 
     let actual = run(nodes, [vec![image], parameters].concat())?;
 
-    assert_matches_and_control(&actual, &[-1.0, -1.0, -1.0, 1.0, 1.0, 1.0], &[2, 3, 1]);
+    assert_close!(
+        "viewed",
+        actual,
+        &[-1.0, -1.0, -1.0, 1.0, 1.0, 1.0],
+        &[2, 3, 1]
+    );
     Ok(())
 }
 
@@ -409,7 +405,12 @@ fn gather_of_an_unsqueezed_table_reads_the_viewed_data() -> TestResult {
 
     let actual = run(nodes, vec![columns(), int64_tensor("idx", &[1, 0])])?;
 
-    assert_matches_and_control(&actual, &[3.0, 6.0, 9.0, 1.0, 2.0, 3.0], &[1, 2, 3]);
+    assert_close!(
+        "viewed",
+        actual,
+        &[3.0, 6.0, 9.0, 1.0, 2.0, 3.0],
+        &[1, 2, 3]
+    );
     Ok(())
 }
 
@@ -427,7 +428,7 @@ fn slice_of_a_keepdims_mean_keeps_the_sliced_columns() -> TestResult {
 
     let actual = run(nodes, [vec![columns()], bounds].concat())?;
 
-    assert_matches_and_control(&actual, &[4.0, 6.0], &[1, 2]);
+    assert_close!("viewed", actual, [4.0, 6.0], &[1, 2]);
     Ok(())
 }
 
@@ -473,7 +474,7 @@ fn gather_of_unsqueezed_indices_reads_the_viewed_indices() -> TestResult {
 
     let actual = evaluate_with(&lowered, &feeds)?;
 
-    assert_matches_and_control(&actual, &[3.0, 6.0, 9.0, 1.0, 2.0, 3.0], &[2, 3]);
+    assert_close!("viewed", actual, [3.0, 6.0, 9.0, 1.0, 2.0, 3.0], &[2, 3]);
     Ok(())
 }
 
@@ -488,7 +489,7 @@ fn relu_of_a_reshape_that_drops_a_real_unit_axis() -> TestResult {
 
     let actual = run(nodes, vec![row, int64_tensor("target", &[3])])?;
 
-    assert_matches_and_control(&actual, &[1.0, 0.0, 3.0], &[3]);
+    assert_close!("viewed", actual, [1.0, 0.0, 3.0], &[3]);
     Ok(())
 }
 
@@ -512,7 +513,7 @@ fn relu_of_a_flatten_feeds_a_gemm_through_the_merged_read() -> TestResult {
 
     let actual = run(nodes, flatten_gemm_parameters())?;
 
-    assert_matches_and_control(&actual, &[4.0, 10.0, 19.0, 49.0], &[2, 2]);
+    assert_close!("viewed", actual, [4.0, 10.0, 19.0, 49.0], &[2, 2]);
     Ok(())
 }
 
@@ -530,7 +531,7 @@ fn flatten_plus_a_bias_feeds_a_gemm_through_the_merged_read() -> TestResult {
 
     let actual = run(nodes, parameters)?;
 
-    assert_matches_and_control(&actual, &[2.0, 0.0, 16.0, 38.0], &[2, 2]);
+    assert_close!("viewed", actual, [2.0, 0.0, 16.0, 38.0], &[2, 2]);
     Ok(())
 }
 
@@ -553,7 +554,7 @@ fn transpose_of_a_flatten_feeds_a_gemm_through_the_merged_read() -> TestResult {
 
     let actual = run(nodes, parameters)?;
 
-    assert_matches_and_control(&actual, &[-2.0, 12.0], &[1, 2]);
+    assert_close!("viewed", actual, [-2.0, 12.0], &[1, 2]);
     Ok(())
 }
 
@@ -569,7 +570,7 @@ fn product_of_an_unsqueezed_input_sums_each_row() -> TestResult {
 
     let actual = run(nodes, vec![columns(), ones])?;
 
-    assert_matches_and_control(&actual, &[6.0, 18.0], &[1, 2, 1]);
+    assert_close!("viewed", actual, [6.0, 18.0], &[1, 2, 1]);
     Ok(())
 }
 
@@ -589,7 +590,7 @@ fn dense_layer_of_a_keepdims_mean_sums_the_means_plus_bias() -> TestResult {
 
     let actual = run(nodes, parameters)?;
 
-    assert_matches_and_control(&actual, &[13.0], &[1, 1]);
+    assert_close!("viewed", actual, [13.0], &[1, 1]);
     Ok(())
 }
 
@@ -605,7 +606,12 @@ fn convolution_of_an_unsqueezed_input_scales_each_cell() -> TestResult {
 
     let actual = run(nodes, parameters)?;
 
-    assert_matches_and_control(&actual, &[2.0, 4.0, 6.0, 6.0, 12.0, 18.0], &[1, 1, 2, 3]);
+    assert_close!(
+        "viewed",
+        actual,
+        &[2.0, 4.0, 6.0, 6.0, 12.0, 18.0],
+        &[1, 1, 2, 3]
+    );
     Ok(())
 }
 
@@ -625,7 +631,7 @@ fn max_pool_of_an_unsqueezed_input_takes_each_window_maximum() -> TestResult {
 
     let actual = run(nodes, vec![columns()])?;
 
-    assert_matches_and_control(&actual, &[2.0, 3.0, 6.0, 9.0], &[1, 1, 2, 2]);
+    assert_close!("viewed", actual, [2.0, 3.0, 6.0, 9.0], &[1, 1, 2, 2]);
     Ok(())
 }
 
@@ -639,7 +645,7 @@ fn sum_of_two_keepdims_means_adds_columnwise() -> TestResult {
 
     let actual = run(nodes, vec![columns()])?;
 
-    assert_matches_and_control(&actual, &[4.0, 8.0, 12.0], &[3]);
+    assert_close!("viewed", actual, [4.0, 8.0, 12.0], &[3]);
     Ok(())
 }
 
@@ -662,7 +668,7 @@ fn max_of_two_keepdims_means_takes_the_larger_per_cell() -> TestResult {
     let mut expected = vec![60.0, 61.0, 62.0, 63.0];
     expected.extend([60.0, 61.0, 62.0, 63.0]);
     expected.extend([70.0, 71.0, 72.0, 73.0]);
-    assert_matches_and_control(&actual, &expected, &[3, 4]);
+    assert_close!("viewed", actual, expected, &[3, 4]);
     Ok(())
 }
 
@@ -681,7 +687,7 @@ fn prelu_of_a_keepdims_mean_scales_only_the_negative_mean() -> TestResult {
 
     let actual = run(nodes, vec![signed_columns(), slope])?;
 
-    assert_matches_and_control(&actual, &[2.0, -2.0, 6.0], &[3]);
+    assert_close!("viewed", actual, [2.0, -2.0, 6.0], &[3]);
     Ok(())
 }
 
@@ -692,6 +698,6 @@ fn celu_of_a_keepdims_mean_saturates_the_negative_mean() -> TestResult {
 
     let actual = run(nodes, vec![signed_columns()])?;
 
-    assert_matches_and_control(&actual, &[2.0, -0.981_684_4, 6.0], &[3]);
+    assert_close!("viewed", actual, [2.0, -0.981_684_4, 6.0], &[3]);
     Ok(())
 }

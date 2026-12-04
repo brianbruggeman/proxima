@@ -25,17 +25,24 @@ pub fn altered(expected: &[ConstantLiteral]) -> Vec<ConstantLiteral> {
 }
 
 macro_rules! assert_close {
+    ($label:expr, $actual:expr, $expected:expr, $shape:expr) => {{
+        let (values, shape) = $actual;
+
+        assert_eq!(shape, $shape, "{}: output shape", $label);
+        assert_close!($label, values, $expected);
+    }};
     ($label:expr, $actual:expr, $expected:expr) => {{
         let actual = $actual;
         let expected = $expected;
 
         assert!(
-            $crate::compare::max_abs_difference(&actual, &expected) <= $crate::compare::TOLERANCE,
+            $crate::compare::max_abs_difference(&actual, &expected[..])
+                <= $crate::compare::TOLERANCE,
             "{}: {actual:?}",
             $label
         );
         assert!(
-            $crate::compare::max_abs_difference(&actual, &$crate::compare::altered(&expected))
+            $crate::compare::max_abs_difference(&actual, &$crate::compare::altered(&expected[..]))
                 > $crate::compare::TOLERANCE
         );
     }};
