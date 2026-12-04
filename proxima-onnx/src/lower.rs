@@ -776,7 +776,7 @@ fn lower_node(
         "Reciprocal" => lower_unary(program, values, node, ScalarOp::Reciprocal),
         "Identity" => lower_unary(program, values, node, ScalarOp::Identity),
         "Erf" => lower_unary(program, values, node, ScalarOp::Erf),
-        "Max" => lower_binary(program, values, node, ScalarOp::Maximum),
+        "Max" => extra::lower_variadic(program, values, node, ScalarOp::Maximum),
         "Min" => lower_binary(program, values, node, ScalarOp::Minimum),
         "Greater" => lower_binary(program, values, node, ScalarOp::Greater),
         "Equal" => lower_binary(program, values, node, ScalarOp::Equal),
@@ -856,7 +856,7 @@ fn lower_node(
         "ReduceSumSquare" => extra::lower_reduce_sum_square(program, values, fold, node),
         "ReduceLogSum" => extra::lower_reduce_log_sum(program, values, fold, node),
         "ReduceLogSumExp" => extra::lower_reduce_log_sum_exp(program, values, fold, node),
-        "Sum" => extra::lower_sum(program, values, node),
+        "Sum" => extra::lower_variadic(program, values, node, ScalarOp::Add),
         "Mean" => extra::lower_mean(program, values, node),
         "Hardmax" => extra::lower_hardmax(program, values, node),
         "GlobalAveragePool" => extra::lower_global_average_pool(program, values, node),
@@ -1243,51 +1243,83 @@ fn lower_binary(
 ) -> Result<(), LowerError> {
     let lhs = lookup(values, node, 0)?.clone();
     let rhs = lookup(values, node, 1)?.clone();
+    let value = binary_value(program, node, body, &lhs, &rhs)?;
+    if let Some(output_name) = node.output.first() {
+        values.insert((*output_name).to_string(), value);
+    }
+    Ok(())
+}
+/// One numpy-broadcast step of `body` over two operands, the pair
+/// [`lower_binary`] binds and the variadic fold ([`extra::lower_variadic`])
+/// repeats per operand.
+fn binary_value(
+    program: &mut Vec<Op>,
+    node: &NodeProto<'_>,
+    body: ScalarOp,
+    lhs: &Value,
+    rhs: &Value,
+) -> Result<Value, LowerError> {
+    if let Some(value) = scalar_sibling_value(program, body, lhs, rhs) {
+        return Ok(value);
+    }
+    let shape = broadcast_shapes(node, &lhs.shape, &rhs.shape)?;
+    Ok(pair_value(program, body, lhs, rhs, shape))
+}
 
-    // A genuine scalar (rank-0) sibling never contributes real axis data,
-    // so when the OTHER operand carries a `Value::view` with a virtual
-    // (Unsqueeze-inserted) axis and nothing else in this expression pins
-    // it, the ordinary broadcast/`operand_pattern` composition below leaves
-    // that axis unresolved (`shape::infer` names it
-    // `TensorError::UnconstrainedDim`) -- BERT's own extended-attention-mask
-    // `Sub(1, mask)` / `Mul(mask, -10000)` steps are exactly this shape
-    // (the mask does not rejoin a full-rank sibling until the later
-    // `Add(scores, extended_mask)`, where `operand_pattern`'s ordinary path
-    // works exactly like [`lower_batchnorm`]'s channel broadcast). Operating
-    // at the viewed operand's REAL rank and passing its view straight
-    // through (see [`lower_cast`]'s own doc for the same single-operand
-    // constraint) sidesteps the unresolved axis entirely -- a scalar
-    // broadcasts identically regardless of rank, so this is exact, not an
-    // approximation.
+/// `body` over `lhs` and `rhs`, each read through [`operand_pattern`]
+/// against the broadcast `shape`.
+fn pair_value(
+    program: &mut Vec<Op>,
+    body: ScalarOp,
+    lhs: &Value,
+    rhs: &Value,
+    shape: Vec<u64>,
+) -> Value {
+    let operands = alloc::vec![
+        (lhs.node, IndexMap::Affine(operand_pattern(lhs, &shape))),
+        (rhs.node, IndexMap::Affine(operand_pattern(rhs, &shape))),
+    ];
+    let node = build_elementwise(program, body, operands);
+    Value {
+        node,
+        shape,
+        view: None,
+        flatten_source: None,
+    }
+}
+
+/// A genuine scalar (rank-0) sibling never contributes real axis data,
+/// so when the OTHER operand carries a `Value::view` with a virtual
+/// (Unsqueeze-inserted) axis and nothing else in this expression pins
+/// it, the ordinary broadcast/`operand_pattern` composition leaves
+/// that axis unresolved (`shape::infer` names it
+/// `TensorError::UnconstrainedDim`) -- BERT's own extended-attention-mask
+/// `Sub(1, mask)` / `Mul(mask, -10000)` steps are exactly this shape
+/// (the mask does not rejoin a full-rank sibling until the later
+/// `Add(scores, extended_mask)`, where `operand_pattern`'s ordinary path
+/// works exactly like [`lower_batchnorm`]'s channel broadcast). Operating
+/// at the viewed operand's REAL rank and passing its view straight
+/// through (see [`lower_cast`]'s own doc for the same single-operand
+/// constraint) sidesteps the unresolved axis entirely -- a scalar
+/// broadcasts identically regardless of rank, so this is exact, not an
+/// approximation. `None` when neither operand is that scalar-beside-view pair.
+fn scalar_sibling_value(
+    program: &mut Vec<Op>,
+    body: ScalarOp,
+    lhs: &Value,
+    rhs: &Value,
+) -> Option<Value> {
     if rhs.shape.is_empty() && lhs.view.is_some() {
-        let value = lower_binary_scalar_preserving_view(program, body, &lhs, rhs.node, false);
-        if let Some(output_name) = node.output.first() {
-            values.insert((*output_name).to_string(), value);
-        }
-        return Ok(());
+        return Some(lower_binary_scalar_preserving_view(
+            program, body, lhs, rhs.node, false,
+        ));
     }
     if lhs.shape.is_empty() && rhs.view.is_some() {
-        let value = lower_binary_scalar_preserving_view(program, body, &rhs, lhs.node, true);
-        if let Some(output_name) = node.output.first() {
-            values.insert((*output_name).to_string(), value);
-        }
-        return Ok(());
+        return Some(lower_binary_scalar_preserving_view(
+            program, body, rhs, lhs.node, true,
+        ));
     }
-
-    let out_shape = broadcast_shapes(node, &lhs.shape, &rhs.shape)?;
-    let operands = alloc::vec![
-        (
-            lhs.node,
-            IndexMap::Affine(operand_pattern(&lhs, &out_shape))
-        ),
-        (
-            rhs.node,
-            IndexMap::Affine(operand_pattern(&rhs, &out_shape))
-        ),
-    ];
-    let id = build_elementwise(program, body, operands);
-    bind_output(values, node, 0, id, out_shape);
-    Ok(())
+    None
 }
 
 /// The scalar-sibling, view-preserving path [`lower_binary`]'s own doc

@@ -34,7 +34,7 @@ use proxima_tensor::{
 
 use super::{
     FoldState, LowerError, PoolPlan, Value, WindowSpec, attr_float, attr_int, attr_ints, attr_str,
-    bind_output, broadcast_shapes, build_elementwise, build_reduce, constant_scalar,
+    binary_value, bind_output, broadcast_shapes, build_elementwise, build_reduce, constant_scalar,
     identity_pattern, lookup, operand_pattern, optional_input, pad_axis, plan_pool,
     resolve_constant_array, scalar_broadcast_pattern, single_term_axis, window_axis,
     window_materialize,
@@ -1255,62 +1255,43 @@ fn variadic_operands(
         .collect()
 }
 
-/// Left fold of [`ScalarOp::Add`] over the inputs with numpy multidirectional
-/// broadcast: each step reads the running total and the next operand through
-/// [`operand_pattern`] against their broadcast shape, the pair
-/// [`super::lower_binary`] builds. One input is returned as is.
-fn broadcast_sum(
+/// Left fold of `body` over the inputs with numpy multidirectional
+/// broadcast: each step is [`binary_value`], the pair [`super::lower_binary`]
+/// builds, over the running total and the next operand. One input is
+/// returned as is.
+fn broadcast_fold(
     program: &mut Vec<Op>,
     values: &alloc::collections::BTreeMap<String, Value>,
     node: &NodeProto<'_>,
+    body: ScalarOp,
 ) -> Result<Value, LowerError> {
     let mut operands = variadic_operands(values, node)?.into_iter();
     let mut total = operands
         .next()
         .ok_or_else(|| reject(node, "no inputs".to_string()))?;
     for next in operands {
-        if total.view.is_some() || next.view.is_some() {
-            return Err(reject(
-                node,
-                alloc::format!(
-                    "{} of a value carrying a virtual (Unsqueeze-inserted) axis view is not lowered",
-                    node.op_type
-                ),
-            ));
-        }
-        let shape = broadcast_shapes(node, &total.shape, &next.shape)?;
-        let operands = alloc::vec![
-            (
-                total.node,
-                IndexMap::Affine(operand_pattern(&total, &shape))
-            ),
-            (next.node, IndexMap::Affine(operand_pattern(&next, &shape))),
-        ];
-        let id = build_elementwise(program, ScalarOp::Add, operands);
-        total = Value {
-            node: id,
-            shape,
-            view: None,
-            flatten_source: None,
-        };
+        total = binary_value(program, node, body, &total, &next)?;
     }
     Ok(total)
 }
 
-/// `Sum(data_0, ...)`: the variadic elementwise sum with numpy
-/// multidirectional broadcast, a left fold of [`ScalarOp::Add`] by
-/// [`broadcast_sum`].
-pub(super) fn lower_sum(
+/// `Sum`, `Max` and `Min` (data_0, ...): the variadic elementwise op with
+/// numpy multidirectional broadcast, a left fold of `body` ([`ScalarOp::Add`],
+/// [`ScalarOp::Maximum`], [`ScalarOp::Minimum`]) by [`broadcast_fold`]. NaN
+/// propagation for Max and Min is the ScalarOp's own, as in the two-input
+/// [`super::lower_binary`] they replace.
+pub(super) fn lower_variadic(
     program: &mut Vec<Op>,
     values: &mut alloc::collections::BTreeMap<String, Value>,
     node: &NodeProto<'_>,
+    body: ScalarOp,
 ) -> Result<(), LowerError> {
-    let total = broadcast_sum(program, values, node)?;
+    let total = broadcast_fold(program, values, node, body)?;
     bind_value(values, node, total);
     Ok(())
 }
 
-/// `Mean(data_0, ...)`: [`lower_sum`]'s broadcast sum times a rank-0
+/// `Mean(data_0, ...)`: [`lower_variadic`]'s broadcast sum times a rank-0
 /// `1 / n` [`Op::Constant`] (`n` the input count), the multiply
 /// [`super::lower_reduce_mean`] uses for its `1 / N`. One input is returned
 /// as is.
@@ -1319,20 +1300,14 @@ pub(super) fn lower_mean(
     values: &mut alloc::collections::BTreeMap<String, Value>,
     node: &NodeProto<'_>,
 ) -> Result<(), LowerError> {
-    let total = broadcast_sum(program, values, node)?;
+    let total = broadcast_fold(program, values, node, ScalarOp::Add)?;
     if node.input.len() == 1 {
         bind_value(values, node, total);
         return Ok(());
     }
-    let reciprocal_count = 1.0 / node.input.len() as ConstantLiteral;
     let rank = total.shape.len();
-    let mean = pointwise_constant(
-        program,
-        ScalarOp::Multiply,
-        total.node,
-        reciprocal_count,
-        rank,
-    );
+    let scale = 1.0 / node.input.len() as ConstantLiteral;
+    let mean = pointwise_constant(program, ScalarOp::Multiply, total.node, scale, rank);
     bind_output(values, node, 0, mean, total.shape);
     Ok(())
 }
