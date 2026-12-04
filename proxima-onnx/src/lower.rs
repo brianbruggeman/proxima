@@ -2621,8 +2621,106 @@ fn unsqueeze_axes(node: &NodeProto<'_>, fold: &FoldState) -> Result<Vec<i64>, Lo
         .unwrap_or_default())
 }
 
-/// `Constant(value: TensorProto)`: this pass only supports a *uniform*
-/// tensor value (every element equal), which is exactly the shape
+/// The attribute names `Constant` reads its data from; the spec has exactly
+/// one of them per node.
+const CONSTANT_VALUE_ATTRIBUTES: [&str; 8] = [
+    "value",
+    "value_float",
+    "value_floats",
+    "value_int",
+    "value_ints",
+    "value_string",
+    "value_strings",
+    "sparse_value",
+];
+
+fn constant_error(node: &NodeProto<'_>, reason: String) -> LowerError {
+    LowerError::UnsupportedShape {
+        name: node.name.to_string(),
+        op_type: node.op_type.to_string(),
+        reason,
+    }
+}
+
+/// A `Constant` node's shape and element list, from whichever one value
+/// attribute it carries: `value` is the tensor as stored, `value_float` and
+/// `value_int` are rank 0, `value_floats` and `value_ints` rank 1. Integers
+/// become the same element type every other decoded tensor uses
+/// ([`decode_numeric_tensor`]). The string forms and `sparse_value` (the
+/// message is not parsed, see [`crate::messages::AttributeProto`]) are
+/// refused by name.
+fn constant_payload(node: &NodeProto<'_>) -> Result<(Vec<u64>, Vec<ConstantLiteral>), LowerError> {
+    let present: Vec<&AttributeProto<'_>> = node
+        .attribute
+        .iter()
+        .filter(|attribute| CONSTANT_VALUE_ATTRIBUTES.contains(&attribute.name))
+        .collect();
+    let [attribute] = present.as_slice() else {
+        let names: Vec<&str> = present.iter().map(|attribute| attribute.name).collect();
+        return Err(constant_error(
+            node,
+            format!("Constant node must carry exactly one value attribute, found {names:?}"),
+        ));
+    };
+    attribute_payload(node, attribute)
+}
+
+fn attribute_payload(
+    node: &NodeProto<'_>,
+    attribute: &AttributeProto<'_>,
+) -> Result<(Vec<u64>, Vec<ConstantLiteral>), LowerError> {
+    match attribute.name {
+        "value" => tensor_payload(node, attribute),
+        "value_float" => Ok((Vec::new(), alloc::vec![attribute.f])),
+        "value_floats" => Ok((vec_shape(attribute.floats.len()), attribute.floats.clone())),
+        "value_int" => Ok((Vec::new(), alloc::vec![attribute.i as ConstantLiteral])),
+        "value_ints" => Ok(ints_payload(&attribute.ints)),
+        name => Err(refused_attribute(node, name)),
+    }
+}
+
+fn ints_payload(ints: &[i64]) -> (Vec<u64>, Vec<ConstantLiteral>) {
+    let elements = ints.iter().map(|&element| element as ConstantLiteral);
+    (vec_shape(ints.len()), elements.collect())
+}
+
+fn refused_attribute(node: &NodeProto<'_>, name: &str) -> LowerError {
+    let why = if name == "sparse_value" {
+        "SparseTensorProto is not parsed"
+    } else {
+        "string tensors are PROXIMAONNX-33"
+    };
+    constant_error(
+        node,
+        format!("Constant attribute \"{name}\" is not lowered: {why}"),
+    )
+}
+
+fn vec_shape(length: usize) -> Vec<u64> {
+    alloc::vec![length as u64]
+}
+
+fn tensor_payload(
+    node: &NodeProto<'_>,
+    attribute: &AttributeProto<'_>,
+) -> Result<(Vec<u64>, Vec<ConstantLiteral>), LowerError> {
+    let tensor = attribute.t.as_ref().ok_or_else(|| {
+        constant_error(
+            node,
+            "Constant node has no \"value\" tensor attribute".to_string(),
+        )
+    })?;
+    let decoded =
+        decode_numeric_tensor(tensor).map_err(|_| LowerError::UndecodableInitializer {
+            name: node.name.to_string(),
+            data_type: tensor.data_type,
+        })?;
+    Ok((tensor_shape(tensor), decoded))
+}
+
+/// `Constant`: the one value attribute ([`constant_payload`]) is recorded in
+/// the fold state whatever its shape, and bound as a live node only when it
+/// is a *uniform* tensor value (every element equal), which is exactly the shape
 /// [`crate::lift::lift_graph`]'s own `Op::Constant` -> `Constant` node
 /// emission produces -- [`Op::Constant`] itself carries a single scalar
 /// broadcast across its declared shape, never per-element data.
@@ -2632,19 +2730,7 @@ fn lower_constant(
     fold: &mut FoldState,
     node: &NodeProto<'_>,
 ) -> Result<(), LowerError> {
-    let tensor = find_attr(node, "value")
-        .and_then(|attribute| attribute.t.as_ref())
-        .ok_or_else(|| LowerError::UnsupportedShape {
-            name: node.name.to_string(),
-            op_type: node.op_type.to_string(),
-            reason: "Constant node has no \"value\" tensor attribute".to_string(),
-        })?;
-    let shape = tensor_shape(tensor);
-    let decoded =
-        decode_numeric_tensor(tensor).map_err(|_| LowerError::UndecodableInitializer {
-            name: node.name.to_string(),
-            data_type: tensor.data_type,
-        })?;
+    let (shape, decoded) = constant_payload(node)?;
     if let Some(output_name) = node.output.first() {
         // recorded unconditionally, whatever the shape, so a `Slice`
         // starts/ends/axes/steps operand (or a `Gather`/`Unsqueeze` chain
