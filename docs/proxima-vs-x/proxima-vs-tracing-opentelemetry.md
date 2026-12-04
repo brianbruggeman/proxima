@@ -53,7 +53,7 @@ fn load_user(rec: &Recorder, user_id: u64) -> u64 {
 }
 ```
 
-Source: `load_user` (`examples/instrument/main.rs:36-48`). Run: `cargo run --example instrument --features instrument-metrics` (`examples/instrument/main.rs:19`; `required-features` are `macros` and `instrument-metrics`, `./Cargo.toml:1706`).
+Source: `load_user` (`examples/instrument/main.rs:36-48`). Run: `cargo run --example instrument --features instrument-metrics` (`examples/instrument/main.rs:19`; `required-features` are `macros` and `instrument-metrics`, `./Cargo.toml:1713`).
 
 What proxima adds or lacks for this job:
 
@@ -89,7 +89,7 @@ warn!(?err, attempt, "retrying after transient failure");
 error!(reason = "max_retries_exceeded", "job abandoned");
 ```
 
-Source: `trace` (`examples/logs/main.rs:86-90`). Run: `cargo run --example logs` (`examples/logs/main.rs:28`; `required-features` is `macros`, `./Cargo.toml:1590`).
+Source: `trace` (`examples/logs/main.rs:86-90`). Run: `cargo run --example logs` (`examples/logs/main.rs:28`; `required-features` is `macros`, `./Cargo.toml:1597`).
 
 What proxima adds or lacks for this job:
 
@@ -136,7 +136,7 @@ counter!(REQUESTS_TOTAL, 1);
 gauge!(QUEUE_DEPTH, queue_depth_after);
 ```
 
-Source: `REQUESTS_TOTAL` (`examples/metrics/main.rs:13-15`) and `counter` (`examples/metrics/main.rs:21-22`). Run: `cargo run --example metrics` (`examples/metrics/main.rs:8`; `required-features` is `histogram`, `./Cargo.toml:1805`).
+Source: `REQUESTS_TOTAL` (`examples/metrics/main.rs:13-15`) and `counter` (`examples/metrics/main.rs:21-22`). Run: `cargo run --example metrics` (`examples/metrics/main.rs:8`; `required-features` is `histogram`, `./Cargo.toml:1811`).
 
 The static macros only update the local accumulator, which you read back; they do not reach an exporter. `counter!(INSTRUMENT, delta)` expands to `$instrument.add($value, &[])` (`proxima-telemetry/src/metric/mod.rs:37-39`). The forms that mirror into a recorder are `counter!(INSTRUMENT, delta, recorder = rec)` (`proxima-telemetry/src/metric/mod.rs:40-44`) and the recorder-scoped instruments, which `drain()` routes through the exporters:
 
@@ -184,7 +184,7 @@ proxima_telemetry::error!("this always shows, even with RUST_LOG unset (default 
 
 Source: `init_telemetry` (`examples/init_telemetry.rs:15-18`). Run: `RUST_LOG=info cargo run --example init_telemetry` (`examples/init_telemetry.rs:12`). `init_telemetry` and `init_telemetry_with` are re-exported at `src/lib.rs:508`.
 
-With `--features tracing-init`, `tracing::` events from other crates are also bridged into the same recorder, so a dependency that logs through `tracing` shows up next to proxima's own events (`examples/init_telemetry.rs:8-10,20-21`; the feature is `tracing-subscriber` plus `proxima-telemetry/tracing-init`, `./Cargo.toml:562`). That bridge is the closest thing to a `tracing-opentelemetry` layer in this tree: it moves `tracing` events into proxima's recorder, not into an OpenTelemetry SDK.
+With `--features tracing-init`, `tracing::` events from other crates are also bridged into the same recorder, so a dependency that logs through `tracing` shows up next to proxima's own events (`examples/init_telemetry.rs:8-10,20-21`; the feature is `tracing-subscriber` plus `proxima-telemetry/tracing-init`, `./Cargo.toml:563`). That bridge is the closest thing to a `tracing-opentelemetry` layer in this tree: it moves `tracing` events into proxima's recorder, not into an OpenTelemetry SDK.
 
 Microbench:
 
@@ -229,7 +229,7 @@ let recorder = Recorder::builder()
     .expect("recorder starts");
 ```
 
-Source: `console_handle` (`examples/export/main.rs:45-52`), `otlp_pipe` (`examples/export/main.rs:62-64`), `fanned` (`examples/export/main.rs:73`) and `recorder` (`examples/export/main.rs:79-84`). Run: `cargo run --example export --features "otlp-http,tracing-init"` (`required-features` are `otlp-http` and `tracing-init`, `./Cargo.toml:1783`).
+Source: `console_handle` (`examples/export/main.rs:44-51`), `otlp_pipe` (`examples/export/main.rs:61-63`), `fanned` (`examples/export/main.rs:72`) and `recorder` (`examples/export/main.rs:78-83`). Run: `cargo run --example export --features "otlp-http,tracing-init"` (`required-features` are `otlp-http` and `tracing-init`, `./Cargo.toml:1790`).
 
 For a single sink the builders are one-liners on `Exporter`: `stdout()` (`proxima-telemetry/src/export.rs:184`), `stderr()` (`:190`), `std()` for trace/debug/info to stdout and warn/error to stderr (`:197`), `file(path)` (`:203`), `file_rotating(path, max_bytes, max_files)` (`:211`), `writer(w)` (`:220`) and `pipe(handle)` for any custom sink or OTLP client (`:229`). In use:
 
@@ -248,7 +248,7 @@ What proxima adds or lacks for this job:
 
 - Adds: console, file and OTLP are one fan-out, and a per-sink level filter is a pipe in front of the sink (`examples/logs/main.rs:102-109`). A file that rolls by size is `Exporter::file_rotating` (`proxima-telemetry/src/export.rs:211`).
 - Lacks: an OTLP network client inside the telemetry crate. OTLP is encode-only: proto encode plus gRPC and HTTP framing; it never opens a socket, and a real deployment hangs an HTTP client off the codec's downstream slot (`examples/export/main.rs:54-58`). The collector POST needs a client you wire; `proxima::otlp::OtlpClient` is the one the example names.
-- Doc drift: the example's header says `cargo run --example export` runs without features (`examples/export/main.rs:18`), but its `[[example]]` entry requires `otlp-http` and `tracing-init` (`./Cargo.toml:1783`), so the plain command skips the example. Use the command with both features.
+- Header and manifest agree: the example's header run line passes `otlp-http` and `tracing-init` (`examples/export/main.rs:18`), and its `[[example]]` entry requires both (`./Cargo.toml:1790`), so the plain `cargo run --example export` skips the example. Use the command with both features.
 
 Microbench:
 
@@ -340,7 +340,7 @@ From the repo root. Features are each `[[bench]]`'s `required-features` in `prox
 | OTLP grpc encode vs hand-framed prost | `cargo bench -p proxima-telemetry --features otlp-grpc --bench bench_otlp_grpc` (`proxima-telemetry/Cargo.toml:270-273`) |
 | native frame vs OTel proto encode | `cargo bench -p proxima-telemetry --bench bench_native` (`proxima-telemetry/Cargo.toml:275-277`) |
 | e2e: traces, metrics, logs, full stack | `cargo bench -p proxima-telemetry --features histogram --bench bench_e2e_composition` (`proxima-telemetry/Cargo.toml:375-378`); arms `proxima_traces` (`proxima-telemetry/benches/bench_e2e_composition.rs:65`), `opentelemetry_sdk_traces` (`:109`), `proxima_metrics` (`:147`), `prometheus_metrics` (`:175`), `metrics_crate` (`:191`), `proxima_logs` (`:224`), `tracing_logs` (`:254`), `log_crate` (`:289`), `proxima_full` (`:337`), `four_crate_stack_full` (`:430`) |
-| same bench, root copy | `cargo bench --bench bench_e2e_composition --features otlp-http,runtime-prime-full` (root `./Cargo.toml:1525-1528`; arms at `benches/bench_e2e_composition.rs:54-414`) |
+| same bench, root copy | `cargo bench --bench bench_e2e_composition --features otlp-http,runtime-prime-full` (root `./Cargo.toml:1532-1535`; arms at `benches/bench_e2e_composition.rs:54-414`) |
 | recorder, trace, counter, tag, level, log, id, config, request context, terminal sinks, sampling | `cargo bench -p proxima-telemetry --bench <name>` for `bench_recorder` (`proxima-telemetry/Cargo.toml:252-254`), `bench_trace` (`:235-237`), `bench_counter` (`:239-241`), `bench_tag` (`:231-233`), `bench_level` (`:227-229`), `bench_log` (`:248-250`), `bench_id` (`:208-210`), `bench_config` (`:279-281`), `bench_request_context` (`:309-311`), `bench_terminal_sinks` (`:342-344`), `bench_filter_view_pipes` (`:350-352`), `bench_sampler_pre_alloc_gate` (`:362-364`); none declares required features |
 | histogram | `cargo bench -p proxima-telemetry --features histogram --bench bench_histogram` (`proxima-telemetry/Cargo.toml:243-246`) |
 | attribute macro | `cargo bench -p proxima-telemetry --features macros --bench bench_macros` (`proxima-telemetry/Cargo.toml:295-298`) |
