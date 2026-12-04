@@ -5,7 +5,7 @@
 //! `Swish`, and `SwiGLU`, `Selu`, `Softplus`, `Softsign`, `ThresholdedRelu`,
 //! `Shrink`, `PRelu` and `Clip`, and the reductions `ReduceL1`,
 //! `ReduceL2`, `ReduceSumSquare`,
-//! `ReduceLogSum`, `ReduceLogSumExp`. Each is a
+//! `ReduceLogSum`, `ReduceLogSumExp`, and the variadic `Sum`. Each is a
 //! composition of the same closed vocabulary the parent module teaches -- `Elementwise`, `Reduce`,
 //! `Constant` over [`ScalarOp`] bodies and [`IndexMap`] addressing -- so no
 //! new `Op` form or `ScalarOp` is introduced (see [`crate`]'s scope note).
@@ -1230,5 +1230,76 @@ pub(super) fn lower_reduce_log_sum_exp(
     let logarithm = pointwise(program, ScalarOp::Logarithm, total, kept_rank);
     let result = pointwise_pair(program, ScalarOp::Add, logarithm, maximum, kept_rank);
     bind_reduced(values, node, &plan, result);
+    Ok(())
+}
+
+fn variadic_operands(
+    values: &alloc::collections::BTreeMap<String, Value>,
+    node: &NodeProto<'_>,
+) -> Result<Vec<Value>, LowerError> {
+    if node.input.is_empty() {
+        return Err(LowerError::MissingInput {
+            name: node.name.to_string(),
+            op_type: node.op_type.to_string(),
+            index: 0,
+        });
+    }
+    (0..node.input.len())
+        .map(|index| lookup(values, node, index).cloned())
+        .collect()
+}
+
+/// Left fold of [`ScalarOp::Add`] over the inputs with numpy multidirectional
+/// broadcast: each step reads the running total and the next operand through
+/// [`operand_pattern`] against their broadcast shape, the pair
+/// [`super::lower_binary`] builds. One input is returned as is.
+fn broadcast_sum(
+    program: &mut Vec<Op>,
+    values: &alloc::collections::BTreeMap<String, Value>,
+    node: &NodeProto<'_>,
+) -> Result<Value, LowerError> {
+    let mut operands = variadic_operands(values, node)?.into_iter();
+    let mut total = operands
+        .next()
+        .ok_or_else(|| reject(node, "no inputs".to_string()))?;
+    for next in operands {
+        if total.view.is_some() || next.view.is_some() {
+            return Err(reject(
+                node,
+                alloc::format!(
+                    "{} of a value carrying a virtual (Unsqueeze-inserted) axis view is not lowered",
+                    node.op_type
+                ),
+            ));
+        }
+        let shape = broadcast_shapes(node, &total.shape, &next.shape)?;
+        let operands = alloc::vec![
+            (
+                total.node,
+                IndexMap::Affine(operand_pattern(&total, &shape))
+            ),
+            (next.node, IndexMap::Affine(operand_pattern(&next, &shape))),
+        ];
+        let id = build_elementwise(program, ScalarOp::Add, operands);
+        total = Value {
+            node: id,
+            shape,
+            view: None,
+            flatten_source: None,
+        };
+    }
+    Ok(total)
+}
+
+/// `Sum(data_0, ...)`: the variadic elementwise sum with numpy
+/// multidirectional broadcast, a left fold of [`ScalarOp::Add`] by
+/// [`broadcast_sum`].
+pub(super) fn lower_sum(
+    program: &mut Vec<Op>,
+    values: &mut alloc::collections::BTreeMap<String, Value>,
+    node: &NodeProto<'_>,
+) -> Result<(), LowerError> {
+    let total = broadcast_sum(program, values, node)?;
+    bind_value(values, node, total);
     Ok(())
 }

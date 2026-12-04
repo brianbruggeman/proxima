@@ -1197,3 +1197,86 @@ fn onnx_lower_extra_reduce_log_sum_exp_noop_with_empty_axes_is_the_input() {
 
     assert_close!("ReduceLogSumExp", actual, [-2.0, 3.0, -0.5]);
 }
+
+fn variadic(
+    op_type: &'static str,
+    tensors: Vec<TensorProto<'static>>,
+) -> Result<(Vec<ConstantLiteral>, Vec<u64>), LowerError> {
+    let names: Vec<&'static str> = tensors.iter().map(|tensor| tensor.name).collect();
+    run(vec![node(op_type, &names, "y", Vec::new())], tensors)
+}
+
+const VARIADIC_FIRST: [ConstantLiteral; 3] = [3.0, 0.0, 2.0];
+const VARIADIC_SECOND: [ConstantLiteral; 3] = [1.0, 3.0, 4.0];
+const VARIADIC_THIRD: [ConstantLiteral; 3] = [2.0, 6.0, 6.0];
+
+// node test test_sum_example: three inputs of one shape
+#[test]
+fn onnx_lower_extra_sum_of_three_inputs() {
+    let (actual, shape) = variadic(
+        "Sum",
+        vec![
+            float_tensor("a", &[3], &VARIADIC_FIRST),
+            float_tensor("b", &[3], &VARIADIC_SECOND),
+            float_tensor("c", &[3], &VARIADIC_THIRD),
+        ],
+    )
+    .expect("lower Sum");
+
+    assert_close!("Sum", actual, [6.0, 9.0, 12.0]);
+    assert_eq!(shape, vec![3]);
+}
+
+// node test test_sum_two_inputs
+#[test]
+fn onnx_lower_extra_sum_of_two_inputs() {
+    let (actual, _) = variadic(
+        "Sum",
+        vec![
+            float_tensor("a", &[3], &VARIADIC_FIRST),
+            float_tensor("b", &[3], &VARIADIC_SECOND),
+        ],
+    )
+    .expect("lower Sum");
+
+    assert_close!("Sum", actual, [4.0, 3.0, 6.0]);
+}
+
+// node test test_sum_one_input: the input unchanged
+#[test]
+fn onnx_lower_extra_sum_of_one_input_is_the_input() {
+    let (actual, _) =
+        variadic("Sum", vec![float_tensor("a", &[3], &VARIADIC_FIRST)]).expect("lower Sum");
+
+    assert_close!("Sum", actual, VARIADIC_FIRST);
+}
+
+// multidirectional broadcast: [2, 3] + [3] + [2, 1]
+#[test]
+fn onnx_lower_extra_sum_broadcasts_multidirectionally() {
+    let (actual, shape) = variadic(
+        "Sum",
+        vec![
+            float_tensor("a", &[2, 3], &[1.0, 2.0, 3.0, 4.0, 5.0, 6.0]),
+            float_tensor("b", &[3], &[10.0, 20.0, 30.0]),
+            float_tensor("c", &[2, 1], &[100.0, 200.0]),
+        ],
+    )
+    .expect("lower Sum");
+
+    assert_close!("Sum", actual, [111.0, 122.0, 133.0, 214.0, 225.0, 236.0]);
+    assert_eq!(shape, vec![2, 3]);
+}
+
+#[test]
+fn onnx_lower_extra_sum_rejects_shapes_that_do_not_broadcast() {
+    let outcome = variadic(
+        "Sum",
+        vec![
+            float_tensor("a", &[2], &[1.0, 2.0]),
+            float_tensor("b", &[3], &VARIADIC_FIRST),
+        ],
+    );
+
+    assert_rejected(&outcome, "Sum", "broadcast");
+}
