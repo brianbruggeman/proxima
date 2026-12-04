@@ -56,9 +56,9 @@ Where each row's code and feature gate live, all under
 
 | bench | arm | features, `Cargo.toml` line |
 |---|---|---|
-| `prompt_cache_bench` | mode dispatch `examples/prompt_cache_bench.rs:2050-2055`; `run_ttft` `:1211`, `run_shift` `:2031` | `std`, `metal`: `proxima-model-interop/Cargo.toml:624-625` |
-| `prompt_cache_lookup_cost` | `examples/prompt_cache_lookup_cost.rs:14,38`, over `probes::lookup_cost` re-exported at `src/probes.rs:71` | `std`, `test-support`: `proxima-model-interop/Cargo.toml:843-844` |
-| `speculative_bench` | `run_pairs_mode` `examples/speculative_bench.rs:1849`, `run_verify_width_sweep_mode` `:2431`, mode selection `:280-285` | `std`, `metal`: `proxima-model-interop/Cargo.toml:617-618` |
+| `prompt_cache_bench` | mode dispatch `examples/prompt_cache_bench.rs:2050-2055`; `run_ttft` `:1211`, `run_shift` `:2031` | `std`, `metal`: `proxima-model-interop/Cargo.toml:621-622` |
+| `prompt_cache_lookup_cost` | `examples/prompt_cache_lookup_cost.rs:14,38`, over `probes::lookup_cost` re-exported at `src/probes.rs:71` | `std`, `test-support`: `proxima-model-interop/Cargo.toml:840-841` |
+| `speculative_bench` | `run_pairs_mode` `examples/speculative_bench.rs:1849`, `run_verify_width_sweep_mode` `:2431`, mode selection `:280-285` | `std`, `metal`: `proxima-model-interop/Cargo.toml:614-615` |
 
 The only incumbent arm these benches carry is llama.cpp's `llama-server`
 (`speculative_bench.rs:1853-1858`, `prompt_cache_bench.rs:133`); that comparison is
@@ -69,7 +69,7 @@ workload.
 
 ## Run it
 
-Model runs need `std` and `metal` (`proxima-model-interop/Cargo.toml:617-618`,
+Model runs need `std` and `metal` (`proxima-model-interop/Cargo.toml:614-615`,
 `:624-625`) and go through the guard. From the repo root:
 
 ```
@@ -96,7 +96,7 @@ cargo run --release -p proxima-model-interop --features std,test-support \
 line `unmeasured` (`:2727-2730`).
 `prompt_cache_lookup_cost` is not a model run, so it needs no guard; the
 example's own doc comment names `--features std` only, but
-`proxima-model-interop/Cargo.toml:843-844` also requires `test-support`.
+`proxima-model-interop/Cargo.toml:840-841` also requires `test-support`.
 
 ## Gaps
 
