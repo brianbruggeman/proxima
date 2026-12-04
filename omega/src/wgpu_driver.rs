@@ -214,7 +214,7 @@ pub struct WgpuPlan {
     input_buffers: BTreeMap<NodeId, wgpu::Buffer>,
     output_buffers: BTreeMap<NodeId, wgpu::Buffer>,
     buffer_allocations: u64,
-    /// What [`acquire_device`] found this adapter/device pair actually
+    /// What `acquire_device` found this adapter/device pair actually
     /// supports — threaded into every [`emit_wgsl`] call so a `Float16` node
     /// renders through `enable f16;` exactly when the device can run it, and
     /// fails with a named [`EmitError::UnsupportedDType`] otherwise (see
@@ -871,8 +871,8 @@ fn push_packed_row_uniforms(
 }
 
 /// Mirrors `crate::metal::pack_elementwise_uniforms`, narrowed to `i32` (see
-/// `crate::wgsl`'s own doc on why WGSL fields are `i32` rather than `long`)
-/// and with no gather fields (v1 has no gather).
+/// `crate::wgsl`'s own doc on why WGSL fields are `i32` rather than `long`),
+/// with the gather fields appended by `push_gather_uniforms`.
 fn pack_elementwise_uniforms(bound: &BoundOp) -> Vec<u8> {
     let rank_len = bound.extents.len().max(1);
     let extents: Vec<i64> = bound.extents.iter().map(|extent| *extent as i64).collect();
