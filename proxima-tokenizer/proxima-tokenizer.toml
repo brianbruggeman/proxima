@@ -35,13 +35,13 @@ max_repetition = 2000
 # Deepest grammar stack kept. llama.cpp's own constrained output reached stack
 # depth 12 on json, 7 on arithmetic, 5 on chess and 3 on list (max over 3 real
 # prompts each). A deeper stack is dropped, so a smaller value only forbids
-# tokens, never admits one the grammar forbids. json states double with every
-# level (2.00 per level at depths 6 to 12), so each level past 12 doubles the
-# states and table bytes below.
+# tokens, never admits one the grammar forbids. json states grow x4 per two
+# levels (6286, 25166, 100686 at depths 8, 10, 12), so two more levels past 12
+# quadruple the states below and about triple the table bytes.
 max_depth = 12
 # Most automaton states. json at depth 12 interns 100686 states; 131072 (2^17)
-# is the next power of two. Raising it admits deeper json nesting at twice the
-# states per level; lowering it refuses json at depth 12 with `StateCap`.
+# is the next power of two. Raising it admits deeper json nesting at x4 the
+# states per two levels; lowering it refuses json at depth 12 with `StateCap`.
 state_cap = 131072
 # Most table bytes (transition table, class map, row index, mask rows). json at
 # depth 12 takes 192163248 bytes; 268435456 (256 MiB, 2^28) is the next power
