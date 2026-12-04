@@ -22,14 +22,14 @@ mod tests {
     use super::*;
 
     fn home() -> Option<OsString> {
-        Some(OsString::from("/home/proxima"))
+        Some(OsString::from("/srv/proxima"))
     }
 
     #[test]
     fn a_leading_tilde_slash_is_replaced_by_the_home() {
         assert_eq!(
             expand_home("~/.cache/proxima/weights", home()),
-            Some(PathBuf::from("/home/proxima/.cache/proxima/weights"))
+            Some(PathBuf::from("/srv/proxima/.cache/proxima/weights"))
         );
     }
 
