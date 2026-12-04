@@ -107,7 +107,9 @@ impl proxima_primitives::pipe::sans_io::ByteStreamParser for OnnxParser {
     type Error = OnnxError;
 
     fn feed(&mut self, bytes: &[u8]) {
+        let before = self.accumulator.len();
         Self::feed(self, bytes);
+        debug_assert_eq!(self.accumulator.len(), before + bytes.len());
     }
 
     fn poll(
@@ -120,6 +122,8 @@ impl proxima_primitives::pipe::sans_io::ByteStreamParser for OnnxParser {
     }
 
     fn finish(&self) -> Result<(), OnnxError> {
+        let drained = self.cursor == self.accumulator.len();
+        debug_assert_eq!(drained, Self::finish(self).is_ok());
         Self::finish(self)
     }
 }
@@ -127,7 +131,10 @@ impl proxima_primitives::pipe::sans_io::ByteStreamParser for OnnxParser {
 impl OnnxParser {
     #[must_use]
     pub fn new() -> Self {
-        Self::default()
+        let parser = Self::default();
+        debug_assert_eq!(parser.cursor, 0);
+        debug_assert!(parser.accumulator.is_empty());
+        parser
     }
 
     /// Construct a parser using
@@ -148,6 +155,8 @@ impl OnnxParser {
     /// Append bytes fed by the caller. Never blocks, never inspects the
     /// bytes -- parsing happens in [`Self::poll`].
     pub fn feed(&mut self, bytes: &[u8]) {
+        let incoming = bytes.len();
+        self.accumulator.reserve(incoming);
         self.accumulator.extend_from_slice(bytes);
     }
 
@@ -196,32 +205,47 @@ fn try_read_field(
     buf: &[u8],
     max_len_delimited_field: u64,
 ) -> Result<Option<(Field<'_>, usize)>, OnnxError> {
-    let (field_number, wire_type, tag_used) = match decode_tag(buf) {
-        Ok(triple) => triple,
-        Err(WireError::Short) => return Ok(None),
-        Err(source) => return Err(OnnxError::Wire { field: 0, source }),
+    let Some((field_number, wire_type, tag_used)) = read_tag(buf)? else {
+        return Ok(None);
     };
-
-    if wire_type == WireType::Len {
-        match decode_varint(&buf[tag_used..]) {
-            Ok((declared_len, _)) if declared_len > max_len_delimited_field => {
-                return Err(OnnxError::DeclaredLengthTooLarge {
-                    field: field_number,
-                    declared: declared_len,
-                    cap: max_len_delimited_field,
-                });
-            }
-            Ok(_) => {}
-            Err(WireError::Short) => return Ok(None),
-            Err(source) => {
-                return Err(OnnxError::Wire {
-                    field: field_number,
-                    source,
-                });
-            }
-        }
+    if wire_type == WireType::Len
+        && !declared_len_within_cap(buf, field_number, tag_used, max_len_delimited_field)?
+    {
+        return Ok(None);
     }
+    read_payload(buf, field_number)
+}
 
+fn read_tag(buf: &[u8]) -> Result<Option<(u32, WireType, usize)>, OnnxError> {
+    match decode_tag(buf) {
+        Ok(triple) => Ok(Some(triple)),
+        Err(WireError::Short) => Ok(None),
+        Err(source) => Err(OnnxError::Wire { field: 0, source }),
+    }
+}
+
+fn declared_len_within_cap(
+    buf: &[u8],
+    field_number: u32,
+    tag_used: usize,
+    cap: u64,
+) -> Result<bool, OnnxError> {
+    match decode_varint(&buf[tag_used..]) {
+        Ok((declared, _)) if declared > cap => Err(OnnxError::DeclaredLengthTooLarge {
+            field: field_number,
+            declared,
+            cap,
+        }),
+        Ok(_) => Ok(true),
+        Err(WireError::Short) => Ok(false),
+        Err(source) => Err(OnnxError::Wire {
+            field: field_number,
+            source,
+        }),
+    }
+}
+
+fn read_payload(buf: &[u8], field_number: u32) -> Result<Option<(Field<'_>, usize)>, OnnxError> {
     match parse_field(buf) {
         Ok((field, consumed)) => Ok(Some((field, consumed))),
         Err(WireError::Short) => Ok(None),
