@@ -1219,3 +1219,60 @@ fn lp_pool_of_an_unsqueezed_image_sums_each_window() -> TestResult {
     assert_close!("viewed", actual, [12.0, 16.0, 24.0, 28.0], &[1, 1, 2, 2]);
     Ok(())
 }
+
+/// The reshape merges [1,2,2,2] into the rows [1,2,3,4] and [1,2,3,4]; the
+/// softmax copies the merged value and normalizes each row to
+/// e^(k-4) / (e^-3 + e^-2 + e^-1 + 1).
+#[test]
+fn softmax_of_a_reshape_merged_value_normalizes_each_row() -> TestResult {
+    let rows = float_tensor(
+        "x",
+        &[1, 2, 2, 2],
+        &[1.0, 2.0, 3.0, 4.0, 1.0, 2.0, 3.0, 4.0],
+    );
+    let nodes = vec![
+        node("Reshape", &["x", "target"], "r", vec![]),
+        node("Softmax", &["r"], "y", vec![int_attribute("axis", 2)]),
+    ];
+    let parameters = vec![rows, int64_tensor("target", &[1, 2, 4])];
+
+    let actual = run(nodes, parameters)?;
+
+    let row = [0.032_058_6, 0.087_144_3, 0.236_882_8, 0.643_914_3];
+    let expected: Vec<ConstantLiteral> = row.iter().chain(row.iter()).copied().collect();
+    assert_close!("viewed", actual, expected, &[1, 2, 4]);
+    Ok(())
+}
+
+/// The reshape merges [1,2,2,2] into the rows [1,2,3,4] and [5,6,7,8]; the
+/// concat joins each with the plain row [10,20,30,40] and [50,60,70,80].
+#[test]
+fn concat_of_a_reshape_merged_value_and_a_plain_one_joins_each_row() -> TestResult {
+    let other = float_tensor(
+        "other",
+        &[1, 2, 4],
+        &[10.0, 20.0, 30.0, 40.0, 50.0, 60.0, 70.0, 80.0],
+    );
+    let nodes = vec![
+        node("Reshape", &["x", "target"], "r", vec![]),
+        node(
+            "Concat",
+            &["r", "other"],
+            "y",
+            vec![int_attribute("axis", 2)],
+        ),
+    ];
+    let parameters = vec![
+        ramp("x", &[1, 2, 2, 2]),
+        int64_tensor("target", &[1, 2, 4]),
+        other,
+    ];
+
+    let actual = run(nodes, parameters)?;
+
+    let expected = [
+        1.0, 2.0, 3.0, 4.0, 10.0, 20.0, 30.0, 40.0, 5.0, 6.0, 7.0, 8.0, 50.0, 60.0, 70.0, 80.0,
+    ];
+    assert_close!("viewed", actual, expected, &[1, 2, 8]);
+    Ok(())
+}
