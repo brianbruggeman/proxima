@@ -74,6 +74,17 @@ What proxima adds or lacks for this job:
 - Lacks: a blocking iterator over the receiver (`rx.iter()`) and sender-count shutdown on the inbox. The test above polls with `try_recv` and `yield_now`. Cloning a `Producer` past `num_lanes` panics (`prime/src/core/inbox.rs:10-12`), so the producer count is a number you pick at construction.
 - Lacks: MPMC. One `Consumer` round-robins the lanes (`prime/src/core/inbox.rs:5-6`). A multi-consumer flume channel has no counterpart on this page's proxima side.
 
+Microbench:
+
+| arm (proxima / incumbent) | what both arms time | proxima | incumbent | ratio | date | machine | commit | runs |
+|---|---|---|---|---|---|---|---|---|
+| `proxima` (`benches/bench_inbox.rs:131`) / `flume_unbounded` (`benches/bench_inbox.rs:146`) `inbox_spsc_throughput` | one producer thread sends 20,000 items (`ITEMS_PER_TRIAL`, `:39`) to one consumer; proxima side is prime's inbox lane (the `try_send` / `Consumer` code in the job), flume side is `flume::unbounded`, capacity 1024 for the proxima lane. | 256.74 µs | 1.4651 ms | 0.18 | 2026-12-03 | i7-9700K 8 cores, Linux 7.3.5-zen1 | 930bb0fcb18 | 30 |
+| `proxima` (`benches/bench_inbox.rs:131`) / `flume_bounded` (`benches/bench_inbox.rs:163`) `inbox_spsc_throughput` | the same send and receive against `flume::bounded` at capacity 1024 (`CAPACITY`, `:38`). | 256.74 µs | 1.6362 ms | 0.16 | 2026-12-03 | i7-9700K 8 cores, Linux 7.3.5-zen1 | 930bb0fcb18 | 30 |
+| `proxima` (`benches/bench_inbox.rs:131`) / `std_sync_mpsc` (`benches/bench_inbox.rs:180`) `inbox_spsc_throughput`; incumbent is `std::sync::mpsc::sync_channel`, not flume | the same send and receive. | 256.74 µs | 387.78 µs | 0.66 | 2026-12-03 | i7-9700K 8 cores, Linux 7.3.5-zen1 | 930bb0fcb18 | 30 |
+| `proxima` (`benches/bench_inbox.rs:131`) / `tokio_mpsc` (`benches/bench_inbox.rs:197`) `inbox_spsc_throughput`; incumbent is `tokio::sync::mpsc::channel`, not flume | the same send and receive. | 256.74 µs | 2.5844 ms | 0.10 | 2026-12-03 | i7-9700K 8 cores, Linux 7.3.5-zen1 | 930bb0fcb18 | 30 |
+| `proxima` (`benches/bench_inbox.rs:232`) / `flume_bounded` (`benches/bench_inbox.rs:263`) `inbox_mpsc_fanin_{4,8,16,32}`, one value per producer count in that order | 4, 8, 16 and 32 producer threads into one consumer, the multi-thread `try_send` case in the job's first proxima block. | 170.24 µs / 596.71 µs / 698.22 µs / 2.0989 ms | 3.5429 ms / 5.7800 ms / 5.1377 ms / 5.1843 ms | 0.05 / 0.10 / 0.14 / 0.40 | 2026-12-03 | i7-9700K 8 cores, Linux 7.3.5-zen1 | 930bb0fcb18 | 30 |
+| `proxima` (`benches/bench_inbox.rs:232`) / `tokio_mpsc` (`benches/bench_inbox.rs:289`) `inbox_mpsc_fanin_{4,8,16,32}`; incumbent is tokio mpsc, not flume | the same four producer counts. | 170.24 µs / 596.71 µs / 698.22 µs / 2.0989 ms | 3.2461 ms / 3.1491 ms / 3.2146 ms / 3.4950 ms | 0.05 / 0.19 / 0.22 / 0.60 | 2026-12-03 | i7-9700K 8 cores, Linux 7.3.5-zen1 | 930bb0fcb18 | 30 |
+
 ### Bounded channel and a full channel
 
 flume: `bounded(cap)`; `send` blocks when full, `try_send` returns an error.
@@ -120,6 +131,13 @@ What proxima adds or lacks for this job:
 
 - Adds: on the cross-core path a full inbox is a typed refusal the caller must handle; `spawn_on_core` returns `InboxFull` (`proxima-runtime/src/lib.rs:287-293`).
 - Lacks: `send_timeout` and `send_deadline`. The `proxima::sync::mpsc` file lists `send_timeout` as not shimmed and says to compose with `proxima_core::time::timeout` (`proxima-primitives/src/sync/mpsc.rs:29-31`). A capacity of 0 becomes 1 (`proxima-primitives/src/sync/mpsc.rs:164`), so there is no rendezvous channel.
+
+Microbench:
+
+| arm (proxima / incumbent) | what both arms time | proxima | incumbent | ratio | date | machine | commit | runs |
+|---|---|---|---|---|---|---|---|---|
+| `proxima` (`benches/bench_inbox.rs:131`) / `flume_bounded` (`benches/bench_inbox.rs:163`) `inbox_spsc_throughput`; part of the job: the bounded queue's send and receive | 20,000 items through a capacity-1024 bounded queue on each side (prime's inbox lane against `flume::bounded`). The `Full` return itself is not timed on its own. | 256.74 µs | 1.6362 ms | 0.16 | 2026-12-03 | i7-9700K 8 cores, Linux 7.3.5-zen1 | 930bb0fcb18 | 30 |
+| `proxima_sync_mpsc` (`benches/bench_sync_compat.rs:160`) / `tokio` (`benches/bench_sync_compat.rs:135`) `proxima::sync::mpsc` bounded 1p1c; incumbent is tokio mpsc, not flume | 1,024 messages at capacity 32 (`benches/bench_sync_compat.rs:53-54`) through `proxima::sync::mpsc`, the type the second block shows. | rerun running | rerun running | rerun running | rerun running | rerun running | rerun running | rerun running |
 
 ### Async send and receive
 
@@ -171,6 +189,13 @@ What proxima adds or lacks for this job:
 - Adds: `Sender::close` (`proxima-primitives/src/sync/mpsc.rs:133`) hands back a send that was waiting for capacity and lets the receiver drain what was accepted (`mpsc_sender_close_returns_pending_send_and_drains_accepted_values`, `proxima-primitives/src/sync/mpsc.rs:270-290`). flume closes only when every handle is dropped.
 - Lacks: one handle type for sync and async. flume's `Sender` has `send` and `send_async`; here the async `send` takes `&self`, and a thread outside an executor uses `recv_blocking` on the receiver (`proxima-primitives/src/sync/mpsc.rs:153`) and `futures::executor::block_on` for sends. The tokio comparison for the same file is on proxima-vs-tokio.
 
+Microbench:
+
+| arm (proxima / incumbent) | what both arms time | proxima | incumbent | ratio | date | machine | commit | runs |
+|---|---|---|---|---|---|---|---|---|
+| `proxima_sync_mpsc` (`benches/bench_sync_compat.rs:160`) / `tokio` (`benches/bench_sync_compat.rs:135`) `proxima::sync::mpsc` bounded 1p1c; incumbent is tokio mpsc, not flume | async send and receive of 1,024 messages at capacity 32 (`benches/bench_sync_compat.rs:53-54`). | rerun running | rerun running | rerun running | rerun running | rerun running | rerun running | rerun running |
+| `mpsc_proxima_one_chunk` (`benches/bench_sync_tail.rs:104`) / `mpsc_tokio_one_chunk` (`benches/bench_sync_tail.rs:92`) per-chunk send-to-recv latency histogram; incumbent is tokio mpsc, not flume | the latency of one chunk from async send to async recv, tail rather than mean. | rerun running | rerun running | rerun running | rerun running | rerun running | rerun running | rerun running |
+
 ### Wait on several channels at once
 
 flume: `Selector` races two receivers and runs the handler of whichever has a message.
@@ -201,6 +226,8 @@ What proxima adds or lacks for this job:
 
 - Adds: the merge is a pipe (source form, `In = ()`), so it composes with the rest of the algebra instead of being a one-off `select` call (`examples/fan_in/main.rs:7-9`).
 - Lacks: a channel-level blocking `select` that waits on `Receiver`s. The sources are pipes, not `proxima::sync::mpsc::Receiver`s. `grep -rln 'FanIn::new' examples tests proxima-primitives/src` lists the `fan_in` and `gate` examples and four files under `proxima-primitives/src/pipe/`, and `grep -c mpsc` over each of those six files is 0, so no example wires a channel receiver as a source.
+
+Microbench: none in the tree yet. The proxima side is `examples/fan_in/main.rs:30-34`; a bench must time `select` over N ready channels on each side, proxima's fan-in against `flume::Selector` (`flume-0.12.0/examples/select.rs:19-23`), with the same producer count and message count.
 
 ### A fixed-capacity queue
 
@@ -242,6 +269,16 @@ What proxima adds or lacks for this job:
 - Lacks: a ring-buffer mode that overwrites. `grep -c force_push proxima-core/src/ring/mpsc.rs` is 0, so a full `Ring` always refuses the push.
 - Lacks: an unbounded queue. crossbeam `SegQueue` has no `Ring` counterpart; unbounded is `proxima::sync::mpsc::unbounded_channel` (`proxima-primitives/src/sync/mpsc.rs:219`).
 
+Microbench:
+
+| arm (proxima / incumbent) | what both arms time | proxima | incumbent | ratio | date | machine | commit | runs |
+|---|---|---|---|---|---|---|---|---|
+| `proxima_ring_single_producer` (`proxima-core/benches/bench_ring.rs:25`) / `crossbeam_array_queue` (`proxima-core/benches/bench_ring.rs:85`) `c1_ring`, sizes 1,000 and 1,000,000 in that order | single-producer push and pop of that many items through `proxima_core::ring::Ring` against `crossbeam_queue::ArrayQueue` (`:94`). | 15.838 µs / 16.551 ms | 16.640 µs / 17.352 ms | 0.95 | 2026-12-03 | i7-9700K 8 cores, Linux 7.3.5-zen1 | 930bb0fcb18 | 100 |
+| `proxima_drain_to_register` (`proxima-core/benches/bench_ring_decompose.rs:140`) / `crossbeam_hoisted` (`proxima-core/benches/bench_ring_decompose.rs:167`) `ring_decompose`, sizes 4096, 16384, 65536, 262144, 1048576 in that order | the ring's push-and-drain with the consumer's drain into a register, against crossbeam with the hoisted loop; the decomposition of the row above. | 64.612 µs / 259.30 µs / 1.0396 ms / 4.1602 ms / 16.903 ms | 68.920 µs / 276.60 µs / 1.1129 ms / 4.4469 ms / 18.095 ms | 0.94 / 0.94 / 0.93 / 0.94 / 0.93 | 2026-12-03 | i7-9700K 8 cores, Linux 7.3.5-zen1 | 930bb0fcb18 | 100 |
+| `generic_passthrough` (`proxima-primitives/benches/pipe_bounded_batch_parity.rs:81`) / `inline_passthrough` (`proxima-primitives/benches/pipe_bounded_batch_parity.rs:87`) `bounded_parity` passthrough then overflow (`generic_overflow` `:98` against `inline_overflow` `:101`, `force_push`), in that order; incumbent is an inline `ArrayQueue` | `BoundedQueue` against an inline `ArrayQueue` on a passthrough push and an overflow push. Allocations per op are 0 on both sides (`alloc/op: bounded generic=0 inline=0`, the log's `report_alloc_parity` line). | 13.716 ns / 14.171 ns | 14.934 ns / 22.513 ns | 0.92 / 0.63 | 2026-12-03 | i7-9700K 8 cores, Linux 7.3.5-zen1 | 930bb0fcb18 | 100 |
+| `proxima_ring_single_producer` (`proxima-core/benches/bench_ring.rs:25`) / `flume_bounded_single` (`proxima-core/benches/bench_ring.rs:55`) `c1_ring`, sizes 1,000 and 1,000,000; incumbent is `flume::bounded` (`:64`), not the page's `ArrayQueue` | the same single-producer push and pop. | 15.838 µs / 16.551 ms | 19.795 µs / 19.549 ms | 0.80 / 0.85 | 2026-12-03 | i7-9700K 8 cores, Linux 7.3.5-zen1 | 930bb0fcb18 | 100 |
+| `proxima_ring_single_producer` (`proxima-core/benches/bench_ring.rs:25`) / `tokio_mpsc_bounded` (`proxima-core/benches/bench_ring.rs:115`) `c1_ring`, sizes 1,000 and 1,000,000; incumbent is tokio mpsc, not the page's `ArrayQueue` | the same single-producer push and pop. | 15.838 µs / 16.551 ms | 58.805 µs / 59.627 ms | 0.27 / 0.28 | 2026-12-03 | i7-9700K 8 cores, Linux 7.3.5-zen1 | 930bb0fcb18 | 100 |
+
 ## Answer table
 
 | question | proxima | incumbent |
@@ -274,25 +311,25 @@ Outside prime: `proxima-core` takes `crossbeam-queue` under `std` (`proxima-core
 
 ## Measured
 
-Every number here comes from a fresh run. Every value cell below is `rerun pending` until a fresh run at a known commit fills it. Nothing recorded earlier is repeated here, including the comment-only multipliers in `bench_ring.rs`, `replay.rs` and `docs/runtime-prime-nostd/knob-inventory.md`.
+Every number here comes from a fresh run. Value cells are filled from the Linux run at commit 930bb0fcb18 (2026-12-03); cells that read `rerun running` wait for a rerun that has not finished. Nothing recorded earlier is repeated here, including the comment-only multipliers in `bench_ring.rs`, `replay.rs` and `docs/runtime-prime-nostd/knob-inventory.md`.
 
 One row per arm that exists today, each incumbent arm opened and confirmed. Ratio is proxima over incumbent.
 
 | arm | proxima | incumbent | ratio | better | date | machine | commit | runs |
 |---|---|---|---|---|---|---|---|---|
-| inbox SPSC, capacity 1024, 20,000 items (`benches/bench_inbox.rs:38-39`): `proxima` (`:131`) vs `flume_unbounded` (`:146`, `flume::unbounded`, `:150`) | rerun pending | rerun pending | rerun pending | lower time | rerun pending | rerun pending | rerun pending | rerun pending |
-| inbox SPSC: `proxima` vs `flume_bounded` (`benches/bench_inbox.rs:163`, `flume::bounded`, `:167`) | rerun pending | rerun pending | rerun pending | lower time | rerun pending | rerun pending | rerun pending | rerun pending |
-| inbox SPSC: `proxima` vs `std_sync_mpsc` (`benches/bench_inbox.rs:180`, `std::sync::mpsc::sync_channel`, `:184`) | rerun pending | rerun pending | rerun pending | lower time | rerun pending | rerun pending | rerun pending | rerun pending |
-| inbox SPSC: `proxima` vs `tokio_mpsc` (`benches/bench_inbox.rs:197`, `tokio::sync::mpsc::channel`, `:201`) | rerun pending | rerun pending | rerun pending | lower time | rerun pending | rerun pending | rerun pending | rerun pending |
-| inbox fan-in, 4/8/16/32 producers (`benches/bench_inbox.rs:318-332`): `proxima` (`:232`) vs `flume_bounded` (`:263`); one value per producer count | rerun pending | rerun pending | rerun pending | lower time | rerun pending | rerun pending | rerun pending | rerun pending |
-| inbox fan-in, 4/8/16/32 producers: `proxima` vs `tokio_mpsc` (`benches/bench_inbox.rs:289`) | rerun pending | rerun pending | rerun pending | lower time | rerun pending | rerun pending | rerun pending | rerun pending |
-| ring, sizes 1,000 and 1,000,000 (`proxima-core/benches/bench_ring.rs:15`): `proxima_ring_single_producer` (`:25`) vs `flume_bounded_single` (`:55`, `flume::bounded`, `:64`) | rerun pending | rerun pending | rerun pending | lower time | rerun pending | rerun pending | rerun pending | rerun pending |
-| ring: `proxima_ring_single_producer` vs `crossbeam_array_queue` (`proxima-core/benches/bench_ring.rs:85`, `crossbeam_queue::ArrayQueue`, `:94`) | rerun pending | rerun pending | rerun pending | lower time | rerun pending | rerun pending | rerun pending | rerun pending |
-| ring: `proxima_ring_single_producer` vs `tokio_mpsc_bounded` (`proxima-core/benches/bench_ring.rs:115`) | rerun pending | rerun pending | rerun pending | lower time | rerun pending | rerun pending | rerun pending | rerun pending |
-| ring drain to register vs crossbeam hoisted: `proxima_drain_to_register` (`proxima-core/benches/bench_ring_decompose.rs:140`) vs `crossbeam_hoisted` (`:167`) | rerun pending | rerun pending | rerun pending | lower time | rerun pending | rerun pending | rerun pending | rerun pending |
-| `BoundedQueue` vs inline `ArrayQueue`, passthrough: `generic_passthrough` (`proxima-primitives/benches/pipe_bounded_batch_parity.rs:81`) vs `inline_passthrough` (`:87`); overflow: `generic_overflow` (`:98`) vs `inline_overflow` (`:101`, `force_push`); allocation counts per arm from `report_alloc_parity` (`:51`) | rerun pending | rerun pending | rerun pending | lower time; lower allocations | rerun pending | rerun pending | rerun pending | rerun pending |
-| `proxima::sync::mpsc` vs tokio mpsc, bounded 1p1c, capacity 32, 1,024 messages (`benches/bench_sync_compat.rs:53-54`): `proxima_sync_mpsc` (`:160`) vs `tokio` (`:135`, `tokio::sync::mpsc::channel`, `:139`) | rerun pending | rerun pending | rerun pending | lower time | rerun pending | rerun pending | rerun pending | rerun pending |
-| `proxima::sync::mpsc` vs tokio mpsc, per-chunk send-to-recv latency histogram: `mpsc_proxima_one_chunk` (`benches/bench_sync_tail.rs:104`, `:132-141`) vs `mpsc_tokio_one_chunk` (`:92`, `:119-128`); custom `main`, `sweep_mpsc_tail` (`:116`) | rerun pending | rerun pending | rerun pending | lower latency | rerun pending | rerun pending | rerun pending | rerun pending |
+| inbox SPSC, capacity 1024, 20,000 items (`benches/bench_inbox.rs:38-39`): `proxima` (`:131`) vs `flume_unbounded` (`:146`, `flume::unbounded`, `:150`) | 256.74 µs | 1.4651 ms | 0.18 | lower time | 2026-12-03 | i7-9700K 8 cores, Linux 7.3.5-zen1 | 930bb0fcb18 | 30 |
+| inbox SPSC: `proxima` vs `flume_bounded` (`benches/bench_inbox.rs:163`, `flume::bounded`, `:167`) | 256.74 µs | 1.6362 ms | 0.16 | lower time | 2026-12-03 | i7-9700K 8 cores, Linux 7.3.5-zen1 | 930bb0fcb18 | 30 |
+| inbox SPSC: `proxima` vs `std_sync_mpsc` (`benches/bench_inbox.rs:180`, `std::sync::mpsc::sync_channel`, `:184`) | 256.74 µs | 387.78 µs | 0.66 | lower time | 2026-12-03 | i7-9700K 8 cores, Linux 7.3.5-zen1 | 930bb0fcb18 | 30 |
+| inbox SPSC: `proxima` vs `tokio_mpsc` (`benches/bench_inbox.rs:197`, `tokio::sync::mpsc::channel`, `:201`) | 256.74 µs | 2.5844 ms | 0.10 | lower time | 2026-12-03 | i7-9700K 8 cores, Linux 7.3.5-zen1 | 930bb0fcb18 | 30 |
+| inbox fan-in, 4/8/16/32 producers (`benches/bench_inbox.rs:318-332`): `proxima` (`:232`) vs `flume_bounded` (`:263`); one value per producer count | 170.24 µs / 596.71 µs / 698.22 µs / 2.0989 ms | 3.5429 ms / 5.7800 ms / 5.1377 ms / 5.1843 ms | 0.05 / 0.10 / 0.14 / 0.40 | lower time | 2026-12-03 | i7-9700K 8 cores, Linux 7.3.5-zen1 | 930bb0fcb18 | 30 |
+| inbox fan-in, 4/8/16/32 producers: `proxima` vs `tokio_mpsc` (`benches/bench_inbox.rs:289`) | 170.24 µs / 596.71 µs / 698.22 µs / 2.0989 ms | 3.2461 ms / 3.1491 ms / 3.2146 ms / 3.4950 ms | 0.05 / 0.19 / 0.22 / 0.60 | lower time | 2026-12-03 | i7-9700K 8 cores, Linux 7.3.5-zen1 | 930bb0fcb18 | 30 |
+| ring, sizes 1,000 and 1,000,000 (`proxima-core/benches/bench_ring.rs:15`): `proxima_ring_single_producer` (`:25`) vs `flume_bounded_single` (`:55`, `flume::bounded`, `:64`) | 15.838 µs / 16.551 ms | 19.795 µs / 19.549 ms | 0.80 / 0.85 | lower time | 2026-12-03 | i7-9700K 8 cores, Linux 7.3.5-zen1 | 930bb0fcb18 | 100 |
+| ring: `proxima_ring_single_producer` vs `crossbeam_array_queue` (`proxima-core/benches/bench_ring.rs:85`, `crossbeam_queue::ArrayQueue`, `:94`) | 15.838 µs / 16.551 ms | 16.640 µs / 17.352 ms | 0.95 | lower time | 2026-12-03 | i7-9700K 8 cores, Linux 7.3.5-zen1 | 930bb0fcb18 | 100 |
+| ring: `proxima_ring_single_producer` vs `tokio_mpsc_bounded` (`proxima-core/benches/bench_ring.rs:115`) | 15.838 µs / 16.551 ms | 58.805 µs / 59.627 ms | 0.27 / 0.28 | lower time | 2026-12-03 | i7-9700K 8 cores, Linux 7.3.5-zen1 | 930bb0fcb18 | 100 |
+| ring drain to register vs crossbeam hoisted: `proxima_drain_to_register` (`proxima-core/benches/bench_ring_decompose.rs:140`) vs `crossbeam_hoisted` (`:167`) | 64.612 µs / 259.30 µs / 1.0396 ms / 4.1602 ms / 16.903 ms | 68.920 µs / 276.60 µs / 1.1129 ms / 4.4469 ms / 18.095 ms | 0.94 / 0.94 / 0.93 / 0.94 / 0.93 | lower time | 2026-12-03 | i7-9700K 8 cores, Linux 7.3.5-zen1 | 930bb0fcb18 | 100 |
+| `BoundedQueue` vs inline `ArrayQueue`, passthrough: `generic_passthrough` (`proxima-primitives/benches/pipe_bounded_batch_parity.rs:81`) vs `inline_passthrough` (`:87`); overflow: `generic_overflow` (`:98`) vs `inline_overflow` (`:101`, `force_push`); allocation counts per arm from `report_alloc_parity` (`:51`) | 13.716 ns / 14.171 ns | 14.934 ns / 22.513 ns | 0.92 / 0.63 | lower time; lower allocations | 2026-12-03 | i7-9700K 8 cores, Linux 7.3.5-zen1 | 930bb0fcb18 | 100 |
+| `proxima::sync::mpsc` vs tokio mpsc, bounded 1p1c, capacity 32, 1,024 messages (`benches/bench_sync_compat.rs:53-54`): `proxima_sync_mpsc` (`:160`) vs `tokio` (`:135`, `tokio::sync::mpsc::channel`, `:139`) | rerun running | rerun running | rerun running | lower time | rerun running | rerun running | rerun running | rerun running |
+| `proxima::sync::mpsc` vs tokio mpsc, per-chunk send-to-recv latency histogram: `mpsc_proxima_one_chunk` (`benches/bench_sync_tail.rs:104`, `:132-141`) vs `mpsc_tokio_one_chunk` (`:92`, `:119-128`); custom `main`, `sweep_mpsc_tail` (`:116`) | rerun running | rerun running | rerun running | lower latency | rerun running | rerun running | rerun running | rerun running |
 
 The inbox fan-in groups are labelled `design-favors: incumbent` in the bench header (`benches/bench_inbox.rs:10-13`), and the SPSC group `design-favors: prime`, "a win here is expected, not the load-bearing claim" (`:120-125`).
 
