@@ -23,6 +23,8 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
+use proxima_primitives::sync::Notify;
+
 use super::state::ShedReason;
 
 /// Generous default so a listener that never configures a request cap
@@ -51,6 +53,7 @@ struct Inner {
     quiescing: AtomicBool,
     max_in_flight: u64,
     draining: AtomicBool,
+    changed: Notify,
 }
 
 /// Listener-wide request-admission handle. Cheap to `Clone` (one `Arc`
@@ -71,6 +74,7 @@ impl ConnAdmission {
             quiescing: AtomicBool::new(false),
             max_in_flight: u64::try_from(max_in_flight).unwrap_or(DEFAULT_MAX_IN_FLIGHT_REQUESTS),
             draining: AtomicBool::new(false),
+            changed: Notify::new(),
         }))
     }
 
@@ -112,7 +116,10 @@ impl ConnAdmission {
     /// (success or failure alike) or the in-flight count never drains to
     /// zero and shutdown blocks until its timeout.
     pub fn request_release(&self) {
-        self.0.in_flight.fetch_sub(1, Ordering::AcqRel);
+        let previous = self.0.in_flight.fetch_sub(1, Ordering::AcqRel);
+        if previous == 1 && self.0.draining.load(Ordering::Acquire) {
+            self.0.changed.notify_waiters();
+        }
     }
 
     /// Begin the courtesy quiesce window: new requests are shed
@@ -127,6 +134,7 @@ impl ConnAdmission {
     /// priority in [`Self::request_admit`] regardless of call order.
     pub fn begin_drain(&self) {
         self.0.draining.store(true, Ordering::Release);
+        self.0.changed.notify_waiters();
     }
 
     /// Current count of admitted-but-not-yet-released requests. Polled by
@@ -135,6 +143,40 @@ impl ConnAdmission {
     #[must_use]
     pub fn in_flight(&self) -> u64 {
         self.0.in_flight.load(Ordering::Acquire)
+    }
+
+    /// Resolves once [`Self::begin_drain`] has run (immediately if it already
+    /// has). Connection tasks race this against their idle read so an idle
+    /// keep-alive connection closes when drain begins instead of waiting out
+    /// the drain timeout — hyper's `graceful_shutdown` semantics.
+    pub async fn drain_signalled(&self) {
+        self.wait_until(|inner| inner.draining.load(Ordering::Acquire))
+            .await;
+    }
+
+    /// Resolves once no admitted request is in flight (immediately if none
+    /// is). Woken by the release that brings the count to zero while
+    /// draining, so the drain wait never polls.
+    pub async fn requests_idle(&self) {
+        self.wait_until(|inner| inner.in_flight.load(Ordering::Acquire) == 0)
+            .await;
+    }
+
+    // register the listener BEFORE the re-check so a notify between the
+    // check and the park cannot be lost (`Notified::enable` exists for this).
+    async fn wait_until(&self, done: impl Fn(&Inner) -> bool) {
+        loop {
+            if done(&self.0) {
+                return;
+            }
+            let notified = self.0.changed.notified();
+            futures::pin_mut!(notified);
+            notified.as_mut().enable();
+            if done(&self.0) {
+                return;
+            }
+            notified.await;
+        }
     }
 
     #[must_use]

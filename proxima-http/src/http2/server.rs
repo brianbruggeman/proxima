@@ -115,6 +115,8 @@ enum SelectOutcome {
     /// [`drain_request_body`]) — nothing to act on, the drain future is
     /// already gone from `body_drains` once `FuturesUnordered` yields it.
     BodyDrained,
+    /// The listener began draining: send GOAWAY and wind the connection down.
+    Drain,
 }
 
 /// Drive a native HTTP/2 connection to completion. Each accepted
@@ -170,6 +172,11 @@ where
     let mut body_drains: FuturesUnordered<BodyDrainFuture> = FuturesUnordered::new();
     let mut read_buf = vec![0u8; 16_384];
     let mut peer_closed = false;
+    // RFC 9113 §6.8 graceful shutdown: once drain begins send GOAWAY(NO_ERROR)
+    // and finish only the streams already open (hyper `graceful_shutdown`).
+    let mut goaway_sent = false;
+    let drain_signalled = admission.drain_signalled().fuse();
+    futures::pin_mut!(drain_signalled);
 
     loop {
         // Step 1: flush any queued output.
@@ -182,7 +189,7 @@ where
         }
 
         // Step 2: termination check.
-        if peer_closed
+        if (peer_closed || goaway_sent)
             && handlers.is_empty()
             && body_senders.is_empty()
             && chunk_pulls.is_empty()
@@ -202,6 +209,9 @@ where
                 && let Poll::Ready(result) = Pin::new(&mut socket).poll_read(cx, &mut read_buf)
             {
                 return Poll::Ready(SelectOutcome::Read(result));
+            }
+            if !goaway_sent && let Poll::Ready(()) = drain_signalled.as_mut().poll(cx) {
+                return Poll::Ready(SelectOutcome::Drain);
             }
             if !handlers.is_empty()
                 && let Poll::Ready(Some(item)) = handlers.poll_next_unpin(cx)
@@ -255,6 +265,10 @@ where
                 )?;
             }
             SelectOutcome::BodyDrained => {}
+            SelectOutcome::Drain => {
+                goaway_sent = true;
+                connection.send_goaway(0, Bytes::new());
+            }
         }
 
         // Drain everything else that's ready RIGHT NOW. Batches frames

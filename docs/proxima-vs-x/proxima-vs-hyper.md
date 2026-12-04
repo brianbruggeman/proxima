@@ -215,7 +215,7 @@ One row per question. "upstream docs, not verified here" means the incumbent cel
 | question | proxima | hyper 1.11.0 |
 |---|---|---|
 | what is the h1 server entry point | `serve_connection` (`proxima-http/src/http1/serve.rs:202`) and `serve_h1_connection` (`:143`); generic over `futures::io::AsyncRead + AsyncWrite` (`:26,212`) | `hyper::server::conn::http1` (`hyper-1.11.0/src/server/conn/mod.rs:18`; used at `benches/http/h1_vs_hyper.rs:29`); needs an io adapter, `TokioIo` (`:31`) |
-| what is the h2 server entry point | `serve_h2_connection` (`proxima-http/src/http2/server.rs:124`), one task per connection (`:18-20`) | `hyper::server::conn::http2` (`hyper-1.11.0/src/server/conn/mod.rs:20`; used at `benches/http/h2_vs_hyper.rs:30,125`) |
+| what is the h2 server entry point | `serve_h2_connection` (`proxima-http/src/http2/server.rs:126`), one task per connection (`:18-20`) | `hyper::server::conn::http2` (`hyper-1.11.0/src/server/conn/mod.rs:20`; used at `benches/http/h2_vs_hyper.rs:30,125`) |
 | what parses h1 | `httparse` via the `http1_codec` feature (`proxima-protocols/Cargo.toml:225`) | `httparse` behind hyper's feature `http1` (`hyper-1.11.0/Cargo.toml:87-93`) |
 | what does h2 framing and HPACK | in-tree `http2_codec` (`proxima-protocols/src/http2_codec/`) and `hpack`, enabled by `http2-native` (`proxima-http/Cargo.toml:168`) | `h2` crate behind hyper's feature `http2` (`hyper-1.11.0/Cargo.toml:94-99`); `h2` 0.4.15 at `./Cargo.lock:2056-2057` |
 | does it need tokio | not for `http1-native` and `http2-native` (`proxima-http/src/http2/server.rs:8-16`). `proxima-http`'s own `http2` feature does pull tokio (`proxima-http/Cargo.toml:169`); the root crate's `http2` feature maps to `http2-native` only (`./Cargo.toml:620`) | no runtime in core; the caller supplies one through `hyper::rt` (`hyper-1.11.0/src/rt/`) |
@@ -352,4 +352,4 @@ Benches or arms that do not exist yet, and what would close each.
 | h2 loop | one task per connection; a hand-rolled biased poll replaces `tokio::select!` (`proxima-http/src/http2/server.rs:18-29,108-110`) | connection task inside `h2`; internals: upstream docs, not verified here |
 | h1 request path | `Connection` state machine, zero-copy parse into the connection buffer, per-connection bump arena (`proxima-http/src/http1/serve.rs:195-198`) | internals: upstream docs, not verified here |
 | runtime | chosen by the caller; prime is the default build, tokio is opt-in (`./Cargo.toml:532-544`) | chosen by the caller through `hyper::rt` |
-| dispatch | each h2 stream is one `Pipe::call` (`proxima-http/src/http2/server.rs:120-122`) | upstream docs, not verified here |
+| dispatch | each h2 stream is one `Pipe::call` (`proxima-http/src/http2/server.rs:122-124`) | upstream docs, not verified here |

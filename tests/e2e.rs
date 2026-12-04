@@ -75,6 +75,8 @@ mod run_until_signal_ready;
 mod runtime_conformance;
 #[path = "e2e/server_fluent.rs"]
 mod server_fluent;
+#[path = "e2e/graceful_drain_keepalive.rs"]
+mod graceful_drain_keepalive;
 #[path = "e2e/shutdown_barrier.rs"]
 mod shutdown_barrier;
 #[path = "e2e/wire_back_compat.rs"]

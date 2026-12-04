@@ -1,7 +1,7 @@
 # proxima vs pingora
 
 Counterpart: the same native h1 and h2 stack as proxima-vs-hyper
-(`proxima-http/src/http2/server.rs:124`, `proxima-http/src/http1/serve.rs:202`),
+(`proxima-http/src/http2/server.rs:126`, `proxima-http/src/http1/serve.rs:202`),
 used as an h2 edge and reverse proxy. Incumbent: pingora-core 0.8.1
 (`./Cargo.lock:3722-3723`), read from
 `<cargo registry src>/index.crates.io-1949cf8c6b5b557f/pingora-core-0.8.1/`
@@ -157,7 +157,7 @@ One row per question. "upstream docs, not verified here" means the incumbent cel
 
 | question | proxima | pingora-core 0.8.1 |
 |---|---|---|
-| what is the h2 server session | `serve_h2_connection`, one `Pipe::call` per stream (`proxima-http/src/http2/server.rs:120-124`) | `http::v2::server::handshake` (`pingora-core-0.8.1/src/protocols/http/v2/server.rs:65`) and `HttpSession` (`:104`) |
+| what is the h2 server session | `serve_h2_connection`, one `Pipe::call` per stream (`proxima-http/src/http2/server.rs:122-126`) | `http::v2::server::handshake` (`pingora-core-0.8.1/src/protocols/http/v2/server.rs:65`) and `HttpSession` (`:104`) |
 | what is the h2 client | `H2ClientUpstream` (`proxima-http/src/http2/client.rs:119`) | `Http2Session` (`pingora-core-0.8.1/src/protocols/http/v2/client.rs:40`) |
 | what implements h2 | in-tree `http2_codec` and `hpack`, enabled by `http2-native` (`proxima-http/Cargo.toml:168`) | not read here; whether it wraps the `h2` crate: upstream docs, not verified here |
 | is there a reverse proxy | a pipe that hands the request to `proxima::Client` (`examples/proxy/main.rs:1-5,100`); example only | separate crate `pingora-proxy` (`pingora-core-0.8.1/src/lib.rs:33-35`); not in the registry here, not verified |

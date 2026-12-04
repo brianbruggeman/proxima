@@ -718,6 +718,12 @@ impl Connection {
         self.state = State::Closed;
     }
 
+    /// Force the current request's connection to close once its response
+    /// ends (graceful drain): `keep_alive` reports false from here on.
+    pub fn close_after_response(&mut self) {
+        self.request_keep_alive = false;
+    }
+
     /// Drive the state machine and return a typed outcome. Each
     /// non-trivial variant carries a typed handle that gates access
     /// to state-specific accessors at compile time — the listener

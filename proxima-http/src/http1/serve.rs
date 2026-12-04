@@ -225,6 +225,10 @@ where
     // this connection — cleared between writes; never reallocated
     // once big enough for the largest response head + chunk.
     let mut out = Vec::with_capacity(8 * 1024);
+    // one drain waiter per connection, registered on its first idle poll
+    // (hyper `graceful_shutdown`: close when idle between requests).
+    let drain_signalled = admission.drain_signalled().fuse();
+    futures::pin_mut!(drain_signalled);
 
     loop {
         // Drain everything we can from the current buffered bytes
@@ -244,7 +248,16 @@ where
         match outcome {
             Advanced::Close => return Ok(()),
             Advanced::NeedInput => {
-                let read = reader.read(&mut read_buf).await.map_err(|err| {
+                let idle = connection.buffered_bytes() == 0;
+                let read_result = if idle {
+                    futures::select_biased! {
+                        () = drain_signalled => return Ok(()),
+                        read = reader.read(&mut read_buf).fuse() => read,
+                    }
+                } else {
+                    reader.read(&mut read_buf).await
+                };
+                let read = read_result.map_err(|err| {
                     ProximaError::Io(std::io::Error::other(format!("http read: {err}")))
                 })?;
                 if read == 0 {
@@ -578,6 +591,7 @@ where
                     response,
                     trace_id.as_deref(),
                     "buffered",
+                    &admission,
                 )
                 .await?
             }
@@ -697,13 +711,14 @@ async fn finish_streaming_response<W>(
     trace_id: Option<&[u8]>,
     route: &'static str,
     response_result: Result<Response<Bytes>, ProximaError>,
+    admission: &ConnAdmission,
 ) -> Result<StreamingOutcome, ProximaError>
 where
     W: AsyncWrite + Unpin,
 {
     let upgrade_after_write = match response_result {
         Ok(response) => {
-            write_response(writer, out, connection, response, trace_id, route).await?
+            write_response(writer, out, connection, response, trace_id, route, admission).await?
         }
         Err(error) => {
             error!(?error, "streaming request handling failed");
@@ -1119,6 +1134,7 @@ where
                 trace_id.as_deref(),
                 "streaming_some_runtime",
                 response_result,
+                admission,
             )
             .await
         }
@@ -1391,6 +1407,7 @@ where
                 trace_id.as_deref(),
                 "streaming_no_runtime",
                 response_result,
+                admission,
             )
             .await
         }
@@ -1725,6 +1742,7 @@ async fn write_response<W>(
     response: Response<Bytes>,
     trace_id: Option<&[u8]>,
     route: &'static str,
+    admission: &ConnAdmission,
 ) -> Result<Option<proxima_primitives::pipe::upgrade::UpgradeHandler>, ProximaError>
 where
     W: AsyncWrite + Unpin,
@@ -1793,6 +1811,18 @@ where
         && let Ok(trace_id_str) = std::str::from_utf8(trace_id)
     {
         header_pairs.push(("traceparent".to_string(), trace_id_str.to_string()));
+    }
+
+    // hyper graceful shutdown: a response written once drain began says
+    // `connection: close` and the connection closes after it.
+    if admission.is_draining() {
+        connection.close_after_response();
+        if !header_pairs
+            .iter()
+            .any(|(name, _)| name.eq_ignore_ascii_case("connection"))
+        {
+            header_pairs.push(("connection".to_string(), "close".to_string()));
+        }
     }
 
     if is_upgrade {

@@ -219,7 +219,7 @@ async fn serve_with_request_cap(admission_bind: SocketAddr) -> Result<(), Proxim
 listener-wide `ConnAdmission::new(n)` — cloned into every accepted
 connection so the cap is shared across all of them, not per-connection.
 Both native candidates enforce it: h2 calls `admission.request_admit()` at
-its own per-stream boundary (`proxima-http/src/http2/server.rs:320-334`),
+its own per-stream boundary (`proxima-http/src/http2/server.rs:334-348`),
 and h1 calls the identical `request_admit`/`request_release` pair from its
 own connection loop (`proxima-http/src/http1/serve.rs`). This is the same
 two-arm contract every candidate follows — h1, h2, or a protocol you
