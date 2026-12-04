@@ -32,7 +32,7 @@ Option (a): a dense token-level automaton, one mask row per state, lowered from 
 
 ## Design gate
 
-840.3b measures state, class and row counts for json, arithmetic, list and chess over a real GGUF vocabulary; if `StateCap` or `TableBudget` trips at the depth llama.cpp's own output needs, the 840.1 decision is refuted and no 841.* card starts.
+840.3b measures state, class and row counts for json, arithmetic, list and chess over a real GGUF vocabulary; if `StateCap` or `TableBudget` trips at the depth llama.cpp's own output needs, the 840.1 decision is refuted and no 841.* card starts. The bound is the oracle's behaviour, not a number: llama.cpp accepts any stack depth, so a cap (or a `max_depth`) derived from the measurement cannot be the gate's bound, because it is checked against the table it was taken from and cannot fail. A grammar whose automaton size grows with depth (json doubles per level) is refuted by that growth, whatever cap is chosen.
 
 ## Cards, in dependency order
 
