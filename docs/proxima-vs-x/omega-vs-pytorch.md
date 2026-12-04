@@ -11,7 +11,7 @@ Incumbent: PyTorch. No PyTorch source or install exists in this tree, so every P
 | tensor type | none. A program is a `Vec<Op>`; "there is no `Tensor<B, D>` value type", `proxima-autograd/src/lib.rs:3`; `Op` enum at `proxima-tensor/src/op.rs:208`; omega has "no tensor object and no operators", `omega/README.md:35` | `torch.Tensor`, upstream docs, not verified here |
 | autograd | `differentiate(program, loss)` returns a backward program, built once, nothing recorded per step, `proxima-autograd/src/adjoint.rs:214`; `docs/omega/03-train.md:24` | tape recorded while the forward runs, upstream docs, not verified here |
 | optimizer | no trait; Adam is nine elementwise nodes over `(param, grad, m, v)`, `proxima-autograd/src/optimizer.rs:1-8`, built by `adam_step` at `:364` | `torch.optim.Optimizer` classes, upstream docs, not verified here |
-| train loop | `train_step` `proxima-autograd/src/train.rs:69`, `fit` `:171`; omega adds a `TrainConfig` seam behind the default-off `train` feature, `omega/Cargo.toml:507` | `loss.backward(); opt.step()`, upstream docs, not verified here |
+| train loop | `train_step` `proxima-autograd/src/train.rs:69`, `fit` `:171`; omega adds a `TrainConfig` seam behind the default-off `train` feature, `omega/Cargo.toml:471` | `loss.backward(); opt.step()`, upstream docs, not verified here |
 | backends | `Engine::{Cpu, Gpu}` `omega/src/backend.rs:152`; `GpuDriver::{Metal, Wgpu, Cuda, Hip}` `:236` (Cuda and Hip behind `cuda-driver`); emitters `omega/src/msl/`, `omega/src/wgsl.rs`, `omega/src/cuda.rs` | CUDA, ROCm, MPS, CPU, upstream docs, not verified here |
 | backend selection | config edit (`RuntimeConfig` engine and driver), not a code change, `omega/README.md:10` | `.to(device)` on tensors, upstream docs, not verified here |
 | model interchange in | ONNX: `proxima_onnx::lower::lower_graph` (`proxima-onnx/src/lower.rs:212`) to `proxima_tensor::Op`; GGUF type table `GgmlType`, `proxima-gguf/src/types.rs:111`. MLIR / torch import: none, see below | `torch.onnx.export`, `torch.load`, upstream docs, not verified here |
@@ -142,7 +142,7 @@ Every cell below reads `rerun pending`: the rerun fills every cell, and no numbe
 
 The parity row has no producer on the PyTorch side yet. The bench's own convergence gate (loss must drop over the measured steps) and its arena-versus-baseline bit-identity assert (`assert_arena_bit_identical_to_baseline`, `train_step_lane.rs:721`, called at `:937`) are proxima-internal checks, not agreement with PyTorch. The bench also times a `scratch` arm and an `arena` arm (`sweep_scratch` `:637`, `sweep_arena` `:683`, `report_sweep` `:783`); they are variants of the proxima step with no PyTorch counterpart, so they have no row.
 
-`omega/benches/train_step_llama.rs` (`omega/Cargo.toml:729-732`) is not a PyTorch arm: it is configured to llama.cpp's finetune defaults (`train_step_llama.rs:1-12`).
+`omega/benches/train_step_llama.rs` (`omega/Cargo.toml:797-800`) is not a PyTorch arm: it is configured to llama.cpp's finetune defaults (`train_step_llama.rs:1-12`).
 
 ## Run it
 
