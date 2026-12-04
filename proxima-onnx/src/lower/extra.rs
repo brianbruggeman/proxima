@@ -5,7 +5,7 @@
 //! `Swish`, and `SwiGLU`, `Selu`, `Softplus`, `Softsign`, `ThresholdedRelu`,
 //! `Shrink`, `PRelu` and `Clip`, and the reductions `ReduceL1`,
 //! `ReduceL2`, `ReduceSumSquare`,
-//! `ReduceLogSum`. Each is a
+//! `ReduceLogSum`, `ReduceLogSumExp`. Each is a
 //! composition of the same closed vocabulary the parent module teaches -- `Elementwise`, `Reduce`,
 //! `Constant` over [`ScalarOp`] bodies and [`IndexMap`] addressing -- so no
 //! new `Op` form or `ScalarOp` is introduced (see [`crate`]'s scope note).
@@ -1185,5 +1185,50 @@ pub(super) fn lower_reduce_log_sum(
     );
     let logarithm = pointwise(program, ScalarOp::Logarithm, total, plan.kept.len());
     bind_reduced(values, node, &plan, logarithm);
+    Ok(())
+}
+
+/// `ReduceLogSumExp(data, axes?; keepdims = 1, noop_with_empty_axes = 0)`:
+/// the stable form `max + ln(ReduceSum(exp(x - max)))`. The max is a
+/// `Reduce(maximum)` read back at full rank through the kept-axes
+/// projection, the way [`super::lower_softmax`] reads its row maximum, so
+/// `exp` never sees a positive argument and large inputs do not overflow.
+/// With a no-op reduction the max is `x` itself and the result is `x`.
+pub(super) fn lower_reduce_log_sum_exp(
+    program: &mut Vec<Op>,
+    values: &mut alloc::collections::BTreeMap<String, Value>,
+    fold: &FoldState,
+    node: &NodeProto<'_>,
+) -> Result<(), LowerError> {
+    let plan = reduce_plan(values, fold, node)?;
+    let rank = plan.input.shape.len();
+    let source = plan.input.node;
+    let maximum = reduce_over(
+        program,
+        &plan,
+        ScalarOp::Maximum,
+        ReduceInit::NegativeInfinity,
+        source,
+    );
+    let operands = alloc::vec![
+        (source, IndexMap::Affine(identity_pattern(rank))),
+        (
+            maximum,
+            IndexMap::Affine(projection(rank as u16, &plan.kept))
+        ),
+    ];
+    let shifted = build_elementwise(program, ScalarOp::Subtract, operands);
+    let exponentiated = pointwise(program, ScalarOp::Exponential, shifted, rank);
+    let total = reduce_over(
+        program,
+        &plan,
+        ScalarOp::Add,
+        ReduceInit::Zero,
+        exponentiated,
+    );
+    let kept_rank = plan.kept.len();
+    let logarithm = pointwise(program, ScalarOp::Logarithm, total, kept_rank);
+    let result = pointwise_pair(program, ScalarOp::Add, logarithm, maximum, kept_rank);
+    bind_reduced(values, node, &plan, result);
     Ok(())
 }

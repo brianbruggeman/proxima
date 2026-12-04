@@ -1131,3 +1131,69 @@ fn onnx_lower_extra_reduce_log_sum_noop_with_empty_axes_is_the_log() {
 
     assert_close!("ReduceLogSum", actual, [0.0, 1.098_612, 1.609_438]);
 }
+
+// node test test_reduce_log_sum_exp_do_not_keepdims_example pattern: axes = [2], keepdims = 0; k + ln(1 + e^-1)
+#[test]
+fn onnx_lower_extra_reduce_log_sum_exp_do_not_keepdims() {
+    let attribute = vec![int_attribute("keepdims", 0)];
+    let (actual, shape) =
+        reduce_example!("ReduceLogSumExp", attribute, Some(&[2])).expect("lower ReduceLogSumExp");
+
+    assert_close!(
+        "ReduceLogSumExp",
+        actual,
+        [
+            2.313_262, 4.313_262, 6.313_262, 8.313_262, 10.313_262, 12.313_262
+        ]
+    );
+    assert_eq!(shape, vec![3, 2]);
+}
+
+// negative axes pattern: axes = [-2], keepdims = 1; k + ln(1 + e^-2)
+#[test]
+fn onnx_lower_extra_reduce_log_sum_exp_negative_axis_keepdims() {
+    let (actual, _) =
+        reduce_example!("ReduceLogSumExp", Vec::new(), Some(&[-2])).expect("lower ReduceLogSumExp");
+
+    assert_close!(
+        "ReduceLogSumExp",
+        actual,
+        [
+            3.126_928, 4.126_928, 7.126_928, 8.126_928, 11.126_928, 12.126_928
+        ]
+    );
+}
+
+// default axes pattern: an empty axes input reduces every axis, 12 + ln(sum e^(i - 12))
+#[test]
+fn onnx_lower_extra_reduce_log_sum_exp_empty_axes_input_reduces_every_axis() {
+    let (actual, _) =
+        reduce_example!("ReduceLogSumExp", Vec::new(), Some(&[])).expect("lower ReduceLogSumExp");
+
+    assert_close!("ReduceLogSumExp", actual, [12.458_669]);
+}
+
+// exp(90) overflows the single-precision range; the max-shifted form stays finite: 90 + ln 2
+#[test]
+fn onnx_lower_extra_reduce_log_sum_exp_stays_finite_where_exp_overflows() {
+    let (actual, _) = reduce!(
+        "ReduceLogSumExp",
+        Vec::new(),
+        Some(&[0]),
+        &[2],
+        &[90.0, 90.0]
+    )
+    .expect("lower ReduceLogSumExp");
+
+    assert_close!("ReduceLogSumExp", actual, [90.693_147]);
+}
+
+// noop_with_empty_axes: log(exp(x)) = x
+#[test]
+fn onnx_lower_extra_reduce_log_sum_exp_noop_with_empty_axes_is_the_input() {
+    let attribute = vec![int_attribute("noop_with_empty_axes", 1)];
+    let (actual, _) = reduce!("ReduceLogSumExp", attribute, None, &[3], &[-2.0, 3.0, -0.5])
+        .expect("lower ReduceLogSumExp");
+
+    assert_close!("ReduceLogSumExp", actual, [-2.0, 3.0, -0.5]);
+}
