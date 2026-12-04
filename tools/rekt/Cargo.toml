@@ -85,6 +85,11 @@ name = "bench_axum_jobs"
 harness = false
 required-features = ["tokio-compare"]
 
+[[bench]]
+name = "bench_wrk_oha_jobs"
+harness = false
+required-features = ["tokio-compare"]
+
 [[example]]
 name = "rekt_load"
 required-features = ["scheduler"]
