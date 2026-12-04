@@ -228,10 +228,10 @@ fn mean_ms(durations: &[Duration]) -> f64 {
 /// One pass over the whole corpus on the `StaticArena` fast path: for each
 /// sentence, look up (or build, on first sight of that pinned shape) the
 /// arena via `arena_cache`, look up (or lower, on first sight) the plan via
-/// `lower_cache`, then evaluate. Timing starts AFTER both cache lookups --
-/// the point of both caches is amortizing exactly that cost off the timed
-/// window. `arena_builds`/`lower_hits`/`lower_misses` are the engagement
-/// bookkeeping this file's own report asserts nonzero/exact against.
+/// `lower_cache`, then evaluate. Timing starts AFTER both cache lookups
+/// (the point of both caches is amortizing exactly that cost off the timed
+/// window) and covers input tensors, evaluate and CLS pool + L2 normalize.
+/// `arena_builds`/`lower_hits`/`lower_misses` are the engagement bookkeeping this file's own report asserts nonzero/exact against.
 #[allow(clippy::too_many_arguments)]
 fn run_pass_arena(
     graph: &proxima_onnx::messages::GraphProto<'_>,
@@ -276,6 +276,7 @@ fn run_pass_arena(
                 .expect("build BGE-small static arena")
         });
 
+        let eval_start = Instant::now();
         let (input_ids, attention_mask, token_type_ids) = dynamic_inputs(tokens);
         let named = runtime_named_inputs(
             &lowered.graph_inputs,
@@ -283,13 +284,12 @@ fn run_pass_arena(
             &attention_mask,
             &token_type_ids,
         );
-
-        let eval_start = Instant::now();
         let evaluated = evaluate_named_with_arena(arena, &named)
             .expect("evaluate BGE-small on the StaticArena fast path");
+        let (data, shape) = evaluated.get(output).expect("last_hidden_state present");
+        let embedding = cls_normalize(data);
         durations.push(eval_start.elapsed());
 
-        let (data, shape) = evaluated.get(output).expect("last_hidden_state present");
         assert_eq!(
             shape,
             &[1u64, tokens.len() as u64, 384u64],
@@ -299,7 +299,7 @@ fn run_pass_arena(
             data.iter().all(|value| value.is_finite()),
             "non-finite value in last_hidden_state"
         );
-        embeddings.push(cls_normalize(data));
+        embeddings.push(embedding);
     }
     (durations, embeddings)
 }
