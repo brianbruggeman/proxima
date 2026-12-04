@@ -103,7 +103,9 @@ impl Drafter {
 /// up to `k + 1` tokens. `cached_len` excludes the sampled token (llama.cpp's
 /// "slot.prompt is not yet expanded with the `id`"); `generated` counts
 /// tokens already produced, the sampled one included (`n_remaining() =
-/// n_predict - n_gen`). Saturates at `0`, which means "do not speculate".
+/// n_predict - n_gen`). Saturates at `0`, which means "do not speculate", and
+/// clamps at `u16::MAX`, the width of the accepted count (`accept(u16)` and
+/// `AcceptRule::max_rows`).
 pub(crate) fn draft_limit_for_step(
     context_length: usize,
     cached_len: usize,
@@ -112,7 +114,7 @@ pub(crate) fn draft_limit_for_step(
 ) -> usize {
     let context_room = context_length.saturating_sub(cached_len).saturating_sub(2);
     let budget_room = max_tokens.saturating_sub(generated).saturating_sub(1);
-    context_room.min(budget_room)
+    context_room.min(budget_room).min(usize::from(u16::MAX))
 }
 
 /// The set of [`Drafter`]s driven each generation, in llama.cpp's own fixed
@@ -373,6 +375,13 @@ mod tests {
         assert_eq!(draft_limit_for_step(102, 100, 48, 0), 0);
         assert_eq!(draft_limit_for_step(100, 100, 48, 0), 0);
         assert_eq!(draft_limit_for_step(90, 100, 48, 0), 0);
+    }
+
+    #[test]
+    fn draft_limit_for_step_clamps_at_the_accepted_count_width() {
+        assert_eq!(draft_limit_for_step(1_000_000, 0, 1_000_000, 0), 65_535);
+        assert_eq!(draft_limit_for_step(65_537, 0, 1_000_000, 0), 65_535);
+        assert_eq!(draft_limit_for_step(65_536, 0, 1_000_000, 0), 65_534);
     }
 
     const PERIOD: [u32; 10] = [576, 3974, 13876, 38835, 34208, 916, 279, 15678, 5562, 13];
