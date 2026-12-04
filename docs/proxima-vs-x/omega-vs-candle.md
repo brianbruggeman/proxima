@@ -107,7 +107,7 @@ let grad_b1 = differentiated
     .expect("b1 feeds the loss");
 ```
 
-Source: `fit_trains_the_same_mlp_training_loop_rs_trains_by_hand` (`proxima-autograd/tests/train_fit.rs:154-162`). Run: `cargo test -p proxima-autograd --test train_fit fit_trains_the_same_mlp_training_loop_rs_trains_by_hand` (package `proxima-autograd/Cargo.toml:2`; no `required-features` on that test). `differentiate` is `proxima-autograd/src/adjoint.rs:214`.
+Source: `fit_trains_the_same_mlp_training_loop_rs_trains_by_hand` (`proxima-autograd/tests/train_fit.rs:153-161`). Run: `cargo test -p proxima-autograd --test train_fit fit_trains_the_same_mlp_training_loop_rs_trains_by_hand` (package `proxima-autograd/Cargo.toml:2`; no `required-features` on that test). `differentiate` is `proxima-autograd/src/adjoint.rs:214`.
 
 What proxima adds or lacks for this job:
 
@@ -156,7 +156,7 @@ let mut model = match LoadedModel::load_with_serving(&parsed, file_bytes, &load_
 };
 ```
 
-Source: `load_with_serving` (`examples/gguf_generate.rs:621-630`). Run: `cargo run -p proxima-lib --example gguf_generate -- <gguf-path> <prompt> <max-tokens> cpu` (package `./Cargo.toml:279`; the example has no `required-features`, `./Cargo.toml:2029-2031`; arguments `examples/gguf_generate.rs:31-32`). It needs a GGUF file that is not in this repo.
+Source: `load_with_serving` (`examples/gguf_generate.rs:621-630`). Run: `cargo run -p proxima-lib --example gguf_generate -- <gguf-path> <prompt> <max-tokens> cpu` (package `./Cargo.toml:279`; the example has no `required-features`, `./Cargo.toml:2036-2038`; arguments `examples/gguf_generate.rs:31-32`). It needs a GGUF file that is not in this repo.
 
 What proxima adds or lacks for this job:
 
