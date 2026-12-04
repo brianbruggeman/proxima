@@ -540,7 +540,7 @@ This makes `select_pipe` — the function you just wrote — into the pipe itsel
 
 `select_pipe` above is `async fn` plus `send`, so `Tier::plan`'s downward closure (`pipe_attr.rs`) puts it at `Pipe` *and* `SendPipe` — the async body never reaches the `Unpin` tier without the separate `unpin, boxed` opt-in (section 6), so those two are the whole closure here. `SendPipe` is the tier section 6 said an HTTP service needs, since a real server dispatches requests across many worker threads; `Pipe` comes along in the same expansion because `SendPipe` is additive on top of it, never a replacement for it.
 
-**Auto-`Clone` is easiest to see paying for itself in a real example.** `RateLimit<Inner, Extractor, Clk>` (`proxima-primitives/src/pipe/rate_limit.rs`) wraps an inner pipe with a token-bucket admission check; every call clones `self.inner` to move it into the future that actually runs it, so its `SendPipe` impl requires `Inner: SendPipe + Clone + Send + Sync + 'static` (`rate_limit.rs:438–440`). Before this affordance existed, satisfying that bound meant writing the `Clone` derive yourself, alongside the struct and the impl — this is `examples/rate_limit/main.rs` as it read before `#[proxima::piped]` grew this affordance (the shape at commit `9f63d35b`, the base both `main` and this macro's branch built from — `main.rs:78–92` there):
+**Auto-`Clone` is easiest to see paying for itself in a real example.** `RateLimit<Inner, Extractor, Clk>` (`proxima-primitives/src/pipe/rate_limit.rs`) wraps an inner pipe with a token-bucket admission check; every call clones `self.inner` to move it into the future that actually runs it, so its `SendPipe` impl requires `Inner: SendPipe + Clone + Send + Sync + 'static` (`rate_limit.rs:441–443`). Before this affordance existed, satisfying that bound meant writing the `Clone` derive yourself, alongside the struct and the impl — this is `examples/rate_limit/main.rs` as it read before `#[proxima::piped]` grew this affordance (the explicit impl, now replaced at `main.rs:79–88`):
 
 ```rust
 #[derive(Clone)]
@@ -588,7 +588,7 @@ pub fn expand(args: TokenStream, item: TokenStream) -> Result<TokenStream, Error
 
 For this shape the macro **generates no struct at all** — `Foo` already exists, with whatever fields you gave it, so `Foo` itself is relocated unchanged into `impl #trait for Foo`. The block must hold exactly one method named `call`, taking `&self` (never `&mut self` or `self` by value — a pipe is always called through a shared handle, so a call that needed exclusive access could never be satisfied) and exactly one parameter after it, the same `In`/`Out`/`Err` contract as always, just read off a method signature instead of a free function's (`pipe_attr.rs:627–647, 649–679, 818–819`). Anything else the block carries (a helper method) survives untouched, relocated into a plain leftover `impl Foo { .. }` next to the trait impl.
 
-`examples/proxy/main.rs`'s `ProxyPipe` is exactly this shape — `client: Client` is state the free-function form has nowhere to put. Before (`main.rs:64–80` at `9f63d35b`):
+`examples/proxy/main.rs`'s `ProxyPipe` is exactly this shape — `client: Client` is state the free-function form has nowhere to put. Before (now replaced at `main.rs:53–63`):
 
 ```rust
 struct ProxyPipe {
@@ -628,7 +628,7 @@ impl ProxyPipe {
 
 The struct is untouched — it was never the boilerplate. What disappeared is the trait header (`impl SendPipe for ProxyPipe { type In = ..; type Out = ..; type Err = ..; }`) and the `async move { .. }` wrapper the hand-written form needed to turn a plain `Result` into a `Future`: the macro reads `In`/`Out`/`Err` straight off `call`'s own signature, the same way it does for the free-function form, and — because `call` here is `async fn` — passes the relocated body straight through as its own future (wrapped only in `async move { .. }`, `pipe_attr.rs:792`), the same zero-cost RPITIT passthrough section 6 already described for `Pipe`/`SendPipe`.
 
-The sync half of this form has a real, `UnpinPipe`-tier example too, in section 11's gate curriculum: `BackendQueue` holds a `RefCell<VecDeque<u32>>` (state), and its `call` was always hand-written to return `impl Future<..> + Unpin` directly, without `async`/`.await` — the same shape as `Ring`/`RingPop` back in section 6. Before (`examples/gate/main.rs:252–266` at `9f63d35b`):
+The sync half of this form has a real, `UnpinPipe`-tier example too, in section 11's gate curriculum: `BackendQueue` holds a `RefCell<VecDeque<u32>>` (state), and its `call` was always hand-written to return `impl Future<..> + Unpin` directly, without `async`/`.await` — the same shape as `Ring`/`RingPop` back in section 6. Before (now replaced at `examples/gate/main.rs:252–267`):
 
 ```rust
 struct BackendQueue {
