@@ -340,6 +340,17 @@ if [ "$list" = 1 ]; then
     exit 0
 fi
 
+# a wrapper failure (e.g. git wt cargo path escape) prints no error line, so fall back to the output tail
+show_failure() {
+    local matches
+    matches="$(printf '%s\n' "$1" | grep -E "$2" | head -20 || true)"
+    if [ -n "$matches" ]; then
+        printf '%s\n' "$matches"
+    else
+        printf '%s\n' "$1" | tail -n 10
+    fi
+}
+
 # prints ok/FAIL for a `cargo val` run; zero passed tests reads like a pass, so it fails
 report_run_count() {
     local run_count
@@ -413,7 +424,7 @@ while IFS=: read -r crate features tier_features; do
         fi
     else
         printf 'FAIL\n'
-        printf '%s\n' "$output" | grep -E '^error|^ *FAIL' | head -20
+        show_failure "$output" '^error|^ *FAIL'
         failed=1
     fi
     ran=$((ran + 1))
@@ -449,7 +460,7 @@ case " $crates " in
                     fi
                 else
                     printf 'FAIL\n'
-                    printf '%s\n' "$output" | grep -E '^ *(FAIL|SIGABRT|SIGSEGV)|^error' | head -20
+                    show_failure "$output" '^ *(FAIL|SIGABRT|SIGSEGV)|^error'
                     failed=1
                 fi
                 ran=$((ran + 1))
