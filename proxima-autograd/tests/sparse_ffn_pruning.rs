@@ -42,8 +42,10 @@ use proxima_tensor::map::{self, AxisIndex, AxisTerm, IndexMap};
 use proxima_tensor::op::{self, Extent, NodeId, Op, ReduceInit, ScalarOp};
 use proxima_tensor::shape;
 
-const TOKENIZER_PATH: &str =
-    "/Users/brianbruggeman/.lmstudio/models/HuggingFaceTB/SmolLM2-135M-Instruct/tokenizer.json";
+fn tokenizer_path() -> std::path::PathBuf {
+    let directory = std::env::var("PROXIMA_SMOLLM2_DIR").unwrap_or_default();
+    std::path::Path::new(&directory).join("tokenizer.json")
+}
 const CORPUS: &str = "Four score and seven years ago our fathers brought forth on this continent a new nation, \
 conceived in liberty, and dedicated to the proposition that all men are created equal.";
 
@@ -60,11 +62,11 @@ const BAND_WIDTH: usize = FFN_HIDDEN / BAND_COUNT;
 /// own posture, which this file's fixture-reading code restates rather
 /// than shares across the integration-test-binary boundary.
 fn checkpoint_present() -> bool {
-    std::path::Path::new(TOKENIZER_PATH).exists()
+    tokenizer_path().exists()
 }
 
 fn real_vocab() -> proxima_tokenizer::Vocab {
-    let bytes = std::fs::read(TOKENIZER_PATH)
+    let bytes = std::fs::read(tokenizer_path())
         .expect("read the real SmolLM2 tokenizer.json this session's task names");
     proxima_tokenizer::hf::vocab_from_tokenizer_json(&bytes, None, None, None)
         .expect("real tokenizer.json parses")
@@ -874,7 +876,7 @@ fn checked_indices(len: usize) -> impl Iterator<Item = usize> {
 #[proxima::test]
 async fn pruned_ffn_bands_degrade_loss_then_recover_with_fine_tuning() {
     if !checkpoint_present() {
-        eprintln!("skipping: no host-local SmolLM2 tokenizer.json fixture at {TOKENIZER_PATH}");
+        eprintln!("skipping: no host-local SmolLM2 tokenizer.json fixture under $PROXIMA_SMOLLM2_DIR (unset or missing)");
         return;
     }
     let vocab = real_vocab();

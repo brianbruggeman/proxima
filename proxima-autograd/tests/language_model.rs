@@ -33,8 +33,10 @@ use proxima_tensor::op::{self, Extent, NodeId, Op, ReduceInit, ScalarOp};
 /// names (49152-entry BPE vocab). Not shipped in-repo: a caller without
 /// this path fails loudly (no silent skip) rather than falling back to a
 /// synthetic vocab.
-const TOKENIZER_PATH: &str =
-    "/Users/brianbruggeman/.lmstudio/models/HuggingFaceTB/SmolLM2-135M-Instruct/tokenizer.json";
+fn tokenizer_path() -> std::path::PathBuf {
+    let directory = std::env::var("PROXIMA_SMOLLM2_DIR").unwrap_or_default();
+    std::path::Path::new(&directory).join("tokenizer.json")
+}
 
 /// Opening sentence of the Gettysburg Address (public domain, 1863).
 /// Real English prose, not a fabricated fixture -- "and" and "," each
@@ -58,11 +60,11 @@ const FFN_HIDDEN: usize = 20;
 /// own posture, which this file's fixture-reading code restates rather
 /// than shares across the integration-test-binary boundary.
 fn checkpoint_present() -> bool {
-    std::path::Path::new(TOKENIZER_PATH).exists()
+    tokenizer_path().exists()
 }
 
 fn real_vocab() -> proxima_tokenizer::Vocab {
-    let bytes = std::fs::read(TOKENIZER_PATH)
+    let bytes = std::fs::read(tokenizer_path())
         .expect("read the real SmolLM2 tokenizer.json this session's task names");
     proxima_tokenizer::hf::vocab_from_tokenizer_json(&bytes, None, None, None)
         .expect("real tokenizer.json parses")
@@ -747,7 +749,7 @@ fn combine_table_gradient(
 #[proxima::test]
 async fn whole_model_gradient_check_matches_central_difference_on_every_tensor() {
     if !checkpoint_present() {
-        eprintln!("skipping: no host-local SmolLM2 tokenizer.json fixture at {TOKENIZER_PATH}");
+        eprintln!("skipping: no host-local SmolLM2 tokenizer.json fixture under $PROXIMA_SMOLLM2_DIR (unset or missing)");
         return;
     }
     let vocab = real_vocab();
@@ -1055,7 +1057,7 @@ fn append_adam(
 #[proxima::test]
 async fn adam_training_overfits_the_real_corpus_toward_near_zero_loss() {
     if !checkpoint_present() {
-        eprintln!("skipping: no host-local SmolLM2 tokenizer.json fixture at {TOKENIZER_PATH}");
+        eprintln!("skipping: no host-local SmolLM2 tokenizer.json fixture under $PROXIMA_SMOLLM2_DIR (unset or missing)");
         return;
     }
     let vocab = real_vocab();
