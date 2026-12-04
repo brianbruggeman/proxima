@@ -407,12 +407,111 @@ fn bench_workload_route_publish(criterion: &mut Criterion) {
     group.finish();
 }
 
+mod job {
+    use std::time::Duration;
+
+    use bytes::BytesMut;
+    use criterion::Criterion;
+    use mqttbytes::v4::{self, Publish, SubAck, Subscribe, SubscribeReasonCode};
+    use mqttbytes::QoS;
+    use proxima_protocols::mqtt::Packet;
+    use proxima_protocols::mqtt::encode::{
+        encode_publish, encode_suback, encode_subscribe, iter_subscribe_filters,
+    };
+    use proxima_protocols::mqtt::parse_packet;
+
+    const PACKET_ID: u16 = 1;
+    const FILTER: &str = "news/#";
+    const TOPIC: &str = "news/tech";
+    const PAYLOAD: &[u8] = b"hi";
+
+    fn subscribe_wire() -> Vec<u8> {
+        let mut wire = Vec::new();
+        encode_subscribe(PACKET_ID, &[(FILTER.as_bytes(), 0)], &mut wire);
+        wire
+    }
+
+    fn mqttbytes_subscribe_wire() -> BytesMut {
+        let mut subscribe = Subscribe::new(FILTER, QoS::AtMostOnce);
+        subscribe.pkid = PACKET_ID;
+        let mut wire = BytesMut::new();
+        subscribe.write(&mut wire).expect("mqttbytes subscribe write");
+        wire
+    }
+
+    fn proxima_subscribe<'a>(
+        wire: &'a [u8],
+        suback: &mut Vec<u8>,
+        forwarded: &mut Vec<u8>,
+    ) -> (u16, &'a [u8], u8) {
+        let (packet, _) = parse_packet(wire).expect("proxima parse");
+        let Packet::Subscribe { packet_id, topic_filters } = packet else {
+            panic!("not a subscribe");
+        };
+        let (filter, qos) = iter_subscribe_filters(topic_filters).next().expect("one filter");
+        suback.clear();
+        encode_suback(packet_id, &[qos], suback);
+        forwarded.clear();
+        encode_publish(TOPIC.as_bytes(), None, PAYLOAD, 0, false, false, forwarded);
+        (packet_id, filter, qos)
+    }
+
+    fn mqttbytes_subscribe(
+        wire: &[u8],
+        suback: &mut BytesMut,
+        forwarded: &mut BytesMut,
+    ) -> (u16, String, u8) {
+        let mut buf = BytesMut::from(wire);
+        let Ok(v4::Packet::Subscribe(subscribe)) = v4::read(&mut buf, usize::MAX) else {
+            panic!("not a subscribe");
+        };
+        let packet_id = subscribe.pkid;
+        let filter = subscribe.filters.into_iter().next().expect("one filter");
+        suback.clear();
+        let codes = vec![SubscribeReasonCode::Success(filter.qos)];
+        SubAck::new(packet_id, codes).write(suback).expect("suback write");
+        forwarded.clear();
+        let publish = Publish::new(TOPIC, QoS::AtMostOnce, PAYLOAD.to_vec());
+        publish.write(forwarded).expect("publish write");
+        (packet_id, filter.path, filter.qos as u8)
+    }
+
+    // times decoding SUBSCRIBE, encoding SUBACK, and encoding the forwarded PUBLISH
+    pub fn bench_subscribe(criterion: &mut Criterion) {
+        let wire = subscribe_wire();
+        assert_eq!(&wire[..], &mqttbytes_subscribe_wire()[..], "subscribe bytes differ");
+        let (mut p_suback, mut p_pub) = (Vec::new(), Vec::new());
+        let (mut m_suback, mut m_pub) = (BytesMut::new(), BytesMut::new());
+        let (p_id, p_filter, p_qos) = proxima_subscribe(&wire, &mut p_suback, &mut p_pub);
+        let (m_id, m_filter, m_qos) = mqttbytes_subscribe(&wire, &mut m_suback, &mut m_pub);
+        assert_eq!((p_id, p_filter, p_qos), (m_id, m_filter.as_bytes(), m_qos));
+        assert_eq!(&p_suback[..], &m_suback[..], "suback bytes differ");
+        assert_eq!(&p_pub[..], &m_pub[..], "forwarded publish bytes differ");
+        let mut group = criterion.benchmark_group("mqtt_job_subscribe");
+        group.measurement_time(Duration::from_secs(2));
+        group.bench_function("proxima", |bencher| {
+            bencher.iter(|| {
+                let decoded = proxima_subscribe(std::hint::black_box(&wire), &mut p_suback, &mut p_pub);
+                std::hint::black_box((decoded, &p_suback, &p_pub));
+            });
+        });
+        group.bench_function("mqttbytes", |bencher| {
+            bencher.iter(|| {
+                let decoded = mqttbytes_subscribe(std::hint::black_box(&wire), &mut m_suback, &mut m_pub);
+                std::hint::black_box((decoded, &m_suback, &m_pub));
+            });
+        });
+        group.finish();
+    }
+}
+
 criterion_group!(
     benches,
     bench_publish_qos0,
     bench_publish_qos1,
     bench_connect,
     bench_real_mqttbytes,
-    bench_workload_route_publish
+    bench_workload_route_publish,
+    job::bench_subscribe
 );
 criterion_main!(benches);
