@@ -220,7 +220,7 @@ let shipping = Upstream::new("shipping", [false, true], Counter::new(100, 100));
 let drained = drain_merged(FanIn::new([orders, payments, shipping], Select::RoundRobin));
 ```
 
-Source: `orders` (`examples/fan_in/main.rs:30-34`). Run: `cargo run --example fan_in` (`examples/fan_in/main.rs:12`; the `[[example]]` entry has no `required-features`, `./Cargo.toml:1617-1619`). The example drives the merge by polling `Pipe::call(&fan_in, ())` until it returns `Exhausted`, using a no-op `waker` (`examples/fan_in/main.rs:82-97`). `Upstream` and `Counter` are private fixtures in that file, so the example is the shape to copy, not a type to import; `FanIn`, `Select`, `Exhausted` and `FanInStrategy` are the `proxima_primitives::pipe` items it imports (`examples/fan_in/main.rs:25`).
+Source: `orders` (`examples/fan_in/main.rs:30-34`). Run: `cargo run --example fan_in` (`examples/fan_in/main.rs:12`; the `[[example]]` entry has no `required-features`, `./Cargo.toml:1624-1626`). The example drives the merge by polling `Pipe::call(&fan_in, ())` until it returns `Exhausted`, using a no-op `waker` (`examples/fan_in/main.rs:82-97`). `Upstream` and `Counter` are private fixtures in that file, so the example is the shape to copy, not a type to import; `FanIn`, `Select`, `Exhausted` and `FanInStrategy` are the `proxima_primitives::pipe` items it imports (`examples/fan_in/main.rs:25`).
 
 What proxima adds or lacks for this job:
 
@@ -346,14 +346,14 @@ From the repo root. Features are each `[[bench]]`'s `required-features`. None we
 
 | target | command |
 |---|---|
-| prime inbox vs flume, std mpsc, tokio mpsc | `cargo bench --bench bench_inbox --features runtime-prime-inbox-alloc,runtime-tokio` (`./Cargo.toml:1182-1184`). Arms `proxima`, `flume_unbounded` (`benches/bench_inbox.rs:152`), `flume_bounded` (`:169`), `std_sync_mpsc` (`:186`), `tokio_mpsc` (`:203`) on SPSC; `proxima`, `flume_bounded`, `tokio_mpsc` on fan-in 4, 8, 16, 32 (`:238,263,289`) |
+| prime inbox vs flume, std mpsc, tokio mpsc | `cargo bench --bench bench_inbox --features runtime-prime-inbox-alloc,runtime-tokio` (`./Cargo.toml:1182-1185`). Arms `proxima`, `flume_unbounded` (`benches/bench_inbox.rs:152`), `flume_bounded` (`:169`), `std_sync_mpsc` (`:186`), `tokio_mpsc` (`:203`) on SPSC; `proxima`, `flume_bounded`, `tokio_mpsc` on fan-in 4, 8, 16, 32 (`:238,263,289`) |
 | proxima ring vs flume, crossbeam, tokio | `cargo bench -p proxima-core --bench bench_ring` (`proxima-core/Cargo.toml:111-113`, no required features); arms `flume_bounded_single`, `crossbeam_array_queue`, `tokio_mpsc_bounded` (`proxima-core/benches/bench_ring.rs:55,85,115`); flume, crossbeam-queue and tokio are dev-deps (`proxima-core/Cargo.toml:94-96`) |
 | ring cost decomposition vs crossbeam | `cargo bench -p proxima-core --bench bench_ring_decompose` (`proxima-core/Cargo.toml:115-117`), `crossbeam_hoisted` arm at `bench_ring_decompose.rs:167` |
-| `BoundedQueue` vs inline `ArrayQueue` | `cargo bench -p proxima-primitives --bench pipe_bounded_batch_parity` (`proxima-primitives/Cargo.toml:233-235`, no required features; arms described at `pipe_bounded_batch_parity.rs:1-12`) |
-| `proxima::sync::mpsc` vs tokio mpsc | `cargo bench --bench bench_sync_compat --features sync-wrappers,tokio -- mpsc` (`./Cargo.toml:2174-2177`; the bench's own usage line, `benches/bench_sync_compat.rs:16-17`, uses `-p proxima-lib`, the root package name, `./Cargo.toml:279`) |
-| same, latency histogram | `cargo bench --bench bench_sync_tail --features sync-wrappers,tokio` (`./Cargo.toml:2179-2182`) |
+| `BoundedQueue` vs inline `ArrayQueue` | `cargo bench -p proxima-primitives --bench pipe_bounded_batch_parity` (`proxima-primitives/Cargo.toml:234-236`, no required features; arms described at `pipe_bounded_batch_parity.rs:1-12`) |
+| `proxima::sync::mpsc` vs tokio mpsc | `cargo bench --bench bench_sync_compat --features sync-wrappers,tokio -- mpsc` (`./Cargo.toml:2181-2184`; the bench's own usage line, `benches/bench_sync_compat.rs:16-17`, uses `-p proxima-lib`, the root package name, `./Cargo.toml:279`) |
+| same, latency histogram | `cargo bench --bench bench_sync_tail --features sync-wrappers,tokio` (`./Cargo.toml:2186-2189`) |
 | dynamic lane pool vs fixed inbox (proxima only) | `cargo bench -p proxima-prime --bench bench_inbox_dynamic --features runtime-prime-inbox-dynamic` (`prime/Cargo.toml:187-190`) |
-| tee outbox: tokio mpsc vs crossbeam (incumbents only) | `cargo bench --bench tee_sink_primitives --features tokio` (`./Cargo.toml:1513-1516`) |
+| tee outbox: tokio mpsc vs crossbeam (incumbents only) | `cargo bench --bench tee_sink_primitives --features tokio` (`./Cargo.toml:1520-1523`) |
 | wrapper script | `scripts/bench-proxima.sh` runs `bench_inbox` filtered to the `proxima` arm alone (`scripts/bench-proxima.sh:204-205`, features `runtime-prime-inbox-alloc,runtime-tokio`, filter `proxima`) and writes `benches/RESULTS_bench-proxima_<platform>.md` (`scripts/bench-proxima.sh:8`, `:31`) with a provenance block (`:109`); no script runs the incumbent arms of `bench_inbox`, `bench_ring` or `bench_sync_compat`. The one exception is the incumbents-only `tee_sink_primitives` row above, which the same script runs unfiltered with feature `tokio` (`:224-226`) |
 
 ## Gaps
