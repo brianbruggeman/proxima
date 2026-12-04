@@ -21,6 +21,22 @@ use std::path::Path as FsPath;
 
 use proxima_tensor::cpu;
 
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+fn set_accelerate_gemm_enabled(enabled: bool) {
+    cpu::set_accelerate_gemm_enabled(enabled);
+}
+#[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+fn set_accelerate_gemm_enabled(_enabled: bool) {}
+
+#[cfg(target_arch = "aarch64")]
+fn width_tile_counters() -> (u64, u64, u64) {
+    cpu::width_tile_counters()
+}
+#[cfg(not(target_arch = "aarch64"))]
+fn width_tile_counters() -> (u64, u64, u64) {
+    (0, 0, 0)
+}
+
 const MODEL_PATH_ENV: &str = "BGE_MODEL_PATH";
 const SEQUENCE_LENGTH: usize = 128;
 const BATCH_SIZES: [u64; 3] = [1, 8, 32];
@@ -146,7 +162,7 @@ fn time_cell(
     rows: &[Vec<i64>],
     accelerate: bool,
 ) -> Vec<f64> {
-    cpu::set_accelerate_gemm_enabled(accelerate);
+    set_accelerate_gemm_enabled(accelerate);
     for _ in 0..WARMUP_CALLS {
         run_one(lowered, output, rows);
     }
@@ -156,7 +172,7 @@ fn time_cell(
         run_one(lowered, output, rows);
         times_ms.push(start.elapsed().as_secs_f64() * 1000.0);
     }
-    cpu::set_accelerate_gemm_enabled(false);
+    set_accelerate_gemm_enabled(false);
     times_ms
 }
 
@@ -174,7 +190,7 @@ fn census_engagement(graph: &proxima_onnx::messages::GraphProto<'_>, batch: u64)
 
     proxima_tensor::instrument::reset_reduce_gemm_path();
     proxima_tensor::instrument::reset_width_tile_decline();
-    let (width_gate_before, _, _) = cpu::width_tile_counters();
+    let (width_gate_before, _, _) = width_tile_counters();
 
     for _ in 0..CENSUS_CALLS {
         run_one(&lowered, output, &rows);
@@ -185,7 +201,7 @@ fn census_engagement(graph: &proxima_onnx::messages::GraphProto<'_>, batch: u64)
     let total_gemm = dot_fast_calls + width_fast_calls + conv_tile_calls + generic_calls;
     let per_call_gemm = total_gemm / CENSUS_CALLS as u64;
 
-    let (width_gate_after, _, _) = cpu::width_tile_counters();
+    let (width_gate_after, _, _) = width_tile_counters();
     let width_gate_delta = width_gate_after - width_gate_before;
     let engaged_per_call = width_gate_delta / CENSUS_CALLS.max(1) as u64;
 
