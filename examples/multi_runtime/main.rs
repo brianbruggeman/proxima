@@ -10,7 +10,7 @@
 //! runtime owns exclusively.
 //!
 //! ```sh
-//! cargo run --example multi_runtime --features "runtime-tokio tokio"
+//! cargo run --example multi_runtime --features "runtime-tokio tokio http1"
 //! ```
 //!
 //! See `examples/multi_runtime.README.md` for the full writeup.

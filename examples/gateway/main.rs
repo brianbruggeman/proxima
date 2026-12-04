@@ -12,7 +12,7 @@
 //! `SendPipe::call(&client, request)` forward from `proxy`.
 //!
 //! ```sh
-//! cargo run --example gateway
+//! cargo run --example gateway --features http1-native
 //! ```
 //!
 //! See `examples/gateway/README.md` for the full writeup.

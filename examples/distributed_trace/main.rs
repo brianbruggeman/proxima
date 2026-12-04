@@ -6,7 +6,7 @@
 //! A), or do they come out as two disconnected traces?
 //!
 //! ```sh
-//! cargo run --example distributed_trace
+//! cargo run --example distributed_trace --features http1-native
 //! ```
 //!
 //! See `examples/distributed_trace.README.md` for the full writeup, including

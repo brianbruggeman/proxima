@@ -8,7 +8,7 @@
 //! unconditionally, so N per-core listeners on one port let the kernel
 //! load-balance accepts across cores.
 //!
-//!   cargo run --release --example rust_floor_h1 -- 127.0.0.1:8070 [cores]
+//!   cargo run --release --example rust_floor_h1 --features tracing-init -- 127.0.0.1:8070 [cores]
 
 use std::future::Future;
 use std::net::SocketAddr;

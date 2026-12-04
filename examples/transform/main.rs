@@ -11,7 +11,7 @@
 //!   - sink:      `Pipe<In = T,  Out = ()>` — consumes, produces nothing.
 //!   - observe:   `Pipe<In = T,  Out = T>` — passes through, side-effect only.
 //!
-//! Run: `cargo run --example transform`
+//! Run: `cargo run --example transform --features tokio`
 
 use core::cell::Cell;
 use core::convert::Infallible;

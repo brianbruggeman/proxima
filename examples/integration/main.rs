@@ -13,7 +13,7 @@
 //! client code, no upstream call: the response comes straight off the
 //! cassette `record` wrote, byte-identical to what was captured.
 //!
-//! Run: `cargo run --example integration`
+//! Run: `cargo run --example integration --features http1-native`
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 

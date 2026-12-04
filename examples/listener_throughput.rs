@@ -15,8 +15,8 @@
 //! sequence) and measures aggregate requests/second.
 //!
 //! Run:
-//!     cargo run --release --example listener_throughput
-//!     cargo run --release --example listener_throughput -- --cores 4 \
+//!     cargo run --release --example listener_throughput --features "runtime-tokio tokio"
+//!     cargo run --release --example listener_throughput --features "runtime-tokio tokio" -- --cores 4 \
 //!         --connections 64 --requests 10000
 //!
 //! ## macOS caveat

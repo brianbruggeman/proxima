@@ -4,7 +4,7 @@
 //! reason — the discriminator for the recv-buffer truncation fix: a healthy
 //! run exits on the deadline, a truncated connection exits on a pump error.
 //!
-//!   cargo run --release --features http3,tracing-init --example rekt_h3_probe \
+//!   cargo run --release --features h3-native-upstream,tracing-init --example rekt_h3_probe \
 //!     -- 127.0.0.1:9141 localhost 32 10
 
 use std::future::Future;

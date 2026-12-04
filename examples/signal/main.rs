@@ -18,7 +18,7 @@
 //! task is polled twice total — once to register, once to resolve — proven
 //! inline by a poll-counting wrapper around the await.
 //!
-//! Run: `cargo run --example signal`
+//! Run: `cargo run --example signal --features tokio`
 
 use core::convert::Infallible;
 use core::future::Future;

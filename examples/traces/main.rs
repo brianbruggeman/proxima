@@ -19,7 +19,7 @@
 //! omitting the arg) and once with the caller's context threaded through
 //! explicitly (-> a connected child).
 //!
-//! Run: cargo run --example traces
+//! Run: cargo run --example traces --features tokio
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 

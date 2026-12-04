@@ -12,7 +12,7 @@
 //! appended AND flushed — `terminal.drained().await` replaces polling the
 //! cassette from outside.
 //!
-//! Run: `cargo run --example record`
+//! Run: `cargo run --example record --features tokio`
 
 use std::path::Path;
 use std::sync::Arc;

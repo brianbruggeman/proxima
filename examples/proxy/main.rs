@@ -5,7 +5,7 @@
 //! returning what comes back.
 //!
 //! ```sh
-//! cargo run --example proxy
+//! cargo run --example proxy --features http1-native
 //! ```
 //!
 //! See `examples/proxy/README.md` for the full writeup. `distributed_trace`

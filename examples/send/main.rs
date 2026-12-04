@@ -16,7 +16,7 @@
 //! baked into the second copy's `call`. A blanket impl bridges them where a
 //! type implements both; that bridge is not needed here.
 //!
-//! Run: `cargo run --example send`
+//! Run: `cargo run --example send --features tokio`
 
 use core::cell::Cell;
 use core::convert::Infallible;

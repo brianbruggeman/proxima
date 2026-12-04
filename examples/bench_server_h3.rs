@@ -1,9 +1,9 @@
 //! HTTP/3 (native proxima QUIC, h3 over UDP) bench server: `H3NativeListenProtocol`
-//! on prime with a dev self-signed cert. The h3 sibling of `bench_server` /
-//! `bench_server_h3` — same `OkHandler`. Native single-task per-connection driver
+//! on prime with a dev self-signed cert. The h3 counterpart of the h1/h2 bench servers:
+//! same `OkHandler`. Native single-task per-connection driver
 //! (server fan-out is a documented follow-on).
 //!
-//!   cargo run --release --features scheduler --example bench_server_h3 -- 127.0.0.1:8094 [cores]
+//!   cargo run --release --features tracing-init --example bench_server_h3 -- 127.0.0.1:8094 [cores]
 
 use std::future::Future;
 use std::sync::Arc;

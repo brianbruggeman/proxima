@@ -12,7 +12,7 @@
 //! sequential half of that proof — same pipe, one runtime at a time.
 //!
 //! ```sh
-//! cargo run --example runtime_select --features "runtime-tokio tokio"
+//! cargo run --example runtime_select --features "runtime-tokio tokio http1"
 //! ```
 //!
 //! See `examples/runtime_select/README.md` for the full writeup.

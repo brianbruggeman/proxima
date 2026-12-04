@@ -7,7 +7,7 @@
 //! whichever aren't ready (here: not healthy).
 //!
 //! ```sh
-//! cargo run --example load-balance
+//! cargo run --example load-balance --features http1-native
 //! ```
 //!
 //! See `examples/load-balance/README.md` for the full writeup.

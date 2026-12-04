@@ -4,7 +4,7 @@
 //! body returning `std::process::ExitCode` to completion:
 //!
 //! ```sh
-//! cargo run --example proxima_main_tokio_demo
+//! cargo run --example proxima_main_tokio_demo --features tokio
 //! ```
 //!
 //! The sibling prime proof is `examples/proxima_main_demo.rs`; the bare

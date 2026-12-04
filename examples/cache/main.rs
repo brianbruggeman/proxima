@@ -20,7 +20,7 @@
 //! example composes both ideas at the upstream-selection layer instead of
 //! the middleware layer.
 //!
-//! Run: `cargo run --example cache`
+//! Run: `cargo run --example cache --features tokio`
 
 use core::future::Future;
 use std::sync::Arc;

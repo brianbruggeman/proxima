@@ -15,8 +15,7 @@
 //! free, in-process sinks; OTLP (when wired) is ADDED to that set, never
 //! substituted for it.
 //!
-//! Run: `cargo run --example export`
-//! With the OTLP arm: `cargo run --example export --features otlp-http`
+//! Run: `cargo run --example export --features "otlp-http tracing-init"`
 
 use std::fs::File;
 #[cfg(feature = "otlp-http")]
@@ -106,12 +105,12 @@ fn main() {
 
     // recorder-scoped instruments: `recorder.counter(name)` registers into
     // THIS recorder's InstrumentRegistry, which `drain()` snapshots and routes
-    // through the same fanned pipe as the logs and span above. This is a
-    // different registry than the ambient `counter!`/`gauge!`/`histogram!`
-    // macros' static instruments (see examples/metrics.rs) — those back onto
-    // the global registry stub in `proxima-telemetry/src/metric/registry.rs`
-    // ("v1 stub; C9 will wire a global recorder here"), which has no sink at
-    // all. Recorder-scoped instruments are the real, exportable metrics path.
+    // through the same fanned pipe as the logs and span above. The ambient
+    // `counter!`/`gauge!`/`histogram!` macros' static instruments (see
+    // examples/metrics/main.rs) keep only a local accumulator: they reach a
+    // recorder solely through the explicit `recorder = rec` form documented at
+    // `proxima-telemetry/src/metric/mod.rs:25-32` ("no ambient fallback").
+    // Recorder-scoped instruments are the real, exportable metrics path.
     recorder.counter("requests_total").add(3, &[]);
     recorder.gauge("queue_depth").set_u64(7, &[]);
 
