@@ -23,7 +23,7 @@ The `proxima-mlir` README and Cargo description promise a torch import path. The
 
 Three jobs people use PyTorch for: do tensor math, train a network, and load a saved model. Each job shows omega's and proxima's code and what to know before swapping. No copy of PyTorch is on this machine (no python source, install or script in the tree imports it), so every PyTorch side reads "no copy of PyTorch on this machine; upstream docs, not verified here" and carries no code.
 
-Omega and proxima blocks are copied from the cited lines of files compiled in this repo; leading indentation is stripped and `// ...` marks lines left out, nothing else is changed. No cargo ran for this page's commands, so none of them was run here. The tree's one model server is `examples/openai_serve_gguf.rs`: GGUF only, one route, started through `serve_http` (`examples/openai_serve_gguf.rs:365-374`); the llama.cpp page's "Serve a model over HTTP" job shows it, so this page has no serving job of its own.
+Omega and proxima blocks are copied from the cited lines of files compiled in this repo; leading indentation is stripped and `// ...` marks lines left out, nothing else is changed. No cargo ran for this page's commands, so none of them was run here. The tree's one model server is `examples/openai_serve_gguf.rs`: GGUF only, one route, started through `serve_http` (`examples/openai_serve_gguf.rs:374`); the llama.cpp page's "Serve a model over HTTP" job shows it, so this page has no serving job of its own.
 
 ### Tensor math
 

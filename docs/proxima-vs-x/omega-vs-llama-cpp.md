@@ -90,7 +90,7 @@ llama.cpp: the in-tree scoreboard harness starts `llama-server` itself. This is 
 .args(["--host", "127.0.0.1", "--port", &port.to_string(), "-lv", "4"])
 ```
 
-Source: `llama` (`proxima-model-interop/examples/kv_scoreboard.rs:2220-2227`; the `Command::new` line is `:2217` and the binary is `config.llama`, `:2219`). Run: `cargo build --release -p proxima-model-interop --example kv_scoreboard --features std` (`proxima-model-interop/Cargo.toml:572-573`), then the commands in Run it.
+Source: `llama` (`proxima-model-interop/examples/kv_scoreboard.rs:2223-2231`; the `Command::new` line is `:2221` and the binary is `config.llama`, `:2223`). Run: `cargo build --release -p proxima-model-interop --example kv_scoreboard --features std` (`proxima-model-interop/Cargo.toml:572-573`), then the commands in Run it.
 
 proxima: `examples/openai_serve_gguf.rs` serves an OpenAI-compatible `POST /v1/chat/completions` (`CHAT_COMPLETIONS_PATH`, `examples/openai_serve_gguf.rs:85`) from a real GGUF checkpoint. The model is parsed and loaded once at startup into a `ChatCompletions` pipe (a `SendPipe`, `examples/openai_serve_gguf.rs:217-220`); `into_handle` wraps the pipe, a `PrimeRuntime` is built, and `serve_http` binds it.
 
@@ -187,7 +187,7 @@ fn llama_gpu_layers_args(gpu_layers: i32) -> [String; 2] {
 }
 ```
 
-Source: `llama_gpu_layers_args` (`proxima-model-interop/examples/kv_scoreboard.rs:2081-2084`).
+Source: `llama_gpu_layers_args` (`proxima-model-interop/examples/kv_scoreboard.rs:2085-2088`).
 
 proxima: the same number is `gpu_layers` in the `ServingConfig`. The example's `cpu` argument sets `gpu_layers = 0` and `gpu` sets `GPU_LAYERS_ALL` (`examples/gguf_generate.rs:46-47`):
 
@@ -200,7 +200,7 @@ Source: `supported_serving_config` (`examples/gguf_generate.rs:806-807`). Run as
 
 What proxima adds or lacks for this job:
 
-- Adds: the harness maps `gpu_layers = 0` to llama's `-ngl 0`, so one `ServingConfig` drives both arms (`proxima-model-interop/examples/kv_scoreboard.rs:2081-2084`).
+- Adds: the harness maps `gpu_layers = 0` to llama's `-ngl 0`, so one `ServingConfig` drives both arms (`proxima-model-interop/examples/kv_scoreboard.rs:2085-2088`).
 - Lacks: partial offload on the example's command line; its backend argument is `cpu` or `gpu` only (`examples/gguf_generate.rs:31-32`).
 
 ## Measured

@@ -21,7 +21,7 @@ Incumbent: burn 0.19.1, a local checkout (workspace version at `burn@993e212d/Ca
 
 Two jobs people use burn for: run a model on a backend you pick, and train one with autodiff. Each job shows burn's code, then omega's, then what to know before swapping.
 
-How to read the blocks. Omega and proxima blocks are copied from the cited lines of files compiled in this repo; leading indentation is stripped and `// ...` marks lines left out, nothing else is changed. Burn blocks are copied from `scripts/burn_reference/src/bin/mnist_bench.rs`, an in-tree binary that calls burn (package `burn-reference`, `scripts/burn_reference/Cargo.toml:4`), not from a burn checkout. No cargo ran for this page's commands, so none of them was run here. The tree's one model server is `examples/openai_serve_gguf.rs`: GGUF only, one route, started through `serve_http` (`examples/openai_serve_gguf.rs:365-374`); the llama.cpp page's "Serve a model over HTTP" job shows it, so this page has no serving job of its own.
+How to read the blocks. Omega and proxima blocks are copied from the cited lines of files compiled in this repo; leading indentation is stripped and `// ...` marks lines left out, nothing else is changed. Burn blocks are copied from `scripts/burn_reference/src/bin/mnist_bench.rs`, an in-tree binary that calls burn (package `burn-reference`, `scripts/burn_reference/Cargo.toml:4`), not from a burn checkout. No cargo ran for this page's commands, so none of them was run here. The tree's one model server is `examples/openai_serve_gguf.rs`: GGUF only, one route, started through `serve_http` (`examples/openai_serve_gguf.rs:374`); the llama.cpp page's "Serve a model over HTTP" job shows it, so this page has no serving job of its own.
 
 ### Run a model on a chosen backend
 

@@ -91,7 +91,7 @@ Source: `drive_throughput` (`tools/rekt/src/engine.rs:667-670`). Its next functi
 
 Microbench:
 
-rerun pending. The bench exists, `tools/rekt/scripts/bench_vs_wrk.sh` (rekt, wrk and hey against `bench_target`, `:100-108`) and `tools/rekt/scripts/bench_h1_matrix.sh:168-190`, but this run's data has no line for it: no rekt, wrk or oha output was collected. Each arm must time requests per second at the same connection count and duration against the same server.
+rerun pending. The bench exists, `tools/rekt/scripts/bench_vs_wrk.sh` (rekt, wrk and hey against `bench_target`, `:2`; the three `run_arm` calls, `:100-108`) and `tools/rekt/scripts/bench_h1_matrix.sh:168-190`, but this run's data has no line for it: no rekt, wrk or oha output was collected. Each arm must time requests per second at the same connection count and duration against the same server.
 
 What proxima adds or lacks for this job:
 
