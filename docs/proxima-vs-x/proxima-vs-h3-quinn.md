@@ -285,7 +285,7 @@ cargo bench -p proxima-protocols --bench quic_bench_c15_newreno --features quic
 Features are each bench's `required-features` in `Cargo.toml`:
 `./Cargo.toml:1448-1451` (`h3_native_vs_quinn`), `:1193-1195` (`bench_h3_upstream`), `:1430-1433`
 (`h3_runtime_swap`), `:1436-1439` (`h3_tail_scaling`), `:1442-1445` (`h3_tail_multi_conn`);
-`proxima-protocols/Cargo.toml:582` (`quic_bench_c1_varint`), `:587`
+`proxima-protocols/Cargo.toml:584` (`quic_bench_c1_varint`), `:589`
 (`quic_bench_c2_packet_header`) and `:642` (`quic_bench_c15_newreno`).
 Notes:
 

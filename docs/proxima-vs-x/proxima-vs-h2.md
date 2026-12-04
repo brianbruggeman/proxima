@@ -287,7 +287,7 @@ cargo bench -p proxima-protocols --bench hpack_huffman --features hpack
 
 Features are the `required-features` lines in `Cargo.toml`:
 `h2_native_frame` `./Cargo.toml:1358-1361`, `h2_native_vs_h2_crate` `:1364-1367`, `h2_native_vs_h2_crate_e2e` `:1370-1373`,
-`h2_native_vs_h2_crate_tail` `:1376-1379`, `h2_native_vs_h2_crate_alloc` `:1382-1385`; and `proxima-protocols/Cargo.toml:483`
+`h2_native_vs_h2_crate_tail` `:1376-1379`, `h2_native_vs_h2_crate_alloc` `:1382-1385`; and `proxima-protocols/Cargo.toml:485`
 (`hpack_huffman`). `tail` and `alloc` are not criterion benches; they print
 their own tables (`h2_native_vs_h2_crate_tail.rs:21-23`,
 `h2_native_vs_h2_crate_alloc.rs:12-16`). Not run in this pass.

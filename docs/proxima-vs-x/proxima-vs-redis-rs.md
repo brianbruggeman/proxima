@@ -4,7 +4,7 @@ Counterpart: `proxima-redis` (async client `Pipe` and blocking driver under feat
 
 Status: partial. The codec has bench arms against `redis-protocol` and against a hand-rolled parser. No bench, test or log compares the client, pipelining, pub/sub or the server against redis-rs.
 
-Proof redis-rs is absent (run 2026-12-03): `grep -n -E '^name = "(redis|redis-async|redis-protocol)"' Cargo.lock` returns only `5803:name = "redis-protocol"`; `grep -rn -E '^\s*redis\s*=' --include=Cargo.toml . --exclude-dir=.wt --exclude-dir=target` returns only `proxima-protocols/Cargo.toml:191`, which is the `redis` codec feature, not a dependency. The redis-protocol baseline is a dev-dependency (`./Cargo.toml:217,458`, `proxima-protocols/Cargo.toml:382`). `proxima-redis/src/client/mod.rs:1-2` says "no `redis` crate".
+Proof redis-rs is absent (run 2026-12-03): `grep -n -E '^name = "(redis|redis-async|redis-protocol)"' Cargo.lock` returns only `5803:name = "redis-protocol"`; `grep -rn -E '^\s*redis\s*=' --include=Cargo.toml . --exclude-dir=.wt --exclude-dir=target` returns only `proxima-protocols/Cargo.toml:191`, which is the `redis` codec feature, not a dependency. The redis-protocol baseline is a dev-dependency (`./Cargo.toml:217,458`, `proxima-protocols/Cargo.toml:384`). `proxima-redis/src/client/mod.rs:1-2` says "no `redis` crate".
 
 ## Use it
 
@@ -252,7 +252,7 @@ Fresh-run table. Every number comes from one run at commit `930bb0fcb18` on `i7-
 cargo bench -p proxima-protocols --bench bench_redis --features redis
 ```
 
-`required-features = ["redis"]` is at `proxima-protocols/Cargo.toml:567`; the `[[bench]]` entry is `:564-567`.
+`required-features = ["redis"]` is at `proxima-protocols/Cargo.toml:569`; the `[[bench]]` entry is `:566-569`.
 
 ## Run it
 
@@ -260,7 +260,7 @@ Run from the repo root.
 
 | target | command |
 |---|---|
-| codec arms above | `cargo bench -p proxima-protocols --bench bench_redis --features redis` (`proxima-protocols/Cargo.toml:564-567`) |
+| codec arms above | `cargo bench -p proxima-protocols --bench bench_redis --features redis` (`proxima-protocols/Cargo.toml:566-569`) |
 | no-server proof gate | `bash scripts/proxima-redis-gate.sh` (runs `cargo nextest`, `scripts/proxima-redis-gate.sh:34-45`) |
 | capture real server bytes with proxima's own client | `REDIS_REAL_HOST=127.0.0.1 REDIS_REAL_PORT=6379 cargo run -p proxima-redis --features client --example capture_realredis` against `docker run --rm -p 6379:6379 redis:7` (`proxima-redis/Cargo.toml:104-106`, `examples/capture_realredis.rs:12-15`) |
 

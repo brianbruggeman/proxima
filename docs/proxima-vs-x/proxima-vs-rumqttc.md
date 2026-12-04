@@ -2,7 +2,7 @@
 
 Counterpart: `proxima-mqtt`, an MQTT v3.1.1 facade over the sans-IO codec in `proxima_protocols::mqtt`: an async client pipe (`MqttClientUpstream`) driving a sans-IO `ClientSession`, and a listener-side pub/sub broker (`MqttBroker`, mounted as `MqttAnyProtocol`) (`proxima-mqtt/src/lib.rs:1-23`). Incumbent: rumqttc. No copy of rumqttc is in `<cargo registry src>/*/`, `Cargo.lock` or any `Cargo.toml` (`grep -rniE 'rdkafka|lapin|rumqtt|hickory-(resolver|client|server|net)|trust-dns' --include=Cargo.toml --include=Cargo.lock .`, excluding `.wt/`, `target/`, `.claude/`, matches nothing, run 2026-12-03). Every rumqttc fact is "upstream docs, not verified here".
 
-Status: partial. The bench compares parsers, not clients. Its incumbent crate arm is `mqttbytes` 0.6.0 (`./Cargo.lock:3077-3078`, a dev-dependency at `proxima-protocols/Cargo.toml:368`, pin `./Cargo.toml:194`). Its registry manifest says "MQTT 4/5 serialization and deserialization" and names the repository `github.com/bytebeamio/rumqtt` (`mqttbytes-0.6.0/Cargo.toml:17,22`). Whether rumqttc embeds this crate is upstream docs, not verified here. `proxima-protocols/src/mqtt/mod.rs:16` names `rumqttd` and `ntex-mqtt` as reference crates; the bench uses neither.
+Status: partial. The bench compares parsers, not clients. Its incumbent crate arm is `mqttbytes` 0.6.0 (`./Cargo.lock:3077-3078`, a dev-dependency at `proxima-protocols/Cargo.toml:370`, pin `./Cargo.toml:194`). Its registry manifest says "MQTT 4/5 serialization and deserialization" and names the repository `github.com/bytebeamio/rumqtt` (`mqttbytes-0.6.0/Cargo.toml:17,22`). Whether rumqttc embeds this crate is upstream docs, not verified here. `proxima-protocols/src/mqtt/mod.rs:16` names `rumqttd` and `ntex-mqtt` as reference crates; the bench uses neither.
 
 The functional gap is larger than any parser delta: proxima-mqtt is v3.1.1 only, has no will, no retained storage, no QoS 2 publish from its client, and its broker delivers every message at QoS 0.
 
@@ -299,7 +299,7 @@ The incumbent arm is one of two kinds, named per row. `mqttbytes` is the crate `
 cargo bench -p proxima-protocols --bench bench_mqtt --features mqtt
 ```
 
-`required-features = ["mqtt"]` is at `proxima-protocols/Cargo.toml:413`; the `[[bench]]` entry is `:410-413`, and `mqtt = ["link-alloc","dep:thiserror"]` is at `:83`.
+`required-features = ["mqtt"]` is at `proxima-protocols/Cargo.toml:415`; the `[[bench]]` entry is `:412-415`, and `mqtt = ["link-alloc","dep:thiserror"]` is at `:83`.
 
 ## Run it
 
@@ -307,7 +307,7 @@ Run from the repo root.
 
 | target | command |
 |---|---|
-| codec arms above | `cargo bench -p proxima-protocols --bench bench_mqtt --features mqtt` (`proxima-protocols/Cargo.toml:410-413`) |
+| codec arms above | `cargo bench -p proxima-protocols --bench bench_mqtt --features mqtt` (`proxima-protocols/Cargo.toml:412-415`) |
 
 Criterion output lands in `target/criterion/`.
 

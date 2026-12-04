@@ -6,7 +6,7 @@ Status: not measured. No client-vs-client arm exists. The one incumbent arm is a
 
 What hurts first: proxima-kafka speaks API version 0 of four requests and nothing else (`proxima-kafka/src/wire.rs:70-75`). It has no consumer groups, offset commit, compression, SASL, TLS, idempotent producer or transactions. It does not replace an rdkafka producer or consumer.
 
-Dependency grep, run 2026-12-03: `grep -rniE 'rdkafka|lapin|rumqtt|hickory-(resolver|client|server|net)|trust-dns' --include=Cargo.toml --include=Cargo.lock .` (excluding `.wt/`, `target/`, `.claude/`) matches nothing. The codec crates are different: `kafka-protocol` 0.17.0 is a dev-dependency of `proxima-protocols` (`proxima-protocols/Cargo.toml:367`, pin `./Cargo.toml:188`, `./Cargo.lock:2719-2720`), and its registry copy exists. It is a wire crate, not a client.
+Dependency grep, run 2026-12-03: `grep -rniE 'rdkafka|lapin|rumqtt|hickory-(resolver|client|server|net)|trust-dns' --include=Cargo.toml --include=Cargo.lock .` (excluding `.wt/`, `target/`, `.claude/`) matches nothing. The codec crates are different: `kafka-protocol` 0.17.0 is a dev-dependency of `proxima-protocols` (`proxima-protocols/Cargo.toml:368`, pin `./Cargo.toml:188`, `./Cargo.lock:2719-2720`), and its registry copy exists. It is a wire crate, not a client.
 
 ## Use it
 
@@ -216,7 +216,7 @@ The incumbent arm is one of two kinds, named per row. `kafka_protocol` is the cr
 cargo bench -p proxima-protocols --bench bench_kafka --features kafka
 ```
 
-`required-features = ["kafka"]` is at `proxima-protocols/Cargo.toml:423`; the `[[bench]]` entry is `:420-423`, and `kafka = ["dep:thiserror"]` is at `:87`.
+`required-features = ["kafka"]` is at `proxima-protocols/Cargo.toml:425`; the `[[bench]]` entry is `:422-425`, and `kafka = ["dep:thiserror"]` is at `:87`.
 
 ## Run it
 
@@ -224,7 +224,7 @@ Run from the repo root.
 
 | target | command |
 |---|---|
-| codec arms above | `cargo bench -p proxima-protocols --bench bench_kafka --features kafka` (`proxima-protocols/Cargo.toml:420-423`) |
+| codec arms above | `cargo bench -p proxima-protocols --bench bench_kafka --features kafka` (`proxima-protocols/Cargo.toml:422-425`) |
 
 Criterion output lands in `target/criterion/`.
 

@@ -179,7 +179,7 @@ The incumbent arm is one of two kinds, named per row. `amq_protocol` is the crat
 cargo bench -p proxima-protocols --bench bench_amqp --features amqp
 ```
 
-`required-features = ["amqp"]` is at `proxima-protocols/Cargo.toml:418`; the `[[bench]]` entry is `:415-418`, and `amqp = ["dep:thiserror"]` is at `:85`.
+`required-features = ["amqp"]` is at `proxima-protocols/Cargo.toml:420`; the `[[bench]]` entry is `:417-420`, and `amqp = ["dep:thiserror"]` is at `:85`.
 
 ## Run it
 
@@ -187,7 +187,7 @@ Run from the repo root.
 
 | target | command |
 |---|---|
-| codec arms above | `cargo bench -p proxima-protocols --bench bench_amqp --features amqp` (`proxima-protocols/Cargo.toml:415-418`) |
+| codec arms above | `cargo bench -p proxima-protocols --bench bench_amqp --features amqp` (`proxima-protocols/Cargo.toml:417-420`) |
 
 Criterion output lands in `target/criterion/`.
 

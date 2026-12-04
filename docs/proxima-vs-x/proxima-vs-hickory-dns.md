@@ -1,6 +1,6 @@
 # proxima vs hickory-dns
 
-Counterpart: `proxima-dns`, a stub resolver client pipe (`DnsClientUpstream`) and UDP and TCP servers (`DnsUdpAnyProtocol`, `DnsAnyProtocol`, `DnsDatagramProtocol`) over the sans-IO RFC 1035 codec in `proxima_protocols::dns` (`proxima-dns/src/lib.rs:1-29`). Incumbent: the hickory-dns family. The only member present locally is `hickory-proto` 0.26.1, a protocol crate (`./Cargo.lock:2219-2220`; registry copy `<cargo registry src>/index.crates.io-1949cf8c6b5b557f/hickory-proto-0.26.1`). No `hickory-resolver`, `hickory-client`, `hickory-server`, `hickory-net` or `trust-dns` crate is in the registry, `Cargo.lock` or any `Cargo.toml` (`grep -rniE 'rdkafka|lapin|rumqtt|hickory-(resolver|client|server|net)|trust-dns' --include=Cargo.toml --include=Cargo.lock .`, excluding `.wt/`, `target/`, `.claude/`, matches nothing, run 2026-12-03). `hickory-proto` is a dev-dependency of `proxima-protocols` (`proxima-protocols/Cargo.toml:366`, pin `./Cargo.toml:178`). Every fact about the hickory resolver, client and server is "upstream docs, not verified here".
+Counterpart: `proxima-dns`, a stub resolver client pipe (`DnsClientUpstream`) and UDP and TCP servers (`DnsUdpAnyProtocol`, `DnsAnyProtocol`, `DnsDatagramProtocol`) over the sans-IO RFC 1035 codec in `proxima_protocols::dns` (`proxima-dns/src/lib.rs:1-29`). Incumbent: the hickory-dns family. The only member present locally is `hickory-proto` 0.26.1, a protocol crate (`./Cargo.lock:2219-2220`; registry copy `<cargo registry src>/index.crates.io-1949cf8c6b5b557f/hickory-proto-0.26.1`). No `hickory-resolver`, `hickory-client`, `hickory-server`, `hickory-net` or `trust-dns` crate is in the registry, `Cargo.lock` or any `Cargo.toml` (`grep -rniE 'rdkafka|lapin|rumqtt|hickory-(resolver|client|server|net)|trust-dns' --include=Cargo.toml --include=Cargo.lock .`, excluding `.wt/`, `target/`, `.claude/`, matches nothing, run 2026-12-03). `hickory-proto` is a dev-dependency of `proxima-protocols` (`proxima-protocols/Cargo.toml:367`, pin `./Cargo.toml:178`). Every fact about the hickory resolver, client and server is "upstream docs, not verified here".
 
 Status: partial. A codec-level comparison exists against `hickory-proto`; its own header calls it "NOT a like-for-like comparison" and a "sizing reference" (`bench_dns.rs:25-29`). No resolver-vs-resolver or server arm exists.
 
@@ -166,7 +166,7 @@ fn workload_count_a_records_proxima(msg: &[u8]) -> usize {
 }
 ```
 
-Source: `workload_count_a_records_proxima` (`proxima-protocols/benches/bench_dns.rs:348-362`). The hickory arm of the same bench is the compiled call site of the incumbent (`proxima-protocols/benches/bench_dns.rs:364-372`). Run: `cargo bench -p proxima-protocols --bench bench_dns --features dns` (`proxima-protocols/Cargo.toml:391-394`). The numbers are in the table under this job. The bench's own header calls the comparison "NOT a like-for-like comparison" and a "sizing reference" (`proxima-protocols/benches/bench_dns.rs:25-29`).
+Source: `workload_count_a_records_proxima` (`proxima-protocols/benches/bench_dns.rs:348-362`). The hickory arm of the same bench is the compiled call site of the incumbent (`proxima-protocols/benches/bench_dns.rs:364-372`). Run: `cargo bench -p proxima-protocols --bench bench_dns --features dns` (`proxima-protocols/Cargo.toml:393-396`). The numbers are in the table under this job. The bench's own header calls the comparison "NOT a like-for-like comparison" and a "sizing reference" (`proxima-protocols/benches/bench_dns.rs:25-29`).
 
 Microbench:
 
@@ -221,7 +221,7 @@ The incumbent arm is one of two kinds, named per row. `dns_parse_hickory` and `d
 cargo bench -p proxima-protocols --bench bench_dns --features dns
 ```
 
-`required-features = ["dns"]` is at `proxima-protocols/Cargo.toml:394`; the `[[bench]]` entry is `:391-394`, and `dns = ["link-alloc"]` is at `:65`.
+`required-features = ["dns"]` is at `proxima-protocols/Cargo.toml:396`; the `[[bench]]` entry is `:393-396`, and `dns = ["link-alloc"]` is at `:65`.
 
 ## Run it
 
@@ -229,7 +229,7 @@ Run from the repo root.
 
 | target | command |
 |---|---|
-| codec arms above | `cargo bench -p proxima-protocols --bench bench_dns --features dns` (`proxima-protocols/Cargo.toml:391-394`) |
+| codec arms above | `cargo bench -p proxima-protocols --bench bench_dns --features dns` (`proxima-protocols/Cargo.toml:393-396`) |
 
 Criterion output lands in `target/criterion/`.
 

@@ -257,7 +257,7 @@ group.bench_with_input(
 );
 ```
 
-Source: `bench_with_input` (`proxima-protocols/benches/bench_http1_codec_trait.rs:55-89`), whose arms are `concrete` at `:56`, `trait` at `:68` and `httparse` at `:79`; the three arms are named at `proxima-protocols/benches/bench_http1_codec_trait.rs:15-22`, with 6, 30 and 80 headers (`proxima-protocols/benches/bench_http1_codec_trait.rs:51`). Run: `cargo bench -p proxima-protocols --bench bench_http1_codec_trait --features http1_codec-codec-trait` (`proxima-protocols/Cargo.toml:506-508`). The numbers are in the table under this job and in Measured.
+Source: `bench_with_input` (`proxima-protocols/benches/bench_http1_codec_trait.rs:55-89`), whose arms are `concrete` at `:56`, `trait` at `:68` and `httparse` at `:79`; the three arms are named at `proxima-protocols/benches/bench_http1_codec_trait.rs:15-22`, with 6, 30 and 80 headers (`proxima-protocols/benches/bench_http1_codec_trait.rs:51`). Run: `cargo bench -p proxima-protocols --bench bench_http1_codec_trait --features http1_codec-codec-trait` (`proxima-protocols/Cargo.toml:508-510`). The numbers are in the table under this job and in Measured.
 
 Microbench:
 
@@ -344,7 +344,7 @@ cargo bench --bench h1_dispatch
 ```
 
 - `bench_http1_codec_trait` needs `http1_codec-codec-trait`
-  (`proxima-protocols/Cargo.toml:506-508`). Criterion output lands in
+  (`proxima-protocols/Cargo.toml:508-510`). Criterion output lands in
   `target/criterion/`.
 - `h1_dispatch` (`./Cargo.toml:1303-1306`) lists no `required-features`. It
   times `parse_head`, then a full `Connection` round trip with and without a
