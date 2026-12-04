@@ -76,6 +76,16 @@ pub fn parse_supported_ops(lower_rs_source: &str) -> Result<Vec<&str>, OpCoverag
 /// this parser expects.
 pub fn render_markdown(lower_rs_source: &str) -> Result<String, OpCoverageParseError> {
     let ops = parse_supported_ops(lower_rs_source)?;
+    let mut out = markdown_preamble(ops.len());
+    out.push_str("| onnx op |\n");
+    out.push_str("| --- |\n");
+    for op in ops {
+        let _ = writeln!(out, "| {op} |");
+    }
+    Ok(out)
+}
+
+fn markdown_preamble(op_count: usize) -> String {
     let mut out = String::new();
     let _ = writeln!(out, "# proxima-onnx op lowering coverage\n");
     let _ = writeln!(
@@ -88,15 +98,9 @@ pub fn render_markdown(lower_rs_source: &str) -> Result<String, OpCoverageParseE
     );
     let _ = writeln!(
         out,
-        "{} ops lower today; any ONNX op not in this list hits `LowerError::UnsupportedOp`.\n",
-        ops.len()
+        "{op_count} ops lower today; any ONNX op not in this list hits `LowerError::UnsupportedOp`.\n"
     );
-    out.push_str("| onnx op |\n");
-    out.push_str("| --- |\n");
-    for op in ops {
-        let _ = writeln!(out, "| {op} |");
-    }
-    Ok(out)
+    out
 }
 
 #[cfg(test)]
