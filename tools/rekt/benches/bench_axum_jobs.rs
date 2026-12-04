@@ -1,4 +1,4 @@
-// the proxima-vs-axum page's jobs 1-6, each run as the page's two code paths on the same request.
+// the proxima-vs-axum page's jobs 1-7, each run as the page's two code paths on the same request.
 //   in_process: one request, no socket. axum: tower `oneshot` on a router clone. proxima: `SendPipe::call` on
 //               the App's router handle with a `Request<Bytes>`. request construction is excluded from the
 //               timing (iter_batched); the timing covers dispatch plus collecting the full response body.
@@ -14,6 +14,20 @@
 //   from the bind call to the last response byte; app, router and runtime construction are excluded. the per-phase
 //   means (bind, bind to connect, bind to response) print to stderr after the group. "first accept" is the client-side
 //   connect, which completes in the kernel backlog before either server task runs accept.
+// shutdown (job 7): per iteration, one request is held in the handler (arrived signal, then a release gate), then the
+//   shutdown signal fires and the gate opens in the same step. proxima: `Server::drain` (examples/hello/main.rs:53-58
+//   waits on the same Shutdown that `run_until_signal` consumes), joined with the release so the stop is sent first.
+//   axum: `with_graceful_shutdown` fed by a oneshot, then the release. the timed window runs from the signal to the
+//   server future completing; after it, parity asserts the held request was answered and the listener refuses new
+//   connections. a fresh app or listener is built per iteration, outside the window, and torn down before the next.
+//   the request is sent keep-alive and its connection stays open and idle through the drain, so the window includes
+//   closing it: both arms must close it (axum's graceful shutdown does; proxima does since 8677a026a3a, where
+//   proxima-http/src/http1/serve.rs:230-254 races the idle read against `drain_signalled`, and 51423a7d474 wakes the drain
+//   wait on `requests_idle`, proxima-http/src/any_listener.rs:1244-1260). after the window, each arm asserts the server
+//   closed that idle connection; before 8677a026a3a the drain waited out the drain timeout (default 30 s) for it.
+//   `iter_custom` runs exactly `iters` real drains with setup outside the timer. each proxima drain schedules a 5 s
+//   timeout (proxima-primitives/src/sync/shutdown.rs:223, BROADCAST_DROP_DEADLINE at :162); since 4a810420916 those wakes
+//   run on one shared timer thread (proxima-core/src/time/drivers/std_thread.rs:92-100, :148-155), not a thread each.
 // before timing, each pair must return the same status and body bytes or the bench exits non-zero.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -21,6 +35,7 @@ use std::future::Future;
 use std::hint::black_box;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::sync::mpsc;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -33,7 +48,9 @@ use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response as AxumResponse};
 use axum::routing::{get, post};
 use criterion::{BatchSize, Criterion, criterion_group, criterion_main};
+use futures::channel::oneshot;
 use futures::executor::block_on;
+use futures::future::join;
 use proxima::mount::MethodFilter;
 use proxima::server::Server;
 use proxima::{App, Auth, ListenerSpec, PipeHandle, ProximaError, Request, Response, RunConfig, SendPipe, into_handle};
@@ -656,6 +673,166 @@ fn bench_serve(c: &mut Criterion) {
     report_phases("axum", axum_phases, axum_iters);
 }
 
+struct Held {
+    arrived: mpsc::Sender<()>,
+    release: Mutex<Option<oneshot::Receiver<()>>>,
+}
+
+impl Held {
+    async fn hold(&self) {
+        let _ = self.arrived.send(());
+        let release = self
+            .release
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        if let Some(release) = release {
+            let _ = release.await;
+        }
+    }
+}
+
+struct HeldPipe {
+    held: Arc<Held>,
+}
+
+impl SendPipe for HeldPipe {
+    type In = Request<Bytes>;
+    type Out = Response<Bytes>;
+    type Err = ProximaError;
+
+    fn call(&self, _request: Request<Bytes>) -> impl Future<Output = Result<Response<Bytes>, ProximaError>> + Send {
+        let held = self.held.clone();
+        async move {
+            held.hold().await;
+            hello_reply()
+        }
+    }
+}
+
+struct InFlight {
+    held: Arc<Held>,
+    arrived: mpsc::Receiver<()>,
+    release: oneshot::Sender<()>,
+}
+
+fn in_flight_gate() -> InFlight {
+    let (arrived_tx, arrived) = mpsc::channel();
+    let (release, release_rx) = oneshot::channel();
+    let held = Arc::new(Held {
+        arrived: arrived_tx,
+        release: Mutex::new(Some(release_rx)),
+    });
+    InFlight { held, arrived, release }
+}
+
+fn send_and_await_arrival(addr: SocketAddr, raw: &[u8], arrived: &mpsc::Receiver<()>) -> TcpStream {
+    let mut stream = connect(addr);
+    or_fail(
+        stream
+            .write_all(raw)
+            .map_err(|error| error.to_string()),
+    );
+    or_fail(
+        arrived
+            .recv_timeout(Duration::from_secs(5))
+            .map_err(|_| "the request never reached the handler".to_string()),
+    );
+    stream
+}
+
+fn assert_refused(addr: SocketAddr, side: &str) {
+    if TcpStream::connect(addr).is_ok() {
+        fail(&format!("{side}: the listener still accepts after the drain finished"));
+    }
+}
+
+fn assert_idle_connection_closed(stream: &mut TcpStream, side: &str) {
+    or_fail(stream.set_read_timeout(Some(Duration::from_millis(200))));
+    let mut rest = [0u8; 1];
+    if !matches!(stream.read(&mut rest), Ok(0)) {
+        fail(&format!("{side}: the idle keep-alive connection was not closed by the drain"));
+    }
+}
+
+fn shutdown_proxima_once(raw: &[u8]) -> (Duration, Reply) {
+    let gate = in_flight_gate();
+    let app = or_fail(
+        App::builder()
+            .with_defaults()
+            .and_then(|builder| builder.with_runtime_cores(1).build()),
+    );
+    or_fail(app.mount("/", into_handle(HeldPipe { held: gate.held.clone() })));
+    let addr = free_addr();
+    let config = RunConfig::http(addr);
+    let server = or_fail(block_on(app.serve(config)));
+    let mut stream = send_and_await_arrival(addr, raw, &gate.arrived);
+    let release = gate.release;
+    let started = Instant::now();
+    block_on(join(server.drain(), async move {
+        let _ = release.send(());
+    }));
+    let drained = started.elapsed();
+    let mut buf = Vec::new();
+    let (status, body_start) = or_fail(read_reply(&mut stream, &mut buf));
+    assert_refused(addr, "proxima");
+    assert_idle_connection_closed(&mut stream, "proxima");
+    (drained, (status, Bytes::copy_from_slice(&buf[body_start..])))
+}
+
+fn shutdown_axum_once(runtime: &tokio::runtime::Runtime, raw: &[u8]) -> (Duration, Reply) {
+    let gate = in_flight_gate();
+    let held = gate.held.clone();
+    let router = Router::new().route(
+        "/",
+        get(move || {
+            let held = held.clone();
+            async move {
+                held.hold().await;
+                HELLO
+            }
+        }),
+    );
+    let listener = or_fail(runtime.block_on(tokio::net::TcpListener::bind("127.0.0.1:0")));
+    let addr = or_fail(listener.local_addr());
+    let (stop, stopped) = oneshot::channel::<()>();
+    let task = runtime.spawn(async move {
+        let _ = axum::serve(listener, router)
+            .with_graceful_shutdown(async move {
+                let _ = stopped.await;
+            })
+            .await;
+    });
+    let mut stream = send_and_await_arrival(addr, raw, &gate.arrived);
+    let started = Instant::now();
+    let _ = stop.send(());
+    let _ = gate.release.send(());
+    or_fail(runtime.block_on(task));
+    let drained = started.elapsed();
+    let mut buf = Vec::new();
+    let (status, body_start) = or_fail(read_reply(&mut stream, &mut buf));
+    assert_refused(addr, "axum");
+    assert_idle_connection_closed(&mut stream, "axum");
+    (drained, (status, Bytes::copy_from_slice(&buf[body_start..])))
+}
+
+fn timed_drains(iters: u64, mut once: impl FnMut() -> Duration) -> Duration {
+    (0..iters).map(|_| once()).sum()
+}
+
+fn bench_shutdown(c: &mut Criterion) {
+    let job = Job::Hello;
+    let raw = raw_bytes(&job.spec());
+    let runtime = axum_runtime();
+    let (_, proxima) = shutdown_proxima_once(&raw);
+    let (_, axum) = shutdown_axum_once(&runtime, &raw);
+    assert_same_reply(job, &job.spec(), &proxima, &axum);
+    let mut group = c.benchmark_group("axum_jobs/shutdown");
+    group.bench_function("proxima", |b| b.iter_custom(|iters| timed_drains(iters, || shutdown_proxima_once(&raw).0)));
+    group.bench_function("axum", |b| b.iter_custom(|iters| timed_drains(iters, || shutdown_axum_once(&runtime, &raw).0)));
+    group.finish();
+}
+
 fn bench_jobs(c: &mut Criterion) {
     for job in JOBS {
         bench_job(c, job);
@@ -665,6 +842,6 @@ fn bench_jobs(c: &mut Criterion) {
 criterion_group! {
     name = benches;
     config = Criterion::default().warm_up_time(Duration::from_secs(1)).measurement_time(Duration::from_secs(3));
-    targets = bench_jobs, bench_serve
+    targets = bench_jobs, bench_serve, bench_shutdown
 }
 criterion_main!(benches);
