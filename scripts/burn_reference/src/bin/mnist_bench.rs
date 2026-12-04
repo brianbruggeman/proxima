@@ -135,8 +135,8 @@ fn main() {
     for round in 0..round_count {
         let mut per_image_ns: Vec<u64> = Vec::with_capacity(raw_images.len());
         for raw_image in &raw_images {
-            let image_data: Vec<f32> = raw_image.iter().map(|&pixel| pixel as f32).collect();
             let start = Instant::now();
+            let image_data: Vec<f32> = raw_image.iter().map(|&pixel| pixel as f32).collect();
             let input = Tensor::<Backend, 1>::from_floats(image_data.as_slice(), &device).reshape([1, 1, 28, 28]);
             let input = ((input / 255) - 0.1307) / 0.3081;
             let output = model.forward(input);

@@ -78,7 +78,7 @@ fn idx_header(bytes: &[u8]) -> (usize, Vec<usize>) {
     (item_count, extents)
 }
 
-fn load_normalized_images(path: &Path, limit: usize) -> Vec<Vec<f32>> {
+fn load_raw_images(path: &Path, limit: usize) -> Vec<Vec<u8>> {
     let bytes = fs::read(path).expect("read idx3 image file");
     let (item_count, extents) = idx_header(&bytes);
     let pixel_count = extents.iter().product::<usize>();
@@ -87,10 +87,7 @@ fn load_normalized_images(path: &Path, limit: usize) -> Vec<Vec<f32>> {
     (0..take)
         .map(|image_index| {
             let start = header_length + image_index * pixel_count;
-            bytes[start..start + pixel_count]
-                .iter()
-                .map(|&pixel| ((pixel as f32 / 255.0) - 0.1307) / 0.3081)
-                .collect()
+            bytes[start..start + pixel_count].to_vec()
         })
         .collect()
 }
@@ -174,8 +171,14 @@ fn main() {
         .map(|(name, data)| (name.as_str(), data.as_slice()))
         .collect();
 
-    let images = load_normalized_images(&test_images_path(), TEST_IMAGES_COUNT);
+    let images = load_raw_images(&test_images_path(), TEST_IMAGES_COUNT);
     let labels = load_labels(&test_labels_path(), TEST_IMAGES_COUNT);
+    // the per-image conversion every timed window runs: raw idx bytes to normalized pixels.
+    let normalize_pixels = |raw: &[u8]| -> Vec<_> {
+        raw.iter()
+            .map(|&pixel| ((pixel as f32 / 255.0) - 0.1307) / 0.3081)
+            .collect()
+    };
     assert_eq!(
         images.len(),
         labels.len(),
@@ -191,8 +194,9 @@ fn main() {
     // wrong function. Evaluated once, outside criterion's own timed loop.
     let mut correct = 0usize;
     for (image, &label) in images.iter().zip(labels.iter()) {
+        let pixels = normalize_pixels(image);
         let mut named = initializers.clone();
-        named.push((graph_input_name.as_str(), image.as_slice()));
+        named.push((graph_input_name.as_str(), pixels.as_slice()));
         let evaluated =
             proxima_tensor::cpu::evaluate_named(&lowered.program, &[], &named, &[output_node])
                 .expect("evaluate real mnist image");
@@ -235,19 +239,24 @@ fn main() {
     // p95, not just criterion's mean+CI) over one full pass of the 1000
     // real images, one warm-up pass first.
     let mut named = initializers.clone();
-    named.push((graph_input_name.as_str(), images[0].as_slice()));
+    let warm_pixels = normalize_pixels(&images[0]);
+    named.push((graph_input_name.as_str(), warm_pixels.as_slice()));
     let _ = proxima_tensor::cpu::evaluate_named(&lowered.program, &[], &named, &[output_node])
         .expect("warm-up eval");
 
     let mut per_image_ns: Vec<u64> = Vec::with_capacity(images.len());
     for image in &images {
-        let mut named = initializers.clone();
-        named.push((graph_input_name.as_str(), image.as_slice()));
         let start = Instant::now();
+        let pixels = normalize_pixels(image);
+        let mut named = initializers.clone();
+        named.push((graph_input_name.as_str(), pixels.as_slice()));
         let evaluated =
             proxima_tensor::cpu::evaluate_named(&lowered.program, &[], &named, &[output_node])
                 .expect("evaluate");
-        std::hint::black_box(&evaluated);
+        let logits = evaluated
+            .get(output_node)
+            .expect("real mnist output present");
+        std::hint::black_box(logits);
         per_image_ns.push(start.elapsed().as_nanos() as u64);
     }
     per_image_ns.sort_unstable();
@@ -276,10 +285,13 @@ fn main() {
         bencher.iter(|| {
             let current = index.get();
             index.set((current + 1) % images.len());
+            let pixels = normalize_pixels(&images[current]);
             let mut named = initializers.clone();
-            named.push((graph_input_name.as_str(), images[current].as_slice()));
-            proxima_tensor::cpu::evaluate_named(&lowered.program, &[], &named, &[output_node])
-                .expect("evaluate")
+            named.push((graph_input_name.as_str(), pixels.as_slice()));
+            let evaluated =
+                proxima_tensor::cpu::evaluate_named(&lowered.program, &[], &named, &[output_node])
+                    .expect("evaluate");
+            std::hint::black_box(evaluated.get(output_node).map(|(data, _shape)| data.len()))
         });
     });
     group.finish();
