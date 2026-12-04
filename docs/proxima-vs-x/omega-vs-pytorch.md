@@ -1,10 +1,10 @@
 # omega vs pytorch
 
-Counterpart of PyTorch's tensor, autograd and optimizer stack: `proxima-tensor` (the op algebra, a program as data), `proxima-autograd` (reverse-mode adjoint transform, Adam as a graph) and `omega` (lowering to Metal, CUDA, WGSL, CPU). The proxima half of one head-to-head lane, a per-step train-step bench, is in the tree. The PyTorch half is not, so this page carries no number until a harness exists on both sides and both are run.
+Counterpart of PyTorch's tensor, autograd and optimizer stack: `proxima-tensor` (the op algebra, a program as data), `proxima-autograd` (reverse-mode adjoint transform, Adam as a graph) and `omega` (lowering to Metal, CUDA, WGSL, CPU). Both halves of the head-to-head lanes are in the tree: `tools/torch-arm/benches/torch_jobs.rs` times proxima and PyTorch (libtorch through the `tch` crate) side by side on each job. No timed run has happened, so this page carries no timing number until one is run.
 
 ## Answer table
 
-Incumbent: PyTorch. No PyTorch source or install exists in this tree, so every PyTorch cell is "upstream docs, not verified here".
+Incumbent: PyTorch. No PyTorch source is in this tree; the bench arm links a libtorch binary (see Run it). The cells below are not bench output, so every PyTorch cell is "upstream docs, not verified here".
 
 | question | proxima / omega | pytorch |
 |---|---|---|
@@ -21,13 +21,13 @@ The `proxima-mlir` README and Cargo description promise a torch import path. The
 
 ## Use it
 
-Three jobs people use PyTorch for: do tensor math, train a network, and load a saved model. Each job shows omega's and proxima's code and what to know before swapping. No copy of PyTorch is on this machine (no python source, install or script in the tree imports it), so every PyTorch side reads "no copy of PyTorch on this machine; upstream docs, not verified here" and carries no code.
+Three jobs people use PyTorch for: do tensor math, train a network, and load a saved model. Each job shows omega's and proxima's code and what to know before swapping. No python source in the tree imports PyTorch, so every PyTorch side below reads "upstream docs, not verified here" and carries no code; the Microbench of each job names the `tch` call that stands in for it.
 
 Omega and proxima blocks are copied from the cited lines of files compiled in this repo; leading indentation is stripped and `// ...` marks lines left out, nothing else is changed. No cargo ran for this page's commands, so none of them was run here. The tree's one model server is `examples/openai_serve_gguf.rs`: GGUF only, one route, started through `serve_http` (`examples/openai_serve_gguf.rs:374`); the llama.cpp page's "Serve a model over HTTP" job shows it, so this page has no serving job of its own.
 
 ### Tensor math
 
-PyTorch: no copy of PyTorch on this machine; upstream docs, not verified here.
+PyTorch: upstream docs, not verified here.
 
 omega: there is no tensor value. The program is a `Vec<Op>` built first, bound to named buffers, planned once from a `RuntimeConfig`, then executed.
 
@@ -66,11 +66,18 @@ What omega adds or lacks for this job:
 - Adds: the backend is a config edit, not a `.to(device)` call on each tensor (`omega/README.md:10`).
 - Lacks: any tensor object or operator. Omega has "no tensor object and no operators" (`omega/README.md:35`), so you build `Op` values.
 
-Microbench: none in the tree yet. A bench must time one elementwise add of two 4-element f32 vectors through proxima's `execute_plan_named` (planning by `plan_named_with_config` stays outside the timer) and through a `tch` tensor add on CPU, same inputs. No bench or example times an elementwise add through `execute_plan_named`; the benches that call it, `omega/benches/q4_0_matvec.rs` and `omega/benches/attn_single_row.rs`, time a matvec and an attention row. `tools/torch-arm` does not exist.
+Microbench: `tools/torch-arm/benches/torch_jobs.rs`, group `torch_jobs/tensor_math`. Both arms run on CPU, one intra-op thread and one interop thread (`one_thread`, `torch_jobs.rs:109-113`), and a parity assert runs before any timing. The add is `bench_add` (`torch_jobs.rs:314`): `execute_plan_named` on the program of `omega/examples/omega_hello_tensor.rs:21-45`, planned by `plan_named_with_config` outside the timer (`torch_jobs.rs:322`), against a `tch` add on prebuilt tensors (`torch_jobs.rs:334-336`). The matmul ids are `bench_contraction_shape` (`torch_jobs.rs:281`), planned outside the timer the same way (`torch_jobs.rs:291`). Every cell below is a placeholder: no timed run has happened, and the correctness run's parity values are in Measured.
+
+| id | what both arms time | proxima | torch | ratio | date | machine | commit | runs |
+|---|---|---|---|---|---|---|---|---|
+| `torch_jobs/tensor_math/{proxima,torch}/add_4` | elementwise add of two 4-element vectors (`torch_jobs.rs:330-336`) | rerun pending | rerun pending | rerun pending (lower is better) | 2026-12-04 | Apple M1 Max 10 cores, macOS 15.8 | ac1418b12d9 | rerun pending |
+| `torch_jobs/tensor_math/{proxima,torch}/2x3_by_3x4` | matmul (`torch_jobs.rs:303-310`) | rerun pending | rerun pending | rerun pending (lower is better) | 2026-12-04 | Apple M1 Max 10 cores, macOS 15.8 | ac1418b12d9 | rerun pending |
+| `torch_jobs/tensor_math/{proxima,torch}/64x64` | matmul (`torch_jobs.rs:303-310`) | rerun pending | rerun pending | rerun pending (lower is better) | 2026-12-04 | Apple M1 Max 10 cores, macOS 15.8 | ac1418b12d9 | rerun pending |
+| `torch_jobs/tensor_math/{proxima,torch}/256x256` | matmul (`torch_jobs.rs:303-310`) | rerun pending | rerun pending | rerun pending (lower is better) | 2026-12-04 | Apple M1 Max 10 cores, macOS 15.8 | ac1418b12d9 | rerun pending |
 
 ### Train a network
 
-PyTorch: no copy of PyTorch on this machine; upstream docs, not verified here.
+PyTorch: upstream docs, not verified here.
 
 proxima: `differentiate` takes the forward program and the loss node and returns a backward program, built once; nothing is recorded per step. Gradients are looked up by the leaf's name.
 
@@ -94,11 +101,17 @@ What proxima adds or lacks for this job:
 - Adds: Adam is nine elementwise nodes over `(param, grad, m, v)`, with no optimizer trait (`proxima-autograd/src/optimizer.rs:1-8`).
 - Lacks: an imperative `loss.backward(); opt.step()` pair on live values. You build the programs, then run them.
 
-Microbench: none in the tree yet. A bench must time one training step (forward, backward, Adam update) through proxima's `train_step` and through `tch` (`backward` and an Adam step), same 784-128-10 MLP, batch 32, f32, CPU, one thread. The proxima side exists: `train_step` is timed at `proxima-autograd/benches/train_step_lane.rs:620`. `tools/torch-arm` does not.
+Microbench: `tools/torch-arm/benches/torch_jobs.rs`, group `torch_jobs/train_step` (`bench_train_step`, `torch_jobs.rs:646`). It times one training step (forward, backward, Adam update) through proxima's `train_step` (`torch_jobs.rs:720`) and through `tch`'s `step` (`torch_jobs.rs:737`), same 784-128-10 MLP, batch 32, f32, CPU, one thread, on real MNIST batches. The timed proxima call in the autograd lane's own bench is `train_step_lane.rs:620`. Parity runs first: 20 steps of loss on the same batches, compared at a relative tolerance of 1/1000 (`torch_jobs.rs:695-700`).
+
+| id | what both arms time | proxima | torch | ratio | date | machine | commit | runs |
+|---|---|---|---|---|---|---|---|---|
+| `torch_jobs/train_step/{proxima,torch}/mlp_784-128-10_batch_32` | one step: forward, backward, Adam update of every parameter (`torch_jobs.rs:719-722`, `:736-738`) | rerun pending | rerun pending | rerun pending (lower is better) | 2026-12-04 | Apple M1 Max 10 cores, macOS 15.8 | ac1418b12d9 | rerun pending |
+
+Loss parity before timing, from the `--test` correctness run of 2026-12-04 at commit ac1418b12d9 (`smoke.log` lines 300-301): first step proxima 2.4001122, torch 2.400112; step 20 proxima 1.1441125, torch 1.1441122; max relative diff over the 20 steps 0.00000047683716 (tolerance 1/1000). The same run printed `parity add_4`, `2x3_by_3x4`, `64x64` and `256x256` at max relative diff 0 (lines 279, 284, 289, 294) and `parity` of every tensor of the three load files at 0 (lines 307, 312, 317-320).
 
 ### Load a saved model
 
-PyTorch: no copy of PyTorch on this machine; upstream docs, not verified here.
+PyTorch: upstream docs, not verified here.
 
 proxima: the checkpoint is a GGUF or an ONNX file, not a pickle. `parse_complete` reads the sans-IO header and tensor directory, then `LoadedModel::load_with_serving` binds the weights under a `ServingConfig`.
 
@@ -135,32 +148,44 @@ What proxima adds or lacks for this job:
 - Adds: ONNX in through `proxima_onnx::lower::lower_graph` (`proxima-onnx/src/lower.rs:212`).
 - Lacks: any torch import. `proxima-mlir` promises one in its description strings but contains none (see the MLIR row above and `TODO.md:246`).
 
-Microbench: none in the tree yet. A bench must time loading one saved network, from file open to weights bound, through proxima's `parse_complete` and `load_with_serving` and through `tch` (`VarStore::load` or `CModule::load`), same weights exported to each format. The proxima side is timed in `gguf_generate`: `load_started` at `examples/gguf_generate.rs:620`, read at `:631`. `tools/torch-arm` does not exist.
+Microbench: `tools/torch-arm/benches/torch_jobs.rs`, group `torch_jobs/load_weights` (`bench_load_weights`, `torch_jobs.rs:813`). Disclosure: the example above loads a GGUF checkpoint through `load_with_serving`, and `tch` has no GGUF reader. So the bench times the weights-file step, not model binding: read the file, parse it, copy each tensor out, on one safetensors file written by `tch` (`write_weights`, `torch_jobs.rs:242`) and read by both arms. The proxima arm is `load_proxima` (`torch_jobs.rs:754`: `parse_complete` plus a copy of each payload), the torch arm is `Tensor::read_safetensors` (`torch_jobs.rs:808-810`), and a parity assert on every tensor runs first (`assert_load_parity`, `torch_jobs.rs:776`).
+
+| id | what both arms time | proxima | torch | ratio | date | machine | commit | runs |
+|---|---|---|---|---|---|---|---|---|
+| `torch_jobs/load_weights/{proxima,torch}/24_elems` | one safetensors file of 24 elements, disk to tensors in memory (`torch_jobs.rs:805-811`) | rerun pending | rerun pending | rerun pending (lower is better) | 2026-12-04 | Apple M1 Max 10 cores, macOS 15.8 | ac1418b12d9 | rerun pending |
+| `torch_jobs/load_weights/{proxima,torch}/4Mi_elems` | one safetensors file of 4Mi elements (`torch_jobs.rs:77`) | rerun pending | rerun pending | rerun pending (lower is better) | 2026-12-04 | Apple M1 Max 10 cores, macOS 15.8 | ac1418b12d9 | rerun pending |
+| `torch_jobs/load_weights/{proxima,torch}/mlp_784-128-10_batch_32` | one safetensors file of the four MLP parameters (`torch_jobs.rs:826-831`) | rerun pending | rerun pending | rerun pending (lower is better) | 2026-12-04 | Apple M1 Max 10 cores, macOS 15.8 | ac1418b12d9 | rerun pending |
 
 ## Measured
 
-Every cell below reads `rerun pending`: the rerun fills every cell, and no number from an earlier run is carried here. The one arm is the proxima side of the train-step lane; the bench header still names a Python harness (`proxima-autograd/benches/train_step_lane.rs:6-7`, `proxima-onnx/scripts/torch_reference/train_bench.py`); that path is not in the tree (the directory `proxima-onnx/scripts/` does not exist) and is not the arm to build, which is a `tch` binary, `tools/torch-arm`. The incumbent cell cannot be filled until Gaps' first item is closed. The proxima side runs `train_step` on the `proxima-tensor` CPU evaluator, not an omega GPU path. Workload: MLP 784-128-10, batch 32, Adam, real MNIST (`train_step_lane.rs:150-154`), 20 warm-up and 100 measured steps per sweep (`:157-158`).
+Every timing cell reads `rerun pending`: no timed run has happened, and no number from an earlier run is carried here. The incumbent arm is `tools/torch-arm/benches/torch_jobs.rs`; the train-lane bench header points at it (`proxima-autograd/benches/train_step_lane.rs:6-7`). The proxima side runs `train_step` on the `proxima-tensor` CPU evaluator, not an omega GPU path. Workload: MLP 784-128-10, batch 32, Adam, real MNIST (`train_step_lane.rs:150-154`), 20 warm-up and 100 measured steps per sweep (`:157-158`).
 
 | workload | numeric | backend | omega | incumbent | ratio (omega/incumbent) | better | date | machine | commit | runs |
 |---|---|---|---|---|---|---|---|---|---|---|
-| parity: per-step loss against PyTorch on the same batches | f32 | cpu | rerun pending | rerun pending | rerun pending | n/a | rerun pending | rerun pending | rerun pending | rerun pending |
+| parity: per-step loss against PyTorch on the same batches, 20 steps, max relative diff 0.00000047683716 (`--test` correctness run, no timing) | f32 | cpu | 1.1441125 at step 20 | 1.1441122 at step 20 | n/a | n/a | 2026-12-04 | Apple M1 Max 10 cores, macOS 15.8 | ac1418b12d9 | 1 |
 | train step p50, baseline sweep `train_step`, `sweep_baseline` `proxima-autograd/benches/train_step_lane.rs:606` | f32 | cpu | rerun pending | rerun pending | rerun pending | lower | rerun pending | rerun pending | rerun pending | rerun pending |
 
-The parity row has no producer on the PyTorch side yet. The bench's own convergence gate (loss must drop over the measured steps) and its arena-versus-baseline bit-identity assert (`assert_arena_bit_identical_to_baseline`, `train_step_lane.rs:724`, called at `:984`) are proxima-internal checks, not agreement with PyTorch. The bench also times a `scratch` arm and an `arena` arm (`sweep_scratch` `:640`, `sweep_arena` `:686`, `report_sweep` `:786`); they are variants of the proxima step with no PyTorch counterpart, so they have no row.
+The parity row's producer is `torch_jobs.rs:695-700` (20 steps, same ordered batches, relative tolerance 1/1000, asserted before any timing); its value is from a correctness run, `--test`, which times nothing. The bench's own convergence gate (loss must drop over the measured steps) and its arena-versus-baseline bit-identity assert (`assert_arena_bit_identical_to_baseline`, `train_step_lane.rs:724`, called at `:984`) are proxima-internal checks, not agreement with PyTorch. The bench also times a `scratch` arm and an `arena` arm (`sweep_scratch` `:640`, `sweep_arena` `:686`, `report_sweep` `:786`); they are variants of the proxima step with no PyTorch counterpart, so they have no row.
 
 `omega/benches/train_step_llama.rs` (`omega/Cargo.toml:797-800`) is not a PyTorch arm: it is configured to llama.cpp's finetune defaults (`train_step_llama.rs:1-12`).
 
 ## Run it
 
-One arm exists. It is CPU-only on a host-local MNIST idx directory, with no GPU and no model checkpoint, so it does not go through `scripts/guard-run.sh`.
+Both arms are CPU-only on a host-local MNIST idx directory, with no GPU and no model checkpoint, so they do not go through `scripts/guard-run.sh`.
+
+The PyTorch arm needs libtorch 2.15.0 (`tch` is pinned to `=0.27.0`, `tools/torch-arm/Cargo.toml:27`). The `download-libtorch` feature cannot serve this host, so fetch the archive yourself (`torch_jobs.rs:10-19`): `libtorch-macos-arm64-2.15.0.zip` from `download.pytorch.org` (`https://download.pytorch.org/libtorch/cpu/libtorch-macos-arm64-2.15.0.zip`), sha256 `9fb883c4defb251733a068c6776bc9937e5a20543ed9d5d9c88a395c287a6b70`; unpacked, `lib/libtorch_cpu.dylib` has sha256 `a4ef88210d1fc82ffcd24f4c33d2bbdb78fd4082ebcaedbd22b7d925cf19ba01` (`torch_jobs.rs:16-19`).
 
 ```
 cd <repo root>
+LIBTORCH=<libtorch> DYLD_LIBRARY_PATH=<libtorch>/lib PROXIMA_MNIST_DIR=<mnist dir> \
+  cargo bench --manifest-path tools/torch-arm/Cargo.toml --bench torch_jobs -- --save-baseline torch-jobs
 cargo bench -p proxima-autograd --bench train_step_lane --features train-step-bench -- --save-baseline train-step-lane
 ```
 
+- Add `-- --test` to the first command to run every id once with no timing: a correctness run that prints the parity lines. The command is the bench's own header, `torch_jobs.rs:40-41`.
+
 - `[[bench]] train_step_lane`, `required-features = ["train-step-bench"]`: `proxima-autograd/Cargo.toml:84-87`; the feature is defined at `:40`. The command is the bench's own header, `train_step_lane.rs:26`.
-- The bench reads MNIST idx files from the absolute path in `DATASET_DIR`, `train_step_lane.rs:147`, and clean-skips with a message when it is absent (`:969-972`). A skipped run measured nothing and is not a run.
+- The train-lane bench reads MNIST idx files from the directory `dataset_dir()` returns (`train_step_lane.rs:148-150`), the `PROXIMA_MNIST_DIR` environment variable (empty when unset), and clean-skips with a message when the files are absent (`:969-972`). The torch arm reads the same variable and panics when it is unset (`torch_jobs.rs:385-387`). A skipped run measured nothing and is not a run.
 - Run it on a quiet host (`train_step_lane.rs:24`).
 - The accuracy test of the same network, omega side only (no PyTorch run to set beside it): `cargo nextest run -p proxima-autograd -E 'test(real_mnist_mlp_trains_and_classifies_at_reference_accuracy)' --no-capture`, command from `docs/omega/03-train.md:84-85`, test at `proxima-autograd/tests/real_mnist_training.rs:327`.
 - Metal parity tests for a training step are GPU runs: `scripts/guard-run.sh 300 -- cargo val -p proxima-omega --features metal -E 'test(a_training_step_runs_on_metal_at_cpu_parity)'` (command shape from `docs/omega/03-train.md:67-68`). They compare omega's Metal step with omega's CPU step, not with PyTorch.
@@ -169,12 +194,10 @@ cargo bench -p proxima-autograd --bench train_step_lane --features train-step-be
 
 | missing comparison | artifact that closes it |
 |---|---|
-| PyTorch arm | `tools/torch-arm`, a Rust binary over the `tch` crate (libtorch) in its own workspace like `tools/ort-arm` (`tools/ort-arm/Cargo.toml:8-9`), running the same 784-128-10 MLP, batch 32, Adam, one thread, on the same idx files, printing per-step p50 and the per-step loss. The bench header names a Python path, `proxima-onnx/scripts/torch_reference/train_bench.py` (`proxima-autograd/benches/train_step_lane.rs:7`); the arm is not written in Python. Closes the Microbench of "Train a network" |
-| tensor-math arm | the same `tools/torch-arm` timing one add of two 4-element f32 tensors, and a proxima bench timing `execute_plan_named` on the program of `omega/examples/omega_hello_tensor.rs:21-45`; closes the Microbench of "Tensor math" |
-| checkpoint-load arm | `tools/torch-arm` timing `tch` load of the same weights that proxima loads through `load_with_serving` (`examples/gguf_generate.rs:621-630`), exported once to each format; closes the Microbench of "Load a saved model" |
-| parity row | the arm above emitting the loss per step on the same ordered batches the bench uses, compared against the proxima arm's loss before any timing is read |
+| timed run | `cargo bench` of `torch_jobs` on a quiet machine with `--save-baseline torch-jobs` (Run it); every timing cell above reads `rerun pending` until it is done |
+| GGUF load | a `tch`-side reader for the GGUF file `load_with_serving` binds (`examples/gguf_generate.rs:621-630`), or the same weights exported to a format both sides read; `load_weights` times only the weights-file step on safetensors |
+| allocation counts | an allocation count per arm for every id; no counter is wired into `torch_jobs.rs` |
 | PyTorch row on the page-03 workload | the same harness run for four epochs over 8,000 training images, reporting first-epoch mean loss, last-epoch mean loss and test accuracy, the three numbers of `docs/omega/03-train.md:89-91` |
-| bench dataset path | `DATASET_DIR` (`train_step_lane.rs:147`) is an absolute path on one machine; it needs to come from the environment or config for a run elsewhere |
 | omega GPU training vs PyTorch MPS or CUDA | no arm exists on either side |
 | MLIR torch import | an importer in `proxima-mlir`; `TODO.md:246` names the first measurement (ops of a torch-mlir dump that map with no new op) |
 
