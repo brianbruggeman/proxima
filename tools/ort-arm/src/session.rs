@@ -79,10 +79,19 @@ impl<'rt> EmbedSession<'rt> {
     ///
     /// # Errors
     /// any onnxruntime failure, a prefix containing NUL, or a model whose signature is not the BGE one.
-    pub fn with_profile_prefix(
+    pub fn with_profile_prefix(runtime: &'rt OrtRuntime, model_path: &Path, profile_prefix: Option<&Path>) -> Result<Self, LoadError> {
+        Self::with_options(runtime, model_path, profile_prefix, 1)
+    }
+
+    /// [`with_profile_prefix`](Self::with_profile_prefix) with an explicit `SetIntraOpNumThreads` count.
+    ///
+    /// # Errors
+    /// as [`with_profile_prefix`](Self::with_profile_prefix).
+    pub fn with_options(
         runtime: &'rt OrtRuntime,
         model_path: &Path,
         profile_prefix: Option<&Path>,
+        intra_threads: i32,
     ) -> Result<Self, LoadError> {
         let api = runtime.api();
         let prefix = profile_prefix
@@ -109,7 +118,7 @@ impl<'rt> EmbedSession<'rt> {
         unsafe {
             check(api, "CreateEnv", create_env(OrtLoggingLevel_ORT_LOGGING_LEVEL_WARNING, c"ort-arm".as_ptr(), &raw mut this.env))?;
             check(api, "CreateSessionOptions", create_options(&raw mut this.options))?;
-            check(api, "SetIntraOpNumThreads", set_intra(this.options, 1))?;
+            check(api, "SetIntraOpNumThreads", set_intra(this.options, intra_threads))?;
             check(api, "SetInterOpNumThreads", set_inter(this.options, 1))?;
             check(api, "SetSessionExecutionMode", set_mode(this.options, ExecutionMode_ORT_SEQUENTIAL))?;
             if let Some(prefix) = &prefix {

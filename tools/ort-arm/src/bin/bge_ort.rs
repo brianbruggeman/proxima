@@ -17,6 +17,7 @@ const MODEL_PATH_ENV: &str = "BGE_MODEL_PATH";
 const RUNS_ENV: &str = "BGE_ORT_RUNS";
 const EMB_DIR_ENV: &str = "BGE_ORT_EMB_DIR";
 const PROFILE_PREFIX_ENV: &str = "BGE_ORT_PROFILE_PREFIX";
+const THREADS_ENV: &str = "BGE_ORT_THREADS";
 const WARMUP_PASSES: usize = 1;
 
 /// token ids copied from `proxima-onnx/examples/bge_eval.rs::sentences()`.
@@ -43,14 +44,15 @@ fn main() -> Result<()> {
     let emb_dir = PathBuf::from(env::var_os(EMB_DIR_ENV).with_context(|| format!("set {EMB_DIR_ENV}"))?);
     let model_bytes = fs::metadata(&model_path).with_context(|| format!("stat {}", model_path.display()))?.len();
 
+    let threads: i32 = env::var(THREADS_ENV).ok().and_then(|value| value.parse().ok()).filter(|&count| count > 0).unwrap_or(1);
     let runtime = OrtRuntime::load(&lib_dir_from_env()?)?;
     println!("ort dylib sha256={} version={}", runtime.report.sha256, runtime.report.version);
     println!("model={} bytes={model_bytes} sha256={}", model_path.display(), sha256_hex(&model_path)?);
-    println!("config: CPU EP intra_op=1 inter_op=1 sequential batch=1 warmup={WARMUP_PASSES} runs={runs}");
+    println!("config: CPU EP intra_op={threads} inter_op=1 sequential batch=1 warmup={WARMUP_PASSES} runs={runs}");
     println!("loadavg start: {}", load_average());
 
     let profile_prefix = env::var_os(PROFILE_PREFIX_ENV).map(PathBuf::from);
-    let session = EmbedSession::with_profile_prefix(&runtime, &model_path, profile_prefix.as_deref())?;
+    let session = EmbedSession::with_options(&runtime, &model_path, profile_prefix.as_deref(), threads)?;
     for _ in 0..WARMUP_PASSES {
         session.embed(SENTENCES[0].1)?;
     }
