@@ -1914,3 +1914,68 @@ fn onnx_lower_extra_mean_variance_normalization_rejects_the_default_axes_on_rank
         "axis 2 is out of range for rank 2",
     );
 }
+
+// node test test_lpnormalization_default: p = 2 along the last axis; the [3, 4, 0] rows keep their zero entries
+#[test]
+fn onnx_lower_extra_lp_normalization_node_default() {
+    let input = [1.0, 2.0, 2.0, 3.0, 4.0, 0.0, 0.0, 5.0, 5.0, 6.0, 8.0, 0.0];
+    let (actual, shape) = single_input!("LpNormalization", Vec::new(), &[2, 2, 3], &input)
+        .expect("lower LpNormalization");
+
+    assert_close!("LpNormalization", actual, [
+        0.333_333_3,
+        0.666_666_7,
+        0.666_666_7,
+        0.6,
+        0.8,
+        0.0,
+        0.0,
+        0.353_553_4 * 2.0,
+        0.353_553_4 * 2.0,
+        0.6,
+        0.8,
+        0.0,
+    ]);
+    assert_eq!(shape, vec![2, 2, 3]);
+}
+
+// p = 1 along axis 0 of [[1, -2, 0], [3, 2, 0]]: column norms 4, 4 and 0; the all-zero column stays zero
+#[test]
+fn onnx_lower_extra_lp_normalization_p_one_along_axis_zero() {
+    let attribute = vec![int_attribute("axis", 0), int_attribute("p", 1)];
+    let (actual, _) = single_input!(
+        "LpNormalization",
+        attribute,
+        &[2, 3],
+        &[1.0, -2.0, 0.0, 3.0, 2.0, 0.0]
+    )
+    .expect("lower LpNormalization");
+
+    assert_close!("LpNormalization", actual, [0.25, -0.5, 0.0, 0.75, 0.5, 0.0]);
+}
+
+// a whole zero row has norm zero and normalizes to zeros, not NaN
+#[test]
+fn onnx_lower_extra_lp_normalization_zero_norm_gives_zero() {
+    let (actual, _) = single_input!(
+        "LpNormalization",
+        Vec::new(),
+        &[2, 2],
+        &[0.0, 0.0, 3.0, 4.0]
+    )
+    .expect("lower LpNormalization");
+
+    assert_close!("LpNormalization", actual, [0.0, 0.0, 0.6, 0.8]);
+}
+
+#[test]
+fn onnx_lower_extra_lp_normalization_rejects_p_three() {
+    let outcome = single_input!(
+        "LpNormalization",
+        vec![int_attribute("p", 3)],
+        &[2, 2],
+        &[1.0, 2.0, 3.0, 4.0]
+    );
+
+    assert_rejected(&outcome, "LpNormalization", "neither 1 nor 2");
+}

@@ -553,6 +553,7 @@ pub const SUPPORTED_OPS: &[&str] = &[
     "LRN",
     "InstanceNormalization",
     "MeanVarianceNormalization",
+    "LpNormalization",
 ];
 
 fn lower_node(
@@ -660,6 +661,7 @@ fn lower_node(
         "MeanVarianceNormalization" => {
             extra::lower_mean_variance_normalization(program, values, node)
         }
+        "LpNormalization" => extra::lower_lp_normalization(program, values, node),
         other => Err(LowerError::UnsupportedOp {
             name: node.name.to_string(),
             op_type: other.to_string(),

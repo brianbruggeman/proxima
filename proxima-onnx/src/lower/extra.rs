@@ -1899,3 +1899,54 @@ pub(super) fn lower_mean_variance_normalization(
     bind_output(values, node, 0, result, plan.input.shape);
     Ok(())
 }
+
+fn replace_zero_with_one(program: &mut Vec<Op>, source: NodeId, rank: usize) -> NodeId {
+    let vanishes = pointwise_constant(program, ScalarOp::Equal, source, 0.0, rank);
+    let one = constant_scalar(program, 1.0);
+    let operands = alloc::vec![
+        (vanishes, IndexMap::Affine(identity_pattern(rank))),
+        (one, IndexMap::Affine(scalar_broadcast_pattern(rank))),
+        (source, IndexMap::Affine(identity_pattern(rank))),
+    ];
+    build_elementwise(program, ScalarOp::Select, operands)
+}
+
+/// `LpNormalization(input; axis = -1, p = 2)`: `x / norm_p(x)` along `axis`,
+/// `p` being 1 or 2 as the spec allows. The norm is [`lower_reduce_l1`]'s
+/// `Reduce(+)` of `abs` for `p = 1` and [`lower_reduce_l2`]'s `sqrt` of the
+/// summed squares for `p = 2`, read back at full rank by [`read_kept`]. A
+/// zero norm yields zero, as the spec defines: the divisor is replaced by
+/// one where the norm is zero (every element there is zero too), so the
+/// quotient is `0 / 1`, never `0 / 0`. Any other `p` is a typed error.
+pub(super) fn lower_lp_normalization(
+    program: &mut Vec<Op>,
+    values: &mut alloc::collections::BTreeMap<String, Value>,
+    node: &NodeProto<'_>,
+) -> Result<(), LowerError> {
+    let input = lookup(values, node, 0)?.clone();
+    let order = attr_int(node, "p").unwrap_or(2);
+    if !matches!(order, 1 | 2) {
+        return Err(reject(
+            node,
+            alloc::format!("LpNormalization p = {order} is neither 1 nor 2"),
+        ));
+    }
+    let axis = normalized_axis(
+        node,
+        attr_int(node, "axis").unwrap_or(-1),
+        input.shape.len(),
+    )?;
+    let plan = plan_over(node, input, alloc::vec![axis])?;
+    let rank = plan.input.shape.len();
+    let norm = if order == 1 {
+        let magnitude = absolute_of(program, plan.input.node, rank);
+        reduce_over(program, &plan, ScalarOp::Add, ReduceInit::Zero, magnitude)
+    } else {
+        let total = reduce_sum_squares(program, &plan);
+        pointwise(program, ScalarOp::SquareRoot, total, plan.kept.len())
+    };
+    let divisor = replace_zero_with_one(program, norm, plan.kept.len());
+    let result = read_kept(program, &plan, ScalarOp::Divide, plan.input.node, divisor);
+    bind_output(values, node, 0, result, plan.input.shape);
+    Ok(())
+}
