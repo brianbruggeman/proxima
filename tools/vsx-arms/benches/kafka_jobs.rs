@@ -11,18 +11,14 @@
 //! wait to batch). Parity is asserted before timing: the handler counted
 //! exactly the messages sent, each carrying the value `hello-kafka`.
 //!
-//! rdkafka opens with ApiVersions, then Metadata, then Produce. The facade
-//! only speaks api version 0 for every key (proxima-kafka/src/wire.rs:70-75)
-//! and answers an ApiVersions request of any other version with a v0 body and
-//! error code NONE instead of UNSUPPORTED_VERSION (frame_codec.rs:256,
-//! wire.rs:517-519). librdkafka sends ApiVersions v3, parses that v0 body as a
-//! v3 reply and SEGFAULTS in rd_kafka_ApiVersion_key_cmp (gdb: rdk:broker-1,
-//! via rd_kafka_handle_ApiVersion), killing the whole process, so the default
-//! handshake cannot be tried in-process and the arm cannot fall back after it.
-//! The rdkafka arm therefore runs as a v0 client (`api.version.request=false`,
-//! `broker.version.fallback=0.8.2.2`: v0 Metadata and Produce, MessageSet v0),
-//! which never sends ApiVersions. If that delivers nothing the arm is skipped
-//! with the reason printed; the broker is never faked.
+//! rdkafka runs its default handshake: ApiVersions, then Metadata, then
+//! Produce. The facade speaks api version 0 for every key
+//! (proxima-kafka/src/wire.rs `SUPPORTED_API_VERSIONS`). librdkafka's first
+//! ApiVersions is v3, which the facade answers like a broker does (KIP-511):
+//! a v0 body with error code 35 (UNSUPPORTED_VERSION) and its supported
+//! ranges; the client then retries ApiVersions at v0. Any other key at an
+//! unsupported version closes the connection. If the arm delivers nothing it
+//! is skipped with the reason printed; the broker is never faked.
 //!
 //! ids: `kafka_jobs/connection_share/<proxima|rdkafka>/<n>`.
 
@@ -222,8 +218,6 @@ fn rdkafka_producer(addr: SocketAddr) -> FutureProducer {
         .set("acks", "1")
         .set("message.timeout.ms", "4000")
         .set("socket.timeout.ms", "4000")
-        .set("api.version.request", "false")
-        .set("broker.version.fallback", "0.8.2.2")
         .create()
         .expect("rdkafka producer")
 }
@@ -236,13 +230,13 @@ async fn settle(seen: &AtomicUsize, expected: usize) {
     assert_eq!(seen.load(Ordering::Relaxed), expected, "broker must see every message");
 }
 
-/// the v0 rdkafka producer, when it delivers one message through the broker.
+/// the default-handshake rdkafka producer, when it delivers one message through the broker.
 async fn working_rdkafka(addr: SocketAddr) -> Option<(FutureProducer, &'static str)> {
     let producer = rdkafka_producer(addr);
     if rdkafka_batch(&producer, 1).await == 1 {
-        return Some((producer, "api.version.request=false v0 handshake"));
+        return Some((producer, "default ApiVersions handshake"));
     }
-    eprintln!("kafka_jobs: rdkafka did not deliver with the v0 handshake");
+    eprintln!("kafka_jobs: rdkafka did not deliver with the default handshake");
     None
 }
 
@@ -287,9 +281,7 @@ fn connection_share(criterion: &mut Criterion) {
             runtime.block_on(settle(&counter.seen, expected));
         }
         None => eprintln!(
-            "kafka_jobs: SKIP rdkafka arm: no ack from the proxima broker facade through a v0 client; the \
-             default ApiVersions v3 handshake is answered with a v0 body and error NONE \
-             (proxima-kafka/src/frame_codec.rs:256, wire.rs:517-519), which crashes librdkafka"
+            "kafka_jobs: SKIP rdkafka arm: no ack from the proxima broker facade through the default librdkafka handshake"
         ),
     }
     assert_eq!(counter.wrong_value.load(Ordering::Relaxed), 0, "every message carries hello-kafka");
