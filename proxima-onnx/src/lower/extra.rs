@@ -29,10 +29,10 @@ use proxima_tensor::{
 };
 
 use super::{
-    FoldState, LowerError, Value, attr_float, attr_int, attr_ints, attr_str, bind_output,
-    broadcast_shapes, build_elementwise, build_reduce, constant_scalar, identity_pattern, lookup,
-    operand_pattern, optional_input, resolve_constant_array, scalar_broadcast_pattern,
-    single_term_axis,
+    FoldState, LowerError, PoolPlan, Value, WindowSpec, attr_float, attr_int, attr_ints, attr_str,
+    bind_output, broadcast_shapes, build_elementwise, build_reduce, constant_scalar,
+    identity_pattern, lookup, operand_pattern, optional_input, plan_pool, resolve_constant_array,
+    scalar_broadcast_pattern, single_term_axis, window_materialize,
 };
 use crate::messages::NodeProto;
 
@@ -1580,5 +1580,58 @@ pub(super) fn lower_global_lp_pool(
     let total = reduce_over(program, &plan, ScalarOp::Add, ReduceInit::Zero, powered);
     let norm = root_of(program, total, order, plan.kept.len());
     bind_reduced(values, node, &plan, norm);
+    Ok(())
+}
+
+fn window_spec(plan: &PoolPlan) -> WindowSpec {
+    WindowSpec {
+        out_h: plan.out_shape[2],
+        out_w: plan.out_shape[3],
+        kernel_h: plan.kernel_h,
+        kernel_w: plan.kernel_w,
+        stride_h: plan.stride_h,
+        stride_w: plan.stride_w,
+        dilation_h: plan.dilation_h,
+        dilation_w: plan.dilation_w,
+    }
+}
+
+/// `LpPool(X; p = 2, kernel_shape, strides, pads, dilations, ceil_mode,
+/// auto_pad)`: `(sum over the window of |x|^p)^(1/p)` for a rank-4 NCHW
+/// input. `|x|^p` is [`lower_global_lp_pool`]'s pointwise `abs` and integer
+/// power, computed before [`plan_pool`] pads it with zero so a padded cell
+/// adds nothing to the sum; the window is [`window_materialize`] over
+/// [`super::lower_averagepool`]'s [`WindowSpec`], the sum is the same
+/// `Reduce(+)` over the window axes, and the root is [`root_of`]. Ranks
+/// other than 4 are [`plan_pool`]'s typed error, naming the form.
+pub(super) fn lower_lp_pool(
+    program: &mut Vec<Op>,
+    values: &mut alloc::collections::BTreeMap<String, Value>,
+    node: &NodeProto<'_>,
+) -> Result<(), LowerError> {
+    let image = lookup(values, node, 0)?.clone();
+    let order = norm_order(node)?;
+    let rank = image.shape.len();
+    let magnitude = absolute_of(program, image.node, rank);
+    let powered = integer_power(program, magnitude, order, rank);
+    let powered_image = Value {
+        node: powered,
+        shape: image.shape.clone(),
+        view: None,
+        flatten_source: None,
+    };
+    let plan = plan_pool(program, node, &powered_image, 0.0)?;
+    let windowed = window_materialize(program, &plan.padded, window_spec(&plan));
+    let total = build_reduce(
+        program,
+        ScalarOp::Add,
+        ReduceInit::Zero,
+        windowed.node,
+        identity_pattern(6),
+        projection(6, &[0, 1, 2, 3]),
+        Some("lppool2d".to_string()),
+    );
+    let norm = root_of(program, total, order, 4);
+    bind_output(values, node, 0, norm, plan.out_shape);
     Ok(())
 }

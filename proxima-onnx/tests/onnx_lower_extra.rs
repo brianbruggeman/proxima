@@ -1569,3 +1569,74 @@ fn onnx_lower_extra_global_lp_pool_rejects_p_zero() {
 
     assert_rejected(&outcome, "GlobalLpPool", "p = 0");
 }
+
+// node test test_lppool_2d_dilations: 2x2 kernel, dilation 2, stride 1, p = 2 over 1..16
+#[test]
+fn onnx_lower_extra_lp_pool_node_dilations() {
+    let input = [
+        1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0, 11.0, 12.0, 13.0, 14.0, 15.0, 16.0,
+    ];
+    let attribute = vec![
+        ints_attribute("dilations", &[2, 2]),
+        ints_attribute("kernel_shape", &[2, 2]),
+        int_attribute("p", 2),
+        ints_attribute("strides", &[1, 1]),
+    ];
+    let (actual, shape) =
+        single_input!("LpPool", attribute, &[1, 1, 4, 4], &input).expect("lower LpPool");
+
+    assert_close!(
+        "LpPool",
+        actual,
+        [14.560_22, 16.248_08, 21.633_31, 23.494_68]
+    );
+    assert_eq!(shape, vec![1, 1, 2, 2]);
+}
+
+// kernel 2 with pads [1, 1, 1, 1] over [[3, 4], [0, 12]]: zero padding adds nothing to a window's sum
+#[test]
+fn onnx_lower_extra_lp_pool_padding_contributes_zero() {
+    let attribute = vec![
+        ints_attribute("kernel_shape", &[2, 2]),
+        ints_attribute("pads", &[1, 1, 1, 1]),
+    ];
+    let (actual, shape) = single_input!("LpPool", attribute, &[1, 1, 2, 2], &[3.0, 4.0, 0.0, 12.0])
+        .expect("lower LpPool");
+
+    assert_close!(
+        "LpPool",
+        actual,
+        [3.0, 5.0, 4.0, 3.0, 13.0, 12.649_111, 0.0, 12.0, 12.0]
+    );
+    assert_eq!(shape, vec![1, 1, 3, 3]);
+}
+
+// p = 1 with stride 2 over 1..16: the window sums are 14, 22, 46 and 54
+#[test]
+fn onnx_lower_extra_lp_pool_p_one_with_strides_sums_each_window() {
+    let input = [
+        1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0, 11.0, 12.0, 13.0, 14.0, 15.0, 16.0,
+    ];
+    let attribute = vec![
+        ints_attribute("kernel_shape", &[2, 2]),
+        int_attribute("p", 1),
+        ints_attribute("strides", &[2, 2]),
+    ];
+    let (actual, _) =
+        single_input!("LpPool", attribute, &[1, 1, 4, 4], &input).expect("lower LpPool");
+
+    assert_close!("LpPool", actual, [14.0, 22.0, 46.0, 54.0]);
+}
+
+// node test test_lppool_1d_default is rank 3: named as outside the rank-4 form
+#[test]
+fn onnx_lower_extra_lp_pool_rejects_rank_three() {
+    let outcome = single_input!(
+        "LpPool",
+        vec![ints_attribute("kernel_shape", &[2])],
+        &[1, 1, 4],
+        &[1.0, 2.0, 3.0, 4.0]
+    );
+
+    assert_rejected(&outcome, "LpPool", "rank-4 NCHW");
+}
