@@ -44,7 +44,7 @@ proxima has no `Timeout` wrapper pipe. It has a function that races any future a
     let _ = proxima::time::timeout(Duration::from_secs(1), published.notified()).await;
 ```
 
-Source: `proxima::time::timeout` (`examples/protocol_fleet.rs:365`). It returns `Err(Elapsed)` when the timer fires first (`proxima-core/src/time/mod.rs:150-151`). Run: `cargo run --example protocol_fleet --features http1-native,sync-wrappers,memcached-listener,memcached-client,dns-listener,dns-client,kafka-listener,kafka-client,mqtt-listener,mqtt-client,amqp-listener,amqp-client` (the manifest's own list, `./Cargo.toml:1955-1965`).
+Source: `proxima::time::timeout` (`examples/protocol_fleet.rs:365`). It returns `Err(Elapsed)` when the timer fires first (`proxima-core/src/time/mod.rs:150-151`). Run: `cargo run --example protocol_fleet --features http1-native,sync-wrappers,memcached-listener,memcached-client,dns-listener,dns-client,kafka-listener,kafka-client,mqtt-listener,mqtt-client,amqp-listener,amqp-client` (the manifest's own list, `./Cargo.toml:1963-1971`).
 
 When the budget is a point in time shared by several steps rather than one call, use `Deadline` with an injected `Clock`. The example guards a future by hand:
 
@@ -290,7 +290,7 @@ proxima: the outermost wrapper is the one you construct last, with the next one 
     };
 ```
 
-Source: `api_forward` (`examples/gateway/main.rs:78-116`). Run: `cargo run --example gateway --features http1-native`. The header says plain `cargo run --example gateway` (`examples/gateway/main.rs:15`); the manifest entry requires `http1-native` (`./Cargo.toml:2004-2006`). A request `Auth` rejects never reaches routing or the rate limit (`examples/gateway/main.rs:107-108`).
+Source: `api_forward` (`examples/gateway/main.rs:78-116`). Run: `cargo run --example gateway --features http1-native`. The header says plain `cargo run --example gateway` (`examples/gateway/main.rs:15`); the manifest entry requires `http1-native` (`./Cargo.toml:2010-2013`). A request `Auth` rejects never reaches routing or the rate limit (`examples/gateway/main.rs:107-108`).
 
 A stack can also be ordered from config: `apply_middleware_stack` applies rate limit, then transform, then retry, then each `[[middleware]]` entry in order (`outer-to-inner`, `src/load.rs:1075-1077`).
 
@@ -365,8 +365,8 @@ Adds:
 | receiver | `&self`: a pipe is shared, state is interior (`proxima-primitives/src/pipe/primitives.rs:101`) | `&mut self`: one caller at a time, clone to share (`tower-service-0.3.3/src/lib.rs:340,355`) |
 | request type | associated type `In`, so one impl per pipe | trait generic `Service<Request>`, so one type can serve several request types |
 | future type | return-position `impl Future`, no `Box` needed | associated `Future` type, often `Pin<Box<dyn Future>>` (`tower-service-0.3.3/src/lib.rs:57`) |
-| cross-thread form | separate `SendPipe` whose pipe and future are `Send` (`proxima-primitives/src/pipe/primitives.rs:114-123`); standalone because RPITIT `Send` cannot be added by a subtrait on stable (`proxima-primitives/src/pipe/primitives.rs:103-112`) | `Send` is a bound the caller writes at the use site |
-| readiness and backpressure | no `poll_ready`. `./Cargo.toml:1593-1594` calls the gate pattern "proxima's answer to tower's poll_ready": `Demand` is a dormancy gate checked synchronously at `call` entry (`proxima-primitives/src/pipe/demand.rs:1-12,25`), `CreditGate` awaits weighted capacity and holds it through the inner call (`credit_gate.rs:30-33`), `BoundedQueue` has a `FailMode` overflow policy (`proxima-primitives/src/pipe/bounded.rs:5-16`) | `poll_ready` is part of the trait; callers must see `Ready` before `call` (`tower-service-0.3.3/src/lib.rs:340`) |
+| cross-thread form | separate `SendPipe` whose pipe and future are `Send` (`proxima-primitives/src/pipe/primitives.rs:114-123`); standalone because RPITIT `Send` cannot be added by a subtrait on stable (`proxima-primitives/src/pipe/primitives.rs:104-113`) | `Send` is a bound the caller writes at the use site |
+| readiness and backpressure | no `poll_ready`. `./Cargo.toml:1599-1600` calls the gate pattern "proxima's answer to tower's poll_ready": `Demand` is a dormancy gate checked synchronously at `call` entry (`proxima-primitives/src/pipe/demand.rs:1-12,25`), `CreditGate` awaits weighted capacity and holds it through the inner call (`credit_gate.rs:30-33`), `BoundedQueue` has a `FailMode` overflow policy (`proxima-primitives/src/pipe/bounded.rs:5-16`) | `poll_ready` is part of the trait; callers must see `Ready` before `call` (`tower-service-0.3.3/src/lib.rs:340`) |
 | boxing | erased only on demand: `DynPipe` / `SendDynPipe` box the future and pin the error to `ProximaError` (`alloc_tier.rs:34-45,65-83`); handles `Rc<dyn DynPipe>` and `Arc<dyn SendDynPipe>` (`alloc_tier.rs:51,83`); `PipeHandle` fixes `In/Out` to `Request<Bytes>`/`Response<Bytes>` (`pipe/handler.rs:110`) | `BoxService`, `BoxCloneService` family (`tower-0.5.3/src/util/boxed/sync.rs:48`, `util/boxed_clone.rs`) |
 | middleware composition | no `Layer` trait: `grep -rn 'trait Layer' proxima-primitives/src proxima-patterns/src` finds none. Wrappers are structs generic over `Inner` (`Retry<Inner, Clk>` `proxima-primitives/src/pipe/retry.rs:135`, `RateLimit<Inner, ..>` `proxima-primitives/src/pipe/rate_limit.rs:113`); `AndThen<First, Second>` (`proxima-primitives/src/pipe/primitives.rs:190`) and fluent `PipeExt::{and_then, filter, fanout, fanin}` (`proxima-primitives/src/pipe/ext.rs:45-80`); config-driven stack order set by `apply_middleware_stack` (`src/load.rs:1078-1100`) | `Layer<S> { fn layer(&self, inner: S) -> Self::Service }` (`tower-layer-0.3.3/src/lib.rs:95-100`), `ServiceBuilder` (`tower-0.5.3/src/builder/mod.rs:106`) |
 | retries | `Retry<Inner, Clk>` with rules, attempts, delays, optional `RetryBudget` (`pipe/retry.rs:67,135-144`); sans-IO core `resilience::Retry` (`proxima-primitives/src/pipe/resilience/retry_exec.rs:22`), `backoff.rs`, `circuit_breaker.rs` | `retry::Retry<P, S>` with `Policy<Req, Res, E>` (`tower-0.5.3/src/retry/mod.rs:42`, `tower-0.5.3/src/retry/policy.rs:46`), feature `retry` |
@@ -440,6 +440,6 @@ arm there.
 |---|---|---|
 | state sharing | `&self` call, interior mutability, one value shared across callers (`proxima-primitives/src/pipe/primitives.rs:101`) | `&mut self` call, clone the service per caller |
 | backpressure | explicit gate pipes composed in series: `Demand::new(BoundedPipe(inner), gate)` (`demand.rs:8-10`) | built into every `Service` via `poll_ready` |
-| send-ness | two standalone traits, `Pipe` and `SendPipe`, because stable Rust cannot bound an RPITIT future in a subtrait (`proxima-primitives/src/pipe/primitives.rs:103-112`); the cost is a duplicated contract per tier | caller-side bounds on one trait |
+| send-ness | two standalone traits, `Pipe` and `SendPipe`, because stable Rust cannot bound an RPITIT future in a subtrait (`proxima-primitives/src/pipe/primitives.rs:104-113`); the cost is a duplicated contract per tier | caller-side bounds on one trait |
 | layering | wrapper structs and fluent sugar, no layer abstraction; order fixed by a loader (`src/load.rs:1075-1100`) | `Layer` and `ServiceBuilder` decouple wrapper from inner |
 | tiers | pipe forms with no allocator up to `std` registries (`proxima-primitives/src/lib.rs:33-38`) | std and tokio |
