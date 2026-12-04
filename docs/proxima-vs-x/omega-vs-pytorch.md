@@ -14,7 +14,7 @@ Incumbent: PyTorch. No PyTorch source or install exists in this tree, so every P
 | train loop | `train_step` `proxima-autograd/src/train.rs:69`, `fit` `:171`; omega adds a `TrainConfig` seam behind the default-off `train` feature, `omega/Cargo.toml:507` | `loss.backward(); opt.step()`, upstream docs, not verified here |
 | backends | `Engine::{Cpu, Gpu}` `omega/src/backend.rs:152`; `GpuDriver::{Metal, Wgpu, Cuda, Hip}` `:236` (Cuda and Hip behind `cuda-driver`); emitters `omega/src/msl/`, `omega/src/wgsl.rs`, `omega/src/cuda.rs` | CUDA, ROCm, MPS, CPU, upstream docs, not verified here |
 | backend selection | config edit (`RuntimeConfig` engine and driver), not a code change, `omega/README.md:10` | `.to(device)` on tensors, upstream docs, not verified here |
-| model interchange in | ONNX: `proxima_onnx::lower::lower_graph` (`proxima-onnx/src/lower.rs:211`) to `proxima_tensor::Op`; GGUF type table `GgmlType`, `proxima-gguf/src/types.rs:111`. MLIR / torch import: none, see below | `torch.onnx.export`, `torch.load`, upstream docs, not verified here |
+| model interchange in | ONNX: `proxima_onnx::lower::lower_graph` (`proxima-onnx/src/lower.rs:212`) to `proxima_tensor::Op`; GGUF type table `GgmlType`, `proxima-gguf/src/types.rs:111`. MLIR / torch import: none, see below | `torch.onnx.export`, `torch.load`, upstream docs, not verified here |
 | MLIR | `proxima-mlir` is a stub: `src/lib.rs` is one line (`#![cfg_attr(not(feature = "std"), no_std)]`) and `torch` occurs in the crate only in two description strings, `proxima-mlir/Cargo.toml:3` and `proxima-mlir/README.md:3`, which promise Linalg export plus torch and StableHLO import. `TODO.md:285` says "none; card above" | `torch.export`, upstream docs, not verified here |
 
 The `proxima-mlir` README and Cargo description promise a torch import path. The code does not contain one. The import card is `TODO.md:246`: count how many ops of a torch-mlir dump map to omega's op set with no new op. The only test file in the crate is `proxima-mlir/tests/mlir_tool.rs`, a pinned `mlir-opt` / `mlir-runner` harness (`mlir_tool.rs:1-2`), which exercises the tools, not an importer.
@@ -84,7 +84,7 @@ let grad_b1 = differentiated
     .expect("b1 feeds the loss");
 ```
 
-Source: `fit_trains_the_same_mlp_training_loop_rs_trains_by_hand` (`proxima-autograd/tests/train_fit.rs:154-162`). Run: `cargo test -p proxima-autograd --test train_fit fit_trains_the_same_mlp_training_loop_rs_trains_by_hand` (package `proxima-autograd/Cargo.toml:2`; no `required-features`). `differentiate` is `proxima-autograd/src/adjoint.rs:214`; the loop helpers are `train_step` (`proxima-autograd/src/train.rs:69`) and `fit` (`:171`).
+Source: `fit_trains_the_same_mlp_training_loop_rs_trains_by_hand` (`proxima-autograd/tests/train_fit.rs:153-161`). Run: `cargo test -p proxima-autograd --test train_fit fit_trains_the_same_mlp_training_loop_rs_trains_by_hand` (package `proxima-autograd/Cargo.toml:2`; no `required-features`). `differentiate` is `proxima-autograd/src/adjoint.rs:214`; the loop helpers are `train_step` (`proxima-autograd/src/train.rs:69`) and `fit` (`:171`).
 
 What proxima adds or lacks for this job:
 
@@ -124,11 +124,11 @@ let mut model = match LoadedModel::load_with_serving(&parsed, file_bytes, &load_
 };
 ```
 
-Source: `load_with_serving` (`examples/gguf_generate.rs:621-630`). Run: `cargo run -p proxima-lib --example gguf_generate -- <gguf-path> <prompt> <max-tokens> cpu` (package `./Cargo.toml:279`; no `required-features`, `./Cargo.toml:2029-2031`; arguments `examples/gguf_generate.rs:31-32`). It needs a GGUF file that is not in this repo.
+Source: `load_with_serving` (`examples/gguf_generate.rs:621-630`). Run: `cargo run -p proxima-lib --example gguf_generate -- <gguf-path> <prompt> <max-tokens> cpu` (package `./Cargo.toml:279`; no `required-features`, `./Cargo.toml:2036-2038`; arguments `examples/gguf_generate.rs:31-32`). It needs a GGUF file that is not in this repo.
 
 What proxima adds or lacks for this job:
 
-- Adds: ONNX in through `proxima_onnx::lower::lower_graph` (`proxima-onnx/src/lower.rs:211`).
+- Adds: ONNX in through `proxima_onnx::lower::lower_graph` (`proxima-onnx/src/lower.rs:212`).
 - Lacks: any torch import. `proxima-mlir` promises one in its description strings but contains none (see the MLIR row above and `TODO.md:246`).
 
 ## Measured
@@ -142,7 +142,7 @@ Every cell below reads `rerun pending`: the rerun fills every cell, and no numbe
 
 The parity row has no producer on the PyTorch side yet. The bench's own convergence gate (loss must drop over the measured steps) and its arena-versus-baseline bit-identity assert (`assert_arena_bit_identical_to_baseline`, `train_step_lane.rs:721`, called at `:937`) are proxima-internal checks, not agreement with PyTorch. The bench also times a `scratch` arm and an `arena` arm (`sweep_scratch` `:637`, `sweep_arena` `:683`, `report_sweep` `:783`); they are variants of the proxima step with no PyTorch counterpart, so they have no row.
 
-`omega/benches/train_step_llama.rs` (`omega/Cargo.toml:743-746`) is not a PyTorch arm: it is configured to llama.cpp's finetune defaults (`train_step_llama.rs:1-12`).
+`omega/benches/train_step_llama.rs` (`omega/Cargo.toml:729-732`) is not a PyTorch arm: it is configured to llama.cpp's finetune defaults (`train_step_llama.rs:1-12`).
 
 ## Run it
 
