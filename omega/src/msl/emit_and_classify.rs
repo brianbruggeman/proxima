@@ -3287,6 +3287,13 @@ pub(super) fn classify_tiled_gemm(
     }
     #[cfg(feature = "metal-tiled-gemm")]
     {
+        if resolved
+            .contraction_form
+            .unwrap_or(ContractionForm::Rowwise)
+            == ContractionForm::Rowwise
+        {
+            return Err(TiledGemmRejection::LoweredFormRowwise);
+        }
         let PackedRowBlock {
             weight,
             other,
@@ -3407,13 +3414,6 @@ pub(super) fn classify_tiled_gemm(
             if other_layout.stride(reduce_dim as u16) != 1 {
                 return Err(TiledGemmRejection::GatheredActivationNotUnitStride);
             }
-        }
-        if resolved
-            .contraction_form
-            .unwrap_or(ContractionForm::Rowwise)
-            == ContractionForm::Rowwise
-        {
-            return Err(TiledGemmRejection::LoweredFormRowwise);
         }
         // See `TiledGemmRejection::BlockKNotChunkAligned`'s own doc: today's
         // build-time `tiled_gemm.block_k` always satisfies this (an emergent
@@ -4587,6 +4587,13 @@ pub(super) fn classify_dense_batched_gemm(
     }
     #[cfg(feature = "metal-tiled-gemm")]
     {
+        if resolved
+            .batched_contraction_form
+            .unwrap_or(ContractionForm::Rowwise)
+            != ContractionForm::Tiled
+        {
+            return Err(DenseBatchedGemmRejection::LoweredFormRowwise);
+        }
         if !knobs.tiled_gemm_dense {
             return Err(DenseBatchedGemmRejection::EnvDisabled);
         }
@@ -4678,13 +4685,6 @@ pub(super) fn classify_dense_batched_gemm(
             return Err(DenseBatchedGemmRejection::AxisGroupNotContiguous);
         }
         let token_extent = resolved.extents[token_axis as usize];
-        if resolved
-            .batched_contraction_form
-            .unwrap_or(ContractionForm::Rowwise)
-            != ContractionForm::Tiled
-        {
-            return Err(DenseBatchedGemmRejection::LoweredFormRowwise);
-        }
         let feature_extent = resolved.extents[feature_axis as usize];
         let depth: u64 = batch_axes
             .iter()
