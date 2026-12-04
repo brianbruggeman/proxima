@@ -250,7 +250,13 @@ async fn publish_delivers_to_a_subscribed_connection_across_two_sockets() {
 
 Source: `publish_delivers_to_a_subscribed_connection_across_two_sockets` (`proxima-mqtt/tests/pubsub_round_trip.rs:140-186`); `connect` and `read_one` are the helpers at `proxima-mqtt/tests/pubsub_round_trip.rs:99-137`, and the encoders are the sans-IO functions imported at `proxima-mqtt/tests/pubsub_round_trip.rs:22-24`. Run: `cargo test -p proxima-mqtt --features listen --test pubsub_round_trip publish_delivers_to_a_subscribed_connection_across_two_sockets`. It needs no external broker.
 
-Microbench: none in the tree yet. A bench must time, on each side, decoding one SUBSCRIBE packet, matching it against a stored topic filter and building the SUBACK and the forwarded PUBLISH: proxima's broker path and an incumbent broker, on the same packets. The existing route row only matches a PUBLISH by topic prefix.
+Microbench: the existing route row only matches a PUBLISH by topic prefix. The incumbent here is `mqttbytes`, a codec, not the `rumqttc` client and not a broker, so each arm times codec calls only.
+
+| arm (proxima / incumbent) | what both arms time | proxima | incumbent | ratio | date | machine | commit | runs |
+|---|---|---|---|---|---|---|---|---|
+| `mqtt_job_subscribe/proxima` (`proxima-protocols/benches/bench_mqtt.rs:492-497`, closure `proxima_subscribe` `:442`) / `mqtt_job_subscribe/mqttbytes` (`proxima-protocols/benches/bench_mqtt.rs:498-503`, closure `mqttbytes_subscribe` `:459`; crate `mqttbytes` v4) | decode one SUBSCRIBE for `news/#`, encode the SUBACK and encode the forwarded PUBLISH to `news/tech`, into reused buffers; no socket, no broker, no filter matching; wire bytes, SUBACK bytes and PUBLISH bytes are asserted equal before timing (`proxima-protocols/benches/bench_mqtt.rs:482-489`) | 11.254 ns | 88.772 ns | 0.127 (lower is better) | 2026-12-04 | i7-9700K 8 cores, Linux 7.3.5-zen1 | 75a16b1baea | 1 criterion run |
+
+Both ranges are inside ±15% (proxima 11.207-11.306 ns, incumbent 88.442-89.159 ns). The arms differ in shape: proxima decodes to borrowed filters, while the `mqttbytes` arm copies the wire into a `BytesMut`, decodes to an owned `Subscribe` and allocates a reason-code vec (`proxima-protocols/benches/bench_mqtt.rs:464-471`). The bench header comment says it times decode and the two encodes (`proxima-protocols/benches/bench_mqtt.rs:479`); matching against a stored filter is not timed.
 
 What proxima adds or lacks for this job:
 

@@ -63,7 +63,13 @@ let server = Listener::builder()
 
 Source: `Listener` (`examples/protocol_fleet.rs:176-182`); `NullHttp` and `free_loopback_addr` are helpers in the same file (`examples/protocol_fleet.rs:28-48`). Run: `cargo run -p proxima-lib --example protocol_fleet --features http1-native,memcached-listener,memcached-client,dns-listener,dns-client,kafka-listener,kafka-client,mqtt-listener,mqtt-client,amqp-listener,amqp-client,sync-wrappers`. That is the `required-features` list of the manifest entry (`./Cargo.toml:1963-1971`). The file's own header run line (`examples/protocol_fleet.rs:16-17`) leaves out `sync-wrappers` (`./Cargo.toml:1970`), and no other feature in that list implies it. The example runs five protocols in turn and exits on the first failure.
 
-Microbench: none in the tree yet. A bench must time, on each side, one UDP query datagram in and the reply bytes out through a listener that runs a handler, proxima's `Listener` and an incumbent DNS server fed the same query; the page cites no incumbent server code.
+Microbench:
+
+| arm (proxima / incumbent) | what both arms time | proxima | incumbent | ratio | date | machine | commit | runs |
+|---|---|---|---|---|---|---|---|---|
+| `dns_jobs/serve/proxima` (`tools/vsx-arms/benches/dns_jobs.rs:154-157`, closure `ask` `:99`) / `dns_jobs/serve/hickory_server` (`tools/vsx-arms/benches/dns_jobs.rs:158-161`; `hickory-server` `ServerFuture` with a hand-written `RequestHandler`) | one `example.test A` query datagram from a raw tokio `UdpSocket` in, the same 203.0.113.42 reply out, on loopback; both servers are driven by the same client code | 22.006 µs (range 20.565-23.687 µs) | 14.360 µs (range 14.263-14.468 µs) | 1.53 (lower is better; proxima is slower) | 2026-12-04 | i7-9700K 8 cores, Linux 7.3.5-zen1 | 75a16b1baea | 1 criterion run |
+
+Proxima is slower here, by about half, and the two ranges do not overlap. The proxima side is the `.dns(handler)` listener of `examples/protocol_fleet.rs:176-182`; the bench header marks the job design-favors incumbent because the hickory arm is the crate's own server loop (`tools/vsx-arms/benches/dns_jobs.rs:6-9`). Both arms assert the same reply before timing (`tools/vsx-arms/benches/dns_jobs.rs:148-151`).
 
 What proxima adds or lacks for this job:
 
@@ -126,7 +132,13 @@ let resolver = DnsClientUpstream::new(Arc::new(PrimeDatagramFactory), DnsResolve
 
 Source: `DnsClientUpstream` (`proxima-dns/src/client/pipe.rs:65-69`), a doctest. Run: the same `cargo test -p proxima-dns --features client --doc`.
 
-Microbench: none in the tree yet. A bench must time, on each side, building one A query, sending it to a canned loopback UDP responder, and decoding the reply into addresses, proxima's `Client` `.dns(..)` path and an incumbent resolver against the same responder; the page cites no incumbent resolver code.
+Microbench:
+
+| arm (proxima / incumbent) | what both arms time | proxima | incumbent | ratio | date | machine | commit | runs |
+|---|---|---|---|---|---|---|---|---|
+| `dns_job_resolve-a-name/proxima` (`proxima-protocols/benches/bench_dns.rs:482-488`) / `dns_job_resolve-a-name/hickory_proto` (`proxima-protocols/benches/bench_dns.rs:489-495`; `hickory-proto` `Message`) | encode one A query for `example.test` and decode a canned two-address reply to an address list; no socket, no resolver; the query bytes and the addresses are asserted equal before timing (`proxima-protocols/benches/bench_dns.rs:477-479`) | 60.315 ns | 565.85 ns | 0.107 (lower is better) | 2026-12-04 | i7-9700K 8 cores, Linux 7.3.5-zen1 | 75a16b1baea | 1 criterion run |
+
+Both ranges are inside ±15% (proxima 60.019-60.642 ns, incumbent 563.32-568.72 ns). This row times the codec on each side, not proxima's `Client` `.dns(..)` path nor `hickory-resolver`: hickory builds an owned `Message` and proxima walks borrowed records.
 
 What proxima adds or lacks for this job:
 
@@ -238,7 +250,6 @@ Criterion output lands in `target/criterion/`.
 | missing bench or arm | what closes it |
 |---|---|
 | any hickory-resolver arm: lookup against one local authoritative server | a `hickory-resolver` dev-dependency and a bench against `DnsAnyProtocol`; neither exists |
-| any server arm against `hickory-server` | same, with a handler returning a fixed A record |
 | a DoH arm | no bench exercises `with_doh_upstream`; one needs a local DoH endpoint |
 | EDNS0, DNSSEC validation, caching, DoQ, record types beyond A/AAAA/CNAME/NS/PTR | not implemented; port the feature, then add the arm |
 | hickory resolver, client and server feature lists | upstream docs; nothing local |

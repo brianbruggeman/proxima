@@ -111,7 +111,13 @@ let result = client
 
 Source: `PgClient` (`examples/pgwire_server.rs:98-103`). The example's own note is that `PgClient` is synchronous `Read + Write`, not a `Future`, so it runs on its own OS thread (`examples/pgwire_server.rs:91-93`).
 
-Microbench: none in the tree yet. A bench must time, on each side, a client opening a connection to the same canned loopback server and running one `SELECT`: proxima's `Client` over the pgwire upstream and `tokio_postgres::connect` plus `query`. The existing pgwire benches are server-side codec rows, with the `pgwire` crate as comparator, and no client is compared.
+Microbench: the other pgwire benches are server-side codec rows, with the `pgwire` crate as comparator; this row compares the two clients.
+
+| arm (proxima / incumbent) | what both arms time | proxima | incumbent | ratio | date | machine | commit | runs |
+|---|---|---|---|---|---|---|---|---|
+| `pgwire_jobs/connect_and_query/proxima` (`benches/bench_vsx_pgwire.rs:188-190`, closure `proxima_query` `:146`) / `pgwire_jobs/connect_and_query/tokio_postgres` (`benches/bench_vsx_pgwire.rs:191-193`, closure `tokio_postgres_query` `:123`) | a fresh client dials the same canned loopback backend, cleartext auth, one `select 1`, one row read; connection setup is counted, no connection is reused (`benches/bench_vsx_pgwire.rs:9-12`) | 592.07 µs (range 462.50-728.24 µs, wider than ±15%) | 393.71 µs (range 303.22-483.03 µs, wider than ±15%) | 1.50 (lower is better; proxima is slower) | 2026-12-04 | i7-9700K 8 cores, Linux 7.3.5-zen1 | 75a16b1baea | 1 criterion run |
+
+Proxima is slower on this row, by about half, though both arms have ranges wider than ±15% in this one run and the ranges overlap (462.50-483.03 µs). The arms are driven differently: the proxima arm runs under `futures::executor::block_on` and the incumbent under a two-worker tokio runtime (`benches/bench_vsx_pgwire.rs:173-193`), and the proxima arm also decodes the reply to JSON and checks it (`benches/bench_vsx_pgwire.rs:161-168`). Both read the same one row before timing (`benches/bench_vsx_pgwire.rs:180-185`).
 
 What proxima adds or lacks for this job:
 
@@ -257,7 +263,7 @@ Run from the repo root.
 
 | missing bench or arm | what closes it |
 |---|---|
-| client vs client: connect plus SCRAM, simple query, extended query round trip | a bench in `proxima-pgwire` with `tokio-postgres` already available as a dev-dependency (`proxima-pgwire/Cargo.toml:111`), both clients against one local PostgreSQL; none exists |
+| client vs client: SCRAM, extended query round trip, a real PostgreSQL | `benches/bench_vsx_pgwire.rs` times cleartext auth and one simple query against a canned loopback backend only; SCRAM, the extended protocol and a real server have no client-vs-client row |
 | server under a real client: the same query load through tokio-postgres against proxima's server and against PostgreSQL | a harness reusing `client_smoke.rs` setup; none exists |
 | tokio-postgres arm for the codec rows | none exists; `bench_pgwire_codec` compares only against the `pgwire` crate |
 | SCRAM key derivation against an incumbent | `bench_scram_kdf` has no incumbent arm; none exists |

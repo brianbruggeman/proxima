@@ -119,7 +119,16 @@ Source: `client` (`src/client/mod.rs:13-17`); a `no_run` doctest, compiled and n
 
 Gap, POST with a raw body over HTTP: `RequestBuilder::body` exists (`src/client/request.rs:63-66`), and `.body("greeting")` is called in `examples/protocol_fleet.rs:130`, but on a memcached client, not HTTP. No in-tree example or test sends an HTTP POST with `.body(..)` through `Client`, so no snippet is shown. Missing example: an HTTP `POST` with a raw body against a listener that echoes it.
 
-Microbench: none in the tree yet. A bench must time one POST with a JSON body through `reqwest::Client::post(..).json(..)` and through proxima's `Client` request with a body, same body bytes and same server.
+Microbench:
+
+| arm (proxima / incumbent) | what both arms time | proxima | incumbent | ratio | date | machine | commit | runs |
+|---|---|---|---|---|---|---|---|---|
+| `reqwest_jobs_post_json/79b/proxima` (`benches/http/reqwest_jobs.rs:195-197`, closure `proxima_post` `:129`) / `reqwest_jobs_post_json/79b/reqwest` (`benches/http/reqwest_jobs.rs:198-202`, closure `reqwest_post` `:145`) | one POST of a 79-byte JSON body to a loopback echo server, response body read | 46.819 µs | 47.381 µs (range 37.286-59.981 µs, wider than ±15%) | 0.988 (lower is better) | 2026-12-04 | i7-9700K 8 cores, Linux 7.3.5-zen1 | 75a16b1baea | 1 criterion run |
+| `reqwest_jobs_post_json/1015b/proxima` (`benches/http/reqwest_jobs.rs:195-197`) / `reqwest_jobs_post_json/1015b/reqwest` (`benches/http/reqwest_jobs.rs:198-202`) | the same POST with a 1015-byte JSON body | 47.646 µs | 61.071 µs (range 45.662-79.479 µs, wider than ±15%) | 0.780 (lower is better) | 2026-12-04 | i7-9700K 8 cores, Linux 7.3.5-zen1 | 75a16b1baea | 1 criterion run |
+| `reqwest_jobs_post_json/8191b/proxima` (`benches/http/reqwest_jobs.rs:195-197`) / `reqwest_jobs_post_json/8191b/reqwest` (`benches/http/reqwest_jobs.rs:198-202`) | the same POST with an 8191-byte JSON body | 54.021 µs | 141.26 µs (range 104.83-179.92 µs, wider than ±15%) | 0.382 (lower is better) | 2026-12-04 | i7-9700K 8 cores, Linux 7.3.5-zen1 | 75a16b1baea | 1 criterion run |
+| `reqwest_jobs_post_json/65521b/proxima` (`benches/http/reqwest_jobs.rs:195-197`) / `reqwest_jobs_post_json/65521b/reqwest` (`benches/http/reqwest_jobs.rs:198-202`) | the same POST with a 65521-byte JSON body | 123.03 µs | 119.09 µs | 1.03 (lower is better; proxima is slower here) | 2026-12-04 | i7-9700K 8 cores, Linux 7.3.5-zen1 | 75a16b1baea | 1 criterion run |
+
+Both arms assert the same status, echoed content type and body before timing (`benches/http/reqwest_jobs.rs:191-192`). The bench header marks the job as favouring each side on its own path (`benches/http/reqwest_jobs.rs:167-170`). Two scope differences stay in the ratios: reqwest parses a URL string per call, and a proxima `Client` called from a tokio task hops onto the client's prime runtime and back (`benches/http/reqwest_jobs.rs:9-16`). Three reqwest cells have a range wider than ±15% in this one run, so the 79-byte ratio (0.988) is within that spread and the 1015 and 8191-byte ratios carry it too. At 65521 bytes proxima is slower, by 3%, and the two ranges (122.11-124.41 µs and 117.13-121.38 µs) do not overlap.
 
 ### TLS roots
 
@@ -163,7 +172,14 @@ let configured = Client::from_value(serde_json::json!({
 
 Source: `config` (`src/client/handle.rs:1644-1654`) and `configured` (`src/client/handle.rs:1661-1668`). Run: `cargo test --lib tls_client_settings_are_carried_by_the_universal_client_spec` (gated on `http-prime-deps`, `src/client/handle.rs:1641`; it is in `default`, `./Cargo.toml:554`). That test asserts the spec carries the settings; it does not dial a TLS server. The walk from `tls_client` to the verifier is `docs/tutorials/outbound-tls-roots.md`, and a misspelled custom-root path fails when the upstream is built, not on first use (same tutorial, section 2).
 
-Microbench: none in the tree yet. A bench must time the first https request, handshake included, through reqwest with a custom root certificate and through proxima's `Client` with its tls settings, same server certificate.
+Microbench:
+
+| arm (proxima / incumbent) | what both arms time | proxima | incumbent | ratio | date | machine | commit | runs |
+|---|---|---|---|---|---|---|---|---|
+| `reqwest_jobs_tls_roots/fresh_client_first_get/proxima` (`benches/http/reqwest_jobs.rs:364-368`) / `reqwest_jobs_tls_roots/fresh_client_first_get/reqwest` (`benches/http/reqwest_jobs.rs:369-373`) | build a client that trusts only the fixture CA (proxima `RootSource::CustomOnly`, reqwest `tls_certs_only`, `benches/http/reqwest_jobs.rs:332-335`), then one https GET with its own TCP and TLS handshake | 2.9355 ms | 1.2725 ms (range 1.0388-1.5272 ms, wider than ±15%) | 2.31 (lower is better; proxima is slower) | 2026-12-04 | i7-9700K 8 cores, Linux 7.3.5-zen1 | 75a16b1baea | 1 criterion run |
+| `reqwest_jobs_tls_roots/redial_get/proxima` (`benches/http/reqwest_jobs.rs:376-378`) / `reqwest_jobs_tls_roots/redial_get/reqwest` (`benches/http/reqwest_jobs.rs:379-383`) | one https GET on an already built client; the bench asserts every request performs its own TCP and TLS connection (`benches/http/reqwest_jobs.rs:355-359`) | 1.7451 ms (range 1.4127-2.0796 ms, wider than ±15%) | 813.55 µs (range 608.73 µs-1.0576 ms, wider than ±15%) | 2.15 (lower is better; proxima is slower) | 2026-12-04 | i7-9700K 8 cores, Linux 7.3.5-zen1 | 75a16b1baea | 1 criterion run |
+
+Proxima is about twice as slow as reqwest on both TLS rows, and the ranges do not overlap on the fresh-client row (proxima 2.6022 ms and up, reqwest 1.5272 ms and below). On the redial row they do not overlap either (reqwest tops out at 1.0576 ms, proxima starts at 1.4127 ms). This bench does not say why; no profile was taken. Parity is asserted before timing (`benches/http/reqwest_jobs.rs:341-359`) and the header names the job neutral.
 
 What proxima adds or lacks for these three jobs:
 
@@ -191,7 +207,16 @@ Source: `config` (`proxima-http/src/http1/client.rs:1494-1498`). The test assert
 
 Gap, a timeout through the universal `Client`: no example or test builds `Client` with a `timeout` spec key and asserts the error. Missing example: `Client::from_value` with `"timeout"` against a silent origin, asserting `ProximaError::Timeout`. A caller can also drop the `send()` future, which closes the connection (`src/client/handle.rs:1278-1279`).
 
-Microbench: none in the tree yet. A bench must time a request against a server that never answers, from send to the timeout error, through reqwest's `timeout` and proxima's timeout setting, with the same limit.
+Microbench: the limit dominates the time, so the comparison is the overshoot past the limit (criterion mean minus the limit; a derived number).
+
+| arm (proxima / incumbent) | what both arms time | proxima | incumbent | ratio | date | machine | commit | runs |
+|---|---|---|---|---|---|---|---|---|
+| `reqwest_jobs_timeout/10ms/proxima_H1ClientUpstream` (`benches/http/reqwest_jobs.rs:523`, closure `:402`) / `reqwest_jobs_timeout/10ms/reqwest_timeout` (`benches/http/reqwest_jobs.rs:525`, closure `:431`) | one request to a server that never answers, send to the timeout error, 10 ms limit | 10.239 ms (overshoot 0.239 ms) | 11.175 ms (overshoot 1.175 ms) | time 0.916; overshoot 0.203 (lower is better) | 2026-12-04 | i7-9700K 8 cores, Linux 7.3.5-zen1 | 75a16b1baea | 1 criterion run |
+| `reqwest_jobs_timeout/10ms/proxima_Client_spec_timeout` (`benches/http/reqwest_jobs.rs:524`, closure `:419`; universal `Client` with the `timeout` spec key, includes the worker hop) / `reqwest_jobs_timeout/10ms/reqwest_timeout` (`benches/http/reqwest_jobs.rs:525`) | the same request and limit | 10.333 ms (overshoot 0.333 ms) | 11.175 ms (overshoot 1.175 ms) | time 0.925; overshoot 0.283 (lower is better) | 2026-12-04 | i7-9700K 8 cores, Linux 7.3.5-zen1 | 75a16b1baea | 1 criterion run |
+| `reqwest_jobs_timeout/50ms/proxima_H1ClientUpstream` (`benches/http/reqwest_jobs.rs:523`) / `reqwest_jobs_timeout/50ms/reqwest_timeout` (`benches/http/reqwest_jobs.rs:525`) | the same request, 50 ms limit | 50.243 ms (overshoot 0.243 ms) | 51.074 ms (overshoot 1.074 ms) | time 0.984; overshoot 0.226 (lower is better) | 2026-12-04 | i7-9700K 8 cores, Linux 7.3.5-zen1 | 75a16b1baea | 1 criterion run |
+| `reqwest_jobs_timeout/50ms/proxima_Client_spec_timeout` (`benches/http/reqwest_jobs.rs:524`) / `reqwest_jobs_timeout/50ms/reqwest_timeout` (`benches/http/reqwest_jobs.rs:525`) | the same request, 50 ms limit | 50.339 ms (overshoot 0.339 ms) | 51.074 ms (overshoot 1.074 ms) | time 0.986; overshoot 0.316 (lower is better) | 2026-12-04 | i7-9700K 8 cores, Linux 7.3.5-zen1 | 75a16b1baea | 1 criterion run |
+
+Every range is inside ±15% of its middle value. Both proxima arms stay within about a third of a millisecond of the limit; reqwest overshoots by about one millisecond at both limits. The overshoot is the mean from criterion, not the bench's stderr `timeout_overshoot` lines (`benches/http/reqwest_jobs.rs:446`), which were not kept. The `Client` arm is slower than the h1 arm by about 0.09 ms at both limits; the bench header names the worker hop as part of that arm (`benches/http/reqwest_jobs.rs:11-16`), and no profile was taken.
 
 What proxima adds or lacks for this job:
 

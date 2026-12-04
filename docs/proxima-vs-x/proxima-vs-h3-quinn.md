@@ -87,7 +87,13 @@ Source: `FixedOk` (`examples/sugar_composition.rs:36-134`). Run: `cargo run --ex
 
 The registry form, without the builder, is the bench server: it registers `H3NativeListenProtocol` in a `ListenRegistry` and attaches the handler to a `ListenerSpec` (`H3NativeListenProtocol`, `examples/bench_server_h3.rs:12-62`). Run: `cargo run --release --example bench_server_h3 --features http3,tracing-init,http-prime-deps -- 127.0.0.1:8094` (the manifest's list, `bench_server_h3`, `./Cargo.toml:1885-1891`). The example's own header says `--features scheduler` (`examples/bench_server_h3.rs:6`), and `grep -nE '^scheduler *=' Cargo.toml` finds no such feature.
 
-Microbench: none in the tree yet. The h3 listener benches (`h3_tail_scaling`, `h3_tail_multi_conn`, `h3_runtime_swap`) time proxima only (`benches/http/h3_tail_scaling.rs:12`). A bench must time one h3 request answered by the native listener and by an `h3` plus `h3-quinn` server with the same fixed response.
+Microbench: the older h3 listener benches (`h3_tail_scaling`, `h3_tail_multi_conn`, `h3_runtime_swap`) time proxima only (`benches/http/h3_tail_scaling.rs:12`); the row below has both servers.
+
+| arm (proxima / incumbent) | what both arms time | proxima | incumbent | ratio | date | machine | commit | runs |
+|---|---|---|---|---|---|---|---|---|
+| `h3_jobs/server_fixed_200/proxima` (`benches/http/h3_jobs.rs:208-225`, timed span `:215-218`) / `h3_jobs/server_fixed_200/h3_quinn` (same closure, `benches/http/h3_jobs.rs:208-225`; `h3` + `h3-quinn` + `quinn` server, `:101-145`) | one GET on a warm connection from the incumbent's own client, request start to response status 200; the body is drained after the timer stops (`benches/http/h3_jobs.rs:17-18`) | 47.761 µs | 39.448 µs | 1.21 (lower is better; proxima is slower) | 2026-12-04 | i7-9700K 8 cores, Linux 7.3.5-zen1 | 75a16b1baea | 1 criterion run |
+
+Both ranges are inside ±15% (proxima 47.356-48.283 µs, incumbent 38.889-40.080 µs) and do not overlap, so on this run the native listener is about 21% slower than the `h3-quinn` server. The bench header marks the job design-favors incumbent: the client is the incumbent's own stack on a warm connection (`benches/http/h3_jobs.rs:13-15`). Parity is asserted before timing, same status and same body (`benches/http/h3_jobs.rs:23`).
 
 ### 2. An HTTP/3 client
 
@@ -193,7 +199,13 @@ If you keep `h3` + `h3-quinn` on the client side, they talk to the proxima serve
 
 Source: `Listener::builder` (`tests/e2e/listener_h3_native.rs:222-259`). Run: `cargo test -p proxima-lib --test e2e --features http3-quinn-compat listener_builder_h3_serves_a_real_h3_client`. The file is gated on feature `http3` (`tests/e2e/listener_h3_native.rs:25`); the client half needs `quinn`, `h3` and `h3-quinn`, which are optional dependencies (`h3`, `./Cargo.toml:384`; `h3-quinn`, `./Cargo.toml:386`) pulled by `http3-quinn-compat` (`http3-quinn-compat`, `./Cargo.toml:982`).
 
-Microbench: none in the tree yet. A bench must time one request from an `h3` plus `h3-quinn` client to the proxima native listener and to an incumbent server, same fixed response; the client arms in `h3_native_vs_quinn` dial their own upstream, not a proxima listener from the incumbent client.
+Microbench: the client arms in `h3_native_vs_quinn` dial their own upstream, not a proxima listener from the incumbent client; this row does.
+
+| arm (proxima / incumbent) | what both arms time | proxima | incumbent | ratio | date | machine | commit | runs |
+|---|---|---|---|---|---|---|---|---|
+| `h3_jobs/quinn_client/proxima_server` (`benches/http/h3_jobs.rs:255-266`) / `h3_jobs/quinn_client/h3_quinn_server` (same closure, `benches/http/h3_jobs.rs:255-266`) | one GET from the `h3` + `h3-quinn` client on a warm connection against each server, send to last body byte, status 200 and body bytes asserted inside the timed closure (`benches/http/h3_jobs.rs:239,261-263`) | 50.345 µs | 44.841 µs | 1.12 (lower is better; proxima is slower) | 2026-12-04 | i7-9700K 8 cores, Linux 7.3.5-zen1 | 75a16b1baea | 1 criterion run |
+
+Both ranges are inside ±15% (proxima 48.955-51.899 µs, incumbent 43.553-46.048 µs) and do not overlap: the proxima server is about 12% slower for the incumbent's client, over the whole request.
 
 ### What proxima adds and lacks for these jobs
 
