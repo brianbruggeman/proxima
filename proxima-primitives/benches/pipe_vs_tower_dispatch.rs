@@ -629,12 +629,10 @@ where
 {
     let (mut admitted, mut rejected) = (0, 0);
     for _ in 0..RATE_ADMIT * 2 {
+        let request = black_box(get_request());
         match poll_fn(|cx| Poll::Ready(service.poll_ready(cx))).await {
             Poll::Ready(Ok(())) => {
-                let response = service
-                    .call(black_box(get_request()))
-                    .await
-                    .expect("infallible");
+                let response = service.call(request).await.expect("infallible");
                 assert_eq!(response.status, 200);
                 admitted += 1;
             }
