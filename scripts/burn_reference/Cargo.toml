@@ -14,7 +14,7 @@ embedded-model = []
 [dependencies]
 # pinned git dep fetched by cargo: tracel-ai/burn at the revision ROW 187
 # measured against (proxima-tensor/docs/discipline.md). No local checkout needed.
-burn = { git = "https://github.com/tracel-ai/burn", rev = "993e212d8d706268750e3760413c1d9ff589c6ca", default-features = false, features = ["std", "ndarray", "dataset", "vision"] }
+burn = { git = "https://github.com/tracel-ai/burn", rev = "993e212d8d706268750e3760413c1d9ff589c6ca", default-features = false, features = ["std", "ndarray", "dataset", "vision", "autodiff"] }
 
 [build-dependencies]
 # default-features off: burn-import's default set includes "safetensors",

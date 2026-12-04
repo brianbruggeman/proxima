@@ -42,6 +42,7 @@
 use std::cell::RefCell;
 #[cfg(not(feature = "train-step-profile"))]
 use std::collections::BTreeSet;
+use std::fmt::LowerExp;
 use std::path::{Path, PathBuf};
 #[cfg(not(feature = "train-step-profile"))]
 use std::time::Instant;
@@ -924,6 +925,46 @@ fn run_per_node_profile(lane: &TrainingLane) {
     }
 }
 
+fn write_lines<'a, Value: LowerExp + 'a>(path: &Path, values: impl IntoIterator<Item = &'a Value>) -> usize {
+    let text: String = values.into_iter().map(|value| format!("{value:e}\n")).collect();
+    std::fs::write(path, &text).expect("write parity file");
+    text.lines().count()
+}
+
+/// Parity-writer mode (`PROXIMA_TRAIN_PARITY_DIR` set): writes the lane's initial
+/// `w1`/`b1`/`w2`/`b2` (one shortest-round-trip value per line, `{name}.txt`) and the
+/// loss of every warm-up and measured `train_step` from those weights on the lane's
+/// batches (`losses.txt`). `scripts/burn_reference`'s `train_bench` reads both so burn
+/// starts from identical weights and its per-step loss is compared to these. Untimed.
+fn write_parity_vectors(lane: &TrainingLane, directory: &Path) {
+    std::fs::create_dir_all(directory).expect("create parity directory");
+    for name in ["w1", "b1", "w2", "b2"] {
+        let (_, values) = lane
+            .initial_state
+            .iter()
+            .find(|(state_name, _)| state_name == name)
+            .expect("initial state holds every parameter");
+        let written = write_lines(&directory.join(format!("{name}.txt")), values);
+        assert_eq!(written, values.len(), "{name}: wrote {written} of {} values", values.len());
+    }
+    let mut state = lane.initial_state.clone();
+    let mut losses = Vec::with_capacity(WARMUP_STEPS + MEASURED_STEPS);
+    for batch in &lane.batches[..WARMUP_STEPS + MEASURED_STEPS] {
+        let named = named_for_step(batch, &state);
+        let (loss_value, next_state) = train_step(&lane.program, lane.loss, &lane.rebind, &named)
+            .expect("parity train_step evaluates");
+        state = next_state;
+        losses.push(loss_value);
+    }
+    let written = write_lines(&directory.join("losses.txt"), &losses);
+    assert_eq!(written, WARMUP_STEPS + MEASURED_STEPS, "parity losses: wrote {written} steps (N==0 is RED)");
+    eprintln!(
+        "train_step_lane: parity vectors written to {directory:?}: 4 parameter files, {written} per-step losses, first={:e} last={:e}",
+        losses[0],
+        losses[written - 1]
+    );
+}
+
 fn main() {
     if !dataset_present() {
         eprintln!("train_step_lane: skipping, no host-local MNIST idx dataset under $PROXIMA_MNIST_DIR (unset or missing)");
@@ -931,6 +972,10 @@ fn main() {
     }
 
     let lane = build_training_lane();
+    if let Some(directory) = std::env::var_os("PROXIMA_TRAIN_PARITY_DIR") {
+        write_parity_vectors(&lane, Path::new(&directory));
+        return;
+    }
     eprintln!(
         "train_step_lane: MLP {IN_DIM}-{HIDDEN_DIM}-{OUT_DIM}, batch={BATCH}, warmup={WARMUP_STEPS}, measured={MEASURED_STEPS}, program_len={}",
         lane.program.len()
