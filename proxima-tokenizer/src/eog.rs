@@ -443,10 +443,10 @@ mod tests {
     }
 
     #[cfg(feature = "gguf")]
-    fn header_of(env_key: &str, default_path: &str) -> proxima_gguf::ParsedGguf {
+    fn header_of(env_key: &str) -> proxima_gguf::ParsedGguf {
         use std::io::{Read, Seek, SeekFrom};
 
-        let path = std::env::var(env_key).unwrap_or_else(|_| String::from(default_path));
+        let path = std::env::var(env_key).unwrap_or_default();
         let mut file = std::fs::File::open(&path)
             .unwrap_or_else(|error| panic!("{env_key} must name an existing gguf, tried {path}: {error}"));
         let mut header = Vec::new();
@@ -465,7 +465,7 @@ mod tests {
     #[cfg(feature = "gguf")]
     #[test]
     fn real_flint_template_gives_eos_user_and_observation() {
-        let parsed = header_of("PROXIMA_FLINT_GGUF", "/Users/brianbruggeman/models/llm/flint-gguf/flint-UD-Q4_K_XL.gguf");
+        let parsed = header_of("PROXIMA_FLINT_GGUF");
         let vocab = crate::gguf::vocab_from_metadata(&parsed).expect("builds vocab from real flint metadata");
         assert_eq!(vocab.eog_token_ids(), &[150_001, 150_003, 150_005]);
         assert_eq!(

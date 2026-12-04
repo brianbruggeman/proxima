@@ -312,7 +312,7 @@ mod real_fixture {
     fn load_real_vocab() -> Vocab {
         let candidate = proxima_gguf::checkpoint_resolver::require_checkpoint(
             "PROXIMA_LLAMA_BPE_VOCAB_GGUF",
-            "/Users/brianbruggeman/repos/others/llama.cpp/models/ggml-vocab-llama-bpe.gguf",
+            "ggml-vocab-llama-bpe.gguf",
             7_818_140,
         );
         let (parsed, _bytes) = proxima_gguf::edge::read_file(&candidate)

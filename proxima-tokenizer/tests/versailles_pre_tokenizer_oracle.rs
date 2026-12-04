@@ -17,7 +17,7 @@ use proxima_tokenizer::pretokenize::PreType;
 use proxima_tokenizer::{Vocab, encode, gguf::vocab_from_metadata};
 
 const LLAMA_BPE_VOCAB: &str =
-    "/Users/brianbruggeman/repos/others/llama.cpp/models/ggml-vocab-llama-bpe.gguf";
+    "ggml-vocab-llama-bpe.gguf";
 // HF TheBloke/deepseek-coder-33B-instruct-GGUF x-linked-size 18891923456, x-linked-etag (sha256) 85805281d0431bb3d1dcd41b4b4811a17a09c5e0289a364d8d1a1b9ee2f6dd10
 const DEEPSEEK_CODER_33B_NO_PRE: &str = "/mnt/data5/models/deepseek-coder-33b-instruct.Q4_K_S.gguf";
 const DEEPSEEK_CODER_33B_BYTES: u64 = 18_891_923_456;
@@ -184,7 +184,7 @@ fn deepseek_coder_without_a_pre_key_uses_the_default_split_like_llama() {
 fn host_local_vector_vocab(name: &str) -> PathBuf {
     proxima_gguf::checkpoint_resolver::require_checkpoint(
         &format!("PROXIMA_VOCAB_{}_GGUF", name.to_uppercase()),
-        &format!("/Users/brianbruggeman/repos/others/llama.cpp/models/ggml-vocab-{name}.gguf"),
+        &format!("ggml-vocab-{name}.gguf"),
         0,
     )
 }
@@ -274,7 +274,7 @@ fn digit_isolated_gpt2_splits_non_ascii_digit_runs_like_llama_refact() {
 fn flint_keeps_possessives_and_marks_on_the_word_like_llama() {
     let path = proxima_gguf::checkpoint_resolver::require_checkpoint(
         "PROXIMA_FLINT_GGUF",
-        "/Users/brianbruggeman/models/llm/flint-gguf/flint-UD-Q4_K_XL.gguf",
+        "flint-UD-Q4_K_XL.gguf",
         25_054_688_704,
     );
     let vocab = load_vocab(&path);

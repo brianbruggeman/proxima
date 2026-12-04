@@ -307,8 +307,6 @@ mod tests {
         use super::*;
 
         const FLINT_ENV: &str = "PROXIMA_FLINT_GGUF";
-        const FLINT_DEFAULT: &str =
-            "/Users/brianbruggeman/models/llm/flint-gguf/flint-UD-Q4_K_XL.gguf";
         const FLINT_PROMPT: &str = "<|system|>You are a helpful assistant.<|user|>Reply with the single word: flint.<|assistant|>";
         const GEMMA4_BLOB: &str =
             "sha256-3646b4c147cd235a44d91df1546d3b7d8e29b547dbe4e1f80856419aa455e6fd";
@@ -365,7 +363,7 @@ mod tests {
         }
 
         fn flint_path() -> PathBuf {
-            PathBuf::from(std::env::var(FLINT_ENV).unwrap_or_else(|_| FLINT_DEFAULT.to_string()))
+            PathBuf::from(std::env::var(FLINT_ENV).unwrap_or_default())
         }
 
         fn gemma4_path() -> PathBuf {

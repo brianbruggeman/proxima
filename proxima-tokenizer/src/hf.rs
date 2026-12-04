@@ -328,11 +328,10 @@ mod tests {
     #[test]
     #[ignore = "depends on a host-local tokenizer_config.json checkout outside this repo"]
     fn real_smollm2_tokenizer_config_has_no_add_bos_token_key() {
-        let path = Path::new(
-            "/Users/brianbruggeman/.lmstudio/models/HuggingFaceTB/SmolLM2-135M-Instruct/tokenizer_config.json",
-        );
+        let smollm2 = std::env::var("PROXIMA_SMOLLM2_DIR").unwrap_or_default();
+        let path = Path::new(&smollm2).join("tokenizer_config.json");
         if !path.exists() {
-            eprintln!("no real tokenizer_config.json found at {path:?}, skipping");
+            eprintln!("no real tokenizer_config.json found at {path:?}, skipping; set PROXIMA_SMOLLM2_DIR to the SmolLM2-135M-Instruct directory");
             return;
         }
         let bytes = std::fs::read(path).expect("read real smollm2 tokenizer_config.json");

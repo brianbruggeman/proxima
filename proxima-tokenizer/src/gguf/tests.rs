@@ -266,7 +266,7 @@ fn empty_pre_value_is_treated_as_missing() {
 fn versailles_builds_a_vocab_from_the_real_llama_bpe_fixture() {
     let candidate = proxima_gguf::checkpoint_resolver::require_checkpoint(
         "PROXIMA_LLAMA_BPE_VOCAB_GGUF",
-        "/Users/brianbruggeman/repos/others/llama.cpp/models/ggml-vocab-llama-bpe.gguf",
+        "ggml-vocab-llama-bpe.gguf",
         7_818_140,
     );
     let (parsed, _bytes) = proxima_gguf::edge::read_file(&candidate).expect("parse real gguf file");
@@ -287,7 +287,7 @@ fn versailles_builds_a_vocab_from_the_real_llama_bpe_fixture() {
 /// `proxima-gguf/src/restack.rs`'s `real_mixtral_file` module) -- the
 /// 3.9 GB tensor payload is never touched. `#[ignore]`d: depends on a
 /// host-local model cache outside this repo.
-const OPENCHAT_GGUF_PATH: &str = "/Users/brianbruggeman/.lmstudio/models/TheBloke/openchat-3.5-1210-GGUF/openchat-3.5-1210.Q4_K_S.gguf";
+const OPENCHAT_GGUF_PATH: &str = "openchat-3.5-1210.Q4_K_S.gguf";
 
 /// Length-agnostic `require_checkpoint`: panics with the missing path when the file is absent.
 fn host_checkpoint(env_name: &str, recorded: &str) -> std::path::PathBuf {
@@ -353,7 +353,7 @@ fn versailles_real_deepseek_coder_vocab_has_no_add_bos_eos_metadata_at_all() {
 
     let candidate = host_checkpoint(
         "PROXIMA_DEEPSEEK_CODER_GGUF",
-        "/Users/brianbruggeman/.lmstudio/models/TheBloke/deepseek-coder-33B-instruct-GGUF/deepseek-coder-33b-instruct.Q4_K_S.gguf",
+        "deepseek-coder-33b-instruct.Q4_K_S.gguf",
     );
     let mut file =
         std::fs::File::open(candidate).expect("open host-local deepseek-coder gguf fixture");
@@ -650,7 +650,7 @@ fn versailles_real_gemma4_vocab_merges_space_into_the_following_word() {
 
     let candidate = host_checkpoint(
         "PROXIMA_GEMMA4_GGUF",
-        "/Users/brianbruggeman/.ollama/models/blobs/sha256-ea549b7688d4c95019754880c21e3f29c58c985a7a1c3b37b9eebd0a95224129",
+        "sha256-ea549b7688d4c95019754880c21e3f29c58c985a7a1c3b37b9eebd0a95224129",
     );
     let mut file = std::fs::File::open(candidate).expect("open host-local gemma4 fixture");
     let mut header_buf = Vec::new();
@@ -704,7 +704,7 @@ fn versailles_real_gemma4_vocab_merges_space_into_the_following_word() {
 /// sha256 63c2ecc4…): the tokenizer oracle was captured from it with
 /// llama.cpp b12110/cd959bae9, so the vocab under test is the same one the
 /// captured ids came from.
-const FLINT_GGUF: &str = "/Users/brianbruggeman/models/llm/flint-gguf/flint-UD-Q4_K_XL.gguf";
+const FLINT_GGUF: &str = "flint-UD-Q4_K_XL.gguf";
 const FLINT_GGUF_BYTES: u64 = 25_054_688_704;
 const FLINT_TOKENIZER_IDS: &str =
     "../proxima-model-interop/tests/fixtures/flint/tokenizer_ids.json";
