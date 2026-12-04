@@ -1523,3 +1523,62 @@ pub(super) fn lower_global_max_pool(
     bind_reduced(values, node, &plan, maximum);
     Ok(())
 }
+
+const MAX_NORM_ORDER: u32 = 64;
+
+fn integer_power(program: &mut Vec<Op>, source: NodeId, order: u32, rank: usize) -> NodeId {
+    (1..order).fold(source, |accumulator, _| {
+        pointwise_pair(program, ScalarOp::Multiply, accumulator, source, rank)
+    })
+}
+
+fn root_of(program: &mut Vec<Op>, source: NodeId, order: u32, rank: usize) -> NodeId {
+    match order {
+        1 => source,
+        2 => pointwise(program, ScalarOp::SquareRoot, source, rank),
+        _ => {
+            let logarithm = pointwise(program, ScalarOp::Logarithm, source, rank);
+            let scaled = pointwise_constant(program, ScalarOp::Divide, logarithm, order as _, rank);
+            pointwise(program, ScalarOp::Exponential, scaled, rank)
+        }
+    }
+}
+
+fn norm_order(node: &NodeProto<'_>) -> Result<u32, LowerError> {
+    let order = attr_int(node, "p").unwrap_or(2);
+    u32::try_from(order)
+        .ok()
+        .filter(|candidate| (1..=MAX_NORM_ORDER).contains(candidate))
+        .ok_or_else(|| {
+            reject(
+                node,
+                alloc::format!(
+                    "{} p = {order} is outside the lowered range 1..={MAX_NORM_ORDER}",
+                    node.op_type
+                ),
+            )
+        })
+}
+
+/// `GlobalLpPool(X; p = 2)`: `(sum |x|^p)^(1/p)` over every spatial axis
+/// `[2, rank)`, kept as size-1 axes. `|x|` is [`lower_abs`]'s `max(x, -x)`,
+/// the integer power is repeated [`ScalarOp::Multiply`] the way
+/// [`super::lower_pow`] desugars a small integer exponent, the sum is
+/// [`global_plan`]'s `Reduce(+)`, and the root is [`ScalarOp::SquareRoot`]
+/// for `p = 2`, the identity for `p = 1` and `exp(ln(s) / p)` otherwise,
+/// again `lower_pow`'s general form. `p` outside `1..=64` is a typed error.
+pub(super) fn lower_global_lp_pool(
+    program: &mut Vec<Op>,
+    values: &mut alloc::collections::BTreeMap<String, Value>,
+    node: &NodeProto<'_>,
+) -> Result<(), LowerError> {
+    let plan = global_plan(values, node)?;
+    let order = norm_order(node)?;
+    let rank = plan.input.shape.len();
+    let magnitude = absolute_of(program, plan.input.node, rank);
+    let powered = integer_power(program, magnitude, order, rank);
+    let total = reduce_over(program, &plan, ScalarOp::Add, ReduceInit::Zero, powered);
+    let norm = root_of(program, total, order, plan.kept.len());
+    bind_reduced(values, node, &plan, norm);
+    Ok(())
+}

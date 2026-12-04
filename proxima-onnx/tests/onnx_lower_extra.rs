@@ -1517,3 +1517,55 @@ fn onnx_lower_extra_global_max_pool_rejects_rank_two() {
 
     assert_rejected(&outcome, "GlobalMaxPool", "needs rank >= 3");
 }
+
+// channels [3, 4, 0, 0] and [1, -2, 2, 0]: the default p = 2 norms are 5 and 3
+#[test]
+fn onnx_lower_extra_global_lp_pool_default_is_the_l2_norm() {
+    let input = [3.0, 4.0, 0.0, 0.0, 1.0, -2.0, 2.0, 0.0];
+    let (actual, _) = single_input!("GlobalLpPool", Vec::new(), &[1, 2, 2, 2], &input)
+        .expect("lower GlobalLpPool");
+
+    assert_close!("GlobalLpPool", actual, [5.0, 3.0]);
+}
+
+// p = 1 sums magnitudes: 3 + 4 = 7 and 1 + 2 + 2 = 5
+#[test]
+fn onnx_lower_extra_global_lp_pool_p_one_sums_magnitudes() {
+    let input = [3.0, 4.0, 0.0, 0.0, 1.0, -2.0, 2.0, 0.0];
+    let (actual, _) = single_input!(
+        "GlobalLpPool",
+        vec![int_attribute("p", 1)],
+        &[1, 2, 2, 2],
+        &input
+    )
+    .expect("lower GlobalLpPool");
+
+    assert_close!("GlobalLpPool", actual, [7.0, 5.0]);
+}
+
+// p = 3: (27 + 64)^(1/3) = 4.4979414 and (1 + 8 + 8)^(1/3) = 2.5712816
+#[test]
+fn onnx_lower_extra_global_lp_pool_p_three_takes_a_cube_root() {
+    let input = [3.0, 4.0, 0.0, 0.0, 1.0, -2.0, 2.0, 0.0];
+    let (actual, _) = single_input!(
+        "GlobalLpPool",
+        vec![int_attribute("p", 3)],
+        &[1, 2, 2, 2],
+        &input
+    )
+    .expect("lower GlobalLpPool");
+
+    assert_close!("GlobalLpPool", actual, [4.497_941_4, 2.571_281_6]);
+}
+
+#[test]
+fn onnx_lower_extra_global_lp_pool_rejects_p_zero() {
+    let outcome = single_input!(
+        "GlobalLpPool",
+        vec![int_attribute("p", 0)],
+        &[1, 1, 2, 2],
+        &[1.0, 2.0, 3.0, 4.0]
+    );
+
+    assert_rejected(&outcome, "GlobalLpPool", "p = 0");
+}
