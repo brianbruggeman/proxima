@@ -413,16 +413,17 @@ where
         now_nanos,
     } = args;
     let telemetry = input.telemetry();
-    let base_labels = input.labels();
     let key = input.rate_key(&extractor);
     let admitted = bucket.try_take(MICROS_PER_TOKEN, now_nanos);
-    let label_key_str = std::str::from_utf8(key.as_ref()).unwrap_or("");
-    let labels = with_extra(&base_labels, "key", label_key_str);
+    if telemetry.is_active() {
+        let label_key_str = std::str::from_utf8(key.as_ref()).unwrap_or("");
+        let labels = with_extra(&input.labels(), "key", label_key_str);
+        let metric = if admitted { METRIC_ADMITTED } else { METRIC_REJECTED };
+        telemetry.counter_inc(metric, &labels, 1);
+    }
     if admitted {
-        telemetry.counter_inc(METRIC_ADMITTED, &labels, 1);
         call_inner(input).await
     } else {
-        telemetry.counter_inc(METRIC_REJECTED, &labels, 1);
         Ok(In::build_rejection(&action))
     }
 }
