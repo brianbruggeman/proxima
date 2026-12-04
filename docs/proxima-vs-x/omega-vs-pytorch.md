@@ -171,7 +171,7 @@ The parity row's producer is `torch_jobs.rs:695-700` (20 steps, same ordered bat
 
 ## Run it
 
-Both arms are CPU-only on a host-local MNIST idx directory, with no GPU and no model checkpoint, so the torch arm goes through `scripts/guard-run.sh SECONDS --` like the other pages' timed runs.
+Both arms are CPU-only on a host-local MNIST idx directory, with no GPU and no model checkpoint. The torch arm still runs under `scripts/guard-run.sh SECONDS --`, like every other timed run.
 
 The PyTorch arm needs libtorch 2.15.0 (`tch` is pinned to `=0.27.0`, `tools/torch-arm/Cargo.toml:27`). The `download-libtorch` feature cannot serve this host, so fetch the archive yourself (`torch_jobs.rs:10-19`): `libtorch-macos-arm64-2.15.0.zip` from `download.pytorch.org` (`https://download.pytorch.org/libtorch/cpu/libtorch-macos-arm64-2.15.0.zip`), sha256 `9fb883c4defb251733a068c6776bc9937e5a20543ed9d5d9c88a395c287a6b70`; unpacked, `lib/libtorch_cpu.dylib` has sha256 `a4ef88210d1fc82ffcd24f4c33d2bbdb78fd4082ebcaedbd22b7d925cf19ba01` (`torch_jobs.rs:16-19`).
 

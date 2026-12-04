@@ -30,7 +30,7 @@ onnxruntime: create a session over the file path. This wrapper does it through t
 check(api, "CreateSession", create_session(this.env, path.as_ptr(), this.options, &raw mut this.session))?;
 ```
 
-Source: `CreateSession` (`tools/ort-arm/src/session.rs:119`). Build and run: `cd tools/ort-arm && cargo build --release --bin bge_ort`, then the command in Run it (`tools/ort-arm` is its own workspace, `tools/ort-arm/Cargo.toml:8-9`; the package is `ort-arm`, `tools/ort-arm/Cargo.toml:2`).
+Source: `CreateSession` (`tools/ort-arm/src/session.rs:128`). Build and run: `cd tools/ort-arm && cargo build --release --bin bge_ort`, then the command in Run it (`tools/ort-arm` is its own workspace, `tools/ort-arm/Cargo.toml:8-9`; the package is `ort-arm`, `tools/ort-arm/Cargo.toml:2`).
 
 proxima: parse the file with the sans-IO parser, lower the graph to `Op`, then evaluate it on the CPU.
 
@@ -62,7 +62,7 @@ Microbench: both timers start after the model is open, so opening (`CreateSessio
 
 | arm (proxima / incumbent) | what both arms time | proxima | incumbent | ratio | date | machine | commit | runs |
 |---|---|---|---|---|---|---|---|---|
-| timer window `proxima-onnx/examples/bge_eval.rs:279-291` / `tools/ort-arm/src/bin/bge_ort.rs:65-67` | one BGE-small-en-v1.5 sentence, f32, CPU, batch 1, three fixed sentences with one warm-up; both windows cover the token id slice, the input tensors, the run, the CLS pool plus L2 normalize, and the embedding on the host (proxima: `dynamic_inputs` (`bge_eval.rs:280`) through `cls_normalize` (`bge_eval.rs:290`); onnxruntime: `embed`, `tools/ort-arm/src/session.rs:223`) | rerun pending | rerun pending | rerun pending (lower is better) | rerun pending | rerun pending | rerun pending | rerun pending |
+| timer window `proxima-onnx/examples/bge_eval.rs:279-291` / `tools/ort-arm/src/bin/bge_ort.rs:65-67` | one BGE-small-en-v1.5 sentence, f32, CPU, batch 1, three fixed sentences with one warm-up; both windows cover the token id slice, the input tensors, the run, the CLS pool plus L2 normalize, and the embedding on the host (proxima: `dynamic_inputs` (`bge_eval.rs:280`) through `cls_normalize` (`bge_eval.rs:290`); onnxruntime: `embed`, `tools/ort-arm/src/session.rs:232`) | rerun pending | rerun pending | rerun pending (lower is better) | rerun pending | rerun pending | rerun pending | rerun pending |
 
 The Measured table below holds the same two loops as its ms-per-sentence rows.
 
@@ -159,7 +159,7 @@ Only arms, harness flags and installs that do not exist yet:
 | sequence-length and batch arms | `bge_ort` and `bge_eval` run the three fixed sentences only; a length and batch sweep with an onnxruntime counterpart does not exist (the old harness path `scripts/onnx_reference/` is not in this tree) |
 | driver that alternates the two arms | one script that runs `bge_eval` and `bge_ort` in alternating rounds, records date, machine and both commits, and calls `emb_diff` |
 | onnxruntime 1.20.1 source | only a 1.30.0 checkout is available locally; the 1.20.1 tag is needed to cite kernels for the measured binary |
-| MNIST vs onnxruntime | `ort-arm`'s `EmbedSession` is BGE-shaped, its `embed` (`tools/ort-arm/src/session.rs:223`) takes token ids; an MNIST session is not written |
+| MNIST vs onnxruntime | `ort-arm`'s `EmbedSession` is BGE-shaped, its `embed` (`tools/ort-arm/src/session.rs:232`) takes token ids; an MNIST session is not written |
 | quantized models | no onnxruntime arm on a quantized graph |
 | download source for the ONNX file | the repo names the model, not the file; a manifest line naming the repository path closes it |
 | tokenization | BGE's token ids are hand-built because `proxima-tokenizer` has no WordPiece (`bge_eval.rs:17-24`); both arms receive the same ids |
