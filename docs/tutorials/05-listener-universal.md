@@ -101,7 +101,7 @@ async fn start(bind: SocketAddr) -> Result<(), ProximaError> {
 
 `.any()` (`src/listener/handle.rs:230-235`) accepts every protocol candidate
 currently registered on this `App` — by default, that's h1 and h2
-prior-knowledge (`src/app.rs:302-322`, `new_any_registry`, the function
+prior-knowledge (`src/app.rs:303-323`, `new_any_registry`, the function
 `App::new` calls to populate its `AnyRegistry`; h1 registers unconditionally,
 h2 prior-knowledge when the `http2` feature is compiled in). Each accepted
 connection is classified from its own leading bytes and routed to whichever
