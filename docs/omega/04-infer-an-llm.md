@@ -61,17 +61,17 @@ The generated text is the checkpoint answering: prompt in, ids out, decoded by t
 
 The settings that change a decode, and the field each one is:
 
-- How much context. `context_length` (`serving_settings.rs:198`) with `context_extrapolate` (`:202`); the memory fit then clamps whichever length results, which is why a 131072-token request either loads or fails at validation, with the field named, instead of dying halfway through a decode.
-- How the KV cache is stored. `kv_cache_key_quant` and `kv_cache_value_quant` (`:214`, `:219`), defaulting to `f16` when the `gpu` feature is on and `f32` without it. The pair is admitted by `kv_cache_format::admit_pair`, so a mismatched pair is a config error.
-- Whether attention is fused. `flash_attention` (`:223`), default `false`: the naive multiply-then-reduce graph, which is the shape every parity test can read.
-- How much is offloaded. `gpu_layers` (`:236`), `gpu_memory_fit` (`:240`) and `gpu_memory_limit_bytes` (`:242`).
-- How a prompt is chunked. `batch_size` (`:227`) and `ubatch_size` (`:231`); an architecture that is not single-position evaluates a long prompt in `ceil(prompt_tokens / ubatch_size)` evaluations.
-- How a token is picked. `temperature` (`:258`), `top_k` (`:262`), `top_p` (`:266`), `min_p` (`:270`), `repeat_last_n` (`:274`), `repeat_penalty` (`:278`), the two OpenAI-style penalties (`:282`, `:286`) and `seed` (`:290`). These are read into `SamplingConfig` when the loop is built (`proxima-model-interop/src/generate/decode.rs:3965-3973`), so greedy is `temperature = 0.0`.
+- How much context. `context_length` (`serving_settings.rs:196`) with `context_extrapolate` (`:200`); the memory fit then clamps whichever length results, which is why a 131072-token request either loads or fails at validation, with the field named, instead of dying halfway through a decode.
+- How the KV cache is stored. `kv_cache_key_quant` and `kv_cache_value_quant` (`:212`, `:217`), defaulting to `f16` when the `gpu` feature is on and `f32` without it. The pair is admitted by `kv_cache_format::admit_pair`, so a mismatched pair is a config error.
+- Whether attention is fused. `flash_attention` (`:221`), default `false`: the naive multiply-then-reduce graph, which is the shape every parity test can read.
+- How much is offloaded. `gpu_layers` (`:234`), `gpu_memory_fit` (`:238`) and `gpu_memory_limit_bytes` (`:240`).
+- How a prompt is chunked. `batch_size` (`:225`) and `ubatch_size` (`:229`); an architecture that is not single-position evaluates a long prompt in `ceil(prompt_tokens / ubatch_size)` evaluations.
+- How a token is picked. `temperature` (`:256`), `top_k` (`:260`), `top_p` (`:264`), `min_p` (`:268`), `repeat_last_n` (`:272`), `repeat_penalty` (`:276`), the two OpenAI-style penalties (`:280`, `:284`) and `seed` (`:288`). These are read into `SamplingConfig` when the loop is built (`proxima-model-interop/src/generate/decode.rs:3965-3973`), so greedy is `temperature = 0.0`.
 
 ## 4. What omega does not do yet
 
 - No server. `proximad` mounts `/pipelines`, `/events` and the tensor-plan route (`tools/proxima-cli/src/tensor_run.rs:94`); there is no HTTP chat or completion route in this workspace. Serving over HTTP is llama.cpp's job today.
-- KV cache formats apply to the whole model. `kv_cache_key_quant`/`kv_cache_value_quant` (`serving_settings.rs:214-219`) are set per model, and there is no per-layer override.
+- KV cache formats apply to the whole model. `kv_cache_key_quant`/`kv_cache_value_quant` (`serving_settings.rs:212-217`) are set per model, and there is no per-layer override.
 - No conversion command in the CLI. The library can write GGUF (`proxima_gguf::write_complete`, `proxima-gguf/src/writer.rs:65`) and convert safetensors into it (`safetensors_to_gguf`, `proxima-model-interop/src/transform.rs:109`). The CLI exposes `model export-mlx` only (`tools/proxima-cli/src/main.rs:157`), so producing a GGUF from an HF checkpoint means writing Rust against the library.
 
 Next: [05: speech, whisper](./05-speech-whisper.md) teaches the pieces that exist for speech and names the ones that do not.

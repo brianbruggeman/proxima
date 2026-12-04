@@ -1,6 +1,6 @@
 # omega vs Hugging Face tokenizers
 
-Counterpart of Hugging Face `tokenizers`: `proxima-tokenizer` is a sans-IO byte-level BPE encoder over a caller-supplied `Vocab`, or one parsed from GGUF metadata or a `tokenizer.json`. It covers byte-level BPE, char-level BPE and SentencePiece-style greedy merging. It does not implement WordPiece, a normalizer pipeline or literature Unigram Viterbi: `proxima-onnx/examples/bge_eval.rs:22-29` hand-builds BGE's token ids because BGE declares `BertNormalizer`, `BertPreTokenizer` and WordPiece. This page carries no measured number. Every value cell in Measured reads `rerun pending`; the rerun named under the table fills each one with a fresh run at a known commit.
+Counterpart of Hugging Face `tokenizers`: `proxima-tokenizer` is a sans-IO byte-level BPE encoder over a caller-supplied `Vocab`, or one parsed from GGUF metadata or a `tokenizer.json`. It covers byte-level BPE, char-level BPE and SentencePiece-style greedy merging. It does not implement WordPiece, a normalizer pipeline or literature Unigram Viterbi: `proxima-onnx/examples/bge_eval.rs:17-24` hand-builds BGE's token ids because BGE declares `BertNormalizer`, `BertPreTokenizer` and WordPiece. This page carries no measured number. Every value cell in Measured reads `rerun pending`; the rerun named under the table fills each one with a fresh run at a known commit.
 
 ## Answer table
 
@@ -12,7 +12,7 @@ Incumbent: Hugging Face `tokenizers`. No checkout of it is used here, so every i
 | BPE | byte-level over the GPT-2 alphabet, `src/lib.rs:26-30`; char-level BPE, merges keyed on UTF-8 chars with `▁`, `src/lib.rs:32-36` | upstream docs, not verified here |
 | SentencePiece | greedy highest-score pair merge matching llama.cpp's SPM path, `src/unigram.rs:1-16`; picked by `Vocab::is_unigram`, never a caller flag, `proxima-tokenizer/src/pipe.rs:68-70` | upstream docs, not verified here |
 | Unigram (Viterbi lattice) | not implemented; the module doc says the lattice form is llama.cpp's `t5` family, "a different checkpoint family this crate does not target", `src/unigram.rs:13-15` | upstream docs, not verified here |
-| WordPiece | not implemented, `proxima-onnx/examples/bge_eval.rs:22-29` | upstream docs, not verified here |
+| WordPiece | not implemented, `proxima-onnx/examples/bge_eval.rs:17-24` | upstream docs, not verified here |
 | pre-tokenizers | 9 `PreType` rules mirroring llama.cpp's pre-type names: `src/pretokenize.rs:31-70`; selected by GGUF `tokenizer.ggml.pre`, `src/lib.rs:26-29` | upstream docs, not verified here |
 | `tokenizer.json` pre-tokenizer | maps only `ByteLevel` with `use_regex`, or `Digits` then `ByteLevel`; anything else is a typed error, never a silent fallback, `src/tokenizer_json.rs:17-21` | reads every pre-tokenizer type; upstream docs, not verified here |
 | normalizers | no normalizer stage; SPM input gets `unigram::escape` only, `proxima-tokenizer/src/pipe.rs:68-70`. `tokenizer.json` normalizer blocks are written on export (`src/hf_write.rs:10`) and not read | upstream docs, not verified here |
@@ -63,7 +63,7 @@ Only arms, harness flags and installs that do not exist yet:
 | parity beyond 7 cases | HF `tokenizers` output for a larger corpus on the same `tokenizer.json`, committed as a fixture |
 | other models against HF | a second `tokenizer.json` (a Llama-3 or Qwen2 file) with HF reference ids; only MiniCPM5 has any |
 | a live HF arm for parity | the expected ids are baked in; a harness that calls HF `tokenizers` on the same `tokenizer.json` at run time does not exist |
-| WordPiece, BertNormalizer | an encoder and a normalizer stage; BGE currently uses hand-built ids, `bge_eval.rs:22-29` |
+| WordPiece, BertNormalizer | an encoder and a normalizer stage; BGE currently uses hand-built ids, `bge_eval.rs:17-24` |
 | Unigram Viterbi | an encoder for the lattice form; `src/unigram.rs:13-15` records it as a different family |
 | reading every `tokenizer.json` pre-tokenizer | the importer returns a typed error today for anything beyond `ByteLevel` and `Digits`, `src/tokenizer_json.rs:17-21` |
 | HF source | a checkout of `tokenizers` to cite incumbent facts |
