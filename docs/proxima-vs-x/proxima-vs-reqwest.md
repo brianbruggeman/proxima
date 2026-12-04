@@ -240,8 +240,8 @@ Every "absent" grep ran case-insensitive over `<scope>` = `proxima-http/src/http
 No number on this page comes from an old run. The h1 client bench has a reqwest arm
 (`reqwest_Client`, `proxima-http/benches/bench_h1_client_compare.rs:263`), so the second row compares proxima to reqwest. The other rows are the nearest
 arms to reqwest: their incumbent is named in the first column
-and is not reqwest. Every cell is `rerun pending` until the commands under Run it are run
-at a known commit. Ratio is proxima over incumbent. Lower is better in every
+and is not reqwest. Every cell is filled from the linux run except the websocket row, which is `rerun pending` (bench_ws_upstream rerun running).
+Ratio is proxima over incumbent. Lower is better in every
 row (time per call). Each arm cite is the `file:line` of the proxima arm and
 the incumbent arm. `bench_h1_client_compare` states its own scope in
 `proxima-http/benches/bench_h1_client_compare.rs:8-42`: the prime client's
@@ -250,13 +250,13 @@ throughput (`:41-42`).
 
 | arm (proxima / incumbent) | proxima | incumbent | ratio | better | date | machine | commit | runs |
 |---|---|---|---|---|---|---|---|---|
-| h1 client GET: `composition:collect_all/prime_H1ClientUpstream` / hyper-util `design-favors:incumbent/hyper_SharedHttpClient` (`proxima-http/benches/bench_h1_client_compare.rs:296` / `:220`) | rerun pending | rerun pending | rerun pending | lower | rerun pending | rerun pending | rerun pending | rerun pending |
-| h1 client GET: `composition:collect_all/prime_H1ClientUpstream` (`proxima-http/benches/bench_h1_client_compare.rs:296`) / `design-favors:incumbent/reqwest_Client` (`:263`), reqwest over hyper-util with `http1_only()` and `no_proxy()` (`:258`) | rerun pending | rerun pending | rerun pending | lower | rerun pending | rerun pending | rerun pending | rerun pending |
-| h1 client GET, drained body: `composition:drain_framing/prime_H1ClientUpstream` / hyper-util `SharedHttpClient`; lines `proxima-http/benches/bench_h1_client_compare.rs:331` / `:220` | rerun pending | rerun pending | rerun pending | lower | rerun pending | rerun pending | rerun pending | rerun pending |
-| h1 codec only, bodies 64 B, 8 KB, 64 KB: `encode+parse+decode` / no incumbent arm (`proxima-http/benches/bench_h1_client_compare.rs:126`) | rerun pending | no arm | n/a | lower | rerun pending | rerun pending | rerun pending | rerun pending |
-| h1 codec adversarial: `partial_head`, `malformed_status_line`, `bad_http_version` / no incumbent arm (`proxima-http/benches/bench_h1_client_compare.rs:169,180,191`) | rerun pending | no arm | n/a | lower | rerun pending | rerun pending | rerun pending | rerun pending |
+| h1 client GET: `composition:collect_all/prime_H1ClientUpstream` / hyper-util `design-favors:incumbent/hyper_SharedHttpClient` (`proxima-http/benches/bench_h1_client_compare.rs:296` / `:220`) | 64b 8.739 µs; 8192b 10.72 µs; 65536b 24.84 µs | 64b 11.86 µs; 8192b 13.86 µs; 65536b 22.59 µs | 64b 0.74; 8192b 0.77; 65536b 1.10 | lower | 2026-12-03 | i7-9700K 8 cores, Linux 7.3.5-zen1 | 930bb0fcb18 | 100 criterion samples |
+| h1 client GET: `composition:collect_all/prime_H1ClientUpstream` (`proxima-http/benches/bench_h1_client_compare.rs:296`) / `design-favors:incumbent/reqwest_Client` (`:263`), reqwest over hyper-util with `http1_only()` and `no_proxy()` (`:258`) | 64b 8.739 µs; 8192b 10.72 µs; 65536b 24.84 µs | 64b 17.74 µs; 8192b 19.43 µs; 65536b 28.59 µs | 64b 0.49; 8192b 0.55; 65536b 0.87 | lower | 2026-12-03 | i7-9700K 8 cores, Linux 7.3.5-zen1 | 930bb0fcb18 | 100 criterion samples |
+| h1 client GET, drained body: `composition:drain_framing/prime_H1ClientUpstream` / hyper-util `SharedHttpClient`; lines `proxima-http/benches/bench_h1_client_compare.rs:331` / `:220` | 64b 7.966 µs; 8192b 9.204 µs; 65536b 18.67 µs | 64b 11.86 µs; 8192b 13.86 µs; 65536b 22.59 µs | 64b 0.67; 8192b 0.66; 65536b 0.83 | lower | 2026-12-03 | i7-9700K 8 cores, Linux 7.3.5-zen1 | 930bb0fcb18 | 100 criterion samples |
+| h1 codec only, bodies 64 B, 8 KB, 64 KB: `encode+parse+decode` / no incumbent arm (`proxima-http/benches/bench_h1_client_compare.rs:126`) | 64b 134 ns; 8192b 136 ns; 65536b 138 ns | no arm | n/a | lower | 2026-12-03 | i7-9700K 8 cores, Linux 7.3.5-zen1 | 930bb0fcb18 | 100 criterion samples |
+| h1 codec adversarial: `partial_head`, `malformed_status_line`, `bad_http_version` / no incumbent arm (`proxima-http/benches/bench_h1_client_compare.rs:169,180,191`) | partial_head 67.6 ns; malformed_status_line 62.9 ns; bad_http_version 62.8 ns | no arm | n/a | lower | 2026-12-03 | i7-9700K 8 cores, Linux 7.3.5-zen1 | 930bb0fcb18 | 100 criterion samples |
 | websocket send/recv, warm connection: `ws_upstream_proxima` / async-tungstenite (`benches/bench_ws_upstream.rs:87` / `:117`) | rerun pending | rerun pending | rerun pending | lower | rerun pending | rerun pending | rerun pending | rerun pending |
-| h3 upstream call: `h3_upstream_proxima` / `h3` + `h3-quinn` parity arm (`benches/bench_h3_upstream.rs:230` / `:303`) | rerun pending | rerun pending | rerun pending | lower | rerun pending | rerun pending | rerun pending | rerun pending |
+| h3 upstream call: `h3_upstream_proxima` / `h3` + `h3-quinn` parity arm (`benches/bench_h3_upstream.rs:230` / `:303`) | 43.2 µs | 44.16 µs | 0.98 | lower | 2026-12-03 | i7-9700K 8 cores, Linux 7.3.5-zen1 | 930bb0fcb18 | 100 criterion samples |
 
 reqwest's own h3 path is `h3` + `h3-quinn` (`reqwest-0.13.5/Cargo.toml:136-142`),
 so the h3 parity arm is a proxy for reqwest's transport, not a reqwest run.
