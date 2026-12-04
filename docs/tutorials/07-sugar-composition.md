@@ -14,7 +14,7 @@ cargo run --example sugar_composition --features "http1-native,tls,http3,kafka-l
 
 ## 1. `use proxima::prelude::*;` — one import, every axis
 
-Every method this page teaches comes from one of a handful of small traits: `ClientTransportExt`/`ListenerTransportExt` (`.tcp()`/`.udp()`/`.quic()`), `ClientSecurityExt` (`.tls()`, client-side), and `ClientProtocolExt`/`ListenerProtocolExt` (`.http()`/`.grpc()`/`.kafka()`/…). `use proxima::prelude::*;` brings all of them into scope at once (`src/lib.rs:523–529`) — that's the only import this whole file needs beyond the specific types each section constructs:
+Every method this page teaches comes from one of a handful of small traits: `ClientTransportExt`/`ListenerTransportExt` (`.tcp()`/`.udp()`/`.quic()`), `ClientSecurityExt` (`.tls()`, client-side), and `ClientProtocolExt`/`ListenerProtocolExt` (`.http()`/`.grpc()`/`.kafka()`/…). `use proxima::prelude::*;` brings all of them into scope at once (`src/lib.rs:561–567`) — that's the only import this whole file needs beyond the specific types each section constructs:
 
 ```rust
 use proxima::pipe::into_handle;
@@ -111,7 +111,7 @@ async fn tls_axis(bind_2: SocketAddr) -> Result<(), ProximaError> {
     here
 ```
 
-`TlsConfig::self_signed()` (`proxima-tls/src/imp.rs:61`) generates a throwaway self-signed cert in-process — fine for this teaching example and for tests, never for a real deployment (`TlsConfig::pem(..)`/`TlsConfig::files(..)` load real cert material). The listener's `.tls(TlsConfig)` takes real key material because a listener terminates the connection; the client's own `.tls()` is bare — zero arguments, as the block above just proved — because ALPN negotiation, not the client, does the actual work. [Part 3 of Foundations](./02-listener-builder.md) §4's axis table has both sides side by side, with the citations for each.
+`TlsConfig::self_signed()` (`proxima-tls/src/imp.rs:96`) generates a throwaway self-signed cert in-process — fine for this teaching example and for tests, never for a real deployment (`TlsConfig::pem(..)`/`TlsConfig::files(..)` load real cert material). The listener's `.tls(TlsConfig)` takes real key material because a listener terminates the connection; the client's own `.tls()` is bare — zero arguments, as the block above just proved — because ALPN negotiation, not the client, does the actual work. [Part 3 of Foundations](./02-listener-builder.md) §4's axis table has both sides side by side, with the citations for each.
 
 ## 4. `.http().quic()` IS h3 — there is no separate `.h3()` method
 
