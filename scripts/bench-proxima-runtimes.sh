@@ -117,8 +117,6 @@ tokio multi-thread arm, so its table lists per-core tokio and prime only.
 
 $(provenance_block)
 
-$(provenance_block)
-
 ## h2 warm GET (h2_runtime_swap_proxima_native / w5_single_stream_get)
 
 | runtime | dispatch channel | ${PLATFORM} (mean) | ${PLATFORM} (CoV) | unit |
