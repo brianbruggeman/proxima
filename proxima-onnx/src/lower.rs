@@ -6363,9 +6363,9 @@ fn lower_conv1d(
     program: &mut Vec<Op>,
     values: &mut BTreeMap<String, Value>,
     node: &NodeProto<'_>,
+    image: Value,
+    weight: Value,
 ) -> Result<(), LowerError> {
-    let image = lookup(values, node, 0)?.clone();
-    let weight = lookup(values, node, 1)?.clone();
     let name = node.name.to_string();
     let op_type = node.op_type.to_string();
 
@@ -6407,7 +6407,7 @@ fn lower_conv1d(
     let in_channels = image.shape[1];
     let total_out_channels = weight.shape[0];
     let weight_in_channels = weight.shape[1];
-    if in_channels % group != 0 || total_out_channels % group != 0 {
+    if !in_channels.is_multiple_of(group) || !total_out_channels.is_multiple_of(group) {
         return Err(LowerError::UnsupportedShape {
             name: node.name.to_string(),
             op_type: node.op_type.to_string(),
@@ -6845,9 +6845,9 @@ fn lower_conv3d(
     program: &mut Vec<Op>,
     values: &mut BTreeMap<String, Value>,
     node: &NodeProto<'_>,
+    image: Value,
+    weight: Value,
 ) -> Result<(), LowerError> {
-    let image = lookup(values, node, 0)?.clone();
-    let weight = lookup(values, node, 1)?.clone();
     let name = node.name.to_string();
     let op_type = node.op_type.to_string();
 
@@ -6895,7 +6895,7 @@ fn lower_conv3d(
         return Ok(());
     }
 
-    if in_channels % group != 0 || total_out_channels % group != 0 {
+    if !in_channels.is_multiple_of(group) || !total_out_channels.is_multiple_of(group) {
         return Err(LowerError::UnsupportedShape {
             name: node.name.to_string(),
             op_type: node.op_type.to_string(),
@@ -7002,10 +7002,10 @@ fn lower_conv(
     let op_type = node.op_type.to_string();
 
     if image.shape.len() == 3 && weight.shape.len() == 3 {
-        return lower_conv1d(program, values, node);
+        return lower_conv1d(program, values, node, image, weight);
     }
     if image.shape.len() == 5 && weight.shape.len() == 5 {
-        return lower_conv3d(program, values, node);
+        return lower_conv3d(program, values, node, image, weight);
     }
 
     if image.shape.len() != 4 || weight.shape.len() != 4 {
@@ -7597,7 +7597,7 @@ fn lower_maxpool(
 ) -> Result<(), LowerError> {
     let image = operand_value(program, node, lookup(values, node, 0)?)?;
     if image.shape.len() == 5 {
-        return lower_maxpool3d(program, values, node);
+        return lower_maxpool3d(program, values, node, image);
     }
     let plan = plan_pool(program, node, &image, f32::NEG_INFINITY)?;
     let spec = WindowSpec {
@@ -7704,7 +7704,7 @@ fn lower_averagepool(
 ) -> Result<(), LowerError> {
     let image = operand_value(program, node, lookup(values, node, 0)?)?;
     if image.shape.len() == 5 {
-        return lower_averagepool3d(program, values, node);
+        return lower_averagepool3d(program, values, node, image);
     }
     let count_include_pad = attr_int(node, "count_include_pad").unwrap_or(0);
     let plan = plan_pool(program, node, &image, 0.0)?;
@@ -7943,8 +7943,8 @@ fn lower_maxpool3d(
     program: &mut Vec<Op>,
     values: &mut BTreeMap<String, Value>,
     node: &NodeProto<'_>,
+    image: Value,
 ) -> Result<(), LowerError> {
-    let image = lookup(values, node, 0)?.clone();
     let plan = plan_pool3d(program, node, &image, f32::NEG_INFINITY)?;
     let windowed = window_materialize3d(
         program,
@@ -8039,9 +8039,9 @@ fn lower_averagepool3d(
     program: &mut Vec<Op>,
     values: &mut BTreeMap<String, Value>,
     node: &NodeProto<'_>,
+    image: Value,
 ) -> Result<(), LowerError> {
     let count_include_pad = attr_int(node, "count_include_pad").unwrap_or(0);
-    let image = lookup(values, node, 0)?.clone();
     let plan = plan_pool3d(program, node, &image, 0.0)?;
     let windowed = window_materialize3d(
         program,

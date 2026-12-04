@@ -747,3 +747,19 @@ fn mean_of_a_flatten_and_a_bias_averages_each_cell() -> TestResult {
     );
     Ok(())
 }
+
+/// Unsqueeze([0]) of columns() is [1,2,3]; a [1,2,1] kernel of (1, 10)
+/// weighs the two rows: 1+30, 2+60 and 3+90.
+#[test]
+fn convolution_1d_of_an_unsqueezed_input_weighs_each_channel() -> TestResult {
+    let parameters = vec![columns(), float_tensor("k", &[1, 2, 1], &[1.0, 10.0])];
+    let nodes = vec![
+        unsqueeze("x", "u", &[0]),
+        node("Conv", &["u", "k"], "y", vec![]),
+    ];
+
+    let actual = run(nodes, parameters)?;
+
+    assert_close!("viewed", actual, [31.0, 62.0, 93.0], &[1, 1, 3]);
+    Ok(())
+}
