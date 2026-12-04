@@ -555,6 +555,7 @@ pub const SUPPORTED_OPS: &[&str] = &[
     "ReduceLogSum",
     "ReduceLogSumExp",
     "Sum",
+    "Mean",
 ];
 
 fn lower_node(
@@ -650,6 +651,7 @@ fn lower_node(
         "ReduceLogSum" => extra::lower_reduce_log_sum(program, values, fold, node),
         "ReduceLogSumExp" => extra::lower_reduce_log_sum_exp(program, values, fold, node),
         "Sum" => extra::lower_sum(program, values, node),
+        "Mean" => extra::lower_mean(program, values, node),
         other => Err(LowerError::UnsupportedOp {
             name: node.name.to_string(),
             op_type: other.to_string(),

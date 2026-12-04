@@ -5,7 +5,7 @@
 //! `Swish`, and `SwiGLU`, `Selu`, `Softplus`, `Softsign`, `ThresholdedRelu`,
 //! `Shrink`, `PRelu` and `Clip`, and the reductions `ReduceL1`,
 //! `ReduceL2`, `ReduceSumSquare`,
-//! `ReduceLogSum`, `ReduceLogSumExp`, and the variadic `Sum`. Each is a
+//! `ReduceLogSum`, `ReduceLogSumExp`, and the variadic `Sum` and `Mean`. Each is a
 //! composition of the same closed vocabulary the parent module teaches -- `Elementwise`, `Reduce`,
 //! `Constant` over [`ScalarOp`] bodies and [`IndexMap`] addressing -- so no
 //! new `Op` form or `ScalarOp` is introduced (see [`crate`]'s scope note).
@@ -1301,5 +1301,32 @@ pub(super) fn lower_sum(
 ) -> Result<(), LowerError> {
     let total = broadcast_sum(program, values, node)?;
     bind_value(values, node, total);
+    Ok(())
+}
+
+/// `Mean(data_0, ...)`: [`lower_sum`]'s broadcast sum times a rank-0
+/// `1 / n` [`Op::Constant`] (`n` the input count), the multiply
+/// [`super::lower_reduce_mean`] uses for its `1 / N`. One input is returned
+/// as is.
+pub(super) fn lower_mean(
+    program: &mut Vec<Op>,
+    values: &mut alloc::collections::BTreeMap<String, Value>,
+    node: &NodeProto<'_>,
+) -> Result<(), LowerError> {
+    let total = broadcast_sum(program, values, node)?;
+    if node.input.len() == 1 {
+        bind_value(values, node, total);
+        return Ok(());
+    }
+    let reciprocal_count = 1.0 / node.input.len() as ConstantLiteral;
+    let rank = total.shape.len();
+    let mean = pointwise_constant(
+        program,
+        ScalarOp::Multiply,
+        total.node,
+        reciprocal_count,
+        rank,
+    );
+    bind_output(values, node, 0, mean, total.shape);
     Ok(())
 }

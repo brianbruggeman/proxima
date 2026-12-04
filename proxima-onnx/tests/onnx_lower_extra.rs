@@ -1280,3 +1280,60 @@ fn onnx_lower_extra_sum_rejects_shapes_that_do_not_broadcast() {
 
     assert_rejected(&outcome, "Sum", "broadcast");
 }
+
+// node test test_mean_example: three inputs, (3+1+2)/3, (0+3+6)/3, (2+4+6)/3
+#[test]
+fn onnx_lower_extra_mean_of_three_inputs() {
+    let (actual, shape) = variadic(
+        "Mean",
+        vec![
+            float_tensor("a", &[3], &VARIADIC_FIRST),
+            float_tensor("b", &[3], &VARIADIC_SECOND),
+            float_tensor("c", &[3], &VARIADIC_THIRD),
+        ],
+    )
+    .expect("lower Mean");
+
+    assert_close!("Mean", actual, [2.0, 3.0, 4.0]);
+    assert_eq!(shape, vec![3]);
+}
+
+// node test test_mean_two_inputs: (data_0 + data_1) / 2
+#[test]
+fn onnx_lower_extra_mean_of_two_inputs() {
+    let (actual, _) = variadic(
+        "Mean",
+        vec![
+            float_tensor("a", &[3], &VARIADIC_FIRST),
+            float_tensor("b", &[3], &VARIADIC_SECOND),
+        ],
+    )
+    .expect("lower Mean");
+
+    assert_close!("Mean", actual, [2.0, 1.5, 3.0]);
+}
+
+// node test test_mean_one_input: the input unchanged
+#[test]
+fn onnx_lower_extra_mean_of_one_input_is_the_input() {
+    let (actual, _) =
+        variadic("Mean", vec![float_tensor("a", &[3], &VARIADIC_FIRST)]).expect("lower Mean");
+
+    assert_close!("Mean", actual, VARIADIC_FIRST);
+}
+
+// multidirectional broadcast: ([2, 3] + [3]) / 2
+#[test]
+fn onnx_lower_extra_mean_broadcasts_multidirectionally() {
+    let (actual, shape) = variadic(
+        "Mean",
+        vec![
+            float_tensor("a", &[2, 3], &[1.0, 2.0, 3.0, 4.0, 5.0, 6.0]),
+            float_tensor("b", &[3], &[10.0, 20.0, 30.0]),
+        ],
+    )
+    .expect("lower Mean");
+
+    assert_close!("Mean", actual, [5.5, 11.0, 16.5, 7.0, 12.5, 18.0]);
+    assert_eq!(shape, vec![2, 3]);
+}
