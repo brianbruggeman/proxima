@@ -1,17 +1,20 @@
-//! The ONNX door is generic: a convolutional classifier of another family than the embedding model the
-//! parity cells use runs through the same `OnnxDoor::from_bytes` on CPU and Metal, and the door sources
-//! name no model. Top-1 is scored over the first 1000 images of the MNIST `t10k` split.
+//! The shared path is generic: a convolutional classifier of another family than the embedding model the
+//! parity cells use runs through the same `parse_complete`, `lower_graph_pinned_decoded`, `plan_named` and
+//! `execute_plan_named` calls on CPU and Metal. Top-1 is scored over the first 1000 images of the MNIST
+//! `t10k` split.
 
 #![cfg(feature = "onnx-door")]
 
-use std::collections::BTreeMap;
 use std::env;
 use std::fs;
 use std::path::PathBuf;
 
 use anyhow::{Context, Result, anyhow, ensure};
-use omega::onnx_door::{DoorBatch, DoorConfig, OnnxDoor};
-use proxima_primitives::pipe::Pipe;
+
+#[path = "support/shared_path.rs"]
+mod shared_path;
+
+use shared_path::{SharedBatch, SharedPath};
 
 const MODEL_PATH_ENV: &str = "PROXIMA_MNIST_ONNX";
 const DATASET_RELATIVE_DIRECTORY: &str = ".cache/burn-dataset/mnist/test";
@@ -23,8 +26,6 @@ const CLASS_COUNT: u64 = 10;
 const MIN_ACCURACY: f64 = 0.98;
 const PIXEL_MEAN: f32 = 0.1307;
 const PIXEL_DEVIATION: f32 = 0.3081;
-const MODEL_NAMES: [&str; 3] = ["bge", "bert", "mnist"];
-const DOOR_SOURCE_DIRECTORIES: [&str; 2] = ["src/onnx_door", "src/door"];
 
 #[derive(Clone, Copy)]
 enum Target {
@@ -42,14 +43,11 @@ impl Target {
         }
     }
 
-    fn config(self) -> DoorConfig {
+    fn path_target(self) -> shared_path::Target {
         match self {
-            Self::Cpu => DoorConfig::default(),
+            Self::Cpu => shared_path::Target::CPU,
             #[cfg(feature = "metal")]
-            Self::Metal => DoorConfig::builder()
-                .engine("gpu")
-                .gpu_driver("metal")
-                .build(),
+            Self::Metal => shared_path::Target::METAL,
         }
     }
 }
@@ -135,27 +133,29 @@ fn argmax(scores: &[f32]) -> Result<usize> {
         .enumerate()
         .max_by(|left, right| left.1.total_cmp(right.1))
         .map(|(index, _)| index)
-        .context("the door returned no class scores")
+        .context("the shared path returned no class scores")
 }
 
-fn build_door(target: Target) -> Result<OnnxDoor> {
+fn build_path(target: Target) -> Result<SharedPath> {
     let path = model_path();
     let bytes = fs::read(&path).with_context(|| format!("read model {} (set {MODEL_PATH_ENV})", path.display()))?;
-    OnnxDoor::from_bytes(bytes, &target.config())
-        .map_err(|error| anyhow!("{} door config: {error}", target.label()))
+    Ok(SharedPath::from_bytes(bytes, target.path_target()))
 }
 
-async fn classify(door: &OnnxDoor, image: &[f32]) -> Result<usize> {
-    let batch = DoorBatch {
-        pins: BTreeMap::new(),
+async fn classify(path: &SharedPath, image: &[f32]) -> Result<usize> {
+    let batch = SharedBatch {
+        pins: Default::default(),
         inputs: vec![(INPUT_NAME.to_owned(), image.to_vec())],
     };
-    let output = door
+    let output = path
         .call(batch)
         .await
-        .map_err(|error| anyhow!("door call: {error}"))?;
-    let (name, _) = output.outputs.first().context("door has no output")?;
-    let (scores, shape) = output.get(name).context("door output is missing")?;
+        .map_err(|error| anyhow!("shared path call: {error}"))?;
+    let (name, node) = output.outputs.first().context("the model has no output")?;
+    let (scores, shape) = output
+        .evaluated
+        .get(*node)
+        .context("shared path output is missing")?;
     ensure!(
         shape == [1, CLASS_COUNT],
         "output {name} has shape {shape:?}"
@@ -164,15 +164,15 @@ async fn classify(door: &OnnxDoor, image: &[f32]) -> Result<usize> {
 }
 
 async fn predictions(target: Target, images: &[Vec<f32>]) -> Result<Vec<usize>> {
-    let door = build_door(target)?;
+    let path = build_path(target)?;
     let mut predicted = Vec::with_capacity(images.len());
     for image in images {
-        predicted.push(classify(&door, image).await?);
+        predicted.push(classify(&path, image).await?);
     }
     Ok(predicted)
 }
 
-async fn top1_through_the_door(target: Target) -> Result<()> {
+async fn top1_through_the_shared_path(target: Target) -> Result<()> {
     let images = normalized_images(IMAGE_COUNT)?;
     let expected = labels(IMAGE_COUNT)?;
 
@@ -180,7 +180,7 @@ async fn top1_through_the_door(target: Target) -> Result<()> {
 
     let accuracy = top1_accuracy(&predicted, &expected);
     println!(
-        "onnx_door_generic target={} images={} accuracy={accuracy:.4}",
+        "onnx_generic target={} images={} accuracy={accuracy:.4}",
         target.label(),
         predicted.len()
     );
@@ -197,31 +197,10 @@ async fn top1_through_the_door(target: Target) -> Result<()> {
     Ok(())
 }
 
-fn model_name_count(source: &str) -> usize {
-    let lowered = source.to_lowercase();
-    MODEL_NAMES
-        .iter()
-        .map(|name| lowered.matches(name).count())
-        .sum()
-}
-
-fn rust_sources(relative_directory: &str) -> Result<Vec<PathBuf>> {
-    let directory = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(relative_directory);
-    let entries = fs::read_dir(&directory)
-        .with_context(|| format!("read door source directory {}", directory.display()))?;
-    let paths = entries
-        .map(|entry| entry.map(|entry| entry.path()))
-        .collect::<Result<Vec<_>, _>>()?;
-    Ok(paths
-        .into_iter()
-        .filter(|path| path.extension().is_some_and(|extension| extension == "rs"))
-        .collect())
-}
-
 #[proxima::test]
-async fn onnx_door_generic_mnist_cpu_top1_at_least_0_98_over_first_1000_t10k_images() -> Result<()>
+async fn onnx_generic_mnist_cpu_top1_at_least_0_98_over_first_1000_t10k_images() -> Result<()>
 {
-    top1_through_the_door(Target::Cpu).await
+    top1_through_the_shared_path(Target::Cpu).await
 }
 
 #[cfg(feature = "metal")]
@@ -231,19 +210,19 @@ fn metal_bound_bytes() -> u64 {
 
 #[cfg(feature = "metal")]
 #[proxima::test]
-async fn onnx_door_generic_mnist_metal_top1_at_least_0_98() -> Result<()> {
+async fn onnx_generic_mnist_metal_top1_at_least_0_98() -> Result<()> {
     let bound_before = metal_bound_bytes();
 
-    top1_through_the_door(Target::Metal).await?;
+    top1_through_the_shared_path(Target::Metal).await?;
 
     let bound = metal_bound_bytes() - bound_before;
-    println!("onnx_door_generic target=metal bound_bytes={bound}");
-    ensure!(bound > 0, "the metal door bound no bytes to metal buffers");
+    println!("onnx_generic target=metal bound_bytes={bound}");
+    ensure!(bound > 0, "the metal shared path bound no bytes to metal buffers");
     Ok(())
 }
 
 #[test]
-fn onnx_door_generic_labels_compared_with_themselves_score_1_0() -> Result<()> {
+fn onnx_generic_labels_compared_with_themselves_score_1_0() -> Result<()> {
     let expected = labels(IMAGE_COUNT)?;
 
     let accuracy = top1_accuracy(&expected, &expected);
@@ -257,37 +236,17 @@ fn onnx_door_generic_labels_compared_with_themselves_score_1_0() -> Result<()> {
 }
 
 #[test]
-fn onnx_door_generic_labels_shuffled_by_one_position_score_below_0_98() -> Result<()> {
+fn onnx_generic_labels_shuffled_by_one_position_score_below_0_98() -> Result<()> {
     let expected = labels(IMAGE_COUNT)?;
     let mut shifted = expected.clone();
     shifted.rotate_left(1);
 
     let accuracy = top1_accuracy(&shifted, &expected);
 
-    println!("onnx_door_generic shifted_labels accuracy={accuracy:.4}");
+    println!("onnx_generic shifted_labels accuracy={accuracy:.4}");
     ensure!(
         accuracy < MIN_ACCURACY,
         "labels shifted by one position still score {accuracy}"
     );
     Ok(())
-}
-
-#[test]
-fn onnx_door_generic_door_sources_name_no_model() -> Result<()> {
-    for directory in DOOR_SOURCE_DIRECTORIES {
-        let sources = rust_sources(directory)?;
-        ensure!(!sources.is_empty(), "{directory} holds no rust sources");
-        for path in sources {
-            let count = model_name_count(&fs::read_to_string(&path)?);
-            ensure!(count == 0, "{} names a model {count} times", path.display());
-        }
-    }
-    Ok(())
-}
-
-#[test]
-fn onnx_door_generic_model_name_counter_control() {
-    let counted = model_name_count("the Mnist classifier");
-
-    assert_eq!(counted, 1);
 }

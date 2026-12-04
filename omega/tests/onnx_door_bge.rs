@@ -1,10 +1,13 @@
-//! The real-model fixtures of the ONNX door: the pinned bge-small file and the 64-sentence corpus.
+//! The real-model fixtures and parity cells for the pinned bge-small file and its 64-sentence corpus, run
+//! through the shared path (`parse_complete`, `lower_graph_pinned_decoded`, `plan_named`, `execute_plan_named`).
 //! The model is 133 MB and is never vendored; the repository holds its first 4096 bytes and its sha256.
 
 #![cfg(feature = "onnx-door")]
 
 #[path = "support/bge.rs"]
 mod bge;
+#[path = "support/shared_path.rs"]
+mod shared_path;
 
 #[cfg(feature = "metal")]
 use std::pin::pin;
@@ -14,10 +17,8 @@ use std::task::{self, Poll, Waker};
 #[cfg(feature = "metal")]
 use anyhow::bail;
 use anyhow::{Context, Result, anyhow, ensure};
-use omega::onnx_door::{DoorBatch, DoorConfig, OnnxDoor};
-use proxima_primitives::pipe::Pipe;
-
 use bge::RecordBatch;
+use shared_path::{SharedBatch, SharedPath};
 
 const MODEL_BYTES: usize = 133_093_490;
 const MODEL_SHA256: &str = "828e1496d7fabb79cfa4dcd84fa38625c0d3d21da474a00f08db0f559940cf35";
@@ -385,60 +386,59 @@ impl Target {
         }
     }
 
-    fn config(self) -> DoorConfig {
+    fn path_target(self) -> shared_path::Target {
         match self {
-            Self::Cpu => DoorConfig::default(),
-            Self::Metal => DoorConfig::builder()
-                .engine("gpu")
-                .gpu_driver("metal")
-                .build(),
+            Self::Cpu => shared_path::Target::CPU,
+            Self::Metal => shared_path::Target::METAL,
         }
     }
 }
 
-fn build_door(target: Target) -> Result<OnnxDoor> {
-    OnnxDoor::from_bytes(bge::read_model()?, &target.config())
-        .map_err(|error| anyhow!("{} door config: {error}", target.label()))
+fn build_path(target: Target) -> Result<SharedPath> {
+    Ok(SharedPath::from_bytes(bge::read_model()?, target.path_target()))
 }
 
-fn door_batch(batch: &RecordBatch, policy: MaskPolicy) -> DoorBatch {
-    let mask = match policy {
-        MaskPolicy::Recorded => bge::flatten_as_float(&batch.attention_mask),
-        MaskPolicy::PadPositionsUnmasked => vec![1.0; batch.input_ids.len() * batch.seq],
-    };
-    DoorBatch {
-        pins: [
-            ("batch_size".to_owned(), batch.input_ids.len() as u64),
-            ("sequence_length".to_owned(), batch.seq as u64),
-        ]
-        .into(),
-        inputs: vec![
-            (
-                "input_ids".to_owned(),
-                bge::flatten_as_float(&batch.input_ids),
-            ),
-            ("attention_mask".to_owned(), mask),
-            (
-                "token_type_ids".to_owned(),
-                bge::flatten_as_float(&batch.token_type_ids),
-            ),
-        ],
-    }
-}
-
-async fn door_cls_rows(
-    door: &OnnxDoor,
+async fn path_cls_rows(
+    path: &SharedPath,
     batch: &RecordBatch,
     policy: MaskPolicy,
 ) -> Result<Vec<Vec<f32>>> {
     let rows = batch.input_ids.len();
-    let output = door
-        .call(door_batch(batch, policy))
+    let shared_batch = |batch: &RecordBatch, policy: MaskPolicy| {
+        let mask = match policy {
+            MaskPolicy::Recorded => bge::flatten_as_float(&batch.attention_mask),
+            MaskPolicy::PadPositionsUnmasked => vec![1.0; batch.input_ids.len() * batch.seq],
+        };
+        SharedBatch {
+            pins: [
+                ("batch_size".to_owned(), batch.input_ids.len() as u64),
+                ("sequence_length".to_owned(), batch.seq as u64),
+            ]
+            .into(),
+            inputs: vec![
+                (
+                    "input_ids".to_owned(),
+                    bge::flatten_as_float(&batch.input_ids),
+                ),
+                ("attention_mask".to_owned(), mask),
+                (
+                    "token_type_ids".to_owned(),
+                    bge::flatten_as_float(&batch.token_type_ids),
+                ),
+            ],
+        }
+    };
+    let output = path
+        .call(shared_batch(batch, policy))
         .await
-        .map_err(|error| anyhow!("door call at batch {rows} seq {}: {error}", batch.seq))?;
+        .map_err(|error| anyhow!("shared path call at batch {rows} seq {}: {error}", batch.seq))?;
+    let node = output
+        .node(OUTPUT_NAME)
+        .with_context(|| format!("shared path output has no {OUTPUT_NAME}"))?;
     let (values, shape) = output
-        .get(OUTPUT_NAME)
-        .with_context(|| format!("door output has no {OUTPUT_NAME}"))?;
+        .evaluated
+        .get(node)
+        .with_context(|| format!("shared path evaluated no {OUTPUT_NAME}"))?;
     ensure!(
         shape == [rows as u64, batch.seq as u64, EMBEDDING_DIMENSION as u64],
         "{OUTPUT_NAME} has shape {shape:?}"
@@ -446,15 +446,15 @@ async fn door_cls_rows(
     bge::cls_rows(values, rows)
 }
 
-async fn door_cls_for_cell(
+async fn path_cls_for_cell(
     target: Target,
     cell: &str,
     policy: MaskPolicy,
 ) -> Result<Vec<Vec<f32>>> {
-    let door = build_door(target)?;
+    let path = build_path(target)?;
     let mut rows = Vec::new();
     for batch in &bge::read_record(cell)?.batches {
-        rows.extend(door_cls_rows(&door, batch, policy).await?);
+        rows.extend(path_cls_rows(&path, batch, policy).await?);
     }
     Ok(rows)
 }
@@ -493,7 +493,7 @@ fn ensure_within(cell: &str, differences: &[f32], tolerance: f32) -> Result<()> 
 }
 
 async fn parity_against_tract(target: Target, cell: &str, tolerance: f32) -> Result<()> {
-    let rows = door_cls_for_cell(target, cell, MaskPolicy::Recorded).await?;
+    let rows = path_cls_for_cell(target, cell, MaskPolicy::Recorded).await?;
     let differences = bge::sentence_differences(&normalized(&rows), &recorded_embeddings(cell)?)?;
     ensure!(
         differences.len() == CORPUS_ROWS,
@@ -535,7 +535,7 @@ fn degenerate_control(alteration: f32, tolerance: f32) -> Result<()> {
 }
 
 async fn mask_leak_control(target: Target, tolerance: f32) -> Result<()> {
-    let rows = door_cls_for_cell(target, "b32", MaskPolicy::PadPositionsUnmasked).await?;
+    let rows = path_cls_for_cell(target, "b32", MaskPolicy::PadPositionsUnmasked).await?;
 
     let differences = bge::sentence_differences(&normalized(&rows), &recorded_embeddings("b32")?)?;
 
@@ -555,11 +555,11 @@ async fn mask_leak_control(target: Target, tolerance: f32) -> Result<()> {
 }
 
 async fn finite_unit_norm_check(target: Target) -> Result<()> {
-    let raw = door_cls_for_cell(target, "b32", MaskPolicy::Recorded).await?;
+    let raw = path_cls_for_cell(target, "b32", MaskPolicy::Recorded).await?;
 
     ensure!(
         raw.iter().flatten().all(|value| value.is_finite()),
-        "a door output value is not finite"
+        "a shared path output value is not finite"
     );
     for (sentence, row) in normalized(&raw).iter().enumerate() {
         let deviation = (bge::norm(row) - 1.0).abs();
@@ -652,18 +652,18 @@ async fn device_run_of_first_b1_sentence(target: Target) -> Result<DeviceRun> {
     let record = bge::read_record("b1")?;
     let batch = record.batches.first().context("b1 record has no batch")?;
     let allocated_before = omega::metal::current_allocated_size().unwrap_or(0);
-    // the door call is polled once on this thread inside the scopes: a thread-local
+    // the shared path call is polled once on this thread inside the scopes: a thread-local
     // tally only sees this thread's adds, so the call must neither yield nor offload
     let ((outcome, nocopy_bytes), copied_bytes) = omega::metal::BLOCK_COPIED_BYTES.scoped(|| {
         omega::metal::BLOCK_NOCOPY_BOUND_BYTES.scoped(|| {
-            let door = build_door(target)?;
-            let mut call = pin!(door_cls_rows(&door, batch, MaskPolicy::Recorded));
+            let path = build_path(target)?;
+            let mut call = pin!(path_cls_rows(&path, batch, MaskPolicy::Recorded));
             let mut poll_context = task::Context::from_waker(Waker::noop());
             match call.as_mut().poll(&mut poll_context) {
                 Poll::Ready(rows) => rows?,
-                Poll::Pending => bail!("the door call yielded inside the counter scope"),
+                Poll::Pending => bail!("the shared path call yielded inside the counter scope"),
             };
-            Ok::<u64, anyhow::Error>(door.stats().decoded_bytes)
+            Ok::<u64, anyhow::Error>(path.decoded_bytes())
         })
     });
 
@@ -692,7 +692,7 @@ async fn bge_metal_parity_gpu_ran_control_metal_binds_every_decoded_byte_and_cpu
     }
     ensure!(
         cpu.nocopy_bytes + cpu.copied_bytes == 0,
-        "the cpu door bound {} bytes to metal buffers",
+        "the cpu shared path bound {} bytes to metal buffers",
         cpu.nocopy_bytes + cpu.copied_bytes
     );
     ensure!(
