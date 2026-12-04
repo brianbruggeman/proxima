@@ -9,34 +9,33 @@
 //! `proxima-gguf/src/quant/q3_k.rs`'s own `#[ignore]`d
 //! `q3_k_real_dequantize_matches_llama_cpp_gguf_py_oracle`).
 //!
-//! Gated `#[ignore]`: the checkpoint (an `openchat-3.5-1210.Q3_K_M.gguf`
-//! requantized with llama.cpp `llama-quantize`) is not in the repo. Run with
-//! `PROXIMA_Q3K_GGUF=<path> cargo nextest run -p proxima-omega --features metal
-//! --run-ignored only --test q3k_real_checkpoint_parity`; a missing or
-//! wrong-typed file fails the test instead of skipping.
+//! The checkpoint (an `openchat-3.5-1210.Q3_K_M.gguf` requantized with llama.cpp
+//! `llama-quantize`) is not in the repo: `PROXIMA_Q3K_GGUF` or `PROXIMA_MODEL_DIRS` must
+//! find it, and a missing or wrong-typed file fails the test by name.
 
 #![cfg(all(feature = "metal", target_os = "macos"))]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::io::{Read, Seek, SeekFrom};
 
+use proxima_gguf::checkpoint_resolver::{Q3_K_BYTES, Q3_K_ENV, Q3_K_FILE};
 use proxima_gguf::parser::{GgufEvent, GgufParser};
 use proxima_gguf::pipe::ParsedGguf;
 use proxima_gguf::quant::q3_k;
 use proxima_gguf::types::GgmlType;
 use proxima_numeric::codec::Codec;
-use proxima_tensor::test_support::Lcg;
-use proxima_tensor::{Extent, IndexMap, Keep, NodeId, Op, QuantizedBlock, Reduce, ReduceInit, ScalarOp, append, evaluate, map};
 use proxima_numeric::{DType, NumericPolicy};
+use proxima_tensor::test_support::Lcg;
+use proxima_tensor::{
+    Extent, IndexMap, Keep, NodeId, Op, QuantizedBlock, Reduce, ReduceInit, ScalarOp, append,
+    evaluate, map,
+};
 
-/// Real `Q3_K_M` GGUF checkpoint path, required via `PROXIMA_Q3K_GGUF` -- the
-/// file has no in-repo home and no default location.
+/// Real `Q3_K_M` GGUF checkpoint path: `PROXIMA_Q3K_GGUF`, else found by name in `PROXIMA_MODEL_DIRS`.
 fn real_gguf_path() -> String {
-    std::env::var("PROXIMA_Q3K_GGUF").unwrap_or_else(|_| {
-        panic!(
-            "PROXIMA_Q3K_GGUF is required: path to an openchat-3.5-1210.Q3_K_M.gguf (llama-quantize Q3_K_M output) carrying a Q3_K blk.0.ffn_up.weight"
-        )
-    })
+    proxima_gguf::checkpoint_resolver::require_checkpoint(Q3_K_ENV, Q3_K_FILE, Q3_K_BYTES)
+        .display()
+        .to_string()
 }
 
 fn real_gguf_header(path: &std::path::Path) -> Option<(ParsedGguf, u64, std::fs::File)> {
@@ -186,7 +185,6 @@ const ROWS_TO_CHECK: usize = 64;
 /// accumulates across four interleaved sub-block partials rather than one
 /// running sum, expected floating-point reordering, not a correctness gap.
 #[test]
-#[ignore = "needs PROXIMA_Q3K_GGUF=<openchat-3.5-1210.Q3_K_M.gguf>"]
 fn metal_matmul_on_real_ffn_up_q3k_bytes_matches_the_dequantized_f32_cpu_path() {
     let path_string = real_gguf_path();
     let path = std::path::Path::new(&path_string);

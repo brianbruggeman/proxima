@@ -3,7 +3,7 @@
 //! (`ggml-metal.metal:5086-5193`), rendered from `BlockLayout::Q4_K` onto `omega::msl`'s row-blocked packed
 //! path (`sub_block_matvec_msl`). Same posture as
 //! `q4k_real_checkpoint_parity.rs`: real GGUF bytes wherever the host has
-//! them (guiding-principles §9), skip rather than fail when the file is
+//! them (guiding-principles §9), fail by name when the file is
 //! absent. Two real tensors, `blk.0.attn_q.weight` AND `blk.0.ffn_up.weight`
 //! -- the first every prior Q4_K landing on this box already exercises, the
 //! second a DIFFERENT projection shape ([4096 x 14336] rather than
@@ -20,17 +20,23 @@
 
 use std::io::{Read, Seek, SeekFrom};
 
+use proxima_gguf::checkpoint_resolver::{K_QUANT_BYTES, K_QUANT_ENV, K_QUANT_FILE};
 use proxima_gguf::parser::{GgufEvent, GgufParser};
 use proxima_gguf::pipe::ParsedGguf;
 use proxima_gguf::quant::q4_k::{self, BLOCK_BYTES, QK_K, quantize};
 use proxima_gguf::types::GgmlType;
 use proxima_numeric::codec::Codec;
-use proxima_tensor::test_support::Lcg;
-use proxima_tensor::{Extent, IndexMap, Keep, NodeId, Op, QuantizedBlock, Reduce, ReduceInit, ScalarOp, append, evaluate, map};
 use proxima_numeric::{DType, NumericPolicy};
+use proxima_tensor::test_support::Lcg;
+use proxima_tensor::{
+    Extent, IndexMap, Keep, NodeId, Op, QuantizedBlock, Reduce, ReduceInit, ScalarOp, append,
+    evaluate, map,
+};
 
 fn real_gguf_path() -> String {
-    std::env::var("PROXIMA_OPENCHAT_GGUF").unwrap_or_default()
+    proxima_gguf::checkpoint_resolver::require_checkpoint(K_QUANT_ENV, K_QUANT_FILE, K_QUANT_BYTES)
+        .display()
+        .to_string()
 }
 
 fn real_gguf_header(path: &std::path::Path) -> Option<(ParsedGguf, u64, std::fs::File)> {
@@ -97,7 +103,9 @@ fn real_tensor_bytes(
         .tensors
         .iter()
         .find(|candidate| candidate.name == name)
-        .unwrap_or_else(|| panic!("tensor {name} is absent from the checkpoint named by PROXIMA_OPENCHAT_GGUF"));
+        .unwrap_or_else(|| {
+            panic!("tensor {name} is absent from the checkpoint named by PROXIMA_OPENCHAT_GGUF")
+        });
     if tensor.ggml_type != expect_type {
         panic!(
             "tensor {name} is {:?} in the checkpoint named by PROXIMA_OPENCHAT_GGUF, not {expect_type:?}",
@@ -219,7 +227,8 @@ fn assert_matches_dequantized_oracle(
         q4_k::dequantize(row_blocks, row_f32).expect("a whole number of q4_k super-blocks per row");
     }
 
-    let (packed_program, packed_sum) = matmul_program(rows as u32, in_dim as u32, DType::UINT8, negated);
+    let (packed_program, packed_sum) =
+        matmul_program(rows as u32, in_dim as u32, DType::UINT8, negated);
     let metal = omega::execute(
         &packed_program,
         &[],
@@ -235,7 +244,8 @@ fn assert_matches_dequantized_oracle(
     )
     .unwrap_or_else(|error| panic!("{label}: metal executes the ggml-port q4_k matvec: {error}"));
 
-    let (f32_program, f32_sum) = matmul_program(rows as u32, in_dim as u32, DType::FLOAT32, negated);
+    let (f32_program, f32_sum) =
+        matmul_program(rows as u32, in_dim as u32, DType::FLOAT32, negated);
     let cpu = evaluate(&f32_program, &[], &[&dequantized, activation], &[f32_sum])
         .expect("dequantized f32 cpu matmul evaluates");
 
@@ -284,12 +294,11 @@ fn assert_matches_dequantized_oracle(
 }
 
 #[test]
-#[ignore = "needs PROXIMA_OPENCHAT_GGUF: a host checkpoint file; run with --run-ignored only"]
 fn ggml_port_matches_dequantized_f32_cpu_on_real_attn_q_weight() {
     let path_string = real_gguf_path();
     let path = std::path::Path::new(&path_string);
     let (parsed, file_len, mut file) = real_gguf_header(path).unwrap_or_else(|| {
-        panic!("PROXIMA_OPENCHAT_GGUF is not set or names a missing or unparseable gguf: export it as the checkpoint path")
+        panic!("PROXIMA_OPENCHAT_GGUF names a gguf the parser rejects: re-stage the checkpoint")
     });
     let (weight_bytes, in_dim, out_dim) = real_tensor_bytes(
         &mut file,
@@ -322,12 +331,11 @@ fn ggml_port_matches_dequantized_f32_cpu_on_real_attn_q_weight() {
 }
 
 #[test]
-#[ignore = "needs PROXIMA_OPENCHAT_GGUF: a host checkpoint file; run with --run-ignored only"]
 fn ggml_port_matches_dequantized_f32_cpu_on_real_ffn_up_weight() {
     let path_string = real_gguf_path();
     let path = std::path::Path::new(&path_string);
     let (parsed, file_len, mut file) = real_gguf_header(path).unwrap_or_else(|| {
-        panic!("PROXIMA_OPENCHAT_GGUF is not set or names a missing or unparseable gguf: export it as the checkpoint path")
+        panic!("PROXIMA_OPENCHAT_GGUF names a gguf the parser rejects: re-stage the checkpoint")
     });
     let (weight_bytes, in_dim, out_dim) = real_tensor_bytes(
         &mut file,

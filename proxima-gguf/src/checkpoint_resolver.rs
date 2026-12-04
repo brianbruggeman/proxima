@@ -15,6 +15,29 @@ const DEFAULT_MODEL_DIRS: [&str; 4] = [
     "/mnt/data5/ollama/blobs",
 ];
 
+/// Recorded facts of the host checkpoints omega's real-checkpoint tests read: the env override, the
+/// recorded file name (an ollama blob is named by its own sha256) and the byte length the file must
+/// have. A length of 0 means no copy was available to measure, so only the name is probed.
+pub const Q4_0_ENV: &str = "PROXIMA_GEMMA4_E2B_GGUF";
+pub const Q4_0_BLOB: &str =
+    "sha256-3646b4c147cd235a44d91df1546d3b7d8e29b547dbe4e1f80856419aa455e6fd";
+pub const Q4_0_BYTES: u64 = 3_349_514_112;
+pub const Q5_0_ENV: &str = "PROXIMA_QWEN25_Q5_0_GGUF";
+pub const Q5_0_BLOB: &str =
+    "sha256-c5396e06af294bd101b30dce59131a76d2b773e76950acc870eda801d3ab0515";
+pub const Q5_0_BYTES: u64 = 397_807_936;
+pub const UNQUANTIZED_ENV: &str = "PROXIMA_LLAMA32_F16_GGUF";
+pub const UNQUANTIZED_BYTES: u64 = 2_479_595_360;
+pub const K_QUANT_ENV: &str = "PROXIMA_OPENCHAT_GGUF";
+pub const K_QUANT_FILE: &str = "openchat-3.5-1210.Q4_K_S.gguf";
+pub const K_QUANT_BYTES: u64 = 0;
+pub const Q3_K_ENV: &str = "PROXIMA_Q3K_GGUF";
+pub const Q3_K_FILE: &str = "openchat-3.5-1210.Q3_K_M.gguf";
+pub const Q3_K_BYTES: u64 = 0;
+pub const MOE_ENV: &str = "PROXIMA_MIXTRAL_GGUF";
+pub const MOE_FILE: &str = "Nous-Hermes-2-Mixtral-8x7B-DPO.Q4_K_S.gguf";
+pub const MOE_BYTES: u64 = 0;
+
 /// `PROXIMA_MODEL_DIRS` when set, else `$HOME/models` followed by the shared model mounts.
 #[must_use]
 pub fn model_search_dirs() -> Vec<PathBuf> {

@@ -20,44 +20,49 @@
 //!
 //! Real weight bytes: `Q4_0` from the ollama gemma4-E2B blob, `Q4_K` from the
 //! `openchat-3.5-1210.Q4_K_S.gguf` checkpoint (overridable via
-//! `PROXIMA_OPENCHAT_GGUF`), per guiding-principles section 9. Skips (does
-//! not fail) when a real file or tensor is not present on this host, matching
-//! every other real-checkpoint test's posture; each test prints the word count
-//! it compared, so a skip is visible as the absence of that line.
+//! `PROXIMA_OPENCHAT_GGUF`), per guiding-principles section 9.
+//! A file or tensor absent on this host fails the test by name.
 
 #![cfg(all(feature = "metal", feature = "metal-tiled-gemm", target_os = "macos"))]
 
 use std::io::{Read, Seek, SeekFrom};
 
+use proxima_gguf::checkpoint_resolver::{
+    K_QUANT_BYTES, K_QUANT_ENV, K_QUANT_FILE, Q4_0_BLOB, Q4_0_BYTES, Q4_0_ENV,
+};
 use proxima_gguf::parser::{GgufEvent, GgufParser};
 use proxima_gguf::pipe::ParsedGguf;
 use proxima_gguf::quant::{q4_0, q4_k};
 use proxima_gguf::types::GgmlType;
 use proxima_numeric::codec::Codec;
-use proxima_tensor::test_support::Lcg;
-use proxima_tensor::{Extent, IndexMap, Keep, NodeId, Op, QuantizedBlock, Reduce, ReduceInit, ScalarOp, append, projection};
 use proxima_numeric::{DType, NumericPolicy};
+use proxima_tensor::test_support::Lcg;
+use proxima_tensor::{
+    Extent, IndexMap, Keep, NodeId, Op, QuantizedBlock, Reduce, ReduceInit, ScalarOp, append,
+    projection,
+};
 
 const MM_LAYOUT: &str = "PROXIMA_TILED_GEMM_MM_LAYOUT";
 const DYNAMIC_TGMEM: &str = "PROXIMA_TILED_GEMM_DYNAMIC_TGMEM";
 const RESTAGE: [(&str, Option<&str>); 1] = [("PROXIMA_TILED_GEMM_DIRECT_STORE", Some("0"))];
 
-fn real_gemma4_gguf_path() -> String {
-    std::env::var("PROXIMA_GEMMA4_E2B_GGUF").unwrap_or_default()
+fn real_q4_0_checkpoint_path() -> String {
+    proxima_gguf::checkpoint_resolver::require_checkpoint(Q4_0_ENV, Q4_0_BLOB, Q4_0_BYTES)
+        .display()
+        .to_string()
 }
 
 fn real_q4k_gguf_path() -> String {
-    std::env::var("PROXIMA_OPENCHAT_GGUF").unwrap_or_default()
+    proxima_gguf::checkpoint_resolver::require_checkpoint(K_QUANT_ENV, K_QUANT_FILE, K_QUANT_BYTES)
+        .display()
+        .to_string()
 }
 
 type TestResult<T> = Result<T, String>;
 
-fn real_gguf_header(
-    path: &std::path::Path,
-) -> TestResult<Option<(ParsedGguf, u64, std::fs::File)>> {
-    let Ok(mut file) = std::fs::File::open(path) else {
-        return Ok(None);
-    };
+fn real_gguf_header(path: &std::path::Path) -> TestResult<(ParsedGguf, u64, std::fs::File)> {
+    let mut file =
+        std::fs::File::open(path).map_err(|error| format!("open {}: {error}", path.display()))?;
     let file_len = file
         .metadata()
         .map_err(|error| format!("stat {}: {error}", path.display()))?
@@ -107,11 +112,14 @@ fn real_gguf_header(
                     data_offset,
                     alignment,
                 };
-                return Ok(Some((parsed, file_len, file)));
+                return Ok((parsed, file_len, file));
             }
         }
         if prefix_len as u64 >= file_len {
-            return Ok(None);
+            return Err(format!(
+                "{} names a gguf the parser rejects: re-stage the checkpoint",
+                path.display()
+            ));
         }
         prefix_len *= 2;
     }
@@ -123,14 +131,12 @@ fn real_tensor_bytes(
     file_len: u64,
     name: &str,
     expect_type: GgmlType,
-) -> TestResult<Option<(Vec<u8>, usize, usize)>> {
-    let Some(tensor) = parsed
+) -> TestResult<(Vec<u8>, usize, usize)> {
+    let tensor = parsed
         .tensors
         .iter()
         .find(|candidate| candidate.name == name)
-    else {
-        return Ok(None);
-    };
+        .ok_or_else(|| format!("tensor {name} is absent from the checkpoint"))?;
     if tensor.ggml_type != expect_type {
         return Err(format!(
             "tensor {name} is {:?} in the checkpoint, not {expect_type:?}",
@@ -147,7 +153,7 @@ fn real_tensor_bytes(
         .map_err(|error| format!("seek to tensor {name}: {error}"))?;
     file.read_exact(&mut buf)
         .map_err(|error| format!("read tensor {name} bytes: {error}"))?;
-    Ok(Some((buf, in_dim, out_dim)))
+    Ok((buf, in_dim, out_dim))
 }
 
 /// Same iteration-space convention as `tiled_gemm_direct_store_parity.rs`'s
@@ -293,15 +299,11 @@ fn run_lever_byte_identity(
 }
 
 fn check_q4_0(tensor_name: &str, case: &Case) -> TestResult<()> {
-    let path_buf = real_gemma4_gguf_path();
+    let path_buf = real_q4_0_checkpoint_path();
     let path = std::path::Path::new(&path_buf);
-    let (parsed, file_len, mut file) = real_gguf_header(path)?.ok_or_else(|| {
-        "PROXIMA_GEMMA4_E2B_GGUF is not set or names a missing or unparseable gguf: export it as the checkpoint path".to_string()
-    })?;
+    let (parsed, file_len, mut file) = real_gguf_header(path)?;
     let (weight_bytes, in_dim, out_dim) =
-        real_tensor_bytes(&mut file, &parsed, file_len, tensor_name, GgmlType::Q4_0)?.ok_or_else(|| {
-            format!("tensor {tensor_name} is absent from the checkpoint named by PROXIMA_GEMMA4_E2B_GGUF")
-        })?;
+        real_tensor_bytes(&mut file, &parsed, file_len, tensor_name, GgmlType::Q4_0)?;
     let row_bytes = in_dim / q4_0::QK4_0 * q4_0::BLOCK_BYTES;
     let rows = case.rows_wanted.min(out_dim);
     run_lever_byte_identity(
@@ -316,13 +318,9 @@ fn check_q4_0(tensor_name: &str, case: &Case) -> TestResult<()> {
 fn check_q4k(tensor_name: &str, case: &Case) -> TestResult<()> {
     let path_string = real_q4k_gguf_path();
     let path = std::path::Path::new(&path_string);
-    let (parsed, file_len, mut file) = real_gguf_header(path)?.ok_or_else(|| {
-        "PROXIMA_OPENCHAT_GGUF is not set or names a missing or unparseable gguf: export it as the checkpoint path".to_string()
-    })?;
+    let (parsed, file_len, mut file) = real_gguf_header(path)?;
     let (weight_bytes, in_dim, out_dim) =
-        real_tensor_bytes(&mut file, &parsed, file_len, tensor_name, GgmlType::Q4_K)?.ok_or_else(|| {
-            format!("tensor {tensor_name} is absent from the checkpoint named by PROXIMA_OPENCHAT_GGUF")
-        })?;
+        real_tensor_bytes(&mut file, &parsed, file_len, tensor_name, GgmlType::Q4_K)?;
     let row_bytes = in_dim / q4_k::QK_K * q4_k::BLOCK_BYTES;
     let rows = case.rows_wanted.min(out_dim);
     run_lever_byte_identity(
@@ -427,7 +425,6 @@ fn q4_0_mm_layout_matches_row_major_on_the_generic_activation_read() -> TestResu
 }
 
 #[test]
-#[ignore = "needs PROXIMA_OPENCHAT_GGUF: a host checkpoint file; run with --run-ignored only"]
 fn q4k_mm_layout_matches_row_major_with_a_full_tile_grid() -> TestResult<()> {
     let case = Case {
         tokens: 512,
@@ -440,7 +437,6 @@ fn q4k_mm_layout_matches_row_major_with_a_full_tile_grid() -> TestResult<()> {
 }
 
 #[test]
-#[ignore = "needs PROXIMA_OPENCHAT_GGUF: a host checkpoint file; run with --run-ignored only"]
 fn q4k_mm_layout_matches_row_major_with_partial_tiles() -> TestResult<()> {
     let case = Case {
         tokens: 510,
@@ -492,7 +488,6 @@ fn q4_0_dynamic_threadgroup_memory_matches_the_declared_array_on_the_row_major_l
 }
 
 #[test]
-#[ignore = "needs PROXIMA_OPENCHAT_GGUF: a host checkpoint file; run with --run-ignored only"]
 fn q4k_dynamic_threadgroup_memory_matches_the_declared_array_with_partial_tiles() -> TestResult<()>
 {
     let case = Case {

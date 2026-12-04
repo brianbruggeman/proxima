@@ -23,17 +23,23 @@
 
 use std::io::{Read, Seek, SeekFrom};
 
+use proxima_gguf::checkpoint_resolver::{MOE_BYTES, MOE_ENV, MOE_FILE};
 use proxima_gguf::parser::{GgufEvent, GgufParser};
 use proxima_gguf::pipe::ParsedGguf;
 use proxima_gguf::quant::f16;
 use proxima_gguf::types::GgmlType;
 use proxima_numeric::codec::Codec;
-use proxima_tensor::test_support::Lcg;
-use proxima_tensor::{Extent, IndexMap, Keep, NodeId, Op, QuantizedBlock, Reduce, ReduceInit, ScalarOp, append, evaluate, map};
 use proxima_numeric::{DType, NumericPolicy};
+use proxima_tensor::test_support::Lcg;
+use proxima_tensor::{
+    Extent, IndexMap, Keep, NodeId, Op, QuantizedBlock, Reduce, ReduceInit, ScalarOp, append,
+    evaluate, map,
+};
 
-fn real_mixtral_gguf_path() -> String {
-    std::env::var("PROXIMA_MIXTRAL_GGUF").unwrap_or_default()
+fn moe_checkpoint_path() -> String {
+    proxima_gguf::checkpoint_resolver::require_checkpoint(MOE_ENV, MOE_FILE, MOE_BYTES)
+        .display()
+        .to_string()
 }
 
 fn real_gguf_header(path: &std::path::Path) -> Option<(ParsedGguf, u64, std::fs::File)> {
@@ -100,7 +106,9 @@ fn real_tensor_bytes(
         .tensors
         .iter()
         .find(|candidate| candidate.name == name)
-        .unwrap_or_else(|| panic!("tensor {name} is absent from the checkpoint named by PROXIMA_MIXTRAL_GGUF"));
+        .unwrap_or_else(|| {
+            panic!("tensor {name} is absent from the checkpoint named by PROXIMA_MIXTRAL_GGUF")
+        });
     if tensor.ggml_type != expect_type {
         panic!(
             "tensor {name} is {:?} in the checkpoint named by PROXIMA_MIXTRAL_GGUF, not {expect_type:?}",
@@ -171,12 +179,11 @@ fn matmul_program(rows: u32, k: u32, weight_dtype: DType) -> (Vec<Op>, NodeId) {
 }
 
 #[test]
-#[ignore = "needs PROXIMA_MIXTRAL_GGUF: a host checkpoint file; run with --run-ignored only"]
 fn metal_matmul_on_real_ffn_gate_inp_f16_bytes_matches_the_dequantized_f32_cpu_path() {
-    let path_buf = real_mixtral_gguf_path();
+    let path_buf = moe_checkpoint_path();
     let path = std::path::Path::new(&path_buf);
     let (parsed, file_len, mut file) = real_gguf_header(path).unwrap_or_else(|| {
-        panic!("PROXIMA_MIXTRAL_GGUF is not set or names a missing or unparseable gguf: export it as the checkpoint path")
+        panic!("PROXIMA_MIXTRAL_GGUF names a gguf the parser rejects: re-stage the checkpoint")
     });
     let (weight_bytes, in_dim, out_dim) = real_tensor_bytes(
         &mut file,

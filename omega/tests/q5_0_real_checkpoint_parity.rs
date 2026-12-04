@@ -17,6 +17,7 @@
 
 use std::io::{Read, Seek, SeekFrom};
 
+use proxima_gguf::checkpoint_resolver::{Q5_0_BLOB, Q5_0_BYTES, Q5_0_ENV};
 use proxima_gguf::parser::{GgufEvent, GgufParser};
 use proxima_gguf::pipe::ParsedGguf;
 use proxima_gguf::quant::q5_0;
@@ -24,10 +25,15 @@ use proxima_gguf::types::GgmlType;
 use proxima_numeric::codec::Codec;
 use proxima_numeric::{DType, NumericPolicy};
 use proxima_tensor::test_support::Lcg;
-use proxima_tensor::{Extent, IndexMap, Keep, NodeId, Op, QuantizedBlock, Reduce, ReduceInit, ScalarOp, append, evaluate, map};
+use proxima_tensor::{
+    Extent, IndexMap, Keep, NodeId, Op, QuantizedBlock, Reduce, ReduceInit, ScalarOp, append,
+    evaluate, map,
+};
 
-fn real_qwen25_gguf_path() -> String {
-    std::env::var("PROXIMA_QWEN25_Q5_0_GGUF").unwrap_or_default()
+fn real_q5_0_checkpoint_path() -> String {
+    proxima_gguf::checkpoint_resolver::require_checkpoint(Q5_0_ENV, Q5_0_BLOB, Q5_0_BYTES)
+        .display()
+        .to_string()
 }
 const TOLERANCE: f32 = 1e-5;
 
@@ -47,10 +53,16 @@ fn real_gguf_header(path: &std::path::Path) -> Option<(ParsedGguf, u64, std::fs:
             let mut completion = None;
             for event in events {
                 match event {
-                    GgufEvent::Header { version: version_value, .. } => version = Some(version_value),
+                    GgufEvent::Header {
+                        version: version_value,
+                        ..
+                    } => version = Some(version_value),
                     GgufEvent::Metadata { key, value } => metadata.push((key, value)),
                     GgufEvent::Tensor(tensor) => tensors.push(tensor),
-                    GgufEvent::Complete { data_offset, alignment } => completion = Some((data_offset, alignment)),
+                    GgufEvent::Complete {
+                        data_offset,
+                        alignment,
+                    } => completion = Some((data_offset, alignment)),
                 }
             }
             if let (Some(version), Some((data_offset, alignment))) = (version, completion) {
@@ -74,19 +86,34 @@ fn real_gguf_header(path: &std::path::Path) -> Option<(ParsedGguf, u64, std::fs:
     }
 }
 
-fn real_tensor_bytes(file: &mut std::fs::File, parsed: &ParsedGguf, file_len: u64, name: &str) -> (Vec<u8>, usize, usize) {
+fn real_tensor_bytes(
+    file: &mut std::fs::File,
+    parsed: &ParsedGguf,
+    file_len: u64,
+    name: &str,
+) -> (Vec<u8>, usize, usize) {
     let tensor = parsed
         .tensors
         .iter()
         .find(|candidate| candidate.name == name)
-        .unwrap_or_else(|| panic!("tensor {name} is absent from the checkpoint named by PROXIMA_QWEN25_Q5_0_GGUF"));
-    assert_eq!(tensor.ggml_type, GgmlType::Q5_0, "{name} is Q5_0 in the qwen2.5 blob");
+        .unwrap_or_else(|| {
+            panic!("tensor {name} is absent from the checkpoint named by PROXIMA_QWEN25_Q5_0_GGUF")
+        });
+    assert_eq!(
+        tensor.ggml_type,
+        GgmlType::Q5_0,
+        "{name} is Q5_0 in the qwen2.5 blob"
+    );
     let in_dim = tensor.dims[0] as usize;
     let out_dim = tensor.dims[1] as usize;
-    let range = parsed.tensor_data_range(tensor, file_len).expect("tensor byte range within file bounds");
+    let range = parsed
+        .tensor_data_range(tensor, file_len)
+        .expect("tensor byte range within file bounds");
     let mut buf = vec![0u8; (range.end - range.start) as usize];
-    file.seek(SeekFrom::Start(range.start)).expect("seek to tensor data");
-    file.read_exact(&mut buf).expect("read exact tensor byte range");
+    file.seek(SeekFrom::Start(range.start))
+        .expect("seek to tensor data");
+    file.read_exact(&mut buf)
+        .expect("read exact tensor byte range");
     (buf, in_dim, out_dim)
 }
 
@@ -94,8 +121,22 @@ fn real_tensor_bytes(file: &mut std::fs::File, parsed: &ParsedGguf, file_len: u6
 /// dequantized `f32` oracle.
 fn matmul_program(rows: u32, k: u32, weight_dtype: DType) -> (Vec<Op>, NodeId) {
     let mut program = Vec::new();
-    let weight = append(&mut program, Op::Input { dtype: weight_dtype, shape: vec![Extent::Static(rows), Extent::Static(k)], name: None });
-    let activation = append(&mut program, Op::Input { dtype: DType::FLOAT32, shape: vec![Extent::Static(k), Extent::Static(1)], name: None });
+    let weight = append(
+        &mut program,
+        Op::Input {
+            dtype: weight_dtype,
+            shape: vec![Extent::Static(rows), Extent::Static(k)],
+            name: None,
+        },
+    );
+    let activation = append(
+        &mut program,
+        Op::Input {
+            dtype: DType::FLOAT32,
+            shape: vec![Extent::Static(k), Extent::Static(1)],
+            name: None,
+        },
+    );
     let product = append(
         &mut program,
         Op::Elementwise {
@@ -130,20 +171,31 @@ fn relative_difference(actual: &[f32], expected: &[f32]) -> (f32, f32) {
         assert!(got.is_finite(), "metal produced a non-finite value: {got}");
         max_diff = max_diff.max((got - want).abs());
     }
-    let max_magnitude = expected.iter().map(|value| value.abs()).fold(0.0f32, f32::max);
+    let max_magnitude = expected
+        .iter()
+        .map(|value| value.abs())
+        .fold(0.0f32, f32::max);
     (max_diff / max_magnitude, max_diff)
 }
 
 fn parity_case(tensor_name: &str, rows_to_check: usize) {
-    let path_buf = real_qwen25_gguf_path();
+    let path_buf = real_q5_0_checkpoint_path();
     let path = std::path::Path::new(&path_buf);
     let (parsed, file_len, mut file) = real_gguf_header(path).unwrap_or_else(|| {
-        panic!("PROXIMA_QWEN25_Q5_0_GGUF is not set or names a missing or unparseable gguf: export it as the checkpoint path")
+        panic!("PROXIMA_QWEN25_Q5_0_GGUF names a gguf the parser rejects: re-stage the checkpoint")
     });
-    let (weight_bytes, in_dim, out_dim) = real_tensor_bytes(&mut file, &parsed, file_len, tensor_name);
-    assert_eq!(in_dim, 896, "{tensor_name} reduces over the qwen2.5 hidden size, 28 blocks and not a multiple of 256");
+    let (weight_bytes, in_dim, out_dim) =
+        real_tensor_bytes(&mut file, &parsed, file_len, tensor_name);
+    assert_eq!(
+        in_dim, 896,
+        "{tensor_name} reduces over the qwen2.5 hidden size, 28 blocks and not a multiple of 256"
+    );
     let row_bytes = (in_dim / q5_0::QK5_0) * q5_0::BLOCK_BYTES;
-    assert_eq!(weight_bytes.len(), row_bytes * out_dim, "{tensor_name} byte length matches its declared shape");
+    assert_eq!(
+        weight_bytes.len(),
+        row_bytes * out_dim,
+        "{tensor_name} byte length matches its declared shape"
+    );
 
     let rows = rows_to_check.min(out_dim);
     let sliced_weight = &weight_bytes[..rows * row_bytes];
@@ -151,7 +203,10 @@ fn parity_case(tensor_name: &str, rows_to_check: usize) {
     let activation: Vec<f32> = (0..in_dim).map(|_| lcg.next_unit() * 4.0 - 2.0).collect();
 
     let mut dequantized = vec![0.0f32; rows * in_dim];
-    for (row_blocks, row_f32) in sliced_weight.chunks_exact(row_bytes).zip(dequantized.chunks_exact_mut(in_dim)) {
+    for (row_blocks, row_f32) in sliced_weight
+        .chunks_exact(row_bytes)
+        .zip(dequantized.chunks_exact_mut(in_dim))
+    {
         q5_0::dequantize(row_blocks, row_f32).expect("a whole number of q5_0 blocks per row");
     }
 
@@ -159,20 +214,32 @@ fn parity_case(tensor_name: &str, rows_to_check: usize) {
     let metal = omega::execute(
         &packed_program,
         &[],
-        &[QuantizedBlock::Packed { codec: Codec::Q5_0, bytes: sliced_weight }, QuantizedBlock::Float32(&activation)],
+        &[
+            QuantizedBlock::Packed {
+                codec: Codec::Q5_0,
+                bytes: sliced_weight,
+            },
+            QuantizedBlock::Float32(&activation),
+        ],
         &[packed_sum],
         NumericPolicy::default(),
     )
     .expect("metal executes a packed q5_0 matmul on real qwen2.5 bytes");
     let (f32_program, f32_sum) = matmul_program(rows as u32, in_dim as u32, DType::FLOAT32);
-    let cpu = evaluate(&f32_program, &[], &[&dequantized, &activation], &[f32_sum]).expect("dequantized f32 cpu matmul evaluates");
+    let cpu = evaluate(&f32_program, &[], &[&dequantized, &activation], &[f32_sum])
+        .expect("dequantized f32 cpu matmul evaluates");
 
     let (actual, expected) = (metal.root(), cpu.root());
     assert_eq!(actual.len(), rows, "degenerate gate: no outputs compared");
     assert_eq!(actual.len(), expected.len());
     let (relative, max_diff) = relative_difference(actual, expected);
-    eprintln!("real {tensor_name} (Q5_0, {rows} of {out_dim} rows, k={in_dim}) metal vs dequantized-f32 cpu: max_diff={max_diff} relative={relative}");
-    assert!(relative < TOLERANCE, "q5_0 block-rendered body disagrees with the dequantized reference on {tensor_name}: relative={relative} max_diff={max_diff}");
+    eprintln!(
+        "real {tensor_name} (Q5_0, {rows} of {out_dim} rows, k={in_dim}) metal vs dequantized-f32 cpu: max_diff={max_diff} relative={relative}"
+    );
+    assert!(
+        relative < TOLERANCE,
+        "q5_0 block-rendered body disagrees with the dequantized reference on {tensor_name}: relative={relative} max_diff={max_diff}"
+    );
 
     let mut swapped = expected.to_vec();
     swapped.swap(0, 1);

@@ -22,17 +22,23 @@
 use std::collections::BTreeSet;
 use std::io::{Read, Seek, SeekFrom};
 
+use proxima_gguf::checkpoint_resolver::{Q4_0_BLOB, Q4_0_BYTES, Q4_0_ENV};
 use proxima_gguf::parser::{GgufEvent, GgufParser};
 use proxima_gguf::pipe::ParsedGguf;
 use proxima_gguf::quant::q4_0;
 use proxima_gguf::types::GgmlType;
 use proxima_numeric::codec::Codec;
-use proxima_tensor::test_support::Lcg;
-use proxima_tensor::{Extent, IndexMap, Keep, NodeId, Op, QuantizedBlock, Reduce, ReduceInit, ScalarOp, append, projection};
 use proxima_numeric::{DType, NumericPolicy};
+use proxima_tensor::test_support::Lcg;
+use proxima_tensor::{
+    Extent, IndexMap, Keep, NodeId, Op, QuantizedBlock, Reduce, ReduceInit, ScalarOp, append,
+    projection,
+};
 
-fn real_gemma4_gguf_path() -> String {
-    std::env::var("PROXIMA_GEMMA4_E2B_GGUF").unwrap_or_default()
+fn real_q4_0_checkpoint_path() -> String {
+    proxima_gguf::checkpoint_resolver::require_checkpoint(Q4_0_ENV, Q4_0_BLOB, Q4_0_BYTES)
+        .display()
+        .to_string()
 }
 
 // Real weight rows compared per tensor -- bounded the same way
@@ -475,7 +481,7 @@ fn assert_insertion_order_independent(
 }
 
 fn ffn_down_operand(label: &str) -> CollisionOperand {
-    let path_buf = real_gemma4_gguf_path();
+    let path_buf = real_q4_0_checkpoint_path();
     let path = std::path::Path::new(&path_buf);
     let (parsed, file_len, mut file) = real_gguf_header(path).expect("real gguf file present");
     let (weight_bytes, in_dim, out_dim) = real_tensor_bytes(&mut file, &parsed, file_len, label);
@@ -496,7 +502,7 @@ fn ffn_down_operand(label: &str) -> CollisionOperand {
 }
 
 fn attn_output_multi_axis_operand(label: &str) -> CollisionOperand {
-    let path_buf = real_gemma4_gguf_path();
+    let path_buf = real_q4_0_checkpoint_path();
     let path = std::path::Path::new(&path_buf);
     let (parsed, file_len, mut file) = real_gguf_header(path).expect("real gguf file present");
     let (weight_bytes, in_dim, out_dim) = real_tensor_bytes(&mut file, &parsed, file_len, label);
@@ -527,10 +533,10 @@ fn attn_output_multi_axis_operand(label: &str) -> CollisionOperand {
 }
 
 fn require_real_gguf() {
-    let path_buf = real_gemma4_gguf_path();
+    let path_buf = real_q4_0_checkpoint_path();
     assert!(
         real_gguf_header(std::path::Path::new(&path_buf)).is_some(),
-        "PROXIMA_GEMMA4_E2B_GGUF is not set or names a missing or unparseable gguf: export it as the checkpoint path"
+        "PROXIMA_GEMMA4_E2B_GGUF names a gguf the parser rejects: re-stage the checkpoint"
     );
 }
 
@@ -726,7 +732,7 @@ fn q4_0_multi_row_prefill_shaped_literal_matches_runtime() {
     );
 
     let label = "blk.0.ffn_down.weight";
-    let path_buf = real_gemma4_gguf_path();
+    let path_buf = real_q4_0_checkpoint_path();
     let path = std::path::Path::new(&path_buf);
     let (parsed, file_len, mut file) = real_gguf_header(path).expect("real gguf file present");
     let (weight_bytes, in_dim, out_dim) = real_tensor_bytes(&mut file, &parsed, file_len, label);

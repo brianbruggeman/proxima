@@ -32,14 +32,18 @@
 
 use std::io::{Read, Seek, SeekFrom};
 
+use proxima_gguf::checkpoint_resolver::{Q4_0_BLOB, Q4_0_BYTES, Q4_0_ENV};
 use proxima_gguf::parser::{GgufEvent, GgufParser};
 use proxima_gguf::pipe::ParsedGguf;
 use proxima_gguf::quant::f16;
 use proxima_gguf::types::GgmlType;
 use proxima_numeric::codec::Codec;
-use proxima_tensor::test_support::Lcg;
-use proxima_tensor::{Extent, IndexMap, Keep, NodeId, Op, QuantizedBlock, Reduce, ReduceInit, ScalarOp, append, projection};
 use proxima_numeric::{DType, NumericPolicy};
+use proxima_tensor::test_support::Lcg;
+use proxima_tensor::{
+    Extent, IndexMap, Keep, NodeId, Op, QuantizedBlock, Reduce, ReduceInit, ScalarOp, append,
+    projection,
+};
 
 const REDUCTION_LEN: u32 = 1536;
 const FEATURES: u32 = 8960;
@@ -334,22 +338,14 @@ fn tiled_per_layer_projection_at_1880_rows_is_fully_populated_and_inside_the_f32
     );
 }
 
-/// `PROXIMA_GEMMA4_E2B_GGUF` names the host-local checkpoint. There is no
-/// default path: the test fails loudly, naming the variable, when it is unset
-/// or points at nothing, rather than skipping.
-fn real_gemma4_e2b_gguf_path() -> String {
-    let path = std::env::var("PROXIMA_GEMMA4_E2B_GGUF").unwrap_or_else(|_| {
-        panic!("PROXIMA_GEMMA4_E2B_GGUF is unset: point it at the host-local gemma4-E2B gguf")
-    });
-    assert!(
-        std::path::Path::new(&path).exists(),
-        "no host-local gemma4-E2B gguf at {path}: set PROXIMA_GEMMA4_E2B_GGUF to a valid checkpoint path"
-    );
-    path
+fn real_q4_0_checkpoint_path() -> String {
+    proxima_gguf::checkpoint_resolver::require_checkpoint(Q4_0_ENV, Q4_0_BLOB, Q4_0_BYTES)
+        .display()
+        .to_string()
 }
 
 fn real_per_layer_model_proj_weight_bytes() -> Vec<u8> {
-    let mut file = std::fs::File::open(real_gemma4_e2b_gguf_path())
+    let mut file = std::fs::File::open(real_q4_0_checkpoint_path())
         .expect("open the real gemma4-E2B checkpoint (host-local blob)");
     let file_len = file.metadata().expect("checkpoint metadata").len();
     let mut prefix_len = 1usize << 22;
@@ -420,7 +416,6 @@ fn real_per_layer_model_proj_weight_bytes() -> Vec<u8> {
 }
 
 #[test]
-#[ignore = "depends on a host-local gemma4-E2B gguf blob outside this repo, and a real Metal device"]
 fn real_per_layer_model_proj_weight_is_fully_populated_at_the_overflow_row_counts() {
     let weight_bytes = real_per_layer_model_proj_weight_bytes();
 

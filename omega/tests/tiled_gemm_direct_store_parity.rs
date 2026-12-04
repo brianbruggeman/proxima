@@ -24,17 +24,23 @@
 
 use std::io::{Read, Seek, SeekFrom};
 
+use proxima_gguf::checkpoint_resolver::{Q4_0_BLOB, Q4_0_BYTES, Q4_0_ENV};
 use proxima_gguf::parser::{GgufEvent, GgufParser};
 use proxima_gguf::pipe::ParsedGguf;
 use proxima_gguf::quant::q4_0;
 use proxima_gguf::types::GgmlType;
 use proxima_numeric::codec::Codec;
-use proxima_tensor::test_support::Lcg;
-use proxima_tensor::{Extent, IndexMap, Keep, NodeId, Op, QuantizedBlock, Reduce, ReduceInit, ScalarOp, append, projection};
 use proxima_numeric::{DType, NumericPolicy};
+use proxima_tensor::test_support::Lcg;
+use proxima_tensor::{
+    Extent, IndexMap, Keep, NodeId, Op, QuantizedBlock, Reduce, ReduceInit, ScalarOp, append,
+    projection,
+};
 
-fn real_gemma4_gguf_path() -> String {
-    std::env::var("PROXIMA_GEMMA4_E2B_GGUF").unwrap_or_default()
+fn real_q4_0_checkpoint_path() -> String {
+    proxima_gguf::checkpoint_resolver::require_checkpoint(Q4_0_ENV, Q4_0_BLOB, Q4_0_BYTES)
+        .display()
+        .to_string()
 }
 
 fn real_gguf_header(path: &std::path::Path) -> Option<(ParsedGguf, u64, std::fs::File)> {
@@ -101,7 +107,9 @@ fn real_tensor_bytes(
         .tensors
         .iter()
         .find(|candidate| candidate.name == name)
-        .unwrap_or_else(|| panic!("tensor {name} is absent from the checkpoint named by PROXIMA_GEMMA4_E2B_GGUF"));
+        .unwrap_or_else(|| {
+            panic!("tensor {name} is absent from the checkpoint named by PROXIMA_GEMMA4_E2B_GGUF")
+        });
     if tensor.ggml_type != expect_type {
         panic!(
             "tensor {name} is {:?} in the checkpoint named by PROXIMA_GEMMA4_E2B_GGUF, not {expect_type:?}",
@@ -185,12 +193,13 @@ fn check_direct_store_byte_identity(
     rows_wanted: usize,
     label: &str,
 ) {
-    let path_buf = real_gemma4_gguf_path();
+    let path_buf = real_q4_0_checkpoint_path();
     let path = std::path::Path::new(&path_buf);
     let (parsed, file_len, mut file) = real_gguf_header(path).unwrap_or_else(|| {
-        panic!("PROXIMA_GEMMA4_E2B_GGUF is not set or names a missing or unparseable gguf: export it as the checkpoint path")
+        panic!("PROXIMA_GEMMA4_E2B_GGUF names a gguf the parser rejects: re-stage the checkpoint")
     });
-    let (weight_bytes, in_dim, out_dim) = real_tensor_bytes(&mut file, &parsed, file_len, tensor_name, GgmlType::Q4_0);
+    let (weight_bytes, in_dim, out_dim) =
+        real_tensor_bytes(&mut file, &parsed, file_len, tensor_name, GgmlType::Q4_0);
 
     let blocks_per_row = in_dim / q4_0::QK4_0;
     let row_bytes = blocks_per_row * q4_0::BLOCK_BYTES;

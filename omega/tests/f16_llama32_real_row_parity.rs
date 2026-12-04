@@ -17,22 +17,33 @@
 
 use std::io::{Read, Seek, SeekFrom};
 
+use proxima_gguf::checkpoint_resolver::{UNQUANTIZED_BYTES, UNQUANTIZED_ENV};
 use proxima_gguf::parser::{GgufEvent, GgufParser};
 use proxima_gguf::pipe::ParsedGguf;
 use proxima_gguf::quant::f16;
 use proxima_gguf::types::GgmlType;
 use proxima_numeric::codec::Codec;
 use proxima_numeric::{DType, NumericPolicy};
-use proxima_tensor::test_support::Lcg;
 #[cfg(feature = "instrument")]
 use proxima_tensor::BoundOp;
-use proxima_tensor::{Extent, IndexMap, Keep, NodeId, Op, QuantizedBlock, Reduce, ReduceInit, ScalarOp, append, map};
+use proxima_tensor::test_support::Lcg;
+use proxima_tensor::{
+    Extent, IndexMap, Keep, NodeId, Op, QuantizedBlock, Reduce, ReduceInit, ScalarOp, append, map,
+};
 
 #[cfg(feature = "instrument")]
 mod fixture_format;
 
-fn real_llama32_f16_gguf_path() -> String {
-    std::env::var("PROXIMA_LLAMA32_F16_GGUF").unwrap_or_default()
+const UNQUANTIZED_FILE: &str = "Llama-3.2-1B-Instruct-f16.gguf";
+
+fn unquantized_checkpoint_path() -> String {
+    proxima_gguf::checkpoint_resolver::require_checkpoint(
+        UNQUANTIZED_ENV,
+        UNQUANTIZED_FILE,
+        UNQUANTIZED_BYTES,
+    )
+    .display()
+    .to_string()
 }
 const TOLERANCE: f64 = 1e-6;
 const HIDDEN: usize = 2048;
@@ -53,10 +64,16 @@ fn real_gguf_header(path: &std::path::Path) -> Option<(ParsedGguf, u64, std::fs:
             let mut completion = None;
             for event in events {
                 match event {
-                    GgufEvent::Header { version: version_value, .. } => version = Some(version_value),
+                    GgufEvent::Header {
+                        version: version_value,
+                        ..
+                    } => version = Some(version_value),
                     GgufEvent::Metadata { key, value } => metadata.push((key, value)),
                     GgufEvent::Tensor(tensor) => tensors.push(tensor),
-                    GgufEvent::Complete { data_offset, alignment } => completion = Some((data_offset, alignment)),
+                    GgufEvent::Complete {
+                        data_offset,
+                        alignment,
+                    } => completion = Some((data_offset, alignment)),
                 }
             }
             if let (Some(version), Some((data_offset, alignment))) = (version, completion) {
@@ -80,24 +97,62 @@ fn real_gguf_header(path: &std::path::Path) -> Option<(ParsedGguf, u64, std::fs:
     }
 }
 
-fn real_tensor_rows(file: &mut std::fs::File, parsed: &ParsedGguf, file_len: u64, name: &str, rows: usize) -> (Vec<u8>, usize) {
-    let tensor = parsed.tensors.iter().find(|candidate| candidate.name == name).unwrap_or_else(|| panic!("tensor {name} is absent from the checkpoint named by PROXIMA_LLAMA32_F16_GGUF"));
-    assert_eq!(tensor.ggml_type, GgmlType::F16, "{name} is F16 in the llama-3.2 f16 checkpoint");
+fn real_tensor_rows(
+    file: &mut std::fs::File,
+    parsed: &ParsedGguf,
+    file_len: u64,
+    name: &str,
+    rows: usize,
+) -> (Vec<u8>, usize) {
+    let tensor = parsed
+        .tensors
+        .iter()
+        .find(|candidate| candidate.name == name)
+        .unwrap_or_else(|| {
+            panic!("tensor {name} is absent from the checkpoint named by PROXIMA_LLAMA32_F16_GGUF")
+        });
+    assert_eq!(
+        tensor.ggml_type,
+        GgmlType::F16,
+        "{name} is F16 in the llama-3.2 checkpoint"
+    );
     let in_dim = tensor.dims[0] as usize;
     let out_dim = tensor.dims[1] as usize;
-    let range = parsed.tensor_data_range(tensor, file_len).expect("tensor byte range within file bounds");
-    assert_eq!((range.end - range.start) as usize, in_dim * out_dim * 2, "{name} byte length matches its declared f16 shape");
+    let range = parsed
+        .tensor_data_range(tensor, file_len)
+        .expect("tensor byte range within file bounds");
+    assert_eq!(
+        (range.end - range.start) as usize,
+        in_dim * out_dim * 2,
+        "{name} byte length matches its declared f16 shape"
+    );
     let taken = rows.min(out_dim);
     let mut buf = vec![0u8; taken * in_dim * 2];
-    file.seek(SeekFrom::Start(range.start)).expect("seek to tensor data");
-    file.read_exact(&mut buf).expect("read the leading rows of the tensor");
+    file.seek(SeekFrom::Start(range.start))
+        .expect("seek to tensor data");
+    file.read_exact(&mut buf)
+        .expect("read the leading rows of the tensor");
     (buf, in_dim)
 }
 
 fn matmul_program(rows: u32, k: u32, weight_dtype: DType, negated: bool) -> (Vec<Op>, NodeId) {
     let mut program = Vec::new();
-    let weight = append(&mut program, Op::Input { dtype: weight_dtype, shape: vec![Extent::Static(rows), Extent::Static(k)], name: None });
-    let activation = append(&mut program, Op::Input { dtype: DType::FLOAT32, shape: vec![Extent::Static(k), Extent::Static(1)], name: None });
+    let weight = append(
+        &mut program,
+        Op::Input {
+            dtype: weight_dtype,
+            shape: vec![Extent::Static(rows), Extent::Static(k)],
+            name: None,
+        },
+    );
+    let activation = append(
+        &mut program,
+        Op::Input {
+            dtype: DType::FLOAT32,
+            shape: vec![Extent::Static(k), Extent::Static(1)],
+            name: None,
+        },
+    );
     let product = append(
         &mut program,
         Op::Elementwise {
@@ -145,20 +200,30 @@ fn relative_difference(actual: &[f32], expected: &[f64]) -> (f64, f64) {
         assert!(got.is_finite(), "metal produced a non-finite value: {got}");
         max_diff = max_diff.max((f64::from(got) - want).abs());
     }
-    let max_magnitude = expected.iter().map(|value| value.abs()).fold(0.0f64, f64::max);
+    let max_magnitude = expected
+        .iter()
+        .map(|value| value.abs())
+        .fold(0.0f64, f64::max);
     (max_diff / max_magnitude, max_diff)
 }
 
 fn parity_case(tensor_name: &str, rows_to_check: usize) {
-    let path_buf = real_llama32_f16_gguf_path();
+    let path_buf = unquantized_checkpoint_path();
     let path = std::path::Path::new(&path_buf);
     let (parsed, file_len, mut file) = real_gguf_header(path).unwrap_or_else(|| {
-        panic!("PROXIMA_LLAMA32_F16_GGUF is not set or names a missing or unparseable gguf: export it as the checkpoint path")
+        panic!("PROXIMA_LLAMA32_F16_GGUF names a gguf the parser rejects: re-stage the checkpoint")
     });
-    let (weight_bytes, in_dim) = real_tensor_rows(&mut file, &parsed, file_len, tensor_name, rows_to_check);
-    assert_eq!(in_dim, HIDDEN, "{tensor_name} reduces over the llama-3.2 hidden size");
+    let (weight_bytes, in_dim) =
+        real_tensor_rows(&mut file, &parsed, file_len, tensor_name, rows_to_check);
+    assert_eq!(
+        in_dim, HIDDEN,
+        "{tensor_name} reduces over the llama-3.2 hidden size"
+    );
     let rows = weight_bytes.len() / (in_dim * 2);
-    assert_eq!(rows, rows_to_check, "degenerate gate: the requested rows were read");
+    assert_eq!(
+        rows, rows_to_check,
+        "degenerate gate: the requested rows were read"
+    );
 
     let mut lcg = Lcg(2026);
     let activation: Vec<f32> = (0..in_dim).map(|_| lcg.next_unit() * 4.0 - 2.0).collect();
@@ -166,14 +231,25 @@ fn parity_case(tensor_name: &str, rows_to_check: usize) {
     f16::dequantize(&weight_bytes, &mut decoded).expect("a whole run of f16 elements");
     let oracle: Vec<f64> = decoded
         .chunks_exact(in_dim)
-        .map(|row| row.iter().zip(&activation).map(|(&weight, &act)| f64::from(weight) * f64::from(act)).sum())
+        .map(|row| {
+            row.iter()
+                .zip(&activation)
+                .map(|(&weight, &act)| f64::from(weight) * f64::from(act))
+                .sum()
+        })
         .collect();
 
     let (program, sum) = matmul_program(rows as u32, in_dim as u32, DType::FLOAT16, false);
     let metal = omega::execute(
         &program,
         &[],
-        &[QuantizedBlock::Packed { codec: Codec::Float16, bytes: &weight_bytes }, QuantizedBlock::Float32(&activation)],
+        &[
+            QuantizedBlock::Packed {
+                codec: Codec::Float16,
+                bytes: &weight_bytes,
+            },
+            QuantizedBlock::Float32(&activation),
+        ],
         &[sum],
         NumericPolicy::default(),
     )
@@ -181,14 +257,22 @@ fn parity_case(tensor_name: &str, rows_to_check: usize) {
     let actual = metal.root();
     assert_eq!(actual.len(), rows, "degenerate gate: no outputs compared");
     let (relative, max_diff) = relative_difference(actual, &oracle);
-    eprintln!("real {tensor_name} (F16, {rows} rows, k={in_dim}) metal vs f64 host oracle: max_diff={max_diff} relative={relative}");
-    assert!(relative < TOLERANCE, "f16 scalar run body disagrees with the f64 oracle on {tensor_name}: relative={relative} max_diff={max_diff}");
+    eprintln!(
+        "real {tensor_name} (F16, {rows} rows, k={in_dim}) metal vs f64 host oracle: max_diff={max_diff} relative={relative}"
+    );
+    assert!(
+        relative < TOLERANCE,
+        "f16 scalar run body disagrees with the f64 oracle on {tensor_name}: relative={relative} max_diff={max_diff}"
+    );
 
     let mut swapped = oracle.clone();
     swapped.swap(0, 1);
     let (control_relative, _) = relative_difference(actual, &swapped);
     eprintln!("control: rows 0 and 1 swapped in the oracle, relative={control_relative}");
-    assert!(control_relative >= TOLERANCE, "control must fail: the output must not match an oracle with neighbouring rows swapped, relative={control_relative}");
+    assert!(
+        control_relative >= TOLERANCE,
+        "control must fail: the output must not match an oracle with neighbouring rows swapped, relative={control_relative}"
+    );
 }
 
 #[test]
@@ -219,13 +303,21 @@ fn a_negated_f16_product_declines_the_row_blocked_body() {
     let (program, sum) = matmul_program(24, HIDDEN as u32, DType::FLOAT16, true);
     let shapes = proxima_tensor::infer(&program, &[]).expect("the synthetic program infers");
     let quantized = [Some(Codec::Float16), None];
-    let bound = proxima_tensor::bind(&program, &shapes, &[sum], NumericPolicy::default()).expect("binds");
+    let bound =
+        proxima_tensor::bind(&program, &shapes, &[sum], NumericPolicy::default()).expect("binds");
     let mut bound = reading_packed_weight(bound, &quantized);
-    proxima_tensor::correct_packed_matmul_layouts(&mut bound).expect("packed operands address at their native layout");
-    let resolved = bound.iter().find(|op| op.node == sum).expect("the reduce node is bound");
+    proxima_tensor::correct_packed_matmul_layouts(&mut bound)
+        .expect("packed operands address at their native layout");
+    let resolved = bound
+        .iter()
+        .find(|op| op.node == sum)
+        .expect("the reduce node is bound");
 
     let rejection = omega::msl::diagnose_packed_row_block(resolved, &quantized);
-    assert_eq!(rejection, Err(PackedRowBlockRejection::BlockBodyNotRendered));
+    assert_eq!(
+        rejection,
+        Err(PackedRowBlockRejection::BlockBodyNotRendered)
+    );
 }
 
 #[cfg(feature = "instrument")]
@@ -234,12 +326,20 @@ fn a_plain_f16_product_at_reduce_2048_takes_the_row_blocked_body() {
     let (program, sum) = matmul_program(24, HIDDEN as u32, DType::FLOAT16, false);
     let shapes = proxima_tensor::infer(&program, &[]).expect("the synthetic program infers");
     let quantized = [Some(Codec::Float16), None];
-    let bound = proxima_tensor::bind(&program, &shapes, &[sum], NumericPolicy::default()).expect("binds");
+    let bound =
+        proxima_tensor::bind(&program, &shapes, &[sum], NumericPolicy::default()).expect("binds");
     let mut bound = reading_packed_weight(bound, &quantized);
-    proxima_tensor::correct_packed_matmul_layouts(&mut bound).expect("packed operands address at their native layout");
-    let resolved = bound.iter().find(|op| op.node == sum).expect("the reduce node is bound");
+    proxima_tensor::correct_packed_matmul_layouts(&mut bound)
+        .expect("packed operands address at their native layout");
+    let resolved = bound
+        .iter()
+        .find(|op| op.node == sum)
+        .expect("the reduce node is bound");
 
-    assert_eq!(omega::msl::diagnose_packed_row_block(resolved, &quantized), Ok(()));
+    assert_eq!(
+        omega::msl::diagnose_packed_row_block(resolved, &quantized),
+        Ok(())
+    );
 }
 
 #[cfg(feature = "instrument")]
@@ -247,10 +347,9 @@ fn reading_packed_weight(bound: Vec<BoundOp>, quantized: &[Option<Codec>]) -> Ve
     bound
         .into_iter()
         .map(|op| {
-            quantized
-                .iter()
-                .flatten()
-                .fold(op, |held, format| fixture_format::reading_packed(held, NodeId(0), *format))
+            quantized.iter().flatten().fold(op, |held, format| {
+                fixture_format::reading_packed(held, NodeId(0), *format)
+            })
         })
         .collect()
 }
