@@ -13,6 +13,7 @@
 //!   - bg_pool_latency           design-favors: neither (single-shot latency floor)
 //!   - bg_pool_multi_producer    design-favors: incumbent (4 producer threads — Injector contention)
 //!   - bg_pool_fork_join         design-favors: incumbent (100k elements, par_iter / par_reduce — rayon's primary design point)
+//!   - bg_pool_install_chosen_pool design-favors: incumbent (ThreadPool::install of a parallel job on a named 4-thread pool)
 //!
 //! required-features: runtime-prime-bgpool-rayon, rayon, runtime-tokio.
 
@@ -265,7 +266,7 @@ fn bench_cpu_imbalanced(criterion: &mut Criterion) {
     // themselves; a static-dispatch pool concentrates them on whichever
     // workers stole them first and stalls. work-stealing rebalances.
     let cycles_for = |index: usize| -> u64 {
-        if index % 10 == 0 {
+        if index.is_multiple_of(10) {
             CYCLES_HEAVY
         } else {
             CYCLES_LIGHT
@@ -1419,6 +1420,68 @@ fn bench_fork_join(criterion: &mut Criterion) {
     group.finish();
 }
 
+// design-favors: incumbent — `ThreadPool::install` is rayon's way of running a
+// parallel job on a chosen pool (rayon-core-1.13.0/src/thread_pool/mod.rs:124-125).
+// scope difference, labeled: rayon's `install` moves the closure onto a pool
+// worker; proxima's `par::install` only sets the thread-local default pool on
+// the calling thread, and the parallel job (`par_reduce`) is then spawned on
+// that pool from inside the closure. Same job, same thread count (4), same
+// data, same result asserted before timing.
+fn bench_install_chosen_pool(criterion: &mut Criterion) {
+    use proxima::runtime::prime::os::par::{install, installed_pool, par_reduce};
+    use rayon::prelude::*;
+
+    let data: Arc<[u32]> = (0..FORK_JOIN_ELEMENTS as u32).collect::<Vec<_>>().into();
+    let rayon_pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(4)
+        .thread_name(|index| format!("mb8-rayon-{index}"))
+        .build()
+        .expect("rayon pool");
+    let proxima_pool = Arc::new(ProximaBackgroundPool::with_threads(4).expect("build pool"));
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+
+    let rayon_install = |data: &Arc<[u32]>| -> u64 {
+        rayon_pool.install(|| {
+            data.par_iter()
+                .map(|&value| fork_join_compute(value))
+                .reduce(|| 0u64, u64::wrapping_add)
+        })
+    };
+    let proxima_install = |data: &Arc<[u32]>| -> u64 {
+        install(proxima_pool.clone(), || {
+            let pool = installed_pool().expect("pool installed inside closure");
+            runtime
+                .block_on(par_reduce(
+                    &pool,
+                    data.clone(),
+                    || 0u64,
+                    |&value| fork_join_compute(value),
+                    u64::wrapping_add,
+                ))
+                .expect("par_reduce on installed pool")
+        })
+    };
+
+    let expected = data
+        .iter()
+        .fold(0u64, |acc, &value| acc.wrapping_add(fork_join_compute(value)));
+    assert_eq!(rayon_install(&data), expected);
+    assert_eq!(proxima_install(&data), expected);
+
+    let mut group = criterion.benchmark_group("bg_pool_install_chosen_pool");
+    configure_group(&mut group);
+    group.throughput(Throughput::Elements(FORK_JOIN_ELEMENTS as u64));
+    group.bench_function("rayon_install", |bencher| {
+        bencher.iter(|| std::hint::black_box(rayon_install(&data)));
+    });
+    group.bench_function("proxima_install", |bencher| {
+        bencher.iter(|| std::hint::black_box(proxima_install(&data)));
+    });
+    group.finish();
+}
+
 criterion_group!(
     benches,
     bench_tiny_jobs_throughput,
@@ -1426,5 +1489,6 @@ criterion_group!(
     bench_latency,
     bench_multi_producer,
     bench_fork_join,
+    bench_install_chosen_pool,
 );
 criterion_main!(benches);
