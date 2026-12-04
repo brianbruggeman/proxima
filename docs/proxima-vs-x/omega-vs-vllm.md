@@ -61,7 +61,7 @@ Where each row's code and feature gate live, all under
 | `speculative_bench` | `run_pairs_mode` `examples/speculative_bench.rs:1849`, `run_verify_width_sweep_mode` `:2431`, mode selection `:280-285` | `std`, `metal`: `proxima-model-interop/Cargo.toml:617-618` |
 
 The only incumbent arm these benches carry is llama.cpp's `llama-server`
-(`speculative_bench.rs:1859`, `prompt_cache_bench.rs:134`); that comparison is
+(`speculative_bench.rs:1853-1858`, `prompt_cache_bench.rs:133`); that comparison is
 `omega-vs-llama-cpp.md`'s. `proxima-numeric/benches/bench_kv_cache_codec.rs`
 compares omega's old KV codec path with its new one
 (`bench_kv_cache_codec.rs:1-17`) and is not listed: no incumbent runs that
