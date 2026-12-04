@@ -93,6 +93,19 @@ fn drain_due(entries: &mut Vec<(u64, Waker)>, now_micros: u64) -> Vec<Waker> {
     due
 }
 
+/// Round UP to whole microseconds: the `Driver` contract is "woken at or after
+/// the deadline", so a sub-microsecond part must not be floored away.
+#[cfg(any(target_arch = "wasm32", test))]
+fn ceil_micros(deadline: core::time::Duration) -> u64 {
+    let whole = deadline.as_micros();
+    let rounded = if deadline.subsec_nanos().is_multiple_of(1_000) {
+        whole
+    } else {
+        whole + 1
+    };
+    u64::try_from(rounded).unwrap_or(u64::MAX)
+}
+
 /// Earliest still-pending deadline, if any — what the host should be
 /// asked to fire next after a drain.
 #[cfg_attr(
@@ -126,7 +139,7 @@ impl Driver for WasmDriver {
     }
 
     fn schedule_wake(&self, deadline: Instant, waker: Waker) {
-        let deadline_micros = deadline.into_monotonic().as_micros() as u64;
+        let deadline_micros = ceil_micros(deadline.into_monotonic());
         let now_micros = unsafe { proxima_time_now_micros() };
         REGISTRY.with(|entries| entries.push((deadline_micros, waker)));
         unsafe { proxima_time_request_wake(deadline_micros.saturating_sub(now_micros)) };
@@ -161,6 +174,13 @@ mod tests {
         fn noop(_: *const ()) {}
         static VTABLE: RawWakerVTable = RawWakerVTable::new(clone, noop, noop, noop);
         unsafe { Waker::from_raw(RawWaker::new(core::ptr::null(), &VTABLE)) }
+    }
+
+    #[test]
+    fn sub_microsecond_deadline_rounds_up_not_down() {
+        assert_eq!(ceil_micros(core::time::Duration::from_nanos(1_500)), 2);
+        assert_eq!(ceil_micros(core::time::Duration::from_nanos(1)), 1);
+        assert_eq!(ceil_micros(core::time::Duration::from_micros(7)), 7);
     }
 
     #[test]
