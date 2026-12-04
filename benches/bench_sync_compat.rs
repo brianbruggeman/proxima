@@ -235,6 +235,163 @@ fn bench_mpsc(criterion: &mut Criterion) {
     group.finish();
 }
 
+// ---------- mpsc send-then-recv, bounded and unbounded ----------
+
+const MPSC_SEND_THEN_RECV_COUNT: u64 = 1024;
+
+fn expected_sum() -> u64 {
+    (0..MPSC_SEND_THEN_RECV_COUNT).sum()
+}
+
+async fn tokio_bounded_send_then_recv() -> u64 {
+    let (sender, mut receiver) =
+        tokio::sync::mpsc::channel::<u64>(MPSC_SEND_THEN_RECV_COUNT as usize);
+    for index in 0..MPSC_SEND_THEN_RECV_COUNT {
+        sender.send(index).await.expect("send");
+    }
+    drop(sender);
+    let mut sum = 0u64;
+    while let Some(value) = receiver.recv().await {
+        sum += value;
+    }
+    sum
+}
+
+async fn proxima_bounded_send_then_recv() -> u64 {
+    let (sender, mut receiver) =
+        proxima::sync::mpsc::channel::<u64>(MPSC_SEND_THEN_RECV_COUNT as usize);
+    for index in 0..MPSC_SEND_THEN_RECV_COUNT {
+        sender.send(index).await.expect("send");
+    }
+    drop(sender);
+    let mut sum = 0u64;
+    while let Some(value) = receiver.recv().await {
+        sum += value;
+    }
+    sum
+}
+
+async fn tokio_unbounded_send_then_recv() -> u64 {
+    let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel::<u64>();
+    for index in 0..MPSC_SEND_THEN_RECV_COUNT {
+        sender.send(index).expect("send");
+    }
+    drop(sender);
+    let mut sum = 0u64;
+    while let Some(value) = receiver.recv().await {
+        sum += value;
+    }
+    sum
+}
+
+async fn proxima_unbounded_send_then_recv() -> u64 {
+    let (sender, mut receiver) = proxima::sync::mpsc::unbounded_channel::<u64>();
+    for index in 0..MPSC_SEND_THEN_RECV_COUNT {
+        sender.send(index).expect("send");
+    }
+    drop(sender);
+    let mut sum = 0u64;
+    while let Some(value) = receiver.recv().await {
+        sum += value;
+    }
+    sum
+}
+
+fn bench_mpsc_send_then_recv(criterion: &mut Criterion) {
+    let runtime = current_thread_runtime();
+    assert_eq!(
+        runtime.block_on(tokio_bounded_send_then_recv()),
+        expected_sum()
+    );
+    assert_eq!(
+        runtime.block_on(proxima_bounded_send_then_recv()),
+        expected_sum()
+    );
+    assert_eq!(
+        runtime.block_on(tokio_unbounded_send_then_recv()),
+        expected_sum()
+    );
+    assert_eq!(
+        runtime.block_on(proxima_unbounded_send_then_recv()),
+        expected_sum()
+    );
+
+    let mut group = criterion.benchmark_group("mpsc_send_then_recv");
+    // design-favors: neutral (same task sends all, then drains; no contention)
+    group.throughput(Throughput::Elements(MPSC_SEND_THEN_RECV_COUNT));
+    group.measurement_time(Duration::from_secs(3));
+    group.bench_function("bounded/tokio", |bench| {
+        bench.iter(|| runtime.block_on(tokio_bounded_send_then_recv()));
+    });
+    group.bench_function("bounded/proxima", |bench| {
+        bench.iter(|| runtime.block_on(proxima_bounded_send_then_recv()));
+    });
+    group.bench_function("unbounded/tokio", |bench| {
+        bench.iter(|| runtime.block_on(tokio_unbounded_send_then_recv()));
+    });
+    group.bench_function("unbounded/proxima", |bench| {
+        bench.iter(|| runtime.block_on(proxima_unbounded_send_then_recv()));
+    });
+    group.finish();
+}
+
+// ---------- try_send into a full bounded channel: Full with the payload intact ----------
+
+const MPSC_FULL_CAPACITY: u64 = 8;
+const MPSC_FULL_PAYLOAD: u64 = 0xDEAD_BEEF;
+
+fn bench_mpsc_try_send_full(criterion: &mut Criterion) {
+    let (tokio_sender, _tokio_receiver) =
+        tokio::sync::mpsc::channel::<u64>(MPSC_FULL_CAPACITY as usize);
+    let (proxima_sender, _proxima_receiver) =
+        proxima::sync::mpsc::channel::<u64>(MPSC_FULL_CAPACITY as usize);
+    let (flume_sender, _flume_receiver) = flume::bounded::<u64>(MPSC_FULL_CAPACITY as usize);
+    for index in 0..MPSC_FULL_CAPACITY {
+        tokio_sender.try_send(index).expect("fill tokio");
+        proxima_sender.try_send(index).expect("fill proxima");
+        flume_sender.try_send(index).expect("fill flume");
+    }
+    match tokio_sender.try_send(MPSC_FULL_PAYLOAD) {
+        Err(tokio::sync::mpsc::error::TrySendError::Full(payload)) => {
+            assert_eq!(payload, MPSC_FULL_PAYLOAD)
+        }
+        other => panic!("tokio: expected Full, got {other:?}"),
+    }
+    match proxima_sender.try_send(MPSC_FULL_PAYLOAD) {
+        Err(proxima::sync::mpsc::TrySendError::Full(payload)) => {
+            assert_eq!(payload, MPSC_FULL_PAYLOAD)
+        }
+        other => panic!("proxima: expected Full, got {other:?}"),
+    }
+    match flume_sender.try_send(MPSC_FULL_PAYLOAD) {
+        Err(flume::TrySendError::Full(payload)) => assert_eq!(payload, MPSC_FULL_PAYLOAD),
+        other => panic!("flume: expected Full, got {other:?}"),
+    }
+
+    let mut group = criterion.benchmark_group("mpsc_try_send_full");
+    // design-favors: neutral (one failed non-blocking send, payload handed back)
+    group.throughput(Throughput::Elements(1));
+    group.bench_function("tokio", |bench| {
+        bench.iter(|| match tokio_sender.try_send(std::hint::black_box(MPSC_FULL_PAYLOAD)) {
+            Err(tokio::sync::mpsc::error::TrySendError::Full(payload)) => payload,
+            _ => unreachable!("channel is full"),
+        });
+    });
+    group.bench_function("proxima", |bench| {
+        bench.iter(|| match proxima_sender.try_send(std::hint::black_box(MPSC_FULL_PAYLOAD)) {
+            Err(proxima::sync::mpsc::TrySendError::Full(payload)) => payload,
+            _ => unreachable!("channel is full"),
+        });
+    });
+    group.bench_function("flume", |bench| {
+        bench.iter(|| match flume_sender.try_send(std::hint::black_box(MPSC_FULL_PAYLOAD)) {
+            Err(flume::TrySendError::Full(payload)) => payload,
+            _ => unreachable!("channel is full"),
+        });
+    });
+    group.finish();
+}
+
 // ---------- watch (1P -> 1 cursor) ----------
 
 fn bench_watch_roundtrip(criterion: &mut Criterion) {
@@ -940,6 +1097,8 @@ fn bench_notify_waiters_fanout_n100(criterion: &mut Criterion) {
 criterion_group!(
     benches,
     bench_mpsc,
+    bench_mpsc_send_then_recv,
+    bench_mpsc_try_send_full,
     bench_watch_roundtrip,
     bench_watch_fanout,
     bench_broadcast,
