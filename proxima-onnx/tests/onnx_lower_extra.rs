@@ -2239,3 +2239,244 @@ fn onnx_lower_extra_group_normalization_rejects_a_stash_type_other_than_float() 
 
     assert_rejected(&outcome, "GroupNormalization", "stash_type = 10");
 }
+
+macro_rules! rms_norm {
+    ($attribute:expr, $shape:expr, $input:expr, $scale_shape:expr, $scale:expr) => {
+        run(
+            vec![node("RMSNormalization", &["x", "scale"], "y", $attribute)],
+            vec![
+                float_tensor("x", $shape, $input),
+                float_tensor("scale", $scale_shape, $scale),
+            ],
+        )
+    };
+}
+
+macro_rules! rms_norm_input {
+    () => {
+        [
+            1.764052e0,
+            4.001572e-1,
+            9.787_38e-1,
+            2.240893e0,
+            1.867558e0,
+            -9.772779e-1,
+            9.500884e-1,
+            -1.513572e-1,
+            -1.032189e-1,
+            4.105985e-1,
+            1.440436e-1,
+            1.454273e0,
+        ]
+    };
+}
+
+// node test test_rms_normalization_2d_axis1: the mean of squares runs over axis 1, scale of shape [4]
+#[test]
+fn onnx_lower_extra_rms_normalization_node_axis_one() {
+    let scale = [1.230291e0, 1.202_38, -3.873268e-1, -3.023027e-1];
+    let (actual, shape) = rms_norm!(
+        vec![int_attribute("axis", 1)],
+        &[3, 4],
+        &rms_norm_input!(),
+        &[4],
+        &scale
+    )
+    .expect("lower RMSNormalization");
+
+    assert_close!("RMSNormalization", actual, [
+        1.427057e0,
+        3.163694e-1,
+        -2.492678e-1,
+        -4.454_36e-1,
+        1.983293e0,
+        -1.014296e0,
+        -3.176484e-1,
+        3.949574e-2,
+        -1.669269e-1,
+        6.489611e-1,
+        -7.333834e-2,
+        -5.778935e-1,
+    ]);
+    assert_eq!(shape, vec![3, 4]);
+}
+
+// node test test_rms_normalization_3d_axis1_epsilon: axes 1 and 2 of [2, 3, 5] with epsilon = 0.1 and scale [3, 5]
+#[test]
+fn onnx_lower_extra_rms_normalization_node_three_dimensions_with_epsilon() {
+    let input = [
+        1.764052e0,
+        4.001572e-1,
+        9.787_38e-1,
+        2.240893e0,
+        1.867558e0,
+        -9.772779e-1,
+        9.500884e-1,
+        -1.513572e-1,
+        -1.032189e-1,
+        4.105985e-1,
+        1.440436e-1,
+        1.454273e0,
+        7.610377e-1,
+        1.216_75e-1,
+        4.438632e-1,
+        3.336743e-1,
+        1.494079e0,
+        -2.051583e-1,
+        3.130677e-1,
+        -8.540958e-1,
+        -2.552_99,
+        6.536186e-1,
+        8.644362e-1,
+        -7.421_65e-1,
+        2.269755e0,
+        -1.454366e0,
+        4.575852e-2,
+        -1.871839e-1,
+        1.532779e0,
+        1.469359e0,
+    ];
+    let scale = [
+        -4.031769e-1,
+        1.222445e0,
+        2.082_75e-1,
+        9.766_39e-1,
+        3.563664e-1,
+        7.065732e-1,
+        1.050002e-2,
+        1.785871e0,
+        1.269121e-1,
+        4.019894e-1,
+        1.883151e0,
+        -1.347759e0,
+        -1.270485e0,
+        9.693967e-1,
+        -1.173123e0,
+    ];
+    let attribute = vec![int_attribute("axis", 1), float_attribute("epsilon", 0.1)];
+    let (actual, shape) =
+        rms_norm!(attribute, &[2, 3, 5], &input, &[3, 5], &scale).expect("lower RMSNormalization");
+
+    assert_close!("RMSNormalization", actual, [
+        -6.282173e-1,
+        4.320785e-1,
+        1.800555e-1,
+        1.933116e0,
+        5.878596e-1,
+        -6.099271e-1,
+        8.811643e-3,
+        -2.387568e-1,
+        -1.157084e-2,
+        1.457923e-1,
+        2.395972e-1,
+        -1.731255e0,
+        -8.540404e-1,
+        1.041851e-1,
+        -4.599341e-1,
+        -1.046917e-1,
+        1.421335e0,
+        -3.325215e-2,
+        2.379391e-1,
+        -2.368628e-1,
+        -1.403782e0,
+        5.340822e-3,
+        1.201369e0,
+        -7.329883e-2,
+        7.100469e-1,
+        -2.131338e0,
+        -4.799298e-2,
+        1.850681e-1,
+        1.156311e0,
+        -1.341421e0,
+    ]);
+    assert_eq!(shape, vec![2, 3, 5]);
+}
+
+// node test test_rms_normalization_2d_axis_negative_2: axis = -2 normalizes over every element of [3, 4]
+#[test]
+fn onnx_lower_extra_rms_normalization_node_negative_axis() {
+    let input = [
+        1.764052e0,
+        4.001572e-1,
+        9.787_38e-1,
+        2.240893e0,
+        1.867558e0,
+        -9.772779e-1,
+        9.500884e-1,
+        -1.513572e-1,
+        -1.032189e-1,
+        4.105985e-1,
+        1.440436e-1,
+        1.454273e0,
+    ];
+    let scale = [
+        2.269755e0,
+        -1.454366e0,
+        4.575852e-2,
+        -1.871839e-1,
+        1.532779e0,
+        1.469359e0,
+        1.549474e-1,
+        3.781625e-1,
+        -8.877857e-1,
+        -1.980796e0,
+        -3.479122e-1,
+        1.563_49e-1,
+    ];
+    let (actual, _) = rms_norm!(
+        vec![int_attribute("axis", -2)],
+        &[3, 4],
+        &input,
+        &[3, 4],
+        &scale
+    )
+    .expect("lower RMSNormalization");
+
+    assert_close!("RMSNormalization", actual, [
+        3.370456e0,
+        -4.898944e-1,
+        3.769959e-2,
+        -3.530919e-1,
+        2.409639e0,
+        -1.208771e0,
+        1.239215e-1,
+        -4.818144e-2,
+        7.713747e-2,
+        -6.846292e-1,
+        -4.218535e-2,
+        1.913989e-1,
+    ]);
+}
+
+// default axis -1 and epsilon 1e-5 on the row [3, 4]: mean of squares 12.50001, so 3 / 3.5355353 and 4 / 3.5355353 * 2
+#[test]
+fn onnx_lower_extra_rms_normalization_defaults_to_the_last_axis() {
+    let (actual, _) = rms_norm!(Vec::new(), &[1, 2], &[3.0, 4.0], &[2], &[1.0, 2.0])
+        .expect("lower RMSNormalization");
+
+    assert_close!("RMSNormalization", actual, [0.848_527_8, 2.262_740_8]);
+}
+
+#[test]
+fn onnx_lower_extra_rms_normalization_rejects_a_stash_type_other_than_float() {
+    let outcome = rms_norm!(
+        vec![int_attribute("stash_type", 10)],
+        &[1, 2],
+        &[3.0, 4.0],
+        &[2],
+        &[1.0, 2.0]
+    );
+
+    assert_rejected(&outcome, "RMSNormalization", "stash_type = 10");
+}
+
+#[test]
+fn onnx_lower_extra_rms_normalization_rejects_a_scale_that_does_not_broadcast() {
+    let outcome = rms_norm!(Vec::new(), &[1, 2], &[3.0, 4.0], &[3], &[1.0, 2.0, 3.0]);
+
+    assert_rejected(
+        &outcome,
+        "RMSNormalization",
+        "incompatible broadcast extents 2 and 3",
+    );
+}

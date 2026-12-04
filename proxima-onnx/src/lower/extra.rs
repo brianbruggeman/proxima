@@ -6,7 +6,10 @@
 //! `Shrink`, `PRelu` and `Clip`, and the reductions `ReduceL1`,
 //! `ReduceL2`, `ReduceSumSquare`,
 //! `ReduceLogSum`, `ReduceLogSumExp`, and the variadic `Sum` and `Mean`, and
-//! `Hardmax`. Each is a
+//! `Hardmax`, and the pooling and normalization ops `GlobalAveragePool`,
+//! `GlobalMaxPool`, `GlobalLpPool`, `LpPool`, `LRN`, `InstanceNormalization`,
+//! `MeanVarianceNormalization`, `LpNormalization`, `GroupNormalization` and
+//! `RMSNormalization`. Each is a
 //! composition of the same closed vocabulary the parent module teaches -- `Elementwise`, `Reduce`,
 //! `Constant` over [`ScalarOp`] bodies and [`IndexMap`] addressing -- so no
 //! new `Op` form or `ScalarOp` is introduced (see [`crate`]'s scope note).
@@ -2173,5 +2176,43 @@ pub(super) fn lower_group_normalization(
     )?;
     let result = channel_parameter(program, node, ScalarOp::Add, scaled, &bias, &shape)?;
     bind_output(values, node, 0, result, input.shape);
+    Ok(())
+}
+
+/// `RMSNormalization(X, scale; axis = -1, epsilon = 1e-5, stash_type = 1)`:
+/// `x / sqrt(mean(x * x over axes [axis, rank)) + epsilon) * scale`, `scale`
+/// broadcasting unidirectionally to `X`. The mean of squares is
+/// [`mean_of`] over a [`ReducePlan`] of the trailing axes, [`squared`]'s
+/// `x * x` feeding it, read back at full rank by [`read_kept`] for the
+/// divide; the multiply by `scale` is [`apply_parameter`], exactly how
+/// [`lower_layer_normalization`] applies its scale. `stash_type` other than
+/// 1 is a typed error.
+pub(super) fn lower_rms_normalization(
+    program: &mut Vec<Op>,
+    values: &mut alloc::collections::BTreeMap<String, Value>,
+    node: &NodeProto<'_>,
+) -> Result<(), LowerError> {
+    let input = lookup(values, node, 0)?.clone();
+    let scale = lookup(values, node, 1)?.clone();
+    require_float_stash(node)?;
+    let rank = input.shape.len();
+    let axis = normalized_axis(node, attr_int(node, "axis").unwrap_or(-1), rank)?;
+    let plan = plan_over(node, input, (axis..rank).collect())?;
+    let kept_rank = plan.kept.len();
+    let squares = squared(program, plan.input.node, rank);
+    let mean_square = mean_of(program, &plan, squares);
+    let epsilon = attr_float(node, "epsilon").unwrap_or(DEFAULT_EPSILON);
+    let stabilized = pointwise_constant(program, ScalarOp::Add, mean_square, epsilon, kept_rank);
+    let rms = pointwise(program, ScalarOp::SquareRoot, stabilized, kept_rank);
+    let normalized = read_kept(program, &plan, ScalarOp::Divide, plan.input.node, rms);
+    let result = apply_parameter(
+        program,
+        node,
+        ScalarOp::Multiply,
+        normalized,
+        &scale,
+        &plan.input.shape,
+    )?;
+    bind_output(values, node, 0, result, plan.input.shape);
     Ok(())
 }
