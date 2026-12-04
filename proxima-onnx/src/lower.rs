@@ -1345,7 +1345,6 @@ fn flat_axis(
     index: usize,
     source: (&[u64], usize),
 ) -> Option<(u16, AxisIndex)> {
-    let (real_shape, split) = source;
     let real = match &value.view {
         Some(view) => view[index]?,
         None => index as u16,
@@ -1354,12 +1353,17 @@ fn flat_axis(
     if value.shape[index] == 1 && out_shape[out_axis] != 1 {
         return Some((real, AxisIndex::default()));
     }
+    Some((real, merged_group_index(out_axis, source)))
+}
+
+fn merged_group_index(out_axis: usize, source: (&[u64], usize)) -> AxisIndex {
+    let (real_shape, split) = source;
     let group = if out_axis == 0 {
         0..split
     } else {
         split..real_shape.len()
     };
-    Some((real, group_axis_index(real_shape, group)))
+    group_axis_index(real_shape, group)
 }
 
 fn flat_operand_pattern(
@@ -1403,6 +1407,21 @@ fn require_flat_shape(
     Err(extra::reject(node, reason))
 }
 
+fn flat_out_shape(
+    node: &NodeProto<'_>,
+    operands: &[&Value],
+    flattened: &Value,
+) -> Result<Vec<u64>, LowerError> {
+    let shaped: Vec<&Value> = operands
+        .iter()
+        .copied()
+        .filter(|value| !value.shape.is_empty())
+        .collect();
+    let out_shape = joined_shape(node, &shaped)?;
+    require_flat_shape(node, &out_shape, flattened)?;
+    Ok(out_shape)
+}
+
 fn flattened_read(
     node: &NodeProto<'_>,
     operands: &[&Value],
@@ -1410,13 +1429,7 @@ fn flattened_read(
     source: (&[u64], usize),
 ) -> Result<PhysicalRead, LowerError> {
     require_same_source(node, operands, flattened)?;
-    let shaped: Vec<&Value> = operands
-        .iter()
-        .copied()
-        .filter(|v| !v.shape.is_empty())
-        .collect();
-    let out_shape = joined_shape(node, &shaped)?;
-    require_flat_shape(node, &out_shape, flattened)?;
+    let out_shape = flat_out_shape(node, operands, flattened)?;
     let patterns = operands
         .iter()
         .map(|value| flat_operand_pattern(value, &out_shape, flattened, source))
@@ -2560,13 +2573,7 @@ fn transpose_flattened(
     perm: &[u16],
 ) -> Result<(), LowerError> {
     let (real_shape, split) = input.flatten_source.clone().unwrap_or_default();
-    if perm != [1, 0] {
-        let reason = format!(
-            "perm {perm:?} of a flattened operand of shape {:?} (real shape {real_shape:?}) has no affine read",
-            input.shape
-        );
-        return Err(extra::reject(node, reason));
-    }
+    require_swap_perm(node, input, perm, &real_shape)?;
     let (swapped, inverse) = swapped_groups(&real_shape, split);
     let dtype = dtype_or_error(program, input.node, node)?;
     let read = IndexMap::Affine(projection(real_shape.len() as u16, &inverse));
@@ -2574,17 +2581,38 @@ fn transpose_flattened(
     let id = build_elementwise_dtype(program, dtype, ScalarOp::Identity, operands);
     let shape = alloc::vec![input.shape[1], input.shape[0]];
     let flatten_source = Some((swapped, real_shape.len() - split));
-    extra::bind_value(
-        values,
-        node,
-        Value {
-            node: id,
-            shape,
-            view: None,
-            flatten_source,
-        },
-    );
+    let value = swapped_value(id, shape, flatten_source);
+    extra::bind_value(values, node, value);
     Ok(())
+}
+
+fn swapped_value(
+    node: NodeId,
+    shape: Vec<u64>,
+    flatten_source: Option<(Vec<u64>, usize)>,
+) -> Value {
+    Value {
+        node,
+        shape,
+        view: None,
+        flatten_source,
+    }
+}
+
+fn require_swap_perm(
+    node: &NodeProto<'_>,
+    input: &Value,
+    perm: &[u16],
+    real_shape: &[u64],
+) -> Result<(), LowerError> {
+    if perm == [1, 0] {
+        return Ok(());
+    }
+    let reason = format!(
+        "perm {perm:?} of a flattened operand of shape {:?} (real shape {real_shape:?}) has no affine read",
+        input.shape
+    );
+    Err(extra::reject(node, reason))
 }
 
 /// `Transpose(perm)`: a permuted [`IndexMap`] over an
@@ -4361,12 +4389,20 @@ fn reshape_target(
     let total: i64 = input.shape.iter().product::<u64>() as i64;
     infer_negative_entry(node, &mut target, total)?;
     let out_shape: Vec<u64> = target.iter().map(|&value| value as u64).collect();
-    if out_shape.iter().product::<u64>() as i64 != total {
-        let reason =
-            format!("Reshape target element count does not match source ({total} elements)");
-        return Err(extra::reject(node, reason));
-    }
+    require_element_count(node, &out_shape, total)?;
     Ok(out_shape)
+}
+
+fn require_element_count(
+    node: &NodeProto<'_>,
+    out_shape: &[u64],
+    total: i64,
+) -> Result<(), LowerError> {
+    if out_shape.iter().product::<u64>() as i64 == total {
+        return Ok(());
+    }
+    let reason = format!("Reshape target element count does not match source ({total} elements)");
+    Err(extra::reject(node, reason))
 }
 
 /// A real-axis merge has no affine read to materialize with, so it is
@@ -4379,18 +4415,30 @@ fn reshape_value(
     composed: Option<Vec<Option<u16>>>,
 ) -> Result<Value, LowerError> {
     if input.view.is_some() {
-        let flatten_source = None;
-        return Ok(Value {
-            node: input.node,
-            shape: out_shape,
-            view: composed,
-            flatten_source,
-        });
+        return Ok(viewed_value(&input, out_shape, composed));
     }
     if input.shape == out_shape {
         return Ok(plain_value(input.node, out_shape));
     }
-    if let Some(split) = materialize_reshape_split(program, &input, &out_shape) {
+    reshape_split_or_merged(program, node, &input, out_shape)
+}
+
+fn viewed_value(input: &Value, out_shape: Vec<u64>, composed: Option<Vec<Option<u16>>>) -> Value {
+    Value {
+        node: input.node,
+        shape: out_shape,
+        view: composed,
+        flatten_source: None,
+    }
+}
+
+fn reshape_split_or_merged(
+    program: &mut Vec<Op>,
+    node: &NodeProto<'_>,
+    input: &Value,
+    out_shape: Vec<u64>,
+) -> Result<Value, LowerError> {
+    if let Some(split) = materialize_reshape_split(program, input, &out_shape) {
         return Ok(split);
     }
     let Some(flatten_source) = reshape_merge_boundary(&input.shape, &out_shape) else {
@@ -4563,17 +4611,26 @@ fn lower_flatten(
     let trailing: u64 = input.shape[split..].iter().product();
     let out_shape = alloc::vec![leading, trailing];
     let (input, view) = reshape_source(program, node, input, &out_shape)?;
+    let value = flatten_value(input, out_shape, view, split);
+    extra::bind_value(values, node, value);
+    Ok(())
+}
+
+fn flatten_value(
+    input: Value,
+    out_shape: Vec<u64>,
+    view: Option<Vec<Option<u16>>>,
+    split: usize,
+) -> Value {
     // merging real non-1 axes has no view: the consumer reads them at the real rank
     let merged = input.view.is_none() && input.shape != out_shape;
     let flatten_source = merged.then(|| (input.shape.clone(), split));
-    let value = Value {
+    Value {
         node: input.node,
         shape: out_shape,
         view,
         flatten_source,
-    };
-    extra::bind_value(values, node, value);
-    Ok(())
+    }
 }
 
 /// `Concat(inputs..., axis)`: folded pairwise (`concat(a, b, c) =
