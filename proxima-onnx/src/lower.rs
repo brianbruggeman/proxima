@@ -1314,7 +1314,18 @@ type MergedLayout = (Vec<u64>, Vec<usize>, Vec<u16>);
 
 fn merged_source(value: &Value) -> Option<MergedSource<'_>> {
     let (real_shape, groups) = value.flatten_source.as_ref()?;
-    Some((real_shape.as_slice(), groups.as_slice()))
+    let real_shape = real_shape.as_slice();
+    let groups = groups.as_slice();
+    Some((real_shape, groups))
+}
+
+fn require_merged<'a>(
+    node: &NodeProto<'_>,
+    value: &'a Value,
+    action: &str,
+) -> Result<MergedSource<'a>, LowerError> {
+    merged_source(value)
+        .ok_or_else(|| extra::reject(node, format!("{action} of an unmerged value")))
 }
 
 fn first_flattened<'a>(shaped: &[&'a Value]) -> Option<(&'a Value, MergedSource<'a>)> {
@@ -1325,7 +1336,8 @@ fn first_flattened<'a>(shaped: &[&'a Value]) -> Option<(&'a Value, MergedSource<
 
 fn group_range(groups: &[usize], axis: usize) -> core::ops::Range<usize> {
     let start: usize = groups[..axis].iter().sum();
-    start..start + groups[axis]
+    let end = start + groups[axis];
+    start..end
 }
 
 fn require_same_source(
@@ -1370,12 +1382,9 @@ fn flat_axis(
     if value.shape[index] == 1 && out_shape[out_axis] != 1 {
         return Some((real, AxisIndex::default()));
     }
-    Some((real, merged_group_index(out_axis, source)))
-}
-
-fn merged_group_index(out_axis: usize, source: MergedSource<'_>) -> AxisIndex {
     let (real_shape, groups) = source;
-    group_axis_index(real_shape, group_range(groups, out_axis))
+    let group = group_range(groups, out_axis);
+    Some((real, group_axis_index(real_shape, group)))
 }
 
 fn flat_operand_pattern(
@@ -1653,8 +1662,7 @@ fn materialize_merged(
     node: &NodeProto<'_>,
     value: &Value,
 ) -> Result<Value, LowerError> {
-    let (real_shape, groups) = merged_source(value)
-        .ok_or_else(|| extra::reject(node, "materialize of an unmerged value".to_string()))?;
+    let (real_shape, groups) = require_merged(node, value, "materialize")?;
     let current = merge_all_runs(program, node, value.node, real_shape, groups)?;
     let merged = plain_value(current, value.shape.clone());
     if !groups.contains(&0) {
@@ -1964,7 +1972,7 @@ fn lower_matmul(
     let (lhs_pattern, rhs_pattern) = groups.patterns((lhs_batch, rhs_batch), &out_batch);
     let iter_rank = lhs_pattern.iter_rank;
     let product = multiply_patterns(program, (lhs.node, lhs_pattern), (rhs.node, rhs_pattern));
-    let out_map = projection(iter_rank, &groups.kept_axes(out_batch.len()));
+    let out_map = groups.output_map(iter_rank, out_batch.len());
     let reduced = sum_product(program, product, iter_rank, out_map);
     extra::bind_value(values, node, groups.output(reduced, &out_batch));
     Ok(())
@@ -2102,9 +2110,10 @@ impl ContractGroups {
         )
     }
 
-    fn kept_axes(&self, batch_rank: usize) -> Vec<u16> {
+    fn output_map(&self, iter_rank: u16, batch_rank: usize) -> IndexPattern {
         let [m_axes, _, n_axes] = self.sub_axes(batch_rank);
-        (0..batch_rank as u16).chain(m_axes).chain(n_axes).collect()
+        let kept: Vec<u16> = (0..batch_rank as u16).chain(m_axes).chain(n_axes).collect();
+        projection(iter_rank, &kept)
     }
 
     fn output(&self, node: NodeId, out_batch: &[u64]) -> Value {
@@ -2862,13 +2871,15 @@ fn permute_merged(
     input: &Value,
     perm: &[u16],
 ) -> Result<Value, LowerError> {
-    let (real_shape, groups) = merged_source(input)
-        .ok_or_else(|| extra::reject(node, "transpose of an unmerged value".to_string()))?;
+    let (real_shape, groups) = require_merged(node, input, "transpose")?;
     let (permuted, runs, inverse) = permuted_groups(real_shape, groups, perm);
     let id = copy_permuted(program, node, input.node, real_shape.len(), &inverse)?;
     Ok(Value {
         node: id,
-        shape: permuted_shape(&input.shape, perm),
+        shape: perm
+            .iter()
+            .map(|&axis| input.shape[axis as usize])
+            .collect(),
         view: None,
         flatten_source: Some((permuted, runs)),
     })
@@ -2890,10 +2901,6 @@ fn copy_permuted(
         ScalarOp::Identity,
         operands,
     ))
-}
-
-fn permuted_shape(shape: &[u64], perm: &[u16]) -> Vec<u64> {
-    perm.iter().map(|&axis| shape[axis as usize]).collect()
 }
 
 fn require_perm(node: &NodeProto<'_>, input: &Value, perm: &[u16]) -> Result<(), LowerError> {
