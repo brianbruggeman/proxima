@@ -3908,8 +3908,8 @@ fn pow_exponent(fold: &FoldState, node: &NodeProto<'_>) -> Result<ConstantLitera
     })
 }
 
-/// `base^count`; a zero count is [`broadcast_materialize`] of a scalar one
-/// over the physical extents, any other count is [`extra::integer_power`].
+/// `base^count`; a zero count is [`ones_of_shape`] over the physical extents
+/// in the base's dtype, any other count is [`extra::integer_power`].
 fn pow_by_count(
     program: &mut Vec<Op>,
     node: &NodeProto<'_>,
@@ -3918,8 +3918,8 @@ fn pow_by_count(
     count: u32,
 ) -> Result<NodeId, LowerError> {
     if count == 0 {
-        let one = plain_value(constant_scalar(program, 1.0), Vec::new());
-        return broadcast_materialize(program, node, &one, &read.extents);
+        let dtype = dtype_or_error(program, base, node)?;
+        return Ok(ones_of_shape(program, dtype, &read.extents));
     }
     Ok(extra::integer_power(
         program,

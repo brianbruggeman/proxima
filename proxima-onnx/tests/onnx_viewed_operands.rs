@@ -12,7 +12,7 @@ use proxima_onnx::messages::{
     TensorShapeProto, TypeProto, TypeProtoTensor, TypeValue, ValueInfoProto,
 };
 use proxima_tensor::cpu::evaluate_named;
-use proxima_tensor::op::ConstantLiteral;
+use proxima_tensor::op::{ConstantLiteral, Op};
 
 #[macro_use]
 #[path = "support/compare.rs"]
@@ -877,5 +877,45 @@ fn convolution_2d_with_a_viewed_bias_adds_the_bias() -> TestResult {
         [4.0, 6.0, 8.0, 8.0, 14.0, 20.0],
         &[1, 1, 2, 3]
     );
+    Ok(())
+}
+
+/// Pow(x, 0) is a tensor of ones whatever x holds, and it keeps x's dtype: an
+/// int64 initializer lowers to the INT32 the lowering gives that element type,
+/// not the FLOAT32 a bare scalar one would carry.
+#[test]
+fn pow_with_exponent_zero_keeps_the_integer_dtype_of_its_base() -> TestResult {
+    let graph = GraphProto {
+        node: vec![
+            scalar_constant("e", 0.0),
+            node("Pow", &["x", "e"], "y", vec![]),
+        ],
+        name: "pow_zero_dtype",
+        initializer: vec![int64_tensor("x", &[1, 2, 3])],
+        output: vec![ValueInfoProto {
+            name: "y",
+            ..ValueInfoProto::default()
+        }],
+        ..GraphProto::default()
+    };
+
+    let lowered = lower_graph(&graph)?;
+
+    let output = lowered.graph_outputs[0].1;
+    let input = lowered
+        .program
+        .iter()
+        .find(|op| matches!(op, Op::Input { .. }))
+        .map(Op::dtype);
+    let exponent = lowered
+        .program
+        .iter()
+        .find(|op| matches!(op, Op::Constant { .. }))
+        .map(Op::dtype);
+    assert_ne!(
+        input, exponent,
+        "the exponent must not share the base's dtype"
+    );
+    assert_eq!(Some(lowered.program[output.0 as usize].dtype()), input);
     Ok(())
 }
