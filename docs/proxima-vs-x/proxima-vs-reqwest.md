@@ -266,7 +266,7 @@ so the h3 parity arm is a proxy for reqwest's transport, not a reqwest run.
 | target | command | required-features |
 |---|---|---|
 | `bench_h1_client_compare` | `cargo bench -p proxima-http --bench bench_h1_client_compare --features http1,http1-stream-client` | `proxima-http/Cargo.toml:266` |
-| `bench_ws_upstream` | `cargo bench --bench bench_ws_upstream --features websocket-upstream` | `./Cargo.toml:1188` |
+| `bench_ws_upstream` | `cargo bench --bench bench_ws_upstream --features websocket-upstream,tokio` | `./Cargo.toml:1188` |
 | `bench_h3_upstream` | `cargo bench --bench bench_h3_upstream --features h3-upstream` | `./Cargo.toml:1195` |
 
 ## Gaps

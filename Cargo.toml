@@ -1185,7 +1185,7 @@ required-features = ["runtime-prime-inbox-alloc", "runtime-tokio"]
 [[bench]]
 name = "bench_ws_upstream"
 harness = false
-required-features = ["websocket-upstream"]
+required-features = ["websocket-upstream", "tokio"]
 
 
 
@@ -2168,52 +2168,52 @@ required-features = ["vm", "http1-native"]
 [[bench]]
 name = "bench_sync_compat"
 harness = false
-required-features = ["sync-wrappers"]
+required-features = ["sync-wrappers", "tokio"]
 
 [[bench]]
 name = "bench_sync_tail"
 harness = false
-required-features = ["sync-wrappers"]
+required-features = ["sync-wrappers", "tokio"]
 
 [[bench]]
 name = "bench_sync_e2e"
 harness = false
-required-features = ["sync-wrappers"]
+required-features = ["sync-wrappers", "tokio"]
 
 [[bench]]
 name = "bench_sync_time"
 harness = false
-required-features = ["sync-wrappers"]
+required-features = ["sync-wrappers", "tokio"]
 
 [[bench]]
 name = "bench_sync_reexports"
 harness = false
-required-features = ["sync-wrappers"]
+required-features = ["sync-wrappers", "tokio"]
 
 [[bench]]
 name = "bench_sync_mutex_parity"
 harness = false
-required-features = ["sync-wrappers"]
+required-features = ["sync-wrappers", "tokio"]
 
 [[bench]]
 name = "bench_sync_semaphore_parity"
 harness = false
-required-features = ["sync-wrappers"]
+required-features = ["sync-wrappers", "tokio"]
 
 [[bench]]
 name = "bench_sync_once_cell_parity"
 harness = false
-required-features = ["sync-wrappers"]
+required-features = ["sync-wrappers", "tokio"]
 
 [[bench]]
 name = "bench_time_instant_parity"
 harness = false
-required-features = ["sync-wrappers"]
+required-features = ["sync-wrappers", "tokio"]
 
 [[bench]]
 name = "bench_time_interval_parity"
 harness = false
-required-features = ["sync-wrappers"]
+required-features = ["sync-wrappers", "tokio"]
 
 [[bench]]
 name = "bench_task_join_set_parity"

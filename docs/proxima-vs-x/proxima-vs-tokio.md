@@ -268,7 +268,7 @@ let fut = futures_timer::Delay::new(Duration::from_micros(sleep_us));
 let outcome = proxima::time::timeout(TIMEOUT_DURATION, fut).await;
 ```
 
-Source: `outcome` (`benches/bench_time_instant_parity.rs:100-101`). Run: `cargo bench --bench bench_time_instant_parity --features sync-wrappers` (`./Cargo.toml:2209-2211`). The same bench's tokio arm is `tokio::time::timeout(TIMEOUT_DURATION, fut)` over `tokio::time::sleep`.
+Source: `outcome` (`benches/bench_time_instant_parity.rs:100-101`). Run: `cargo bench --bench bench_time_instant_parity --features sync-wrappers,tokio` (`./Cargo.toml:2209-2211`). The same bench's tokio arm is `tokio::time::timeout(TIMEOUT_DURATION, fut)` over `tokio::time::sleep`.
 
 ```rust
 sleep(Duration::from_millis(20)).await;
@@ -283,7 +283,7 @@ for _ in 0..MAINTENANCE_TICKS {
     interval.next().await;
 ```
 
-Source: `interval` (`benches/bench_time_interval_parity.rs:94-98`). Run: `cargo bench --bench bench_time_interval_parity --features sync-wrappers` (`./Cargo.toml:2214-2216`).
+Source: `interval` (`benches/bench_time_interval_parity.rs:94-98`). Run: `cargo bench --bench bench_time_interval_parity --features sync-wrappers,tokio` (`./Cargo.toml:2214-2216`).
 
 What proxima adds or lacks for this job:
 
@@ -517,11 +517,11 @@ No wrapper exists for the rest, so each is a plain `cargo bench` line with the `
 | Compat cost, `bench_compat_libraries` rows without the wrapper | `cargo bench --bench bench_compat_libraries --features runtime-tokio,runtime-prime-executor,runtime-prime-inbox-alloc,runtime-prime-reactor,runtime-prime-bgpool,prime-tokio-compat,http2,tcp,http1` (`./Cargo.toml:1266-1268`) |
 | `serve` | `cargo bench --bench bench_serve_prime_vs_tokio --features runtime-prime-executor,runtime-prime-inbox-alloc,runtime-prime-reactor,runtime-prime-bgpool,http1,tokio` (`./Cargo.toml:2226-2228`) |
 | `bg_pool_*` (blocking offload) | `cargo bench --bench bench_background_pool --features runtime-prime-bgpool-rayon,rayon,runtime-tokio` (`./Cargo.toml:1227-1229`) |
-| `mutex_parity_*` | `cargo bench --bench bench_sync_mutex_parity --features sync-wrappers` (`./Cargo.toml:2194-2196`) |
-| `semaphore_bounded_concurrency` | `cargo bench --bench bench_sync_semaphore_parity --features sync-wrappers` (`./Cargo.toml:2199-2201`) |
-| `once_cell_parity_*` | `cargo bench --bench bench_sync_once_cell_parity --features sync-wrappers` (`./Cargo.toml:2204-2206`) |
-| `time_parity_*` | `cargo bench --bench bench_time_instant_parity --features sync-wrappers` (`./Cargo.toml:2209-2211`) |
-| `interval_*` | `cargo bench --bench bench_time_interval_parity --features sync-wrappers` (`./Cargo.toml:2214-2216`) |
+| `mutex_parity_*` | `cargo bench --bench bench_sync_mutex_parity --features sync-wrappers,tokio` (`./Cargo.toml:2194-2196`) |
+| `semaphore_bounded_concurrency` | `cargo bench --bench bench_sync_semaphore_parity --features sync-wrappers,tokio` (`./Cargo.toml:2199-2201`) |
+| `once_cell_parity_*` | `cargo bench --bench bench_sync_once_cell_parity --features sync-wrappers,tokio` (`./Cargo.toml:2204-2206`) |
+| `time_parity_*` | `cargo bench --bench bench_time_instant_parity --features sync-wrappers,tokio` (`./Cargo.toml:2209-2211`) |
+| `interval_*` | `cargo bench --bench bench_time_interval_parity --features sync-wrappers,tokio` (`./Cargo.toml:2214-2216`) |
 | `task_join_set_*` | `cargo bench --bench bench_task_join_set_parity --features tokio` (`./Cargo.toml:2219-2221`) |
 
 ## Gaps

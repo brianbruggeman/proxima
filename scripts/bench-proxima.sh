@@ -177,7 +177,7 @@ run_bench "state-protocols" "$PROTOCOLS_PKG" bench_mqtt "mqtt"
 run_bench "state-protocols" "$PROTOCOLS_PKG" bench_amqp "amqp"
 run_bench "state-protocols" "$PROTOCOLS_PKG" bench_kafka "kafka"
 run_bench "state-protocols" "$PROTOCOLS_PKG" bench_grpc_framing "grpc_framing"
-run_bench "state-protocols" "$ROOT_PKG" bench_ws_upstream "websocket-upstream"
+run_bench "state-protocols" "$ROOT_PKG" bench_ws_upstream "websocket-upstream,tokio"
 run_bench "state-protocols" "$ROOT_PKG" bench_h3_upstream "h3-upstream"
 
 # ── scheduling ───────────────────────────────────────────────────────────────
