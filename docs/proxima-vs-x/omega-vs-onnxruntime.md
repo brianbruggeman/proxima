@@ -68,15 +68,15 @@ The Measured table below holds the same two loops as its ms-per-sentence rows.
 
 ### Choose threads and execution mode
 
-onnxruntime: set options before creating the session. This is how the arm pins one thread and sequential execution.
+onnxruntime: set options before creating the session. This is how the arm sets the intra-op thread count, one inter-op thread and sequential execution.
 
 ```rust
-check(api, "SetIntraOpNumThreads", set_intra(this.options, 1))?;
+check(api, "SetIntraOpNumThreads", set_intra(this.options, intra_threads))?;
 check(api, "SetInterOpNumThreads", set_inter(this.options, 1))?;
 check(api, "SetSessionExecutionMode", set_mode(this.options, ExecutionMode_ORT_SEQUENTIAL))?;
 ```
 
-Source: `SetIntraOpNumThreads` (`tools/ort-arm/src/session.rs:112-114`).
+Source: `SetIntraOpNumThreads` (`tools/ort-arm/src/session.rs:121`). The count comes from `BGE_ORT_THREADS` (`tools/ort-arm/src/bin/bge_ort.rs:20`), parsed at `:47`; it defaults to 1.
 
 proxima: the engine and driver are data in a `RuntimeConfig`, not calls.
 
@@ -90,9 +90,9 @@ Source: `engine` (`omega/examples/omega_hello_tensor.toml:1-2`), loaded by `Runt
 What proxima adds or lacks for this job:
 
 - Adds: moving from CPU to a GPU driver is a config edit (`omega/README.md:10`).
-- Not checked: thread-count control. The two lines above are the whole example config and set no thread count; whether `RuntimeConfig` has such a field was not read for this page.
+- Lacks: a thread count for f32 graphs. The example config sets only `engine` and `gpu_driver`. The CPU evaluator's worker count is `matmul_worker_count` (`proxima-tensor/src/cpu/gemm_q8k.rs:126-143`). It reads `PROXIMA_MATMUL_WORKERS` and otherwise uses the performance-core count. An f32 graph evaluated with `evaluate_named_with_arena` never reaches it: that function hands an empty packed-weight map to `run_resolved_nodes_in_arena` (`proxima-tensor/src/cpu/arena.rs:1137`), and no matmul session is entered without packed (quantized) weights (`:1342-1345`). Without a session, the elementwise kernel returns to its one-thread path before it asks for a worker count: `run_elementwise_dispatch_planned` (`proxima-tensor/src/cpu/elementwise_matmul.rs:56-65`).
 
-Microbench: none in the tree yet. A bench must time one BGE-small sentence embed at a stated thread count through proxima's CPU evaluator and through onnxruntime with `SetIntraOpNumThreads` set to the same count, same sentence, f32. The onnxruntime side is fixed at one thread (`SetIntraOpNumThreads`, `tools/ort-arm/src/session.rs:112`); the proxima side has no thread-count setting that the page has checked.
+Microbench: none in the tree yet. A bench must time one BGE-small sentence embed at a stated thread count through proxima's CPU evaluator and through onnxruntime with `SetIntraOpNumThreads` set to the same count, same sentence, f32. The onnxruntime side takes its count from `BGE_ORT_THREADS` (`tools/ort-arm/src/bin/bge_ort.rs:20`). The proxima side has no f32 thread count (see above), so a 1, 2, 4 and 8 thread sweep varies onnxruntime only, and proxima stays on one thread. Timed values: rerun pending, because the Mac sweep has not run yet.
 
 ## Measured
 
