@@ -2,9 +2,7 @@
 
 Counterpart of the `h2` crate: proxima's native HTTP/2 stack, a sans-IO frame
 codec, stream/connection state machine and HPACK in `proxima-protocols`,
-driven by an IO adapter in `proxima-http`. This page holds no recorded number:
-every Measured cell is `rerun pending` until the commands under Run it are run
-at a known commit.
+driven by an IO adapter in `proxima-http`. The Measured table is filled from the linux run of commit 930bb0fcb18 (i7-9700K 8 cores, Linux 7.3.5-zen1, 2026-12-03 to 2026-12-04).
 
 ## Use it
 
@@ -240,8 +238,8 @@ frame benches call the h2 crate's `frame` module
 
 ## Measured
 
-No number on this page comes from an old run. Every cell is `rerun pending`
-until the commands under Run it are run at a known commit; the row then carries
+No number on this page comes from an old run. Every cell is filled from the linux run.
+The commands under Run it produced them; each row carries
 the date, machine, commit and run count of that run. Ratio is proxima over
 incumbent. Lower is better in every time and bytes row. Each arm cite is the
 `file:line` of the proxima arm and the incumbent arm.
@@ -254,22 +252,22 @@ crate client driving both.
 
 | arm (proxima / incumbent) | proxima | incumbent | ratio | better | date | machine | commit | runs |
 |---|---|---|---|---|---|---|---|---|
-| frame header parse (`h2_native_vs_h2_crate.rs:47` / `:54`) | rerun pending | rerun pending | rerun pending | lower | rerun pending | rerun pending | rerun pending | rerun pending |
-| frame header encode (`benches/http/h2_native_vs_h2_crate.rs:83` / `:92`) | rerun pending | rerun pending | rerun pending | lower | rerun pending | rerun pending | rerun pending | rerun pending |
-| DATA parse, per payload size (`benches/http/h2_native_vs_h2_crate.rs:121` / `:139`) | rerun pending | rerun pending | rerun pending | lower | rerun pending | rerun pending | rerun pending | rerun pending |
-| PING parse (`benches/http/h2_native_vs_h2_crate.rs:169` / `:184`) | rerun pending | rerun pending | rerun pending | lower | rerun pending | rerun pending | rerun pending | rerun pending |
-| SETTINGS parse, per entry count (`benches/http/h2_native_vs_h2_crate.rs:228` / `:243`) | rerun pending | rerun pending | rerun pending | lower | rerun pending | rerun pending | rerun pending | rerun pending |
-| DATA encode, contiguous and vectored vs `h2_crate_head_only`: `proxima_native_contiguous` (`benches/http/h2_native_vs_h2_crate.rs:269`), `proxima_native_vectored` (`:286`) / `h2_crate_head_only` (`:313`; the h2 arm encodes the header only) | rerun pending | rerun pending | rerun pending | lower | rerun pending | rerun pending | rerun pending | rerun pending |
-| SETTINGS encode (`benches/http/h2_native_vs_h2_crate.rs:344` / `:369`) | rerun pending | rerun pending | rerun pending | lower | rerun pending | rerun pending | rerun pending | rerun pending |
-| e2e `best_case_get_minimal`: `proxima_native` (`benches/http/h2_native_vs_h2_crate_e2e.rs:281`) / `h2_crate` (`:272`) | rerun pending | rerun pending | rerun pending | lower | rerun pending | rerun pending | rerun pending | rerun pending |
-| e2e `balanced_browser_get`: `proxima_native` (`benches/http/h2_native_vs_h2_crate_e2e.rs:309`) / `h2_crate` (`:300`) | rerun pending | rerun pending | rerun pending | lower | rerun pending | rerun pending | rerun pending | rerun pending |
-| e2e `worst_case_post_echo_32kib`: `proxima_native` (`benches/http/h2_native_vs_h2_crate_e2e.rs:341`) / `h2_crate` (`:330`) | rerun pending | rerun pending | rerun pending | lower | rerun pending | rerun pending | rerun pending | rerun pending |
-| tail p50 and p99 at concurrency 1, 10, 100 (`h2_native_vs_h2_crate_tail.rs:231` / `:230`) | rerun pending | rerun pending | rerun pending | lower | rerun pending | rerun pending | rerun pending | rerun pending |
-| alloc bytes per request (`h2_native_vs_h2_crate_alloc.rs:275` / `:274`) | rerun pending | rerun pending | rerun pending | lower | rerun pending | rerun pending | rerun pending | rerun pending |
-| alloc allocations per request (`benches/http/h2_native_vs_h2_crate_alloc.rs:275` / `:274`) | rerun pending | rerun pending | rerun pending | lower | rerun pending | rerun pending | rerun pending | rerun pending |
-| HPACK Huffman encode, per payload (`proxima-protocols/benches/hpack_huffman.rs:56` / `:69`) | rerun pending | rerun pending | rerun pending | lower | rerun pending | rerun pending | rerun pending | rerun pending |
-| HPACK Huffman decode, per payload (`hpack_huffman.rs:97` / `:109`) | rerun pending | rerun pending | rerun pending | lower | rerun pending | rerun pending | rerun pending | rerun pending |
-| `h2_native_frame` parse and encode, proxima only (`benches/http/h2_native_frame.rs:50,56,80,117,148,190`) | rerun pending | no arm | n/a | lower | rerun pending | rerun pending | rerun pending | rerun pending |
+| frame header parse (`h2_native_vs_h2_crate.rs:47` / `:54`) | 1.65 ns | 1.09 ns | 1.51 | lower | 2026-12-03 | i7-9700K 8 cores, Linux 7.3.5-zen1 | 930bb0fcb18 | 100 criterion samples |
+| frame header encode (`benches/http/h2_native_vs_h2_crate.rs:83` / `:92`) | 2.69 ns | 2.49 ns | 1.08 | lower | 2026-12-03 | i7-9700K 8 cores, Linux 7.3.5-zen1 | 930bb0fcb18 | 100 criterion samples |
+| DATA parse, per payload size (`benches/http/h2_native_vs_h2_crate.rs:121` / `:139`) | 64b 25.8 ns; 4kib 25.8 ns; 64kib 25.8 ns | 64b 11.2 ns; 4kib 11.2 ns; 64kib 11.2 ns | 64b 2.31; 4kib 2.31; 64kib 2.31 | lower | 2026-12-03 | i7-9700K 8 cores, Linux 7.3.5-zen1 | 930bb0fcb18 | 100 criterion samples |
+| PING parse (`benches/http/h2_native_vs_h2_crate.rs:169` / `:184`) | 8.21 ns | 2.17 ns | 3.78 | lower | 2026-12-03 | i7-9700K 8 cores, Linux 7.3.5-zen1 | 930bb0fcb18 | 100 criterion samples |
+| SETTINGS parse, per entry count (`benches/http/h2_native_vs_h2_crate.rs:228` / `:243`) | 1_entries 14 ns; 6_entries 17.1 ns; 16_entries 98.2 ns | 1_entries 7.03 ns; 6_entries 21.9 ns; 16_entries 40.8 ns | 1_entries 1.99; 6_entries 0.78; 16_entries 2.41 | lower | 2026-12-03 | i7-9700K 8 cores, Linux 7.3.5-zen1 | 930bb0fcb18 | 100 criterion samples |
+| DATA encode, contiguous and vectored vs `h2_crate_head_only`: `proxima_native_contiguous` (`benches/http/h2_native_vs_h2_crate.rs:269`), `proxima_native_vectored` (`:286`) / `h2_crate_head_only` (`:313`; the h2 arm encodes the header only) | contiguous_64b 5.63 ns; contiguous_4kib 36.3 ns; contiguous_64kib 1.221 µs; vectored_64b 35 ns; vectored_4kib 34.4 ns; vectored_64kib 34.9 ns | contiguous_64b 14.6 ns; contiguous_4kib 14.6 ns; contiguous_64kib 14.6 ns; vectored_64b 14.6 ns; vectored_4kib 14.6 ns; vectored_64kib 14.6 ns | contiguous_64b 0.39; contiguous_4kib 2.48; contiguous_64kib 83.62; vectored_64b 2.40; vectored_4kib 2.36; vectored_64kib 2.39 | lower | 2026-12-03 | i7-9700K 8 cores, Linux 7.3.5-zen1 | 930bb0fcb18 | 100 criterion samples |
+| SETTINGS encode (`benches/http/h2_native_vs_h2_crate.rs:344` / `:369`) | 10.6 ns | 17 ns | 0.62 | lower | 2026-12-03 | i7-9700K 8 cores, Linux 7.3.5-zen1 | 930bb0fcb18 | 100 criterion samples |
+| e2e `best_case_get_minimal`: `proxima_native` (`benches/http/h2_native_vs_h2_crate_e2e.rs:281`) / `h2_crate` (`:272`) | 40.53 µs | 55.52 µs | 0.73 | lower | 2026-12-03 | i7-9700K 8 cores, Linux 7.3.5-zen1 | 930bb0fcb18 | 100 criterion samples |
+| e2e `balanced_browser_get`: `proxima_native` (`benches/http/h2_native_vs_h2_crate_e2e.rs:309`) / `h2_crate` (`:300`) | 36.11 µs | 36 µs | 1.00 | lower | 2026-12-03 | i7-9700K 8 cores, Linux 7.3.5-zen1 | 930bb0fcb18 | 100 criterion samples |
+| e2e `worst_case_post_echo_32kib`: `proxima_native` (`benches/http/h2_native_vs_h2_crate_e2e.rs:341`) / `h2_crate` (`:330`) | 48.81 µs | 43.15 µs | 1.13 | lower | 2026-12-03 | i7-9700K 8 cores, Linux 7.3.5-zen1 | 930bb0fcb18 | 100 criterion samples |
+| tail p50 and p99 at concurrency 1, 10, 100 (`h2_native_vs_h2_crate_tail.rs:231` / `:230`) | c1 p50 12.18 us; c1 p99 15.81 us; c10 p50 54.91 us; c10 p99 101.31 us; c100 p50 453.89 us; c100 p99 748.54 us | c1 p50 22.78 us; c1 p99 50.69 us; c10 p50 50.75 us; c10 p99 64.89 us; c100 p50 456.45 us; c100 p99 524.80 us | c1 p50 0.53; c1 p99 0.31; c10 p50 1.08; c10 p99 1.56; c100 p50 0.99; c100 p99 1.43 | lower | 2026-12-03 | i7-9700K 8 cores, Linux 7.3.5-zen1 | 930bb0fcb18 | harness count at c1 240904 / 120305, 3 s window per concurrency |
+| alloc bytes per request (`h2_native_vs_h2_crate_alloc.rs:275` / `:274`) | 4432 | 1677 | 2.64 | lower | 2026-12-03 | i7-9700K 8 cores, Linux 7.3.5-zen1 | 930bb0fcb18 | one 3 s window |
+| alloc allocations per request (`benches/http/h2_native_vs_h2_crate_alloc.rs:275` / `:274`) | 18.0 | 15.0 | 1.20 | lower | 2026-12-03 | i7-9700K 8 cores, Linux 7.3.5-zen1 | 930bb0fcb18 | one 3 s window |
+| HPACK Huffman encode, per payload (`proxima-protocols/benches/hpack_huffman.rs:56` / `:69`) | www_example_com 33.3 ns; no_cache 17.5 ns; custom_value 25.7 ns; user_agent_chrome 244 ns; cookie_512b 962 ns; body_chunk_4kib 8.493 µs | www_example_com 25.3 ns; no_cache 13.5 ns; custom_value 19.9 ns; user_agent_chrome 184 ns; cookie_512b 727 ns; body_chunk_4kib 6.353 µs | www_example_com 1.32; no_cache 1.29; custom_value 1.29; user_agent_chrome 1.32; cookie_512b 1.32; body_chunk_4kib 1.34 | lower | 2026-12-03 | i7-9700K 8 cores, Linux 7.3.5-zen1 | 930bb0fcb18 | 100 criterion samples |
+| HPACK Huffman decode, per payload (`hpack_huffman.rs:97` / `:109`) | www_example_com 31 ns; no_cache 16.6 ns; custom_value 22.2 ns; user_agent_chrome 241 ns; cookie_512b 896 ns; body_chunk_4kib 7.657 µs | www_example_com 49.6 ns; no_cache 28.8 ns; custom_value 38.9 ns; user_agent_chrome 370 ns; cookie_512b 1.334 µs; body_chunk_4kib 12.75 µs | www_example_com 0.63; no_cache 0.58; custom_value 0.57; user_agent_chrome 0.65; cookie_512b 0.67; body_chunk_4kib 0.60 | lower | 2026-12-03 | i7-9700K 8 cores, Linux 7.3.5-zen1 | 930bb0fcb18 | 100 criterion samples |
+| `h2_native_frame` parse and encode, proxima only (`benches/http/h2_native_frame.rs:50,56,80,117,148,190`) | header/parse 623 ps; header/encode 2.7 ns; parse_data/64b 25.6 ns; parse_data/4kib 25.6 ns; parse_data/64kib 25.7 ns; parse_headers/no_priority 26 ns; parse_headers/with_priority 27 ns; parse_settings/1_entries 11.4 ns; parse_settings/6_entries 12.9 ns; parse_settings/16_entries 101 ns; parse_lifecycle/ping 8.25 ns; parse_lifecycle/rst_stream 8.16 ns; parse_lifecycle/window_update 8.16 ns; parse_lifecycle/goaway_empty_debug 10.4 ns; encode_data/64b 6.71 ns; encode_data/4kib 36 ns; encode_data/64kib 1.22 µs; encode_data_vectored/64b 34.6 ns; encode_data_vectored/4kib 34.9 ns; encode_data_vectored/64kib 34.8 ns | no arm | n/a | lower | 2026-12-03 | i7-9700K 8 cores, Linux 7.3.5-zen1 | 930bb0fcb18 | 100 criterion samples |
 
 The alloc bench also has a `hyper_http2` arm (`h2_native_vs_h2_crate_alloc.rs:276`)
 that is not an h2 crate comparison. The command for each row is under Run it.
