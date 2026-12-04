@@ -5500,6 +5500,7 @@ dependencies = [
  "minijinja",
  "minijinja-contrib",
  "proptest",
+ "proxima-build",
  "proxima-gguf",
  "proxima-primitives",
  "proxima-telemetry",

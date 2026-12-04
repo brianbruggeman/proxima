@@ -1,10 +1,15 @@
 use alloc::vec::Vec;
 
+use crate::sized;
+
 /// Forbidden-token sentinel in the transition table.
 pub(super) const FORBIDDEN: u32 = u32::MAX;
 
-/// Bounds on [`crate::grammar::compile`]; there are no defaults here, the
-/// caller (or 840.3b's sizing) chooses them.
+/// Bounds on [`crate::grammar::compile`]. [`Limits::default`] is the build-time
+/// sizing ([`crate::sized`]: `GRAMMAR_MAX_DEPTH`, `GRAMMAR_STATE_CAP`,
+/// `GRAMMAR_TABLE_BUDGET`), set from the measured json, arithmetic, list and
+/// chess tables over a real vocabulary, so a caller who names nothing gets a
+/// depth the incumbent's own output needs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Limits {
     /// Deepest stack kept. A deeper stack is dropped, so the bound only ever
@@ -14,6 +19,16 @@ pub struct Limits {
     pub state_cap: usize,
     /// Most bytes the tables may take.
     pub table_budget: usize,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Self {
+            max_depth: sized::GRAMMAR_MAX_DEPTH,
+            state_cap: sized::GRAMMAR_STATE_CAP,
+            table_budget: sized::GRAMMAR_TABLE_BUDGET,
+        }
+    }
 }
 
 /// A dense token-level automaton: one state per canonical grammar position,
@@ -86,5 +101,23 @@ impl Automaton {
     pub fn row(&self, row: u32) -> Option<&[u64]> {
         let start = (row as usize).checked_mul(self.row_words)?;
         self.rows.get(start..start + self.row_words)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // the defaults are the sizing file's values, which are the measured json
+    // depth-12 table rounded up to the next power of two (840.md, 840.3b)
+    #[test]
+    fn default_limits_are_the_measured_json_depth_twelve_sizing() {
+        let limits = Limits::default();
+
+        assert_eq!(limits.max_depth, 12);
+        assert_eq!(limits.state_cap, 131_072);
+        assert_eq!(limits.table_budget, 268_435_456);
+        assert!(limits.state_cap > 100_686, "json at depth 12 interns 100686 states");
+        assert!(limits.table_budget > 192_163_248, "json at depth 12 takes 192163248 bytes");
     }
 }

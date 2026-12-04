@@ -77,3 +77,6 @@ proxima-test = { workspace = true, features = ["alloc-count"] }
 serde = { workspace = true, features = ["derive"] }
 proxima-gguf = { workspace = true, features = ["test-support"] }
 tempfile.workspace = true
+
+[build-dependencies]
+proxima-build.workspace = true
