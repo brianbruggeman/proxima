@@ -171,17 +171,18 @@ The parity row's producer is `torch_jobs.rs:695-700` (20 steps, same ordered bat
 
 ## Run it
 
-Both arms are CPU-only on a host-local MNIST idx directory, with no GPU and no model checkpoint, so they do not go through `scripts/guard-run.sh`.
+Both arms are CPU-only on a host-local MNIST idx directory, with no GPU and no model checkpoint, so the torch arm goes through `scripts/guard-run.sh SECONDS --` like the other pages' timed runs.
 
 The PyTorch arm needs libtorch 2.15.0 (`tch` is pinned to `=0.27.0`, `tools/torch-arm/Cargo.toml:27`). The `download-libtorch` feature cannot serve this host, so fetch the archive yourself (`torch_jobs.rs:10-19`): `libtorch-macos-arm64-2.15.0.zip` from `download.pytorch.org` (`https://download.pytorch.org/libtorch/cpu/libtorch-macos-arm64-2.15.0.zip`), sha256 `9fb883c4defb251733a068c6776bc9937e5a20543ed9d5d9c88a395c287a6b70`; unpacked, `lib/libtorch_cpu.dylib` has sha256 `a4ef88210d1fc82ffcd24f4c33d2bbdb78fd4082ebcaedbd22b7d925cf19ba01` (`torch_jobs.rs:16-19`).
 
 ```
 cd <repo root>
-LIBTORCH=<libtorch> DYLD_LIBRARY_PATH=<libtorch>/lib PROXIMA_MNIST_DIR=<mnist dir> \
-  cargo bench --manifest-path tools/torch-arm/Cargo.toml --bench torch_jobs -- --save-baseline torch-jobs
+LIBTORCH=<libtorch> PROXIMA_MNIST_DIR=<mnist dir> \
+  scripts/guard-run.sh 1500 -- cargo bench --manifest-path tools/torch-arm/Cargo.toml --bench torch_jobs -- --save-baseline torch-jobs
 cargo bench -p proxima-autograd --bench train_step_lane --features train-step-bench -- --save-baseline train-step-lane
 ```
 
+- The rpath to libtorch comes from `LIBTORCH` at build time (`tools/torch-arm/build.rs:7`), so no `DYLD_LIBRARY_PATH` is needed: macOS strips it when `guard-run.sh` (a SIP-protected `sh`) launches the bench.
 - Add `-- --test` to the first command to run every id once with no timing: a correctness run that prints the parity lines. The command is the bench's own header, `torch_jobs.rs:40-41`.
 
 - `[[bench]] train_step_lane`, `required-features = ["train-step-bench"]`: `proxima-autograd/Cargo.toml:84-87`; the feature is defined at `:40`. The command is the bench's own header, `train_step_lane.rs:26`.
