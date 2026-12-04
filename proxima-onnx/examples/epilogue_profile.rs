@@ -72,7 +72,9 @@ fn load_normalized_images(path: &Path, limit: usize) -> Vec<Vec<f32>> {
 
 fn main() {
     if !Path::new(&model_path()).exists() {
-        eprintln!("epilogue_profile: skipping, no host-local mnist.onnx checkout at $PROXIMA_MNIST_ONNX (unset or missing)");
+        eprintln!(
+            "epilogue_profile: skipping, no host-local mnist.onnx checkout at $PROXIMA_MNIST_ONNX (unset or missing)"
+        );
         return;
     }
     if !test_images_path().exists() {

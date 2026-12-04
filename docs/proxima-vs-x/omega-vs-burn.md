@@ -53,7 +53,7 @@ let lowered =
     proxima_onnx::lower::lower_graph(graph).expect("lower the real mnist.onnx graph to Op");
 ```
 
-Source: `parse_complete` (`proxima-onnx/benches/mnist_f32_lane.rs:150-152`).
+Source: `parse_complete` (`proxima-onnx/benches/mnist_f32_lane.rs:154-156`).
 
 ```rust
 let evaluated =
@@ -61,7 +61,7 @@ let evaluated =
         .expect("evaluate real mnist image");
 ```
 
-Source: `evaluate_named` (`proxima-onnx/benches/mnist_f32_lane.rs:192-194`). Run: `cargo bench -p proxima-onnx --bench mnist_f32_lane --features mnist-f32-bench` (`proxima-onnx/Cargo.toml:92-95`, feature at `:23`, package `:2`). It needs `mnist.onnx` and idx files at the paths in `PROXIMA_MNIST_ONNX` and `PROXIMA_MNIST_DIR`, and clean-skips when they are missing (`proxima-onnx/benches/mnist_f32_lane.rs:142-146`).
+Source: `evaluate_named` (`proxima-onnx/benches/mnist_f32_lane.rs:196-198`). Run: `cargo bench -p proxima-onnx --bench mnist_f32_lane --features mnist-f32-bench` (`proxima-onnx/Cargo.toml:92-95`, feature at `:23`, package `:2`). It needs `mnist.onnx` and idx files at the paths in `PROXIMA_MNIST_ONNX` and `PROXIMA_MNIST_DIR`, and clean-skips when they are missing (`proxima-onnx/benches/mnist_f32_lane.rs:142-150`).
 
 What omega and proxima add or lack for this job:
 
@@ -97,15 +97,15 @@ What proxima adds or lacks for this job:
 
 ## Measured
 
-Every cell below reads `rerun pending`: the rerun fills every cell, and no number from an earlier run is carried here. The proxima side is the generic CPU evaluator `proxima_tensor::cpu::evaluate_named` (`proxima-onnx/benches/mnist_f32_lane.rs:244`), not omega's GPU path. The burn side is NdArray with burn's default features off, so single-thread and no SIMD, a choice its source records (`scripts/burn_reference/src/bin/mnist_bench.rs:10-17`). Both arms read the same `mnist.onnx` and the same t10k idx files, 1000 images (`mnist_f32_lane.rs:38`, `mnist_bench.rs:31`). Each run also records the commit of the burn checkout beside the proxima commit.
+Every cell below reads `rerun pending`: the rerun fills every cell, and no number from an earlier run is carried here. The proxima side is the generic CPU evaluator `proxima_tensor::cpu::evaluate_named` (`proxima-onnx/benches/mnist_f32_lane.rs:248`), not omega's GPU path. The burn side is NdArray with burn's default features off, so single-thread and no SIMD, a choice its source records (`scripts/burn_reference/src/bin/mnist_bench.rs:10-17`). Both arms read the same `mnist.onnx` and the same t10k idx files, 1000 images (`mnist_f32_lane.rs:38`, `mnist_bench.rs:31`). Each run also records the commit of the burn checkout beside the proxima commit.
 
 | workload | numeric | backend | omega | incumbent | ratio (omega/incumbent) | better | date | machine | commit | runs |
 |---|---|---|---|---|---|---|---|---|---|---|
-| parity: ONNX MNIST t10k accuracy, 1000 images; harness `mnist_f32_lane.rs:202-206` vs `mnist_bench.rs:129` | f32 | cpu | rerun pending | rerun pending | rerun pending | equal | rerun pending | rerun pending | rerun pending | rerun pending |
-| ONNX MNIST inference, per image, mean; `mnist_f32_lane.rs:259-265` vs `mnist_bench.rs:166` | f32 | cpu | rerun pending | rerun pending | rerun pending | lower | rerun pending | rerun pending | rerun pending | rerun pending |
+| parity: ONNX MNIST t10k accuracy, 1000 images; harness `mnist_f32_lane.rs:206-210` vs `mnist_bench.rs:129` | f32 | cpu | rerun pending | rerun pending | rerun pending | equal | rerun pending | rerun pending | rerun pending | rerun pending |
+| ONNX MNIST inference, per image, mean; `mnist_f32_lane.rs:263-269` vs `mnist_bench.rs:166` | f32 | cpu | rerun pending | rerun pending | rerun pending | lower | rerun pending | rerun pending | rerun pending | rerun pending |
 | ONNX MNIST inference, per image, p50; same lines | f32 | cpu | rerun pending | rerun pending | rerun pending | lower | rerun pending | rerun pending | rerun pending | rerun pending |
 
-The proxima bench asserts accuracy at or above `MIN_ACCURACY` (`mnist_f32_lane.rs:44`, assert at `:207-211`) and prints the value; the burn harness prints its accuracy once, before the timed rounds (`mnist_bench.rs:129`). The two must agree before any timing row is read. Burn runs `round_count` rounds, default 5 (`mnist_bench.rs:92`), and prints a mean and p50 per round plus a `SUMMARY` line; the proxima bench prints one manual sweep line plus criterion's own estimate. Which proxima figure sits against which burn figure is decided when the rerun is written down, so both are recorded.
+The proxima bench asserts accuracy at or above `MIN_ACCURACY` (`mnist_f32_lane.rs:44`, assert at `:211-215`) and prints the value; the burn harness prints its accuracy once, before the timed rounds (`mnist_bench.rs:129`). The two must agree before any timing row is read. Burn runs `round_count` rounds, default 5 (`mnist_bench.rs:92`), and prints a mean and p50 per round plus a `SUMMARY` line; the proxima bench prints one manual sweep line plus criterion's own estimate. Which proxima figure sits against which burn figure is decided when the rerun is written down, so both are recorded.
 
 Burn's own MNIST training example (`examples/mnist` in the burn checkout) is not an arm of this lane: it trains a two-convolution CNN with dropout and AdamW (`burn@993e212d/examples/mnist/src/model.rs:13-22`), while omega's page-03 workload is a 784-128-10 MLP (`docs/omega/03-train.md:81`). Different network, schedule and optimizer, so no row exists for it.
 
@@ -132,7 +132,7 @@ cd <repo root>
 scripts/guard-run.sh 900 -- cargo bench -p proxima-onnx --bench mnist_f32_lane --features mnist-f32-bench -- --save-baseline mnist-f32-lane
 ```
 
-`proxima-onnx/benches/mnist_f32_lane.rs` reads the same two variables through `model_path` (`:32-34`) and `dataset_dir` (`:35-37`) and clean-skips when either is missing (`:142-146`); a skipped run measured nothing. Run the two arms in one interleaved window on a quiet host (`mnist_f32_lane.rs:19-20`).
+`proxima-onnx/benches/mnist_f32_lane.rs` reads the same two variables through `model_path` (`:32-34`) and `dataset_dir` (`:35-37`) and clean-skips when either is missing (`:142-150`); a skipped run measured nothing. Run the two arms in one interleaved window on a quiet host (`mnist_f32_lane.rs:19-20`).
 
 ## Gaps
 

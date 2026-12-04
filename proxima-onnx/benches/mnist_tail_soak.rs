@@ -212,11 +212,15 @@ fn mean_stdev_cov(values: &[f64]) -> (f64, f64, f64) {
 
 fn main() {
     if !checkpoint_present() {
-        eprintln!("mnist_tail_soak: skipping, no host-local mnist.onnx checkout at $PROXIMA_MNIST_ONNX (unset or missing)");
+        eprintln!(
+            "mnist_tail_soak: skipping, no host-local mnist.onnx checkout at $PROXIMA_MNIST_ONNX (unset or missing)"
+        );
         return;
     }
     if !dataset_present() {
-        eprintln!("mnist_tail_soak: skipping, no host-local MNIST idx dataset under $PROXIMA_MNIST_DIR (unset or missing)");
+        eprintln!(
+            "mnist_tail_soak: skipping, no host-local MNIST idx dataset under $PROXIMA_MNIST_DIR (unset or missing)"
+        );
         return;
     }
 

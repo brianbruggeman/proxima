@@ -50,7 +50,9 @@ fn analytic_mac_count(program: &[proxima_tensor::Op], output: proxima_tensor::No
 
 fn main() {
     if !Path::new(&model_path()).exists() {
-        eprintln!("skipping: no host-local mnist.onnx checkout at $PROXIMA_MNIST_ONNX (unset or missing)");
+        eprintln!(
+            "skipping: no host-local mnist.onnx checkout at $PROXIMA_MNIST_ONNX (unset or missing)"
+        );
         return;
     }
     let bytes = fs::read(model_path()).expect("read mnist.onnx");

@@ -42,7 +42,7 @@ let lowered =
     proxima_onnx::lower::lower_graph(graph).expect("lower the real mnist.onnx graph to Op");
 ```
 
-Source: `parse_complete` (`proxima-onnx/benches/mnist_f32_lane.rs:150-152`).
+Source: `parse_complete` (`proxima-onnx/benches/mnist_f32_lane.rs:154-156`).
 
 ```rust
 let evaluated =
@@ -50,7 +50,7 @@ let evaluated =
         .expect("evaluate real mnist image");
 ```
 
-Source: `evaluate_named` (`proxima-onnx/benches/mnist_f32_lane.rs:192-194`). Run: `cargo bench -p proxima-onnx --bench mnist_f32_lane --features mnist-f32-bench` (`proxima-onnx/Cargo.toml:92-95`, feature at `:23`, package `:2`). It needs `mnist.onnx` and idx files at the paths in `PROXIMA_MNIST_ONNX` and `PROXIMA_MNIST_DIR` and clean-skips when they are missing (`proxima-onnx/benches/mnist_f32_lane.rs:142-146`).
+Source: `evaluate_named` (`proxima-onnx/benches/mnist_f32_lane.rs:196-198`). Run: `cargo bench -p proxima-onnx --bench mnist_f32_lane --features mnist-f32-bench` (`proxima-onnx/Cargo.toml:92-95`, feature at `:23`, package `:2`). It needs `mnist.onnx` and idx files at the paths in `PROXIMA_MNIST_ONNX` and `PROXIMA_MNIST_DIR` and clean-skips when they are missing (`proxima-onnx/benches/mnist_f32_lane.rs:142-150`).
 
 What proxima adds or lacks for this job:
 

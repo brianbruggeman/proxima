@@ -210,8 +210,7 @@ fn census_one_batch(graph: &proxima_onnx::messages::GraphProto<'_>, batch: u64) 
     ) = proxima_tensor::instrument::reduce_gemm_path_totals();
     let total_gemm = dot_fast_calls + width_fast_calls + conv_tile_calls + generic_calls;
 
-    let (width_gate_after, width_invocations_after, width_fallback_after) =
-        width_tile_counters();
+    let (width_gate_after, width_invocations_after, width_fallback_after) = width_tile_counters();
     let (neon_gate_after, neon_invocations_after, _) = neon_tile_counters();
     let row_remainder_invocations_after = width_tile_row_remainder_invocations();
     let row_remainder_elements_after = width_tile_row_remainder_elements();

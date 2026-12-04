@@ -97,8 +97,10 @@ use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
-use proxima_tensor::{AxisIndex, Extent, IndexMap, IndexPattern, Keep, NodeId, Op, ScalarOp, projection};
-use proxima_numeric::{DType};
+use proxima_numeric::DType;
+use proxima_tensor::{
+    AxisIndex, Extent, IndexMap, IndexPattern, Keep, NodeId, Op, ScalarOp, projection,
+};
 use thiserror::Error;
 
 use crate::writer::{push_i32, push_i64, push_len, push_packed_f32, push_packed_i64, push_str};

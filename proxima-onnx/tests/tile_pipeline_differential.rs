@@ -162,7 +162,9 @@ fn evaluate_named_logits(model: &LoadedModel, image: &[f32]) -> Vec<f32> {
 #[test]
 fn pipeline_logits_match_sealed_executor_within_reassociation_bound() {
     if !checkpoint_present() || !dataset_present() {
-        panic!("no host-local mnist.onnx checkout or MNIST idx dataset: set PROXIMA_MNIST_ONNX and PROXIMA_MNIST_DIR");
+        panic!(
+            "no host-local mnist.onnx checkout or MNIST idx dataset: set PROXIMA_MNIST_ONNX and PROXIMA_MNIST_DIR"
+        );
     }
     let model = load_model();
     let weights = MnistWeights::from_initializers(
@@ -205,7 +207,9 @@ fn pipeline_logits_match_sealed_executor_within_reassociation_bound() {
 #[test]
 fn direct_call_arm_is_bit_identical_to_andthen_composed_pipeline() {
     if !checkpoint_present() || !dataset_present() {
-        panic!("no host-local mnist.onnx checkout or MNIST idx dataset: set PROXIMA_MNIST_ONNX and PROXIMA_MNIST_DIR");
+        panic!(
+            "no host-local mnist.onnx checkout or MNIST idx dataset: set PROXIMA_MNIST_ONNX and PROXIMA_MNIST_DIR"
+        );
     }
     let model = load_model();
     let weights = MnistWeights::from_initializers(
@@ -236,7 +240,9 @@ fn direct_call_arm_is_bit_identical_to_andthen_composed_pipeline() {
 #[test]
 fn pipeline_full_test_split_accuracy_is_exactly_0_9900() {
     if !checkpoint_present() || !dataset_present() {
-        panic!("no host-local mnist.onnx checkout or MNIST idx dataset: set PROXIMA_MNIST_ONNX and PROXIMA_MNIST_DIR");
+        panic!(
+            "no host-local mnist.onnx checkout or MNIST idx dataset: set PROXIMA_MNIST_ONNX and PROXIMA_MNIST_DIR"
+        );
     }
     let model = load_model();
     let weights = MnistWeights::from_initializers(
