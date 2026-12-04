@@ -3290,18 +3290,35 @@ fn lower_unsqueeze(
             input_axis += 1;
         }
     }
+    let flatten_source = input
+        .flatten_source
+        .as_ref()
+        .map(|(real_shape, groups)| (real_shape.clone(), unit_runs_inserted(groups, &axes)));
+    let view = flatten_source.is_none().then_some(view);
     if let Some(output_name) = node.output.first() {
         values.insert(
             (*output_name).to_string(),
             Value {
                 node: input.node,
                 shape: out_shape,
-                view: Some(view),
-                flatten_source: None,
+                view,
+                flatten_source,
             },
         );
     }
     Ok(())
+}
+
+/// A merged value's runs with a 0 run (a unit axis over no real axis) at each
+/// inserted position: the zero-copy form of `Unsqueeze` on a merged value.
+fn unit_runs_inserted(groups: &[usize], axes: &[u16]) -> Vec<usize> {
+    let mut remaining = groups.iter().copied();
+    (0..groups.len() + axes.len())
+        .map(|position| match axes.contains(&(position as u16)) {
+            true => 0,
+            false => remaining.next().unwrap_or(0),
+        })
+        .collect()
 }
 
 /// `Unsqueeze`'s axes: the second input (opset 13+, a lower-time constant)
@@ -4272,48 +4289,17 @@ fn lower_cast(
             });
         }
     };
-    // A single-operand `Elementwise` (unlike `lower_binary`'s two-operand
-    // shape) has no sibling operand to pin a *virtual* (Unsqueeze-inserted,
-    // `Value::view`'s own doc) axis's extent, so `shape::infer` rejects a
-    // pattern that carries one (`TensorError::UnconstrainedDim`) -- a double
-    // `Unsqueeze`d attention mask feeding straight into `Cast`, the exact
-    // shape BERT's extended-attention-mask construction takes, is exactly
-    // this case. The cast itself only touches the REAL data, never a purely
-    // virtual size-1 axis, so this reads `input.node` at its own real rank
-    // (stripping the view, the same real-shape recovery
-    // [`compose_reshape_view`] already does) and passes the identical
-    // `view`/logical `shape` straight through onto the new output --
-    // whatever consumer reads it downstream still sees the same virtual
-    // axes, now over the freshly re-dtyped node.
-    let real_shape: Vec<u64> = match &input.view {
-        Some(view) => input
-            .shape
-            .iter()
-            .zip(view.iter())
-            .filter_map(|(&extent, axis)| axis.map(|_| extent))
-            .collect(),
-        None => input.shape.clone(),
-    };
+    // zero-copy: the read covers only real axes (a virtual unit axis would be
+    // unconstrained) and forwards view and flatten_source over the new dtype.
+    let read = physical_read(node, &[&input])?;
+    let pattern = IndexMap::Affine(read.patterns[0].clone());
     let id = build_elementwise_dtype(
         program,
         dtype,
         ScalarOp::Identity,
-        alloc::vec![(
-            input.node,
-            IndexMap::Affine(identity_pattern(real_shape.len()))
-        )],
+        alloc::vec![(input.node, pattern)],
     );
-    if let Some(output_name) = node.output.first() {
-        values.insert(
-            (*output_name).to_string(),
-            Value {
-                node: id,
-                shape: input.shape,
-                view: input.view,
-                flatten_source: None,
-            },
-        );
-    }
+    extra::bind_value(values, node, read.output(id));
     Ok(())
 }
 

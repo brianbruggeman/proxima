@@ -1135,3 +1135,66 @@ fn flatten_at_axis_zero_then_add_a_row_bias_copies_the_unit_leading_axis() -> Te
     );
     Ok(())
 }
+
+/// Flatten at axis 1 of the [2,3,4] ramp merges its trailing axes into the
+/// rows 1..12 and 13..24; the cast to float32 keeps every one of the 24 cells.
+#[test]
+fn cast_of_a_flatten_keeps_every_merged_cell() -> TestResult {
+    let nodes = vec![
+        node("Flatten", &["x"], "f", vec![int_attribute("axis", 1)]),
+        node("Cast", &["f"], "c", vec![int_attribute("to", 1)]),
+        node("Reshape", &["c", "target"], "y", vec![]),
+    ];
+    let parameters = vec![ramp("x", &[2, 3, 4]), int64_tensor("target", &[2, 12])];
+
+    let actual = run(nodes, parameters)?;
+
+    let expected: Vec<ConstantLiteral> = (1..=24).map(|value| value as ConstantLiteral).collect();
+    assert_close!("viewed", actual, expected, &[2, 12]);
+    Ok(())
+}
+
+/// The reshape merges [1,2,2,2] into the rows [1,-2,3,-4] and [5,-6,7,-8];
+/// the unsqueezed leading axis keeps them, and the relu zeroes each negative.
+#[test]
+fn relu_of_an_unsqueezed_reshape_merge_keeps_every_cell() -> TestResult {
+    let signed = float_tensor(
+        "x",
+        &[1, 2, 2, 2],
+        &[1.0, -2.0, 3.0, -4.0, 5.0, -6.0, 7.0, -8.0],
+    );
+    let nodes = vec![
+        node("Reshape", &["x", "target"], "r", vec![]),
+        unsqueeze("r", "u", &[0]),
+        node("Relu", &["u"], "a", vec![]),
+        node("Reshape", &["a", "out"], "y", vec![]),
+    ];
+    let parameters = vec![
+        signed,
+        int64_tensor("target", &[1, 2, 4]),
+        int64_tensor("out", &[1, 1, 2, 4]),
+    ];
+
+    let actual = run(nodes, parameters)?;
+
+    let expected = [1.0, 0.0, 3.0, 0.0, 5.0, 0.0, 7.0, 0.0];
+    assert_close!("viewed", actual, expected, &[1, 1, 2, 4]);
+    Ok(())
+}
+
+/// Flatten at axis 0 of the [2,3] ramp is the one row [1..6] under a unit
+/// axis; squeezing that axis leaves the six cells in order.
+#[test]
+fn squeeze_of_a_flatten_at_axis_zero_keeps_the_row() -> TestResult {
+    let nodes = vec![
+        node("Flatten", &["x"], "f", vec![int_attribute("axis", 0)]),
+        node("Squeeze", &["f"], "s", vec![ints_attribute("axes", &[0])]),
+        node("Reshape", &["s", "target"], "y", vec![]),
+    ];
+    let parameters = vec![ramp("x", &[2, 3]), int64_tensor("target", &[6])];
+
+    let actual = run(nodes, parameters)?;
+
+    assert_close!("viewed", actual, [1.0, 2.0, 3.0, 4.0, 5.0, 6.0], &[6]);
+    Ok(())
+}

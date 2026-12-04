@@ -35,9 +35,9 @@ use proxima_tensor::{
 use super::{
     FoldState, LowerError, PhysicalRead, PoolPlan, Value, WindowSpec, attr_float, attr_int,
     attr_ints, attr_str, bind_output, broadcast_shapes, build_elementwise, build_reduce,
-    constant_scalar, identity_pattern, lookup, operand_pattern, optional_input, pad_axis,
-    physical_read, plain_value, plan_pool, resolve_constant_array, scalar_broadcast_pattern,
-    single_term_axis, window_axis, window_materialize,
+    constant_scalar, identity_pattern, lookup, materialize_view, operand_pattern, optional_input,
+    pad_axis, physical_read, plain_value, plan_pool, require_merged, resolve_constant_array,
+    scalar_broadcast_pattern, single_term_axis, window_axis, window_materialize,
 };
 use crate::messages::NodeProto;
 
@@ -427,6 +427,31 @@ fn materialize_squeeze(
     })
 }
 
+/// `Squeeze` of a merged value: dropping axes that hold no real axis (0 runs)
+/// only edits the runs and copies nothing; any other squeezed axis needs the
+/// merged value copied to its logical shape first.
+fn squeeze_merged(
+    program: &mut Vec<Op>,
+    node: &NodeProto<'_>,
+    input: &Value,
+    squeezed: &[usize],
+    kept: &[usize],
+    out_shape: Vec<u64>,
+) -> Result<Value, LowerError> {
+    let (real_shape, groups) = require_merged(node, input, "squeeze")?;
+    if squeezed.iter().any(|&axis| groups[axis] != 0) {
+        let plain = materialize_view(program, node, input)?;
+        return materialize_squeeze(program, node, &plain, kept, out_shape);
+    }
+    let kept_runs = kept.iter().map(|&axis| groups[axis]).collect();
+    Ok(Value {
+        node: input.node,
+        shape: out_shape,
+        view: None,
+        flatten_source: Some((real_shape.to_vec(), kept_runs)),
+    })
+}
+
 /// `Squeeze(data, axes?)`: removes size-1 axes, `axes` read from the second
 /// input (opset 13) or the attribute (earlier), every unit axis when absent.
 /// Dropping only virtual axes edits [`Value::view`] and emits no `Op`; once
@@ -448,6 +473,9 @@ pub(super) fn lower_squeeze(
     let out_shape: Vec<u64> = kept.iter().map(|&axis| input.shape[axis]).collect();
     let value = match &input.view {
         _ if squeezed.is_empty() => input.clone(),
+        _ if input.flatten_source.is_some() => {
+            squeeze_merged(program, node, &input, &squeezed, &kept, out_shape)?
+        }
         Some(view) if squeezed.iter().all(|&axis| view[axis].is_none()) => {
             drop_virtual_axes(&input, view, &kept, out_shape)
         }
