@@ -365,7 +365,8 @@ proxima-amqp = { workspace = true }
 bytes = { workspace = true }
 criterion = { workspace = true, features = ["html_reports"] }
 hickory-proto = { workspace = true }
-kafka-protocol = { workspace = true }
+kafka-protocol = { workspace = true, features = ["client", "broker"] }
+proxima-kafka = { workspace = true }
 mqttbytes = { workspace = true }
 # `test-support-tokio` (not the full `tokio` closure): `json_framing`'s two
 # echo-server tests pin `#[proxima::test(runtime = "tokio")]`, whose

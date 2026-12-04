@@ -5167,6 +5167,7 @@ dependencies = [
  "proxima-build",
  "proxima-codec",
  "proxima-core",
+ "proxima-kafka",
  "proxima-lib",
  "proxima-macros",
  "proxima-net",
