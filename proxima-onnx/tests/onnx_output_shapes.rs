@@ -14,27 +14,9 @@ use proxima_onnx::messages::{AttributeProto, GraphProto, NodeProto, TensorProto,
 use proxima_tensor::cpu::evaluate_named;
 use proxima_tensor::op::ConstantLiteral;
 
-macro_rules! assert_matches_expected {
-    ($label:expr, $actual:expr, $expected:expr) => {{
-        let actual: &[ConstantLiteral] = &$actual;
-        let expected: &[ConstantLiteral] = &$expected;
-        let close = |left: &[ConstantLiteral], right: &[ConstantLiteral]| {
-            left.len() == right.len()
-                && left
-                    .iter()
-                    .zip(right)
-                    .all(|(one, other)| (one - other).abs() <= 1e-5)
-        };
-        assert!(close(actual, expected), "{}: {:?}", $label, actual);
-        let mut altered = expected.to_vec();
-        altered[0] += 1e-3;
-        assert!(
-            !close(actual, &altered),
-            "{}: the altered expectation must fail",
-            $label
-        );
-    }};
-}
+#[macro_use]
+#[path = "support/compare.rs"]
+mod compare;
 
 fn float_tensor(
     name: &'static str,
@@ -148,7 +130,7 @@ fn onnx_output_shapes_flatten_axis_one_merges_the_trailing_axes() {
 
     assert_eq!(outcome.logical, vec![2, 6]);
     assert_ne!(outcome.logical, vec![2, 3, 2]);
-    assert_matches_expected!("Flatten axis 1", outcome.data, TWELVE);
+    assert_close!("Flatten axis 1", outcome.data, TWELVE);
 }
 
 // the merge is a label: the buffer keeps its physical shape and no node follows the leaf
@@ -169,7 +151,7 @@ fn onnx_output_shapes_flatten_axis_two_merges_the_leading_axes() {
 
     assert_eq!(outcome.logical, vec![6, 2]);
     assert_ne!(outcome.logical, vec![2, 6]);
-    assert_matches_expected!("Flatten axis 2", outcome.data, TWELVE);
+    assert_close!("Flatten axis 2", outcome.data, TWELVE);
 }
 
 // test_flatten_axis0 and the rank-end form: an empty group is a unit axis
@@ -181,8 +163,8 @@ fn onnx_output_shapes_flatten_at_either_end_keeps_a_unit_axis() {
     assert_eq!(first.logical, vec![1, 12]);
     assert_eq!(last.logical, vec![12, 1]);
     assert_ne!(last.logical, first.logical);
-    assert_matches_expected!("Flatten axis 0", first.data, TWELVE);
-    assert_matches_expected!("Flatten axis 3", last.data, TWELVE);
+    assert_close!("Flatten axis 0", first.data, TWELVE);
+    assert_close!("Flatten axis 3", last.data, TWELVE);
 }
 
 // test_unsqueeze_two_axes: [2, 2] with axes [0, 2] -> [1, 2, 1, 2]
@@ -198,7 +180,7 @@ fn onnx_output_shapes_unsqueeze_adds_its_unit_axes() {
     assert_ne!(outcome.logical, vec![2, 2]);
     assert_eq!(outcome.physical, vec![2, 2]);
     assert_eq!(outcome.program_len, 1);
-    assert_matches_expected!("Unsqueeze", outcome.data, [1.0, 2.0, 3.0, 4.0]);
+    assert_close!("Unsqueeze", outcome.data, [1.0, 2.0, 3.0, 4.0]);
 }
 
 fn reduce_mean(keepdims: i64) -> Outcome {
@@ -219,7 +201,7 @@ fn onnx_output_shapes_reduce_keepdims_one_keeps_the_reduced_axis() {
 
     assert_eq!(outcome.logical, vec![2, 1]);
     assert_ne!(outcome.logical, vec![2]);
-    assert_matches_expected!("ReduceMean keepdims 1", outcome.data, [2.0, 5.0]);
+    assert_close!("ReduceMean keepdims 1", outcome.data, [2.0, 5.0]);
 }
 
 // test_reduce_mean_do_not_keepdims_example: the same reduction drops it, [2]
@@ -229,7 +211,7 @@ fn onnx_output_shapes_reduce_keepdims_zero_drops_the_reduced_axis() {
 
     assert_eq!(outcome.logical, vec![2]);
     assert_ne!(outcome.logical, vec![2, 1]);
-    assert_matches_expected!("ReduceMean keepdims 0", outcome.data, [2.0, 5.0]);
+    assert_close!("ReduceMean keepdims 0", outcome.data, [2.0, 5.0]);
 }
 
 // a folded Shape chain is materialized at its own shape: [3] holding the extents of x
@@ -242,7 +224,7 @@ fn onnx_output_shapes_a_folded_constant_output_carries_its_shape() {
 
     assert_eq!(outcome.logical, vec![3]);
     assert_ne!(outcome.logical, vec![2, 3, 2]);
-    assert_matches_expected!("Shape", outcome.data, [2.0, 3.0, 2.0]);
+    assert_close!("Shape", outcome.data, [2.0, 3.0, 2.0]);
 }
 
 // two input leaves and the Add itself: a value at its physical shape binds to its own node
@@ -259,5 +241,5 @@ fn onnx_output_shapes_a_plain_add_output_adds_no_node() {
     assert_eq!(outcome.logical, vec![2]);
     assert_eq!(outcome.program_len, 3);
     assert_ne!(outcome.program_len, 4);
-    assert_matches_expected!("Add", outcome.data, [11.0, 22.0]);
+    assert_close!("Add", outcome.data, [11.0, 22.0]);
 }
