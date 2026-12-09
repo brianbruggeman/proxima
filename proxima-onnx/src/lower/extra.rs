@@ -2668,3 +2668,12 @@ pub(super) fn lower_floor(
 ) -> Result<(), LowerError> {
     lower_rounding(program, values, node, ScalarOp::Floor)
 }
+
+/// `Ceil(x)`: one [`ScalarOp::Ceil`] through [`pointwise`].
+pub(super) fn lower_ceil(
+    program: &mut Vec<Op>,
+    values: &mut alloc::collections::BTreeMap<String, Value>,
+    node: &NodeProto<'_>,
+) -> Result<(), LowerError> {
+    lower_rounding(program, values, node, ScalarOp::Ceil)
+}

@@ -2884,3 +2884,9 @@ reduce_spec!(
 fn onnx_lower_extra_floor_node_example() {
     assert_activation_on!("Floor", Vec::new(), [-1.5, 1.2, 2.0], [-2.0, 1.0, 2.0]);
 }
+
+// node test test_ceil_example: x = [-1.5, 1.2] -> [-1, 2]
+#[test]
+fn onnx_lower_extra_ceil_node_example() {
+    assert_activation_on!("Ceil", Vec::new(), [-1.5, 1.2], [-1.0, 2.0]);
+}
