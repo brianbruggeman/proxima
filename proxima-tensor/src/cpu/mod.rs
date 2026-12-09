@@ -127,6 +127,7 @@ use core::arch::x86_64::{
 #[cfg(target_arch = "x86_64")]
 use core::arch::x86_64::{_mm256_fmadd_ps, _mm256_loadu_ps, _mm256_setzero_ps, _mm256_storeu_ps};
 use core::cell::RefCell;
+use core::cmp::Ordering as ValueOrdering;
 use core::future::Future;
 use core::mem::size_of;
 use core::num::NonZeroUsize;
@@ -203,6 +204,12 @@ use crate::sized::COHORT_SPIN_POLLS;
 use proxima_numeric::DType;
 use proxima_numeric::NumericPolicy;
 use proxima_numeric::dense_matmul_uses_bf16_tiles;
+
+/// IEEE equality for `ScalarOp::Equal`: `-0 == +0`, a NaN equals nothing, and an
+/// infinity equals itself. A subtraction would turn `inf - inf` into NaN.
+fn exactly_equal<Lane: PartialOrd>(lhs: Lane, rhs: Lane) -> bool {
+    lhs.partial_cmp(&rhs) == Some(ValueOrdering::Equal)
+}
 
 #[macro_use]
 mod arena;

@@ -379,7 +379,7 @@ pub(super) fn reduce_dot_binary(
         ScalarOp::Minimum => binary_op_arm!(|x: f32, y: f32| x.min(y)),
         ScalarOp::Greater => binary_op_arm!(|x: f32, y: f32| f32::from(u8::from(x > y))),
         ScalarOp::Equal => {
-            binary_op_arm!(|x: f32, y: f32| f32::from(u8::from((x - y).abs() == 0.0)))
+            binary_op_arm!(|x: f32, y: f32| f32::from(u8::from(exactly_equal(x, y))))
         }
         _ => reduce_dot_binary_scalar_dispatch(op, reduce_op, a, b, fold),
     }
@@ -828,7 +828,7 @@ pub(super) fn elementwise_width_generic_step(
             row,
         ),
         ScalarOp::Equal => elementwise_width_binary_monomorphic(
-            |a: f32, b: f32| f32::from(u8::from((a - b).abs() == 0.0)),
+            |a: f32, b: f32| f32::from(u8::from(exactly_equal(a, b))),
             spans[0],
             spans[1],
             row,
@@ -1071,7 +1071,7 @@ pub(super) fn elementwise_width_binary(
             out,
         ),
         ScalarOp::Equal => elementwise_width_binary_monomorphic(
-            |x: f32, y: f32| f32::from(u8::from((x - y).abs() == 0.0)),
+            |x: f32, y: f32| f32::from(u8::from(exactly_equal(x, y))),
             a,
             b,
             out,
@@ -1424,7 +1424,7 @@ pub(super) fn scan_width_binary(
         ScalarOp::Minimum => binary_op_arm!(|x: f32, y: f32| x.min(y)),
         ScalarOp::Greater => binary_op_arm!(|x: f32, y: f32| f32::from(u8::from(x > y))),
         ScalarOp::Equal => {
-            binary_op_arm!(|x: f32, y: f32| f32::from(u8::from((x - y).abs() == 0.0)))
+            binary_op_arm!(|x: f32, y: f32| f32::from(u8::from(exactly_equal(x, y))))
         }
         _ => scan_width_binary_scalar_dispatch(op, reduce_op, a, b, out, seeded, accumulator),
     }
@@ -1671,7 +1671,7 @@ pub(super) fn apply_scalar_op(op: ScalarOp, operands: &[f32]) -> f32 {
         ScalarOp::Tanh => operands[0].tanh(),
         ScalarOp::Erf => erf_f32(operands[0]),
         ScalarOp::Greater => f32::from(u8::from(operands[0] > operands[1])),
-        ScalarOp::Equal => f32::from(u8::from((operands[0] - operands[1]).abs() == 0.0)),
+        ScalarOp::Equal => f32::from(u8::from(exactly_equal(operands[0], operands[1]))),
         ScalarOp::Select => {
             if operands[0] != 0.0 {
                 operands[1]

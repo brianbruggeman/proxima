@@ -3718,7 +3718,7 @@ pub(super) fn reduce_width_binary(
         ScalarOp::Minimum => binary_op_arm!(|x: f32, y: f32| x.min(y)),
         ScalarOp::Greater => binary_op_arm!(|x: f32, y: f32| f32::from(u8::from(x > y))),
         ScalarOp::Equal => {
-            binary_op_arm!(|x: f32, y: f32| f32::from(u8::from((x - y).abs() == 0.0)))
+            binary_op_arm!(|x: f32, y: f32| f32::from(u8::from(exactly_equal(x, y))))
         }
         _ => reduce_width_binary_scalar_dispatch(op, reduce_op, a, b, accumulator, seeded),
     }

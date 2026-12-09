@@ -915,7 +915,7 @@ pub fn rmsnorm(
 /// lowest index holding the row maximum, and `finite` counts the entries
 /// that are neither NaN nor infinite -- `vocab` when the row is clean. A caller
 /// that gets any other count owns the row through a host path instead,
-/// because a NaN has no defined argmax and `Equal` (`|a - b| == 0`) never matches an infinity.
+/// because a NaN has no defined argmax.
 ///
 /// Composes [`reduce`] (`Maximum`, then `Minimum`), [`elementwise`]
 /// (`Equal`, `Select`, `Greater`, `Multiply`) and one [`Op::Iota`]; nothing here is new

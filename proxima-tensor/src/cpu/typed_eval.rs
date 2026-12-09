@@ -325,7 +325,7 @@ impl Element for f64 {
             ScalarOp::Tanh => args[0].tanh(),
             ScalarOp::Erf => erf_f64(args[0]),
             ScalarOp::Greater => f64::from(u8::from(args[0] > args[1])),
-            ScalarOp::Equal => f64::from(u8::from((args[0] - args[1]).abs() == 0.0)),
+            ScalarOp::Equal => f64::from(u8::from(exactly_equal(args[0], args[1]))),
             ScalarOp::Select => {
                 if args[0] != 0.0 {
                     args[1]
