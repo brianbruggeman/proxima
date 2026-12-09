@@ -109,8 +109,12 @@ fn evaluate_with(
         .collect();
     let output = lowered.graph_outputs[0].1;
     let evaluated = evaluate_named(&lowered.program, &[], &named, &[output])?;
-    let (data, shape) = evaluated.get(output).ok_or("the graph output is absent")?;
-    Ok((data.to_vec(), shape.to_vec()))
+    let (data, _) = evaluated.get(output).ok_or("the graph output is absent")?;
+    let (_, shape) = lowered
+        .graph_output_shapes
+        .first()
+        .ok_or("the graph output has no logical shape")?;
+    Ok((data.to_vec(), shape.clone()))
 }
 
 fn columns() -> TensorProto<'static> {
@@ -127,7 +131,7 @@ fn pow_of_a_keepdims_mean_squares_the_means() -> TestResult {
 
     let actual = run(nodes, vec![columns()])?;
 
-    assert_close!("viewed", actual, [4.0, 16.0, 36.0], &[3]);
+    assert_close!("viewed", actual, [4.0, 16.0, 36.0], &[1, 3]);
     Ok(())
 }
 
@@ -143,7 +147,7 @@ fn sub_of_two_keepdims_means_subtracts_columnwise() -> TestResult {
 
     let actual = run(nodes, vec![columns()])?;
 
-    assert_close!("viewed", actual, [3.0, 16.0, 39.0], &[3]);
+    assert_close!("viewed", actual, [3.0, 16.0, 39.0], &[1, 3]);
     Ok(())
 }
 
@@ -160,7 +164,7 @@ fn variance_chain_matches_hand_computed_columns() -> TestResult {
 
     let actual = run(nodes, vec![columns()])?;
 
-    assert_close!("viewed", actual, [1.0, 4.0, 9.0], &[3]);
+    assert_close!("viewed", actual, [1.0, 4.0, 9.0], &[1, 3]);
     Ok(())
 }
 
@@ -171,7 +175,7 @@ fn relu_of_a_keepdims_mean_clamps_the_means() -> TestResult {
 
     let actual = run(nodes, vec![signed])?;
 
-    assert_close!("viewed", actual, [2.0, 0.0, 6.0], &[3]);
+    assert_close!("viewed", actual, [2.0, 0.0, 6.0], &[1, 3]);
     Ok(())
 }
 
@@ -191,7 +195,7 @@ fn sub_of_keepdims_means_over_different_axes_keeps_both_views() -> TestResult {
     let mut expected = vec![-10.0; 4];
     expected.extend([0.0; 4]);
     expected.extend([10.0; 4]);
-    assert_close!("viewed", actual, expected, &[3, 4]);
+    assert_close!("viewed", actual, expected, &[1, 3, 4]);
     Ok(())
 }
 
@@ -261,7 +265,7 @@ fn tanh_of_a_keepdims_mean_reads_through_the_view() -> TestResult {
         "viewed",
         actual,
         &[0.964_027_6, 0.999_329_3, 0.999_987_7],
-        &[3]
+        &[1, 3]
     );
     Ok(())
 }
@@ -273,7 +277,7 @@ fn sigmoid_of_a_keepdims_mean_squashes_the_means() -> TestResult {
         "viewed",
         actual,
         &[0.880_797_1, 0.982_013_8, 0.997_527_4],
-        &[3]
+        &[1, 3]
     );
     Ok(())
 }
@@ -288,7 +292,7 @@ fn reduce_sum_of_a_keepdims_mean_adds_the_means() -> TestResult {
 #[test]
 fn reduce_mean_of_a_keepdims_mean_averages_the_means() -> TestResult {
     let actual = mean_then("ReduceMean", &["m"], vec![ints_attribute("axes", &[1])])?;
-    assert_close!("viewed", actual, [4.0], &[1]);
+    assert_close!("viewed", actual, [4.0], &[1, 1]);
     Ok(())
 }
 
@@ -474,7 +478,7 @@ fn gather_of_unsqueezed_indices_reads_the_viewed_indices() -> TestResult {
 
     let actual = evaluate_with(&lowered, &feeds)?;
 
-    assert_close!("viewed", actual, [3.0, 6.0, 9.0, 1.0, 2.0, 3.0], &[2, 3]);
+    assert_close!("viewed", actual, [3.0, 6.0, 9.0, 1.0, 2.0, 3.0], &[1, 2, 3]);
     Ok(())
 }
 
@@ -645,7 +649,7 @@ fn sum_of_two_keepdims_means_adds_columnwise() -> TestResult {
 
     let actual = run(nodes, vec![columns()])?;
 
-    assert_close!("viewed", actual, [4.0, 8.0, 12.0], &[3]);
+    assert_close!("viewed", actual, [4.0, 8.0, 12.0], &[1, 3]);
     Ok(())
 }
 
@@ -668,7 +672,7 @@ fn max_of_two_keepdims_means_takes_the_larger_per_cell() -> TestResult {
     let mut expected = vec![60.0, 61.0, 62.0, 63.0];
     expected.extend([60.0, 61.0, 62.0, 63.0]);
     expected.extend([70.0, 71.0, 72.0, 73.0]);
-    assert_close!("viewed", actual, expected, &[3, 4]);
+    assert_close!("viewed", actual, expected, &[1, 3, 4]);
     Ok(())
 }
 
@@ -687,7 +691,7 @@ fn prelu_of_a_keepdims_mean_scales_only_the_negative_mean() -> TestResult {
 
     let actual = run(nodes, vec![signed_columns(), slope])?;
 
-    assert_close!("viewed", actual, [2.0, -2.0, 6.0], &[3]);
+    assert_close!("viewed", actual, [2.0, -2.0, 6.0], &[1, 3]);
     Ok(())
 }
 
@@ -698,7 +702,7 @@ fn celu_of_a_keepdims_mean_saturates_the_negative_mean() -> TestResult {
 
     let actual = run(nodes, vec![signed_columns()])?;
 
-    assert_close!("viewed", actual, [2.0, -0.981_684_4, 6.0], &[3]);
+    assert_close!("viewed", actual, [2.0, -0.981_684_4, 6.0], &[1, 3]);
     Ok(())
 }
 
@@ -720,14 +724,13 @@ fn mean_of_two_keepdims_means_averages_them_per_cell() -> TestResult {
     let expected: Vec<ConstantLiteral> = (0..12)
         .map(|index| (55 + 5 * (index / 4) + index % 4) as ConstantLiteral)
         .collect();
-    assert_close!("viewed", actual, expected, &[3, 4]);
+    assert_close!("viewed", actual, expected, &[1, 3, 4]);
     Ok(())
 }
 
 /// A flatten of the cube is rows [1,-2,3,-4] and [5,6,-7,8]; the mean with
-/// a [1,2,3,4] bias is [1,0,3,0] and [3,4,-2,6]. The output reports the physical
-/// node's shape, the cube's [2,2,2].
-/// (graph outputs at the ONNX shape are ticket 66.)
+/// a [1,2,3,4] bias is [1,0,3,0] and [3,4,-2,6]. The output is the
+/// flatten's logical shape, [2,4].
 #[test]
 fn mean_of_a_flatten_and_a_bias_averages_each_cell() -> TestResult {
     let mut parameters = flatten_contraction_parameters();
@@ -743,7 +746,7 @@ fn mean_of_a_flatten_and_a_bias_averages_each_cell() -> TestResult {
         "viewed",
         actual,
         [1.0, 0.0, 3.0, 0.0, 3.0, 4.0, -2.0, 6.0],
-        &[2, 2, 2]
+        &[2, 4]
     );
     Ok(())
 }
@@ -765,8 +768,8 @@ fn convolution_1d_of_an_unsqueezed_input_weighs_each_channel() -> TestResult {
 }
 
 /// The column means of columns() are [2,4,6], kept as a [1,3] view; the L2
-/// norm over axis 1 is sqrt(4 + 16 + 36). The output reports the physical
-/// node's shape, [1].
+/// norm over axis 1 is sqrt(4 + 16 + 36). The output keeps
+/// the shape [1] (keepdims 0).
 #[test]
 fn reduce_l2_of_a_keepdims_mean_takes_the_norm_of_the_means() -> TestResult {
     let nodes = vec![
@@ -978,7 +981,7 @@ fn add_on_a_rank_three_reshape_merged_value_reads_the_merged_axis() -> TestResul
 
 /// Flatten at axis 2 of a [2,2,2,2] ramp is four rows [1..4], [5..8],
 /// [9..12], [13..16]; the column [1,2,3,4] gives 30, 70, 110 and 150, and
-/// the product keeps its two row axes as the real shape [2,2,1].
+/// the product is the ONNX shape [4,1].
 #[test]
 fn flatten_axis_two_of_rank_four_feeds_a_product_over_both_row_axes() -> TestResult {
     let nodes = vec![
@@ -989,7 +992,7 @@ fn flatten_axis_two_of_rank_four_feeds_a_product_over_both_row_axes() -> TestRes
 
     let actual = run(nodes, parameters)?;
 
-    assert_close!("viewed", actual, [30.0, 70.0, 110.0, 150.0], &[2, 2, 1]);
+    assert_close!("viewed", actual, [30.0, 70.0, 110.0, 150.0], &[4, 1]);
     Ok(())
 }
 
@@ -1005,7 +1008,7 @@ fn transpose_perm(input: &'static str, output: &'static str, perm: &[i64]) -> No
 /// The sce structure at small size: a [2,2,2,2,2] ramp merges its last three
 /// axes to [2,2,8] and transposes to [2,8,2], whose entry [a][j][b] is
 /// 16a+8b+j+1. The column [1,2] contracts b: 3j+19 for a=0 and 3j+67 for
-/// a=1, one value per row of eight, with the merged rows kept as real axes.
+/// a=1, one value per row of eight, in the ONNX shape [2,8,1].
 #[test]
 fn transpose_of_a_merge_under_a_kept_prefix_feeds_a_product() -> TestResult {
     let nodes = vec![
@@ -1025,13 +1028,13 @@ fn transpose_of_a_merge_under_a_kept_prefix_feeds_a_product() -> TestResult {
         19.0, 22.0, 25.0, 28.0, 31.0, 34.0, 37.0, 40.0, 67.0, 70.0, 73.0, 76.0, 79.0, 82.0, 85.0,
         88.0,
     ];
-    assert_close!("viewed", actual, expected, &[2, 2, 2, 2, 1]);
+    assert_close!("viewed", actual, expected, &[2, 8, 1]);
     Ok(())
 }
 
 /// A [2,2,2,3] ramp merges its last two axes to [2,2,6]; perm [2,0,1] reads
-/// entry [c][a][b] as 12a+6b+c+1, listed by c then a then b, over the real
-/// shape [2,3,2,2] the merged group leads.
+/// entry [c][a][b] as 12a+6b+c+1, listed by c then a then b, in the ONNX
+/// shape [6,2,2].
 #[test]
 fn rank_three_perm_of_a_merged_value_moves_the_merged_group_first() -> TestResult {
     let nodes = vec![
@@ -1046,7 +1049,7 @@ fn rank_three_perm_of_a_merged_value_moves_the_merged_group_first() -> TestResul
         1.0, 7.0, 13.0, 19.0, 2.0, 8.0, 14.0, 20.0, 3.0, 9.0, 15.0, 21.0, 4.0, 10.0, 16.0, 22.0,
         5.0, 11.0, 17.0, 23.0, 6.0, 12.0, 18.0, 24.0,
     ];
-    assert_close!("viewed", actual, expected, &[2, 3, 2, 2]);
+    assert_close!("viewed", actual, expected, &[6, 2, 2]);
     Ok(())
 }
 
