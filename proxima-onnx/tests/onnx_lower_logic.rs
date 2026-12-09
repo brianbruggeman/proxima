@@ -233,3 +233,33 @@ binary_case!(
     vec![2, 3],
     [0.0, 1.0, 1.0, 1.0, 0.0, 1.0]
 );
+
+// the four 0/1 combinations of two inputs
+binary_case!(
+    onnx_lower_logic_and_truth_table,
+    "And",
+    ([4], [0.0, 0.0, 1.0, 1.0]),
+    ([4], [0.0, 1.0, 0.0, 1.0]),
+    vec![4],
+    [0.0, 0.0, 0.0, 1.0]
+);
+
+// a negative zero is false
+binary_case!(
+    onnx_lower_logic_and_negative_zero_is_false,
+    "And",
+    ([3], [-0.0, 1.0, -0.0]),
+    ([3], [0.0, 0.0, 1.0]),
+    vec![3],
+    [0.0, 0.0, 0.0]
+);
+
+// [2, 3] against [3]: the row vector broadcasts down both rows
+binary_case!(
+    onnx_lower_logic_and_broadcasts_a_row,
+    "And",
+    ([2, 3], [1.0, 0.0, 1.0, 1.0, 1.0, 0.0]),
+    ([3], [1.0, 1.0, 0.0]),
+    vec![2, 3],
+    [1.0, 0.0, 0.0, 1.0, 1.0, 0.0]
+);

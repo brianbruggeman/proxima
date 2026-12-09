@@ -773,6 +773,7 @@ pub const SUPPORTED_OPS: &[&str] = &[
     "Less",
     "LessOrEqual",
     "GreaterOrEqual",
+    "And",
 ];
 
 fn lower_node(
@@ -874,6 +875,7 @@ fn lower_node(
         "Less" => extra::lower_less(program, values, node),
         "LessOrEqual" => extra::lower_less_or_equal(program, values, node),
         "GreaterOrEqual" => extra::lower_greater_or_equal(program, values, node),
+        "And" => lower_binary(program, values, node, ScalarOp::Multiply),
         other => Err(LowerError::UnsupportedOp {
             name: node.name.to_string(),
             op_type: other.to_string(),
