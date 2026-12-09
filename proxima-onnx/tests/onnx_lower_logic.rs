@@ -323,3 +323,44 @@ binary_case!(
     vec![2, 3],
     [0.0, 1.0, 1.0, 0.0, 0.0, 0.0]
 );
+
+macro_rules! unary_case {
+    ($name:ident, $op:literal, $attribute:expr, $case:expr, $expected:expr) => {
+        #[test]
+        fn $name() {
+            let nodes = vec![node($op, &["x"], $attribute)];
+            let (dims, input) = $case;
+            let (actual, shape) = evaluate!(nodes, vec![tensor!("x", dims, input)]);
+
+            let expected = $expected;
+            let extents: Vec<u64> = dims.iter().map(|extent| *extent as u64).collect();
+            assert_nan_positions!($op, actual, expected);
+            assert_close!($op, (actual, shape), expected, extents);
+        }
+    };
+}
+
+unary_case!(
+    onnx_lower_logic_not_flips_each_value,
+    "Not",
+    Vec::new(),
+    ([4], [0.0, 1.0, 1.0, 0.0]),
+    [1.0, 0.0, 0.0, 1.0]
+);
+
+// a negative zero is false
+unary_case!(
+    onnx_lower_logic_not_negative_zero_is_false,
+    "Not",
+    Vec::new(),
+    ([2], [-0.0, 1.0]),
+    [1.0, 0.0]
+);
+
+unary_case!(
+    onnx_lower_logic_not_keeps_the_shape,
+    "Not",
+    Vec::new(),
+    ([2, 2], [1.0, 0.0, 0.0, 1.0]),
+    [0.0, 1.0, 1.0, 0.0]
+);

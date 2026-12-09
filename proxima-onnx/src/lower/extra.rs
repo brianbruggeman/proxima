@@ -2534,3 +2534,23 @@ pub(super) fn lower_xor(
     bind_value(values, node, read.output(exactly_one));
     Ok(())
 }
+
+/// `1 - source` as `-source + 1`; exact for 0/1 inputs.
+fn complement(program: &mut Vec<Op>, source: NodeId, rank: usize) -> NodeId {
+    let negated = pointwise(program, ScalarOp::Negate, source, rank);
+    pointwise_constant(program, ScalarOp::Add, negated, 1.0, rank)
+}
+
+/// `Not(x) = 1 - x`: the input is 0/1 by the Bool contract.
+pub(super) fn lower_not(
+    program: &mut Vec<Op>,
+    values: &mut alloc::collections::BTreeMap<String, Value>,
+    node: &NodeProto<'_>,
+) -> Result<(), LowerError> {
+    let input = lookup(values, node, 0)?.clone();
+    let read = physical_read(node, &[&input])?;
+    let rank = read.extents.len();
+    let result = complement(program, input.node, rank);
+    bind_value(values, node, read.output(result));
+    Ok(())
+}
