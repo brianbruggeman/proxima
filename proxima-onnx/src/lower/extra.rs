@@ -2554,3 +2554,18 @@ pub(super) fn lower_not(
     bind_value(values, node, read.output(result));
     Ok(())
 }
+
+/// `IsNaN(x) = 1 - Equal(x, x)`: only NaN differs from itself.
+pub(super) fn lower_isnan(
+    program: &mut Vec<Op>,
+    values: &mut alloc::collections::BTreeMap<String, Value>,
+    node: &NodeProto<'_>,
+) -> Result<(), LowerError> {
+    let input = lookup(values, node, 0)?.clone();
+    let read = physical_read(node, &[&input])?;
+    let rank = read.extents.len();
+    let itself = pointwise_pair(program, ScalarOp::Equal, input.node, input.node, rank);
+    let result = complement(program, itself, rank);
+    bind_value(values, node, read.output(result));
+    Ok(())
+}

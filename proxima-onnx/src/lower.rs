@@ -777,6 +777,7 @@ pub const SUPPORTED_OPS: &[&str] = &[
     "Or",
     "Xor",
     "Not",
+    "IsNaN",
 ];
 
 fn lower_node(
@@ -882,6 +883,7 @@ fn lower_node(
         "Or" => lower_binary(program, values, node, ScalarOp::Maximum),
         "Xor" => extra::lower_xor(program, values, node),
         "Not" => extra::lower_not(program, values, node),
+        "IsNaN" => extra::lower_isnan(program, values, node),
         other => Err(LowerError::UnsupportedOp {
             name: node.name.to_string(),
             op_type: other.to_string(),

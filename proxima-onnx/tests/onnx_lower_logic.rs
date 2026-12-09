@@ -364,3 +364,39 @@ unary_case!(
     ([2, 2], [1.0, 0.0, 0.0, 1.0]),
     [0.0, 1.0, 1.0, 0.0]
 );
+
+// node test test_isnan: [-1.2, nan, inf, 2.8, -inf, inf]
+unary_case!(
+    onnx_lower_logic_isnan_node_example,
+    "IsNaN",
+    Vec::new(),
+    (
+        [6],
+        [
+            -1.2,
+            not_a_number!(),
+            infinity!(),
+            2.8,
+            -infinity!(),
+            infinity!()
+        ]
+    ),
+    [0.0, 1.0, 0.0, 0.0, 0.0, 0.0]
+);
+
+// negative zero and both infinities are not NaN
+unary_case!(
+    onnx_lower_logic_isnan_zero_and_infinities_are_numbers,
+    "IsNaN",
+    Vec::new(),
+    ([4], [-0.0, 0.0, -infinity!(), infinity!()]),
+    [0.0, 0.0, 0.0, 0.0]
+);
+
+unary_case!(
+    onnx_lower_logic_isnan_keeps_the_shape,
+    "IsNaN",
+    Vec::new(),
+    ([2, 2], [not_a_number!(), 1.0, 2.0, not_a_number!()]),
+    [1.0, 0.0, 0.0, 1.0]
+);
