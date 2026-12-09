@@ -11,7 +11,9 @@
 #![allow(clippy::expect_used)]
 
 use proxima_onnx::lower::{LowerError, lower_graph};
-use proxima_onnx::messages::{AttributeProto, GraphProto, NodeProto, TensorProto, ValueInfoProto};
+use proxima_onnx::messages::{
+    AttributeProto, GraphProto, NodeProto, SparseTensorProto, TensorProto, ValueInfoProto,
+};
 use proxima_tensor::cpu::evaluate_named;
 use proxima_tensor::op::ConstantLiteral;
 
@@ -277,5 +279,74 @@ fn onnx_constant_values_no_value_attribute_names_the_node() -> Check {
     assert_eq!(name, "constant_node");
     assert!(reason.contains("exactly one"), "{reason}");
     assert_ne!(name, "other_node");
+    Ok(())
+}
+
+fn index_tensor(dims: &[i64], values: &[i64]) -> TensorProto<'static> {
+    TensorProto {
+        dims: dims.to_vec(),
+        data_type: 7,
+        int64_data: values.to_vec(),
+        ..TensorProto::default()
+    }
+}
+
+fn sparse_attribute(
+    dense_dims: &[i64],
+    values: &[ConstantLiteral],
+    indices: TensorProto<'static>,
+) -> AttributeProto<'static> {
+    let sparse = SparseTensorProto {
+        values: Some(float_tensor("", &[values.len() as i64], values)),
+        indices: Some(indices),
+        dims: dense_dims.to_vec(),
+    };
+    AttributeProto {
+        name: "sparse_value",
+        sparse_tensor: Some(sparse),
+        ..AttributeProto::default()
+    }
+}
+
+// SparseTensorProto spec: indices [NNZ] are flat positions into the row-major dense tensor
+#[test]
+fn onnx_constant_values_sparse_value_with_flat_indices_scatters_dense() -> Check {
+    let attribute = sparse_attribute(&[2, 3], &[5.0, 7.0], index_tensor(&[2], &[1, 4]));
+    let actual = run(vec![constant("y", vec![attribute])], Vec::new())?;
+
+    assert_ne!(actual.1, vec![3, 2]);
+    assert_close!(
+        "flat sparse_value",
+        actual,
+        [0.0, 5.0, 0.0, 0.0, 7.0, 0.0],
+        vec![2, 3]
+    );
+    Ok(())
+}
+
+// indices [NNZ, rank] are coordinate rows: (0, 2) and (1, 1) of a [2, 3] tensor
+#[test]
+fn onnx_constant_values_sparse_value_with_coordinate_indices_scatters_dense() -> Check {
+    let attribute = sparse_attribute(&[2, 3], &[5.0, 7.0], index_tensor(&[2, 2], &[0, 2, 1, 1]));
+    let actual = run(vec![constant("y", vec![attribute])], Vec::new())?;
+
+    assert_close!(
+        "coordinate sparse_value",
+        actual,
+        [0.0, 0.0, 5.0, 0.0, 7.0, 0.0],
+        vec![2, 3]
+    );
+    Ok(())
+}
+
+// position 6 of a six-element tensor is out of range; position 5, the last, lowers
+#[test]
+fn onnx_constant_values_sparse_value_index_out_of_range_is_refused() -> Check {
+    let inside = sparse_attribute(&[2, 3], &[5.0], index_tensor(&[1], &[5]));
+    let outside = sparse_attribute(&[2, 3], &[5.0], index_tensor(&[1], &[6]));
+
+    run(vec![constant("y", vec![inside])], Vec::new())?;
+    let (_, reason) = refusal(vec![outside])?;
+    assert!(reason.contains("sparse_value"), "{reason}");
     Ok(())
 }

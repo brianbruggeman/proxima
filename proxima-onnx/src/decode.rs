@@ -22,8 +22,8 @@ use proxima_protocols::protobuf_wire::{Field, Fields, ParseError as WireError, d
 use crate::error::OnnxError;
 use crate::messages::{
     AttributeProto, Dimension, DimensionValue, GraphProto, ModelProto, NodeProto,
-    OperatorSetIdProto, TensorProto, TensorShapeProto, TypeProto, TypeProtoMap, TypeProtoTensor,
-    TypeValue, ValueInfoProto,
+    OperatorSetIdProto, SparseTensorProto, TensorProto, TensorShapeProto, TypeProto, TypeProtoMap,
+    TypeProtoTensor, TypeValue, ValueInfoProto,
 };
 
 /// One decoded top-level [`ModelProto`] field. This is also the FSM's event
@@ -337,6 +337,20 @@ fn decode_value_info(buf: &[u8]) -> Result<ValueInfoProto<'_>, OnnxError> {
     Ok(out)
 }
 
+fn decode_sparse_tensor(buf: &[u8]) -> Result<SparseTensorProto<'_>, OnnxError> {
+    let mut out = SparseTensorProto::default();
+    each_field(buf, |field| {
+        match field.field_number() {
+            1 => out.values = Some(decode_tensor(expect_bytes(field)?)?),
+            2 => out.indices = Some(decode_tensor(expect_bytes(field)?)?),
+            3 => push_i64_packed(field, &mut out.dims)?,
+            _ => {}
+        }
+        Ok(())
+    })?;
+    Ok(out)
+}
+
 fn decode_attribute(buf: &[u8]) -> Result<AttributeProto<'_>, OnnxError> {
     let mut out = AttributeProto::default();
     each_field(buf, |field| {
@@ -351,6 +365,7 @@ fn decode_attribute(buf: &[u8]) -> Result<AttributeProto<'_>, OnnxError> {
             5 => out.t = Some(decode_tensor(expect_bytes(field)?)?),
             6 => out.g = Some(decode_graph_proto(expect_bytes(field)?)?),
             14 => out.tp = Some(decode_type_proto(expect_bytes(field)?)?),
+            22 => out.sparse_tensor = Some(decode_sparse_tensor(expect_bytes(field)?)?),
             7 => push_f32_packed(field, &mut out.floats)?,
             8 => push_i64_packed(field, &mut out.ints)?,
             9 => out.strings.push(expect_bytes(field)?),

@@ -3452,9 +3452,9 @@ fn constant_error(node: &NodeProto<'_>, reason: String) -> LowerError {
 /// attribute it carries: `value` is the tensor as stored, `value_float` and
 /// `value_int` are rank 0, `value_floats` and `value_ints` rank 1. Integers
 /// become the same element type every other decoded tensor uses
-/// ([`decode_numeric_tensor`]). The string forms and `sparse_value` (the
-/// message is not parsed, see [`crate::messages::AttributeProto`]) are
-/// refused by name.
+/// ([`decode_numeric_tensor`]). `sparse_value` is
+/// scattered dense ([`sparse_payload`]); the string forms are refused by
+/// name.
 fn constant_payload(node: &NodeProto<'_>) -> Result<(Vec<u64>, Vec<ConstantLiteral>), LowerError> {
     let present: Vec<&AttributeProto<'_>> = node
         .attribute
@@ -3481,6 +3481,7 @@ fn attribute_payload(
         "value_floats" => Ok((vec_shape(attribute.floats.len()), attribute.floats.clone())),
         "value_int" => Ok((Vec::new(), alloc::vec![attribute.i as ConstantLiteral])),
         "value_ints" => Ok(ints_payload(&attribute.ints)),
+        "sparse_value" => sparse_payload(node, attribute),
         name => Err(refused_attribute(node, name)),
     }
 }
@@ -3491,15 +3492,149 @@ fn ints_payload(ints: &[i64]) -> (Vec<u64>, Vec<ConstantLiteral>) {
 }
 
 fn refused_attribute(node: &NodeProto<'_>, name: &str) -> LowerError {
-    let why = if name == "sparse_value" {
-        "SparseTensorProto is not parsed"
-    } else {
-        "string tensors are PROXIMAONNX-33"
-    };
     constant_error(
         node,
-        format!("Constant attribute \"{name}\" is not lowered: {why}"),
+        format!("Constant attribute \"{name}\" is not lowered: string tensors are PROXIMAONNX-33"),
     )
+}
+
+/// `sparse_value`: the COO `SparseTensorProto` scattered into its dense
+/// row-major tensor of shape `dims`, every unlisted position zero. `indices`
+/// is `[NNZ]` (flat positions) or `[NNZ, rank]` (coordinate rows).
+fn sparse_payload(
+    node: &NodeProto<'_>,
+    attribute: &AttributeProto<'_>,
+) -> Result<(Vec<u64>, Vec<ConstantLiteral>), LowerError> {
+    let (values, indices, dims) = sparse_message(node, attribute)?;
+    let elements = sparse_numbers(node, values)?;
+    let positions = sparse_numbers(node, indices)?;
+    let shape = sparse_shape(node, dims)?;
+    let width = sparse_row_width(node, &indices.dims, shape.len(), elements.len())?;
+    if positions.len() != elements.len() * width {
+        return Err(sparse_error(
+            node,
+            "indices hold a different count than values",
+        ));
+    }
+    let dense = sparse_scatter(node, &shape, &elements, positions.chunks(width))?;
+    Ok((shape, dense))
+}
+
+type SparseParts<'a, 'b> = (&'a TensorProto<'b>, &'a TensorProto<'b>, &'a [i64]);
+
+fn sparse_message<'a, 'b>(
+    node: &NodeProto<'_>,
+    attribute: &'a AttributeProto<'b>,
+) -> Result<SparseParts<'a, 'b>, LowerError> {
+    let parts = attribute.sparse_tensor.as_ref().and_then(|sparse| {
+        Some((
+            sparse.values.as_ref()?,
+            sparse.indices.as_ref()?,
+            sparse.dims.as_slice(),
+        ))
+    });
+    parts.ok_or_else(|| sparse_error(node, "needs a SparseTensorProto with values and indices"))
+}
+
+fn sparse_scatter<'a>(
+    node: &NodeProto<'_>,
+    shape: &[u64],
+    elements: &[ConstantLiteral],
+    rows: impl Iterator<Item = &'a [ConstantLiteral]>,
+) -> Result<Vec<ConstantLiteral>, LowerError> {
+    let mut dense = alloc::vec![0.0; shape.iter().product::<u64>() as usize];
+    for (row, &element) in rows.zip(elements) {
+        dense[sparse_flat_position(node, row, shape)?] = element;
+    }
+    Ok(dense)
+}
+
+fn sparse_numbers(
+    node: &NodeProto<'_>,
+    tensor: &TensorProto<'_>,
+) -> Result<Vec<ConstantLiteral>, LowerError> {
+    decode_numeric_tensor(tensor).map_err(|_| LowerError::UndecodableInitializer {
+        name: node.name.to_string(),
+        data_type: tensor.data_type,
+    })
+}
+
+fn sparse_error(node: &NodeProto<'_>, reason: &str) -> LowerError {
+    constant_error(
+        node,
+        format!("Constant attribute \"sparse_value\" {reason}"),
+    )
+}
+
+/// The dense extents; a negative extent or an element count that overflows is refused.
+fn sparse_shape(node: &NodeProto<'_>, dims: &[i64]) -> Result<Vec<u64>, LowerError> {
+    let shape = dims
+        .iter()
+        .map(|&extent| u64::try_from(extent).ok())
+        .collect::<Option<Vec<u64>>>();
+    let count = shape.as_ref().and_then(|shape| {
+        shape
+            .iter()
+            .try_fold(1u64, |total, &extent| total.checked_mul(extent))
+    });
+    match (shape, count) {
+        (Some(shape), Some(_)) => Ok(shape),
+        _ => Err(sparse_error(
+            node,
+            "has a negative or overflowing dims entry",
+        )),
+    }
+}
+
+/// Values per stored row: 1 for `[NNZ]` indices, `rank` for `[NNZ, rank]`.
+fn sparse_row_width(
+    node: &NodeProto<'_>,
+    index_dims: &[i64],
+    rank: usize,
+    stored: usize,
+) -> Result<usize, LowerError> {
+    match index_dims {
+        [count] if *count as usize == stored => Ok(1),
+        [count, width] if *count as usize == stored && *width as usize == rank => Ok(rank),
+        _ => Err(sparse_error(
+            node,
+            &format!("indices dims {index_dims:?} are neither [{stored}] nor [{stored}, {rank}]"),
+        )),
+    }
+}
+
+/// Row-major flat position of one stored row: one flat index, or a
+/// coordinate per axis; out of range is an error.
+fn sparse_flat_position(
+    node: &NodeProto<'_>,
+    row: &[ConstantLiteral],
+    shape: &[u64],
+) -> Result<usize, LowerError> {
+    let flat_extent = [shape.iter().product::<u64>()];
+    let extents = if row.len() == 1 {
+        &flat_extent[..]
+    } else {
+        shape
+    };
+    let mut flat = 0u64;
+    for (&coordinate, &extent) in row.iter().zip(extents) {
+        flat = flat * extent + sparse_coordinate(node, coordinate, extent)?;
+    }
+    Ok(flat as usize)
+}
+
+fn sparse_coordinate(
+    node: &NodeProto<'_>,
+    coordinate: ConstantLiteral,
+    extent: u64,
+) -> Result<u64, LowerError> {
+    if coordinate < 0.0 || coordinate as u64 >= extent {
+        return Err(sparse_error(
+            node,
+            &format!("index {coordinate} is outside extent {extent}"),
+        ));
+    }
+    Ok(coordinate as u64)
 }
 
 fn vec_shape(length: usize) -> Vec<u64> {

@@ -37,8 +37,8 @@ use proxima_protocols::protobuf_wire::encode_varint;
 
 use crate::messages::{
     AttributeProto, Dimension, DimensionValue, GraphProto, ModelProto, NodeProto,
-    OperatorSetIdProto, TensorProto, TensorShapeProto, TypeProto, TypeProtoMap, TypeProtoTensor,
-    TypeValue, ValueInfoProto,
+    OperatorSetIdProto, SparseTensorProto, TensorProto, TensorShapeProto, TypeProto, TypeProtoMap,
+    TypeProtoTensor, TypeValue, ValueInfoProto,
 };
 
 // `pub(crate)`: [`crate::lift`] reuses these same wire-primitive builders to
@@ -244,6 +244,9 @@ fn write_attribute(value: &AttributeProto<'_>) -> Vec<u8> {
     if let Some(type_proto) = &value.tp {
         push_len(14, &write_type_proto(type_proto), &mut buf);
     }
+    if let Some(sparse) = &value.sparse_tensor {
+        push_len(22, &write_sparse_tensor(sparse), &mut buf);
+    }
     push_packed_f32(7, &value.floats, &mut buf);
     push_packed_i64(8, &value.ints, &mut buf);
     for entry in &value.strings {
@@ -258,6 +261,19 @@ fn write_attribute(value: &AttributeProto<'_>) -> Vec<u8> {
     for type_proto in &value.type_protos {
         push_len(15, &write_type_proto(type_proto), &mut buf);
     }
+    buf
+}
+
+/// Serialize a [`SparseTensorProto`] (`onnx.proto3`).
+fn write_sparse_tensor(value: &SparseTensorProto<'_>) -> Vec<u8> {
+    let mut buf = Vec::new();
+    if let Some(values) = &value.values {
+        push_len(1, &write_tensor(values), &mut buf);
+    }
+    if let Some(indices) = &value.indices {
+        push_len(2, &write_tensor(indices), &mut buf);
+    }
+    push_packed_i64(3, &value.dims, &mut buf);
     buf
 }
 

@@ -13,7 +13,7 @@
 //!
 //! Only the nine messages named in this module's doc are decoded.
 //! Everything else `onnx.proto` defines --
-//! `SparseTensorProto`/`FunctionProto`/`TrainingInfoProto`/
+//! `FunctionProto`/`TrainingInfoProto`/
 //! `DeviceConfigurationProto`/multi-device sharding/`metadata_props` on any
 //! message/`TypeProto.Opaque` -- is unrecognized field traffic to this
 //! parser and is skipped exactly like any other unknown field number
@@ -92,6 +92,16 @@ pub struct ValueInfoProto<'a> {
     pub doc_string: &'a str,
 }
 
+/// `SparseTensorProto` (`onnx.proto3`): COO storage of a dense tensor of
+/// shape `dims`. `indices` is either `[NNZ]` (linear positions into the
+/// row-major dense tensor) or `[NNZ, rank]` (one coordinate row per value).
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct SparseTensorProto<'a> {
+    pub values: Option<TensorProto<'a>>,
+    pub indices: Option<TensorProto<'a>>,
+    pub dims: Vec<i64>,
+}
+
 /// `AttributeProto` (`onnx.proto3:138-201`). Exactly one of `f`/`i`/`s`/`t`/
 /// `g`/`sparse_tensor`/`tp`, or one of the `repeated` fields, is meaningful
 /// per instance -- `type_raw` (wire field 20) is the discriminator, decoded
@@ -108,6 +118,7 @@ pub struct AttributeProto<'a> {
     pub t: Option<TensorProto<'a>>,
     pub g: Option<GraphProto<'a>>,
     pub tp: Option<TypeProto<'a>>,
+    pub sparse_tensor: Option<SparseTensorProto<'a>>,
     pub floats: Vec<f32>,
     pub ints: Vec<i64>,
     pub strings: Vec<&'a [u8]>,
