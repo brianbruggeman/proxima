@@ -1059,15 +1059,6 @@ fn reduce_plan(
     if axes.is_empty() && attr_int(node, "noop_with_empty_axes").unwrap_or(0) == 0 {
         axes = (0..rank).collect();
     }
-    if let Some(&axis) = axes.iter().find(|&&axis| input.shape[axis] == 0) {
-        return Err(reject(
-            node,
-            alloc::format!(
-                "{} over the zero-extent axis {axis} (an empty set) is not lowered",
-                node.op_type
-            ),
-        ));
-    }
     let kept = (0..rank as u16)
         .filter(|axis| !axes.contains(&(*axis as usize)))
         .collect();

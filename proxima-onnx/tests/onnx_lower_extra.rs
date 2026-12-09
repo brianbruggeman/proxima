@@ -956,11 +956,38 @@ fn onnx_lower_extra_reduce_rejects_an_axis_out_of_range() {
     assert_rejected(&outcome, "ReduceL1", "axis 3");
 }
 
+// node test test_reduce_l1_empty_set: a 0-extent axis yields the seed, 0 for a sum
 #[test]
-fn onnx_lower_extra_reduce_rejects_an_empty_set() {
-    let outcome = reduce!("ReduceL1", Vec::new(), Some(&[1]), &[2, 0, 4], &[]);
+fn onnx_lower_extra_reduce_over_an_empty_set_yields_the_seed() {
+    let (actual, shape) =
+        reduce!("ReduceL1", Vec::new(), Some(&[1]), &[2, 0, 4], &[]).expect("lower ReduceL1");
 
-    assert_rejected(&outcome, "ReduceL1", "zero-extent");
+    assert_close!("ReduceL1", actual, [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]);
+    assert_eq!(shape, vec![2, 4]);
+}
+
+#[test]
+fn onnx_lower_extra_reduce_over_a_single_element_axis_is_not_the_seed() {
+    let (actual, shape) = reduce!(
+        "ReduceL1",
+        Vec::new(),
+        Some(&[1]),
+        &[2, 1, 4],
+        &[1.0, -2.0, 3.0, -4.0, 5.0, -6.0, 7.0, -8.0]
+    )
+    .expect("lower ReduceL1");
+
+    assert_close!("ReduceL1", actual, [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0]);
+    assert_eq!(shape, vec![2, 4]);
+}
+
+#[test]
+fn onnx_lower_reduce_mean_over_an_empty_set_is_not_a_number() {
+    let (actual, _) =
+        reduce!("ReduceMean", Vec::new(), None, &[2, 0, 4], &[]).expect("lower ReduceMean");
+
+    assert_eq!(actual.len(), 1);
+    assert!(actual.iter().all(|value| value.is_nan()), "{actual:?}");
 }
 
 // node test test_reduce_l2_do_not_keepdims_example: axes = [2], keepdims = 0; sqrt(1+4), sqrt(9+16), ...

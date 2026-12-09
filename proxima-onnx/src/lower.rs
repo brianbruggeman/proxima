@@ -4320,13 +4320,6 @@ fn lower_reduce_mean(
         .filter(|axis| !axes.contains(&(*axis as usize)))
         .collect();
     let count: u64 = axes.iter().map(|&axis| input.shape[axis]).product();
-    if count == 0 {
-        return Err(LowerError::UnsupportedShape {
-            name: node.name.to_string(),
-            op_type: node.op_type.to_string(),
-            reason: "ReduceMean over a zero-extent axis has no defined mean".to_string(),
-        });
-    }
     let sum_shape: Vec<u64> = kept
         .iter()
         .map(|&axis| input.shape[axis as usize])
