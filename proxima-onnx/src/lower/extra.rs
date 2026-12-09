@@ -2505,3 +2505,16 @@ pub(super) fn lower_less_or_equal(
     bind_value(values, node, result);
     Ok(())
 }
+
+/// `GreaterOrEqual(a, b) = Greater(a, b) + Equal(a, b)`, by
+/// [`greater_or_equal_of`].
+pub(super) fn lower_greater_or_equal(
+    program: &mut Vec<Op>,
+    values: &mut alloc::collections::BTreeMap<String, Value>,
+    node: &NodeProto<'_>,
+) -> Result<(), LowerError> {
+    let (lhs, rhs) = lookup_pair(values, node)?;
+    let result = greater_or_equal_of(program, node, &lhs, &rhs)?;
+    bind_value(values, node, result);
+    Ok(())
+}
