@@ -779,6 +779,7 @@ pub const SUPPORTED_OPS: &[&str] = &[
     "Not",
     "IsNaN",
     "IsInf",
+    "Sign",
 ];
 
 fn lower_node(
@@ -886,6 +887,7 @@ fn lower_node(
         "Not" => extra::lower_not(program, values, node),
         "IsNaN" => extra::lower_isnan(program, values, node),
         "IsInf" => extra::lower_isinf(program, values, node),
+        "Sign" => extra::lower_sign(program, values, node),
         other => Err(LowerError::UnsupportedOp {
             name: node.name.to_string(),
             op_type: other.to_string(),

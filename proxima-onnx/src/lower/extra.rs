@@ -2624,3 +2624,24 @@ pub(super) fn lower_isinf(
     bind_value(values, node, read.output(result));
     Ok(())
 }
+
+/// `Sign(x) = Greater(x, 0) - Greater(-x, 0)`, then `Select(not NaN, that, x)`
+/// so NaN maps to NaN as numpy's sign does (both gates are 0 for NaN, which
+/// would otherwise give 0). `-x > 0` is `x < 0` without a constant on the left.
+pub(super) fn lower_sign(
+    program: &mut Vec<Op>,
+    values: &mut alloc::collections::BTreeMap<String, Value>,
+    node: &NodeProto<'_>,
+) -> Result<(), LowerError> {
+    let input = lookup(values, node, 0)?.clone();
+    let read = physical_read(node, &[&input])?;
+    let rank = read.extents.len();
+    let negated = pointwise(program, ScalarOp::Negate, input.node, rank);
+    let above = positive_gate(program, input.node, rank);
+    let below = positive_gate(program, negated, rank);
+    let direction = pointwise_pair(program, ScalarOp::Subtract, above, below, rank);
+    let comparable = pointwise_pair(program, ScalarOp::Equal, input.node, input.node, rank);
+    let result = pointwise_select(program, comparable, direction, input.node, rank);
+    bind_value(values, node, read.output(result));
+    Ok(())
+}

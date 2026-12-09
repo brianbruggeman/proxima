@@ -471,3 +471,35 @@ unary_case!(
     ([2], [-0.0, not_a_number!()]),
     [0.0, 0.0]
 );
+
+// node test test_sign: -5..=5
+unary_case!(
+    onnx_lower_logic_sign_node_example,
+    "Sign",
+    Vec::new(),
+    (
+        [11],
+        [-5.0, -4.0, -3.0, -2.0, -1.0, 0.0, 1.0, 2.0, 3.0, 4.0, 5.0]
+    ),
+    [-1.0, -1.0, -1.0, -1.0, -1.0, 0.0, 1.0, 1.0, 1.0, 1.0, 1.0]
+);
+
+// NaN maps to NaN, the infinities to their sign, both zeros to zero
+unary_case!(
+    onnx_lower_logic_sign_nan_infinities_and_zeros,
+    "Sign",
+    Vec::new(),
+    (
+        [6],
+        [2.5, not_a_number!(), infinity!(), -infinity!(), -0.0, 0.0]
+    ),
+    [1.0, not_a_number!(), 1.0, -1.0, 0.0, 0.0]
+);
+
+unary_case!(
+    onnx_lower_logic_sign_keeps_the_shape,
+    "Sign",
+    Vec::new(),
+    ([2, 2], [-3.5, 0.0, 7.0, -0.5]),
+    [-1.0, 0.0, 1.0, -1.0]
+);
