@@ -97,6 +97,8 @@ pub enum ScalarOp {
     Erf,
     /// Largest integer not above the operand; a native scalar primitive every dialect spells directly.
     Floor,
+    /// Smallest integer not below the operand; a native scalar primitive every dialect spells directly.
+    Ceil,
     /// `lhs > rhs`, encoded as `1` where true and `0` where false in the
     /// output dtype, so a comparison is a number a body can multiply or select on.
     Greater,
@@ -122,7 +124,8 @@ impl ScalarOp {
             | Self::SquareRoot
             | Self::Tanh
             | Self::Erf
-            | Self::Floor => 1,
+            | Self::Floor
+            | Self::Ceil => 1,
             Self::Add
             | Self::Subtract
             | Self::Multiply

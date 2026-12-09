@@ -18024,3 +18024,8 @@ macro_rules! assert_rounds {
 fn floor_matches_the_rounding_probe_values() {
     assert_rounds!(ScalarOp::Floor, [2.0, -3.0, 3.0, -1.0, 100_000_000.0]);
 }
+
+#[test]
+fn ceil_matches_the_rounding_probe_values() {
+    assert_rounds!(ScalarOp::Ceil, [3.0, -2.0, 4.0, 0.0, 100_000_000.0]);
+}

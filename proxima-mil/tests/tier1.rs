@@ -205,8 +205,8 @@ fn tier1_census_table_covers_every_scalar_op() {
         .filter(|body| scalar_form(**body).operators().is_empty())
         .count();
 
-    assert_eq!(SCALAR_OPS.len(), 18);
-    assert_eq!(distinct.len(), 18);
+    assert_eq!(SCALAR_OPS.len(), 19);
+    assert_eq!(distinct.len(), 19);
     assert_eq!(unnamed, 0);
 }
 

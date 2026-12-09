@@ -258,3 +258,15 @@ fn metal_elementwise_kernel_text_spells_floor_through_the_dialect() {
         "the control token must not appear: {rendered}"
     );
 }
+
+#[test]
+fn metal_elementwise_kernel_text_spells_ceil_through_the_dialect() {
+    let dtype = elementwise_tanh_op(1).dtype;
+    let bound = elementwise_program(&[4], dtype, ScalarOp::Ceil, &[vec![0]]);
+    let rendered = render_pinned(&bound, &EmitKnobs::default());
+    assert!(rendered.contains("ceil("), "the kernel names ceil");
+    assert!(
+        !rendered.contains("floor("),
+        "the control token must not appear: {rendered}"
+    );
+}

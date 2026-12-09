@@ -41,6 +41,7 @@ pub(crate) fn scalar_op_expr(op: ScalarOp, args: &[&str]) -> String {
         ScalarOp::Tanh => format!("tanhf({})", args[0]),
         ScalarOp::Erf => format!("proxima_erf({})", args[0]),
         ScalarOp::Floor => format!("floorf({})", args[0]),
+        ScalarOp::Ceil => format!("ceilf({})", args[0]),
         ScalarOp::Greater => format!("(({} > {}) ? 1.0f : 0.0f)", args[0], args[1]),
         ScalarOp::Equal => format!("(({} == {}) ? 1.0f : 0.0f)", args[0], args[1]),
         ScalarOp::Select => format!("(({} != 0.0f) ? {} : {})", args[0], args[1], args[2]),
@@ -76,6 +77,7 @@ pub(crate) fn shuffle_combine(op: ScalarOp, accumulator: &str, shuffled: &str) -
         | ScalarOp::Tanh
         | ScalarOp::Erf
         | ScalarOp::Floor
+        | ScalarOp::Ceil
         | ScalarOp::Greater
         | ScalarOp::Equal
         | ScalarOp::Select => None,
