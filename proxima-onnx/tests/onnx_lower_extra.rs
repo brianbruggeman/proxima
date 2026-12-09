@@ -2890,3 +2890,18 @@ fn onnx_lower_extra_floor_node_example() {
 fn onnx_lower_extra_ceil_node_example() {
     assert_activation_on!("Ceil", Vec::new(), [-1.5, 1.2], [-1.0, 2.0]);
 }
+
+// node test test_round: halves go to the even neighbour, both signs
+#[test]
+fn onnx_lower_extra_round_node_ties_to_even() {
+    assert_activation_on!(
+        "Round",
+        Vec::new(),
+        [
+            0.1, 0.5, 0.9, 1.2, 1.5, 1.8, 2.3, 2.5, 2.7, -1.1, -1.5, -1.9, -2.2, -2.5, -2.8
+        ],
+        [
+            0.0, 0.0, 1.0, 1.0, 2.0, 2.0, 2.0, 2.0, 3.0, -1.0, -2.0, -2.0, -2.0, -2.0, -3.0
+        ]
+    );
+}

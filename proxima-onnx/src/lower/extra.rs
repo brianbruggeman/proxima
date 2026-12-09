@@ -2677,3 +2677,13 @@ pub(super) fn lower_ceil(
 ) -> Result<(), LowerError> {
     lower_rounding(program, values, node, ScalarOp::Ceil)
 }
+
+/// `Round(x)`, half to even: one [`ScalarOp::RoundEven`] through [`pointwise`], matching the
+/// ONNX `Round` definition (`round(2.5) = 2`, `round(-2.5) = -2`).
+pub(super) fn lower_round(
+    program: &mut Vec<Op>,
+    values: &mut alloc::collections::BTreeMap<String, Value>,
+    node: &NodeProto<'_>,
+) -> Result<(), LowerError> {
+    lower_rounding(program, values, node, ScalarOp::RoundEven)
+}
