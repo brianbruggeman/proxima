@@ -2599,3 +2599,112 @@ fn assert_packed_flat_block_parity(format: NumericFormat) {
         1e-3,
     );
 }
+
+const SEED_NEGATIVE_INFINITY_BITS: u32 = 0xff80_0000;
+const ONE_BITS: u32 = 0x3f80_0000;
+const THREE_BITS: u32 = 0x4040_0000;
+
+fn accumulator_dtype(numerics: &proxima_numeric::Numerics) -> DType {
+    let layout = numerics
+        .accumulator
+        .element_layout()
+        .expect("the accumulator is a scalar layout");
+    DType::Layout(layout)
+}
+
+fn named_input(dtype: DType, shape: Vec<Extent>) -> Op {
+    Op::Input {
+        dtype,
+        shape,
+        name: Some("x".into()),
+    }
+}
+
+fn empty_rows_elementwise_program(dtype: DType) -> Vec<Op> {
+    let mut program = Vec::new();
+    let shape = vec![Extent::Static(0), Extent::Static(3)];
+    let source = append(&mut program, named_input(dtype, shape));
+    let operands = vec![(source, IndexMap::Affine(projection(2, &[0, 1])))];
+    let node = Op::Elementwise {
+        dtype,
+        body: ScalarOp::Tanh,
+        operands,
+        name: None,
+    };
+    append(&mut program, node);
+    program
+}
+
+fn middle_axis_reduce_program(dtype: DType, middle: u32, fold: (ScalarOp, ReduceInit)) -> Vec<Op> {
+    let (body, init) = fold;
+    let mut program = Vec::new();
+    let shape = vec![Extent::Static(2), Extent::Static(middle), Extent::Static(4)];
+    let source = append(&mut program, named_input(dtype, shape));
+    let reduce = Reduce {
+        dtype,
+        body,
+        init,
+        operand: source,
+        in_map: IndexMap::Affine(projection(3, &[0, 1, 2])),
+        out_map: IndexMap::Affine(projection(3, &[0, 2])),
+        keep: Keep::Reduce,
+        name: None,
+    };
+    append(&mut program, Op::Reduce(reduce));
+    program
+}
+
+fn bits_of(evaluated: &proxima_tensor::cpu::Evaluated) -> Vec<u32> {
+    evaluated
+        .root()
+        .iter()
+        .map(|value| value.to_bits())
+        .collect()
+}
+
+fn root_bits_on_cpu_and_metal(program: &[Op], ones: usize) -> (Vec<u32>, Vec<u32>) {
+    let data = vec![1.0; ones];
+    let blocks = [QuantizedBlock::from(data.as_slice())];
+    let cpu = evaluate(program, &[], &[data.as_slice()], &[])
+        .expect("cpu evaluates the zero-extent program");
+    let metal = omega::execute(program, &[], &blocks, &[], NumericPolicy::default())
+        .expect("metal executes the zero-extent program on a real device");
+    (bits_of(&cpu), bits_of(&metal))
+}
+
+fn assert_seed_and_fold_on_metal(body: ScalarOp, init: ReduceInit, seed: u32, fold: u32) {
+    let dtype = accumulator_dtype(&proxima_numeric::Numerics::default());
+    let empty = middle_axis_reduce_program(dtype, 0, (body, init));
+    let populated = middle_axis_reduce_program(dtype, 3, (body, init));
+
+    let (cpu_seed, metal_seed) = root_bits_on_cpu_and_metal(&empty, 0);
+    let (cpu_fold, metal_fold) = root_bits_on_cpu_and_metal(&populated, 24);
+
+    assert_eq!(cpu_seed, vec![seed; 8], "{body:?} cpu seed");
+    assert_eq!(metal_seed, cpu_seed, "{body:?} over a 0 axis on metal");
+    assert_eq!(cpu_fold, vec![fold; 8], "{body:?} cpu control");
+    assert_eq!(metal_fold, cpu_fold, "{body:?} control on metal");
+}
+
+#[test]
+fn elementwise_over_a_zero_row_axis_dispatches_nothing_on_metal() {
+    let dtype = accumulator_dtype(&proxima_numeric::Numerics::default());
+    let program = empty_rows_elementwise_program(dtype);
+
+    let (cpu, metal) = root_bits_on_cpu_and_metal(&program, 0);
+
+    assert!(cpu.is_empty());
+    assert!(metal.is_empty());
+}
+
+#[test]
+fn reduce_over_a_zero_axis_writes_its_seed_on_metal_and_a_populated_axis_does_not() {
+    let negative_infinity = SEED_NEGATIVE_INFINITY_BITS;
+    assert_seed_and_fold_on_metal(ScalarOp::Add, ReduceInit::Zero, 0, THREE_BITS);
+    assert_seed_and_fold_on_metal(
+        ScalarOp::Maximum,
+        ReduceInit::NegativeInfinity,
+        negative_infinity,
+        ONE_BITS,
+    );
+}

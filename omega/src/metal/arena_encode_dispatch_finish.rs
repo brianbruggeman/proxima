@@ -4506,14 +4506,16 @@ pub(super) fn encode_op(
             .map(|(prepass, (buffer, shared_from))| (prepass, buffer, *shared_from)),
     );
     // a compacted grouped op launches exactly the tiles the prepass realized, read from the compaction
-    match (
-        compaction.as_ref(),
-        prepass.and_then(|resolved_prepass| resolved_prepass.indirect_offset),
-    ) {
-        (Some((buffer, _)), Some(offset)) => {
-            dispatch_indirect(encoder, &pipeline, grid, buffer, offset, bound.kind.name())?;
+    if bound.launches() {
+        match (
+            compaction.as_ref(),
+            prepass.and_then(|resolved_prepass| resolved_prepass.indirect_offset),
+        ) {
+            (Some((buffer, _)), Some(offset)) => {
+                dispatch_indirect(encoder, &pipeline, grid, buffer, offset, bound.kind.name())?;
+            }
+            _ => dispatch(encoder, &pipeline, grid, bound.kind.name())?,
         }
-        _ => dispatch(encoder, &pipeline, grid, bound.kind.name())?,
     }
     #[cfg(feature = "instrument")]
     if let Some(copy) = &capture_copy {
