@@ -493,7 +493,7 @@ fn relu_of_a_reshape_that_drops_a_real_unit_axis() -> TestResult {
     Ok(())
 }
 
-fn flatten_gemm_parameters() -> Vec<TensorProto<'static>> {
+fn flatten_contraction_parameters() -> Vec<TensorProto<'static>> {
     let cube = [1.0, -2.0, 3.0, -4.0, 5.0, 6.0, -7.0, 8.0];
     vec![
         float_tensor("x", &[2, 2, 2], &cube),
@@ -504,14 +504,14 @@ fn flatten_gemm_parameters() -> Vec<TensorProto<'static>> {
 /// Rows [1,0,3,0] and [5,6,0,8] against columns [1,1,1,1] and [1,2,3,4]:
 /// 4, 1+9=10 and 19, 5+12+32=49.
 #[test]
-fn relu_of_a_flatten_feeds_a_gemm_through_the_merged_read() -> TestResult {
+fn relu_of_a_flatten_feeds_a_contraction_through_the_merged_read() -> TestResult {
     let nodes = vec![
         node("Flatten", &["x"], "f", vec![int_attribute("axis", 1)]),
         node("Relu", &["f"], "r", vec![]),
         node("Gemm", &["r", "b"], "y", vec![]),
     ];
 
-    let actual = run(nodes, flatten_gemm_parameters())?;
+    let actual = run(nodes, flatten_contraction_parameters())?;
 
     assert_close!("viewed", actual, [4.0, 10.0, 19.0, 49.0], &[2, 2]);
     Ok(())
@@ -520,8 +520,8 @@ fn relu_of_a_flatten_feeds_a_gemm_through_the_merged_read() -> TestResult {
 /// A flatten plus a [1,1,1,1] bias is rows [2,-1,4,-3] and [6,7,-6,9]:
 /// 2, 2-2+12-12=0 and 16, 6+14-18+36=38.
 #[test]
-fn flatten_plus_a_bias_feeds_a_gemm_through_the_merged_read() -> TestResult {
-    let mut parameters = flatten_gemm_parameters();
+fn flatten_plus_a_bias_feeds_a_contraction_through_the_merged_read() -> TestResult {
+    let mut parameters = flatten_contraction_parameters();
     parameters.push(float_tensor("bias", &[4], &[1.0; 4]));
     let nodes = vec![
         node("Flatten", &["x"], "f", vec![int_attribute("axis", 1)]),
@@ -538,8 +538,8 @@ fn flatten_plus_a_bias_feeds_a_gemm_through_the_merged_read() -> TestResult {
 /// The flatten's transpose is [[1,5],[-2,6],[3,-7],[-4,8]]; a row of ones
 /// sums its columns: 1-2+3-4=-2 and 5+6-7+8=12.
 #[test]
-fn transpose_of_a_flatten_feeds_a_gemm_through_the_merged_read() -> TestResult {
-    let mut parameters = flatten_gemm_parameters();
+fn transpose_of_a_flatten_feeds_a_contraction_through_the_merged_read() -> TestResult {
+    let mut parameters = flatten_contraction_parameters();
     parameters.push(float_tensor("ones", &[1, 4], &[1.0; 4]));
     let nodes = vec![
         node("Flatten", &["x"], "f", vec![int_attribute("axis", 1)]),
@@ -730,7 +730,7 @@ fn mean_of_two_keepdims_means_averages_them_per_cell() -> TestResult {
 /// (graph outputs at the ONNX shape are ticket 66.)
 #[test]
 fn mean_of_a_flatten_and_a_bias_averages_each_cell() -> TestResult {
-    let mut parameters = flatten_gemm_parameters();
+    let mut parameters = flatten_contraction_parameters();
     parameters.push(float_tensor("bias", &[4], &[1.0, 2.0, 3.0, 4.0]));
     let nodes = vec![
         node("Flatten", &["x"], "f", vec![int_attribute("axis", 1)]),
@@ -936,7 +936,7 @@ fn identity_transpose_of_a_flatten_keeps_the_merged_read() -> TestResult {
         node("Gemm", &["t", "b"], "y", vec![]),
     ];
 
-    let actual = run(nodes, flatten_gemm_parameters())?;
+    let actual = run(nodes, flatten_contraction_parameters())?;
 
     assert_close!("viewed", actual, [-2.0, -10.0, 12.0, 28.0], &[2, 2]);
     Ok(())
