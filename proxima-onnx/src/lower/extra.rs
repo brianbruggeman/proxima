@@ -2645,3 +2645,26 @@ pub(super) fn lower_sign(
     bind_value(values, node, read.output(result));
     Ok(())
 }
+
+fn lower_rounding(
+    program: &mut Vec<Op>,
+    values: &mut alloc::collections::BTreeMap<String, Value>,
+    node: &NodeProto<'_>,
+    body: ScalarOp,
+) -> Result<(), LowerError> {
+    let input = lookup(values, node, 0)?.clone();
+    let read = physical_read(node, &[&input])?;
+    let rank = read.extents.len();
+    let result = pointwise(program, body, input.node, rank);
+    bind_value(values, node, read.output(result));
+    Ok(())
+}
+
+/// `Floor(x)`: one [`ScalarOp::Floor`] through [`pointwise`].
+pub(super) fn lower_floor(
+    program: &mut Vec<Op>,
+    values: &mut alloc::collections::BTreeMap<String, Value>,
+    node: &NodeProto<'_>,
+) -> Result<(), LowerError> {
+    lower_rounding(program, values, node, ScalarOp::Floor)
+}
