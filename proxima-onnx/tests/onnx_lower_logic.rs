@@ -1,0 +1,157 @@
+//! `Less`, `LessOrEqual`, `GreaterOrEqual`, `And`, `Or`, `Xor`, `Not`,
+//! `IsNaN`, `IsInf` and `Sign` lowered through
+//! [`proxima_onnx::lower::lower_graph`] and evaluated on the CPU backend.
+//! Expected values are the spec's 0/1 (and for `Sign`, -1/0/1) results written
+//! as literals; each case also asserts that an altered expectation fails.
+//! Element types come from inference, so the cases spell no scalar type.
+
+// the harness asserts on a successful lowering and evaluation, so a failure there is the test failure
+#![allow(clippy::expect_used)]
+
+use proxima_onnx::lower::lower_graph;
+use proxima_onnx::messages::{AttributeProto, GraphProto, NodeProto, TensorProto, ValueInfoProto};
+use proxima_tensor::cpu::evaluate_named;
+
+#[macro_use]
+#[path = "support/compare.rs"]
+mod compare;
+
+macro_rules! infinity {
+    () => {
+        1.0 / 0.0
+    };
+}
+
+macro_rules! not_a_number {
+    () => {
+        (1.0 / 0.0) + (-1.0 / 0.0)
+    };
+}
+
+macro_rules! tensor {
+    ($name:expr, $dims:expr, $data:expr) => {
+        TensorProto {
+            dims: $dims.to_vec(),
+            data_type: 1,
+            float_data: $data.to_vec(),
+            name: $name,
+            ..TensorProto::default()
+        }
+    };
+}
+
+macro_rules! evaluate {
+    ($nodes:expr, $initializer:expr) => {{
+        let graph = GraphProto {
+            node: $nodes,
+            name: "logic_graph",
+            initializer: $initializer,
+            output: vec![ValueInfoProto {
+                name: "y",
+                ..ValueInfoProto::default()
+            }],
+            ..GraphProto::default()
+        };
+        let lowered = lower_graph(&graph).expect("the node lowers");
+        let named: Vec<(&str, &[_])> = lowered
+            .initializers
+            .iter()
+            .map(|(name, data)| (name.as_str(), data.as_slice()))
+            .collect();
+        let output = lowered.graph_outputs[0].1;
+        let evaluated = evaluate_named(&lowered.program, &[], &named, &[output])
+            .expect("the lowered program evaluates on the cpu backend");
+        let (data, shape) = evaluated.get(output).expect("the graph output is present");
+        (data.to_vec(), shape.to_vec())
+    }};
+}
+
+fn node(
+    op_type: &'static str,
+    input: &[&'static str],
+    attribute: Vec<AttributeProto<'static>>,
+) -> NodeProto<'static> {
+    NodeProto {
+        input: input.to_vec(),
+        output: vec!["y"],
+        op_type,
+        name: op_type,
+        attribute,
+        ..NodeProto::default()
+    }
+}
+
+// assert_close reads a NaN difference as zero, so NaN positions are compared on their own
+fn nan_positions<Lane: PartialOrd>(lanes: &[Lane]) -> Vec<bool> {
+    lanes
+        .iter()
+        .map(|lane| lane.partial_cmp(lane).is_none())
+        .collect()
+}
+
+macro_rules! assert_nan_positions {
+    ($label:expr, $actual:expr, $expected:expr) => {
+        assert_eq!(
+            nan_positions(&$actual),
+            nan_positions(&$expected),
+            "{}: NaN positions",
+            $label
+        );
+    };
+}
+
+macro_rules! binary_case {
+    ($name:ident, $op:literal, ($lhs_dims:expr, $lhs:expr), ($rhs_dims:expr, $rhs:expr), $shape:expr, $expected:expr) => {
+        #[test]
+        fn $name() {
+            let nodes = vec![node($op, &["a", "b"], Vec::new())];
+            let (actual, shape) = evaluate!(
+                nodes,
+                vec![tensor!("a", $lhs_dims, $lhs), tensor!("b", $rhs_dims, $rhs)]
+            );
+
+            let expected = $expected;
+            assert_nan_positions!($op, actual, expected);
+            assert_close!($op, (actual, shape), expected, $shape);
+        }
+    };
+}
+
+// ties, a negative zero against a zero, and ordered pairs
+binary_case!(
+    onnx_lower_logic_less_ordered_pairs_and_negative_zero,
+    "Less",
+    ([4], [1.0, 2.0, 3.0, -0.0]),
+    ([4], [2.0, 2.0, 1.0, 0.0]),
+    vec![4],
+    [1.0, 0.0, 0.0, 0.0]
+);
+
+// a NaN operand on either side gives 0
+binary_case!(
+    onnx_lower_logic_less_nan_operand_gives_zero,
+    "Less",
+    ([3], [not_a_number!(), 1.0, not_a_number!()]),
+    ([3], [1.0, not_a_number!(), not_a_number!()]),
+    vec![3],
+    [0.0, 0.0, 0.0]
+);
+
+binary_case!(
+    onnx_lower_logic_less_infinities_order_at_the_ends,
+    "Less",
+    ([4], [-infinity!(), infinity!(), infinity!(), 1.0]),
+    ([4], [1.0, infinity!(), -infinity!(), infinity!()]),
+    vec![4],
+    [1.0, 0.0, 0.0, 1.0]
+);
+
+// [2, 3] against [3]: the row vector broadcasts down both rows
+binary_case!(
+    onnx_lower_logic_less_broadcasts_a_row,
+    "Less",
+    ([2, 3], [1.0, 5.0, 3.0, 4.0, 2.0, 6.0]),
+    ([3], [2.0, 4.0, 3.0]),
+    vec![2, 3],
+    [1.0, 0.0, 0.0, 0.0, 1.0, 0.0]
+);

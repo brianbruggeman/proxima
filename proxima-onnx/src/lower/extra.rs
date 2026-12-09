@@ -34,8 +34,8 @@ use proxima_tensor::{
 
 use super::{
     FoldState, LowerError, PhysicalRead, PoolPlan, Value, WindowSpec, attr_float, attr_int,
-    attr_ints, attr_str, bind_output, broadcast_shapes, build_elementwise, build_reduce,
-    constant_scalar, identity_pattern, lookup, lookup_materialized, materialize_view,
+    attr_ints, attr_str, bind_output, broadcast_shapes, build_elementwise, build_pointwise,
+    build_reduce, constant_scalar, identity_pattern, lookup, lookup_materialized, materialize_view,
     operand_pattern, optional_input, pad_axis, physical_read, plain_value, plan_pool,
     require_merged, resolve_constant_array, scalar_broadcast_pattern, single_term_axis,
     window_axis, window_materialize,
@@ -2449,4 +2449,29 @@ fn rms_normalize(
     let normalized = read_kept(program, plan, ScalarOp::Divide, plan.input.node, rms);
     let shape = &plan.input.shape;
     apply_parameter(program, node, ScalarOp::Multiply, normalized, scale, shape)
+}
+
+fn lookup_pair(
+    values: &alloc::collections::BTreeMap<String, Value>,
+    node: &NodeProto<'_>,
+) -> Result<(Value, Value), LowerError> {
+    Ok((
+        lookup(values, node, 0)?.clone(),
+        lookup(values, node, 1)?.clone(),
+    ))
+}
+
+/// `Less(a, b) = Greater(b, a)`: [`physical_read`]'s numpy broadcast with the
+/// operands swapped, so a NaN operand gives 0 as the spec's comparison does
+/// (`1 - Greater(a, b)` would give 1).
+pub(super) fn lower_less(
+    program: &mut Vec<Op>,
+    values: &mut alloc::collections::BTreeMap<String, Value>,
+    node: &NodeProto<'_>,
+) -> Result<(), LowerError> {
+    let (lhs, rhs) = lookup_pair(values, node)?;
+    let read = physical_read(node, &[&rhs, &lhs])?;
+    let result = build_pointwise(program, ScalarOp::Greater, [rhs.node, lhs.node], &read);
+    bind_value(values, node, read.output(result));
+    Ok(())
 }
