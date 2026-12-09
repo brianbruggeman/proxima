@@ -2905,3 +2905,67 @@ fn onnx_lower_extra_round_node_ties_to_even() {
         ]
     );
 }
+
+macro_rules! mod_outcome {
+    ($attribute:expr, $dividend:expr, $divisor:expr $(,)?) => {
+        run(
+            vec![node("Mod", &["x", "z"], "y", $attribute)],
+            vec![$dividend, $divisor],
+        )
+    };
+}
+
+// node test test_mod_mixed_sign_float32: fmod = 1 keeps the dividend's sign
+#[test]
+fn onnx_lower_extra_mod_float_fmod_takes_the_dividend_sign() {
+    let (actual, _) = mod_outcome!(
+        vec![int_attribute("fmod", 1)],
+        float_tensor("x", &[6], &[-4.3, 7.2, 5.0, 4.3, -7.2, 8.0]),
+        float_tensor("z", &[6], &[2.1, -1.4, 3.5, -2.1, 5.5, 1.0]),
+    )
+    .expect("lower Mod");
+
+    assert_close!("Mod", actual, [-0.1, 0.2, 1.5, 0.1, -1.7, 0.0]);
+}
+
+// Operators.md Mod: a floating input with fmod = 0 is an error; the message names the attribute
+#[test]
+fn onnx_lower_extra_mod_float_without_fmod_names_the_attribute() {
+    let outcome = mod_outcome!(
+        Vec::new(),
+        float_tensor("x", &[1], &[5.0]),
+        float_tensor("z", &[1], &[3.0]),
+    );
+
+    assert!(
+        matches!(&outcome, Err(LowerError::UnsupportedShape { reason, .. }) if reason.contains("fmod")),
+        "{outcome:?}"
+    );
+}
+
+// the control: the same pair with fmod = 1 lowers, so the error above comes from the attribute
+#[test]
+fn onnx_lower_extra_mod_float_with_fmod_one_does_not_name_the_attribute() {
+    let outcome = mod_outcome!(
+        vec![int_attribute("fmod", 1)],
+        float_tensor("x", &[1], &[5.0]),
+        float_tensor("z", &[1], &[3.0]),
+    );
+
+    assert!(outcome.is_ok(), "{outcome:?}");
+}
+
+// node tests test_mod_int64_fmod, test_mod_mixed_sign_int*: integer Mod waits for PROXIMAONNX-5
+#[test]
+fn onnx_lower_extra_mod_integer_names_proximaonnx_5() {
+    let outcome = mod_outcome!(
+        Vec::new(),
+        int64_tensor("x", &[5, -5]),
+        int64_tensor("z", &[3, 3]),
+    );
+
+    assert!(
+        matches!(&outcome, Err(LowerError::UnsupportedShape { reason, .. }) if reason.contains("PROXIMAONNX-5")),
+        "{outcome:?}"
+    );
+}

@@ -2687,3 +2687,60 @@ pub(super) fn lower_round(
 ) -> Result<(), LowerError> {
     lower_rounding(program, values, node, ScalarOp::RoundEven)
 }
+
+fn require_float_fmod(program: &[Op], node: &NodeProto<'_>, lhs: &Value) -> Result<(), LowerError> {
+    let integer = !program[lhs.node.0 as usize].dtype().is_float();
+    match (integer, attr_int(node, "fmod").unwrap_or(0)) {
+        (true, _) => Err(reject(
+            node,
+            "integer Mod (floor semantics) waits for PROXIMAONNX-5's integer storage".to_string(),
+        )),
+        (false, 1) => Ok(()),
+        (false, _) => Err(reject(
+            node,
+            "Mod on floating inputs requires the fmod attribute to be 1".to_string(),
+        )),
+    }
+}
+
+/// `Mod(a, b)` with `fmod = 1`: `a - b * Trunc(a / b)`, the C `fmod` sign rule, built from
+/// [`ScalarOp::Divide`], [`ScalarOp::Trunc`], [`ScalarOp::Multiply`] and [`ScalarOp::Subtract`].
+pub(super) fn lower_mod(
+    program: &mut Vec<Op>,
+    values: &mut alloc::collections::BTreeMap<String, Value>,
+    node: &NodeProto<'_>,
+) -> Result<(), LowerError> {
+    let lhs = lookup(values, node, 0)?.clone();
+    let rhs = lookup(values, node, 1)?.clone();
+    require_float_fmod(program, node, &lhs)?;
+    let out_shape = broadcast_shapes(node, &lhs.shape, &rhs.shape)?;
+    let rank = out_shape.len();
+    let read_lhs = (
+        lhs.node,
+        IndexMap::Affine(operand_pattern(&lhs, &out_shape)),
+    );
+    let read_rhs = (
+        rhs.node,
+        IndexMap::Affine(operand_pattern(&rhs, &out_shape)),
+    );
+    let quotient = build_elementwise(
+        program,
+        ScalarOp::Divide,
+        alloc::vec![read_lhs.clone(), read_rhs.clone()],
+    );
+    let whole = pointwise(program, ScalarOp::Trunc, quotient, rank);
+    let whole_read = (whole, IndexMap::Affine(identity_pattern(rank)));
+    let product = build_elementwise(
+        program,
+        ScalarOp::Multiply,
+        alloc::vec![whole_read, read_rhs],
+    );
+    let product_read = (product, IndexMap::Affine(identity_pattern(rank)));
+    let result = build_elementwise(
+        program,
+        ScalarOp::Subtract,
+        alloc::vec![read_lhs, product_read],
+    );
+    bind_output(values, node, 0, result, out_shape);
+    Ok(())
+}
