@@ -90,6 +90,7 @@ fn scan_program(bodies: &[(ScalarOp, ReduceInit)]) -> Lowered {
         initializers: Vec::new(),
         graph_inputs: vec!["x".to_owned()],
         graph_outputs: vec![("y".to_owned(), last)],
+        graph_output_shapes: Vec::new(),
         matmul_names: Vec::new(),
     }
 }
@@ -135,6 +136,7 @@ fn scatter_program() -> Lowered {
         initializers: Vec::new(),
         graph_inputs: vec!["x".to_owned(), "slots".to_owned()],
         graph_outputs: vec![("y".to_owned(), NodeId(2))],
+        graph_output_shapes: Vec::new(),
         matmul_names: Vec::new(),
     }
 }

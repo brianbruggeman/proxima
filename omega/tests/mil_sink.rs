@@ -54,6 +54,7 @@ fn program_of(program: Vec<Op>, outputs: Vec<(String, NodeId)>) -> Lowered {
         initializers: Vec::new(),
         graph_inputs: vec!["x".to_owned()],
         graph_outputs: outputs,
+        graph_output_shapes: Vec::new(),
         matmul_names: Vec::new(),
     }
 }

@@ -290,12 +290,14 @@ pub fn lower_graph_pinned_values_decoded(
     let inputs = (graph, pins, decoded, pinned_values);
     let graph_inputs = bind_leaves(inputs, &mut program, &mut values, &mut fold)?;
     let matmul_names = lower_nodes(graph, &mut program, &mut values, &mut fold)?;
-    let graph_outputs = bind_graph_outputs(graph, &mut program, &values, &mut fold)?;
+    let (graph_outputs, graph_output_shapes) =
+        bind_graph_outputs(graph, &mut program, &values, &mut fold)?;
     Ok(Lowered {
         program,
         initializers: fold.initializers,
         graph_inputs,
         graph_outputs,
+        graph_output_shapes,
         matmul_names,
     })
 }
@@ -455,36 +457,51 @@ fn lower_nodes(
     Ok(matmul_names)
 }
 
-/// The node of every declared graph output. An output that is itself a
-/// lower-time constant (a `Shape`/`Gather`/`Concat` fold chain) has no live
-/// `Op`, so one is materialized as a named leaf.
+type GraphOutputs = Vec<(String, NodeId)>;
+type GraphOutputShapes = Vec<(String, Vec<u64>)>;
+
+/// The node and logical shape of every declared graph output. An output that is
+/// itself a lower-time constant (a `Shape`/`Gather`/`Concat` fold chain) has no
+/// live `Op`, so one is materialized as a named leaf.
 fn bind_graph_outputs(
     graph: &GraphProto<'_>,
     program: &mut Vec<Op>,
     values: &BTreeMap<String, Value>,
     fold: &mut FoldState,
-) -> Result<Vec<(String, NodeId)>, LowerError> {
-    let mut graph_outputs = Vec::new();
+) -> Result<(GraphOutputs, GraphOutputShapes), LowerError> {
+    let (mut graph_outputs, mut graph_output_shapes) = (Vec::new(), Vec::new());
     for output in &graph.output {
-        let node = match lookup_by_name(values, output.name, "graph_output", graph.name) {
-            Ok(value) => value.node,
-            Err(_) => materialize_output(graph, output.name, program, fold)?,
-        };
+        let (node, shape) = bind_graph_output(graph, output.name, program, values, fold)?;
         graph_outputs.push((output.name.to_string(), node));
+        graph_output_shapes.push((output.name.to_string(), shape));
     }
-    Ok(graph_outputs)
+    Ok((graph_outputs, graph_output_shapes))
+}
+
+fn bind_graph_output(
+    graph: &GraphProto<'_>,
+    name: &str,
+    program: &mut Vec<Op>,
+    values: &BTreeMap<String, Value>,
+    fold: &mut FoldState,
+) -> Result<(NodeId, Vec<u64>), LowerError> {
+    match lookup_by_name(values, name, "graph_output", graph.name) {
+        Ok(value) => Ok((value.node, value.shape.clone())),
+        Err(_) => materialize_output(graph, name, program, fold),
+    }
 }
 
 /// A named leaf plus `initializers` entry for a graph output that only
-/// exists as folded constant data.
+/// exists as folded constant data, with that data's shape.
 fn materialize_output(
     graph: &GraphProto<'_>,
     name: &str,
     program: &mut Vec<Op>,
     fold: &mut FoldState,
-) -> Result<NodeId, LowerError> {
+) -> Result<(NodeId, Vec<u64>), LowerError> {
     let (shape, flat) = folded_output(graph, name, fold)?;
-    Ok(bind_folded_leaf(program, fold, name, &shape, flat))
+    let node = bind_folded_leaf(program, fold, name, &shape, flat);
+    Ok((node, shape))
 }
 
 fn folded_output(

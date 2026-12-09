@@ -391,6 +391,46 @@ fn evaluate_lowered(
     }
 }
 
+/// The ONNX shape of output `name` from [`Lowered::graph_output_shapes`]. The
+/// evaluated buffer keeps the element order but may carry another shape
+/// label, so the element counts must agree; a mismatch is a compare error
+/// naming both shapes, never a silent reshape.
+fn logical_output_shape<'lowered>(
+    lowered: &'lowered Lowered,
+    name: &str,
+    evaluated_len: usize,
+    evaluated_shape: &[u64],
+) -> Result<&'lowered [u64], Outcome> {
+    let Some((_, logical)) = lowered
+        .graph_output_shapes
+        .iter()
+        .find(|(shaped, _)| shaped == name)
+    else {
+        return Err(error(
+            Stage::Compare,
+            format!("output {name} has no graph_output_shapes entry"),
+        ));
+    };
+    let logical_len: u64 = logical.iter().product();
+    if logical_len != evaluated_len as u64 {
+        return Err(error(
+            Stage::Compare,
+            format!(
+                "output {name} logical shape {logical:?} holds {logical_len} elements, evaluated shape {evaluated_shape:?} holds {evaluated_len}"
+            ),
+        ));
+    }
+    Ok(logical)
+}
+
+fn shape_matches(shape: &[u64], expected: &[i64]) -> bool {
+    shape.len() == expected.len()
+        && shape
+            .iter()
+            .zip(expected)
+            .all(|(&extent, &dim)| i64::try_from(extent) == Ok(dim))
+}
+
 fn compare_outputs(lowered: &Lowered, evaluated: &Evaluated, wants: &[TensorProto<'_>]) -> Outcome {
     for (output, ((name, node), want_tensor)) in lowered.graph_outputs.iter().zip(wants).enumerate()
     {
@@ -407,15 +447,14 @@ fn compare_outputs(lowered: &Lowered, evaluated: &Evaluated, wants: &[TensorProt
         let Some((got, got_shape)) = evaluated.get(*node) else {
             return error(Stage::Evaluate, format!("output {name} was not returned"));
         };
-        let shape_matches = got_shape.len() == want_tensor.dims.len()
-            && got_shape
-                .iter()
-                .zip(&want_tensor.dims)
-                .all(|(&extent, &expected)| i64::try_from(extent) == Ok(expected));
-        if !shape_matches {
+        let logical = match logical_output_shape(lowered, name, got.len(), got_shape) {
+            Ok(logical) => logical,
+            Err(outcome) => return outcome,
+        };
+        if !shape_matches(logical, &want_tensor.dims) {
             return Outcome::ShapeFail {
                 output,
-                got: got_shape.to_vec(),
+                got: logical.to_vec(),
                 want: want_tensor.dims.clone(),
             };
         }
@@ -467,10 +506,13 @@ mod tests {
     use tempfile::TempDir;
 
     use super::*;
+    use proxima_onnx::lower::lower_graph;
+    use proxima_onnx::messages::AttributeProto;
     use proxima_onnx::{
         Dimension, DimensionValue, GraphProto, ModelProto, NodeProto, OperatorSetIdProto,
         TensorShapeProto, TypeProto, TypeProtoTensor, TypeValue, ValueInfoProto, write_model_proto,
     };
+    use proxima_tensor::op::ConstantLiteral;
 
     const SHAPE: [i64; 2] = [2, 3];
     // element type is inferred from TensorProto::float_data, never spelled here
@@ -516,11 +558,20 @@ mod tests {
     }
 
     fn model_bytes(op_type: &'static str, inputs: &[&'static str]) -> Vec<u8> {
+        model_bytes_with(op_type, inputs, Vec::new())
+    }
+
+    fn model_bytes_with(
+        op_type: &'static str,
+        inputs: &[&'static str],
+        attribute: Vec<AttributeProto<'static>>,
+    ) -> Vec<u8> {
         let node = NodeProto {
             input: inputs.to_vec(),
             output: vec!["sum"],
             name: "node_0",
             op_type,
+            attribute,
             ..NodeProto::default()
         };
         let graph = GraphProto {
@@ -706,5 +757,109 @@ mod tests {
             .collect::<Vec<_>>();
         assert_eq!(names, ["test_add", "test_sin"]);
         assert_eq!(results[0].1, Outcome::Pass);
+    }
+
+    // Flatten axis 0 of [2, 3]: the evaluated buffer keeps its [2, 3] label, the ONNX shape is [1, 6]
+    #[test]
+    fn a_flatten_output_is_checked_against_its_onnx_shape() {
+        let axis = AttributeProto {
+            name: "axis",
+            i: 0,
+            ..AttributeProto::default()
+        };
+        let model = model_bytes_with("Flatten", &["x"], vec![axis]);
+        let passing = write_test_dir_with_output_dims(&model, &[left()], &[left()], &[1, 6]);
+        let altered = write_test_dir_with_output_dims(&model, &[left()], &[left()], &SHAPE);
+
+        assert_eq!(run_node_test(passing.path()), Outcome::Pass);
+        assert_eq!(
+            run_node_test(altered.path()),
+            Outcome::ShapeFail {
+                output: 0,
+                got: vec![1, 6],
+                want: vec![2, 3]
+            }
+        );
+    }
+
+    fn add_lowered() -> Lowered {
+        let leaf = |name: &'static str, data: &[ConstantLiteral]| TensorProto {
+            dims: SHAPE.to_vec(),
+            data_type: FLOAT_DATA_TYPE,
+            float_data: data.to_vec(),
+            name,
+            ..TensorProto::default()
+        };
+        let node = NodeProto {
+            input: vec!["x", "y"],
+            output: vec!["sum"],
+            name: "add_node",
+            op_type: "Add",
+            ..NodeProto::default()
+        };
+        let graph = GraphProto {
+            node: vec![node],
+            name: "add_graph",
+            initializer: vec![
+                leaf("x", &left().float_data),
+                leaf("y", &right().float_data),
+            ],
+            output: vec![ValueInfoProto {
+                name: "sum",
+                ..ValueInfoProto::default()
+            }],
+            ..GraphProto::default()
+        };
+        lower_graph(&graph).expect("the add graph lowers")
+    }
+
+    fn compare_add(lowered: &Lowered) -> Outcome {
+        let named = lowered
+            .initializers
+            .iter()
+            .map(|(name, data)| (name.as_str(), data.as_slice()))
+            .collect::<Vec<_>>();
+        let nodes = lowered
+            .graph_outputs
+            .iter()
+            .map(|(_, node)| *node)
+            .collect::<Vec<_>>();
+        let evaluated =
+            evaluate_named(&lowered.program, &[], &named, &nodes).expect("the add graph evaluates");
+        let bytes = tensor_bytes(&SHAPE, &sum());
+        let wants = [decode_tensor(&bytes).expect("the expected tensor decodes")];
+        compare_outputs(lowered, &evaluated, &wants)
+    }
+
+    #[test]
+    fn a_logical_shape_with_another_element_count_than_the_buffer_is_a_compare_error() {
+        let mut lowered = add_lowered();
+        assert_eq!(compare_add(&lowered), Outcome::Pass);
+
+        lowered.graph_output_shapes[0].1 = vec![4];
+
+        assert_eq!(
+            compare_add(&lowered),
+            error(
+                Stage::Compare,
+                "output sum logical shape [4] holds 4 elements, evaluated shape [2, 3] holds 6"
+            )
+        );
+    }
+
+    #[test]
+    fn an_output_without_a_graph_output_shapes_entry_is_a_compare_error() {
+        let mut lowered = add_lowered();
+        assert_eq!(compare_add(&lowered), Outcome::Pass);
+
+        lowered.graph_output_shapes.clear();
+
+        assert_eq!(
+            compare_add(&lowered),
+            error(
+                Stage::Compare,
+                "output sum has no graph_output_shapes entry"
+            )
+        );
     }
 }

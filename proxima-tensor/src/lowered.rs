@@ -17,6 +17,15 @@ pub struct Lowered {
     pub initializers: Vec<(String, Vec<f32>)>,
     pub graph_inputs: Vec<String>,
     pub graph_outputs: Vec<(String, NodeId)>,
+    /// `(name, shape)` for every graph output, one entry per output, keyed by
+    /// the same name as [`Self::graph_outputs`] (like `initializers`): the ONNX
+    /// logical shape from the lowering's `Value.shape`. The evaluated buffer
+    /// of an output is row-major in the same element order but may carry a
+    /// different shape label (unit axes added by `Unsqueeze` or keepdims,
+    /// dropped by `Squeeze`, real axes merged by `Flatten` or `Reshape`), so
+    /// a consumer comparing against ONNX shapes reads this, not the evaluated
+    /// shape; no node is added to re-label it.
+    pub graph_output_shapes: Vec<(String, Vec<u64>)>,
     /// `(NodeId, onnx output tensor name)` for every ONNX `MatMul` node this
     /// graph declared, in `graph.node` order -- width-gate-decline task
     /// (2026-09-01): a `NodeId` alone ([`NodeId`]'s own doc: "index of an
