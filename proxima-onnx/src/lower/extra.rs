@@ -388,7 +388,7 @@ fn drop_virtual_axes(
     }
 }
 
-fn materialize_squeeze(
+pub(super) fn materialize_squeeze(
     program: &mut Vec<Op>,
     node: &NodeProto<'_>,
     input: &Value,

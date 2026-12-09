@@ -1981,8 +1981,11 @@ fn lower_matmul(
     values: &mut BTreeMap<String, Value>,
     node: &NodeProto<'_>,
 ) -> Result<(), LowerError> {
-    let lhs = contract_operand(program, node, lookup(values, node, 0)?)?;
-    let rhs = contract_operand(program, node, lookup(values, node, 1)?)?;
+    let lhs_raw = lookup(values, node, 0)?.clone();
+    let rhs_raw = lookup(values, node, 1)?.clone();
+    let dropped = [lhs_raw.shape.len() == 1, rhs_raw.shape.len() == 1];
+    let lhs = contract_side(program, node, &lhs_raw, true)?;
+    let rhs = contract_side(program, node, &rhs_raw, false)?;
     let (lhs_batch, rhs_batch) = contract_batches(node, &lhs, &rhs)?;
     let out_batch = broadcast_shapes(node, lhs_batch, rhs_batch)?;
     let groups = ContractGroups::of(node, &lhs, &rhs)?;
@@ -1991,8 +1994,8 @@ fn lower_matmul(
     let product = multiply_patterns(program, (lhs.node, lhs_pattern), (rhs.node, rhs_pattern));
     let out_map = groups.output_map(iter_rank, out_batch.len());
     let reduced = sum_product(program, product, iter_rank, out_map);
-    extra::bind_value(values, node, groups.output(reduced, &out_batch));
-    Ok(())
+    let full = groups.output(reduced, &out_batch);
+    bind_contraction_result(program, values, node, full, dropped)
 }
 
 fn multiply_patterns(
@@ -2210,6 +2213,62 @@ fn require_unmerged_batch(node: &NodeProto<'_>, value: &Value) -> Result<(), Low
         value.shape
     );
     Err(extra::reject(node, reason))
+}
+
+fn kept_axes(rank: usize, dropped: [bool; 2]) -> Vec<usize> {
+    (0..rank)
+        .filter(|&axis| !(dropped[0] && axis == rank - 2) && !(dropped[1] && axis == rank - 1))
+        .collect()
+}
+
+/// numpy `matmul` promotion of a 1-D operand: a left vector `[k]` reads as
+/// `[1, k]`, a right vector `[k]` as `[k, 1]`, the unit axis a virtual entry
+/// of a [`Value::view`] that [`broadcast_materialize`] pins with ones. Any
+/// other operand goes through [`contract_operand`].
+fn contract_side(
+    program: &mut Vec<Op>,
+    node: &NodeProto<'_>,
+    value: &Value,
+    is_lhs: bool,
+) -> Result<Value, LowerError> {
+    if value.shape.len() != 1 {
+        return contract_operand(program, node, value);
+    }
+    let vector = materialize_view(program, node, value)?;
+    let (shape, view) = if is_lhs {
+        (alloc::vec![1, vector.shape[0]], alloc::vec![None, Some(0)])
+    } else {
+        (alloc::vec![vector.shape[0], 1], alloc::vec![Some(0), None])
+    };
+    let promoted = Value {
+        node: vector.node,
+        shape: shape.clone(),
+        view: Some(view),
+        flatten_source: None,
+    };
+    let id = broadcast_materialize(program, node, &promoted, &shape)?;
+    Ok(plain_value(id, shape))
+}
+
+/// Binds `lower_matmul`'s result, dropping the unit axis each promoted 1-D
+/// operand added (the left's `m`, the right's `n`) through
+/// [`extra::materialize_squeeze`], the read `Squeeze` of a real axis uses.
+fn bind_contraction_result(
+    program: &mut Vec<Op>,
+    values: &mut BTreeMap<String, Value>,
+    node: &NodeProto<'_>,
+    full: Value,
+    dropped: [bool; 2],
+) -> Result<(), LowerError> {
+    if !dropped.contains(&true) {
+        extra::bind_value(values, node, full);
+        return Ok(());
+    }
+    let kept = kept_axes(full.shape.len(), dropped);
+    let shape = kept.iter().map(|&axis| full.shape[axis]).collect();
+    let value = extra::materialize_squeeze(program, node, &full, &kept, shape)?;
+    extra::bind_value(values, node, value);
+    Ok(())
 }
 
 /// The shared matmul core [`lower_matmul`] and [`lower_gemm`] both build:
