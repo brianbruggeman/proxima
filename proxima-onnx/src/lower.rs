@@ -771,6 +771,7 @@ pub const SUPPORTED_OPS: &[&str] = &[
     "GroupNormalization",
     "RMSNormalization",
     "Less",
+    "LessOrEqual",
 ];
 
 fn lower_node(
@@ -870,6 +871,7 @@ fn lower_node(
         "GroupNormalization" => extra::lower_group_normalization(program, values, node),
         "RMSNormalization" => extra::lower_rms_normalization(program, values, node),
         "Less" => extra::lower_less(program, values, node),
+        "LessOrEqual" => extra::lower_less_or_equal(program, values, node),
         other => Err(LowerError::UnsupportedOp {
             name: node.name.to_string(),
             op_type: other.to_string(),

@@ -2475,3 +2475,33 @@ pub(super) fn lower_less(
     bind_value(values, node, read.output(result));
     Ok(())
 }
+
+/// `Greater(lhs, rhs) + Equal(lhs, rhs)`: the two outcomes are exclusive, so
+/// the sum is the 0/1 result, and a NaN operand makes both 0.
+fn greater_or_equal_of(
+    program: &mut Vec<Op>,
+    node: &NodeProto<'_>,
+    lhs: &Value,
+    rhs: &Value,
+) -> Result<Value, LowerError> {
+    let read = physical_read(node, &[lhs, rhs])?;
+    let operands = [lhs.node, rhs.node];
+    let greater = build_pointwise(program, ScalarOp::Greater, operands, &read);
+    let equal = build_pointwise(program, ScalarOp::Equal, operands, &read);
+    let rank = read.extents.len();
+    let either = pointwise_pair(program, ScalarOp::Add, greater, equal, rank);
+    Ok(read.output(either))
+}
+
+/// `LessOrEqual(a, b) = Greater(b, a) + Equal(b, a)`: [`greater_or_equal_of`]
+/// with the operands swapped.
+pub(super) fn lower_less_or_equal(
+    program: &mut Vec<Op>,
+    values: &mut alloc::collections::BTreeMap<String, Value>,
+    node: &NodeProto<'_>,
+) -> Result<(), LowerError> {
+    let (lhs, rhs) = lookup_pair(values, node)?;
+    let result = greater_or_equal_of(program, node, &rhs, &lhs)?;
+    bind_value(values, node, result);
+    Ok(())
+}

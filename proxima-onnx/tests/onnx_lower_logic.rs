@@ -155,3 +155,42 @@ binary_case!(
     vec![2, 3],
     [1.0, 0.0, 0.0, 0.0, 1.0, 0.0]
 );
+
+// ties, a negative zero against a zero, and ordered pairs
+binary_case!(
+    onnx_lower_logic_less_or_equal_ordered_pairs_and_negative_zero,
+    "LessOrEqual",
+    ([4], [1.0, 2.0, 3.0, -0.0]),
+    ([4], [2.0, 2.0, 1.0, 0.0]),
+    vec![4],
+    [1.0, 1.0, 0.0, 1.0]
+);
+
+// a NaN operand on either side gives 0
+binary_case!(
+    onnx_lower_logic_less_or_equal_nan_operand_gives_zero,
+    "LessOrEqual",
+    ([3], [not_a_number!(), 1.0, not_a_number!()]),
+    ([3], [1.0, not_a_number!(), not_a_number!()]),
+    vec![3],
+    [0.0, 0.0, 0.0]
+);
+
+binary_case!(
+    onnx_lower_logic_less_or_equal_infinities_order_at_the_ends,
+    "LessOrEqual",
+    ([4], [-infinity!(), infinity!(), infinity!(), 1.0]),
+    ([4], [1.0, infinity!(), -infinity!(), infinity!()]),
+    vec![4],
+    [1.0, 1.0, 0.0, 1.0]
+);
+
+// [2, 3] against [3]: the row vector broadcasts down both rows
+binary_case!(
+    onnx_lower_logic_less_or_equal_broadcasts_a_row,
+    "LessOrEqual",
+    ([2, 3], [1.0, 5.0, 3.0, 4.0, 2.0, 6.0]),
+    ([3], [2.0, 4.0, 3.0]),
+    vec![2, 3],
+    [1.0, 0.0, 1.0, 0.0, 1.0, 0.0]
+);
