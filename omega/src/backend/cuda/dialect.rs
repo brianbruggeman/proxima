@@ -41,7 +41,7 @@ pub(crate) fn scalar_op_expr(op: ScalarOp, args: &[&str]) -> String {
         ScalarOp::Tanh => format!("tanhf({})", args[0]),
         ScalarOp::Erf => format!("proxima_erf({})", args[0]),
         ScalarOp::Greater => format!("(({} > {}) ? 1.0f : 0.0f)", args[0], args[1]),
-        ScalarOp::Equal => format!("((fabsf({} - {}) == 0.0f) ? 1.0f : 0.0f)", args[0], args[1]),
+        ScalarOp::Equal => format!("(({} == {}) ? 1.0f : 0.0f)", args[0], args[1]),
         ScalarOp::Select => format!("(({} != 0.0f) ? {} : {})", args[0], args[1], args[2]),
     }
 }
@@ -685,6 +685,13 @@ pub(crate) fn operand_read(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn equal_emits_an_ieee_comparison_so_equal_infinities_match() {
+        let source = scalar_op_expr(ScalarOp::Equal, &["a", "b"]);
+
+        assert_eq!(source, "((a == b) ? 1.0f : 0.0f)");
+    }
 
     #[test]
     fn the_maximum_lane_identity_is_the_negative_infinity_fold_start_in_every_row() {

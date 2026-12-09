@@ -59,6 +59,13 @@ fn terminal(program: &[Op]) -> NodeId {
 }
 
 #[test]
+fn equal_emits_an_ieee_comparison_so_equal_infinities_match() {
+    let source = super::dialect::scalar_op_expr(ScalarOp::Equal, &["a", "b"]);
+
+    assert_eq!(source, "((a == b) ? 1.0f : 0.0f)");
+}
+
+#[test]
 fn plain_and_saturating_e5m2_decode_every_code_alike_so_one_accessor_reads_both() {
     use proxima_numeric::float_layout_codec::decode;
 

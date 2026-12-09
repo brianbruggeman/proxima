@@ -34,7 +34,7 @@ pub(crate) fn scalar_op_expr(op: ScalarOp, args: &[&str]) -> String {
         ScalarOp::Tanh => format!("tanh({})", args[0]),
         ScalarOp::Erf => format!("proxima_erf({})", args[0]),
         ScalarOp::Greater => format!("select(0.0, 1.0, {} > {})", args[0], args[1]),
-        ScalarOp::Equal => format!("select(0.0, 1.0, abs({} - {}) == 0.0)", args[0], args[1]),
+        ScalarOp::Equal => format!("select(0.0, 1.0, {} == {})", args[0], args[1]),
         ScalarOp::Select => format!("select({}, {}, {} != 0.0)", args[2], args[1], args[0]),
     }
 }
@@ -698,6 +698,13 @@ impl Wgsl {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn equal_emits_an_ieee_comparison_so_equal_infinities_match() {
+        let source = scalar_op_expr(ScalarOp::Equal, &["a", "b"]);
+
+        assert_eq!(source, "select(0.0, 1.0, a == b)");
+    }
 
     #[test]
     fn subgroup_combine_fn_rejects_a_non_cooperative_reduce_op() {
