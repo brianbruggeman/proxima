@@ -3004,6 +3004,10 @@ pub(super) fn dtype_or_error(
     })
 }
 
+pub(super) fn is_index_tagged(program: &[Op], node: NodeId) -> bool {
+    dtype_of(program, node) == Some(DType::INT32)
+}
+
 /// Retag `node` as an `IndexMap::Computed` index operand.
 // `IndexMap::Computed`'s own doc requires an integer `indices` `DType`.
 // Most producers (a graph input feeding `Gather` directly, or
@@ -3021,7 +3025,7 @@ pub(super) fn dtype_or_error(
 // not knowable there, that function's own doc) is the one case that
 // needs it.
 pub(super) fn as_index(program: &mut Vec<Op>, node: NodeId, rank: usize) -> NodeId {
-    if dtype_of(program, node) == Some(DType::INT32) {
+    if is_index_tagged(program, node) {
         return node;
     }
     build_elementwise_dtype(
@@ -3215,6 +3219,19 @@ fn gather_base(
     }
 }
 
+fn gather_index_operand(
+    program: &mut Vec<Op>,
+    indices: NodeId,
+    indices_dtype: DType,
+    (real_rank, extent): (usize, u64),
+) -> NodeId {
+    let is_leaf = matches!(program.get(indices.0 as usize), Some(Op::Input { .. }));
+    if is_index_tagged(program, indices) && !is_leaf {
+        return indices;
+    }
+    wrap_negative_indices(program, indices, indices_dtype, real_rank, extent)
+}
+
 fn gather_op(
     program: &mut Vec<Op>,
     node: &NodeProto<'_>,
@@ -3222,12 +3239,14 @@ fn gather_op(
     indices: &Value,
     (axis, covered): (usize, &[usize]),
 ) -> Result<NodeId, LowerError> {
-    dtype_or_error(program, indices.node, node)?;
+    let indices_dtype = dtype_or_error(program, indices.node, node)?;
     let real_rank = (0..indices.shape.len())
         .filter(|&at| real_axis_of(indices, at).is_some())
         .count();
+    let extent = data.shape[axis];
+    let wrapped = gather_index_operand(program, indices.node, indices_dtype, (real_rank, extent));
     let gathered_map = IndexMap::Computed {
-        indices: as_index(program, indices.node, real_rank),
+        indices: as_index(program, wrapped, real_rank),
         index_map: gather_index_map(axis, indices, covered),
         base: gather_base(data.shape.len(), indices.shape.len(), (axis, covered)),
         gathered_dim: axis as u16,
@@ -5045,6 +5064,63 @@ fn build_elementwise_dtype(
             operands,
             name: None,
         },
+    )
+}
+
+/// ONNX `Gather` indices lie in `[-extent, extent - 1]`, negatives counted
+/// from the end: `Select(0 > idx, idx + extent, idx)` in the index's own
+/// dtype, which [`as_index`] then tags for [`IndexMap::Computed`]. An index
+/// still out of range after wrapping stays the evaluator's error.
+fn wrap_negative_indices(
+    program: &mut Vec<Op>,
+    indices: NodeId,
+    indices_dtype: DType,
+    indices_rank: usize,
+    extent: u64,
+) -> NodeId {
+    let negative = indices_below_zero(program, indices, indices_rank);
+    let shifted = indices_plus_extent(program, indices, indices_rank, extent);
+    let read = || IndexMap::Affine(identity_pattern(indices_rank));
+    build_elementwise_dtype(
+        program,
+        indices_dtype,
+        ScalarOp::Select,
+        alloc::vec![(negative, read()), (shifted, read()), (indices, read())],
+    )
+}
+
+fn indices_below_zero(program: &mut Vec<Op>, indices: NodeId, indices_rank: usize) -> NodeId {
+    let zero = constant_scalar(program, 0.0);
+    build_elementwise(
+        program,
+        ScalarOp::Greater,
+        alloc::vec![
+            (
+                zero,
+                IndexMap::Affine(scalar_broadcast_pattern(indices_rank))
+            ),
+            (indices, IndexMap::Affine(identity_pattern(indices_rank))),
+        ],
+    )
+}
+
+fn indices_plus_extent(
+    program: &mut Vec<Op>,
+    indices: NodeId,
+    indices_rank: usize,
+    extent: u64,
+) -> NodeId {
+    let extent_const = constant_scalar(program, extent as _);
+    build_elementwise(
+        program,
+        ScalarOp::Add,
+        alloc::vec![
+            (indices, IndexMap::Affine(identity_pattern(indices_rank))),
+            (
+                extent_const,
+                IndexMap::Affine(scalar_broadcast_pattern(indices_rank))
+            ),
+        ],
     )
 }
 

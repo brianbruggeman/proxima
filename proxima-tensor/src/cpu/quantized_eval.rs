@@ -2972,8 +2972,10 @@ pub(super) fn live_count<B>(buffers: &[Option<B>]) -> usize {
 // `indices` — is f32: every buffer slot derefs to `[f32]` regardless of
 // which `B: Deref<Target = [f32]>` backs it (owned `Vec<f32>` or borrowed
 // `Cow<[f32]>`), indices included (an index value is an exact integer
-// carried as f32, per the module doc), so a gather's `indices` node is the
-// one deliberate exception to the f32 rule rather than a second buffer kind.
+// carried as f32, per the module doc), so the gather's index subgraph (its
+// `indices` nodes plus the inputs read only through them, such as a
+// negative-index wrap) is the one deliberate exception to the f32 rule
+// rather than a second buffer kind.
 //
 // The real boundary this enforces is narrower than "f32-only" now reads:
 // this function only gates `evaluate`/`evaluate_parallel`, the SIMD-tuned
@@ -3005,6 +3007,7 @@ pub(super) fn reject_non_float32(
     quantized_weights: &BTreeSet<NodeId>,
 ) -> Result<(), TensorError> {
     let index_nodes = index_node_ids(program);
+    let index_subgraph = index_subgraph_ids(program);
     let referenced_nodes = referenced_node_ids(program);
     for (position, expr) in program.iter().enumerate() {
         let node = NodeId(position as u32);
@@ -3026,6 +3029,7 @@ pub(super) fn reject_non_float32(
         // node that IS unconditionally evaluated, so it stays rejected.
         let is_unreferenced_input =
             matches!(expr, Op::Input { .. }) && !referenced_nodes.contains(&node);
+        let is_index_input = matches!(expr, Op::Input { .. }) && index_subgraph.contains(&node);
         let is_wide_island_node = expr.dtype() == DType::FLOAT64
             && matches!(
                 expr,
@@ -3035,6 +3039,7 @@ pub(super) fn reject_non_float32(
             && !index_nodes.contains(&node)
             && !is_quantized_weight
             && !is_unreferenced_input
+            && !is_index_input
             && !is_wide_island_node
         {
             return Err(TensorError::NotLowerable {
@@ -3111,6 +3116,72 @@ pub(super) fn referenced_node_ids(program: &[Op]) -> BTreeSet<NodeId> {
         }
     }
     nodes
+}
+
+fn data_operand_edges(program: &[Op]) -> Vec<(NodeId, NodeId)> {
+    let mut edges = Vec::new();
+    for (position, expr) in program.iter().enumerate() {
+        let reader = NodeId(position as u32);
+        match expr {
+            Op::Elementwise { operands, .. } => {
+                edges.extend(operands.iter().map(|(operand, _)| (reader, *operand)));
+            }
+            Op::Reduce(fold) => edges.push((reader, fold.operand)),
+            Op::Input { .. } | Op::Iota { .. } | Op::Constant { .. } => {}
+        }
+    }
+    edges
+}
+
+/// The gather's index subgraph: every [`index_node_ids`] node plus the
+/// operands its elementwise nodes read transitively (a negative-index wrap's
+/// compare, add and select over an index input), minus any node some node
+/// outside the subgraph also reads as data. A non-float32 input outside this
+/// set feeds ordinary arithmetic and stays rejected by [`reject_non_float32`].
+fn index_subgraph_ids(program: &[Op]) -> BTreeSet<NodeId> {
+    let edges = data_operand_edges(program);
+    let mut members = index_node_ids(program);
+    grow_through_elementwise(program, &edges, &mut members);
+    prune_escaping(&edges, &mut members);
+    members
+}
+
+fn grow_through_elementwise(
+    program: &[Op],
+    edges: &[(NodeId, NodeId)],
+    members: &mut BTreeSet<NodeId>,
+) {
+    loop {
+        let grown: Vec<NodeId> = edges
+            .iter()
+            .filter(|(reader, operand)| {
+                members.contains(reader)
+                    && !members.contains(operand)
+                    && matches!(program.get(reader.0 as usize), Some(Op::Elementwise { .. }))
+            })
+            .map(|(_, operand)| *operand)
+            .collect();
+        if grown.is_empty() {
+            return;
+        }
+        members.extend(grown);
+    }
+}
+
+fn prune_escaping(edges: &[(NodeId, NodeId)], members: &mut BTreeSet<NodeId>) {
+    loop {
+        let escaping: Vec<NodeId> = edges
+            .iter()
+            .filter(|(reader, operand)| !members.contains(reader) && members.contains(operand))
+            .map(|(_, operand)| *operand)
+            .collect();
+        if escaping.is_empty() {
+            return;
+        }
+        for operand in escaping {
+            members.remove(&operand);
+        }
+    }
 }
 
 /// Whether `node` appears, anywhere in `program`, ONLY as one operand of a
