@@ -2518,3 +2518,19 @@ pub(super) fn lower_greater_or_equal(
     bind_value(values, node, result);
     Ok(())
 }
+
+/// `Xor(a, b) = Equal(a + b, 1)`: the inputs are 0/1 by the Bool contract, so
+/// the sum is 1 exactly when one is set.
+pub(super) fn lower_xor(
+    program: &mut Vec<Op>,
+    values: &mut alloc::collections::BTreeMap<String, Value>,
+    node: &NodeProto<'_>,
+) -> Result<(), LowerError> {
+    let (lhs, rhs) = lookup_pair(values, node)?;
+    let read = physical_read(node, &[&lhs, &rhs])?;
+    let sum = build_pointwise(program, ScalarOp::Add, [lhs.node, rhs.node], &read);
+    let rank = read.extents.len();
+    let exactly_one = pointwise_constant(program, ScalarOp::Equal, sum, 1.0, rank);
+    bind_value(values, node, read.output(exactly_one));
+    Ok(())
+}
