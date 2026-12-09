@@ -797,6 +797,9 @@ pub(super) fn elementwise_width_generic_step(
             elementwise_width_unary_monomorphic(|value| value.floor(), spans[0], row)
         }
         ScalarOp::Ceil => elementwise_width_unary_monomorphic(|value| value.ceil(), spans[0], row),
+        ScalarOp::RoundEven => {
+            elementwise_width_unary_monomorphic(|value| value.round_ties_even(), spans[0], row)
+        }
         ScalarOp::Add => {
             elementwise_width_binary_monomorphic(|a: f32, b: f32| a + b, spans[0], spans[1], row)
         }
@@ -999,6 +1002,9 @@ pub(super) fn elementwise_width_unary(op: ScalarOp, span: OperandSpan, out: &mut
         ScalarOp::Erf => elementwise_width_unary_monomorphic(erf_f32, span, out),
         ScalarOp::Floor => elementwise_width_unary_monomorphic(|value| value.floor(), span, out),
         ScalarOp::Ceil => elementwise_width_unary_monomorphic(|value| value.ceil(), span, out),
+        ScalarOp::RoundEven => {
+            elementwise_width_unary_monomorphic(|value| value.round_ties_even(), span, out)
+        }
         ScalarOp::Add
         | ScalarOp::Subtract
         | ScalarOp::Multiply
@@ -1092,6 +1098,7 @@ pub(super) fn elementwise_width_binary(
         | ScalarOp::Erf
         | ScalarOp::Floor
         | ScalarOp::Ceil
+        | ScalarOp::RoundEven
         | ScalarOp::Select => {
             unreachable!("BodyShape::Binary only ever carries an arity-2 ScalarOp")
         }
@@ -1680,6 +1687,7 @@ pub(super) fn apply_scalar_op(op: ScalarOp, operands: &[f32]) -> f32 {
         ScalarOp::Erf => erf_f32(operands[0]),
         ScalarOp::Floor => operands[0].floor(),
         ScalarOp::Ceil => operands[0].ceil(),
+        ScalarOp::RoundEven => operands[0].round_ties_even(),
         ScalarOp::Greater => f32::from(u8::from(operands[0] > operands[1])),
         ScalarOp::Equal => f32::from(u8::from(exactly_equal(operands[0], operands[1]))),
         ScalarOp::Select => {

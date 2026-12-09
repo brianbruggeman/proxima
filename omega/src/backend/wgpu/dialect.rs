@@ -35,6 +35,7 @@ pub(crate) fn scalar_op_expr(op: ScalarOp, args: &[&str]) -> String {
         ScalarOp::Erf => format!("proxima_erf({})", args[0]),
         ScalarOp::Floor => format!("floor({})", args[0]),
         ScalarOp::Ceil => format!("ceil({})", args[0]),
+        ScalarOp::RoundEven => Wgsl::default().intrinsic(Intrinsic::RoundEven, args),
         ScalarOp::Greater => format!("select(0.0, 1.0, {} > {})", args[0], args[1]),
         ScalarOp::Equal => format!("select(0.0, 1.0, {} == {})", args[0], args[1]),
         ScalarOp::Select => format!("select({}, {}, {} != 0.0)", args[2], args[1], args[0]),
@@ -61,6 +62,7 @@ fn subgroup_combine_fn(op: ScalarOp) -> Option<&'static str> {
         | ScalarOp::Erf
         | ScalarOp::Floor
         | ScalarOp::Ceil
+        | ScalarOp::RoundEven
         | ScalarOp::Greater
         | ScalarOp::Equal
         | ScalarOp::Select => None,

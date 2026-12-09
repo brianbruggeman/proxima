@@ -136,7 +136,7 @@ fn mil_census_scalar_ops_table_matches_the_probe() -> Result<()> {
     let probe = fixture("mil_ops_probe.txt")?;
 
     ensure!(
-        SCALAR_OPS.len() == 19,
+        SCALAR_OPS.len() == 20,
         "the table lists {} scalar ops",
         SCALAR_OPS.len()
     );
