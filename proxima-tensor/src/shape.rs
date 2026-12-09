@@ -244,7 +244,18 @@ impl ShapeTable {
 
         match reduce.keep {
             Keep::Scan => Ok(iter_extents),
-            Keep::Reduce => project_output_shape(here, &reduce.out_map, &iter_extents),
+            Keep::Reduce => {
+                if reduce.init == ReduceInit::FirstElement
+                    && reduces_empty_axis(&reduce.out_map, &iter_extents)
+                {
+                    return Err(TensorError::NotLowerable {
+                        node: here,
+                        reason: "ReduceInit::FirstElement over a zero-extent axis: no first \
+                                 element exists to seed the result",
+                    });
+                }
+                project_output_shape(here, &reduce.out_map, &iter_extents)
+            }
         }
     }
 
@@ -538,6 +549,21 @@ fn check_pattern_axes(here: NodeId, pattern: &IndexPattern) -> Result<(), Tensor
     Ok(())
 }
 
+/// Whether a reduce output drops an iteration axis of extent 0, so the fold
+/// over it has no element at all.
+fn reduces_empty_axis(out_map: &IndexMap, iter_extents: &[u64]) -> bool {
+    let kept: Vec<u16> = out_map
+        .affine()
+        .axes
+        .iter()
+        .flat_map(|axis| axis.terms.iter().map(|term| term.axis))
+        .collect();
+    iter_extents
+        .iter()
+        .enumerate()
+        .any(|(axis, extent)| *extent == 0 && !kept.contains(&(axis as u16)))
+}
+
 fn bounds_check(
     here: NodeId,
     axis_index: u16,
@@ -545,6 +571,14 @@ fn bounds_check(
     extents: &[u64],
     operand_extent: u64,
 ) -> Result<(), TensorError> {
+    // a zero-extent term iterates nothing, so no index is ever read
+    if axis
+        .terms
+        .iter()
+        .any(|term| extents[term.axis as usize] == 0)
+    {
+        return Ok(());
+    }
     let mut max_index = i64::from(axis.offset);
     let mut min_index = i64::from(axis.offset);
     for term in &axis.terms {
@@ -1007,6 +1041,67 @@ mod tests {
     use proxima_numeric::DType;
     use crate::map::{self, AxisTerm};
     use crate::op::{Extent, ReduceInit, ScalarOp, append};
+    use smallvec::SmallVec;
+
+    fn shifted_axis(offset: i32) -> AxisIndex {
+        AxisIndex {
+            terms: SmallVec::from_slice(&[AxisTerm::projection(0)]),
+            offset,
+            len: None,
+        }
+    }
+
+    #[test]
+    fn a_slice_at_the_end_of_an_axis_reads_nothing_when_its_extent_is_zero() {
+        let empty = bounds_check(NodeId(1), 0, &shifted_axis(5), &[0], 5);
+        let one_element = bounds_check(NodeId(1), 0, &shifted_axis(5), &[1], 5);
+
+        assert_eq!(empty, Ok(()));
+        assert_eq!(
+            one_element,
+            Err(TensorError::IndexOutOfBounds {
+                node: NodeId(1),
+                dim: 0
+            }),
+            "the extent-1 control still reads past the end"
+        );
+    }
+
+    fn max_over_axis_one(operand: NodeId, dtype: DType, init: ReduceInit) -> Op {
+        Op::Reduce(Reduce {
+            dtype,
+            body: ScalarOp::Maximum,
+            init,
+            operand,
+            in_map: IndexMap::Affine(map::projection(3, &[0, 1, 2])),
+            out_map: IndexMap::Affine(map::projection(3, &[0, 2])),
+            keep: Keep::Reduce,
+            name: None,
+        })
+    }
+
+    fn reduce_over_axis_one(extent: u32, init: ReduceInit) -> Result<Shapes, TensorError> {
+        let mut program = Vec::new();
+        let shape = [Extent::Static(2), Extent::Static(extent), Extent::Static(4)];
+        let operand = leaf(&mut program, &shape);
+        let dtype = program[operand.0 as usize].dtype();
+        append(&mut program, max_over_axis_one(operand, dtype, init));
+        infer(&program, &[])
+    }
+
+    #[test]
+    fn a_first_element_reduce_over_an_empty_axis_is_refused_at_infer() {
+        let refused = reduce_over_axis_one(0, ReduceInit::FirstElement);
+        let seeded = reduce_over_axis_one(0, ReduceInit::NegativeInfinity);
+        let populated = reduce_over_axis_one(3, ReduceInit::FirstElement);
+
+        assert!(matches!(refused, Err(TensorError::NotLowerable { .. })));
+        assert!(seeded.is_ok(), "a synthetic identity seeds an empty fold");
+        assert!(
+            populated.is_ok(),
+            "the extent-3 control has a first element"
+        );
+    }
 
     fn leaf(program: &mut Vec<Op>, shape: &[Extent]) -> NodeId {
         append(

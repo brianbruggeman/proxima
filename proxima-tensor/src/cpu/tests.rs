@@ -17829,3 +17829,146 @@ mod whole_attention_tests {
         );
     }
 }
+
+mod zero_extent_axis {
+    use super::*;
+
+    const ZERO_BITS: u32 = 0x0000_0000;
+    const ONE_BITS: u32 = 0x3f80_0000;
+    const THREE_BITS: u32 = 0x4040_0000;
+    const NEGATIVE_INFINITY_BITS: u32 = 0xff80_0000;
+    const POSITIVE_INFINITY_BITS: u32 = 0x7f80_0000;
+
+    type Fold = (ScalarOp, ReduceInit);
+
+    fn reduce_maps(rank: u16, keep: Keep) -> (IndexMap, IndexMap) {
+        let all: Vec<u16> = (0..rank).collect();
+        let kept = if keep == Keep::Scan {
+            all.clone()
+        } else {
+            vec![0, 2]
+        };
+        let in_map = IndexMap::Affine(map::projection(rank, &all));
+        (in_map, IndexMap::Affine(map::projection(rank, &kept)))
+    }
+
+    fn reduce_program(dtype: DType, shape: &[Extent], fold: Fold, keep: Keep) -> Vec<Op> {
+        let rank = shape.len() as u16;
+        let (in_map, out_map) = reduce_maps(rank, keep);
+        let mut program = Vec::new();
+        let operand = block(&mut program, dtype, shape);
+        let (body, init) = fold;
+        let reduce = Reduce {
+            dtype,
+            body,
+            init,
+            operand,
+            in_map,
+            out_map,
+            keep,
+            name: None,
+        };
+        append(&mut program, Op::Reduce(reduce));
+        program
+    }
+
+    fn middle_axis(extent: u32) -> [Extent; 3] {
+        [Extent::Static(2), Extent::Static(extent), Extent::Static(4)]
+    }
+
+    fn bits_over_ones(count: usize, build: impl Fn(DType) -> Vec<Op>) -> Vec<u32> {
+        let ones = vec![1.0; count];
+        let program = build(slice_dtype(&ones));
+        let evaluated =
+            evaluate(&program, &[], &[ones.as_slice()], &[]).expect("the program evaluates");
+        evaluated
+            .root()
+            .iter()
+            .map(|value| value.to_bits())
+            .collect()
+    }
+
+    fn seed_and_fold(fold: Fold) -> (Vec<u32>, Vec<u32>) {
+        let over = |extent: u32| {
+            move |dtype: DType| reduce_program(dtype, &middle_axis(extent), fold, Keep::Reduce)
+        };
+        (bits_over_ones(0, over(0)), bits_over_ones(24, over(3)))
+    }
+
+    fn assert_seed_and_fold(fold: Fold, seed_bits: u32, populated_bits: u32) {
+        let (seeded, folded) = seed_and_fold(fold);
+
+        assert_eq!(
+            seeded,
+            vec![seed_bits; 8],
+            "{fold:?} over a 0 axis is its seed"
+        );
+        assert_eq!(
+            folded,
+            vec![populated_bits; 8],
+            "{fold:?} control over 3 ones"
+        );
+    }
+
+    fn scan_bits(extent: u32) -> Vec<u32> {
+        bits_over_ones(extent as usize, |dtype| {
+            let shape = [Extent::Static(extent)];
+            let fold = (ScalarOp::Add, ReduceInit::Zero);
+            reduce_program(dtype, &shape, fold, Keep::Scan)
+        })
+    }
+
+    fn square_program(dtype: DType, shape: &[Extent]) -> Vec<Op> {
+        let mut program = Vec::new();
+        let operand = block(&mut program, dtype, shape);
+        let view = IndexMap::Affine(map::projection(2, &[0, 1]));
+        let operands = alloc::vec![(operand, view.clone()), (operand, view)];
+        let body = ScalarOp::Multiply;
+        let square = Op::Elementwise {
+            dtype,
+            body,
+            operands,
+            name: None,
+        };
+        append(&mut program, square);
+        program
+    }
+
+    #[test]
+    fn elementwise_over_a_zero_row_axis_returns_an_empty_buffer() {
+        let data: [_; 0] = [];
+        let shape = [Extent::Static(0), Extent::Static(3)];
+        let program = square_program(slice_dtype(&data), &shape);
+
+        let empty =
+            evaluate(&program, &[], &[&data[..]], &[]).expect("a zero-row tensor evaluates");
+
+        assert!(empty.root().is_empty());
+        assert_eq!(empty.shape(), &[0, 3]);
+    }
+
+    #[test]
+    fn a_sum_and_a_product_over_a_zero_axis_write_their_seed() {
+        assert_seed_and_fold((ScalarOp::Add, ReduceInit::Zero), ZERO_BITS, THREE_BITS);
+        assert_seed_and_fold((ScalarOp::Multiply, ReduceInit::One), ONE_BITS, ONE_BITS);
+    }
+
+    #[test]
+    fn a_maximum_and_a_minimum_over_a_zero_axis_write_their_infinity_seed() {
+        let maximum = (ScalarOp::Maximum, ReduceInit::NegativeInfinity);
+        let minimum = (ScalarOp::Minimum, ReduceInit::PositiveInfinity);
+
+        assert_seed_and_fold(maximum, NEGATIVE_INFINITY_BITS, ONE_BITS);
+        assert_seed_and_fold(minimum, POSITIVE_INFINITY_BITS, ONE_BITS);
+    }
+
+    #[test]
+    fn a_scan_over_a_zero_axis_is_empty_and_a_populated_scan_is_not() {
+        let nothing = scan_bits(0);
+        let running = scan_bits(3);
+
+        assert!(nothing.is_empty());
+        assert_eq!(running.len(), 3);
+        assert_eq!(running[2], THREE_BITS);
+    }
+}

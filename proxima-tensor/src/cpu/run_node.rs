@@ -166,6 +166,9 @@ pub(super) fn run_node_into_with_round_sink<B: Deref<Target = [f32]> + Sync>(
     round_sink: Option<&mut Vec<Vec<f32>>>,
     numeric_policy: NumericPolicy,
 ) -> Result<(), TensorError> {
+    if !resolved.launches() {
+        return Ok(());
+    }
     if let BoundOpKind::Reduce {
         accumulator: DType::FLOAT64,
         keep: Keep::Reduce,
