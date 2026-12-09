@@ -66,11 +66,12 @@ pub const SLIDING_CACHED_LEN_INPUT: &str = "cached_len_swa";
 
 /// Scalar body of an [`Op::Elementwise`] or a [`Reduce`].
 ///
-/// Closed on purpose, and it is the one closed set in this crate that stays
-/// closed: these are scalar machine primitives, not an extension point.
-/// Composite activations desugar into several expressions — `gelu` is a
-/// handful of elementwise expressions, not a variant here — which costs
-/// expressions and buys a vocabulary that never grows.
+/// Closed on purpose: these are scalar machine primitives, not an extension
+/// point. Composite activations desugar into several expressions — `gelu` is
+/// a handful of elementwise expressions, not a variant here. A body joins only
+/// as a native scalar primitive that every dialect spells directly (`Erf`,
+/// `Tanh`, the rounding family); composing it instead breaks under fast-math
+/// and past the float's integer range.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[cfg_attr(feature = "config", derive(serde::Serialize, serde::Deserialize))]
 #[cfg_attr(feature = "config", serde(rename_all = "snake_case"))]
@@ -94,6 +95,8 @@ pub enum ScalarOp {
     Tanh,
     /// Gauss error function.
     Erf,
+    /// Largest integer not above the operand; a native scalar primitive every dialect spells directly.
+    Floor,
     /// `lhs > rhs`, encoded as `1` where true and `0` where false in the
     /// output dtype, so a comparison is a number a body can multiply or select on.
     Greater,
@@ -118,7 +121,8 @@ impl ScalarOp {
             | Self::Logarithm
             | Self::SquareRoot
             | Self::Tanh
-            | Self::Erf => 1,
+            | Self::Erf
+            | Self::Floor => 1,
             Self::Add
             | Self::Subtract
             | Self::Multiply

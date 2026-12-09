@@ -457,6 +457,7 @@ pub(crate) fn scalar_op_expr(op: ScalarOp, args: &[&str]) -> String {
         // clamp first since tanh saturates to +-1.0 at f32 precision well inside +-20
         ScalarOp::Tanh => format!("tanh(clamp({}, -20.0f, 20.0f))", args[0]),
         ScalarOp::Erf => format!("proxima_erf({})", args[0]),
+        ScalarOp::Floor => format!("floor({})", args[0]),
         ScalarOp::Greater => format!("(({} > {}) ? 1.0f : 0.0f)", args[0], args[1]),
         ScalarOp::Equal => format!("(({} == {}) ? 1.0f : 0.0f)", args[0], args[1]),
         ScalarOp::Select => format!("(({} != 0.0f) ? {} : {})", args[0], args[1], args[2]),
@@ -483,6 +484,7 @@ pub(crate) fn simd_combine_fn(op: ScalarOp) -> Option<&'static str> {
         | ScalarOp::SquareRoot
         | ScalarOp::Tanh
         | ScalarOp::Erf
+        | ScalarOp::Floor
         | ScalarOp::Greater
         | ScalarOp::Equal
         | ScalarOp::Select => None,

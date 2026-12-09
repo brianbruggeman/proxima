@@ -17972,3 +17972,55 @@ mod zero_extent_axis {
         assert_eq!(running[2], THREE_BITS);
     }
 }
+
+/// The element type of `values`, read from the slice so a probe never spells a format.
+fn element_dtype<T: Element>(_values: &[T]) -> DType {
+    T::DTYPE
+}
+
+/// Evaluates `body` over eight values that separate floor, ceil, ties-to-even and trunc (ties,
+/// negative ties, a magnitude past the float's fraction bits, NaN, both infinities), checks the
+/// five finite results against `expected`, that NaN and the infinities pass through, and that an
+/// altered expectation does not match.
+macro_rules! assert_rounds {
+    ($body:expr, $expected:expr) => {{
+        let infinity = 3.0e38 * 4.0;
+        let values = [
+            2.5,
+            -2.5,
+            3.5,
+            -0.5,
+            100_000_000.0 + 0.5,
+            infinity * 0.0,
+            infinity,
+            -infinity,
+        ];
+        let mut program = Vec::new();
+        let dtype = element_dtype(&values);
+        let input = block(&mut program, dtype, &[Extent::Static(values.len() as u32)]);
+        let output = append(
+            &mut program,
+            Op::Elementwise {
+                dtype,
+                body: $body,
+                operands: alloc::vec![(input, IndexMap::Affine(map::projection(1, &[0])))],
+                name: None,
+            },
+        );
+        let blocks = [values.as_slice()];
+        let evaluated = evaluate(&program, &[], &blocks, &[output]).expect("rounding evaluates");
+        let found = evaluated.root();
+        let expected = $expected;
+        assert_eq!(found[..5], expected, "finite probe results");
+        assert!(found[5].is_nan(), "NaN passes through");
+        assert_eq!(found[6], infinity, "positive infinity passes through");
+        assert_eq!(found[7], -infinity, "negative infinity passes through");
+        let altered = expected.map(|value| value + 1.0);
+        assert_ne!(found[..5], altered, "an altered expectation must not match");
+    }};
+}
+
+#[test]
+fn floor_matches_the_rounding_probe_values() {
+    assert_rounds!(ScalarOp::Floor, [2.0, -3.0, 3.0, -1.0, 100_000_000.0]);
+}

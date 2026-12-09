@@ -246,3 +246,15 @@ fn lower_plans_the_ten_pinned_ops_as_metal_decided_them() {
         "every pinned op is an elementwise op the plan covers"
     );
 }
+
+#[test]
+fn metal_elementwise_kernel_text_spells_floor_through_the_dialect() {
+    let dtype = elementwise_tanh_op(1).dtype;
+    let bound = elementwise_program(&[4], dtype, ScalarOp::Floor, &[vec![0]]);
+    let rendered = render_pinned(&bound, &EmitKnobs::default());
+    assert!(rendered.contains("floor("), "the kernel names floor");
+    assert!(
+        !rendered.contains("ceil("),
+        "the control token must not appear: {rendered}"
+    );
+}

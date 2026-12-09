@@ -179,3 +179,14 @@ fn a_transposed_strided_elementwise_kernel_text_is_pinned() {
     let kernel = emit_wgsl(&bound, WgslCaps::default()).expect("strided emits");
     assert_elementwise_golden("strided_transpose_add", &kernel.source);
 }
+
+#[test]
+fn a_floor_elementwise_kernel_text_spells_the_dialect_intrinsic() {
+    let bound = elementwise_golden_program(vec![4], ScalarOp::Floor, vec![vec![0]]);
+    let kernel = emit_wgsl(&bound, WgslCaps::default()).expect("floor emits");
+    assert!(kernel.source.contains("floor("), "the kernel names floor");
+    assert!(
+        !kernel.source.contains("ceil("),
+        "the control token must not appear"
+    );
+}

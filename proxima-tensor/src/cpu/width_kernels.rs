@@ -793,6 +793,9 @@ pub(super) fn elementwise_width_generic_step(
         }
         ScalarOp::Tanh => elementwise_width_unary_monomorphic(|a: f32| a.tanh(), spans[0], row),
         ScalarOp::Erf => elementwise_width_unary_monomorphic(erf_f32, spans[0], row),
+        ScalarOp::Floor => {
+            elementwise_width_unary_monomorphic(|value| value.floor(), spans[0], row)
+        }
         ScalarOp::Add => {
             elementwise_width_binary_monomorphic(|a: f32, b: f32| a + b, spans[0], spans[1], row)
         }
@@ -993,6 +996,7 @@ pub(super) fn elementwise_width_unary(op: ScalarOp, span: OperandSpan, out: &mut
         ScalarOp::SquareRoot => elementwise_width_unary_monomorphic(|a: f32| a.sqrt(), span, out),
         ScalarOp::Tanh => elementwise_width_unary_monomorphic(|a: f32| a.tanh(), span, out),
         ScalarOp::Erf => elementwise_width_unary_monomorphic(erf_f32, span, out),
+        ScalarOp::Floor => elementwise_width_unary_monomorphic(|value| value.floor(), span, out),
         ScalarOp::Add
         | ScalarOp::Subtract
         | ScalarOp::Multiply
@@ -1084,6 +1088,7 @@ pub(super) fn elementwise_width_binary(
         | ScalarOp::SquareRoot
         | ScalarOp::Tanh
         | ScalarOp::Erf
+        | ScalarOp::Floor
         | ScalarOp::Select => {
             unreachable!("BodyShape::Binary only ever carries an arity-2 ScalarOp")
         }
@@ -1670,6 +1675,7 @@ pub(super) fn apply_scalar_op(op: ScalarOp, operands: &[f32]) -> f32 {
         ScalarOp::SquareRoot => operands[0].sqrt(),
         ScalarOp::Tanh => operands[0].tanh(),
         ScalarOp::Erf => erf_f32(operands[0]),
+        ScalarOp::Floor => operands[0].floor(),
         ScalarOp::Greater => f32::from(u8::from(operands[0] > operands[1])),
         ScalarOp::Equal => f32::from(u8::from(exactly_equal(operands[0], operands[1]))),
         ScalarOp::Select => {

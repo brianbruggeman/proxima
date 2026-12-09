@@ -197,7 +197,7 @@ fn tier1_default_features_are_empty() {
 }
 
 #[test]
-fn tier1_census_table_covers_all_17_scalar_ops() {
+fn tier1_census_table_covers_every_scalar_op() {
     let distinct: BTreeSet<_> = SCALAR_OPS.iter().map(|body| format!("{body:?}")).collect();
 
     let unnamed = SCALAR_OPS
@@ -205,8 +205,8 @@ fn tier1_census_table_covers_all_17_scalar_ops() {
         .filter(|body| scalar_form(**body).operators().is_empty())
         .count();
 
-    assert_eq!(SCALAR_OPS.len(), 17);
-    assert_eq!(distinct.len(), 17);
+    assert_eq!(SCALAR_OPS.len(), 18);
+    assert_eq!(distinct.len(), 18);
     assert_eq!(unnamed, 0);
 }
 

@@ -642,7 +642,9 @@ fn differentiate_elementwise(
                 (slope, full),
             ))]
         }
-        ScalarOp::Greater | ScalarOp::Equal => operands.iter().map(|_| None).collect(),
+        ScalarOp::Greater
+        | ScalarOp::Equal
+        | ScalarOp::Floor => operands.iter().map(|_| None).collect(),
         ScalarOp::Select => {
             let (condition, condition_map) = operands[0].clone();
             let true_mask = expr::binary(

@@ -130,7 +130,8 @@ macro_rules! impl_element_signed_integer {
                     | ScalarOp::Logarithm
                     | ScalarOp::SquareRoot
                     | ScalarOp::Tanh
-                    | ScalarOp::Erf => {
+                    | ScalarOp::Erf
+                    | ScalarOp::Floor => {
                         return Err(TensorError::UnsupportedScalarOp {
                             node,
                             op,
@@ -201,7 +202,8 @@ macro_rules! impl_element_unsigned_integer {
                     | ScalarOp::Logarithm
                     | ScalarOp::SquareRoot
                     | ScalarOp::Tanh
-                    | ScalarOp::Erf => {
+                    | ScalarOp::Erf
+                    | ScalarOp::Floor => {
                         return Err(TensorError::UnsupportedScalarOp {
                             node,
                             op,
@@ -324,6 +326,7 @@ impl Element for f64 {
             ScalarOp::SquareRoot => args[0].sqrt(),
             ScalarOp::Tanh => args[0].tanh(),
             ScalarOp::Erf => erf_f64(args[0]),
+            ScalarOp::Floor => args[0].floor(),
             ScalarOp::Greater => f64::from(u8::from(args[0] > args[1])),
             ScalarOp::Equal => f64::from(u8::from(exactly_equal(args[0], args[1]))),
             ScalarOp::Select => {
