@@ -646,7 +646,8 @@ fn differentiate_elementwise(
         | ScalarOp::Equal
         | ScalarOp::Floor
         | ScalarOp::Ceil
-        | ScalarOp::RoundEven => operands.iter().map(|_| None).collect(),
+        | ScalarOp::RoundEven
+        | ScalarOp::Trunc => operands.iter().map(|_| None).collect(),
         ScalarOp::Select => {
             let (condition, condition_map) = operands[0].clone();
             let true_mask = expr::binary(

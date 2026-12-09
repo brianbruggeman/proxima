@@ -212,3 +212,14 @@ fn a_round_even_elementwise_kernel_text_spells_the_dialect_intrinsic() {
         "the control token must not appear"
     );
 }
+
+#[test]
+fn a_trunc_elementwise_kernel_text_spells_the_dialect_intrinsic() {
+    let bound = elementwise_golden_program(vec![4], ScalarOp::Trunc, vec![vec![0]]);
+    let kernel = emit_wgsl(&bound, WgslCaps::default()).expect("trunc emits");
+    assert!(kernel.source.contains("trunc("), "the kernel names trunc");
+    assert!(
+        !kernel.source.contains("floor("),
+        "the control token must not appear"
+    );
+}

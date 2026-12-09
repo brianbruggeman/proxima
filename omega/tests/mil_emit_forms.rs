@@ -21,8 +21,10 @@ use omega::door::{Pins, Reader};
 use omega::onnx_door::OnnxReader;
 use proxima_mil::weights::SourceDType;
 use proxima_mil::writer::{MilError, MilPackage, MilRequest, MilWriter, WeightView};
-use proxima_tensor::{AxisTerm, Extent, IndexMap, NodeId, Op, ScalarOp, affine, append, infer, projection};
-use proxima_numeric::{DType};
+use proxima_numeric::DType;
+use proxima_tensor::{
+    AxisTerm, Extent, IndexMap, NodeId, Op, ScalarOp, affine, append, infer, projection,
+};
 
 const BGE_MATMUL_NODES: usize = 96;
 const BGE_GATHER_NODES: usize = 39;
@@ -72,10 +74,11 @@ fn mil_emit_embedding_lookup_is_one_gather_of_int32_rows_from_a_blob_table() {
         input(DType::FLOAT32, &[5, 3], "table"),
         input(DType::INT32, &[4], "rows"),
     ];
+    let dtype = program[0].dtype();
     append(
         &mut program,
         Op::Elementwise {
-            dtype: DType::FLOAT32,
+            dtype,
             body: ScalarOp::Identity,
             operands: vec![(
                 NodeId(0),
@@ -160,10 +163,11 @@ fn add_of_broadcast_operand(operand_rows: u32) -> Vec<Op> {
         input(DType::FLOAT32, &[3, 4], "left"),
         input(DType::FLOAT32, &[operand_rows, 4], "right"),
     ];
+    let dtype = program[0].dtype();
     append(
         &mut program,
         Op::Elementwise {
-            dtype: DType::FLOAT32,
+            dtype,
             body: ScalarOp::Add,
             operands: vec![
                 (NodeId(0), IndexMap::Affine(projection(2, &[0, 1]))),
@@ -205,6 +209,76 @@ fn mil_emit_operand_with_a_constant_index_into_a_longer_axis_is_not_emitted() {
             verdict,
             Err(MilError::NotEmitted {
                 node: NodeId(2),
+                ..
+            })
+        ),
+        "{verdict:?}"
+    );
+}
+
+fn trunc_of(first: Op) -> Vec<Op> {
+    let dtype = first.dtype();
+    let mut program = vec![first];
+    append(
+        &mut program,
+        Op::Elementwise {
+            dtype,
+            body: ScalarOp::Trunc,
+            operands: vec![(NodeId(0), IndexMap::Affine(projection(1, &[0])))],
+            name: None,
+        },
+    );
+    program
+}
+
+fn trunc_of_input() -> Vec<Op> {
+    trunc_of(input(DType::FLOAT32, &[4], "values"))
+}
+
+fn without_casts(sequence: Vec<String>) -> Vec<String> {
+    sequence.into_iter().filter(|name| name != "cast").collect()
+}
+
+#[test]
+fn mil_emit_trunc_is_greater_floor_ceil_select_and_not_the_floor_last_order() {
+    let package = write(&trunc_of_input(), &[], "truncated");
+
+    let sequence = without_casts(operators(&package));
+
+    assert_eq!(sequence, ["greater", "floor", "ceil", "select"]);
+    assert_ne!(sequence, ["greater", "ceil", "floor", "select"]);
+}
+
+#[test]
+fn mil_emit_trunc_wires_each_intermediate_once_defined_and_once_read() {
+    let package = write(&trunc_of_input(), &[], "truncated");
+
+    let text = protoc_decode(&package.model).expect("protoc decodes the model");
+
+    for step in ["n1_t0", "n1_t1", "n1_t2"] {
+        let mentions = text.matches(&format!("name: \"{step}\"")).count();
+        assert_eq!(mentions, 2, "{step} is defined once and read once");
+    }
+}
+
+#[test]
+fn mil_emit_trunc_over_an_integer_element_type_is_not_emitted_rather_than_truncated() {
+    let program = trunc_of(input(DType::INT32, &[4], "values"));
+    let shapes = infer(&program, &[]).expect("the program has shapes");
+    let request = MilRequest {
+        program: &program,
+        shapes: &shapes,
+        weights: &[],
+        output: "truncated",
+    };
+
+    let verdict = MilWriter::new().write(&request);
+
+    assert!(
+        matches!(
+            verdict,
+            Err(MilError::NotEmitted {
+                node: NodeId(1),
                 ..
             })
         ),

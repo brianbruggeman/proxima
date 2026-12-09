@@ -62,6 +62,7 @@ fn compiled(probe: &str, operator: &str) -> bool {
 fn native_name_of_composition(body: ScalarOp) -> Option<&'static str> {
     match body {
         ScalarOp::Negate => Some("neg"),
+        ScalarOp::Trunc => Some("trunc"),
         _ => None,
     }
 }
@@ -136,7 +137,7 @@ fn mil_census_scalar_ops_table_matches_the_probe() -> Result<()> {
     let probe = fixture("mil_ops_probe.txt")?;
 
     ensure!(
-        SCALAR_OPS.len() == 20,
+        SCALAR_OPS.len() == 21,
         "the table lists {} scalar ops",
         SCALAR_OPS.len()
     );

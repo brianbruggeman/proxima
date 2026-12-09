@@ -1,8 +1,8 @@
 //! One program node to its MIL operations, in the block's order.
 
 use half::f16;
+use proxima_numeric::DType;
 use proxima_tensor::{Keep, NodeId, Op, Reduce, ReduceInit, ScalarOp};
-use proxima_numeric::{DType};
 
 use super::message::{
     Immediate, Kind, Name, attribute_blob, attribute_immediate, begin_operation, input_immediate,
@@ -10,7 +10,7 @@ use super::message::{
 };
 use super::views::{Site, Stack, broadcast_operand, not_emitted};
 use super::{Context, MilError};
-use crate::census::scalar_form;
+use crate::census::{MilForm, scalar_form};
 use crate::weights::BlobWriter;
 use crate::wire::Encoder;
 
@@ -218,6 +218,9 @@ fn scalar_operation(
         cast(encoder, &inputs[0], &Name::node(node.0), kind, dims);
         return Ok(());
     }
+    if body == ScalarOp::Trunc {
+        return trunc_operation(node, inputs, kind, dims, encoder);
+    }
     let produced = match body {
         ScalarOp::Greater | ScalarOp::Equal => Kind::Bool,
         _ => kind,
@@ -227,11 +230,7 @@ fn scalar_operation(
     } else {
         Name::step(node.0, "b", 0)
     };
-    let operator = scalar_form(body)
-        .operators()
-        .first()
-        .copied()
-        .unwrap_or("identity");
+    let operator = single_operator(node, scalar_form(body))?;
     let operation = begin_operation(encoder, operator);
     scalar_inputs(encoder, body, inputs);
     operation_output(encoder, &result, produced, dims);
@@ -240,6 +239,64 @@ fn scalar_operation(
         cast(encoder, &result, &Name::node(node.0), kind, dims);
     }
     Ok(())
+}
+
+/// The one operator a form names; a form of several the writer does not spell is refused, never cut to its first.
+fn single_operator(node: NodeId, form: MilForm) -> Result<&'static str, MilError> {
+    match form.operators() {
+        [only] => Ok(*only),
+        _ => Err(not_emitted(node, "composition of several mil operators")),
+    }
+}
+
+/// `select(x > 0, floor(x), ceil(x))`: the four operators `scalar_form` names for `Trunc`, in the order of the census.
+/// It never reads `sign`, which turns `-0.0` into `+0.0`; `ceil` keeps `-0.0` and NaN.
+fn trunc_operation(
+    node: NodeId,
+    inputs: &[Name],
+    kind: Kind,
+    dims: &[u64],
+    encoder: &mut Encoder<'_>,
+) -> Result<(), MilError> {
+    if matches!(kind, Kind::Bool | Kind::Int32) {
+        return Err(not_emitted(node, "trunc over a whole-number element type"));
+    }
+    let [positive, floored, ceiled] = [0, 1, 2].map(|step| Name::step(node.0, "t", step));
+    greater_than_zero(encoder, &inputs[0], &positive, dims);
+    unary_operation(encoder, "floor", &inputs[0], &floored, (kind, dims));
+    unary_operation(encoder, "ceil", &inputs[0], &ceiled, (kind, dims));
+    let operation = begin_operation(encoder, "select");
+    input_name(encoder, "cond", &positive);
+    input_name(encoder, "a", &floored);
+    input_name(encoder, "b", &ceiled);
+    operation_output(encoder, &Name::node(node.0), kind, dims);
+    encoder.close(operation);
+    Ok(())
+}
+
+fn half_immediate(value: f32) -> Immediate<'static> {
+    Immediate::Half(f16::from_f32(value))
+}
+
+fn greater_than_zero(encoder: &mut Encoder<'_>, source: &Name, target: &Name, dims: &[u64]) {
+    let compare = begin_operation(encoder, "greater");
+    input_name(encoder, "x", source);
+    input_immediate(encoder, "y", half_immediate(0.0));
+    operation_output(encoder, target, Kind::Bool, dims);
+    encoder.close(compare);
+}
+
+fn unary_operation(
+    encoder: &mut Encoder<'_>,
+    operator: &str,
+    source: &Name,
+    target: &Name,
+    (kind, dims): (Kind, &[u64]),
+) {
+    let operation = begin_operation(encoder, operator);
+    input_name(encoder, "x", source);
+    operation_output(encoder, target, kind, dims);
+    encoder.close(operation);
 }
 
 fn scalar_inputs(encoder: &mut Encoder<'_>, body: ScalarOp, inputs: &[Name]) {
@@ -252,9 +309,9 @@ fn scalar_inputs(encoder: &mut Encoder<'_>, body: ScalarOp, inputs: &[Name]) {
         .zip(inputs)
         .for_each(|(key, name)| input_name(encoder, key, name));
     match body {
-        ScalarOp::Negate => input_immediate(encoder, "y", Immediate::Half(f16::from_f32(-1.0))),
+        ScalarOp::Negate => input_immediate(encoder, "y", half_immediate(-1.0)),
         ScalarOp::Reciprocal | ScalarOp::Logarithm => {
-            input_immediate(encoder, "epsilon", Immediate::Half(f16::from_f32(0.0)));
+            input_immediate(encoder, "epsilon", half_immediate(0.0));
         }
         _ => {}
     }
@@ -300,5 +357,48 @@ fn reduction(
     match context.contraction_of(node) {
         Some(contraction) => super::contraction::emit(context, node, &contraction, encoder),
         None => super::reduce::emit(context, node, reduce, encoder),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn single_operator_of_an_operator_form_and_of_negates_one_mul_composition_is_that_operator() {
+        assert_eq!(
+            single_operator(NodeId(0), MilForm::Operator("add")),
+            Ok("add")
+        );
+        assert_eq!(
+            single_operator(NodeId(0), MilForm::Composition(&["mul"])),
+            Ok("mul")
+        );
+    }
+
+    #[test]
+    fn single_operator_of_an_unspelled_two_operator_composition_is_refused_naming_the_node() {
+        let verdict = single_operator(NodeId(3), MilForm::Composition(&["floor", "ceil"]));
+
+        assert!(
+            matches!(
+                verdict,
+                Err(MilError::NotEmitted {
+                    node: NodeId(3),
+                    ..
+                })
+            ),
+            "{verdict:?}"
+        );
+    }
+
+    #[test]
+    fn single_operator_of_an_empty_composition_is_refused_not_defaulted_to_identity() {
+        let verdict = single_operator(NodeId(1), MilForm::Composition(&[]));
+
+        assert!(
+            matches!(verdict, Err(MilError::NotEmitted { .. })),
+            "{verdict:?}"
+        );
     }
 }

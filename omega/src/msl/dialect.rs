@@ -460,6 +460,7 @@ pub(crate) fn scalar_op_expr(op: ScalarOp, args: &[&str]) -> String {
         ScalarOp::Floor => format!("floor({})", args[0]),
         ScalarOp::Ceil => format!("ceil({})", args[0]),
         ScalarOp::RoundEven => Msl.intrinsic(Intrinsic::RoundEven, args),
+        ScalarOp::Trunc => format!("trunc({})", args[0]),
         ScalarOp::Greater => format!("(({} > {}) ? 1.0f : 0.0f)", args[0], args[1]),
         ScalarOp::Equal => format!("(({} == {}) ? 1.0f : 0.0f)", args[0], args[1]),
         ScalarOp::Select => format!("(({} != 0.0f) ? {} : {})", args[0], args[1], args[2]),
@@ -489,6 +490,7 @@ pub(crate) fn simd_combine_fn(op: ScalarOp) -> Option<&'static str> {
         | ScalarOp::Floor
         | ScalarOp::Ceil
         | ScalarOp::RoundEven
+        | ScalarOp::Trunc
         | ScalarOp::Greater
         | ScalarOp::Equal
         | ScalarOp::Select => None,

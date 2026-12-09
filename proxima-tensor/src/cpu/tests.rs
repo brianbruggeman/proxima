@@ -18034,3 +18034,8 @@ fn ceil_matches_the_rounding_probe_values() {
 fn round_even_matches_the_rounding_probe_values() {
     assert_rounds!(ScalarOp::RoundEven, [2.0, -2.0, 4.0, 0.0, 100_000_000.0]);
 }
+
+#[test]
+fn trunc_matches_the_rounding_probe_values() {
+    assert_rounds!(ScalarOp::Trunc, [2.0, -2.0, 3.0, 0.0, 100_000_000.0]);
+}

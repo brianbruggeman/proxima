@@ -2,7 +2,7 @@
 //! exactly once as mapped to MIL operators or refused with a typed reason.
 //!
 //! The tables here are the ones in `proxima-tensor/specs/coreml-ane-lane/SPEC.md`
-//! ("MIL mapping"): [`scalar_form`] for the 20 [`ScalarOp`]s, [`reduce_operator`]
+//! ("MIL mapping"): [`scalar_form`] for the 21 [`ScalarOp`]s, [`reduce_operator`]
 //! and [`scan_operator`] for [`Reduce`] bodies, and the private `view` module for the operand
 //! `proxima_tensor::IndexMap` forms. They read only the algebra (`proxima-tensor`), never a
 //! model format, so the census serves every door. Teaching pointer: the census
@@ -41,7 +41,7 @@ impl MilForm {
 }
 
 /// Every [`ScalarOp`], in declaration order; [`scalar_form`] is exhaustive over them.
-pub const SCALAR_OPS: [ScalarOp; 20] = [
+pub const SCALAR_OPS: [ScalarOp; 21] = [
     ScalarOp::Identity,
     ScalarOp::Add,
     ScalarOp::Subtract,
@@ -59,14 +59,17 @@ pub const SCALAR_OPS: [ScalarOp; 20] = [
     ScalarOp::Floor,
     ScalarOp::Ceil,
     ScalarOp::RoundEven,
+    ScalarOp::Trunc,
     ScalarOp::Greater,
     ScalarOp::Equal,
     ScalarOp::Select,
 ];
 
-/// The MIL form of a scalar body. `Negate` is the one composition: the compiler
+/// The MIL form of a scalar body. `Negate` and `Trunc` are the compositions. `Negate`: the compiler
 /// answers `Unknown operator 'neg'` (`LANEFIX/mil_ops_probe.txt`), so it is `mul`
-/// by a constant -1.
+/// by a constant -1. `Trunc`: `trunc` is unknown too (`probe operator=trunc`), so it is
+/// `select(x > 0, floor(x), ceil(x))`, every operator of which the probe compiled; `sign` is
+/// not used because the compiler returns `+0.0` for `-0.0` through it (`trunc-composition-probe.txt`).
 #[must_use]
 pub const fn scalar_form(body: ScalarOp) -> MilForm {
     match body {
@@ -87,6 +90,7 @@ pub const fn scalar_form(body: ScalarOp) -> MilForm {
         ScalarOp::Floor => MilForm::Operator("floor"),
         ScalarOp::Ceil => MilForm::Operator("ceil"),
         ScalarOp::RoundEven => MilForm::Operator("round"),
+        ScalarOp::Trunc => MilForm::Composition(&["greater", "floor", "ceil", "select"]),
         ScalarOp::Greater => MilForm::Operator("greater"),
         ScalarOp::Equal => MilForm::Operator("equal"),
         ScalarOp::Select => MilForm::Operator("select"),
