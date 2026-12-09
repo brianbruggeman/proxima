@@ -400,3 +400,74 @@ unary_case!(
     ([2, 2], [not_a_number!(), 1.0, 2.0, not_a_number!()]),
     [1.0, 0.0, 0.0, 1.0]
 );
+
+fn int_attribute(name: &'static str, value: i64) -> AttributeProto<'static> {
+    AttributeProto {
+        name,
+        i: value,
+        ..AttributeProto::default()
+    }
+}
+
+// node test test_isinf: [-1.2, nan, inf, 2.8, -inf, inf]
+macro_rules! isinf_input {
+    () => {
+        (
+            [6],
+            [
+                -1.2,
+                not_a_number!(),
+                infinity!(),
+                2.8,
+                -infinity!(),
+                infinity!(),
+            ],
+        )
+    };
+}
+
+unary_case!(
+    onnx_lower_logic_isinf_node_example,
+    "IsInf",
+    Vec::new(),
+    isinf_input!(),
+    [0.0, 0.0, 1.0, 0.0, 1.0, 1.0]
+);
+
+// node test test_isinf_negative: detect_positive = 0
+unary_case!(
+    onnx_lower_logic_isinf_detect_negative_only,
+    "IsInf",
+    vec![int_attribute("detect_positive", 0)],
+    isinf_input!(),
+    [0.0, 0.0, 0.0, 0.0, 1.0, 0.0]
+);
+
+// node test test_isinf_positive: detect_negative = 0
+unary_case!(
+    onnx_lower_logic_isinf_detect_positive_only,
+    "IsInf",
+    vec![int_attribute("detect_negative", 0)],
+    isinf_input!(),
+    [0.0, 0.0, 1.0, 0.0, 0.0, 1.0]
+);
+
+unary_case!(
+    onnx_lower_logic_isinf_detecting_neither_is_all_zero,
+    "IsInf",
+    vec![
+        int_attribute("detect_positive", 0),
+        int_attribute("detect_negative", 0)
+    ],
+    isinf_input!(),
+    [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+);
+
+// negative zero and NaN are not infinite
+unary_case!(
+    onnx_lower_logic_isinf_zero_and_nan_are_finite,
+    "IsInf",
+    Vec::new(),
+    ([2], [-0.0, not_a_number!()]),
+    [0.0, 0.0]
+);

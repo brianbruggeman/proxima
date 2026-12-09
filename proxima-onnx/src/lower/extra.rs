@@ -2569,3 +2569,58 @@ pub(super) fn lower_isnan(
     bind_value(values, node, read.output(result));
     Ok(())
 }
+
+fn equals_infinity(program: &mut Vec<Op>, source: NodeId, negative: bool, rank: usize) -> NodeId {
+    let bound = if negative {
+        ConstantLiteral::NEG_INFINITY
+    } else {
+        ConstantLiteral::INFINITY
+    };
+    pointwise_constant(program, ScalarOp::Equal, source, bound, rank)
+}
+
+fn infinity_flags(
+    program: &mut Vec<Op>,
+    source: NodeId,
+    rank: usize,
+    (positive, negative): (bool, bool),
+) -> NodeId {
+    match (positive, negative) {
+        (true, true) => {
+            let magnitude = absolute_of(program, source, rank);
+            equals_infinity(program, magnitude, false, rank)
+        }
+        (true, false) => equals_infinity(program, source, false, rank),
+        (false, true) => equals_infinity(program, source, true, rank),
+        (false, false) => beyond_infinity(program, source, rank),
+    }
+}
+
+fn beyond_infinity(program: &mut Vec<Op>, source: NodeId, rank: usize) -> NodeId {
+    pointwise_constant(
+        program,
+        ScalarOp::Greater,
+        source,
+        ConstantLiteral::INFINITY,
+        rank,
+    )
+}
+
+/// `IsInf(x; detect_positive = 1, detect_negative = 1)`: both set is
+/// `Equal(|x|, +inf)` with [`absolute`]; one set is `Equal` against that
+/// infinity alone; neither is `Greater(x, +inf)`, which is 0 for every value
+/// including NaN.
+pub(super) fn lower_isinf(
+    program: &mut Vec<Op>,
+    values: &mut alloc::collections::BTreeMap<String, Value>,
+    node: &NodeProto<'_>,
+) -> Result<(), LowerError> {
+    let positive = attr_int(node, "detect_positive").unwrap_or(1) != 0;
+    let negative = attr_int(node, "detect_negative").unwrap_or(1) != 0;
+    let input = lookup(values, node, 0)?.clone();
+    let read = physical_read(node, &[&input])?;
+    let rank = read.extents.len();
+    let result = infinity_flags(program, input.node, rank, (positive, negative));
+    bind_value(values, node, read.output(result));
+    Ok(())
+}
