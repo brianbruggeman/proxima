@@ -7,15 +7,41 @@
 use std::collections::BTreeMap;
 
 use proxima_onnx::lower::{
-    LowerError, Lowered, NamedStructures, NamedTensors, decode_initializers,
+    InputStructure, LowerError, Lowered, NamedStructures, NamedTensors, decode_initializers,
     lower_graph_pinned_structured,
 };
 use proxima_onnx::messages::{
-    Dimension, DimensionValue, GraphProto, NodeProto, TensorShapeProto, TypeProto, TypeProtoTensor,
-    TypeValue, ValueInfoProto,
+    Dimension, DimensionValue, GraphProto, NodeProto, TensorProto, TensorShapeProto, TypeProto,
+    TypeProtoTensor, TypeValue, ValueInfoProto,
 };
 
 const ELEMENT_ID: i32 = 1;
+const INDEX_ID: i32 = 7;
+
+fn with_position(mut model: GraphProto<'static>, value: i64) -> GraphProto<'static> {
+    model.initializer.push(TensorProto {
+        data_type: INDEX_ID,
+        int64_data: vec![value],
+        name: "position",
+        ..TensorProto::default()
+    });
+    model
+}
+
+fn sequence_of(shapes: &[&[u64]]) -> NamedStructures {
+    let shapes = shapes.iter().map(|shape| shape.to_vec()).collect();
+    let mut structures = NamedStructures::new();
+    structures.insert("s".to_string(), InputStructure::Sequence(shapes));
+    structures
+}
+
+fn insert_graph() -> GraphProto<'static> {
+    graph(
+        node("SequenceInsert", &["s", "t", "position"], "r"),
+        vec![sequence_info("s"), tensor_info("t", &[3])],
+        sequence_info("r"),
+    )
+}
 
 fn tensor_type(dims: &[i64]) -> TypeProto<'static> {
     let dim = dims
@@ -124,6 +150,71 @@ fn sequence_construct_without_inputs_is_refused_by_name() {
 
     assert!(
         refusal.to_string().contains("SequenceConstruct"),
+        "{refusal}"
+    );
+}
+
+fn inserted_shapes(position: i64) -> Result<Vec<Vec<u64>>, LowerError> {
+    let model = with_position(insert_graph(), position);
+    lower(&model, &sequence_of(&[&[2], &[4]])).map(|lowered| output_shapes(&lowered))
+}
+
+#[test]
+fn sequence_insert_at_front_puts_the_tensor_first() {
+    let shapes = inserted_shapes(0).expect("front insert lowers");
+
+    assert_eq!(shapes, vec![vec![3], vec![2], vec![4]]);
+    assert_ne!(shapes, vec![vec![2], vec![4], vec![3]]);
+}
+
+#[test]
+fn sequence_insert_with_a_negative_position_counts_from_the_back() {
+    let shapes = inserted_shapes(-1).expect("negative insert lowers");
+
+    assert_eq!(shapes, vec![vec![2], vec![3], vec![4]]);
+    assert_ne!(shapes, inserted_shapes(0).expect("front insert lowers"));
+}
+
+#[test]
+fn sequence_insert_without_a_position_appends() {
+    let model = graph(
+        node("SequenceInsert", &["s", "t"], "r"),
+        vec![sequence_info("s"), tensor_info("t", &[3])],
+        sequence_info("r"),
+    );
+
+    let lowered = lower(&model, &sequence_of(&[&[2], &[4]])).expect("append lowers");
+
+    assert_eq!(output_shapes(&lowered), vec![vec![2], vec![4], vec![3]]);
+}
+
+#[test]
+fn sequence_insert_past_the_end_is_refused_with_both_numbers() {
+    let refusal = inserted_shapes(3).expect_err("position 3 is past two elements");
+
+    let message = refusal.to_string();
+    assert!(
+        message.contains('3') && message.contains("2 elements"),
+        "{message}"
+    );
+}
+
+#[test]
+fn sequence_insert_at_a_runtime_position_is_refused_by_name() {
+    let model = graph(
+        node("SequenceInsert", &["s", "t", "runtime_position"], "r"),
+        vec![
+            sequence_info("s"),
+            tensor_info("t", &[3]),
+            tensor_info("runtime_position", &[]),
+        ],
+        sequence_info("r"),
+    );
+
+    let refusal = lower(&model, &sequence_of(&[&[2]])).expect_err("position is not pinned");
+
+    assert!(
+        refusal.to_string().contains("runtime_position"),
         "{refusal}"
     );
 }

@@ -872,6 +872,7 @@ pub fn lower_graph_pinned_cached<'cache>(
 /// the operand is a single-element initializer ([`takes_constant_operand`]
 /// decides); every reader above reads both through that one function.
 const CONSTANT_SLOTS: &[(&str, &[usize])] = &[
+    ("SequenceInsert", &[2]),
     ("Reshape", &[1]),
     ("Squeeze", &[1]),
     ("Unsqueeze", &[1]),
@@ -1330,6 +1331,7 @@ pub const SUPPORTED_OPS: &[&str] = &[
     "AffineGrid",
     "Det",
     "SequenceConstruct",
+    "SequenceInsert",
 ];
 
 /// The movement ops that stay lower-time constants when their input exists
@@ -1536,6 +1538,7 @@ fn lower_node(
         "AffineGrid" => affine_grid::lower_affine_grid(program, values, fold, node),
         "Det" => det::lower_det(program, values, node),
         "SequenceConstruct" => sequence::lower_construct(values, fold, node),
+        "SequenceInsert" => sequence::lower_insert(values, fold, node),
         other => Err(LowerError::UnsupportedOp {
             name: node.name.to_string(),
             op_type: other.to_string(),
