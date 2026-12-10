@@ -66,6 +66,7 @@ pub(super) fn folds(op_type: &str) -> bool {
         || op_type == "Where"
         || op_type == "Cast"
         || op_type == "Identity"
+        || op_type == "Neg"
 }
 
 // fmod=0 carries the divisor's sign, like Python's `%`, not rem_euclid's
@@ -113,6 +114,9 @@ pub(super) fn fold_integer_elementwise(
             return Ok(false);
         };
         return write_fold(fold, node, &arrays, dtype, move |values| Ok(logic(values)));
+    }
+    if node.op_type == "Neg" {
+        return fold_negate(fold, node);
     }
     if node.op_type == "Where" {
         let Some((dtype, arrays)) = where_operands(fold, node) else {
@@ -297,6 +301,26 @@ where
             .insert(output.to_string(), shape);
     }
     Ok(true)
+}
+
+// negation folds wrapping-exact like Sub: the one element it overflows (the
+// type's minimum read as i64) stays a live node
+fn fold_negate(fold: &mut FoldState, node: &NodeProto<'_>) -> Result<bool, LowerError> {
+    let [input] = node.input.as_slice() else {
+        return Ok(false);
+    };
+    let Some(dtype) = fold.constant_dtypes.get(*input).copied() else {
+        return Ok(false);
+    };
+    let Some(array) = folded_array(fold, input) else {
+        return Ok(false);
+    };
+    if !dtype.is_integer() {
+        return Ok(false);
+    }
+    write_fold(fold, node, &[array], dtype, |values| {
+        values[0].checked_neg().ok_or(Unfoldable::Inexact)
+    })
 }
 
 // a cast folds when the identity read is exact: to an integer, or to FLOAT

@@ -275,6 +275,31 @@ fn not_flips_a_zero_one_constant() -> TestResult {
 }
 
 #[test]
+fn neg_folds_an_axis_into_the_reduced_axis_count() -> TestResult {
+    let folded = fold_ints("Neg", &[("axis", &[-1, 2, 0])])?;
+
+    assert_eq!(folded, [1.0, -2.0, 0.0]);
+    assert_ne!(
+        folded,
+        [-1.0, 2.0, 0.0],
+        "control: the input itself differs"
+    );
+    Ok(())
+}
+
+#[test]
+fn neg_of_the_smallest_integer_does_not_fold() {
+    let live = fold_ints("Neg", &[("axis", &[i64::MIN])]);
+
+    assert!(
+        live.is_err(),
+        "negating the minimum overflows, so it stays live"
+    );
+    let folded = fold_ints("Neg", &[("axis", &[i64::MIN / 2])]);
+    assert!(folded.is_ok(), "control: a value in range folds");
+}
+
+#[test]
 fn and_folds_two_zero_one_constants_elementwise() -> TestResult {
     let folded = fold_ints("And", &[("lhs", &[1, 0, 1]), ("rhs", &[1, 1, 0])])?;
 
