@@ -321,6 +321,43 @@ pub enum Op {
 /// becomes a constant names it here and nowhere else.
 pub type ConstantLiteral = f32;
 
+/// A program constant's exact value: its bits in the dtype its
+/// [`Op::Constant`] carries, low bits for a narrower type, so an `int64`
+/// above 2^24 or a double-width float survives where the literal alias
+/// above rounds through single precision.
+///
+/// The format belongs to the element type, not to a constructor: each
+/// `Element` encodes itself through `Element::to_value` and decodes through
+/// `Element::from_value`. [`Hash`] and [`Eq`] are on the `u64`, so a zero and
+/// its negative stay distinct like the bit-pattern hash `Op` already uses.
+/// Additive: nothing but tests reads it yet.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct ConstantValue(u64);
+
+impl ConstantValue {
+    /// A constant from its bits in the owning dtype, low bits for a narrower
+    /// type; a signed integer is sign-extended so every narrower signed width
+    /// reads back from its low bits.
+    pub const fn from_bits(bits: u64) -> Self {
+        Self(bits)
+    }
+
+    /// A `Bool` constant: one low bit.
+    pub const fn from_bool(value: bool) -> Self {
+        Self(value as u64)
+    }
+
+    /// The raw bits, in the owning constant's dtype.
+    pub const fn bits(self) -> u64 {
+        self.0
+    }
+
+    /// The `Bool` reading: any set bit is `true`.
+    pub const fn as_bool(self) -> bool {
+        self.0 != 0
+    }
+}
+
 /// `Constant`'s `f32` is hashed by bit pattern, so `Op` cannot derive `Hash`:
 /// an `f32` has no `Hash` impl because `0.0 == -0.0` while their bits differ.
 impl core::hash::Hash for Op {

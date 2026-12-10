@@ -1,5 +1,5 @@
 use super::*;
-use crate::BFloat8;
+use crate::{BFloat8, ConstantValue};
 
 // ---------------------------------------------------------------------
 // Typed elementwise evaluator: every dtype `reject_non_float32` used to
@@ -87,6 +87,17 @@ pub(super) trait Element: Copy + Default + 'static {
     /// This value as a gather row index: `Some` when it is an exact integer that fits `i64`,
     /// `None` otherwise (a fractional or out-of-range float, an integer wider than `i64`).
     fn to_index(self) -> Option<i64>;
+
+    /// [`BoundOpKind::Constant`]'s exact value in this element's own type: the
+    /// bits [`ConstantValue`] holds in its dtype, decoded without a trip
+    /// through single precision.
+    #[cfg_attr(not(test), expect(dead_code, reason = "PROXIMAONNX-94 reads it"))]
+    fn from_value(value: ConstantValue) -> Self;
+
+    /// The inverse of [`Element::from_value`]: this element's own bits as a
+    /// [`ConstantValue`], so every row encodes and decodes through its own type.
+    #[cfg_attr(not(test), expect(dead_code, reason = "PROXIMAONNX-94 reads it"))]
+    fn to_value(self) -> ConstantValue;
 
     /// `exp(self)` to a bounded relative error, for a caller whose plan grants
     /// `NumericPolicy::approx_functions`. An element with no cheaper formulation
@@ -184,6 +195,14 @@ macro_rules! impl_element_signed_integer {
             fn to_index(self) -> Option<i64> {
                 self.try_into().ok()
             }
+
+            fn from_value(value: ConstantValue) -> Self {
+                value.bits() as i64 as $ty
+            }
+
+            fn to_value(self) -> ConstantValue {
+                ConstantValue::from_bits(self as i64 as u64)
+            }
         }
     };
 }
@@ -275,6 +294,14 @@ macro_rules! impl_element_unsigned_integer {
             fn to_index(self) -> Option<i64> {
                 self.try_into().ok()
             }
+
+            fn from_value(value: ConstantValue) -> Self {
+                value.bits() as $ty
+            }
+
+            fn to_value(self) -> ConstantValue {
+                ConstantValue::from_bits(self as u64)
+            }
         }
     };
 }
@@ -337,6 +364,14 @@ impl Element for f32 {
     fn to_index(self) -> Option<i64> {
         (self.fract() == 0.0 && self >= i64::MIN as Self && self < -(i64::MIN as Self))
             .then_some(self as i64)
+    }
+
+    fn from_value(value: ConstantValue) -> Self {
+        Self::from_bits(value.bits() as u32)
+    }
+
+    fn to_value(self) -> ConstantValue {
+        ConstantValue::from_bits(u64::from(self.to_bits()))
     }
 
     /// The incumbent's polynomial: ggml's `ggml_v_expf` (ARM optimized-routines
@@ -429,6 +464,14 @@ impl Element for f64 {
         (self.fract() == 0.0 && self >= i64::MIN as Self && self < -(i64::MIN as Self))
             .then_some(self as i64)
     }
+
+    fn from_value(value: ConstantValue) -> Self {
+        Self::from_bits(value.bits())
+    }
+
+    fn to_value(self) -> ConstantValue {
+        ConstantValue::from_bits(self.to_bits())
+    }
 }
 
 /// Shared body for the narrow-float [`Element`] impls: widen operands to
@@ -481,6 +524,14 @@ macro_rules! impl_element_narrow_float {
 
             fn to_index(self) -> Option<i64> {
                 self.to_f32().to_index()
+            }
+
+            fn from_value(value: ConstantValue) -> Self {
+                Self::from_bits(value.bits() as _)
+            }
+
+            fn to_value(self) -> ConstantValue {
+                ConstantValue::from_bits(u64::from(self.to_bits()))
             }
         }
     };
@@ -1847,4 +1898,69 @@ pub(super) fn run_scan_generic<T: Element>(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod constant_value_tests {
+    use super::*;
+    use crate::op::ConstantLiteral;
+    /// Encodes `value` through its own type, decodes it back, and returns
+    /// the re-encoded bits: equal to the input's bits when the round trip is
+    /// exact.
+    fn round_trips<T: Element>(value: T) -> ConstantValue {
+        T::from_value(value.to_value()).to_value()
+    }
+
+    /// The neighbouring bit pattern, which must not decode to the same value.
+    fn next_bits(value: ConstantValue) -> ConstantValue {
+        ConstantValue::from_bits(value.bits() + 1)
+    }
+
+    #[test]
+    fn int64_above_the_word_mantissa_round_trips_exactly() {
+        let value = (1_i64 << 40) + 1;
+        assert_eq!(round_trips(value), value.to_value());
+        assert_eq!(i64::from_value(value.to_value()), value);
+        assert_ne!(round_trips(value), ((1_i64 << 40) + 2).to_value());
+        assert_ne!(i64::from_value(next_bits(value.to_value())), value);
+    }
+
+    #[test]
+    fn word_tenth_round_trips_exactly() {
+        let word: ConstantLiteral = 0.1;
+        assert_eq!(round_trips(word), word.to_value());
+        assert_ne!(round_trips(word), next_bits(word.to_value()),);
+    }
+
+    #[test]
+    fn wide_tenth_round_trips_and_differs_from_the_word_rounded_one() {
+        fn check<T: Element>(wide: T) {
+            assert_eq!(round_trips(wide), wide.to_value());
+            assert_ne!(wide.to_value(), T::from_literal(0.1).to_value());
+            assert_ne!(round_trips(wide), next_bits(wide.to_value()));
+        }
+        check(0.1);
+    }
+
+    #[test]
+    fn bool_true_round_trips_and_differs_from_false() {
+        let value = ConstantValue::from_bool(true);
+        assert!(value.as_bool());
+        assert_ne!(value, ConstantValue::from_bool(false));
+        assert!(!ConstantValue::from_bool(false).as_bool());
+    }
+
+    #[test]
+    fn negative_int64_sign_extends_into_narrow_and_wide_integers() {
+        let value = (-7_i64).to_value();
+        assert_eq!(i8::from_value(value), -7);
+        assert_eq!(i128::from_value(value), -7);
+    }
+
+    #[test]
+    fn constant_value_hashes_on_bits_so_signed_zeros_differ() {
+        let positive = ConstantValue::from_bits(0);
+        let negative = ConstantValue::from_bits(1 << 31);
+        assert_ne!(positive, negative);
+    }
 }

@@ -325,7 +325,7 @@ pub use lowered::Lowered;
 pub use map::{AxisIndex, AxisTerm, IndexMap, IndexPattern, affine, projection};
 
 #[cfg(any(feature = "std", feature = "alloc"))]
-pub use op::{Extent, Keep, NodeId, Op, Reduce, ReduceInit, ScalarOp, append};
+pub use op::{ConstantValue, Extent, Keep, NodeId, Op, Reduce, ReduceInit, ScalarOp, append};
 #[cfg(any(feature = "std", feature = "alloc"))]
 pub use shape::{ShapeTable, Shapes, infer};
 #[cfg(feature = "std")]
