@@ -667,7 +667,7 @@ pub(super) fn sigmoid_of(program: &mut Vec<Op>, source: NodeId, pattern: &IndexP
     pointwise_over(program, ScalarOp::Reciprocal, denominator, pattern)
 }
 
-fn absolute_of(program: &mut Vec<Op>, source: NodeId, rank: usize) -> NodeId {
+pub(super) fn absolute_of(program: &mut Vec<Op>, source: NodeId, rank: usize) -> NodeId {
     let negated = pointwise(program, ScalarOp::Negate, source, rank);
     pointwise_pair(program, ScalarOp::Maximum, source, negated, rank)
 }

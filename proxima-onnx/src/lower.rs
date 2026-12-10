@@ -67,6 +67,7 @@ mod integer_fold;
 mod loss;
 mod movement;
 mod optimizer;
+mod pow;
 
 /// Everything that can go wrong lowering a parsed ONNX graph into a
 /// [`proxima_tensor::Op`] program. Distinct from
@@ -634,6 +635,10 @@ pub fn lower_graph_pinned_cached<'cache>(
 /// that adds a lower-time read adds its row here and nowhere else. Ops with
 /// no lowering yet (Tile, Pad, Split, TopK) are listed so their operands pin
 /// the day their lowering lands.
+///
+/// [`FOLDED_SLOTS`] is the same table for slots that are lower-time only when
+/// the operand is a single-element initializer ([`takes_constant_operand`]
+/// decides); every reader above reads both through that one function.
 const CONSTANT_SLOTS: &[(&str, &[usize])] = &[
     ("Reshape", &[1]),
     ("Squeeze", &[1]),
@@ -655,7 +660,6 @@ const CONSTANT_SLOTS: &[(&str, &[usize])] = &[
     ("CenterCropPad", &[1]),
     ("Split", &[1]),
     ("TopK", &[1]),
-    ("Pow", &[1]),
     ("Dropout", &[1, 2]),
     ("CumSum", &[1]),
     ("ConstantOfShape", &[0]),
@@ -668,24 +672,50 @@ const CONSTANT_SLOTS: &[(&str, &[usize])] = &[
     ("BlackmanWindow", &[0]),
 ];
 
-/// Whether `node` reads its input at `index` only as a lower-time constant,
-/// per [`CONSTANT_SLOTS`].
-fn takes_constant_operand(node: &NodeProto<'_>, index: usize) -> bool {
-    CONSTANT_SLOTS
+const FOLDED_SLOTS: &[(&str, &[usize])] = &[("Pow", &[1])];
+
+fn in_slots(table: &[(&str, &[usize])], node: &NodeProto<'_>, index: usize) -> bool {
+    table
         .iter()
         .any(|&(op_type, slots)| op_type == node.op_type && slots.contains(&index))
 }
 
+/// Whether `node` reads its input at `index` only as a lower-time constant:
+/// a [`CONSTANT_SLOTS`] slot, or a [`FOLDED_SLOTS`] slot whose operand
+/// `is_scalar_constant` says folds.
+fn takes_constant_operand(
+    node: &NodeProto<'_>,
+    index: usize,
+    is_scalar_constant: &impl Fn(&str) -> bool,
+) -> bool {
+    in_slots(CONSTANT_SLOTS, node, index)
+        || (in_slots(FOLDED_SLOTS, node, index)
+            && node
+                .input
+                .get(index)
+                .is_some_and(|name| is_scalar_constant(name)))
+}
+
+fn scalar_initializer(graph: &GraphProto<'_>, name: &str) -> bool {
+    graph
+        .initializer
+        .iter()
+        .any(|tensor| tensor.name == name && tensor.dims.iter().product::<i64>() == 1)
+}
+
 /// Every `(input name, reading node, input index)` that sits in a constant
-/// slot of [`CONSTANT_SLOTS`].
+/// slot of [`CONSTANT_SLOTS`] or a folding slot of [`FOLDED_SLOTS`].
 fn slot_reads<'graph, 'proto>(
     graph: &'graph GraphProto<'proto>,
 ) -> impl Iterator<Item = (&'proto str, &'graph NodeProto<'proto>, usize)> {
-    graph.node.iter().flat_map(|node| {
+    graph.node.iter().flat_map(move |node| {
         node.input
             .iter()
             .enumerate()
-            .filter(move |&(index, name)| !name.is_empty() && takes_constant_operand(node, index))
+            .filter(move |&(index, name)| {
+                !name.is_empty()
+                    && takes_constant_operand(node, index, &|name| scalar_initializer(graph, name))
+            })
             .map(move |(index, &name)| (name, node, index))
     })
 }
@@ -748,9 +778,9 @@ fn escapes_constant_reads(
             .iter()
             .enumerate()
             .filter(|&(_, &input)| input == name);
-        let live = reads
-            .clone()
-            .any(|(index, _)| !takes_constant_operand(node, index));
+        let live = reads.clone().any(|(index, _)| {
+            !takes_constant_operand(node, index, &|name| scalar_initializer(graph, name))
+        });
         live && !folded_through(node)
     });
     reads_live || graph.output.iter().any(|output| output.name == name)
@@ -1147,7 +1177,10 @@ fn materialize_folded_operands(
     node: &NodeProto<'_>,
 ) -> Result<(), LowerError> {
     for (index, name) in node.input.iter().enumerate() {
-        if name.is_empty() || values.contains_key(*name) || !reads_as_tensor(values, node, index) {
+        if name.is_empty()
+            || values.contains_key(*name)
+            || !reads_as_tensor(values, fold, node, index)
+        {
             continue;
         }
         if let Some(data) = folded_array(fold, name) {
@@ -1171,12 +1204,22 @@ fn folded_array(fold: &FoldState, name: &str) -> Option<Vec<ConstantLiteral>> {
 /// (`Reshape` target shape, `Slice` bounds, reduce axes) or a folded
 /// `data` the arm folds itself (`Gather`, `Concat`, `Unsqueeze`, `Slice`),
 /// so binding a node for them would leave a dead leaf in the program.
-fn reads_as_tensor(values: &BTreeMap<String, Value>, node: &NodeProto<'_>, index: usize) -> bool {
+fn reads_as_tensor(
+    values: &BTreeMap<String, Value>,
+    fold: &FoldState,
+    node: &NodeProto<'_>,
+    index: usize,
+) -> bool {
     let data_folded = node
         .input
         .first()
         .is_some_and(|first| !values.contains_key(*first));
-    if takes_constant_operand(node, index) {
+    let scalar = |name: &str| {
+        fold.initializer_data
+            .get(name)
+            .is_some_and(|data| data.len() == 1)
+    };
+    if takes_constant_operand(node, index, &scalar) {
         return false;
     }
     match node.op_type {
@@ -4954,11 +4997,7 @@ fn lower_loop(
 /// `c` (negative or fractional) is `exp(c * ln(x))`, valid only for a
 /// strictly positive `base` -- a domain caveat this lowering documents but
 /// cannot check at lower time, since `base` is data, not a constant.
-/// [`LowerError::UnsupportedShape`] for a non-constant exponent: ONNX's
-/// general `Pow` has no fixed arity this ISA could give a variable exponent
-/// per-element without a dedicated `ScalarOp`, so this pass only closes the
-/// lower-time-constant case (the same restriction [`lower_reshape`]'s
-/// `shape` operand and [`lower_slice`]'s `starts`/`ends` already carry).
+/// A runtime exponent takes [`pow::lower_runtime_exponent`] instead.
 fn lower_pow(
     program: &mut Vec<Op>,
     values: &mut BTreeMap<String, Value>,
@@ -4966,7 +5005,9 @@ fn lower_pow(
     node: &NodeProto<'_>,
 ) -> Result<(), LowerError> {
     let base = lookup(values, node, 0)?.clone();
-    let exponent = pow_exponent(fold, node)?;
+    let Some(exponent) = pow_exponent(fold, node)? else {
+        return pow::lower_runtime_exponent(program, values, node);
+    };
     let read = physical_read(node, &[&base])?;
     let id = pow_node(program, node, &read, base.node, exponent)?;
     extra::bind_value(values, node, read.output(id));
@@ -4992,7 +5033,10 @@ fn pow_node(
     }
 }
 
-fn pow_exponent(fold: &FoldState, node: &NodeProto<'_>) -> Result<ConstantLiteral, LowerError> {
+fn pow_exponent(
+    fold: &FoldState,
+    node: &NodeProto<'_>,
+) -> Result<Option<ConstantLiteral>, LowerError> {
     let name = node
         .input
         .get(1)
@@ -5002,12 +5046,11 @@ fn pow_exponent(fold: &FoldState, node: &NodeProto<'_>) -> Result<ConstantLitera
             op_type: node.op_type.to_string(),
             index: 1,
         })?;
-    constant_scalar_value(name, &fold.initializer_data, &fold.constant_values).ok_or_else(|| {
-        extra::reject(
-            node,
-            "Pow lowering requires a lower-time-constant exponent".to_string(),
-        )
-    })
+    Ok(constant_scalar_value(
+        name,
+        &fold.initializer_data,
+        &fold.constant_values,
+    ))
 }
 
 /// `base^count`; a zero count is [`ones_of_shape`] over the physical extents
