@@ -1343,7 +1343,7 @@ mod hardware_type_tests {
         }
         let mask =
             serde_json::from_str::<DType>("\"bool\"").expect("a mask dtype is a config value");
-        assert_eq!(device_scalar_token(mask), word);
+        assert_eq!(device_scalar_token(mask), None);
     }
 
     #[test]

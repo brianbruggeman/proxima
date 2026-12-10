@@ -1830,8 +1830,7 @@ pub(crate) fn device_scalar(dtype: DType) -> Option<DeviceScalar> {
                 _ => word,
             })
         }
-        DType::Bool => Some(word),
-        DType::Layout(_) => None,
+        _ => None,
     }
 }
 

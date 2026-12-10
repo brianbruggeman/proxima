@@ -2653,7 +2653,7 @@ fn validate_cuda_dtype(bound: &BoundOp) -> Result<(), CudaDriverError> {
 fn cuda_integer_dtype(dtype: DType) -> bool {
     matches!(
         dtype,
-        DType::Bool | DType::INT8 | DType::UINT8 | DType::INT32 | DType::UINT32
+        DType::INT8 | DType::UINT8 | DType::INT32 | DType::UINT32
     )
 }
 
@@ -5392,26 +5392,32 @@ mod tests {
     }
 
     #[test]
-    fn integer_bound_ops_are_accepted_as_integer_valued_f32() {
-        for dtype in [
-            DType::Bool,
-            DType::INT8,
-            DType::UINT8,
-            DType::INT32,
-            DType::UINT32,
-        ] {
-            let bound = BoundOp::new(
+    fn integer_bound_ops_are_accepted_as_integer_valued_f32_and_a_bool_node_is_refused_by_name() {
+        let bound_as = |dtype| {
+            BoundOp::new(
                 NodeId(109),
                 dtype,
                 vec![1],
                 BoundOpKind::Constant { value: 0.0 },
-            );
-
+            )
+        };
+        let boolean = DType::Bool;
+        for dtype in [DType::INT8, DType::UINT8, DType::INT32, DType::UINT32] {
             assert!(
-                validate_cuda_dtype(&bound).is_ok(),
+                validate_cuda_dtype(&bound_as(dtype)).is_ok(),
                 "{dtype:?} must be accepted"
             );
         }
+
+        let refused = validate_cuda_dtype(&bound_as(boolean));
+
+        assert!(
+            matches!(
+                refused,
+                Err(CudaDriverError::UnsupportedDtype { node: NodeId(109), dtype }) if dtype == boolean
+            ),
+            "a Bool node is held exact on the cpu and refused by name here: {refused:?}"
+        );
     }
 
     const ALTERNATIONS: u64 = 8;

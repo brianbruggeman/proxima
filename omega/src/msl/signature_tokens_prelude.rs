@@ -350,7 +350,7 @@ pub(super) fn type_token(node: NodeId, dtype: DType) -> Result<&'static str, Emi
 pub(crate) fn device_scalar_token(dtype: DType) -> Option<&'static str> {
     match dtype {
         DType::Layout(layout) => layout_render::buffer_scalar_name(&layout),
-        DType::Bool => layout_render::buffer_scalar_name(&layout_render::WORD.layout()),
+        _ => None,
     }
 }
 

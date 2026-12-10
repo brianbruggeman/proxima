@@ -139,6 +139,8 @@ Not everything has reached that shape yet. The map of debt:
 
 Each row is a place where a format or an op is spelled in backend text instead of rendered from the shared pieces. New work does not add a row (`AGENTS.md`, "No bespoke paths").
 
+A `Bool` node is refused by name on every GPU (Metal's `device_scalar_token`, CUDA's `device_scalar` and `cuda_integer_dtype`, WGSL's `EmitError::UnsupportedDType`) and stored exact on the CPU through its element row (`exact_store::step`, `proxima-tensor/src/cpu/exact_store.rs`).
+
 ## 7. Before you change a lowering
 
 1. Which layer expresses it: a `ScalarOp` body, a `Layout`, an `Elementwise` or `Reduce`, or one of the eight fused forms?
