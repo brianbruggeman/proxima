@@ -54,12 +54,16 @@ pub(super) fn fold_integer_elementwise(
     let Some(output) = node.output.first() else {
         return Ok(false);
     };
-    let Some(folded) = combine_arrays(&arrays, combine) else {
-        let reason = alloc::format!(
-            "{} cannot fold: a zero divisor or mismatched lengths",
-            node.op_type
-        );
-        return Err(reject(node, reason));
+    let folded = match combine_arrays(&arrays, combine) {
+        Ok(folded) => folded,
+        Err(Unfoldable::Inexact) => return Ok(false),
+        Err(Unfoldable::Undefined) => {
+            let reason = alloc::format!(
+                "{} cannot fold: a zero divisor or mismatched lengths",
+                node.op_type
+            );
+            return Err(reject(node, reason));
+        }
     };
     let shape = broadcast_shape(fold, node, folded.len());
     fold.constant_arrays.insert(output.to_string(), folded);
@@ -90,22 +94,47 @@ fn integer_operands(fold: &FoldState, node: &NodeProto<'_>) -> Option<(DType, Ve
 }
 
 // operands of equal length, or a single element broadcast against the rest
-fn combine_arrays(arrays: &[Elements], combine: Combine) -> Option<Elements> {
-    let length = arrays.iter().map(Vec::len).max()?;
+fn combine_arrays(arrays: &[Elements], combine: Combine) -> Result<Elements, Unfoldable> {
+    let length = arrays.iter().map(Vec::len).max().unwrap_or(0);
     let fits = |array: &Elements| array.len() == length || array.len() == 1;
     if length == 0 || !arrays.iter().all(fits) {
-        return None;
+        return Err(Unfoldable::Undefined);
     }
-    let at = |array: &Elements, index: usize| array[index % array.len()] as i64;
+    let at = |array: &Elements, index: usize| exact_integer(array[index % array.len()]);
     (0..length)
         .map(|index| {
-            let first = at(&arrays[0], index);
-            let folded = arrays[1..]
-                .iter()
-                .try_fold(first, |acc, array| combine(acc, at(array, index)));
-            folded.map(|value| value as ConstantLiteral)
+            let first = at(&arrays[0], index)?;
+            let folded = arrays[1..].iter().try_fold(first, |acc, array| {
+                combine(acc, at(array, index)?).ok_or(Unfoldable::Undefined)
+            })?;
+            literal_of(folded)
         })
         .collect()
+}
+
+// the integer a literal holds, or none when the literal is not a whole number in i64 range
+fn exact_integer(literal: ConstantLiteral) -> Result<i64, Unfoldable> {
+    let value = literal as i64;
+    let whole = value as ConstantLiteral == literal;
+    match whole && i128::from(value) == literal as i128 {
+        true => Ok(value),
+        false => Err(Unfoldable::Inexact),
+    }
+}
+
+// the literal for `value`, refused unless it reads back as the same integer
+fn literal_of(value: i64) -> Result<ConstantLiteral, Unfoldable> {
+    let literal = value as ConstantLiteral;
+    match i128::from(value) == literal as i128 {
+        true => Ok(literal),
+        false => Err(Unfoldable::Inexact),
+    }
+}
+
+// why a fold is refused: inexact leaves the node live, undefined is a lowering error
+enum Unfoldable {
+    Inexact,
+    Undefined,
 }
 
 // the declared dims of the operand that sets the output length

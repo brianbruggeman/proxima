@@ -299,3 +299,32 @@ fn a_gathered_shape_keeps_its_integer_type_so_arithmetic_on_it_folds() -> TestRe
     assert_ne!(data, &[3.0, 4.0], "control: the subtraction is applied");
     Ok(())
 }
+
+const LAST_EXACT: i64 = 16_777_216;
+
+#[test]
+fn add_folds_a_result_the_literal_holds_exactly() -> TestResult {
+    let folded = fold_of("Add", [("lhs", &[LAST_EXACT - 1]), ("rhs", &[1])])?;
+
+    assert_eq!(folded.len(), 1);
+    assert_eq!(folded, [LAST_EXACT as ConstantLiteral]);
+    assert_ne!(
+        folded,
+        [(LAST_EXACT - 1) as ConstantLiteral],
+        "control: the sum is applied"
+    );
+    Ok(())
+}
+
+#[test]
+fn add_refuses_a_result_the_literal_would_round() {
+    let live = fold_of("Add", [("lhs", &[LAST_EXACT]), ("rhs", &[1])]);
+
+    let message = live.expect_err("2^24 + 1 is not representable, so the node is not folded");
+    assert!(
+        message.to_string().contains("not materialized"),
+        "{message}"
+    );
+    let exact = fold_of("Add", [("lhs", &[LAST_EXACT - 1]), ("rhs", &[1])]);
+    assert!(exact.is_ok(), "control: the neighbouring sum folds");
+}
