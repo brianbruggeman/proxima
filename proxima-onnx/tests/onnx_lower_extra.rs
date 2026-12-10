@@ -3050,3 +3050,24 @@ fn onnx_lower_extra_acos_node_example_inverts_cos() {
         );
     }
 }
+
+// node test test_atan_example: x = [-1, 0, 1]; checked through tan(atan(x)) = x and oddness
+#[test]
+fn onnx_lower_extra_atan_node_example_inverts_tan() {
+    let input = [-1.0, 0.0, 1.0];
+    let (actual, _) = run(
+        vec![node("Atan", &["x"], "y", Vec::new())],
+        vec![float_tensor("x", &[input.len() as i64], &input)],
+    )
+    .expect("lower Atan");
+
+    assert_eq!(actual.len(), input.len(), "one result per input");
+    for (found, wanted) in actual.iter().zip(input) {
+        assert!((found.tan() - wanted).abs() < 1e-6, "tan(atan({wanted}))");
+        assert!(
+            (found.tan() - (wanted + 0.1)).abs() > 1e-3,
+            "altered control"
+        );
+    }
+    assert!((actual[0] + actual[2]).abs() < 1e-7, "atan is odd");
+}
