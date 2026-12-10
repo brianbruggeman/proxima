@@ -5703,9 +5703,10 @@ fn lower_slice(
 /// `Dropout` at inference: identity on `data`, with the optional `mask`
 /// output bound as an all-true bool of `data`'s shape. `training_mode` (an optional
 /// third *input*, opset 12+ -- ONNX's own inference/training discriminator)
-/// absent, or present and a lower-time-constant `0`, is the only case this
-/// lowering accepts; anything else (present and nonzero, or present but not
-/// a lower-time constant) is a named [`LowerError::UnsupportedShape`] rather
+/// absent, or present and a lower-time-constant `0`, is accepted; so is a
+/// training `Dropout` whose `ratio` is a lower-time-constant exactly `0`
+/// (deterministic: output is `data`). Anything else (present and nonzero, or
+/// present but not a lower-time constant) is a named [`LowerError::UnsupportedShape`] rather
 /// than silently dropping training-time stochastic behavior this pass
 /// cannot express as pure dataflow.
 fn lower_dropout(
@@ -5720,11 +5721,14 @@ fn lower_dropout(
             .map(|value| value != 0.0)
             .unwrap_or(true),
     };
-    if training_mode_active {
+    let zero_ratio = optional_input(node, 1)
+        .and_then(|name| constant_scalar_value(name, &fold.initializer_data, &fold.constant_values))
+        .is_some_and(|ratio| ratio == 0.0);
+    if training_mode_active && !zero_ratio {
         return Err(LowerError::UnsupportedShape {
             name: node.name.to_string(),
             op_type: node.op_type.to_string(),
-            reason: "Dropout lowering supports inference (training_mode absent or 0) only"
+            reason: "Dropout lowering supports inference (training_mode absent or 0) and a zero ratio in training only"
                 .to_string(),
         });
     }
@@ -13960,6 +13964,62 @@ mod tests {
             evaluate_named(&lowered.program, &[], &named, &[output]).expect("evaluate Dropout");
         let (data, _) = evaluated.get(output).expect("y present");
         assert_eq!(data, &[1.0, 2.0, 3.0]);
+    }
+
+    fn training_dropout_graph(ratio: NodeProto<'static>) -> GraphProto<'static> {
+        let training_mode = constant_tensor_node(
+            "training_mode",
+            "training_mode_const",
+            alloc::vec![],
+            alloc::vec![1.0],
+        );
+        let node = NodeProto {
+            input: alloc::vec!["x", "ratio", "training_mode"],
+            output: alloc::vec!["y", "z"],
+            op_type: "Dropout",
+            name: "dropout",
+            ..NodeProto::default()
+        };
+        GraphProto {
+            node: alloc::vec![training_mode, ratio, node],
+            name: "dropout_training_ratio_graph",
+            input: alloc::vec![input_value_info("x", &[3, 2])],
+            output: alloc::vec![typed_output("y", 1), typed_output("z", 9)],
+            ..GraphProto::default()
+        }
+    }
+
+    /// test_training_dropout_zero_ratio_mask: training with a zero ratio is
+    /// deterministic, output = data and mask all true.
+    #[test]
+    fn dropout_with_a_zero_ratio_in_training_is_the_identity() {
+        let feed = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0];
+        let ratio = constant_tensor_node("ratio", "ratio_const", alloc::vec![], alloc::vec![0.0]);
+        let lowered =
+            lower_graph(&training_dropout_graph(ratio)).expect("a zero ratio in training lowers");
+        let named = [("x", feed.as_slice())];
+        let nodes = [lowered.graph_outputs[0].1, lowered.graph_outputs[1].1];
+        let evaluated = evaluate_named(&lowered.program, &[], &named, &nodes)
+            .expect("evaluate training Dropout");
+
+        let (data, _) = evaluated.get(nodes[0]).expect("y present");
+        let (mask, _) = evaluated.get(nodes[1]).expect("z present");
+        assert_eq!(data, &feed);
+        assert_eq!(mask, &[1.0; 6]);
+        assert_ne!(data, &[1.0, 2.0, 3.0, 4.0, 5.0, 7.0]);
+    }
+
+    /// test_training_dropout_mask: a nonzero ratio draws from the RNG, which
+    /// this pass cannot express, so it stays the named refusal.
+    #[test]
+    fn dropout_with_a_nonzero_ratio_in_training_stays_unsupported() {
+        let ratio = constant_tensor_node("ratio", "ratio_const", alloc::vec![], alloc::vec![0.75]);
+        let error = lower_graph(&training_dropout_graph(ratio))
+            .expect_err("a nonzero ratio in training is unsupported");
+        assert!(
+            matches!(error, LowerError::UnsupportedShape { .. }),
+            "expected UnsupportedShape, got {error:?}"
+        );
     }
 
     /// test_dropout_default_mask: the optional `mask` output of an inference
