@@ -60,6 +60,7 @@ use crate::messages::{
 use crate::sized::ONNX_ELEMENT_NAMES;
 use crate::types::DataType;
 
+mod affine_grid;
 mod attention;
 mod einsum;
 mod extra;
@@ -739,6 +740,7 @@ const CONSTANT_SLOTS: &[(&str, &[usize])] = &[
     ("HannWindow", &[0]),
     ("HammingWindow", &[0]),
     ("BlackmanWindow", &[0]),
+    ("AffineGrid", &[1]),
 ];
 
 const FOLDED_SLOTS: &[(&str, &[usize])] = &[("Pow", &[1])];
@@ -1156,6 +1158,7 @@ pub const SUPPORTED_OPS: &[&str] = &[
     "HammingWindow",
     "BlackmanWindow",
     "Einsum",
+    "AffineGrid",
 ];
 
 /// The movement ops that stay lower-time constants when their input exists
@@ -1348,6 +1351,7 @@ fn lower_node(
         "HammingWindow" => extra::lower_hamming_window(program, values, fold, node),
         "BlackmanWindow" => extra::lower_blackman_window(program, values, fold, node),
         "Einsum" => einsum::lower_einsum(program, values, node),
+        "AffineGrid" => affine_grid::lower_affine_grid(program, values, fold, node),
         other => Err(LowerError::UnsupportedOp {
             name: node.name.to_string(),
             op_type: other.to_string(),
