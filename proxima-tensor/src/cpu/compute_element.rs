@@ -1,0 +1,199 @@
+use super::typed_eval::{ELEMENT_ROWS, Element};
+use crate::BoundOp;
+use crate::op::ConstantLiteral;
+use proxima_numeric::DType;
+
+/// Which element a node computes in, chosen once from its [`DType`] so the
+/// evaluator names a path instead of comparing the dtype per node.
+///
+/// `Word` is the evaluator's word, the dtype of [`ConstantLiteral`], that every
+/// word kernel runs. `Exact` is a typed element with its own row in
+/// `ELEMENT_ROWS` (the index it holds), run at its own width. `Bool` is the one
+/// non-numeric element.
+///
+/// A dtype with no row takes `Word`: this keeps the prior f32-word behaviour
+/// for layouts without an element row. PROXIMAONNX-98, which admits integer
+/// and Bool nodes, is the slice that removes that fallback.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ComputeElement {
+    Word,
+    Exact(u8),
+    Bool,
+}
+
+const WORD: DType = <ConstantLiteral as Element>::DTYPE;
+
+// every `Exact` index fits its u8, so the `as u8` below cannot truncate
+const _: () = assert!(ELEMENT_ROWS.len() <= u8::MAX as usize);
+
+/// The width of the widest float row the evaluator carries, scanned from the table
+/// by property, never by position.
+const WIDEST_FLOAT_BITS: usize = widest_float_bits();
+
+const fn widest_float_bits() -> usize {
+    let mut widest = 0;
+    let mut index = 0;
+    while index < ELEMENT_ROWS.len() {
+        let dtype = ELEMENT_ROWS[index].dtype;
+        if dtype.is_float() && dtype.bits() > widest {
+            widest = dtype.bits();
+        }
+        index += 1;
+    }
+    widest
+}
+
+/// The widest float row, the one the f64 island runs.
+fn is_widest_float(dtype: DType) -> bool {
+    dtype.is_float() && dtype.bits() == WIDEST_FLOAT_BITS
+}
+
+impl ComputeElement {
+    /// The word is tried first; a table scan runs only on a miss. No allocation.
+    pub(super) fn of(dtype: DType) -> Self {
+        if dtype == WORD {
+            return Self::Word;
+        }
+        if dtype.format().is_none() {
+            return Self::Bool;
+        }
+        match ELEMENT_ROWS.iter().position(|row| row.dtype == dtype) {
+            Some(row) => Self::Exact(row as u8),
+            None => Self::Word,
+        }
+    }
+
+    /// One element per bound op, indexed like the bound ops.
+    pub(super) fn plan(ops: &[BoundOp]) -> Box<[Self]> {
+        ops.iter().map(|op| Self::of(op.dtype)).collect()
+    }
+
+    /// Whether this is the widest float row, the one the f64 island runs; read
+    /// from the row's own dtype, never its position.
+    pub(super) fn is_wide(self) -> bool {
+        let Self::Exact(row) = self else {
+            return false;
+        };
+        is_widest_float(ELEMENT_ROWS[usize::from(row)].dtype)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use proxima_numeric::DType::*;
+
+    fn row_where(property: impl Fn(DType) -> bool) -> DType {
+        ELEMENT_ROWS
+            .iter()
+            .map(|row| row.dtype)
+            .find(|dtype| property(*dtype))
+            .expect("the table has a row with the property")
+    }
+
+    #[test]
+    fn the_wide_row_is_the_one_float_row_at_the_widest_width() {
+        let wide = row_where(is_widest_float);
+        let wide_rows = ELEMENT_ROWS
+            .iter()
+            .filter(|row| is_widest_float(row.dtype))
+            .count();
+        assert_eq!(wide_rows, 1);
+        assert!(ComputeElement::of(wide).is_wide());
+        assert!(!ComputeElement::of(WORD).is_wide());
+    }
+
+    #[test]
+    fn a_dtype_picks_the_word_a_row_or_bool() {
+        let integer = row_where(DType::is_integer);
+        let wide = row_where(is_widest_float);
+        assert_eq!(ComputeElement::of(WORD), ComputeElement::Word);
+        assert_eq!(ComputeElement::of(Bool), ComputeElement::Bool);
+        assert!(matches!(ComputeElement::of(wide), ComputeElement::Exact(_)));
+        assert!(!ComputeElement::of(integer).is_wide());
+        assert!(matches!(
+            ComputeElement::of(integer),
+            ComputeElement::Exact(_)
+        ));
+    }
+}
+
+#[cfg(test)]
+mod allocation_tests {
+    use super::*;
+    use crate::Extent;
+    use crate::cpu::evaluate;
+    use crate::spec::{count_constant, input_leaf, rmsnorm, scalar_constant};
+    use std::alloc::{GlobalAlloc, Layout, System};
+    use std::cell::Cell;
+
+    thread_local! {
+        static ALLOCATIONS: Cell<usize> = const { Cell::new(0) };
+    }
+
+    struct CountingAllocator;
+
+    // SAFETY: every call forwards to `System` unchanged; the counter only observes.
+    unsafe impl GlobalAlloc for CountingAllocator {
+        unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+            let _ = ALLOCATIONS.try_with(|count| count.set(count.get() + 1));
+            unsafe { System.alloc(layout) }
+        }
+        unsafe fn dealloc(&self, pointer: *mut u8, layout: Layout) {
+            unsafe { System.dealloc(pointer, layout) }
+        }
+    }
+
+    #[global_allocator]
+    static ALLOCATOR: CountingAllocator = CountingAllocator;
+
+    fn allocations() -> usize {
+        ALLOCATIONS.with(Cell::get)
+    }
+
+    #[test]
+    fn a_one_shot_evaluate_allocates_the_same_on_its_hundred_thousandth_call_as_its_first() {
+        let word = WORD;
+        let (rows, width) = (4usize, 16usize);
+        let mut program = Vec::new();
+        let x = input_leaf(
+            &mut program,
+            word,
+            vec![Extent::Static(rows as u32), Extent::Static(width as u32)],
+            "x",
+        );
+        let gamma = input_leaf(
+            &mut program,
+            word,
+            vec![Extent::Static(width as u32)],
+            "gamma",
+        );
+        let eps = scalar_constant(&mut program, 1e-6);
+        let count = count_constant(&mut program, width as u32);
+        let normed = rmsnorm(&mut program, x, gamma, count, eps).expect("rms norm builds");
+        let data = (0..rows * width)
+            .map(|index| index as _)
+            .collect::<Vec<_>>();
+        let weights = vec![1.5; width];
+        let run = || evaluate(&program, &[], &[&data, &weights], &[normed]).expect("evaluates");
+
+        drop(run());
+        let before = allocations();
+        drop(run());
+        let first_call = allocations() - before;
+        let mut last_call = 0;
+        for _ in 0..100_000 {
+            let before = allocations();
+            drop(run());
+            last_call = allocations() - before;
+        }
+        println!(
+            "allocations per one-shot evaluate: first={first_call} last={last_call} over 100000 calls"
+        );
+        assert!(
+            first_call > 0,
+            "evaluate allocates its output; zero means the counter saw nothing"
+        );
+        assert_eq!(first_call, last_call);
+    }
+}

@@ -1,3 +1,4 @@
+use super::compute_element::ComputeElement;
 use super::*;
 use crate::live;
 use proxima_numeric::float_layout::FloatLayout;
@@ -593,6 +594,7 @@ pub(super) struct StepPrepared {
     bf16_rounded_activations: BTreeMap<NodeId, NodeId>,
     pub(super) unadjusted: Vec<BoundOp>,
     resolved: Vec<BoundOp>,
+    elements: Box<[ComputeElement]>,
     retires: Vec<Vec<NodeId>>,
     epilogue_fuse_plan: SingleHopEpiloguePlan,
     layer_norm_cluster_plan: BTreeMap<NodeId, LayerNormClusterPlan>,
@@ -938,6 +940,7 @@ pub(super) fn assemble_step(
 ) -> StepPrepared {
     let (shapes, root, effective_outputs, planning_outputs) = request;
     let resolved = unadjusted.clone();
+    let elements = ComputeElement::plan(&resolved);
     let remaining_weights: BTreeMap<NodeId, QuantizedBlock> = quantized_weights
         .iter()
         .map(|(node, block)| (*node, *block))
@@ -979,6 +982,7 @@ pub(super) fn assemble_step(
         bf16_rounded_activations,
         unadjusted,
         resolved,
+        elements,
         retires,
         epilogue_fuse_plan,
         layer_norm_cluster_plan,
@@ -1046,6 +1050,7 @@ pub(super) fn run_prepared_step(
         root,
         effective_outputs,
         resolved,
+        elements,
         retires,
         epilogue_fuse_plan,
         layer_norm_cluster_plan,
@@ -1180,7 +1185,7 @@ pub(super) fn run_prepared_step(
         let island_live = if epilogue_fused_away {
             0
         } else {
-            if computed.dtype == DType::FLOAT64 {
+            if elements[position].is_wide() {
                 super::run_int8_activation_dot::refuse_quantized_activation_reader(
                     computed,
                     &activation_layouts,
@@ -1188,6 +1193,7 @@ pub(super) fn run_prepared_step(
             }
             let island = float64_island::step(
                 computed,
+                elements[position],
                 &buffers,
                 &mut wide,
                 wide_pool,
@@ -2147,6 +2153,7 @@ pub(super) fn evaluate_pooled(
         )?;
         let island = float64_island::step(
             computed,
+            ComputeElement::of(computed.dtype),
             &buffers,
             &mut wide,
             wide_pool,
@@ -2410,6 +2417,7 @@ pub fn evaluate_parallel(
         )?;
         let island = float64_island::step(
             computed,
+            ComputeElement::of(computed.dtype),
             &buffers,
             &mut wide,
             &mut wide_pool,

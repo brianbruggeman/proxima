@@ -1,3 +1,4 @@
+use super::compute_element::ComputeElement;
 use super::*;
 use crate::{BodyStep, Layout};
 
@@ -39,13 +40,14 @@ impl IslandStep {
 /// its pools allocates nothing here.
 pub(super) fn step<B: Deref<Target = [f32]>>(
     computed: &BoundOp,
+    element: ComputeElement,
     buffers: &[Option<B>],
     wide: &mut Vec<Option<Cow<'static, [f64]>>>,
     wide_pool: &mut Vec<Vec<f64>>,
     narrow_pool: &mut Vec<Vec<f32>>,
     program_len: usize,
 ) -> Result<IslandStep, TensorError> {
-    if computed.dtype == DType::FLOAT64 {
+    if element.is_wide() {
         if wide.is_empty() {
             wide.resize(program_len, None);
         }
@@ -64,7 +66,7 @@ pub(super) fn step<B: Deref<Target = [f32]>>(
         wide[computed.node.0 as usize] = Some(Cow::Owned(output));
         return Ok(constant_copy.map_or(IslandStep::Wide, IslandStep::WideWithCopy));
     }
-    if wide.is_empty() || computed.dtype != DType::FLOAT32 {
+    if wide.is_empty() || element != ComputeElement::Word {
         return Ok(IslandStep::NotIsland);
     }
     match single_wide_operand(computed, wide) {

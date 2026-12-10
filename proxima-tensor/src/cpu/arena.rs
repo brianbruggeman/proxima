@@ -1,3 +1,4 @@
+use super::compute_element::ComputeElement;
 use super::*;
 
 pub(super) type MatmulCohort = ThreadCohort<TensorError>;
@@ -571,6 +572,7 @@ pub fn evaluate_with_scratch(
 /// guiding-principles §1: "what can a caller do that they could not
 /// before").
 pub struct StaticArena {
+    pub(super) elements: Box<[ComputeElement]>,
     pub(super) resolved: Vec<BoundOp>,
     pub(super) shapes: shape::Shapes,
     pub(super) effective_outputs: Vec<NodeId>,
@@ -988,7 +990,9 @@ pub(super) fn build_static_arena_with_packed(
     #[cfg(not(target_arch = "aarch64"))]
     let packed_width_panels = BTreeMap::new();
 
+    let elements = ComputeElement::plan(&resolved);
     let mut arena = StaticArena {
+        elements,
         resolved,
         shapes,
         effective_outputs,
@@ -1394,6 +1398,7 @@ pub(super) fn run_resolved_nodes_in_arena(
             let program_len = arena.buffers.len();
             match float64_island::step(
                 computed,
+                arena.elements[position],
                 &arena.buffers,
                 &mut wide,
                 &mut arena.wide_pool,

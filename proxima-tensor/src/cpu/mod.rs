@@ -253,6 +253,7 @@ mod gemm_q8k;
 mod width_kernels;
 #[macro_use]
 mod typed_eval;
+mod compute_element;
 mod float64_island;
 use crate::bind::coalesce_dims;
 pub use arena::*;

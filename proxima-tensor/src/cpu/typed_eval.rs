@@ -731,7 +731,7 @@ type ProgramRunner =
 /// One typed element's entry in [`ELEMENT_ROWS`]: its `DType` read from
 /// [`Element::DTYPE`] and its whole-program runner.
 pub(super) struct ElementRow {
-    dtype: DType,
+    pub(super) dtype: DType,
     program: ProgramRunner,
 }
 
@@ -742,7 +742,7 @@ const fn row<T: Element>() -> ElementRow {
     }
 }
 
-const ELEMENT_ROWS: [ElementRow; 15] = [
+pub(super) const ELEMENT_ROWS: [ElementRow; 15] = [
     row::<f16>(),
     row::<bf16>(),
     row::<f32>(),

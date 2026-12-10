@@ -1877,6 +1877,7 @@ impl<'buffers, B: Deref<Target = [f32]> + Sync + From<Vec<f32>>> Interpreter<'bu
         let program_len = buffers.len();
         let island = float64_island::step(
             resolved,
+            super::compute_element::ComputeElement::of(resolved.dtype),
             &buffers,
             &mut self.wide.borrow_mut(),
             &mut Vec::new(),
