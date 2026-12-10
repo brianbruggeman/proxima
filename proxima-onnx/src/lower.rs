@@ -71,6 +71,7 @@ mod optimizer;
 mod pow;
 mod resize;
 mod rotary;
+mod scatter;
 
 /// Everything that can go wrong lowering a parsed ONNX graph into a
 /// [`proxima_tensor::Op`] program. Distinct from
@@ -1020,6 +1021,8 @@ pub const SUPPORTED_OPS: &[&str] = &[
     "Split",
     "Tile",
     "GatherElements",
+    "ScatterElements",
+    "Scatter",
     "Pad",
     "Resize",
     "Upsample",
@@ -1177,6 +1180,8 @@ fn lower_node(
         "Split" => movement::lower_split(program, values, fold, node),
         "Tile" => movement::lower_tile(program, values, fold, node),
         "GatherElements" => movement::lower_gather_elements(program, values, node),
+        "ScatterElements" => scatter::lower_scatter_elements(program, values, node),
+        "Scatter" => scatter::lower_scatter_elements(program, values, node),
         "Pad" => movement::lower_pad(program, values, fold, node),
         "Resize" => resize::lower_resize(program, values, fold, node),
         "Upsample" => resize::lower_upsample(program, values, fold, node),

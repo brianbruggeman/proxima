@@ -33,3 +33,7 @@ The `test_gridsample`, `test_gridsample_reflection_padding`,
 `test_gridsample_volumetric_bilinear_align_corners_0` files (`input_0`, `input_1`,
 `output_0`) feed `../../onnx_lower_grid_sample.rs`, which lowers GridSample and compares
 against `output_0`.
+
+The `test_scatter_elements_with_duplicate_indices` files (`input_0` data, `input_1` indices,
+`input_2` updates, `output_0`) feed `../../onnx_lower_scatter.rs`, which lowers the
+add-reduction ScatterElements and compares against `output_0`.
