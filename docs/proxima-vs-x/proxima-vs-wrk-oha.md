@@ -91,7 +91,14 @@ Source: `drive_throughput` (`tools/rekt/src/engine.rs:702-705`). Its next functi
 
 Microbench:
 
-rerun pending. The bench exists, `tools/rekt/scripts/bench_vs_wrk.sh` (rekt, wrk and hey against `bench_target`, `:2`; the three `run_arm` calls, `:100-108`) and `tools/rekt/scripts/bench_h1_matrix.sh:168-190`, but this run's data has no line for it: no rekt, wrk or oha output was collected. Each arm must time requests per second at the same connection count and duration against the same server.
+`tools/rekt/scripts/bench_vs_wrk.sh` drives rekt, wrk and hey at the same fixed target, `bench_target` (`:2`), with the same connection count and duration; it measures load-generator efficiency, not the server (`:3-5`). Every tool runs `TRIALS` times (default 3), and the reported rate is the median across trials with its CoV, never the last trial (`:13-14`, `:24`). The loopback target caps near 150k requests per second, so the one-thread row is the per-core comparison (`:7-9`).
+
+| arm (proxima / incumbent) | what both arms time | proxima | incumbent | ratio | date | machine | commit | runs |
+|---|---|---|---|---|---|---|---|---|
+| `run_arm "rekt"` (`tools/rekt/scripts/bench_vs_wrk.sh:100`) / `wrk -t1 -c25` (`:103`) | completed requests per second, 1 thread, 25 keep-alive connections, 5 s per trial (defaults `:20-22`) | rerun pending | rerun pending | rerun pending (higher is better) | rerun pending | rerun pending | rerun pending | rerun pending |
+| `run_arm "rekt"` (`tools/rekt/scripts/bench_vs_wrk.sh:100`) / `hey -c25` (`:107`) | the same rate against hey with 25 connections | rerun pending | rerun pending | rerun pending (higher is better) | rerun pending | rerun pending | rerun pending | rerun pending |
+
+Run: `tools/rekt/scripts/bench_vs_wrk.sh 25 5 1` (usage `tools/rekt/scripts/bench_vs_wrk.sh:11`); the wrk and hey arms run only when the tool is installed (`:102`, `:106`). The results file starts with the date, machine, load at start and commit (`:15-16`). Every cell reads `rerun pending` until the script runs on the current commit; no number from an earlier run is carried here.
 
 What proxima adds or lacks for this job:
 
@@ -120,7 +127,20 @@ Source: `server` (`tools/rekt/scripts/bench_h1_matrix.sh:197-205`); the header n
 
 Microbench:
 
-rerun pending. `tools/rekt/scripts/bench_h1_matrix.sh:197-205` runs wrk and rekt against `bench_server` and `bench_server_axum` at server cores 1 2 4 8, but this run's data has no line for it.
+`tools/rekt/scripts/bench_h1_matrix.sh` drives proxima's `bench_server` and axum's `bench_server_axum` with both wrk and rekt across server core counts; the generator load is fixed across cells, so the server's core count is the only variable (`tools/rekt/scripts/bench_h1_matrix.sh:2-5`). Defaults: 4 generator threads x 32 connections, 10 s, 3 trials, cores 1 2 4 8 (`:23-27`). Each cell is the median requests per second over the trials with its CoV, plus wrk's p50 and p99 (`:223-225`).
+
+| arm (proxima / incumbent) | what both arms time | proxima | incumbent | ratio | date | machine | commit | runs |
+|---|---|---|---|---|---|---|---|---|
+| `bench_server` / `bench_server_axum`, server cores 1, wrk (`tools/rekt/scripts/bench_h1_matrix.sh:197-215`) | requests per second, median of the trials; wrk p99 in the same cell | rerun pending | rerun pending | rerun pending (higher is better) | rerun pending | rerun pending | rerun pending | rerun pending |
+| the same pair, server cores 2, wrk | the same | rerun pending | rerun pending | rerun pending (higher is better) | rerun pending | rerun pending | rerun pending | rerun pending |
+| the same pair, server cores 4, wrk | the same | rerun pending | rerun pending | rerun pending (higher is better) | rerun pending | rerun pending | rerun pending | rerun pending |
+| the same pair, server cores 8, wrk | the same | rerun pending | rerun pending | rerun pending (higher is better) | rerun pending | rerun pending | rerun pending | rerun pending |
+| the same pair, server cores 1, rekt | requests per second, median of the trials; rekt prints no percentiles | rerun pending | rerun pending | rerun pending (higher is better) | rerun pending | rerun pending | rerun pending | rerun pending |
+| the same pair, server cores 2, rekt | the same | rerun pending | rerun pending | rerun pending (higher is better) | rerun pending | rerun pending | rerun pending | rerun pending |
+| the same pair, server cores 4, rekt | the same | rerun pending | rerun pending | rerun pending (higher is better) | rerun pending | rerun pending | rerun pending | rerun pending |
+| the same pair, server cores 8, rekt | the same | rerun pending | rerun pending | rerun pending (higher is better) | rerun pending | rerun pending | rerun pending | rerun pending |
+
+Run: `cd tools/rekt && scripts/bench_h1_matrix.sh 10 3` (usage `tools/rekt/scripts/bench_h1_matrix.sh:18`). On a machine with fewer cores than server cores plus generator threads, the high-core cells oversubscribe the CPU; record the core count in the machine cell. The proxima-vs-axum page carries the same matrix under its throughput section. Every cell reads `rerun pending` until the script runs on the current commit.
 
 What proxima adds or lacks for this job:
 
