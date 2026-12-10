@@ -11,11 +11,11 @@ use alloc::vec::Vec;
 
 use super::extra::{normalized_axis, reject};
 use super::{
-    FoldState, LowerError, Value, as_index, attr_int, attr_str, bind_output, build_elementwise,
-    build_elementwise_dtype, computed_read, constant_scalar, constant_scalar_value, dtype_or_error,
-    gather_along, gather_index_operand, identity_pattern, lookup, lookup_materialized,
-    optional_input, pad_axis, resolve_constant_array, scalar_broadcast_pattern, single_term_axis,
-    slice_axis_range, wrap_negative_indices,
+    FoldState, LowerError, Value, as_index, attr_int, attr_ints, attr_str, bind_output,
+    build_elementwise, build_elementwise_dtype, computed_read, constant_scalar,
+    constant_scalar_value, dtype_or_error, gather_along, gather_index_operand, identity_pattern,
+    lookup, lookup_materialized, optional_input, pad_axis, resolve_constant_array,
+    scalar_broadcast_pattern, single_term_axis, slice_axis_range, wrap_negative_indices,
 };
 use crate::messages::NodeProto;
 use proxima_numeric::DType;
@@ -416,6 +416,66 @@ pub(super) fn lower_pad(
         padded = pad_one(program, fold, node, (padded, axis, mode), pair)?;
     }
     bind_output(values, node, 0, padded.node, padded.shape);
+    Ok(())
+}
+
+// the pad pair that centres `extent` on `target`: a crop (negative) or a grow, the odd element going to the tail
+fn centering_pair(extent: u64, target: i64) -> (i64, i64) {
+    let diff = target - extent as i64;
+    let head = diff.abs() / 2;
+    let tail = diff.abs() - head;
+    if diff < 0 {
+        (-head, -tail)
+    } else {
+        (head, tail)
+    }
+}
+
+fn crop_pad_axes(
+    node: &NodeProto<'_>,
+    rank: usize,
+    count: usize,
+) -> Result<Vec<usize>, LowerError> {
+    let Some(axes) = attr_ints(node, "axes") else {
+        return Ok((0..rank).collect());
+    };
+    let named = axes.iter().map(|&axis| normalized_axis(node, axis, rank));
+    let axes: Vec<usize> = named.collect::<Result<_, _>>()?;
+    match axes.len() == count {
+        true => Ok(axes),
+        false => Err(reject(
+            node,
+            format!("CenterCropPad axes {axes:?} do not match {count} target extents"),
+        )),
+    }
+}
+
+/// `CenterCropPad(data, shape; axes)`: per named axis, a centred crop when the
+/// target is smaller and a centred zero pad when it is larger. Each axis is
+/// one [`pad_one`] with the pair from [`centering_pair`], so the crop is
+/// [`slice_axis_range`] and the pad is [`pad_axis`], exactly as `Pad` does;
+/// `shape` is read at lower time. The odd element of a centring goes to the
+/// tail, as the ONNX reference does.
+pub(super) fn lower_centercroppad(
+    program: &mut Vec<Op>,
+    values: &mut BTreeMap<String, Value>,
+    fold: &mut FoldState,
+    node: &NodeProto<'_>,
+) -> Result<(), LowerError> {
+    let mut centred = lookup(values, node, 0)?.clone();
+    let targets = constant_ints(node, fold, 1, "CenterCropPad shape")?;
+    let axes = crop_pad_axes(node, centred.shape.len(), targets.len())?;
+    for (&axis, &target) in axes.iter().zip(&targets) {
+        let pair = centering_pair(centred.shape[axis], target);
+        centred = pad_one(
+            program,
+            fold,
+            node,
+            (centred, axis, PadMode::Constant),
+            pair,
+        )?;
+    }
+    bind_output(values, node, 0, centred.node, centred.shape);
     Ok(())
 }
 

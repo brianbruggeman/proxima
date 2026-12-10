@@ -537,3 +537,103 @@ fn gather_nd_negative_index_wraps_by_the_axis_extent() {
     let out = gather_nd_case(data, (&[1, 1], &[-1]), 0);
     assert_close!("negative", out, [2.0, 3.0], vec![1, 2]);
 }
+
+fn ints_attribute<'a>(name: &'a str, values: &'a [i64]) -> AttributeProto<'a> {
+    AttributeProto {
+        name,
+        ints: values.to_vec(),
+        ..AttributeProto::default()
+    }
+}
+
+// the node tests' numpy slices: per axis (source start, destination start, copied length), zeros elsewhere
+fn windowed(
+    (input, output): ([u64; 3], [u64; 3]),
+    window: [(u64, u64, u64); 3],
+) -> Vec<ConstantLiteral> {
+    let source = |at: [u64; 3]| {
+        let inside = |axis: usize| {
+            let (from, to, length) = window[axis];
+            (to..to + length)
+                .contains(&at[axis])
+                .then(|| at[axis] - to + from)
+        };
+        let picked: Option<Vec<u64>> = (0..3).map(inside).collect();
+        picked.map(|index| (index[0] * input[1] + index[1]) * input[2] + index[2])
+    };
+    let cells = (0..output[0]).flat_map(|row| {
+        (0..output[1]).flat_map(move |column| (0..output[2]).map(move |depth| [row, column, depth]))
+    });
+    cells
+        .map(|at| source(at).map_or(0.0, |flat| flat as ConstantLiteral))
+        .collect()
+}
+
+fn centre_case(
+    dims: [i64; 3],
+    target: &[i64],
+    axes: Option<&[i64]>,
+) -> (Vec<ConstantLiteral>, Vec<u64>) {
+    let attribute = axes.map(|named| ints_attribute("axes", named));
+    let nodes = vec![node(
+        "CenterCropPad",
+        &["x", "shape"],
+        &["y"],
+        attribute.into_iter().collect(),
+    )];
+    let count: i64 = dims.iter().product();
+    let data: Vec<ConstantLiteral> = (0..count).map(|at| at as ConstantLiteral).collect();
+    let x = float_tensor("x", &dims, &data);
+    run(nodes, vec![x, int_tensor("shape", target)], &["y"]).remove(0)
+}
+
+#[test]
+fn center_crop_pad_crop_takes_the_centre_with_the_odd_element_at_the_tail() {
+    let out = centre_case([20, 10, 3], &[10, 7, 3], None);
+    let expected = windowed(
+        ([20, 10, 3], [10, 7, 3]),
+        [(5, 0, 10), (1, 0, 7), (0, 0, 3)],
+    );
+    assert_close!("crop", out, expected, vec![10, 7, 3]);
+}
+
+#[test]
+fn center_crop_pad_pad_centres_the_input_in_zeros() {
+    let out = centre_case([10, 7, 3], &[20, 10, 3], None);
+    let expected = windowed(
+        ([10, 7, 3], [20, 10, 3]),
+        [(0, 5, 10), (0, 1, 7), (0, 0, 3)],
+    );
+    assert_close!("pad", out, expected, vec![20, 10, 3]);
+}
+
+#[test]
+fn center_crop_pad_crop_and_pad_does_each_axis_its_own_way() {
+    let out = centre_case([20, 8, 3], &[10, 10, 3], None);
+    let expected = windowed(
+        ([20, 8, 3], [10, 10, 3]),
+        [(5, 0, 10), (0, 1, 8), (0, 0, 3)],
+    );
+    assert_close!("both", out, expected, vec![10, 10, 3]);
+}
+
+#[test]
+fn center_crop_pad_axes_hwc_leaves_the_channel_axis_alone() {
+    let out = centre_case([20, 8, 3], &[10, 9], Some(&[0, 1]));
+    let expected = windowed(([20, 8, 3], [10, 9, 3]), [(5, 0, 10), (0, 0, 8), (0, 0, 3)]);
+    assert_close!("hwc", out, expected, vec![10, 9, 3]);
+}
+
+#[test]
+fn center_crop_pad_axes_chw_names_the_trailing_axes() {
+    let out = centre_case([3, 20, 8], &[10, 9], Some(&[1, 2]));
+    let expected = windowed(([3, 20, 8], [3, 10, 9]), [(0, 0, 3), (5, 0, 10), (0, 0, 8)]);
+    assert_close!("chw", out, expected, vec![3, 10, 9]);
+}
+
+#[test]
+fn center_crop_pad_negative_axes_count_from_the_end() {
+    let out = centre_case([20, 8, 3], &[10, 9], Some(&[-3, -2]));
+    let expected = windowed(([20, 8, 3], [10, 9, 3]), [(5, 0, 10), (0, 0, 8), (0, 0, 3)]);
+    assert_close!("negative", out, expected, vec![10, 9, 3]);
+}

@@ -605,6 +605,7 @@ const CONSTANT_SLOTS: &[(&str, &[usize])] = &[
     ("ReduceSumSquare", &[1]),
     ("Tile", &[1]),
     ("Pad", &[1, 2, 3]),
+    ("CenterCropPad", &[1]),
     ("Split", &[1]),
     ("TopK", &[1]),
     ("Pow", &[1]),
@@ -822,6 +823,7 @@ pub const SUPPORTED_OPS: &[&str] = &[
     "SpaceToDepth",
     "ReverseSequence",
     "GatherND",
+    "CenterCropPad",
     "CumSum",
     "ConstantOfShape",
     "Range",
@@ -955,6 +957,7 @@ fn lower_node(
         "SpaceToDepth" => movement::lower_spacetodepth(program, values, fold, node),
         "ReverseSequence" => movement::lower_reversesequence(program, values, node),
         "GatherND" => movement::lower_gathernd(program, values, node),
+        "CenterCropPad" => movement::lower_centercroppad(program, values, fold, node),
         "CumSum" => generate::lower_cumulative(
             program,
             values,
