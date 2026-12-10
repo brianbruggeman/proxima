@@ -1,4 +1,4 @@
-//! `CumSum`, `ConstantOfShape`, `Range`, `Trilu` and `EyeLike` lowered through [`proxima_onnx::lower::lower_graph`] and
+//! `CumSum`, `ConstantOfShape`, `Range`, `Trilu`, `EyeLike` and `Size` lowered through [`proxima_onnx::lower::lower_graph`] and
 //! evaluated on the CPU backend. Expected values are the node tests'
 //! (`test_cumsum_*`, decoded from their .pb files) written as literals; every
 //! comparison goes through the shared `assert_close!`, which also asserts that
@@ -579,4 +579,43 @@ fn eye_like_with_an_integer_dtype_names_proximaonnx_5() {
     let error = eye_like(vec![int_attribute("dtype", 7)], &[2, 2])
         .expect_err("an integer dtype waits for ticket 5");
     assert!(error.to_string().contains("PROXIMAONNX-5"), "{error}");
+}
+
+macro_rules! size_case {
+    ($name:ident, $dims:expr, $expected:expr) => {
+        #[test]
+        fn $name() {
+            let count: i64 = $dims.iter().product();
+            let actual = run(
+                vec![node("Size", &["x"], vec![])],
+                vec![float_tensor("x", &$dims, &vec![0.0; count as usize])],
+            )
+            .expect("the element count lowers");
+            assert_close!("Size", actual, [$expected], Vec::<u64>::new());
+        }
+    };
+}
+
+size_case!(size_of_the_node_test_example, [2, 3], 6.0);
+size_case!(size_of_a_rank_three_tensor, [3, 4, 5], 60.0);
+
+#[test]
+fn size_read_as_data_materializes_a_scalar() {
+    let size = NodeProto {
+        output: vec!["count"],
+        ..node("Size", &["w"], vec![])
+    };
+    let add = NodeProto {
+        input: vec!["x", "count"],
+        ..node("Add", &[], vec![])
+    };
+    let actual = run(
+        vec![size, add],
+        vec![
+            float_tensor("w", &[2, 3], &[0.0; 6]),
+            float_tensor("x", &[2], &[1.0, 2.0]),
+        ],
+    )
+    .expect("the element count reads as data");
+    assert_close!("Size as data", actual, [7.0, 8.0], vec![2]);
 }

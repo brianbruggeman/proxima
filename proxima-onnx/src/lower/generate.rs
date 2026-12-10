@@ -1,4 +1,4 @@
-//! Scans and generators: `CumSum`, `ConstantOfShape`, `Range`, `Trilu` and `EyeLike`.
+//! Scans and generators: `CumSum`, `ConstantOfShape`, `Range`, `Trilu`, `EyeLike` and `Size`.
 //!
 //! `CumSum` is a scan lowered as one [`Op::Reduce`] with [`Keep::Scan`], the
 //! form `proxima-tensor/src/op.rs` names "every prefix, preserving the reduced
@@ -584,5 +584,25 @@ pub(super) fn lower_eye_like(
     ];
     let diagonal = build_elementwise(program, ScalarOp::Equal, operands);
     bind_output(values, node, 0, diagonal, input.shape);
+    Ok(())
+}
+
+/// `Size(x)`: the element count of `x`'s static shape as a rank-0 folded
+/// constant, recorded in the fold state the way [`super::lower_shape`] records
+/// its result (no live [`Op`]); a consumer that reads it as data gets it
+/// materialized by `materialize_folded_operands`, and `constant_tensor_shapes`
+/// carries the empty shape so it materializes as a scalar, not a length-1 vector.
+pub(super) fn lower_size(
+    values: &BTreeMap<String, Value>,
+    fold: &mut FoldState,
+    node: &NodeProto<'_>,
+) -> Result<(), LowerError> {
+    let count: u64 = lookup(values, node, 0)?.shape.iter().product();
+    if let Some(name) = node.output.first() {
+        let counted = alloc::vec![count as ConstantLiteral];
+        fold.constant_arrays.insert(String::from(*name), counted);
+        fold.constant_tensor_shapes
+            .insert(String::from(*name), Vec::new());
+    }
     Ok(())
 }

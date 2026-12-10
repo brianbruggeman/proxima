@@ -817,6 +817,7 @@ pub const SUPPORTED_OPS: &[&str] = &[
     "Range",
     "Trilu",
     "EyeLike",
+    "Size",
 ];
 
 fn lower_node(
@@ -945,6 +946,7 @@ fn lower_node(
         "Range" => generate::lower_range(program, values, fold, node),
         "Trilu" => generate::lower_trilu(program, values, fold, node),
         "EyeLike" => generate::lower_eye_like(program, values, node),
+        "Size" => generate::lower_size(values, fold, node),
         other => Err(LowerError::UnsupportedOp {
             name: node.name.to_string(),
             op_type: other.to_string(),
