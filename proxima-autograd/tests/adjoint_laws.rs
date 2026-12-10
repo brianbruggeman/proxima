@@ -535,6 +535,10 @@ const D_COS: UnaryDerivative = |x| {
     let step = 1e-2;
     ((x + step).cos() - (x - step).cos()) / (2.0 * step)
 };
+const D_TAN: UnaryDerivative = |x| {
+    let step = 1e-2;
+    ((x + step).tan() - (x - step).tan()) / (2.0 * step)
+};
 
 /// Wraps `body(x)` as `loss = sum(body(x) * weight)`, differentiates once,
 /// and recovers `body'(x)` by dividing the system's own `grad_x` by the
@@ -552,6 +556,7 @@ const D_COS: UnaryDerivative = |x| {
 #[case::erf(ScalarOp::Erf, &[0.6_f32, -1.4, 2.1, 0.3], d_erf as UnaryDerivative)]
 #[case::sin(ScalarOp::Sin, &[0.6, -1.4, 2.1, 0.3], D_SIN)]
 #[case::cos(ScalarOp::Cos, &[0.6, -1.4, 2.1, 0.3], D_COS)]
+#[case::tan(ScalarOp::Tan, &[0.6, -1.4, 2.1, 0.3], D_TAN)]
 async fn unary_scalar_op_local_derivative_matches_the_closed_form(
     #[case] body: ScalarOp,
     #[case] x_values: &[f32],

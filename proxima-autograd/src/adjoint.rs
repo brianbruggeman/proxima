@@ -665,6 +665,30 @@ fn differentiate_elementwise(
                 (negated, full),
             ))]
         }
+        ScalarOp::Tan => {
+            let squared = expr::binary(
+                program,
+                dtype,
+                ScalarOp::Multiply,
+                (node, full.clone()),
+                (node, full.clone()),
+            );
+            let one = expr::constant(program, dtype, 1.0);
+            let slope = expr::binary(
+                program,
+                dtype,
+                ScalarOp::Add,
+                (one, broadcast),
+                (squared, full.clone()),
+            );
+            vec![Some(expr::binary(
+                program,
+                dtype,
+                ScalarOp::Multiply,
+                (gradient, full.clone()),
+                (slope, full),
+            ))]
+        }
         ScalarOp::Greater
         | ScalarOp::Equal
         | ScalarOp::Floor

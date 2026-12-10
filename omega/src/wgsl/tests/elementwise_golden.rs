@@ -245,3 +245,14 @@ fn a_cos_elementwise_kernel_text_spells_the_dialect_intrinsic() {
         "the control token must not appear"
     );
 }
+
+#[test]
+fn a_tan_elementwise_kernel_text_spells_the_dialect_intrinsic() {
+    let bound = elementwise_golden_program(vec![4], ScalarOp::Tan, vec![vec![0]]);
+    let kernel = emit_wgsl(&bound, WgslCaps::default()).expect("tan emits");
+    assert!(kernel.source.contains("tan("), "the kernel names tan");
+    assert!(
+        !kernel.source.contains("sin("),
+        "the control token must not appear"
+    );
+}

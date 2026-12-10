@@ -18142,3 +18142,27 @@ fn cos_matches_the_node_example_values_and_the_domain_edges() {
         "an altered expectation must not match"
     );
 }
+
+#[test]
+fn tan_matches_the_node_example_values_and_the_domain_edges() {
+    let infinity = 3.0e38 * 4.0;
+    let values = [-1.0, 0.0, 1.0, infinity * 0.0, infinity, -infinity];
+    let found = evaluate_unary_body!(ScalarOp::Tan, values);
+    let expected = [-1.557_407_7, 0.0, 1.557_407_7];
+    assert_eq!(found.len(), 6, "one result per input");
+    for (position, want) in expected.iter().enumerate() {
+        assert!(
+            (found[position] - want).abs() < 1e-6,
+            "tan at {position}: {} vs {want}",
+            found[position]
+        );
+    }
+    assert!(found[3].is_nan(), "NaN passes through");
+    assert!(found[4].is_nan(), "tan of infinity is NaN");
+    assert!(found[5].is_nan(), "tan of negative infinity is NaN");
+    let altered = expected.map(|value| value + 0.1);
+    assert!(
+        (found[0] - altered[0]).abs() > 1e-3,
+        "an altered expectation must not match"
+    );
+}

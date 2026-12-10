@@ -107,6 +107,8 @@ pub enum ScalarOp {
     Sin,
     /// Cosine of the operand in radians; a native scalar primitive every dialect spells directly.
     Cos,
+    /// Tangent of the operand in radians; a native scalar primitive every dialect spells directly.
+    Tan,
     /// `lhs > rhs`, encoded as `1` where true and `0` where false in the
     /// output dtype, so a comparison is a number a body can multiply or select on.
     Greater,
@@ -137,7 +139,8 @@ impl ScalarOp {
             | Self::RoundEven
             | Self::Trunc
             | Self::Sin
-            | Self::Cos => 1,
+            | Self::Cos
+            | Self::Tan => 1,
             Self::Add
             | Self::Subtract
             | Self::Multiply
