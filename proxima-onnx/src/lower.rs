@@ -1231,6 +1231,7 @@ fn reads_as_tensor(
     }
     match node.op_type {
         "Slice" | "Unsqueeze" | "If" | "Loop" => false,
+        "Size" => !data_folded,
         "Gather" => !data_folded && index <= 1,
         "Concat" => !data_folded,
         _ => true,
@@ -5397,6 +5398,12 @@ fn lower_slice(
             .output
             .first()
             .ok_or_else(|| unsupported("Slice node declares no output".to_string()))?;
+        fold.constant_arrays
+            .insert((*output_name).to_string(), sliced.clone());
+        if let Some(&dtype) = fold.constant_dtypes.get(data_name) {
+            fold.constant_dtypes
+                .insert((*output_name).to_string(), dtype);
+        }
         let id = bind_folded_leaf(program, fold, output_name, &out_shape, sliced);
         values.insert(
             (*output_name).to_string(),

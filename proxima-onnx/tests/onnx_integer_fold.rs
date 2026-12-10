@@ -844,6 +844,71 @@ fn a_concat_of_uniform_constants_supplies_the_target_shape_of_a_reshape() -> Tes
     Ok(())
 }
 
+fn reshaped_by_sliced_shape(window: (i64, i64), tail: i64) -> Result<Vec<u64>, Box<dyn Error>> {
+    let axis = AttributeProto {
+        name: "axis",
+        i: 0,
+        ..AttributeProto::default()
+    };
+    let matrix = TensorProto {
+        dims: vec![2, 3],
+        data_type: 1,
+        float_data: vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0],
+        name: "matrix",
+        ..TensorProto::default()
+    };
+    let flat = TensorProto {
+        dims: vec![6],
+        data_type: 1,
+        float_data: vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0],
+        name: "flat",
+        ..TensorProto::default()
+    };
+    let graph = GraphProto {
+        node: vec![
+            chain_node("Shape", &["matrix"], "extents", vec![]),
+            chain_node("Size", &["extents"], "rank", vec![]),
+            constant_node("from", &[window.0]),
+            constant_node("upto", &[window.1]),
+            chain_node("Slice", &["extents", "from", "upto"], "head", vec![]),
+            constant_node("tail", &[tail]),
+            chain_node("Concat", &["head", "tail"], "dims", vec![axis]),
+            chain_node("Reshape", &["flat", "dims"], "y", vec![]),
+        ],
+        name: "sliced_shape_reshape",
+        initializer: vec![matrix, flat],
+        output: vec![ValueInfoProto {
+            name: "y",
+            ..ValueInfoProto::default()
+        }],
+        ..GraphProto::default()
+    };
+    let lowered = lower_graph(&graph)?;
+    let named: Vec<(&str, &[ConstantLiteral])> = lowered
+        .initializers
+        .iter()
+        .map(|(name, data)| (name.as_str(), data.as_slice()))
+        .collect();
+    let output = lowered.graph_outputs[0].1;
+    let evaluated = evaluate_named(&lowered.program, &[], &named, &[output])?;
+    let (_, shape) = evaluated
+        .get(output)
+        .ok_or("the reshaped output is absent")?;
+    Ok(shape.to_vec())
+}
+
+#[test]
+fn a_sliced_shape_concatenated_with_a_constant_supplies_the_target_shape_of_a_reshape() -> TestResult
+{
+    let leading = reshaped_by_sliced_shape((0, 1), 3)?;
+    let trailing = reshaped_by_sliced_shape((1, 2), 2)?;
+
+    assert_eq!(leading, [2, 3]);
+    assert_ne!(leading, [3, 2], "control: the leading extent is kept");
+    assert_eq!(trailing, [3, 2]);
+    Ok(())
+}
+
 fn size_of_shape_less_one(extents: &[u64]) -> Result<Vec<ConstantLiteral>, Box<dyn Error>> {
     let cube = TensorProto {
         dims: extents.iter().map(|&extent| extent as i64).collect(),

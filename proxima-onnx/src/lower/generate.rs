@@ -30,7 +30,7 @@ use super::extra::{
 use super::{
     FoldState, LowerError, Value, attr_int, bind_output, build_elementwise,
     build_elementwise_dtype, constant_scalar, decode_numeric_tensor, dtype_or_error, find_attr,
-    identity_pattern, lookup, onnx_dtype_to_op_dtype, optional_input, pad_axis,
+    folded_array, identity_pattern, lookup, onnx_dtype_to_op_dtype, optional_input, pad_axis,
     scalar_broadcast_pattern,
 };
 use crate::messages::NodeProto;
@@ -606,7 +606,7 @@ pub(super) fn lower_size(
     fold: &mut FoldState,
     node: &NodeProto<'_>,
 ) -> Result<(), LowerError> {
-    let count: u64 = lookup(values, node, 0)?.shape.iter().product();
+    let count = counted_elements(values, fold, node)?;
     if let Some(name) = node.output.first() {
         let counted = alloc::vec![count as ConstantLiteral];
         fold.constant_arrays.insert(String::from(*name), counted);
@@ -618,6 +618,24 @@ pub(super) fn lower_size(
             .insert(String::from(*name), Vec::new());
     }
     Ok(())
+}
+
+/// A live operand counts its static shape; a lower-time-only one (a `Shape`
+/// output) counts its folded array, so the fold stays unmaterialized.
+fn counted_elements(
+    values: &BTreeMap<String, Value>,
+    fold: &FoldState,
+    node: &NodeProto<'_>,
+) -> Result<u64, LowerError> {
+    let folded = node
+        .input
+        .first()
+        .filter(|name| !values.contains_key(**name))
+        .and_then(|name| folded_array(fold, name));
+    match folded {
+        Some(array) => Ok(array.len() as u64),
+        None => Ok(lookup(values, node, 0)?.shape.iter().product()),
+    }
 }
 
 fn one_hot_values(
