@@ -1239,6 +1239,30 @@ pub(super) fn wrap_into(
     )
 }
 
+/// `Select(IsNaN(source), replacement, source)` over one already-read operand:
+/// NaN becomes `replacement` and every other value passes.
+pub(super) fn nan_replaced(
+    program: &mut Vec<Op>,
+    (source, pattern): (NodeId, IndexPattern),
+    replacement: ConstantLiteral,
+) -> NodeId {
+    let rank = pattern.iter_rank as usize;
+    let own = || IndexMap::Affine(pattern.clone());
+    let itself = build_elementwise(
+        program,
+        ScalarOp::Equal,
+        alloc::vec![(source, own()), (source, own())],
+    );
+    let flag = complement(program, itself, rank);
+    let value = constant_scalar(program, replacement);
+    let picks = alloc::vec![
+        (flag, IndexMap::Affine(identity_pattern(rank))),
+        (value, IndexMap::Affine(scalar_broadcast_pattern(rank))),
+        (source, own()),
+    ];
+    build_elementwise(program, ScalarOp::Select, picks)
+}
+
 /// The axes a `Reduce*` node reduces, resolved once for the whole family:
 /// `axes` from the second input (opset 18) or the attribute (earlier),
 /// negatives wrapped, an empty set meaning every axis unless

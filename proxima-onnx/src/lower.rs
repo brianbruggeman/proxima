@@ -5509,6 +5509,7 @@ fn lower_cast(
     refuse_unsaturated(node, dtype)?;
     let input = saturate_float8(program, node, input, dtype)?;
     let input = overflow_to_nan(program, node, input, dtype)?;
+    let input = nan_to_sign_code(program, node, input, dtype)?;
     retag_input(program, values, node, (&input, dtype))
 }
 
@@ -5573,6 +5574,35 @@ fn overflow_to_nan(
     let bound = largest + (largest - below) / 2.0;
     let operand = (input.node, read.patterns[0].clone());
     Ok(read.output(extra::nan_beyond(program, operand, bound)))
+}
+
+/// A float layout with no NaN encoding (`Specials::None`: E2M1, E3M2): ONNX's
+/// reference stores NaN as the sign-only code, the sign bit set over a zero
+/// magnitude, which decodes to `-0`. `Cast` there is numpy `astype` into
+/// `ml_dtypes.float4_e2m1fn` (onnx 1.23.2 `onnx/reference/ops/op_cast.py:18`
+/// and `:34`; `onnx/_mapping.py:104`), where NaN lands on that code, while the
+/// codec would saturate it to `max_normal`. The code is the layout's sign bit
+/// alone, decoded through [`float_layout_codec::decode`]; any other target
+/// passes through.
+fn nan_to_sign_code(
+    program: &mut Vec<Op>,
+    node: &NodeProto<'_>,
+    input: Value,
+    dtype: DType,
+) -> Result<Value, LowerError> {
+    let DType::Layout(layout) = dtype else {
+        return Ok(input);
+    };
+    if !(layout.specials == Specials::None && dtype.is_float())
+        || !dtype_or_error(program, input.node, node)?.is_float()
+    {
+        return Ok(input);
+    }
+    let read = physical_read(node, &[&input])?;
+    let sign_only = 1u32 << (layout.width() - 1);
+    let replacement = float_layout_codec::decode(sign_only, layout);
+    let operand = (input.node, read.patterns[0].clone());
+    Ok(read.output(extra::nan_replaced(program, operand, replacement)))
 }
 
 // the store of a saturating layout always clamps, and no node carries an overflow policy yet
@@ -5712,6 +5742,7 @@ fn lower_castlike(
     let input = lookup(values, node, 0)?.clone();
     let input = saturate_float8(program, node, input, dtype)?;
     let input = overflow_to_nan(program, node, input, dtype)?;
+    let input = nan_to_sign_code(program, node, input, dtype)?;
     retag_input(program, values, node, (&input, dtype))
 }
 
@@ -14827,6 +14858,17 @@ mod tests {
         let out = cast_integer_row(21, &[-1.0, 0.0, 15.0, 16.0]);
         assert_eq!(out, [15.0, 0.0, 15.0, 0.0]);
         assert_ne!(out[0], -1.0, "control");
+    }
+
+    #[test]
+    fn cast_to_float4_stores_nan_as_the_sign_only_code() {
+        let data = [ConstantLiteral::INFINITY, NOT_A_NUMBER, 0.48];
+        let inputs = [("x", &[3][..], &data[..])];
+        let out = evaluate_attributed_node("Cast", &inputs, cast_attributes(23, None));
+        assert_eq!(out[1], 0.0);
+        assert!(out[1].is_sign_negative());
+        assert_eq!(out[2], 0.5);
+        assert!(!out[1].is_sign_positive(), "control");
     }
 
     #[test]
