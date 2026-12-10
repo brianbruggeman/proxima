@@ -391,16 +391,20 @@ fn range_with_an_int64_start_evaluates_typed_to_the_integer_sequence() {
 
 #[test]
 fn range_with_a_start_of_no_recorded_type_names_the_input() {
-    let shape_node = NodeProto {
-        input: vec!["x"],
-        output: vec!["start"],
-        op_type: "Shape",
-        name: "Shape",
+    let folded = |op_type, input: &[&'static str], output| NodeProto {
+        input: input.to_vec(),
+        output: vec![output],
+        op_type,
+        name: op_type,
         ..NodeProto::default()
     };
     let mut graph = range_graph(float_tensor("x", &[3], &[1.0, 2.0, 3.0]));
-    graph.node.insert(0, shape_node);
-    let error = lower_graph(&graph).expect_err("a folded shape carries no element type");
+    graph.initializer.push(integer_tensor("index", &[], &[0]));
+    graph
+        .node
+        .insert(0, folded("Gather", &["extents", "index"], "start"));
+    graph.node.insert(0, folded("Shape", &["x"], "extents"));
+    let error = lower_graph(&graph).expect_err("a folded gather carries no element type");
     assert!(error.to_string().contains("\"start\""), "{error}");
     assert!(error.to_string().contains("element type"), "{error}");
 }

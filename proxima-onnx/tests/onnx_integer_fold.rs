@@ -1,0 +1,75 @@
+//! Integer elementwise ops over lower-time constants fold at lower time: the
+//! `Shape`-derived arithmetic a `CenterCropPad` function body computes its
+//! pads and crop bounds with. Values are int64, the type those graphs use;
+//! each case has a control that alters the expected value and must differ.
+
+use std::error::Error;
+
+use proxima_onnx::lower::lower_graph;
+use proxima_onnx::messages::{GraphProto, NodeProto, TensorProto, ValueInfoProto};
+use proxima_tensor::op::ConstantLiteral;
+
+type TestResult = Result<(), Box<dyn Error>>;
+
+fn int64_tensor(name: &'static str, data: &[i64]) -> TensorProto<'static> {
+    TensorProto {
+        dims: vec![data.len() as i64],
+        data_type: 7,
+        int64_data: data.to_vec(),
+        name,
+        ..TensorProto::default()
+    }
+}
+
+fn fold_of(
+    op_type: &'static str,
+    operands: [(&'static str, &[i64]); 2],
+) -> Result<Vec<ConstantLiteral>, Box<dyn Error>> {
+    let node = NodeProto {
+        input: vec![operands[0].0, operands[1].0],
+        output: vec!["y"],
+        op_type,
+        name: op_type,
+        ..NodeProto::default()
+    };
+    let graph = GraphProto {
+        node: vec![node],
+        name: "integer_fold",
+        initializer: operands
+            .iter()
+            .map(|(name, data)| int64_tensor(name, data))
+            .collect(),
+        output: vec![ValueInfoProto {
+            name: "y",
+            ..ValueInfoProto::default()
+        }],
+        ..GraphProto::default()
+    };
+    let lowered = lower_graph(&graph)?;
+    let found = lowered.initializers.iter().find(|(name, _)| name == "y");
+    let (_, data) =
+        found.ok_or("the folded output is not materialized as the graph output leaf")?;
+    Ok(data.clone())
+}
+
+#[test]
+fn sub_folds_a_padded_shape_minus_the_input_shape() -> TestResult {
+    let folded = fold_of("Sub", [("padded", &[8, 6]), ("shape", &[5, 6])])?;
+
+    assert_eq!(folded, [3.0, 0.0]);
+    assert_ne!(
+        folded,
+        [3.0, 1.0],
+        "control: an altered expectation differs"
+    );
+    Ok(())
+}
+
+#[test]
+fn sub_folds_to_a_negative_crop_amount() -> TestResult {
+    let folded = fold_of("Sub", [("target", &[2, 4]), ("shape", &[7, 4])])?;
+
+    assert_eq!(folded, [-5.0, 0.0]);
+    assert_ne!(folded, [5.0, 0.0], "control: the sign is kept");
+    Ok(())
+}

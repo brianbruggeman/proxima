@@ -62,6 +62,7 @@ use crate::types::DataType;
 
 mod extra;
 mod generate;
+mod integer_fold;
 mod movement;
 
 /// Everything that can go wrong lowering a parsed ONNX graph into a
@@ -878,6 +879,9 @@ fn lower_node(
     fold: &mut FoldState,
     node: &NodeProto<'_>,
 ) -> Result<(), LowerError> {
+    if integer_fold::fold_integer_elementwise(fold, node)? {
+        return Ok(());
+    }
     materialize_folded_operands(program, values, fold, node)?;
     match node.op_type {
         "Add" => lower_binary(program, values, node, ScalarOp::Add),
@@ -925,7 +929,7 @@ fn lower_node(
         "BatchNormalization" => lower_batchnorm(program, values, node),
         "Cast" => lower_cast(program, values, node),
         "CastLike" => lower_castlike(program, values, fold, node),
-        "Shape" => lower_shape(values, &mut fold.constant_arrays, node),
+        "Shape" => lower_shape(values, fold, node),
         "Pow" => lower_pow(program, values, fold, node),
         "Slice" => lower_slice(program, values, fold, node),
         "Dropout" => lower_dropout(program, values, fold, node),
@@ -4614,7 +4618,7 @@ fn lower_castlike(
 /// integers.
 fn lower_shape(
     values: &BTreeMap<String, Value>,
-    constant_arrays: &mut BTreeMap<String, Vec<f32>>,
+    fold: &mut FoldState,
     node: &NodeProto<'_>,
 ) -> Result<(), LowerError> {
     let data = lookup(values, node, 0)?;
@@ -4641,7 +4645,10 @@ fn lower_shape(
         .map(|&extent| extent as f32)
         .collect();
     if let Some(output_name) = node.output.first() {
-        constant_arrays.insert((*output_name).to_string(), shape_values);
+        fold.constant_arrays
+            .insert((*output_name).to_string(), shape_values);
+        fold.constant_dtypes
+            .insert((*output_name).to_string(), onnx_dtype_to_op_dtype(7));
     }
     Ok(())
 }
