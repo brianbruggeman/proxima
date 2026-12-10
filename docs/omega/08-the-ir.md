@@ -1,6 +1,6 @@
 # 08: the IR, from the lowest algebra up
 
-Omega has no IR of its own. The IR is `proxima-tensor`'s program (`Vec<Op>`, `proxima-tensor/src/op.rs:233`) and its resolved form (`Vec<BoundOp>`, `proxima-tensor/src/bind/types_layout_boundop.rs:246`). A backend reads a `BoundOp` and writes its machine's text. This page builds both from the bottom, so you can say what any op is made of and what a lowering must do with it.
+Omega has no IR of its own. The IR is `proxima-tensor`'s program (`Vec<Op>`, `proxima-tensor/src/op.rs:236`) and its resolved form (`Vec<BoundOp>`, `proxima-tensor/src/bind/types_layout_boundop.rs:246`). A backend reads a `BoundOp` and writes its machine's text. This page builds both from the bottom, so you can say what any op is made of and what a lowering must do with it.
 
 You need Rust and nothing else. Every claim has a `file:line`; paths are from the repo root. Every name is public API except those marked as a private test fixture.
 
@@ -18,7 +18,7 @@ A program is a flat `Vec<Op>`. A reference is a `NodeId`, a position in that vec
 
 `ScalarOp` (`op.rs:77`) is the machine's scalar vocabulary: 17 variants, `Identity Add Subtract Multiply Divide Maximum Minimum Negate Reciprocal Exponential Logarithm SquareRoot Tanh Erf Greater Equal Select`. It is closed on purpose: `gelu` is several elementwise ops, not a variant (`op.rs:67-73`). `ScalarOp::arity` gives the operand count (`op.rs:112`); `is_associative` says whether a fold may be reordered (`op.rs:139`).
 
-Every op carries a `dtype: DType` (`Op::dtype`, `op.rs:393`). `DType` is `Bool` or `Layout(FloatLayout)` (`proxima-numeric/src/dtype.rs:12-15`). A `FloatLayout` (`proxima-numeric/src/float_layout.rs:98`) is the structure of one number: `exponent_bits`, `mantissa_bits`, `specials`, `bias_override`, `sign`, `nan`. An integer is the layout with zero exponent bits (`float_layout.rs:88-90`). So a new element type is a layout constant, not a new variant (`dtype.rs:3-7`). Note the spelling: `DType::FLOAT32` is `FloatLayout::BF32` (`dtype.rs:72`, `float_layout.rs:164`), binary32 with exponent 8 and mantissa 23.
+Every op carries a `dtype: DType` (`Op::dtype`, `op.rs:396`). `DType` is `Bool` or `Layout(FloatLayout)` (`proxima-numeric/src/dtype.rs:12-15`). A `FloatLayout` (`proxima-numeric/src/float_layout.rs:98`) is the structure of one number: `exponent_bits`, `mantissa_bits`, `specials`, `bias_override`, `sign`, `nan`. An integer is the layout with zero exponent bits (`float_layout.rs:88-90`). So a new element type is a layout constant, not a new variant (`dtype.rs:3-7`). Note the spelling: `DType::FLOAT32` is `FloatLayout::BF32` (`dtype.rs:72`, `float_layout.rs:164`), binary32 with exponent 8 and mantissa 23.
 
 `DType` names only one-number formats. The wider `NumericFormat` also has `Block` (a run of codes under a shared scale, `BlockLayout`) and `Levels` (`proxima-numeric/src/format.rs:295-297`). A quantized weight such as Q4_K is a `NumericFormat`, and no `DType` can say it. Remember this for section 5.
 
@@ -36,7 +36,7 @@ After binding, the pattern becomes a `Layout`: a `base` offset and one `stride` 
 
 **`Elementwise`**: for every point of an index space, read each operand at its address, apply the body, write one value (`op.rs:227-232`).
 
-**`Reduce`**: for every output point, fold the operand over the axes the output drops, starting from `init` (`ReduceInit`, `op.rs:176`), combining with `body`. `Keep::Reduce` keeps the last accumulator; `Keep::Scan` keeps every prefix, so a scan is a reduce and not a separate op (`op.rs:165-178`). A data-dependent `out_map` makes it a scatter (`op.rs:234-236`). The bound form records the accumulator's own format in `accumulator: DType` (`types_layout_boundop.rs:598`): a norm sums in f64 while its elements are f32.
+**`Reduce`**: for every output point, fold the operand over the axes the output drops, starting from `init` (`ReduceInit`, `op.rs:179`), combining with `body`. `Keep::Reduce` keeps the last accumulator; `Keep::Scan` keeps every prefix, so a scan is a reduce and not a separate op (`op.rs:165-178`). A data-dependent `out_map` makes it a scatter (`op.rs:234-236`). The bound form records the accumulator's own format in `accumulator: DType` (`types_layout_boundop.rs:598`): a norm sums in f64 while its elements are f32.
 
 **A matmul is a `Reduce` over a product body.** The program is two ops, quoted from the test fixture `matmul_program` (private, `proxima-tensor/src/bind/tests.rs:1877-1921`):
 

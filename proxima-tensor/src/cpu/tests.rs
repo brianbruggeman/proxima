@@ -18192,3 +18192,29 @@ fn asin_inverts_sin_on_the_principal_range_and_is_nan_outside_the_domain() {
         "an altered expectation must not match"
     );
 }
+
+#[test]
+fn acos_inverts_cos_on_the_principal_range_and_is_nan_outside_the_domain() {
+    let infinity = 3.0e38 * 4.0;
+    let values = [-1.0, -0.5, 0.0, 0.5, 1.0, 2.0, -2.0, infinity * 0.0];
+    let found = evaluate_unary_body!(ScalarOp::Acos, values);
+    assert_eq!(found.len(), 8, "one result per input");
+    for (position, input) in values.iter().take(5).enumerate() {
+        assert!(
+            (found[position].cos() - input).abs() < 1e-6,
+            "cos(acos(x)) returns x at {position}: {} vs {input}",
+            found[position].cos()
+        );
+        assert!(
+            found[position].sin() > -1e-6,
+            "acos lands in the principal range at {position}"
+        );
+    }
+    assert!(found[5].is_nan(), "acos above one is NaN");
+    assert!(found[6].is_nan(), "acos below negative one is NaN");
+    assert!(found[7].is_nan(), "NaN passes through");
+    assert!(
+        (found[1].cos() - (values[1] + 0.1)).abs() > 1e-3,
+        "an altered expectation must not match"
+    );
+}

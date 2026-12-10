@@ -465,6 +465,7 @@ pub(crate) fn scalar_op_expr(op: ScalarOp, args: &[&str]) -> String {
         ScalarOp::Cos => format!("cos({})", args[0]),
         ScalarOp::Tan => format!("tan({})", args[0]),
         ScalarOp::Asin => format!("asin({})", args[0]),
+        ScalarOp::Acos => format!("acos({})", args[0]),
         ScalarOp::Greater => format!("(({} > {}) ? 1.0f : 0.0f)", args[0], args[1]),
         ScalarOp::Equal => format!("(({} == {}) ? 1.0f : 0.0f)", args[0], args[1]),
         ScalarOp::Select => format!("(({} != 0.0f) ? {} : {})", args[0], args[1], args[2]),
@@ -499,6 +500,7 @@ pub(crate) fn simd_combine_fn(op: ScalarOp) -> Option<&'static str> {
         | ScalarOp::Cos
         | ScalarOp::Tan
         | ScalarOp::Asin
+        | ScalarOp::Acos
         | ScalarOp::Greater
         | ScalarOp::Equal
         | ScalarOp::Select => None,

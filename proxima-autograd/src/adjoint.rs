@@ -705,6 +705,23 @@ fn differentiate_elementwise(
                 (slope, full),
             ))]
         }
+        ScalarOp::Acos => {
+            let slope = reciprocal_root_of_one_minus_square(
+                program,
+                dtype,
+                operands[0].clone(),
+                &full,
+                broadcast,
+            );
+            let negated = expr::unary(program, dtype, ScalarOp::Negate, (slope, full.clone()));
+            vec![Some(expr::binary(
+                program,
+                dtype,
+                ScalarOp::Multiply,
+                (gradient, full.clone()),
+                (negated, full),
+            ))]
+        }
         ScalarOp::Greater
         | ScalarOp::Equal
         | ScalarOp::Floor
