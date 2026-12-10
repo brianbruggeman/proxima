@@ -399,12 +399,11 @@ fn range_with_a_start_of_no_recorded_type_names_the_input() {
         ..NodeProto::default()
     };
     let mut graph = range_graph(float_tensor("x", &[3], &[1.0, 2.0, 3.0]));
-    graph.initializer.push(integer_tensor("index", &[], &[0]));
     graph
         .node
-        .insert(0, folded("Gather", &["extents", "index"], "start"));
+        .insert(0, folded("Concat", &["extents", "extents"], "start"));
     graph.node.insert(0, folded("Shape", &["x"], "extents"));
-    let error = lower_graph(&graph).expect_err("a folded gather carries no element type");
+    let error = lower_graph(&graph).expect_err("a folded concat carries no element type");
     assert!(error.to_string().contains("\"start\""), "{error}");
     assert!(error.to_string().contains("element type"), "{error}");
 }

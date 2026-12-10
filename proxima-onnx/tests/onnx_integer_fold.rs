@@ -261,3 +261,41 @@ fn pad_amounts_computed_from_shape_arithmetic_pad_the_input_evenly() -> TestResu
     );
     Ok(())
 }
+
+#[test]
+fn a_gathered_shape_keeps_its_integer_type_so_arithmetic_on_it_folds() -> TestResult {
+    let nodes = vec![
+        chain_node("Shape", &["x"], "extents", vec![]),
+        chain_node("Gather", &["extents", "axes"], "picked", vec![]),
+        chain_node("Sub", &["picked", "one"], "y", vec![]),
+    ];
+    let cube = TensorProto {
+        dims: vec![2, 3, 4],
+        data_type: 1,
+        float_data: vec![0.0; 24],
+        name: "x",
+        ..TensorProto::default()
+    };
+    let graph = GraphProto {
+        node: nodes,
+        name: "gathered_shape",
+        initializer: vec![
+            cube,
+            int64_tensor("axes", &[1, 2]),
+            int64_tensor("one", &[1]),
+        ],
+        output: vec![ValueInfoProto {
+            name: "y",
+            ..ValueInfoProto::default()
+        }],
+        ..GraphProto::default()
+    };
+
+    let lowered = lower_graph(&graph)?;
+
+    let found = lowered.initializers.iter().find(|(name, _)| name == "y");
+    let (_, data) = found.ok_or("Sub over the gathered shape did not fold")?;
+    assert_eq!(data, &[2.0, 3.0]);
+    assert_ne!(data, &[3.0, 4.0], "control: the subtraction is applied");
+    Ok(())
+}

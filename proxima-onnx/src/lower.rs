@@ -3370,6 +3370,10 @@ fn gather_folded(
     if let Some(output_name) = node.output.first() {
         fold.constant_arrays
             .insert((*output_name).to_string(), gathered);
+        if let Some(&dtype) = fold.constant_dtypes.get(data_name) {
+            fold.constant_dtypes
+                .insert((*output_name).to_string(), dtype);
+        }
     }
     Ok(())
 }
