@@ -722,6 +722,37 @@ fn differentiate_elementwise(
                 (negated, full),
             ))]
         }
+        ScalarOp::Atan => {
+            let (operand, map_operand) = operands[0].clone();
+            let squared = expr::binary(
+                program,
+                dtype,
+                ScalarOp::Multiply,
+                (operand, map_operand.clone()),
+                (operand, map_operand),
+            );
+            let one = expr::constant(program, dtype, 1.0);
+            let denominator = expr::binary(
+                program,
+                dtype,
+                ScalarOp::Add,
+                (one, broadcast),
+                (squared, full.clone()),
+            );
+            let slope = expr::unary(
+                program,
+                dtype,
+                ScalarOp::Reciprocal,
+                (denominator, full.clone()),
+            );
+            vec![Some(expr::binary(
+                program,
+                dtype,
+                ScalarOp::Multiply,
+                (gradient, full.clone()),
+                (slope, full),
+            ))]
+        }
         ScalarOp::Greater
         | ScalarOp::Equal
         | ScalarOp::Floor

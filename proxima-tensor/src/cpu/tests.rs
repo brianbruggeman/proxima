@@ -18445,3 +18445,41 @@ fn acos_inverts_cos_on_the_principal_range_and_is_nan_outside_the_domain() {
         "an altered expectation must not match"
     );
 }
+
+#[test]
+fn atan_inverts_tan_on_the_open_range_and_saturates_at_the_infinities() {
+    let infinity = 3.0e38 * 4.0;
+    let values = [
+        -1.0,
+        0.0,
+        1.0,
+        0.5,
+        -2.5,
+        infinity,
+        -infinity,
+        infinity * 0.0,
+    ];
+    let found = evaluate_unary_body!(ScalarOp::Atan, values);
+    assert_eq!(found.len(), 8, "one result per input");
+    for (position, input) in values.iter().take(5).enumerate() {
+        assert!(
+            (found[position].tan() - input).abs() < 1e-5,
+            "tan(atan(x)) returns x at {position}: {} vs {input}",
+            found[position].tan()
+        );
+    }
+    let quarter_turn = found[5];
+    assert!(
+        (found[6] + quarter_turn).abs() < 1e-7,
+        "atan is odd at the infinities"
+    );
+    assert!(
+        (quarter_turn.sin() - 1.0).abs() < 1e-6 && quarter_turn.cos().abs() < 1e-6,
+        "atan of infinity is a quarter turn: {quarter_turn}"
+    );
+    assert!(found[7].is_nan(), "NaN passes through");
+    assert!(
+        (found[1] - (values[1] + 0.1)).abs() > 1e-3,
+        "an altered expectation must not match"
+    );
+}

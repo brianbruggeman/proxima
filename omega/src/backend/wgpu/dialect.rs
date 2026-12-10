@@ -42,6 +42,7 @@ pub(crate) fn scalar_op_expr(op: ScalarOp, args: &[&str]) -> String {
         ScalarOp::Tan => format!("tan({})", args[0]),
         ScalarOp::Asin => format!("asin({})", args[0]),
         ScalarOp::Acos => format!("acos({})", args[0]),
+        ScalarOp::Atan => format!("atan({})", args[0]),
         ScalarOp::Greater => format!("select(0.0, 1.0, {} > {})", args[0], args[1]),
         ScalarOp::Equal => format!("select(0.0, 1.0, {} == {})", args[0], args[1]),
         ScalarOp::Select => format!("select({}, {}, {} != 0.0)", args[2], args[1], args[0]),
@@ -75,6 +76,7 @@ fn subgroup_combine_fn(op: ScalarOp) -> Option<&'static str> {
         | ScalarOp::Tan
         | ScalarOp::Asin
         | ScalarOp::Acos
+        | ScalarOp::Atan
         | ScalarOp::Greater
         | ScalarOp::Equal
         | ScalarOp::Select => None,

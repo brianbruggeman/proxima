@@ -549,6 +549,7 @@ pub(crate) fn op_token(op: ScalarOp) -> &'static str {
         ScalarOp::Tan => "tan",
         ScalarOp::Asin => "asin",
         ScalarOp::Acos => "acos",
+        ScalarOp::Atan => "atan",
         ScalarOp::Greater => "greater",
         ScalarOp::Equal => "equal",
         ScalarOp::Select => "select",

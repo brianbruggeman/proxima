@@ -278,3 +278,14 @@ fn an_acos_elementwise_kernel_text_spells_the_dialect_intrinsic() {
         "the control token must not appear"
     );
 }
+
+#[test]
+fn an_atan_elementwise_kernel_text_spells_the_dialect_intrinsic() {
+    let bound = elementwise_golden_program(vec![4], ScalarOp::Atan, vec![vec![0]]);
+    let kernel = emit_wgsl(&bound, WgslCaps::default()).expect("atan emits");
+    assert!(kernel.source.contains("atan("), "the kernel names atan");
+    assert!(
+        !kernel.source.contains("acos("),
+        "the control token must not appear"
+    );
+}

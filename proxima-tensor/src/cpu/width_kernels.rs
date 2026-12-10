@@ -808,6 +808,7 @@ pub(super) fn elementwise_width_generic_step(
         ScalarOp::Tan => elementwise_width_unary_monomorphic(|value| value.tan(), spans[0], row),
         ScalarOp::Asin => elementwise_width_unary_monomorphic(|value| value.asin(), spans[0], row),
         ScalarOp::Acos => elementwise_width_unary_monomorphic(|value| value.acos(), spans[0], row),
+        ScalarOp::Atan => elementwise_width_unary_monomorphic(|value| value.atan(), spans[0], row),
         ScalarOp::Add => {
             elementwise_width_binary_monomorphic(|a: f32, b: f32| a + b, spans[0], spans[1], row)
         }
@@ -1019,6 +1020,7 @@ pub(super) fn elementwise_width_unary(op: ScalarOp, span: OperandSpan, out: &mut
         ScalarOp::Tan => elementwise_width_unary_monomorphic(|value| value.tan(), span, out),
         ScalarOp::Asin => elementwise_width_unary_monomorphic(|value| value.asin(), span, out),
         ScalarOp::Acos => elementwise_width_unary_monomorphic(|value| value.acos(), span, out),
+        ScalarOp::Atan => elementwise_width_unary_monomorphic(|value| value.atan(), span, out),
         ScalarOp::Add
         | ScalarOp::Subtract
         | ScalarOp::Multiply
@@ -1119,6 +1121,7 @@ pub(super) fn elementwise_width_binary(
         | ScalarOp::Tan
         | ScalarOp::Asin
         | ScalarOp::Acos
+        | ScalarOp::Atan
         | ScalarOp::Select => {
             unreachable!("BodyShape::Binary only ever carries an arity-2 ScalarOp")
         }
@@ -1714,6 +1717,7 @@ pub(super) fn apply_scalar_op(op: ScalarOp, operands: &[f32]) -> f32 {
         ScalarOp::Tan => operands[0].tan(),
         ScalarOp::Asin => operands[0].asin(),
         ScalarOp::Acos => operands[0].acos(),
+        ScalarOp::Atan => operands[0].atan(),
         ScalarOp::Greater => f32::from(u8::from(operands[0] > operands[1])),
         ScalarOp::Equal => f32::from(u8::from(exactly_equal(operands[0], operands[1]))),
         ScalarOp::Select => {

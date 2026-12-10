@@ -1,9 +1,10 @@
 compiler coremlcompiler=3500.32.1 mil=3510.2.1 specification_version=7 opset=CoreML6 date=2026-12-03
-program operations=51 distinct=48 compiled_operations=51
+program operations=52 distinct=49 compiled_operations=52
 probe operator=abs verdict=compiled emitted=1 compiled=1
 probe operator=acos verdict=compiled emitted=1 compiled=1
 probe operator=add verdict=compiled emitted=1 compiled=1
 probe operator=asin verdict=compiled emitted=1 compiled=1
+probe operator=atan verdict=compiled emitted=1 compiled=1
 probe operator=cast verdict=compiled emitted=3 compiled=3
 probe operator=ceil verdict=compiled emitted=1 compiled=1
 probe operator=concat verdict=compiled emitted=1 compiled=1
