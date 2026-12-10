@@ -110,14 +110,14 @@ pub(super) fn lower_split(
     Ok(())
 }
 
-fn leaf_name(node: &NodeProto<'_>, tag: &str) -> String {
+pub(super) fn leaf_name(node: &NodeProto<'_>, tag: &str) -> String {
     let base = node.output.first().copied().unwrap_or(node.name);
     format!("{base}.{tag}")
 }
 
 // lower-time source positions bind once as a named initializer leaf in the data's own dtype, then
 // retag through as_index: a leaf read only through a Computed index stays inside the index subgraph
-fn index_leaf(
+pub(super) fn index_leaf(
     program: &mut Vec<Op>,
     fold: &mut FoldState,
     dtype: DType,

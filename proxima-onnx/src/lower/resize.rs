@@ -1,10 +1,13 @@
-//! `Resize` and `Upsample` in mode nearest, built from the read-side vocabulary
-//! the parent module teaches: one [`IndexMap::Computed`] gather per resized
-//! axis ([`gather_positions`]), whose source positions are folded at lower time
-//! the way the ONNX reference computes them. `roi`, `scales` and `sizes` are
-//! lower-time constants (the `CONSTANT_SLOTS` rows for Resize and Upsample); an
-//! axis the resize leaves unchanged is not gathered. Modes linear and cubic and
-//! the tf_crop_and_resize coordinate mode are refused by name until their
+//! `Resize` and `Upsample` in modes nearest and linear, built from the
+//! read-side vocabulary the parent module teaches. Nearest is one
+//! [`IndexMap::Computed`] gather per resized axis ([`gather_positions`]) whose
+//! source positions are folded at lower time the way the ONNX reference
+//! computes them. Linear, with or without antialias, is the same gather with
+//! an `[out, taps]` index leaf, times an `[out, taps]` weight leaf, reduced by
+//! `Add` over the tap axis: nearest is its one-tap case. `roi`, `scales` and
+//! `sizes` are lower-time constants (the `CONSTANT_SLOTS` rows for Resize and
+//! Upsample); an axis the resize leaves unchanged is not gathered. Mode cubic
+//! and the tf_crop_and_resize coordinate mode are refused by name until their
 //! commit lands.
 
 use alloc::collections::BTreeMap;
@@ -12,15 +15,18 @@ use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 
+use proxima_numeric::DType;
+
 use super::extra::{normalized_axis, reject};
-use super::movement::gather_positions;
+use super::movement::{gather_positions, index_leaf, leaf_name};
 use super::{
-    FoldState, LowerError, Value, attr_int, attr_ints, attr_str, bind_output, dtype_or_error,
-    exact_integer_limit, lookup_materialized, optional_input, resolve_constant_array,
+    FoldState, LowerError, Value, attr_int, attr_ints, attr_str, bind_output,
+    build_elementwise_dtype, build_reduce, computed_read, dtype_or_error, exact_integer_limit,
+    identity_pattern, lookup_materialized, optional_input, resolve_constant_array,
 };
 use crate::messages::NodeProto;
-use proxima_tensor::Op;
 use proxima_tensor::op::ConstantLiteral;
+use proxima_tensor::{Extent, IndexMap, NodeId, Op, ReduceInit, ScalarOp, append, projection};
 
 #[derive(Clone, Copy)]
 enum Coordinates {
@@ -37,6 +43,12 @@ enum Rounding {
     PreferCeil,
     Floor,
     Ceil,
+}
+
+#[derive(Clone, Copy)]
+enum Kernel {
+    Nearest(Rounding),
+    TwoTap { antialias: bool },
 }
 
 #[derive(Clone, Copy)]
@@ -291,54 +303,228 @@ fn require_exact_extent(
     }
 }
 
-fn resize_nearest(
+struct Taps {
+    output: u32,
+    count: u32,
+    positions: Vec<u32>,
+    weights: Vec<ConstantLiteral>,
+}
+
+fn widened_weights(ratio: ConstantLiteral, scale: ConstantLiteral) -> Vec<ConstantLiteral> {
+    let start = floor_of(-1.0 / scale) + 1;
+    let hat = |at: i64| (1.0 - ((at as ConstantLiteral - ratio) * scale).abs()).clamp(0.0, 1.0);
+    let raw: Vec<ConstantLiteral> = (start..start + 2 - 2 * start).map(hat).collect();
+    let total: ConstantLiteral = raw.iter().sum();
+    raw.iter().map(|weight| weight / total).collect()
+}
+
+fn tap_weights(
+    ratio: ConstantLiteral,
+    scale: ConstantLiteral,
+    widen: bool,
+) -> Vec<ConstantLiteral> {
+    match widen {
+        true => widened_weights(ratio, scale.min(1.0)),
+        false => alloc::vec![1.0 - ratio, ratio],
+    }
+}
+
+fn tap_window(coordinate: ConstantLiteral, count: usize, input: u64) -> Vec<u32> {
+    let (half, pad) = (count as i64 / 2, count.div_ceil(2) as i64);
+    let padded = coordinate + pad as ConstantLiteral;
+    let floor = floor_of(padded);
+    let integral = padded - floor as ConstantLiteral == 0.0;
+    let offset = if integral { -half } else { 1 - half };
+    (0..count as i64)
+        .map(|tap| (floor + offset + tap - pad).clamp(0, input as i64 - 1) as u32)
+        .collect()
+}
+
+fn tap_ratio(coordinate: ConstantLiteral) -> ConstantLiteral {
+    let base = floor_of(coordinate) as ConstantLiteral;
+    match coordinate == base {
+        true => 1.0,
+        false => coordinate - base,
+    }
+}
+
+fn refuse_unfinite_weight(
+    node: &NodeProto<'_>,
+    weights: &[ConstantLiteral],
+) -> Result<(), LowerError> {
+    match weights.iter().find(|weight| !weight.is_finite()) {
+        Some(weight) => Err(reject(
+            node,
+            format!("Resize weight {weight} is not finite in the operand element type"),
+        )),
+        None => Ok(()),
+    }
+}
+
+fn tap_table(
+    node: &NodeProto<'_>,
+    plan: &AxisPlan,
+    input: u64,
+    (coordinates, widen): (Coordinates, bool),
+) -> Result<Taps, LowerError> {
+    let (mut positions, mut weights) = (Vec::new(), Vec::new());
+    for at in 0..plan.output {
+        let coordinate = source_coordinate(coordinates, (at, plan.scale), (input, plan.output));
+        let row = tap_weights(tap_ratio(coordinate), plan.scale, widen);
+        positions.extend(tap_window(coordinate, row.len(), input));
+        weights.extend(row);
+    }
+    refuse_unfinite_weight(node, &weights)?;
+    let output = plan.output as u32;
+    let count = (weights.len() / plan.output as usize) as u32;
+    Ok(Taps {
+        output,
+        count,
+        positions,
+        weights,
+    })
+}
+
+fn weight_leaf(
+    program: &mut Vec<Op>,
+    fold: &mut FoldState,
+    dtype: DType,
+    (name, dims): (String, &[u32]),
+    weights: &[ConstantLiteral],
+) -> NodeId {
+    let shape = dims.iter().map(|&extent| Extent::Static(extent)).collect();
+    let input = Op::Input {
+        dtype,
+        shape,
+        name: Some(name.clone()),
+    };
+    fold.initializers.push((name, weights.to_vec()));
+    append(program, input)
+}
+
+fn fold_taps(
+    program: &mut Vec<Op>,
+    dtype: DType,
+    (gathered, weights): (NodeId, NodeId),
+    (rank, axis): (usize, usize),
+) -> NodeId {
+    let tall = rank as u16 + 1;
+    let pair = projection(tall, &[axis as u16, axis as u16 + 1]);
+    let operands = alloc::vec![
+        (gathered, IndexMap::Affine(identity_pattern(rank + 1))),
+        (weights, IndexMap::Affine(pair)),
+    ];
+    let product = build_elementwise_dtype(program, dtype, ScalarOp::Multiply, operands);
+    let kept: Vec<u16> = (0..tall).filter(|&at| at as usize != axis + 1).collect();
+    let out_map = projection(tall, &kept);
+    let in_map = identity_pattern(rank + 1);
+    let init = ReduceInit::Zero;
+    build_reduce(program, ScalarOp::Add, init, product, in_map, out_map, None)
+}
+
+fn read_taps(
     program: &mut Vec<Op>,
     fold: &mut FoldState,
     node: &NodeProto<'_>,
-    (input, setup): (Value, (Coordinates, Rounding)),
+    (value, axis): (&Value, usize),
+    taps: &Taps,
+) -> Result<Value, LowerError> {
+    let dtype = dtype_or_error(program, value.node, node)?;
+    let dims = [taps.output, taps.count];
+    let named = (leaf_name(node, &format!("taps{axis}")), &dims[..]);
+    let index = index_leaf(program, fold, dtype, named, &taps.positions);
+    let rank = value.shape.len();
+    let at = axis as u16;
+    let gathered = computed_read(program, value.node, (rank, axis), index, (&[at, at + 1], 2));
+    let named = (leaf_name(node, &format!("weights{axis}")), &dims[..]);
+    let weights = weight_leaf(program, fold, dtype, named, &taps.weights);
+    let summed = fold_taps(program, dtype, (gathered, weights), (rank, axis));
+    let mut shape = value.shape.clone();
+    shape[axis] = u64::from(taps.output);
+    Ok(Value {
+        node: summed,
+        shape,
+        view: None,
+        flatten_source: None,
+    })
+}
+
+fn resize_axis(
+    program: &mut Vec<Op>,
+    fold: &mut FoldState,
+    node: &NodeProto<'_>,
+    (value, plan): (&Value, &AxisPlan),
+    (coordinates, kernel): (Coordinates, Kernel),
+) -> Result<Value, LowerError> {
+    let extent = value.shape[plan.axis];
+    match kernel {
+        Kernel::Nearest(rounding) => {
+            let positions = plan_positions(plan, extent, (coordinates, rounding));
+            let named = (value, plan.axis, "resize");
+            gather_positions(program, fold, node, named, &positions)
+        }
+        Kernel::TwoTap { antialias } => {
+            let taps = tap_table(node, plan, extent, (coordinates, antialias))?;
+            read_taps(program, fold, node, (value, plan.axis), &taps)
+        }
+    }
+}
+
+fn resize_planned(
+    program: &mut Vec<Op>,
+    fold: &mut FoldState,
+    node: &NodeProto<'_>,
+    (input, setup): (Value, (Coordinates, Kernel)),
     plans: &[AxisPlan],
 ) -> Result<Value, LowerError> {
     let mut current = input;
     for plan in plans {
         let extent = current.shape[plan.axis];
-        let unchanged = plan.scale == 1.0 && plan.output == extent;
-        if unchanged {
+        if plan.scale == 1.0 && plan.output == extent {
             continue;
         }
         require_exact_extent(program, node, (&current, extent.max(plan.output)))?;
-        let positions = plan_positions(plan, extent, setup);
-        current = gather_positions(
-            program,
-            fold,
-            node,
-            (&current, plan.axis, "resize"),
-            &positions,
-        )?;
+        current = resize_axis(program, fold, node, (&current, plan), setup)?;
     }
     Ok(current)
 }
 
-fn refuse_unlanded(node: &NodeProto<'_>) -> Result<(), LowerError> {
-    let mode = choice(
-        node,
-        ("mode", "nearest"),
-        &[("nearest", true), ("linear", false), ("cubic", false)],
-    )?;
-    let text = attr_str(node, "mode").map(String::from_utf8_lossy);
+enum Mode {
+    Nearest,
+    TwoTap,
+    FourTap,
+}
+
+fn kernel_of(node: &NodeProto<'_>, rounding: Rounding) -> Result<Kernel, LowerError> {
+    let modes = [
+        ("nearest", Mode::Nearest),
+        ("linear", Mode::TwoTap),
+        ("cubic", Mode::FourTap),
+    ];
+    let spelled = attr_str(node, "mode").filter(|text| !text.is_empty());
+    let mode = modes
+        .into_iter()
+        .find(|&(name, _)| name.as_bytes() == spelled.unwrap_or(b"nearest"))
+        .map(|(_, mode)| mode);
     let antialias = attr_int(node, "antialias").unwrap_or(0) != 0;
     match (mode, antialias) {
-        (false, _) => Err(reject(
+        (Some(Mode::FourTap), _) => Err(reject(
             node,
-            format!(
-                "Resize mode {} lands in PROXIMAONNX-32 commit 2",
-                text.unwrap_or_default()
-            ),
+            "Resize mode cubic lands in PROXIMAONNX-32 commit 4".into(),
         )),
-        (true, true) => Err(reject(
+        (Some(Mode::Nearest), true) => Err(reject(
             node,
             "Resize antialias is not defined for mode nearest".into(),
         )),
-        (true, false) => Ok(()),
+        (Some(Mode::Nearest), false) => Ok(Kernel::Nearest(rounding)),
+        (Some(Mode::TwoTap), _) => Ok(Kernel::TwoTap { antialias }),
+        (None, _) => Err(reject(
+            node,
+            format!(
+                "Resize mode {:?} is not a known value",
+                spelled.map(String::from_utf8_lossy).unwrap_or_default()
+            ),
+        )),
     }
 }
 
@@ -347,7 +533,7 @@ fn refuse_crop(node: &NodeProto<'_>) -> Result<(), LowerError> {
     match spelled == Some(b"tf_crop_and_resize") {
         true => Err(reject(
             node,
-            "Resize coordinate mode tf_crop_and_resize lands in PROXIMAONNX-32 commit 2".into(),
+            "Resize coordinate mode tf_crop_and_resize lands in PROXIMAONNX-32 commit 5".into(),
         )),
         false => Ok(()),
     }
@@ -383,17 +569,20 @@ fn require_constant_roi(node: &NodeProto<'_>, fold: &FoldState) -> Result<(), Lo
 }
 
 /// `Resize(X, roi?, scales?, sizes?; mode = nearest, ...)`: per resized axis one
-/// [`gather_positions`] read, the source index of each output position folded
-/// from `coordinate_transformation_mode` and `nearest_mode` as the ONNX
-/// reference does. Compose-your-own: the same gather is what `Pad` reflect and
-/// `Tile` build; a caller needing a different tap reads `gather_positions`.
+/// [`gather_positions`] read (nearest) or one `[out, taps]` gather times its
+/// weights reduced over the taps (linear, antialiased or not), the source
+/// coordinate of each output position folded from
+/// `coordinate_transformation_mode` as the ONNX reference does.
+/// Compose-your-own: the same gather is what `Pad` reflect and `Tile` build; a
+/// caller needing a different tap reads `gather_positions`.
 pub(super) fn lower_resize(
     program: &mut Vec<Op>,
     values: &mut BTreeMap<String, Value>,
     fold: &mut FoldState,
     node: &NodeProto<'_>,
 ) -> Result<(), LowerError> {
-    refuse_unlanded(node)?;
+    let rounding = choice(node, ("nearest_mode", "round_prefer_floor"), ROUNDINGS)?;
+    let kernel = kernel_of(node, rounding)?;
     refuse_crop(node)?;
     require_constant_roi(node, fold)?;
     let coordinates = choice(
@@ -401,7 +590,6 @@ pub(super) fn lower_resize(
         ("coordinate_transformation_mode", "half_pixel"),
         COORDINATES,
     )?;
-    let rounding = choice(node, ("nearest_mode", "round_prefer_floor"), ROUNDINGS)?;
     let policy = choice(node, ("keep_aspect_ratio_policy", "stretch"), POLICIES)?;
     let slots = match node.input.len() {
         2 => Slots {
@@ -418,7 +606,7 @@ pub(super) fn lower_resize(
         values,
         fold,
         node,
-        (slots, policy, (coordinates, rounding)),
+        (slots, policy, (coordinates, kernel)),
     )
 }
 
@@ -431,8 +619,11 @@ pub(super) fn lower_upsample(
     fold: &mut FoldState,
     node: &NodeProto<'_>,
 ) -> Result<(), LowerError> {
-    refuse_unlanded(node)?;
-    let setup = (Coordinates::Asymmetric, Rounding::Floor);
+    let kernel = kernel_of(node, Rounding::Floor)?;
+    if matches!(kernel, Kernel::TwoTap { .. }) {
+        return Err(reject(node, "Upsample mode linear is not lowered".into()));
+    }
+    let setup = (Coordinates::Asymmetric, kernel);
     finish(
         program,
         values,
@@ -454,11 +645,11 @@ fn finish(
     values: &mut BTreeMap<String, Value>,
     fold: &mut FoldState,
     node: &NodeProto<'_>,
-    (slots, policy, setup): (Slots, Policy, (Coordinates, Rounding)),
+    (slots, policy, setup): (Slots, Policy, (Coordinates, Kernel)),
 ) -> Result<(), LowerError> {
     let input = lookup_materialized(program, values, node, 0)?;
     let plans = axis_plans(node, fold, (slots, &input.shape, policy))?;
-    let resized = resize_nearest(program, fold, node, (input, setup), &plans)?;
+    let resized = resize_planned(program, fold, node, (input, setup), &plans)?;
     bind_output(values, node, 0, resized.node, resized.shape);
     Ok(())
 }

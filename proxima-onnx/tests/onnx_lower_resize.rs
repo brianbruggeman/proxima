@@ -1,4 +1,4 @@
-//! `Resize` and `Upsample` in mode nearest lowered through
+//! `Resize` and `Upsample` in modes nearest and linear lowered through
 //! [`proxima_onnx::lower::lower_graph`] and evaluated on the CPU backend, on the
 //! ONNX node-test values decoded from their `.pb` files. Each value case goes
 //! through the shared `assert_close!`, whose control alters the expectation and
@@ -275,6 +275,83 @@ fn nearest_resize_of_two_axes_binds_two_gathers_and_no_taps() {
     assert_eq!(gathers, 4, "two gathers and their two index retags");
 }
 
+fn two_tap_resize(
+    attributes: Vec<AttributeProto<'static>>,
+    (dims, data): (&[i64], Vec<ConstantLiteral>),
+    scales: &[ConstantLiteral],
+) -> Lowered {
+    let x = float_tensor("x", dims, &data);
+    let tensor = float_tensor("scales", &[4], scales);
+    let node = op("Resize", &["x", "", "scales"], attributes);
+    lowered_of(node, vec![x, tensor])
+}
+
+fn two_by_two_doubled(mode: Vec<AttributeProto<'static>>) -> (Vec<ConstantLiteral>, Vec<u64>) {
+    let scales = [1.0, 1.0, 2.0, 2.0];
+    evaluate(&two_tap_resize(mode, (&[1, 1, 2, 2], ramp(4)), &scales))
+}
+
+#[test]
+fn two_tap_half_pixel_upsample_blends_neighbours_by_distance() {
+    let out = two_by_two_doubled(vec![text("mode", "linear")]);
+    let want = [
+        1.0, 1.25, 1.75, 2.0, 1.5, 1.75, 2.25, 2.5, 2.5, 2.75, 3.25, 3.5, 3.0, 3.25, 3.75, 4.0,
+    ];
+    assert_close!("upsample_scales_linear", out, want, vec![1, 1, 4, 4]);
+}
+
+#[test]
+fn two_tap_align_corners_upsample_maps_ends_to_ends_in_thirds() {
+    let attributes = vec![
+        text("coordinate_transformation_mode", "align_corners"),
+        text("mode", "linear"),
+    ];
+    let out = two_by_two_doubled(attributes);
+    let (third, two_thirds) = (1.0 / 3.0, 2.0 / 3.0);
+    let want = [
+        1.0,
+        1.0 + third,
+        1.0 + two_thirds,
+        2.0,
+        1.0 + two_thirds,
+        2.0,
+        2.0 + third,
+        2.0 + two_thirds,
+        2.0 + third,
+        2.0 + two_thirds,
+        3.0,
+        3.0 + third,
+        3.0,
+        3.0 + third,
+        3.0 + two_thirds,
+        4.0,
+    ];
+    assert_close!("upsample_align_corners", out, want, vec![1, 1, 4, 4]);
+}
+
+#[test]
+fn antialiased_downsample_widens_the_filter_and_normalises_the_weights() {
+    let attributes = vec![number("antialias", 1), text("mode", "linear")];
+    let lowered = two_tap_resize(attributes, (&[1, 1, 4, 4], ramp(16)), &[1.0, 1.0, 0.6, 0.6]);
+    let out = evaluate(&lowered);
+    let want = [2.875, 4.5, 9.375, 11.0];
+    assert_close!("downsample_antialias", out, want, vec![1, 1, 2, 2]);
+}
+
+#[test]
+fn two_tap_resize_of_two_axes_binds_one_gather_product_and_fold_per_axis() {
+    let lowered = two_tap_resize(
+        vec![text("mode", "linear")],
+        (&[1, 1, 2, 2], ramp(4)),
+        &[1.0, 1.0, 2.0, 2.0],
+    );
+    let count = |keep: fn(&Op) -> bool| lowered.program.iter().filter(|op| keep(op)).count();
+    let elementwise = count(|op| matches!(op, Op::Elementwise { .. }));
+    let folds = count(|op| matches!(op, Op::Reduce(_)));
+    assert_eq!(elementwise, 6, "index retag, gather and product per axis");
+    assert_eq!(folds, 2, "one tap-axis fold per axis");
+}
+
 fn scaled(attributes: Vec<AttributeProto<'static>>, scales: &[ConstantLiteral]) -> String {
     let x = float_tensor("x", &[1, 1, 2, 2], &ramp(4));
     let tensor = float_tensor("scales", &[scales.len() as i64], scales);
@@ -378,15 +455,18 @@ fn refuses_scales_that_are_not_lower_time_constants() {
 }
 
 #[test]
-fn refuses_the_two_tap_mode_until_its_commit() {
-    let message = scaled(vec![text("mode", "linear")], &UNIT);
-    assert!(message.contains("Resize mode linear lands in PROXIMAONNX-32 commit 2"));
+fn refuses_the_four_tap_mode_until_its_commit() {
+    let message = scaled(vec![text("mode", "cubic")], &UNIT);
+    assert!(message.contains("Resize mode cubic lands in PROXIMAONNX-32 commit 4"));
 }
 
 #[test]
-fn refuses_the_four_tap_mode_until_its_commit() {
-    let message = scaled(vec![text("mode", "cubic")], &UNIT);
-    assert!(message.contains("Resize mode cubic lands in PROXIMAONNX-32 commit 2"));
+fn refuses_upsample_in_the_two_tap_mode_naming_it() {
+    let x = float_tensor("x", &[1, 1, 2, 2], &ramp(4));
+    let scales = float_tensor("scales", &[4], &UNIT);
+    let node = op("Upsample", &["x", "scales"], vec![text("mode", "linear")]);
+    let message = refusal(node, vec![x, scales]);
+    assert!(message.contains("Upsample mode linear"), "{message}");
 }
 
 #[test]
@@ -396,5 +476,5 @@ fn refuses_tf_crop_and_resize_until_its_commit() {
         text("mode", "nearest"),
     ];
     let message = scaled(attributes, &UNIT);
-    assert!(message.contains("tf_crop_and_resize lands in PROXIMAONNX-32 commit 2"));
+    assert!(message.contains("tf_crop_and_resize lands in PROXIMAONNX-32 commit 5"));
 }
