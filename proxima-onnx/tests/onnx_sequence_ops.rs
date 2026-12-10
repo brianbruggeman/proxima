@@ -213,6 +213,68 @@ fn optional_has_element_is_false_for_an_omitted_input() {
     assert_eq!(has_element("", present), Some(0.0));
 }
 
+fn optional_sequence_info(name: &'static str) -> ValueInfoProto<'static> {
+    let sequence = TypeProto {
+        value: Some(TypeValue::Sequence(Box::new(tensor_type(&[])))),
+        denotation: "",
+    };
+    ValueInfoProto {
+        name,
+        r#type: Some(TypeProto {
+            value: Some(TypeValue::Optional(Box::new(sequence))),
+            denotation: "",
+        }),
+        ..ValueInfoProto::default()
+    }
+}
+
+fn get_element(
+    input: ValueInfoProto<'static>,
+    output: ValueInfoProto<'static>,
+    pinned: InputStructure,
+) -> Result<Lowered, LowerError> {
+    let model = graph(node("OptionalGetElement", &["o"], "g"), vec![input], output);
+    let mut structures = NamedStructures::new();
+    structures.insert("o".to_string(), pinned);
+    lower(&model, &structures)
+}
+
+#[test]
+fn optional_get_element_of_a_present_tensor_is_that_tensor() {
+    let payload = InputStructure::Tensor(vec![2]);
+    let pinned = InputStructure::Optional(Some(Box::new(payload)));
+
+    let lowered = get_element(optional_info("o"), tensor_info("g", &[2]), pinned)
+        .expect("get element lowers");
+
+    assert_eq!(lowered.graph_inputs, vec!["o"]);
+    assert_eq!(output_shapes(&lowered), vec![vec![2]]);
+    assert_ne!(output_shapes(&lowered), vec![vec![3]]);
+}
+
+#[test]
+fn optional_get_element_of_a_present_sequence_is_that_sequence() {
+    let payload = InputStructure::Sequence(vec![vec![2], vec![5]]);
+    let pinned = InputStructure::Optional(Some(Box::new(payload)));
+
+    let lowered = get_element(optional_sequence_info("o"), sequence_info("g"), pinned)
+        .expect("get element lowers");
+
+    assert_eq!(output_shapes(&lowered), vec![vec![2], vec![5]]);
+}
+
+#[test]
+fn optional_get_element_of_an_absent_optional_is_refused_by_name() {
+    let refusal = get_element(
+        optional_info("o"),
+        tensor_info("g", &[2]),
+        InputStructure::Optional(None),
+    )
+    .expect_err("an absent optional has no element");
+
+    assert!(refusal.to_string().contains("\"o\""), "{refusal}");
+}
+
 fn inserted_shapes(position: i64) -> Result<Vec<Vec<u64>>, LowerError> {
     let model = with_position(insert_graph(), position);
     lower(&model, &sequence_of(&[&[2], &[4]])).map(|lowered| output_shapes(&lowered))

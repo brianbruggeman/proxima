@@ -123,6 +123,42 @@ pub(super) fn lower_has_element(
     Ok(())
 }
 
+/// Rebinds the value or sequence named `from` under `to`; a known-absent
+/// optional or an unbound name is an error naming the node and the input.
+fn bind_payload(
+    values: &mut BTreeMap<String, Value>,
+    fold: &mut FoldState,
+    node: &NodeProto<'_>,
+    (from, to): (&str, &str),
+) -> Result<(), LowerError> {
+    if let Some(sequence) = fold.sequences.get(from).cloned() {
+        fold.sequences.insert(to.to_string(), sequence);
+        return Ok(());
+    }
+    let value = values
+        .get(from)
+        .cloned()
+        .ok_or_else(|| reject(node, format!("input {from:?} holds no value at lower time")))?;
+    values.insert(to.to_string(), value);
+    Ok(())
+}
+
+/// `OptionalGetElement`: the payload of a present optional, which is the
+/// optional's own value (a plain tensor or sequence is its own payload).
+pub(super) fn lower_get_element(
+    values: &mut BTreeMap<String, Value>,
+    fold: &mut FoldState,
+    node: &NodeProto<'_>,
+) -> Result<(), LowerError> {
+    let input = optional_input(node, 0)
+        .ok_or_else(|| reject(node, "the optional input is omitted".to_string()))?;
+    let output = node
+        .output
+        .first()
+        .ok_or_else(|| reject(node, "the node names no output".to_string()))?;
+    bind_payload(values, fold, node, (input, output))
+}
+
 /// `SequenceInsert`: the tensor goes in at `position` (default the end;
 /// negative counts from the end).
 pub(super) fn lower_insert(
