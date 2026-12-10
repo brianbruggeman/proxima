@@ -106,7 +106,7 @@ fn attend(
     let softcap = attr_float(node, "softcap").unwrap_or(0.0);
     let capped = apply_softcap(program, dtype, &scaled, softcap)?;
     let masked = apply_causal(program, node, dtype, &capped, &shape)?;
-    let masked = apply_mask(program, node, values, fold, dtype, masked)?;
+    let masked = apply_mask(program, node, values, fold, dtype, masked, &shape)?;
     let probabilities = softmax_last(program, dtype, &masked)?;
     let output = value_mix(program, node, dtype, &probabilities, &v, &shape)?;
     let stages = [scaled, capped, masked, probabilities].map(|stage| score_output(&stage, &shape));
@@ -691,6 +691,72 @@ fn offset_positions(program: &mut Vec<Op>, dtype: DType, positions: NodeId, past
     )
 }
 
+/// The mask at the full key length: a last axis shorter than past plus
+/// current keys is padded with `-inf` (`false` for a bool mask) through
+/// [`concat_pair`], as the reference pads it; any other misfit refuses
+/// naming both shapes.
+fn fit_mask(
+    program: &mut Vec<Op>,
+    node: &NodeProto<'_>,
+    mask: Value,
+    is_bool: bool,
+    shape: &AttentionShape,
+) -> Result<Value, LowerError> {
+    let target = [shape.batch, shape.q_heads, shape.q_seq, shape.kv_seq];
+    let last = mask.shape.last().copied().unwrap_or(0);
+    let fits = mask.shape.len() <= target.len()
+        && last >= 1
+        && last <= shape.kv_seq
+        && mask.shape[..mask.shape.len() - 1]
+            .iter()
+            .rev()
+            .zip(target[..3].iter().rev())
+            .all(|(&have, &want)| have == want || have == 1);
+    if !fits {
+        return Err(reject(
+            node,
+            format!(
+                "Attention attn_mask shape {:?} does not broadcast to {target:?}",
+                mask.shape
+            ),
+        ));
+    }
+    if last == shape.kv_seq {
+        return Ok(mask);
+    }
+    pad_mask_keys(program, node, &mask, is_bool, shape.kv_seq - last)
+}
+
+fn pad_mask_keys(
+    program: &mut Vec<Op>,
+    node: &NodeProto<'_>,
+    mask: &Value,
+    is_bool: bool,
+    width: u64,
+) -> Result<Value, LowerError> {
+    let dtype = dtype_or_error(program, mask.node, node)?;
+    let mut pad_shape = mask.shape.clone();
+    let axis = pad_shape.len() - 1;
+    pad_shape[axis] = width;
+    let value = if is_bool {
+        0.0
+    } else {
+        ConstantLiteral::NEG_INFINITY
+    };
+    let padding = append(
+        program,
+        Op::Constant {
+            dtype,
+            shape: pad_shape
+                .iter()
+                .map(|&extent| Extent::Static(extent as u32))
+                .collect(),
+            value,
+        },
+    );
+    concat_pair(program, node, mask, &plain_value(padding, pad_shape), axis)
+}
+
 /// The additive or boolean attention mask, broadcast to the scores. A float
 /// mask adds; a bool mask selects `-inf` where false.
 fn apply_mask(
@@ -700,14 +766,16 @@ fn apply_mask(
     fold: &FoldState,
     dtype: DType,
     scores: Value,
+    shape: &AttentionShape,
 ) -> Result<Value, LowerError> {
     let Some(mask_name) = optional_input(node, 3) else {
         return Ok(scores);
     };
+    let is_bool = fold.element_types.get(mask_name).copied() == Some(9);
     let mask = lookup_materialized(program, values, node, 3)?;
+    let mask = fit_mask(program, node, mask, is_bool, shape)?;
     let rank = scores.shape.len();
     let pattern = operand_pattern(&mask, &scores.shape);
-    let is_bool = fold.element_types.get(mask_name).copied() == Some(9);
     let id = if is_bool {
         let negative_infinity = scalar_constant(program, dtype, ConstantLiteral::NEG_INFINITY);
         build_elementwise_dtype(
@@ -752,6 +820,13 @@ fn softmax_last(program: &mut Vec<Op>, dtype: DType, scores: &Value) -> Result<V
         out_map.clone(),
         None,
     );
+    let row_max = guard_row(
+        program,
+        (dtype, rank - 1),
+        row_max,
+        ConstantLiteral::NEG_INFINITY,
+        0.0,
+    );
     let shifted = build_elementwise_dtype(
         program,
         dtype,
@@ -776,6 +851,7 @@ fn softmax_last(program: &mut Vec<Op>, dtype: DType, scores: &Value) -> Result<V
         out_map.clone(),
         None,
     );
+    let row_sum = guard_row(program, (dtype, rank - 1), row_sum, 0.0, 1.0);
     let id = build_elementwise_dtype(
         program,
         dtype,
@@ -786,6 +862,39 @@ fn softmax_last(program: &mut Vec<Op>, dtype: DType, scores: &Value) -> Result<V
         ],
     );
     Ok(plain_value(id, scores.shape.clone()))
+}
+
+/// `Select(row > floor, row, fallback)` over a per-row reduction, so a fully
+/// masked row (max `-inf`, sum 0) keeps the reference's zero row instead of
+/// `exp(-inf - -inf)`.
+fn guard_row(
+    program: &mut Vec<Op>,
+    (dtype, rank): (DType, usize),
+    row: NodeId,
+    floor: ConstantLiteral,
+    fallback: ConstantLiteral,
+) -> NodeId {
+    let floor = scalar_constant(program, dtype, floor);
+    let fallback = scalar_constant(program, dtype, fallback);
+    let attended = build_elementwise_dtype(
+        program,
+        dtype,
+        ScalarOp::Greater,
+        vec![
+            (row, IndexMap::Affine(identity_pattern(rank))),
+            (floor, IndexMap::Affine(scalar_broadcast_pattern(rank))),
+        ],
+    );
+    build_elementwise_dtype(
+        program,
+        dtype,
+        ScalarOp::Select,
+        vec![
+            (attended, IndexMap::Affine(identity_pattern(rank))),
+            (row, IndexMap::Affine(identity_pattern(rank))),
+            (fallback, IndexMap::Affine(scalar_broadcast_pattern(rank))),
+        ],
+    )
 }
 
 fn value_mix(

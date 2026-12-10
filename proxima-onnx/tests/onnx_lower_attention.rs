@@ -730,3 +730,81 @@ fn past_key_head_size_differing_from_key_refuses_naming_the_operand() {
     assert!(message.contains("past_key shape [1, 1, 1, 3]"), "{message}");
     assert!(!message.contains("past_value shape"), "{message}");
 }
+
+// hand-derived: Q = [1, 1], K = [0, 1, 2], V = [10, 20, 30], head size 1 so scale 1.
+// the mask [[0, 0], [-inf, -inf]] pads to [[0, 0, -inf], [-inf, -inf, -inf]].
+// row 0 scores [0, 1, -inf] softmax to [1/(1+e), e/(1+e), 0] = [0.268941, 0.731059, 0]
+// and mix to 10 + 10 * 0.731059 = 17.310586; row 1 has no attendable key, so it is zero.
+fn padded_mask_inputs() -> [Fixture; 4] {
+    [
+        (vec![1, 1, 2, 1], vec![1.0, 1.0]),
+        (vec![1, 1, 3, 1], vec![0.0, 1.0, 2.0]),
+        (vec![1, 1, 3, 1], vec![10.0, 20.0, 30.0]),
+        (
+            vec![2, 2],
+            vec![
+                0.0,
+                0.0,
+                ConstantLiteral::NEG_INFINITY,
+                ConstantLiteral::NEG_INFINITY,
+            ],
+        ),
+    ]
+}
+
+#[test]
+fn a_short_mask_pads_with_negative_infinity_and_a_fully_masked_row_is_zero() {
+    let [q, k, v, mask] = padded_mask_inputs();
+    let inputs = [("Q", &q), ("K", &k), ("V", &v), ("attn_mask", &mask)];
+    let out = run_node(
+        &inputs,
+        &["Y", "", "", "qk_matmul_output"],
+        vec![int_attribute("qk_matmul_output_mode", 3)],
+    );
+    let mut out = out.into_iter();
+    let expected_y = [17.310_586, 0.0];
+    assert_close!(
+        "padded mask Y",
+        out.next().expect("Y"),
+        expected_y,
+        vec![1, 1, 2, 1]
+    );
+    let expected_qk = [0.268_941_42, 0.731_058_6, 0.0, 0.0, 0.0, 0.0];
+    assert_close!(
+        "padded mask qk",
+        out.next().expect("qk"),
+        expected_qk,
+        vec![1, 1, 2, 3]
+    );
+}
+
+#[test]
+fn a_mask_that_does_not_broadcast_refuses_naming_both_shapes() {
+    let [q, k, v, _] = padded_mask_inputs();
+    let mask: Fixture = (vec![3, 3], vec![0.0; 9]);
+    let node = NodeProto {
+        input: vec!["Q", "K", "V", "attn_mask"],
+        output: vec!["Y"],
+        op_type: "Attention",
+        name: "attention",
+        ..NodeProto::default()
+    };
+    let graph = GraphProto {
+        node: vec![node],
+        name: "attention_graph",
+        initializer: [("Q", &q), ("K", &k), ("V", &v), ("attn_mask", &mask)]
+            .iter()
+            .map(|(name, fixture)| float_tensor(name, &fixture.0, &fixture.1))
+            .collect(),
+        output: vec![ValueInfoProto {
+            name: "Y",
+            ..ValueInfoProto::default()
+        }],
+        ..GraphProto::default()
+    };
+    let message = lower_graph(&graph)
+        .expect_err("a mask with a q_seq of 3 against 2 queries refuses")
+        .to_string();
+    assert!(message.contains("[3, 3]"), "{message}");
+    assert!(message.contains("[1, 1, 2, 3]"), "{message}");
+}
