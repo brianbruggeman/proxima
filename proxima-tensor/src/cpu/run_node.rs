@@ -864,13 +864,13 @@ pub(super) fn run_cached_attention<B: Deref<Target = [f32]> + Sync>(
                 node: resolved.node,
                 reason: "cached attention's cached_len operand is empty",
             })?;
-            Some(cached_len_value)
+            Some(live_cached_len(cached_len_value, resolved.node)?)
         }
         None => None,
     };
     let (new_upper_inclusive, live_cached_key_rows) = match dynamic_ninth {
         Some(cached_len_value) if *cached_key_rows == 0 => {
-            let dynamic_new_upper_inclusive = cached_len_value as i64;
+            let dynamic_new_upper_inclusive = i64::try_from(cached_len_value).unwrap_or(i64::MAX);
             // The runtime `cached_len` value is a live position count, never
             // larger than the compiled buffer extent it indexes into -- a
             // value at or past `new_key_rows` means the caller handed a
@@ -884,7 +884,7 @@ pub(super) fn run_cached_attention<B: Deref<Target = [f32]> + Sync>(
             (dynamic_new_upper_inclusive, *cached_key_rows)
         }
         Some(cached_len_value) => {
-            let live = cached_len_value as u64;
+            let live = cached_len_value;
             // The live cached length a `kv-capacity-bucket` caller rounded
             // UP to the compiled `cached_key_rows` -- never past it, or the
             // caller handed a length that does not fit the bucket this
@@ -2321,7 +2321,7 @@ pub(super) fn quantized_gather_row_is_aligned(
 /// fractional value is a typed error naming `nodes.0` and the buffer `position`, and a negative
 /// or past-`extent` index is a [`TensorError::GatherIndexOutOfRange`] naming `nodes.1`, never a
 /// truncating or saturating cast.
-fn gathered_row<E: Element>(
+pub(super) fn gathered_row<E: Element>(
     raw: E,
     position: usize,
     nodes: (NodeId, NodeId),
@@ -2340,6 +2340,21 @@ fn gathered_row<E: Element>(
             index,
             extent,
         })
+}
+
+/// Reads the cached-attention `cached_len` operand as a live position count through
+/// [`Element::to_index`]. No existing variant fits both failures: `NotRepresentable` needs a
+/// dtype and `GatherIndexNotIntegral` names a gather position, so a fractional, non-finite or
+/// negative value is a [`TensorError::NotLowerable`] naming `node`, never a wrapped `u64`.
+fn live_cached_len<E: Element>(raw: E, node: NodeId) -> Result<u64, TensorError> {
+    let index = raw.to_index().ok_or(TensorError::NotLowerable {
+        node,
+        reason: "cached attention's cached_len operand is not a whole number",
+    })?;
+    u64::try_from(index).map_err(|_| TensorError::NotLowerable {
+        node,
+        reason: "cached attention's cached_len operand is negative",
+    })
 }
 
 /// [`quantized_gather_operand`]'s executor: one embedding row per output
@@ -3106,6 +3121,33 @@ mod gather_cursor_element_tests {
             gathered_row(3.0, 0, (NODE, NodeId(9)), 4).expect("expert 3 of 4"),
             3
         );
+    }
+
+    #[test]
+    fn an_integral_cached_len_reads_as_the_same_position_count() {
+        assert_eq!(live_cached_len(7.0, NODE).expect("7 positions"), 7);
+        assert_eq!(live_cached_len(0.0, NODE).expect("empty cache"), 0);
+    }
+
+    #[test]
+    fn a_fractional_cached_len_is_a_typed_error_naming_the_node() {
+        let error = live_cached_len(2.5, NODE).expect_err("2.5 is not a position count");
+
+        assert!(matches!(
+            error,
+            TensorError::NotLowerable { node: NODE, reason }
+                if reason.contains("not a whole number")
+        ));
+    }
+
+    #[test]
+    fn a_negative_cached_len_is_a_typed_error_not_a_huge_count() {
+        let error = live_cached_len(-1.0, NODE).expect_err("-1 positions is no length");
+
+        assert!(matches!(
+            error,
+            TensorError::NotLowerable { node: NODE, reason } if reason.contains("negative")
+        ));
     }
 
     #[test]

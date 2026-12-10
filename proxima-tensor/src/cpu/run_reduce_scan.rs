@@ -933,14 +933,12 @@ pub(super) fn run_reduce_quantized<B: Deref<Target = [f32]>>(
             let index_offset = usize::try_from(gather.index_layout.offset_of(&full_coordinate))
                 .map_err(|_| shape_error())?;
             let raw_index = *index_buffer.get(index_offset).ok_or_else(shape_error)?;
-            let expert_index = raw_index as i64;
-            if expert_index < 0 || expert_index as u64 >= gather.extent {
-                return Err(TensorError::GatherIndexOutOfRange {
-                    node: resolved.node,
-                    index: expert_index,
-                    extent: gather.extent,
-                });
-            }
+            let expert_index = gathered_row(
+                raw_index,
+                index_offset,
+                (gather.indices, resolved.node),
+                gather.extent,
+            )?;
             #[cfg(feature = "instrument")]
             {
                 selected_expert_index = Some(expert_index as u32);
@@ -963,7 +961,7 @@ pub(super) fn run_reduce_quantized<B: Deref<Target = [f32]>>(
             if let Some(source) = expert_source.as_ref() {
                 let rows_u32 = u32::try_from(rows).map_err(|_| shape_error())?;
                 let k_u32 = u32::try_from(k).map_err(|_| shape_error())?;
-                let entry = source.entry(resolved.node, expert_index as usize, rows_u32, k_u32)?;
+                let entry = source.entry(resolved.node, expert_index, rows_u32, k_u32)?;
                 #[cfg(feature = "instrument")]
                 debug!(
                     weight_node = weight_node.0,
@@ -982,8 +980,8 @@ pub(super) fn run_reduce_quantized<B: Deref<Target = [f32]>>(
                 expert_entry = Some(entry);
                 bytes
             } else {
-                let start = expert_index as usize
-                    * stride_bytes.map_or(per_expert_bytes, |(stride, _)| stride);
+                let start =
+                    expert_index * stride_bytes.map_or(per_expert_bytes, |(stride, _)| stride);
                 weights
                     .get(start..start + per_expert_bytes)
                     .ok_or_else(shape_error)?
