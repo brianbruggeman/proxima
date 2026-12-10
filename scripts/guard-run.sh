@@ -20,12 +20,8 @@ shift 2
 perl -e 'setpgrp(0, 0); exec @ARGV; print STDERR "guard-run: cannot start $ARGV[0]: $!\n"; exit 127' "$@" &
 pid=$!
 
-(
-    sleep "$seconds"
-    kill -TERM -"$pid" 2>/dev/null || true
-    sleep 5
-    kill -KILL -"$pid" 2>/dev/null || true
-) &
+# its own process group + /dev/null stdio: killing it cannot leave a sleep behind or hold a $() pipe open
+perl -e 'setpgrp(0, 0); exec @ARGV' sh -c 'sleep "$1"; kill -TERM -"$2" 2>/dev/null || true; sleep 5; kill -KILL -"$2" 2>/dev/null || true' sh "$seconds" "$pid" >/dev/null 2>&1 &
 watchdog=$!
 
 set +e
@@ -33,6 +29,6 @@ wait "$pid"
 status=$?
 set -e
 
-kill "$watchdog" 2>/dev/null || true
+kill -TERM -"$watchdog" 2>/dev/null || true
 wait "$watchdog" 2>/dev/null || true
 exit "$status"
