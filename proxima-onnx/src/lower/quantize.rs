@@ -251,7 +251,7 @@ fn quantized_dtype(
 /// `compute`. A target that is not an integer layout (the 8-bit float outputs
 /// follow `saturate`, PROXIMAONNX-152) and a range `compute` cannot hold
 /// exactly are refused naming both.
-fn integer_range(
+pub(super) fn integer_range(
     node: &NodeProto<'_>,
     target: DType,
     compute: DType,

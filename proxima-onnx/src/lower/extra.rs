@@ -1199,6 +1199,46 @@ pub(super) fn nan_beyond(
     build_elementwise(program, ScalarOp::Select, picks)
 }
 
+/// `source - span * Floor((source - low) / span)` over one already-read
+/// operand: a whole number lands in `low..low + span`, the wrap a narrow
+/// two's-complement or unsigned word applies to an out-of-range integer. Built
+/// from [`ScalarOp::Subtract`], [`ScalarOp::Divide`], [`ScalarOp::Floor`] and
+/// [`ScalarOp::Multiply`], the same ops `Sub`, `Div`, `Floor` and `Mul` lower
+/// to.
+pub(super) fn wrap_into(
+    program: &mut Vec<Op>,
+    (source, pattern): (NodeId, IndexPattern),
+    (low, span): (ConstantLiteral, ConstantLiteral),
+) -> NodeId {
+    let rank = pattern.iter_rank as usize;
+    let each = || IndexMap::Affine(identity_pattern(rank));
+    let scalar = || IndexMap::Affine(scalar_broadcast_pattern(rank));
+    let low_node = constant_scalar(program, low);
+    let span_node = constant_scalar(program, span);
+    let own = || IndexMap::Affine(pattern.clone());
+    let shifted = build_elementwise(
+        program,
+        ScalarOp::Subtract,
+        alloc::vec![(source, own()), (low_node, scalar())],
+    );
+    let turns = build_elementwise(
+        program,
+        ScalarOp::Divide,
+        alloc::vec![(shifted, each()), (span_node, scalar())],
+    );
+    let whole = pointwise(program, ScalarOp::Floor, turns, rank);
+    let removed = build_elementwise(
+        program,
+        ScalarOp::Multiply,
+        alloc::vec![(whole, each()), (span_node, scalar())],
+    );
+    build_elementwise(
+        program,
+        ScalarOp::Subtract,
+        alloc::vec![(source, own()), (removed, each())],
+    )
+}
+
 /// The axes a `Reduce*` node reduces, resolved once for the whole family:
 /// `axes` from the second input (opset 18) or the attribute (earlier),
 /// negatives wrapped, an empty set meaning every axis unless

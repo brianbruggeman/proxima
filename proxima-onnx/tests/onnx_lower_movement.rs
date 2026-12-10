@@ -772,19 +772,18 @@ fn cast_to_int4_stores_the_truncated_value_through_the_layout_row() {
 }
 
 #[test]
-fn cast_to_int4_of_a_value_past_its_range_is_refused_naming_the_node() {
-    let data = [0.0, 1.0, 2.0, 3.0, 4.0, 8.0];
+fn cast_to_int4_of_a_value_past_its_range_wraps_as_onnx_does() {
+    let data = [0.0, 1.0, 2.0, 3.0, -9.0, 8.0];
     let nodes = vec![node("Cast", &["x"], &["y"], vec![int_attribute("to", 22)])];
     let initializers = vec![float_tensor("x", &[2, 3], &data)];
-    let graph = graph_of(cast_back_to_word(nodes, "y"), initializers, &["z"]);
-    let lowered = lower_graph(&graph).expect("the cast lowers");
-    let named = named_initializers(&lowered.initializers);
-    let ids: Vec<_> = lowered.graph_outputs.iter().map(|out| out.1).collect();
-    let refused = evaluate_named(&lowered.program, &[], &named, &ids)
-        .expect_err("8 is past the int4 range and must not store")
-        .to_string();
-    assert!(refused.contains("does not represent"), "{refused}");
-    assert!(!refused.contains("SIMD kernels"), "control: {refused}");
+    let out = run(cast_back_to_word(nodes, "y"), initializers, &["z"]).remove(0);
+    assert_ne!(out.0, vec![0.0, 1.0, 2.0, 3.0, -9.0, 8.0]);
+    assert_close!(
+        "cast_int4_wrap",
+        out,
+        [0.0, 1.0, 2.0, 3.0, 7.0, -8.0],
+        vec![2, 3]
+    );
 }
 
 #[test]

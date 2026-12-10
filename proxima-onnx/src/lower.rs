@@ -5596,7 +5596,7 @@ fn retag_input(
     node: &NodeProto<'_>,
     (input, dtype): (&Value, DType),
 ) -> Result<(), LowerError> {
-    let retagged = retag_value(program, node, (input, dtype))?;
+    let retagged = retag_with(program, node, (input, dtype), true)?;
     extra::bind_value(values, node, retagged);
     Ok(())
 }
@@ -5606,6 +5606,33 @@ fn retag_value(
     program: &mut Vec<Op>,
     node: &NodeProto<'_>,
     (input, dtype): (&Value, DType),
+) -> Result<Value, LowerError> {
+    retag_with(program, node, (input, dtype), false)
+}
+
+/// A float cast to an integer layout truncates, then, when `wrap` is set and the
+/// layout's range is exact in the source, wraps into that range as ONNX's
+/// two's-complement store does (`-9` to int4 is `7`). A range the source cannot
+/// hold exactly (a 32-bit integer target) is left to the store.
+fn wrapped_truncation(
+    program: &mut Vec<Op>,
+    node: &NodeProto<'_>,
+    (source, dtype): (DType, DType),
+    (truncated, rank): (NodeId, usize),
+) -> Result<NodeId, LowerError> {
+    let Ok((low, high)) = quantize::integer_range(node, dtype, source) else {
+        return Ok(truncated);
+    };
+    let span = high - low + 1.0;
+    let pattern = identity_pattern(rank);
+    Ok(extra::wrap_into(program, (truncated, pattern), (low, span)))
+}
+
+fn retag_with(
+    program: &mut Vec<Op>,
+    node: &NodeProto<'_>,
+    (input, dtype): (&Value, DType),
+    wrap: bool,
 ) -> Result<Value, LowerError> {
     let read = physical_read(node, &[input])?;
     let pattern = IndexMap::Affine(read.patterns[0].clone());
@@ -5617,8 +5644,14 @@ fn retag_value(
             ScalarOp::Trunc,
             alloc::vec![(input.node, pattern)],
         );
-        let identity = IndexMap::Affine(identity_pattern(read.extents.len()));
-        (truncated, identity)
+        let rank = read.extents.len();
+        let settled = if wrap {
+            wrapped_truncation(program, node, (source, dtype), (truncated, rank))?
+        } else {
+            truncated
+        };
+        let identity = IndexMap::Affine(identity_pattern(rank));
+        (settled, identity)
     } else {
         (input.node, pattern)
     };
@@ -14764,6 +14797,36 @@ mod tests {
         assert!(out[1].is_nan());
         assert_eq!(out[2], -ConstantLiteral::from(448u16));
         assert_ne!(out[0], 480.0, "control");
+    }
+
+    #[test]
+    fn no_saturate_node_test_index_six_input_overflows_to_nan() {
+        let data = [0.48, 983_040.0, 0.572];
+        let inputs = [("x", &[3][..], &data[..])];
+        let out = evaluate_attributed_node("Cast", &inputs, cast_attributes(17, Some(0)));
+        assert!(out[1].is_nan());
+        assert!(!out[0].is_nan(), "control");
+    }
+
+    fn cast_integer_row(to: i64, data: &[ConstantLiteral]) -> Vec<ConstantLiteral> {
+        let extent = i64::try_from(data.len()).expect("a short row");
+        let dims = [extent];
+        let inputs = [("x", &dims[..], data)];
+        evaluate_attributed_node("Cast", &inputs, cast_attributes(to, None))
+    }
+
+    #[test]
+    fn cast_float_to_int4_wraps_as_twos_complement() {
+        let out = cast_integer_row(22, &[-9.0, -8.0, 0.0, 7.0, 8.0, 15.0]);
+        assert_eq!(out, [7.0, -8.0, 0.0, 7.0, -8.0, -1.0]);
+        assert_ne!(out[0], -9.0, "control");
+    }
+
+    #[test]
+    fn cast_float_to_uint4_wraps_modulo_the_range() {
+        let out = cast_integer_row(21, &[-1.0, 0.0, 15.0, 16.0]);
+        assert_eq!(out, [15.0, 0.0, 15.0, 0.0]);
+        assert_ne!(out[0], -1.0, "control");
     }
 
     #[test]
