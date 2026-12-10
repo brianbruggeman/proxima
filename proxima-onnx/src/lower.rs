@@ -6389,7 +6389,13 @@ fn computed_read(
         base,
         gathered_dim: axis as u16,
     };
-    build_elementwise(program, ScalarOp::Identity, alloc::vec![(source, read)])
+    let dtype = program[source.0 as usize].dtype();
+    build_elementwise_dtype(
+        program,
+        dtype,
+        ScalarOp::Identity,
+        alloc::vec![(source, read)],
+    )
 }
 
 fn read_base(rank: usize, axis: usize, width: usize) -> IndexPattern {
