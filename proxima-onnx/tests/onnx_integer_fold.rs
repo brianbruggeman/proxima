@@ -887,3 +887,95 @@ fn an_identity_over_a_folded_constant_keeps_its_integer_type_so_arithmetic_folds
     assert_eq!(identity_then_sub(3)?, [1.0]);
     Ok(())
 }
+
+fn filled_integer_shape(count: i64, fill: i64) -> Result<Vec<ConstantLiteral>, Box<dyn Error>> {
+    let value = AttributeProto {
+        name: "value",
+        t: Some(int64_tensor("value", &[fill])),
+        ..AttributeProto::default()
+    };
+    let graph = GraphProto {
+        node: vec![
+            constant_node("count", &[count]),
+            chain_node("ConstantOfShape", &["count"], "ones", vec![value]),
+            constant_node("two", &[2]),
+            chain_node("Add", &["ones", "two"], "y", vec![]),
+        ],
+        name: "constant_of_shape_ints",
+        output: vec![ValueInfoProto {
+            name: "y",
+            ..ValueInfoProto::default()
+        }],
+        ..GraphProto::default()
+    };
+    let lowered = lower_graph(&graph)?;
+    let found = lowered.initializers.iter().find(|(name, _)| name == "y");
+    let (_, data) = found.ok_or("Add over the filled shape did not fold")?;
+    Ok(data.clone())
+}
+
+#[test]
+fn a_constant_of_shape_filling_integers_folds_so_arithmetic_on_it_folds() -> TestResult {
+    let folded = filled_integer_shape(3, 1)?;
+
+    assert_eq!(folded, [3.0, 3.0, 3.0]);
+    assert_ne!(folded, [1.0, 1.0, 1.0], "control: the addition is applied");
+    assert_eq!(filled_integer_shape(2, 5)?, [7.0, 7.0]);
+    Ok(())
+}
+
+fn filled_shape_of_extent(
+    count: TensorProto<'static>,
+) -> Result<Vec<ConstantLiteral>, Box<dyn Error>> {
+    let value = AttributeProto {
+        name: "value",
+        t: Some(int64_tensor("value", &[1])),
+        ..AttributeProto::default()
+    };
+    let graph = GraphProto {
+        node: vec![
+            chain_node("ConstantOfShape", &["count"], "ones", vec![value]),
+            constant_node("two", &[2]),
+            chain_node("Add", &["ones", "two"], "y", vec![]),
+        ],
+        name: "constant_of_shape_extent",
+        initializer: vec![count],
+        output: vec![ValueInfoProto {
+            name: "y",
+            ..ValueInfoProto::default()
+        }],
+        ..GraphProto::default()
+    };
+    let lowered = lower_graph(&graph)?;
+    let found = lowered.initializers.iter().find(|(name, _)| name == "y");
+    let (_, data) = found.ok_or("Add over the filled shape did not fold")?;
+    Ok(data.clone())
+}
+
+#[test]
+fn a_constant_of_shape_over_a_non_integer_extent_records_no_fold() {
+    let fractional = TensorProto {
+        dims: vec![1],
+        data_type: 1,
+        float_data: vec![2.5],
+        name: "count",
+        ..TensorProto::default()
+    };
+    let whole = TensorProto {
+        float_data: vec![2.0],
+        ..fractional.clone()
+    };
+    let live = filled_shape_of_extent(fractional);
+
+    assert!(
+        live.is_err(),
+        "an extent of 2.5 is not truncated to 2 and folded"
+    );
+    let folded = filled_shape_of_extent(whole).expect("control: an integer extent folds");
+    assert_eq!(folded, [3.0, 3.0]);
+    assert_ne!(
+        folded,
+        [3.0, 3.0, 3.0],
+        "control: the extent sets the length"
+    );
+}

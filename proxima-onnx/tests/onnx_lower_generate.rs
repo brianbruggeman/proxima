@@ -250,12 +250,27 @@ fn constant_of_shape_without_a_value_attribute_is_zero() {
     );
 }
 
+fn integer_value_attribute(fill: i32) -> AttributeProto<'static> {
+    AttributeProto {
+        name: "value",
+        t: Some(TensorProto {
+            dims: vec![1],
+            data_type: 6,
+            int32_data: vec![fill],
+            ..TensorProto::default()
+        }),
+        ..AttributeProto::default()
+    }
+}
+
 #[test]
-fn constant_of_shape_with_an_integer_value_names_proximaonnx_5() {
-    let error = constant_of_shape(vec![value_attribute(&[0.0], 6)], &[10, 6])
-        .expect_err("an integer value waits for ticket 5");
-    assert!(error.to_string().contains("PROXIMAONNX-5"), "{error}");
-    assert!(constant_of_shape(vec![value_attribute(&[0.0], 1)], &[10, 6]).is_ok());
+fn constant_of_shape_with_an_integer_value_folds_to_that_integer() {
+    let actual = constant_of_shape(vec![integer_value_attribute(3)], &[2, 3])
+        .expect("an integer fill over a lower-time shape folds");
+    assert_close!("ConstantOfShape", actual, [3.0; 6], vec![2, 3]);
+    let altered = constant_of_shape(vec![integer_value_attribute(4)], &[2, 3])
+        .expect("the altered fill folds too");
+    assert_ne!(altered.0, vec![3.0; 6], "control: the fill value is kept");
 }
 
 #[test]

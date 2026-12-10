@@ -15,7 +15,7 @@ use proxima_numeric::DType;
 use proxima_tensor::op::ConstantLiteral;
 
 use super::extra::reject;
-use super::{FoldState, LowerError, attr_int, folded_array};
+use super::{FoldState, LowerError, attr_int, decode_numeric_tensor, find_attr, folded_array};
 use crate::messages::NodeProto;
 
 type Elements = Vec<ConstantLiteral>;
@@ -128,7 +128,64 @@ pub(super) fn fold_integer_elementwise(
     if node.op_type == "Identity" {
         return Ok(fold_identity(fold, node));
     }
+    if node.op_type == "ConstantOfShape" {
+        return fold_constant_of_shape(fold, node);
+    }
     Ok(false)
+}
+
+// an integer fill over a folded shape is itself a folded array; a float fill
+// stays the live constant the generator lowers
+fn fold_constant_of_shape(fold: &mut FoldState, node: &NodeProto<'_>) -> Result<bool, LowerError> {
+    let (Some(shape_name), Some(output)) = (node.input.first(), node.output.first()) else {
+        return Ok(false);
+    };
+    let Some(tensor) = find_attr(node, "value").and_then(|attribute| attribute.t.as_ref()) else {
+        return Ok(false);
+    };
+    let dtype = super::onnx_dtype_to_op_dtype(tensor.data_type);
+    let Some(shape) = folded_array(fold, shape_name) else {
+        return Ok(false);
+    };
+    let Some(&literal) = decode_numeric_tensor(tensor)?.first() else {
+        return Ok(false);
+    };
+    if !dtype.is_integer() || exact_integer(literal).is_err() {
+        return Ok(false);
+    }
+    let Some(dims) = non_negative_extents(node, &shape)? else {
+        return Ok(false);
+    };
+    let Some(count) = dims
+        .iter()
+        .try_fold(1u64, |total, &dim| total.checked_mul(dim))
+    else {
+        return Ok(false);
+    };
+    let Ok(length) = usize::try_from(count) else {
+        return Ok(false);
+    };
+    fold.constant_arrays
+        .insert(output.to_string(), alloc::vec![literal; length]);
+    fold.constant_dtypes.insert(output.to_string(), dtype);
+    fold.constant_tensor_shapes.insert(output.to_string(), dims);
+    Ok(true)
+}
+
+fn non_negative_extents(
+    node: &NodeProto<'_>,
+    shape: &[ConstantLiteral],
+) -> Result<Option<Vec<u64>>, LowerError> {
+    let mut dims = Vec::with_capacity(shape.len());
+    for &extent in shape {
+        let Ok(whole) = exact_integer(extent) else {
+            return Ok(None);
+        };
+        let dim = u64::try_from(whole)
+            .map_err(|_| reject(node, alloc::format!("negative extent {whole} in input 0")))?;
+        dims.push(dim);
+    }
+    Ok(Some(dims))
 }
 
 // an identity hands its folded operand on unchanged: values, dtype and declared dims
