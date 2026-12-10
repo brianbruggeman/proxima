@@ -818,3 +818,41 @@ fn a_concat_of_uniform_constants_supplies_the_target_shape_of_a_reshape() -> Tes
     assert_eq!(reshaped_by_concat_of_constants(3, 2)?, [3, 2]);
     Ok(())
 }
+
+fn size_of_shape_less_one(extents: &[u64]) -> Result<Vec<ConstantLiteral>, Box<dyn Error>> {
+    let cube = TensorProto {
+        dims: extents.iter().map(|&extent| extent as i64).collect(),
+        data_type: 1,
+        float_data: vec![0.0; extents.iter().product::<u64>() as usize],
+        name: "x",
+        ..TensorProto::default()
+    };
+    let graph = GraphProto {
+        node: vec![
+            chain_node("Shape", &["x"], "extents", vec![]),
+            chain_node("Size", &["extents"], "rank", vec![]),
+            chain_node("Sub", &["rank", "one"], "y", vec![]),
+        ],
+        name: "size_of_shape",
+        initializer: vec![cube, int64_tensor("one", &[1])],
+        output: vec![ValueInfoProto {
+            name: "y",
+            ..ValueInfoProto::default()
+        }],
+        ..GraphProto::default()
+    };
+    let lowered = lower_graph(&graph)?;
+    let found = lowered.initializers.iter().find(|(name, _)| name == "y");
+    let (_, data) = found.ok_or("Sub over the folded Size did not fold")?;
+    Ok(data.clone())
+}
+
+#[test]
+fn a_size_keeps_its_integer_type_so_arithmetic_on_it_folds() -> TestResult {
+    let folded = size_of_shape_less_one(&[2, 3, 4])?;
+
+    assert_eq!(folded, [2.0]);
+    assert_ne!(folded, [3.0], "control: the subtraction is applied");
+    assert_eq!(size_of_shape_less_one(&[5, 6, 7, 8])?, [3.0]);
+    Ok(())
+}

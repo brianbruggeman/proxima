@@ -610,6 +610,10 @@ pub(super) fn lower_size(
     if let Some(name) = node.output.first() {
         let counted = alloc::vec![count as ConstantLiteral];
         fold.constant_arrays.insert(String::from(*name), counted);
+        fold.constant_dtypes.insert(
+            String::from(*name),
+            onnx_dtype_to_op_dtype(DataType::Int64 as i32),
+        );
         fold.constant_tensor_shapes
             .insert(String::from(*name), Vec::new());
     }
