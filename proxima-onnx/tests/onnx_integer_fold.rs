@@ -409,15 +409,17 @@ fn cast_folds_an_integer_constant_to_another_integer_type() -> TestResult {
 }
 
 #[test]
-fn cast_to_a_non_integer_target_does_not_fold() {
-    let live = fold_ints_attributed("Cast", &[("value", &[4, 5])], vec![to_attribute(1)]);
+fn a_cast_folds_only_where_its_identity_read_is_exact() {
+    let live = fold_ints_attributed("Cast", &[("value", &[4, 5])], vec![to_attribute(10)]);
 
     assert!(
         live.is_err(),
-        "a cast to a non-integer target does not fold"
+        "a cast whose target cannot hold the fold store's values exactly does not fold"
     );
     let folded = fold_ints_attributed("Cast", &[("value", &[4, 5])], vec![to_attribute(7)]);
     assert!(folded.is_ok(), "control: an integer target folds");
+    let native = fold_ints_attributed("Cast", &[("value", &[4, 5])], vec![to_attribute(1)]);
+    assert!(native.is_ok(), "control: the fold store's own target folds");
 }
 
 #[test]
@@ -581,6 +583,81 @@ fn a_graph_input_feeding_only_a_fold_chain_into_pads_is_pinned_by_value() -> Tes
     let pinned = lower_time_inputs(&graph);
 
     assert_eq!(pinned.into_iter().collect::<Vec<_>>(), ["target"]);
+    Ok(())
+}
+
+// the window `_expanded` body: `size` cast to float, then read by `Range`'s limit
+fn window_cast_graph() -> GraphProto<'static> {
+    let to_float = AttributeProto {
+        name: "to",
+        i: 1,
+        ..AttributeProto::default()
+    };
+    let float_constant = |name: &'static str, value: ConstantLiteral| NodeProto {
+        output: vec![name],
+        op_type: "Constant",
+        name,
+        attribute: vec![AttributeProto {
+            name: "value",
+            t: Some(TensorProto {
+                data_type: 1,
+                float_data: vec![value],
+                name,
+                ..TensorProto::default()
+            }),
+            ..AttributeProto::default()
+        }],
+        ..NodeProto::default()
+    };
+    let value_info = |name| ValueInfoProto {
+        name,
+        r#type: Some(TypeProto {
+            value: Some(TypeValue::Tensor(TypeProtoTensor {
+                elem_type: 7,
+                shape: None,
+            })),
+            ..TypeProto::default()
+        }),
+        ..ValueInfoProto::default()
+    };
+    GraphProto {
+        node: vec![
+            float_constant("zero", 0.0),
+            float_constant("one", 1.0),
+            chain_node("Cast", &["size"], "fp", vec![to_float]),
+            chain_node("Range", &["zero", "fp", "one"], "y", vec![]),
+        ],
+        name: "window_cast",
+        input: vec![value_info("size")],
+        output: vec![value_info("y")],
+        ..GraphProto::default()
+    }
+}
+
+#[test]
+fn a_size_casted_to_float_for_a_range_is_pinned_and_folds() -> TestResult {
+    let graph = window_cast_graph();
+
+    let pinned = lower_time_inputs(&graph);
+    assert_eq!(
+        pinned.into_iter().collect::<Vec<_>>(),
+        ["size"],
+        "the casted size feeding a Range limit is a lower-time input"
+    );
+
+    let pinned = NamedTensors::from([("size".to_string(), vec![4.0])]);
+    let lowered = lower_graph_pinned_with_values(&graph, &BTreeMap::new(), &pinned)?;
+    let named: Vec<(&str, &[ConstantLiteral])> = lowered
+        .initializers
+        .iter()
+        .map(|(name, data)| (name.as_str(), data.as_slice()))
+        .collect();
+    let output = lowered.graph_outputs[0].1;
+    let evaluated = evaluate_named(&lowered.program, &[], &named, &[output])?;
+
+    let (data, _shape) = evaluated.get(output).ok_or("the range output is absent")?;
+    assert_eq!(data, [0.0, 1.0, 2.0, 3.0]);
+    assert_ne!(data, [0.0, 1.0, 2.0, 4.0], "control: the last step differs");
     Ok(())
 }
 

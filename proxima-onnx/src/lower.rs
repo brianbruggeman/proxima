@@ -696,13 +696,14 @@ fn slot_only_names<'proto>(
             .filter(|node| folds_constants(node.op_type))
     };
     let chain = folding().flat_map(|node| node.input.iter().chain(&node.output));
-    let direct = slot_reads(graph).map(|(name, _, _)| name);
+    let direct: alloc::collections::BTreeSet<&'proto str> =
+        slot_reads(graph).map(|(name, _, _)| name).collect();
     let mut names: alloc::collections::BTreeSet<&'proto str> =
-        direct.chain(chain.copied()).collect();
+        direct.iter().copied().chain(chain.copied()).collect();
     names.remove("");
     loop {
         let before = names.len();
-        let escapes = |name: &str| escapes_constant_reads(graph, &names, name);
+        let escapes = |name: &str| escapes_constant_reads(graph, &names, &direct, name);
         let kept: alloc::collections::BTreeSet<&'proto str> = names
             .iter()
             .copied()
@@ -716,15 +717,20 @@ fn slot_only_names<'proto>(
 }
 
 /// Whether `name` is a graph output or is read as live data: by a node that is
-/// neither a constant slot read of it nor a folding node whose outputs are all
-/// in `names`.
+/// neither a constant slot read of it nor a folding node whose output is itself
+/// slot-only or read in a constant slot (`direct`).
 fn escapes_constant_reads(
     graph: &GraphProto<'_>,
     names: &alloc::collections::BTreeSet<&str>,
+    direct: &alloc::collections::BTreeSet<&str>,
     name: &str,
 ) -> bool {
     let folded_through = |node: &NodeProto<'_>| {
-        folds_constants(node.op_type) && node.output.iter().all(|output| names.contains(output))
+        folds_constants(node.op_type)
+            && node
+                .output
+                .iter()
+                .any(|output| names.contains(output) || direct.contains(output))
     };
     let reads_live = graph.node.iter().any(|node| {
         let reads = node

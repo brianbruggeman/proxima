@@ -162,6 +162,30 @@ where
     Ok(true)
 }
 
+// a cast folds when the identity read is exact: to an integer, or to FLOAT
+// (id 1) whose literals are the fold store's own; any other float target needs
+// a real conversion the f32 store cannot do, so it stays live. key on `to`,
+// not the mapped dtype, since an unknown id falls back to a float.
+fn fold_cast(fold: &mut FoldState, node: &NodeProto<'_>) -> Result<bool, LowerError> {
+    let Some(to) = attr_int(node, "to").and_then(|value| i32::try_from(value).ok()) else {
+        return Ok(false);
+    };
+    let to_dtype = super::onnx_dtype_to_op_dtype(to);
+    if node.input.len() != 1 || (!to_dtype.is_integer() && to != 1) {
+        return Ok(false);
+    }
+    let Some(from_dtype) = fold.constant_dtypes.get(node.input[0]).copied() else {
+        return Ok(false);
+    };
+    if !from_dtype.is_integer() {
+        return Ok(false);
+    }
+    let Some(array) = folded_array(fold, node.input[0]) else {
+        return Ok(false);
+    };
+    write_fold(fold, node, &[array], to_dtype, |values| Ok(values[0]))
+}
+
 // every operand folded, none live, all one integer type
 fn integer_operands(fold: &FoldState, node: &NodeProto<'_>) -> Option<(DType, Vec<Elements>)> {
     if node.input.len() < 2 {
@@ -231,27 +255,6 @@ fn where_operands(fold: &FoldState, node: &NodeProto<'_>) -> Option<(DType, [Ele
         return None;
     }
     Some((branch, arrays))
-}
-
-// a cast to an integer `to` type keeps a folded integer constant's values
-fn fold_cast(fold: &mut FoldState, node: &NodeProto<'_>) -> Result<bool, LowerError> {
-    let Some(to) = attr_int(node, "to").and_then(|value| i32::try_from(value).ok()) else {
-        return Ok(false);
-    };
-    let to_dtype = super::onnx_dtype_to_op_dtype(to);
-    if !to_dtype.is_integer() || node.input.len() != 1 {
-        return Ok(false);
-    }
-    let Some(from_dtype) = fold.constant_dtypes.get(node.input[0]).copied() else {
-        return Ok(false);
-    };
-    if !from_dtype.is_integer() {
-        return Ok(false);
-    }
-    let Some(array) = folded_array(fold, node.input[0]) else {
-        return Ok(false);
-    };
-    write_fold(fold, node, &[array], to_dtype, |values| Ok(values[0]))
 }
 
 // operands of equal length, or a single element broadcast against the rest
