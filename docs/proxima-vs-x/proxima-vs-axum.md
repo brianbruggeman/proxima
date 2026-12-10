@@ -548,7 +548,14 @@ axum ships no client. proxima's `Client` mirrors `Listener`: `Client::http(url)`
 
 Source: `Client::builder` (`examples/sugar_composition.rs:75-80`). For HTTPS, `Client::builder().https(url).tls().build()?` builds, but that example only builds it and never sends (`examples/sugar_composition.rs:106-122`). Run: `cargo run --example sugar_composition --features "http1-native,tls,http3,kafka-listener,dns-listener"`.
 
-Microbench: none in the tree yet. axum has no client, so there is no incumbent arm on this page; the h1 client against hyper and reqwest is on the proxima-vs-hyper and proxima-vs-reqwest pages.
+Microbench: axum ships no client, so reqwest stands in as the incumbent: it is the client the proxima-vs-reqwest page compares, and the bench builds proxima's side with the same `Client::builder().http(..)` front as the snippet above (`benches/http/reqwest_jobs.rs:176-179`).
+
+| arm (proxima / incumbent) | what both arms time | proxima | incumbent | ratio | date | machine | commit | runs |
+|---|---|---|---|---|---|---|---|---|
+| `reqwest_jobs_post_json/79b/proxima` (`benches/http/reqwest_jobs.rs:195-197`, closure `proxima_post` `:129`) / `reqwest_jobs_post_json/79b/reqwest` (`benches/http/reqwest_jobs.rs:198-202`, closure `reqwest_post` `:145`) | one POST of a 79-byte JSON body through the universal `Client` and through `reqwest::Client` to one loopback echo server, response body read | rerun pending | rerun pending | rerun pending (lower is better) | rerun pending | rerun pending | rerun pending | rerun pending |
+| `reqwest_jobs_post_json/65521b/proxima` (`benches/http/reqwest_jobs.rs:195-197`) / `reqwest_jobs_post_json/65521b/reqwest` (`benches/http/reqwest_jobs.rs:198-202`) | the same POST with a 65521-byte JSON body | rerun pending | rerun pending | rerun pending (lower is better) | rerun pending | rerun pending | rerun pending | rerun pending |
+
+Run: `cargo bench --bench reqwest_jobs --features tokio,tls -- reqwest_jobs_post_json`; the manifest entry requires `tokio` and `tls` (`reqwest_jobs`, `./Cargo.toml:2263-2266`). Both arms assert the same status, echoed content type and body before timing (`benches/http/reqwest_jobs.rs:191-192`). A proxima `Client` called from a tokio task hops onto the client's prime runtime and back, and that hop is inside the proxima arm (`benches/http/reqwest_jobs.rs:12-16`). Every cell reads `rerun pending` until the bench runs on the current commit; the proxima-vs-reqwest page carries this bench's last recorded run.
 
 ### What proxima adds and lacks for these jobs
 
