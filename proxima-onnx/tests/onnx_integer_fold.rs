@@ -32,11 +32,20 @@ fn fold_ints(
     op_type: &'static str,
     operands: &[(&'static str, &[i64])],
 ) -> Result<Vec<ConstantLiteral>, Box<dyn Error>> {
+    fold_ints_attributed(op_type, operands, vec![])
+}
+
+fn fold_ints_attributed(
+    op_type: &'static str,
+    operands: &[(&'static str, &[i64])],
+    attribute: Vec<AttributeProto<'static>>,
+) -> Result<Vec<ConstantLiteral>, Box<dyn Error>> {
     let node = NodeProto {
         input: operands.iter().map(|(name, _)| *name).collect(),
         output: vec!["y"],
         op_type,
         name: op_type,
+        attribute,
         ..NodeProto::default()
     };
     let graph = GraphProto {
@@ -157,6 +166,14 @@ fn div_by_zero_is_a_lowering_error_not_a_fold() {
 fn fmod_attribute(value: i64) -> AttributeProto<'static> {
     AttributeProto {
         name: "fmod",
+        i: value,
+        ..AttributeProto::default()
+    }
+}
+
+fn to_attribute(value: i64) -> AttributeProto<'static> {
+    AttributeProto {
+        name: "to",
         i: value,
         ..AttributeProto::default()
     }
@@ -379,6 +396,67 @@ fn comparison_logic_and_where_fold_one_attention_gqa_shape_chain() -> TestResult
         &[1.0],
         "control: evenly dividing heads pick the quotient, not one"
     );
+    Ok(())
+}
+
+#[test]
+fn cast_folds_an_integer_constant_to_another_integer_type() -> TestResult {
+    let folded = fold_ints_attributed("Cast", &[("value", &[4, 5])], vec![to_attribute(7)])?;
+
+    assert_eq!(folded, [4.0, 5.0]);
+    assert_ne!(folded, [0.0, 5.0], "control: the values are kept");
+    Ok(())
+}
+
+#[test]
+fn cast_to_a_non_integer_target_does_not_fold() {
+    let live = fold_ints_attributed("Cast", &[("value", &[4, 5])], vec![to_attribute(1)]);
+
+    assert!(
+        live.is_err(),
+        "a cast to a non-integer target does not fold"
+    );
+    let folded = fold_ints_attributed("Cast", &[("value", &[4, 5])], vec![to_attribute(7)]);
+    assert!(folded.is_ok(), "control: an integer target folds");
+}
+
+#[test]
+fn the_attention_gqa_chain_folds_with_the_div_cast_in_place() -> TestResult {
+    let nodes = vec![
+        chain_node("Equal", &["heads", "kv_heads"], "same", vec![]),
+        chain_node("Not", &["same"], "gqa1", vec![]),
+        chain_node("Div", &["heads", "kv_heads"], "divided", vec![]),
+        chain_node("Cast", &["divided"], "idiv", vec![to_attribute(7)]),
+        chain_node("Mod", &["heads", "kv_heads"], "remainder", vec![]),
+        chain_node("Equal", &["remainder", "zero"], "gqa2", vec![]),
+        chain_node("And", &["gqa1", "gqa2"], "gqa", vec![]),
+        chain_node("Where", &["gqa", "idiv", "one"], "interleave", vec![]),
+    ];
+    let graph = GraphProto {
+        node: nodes,
+        name: "attention_gqa_cast_shape",
+        initializer: vec![
+            int64_tensor("heads", &[4]),
+            int64_tensor("kv_heads", &[2]),
+            int64_tensor("zero", &[0]),
+            int64_tensor("one", &[1]),
+        ],
+        output: vec![ValueInfoProto {
+            name: "interleave",
+            ..ValueInfoProto::default()
+        }],
+        ..GraphProto::default()
+    };
+
+    let lowered = lower_graph(&graph)?;
+
+    let found = lowered
+        .initializers
+        .iter()
+        .find(|(name, _)| name == "interleave");
+    let (_, data) = found.ok_or("the GQA cast chain did not fold")?;
+    assert_eq!(data, &[2.0]);
+    assert_ne!(data, &[1.0], "control: the cast keeps the quotient");
     Ok(())
 }
 

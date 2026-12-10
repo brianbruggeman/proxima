@@ -64,6 +64,7 @@ pub(super) fn folds(op_type: &str) -> bool {
         || compare_for(op_type).is_some()
         || logic_for(op_type).is_some()
         || op_type == "Where"
+        || op_type == "Cast"
 }
 
 // fmod=0 carries the divisor's sign, like Python's `%`, not rem_euclid's
@@ -119,6 +120,9 @@ pub(super) fn fold_integer_elementwise(
         return write_fold(fold, node, &arrays, dtype, |values| {
             Ok(if values[0] != 0 { values[1] } else { values[2] })
         });
+    }
+    if node.op_type == "Cast" {
+        return fold_cast(fold, node);
     }
     Ok(false)
 }
@@ -227,6 +231,27 @@ fn where_operands(fold: &FoldState, node: &NodeProto<'_>) -> Option<(DType, [Ele
         return None;
     }
     Some((branch, arrays))
+}
+
+// a cast to an integer `to` type keeps a folded integer constant's values
+fn fold_cast(fold: &mut FoldState, node: &NodeProto<'_>) -> Result<bool, LowerError> {
+    let Some(to) = attr_int(node, "to").and_then(|value| i32::try_from(value).ok()) else {
+        return Ok(false);
+    };
+    let to_dtype = super::onnx_dtype_to_op_dtype(to);
+    if !to_dtype.is_integer() || node.input.len() != 1 {
+        return Ok(false);
+    }
+    let Some(from_dtype) = fold.constant_dtypes.get(node.input[0]).copied() else {
+        return Ok(false);
+    };
+    if !from_dtype.is_integer() {
+        return Ok(false);
+    }
+    let Some(array) = folded_array(fold, node.input[0]) else {
+        return Ok(false);
+    };
+    write_fold(fold, node, &[array], to_dtype, |values| Ok(values[0]))
 }
 
 // operands of equal length, or a single element broadcast against the rest
