@@ -3093,3 +3093,14 @@ fn onnx_lower_extra_cosh_node_example() {
         [1.543_080_6, 1.0, 1.543_080_6]
     );
 }
+
+// node test test_asinh_example: x = [-1, 0, 1] -> [-0.8813736, 0, 0.8813736]
+#[test]
+fn onnx_lower_extra_asinh_node_example() {
+    assert_activation_on!(
+        "Asinh",
+        Vec::new(),
+        [-1.0, 0.0, 1.0],
+        [-0.881_373_6, 0.0, 0.881_373_6]
+    );
+}
