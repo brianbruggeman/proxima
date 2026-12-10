@@ -83,7 +83,7 @@ fn pointwise_over(
     build_elementwise(program, body, operands)
 }
 
-fn pointwise_pair(
+pub(super) fn pointwise_pair(
     program: &mut Vec<Op>,
     body: ScalarOp,
     lhs: NodeId,

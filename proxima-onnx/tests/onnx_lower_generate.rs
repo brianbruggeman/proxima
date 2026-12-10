@@ -1,4 +1,4 @@
-//! `CumSum`, `ConstantOfShape`, `Range`, `Trilu`, `EyeLike` and `Size` lowered through [`proxima_onnx::lower::lower_graph`] and
+//! `CumSum`, `ConstantOfShape`, `Range`, `Trilu`, `EyeLike`, `Size` and `OneHot` lowered through [`proxima_onnx::lower::lower_graph`] and
 //! evaluated on the CPU backend. Expected values are the node tests'
 //! (`test_cumsum_*`, decoded from their .pb files) written as literals; every
 //! comparison goes through the shared `assert_close!`, which also asserts that
@@ -618,4 +618,134 @@ fn size_read_as_data_materializes_a_scalar() {
     )
     .expect("the element count reads as data");
     assert_close!("Size as data", actual, [7.0, 8.0], vec![2]);
+}
+
+macro_rules! one_hot_case {
+    ($name:ident, $indices_dims:expr, $indices:expr, $axis:expr, $shape:expr, $expected:expr) => {
+        #[test]
+        fn $name() {
+            let actual = run(
+                vec![node(
+                    "OneHot",
+                    &["indices", "depth", "values"],
+                    vec![int_attribute("axis", $axis)],
+                )],
+                vec![
+                    float_tensor("indices", &$indices_dims, &$indices),
+                    float_tensor("depth", &[], &[10.0]),
+                    float_tensor("values", &[2], &[1.0, 3.0]),
+                ],
+            )
+            .expect("the one-hot lowers");
+            assert_close!("OneHot", actual, $expected, $shape);
+        }
+    };
+}
+
+// the hit position of each row, off = 1 and on = 3 over a depth of ten
+fn hit_rows(hits: &[usize]) -> Vec<ConstantLiteral> {
+    hits.iter()
+        .flat_map(|&hit| (0..10).map(move |position| if position == hit { 3.0 } else { 1.0 }))
+        .collect()
+}
+
+one_hot_case!(
+    one_hot_negative_indices_wrap_by_depth,
+    [3],
+    [0.0, -7.0, -8.0],
+    1,
+    vec![3, 10],
+    hit_rows(&[0, 3, 2])
+);
+one_hot_case!(
+    one_hot_an_index_beyond_depth_is_all_off,
+    [1],
+    [12.0],
+    -1,
+    vec![1, 10],
+    [1.0; 10]
+);
+
+// `len` elements of off = 1, with on = 3 at each flat offset in `hits`
+fn with_hits(len: usize, hits: &[usize]) -> Vec<ConstantLiteral> {
+    (0..len)
+        .map(|offset| if hits.contains(&offset) { 3.0 } else { 1.0 })
+        .collect()
+}
+
+// test_onehot_with_axis: indices [[1, 9], [2, 4]]; flat offset (i * 10 + position) * 2 + j
+one_hot_case!(
+    one_hot_with_axis_one_matches_the_node_test,
+    [2, 2],
+    [1.0, 9.0, 2.0, 4.0],
+    1,
+    vec![2, 10, 2],
+    with_hits(40, &[2, 19, 24, 29])
+);
+// the same indices with the depth axis first: flat offset (position * 2 + i) * 2 + j
+one_hot_case!(
+    one_hot_axis_zero_puts_depth_first,
+    [2, 2],
+    [1.0, 9.0, 2.0, 4.0],
+    0,
+    vec![10, 2, 2],
+    with_hits(40, &[4, 10, 19, 37])
+);
+
+fn one_hot_graph(values: TensorProto<'static>) -> GraphProto<'static> {
+    GraphProto {
+        node: vec![node("OneHot", &["indices", "depth", "values"], vec![])],
+        name: "one_hot_dtype_graph",
+        initializer: vec![
+            float_tensor("indices", &[2], &[1.0, 3.0]),
+            integer_tensor("depth", &[], &[4]),
+            values,
+        ],
+        output: vec![ValueInfoProto {
+            name: "y",
+            ..ValueInfoProto::default()
+        }],
+        ..GraphProto::default()
+    }
+}
+
+fn one_hot_output_dtype(values: TensorProto<'static>) -> proxima_numeric::DType {
+    let lowered = lower_graph(&one_hot_graph(values)).expect("the one-hot lowers");
+    let output = lowered.graph_outputs[0].1;
+    lowered.program[output.0 as usize].dtype()
+}
+
+#[test]
+fn one_hot_with_int64_values_is_typed_like_its_values() {
+    let dtype = one_hot_output_dtype(integer_tensor("values", &[2], &[0, 1]));
+    assert!(dtype.is_integer(), "{dtype:?}");
+    assert!(!dtype.is_float(), "{dtype:?}");
+}
+
+#[test]
+#[should_panic(expected = "expected a real type")]
+fn one_hot_with_int64_values_is_not_real_valued() {
+    let dtype = one_hot_output_dtype(integer_tensor("values", &[2], &[0, 1]));
+    assert!(dtype.is_float(), "expected a real type, got {dtype:?}");
+}
+
+#[test]
+fn one_hot_with_real_values_is_real_valued() {
+    let dtype = one_hot_output_dtype(float_tensor("values", &[2], &[0.0, 1.0]));
+    assert!(dtype.is_float(), "{dtype:?}");
+}
+
+#[test]
+fn one_hot_with_int64_values_is_refused_by_the_untyped_evaluator_by_name() {
+    let lowered = lower_graph(&one_hot_graph(integer_tensor("values", &[2], &[0, 1])))
+        .expect("the one-hot lowers");
+    let output = lowered.graph_outputs[0].1;
+    let named: Vec<(&str, &[ConstantLiteral])> = lowered
+        .initializers
+        .iter()
+        .map(|(name, data)| (name.as_str(), data.as_slice()))
+        .collect();
+    let error = evaluate_named(&lowered.program, &[], &named, &[output])
+        .expect_err("the untyped evaluator must refuse an integer one-hot");
+    assert!(error.to_string().contains("evaluate_typed"), "{error}");
 }

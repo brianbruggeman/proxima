@@ -1,4 +1,4 @@
-//! Scans and generators: `CumSum`, `ConstantOfShape`, `Range`, `Trilu`, `EyeLike` and `Size`.
+//! Scans and generators: `CumSum`, `ConstantOfShape`, `Range`, `Trilu`, `EyeLike`, `Size` and `OneHot`.
 //!
 //! `CumSum` is a scan lowered as one [`Op::Reduce`] with [`Keep::Scan`], the
 //! form `proxima-tensor/src/op.rs` names "every prefix, preserving the reduced
@@ -25,7 +25,7 @@ use proxima_tensor::{
 
 use super::extra::{
     constant_literals, constant_operand, normalized_axis, pointwise, pointwise_constant,
-    positive_gate, reject,
+    pointwise_pair, positive_gate, reject,
 };
 use super::{
     FoldState, LowerError, Value, attr_int, bind_output, build_elementwise,
@@ -385,11 +385,19 @@ fn empty_range(program: &mut Vec<Op>, dtype: DType) -> NodeId {
     append(program, empty)
 }
 
-fn range_dtype(node: &NodeProto<'_>, fold: &FoldState) -> Result<DType, LowerError> {
-    let name = node.input.first().copied().unwrap_or_default();
+/// The element type [`FoldState::constant_dtypes`] recorded for input
+/// `index`, which the spec makes the output type (`Range`'s `start`,
+/// `OneHot`'s `values`); an input with none errors naming it.
+fn typing_input_dtype(
+    node: &NodeProto<'_>,
+    fold: &FoldState,
+    (index, label): (usize, &str),
+) -> Result<DType, LowerError> {
+    let name = node.input.get(index).copied().unwrap_or_default();
     fold.constant_dtypes.get(name).copied().ok_or_else(|| {
         let reason = alloc::format!(
-            "Range start (input 0) {name:?} has no recorded element type, so the output type is unknown"
+            "{} {label} (input {index}) {name:?} has no recorded element type, so the output type is unknown",
+            node.op_type
         );
         reject(node, reason)
     })
@@ -400,11 +408,12 @@ fn scaled_by_constant(
     dtype: DType,
     body: ScalarOp,
     (source, constant): (NodeId, ConstantLiteral),
+    rank: usize,
 ) -> NodeId {
     let scalar = constant_of(program, dtype, &[], constant);
     let operands = alloc::vec![
-        (source, IndexMap::Affine(identity_pattern(1))),
-        (scalar, IndexMap::Affine(scalar_broadcast_pattern(1))),
+        (source, IndexMap::Affine(identity_pattern(rank))),
+        (scalar, IndexMap::Affine(scalar_broadcast_pattern(rank))),
     ];
     build_elementwise_dtype(program, dtype, body, operands)
 }
@@ -419,8 +428,8 @@ fn range_node(
         return empty_range(program, dtype);
     }
     let position = iota(program, dtype, count);
-    let scaled = scaled_by_constant(program, dtype, ScalarOp::Multiply, (position, delta));
-    scaled_by_constant(program, dtype, ScalarOp::Add, (scaled, start))
+    let scaled = scaled_by_constant(program, dtype, ScalarOp::Multiply, (position, delta), 1);
+    scaled_by_constant(program, dtype, ScalarOp::Add, (scaled, start), 1)
 }
 
 /// `Range(start, limit, delta)`: all three are lower-time scalars
@@ -440,7 +449,7 @@ pub(super) fn lower_range(
     let limit = range_scalar(node, fold, 1, "limit")?;
     let delta = range_scalar(node, fold, 2, "delta")?;
     let count = range_length(node, start, limit, delta)?;
-    let dtype = range_dtype(node, fold)?;
+    let dtype = typing_input_dtype(node, fold, (0, "start"))?;
     let result = range_node(program, dtype, (start, delta), count);
     bind_output(values, node, 0, result, alloc::vec![count]);
     Ok(())
@@ -604,5 +613,105 @@ pub(super) fn lower_size(
         fold.constant_tensor_shapes
             .insert(String::from(*name), Vec::new());
     }
+    Ok(())
+}
+
+fn one_hot_values(
+    node: &NodeProto<'_>,
+    fold: &FoldState,
+) -> Result<(ConstantLiteral, ConstantLiteral), LowerError> {
+    match constant_literals(node, fold, 2)?.as_slice() {
+        &[off, on] => Ok((off, on)),
+        other => {
+            let reason = alloc::format!(
+                "OneHot values (input 2) holds {} elements, expected [off, on]",
+                other.len()
+            );
+            Err(reject(node, reason))
+        }
+    }
+}
+
+fn one_hot_depth(node: &NodeProto<'_>, fold: &FoldState) -> Result<u64, LowerError> {
+    constant_literals(node, fold, 1)?
+        .first()
+        .copied()
+        .filter(|depth| depth.is_finite() && *depth >= 1.0)
+        .map(|depth| depth as u64)
+        .ok_or_else(|| {
+            let reason = "OneHot depth (input 1) must be a lower-time scalar of at least 1";
+            reject(node, String::from(reason))
+        })
+}
+
+/// Negative indices count from the end: `index + depth` where `index < 0`.
+fn wrap_negative(program: &mut Vec<Op>, indices: NodeId, depth: u64, rank: usize) -> NodeId {
+    let negated = pointwise(program, ScalarOp::Negate, indices, rank);
+    let is_negative = positive_gate(program, negated, rank);
+    let depth = depth as ConstantLiteral;
+    let correction = pointwise_constant(program, ScalarOp::Multiply, is_negative, depth, rank);
+    pointwise_pair(program, ScalarOp::Add, indices, correction, rank)
+}
+
+/// `Equal(Iota(depth) on the inserted axis, wrapped)`, both read through
+/// projections of the output's iteration space that pick or skip that axis.
+fn one_hot_mask(
+    program: &mut Vec<Op>,
+    (dtype, out_dtype): (DType, DType),
+    wrapped: NodeId,
+    (depth, axis): (u64, usize),
+    rank: usize,
+) -> NodeId {
+    let width = rank as u16 + 1;
+    let position = iota(program, dtype, depth);
+    let picked = projection(width, &[axis as u16]);
+    let skipped: Vec<u16> = (0..width).filter(|&at| usize::from(at) != axis).collect();
+    let operands = alloc::vec![
+        (position, IndexMap::Affine(picked)),
+        (wrapped, IndexMap::Affine(projection(width, &skipped))),
+    ];
+    build_elementwise_dtype(program, out_dtype, ScalarOp::Equal, operands)
+}
+
+/// `off + (on - off) * mask`: the lower-time `values = [off, on]` applied to
+/// the hit mask, typed like `values`.
+fn one_hot_select(
+    program: &mut Vec<Op>,
+    dtype: DType,
+    mask: NodeId,
+    (off, on): (ConstantLiteral, ConstantLiteral),
+    rank: usize,
+) -> NodeId {
+    let scaled = scaled_by_constant(program, dtype, ScalarOp::Multiply, (mask, on - off), rank);
+    scaled_by_constant(program, dtype, ScalarOp::Add, (scaled, off), rank)
+}
+
+/// `OneHot(indices, depth, values; axis = -1)`: `depth` (input 1) and
+/// `values = [off, on]` (input 2) are lower-time ([`super::CONSTANT_SLOTS`]);
+/// the result is `off + (on - off) * Equal(Iota(depth) on the inserted axis,
+/// wrapped index)`, negative indices wrapped by `depth` and real-valued
+/// indices compared as they are. An index outside `[-depth, depth)` matches no
+/// position and yields `off`. The result is typed like `values` (the spec's
+/// output type), read from [`FoldState::constant_dtypes`]; a `values` with no
+/// recorded type errors naming it.
+pub(super) fn lower_one_hot(
+    program: &mut Vec<Op>,
+    values: &mut BTreeMap<String, Value>,
+    fold: &FoldState,
+    node: &NodeProto<'_>,
+) -> Result<(), LowerError> {
+    let indices = lookup(values, node, 0)?.clone();
+    let rank = indices.shape.len();
+    let axis = normalized_axis(node, attr_int(node, "axis").unwrap_or(-1), rank + 1)?;
+    let depth = one_hot_depth(node, fold)?;
+    let dtype = dtype_or_error(program, indices.node, node)?;
+    let out_dtype = typing_input_dtype(node, fold, (2, "values"))?;
+    let wrapped = wrap_negative(program, indices.node, depth, rank);
+    let mask = one_hot_mask(program, (dtype, out_dtype), wrapped, (depth, axis), rank);
+    let selected = one_hot_values(node, fold)?;
+    let result = one_hot_select(program, out_dtype, mask, selected, rank + 1);
+    let mut shape = indices.shape;
+    shape.insert(axis, depth);
+    bind_output(values, node, 0, result, shape);
     Ok(())
 }
