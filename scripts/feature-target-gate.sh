@@ -150,6 +150,19 @@ matrix=(
     "proxima-model-interop:@nostd:"
 )
 
+# the 2026-12-09 and 2026-12-10 IOGPUFamily kernel panics happened with 11 omega test processes live
+gpu_crates=(proxima-omega)
+gpu_test_threads="${FEATURE_GATE_GPU_TEST_THREADS:-1}"
+gpu_run_seconds="${FEATURE_GATE_GPU_RUN_SECONDS:-3600}"
+
+is_gpu_crate() {
+    local gpu
+    for gpu in "${gpu_crates[@]}"; do
+        [ "$gpu" = "$1" ] && return 0
+    done
+    return 1
+}
+
 # the package name of a top-level directory: the `name` in its manifest's
 # [package] section, or the directory name when it has no manifest; a crate's
 # directory need not match its name (omega/ holds proxima-omega).
@@ -414,8 +427,16 @@ while IFS=: read -r crate features tier_features; do
         label="$crate (default features)"
         args=(-p "$crate" --all-targets)
     fi
+    run_prefix=()
+    run_suffix=()
+    if [ "$features" = "@libtestrun" ] || [ "$features" = "@testrun" ]; then
+        if is_gpu_crate "$crate"; then
+            run_prefix=("$repo_root/scripts/guard-run.sh" "$gpu_run_seconds" --)
+            run_suffix=(-- --test-threads "$gpu_test_threads")
+        fi
+    fi
     printf '== %s ... ' "$label"
-    if output="$("${cargo_cmd[@]}" "${verb[@]}" "${args[@]}" ${format_args[@]+"${format_args[@]}"} 2>&1)"; then
+    if output="$(${run_prefix[@]+"${run_prefix[@]}"} "${cargo_cmd[@]}" "${verb[@]}" "${args[@]}" ${run_suffix[@]+"${run_suffix[@]}"} ${format_args[@]+"${format_args[@]}"} 2>&1)"; then
         errors="$(printf '%s\n' "$output" | grep -cE '^error' || true)"
         if [ "$errors" != 0 ]; then
             printf 'FAIL (%s errors)\n' "$errors"
@@ -454,7 +475,7 @@ case " $crates " in
                     test_args+=(--test "$fixture_test")
                 done
                 printf '== proxima-omega fixture tests --features %s ... ' "$fixture_features"
-                if output="$("${cargo_cmd[@]}" nextest run -p proxima-omega --features "$fixture_features" --no-fail-fast "${test_args[@]}" 2>&1)"; then
+                if output="$("$repo_root/scripts/guard-run.sh" "$gpu_run_seconds" -- "${cargo_cmd[@]}" nextest run -p proxima-omega --features "$fixture_features" --no-fail-fast --test-threads "$gpu_test_threads" "${test_args[@]}" 2>&1)"; then
                     run_count="$(printf '%s\n' "$output" | grep -oE '[0-9]+ tests run:' | grep -oE '[0-9]+' | tail -1 || true)"
                     if [ -z "$run_count" ] || [ "$run_count" = 0 ]; then
                         printf 'FAIL (0 tests run)\n'
