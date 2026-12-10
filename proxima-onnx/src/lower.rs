@@ -45,7 +45,9 @@ use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
-use proxima_numeric::{DType, NumericFormat, SignEncoding, Specials, decode_blocks};
+use proxima_numeric::{
+    DType, NumericFormat, SignEncoding, Specials, decode_blocks, float_layout_codec,
+};
 pub use proxima_tensor::Lowered;
 use proxima_tensor::op::ConstantLiteral;
 use proxima_tensor::{
@@ -5506,6 +5508,7 @@ fn lower_cast(
         .ok_or(LowerError::UnknownElementType { data_type: id })?;
     refuse_unsaturated(node, dtype)?;
     let input = saturate_float8(program, node, input, dtype)?;
+    let input = overflow_to_nan(program, node, input, dtype)?;
     retag_input(program, values, node, (&input, dtype))
 }
 
@@ -5536,6 +5539,40 @@ fn saturate_float8(
     let operand = (input.node, read.patterns[0].clone());
     let id = extra::clip_to_bounds(program, operand, (-bound, bound));
     Ok(read.output(id))
+}
+
+/// `saturate=0` to a float layout with no infinity (`NanOnly`,
+/// `FiniteNegZeroNan`): ONNX turns a magnitude the layout cannot round to
+/// `max_normal` into NaN, where the store would clamp. The bound is
+/// `max_normal` plus half the gap to the next code below it, the largest value
+/// that still rounds to `max_normal` under ties-to-even, read from the
+/// layout's own codec. Any other target passes through.
+fn overflow_to_nan(
+    program: &mut Vec<Op>,
+    node: &NodeProto<'_>,
+    input: Value,
+    dtype: DType,
+) -> Result<Value, LowerError> {
+    let DType::Layout(layout) = dtype else {
+        return Ok(input);
+    };
+    let no_infinity = matches!(
+        layout.specials,
+        Specials::NanOnly | Specials::FiniteNegZeroNan
+    );
+    let unsaturated = attr_int(node, "saturate") == Some(0);
+    if !(no_infinity && unsaturated && dtype.is_float())
+        || !dtype_or_error(program, input.node, node)?.is_float()
+    {
+        return Ok(input);
+    }
+    let read = physical_read(node, &[&input])?;
+    let largest = layout.max_normal();
+    let code = float_layout_codec::encode(largest, layout);
+    let below = float_layout_codec::decode(code.saturating_sub(1), layout);
+    let bound = largest + (largest - below) / 2.0;
+    let operand = (input.node, read.patterns[0].clone());
+    Ok(read.output(extra::nan_beyond(program, operand, bound)))
 }
 
 // the store of a saturating layout always clamps, and no node carries an overflow policy yet
@@ -5641,6 +5678,7 @@ fn lower_castlike(
     refuse_unsaturated(node, dtype)?;
     let input = lookup(values, node, 0)?.clone();
     let input = saturate_float8(program, node, input, dtype)?;
+    let input = overflow_to_nan(program, node, input, dtype)?;
     retag_input(program, values, node, (&input, dtype))
 }
 
@@ -14697,15 +14735,42 @@ mod tests {
     }
 
     #[test]
-    fn cast_to_float8_without_saturation_leaves_overflow_to_the_store() {
+    fn cast_to_float8_without_saturation_overflows_to_nan_without_an_infinity() {
         let out = cast_to_float8(17, Some(0));
-        let bound = ConstantLiteral::from(448u16);
-        assert_eq!(out[0], bound);
-        assert_eq!(out[1], -bound);
+        assert!(out[0].is_nan());
+        assert!(out[1].is_nan());
         assert_eq!(out[3], 1.5);
-        assert_ne!(
-            out[0], 1000.0,
-            "control: the store, not the input, produced the bound"
-        );
+        assert!(!out[3].is_nan(), "control");
+    }
+
+    #[test]
+    fn cast_to_float8_fnuz_without_saturation_overflows_to_nan() {
+        let e4m3 = cast_to_float8(18, Some(0));
+        let data = [1.0e6, -ConstantLiteral::INFINITY, NOT_A_NUMBER, 1.5];
+        let inputs = [("x", &[4][..], &data[..])];
+        let e5m2 = evaluate_attributed_node("Cast", &inputs, cast_attributes(20, Some(0)));
+        assert!(e4m3[0].is_nan());
+        assert!(e5m2[0].is_nan() && e5m2[1].is_nan());
+        assert_eq!(e5m2[3], 1.5);
+        assert!(!e5m2[3].is_nan(), "control");
+    }
+
+    #[test]
+    fn cast_to_float8_without_saturation_keeps_a_value_that_rounds_to_max_normal() {
+        let data = [464.0, 465.0, -464.0];
+        let inputs = [("x", &[3][..], &data[..])];
+        let out = evaluate_attributed_node("Cast", &inputs, cast_attributes(17, Some(0)));
+        assert_eq!(out[0], ConstantLiteral::from(448u16));
+        assert!(out[1].is_nan());
+        assert_eq!(out[2], -ConstantLiteral::from(448u16));
+        assert_ne!(out[0], 480.0, "control");
+    }
+
+    #[test]
+    fn cast_to_float8_e5m2_without_saturation_still_overflows_to_infinity() {
+        let out = cast_to_float8(19, Some(0));
+        assert_eq!(out[0], 1024.0);
+        assert_eq!(out[1], -ConstantLiteral::INFINITY);
+        assert_ne!(out[1], -ConstantLiteral::from(57344u16), "control");
     }
 }

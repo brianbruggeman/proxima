@@ -1165,6 +1165,40 @@ pub(super) fn clip_to_bounds(
     nan_propagating(program, ScalarOp::Minimum, operands)
 }
 
+/// `Select(|source| > bound, NaN, source)` over one already-read operand: a
+/// magnitude past `bound` becomes NaN and anything else, NaN included, passes.
+pub(super) fn nan_beyond(
+    program: &mut Vec<Op>,
+    (source, pattern): (NodeId, IndexPattern),
+    bound: ConstantLiteral,
+) -> NodeId {
+    let rank = pattern.iter_rank as usize;
+    let negated = build_elementwise(
+        program,
+        ScalarOp::Negate,
+        alloc::vec![(source, IndexMap::Affine(pattern.clone()))],
+    );
+    let magnitude = build_elementwise(
+        program,
+        ScalarOp::Maximum,
+        alloc::vec![
+            (source, IndexMap::Affine(pattern.clone())),
+            (negated, IndexMap::Affine(identity_pattern(rank))),
+        ],
+    );
+    let beyond = pointwise_constant(program, ScalarOp::Greater, magnitude, bound, rank);
+    let not_a_number = constant_scalar(program, ConstantLiteral::NAN);
+    let picks = alloc::vec![
+        (beyond, IndexMap::Affine(identity_pattern(rank))),
+        (
+            not_a_number,
+            IndexMap::Affine(scalar_broadcast_pattern(rank))
+        ),
+        (source, IndexMap::Affine(pattern)),
+    ];
+    build_elementwise(program, ScalarOp::Select, picks)
+}
+
 /// The axes a `Reduce*` node reduces, resolved once for the whole family:
 /// `axes` from the second input (opset 18) or the attribute (earlier),
 /// negatives wrapped, an empty set meaning every axis unless
