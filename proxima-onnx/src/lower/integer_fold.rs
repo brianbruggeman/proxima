@@ -23,6 +23,9 @@ type Elements = Vec<ConstantLiteral>;
 // None is a division by zero, which has no integer result
 type Combine = fn(i64, i64) -> Option<i64>;
 
+// a comparison reduces two integers to a 0 or 1 in their own element type
+type Compare = fn(i64, i64) -> bool;
+
 fn combine_for(op_type: &str) -> Option<Combine> {
     match op_type {
         "Add" => Some(|lhs, rhs| Some(lhs.wrapping_add(rhs))),
@@ -34,9 +37,18 @@ fn combine_for(op_type: &str) -> Option<Combine> {
     }
 }
 
+fn compare_for(op_type: &str) -> Option<Compare> {
+    match op_type {
+        "Equal" => Some(|lhs, rhs| lhs == rhs),
+        "Less" => Some(|lhs, rhs| lhs < rhs),
+        "Greater" => Some(|lhs, rhs| lhs > rhs),
+        _ => None,
+    }
+}
+
 /// Whether [`fold_integer_elementwise`] has a fold for `op_type`.
 pub(super) fn folds(op_type: &str) -> bool {
-    combine_for(op_type).is_some()
+    combine_for(op_type).is_some() || compare_for(op_type).is_some()
 }
 
 // fmod=0 carries the divisor's sign, like Python's `%`, not rem_euclid's
@@ -51,28 +63,52 @@ fn remainder_of_divisor_sign(dividend: i64, divisor: i64) -> Option<i64> {
     })
 }
 
-/// Folds `node` when its op has an integer fold and every operand is a
-/// lower-time constant of one integer element type. Returns whether it
-/// folded; a node that does not fold is left for the live lowering.
+/// Folds `node` when its op has a fold and every operand is a lower-time
+/// constant of the right element type. Returns whether it folded; a node
+/// that does not fold is left for the live lowering.
 pub(super) fn fold_integer_elementwise(
     fold: &mut FoldState,
     node: &NodeProto<'_>,
 ) -> Result<bool, LowerError> {
-    let Some(combine) = combine_for(node.op_type) else {
-        return Ok(false);
-    };
-    // fmod=1 keeps the dividend's sign, the default carries the divisor's
-    let combine = match (node.op_type, attr_int(node, "fmod")) {
-        ("Mod", Some(1)) => i64::checked_rem,
-        _ => combine,
-    };
-    let Some((dtype, arrays)) = integer_operands(fold, node) else {
-        return Ok(false);
-    };
+    if let Some(combine) = combine_for(node.op_type) {
+        // fmod=1 keeps the dividend's sign, the default carries the divisor's
+        let combine = match (node.op_type, attr_int(node, "fmod")) {
+            ("Mod", Some(1)) => i64::checked_rem,
+            _ => combine,
+        };
+        let Some((dtype, arrays)) = integer_operands(fold, node) else {
+            return Ok(false);
+        };
+        return write_fold(fold, node, &arrays, dtype, move |values| {
+            combine(values[0], values[1]).ok_or(Unfoldable::Undefined)
+        });
+    }
+    if let Some(compare) = compare_for(node.op_type) {
+        let Some((dtype, arrays)) = integer_operands(fold, node) else {
+            return Ok(false);
+        };
+        return write_fold(fold, node, &arrays, dtype, move |values| {
+            Ok(i64::from(compare(values[0], values[1])))
+        });
+    }
+    Ok(false)
+}
+
+// write a folded output back to the fold state under its element dtype
+fn write_fold<F>(
+    fold: &mut FoldState,
+    node: &NodeProto<'_>,
+    arrays: &[Elements],
+    dtype: DType,
+    fold_at: F,
+) -> Result<bool, LowerError>
+where
+    F: Fn(&[i64]) -> Result<i64, Unfoldable>,
+{
     let Some(output) = node.output.first() else {
         return Ok(false);
     };
-    let folded = match combine_arrays(&arrays, combine) {
+    let folded = match fold_positions(arrays, fold_at) {
         Ok(folded) => folded,
         Err(Unfoldable::Inexact) => return Ok(false),
         Err(Unfoldable::Undefined) => {
@@ -112,20 +148,22 @@ fn integer_operands(fold: &FoldState, node: &NodeProto<'_>) -> Option<(DType, Ve
 }
 
 // operands of equal length, or a single element broadcast against the rest
-fn combine_arrays(arrays: &[Elements], combine: Combine) -> Result<Elements, Unfoldable> {
+fn fold_positions<F>(arrays: &[Elements], fold_at: F) -> Result<Elements, Unfoldable>
+where
+    F: Fn(&[i64]) -> Result<i64, Unfoldable>,
+{
     let length = arrays.iter().map(Vec::len).max().unwrap_or(0);
     let fits = |array: &Elements| array.len() == length || array.len() == 1;
     if length == 0 || !arrays.iter().all(fits) {
         return Err(Unfoldable::Undefined);
     }
-    let at = |array: &Elements, index: usize| exact_integer(array[index % array.len()]);
     (0..length)
         .map(|index| {
-            let first = at(&arrays[0], index)?;
-            let folded = arrays[1..].iter().try_fold(first, |acc, array| {
-                combine(acc, at(array, index)?).ok_or(Unfoldable::Undefined)
-            })?;
-            literal_of(folded)
+            let values: Vec<i64> = arrays
+                .iter()
+                .map(|array| exact_integer(array[index % array.len()]))
+                .collect::<Result<_, _>>()?;
+            literal_of(fold_at(&values)?)
         })
         .collect()
 }

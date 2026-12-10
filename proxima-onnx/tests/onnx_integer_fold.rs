@@ -183,6 +183,41 @@ fn mod_by_zero_is_a_lowering_error_not_a_fold() {
 }
 
 #[test]
+fn equal_folds_matching_shape_extents_to_one_and_mismatch_to_zero() -> TestResult {
+    let folded = fold_of("Equal", [("lhs", &[3, 4, 5]), ("rhs", &[3, 7, 5])])?;
+
+    assert_eq!(folded, [1.0, 0.0, 1.0]);
+    assert_ne!(
+        folded,
+        [0.0, 1.0, 0.0],
+        "control: an inverted expectation differs"
+    );
+    Ok(())
+}
+
+#[test]
+fn less_folds_a_shape_extent_comparison_elementwise() -> TestResult {
+    let folded = fold_of("Less", [("lhs", &[1, 5, 3]), ("rhs", &[4, 5, 2])])?;
+
+    assert_eq!(folded, [1.0, 0.0, 0.0]);
+    assert_ne!(
+        folded,
+        [0.0, 1.0, 1.0],
+        "control: an altered expectation differs"
+    );
+    Ok(())
+}
+
+#[test]
+fn greater_folds_to_the_strict_comparison_not_equality() -> TestResult {
+    let folded = fold_of("Greater", [("lhs", &[1, 5, 3]), ("rhs", &[4, 5, 2])])?;
+
+    assert_eq!(folded, [0.0, 0.0, 1.0]);
+    assert_ne!(folded, [0.0, 1.0, 1.0], "control: equal is not greater");
+    Ok(())
+}
+
+#[test]
 fn max_folds_elementwise_to_the_larger_extent_per_axis() -> TestResult {
     let folded = fold_of("Max", [("target", &[3, 6, 2]), ("shape", &[5, 4, 2])])?;
 
