@@ -60,7 +60,10 @@ fn logic_for(op_type: &str) -> Option<(usize, Logic)> {
 
 /// Whether [`fold_integer_elementwise`] has a fold for `op_type`.
 pub(super) fn folds(op_type: &str) -> bool {
-    combine_for(op_type).is_some() || compare_for(op_type).is_some() || logic_for(op_type).is_some()
+    combine_for(op_type).is_some()
+        || compare_for(op_type).is_some()
+        || logic_for(op_type).is_some()
+        || op_type == "Where"
 }
 
 // fmod=0 carries the divisor's sign, like Python's `%`, not rem_euclid's
@@ -108,6 +111,14 @@ pub(super) fn fold_integer_elementwise(
             return Ok(false);
         };
         return write_fold(fold, node, &arrays, dtype, move |values| Ok(logic(values)));
+    }
+    if node.op_type == "Where" {
+        let Some((dtype, arrays)) = where_operands(fold, node) else {
+            return Ok(false);
+        };
+        return write_fold(fold, node, &arrays, dtype, |values| {
+            Ok(if values[0] != 0 { values[1] } else { values[2] })
+        });
     }
     Ok(false)
 }
@@ -192,6 +203,30 @@ fn zero_one_operands(
         return None;
     }
     Some((dtype, arrays))
+}
+
+// an integer 0/1 condition and two same-typed branches, all folded
+fn where_operands(fold: &FoldState, node: &NodeProto<'_>) -> Option<(DType, [Elements; 3])> {
+    if node.input.len() != 3 {
+        return None;
+    }
+    let branch = *fold.constant_dtypes.get(node.input[1])?;
+    if !branch.is_integer() || fold.constant_dtypes.get(node.input[2])? != &branch {
+        return None;
+    }
+    let condition = fold.constant_dtypes.get(node.input[0])?;
+    if !condition.is_integer() {
+        return None;
+    }
+    let arrays = [
+        folded_array(fold, node.input[0])?,
+        folded_array(fold, node.input[1])?,
+        folded_array(fold, node.input[2])?,
+    ];
+    if arrays[0].iter().any(|&value| value != 0.0 && value != 1.0) {
+        return None;
+    }
+    Some((branch, arrays))
 }
 
 // operands of equal length, or a single element broadcast against the rest

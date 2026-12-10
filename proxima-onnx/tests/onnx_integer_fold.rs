@@ -327,6 +327,62 @@ fn a_comparison_result_feeds_logic_as_zero_one() -> TestResult {
 }
 
 #[test]
+fn where_selects_x_or_y_per_element_by_a_zero_one_condition() -> TestResult {
+    let folded = fold_ints(
+        "Where",
+        &[("cond", &[1, 0, 1]), ("x", &[5, 6, 7]), ("z", &[8, 9, 10])],
+    )?;
+
+    assert_eq!(folded, [5.0, 9.0, 7.0]);
+    assert_ne!(folded, [8.0, 6.0, 10.0], "control: the branches swapped");
+    Ok(())
+}
+
+#[test]
+fn comparison_logic_and_where_fold_one_attention_gqa_shape_chain() -> TestResult {
+    // heads != kv_heads and heads % kv_heads == 0 pick heads / kv_heads, else 1
+    let nodes = vec![
+        chain_node("Equal", &["heads", "kv_heads"], "same", vec![]),
+        chain_node("Not", &["same"], "gqa1", vec![]),
+        chain_node("Div", &["heads", "kv_heads"], "divided", vec![]),
+        chain_node("Mod", &["heads", "kv_heads"], "remainder", vec![]),
+        chain_node("Equal", &["remainder", "zero"], "gqa2", vec![]),
+        chain_node("And", &["gqa1", "gqa2"], "gqa", vec![]),
+        chain_node("Where", &["gqa", "divided", "one"], "interleave", vec![]),
+    ];
+    let graph = GraphProto {
+        node: nodes,
+        name: "attention_gqa_shape",
+        initializer: vec![
+            int64_tensor("heads", &[4]),
+            int64_tensor("kv_heads", &[2]),
+            int64_tensor("zero", &[0]),
+            int64_tensor("one", &[1]),
+        ],
+        output: vec![ValueInfoProto {
+            name: "interleave",
+            ..ValueInfoProto::default()
+        }],
+        ..GraphProto::default()
+    };
+
+    let lowered = lower_graph(&graph)?;
+
+    let found = lowered
+        .initializers
+        .iter()
+        .find(|(name, _)| name == "interleave");
+    let (_, data) = found.ok_or("the GQA shape chain did not fold")?;
+    assert_eq!(data, &[2.0]);
+    assert_ne!(
+        data,
+        &[1.0],
+        "control: evenly dividing heads pick the quotient, not one"
+    );
+    Ok(())
+}
+
+#[test]
 fn max_folds_elementwise_to_the_larger_extent_per_axis() -> TestResult {
     let folded = fold_of("Max", [("target", &[3, 6, 2]), ("shape", &[5, 4, 2])])?;
 
