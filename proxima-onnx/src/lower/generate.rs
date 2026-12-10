@@ -1,4 +1,4 @@
-//! Scans and generators: `CumSum`, `ConstantOfShape`, `Range` and `Trilu`.
+//! Scans and generators: `CumSum`, `ConstantOfShape`, `Range`, `Trilu` and `EyeLike`.
 //!
 //! `CumSum` is a scan lowered as one [`Op::Reduce`] with [`Keep::Scan`], the
 //! form `proxima-tensor/src/op.rs` names "every prefix, preserving the reduced
@@ -536,5 +536,53 @@ pub(super) fn lower_trilu(
     let mask = band_mask(program, dtype, matrix, trilu_k(node, fold)?, upper);
     let result = mask_select(program, mask, &input);
     bind_output(values, node, 0, result, input.shape);
+    Ok(())
+}
+
+fn eye_like_input(
+    values: &BTreeMap<String, Value>,
+    node: &NodeProto<'_>,
+) -> Result<Value, LowerError> {
+    let input = lookup(values, node, 0)?.clone();
+    if input.shape.len() != 2 || input.view.is_some() {
+        let reason = String::from("EyeLike needs a rank-2 input without a virtual axis view");
+        return Err(reject(node, reason));
+    }
+    Ok(input)
+}
+
+/// The output type: the `dtype` attribute when present, else the input's own.
+fn eye_like_dtype(
+    program: &[Op],
+    node: &NodeProto<'_>,
+    input: &Value,
+) -> Result<DType, LowerError> {
+    match attr_int(node, "dtype") {
+        Some(data_type) => require_real(node, data_type as i32, "dtype"),
+        None => dtype_or_error(program, input.node, node),
+    }
+}
+
+/// `EyeLike(x; k = 0, dtype)`: 1 where `column == row + k` over `x`'s
+/// rank-2 shape, else 0 -- `Equal` of two [`Op::Iota`] axes, the row shifted by
+/// `k`. Only `x`'s shape is read. A `dtype` attribute that is not real-valued
+/// waits for PROXIMAONNX-5 and errors naming it.
+pub(super) fn lower_eye_like(
+    program: &mut Vec<Op>,
+    values: &mut BTreeMap<String, Value>,
+    node: &NodeProto<'_>,
+) -> Result<(), LowerError> {
+    let input = eye_like_input(values, node)?;
+    let dtype = eye_like_dtype(program, node, &input)?;
+    let shift = attr_int(node, "k").unwrap_or(0) as ConstantLiteral;
+    let row = iota(program, dtype, input.shape[0]);
+    let column = iota(program, dtype, input.shape[1]);
+    let shifted = pointwise_constant(program, ScalarOp::Add, row, shift, 1);
+    let operands = alloc::vec![
+        (column, IndexMap::Affine(projection(2, &[1]))),
+        (shifted, IndexMap::Affine(projection(2, &[0]))),
+    ];
+    let diagonal = build_elementwise(program, ScalarOp::Equal, operands);
+    bind_output(values, node, 0, diagonal, input.shape);
     Ok(())
 }

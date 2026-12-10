@@ -1,4 +1,4 @@
-//! `CumSum`, `ConstantOfShape`, `Range` and `Trilu` lowered through [`proxima_onnx::lower::lower_graph`] and
+//! `CumSum`, `ConstantOfShape`, `Range`, `Trilu` and `EyeLike` lowered through [`proxima_onnx::lower::lower_graph`] and
 //! evaluated on the CPU backend. Expected values are the node tests'
 //! (`test_cumsum_*`, decoded from their .pb files) written as literals; every
 //! comparison goes through the shared `assert_close!`, which also asserts that
@@ -522,3 +522,61 @@ trilu_case!(
     vec![],
     [1.0, 2.0, 0.0, 4.0, 5.0, 6.0, 0.0, 8.0]
 );
+
+fn eye_like(
+    attribute: Vec<AttributeProto<'static>>,
+    dims: &[i64],
+) -> Result<(Vec<ConstantLiteral>, Vec<u64>), LowerError> {
+    let count = dims.iter().product::<i64>() as usize;
+    run(
+        vec![node("EyeLike", &["x"], attribute)],
+        vec![float_tensor("x", dims, &vec![0.0; count])],
+    )
+}
+
+macro_rules! eye_like_case {
+    ($name:ident, $attributes:expr, $expected:expr) => {
+        #[test]
+        fn $name() {
+            let actual = eye_like($attributes, &[4, 5]).expect("the identity lowers");
+            assert_close!("EyeLike", actual, $expected, vec![4, 5]);
+        }
+    };
+}
+
+eye_like_case!(
+    eye_like_main_diagonal,
+    vec![],
+    [
+        1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+        1.0, 0.0
+    ]
+);
+eye_like_case!(
+    eye_like_populate_off_main_diagonal,
+    vec![int_attribute("k", 1), int_attribute("dtype", 1)],
+    [
+        0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0,
+        0.0, 1.0
+    ]
+);
+eye_like_case!(
+    eye_like_negative_k,
+    vec![int_attribute("k", -2)],
+    [
+        0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0,
+        0.0, 0.0
+    ]
+);
+eye_like_case!(
+    eye_like_k_beyond_the_extent_is_all_zero,
+    vec![int_attribute("k", 9)],
+    [0.0; 20]
+);
+
+#[test]
+fn eye_like_with_an_integer_dtype_names_proximaonnx_5() {
+    let error = eye_like(vec![int_attribute("dtype", 7)], &[2, 2])
+        .expect_err("an integer dtype waits for ticket 5");
+    assert!(error.to_string().contains("PROXIMAONNX-5"), "{error}");
+}
