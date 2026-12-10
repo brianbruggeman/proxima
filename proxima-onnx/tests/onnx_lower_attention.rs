@@ -11,6 +11,7 @@
 
 use proxima_onnx::lower::lower_graph;
 use proxima_onnx::messages::{AttributeProto, GraphProto, NodeProto, TensorProto, ValueInfoProto};
+use proxima_onnx::{decode_numeric_tensor, decode_tensor};
 use proxima_tensor::cpu::evaluate_named;
 use proxima_tensor::op::ConstantLiteral;
 
@@ -350,4 +351,153 @@ fn softmax_precision_with_an_unmapped_id_refuses_naming_the_id() {
     assert!(message.contains("999"), "{message}");
     assert!(!message.contains("PROXIMAONNX-98"), "{message}");
     assert!(!message.contains("998"), "{message}");
+}
+
+macro_rules! node_values {
+    ($name:literal, $file:literal) => {{
+        let bytes: &[u8] =
+            include_bytes!(concat!("fixtures/node_tensors/", $name, ".", $file, ".pb"));
+        let tensor = decode_tensor(bytes).expect("fixture is a TensorProto");
+        let values = decode_numeric_tensor(&tensor).expect("fixture decodes");
+        (tensor.dims.clone(), values)
+    }};
+}
+
+macro_rules! node_case {
+    ($name:literal) => {{
+        (
+            node_values!($name, "input_0"),
+            node_values!($name, "input_1"),
+            node_values!($name, "input_2"),
+            node_values!($name, "output_0"),
+        )
+    }};
+}
+
+type Fixture = (Vec<i64>, Vec<ConstantLiteral>);
+
+fn run_rank3(
+    (q, k, v): (&Fixture, &Fixture, &Fixture),
+    heads: (i64, i64),
+) -> (Vec<ConstantLiteral>, Vec<u64>) {
+    run(
+        float_tensor("Q", &q.0, &q.1),
+        float_tensor("K", &k.0, &k.1),
+        float_tensor("V", &v.0, &v.1),
+        None,
+        vec![
+            int_attribute("q_num_heads", heads.0),
+            int_attribute("kv_num_heads", heads.1),
+        ],
+    )
+}
+
+fn node_dims(fixture: &Fixture) -> Vec<u64> {
+    fixture.0.iter().map(|&dim| dim as u64).collect()
+}
+
+#[test]
+fn rank3_self_attention_matches_the_node_suite_output() {
+    let (q, k, v, expected) = node_case!("test_attention_3d");
+    let out = run_rank3((&q, &k, &v), (3, 3));
+    assert_close!("attention 3d", out, expected.1, node_dims(&expected));
+}
+
+#[test]
+fn rank3_grouped_query_attention_matches_the_node_suite_output() {
+    let (q, k, v, expected) = node_case!("test_attention_3d_gqa");
+    let out = run_rank3((&q, &k, &v), (9, 3));
+    assert_close!("attention 3d gqa", out, expected.1, node_dims(&expected));
+}
+
+#[test]
+fn rank3_value_head_size_may_differ_from_the_query_head_size() {
+    let (q, k, v, expected) = node_case!("test_attention_3d_diff_heads_sizes");
+    let out = run_rank3((&q, &k, &v), (3, 3));
+    assert_close!(
+        "attention 3d diff heads",
+        out,
+        expected.1,
+        node_dims(&expected)
+    );
+}
+
+fn refusal_with(attribute: Vec<AttributeProto<'static>>) -> String {
+    let node = NodeProto {
+        input: vec!["Q", "K", "V"],
+        output: vec!["Y"],
+        op_type: "Attention",
+        name: "attention",
+        attribute,
+        ..NodeProto::default()
+    };
+    let graph = GraphProto {
+        node: vec![node],
+        name: "attention_graph",
+        initializer: vec![
+            float_tensor("Q", &[1, 2, 4], &[0.5; 8]),
+            float_tensor("K", &[1, 2, 4], &[0.25; 8]),
+            float_tensor("V", &[1, 2, 4], &[1.0; 8]),
+        ],
+        output: vec![ValueInfoProto {
+            name: "Y",
+            ..ValueInfoProto::default()
+        }],
+        ..GraphProto::default()
+    };
+    lower_graph(&graph)
+        .expect_err("the node refuses")
+        .to_string()
+}
+
+#[test]
+fn rank3_without_q_num_heads_refuses_naming_the_attribute() {
+    let message = refusal_with(vec![int_attribute("kv_num_heads", 2)]);
+    assert!(message.contains("q_num_heads"), "{message}");
+    assert!(!message.contains("kv_num_heads"), "{message}");
+}
+
+#[test]
+fn rank3_without_kv_num_heads_refuses_naming_the_attribute() {
+    let message = refusal_with(vec![int_attribute("q_num_heads", 2)]);
+    assert!(message.contains("kv_num_heads"), "{message}");
+}
+
+#[test]
+fn rank3_hidden_size_not_divisible_by_the_head_count_refuses_naming_the_operand() {
+    let message = refusal_with(vec![
+        int_attribute("q_num_heads", 3),
+        int_attribute("kv_num_heads", 2),
+    ]);
+    assert!(message.contains("Q hidden size 4"), "{message}");
+    assert!(message.contains("head count 3"), "{message}");
+}
+
+#[test]
+fn mixed_rank_inputs_refuse_naming_each_rank() {
+    let node = NodeProto {
+        input: vec!["Q", "K", "V"],
+        output: vec!["Y"],
+        op_type: "Attention",
+        name: "attention",
+        ..NodeProto::default()
+    };
+    let graph = GraphProto {
+        node: vec![node],
+        name: "attention_graph",
+        initializer: vec![
+            float_tensor("Q", &[1, 2, 4], &[0.5; 8]),
+            float_tensor("K", &[1, 1, 2, 4], &[0.25; 8]),
+            float_tensor("V", &[1, 1, 2, 4], &[1.0; 8]),
+        ],
+        output: vec![ValueInfoProto {
+            name: "Y",
+            ..ValueInfoProto::default()
+        }],
+        ..GraphProto::default()
+    };
+    let message = lower_graph(&graph)
+        .expect_err("mixed ranks refuse")
+        .to_string();
+    assert!(message.contains("3,4,4"), "{message}");
 }

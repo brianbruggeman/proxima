@@ -18,6 +18,7 @@ use proxima_tensor::{
 };
 
 use super::extra::{bind_value, reject};
+use super::movement::reshape_axis_runs;
 use super::{
     ContractGroups, FoldState, LowerError, Value, attr_float, attr_int, attribute_dtype,
     broadcast_shapes, build_elementwise_dtype, build_reduce, contract_batches, contract_side,
@@ -51,24 +52,128 @@ pub(super) fn lower_attention(
     let q = lookup_materialized(program, values, node, 0)?;
     let k = lookup_materialized(program, values, node, 1)?;
     let v = lookup_materialized(program, values, node, 2)?;
+    let heads = head_counts(node, [&q, &k, &v])?;
+    let Some((q_heads, kv_heads)) = heads else {
+        let output = attend(program, values, fold, node, [q, k, v])?;
+        bind_value(values, node, output);
+        return Ok(());
+    };
+    let q = split_heads(program, node, ("Q", &q), q_heads)?;
+    let k = split_heads(program, node, ("K", &k), kv_heads)?;
+    let v = split_heads(program, node, ("V", &v), kv_heads)?;
+    let output = attend(program, values, fold, node, [q, k, v])?;
+    let output = merge_heads(program, node, &output)?;
+    bind_value(values, node, output);
+    Ok(())
+}
+
+/// The rank-4 attention math over `[batch, heads, seq, head_size]` operands.
+fn attend(
+    program: &mut Vec<Op>,
+    values: &BTreeMap<String, Value>,
+    fold: &FoldState,
+    node: &NodeProto<'_>,
+    [q, k, v]: [Value; 3],
+) -> Result<Value, LowerError> {
     let shape = attention_shape(node, &q, &k, &v)?;
     let dtype = dtype_or_error(program, q.node, node)?;
     refuse_precision(node, dtype)?;
     let scores = score_contraction(program, node, dtype, &q, &k, &shape)?;
     let scale = score_scale(program, node, dtype, shape.head_size);
     let scaled = scale_scores(program, dtype, &scores, scale);
-    let capped = apply_softcap(
-        program,
-        dtype,
-        &scaled,
-        attr_float(node, "softcap").unwrap_or(0.0),
-    )?;
+    let softcap = attr_float(node, "softcap").unwrap_or(0.0);
+    let capped = apply_softcap(program, dtype, &scaled, softcap)?;
     let masked = apply_causal(program, node, dtype, &capped, &shape)?;
     let masked = apply_mask(program, node, values, fold, dtype, masked)?;
     let probabilities = softmax_last(program, dtype, &masked)?;
-    let output = value_mix(program, node, dtype, &probabilities, &v, &shape)?;
-    bind_value(values, node, output);
-    Ok(())
+    value_mix(program, node, dtype, &probabilities, &v, &shape)
+}
+
+/// `Some((q_num_heads, kv_num_heads))` when Q, K and V are all rank 3, `None`
+/// when all are rank 4; a mixed rank refuses, because the operator defines
+/// the 3-D form only for all three inputs.
+fn head_counts(
+    node: &NodeProto<'_>,
+    [q, k, v]: [&Value; 3],
+) -> Result<Option<(u64, u64)>, LowerError> {
+    let ranks = [q.shape.len(), k.shape.len(), v.shape.len()];
+    if ranks.iter().all(|&rank| rank != 3) {
+        return Ok(None);
+    }
+    if ranks.iter().any(|&rank| rank != 3) {
+        return Err(reject(
+            node,
+            format!(
+                "Attention requires Q, K and V of one rank (all 3 or all 4), got {},{},{}",
+                ranks[0], ranks[1], ranks[2]
+            ),
+        ));
+    }
+    Ok(Some((
+        required_heads(node, "q_num_heads")?,
+        required_heads(node, "kv_num_heads")?,
+    )))
+}
+
+fn required_heads(node: &NodeProto<'_>, name: &str) -> Result<u64, LowerError> {
+    match attr_int(node, name) {
+        Some(count) if count > 0 => Ok(count as u64),
+        _ => Err(reject(
+            node,
+            format!("Attention with rank-3 Q, K and V requires a positive {name} attribute"),
+        )),
+    }
+}
+
+/// `[batch, seq, heads * head_size]` to `[batch, heads, seq, head_size]`: the
+/// Reshape run split ([`reshape_axis_runs`]) then [`transpose_value`].
+fn split_heads(
+    program: &mut Vec<Op>,
+    node: &NodeProto<'_>,
+    (operand, input): (&str, &Value),
+    heads: u64,
+) -> Result<Value, LowerError> {
+    let hidden = input.shape[2];
+    if !hidden.is_multiple_of(heads) {
+        return Err(reject(
+            node,
+            format!(
+                "Attention {operand} hidden size {hidden} is not divisible by its head count {heads}"
+            ),
+        ));
+    }
+    let split = [input.shape[0], input.shape[1], heads, hidden / heads];
+    let reshaped = reshape_axis_runs(program, node, input, &split)?;
+    transpose_value(program, node, &reshaped, &[0, 2, 1, 3])
+}
+
+/// The attention output back to `[batch, seq, heads * v_head_size]`: the
+/// sequence axis moves ahead of the head axes, then every head axis merges.
+/// A grouped output is read at its real `[batch, kv_heads, group, seq, size]`
+/// shape, so the group and kv-head axes merge in the same run.
+fn merge_heads(
+    program: &mut Vec<Op>,
+    node: &NodeProto<'_>,
+    output: &Value,
+) -> Result<Value, LowerError> {
+    let real = output
+        .flatten_source
+        .as_ref()
+        .map_or(&output.shape, |(shape, _)| shape);
+    let rank = real.len() as u16;
+    let perm: Vec<u16> = [0, rank - 2]
+        .into_iter()
+        .chain(1..rank - 2)
+        .chain([rank - 1])
+        .collect();
+    let real_value = plain_value(output.node, real.clone());
+    let moved = transpose_value(program, node, &real_value, &perm)?;
+    let merged = [
+        output.shape[0],
+        output.shape[2],
+        output.shape[1] * output.shape[3],
+    ];
+    reshape_axis_runs(program, node, &moved, &merged)
 }
 
 fn refuse_piece_two(node: &NodeProto<'_>) -> Result<(), LowerError> {
