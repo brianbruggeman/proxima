@@ -786,6 +786,7 @@ pub const SUPPORTED_OPS: &[&str] = &[
     "IsInf",
     "Sign",
     "Split",
+    "Tile",
 ];
 
 fn lower_node(
@@ -899,6 +900,7 @@ fn lower_node(
         "IsInf" => extra::lower_isinf(program, values, node),
         "Sign" => extra::lower_sign(program, values, node),
         "Split" => movement::lower_split(program, values, fold, node),
+        "Tile" => movement::lower_tile(program, values, fold, node),
         other => Err(LowerError::UnsupportedOp {
             name: node.name.to_string(),
             op_type: other.to_string(),
@@ -5531,11 +5533,6 @@ fn slice_axis_range(
     start: u64,
     length: u64,
 ) -> Value {
-    let rank = value.shape.len();
-    let rank_u16 = rank as u16;
-    let mut out_shape = value.shape.clone();
-    out_shape[axis] = length;
-
     let position = append(
         program,
         Op::Iota {
@@ -5558,25 +5555,63 @@ fn slice_axis_range(
         ScalarOp::Identity,
         alloc::vec![(shifted, IndexMap::Affine(identity_pattern(1)))],
     );
+    gather_along(program, value, axis, index, length)
+}
 
-    let index_map_pattern = projection(rank_u16, &[axis as u16]);
-    let base = concat_base_pattern(rank_u16, rank, axis);
-    let gathered_map = IndexMap::Computed {
+/// Reads `value` along `axis` at the positions the INT32 vector `index` names
+/// (`length` of them, one per output position): an [`IndexMap::Computed`]
+/// gather, the tail [`slice_axis_range`] and the movement ops share. Not
+/// [`gather_axis`], which resolves a `Gather` node's own `axis` attribute.
+fn gather_along(
+    program: &mut Vec<Op>,
+    value: &Value,
+    axis: usize,
+    index: NodeId,
+    length: u64,
+) -> Value {
+    let (rank, axes) = (value.shape.len(), [axis as u16]);
+    let id = computed_read(program, value.node, (rank, axis), index, (&axes, 1));
+    let mut shape = value.shape.clone();
+    shape[axis] = length;
+    Value {
+        node: id,
+        shape,
+        view: None,
+        flatten_source: None,
+    }
+}
+
+/// One [`IndexMap::Computed`] read of `source` (rank, axis): the INT32 tensor
+/// `index` is read at the iteration axes `index_axes` and names the source
+/// position along `axis`; `width` output axes replace `axis` (1 keeps the
+/// rank, 0 drops the axis, the index rank widens it) and every other axis
+/// reads in place ([`read_base`]).
+fn computed_read(
+    program: &mut Vec<Op>,
+    source: NodeId,
+    (rank, axis): (usize, usize),
+    index: NodeId,
+    (index_axes, width): (&[u16], usize),
+) -> NodeId {
+    let base = read_base(rank, axis, width);
+    let read = IndexMap::Computed {
         indices: index,
-        index_map: index_map_pattern,
+        index_map: projection(base.iter_rank, index_axes),
         base,
         gathered_dim: axis as u16,
     };
-    let id = build_elementwise(
-        program,
-        ScalarOp::Identity,
-        alloc::vec![(value.node, gathered_map)],
-    );
-    Value {
-        node: id,
-        shape: out_shape,
-        view: None,
-        flatten_source: None,
+    build_elementwise(program, ScalarOp::Identity, alloc::vec![(source, read)])
+}
+
+fn read_base(rank: usize, axis: usize, width: usize) -> IndexPattern {
+    let axes = (0..rank).map(|source_axis| match source_axis.cmp(&axis) {
+        core::cmp::Ordering::Less => single_term_axis(source_axis as u16),
+        core::cmp::Ordering::Equal => AxisIndex::default(),
+        core::cmp::Ordering::Greater => single_term_axis((source_axis - 1 + width) as u16),
+    });
+    IndexPattern {
+        iter_rank: (rank - 1 + width) as u16,
+        axes: axes.collect(),
     }
 }
 

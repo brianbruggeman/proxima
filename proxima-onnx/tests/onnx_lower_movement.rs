@@ -184,3 +184,32 @@ fn split_negative_axis_counts_from_the_end() {
     assert_close!("a", out[0].clone(), [1.0, 2.0, 5.0, 6.0], vec![2, 2]);
     assert_close!("b", out[1].clone(), [3.0, 4.0, 7.0, 8.0], vec![2, 2]);
 }
+
+#[test]
+fn tile_precomputed_repeats_both_axes() {
+    let nodes = vec![node("Tile", &["x", "repeats"], &["y"], Vec::new())];
+    let x = float_tensor("x", &[2, 2], &[0.0, 1.0, 2.0, 3.0]);
+    let out = run(nodes, vec![x, int_tensor("repeats", &[2, 2])], &["y"]);
+    let expected = [
+        0.0, 1.0, 0.0, 1.0, 2.0, 3.0, 2.0, 3.0, 0.0, 1.0, 0.0, 1.0, 2.0, 3.0, 2.0, 3.0,
+    ];
+    assert_close!("tile", out[0].clone(), expected, vec![4, 4]);
+}
+
+#[test]
+fn tile_repeating_one_axis_leaves_the_other_untouched() {
+    let nodes = vec![node("Tile", &["x", "repeats"], &["y"], Vec::new())];
+    let x = float_tensor("x", &[2, 2], &[0.0, 1.0, 2.0, 3.0]);
+    let out = run(nodes, vec![x, int_tensor("repeats", &[1, 2])], &["y"]);
+    let expected = [0.0, 1.0, 0.0, 1.0, 2.0, 3.0, 2.0, 3.0];
+    assert_close!("tile", out[0].clone(), expected, vec![2, 4]);
+}
+
+#[test]
+fn tile_1d_repeats_three_times() {
+    let nodes = vec![node("Tile", &["x", "repeats"], &["y"], Vec::new())];
+    let x = float_tensor("x", &[3], &[1.0, 2.0, 3.0]);
+    let out = run(nodes, vec![x, int_tensor("repeats", &[3])], &["y"]);
+    let expected = [1.0, 2.0, 3.0, 1.0, 2.0, 3.0, 1.0, 2.0, 3.0];
+    assert_close!("tile", out[0].clone(), expected, vec![9]);
+}
