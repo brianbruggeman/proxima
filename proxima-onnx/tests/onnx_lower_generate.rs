@@ -383,13 +383,15 @@ fn range_with_a_real_start_is_real_valued() {
 }
 
 #[test]
-fn range_with_an_int64_start_is_refused_by_the_untyped_evaluator_by_name() {
+fn range_with_an_int64_start_is_held_exact_by_the_untyped_evaluator() {
     let lowered =
         lower_graph(&range_graph(integer_tensor("start", &[], &[1]))).expect("the range lowers");
     let output = lowered.graph_outputs[0].1;
-    let error = evaluate_named(&lowered.program, &[], &[], &[output])
-        .expect_err("the untyped evaluator must not return a real-typed range for an integer one");
-    assert!(error.to_string().contains("evaluate_typed"), "{error}");
+    let evaluated = evaluate_named(&lowered.program, &[], &[], &[output])
+        .expect("the untyped evaluator holds an integer range in its own row");
+    let (buffer, _) = evaluated.get_typed(output).expect("the output is held");
+    assert_eq!(buffer.to_words(), Some(vec![1.0, 3.0]));
+    assert_ne!(buffer.to_words(), Some(vec![1.0, 2.0]));
 }
 
 #[test]
@@ -761,7 +763,7 @@ fn one_hot_with_real_values_is_real_valued() {
 }
 
 #[test]
-fn one_hot_with_int64_values_is_refused_by_the_untyped_evaluator_by_name() {
+fn one_hot_with_int64_values_is_held_exact_by_the_untyped_evaluator() {
     let lowered = lower_graph(&one_hot_graph(integer_tensor("values", &[2], &[0, 1])))
         .expect("the one-hot lowers");
     let output = lowered.graph_outputs[0].1;
@@ -770,9 +772,16 @@ fn one_hot_with_int64_values_is_refused_by_the_untyped_evaluator_by_name() {
         .iter()
         .map(|(name, data)| (name.as_str(), data.as_slice()))
         .collect();
-    let error = evaluate_named(&lowered.program, &[], &named, &[output])
-        .expect_err("the untyped evaluator must refuse an integer one-hot");
-    assert!(error.to_string().contains("evaluate_typed"), "{error}");
+    let evaluated = evaluate_named(&lowered.program, &[], &named, &[output])
+        .expect("the untyped evaluator holds an integer one-hot in its own row");
+    let (buffer, _) = evaluated.get_typed(output).expect("the output is held");
+    let words = buffer.to_words().expect("the integer row reads its words");
+    assert!(words.contains(&1.0), "{words:?}");
+    assert!(
+        words.iter().all(|&word| word == 0.0 || word == 1.0),
+        "{words:?}"
+    );
+    assert!(!words.contains(&2.0), "{words:?}");
 }
 
 cumulative_case!(

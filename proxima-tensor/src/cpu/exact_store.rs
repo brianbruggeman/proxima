@@ -34,13 +34,23 @@ pub(super) fn admits(dtype: DType) -> bool {
     matches!(element, ComputeElement::Exact(_)) && !element.is_wide()
 }
 
+/// Whether `expr` is a node the store runs: an elementwise, reduce (scan, scatter, contraction),
+/// constant or iota whose element has a row the store converts into.
+pub(super) fn admits_node(expr: &Op) -> bool {
+    matches!(
+        expr,
+        Op::Elementwise { .. } | Op::Reduce(_) | Op::Constant { .. } | Op::Iota { .. }
+    ) && admits(expr.dtype())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::cpu::{Element, evaluate_named};
     use crate::map::{self, AxisTerm, IndexMap};
+    use crate::op::ReduceInit;
     use crate::op::append;
-    use crate::spec::{elementwise, input_leaf, scalar_constant};
+    use crate::spec::{elementwise, input_leaf, reduce, scalar_constant};
     use crate::{Extent, Op};
     use proxima_numeric::DType::*;
     use proxima_numeric::{Overflow, Rounding, narrow_to_format};
@@ -181,6 +191,91 @@ mod tests {
                 matches!(refused, Err(TensorError::NotRepresentable { node: named, .. }) if named == node),
                 "2.5 stored to {dtype:?} must be refused naming the node: {refused:?}"
             );
+            checked += 1;
+        }
+        assert!(checked > 0);
+    }
+
+    fn read_as_word(program: &mut Vec<Op>, node: NodeId, node_map: &str, zero_map: &str) -> NodeId {
+        let zero = scalar_constant(program, 0.0);
+        elementwise(
+            program,
+            WORD,
+            ScalarOp::Add,
+            &[(node, node_map), (zero, zero_map)],
+        )
+        .expect("reader builds")
+    }
+
+    fn run_reader(
+        program: &[Op],
+        reader: NodeId,
+        feed: &[ConstantLiteral],
+    ) -> Vec<ConstantLiteral> {
+        let named: [(&str, &[ConstantLiteral]); 1] = [("x", feed)];
+        let evaluated = evaluate_named(program, &[], &named, &[reader]).expect("runs");
+        evaluated
+            .get(reader)
+            .expect("the reader is held")
+            .0
+            .to_vec()
+    }
+
+    #[test]
+    fn an_integer_reduce_node_runs_and_stores_its_sum_exactly() {
+        let mut checked = 0;
+        for dtype in ELEMENT_ROWS
+            .iter()
+            .map(|row| row.dtype)
+            .filter(|dtype| dtype.is_integer() && dtype.bits() >= WORD.bits())
+        {
+            let mut program = Vec::new();
+            let source = input_leaf(&mut program, WORD, vec![Extent::Static(4)], "x");
+            let held = elementwise(&mut program, dtype, ScalarOp::Identity, &[(source, "s->s")])
+                .expect("retag builds");
+            let total = reduce(
+                &mut program,
+                dtype,
+                ScalarOp::Add,
+                ReduceInit::Zero,
+                held,
+                "s->s",
+                "->s",
+            )
+            .expect("reduce builds");
+            let reader = read_as_word(&mut program, total, "->", "->");
+
+            let read = run_reader(&program, reader, &[1.0, 2.0, 3.0, 4.0]);
+
+            assert_eq!(read, [10.0], "{dtype:?}");
+            assert_ne!(read, [11.0], "{dtype:?}");
+            checked += 1;
+        }
+        assert!(checked > 0);
+    }
+
+    #[test]
+    fn an_integer_iota_node_runs_and_stores_its_positions() {
+        let mut checked = 0;
+        for dtype in ELEMENT_ROWS
+            .iter()
+            .map(|row| row.dtype)
+            .filter(|dtype| dtype.is_integer())
+        {
+            let mut program = Vec::new();
+            let positions = crate::op::append(
+                &mut program,
+                Op::Iota {
+                    dtype,
+                    extent: Extent::Static(3),
+                },
+            );
+            let reader = read_as_word(&mut program, positions, "s->s", "->s");
+
+            let read = run_reader(&program, reader, &[]);
+
+            assert_eq!(read, [0.0, 1.0, 2.0], "{dtype:?}");
+            assert_ne!(read, [0.0, 1.0, 3.0], "{dtype:?}");
             checked += 1;
         }
         assert!(checked > 0);

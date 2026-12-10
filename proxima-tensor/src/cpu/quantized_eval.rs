@@ -3096,8 +3096,7 @@ pub(super) fn reject_non_float32(
                 expr,
                 Op::Elementwise { .. } | Op::Reduce(_) | Op::Constant { .. }
             );
-        let is_exact_store_node =
-            matches!(expr, Op::Elementwise { .. }) && exact_store::admits(expr.dtype());
+        let is_exact_store_node = exact_store::admits_node(expr);
         if expr.dtype() != DType::FLOAT32
             && !index_nodes.contains(&node)
             && !is_quantized_weight
@@ -3143,8 +3142,7 @@ pub(super) fn reject_non_float32_outputs(
         let is_quantized_weight = quantized_weights.contains(&node)
             && (is_quantized_matmul_operand(program, node)
                 || crate::partition::is_gather_only_operand(program, node));
-        let is_exact_store_node =
-            matches!(expr, Op::Elementwise { .. }) && exact_store::admits(expr.dtype());
+        let is_exact_store_node = exact_store::admits_node(expr);
         if expr.dtype() != DType::FLOAT32
             && !index_nodes.contains(&node)
             && !is_quantized_weight
