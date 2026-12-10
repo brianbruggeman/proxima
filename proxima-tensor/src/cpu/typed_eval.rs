@@ -1,7 +1,7 @@
 use super::*;
 use crate::op::ConstantLiteral;
 use crate::{BFloat8, ConstantValue};
-use proxima_numeric::{Overflow, Rounding, narrow_to_format};
+use proxima_numeric::{NumericFormat, Overflow, Rounding, narrow_to_format};
 
 // ---------------------------------------------------------------------
 // Typed elementwise evaluator: every dtype `reject_non_float32` used to
@@ -928,6 +928,25 @@ fn buffer_words<T: Element>(buffer: &TypedBuffer) -> Option<Vec<ConstantLiteral>
 pub(super) type WordStore =
     fn(NodeId, &mut [ConstantLiteral], &mut Option<TypedBuffer>) -> Result<(), TensorError>;
 
+/// A non-float row takes a word only while the word can still name its integer: past the word
+/// layout's significand width a sum has already rounded to a neighbouring integer, so the row
+/// refuses at `node` instead of storing the rounded value.
+fn exact_integer_word<T: Element>(
+    node: NodeId,
+    word: ConstantLiteral,
+) -> Result<ConstantLiteral, TensorError> {
+    let NumericFormat::Scalar(layout) = <ConstantLiteral as Element>::DTYPE.numeric_format() else {
+        return Ok(word);
+    };
+    let bound = (1_u64 << (u32::from(layout.mantissa_bits) + 1)) as ConstantLiteral;
+    (word.abs() < bound || word.is_nan())
+        .then_some(word)
+        .ok_or(TensorError::NotRepresentable {
+            node,
+            dtype: T::DTYPE,
+        })
+}
+
 /// A word as this row holds it: a float row rounds through the format codec (nearest, ties to
 /// even, the format's own overflow policy), every other row takes the word as is and refuses
 /// in [`Element::from_word`] when it cannot hold it exactly.
@@ -936,7 +955,7 @@ fn rounded_word<T: Element>(
     word: ConstantLiteral,
 ) -> Result<ConstantLiteral, TensorError> {
     if !T::DTYPE.is_float() {
-        return Ok(word);
+        return exact_integer_word::<T>(node, word);
     }
     narrow_to_format(
         word,

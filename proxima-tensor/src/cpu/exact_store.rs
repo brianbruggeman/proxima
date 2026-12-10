@@ -186,6 +186,57 @@ mod tests {
         assert!(checked > 0);
     }
 
+    fn sum_stored_to(dtype: DType, left: ConstantLiteral) -> (Result<(), TensorError>, NodeId) {
+        let mut program = Vec::new();
+        let first = input_leaf(&mut program, WORD, vec![Extent::Static(1)], "x");
+        let second = input_leaf(&mut program, WORD, vec![Extent::Static(1)], "y");
+        let node = elementwise(
+            &mut program,
+            dtype,
+            ScalarOp::Add,
+            &[(first, "s->s"), (second, "s->s")],
+        )
+        .expect("sum builds");
+        let named: [(&str, &[ConstantLiteral]); 2] = [("x", &[left]), ("y", &[2.0])];
+        let outcome = evaluate_named(&program, &[], &named, &[node]).map(|_| ());
+        (outcome, node)
+    }
+
+    #[test]
+    fn an_integer_sum_past_the_word_exact_range_is_refused_naming_the_node() {
+        let mut checked = 0;
+        for dtype in ELEMENT_ROWS
+            .iter()
+            .map(|row| row.dtype)
+            .filter(|dtype| dtype.is_integer() && dtype.bits() >= WORD.bits())
+        {
+            let (refused, node) = sum_stored_to(dtype, 16_777_215.0);
+
+            assert!(
+                matches!(refused, Err(TensorError::NotRepresentable { node: named, .. }) if named == node),
+                "2^24 + 1 stored to {dtype:?} must be refused naming the node: {refused:?}"
+            );
+            checked += 1;
+        }
+        assert!(checked > 0);
+    }
+
+    #[test]
+    fn an_integer_sum_inside_the_word_exact_range_is_stored() {
+        let mut checked = 0;
+        for dtype in ELEMENT_ROWS
+            .iter()
+            .map(|row| row.dtype)
+            .filter(|dtype| dtype.is_integer() && dtype.bits() >= WORD.bits())
+        {
+            let (stored, _) = sum_stored_to(dtype, 16_777_000.0);
+
+            assert!(stored.is_ok(), "{dtype:?}: {stored:?}");
+            checked += 1;
+        }
+        assert!(checked > 0);
+    }
+
     #[test]
     fn an_integer_node_still_gathers_rows_by_its_stored_value() {
         let mut checked = 0;
