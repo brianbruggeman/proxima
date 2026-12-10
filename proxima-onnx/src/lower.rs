@@ -933,6 +933,7 @@ pub const SUPPORTED_OPS: &[&str] = &[
     "Size",
     "OneHot",
     "NegativeLogLikelihoodLoss",
+    "SoftmaxCrossEntropyLoss",
     "CumProd",
 ];
 
@@ -1084,6 +1085,7 @@ fn lower_node(
         "Size" => generate::lower_size(values, fold, node),
         "OneHot" => generate::lower_one_hot(program, values, fold, node),
         "NegativeLogLikelihoodLoss" => loss::lower_nllloss(program, values, node),
+        "SoftmaxCrossEntropyLoss" => loss::lower_sce(program, values, node),
         "CumProd" => generate::lower_cumulative(
             program,
             values,
@@ -3028,6 +3030,21 @@ fn lower_logsoftmax(
     node: &NodeProto<'_>,
 ) -> Result<(), LowerError> {
     let input = lookup_materialized(program, values, node, 0)?;
+    let axis = attr_int(node, "axis").unwrap_or(-1);
+    let id = logsoftmax_along(program, node, &input, axis)?;
+    bind_output(values, node, 0, id, input.shape);
+    Ok(())
+}
+
+/// The shifted-max `LogSoftmax` composition over an explicit axis, returned as a
+/// node id rather than bound to an output, so `loss::lower_sce` can reuse it for
+/// `SoftmaxCrossEntropyLoss`'s axis-1 `log_prob` without re-writing the identity.
+fn logsoftmax_along(
+    program: &mut Vec<Op>,
+    node: &NodeProto<'_>,
+    input: &Value,
+    axis: i64,
+) -> Result<NodeId, LowerError> {
     let rank = input.shape.len();
     if rank == 0 {
         return Err(LowerError::UnsupportedShape {
@@ -3036,7 +3053,6 @@ fn lower_logsoftmax(
             reason: "LogSoftmax requires input of rank >= 1".to_string(),
         });
     }
-    let axis = attr_int(node, "axis").unwrap_or(-1);
     let normalized_axis = if axis < 0 { axis + rank as i64 } else { axis };
     if normalized_axis < 0 || normalized_axis as usize >= rank {
         return Err(LowerError::UnsupportedShape {
@@ -3087,16 +3103,14 @@ fn lower_logsoftmax(
         ScalarOp::Logarithm,
         alloc::vec![(row_sum, IndexMap::Affine(identity_pattern(kept.len())))],
     );
-    let id = build_elementwise(
+    Ok(build_elementwise(
         program,
         ScalarOp::Subtract,
         alloc::vec![
             (shifted, IndexMap::Affine(identity_pattern(rank))),
             (log_sum, IndexMap::Affine(out_map))
         ],
-    );
-    bind_output(values, node, 0, id, input.shape);
-    Ok(())
+    ))
 }
 
 fn transpose_perm(node: &NodeProto<'_>, rank: usize) -> Vec<u16> {

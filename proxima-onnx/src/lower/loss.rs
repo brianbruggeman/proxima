@@ -18,8 +18,8 @@ use super::extra::{pointwise, pointwise_constant, pointwise_pair, reject};
 use super::{
     LowerError, Value, as_index, attr_int, attr_str, bind_output, build_elementwise,
     build_elementwise_dtype, build_reduce, computed_read, concat_pair, constant_scalar,
-    dtype_or_error, gather_index_operand, identity_pattern, lookup_materialized, ones_of_shape,
-    optional_input, plain_value, scalar_broadcast_pattern,
+    dtype_or_error, gather_index_operand, identity_pattern, logsoftmax_along, lookup_materialized,
+    ones_of_shape, optional_input, plain_value, scalar_broadcast_pattern,
 };
 use crate::messages::NodeProto;
 use proxima_numeric::DType;
@@ -204,7 +204,22 @@ pub(super) fn lower_nllloss(
         Some(_) => Some(lookup_materialized(program, values, node, 2)?),
         None => None,
     };
-    check_shapes(node, &input, &target, weight.as_ref())?;
+    let (result, shape) = lower_nll_core(program, node, &input, &target, weight.as_ref())?;
+    bind_output(values, node, 0, result, shape);
+    Ok(())
+}
+
+// the NLL body over an already-materialized `input` (log-probabilities for
+// SoftmaxCrossEntropyLoss, raw class scores for NegativeLogLikelihoodLoss),
+// returning the reduced loss and its shape rather than binding, so both ops share it
+fn lower_nll_core(
+    program: &mut Vec<Op>,
+    node: &NodeProto<'_>,
+    input: &Value,
+    target: &Value,
+    weight: Option<&Value>,
+) -> Result<(NodeId, Vec<u64>), LowerError> {
+    check_shapes(node, input, target, weight)?;
     let reduce = reduction(node)?;
     let rank = target.shape.len();
     let positions: Vec<u16> = (0..rank as u16).collect();
@@ -213,8 +228,8 @@ pub(super) fn lower_nllloss(
     let (picked, applied) = match attr_int(node, "ignore_index") {
         Some(ignore) => {
             let mask = ignored_mask(program, target.node, ignore, rank);
-            let class_index = clamp_index(program, node, &target, mask, 0)?;
-            let weight_index = clamp_index(program, node, &target, mask, class_count)?;
+            let class_index = clamp_index(program, node, target, mask, 0)?;
+            let weight_index = clamp_index(program, node, target, mask, class_count)?;
             let picked = computed_read(
                 program,
                 input.node,
@@ -222,11 +237,11 @@ pub(super) fn lower_nllloss(
                 class_index,
                 (&positions, 0),
             );
-            let weight_dtype = match weight.as_ref() {
+            let weight_dtype = match weight {
                 Some(found) => dtype_or_error(program, found.node, node)?,
                 None => dtype_or_error(program, input.node, node)?,
             };
-            let padded = padded_weight(program, node, weight.as_ref(), class_count, weight_dtype)?;
+            let padded = padded_weight(program, node, weight, class_count, weight_dtype)?;
             let applied = computed_read(
                 program,
                 padded.node,
@@ -237,10 +252,9 @@ pub(super) fn lower_nllloss(
             (picked, Some(applied))
         }
         None => {
-            let index = gathered_index(program, node, &target, class_count)?;
+            let index = gathered_index(program, node, target, class_count)?;
             let picked = computed_read(program, input.node, (rank + 1, 1), index, (&positions, 0));
             let applied = weight
-                .as_ref()
                 .map(|found| computed_read(program, found.node, (1, 0), index, (&positions, rank)));
             (picked, applied)
         }
@@ -256,6 +270,29 @@ pub(super) fn lower_nllloss(
         Reduction::Sum => (total(program, loss, rank), Vec::new()),
         Reduction::Mean => (mean_of(program, loss, applied, &target.shape), Vec::new()),
     };
+    Ok((result, shape))
+}
+
+/// `SoftmaxCrossEntropyLoss(scores, target, weight?; ignore_index?, reduction = mean)`:
+/// `log_prob = LogSoftmax(scores, axis 1)`, then the NLL body over `log_prob` with the
+/// same weight, `ignore_index` and reduction; the optional second output is `log_prob`
+/// at the scores' shape. It composes the two shared lowerings -- `logsoftmax_along`
+/// along axis 1 and `lower_nll_core` -- rather than writing a second NLL.
+pub(super) fn lower_sce(
+    program: &mut Vec<Op>,
+    values: &mut BTreeMap<String, Value>,
+    node: &NodeProto<'_>,
+) -> Result<(), LowerError> {
+    let scores = lookup_materialized(program, values, node, 0)?;
+    let target = lookup_materialized(program, values, node, 1)?;
+    let weight = match optional_input(node, 2) {
+        Some(_) => Some(lookup_materialized(program, values, node, 2)?),
+        None => None,
+    };
+    let log_prob = logsoftmax_along(program, node, &scores, 1)?;
+    let log_prob_value = plain_value(log_prob, scores.shape.clone());
+    let (result, shape) = lower_nll_core(program, node, &log_prob_value, &target, weight.as_ref())?;
     bind_output(values, node, 0, result, shape);
+    bind_output(values, node, 1, log_prob, scores.shape);
     Ok(())
 }
