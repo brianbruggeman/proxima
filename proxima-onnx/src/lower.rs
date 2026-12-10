@@ -14456,4 +14456,109 @@ mod tests {
         };
         assert_eq!(constant_data_type(&sparse), 6);
     }
+
+    const NOT_A_NUMBER: ConstantLiteral = ConstantLiteral::NAN;
+
+    type NamedInput<'a> = (&'static str, &'a [i64], &'a [ConstantLiteral]);
+
+    fn evaluate_numeric_node(
+        op_type: &'static str,
+        inputs: &[NamedInput<'_>],
+    ) -> Vec<ConstantLiteral> {
+        let node = NodeProto {
+            input: inputs.iter().map(|(name, _, _)| *name).collect(),
+            output: vec!["y"],
+            op_type,
+            name: "under_test",
+            ..NodeProto::default()
+        };
+        let graph = GraphProto {
+            node: vec![node],
+            name: "nan_graph",
+            initializer: inputs
+                .iter()
+                .map(|(name, dims, data)| TensorProto {
+                    dims: dims.to_vec(),
+                    data_type: 1,
+                    float_data: data.to_vec(),
+                    name,
+                    ..TensorProto::default()
+                })
+                .collect(),
+            output: vec![ValueInfoProto {
+                name: "y",
+                ..ValueInfoProto::default()
+            }],
+            ..GraphProto::default()
+        };
+        let lowered = lower_graph(&graph).expect("lower node");
+        let named: Vec<(&str, &[ConstantLiteral])> = lowered
+            .initializers
+            .iter()
+            .map(|(name, data)| (name.as_str(), data.as_slice()))
+            .collect();
+        let output = lowered.graph_outputs[0].1;
+        let evaluated =
+            evaluate_named(&lowered.program, &[], &named, &[output]).expect("evaluate node");
+        evaluated.get(output).expect("y present").0.to_vec()
+    }
+
+    fn nan_pattern(values: &[ConstantLiteral]) -> Vec<bool> {
+        values.iter().map(|value| value.is_nan()).collect()
+    }
+
+    #[test]
+    fn max_returns_nan_where_the_first_operand_is_nan() {
+        let lhs = [NOT_A_NUMBER, 2.0, 5.0];
+        let rhs = [1.0, 3.0, -1.0];
+        let out = evaluate_numeric_node("Max", &[("a", &[3], &lhs), ("b", &[3], &rhs)]);
+        assert_eq!(nan_pattern(&out), [true, false, false]);
+        assert_eq!(&out[1..], &[3.0, 5.0]);
+        assert_ne!(nan_pattern(&out), [false, false, false], "control");
+    }
+
+    #[test]
+    fn max_returns_nan_where_the_second_operand_is_nan() {
+        let lhs = [1.0, 2.0, 5.0];
+        let rhs = [1.0, NOT_A_NUMBER, -1.0];
+        let out = evaluate_numeric_node("Max", &[("a", &[3], &lhs), ("b", &[3], &rhs)]);
+        assert_eq!(nan_pattern(&out), [false, true, false]);
+        assert_eq!(&out[2..], &[5.0]);
+        assert_ne!(out[0], 2.0, "control");
+    }
+
+    #[test]
+    fn min_returns_nan_where_either_or_both_operands_are_nan() {
+        let lhs = [NOT_A_NUMBER, 2.0, NOT_A_NUMBER, 4.0];
+        let rhs = [1.0, NOT_A_NUMBER, NOT_A_NUMBER, 3.0];
+        let out = evaluate_numeric_node("Min", &[("a", &[4], &lhs), ("b", &[4], &rhs)]);
+        assert_eq!(nan_pattern(&out), [true, true, true, false]);
+        assert_eq!(out[3], 3.0);
+        assert_ne!(out[3], 4.0, "control");
+    }
+
+    #[test]
+    fn max_of_three_operands_keeps_a_nan_from_any_position() {
+        let first = [1.0, 2.0];
+        let second = [0.0, NOT_A_NUMBER];
+        let third = [7.0, 1.0];
+        let inputs = [
+            ("a", &[2][..], &first[..]),
+            ("b", &[2][..], &second[..]),
+            ("c", &[2][..], &third[..]),
+        ];
+        let out = evaluate_numeric_node("Max", &inputs);
+        assert_eq!(out[0], 7.0);
+        assert!(out[1].is_nan());
+        assert_ne!(out[0], 1.0, "control");
+    }
+
+    #[test]
+    fn max_without_nan_matches_the_plain_maximum_with_broadcast() {
+        let matrix = [1.0, 9.0, 3.0, 4.0, 5.0, 6.0];
+        let row = [2.0, 2.0, 2.0];
+        let out = evaluate_numeric_node("Max", &[("a", &[2, 3], &matrix), ("b", &[3], &row)]);
+        assert_eq!(out, [2.0, 9.0, 3.0, 4.0, 5.0, 6.0]);
+        assert_ne!(out, [1.0, 9.0, 3.0, 4.0, 5.0, 6.0], "control");
+    }
 }

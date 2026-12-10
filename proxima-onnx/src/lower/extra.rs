@@ -1537,17 +1537,59 @@ fn broadcast_fold(
         .ok_or_else(|| reject(node, "no inputs".to_string()))?;
     for next in operands {
         let read = physical_read(node, &[&total, &next])?;
-        let id = super::build_pointwise(program, body, [total.node, next.node], &read);
+        let id = match body {
+            ScalarOp::Maximum | ScalarOp::Minimum => {
+                let operands = [
+                    (total.node, read.patterns[0].clone()),
+                    (next.node, read.patterns[1].clone()),
+                ];
+                nan_propagating(program, body, operands)
+            }
+            _ => super::build_pointwise(program, body, [total.node, next.node], &read),
+        };
         total = read.output(id);
     }
     Ok(total)
 }
 
+/// ONNX Max and Min follow numpy, so a NaN in either operand is the result:
+/// `Select(IsNaN(lhs) or IsNaN(rhs), lhs + rhs, body(lhs, rhs))`, where the
+/// sum carries the NaN and `body` keeps the IR's maxNum/minNum for the rest.
+/// The `or` is two nested selects, each flag read at its own operand's shape
+/// through that operand's broadcast pattern so no iteration axis is left free.
+fn nan_propagating(
+    program: &mut Vec<Op>,
+    body: ScalarOp,
+    operands: [(NodeId, IndexPattern); 2],
+) -> NodeId {
+    let rank = operands[0].1.iter_rank as usize;
+    let pair = || {
+        operands
+            .iter()
+            .map(|(node, pattern)| (*node, IndexMap::Affine(pattern.clone())))
+            .collect::<Vec<_>>()
+    };
+    let carried = build_elementwise(program, ScalarOp::Add, pair());
+    let ordinary = build_elementwise(program, body, pair());
+    let identity = || IndexMap::Affine(identity_pattern(rank));
+    operands
+        .iter()
+        .rev()
+        .fold(ordinary, |otherwise, (node, pattern)| {
+            let flag = nan_flag(program, *node, pattern.axes.len());
+            let picks = alloc::vec![
+                (flag, IndexMap::Affine(pattern.clone())),
+                (carried, identity()),
+                (otherwise, identity()),
+            ];
+            build_elementwise(program, ScalarOp::Select, picks)
+        })
+}
+
 /// `Sum`, `Max` and `Min` (data_0, ...): the variadic elementwise op with
 /// numpy multidirectional broadcast, a left fold of `body` ([`ScalarOp::Add`],
-/// [`ScalarOp::Maximum`], [`ScalarOp::Minimum`]) by [`broadcast_fold`]. NaN
-/// propagation for Max and Min is the ScalarOp's own, as in the two-input
-/// [`super::lower_binary`] they replace.
+/// [`ScalarOp::Maximum`], [`ScalarOp::Minimum`]) by [`broadcast_fold`]. Max
+/// and Min propagate NaN through [`nan_propagating`].
 pub(super) fn lower_variadic(
     program: &mut Vec<Op>,
     values: &mut alloc::collections::BTreeMap<String, Value>,
@@ -2811,10 +2853,14 @@ pub(super) fn lower_isnan(
     let input = lookup(values, node, 0)?.clone();
     let read = physical_read(node, &[&input])?;
     let rank = read.extents.len();
-    let itself = pointwise_pair(program, ScalarOp::Equal, input.node, input.node, rank);
-    let result = complement(program, itself, rank);
+    let result = nan_flag(program, input.node, rank);
     bind_value(values, node, read.output(result));
     Ok(())
+}
+
+fn nan_flag(program: &mut Vec<Op>, source: NodeId, rank: usize) -> NodeId {
+    let itself = pointwise_pair(program, ScalarOp::Equal, source, source, rank);
+    complement(program, itself, rank)
 }
 
 fn equals_infinity(program: &mut Vec<Op>, source: NodeId, negative: bool, rank: usize) -> NodeId {
