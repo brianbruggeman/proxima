@@ -92,7 +92,16 @@ What proxima adds or lacks for this job:
 - Adds: moving from CPU to a GPU driver is a config edit (`omega/README.md:10`).
 - Lacks: a thread count for f32 graphs. The example config sets only `engine` and `gpu_driver`. The CPU evaluator's worker count is `matmul_worker_count` (`proxima-tensor/src/cpu/gemm_q8k.rs:126-143`). It reads `PROXIMA_MATMUL_WORKERS` and otherwise uses the performance-core count. An f32 graph evaluated with `evaluate_named_with_arena` never reaches it: that function hands an empty packed-weight map to `run_resolved_nodes_in_arena` (`proxima-tensor/src/cpu/arena.rs:1193`), and no matmul session is entered without packed (quantized) weights (`:1402-1405`). Without a session, the elementwise kernel returns to its one-thread path before it asks for a worker count: `run_elementwise_dispatch_planned` (`proxima-tensor/src/cpu/elementwise_matmul.rs:56-65`).
 
-Microbench: none in the tree yet. A bench must time one BGE-small sentence embed at a stated thread count through proxima's CPU evaluator and through onnxruntime with `SetIntraOpNumThreads` set to the same count, same sentence, f32. The onnxruntime side takes its count from `BGE_ORT_THREADS` (`tools/ort-arm/src/bin/bge_ort.rs:20`). The proxima side has no f32 thread count (see above), so a 1, 2, 4 and 8 thread sweep varies onnxruntime only, and proxima stays on one thread. Timed values: rerun pending, because the Mac sweep has not run yet.
+Microbench: a thread sweep. onnxruntime takes its count from `BGE_ORT_THREADS` (`tools/ort-arm/src/bin/bge_ort.rs:20`), parsed at `:47`. The proxima side has no f32 thread count (see above), so every row holds proxima on one thread and varies onnxruntime only; the proxima cell is the same one-thread run in each row.
+
+| arm (proxima / incumbent) | what both arms time | proxima | incumbent | ratio | date | machine | commit | runs |
+|---|---|---|---|---|---|---|---|---|
+| `bge_eval` NEON arm, `neon_run_means` (`proxima-onnx/examples/bge_eval.rs:358`), one thread / `bge_ort` with `BGE_ORT_THREADS=1` | ms per sentence: one BGE-small-en-v1.5 embed, f32, CPU, the three fixed sentences, one warm-up embed then 5 runs, mean of the run means (`tools/ort-arm/src/bin/bge_ort.rs:1-3`) | rerun pending | rerun pending | rerun pending (lower is better) | rerun pending | rerun pending | rerun pending | rerun pending |
+| the same proxima run / `bge_ort` with `BGE_ORT_THREADS=2` | the same embed, onnxruntime on 2 intra-op threads | rerun pending | rerun pending | rerun pending (lower is better) | rerun pending | rerun pending | rerun pending | rerun pending |
+| the same proxima run / `bge_ort` with `BGE_ORT_THREADS=4` | the same embed, onnxruntime on 4 intra-op threads | rerun pending | rerun pending | rerun pending (lower is better) | rerun pending | rerun pending | rerun pending | rerun pending |
+| the same proxima run / `bge_ort` with `BGE_ORT_THREADS=8` | the same embed, onnxruntime on 8 intra-op threads | rerun pending | rerun pending | rerun pending (lower is better) | rerun pending | rerun pending | rerun pending | rerun pending |
+
+Run: the `bge_eval` and `bge_ort` commands under "Run it" below, once for proxima and once per `BGE_ORT_THREADS` value for onnxruntime. The parity rows under "Measured" gate these timings. Every cell reads `rerun pending` until the sweep runs on the current commit; no number from an earlier run is carried here.
 
 ## Measured
 
