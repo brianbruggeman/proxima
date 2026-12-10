@@ -601,6 +601,7 @@ const CONSTANT_SLOTS: &[(&str, &[usize])] = &[
     ("Pow", &[1]),
     ("Dropout", &[1, 2]),
     ("CumSum", &[1]),
+    ("ConstantOfShape", &[0]),
 ];
 
 /// Whether `node` reads its input at `index` only as a lower-time constant,
@@ -797,6 +798,7 @@ pub const SUPPORTED_OPS: &[&str] = &[
     "Pad",
     "DepthToSpace",
     "CumSum",
+    "ConstantOfShape",
 ];
 
 fn lower_node(
@@ -921,6 +923,7 @@ fn lower_node(
             node,
             (ScalarOp::Add, ReduceInit::Zero),
         ),
+        "ConstantOfShape" => generate::lower_constant_of_shape(program, values, fold, node),
         other => Err(LowerError::UnsupportedOp {
             name: node.name.to_string(),
             op_type: other.to_string(),

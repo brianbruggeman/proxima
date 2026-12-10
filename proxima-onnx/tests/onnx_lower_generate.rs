@@ -1,4 +1,4 @@
-//! `CumSum` lowered through [`proxima_onnx::lower::lower_graph`] and
+//! `CumSum` and `ConstantOfShape` lowered through [`proxima_onnx::lower::lower_graph`] and
 //! evaluated on the CPU backend. Expected values are the node tests'
 //! (`test_cumsum_*`, decoded from their .pb files) written as literals; every
 //! comparison goes through the shared `assert_close!`, which also asserts that
@@ -205,4 +205,61 @@ fn cumsum_without_a_lower_time_axis_names_the_input() {
     )
     .expect_err("axis is not a lower-time constant");
     assert!(error.to_string().contains("CumSum"), "{error}");
+}
+
+fn value_attribute(data: &[ConstantLiteral], data_type: i64) -> AttributeProto<'static> {
+    AttributeProto {
+        name: "value",
+        t: Some(TensorProto {
+            dims: vec![1],
+            data_type: data_type
+                .try_into()
+                .expect("an onnx element type fits the field"),
+            float_data: data.to_vec(),
+            ..TensorProto::default()
+        }),
+        ..AttributeProto::default()
+    }
+}
+
+fn constant_of_shape(
+    attribute: Vec<AttributeProto<'static>>,
+    extents: &[i64],
+) -> Result<(Vec<ConstantLiteral>, Vec<u64>), LowerError> {
+    run(
+        vec![node("ConstantOfShape", &["shape"], attribute)],
+        vec![integer_tensor("shape", &[extents.len() as i64], extents)],
+    )
+}
+
+#[test]
+fn constant_of_shape_ones_fills_the_node_test_shape() {
+    let actual = constant_of_shape(vec![value_attribute(&[1.0], 1)], &[4, 3, 2])
+        .expect("a real value lowers");
+    assert_close!("ConstantOfShape", actual, [1.0; 24], vec![4, 3, 2]);
+}
+
+#[test]
+fn constant_of_shape_without_a_value_attribute_is_zero() {
+    let actual = constant_of_shape(vec![], &[2, 3]).expect("the default value lowers");
+    assert_close!(
+        "ConstantOfShape",
+        actual,
+        [0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+        vec![2, 3]
+    );
+}
+
+#[test]
+fn constant_of_shape_with_an_integer_value_names_proximaonnx_5() {
+    let error = constant_of_shape(vec![value_attribute(&[0.0], 6)], &[10, 6])
+        .expect_err("an integer value waits for ticket 5");
+    assert!(error.to_string().contains("PROXIMAONNX-5"), "{error}");
+    assert!(constant_of_shape(vec![value_attribute(&[0.0], 1)], &[10, 6]).is_ok());
+}
+
+#[test]
+fn constant_of_shape_rejects_a_negative_extent() {
+    let error = constant_of_shape(vec![], &[2, -1]).expect_err("a negative extent is not a shape");
+    assert!(error.to_string().contains("negative extent -1"), "{error}");
 }

@@ -1,4 +1,6 @@
-//! `CumSum`: a scan lowered as one [`Op::Reduce`] with [`Keep::Scan`], the
+//! Scans and generators: `CumSum` and `ConstantOfShape`.
+//!
+//! `CumSum` is a scan lowered as one [`Op::Reduce`] with [`Keep::Scan`], the
 //! form `proxima-tensor/src/op.rs` names "every prefix, preserving the reduced
 //! axis". No new `Op` and no `ScalarOp` is introduced (see [`crate`]'s scope
 //! note, and `docs/omega/08-the-ir.md`).
@@ -23,10 +25,11 @@ use proxima_tensor::{
 
 use super::extra::{constant_operand, normalized_axis, reject};
 use super::{
-    FoldState, LowerError, Value, attr_int, bind_output, build_elementwise, dtype_or_error,
-    identity_pattern, lookup, pad_axis,
+    FoldState, LowerError, Value, attr_int, bind_output, build_elementwise, decode_numeric_tensor,
+    dtype_or_error, find_attr, identity_pattern, lookup, onnx_dtype_to_op_dtype, pad_axis,
 };
 use crate::messages::NodeProto;
+use crate::types::DataType;
 
 /// One cumulative node's resolved attributes and scan body.
 struct Cumulative {
@@ -246,5 +249,81 @@ pub(super) fn lower_cumulative(
     let scan = scan_node(program, node, &source, &order, &plan)?;
     let result = scan_result(program, scan, &input, (&order, &plan));
     bind_output(values, node, 0, result, input.shape);
+    Ok(())
+}
+
+fn require_real(node: &NodeProto<'_>, data_type: i32, what: &str) -> Result<DType, LowerError> {
+    let dtype = onnx_dtype_to_op_dtype(data_type);
+    if dtype.is_float() {
+        return Ok(dtype);
+    }
+    let reason = alloc::format!(
+        "{} {what} element type {data_type} is not a real-valued element type: waits for PROXIMAONNX-5",
+        node.op_type
+    );
+    Err(reject(node, reason))
+}
+
+fn fill_value(node: &NodeProto<'_>) -> Result<(DType, ConstantLiteral), LowerError> {
+    let Some(tensor) = find_attr(node, "value").and_then(|attribute| attribute.t.as_ref()) else {
+        return Ok((onnx_dtype_to_op_dtype(DataType::Float as i32), 0.0));
+    };
+    let dtype = require_real(node, tensor.data_type, "value")?;
+    let first = decode_numeric_tensor(tensor)?.first().copied();
+    first.map(|value| (dtype, value)).ok_or_else(|| {
+        let reason = alloc::format!("{} value tensor is empty", node.op_type);
+        reject(node, reason)
+    })
+}
+
+fn extents_of(
+    node: &NodeProto<'_>,
+    fold: &FoldState,
+    index: usize,
+) -> Result<Vec<u64>, LowerError> {
+    constant_operand(node, fold, index)?
+        .into_iter()
+        .map(|extent| {
+            let reason = alloc::format!("negative extent {extent} in input {index}");
+            u64::try_from(extent).map_err(|_| reject(node, reason))
+        })
+        .collect()
+}
+
+fn constant_of(
+    program: &mut Vec<Op>,
+    dtype: DType,
+    dims: &[u64],
+    value: ConstantLiteral,
+) -> NodeId {
+    let shape = dims
+        .iter()
+        .map(|&extent| Extent::Static(extent as u32))
+        .collect();
+    append(
+        program,
+        Op::Constant {
+            dtype,
+            shape,
+            value,
+        },
+    )
+}
+
+/// `ConstantOfShape(shape; value = 0)`: `shape` is input 0, a lower-time
+/// constant ([`super::CONSTANT_SLOTS`]); the result is one [`Op::Constant`]
+/// of that shape holding `value`'s single element, typed by `value`'s own
+/// element type. A `value` that is not real-valued waits for PROXIMAONNX-5
+/// and errors naming it.
+pub(super) fn lower_constant_of_shape(
+    program: &mut Vec<Op>,
+    values: &mut BTreeMap<String, Value>,
+    fold: &FoldState,
+    node: &NodeProto<'_>,
+) -> Result<(), LowerError> {
+    let dims = extents_of(node, fold, 0)?;
+    let (dtype, value) = fill_value(node)?;
+    let filled = constant_of(program, dtype, &dims, value);
+    bind_output(values, node, 0, filled, dims);
     Ok(())
 }
