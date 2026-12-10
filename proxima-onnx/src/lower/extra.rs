@@ -2663,7 +2663,7 @@ pub(super) fn lower_sign(
     Ok(())
 }
 
-fn lower_rounding(
+fn lower_unary_primitive(
     program: &mut Vec<Op>,
     values: &mut alloc::collections::BTreeMap<String, Value>,
     node: &NodeProto<'_>,
@@ -2683,7 +2683,7 @@ pub(super) fn lower_floor(
     values: &mut alloc::collections::BTreeMap<String, Value>,
     node: &NodeProto<'_>,
 ) -> Result<(), LowerError> {
-    lower_rounding(program, values, node, ScalarOp::Floor)
+    lower_unary_primitive(program, values, node, ScalarOp::Floor)
 }
 
 /// `Ceil(x)`: one [`ScalarOp::Ceil`] through [`pointwise`].
@@ -2692,7 +2692,7 @@ pub(super) fn lower_ceil(
     values: &mut alloc::collections::BTreeMap<String, Value>,
     node: &NodeProto<'_>,
 ) -> Result<(), LowerError> {
-    lower_rounding(program, values, node, ScalarOp::Ceil)
+    lower_unary_primitive(program, values, node, ScalarOp::Ceil)
 }
 
 /// `Round(x)`, half to even: one [`ScalarOp::RoundEven`] through [`pointwise`], matching the
@@ -2702,7 +2702,16 @@ pub(super) fn lower_round(
     values: &mut alloc::collections::BTreeMap<String, Value>,
     node: &NodeProto<'_>,
 ) -> Result<(), LowerError> {
-    lower_rounding(program, values, node, ScalarOp::RoundEven)
+    lower_unary_primitive(program, values, node, ScalarOp::RoundEven)
+}
+
+/// `Sin(x)`: one [`ScalarOp::Sin`] through [`pointwise`].
+pub(super) fn lower_sin(
+    program: &mut Vec<Op>,
+    values: &mut alloc::collections::BTreeMap<String, Value>,
+    node: &NodeProto<'_>,
+) -> Result<(), LowerError> {
+    lower_unary_primitive(program, values, node, ScalarOp::Sin)
 }
 
 fn require_float_fmod(program: &[Op], node: &NodeProto<'_>, lhs: &Value) -> Result<(), LowerError> {

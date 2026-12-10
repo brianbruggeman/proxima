@@ -2969,3 +2969,14 @@ fn onnx_lower_extra_mod_integer_names_proximaonnx_5() {
         "{outcome:?}"
     );
 }
+
+// node test test_sin_example: x = [-1, 0, 1] -> [-0.84147096, 0, 0.84147096]
+#[test]
+fn onnx_lower_extra_sin_node_example() {
+    assert_activation_on!(
+        "Sin",
+        Vec::new(),
+        [-1.0, 0.0, 1.0],
+        [-0.841_470_96, 0.0, 0.841_470_96]
+    );
+}
