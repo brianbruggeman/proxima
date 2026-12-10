@@ -789,6 +789,7 @@ pub const SUPPORTED_OPS: &[&str] = &[
     "Tile",
     "GatherElements",
     "Pad",
+    "DepthToSpace",
 ];
 
 fn lower_node(
@@ -905,6 +906,7 @@ fn lower_node(
         "Tile" => movement::lower_tile(program, values, fold, node),
         "GatherElements" => movement::lower_gather_elements(program, values, node),
         "Pad" => movement::lower_pad(program, values, fold, node),
+        "DepthToSpace" => movement::lower_depthtospace(program, values, fold, node),
         other => Err(LowerError::UnsupportedOp {
             name: node.name.to_string(),
             op_type: other.to_string(),

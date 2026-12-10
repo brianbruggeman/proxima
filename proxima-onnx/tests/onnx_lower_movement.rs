@@ -378,3 +378,41 @@ fn pad_negative_begin_with_positive_end_crops_then_pads() {
         vec![5]
     );
 }
+
+// the node tests' input: [1, 8, 2, 3] channels 0..8, rows of three, strided by nine
+const DEPTH_DATA: [ConstantLiteral; 48] = [
+    0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 9.0, 10.0, 11.0, 12.0, 13.0, 14.0, 18.0, 19.0, 20.0, 21.0, 22.0,
+    23.0, 27.0, 28.0, 29.0, 30.0, 31.0, 32.0, 36.0, 37.0, 38.0, 39.0, 40.0, 41.0, 45.0, 46.0, 47.0,
+    48.0, 49.0, 50.0, 54.0, 55.0, 56.0, 57.0, 58.0, 59.0, 63.0, 64.0, 65.0, 66.0, 67.0, 68.0,
+];
+
+const DEPTH_DCR_EXPECTED: [ConstantLiteral; 48] = [
+    0.0, 18.0, 1.0, 19.0, 2.0, 20.0, 36.0, 54.0, 37.0, 55.0, 38.0, 56.0, 3.0, 21.0, 4.0, 22.0, 5.0,
+    23.0, 39.0, 57.0, 40.0, 58.0, 41.0, 59.0, 9.0, 27.0, 10.0, 28.0, 11.0, 29.0, 45.0, 63.0, 46.0,
+    64.0, 47.0, 65.0, 12.0, 30.0, 13.0, 31.0, 14.0, 32.0, 48.0, 66.0, 49.0, 67.0, 50.0, 68.0,
+];
+
+const DEPTH_CRD_EXPECTED: [ConstantLiteral; 48] = [
+    0.0, 9.0, 1.0, 10.0, 2.0, 11.0, 18.0, 27.0, 19.0, 28.0, 20.0, 29.0, 3.0, 12.0, 4.0, 13.0, 5.0,
+    14.0, 21.0, 30.0, 22.0, 31.0, 23.0, 32.0, 36.0, 45.0, 37.0, 46.0, 38.0, 47.0, 54.0, 63.0, 55.0,
+    64.0, 56.0, 65.0, 39.0, 48.0, 40.0, 49.0, 41.0, 50.0, 57.0, 66.0, 58.0, 67.0, 59.0, 68.0,
+];
+
+fn depth_case(mode: &[u8]) -> (Vec<ConstantLiteral>, Vec<u64>) {
+    let attribute = vec![int_attribute("blocksize", 2), str_attribute("mode", mode)];
+    let nodes = vec![node("DepthToSpace", &["x"], &["y"], attribute)];
+    let x = float_tensor("x", &[1, 8, 2, 3], &DEPTH_DATA);
+    run(nodes, vec![x], &["y"]).remove(0)
+}
+
+#[test]
+fn depth_to_space_dcr_matches_the_node_test() {
+    let out = depth_case(b"DCR");
+    assert_close!("dcr", out, DEPTH_DCR_EXPECTED, vec![1, 2, 4, 6]);
+}
+
+#[test]
+fn depth_to_space_crd_matches_the_node_test() {
+    let out = depth_case(b"CRD");
+    assert_close!("crd", out, DEPTH_CRD_EXPECTED, vec![1, 2, 4, 6]);
+}

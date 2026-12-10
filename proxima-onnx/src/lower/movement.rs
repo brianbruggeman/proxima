@@ -386,3 +386,110 @@ pub(super) fn lower_pad(
     bind_output(values, node, 0, padded.node, padded.shape);
     Ok(())
 }
+
+// DCR reads channel slot * channels + c, CRD reads c * block^2 + slot
+fn depth_mode(node: &NodeProto<'_>) -> Result<bool, LowerError> {
+    match attr_str(node, "mode").unwrap_or(b"DCR") {
+        b"DCR" => Ok(false),
+        b"CRD" => Ok(true),
+        other => {
+            let mode = String::from_utf8_lossy(other);
+            Err(reject(
+                node,
+                format!("DepthToSpace mode {mode:?} is not DCR or CRD"),
+            ))
+        }
+    }
+}
+
+fn depth_block(node: &NodeProto<'_>, input: &Value) -> Result<u32, LowerError> {
+    let block = attr_int(node, "blocksize").and_then(|size| u32::try_from(size).ok());
+    let fits =
+        |size: u32| input.shape.len() == 4 && input.shape[1].is_multiple_of(u64::from(size * size));
+    block.filter(|&size| size > 0 && fits(size)).ok_or_else(|| {
+        let shape = &input.shape;
+        reject(node, format!("DepthToSpace needs a positive blocksize dividing the channels of a rank-4 input, got shape {shape:?}"))
+    })
+}
+
+// the source channel for output element (channel, row, column): the block offset (row, column) mod block picks the slot
+fn depth_positions((channel_major, block): (bool, u32), dims: [u32; 3]) -> Vec<u32> {
+    let [channels, rows, columns] = dims;
+    let source = |flat: u32| {
+        let (channel, row, column) = (
+            flat / (rows * columns),
+            flat / columns % rows,
+            flat % columns,
+        );
+        let slot = (row % block) * block + column % block;
+        if channel_major {
+            channel * block * block + slot
+        } else {
+            slot * channels + channel
+        }
+    };
+    (0..channels * rows * columns).map(source).collect()
+}
+
+fn channel_index(
+    program: &mut Vec<Op>,
+    fold: &mut FoldState,
+    node: &NodeProto<'_>,
+    wide: &Value,
+    form: (bool, u32),
+) -> Result<NodeId, LowerError> {
+    let channels = (wide.shape[1] as u32) / (form.1 * form.1);
+    let dims = [channels, wide.shape[2] as u32, wide.shape[3] as u32];
+    let dtype = dtype_or_error(program, wide.node, node)?;
+    let name = (leaf_name(node, "channels"), &dims[..]);
+    Ok(index_leaf(
+        program,
+        fold,
+        dtype,
+        name,
+        &depth_positions(form, dims),
+    ))
+}
+
+// one read over the spatially widened input: a rank-3 index leaf names, per output element, its source channel
+fn channel_read(
+    program: &mut Vec<Op>,
+    fold: &mut FoldState,
+    node: &NodeProto<'_>,
+    wide: &Value,
+    form: (bool, u32),
+) -> Result<Value, LowerError> {
+    let index = channel_index(program, fold, node, wide, form)?;
+    let id = computed_read(program, wide.node, (4, 1), index, (&[1, 2, 3], 1));
+    let mut shape = wide.shape.clone();
+    shape[1] /= u64::from(form.1 * form.1);
+    Ok(Value {
+        node: id,
+        shape,
+        view: None,
+        flatten_source: None,
+    })
+}
+
+/// `DepthToSpace(input; blocksize, mode = "DCR")` on NCHW: height and width are
+/// each widened by [`gather_positions`] (every position repeated `blocksize`
+/// times), then one channel read ([`computed_read`]) picks, per output element,
+/// the channel its block slot lives in (`DCR`: slot-major, `CRD`:
+/// channel-major). Three reads over [`index_leaf`]s, no reshape or transpose.
+pub(super) fn lower_depthtospace(
+    program: &mut Vec<Op>,
+    values: &mut BTreeMap<String, Value>,
+    fold: &mut FoldState,
+    node: &NodeProto<'_>,
+) -> Result<(), LowerError> {
+    let input = lookup_materialized(program, values, node, 0)?;
+    let (block, channel_major) = (depth_block(node, &input)?, depth_mode(node)?);
+    let repeated = |extent: u64| (0..extent as u32 * block).map(|at| at / block).collect();
+    let tall: Vec<u32> = repeated(input.shape[2]);
+    let tall = gather_positions(program, fold, node, (&input, 2, "rows"), &tall)?;
+    let wide: Vec<u32> = repeated(input.shape[3]);
+    let wide = gather_positions(program, fold, node, (&tall, 3, "columns"), &wide)?;
+    let out = channel_read(program, fold, node, &wide, (channel_major, block))?;
+    bind_output(values, node, 0, out.node, out.shape);
+    Ok(())
+}
