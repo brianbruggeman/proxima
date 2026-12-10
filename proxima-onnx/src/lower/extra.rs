@@ -1144,6 +1144,27 @@ pub(super) fn lower_clip(
     Ok(())
 }
 
+/// `Clip(source, low, high)` over one already-read operand, the two
+/// [`nan_propagating`] clamps [`lower_clip`] composes, for a bound known at
+/// lower time.
+pub(super) fn clip_to_bounds(
+    program: &mut Vec<Op>,
+    (source, pattern): (NodeId, IndexPattern),
+    (low, high): (ConstantLiteral, ConstantLiteral),
+) -> NodeId {
+    let rank = pattern.iter_rank as usize;
+    let scalar = || scalar_broadcast_pattern(rank);
+    let low_bound = constant_scalar(program, low);
+    let floored = nan_propagating(
+        program,
+        ScalarOp::Maximum,
+        [(source, pattern), (low_bound, scalar())],
+    );
+    let high_bound = constant_scalar(program, high);
+    let operands = [(floored, identity_pattern(rank)), (high_bound, scalar())];
+    nan_propagating(program, ScalarOp::Minimum, operands)
+}
+
 /// The axes a `Reduce*` node reduces, resolved once for the whole family:
 /// `axes` from the second input (opset 18) or the attribute (earlier),
 /// negatives wrapped, an empty set meaning every axis unless

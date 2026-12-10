@@ -45,7 +45,7 @@ use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
-use proxima_numeric::{DType, NumericFormat, Specials, decode_blocks};
+use proxima_numeric::{DType, NumericFormat, SignEncoding, Specials, decode_blocks};
 pub use proxima_tensor::Lowered;
 use proxima_tensor::op::ConstantLiteral;
 use proxima_tensor::{
@@ -5498,7 +5498,37 @@ fn lower_cast(
         .to_dtype()
         .ok_or(LowerError::UnknownElementType { data_type: id })?;
     refuse_unsaturated(node, dtype)?;
+    let input = saturate_float8(program, node, input, dtype)?;
     retag_input(program, values, node, (&input, dtype))
+}
+
+/// `saturate=1` (the default) to a signed one-byte float layout whose store
+/// does not clamp: `Clip(input, -max_normal, max_normal)` of the target's own
+/// layout, so an overflow lands on the bound, `-inf` on `-max_normal`, and NaN
+/// stays NaN through [`extra::clip_to_bounds`]. Any other target passes
+/// through.
+fn saturate_float8(
+    program: &mut Vec<Op>,
+    node: &NodeProto<'_>,
+    input: Value,
+    dtype: DType,
+) -> Result<Value, LowerError> {
+    let DType::Layout(layout) = dtype else {
+        return Ok(input);
+    };
+    let narrowing = dtype.is_float()
+        && dtype.size_bytes() == 1
+        && layout.sign == SignEncoding::Magnitude
+        && layout.specials != Specials::SaturateOnOverflow
+        && attr_int(node, "saturate") != Some(0);
+    if !narrowing || !dtype_or_error(program, input.node, node)?.is_float() {
+        return Ok(input);
+    }
+    let read = physical_read(node, &[&input])?;
+    let bound = layout.max_normal();
+    let operand = (input.node, read.patterns[0].clone());
+    let id = extra::clip_to_bounds(program, operand, (-bound, bound));
+    Ok(read.output(id))
 }
 
 // the store of a saturating layout always clamps, and no node carries an overflow policy yet
@@ -5582,6 +5612,7 @@ fn lower_castlike(
     let dtype = like_dtype(program, values, fold, node)?;
     refuse_unsaturated(node, dtype)?;
     let input = lookup(values, node, 0)?.clone();
+    let input = saturate_float8(program, node, input, dtype)?;
     retag_input(program, values, node, (&input, dtype))
 }
 
@@ -14465,11 +14496,20 @@ mod tests {
         op_type: &'static str,
         inputs: &[NamedInput<'_>],
     ) -> Vec<ConstantLiteral> {
+        evaluate_attributed_node(op_type, inputs, Vec::new())
+    }
+
+    fn evaluate_attributed_node(
+        op_type: &'static str,
+        inputs: &[NamedInput<'_>],
+        attribute: Vec<AttributeProto<'static>>,
+    ) -> Vec<ConstantLiteral> {
         let node = NodeProto {
             input: inputs.iter().map(|(name, _, _)| *name).collect(),
             output: vec!["y"],
             op_type,
             name: "under_test",
+            attribute,
             ..NodeProto::default()
         };
         let graph = GraphProto {
@@ -14497,10 +14537,26 @@ mod tests {
             .iter()
             .map(|(name, data)| (name.as_str(), data.as_slice()))
             .collect();
-        let output = lowered.graph_outputs[0].1;
-        let evaluated =
-            evaluate_named(&lowered.program, &[], &named, &[output]).expect("evaluate node");
+        let (program, output) = value_before_retag(&lowered.program, lowered.graph_outputs[0].1);
+        let evaluated = evaluate_named(program, &[], &named, &[output]).expect("evaluate node");
         evaluated.get(output).expect("y present").0.to_vec()
+    }
+
+    // a float8 element has no cpu row on this base, so a Cast is read at the
+    // value feeding its retag: the f32 the saturating clip produced
+    fn value_before_retag(program: &[Op], output: NodeId) -> (&[Op], NodeId) {
+        match &program[output.0 as usize] {
+            Op::Elementwise {
+                dtype,
+                body: ScalarOp::Identity,
+                operands,
+                ..
+            } if dtype.size_bytes() == 1 => {
+                let source = operands[0].0;
+                (&program[..=source.0 as usize], source)
+            }
+            _ => (program, output),
+        }
     }
 
     fn nan_pattern(values: &[ConstantLiteral]) -> Vec<bool> {
@@ -14574,5 +14630,60 @@ mod tests {
         assert_eq!(nan_pattern(&out), [true, false, false, false]);
         assert_eq!(&out[1..], &[0.0, 0.5, 1.0]);
         assert_ne!(&out[1..], &[0.0, 0.5, 9.0], "control");
+    }
+
+    fn cast_attributes(to: i64, saturate: Option<i64>) -> Vec<AttributeProto<'static>> {
+        let target = AttributeProto {
+            name: "to",
+            i: to,
+            ..AttributeProto::default()
+        };
+        let policy = saturate.map(|value| AttributeProto {
+            name: "saturate",
+            i: value,
+            ..AttributeProto::default()
+        });
+        core::iter::once(target).chain(policy).collect()
+    }
+
+    fn cast_to_float8(to: i64, saturate: Option<i64>) -> Vec<ConstantLiteral> {
+        let data = [1000.0, -ConstantLiteral::INFINITY, NOT_A_NUMBER, 1.5];
+        let inputs = [("x", &[4][..], &data[..])];
+        evaluate_attributed_node("Cast", &inputs, cast_attributes(to, saturate))
+    }
+
+    #[test]
+    fn cast_to_float8_e4m3fn_saturates_overflow_and_negative_infinity() {
+        let out = cast_to_float8(17, None);
+        let bound = ConstantLiteral::from(448u16);
+        assert_eq!(out[0], bound);
+        assert_eq!(out[1], -bound);
+        assert_eq!(out[3], 1.5);
+        assert_ne!(out[0], bound * 2.0, "control");
+    }
+
+    #[test]
+    fn cast_to_float8_e4m3fn_keeps_nan_nan() {
+        let out = cast_to_float8(17, Some(1));
+        assert!(out[2].is_nan());
+        assert!(!out[3].is_nan(), "control");
+    }
+
+    #[test]
+    fn cast_to_float8_e5m2_saturates_to_its_own_max_normal() {
+        let out = cast_to_float8(19, None);
+        let bound = ConstantLiteral::from(57344u16);
+        assert_eq!(out[0], 1000.0);
+        assert_eq!(out[1], -bound);
+        assert!(out[2].is_nan());
+        assert_ne!(out[1], bound, "control");
+    }
+
+    #[test]
+    fn cast_to_float8_without_saturation_leaves_overflow_to_the_store() {
+        let out = cast_to_float8(17, Some(0));
+        assert_eq!(out[0], 1000.0);
+        assert_eq!(out[1], -ConstantLiteral::INFINITY);
+        assert_ne!(out[0], ConstantLiteral::from(448u16), "control");
     }
 }
