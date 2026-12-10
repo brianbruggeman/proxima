@@ -155,3 +155,6 @@ required-features = ["epilogue-profile-diag"]
 [[example]]
 name = "onnx_census"
 required-features = ["std"]
+
+[build-dependencies]
+proxima-build.workspace = true

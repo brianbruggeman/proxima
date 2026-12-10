@@ -13,3 +13,5 @@
 /// `OnnxParserConfig::max_len_delimited_field` seeds from this and can be
 /// overridden per-process.
 pub const MAX_LEN_DELIMITED_FIELD: u64 = 1 << 40;
+
+include!(concat!(env!("OUT_DIR"), "/onnx_element_names.rs"));

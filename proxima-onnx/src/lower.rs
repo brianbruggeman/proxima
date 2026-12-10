@@ -45,7 +45,7 @@ use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
-use proxima_numeric::DType;
+use proxima_numeric::{DType, NumericFormat};
 pub use proxima_tensor::Lowered;
 use proxima_tensor::op::ConstantLiteral;
 use proxima_tensor::{
@@ -57,6 +57,7 @@ use thiserror::Error;
 use crate::messages::{
     AttributeProto, DimensionValue, GraphProto, NodeProto, TensorProto, TypeValue, ValueInfoProto,
 };
+use crate::sized::ONNX_ELEMENT_NAMES;
 
 mod extra;
 mod movement;
@@ -100,6 +101,9 @@ pub enum LowerError {
         "initializer {name:?} declares data_type {data_type} with no float_data/raw_data payload this lowering can decode"
     )]
     UndecodableInitializer { name: String, data_type: i32 },
+
+    #[error("onnx element type {data_type} has no numeric format in onnx-element-types.toml")]
+    UnknownElementType { data_type: i32 },
 
     #[error("graph {name:?} has no nodes")]
     EmptyGraph { name: String },
@@ -8688,6 +8692,23 @@ pub fn decode_numeric_tensor(tensor: &TensorProto<'_>) -> Result<Vec<f32>, Lower
     })
 }
 
+/// The numeric format an ONNX `TensorProto.data_type` id denotes: the id is
+/// looked up in the build-baked [`ONNX_ELEMENT_NAMES`] (from
+/// `onnx-element-types.toml`) and the name resolves through
+/// [`NumericFormat::from_name`] -- no match arm per type.
+///
+/// # Errors
+///
+/// [`LowerError::UnknownElementType`] when the id is absent from the map
+/// (string, complex, or outside 1-23) or its name no format claims.
+pub fn element_format(data_type: i32) -> Result<NumericFormat, LowerError> {
+    ONNX_ELEMENT_NAMES
+        .iter()
+        .find(|(id, _)| *id == data_type)
+        .and_then(|(_, name)| NumericFormat::from_name(name))
+        .ok_or(LowerError::UnknownElementType { data_type })
+}
+
 /// A graph input's declared dtype, via [`onnx_dtype_to_op_dtype`] --
 /// defaults to [`DType::FLOAT32`] if the type is missing or not a plain
 /// tensor, matching [`value_info_shape`]'s own error path shape (a caller
@@ -8765,6 +8786,36 @@ mod tests {
 
     use super::*;
     use crate::messages::{Dimension, TensorShapeProto, TypeProto, TypeProtoTensor};
+
+    #[test]
+    fn element_format_maps_or_names_the_id_for_all_23_ids() {
+        let mut mapped = 0usize;
+        let mut refused = 0usize;
+        for data_type in 1..=23 {
+            match element_format(data_type) {
+                Ok(_) => mapped += 1,
+                Err(LowerError::UnknownElementType { data_type: named }) => {
+                    assert_eq!(named, data_type);
+                    refused += 1;
+                }
+                Err(other) => panic!("id {data_type}: unexpected {other}"),
+            }
+        }
+        assert_eq!(mapped + refused, 23);
+        assert_eq!(refused, 3, "string (8), complex64 (14), complex128 (15)");
+        for data_type in [8, 14, 15, 0, 24] {
+            assert!(element_format(data_type).is_err(), "id {data_type}");
+        }
+    }
+
+    #[test]
+    fn every_emitted_element_name_resolves_through_from_name() {
+        assert_eq!(ONNX_ELEMENT_NAMES.len(), 20);
+        for (id, name) in ONNX_ELEMENT_NAMES {
+            let resolved = NumericFormat::from_name(name).expect("emitted name must resolve");
+            assert_eq!(element_format(id).ok(), Some(resolved), "id {id}: {name}");
+        }
+    }
 
     fn input_value_info(name: &'static str, dims: &[i64]) -> ValueInfoProto<'static> {
         let shape = TensorShapeProto {

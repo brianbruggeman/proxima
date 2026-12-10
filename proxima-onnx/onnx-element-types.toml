@@ -1,0 +1,25 @@
+# onnx TensorProto.DataType id -> proxima_numeric NumericFormat::from_name spelling.
+# string (8), complex64 (14) and complex128 (15) are absent on purpose: they have no
+# numeric format and are refused by id. override one id at build time with
+# PROXIMA_ONNX_ELEMENT_<ID>=<name>.
+[element]
+1 = "float32"
+2 = "uint8"
+3 = "int8"
+4 = "uint16"
+5 = "int16"
+6 = "int32"
+7 = "int64"
+9 = "bool"
+10 = "float16"
+11 = "float64"
+12 = "uint32"
+13 = "uint64"
+16 = "bfloat16"
+17 = "float8_e4m3fn"
+18 = "float8_e4m3fnuz"
+19 = "float8_e5m2"
+20 = "float8_e5m2fnuz"
+21 = "uint4"
+22 = "int4"
+23 = "e2m1"
