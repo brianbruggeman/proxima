@@ -2980,3 +2980,14 @@ fn onnx_lower_extra_sin_node_example() {
         [-0.841_470_96, 0.0, 0.841_470_96]
     );
 }
+
+// node test test_cos_example: x = [-1, 0, 1] -> [0.5403023, 1, 0.5403023]
+#[test]
+fn onnx_lower_extra_cos_node_example() {
+    assert_activation_on!(
+        "Cos",
+        Vec::new(),
+        [-1.0, 0.0, 1.0],
+        [0.540_302_3, 1.0, 0.540_302_3]
+    );
+}

@@ -2714,6 +2714,15 @@ pub(super) fn lower_sin(
     lower_unary_primitive(program, values, node, ScalarOp::Sin)
 }
 
+/// `Cos(x)`: one [`ScalarOp::Cos`] through [`pointwise`].
+pub(super) fn lower_cos(
+    program: &mut Vec<Op>,
+    values: &mut alloc::collections::BTreeMap<String, Value>,
+    node: &NodeProto<'_>,
+) -> Result<(), LowerError> {
+    lower_unary_primitive(program, values, node, ScalarOp::Cos)
+}
+
 fn require_float_fmod(program: &[Op], node: &NodeProto<'_>, lhs: &Value) -> Result<(), LowerError> {
     let integer = !program[lhs.node.0 as usize].dtype().is_float();
     match (integer, attr_int(node, "fmod").unwrap_or(0)) {
