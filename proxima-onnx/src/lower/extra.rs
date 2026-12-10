@@ -2904,6 +2904,16 @@ pub(super) fn lower_hann_window(
     lower_cosine_window(program, values, node, fold, (0.5, 0.5, 0.0))
 }
 
+/// `HammingWindow(size; output_datatype = 1, periodic = 1)`: `25/46 - 21/46 cos(2 pi n / N)`.
+pub(super) fn lower_hamming_window(
+    program: &mut Vec<Op>,
+    values: &mut alloc::collections::BTreeMap<String, Value>,
+    fold: &FoldState,
+    node: &NodeProto<'_>,
+) -> Result<(), LowerError> {
+    lower_cosine_window(program, values, node, fold, (25.0 / 46.0, 21.0 / 46.0, 0.0))
+}
+
 fn require_float_fmod(program: &[Op], node: &NodeProto<'_>, lhs: &Value) -> Result<(), LowerError> {
     let integer = !program[lhs.node.0 as usize].dtype().is_float();
     match (integer, attr_int(node, "fmod").unwrap_or(0)) {

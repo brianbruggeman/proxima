@@ -107,6 +107,21 @@ fn hann_window_symmetric_uses_size_minus_one() -> Outcome {
     Ok(())
 }
 
+// node test test_hammingwindow: size = 10, periodic = 1 -> 25/46 - 21/46 cos(2 pi n / 10)
+#[test]
+fn hamming_window_matches_the_node_test_formula() -> Outcome {
+    let actual = window_of("HammingWindow", None, 10.0)?;
+
+    assert_eq!(actual.len(), 10, "one sample per size point");
+    assert_close!(
+        "hamming",
+        &actual[..3],
+        [0.086_956_52, 0.174_144_42, 0.402_405_3]
+    );
+    assert_close!("hamming midpoint", &actual[5..6], [1.0]);
+    Ok(())
+}
+
 // a non-float output_datatype waits for typed evaluation (PROXIMAONNX-98)
 #[test]
 fn window_output_datatype_other_than_float_names_proximaonnx_98() {
