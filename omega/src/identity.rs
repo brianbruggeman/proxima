@@ -544,6 +544,8 @@ pub(crate) fn op_token(op: ScalarOp) -> &'static str {
         ScalarOp::Ceil => "ceil",
         ScalarOp::RoundEven => "round",
         ScalarOp::Trunc => "trunc",
+        ScalarOp::Sin => "sin",
+        ScalarOp::Cos => "cos",
         ScalarOp::Greater => "greater",
         ScalarOp::Equal => "equal",
         ScalarOp::Select => "select",

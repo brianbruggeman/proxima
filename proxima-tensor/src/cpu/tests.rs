@@ -18072,3 +18072,73 @@ fn evaluated_get_is_none_for_int64_and_dtype_of_names_it() {
     assert_eq!(evaluated.dtype_of(node), Some(held_dtype));
     assert_eq!(evaluated.dtype_of(NodeId(9)), None);
 }
+
+/// Evaluates `body` over the values, returning the results; the element type comes from the literals.
+macro_rules! evaluate_unary_body {
+    ($body:expr, $values:expr) => {{
+        let values = $values;
+        let mut program = Vec::new();
+        let dtype = element_dtype(&values);
+        let input = block(&mut program, dtype, &[Extent::Static(values.len() as u32)]);
+        let output = append(
+            &mut program,
+            Op::Elementwise {
+                dtype,
+                body: $body,
+                operands: alloc::vec![(input, IndexMap::Affine(map::projection(1, &[0])))],
+                name: None,
+            },
+        );
+        let blocks = [values.as_slice()];
+        let evaluated = evaluate(&program, &[], &blocks, &[output]).expect("unary body evaluates");
+        evaluated.root().to_vec()
+    }};
+}
+
+#[test]
+fn sin_matches_the_node_example_values_and_the_domain_edges() {
+    let infinity = 3.0e38 * 4.0;
+    let values = [-1.0, 0.0, 1.0, infinity * 0.0, infinity, -infinity];
+    let found = evaluate_unary_body!(ScalarOp::Sin, values);
+    let expected = [-0.841_470_96, 0.0, 0.841_470_96];
+    assert_eq!(found.len(), 6, "one result per input");
+    for (position, want) in expected.iter().enumerate() {
+        assert!(
+            (found[position] - want).abs() < 1e-6,
+            "sin at {position}: {} vs {want}",
+            found[position]
+        );
+    }
+    assert!(found[3].is_nan(), "NaN passes through");
+    assert!(found[4].is_nan(), "sin of infinity is NaN");
+    assert!(found[5].is_nan(), "sin of negative infinity is NaN");
+    let altered = expected.map(|value| value + 0.1);
+    assert!(
+        (found[0] - altered[0]).abs() > 1e-3,
+        "an altered expectation must not match"
+    );
+}
+
+#[test]
+fn cos_matches_the_node_example_values_and_the_domain_edges() {
+    let infinity = 3.0e38 * 4.0;
+    let values = [-1.0, 0.0, 1.0, infinity * 0.0, infinity, -infinity];
+    let found = evaluate_unary_body!(ScalarOp::Cos, values);
+    let expected = [0.540_302_3, 1.0, 0.540_302_3];
+    assert_eq!(found.len(), 6, "one result per input");
+    for (position, want) in expected.iter().enumerate() {
+        assert!(
+            (found[position] - want).abs() < 1e-6,
+            "cos at {position}: {} vs {want}",
+            found[position]
+        );
+    }
+    assert!(found[3].is_nan(), "NaN passes through");
+    assert!(found[4].is_nan(), "cos of infinity is NaN");
+    assert!(found[5].is_nan(), "cos of negative infinity is NaN");
+    let altered = expected.map(|value| value + 0.1);
+    assert!(
+        (found[0] - altered[0]).abs() > 1e-3,
+        "an altered expectation must not match"
+    );
+}

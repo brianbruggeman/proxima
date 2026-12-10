@@ -37,6 +37,8 @@ pub(crate) fn scalar_op_expr(op: ScalarOp, args: &[&str]) -> String {
         ScalarOp::Ceil => format!("ceil({})", args[0]),
         ScalarOp::RoundEven => Wgsl::default().intrinsic(Intrinsic::RoundEven, args),
         ScalarOp::Trunc => format!("trunc({})", args[0]),
+        ScalarOp::Sin => format!("sin({})", args[0]),
+        ScalarOp::Cos => format!("cos({})", args[0]),
         ScalarOp::Greater => format!("select(0.0, 1.0, {} > {})", args[0], args[1]),
         ScalarOp::Equal => format!("select(0.0, 1.0, {} == {})", args[0], args[1]),
         ScalarOp::Select => format!("select({}, {}, {} != 0.0)", args[2], args[1], args[0]),
@@ -65,6 +67,8 @@ fn subgroup_combine_fn(op: ScalarOp) -> Option<&'static str> {
         | ScalarOp::Ceil
         | ScalarOp::RoundEven
         | ScalarOp::Trunc
+        | ScalarOp::Sin
+        | ScalarOp::Cos
         | ScalarOp::Greater
         | ScalarOp::Equal
         | ScalarOp::Select => None,

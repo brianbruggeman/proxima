@@ -294,3 +294,27 @@ fn metal_elementwise_kernel_text_spells_trunc_through_the_dialect() {
         "the control token must not appear: {rendered}"
     );
 }
+
+#[test]
+fn metal_elementwise_kernel_text_spells_sin_through_the_dialect() {
+    let dtype = elementwise_tanh_op(1).dtype;
+    let bound = elementwise_program(&[4], dtype, ScalarOp::Sin, &[vec![0]]);
+    let rendered = render_pinned(&bound, &EmitKnobs::default());
+    assert!(rendered.contains("sin("), "the kernel names sin");
+    assert!(
+        !rendered.contains("cos("),
+        "the control token must not appear: {rendered}"
+    );
+}
+
+#[test]
+fn metal_elementwise_kernel_text_spells_cos_through_the_dialect() {
+    let dtype = elementwise_tanh_op(1).dtype;
+    let bound = elementwise_program(&[4], dtype, ScalarOp::Cos, &[vec![0]]);
+    let rendered = render_pinned(&bound, &EmitKnobs::default());
+    assert!(rendered.contains("cos("), "the kernel names cos");
+    assert!(
+        !rendered.contains("sin("),
+        "the control token must not appear: {rendered}"
+    );
+}

@@ -8,9 +8,9 @@ Incumbent: `candle-core` 0.9.1, the cargo registry copy (version at `candle-core
 
 | question | omega / proxima | candle-core 0.9.1 |
 |---|---|---|
-| tensor type | none. A program is a `Vec<Op>`, `Op` at `proxima-tensor/src/op.rs:221`; "no tensor object and no operators", `omega/README.md:35` | `Tensor(Arc<Tensor_>)`, cheap clone, `candle-core-0.9.1/src/tensor.rs:68`; `matmul` is a method, `:1246` |
+| tensor type | none. A program is a `Vec<Op>`, `Op` at `proxima-tensor/src/op.rs:227`; "no tensor object and no operators", `omega/README.md:35` | `Tensor(Arc<Tensor_>)`, cheap clone, `candle-core-0.9.1/src/tensor.rs:68`; `matmul` is a method, `:1246` |
 | execution model | plan once, then execute: `plan_named_with_config` then `execute_plan_named` (`omega/README.md:6-7`) | eager; each op runs when called, with a recorded `Op` per tensor when tracked (`track_op`, `candle-core-0.9.1/src/tensor.rs:547`) |
-| gradient | `differentiate` builds a backward program, `proxima-autograd/src/adjoint.rs:214` | `Tensor::backward` returns a `GradStore`, `candle-core-0.9.1/src/backprop.rs:164,729` |
+| gradient | `differentiate` builds a backward program, `proxima-autograd/src/adjoint.rs:214` | `Tensor::backward` returns a `GradStore`, `candle-core-0.9.1/src/backprop.rs:170,729` |
 | backends | `Engine::{Cpu, Gpu}` `omega/src/backend.rs:152`; `GpuDriver::{Metal, Wgpu, Cuda, Hip}` `:236`; MSL, WGSL, CUDA C emitters in `omega/src/msl/`, `omega/src/wgsl.rs`, `omega/src/cuda.rs` | `Device::{Cpu, Cuda, Metal}`, `candle-core-0.9.1/src/device.rs:16-20`; features `cuda`, `cudnn`, `metal`, `mkl`, `accelerate`, `candle-core-0.9.1/Cargo.toml:33-56` |
 | selecting a backend | `RuntimeConfig` engine and driver fields, a config edit (`omega/README.md:10`) | a `Device` value passed at tensor creation (`load(filename, &Device)`, `candle-core-0.9.1/src/safetensors.rs:245`) |
 | dtypes | `proxima_numeric::DType` over configurable float layouts, e.g. `BFLOAT16` is `Layout(FloatLayout::BF16)`, `proxima-numeric/src/dtype.rs:66` | closed enum `U8, U32, I64, BF16, F16, F32, F64`, `candle-core-0.9.1/src/dtype.rs:8-22` |

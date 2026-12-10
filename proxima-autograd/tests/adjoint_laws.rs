@@ -526,6 +526,16 @@ fn d_erf(x: f32) -> f32 {
     (2.0 / core::f32::consts::PI.sqrt()) * (-x * x).exp()
 }
 
+// central difference: the finite-difference oracle for the trigonometric primitives, in the operand's own precision
+const D_SIN: UnaryDerivative = |x| {
+    let step = 1e-2;
+    ((x + step).sin() - (x - step).sin()) / (2.0 * step)
+};
+const D_COS: UnaryDerivative = |x| {
+    let step = 1e-2;
+    ((x + step).cos() - (x - step).cos()) / (2.0 * step)
+};
+
 /// Wraps `body(x)` as `loss = sum(body(x) * weight)`, differentiates once,
 /// and recovers `body'(x)` by dividing the system's own `grad_x` by the
 /// independently bound `weight` -- the seed must not be trivially `1.0` at
@@ -540,6 +550,8 @@ fn d_erf(x: f32) -> f32 {
 #[case::square_root(ScalarOp::SquareRoot, &[0.6_f32, 1.4, 2.1, 3.3], d_sqrt as UnaryDerivative)]
 #[case::tanh(ScalarOp::Tanh, &[0.6_f32, -1.4, 2.1, 0.3], d_tanh as UnaryDerivative)]
 #[case::erf(ScalarOp::Erf, &[0.6_f32, -1.4, 2.1, 0.3], d_erf as UnaryDerivative)]
+#[case::sin(ScalarOp::Sin, &[0.6, -1.4, 2.1, 0.3], D_SIN)]
+#[case::cos(ScalarOp::Cos, &[0.6, -1.4, 2.1, 0.3], D_COS)]
 async fn unary_scalar_op_local_derivative_matches_the_closed_form(
     #[case] body: ScalarOp,
     #[case] x_values: &[f32],

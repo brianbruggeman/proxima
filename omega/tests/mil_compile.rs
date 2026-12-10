@@ -161,7 +161,7 @@ fn mil_compile_probe_compiled_operator_multiset_equals_emitted_multiset() {
 
     let emitted = emitted_operators(&package);
     let kept = compiled_operators(&compiled);
-    assert_eq!(emitted.values().sum::<usize>(), 46);
+    assert_eq!(emitted.values().sum::<usize>(), 48);
     assert_eq!(kept, emitted);
 }
 

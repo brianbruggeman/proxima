@@ -642,6 +642,29 @@ fn differentiate_elementwise(
                 (slope, full),
             ))]
         }
+        ScalarOp::Sin => {
+            let (x, map_x) = operands[0].clone();
+            let cosine = expr::unary(program, dtype, ScalarOp::Cos, (x, map_x));
+            vec![Some(expr::binary(
+                program,
+                dtype,
+                ScalarOp::Multiply,
+                (gradient, full.clone()),
+                (cosine, full),
+            ))]
+        }
+        ScalarOp::Cos => {
+            let (x, map_x) = operands[0].clone();
+            let sine = expr::unary(program, dtype, ScalarOp::Sin, (x, map_x));
+            let negated = expr::unary(program, dtype, ScalarOp::Negate, (sine, full.clone()));
+            vec![Some(expr::binary(
+                program,
+                dtype,
+                ScalarOp::Multiply,
+                (gradient, full.clone()),
+                (negated, full),
+            ))]
+        }
         ScalarOp::Greater
         | ScalarOp::Equal
         | ScalarOp::Floor

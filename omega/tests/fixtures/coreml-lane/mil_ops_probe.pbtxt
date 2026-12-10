@@ -62,6 +62,8 @@ mlProgram {
       operations { type: "ceil" inputs { key: "x" value { arguments { name: "a" } } } outputs { name: "v_ceil" type { tensorType { dataType: FLOAT32 rank: 2 dimensions { constant { size: 2 } } dimensions { constant { size: 4 } } } } } }
       operations { type: "round" inputs { key: "x" value { arguments { name: "a" } } } outputs { name: "v_round" type { tensorType { dataType: FLOAT32 rank: 2 dimensions { constant { size: 2 } } dimensions { constant { size: 4 } } } } } }
       operations { type: "sign" inputs { key: "x" value { arguments { name: "a" } } } outputs { name: "v_sign" type { tensorType { dataType: FLOAT32 rank: 2 dimensions { constant { size: 2 } } dimensions { constant { size: 4 } } } } } }
+      operations { type: "sin" inputs { key: "x" value { arguments { name: "a" } } } outputs { name: "v_sin" type { tensorType { dataType: FLOAT32 rank: 2 dimensions { constant { size: 2 } } dimensions { constant { size: 4 } } } } } }
+      operations { type: "cos" inputs { key: "x" value { arguments { name: "a" } } } outputs { name: "v_cos" type { tensorType { dataType: FLOAT32 rank: 2 dimensions { constant { size: 2 } } dimensions { constant { size: 4 } } } } } }
     } }
   } }
 }

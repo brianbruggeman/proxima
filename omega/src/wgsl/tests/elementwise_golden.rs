@@ -223,3 +223,25 @@ fn a_trunc_elementwise_kernel_text_spells_the_dialect_intrinsic() {
         "the control token must not appear"
     );
 }
+
+#[test]
+fn a_sin_elementwise_kernel_text_spells_the_dialect_intrinsic() {
+    let bound = elementwise_golden_program(vec![4], ScalarOp::Sin, vec![vec![0]]);
+    let kernel = emit_wgsl(&bound, WgslCaps::default()).expect("sin emits");
+    assert!(kernel.source.contains("sin("), "the kernel names sin");
+    assert!(
+        !kernel.source.contains("cos("),
+        "the control token must not appear"
+    );
+}
+
+#[test]
+fn a_cos_elementwise_kernel_text_spells_the_dialect_intrinsic() {
+    let bound = elementwise_golden_program(vec![4], ScalarOp::Cos, vec![vec![0]]);
+    let kernel = emit_wgsl(&bound, WgslCaps::default()).expect("cos emits");
+    assert!(kernel.source.contains("cos("), "the kernel names cos");
+    assert!(
+        !kernel.source.contains("sin("),
+        "the control token must not appear"
+    );
+}
