@@ -963,6 +963,30 @@ fn pad_mask_keys(
     concat_pair(program, node, mask, &plain_value(padding, pad_shape), axis)
 }
 
+/// The mask's read at the scores' rank. Grouped scores are
+/// `[batch, kv_heads, group, q, key]`, so a mask head axis of `q_heads` is
+/// read as `kv_head * group + sub_head` through [`head_axis`], the same
+/// order `group_scores` reads Q with; a unit axis broadcasts.
+fn mask_pattern(mask: &Value, scores_shape: &[u64], shape: &AttentionShape) -> IndexPattern {
+    if shape.group == 1 {
+        return operand_pattern(mask, scores_shape);
+    }
+    let leading = 4 - mask.shape.len();
+    let axes = mask
+        .shape
+        .iter()
+        .enumerate()
+        .map(|(index, &extent)| match (extent, leading + index) {
+            (1, _) => AxisIndex::default(),
+            (_, 0) => single_term_axis(0),
+            (_, 1) => head_axis(1, 2, shape.group),
+            (_, 2) => single_term_axis(3),
+            _ => single_term_axis(4),
+        })
+        .collect();
+    IndexPattern { iter_rank: 5, axes }
+}
+
 /// The additive or boolean attention mask, broadcast to the scores. A float
 /// mask adds; a bool mask selects `-inf` where false.
 fn apply_mask(
@@ -981,7 +1005,7 @@ fn apply_mask(
     let mask = lookup_materialized(program, values, node, 3)?;
     let mask = fit_mask(program, node, mask, is_bool, shape)?;
     let rank = scores.shape.len();
-    let pattern = operand_pattern(&mask, &scores.shape);
+    let pattern = mask_pattern(&mask, &scores.shape, shape);
     let id = if is_bool {
         let negative_infinity = scalar_constant(program, dtype, ConstantLiteral::NEG_INFINITY);
         build_elementwise_dtype(

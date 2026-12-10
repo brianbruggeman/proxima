@@ -913,3 +913,85 @@ fn a_window_size_below_negative_one_refuses_naming_the_value() {
     ]);
     assert!(message.contains("right_window_size -2"), "{message}");
 }
+
+fn grouped_mask_run(
+    q_heads: i64,
+    kv_heads: i64,
+    mask: Fixture,
+    values: Vec<ConstantLiteral>,
+) -> (Vec<ConstantLiteral>, Vec<u64>) {
+    let q: Fixture = (vec![1, q_heads, 1, 1], vec![1.0; q_heads as usize]);
+    let keys = [0.0, 1.0].repeat(kv_heads as usize);
+    let k: Fixture = (vec![1, kv_heads, 2, 1], keys);
+    let v: Fixture = (vec![1, kv_heads, 2, 1], values);
+    let inputs = [("Q", &q), ("K", &k), ("V", &v), ("attn_mask", &mask)];
+    run_node(&inputs, &["Y"], Vec::new())
+        .into_iter()
+        .next()
+        .expect("Y")
+}
+
+const MASKED: ConstantLiteral = ConstantLiteral::NEG_INFINITY;
+
+// hand-derived: q_heads 2, kv_heads 1, one query, two keys, head size 1. head 0's mask row
+// [0, -inf] leaves key 0 (V = 10); head 1's row [-inf, 0] leaves key 1 (V = 20).
+#[test]
+fn a_per_head_mask_steers_each_query_head_of_a_single_key_head() {
+    let mask: Fixture = (vec![1, 2, 1, 2], vec![0.0, MASKED, MASKED, 0.0]);
+    let out = grouped_mask_run(2, 1, mask, vec![10.0, 20.0]);
+    assert_close!(
+        "per-head mask, one key head",
+        out,
+        [10.0, 20.0],
+        vec![1, 2, 1, 1]
+    );
+}
+
+// hand-derived: q_heads 4, kv_heads 2 (group 2), V rows [10, 20] and [30, 40]. mask rows by q head:
+// [0, -inf], [-inf, 0], [-inf, 0], [0, -inf] pick key 0, 1, 1, 0 of key heads 0, 0, 1, 1: 10, 20, 40, 30.
+#[test]
+fn a_per_head_mask_reads_q_heads_as_key_head_then_group() {
+    let rows = [0.0, MASKED, MASKED, 0.0, MASKED, 0.0, 0.0, MASKED];
+    let mask: Fixture = (vec![1, 4, 1, 2], rows.to_vec());
+    let out = grouped_mask_run(4, 2, mask, vec![10.0, 20.0, 30.0, 40.0]);
+    assert_close!(
+        "per-head mask, grouped",
+        out,
+        [10.0, 20.0, 40.0, 30.0],
+        vec![1, 4, 1, 1]
+    );
+}
+
+#[test]
+fn a_mask_head_extent_that_is_not_q_heads_or_one_refuses_naming_both_shapes() {
+    let q: Fixture = (vec![1, 4, 1, 1], vec![1.0; 4]);
+    let k: Fixture = (vec![1, 2, 2, 1], vec![0.0, 1.0, 0.0, 1.0]);
+    let mask: Fixture = (vec![1, 3, 1, 2], vec![0.0; 6]);
+    let node = NodeProto {
+        input: vec!["Q", "K", "V", "attn_mask"],
+        output: vec!["Y"],
+        op_type: "Attention",
+        name: "attention",
+        ..NodeProto::default()
+    };
+    let graph = GraphProto {
+        node: vec![node],
+        name: "attention_graph",
+        initializer: [("Q", &q), ("K", &k), ("V", &k), ("attn_mask", &mask)]
+            .iter()
+            .map(|(name, fixture)| float_tensor(name, &fixture.0, &fixture.1))
+            .collect(),
+        output: vec![ValueInfoProto {
+            name: "Y",
+            ..ValueInfoProto::default()
+        }],
+        ..GraphProto::default()
+    };
+    let message = lower_graph(&graph)
+        .expect_err("3 mask heads for 4 refuse")
+        .to_string();
+    assert!(
+        message.contains("[1, 3, 1, 2]") && message.contains("[1, 4, 1, 2]"),
+        "{message}"
+    );
+}
