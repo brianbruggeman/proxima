@@ -1617,6 +1617,47 @@ pub(super) fn lower_hardmax(
     Ok(())
 }
 
+/// `ArgMax(data; axis = 0, keepdims = 1, select_last_index = 0)`: the
+/// position of the maximum along `axis` through [`lower_arg_extreme`]. NaN is
+/// unspecified by ONNX; here `Equal(NaN, maximum)` is 0, so a NaN is never
+/// the position and the result is the first (or last) tie of the maximum
+/// the `Reduce` kept.
+pub(super) fn lower_argmax(
+    program: &mut Vec<Op>,
+    values: &mut alloc::collections::BTreeMap<String, Value>,
+    node: &NodeProto<'_>,
+) -> Result<(), LowerError> {
+    let maximum = (ScalarOp::Maximum, ReduceInit::NegativeInfinity);
+    lower_arg_extreme(program, values, node, maximum)
+}
+
+/// The shared `ArgMax` / `ArgMin` lowering: [`extreme_position`] of one axis,
+/// bound through a [`ReducePlan`] whose only reduced axis is `axis`, so
+/// `keepdims` behaves like every `Reduce*`. The index is an exact integer in
+/// the input's float dtype until the declared output type converts it.
+fn lower_arg_extreme(
+    program: &mut Vec<Op>,
+    values: &mut alloc::collections::BTreeMap<String, Value>,
+    node: &NodeProto<'_>,
+    extreme: (ScalarOp, ReduceInit),
+) -> Result<(), LowerError> {
+    let input = super::lookup_materialized(program, values, node, 0)?;
+    let rank = input.shape.len();
+    let axis = normalized_axis(node, attr_int(node, "axis").unwrap_or(0), rank)?;
+    let last = attr_int(node, "select_last_index").unwrap_or(0) != 0;
+    let (_, index) = extreme_position(program, node, &input, axis, extreme, last)?;
+    let keepdims = attr_int(node, "keepdims").unwrap_or(1) != 0;
+    let kept = kept_axes(rank, axis);
+    let plan = ReducePlan {
+        input,
+        axes: alloc::vec![axis],
+        kept,
+        keepdims,
+    };
+    bind_reduced(values, node, &plan, index);
+    Ok(())
+}
+
 fn kept_axes(rank: usize, axis: usize) -> Vec<u16> {
     (0..rank as u16)
         .filter(|&other| usize::from(other) != axis)

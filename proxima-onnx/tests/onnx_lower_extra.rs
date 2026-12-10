@@ -1746,6 +1746,119 @@ fn onnx_lower_extra_hardmax_rejects_an_axis_out_of_range() {
     assert_rejected(&outcome, "Hardmax", "axis 3");
 }
 
+fn argmax(
+    attribute: Vec<AttributeProto<'static>>,
+    shape: &[i64],
+    data: &[ConstantLiteral],
+) -> Result<(Vec<ConstantLiteral>, Vec<u64>), LowerError> {
+    run(
+        vec![node("ArgMax", &["x"], "y", attribute)],
+        vec![float_tensor("x", shape, data)],
+    )
+}
+
+const ARGMAX_TIED_ROWS: [ConstantLiteral; 4] = [2.0, 2.0, 3.0, 10.0];
+
+// node test test_argmax_default_axis_example: axis 0, keepdims 1 on [[2, 1], [3, 10]]
+#[test]
+fn onnx_lower_extra_argmax_node_default_axis_example() {
+    let outcome = argmax(Vec::new(), &[2, 2], &[2.0, 1.0, 3.0, 10.0]).expect("lower ArgMax");
+
+    assert_close!("ArgMax", outcome, [1.0, 1.0], vec![1, 2]);
+}
+
+// node test test_argmax_keepdims_example: axis 1 keeps the reduced axis as size 1
+#[test]
+fn onnx_lower_extra_argmax_node_keepdims_example() {
+    let attribute = vec![int_attribute("axis", 1)];
+    let outcome = argmax(attribute, &[2, 2], &[2.0, 1.0, 3.0, 10.0]).expect("lower ArgMax");
+
+    assert_close!("ArgMax", outcome, [0.0, 1.0], vec![2, 1]);
+}
+
+// node test test_argmax_no_keepdims_example: keepdims = 0 drops the axis
+#[test]
+fn onnx_lower_extra_argmax_node_no_keepdims_example() {
+    let attribute = vec![int_attribute("axis", 1), int_attribute("keepdims", 0)];
+    let outcome = argmax(attribute, &[2, 2], &[2.0, 1.0, 3.0, 10.0]).expect("lower ArgMax");
+
+    assert_close!("ArgMax", outcome, [0.0, 1.0], vec![2]);
+}
+
+// node test test_argmax_negative_axis_keepdims_example: axis = -1 is axis 1 of a rank-2 input
+#[test]
+fn onnx_lower_extra_argmax_node_negative_axis() {
+    let attribute = vec![int_attribute("axis", -1)];
+    let outcome = argmax(attribute, &[2, 2], &[2.0, 1.0, 3.0, 10.0]).expect("lower ArgMax");
+
+    assert_close!("ArgMax", outcome, [0.0, 1.0], vec![2, 1]);
+}
+
+// the row [2, 2] ties at columns 0 and 1: the first is the default
+#[test]
+fn onnx_lower_extra_argmax_ties_pick_the_first_index() {
+    let attribute = vec![int_attribute("axis", 1)];
+    let outcome = argmax(attribute, &[2, 2], &ARGMAX_TIED_ROWS).expect("lower ArgMax");
+
+    assert_close!("ArgMax", outcome, [0.0, 1.0], vec![2, 1]);
+}
+
+// node test test_argmax_keepdims_example_select_last_index: the same ties resolve to the last
+#[test]
+fn onnx_lower_extra_argmax_select_last_index_picks_the_last_tie() {
+    let attribute = vec![
+        int_attribute("axis", 1),
+        int_attribute("select_last_index", 1),
+    ];
+    let outcome = argmax(attribute, &[2, 2], &ARGMAX_TIED_ROWS).expect("lower ArgMax");
+
+    assert_close!("ArgMax", outcome, [1.0, 1.0], vec![2, 1]);
+}
+
+// first and last index differ exactly where the maximum repeats
+#[test]
+fn onnx_lower_extra_argmax_first_and_last_index_differ_on_a_tie() {
+    let data = [4.0, 9.0, 1.0, 9.0];
+    let first = argmax(Vec::new(), &[4], &data).expect("lower ArgMax");
+    let last =
+        argmax(vec![int_attribute("select_last_index", 1)], &[4], &data).expect("lower ArgMax");
+
+    assert_eq!((first.0[0], last.0[0]), (1.0, 3.0));
+}
+
+// rank 3, axis = 1: the middle axis picks per (batch, column)
+#[test]
+fn onnx_lower_extra_argmax_middle_axis_of_rank_three() {
+    let attribute = vec![int_attribute("axis", 1), int_attribute("keepdims", 0)];
+    let input = [1.0, 2.0, 3.0, 4.0, 8.0, 7.0, 6.0, 5.0];
+    let outcome = argmax(attribute, &[2, 2, 2], &input).expect("lower ArgMax");
+
+    assert_close!("ArgMax", outcome, [1.0, 1.0, 0.0, 0.0], vec![2, 2]);
+}
+
+#[test]
+fn onnx_lower_extra_argmax_rejects_an_axis_out_of_range() {
+    let outcome = argmax(vec![int_attribute("axis", 3)], &[2, 2], &ARGMAX_TIED_ROWS);
+
+    assert_rejected(&outcome, "ArgMax", "axis 3");
+}
+
+#[test]
+fn onnx_lower_extra_argmax_rejects_an_empty_axis() {
+    let outcome = argmax(Vec::new(), &[0, 2], &[]);
+
+    assert_rejected(&outcome, "ArgMax", "axis 0 has extent 0");
+}
+
+// a NaN never equals the maximum, so the position is among the non-NaN entries
+#[test]
+fn onnx_lower_extra_argmax_nan_is_never_the_position() {
+    let data = [1.0, ConstantLiteral::NAN, 5.0, 2.0];
+    let (actual, _) = argmax(Vec::new(), &[4], &data).expect("lower ArgMax");
+
+    assert_close!("ArgMax", actual, [2.0]);
+}
+
 macro_rules! single_input {
     ($op_type:expr, $attribute:expr, $shape:expr, $data:expr) => {
         run(
