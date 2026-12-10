@@ -58,6 +58,7 @@ use crate::messages::{
     AttributeProto, DimensionValue, GraphProto, NodeProto, TensorProto, TypeValue, ValueInfoProto,
 };
 use crate::sized::ONNX_ELEMENT_NAMES;
+use crate::types::DataType;
 
 mod extra;
 mod generate;
@@ -191,6 +192,13 @@ struct FoldState {
     /// A uniform `Constant` node's own scalar value (see [`lower_constant`]),
     /// the fast path [`constant_scalar_value`] checks first.
     constant_values: BTreeMap<String, f32>,
+    /// The element type of every lower-time constant -- an initializer, a
+    /// pinned graph input or a `Constant` node's output -- as
+    /// [`onnx_dtype_to_op_dtype`] reads it from the tensor's own
+    /// `data_type`. The decoded values above are all `f32`; this is where
+    /// the type they had on the wire survives for an op that takes its
+    /// output type from a constant input (`Range`'s `start`).
+    constant_dtypes: BTreeMap<String, DType>,
     /// Every per-element `Constant`/`Shape`/`Gather`/`Unsqueeze`/`Concat`
     /// fold this pass can name without a live `Op` -- see [`lower_shape`]'s
     /// own doc for the chain this exists to carry.
@@ -388,8 +396,9 @@ fn bind_initializer(
     let data = decoded.get(tensor.name).cloned();
     let data = data.ok_or_else(|| undecodable(tensor))?;
     fold.initializer_data.insert(name.clone(), data.clone());
+    let dtype = onnx_dtype_to_op_dtype(tensor.data_type);
+    fold.constant_dtypes.insert(name.clone(), dtype);
     if live {
-        let dtype = onnx_dtype_to_op_dtype(tensor.data_type);
         bind_input_leaf(program, values, tensor.name, dtype, tensor_shape(tensor));
         fold.initializers.push((name, data));
     }
@@ -684,6 +693,10 @@ fn bind_pinned_inputs<'proto>(
             ),
         })?;
         fold.initializer_data.insert(name.to_string(), data.clone());
+        if let Some(input) = graph.input.iter().find(|input| input.name == name) {
+            fold.constant_dtypes
+                .insert(name.to_string(), value_info_dtype(input));
+        }
     }
     Ok(pinned)
 }
@@ -3483,14 +3496,30 @@ fn constant_error(node: &NodeProto<'_>, reason: String) -> LowerError {
     }
 }
 
-/// A `Constant` node's shape and element list, from whichever one value
-/// attribute it carries: `value` is the tensor as stored, `value_float` and
-/// `value_int` are rank 0, `value_floats` and `value_ints` rank 1. Integers
-/// become the same element type every other decoded tensor uses
-/// ([`decode_numeric_tensor`]). `sparse_value` is
-/// scattered dense ([`sparse_payload`]); the string forms are refused by
-/// name.
-fn constant_payload(node: &NodeProto<'_>) -> Result<(Vec<u64>, Vec<ConstantLiteral>), LowerError> {
+/// The wire `TensorProto.DataType` a `Constant` value attribute carries:
+/// the tensor's own `data_type`, `Float` for `value_float(s)`, `Int64` for
+/// `value_int(s)`, and the values tensor's for `sparse_value`.
+fn constant_data_type(attribute: &AttributeProto<'_>) -> i32 {
+    match attribute.name {
+        "value" => attribute.t.as_ref().map(|tensor| tensor.data_type),
+        "sparse_value" => attribute
+            .sparse_tensor
+            .as_ref()
+            .and_then(|sparse| sparse.values.as_ref())
+            .map(|tensor| tensor.data_type),
+        "value_int" | "value_ints" => Some(DataType::Int64 as i32),
+        _ => None,
+    }
+    .unwrap_or(DataType::Float as i32)
+}
+
+/// The one value attribute of a `Constant` node: `value` is the tensor as
+/// stored, `value_float`/`value_int` are rank 0, `value_floats`/`value_ints`
+/// rank 1, `sparse_value` is scattered dense ([`sparse_payload`]); the
+/// string forms are refused by name.
+fn constant_attribute<'node, 'proto>(
+    node: &'node NodeProto<'proto>,
+) -> Result<&'node AttributeProto<'proto>, LowerError> {
     let present: Vec<&AttributeProto<'_>> = node
         .attribute
         .iter()
@@ -3503,7 +3532,7 @@ fn constant_payload(node: &NodeProto<'_>) -> Result<(Vec<u64>, Vec<ConstantLiter
             format!("Constant node must carry exactly one value attribute, found {names:?}"),
         ));
     };
-    attribute_payload(node, attribute)
+    Ok(attribute)
 }
 
 fn attribute_payload(
@@ -3694,7 +3723,7 @@ fn tensor_payload(
     Ok((tensor_shape(tensor), decoded))
 }
 
-/// `Constant`: the one value attribute ([`constant_payload`]) is recorded in
+/// `Constant`: the one value attribute ([`constant_attribute`]) is recorded in
 /// the fold state whatever its shape, and bound as a live node only when it
 /// is a *uniform* tensor value (every element equal), which is exactly the shape
 /// [`crate::lift::lift_graph`]'s own `Op::Constant` -> `Constant` node
@@ -3706,8 +3735,13 @@ fn lower_constant(
     fold: &mut FoldState,
     node: &NodeProto<'_>,
 ) -> Result<(), LowerError> {
-    let (shape, decoded) = constant_payload(node)?;
+    let attribute = constant_attribute(node)?;
+    let (shape, decoded) = attribute_payload(node, attribute)?;
     if let Some(output_name) = node.output.first() {
+        fold.constant_dtypes.insert(
+            (*output_name).to_string(),
+            onnx_dtype_to_op_dtype(constant_data_type(attribute)),
+        );
         // recorded unconditionally, whatever the shape, so a `Slice`
         // starts/ends/axes/steps operand (or a `Gather`/`Unsqueeze` chain
         // reading a `Shape` output, see `lower_shape`'s doc) sourced from a
@@ -12585,5 +12619,35 @@ mod tests {
         let message = error.to_string();
         assert!(message.contains("expand_missing"), "{message}");
         assert!(message.contains("operand node 7"), "{message}");
+    }
+
+    #[test]
+    fn constant_dtypes_record_the_wire_type_of_each_constant_form() {
+        let tensor = |data_type| TensorProto {
+            data_type,
+            ..TensorProto::default()
+        };
+        let valued = |name, data_type| AttributeProto {
+            name,
+            t: Some(tensor(data_type)),
+            ..AttributeProto::default()
+        };
+        let plain = |name| AttributeProto {
+            name,
+            ..AttributeProto::default()
+        };
+        assert_eq!(constant_data_type(&valued("value", 7)), 7);
+        assert_eq!(constant_data_type(&valued("value", 1)), 1);
+        assert_eq!(constant_data_type(&plain("value_ints")), 7);
+        assert_eq!(constant_data_type(&plain("value_float")), 1);
+        let sparse = AttributeProto {
+            name: "sparse_value",
+            sparse_tensor: Some(crate::messages::SparseTensorProto {
+                values: Some(tensor(6)),
+                ..Default::default()
+            }),
+            ..AttributeProto::default()
+        };
+        assert_eq!(constant_data_type(&sparse), 6);
     }
 }
