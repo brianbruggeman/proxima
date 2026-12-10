@@ -1672,6 +1672,7 @@ pub(super) fn run_reduce_typed<T: Element>(
         return run_reduce(
             resolved,
             &buffers_f32,
+            &[],
             output_f32,
             None,
             UNPLANNED_KERNEL_POLICY,
@@ -1831,7 +1832,7 @@ pub(super) fn run_scan_typed<T: Element>(
             .collect();
         // SAFETY: the `TypeId` check above proves `T == f32`.
         let output_f32 = unsafe { reinterpret_slice_mut(output) };
-        return run_scan(resolved, &buffers_f32, output_f32);
+        return run_scan(resolved, &buffers_f32, &[], output_f32);
     }
     run_scan_generic(resolved, buffers, index_buffers, output)
 }

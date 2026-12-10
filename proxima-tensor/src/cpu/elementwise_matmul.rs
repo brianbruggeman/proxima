@@ -1433,8 +1433,14 @@ pub(super) fn build_matmul_stage_plan<'weights>(
     if k == 0 || rows == 0 || !weights.len().is_multiple_of(block_bytes) {
         return Err(shape_error());
     }
-    let weights = packed_weight_window(weights, weight_layout, rows, k, (block_bytes, block_elements))
-        .ok_or_else(shape_error)?;
+    let weights = packed_weight_window(
+        weights,
+        weight_layout,
+        rows,
+        k,
+        (block_bytes, block_elements),
+    )
+    .ok_or_else(shape_error)?;
     let total_weight_elements = (weights.len() / block_bytes) * block_elements;
     if total_weight_elements != rows * k {
         return Err(shape_error());
@@ -1764,6 +1770,7 @@ pub(super) fn run_staged_batch(
 pub(super) fn run_reduce_scatter<B: Deref<Target = [f32]>>(
     resolved: &BoundOp,
     buffers: &[Option<B>],
+    exact: &[Option<TypedBuffer>],
     output: &mut [f32],
 ) -> Result<(), TensorError> {
     let BoundOpKind::Reduce {
@@ -1788,7 +1795,7 @@ pub(super) fn run_reduce_scatter<B: Deref<Target = [f32]>>(
     let mut operand_values = vec![0.0f32; raw.len()];
     let mut step_values = vec![0.0f32; body.steps.len()];
 
-    let index_buffer = buffer_of(buffers, target.indices)?;
+    let target_indices = index_source(buffers, exact, target.indices)?;
     let mut running: Vec<i64> = vec![0; raw.len()];
     let mut gather_cursors: Vec<Option<GatherCursor>> = (0..raw.len()).map(|_| None).collect();
     let mut coordinate = vec![0u64; resolved.extents.len()];
@@ -1800,7 +1807,7 @@ pub(super) fn run_reduce_scatter<B: Deref<Target = [f32]>>(
         fill_gather_cursors(
             resolved,
             buffers,
-            &[],
+            exact,
             &coordinate,
             None,
             &mut gather_cursors,
@@ -1816,7 +1823,7 @@ pub(super) fn run_reduce_scatter<B: Deref<Target = [f32]>>(
         let value = eval_body_shape(&shape, &operand_values, &mut step_values);
 
         let mut destination = GatherCursor {
-            source: IndexSource::Words(index_buffer),
+            source: target_indices,
             offset: target.index_layout.offset_of(&coordinate),
             stride: 0,
             element_stride: target.element_stride,

@@ -364,6 +364,7 @@ pub(super) fn packed_reduce_activation_operand(
 pub(super) fn run_reduce_quantized<B: Deref<Target = [f32]>>(
     resolved: &BoundOp,
     buffers: &[Option<B>],
+    exact: &[Option<TypedBuffer>],
     weight_block: QuantizedBlock,
     weight_node: NodeId,
     expert_source: Option<ExpertSource<'_>>,
@@ -573,8 +574,14 @@ pub(super) fn run_reduce_quantized<B: Deref<Target = [f32]>>(
     let weights = if weight_gather.is_some() {
         weights
     } else {
-        packed_weight_window(weights, weight_layout, rows, k, (block_bytes, block_elements))
-            .ok_or_else(shape_error)?
+        packed_weight_window(
+            weights,
+            weight_layout,
+            rows,
+            k,
+            (block_bytes, block_elements),
+        )
+        .ok_or_else(shape_error)?
     };
     // A gathered weight packs `n_experts` (`weight_gather.extent`) whole
     // `[rows, k]` slabs back to back -- `per_expert_bytes` below is the same
@@ -656,10 +663,8 @@ pub(super) fn run_reduce_quantized<B: Deref<Target = [f32]>>(
         .copied()
         .filter(|dim| !selection_dims.contains(dim))
         .collect();
-    let weight_slots =
-        contraction_slots(resolved, weight_layout, &contraction_dims, k)?;
-    let activation_slots =
-        contraction_slots(resolved, activation_layout, &contraction_dims, k)?;
+    let weight_slots = contraction_slots(resolved, weight_layout, &contraction_dims, k)?;
+    let activation_slots = contraction_slots(resolved, activation_layout, &contraction_dims, k)?;
     let permuted_activation: Vec<f32>;
     let activation = if weight_slots == activation_slots {
         activation
@@ -929,16 +934,12 @@ pub(super) fn run_reduce_quantized<B: Deref<Target = [f32]>>(
         #[cfg(feature = "instrument")]
         let mut selected_expert_index = None;
         let weights: &[u8] = if let Some(gather) = weight_gather.as_ref() {
-            let index_buffer = buffer_of(buffers, gather.indices)?;
+            let expert_indices = index_source(buffers, exact, gather.indices)?;
             let index_offset = usize::try_from(gather.index_layout.offset_of(&full_coordinate))
                 .map_err(|_| shape_error())?;
-            let raw_index = *index_buffer.get(index_offset).ok_or_else(shape_error)?;
-            let expert_index = gathered_row(
-                raw_index,
-                index_offset,
-                (gather.indices, resolved.node),
-                gather.extent,
-            )?;
+            let expert_index = expert_indices
+                .gathered(index_offset, (gather.indices, resolved.node), gather.extent)?
+                .ok_or_else(shape_error)?;
             #[cfg(feature = "instrument")]
             {
                 selected_expert_index = Some(expert_index as u32);
@@ -1049,12 +1050,12 @@ pub(super) fn run_reduce_quantized<B: Deref<Target = [f32]>>(
                 {
                     if !quantized_dot {
                         fused_decode_rows(
-                        plan_for(&mut plan_slot, &codec)?,
-                        weights,
-                        rows,
-                        activation_row,
-                        1,
-                    )?
+                            plan_for(&mut plan_slot, &codec)?,
+                            weights,
+                            rows,
+                            activation_row,
+                            1,
+                        )?
                     } else {
                         matmul_q4k_q8k_f32_impl(weights, rows, activation_row, 1, session)?
                     }
@@ -1079,12 +1080,12 @@ pub(super) fn run_reduce_quantized<B: Deref<Target = [f32]>>(
                 {
                     if !quantized_dot {
                         fused_decode_rows(
-                        plan_for(&mut plan_slot, &codec)?,
-                        weights,
-                        rows,
-                        activation_row,
-                        1,
-                    )?
+                            plan_for(&mut plan_slot, &codec)?,
+                            weights,
+                            rows,
+                            activation_row,
+                            1,
+                        )?
                     } else {
                         matmul_q5k_q8k_f32_impl(weights, rows, activation_row, 1, session)?
                     }
@@ -1109,12 +1110,12 @@ pub(super) fn run_reduce_quantized<B: Deref<Target = [f32]>>(
                 {
                     if !quantized_dot {
                         fused_decode_rows(
-                        plan_for(&mut plan_slot, &codec)?,
-                        weights,
-                        rows,
-                        activation_row,
-                        1,
-                    )?
+                            plan_for(&mut plan_slot, &codec)?,
+                            weights,
+                            rows,
+                            activation_row,
+                            1,
+                        )?
                     } else {
                         matmul_q6k_q8k_f32_impl(weights, rows, activation_row, 1, session)?
                     }
@@ -1171,7 +1172,8 @@ pub(super) fn run_reduce_quantized<B: Deref<Target = [f32]>>(
                     }
                     let mut decoded = vec![0.0; activation_row.len()];
                     let block_elements = usize::from(codec.packed_elements());
-                    let step = (fused_decode_step_blocks(block_elements.max(1)) * block_elements).max(1);
+                    let step =
+                        (fused_decode_step_blocks(block_elements.max(1)) * block_elements).max(1);
                     weights
                         .chunks_exact(weights.len() / rows)
                         .map(|row_weights| {
@@ -1185,7 +1187,11 @@ pub(super) fn run_reduce_quantized<B: Deref<Target = [f32]>>(
                                     dot_fold_fused_multiply_add(
                                         weight,
                                         input,
-                                        DotFold { len: weight.len(), init: acc, seeded: true },
+                                        DotFold {
+                                            len: weight.len(),
+                                            init: acc,
+                                            seeded: true,
+                                        },
                                     )
                                 },
                             ))
@@ -1326,6 +1332,7 @@ pub(super) fn run_reduce_quantized<B: Deref<Target = [f32]>>(
 pub(super) fn run_reduce_with_quantized_weights<B: Deref<Target = [f32]>>(
     resolved: &BoundOp,
     buffers: &[Option<B>],
+    exact: &[Option<TypedBuffer>],
     quantized_weights: &BTreeMap<NodeId, QuantizedBlock>,
     expert_sources: Option<&BTreeMap<NodeId, ExpertSource<'_>>>,
     session: Option<&MatmulSession<'_>>,
@@ -1352,6 +1359,7 @@ pub(super) fn run_reduce_with_quantized_weights<B: Deref<Target = [f32]>>(
         return run_reduce_quantized(
             resolved,
             buffers,
+            exact,
             weight_block,
             weight_node,
             expert_source,
@@ -1360,7 +1368,7 @@ pub(super) fn run_reduce_with_quantized_weights<B: Deref<Target = [f32]>>(
             output,
         );
     }
-    run_reduce(resolved, buffers, output, None, numeric_policy)
+    run_reduce(resolved, buffers, exact, output, None, numeric_policy)
 }
 
 /// The axis structure one `Keep::Reduce` fold's own binding already carries:
@@ -1511,6 +1519,7 @@ pub(super) fn max_flat_reduction_suffix_len(
 pub(super) fn run_reduce<B: Deref<Target = [f32]>>(
     resolved: &BoundOp,
     buffers: &[Option<B>],
+    exact: &[Option<TypedBuffer>],
     output: &mut [f32],
     packed_width: Option<&PackedWidthPanels>,
     numeric_policy: NumericPolicy,
@@ -1518,14 +1527,20 @@ pub(super) fn run_reduce<B: Deref<Target = [f32]>>(
     #[cfg(feature = "instrument")]
     let node_started = instrument::read_ticks();
     let outcome = match coalesce_dims(resolved).filter(|_| packed_width.is_none()) {
-        Some(coalesced) => run_reduce_planned(&coalesced, buffers, output, None, numeric_policy),
-        None => run_reduce_planned(resolved, buffers, output, packed_width, numeric_policy),
+        Some(coalesced) => {
+            run_reduce_planned(&coalesced, buffers, exact, output, None, numeric_policy)
+        }
+        None => run_reduce_planned(
+            resolved,
+            buffers,
+            exact,
+            output,
+            packed_width,
+            numeric_policy,
+        ),
     };
     #[cfg(feature = "instrument")]
-    instrument::record_reduce_node_ticks(
-        resolved.node.0,
-        instrument::elapsed_ticks(node_started),
-    );
+    instrument::record_reduce_node_ticks(resolved.node.0, instrument::elapsed_ticks(node_started));
     outcome
 }
 
@@ -1534,6 +1549,7 @@ pub(super) fn run_reduce<B: Deref<Target = [f32]>>(
 pub(super) fn run_reduce_planned<B: Deref<Target = [f32]>>(
     resolved: &BoundOp,
     buffers: &[Option<B>],
+    exact: &[Option<TypedBuffer>],
     output: &mut [f32],
     packed_width: Option<&PackedWidthPanels>,
     numeric_policy: NumericPolicy,
@@ -1551,7 +1567,14 @@ pub(super) fn run_reduce_planned<B: Deref<Target = [f32]>>(
         && let Ok(base) = usize::try_from(resolved.operands()[scalar as usize].1.base)
         && let Some(&scale) = scalars[scalar as usize].get(base)
     {
-        run_reduce_planned(&peeled, buffers, output, packed_width, numeric_policy)?;
+        run_reduce_planned(
+            &peeled,
+            buffers,
+            exact,
+            output,
+            packed_width,
+            numeric_policy,
+        )?;
         scale_output(&peeled, scale, output);
         return Ok(());
     }
@@ -1565,7 +1588,7 @@ pub(super) fn run_reduce_planned<B: Deref<Target = [f32]>>(
                 node: resolved.node,
                 reason: "leading-axis chunk starts past the reduce output",
             })?;
-            run_reduce_planned(chunk, buffers, tail, None, numeric_policy)?;
+            run_reduce_planned(chunk, buffers, exact, tail, None, numeric_policy)?;
         }
         return Ok(());
     }
@@ -1714,7 +1737,10 @@ pub(super) fn run_reduce_planned<B: Deref<Target = [f32]>>(
         generic_width_fast: generic_fast_path,
         dot_fast: reduction_fast_path,
         operand_width_strides: strides.clone(),
-        operand_reduction_flat: reduction_strides.iter().map(|&stride| stride == 1).collect(),
+        operand_reduction_flat: reduction_strides
+            .iter()
+            .map(|&stride| stride == 1)
+            .collect(),
     });
     // per-path-kind wall time (residual-profile task, 2026-08-30): started
     // once `path` is known, committed at whichever of this function's three
@@ -1949,35 +1975,60 @@ pub(super) fn run_reduce_planned<B: Deref<Target = [f32]>>(
                         1 => {
                             let mut tile_out = [[seed; TILE_COLS]; 1];
                             unsafe {
-                                gemm_tile_neon::<1>(tile_a(), tile_b(), reduction_len, &mut tile_out);
+                                gemm_tile_neon::<1>(
+                                    tile_a(),
+                                    tile_b(),
+                                    reduction_len,
+                                    &mut tile_out,
+                                );
                             }
                             layout.write_tile(&tile_out, output, row_start, column);
                         }
                         2 => {
                             let mut tile_out = [[seed; TILE_COLS]; 2];
                             unsafe {
-                                gemm_tile_neon::<2>(tile_a(), tile_b(), reduction_len, &mut tile_out);
+                                gemm_tile_neon::<2>(
+                                    tile_a(),
+                                    tile_b(),
+                                    reduction_len,
+                                    &mut tile_out,
+                                );
                             }
                             layout.write_tile(&tile_out, output, row_start, column);
                         }
                         3 => {
                             let mut tile_out = [[seed; TILE_COLS]; 3];
                             unsafe {
-                                gemm_tile_neon::<3>(tile_a(), tile_b(), reduction_len, &mut tile_out);
+                                gemm_tile_neon::<3>(
+                                    tile_a(),
+                                    tile_b(),
+                                    reduction_len,
+                                    &mut tile_out,
+                                );
                             }
                             layout.write_tile(&tile_out, output, row_start, column);
                         }
                         4 => {
                             let mut tile_out = [[seed; TILE_COLS]; 4];
                             unsafe {
-                                gemm_tile_neon::<4>(tile_a(), tile_b(), reduction_len, &mut tile_out);
+                                gemm_tile_neon::<4>(
+                                    tile_a(),
+                                    tile_b(),
+                                    reduction_len,
+                                    &mut tile_out,
+                                );
                             }
                             layout.write_tile(&tile_out, output, row_start, column);
                         }
                         5 => {
                             let mut tile_out = [[seed; TILE_COLS]; 5];
                             unsafe {
-                                gemm_tile_neon::<5>(tile_a(), tile_b(), reduction_len, &mut tile_out);
+                                gemm_tile_neon::<5>(
+                                    tile_a(),
+                                    tile_b(),
+                                    reduction_len,
+                                    &mut tile_out,
+                                );
                             }
                             layout.write_tile(&tile_out, output, row_start, column);
                         }
@@ -2053,7 +2104,9 @@ pub(super) fn run_reduce_planned<B: Deref<Target = [f32]>>(
             last_output_dim,
             out_layout,
         };
-        if let Some(plan) = conv_gemm_tile_plan(&conv_context).filter(|_| numeric_policy.reassociation) {
+        if let Some(plan) =
+            conv_gemm_tile_plan(&conv_context).filter(|_| numeric_policy.reassociation)
+        {
             // ROW 189: Accelerate/AMX route for `Conv`'s own two-level-blocked
             // GEMM, behind the SAME `ACCELERATE_GEMM_ENABLED` toggle ROW 188
             // gated the flat route with -- see `try_run_accelerate_conv_gemm`'s
@@ -2702,7 +2755,7 @@ pub(super) fn run_reduce_planned<B: Deref<Target = [f32]>>(
                     fill_gather_cursors(
                         resolved,
                         buffers,
-                        &[],
+                        exact,
                         &full_coordinate,
                         last_output_dim,
                         &mut gather_cursors,
@@ -2810,6 +2863,7 @@ pub(super) fn advance_reduction_offsets(
 pub(super) fn run_scan<B: Deref<Target = [f32]>>(
     resolved: &BoundOp,
     buffers: &[Option<B>],
+    exact: &[Option<TypedBuffer>],
     output: &mut [f32],
 ) -> Result<(), TensorError> {
     let BoundOpKind::Reduce {
@@ -2878,7 +2932,7 @@ pub(super) fn run_scan<B: Deref<Target = [f32]>>(
         fill_gather_cursors(
             resolved,
             buffers,
-            &[],
+            exact,
             &outer_coordinate,
             Some(innermost_dim),
             &mut gather_cursors,

@@ -215,10 +215,12 @@ pub(super) fn run_node_into_with_round_sink<B: Deref<Target = [f32]> + Sync>(
                             .and_then(|(node, _)| sources.get(&node).copied())
                     }) {
                         run_embedding_gather_expert_source(
-                            resolved, buffers, &lookup, source, output,
+                            resolved, buffers, exact, &lookup, source, output,
                         )
                     } else {
-                        run_embedding_gather_quantized(resolved, buffers, &lookup, block, output)
+                        run_embedding_gather_quantized(
+                            resolved, buffers, exact, &lookup, block, output,
+                        )
                     }
                 }
                 None => run_elementwise_dispatch(
@@ -238,7 +240,7 @@ pub(super) fn run_node_into_with_round_sink<B: Deref<Target = [f32]> + Sync>(
         } => {
             #[cfg(feature = "instrument")]
             instrument::record_op_kind(instrument::OpKind::Reduce);
-            run_reduce_scatter(resolved, buffers, output)
+            run_reduce_scatter(resolved, buffers, exact, output)
         }
         BoundOpKind::Reduce {
             keep: Keep::Reduce,
@@ -251,6 +253,7 @@ pub(super) fn run_node_into_with_round_sink<B: Deref<Target = [f32]> + Sync>(
                 Some(quantized_weights) => run_reduce_with_quantized_weights(
                     resolved,
                     buffers,
+                    exact,
                     quantized_weights,
                     expert_sources,
                     session,
@@ -258,7 +261,7 @@ pub(super) fn run_node_into_with_round_sink<B: Deref<Target = [f32]> + Sync>(
                     output,
                     numeric_policy,
                 ),
-                None => run_reduce(resolved, buffers, output, None, numeric_policy),
+                None => run_reduce(resolved, buffers, exact, output, None, numeric_policy),
             }
         }
         BoundOpKind::Reduce {
@@ -266,7 +269,7 @@ pub(super) fn run_node_into_with_round_sink<B: Deref<Target = [f32]> + Sync>(
         } => {
             #[cfg(feature = "instrument")]
             instrument::record_op_kind(instrument::OpKind::Scan);
-            run_scan(resolved, buffers, output)
+            run_scan(resolved, buffers, exact, output)
         }
         BoundOpKind::BlockQuantize { .. } => {
             super::run_block_quantize::run_block_quantize(resolved, buffers, output)
@@ -276,6 +279,7 @@ pub(super) fn run_node_into_with_round_sink<B: Deref<Target = [f32]> + Sync>(
         BoundOpKind::RoundBatchedReduce { .. } => run_round_batched_reduce(
             resolved,
             buffers,
+            exact,
             quantized_weights,
             expert_sources,
             session,
@@ -316,6 +320,7 @@ pub(super) fn run_node_into_with_round_sink<B: Deref<Target = [f32]> + Sync>(
 pub(super) fn run_round_batched_reduce<B: Deref<Target = [f32]> + Sync>(
     resolved: &BoundOp,
     buffers: &[Option<B>],
+    exact: &[Option<TypedBuffer>],
     quantized_weights: Option<&BTreeMap<NodeId, QuantizedBlock>>,
     expert_sources: Option<&BTreeMap<NodeId, ExpertSource<'_>>>,
     session: Option<&MatmulSession<'_>>,
@@ -383,7 +388,7 @@ pub(super) fn run_round_batched_reduce<B: Deref<Target = [f32]> + Sync>(
             run_node_into_with_round_sink(
                 &round_bound,
                 buffers,
-                &[],
+                exact,
                 quantized_weights,
                 expert_sources,
                 session,
@@ -399,7 +404,7 @@ pub(super) fn run_round_batched_reduce<B: Deref<Target = [f32]> + Sync>(
             run_node_into_with_round_sink(
                 &round_bound,
                 buffers,
-                &[],
+                exact,
                 quantized_weights,
                 expert_sources,
                 session,
@@ -2051,12 +2056,38 @@ pub(super) struct GatherCursor<'a, E: Element = f32> {
 /// buffer (read through the cursor's element), or an exact table entry
 /// (a [`TypedBuffer::Int32`] is read at its own width). Composes the word
 /// table of [`buffer_of`] and the exact table of [`slot_words`]/[`slot_typed`].
+#[derive(Clone, Copy)]
 pub(super) enum IndexSource<'a, E: Element> {
     Words(&'a [E]),
     Exact(&'a TypedBuffer),
 }
 
 impl<E: Element> IndexSource<'_, E> {
+    /// Reads the row `position` names through [`gathered_row`]'s checks on either source;
+    /// `None` when `position` lies past the end of the index buffer.
+    pub(super) fn gathered(
+        &self,
+        position: usize,
+        nodes: (NodeId, NodeId),
+        extent: u64,
+    ) -> Result<Option<usize>, TensorError> {
+        let raw = match self {
+            Self::Words(words) => words.get(position).map(|word| word.to_index()),
+            Self::Exact(TypedBuffer::Int32(values)) => {
+                values.get(position).map(|value| value.to_index())
+            }
+            Self::Exact(held) => {
+                return Err(TensorError::FormatMismatch {
+                    node: nodes.0,
+                    expected: E::DTYPE,
+                    found: held.dtype(),
+                });
+            }
+        };
+        raw.map(|index| row_of_index(index, position, nodes, extent))
+            .transpose()
+    }
+
     fn read(&self, position: usize, node: NodeId) -> Result<Option<i64>, TensorError> {
         match self {
             Self::Words(words) => Ok(words[position].to_index()),
@@ -2392,14 +2423,24 @@ pub(super) fn quantized_gather_row_is_aligned(
 /// fractional value is a typed error naming `nodes.0` and the buffer `position`, and a negative
 /// or past-`extent` index is a [`TensorError::GatherIndexOutOfRange`] naming `nodes.1`, never a
 /// truncating or saturating cast.
+#[cfg(test)]
 pub(super) fn gathered_row<E: Element>(
     raw: E,
     position: usize,
     nodes: (NodeId, NodeId),
     extent: u64,
 ) -> Result<usize, TensorError> {
+    row_of_index(raw.to_index(), position, nodes, extent)
+}
+
+fn row_of_index(
+    index: Option<i64>,
+    position: usize,
+    nodes: (NodeId, NodeId),
+    extent: u64,
+) -> Result<usize, TensorError> {
     let (index_node, range_node) = nodes;
-    let index = raw.to_index().ok_or(TensorError::GatherIndexNotIntegral {
+    let index = index.ok_or(TensorError::GatherIndexNotIntegral {
         node: index_node,
         position: position as u64,
     })?;
@@ -2440,6 +2481,7 @@ fn live_cached_len<E: Element>(raw: E, node: NodeId) -> Result<u64, TensorError>
 pub(super) fn run_embedding_gather_quantized<B: Deref<Target = [f32]>>(
     resolved: &BoundOp,
     buffers: &[Option<B>],
+    exact: &[Option<TypedBuffer>],
     lookup: &bind::Lookup,
     block: &QuantizedBlock<'_>,
     output: &mut [f32],
@@ -2452,7 +2494,7 @@ pub(super) fn run_embedding_gather_quantized<B: Deref<Target = [f32]>>(
     if dim == 0 || !output.len().is_multiple_of(dim) {
         return Err(shape_error());
     }
-    let indices = buffer_of(buffers, lookup.indices)?;
+    let indices = index_source(buffers, exact, lookup.indices)?;
     #[cfg(feature = "instrument")]
     debug!(
         node = resolved.node.0,
@@ -2466,19 +2508,14 @@ pub(super) fn run_embedding_gather_quantized<B: Deref<Target = [f32]>>(
         coordinate[0] = row as u64;
         let index_offset = usize::try_from(lookup.index_layout.offset_of(&coordinate))
             .map_err(|_| shape_error())?;
-        let raw_index = *indices.get(index_offset).ok_or_else(shape_error)?;
-        let row_index = gathered_row(
-            raw_index,
-            index_offset,
-            (resolved.node, resolved.node),
-            lookup.extent,
-        )?;
+        let row_index = indices
+            .gathered(index_offset, (resolved.node, resolved.node), lookup.extent)?
+            .ok_or_else(shape_error)?;
         dequantize_row(resolved.node, block, row_index, dim, out_row).map_err(|_| shape_error())?;
         #[cfg(feature = "instrument")]
         if row == 0 {
             debug!(
                 node = resolved.node.0,
-                raw_index,
                 row_index,
                 first = out_row.first().copied().unwrap_or(0.0),
                 second = out_row.get(1).copied().unwrap_or(0.0),
@@ -2494,6 +2531,7 @@ pub(super) fn run_embedding_gather_quantized<B: Deref<Target = [f32]>>(
 pub(super) fn run_embedding_gather_expert_source<B: Deref<Target = [f32]>>(
     resolved: &BoundOp,
     buffers: &[Option<B>],
+    exact: &[Option<TypedBuffer>],
     lookup: &bind::Lookup,
     source: ExpertSource<'_>,
     output: &mut [f32],
@@ -2508,7 +2546,7 @@ pub(super) fn run_embedding_gather_expert_source<B: Deref<Target = [f32]>>(
             reason: "expert gather output is not a whole number of expert rows",
         });
     }
-    let indices = buffer_of(buffers, lookup.indices)?;
+    let indices = index_source(buffers, exact, lookup.indices)?;
     let coordinate_len = resolved.extents.len().max(1);
     let mut coordinate = vec![0u64; coordinate_len];
     let source_node = resolved
@@ -2525,16 +2563,16 @@ pub(super) fn run_embedding_gather_expert_source<B: Deref<Target = [f32]>>(
                     reason: "expert gather index offset does not fit host usize",
                 }
             })?;
-        let raw_index = *indices.get(index_offset).ok_or(TensorError::NotLowerable {
-            node: resolved.node,
-            reason: "expert gather index buffer is shorter than its declared layout",
-        })?;
-        let expert_index = gathered_row(
-            raw_index,
-            index_offset,
-            (resolved.node, source_node),
-            source.entries().len() as u64,
-        )?;
+        let expert_index = indices
+            .gathered(
+                index_offset,
+                (resolved.node, source_node),
+                source.entries().len() as u64,
+            )?
+            .ok_or(TensorError::NotLowerable {
+                node: resolved.node,
+                reason: "expert gather index buffer is shorter than its declared layout",
+            })?;
         let entry =
             source
                 .entries()

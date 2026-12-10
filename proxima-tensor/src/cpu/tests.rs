@@ -254,6 +254,7 @@ fn run_reduce_quantized_rejects_a_composed_body_wider_than_a_bare_weight_activat
     let error = run_reduce_quantized(
         &resolved,
         &buffers,
+        &[],
         QuantizedBlock::Packed {
             codec: Codec::Q4K,
             bytes: &weight_bytes,
@@ -390,6 +391,7 @@ fn run_reduce_quantized_honors_a_weight_whose_contraction_strides_oppose_iterati
     run_reduce_quantized(
         &resolved,
         &buffers,
+        &[],
         QuantizedBlock::Packed {
             codec: Codec::Q4K,
             bytes: &weight_bytes,
@@ -3180,7 +3182,7 @@ fn scan_width_unary_stride_two_matches_a_running_sum_reference() {
     );
 
     let mut actual = vec![0.0f32; k];
-    run_scan(&resolved, &[Some(data.as_slice())], &mut actual).expect("stride-2 cumsum runs");
+    run_scan(&resolved, &[Some(data.as_slice())], &[], &mut actual).expect("stride-2 cumsum runs");
 
     let mut running = 0.0f32;
     let reference: Vec<f32> = (0..k)
@@ -3243,7 +3245,8 @@ fn scan_with_a_strided_output_restarts_on_every_outer_line() {
     );
 
     let mut actual = [0.0; 6];
-    run_scan(&resolved, &[Some(data.as_slice())], &mut actual).expect("strided-output scan runs");
+    run_scan(&resolved, &[Some(data.as_slice())], &[], &mut actual)
+        .expect("strided-output scan runs");
 
     let restarted_transposed = [1.0, 4.0, 3.0, 9.0, 6.0, 15.0];
     assert_eq!(actual, restarted_transposed);
@@ -6088,8 +6091,15 @@ fn an_uncoalesced_three_leading_axis_reduce_declines_width_tile_with_axes_shape_
 
     instrument::reset_width_tile_decline();
     let (gate_passes_before, _, _) = width_tile_counters();
-    run_reduce_planned(reduce, &buffers, &mut output, None, UNPLANNED_KERNEL_POLICY)
-        .expect("the uncoalesced three-leading-axis reduce runs on the generic path");
+    run_reduce_planned(
+        reduce,
+        &buffers,
+        &[],
+        &mut output,
+        None,
+        UNPLANNED_KERNEL_POLICY,
+    )
+    .expect("the uncoalesced three-leading-axis reduce runs on the generic path");
     let (gate_passes_after, _, _) = width_tile_counters();
 
     let reference = naive_matmul(&lhs, &rhs, rows, contraction as usize, width as usize);
@@ -7044,6 +7054,132 @@ fn scatter_add_matches_the_hand_worked_example() {
         &[20.0, 40.0, 40.0],
         "out[2] folds src[0] then src[2]; out[0] and out[1] each see one source element"
     );
+}
+
+const ROUNDED_AWAY_ROW: usize = 16_777_217;
+
+/// `src=[10,20,30,40]`, `idx=[ROUNDED_AWAY_ROW,0,ROUNDED_AWAY_ROW,1]`, destination extent
+/// `ROUNDED_AWAY_ROW + 1`: an exact Int32 `target.indices` entry folds `10` then `30` into cell
+/// 16_777_217 (`40`), while the same index through the word table rounds to 16_777_216 and leaves
+/// 16_777_217 at `init`'s `0`.
+#[test]
+fn scatter_reads_an_exact_int32_target_index_above_the_word_mantissa() {
+    let (program, source, ids, scattered) = scatter_add_program(3);
+    let shapes = shape::infer(&program, &[]).expect("the scatter graph has concrete shapes");
+    let resolved = bind::bind(&program, &shapes, &[scattered], NumericPolicy::bit_exact())
+        .expect("the scatter binds");
+    let mut op = resolved
+        .iter()
+        .find(|bound| bound.node == scattered)
+        .expect("the scatter is its own operation")
+        .clone();
+    let BoundOpKind::Reduce {
+        out_scatter: Some(target),
+        ..
+    } = &mut op.kind
+    else {
+        panic!("the scatter binds as a reduce with a scatter target");
+    };
+    target.extent = ROUNDED_AWAY_ROW as u64 + 1;
+    let run = |words_index: Option<Vec<_>>, exact_index: Option<Vec<_>>| {
+        let mut words = vec![None; program.len()];
+        words[source.0 as usize] = Some(vec![10.0, 20.0, 30.0, 40.0]);
+        words[ids.0 as usize] = words_index;
+        let mut exact = vec![None; program.len()];
+        exact[ids.0 as usize] = exact_index.map(TypedBuffer::Int32);
+        let mut output = vec![Default::default(); ROUNDED_AWAY_ROW + 1];
+        run_node_into_with_round_sink(
+            &op,
+            &words,
+            &exact,
+            None,
+            None,
+            None,
+            cpu_executes(false),
+            &mut output,
+            None,
+            None,
+            None,
+            UNPLANNED_KERNEL_POLICY,
+        )
+        .expect("the scatter runs");
+        output
+    };
+
+    let exact_run = run(
+        None,
+        Some(vec![ROUNDED_AWAY_ROW as _, 0, ROUNDED_AWAY_ROW as _, 1]),
+    );
+    let word_run = run(
+        Some(vec![ROUNDED_AWAY_ROW as _, 0.0, ROUNDED_AWAY_ROW as _, 1.0]),
+        None,
+    );
+
+    assert_eq!(
+        (exact_run[ROUNDED_AWAY_ROW - 1], exact_run[ROUNDED_AWAY_ROW]),
+        (0.0, 40.0)
+    );
+    assert_eq!(
+        (word_run[ROUNDED_AWAY_ROW - 1], word_run[ROUNDED_AWAY_ROW]),
+        (40.0, 0.0)
+    );
+    assert_eq!((exact_run[0], exact_run[1]), (20.0, 40.0));
+}
+
+/// A packed table of `ROUNDED_AWAY_ROW + 1` rows whose only non-zero row is 16_777_217 (the hand
+/// fixture's first row, `[1, 2, 0, ...]` at scale 1): an exact Int32 index reads that row, the same
+/// index through the word table rounds to the all-zero row 16_777_216.
+#[test]
+fn quantized_embedding_gather_reads_an_exact_int32_index_above_the_word_mantissa() {
+    let (program, [table, indices, gathered, scaled], bytes) = packed_gather_hand_fixture(1);
+    let weights = BTreeMap::from([(table, packed_block_over(&bytes))]);
+    let shapes = shape::infer(&program, &[]).expect("the hand graph has concrete shapes");
+    let planning = quantized_gather_planning_outputs(&program, &weights, &[scaled]);
+    let resolved = bind::bind(&program, &shapes, &planning, NumericPolicy::bit_exact())
+        .expect("the packed gather boundary binds");
+    let mut op = resolved
+        .iter()
+        .find(|bound| bound.node == gathered)
+        .expect("the gather remains its own operation")
+        .clone();
+    let BoundOpKind::Elementwise { operands, .. } = &mut op.kind else {
+        panic!("the packed gather is an elementwise operation");
+    };
+    let lookup = operands[0].2.as_mut().expect("the gather carries a lookup");
+    lookup.extent = ROUNDED_AWAY_ROW as u64 + 1;
+    let row_bytes = &bytes[..bytes.len() / 2];
+    let mut huge = vec![0; (ROUNDED_AWAY_ROW + 1) * row_bytes.len()];
+    huge[ROUNDED_AWAY_ROW * row_bytes.len()..].copy_from_slice(row_bytes);
+    let huge_weights = BTreeMap::from([(table, packed_block_over(&huge))]);
+    let run = |words_index: Option<Vec<_>>, exact_index: Option<Vec<_>>| {
+        let mut words = vec![None; program.len()];
+        words[indices.0 as usize] = words_index;
+        let mut exact = vec![None; program.len()];
+        exact[indices.0 as usize] = exact_index.map(TypedBuffer::Int32);
+        let mut output = vec![Default::default(); op.output_len()];
+        run_node_into_with_round_sink(
+            &op,
+            &words,
+            &exact,
+            Some(&huge_weights),
+            None,
+            None,
+            cpu_executes(false),
+            &mut output,
+            None,
+            None,
+            None,
+            UNPLANNED_KERNEL_POLICY,
+        )
+        .expect("the quantized embedding gather runs");
+        output
+    };
+
+    let exact_run = run(None, Some(vec![ROUNDED_AWAY_ROW as _]));
+    let word_run = run(Some(vec![ROUNDED_AWAY_ROW as _]), None);
+
+    assert_eq!(exact_run, packed_gather_hand_values()[..32]);
+    assert_eq!(word_run, [0.0; 32]);
 }
 
 /// A destination wider than the source with no two source elements ever
@@ -12285,6 +12421,7 @@ fn expert_source_matches_stack_gather() {
     run_reduce_quantized(
         &resolved,
         &buffers,
+        &[],
         weight_block,
         weight_node,
         Some(source),
@@ -12298,6 +12435,7 @@ fn expert_source_matches_stack_gather() {
     run_reduce_quantized(
         &resolved,
         &buffers,
+        &[],
         weight_block,
         weight_node,
         None,
@@ -12370,6 +12508,7 @@ fn an_ungathered_reduce_refuses_a_strided_weight() {
     let error = run_reduce_quantized(
         &resolved,
         &buffers,
+        &[],
         strided,
         NodeId(0),
         None,
@@ -12423,6 +12562,7 @@ fn an_expert_source_entry_that_is_strided_is_refused() {
     let error = run_reduce_quantized(
         &resolved,
         &buffers,
+        &[],
         weight_block,
         weight_node,
         Some(ExpertSource::new(&entries)),
@@ -12516,6 +12656,7 @@ fn expert_source_resolves_each_entry_through_its_own_codec() {
     run_reduce_quantized(
         &resolved,
         &buffers,
+        &[],
         weight_block,
         weight_node,
         Some(source),
@@ -12630,6 +12771,7 @@ fn expert_source_instrumentation_attributes_to_the_dispatched_codec() {
     run_reduce_quantized(
         &resolved,
         &buffers,
+        &[],
         weight_block,
         weight_node,
         Some(source),
@@ -12716,6 +12858,7 @@ fn expert_source_swap_between_evaluations_reads_the_new_entry_cleanly() {
     run_reduce_quantized(
         &resolved,
         &buffers,
+        &[],
         weight_block,
         weight_node,
         Some(ExpertSource::new(&entries_q4k)),
@@ -12739,6 +12882,7 @@ fn expert_source_swap_between_evaluations_reads_the_new_entry_cleanly() {
     run_reduce_quantized(
         &resolved,
         &buffers,
+        &[],
         weight_block,
         weight_node,
         Some(ExpertSource::new(&entries_swapped)),
@@ -12907,6 +13051,7 @@ fn expert_source_rejects_an_entry_whose_shape_disagrees_with_the_program() {
     let error = run_reduce_quantized(
         &resolved,
         &buffers,
+        &[],
         weight_block,
         weight_node,
         Some(ExpertSource::new(&entries)),

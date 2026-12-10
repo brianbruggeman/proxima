@@ -1488,6 +1488,7 @@ pub(super) fn run_resolved_nodes_in_arena(
                 Some(packed) => run_reduce(
                     computed,
                     &arena.buffers,
+                    &arena.exact,
                     &mut output,
                     Some(packed),
                     UNPLANNED_KERNEL_POLICY,
