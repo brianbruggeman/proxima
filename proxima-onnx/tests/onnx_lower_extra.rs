@@ -3071,3 +3071,14 @@ fn onnx_lower_extra_atan_node_example_inverts_tan() {
     }
     assert!((actual[0] + actual[2]).abs() < 1e-7, "atan is odd");
 }
+
+// node test test_sinh_example: x = [-1, 0, 1] -> [-1.1752012, 0, 1.1752012]
+#[test]
+fn onnx_lower_extra_sinh_node_example() {
+    assert_activation_on!(
+        "Sinh",
+        Vec::new(),
+        [-1.0, 0.0, 1.0],
+        [-1.175_201_2, 0.0, 1.175_201_2]
+    );
+}
