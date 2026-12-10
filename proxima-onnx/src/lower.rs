@@ -79,6 +79,7 @@ mod quantize;
 mod resize;
 mod rotary;
 mod scatter;
+mod sequence;
 
 /// Everything that can go wrong lowering a parsed ONNX graph into a
 /// [`proxima_tensor::Op`] program. Distinct from
@@ -1328,6 +1329,7 @@ pub const SUPPORTED_OPS: &[&str] = &[
     "Einsum",
     "AffineGrid",
     "Det",
+    "SequenceConstruct",
 ];
 
 /// The movement ops that stay lower-time constants when their input exists
@@ -1533,6 +1535,7 @@ fn lower_node(
         "Einsum" => einsum::lower_einsum(program, values, node),
         "AffineGrid" => affine_grid::lower_affine_grid(program, values, fold, node),
         "Det" => det::lower_det(program, values, node),
+        "SequenceConstruct" => sequence::lower_construct(values, fold, node),
         other => Err(LowerError::UnsupportedOp {
             name: node.name.to_string(),
             op_type: other.to_string(),
