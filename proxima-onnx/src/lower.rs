@@ -63,6 +63,7 @@ use crate::types::DataType;
 mod attention;
 mod extra;
 mod generate;
+mod grid_sample;
 mod integer_fold;
 mod loss;
 mod movement;
@@ -983,6 +984,7 @@ pub const SUPPORTED_OPS: &[&str] = &[
     "Atanh",
     "Attention",
     "RotaryEmbedding",
+    "GridSample",
     "ThresholdedRelu",
     "Shrink",
     "PRelu",
@@ -1137,6 +1139,7 @@ fn lower_node(
         "Atanh" => extra::lower_atanh(program, values, node),
         "Attention" => attention::lower_attention(program, values, fold, node),
         "RotaryEmbedding" => rotary::lower_rotary_embedding(program, values, fold, node),
+        "GridSample" => grid_sample::lower_grid_sample(program, values, node),
         "ThresholdedRelu" => extra::lower_thresholded_relu(program, values, node),
         "Shrink" => extra::lower_shrink(program, values, node),
         "PRelu" => extra::lower_prelu(program, values, node),

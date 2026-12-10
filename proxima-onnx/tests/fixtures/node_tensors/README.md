@@ -27,3 +27,9 @@ The `test_rotary_embedding`, `test_rotary_embedding_interleaved` and
 `test_rotary_embedding_with_rotary_dim` files (`input_0` to `input_3` and `output_0`)
 feed `../../onnx_lower_rotary.rs`, which lowers RotaryEmbedding and compares against
 `output_0`.
+
+The `test_gridsample`, `test_gridsample_reflection_padding`,
+`test_gridsample_nearest_align_corners_1_additional_1` and
+`test_gridsample_volumetric_bilinear_align_corners_0` files (`input_0`, `input_1`,
+`output_0`) feed `../../onnx_lower_grid_sample.rs`, which lowers GridSample and compares
+against `output_0`.
