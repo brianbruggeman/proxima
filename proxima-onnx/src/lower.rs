@@ -614,6 +614,7 @@ const CONSTANT_SLOTS: &[(&str, &[usize])] = &[
     ("Range", &[0, 1, 2]),
     ("Trilu", &[1]),
     ("OneHot", &[1, 2]),
+    ("CumProd", &[1]),
 ];
 
 /// Whether `node` reads its input at `index` only as a lower-time constant,
@@ -820,6 +821,7 @@ pub const SUPPORTED_OPS: &[&str] = &[
     "EyeLike",
     "Size",
     "OneHot",
+    "CumProd",
 ];
 
 fn lower_node(
@@ -950,6 +952,13 @@ fn lower_node(
         "EyeLike" => generate::lower_eye_like(program, values, node),
         "Size" => generate::lower_size(values, fold, node),
         "OneHot" => generate::lower_one_hot(program, values, fold, node),
+        "CumProd" => generate::lower_cumulative(
+            program,
+            values,
+            fold,
+            node,
+            (ScalarOp::Multiply, ReduceInit::One),
+        ),
         other => Err(LowerError::UnsupportedOp {
             name: node.name.to_string(),
             op_type: other.to_string(),

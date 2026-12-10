@@ -1,6 +1,6 @@
-//! Scans and generators: `CumSum`, `ConstantOfShape`, `Range`, `Trilu`, `EyeLike`, `Size` and `OneHot`.
+//! Scans and generators: `CumSum`, `ConstantOfShape`, `Range`, `Trilu`, `EyeLike`, `Size`, `OneHot` and `CumProd`.
 //!
-//! `CumSum` is a scan lowered as one [`Op::Reduce`] with [`Keep::Scan`], the
+//! `CumSum` and `CumProd` are scans lowered as one [`Op::Reduce`] with [`Keep::Scan`], the
 //! form `proxima-tensor/src/op.rs` names "every prefix, preserving the reduced
 //! axis". No new `Op` and no `ScalarOp` is introduced (see [`crate`]'s scope
 //! note, and `docs/omega/08-the-ir.md`).

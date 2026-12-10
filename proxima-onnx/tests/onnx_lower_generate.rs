@@ -1,4 +1,4 @@
-//! `CumSum`, `ConstantOfShape`, `Range`, `Trilu`, `EyeLike`, `Size` and `OneHot` lowered through [`proxima_onnx::lower::lower_graph`] and
+//! The generation ops (`CumSum`, `CumProd`, `ConstantOfShape`, `Range`, `Trilu`, `EyeLike`, `Size`, `OneHot`) lowered through [`proxima_onnx::lower::lower_graph`] and
 //! evaluated on the CPU backend. Expected values are the node tests'
 //! (`test_cumsum_*`, decoded from their .pb files) written as literals; every
 //! comparison goes through the shared `assert_close!`, which also asserts that
@@ -749,3 +749,67 @@ fn one_hot_with_int64_values_is_refused_by_the_untyped_evaluator_by_name() {
         .expect_err("the untyped evaluator must refuse an integer one-hot");
     assert!(error.to_string().contains("evaluate_typed"), "{error}");
 }
+
+cumulative_case!(
+    cumprod_1d_inclusive_forward,
+    "CumProd",
+    [5],
+    one_to_five!(),
+    0,
+    vec![],
+    [1.0, 2.0, 6.0, 24.0, 120.0]
+);
+cumulative_case!(
+    cumprod_1d_exclusive_forward,
+    "CumProd",
+    [5],
+    one_to_five!(),
+    0,
+    vec![int_attribute("exclusive", 1)],
+    [1.0, 1.0, 2.0, 6.0, 24.0]
+);
+cumulative_case!(
+    cumprod_1d_inclusive_reverse,
+    "CumProd",
+    [5],
+    one_to_five!(),
+    0,
+    vec![int_attribute("reverse", 1)],
+    [120.0, 120.0, 60.0, 20.0, 5.0]
+);
+cumulative_case!(
+    cumprod_1d_exclusive_reverse,
+    "CumProd",
+    [5],
+    one_to_five!(),
+    0,
+    vec![int_attribute("exclusive", 1), int_attribute("reverse", 1)],
+    [120.0, 60.0, 20.0, 5.0, 1.0]
+);
+cumulative_case!(
+    cumprod_2d_axis_0,
+    "CumProd",
+    [2, 3],
+    two_by_three!(),
+    0,
+    vec![],
+    [1.0, 2.0, 3.0, 4.0, 10.0, 18.0]
+);
+cumulative_case!(
+    cumprod_2d_axis_1,
+    "CumProd",
+    [2, 3],
+    two_by_three!(),
+    1,
+    vec![],
+    [1.0, 2.0, 6.0, 4.0, 20.0, 120.0]
+);
+cumulative_case!(
+    cumprod_2d_negative_axis,
+    "CumProd",
+    [2, 3],
+    two_by_three!(),
+    -1,
+    vec![],
+    [1.0, 2.0, 6.0, 4.0, 20.0, 120.0]
+);
