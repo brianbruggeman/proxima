@@ -112,8 +112,8 @@ fn run(
     let output = lowered.graph_outputs[0].1;
     let evaluated = evaluate_named(&lowered.program, &[], &named, &[output])
         .expect("the lowered program evaluates on the cpu backend");
-    let (data, shape) = evaluated.get(output).expect("the graph output is present");
-    Ok((data.to_vec(), shape.to_vec()))
+    let (data, _) = evaluated.get(output).expect("the graph output is present");
+    Ok((data.to_vec(), lowered.graph_output_shapes[0].1.clone()))
 }
 
 const LAYER_NORM_INPUT: [f32; 8] = [1.0, 2.0, 3.0, 4.0, 2.0, 4.0, 6.0, 8.0];
@@ -963,7 +963,7 @@ fn onnx_lower_extra_reduce_over_an_empty_set_yields_the_seed() {
         reduce!("ReduceL1", Vec::new(), Some(&[1]), &[2, 0, 4], &[]).expect("lower ReduceL1");
 
     assert_close!("ReduceL1", actual, [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]);
-    assert_eq!(shape, vec![2, 4]);
+    assert_eq!(shape, vec![2, 1, 4]);
 }
 
 #[test]
@@ -978,7 +978,7 @@ fn onnx_lower_extra_reduce_over_a_single_element_axis_is_not_the_seed() {
     .expect("lower ReduceL1");
 
     assert_close!("ReduceL1", actual, [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0]);
-    assert_eq!(shape, vec![2, 4]);
+    assert_eq!(shape, vec![2, 1, 4]);
 }
 
 #[test]
@@ -2728,3 +2728,111 @@ fn onnx_lower_extra_rms_normalization_rejects_a_scale_that_does_not_broadcast() 
         "incompatible broadcast extents 2 and 3",
     );
 }
+
+const REDUCE_SHAPE: [i64; 3] = [3, 2, 2];
+const REDUCE_DATA: [ConstantLiteral; 12] = [
+    1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0, 11.0, 12.0,
+];
+
+// a whole-tensor reduction (Prod is 12!) sits far above the absolute tolerance's resolution, so the result is compared as a ratio to `whole`, through assert_close!
+fn ratio_to(actual: &[ConstantLiteral], whole: &[ConstantLiteral]) -> Vec<ConstantLiteral> {
+    actual.iter().map(|value| value / whole[0]).collect()
+}
+
+// the logical shape (`Lowered::graph_output_shapes`, virtual keepdims axes included); the control is off by one rank
+macro_rules! assert_shape {
+    ($shape:expr, $expected:expr) => {{
+        let shape = $shape;
+        let expected = $expected;
+        let mut longer = expected.clone();
+        longer.push(1);
+
+        assert_eq!(shape, expected);
+        assert_ne!(shape, longer);
+    }};
+}
+
+// the node tests' input is [3, 2, 2]; `per_axis` is the reduction over axis 1 and `whole` over every axis
+macro_rules! reduce_spec {
+    ($module:ident, $op_type:literal, $data:expr, $per_axis:expr, $whole:expr) => {
+        mod $module {
+            use super::*;
+
+            #[test]
+            fn keepdims_defaults_to_one_with_axes_as_input() {
+                let (actual, shape) =
+                    reduce!($op_type, Vec::new(), Some(&[1]), &REDUCE_SHAPE, $data).expect("lower");
+
+                assert_close!($op_type, actual, $per_axis);
+                assert_shape!(shape, vec![3, 1, 2]);
+            }
+
+            #[test]
+            fn keepdims_zero_drops_the_reduced_axis() {
+                let attribute = vec![int_attribute("keepdims", 0)];
+                let (actual, shape) =
+                    reduce!($op_type, attribute, Some(&[1]), &REDUCE_SHAPE, $data).expect("lower");
+
+                assert_close!($op_type, actual, $per_axis);
+                assert_shape!(shape, vec![3, 2]);
+            }
+
+            #[test]
+            fn negative_axes_wrap() {
+                let (actual, shape) =
+                    reduce!($op_type, Vec::new(), Some(&[-2]), &REDUCE_SHAPE, $data)
+                        .expect("lower");
+
+                assert_close!($op_type, actual, $per_axis);
+                assert_shape!(shape, vec![3, 1, 2]);
+            }
+
+            #[test]
+            fn axes_attribute_is_the_pre_opset_18_form() {
+                let attribute = vec![ints_attribute("axes", &[1]), int_attribute("keepdims", 0)];
+                let (actual, shape) =
+                    reduce!($op_type, attribute, None, &REDUCE_SHAPE, $data).expect("lower");
+
+                assert_close!($op_type, actual, $per_axis);
+                assert_shape!(shape, vec![3, 2]);
+            }
+
+            #[test]
+            fn empty_axes_input_reduces_every_axis() {
+                let (actual, shape) =
+                    reduce!($op_type, Vec::new(), Some(&[]), &REDUCE_SHAPE, $data).expect("lower");
+
+                assert_close!($op_type, ratio_to(&actual, &$whole), [1.0]);
+                assert_shape!(shape, vec![1, 1, 1]);
+            }
+
+            #[test]
+            fn absent_axes_reduce_every_axis() {
+                let (actual, shape) =
+                    reduce!($op_type, Vec::new(), None, &REDUCE_SHAPE, $data).expect("lower");
+
+                assert_close!($op_type, ratio_to(&actual, &$whole), [1.0]);
+                assert_shape!(shape, vec![1, 1, 1]);
+            }
+
+            #[test]
+            fn noop_with_empty_axes_is_the_identity() {
+                let attribute = vec![int_attribute("noop_with_empty_axes", 1)];
+                let (actual, shape) =
+                    reduce!($op_type, attribute, Some(&[]), &REDUCE_SHAPE, $data).expect("lower");
+
+                assert_close!($op_type, actual, $data.to_vec());
+                assert_shape!(shape, vec![3, 2, 2]);
+            }
+        }
+    };
+}
+
+// node tests test_reduce_sum_*: data 1..=12, axes = [1] gives [4, 6, 12, 14, 20, 22], every axis 78
+reduce_spec!(
+    reduce_sum,
+    "ReduceSum",
+    &REDUCE_DATA,
+    [4.0, 6.0, 12.0, 14.0, 20.0, 22.0],
+    [78.0]
+);

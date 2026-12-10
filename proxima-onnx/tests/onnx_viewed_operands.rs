@@ -285,7 +285,7 @@ fn sigmoid_of_a_keepdims_mean_squashes_the_means() -> TestResult {
 #[test]
 fn reduce_sum_of_a_keepdims_mean_adds_the_means() -> TestResult {
     let actual = mean_then("ReduceSum", &["m"], vec![ints_attribute("axes", &[1])])?;
-    assert_close!("viewed", actual, [12.0], &[1]);
+    assert_close!("viewed", actual, [12.0], &[1, 1]);
     Ok(())
 }
 

@@ -1139,6 +1139,39 @@ fn bind_reduced(
     );
 }
 
+/// A plain `Reduce` of the input under `body`, planned and bound by
+/// [`ReducePlan`]: the whole of `ReduceSum`, `ReduceMax`, `ReduceMin` and
+/// `ReduceProd`, which differ only in the body and its identity element.
+fn reduce_with(
+    program: &mut Vec<Op>,
+    values: &mut alloc::collections::BTreeMap<String, Value>,
+    fold: &FoldState,
+    node: &NodeProto<'_>,
+    (body, init): (ScalarOp, ReduceInit),
+) -> Result<(), LowerError> {
+    let plan = reduce_plan(program, values, fold, node)?;
+    let result = reduce_over(program, &plan, body, init, plan.input.node);
+    bind_reduced(values, node, &plan, result);
+    Ok(())
+}
+
+/// `ReduceSum(data, axes?; keepdims = 1, noop_with_empty_axes = 0)`:
+/// `Reduce(+)` from zero through [`reduce_with`].
+pub(super) fn lower_reduce_sum(
+    program: &mut Vec<Op>,
+    values: &mut alloc::collections::BTreeMap<String, Value>,
+    fold: &FoldState,
+    node: &NodeProto<'_>,
+) -> Result<(), LowerError> {
+    reduce_with(
+        program,
+        values,
+        fold,
+        node,
+        (ScalarOp::Add, ReduceInit::Zero),
+    )
+}
+
 /// `ReduceL1(data, axes?; keepdims = 1, noop_with_empty_axes = 0)`:
 /// `ReduceSum(abs(x))`, `abs` being [`lower_abs`]'s `max(x, -x)` at the
 /// input's rank and the sum the same `Reduce(+)` [`super::lower_reduce`]

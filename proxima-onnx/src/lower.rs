@@ -810,7 +810,7 @@ fn lower_node(
         "If" => lower_if(program, values, fold, node),
         "Scan" => lower_scan(program, values, fold, node),
         "Loop" => lower_loop(program, values, fold, node),
-        "ReduceSum" => lower_reduce(program, values, fold, node, ScalarOp::Add, ReduceInit::Zero),
+        "ReduceSum" => extra::lower_reduce_sum(program, values, fold, node),
         "ReduceMax" => lower_reduce(
             program,
             values,
