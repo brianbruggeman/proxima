@@ -103,8 +103,13 @@ fn run(
     let output = lowered.graph_outputs[0].1;
     let evaluated = evaluate_named(&lowered.program, &[], &named, &[output])
         .expect("the lowered program evaluates on the cpu backend");
-    let (data, _) = evaluated.get(output).expect("the graph output is present");
-    Ok((data.to_vec(), lowered.graph_output_shapes[0].1.clone()))
+    let (buffer, _) = evaluated
+        .get_typed(output)
+        .expect("the graph output is present");
+    let words = buffer
+        .to_words()
+        .expect("the output row reads back as words");
+    Ok((words, lowered.graph_output_shapes[0].1.clone()))
 }
 
 #[test]
@@ -283,4 +288,227 @@ fn dequantize_refuses_a_per_axis_scale_of_the_wrong_length() {
             .contains("per-axis parameter of shape [2]"),
         "{refusal}"
     );
+}
+
+fn quantize(
+    attribute: Vec<AttributeProto<'static>>,
+    feeds: &[Feed],
+) -> Result<(Vec<ConstantLiteral>, Vec<u64>), LowerError> {
+    run("QuantizeLinear", attribute, feeds)
+}
+
+#[test]
+fn quantize_per_tensor_uint8_saturates_both_ends_and_rounds_a_tie_to_even() {
+    let actual = quantize(
+        vec![],
+        &[
+            feed(
+                "x",
+                &[6],
+                WIRE_FLOAT,
+                &[0.0, 2.0, 3.0, 1000.0, -254.0, -1000.0],
+            ),
+            feed("y_scale", &[], WIRE_FLOAT, &[2.0]),
+            feed("y_zero_point", &[], WIRE_UINT8, &[128.0]),
+        ],
+    )
+    .expect("QuantizeLinear lowers");
+
+    assert_close!(
+        "test_quantizelinear",
+        actual,
+        [128.0, 129.0, 130.0, 255.0, 1.0, 0.0],
+        vec![6]
+    );
+}
+
+#[test]
+fn quantize_per_axis_uint8_matches_the_node_test() {
+    let actual = quantize(
+        vec![],
+        &[
+            feed(
+                "x",
+                &[1, 3, 3, 2],
+                WIRE_FLOAT,
+                &[
+                    -162.0, 10.0, -100.0, 232.0, -20.0, -50.0, -76.0, 0.0, 0.0, 252.0, 32.0, -44.0,
+                    245.0, -485.0, -960.0, -270.0, -375.0, -470.0,
+                ],
+            ),
+            feed("y_scale", &[3], WIRE_FLOAT, &[2.0, 4.0, 5.0]),
+            feed("y_zero_point", &[3], WIRE_UINT8, &[84.0, 24.0, 196.0]),
+        ],
+    )
+    .expect("QuantizeLinear lowers");
+
+    assert_close!(
+        "test_quantizelinear_axis",
+        actual,
+        [
+            3.0, 89.0, 34.0, 200.0, 74.0, 59.0, 5.0, 24.0, 24.0, 87.0, 32.0, 13.0, 245.0, 99.0,
+            4.0, 142.0, 121.0, 102.0
+        ],
+        vec![1, 3, 3, 2]
+    );
+}
+
+fn blocked_input() -> Vec<Feed> {
+    vec![
+        feed(
+            "x",
+            &[3, 4],
+            WIRE_FLOAT,
+            &[
+                6.0, 12.0, 50.0, 5.0, 1.0, 8.0, 4.0, 5.0, 0.0, 20.0, 10.0, 4.0,
+            ],
+        ),
+        feed(
+            "y_scale",
+            &[3, 2],
+            WIRE_FLOAT,
+            &[1.5, 2.5, 3.0, 4.9, 5.1, 6.9],
+        ),
+    ]
+}
+
+#[test]
+fn quantize_blocked_asymmetric_adds_a_zero_point_per_block() {
+    let mut feeds = blocked_input();
+    feeds.push(feed(
+        "y_zero_point",
+        &[3, 2],
+        WIRE_UINT8,
+        &[0.0, 1.0, 1.0, 0.0, 2.0, 3.0],
+    ));
+    let actual = quantize(
+        vec![int_attribute("axis", 1), int_attribute("block_size", 2)],
+        &feeds,
+    )
+    .expect("blocked QuantizeLinear lowers");
+
+    assert_close!(
+        "test_quantizelinear_blocked_asymmetric",
+        actual,
+        [4.0, 8.0, 21.0, 3.0, 1.0, 4.0, 1.0, 1.0, 2.0, 6.0, 4.0, 4.0],
+        vec![3, 4]
+    );
+}
+
+#[test]
+fn quantize_blocked_symmetric_takes_its_type_from_output_dtype() {
+    let mut feeds = blocked_input();
+    feeds[0].words[1] = -8.0;
+    feeds[0].words[2] = -10.0;
+    let actual = quantize(
+        vec![
+            int_attribute("axis", 1),
+            int_attribute("block_size", 2),
+            int_attribute("output_dtype", i64::from(WIRE_INT16)),
+        ],
+        &feeds,
+    )
+    .expect("blocked QuantizeLinear lowers");
+
+    assert_close!(
+        "test_quantizelinear_blocked_symmetric",
+        actual,
+        [4.0, -5.0, -4.0, 2.0, 0.0, 3.0, 1.0, 1.0, 0.0, 4.0, 1.0, 1.0],
+        vec![3, 4]
+    );
+}
+
+#[test]
+fn quantize_int16_clamps_to_the_layout_range_at_both_ends() {
+    let actual = quantize(
+        vec![],
+        &[
+            feed(
+                "x",
+                &[16],
+                WIRE_FLOAT,
+                &[
+                    0.0, -514.0, 3.0, -3.0, 2.9, -2.9, 3.1, -3.1, 65022.0, -66046.0, 65023.0,
+                    -66047.0, 65024.0, -66048.0, 70000.0, -70000.0,
+                ],
+            ),
+            feed("y_scale", &[], WIRE_FLOAT, &[2.0]),
+            feed("y_zero_point", &[], WIRE_INT16, &[256.0]),
+        ],
+    )
+    .expect("QuantizeLinear lowers");
+
+    assert_close!(
+        "test_quantizelinear_int16",
+        actual,
+        [
+            256.0, -1.0, 258.0, 254.0, 257.0, 255.0, 258.0, 254.0, 32767.0, -32767.0, 32767.0,
+            -32768.0, 32767.0, -32768.0, 32767.0, -32768.0
+        ],
+        vec![16]
+    );
+}
+
+#[test]
+fn quantize_uint16_clamps_to_zero_and_the_top_code() {
+    let actual = quantize(
+        vec![],
+        &[
+            feed(
+                "x",
+                &[12],
+                WIRE_FLOAT,
+                &[
+                    0.0, -128.0, 3.0, -3.0, 2.9, -2.9, 3.1, -3.1, 65536.0, -65534.0, 70000.0,
+                    -70000.0,
+                ],
+            ),
+            feed("y_scale", &[], WIRE_FLOAT, &[2.0]),
+            feed("y_zero_point", &[], WIRE_UINT16, &[32767.0]),
+        ],
+    )
+    .expect("QuantizeLinear lowers");
+
+    assert_close!(
+        "test_quantizelinear_uint16",
+        actual,
+        [
+            32767.0, 32703.0, 32769.0, 32765.0, 32768.0, 32766.0, 32769.0, 32765.0, 65535.0, 0.0,
+            65535.0, 0.0
+        ],
+        vec![12]
+    );
+}
+
+#[test]
+fn quantize_rounds_a_half_to_the_even_neighbour() {
+    let actual = quantize(
+        vec![int_attribute("output_dtype", i64::from(WIRE_INT16))],
+        &[
+            feed("x", &[6], WIRE_FLOAT, &[0.5, 1.5, 2.5, -0.5, -1.5, -2.5]),
+            feed("y_scale", &[], WIRE_FLOAT, &[1.0]),
+        ],
+    )
+    .expect("QuantizeLinear lowers");
+
+    assert_close!(
+        "a tie rounds to the even neighbour",
+        actual,
+        [0.0, 2.0, 2.0, 0.0, -2.0, -2.0],
+        vec![6]
+    );
+}
+
+#[test]
+fn quantize_to_a_non_integer_target_names_the_saturate_policy() {
+    let refusal = quantize(
+        vec![int_attribute("output_dtype", 17)],
+        &[
+            feed("x", &[2], WIRE_FLOAT, &[1.0, 2.0]),
+            feed("y_scale", &[], WIRE_FLOAT, &[1.0]),
+        ],
+    )
+    .expect_err("a non-integer target has no integer range");
+
+    assert!(refusal.to_string().contains("saturate"), "{refusal}");
 }

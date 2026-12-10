@@ -12,7 +12,7 @@ use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 
-use proxima_numeric::DType;
+use proxima_numeric::{DType, NumericFormat};
 use proxima_tensor::op::ConstantLiteral;
 use proxima_tensor::{Extent, IndexMap, Op, ScalarOp, append};
 
@@ -20,10 +20,12 @@ use super::extra::{bind_value, normalized_axis, reject};
 use super::{
     FoldState, LowerError, Value, as_index, attr_int, attribute_dtype, build_elementwise_dtype,
     constant_scalar_of, declared_dtype, dtype_or_error, exact_integer_limit, gather_covered,
-    gather_op, gathered_value, identity_pattern, lookup, materialize_view, optional_input,
-    physical_read, plain_value, retag_value, scalar_broadcast_pattern, settle_flattened,
+    gather_op, gathered_value, identity_pattern, lookup, materialize_view, onnx_dtype_to_op_dtype,
+    optional_input, physical_read, plain_value, retag_value, scalar_broadcast_pattern,
+    settle_flattened,
 };
 use crate::messages::NodeProto;
+use crate::types::DataType;
 
 /// One `body` over `inputs` in `dtype`, read through [`physical_read`] like
 /// `lower_pointwise`, returned unbound so the caller can compose further nodes.
@@ -223,6 +225,119 @@ pub(super) fn lower_dequantize(
     let scale = align_param(program, node, &x.shape, &scale)?;
     let product = (ScalarOp::Multiply, &[&shifted, &scale][..]);
     let y = pointwise_in(program, node, dtype, product)?;
+    bind_value(values, node, y);
+    Ok(())
+}
+
+/// The type `QuantizeLinear` produces: `output_dtype` when set, else the zero
+/// point's own type, else the type `QuantizeLinear` defaults to (unsigned 8-bit,
+/// read from its wire id).
+fn quantized_dtype(
+    program: &[Op],
+    values: &BTreeMap<String, Value>,
+    fold: &FoldState,
+    node: &NodeProto<'_>,
+) -> Result<DType, LowerError> {
+    if let Some(id) = attr_int(node, "output_dtype") {
+        return attribute_dtype(node, "output_dtype", id);
+    }
+    if optional_input(node, 2).is_some() {
+        return input_dtype(program, values, fold, (node, 2));
+    }
+    Ok(onnx_dtype_to_op_dtype(DataType::Uint8 as i32))
+}
+
+/// The integer range `target` stores, read from its layout, as exact words of
+/// `compute`. A target that is not an integer layout (the 8-bit float outputs
+/// follow `saturate`, PROXIMAONNX-152) and a range `compute` cannot hold
+/// exactly are refused naming both.
+fn integer_range(
+    node: &NodeProto<'_>,
+    target: DType,
+    compute: DType,
+) -> Result<(ConstantLiteral, ConstantLiteral), LowerError> {
+    let Some(NumericFormat::Scalar(layout)) = target.format().filter(NumericFormat::is_integer)
+    else {
+        let name = target
+            .numeric_format()
+            .name()
+            .unwrap_or("an unnamed format");
+        let reason = format!(
+            "QuantizeLinear to {name} has no integer range to clamp to; its overflow follows saturate (PROXIMAONNX-152)"
+        );
+        return Err(reject(node, reason));
+    };
+    let span = 1u64.checked_shl(u32::from(layout.mantissa_bits));
+    let exact = exact_integer_limit(compute);
+    let Some(span) = span.filter(|&span| exact.is_some_and(|limit| span <= limit)) else {
+        let reason = format!("the range of {target:?} is not exact in {compute:?}");
+        return Err(reject(node, reason));
+    };
+    let low = if layout.is_signed_integer() {
+        -(span as ConstantLiteral)
+    } else {
+        0.0
+    };
+    Ok((low, (span - 1) as ConstantLiteral))
+}
+
+/// `value` held to `low..=high` in `dtype`: `Maximum` then `Minimum`.
+fn clamped(
+    program: &mut Vec<Op>,
+    node: &NodeProto<'_>,
+    dtype: DType,
+    (value, (low, high)): (&Value, (ConstantLiteral, ConstantLiteral)),
+) -> Result<Value, LowerError> {
+    let bound = |program: &mut Vec<Op>, literal| {
+        plain_value(constant_scalar_of(program, dtype, literal), Vec::new())
+    };
+    let floor = bound(program, low);
+    let raised = pointwise_in(program, node, dtype, (ScalarOp::Maximum, &[value, &floor]))?;
+    let ceiling = bound(program, high);
+    pointwise_in(
+        program,
+        node,
+        dtype,
+        (ScalarOp::Minimum, &[&raised, &ceiling]),
+    )
+}
+
+/// `x / scale`, rounded half to even and moved by the zero point when there is
+/// one, in `x`'s own type.
+fn scaled_and_rounded(
+    program: &mut Vec<Op>,
+    values: &BTreeMap<String, Value>,
+    node: &NodeProto<'_>,
+    (x, compute): (&Value, DType),
+) -> Result<Value, LowerError> {
+    let scale = align_param(program, node, &x.shape, lookup(values, node, 1)?)?;
+    let quotient = pointwise_in(program, node, compute, (ScalarOp::Divide, &[x, &scale]))?;
+    let rounded = pointwise_in(program, node, compute, (ScalarOp::RoundEven, &[&quotient]))?;
+    if optional_input(node, 2).is_none() {
+        return Ok(rounded);
+    }
+    let zero = retag_value(program, node, (lookup(values, node, 2)?, compute))?;
+    let zero = align_param(program, node, &x.shape, &zero)?;
+    pointwise_in(program, node, compute, (ScalarOp::Add, &[&rounded, &zero]))
+}
+
+/// `QuantizeLinear(x, y_scale, y_zero_point?; axis = 1, block_size = 0,
+/// output_dtype?)` to an integer target: `Clip(RoundEven(x / scale) +
+/// zero_point, low, high)`, then the integer retag `Cast` builds. `low` and
+/// `high` are the target layout's own range.
+pub(super) fn lower_quantize(
+    program: &mut Vec<Op>,
+    values: &mut BTreeMap<String, Value>,
+    fold: &FoldState,
+    node: &NodeProto<'_>,
+) -> Result<(), LowerError> {
+    let x = lookup(values, node, 0)?.clone();
+    let compute = input_dtype(program, values, fold, (node, 0))?;
+    let target = quantized_dtype(program, values, fold, node)?;
+    let range = integer_range(node, target, compute)?;
+    let moved = scaled_and_rounded(program, values, node, (&x, compute))?;
+    let held = clamped(program, node, compute, (&moved, range))?;
+    let y = retag_value(program, node, (&held, target))?;
     bind_value(values, node, y);
     Ok(())
 }
