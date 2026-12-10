@@ -236,3 +236,22 @@ fn shape_with_start_past_end_is_an_empty_output() -> TestResult {
     assert!(evaluate(&lowered)?.is_empty());
     Ok(())
 }
+
+fn reshape_empty(target: &[ConstantLiteral]) -> Result<Lowered, Box<dyn Error>> {
+    let allow = vec![int_attribute("allowzero", 1)];
+    let nodes = vec![node("Reshape", &["x", "target"], "y", allow)];
+    let empty = float_tensor("x", &[0, 3, 4], &[]);
+    let shape = float_tensor("target", &[3], target);
+    Ok(lower_graph(&graph_of(nodes, vec![empty, shape]))?)
+}
+
+#[test]
+fn reshape_between_zero_element_shapes_takes_the_target_shape() -> TestResult {
+    let lowered = reshape_empty(&[3.0, 4.0, 0.0])?;
+
+    let (_, shape) = lowered.graph_output_shapes[0].clone();
+
+    assert_eq!(shape, vec![3, 4, 0]);
+    assert_ne!(shape, vec![0, 3, 4], "control: the input shape is not kept");
+    Ok(())
+}

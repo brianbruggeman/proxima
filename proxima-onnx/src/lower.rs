@@ -5799,6 +5799,9 @@ fn reshape_value(
     out_shape: Vec<u64>,
     composed: Option<Vec<Option<u16>>>,
 ) -> Result<Value, LowerError> {
+    if input.shape.contains(&0) {
+        return Ok(plain_value(input.node, out_shape));
+    }
     if input.view.is_some() {
         return Ok(viewed_value(&input, out_shape, composed));
     }
