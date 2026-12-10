@@ -1777,6 +1777,8 @@ pub struct Interpreter<'buffers, B: Deref<Target = [f32]> + Sync> {
     /// The f64 values of a norm's widened accumulation, beside the f32
     /// table, so an f64 island evaluates in f64 here as in every other loop.
     wide: RefCell<Vec<Option<Cow<'static, [f64]>>>>,
+    /// The exact table beside the f32 table: a node whose element has an exact row is held here.
+    exact: RefCell<Vec<Option<TypedBuffer>>>,
     /// Every int8 `BlockQuantize` node this interpreter has folded so far, keyed by the node whose
     /// buffer holds its packed bytes: a later batch's reader is refused against it, since the
     /// interpreter has no int8 dot and would read those bytes as f32.
@@ -1792,9 +1794,11 @@ impl<'buffers, B: Deref<Target = [f32]> + Sync + From<Vec<f32>>> Interpreter<'bu
     /// redundant copy of an `Op::Input` block) and a plain `Vec<f32>` table.
     #[must_use]
     pub fn new(buffers: &'buffers mut [Option<B>]) -> Self {
+        let exact = vec![None; buffers.len()];
         Self {
             buffers: RefCell::new(buffers),
             wide: RefCell::new(Vec::new()),
+            exact: RefCell::new(exact),
             activation_layouts: RefCell::new(BTreeMap::new()),
         }
     }
@@ -1862,7 +1866,7 @@ impl<'buffers, B: Deref<Target = [f32]> + Sync + From<Vec<f32>>> Interpreter<'bu
                 run_node_into_with_round_sink(
                     resolved,
                     *buffers,
-                    &[],
+                    &self.exact.borrow(),
                     None,
                     None,
                     None,
@@ -1877,7 +1881,11 @@ impl<'buffers, B: Deref<Target = [f32]> + Sync + From<Vec<f32>>> Interpreter<'bu
                 record_bound_op_operand_access(resolved, *buffers);
             }
             let mut buffers = self.buffers.borrow_mut();
-            (*buffers)[resolved.node.0 as usize] = Some(B::from(output));
+            let element = super::compute_element::ComputeElement::of(resolved.dtype);
+            if !super::exact_store::step(resolved, element, &output, &mut self.exact.borrow_mut())?
+            {
+                (*buffers)[resolved.node.0 as usize] = Some(B::from(output));
+            }
             if let BoundOpKind::GatedDeltaNet { state_out, .. } = &resolved.kind {
                 (*buffers)[state_out.0 as usize] = Some(B::from(gdn_state));
             }
@@ -1917,7 +1925,7 @@ impl<'buffers, B: Deref<Target = [f32]> + Sync + From<Vec<f32>>> Interpreter<'bu
             resolved,
             super::compute_element::ComputeElement::of(resolved.dtype),
             &buffers,
-            &[],
+            &self.exact.borrow(),
             &mut self.wide.borrow_mut(),
             &mut Vec::new(),
             &mut Vec::new(),

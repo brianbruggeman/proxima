@@ -1,4 +1,5 @@
 use super::*;
+use crate::op::ConstantLiteral;
 use crate::{BFloat8, ConstantValue};
 
 // ---------------------------------------------------------------------
@@ -98,6 +99,23 @@ pub(super) trait Element: Copy + Default + 'static {
     /// [`ConstantValue`], so every row encodes and decodes through its own type.
     #[cfg_attr(not(test), expect(dead_code, reason = "PROXIMAONNX-94 reads it"))]
     fn to_value(self) -> ConstantValue;
+
+    /// This value as the evaluator's word, the inverse of [`Element::from_literal`] for any
+    /// value the row holds exactly.
+    fn to_word(self) -> ConstantLiteral;
+
+    /// A word stored into this row: `NotRepresentable` at `node` when the row cannot hold it
+    /// exactly, so a stored value always reads back as the word that produced it.
+    fn from_word(node: NodeId, word: ConstantLiteral) -> Result<Self, TensorError> {
+        let stored = Self::from_literal(word);
+        let reads_back = stored.to_word() == word || (word.is_nan() && stored.to_word().is_nan());
+        reads_back
+            .then_some(stored)
+            .ok_or(TensorError::NotRepresentable {
+                node,
+                dtype: Self::DTYPE,
+            })
+    }
 
     /// `exp(self)` to a bounded relative error, for a caller whose plan grants
     /// `NumericPolicy::approx_functions`. An element with no cheaper formulation
@@ -212,6 +230,10 @@ macro_rules! impl_element_signed_integer {
             fn to_value(self) -> ConstantValue {
                 ConstantValue::from_bits(self as i64 as u64)
             }
+
+            fn to_word(self) -> ConstantLiteral {
+                self as ConstantLiteral
+            }
         }
     };
 }
@@ -320,6 +342,10 @@ macro_rules! impl_element_unsigned_integer {
             fn to_value(self) -> ConstantValue {
                 ConstantValue::from_bits(self as u64)
             }
+
+            fn to_word(self) -> ConstantLiteral {
+                self as ConstantLiteral
+            }
         }
     };
 }
@@ -390,6 +416,10 @@ impl Element for f32 {
 
     fn to_value(self) -> ConstantValue {
         ConstantValue::from_bits(u64::from(self.to_bits()))
+    }
+
+    fn to_word(self) -> ConstantLiteral {
+        self
     }
 
     /// The incumbent's polynomial: ggml's `ggml_v_expf` (ARM optimized-routines
@@ -499,6 +529,10 @@ impl Element for f64 {
     fn to_value(self) -> ConstantValue {
         ConstantValue::from_bits(self.to_bits())
     }
+
+    fn to_word(self) -> ConstantLiteral {
+        self as ConstantLiteral
+    }
 }
 
 /// Shared body for the narrow-float [`Element`] impls: widen operands to
@@ -550,7 +584,7 @@ macro_rules! impl_element_narrow_float {
             }
 
             fn to_index(self) -> Option<i64> {
-                self.to_f32().to_index()
+                self.to_word().to_index()
             }
 
             fn from_value(value: ConstantValue) -> Self {
@@ -559,6 +593,10 @@ macro_rules! impl_element_narrow_float {
 
             fn to_value(self) -> ConstantValue {
                 ConstantValue::from_bits(u64::from(self.to_bits()))
+            }
+
+            fn to_word(self) -> ConstantLiteral {
+                self.to_f32()
             }
         }
     };
@@ -572,10 +610,9 @@ impl_element_narrow_float!(BFloat8, DType::BFLOAT8, BFloat8);
 /// storage half of [`evaluate_typed`]'s runtime dispatch. Every variant is a
 /// plain `Vec<T>`: a whole buffer is tagged, never a scalar, which is what
 /// keeps every operand a contiguous, SIMD-ready slice once a kernel is
-/// written for it (see this module's typed-evaluator doc). `Bool` has no
-/// variant yet — its storage convention (packed bits vs. one byte per
-/// element) is undecided; see `typed_program_plan` for the boundary this
-/// actually enforces today. `Float16`/`BFloat16`/`BFloat8` route each
+/// written for it (see this module's typed-evaluator doc). `Bool` is one
+/// byte per element, the size `DType::size_bytes` already fixes for it.
+/// `Float16`/`BFloat16`/`BFloat8` route each
 /// arithmetic op through `f32` and narrow through their scalar contract.
 #[derive(Debug, Clone, PartialEq)]
 pub enum TypedBuffer {
@@ -594,27 +631,87 @@ pub enum TypedBuffer {
     BFloat8(Vec<BFloat8>),
     Float32(Vec<f32>),
     Float64(Vec<f64>),
+    Bool(Vec<bool>),
+}
+
+impl Element for bool {
+    const DTYPE: DType = DType::Bool;
+
+    impl_buffer_access!(Bool);
+
+    fn apply(node: NodeId, op: ScalarOp, args: &[Self]) -> Result<Self, TensorError> {
+        match op {
+            ScalarOp::Identity => Ok(args[0]),
+            ScalarOp::Add | ScalarOp::Maximum => Ok(args[0] | args[1]),
+            ScalarOp::Multiply | ScalarOp::Minimum => Ok(args[0] & args[1]),
+            ScalarOp::Greater => Ok(args[0] & !args[1]),
+            ScalarOp::Equal => Ok(args[0] == args[1]),
+            ScalarOp::Select => Ok(if args[0] { args[1] } else { args[2] }),
+            _ => Err(TensorError::UnsupportedScalarOp {
+                node,
+                op,
+                dtype: Self::DTYPE,
+            }),
+        }
+    }
+
+    fn reduce_seed(init: ReduceInit) -> Option<Self> {
+        match init {
+            ReduceInit::Zero | ReduceInit::NegativeInfinity => Some(false),
+            ReduceInit::One | ReduceInit::PositiveInfinity => Some(true),
+            ReduceInit::FirstElement => None,
+        }
+    }
+
+    fn from_index(index: usize) -> Self {
+        index >= usize::from(true)
+    }
+
+    fn from_literal(value: ConstantLiteral) -> Self {
+        value != ConstantLiteral::default()
+    }
+
+    fn to_index(self) -> Option<i64> {
+        Some(i64::from(self))
+    }
+
+    fn from_value(value: ConstantValue) -> Self {
+        value.bits() >= u64::from(true)
+    }
+
+    fn to_value(self) -> ConstantValue {
+        ConstantValue::from_bits(u64::from(self))
+    }
+
+    fn to_word(self) -> ConstantLiteral {
+        ConstantLiteral::from(u8::from(self))
+    }
+}
+
+fn dtype_of<T: Element>(_data: &[T]) -> DType {
+    T::DTYPE
 }
 
 impl TypedBuffer {
     #[must_use]
-    pub const fn dtype(&self) -> DType {
+    pub fn dtype(&self) -> DType {
         match self {
-            Self::Int8(_) => DType::INT8,
-            Self::UInt8(_) => DType::UINT8,
-            Self::Int16(_) => DType::INT16,
-            Self::UInt16(_) => DType::UINT16,
-            Self::Int32(_) => DType::INT32,
-            Self::UInt32(_) => DType::UINT32,
-            Self::Int64(_) => DType::INT64,
-            Self::UInt64(_) => DType::UINT64,
-            Self::Int128(_) => DType::INT128,
-            Self::UInt128(_) => DType::UINT128,
-            Self::Float16(_) => DType::FLOAT16,
-            Self::BFloat16(_) => DType::BFLOAT16,
-            Self::BFloat8(_) => DType::BFLOAT8,
-            Self::Float32(_) => DType::FLOAT32,
-            Self::Float64(_) => DType::FLOAT64,
+            Self::Int8(data) => dtype_of(data),
+            Self::UInt8(data) => dtype_of(data),
+            Self::Int16(data) => dtype_of(data),
+            Self::UInt16(data) => dtype_of(data),
+            Self::Int32(data) => dtype_of(data),
+            Self::UInt32(data) => dtype_of(data),
+            Self::Int64(data) => dtype_of(data),
+            Self::UInt64(data) => dtype_of(data),
+            Self::Int128(data) => dtype_of(data),
+            Self::UInt128(data) => dtype_of(data),
+            Self::Float16(data) => dtype_of(data),
+            Self::BFloat16(data) => dtype_of(data),
+            Self::BFloat8(data) => dtype_of(data),
+            Self::Float32(data) => dtype_of(data),
+            Self::Float64(data) => dtype_of(data),
+            Self::Bool(data) => dtype_of(data),
         }
     }
 
@@ -636,6 +733,7 @@ impl TypedBuffer {
             Self::BFloat8(data) => data.len(),
             Self::Float32(data) => data.len(),
             Self::Float64(data) => data.len(),
+            Self::Bool(data) => data.len(),
         }
     }
 
@@ -722,12 +820,6 @@ pub(super) fn typed_program_plan(program: &[Op]) -> Result<TypedPlan, TensorErro
             }
             continue;
         }
-        if dtype == DType::Bool {
-            return Err(TensorError::NotLowerable {
-                node,
-                reason: "the typed evaluator does not support Bool yet",
-            });
-        }
         if dtype == DType::FP6_E3_M2 {
             return Err(TensorError::NotLowerable {
                 node,
@@ -811,16 +903,42 @@ type ProgramRunner =
 pub(super) struct ElementRow {
     pub(super) dtype: DType,
     program: ProgramRunner,
+    pub(super) store: WordStore,
+}
+
+pub(super) type WordStore =
+    fn(NodeId, &[ConstantLiteral], &mut Option<TypedBuffer>) -> Result<(), TensorError>;
+
+/// Stores `words` into `slot` as this row's elements, refusing a word the row cannot hold
+/// exactly. The slot's own vector is reused, so a steady-state store allocates nothing.
+fn store_words<T: Element>(
+    node: NodeId,
+    words: &[ConstantLiteral],
+    slot: &mut Option<TypedBuffer>,
+) -> Result<(), TensorError> {
+    let mut data = slot
+        .take()
+        .and_then(|held| T::unwrap_owned(held).ok())
+        .unwrap_or_default();
+    data.clear();
+    data.reserve(words.len());
+    for &word in words {
+        data.push(T::from_word(node, word)?);
+    }
+    *slot = Some(T::wrap(data));
+    Ok(())
 }
 
 const fn row<T: Element>() -> ElementRow {
     ElementRow {
         dtype: T::DTYPE,
         program: run_wrapped_program::<T>,
+        store: store_words::<T>,
     }
 }
 
-pub(super) const ELEMENT_ROWS: [ElementRow; 15] = [
+pub(super) const ELEMENT_ROWS: [ElementRow; 16] = [
+    row::<bool>(),
     row::<f16>(),
     row::<bf16>(),
     row::<f32>(),
@@ -964,7 +1082,8 @@ pub(super) fn typed_buffer_to_index(
         | TypedBuffer::BFloat16(_)
         | TypedBuffer::BFloat8(_)
         | TypedBuffer::Float32(_)
-        | TypedBuffer::Float64(_) => Err(TensorError::NotLowerable {
+        | TypedBuffer::Float64(_)
+        | TypedBuffer::Bool(_) => Err(TensorError::NotLowerable {
             node,
             reason: "a gather index buffer must carry an integer dtype",
         }),

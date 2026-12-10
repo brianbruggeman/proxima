@@ -1527,7 +1527,16 @@ pub(super) fn run_resolved_nodes_in_arena(
                 &computed.extents,
                 instrument::elapsed_ticks(node_profile_started),
             );
-            arena.buffers[node_index] = Some(output);
+            if exact_store::step(
+                computed,
+                arena.elements[position],
+                &output,
+                &mut arena.exact,
+            )? {
+                arena.free_buffers.push(output);
+            } else {
+                arena.buffers[node_index] = Some(output);
+            }
             if let BoundOpKind::GatedDeltaNet { state_out, .. } = &computed.kind {
                 arena.buffers[state_out.0 as usize] = Some(gdn_state);
             }
@@ -2690,6 +2699,9 @@ pub(super) fn epilogue_fuse_plan(
         let BoundOpKind::Elementwise { operands, body } = &computed.kind else {
             continue;
         };
+        if exact_store::admits(computed.dtype) {
+            continue;
+        }
         // Two disjoint admission shapes (`docs/discipline.md` ROW 190's own
         // widening): [`is_post_reduce_epilogue`] admits Clip/ClipNorm/Norm,
         // where the reduce is the element-for-element walked operand;

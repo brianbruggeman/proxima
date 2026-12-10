@@ -1049,7 +1049,7 @@ pub(super) fn run_prepared_step(
     let (executes, max_host_tensor_bytes) = mode;
     let StepInputs {
         mut buffers,
-        exact,
+        mut exact,
         quantized_weights,
     } = inputs;
     let StepPrepared {
@@ -1296,7 +1296,13 @@ pub(super) fn run_prepared_step(
             );
             #[cfg(feature = "instrument")]
             let bookkeeping_started = instrument::read_ticks();
-            buffers[computed.node.0 as usize] = Some(Cow::Owned(output));
+            let stored_exact =
+                exact_store::step(computed, elements[position], &output, &mut exact)?;
+            if stored_exact {
+                free_buffers.push(output);
+            } else {
+                buffers[computed.node.0 as usize] = Some(Cow::Owned(output));
+            }
             if let BoundOpKind::GatedDeltaNet { state_out, .. } = &computed.kind {
                 buffers[state_out.0 as usize] = Some(Cow::Owned(gdn_state));
             }
@@ -1369,7 +1375,7 @@ pub(super) fn run_prepared_step(
             // `computed.node` is written exactly once (this position, in
             // program order), so this is always a `None` -> `Some` transition --
             // `live_now += 1` is the O(1) replacement for rescanning `buffers`.
-            live_now += 1;
+            live_now += usize::from(!stored_exact);
             peak_live_buffers = peak_live_buffers.max(live_now);
             #[cfg(feature = "instrument")]
             {
@@ -2184,16 +2190,18 @@ pub(super) fn evaluate_pooled(
     let mut peak_live_buffers = live_count(&buffers);
     let mut live_now = peak_live_buffers;
     let mut wide: Vec<Option<Cow<'static, [f64]>>> = Vec::new();
+    let mut exact: Vec<Option<TypedBuffer>> = vec![None; buffers.len()];
     for (position, computed) in resolved.iter().enumerate() {
         super::run_int8_activation_dot::refuse_quantized_activation_reader(
             computed,
             &activation_layouts,
         )?;
+        let element = ComputeElement::of(computed.dtype);
         let island = float64_island::step(
             computed,
-            ComputeElement::of(computed.dtype),
+            element,
             &buffers,
-            &[],
+            &exact,
             &mut wide,
             wide_pool,
             free_buffers,
@@ -2222,7 +2230,12 @@ pub(super) fn evaluate_pooled(
                 )?;
                 #[cfg(feature = "instrument")]
                 record_bound_op_operand_access(computed, &buffers);
-                Some(output)
+                if exact_store::step(computed, element, &output, &mut exact)? {
+                    free_buffers.push(output);
+                    None
+                } else {
+                    Some(output)
+                }
             }
         };
         if let Some(output) = output {
@@ -2249,7 +2262,6 @@ pub(super) fn evaluate_pooled(
         }
     }
 
-    let exact = vec![None; buffers.len()];
     finish(
         &shapes,
         &effective_outputs,
@@ -2449,6 +2461,7 @@ pub fn evaluate_parallel(
     let mut wide: Vec<Option<Cow<'static, [f64]>>> = Vec::new();
     let mut wide_pool: Vec<Vec<f64>> = Vec::new();
     let mut narrow_pool: Vec<Vec<f32>> = Vec::new();
+    let mut exact: Vec<Option<TypedBuffer>> = vec![None; buffers.len()];
     let activation_layouts =
         super::run_int8_activation_dot::quantized_activation_layouts(&resolved);
     for (position, computed) in resolved.iter().enumerate() {
@@ -2456,11 +2469,12 @@ pub fn evaluate_parallel(
             computed,
             &activation_layouts,
         )?;
+        let element = ComputeElement::of(computed.dtype);
         let island = float64_island::step(
             computed,
-            ComputeElement::of(computed.dtype),
+            element,
             &buffers,
-            &[],
+            &exact,
             &mut wide,
             &mut wide_pool,
             &mut narrow_pool,
@@ -2489,7 +2503,10 @@ pub fn evaluate_parallel(
         let node_output = evaluate_node_parallel(computed, &buffers, workers)?;
         #[cfg(feature = "instrument")]
         let bookkeeping_start = instrument::read_ticks();
-        buffers[computed.node.0 as usize] = Some(Cow::Owned(node_output.primary));
+        let stored_exact = exact_store::step(computed, element, &node_output.primary, &mut exact)?;
+        if !stored_exact {
+            buffers[computed.node.0 as usize] = Some(Cow::Owned(node_output.primary));
+        }
         if let BoundOpKind::GatedDeltaNet { state_out, .. } = &computed.kind {
             buffers[state_out.0 as usize] = Some(Cow::Owned(node_output.gdn_state));
         }
@@ -2520,7 +2537,7 @@ pub fn evaluate_parallel(
                 live_now += 1;
             }
         }
-        live_now += 1;
+        live_now += usize::from(!stored_exact);
         peak_live_buffers = peak_live_buffers.max(live_now);
         live_now = live_now.saturating_sub(float64_island::retire(
             &mut wide,
@@ -2546,7 +2563,6 @@ pub fn evaluate_parallel(
 
     #[cfg(feature = "instrument")]
     let finish_start = instrument::read_ticks();
-    let exact = vec![None; buffers.len()];
     let evaluated = finish(
         &shapes,
         &effective_outputs,
@@ -3053,8 +3069,9 @@ pub(super) fn live_count<B>(buffers: &[Option<B>]) -> usize {
 // separately-tested execution path for that shape today; wiring a quantized
 // buffer through `evaluate`'s own `blocks` array and `run_reduce`'s NEON
 // tile is the remaining integration work this does not yet do.
-// every evaluator loop runs `float64_island::step`, so a FLOAT64
-// elementwise, reduce or constant is admitted; any other non-f32 node is not
+// every evaluator loop runs `float64_island::step` and `exact_store::step`, so a
+// FLOAT64 elementwise, reduce or constant and an exact-row elementwise are
+// admitted; any other non-f32 node is not
 pub(super) fn reject_non_float32(
     program: &[Op],
     quantized_weights: &BTreeSet<NodeId>,
@@ -3088,12 +3105,15 @@ pub(super) fn reject_non_float32(
                 expr,
                 Op::Elementwise { .. } | Op::Reduce(_) | Op::Constant { .. }
             );
+        let is_exact_store_node =
+            matches!(expr, Op::Elementwise { .. }) && exact_store::admits(expr.dtype());
         if expr.dtype() != DType::FLOAT32
             && !index_nodes.contains(&node)
             && !is_quantized_weight
             && !is_unreferenced_input
             && !is_index_input
             && !is_wide_island_node
+            && !is_exact_store_node
         {
             return Err(TensorError::NotLowerable {
                 node,
@@ -3132,7 +3152,13 @@ pub(super) fn reject_non_float32_outputs(
         let is_quantized_weight = quantized_weights.contains(&node)
             && (is_quantized_matmul_operand(program, node)
                 || crate::partition::is_gather_only_operand(program, node));
-        if expr.dtype() != DType::FLOAT32 && !index_nodes.contains(&node) && !is_quantized_weight {
+        let is_exact_store_node =
+            matches!(expr, Op::Elementwise { .. }) && exact_store::admits(expr.dtype());
+        if expr.dtype() != DType::FLOAT32
+            && !index_nodes.contains(&node)
+            && !is_quantized_weight
+            && !is_exact_store_node
+        {
             return Err(TensorError::NotLowerable {
                 node,
                 reason: "this pipeline's buffers and SIMD kernels are f32-only; route a \

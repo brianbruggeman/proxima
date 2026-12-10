@@ -8454,7 +8454,7 @@ fn card_03_bf8_element_widens_reduce_and_rejects_bf8_accumulation() {
 }
 
 #[test]
-fn typed_program_plan_no_longer_rejects_float16_or_bfloat16_but_still_rejects_bool() {
+fn typed_program_plan_no_longer_rejects_float16_bfloat16_or_bool() {
     let (float16_program, _, _, _) = typed_add_program(DType::FLOAT16, 2);
     let float16_blocks = [
         TypedBuffer::Float16(alloc::vec![f16::from_f32(1.0), f16::from_f32(2.0)]),
@@ -8474,9 +8474,11 @@ fn typed_program_plan_no_longer_rejects_float16_or_bfloat16_but_still_rejects_bo
             name: None,
         },
     );
-    let error = evaluate_typed(&bool_program, &[], &[], &[])
-        .expect_err("Bool must still be rejected -- no TypedBuffer variant backs it");
-    assert!(matches!(error, TensorError::NotLowerable { .. }), "{error}");
+    let bool_blocks = [TypedBuffer::Bool(alloc::vec![true, false])];
+    let rows = evaluate_typed(&bool_program, &[], &bool_blocks, &[])
+        .expect("Bool is an element row, one byte per element");
+    assert_eq!(rows[0].2, TypedBuffer::Bool(alloc::vec![true, false]));
+    assert_ne!(rows[0].2, TypedBuffer::Bool(alloc::vec![false, false]));
 }
 
 /// `table[ids[s], d]`, `table` at `compute_dtype` and `ids` at

@@ -8,8 +8,7 @@ use proxima_numeric::DType;
 ///
 /// `Word` is the evaluator's word, the dtype of [`ConstantLiteral`], that every
 /// word kernel runs. `Exact` is a typed element with its own row in
-/// `ELEMENT_ROWS` (the index it holds), run at its own width. `Bool` is the one
-/// non-numeric element.
+/// `ELEMENT_ROWS` (the index it holds), stored exactly by [`super::exact_store`].
 ///
 /// A dtype with no row takes `Word`: this keeps the prior f32-word behaviour
 /// for layouts without an element row. PROXIMAONNX-98, which admits integer
@@ -18,7 +17,6 @@ use proxima_numeric::DType;
 pub(super) enum ComputeElement {
     Word,
     Exact(u8),
-    Bool,
 }
 
 const WORD: DType = <ConstantLiteral as Element>::DTYPE;
@@ -53,9 +51,6 @@ impl ComputeElement {
     pub(super) fn of(dtype: DType) -> Self {
         if dtype == WORD {
             return Self::Word;
-        }
-        if dtype.format().is_none() {
-            return Self::Bool;
         }
         match ELEMENT_ROWS.iter().position(|row| row.dtype == dtype) {
             Some(row) => Self::Exact(row as u8),
@@ -104,11 +99,11 @@ mod tests {
     }
 
     #[test]
-    fn a_dtype_picks_the_word_a_row_or_bool() {
+    fn a_dtype_picks_the_word_or_a_row_and_bool_has_a_row() {
         let integer = row_where(DType::is_integer);
         let wide = row_where(is_widest_float);
         assert_eq!(ComputeElement::of(WORD), ComputeElement::Word);
-        assert_eq!(ComputeElement::of(Bool), ComputeElement::Bool);
+        assert!(matches!(ComputeElement::of(Bool), ComputeElement::Exact(_)));
         assert!(matches!(ComputeElement::of(wide), ComputeElement::Exact(_)));
         assert!(!ComputeElement::of(integer).is_wide());
         assert!(matches!(
@@ -123,7 +118,10 @@ mod allocation_tests {
     use super::*;
     use crate::Extent;
     use crate::cpu::evaluate;
+    use crate::cpu::typed_eval::TypedBuffer;
+    use crate::op::NodeId;
     use crate::spec::{count_constant, input_leaf, rmsnorm, scalar_constant};
+    use proxima_numeric::DType::*;
     use std::alloc::{GlobalAlloc, Layout, System};
     use std::cell::Cell;
 
@@ -195,5 +193,38 @@ mod allocation_tests {
             "evaluate allocates its output; zero means the counter saw nothing"
         );
         assert_eq!(first_call, last_call);
+    }
+
+    #[test]
+    fn a_steady_state_bool_store_allocates_nothing_over_a_hundred_thousand_calls() {
+        let row = ELEMENT_ROWS
+            .iter()
+            .find(|candidate| candidate.dtype == Bool)
+            .expect("bool has a row");
+        let words = [1.0, 0.0, 1.0, 1.0, 0.0, 0.0, 1.0, 0.0];
+        let mut slot = None;
+
+        let before = allocations();
+        (row.store)(NodeId(0), &words, &mut slot).expect("the first store holds the words");
+        let first_call = allocations() - before;
+        let before = allocations();
+        for _ in 0..100_000 {
+            (row.store)(NodeId(0), &words, &mut slot)
+                .expect("a steady-state store holds the words");
+        }
+        let steady = allocations() - before;
+
+        println!("bool store allocations: first={first_call} steady={steady} over 100000 calls");
+        assert!(
+            first_call > 0,
+            "the first store allocates its row; zero means the counter saw nothing"
+        );
+        assert_eq!(steady, 0);
+        assert_eq!(
+            slot,
+            Some(TypedBuffer::Bool(vec![
+                true, false, true, true, false, false, true, false
+            ]))
+        );
     }
 }
