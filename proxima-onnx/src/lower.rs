@@ -61,6 +61,7 @@ use crate::sized::ONNX_ELEMENT_NAMES;
 use crate::types::DataType;
 
 mod attention;
+mod einsum;
 mod extra;
 mod generate;
 mod grid_sample;
@@ -1154,6 +1155,7 @@ pub const SUPPORTED_OPS: &[&str] = &[
     "HannWindow",
     "HammingWindow",
     "BlackmanWindow",
+    "Einsum",
 ];
 
 /// The movement ops that stay lower-time constants when their input exists
@@ -1345,6 +1347,7 @@ fn lower_node(
         "HannWindow" => extra::lower_hann_window(program, values, fold, node),
         "HammingWindow" => extra::lower_hamming_window(program, values, fold, node),
         "BlackmanWindow" => extra::lower_blackman_window(program, values, fold, node),
+        "Einsum" => einsum::lower_einsum(program, values, node),
         other => Err(LowerError::UnsupportedOp {
             name: node.name.to_string(),
             op_type: other.to_string(),
