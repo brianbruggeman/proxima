@@ -9,6 +9,8 @@
     feature = "instrument",
     target_os = "macos"
 ))]
+// every expect below runs against the forward fixture this helper builds itself; a failure is the test failing
+#![allow(clippy::expect_used)]
 
 use std::sync::Barrier;
 
