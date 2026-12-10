@@ -28,6 +28,37 @@ fn int64_tensor(name: &'static str, data: &[i64]) -> TensorProto<'static> {
     }
 }
 
+fn fold_ints(
+    op_type: &'static str,
+    operands: &[(&'static str, &[i64])],
+) -> Result<Vec<ConstantLiteral>, Box<dyn Error>> {
+    let node = NodeProto {
+        input: operands.iter().map(|(name, _)| *name).collect(),
+        output: vec!["y"],
+        op_type,
+        name: op_type,
+        ..NodeProto::default()
+    };
+    let graph = GraphProto {
+        node: vec![node],
+        name: "integer_fold",
+        initializer: operands
+            .iter()
+            .map(|(name, data)| int64_tensor(name, data))
+            .collect(),
+        output: vec![ValueInfoProto {
+            name: "y",
+            ..ValueInfoProto::default()
+        }],
+        ..GraphProto::default()
+    };
+    let lowered = lower_graph(&graph)?;
+    let found = lowered.initializers.iter().find(|(name, _)| name == "y");
+    let (_, data) =
+        found.ok_or("the folded output is not materialized as the graph output leaf")?;
+    Ok(data.clone())
+}
+
 fn fold_of(
     op_type: &'static str,
     operands: [(&'static str, &[i64]); 2],
@@ -214,6 +245,84 @@ fn greater_folds_to_the_strict_comparison_not_equality() -> TestResult {
 
     assert_eq!(folded, [0.0, 0.0, 1.0]);
     assert_ne!(folded, [0.0, 1.0, 1.0], "control: equal is not greater");
+    Ok(())
+}
+
+#[test]
+fn not_flips_a_zero_one_constant() -> TestResult {
+    let folded = fold_ints("Not", &[("flag", &[1, 0])])?;
+
+    assert_eq!(folded, [0.0, 1.0]);
+    assert_ne!(folded, [1.0, 0.0], "control: the input itself differs");
+    Ok(())
+}
+
+#[test]
+fn and_folds_two_zero_one_constants_elementwise() -> TestResult {
+    let folded = fold_ints("And", &[("lhs", &[1, 0, 1]), ("rhs", &[1, 1, 0])])?;
+
+    assert_eq!(folded, [1.0, 0.0, 0.0]);
+    assert_ne!(
+        folded,
+        [1.0, 1.0, 0.0],
+        "control: or would give the other value"
+    );
+    Ok(())
+}
+
+#[test]
+fn or_folds_two_zero_one_constants_elementwise() -> TestResult {
+    let folded = fold_ints("Or", &[("lhs", &[1, 0, 1]), ("rhs", &[1, 1, 0])])?;
+
+    assert_eq!(folded, [1.0, 1.0, 1.0]);
+    assert_ne!(
+        folded,
+        [1.0, 0.0, 0.0],
+        "control: and would give the other value"
+    );
+    Ok(())
+}
+
+#[test]
+fn not_of_a_non_zero_one_value_does_not_fold() {
+    let live = fold_ints("Not", &[("flag", &[2])]);
+
+    assert!(live.is_err(), "Not only folds 0/1 operands");
+    let folded = fold_ints("Not", &[("flag", &[0])]);
+    assert!(folded.is_ok(), "control: a 0 operand folds");
+}
+
+#[test]
+fn a_comparison_result_feeds_logic_as_zero_one() -> TestResult {
+    let nodes = vec![
+        chain_node("Equal", &["lhs", "rhs"], "same", vec![]),
+        chain_node("And", &["same", "other"], "y", vec![]),
+    ];
+    let graph = GraphProto {
+        node: nodes,
+        name: "comparison_logic",
+        initializer: vec![
+            int64_tensor("lhs", &[3, 5]),
+            int64_tensor("rhs", &[3, 7]),
+            int64_tensor("other", &[1, 1]),
+        ],
+        output: vec![ValueInfoProto {
+            name: "y",
+            ..ValueInfoProto::default()
+        }],
+        ..GraphProto::default()
+    };
+
+    let lowered = lower_graph(&graph)?;
+
+    let found = lowered.initializers.iter().find(|(name, _)| name == "y");
+    let (_, data) = found.ok_or("Equal then And did not fold")?;
+    assert_eq!(data, &[1.0, 0.0]);
+    assert_ne!(
+        data,
+        &[1.0, 1.0],
+        "control: the Equal mismatch must reach And"
+    );
     Ok(())
 }
 

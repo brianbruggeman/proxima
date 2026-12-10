@@ -26,6 +26,9 @@ type Combine = fn(i64, i64) -> Option<i64>;
 // a comparison reduces two integers to a 0 or 1 in their own element type
 type Compare = fn(i64, i64) -> bool;
 
+// a boolean logic op over 0/1 values; the arity names how many values it reads
+type Logic = fn(&[i64]) -> i64;
+
 fn combine_for(op_type: &str) -> Option<Combine> {
     match op_type {
         "Add" => Some(|lhs, rhs| Some(lhs.wrapping_add(rhs))),
@@ -46,9 +49,18 @@ fn compare_for(op_type: &str) -> Option<Compare> {
     }
 }
 
+fn logic_for(op_type: &str) -> Option<(usize, Logic)> {
+    match op_type {
+        "Not" => Some((1, |values| i64::from(values[0] == 0))),
+        "And" => Some((2, |values| i64::from(values[0] != 0 && values[1] != 0))),
+        "Or" => Some((2, |values| i64::from(values[0] != 0 || values[1] != 0))),
+        _ => None,
+    }
+}
+
 /// Whether [`fold_integer_elementwise`] has a fold for `op_type`.
 pub(super) fn folds(op_type: &str) -> bool {
-    combine_for(op_type).is_some() || compare_for(op_type).is_some()
+    combine_for(op_type).is_some() || compare_for(op_type).is_some() || logic_for(op_type).is_some()
 }
 
 // fmod=0 carries the divisor's sign, like Python's `%`, not rem_euclid's
@@ -90,6 +102,12 @@ pub(super) fn fold_integer_elementwise(
         return write_fold(fold, node, &arrays, dtype, move |values| {
             Ok(i64::from(compare(values[0], values[1])))
         });
+    }
+    if let Some((arity, logic)) = logic_for(node.op_type) {
+        let Some((dtype, arrays)) = zero_one_operands(fold, node, arity) else {
+            return Ok(false);
+        };
+        return write_fold(fold, node, &arrays, dtype, move |values| Ok(logic(values)));
     }
     Ok(false)
 }
@@ -145,6 +163,35 @@ fn integer_operands(fold: &FoldState, node: &NodeProto<'_>) -> Option<(DType, Ve
         .map(|name| folded_array(fold, name))
         .collect();
     Some((dtype, arrays?))
+}
+
+// `arity` integer operands of one type whose values are all 0 or 1
+fn zero_one_operands(
+    fold: &FoldState,
+    node: &NodeProto<'_>,
+    arity: usize,
+) -> Option<(DType, Vec<Elements>)> {
+    if node.input.len() != arity {
+        return None;
+    }
+    let dtype = *fold.constant_dtypes.get(node.input[0])?;
+    let same_type = |name: &&str| fold.constant_dtypes.get(*name) == Some(&dtype);
+    if !dtype.is_integer() || !node.input.iter().all(same_type) {
+        return None;
+    }
+    let arrays: Vec<Elements> = node
+        .input
+        .iter()
+        .map(|name| folded_array(fold, name))
+        .collect::<Option<_>>()?;
+    if arrays
+        .iter()
+        .flatten()
+        .any(|&value| value != 0.0 && value != 1.0)
+    {
+        return None;
+    }
+    Some((dtype, arrays))
 }
 
 // operands of equal length, or a single element broadcast against the rest
