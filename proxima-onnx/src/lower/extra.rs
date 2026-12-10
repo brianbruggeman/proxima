@@ -2795,6 +2795,15 @@ pub(super) fn lower_acosh(
     lower_unary_primitive(program, values, node, ScalarOp::Acosh)
 }
 
+/// `Atanh(x)`: one [`ScalarOp::Atanh`] through [`pointwise`].
+pub(super) fn lower_atanh(
+    program: &mut Vec<Op>,
+    values: &mut alloc::collections::BTreeMap<String, Value>,
+    node: &NodeProto<'_>,
+) -> Result<(), LowerError> {
+    lower_unary_primitive(program, values, node, ScalarOp::Atanh)
+}
+
 fn require_float_fmod(program: &[Op], node: &NodeProto<'_>, lhs: &Value) -> Result<(), LowerError> {
     let integer = !program[lhs.node.0 as usize].dtype().is_float();
     match (integer, attr_int(node, "fmod").unwrap_or(0)) {

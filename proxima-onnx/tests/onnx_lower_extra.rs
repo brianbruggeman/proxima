@@ -3115,3 +3115,14 @@ fn onnx_lower_extra_acosh_node_example() {
         [2.993_223, 1.566_799, 0.0]
     );
 }
+
+// node test test_atanh_example: x = [-0.5, 0, 0.5] -> [-0.5493061, 0, 0.5493061]
+#[test]
+fn onnx_lower_extra_atanh_node_example() {
+    assert_activation_on!(
+        "Atanh",
+        Vec::new(),
+        [-0.5, 0.0, 0.5],
+        [-0.549_306_1, 0.0, 0.549_306_1]
+    );
+}
