@@ -1,4 +1,4 @@
-//! `CumSum`, `ConstantOfShape` and `Range` lowered through [`proxima_onnx::lower::lower_graph`] and
+//! `CumSum`, `ConstantOfShape`, `Range` and `Trilu` lowered through [`proxima_onnx::lower::lower_graph`] and
 //! evaluated on the CPU backend. Expected values are the node tests'
 //! (`test_cumsum_*`, decoded from their .pb files) written as literals; every
 //! comparison goes through the shared `assert_close!`, which also asserts that
@@ -404,3 +404,121 @@ fn range_with_a_start_of_no_recorded_type_names_the_input() {
     assert!(error.to_string().contains("\"start\""), "{error}");
     assert!(error.to_string().contains("element type"), "{error}");
 }
+
+macro_rules! trilu_case {
+    ($name:ident, $dims:expr, $data:expr, $k:expr, $attributes:expr, $expected:expr) => {
+        #[test]
+        fn $name() {
+            let actual = run(
+                vec![node("Trilu", &["x", "k"], $attributes)],
+                vec![
+                    float_tensor("x", &$dims, &$data),
+                    integer_tensor("k", &[], &[$k]),
+                ],
+            )
+            .expect("the triangle lowers");
+            assert_close!("Trilu", actual, $expected, shape_of($dims));
+        }
+    };
+}
+
+// test_triu_pos and its siblings: a 4x5 matrix of small whole numbers
+macro_rules! node_test_matrix {
+    () => {
+        [
+            5.0, 0.0, 3.0, 3.0, 7.0, 9.0, 3.0, 5.0, 2.0, 4.0, 7.0, 6.0, 8.0, 8.0, 1.0, 6.0, 7.0,
+            7.0, 8.0, 1.0,
+        ]
+    };
+}
+
+trilu_case!(
+    triu_positive_k_matches_the_node_test,
+    [4, 5],
+    node_test_matrix!(),
+    2,
+    vec![],
+    [
+        0.0, 0.0, 3.0, 3.0, 7.0, 0.0, 0.0, 0.0, 2.0, 4.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0,
+        0.0, 0.0
+    ]
+);
+trilu_case!(
+    triu_negative_k_matches_the_node_test,
+    [4, 5],
+    node_test_matrix!(),
+    -1,
+    vec![],
+    [
+        5.0, 0.0, 3.0, 3.0, 7.0, 9.0, 3.0, 5.0, 2.0, 4.0, 0.0, 6.0, 8.0, 8.0, 1.0, 0.0, 0.0, 7.0,
+        8.0, 1.0
+    ]
+);
+trilu_case!(
+    triu_zero_k_keeps_the_diagonal,
+    [4, 5],
+    node_test_matrix!(),
+    0,
+    vec![],
+    [
+        5.0, 0.0, 3.0, 3.0, 7.0, 0.0, 3.0, 5.0, 2.0, 4.0, 0.0, 0.0, 8.0, 8.0, 1.0, 0.0, 0.0, 0.0,
+        8.0, 1.0
+    ]
+);
+trilu_case!(
+    triu_k_beyond_the_extent_is_all_zero,
+    [4, 5],
+    node_test_matrix!(),
+    6,
+    vec![],
+    [0.0; 20]
+);
+trilu_case!(
+    tril_negative_k_matches_the_node_test,
+    [4, 5],
+    node_test_matrix!(),
+    -1,
+    vec![int_attribute("upper", 0)],
+    [
+        0.0, 0.0, 0.0, 0.0, 0.0, 9.0, 0.0, 0.0, 0.0, 0.0, 7.0, 6.0, 0.0, 0.0, 0.0, 6.0, 7.0, 7.0,
+        0.0, 0.0
+    ]
+);
+trilu_case!(
+    tril_positive_k_matches_the_node_test,
+    [4, 5],
+    node_test_matrix!(),
+    2,
+    vec![int_attribute("upper", 0)],
+    [
+        5.0, 0.0, 3.0, 0.0, 0.0, 9.0, 3.0, 5.0, 2.0, 0.0, 7.0, 6.0, 8.0, 8.0, 1.0, 6.0, 7.0, 7.0,
+        8.0, 1.0
+    ]
+);
+trilu_case!(
+    tril_zero_k_keeps_the_diagonal,
+    [4, 5],
+    node_test_matrix!(),
+    0,
+    vec![int_attribute("upper", 0)],
+    [
+        5.0, 0.0, 0.0, 0.0, 0.0, 9.0, 3.0, 0.0, 0.0, 0.0, 7.0, 6.0, 8.0, 0.0, 0.0, 6.0, 7.0, 7.0,
+        8.0, 0.0
+    ]
+);
+trilu_case!(
+    tril_k_beyond_the_extent_is_all_zero,
+    [4, 5],
+    node_test_matrix!(),
+    -7,
+    vec![int_attribute("upper", 0)],
+    [0.0; 20]
+);
+trilu_case!(
+    triu_batches_over_the_leading_axis,
+    [2, 2, 2],
+    [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0],
+    0,
+    vec![],
+    [1.0, 2.0, 0.0, 4.0, 5.0, 6.0, 0.0, 8.0]
+);

@@ -1,4 +1,4 @@
-//! Scans and generators: `CumSum`, `ConstantOfShape` and `Range`.
+//! Scans and generators: `CumSum`, `ConstantOfShape`, `Range` and `Trilu`.
 //!
 //! `CumSum` is a scan lowered as one [`Op::Reduce`] with [`Keep::Scan`], the
 //! form `proxima-tensor/src/op.rs` names "every prefix, preserving the reduced
@@ -20,14 +20,18 @@ use proxima_numeric::DType;
 use proxima_tensor::op::ConstantLiteral;
 use proxima_tensor::{
     AxisIndex, AxisTerm, Extent, IndexMap, IndexPattern, Keep, NodeId, Op, Reduce, ReduceInit,
-    ScalarOp, append,
+    ScalarOp, append, projection,
 };
 
-use super::extra::{constant_literals, constant_operand, normalized_axis, reject};
+use super::extra::{
+    constant_literals, constant_operand, normalized_axis, pointwise, pointwise_constant,
+    positive_gate, reject,
+};
 use super::{
     FoldState, LowerError, Value, attr_int, bind_output, build_elementwise,
-    build_elementwise_dtype, decode_numeric_tensor, dtype_or_error, find_attr, identity_pattern,
-    lookup, onnx_dtype_to_op_dtype, pad_axis, scalar_broadcast_pattern,
+    build_elementwise_dtype, constant_scalar, decode_numeric_tensor, dtype_or_error, find_attr,
+    identity_pattern, lookup, onnx_dtype_to_op_dtype, optional_input, pad_axis,
+    scalar_broadcast_pattern,
 };
 use crate::messages::NodeProto;
 use crate::types::DataType;
@@ -446,4 +450,91 @@ pub(super) fn lower_range(
 fn iota(program: &mut Vec<Op>, dtype: DType, extent: u64) -> NodeId {
     let extent = Extent::Static(extent as u32);
     append(program, Op::Iota { dtype, extent })
+}
+
+/// `column - row` over the trailing matrix, as a rank-2 read of two
+/// [`Op::Iota`] axes.
+fn band_difference(program: &mut Vec<Op>, dtype: DType, rows: u64, columns: u64) -> NodeId {
+    let row = iota(program, dtype, rows);
+    let column = iota(program, dtype, columns);
+    let operands = alloc::vec![
+        (column, IndexMap::Affine(projection(2, &[1]))),
+        (row, IndexMap::Affine(projection(2, &[0]))),
+    ];
+    build_elementwise(program, ScalarOp::Subtract, operands)
+}
+
+/// 1 where `column - row` is on the kept side of diagonal `k` (`>= k` upper,
+/// `<= k` lower): the integer difference, shifted by one, is positive.
+fn band_mask(
+    program: &mut Vec<Op>,
+    dtype: DType,
+    (rows, columns): (u64, u64),
+    k: i64,
+    upper: bool,
+) -> NodeId {
+    let difference = band_difference(program, dtype, rows, columns);
+    let (signed, offset) = if upper {
+        (difference, 1 - k)
+    } else {
+        (pointwise(program, ScalarOp::Negate, difference, 2), k + 1)
+    };
+    let shifted = pointwise_constant(program, ScalarOp::Add, signed, offset as ConstantLiteral, 2);
+    positive_gate(program, shifted, 2)
+}
+
+fn trilu_input(
+    values: &BTreeMap<String, Value>,
+    node: &NodeProto<'_>,
+) -> Result<Value, LowerError> {
+    let input = lookup(values, node, 0)?.clone();
+    if input.shape.len() < 2 || input.view.is_some() {
+        let reason = String::from("Trilu needs a rank >= 2 input without a virtual axis view");
+        return Err(reject(node, reason));
+    }
+    Ok(input)
+}
+
+fn trilu_k(node: &NodeProto<'_>, fold: &FoldState) -> Result<i64, LowerError> {
+    if optional_input(node, 1).is_none() {
+        return Ok(0);
+    }
+    Ok(constant_operand(node, fold, 1)?
+        .first()
+        .copied()
+        .unwrap_or(0))
+}
+
+/// `Select(mask, x, 0)` with the rank-2 mask read through a projection of the
+/// last two iteration axes, so leading axes batch.
+fn mask_select(program: &mut Vec<Op>, mask: NodeId, input: &Value) -> NodeId {
+    let rank = input.shape.len();
+    let matrix = projection(rank as u16, &[rank as u16 - 2, rank as u16 - 1]);
+    let zero = constant_scalar(program, 0.0);
+    let operands = alloc::vec![
+        (mask, IndexMap::Affine(matrix)),
+        (input.node, IndexMap::Affine(identity_pattern(rank))),
+        (zero, IndexMap::Affine(scalar_broadcast_pattern(rank))),
+    ];
+    build_elementwise(program, ScalarOp::Select, operands)
+}
+
+/// `Trilu(x, k; upper = 1)`: `k` is input 1, a lower-time constant
+/// ([`super::CONSTANT_SLOTS`], default 0); the last two axes are the matrix and
+/// leading axes batch. The result is `Select(band_mask, x, 0)`.
+pub(super) fn lower_trilu(
+    program: &mut Vec<Op>,
+    values: &mut BTreeMap<String, Value>,
+    fold: &FoldState,
+    node: &NodeProto<'_>,
+) -> Result<(), LowerError> {
+    let input = trilu_input(values, node)?;
+    let rank = input.shape.len();
+    let dtype = dtype_or_error(program, input.node, node)?;
+    let upper = attr_int(node, "upper").unwrap_or(1) != 0;
+    let matrix = (input.shape[rank - 2], input.shape[rank - 1]);
+    let mask = band_mask(program, dtype, matrix, trilu_k(node, fold)?, upper);
+    let result = mask_select(program, mask, &input);
+    bind_output(values, node, 0, result, input.shape);
+    Ok(())
 }

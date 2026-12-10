@@ -567,7 +567,7 @@ fn pointwise_select(
     build_elementwise(program, ScalarOp::Select, operands)
 }
 
-fn positive_gate(program: &mut Vec<Op>, source: NodeId, rank: usize) -> NodeId {
+pub(super) fn positive_gate(program: &mut Vec<Op>, source: NodeId, rank: usize) -> NodeId {
     pointwise_constant(program, ScalarOp::Greater, source, 0.0, rank)
 }
 

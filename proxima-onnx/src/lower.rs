@@ -612,6 +612,7 @@ const CONSTANT_SLOTS: &[(&str, &[usize])] = &[
     ("CumSum", &[1]),
     ("ConstantOfShape", &[0]),
     ("Range", &[0, 1, 2]),
+    ("Trilu", &[1]),
 ];
 
 /// Whether `node` reads its input at `index` only as a lower-time constant,
@@ -814,6 +815,7 @@ pub const SUPPORTED_OPS: &[&str] = &[
     "CumSum",
     "ConstantOfShape",
     "Range",
+    "Trilu",
 ];
 
 fn lower_node(
@@ -940,6 +942,7 @@ fn lower_node(
         ),
         "ConstantOfShape" => generate::lower_constant_of_shape(program, values, fold, node),
         "Range" => generate::lower_range(program, values, fold, node),
+        "Trilu" => generate::lower_trilu(program, values, fold, node),
         other => Err(LowerError::UnsupportedOp {
             name: node.name.to_string(),
             op_type: other.to_string(),
