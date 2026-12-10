@@ -401,10 +401,6 @@ fn prefill_one_evaluation_requested(serving_config: &ServingConfig) -> bool {
         && std::env::var_os("PROXIMA_PREFILL_SEQUENTIAL").is_none()
 }
 
-fn exact_token(drafted: &u32, chosen: &u32) -> f32 {
-    if drafted == chosen { 1.0 } else { 0.0 }
-}
-
 /// One step's own token selection, shared by the ordinary single-row decode
 /// branch and speculative decode's verify batch
 /// ([`LoadedModel::speculative_verify_program`]'s own doc): `token_override`'s
@@ -5867,8 +5863,11 @@ not read this cache format; only the single-row decode kernel reads it from the 
                             max_rows: u16::try_from(speculative_draft.len()).unwrap_or(u16::MAX),
                             ..AcceptRule::default()
                         };
-                        let accepted =
-                            accept_rule.accepted_rows(&speculative_draft, &emitted, exact_token);
+                        let accepted = accept_rule.accepted_rows(
+                            &speculative_draft,
+                            &emitted,
+                            |drafted, chosen| if drafted == chosen { 1.0 } else { 0.0 },
+                        );
                         let drafting_type = drafter_set.active_type().or_else(|| {
                             model_drafted.then_some(crate::SpeculativeType::DraftSimple)
                         });
