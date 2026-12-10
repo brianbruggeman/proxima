@@ -1,5 +1,5 @@
 compiler coremlcompiler=3500.32.1 mil=3510.2.1 specification_version=7 opset=CoreML6 date=2026-12-03
-program operations=53 distinct=50 compiled_operations=53
+program operations=54 distinct=51 compiled_operations=54
 probe operator=abs verdict=compiled emitted=1 compiled=1
 probe operator=acos verdict=compiled emitted=1 compiled=1
 probe operator=add verdict=compiled emitted=1 compiled=1
@@ -9,6 +9,7 @@ probe operator=cast verdict=compiled emitted=3 compiled=3
 probe operator=ceil verdict=compiled emitted=1 compiled=1
 probe operator=concat verdict=compiled emitted=1 compiled=1
 probe operator=cos verdict=compiled emitted=1 compiled=1
+probe operator=cosh verdict=compiled emitted=1 compiled=1
 probe operator=cumsum verdict=compiled emitted=1 compiled=1
 probe operator=equal verdict=compiled emitted=1 compiled=1
 probe operator=erf verdict=compiled emitted=1 compiled=1

@@ -18526,3 +18526,35 @@ fn sinh_matches_the_node_example_keeps_small_inputs_exact_and_overflows_to_infin
         "an altered expectation must not match"
     );
 }
+
+#[test]
+fn cosh_matches_the_node_example_is_even_and_overflows_to_positive_infinity() {
+    let infinity = 3.0e38 * 4.0;
+    let values = [-1.0, 0.0, 1.0, 1.0e-6, 100.0, -100.0, infinity * 0.0];
+    let found = evaluate_unary_body!(ScalarOp::Cosh, values);
+    let expected = [1.543_080_6, 1.0, 1.543_080_6];
+    assert_eq!(found.len(), 7, "one result per input");
+    for (position, want) in expected.iter().enumerate() {
+        assert!(
+            (found[position] - want).abs() < 1e-6,
+            "cosh at {position}: {} vs {want}",
+            found[position]
+        );
+    }
+    assert!(
+        (found[3] - 1.0).abs() < 1e-6,
+        "cosh near zero is one: {}",
+        found[3]
+    );
+    assert_eq!(found[4], infinity, "cosh overflows to positive infinity");
+    assert_eq!(
+        found[5], infinity,
+        "cosh is even, so negative overflow is positive"
+    );
+    assert!(found[6].is_nan(), "NaN passes through");
+    let altered = expected.map(|value| value + 0.1);
+    assert!(
+        (found[0] - altered[0]).abs() > 1e-3,
+        "an altered expectation must not match"
+    );
+}

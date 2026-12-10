@@ -152,7 +152,7 @@ pub struct LiftInput<'a> {
     pub graph_name: &'a str,
 }
 
-/// The 28 [`ScalarOp`] bodies, each mapped to the primitive ONNX op with
+/// The 29 [`ScalarOp`] bodies, each mapped to the primitive ONNX op with
 /// identical semantics. Total -- every arm of the closed `ScalarOp` enum is
 /// covered, so this can never itself be a [`LiftError`] source.
 fn scalar_op_type(body: ScalarOp) -> &'static str {
@@ -182,6 +182,7 @@ fn scalar_op_type(body: ScalarOp) -> &'static str {
         ScalarOp::Acos => "Acos",
         ScalarOp::Atan => "Atan",
         ScalarOp::Sinh => "Sinh",
+        ScalarOp::Cosh => "Cosh",
         ScalarOp::Greater => "Greater",
         ScalarOp::Equal => "Equal",
         ScalarOp::Select => "Where",

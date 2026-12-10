@@ -300,3 +300,14 @@ fn a_sinh_elementwise_kernel_text_spells_the_dialect_intrinsic() {
         "the control token must not appear"
     );
 }
+
+#[test]
+fn a_cosh_elementwise_kernel_text_spells_the_dialect_intrinsic() {
+    let bound = elementwise_golden_program(vec![4], ScalarOp::Cosh, vec![vec![0]]);
+    let kernel = emit_wgsl(&bound, WgslCaps::default()).expect("cosh emits");
+    assert!(kernel.source.contains("cosh("), "the kernel names cosh");
+    assert!(
+        !kernel.source.contains("sinh("),
+        "the control token must not appear"
+    );
+}
