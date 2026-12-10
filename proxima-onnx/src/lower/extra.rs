@@ -1599,33 +1599,83 @@ pub(super) fn lower_hardmax(
     let input = super::materialize_view(program, node, &input)?;
     let rank = input.shape.len();
     let axis = normalized_axis(node, attr_int(node, "axis").unwrap_or(-1), rank)?;
-    let extent = input.shape[axis];
-    if extent == 0 {
-        return Err(reject(
-            node,
-            alloc::format!("Hardmax axis {axis} has extent 0"),
-        ));
-    }
-    let kept: Vec<u16> = (0..rank as u16)
-        .filter(|&other| usize::from(other) != axis)
-        .collect();
-    let across = || IndexMap::Affine(projection(rank as u16, &kept));
-    let along = || IndexMap::Affine(projection(rank as u16, &[axis as u16]));
-    let everywhere = || IndexMap::Affine(identity_pattern(rank));
-    let maximum = build_reduce(
+    let kept = kept_axes(rank, axis);
+    let maximum = (ScalarOp::Maximum, ReduceInit::NegativeInfinity);
+    let (positions, first) = extreme_position(program, node, &input, axis, maximum, false)?;
+    let one_hot = build_elementwise(
         program,
-        ScalarOp::Maximum,
-        ReduceInit::NegativeInfinity,
+        ScalarOp::Equal,
+        alloc::vec![
+            (
+                positions,
+                IndexMap::Affine(projection(rank as u16, &[axis as u16]))
+            ),
+            (first, IndexMap::Affine(projection(rank as u16, &kept))),
+        ],
+    );
+    bind_output(values, node, 0, one_hot, input.shape);
+    Ok(())
+}
+
+fn kept_axes(rank: usize, axis: usize) -> Vec<u16> {
+    (0..rank as u16)
+        .filter(|&other| usize::from(other) != axis)
+        .collect()
+}
+
+/// `Equal` of every element against its row's extreme (`extreme` is the
+/// `Reduce` body and its seed, read back through the kept-axes projection).
+/// A NaN never equals the extreme, so it is never marked.
+fn ties_at_extreme(
+    program: &mut Vec<Op>,
+    input: &Value,
+    axis: usize,
+    (body, init): (ScalarOp, ReduceInit),
+) -> NodeId {
+    let rank = input.shape.len();
+    let kept = kept_axes(rank, axis);
+    let extreme = build_reduce(
+        program,
+        body,
+        init,
         input.node,
         identity_pattern(rank),
         projection(rank as u16, &kept),
         None,
     );
-    let tied = build_elementwise(
+    build_elementwise(
         program,
         ScalarOp::Equal,
-        alloc::vec![(input.node, everywhere()), (maximum, across())],
-    );
+        alloc::vec![
+            (input.node, IndexMap::Affine(identity_pattern(rank))),
+            (extreme, IndexMap::Affine(projection(rank as u16, &kept))),
+        ],
+    )
+}
+
+/// The position along `axis` of the extreme `body` selects (Maximum or
+/// Minimum with its seed), first or `last` among ties, with the
+/// [`Op::Iota`] it read, as `(positions, index)`: [`ties_at_extreme`] marks
+/// the ties, `Select` keeps each tie's position (the axis extent, or `-1`
+/// for `last`, elsewhere) and a `Reduce` of Minimum (or Maximum for `last`)
+/// keeps the smallest (largest). The axis must not be empty.
+fn extreme_position(
+    program: &mut Vec<Op>,
+    node: &NodeProto<'_>,
+    input: &Value,
+    axis: usize,
+    extreme: (ScalarOp, ReduceInit),
+    last: bool,
+) -> Result<(NodeId, NodeId), LowerError> {
+    let rank = input.shape.len();
+    let extent = input.shape[axis];
+    if extent == 0 {
+        return Err(reject(
+            node,
+            alloc::format!("{} axis {axis} has extent 0", node.op_type),
+        ));
+    }
+    let tied = ties_at_extreme(program, input, axis, extreme);
     let positions = append(
         program,
         Op::Iota {
@@ -1633,32 +1683,50 @@ pub(super) fn lower_hardmax(
             extent: Extent::Static(extent as u32),
         },
     );
-    let beyond = constant_scalar(program, extent as ConstantLiteral);
+    let index = pick_position(program, tied, positions, (rank, axis, extent), last);
+    Ok((positions, index))
+}
+
+fn pick_position(
+    program: &mut Vec<Op>,
+    tied: NodeId,
+    positions: NodeId,
+    (rank, axis, extent): (usize, usize, u64),
+    last: bool,
+) -> NodeId {
+    let (miss, pick) = match last {
+        true => (
+            -ConstantLiteral::from(1u8),
+            (ScalarOp::Maximum, ReduceInit::NegativeInfinity),
+        ),
+        false => (
+            extent as ConstantLiteral,
+            (ScalarOp::Minimum, ReduceInit::PositiveInfinity),
+        ),
+    };
+    let beyond = constant_scalar(program, miss);
     let candidates = build_elementwise(
         program,
         ScalarOp::Select,
         alloc::vec![
-            (tied, everywhere()),
-            (positions, along()),
+            (tied, IndexMap::Affine(identity_pattern(rank))),
+            (
+                positions,
+                IndexMap::Affine(projection(rank as u16, &[axis as u16]))
+            ),
             (beyond, IndexMap::Affine(scalar_broadcast_pattern(rank))),
         ],
     );
-    let first = build_reduce(
+    let kept = kept_axes(rank, axis);
+    build_reduce(
         program,
-        ScalarOp::Minimum,
-        ReduceInit::PositiveInfinity,
+        pick.0,
+        pick.1,
         candidates,
         identity_pattern(rank),
         projection(rank as u16, &kept),
         None,
-    );
-    let one_hot = build_elementwise(
-        program,
-        ScalarOp::Equal,
-        alloc::vec![(positions, along()), (first, across())],
-    );
-    bind_output(values, node, 0, one_hot, input.shape);
-    Ok(())
+    )
 }
 
 fn require_nonempty(node: &NodeProto<'_>, input: &Value, axes: &[usize]) -> Result<(), LowerError> {
