@@ -27,10 +27,12 @@ use omega::door::{Door, DoorError, StageKind, Writer};
 use omega::onnx_door::{DoorConfig, OnnxReader};
 use proxima_mil::census::Refusal;
 use proxima_mil::writer::{MilError, MilPackage};
+use proxima_numeric::DType;
 use proxima_onnx::lower::lower_graph;
 use proxima_onnx::pipe::parse_complete;
-use proxima_tensor::{Extent, IndexMap, Keep, Lowered, NodeId, Op, Reduce, ReduceInit, ScalarOp, Shapes, projection};
-use proxima_numeric::{DType};
+use proxima_tensor::{
+    Extent, IndexMap, Keep, Lowered, NodeId, Op, Reduce, ReduceInit, ScalarOp, Shapes, projection,
+};
 use tempfile::TempDir;
 
 type LaneDoor<W> = Door<OnnxReader, W>;
@@ -88,6 +90,7 @@ fn scan_program(bodies: &[(ScalarOp, ReduceInit)]) -> Lowered {
     Lowered {
         program,
         initializers: Vec::new(),
+        initializer_bytes: Vec::new(),
         graph_inputs: vec!["x".to_owned()],
         graph_outputs: vec![("y".to_owned(), last)],
         graph_output_shapes: Vec::new(),
@@ -134,6 +137,7 @@ fn scatter_program() -> Lowered {
     Lowered {
         program,
         initializers: Vec::new(),
+        initializer_bytes: Vec::new(),
         graph_inputs: vec!["x".to_owned(), "slots".to_owned()],
         graph_outputs: vec![("y".to_owned(), NodeId(2))],
         graph_output_shapes: Vec::new(),

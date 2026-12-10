@@ -9,7 +9,7 @@ Pinned incumbent: `libonnxruntime.1.20.1.dylib`, sha256 `530cdb5a0de774677d369a8
 | question | omega / proxima | onnxruntime |
 |---|---|---|
 | input format | `proxima_onnx` sans-IO `ModelProto` parser, `proxima-onnx/src/lib.rs:1-2` | native; upstream docs, not verified here |
-| execution | parse, then to `Op` by `lower_graph` (`proxima-onnx/src/lower.rs:232`), then `proxima_tensor::cpu::evaluate_named` or a `StaticArena` (`proxima-onnx/examples/bge_eval.rs:1-5`) | a session over a graph the runtime rewrites first; upstream docs, not verified here |
+| execution | parse, then to `Op` by `lower_graph` (`proxima-onnx/src/lower.rs:235`), then `proxima_tensor::cpu::evaluate_named` or a `StaticArena` (`proxima-onnx/examples/bge_eval.rs:1-5`) | a session over a graph the runtime rewrites first; upstream docs, not verified here |
 | ops supported | the count is line 5 of `proxima-onnx/docs/op_coverage.md:5` and grows as ops land, so this page does not copy it; that list is generated from `lower_node`'s match arms and guarded by `tests/op_coverage_doc_drift.rs` (`op_coverage.md:3`); an op outside the list returns `LowerError::UnsupportedOp` | not checked here |
 | `no_std` | parser core is `no_std + alloc` and never performs IO, `proxima-onnx/src/lib.rs:12-17`; whether `lower` is `no_std` is not checked | not checked here |
 | new op policy | an op that cannot be composed is a recorded gap, never a new `Op` form, `proxima-onnx/src/lib.rs:8-11` | execution providers per backend; upstream docs, not verified here |
@@ -168,6 +168,6 @@ Only arms, harness flags and installs that do not exist yet:
 
 | aspect | omega / proxima | onnxruntime |
 |---|---|---|
-| lowering time | `lower_graph_pinned_cached` (`proxima-onnx/src/lower.rs:590`) amortizes the per-call re-decode that `lower_graph_pinned` alone would pay (`bge_eval.rs:12-14`) | graph optimized once at session creation; upstream docs, not verified here |
+| lowering time | `lower_graph_pinned_cached` (`proxima-onnx/src/lower.rs:601`) amortizes the per-call re-decode that `lower_graph_pinned` alone would pay (`bge_eval.rs:12-14`) | graph optimized once at session creation; upstream docs, not verified here |
 | arena | one `StaticArena` per distinct pinned sentence length, with the graph's initializers as constants (`bge_eval.rs:6-8`) | upstream docs, not verified here |
 | Accelerate | default-off route, switched by `set_accelerate_gemm_enabled` (`proxima-tensor/src/cpu/arena.rs:2945`); the `bge_eval` arm runs with it off and on (`bge_eval.rs:52-56,246`) | not used |

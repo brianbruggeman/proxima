@@ -15,10 +15,12 @@ use omega::door::{MilSink, Writer};
 use proxima_mil::census::Refusal;
 use proxima_mil::weights::SourceDType;
 use proxima_mil::writer::{MilError, MilPackage, MilRequest, MilWriter, WeightView};
+use proxima_numeric::DType;
 use proxima_onnx::lower::lower_graph;
 use proxima_onnx::pipe::parse_complete;
-use proxima_tensor::{Extent, IndexMap, Keep, Lowered, NodeId, Op, Reduce, ReduceInit, ScalarOp, infer, projection};
-use proxima_numeric::{DType};
+use proxima_tensor::{
+    Extent, IndexMap, Keep, Lowered, NodeId, Op, Reduce, ReduceInit, ScalarOp, infer, projection,
+};
 
 fn lowered_mlp() -> Lowered {
     let bytes = two_layer_mlp_bytes();
@@ -52,6 +54,7 @@ fn program_of(program: Vec<Op>, outputs: Vec<(String, NodeId)>) -> Lowered {
     Lowered {
         program,
         initializers: Vec::new(),
+        initializer_bytes: Vec::new(),
         graph_inputs: vec!["x".to_owned()],
         graph_outputs: outputs,
         graph_output_shapes: Vec::new(),

@@ -1,6 +1,8 @@
 use alloc::string::String;
 use alloc::vec::Vec;
 
+use proxima_numeric::DType;
+
 use crate::op::{NodeId, Op};
 
 /// The result of lowering a parsed model: a self-contained `Op` program, the
@@ -15,6 +17,11 @@ pub struct Lowered {
     /// f32 -- see `decode_numeric_tensor` for the two payload shapes
     /// (`float_data` or little-endian `raw_data`) this pass understands.
     pub initializers: Vec<(String, Vec<f32>)>,
+    /// `(name, dtype, bytes)` beside [`Self::initializers`]: each initializer's
+    /// little-endian bytes in the element type of its payload. That dtype is
+    /// not the named `Op::Input`'s, because an int64 Input keeps the INT32
+    /// index tag until typed evaluation binds exact initializers.
+    pub initializer_bytes: Vec<(String, DType, Vec<u8>)>,
     pub graph_inputs: Vec<String>,
     pub graph_outputs: Vec<(String, NodeId)>,
     /// `(name, shape)` for every graph output, one entry per output, keyed by

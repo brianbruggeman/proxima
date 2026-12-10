@@ -218,6 +218,9 @@ struct FoldState {
     /// [`lower_slice`]'s own materializing fallback or the graph-output
     /// fallback below appends later.
     initializers: Vec<(String, Vec<f32>)>,
+    /// The same entries as [`Lowered::initializer_bytes`], pushed beside every
+    /// `initializers` push.
+    initializer_bytes: Vec<(String, DType, Vec<u8>)>,
 }
 
 /// Lower a parsed ONNX [`GraphProto`] into a [`proxima_tensor::Op`] program.
@@ -314,6 +317,7 @@ pub fn lower_graph_pinned_values_decoded(
     Ok(Lowered {
         program,
         initializers: fold.initializers,
+        initializer_bytes: fold.initializer_bytes,
         graph_inputs,
         graph_outputs,
         graph_output_shapes,
@@ -423,6 +427,13 @@ fn bind_initializer(
     fold.constant_dtypes.insert(name.clone(), dtype);
     if live {
         bind_input_leaf(program, values, tensor.name, dtype, tensor_shape(tensor));
+        let format = element_format(tensor.data_type)?;
+        let payload_dtype = format.to_dtype().ok_or_else(|| undecodable(tensor))?;
+        fold.initializer_bytes.push((
+            name.clone(),
+            payload_dtype,
+            initializer_payload(tensor, &format),
+        ));
         fold.initializers.push((name, data));
     }
     Ok(())
@@ -1146,6 +1157,9 @@ fn bind_folded_leaf(
         shape: extents,
         name: Some(name.to_string()),
     };
+    let bytes = data.iter().flat_map(|value| value.to_le_bytes()).collect();
+    fold.initializer_bytes
+        .push((name.to_string(), leaf.dtype(), bytes));
     fold.initializers.push((name.to_string(), data));
     append(program, leaf)
 }
@@ -8808,14 +8822,37 @@ pub fn decode_numeric_tensor(tensor: &TensorProto<'_>) -> Result<Vec<f32>, Lower
     }
     let format = element_format(tensor.data_type)?;
     let wanted = usize::try_from(count).map_err(|_| undecodable(tensor))?;
-    let typed = typed_field_bytes(&format, tensor);
-    let bytes = tensor.raw_data.unwrap_or(&typed);
-    let mut decoded = decode_element_bytes(&format, bytes).ok_or_else(|| undecodable(tensor))?;
+    let payload = tensor_payload_bytes(&format, tensor);
+    let mut decoded = decode_element_bytes(&format, &payload).ok_or_else(|| undecodable(tensor))?;
     if decoded.len() < wanted {
         return Err(undecodable(tensor));
     }
     decoded.truncate(wanted);
     Ok(decoded)
+}
+
+/// A tensor's payload as little-endian element bytes: `raw_data`, else its
+/// typed field laid out by [`typed_field_bytes`]. The one byte form both the
+/// word decode and [`Lowered::initializer_bytes`] read.
+fn tensor_payload_bytes(format: &NumericFormat, tensor: &TensorProto<'_>) -> Vec<u8> {
+    tensor
+        .raw_data
+        .map(<[u8]>::to_vec)
+        .unwrap_or_else(|| typed_field_bytes(format, tensor))
+}
+
+/// The payload bytes of exactly the declared elements, a trailing four-bit
+/// pad or oversized payload cut. Empty for a tensor that declares no elements.
+fn initializer_payload(tensor: &TensorProto<'_>, format: &NumericFormat) -> Vec<u8> {
+    let count = tensor.dims.iter().product::<i64>();
+    let Ok(wanted) = usize::try_from(count) else {
+        return Vec::new();
+    };
+    let unit = usize::from(format.packed_elements().max(1));
+    let blocks = wanted.div_ceil(unit);
+    let mut bytes = tensor_payload_bytes(format, tensor);
+    bytes.truncate(blocks * usize::from(format.packed_bytes()));
+    bytes
 }
 
 /// `bytes` as little-endian elements of `format`: the numeric codec for every
