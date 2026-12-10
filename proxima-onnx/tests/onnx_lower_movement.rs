@@ -482,3 +482,58 @@ fn reverse_sequence_time_major_mirrors_each_columns_prefix() {
     ];
     assert_close!("time", out, expected, vec![4, 4]);
 }
+
+fn int_tensor_shaped<'a>(name: &'a str, dims: &[i64], data: &[i64]) -> TensorProto<'a> {
+    TensorProto {
+        dims: dims.to_vec(),
+        data_type: 7,
+        int64_data: data.to_vec(),
+        name,
+        ..TensorProto::default()
+    }
+}
+
+fn gather_nd_case(
+    (data_dims, data): (&[i64], &[ConstantLiteral]),
+    (index_dims, indices): (&[i64], &[i64]),
+    batch_dims: i64,
+) -> (Vec<ConstantLiteral>, Vec<u64>) {
+    let attribute = vec![int_attribute("batch_dims", batch_dims)];
+    let nodes = vec![node("GatherND", &["x", "indices"], &["y"], attribute)];
+    let initializers = vec![
+        float_tensor("x", data_dims, data),
+        int_tensor_shaped("indices", index_dims, indices),
+    ];
+    run(nodes, initializers, &["y"]).remove(0)
+}
+
+#[test]
+fn gather_nd_full_tuples_pick_single_elements() {
+    let data = (&[2, 2][..], &[0.0, 1.0, 2.0, 3.0][..]);
+    let out = gather_nd_case(data, (&[2, 2], &[0, 0, 1, 1]), 0);
+    assert_close!("elements", out, [0.0, 3.0], vec![2]);
+}
+
+#[test]
+fn gather_nd_short_tuples_pick_whole_rows() {
+    let data = (&[2, 2][..], &[0.0, 1.0, 2.0, 3.0][..]);
+    let out = gather_nd_case(data, (&[2, 1], &[1, 0]), 0);
+    assert_close!("rows", out, [2.0, 3.0, 0.0, 1.0], vec![2, 2]);
+}
+
+#[test]
+fn gather_nd_batch_dims_one_shares_the_leading_axis() {
+    let data = (
+        &[2, 2, 2][..],
+        &[0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0][..],
+    );
+    let out = gather_nd_case(data, (&[2, 1], &[1, 0]), 1);
+    assert_close!("batched", out, [2.0, 3.0, 4.0, 5.0], vec![2, 2]);
+}
+
+#[test]
+fn gather_nd_negative_index_wraps_by_the_axis_extent() {
+    let data = (&[2, 2][..], &[0.0, 1.0, 2.0, 3.0][..]);
+    let out = gather_nd_case(data, (&[1, 1], &[-1]), 0);
+    assert_close!("negative", out, [2.0, 3.0], vec![1, 2]);
+}

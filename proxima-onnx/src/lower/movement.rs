@@ -12,14 +12,17 @@ use alloc::vec::Vec;
 use super::extra::{normalized_axis, reject};
 use super::{
     FoldState, LowerError, Value, as_index, attr_int, attr_str, bind_output, build_elementwise,
-    computed_read, constant_scalar, constant_scalar_value, dtype_or_error, gather_along,
-    gather_index_operand, identity_pattern, lookup, lookup_materialized, optional_input, pad_axis,
-    resolve_constant_array, scalar_broadcast_pattern, slice_axis_range,
+    build_elementwise_dtype, computed_read, constant_scalar, constant_scalar_value, dtype_or_error,
+    gather_along, gather_index_operand, identity_pattern, lookup, lookup_materialized,
+    optional_input, pad_axis, resolve_constant_array, scalar_broadcast_pattern, single_term_axis,
+    slice_axis_range, wrap_negative_indices,
 };
 use crate::messages::NodeProto;
 use proxima_numeric::DType;
 use proxima_tensor::op::ConstantLiteral;
-use proxima_tensor::{Extent, IndexMap, NodeId, Op, ScalarOp, append, projection};
+use proxima_tensor::{
+    AxisIndex, Extent, IndexMap, IndexPattern, NodeId, Op, ScalarOp, append, projection,
+};
 
 fn constant_ints(
     node: &NodeProto<'_>,
@@ -678,5 +681,89 @@ pub(super) fn lower_reversesequence(
         (&axes, 1),
     );
     bind_output(values, node, 0, read, input.shape);
+    Ok(())
+}
+
+// indices[..., position] as its own tensor over the leading index axes: a fixed offset on the last axis
+fn index_component(
+    program: &mut Vec<Op>,
+    indices: &Value,
+    dtype: DType,
+    position: usize,
+) -> NodeId {
+    let leading = indices.shape.len() - 1;
+    let mut axes: Vec<AxisIndex> = (0..leading as u16).map(single_term_axis).collect();
+    axes.push(AxisIndex {
+        offset: position as i32,
+        ..AxisIndex::default()
+    });
+    let pattern = IndexPattern {
+        iter_rank: leading as u16,
+        axes: axes.into_iter().collect(),
+    };
+    build_elementwise_dtype(
+        program,
+        dtype,
+        ScalarOp::Identity,
+        alloc::vec![(indices.node, IndexMap::Affine(pattern))],
+    )
+}
+
+// batch_dims leading axes shared, a tuple width of at least one that fits the data, indices of rank two or more
+fn gather_nd_form(
+    node: &NodeProto<'_>,
+    data: &Value,
+    indices: &Value,
+) -> Result<(usize, usize), LowerError> {
+    let batch = attr_int(node, "batch_dims").map_or(0, |dims| dims.max(0) as usize);
+    let width = indices.shape.last().map_or(0, |&extent| extent as usize);
+    let (rank, lead) = (data.shape.len(), indices.shape.len().saturating_sub(1));
+    let fits = lead >= 1
+        && width >= 1
+        && batch <= lead
+        && batch + width <= rank
+        && data.shape[..batch] == indices.shape[..batch];
+    if fits {
+        return Ok((batch, width));
+    }
+    let (data_shape, indices_shape) = (&data.shape, &indices.shape);
+    let reason = format!(
+        "GatherND batch_dims {batch} does not fit data {data_shape:?} and indices {indices_shape:?} of rank two or more"
+    );
+    Err(reject(node, reason))
+}
+
+/// `GatherND(data, indices; batch_dims = 0)`: each innermost `indices` tuple of
+/// width `k` names a slice of `data` after `batch_dims` shared leading axes.
+/// One [`computed_read`] per tuple component: the first widens the axis after
+/// the batch axes to the index axes, the rest read the next data axis at the
+/// same position (width 0 drops it). Components come from
+/// [`index_component`] and wrap negatives like [`lower_gather_elements`].
+pub(super) fn lower_gathernd(
+    program: &mut Vec<Op>,
+    values: &mut BTreeMap<String, Value>,
+    node: &NodeProto<'_>,
+) -> Result<(), LowerError> {
+    let data = lookup_materialized(program, values, node, 0)?;
+    let indices = lookup_materialized(program, values, node, 1)?;
+    let (batch, width) = gather_nd_form(node, &data, &indices)?;
+    let dtype = dtype_or_error(program, data.node, node)?;
+    let (rank, lead) = (data.shape.len(), indices.shape.len() - 1);
+    let over: Vec<u16> = (0..lead as u16).collect();
+    let mut current = data.node;
+    for position in 0..width {
+        let component = index_component(program, &indices, dtype, position);
+        let extent = data.shape[batch + position];
+        let wrapped = wrap_negative_indices(program, component, dtype, lead, extent);
+        let index = as_index(program, wrapped, lead);
+        let (source_rank, axis, widen) = match position {
+            0 => (rank, batch, lead - batch),
+            _ => (rank + lead - batch - position, lead, 0),
+        };
+        current = computed_read(program, current, (source_rank, axis), index, (&over, widen));
+    }
+    let mut shape = indices.shape[..lead].to_vec();
+    shape.extend_from_slice(&data.shape[batch + width..]);
+    bind_output(values, node, 0, current, shape);
     Ok(())
 }
