@@ -4293,118 +4293,533 @@ fn lower_if(
     Ok(())
 }
 
-/// A fixed (lower-time-known) slice of `value`'s leading axis at `index`:
-/// operand axis 0 reads a plain constant `offset` -- no `terms`, so it is
-/// not the iteration space's "pure projection" case
-/// (`shape::infer::unify_iteration_space`, `proxima-tensor/src/shape.rs:195`)
-/// and instead goes through `bounds_check`
-/// (`proxima-tensor/src/shape.rs:411`), which validates `0 <= index <
-/// value.shape[0]` directly against `value`'s own already-resolved extent.
-/// Every trailing axis is a plain projection onto the one-narrower iteration
-/// space. This is [`Scan`](lower_scan)'s per-iteration `scan_input` slice --
-/// deliberately not [`IndexMap::Computed`] (that machinery is for a
-/// data-dependent index; `index` here is a lower-time constant, the loop
-/// counter of an unrolled `for`).
-fn slice_axis0(program: &mut Vec<Op>, value: &Value, index: u64) -> Value {
-    let rank = value.shape.len();
-    let mut axes = Vec::with_capacity(rank);
-    axes.push(AxisIndex {
-        terms: Default::default(),
-        offset: index as i32,
-        len: None,
-    });
-    for axis in 1..rank {
-        axes.push(AxisIndex {
-            terms: core::iter::once(AxisTerm::projection((axis - 1) as u16)).collect(),
-            offset: 0,
-            len: None,
-        });
-    }
-    let pattern = IndexPattern {
-        iter_rank: (rank - 1) as u16,
-        axes,
-    };
-    let id = build_elementwise(
-        program,
-        ScalarOp::Identity,
-        alloc::vec![(value.node, IndexMap::Affine(pattern))],
-    );
+/// A fixed (lower-time-known) slice of `value` at `index` along `axis`: that
+/// operand axis reads a plain constant `offset` (no `terms`), so it goes
+/// through `bounds_check` (`proxima-tensor/src/shape.rs:411`) against
+/// `value`'s own resolved extent, and every other axis is a plain
+/// projection onto the one-narrower iteration space. This is
+/// [`Scan`](lower_scan)'s per-iteration slice -- deliberately not
+/// [`IndexMap::Computed`], since `index` is a lower-time constant.
+fn slice_axis(
+    program: &mut Vec<Op>,
+    node: &NodeProto<'_>,
+    value: &Value,
+    axis: usize,
+    index: u64,
+) -> Result<Value, LowerError> {
+    let dtype = dtype_or_error(program, value.node, node)?;
+    let pattern = slice_pattern(value.shape.len(), axis, index);
+    let operands = alloc::vec![(value.node, IndexMap::Affine(pattern))];
+    let id = build_elementwise_dtype(program, dtype, ScalarOp::Identity, operands);
+    let mut shape = value.shape.clone();
+    shape.remove(axis);
+    Ok(physical_value(id, shape))
+}
+
+fn physical_value(node: NodeId, shape: Vec<u64>) -> Value {
     Value {
-        node: id,
-        shape: value.shape[1..].to_vec(),
+        node,
+        shape,
         view: None,
         flatten_source: None,
     }
 }
 
-/// `Scan(initial_state..., scan_input...)`: `Scan`'s own trip count is
-/// never data-dependent in this crate's model -- it is the leading extent of
-/// its `scan_input` tensors (`axis=0`, the only case this lowering
-/// supports), and every extent this pass tracks is already
-/// [`proxima_tensor::Extent::Static`] (see this module's own doc on
-/// [`Value`]). So unlike `Loop`, `Scan` needs no constant-folding test at
-/// all: it is unconditionally unrollable here, `body` appended once per
-/// iteration with each `scan_input` read through [`slice_axis0`] and each
-/// state variable rebound to the previous iteration's body output --
-/// ordinary backwards-referencing dataflow, no new `Op` form.
+fn slice_pattern(rank: usize, axis: usize, index: u64) -> IndexPattern {
+    let mut kept = 0u16;
+    let mut axes = Vec::with_capacity(rank);
+    for position in 0..rank {
+        let mut entry = AxisIndex::default();
+        if position == axis {
+            entry.offset = index as i32;
+        } else {
+            entry.terms = core::iter::once(AxisTerm::projection(kept)).collect();
+            kept += 1;
+        }
+        axes.push(entry);
+    }
+    IndexPattern {
+        iter_rank: kept,
+        axes,
+    }
+}
+
+/// What a `Scan` node declares, read once: the opset-9 form (`batched` is
+/// false) or the opset-8 form with a leading `sequence_lens` input and a
+/// batch axis on every operand, plus the per-tensor axes and directions.
+struct ScanPlan {
+    batched: bool,
+    state_count: usize,
+    input_axes: Vec<i64>,
+    input_reverse: Vec<bool>,
+    output_axes: Vec<i64>,
+    output_reverse: Vec<bool>,
+}
+
+struct Scan<'a> {
+    node: &'a NodeProto<'a>,
+    body: &'a GraphProto<'a>,
+    plan: ScanPlan,
+}
+
+/// States, then scan outputs, in the node's own output order.
+type ScanOutcome = Vec<Value>;
+
+fn scan_refusal(node: &NodeProto<'_>, reason: &str) -> LowerError {
+    LowerError::UnsupportedShape {
+        name: node.name.to_string(),
+        op_type: node.op_type.to_string(),
+        reason: format!("Scan {reason}"),
+    }
+}
+
+fn scan_ints(node: &NodeProto<'_>, name: &str, count: usize) -> Result<Vec<i64>, LowerError> {
+    match attr_ints(node, name) {
+        None => Ok(alloc::vec![0; count]),
+        Some(ints) if ints.len() == count => Ok(ints.to_vec()),
+        Some(ints) => Err(scan_refusal(
+            node,
+            &format!("{name} has {} entries for {count} tensors", ints.len()),
+        )),
+    }
+}
+
+fn scan_directions(
+    node: &NodeProto<'_>,
+    name: &str,
+    count: usize,
+) -> Result<Vec<bool>, LowerError> {
+    scan_ints(node, name, count)?
+        .into_iter()
+        .map(|direction| match direction {
+            0 => Ok(false),
+            1 => Ok(true),
+            other => Err(scan_refusal(
+                node,
+                &format!("{name} entry {other} is neither 0 nor 1"),
+            )),
+        })
+        .collect()
+}
+
+fn scan_counts(
+    node: &NodeProto<'_>,
+    body: &GraphProto<'_>,
+) -> Result<(usize, usize, usize), LowerError> {
+    let inputs = attr_int(node, "num_scan_inputs").unwrap_or(0).max(0) as usize;
+    let states = body.input.len().saturating_sub(inputs);
+    let outputs = body.output.len().checked_sub(states);
+    match (outputs, node.input.len().checked_sub(body.input.len())) {
+        (Some(outputs), Some(0 | 1)) if inputs > 0 && inputs <= body.input.len() => {
+            Ok((states, inputs, outputs))
+        }
+        _ => Err(scan_refusal(
+            node,
+            "needs num_scan_inputs >= 1 within the body inputs, a body output per state, and node inputs equal to the body inputs (opset 9) or one more (opset 8 sequence_lens)",
+        )),
+    }
+}
+
+fn scan_reject_lengths(node: &NodeProto<'_>, batched: bool) -> Result<(), LowerError> {
+    if batched
+        && node
+            .input
+            .first()
+            .is_some_and(|lengths| !lengths.is_empty())
+    {
+        return Err(scan_refusal(
+            node,
+            "sequence_lens sets a per-batch length known only at run time",
+        ));
+    }
+    Ok(())
+}
+
+fn scan_plan(node: &NodeProto<'_>, body: &GraphProto<'_>) -> Result<ScanPlan, LowerError> {
+    let (state_count, input_count, output_count) = scan_counts(node, body)?;
+    let batched = node.input.len() > body.input.len();
+    scan_reject_lengths(node, batched)?;
+    let direction = ["scan_input_directions", "directions"][usize::from(batched)];
+    Ok(ScanPlan {
+        batched,
+        state_count,
+        input_axes: scan_ints(node, "scan_input_axes", input_count)?,
+        input_reverse: scan_directions(node, direction, input_count)?,
+        output_axes: scan_ints(node, "scan_output_axes", output_count)?,
+        output_reverse: scan_directions(node, "scan_output_directions", output_count)?,
+    })
+}
+
+fn scan_axis(node: &NodeProto<'_>, axis: i64, rank: usize) -> Result<usize, LowerError> {
+    let resolved = if axis < 0 { axis + rank as i64 } else { axis };
+    usize::try_from(resolved)
+        .ok()
+        .filter(|&position| position < rank)
+        .ok_or_else(|| {
+            scan_refusal(
+                node,
+                &format!("axis {axis} is out of range for rank {rank}"),
+            )
+        })
+}
+
+fn scan_trip_count(
+    node: &NodeProto<'_>,
+    plan: &ScanPlan,
+    inputs: &[Value],
+) -> Result<u64, LowerError> {
+    let mut extents = Vec::with_capacity(inputs.len());
+    for (input, &axis) in inputs.iter().zip(&plan.input_axes) {
+        extents.push(input.shape[scan_axis(node, axis, input.shape.len())?]);
+    }
+    match extents.first() {
+        Some(&trip) if trip > 0 && extents.iter().all(|&extent| extent == trip) => Ok(trip),
+        _ => Err(scan_refusal(
+            node,
+            &format!(
+                "scan inputs must share one nonzero extent along their scan axes, got {extents:?}"
+            ),
+        )),
+    }
+}
+
+fn scan_position(reverse: bool, iteration: u64, trip: u64) -> u64 {
+    if reverse {
+        trip - 1 - iteration
+    } else {
+        iteration
+    }
+}
+
+fn oriented(mut pieces: Vec<Value>, reverse: bool) -> Vec<Value> {
+    if reverse {
+        pieces.reverse();
+    }
+    pieces
+}
+
+fn require_physical(node: &NodeProto<'_>, values: &[Value]) -> Result<(), LowerError> {
+    if values
+        .iter()
+        .any(|value| value.view.is_some() || value.flatten_source.is_some())
+    {
+        return Err(scan_refusal(
+            node,
+            "reads a tensor held only as a view, which slicing and stacking cannot address",
+        ));
+    }
+    Ok(())
+}
+
+fn slice_rows(
+    program: &mut Vec<Op>,
+    node: &NodeProto<'_>,
+    values: &[Value],
+    row: u64,
+) -> Result<Vec<Value>, LowerError> {
+    values
+        .iter()
+        .map(|value| slice_axis(program, node, value, 0, row))
+        .collect()
+}
+
+/// Joins `pieces` (all one shape) into one value with a new axis at `axis`:
+/// one `Select` per piece over a position mask read along that axis. The
+/// mask is what pins the new axis's extent, so no size-1 axis is ever
+/// inserted by itself.
+fn stack_pieces(
+    program: &mut Vec<Op>,
+    node: &NodeProto<'_>,
+    pieces: &[Value],
+    axis: i64,
+) -> Result<Value, LowerError> {
+    require_physical(node, pieces)?;
+    let (first, rest) = pieces
+        .split_first()
+        .ok_or_else(|| scan_refusal(node, "has no iteration to stack"))?;
+    let stacking = Stacking::new(program, node, first, axis, pieces.len())?;
+    let id = stacking.fold(program, first, rest);
+    Ok(physical_value(id, stacking.shape))
+}
+
+struct Stacking {
+    dtype: DType,
+    iota: NodeId,
+    axis: usize,
+    shape: Vec<u64>,
+}
+
+impl Stacking {
+    fn new(
+        program: &mut Vec<Op>,
+        node: &NodeProto<'_>,
+        first: &Value,
+        axis: i64,
+        count: usize,
+    ) -> Result<Self, LowerError> {
+        let dtype = dtype_or_error(program, first.node, node)?;
+        let axis = scan_axis(node, axis, first.shape.len() + 1)?;
+        let iota = position_iota(program, dtype, count);
+        let mut shape = first.shape.clone();
+        shape.insert(axis, count as u64);
+        Ok(Self {
+            dtype,
+            iota,
+            axis,
+            shape,
+        })
+    }
+
+    fn rank(&self) -> u16 {
+        self.shape.len() as u16
+    }
+
+    fn full_read(&self) -> IndexMap {
+        IndexMap::Affine(identity_pattern(self.shape.len()))
+    }
+
+    fn piece_read(&self) -> IndexMap {
+        let axis = self.axis as u16;
+        let kept: Vec<u16> = (0..self.rank())
+            .filter(|&position| position != axis)
+            .collect();
+        IndexMap::Affine(projection(self.rank(), &kept))
+    }
+
+    fn fold(&self, program: &mut Vec<Op>, first: &Value, rest: &[Value]) -> NodeId {
+        let selector = self.selector(program, 0);
+        let mut stacked = self.select(program, selector, first, None);
+        for (offset, piece) in rest.iter().enumerate() {
+            let selector = self.selector(program, offset + 1);
+            stacked = self.select(program, selector, piece, Some(stacked));
+        }
+        stacked
+    }
+
+    fn selector(&self, program: &mut Vec<Op>, position: usize) -> NodeId {
+        let wanted = position_constant(program, self.dtype, position);
+        let operands = alloc::vec![
+            (self.iota, IndexMap::Affine(identity_pattern(1))),
+            (wanted, IndexMap::Affine(scalar_broadcast_pattern(1))),
+        ];
+        build_elementwise_dtype(program, self.dtype, ScalarOp::Equal, operands)
+    }
+
+    fn select(
+        &self,
+        program: &mut Vec<Op>,
+        selector: NodeId,
+        piece: &Value,
+        previous: Option<NodeId>,
+    ) -> NodeId {
+        let earlier = match previous {
+            Some(node) => (node, self.full_read()),
+            None => (piece.node, self.piece_read()),
+        };
+        let mask = (
+            selector,
+            IndexMap::Affine(projection(self.rank(), &[self.axis as u16])),
+        );
+        let operands = alloc::vec![mask, (piece.node, self.piece_read()), earlier];
+        build_elementwise_dtype(program, self.dtype, ScalarOp::Select, operands)
+    }
+}
+
+fn position_iota(program: &mut Vec<Op>, dtype: DType, count: usize) -> NodeId {
+    let extent = Extent::Static(count as u32);
+    append(program, Op::Iota { dtype, extent })
+}
+
+fn position_constant(program: &mut Vec<Op>, dtype: DType, position: usize) -> NodeId {
+    let value = position as ConstantLiteral;
+    append(
+        program,
+        Op::Constant {
+            dtype,
+            shape: Vec::new(),
+            value,
+        },
+    )
+}
+
+impl<'a> Scan<'a> {
+    fn new(node: &'a NodeProto<'a>) -> Result<Self, LowerError> {
+        let body = required_graph_attr(node, "body")?;
+        Ok(Self {
+            node,
+            body,
+            plan: scan_plan(node, body)?,
+        })
+    }
+
+    fn operands(
+        &self,
+        values: &BTreeMap<String, Value>,
+    ) -> Result<(Vec<Value>, Vec<Value>), LowerError> {
+        let first = usize::from(self.plan.batched);
+        let operands = (first..self.node.input.len())
+            .map(|index| lookup(values, self.node, index).cloned())
+            .collect::<Result<Vec<_>, _>>()?;
+        let (states, inputs) = operands.split_at(self.plan.state_count);
+        require_physical(self.node, inputs)?;
+        Ok((states.to_vec(), inputs.to_vec()))
+    }
+
+    fn slices(
+        &self,
+        program: &mut Vec<Op>,
+        inputs: &[Value],
+        iteration: u64,
+        trip: u64,
+    ) -> Result<Vec<Value>, LowerError> {
+        let mut slices = Vec::with_capacity(inputs.len());
+        for (index, input) in inputs.iter().enumerate() {
+            let axis = scan_axis(self.node, self.plan.input_axes[index], input.shape.len())?;
+            let position = scan_position(self.plan.input_reverse[index], iteration, trip);
+            slices.push(slice_axis(program, self.node, input, axis, position)?);
+        }
+        Ok(slices)
+    }
+
+    fn step(
+        &self,
+        program: &mut Vec<Op>,
+        values: &mut BTreeMap<String, Value>,
+        fold: &mut FoldState,
+        states: &[Value],
+        slices: Vec<Value>,
+    ) -> Result<Vec<Value>, LowerError> {
+        let fed = states.iter().cloned().chain(slices);
+        for (input, value) in self.body.input.iter().zip(fed) {
+            values.insert(input.name.to_string(), value);
+        }
+        lower_subgraph_nodes(program, values, fold, self.body)?;
+        let read = |output: &ValueInfoProto<'_>| {
+            lookup_by_name(values, output.name, "Scan", self.node.name).cloned()
+        };
+        self.body.output.iter().map(read).collect()
+    }
+
+    fn split_outputs(&self, columns: &mut [Vec<Value>], produced: Vec<Value>) -> Vec<Value> {
+        let (states, emitted) = produced.split_at(self.plan.state_count);
+        for (column, value) in columns.iter_mut().zip(emitted) {
+            column.push(value.clone());
+        }
+        states.to_vec()
+    }
+
+    fn stack_columns(
+        &self,
+        program: &mut Vec<Op>,
+        columns: Vec<Vec<Value>>,
+    ) -> Result<Vec<Value>, LowerError> {
+        columns
+            .into_iter()
+            .enumerate()
+            .map(|(index, column)| {
+                let pieces = oriented(column, self.plan.output_reverse[index]);
+                stack_pieces(program, self.node, &pieces, self.plan.output_axes[index])
+            })
+            .collect()
+    }
+
+    fn run(
+        &self,
+        program: &mut Vec<Op>,
+        values: &mut BTreeMap<String, Value>,
+        fold: &mut FoldState,
+        mut states: Vec<Value>,
+        inputs: &[Value],
+    ) -> Result<ScanOutcome, LowerError> {
+        let trip = scan_trip_count(self.node, &self.plan, inputs)?;
+        let mut columns = alloc::vec![Vec::new(); self.plan.output_axes.len()];
+        for iteration in 0..trip {
+            let slices = self.slices(program, inputs, iteration, trip)?;
+            let produced = self.step(program, values, fold, &states, slices)?;
+            states = self.split_outputs(&mut columns, produced);
+        }
+        states.extend(self.stack_columns(program, columns)?);
+        Ok(states)
+    }
+
+    fn run_batched(
+        &self,
+        program: &mut Vec<Op>,
+        values: &mut BTreeMap<String, Value>,
+        fold: &mut FoldState,
+        (states, inputs): (Vec<Value>, Vec<Value>),
+    ) -> Result<ScanOutcome, LowerError> {
+        let batch = scan_batch(self.node, &[states.clone(), inputs.clone()].concat())?;
+        let mut rows = Vec::new();
+        for row in 0..batch {
+            let row_states = slice_rows(program, self.node, &states, row)?;
+            let row_inputs = slice_rows(program, self.node, &inputs, row)?;
+            rows.push(self.run(program, values, fold, row_states, &row_inputs)?);
+        }
+        stack_rows(program, self.node, &rows)
+    }
+}
+
+fn stack_rows(
+    program: &mut Vec<Op>,
+    node: &NodeProto<'_>,
+    rows: &[ScanOutcome],
+) -> Result<ScanOutcome, LowerError> {
+    (0..rows[0].len())
+        .map(|column| {
+            let pieces: Vec<Value> = rows.iter().map(|row| row[column].clone()).collect();
+            stack_pieces(program, node, &pieces, 0)
+        })
+        .collect()
+}
+
+fn scan_batch(node: &NodeProto<'_>, operands: &[Value]) -> Result<u64, LowerError> {
+    let leading: Vec<Option<u64>> = operands
+        .iter()
+        .map(|value| value.shape.first().copied())
+        .collect();
+    match leading.first() {
+        Some(&Some(batch)) if batch > 0 && leading.iter().all(|&extent| extent == Some(batch)) => {
+            Ok(batch)
+        }
+        _ => Err(scan_refusal(
+            node,
+            "opset 8 operands must share one nonzero leading batch axis",
+        )),
+    }
+}
+
+/// `Scan(initial_state..., scan_input...)` with N state variables, M scan
+/// inputs and K scan outputs: `Scan`'s trip count is the extent of its scan
+/// inputs along their scan axes ([`Extent::Static`] everywhere in this
+/// pass), so it is always unrollable -- `body` is appended once per
+/// iteration, each scan input read through [`slice_axis`] (reversed when its
+/// direction says so) and each state rebound to the previous iteration's
+/// body output. Each scan output is the per-iteration results stacked along
+/// its `scan_output_axes` entry ([`stack_pieces`]), reversed when its
+/// direction says so. The opset-8 form (leading `sequence_lens`, a batch
+/// axis on every operand, `directions`) unrolls the same way once per batch
+/// row and stacks the rows along a new leading axis.
 ///
-/// Deferred, named gaps: `scan_output` (per-iteration outputs stacked back
-/// into a leading axis needs a concat-shaped composition this pass does not
-/// yet build), more than one `scan_input`/state variable, and any
-/// `scan_input_axes`/`scan_output_axes`/`scan_input_directions` attribute
-/// other than the all-default case.
+/// Refused by name: a non-empty `sequence_lens` (a per-row length known only
+/// at run time), scan inputs that disagree on their trip count, and an
+/// operand held only as a view.
 fn lower_scan(
     program: &mut Vec<Op>,
     values: &mut BTreeMap<String, Value>,
     fold: &mut FoldState,
     node: &NodeProto<'_>,
 ) -> Result<(), LowerError> {
-    let name = node.name.to_string();
-    let op_type = node.op_type.to_string();
-    let num_scan_inputs =
-        attr_int(node, "num_scan_inputs").ok_or_else(|| LowerError::UnsupportedShape {
-            name: name.clone(),
-            op_type: op_type.clone(),
-            reason: "Scan requires a num_scan_inputs attribute".to_string(),
-        })?;
-    if num_scan_inputs != 1 || node.input.len() != 2 {
-        return Err(LowerError::UnsupportedShape {
-            name,
-            op_type,
-            reason: "Scan lowering supports exactly one state variable and one scan_input"
-                .to_string(),
-        });
+    let scan = Scan::new(node)?;
+    let operands = scan.operands(values)?;
+    let results = if scan.plan.batched {
+        scan.run_batched(program, values, fold, operands)?
+    } else {
+        scan.run(program, values, fold, operands.0, &operands.1)?
+    };
+    for (name, value) in node.output.iter().zip(results) {
+        values.insert((*name).to_string(), value);
     }
-    let body = required_graph_attr(node, "body")?;
-    if body.input.len() != 2 || body.output.len() != 1 {
-        return Err(LowerError::UnsupportedShape {
-            name,
-            op_type,
-            reason: "Scan lowering requires a body with exactly one state input/output and one scan_input slice (no scan_output)".to_string(),
-        });
-    }
-
-    let mut state = lookup(values, node, 0)?.clone();
-    let scan_input = lookup(values, node, 1)?.clone();
-    if scan_input.shape.is_empty() {
-        return Err(LowerError::UnsupportedShape {
-            name,
-            op_type,
-            reason: "Scan scan_input must be rank >= 1".to_string(),
-        });
-    }
-    let trip_count = scan_input.shape[0];
-
-    let state_name = body.input[0].name;
-    let slice_name = body.input[1].name;
-    for iteration in 0..trip_count {
-        let slice = slice_axis0(program, &scan_input, iteration);
-        values.insert(state_name.to_string(), state.clone());
-        values.insert(slice_name.to_string(), slice);
-        lower_subgraph_nodes(program, values, fold, body)?;
-        state = lookup_by_name(values, body.output[0].name, "Scan", node.name)?.clone();
-    }
-    bind_output(values, node, 0, state.node, state.shape);
     Ok(())
 }
 
@@ -11386,7 +11801,7 @@ mod tests {
 
     /// `Scan` with one state variable and one `scan_input`: unrolled `trip
     /// count = scan_input.shape[0]` times, each iteration reading its slice
-    /// via [`slice_axis0`] and folding into the running state -- a plain sum
+    /// via [`slice_axis`] and folding into the running state -- a plain sum
     /// over `[1, 2, 3, 4]`.
     #[test]
     fn scan_sums_a_sequence_by_unrolling_the_body() {
