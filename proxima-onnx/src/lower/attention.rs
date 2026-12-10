@@ -19,9 +19,9 @@ use proxima_tensor::{
 
 use super::extra::{bind_value, reject};
 use super::{
-    ContractGroups, FoldState, LowerError, Value, attr_float, attr_int, broadcast_shapes,
-    build_elementwise_dtype, build_reduce, contract_batches, contract_side, dtype_or_error,
-    element_format, identity_pattern, lookup_materialized, multiply_patterns, ones_of_shape,
+    ContractGroups, FoldState, LowerError, Value, attr_float, attr_int, attribute_dtype,
+    broadcast_shapes, build_elementwise_dtype, build_reduce, contract_batches, contract_side,
+    dtype_or_error, identity_pattern, lookup_materialized, multiply_patterns, ones_of_shape,
     operand_pattern, optional_input, plain_value, scalar_broadcast_pattern, single_term_axis,
     sum_product,
 };
@@ -101,7 +101,7 @@ fn refuse_precision(node: &NodeProto<'_>, input_dtype: DType) -> Result<(), Lowe
     if precision == 0 {
         return Ok(());
     }
-    if precision_dtype(node, precision)? == input_dtype {
+    if attribute_dtype(node, "softmax_precision", precision)? == input_dtype {
         return Ok(());
     }
     Err(reject(
@@ -110,20 +110,6 @@ fn refuse_precision(node: &NodeProto<'_>, input_dtype: DType) -> Result<(), Lowe
             "Attention softmax_precision {precision} differs from the input type: PROXIMAONNX-98"
         ),
     ))
-}
-
-fn precision_dtype(node: &NodeProto<'_>, precision: i64) -> Result<DType, LowerError> {
-    let unmapped = || {
-        reject(
-            node,
-            format!("Attention softmax_precision {precision} names no numeric element type"),
-        )
-    };
-    let data_type = i32::try_from(precision).map_err(|_| unmapped())?;
-    element_format(data_type)
-        .ok()
-        .and_then(|format| format.to_dtype())
-        .ok_or_else(unmapped)
 }
 
 fn attention_shape(

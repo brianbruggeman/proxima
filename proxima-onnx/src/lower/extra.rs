@@ -34,8 +34,8 @@ use proxima_tensor::{
 
 use super::{
     FoldState, LowerError, PhysicalRead, PoolPlan, Value, WindowSpec, attr_float, attr_int,
-    attr_ints, attr_str, bind_output, broadcast_shapes, build_elementwise, build_pointwise,
-    build_reduce, constant_scalar, element_format, identity_pattern, lookup, lookup_materialized,
+    attr_ints, attr_str, attribute_dtype, bind_output, broadcast_shapes, build_elementwise,
+    build_pointwise, build_reduce, constant_scalar, identity_pattern, lookup, lookup_materialized,
     materialize_view, onnx_dtype_to_op_dtype, operand_pattern, optional_input, pad_axis,
     physical_read, plain_value, plan_pool, require_merged, resolve_constant_array,
     scalar_broadcast_pattern, single_term_axis, window_axis, window_materialize,
@@ -268,7 +268,7 @@ fn apply_parameter(
 /// nodes `Y` already reads, as keepdims values (axes `[axis, rank)` of size 1,
 /// viewed onto the pruned node through [`keepdims_value`]). Statistics are
 /// computed in the input's own format. `stash_type` (default 1) is mapped
-/// through [`element_format`]: an id that names no element type refuses
+/// through [`super::attribute_dtype`]: an id that names no element type refuses
 /// naming the id, a stash format that differs from the input's refuses
 /// naming PROXIMAONNX-98 (wider statistics are not lowered), and an equal
 /// one lowers.
@@ -290,26 +290,16 @@ pub(super) fn lower_layer_normalization(
     Ok(())
 }
 
-fn stash_dtype(node: &NodeProto<'_>, stash: i64) -> Result<DType, LowerError> {
-    let unmapped = || {
-        reject(
-            node,
-            alloc::format!("stash_type {stash} names no numeric element type"),
-        )
-    };
-    let data_type = i32::try_from(stash).map_err(|_| unmapped())?;
-    element_format(data_type)
-        .ok()
-        .and_then(|format| format.to_dtype())
-        .ok_or_else(unmapped)
-}
-
 fn require_stash_matches(
     program: &[Op],
     node: &NodeProto<'_>,
     input: NodeId,
 ) -> Result<(), LowerError> {
-    let stash = stash_dtype(node, attr_int(node, "stash_type").unwrap_or(1))?;
+    let stash = attribute_dtype(
+        node,
+        "stash_type",
+        attr_int(node, "stash_type").unwrap_or(1),
+    )?;
     if stash == super::dtype_or_error(program, input, node)? {
         return Ok(());
     }

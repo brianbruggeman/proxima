@@ -8937,6 +8937,27 @@ fn onnx_dtype_to_op_dtype(data_type: i32) -> DType {
     }
 }
 
+/// The [`DType`] an element-type attribute `id` names (`stash_type`,
+/// `softmax_precision`), through [`element_format`] like
+/// [`onnx_dtype_to_op_dtype`]; an id that names no numeric element type
+/// refuses with the op, the attribute and the id.
+fn attribute_dtype(node: &NodeProto<'_>, attribute: &str, id: i64) -> Result<DType, LowerError> {
+    let unmapped = || {
+        extra::reject(
+            node,
+            format!(
+                "{} {attribute} {id} names no numeric element type",
+                node.op_type
+            ),
+        )
+    };
+    let data_type = i32::try_from(id).map_err(|_| unmapped())?;
+    element_format(data_type)
+        .ok()
+        .and_then(|format| format.to_dtype())
+        .ok_or_else(unmapped)
+}
+
 /// Decode a [`TensorProto`]'s payload to its numeric values: `raw_data` or the
 /// typed field the tensor carries, read as elements of the format
 /// [`element_format`] names for [`TensorProto::data_type`]. Every element
