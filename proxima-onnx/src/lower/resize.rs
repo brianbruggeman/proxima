@@ -10,7 +10,9 @@
 //! that fall off the input. `roi`, `scales` and `sizes` are lower-time
 //! constants (the `CONSTANT_SLOTS` rows for Resize and Upsample); an axis the
 //! resize leaves unchanged is not gathered. The tf_crop_and_resize coordinate
-//! mode is refused by name until its commit lands.
+//! mode reads its per-axis roi at lower time and flags the outputs whose source
+//! falls outside the input in a mask leaf, which a `Select` turns into
+//! `extrapolation_value`.
 
 use alloc::collections::BTreeMap;
 use alloc::format;
@@ -25,6 +27,7 @@ use super::{
     FoldState, LowerError, Value, attr_float, attr_int, attr_ints, attr_str, bind_output,
     build_elementwise_dtype, build_reduce, computed_read, dtype_or_error, exact_integer_limit,
     identity_pattern, lookup_materialized, optional_input, resolve_constant_array,
+    scalar_broadcast_pattern,
 };
 use crate::messages::NodeProto;
 use proxima_tensor::op::ConstantLiteral;
@@ -37,6 +40,7 @@ enum Coordinates {
     PytorchHalfPixel,
     AlignCorners,
     Asymmetric,
+    Crop(ConstantLiteral),
 }
 
 #[derive(Clone, Copy)]
@@ -78,7 +82,10 @@ struct AxisPlan {
     axis: usize,
     scale: ConstantLiteral,
     output: u64,
+    roi: (ConstantLiteral, ConstantLiteral),
 }
+
+const WHOLE_AXIS: (ConstantLiteral, ConstantLiteral) = (0.0, 1.0);
 
 fn choice<T: Copy>(
     node: &NodeProto<'_>,
@@ -175,6 +182,7 @@ fn plans_from_scales(
                     axis,
                     scale,
                     output,
+                    roi: WHOLE_AXIS,
                 }),
                 false => Err(reject(
                     node,
@@ -223,6 +231,7 @@ fn plans_from_sizes(
             axis,
             scale,
             output,
+            roi: WHOLE_AXIS,
         })
     };
     axes.iter().enumerate().map(plan).collect()
@@ -247,11 +256,23 @@ fn axis_plans(
     }
 }
 
+fn crop_coordinate(
+    (index, width, wide): (ConstantLiteral, ConstantLiteral, ConstantLiteral),
+    (start, end): (ConstantLiteral, ConstantLiteral),
+) -> ConstantLiteral {
+    let reach = match width == 1.0 {
+        true => (end - start) * (wide - 1.0) / 2.0,
+        false => index * (end - start) * (wide - 1.0) / (width - 1.0),
+    };
+    reach + start * (wide - 1.0)
+}
+
 fn source_coordinate(
     coordinates: Coordinates,
-    (at, scale): (u64, ConstantLiteral),
-    (input, output): (u64, u64),
+    plan: &AxisPlan,
+    (at, input): (u64, u64),
 ) -> ConstantLiteral {
+    let (scale, output) = (plan.scale, plan.output);
     let (index, width, wide) = (
         at as ConstantLiteral,
         scale * input as ConstantLiteral,
@@ -259,6 +280,7 @@ fn source_coordinate(
     );
     let centred = (index + 0.5) / scale - 0.5;
     match coordinates {
+        Coordinates::Crop(_) => crop_coordinate((index, width, wide), plan.roi),
         Coordinates::Asymmetric => index / scale,
         Coordinates::HalfPixel => centred,
         Coordinates::PytorchHalfPixel if width == 1.0 => -0.5,
@@ -291,7 +313,7 @@ fn plan_positions(
     (coordinates, rounding): (Coordinates, Rounding),
 ) -> Vec<u32> {
     (0..plan.output)
-        .map(|at| source_coordinate(coordinates, (at, plan.scale), (input, plan.output)))
+        .map(|at| source_coordinate(coordinates, plan, (at, input)))
         .map(|coordinate| nearest_position(coordinate, rounding, input))
         .collect()
 }
@@ -456,7 +478,7 @@ fn tap_table(
     let (mut positions, mut weights) = (Vec::new(), Vec::new());
     let last = input as i64 - 1;
     for at in 0..plan.output {
-        let coordinate = source_coordinate(coordinates, (at, plan.scale), (input, plan.output));
+        let coordinate = source_coordinate(coordinates, plan, (at, input));
         let mut row = tap_weights(kernel, tap_ratio(coordinate), plan.scale);
         let window = tap_window(coordinate, row.len());
         if excludes_outside(kernel) {
@@ -540,7 +562,82 @@ fn read_taps(
     })
 }
 
+fn outside_flags(
+    coordinates: Coordinates,
+    plan: &AxisPlan,
+    input: u64,
+) -> Option<(ConstantLiteral, Vec<ConstantLiteral>)> {
+    let Coordinates::Crop(extrapolation) = coordinates else {
+        return None;
+    };
+    let last = input as ConstantLiteral - 1.0;
+    let outside = |at: u64| {
+        let coordinate = source_coordinate(coordinates, plan, (at, input));
+        ConstantLiteral::from(coordinate < 0.0 || coordinate > last)
+    };
+    let flags: Vec<ConstantLiteral> = (0..plan.output).map(outside).collect();
+    flags
+        .iter()
+        .any(|&flag| flag > 0.0)
+        .then_some((extrapolation, flags))
+}
+
+fn extrapolate(
+    program: &mut Vec<Op>,
+    fold: &mut FoldState,
+    node: &NodeProto<'_>,
+    (value, axis): (Value, usize),
+    (extrapolation, flags): (ConstantLiteral, &[ConstantLiteral]),
+) -> Result<Value, LowerError> {
+    let dtype = dtype_or_error(program, value.node, node)?;
+    let named = (
+        leaf_name(node, &format!("outside{axis}")),
+        &[flags.len() as u32][..],
+    );
+    let mask = weight_leaf(program, fold, dtype, named, flags);
+    let constant = append(
+        program,
+        Op::Constant {
+            dtype,
+            shape: Vec::new(),
+            value: extrapolation,
+        },
+    );
+    let rank = value.shape.len();
+    let operands = alloc::vec![
+        (
+            mask,
+            IndexMap::Affine(projection(rank as u16, &[axis as u16]))
+        ),
+        (constant, IndexMap::Affine(scalar_broadcast_pattern(rank))),
+        (value.node, IndexMap::Affine(identity_pattern(rank))),
+    ];
+    let node_id = build_elementwise_dtype(program, dtype, ScalarOp::Select, operands);
+    Ok(Value {
+        node: node_id,
+        ..value
+    })
+}
+
 fn resize_axis(
+    program: &mut Vec<Op>,
+    fold: &mut FoldState,
+    node: &NodeProto<'_>,
+    (value, plan): (&Value, &AxisPlan),
+    (coordinates, kernel): (Coordinates, Kernel),
+) -> Result<Value, LowerError> {
+    let sampled = sample_axis(program, fold, node, (value, plan), (coordinates, kernel))?;
+    let extent = value.shape[plan.axis];
+    match outside_flags(coordinates, plan, extent) {
+        Some((extrapolation, flags)) => {
+            let named = (sampled, plan.axis);
+            extrapolate(program, fold, node, named, (extrapolation, &flags))
+        }
+        None => Ok(sampled),
+    }
+}
+
+fn sample_axis(
     program: &mut Vec<Op>,
     fold: &mut FoldState,
     node: &NodeProto<'_>,
@@ -571,7 +668,7 @@ fn resize_planned(
     let mut current = input;
     for plan in plans {
         let extent = current.shape[plan.axis];
-        if plan.scale == 1.0 && plan.output == extent {
+        if plan.scale == 1.0 && plan.output == extent && plan.roi == WHOLE_AXIS {
             continue;
         }
         require_exact_extent(program, node, (&current, extent.max(plan.output)))?;
@@ -643,15 +740,43 @@ fn kernel_of(node: &NodeProto<'_>, rounding: Rounding) -> Result<Kernel, LowerEr
     }
 }
 
-fn refuse_crop(node: &NodeProto<'_>) -> Result<(), LowerError> {
+fn coordinates_of(node: &NodeProto<'_>) -> Result<Coordinates, LowerError> {
     let spelled = attr_str(node, "coordinate_transformation_mode");
     match spelled == Some(b"tf_crop_and_resize") {
-        true => Err(reject(
+        true => {
+            let value = attr_float(node, "extrapolation_value");
+            Ok(Coordinates::Crop(value.map_or(0.0, ConstantLiteral::from)))
+        }
+        false => choice(
             node,
-            "Resize coordinate mode tf_crop_and_resize lands in PROXIMAONNX-32 commit 5".into(),
-        )),
-        false => Ok(()),
+            ("coordinate_transformation_mode", "half_pixel"),
+            COORDINATES,
+        ),
     }
+}
+
+fn with_roi(
+    node: &NodeProto<'_>,
+    fold: &FoldState,
+    (plans, coordinates): (Vec<AxisPlan>, Coordinates),
+) -> Result<Vec<AxisPlan>, LowerError> {
+    if !matches!(coordinates, Coordinates::Crop(_)) {
+        return Ok(plans);
+    }
+    let roi = match node.input.len() > 2 {
+        true => constant_values(node, fold, 1, "Resize roi")?,
+        false => return Err(reject(node, "Resize tf_crop_and_resize needs roi".into())),
+    };
+    let count = plans.len();
+    if roi.len() != 2 * count || roi.iter().any(|bound| !bound.is_finite()) {
+        let message = format!("Resize roi {roi:?} is not {count} finite starts and ends");
+        return Err(reject(node, message));
+    }
+    let crop = |(at, plan): (usize, AxisPlan)| AxisPlan {
+        roi: (roi[at], roi[count + at]),
+        ..plan
+    };
+    Ok(plans.into_iter().enumerate().map(crop).collect())
 }
 
 const COORDINATES: &[(&str, Coordinates)] = &[
@@ -698,13 +823,8 @@ pub(super) fn lower_resize(
 ) -> Result<(), LowerError> {
     let rounding = choice(node, ("nearest_mode", "round_prefer_floor"), ROUNDINGS)?;
     let kernel = kernel_of(node, rounding)?;
-    refuse_crop(node)?;
+    let coordinates = coordinates_of(node)?;
     require_constant_roi(node, fold)?;
-    let coordinates = choice(
-        node,
-        ("coordinate_transformation_mode", "half_pixel"),
-        COORDINATES,
-    )?;
     let policy = choice(node, ("keep_aspect_ratio_policy", "stretch"), POLICIES)?;
     let slots = match node.input.len() {
         2 => Slots {
@@ -764,6 +884,7 @@ fn finish(
 ) -> Result<(), LowerError> {
     let input = lookup_materialized(program, values, node, 0)?;
     let plans = axis_plans(node, fold, (slots, &input.shape, policy))?;
+    let plans = with_roi(node, fold, (plans, setup.0))?;
     let resized = resize_planned(program, fold, node, (input, setup), &plans)?;
     bind_output(values, node, 0, resized.node, resized.shape);
     Ok(())

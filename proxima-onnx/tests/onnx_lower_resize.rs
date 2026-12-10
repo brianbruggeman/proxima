@@ -552,12 +552,34 @@ fn refuses_upsample_in_the_four_tap_mode_naming_it() {
     assert!(message.contains("Upsample mode cubic"), "{message}");
 }
 
-#[test]
-fn refuses_tf_crop_and_resize_until_its_commit() {
-    let attributes = vec![
+fn cropped(roi: &[ConstantLiteral]) -> Vec<TensorProto<'static>> {
+    vec![
+        float_tensor("x", &[1, 1, 4, 4], &ramp(16)),
+        float_tensor("roi", &[roi.len() as i64], roi),
+        int_tensor("sizes", &[1, 1, 3, 3]),
+    ]
+}
+
+fn crop_node(extra: Vec<AttributeProto<'static>>) -> NodeProto<'static> {
+    let mut attributes = vec![
         text("coordinate_transformation_mode", "tf_crop_and_resize"),
-        text("mode", "nearest"),
+        text("mode", "linear"),
     ];
-    let message = scaled(attributes, &UNIT);
-    assert!(message.contains("tf_crop_and_resize lands in PROXIMAONNX-32 commit 5"));
+    attributes.extend(extra);
+    op("Resize", &["x", "roi", "", "sizes"], attributes)
+}
+
+#[test]
+fn crop_outside_the_input_takes_the_extrapolation_value() {
+    let roi = [0.0, 0.0, 0.4, 0.6, 1.0, 1.0, 1.2, 1.7];
+    let node = crop_node(vec![real("extrapolation_value", 10.0)]);
+    let out = run(node, cropped(&roi));
+    let want = [7.6, 10.0, 10.0, 12.4, 10.0, 10.0, 10.0, 10.0, 10.0];
+    assert_close!("crop_extrapolation_value", out, want, vec![1, 1, 3, 3]);
+}
+
+#[test]
+fn refuses_a_roi_of_the_wrong_length_naming_it() {
+    let message = refusal(crop_node(Vec::new()), cropped(&[0.0, 1.0]));
+    assert!(message.contains("roi [0.0, 1.0]"), "{message}");
 }
