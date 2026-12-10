@@ -550,7 +550,7 @@ pub(crate) fn lone_packed_weight(op: &BoundOp) -> Option<(usize, Codec)> {
 
 /// Whether `dtype` is a float the device computes in at least as wide as its word row, wider than
 /// the narrow scalar-run layouts: the real-float activations the flat bodies render.
-fn is_full_width_float(dtype: DType, executes: &Executes) -> bool {
+pub(crate) fn is_full_width_float(dtype: DType, executes: &Executes) -> bool {
     let (DType::Layout(layout), Some(word)) = (dtype, executes.word_layout) else {
         return false;
     };

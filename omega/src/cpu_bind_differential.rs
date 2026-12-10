@@ -913,3 +913,81 @@ mod step_plan {
         assert_eq!(checked, 2);
     }
 }
+
+#[test]
+fn the_cpu_stating_every_hardware_row_moves_none_of_the_five_row_predicates() {
+    use crate::attention_geometry::flash_bytes;
+    use crate::lowering::packed_row::{
+        activation_buffer_is_word, scalar_run_read, typed_field_planned,
+    };
+
+    let before = Executes::CPU.with_hardware_rows(0).with_buffer_rows(0);
+    let after = Executes::CPU;
+    assert_ne!(before, after, "the cpu states rows the baseline does not");
+    let (mut dtypes, mut formats, mut fields, mut attentions) =
+        (0_usize, 0_usize, 0_usize, 0_usize);
+    for fixture in &all_fixtures() {
+        for op in &fixture.program {
+            let Op::Input { dtype, .. } = op else {
+                continue;
+            };
+            assert_eq!(
+                crate::lowering::is_full_width_float(*dtype, &before),
+                crate::lowering::is_full_width_float(*dtype, &after),
+                "is_full_width_float {}",
+                fixture.name
+            );
+            assert_eq!(
+                activation_buffer_is_word(*dtype, &before),
+                activation_buffer_is_word(*dtype, &after),
+                "activation_buffer_is_word {}",
+                fixture.name
+            );
+            dtypes += 1;
+        }
+        let shapes = infer(&fixture.program, &fixture.symbols).expect("fixture infers");
+        let leaves = leaf_formats(fixture);
+        for op in cpu_ops(
+            fixture,
+            &shapes,
+            &leaves,
+            (true, NumericPolicy::bit_exact()),
+        ) {
+            if matches!(op.kind, BoundOpKind::CachedAttention { .. }) {
+                for staged in [false, true] {
+                    assert_eq!(
+                        flash_bytes(&before, &op.kind, 64, staged),
+                        flash_bytes(&after, &op.kind, 64, staged),
+                        "flash_bytes {}",
+                        fixture.name
+                    );
+                }
+                attentions += 1;
+            }
+        }
+    }
+    for format in NumericFormat::every() {
+        assert_eq!(
+            scalar_run_read(format, &before),
+            scalar_run_read(format, &after),
+            "scalar_run_read"
+        );
+        formats += 1;
+        let Some(layout) = format.block_layout() else {
+            continue;
+        };
+        for field in std::iter::once(&layout.scale).chain(layout.min.as_ref()) {
+            assert_eq!(
+                typed_field_planned(field, &before),
+                typed_field_planned(field, &after),
+                "typed_field_planned"
+            );
+            fields += 1;
+        }
+    }
+    assert!(
+        dtypes > 0 && formats > 0 && fields > 0 && attentions > 0,
+        "zero is red"
+    );
+    println!("dtypes={dtypes} formats={formats} fields={fields} attentions={attentions}");
+}

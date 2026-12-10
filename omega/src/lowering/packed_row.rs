@@ -345,8 +345,13 @@ fn plane_read_planned(layout: &BlockLayout, executes: &Executes) -> bool {
             .is_none_or(|min| typed_field_planned(min, executes))
 }
 
+/// Whether the device plans a native read of `field`: it states a word row, as the other typed-read
+/// predicates require (`scalar_run_read`), and computes in the field's layout. A device that states
+/// rows without a word row, as the CPU does, plans no typed read.
 pub(crate) fn typed_field_planned(field: &Field, executes: &Executes) -> bool {
-    native_field_admitted(field).is_ok() && executes.computes_in(&field.layout).is_some()
+    native_field_admitted(field).is_ok()
+        && executes.word_layout.is_some()
+        && executes.computes_in(&field.layout).is_some()
 }
 
 /// The level table is one the rendered level matvec can resolve: an explicit or linear ladder, or

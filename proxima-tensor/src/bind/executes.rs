@@ -1,6 +1,6 @@
 use proxima_numeric::NumericFormat;
 use proxima_numeric::block_layout::BlockLayout;
-use proxima_numeric::float_layout::{FloatLayout, HARDWARE};
+use proxima_numeric::float_layout::{FloatLayout, HARDWARE, HARDWARE_COUNT};
 
 use super::{BoundOp, BoundOpKind};
 use crate::op::Keep;
@@ -685,6 +685,11 @@ pub struct Executes {
     pub top_fraction_min_rows: Option<u64>,
 }
 
+const _: () = assert!(HARDWARE_COUNT > 0 && HARDWARE_COUNT <= u32::BITS as usize);
+
+/// Bit `index` set for every row of the shared hardware table; the CPU computes and buffers each.
+const ALL_HARDWARE_ROWS: u32 = u32::MAX >> (u32::BITS as usize - HARDWARE_COUNT);
+
 impl Executes {
     /// The reference executor: every form.
     pub const CPU: Self = Self {
@@ -729,8 +734,8 @@ impl Executes {
         elementwise_coordinate_bytes: None,
         elementwise_reciprocal_min: None,
         elementwise_reciprocal_max: None,
-        hardware_rows: 0,
-        buffer_rows: 0,
+        hardware_rows: ALL_HARDWARE_ROWS,
+        buffer_rows: ALL_HARDWARE_ROWS,
         word_layout: None,
         reduce_elements_per_lane: None,
         reduce_wide_cap: None,
@@ -1828,7 +1833,7 @@ mod tests {
             .with_hardware_rows(0b110)
             .with_word_layout(Some(first));
         let other_word = narrow.with_word_layout(Some(third));
-        assert_eq!(Executes::CPU.hardware_rows, 0);
+        assert_eq!(Executes::CPU.hardware_rows, ALL_HARDWARE_ROWS);
         assert_eq!(Executes::CPU.word_layout, None);
         assert_ne!(Executes::BASE, wide);
         assert_eq!(wide.intersect(narrow).hardware_rows, 0b010);
@@ -1843,7 +1848,7 @@ mod tests {
     fn executes_buffer_facts_default_empty_and_intersect_by_mask() {
         let wide = Executes::BASE.with_buffer_rows(0b011);
         let narrow = Executes::BASE.with_buffer_rows(0b110);
-        assert_eq!(Executes::CPU.buffer_rows, 0);
+        assert_eq!(Executes::CPU.buffer_rows, ALL_HARDWARE_ROWS);
         assert_eq!(Executes::BASE.buffer_rows, 0);
         assert_eq!(wide.intersect(narrow).buffer_rows, 0b010);
         assert_eq!(wide.intersect(Executes::BASE).buffer_rows, 0);
