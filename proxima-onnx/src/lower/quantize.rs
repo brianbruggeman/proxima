@@ -9,20 +9,20 @@
 
 use alloc::collections::BTreeMap;
 use alloc::format;
-use alloc::string::String;
+use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
 use proxima_numeric::{DType, NumericFormat};
 use proxima_tensor::op::ConstantLiteral;
-use proxima_tensor::{Extent, IndexMap, Op, ScalarOp, append};
+use proxima_tensor::{Extent, IndexMap, Op, ReduceInit, ScalarOp, append, projection};
 
 use super::extra::{bind_value, normalized_axis, reject};
 use super::{
     FoldState, LowerError, Value, as_index, attr_int, attribute_dtype, build_elementwise_dtype,
-    constant_scalar_of, declared_dtype, dtype_or_error, exact_integer_limit, gather_covered,
-    gather_op, gathered_value, identity_pattern, lookup, materialize_view, onnx_dtype_to_op_dtype,
-    optional_input, physical_read, plain_value, retag_value, scalar_broadcast_pattern,
-    settle_flattened,
+    build_reduce, constant_scalar_of, declared_dtype, dtype_or_error, exact_integer_limit,
+    gather_covered, gather_op, gathered_value, identity_pattern, lookup, lookup_materialized,
+    materialize_view, onnx_dtype_to_op_dtype, optional_input, physical_read, plain_value,
+    retag_value, scalar_broadcast_pattern, settle_flattened,
 };
 use crate::messages::NodeProto;
 use crate::types::DataType;
@@ -302,23 +302,38 @@ fn clamped(
     )
 }
 
-/// `x / scale`, rounded half to even and moved by the zero point when there is
-/// one, in `x`'s own type.
-fn scaled_and_rounded(
+/// `Clip(RoundEven(x / scale) + zero_point, low, high)` in `compute`, then the
+/// integer retag to `target`. `scale` and `zero` are already aligned to `x`.
+fn quantized(
+    program: &mut Vec<Op>,
+    node: &NodeProto<'_>,
+    (x, compute, target): (&Value, DType, DType),
+    (scale, zero): (&Value, Option<&Value>),
+) -> Result<Value, LowerError> {
+    let range = integer_range(node, target, compute)?;
+    let quotient = pointwise_in(program, node, compute, (ScalarOp::Divide, &[x, scale]))?;
+    let rounded = pointwise_in(program, node, compute, (ScalarOp::RoundEven, &[&quotient]))?;
+    let moved = match zero {
+        Some(zero) => pointwise_in(program, node, compute, (ScalarOp::Add, &[&rounded, zero]))?,
+        None => rounded,
+    };
+    let held = clamped(program, node, compute, (&moved, range))?;
+    retag_value(program, node, (&held, target))
+}
+
+/// The zero point of a `QuantizeLinear`, when it has one, read in `compute` and
+/// aligned to `shape`.
+fn aligned_zero(
     program: &mut Vec<Op>,
     values: &BTreeMap<String, Value>,
     node: &NodeProto<'_>,
-    (x, compute): (&Value, DType),
-) -> Result<Value, LowerError> {
-    let scale = align_param(program, node, &x.shape, lookup(values, node, 1)?)?;
-    let quotient = pointwise_in(program, node, compute, (ScalarOp::Divide, &[x, &scale]))?;
-    let rounded = pointwise_in(program, node, compute, (ScalarOp::RoundEven, &[&quotient]))?;
+    (shape, compute): (&[u64], DType),
+) -> Result<Option<Value>, LowerError> {
     if optional_input(node, 2).is_none() {
-        return Ok(rounded);
+        return Ok(None);
     }
     let zero = retag_value(program, node, (lookup(values, node, 2)?, compute))?;
-    let zero = align_param(program, node, &x.shape, &zero)?;
-    pointwise_in(program, node, compute, (ScalarOp::Add, &[&rounded, &zero]))
+    align_param(program, node, shape, &zero).map(Some)
 }
 
 /// `QuantizeLinear(x, y_scale, y_zero_point?; axis = 1, block_size = 0,
@@ -334,10 +349,120 @@ pub(super) fn lower_quantize(
     let x = lookup(values, node, 0)?.clone();
     let compute = input_dtype(program, values, fold, (node, 0))?;
     let target = quantized_dtype(program, values, fold, node)?;
-    let range = integer_range(node, target, compute)?;
-    let moved = scaled_and_rounded(program, values, node, (&x, compute))?;
-    let held = clamped(program, node, compute, (&moved, range))?;
-    let y = retag_value(program, node, (&held, target))?;
+    let scale = align_param(program, node, &x.shape, lookup(values, node, 1)?)?;
+    let zero = aligned_zero(program, values, node, (&x.shape, compute))?;
+    let y = quantized(
+        program,
+        node,
+        (&x, compute, target),
+        (&scale, zero.as_ref()),
+    )?;
     bind_value(values, node, y);
+    Ok(())
+}
+
+/// The whole of `x` reduced by `body` to a scalar, from `init`.
+fn whole_reduce(program: &mut Vec<Op>, x: &Value, (body, init): (ScalarOp, ReduceInit)) -> Value {
+    let rank = x.shape.len();
+    let id = build_reduce(
+        program,
+        body,
+        init,
+        x.node,
+        identity_pattern(rank),
+        projection(rank as u16, &[]),
+        None,
+    );
+    plain_value(id, Vec::new())
+}
+
+/// `lowest = min(0, min(x))` and `highest = max(0, max(x))`: the range the
+/// quantization must cover, which always includes zero.
+fn covering_range(
+    program: &mut Vec<Op>,
+    node: &NodeProto<'_>,
+    (x, compute): (&Value, DType),
+) -> Result<(Value, Value), LowerError> {
+    let zero = plain_value(constant_scalar_of(program, compute, 0.0), Vec::new());
+    let smallest = whole_reduce(
+        program,
+        x,
+        (ScalarOp::Minimum, ReduceInit::PositiveInfinity),
+    );
+    let largest = whole_reduce(
+        program,
+        x,
+        (ScalarOp::Maximum, ReduceInit::NegativeInfinity),
+    );
+    let lowest = pointwise_in(
+        program,
+        node,
+        compute,
+        (ScalarOp::Minimum, &[&zero, &smallest]),
+    )?;
+    let highest = pointwise_in(
+        program,
+        node,
+        compute,
+        (ScalarOp::Maximum, &[&zero, &largest]),
+    )?;
+    Ok((lowest, highest))
+}
+
+/// `y_scale = (highest - lowest) / top` and `y_zero_point =
+/// clamp(RoundEven(-lowest / y_scale), 0, top)`, with `top` the target's own
+/// largest code; both as scalars in `compute`.
+fn dynamic_parameters(
+    program: &mut Vec<Op>,
+    node: &NodeProto<'_>,
+    (x, compute, target): (&Value, DType, DType),
+) -> Result<(Value, Value), LowerError> {
+    let range = integer_range(node, target, compute)?;
+    let (lowest, highest) = covering_range(program, node, (x, compute))?;
+    let span = pointwise_in(
+        program,
+        node,
+        compute,
+        (ScalarOp::Subtract, &[&highest, &lowest]),
+    )?;
+    let top = plain_value(constant_scalar_of(program, compute, range.1), Vec::new());
+    let scale = pointwise_in(program, node, compute, (ScalarOp::Divide, &[&span, &top]))?;
+    let negated = pointwise_in(program, node, compute, (ScalarOp::Negate, &[&lowest]))?;
+    let origin = pointwise_in(
+        program,
+        node,
+        compute,
+        (ScalarOp::Divide, &[&negated, &scale]),
+    )?;
+    let rounded = pointwise_in(program, node, compute, (ScalarOp::RoundEven, &[&origin]))?;
+    let zero = clamped(program, node, compute, (&rounded, range))?;
+    Ok((scale, zero))
+}
+
+/// The value bound to output `index` of `node`, when the node names one.
+fn bind_at(values: &mut BTreeMap<String, Value>, node: &NodeProto<'_>, index: usize, value: Value) {
+    if let Some(name) = node.output.get(index) {
+        values.insert((*name).to_string(), value);
+    }
+}
+
+/// `DynamicQuantizeLinear(x)`: the scale and zero point that cover `x` with the
+/// default 8-bit target, then [`quantized`] with them; three outputs, `y`,
+/// `y_scale` and `y_zero_point`.
+pub(super) fn lower_dynamic_quantize(
+    program: &mut Vec<Op>,
+    values: &mut BTreeMap<String, Value>,
+    fold: &FoldState,
+    node: &NodeProto<'_>,
+) -> Result<(), LowerError> {
+    let x = lookup_materialized(program, values, node, 0)?;
+    let compute = input_dtype(program, values, fold, (node, 0))?;
+    let target = onnx_dtype_to_op_dtype(DataType::Uint8 as i32);
+    let (scale, zero) = dynamic_parameters(program, node, (&x, compute, target))?;
+    let y = quantized(program, node, (&x, compute, target), (&scale, Some(&zero)))?;
+    let zero_point = retag_value(program, node, (&zero, target))?;
+    bind_at(values, node, 0, y);
+    bind_at(values, node, 1, scale);
+    bind_at(values, node, 2, zero_point);
     Ok(())
 }

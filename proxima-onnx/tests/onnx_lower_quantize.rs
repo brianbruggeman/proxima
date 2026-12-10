@@ -1,6 +1,7 @@
-//! `DequantizeLinear` lowered through [`proxima_onnx::lower::lower_graph`] and
-//! evaluated on the CPU backend. Expected values are the node tests'
-//! (`test_dequantizelinear*`, decoded from their .pb files) written as
+//! `DequantizeLinear`, `QuantizeLinear` and `DynamicQuantizeLinear` lowered through
+//! [`proxima_onnx::lower::lower_graph`] and evaluated on the CPU backend.
+//! Expected values are the node tests' (`test_dequantizelinear*`,
+//! `test_quantizelinear*`, `test_dynamicquantizelinear*`, decoded from their .pb files) written as
 //! literals; every comparison goes through the shared `assert_close!`, which
 //! also asserts that an altered expectation does not match. Each tensor is a
 //! live graph input that names its ONNX element type id on the wire, the form
@@ -511,4 +512,94 @@ fn quantize_to_a_non_integer_target_names_the_saturate_policy() {
     .expect_err("a non-integer target has no integer range");
 
     assert!(refusal.to_string().contains("saturate"), "{refusal}");
+}
+
+/// `DynamicQuantizeLinear` over `words` shaped `dims`: its `y`, `y_scale` and
+/// `y_zero_point`, each as the words of its row.
+fn dynamic_quantize(dims: &[i64], words: &[ConstantLiteral]) -> Vec<Vec<ConstantLiteral>> {
+    let outputs = ["y", "y_scale", "y_zero_point"];
+    let input = feed("x", dims, WIRE_FLOAT, words);
+    let graph = GraphProto {
+        node: vec![NodeProto {
+            input: vec!["x"],
+            output: outputs.to_vec(),
+            op_type: "DynamicQuantizeLinear",
+            name: "DynamicQuantizeLinear",
+            ..NodeProto::default()
+        }],
+        name: "dynamic_quantize_graph",
+        input: vec![input_info(&input)],
+        output: outputs
+            .iter()
+            .map(|&name| ValueInfoProto {
+                name,
+                ..ValueInfoProto::default()
+            })
+            .collect(),
+        ..GraphProto::default()
+    };
+    let lowered = lower_graph(&graph).expect("DynamicQuantizeLinear lowers");
+    let named = [(lowered.graph_inputs[0].as_str(), words)];
+    let nodes: Vec<_> = lowered
+        .graph_outputs
+        .iter()
+        .map(|(_, node)| *node)
+        .collect();
+    let evaluated = evaluate_named(&lowered.program, &[], &named, &nodes)
+        .expect("the lowered program evaluates on the cpu backend");
+    nodes
+        .iter()
+        .map(|&node| {
+            let (buffer, _) = evaluated
+                .get_typed(node)
+                .expect("the graph output is present");
+            buffer
+                .to_words()
+                .expect("the output row reads back as words")
+        })
+        .collect()
+}
+
+#[test]
+fn dynamic_quantize_covers_a_range_that_spans_zero() {
+    let rows = dynamic_quantize(&[6], &[0.0, 2.0, -3.0, -2.5, 1.34, 0.5]);
+
+    assert_close!(
+        "test_dynamicquantizelinear y",
+        rows[0].clone(),
+        [153.0, 255.0, 0.0, 26.0, 221.0, 179.0]
+    );
+    assert_close!("y_scale", rows[1].clone(), [5.0 / 255.0]);
+    assert_close!("y_zero_point", rows[2].clone(), [153.0]);
+}
+
+#[test]
+fn dynamic_quantize_of_negative_data_widens_the_range_up_to_zero() {
+    let rows = dynamic_quantize(&[6], &[-1.0, -2.1, -1.3, -2.5, -3.34, -4.0]);
+
+    assert_close!(
+        "test_dynamicquantizelinear_max_adjusted y",
+        rows[0].clone(),
+        [191.0, 121.0, 172.0, 96.0, 42.0, 0.0]
+    );
+    assert_close!("y_scale", rows[1].clone(), [4.0 / 255.0]);
+    assert_close!("y_zero_point", rows[2].clone(), [255.0]);
+}
+
+#[test]
+fn dynamic_quantize_of_positive_data_widens_the_range_down_to_zero() {
+    let rows = dynamic_quantize(
+        &[3, 4],
+        &[1.0, 2.1, 1.3, 2.5, 3.34, 4.0, 1.5, 2.6, 3.9, 4.0, 3.0, 2.34],
+    );
+
+    assert_close!(
+        "test_dynamicquantizelinear_min_adjusted y",
+        rows[0].clone(),
+        [
+            64.0, 134.0, 83.0, 159.0, 213.0, 255.0, 96.0, 166.0, 249.0, 255.0, 191.0, 149.0
+        ]
+    );
+    assert_close!("y_scale", rows[1].clone(), [4.0 / 255.0]);
+    assert_close!("y_zero_point", rows[2].clone(), [0.0]);
 }
