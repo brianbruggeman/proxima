@@ -316,11 +316,14 @@ fn gelu_gate(
     }
 }
 
-pub(super) fn constant_operand(
+/// The lower-time elements of input `index` as folded literals;
+/// [`constant_operand`] is the integer view of the same read (axes, shapes,
+/// bounds).
+pub(super) fn constant_literals(
     node: &NodeProto<'_>,
     fold: &FoldState,
     index: usize,
-) -> Result<Vec<i64>, LowerError> {
+) -> Result<Vec<ConstantLiteral>, LowerError> {
     let name = node
         .input
         .get(index)
@@ -336,7 +339,6 @@ pub(super) fn constant_operand(
         &fold.constant_values,
         &fold.constant_arrays,
     )
-    .map(|array| array.iter().map(|&element| element as i64).collect())
     .ok_or_else(|| {
         reject(
             node,
@@ -346,6 +348,17 @@ pub(super) fn constant_operand(
             ),
         )
     })
+}
+
+pub(super) fn constant_operand(
+    node: &NodeProto<'_>,
+    fold: &FoldState,
+    index: usize,
+) -> Result<Vec<i64>, LowerError> {
+    Ok(constant_literals(node, fold, index)?
+        .iter()
+        .map(|&element| element as i64)
+        .collect())
 }
 
 fn squeezed_axes(

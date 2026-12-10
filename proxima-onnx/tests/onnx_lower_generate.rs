@@ -1,4 +1,4 @@
-//! `CumSum` and `ConstantOfShape` lowered through [`proxima_onnx::lower::lower_graph`] and
+//! `CumSum`, `ConstantOfShape` and `Range` lowered through [`proxima_onnx::lower::lower_graph`] and
 //! evaluated on the CPU backend. Expected values are the node tests'
 //! (`test_cumsum_*`, decoded from their .pb files) written as literals; every
 //! comparison goes through the shared `assert_close!`, which also asserts that
@@ -10,7 +10,7 @@
 
 use proxima_onnx::lower::{LowerError, lower_graph};
 use proxima_onnx::messages::{AttributeProto, GraphProto, NodeProto, TensorProto, ValueInfoProto};
-use proxima_tensor::cpu::evaluate_named;
+use proxima_tensor::cpu::{TypedBuffer, evaluate_named, evaluate_typed};
 use proxima_tensor::op::ConstantLiteral;
 
 #[macro_use]
@@ -262,4 +262,145 @@ fn constant_of_shape_with_an_integer_value_names_proximaonnx_5() {
 fn constant_of_shape_rejects_a_negative_extent() {
     let error = constant_of_shape(vec![], &[2, -1]).expect_err("a negative extent is not a shape");
     assert!(error.to_string().contains("negative extent -1"), "{error}");
+}
+
+fn range(
+    start: ConstantLiteral,
+    limit: ConstantLiteral,
+    delta: ConstantLiteral,
+) -> Result<(Vec<ConstantLiteral>, Vec<u64>), LowerError> {
+    run(
+        vec![node("Range", &["start", "limit", "delta"], vec![])],
+        vec![
+            float_tensor("start", &[], &[start]),
+            float_tensor("limit", &[], &[limit]),
+            float_tensor("delta", &[], &[delta]),
+        ],
+    )
+}
+
+macro_rules! range_case {
+    ($name:ident, ($start:expr, $limit:expr, $delta:expr), $expected:expr) => {
+        #[test]
+        fn $name() {
+            let actual = range($start, $limit, $delta).expect("the range lowers");
+            let length = $expected.len() as u64;
+            assert_close!("Range", actual, $expected, vec![length]);
+        }
+    };
+}
+
+range_case!(
+    range_positive_delta_matches_the_node_test,
+    (1.0, 5.0, 2.0),
+    [1.0, 3.0]
+);
+range_case!(
+    range_negative_delta_counts_down,
+    (10.0, 6.0, -3.0),
+    [10.0, 7.0]
+);
+range_case!(
+    range_with_an_inexact_step_rounds_the_length_up,
+    (0.0, 1.0, 0.4),
+    [0.0, 0.4, 0.8]
+);
+range_case!(
+    range_exact_step_excludes_the_limit,
+    (0.0, 4.0, 1.0),
+    [0.0, 1.0, 2.0, 3.0]
+);
+
+#[test]
+fn range_with_the_limit_behind_the_start_is_empty() {
+    let (data, shape) = range(5.0, 1.0, 1.0).expect("an empty range lowers");
+    assert!(data.is_empty());
+    assert_eq!(shape, vec![0]);
+}
+
+#[test]
+fn range_with_a_zero_delta_names_the_input() {
+    let error = range(0.0, 3.0, 0.0).expect_err("a zero delta never reaches the limit");
+    assert!(error.to_string().contains("delta (input 2)"), "{error}");
+}
+
+fn range_graph(start: TensorProto<'static>) -> GraphProto<'static> {
+    GraphProto {
+        node: vec![node("Range", &["start", "limit", "delta"], vec![])],
+        name: "range_dtype_graph",
+        initializer: vec![
+            start,
+            integer_tensor("limit", &[], &[5]),
+            integer_tensor("delta", &[], &[2]),
+        ],
+        output: vec![ValueInfoProto {
+            name: "y",
+            ..ValueInfoProto::default()
+        }],
+        ..GraphProto::default()
+    }
+}
+
+fn range_output_dtype(start: TensorProto<'static>) -> proxima_numeric::DType {
+    let lowered = lower_graph(&range_graph(start)).expect("the range lowers");
+    let output = lowered.graph_outputs[0].1;
+    lowered.program[output.0 as usize].dtype()
+}
+
+#[test]
+fn range_with_an_int64_start_is_typed_like_its_start() {
+    let dtype = range_output_dtype(integer_tensor("start", &[], &[1]));
+    assert!(dtype.is_integer(), "{dtype:?}");
+    assert!(!dtype.is_float(), "{dtype:?}");
+}
+
+#[test]
+#[should_panic(expected = "expected a real type")]
+fn range_with_an_int64_start_is_not_real_valued() {
+    let dtype = range_output_dtype(integer_tensor("start", &[], &[1]));
+    assert!(dtype.is_float(), "expected a real type, got {dtype:?}");
+}
+
+#[test]
+fn range_with_a_real_start_is_real_valued() {
+    let dtype = range_output_dtype(float_tensor("start", &[], &[1.0]));
+    assert!(dtype.is_float(), "{dtype:?}");
+}
+
+#[test]
+fn range_with_an_int64_start_is_refused_by_the_untyped_evaluator_by_name() {
+    let lowered =
+        lower_graph(&range_graph(integer_tensor("start", &[], &[1]))).expect("the range lowers");
+    let output = lowered.graph_outputs[0].1;
+    let error = evaluate_named(&lowered.program, &[], &[], &[output])
+        .expect_err("the untyped evaluator must not return a real-typed range for an integer one");
+    assert!(error.to_string().contains("evaluate_typed"), "{error}");
+}
+
+#[test]
+fn range_with_an_int64_start_evaluates_typed_to_the_integer_sequence() {
+    let lowered =
+        lower_graph(&range_graph(integer_tensor("start", &[], &[1]))).expect("the range lowers");
+    let output = lowered.graph_outputs[0].1;
+    let rows = evaluate_typed(&lowered.program, &[], &[], &[output])
+        .expect("an integer range evaluates on the typed evaluator");
+    let (_, shape, buffer) = rows.into_iter().next().expect("the output row is present");
+    assert_eq!(shape, vec![2]);
+    assert_eq!(buffer, TypedBuffer::Int32(vec![1, 3]));
+}
+
+#[test]
+fn range_with_a_start_of_no_recorded_type_names_the_input() {
+    let shape_node = NodeProto {
+        input: vec!["x"],
+        output: vec!["start"],
+        op_type: "Shape",
+        name: "Shape",
+        ..NodeProto::default()
+    };
+    let mut graph = range_graph(float_tensor("x", &[3], &[1.0, 2.0, 3.0]));
+    graph.node.insert(0, shape_node);
+    let error = lower_graph(&graph).expect_err("a folded shape carries no element type");
+    assert!(error.to_string().contains("\"start\""), "{error}");
+    assert!(error.to_string().contains("element type"), "{error}");
 }

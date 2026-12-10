@@ -1,4 +1,4 @@
-//! Scans and generators: `CumSum` and `ConstantOfShape`.
+//! Scans and generators: `CumSum`, `ConstantOfShape` and `Range`.
 //!
 //! `CumSum` is a scan lowered as one [`Op::Reduce`] with [`Keep::Scan`], the
 //! form `proxima-tensor/src/op.rs` names "every prefix, preserving the reduced
@@ -23,10 +23,11 @@ use proxima_tensor::{
     ScalarOp, append,
 };
 
-use super::extra::{constant_operand, normalized_axis, reject};
+use super::extra::{constant_literals, constant_operand, normalized_axis, reject};
 use super::{
-    FoldState, LowerError, Value, attr_int, bind_output, build_elementwise, decode_numeric_tensor,
-    dtype_or_error, find_attr, identity_pattern, lookup, onnx_dtype_to_op_dtype, pad_axis,
+    FoldState, LowerError, Value, attr_int, bind_output, build_elementwise,
+    build_elementwise_dtype, decode_numeric_tensor, dtype_or_error, find_attr, identity_pattern,
+    lookup, onnx_dtype_to_op_dtype, pad_axis, scalar_broadcast_pattern,
 };
 use crate::messages::NodeProto;
 use crate::types::DataType;
@@ -326,4 +327,123 @@ pub(super) fn lower_constant_of_shape(
     let filled = constant_of(program, dtype, &dims, value);
     bind_output(values, node, 0, filled, dims);
     Ok(())
+}
+
+fn range_scalar(
+    node: &NodeProto<'_>,
+    fold: &FoldState,
+    index: usize,
+    label: &str,
+) -> Result<ConstantLiteral, LowerError> {
+    constant_literals(node, fold, index)?
+        .first()
+        .copied()
+        .filter(|scalar| scalar.is_finite())
+        .ok_or_else(|| {
+            let reason =
+                alloc::format!("Range {label} (input {index}) must be a finite lower-time scalar");
+            reject(node, reason)
+        })
+}
+
+/// `ceil` without the std float method: truncate, then step up when the
+/// truncation fell short; a negative count is an empty range.
+fn steps_to_count(quotient: ConstantLiteral) -> u64 {
+    let whole = quotient as i64;
+    let count = if (whole as ConstantLiteral) < quotient {
+        whole + 1
+    } else {
+        whole
+    };
+    count.max(0) as u64
+}
+
+fn range_length(
+    node: &NodeProto<'_>,
+    start: ConstantLiteral,
+    limit: ConstantLiteral,
+    delta: ConstantLiteral,
+) -> Result<u64, LowerError> {
+    if delta == 0.0 {
+        let reason = String::from("Range delta (input 2) must not be zero");
+        return Err(reject(node, reason));
+    }
+    Ok(steps_to_count((limit - start) / delta))
+}
+
+fn empty_range(program: &mut Vec<Op>, dtype: DType) -> NodeId {
+    let shape = alloc::vec![Extent::Static(0)];
+    let empty = Op::Constant {
+        dtype,
+        shape,
+        value: 0.0,
+    };
+    append(program, empty)
+}
+
+fn range_dtype(node: &NodeProto<'_>, fold: &FoldState) -> Result<DType, LowerError> {
+    let name = node.input.first().copied().unwrap_or_default();
+    fold.constant_dtypes.get(name).copied().ok_or_else(|| {
+        let reason = alloc::format!(
+            "Range start (input 0) {name:?} has no recorded element type, so the output type is unknown"
+        );
+        reject(node, reason)
+    })
+}
+
+fn scaled_by_constant(
+    program: &mut Vec<Op>,
+    dtype: DType,
+    body: ScalarOp,
+    (source, constant): (NodeId, ConstantLiteral),
+) -> NodeId {
+    let scalar = constant_of(program, dtype, &[], constant);
+    let operands = alloc::vec![
+        (source, IndexMap::Affine(identity_pattern(1))),
+        (scalar, IndexMap::Affine(scalar_broadcast_pattern(1))),
+    ];
+    build_elementwise_dtype(program, dtype, body, operands)
+}
+
+fn range_node(
+    program: &mut Vec<Op>,
+    dtype: DType,
+    (start, delta): (ConstantLiteral, ConstantLiteral),
+    count: u64,
+) -> NodeId {
+    if count == 0 {
+        return empty_range(program, dtype);
+    }
+    let position = iota(program, dtype, count);
+    let scaled = scaled_by_constant(program, dtype, ScalarOp::Multiply, (position, delta));
+    scaled_by_constant(program, dtype, ScalarOp::Add, (scaled, start))
+}
+
+/// `Range(start, limit, delta)`: all three are lower-time scalars
+/// ([`super::CONSTANT_SLOTS`]); `n = max(ceil((limit - start) / delta), 0)` is
+/// computed here and the result is `start + delta * Iota(n)`, an empty
+/// [`Op::Constant`] when `n` is zero. Every node takes the element type of
+/// `start` as [`FoldState::constant_dtypes`] recorded it, per the spec's
+/// "same type as start"; a `start` with no recorded type errors naming it.
+/// A zero `delta` errors naming input 2.
+pub(super) fn lower_range(
+    program: &mut Vec<Op>,
+    values: &mut BTreeMap<String, Value>,
+    fold: &FoldState,
+    node: &NodeProto<'_>,
+) -> Result<(), LowerError> {
+    let start = range_scalar(node, fold, 0, "start")?;
+    let limit = range_scalar(node, fold, 1, "limit")?;
+    let delta = range_scalar(node, fold, 2, "delta")?;
+    let count = range_length(node, start, limit, delta)?;
+    let dtype = range_dtype(node, fold)?;
+    let result = range_node(program, dtype, (start, delta), count);
+    bind_output(values, node, 0, result, alloc::vec![count]);
+    Ok(())
+}
+
+/// One position axis: `0..extent` as an [`Op::Iota`] of `dtype`.
+fn iota(program: &mut Vec<Op>, dtype: DType, extent: u64) -> NodeId {
+    let extent = Extent::Static(extent as u32);
+    append(program, Op::Iota { dtype, extent })
 }
