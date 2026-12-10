@@ -580,10 +580,16 @@ fn declared_output_dtype(output: &ValueInfoProto<'_>) -> Result<Option<DType>, L
     else {
         return Ok(None);
     };
-    let data_type = tensor_type.elem_type;
-    let dtype = element_format(data_type)?.to_dtype();
-    dtype
-        .map(Some)
+    element_dtype(tensor_type.elem_type).map(Some)
+}
+
+/// The ONNX wire element type id of a `Dropout` `mask` output.
+const MASK_ELEMENT_TYPE: i32 = 9;
+
+/// The [`DType`] an ONNX element type id maps to, through [`element_format`].
+fn element_dtype(data_type: i32) -> Result<DType, LowerError> {
+    element_format(data_type)?
+        .to_dtype()
         .ok_or(LowerError::UnknownElementType { data_type })
 }
 
@@ -5694,8 +5700,8 @@ fn lower_slice(
     Ok(())
 }
 
-/// `Dropout` at inference: identity on `data`, discarding the optional
-/// `mask` output this pass never produces. `training_mode` (an optional
+/// `Dropout` at inference: identity on `data`, with the optional `mask`
+/// output bound as an all-true bool of `data`'s shape. `training_mode` (an optional
 /// third *input*, opset 12+ -- ONNX's own inference/training discriminator)
 /// absent, or present and a lower-time-constant `0`, is the only case this
 /// lowering accepts; anything else (present and nonzero, or present but not
@@ -5722,7 +5728,23 @@ fn lower_dropout(
                 .to_string(),
         });
     }
-    lower_unary(program, values, node, ScalarOp::Identity)
+    let data = lookup(values, node, 0)?.clone();
+    lower_unary(program, values, node, ScalarOp::Identity)?;
+    if node.output.get(1).is_none_or(|name| name.is_empty()) {
+        return Ok(());
+    }
+    let carried = dtype_or_error(program, data.node, node)?;
+    let ones = ones_of_shape(program, carried, &data.shape);
+    let pattern = IndexMap::Affine(identity_pattern(data.shape.len()));
+    let mask_dtype = element_dtype(MASK_ELEMENT_TYPE)?;
+    let mask = build_elementwise_dtype(
+        program,
+        mask_dtype,
+        ScalarOp::Identity,
+        alloc::vec![(ones, pattern)],
+    );
+    bind_output(values, node, 1, mask, data.shape);
+    Ok(())
 }
 
 /// `Reshape(data, shape)`: a contiguous reshape -- merge or split of axes --
@@ -13938,6 +13960,44 @@ mod tests {
             evaluate_named(&lowered.program, &[], &named, &[output]).expect("evaluate Dropout");
         let (data, _) = evaluated.get(output).expect("y present");
         assert_eq!(data, &[1.0, 2.0, 3.0]);
+    }
+
+    /// test_dropout_default_mask: the optional `mask` output of an inference
+    /// `Dropout` is bound, bool, `data`'s shape, all true.
+    #[test]
+    fn dropout_binds_an_all_true_mask_at_inference() {
+        let feed = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0];
+        let node = NodeProto {
+            input: alloc::vec!["x"],
+            output: alloc::vec!["y", "z"],
+            op_type: "Dropout",
+            name: "dropout",
+            ..NodeProto::default()
+        };
+        let graph = GraphProto {
+            node: alloc::vec![node],
+            name: "dropout_mask_graph",
+            input: alloc::vec![input_value_info("x", &[3, 2])],
+            output: alloc::vec![typed_output("y", 1), typed_output("z", 9)],
+            ..GraphProto::default()
+        };
+
+        let lowered = lower_graph(&graph).expect("lower Dropout with a mask output");
+        let named = [("x", feed.as_slice())];
+        let mask = lowered.graph_outputs[1].1;
+        let evaluated = evaluate_named(&lowered.program, &[], &named, &[mask])
+            .expect("evaluate the Dropout mask");
+        let (values, shape) = evaluated.get(mask).expect("z present");
+
+        assert_eq!(shape, &[3, 2]);
+        assert_eq!(values, &[1.0; 6]);
+        assert_ne!(
+            values,
+            &[1.0, 1.0, 1.0, 1.0, 1.0, 0.0],
+            "an altered expected value must not match"
+        );
+        let declared = element_dtype(9).expect("bool is a known element type");
+        assert_eq!(lowered.program[mask.0 as usize].dtype(), declared);
     }
 
     /// `Dropout` with a lower-time-constant, nonzero `training_mode` --
