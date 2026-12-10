@@ -808,3 +808,76 @@ fn a_mask_that_does_not_broadcast_refuses_naming_both_shapes() {
     assert!(message.contains("[3, 3]"), "{message}");
     assert!(message.contains("[1, 1, 2, 3]"), "{message}");
 }
+
+fn run_padded_kv(
+    lengths: TensorProto<'static>,
+) -> Result<(Vec<ConstantLiteral>, Vec<u64>), String> {
+    let name = "test_attention_4d_diff_heads_mask4d_padded_kv";
+    let q = node_values!("test_attention_4d_diff_heads_mask4d_padded_kv", "input_0");
+    let k = node_values!("test_attention_4d_diff_heads_mask4d_padded_kv", "input_1");
+    let v = node_values!("test_attention_4d_diff_heads_mask4d_padded_kv", "input_2");
+    let mask = node_values!("test_attention_4d_diff_heads_mask4d_padded_kv", "input_3");
+    let node = NodeProto {
+        input: vec!["Q", "K", "V", "attn_mask", "", "", "nonpad_kv_seqlen"],
+        output: vec!["Y"],
+        op_type: "Attention",
+        name,
+        ..NodeProto::default()
+    };
+    let graph = GraphProto {
+        node: vec![node],
+        name: "attention_graph",
+        initializer: vec![
+            float_tensor("Q", &q.0, &q.1),
+            float_tensor("K", &k.0, &k.1),
+            float_tensor("V", &v.0, &v.1),
+            float_tensor("attn_mask", &mask.0, &mask.1),
+            lengths,
+        ],
+        output: vec![ValueInfoProto {
+            name: "Y",
+            ..ValueInfoProto::default()
+        }],
+        ..GraphProto::default()
+    };
+    let lowered = lower_graph(&graph).map_err(|error| error.to_string())?;
+    let named: Vec<(&str, &[ConstantLiteral])> = lowered
+        .initializers
+        .iter()
+        .map(|(name, data)| (name.as_str(), data.as_slice()))
+        .collect();
+    let id = lowered.graph_outputs[0].1;
+    let evaluated = evaluate_named(&lowered.program, &[], &named, &[id])
+        .map_err(|error| format!("{error:?}"))?;
+    let data = evaluated.get(id).expect("Y is present").0.to_vec();
+    Ok((data, lowered.graph_output_shapes[0].1.clone()))
+}
+
+// the node suite feeds the int64 lengths as a graph input the lowering reads at the scores' dtype
+fn padded_kv_lengths() -> TensorProto<'static> {
+    let lengths = node_values!("test_attention_4d_diff_heads_mask4d_padded_kv", "input_4");
+    float_tensor("nonpad_kv_seqlen", &lengths.0, &lengths.1)
+}
+
+#[test]
+fn nonpad_kv_seqlen_masks_the_padded_keys_per_batch() {
+    let y = node_values!("test_attention_4d_diff_heads_mask4d_padded_kv", "output_0");
+    let out = run_padded_kv(padded_kv_lengths()).expect("the node lowers and evaluates");
+    assert_close!("padded kv Y", out, y.1, node_dims(&y));
+}
+
+#[test]
+fn nonpad_kv_seqlen_with_the_wrong_length_count_refuses_naming_both_shapes() {
+    let lengths = TensorProto {
+        dims: vec![3],
+        data_type: 1,
+        float_data: vec![3.0, 4.0, 5.0],
+        name: "nonpad_kv_seqlen",
+        ..TensorProto::default()
+    };
+    let message = run_padded_kv(lengths).expect_err("three lengths for two batches refuse");
+    assert!(
+        message.contains("[3]") && message.contains("[batch] = [2]"),
+        "{message}"
+    );
+}

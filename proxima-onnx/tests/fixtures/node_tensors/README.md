@@ -15,3 +15,6 @@ The `test_attention_4d_with_past_and_present`, `test_attention_4d_with_qk_matmul
 and `test_attention_4d_with_past_and_present_qk_matmul_bias_3d_mask_causal` files
 (every `input_N` and `output_N`) feed the same test, which checks `Y`,
 `present_key`, `present_value` and `qk_matmul_output` against them.
+
+The `test_attention_4d_diff_heads_mask4d_padded_kv` files (`input_0` to `input_4`, with
+`input_4` the int64 `nonpad_kv_seqlen`, and `output_0`) feed the same test, which checks `Y`.

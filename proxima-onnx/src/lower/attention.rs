@@ -49,7 +49,6 @@ pub(super) fn lower_attention(
     fold: &FoldState,
     node: &NodeProto<'_>,
 ) -> Result<(), LowerError> {
-    refuse_unlowered(node)?;
     let qk_stage = qk_output_stage(node)?;
     let q = lookup_materialized(program, values, node, 0)?;
     let k = lookup_materialized(program, values, node, 1)?;
@@ -105,7 +104,9 @@ fn attend(
     let scaled = scale_scores(program, dtype, &scores, scale);
     let softcap = attr_float(node, "softcap").unwrap_or(0.0);
     let capped = apply_softcap(program, dtype, &scaled, softcap)?;
-    let masked = apply_causal(program, node, dtype, &capped, &shape)?;
+    let nonpad = lookup_nonpad(program, values, node, (dtype, &shape))?;
+    let masked = apply_causal(program, node, dtype, &capped, (&shape, nonpad))?;
+    let masked = apply_padding(program, dtype, &masked, (&shape, nonpad));
     let masked = apply_mask(program, node, values, fold, dtype, masked, &shape)?;
     let probabilities = softmax_last(program, dtype, &masked)?;
     let output = value_mix(program, node, dtype, &probabilities, &v, &shape)?;
@@ -311,16 +312,6 @@ fn merge_heads(
         output.shape[1] * output.shape[3],
     ];
     reshape_axis_runs(program, node, &moved, &merged)
-}
-
-fn refuse_unlowered(node: &NodeProto<'_>) -> Result<(), LowerError> {
-    if optional_input(node, 6).is_some() {
-        return Err(reject(
-            node,
-            "Attention nonpad_kv_seqlen input is not lowered".to_string(),
-        ));
-    }
-    Ok(())
 }
 
 fn refuse_precision(node: &NodeProto<'_>, input_dtype: DType) -> Result<(), LowerError> {
@@ -624,45 +615,106 @@ fn apply_causal(
     node: &NodeProto<'_>,
     dtype: DType,
     scores: &Value,
-    shape: &AttentionShape,
+    (shape, nonpad): (&AttentionShape, Option<NodeId>),
 ) -> Result<Value, LowerError> {
     if attr_int(node, "is_causal").unwrap_or(0) == 0 {
         return Ok(scores.clone());
     }
-    let rank = scores.shape.len();
-    let query_index = append(
+    let rank = scores.shape.len() as u16;
+    let blocked = future_keys(program, dtype, rank, (shape, nonpad));
+    Ok(block_keys(program, dtype, scores, blocked))
+}
+
+/// The keys no query may see: `key > query + offset`, where the offset is
+/// the cached length, or `nonpad[b] - q_seq` per batch when `nonpad` is
+/// given. The pair is the compare node and its read from the scores' rank.
+fn future_keys(
+    program: &mut Vec<Op>,
+    dtype: DType,
+    rank: u16,
+    (shape, nonpad): (&AttentionShape, Option<NodeId>),
+) -> (NodeId, IndexPattern) {
+    let query_index = key_iota(program, dtype, shape.q_seq);
+    let key_index = key_iota(program, dtype, shape.kv_seq);
+    let Some(lengths) = nonpad else {
+        let query_index = offset_positions(program, dtype, query_index, shape.past);
+        let node = compare_greater(program, dtype, (key_index, &[1]), (query_index, &[0]));
+        return (node, projection(rank, &[rank - 2, rank - 1]));
+    };
+    let q_seq = scalar_constant(program, dtype, shape.q_seq as ConstantLiteral);
+    let offsets = build_elementwise_dtype(
         program,
-        Op::Iota {
-            dtype,
-            extent: Extent::Static(shape.q_seq as u32),
-        },
+        dtype,
+        ScalarOp::Subtract,
+        vec![
+            (lengths, IndexMap::Affine(identity_pattern(1))),
+            (q_seq, IndexMap::Affine(scalar_broadcast_pattern(1))),
+        ],
     );
-    let query_index = offset_positions(program, dtype, query_index, shape.past);
-    let key_index = append(
+    let positions = build_elementwise_dtype(
         program,
-        Op::Iota {
-            dtype,
-            extent: Extent::Static(shape.kv_seq as u32),
-        },
+        dtype,
+        ScalarOp::Add,
+        vec![
+            (query_index, IndexMap::Affine(projection(2, &[1]))),
+            (offsets, IndexMap::Affine(projection(2, &[0]))),
+        ],
     );
-    let is_future = build_elementwise_dtype(
+    let node = build_elementwise_dtype(
         program,
         dtype,
         ScalarOp::Greater,
         vec![
-            (key_index, IndexMap::Affine(projection(2, &[1]))),
-            (query_index, IndexMap::Affine(projection(2, &[0]))),
+            (key_index, IndexMap::Affine(projection(3, &[2]))),
+            (positions, IndexMap::Affine(projection(3, &[0, 1]))),
         ],
     );
-    let is_future = plain_value(is_future, vec![shape.q_seq, shape.kv_seq]);
-    let future_pattern = operand_pattern(&is_future, &scores.shape);
+    (node, projection(rank, &[0, rank - 2, rank - 1]))
+}
+
+fn key_iota(program: &mut Vec<Op>, dtype: DType, extent: u64) -> NodeId {
+    append(
+        program,
+        Op::Iota {
+            dtype,
+            extent: Extent::Static(extent as u32),
+        },
+    )
+}
+
+fn compare_greater(
+    program: &mut Vec<Op>,
+    dtype: DType,
+    (lhs, lhs_axes): (NodeId, &[u16]),
+    (rhs, rhs_axes): (NodeId, &[u16]),
+) -> NodeId {
+    build_elementwise_dtype(
+        program,
+        dtype,
+        ScalarOp::Greater,
+        vec![
+            (lhs, IndexMap::Affine(projection(2, lhs_axes))),
+            (rhs, IndexMap::Affine(projection(2, rhs_axes))),
+        ],
+    )
+}
+
+/// `Select(blocked, -inf, scores)`: the one masking step causal and padding
+/// share, with `blocked` read at the scores' rank through its pattern.
+fn block_keys(
+    program: &mut Vec<Op>,
+    dtype: DType,
+    scores: &Value,
+    (blocked, read): (NodeId, IndexPattern),
+) -> Value {
+    let rank = scores.shape.len();
     let negative_infinity = scalar_constant(program, dtype, ConstantLiteral::NEG_INFINITY);
     let id = build_elementwise_dtype(
         program,
         dtype,
         ScalarOp::Select,
         vec![
-            (is_future.node, IndexMap::Affine(future_pattern)),
+            (blocked, IndexMap::Affine(read)),
             (
                 negative_infinity,
                 IndexMap::Affine(scalar_broadcast_pattern(rank)),
@@ -670,7 +722,74 @@ fn apply_causal(
             (scores.node, IndexMap::Affine(identity_pattern(rank))),
         ],
     );
-    Ok(plain_value(id, scores.shape.clone()))
+    plain_value(id, scores.shape.clone())
+}
+
+/// `nonpad_kv_seqlen` (input 6) read at the scores' dtype through an
+/// `Identity` retag, as `Cast` reads an integer input; `None` when absent.
+fn lookup_nonpad(
+    program: &mut Vec<Op>,
+    values: &BTreeMap<String, Value>,
+    node: &NodeProto<'_>,
+    (dtype, shape): (DType, &AttentionShape),
+) -> Result<Option<NodeId>, LowerError> {
+    if optional_input(node, 6).is_none() {
+        return Ok(None);
+    }
+    if shape.past != 0 {
+        return Err(reject(
+            node,
+            "Attention nonpad_kv_seqlen cannot combine with past_key".to_string(),
+        ));
+    }
+    let lengths = lookup_materialized(program, values, node, 6)?;
+    if lengths.shape != [shape.batch] {
+        return Err(reject(
+            node,
+            format!(
+                "Attention nonpad_kv_seqlen shape {:?} is not [batch] = [{}]",
+                lengths.shape, shape.batch
+            ),
+        ));
+    }
+    let retagged = build_elementwise_dtype(
+        program,
+        dtype,
+        ScalarOp::Identity,
+        vec![(lengths.node, IndexMap::Affine(identity_pattern(1)))],
+    );
+    Ok(Some(retagged))
+}
+
+/// Keys at or past `nonpad[b]` are padding: `key > nonpad[b] - 1` blocks them.
+fn apply_padding(
+    program: &mut Vec<Op>,
+    dtype: DType,
+    scores: &Value,
+    (shape, nonpad): (&AttentionShape, Option<NodeId>),
+) -> Value {
+    let Some(lengths) = nonpad else {
+        return scores.clone();
+    };
+    let rank = scores.shape.len() as u16;
+    let one = scalar_constant(program, dtype, 1.0);
+    let last_valid = build_elementwise_dtype(
+        program,
+        dtype,
+        ScalarOp::Subtract,
+        vec![
+            (lengths, IndexMap::Affine(identity_pattern(1))),
+            (one, IndexMap::Affine(scalar_broadcast_pattern(1))),
+        ],
+    );
+    let key_index = key_iota(program, dtype, shape.kv_seq);
+    let blocked = compare_greater(program, dtype, (key_index, &[1]), (last_valid, &[0]));
+    block_keys(
+        program,
+        dtype,
+        scores,
+        (blocked, projection(rank, &[0, rank - 1])),
+    )
 }
 
 /// Query positions shifted by the cached length, so query `i` sees keys up
