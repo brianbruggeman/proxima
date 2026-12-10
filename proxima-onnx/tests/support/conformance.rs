@@ -32,7 +32,8 @@ use proxima_onnx::lower::{
     NamedTensors, element_format, lower_graph_pinned_with_values, lower_time_inputs,
 };
 use proxima_onnx::{
-    GraphProto, LowerError, Lowered, OnnxError, TensorProto, decode_numeric_tensor, decode_tensor,
+    GraphProto, LowerError, Lowered, OnnxError, OptionalProto, TensorProto, TypeValue,
+    ValueInfoProto, decode_numeric_tensor, decode_optional, decode_sequence, decode_tensor,
     parse_complete,
 };
 use proxima_tensor::cpu::{Evaluated, TypedBuffer, evaluate_named};
@@ -243,8 +244,53 @@ fn pb_index(path: &Path) -> usize {
         .unwrap_or(usize::MAX)
 }
 
-fn decode_all(files: &[Vec<u8>]) -> Result<Vec<TensorProto<'_>>, OnnxError> {
-    files.iter().map(|bytes| decode_tensor(bytes)).collect()
+// each .pb is read by the type its graph input or output declares; a sequence
+// contributes one tensor per element and an absent optional contributes none
+fn decode_declared<'a>(
+    declared: &[&ValueInfoProto<'_>],
+    files: &'a [Vec<u8>],
+) -> Result<Vec<TensorProto<'a>>, String> {
+    let mut leaves = Vec::new();
+    for (position, bytes) in files.iter().enumerate() {
+        let value = declared
+            .get(position)
+            .and_then(|info| info.r#type.as_ref())
+            .and_then(|declared_type| declared_type.value.as_ref());
+        leaves.extend(flatten_value(value, bytes).map_err(|source| source.to_string())?);
+    }
+    Ok(leaves)
+}
+
+fn flatten_value<'a>(
+    declared: Option<&TypeValue<'_>>,
+    bytes: &'a [u8],
+) -> Result<Vec<TensorProto<'a>>, OnnxError> {
+    match declared {
+        Some(TypeValue::Sequence(_)) => Ok(decode_sequence(bytes)?.tensor_values),
+        Some(TypeValue::Optional(_)) => Ok(flatten_optional(decode_optional(bytes)?)),
+        _ => Ok(vec![decode_tensor(bytes)?]),
+    }
+}
+
+fn flatten_optional(optional: OptionalProto<'_>) -> Vec<TensorProto<'_>> {
+    match (optional.tensor_value, optional.sequence_value) {
+        (Some(tensor), _) => vec![tensor],
+        (None, Some(sequence)) => sequence.tensor_values,
+        (None, None) => Vec::new(),
+    }
+}
+
+fn declared_inputs<'graph, 'a>(graph: &'a GraphProto<'graph>) -> Vec<&'a ValueInfoProto<'graph>> {
+    graph
+        .input
+        .iter()
+        .filter(|input| {
+            !graph
+                .initializer
+                .iter()
+                .any(|tensor| tensor.name == input.name)
+        })
+        .collect()
 }
 
 fn feed_names<'graph>(graph: &GraphProto<'graph>) -> Vec<&'graph str> {
@@ -271,11 +317,12 @@ fn run_data_set(graph: &GraphProto<'_>, fixed: Option<&Lowered>, data_set: &Path
             (Ok(inputs), Ok(outputs)) => (inputs, outputs),
             (Err(source), _) | (_, Err(source)) => return error(Stage::Read, source),
         };
-    let wants = match decode_all(&output_files) {
+    let declared_outputs = graph.output.iter().collect::<Vec<_>>();
+    let wants = match decode_declared(&declared_outputs, &output_files) {
         Ok(wants) => wants,
         Err(source) => return error(Stage::Decode, format!("output: {source}")),
     };
-    let input_values = match decode_input_values(&input_files) {
+    let input_values = match decode_input_values(&declared_inputs(graph), &input_files) {
         Ok(values) => values,
         Err(outcome) => return outcome,
     };
@@ -285,9 +332,12 @@ fn run_data_set(graph: &GraphProto<'_>, fixed: Option<&Lowered>, data_set: &Path
     }
 }
 
-fn decode_input_values(files: &[Vec<u8>]) -> Result<Vec<Vec<ConstantLiteral>>, Outcome> {
-    let inputs =
-        decode_all(files).map_err(|source| error(Stage::Decode, format!("input: {source}")))?;
+fn decode_input_values(
+    declared: &[&ValueInfoProto<'_>],
+    files: &[Vec<u8>],
+) -> Result<Vec<Vec<ConstantLiteral>>, Outcome> {
+    let inputs = decode_declared(declared, files)
+        .map_err(|source| error(Stage::Decode, format!("input: {source}")))?;
     inputs
         .iter()
         .map(decode_numeric_tensor)

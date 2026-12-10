@@ -92,6 +92,32 @@ pub struct ValueInfoProto<'a> {
     pub doc_string: &'a str,
 }
 
+/// `SequenceProto` (`onnx-data.proto`): the value of a sequence-typed test
+/// input or output. `elem_type` is the `SequenceProto.DataType` of its
+/// elements; the element list is the one field that matches it
+/// (`tensor_values` 3, `sequence_values` 5, `optional_values` 7).
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct SequenceProto<'a> {
+    pub name: &'a str,
+    pub elem_type: i32,
+    pub tensor_values: Vec<TensorProto<'a>>,
+    pub sequence_values: Vec<SequenceProto<'a>>,
+    pub optional_values: Vec<OptionalProto<'a>>,
+}
+
+/// `OptionalProto` (`onnx-data.proto`): the value of an optional-typed test
+/// input or output. An absent optional carries no value field (`elem_type`
+/// 0); a present one carries the single field matching `elem_type`
+/// (`tensor_value` 3, `sequence_value` 5, `optional_value` 7).
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct OptionalProto<'a> {
+    pub name: &'a str,
+    pub elem_type: i32,
+    pub tensor_value: Option<TensorProto<'a>>,
+    pub sequence_value: Option<Box<SequenceProto<'a>>>,
+    pub optional_value: Option<Box<OptionalProto<'a>>>,
+}
+
 /// `SparseTensorProto` (`onnx.proto3`): COO storage of a dense tensor of
 /// shape `dims`. `indices` is either `[NNZ]` (linear positions into the
 /// row-major dense tensor) or `[NNZ, rank]` (one coordinate row per value).
