@@ -11,14 +11,15 @@ use alloc::vec::Vec;
 
 use super::extra::{normalized_axis, reject};
 use super::{
-    FoldState, LowerError, Value, as_index, attr_int, attr_str, bind_output, computed_read,
-    constant_scalar_value, dtype_or_error, gather_along, gather_index_operand, lookup,
-    lookup_materialized, optional_input, pad_axis, resolve_constant_array, slice_axis_range,
+    FoldState, LowerError, Value, as_index, attr_int, attr_str, bind_output, build_elementwise,
+    computed_read, constant_scalar, constant_scalar_value, dtype_or_error, gather_along,
+    gather_index_operand, identity_pattern, lookup, lookup_materialized, optional_input, pad_axis,
+    resolve_constant_array, scalar_broadcast_pattern, slice_axis_range,
 };
 use crate::messages::NodeProto;
 use proxima_numeric::DType;
 use proxima_tensor::op::ConstantLiteral;
-use proxima_tensor::{Extent, NodeId, Op, append};
+use proxima_tensor::{Extent, IndexMap, NodeId, Op, ScalarOp, append, projection};
 
 fn constant_ints(
     node: &NodeProto<'_>,
@@ -587,5 +588,95 @@ pub(super) fn lower_spacetodepth(
         columns_dims,
     )?;
     bind_output(values, node, 0, out.node, out.shape);
+    Ok(())
+}
+
+// the source step for every (step, batch): the first `lens[batch]` steps mirror, the rest read in place
+fn reversed_steps(program: &mut Vec<Op>, lens: (NodeId, DType), steps: u32) -> NodeId {
+    let (lens, step_dtype) = lens;
+    let step = append(
+        program,
+        Op::Iota {
+            dtype: step_dtype,
+            extent: Extent::Static(steps),
+        },
+    );
+    let along_steps = || IndexMap::Affine(projection(2, &[0]));
+    let along_batch = || IndexMap::Affine(projection(2, &[1]));
+    let everywhere = || IndexMap::Affine(identity_pattern(2));
+    let one = constant_scalar(program, 1.0);
+    let last = build_elementwise(
+        program,
+        ScalarOp::Subtract,
+        alloc::vec![
+            (lens, IndexMap::Affine(identity_pattern(1))),
+            (one, IndexMap::Affine(scalar_broadcast_pattern(1))),
+        ],
+    );
+    let within = build_elementwise(
+        program,
+        ScalarOp::Greater,
+        alloc::vec![(lens, along_batch()), (step, along_steps())],
+    );
+    let mirrored = build_elementwise(
+        program,
+        ScalarOp::Subtract,
+        alloc::vec![(last, along_batch()), (step, along_steps())],
+    );
+    let chosen = build_elementwise(
+        program,
+        ScalarOp::Select,
+        alloc::vec![
+            (within, everywhere()),
+            (mirrored, everywhere()),
+            (step, along_steps()),
+        ],
+    );
+    as_index(program, chosen, 2)
+}
+
+fn reverse_axes(
+    node: &NodeProto<'_>,
+    input: &Value,
+    lens: &Value,
+) -> Result<(usize, usize), LowerError> {
+    let rank = input.shape.len();
+    let time = normalized_axis(node, attr_int(node, "time_axis").unwrap_or(0), rank)?;
+    let batch = normalized_axis(node, attr_int(node, "batch_axis").unwrap_or(1), rank)?;
+    if time != batch && lens.shape == [input.shape[batch]] {
+        return Ok((time, batch));
+    }
+    let (shape, lens_shape) = (&input.shape, &lens.shape);
+    let reason = format!(
+        "ReverseSequence time axis {time}, batch axis {batch} and sequence_lens {lens_shape:?} do not fit shape {shape:?}"
+    );
+    Err(reject(node, reason))
+}
+
+/// `ReverseSequence(input, sequence_lens; time_axis = 0, batch_axis = 1)`:
+/// `out[t, b] = input[t < lens[b] ? lens[b] - 1 - t : t, b]`, one
+/// [`computed_read`] along `time_axis` whose index operand is the
+/// `Select(lens[b] > t, lens[b] - 1 - t, t)` plane over (time, batch), built
+/// from [`Op::Iota`] and `sequence_lens` read as indices. The data-dependent
+/// sibling of [`lower_gather_elements`].
+pub(super) fn lower_reversesequence(
+    program: &mut Vec<Op>,
+    values: &mut BTreeMap<String, Value>,
+    node: &NodeProto<'_>,
+) -> Result<(), LowerError> {
+    let input = lookup_materialized(program, values, node, 0)?;
+    let lens = lookup_materialized(program, values, node, 1)?;
+    let (time, batch) = reverse_axes(node, &input, &lens)?;
+    let step_dtype = dtype_or_error(program, input.node, node)?;
+    let index = reversed_steps(program, (lens.node, step_dtype), input.shape[time] as u32);
+    let axes = [time as u16, batch as u16];
+    let read = computed_read(
+        program,
+        input.node,
+        (input.shape.len(), time),
+        index,
+        (&axes, 1),
+    );
+    bind_output(values, node, 0, read, input.shape);
     Ok(())
 }

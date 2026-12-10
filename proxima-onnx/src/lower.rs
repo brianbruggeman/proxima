@@ -817,6 +817,7 @@ pub const SUPPORTED_OPS: &[&str] = &[
     "Pad",
     "DepthToSpace",
     "SpaceToDepth",
+    "ReverseSequence",
     "CumSum",
     "ConstantOfShape",
     "Range",
@@ -945,6 +946,7 @@ fn lower_node(
         "Pad" => movement::lower_pad(program, values, fold, node),
         "DepthToSpace" => movement::lower_depthtospace(program, values, fold, node),
         "SpaceToDepth" => movement::lower_spacetodepth(program, values, fold, node),
+        "ReverseSequence" => movement::lower_reversesequence(program, values, node),
         "CumSum" => generate::lower_cumulative(
             program,
             values,

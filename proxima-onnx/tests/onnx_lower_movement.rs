@@ -449,3 +449,36 @@ fn space_to_depth_inverts_depth_to_space_dcr_over_several_channels() {
     let out = space_case(&[1, 2, 4, 6], &DEPTH_DCR_EXPECTED);
     assert_close!("inverse", out, DEPTH_DATA, vec![1, 8, 2, 3]);
 }
+
+// the node tests' input: a 4 x 4 matrix counting 0..16 row by row
+const SEQUENCE_DATA: [ConstantLiteral; 16] = [
+    0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0, 11.0, 12.0, 13.0, 14.0, 15.0,
+];
+
+fn reverse_case(axes: (i64, i64), lens: &[i64]) -> (Vec<ConstantLiteral>, Vec<u64>) {
+    let attribute = vec![
+        int_attribute("time_axis", axes.0),
+        int_attribute("batch_axis", axes.1),
+    ];
+    let nodes = vec![node("ReverseSequence", &["x", "lens"], &["y"], attribute)];
+    let x = float_tensor("x", &[4, 4], &SEQUENCE_DATA);
+    run(nodes, vec![x, int_tensor("lens", lens)], &["y"]).remove(0)
+}
+
+#[test]
+fn reverse_sequence_batch_major_mirrors_each_rows_prefix() {
+    let out = reverse_case((1, 0), &[1, 2, 3, 4]);
+    let expected = [
+        0.0, 1.0, 2.0, 3.0, 5.0, 4.0, 6.0, 7.0, 10.0, 9.0, 8.0, 11.0, 15.0, 14.0, 13.0, 12.0,
+    ];
+    assert_close!("batch", out, expected, vec![4, 4]);
+}
+
+#[test]
+fn reverse_sequence_time_major_mirrors_each_columns_prefix() {
+    let out = reverse_case((0, 1), &[4, 3, 2, 1]);
+    let expected = [
+        12.0, 9.0, 6.0, 3.0, 8.0, 5.0, 2.0, 7.0, 4.0, 1.0, 10.0, 11.0, 0.0, 13.0, 14.0, 15.0,
+    ];
+    assert_close!("time", out, expected, vec![4, 4]);
+}
