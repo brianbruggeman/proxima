@@ -1631,6 +1631,19 @@ pub(super) fn lower_argmax(
     lower_arg_extreme(program, values, node, maximum)
 }
 
+/// `ArgMin(data; axis = 0, keepdims = 1, select_last_index = 0)`: the
+/// position of the minimum along `axis`, [`lower_argmax`] with
+/// `Reduce(minimum)` from positive infinity as the extreme. A NaN is never
+/// the position, for the same reason.
+pub(super) fn lower_argmin(
+    program: &mut Vec<Op>,
+    values: &mut alloc::collections::BTreeMap<String, Value>,
+    node: &NodeProto<'_>,
+) -> Result<(), LowerError> {
+    let minimum = (ScalarOp::Minimum, ReduceInit::PositiveInfinity);
+    lower_arg_extreme(program, values, node, minimum)
+}
+
 /// The shared `ArgMax` / `ArgMin` lowering: [`extreme_position`] of one axis,
 /// bound through a [`ReducePlan`] whose only reduced axis is `axis`, so
 /// `keepdims` behaves like every `Reduce*`. The index is an exact integer in

@@ -1859,6 +1859,119 @@ fn onnx_lower_extra_argmax_nan_is_never_the_position() {
     assert_close!("ArgMax", actual, [2.0]);
 }
 
+fn argmin(
+    attribute: Vec<AttributeProto<'static>>,
+    shape: &[i64],
+    data: &[ConstantLiteral],
+) -> Result<(Vec<ConstantLiteral>, Vec<u64>), LowerError> {
+    run(
+        vec![node("ArgMin", &["x"], "y", attribute)],
+        vec![float_tensor("x", shape, data)],
+    )
+}
+
+const ARGMIN_TIED_ROWS: [ConstantLiteral; 4] = [2.0, 2.0, 3.0, 10.0];
+
+// node test test_argmin_default_axis_example: axis 0, keepdims 1 on [[2, 1], [3, 10]]
+#[test]
+fn onnx_lower_extra_argmin_node_default_axis_example() {
+    let outcome = argmin(Vec::new(), &[2, 2], &[2.0, 1.0, 3.0, 10.0]).expect("lower ArgMin");
+
+    assert_close!("ArgMin", outcome, [0.0, 0.0], vec![1, 2]);
+}
+
+// node test test_argmin_keepdims_example: axis 1 keeps the reduced axis as size 1
+#[test]
+fn onnx_lower_extra_argmin_node_keepdims_example() {
+    let attribute = vec![int_attribute("axis", 1)];
+    let outcome = argmin(attribute, &[2, 2], &[2.0, 1.0, 3.0, 10.0]).expect("lower ArgMin");
+
+    assert_close!("ArgMin", outcome, [1.0, 0.0], vec![2, 1]);
+}
+
+// node test test_argmin_no_keepdims_example: keepdims = 0 drops the axis
+#[test]
+fn onnx_lower_extra_argmin_node_no_keepdims_example() {
+    let attribute = vec![int_attribute("axis", 1), int_attribute("keepdims", 0)];
+    let outcome = argmin(attribute, &[2, 2], &[2.0, 1.0, 3.0, 10.0]).expect("lower ArgMin");
+
+    assert_close!("ArgMin", outcome, [1.0, 0.0], vec![2]);
+}
+
+// node test test_argmin_negative_axis_keepdims_example: axis = -1 is axis 1 of a rank-2 input
+#[test]
+fn onnx_lower_extra_argmin_node_negative_axis() {
+    let attribute = vec![int_attribute("axis", -1)];
+    let outcome = argmin(attribute, &[2, 2], &[2.0, 1.0, 3.0, 10.0]).expect("lower ArgMin");
+
+    assert_close!("ArgMin", outcome, [1.0, 0.0], vec![2, 1]);
+}
+
+// the row [2, 2] ties at columns 0 and 1: the first is the default
+#[test]
+fn onnx_lower_extra_argmin_ties_pick_the_first_index() {
+    let attribute = vec![int_attribute("axis", 1)];
+    let outcome = argmin(attribute, &[2, 2], &ARGMIN_TIED_ROWS).expect("lower ArgMin");
+
+    assert_close!("ArgMin", outcome, [0.0, 0.0], vec![2, 1]);
+}
+
+// node test test_argmin_keepdims_example_select_last_index: the same ties resolve to the last
+#[test]
+fn onnx_lower_extra_argmin_select_last_index_picks_the_last_tie() {
+    let attribute = vec![
+        int_attribute("axis", 1),
+        int_attribute("select_last_index", 1),
+    ];
+    let outcome = argmin(attribute, &[2, 2], &ARGMIN_TIED_ROWS).expect("lower ArgMin");
+
+    assert_close!("ArgMin", outcome, [1.0, 0.0], vec![2, 1]);
+}
+
+// first and last index differ exactly where the minimum repeats
+#[test]
+fn onnx_lower_extra_argmin_first_and_last_index_differ_on_a_tie() {
+    let data = [4.0, 1.0, 9.0, 1.0];
+    let first = argmin(Vec::new(), &[4], &data).expect("lower ArgMin");
+    let last =
+        argmin(vec![int_attribute("select_last_index", 1)], &[4], &data).expect("lower ArgMin");
+
+    assert_eq!((first.0[0], last.0[0]), (1.0, 3.0));
+}
+
+// rank 3, axis = 1: the middle axis picks per (batch, column)
+#[test]
+fn onnx_lower_extra_argmin_middle_axis_of_rank_three() {
+    let attribute = vec![int_attribute("axis", 1), int_attribute("keepdims", 0)];
+    let input = [1.0, 2.0, 3.0, 4.0, 8.0, 7.0, 6.0, 5.0];
+    let outcome = argmin(attribute, &[2, 2, 2], &input).expect("lower ArgMin");
+
+    assert_close!("ArgMin", outcome, [0.0, 0.0, 1.0, 1.0], vec![2, 2]);
+}
+
+#[test]
+fn onnx_lower_extra_argmin_rejects_an_axis_out_of_range() {
+    let outcome = argmin(vec![int_attribute("axis", 3)], &[2, 2], &ARGMIN_TIED_ROWS);
+
+    assert_rejected(&outcome, "ArgMin", "axis 3");
+}
+
+#[test]
+fn onnx_lower_extra_argmin_rejects_an_empty_axis() {
+    let outcome = argmin(Vec::new(), &[0, 2], &[]);
+
+    assert_rejected(&outcome, "ArgMin", "axis 0 has extent 0");
+}
+
+// a NaN never equals the minimum, so the position is among the non-NaN entries
+#[test]
+fn onnx_lower_extra_argmin_nan_is_never_the_position() {
+    let data = [5.0, ConstantLiteral::NAN, 2.0, 7.0];
+    let (actual, _) = argmin(Vec::new(), &[4], &data).expect("lower ArgMin");
+
+    assert_close!("ArgMin", actual, [2.0]);
+}
+
 macro_rules! single_input {
     ($op_type:expr, $attribute:expr, $shape:expr, $data:expr) => {
         run(
