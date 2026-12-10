@@ -29,7 +29,7 @@ feed `../../onnx_lower_rotary.rs`, which lowers RotaryEmbedding and compares aga
 `output_0`.
 
 The `test_gridsample`, `test_gridsample_reflection_padding`,
-`test_gridsample_nearest_align_corners_1_additional_1` and
+`test_gridsample_nearest_align_corners_1_additional_1`, `test_gridsample_bicubic` and
 `test_gridsample_volumetric_bilinear_align_corners_0` files (`input_0`, `input_1`,
 `output_0`) feed `../../onnx_lower_grid_sample.rs`, which lowers GridSample and compares
 against `output_0`.

@@ -1,4 +1,4 @@
-//! `GridSample` in modes nearest and linear (the 2-D and 3-D forms), built as Resize's form C with
+//! `GridSample` in modes nearest, linear and cubic, over any number of spatial axes, built as Resize's form C with
 //! runtime taps: the grid is a live input, so each spatial axis computes its tap positions and
 //! weights in the program from the grid's own coordinates (unnormalize, the padding transform, the
 //! tap weights), the spatial axes merge into one flat position, and each tap is one
@@ -28,6 +28,7 @@ use crate::messages::NodeProto;
 enum Mode {
     Nearest,
     Linear,
+    Cubic,
 }
 
 #[derive(Clone, Copy)]
@@ -157,6 +158,7 @@ fn settings_of(node: &NodeProto<'_>) -> Result<Settings, LowerError> {
     let mode = match text_attr(node, ("mode", "linear"))? {
         "linear" | "bilinear" => Mode::Linear,
         "nearest" => Mode::Nearest,
+        "cubic" | "bicubic" => Mode::Cubic,
         other => {
             let reason = format!("GridSample mode {other:?} is not lowered");
             return Err(reject(node, reason));
@@ -321,6 +323,39 @@ fn two_tap_weights(chain: &mut Chain<'_>, fraction: NodeId) -> Vec<NodeId> {
     alloc::vec![rest, fraction]
 }
 
+// Horner steps: ((c0 * t + c1) * t + c2) * t + c3, the reference's cubic convolution (alpha = -0.75)
+fn horner(chain: &mut Chain<'_>, at: NodeId, coefficients: [ConstantLiteral; 4]) -> NodeId {
+    let [leading, rest @ ..] = coefficients;
+    let start = chain.binary(ScalarOp::Multiply, (at, leading));
+    let first = chain.binary(ScalarOp::Add, (start, rest[0]));
+    let second = chain.binary(ScalarOp::Multiply, (first, at));
+    let third = chain.binary(ScalarOp::Add, (second, rest[1]));
+    let fourth = chain.binary(ScalarOp::Multiply, (third, at));
+    chain.binary(ScalarOp::Add, (fourth, rest[2]))
+}
+
+// the outer taps, at distance 1 + f and 2 - f from the sample
+fn outer_cubic(chain: &mut Chain<'_>, distance: NodeId) -> NodeId {
+    horner(chain, distance, [-0.75, 3.75, -6.0, 3.0])
+}
+
+// the inner taps, at distance f and 1 - f: ((a + 2) t - (a + 3)) t t + 1
+fn inner_cubic(chain: &mut Chain<'_>, distance: NodeId) -> NodeId {
+    horner(chain, distance, [1.25, -2.25, 0.0, 1.0])
+}
+
+fn four_tap_weights(chain: &mut Chain<'_>, fraction: NodeId) -> Vec<NodeId> {
+    let before = chain.binary(ScalarOp::Add, (fraction, 1.0));
+    let rest = chain.binary(ScalarOp::Subtract, (1.0, fraction));
+    let after = chain.binary(ScalarOp::Subtract, (2.0, fraction));
+    alloc::vec![
+        outer_cubic(chain, before),
+        inner_cubic(chain, fraction),
+        inner_cubic(chain, rest),
+        outer_cubic(chain, after),
+    ]
+}
+
 fn axis_taps(
     chain: &mut Chain<'_>,
     component: NodeId,
@@ -337,10 +372,16 @@ fn axis_taps(
     let moved = coordinate(chain, located, axis, settings.padding);
     let base = chain.unary(ScalarOp::Floor, moved);
     let fraction = chain.binary(ScalarOp::Subtract, (moved, base));
-    let weights = two_tap_weights(chain, fraction);
-    let pairs = [0.0, 1.0].into_iter().zip(weights);
+    let (offsets, weights) = match settings.mode {
+        Mode::Cubic => (
+            alloc::vec![-1.0, 0.0, 1.0, 2.0],
+            four_tap_weights(chain, fraction),
+        ),
+        _ => (alloc::vec![0.0, 1.0], two_tap_weights(chain, fraction)),
+    };
+    let pairs = offsets.into_iter().zip(weights);
     pairs
-        .map(|(offset, weight)| {
+        .map(|(offset, weight): (ConstantLiteral, NodeId)| {
             let position = chain.binary(ScalarOp::Add, (base, offset));
             tap_at(chain, position, style, Some(weight))
         })

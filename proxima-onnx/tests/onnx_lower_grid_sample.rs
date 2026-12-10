@@ -17,6 +17,9 @@ use proxima_tensor::op::ConstantLiteral;
 #[path = "support/compare.rs"]
 mod compare;
 
+// the node-suite bicubic output is printed to four decimals, so it cannot match to the shared 1e-5
+const ROUNDED_OUTPUT_TOLERANCE: ConstantLiteral = 1e-4;
+
 type Fixture = (Vec<i64>, Vec<ConstantLiteral>);
 
 macro_rules! node_values {
@@ -156,6 +159,26 @@ fn two_tap_sampling_reads_eight_taps_over_three_spatial_axes() {
         out,
         case[2].1.clone(),
         dims(&case[2])
+    );
+}
+
+#[test]
+fn four_tap_sampling_weights_each_axis_by_the_cubic_convolution() {
+    let case = node_case!("test_gridsample_bicubic");
+    let attribute = vec![number("align_corners", 0), text("mode", "cubic")];
+    let (values, shape) = run(&case, attribute);
+    assert_eq!(shape, dims(&case[2]), "bicubic output shape");
+    let expected = &case[2].1;
+    let gap = compare::max_abs_difference(&values, expected);
+    assert!(
+        gap <= ROUNDED_OUTPUT_TOLERANCE,
+        "bicubic gap {gap}: {values:?}"
+    );
+    let altered = compare::altered(expected);
+    let altered_gap = compare::max_abs_difference(&values, &altered);
+    assert!(
+        altered_gap > ROUNDED_OUTPUT_TOLERANCE,
+        "the altered control must fail"
     );
 }
 
