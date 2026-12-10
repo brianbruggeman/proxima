@@ -320,6 +320,7 @@ fn run_executor(case: &Case) -> Vec<f32> {
             run_elementwise_dispatch(
                 &case.op,
                 &case.buffers,
+                &[],
                 None,
                 &mut output,
                 UNPLANNED_KERNEL_POLICY,
@@ -347,6 +348,7 @@ fn run_executor_uncoalesced(case: &Case) -> Vec<f32> {
             run_elementwise_dispatch_planned(
                 &case.op,
                 &case.buffers,
+                &[],
                 None,
                 &mut output,
                 UNPLANNED_KERNEL_POLICY,

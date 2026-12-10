@@ -1263,6 +1263,7 @@ pub(super) fn run_prepared_step(
                 let ran = run_node_into_with_round_sink(
                     computed,
                     &buffers,
+                    &exact,
                     Some(&quantized_weights),
                     expert_sources,
                     session.as_ref(),
@@ -2648,6 +2649,7 @@ pub(super) fn evaluate_node_parallel<B: Deref<Target = [f32]> + Sync>(
             run_node_into_with_round_sink(
                 resolved,
                 buffers,
+                &[],
                 None,
                 None,
                 None,

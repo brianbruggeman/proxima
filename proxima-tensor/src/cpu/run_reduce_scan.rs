@@ -2702,6 +2702,7 @@ pub(super) fn run_reduce_planned<B: Deref<Target = [f32]>>(
                     fill_gather_cursors(
                         resolved,
                         buffers,
+                        &[],
                         &full_coordinate,
                         last_output_dim,
                         &mut gather_cursors,
@@ -2877,6 +2878,7 @@ pub(super) fn run_scan<B: Deref<Target = [f32]>>(
         fill_gather_cursors(
             resolved,
             buffers,
+            &[],
             &outer_coordinate,
             Some(innermost_dim),
             &mut gather_cursors,

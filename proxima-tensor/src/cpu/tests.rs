@@ -1046,6 +1046,7 @@ fn assert_fused_epilogue_matches_unfused(case: &EpilogueParity) {
             run_node_into_with_round_sink(
                 op,
                 &run_buffers,
+                &[],
                 None,
                 None,
                 None,
@@ -15465,6 +15466,7 @@ fn round_batched_reduce_matches_k_sequential_reduces() {
     run_node_into_with_round_sink(
         &merged,
         &buffers,
+        &[],
         None,
         None,
         None,

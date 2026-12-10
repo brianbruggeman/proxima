@@ -131,6 +131,7 @@ pub(super) fn run_node_into_with_gdn_state<B: Deref<Target = [f32]> + Sync>(
     run_node_into_with_round_sink(
         resolved,
         buffers,
+        &[],
         quantized_weights,
         expert_sources,
         session,
@@ -156,6 +157,7 @@ pub(super) fn run_node_into_with_gdn_state<B: Deref<Target = [f32]> + Sync>(
 pub(super) fn run_node_into_with_round_sink<B: Deref<Target = [f32]> + Sync>(
     resolved: &BoundOp,
     buffers: &[Option<B>],
+    exact: &[Option<TypedBuffer>],
     quantized_weights: Option<&BTreeMap<NodeId, QuantizedBlock>>,
     expert_sources: Option<&BTreeMap<NodeId, ExpertSource<'_>>>,
     session: Option<&MatmulSession<'_>>,
@@ -219,9 +221,14 @@ pub(super) fn run_node_into_with_round_sink<B: Deref<Target = [f32]> + Sync>(
                         run_embedding_gather_quantized(resolved, buffers, &lookup, block, output)
                     }
                 }
-                None => {
-                    run_elementwise_dispatch(resolved, buffers, session, output, numeric_policy)
-                }
+                None => run_elementwise_dispatch(
+                    resolved,
+                    buffers,
+                    exact,
+                    session,
+                    output,
+                    numeric_policy,
+                ),
             }
         }
         BoundOpKind::Reduce {
@@ -376,6 +383,7 @@ pub(super) fn run_round_batched_reduce<B: Deref<Target = [f32]> + Sync>(
             run_node_into_with_round_sink(
                 &round_bound,
                 buffers,
+                &[],
                 quantized_weights,
                 expert_sources,
                 session,
@@ -391,6 +399,7 @@ pub(super) fn run_round_batched_reduce<B: Deref<Target = [f32]> + Sync>(
             run_node_into_with_round_sink(
                 &round_bound,
                 buffers,
+                &[],
                 quantized_weights,
                 expert_sources,
                 session,
@@ -1839,6 +1848,7 @@ impl<'buffers, B: Deref<Target = [f32]> + Sync + From<Vec<f32>>> Interpreter<'bu
                 run_node_into_with_round_sink(
                     resolved,
                     *buffers,
+                    &[],
                     None,
                     None,
                     None,
@@ -2025,7 +2035,7 @@ pub(super) fn operand_buffers<'a, B: Deref<Target = [f32]>>(
 /// compiling unchanged. [`fill_gather_cursors_typed`] is the only source of
 /// `GatherCursor<'a, i64>`.
 pub(super) struct GatherCursor<'a, E: Element = f32> {
-    pub(super) buffer: &'a [E],
+    pub(super) source: IndexSource<'a, E>,
     pub(super) offset: i64,
     pub(super) stride: i64,
     pub(super) element_stride: i64,
@@ -2034,6 +2044,51 @@ pub(super) struct GatherCursor<'a, E: Element = f32> {
     /// checked to be an arithmetic progression for the previous row of a
     /// block sweep, which this row's cursor re-reads unchanged
     pub(super) progression_checked: bool,
+}
+
+/// Where a [`GatherCursor`] reads its index values from, picked once per
+/// node from the index node's own table entry by [`index_source`]: the word
+/// buffer (read through the cursor's element), or an exact table entry
+/// (a [`TypedBuffer::Int32`] is read at its own width). Composes the word
+/// table of [`buffer_of`] and the exact table of [`slot_words`]/[`slot_typed`].
+pub(super) enum IndexSource<'a, E: Element> {
+    Words(&'a [E]),
+    Exact(&'a TypedBuffer),
+}
+
+impl<E: Element> IndexSource<'_, E> {
+    fn read(&self, position: usize, node: NodeId) -> Result<Option<i64>, TensorError> {
+        match self {
+            Self::Words(words) => Ok(words[position].to_index()),
+            Self::Exact(TypedBuffer::Int32(values)) => Ok(values[position].to_index()),
+            Self::Exact(held) => Err(TensorError::FormatMismatch {
+                node,
+                expected: E::DTYPE,
+                found: held.dtype(),
+            }),
+        }
+    }
+}
+
+/// Picks the index source for `node` from its own table entry: an exact
+/// [`TypedBuffer::Int32`] is read exactly, a word entry through the word
+/// cursor, and any other exact element is `FormatMismatch` (expected: the
+/// word reader's own element, as [`slot_words`] reports it). A node in neither
+/// table is `NotLowerable`, as [`buffer_of`] reports it.
+pub(super) fn index_source<'a, E: Element, B: Deref<Target = [E]>>(
+    words: &'a [Option<B>],
+    exact: &'a [Option<TypedBuffer>],
+    node: NodeId,
+) -> Result<IndexSource<'a, E>, TensorError> {
+    match exact.get(node.0 as usize).and_then(Option::as_ref) {
+        Some(held @ TypedBuffer::Int32(_)) => Ok(IndexSource::Exact(held)),
+        Some(held) => Err(TensorError::FormatMismatch {
+            node,
+            expected: E::DTYPE,
+            found: held.dtype(),
+        }),
+        None => buffer_of(words, node).map(IndexSource::Words),
+    }
 }
 
 impl<E: Element> GatherCursor<'_, E> {
@@ -2054,7 +2109,7 @@ impl<E: Element> GatherCursor<'_, E> {
     }
 
     fn contribution_at(&self, position: i64, node: NodeId) -> Result<i64, TensorError> {
-        let index = self.buffer[position as usize].to_index().ok_or(
+        let index = self.source.read(position as usize, node)?.ok_or(
             TensorError::GatherIndexNotIntegral {
                 node,
                 position: position as u64,
@@ -2149,6 +2204,7 @@ pub(super) fn collapse_gather_row(
 pub(super) fn fill_gather_cursors<'a, B: Deref<Target = [f32]>>(
     resolved: &BoundOp,
     buffers: &'a [Option<B>],
+    exact: &'a [Option<TypedBuffer>],
     coordinate: &[u64],
     stride_dim: Option<u16>,
     cursors: &mut [Option<GatherCursor<'a>>],
@@ -2159,18 +2215,19 @@ pub(super) fn fill_gather_cursors<'a, B: Deref<Target = [f32]>>(
         *slot = gather
             .as_ref()
             .map(|gather_access| -> Result<GatherCursor<'a>, TensorError> {
-                let buffer = buffer_of(buffers, gather_access.indices)?;
+                let index_source = index_source(buffers, exact, gather_access.indices)?;
                 let offset = gather_access.index_layout.offset_of(coordinate);
                 #[cfg(feature = "instrument")]
                 {
-                    if let Some(row_index) =
-                        buffer[offset as usize].to_index().filter(|row| *row >= 0)
+                    if let Some(row_index) = index_source
+                        .read(offset as usize, gather_access.indices)?
+                        .filter(|row| *row >= 0)
                     {
                         instrument::record_gather_row(*source, row_index as u64);
                     }
                 }
                 Ok(GatherCursor {
-                    buffer,
+                    source: index_source,
                     offset,
                     stride: stride_dim.map_or(0, |dim| gather_access.index_layout.stride(dim)),
                     element_stride: gather_access.element_stride,
@@ -2219,7 +2276,7 @@ pub(super) fn fill_gather_cursors_typed<'a>(
                         }
                     }
                     Ok(GatherCursor {
-                        buffer,
+                        source: IndexSource::Words(buffer),
                         offset,
                         stride: stride_dim.map_or(0, |dim| gather_access.index_layout.stride(dim)),
                         element_stride: gather_access.element_stride,
@@ -2889,7 +2946,7 @@ mod collapse_gather_row_tests {
 
     fn cursor(indices: &[f32], stride: i64, element_stride: i64, extent: u64) -> GatherCursor<'_> {
         GatherCursor {
-            buffer: indices,
+            source: IndexSource::Words(indices),
             offset: 0,
             stride,
             element_stride,
@@ -3054,7 +3111,7 @@ mod gather_cursor_element_tests {
 
     fn cursor_over<E: Element>(indices: &[E]) -> GatherCursor<'_, E> {
         GatherCursor {
-            buffer: indices,
+            source: IndexSource::Words(indices),
             offset: 0,
             stride: 1,
             element_stride: ROW_WIDTH,
@@ -3177,5 +3234,113 @@ mod gather_cursor_element_tests {
                 position: 1
             }
         ));
+    }
+}
+
+#[cfg(test)]
+mod exact_index_gather_tests {
+    use super::*;
+    use crate::bind::{BodyStep, ComposedBody, Layout, Lookup, StepArg};
+
+    const TABLE_NODE: NodeId = NodeId(0);
+    const INDEX_NODE: NodeId = NodeId(1);
+    const ROUNDED_AWAY: usize = 16_777_217;
+    const TABLE_ROWS: usize = ROUNDED_AWAY + 1;
+
+    /// a table whose row `n` holds `n % 1000`, so rows 16_777_216 and 16_777_217 read 216 and 217
+    fn row_labelled_table<E: Element>() -> Vec<E> {
+        (0..TABLE_ROWS)
+            .map(|row| E::from_index(row % 1000))
+            .collect()
+    }
+
+    fn element_dtype<E: Element>(_witness: &[E]) -> DType {
+        E::DTYPE
+    }
+
+    /// the output the table's label `label` produces, in the element type of `shape_of`
+    fn labelled<E: Element>(label: usize, shape_of: &[E]) -> Vec<E> {
+        vec![E::from_index(label); shape_of.len()]
+    }
+
+    /// one output element reading `table[indices[0]]`, the index node being `INDEX_NODE`
+    fn gather_one_row(table_dtype: DType) -> BoundOp {
+        let layout = Layout {
+            base: 0,
+            strides: smallvec::smallvec![0],
+        };
+        let lookup = Lookup {
+            indices: INDEX_NODE,
+            index_layout: layout.clone(),
+            element_stride: 1,
+            extent: TABLE_ROWS as u64,
+        };
+        let body = ComposedBody {
+            steps: vec![BodyStep {
+                op: ScalarOp::Identity,
+                args: vec![StepArg::Operand(0)],
+            }],
+        };
+        let operands = vec![(TABLE_NODE, layout, Some(lookup), None)];
+        BoundOp::new(
+            NodeId(2),
+            table_dtype,
+            vec![1],
+            BoundOpKind::Elementwise { body, operands },
+        )
+    }
+
+    #[test]
+    fn an_exact_int32_index_above_the_word_mantissa_reads_its_own_row() {
+        let table = row_labelled_table();
+        let resolved = gather_one_row(element_dtype(&table));
+        let words = vec![Some(table), None];
+        let exact = vec![None, Some(TypedBuffer::Int32(vec![ROUNDED_AWAY as _]))];
+        let mut output = vec![Default::default(); resolved.output_len()];
+
+        run_node_into_with_round_sink(
+            &resolved,
+            &words,
+            &exact,
+            None,
+            None,
+            None,
+            cpu_executes(false),
+            &mut output,
+            None,
+            None,
+            None,
+            UNPLANNED_KERNEL_POLICY,
+        )
+        .expect("an exact Int32 index is a row index");
+
+        assert_eq!(output, labelled(217, &output));
+    }
+
+    #[test]
+    fn a_word_index_at_the_same_value_reads_the_row_it_rounds_to() {
+        let table = row_labelled_table();
+        let resolved = gather_one_row(element_dtype(&table));
+        let words = vec![Some(table), Some(vec![Element::from_index(ROUNDED_AWAY)])];
+        let exact = vec![None, None];
+        let mut output = vec![Default::default(); resolved.output_len()];
+
+        run_node_into_with_round_sink(
+            &resolved,
+            &words,
+            &exact,
+            None,
+            None,
+            None,
+            cpu_executes(false),
+            &mut output,
+            None,
+            None,
+            None,
+            UNPLANNED_KERNEL_POLICY,
+        )
+        .expect("the word index is in range");
+
+        assert_eq!(output, labelled(216, &output));
     }
 }

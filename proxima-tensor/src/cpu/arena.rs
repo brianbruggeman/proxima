@@ -1495,6 +1495,7 @@ pub(super) fn run_resolved_nodes_in_arena(
                 None => run_node_into_with_round_sink(
                     computed,
                     &arena.buffers,
+                    &arena.exact,
                     quantized,
                     None,
                     session.as_ref(),

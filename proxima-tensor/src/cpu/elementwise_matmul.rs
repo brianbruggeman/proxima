@@ -25,6 +25,7 @@ use super::*;
 pub(super) fn run_elementwise_dispatch<B: Deref<Target = [f32]> + Sync>(
     resolved: &BoundOp,
     buffers: &[Option<B>],
+    exact: &[Option<TypedBuffer>],
     session: Option<&MatmulSession<'_>>,
     output: &mut [f32],
     numeric_policy: NumericPolicy,
@@ -37,12 +38,31 @@ pub(super) fn run_elementwise_dispatch<B: Deref<Target = [f32]> + Sync>(
                 && element_count(&resolved.extents) >= PARALLEL_THRESHOLD
                 && outer_positions(&coalesced) < 2 =>
         {
-            run_elementwise_dispatch_planned(resolved, buffers, session, output, numeric_policy)
+            run_elementwise_dispatch_planned(
+                resolved,
+                buffers,
+                exact,
+                session,
+                output,
+                numeric_policy,
+            )
         }
-        Some(coalesced) => {
-            run_elementwise_dispatch_planned(&coalesced, buffers, session, output, numeric_policy)
-        }
-        None => run_elementwise_dispatch_planned(resolved, buffers, session, output, numeric_policy),
+        Some(coalesced) => run_elementwise_dispatch_planned(
+            &coalesced,
+            buffers,
+            exact,
+            session,
+            output,
+            numeric_policy,
+        ),
+        None => run_elementwise_dispatch_planned(
+            resolved,
+            buffers,
+            exact,
+            session,
+            output,
+            numeric_policy,
+        ),
     }
 }
 
@@ -56,21 +76,22 @@ fn outer_positions(resolved: &BoundOp) -> usize {
 pub(super) fn run_elementwise_dispatch_planned<B: Deref<Target = [f32]> + Sync>(
     resolved: &BoundOp,
     buffers: &[Option<B>],
+    exact: &[Option<TypedBuffer>],
     session: Option<&MatmulSession<'_>>,
     output: &mut [f32],
     numeric_policy: NumericPolicy,
 ) -> Result<(), TensorError> {
     let Some(session) = session else {
-        return run_elementwise(resolved, buffers, output, numeric_policy);
+        return run_elementwise(resolved, buffers, exact, output, numeric_policy);
     };
     if element_count(&resolved.extents) < PARALLEL_THRESHOLD {
-        return run_elementwise(resolved, buffers, output, numeric_policy);
+        return run_elementwise(resolved, buffers, exact, output, numeric_policy);
     }
     let workers = matmul_worker_count();
     let (outer_extents, inner_len) = split_innermost(&resolved.extents);
     let outer_len = odometer_len(outer_extents) as usize;
     if workers <= 1 || outer_len < 2 || inner_len == 0 {
-        return run_elementwise(resolved, buffers, output, numeric_policy);
+        return run_elementwise(resolved, buffers, exact, output, numeric_policy);
     }
 
     // `row_chunk_count`'s own `MIN_MACS_PER_CHUNK` floor is tuned to a
@@ -121,12 +142,13 @@ pub(super) fn run_elementwise_dispatch_planned<B: Deref<Target = [f32]> + Sync>(
         outer_start += take;
     }
     if chunk_ranges.len() < 2 {
-        return run_elementwise(resolved, buffers, output, numeric_policy);
+        return run_elementwise(resolved, buffers, exact, output, numeric_policy);
     }
 
     let round = ElementwiseRowRound {
         resolved,
         buffers,
+        exact,
         inner_len,
         chunk_ranges: &chunk_ranges,
         numeric_policy,
@@ -159,6 +181,7 @@ pub(super) fn run_elementwise_dispatch_planned<B: Deref<Target = [f32]> + Sync>(
 pub(super) struct ElementwiseRowRound<'round, B> {
     pub(super) resolved: &'round BoundOp,
     pub(super) buffers: &'round [Option<B>],
+    pub(super) exact: &'round [Option<TypedBuffer>],
     pub(super) inner_len: usize,
     pub(super) chunk_ranges: &'round [(usize, usize, usize)],
     pub(super) numeric_policy: NumericPolicy,
@@ -185,6 +208,7 @@ where
         run_elementwise_range(
             self.resolved,
             self.buffers,
+            self.exact,
             outer_start,
             outer_end,
             chunk_output,
@@ -287,12 +311,21 @@ where
 pub(super) fn run_elementwise<B: Deref<Target = [f32]>>(
     resolved: &BoundOp,
     buffers: &[Option<B>],
+    exact: &[Option<TypedBuffer>],
     output: &mut [f32],
     numeric_policy: NumericPolicy,
 ) -> Result<(), TensorError> {
     let (outer_extents, _) = split_innermost(&resolved.extents);
     let outer_len = odometer_len(outer_extents) as usize;
-    run_elementwise_range(resolved, buffers, 0, outer_len, output, numeric_policy)
+    run_elementwise_range(
+        resolved,
+        buffers,
+        exact,
+        0,
+        outer_len,
+        output,
+        numeric_policy,
+    )
 }
 
 /// [`run_elementwise`]'s whole computation, restricted to
@@ -303,9 +336,10 @@ pub(super) fn run_elementwise<B: Deref<Target = [f32]>>(
 /// only how many of them this call covers; `output` is indexed relative to
 /// `outer_start` (`out_base` below), matching the disjoint sub-slice a
 /// caller like [`ElementwiseRowRound`] hands in.
-pub(super) fn run_elementwise_range<B: Deref<Target = [f32]>>(
+pub(super) fn run_elementwise_range<'a, B: Deref<Target = [f32]>>(
     resolved: &BoundOp,
-    buffers: &[Option<B>],
+    buffers: &'a [Option<B>],
+    exact: &'a [Option<TypedBuffer>],
     outer_start: usize,
     outer_end: usize,
     output: &mut [f32],
@@ -667,6 +701,7 @@ pub(super) fn run_elementwise_range<B: Deref<Target = [f32]>>(
             fill_gather_cursors(
                 resolved,
                 buffers,
+                exact,
                 &outer_coordinate,
                 Some(innermost_dim),
                 &mut gather_cursors,
@@ -1762,7 +1797,14 @@ pub(super) fn run_reduce_scatter<B: Deref<Target = [f32]>>(
     for flat in 0..iteration_total {
         unflatten_into(flat, &resolved.extents, &mut coordinate);
         fill_running_offsets(resolved, &coordinate, &mut running);
-        fill_gather_cursors(resolved, buffers, &coordinate, None, &mut gather_cursors)?;
+        fill_gather_cursors(
+            resolved,
+            buffers,
+            &[],
+            &coordinate,
+            None,
+            &mut gather_cursors,
+        )?;
 
         for (index, data) in raw.iter().enumerate() {
             let mut offset = running[index];
@@ -1774,7 +1816,7 @@ pub(super) fn run_reduce_scatter<B: Deref<Target = [f32]>>(
         let value = eval_body_shape(&shape, &operand_values, &mut step_values);
 
         let mut destination = GatherCursor {
-            buffer: index_buffer,
+            source: IndexSource::Words(index_buffer),
             offset: target.index_layout.offset_of(&coordinate),
             stride: 0,
             element_stride: target.element_stride,
