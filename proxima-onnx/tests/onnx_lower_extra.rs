@@ -2847,3 +2847,14 @@ reduce_spec!(
     [20.0, 2.0, 40.0, 2.0, 60.0, 2.0],
     [60.0]
 );
+
+// node tests test_reduce_min_*: same data as the max node tests, axes = [1] gives the per-slice minima, every axis 1
+reduce_spec!(
+    reduce_min,
+    "ReduceMin",
+    &[
+        5.0, 1.0, 20.0, 2.0, 30.0, 1.0, 40.0, 2.0, 55.0, 1.0, 60.0, 2.0
+    ],
+    [5.0, 1.0, 30.0, 1.0, 55.0, 1.0],
+    [1.0]
+);

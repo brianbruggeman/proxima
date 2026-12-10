@@ -1189,6 +1189,23 @@ pub(super) fn lower_reduce_max(
     )
 }
 
+/// `ReduceMin(data, axes?; keepdims = 1, noop_with_empty_axes = 0)`:
+/// `Reduce(min)` from positive infinity through [`reduce_with`].
+pub(super) fn lower_reduce_min(
+    program: &mut Vec<Op>,
+    values: &mut alloc::collections::BTreeMap<String, Value>,
+    fold: &FoldState,
+    node: &NodeProto<'_>,
+) -> Result<(), LowerError> {
+    reduce_with(
+        program,
+        values,
+        fold,
+        node,
+        (ScalarOp::Minimum, ReduceInit::PositiveInfinity),
+    )
+}
+
 /// `ReduceL1(data, axes?; keepdims = 1, noop_with_empty_axes = 0)`:
 /// `ReduceSum(abs(x))`, `abs` being [`lower_abs`]'s `max(x, -x)` at the
 /// input's rank and the sum the same `Reduce(+)` [`super::lower_reduce`]
