@@ -18638,3 +18638,37 @@ fn acosh_matches_the_node_example_is_zero_at_one_and_nan_below_the_domain() {
         "an altered expectation must not match"
     );
 }
+
+#[test]
+fn atanh_matches_the_node_example_diverges_at_the_edges_and_is_nan_outside() {
+    let infinity = 3.0e38 * 4.0;
+    let values = [-0.5, 0.0, 0.5, 1.0e-6, 1.0, -1.0, 1.5, -2.0, infinity * 0.0];
+    let found = evaluate_unary_body!(ScalarOp::Atanh, values);
+    let expected = [-0.549_306_1, 0.0, 0.549_306_1];
+    assert_eq!(found.len(), 9, "one result per input");
+    for (position, want) in expected.iter().enumerate() {
+        assert!(
+            (found[position] - want).abs() < 1e-6,
+            "atanh at {position}: {} vs {want}",
+            found[position]
+        );
+    }
+    assert!(
+        (found[3] - 1.0e-6).abs() <= 1.0e-6 * 1e-6,
+        "atanh near zero keeps its relative precision: {}",
+        found[3]
+    );
+    assert_eq!(found[4], infinity, "atanh of one is positive infinity");
+    assert_eq!(
+        found[5], -infinity,
+        "atanh of minus one is negative infinity"
+    );
+    assert!(found[6].is_nan(), "above one is NaN");
+    assert!(found[7].is_nan(), "below minus one is NaN");
+    assert!(found[8].is_nan(), "NaN passes through");
+    let altered = expected.map(|value| value + 0.1);
+    assert!(
+        (found[0] - altered[0]).abs() > 1e-3,
+        "an altered expectation must not match"
+    );
+}

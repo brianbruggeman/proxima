@@ -57,6 +57,7 @@ pub(crate) fn scalar_op_expr(op: ScalarOp, args: &[&str]) -> String {
         ScalarOp::Cosh => format!("coshf({})", args[0]),
         ScalarOp::Asinh => format!("asinhf({})", args[0]),
         ScalarOp::Acosh => format!("acoshf({})", args[0]),
+        ScalarOp::Atanh => format!("atanhf({})", args[0]),
         ScalarOp::Greater => format!("(({} > {}) ? 1.0f : 0.0f)", args[0], args[1]),
         ScalarOp::Equal => format!("(({} == {}) ? 1.0f : 0.0f)", args[0], args[1]),
         ScalarOp::Select => format!("(({} != 0.0f) ? {} : {})", args[0], args[1], args[2]),
@@ -105,6 +106,7 @@ pub(crate) fn shuffle_combine(op: ScalarOp, accumulator: &str, shuffled: &str) -
         | ScalarOp::Cosh
         | ScalarOp::Asinh
         | ScalarOp::Acosh
+        | ScalarOp::Atanh
         | ScalarOp::Greater
         | ScalarOp::Equal
         | ScalarOp::Select => None,

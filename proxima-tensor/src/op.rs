@@ -123,6 +123,8 @@ pub enum ScalarOp {
     Asinh,
     /// Inverse hyperbolic cosine of the operand; a native scalar primitive every dialect spells directly.
     Acosh,
+    /// Inverse hyperbolic tangent of the operand; a native scalar primitive every dialect spells directly.
+    Atanh,
     /// `lhs > rhs`, encoded as `1` where true and `0` where false in the
     /// output dtype, so a comparison is a number a body can multiply or select on.
     Greater,
@@ -161,7 +163,8 @@ impl ScalarOp {
             | Self::Sinh
             | Self::Cosh
             | Self::Asinh
-            | Self::Acosh => 1,
+            | Self::Acosh
+            | Self::Atanh => 1,
             Self::Add
             | Self::Subtract
             | Self::Multiply
