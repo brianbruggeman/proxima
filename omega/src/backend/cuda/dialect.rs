@@ -50,6 +50,7 @@ pub(crate) fn scalar_op_expr(op: ScalarOp, args: &[&str]) -> String {
         ScalarOp::Sin => format!("sinf({})", args[0]),
         ScalarOp::Cos => format!("cosf({})", args[0]),
         ScalarOp::Tan => format!("tanf({})", args[0]),
+        ScalarOp::Asin => format!("asinf({})", args[0]),
         ScalarOp::Greater => format!("(({} > {}) ? 1.0f : 0.0f)", args[0], args[1]),
         ScalarOp::Equal => format!("(({} == {}) ? 1.0f : 0.0f)", args[0], args[1]),
         ScalarOp::Select => format!("(({} != 0.0f) ? {} : {})", args[0], args[1], args[2]),
@@ -91,6 +92,7 @@ pub(crate) fn shuffle_combine(op: ScalarOp, accumulator: &str, shuffled: &str) -
         | ScalarOp::Sin
         | ScalarOp::Cos
         | ScalarOp::Tan
+        | ScalarOp::Asin
         | ScalarOp::Greater
         | ScalarOp::Equal
         | ScalarOp::Select => None,

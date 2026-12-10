@@ -165,7 +165,8 @@ macro_rules! impl_element_signed_integer {
                     | ScalarOp::Trunc
                     | ScalarOp::Sin
                     | ScalarOp::Cos
-                    | ScalarOp::Tan => {
+                    | ScalarOp::Tan
+                    | ScalarOp::Asin => {
                         return Err(TensorError::UnsupportedScalarOp {
                             node,
                             op,
@@ -266,7 +267,8 @@ macro_rules! impl_element_unsigned_integer {
                     | ScalarOp::Trunc
                     | ScalarOp::Sin
                     | ScalarOp::Cos
-                    | ScalarOp::Tan => {
+                    | ScalarOp::Tan
+                    | ScalarOp::Asin => {
                         return Err(TensorError::UnsupportedScalarOp {
                             node,
                             op,
@@ -433,6 +435,7 @@ impl Element for f64 {
             ScalarOp::Sin => args[0].sin(),
             ScalarOp::Cos => args[0].cos(),
             ScalarOp::Tan => args[0].tan(),
+            ScalarOp::Asin => args[0].asin(),
             ScalarOp::Greater => f64::from(u8::from(args[0] > args[1])),
             ScalarOp::Equal => f64::from(u8::from(exactly_equal(args[0], args[1]))),
             ScalarOp::Select => {

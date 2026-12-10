@@ -689,6 +689,22 @@ fn differentiate_elementwise(
                 (slope, full),
             ))]
         }
+        ScalarOp::Asin => {
+            let slope = reciprocal_root_of_one_minus_square(
+                program,
+                dtype,
+                operands[0].clone(),
+                &full,
+                broadcast,
+            );
+            vec![Some(expr::binary(
+                program,
+                dtype,
+                ScalarOp::Multiply,
+                (gradient, full.clone()),
+                (slope, full),
+            ))]
+        }
         ScalarOp::Greater
         | ScalarOp::Equal
         | ScalarOp::Floor
@@ -766,6 +782,38 @@ fn is_unwanted_input(
 /// that produced the result; ties favor the first operand (`a`) for both —
 /// see this module's own doc for the convention.
 #[allow(clippy::too_many_arguments)]
+fn reciprocal_root_of_one_minus_square(
+    program: &mut Vec<Op>,
+    dtype: DType,
+    operand: (NodeId, IndexMap),
+    full: &IndexMap,
+    broadcast: IndexMap,
+) -> NodeId {
+    let (x, map_x) = operand;
+    let squared = expr::binary(
+        program,
+        dtype,
+        ScalarOp::Multiply,
+        (x, map_x.clone()),
+        (x, map_x),
+    );
+    let one = expr::constant(program, dtype, 1.0);
+    let remainder = expr::binary(
+        program,
+        dtype,
+        ScalarOp::Subtract,
+        (one, broadcast),
+        (squared, full.clone()),
+    );
+    let root = expr::unary(
+        program,
+        dtype,
+        ScalarOp::SquareRoot,
+        (remainder, full.clone()),
+    );
+    expr::unary(program, dtype, ScalarOp::Reciprocal, (root, full.clone()))
+}
+
 fn maximum_minimum_grads(
     program: &mut Vec<Op>,
     dtype: DType,

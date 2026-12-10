@@ -18166,3 +18166,29 @@ fn tan_matches_the_node_example_values_and_the_domain_edges() {
         "an altered expectation must not match"
     );
 }
+
+#[test]
+fn asin_inverts_sin_on_the_principal_range_and_is_nan_outside_the_domain() {
+    let infinity = 3.0e38 * 4.0;
+    let values = [-1.0, -0.5, 0.0, 0.5, 1.0, 2.0, -2.0, infinity * 0.0];
+    let found = evaluate_unary_body!(ScalarOp::Asin, values);
+    assert_eq!(found.len(), 8, "one result per input");
+    for (position, input) in values.iter().take(5).enumerate() {
+        assert!(
+            (found[position].sin() - input).abs() < 1e-6,
+            "sin(asin(x)) returns x at {position}: {} vs {input}",
+            found[position].sin()
+        );
+        assert!(
+            found[position].cos() > -1e-6,
+            "asin lands in the principal range at {position}"
+        );
+    }
+    assert!(found[5].is_nan(), "asin above one is NaN");
+    assert!(found[6].is_nan(), "asin below negative one is NaN");
+    assert!(found[7].is_nan(), "NaN passes through");
+    assert!(
+        (found[1].sin() - (values[1] + 0.1)).abs() > 1e-3,
+        "an altered expectation must not match"
+    );
+}

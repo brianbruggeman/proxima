@@ -65,6 +65,7 @@ mlProgram {
       operations { type: "sin" inputs { key: "x" value { arguments { name: "a" } } } outputs { name: "v_sin" type { tensorType { dataType: FLOAT32 rank: 2 dimensions { constant { size: 2 } } dimensions { constant { size: 4 } } } } } }
       operations { type: "cos" inputs { key: "x" value { arguments { name: "a" } } } outputs { name: "v_cos" type { tensorType { dataType: FLOAT32 rank: 2 dimensions { constant { size: 2 } } dimensions { constant { size: 4 } } } } } }
       operations { type: "tan" inputs { key: "x" value { arguments { name: "a" } } } outputs { name: "v_tan" type { tensorType { dataType: FLOAT32 rank: 2 dimensions { constant { size: 2 } } dimensions { constant { size: 4 } } } } } }
+      operations { type: "asin" inputs { key: "x" value { arguments { name: "a" } } } outputs { name: "v_asin" type { tensorType { dataType: FLOAT32 rank: 2 dimensions { constant { size: 2 } } dimensions { constant { size: 4 } } } } } }
     } }
   } }
 }

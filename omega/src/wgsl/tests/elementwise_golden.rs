@@ -256,3 +256,14 @@ fn a_tan_elementwise_kernel_text_spells_the_dialect_intrinsic() {
         "the control token must not appear"
     );
 }
+
+#[test]
+fn an_asin_elementwise_kernel_text_spells_the_dialect_intrinsic() {
+    let bound = elementwise_golden_program(vec![4], ScalarOp::Asin, vec![vec![0]]);
+    let kernel = emit_wgsl(&bound, WgslCaps::default()).expect("asin emits");
+    assert!(kernel.source.contains("asin("), "the kernel names asin");
+    assert!(
+        !kernel.source.contains("acos("),
+        "the control token must not appear"
+    );
+}
