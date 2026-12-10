@@ -257,3 +257,124 @@ fn gather_elements_negative_indices_count_from_the_end() {
     let expected = [7.0, 5.0, 3.0, 4.0, 2.0, 3.0];
     assert_close!("gather_elements", out[0].clone(), expected, vec![2, 3]);
 }
+
+fn str_attribute<'a>(name: &'a str, value: &'a [u8]) -> AttributeProto<'a> {
+    AttributeProto {
+        name,
+        s: value,
+        ..AttributeProto::default()
+    }
+}
+
+const REFLECT_DATA: [ConstantLiteral; 60] = [
+    0.0, 0.0, 0.0, -1.0, 0.0, 0.0, -1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, -1.0, 0.0, 0.0, 0.0, 0.0,
+    0.0, 0.0, -1.0, 0.0, 0.0, -1.0, 1.0, 1.0, 1.0, 0.0, -1.0, 1.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0,
+    0.0, 1.0, 0.0, 0.0, 1.0, -1.0, -1.0, 0.0, -1.0, 1.0, 0.0, 0.0, 1.0, 1.0, 1.0, 0.0, 0.0, 1.0,
+    0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+];
+const REFLECT_EXPECTED: [ConstantLiteral; 126] = [
+    -1.0, 0.0, -1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, -1.0, 0.0, -1.0, -1.0, 0.0, -1.0, 0.0,
+    0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, -1.0, 0.0, -1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+    0.0, 0.0, 1.0, -1.0, 0.0, -1.0, 1.0, 1.0, 1.0, 0.0, -1.0, 1.0, -1.0, 0.0, -1.0, 0.0, 0.0, -1.0,
+    1.0, -1.0, 1.0, 1.0, 1.0, 0.0, -1.0, 1.0, -1.0, 1.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+    0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 1.0, 1.0,
+    -1.0, 1.0, -1.0, -1.0, 0.0, -1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 1.0, 1.0, 0.0, 1.0, 0.0, 0.0,
+    1.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 1.0,
+];
+const EDGE_DATA: [ConstantLiteral; 60] = [
+    1.0, 0.0, 0.0, 2.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0,
+    0.0, -2.0, 0.0, 0.0, 0.0, 2.0, -1.0, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0, 0.0, -1.0, 0.0, 0.0, 1.0,
+    1.0, 0.0, 0.0, -1.0, -1.0, -1.0, 1.0, 0.0, 0.0, -1.0, 0.0, -1.0, 0.0, 0.0, 0.0, 0.0, -1.0, 0.0,
+    0.0, 0.0, 0.0, 0.0, 0.0,
+];
+const EDGE_EXPECTED: [ConstantLiteral; 126] = [
+    1.0, 1.0, 0.0, 0.0, 2.0, 1.0, 1.0, 1.0, 1.0, 0.0, 0.0, 2.0, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+    0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0,
+    0.0, 0.0, 0.0, 0.0, -2.0, -2.0, 0.0, 0.0, 0.0, 2.0, 2.0, -2.0, -2.0, 0.0, 0.0, 0.0, 2.0, 2.0,
+    -1.0, -1.0, 0.0, 0.0, 1.0, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0, -1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0,
+    0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0, 0.0, -1.0, -1.0, -1.0, -1.0, 1.0, 0.0, 0.0, -1.0,
+    -1.0, -1.0, -1.0, 1.0, 0.0, 0.0, 0.0, 0.0, -1.0, 0.0, -1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, -1.0,
+    0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+];
+const WRAP_DATA: [ConstantLiteral; 60] = [
+    0.0, -1.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+    -1.0, -1.0, 0.0, 0.0, 0.0, 2.0, 0.0, 0.0, 1.0, -1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0,
+    -1.0, -1.0, 0.0, 0.0, 1.0, 0.0, 0.0, -1.0, 0.0, -1.0, -1.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, -1.0,
+    0.0, 0.0, 0.0, 0.0, 0.0,
+];
+const WRAP_EXPECTED: [ConstantLiteral; 126] = [
+    -1.0, 0.0, 0.0, 0.0, 0.0, -1.0, 0.0, 0.0, 0.0, -1.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0,
+    0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, -1.0, 0.0, 0.0, 0.0, 0.0, -1.0, 0.0, 0.0,
+    0.0, -1.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, -1.0, -1.0, 0.0, 0.0, 2.0, -1.0, 0.0, 0.0, 0.0,
+    2.0, -1.0, 0.0, 0.0, 0.0, 1.0, -1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+    1.0, -1.0, -1.0, 0.0, 0.0, 2.0, -1.0, 0.0, 0.0, 0.0, 2.0, -1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+    0.0, -1.0, 0.0, 1.0, 0.0, 0.0, -1.0, 0.0, 0.0, 0.0, -1.0, -1.0, 1.0, 0.0, 0.0, -1.0, 0.0, 0.0,
+    0.0, 0.0, -1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, -1.0, 0.0, 1.0, 0.0, 0.0, -1.0, 0.0,
+];
+
+// the node tests' shape: [1, 3, 4, 5] padded by one on each side of the two trailing axes
+fn pad_mode_case(mode: &[u8], data: &[ConstantLiteral]) -> (Vec<ConstantLiteral>, Vec<u64>) {
+    let attribute = vec![str_attribute("mode", mode)];
+    let nodes = vec![node("Pad", &["x", "pads"], &["y"], attribute)];
+    let pads = int_tensor("pads", &[0, 0, 1, 1, 0, 0, 1, 1]);
+    run(
+        nodes,
+        vec![float_tensor("x", &[1, 3, 4, 5], data), pads],
+        &["y"],
+    )
+    .remove(0)
+}
+
+#[test]
+fn pad_reflect_mode_matches_the_node_test() {
+    let out = pad_mode_case(b"reflect", &REFLECT_DATA);
+    assert_close!("reflect", out, REFLECT_EXPECTED, vec![1, 3, 6, 7]);
+}
+
+#[test]
+fn pad_edge_mode_matches_the_node_test() {
+    let out = pad_mode_case(b"edge", &EDGE_DATA);
+    assert_close!("edge", out, EDGE_EXPECTED, vec![1, 3, 6, 7]);
+}
+
+#[test]
+fn pad_wrap_mode_matches_the_node_test() {
+    let out = pad_mode_case(b"wrap", &WRAP_DATA);
+    assert_close!("wrap", out, WRAP_EXPECTED, vec![1, 3, 6, 7]);
+}
+
+#[test]
+fn pad_constant_with_axes_pads_only_the_named_axes() {
+    let inputs = ["x", "pads", "fill", "axes"];
+    let nodes = vec![node("Pad", &inputs, &["y"], Vec::new())];
+    let initializer = vec![
+        float_tensor("x", &[2, 2], &[1.0, 2.0, 3.0, 4.0]),
+        int_tensor("pads", &[1, 2]),
+        float_tensor("fill", &[], &[9.0]),
+        int_tensor("axes", &[1]),
+    ];
+    let out = run(nodes, initializer, &["y"]).remove(0);
+    let expected = [9.0, 1.0, 2.0, 9.0, 9.0, 9.0, 3.0, 4.0, 9.0, 9.0];
+    assert_close!("pad_constant", out, expected, vec![2, 5]);
+}
+
+#[test]
+fn pad_negative_pads_crop_the_axis() {
+    let nodes = vec![node("Pad", &["x", "pads"], &["y"], Vec::new())];
+    let x = float_tensor("x", &[5], &[1.0, 2.0, 3.0, 4.0, 5.0]);
+    let out = run(nodes, vec![x, int_tensor("pads", &[-1, -2])], &["y"]).remove(0);
+    assert_close!("pad_crop", out, [2.0, 3.0], vec![2]);
+}
+
+#[test]
+fn pad_negative_begin_with_positive_end_crops_then_pads() {
+    let nodes = vec![node("Pad", &["x", "pads"], &["y"], Vec::new())];
+    let x = float_tensor("x", &[4], &[1.0, 2.0, 3.0, 4.0]);
+    let out = run(nodes, vec![x, int_tensor("pads", &[-1, 2])], &["y"]).remove(0);
+    assert_close!(
+        "pad_crop_then_grow",
+        out,
+        [2.0, 3.0, 4.0, 0.0, 0.0],
+        vec![5]
+    );
+}

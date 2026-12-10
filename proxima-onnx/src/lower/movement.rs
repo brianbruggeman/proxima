@@ -11,9 +11,9 @@ use alloc::vec::Vec;
 
 use super::extra::{normalized_axis, reject};
 use super::{
-    FoldState, LowerError, Value, as_index, attr_int, bind_output, computed_read, dtype_or_error,
-    gather_along, gather_index_operand, lookup, lookup_materialized, optional_input,
-    resolve_constant_array, slice_axis_range,
+    FoldState, LowerError, Value, as_index, attr_int, attr_str, bind_output, computed_read,
+    constant_scalar_value, dtype_or_error, gather_along, gather_index_operand, lookup,
+    lookup_materialized, optional_input, pad_axis, resolve_constant_array, slice_axis_range,
 };
 use crate::messages::NodeProto;
 use proxima_numeric::DType;
@@ -225,5 +225,164 @@ pub(super) fn lower_gather_elements(
     let every_axis: Vec<u16> = (0..rank as u16).collect();
     let read = computed_read(program, data.node, (rank, axis), index, (&every_axis, 1));
     bind_output(values, node, 0, read, indices.shape);
+    Ok(())
+}
+
+// a padded axis with its (begin, end) pads
+type AxisPads = (usize, (i64, i64));
+
+#[derive(Clone, Copy, PartialEq)]
+enum PadMode {
+    Constant,
+    Reflect,
+    Edge,
+    Wrap,
+}
+
+fn pad_mode(node: &NodeProto<'_>) -> Result<PadMode, LowerError> {
+    match attr_str(node, "mode").unwrap_or(b"constant") {
+        b"constant" => Ok(PadMode::Constant),
+        b"reflect" => Ok(PadMode::Reflect),
+        b"edge" => Ok(PadMode::Edge),
+        b"wrap" => Ok(PadMode::Wrap),
+        other => {
+            let mode = String::from_utf8_lossy(other);
+            let reason = format!("Pad mode {mode:?} is not constant, reflect, edge or wrap");
+            Err(reject(node, reason))
+        }
+    }
+}
+
+// where the padded position `offset` (relative to the first source element) reads from, for a non-constant mode
+fn source_position(mode: PadMode, offset: i64, extent: i64) -> u32 {
+    let period = 2 * (extent - 1);
+    let source = match mode {
+        PadMode::Constant | PadMode::Edge => offset.clamp(0, extent - 1),
+        PadMode::Wrap => offset.rem_euclid(extent),
+        PadMode::Reflect if period == 0 => 0,
+        PadMode::Reflect => {
+            let folded = offset.rem_euclid(period);
+            folded.min(period - folded)
+        }
+    };
+    source as u32
+}
+
+fn crop_to_nothing(node: &NodeProto<'_>, axis: usize, extent: u64) -> LowerError {
+    reject(
+        node,
+        format!("Pad crops axis {axis} of extent {extent} to nothing"),
+    )
+}
+
+// a negative pad crops the axis before any positive pad is applied
+fn crop_axis(
+    program: &mut Vec<Op>,
+    node: &NodeProto<'_>,
+    (value, axis): (Value, usize),
+    pair: (i64, i64),
+) -> Result<Value, LowerError> {
+    let (head, tail) = ((-pair.0).max(0) as u64, (-pair.1).max(0) as u64);
+    let extent = value.shape[axis];
+    match head + tail {
+        0 => Ok(value),
+        cut if cut >= extent => Err(crop_to_nothing(node, axis, extent)),
+        cut => Ok(slice_axis_range(program, &value, axis, head, extent - cut)),
+    }
+}
+
+fn gather_pad_axis(
+    program: &mut Vec<Op>,
+    fold: &mut FoldState,
+    node: &NodeProto<'_>,
+    (value, axis): (&Value, usize),
+    (mode, grow): (PadMode, (u64, u64)),
+) -> Result<Value, LowerError> {
+    let extent = value.shape[axis] as i64;
+    let source = |at: i64| source_position(mode, at - grow.0 as i64, extent);
+    let positions: Vec<u32> = (0..extent + (grow.0 + grow.1) as i64).map(source).collect();
+    gather_positions(program, fold, node, (value, axis, "pad"), &positions)
+}
+
+fn pad_axes(node: &NodeProto<'_>, fold: &FoldState, rank: usize) -> Result<Vec<usize>, LowerError> {
+    if optional_input(node, 3).is_none() {
+        return Ok((0..rank).collect());
+    }
+    let axes = constant_ints(node, fold, 3, "Pad axes")?;
+    axes.iter()
+        .map(|&axis| normalized_axis(node, axis, rank))
+        .collect()
+}
+
+fn pad_pairs(
+    node: &NodeProto<'_>,
+    fold: &FoldState,
+    shape: &[u64],
+) -> Result<Vec<AxisPads>, LowerError> {
+    let pads = constant_ints(node, fold, 1, "Pad pads")?;
+    let axes = pad_axes(node, fold, shape.len())?;
+    if pads.len() != 2 * axes.len() || shape.contains(&0) {
+        let reason = format!("Pad pads {pads:?} do not fit axes {axes:?} of shape {shape:?}");
+        return Err(reject(node, reason));
+    }
+    let pair = |(slot, &axis): (usize, &usize)| (axis, (pads[slot], pads[axes.len() + slot]));
+    Ok(axes.iter().enumerate().map(pair).collect())
+}
+
+fn pad_fill(node: &NodeProto<'_>, fold: &FoldState) -> Result<ConstantLiteral, LowerError> {
+    let Some(name) = optional_input(node, 2) else {
+        return Ok(0.0);
+    };
+    constant_scalar_value(name, &fold.initializer_data, &fold.constant_values).ok_or_else(|| {
+        reject(
+            node,
+            "Pad constant_value must be a lower-time constant".into(),
+        )
+    })
+}
+
+fn constant_pad(
+    program: &mut Vec<Op>,
+    fold: &FoldState,
+    node: &NodeProto<'_>,
+    (value, axis): (&Value, usize),
+    grow: (u64, u64),
+) -> Result<Value, LowerError> {
+    let fill = pad_fill(node, fold)?;
+    Ok(pad_axis(program, value, axis, grow.0, grow.1, fill))
+}
+
+fn pad_one(
+    program: &mut Vec<Op>,
+    fold: &mut FoldState,
+    node: &NodeProto<'_>,
+    (value, axis, mode): (Value, usize, PadMode),
+    pair: (i64, i64),
+) -> Result<Value, LowerError> {
+    let cropped = crop_axis(program, node, (value, axis), pair)?;
+    let grow = (pair.0.max(0) as u64, pair.1.max(0) as u64);
+    match mode {
+        _ if grow == (0, 0) => Ok(cropped),
+        PadMode::Constant => constant_pad(program, fold, node, (&cropped, axis), grow),
+        _ => gather_pad_axis(program, fold, node, (&cropped, axis), (mode, grow)),
+    }
+}
+
+/// `Pad(data, pads, constant_value?, axes?; mode = "constant")`: per padded
+/// axis, a negative pad first crops with [`slice_axis_range`]; a positive
+/// constant pad is [`pad_axis`]; reflect, edge and wrap read the source
+/// through [`gather_along`] over an [`index_leaf`] of source positions.
+pub(super) fn lower_pad(
+    program: &mut Vec<Op>,
+    values: &mut BTreeMap<String, Value>,
+    fold: &mut FoldState,
+    node: &NodeProto<'_>,
+) -> Result<(), LowerError> {
+    let mut padded = lookup(values, node, 0)?.clone();
+    let mode = pad_mode(node)?;
+    for (axis, pair) in pad_pairs(node, fold, &padded.shape)? {
+        padded = pad_one(program, fold, node, (padded, axis, mode), pair)?;
+    }
+    bind_output(values, node, 0, padded.node, padded.shape);
     Ok(())
 }
