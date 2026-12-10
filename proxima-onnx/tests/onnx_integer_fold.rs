@@ -32,11 +32,20 @@ fn fold_of(
     op_type: &'static str,
     operands: [(&'static str, &[i64]); 2],
 ) -> Result<Vec<ConstantLiteral>, Box<dyn Error>> {
+    fold_of_attributed(op_type, operands, vec![])
+}
+
+fn fold_of_attributed(
+    op_type: &'static str,
+    operands: [(&'static str, &[i64]); 2],
+    attribute: Vec<AttributeProto<'static>>,
+) -> Result<Vec<ConstantLiteral>, Box<dyn Error>> {
     let node = NodeProto {
         input: vec![operands[0].0, operands[1].0],
         output: vec!["y"],
         op_type,
         name: op_type,
+        attribute,
         ..NodeProto::default()
     };
     let graph = GraphProto {
@@ -110,6 +119,65 @@ fn div_truncates_toward_zero_for_negative_operands() -> TestResult {
 #[test]
 fn div_by_zero_is_a_lowering_error_not_a_fold() {
     let error = fold_of("Div", [("amount", &[4]), ("zero", &[0])]);
+
+    assert!(error.is_err(), "a zero divisor has no integer result");
+}
+
+fn fmod_attribute(value: i64) -> AttributeProto<'static> {
+    AttributeProto {
+        name: "fmod",
+        i: value,
+        ..AttributeProto::default()
+    }
+}
+
+#[test]
+fn mod_fmod_zero_takes_the_divisors_sign() -> TestResult {
+    let folded = fold_of_attributed(
+        "Mod",
+        [
+            ("x", &[-4, 7, 5, 4, -7, 8]),
+            ("divisor", &[2, -3, 8, -2, 3, 5]),
+        ],
+        vec![fmod_attribute(0)],
+    )?;
+
+    assert_eq!(folded, [0.0, -2.0, 5.0, 0.0, 2.0, 3.0]);
+    assert_ne!(
+        folded,
+        [0.0, 1.0, 5.0, 0.0, -1.0, 3.0],
+        "control: fmod=1 would take the dividend's sign"
+    );
+    Ok(())
+}
+
+#[test]
+fn mod_fmod_one_takes_the_dividends_sign() -> TestResult {
+    let folded = fold_of_attributed(
+        "Mod",
+        [
+            ("x", &[-4, 7, 5, 4, -7, 8]),
+            ("divisor", &[2, -3, 8, -2, 3, 5]),
+        ],
+        vec![fmod_attribute(1)],
+    )?;
+
+    assert_eq!(folded, [0.0, 1.0, 5.0, 0.0, -1.0, 3.0]);
+    assert_ne!(
+        folded,
+        [0.0, -2.0, 5.0, 0.0, 2.0, 3.0],
+        "control: fmod=0 would take the divisor's sign"
+    );
+    Ok(())
+}
+
+#[test]
+fn mod_by_zero_is_a_lowering_error_not_a_fold() {
+    let error = fold_of_attributed(
+        "Mod",
+        [("amount", &[4]), ("zero", &[0])],
+        vec![fmod_attribute(0)],
+    );
 
     assert!(error.is_err(), "a zero divisor has no integer result");
 }

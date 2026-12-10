@@ -15,7 +15,7 @@ use proxima_numeric::DType;
 use proxima_tensor::op::ConstantLiteral;
 
 use super::extra::reject;
-use super::{FoldState, LowerError, folded_array};
+use super::{FoldState, LowerError, attr_int, folded_array};
 use crate::messages::NodeProto;
 
 type Elements = Vec<ConstantLiteral>;
@@ -23,19 +23,35 @@ type Elements = Vec<ConstantLiteral>;
 // None is a division by zero, which has no integer result
 type Combine = fn(i64, i64) -> Option<i64>;
 
-fn combine_for(op_type: &str) -> Option<Combine> {
-    match op_type {
+fn combine_for(node: &NodeProto<'_>) -> Option<Combine> {
+    match node.op_type {
         "Add" => Some(|lhs, rhs| Some(lhs.wrapping_add(rhs))),
         "Sub" => Some(|lhs, rhs| Some(lhs.wrapping_sub(rhs))),
         "Div" => Some(i64::checked_div),
         "Max" => Some(|lhs, rhs| Some(lhs.max(rhs))),
+        "Mod" => Some(match attr_int(node, "fmod") {
+            Some(1) => i64::checked_rem,
+            _ => remainder_of_divisor_sign,
+        }),
         _ => None,
     }
 }
 
 /// Whether [`fold_integer_elementwise`] has a fold for `op_type`.
 pub(super) fn folds(op_type: &str) -> bool {
-    combine_for(op_type).is_some()
+    matches!(op_type, "Add" | "Sub" | "Div" | "Max" | "Mod")
+}
+
+// fmod=0 carries the divisor's sign, like Python's `%`, not rem_euclid's
+// non-negative result when the divisor is negative
+fn remainder_of_divisor_sign(dividend: i64, divisor: i64) -> Option<i64> {
+    let remainder = dividend.checked_rem(divisor)?;
+    let aligned = remainder == 0 || (remainder < 0) == (divisor < 0);
+    Some(if aligned {
+        remainder
+    } else {
+        remainder + divisor
+    })
 }
 
 /// Folds `node` when its op has an integer fold and every operand is a
@@ -45,7 +61,7 @@ pub(super) fn fold_integer_elementwise(
     fold: &mut FoldState,
     node: &NodeProto<'_>,
 ) -> Result<bool, LowerError> {
-    let Some(combine) = combine_for(node.op_type) else {
+    let Some(combine) = combine_for(node) else {
         return Ok(false);
     };
     let Some((dtype, arrays)) = integer_operands(fold, node) else {

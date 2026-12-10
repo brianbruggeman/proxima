@@ -2955,19 +2955,19 @@ fn onnx_lower_extra_mod_float_with_fmod_one_does_not_name_the_attribute() {
     assert!(outcome.is_ok(), "{outcome:?}");
 }
 
-// node tests test_mod_int64_fmod, test_mod_mixed_sign_int*: integer Mod waits for PROXIMAONNX-5
+// node tests test_mod_int64_fmod, test_mod_mixed_sign_int*: integer Mod over
+// lower-time constants folds at lower time (PROXIMAONNX-141); live integer Mod
+// still waits for PROXIMAONNX-5's integer storage
 #[test]
-fn onnx_lower_extra_mod_integer_names_proximaonnx_5() {
-    let outcome = mod_outcome!(
+fn onnx_lower_extra_mod_integer_constants_fold_at_lower_time() {
+    let (actual, _) = mod_outcome!(
         Vec::new(),
         int64_tensor("x", &[5, -5]),
         int64_tensor("z", &[3, 3]),
-    );
+    )
+    .expect("integer Mod over constants folds at lower time");
 
-    assert!(
-        matches!(&outcome, Err(LowerError::UnsupportedShape { reason, .. }) if reason.contains("PROXIMAONNX-5")),
-        "{outcome:?}"
-    );
+    assert_close!("Mod", actual, [2.0, 1.0]);
 }
 
 // node test test_sin_example: x = [-1, 0, 1] -> [-0.84147096, 0, 0.84147096]
