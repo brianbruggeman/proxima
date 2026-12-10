@@ -147,6 +147,34 @@ fn gather_positions(
     Ok(gather_along(program, value, axis, index, length as u64))
 }
 
+// like gather_positions, but the index leaf has several dims read at `axes`: the last dim is the new extent of `axis`
+fn read_positions(
+    program: &mut Vec<Op>,
+    fold: &mut FoldState,
+    node: &NodeProto<'_>,
+    (value, axis, tag): (&Value, usize, &str),
+    (axes, dims, positions): (&[u16], &[u32], &[u32]),
+) -> Result<Value, LowerError> {
+    let name = leaf_name(node, &format!("{tag}{axis}"));
+    let dtype = dtype_or_error(program, value.node, node)?;
+    let index = index_leaf(program, fold, dtype, (name, dims), positions);
+    let id = computed_read(
+        program,
+        value.node,
+        (value.shape.len(), axis),
+        index,
+        (axes, 1),
+    );
+    let mut shape = value.shape.clone();
+    shape[axis] = dims.last().copied().map_or(0, u64::from);
+    Ok(Value {
+        node: id,
+        shape,
+        view: None,
+        flatten_source: None,
+    })
+}
+
 fn tile_axis(
     program: &mut Vec<Op>,
     fold: &mut FoldState,
@@ -402,14 +430,25 @@ fn depth_mode(node: &NodeProto<'_>) -> Result<bool, LowerError> {
     }
 }
 
-fn depth_block(node: &NodeProto<'_>, input: &Value) -> Result<u32, LowerError> {
+type BlockFit = fn(&[u64], u64) -> bool;
+
+// a positive blocksize on a rank-4 input where `fits` accepts the size; `needs` names what it must divide
+fn block_size(
+    node: &NodeProto<'_>,
+    input: &Value,
+    (needs, fits): (&str, BlockFit),
+) -> Result<u32, LowerError> {
     let block = attr_int(node, "blocksize").and_then(|size| u32::try_from(size).ok());
-    let fits =
-        |size: u32| input.shape.len() == 4 && input.shape[1].is_multiple_of(u64::from(size * size));
-    block.filter(|&size| size > 0 && fits(size)).ok_or_else(|| {
-        let shape = &input.shape;
-        reject(node, format!("DepthToSpace needs a positive blocksize dividing the channels of a rank-4 input, got shape {shape:?}"))
+    let accepts = |size: u32| input.shape.len() == 4 && fits(&input.shape, u64::from(size));
+    block.filter(|&size| size > 0 && accepts(size)).ok_or_else(|| {
+        let (op, shape) = (node.op_type, &input.shape);
+        reject(node, format!("{op} needs a positive blocksize dividing the {needs} of a rank-4 input, got shape {shape:?}"))
     })
+}
+
+fn depth_block(node: &NodeProto<'_>, input: &Value) -> Result<u32, LowerError> {
+    let fits: BlockFit = |shape, size| shape[1].is_multiple_of(size * size);
+    block_size(node, input, ("channels", fits))
 }
 
 // the source channel for output element (channel, row, column): the block offset (row, column) mod block picks the slot
@@ -490,6 +529,63 @@ pub(super) fn lower_depthtospace(
     let wide: Vec<u32> = repeated(input.shape[3]);
     let wide = gather_positions(program, fold, node, (&tall, 3, "columns"), &wide)?;
     let out = channel_read(program, fold, node, &wide, (channel_major, block))?;
+    bind_output(values, node, 0, out.node, out.shape);
+    Ok(())
+}
+
+fn space_block(node: &NodeProto<'_>, input: &Value) -> Result<u32, LowerError> {
+    let fits: BlockFit =
+        |shape, size| shape[2].is_multiple_of(size) && shape[3].is_multiple_of(size);
+    block_size(node, input, ("height and width", fits))
+}
+
+/// `SpaceToDepth(input; blocksize)` on NCHW, the inverse of `DepthToSpace`'s
+/// DCR form: output channel `(row_offset * block + column_offset) * channels + c`
+/// at `(h, w)` reads `input[c, h * block + row_offset, w * block + column_offset]`.
+/// Three reads ([`read_positions`]) over [`index_leaf`]s, sharing
+/// [`block_size`] with `DepthToSpace`: the channel axis is widened to
+/// `channels * block^2`, then rows and columns each pick their strided source
+/// per widened channel. No reshape or transpose.
+pub(super) fn lower_spacetodepth(
+    program: &mut Vec<Op>,
+    values: &mut BTreeMap<String, Value>,
+    fold: &mut FoldState,
+    node: &NodeProto<'_>,
+) -> Result<(), LowerError> {
+    let input = lookup_materialized(program, values, node, 0)?;
+    let block = space_block(node, &input)?;
+    let [channels, rows, columns] = [1, 2, 3].map(|axis| input.shape[axis] as u32);
+    let widened = channels * block * block;
+    let (tall, wide) = (rows / block, columns / block);
+    let slot = |channel: u32| channel / channels;
+    let source: Vec<u32> = (0..widened).map(|channel| channel % channels).collect();
+    let deep = read_positions(
+        program,
+        fold,
+        node,
+        (&input, 1, "depth"),
+        (&[1], &[widened], &source),
+    )?;
+    let row_of = |at: u32| (at / tall, at % tall);
+    let rows_at: Vec<u32> = (0..widened * tall)
+        .map(row_of)
+        .map(|(channel, row)| row * block + slot(channel) / block)
+        .collect();
+    let rows_dims = (&[1, 2][..], &[widened, tall][..], &rows_at[..]);
+    let tall_read = read_positions(program, fold, node, (&deep, 2, "rows"), rows_dims)?;
+    let column_of = |at: u32| (at / wide, at % wide);
+    let columns_at: Vec<u32> = (0..widened * wide)
+        .map(column_of)
+        .map(|(channel, column)| column * block + slot(channel) % block)
+        .collect();
+    let columns_dims = (&[1, 3][..], &[widened, wide][..], &columns_at[..]);
+    let out = read_positions(
+        program,
+        fold,
+        node,
+        (&tall_read, 3, "columns"),
+        columns_dims,
+    )?;
     bind_output(values, node, 0, out.node, out.shape);
     Ok(())
 }

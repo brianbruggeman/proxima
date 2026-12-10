@@ -816,6 +816,7 @@ pub const SUPPORTED_OPS: &[&str] = &[
     "GatherElements",
     "Pad",
     "DepthToSpace",
+    "SpaceToDepth",
     "CumSum",
     "ConstantOfShape",
     "Range",
@@ -943,6 +944,7 @@ fn lower_node(
         "GatherElements" => movement::lower_gather_elements(program, values, node),
         "Pad" => movement::lower_pad(program, values, fold, node),
         "DepthToSpace" => movement::lower_depthtospace(program, values, fold, node),
+        "SpaceToDepth" => movement::lower_spacetodepth(program, values, fold, node),
         "CumSum" => generate::lower_cumulative(
             program,
             values,

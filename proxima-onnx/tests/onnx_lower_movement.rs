@@ -416,3 +416,36 @@ fn depth_to_space_crd_matches_the_node_test() {
     let out = depth_case(b"CRD");
     assert_close!("crd", out, DEPTH_CRD_EXPECTED, vec![1, 2, 4, 6]);
 }
+
+// the node test's own example: [1, 1, 4, 6] in, [1, 4, 2, 3] out
+const SPACE_EXAMPLE: [ConstantLiteral; 24] = [
+    0.0, 6.0, 1.0, 7.0, 2.0, 8.0, 12.0, 18.0, 13.0, 19.0, 14.0, 20.0, 3.0, 9.0, 4.0, 10.0, 5.0,
+    11.0, 15.0, 21.0, 16.0, 22.0, 17.0, 23.0,
+];
+
+const SPACE_EXAMPLE_EXPECTED: [ConstantLiteral; 24] = [
+    0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0, 11.0, 12.0, 13.0, 14.0, 15.0, 16.0,
+    17.0, 18.0, 19.0, 20.0, 21.0, 22.0, 23.0,
+];
+
+fn space_case(dims: &[i64], data: &[ConstantLiteral]) -> (Vec<ConstantLiteral>, Vec<u64>) {
+    let nodes = vec![node(
+        "SpaceToDepth",
+        &["x"],
+        &["y"],
+        vec![int_attribute("blocksize", 2)],
+    )];
+    run(nodes, vec![float_tensor("x", dims, data)], &["y"]).remove(0)
+}
+
+#[test]
+fn space_to_depth_matches_the_node_test_example() {
+    let out = space_case(&[1, 1, 4, 6], &SPACE_EXAMPLE);
+    assert_close!("example", out, SPACE_EXAMPLE_EXPECTED, vec![1, 4, 2, 3]);
+}
+
+#[test]
+fn space_to_depth_inverts_depth_to_space_dcr_over_several_channels() {
+    let out = space_case(&[1, 2, 4, 6], &DEPTH_DCR_EXPECTED);
+    assert_close!("inverse", out, DEPTH_DATA, vec![1, 8, 2, 3]);
+}
