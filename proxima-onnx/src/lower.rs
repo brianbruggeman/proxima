@@ -72,6 +72,7 @@ mod loss;
 mod movement;
 mod optimizer;
 mod pow;
+mod quantize;
 mod resize;
 mod rotary;
 mod scatter;
@@ -1058,6 +1059,7 @@ pub const SUPPORTED_OPS: &[&str] = &[
     "BatchNormalization",
     "Cast",
     "CastLike",
+    "DequantizeLinear",
     "Shape",
     "Pow",
     "Slice",
@@ -1240,6 +1242,7 @@ fn lower_node(
         "BatchNormalization" => lower_batchnorm(program, values, node),
         "Cast" => lower_cast(program, values, node),
         "CastLike" => lower_castlike(program, values, fold, node),
+        "DequantizeLinear" => quantize::lower_dequantize(program, values, fold, node),
         "Shape" => lower_shape(values, fold, node),
         "Pow" => lower_pow(program, values, fold, node),
         "Slice" => lower_slice(program, values, fold, node),
@@ -5552,6 +5555,17 @@ fn retag_input(
     node: &NodeProto<'_>,
     (input, dtype): (&Value, DType),
 ) -> Result<(), LowerError> {
+    let retagged = retag_value(program, node, (input, dtype))?;
+    extra::bind_value(values, node, retagged);
+    Ok(())
+}
+
+// the unbound form of `retag_input`, for an op that composes the retag with more nodes
+fn retag_value(
+    program: &mut Vec<Op>,
+    node: &NodeProto<'_>,
+    (input, dtype): (&Value, DType),
+) -> Result<Value, LowerError> {
     let read = physical_read(node, &[input])?;
     let pattern = IndexMap::Affine(read.patterns[0].clone());
     let source = dtype_or_error(program, input.node, node)?;
@@ -5573,8 +5587,7 @@ fn retag_input(
         ScalarOp::Identity,
         alloc::vec![(operand, pattern)],
     );
-    extra::bind_value(values, node, read.output(id));
-    Ok(())
+    Ok(read.output(id))
 }
 
 // the dtype behind input 1 of a `CastLike`
