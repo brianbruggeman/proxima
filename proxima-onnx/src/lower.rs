@@ -5380,27 +5380,39 @@ fn lower_concat(
             index: 1,
         });
     }
-    let first_name = node.input[0];
-    if !values.contains_key(first_name) {
-        // Every operand a lower-time-constant array (the `Unsqueeze`d
-        // `Shape`/`Gather` results a BERT reshape's target-dims `Concat`
-        // assembles, [`lower_shape`]'s own doc names the chain) -- flatten
-        // them in operand order, never a live `Op`, exactly [`lower_shape`]/
-        // [`lower_gather`]'s own fold-only path.
-        let mut flat: Vec<f32> = Vec::new();
-        for &input_name in &node.input {
-            let part = resolve_constant_array(input_name, &fold.initializer_data, &fold.constant_values, &fold.constant_arrays).ok_or_else(|| LowerError::UnsupportedShape {
-                name: node.name.to_string(),
-                op_type: node.op_type.to_string(),
-                reason: format!("Concat operand {input_name:?} is a lower-time constant fold but is not itself a lower-time constant"),
-            })?;
-            flat.extend(part);
-        }
+    // Every operand a lower-time-constant array (the `Unsqueeze`d
+    // `Shape`/`Gather` results a BERT reshape's target-dims `Concat`
+    // assembles, [`lower_shape`]'s own doc names the chain) -- flatten
+    // them in operand order, never a live `Op`, exactly [`lower_shape`]/
+    // [`lower_gather`]'s own fold-only path. The gate is "every operand
+    // resolves", not "the first is fold-only": a reshape's target dims can
+    // open on a uniform `Constant` node, which also has a live leaf.
+    // a flat append equals Concat only along axis 0; a missing axis never folds
+    let resolved: Option<Vec<Vec<_>>> = (attr_int(node, "axis") == Some(0))
+        .then(|| {
+            node.input
+                .iter()
+                .map(|name| {
+                    resolve_constant_array(
+                        name,
+                        &fold.initializer_data,
+                        &fold.constant_values,
+                        &fold.constant_arrays,
+                    )
+                })
+                .collect()
+        })
+        .flatten();
+    if let Some(parts) = resolved {
+        let flat: Vec<_> = parts.into_iter().flatten().collect();
         if let Some(output_name) = node.output.first() {
             fold.constant_arrays
                 .insert((*output_name).to_string(), flat);
         }
-        return Ok(());
+        let fold_only = node.input.iter().any(|name| !values.contains_key(*name));
+        if fold_only {
+            return Ok(());
+        }
     }
     let first = lookup_materialized(program, values, node, 0)?;
     let rank = first.shape.len();
@@ -9908,6 +9920,100 @@ mod tests {
 
         assert_eq!(shape, &[2, 4]);
         assert_eq!(data, &[1.0, 2.0, 3.0, 7.0, 4.0, 5.0, 6.0, 8.0]);
+    }
+
+    fn concat_of_matrices_with_axis(axis: Option<i64>) -> (Vec<u64>, FoldState) {
+        let (mut program, mut values) = (Vec::new(), BTreeMap::new());
+        let mut fold = FoldState::default();
+        let operands = [("a", [1.0, 2.0, 3.0, 4.0]), ("b", [5.0, 6.0, 7.0, 8.0])];
+        for (name, data) in operands {
+            fold.initializer_data
+                .insert(name.to_string(), data.to_vec());
+            let dtype = onnx_dtype_to_op_dtype(1);
+            bind_input_leaf(&mut program, &mut values, name, dtype, vec![2, 2]);
+        }
+        let attribute = axis
+            .map(|value| AttributeProto {
+                name: "axis",
+                i: value,
+                ..AttributeProto::default()
+            })
+            .into_iter()
+            .collect();
+        let node = NodeProto {
+            input: vec!["a", "b"],
+            output: vec!["y"],
+            op_type: "Concat",
+            name: "concat",
+            attribute,
+            ..NodeProto::default()
+        };
+
+        lower_concat(&mut program, &mut values, &mut fold, &node).expect("lower live Concat");
+
+        let shape = values.get("y").expect("live y bound").shape.clone();
+        (shape, fold)
+    }
+
+    /// A `Concat` whose operands are live and also lower-time constants
+    /// binds a live value that keeps its `[4, 2]` shape and still records
+    /// the folded array for downstream constant readers.
+    #[test]
+    fn concat_of_live_constant_operands_binds_a_shaped_value_and_a_fold_entry() {
+        let (shape, fold) = concat_of_matrices_with_axis(Some(0));
+
+        assert_eq!(shape, &[4, 2]);
+        assert_eq!(
+            fold.constant_arrays.get("y").expect("fold y recorded"),
+            &[1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0]
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "assertion")]
+    fn concat_of_live_constant_operands_control_rejects_a_wrong_shape() {
+        let (shape, _) = concat_of_matrices_with_axis(Some(0));
+
+        assert_eq!(shape, &[8]);
+    }
+
+    /// A flat append is only Concat along axis 0, so axis 1 records no fold
+    /// entry while the live value keeps its `[2, 4]` shape.
+    #[test]
+    fn concat_along_a_non_leading_axis_records_no_fold_entry() {
+        let (shape, fold) = concat_of_matrices_with_axis(Some(1));
+
+        assert_eq!(shape, &[2, 4]);
+        assert!(!fold.constant_arrays.contains_key("y"));
+        let (_, leading) = concat_of_matrices_with_axis(Some(0));
+        assert!(
+            leading.constant_arrays.contains_key("y"),
+            "control: axis 0 does record one"
+        );
+    }
+
+    #[test]
+    fn concat_without_an_axis_attribute_records_no_fold_entry() {
+        let (mut program, mut values) = (Vec::new(), BTreeMap::new());
+        let mut fold = FoldState::default();
+        for name in ["a", "b"] {
+            fold.initializer_data
+                .insert(name.to_string(), vec![1.0, 2.0, 3.0, 4.0]);
+            let dtype = onnx_dtype_to_op_dtype(1);
+            bind_input_leaf(&mut program, &mut values, name, dtype, vec![2, 2]);
+        }
+        let node = NodeProto {
+            input: vec!["a", "b"],
+            output: vec!["y"],
+            op_type: "Concat",
+            name: "concat",
+            ..NodeProto::default()
+        };
+
+        let refused = lower_concat(&mut program, &mut values, &mut fold, &node);
+
+        assert!(refused.is_err(), "a Concat without an axis is refused");
+        assert!(!fold.constant_arrays.contains_key("y"));
     }
 
     /// Batched `MatMul`: `[2, 2, 3] x [2, 3, 2]`, independently computed per

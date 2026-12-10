@@ -530,6 +530,21 @@ fn chain_node(
     }
 }
 
+fn constant_node(output: &'static str, data: &[i64]) -> NodeProto<'static> {
+    NodeProto {
+        input: Vec::new(),
+        output: vec![output],
+        op_type: "Constant",
+        name: "Constant",
+        attribute: vec![AttributeProto {
+            name: "value",
+            t: Some(int64_tensor("", data)),
+            ..AttributeProto::default()
+        }],
+        ..NodeProto::default()
+    }
+}
+
 fn image() -> TensorProto<'static> {
     TensorProto {
         dims: vec![3],
@@ -750,4 +765,56 @@ fn add_refuses_a_result_the_literal_would_round() {
     );
     let exact = fold_of("Add", [("lhs", &[LAST_EXACT - 1]), ("rhs", &[1])]);
     assert!(exact.is_ok(), "control: the neighbouring sum folds");
+}
+
+fn reshaped_by_concat_of_constants(head: i64, tail: i64) -> Result<Vec<u64>, Box<dyn Error>> {
+    let axis = AttributeProto {
+        name: "axis",
+        i: 0,
+        ..AttributeProto::default()
+    };
+    let six_elements = TensorProto {
+        dims: vec![6],
+        data_type: 1,
+        float_data: vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0],
+        name: "x",
+        ..TensorProto::default()
+    };
+    let graph = GraphProto {
+        node: vec![
+            constant_node("head", &[head]),
+            constant_node("tail", &[tail]),
+            chain_node("Concat", &["head", "tail"], "dims", vec![axis]),
+            chain_node("Reshape", &["x", "dims"], "y", vec![]),
+        ],
+        name: "concat_constants_reshape",
+        initializer: vec![six_elements],
+        output: vec![ValueInfoProto {
+            name: "y",
+            ..ValueInfoProto::default()
+        }],
+        ..GraphProto::default()
+    };
+    let lowered = lower_graph(&graph)?;
+    let named: Vec<(&str, &[ConstantLiteral])> = lowered
+        .initializers
+        .iter()
+        .map(|(name, data)| (name.as_str(), data.as_slice()))
+        .collect();
+    let output = lowered.graph_outputs[0].1;
+    let evaluated = evaluate_named(&lowered.program, &[], &named, &[output])?;
+    let (_, shape) = evaluated
+        .get(output)
+        .ok_or("the reshaped output is absent")?;
+    Ok(shape.to_vec())
+}
+
+#[test]
+fn a_concat_of_uniform_constants_supplies_the_target_shape_of_a_reshape() -> TestResult {
+    let shape = reshaped_by_concat_of_constants(2, 3)?;
+
+    assert_eq!(shape, [2, 3]);
+    assert_ne!(shape, [3, 2], "control: the operand order is kept");
+    assert_eq!(reshaped_by_concat_of_constants(3, 2)?, [3, 2]);
+    Ok(())
 }

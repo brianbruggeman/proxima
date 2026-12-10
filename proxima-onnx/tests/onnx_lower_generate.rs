@@ -391,18 +391,25 @@ fn range_with_an_int64_start_evaluates_typed_to_the_integer_sequence() {
 
 #[test]
 fn range_with_a_start_of_no_recorded_type_names_the_input() {
-    let folded = |op_type, input: &[&'static str], output| NodeProto {
+    let folded = |op_type, input: &[&'static str], output, attribute| NodeProto {
         input: input.to_vec(),
         output: vec![output],
         op_type,
         name: op_type,
+        attribute,
         ..NodeProto::default()
     };
     let mut graph = range_graph(float_tensor("x", &[3], &[1.0, 2.0, 3.0]));
+    let concat = folded(
+        "Concat",
+        &["extents", "extents"],
+        "start",
+        vec![int_attribute("axis", 0)],
+    );
+    graph.node.insert(0, concat);
     graph
         .node
-        .insert(0, folded("Concat", &["extents", "extents"], "start"));
-    graph.node.insert(0, folded("Shape", &["x"], "extents"));
+        .insert(0, folded("Shape", &["x"], "extents", vec![]));
     let error = lower_graph(&graph).expect_err("a folded concat carries no element type");
     assert!(error.to_string().contains("\"start\""), "{error}");
     assert!(error.to_string().contains("element type"), "{error}");
