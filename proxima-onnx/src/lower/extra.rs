@@ -24,7 +24,7 @@
 
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
-use core::f32::consts::{FRAC_1_SQRT_2, FRAC_2_SQRT_PI};
+use core::f32::consts::{FRAC_1_SQRT_2, FRAC_2_SQRT_PI, TAU};
 
 use proxima_numeric::DType;
 use proxima_tensor::op::ConstantLiteral;
@@ -36,8 +36,8 @@ use super::{
     FoldState, LowerError, PhysicalRead, PoolPlan, Value, WindowSpec, attr_float, attr_int,
     attr_ints, attr_str, bind_output, broadcast_shapes, build_elementwise, build_pointwise,
     build_reduce, constant_scalar, identity_pattern, lookup, lookup_materialized, materialize_view,
-    operand_pattern, optional_input, pad_axis, physical_read, plain_value, plan_pool,
-    require_merged, resolve_constant_array, scalar_broadcast_pattern, single_term_axis,
+    onnx_dtype_to_op_dtype, operand_pattern, optional_input, pad_axis, physical_read, plain_value,
+    plan_pool, require_merged, resolve_constant_array, scalar_broadcast_pattern, single_term_axis,
     window_axis, window_materialize,
 };
 use crate::messages::NodeProto;
@@ -2802,6 +2802,106 @@ pub(super) fn lower_atanh(
     node: &NodeProto<'_>,
 ) -> Result<(), LowerError> {
     lower_unary_primitive(program, values, node, ScalarOp::Atanh)
+}
+
+fn window_size(node: &NodeProto<'_>, fold: &FoldState) -> Result<u64, LowerError> {
+    constant_operand(node, fold, 0)?
+        .first()
+        .copied()
+        .filter(|&size| size > 0)
+        .map(|size| size as u64)
+        .ok_or_else(|| {
+            reject(
+                node,
+                alloc::format!(
+                    "{} size (input 0) must be a positive lower-time scalar",
+                    node.op_type
+                ),
+            )
+        })
+}
+
+fn window_denominator(node: &NodeProto<'_>, size: u64) -> u64 {
+    if attr_int(node, "periodic").unwrap_or(1) == 1 {
+        size
+    } else {
+        size - 1
+    }
+}
+
+fn output_dtype(node: &NodeProto<'_>) -> Result<DType, LowerError> {
+    let data_type = attr_int(node, "output_datatype").unwrap_or(1);
+    if data_type == 1 {
+        return Ok(onnx_dtype_to_op_dtype(data_type as i32));
+    }
+    Err(reject(
+        node,
+        alloc::format!(
+            "{} output_datatype {data_type} waits for typed evaluation (PROXIMAONNX-98)",
+            node.op_type
+        ),
+    ))
+}
+
+/// The cosine-sum window body `a0 - a1 cos(n k) + a2 cos(2 n k)` over
+/// `n = Iota([0, size))`, `k = 2 pi / denominator`: the shared shape of
+/// Hann, Hamming and Blackman, each spelled by its own `(a0, a1, a2)`.
+fn cosine_window(
+    program: &mut Vec<Op>,
+    dtype: DType,
+    size: u64,
+    denominator: u64,
+    coefficients: (ConstantLiteral, ConstantLiteral, ConstantLiteral),
+) -> NodeId {
+    let position = append(
+        program,
+        Op::Iota {
+            dtype,
+            extent: Extent::Static(size as u32),
+        },
+    );
+    let increment = TAU / denominator as ConstantLiteral;
+    let omega = pointwise_constant(program, ScalarOp::Multiply, position, increment, 1);
+    let (a0, a1, a2) = coefficients;
+    let cos_omega = pointwise(program, ScalarOp::Cos, omega, 1);
+    let a1_component = pointwise_constant(program, ScalarOp::Multiply, cos_omega, a1, 1);
+    let negated = pointwise(program, ScalarOp::Negate, a1_component, 1);
+    let shifted = pointwise_constant(program, ScalarOp::Add, negated, a0, 1);
+    let two_omega = pointwise_constant(program, ScalarOp::Multiply, omega, 2.0, 1);
+    let cos_two = pointwise(program, ScalarOp::Cos, two_omega, 1);
+    let a2_component = pointwise_constant(program, ScalarOp::Multiply, cos_two, a2, 1);
+    pointwise_pair(program, ScalarOp::Add, shifted, a2_component, 1)
+}
+
+fn lower_cosine_window(
+    program: &mut Vec<Op>,
+    values: &mut alloc::collections::BTreeMap<String, Value>,
+    node: &NodeProto<'_>,
+    fold: &FoldState,
+    coefficients: (ConstantLiteral, ConstantLiteral, ConstantLiteral),
+) -> Result<(), LowerError> {
+    let dtype = output_dtype(node)?;
+    let size = window_size(node, fold)?;
+    let result = cosine_window(
+        program,
+        dtype,
+        size,
+        window_denominator(node, size),
+        coefficients,
+    );
+    bind_output(values, node, 0, result, alloc::vec![size]);
+    Ok(())
+}
+
+/// `HannWindow(size; output_datatype = 1, periodic = 1)`: `0.5 - 0.5 cos(2 pi n / N)`,
+/// `N = size` when periodic, else `size - 1`, `n` the `Iota` over `[0, size)`.
+pub(super) fn lower_hann_window(
+    program: &mut Vec<Op>,
+    values: &mut alloc::collections::BTreeMap<String, Value>,
+    fold: &FoldState,
+    node: &NodeProto<'_>,
+) -> Result<(), LowerError> {
+    lower_cosine_window(program, values, node, fold, (0.5, 0.5, 0.0))
 }
 
 fn require_float_fmod(program: &[Op], node: &NodeProto<'_>, lhs: &Value) -> Result<(), LowerError> {

@@ -653,6 +653,7 @@ const CONSTANT_SLOTS: &[(&str, &[usize])] = &[
     ("Trilu", &[1]),
     ("OneHot", &[1, 2]),
     ("CumProd", &[1]),
+    ("HannWindow", &[0]),
 ];
 
 /// Whether `node` reads its input at `index` only as a lower-time constant,
@@ -939,6 +940,7 @@ pub const SUPPORTED_OPS: &[&str] = &[
     "Momentum",
     "Adam",
     "CumProd",
+    "HannWindow",
 ];
 
 fn lower_node(
@@ -1100,6 +1102,7 @@ fn lower_node(
             node,
             (ScalarOp::Multiply, ReduceInit::One),
         ),
+        "HannWindow" => extra::lower_hann_window(program, values, fold, node),
         other => Err(LowerError::UnsupportedOp {
             name: node.name.to_string(),
             op_type: other.to_string(),
