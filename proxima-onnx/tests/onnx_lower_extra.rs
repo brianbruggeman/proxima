@@ -3104,3 +3104,14 @@ fn onnx_lower_extra_asinh_node_example() {
         [-0.881_373_6, 0.0, 0.881_373_6]
     );
 }
+
+// node test test_acosh_example: x = [10, e, 1] -> [2.993223, 1.657454, 0]; 2.5 stands in for e
+#[test]
+fn onnx_lower_extra_acosh_node_example() {
+    assert_activation_on!(
+        "Acosh",
+        Vec::new(),
+        [10.0, 2.5, 1.0],
+        [2.993_223, 1.566_799, 0.0]
+    );
+}
