@@ -22,3 +22,8 @@ The `test_attention_4d_diff_heads_mask4d_padded_kv` files (`input_0` to `input_4
 The `test_slice_neg_steps` files (`input_0` data, `input_1` to `input_4` starts, ends,
 axes and steps, `output_0`) feed `../../onnx_lower_movement.rs`, which lowers the
 negative-step Slice and compares against `output_0`.
+
+The `test_rotary_embedding`, `test_rotary_embedding_interleaved` and
+`test_rotary_embedding_with_rotary_dim` files (`input_0` to `input_3` and `output_0`)
+feed `../../onnx_lower_rotary.rs`, which lowers RotaryEmbedding and compares against
+`output_0`.

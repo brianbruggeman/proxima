@@ -69,6 +69,7 @@ mod movement;
 mod optimizer;
 mod pow;
 mod resize;
+mod rotary;
 
 /// Everything that can go wrong lowering a parsed ONNX graph into a
 /// [`proxima_tensor::Op`] program. Distinct from
@@ -938,6 +939,7 @@ pub const SUPPORTED_OPS: &[&str] = &[
     "Acosh",
     "Atanh",
     "Attention",
+    "RotaryEmbedding",
     "ThresholdedRelu",
     "Shrink",
     "PRelu",
@@ -1091,6 +1093,7 @@ fn lower_node(
         "Acosh" => extra::lower_acosh(program, values, node),
         "Atanh" => extra::lower_atanh(program, values, node),
         "Attention" => attention::lower_attention(program, values, fold, node),
+        "RotaryEmbedding" => rotary::lower_rotary_embedding(program, values, fold, node),
         "ThresholdedRelu" => extra::lower_thresholded_relu(program, values, node),
         "Shrink" => extra::lower_shrink(program, values, node),
         "PRelu" => extra::lower_prelu(program, values, node),

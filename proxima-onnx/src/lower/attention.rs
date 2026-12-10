@@ -1198,7 +1198,7 @@ fn group_value_mix(
 
 /// A permuted [`IndexMap`] over [`ScalarOp::Identity`] -- [`lower_transpose`]'s
 /// read for a plain value.
-fn transpose_value(
+pub(super) fn transpose_value(
     program: &mut Vec<Op>,
     node: &NodeProto<'_>,
     input: &Value,
