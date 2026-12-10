@@ -811,14 +811,7 @@ fn lower_node(
         "Scan" => lower_scan(program, values, fold, node),
         "Loop" => lower_loop(program, values, fold, node),
         "ReduceSum" => extra::lower_reduce_sum(program, values, fold, node),
-        "ReduceMax" => lower_reduce(
-            program,
-            values,
-            fold,
-            node,
-            ScalarOp::Maximum,
-            ReduceInit::NegativeInfinity,
-        ),
+        "ReduceMax" => extra::lower_reduce_max(program, values, fold, node),
         "ReduceMin" => lower_reduce(
             program,
             values,

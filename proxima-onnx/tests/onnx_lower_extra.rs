@@ -2836,3 +2836,14 @@ reduce_spec!(
     [4.0, 6.0, 12.0, 14.0, 20.0, 22.0],
     [78.0]
 );
+
+// node tests test_reduce_max_*: axes = [1] gives the per-slice maxima, every axis 60
+reduce_spec!(
+    reduce_max,
+    "ReduceMax",
+    &[
+        5.0, 1.0, 20.0, 2.0, 30.0, 1.0, 40.0, 2.0, 55.0, 1.0, 60.0, 2.0
+    ],
+    [20.0, 2.0, 40.0, 2.0, 60.0, 2.0],
+    [60.0]
+);
