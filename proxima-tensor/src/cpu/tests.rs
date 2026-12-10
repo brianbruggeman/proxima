@@ -18850,6 +18850,9 @@ fn atanh_matches_the_node_example_diverges_at_the_edges_and_is_nan_outside() {
     assert!(
         (found[0] - altered[0]).abs() > 1e-3,
         "an altered expectation must not match"
+    );
+}
+
 #[test]
 fn a_materialized_packed_product_evaluates_as_the_fused_one_at_every_token_count() {
     use crate::test_support::{ParityRun, compare_rows_relative_to_norm};
