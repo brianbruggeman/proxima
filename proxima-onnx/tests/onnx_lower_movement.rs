@@ -637,3 +637,51 @@ fn center_crop_pad_negative_axes_count_from_the_end() {
     let expected = windowed(([20, 8, 3], [10, 9, 3]), [(5, 0, 10), (0, 0, 8), (0, 0, 3)]);
     assert_close!("negative", out, expected, vec![10, 9, 3]);
 }
+
+const CAST_LIKE_DATA: [ConstantLiteral; 6] = [0.479, 0.480, 0.500, 0.819, 0.470, 0.816];
+
+fn cast_like_graph(like_type: i32) -> (Vec<NodeProto<'static>>, Vec<TensorProto<'static>>) {
+    let nodes = vec![node("CastLike", &["x", "like"], &["y"], Vec::new())];
+    let like = TensorProto {
+        data_type: like_type,
+        ..float_tensor("like", &[1], &[0.0])
+    };
+    (
+        nodes,
+        vec![float_tensor("x", &[2, 3], &CAST_LIKE_DATA), like],
+    )
+}
+
+#[test]
+fn cast_like_float_target_keeps_the_values_of_the_input() {
+    let (nodes, initializers) = cast_like_graph(1);
+    let out = run(nodes, initializers, &["y"]).remove(0);
+    assert_close!("cast_like", out, CAST_LIKE_DATA, vec![2, 3]);
+}
+
+#[test]
+fn cast_like_target_the_evaluator_cannot_produce_is_a_named_refusal() {
+    let (nodes, initializers) = cast_like_graph(10);
+    let graph = graph_of(nodes, initializers, &["y"]);
+    let message = lower_graph(&graph)
+        .expect_err("a target the evaluator cannot produce must not lower")
+        .to_string();
+    assert!(message.contains("PROXIMAONNX-98"), "{message}");
+}
+
+#[test]
+fn cast_like_with_an_untracked_like_names_the_operand() {
+    let nodes = vec![
+        node("Neg", &["x"], &["negated"], Vec::new()),
+        node("CastLike", &["x", "negated"], &["y"], Vec::new()),
+    ];
+    let graph = graph_of(
+        nodes,
+        vec![float_tensor("x", &[2, 3], &CAST_LIKE_DATA)],
+        &["y"],
+    );
+    let message = lower_graph(&graph)
+        .expect_err("an operand with no declared element type must not lower")
+        .to_string();
+    assert!(message.contains("\"negated\""), "{message}");
+}

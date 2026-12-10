@@ -199,6 +199,11 @@ struct FoldState {
     /// the type they had on the wire survives for an op that takes its
     /// output type from a constant input (`Range`'s `start`).
     constant_dtypes: BTreeMap<String, DType>,
+    /// The ONNX element type id a graph input or initializer declares.
+    /// [`FoldState::constant_dtypes`] cannot serve `CastLike`: it holds the
+    /// folded [`DType`] (every float width alike) and only for constants,
+    /// while `like` is a live graph input.
+    element_types: BTreeMap<String, i32>,
     /// Every per-element `Constant`/`Shape`/`Gather`/`Unsqueeze`/`Concat`
     /// fold this pass can name without a live `Op` -- see [`lower_shape`]'s
     /// own doc for the chain this exists to carry.
@@ -329,9 +334,27 @@ fn bind_leaves(
     values: &mut BTreeMap<String, Value>,
     fold: &mut FoldState,
 ) -> Result<Vec<String>, LowerError> {
+    record_element_types(graph, fold);
     let pinned_inputs = bind_pinned_inputs(graph, pinned_values, fold)?;
     bind_initializers(graph, decoded, program, values, fold)?;
     bind_graph_inputs(graph, pins, &pinned_inputs, program, values)
+}
+
+// the wire element type of every graph input and initializer, for ops that read a type from an operand
+fn record_element_types(graph: &GraphProto<'_>, fold: &mut FoldState) {
+    let declared = graph.input.iter().filter_map(|input| {
+        let TypeValue::Tensor(tensor_type) = input.r#type.as_ref()?.value.as_ref()? else {
+            return None;
+        };
+        Some((input.name, tensor_type.elem_type))
+    });
+    let initialized = graph
+        .initializer
+        .iter()
+        .map(|tensor| (tensor.name, tensor.data_type));
+    for (name, element_type) in declared.chain(initialized) {
+        fold.element_types.insert(name.to_string(), element_type);
+    }
 }
 
 /// Appends an `Op::Input` leaf named `name` and records it in `values`.
@@ -754,6 +777,7 @@ pub const SUPPORTED_OPS: &[&str] = &[
     "AveragePool",
     "BatchNormalization",
     "Cast",
+    "CastLike",
     "Shape",
     "Pow",
     "Slice",
@@ -886,6 +910,7 @@ fn lower_node(
         "AveragePool" => lower_averagepool(program, values, node),
         "BatchNormalization" => lower_batchnorm(program, values, node),
         "Cast" => lower_cast(program, values, node),
+        "CastLike" => lower_castlike(program, values, fold, node),
         "Shape" => lower_shape(values, &mut fold.constant_arrays, node),
         "Pow" => lower_pow(program, values, fold, node),
         "Slice" => lower_slice(program, values, fold, node),
@@ -4492,9 +4517,18 @@ fn lower_cast(
             });
         }
     };
-    // zero-copy: the read covers only real axes (a virtual unit axis would be
-    // unconstrained) and forwards view and flatten_source over the new dtype.
-    let read = physical_read(node, &[&input])?;
+    retag_input(program, values, node, (&input, dtype))
+}
+
+// zero-copy: the read covers only real axes (a virtual unit axis would be
+// unconstrained) and forwards view and flatten_source over the new dtype.
+fn retag_input(
+    program: &mut Vec<Op>,
+    values: &mut BTreeMap<String, Value>,
+    node: &NodeProto<'_>,
+    (input, dtype): (&Value, DType),
+) -> Result<(), LowerError> {
+    let read = physical_read(node, &[input])?;
     let pattern = IndexMap::Affine(read.patterns[0].clone());
     let id = build_elementwise_dtype(
         program,
@@ -4504,6 +4538,45 @@ fn lower_cast(
     );
     extra::bind_value(values, node, read.output(id));
     Ok(())
+}
+
+// the wire id behind input 1 of a `CastLike`; only the one the evaluator already carries passes
+fn like_element_type(fold: &FoldState, node: &NodeProto<'_>) -> Result<(), LowerError> {
+    let name = optional_input(node, 1)
+        .ok_or_else(|| extra::reject(node, "CastLike has no like input".to_string()))?;
+    let id = fold.element_types.get(name).copied().ok_or_else(|| {
+        let reason = format!("CastLike cannot read the element type of {name:?}: only a graph input or initializer declares one");
+        extra::reject(node, reason)
+    })?;
+    let format = element_format(id)?;
+    let carried = element_format(1)?;
+    if format == carried {
+        return Ok(());
+    }
+    let named = format.name().unwrap_or("unnamed");
+    let reason = format!(
+        "CastLike to {named} (element type {id}) waits for typed evaluation (PROXIMAONNX-98)"
+    );
+    Err(extra::reject(node, reason))
+}
+
+/// `CastLike(input, like)`: [`lower_cast`]'s retag with the target read from
+/// `like`. The target's wire id comes from [`FoldState::element_types`] and
+/// goes through [`element_format`]; the carried [`DType`] is `like`'s own
+/// ([`dtype_or_error`]), so no dtype is spelled here. Only the target the
+/// evaluator already carries is produced; any other is a named refusal, never
+/// a silent retag.
+fn lower_castlike(
+    program: &mut Vec<Op>,
+    values: &mut BTreeMap<String, Value>,
+    fold: &FoldState,
+    node: &NodeProto<'_>,
+) -> Result<(), LowerError> {
+    like_element_type(fold, node)?;
+    let input = lookup(values, node, 0)?.clone();
+    let like = lookup(values, node, 1)?.node;
+    let dtype = dtype_or_error(program, like, node)?;
+    retag_input(program, values, node, (&input, dtype))
 }
 
 /// `Shape(start, end)`: emits `data`'s own already-concrete
