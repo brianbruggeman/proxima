@@ -20,7 +20,9 @@ pub fn max_abs_difference(
 
 pub fn altered(expected: &[ConstantLiteral]) -> Vec<ConstantLiteral> {
     let mut copy = expected.to_vec();
-    copy[0] += ALTERATION;
+    if let Some(first) = copy.first_mut() {
+        *first += ALTERATION;
+    }
     copy
 }
 
@@ -41,9 +43,13 @@ macro_rules! assert_close {
             "{}: {actual:?}",
             $label
         );
+        // an empty expectation has no value to alter, so only non-empty ones get the control
         assert!(
-            $crate::compare::max_abs_difference(&actual, &$crate::compare::altered(&expected[..]))
-                > $crate::compare::TOLERANCE
+            expected.is_empty()
+                || $crate::compare::max_abs_difference(
+                    &actual,
+                    &$crate::compare::altered(&expected[..])
+                ) > $crate::compare::TOLERANCE
         );
     }};
 }
