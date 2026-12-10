@@ -6491,40 +6491,32 @@ fn reverse_axis(program: &mut Vec<Op>, value: &Value, axis: usize) -> Value {
     }
 }
 
-/// `ConvTranspose`, rank-4, `group = 1`, any `stride`/`dilation`.
+/// `ConvTranspose` over any number of spatial axes (1D, 2D, 3D, ...), any
+/// `group`, `strides`, `dilations`, `pads`, `auto_pad`, `output_padding` and
+/// `output_shape`.
 ///
-/// # Two compositions, chosen by `stride`/`dilation`
+/// # Geometry
 ///
-/// `ConvTranspose`'s forward relation is `out_pos = in_pos*stride +
-/// ky*dilation - pad` -- the exact two-term shape [`window_axis`] already
-/// builds for ordinary `Conv`, but read in the *scatter* direction: for
-/// `ConvTranspose`, `out_pos` is the value this affine combination
-/// *produces*, not an input it reads. [`Op::Reduce`]'s `out_map` is
-/// restricted to a *pure* single-axis projection in v1
-/// (`proxima-tensor/src/shape.rs:449-455`, `"reduce output maps must be
-/// pure projections in v1"`), so this two-term combination cannot be
-/// `out_map` directly.
+/// [`resolve_convtranspose_axes`] turns every attribute combination into one
+/// `(begin, end, out)` triple per spatial axis, following the ONNX
+/// reference (`op_conv_transpose.py`): the scatter relation is `out_pos =
+/// in_pos*stride + k_pos*dilation - begin`, so `begin` and the output
+/// extent `out` fully place every contribution; a position that lands
+/// outside `0..out` is cropped and an output cell nothing reaches stays
+/// zero (that is how `output_padding` and a larger `output_shape` extend
+/// the tail).
 ///
-/// At `stride = 1, dilation = 1` the scatter direction collapses to an
-/// *ordinary* convolution: `ConvTranspose(x, w, stride=1, pad=p) ==
-/// Conv(pad(x, k-1-p), flip_spatial(transpose_channels(w)))` -- weight
-/// channels swapped `[ci, co, kh, kw] -> [co, ci, kh, kw]` ([`permute_value`],
-/// the same composition [`lower_transpose`] itself builds) and the kernel
-/// spatially reversed ([`reverse_axis`], twice), then handed straight to
-/// [`conv2d_core`] with adjusted padding `k - 1 - p` per side -- exactly
-/// [`lower_conv`]'s `group = 1` composition, no new machinery at all.
+/// # Two compositions, one rule
 ///
-/// At any other `stride`/`dilation`, [`convtranspose2d_scatter`] composes
-/// the general relation directly via the scatter-add-as-masked-reduce idiom
-/// `proxima-tensor/src/cpu.rs:16801-16860`
-/// (`scatter_add_into_a_known_destination_via_mask_composition`) proves: keep
-/// `oy`/`ox` as their own free (pure-projection) iteration axes, add
-/// `ci`/`iy`/`ix`/`ky`/`kx` as reduced axes, and replace the affine `out_map`
-/// with two `Equal` masks (`oy == iy*stride_h + ky*dilation_h - pad_top`,
-/// `ox` likewise, each itself ordinary `Multiply`/`Subtract`/`Equal`
-/// `ScalarOp`s over `Iota`-sourced positions -- see [`scatter_mask_axis`])
-/// multiplied into the reduced operand -- no div/mod, no new `Op`/
-/// `ScalarOp`/`IndexMap`.
+/// [`Op::Reduce`]'s `out_map` must be a pure projection
+/// (`proxima-tensor/src/shape.rs:449-455`), so the two-term scatter
+/// combination cannot be `out_map` directly. When every axis has `stride =
+/// 1, dilation = 1` and every `kernel - 1 - pad` is non-negative, the
+/// scatter is an ordinary convolution over the channel-swapped, spatially
+/// flipped weight with those pads, on whichever conv lowering matches the
+/// spatial rank ([`conv1d_core`], [`conv2d_core`], [`conv3d_core`]). Every
+/// other case goes through [`convtranspose_scatter`], one masked-reduce over
+/// any axis count ([`scatter_mask_axis`] per axis).
 fn lower_convtranspose(
     program: &mut Vec<Op>,
     values: &mut BTreeMap<String, Value>,
@@ -6532,239 +6524,586 @@ fn lower_convtranspose(
 ) -> Result<(), LowerError> {
     let image = materialize_view(program, node, lookup(values, node, 0)?)?;
     let weight = materialize_view(program, node, lookup(values, node, 1)?)?;
-    let name = node.name.to_string();
-    let op_type = node.op_type.to_string();
-
-    if image.shape.len() != 4 || weight.shape.len() != 4 {
-        return Err(LowerError::UnsupportedShape { name, op_type, reason: "ConvTranspose lowering supports 2D (rank-4 NCHW image, rank-4 CiCoKhKw weight) only".to_string() });
-    }
-    let group = attr_int(node, "group").unwrap_or(1);
-    if group < 1 {
-        return Err(LowerError::UnsupportedShape {
-            name,
-            op_type,
-            reason: "ConvTranspose group attribute must be >= 1".to_string(),
-        });
-    }
-    let group = group as u64;
-    if attr_ints(node, "output_padding")
-        .is_some_and(|values| values.iter().any(|&value| value != 0))
-    {
-        return Err(LowerError::UnsupportedShape {
-            name,
-            op_type,
-            reason: "ConvTranspose lowering does not support a nonzero output_padding".to_string(),
-        });
-    }
-    let strides = attr_ints_or(node, "strides", &[1, 1]);
-    let dilations = attr_ints_or(node, "dilations", &[1, 1]);
-    if strides.len() != 2 || dilations.len() != 2 {
-        return Err(LowerError::UnsupportedShape {
-            name,
-            op_type,
-            reason: "ConvTranspose lowering supports 2D strides/dilations only".to_string(),
-        });
-    }
-    let (stride_h, stride_w) = (strides[0], strides[1]);
-    let (dilation_h, dilation_w) = (dilations[0], dilations[1]);
-
-    // ONNX ConvTranspose weight layout is `[C, M/group, kH, kW]` -- unlike
-    // ordinary `Conv`'s `[M, C/group, kH, kW]`, axis 0 is already the FULL
-    // input-channel count `C` (never divided by `group`, per the ONNX
-    // ConvTranspose spec and mirrored by every reference implementation's
-    // weight-shape doc), while axis 1 is *already* the per-group output
-    // count `M/group`. So the grouped loop slices the image's own channel
-    // axis and the weight's axis-0 by the SAME `in_channels_per_group`
-    // (both walk the same group ordering), and uses weight's axis-1 extent
-    // directly as this group's output-channel count -- no further division.
-    let in_channels = image.shape[1];
-    let weight_in_channels = weight.shape[0];
-    let out_channels_per_group = weight.shape[1];
-    let total_out_channels = out_channels_per_group * group;
-    let kernel_h = weight.shape[2];
-    let kernel_w = weight.shape[3];
-    let (pad_top, pad_left, pad_bottom, pad_right) = parse_convtranspose2d_pads(
-        node, kernel_h, kernel_w, stride_h, stride_w, dilation_h, dilation_w,
-    )?;
-
-    if weight_in_channels != in_channels {
-        return Err(LowerError::UnsupportedShape {
-            name: node.name.to_string(),
-            op_type: node.op_type.to_string(),
-            reason: format!(
-                "ConvTranspose weight in-channels {weight_in_channels} does not match image channels {in_channels}"
-            ),
-        });
-    }
-
-    let bias = optional_bias(program, values, node)?;
-    if let Some(bias) = &bias
-        && bias.shape != alloc::vec![total_out_channels]
-    {
-        return Err(LowerError::UnsupportedShape {
-            name: node.name.to_string(),
-            op_type: node.op_type.to_string(),
-            reason: "ConvTranspose bias must be a rank-1 tensor sized to the total (grouped) output channels".to_string(),
-        });
-    }
-
-    if group == 1 {
-        let result = convtranspose2d_single_group(
-            program,
-            node,
-            &image,
-            &weight,
-            bias.as_ref(),
-            kernel_h,
-            kernel_w,
-            stride_h,
-            stride_w,
-            dilation_h,
-            dilation_w,
-            pad_top,
-            pad_left,
-            pad_bottom,
-            pad_right,
-        )?;
-        bind_output(values, node, 0, result.node, result.shape);
-        return Ok(());
-    }
-
-    if in_channels % group != 0 {
-        return Err(LowerError::UnsupportedShape {
-            name: node.name.to_string(),
-            op_type: node.op_type.to_string(),
-            reason: format!(
-                "ConvTranspose image channels {in_channels} must be evenly divisible by group {group}"
-            ),
-        });
-    }
-    let in_channels_per_group = in_channels / group;
-
-    let mut accumulator: Option<Value> = None;
-    for group_index in 0..group {
-        let image_slice = slice_axis_range(
-            program,
-            &image,
-            1,
-            group_index * in_channels_per_group,
-            in_channels_per_group,
-        );
-        let weight_slice = slice_axis_range(
-            program,
-            &weight,
-            0,
-            group_index * in_channels_per_group,
-            in_channels_per_group,
-        );
-        let bias_slice = bias.as_ref().map(|bias| {
-            slice_axis_range(
-                program,
-                bias,
-                0,
-                group_index * out_channels_per_group,
-                out_channels_per_group,
-            )
-        });
-        let group_result = convtranspose2d_single_group(
-            program,
-            node,
-            &image_slice,
-            &weight_slice,
-            bias_slice.as_ref(),
-            kernel_h,
-            kernel_w,
-            stride_h,
-            stride_w,
-            dilation_h,
-            dilation_w,
-            pad_top,
-            pad_left,
-            pad_bottom,
-            pad_right,
-        )?;
-        accumulator = Some(match accumulator {
-            None => group_result,
-            Some(previous) => concat_pair(program, node, &previous, &group_result, 1)?,
-        });
-    }
-    let Some(result) = accumulator else {
-        return Err(LowerError::UnsupportedShape {
-            name: node.name.to_string(),
-            op_type: node.op_type.to_string(),
-            reason: "ConvTranspose group must be >= 1".to_string(),
-        });
+    let axes = resolve_convtranspose_axes(node, (&image, &weight))?;
+    let group = convtranspose_group(node, (&image, &weight))?;
+    let bias = convtranspose_bias(program, values, node, weight.shape[1] * group)?;
+    let operands = ConvTransposeOperands {
+        image: &image,
+        weight: &weight,
+        bias: bias.as_ref(),
     };
+    let result = convtranspose_grouped(program, node, operands, (group, &axes))?;
     bind_output(values, node, 0, result.node, result.shape);
     Ok(())
 }
 
-/// One `ConvTranspose` group's worth of compute -- [`lower_convtranspose`]'s
-/// stride-1/general dispatch, factored out so the grouped path can call it
-/// once per static channel slice (weight's `[ci, co, kh, kw]` layout puts
-/// this group's own `ci`/`co` already sliced to size by the caller) and
-/// [`concat_pair`] the results, the identical shape [`lower_conv`]'s
-/// `conv2d_core` grouped loop uses for ordinary `Conv`.
-#[allow(clippy::too_many_arguments)]
-fn convtranspose2d_single_group(
-    program: &mut Vec<Op>,
+#[derive(Clone, Copy)]
+struct ConvTransposeOperands<'value> {
+    image: &'value Value,
+    weight: &'value Value,
+    bias: Option<&'value Value>,
+}
+
+fn convtranspose_refusal(node: &NodeProto<'_>, reason: String) -> LowerError {
+    LowerError::UnsupportedShape {
+        name: node.name.to_string(),
+        op_type: node.op_type.to_string(),
+        reason,
+    }
+}
+
+fn convtranspose_length_error(
     node: &NodeProto<'_>,
-    image: &Value,
-    weight: &Value,
-    bias: Option<&Value>,
-    kernel_h: u64,
-    kernel_w: u64,
-    stride_h: i64,
-    stride_w: i64,
-    dilation_h: i64,
-    dilation_w: i64,
-    pad_top: i64,
-    pad_left: i64,
-    pad_bottom: i64,
-    pad_right: i64,
-) -> Result<Value, LowerError> {
-    if stride_h == 1 && stride_w == 1 && dilation_h == 1 && dilation_w == 1 {
-        let new_pad_top = kernel_h as i64 - 1 - pad_top;
-        let new_pad_bottom = kernel_h as i64 - 1 - pad_bottom;
-        let new_pad_left = kernel_w as i64 - 1 - pad_left;
-        let new_pad_right = kernel_w as i64 - 1 - pad_right;
-        if new_pad_top < 0 || new_pad_bottom < 0 || new_pad_left < 0 || new_pad_right < 0 {
-            return Err(LowerError::UnsupportedShape {
-                name: node.name.to_string(),
-                op_type: node.op_type.to_string(),
-                reason: "ConvTranspose lowering requires pads <= kernel_size - 1 on every side at stride=1".to_string(),
-            });
-        }
+    name: &str,
+    (got, expected): (usize, usize),
+) -> LowerError {
+    let reason = format!(
+        "ConvTranspose {name} has {got} entries, expected {expected} for this spatial rank"
+    );
+    convtranspose_refusal(node, reason)
+}
 
-        let transposed_weight = permute_value(program, weight, &[1, 0, 2, 3]);
-        let flipped_h = reverse_axis(program, &transposed_weight, 2);
-        let flipped_weight = reverse_axis(program, &flipped_h, 3);
+/// `group`, checked against the channel counts: the weight's axis 0 is the
+/// full input-channel count `C` and its axis 1 the per-group output count
+/// `M/group` (ONNX `[C, M/group, k...]` layout).
+fn convtranspose_group(
+    node: &NodeProto<'_>,
+    (image, weight): (&Value, &Value),
+) -> Result<u64, LowerError> {
+    let group = attr_int(node, "group").unwrap_or(1);
+    if group < 1 {
+        let reason = "ConvTranspose group attribute must be >= 1".to_string();
+        return Err(convtranspose_refusal(node, reason));
+    }
+    convtranspose_check_channels(node, (image.shape[1], weight.shape[0]), group as u64)?;
+    Ok(group as u64)
+}
 
-        let attrs = Conv2dAttrs {
-            stride_h: 1,
-            stride_w: 1,
-            dilation_h: 1,
-            dilation_w: 1,
-            pad_top: new_pad_top,
-            pad_left: new_pad_left,
-            pad_bottom: new_pad_bottom,
-            pad_right: new_pad_right,
-        };
-        return conv2d_core(
-            program,
-            node,
-            image,
-            &flipped_weight,
-            bias,
-            attrs,
-            Some("convtranspose2d".to_string()),
+fn convtranspose_check_channels(
+    node: &NodeProto<'_>,
+    (in_channels, weight_channels): (u64, u64),
+    group: u64,
+) -> Result<(), LowerError> {
+    if weight_channels != in_channels {
+        let reason = format!(
+            "ConvTranspose weight in-channels {weight_channels} does not match image channels {in_channels}"
         );
+        return Err(convtranspose_refusal(node, reason));
+    }
+    if in_channels % group != 0 {
+        let reason = format!(
+            "ConvTranspose image channels {in_channels} must be evenly divisible by group {group}"
+        );
+        return Err(convtranspose_refusal(node, reason));
+    }
+    Ok(())
+}
+
+fn convtranspose_bias(
+    program: &mut Vec<Op>,
+    values: &BTreeMap<String, Value>,
+    node: &NodeProto<'_>,
+    total_out_channels: u64,
+) -> Result<Option<Value>, LowerError> {
+    let Some(bias) = optional_bias(program, values, node)? else {
+        return Ok(None);
+    };
+    if bias.shape != alloc::vec![total_out_channels] {
+        let reason = "ConvTranspose bias must be a rank-1 tensor sized to the total (grouped) output channels".to_string();
+        return Err(convtranspose_refusal(node, reason));
+    }
+    Ok(Some(bias))
+}
+
+/// One spatial axis of a resolved `ConvTranspose`: `begin`/`end` are the
+/// (possibly negative) pads, `out` the output extent, `end` always derived
+/// as `plain() - begin - out` so every attribute combination agrees.
+struct ConvTransposeAxis {
+    input: i64,
+    kernel: u64,
+    stride: i64,
+    dilation: i64,
+    output_padding: i64,
+    begin: i64,
+    end: i64,
+    out: u64,
+}
+
+impl ConvTransposeAxis {
+    fn new(input: u64, kernel: u64, (stride, dilation, output_padding): (i64, i64, i64)) -> Self {
+        Self {
+            input: input as i64,
+            kernel,
+            stride,
+            dilation,
+            output_padding,
+            begin: 0,
+            end: 0,
+            out: 0,
+        }
     }
 
-    convtranspose2d_scatter(
-        program, image, weight, bias, kernel_h, kernel_w, stride_h, stride_w, dilation_h,
-        dilation_w, pad_top, pad_left, pad_bottom, pad_right,
+    fn span(&self) -> i64 {
+        (self.kernel as i64 - 1) * self.dilation + 1
+    }
+
+    fn plain(&self) -> i64 {
+        self.stride * (self.input - 1) + self.span()
+    }
+
+    fn natural(&self) -> i64 {
+        self.plain() + self.output_padding
+    }
+
+    fn place(&mut self, begin: i64, out: i64) -> bool {
+        self.begin = begin;
+        self.end = self.plain() - begin - out;
+        self.out = out.max(0) as u64;
+        out > 0
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum ConvTransposeAutoPad {
+    Explicit,
+    Valid,
+    SameUpper,
+    SameLower,
+}
+
+struct ConvTransposeRequest<'node> {
+    auto_pad: ConvTransposeAutoPad,
+    pads: Option<&'node [i64]>,
+    output_shape: Option<&'node [i64]>,
+}
+
+fn convtranspose_auto_pad(node: &NodeProto<'_>) -> Result<ConvTransposeAutoPad, LowerError> {
+    match attr_str(node, "auto_pad").unwrap_or(b"NOTSET") {
+        b"NOTSET" | b"" => Ok(ConvTransposeAutoPad::Explicit),
+        b"VALID" => Ok(ConvTransposeAutoPad::Valid),
+        b"SAME_UPPER" => Ok(ConvTransposeAutoPad::SameUpper),
+        b"SAME_LOWER" => Ok(ConvTransposeAutoPad::SameLower),
+        other => Err(convtranspose_unknown_auto_pad(node, other)),
+    }
+}
+
+fn convtranspose_unknown_auto_pad(node: &NodeProto<'_>, other: &[u8]) -> LowerError {
+    let reason = format!(
+        "ConvTranspose lowering supports auto_pad NOTSET/VALID/SAME_UPPER/SAME_LOWER only, got {}",
+        String::from_utf8_lossy(other)
+    );
+    convtranspose_refusal(node, reason)
+}
+
+fn convtranspose_list<'node>(
+    node: &'node NodeProto<'_>,
+    name: &str,
+    expected: usize,
+) -> Result<Option<&'node [i64]>, LowerError> {
+    match attr_ints(node, name) {
+        Some(list) if list.len() != expected => Err(convtranspose_length_error(
+            node,
+            name,
+            (list.len(), expected),
+        )),
+        other => Ok(other),
+    }
+}
+
+fn convtranspose_kernel_shape_check(
+    node: &NodeProto<'_>,
+    weight: &Value,
+) -> Result<(), LowerError> {
+    let spatial: Vec<i64> = weight.shape[2..]
+        .iter()
+        .map(|&extent| extent as i64)
+        .collect();
+    match attr_ints(node, "kernel_shape") {
+        Some(declared) if declared != spatial.as_slice() => {
+            let reason = format!(
+                "ConvTranspose kernel_shape {declared:?} disagrees with the weight's spatial extents {spatial:?}"
+            );
+            Err(convtranspose_refusal(node, reason))
+        }
+        _ => Ok(()),
+    }
+}
+
+fn convtranspose_request<'node>(
+    node: &'node NodeProto<'_>,
+    count: usize,
+) -> Result<ConvTransposeRequest<'node>, LowerError> {
+    Ok(ConvTransposeRequest {
+        auto_pad: convtranspose_auto_pad(node)?,
+        pads: convtranspose_list(node, "pads", 2 * count)?,
+        output_shape: convtranspose_list(node, "output_shape", count)?,
+    })
+}
+
+fn convtranspose_axis_values(
+    node: &NodeProto<'_>,
+    name: &str,
+    (count, default): (usize, i64),
+) -> Result<Vec<i64>, LowerError> {
+    let values = attr_ints_or(node, name, &alloc::vec![default; count]);
+    if values.len() != count {
+        return Err(convtranspose_length_error(
+            node,
+            name,
+            (values.len(), count),
+        ));
+    }
+    Ok(values)
+}
+
+/// The spatial axis count; the image and weight must share a rank of 3 or more.
+fn convtranspose_spatial_count(
+    node: &NodeProto<'_>,
+    (image, weight): (&Value, &Value),
+) -> Result<usize, LowerError> {
+    let rank = image.shape.len();
+    if rank < 3 || weight.shape.len() != rank {
+        let reason = "ConvTranspose needs an image of rank >= 3 and a weight of the same rank";
+        return Err(convtranspose_refusal(node, reason.to_string()));
+    }
+    Ok(rank - 2)
+}
+
+/// Every attribute combination to `(begin, end, out)` per spatial axis.
+/// `SAME_UPPER`/`SAME_LOWER` follow the spec's `total_padding` rule with the
+/// reference's floor split; `NOTSET` takes `pads` as given, or with an
+/// `output_shape` and no `pads` the reference's zero pads and the given
+/// extent. The combinations still refused are named in the errors: `SAME_*`
+/// with `pads`, `pads` with `output_shape`, an `output_shape` below the
+/// unpadded extent, and an unknown `auto_pad`.
+fn resolve_convtranspose_axes(
+    node: &NodeProto<'_>,
+    (image, weight): (&Value, &Value),
+) -> Result<Vec<ConvTransposeAxis>, LowerError> {
+    let count = convtranspose_spatial_count(node, (image, weight))?;
+    convtranspose_kernel_shape_check(node, weight)?;
+    let request = convtranspose_request(node, count)?;
+    let strides = convtranspose_axis_values(node, "strides", (count, 1))?;
+    let dilations = convtranspose_axis_values(node, "dilations", (count, 1))?;
+    let paddings = convtranspose_axis_values(node, "output_padding", (count, 0))?;
+    (0..count)
+        .map(|index| -> Result<ConvTransposeAxis, LowerError> {
+            let sizes = (strides[index], dilations[index], paddings[index]);
+            let (input, kernel) = (image.shape[2 + index], weight.shape[2 + index]);
+            let mut axis = ConvTransposeAxis::new(input, kernel, sizes);
+            convtranspose_place(node, &mut axis, index, &request)?;
+            Ok(axis)
+        })
+        .collect()
+}
+
+fn convtranspose_place(
+    node: &NodeProto<'_>,
+    axis: &mut ConvTransposeAxis,
+    index: usize,
+    request: &ConvTransposeRequest<'_>,
+) -> Result<(), LowerError> {
+    let (begin, out) = match request.auto_pad {
+        ConvTransposeAutoPad::SameUpper | ConvTransposeAutoPad::SameLower => {
+            same_placement(node, axis, index, request)?
+        }
+        _ => explicit_placement(node, axis, index, request)?,
+    };
+    if axis.place(begin, out) {
+        return Ok(());
+    }
+    let reason = format!(
+        "ConvTranspose resolves a non-positive output extent {out} on spatial axis {index}"
+    );
+    Err(convtranspose_refusal(node, reason))
+}
+
+fn same_begin(total: i64, upper: bool) -> i64 {
+    let half = total.div_euclid(2);
+    if upper { half } else { total - half }
+}
+
+fn same_placement(
+    node: &NodeProto<'_>,
+    axis: &ConvTransposeAxis,
+    index: usize,
+    request: &ConvTransposeRequest<'_>,
+) -> Result<(i64, i64), LowerError> {
+    if request.pads.is_some() {
+        let reason =
+            "ConvTranspose auto_pad SAME_UPPER/SAME_LOWER together with explicit pads is refused";
+        return Err(convtranspose_refusal(node, reason.to_string()));
+    }
+    let out = request
+        .output_shape
+        .map_or(axis.input * axis.stride, |shape| shape[index]);
+    let upper = request.auto_pad == ConvTransposeAutoPad::SameUpper;
+    Ok((same_begin(axis.natural() - out, upper), out))
+}
+
+fn explicit_placement(
+    node: &NodeProto<'_>,
+    axis: &ConvTransposeAxis,
+    index: usize,
+    request: &ConvTransposeRequest<'_>,
+) -> Result<(i64, i64), LowerError> {
+    let pads = request
+        .pads
+        .filter(|_| request.auto_pad == ConvTransposeAutoPad::Explicit);
+    match (pads, request.output_shape) {
+        (Some(_), Some(_)) => {
+            let reason = "ConvTranspose with both pads and output_shape is refused";
+            Err(convtranspose_refusal(node, reason.to_string()))
+        }
+        (Some(pads), None) => Ok(padded_placement(axis, index, pads)),
+        (None, Some(shape)) => shaped_placement(node, axis, index, shape),
+        (None, None) => Ok((0, axis.natural())),
+    }
+}
+
+fn padded_placement(axis: &ConvTransposeAxis, index: usize, pads: &[i64]) -> (i64, i64) {
+    let (begin, end) = (pads[index], pads[index + pads.len() / 2]);
+    (begin, axis.natural() - begin - end)
+}
+
+fn shaped_placement(
+    node: &NodeProto<'_>,
+    axis: &ConvTransposeAxis,
+    index: usize,
+    shape: &[i64],
+) -> Result<(i64, i64), LowerError> {
+    if shape[index] >= axis.plain() {
+        return Ok((0, shape[index]));
+    }
+    let reason = format!(
+        "ConvTranspose output_shape {} on spatial axis {index} is below the unpadded extent {}",
+        shape[index],
+        axis.plain()
+    );
+    Err(convtranspose_refusal(node, reason))
+}
+
+fn convtranspose_join(
+    program: &mut Vec<Op>,
+    node: &NodeProto<'_>,
+    previous: Option<Value>,
+    part: Value,
+) -> Result<Value, LowerError> {
+    match previous {
+        None => Ok(part),
+        Some(previous) => concat_pair(program, node, &previous, &part, 1),
+    }
+}
+
+fn convtranspose_grouped(
+    program: &mut Vec<Op>,
+    node: &NodeProto<'_>,
+    operands: ConvTransposeOperands<'_>,
+    (group, axes): (u64, &[ConvTransposeAxis]),
+) -> Result<Value, LowerError> {
+    if group == 1 {
+        return convtranspose_single_group(program, node, operands, axes);
+    }
+    let mut accumulator = None;
+    for index in 0..group {
+        let part = convtranspose_group_part(program, node, operands, (index, group, axes))?;
+        accumulator = Some(convtranspose_join(program, node, accumulator, part)?);
+    }
+    accumulator
+        .ok_or_else(|| convtranspose_refusal(node, "ConvTranspose group must be >= 1".to_string()))
+}
+
+fn convtranspose_group_part(
+    program: &mut Vec<Op>,
+    node: &NodeProto<'_>,
+    operands: ConvTransposeOperands<'_>,
+    (index, group, axes): (u64, u64, &[ConvTransposeAxis]),
+) -> Result<Value, LowerError> {
+    let (image, weight, bias) = convtranspose_group_slices(program, operands, (index, group));
+    let sliced = ConvTransposeOperands {
+        image: &image,
+        weight: &weight,
+        bias: bias.as_ref(),
+    };
+    convtranspose_single_group(program, node, sliced, axes)
+}
+
+fn convtranspose_group_slices(
+    program: &mut Vec<Op>,
+    operands: ConvTransposeOperands<'_>,
+    (index, group): (u64, u64),
+) -> (Value, Value, Option<Value>) {
+    let in_per_group = operands.image.shape[1] / group;
+    let out_per_group = operands.weight.shape[1];
+    let image = slice_channels(program, operands.image, 1, (index, in_per_group));
+    let weight = slice_channels(program, operands.weight, 0, (index, in_per_group));
+    let bias = operands
+        .bias
+        .map(|bias| slice_channels(program, bias, 0, (index, out_per_group)));
+    (image, weight, bias)
+}
+
+fn slice_channels(
+    program: &mut Vec<Op>,
+    value: &Value,
+    axis: usize,
+    (index, per_group): (u64, u64),
+) -> Value {
+    slice_axis_range(program, value, axis, index * per_group, per_group)
+}
+
+/// Per-axis `(kernel - 1 - begin, kernel - 1 - end)` pads of the equivalent
+/// ordinary convolution, or `None` unless every axis has `stride = 1`,
+/// `dilation = 1`, a conv lowering exists for the spatial rank (1 to 3) and
+/// no pad is negative.
+fn convtranspose_conv_pads(axes: &[ConvTransposeAxis]) -> Option<Vec<(i64, i64)>> {
+    if !(1..=3).contains(&axes.len()) {
+        return None;
+    }
+    if axes
+        .iter()
+        .any(|axis| axis.stride != 1 || axis.dilation != 1)
+    {
+        return None;
+    }
+    let flip = |axis: &ConvTransposeAxis| {
+        let top = axis.kernel as i64 - 1;
+        (top - axis.begin, top - axis.end)
+    };
+    let pads: Vec<(i64, i64)> = axes.iter().map(flip).collect();
+    pads.iter()
+        .all(|&(first, last)| first >= 0 && last >= 0)
+        .then_some(pads)
+}
+
+/// The weight with its channel axes swapped and every spatial axis reversed.
+fn convtranspose_flipped_weight(program: &mut Vec<Op>, weight: &Value) -> Value {
+    let rank = weight.shape.len();
+    let mut perm: Vec<u16> = (0..rank as u16).collect();
+    perm.swap(0, 1);
+    let transposed = permute_value(program, weight, &perm);
+    (2..rank).fold(transposed, |current, axis| {
+        reverse_axis(program, &current, axis)
+    })
+}
+
+fn convtranspose_single_group(
+    program: &mut Vec<Op>,
+    node: &NodeProto<'_>,
+    operands: ConvTransposeOperands<'_>,
+    axes: &[ConvTransposeAxis],
+) -> Result<Value, LowerError> {
+    let Some(pads) = convtranspose_conv_pads(axes) else {
+        let (image, weight, bias) = (operands.image, operands.weight, operands.bias);
+        return Ok(convtranspose_scatter(program, (image, weight, bias), axes));
+    };
+    let flipped = convtranspose_flipped_weight(program, operands.weight);
+    let flipped_operands = ConvTransposeOperands {
+        weight: &flipped,
+        ..operands
+    };
+    convtranspose_conv_form(program, node, flipped_operands, &pads)
+}
+
+/// The conv lowering matching the spatial rank, fed the transposed
+/// relation's stride-1 attributes.
+fn convtranspose_conv_form(
+    program: &mut Vec<Op>,
+    node: &NodeProto<'_>,
+    operands: ConvTransposeOperands<'_>,
+    pads: &[(i64, i64)],
+) -> Result<Value, LowerError> {
+    match *pads {
+        [width] => conv_form_1d(program, node, operands, width),
+        [height, width] => conv_form_2d(program, node, operands, (height, width)),
+        [depth, height, width] => conv_form_3d(program, node, operands, [depth, height, width]),
+        _ => Err(convtranspose_refusal(node, CONV_FORM_RANKS.to_string())),
+    }
+}
+
+const CONV_FORM_RANKS: &str = "ConvTranspose conv form needs 1 to 3 spatial axes";
+
+fn conv_form_1d(
+    program: &mut Vec<Op>,
+    node: &NodeProto<'_>,
+    operands: ConvTransposeOperands<'_>,
+    width: (i64, i64),
+) -> Result<Value, LowerError> {
+    let attrs = conv_unit_attrs((0, 0), width);
+    conv1d_core(
+        program,
+        node,
+        operands.image,
+        operands.weight,
+        operands.bias,
+        attrs,
     )
+}
+
+fn conv_form_2d(
+    program: &mut Vec<Op>,
+    node: &NodeProto<'_>,
+    operands: ConvTransposeOperands<'_>,
+    (height, width): ((i64, i64), (i64, i64)),
+) -> Result<Value, LowerError> {
+    let attrs = conv_unit_attrs(height, width);
+    let (image, weight, bias) = (operands.image, operands.weight, operands.bias);
+    conv2d_core(
+        program,
+        node,
+        image,
+        weight,
+        bias,
+        attrs,
+        Some("convtranspose2d".to_string()),
+    )
+}
+
+fn conv_form_3d(
+    program: &mut Vec<Op>,
+    node: &NodeProto<'_>,
+    operands: ConvTransposeOperands<'_>,
+    pads: [(i64, i64); 3],
+) -> Result<Value, LowerError> {
+    let attrs = conv3d_unit_attrs(pads);
+    conv3d_core(
+        program,
+        node,
+        operands.image,
+        operands.weight,
+        operands.bias,
+        attrs,
+    )
+}
+
+fn conv_unit_attrs(height: (i64, i64), width: (i64, i64)) -> Conv2dAttrs {
+    Conv2dAttrs {
+        stride_h: 1,
+        stride_w: 1,
+        dilation_h: 1,
+        dilation_w: 1,
+        pad_top: height.0,
+        pad_left: width.0,
+        pad_bottom: height.1,
+        pad_right: width.1,
+    }
+}
+
+fn conv3d_unit_attrs([depth, height, width]: [(i64, i64); 3]) -> Conv3dAttrs {
+    Conv3dAttrs {
+        stride_d: 1,
+        stride_h: 1,
+        stride_w: 1,
+        dilation_d: 1,
+        dilation_h: 1,
+        dilation_w: 1,
+        pad_d0: depth.0,
+        pad_h0: height.0,
+        pad_w0: width.0,
+        pad_d1: depth.1,
+        pad_h1: height.1,
+        pad_w1: width.1,
+    }
 }
 
 /// One position axis of the general `ConvTranspose` scatter relation
@@ -6856,127 +7195,133 @@ fn scatter_mask_axis(
     )
 }
 
-/// The general (any `stride`/`dilation`) `ConvTranspose`, `group = 1`: a
+/// The general `ConvTranspose`, `group = 1`, over any spatial axis count: a
 /// masked-reduce scatter that widens its iteration space one axis at a time
-/// -- `n`/`ci`/`iy`/`ix` (image) times `ci`/`co`/`ky`/`kx` (weight) first
-/// (rank 7, `ci` reduced immediately by being shared), then the `oy` mask
-/// folds in (rank 8), then the `ox` mask (rank 9), each step's own two
-/// operands covering that step's whole iteration space -- `shape::infer`
-/// resolves an axis's extent from a single node's operands, never across a
-/// chain, which is why this cannot be one 9-operand product. `n`/`co`/`oy`/
-/// `ox` stay free (pure projections) into the final [`build_reduce`];
-/// `ci`/`iy`/`ix`/`ky`/`kx` reduce away. The two spatial `Equal` masks from
-/// [`scatter_mask_axis`] gate which `(iy, ky)`/`(ix, kx)` pairs actually
-/// contribute to each `(oy, ox)`. See [`lower_convtranspose`]'s own doc for
-/// why `Op::Reduce`'s pure-projection `out_map` rules out a fused `IndexMap`
-/// here, and this function's cost is `O(out_h*out_w*in_h*in_w*kh*kw)` per
-/// the same doc's `O(out_h*in_h*kh)`-per-axis accounting.
-#[allow(clippy::too_many_arguments)]
-fn convtranspose2d_scatter(
+/// -- `shape::infer` resolves an axis's extent from a single node's
+/// operands, never across a chain, so each output axis folds in through its
+/// own [`scatter_mask_axis`] product. Axis layout: `0 = n`, `1 = co`, `2 =
+/// ci`, then one input axis, one kernel axis and one output axis per spatial
+/// axis (each block `count` long, in that order). `n`/`co`/outputs stay free
+/// (pure projections) into the final [`build_reduce`]; everything else
+/// reduces away. Cost is the product of the output, input and kernel extents.
+fn convtranspose_scatter(
     program: &mut Vec<Op>,
-    image: &Value,
-    weight: &Value,
-    bias: Option<&Value>,
-    kernel_h: u64,
-    kernel_w: u64,
-    stride_h: i64,
-    stride_w: i64,
-    dilation_h: i64,
-    dilation_w: i64,
-    pad_top: i64,
-    pad_left: i64,
-    pad_bottom: i64,
-    pad_right: i64,
-) -> Result<Value, LowerError> {
-    let batch = image.shape[0];
-    let in_h = image.shape[2];
-    let in_w = image.shape[3];
-    let out_channels = weight.shape[1];
+    (image, weight, bias): (&Value, &Value, Option<&Value>),
+    axes: &[ConvTransposeAxis],
+) -> Value {
+    let count = axes.len();
+    let mut current = scatter_image_times_weight(program, (image, weight), count);
+    for (index, axis) in axes.iter().enumerate() {
+        current = scatter_mask_step(program, current, axis, (index, count));
+    }
+    let reduced = scatter_reduce(program, current, count);
+    let mut out_shape = alloc::vec![image.shape[0], weight.shape[1]];
+    out_shape.extend(axes.iter().map(|axis| axis.out));
+    scatter_with_bias(program, reduced, bias, out_shape)
+}
 
-    let out_h = ((in_h as i64 - 1) * stride_h - pad_top - pad_bottom
-        + dilation_h * (kernel_h as i64 - 1)
-        + 1)
-    .max(0) as u64;
-    let out_w = ((in_w as i64 - 1) * stride_w - pad_left - pad_right
-        + dilation_w * (kernel_w as i64 - 1)
-        + 1)
-    .max(0) as u64;
-
-    let mask_h = scatter_mask_axis(
-        program, out_h, in_h, kernel_h, stride_h, dilation_h, pad_top,
-    );
-    let mask_w = scatter_mask_axis(
-        program, out_w, in_w, kernel_w, stride_w, dilation_w, pad_left,
-    );
-
-    // Each of the three products below must, on its own, cover every axis
-    // of its own iteration space from its two operands (`shape::infer`
-    // resolves an iteration axis's extent from a single node's operands,
-    // never across the chain) -- so `oy`/`ox` are folded in one at a time,
-    // widening the iteration space only once a mask supplies that axis's
-    // pure projection. Final axis order: 0=n 1=co 2=ci 3=iy 4=ix 5=ky 6=kx
-    // 7=oy 8=ox.
-    let reduce_space = projection(7, &[0, 2, 3, 4]); // image: n, ci, iy, ix
-    let weight_pattern = projection(7, &[2, 1, 5, 6]); // weight: ci, co, kh, kw
-    let image_times_weight = build_elementwise(
-        program,
-        ScalarOp::Multiply,
-        alloc::vec![
-            (image.node, IndexMap::Affine(reduce_space)),
-            (weight.node, IndexMap::Affine(weight_pattern))
-        ],
-    );
-
-    let step1_pattern = projection(8, &[0, 1, 2, 3, 4, 5, 6]);
-    let mask_h_pattern = projection(8, &[7, 3, 5]); // mask_h: oy, iy, ky
-    let masked_h = build_elementwise(
-        program,
-        ScalarOp::Multiply,
-        alloc::vec![
-            (image_times_weight, IndexMap::Affine(step1_pattern)),
-            (mask_h, IndexMap::Affine(mask_h_pattern))
-        ],
-    );
-
-    let step2_pattern = projection(9, &[0, 1, 2, 3, 4, 5, 6, 7]);
-    let mask_w_pattern = projection(9, &[8, 4, 6]); // mask_w: ox, ix, kx
-    let masked = build_elementwise(
-        program,
-        ScalarOp::Multiply,
-        alloc::vec![
-            (masked_h, IndexMap::Affine(step2_pattern)),
-            (mask_w, IndexMap::Affine(mask_w_pattern))
-        ],
-    );
-
-    let out_shape = alloc::vec![batch, out_channels, out_h, out_w];
-    let reduced = build_reduce(
+fn scatter_reduce(program: &mut Vec<Op>, current: NodeId, count: usize) -> NodeId {
+    let rank = 3 + 3 * count;
+    let kept = scatter_axes(&[0, 1], 3 + 2 * count, count);
+    build_reduce(
         program,
         ScalarOp::Add,
         ReduceInit::Zero,
-        masked,
-        identity_pattern(9),
-        projection(9, &[0, 1, 7, 8]),
-        Some("convtranspose2d_scatter".to_string()),
-    );
+        current,
+        identity_pattern(rank),
+        projection(rank as u16, &kept),
+        Some("convtranspose_scatter".to_string()),
+    )
+}
 
-    let result = match bias {
-        Some(bias) => build_elementwise(
-            program,
-            ScalarOp::Add,
-            alloc::vec![
-                (reduced, IndexMap::Affine(identity_pattern(4))),
-                (bias.node, IndexMap::Affine(projection(4, &[1])))
-            ],
-        ),
+/// `lead` followed by `count` consecutive axes starting at `first`.
+fn scatter_axes(lead: &[u16], first: usize, count: usize) -> Vec<u16> {
+    let mut axes = lead.to_vec();
+    axes.extend((0..count).map(|offset| (first + offset) as u16));
+    axes
+}
+
+fn scatter_image_times_weight(
+    program: &mut Vec<Op>,
+    (image, weight): (&Value, &Value),
+    count: usize,
+) -> NodeId {
+    let rank = (3 + 2 * count) as u16;
+    let image_axes = scatter_axes(&[0, 2], 3, count);
+    let weight_axes = scatter_axes(&[2, 1], 3 + count, count);
+    build_elementwise(
+        program,
+        ScalarOp::Multiply,
+        alloc::vec![
+            (image.node, IndexMap::Affine(projection(rank, &image_axes))),
+            (
+                weight.node,
+                IndexMap::Affine(projection(rank, &weight_axes))
+            )
+        ],
+    )
+}
+
+fn scatter_axis_mask(program: &mut Vec<Op>, axis: &ConvTransposeAxis) -> NodeId {
+    let extents = (axis.out, axis.input as u64, axis.kernel);
+    scatter_mask_axis(
+        program,
+        extents.0,
+        extents.1,
+        extents.2,
+        axis.stride,
+        axis.dilation,
+        axis.begin,
+    )
+}
+
+fn scatter_mask_step(
+    program: &mut Vec<Op>,
+    current: NodeId,
+    axis: &ConvTransposeAxis,
+    (index, count): (usize, usize),
+) -> NodeId {
+    let mask = scatter_axis_mask(program, axis);
+    let rank = (3 + 2 * count + index + 1) as u16;
+    let carried: Vec<u16> = (0..rank - 1).collect();
+    let mask_axes = [rank - 1, (3 + index) as u16, (3 + count + index) as u16];
+    build_elementwise(
+        program,
+        ScalarOp::Multiply,
+        alloc::vec![
+            (current, IndexMap::Affine(projection(rank, &carried))),
+            (mask, IndexMap::Affine(projection(rank, &mask_axes)))
+        ],
+    )
+}
+
+fn scatter_with_bias(
+    program: &mut Vec<Op>,
+    reduced: NodeId,
+    bias: Option<&Value>,
+    out_shape: Vec<u64>,
+) -> Value {
+    let node = match bias {
+        Some(bias) => scatter_bias_add(program, reduced, bias, out_shape.len()),
         None => reduced,
     };
-    Ok(Value {
-        node: result,
+    Value {
+        node,
         shape: out_shape,
         view: None,
         flatten_source: None,
-    })
+    }
+}
+
+fn scatter_bias_add(program: &mut Vec<Op>, reduced: NodeId, bias: &Value, rank: usize) -> NodeId {
+    build_elementwise(
+        program,
+        ScalarOp::Add,
+        alloc::vec![
+            (reduced, IndexMap::Affine(identity_pattern(rank))),
+            (bias.node, IndexMap::Affine(projection(rank as u16, &[1])))
+        ],
+    )
 }
 
 /// One `stride*out + dilation*kernel` window term -- `map.rs`'s
@@ -7420,89 +7765,6 @@ fn same_pad_axis(
         (large as i64, small as i64)
     } else {
         (small as i64, large as i64)
-    }
-}
-
-/// [`same_pad_axis`]'s `ConvTranspose` sibling: the ONNX `ConvTranspose`
-/// `auto_pad` rule is `total_padding[i] = stride[i]*(in[i]-1) +
-/// output_padding[i] + ((kernel[i]-1)*dilation[i]+1) - output[i]`, with
-/// `output[i] = in[i]*stride[i]` when no explicit `output_shape` is given
-/// (this module never lowers one -- see [`lower_convtranspose`]'s own
-/// `output_padding` rejection). Substituting collapses the `in[i]` term
-/// entirely: `total_padding[i] = ((kernel[i]-1)*dilation[i]+1) -
-/// stride[i]`, independent of the input extent -- still the same
-/// even/odd-split-by-`lower` composition [`same_pad_axis`] already builds,
-/// just a different total. A negative total (kernel span smaller than
-/// stride) is a crop [`pad_axis`]'s `u64` before/after cannot express, so
-/// the caller turns that into a named [`LowerError::UnsupportedShape`]
-/// rather than wrapping to a huge padding.
-fn same_pad_axis_convtranspose(
-    kernel_extent: u64,
-    stride: i64,
-    dilation: i64,
-    lower: bool,
-) -> Option<(i64, i64)> {
-    let span = (dilation as u64) * kernel_extent.saturating_sub(1) + 1;
-    let total = span as i64 - stride;
-    if total < 0 {
-        return None;
-    }
-    let small = total / 2;
-    let large = total - small;
-    Some(if lower {
-        (large, small)
-    } else {
-        (small, large)
-    })
-}
-
-/// `ConvTranspose`'s `strides`/`dilations`/`auto_pad` resolution --
-/// [`parse_conv2d_attrs`]'s sibling, sharing its `NOTSET`/`VALID`
-/// explicit-`pads` handling verbatim and swapping in
-/// [`same_pad_axis_convtranspose`] for `SAME_UPPER`/`SAME_LOWER` (ordinary
-/// `Conv`'s forward `same_pad_axis` computes the wrong total for the
-/// transposed relation -- see that function's own doc).
-#[allow(clippy::too_many_arguments)]
-fn parse_convtranspose2d_pads(
-    node: &NodeProto<'_>,
-    kernel_h: u64,
-    kernel_w: u64,
-    stride_h: i64,
-    stride_w: i64,
-    dilation_h: i64,
-    dilation_w: i64,
-) -> Result<(i64, i64, i64, i64), LowerError> {
-    let name = node.name.to_string();
-    let op_type = node.op_type.to_string();
-    let auto_pad = attr_str(node, "auto_pad").unwrap_or(b"NOTSET");
-    match auto_pad {
-        b"NOTSET" => {
-            let pads = attr_ints_or(node, "pads", &[0, 0, 0, 0]);
-            if pads.len() != 4 {
-                return Err(LowerError::UnsupportedShape {
-                    name,
-                    op_type,
-                    reason: "ConvTranspose lowering supports 2D pads only".to_string(),
-                });
-            }
-            Ok((pads[0], pads[1], pads[2], pads[3]))
-        }
-        b"VALID" => Ok((0, 0, 0, 0)),
-        b"SAME_UPPER" | b"SAME_LOWER" => {
-            let lower = auto_pad == b"SAME_LOWER";
-            let (top, bottom) = same_pad_axis_convtranspose(kernel_h, stride_h, dilation_h, lower)
-                .ok_or_else(|| LowerError::UnsupportedShape { name: name.clone(), op_type: op_type.clone(), reason: "ConvTranspose SAME auto_pad requires stride <= the kernel's dilated span on the height axis".to_string() })?;
-            let (left, right) = same_pad_axis_convtranspose(kernel_w, stride_w, dilation_w, lower)
-                .ok_or_else(|| LowerError::UnsupportedShape { name: name.clone(), op_type: op_type.clone(), reason: "ConvTranspose SAME auto_pad requires stride <= the kernel's dilated span on the width axis".to_string() })?;
-            Ok((top, left, bottom, right))
-        }
-        _ => Err(LowerError::UnsupportedShape {
-            name,
-            op_type,
-            reason:
-                "ConvTranspose lowering supports auto_pad NOTSET/VALID/SAME_UPPER/SAME_LOWER only"
-                    .to_string(),
-        }),
     }
 }
 
@@ -12318,7 +12580,7 @@ mod tests {
     /// axis (the *full* input-channel axis, per the ONNX `[C, M/group, kH,
     /// kW]` weight layout -- see that function's own doc for why this is
     /// axis 0, not axis 1) by the same `in_channels_per_group`, running
-    /// [`convtranspose2d_single_group`] once per group and [`concat_pair`]ing
+    /// [`convtranspose_single_group`] once per group and [`concat_pair`]ing
     /// the results along the output-channel axis. Channel 0 reproduces
     /// [`convtranspose_stride1_no_pad_produces_the_full_output`]'s hand-derived
     /// `3x3`; channel 1 is the same image doubled through the same weight,
@@ -12388,11 +12650,11 @@ mod tests {
     }
 
     /// `ConvTranspose` with `auto_pad = SAME_UPPER`, `strides = [2, 2]`,
-    /// a `3x3` kernel: [`same_pad_axis_convtranspose`]'s `total_padding =
+    /// a `3x3` kernel: [`resolve_convtranspose_axes`]'s `total_padding =
     /// span - stride = ((3-1)*1+1) - 2 = 1` splits to `pad_top = 0,
     /// pad_bottom = 1` (the smaller half first, ONNX's `SAME_UPPER`
     /// convention), sizing the output to exactly `in * stride = 4` per the
-    /// ONNX `auto_pad` rule -- [`same_pad_axis_convtranspose`]'s own doc.
+    /// ONNX `auto_pad` rule -- [`resolve_convtranspose_axes`]'s own doc.
     /// All-ones weights make each output cell a plain count-weighted sum of
     /// the `iy in row_set(oy)`, `ix in col_set(ox)` input cells, hand-derived
     /// from the `oy = iy*stride + ky - pad_top` relation directly (not a
@@ -12455,7 +12717,7 @@ mod tests {
     }
 
     /// `ConvTranspose` with `strides = [2, 2]`: the general masked-reduce
-    /// scatter [`convtranspose2d_scatter`] composes -- a `2x2` image against
+    /// scatter [`convtranspose_scatter`] composes -- a `2x2` image against
     /// a `2x2` kernel produces the "spread apart, overlap-add" `4x4` output
     /// the direct `out[iy*stride+ky, ix*stride+kx] += x[iy,ix]*w[ky,kx]`
     /// scatter definition gives, hand-verified per output cell.
