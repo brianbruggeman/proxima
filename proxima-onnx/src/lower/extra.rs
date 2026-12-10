@@ -1025,7 +1025,7 @@ pub(super) fn lower_clip(
 /// negatives wrapped, an empty set meaning every axis unless
 /// `noop_with_empty_axes` is set, in which case `axes` stays empty and
 /// [`reduce_over`] passes its source through. `kept` is the complement, the
-/// axes the physical [`Op::Reduce`] keeps, exactly [`super::lower_reduce`]'s.
+/// axes the physical [`Op::Reduce`] keeps, the complement of the reduced axes.
 struct ReducePlan {
     input: Value,
     axes: Vec<usize>,
@@ -1033,7 +1033,7 @@ struct ReducePlan {
     keepdims: bool,
 }
 
-pub(super) fn reduce_axes(node: &NodeProto<'_>, fold: &FoldState) -> Result<Vec<i64>, LowerError> {
+fn reduce_axes(node: &NodeProto<'_>, fold: &FoldState) -> Result<Vec<i64>, LowerError> {
     if optional_input(node, 1).is_some() {
         return constant_operand(node, fold, 1);
     }
@@ -1095,7 +1095,7 @@ fn reduce_over(
 
 /// Binds a reduction's result. `keepdims = 0` binds the kept-axes shape;
 /// `keepdims = 1` reinserts the reduced axes as virtual size-1 axes through
-/// [`Value::view`], the aliasing [`super::lower_reduce_mean`] uses, so the
+/// [`Value::view`], the aliasing [`lower_reduce_mean`] uses too, so the
 /// physical node (and a graph output reading it directly) keeps the pruned
 /// shape.
 fn bind_reduced(
@@ -1241,7 +1241,7 @@ pub(super) fn lower_reduce_mean(
 
 /// `ReduceL1(data, axes?; keepdims = 1, noop_with_empty_axes = 0)`:
 /// `ReduceSum(abs(x))`, `abs` being [`lower_abs`]'s `max(x, -x)` at the
-/// input's rank and the sum the same `Reduce(+)` [`super::lower_reduce`]
+/// input's rank and the sum the same `Reduce(+)` [`lower_reduce_sum`]
 /// builds. With an empty axes set and `noop_with_empty_axes` the reduction
 /// is the identity and the result is `abs(x)`, as Operators.md states.
 pub(super) fn lower_reduce_l1(
@@ -1301,7 +1301,7 @@ pub(super) fn lower_reduce_sum_square(
 }
 
 /// `ReduceLogSum(data, axes?; keepdims = 1, noop_with_empty_axes = 0)`:
-/// `ln(ReduceSum(x))`, the `Reduce(+)` [`super::lower_reduce`] builds and one
+/// `ln(ReduceSum(x))`, the `Reduce(+)` [`lower_reduce_sum`] builds and one
 /// [`ScalarOp::Logarithm`] at the kept rank. With a no-op reduction that is
 /// `ln(x)`, as Operators.md states.
 pub(super) fn lower_reduce_log_sum(
@@ -1437,7 +1437,7 @@ pub(super) fn lower_variadic(
 
 /// `Mean(data_0, ...)`: [`lower_variadic`]'s broadcast sum times a rank-0
 /// `1 / n` [`Op::Constant`] (`n` the input count), the multiply
-/// [`super::lower_reduce_mean`] uses for its `1 / N`. One input is returned
+/// [`lower_reduce_mean`] uses for its `1 / N`. One input is returned
 /// as is.
 pub(super) fn lower_mean(
     program: &mut Vec<Op>,
@@ -1607,7 +1607,7 @@ fn mean_of(program: &mut Vec<Op>, plan: &ReducePlan, source: NodeId) -> NodeId {
 /// `GlobalAveragePool(X)`: the mean over every spatial axis `[2, rank)`,
 /// kept as size-1 axes. A [`ReducePlan`] over the spatial axes feeds
 /// [`reduce_over`]'s `Reduce(+)` and one divide by the constant `count`
-/// at the kept rank, the same sum-then-scale [`super::lower_reduce_mean`]
+/// at the kept rank, the same sum-then-scale [`lower_reduce_mean`]
 /// builds; [`bind_reduced`] reinserts the spatial axes as virtual size-1
 /// axes. Rank below 3 and a zero-extent spatial axis are typed errors.
 pub(super) fn lower_global_average_pool(
@@ -1624,7 +1624,7 @@ pub(super) fn lower_global_average_pool(
 /// `GlobalMaxPool(X)`: the maximum over every spatial axis `[2, rank)`, kept
 /// as size-1 axes. The same [`global_plan`] as [`lower_global_average_pool`]
 /// feeding [`reduce_over`]'s `Reduce(maximum)` from negative infinity, the
-/// body [`super::lower_reduce`] uses for `ReduceMax`, so an all-negative
+/// body [`lower_reduce_max`] uses for `ReduceMax`, so an all-negative
 /// plane still reports its largest element rather than zero.
 pub(super) fn lower_global_max_pool(
     program: &mut Vec<Op>,
