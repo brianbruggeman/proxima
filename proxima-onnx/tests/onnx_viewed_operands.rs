@@ -1279,3 +1279,52 @@ fn concat_of_a_reshape_merged_value_and_a_plain_one_joins_each_row() -> TestResu
     assert_close!("viewed", actual, expected, &[1, 2, 8]);
     Ok(())
 }
+
+fn counted(name: &'static str, dims: &[i64]) -> TensorProto<'static> {
+    let count: i64 = dims.iter().product();
+    let data: Vec<ConstantLiteral> = (1..=count).map(|value| value as ConstantLiteral).collect();
+    float_tensor(name, dims, &data)
+}
+
+/// [2,3,5] flattened at axis 1 is [2,15]: row r holds x[r,j,k] at column
+/// 5j+k. A [3,5] scale flattened at axis 0 is [1,15] with column 5j+k holding
+/// s[j,k], so the product at (r, 5j+k) is x[r,j,k]*s[j,k]: counting values give
+/// (c+1)*(c+1) for row 0 and (16+c)*(c+1) for row 1, c = 5j+k.
+#[test]
+fn a_flattened_scale_over_other_merged_axes_multiplies_each_flattened_column() -> TestResult {
+    let nodes = vec![
+        node("Flatten", &["x"], "fx", vec![int_attribute("axis", 1)]),
+        node("Flatten", &["s"], "fs", vec![int_attribute("axis", 0)]),
+        node("Mul", &["fx", "fs"], "y", vec![]),
+    ];
+    let parameters = vec![counted("x", &[2, 3, 5]), counted("s", &[3, 5])];
+
+    let actual = run(nodes, parameters)?;
+
+    let expected = [
+        1.0, 4.0, 9.0, 16.0, 25.0, 36.0, 49.0, 64.0, 81.0, 100.0, 121.0, 144.0, 169.0, 196.0,
+        225.0, 16.0, 34.0, 54.0, 76.0, 100.0, 126.0, 154.0, 184.0, 216.0, 250.0, 286.0, 324.0,
+        364.0, 406.0, 450.0,
+    ];
+    assert_close!("flattened scale", actual, expected, &[2, 15]);
+    Ok(())
+}
+
+/// A [2,2] scale flattened at axis 0 is the row [1,2,3,4]; it broadcasts
+/// over the three rows of a plain [3,4] counting input: column c scales by c+1.
+#[test]
+fn a_flattened_row_broadcasts_over_a_plain_operand_of_more_rows() -> TestResult {
+    let nodes = vec![
+        node("Flatten", &["s"], "fs", vec![int_attribute("axis", 0)]),
+        node("Mul", &["p", "fs"], "y", vec![]),
+    ];
+    let parameters = vec![counted("p", &[3, 4]), counted("s", &[2, 2])];
+
+    let actual = run(nodes, parameters)?;
+
+    let expected = [
+        1.0, 4.0, 9.0, 16.0, 5.0, 12.0, 21.0, 32.0, 9.0, 20.0, 33.0, 48.0,
+    ];
+    assert_close!("flattened row", actual, expected, &[3, 4]);
+    Ok(())
+}

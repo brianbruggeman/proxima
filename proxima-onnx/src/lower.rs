@@ -1875,10 +1875,43 @@ fn lower_pointwise(
     body: ScalarOp,
     inputs: &[&Value],
 ) -> Result<(), LowerError> {
-    let read = physical_read(node, inputs)?;
+    let settled = settle_flattened(program, node, inputs)?;
+    let inputs: Vec<&Value> = settled.iter().collect();
+    let read = physical_read(node, &inputs)?;
     let id = build_pointwise(program, body, inputs.iter().map(|value| value.node), &read);
     extra::bind_value(values, node, read.output(id));
     Ok(())
+}
+
+/// The operands of one pointwise op with every flattened operand the shared
+/// read cannot cover copied out through [`materialize_merged`] (146's merge
+/// read): one that is narrower than the broadcast shape, or a second one
+/// merging different real axes. The one flattened operand at the broadcast
+/// shape stays deferred, so a lone flattened operand reads as before.
+fn settle_flattened(
+    program: &mut Vec<Op>,
+    node: &NodeProto<'_>,
+    inputs: &[&Value],
+) -> Result<Vec<Value>, LowerError> {
+    let shaped: Vec<&Value> = inputs
+        .iter()
+        .copied()
+        .filter(|value| !value.shape.is_empty())
+        .collect();
+    let out_shape = joined_shape(node, &shaped)?;
+    let keeper = inputs
+        .iter()
+        .find(|value| value.flatten_source.is_some() && value.shape == out_shape)
+        .map(|value| &value.flatten_source);
+    inputs
+        .iter()
+        .map(|value| match value.flatten_source {
+            Some(_) if Some(&value.flatten_source) != keeper => {
+                materialize_merged(program, node, value)
+            }
+            _ => Ok((*value).clone()),
+        })
+        .collect()
 }
 
 /// The one broadcast-materialize: `value` read through [`operand_pattern`]
