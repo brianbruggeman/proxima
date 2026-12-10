@@ -886,11 +886,11 @@ fn absorb_unit_tail(runs: &mut [AxisRun], (input, output): (&[u64], &[u64])) -> 
     }
 }
 
-fn mixed_runs_refusal(node: &NodeProto<'_>, input: &[u64], output: &[u64]) -> LowerError {
+fn unmatched_axes_refusal(node: &NodeProto<'_>, input: &[u64], output: &[u64]) -> LowerError {
     reject(
         node,
         format!(
-            "Reshape from {input:?} to {output:?} has a run of axes that both merges and splits, or leaves a unit axis unmatched; only runs that merge several input axes into one or split one into several are supported"
+            "Reshape from {input:?} to {output:?} leaves a unit axis unmatched; every run of axes must merge, split or merge then split"
         ),
     )
 }
@@ -906,12 +906,8 @@ pub(super) fn reshape_axis_runs(
     input: &Value,
     out_shape: &[u64],
 ) -> Result<Value, LowerError> {
-    let refusal = || mixed_runs_refusal(node, &input.shape, out_shape);
+    let refusal = || unmatched_axes_refusal(node, &input.shape, out_shape);
     let runs = partition_axis_runs(&input.shape, out_shape).ok_or_else(refusal)?;
-    let mixed = |run: &AxisRun| run.input.len() > 1 && run.output.len() > 1;
-    if runs.iter().any(mixed) {
-        return Err(refusal());
-    }
     let start = Value::leaf(input.node, input.shape.clone());
     let site = (node, input.shape.as_slice(), out_shape);
     runs.iter().try_fold(start, |value, run| {
@@ -926,16 +922,14 @@ fn apply_axis_run(
     run: &AxisRun,
 ) -> Result<Value, LowerError> {
     let (_, input, output) = site;
-    match (run.input.len(), run.output.len()) {
-        (_, 1) if run.input.len() > 1 => {
-            let extents = &input[run.input.clone()];
-            merge_axis_run(program, site, (value, run.output.start), extents)
-        }
-        (1, _) if run.output.len() > 1 => {
-            let tail = &output[run.output.clone()];
-            split_axis_run(program, site, (value, run.output.start), tail)
-        }
-        _ => Ok(value.clone()),
+    let at = run.output.start;
+    let merged = match run.input.len() {
+        1 => value.clone(),
+        _ => merge_axis_run(program, site, (value, at), &input[run.input.clone()])?,
+    };
+    match run.output.len() {
+        1 => Ok(merged),
+        _ => split_axis_run(program, site, (&merged, at), &output[run.output.clone()]),
     }
 }
 

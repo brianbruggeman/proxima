@@ -140,15 +140,37 @@ fn a_merge_run_and_a_split_run_share_one_reshape() -> TestResult {
     Ok(())
 }
 
-/// [6,4] -> [4,6] is one run that both merges and splits: 24 elements, no
-/// kept boundary. It refuses and names both shapes.
+/// [1,15] -> [3,5] is one run: merge (1,15) to p = c (the unit axis adds
+/// nothing), then split p over (3,5): output [a][b] reads p = 5a + b, which is
+/// input [0][5a + b] = 5a + b + 1, the row-major position itself: 1..15.
 #[test]
-fn a_run_that_merges_and_splits_refuses_naming_both_shapes() {
-    let refusal = reshaped(&[6, 4], &[4, 6]).expect_err("the mixed run must refuse");
+fn a_unit_row_merges_then_splits_into_two_axes() -> TestResult {
+    let actual = reshaped(&[1, 15], &[3, 5])?;
 
-    let message = refusal.to_string();
-    assert!(message.contains("[6, 4]"), "{message}");
-    assert!(message.contains("[4, 6]"), "{message}");
+    assert_close!("unit row split", actual, row_major(15), &[3, 5]);
+    Ok(())
+}
+
+/// [2,6] -> [3,4] has two axes on both sides: merge to p = 6r + c (12
+/// cells), then split p over (3,4): output [a][b] reads p = 4a + b, input
+/// value 4a + b + 1. The order never changes: 1..12.
+#[test]
+fn two_axes_on_both_sides_merge_then_split() -> TestResult {
+    let actual = reshaped(&[2, 6], &[3, 4])?;
+
+    assert_close!("both sides span two", actual, row_major(12), &[3, 4]);
+    Ok(())
+}
+
+/// Control: an altered expectation for the merge-then-split run must fail.
+#[test]
+#[should_panic(expected = "both sides span two")]
+fn an_altered_expectation_fails_the_merge_then_split_run() {
+    let actual = reshaped(&[2, 6], &[3, 4]).expect("the reshape lowers and evaluates");
+    let mut wrong = row_major(12);
+    wrong.swap(3, 4);
+
+    assert_close!("both sides span two", actual, wrong, &[3, 4]);
 }
 
 /// Control: the same case must not be accepted by an altered expectation.
