@@ -1158,6 +1158,22 @@ pub const SUPPORTED_OPS: &[&str] = &[
     "BlackmanWindow",
 ];
 
+/// The movement ops that stay lower-time constants when their input exists
+/// only in the fold state; every other op falls through to [`lower_node`].
+fn fold_over_folded_input(
+    values: &BTreeMap<String, Value>,
+    fold: &mut FoldState,
+    node: &NodeProto<'_>,
+) -> Result<bool, LowerError> {
+    if node.op_type == "Split" {
+        return movement::fold_split(values, fold, node);
+    }
+    if node.op_type == "Squeeze" {
+        return extra::fold_squeeze(values, fold, node);
+    }
+    Ok(false)
+}
+
 fn lower_node(
     program: &mut Vec<Op>,
     values: &mut BTreeMap<String, Value>,
@@ -1167,7 +1183,7 @@ fn lower_node(
     if integer_fold::fold_integer_elementwise(fold, node)? {
         return Ok(());
     }
-    if node.op_type == "Split" && movement::fold_split(values, fold, node)? {
+    if fold_over_folded_input(values, fold, node)? {
         return Ok(());
     }
     materialize_folded_operands(program, values, fold, node)?;

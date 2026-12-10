@@ -35,9 +35,9 @@ use proxima_tensor::{
 use super::{
     FoldState, LowerError, PhysicalRead, PoolPlan, Value, WindowSpec, attr_float, attr_int,
     attr_ints, attr_str, attribute_dtype, bind_output, broadcast_shapes, build_elementwise,
-    build_pointwise, build_reduce, constant_scalar, identity_pattern, lookup, lookup_materialized,
-    materialize_view, onnx_dtype_to_op_dtype, operand_pattern, optional_input, pad_axis,
-    physical_read, plain_value, plan_pool, require_merged, resolve_constant_array,
+    build_pointwise, build_reduce, constant_scalar, folded_array, identity_pattern, lookup,
+    lookup_materialized, materialize_view, onnx_dtype_to_op_dtype, operand_pattern, optional_input,
+    pad_axis, physical_read, plain_value, plan_pool, require_merged, resolve_constant_array,
     scalar_broadcast_pattern, single_term_axis, window_axis, window_materialize,
 };
 use crate::messages::NodeProto;
@@ -539,6 +539,41 @@ fn squeeze_merged(
         view: None,
         flatten_source: Some((real_shape.to_vec(), kept_runs)),
     })
+}
+
+/// `Squeeze` over an input the fold state holds (a `Constant` scalar index, a
+/// `Shape` output, a pinned input): the flat array is unchanged, only the
+/// declared dims drop the squeezed axes. The result stays a lower-time
+/// constant for `Range`, `Gather` and the other constant readers. Returns
+/// whether it folded; a live initializer weight is left to [`lower_squeeze`].
+pub(super) fn fold_squeeze(
+    values: &alloc::collections::BTreeMap<String, Value>,
+    fold: &mut FoldState,
+    node: &NodeProto<'_>,
+) -> Result<bool, LowerError> {
+    let (Some(&name), Some(&output)) = (node.input.first(), node.output.first()) else {
+        return Ok(false);
+    };
+    let weight = values.contains_key(name) && fold.initializer_data.contains_key(name);
+    let Some(array) = folded_array(fold, name).filter(|_| !weight) else {
+        return Ok(false);
+    };
+    let declared = fold.constant_tensor_shapes.get(name).cloned();
+    let dims = declared.unwrap_or_else(|| alloc::vec![array.len() as u64]);
+    if dims.iter().product::<u64>() != array.len() as u64 {
+        return Ok(false);
+    }
+    let squeezed = squeezed_axes(node, fold, &dims)?;
+    let kept: Vec<u64> = (0..dims.len())
+        .filter(|axis| !squeezed.contains(axis))
+        .map(|axis| dims[axis])
+        .collect();
+    if let Some(dtype) = fold.constant_dtypes.get(name).copied() {
+        fold.constant_dtypes.insert(output.to_string(), dtype);
+    }
+    fold.constant_arrays.insert(output.to_string(), array);
+    fold.constant_tensor_shapes.insert(output.to_string(), kept);
+    Ok(true)
 }
 
 /// `Squeeze(data, axes?)`: removes size-1 axes, `axes` read from the second
