@@ -139,7 +139,7 @@ fn index_leaf(
 }
 
 // reads `value` along `axis` at the lower-time source `positions`, bound as one named index leaf
-fn gather_positions(
+pub(super) fn gather_positions(
     program: &mut Vec<Op>,
     fold: &mut FoldState,
     node: &NodeProto<'_>,

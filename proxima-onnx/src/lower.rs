@@ -68,6 +68,7 @@ mod loss;
 mod movement;
 mod optimizer;
 mod pow;
+mod resize;
 
 /// Everything that can go wrong lowering a parsed ONNX graph into a
 /// [`proxima_tensor::Op`] program. Distinct from
@@ -657,6 +658,8 @@ const CONSTANT_SLOTS: &[(&str, &[usize])] = &[
     ("ReduceSumSquare", &[1]),
     ("Tile", &[1]),
     ("Pad", &[1, 2, 3]),
+    ("Resize", &[1, 2, 3]),
+    ("Upsample", &[1]),
     ("CenterCropPad", &[1]),
     ("Split", &[1]),
     ("TopK", &[1]),
@@ -971,6 +974,8 @@ pub const SUPPORTED_OPS: &[&str] = &[
     "Tile",
     "GatherElements",
     "Pad",
+    "Resize",
+    "Upsample",
     "DepthToSpace",
     "SpaceToDepth",
     "ReverseSequence",
@@ -1124,6 +1129,8 @@ fn lower_node(
         "Tile" => movement::lower_tile(program, values, fold, node),
         "GatherElements" => movement::lower_gather_elements(program, values, node),
         "Pad" => movement::lower_pad(program, values, fold, node),
+        "Resize" => resize::lower_resize(program, values, fold, node),
+        "Upsample" => resize::lower_upsample(program, values, fold, node),
         "DepthToSpace" => movement::lower_depthtospace(program, values, fold, node),
         "SpaceToDepth" => movement::lower_spacetodepth(program, values, fold, node),
         "ReverseSequence" => movement::lower_reversesequence(program, values, node),
