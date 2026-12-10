@@ -5577,7 +5577,7 @@ fn retag_input(
     Ok(())
 }
 
-// the dtype behind input 1 of a `CastLike`: its declared wire id through `element_format`
+// the dtype behind input 1 of a `CastLike`
 fn like_dtype(
     program: &[Op],
     values: &BTreeMap<String, Value>,
@@ -5586,6 +5586,17 @@ fn like_dtype(
 ) -> Result<DType, LowerError> {
     let name = optional_input(node, 1)
         .ok_or_else(|| extra::reject(node, "CastLike has no like input".to_string()))?;
+    declared_dtype(program, values, fold, (node, name))
+}
+
+// the dtype of the tensor `name`: its declared wire id through `element_format`, else the
+// lowered node's own, else a folded constant's
+fn declared_dtype(
+    program: &[Op],
+    values: &BTreeMap<String, Value>,
+    fold: &FoldState,
+    (node, name): (&NodeProto<'_>, &str),
+) -> Result<DType, LowerError> {
     if let Some(&id) = fold.element_types.get(name) {
         return element_format(id)?
             .to_dtype()
@@ -5595,7 +5606,7 @@ fn like_dtype(
         return dtype_or_error(program, value.node, node);
     }
     fold.constant_dtypes.get(name).copied().ok_or_else(|| {
-        let reason = format!("CastLike cannot read the element type of {name:?}: it is neither declared, lowered nor a folded constant");
+        let reason = format!("{} cannot read the element type of {name:?}: it is neither declared, lowered nor a folded constant", node.op_type);
         extra::reject(node, reason)
     })
 }
