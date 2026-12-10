@@ -60,6 +60,7 @@ use crate::messages::{
 use crate::sized::ONNX_ELEMENT_NAMES;
 use crate::types::DataType;
 
+mod attention;
 mod extra;
 mod generate;
 mod integer_fold;
@@ -894,6 +895,7 @@ pub const SUPPORTED_OPS: &[&str] = &[
     "Asinh",
     "Acosh",
     "Atanh",
+    "Attention",
     "ThresholdedRelu",
     "Shrink",
     "PRelu",
@@ -1044,6 +1046,7 @@ fn lower_node(
         "Asinh" => extra::lower_asinh(program, values, node),
         "Acosh" => extra::lower_acosh(program, values, node),
         "Atanh" => extra::lower_atanh(program, values, node),
+        "Attention" => attention::lower_attention(program, values, fold, node),
         "ThresholdedRelu" => extra::lower_thresholded_relu(program, values, node),
         "Shrink" => extra::lower_shrink(program, values, node),
         "PRelu" => extra::lower_prelu(program, values, node),

@@ -1,0 +1,663 @@
+//! `Attention` (opset 23/24): the `Q K^T` and `probs V` contractions
+//! `lower_matmul` builds, the shifted-max softmax `lower_softmax` builds,
+//! `Select` over `Iota` compares for the causal mask, and `Tanh` for
+//! softcap -- all composed from the same closed vocabulary the parent module
+//! teaches. No new `Op` form or `ScalarOp` is introduced.
+
+use alloc::collections::BTreeMap;
+use alloc::format;
+use alloc::string::{String, ToString};
+use alloc::vec;
+use alloc::vec::Vec;
+
+use proxima_numeric::DType;
+use proxima_tensor::op::ConstantLiteral;
+use proxima_tensor::{
+    AxisIndex, AxisTerm, Extent, IndexMap, IndexPattern, NodeId, Op, ReduceInit, ScalarOp, append,
+    projection,
+};
+
+use super::extra::{bind_value, reject};
+use super::{
+    ContractGroups, FoldState, LowerError, Value, attr_float, attr_int, broadcast_shapes,
+    build_elementwise_dtype, build_reduce, contract_batches, contract_side, dtype_or_error,
+    element_format, identity_pattern, lookup_materialized, multiply_patterns, ones_of_shape,
+    operand_pattern, optional_input, plain_value, scalar_broadcast_pattern, single_term_axis,
+    sum_product,
+};
+use crate::messages::NodeProto;
+
+/// The resolved 4-D attention geometry: every field both score and value
+/// contractions read, so neither recomputes a head split or a GQA group.
+struct AttentionShape {
+    batch: u64,
+    q_heads: u64,
+    kv_heads: u64,
+    q_seq: u64,
+    kv_seq: u64,
+    head_size: u64,
+    v_head_size: u64,
+    group: u64,
+}
+
+/// `Attention(Q, K, V, attn_mask?)` with a single `Y` output.
+pub(super) fn lower_attention(
+    program: &mut Vec<Op>,
+    values: &mut BTreeMap<String, Value>,
+    fold: &FoldState,
+    node: &NodeProto<'_>,
+) -> Result<(), LowerError> {
+    refuse_piece_two(node)?;
+    let q = lookup_materialized(program, values, node, 0)?;
+    let k = lookup_materialized(program, values, node, 1)?;
+    let v = lookup_materialized(program, values, node, 2)?;
+    let shape = attention_shape(node, &q, &k, &v)?;
+    let dtype = dtype_or_error(program, q.node, node)?;
+    refuse_precision(node, dtype)?;
+    let scores = score_contraction(program, node, dtype, &q, &k, &shape)?;
+    let scale = score_scale(program, node, dtype, shape.head_size);
+    let scaled = scale_scores(program, dtype, &scores, scale);
+    let capped = apply_softcap(
+        program,
+        dtype,
+        &scaled,
+        attr_float(node, "softcap").unwrap_or(0.0),
+    )?;
+    let masked = apply_causal(program, node, dtype, &capped, &shape)?;
+    let masked = apply_mask(program, node, values, fold, dtype, masked)?;
+    let probabilities = softmax_last(program, dtype, &masked)?;
+    let output = value_mix(program, node, dtype, &probabilities, &v, &shape)?;
+    bind_value(values, node, output);
+    Ok(())
+}
+
+fn refuse_piece_two(node: &NodeProto<'_>) -> Result<(), LowerError> {
+    if optional_input(node, 4).is_some() || optional_input(node, 5).is_some() {
+        return Err(reject(
+            node,
+            "Attention past_key/past_value inputs are PROXIMAONNX-30 piece 2".to_string(),
+        ));
+    }
+    if optional_input(node, 6).is_some() {
+        return Err(reject(
+            node,
+            "Attention nonpad_kv_seqlen input is not lowered".to_string(),
+        ));
+    }
+    if node.output.iter().skip(1).any(|name| !name.is_empty()) {
+        return Err(reject(
+            node,
+            "Attention present_key/present_value/qk_matmul outputs are PROXIMAONNX-30 piece 2"
+                .to_string(),
+        ));
+    }
+    Ok(())
+}
+
+fn refuse_precision(node: &NodeProto<'_>, input_dtype: DType) -> Result<(), LowerError> {
+    let Some(precision) = attr_int(node, "softmax_precision") else {
+        return Ok(());
+    };
+    if precision == 0 {
+        return Ok(());
+    }
+    if precision_dtype(node, precision)? == input_dtype {
+        return Ok(());
+    }
+    Err(reject(
+        node,
+        format!(
+            "Attention softmax_precision {precision} differs from the input type: PROXIMAONNX-98"
+        ),
+    ))
+}
+
+fn precision_dtype(node: &NodeProto<'_>, precision: i64) -> Result<DType, LowerError> {
+    let unmapped = || {
+        reject(
+            node,
+            format!("Attention softmax_precision {precision} names no numeric element type"),
+        )
+    };
+    let data_type = i32::try_from(precision).map_err(|_| unmapped())?;
+    element_format(data_type)
+        .ok()
+        .and_then(|format| format.to_dtype())
+        .ok_or_else(unmapped)
+}
+
+fn attention_shape(
+    node: &NodeProto<'_>,
+    q: &Value,
+    k: &Value,
+    v: &Value,
+) -> Result<AttentionShape, LowerError> {
+    if q.shape.len() != 4 || k.shape.len() != 4 || v.shape.len() != 4 {
+        return Err(reject(
+            node,
+            format!(
+                "Attention requires rank-4 Q, K and V, got {},{},{}",
+                q.shape.len(),
+                k.shape.len(),
+                v.shape.len()
+            ),
+        ));
+    }
+    if q.shape[0] != k.shape[0] || q.shape[0] != v.shape[0] {
+        return Err(reject(
+            node,
+            "Attention Q, K and V must share the batch dimension".to_string(),
+        ));
+    }
+    if q.shape[3] != k.shape[3] {
+        return Err(reject(
+            node,
+            "Attention Q and K head sizes must match".to_string(),
+        ));
+    }
+    let q_heads = q.shape[1];
+    let kv_heads = k.shape[1];
+    if !q_heads.is_multiple_of(kv_heads) {
+        return Err(reject(
+            node,
+            "Attention query heads must be a multiple of key heads".to_string(),
+        ));
+    }
+    Ok(AttentionShape {
+        batch: q.shape[0],
+        q_heads,
+        kv_heads,
+        q_seq: q.shape[2],
+        kv_seq: k.shape[2],
+        head_size: q.shape[3],
+        v_head_size: v.shape[3],
+        group: q_heads / kv_heads,
+    })
+}
+
+/// The raw score tensor. One query head reads one key head, so a plain
+/// `Q @ K^T` when `q_heads == kv_heads`; otherwise the query heads split into
+/// `(kv_heads, group)` and each group re-reads its key head.
+fn score_contraction(
+    program: &mut Vec<Op>,
+    node: &NodeProto<'_>,
+    dtype: DType,
+    q: &Value,
+    k: &Value,
+    shape: &AttentionShape,
+) -> Result<Value, LowerError> {
+    if shape.group == 1 {
+        let k_transposed = transpose_value(program, node, k, &[0, 1, 3, 2])?;
+        return contract_operands(program, node, q, &k_transposed);
+    }
+    group_scores(program, dtype, q, k, shape)
+}
+
+fn group_scores(
+    program: &mut Vec<Op>,
+    dtype: DType,
+    q: &Value,
+    k: &Value,
+    shape: &AttentionShape,
+) -> Result<Value, LowerError> {
+    let group_ones = ones_of_shape(program, dtype, &[shape.kv_heads, shape.group]);
+    let q_read = IndexPattern {
+        iter_rank: 5,
+        axes: vec![
+            single_term_axis(0),
+            head_axis(1, 2, shape.group),
+            single_term_axis(3),
+            single_term_axis(4),
+        ],
+    };
+    let ones_read = IndexPattern {
+        iter_rank: 5,
+        axes: vec![single_term_axis(1), single_term_axis(2)],
+    };
+    let q_grouped = build_elementwise_dtype(
+        program,
+        dtype,
+        ScalarOp::Multiply,
+        vec![
+            (q.node, IndexMap::Affine(q_read)),
+            (group_ones, IndexMap::Affine(ones_read)),
+        ],
+    );
+    let q_grouped = plain_value(
+        q_grouped,
+        vec![
+            shape.batch,
+            shape.kv_heads,
+            shape.group,
+            shape.q_seq,
+            shape.head_size,
+        ],
+    );
+
+    let q_pattern = IndexPattern {
+        iter_rank: 6,
+        axes: vec![
+            single_term_axis(0),
+            single_term_axis(1),
+            single_term_axis(2),
+            single_term_axis(3),
+            single_term_axis(5),
+        ],
+    };
+    let k_pattern = IndexPattern {
+        iter_rank: 6,
+        axes: vec![
+            single_term_axis(0),
+            single_term_axis(1),
+            single_term_axis(4),
+            single_term_axis(5),
+        ],
+    };
+    let product = build_elementwise_dtype(
+        program,
+        dtype,
+        ScalarOp::Multiply,
+        vec![
+            (q_grouped.node, IndexMap::Affine(q_pattern)),
+            (k.node, IndexMap::Affine(k_pattern)),
+        ],
+    );
+    let reduced = build_reduce(
+        program,
+        ScalarOp::Add,
+        ReduceInit::Zero,
+        product,
+        identity_pattern(6),
+        projection(6, &[0, 1, 2, 3, 4]),
+        Some("attention_scores".to_string()),
+    );
+    Ok(plain_value(
+        reduced,
+        vec![
+            shape.batch,
+            shape.kv_heads,
+            shape.group,
+            shape.q_seq,
+            shape.kv_seq,
+        ],
+    ))
+}
+
+/// `query_head = kv_head * group + sub_head`, the affine read of one query
+/// head through the `(u, g)` iteration axes.
+fn head_axis(u_iter: u16, g_iter: u16, group: u64) -> AxisIndex {
+    AxisIndex {
+        terms: [
+            AxisTerm::scaled(u_iter, group as i32),
+            AxisTerm::projection(g_iter),
+        ]
+        .into_iter()
+        .collect(),
+        offset: 0,
+        len: None,
+    }
+}
+
+fn contract_operands(
+    program: &mut Vec<Op>,
+    node: &NodeProto<'_>,
+    lhs: &Value,
+    rhs: &Value,
+) -> Result<Value, LowerError> {
+    let lhs = contract_side(program, node, lhs, true)?;
+    let rhs = contract_side(program, node, rhs, false)?;
+    let (lhs_batch, rhs_batch) = contract_batches(node, &lhs, &rhs)?;
+    let out_batch = broadcast_shapes(node, lhs_batch, rhs_batch)?;
+    let groups = ContractGroups::of(node, &lhs, &rhs)?;
+    let (lhs_pattern, rhs_pattern) = groups.patterns((lhs_batch, rhs_batch), &out_batch);
+    let iter_rank = lhs_pattern.iter_rank;
+    let product = multiply_patterns(program, (lhs.node, lhs_pattern), (rhs.node, rhs_pattern));
+    let out_map = groups.output_map(iter_rank, out_batch.len());
+    let reduced = sum_product(program, product, iter_rank, out_map);
+    Ok(groups.output(reduced, &out_batch))
+}
+
+/// The scale applied to raw scores: the `scale` attribute, or
+/// `1 / sqrt(head_size)` when it is absent or zero.
+fn score_scale(
+    program: &mut Vec<Op>,
+    node: &NodeProto<'_>,
+    dtype: DType,
+    head_size: u64,
+) -> NodeId {
+    match attr_float(node, "scale") {
+        Some(scale) if scale != 0.0 => scalar_constant(program, dtype, scale),
+        _ => {
+            let head_size = scalar_constant(program, dtype, head_size as ConstantLiteral);
+            let root = build_elementwise_dtype(
+                program,
+                dtype,
+                ScalarOp::SquareRoot,
+                vec![(head_size, IndexMap::Affine(projection(0, &[])))],
+            );
+            build_elementwise_dtype(
+                program,
+                dtype,
+                ScalarOp::Reciprocal,
+                vec![(root, IndexMap::Affine(projection(0, &[])))],
+            )
+        }
+    }
+}
+
+fn scale_scores(program: &mut Vec<Op>, dtype: DType, scores: &Value, scale: NodeId) -> Value {
+    let rank = scores.shape.len();
+    let id = build_elementwise_dtype(
+        program,
+        dtype,
+        ScalarOp::Multiply,
+        vec![
+            (scores.node, IndexMap::Affine(identity_pattern(rank))),
+            (scale, IndexMap::Affine(scalar_broadcast_pattern(rank))),
+        ],
+    );
+    plain_value(id, scores.shape.clone())
+}
+
+/// `softcap * tanh(scores / softcap)`, applied before any mask so a masked
+/// `-inf` stays `-inf` rather than leaking probability to it.
+fn apply_softcap(
+    program: &mut Vec<Op>,
+    dtype: DType,
+    scores: &Value,
+    softcap: ConstantLiteral,
+) -> Result<Value, LowerError> {
+    if softcap <= 0.0 {
+        return Ok(scores.clone());
+    }
+    let rank = scores.shape.len();
+    let cap = scalar_constant(program, dtype, softcap);
+    let divided = build_elementwise_dtype(
+        program,
+        dtype,
+        ScalarOp::Divide,
+        vec![
+            (scores.node, IndexMap::Affine(identity_pattern(rank))),
+            (cap, IndexMap::Affine(scalar_broadcast_pattern(rank))),
+        ],
+    );
+    let bounded = build_elementwise_dtype(
+        program,
+        dtype,
+        ScalarOp::Tanh,
+        vec![(divided, IndexMap::Affine(identity_pattern(rank)))],
+    );
+    let id = build_elementwise_dtype(
+        program,
+        dtype,
+        ScalarOp::Multiply,
+        vec![
+            (bounded, IndexMap::Affine(identity_pattern(rank))),
+            (cap, IndexMap::Affine(scalar_broadcast_pattern(rank))),
+        ],
+    );
+    Ok(plain_value(id, scores.shape.clone()))
+}
+
+/// The upper-triangle causal mask, as `Select(key > query, -inf, scores)`
+/// over two broadcast `Iota`s, built at `[query, key]` rank and broadcast
+/// into the scores' rank.
+fn apply_causal(
+    program: &mut Vec<Op>,
+    node: &NodeProto<'_>,
+    dtype: DType,
+    scores: &Value,
+    shape: &AttentionShape,
+) -> Result<Value, LowerError> {
+    if attr_int(node, "is_causal").unwrap_or(0) == 0 {
+        return Ok(scores.clone());
+    }
+    let rank = scores.shape.len();
+    let query_index = append(
+        program,
+        Op::Iota {
+            dtype,
+            extent: Extent::Static(shape.q_seq as u32),
+        },
+    );
+    let key_index = append(
+        program,
+        Op::Iota {
+            dtype,
+            extent: Extent::Static(shape.kv_seq as u32),
+        },
+    );
+    let is_future = build_elementwise_dtype(
+        program,
+        dtype,
+        ScalarOp::Greater,
+        vec![
+            (key_index, IndexMap::Affine(projection(2, &[1]))),
+            (query_index, IndexMap::Affine(projection(2, &[0]))),
+        ],
+    );
+    let is_future = plain_value(is_future, vec![shape.q_seq, shape.kv_seq]);
+    let future_pattern = operand_pattern(&is_future, &scores.shape);
+    let negative_infinity = scalar_constant(program, dtype, ConstantLiteral::NEG_INFINITY);
+    let id = build_elementwise_dtype(
+        program,
+        dtype,
+        ScalarOp::Select,
+        vec![
+            (is_future.node, IndexMap::Affine(future_pattern)),
+            (
+                negative_infinity,
+                IndexMap::Affine(scalar_broadcast_pattern(rank)),
+            ),
+            (scores.node, IndexMap::Affine(identity_pattern(rank))),
+        ],
+    );
+    Ok(plain_value(id, scores.shape.clone()))
+}
+
+/// The additive or boolean attention mask, broadcast to the scores. A float
+/// mask adds; a bool mask selects `-inf` where false.
+fn apply_mask(
+    program: &mut Vec<Op>,
+    node: &NodeProto<'_>,
+    values: &BTreeMap<String, Value>,
+    fold: &FoldState,
+    dtype: DType,
+    scores: Value,
+) -> Result<Value, LowerError> {
+    let Some(mask_name) = optional_input(node, 3) else {
+        return Ok(scores);
+    };
+    let mask = lookup_materialized(program, values, node, 3)?;
+    let rank = scores.shape.len();
+    let pattern = operand_pattern(&mask, &scores.shape);
+    let is_bool = fold.element_types.get(mask_name).copied() == Some(9);
+    let id = if is_bool {
+        let negative_infinity = scalar_constant(program, dtype, ConstantLiteral::NEG_INFINITY);
+        build_elementwise_dtype(
+            program,
+            dtype,
+            ScalarOp::Select,
+            vec![
+                (mask.node, IndexMap::Affine(pattern)),
+                (scores.node, IndexMap::Affine(identity_pattern(rank))),
+                (
+                    negative_infinity,
+                    IndexMap::Affine(scalar_broadcast_pattern(rank)),
+                ),
+            ],
+        )
+    } else {
+        build_elementwise_dtype(
+            program,
+            dtype,
+            ScalarOp::Add,
+            vec![
+                (scores.node, IndexMap::Affine(identity_pattern(rank))),
+                (mask.node, IndexMap::Affine(pattern)),
+            ],
+        )
+    };
+    Ok(plain_value(id, scores.shape.clone()))
+}
+
+/// The shifted-max softmax over the last (key) axis: [`lower_softmax`]'s
+/// four-step composition, generalized to any rank.
+fn softmax_last(program: &mut Vec<Op>, dtype: DType, scores: &Value) -> Result<Value, LowerError> {
+    let rank = scores.shape.len();
+    let kept: Vec<u16> = (0..(rank - 1) as u16).collect();
+    let out_map = projection(rank as u16, &kept);
+    let row_max = build_reduce(
+        program,
+        ScalarOp::Maximum,
+        ReduceInit::NegativeInfinity,
+        scores.node,
+        identity_pattern(rank),
+        out_map.clone(),
+        None,
+    );
+    let shifted = build_elementwise_dtype(
+        program,
+        dtype,
+        ScalarOp::Subtract,
+        vec![
+            (scores.node, IndexMap::Affine(identity_pattern(rank))),
+            (row_max, IndexMap::Affine(out_map.clone())),
+        ],
+    );
+    let exponentiated = build_elementwise_dtype(
+        program,
+        dtype,
+        ScalarOp::Exponential,
+        vec![(shifted, IndexMap::Affine(identity_pattern(rank)))],
+    );
+    let row_sum = build_reduce(
+        program,
+        ScalarOp::Add,
+        ReduceInit::Zero,
+        exponentiated,
+        identity_pattern(rank),
+        out_map.clone(),
+        None,
+    );
+    let id = build_elementwise_dtype(
+        program,
+        dtype,
+        ScalarOp::Divide,
+        vec![
+            (exponentiated, IndexMap::Affine(identity_pattern(rank))),
+            (row_sum, IndexMap::Affine(out_map)),
+        ],
+    );
+    Ok(plain_value(id, scores.shape.clone()))
+}
+
+fn value_mix(
+    program: &mut Vec<Op>,
+    node: &NodeProto<'_>,
+    dtype: DType,
+    probabilities: &Value,
+    v: &Value,
+    shape: &AttentionShape,
+) -> Result<Value, LowerError> {
+    if shape.group == 1 {
+        return contract_operands(program, node, probabilities, v);
+    }
+    group_value_mix(program, dtype, probabilities, v, shape)
+}
+
+fn group_value_mix(
+    program: &mut Vec<Op>,
+    dtype: DType,
+    probabilities: &Value,
+    v: &Value,
+    shape: &AttentionShape,
+) -> Result<Value, LowerError> {
+    let prob_pattern = IndexPattern {
+        iter_rank: 6,
+        axes: (0..5).map(single_term_axis).collect(),
+    };
+    let v_pattern = IndexPattern {
+        iter_rank: 6,
+        axes: vec![
+            single_term_axis(0),
+            single_term_axis(1),
+            single_term_axis(4),
+            single_term_axis(5),
+        ],
+    };
+    let product = build_elementwise_dtype(
+        program,
+        dtype,
+        ScalarOp::Multiply,
+        vec![
+            (probabilities.node, IndexMap::Affine(prob_pattern)),
+            (v.node, IndexMap::Affine(v_pattern)),
+        ],
+    );
+    let reduced = build_reduce(
+        program,
+        ScalarOp::Add,
+        ReduceInit::Zero,
+        product,
+        identity_pattern(6),
+        projection(6, &[0, 1, 2, 3, 5]),
+        Some("attention_mix".to_string()),
+    );
+    Ok(Value {
+        node: reduced,
+        shape: vec![shape.batch, shape.q_heads, shape.q_seq, shape.v_head_size],
+        view: None,
+        flatten_source: Some((
+            vec![
+                shape.batch,
+                shape.kv_heads,
+                shape.group,
+                shape.q_seq,
+                shape.v_head_size,
+            ],
+            vec![1, 2, 1, 1],
+        )),
+    })
+}
+
+/// A permuted [`IndexMap`] over [`ScalarOp::Identity`] -- [`lower_transpose`]'s
+/// read for a plain value.
+fn transpose_value(
+    program: &mut Vec<Op>,
+    node: &NodeProto<'_>,
+    input: &Value,
+    perm: &[u16],
+) -> Result<Value, LowerError> {
+    let rank = input.shape.len();
+    let mut inverse = vec![0u16; rank];
+    for (destination, &source) in perm.iter().enumerate() {
+        inverse[source as usize] = destination as u16;
+    }
+    let pattern = projection(rank as u16, &inverse);
+    let dtype = dtype_or_error(program, input.node, node)?;
+    let id = build_elementwise_dtype(
+        program,
+        dtype,
+        ScalarOp::Identity,
+        vec![(input.node, IndexMap::Affine(pattern))],
+    );
+    let out_shape: Vec<u64> = perm
+        .iter()
+        .map(|&axis| input.shape[axis as usize])
+        .collect();
+    Ok(plain_value(id, out_shape))
+}
+
+/// A rank-0 constant in the scores' own dtype, so no element type is ever
+/// spelled at the call site.
+fn scalar_constant(program: &mut Vec<Op>, dtype: DType, value: ConstantLiteral) -> NodeId {
+    append(
+        program,
+        Op::Constant {
+            dtype,
+            shape: Vec::new(),
+            value,
+        },
+    )
+}
