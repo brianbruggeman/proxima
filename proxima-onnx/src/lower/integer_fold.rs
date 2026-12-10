@@ -27,6 +27,7 @@ fn combine_for(op_type: &str) -> Option<Combine> {
     match op_type {
         "Sub" => Some(|lhs, rhs| Some(lhs.wrapping_sub(rhs))),
         "Div" => Some(i64::checked_div),
+        "Max" => Some(|lhs, rhs| Some(lhs.max(rhs))),
         _ => None,
     }
 }

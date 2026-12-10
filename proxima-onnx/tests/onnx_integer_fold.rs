@@ -106,3 +106,29 @@ fn div_by_zero_is_a_lowering_error_not_a_fold() {
 
     assert!(error.is_err(), "a zero divisor has no integer result");
 }
+
+#[test]
+fn max_folds_elementwise_to_the_larger_extent_per_axis() -> TestResult {
+    let folded = fold_of("Max", [("target", &[3, 6, 2]), ("shape", &[5, 4, 2])])?;
+
+    assert_eq!(folded, [5.0, 6.0, 2.0]);
+    assert_ne!(
+        folded,
+        [5.0, 4.0, 2.0],
+        "control: the second operand alone differs"
+    );
+    Ok(())
+}
+
+#[test]
+fn max_keeps_a_negative_value_over_a_smaller_one() -> TestResult {
+    let folded = fold_of("Max", [("lhs", &[-7, -1]), ("rhs", &[-9, -3])])?;
+
+    assert_eq!(folded, [-7.0, -1.0]);
+    assert_ne!(
+        folded,
+        [-9.0, -3.0],
+        "control: min would give the other operand"
+    );
+    Ok(())
+}
