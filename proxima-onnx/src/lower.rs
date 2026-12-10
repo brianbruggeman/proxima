@@ -63,6 +63,7 @@ use crate::types::DataType;
 mod extra;
 mod generate;
 mod integer_fold;
+mod loss;
 mod movement;
 
 /// Everything that can go wrong lowering a parsed ONNX graph into a
@@ -931,6 +932,7 @@ pub const SUPPORTED_OPS: &[&str] = &[
     "EyeLike",
     "Size",
     "OneHot",
+    "NegativeLogLikelihoodLoss",
     "CumProd",
 ];
 
@@ -1081,6 +1083,7 @@ fn lower_node(
         "EyeLike" => generate::lower_eye_like(program, values, node),
         "Size" => generate::lower_size(values, fold, node),
         "OneHot" => generate::lower_one_hot(program, values, fold, node),
+        "NegativeLogLikelihoodLoss" => loss::lower_nllloss(program, values, node),
         "CumProd" => generate::lower_cumulative(
             program,
             values,
