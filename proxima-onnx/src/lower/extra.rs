@@ -1111,17 +1111,18 @@ fn clamp_by(
     bound: NodeId,
     rank: usize,
 ) -> NodeId {
-    let operands = alloc::vec![
-        (source, IndexMap::Affine(identity_pattern(rank))),
-        (bound, IndexMap::Affine(scalar_broadcast_pattern(rank))),
+    let operands = [
+        (source, identity_pattern(rank)),
+        (bound, scalar_broadcast_pattern(rank)),
     ];
-    build_elementwise(program, body, operands)
+    nan_propagating(program, body, operands)
 }
 
 /// `Clip(x, min?, max?) = Minimum(max, Maximum(x, min))`. The bounds are the
 /// optional scalar inputs (opset 11+) or, absent those, the `min` / `max`
 /// float attributes (opset 6); a missing bound is no bound. `min > max`
-/// yields `max` everywhere, as the spec states.
+/// yields `max` everywhere, as the spec states. Each clamp is
+/// [`nan_propagating`], so a NaN input stays NaN.
 pub(super) fn lower_clip(
     program: &mut Vec<Op>,
     values: &mut alloc::collections::BTreeMap<String, Value>,

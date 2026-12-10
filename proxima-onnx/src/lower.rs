@@ -14561,4 +14561,18 @@ mod tests {
         assert_eq!(out, [2.0, 9.0, 3.0, 4.0, 5.0, 6.0]);
         assert_ne!(out, [1.0, 9.0, 3.0, 4.0, 5.0, 6.0], "control");
     }
+
+    #[test]
+    fn clip_keeps_a_nan_input_nan_and_still_clamps_the_rest() {
+        let data = [NOT_A_NUMBER, -3.0, 0.5, 9.0];
+        let inputs = [
+            ("x", &[4][..], &data[..]),
+            ("lo", &[][..], &[0.0][..]),
+            ("hi", &[][..], &[1.0][..]),
+        ];
+        let out = evaluate_numeric_node("Clip", &inputs);
+        assert_eq!(nan_pattern(&out), [true, false, false, false]);
+        assert_eq!(&out[1..], &[0.0, 0.5, 1.0]);
+        assert_ne!(&out[1..], &[0.0, 0.5, 9.0], "control");
+    }
 }
