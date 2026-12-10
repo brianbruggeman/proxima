@@ -1,6 +1,7 @@
 use super::*;
 use crate::op::ConstantLiteral;
 use crate::{BFloat8, ConstantValue};
+use proxima_numeric::{Overflow, Rounding, narrow_to_format};
 
 // ---------------------------------------------------------------------
 // Typed elementwise evaluator: every dtype `reject_non_float32` used to
@@ -907,13 +908,36 @@ pub(super) struct ElementRow {
 }
 
 pub(super) type WordStore =
-    fn(NodeId, &[ConstantLiteral], &mut Option<TypedBuffer>) -> Result<(), TensorError>;
+    fn(NodeId, &mut [ConstantLiteral], &mut Option<TypedBuffer>) -> Result<(), TensorError>;
 
-/// Stores `words` into `slot` as this row's elements, refusing a word the row cannot hold
-/// exactly. The slot's own vector is reused, so a steady-state store allocates nothing.
+/// A word as this row holds it: a float row rounds through the format codec (nearest, ties to
+/// even, the format's own overflow policy), every other row takes the word as is and refuses
+/// in [`Element::from_word`] when it cannot hold it exactly.
+fn rounded_word<T: Element>(
+    node: NodeId,
+    word: ConstantLiteral,
+) -> Result<ConstantLiteral, TensorError> {
+    if !T::DTYPE.is_float() {
+        return Ok(word);
+    }
+    narrow_to_format(
+        word,
+        &T::DTYPE.numeric_format(),
+        Rounding::NearestTiesEven,
+        Overflow::Format,
+    )
+    .map_err(|_| TensorError::NotRepresentable {
+        node,
+        dtype: T::DTYPE,
+    })
+}
+
+/// Converts `words` into `slot` as this row's elements, then rewrites each word as the row's
+/// own value, so a word reader reads exactly what the row holds. The slot's own vector is
+/// reused, so a steady-state store allocates nothing.
 fn store_words<T: Element>(
     node: NodeId,
-    words: &[ConstantLiteral],
+    words: &mut [ConstantLiteral],
     slot: &mut Option<TypedBuffer>,
 ) -> Result<(), TensorError> {
     let mut data = slot
@@ -922,8 +946,10 @@ fn store_words<T: Element>(
         .unwrap_or_default();
     data.clear();
     data.reserve(words.len());
-    for &word in words {
-        data.push(T::from_word(node, word)?);
+    for word in words.iter_mut() {
+        let stored = T::from_word(node, rounded_word::<T>(node, *word)?)?;
+        *word = stored.to_word();
+        data.push(stored);
     }
     *slot = Some(T::wrap(data));
     Ok(())

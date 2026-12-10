@@ -8,11 +8,13 @@ use proxima_numeric::DType;
 ///
 /// `Word` is the evaluator's word, the dtype of [`ConstantLiteral`], that every
 /// word kernel runs. `Exact` is a typed element with its own row in
-/// `ELEMENT_ROWS` (the index it holds), stored exactly by [`super::exact_store`].
+/// `ELEMENT_ROWS` (the index it holds): its word kernel runs as `Word` does, then
+/// [`super::exact_store`] converts each word into the row (rounding a float row,
+/// refusing a word an integer or Bool row cannot hold) and rewrites the word slot
+/// with the row's own values.
 ///
 /// A dtype with no row takes `Word`: this keeps the prior f32-word behaviour
-/// for layouts without an element row. PROXIMAONNX-98, which admits integer
-/// and Bool nodes, is the slice that removes that fallback.
+/// for layouts without an element row.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum ComputeElement {
     Word,
@@ -196,35 +198,37 @@ mod allocation_tests {
     }
 
     #[test]
-    fn a_steady_state_bool_store_allocates_nothing_over_a_hundred_thousand_calls() {
-        let row = ELEMENT_ROWS
+    fn a_steady_state_store_allocates_nothing_over_a_hundred_thousand_calls() {
+        let below_word = ELEMENT_ROWS
             .iter()
-            .find(|candidate| candidate.dtype == Bool)
-            .expect("bool has a row");
-        let words = [1.0, 0.0, 1.0, 1.0, 0.0, 0.0, 1.0, 0.0];
-        let mut slot = None;
+            .map(|candidate| candidate.dtype)
+            .find(|dtype| dtype.is_float() && dtype.bits() < WORD.bits())
+            .expect("the table has a row narrower than the word");
+        for dtype in [Bool, below_word] {
+            let row = ELEMENT_ROWS
+                .iter()
+                .find(|candidate| candidate.dtype == dtype)
+                .expect("the dtype has a row");
+            let mut words = [1.0, 0.0, 1.0, 1.0, 0.0, 0.0, 1.0, 0.0];
+            let mut slot = None;
 
-        let before = allocations();
-        (row.store)(NodeId(0), &words, &mut slot).expect("the first store holds the words");
-        let first_call = allocations() - before;
-        let before = allocations();
-        for _ in 0..100_000 {
-            (row.store)(NodeId(0), &words, &mut slot)
-                .expect("a steady-state store holds the words");
+            let before = allocations();
+            (row.store)(NodeId(0), &mut words, &mut slot).expect("the first store holds the words");
+            let first_call = allocations() - before;
+            let before = allocations();
+            for _ in 0..100_000 {
+                (row.store)(NodeId(0), &mut words, &mut slot)
+                    .expect("a steady-state store holds the words");
+            }
+            let steady = allocations() - before;
+
+            println!("{dtype:?} store allocations: first={first_call} steady={steady}");
+            assert!(
+                first_call > 0,
+                "the first store allocates its row; zero means the counter saw nothing"
+            );
+            assert_eq!(steady, 0);
+            assert_eq!(slot.as_ref().map(TypedBuffer::len), Some(words.len()));
         }
-        let steady = allocations() - before;
-
-        println!("bool store allocations: first={first_call} steady={steady} over 100000 calls");
-        assert!(
-            first_call > 0,
-            "the first store allocates its row; zero means the counter saw nothing"
-        );
-        assert_eq!(steady, 0);
-        assert_eq!(
-            slot,
-            Some(TypedBuffer::Bool(vec![
-                true, false, true, true, false, false, true, false
-            ]))
-        );
     }
 }

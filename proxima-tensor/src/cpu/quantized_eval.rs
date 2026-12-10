@@ -1296,13 +1296,8 @@ pub(super) fn run_prepared_step(
             );
             #[cfg(feature = "instrument")]
             let bookkeeping_started = instrument::read_ticks();
-            let stored_exact =
-                exact_store::step(computed, elements[position], &output, &mut exact)?;
-            if stored_exact {
-                free_buffers.push(output);
-            } else {
-                buffers[computed.node.0 as usize] = Some(Cow::Owned(output));
-            }
+            exact_store::step(computed, elements[position], &mut output, &mut exact)?;
+            buffers[computed.node.0 as usize] = Some(Cow::Owned(output));
             if let BoundOpKind::GatedDeltaNet { state_out, .. } = &computed.kind {
                 buffers[state_out.0 as usize] = Some(Cow::Owned(gdn_state));
             }
@@ -1375,7 +1370,7 @@ pub(super) fn run_prepared_step(
             // `computed.node` is written exactly once (this position, in
             // program order), so this is always a `None` -> `Some` transition --
             // `live_now += 1` is the O(1) replacement for rescanning `buffers`.
-            live_now += usize::from(!stored_exact);
+            live_now += 1;
             peak_live_buffers = peak_live_buffers.max(live_now);
             #[cfg(feature = "instrument")]
             {
@@ -2230,12 +2225,8 @@ pub(super) fn evaluate_pooled(
                 )?;
                 #[cfg(feature = "instrument")]
                 record_bound_op_operand_access(computed, &buffers);
-                if exact_store::step(computed, element, &output, &mut exact)? {
-                    free_buffers.push(output);
-                    None
-                } else {
-                    Some(output)
-                }
+                exact_store::step(computed, element, &mut output, &mut exact)?;
+                Some(output)
             }
         };
         if let Some(output) = output {
@@ -2503,10 +2494,9 @@ pub fn evaluate_parallel(
         let node_output = evaluate_node_parallel(computed, &buffers, workers)?;
         #[cfg(feature = "instrument")]
         let bookkeeping_start = instrument::read_ticks();
-        let stored_exact = exact_store::step(computed, element, &node_output.primary, &mut exact)?;
-        if !stored_exact {
-            buffers[computed.node.0 as usize] = Some(Cow::Owned(node_output.primary));
-        }
+        let mut primary = node_output.primary;
+        exact_store::step(computed, element, &mut primary, &mut exact)?;
+        buffers[computed.node.0 as usize] = Some(Cow::Owned(primary));
         if let BoundOpKind::GatedDeltaNet { state_out, .. } = &computed.kind {
             buffers[state_out.0 as usize] = Some(Cow::Owned(node_output.gdn_state));
         }
@@ -2537,7 +2527,7 @@ pub fn evaluate_parallel(
                 live_now += 1;
             }
         }
-        live_now += usize::from(!stored_exact);
+        live_now += 1;
         peak_live_buffers = peak_live_buffers.max(live_now);
         live_now = live_now.saturating_sub(float64_island::retire(
             &mut wide,
@@ -3070,8 +3060,9 @@ pub(super) fn live_count<B>(buffers: &[Option<B>]) -> usize {
 // buffer through `evaluate`'s own `blocks` array and `run_reduce`'s NEON
 // tile is the remaining integration work this does not yet do.
 // every evaluator loop runs `float64_island::step` and `exact_store::step`, so a
-// FLOAT64 elementwise, reduce or constant and an exact-row elementwise are
-// admitted; any other non-f32 node is not
+// FLOAT64 elementwise, reduce or constant and an elementwise with an element row
+// (converted by the store, its word slot rewritten) are admitted; any other
+// non-f32 node is not
 pub(super) fn reject_non_float32(
     program: &[Op],
     quantized_weights: &BTreeSet<NodeId>,
@@ -3393,17 +3384,17 @@ pub(super) fn slot_words<'a, T: Element, B: Deref<Target = [T]>>(
     exact: &[Option<TypedBuffer>],
     node: NodeId,
 ) -> Result<&'a [T], TensorError> {
-    if let Some(held) = exact.get(node.0 as usize).and_then(Option::as_ref) {
-        return Err(TensorError::FormatMismatch {
+    if let Some(data) = words.get(node.0 as usize).and_then(Option::as_deref) {
+        return Ok(data);
+    }
+    match exact.get(node.0 as usize).and_then(Option::as_ref) {
+        Some(held) => Err(TensorError::FormatMismatch {
             node,
             expected: T::DTYPE,
             found: held.dtype(),
-        });
+        }),
+        None => Err(TensorError::SlotMissing { node }),
     }
-    words
-        .get(node.0 as usize)
-        .and_then(Option::as_deref)
-        .ok_or(TensorError::SlotMissing { node })
 }
 
 /// The fused epilogue kernels read their operands from the word table only;

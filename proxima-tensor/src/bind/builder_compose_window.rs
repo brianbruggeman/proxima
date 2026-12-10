@@ -108,15 +108,20 @@ impl BoundOpBuilder {
     // the f64 table) must materialize; a bool mask or a packed integer weight
     // read by a float body is not a conversion, and neither is a half or
     // narrower float read by an f32 body: that widening is exact, and it is
-    // how half-precision weights feed an f32 matmul
+    // how half-precision weights feed an f32 matmul; a held integer node
+    // read by a float body is a conversion that must store, so it materializes
     fn crosses_dtype(&self, operand: NodeId, consumer: DType) -> bool {
         let operand_dtype = self.dtypes.borrow().get(operand.0 as usize).copied();
         operand_dtype.is_some_and(|operand_dtype| {
             let exact_widening = consumer == DType::FLOAT32 && operand_dtype.bits() < 32;
-            operand_dtype.is_float()
+            let held_integer = operand_dtype.is_integer()
                 && consumer.is_float()
-                && operand_dtype != consumer
-                && !exact_widening
+                && self.held.borrow().contains_key(&operand);
+            held_integer
+                || (operand_dtype.is_float()
+                    && consumer.is_float()
+                    && operand_dtype != consumer
+                    && !exact_widening)
         })
     }
 

@@ -1527,16 +1527,13 @@ pub(super) fn run_resolved_nodes_in_arena(
                 &computed.extents,
                 instrument::elapsed_ticks(node_profile_started),
             );
-            if exact_store::step(
+            exact_store::step(
                 computed,
                 arena.elements[position],
-                &output,
+                &mut output,
                 &mut arena.exact,
-            )? {
-                arena.free_buffers.push(output);
-            } else {
-                arena.buffers[node_index] = Some(output);
-            }
+            )?;
+            arena.buffers[node_index] = Some(output);
             if let BoundOpKind::GatedDeltaNet { state_out, .. } = &computed.kind {
                 arena.buffers[state_out.0 as usize] = Some(gdn_state);
             }

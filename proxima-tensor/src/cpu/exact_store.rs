@@ -4,48 +4,46 @@ use super::*;
 use crate::op::ConstantLiteral;
 
 /// A sibling of [`float64_island::step`] for a node whose element has an `ELEMENT_ROWS` row
-/// and is neither a float nor an integer (a number node may be a gather index, which reads
-/// from the word table). The node's word path has already run into `words`; each word is
-/// stored into the node's row of `exact`, refused as `NotRepresentable` when the row cannot
-/// hold it. Returns whether it stored, so the caller leaves the word slot `None` and a word
-/// reader of this node is `FormatMismatch`.
+/// other than the wide float. The node's word path has already run into `words`; each word is
+/// converted into the node's row of `exact` (a float row rounds through the format codec, an
+/// integer or Bool row refuses a word it cannot hold as `NotRepresentable`), and `words` is
+/// rewritten with the row's own values, so a word reader and an output read agree.
 pub(super) fn step(
     computed: &BoundOp,
     element: ComputeElement,
-    words: &[ConstantLiteral],
+    words: &mut [ConstantLiteral],
     exact: &mut [Option<TypedBuffer>],
-) -> Result<bool, TensorError> {
+) -> Result<(), TensorError> {
     let ComputeElement::Exact(row) = element else {
-        return Ok(false);
+        return Ok(());
     };
-    let row = &ELEMENT_ROWS[usize::from(row)];
-    if !holds_exactly_only(row.dtype) {
-        return Ok(false);
+    if element.is_wide() {
+        return Ok(());
     }
+    let row = &ELEMENT_ROWS[usize::from(row)];
     let node = computed.node;
     let slot = exact
         .get_mut(node.0 as usize)
         .ok_or(TensorError::SlotMissing { node })?;
-    (row.store)(node, words, slot)?;
-    Ok(true)
-}
-
-fn holds_exactly_only(dtype: DType) -> bool {
-    !dtype.is_float() && !dtype.is_integer()
+    (row.store)(node, words, slot)
 }
 
 /// Whether `dtype` is a node the store runs: the shape `reject_non_float32` admits.
 pub(super) fn admits(dtype: DType) -> bool {
-    holds_exactly_only(dtype) && ELEMENT_ROWS.iter().any(|row| row.dtype == dtype)
+    let element = ComputeElement::of(dtype);
+    matches!(element, ComputeElement::Exact(_)) && !element.is_wide()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::cpu::{Element, evaluate_named};
-    use crate::spec::{elementwise, input_leaf};
+    use crate::map::{self, AxisTerm, IndexMap};
+    use crate::op::append;
+    use crate::spec::{elementwise, input_leaf, scalar_constant};
     use crate::{Extent, Op};
     use proxima_numeric::DType::*;
+    use proxima_numeric::{Overflow, Rounding, narrow_to_format};
 
     const WORD: DType = <ConstantLiteral as Element>::DTYPE;
 
@@ -95,7 +93,7 @@ mod tests {
     }
 
     #[test]
-    fn a_word_reader_of_a_bool_node_is_a_format_mismatch() {
+    fn a_word_reader_of_a_bool_node_reads_the_stored_zero_and_one() {
         let (mut program, comparison) = comparison_program(ScalarOp::Greater);
         let reader = elementwise(
             &mut program,
@@ -106,23 +104,140 @@ mod tests {
         .expect("reader builds");
 
         let named: [(&str, &[ConstantLiteral]); 2] = [("left", &LEFT), ("right", &RIGHT)];
-        let refused = evaluate_named(&program, &[], &named, &[comparison, reader]);
+        let evaluated = evaluate_named(&program, &[], &named, &[reader]).expect("reader runs");
 
-        assert!(
-            matches!(refused, Err(TensorError::FormatMismatch { node, .. }) if node == comparison),
-            "a word reader of a held Bool node must be FormatMismatch: {refused:?}"
-        );
+        let (read, _) = evaluated.get(reader).expect("the reader is held");
+        assert_eq!(read, [2.0, 0.0, 0.0, 2.0]);
+        assert_ne!(read, [1.0, 0.0, 0.0, 1.0]);
     }
 
     #[test]
-    fn only_the_non_number_row_is_stored_and_every_number_row_stays_on_its_word_or_island_path() {
-        let stored: Vec<DType> = ELEMENT_ROWS
+    fn every_row_but_the_word_and_the_wide_float_is_stored() {
+        let stored = ELEMENT_ROWS.iter().filter(|row| admits(row.dtype)).count();
+
+        assert_eq!(stored, ELEMENT_ROWS.len() - 2);
+        assert!(!admits(WORD));
+        assert!(admits(Bool));
+    }
+
+    fn retag(dtype: DType) -> (Vec<Op>, NodeId, NodeId) {
+        let mut program = Vec::new();
+        let source = input_leaf(&mut program, WORD, vec![Extent::Static(1)], "x");
+        let node = elementwise(&mut program, dtype, ScalarOp::Identity, &[(source, "s->s")])
+            .expect("retag builds");
+        let zero = scalar_constant(&mut program, 0.0);
+        let reader = elementwise(
+            &mut program,
+            WORD,
+            ScalarOp::Add,
+            &[(node, "s->s"), (zero, "->s")],
+        )
+        .expect("reader builds");
+        (program, node, reader)
+    }
+
+    #[test]
+    fn a_value_stored_to_a_row_below_the_word_is_read_back_rounded_by_a_word_consumer() {
+        let rows = ELEMENT_ROWS
             .iter()
             .map(|row| row.dtype)
-            .filter(|dtype| admits(*dtype))
-            .collect();
+            .filter(|dtype| dtype.is_float() && dtype.bits() < WORD.bits());
+        let mut checked = 0;
+        for dtype in rows {
+            let (program, _, reader) = retag(dtype);
+            let named: [(&str, &[ConstantLiteral]); 1] = [("x", &[0.1])];
 
-        assert_eq!(stored, vec![Bool]);
-        assert!(!admits(WORD));
+            let evaluated = evaluate_named(&program, &[], &named, &[reader]).expect("runs");
+
+            let (read, _) = evaluated.get(reader).expect("the reader is held");
+            let rounded = narrow_to_format(
+                0.1,
+                &dtype.numeric_format(),
+                Rounding::NearestTiesEven,
+                Overflow::Format,
+            )
+            .expect("the row narrows");
+            assert_eq!(read, [rounded], "{dtype:?}");
+            assert_ne!(read, [0.1], "{dtype:?}");
+            checked += 1;
+        }
+        assert!(checked > 0);
+    }
+
+    #[test]
+    fn a_fraction_stored_to_an_integer_row_is_not_representable_naming_the_node() {
+        let mut checked = 0;
+        for dtype in ELEMENT_ROWS
+            .iter()
+            .map(|row| row.dtype)
+            .filter(|dtype| dtype.is_integer())
+        {
+            let (program, node, reader) = retag(dtype);
+            let named: [(&str, &[ConstantLiteral]); 1] = [("x", &[2.5])];
+
+            let refused = evaluate_named(&program, &[], &named, &[reader]);
+
+            assert!(
+                matches!(refused, Err(TensorError::NotRepresentable { node: named, .. }) if named == node),
+                "2.5 stored to {dtype:?} must be refused naming the node: {refused:?}"
+            );
+            checked += 1;
+        }
+        assert!(checked > 0);
+    }
+
+    #[test]
+    fn an_integer_node_still_gathers_rows_by_its_stored_value() {
+        let mut checked = 0;
+        for dtype in ELEMENT_ROWS
+            .iter()
+            .map(|row| row.dtype)
+            .filter(|dtype| dtype.is_integer())
+        {
+            let mut program = Vec::new();
+            let extents = vec![Extent::Static(4), Extent::Static(2)];
+            let table = input_leaf(&mut program, WORD, extents, "table");
+            let source = input_leaf(&mut program, WORD, vec![Extent::Static(3)], "ids");
+            let ids = elementwise(&mut program, dtype, ScalarOp::Identity, &[(source, "s->s")])
+                .expect("ids build");
+            let gathered_map = IndexMap::Computed {
+                indices: ids,
+                index_map: map::projection(2, &[0]),
+                base: map::IndexPattern {
+                    iter_rank: 2,
+                    axes: vec![
+                        map::AxisIndex::default(),
+                        map::AxisIndex {
+                            terms: core::iter::once(AxisTerm::projection(1)).collect(),
+                            offset: 0,
+                            len: None,
+                        },
+                    ],
+                },
+                gathered_dim: 0,
+            };
+            let operands = vec![(table, gathered_map)];
+            let body = ScalarOp::Identity;
+            let gathered = append(
+                &mut program,
+                Op::Elementwise {
+                    dtype: WORD,
+                    body,
+                    operands,
+                    name: None,
+                },
+            );
+            let rows: [ConstantLiteral; 8] = [0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0];
+            let named: [(&str, &[ConstantLiteral]); 2] =
+                [("table", &rows), ("ids", &[3.0, 0.0, 2.0])];
+
+            let evaluated = evaluate_named(&program, &[], &named, &[gathered]).expect("gathers");
+
+            let (read, _) = evaluated.get(gathered).expect("the gather is held");
+            assert_eq!(read, [6.0, 7.0, 0.0, 1.0, 4.0, 5.0], "{dtype:?}");
+            assert_ne!(read, [0.0, 1.0, 0.0, 1.0, 0.0, 1.0], "{dtype:?}");
+            checked += 1;
+        }
+        assert!(checked > 0);
     }
 }

@@ -1882,10 +1882,8 @@ impl<'buffers, B: Deref<Target = [f32]> + Sync + From<Vec<f32>>> Interpreter<'bu
             }
             let mut buffers = self.buffers.borrow_mut();
             let element = super::compute_element::ComputeElement::of(resolved.dtype);
-            if !super::exact_store::step(resolved, element, &output, &mut self.exact.borrow_mut())?
-            {
-                (*buffers)[resolved.node.0 as usize] = Some(B::from(output));
-            }
+            super::exact_store::step(resolved, element, &mut output, &mut self.exact.borrow_mut())?;
+            (*buffers)[resolved.node.0 as usize] = Some(B::from(output));
             if let BoundOpKind::GatedDeltaNet { state_out, .. } = &resolved.kind {
                 (*buffers)[state_out.0 as usize] = Some(B::from(gdn_state));
             }
@@ -2132,12 +2130,14 @@ pub(super) fn index_source<'a, E: Element, B: Deref<Target = [E]>>(
 ) -> Result<IndexSource<'a, E>, TensorError> {
     match exact.get(node.0 as usize).and_then(Option::as_ref) {
         Some(held @ TypedBuffer::Int32(_)) => Ok(IndexSource::Exact(held)),
-        Some(held) => Err(TensorError::FormatMismatch {
-            node,
-            expected: E::DTYPE,
-            found: held.dtype(),
-        }),
-        None => buffer_of(words, node).map(IndexSource::Words),
+        Some(held) if words.get(node.0 as usize).is_none_or(Option::is_none) => {
+            Err(TensorError::FormatMismatch {
+                node,
+                expected: E::DTYPE,
+                found: held.dtype(),
+            })
+        }
+        _ => buffer_of(words, node).map(IndexSource::Words),
     }
 }
 
