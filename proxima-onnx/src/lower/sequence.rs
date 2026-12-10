@@ -180,6 +180,12 @@ pub(super) fn lower_optional(
     }
 }
 
+/// `SequenceEmpty`: a sequence of no elements; its `dtype` attribute names
+/// the element type, which no element here needs.
+pub(super) fn lower_empty(fold: &mut FoldState, node: &NodeProto<'_>) -> Result<(), LowerError> {
+    bind_sequence(fold, node, Vec::new())
+}
+
 /// `SequenceInsert`: the tensor goes in at `position` (default the end;
 /// negative counts from the end).
 pub(super) fn lower_insert(

@@ -312,6 +312,33 @@ fn optional_without_an_input_is_absent_and_emits_no_output() {
     assert!(lowered.graph_outputs.is_empty());
 }
 
+#[test]
+fn sequence_empty_has_no_elements_and_so_no_output_entries() {
+    let model = graph(node("SequenceEmpty", &[], "e"), vec![], sequence_info("e"));
+
+    let lowered = lower(&model, &NamedStructures::new()).expect("empty sequence lowers");
+
+    assert!(lowered.graph_outputs.is_empty());
+}
+
+#[test]
+fn inserting_into_an_empty_sequence_gives_a_one_element_sequence() {
+    let inputs = vec![tensor_info("t", &[3])];
+    let first = node("SequenceEmpty", &[], "e");
+    let second = node("SequenceInsert", &["e", "t"], "r");
+    let model = GraphProto {
+        node: vec![first, second],
+        input: inputs,
+        output: vec![sequence_info("r")],
+        ..GraphProto::default()
+    };
+
+    let lowered = lower(&model, &NamedStructures::new()).expect("insert into empty lowers");
+
+    assert_eq!(output_shapes(&lowered), vec![vec![3]]);
+    assert_ne!(output_shapes(&lowered), Vec::<Vec<u64>>::new());
+}
+
 fn inserted_shapes(position: i64) -> Result<Vec<Vec<u64>>, LowerError> {
     let model = with_position(insert_graph(), position);
     lower(&model, &sequence_of(&[&[2], &[4]])).map(|lowered| output_shapes(&lowered))
