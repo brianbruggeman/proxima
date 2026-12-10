@@ -3002,3 +3002,27 @@ fn onnx_lower_extra_tan_node_example() {
         [-1.557_407_7, 0.0, 1.557_407_7]
     );
 }
+
+// node test test_asin_example: x = [-0.5, 0, 0.5]; checked through sin(asin(x)) = x and the principal range
+#[test]
+fn onnx_lower_extra_asin_node_example_inverts_sin() {
+    let input = [-0.5, 0.0, 0.5];
+    let (actual, _) = run(
+        vec![node("Asin", &["x"], "y", Vec::new())],
+        vec![float_tensor("x", &[input.len() as i64], &input)],
+    )
+    .expect("lower Asin");
+
+    assert_eq!(actual.len(), input.len(), "one result per input");
+    for (found, wanted) in actual.iter().zip(input) {
+        assert!((found.sin() - wanted).abs() < 1e-6, "sin(asin({wanted}))");
+        assert!(
+            found.cos() >= 0.0,
+            "asin({wanted}) is in the principal range"
+        );
+        assert!(
+            (found.sin() - (wanted + 0.1)).abs() > 1e-3,
+            "altered control"
+        );
+    }
+}
