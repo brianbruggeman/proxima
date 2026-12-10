@@ -275,6 +275,43 @@ fn optional_get_element_of_an_absent_optional_is_refused_by_name() {
     assert!(refusal.to_string().contains("\"o\""), "{refusal}");
 }
 
+#[test]
+fn optional_wrapping_a_tensor_binds_that_tensor_under_its_own_name() {
+    let model = graph(
+        node("Optional", &["t"], "p"),
+        vec![tensor_info("t", &[2])],
+        optional_info("p"),
+    );
+
+    let lowered = lower(&model, &NamedStructures::new()).expect("optional lowers");
+
+    assert_eq!(lowered.graph_inputs, vec!["t"]);
+    assert_eq!(output_shapes(&lowered), vec![vec![2]]);
+    assert_ne!(output_shapes(&lowered), Vec::<Vec<u64>>::new());
+}
+
+#[test]
+fn optional_wrapping_a_sequence_keeps_its_elements() {
+    let model = graph(
+        node("Optional", &["s"], "p"),
+        vec![sequence_info("s")],
+        optional_sequence_info("p"),
+    );
+
+    let lowered = lower(&model, &sequence_of(&[&[2], &[5]])).expect("optional lowers");
+
+    assert_eq!(output_shapes(&lowered), vec![vec![2], vec![5]]);
+}
+
+#[test]
+fn optional_without_an_input_is_absent_and_emits_no_output() {
+    let model = graph(node("Optional", &[""], "p"), vec![], optional_info("p"));
+
+    let lowered = lower(&model, &NamedStructures::new()).expect("empty optional lowers");
+
+    assert!(lowered.graph_outputs.is_empty());
+}
+
 fn inserted_shapes(position: i64) -> Result<Vec<Vec<u64>>, LowerError> {
     let model = with_position(insert_graph(), position);
     lower(&model, &sequence_of(&[&[2], &[4]])).map(|lowered| output_shapes(&lowered))

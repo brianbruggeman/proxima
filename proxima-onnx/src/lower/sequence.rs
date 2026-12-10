@@ -159,6 +159,27 @@ pub(super) fn lower_get_element(
     bind_payload(values, fold, node, (input, output))
 }
 
+/// `Optional`: wraps its input; an omitted input makes the output a known
+/// absent optional, so the element type comes from the `type` attribute and
+/// binds nothing.
+pub(super) fn lower_optional(
+    values: &mut BTreeMap<String, Value>,
+    fold: &mut FoldState,
+    node: &NodeProto<'_>,
+) -> Result<(), LowerError> {
+    let output = node
+        .output
+        .first()
+        .ok_or_else(|| reject(node, "the node names no output".to_string()))?;
+    match optional_input(node, 0) {
+        Some(input) => bind_payload(values, fold, node, (input, output)),
+        None => {
+            fold.absent.insert((*output).to_string());
+            Ok(())
+        }
+    }
+}
+
 /// `SequenceInsert`: the tensor goes in at `position` (default the end;
 /// negative counts from the end).
 pub(super) fn lower_insert(

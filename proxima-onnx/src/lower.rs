@@ -1334,6 +1334,7 @@ pub const SUPPORTED_OPS: &[&str] = &[
     "SequenceInsert",
     "OptionalHasElement",
     "OptionalGetElement",
+    "Optional",
 ];
 
 /// The movement ops that stay lower-time constants when their input exists
@@ -1543,6 +1544,7 @@ fn lower_node(
         "SequenceInsert" => sequence::lower_insert(values, fold, node),
         "OptionalHasElement" => sequence::lower_has_element(values, fold, node),
         "OptionalGetElement" => sequence::lower_get_element(values, fold, node),
+        "Optional" => sequence::lower_optional(values, fold, node),
         other => Err(LowerError::UnsupportedOp {
             name: node.name.to_string(),
             op_type: other.to_string(),
