@@ -22,19 +22,22 @@
 
 use core::fmt;
 use std::any::Any;
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::fs;
 use std::io;
 use std::panic::{self, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 
-use proxima_onnx::lower::{NamedTensors, lower_graph_pinned_with_values, lower_time_inputs};
+use proxima_onnx::lower::{
+    NamedTensors, element_format, lower_graph_pinned_with_values, lower_time_inputs,
+};
 use proxima_onnx::{
     GraphProto, LowerError, Lowered, OnnxError, TensorProto, decode_numeric_tensor, decode_tensor,
     parse_complete,
 };
-use proxima_tensor::cpu::{Evaluated, evaluate_named};
-use proxima_tensor::op::ConstantLiteral;
+use proxima_tensor::cpu::{Evaluated, TypedBuffer, evaluate_named};
+use proxima_tensor::op::{ConstantLiteral, NodeId};
 
 const FLOAT_DATA_TYPE: i32 = 1;
 const DATA_SET_PREFIX: &str = "test_data_set_";
@@ -434,18 +437,33 @@ fn shape_matches(shape: &[u64], expected: &[i64]) -> bool {
 fn compare_outputs(lowered: &Lowered, evaluated: &Evaluated, wants: &[TensorProto<'_>]) -> Outcome {
     for (output, ((name, node), want_tensor)) in lowered.graph_outputs.iter().zip(wants).enumerate()
     {
-        if want_tensor.data_type != FLOAT_DATA_TYPE {
-            return error(
-                Stage::Compare,
-                format!("data_type={} output {name}", want_tensor.data_type),
-            );
-        }
+        let dtype = match element_format(want_tensor.data_type).map(|format| format.to_dtype()) {
+            Ok(Some(dtype)) => dtype,
+            _ => {
+                return error(
+                    Stage::Compare,
+                    format!("data_type={} output {name}", want_tensor.data_type),
+                );
+            }
+        };
         let want = match decode_numeric_tensor(want_tensor) {
             Ok(want) => want,
             Err(source) => return error(Stage::Decode, format!("output: {source}")),
         };
-        let Some((got, got_shape)) = evaluated.get(*node) else {
+        let Some((typed, got_shape)) = evaluated.get_typed(*node) else {
             return error(Stage::Evaluate, format!("output {name} was not returned"));
+        };
+        if typed.dtype() != dtype {
+            return error(
+                Stage::Compare,
+                format!("output {name} is {:?}, expected {dtype:?}", typed.dtype()),
+            );
+        }
+        let Some(got) = output_words(evaluated, *node, typed) else {
+            return error(
+                Stage::Compare,
+                format!("output {name} of {dtype:?} has no word view to compare"),
+            );
         };
         let logical = match logical_output_shape(lowered, name, got.len(), got_shape) {
             Ok(logical) => logical,
@@ -472,7 +490,8 @@ fn compare_outputs(lowered: &Lowered, evaluated: &Evaluated, wants: &[TensorProt
         let mismatch = got.iter().zip(&want).position(|(&got_value, &want_value)| {
             let close = got_value == want_value
                 || (got_value.is_nan() && want_value.is_nan())
-                || (got_value - want_value).abs() <= 1e-7 + 1e-3 * want_value.abs();
+                || (dtype.is_float()
+                    && (got_value - want_value).abs() <= 1e-7 + 1e-3 * want_value.abs());
             !close
         });
         if let Some(index) = mismatch {
@@ -485,6 +504,24 @@ fn compare_outputs(lowered: &Lowered, evaluated: &Evaluated, wants: &[TensorProt
         }
     }
     Outcome::Pass
+}
+
+// the words an output compares as: a Bool as its 0/1 words, any other row as the word view
+// the evaluator holds for it, which is `None` for a row it holds exact
+fn output_words<'out>(
+    evaluated: &'out Evaluated,
+    node: NodeId,
+    typed: &TypedBuffer,
+) -> Option<Cow<'out, [ConstantLiteral]>> {
+    match typed {
+        TypedBuffer::Bool(values) => Some(Cow::Owned(
+            values
+                .iter()
+                .map(|&value| ConstantLiteral::from(u8::from(value)))
+                .collect(),
+        )),
+        _ => evaluated.get(node).map(|(words, _)| Cow::Borrowed(words)),
+    }
 }
 
 // a panic inside the evaluator must cost one test, not the whole suite run
@@ -779,6 +816,117 @@ mod tests {
                 got: vec![1, 6],
                 want: vec![2, 3]
             }
+        );
+    }
+
+    fn typed_output(name: &'static str, elem_type: i32) -> ValueInfoProto<'static> {
+        let dim = |extent: i64| Dimension {
+            value: Some(DimensionValue::Value(extent)),
+            denotation: "",
+        };
+        ValueInfoProto {
+            name,
+            r#type: Some(TypeProto {
+                value: Some(TypeValue::Tensor(TypeProtoTensor {
+                    elem_type,
+                    shape: Some(TensorShapeProto {
+                        dim: SHAPE.iter().map(|&extent| dim(extent)).collect(),
+                    }),
+                })),
+                denotation: "",
+            }),
+            doc_string: "",
+        }
+    }
+
+    fn comparison_model_bytes(op_type: &'static str, output_elem_type: i32) -> Vec<u8> {
+        let node = NodeProto {
+            input: vec!["x", "y"],
+            output: vec!["mask"],
+            name: "node_0",
+            op_type,
+            ..NodeProto::default()
+        };
+        let graph = GraphProto {
+            node: vec![node],
+            name: "test_graph",
+            input: vec![float_input("x"), float_input("y")],
+            output: vec![typed_output("mask", output_elem_type)],
+            ..GraphProto::default()
+        };
+        write_model_proto(&ModelProto {
+            ir_version: 8,
+            opset_import: vec![OperatorSetIdProto {
+                domain: "",
+                version: 13,
+            }],
+            producer_name: "backend-test",
+            graph: Some(graph),
+            ..ModelProto::default()
+        })
+    }
+
+    // a Bool TensorProto the way the suite stores one: dims, data_type, one raw byte per element
+    fn bool_tensor_bytes(dims: &[i64], values: &[bool], data_type: u8) -> Vec<u8> {
+        let mut bytes = dims
+            .iter()
+            .flat_map(|&extent| [0x08, extent as u8])
+            .collect::<Vec<u8>>();
+        bytes.extend([0x10, data_type, 0x4a, values.len() as u8]);
+        bytes.extend(values.iter().map(|&value| u8::from(value)));
+        bytes
+    }
+
+    fn write_bool_test_dir(model: &[u8], expected: &[bool], data_type: u8) -> TempDir {
+        let root = tempfile::tempdir().expect("tempdir");
+        fs::write(root.path().join("model.onnx"), model).expect("write model");
+        let data_set = root.path().join("test_data_set_0");
+        fs::create_dir(&data_set).expect("create data set");
+        for (index, values) in [left(), right()].iter().enumerate() {
+            let path = data_set.join(format!("input_{index}.pb"));
+            fs::write(path, tensor_bytes(&SHAPE, values)).expect("write input");
+        }
+        let path = data_set.join("output_0.pb");
+        fs::write(path, bool_tensor_bytes(&SHAPE, expected, data_type)).expect("write output");
+        root
+    }
+
+    const BOOL_ELEM_TYPE: i32 = 9;
+    const LESS_MASK: [bool; 6] = [true, true, false, false, true, false];
+
+    #[test]
+    fn a_less_graph_with_a_bool_output_compares_exactly() {
+        let model = comparison_model_bytes("Less", BOOL_ELEM_TYPE);
+        let passing = write_bool_test_dir(&model, &LESS_MASK, BOOL_ELEM_TYPE as u8);
+        let mut altered_mask = LESS_MASK;
+        altered_mask[3] = true;
+        let altered = write_bool_test_dir(&model, &altered_mask, BOOL_ELEM_TYPE as u8);
+
+        assert_eq!(run_node_test(passing.path()), Outcome::Pass);
+        assert_eq!(
+            run_node_test(altered.path()),
+            Outcome::Fail {
+                output: 0,
+                index: 3,
+                got: "0".to_owned(),
+                want: "1".to_owned()
+            }
+        );
+    }
+
+    #[test]
+    fn an_output_whose_element_type_has_no_format_is_refused_by_name_at_lowering() {
+        let model = comparison_model_bytes("Less", 8);
+        let dir = write_bool_test_dir(&model, &LESS_MASK, BOOL_ELEM_TYPE as u8);
+
+        let outcome = run_node_test(dir.path());
+
+        assert!(
+            matches!(
+                &outcome,
+                Outcome::Error { stage: Stage::Lower, message } if message.contains("element type 8")
+            ),
+            "{outcome:?}"
         );
     }
 

@@ -587,11 +587,11 @@ fn centre_pad_graph() -> GraphProto<'static> {
         i: 0,
         ..AttributeProto::default()
     };
-    let value_info = |name| ValueInfoProto {
+    let value_info = |name, elem_type| ValueInfoProto {
         name,
         r#type: Some(TypeProto {
             value: Some(TypeValue::Tensor(TypeProtoTensor {
-                elem_type: 7,
+                elem_type,
                 shape: None,
             })),
             ..TypeProto::default()
@@ -610,8 +610,8 @@ fn centre_pad_graph() -> GraphProto<'static> {
         ],
         name: "centre_pad",
         initializer: vec![int64_tensor("two", &[2]), image()],
-        input: vec![value_info("target")],
-        output: vec![value_info("y")],
+        input: vec![value_info("target", 7)],
+        output: vec![value_info("y", image().data_type)],
         ..GraphProto::default()
     }
 }
@@ -633,6 +633,7 @@ fn window_cast_graph() -> GraphProto<'static> {
         i: 1,
         ..AttributeProto::default()
     };
+    let to_float_type = to_float.i as i32;
     let float_constant = |name: &'static str, value: ConstantLiteral| NodeProto {
         output: vec![name],
         op_type: "Constant",
@@ -649,11 +650,11 @@ fn window_cast_graph() -> GraphProto<'static> {
         }],
         ..NodeProto::default()
     };
-    let value_info = |name| ValueInfoProto {
+    let value_info = |name, elem_type| ValueInfoProto {
         name,
         r#type: Some(TypeProto {
             value: Some(TypeValue::Tensor(TypeProtoTensor {
-                elem_type: 7,
+                elem_type,
                 shape: None,
             })),
             ..TypeProto::default()
@@ -668,8 +669,8 @@ fn window_cast_graph() -> GraphProto<'static> {
             chain_node("Range", &["zero", "fp", "one"], "y", vec![]),
         ],
         name: "window_cast",
-        input: vec![value_info("size")],
-        output: vec![value_info("y")],
+        input: vec![value_info("size", 7)],
+        output: vec![value_info("y", to_float_type)],
         ..GraphProto::default()
     }
 }

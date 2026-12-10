@@ -536,7 +536,7 @@ fn bind_graph_outputs(
 ) -> Result<(GraphOutputs, GraphOutputShapes), LowerError> {
     let (mut graph_outputs, mut graph_output_shapes) = (Vec::new(), Vec::new());
     for output in &graph.output {
-        let (node, shape) = bind_graph_output(graph, output.name, program, values, fold)?;
+        let (node, shape) = bind_graph_output(graph, output, program, values, fold)?;
         graph_outputs.push((output.name.to_string(), node));
         graph_output_shapes.push((output.name.to_string(), shape));
     }
@@ -545,15 +545,58 @@ fn bind_graph_outputs(
 
 fn bind_graph_output(
     graph: &GraphProto<'_>,
-    name: &str,
+    output: &ValueInfoProto<'_>,
     program: &mut Vec<Op>,
     values: &BTreeMap<String, Value>,
     fold: &mut FoldState,
 ) -> Result<(NodeId, Vec<u64>), LowerError> {
-    match lookup_by_name(values, name, "graph_output", graph.name) {
-        Ok(value) => Ok((value.node, value.shape.clone())),
-        Err(_) => materialize_output(graph, name, program, fold),
+    match lookup_by_name(values, output.name, "graph_output", graph.name) {
+        Ok(value) => Ok((
+            retag_graph_output(program, output, value)?,
+            value.shape.clone(),
+        )),
+        Err(_) => materialize_output(graph, output.name, program, fold),
     }
+}
+
+/// The element type a graph output declares, through [`element_format`]: `None` when the output
+/// carries no tensor type, an [`LowerError::UnknownElementType`] when its id maps to no dtype.
+fn declared_output_dtype(output: &ValueInfoProto<'_>) -> Result<Option<DType>, LowerError> {
+    let Some(TypeValue::Tensor(tensor_type)) = output
+        .r#type
+        .as_ref()
+        .and_then(|type_proto| type_proto.value.as_ref())
+    else {
+        return Ok(None);
+    };
+    let data_type = tensor_type.elem_type;
+    let dtype = element_format(data_type)?.to_dtype();
+    dtype
+        .map(Some)
+        .ok_or(LowerError::UnknownElementType { data_type })
+}
+
+/// The node a graph output binds to: the value's own node when it already carries the declared
+/// element type, else an `Identity` elementwise at that type, the conversion node a `Cast`
+/// lowers to ([`retag_input`]).
+fn retag_graph_output(
+    program: &mut Vec<Op>,
+    output: &ValueInfoProto<'_>,
+    value: &Value,
+) -> Result<NodeId, LowerError> {
+    let Some(declared) = declared_output_dtype(output)? else {
+        return Ok(value.node);
+    };
+    if program[value.node.0 as usize].dtype() == declared {
+        return Ok(value.node);
+    }
+    let pattern = IndexMap::Affine(operand_pattern(value, &value.shape));
+    Ok(build_elementwise_dtype(
+        program,
+        declared,
+        ScalarOp::Identity,
+        alloc::vec![(value.node, pattern)],
+    ))
 }
 
 /// A named leaf plus `initializers` entry for a graph output that only
