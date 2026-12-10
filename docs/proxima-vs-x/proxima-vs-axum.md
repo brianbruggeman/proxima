@@ -13,7 +13,7 @@ default features).
 Default features give axum h1 only: `default` lists `http1`, `tokio`, not
 `http2` (`axum-0.8.9/Cargo.toml:81-91`; `http2` at `:102`). So the one head-to-head
 arm is h1. No axum arm exists for h2 or h3: `bench_server_h2` and
-`bench_server_h3` serve proxima only (`tools/rekt/Cargo.toml:93-95,101-103`).
+`bench_server_h3` serve proxima only (`tools/rekt/Cargo.toml:100-102,108-110`).
 
 ## Use it
 
@@ -658,10 +658,10 @@ Single servers by hand, from `tools/rekt` (build lines from the script, `tools/r
 
 | target | command | required-features |
 |---|---|---|
-| `bench_server` (proxima h1) | `cargo run --release --features scheduler --example bench_server -- 127.0.0.1:8080 2` | `tools/rekt/Cargo.toml:89-91` |
+| `bench_server` (proxima h1) | `cargo run --release --features scheduler --example bench_server -- 127.0.0.1:8080 2` | `tools/rekt/Cargo.toml:96-98` |
 | `bench_server_axum` | `cargo run --release --example bench_server_axum -- 127.0.0.1:8080 2` | none; no `[[example]]` entry, axum and tokio are dev-dependencies (`tools/rekt/Cargo.toml:64,73-74`) |
-| `bench_server_h2` (proxima h2c, no axum arm) | `cargo run --release --features scheduler --example bench_server_h2 -- 127.0.0.1:8090 2` | `tools/rekt/Cargo.toml:93-95` |
-| `bench_server_h3` (proxima h3, no axum arm) | `cargo run --release --features scheduler --example bench_server_h3 -- 127.0.0.1:8094 2` | `tools/rekt/Cargo.toml:101-103` |
+| `bench_server_h2` (proxima h2c, no axum arm) | `cargo run --release --features scheduler --example bench_server_h2 -- 127.0.0.1:8090 2` | `tools/rekt/Cargo.toml:100-102` |
+| `bench_server_h3` (proxima h3, no axum arm) | `cargo run --release --features scheduler --example bench_server_h3 -- 127.0.0.1:8094 2` | `tools/rekt/Cargo.toml:108-110` |
 
 The last arg is the core count (`bench_server_axum.rs:25-28`). Commands were not
 executed for this page.

@@ -87,7 +87,7 @@ pub fn drive_throughput(url: &str, connections_per_core: usize, cores: usize, du
 }
 ```
 
-Source: `drive_throughput` (`tools/rekt/src/engine.rs:702-705`). Its next function, `drive_throughput_on`, takes any pipe opener instead of a URL (`tools/rekt/src/engine.rs:672-686`), which is how a non-HTTP connection could be driven; no compiled non-HTTP caller is on this page, and none was searched for. Run, from `tools/rekt` with a server already listening: `cargo run --release --features scheduler --example rekt_load -- http://127.0.0.1:8080/ <connections_per_core> <duration_secs> <cores>` (`tools/rekt/Cargo.toml:81-83` for the required feature, usage at `tools/rekt/examples/rekt_load.rs:7-8`). To run all three tools against a server the script builds and starts itself: `cd tools/rekt && scripts/bench_vs_wrk.sh 25 5 1 8080`, whose arguments are `connections_per_thread duration_secs threads port` (`tools/rekt/scripts/bench_vs_wrk.sh:11`); it needs `jq` and `curl` (`tools/rekt/scripts/bench_vs_wrk.sh:17`) and skips an arm whose binary is not on `PATH`.
+Source: `drive_throughput` (`tools/rekt/src/engine.rs:702-705`). Its next function, `drive_throughput_on`, takes any pipe opener instead of a URL (`tools/rekt/src/engine.rs:672-686`), which is how a non-HTTP connection could be driven; no compiled non-HTTP caller is on this page, and none was searched for. Run, from `tools/rekt` with a server already listening: `cargo run --release --features scheduler --example rekt_load -- http://127.0.0.1:8080/ <connections_per_core> <duration_secs> <cores>` (`tools/rekt/Cargo.toml:88-90` for the required feature, usage at `tools/rekt/examples/rekt_load.rs:7-8`). To run all three tools against a server the script builds and starts itself: `cd tools/rekt && scripts/bench_vs_wrk.sh 25 5 1 8080`, whose arguments are `connections_per_thread duration_secs threads port` (`tools/rekt/scripts/bench_vs_wrk.sh:11`); it needs `jq` and `curl` (`tools/rekt/scripts/bench_vs_wrk.sh:17`) and skips an arm whose binary is not on `PATH`.
 
 Microbench:
 
@@ -259,12 +259,12 @@ fills the runs cell. It is an environment variable for `bench_vs_wrk.sh`
 
 Not an arm against these incumbents: `tools/rekt/benches/bench_engine.rs` times
 proxima's dispatch layers in process with no network (`:1-2`); its `tokio-compare`
-feature (`tools/rekt/Cargo.toml:76-79`) compares prime with tokio inside rekt.
+feature (`tools/rekt/Cargo.toml:78-81`) compares prime with tokio inside rekt.
 
 ## Run it
 
 Targets exist as `[[example]]` entries needing `--features scheduler`
-(`tools/rekt/Cargo.toml:81-107`); `bench_target` and `bench_server_axum` have no
+(`tools/rekt/Cargo.toml:88-114`); `bench_target` and `bench_server_axum` have no
 entry and so no required features. The staged CLI, from `tools/rekt/README.md:15`
 (`rek` is the `[[bin]]` at `tools/rekt/Cargo.toml:14-16`; it declares no
 `required-features`, and the engine call inside is gated by
@@ -298,11 +298,11 @@ By hand, each from `tools/rekt` with a server already listening:
 
 | target | command | required-features |
 |---|---|---|
-| `rekt_load` (h1) | `cargo run --release --features scheduler --example rekt_load -- http://127.0.0.1:8080/ <connections_per_core> <duration_secs> <cores>` | `tools/rekt/Cargo.toml:81-83`; usage `examples/rekt_load.rs:1-8` |
-| `rekt_h2` | `cargo run --release --features scheduler --example rekt_h2 -- http://127.0.0.1:8090/ 1 64 1 5` | `tools/rekt/Cargo.toml:97-99`; usage `examples/rekt_h2.rs:5-6`; args are connections per core, streams per connection, cores, seconds |
-| `rekt_h3` | `cargo run --release --features scheduler --example rekt_h3 -- 127.0.0.1:8094 8 100 1 5` | `tools/rekt/Cargo.toml:105-107`; usage `examples/rekt_h3.rs:5-6` |
-| servers | `bench_server`, `bench_server_h2`, `bench_server_h3`, same flags | `tools/rekt/Cargo.toml:89-103` |
-| `bench_engine` (prime vs tokio inside rekt) | `cargo bench --bench bench_engine --features tokio-compare` | `tools/rekt/Cargo.toml:76-79` |
+| `rekt_load` (h1) | `cargo run --release --features scheduler --example rekt_load -- http://127.0.0.1:8080/ <connections_per_core> <duration_secs> <cores>` | `tools/rekt/Cargo.toml:88-90`; usage `examples/rekt_load.rs:1-8` |
+| `rekt_h2` | `cargo run --release --features scheduler --example rekt_h2 -- http://127.0.0.1:8090/ 1 64 1 5` | `tools/rekt/Cargo.toml:104-106`; usage `examples/rekt_h2.rs:5-6`; args are connections per core, streams per connection, cores, seconds |
+| `rekt_h3` | `cargo run --release --features scheduler --example rekt_h3 -- 127.0.0.1:8094 8 100 1 5` | `tools/rekt/Cargo.toml:112-114`; usage `examples/rekt_h3.rs:5-6` |
+| servers | `bench_server`, `bench_server_h2`, `bench_server_h3`, same flags | `tools/rekt/Cargo.toml:96-110` |
+| `bench_engine` (prime vs tokio inside rekt) | `cargo bench --bench bench_engine --features tokio-compare` | `tools/rekt/Cargo.toml:78-81` |
 
 `rekt_h2`'s second argument is connections per core, not total
 (`examples/rekt_h2.rs:5`); count total connections when matching an incumbent's
