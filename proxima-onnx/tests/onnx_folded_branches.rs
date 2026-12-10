@@ -217,3 +217,22 @@ fn data_dependent_if_selects_the_live_branch_when_the_condition_is_false() -> Te
     assert_ne!(actual, vec![7.0], "control: the folded side was not taken");
     Ok(())
 }
+
+fn shape_window(start: i64, end: i64) -> Result<Lowered, Box<dyn Error>> {
+    let window = vec![int_attribute("start", start), int_attribute("end", end)];
+    let nodes = vec![node("Shape", &["x"], "y", window)];
+    let cube = float_tensor("x", &[2, 3, 4], &[0.0; 24]);
+    Ok(lower_graph(&graph_of(nodes, vec![cube]))?)
+}
+
+#[test]
+fn shape_with_start_past_end_is_an_empty_output() -> TestResult {
+    let lowered = shape_window(2, 1)?;
+
+    let (_, shape) = lowered.graph_output_shapes[0].clone();
+
+    assert_eq!(shape, vec![0]);
+    assert_ne!(shape, vec![1], "control: a one-element window is not empty");
+    assert!(evaluate(&lowered)?.is_empty());
+    Ok(())
+}

@@ -5448,17 +5448,8 @@ fn lower_shape(
         }
     };
     let (start, end) = (normalize(start) as usize, normalize(end) as usize);
-    if start > end {
-        return Err(LowerError::UnsupportedShape {
-            name: node.name.to_string(),
-            op_type: node.op_type.to_string(),
-            reason: format!("Shape start {start} is past end {end}"),
-        });
-    }
-    let shape_values: Vec<f32> = data.shape[start..end]
-        .iter()
-        .map(|&extent| extent as f32)
-        .collect();
+    let window = data.shape.get(start..end).unwrap_or_default();
+    let shape_values: Vec<f32> = window.iter().map(|&extent| extent as f32).collect();
     if let Some(output_name) = node.output.first() {
         fold.constant_arrays
             .insert((*output_name).to_string(), shape_values);
