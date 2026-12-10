@@ -64,6 +64,7 @@ pub(super) trait Element: Copy + Default + 'static {
 
     fn unwrap_block(buffer: &TypedBuffer) -> Option<&[Self]>;
     fn wrap(data: Vec<Self>) -> TypedBuffer;
+    fn unwrap_owned(buffer: TypedBuffer) -> Result<Vec<Self>, TypedBuffer>;
     fn apply(node: NodeId, op: ScalarOp, args: &[Self]) -> Result<Self, TensorError>;
 
     /// The reduce seed for `init`, in this element's own type — the typed
@@ -105,6 +106,13 @@ macro_rules! impl_element_signed_integer {
 
             fn wrap(data: Vec<Self>) -> TypedBuffer {
                 TypedBuffer::$variant(data)
+            }
+
+            fn unwrap_owned(buffer: TypedBuffer) -> Result<Vec<Self>, TypedBuffer> {
+                match buffer {
+                    TypedBuffer::$variant(data) => Ok(data),
+                    other => Err(other),
+                }
             }
 
             fn apply(node: NodeId, op: ScalarOp, args: &[Self]) -> Result<Self, TensorError> {
@@ -184,6 +192,13 @@ macro_rules! impl_element_unsigned_integer {
 
             fn wrap(data: Vec<Self>) -> TypedBuffer {
                 TypedBuffer::$variant(data)
+            }
+
+            fn unwrap_owned(buffer: TypedBuffer) -> Result<Vec<Self>, TypedBuffer> {
+                match buffer {
+                    TypedBuffer::$variant(data) => Ok(data),
+                    other => Err(other),
+                }
             }
 
             fn apply(node: NodeId, op: ScalarOp, args: &[Self]) -> Result<Self, TensorError> {
@@ -271,6 +286,13 @@ macro_rules! impl_buffer_access {
 
         fn wrap(data: Vec<Self>) -> TypedBuffer {
             TypedBuffer::$variant(data)
+        }
+
+        fn unwrap_owned(buffer: TypedBuffer) -> Result<Vec<Self>, TypedBuffer> {
+            match buffer {
+                TypedBuffer::$variant(data) => Ok(data),
+                other => Err(other),
+            }
         }
     };
 }
@@ -399,6 +421,13 @@ macro_rules! impl_element_narrow_float {
 
             fn wrap(data: Vec<Self>) -> TypedBuffer {
                 TypedBuffer::$variant(data)
+            }
+
+            fn unwrap_owned(buffer: TypedBuffer) -> Result<Vec<Self>, TypedBuffer> {
+                match buffer {
+                    TypedBuffer::$variant(data) => Ok(data),
+                    other => Err(other),
+                }
             }
 
             fn apply(_node: NodeId, op: ScalarOp, args: &[Self]) -> Result<Self, TensorError> {

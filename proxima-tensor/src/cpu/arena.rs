@@ -19,7 +19,7 @@ pub(super) type MatmulSession<'a> = CohortSession<'a, TensorError>;
 #[derive(Debug)]
 pub struct Evaluated {
     pub(super) root: NodeId,
-    pub(super) results: Vec<(NodeId, Vec<u64>, Vec<f32>)>,
+    pub(super) results: Vec<(NodeId, Vec<u64>, TypedBuffer)>,
     pub(super) peak_live_buffers: Option<usize>,
     pub(super) placed: BTreeSet<NodeId>,
 }
@@ -53,12 +53,47 @@ impl Evaluated {
         peak_live_buffers: Option<usize>,
         placed: BTreeSet<NodeId>,
     ) -> Self {
+        let typed = results
+            .into_iter()
+            .map(|(node, shape, data)| (node, shape, Element::wrap(data)))
+            .collect();
+        Self::from_typed_parts(root, typed, peak_live_buffers, placed)
+    }
+
+    /// The typed counterpart of [`Evaluated::from_parts_with_placed`]: each
+    /// result is a [`TypedBuffer`], so an int64 or bool output keeps its
+    /// element type. The f32 constructors wrap into this one; read a result
+    /// back with [`Evaluated::get_typed`].
+    #[must_use]
+    pub const fn from_typed_parts(
+        root: NodeId,
+        results: Vec<(NodeId, Vec<u64>, TypedBuffer)>,
+        peak_live_buffers: Option<usize>,
+        placed: BTreeSet<NodeId>,
+    ) -> Self {
         Self {
             root,
             results,
             peak_live_buffers,
             placed,
         }
+    }
+
+    /// The typed data and shape of a requested output, `None` under the same
+    /// conditions as [`Evaluated::get`] minus the dtype one.
+    #[must_use]
+    pub fn get_typed(&self, node: NodeId) -> Option<(&TypedBuffer, &[u64])> {
+        self.results
+            .iter()
+            .find(|(candidate, _, _)| *candidate == node)
+            .map(|(_, shape, data)| (data, shape.as_slice()))
+    }
+
+    /// The element type of a requested output; use it to learn why
+    /// [`Evaluated::get`] returned `None` for a non-f32 result.
+    #[must_use]
+    pub fn dtype_of(&self, node: NodeId) -> Option<DType> {
+        self.get_typed(node).map(|(data, _)| data.dtype())
     }
 
     #[must_use]
@@ -76,13 +111,15 @@ impl Evaluated {
     /// backend that reports placements (see [`Evaluated::is_placed`]), if
     /// `node`'s bytes were placed straight into a caller-owned buffer
     /// instead of being copied here. Call [`Evaluated::is_placed`] first to
-    /// tell those two `None` cases apart.
+    /// tell those two `None` cases apart. A third `None`: the result is not
+    /// float32; [`Evaluated::dtype_of`] names its type and
+    /// [`Evaluated::get_typed`] reads it.
     #[must_use]
     pub fn get(&self, node: NodeId) -> Option<(&[f32], &[u64])> {
         self.results
             .iter()
             .find(|(candidate, _, _)| *candidate == node)
-            .map(|(_, shape, data)| (data.as_slice(), shape.as_slice()))
+            .and_then(|(_, shape, data)| Some((Element::unwrap_block(data)?, shape.as_slice())))
     }
 
     /// `true` if `node` was a requested output whose bytes a backend placed
@@ -113,7 +150,11 @@ impl Evaluated {
     /// the first. A caller that never calls this just lets `Evaluated` drop
     /// normally, exactly as today.
     pub fn into_scratch(self, scratch: &mut Vec<Vec<f32>>) {
-        scratch.extend(self.results.into_iter().map(|(_, _, data)| data));
+        scratch.extend(
+            self.results
+                .into_iter()
+                .filter_map(|(_, _, data)| Element::unwrap_owned(data).ok()),
+        );
     }
 }
 

@@ -18039,3 +18039,36 @@ fn round_even_matches_the_rounding_probe_values() {
 fn trunc_matches_the_rounding_probe_values() {
     assert_rounds!(ScalarOp::Trunc, [2.0, -2.0, 3.0, 0.0, 100_000_000.0]);
 }
+
+#[test]
+fn evaluated_int64_result_round_trips_through_typed_parts() {
+    let node = NodeId(3);
+    let values = vec![-4, 0, 9_223_372_036_854_775_807];
+
+    let evaluated = Evaluated::from_typed_parts(
+        node,
+        vec![(node, vec![3], TypedBuffer::Int64(values.clone()))],
+        None,
+        BTreeSet::new(),
+    );
+
+    let (buffer, shape) = evaluated.get_typed(node).expect("requested output is held");
+    assert_eq!(buffer, &TypedBuffer::Int64(values));
+    assert_eq!(shape, [3]);
+}
+
+#[test]
+fn evaluated_get_is_none_for_int64_and_dtype_of_names_it() {
+    let node = NodeId(0);
+    let held = TypedBuffer::Int64(vec![1, 2]);
+    let held_dtype = held.dtype();
+    let evaluated =
+        Evaluated::from_typed_parts(node, vec![(node, vec![2], held)], None, BTreeSet::new());
+
+    assert!(
+        evaluated.get(node).is_none(),
+        "an int64 result has no slice view"
+    );
+    assert_eq!(evaluated.dtype_of(node), Some(held_dtype));
+    assert_eq!(evaluated.dtype_of(NodeId(9)), None);
+}
