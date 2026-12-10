@@ -20441,7 +20441,7 @@ mod forward_scales {
             .map(|(name, values)| match name.as_str() {
                 "ids" => (name, (0..TOKENS).map(|token| token as f32).collect()),
                 "eps" => (name, alloc::vec![1e-6f32; TOKENS]),
-                "cached_len" => (name, alloc::vec![0.0f32]),
+                "cached_len" | "lm_head_row" => (name, alloc::vec![0.0f32]),
                 _ => (name, values),
             })
             .collect();

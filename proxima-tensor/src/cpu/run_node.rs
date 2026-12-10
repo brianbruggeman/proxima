@@ -2001,39 +2001,15 @@ pub(super) fn operand_buffers<'a, B: Deref<Target = [f32]>>(
         .collect()
 }
 
-/// A raw gather-index buffer element: whatever width the source buffer
-/// stores a fetched row index at, reduced to the one signed 64-bit value
-/// [`GatherCursor::fetch_and_advance`] bounds-checks and scales by
-/// `element_stride`. `f32` is the f32 pipeline's own index width (every
-/// buffer that pipeline carries, including `indices`, is f32 — see
-/// [`crate::map::IndexMap`]'s own doc); `i64` is the typed evaluator's
-/// canonical index width ([`canonical_index_buffers`]'s own doc). No other
-/// width ever backs a [`GatherCursor`] directly.
-pub(super) trait GatherIndexElement: Copy {
-    fn as_gather_index(self) -> i64;
-}
-
-impl GatherIndexElement for f32 {
-    fn as_gather_index(self) -> i64 {
-        self as i64
-    }
-}
-
-impl GatherIndexElement for i64 {
-    fn as_gather_index(self) -> i64 {
-        self
-    }
-}
-
 /// Per-step gather state for one operand: an incrementally-advanced offset
 /// into the `indices` buffer (mirroring how a normal operand's own running
 /// offset advances by a precomputed stride each step), plus what to do with
 /// a fetched value once read. `E` is the index buffer's own element width
-/// ([`GatherIndexElement`]); it defaults to `f32`, the f32 pipeline's only
+/// ([`Element::to_index`]); it defaults to `f32`, the f32 pipeline's only
 /// width, so every existing call site naming `GatherCursor<'a>` keeps
 /// compiling unchanged. [`fill_gather_cursors_typed`] is the only source of
 /// `GatherCursor<'a, i64>`.
-pub(super) struct GatherCursor<'a, E = f32> {
+pub(super) struct GatherCursor<'a, E: Element = f32> {
     pub(super) buffer: &'a [E],
     pub(super) offset: i64,
     pub(super) stride: i64,
@@ -2045,29 +2021,30 @@ pub(super) struct GatherCursor<'a, E = f32> {
     pub(super) progression_checked: bool,
 }
 
-impl<E: GatherIndexElement> GatherCursor<'_, E> {
+impl<E: Element> GatherCursor<'_, E> {
     /// Reads the next index, advances the cursor, and returns the offset
     /// contribution that index adds to the operand's own running offset — a
     /// real error, not a clamp or a wraparound, when the fetched index falls
     /// outside the gathered dim's extent.
     pub(super) fn fetch_and_advance(&mut self, node: NodeId) -> Result<i64, TensorError> {
-        let raw = self.buffer[self.offset as usize];
+        let contribution = self.contribution_at(self.offset, node)?;
         self.offset += self.stride;
-        let index = raw.as_gather_index();
-        if index < 0 || index as u64 >= self.extent {
-            return Err(TensorError::GatherIndexOutOfRange {
-                node,
-                index,
-                extent: self.extent,
-            });
-        }
-        Ok(index * self.element_stride)
+        Ok(contribution)
     }
 
     /// The offset contribution the index `steps` positions past this cursor's start adds,
-    /// read without advancing; the same range check as [`Self::fetch_and_advance`].
+    /// read without advancing; the same checks as [`Self::fetch_and_advance`].
     fn peek(&self, steps: i64, node: NodeId) -> Result<i64, TensorError> {
-        let index = self.buffer[(self.offset + steps * self.stride) as usize].as_gather_index();
+        self.contribution_at(self.offset + steps * self.stride, node)
+    }
+
+    fn contribution_at(&self, position: i64, node: NodeId) -> Result<i64, TensorError> {
+        let index = self.buffer[position as usize].to_index().ok_or(
+            TensorError::GatherIndexNotIntegral {
+                node,
+                position: position as u64,
+            },
+        )?;
         if index < 0 || index as u64 >= self.extent {
             return Err(TensorError::GatherIndexOutOfRange {
                 node,
@@ -2171,8 +2148,9 @@ pub(super) fn fill_gather_cursors<'a, B: Deref<Target = [f32]>>(
                 let offset = gather_access.index_layout.offset_of(coordinate);
                 #[cfg(feature = "instrument")]
                 {
-                    let row_index = buffer[offset as usize] as i64;
-                    if row_index >= 0 {
+                    if let Some(row_index) =
+                        buffer[offset as usize].to_index().filter(|row| *row >= 0)
+                    {
                         instrument::record_gather_row(*source, row_index as u64);
                     }
                 }
@@ -2338,6 +2316,31 @@ pub(super) fn quantized_gather_row_is_aligned(
             .is_some_and(|(_, elements)| elements != 0)
 }
 
+/// Reads one fetched gather index as a row number through [`Element::to_index`], so a
+/// fractional value is a typed error naming `nodes.0` and the buffer `position`, and a negative
+/// or past-`extent` index is a [`TensorError::GatherIndexOutOfRange`] naming `nodes.1`, never a
+/// truncating or saturating cast.
+fn gathered_row<E: Element>(
+    raw: E,
+    position: usize,
+    nodes: (NodeId, NodeId),
+    extent: u64,
+) -> Result<usize, TensorError> {
+    let (index_node, range_node) = nodes;
+    let index = raw.to_index().ok_or(TensorError::GatherIndexNotIntegral {
+        node: index_node,
+        position: position as u64,
+    })?;
+    usize::try_from(index)
+        .ok()
+        .filter(|row| (*row as u64) < extent)
+        .ok_or(TensorError::GatherIndexOutOfRange {
+            node: range_node,
+            index,
+            extent,
+        })
+}
+
 /// [`quantized_gather_operand`]'s executor: one embedding row per output
 /// row, decoded straight out of `block`'s own packed bytes into `output`'s
 /// row slice — [`dequantize_row`] never sees, and never allocates, anything
@@ -2377,16 +2380,13 @@ pub(super) fn run_embedding_gather_quantized<B: Deref<Target = [f32]>>(
         let index_offset = usize::try_from(lookup.index_layout.offset_of(&coordinate))
             .map_err(|_| shape_error())?;
         let raw_index = *indices.get(index_offset).ok_or_else(shape_error)?;
-        let row_index = raw_index as i64;
-        if row_index < 0 || row_index as u64 >= lookup.extent {
-            return Err(TensorError::GatherIndexOutOfRange {
-                node: resolved.node,
-                index: row_index,
-                extent: lookup.extent,
-            });
-        }
-        dequantize_row(resolved.node, block, row_index as usize, dim, out_row)
-            .map_err(|_| shape_error())?;
+        let row_index = gathered_row(
+            raw_index,
+            index_offset,
+            (resolved.node, resolved.node),
+            lookup.extent,
+        )?;
+        dequantize_row(resolved.node, block, row_index, dim, out_row).map_err(|_| shape_error())?;
         #[cfg(feature = "instrument")]
         if row == 0 {
             debug!(
@@ -2442,14 +2442,21 @@ pub(super) fn run_embedding_gather_expert_source<B: Deref<Target = [f32]>>(
             node: resolved.node,
             reason: "expert gather index buffer is shorter than its declared layout",
         })?;
-        let expert_index = raw_index as usize;
-        let entry = source.entries().get(expert_index).copied().ok_or(
-            TensorError::GatherIndexOutOfRange {
-                node: source_node,
-                index: raw_index as i64,
-                extent: source.entries().len() as u64,
-            },
+        let expert_index = gathered_row(
+            raw_index,
+            index_offset,
+            (resolved.node, source_node),
+            source.entries().len() as u64,
         )?;
+        let entry =
+            source
+                .entries()
+                .get(expert_index)
+                .copied()
+                .ok_or(TensorError::NotLowerable {
+                    node: source_node,
+                    reason: "expert index passed its extent check but names no entry",
+                })?;
         let expected_elements = usize::try_from(entry.out_dim)
             .ok()
             .and_then(|out| {
@@ -3005,4 +3012,113 @@ fn dense_key<'a>(
         }
     }
     Ok(Cow::Owned(dense))
+}
+
+#[cfg(test)]
+mod gather_cursor_element_tests {
+    use super::*;
+
+    const NODE: NodeId = NodeId(3);
+    const ROW_WIDTH: i64 = 4;
+    const TABLE_ROWS: u64 = 6;
+
+    fn cursor_over<E: Element>(indices: &[E]) -> GatherCursor<'_, E> {
+        GatherCursor {
+            buffer: indices,
+            offset: 0,
+            stride: 1,
+            element_stride: ROW_WIDTH,
+            extent: TABLE_ROWS,
+            progression_checked: false,
+        }
+    }
+
+    fn walk<E: Element>(
+        mut cursor: GatherCursor<'_, E>,
+        count: usize,
+    ) -> Result<Vec<i64>, TensorError> {
+        (0..count).map(|_| cursor.fetch_and_advance(NODE)).collect()
+    }
+
+    #[test]
+    fn the_default_float_width_gathers_the_rows_it_names() {
+        let cursor: GatherCursor<'_> = cursor_over(&[5.0, 0.0, 2.0]);
+
+        assert_eq!(walk(cursor, 3).expect("in range"), vec![20, 0, 8]);
+    }
+
+    #[test]
+    fn i32_indices_gather_the_rows_they_name() {
+        assert_eq!(
+            walk(cursor_over(&[5_i32, 0, 2]), 3).expect("in range"),
+            vec![20, 0, 8]
+        );
+    }
+
+    #[test]
+    fn i64_indices_gather_the_rows_they_name() {
+        assert_eq!(
+            walk(cursor_over(&[5_i64, 0, 2]), 3).expect("in range"),
+            vec![20, 0, 8]
+        );
+    }
+
+    #[test]
+    fn a_fractional_quantized_embedding_row_index_is_a_typed_error_naming_node_and_position() {
+        let error = gathered_row(1.5, 6, (NODE, NODE), TABLE_ROWS).expect_err("1.5 is not a row");
+
+        assert!(matches!(
+            error,
+            TensorError::GatherIndexNotIntegral {
+                node: NODE,
+                position: 6
+            }
+        ));
+    }
+
+    #[test]
+    fn a_fractional_expert_index_is_a_typed_error_naming_node_and_position() {
+        let error = gathered_row(1.5, 2, (NODE, NodeId(9)), 4).expect_err("1.5 is not an expert");
+
+        assert!(matches!(
+            error,
+            TensorError::GatherIndexNotIntegral {
+                node: NODE,
+                position: 2
+            }
+        ));
+    }
+
+    #[test]
+    fn a_negative_expert_index_is_out_of_range_not_expert_zero() {
+        let error = gathered_row(-1.0, 3, (NODE, NodeId(9)), 4).expect_err("-1 names no expert");
+
+        assert!(matches!(
+            error,
+            TensorError::GatherIndexOutOfRange {
+                node: NodeId(9),
+                index: -1,
+                extent: 4
+            }
+        ));
+        assert_eq!(
+            gathered_row(3.0, 0, (NODE, NodeId(9)), 4).expect("expert 3 of 4"),
+            3
+        );
+    }
+
+    #[test]
+    fn a_fractional_float_index_is_a_typed_error_naming_node_and_position() {
+        let cursor: GatherCursor<'_> = cursor_over(&[1.0, 1.5, 2.0]);
+
+        let error = walk(cursor, 3).expect_err("1.5 is not a row");
+
+        assert!(matches!(
+            error,
+            TensorError::GatherIndexNotIntegral {
+                node: NODE,
+                position: 1
+            }
+        ));
+    }
 }

@@ -84,6 +84,10 @@ pub(super) trait Element: Copy + Default + 'static {
     /// [`Element::from_index`] uses in the other direction.
     fn from_literal(value: f32) -> Self;
 
+    /// This value as a gather row index: `Some` when it is an exact integer that fits `i64`,
+    /// `None` otherwise (a fractional or out-of-range float, an integer wider than `i64`).
+    fn to_index(self) -> Option<i64>;
+
     /// `exp(self)` to a bounded relative error, for a caller whose plan grants
     /// `NumericPolicy::approx_functions`. An element with no cheaper formulation
     /// keeps its exact [`Element::apply`] exponential.
@@ -176,6 +180,10 @@ macro_rules! impl_element_signed_integer {
             fn from_literal(value: f32) -> Self {
                 value as $ty
             }
+
+            fn to_index(self) -> Option<i64> {
+                self.try_into().ok()
+            }
         }
     };
 }
@@ -263,6 +271,10 @@ macro_rules! impl_element_unsigned_integer {
             fn from_literal(value: f32) -> Self {
                 value as $ty
             }
+
+            fn to_index(self) -> Option<i64> {
+                self.try_into().ok()
+            }
         }
     };
 }
@@ -320,6 +332,11 @@ impl Element for f32 {
 
     fn from_literal(value: f32) -> Self {
         value as Self
+    }
+
+    fn to_index(self) -> Option<i64> {
+        (self.fract() == 0.0 && self >= i64::MIN as Self && self < -(i64::MIN as Self))
+            .then_some(self as i64)
     }
 
     /// The incumbent's polynomial: ggml's `ggml_v_expf` (ARM optimized-routines
@@ -407,6 +424,11 @@ impl Element for f64 {
     fn from_literal(value: f32) -> Self {
         value as Self
     }
+
+    fn to_index(self) -> Option<i64> {
+        (self.fract() == 0.0 && self >= i64::MIN as Self && self < -(i64::MIN as Self))
+            .then_some(self as i64)
+    }
 }
 
 /// Shared body for the narrow-float [`Element`] impls: widen operands to
@@ -450,11 +472,15 @@ macro_rules! impl_element_narrow_float {
             }
 
             fn from_index(index: usize) -> Self {
-                Self::from_f32(index as f32)
+                Self::from_literal(index as f32)
             }
 
             fn from_literal(value: f32) -> Self {
                 Self::from_f32(value)
+            }
+
+            fn to_index(self) -> Option<i64> {
+                self.to_f32().to_index()
             }
         }
     };

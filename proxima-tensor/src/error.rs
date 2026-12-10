@@ -1,6 +1,6 @@
+use crate::op::{NodeId, ScalarOp};
 use proxima_numeric::DType;
 use proxima_numeric::{NumericError, NumericPolicy, NumericRewrite};
-use crate::op::{NodeId, ScalarOp};
 
 /// Every fault [`shape::infer`](crate::shape::infer) and the rest of the
 /// crate can raise, from a malformed program to a spec that will not parse.
@@ -199,6 +199,9 @@ pub enum TensorError {
         extent: u64,
     },
 
+    #[error("node {node} gather index at buffer position {position} is not an exact integer")]
+    GatherIndexNotIntegral { node: NodeId, position: u64 },
+
     /// Gather indices ride in f32 buffers (see [`crate::map::IndexMap::Computed`]
     /// and `cpu.rs`'s module docs for why), and f32's 24-bit mantissa cannot
     /// represent every integer above `2^24` (16,777,216) exactly — a gathered
@@ -313,7 +316,9 @@ pub enum TensorError {
 
     /// A packed-weight product reads a `BlockQuantize` activation but the weight codec has no
     /// byte-code int8 dot, so the CPU refuses instead of dequantizing it.
-    #[error("node {node} reads a quantized activation against a {codec} weight, which has no int8 dot")]
+    #[error(
+        "node {node} reads a quantized activation against a {codec} weight, which has no int8 dot"
+    )]
     ActivationQuantizedWeightCodec {
         node: NodeId,
         /// canonical format name, e.g. `q4_0`; the format itself is 676 bytes and would grow every `TensorError`
