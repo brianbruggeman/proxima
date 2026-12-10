@@ -871,13 +871,100 @@ pub fn lower_time_inputs<'proto>(
     graph: &GraphProto<'proto>,
 ) -> alloc::collections::BTreeSet<&'proto str> {
     let slot_only = slot_only_names(graph);
+    let feeders = constant_slot_feeders(graph);
     graph
         .input
         .iter()
         .map(|input| input.name)
-        .filter(|name| slot_only.contains(name))
+        .filter(|name| slot_only.contains(name) || feeders.contains(name))
         .filter(|name| !graph.initializer.iter().any(|tensor| tensor.name == *name))
         .collect()
+}
+
+fn nested_nodes<'graph, 'proto>(
+    graph: &'graph GraphProto<'proto>,
+) -> Vec<&'graph NodeProto<'proto>> {
+    graph
+        .node
+        .iter()
+        .flat_map(|node| {
+            let branches = node
+                .attribute
+                .iter()
+                .filter_map(|attribute| attribute.g.as_ref())
+                .flat_map(nested_nodes);
+            core::iter::once(node).chain(branches)
+        })
+        .collect()
+}
+
+/// Ops whose output values are computed from their input values at lower
+/// time, so an input that reaches a constant slot through them is read by
+/// value even when other nodes also read it as data.
+fn carries_values(op_type: &str) -> bool {
+    folds_constants(op_type)
+        || matches!(
+            op_type,
+            "Split" | "Gather" | "Unsqueeze" | "Squeeze" | "Slice"
+        )
+}
+
+/// Names whose values reach a [`CONSTANT_SLOTS`] read through
+/// [`carries_values`] ops, `If` branches (an `If` output carries its branch
+/// outputs' values) and nested subgraph nodes. A graph input here must be
+/// pinned by value: [`lower_time_inputs`].
+fn constant_slot_feeders<'proto>(
+    graph: &GraphProto<'proto>,
+) -> alloc::collections::BTreeSet<&'proto str> {
+    let nodes = nested_nodes(graph);
+    let seeds: alloc::collections::BTreeSet<&'proto str> = nodes
+        .iter()
+        .flat_map(|node| {
+            node.input
+                .iter()
+                .enumerate()
+                .filter_map(move |(index, &name)| {
+                    let slot = takes_constant_operand(node, index, &|scalar| {
+                        scalar_initializer(graph, scalar)
+                    });
+                    (slot && !name.is_empty()).then_some(name)
+                })
+        })
+        .collect();
+    let mut reached = seeds.clone();
+    loop {
+        let before = reached.len();
+        for node in &nodes {
+            extend_feeders(&mut reached, node);
+        }
+        if reached.len() == before {
+            // a direct slot read keeps slot_only_names' rule: also read as data stays live
+            return reached.difference(&seeds).copied().collect();
+        }
+    }
+}
+
+fn extend_feeders<'proto>(
+    reached: &mut alloc::collections::BTreeSet<&'proto str>,
+    node: &NodeProto<'proto>,
+) {
+    if node.op_type == "If" {
+        for (index, output) in node.output.iter().enumerate() {
+            if reached.contains(output) {
+                let branches = node
+                    .attribute
+                    .iter()
+                    .filter_map(|attribute| attribute.g.as_ref());
+                reached.extend(
+                    branches.filter_map(|branch| branch.output.get(index).map(|info| info.name)),
+                );
+            }
+        }
+    } else if carries_values(node.op_type)
+        && node.output.iter().any(|output| reached.contains(output))
+    {
+        reached.extend(node.input.iter().copied().filter(|name| !name.is_empty()));
+    }
 }
 
 // names the first node that reads the lower-time input `name` and the slot it reads it in
@@ -1078,6 +1165,9 @@ fn lower_node(
     node: &NodeProto<'_>,
 ) -> Result<(), LowerError> {
     if integer_fold::fold_integer_elementwise(fold, node)? {
+        return Ok(());
+    }
+    if node.op_type == "Split" && movement::fold_split(values, fold, node)? {
         return Ok(());
     }
     materialize_folded_operands(program, values, fold, node)?;

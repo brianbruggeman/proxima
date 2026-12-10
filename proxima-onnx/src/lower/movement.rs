@@ -6,7 +6,7 @@
 
 use alloc::collections::BTreeMap;
 use alloc::format;
-use alloc::string::String;
+use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 use core::ops::Range;
 
@@ -14,8 +14,8 @@ use super::extra::{normalized_axis, reject};
 use super::{
     FoldState, LowerError, ReshapeSite, Value, as_index, attr_int, attr_ints, attr_str,
     bind_output, build_elementwise, build_elementwise_dtype, computed_read, constant_scalar,
-    constant_scalar_value, dtype_or_error, flat_index_tensor, gather_along, gather_index_operand,
-    identity_pattern, lookup, lookup_materialized, optional_input, pad_axis,
+    constant_scalar_value, dtype_or_error, flat_index_tensor, folded_array, gather_along,
+    gather_index_operand, identity_pattern, lookup, lookup_materialized, optional_input, pad_axis,
     resolve_constant_array, scalar_broadcast_pattern, scaled_position, single_term_axis,
     slice_axis_range, wrap_negative_indices,
 };
@@ -107,6 +107,63 @@ pub(super) fn lower_split(
         start += length;
     }
     Ok(())
+}
+
+/// `Split` over an input that only exists in the fold state (a `Shape`
+/// output, a pinned lower-time input): every output is the matching slice of
+/// the flat array, written back to the fold state with its dims and dtype so
+/// downstream lower-time readers (`Concat`, `Expand`, `ConstantOfShape`) still
+/// see a constant. Returns whether it folded; a live input is left to
+/// [`lower_split`].
+pub(super) fn fold_split(
+    values: &BTreeMap<String, Value>,
+    fold: &mut FoldState,
+    node: &NodeProto<'_>,
+) -> Result<bool, LowerError> {
+    let Some(name) = node.input.first().copied() else {
+        return Ok(false);
+    };
+    let Some(array) = folded_array(fold, name).filter(|_| !values.contains_key(name)) else {
+        return Ok(false);
+    };
+    let declared = fold.constant_tensor_shapes.get(name).cloned();
+    let dims = declared.unwrap_or_else(|| Vec::from([array.len() as u64]));
+    if dims.is_empty() || dims.iter().product::<u64>() != array.len() as u64 {
+        return Ok(false);
+    }
+    let axis = normalized_axis(node, attr_int(node, "axis").unwrap_or(0), dims.len())?;
+    let sizes = split_sizes(node, fold, dims[axis])?;
+    let dtype = fold.constant_dtypes.get(name).copied();
+    let mut start = 0;
+    for (output, &length) in node.output.iter().zip(&sizes) {
+        let part = slice_flat_axis(&array, (&dims, axis), (start, length));
+        let mut part_dims = dims.clone();
+        part_dims[axis] = length;
+        fold.constant_arrays.insert((*output).to_string(), part);
+        fold.constant_tensor_shapes
+            .insert((*output).to_string(), part_dims);
+        if let Some(dtype) = dtype {
+            fold.constant_dtypes.insert((*output).to_string(), dtype);
+        }
+        start += length;
+    }
+    Ok(true)
+}
+
+fn slice_flat_axis(
+    array: &[ConstantLiteral],
+    (dims, axis): (&[u64], usize),
+    (start, length): (u64, u64),
+) -> Vec<ConstantLiteral> {
+    let outer = dims[..axis].iter().product::<u64>() as usize;
+    let inner = dims[axis + 1..].iter().product::<u64>() as usize;
+    let extent = dims[axis] as usize;
+    (0..outer)
+        .flat_map(|row| {
+            let from = (row * extent + start as usize) * inner;
+            array[from..from + length as usize * inner].iter().copied()
+        })
+        .collect()
 }
 
 pub(super) fn leaf_name(node: &NodeProto<'_>, tag: &str) -> String {
