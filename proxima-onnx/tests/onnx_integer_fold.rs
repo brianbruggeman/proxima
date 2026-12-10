@@ -73,3 +73,36 @@ fn sub_folds_to_a_negative_crop_amount() -> TestResult {
     assert_ne!(folded, [5.0, 0.0], "control: the sign is kept");
     Ok(())
 }
+
+#[test]
+fn div_folds_the_even_split_of_a_pad_amount() -> TestResult {
+    let folded = fold_of("Div", [("pad_amount", &[4, 2]), ("two", &[2])])?;
+
+    assert_eq!(folded, [2.0, 1.0]);
+    assert_ne!(
+        folded,
+        [2.0, 2.0],
+        "control: an altered expectation differs"
+    );
+    Ok(())
+}
+
+#[test]
+fn div_truncates_toward_zero_for_negative_operands() -> TestResult {
+    let folded = fold_of("Div", [("amount", &[-5, 5, -4]), ("two", &[2])])?;
+
+    assert_eq!(folded, [-2.0, 2.0, -2.0]);
+    assert_ne!(
+        folded,
+        [-3.0, 2.0, -2.0],
+        "control: floor division would give -3"
+    );
+    Ok(())
+}
+
+#[test]
+fn div_by_zero_is_a_lowering_error_not_a_fold() {
+    let error = fold_of("Div", [("amount", &[4]), ("zero", &[0])]);
+
+    assert!(error.is_err(), "a zero divisor has no integer result");
+}
