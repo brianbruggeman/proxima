@@ -601,7 +601,13 @@ fn retag_graph_output(
     if program[value.node.0 as usize].dtype() == declared {
         return Ok(value.node);
     }
-    let pattern = IndexMap::Affine(operand_pattern(value, &value.shape));
+    let reader = NodeProto {
+        name: output.name,
+        op_type: "graph_output",
+        ..NodeProto::default()
+    };
+    let read = physical_read(&reader, &[value])?;
+    let pattern = IndexMap::Affine(read.patterns[0].clone());
     Ok(build_elementwise_dtype(
         program,
         declared,
@@ -10226,7 +10232,7 @@ fn value_info_shape(
 mod tests {
     use alloc::vec;
 
-    use proxima_tensor::cpu::evaluate_named;
+    use proxima_tensor::cpu::{TypedBuffer, evaluate_named};
 
     use super::*;
     use crate::messages::{Dimension, TensorShapeProto, TypeProto, TypeProtoTensor};
@@ -13968,6 +13974,65 @@ mod tests {
         assert!(
             matches!(error, LowerError::UnsupportedShape { .. }),
             "expected UnsupportedShape, got {error:?}"
+        );
+    }
+
+    fn typed_output(name: &'static str, elem_type: i32) -> ValueInfoProto<'static> {
+        let mut info = input_value_info(name, &[]);
+        if let Some(TypeProto {
+            value: Some(TypeValue::Tensor(tensor)),
+            ..
+        }) = info.r#type.as_mut()
+        {
+            tensor.elem_type = elem_type;
+        }
+        info
+    }
+
+    /// test_reduce_max_bool_inputs: a bool reduce whose keepdims output is
+    /// retagged to the declared element type through its view's physical read.
+    #[test]
+    fn keepdims_graph_output_retags_through_its_view() {
+        let feed = [1.0, 1.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
+        let mut x = input_value_info("x", &[4, 2]);
+        if let Some(TypeProto {
+            value: Some(TypeValue::Tensor(tensor)),
+            ..
+        }) = x.r#type.as_mut()
+        {
+            tensor.elem_type = 9;
+        }
+        let node = NodeProto {
+            input: alloc::vec!["x"],
+            output: alloc::vec!["y"],
+            op_type: "ReduceMax",
+            name: "reduce_max",
+            attribute: alloc::vec![ints_attribute("axes", alloc::vec![1])],
+            ..NodeProto::default()
+        };
+        let graph = GraphProto {
+            node: alloc::vec![node],
+            name: "keepdims_retag_graph",
+            input: alloc::vec![x],
+            output: alloc::vec![typed_output("y", 9)],
+            ..GraphProto::default()
+        };
+
+        let lowered = lower_graph(&graph).expect("lower keepdims ReduceMax with a retag");
+        let named = [("x", feed.as_slice())];
+        let output = lowered.graph_outputs[0].1;
+        let evaluated = evaluate_named(&lowered.program, &[], &named, &[output])
+            .expect("evaluate a retagged keepdims graph output");
+        let (values, _) = evaluated.get_typed(output).expect("y present");
+
+        assert_eq!(
+            values,
+            &TypedBuffer::Bool(alloc::vec![true, true, true, false])
+        );
+        assert_ne!(
+            values,
+            &TypedBuffer::Bool(alloc::vec![true, true, false, false]),
+            "an altered expected value must not match"
         );
     }
 
