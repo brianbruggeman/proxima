@@ -22,7 +22,6 @@
 
 use core::fmt;
 use std::any::Any;
-use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::fs;
 use std::io;
@@ -37,7 +36,7 @@ use proxima_onnx::{
     parse_complete,
 };
 use proxima_tensor::cpu::{Evaluated, TypedBuffer, evaluate_named};
-use proxima_tensor::op::{ConstantLiteral, NodeId};
+use proxima_tensor::op::ConstantLiteral;
 
 const FLOAT_DATA_TYPE: i32 = 1;
 const DATA_SET_PREFIX: &str = "test_data_set_";
@@ -459,7 +458,7 @@ fn compare_outputs(lowered: &Lowered, evaluated: &Evaluated, wants: &[TensorProt
                 format!("output {name} is {:?}, expected {dtype:?}", typed.dtype()),
             );
         }
-        let Some(got) = output_words(evaluated, *node, typed) else {
+        let Some(got) = output_words(typed) else {
             return error(
                 Stage::Compare,
                 format!("output {name} of {dtype:?} has no word view to compare"),
@@ -506,22 +505,9 @@ fn compare_outputs(lowered: &Lowered, evaluated: &Evaluated, wants: &[TensorProt
     Outcome::Pass
 }
 
-// the words an output compares as: a Bool as its 0/1 words, any other row as the word view
-// the evaluator holds for it, which is `None` for a row it holds exact
-fn output_words<'out>(
-    evaluated: &'out Evaluated,
-    node: NodeId,
-    typed: &TypedBuffer,
-) -> Option<Cow<'out, [ConstantLiteral]>> {
-    match typed {
-        TypedBuffer::Bool(values) => Some(Cow::Owned(
-            values
-                .iter()
-                .map(|&value| ConstantLiteral::from(u8::from(value)))
-                .collect(),
-        )),
-        _ => evaluated.get(node).map(|(words, _)| Cow::Borrowed(words)),
-    }
+// the words an output compares as: each element of the typed buffer through its own row's exact value
+fn output_words(typed: &TypedBuffer) -> Option<Vec<ConstantLiteral>> {
+    typed.to_words()
 }
 
 // a panic inside the evaluator must cost one test, not the whole suite run

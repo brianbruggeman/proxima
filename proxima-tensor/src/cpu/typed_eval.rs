@@ -742,6 +742,17 @@ impl TypedBuffer {
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }
+
+    /// Every element as the evaluator's word, read through the element row of this buffer's
+    /// dtype (`Element::to_word`); `None` when no row backs the dtype.
+    #[must_use]
+    pub fn to_words(&self) -> Option<Vec<ConstantLiteral>> {
+        let dtype = self.dtype();
+        ELEMENT_ROWS
+            .iter()
+            .find(|element| element.dtype == dtype)
+            .and_then(|element| (element.words)(self))
+    }
 }
 
 /// [`typed_program_plan`]'s answer: either every node in the program shares
@@ -905,6 +916,13 @@ pub(super) struct ElementRow {
     pub(super) dtype: DType,
     program: ProgramRunner,
     pub(super) store: WordStore,
+    words: WordsReader,
+}
+
+type WordsReader = fn(&TypedBuffer) -> Option<Vec<ConstantLiteral>>;
+
+fn buffer_words<T: Element>(buffer: &TypedBuffer) -> Option<Vec<ConstantLiteral>> {
+    T::unwrap_block(buffer).map(|data| data.iter().map(|&value| value.to_word()).collect())
 }
 
 pub(super) type WordStore =
@@ -960,6 +978,7 @@ const fn row<T: Element>() -> ElementRow {
         dtype: T::DTYPE,
         program: run_wrapped_program::<T>,
         store: store_words::<T>,
+        words: buffer_words::<T>,
     }
 }
 
@@ -2137,5 +2156,45 @@ mod constant_value_tests {
         let positive = ConstantValue::from_bits(0);
         let negative = ConstantValue::from_bits(1 << 31);
         assert_ne!(positive, negative);
+    }
+}
+
+#[cfg(test)]
+mod word_view_tests {
+    use super::*;
+
+    const WORDS: [ConstantLiteral; 4] = [0.0, 1.0, 1.0, 0.0];
+
+    // the wide row refuses a word store by design, so it yields no buffer here
+    fn stored_buffers() -> Vec<(DType, TypedBuffer)> {
+        ELEMENT_ROWS
+            .iter()
+            .filter_map(|row| {
+                let mut owned = WORDS.to_vec();
+                let mut slot = None;
+                (row.store)(NodeId(0), &mut owned, &mut slot).ok()?;
+                slot.map(|buffer| (row.dtype, buffer))
+            })
+            .collect()
+    }
+
+    #[test]
+    fn every_word_storing_row_reads_back_the_words_it_stored() {
+        let buffers = stored_buffers();
+
+        assert_eq!(buffers.len(), ELEMENT_ROWS.len() - 1);
+        for (dtype, buffer) in &buffers {
+            assert_eq!(buffer.dtype(), *dtype);
+            assert_eq!(buffer.to_words().as_deref(), Some(WORDS.as_slice()));
+        }
+    }
+
+    #[test]
+    fn every_word_storing_row_reads_a_different_word_set_differently() {
+        let altered = [1.0, 1.0, 1.0, 0.0];
+
+        for (_, buffer) in &stored_buffers() {
+            assert_ne!(buffer.to_words().as_deref(), Some(altered.as_slice()));
+        }
     }
 }
