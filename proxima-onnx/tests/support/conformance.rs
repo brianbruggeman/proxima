@@ -29,7 +29,8 @@ use std::panic::{self, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 
 use proxima_onnx::lower::{
-    NamedTensors, element_format, lower_graph_pinned_with_values, lower_time_inputs,
+    InputStructure, NamedStructures, NamedTensors, decode_initializers, element_format,
+    lower_graph_pinned_structured, lower_time_inputs,
 };
 use proxima_onnx::{
     GraphProto, LowerError, Lowered, OnnxError, OptionalProto, TensorProto, TypeValue,
@@ -173,10 +174,17 @@ fn run_graph(graph: &GraphProto<'_>, dir: &Path) -> Outcome {
 
 // a graph with no lower-time input lowers once; otherwise each data set lowers its own
 fn lower_fixed(graph: &GraphProto<'_>) -> Result<Option<Lowered>, Outcome> {
-    if !lower_time_inputs(graph).is_empty() {
+    let structured = graph.input.iter().any(|input| {
+        let value = input
+            .r#type
+            .as_ref()
+            .and_then(|declared| declared.value.as_ref());
+        matches!(value, Some(TypeValue::Sequence(_) | TypeValue::Optional(_)))
+    });
+    if structured || !lower_time_inputs(graph).is_empty() {
         return Ok(None);
     }
-    lower_with(graph, &BTreeMap::new()).map(Some)
+    lower_with(graph, &BTreeMap::new(), &BTreeMap::new()).map(Some)
 }
 
 /// Runs every subdirectory of `root` that holds a `model.onnx`, in name
@@ -250,33 +258,70 @@ fn decode_declared<'a>(
     declared: &[&ValueInfoProto<'_>],
     files: &'a [Vec<u8>],
 ) -> Result<Vec<TensorProto<'a>>, String> {
-    let mut leaves = Vec::new();
-    for (position, bytes) in files.iter().enumerate() {
-        let value = declared
-            .get(position)
-            .and_then(|info| info.r#type.as_ref())
-            .and_then(|declared_type| declared_type.value.as_ref());
-        leaves.extend(flatten_value(value, bytes).map_err(|source| source.to_string())?);
-    }
-    Ok(leaves)
+    let groups = decode_groups(declared, files)?;
+    Ok(groups.into_iter().flatten().flatten().collect())
 }
 
-fn flatten_value<'a>(
+// one entry per file: its tensors in element order, or None for an absent optional
+fn decode_groups<'a>(
+    declared: &[&ValueInfoProto<'_>],
+    files: &'a [Vec<u8>],
+) -> Result<Vec<Option<Vec<TensorProto<'a>>>>, String> {
+    files
+        .iter()
+        .enumerate()
+        .map(|(position, bytes)| {
+            let value = declared
+                .get(position)
+                .and_then(|info| info.r#type.as_ref())
+                .and_then(|declared_type| declared_type.value.as_ref());
+            group_value(value, bytes).map_err(|source| source.to_string())
+        })
+        .collect()
+}
+
+fn group_value<'a>(
     declared: Option<&TypeValue<'_>>,
     bytes: &'a [u8],
-) -> Result<Vec<TensorProto<'a>>, OnnxError> {
+) -> Result<Option<Vec<TensorProto<'a>>>, OnnxError> {
     match declared {
-        Some(TypeValue::Sequence(_)) => Ok(decode_sequence(bytes)?.tensor_values),
-        Some(TypeValue::Optional(_)) => Ok(flatten_optional(decode_optional(bytes)?)),
-        _ => Ok(vec![decode_tensor(bytes)?]),
+        Some(TypeValue::Sequence(_)) => Ok(Some(decode_sequence(bytes)?.tensor_values)),
+        Some(TypeValue::Optional(_)) => Ok(group_optional(decode_optional(bytes)?)),
+        _ => Ok(Some(vec![decode_tensor(bytes)?])),
     }
 }
 
-fn flatten_optional(optional: OptionalProto<'_>) -> Vec<TensorProto<'_>> {
+fn group_optional(optional: OptionalProto<'_>) -> Option<Vec<TensorProto<'_>>> {
     match (optional.tensor_value, optional.sequence_value) {
-        (Some(tensor), _) => vec![tensor],
-        (None, Some(sequence)) => sequence.tensor_values,
-        (None, None) => Vec::new(),
+        (Some(tensor), _) => Some(vec![tensor]),
+        (None, Some(sequence)) => Some(sequence.tensor_values),
+        (None, None) => None,
+    }
+}
+
+// the pinned structure of one sequence or optional input from its decoded value
+fn structure_of(
+    declared: Option<&TypeValue<'_>>,
+    group: &Option<Vec<TensorProto<'_>>>,
+) -> InputStructure {
+    let shapes = |tensors: &[TensorProto<'_>]| -> Vec<Vec<u64>> {
+        tensors
+            .iter()
+            .map(|tensor| tensor.dims.iter().map(|&dim| dim as u64).collect())
+            .collect()
+    };
+    match (declared, group) {
+        (Some(TypeValue::Optional(_)), None) => InputStructure::Optional(None),
+        (Some(TypeValue::Optional(inner)), Some(tensors)) => {
+            let inner_value = inner.value.as_ref();
+            let payload = structure_of(inner_value, &Some(tensors.clone()));
+            InputStructure::Optional(Some(Box::new(payload)))
+        }
+        (Some(TypeValue::Sequence(_)), Some(tensors)) => InputStructure::Sequence(shapes(tensors)),
+        (_, Some(tensors)) => {
+            InputStructure::Tensor(shapes(tensors).into_iter().next().unwrap_or_default())
+        }
+        (_, None) => InputStructure::Optional(None),
     }
 }
 
@@ -302,8 +347,16 @@ fn feed_names<'graph>(graph: &GraphProto<'graph>) -> Vec<&'graph str> {
         .collect()
 }
 
-fn lower_with(graph: &GraphProto<'_>, pinned: &NamedTensors) -> Result<Lowered, Outcome> {
-    match guarded(|| lower_graph_pinned_with_values(graph, &BTreeMap::new(), pinned)) {
+fn lower_with(
+    graph: &GraphProto<'_>,
+    pinned: &NamedTensors,
+    structures: &NamedStructures,
+) -> Result<Lowered, Outcome> {
+    let lowering = || {
+        let decoded = decode_initializers(graph)?;
+        lower_graph_pinned_structured(graph, &BTreeMap::new(), &decoded, (pinned, structures))
+    };
+    match guarded(lowering) {
         Ok(Ok(lowered)) => Ok(lowered),
         Ok(Err(LowerError::UnsupportedOp { op_type, .. })) => Err(Outcome::Unsupported { op_type }),
         Ok(Err(source)) => Err(error(Stage::Lower, source)),
@@ -322,46 +375,59 @@ fn run_data_set(graph: &GraphProto<'_>, fixed: Option<&Lowered>, data_set: &Path
         Ok(wants) => wants,
         Err(source) => return error(Stage::Decode, format!("output: {source}")),
     };
-    let input_values = match decode_input_values(&declared_inputs(graph), &input_files) {
-        Ok(values) => values,
-        Err(outcome) => return outcome,
-    };
-    match split_inputs(graph, input_values) {
-        Ok((pinned, live)) => run_lowered(graph, fixed, &pinned, &live, &wants),
+    match split_inputs(graph, &input_files) {
+        Ok(split) => run_lowered(graph, fixed, &split, &wants),
         Err(outcome) => outcome,
     }
 }
 
-fn decode_input_values(
-    declared: &[&ValueInfoProto<'_>],
-    files: &[Vec<u8>],
-) -> Result<Vec<Vec<ConstantLiteral>>, Outcome> {
-    let inputs = decode_declared(declared, files)
-        .map_err(|source| error(Stage::Decode, format!("input: {source}")))?;
-    inputs
-        .iter()
-        .map(decode_numeric_tensor)
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|source| error(Stage::Decode, format!("input: {source}")))
+/// The inputs of one data set: lower-time values by name, the structure of
+/// each sequence or optional input, and the live feeds in graph order.
+struct SplitInputs {
+    pinned: NamedTensors,
+    structures: NamedStructures,
+    live: Vec<Vec<ConstantLiteral>>,
 }
 
-// the lower-time inputs, by name, and the remaining feeds in graph order
-fn split_inputs(
-    graph: &GraphProto<'_>,
-    input_values: Vec<Vec<ConstantLiteral>>,
-) -> Result<(NamedTensors, Vec<Vec<ConstantLiteral>>), Outcome> {
-    let names = feed_names(graph);
-    check_feed_count(names.len(), input_values.len())?;
+fn split_inputs(graph: &GraphProto<'_>, files: &[Vec<u8>]) -> Result<SplitInputs, Outcome> {
+    let declared = declared_inputs(graph);
+    check_feed_count(declared.len(), files.len())?;
+    let groups = decode_groups(&declared, files)
+        .map_err(|source| error(Stage::Decode, format!("input: {source}")))?;
     let lower_time = lower_time_inputs(graph);
-    let (pinned, live): (Vec<_>, Vec<_>) = names
-        .into_iter()
-        .zip(input_values)
-        .partition(|(name, _)| lower_time.contains(name));
-    let pinned = pinned
-        .into_iter()
-        .map(|(name, data)| (name.to_string(), data))
-        .collect();
-    Ok((pinned, live.into_iter().map(|(_, data)| data).collect()))
+    let mut split = SplitInputs {
+        pinned: NamedTensors::new(),
+        structures: NamedStructures::new(),
+        live: Vec::new(),
+    };
+    for (info, group) in declared.iter().zip(&groups) {
+        let value = info
+            .r#type
+            .as_ref()
+            .and_then(|declared_type| declared_type.value.as_ref());
+        let words = group
+            .iter()
+            .flatten()
+            .map(decode_numeric_tensor)
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|source| error(Stage::Decode, format!("input: {source}")))?;
+        match value {
+            Some(TypeValue::Sequence(_) | TypeValue::Optional(_)) => {
+                split
+                    .structures
+                    .insert(info.name.to_string(), structure_of(value, group));
+                split.live.extend(words);
+            }
+            _ if lower_time.contains(info.name) => {
+                split.pinned.insert(
+                    info.name.to_string(),
+                    words.into_iter().next().unwrap_or_default(),
+                );
+            }
+            _ => split.live.extend(words),
+        }
+    }
+    Ok(split)
 }
 
 fn check_feed_count(graph_inputs: usize, files: usize) -> Result<(), Outcome> {
@@ -375,13 +441,13 @@ fn check_feed_count(graph_inputs: usize, files: usize) -> Result<(), Outcome> {
 fn run_lowered(
     graph: &GraphProto<'_>,
     fixed: Option<&Lowered>,
-    pinned: &NamedTensors,
-    live: &[Vec<ConstantLiteral>],
+    split: &SplitInputs,
     wants: &[TensorProto<'_>],
 ) -> Outcome {
+    let live = split.live.as_slice();
     match fixed {
         Some(lowered) => evaluate_and_compare(lowered, live, wants),
-        None => match lower_with(graph, pinned) {
+        None => match lower_with(graph, &split.pinned, &split.structures) {
             Ok(lowered) => evaluate_and_compare(&lowered, live, wants),
             Err(outcome) => outcome,
         },

@@ -40,7 +40,8 @@
 //! `0`, Sigmoid's `1`, Gemm's `alpha`/`beta`), exactly the role its own doc
 //! describes.
 
-use alloc::collections::BTreeMap;
+use alloc::boxed::Box;
+use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
@@ -192,6 +193,22 @@ struct Value {
 /// ([`lower_graph_pinned_with_values`]).
 pub type NamedTensors = BTreeMap<String, Vec<ConstantLiteral>>;
 
+/// The lower-time structure of a sequence or optional graph input for one
+/// test data set: lengths, element shapes and presence are pinned, the
+/// element data stay live inputs named `<input>[i]`.
+#[derive(Debug, Clone, PartialEq)]
+pub enum InputStructure {
+    /// A tensor payload of this shape.
+    Tensor(Vec<u64>),
+    /// A sequence of tensors, one shape per element.
+    Sequence(Vec<Vec<u64>>),
+    /// An optional: `None` is absent, `Some` holds the payload structure.
+    Optional(Option<Box<InputStructure>>),
+}
+
+/// [`InputStructure`] by graph input name.
+pub type NamedStructures = BTreeMap<String, InputStructure>;
+
 /// Every lower-time-constant side table [`lower_node`] and its callees
 /// thread through the whole pass, bundled into one struct purely to keep
 /// each function's own argument count within `clippy::too_many_arguments`
@@ -223,6 +240,13 @@ struct FoldState {
     /// fold this pass can name without a live `Op` -- see [`lower_shape`]'s
     /// own doc for the chain this exists to carry.
     constant_arrays: BTreeMap<String, Vec<f32>>,
+    /// A sequence value by name: its elements in order, each an ordinary
+    /// [`Value`]. A sequence has no IR node of its own; its length is a
+    /// lower-time fact.
+    sequences: BTreeMap<String, Vec<Value>>,
+    /// Names of optionals known to hold no value at lower time. A present
+    /// optional is its payload bound under its own name.
+    absent: BTreeSet<String>,
     /// The ORIGINAL (pre-flattening) shape behind a [`FoldState::constant_arrays`]
     /// entry -- only [`lower_constant`] populates it and only
     /// [`lower_slice`]'s constant-tensor fallback reads it (see that
@@ -322,9 +346,22 @@ pub fn lower_graph_pinned_values_decoded(
     decoded: &NamedTensors,
     pinned_values: &NamedTensors,
 ) -> Result<Lowered, LowerError> {
+    let no_structures = NamedStructures::new();
+    lower_graph_pinned_structured(graph, pins, decoded, (pinned_values, &no_structures))
+}
+
+/// [`lower_graph_pinned_values_decoded`] with the per-data-set structure of
+/// every sequence or optional graph input. A sequence or optional input
+/// missing from `structures` is an error naming the input.
+pub fn lower_graph_pinned_structured(
+    graph: &GraphProto<'_>,
+    pins: &BTreeMap<&str, u64>,
+    decoded: &NamedTensors,
+    (pinned_values, structures): (&NamedTensors, &NamedStructures),
+) -> Result<Lowered, LowerError> {
     let (mut program, mut values) = (Vec::new(), BTreeMap::new());
     let mut fold = FoldState::default();
-    let inputs = (graph, pins, decoded, pinned_values);
+    let inputs = (graph, pins, decoded, (pinned_values, structures));
     let graph_inputs = bind_leaves(inputs, &mut program, &mut values, &mut fold)?;
     let matmul_names = lower_nodes(graph, &mut program, &mut values, &mut fold)?;
     let (graph_outputs, graph_output_shapes) =
@@ -343,11 +380,11 @@ pub fn lower_graph_pinned_values_decoded(
 /// The graph's pinned values, initializers and live inputs, in that order;
 /// returns the live input names.
 fn bind_leaves(
-    (graph, pins, decoded, pinned_values): (
+    (graph, pins, decoded, (pinned_values, structures)): (
         &GraphProto<'_>,
         &BTreeMap<&str, u64>,
         &NamedTensors,
-        &NamedTensors,
+        (&NamedTensors, &NamedStructures),
     ),
     program: &mut Vec<Op>,
     values: &mut BTreeMap<String, Value>,
@@ -356,7 +393,8 @@ fn bind_leaves(
     record_element_types(graph, fold);
     let pinned_inputs = bind_pinned_inputs(graph, pinned_values, fold)?;
     bind_initializers(graph, decoded, program, values, fold)?;
-    bind_graph_inputs(graph, pins, &pinned_inputs, program, values)
+    let inputs = (graph, pins, &pinned_inputs, structures);
+    bind_graph_inputs(inputs, program, values, fold)
 }
 
 // the wire element type of every graph input and initializer, for ops that read a type from an operand
@@ -464,21 +502,125 @@ fn undecodable(tensor: &TensorProto<'_>) -> LowerError {
 /// A live leaf for every graph input that is neither an initializer nor
 /// pinned by value; returns their names in graph order.
 fn bind_graph_inputs(
-    graph: &GraphProto<'_>,
-    pins: &BTreeMap<&str, u64>,
-    pinned_inputs: &alloc::collections::BTreeSet<&str>,
+    (graph, pins, pinned_inputs, structures): (
+        &GraphProto<'_>,
+        &BTreeMap<&str, u64>,
+        &BTreeSet<&str>,
+        &NamedStructures,
+    ),
     program: &mut Vec<Op>,
     values: &mut BTreeMap<String, Value>,
+    fold: &mut FoldState,
 ) -> Result<Vec<String>, LowerError> {
     let mut graph_inputs = Vec::new();
     for input in &graph.input {
         if values.contains_key(input.name) || pinned_inputs.contains(input.name) {
             continue;
         }
+        if is_structured_type(input) {
+            let structure = pinned_structure(input, structures)?;
+            let dtype = structured_leaf_dtype(input)?;
+            let leaves = bind_structured_input(input, structure, dtype, program, values, fold);
+            graph_inputs.extend(leaves);
+            continue;
+        }
         bind_live_input(graph, pins, input, program, values)?;
         graph_inputs.push(input.name.to_string());
     }
     Ok(graph_inputs)
+}
+
+fn is_structured_type(input: &ValueInfoProto<'_>) -> bool {
+    let value = input
+        .r#type
+        .as_ref()
+        .and_then(|declared| declared.value.as_ref());
+    matches!(value, Some(TypeValue::Sequence(_) | TypeValue::Optional(_)))
+}
+
+fn pinned_structure<'a>(
+    input: &ValueInfoProto<'_>,
+    structures: &'a NamedStructures,
+) -> Result<&'a InputStructure, LowerError> {
+    structures
+        .get(input.name)
+        .ok_or_else(|| LowerError::UnsupportedShape {
+            name: input.name.to_string(),
+            op_type: "graph_input".to_string(),
+            reason: "sequence or optional input has no pinned structure for this data set"
+                .to_string(),
+        })
+}
+
+/// The element type under a sequence or optional wrapper chain.
+fn structured_leaf_dtype(input: &ValueInfoProto<'_>) -> Result<DType, LowerError> {
+    let mut current = input.r#type.as_ref();
+    while let Some(TypeValue::Sequence(inner) | TypeValue::Optional(inner)) =
+        current.and_then(|declared| declared.value.as_ref())
+    {
+        current = Some(inner);
+    }
+    match current.and_then(|declared| declared.value.as_ref()) {
+        Some(TypeValue::Tensor(tensor_type)) => Ok(onnx_dtype_to_op_dtype(tensor_type.elem_type)),
+        _ => Err(LowerError::UnsupportedShape {
+            name: input.name.to_string(),
+            op_type: "graph_input".to_string(),
+            reason: "sequence or optional elements must be tensors".to_string(),
+        }),
+    }
+}
+
+/// Binds one live leaf per tensor element, named `<input>[i]` for a
+/// sequence and `<input>` for a tensor payload; returns the leaf names in
+/// feed order. An absent optional is recorded in [`FoldState::absent`] and
+/// binds nothing.
+fn bind_structured_input(
+    input: &ValueInfoProto<'_>,
+    structure: &InputStructure,
+    dtype: DType,
+    program: &mut Vec<Op>,
+    values: &mut BTreeMap<String, Value>,
+    fold: &mut FoldState,
+) -> Vec<String> {
+    match structure {
+        InputStructure::Tensor(shape) => {
+            bind_input_leaf(program, values, input.name, dtype, shape.clone());
+            alloc::vec![input.name.to_string()]
+        }
+        InputStructure::Sequence(shapes) => {
+            let names = (0..shapes.len())
+                .map(|index| format!("{}[{index}]", input.name))
+                .collect::<Vec<_>>();
+            for (name, shape) in names.iter().zip(shapes) {
+                bind_input_leaf(program, values, name, dtype, shape.clone());
+            }
+            let elements = names.iter().filter_map(|name| values.get(name).cloned());
+            fold.sequences
+                .insert(input.name.to_string(), elements.collect());
+            names
+        }
+        InputStructure::Optional(None) => {
+            fold.absent.insert(input.name.to_string());
+            Vec::new()
+        }
+        InputStructure::Optional(Some(payload)) => {
+            bind_structured_input(input, payload, dtype, program, values, fold)
+        }
+    }
+}
+
+/// Rebinds `to` to whatever sequence or absent-optional `from` names; true
+/// when `from` was one. A tensor is not moved here: it needs its own node.
+fn forward(fold: &mut FoldState, from: &str, to: &str) -> bool {
+    if let Some(sequence) = fold.sequences.get(from).cloned() {
+        fold.sequences.insert(to.to_string(), sequence);
+        return true;
+    }
+    if fold.absent.contains(from) {
+        fold.absent.insert(to.to_string());
+        return true;
+    }
+    false
 }
 
 // `graph_input_feeds_gather_indices` picks the dtype: `cpu::reject_non_float32`
@@ -542,11 +684,28 @@ fn bind_graph_outputs(
 ) -> Result<(GraphOutputs, GraphOutputShapes), LowerError> {
     let (mut graph_outputs, mut graph_output_shapes) = (Vec::new(), Vec::new());
     for output in &graph.output {
+        if let Some(elements) = structured_output_elements(output, fold) {
+            for (index, element) in elements.iter().enumerate() {
+                let name = format!("{}[{index}]", output.name);
+                graph_outputs.push((name.clone(), retag_graph_output(program, output, element)?));
+                graph_output_shapes.push((name, element.shape.clone()));
+            }
+            continue;
+        }
         let (node, shape) = bind_graph_output(graph, output, program, values, fold)?;
         graph_outputs.push((output.name.to_string(), node));
         graph_output_shapes.push((output.name.to_string(), shape));
     }
     Ok((graph_outputs, graph_output_shapes))
+}
+
+/// The elements a sequence output expands to, one `<output>[i]` entry each;
+/// an absent optional expands to none. `None` for an ordinary tensor output.
+fn structured_output_elements(output: &ValueInfoProto<'_>, fold: &FoldState) -> Option<Vec<Value>> {
+    if fold.absent.contains(output.name) {
+        return Some(Vec::new());
+    }
+    fold.sequences.get(output.name).cloned()
 }
 
 fn bind_graph_output(
@@ -1193,6 +1352,12 @@ fn lower_node(
     fold: &mut FoldState,
     node: &NodeProto<'_>,
 ) -> Result<(), LowerError> {
+    if node.op_type == "Identity"
+        && let (Some(from), Some(to)) = (node.input.first(), node.output.first())
+        && forward(fold, from, to)
+    {
+        return Ok(());
+    }
     if integer_fold::fold_integer_elementwise(fold, node)? {
         return Ok(());
     }
