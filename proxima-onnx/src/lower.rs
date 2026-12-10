@@ -4404,6 +4404,51 @@ fn lower_subgraph_nodes(
     Ok(())
 }
 
+fn folded_condition(fold: &FoldState, name: &str) -> Option<ConstantLiteral> {
+    let single = folded_array(fold, name).filter(|data| data.len() == 1);
+    single
+        .and_then(|data| data.first().copied())
+        .or_else(|| constant_scalar_value(name, &fold.initializer_data, &fold.constant_values))
+}
+
+fn alias_folded(fold: &mut FoldState, source: &str, target: &str) -> bool {
+    let Some(data) = folded_array(fold, source) else {
+        return false;
+    };
+    fold.constant_arrays.insert(target.to_string(), data);
+    if let Some(shape) = fold.constant_tensor_shapes.get(source).cloned() {
+        fold.constant_tensor_shapes
+            .insert(target.to_string(), shape);
+    }
+    if let Some(dtype) = fold.constant_dtypes.get(source).copied() {
+        fold.constant_dtypes.insert(target.to_string(), dtype);
+    }
+    true
+}
+
+fn unknown_if_output(node: &NodeProto<'_>, value: &str) -> LowerError {
+    LowerError::UnknownValue {
+        name: node.name.to_string(),
+        op_type: node.op_type.to_string(),
+        value: value.to_string(),
+    }
+}
+
+fn branch_value(
+    program: &mut Vec<Op>,
+    values: &mut BTreeMap<String, Value>,
+    fold: &mut FoldState,
+    node: &NodeProto<'_>,
+    name: &str,
+) -> Result<Value, LowerError> {
+    if !values.contains_key(name)
+        && let Some(data) = folded_array(fold, name)
+    {
+        materialize_folded(program, values, fold, node, name, data)?;
+    }
+    Ok(lookup_by_name(values, name, node.op_type, node.name)?.clone())
+}
+
 fn required_graph_attr<'node>(
     node: &'node NodeProto<'_>,
     name: &str,
@@ -4448,9 +4493,7 @@ fn lower_if(
     let then_branch = required_graph_attr(node, "then_branch")?;
     let else_branch = required_graph_attr(node, "else_branch")?;
 
-    if let Some(cond_value) =
-        constant_scalar_value(cond_name, &fold.initializer_data, &fold.constant_values)
-    {
+    if let Some(cond_value) = folded_condition(fold, cond_name) {
         let chosen = if cond_value != 0.0 {
             then_branch
         } else {
@@ -4463,9 +4506,11 @@ fn lower_if(
                 op_type: node.op_type.to_string(),
                 reason: format!("chosen If branch declares fewer outputs than the If node at position {index}"),
             })?;
-            let value =
-                lookup_by_name(values, branch_output.name, node.op_type, node.name)?.clone();
-            values.insert((*output_name).to_string(), value);
+            if let Some(value) = values.get(branch_output.name).cloned() {
+                values.insert((*output_name).to_string(), value);
+            } else if !alias_folded(fold, branch_output.name, output_name) {
+                return Err(unknown_if_output(node, branch_output.name));
+            }
         }
         return Ok(());
     }
@@ -4496,8 +4541,8 @@ fn lower_if(
                         "else_branch declares fewer outputs than the If node at position {index}"
                     ),
                 })?;
-        let then_value = lookup_by_name(values, then_output.name, node.op_type, node.name)?.clone();
-        let else_value = lookup_by_name(values, else_output.name, node.op_type, node.name)?.clone();
+        let then_value = branch_value(program, values, fold, node, then_output.name)?;
+        let else_value = branch_value(program, values, fold, node, else_output.name)?;
         if then_value.shape != else_value.shape {
             return Err(LowerError::UnsupportedShape {
                 name: node.name.to_string(),
