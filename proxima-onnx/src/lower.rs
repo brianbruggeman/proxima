@@ -4170,6 +4170,27 @@ fn resolve_constant_array(
     initializer_data.get(name).cloned()
 }
 
+fn slice_steps(
+    node: &NodeProto<'_>,
+    fold: &FoldState,
+    count: usize,
+) -> Result<Vec<ConstantLiteral>, LowerError> {
+    let Some(name) = node.input.get(4).copied().filter(|name| !name.is_empty()) else {
+        return Ok(alloc::vec![1.0; count]);
+    };
+    let tables = (
+        &fold.initializer_data,
+        &fold.constant_values,
+        &fold.constant_arrays,
+    );
+    resolve_constant_array(name, tables.0, tables.1, tables.2).ok_or_else(|| {
+        extra::reject(
+            node,
+            "Slice steps must be a lower-time constant".to_string(),
+        )
+    })
+}
+
 /// [`resolve_constant_array`] for one of `node`'s own input slots, with
 /// [`lower_slice`]'s own [`LowerError::UnsupportedShape`] shape on failure --
 /// factored out so both [`lower_slice`]'s constant-tensor and live-tensor
@@ -4210,27 +4231,93 @@ fn resolve_index_operand(
 /// (a literal `Constant`-node position-id buffer, not a graph initializer)
 /// needs this rather than [`slice_axis_range`], which only narrows one axis
 /// of an already-live [`Value`].
-fn slice_constant_tensor(data: &[f32], shape: &[u64], ranges: &[(u64, u64)]) -> Vec<f32> {
+fn slice_constant_tensor(
+    data: &[ConstantLiteral],
+    shape: &[u64],
+    ranges: &[SliceWindow],
+) -> Vec<ConstantLiteral> {
     let rank = shape.len();
     let mut strides = alloc::vec![1u64; rank];
     for axis in (0..rank.saturating_sub(1)).rev() {
         strides[axis] = strides[axis + 1] * shape[axis + 1];
     }
-    let out_shape: Vec<u64> = ranges.iter().map(|&(_, length)| length).collect();
+    let out_shape: Vec<u64> = ranges.iter().map(|window| window.length).collect();
     let total: u64 = out_shape.iter().product();
     let mut result = Vec::with_capacity(total as usize);
     for linear in 0..total {
         let mut remaining = linear;
-        let mut flat = 0u64;
+        let mut flat = 0i64;
         for axis in 0..rank {
             let out_stride: u64 = out_shape[axis + 1..].iter().product();
             let coordinate = remaining.checked_div(out_stride).unwrap_or(0);
             remaining = remaining.checked_rem(out_stride).unwrap_or(0);
-            flat += (ranges[axis].0 + coordinate) * strides[axis];
+            let source = ranges[axis].start + coordinate as i64 * ranges[axis].step;
+            flat += source * strides[axis] as i64;
         }
         result.push(data[flat as usize]);
     }
     result
+}
+
+/// One axis of a `Slice`: source position `start + step * i` for output
+/// position `i` in `0..length`.
+#[derive(Clone, Copy)]
+struct SliceWindow {
+    start: i64,
+    step: i64,
+    length: u64,
+}
+
+impl SliceWindow {
+    fn identity(extent: u64) -> Self {
+        Self {
+            start: 0,
+            step: 1,
+            length: extent,
+        }
+    }
+
+    // ONNX clamps a positive step's bounds to [0, extent] and a negative step's start to
+    // [0, extent-1] and end to [-1, extent-1]; the length is ceil((end - start) / step), floored at 0
+    fn resolve(
+        extent: u64,
+        (start, end, step): (ConstantLiteral, ConstantLiteral, ConstantLiteral),
+    ) -> Result<Self, String> {
+        let step = step as i64;
+        if step == 0 {
+            return Err("Slice step must not be 0".to_string());
+        }
+        if extent == 0 {
+            return Ok(Self {
+                start: 0,
+                step,
+                length: 0,
+            });
+        }
+        let extent = extent as i64;
+        let wrap = |value: ConstantLiteral| {
+            let value = value as i64;
+            if value < 0 { value + extent } else { value }
+        };
+        let (low, high) = if step > 0 {
+            (0, extent)
+        } else {
+            (-1, extent - 1)
+        };
+        let begin = wrap(start).clamp(low.max(0), high);
+        let finish = wrap(end).clamp(low, high);
+        let span = finish - begin;
+        let count = if step > 0 {
+            (span + step - 1) / step
+        } else {
+            (span + step + 1) / step
+        };
+        Ok(Self {
+            start: begin,
+            step,
+            length: count.max(0) as u64,
+        })
+    }
 }
 
 /// Lowers `subgraph`'s own node list directly into the caller's shared
@@ -5277,17 +5364,18 @@ fn lower_shape(
 }
 
 /// `Slice(data, starts, ends, axes=None, steps=None)` with every index
-/// operand a lower-time constant ([`resolve_constant_array`]) and every
-/// `steps` entry `1` -- repeated [`slice_axis_range`] (this module's own
-/// per-axis static-window primitive, already used by every grouped
-/// convolution's channel split) narrows `data` one axis at a time. `starts`/
-/// `ends` are normalized and clamped exactly per the ONNX spec: negative
+/// operand a lower-time constant ([`resolve_constant_array`]) -- repeated
+/// [`slice_axis_strided`] (the stepped form of [`slice_axis_range`], this
+/// module's own per-axis static-window primitive, already used by every
+/// grouped convolution's channel split) narrows `data` one axis at a time.
+/// `starts`/`ends` are normalized and clamped exactly per the ONNX spec
+/// ([`SliceWindow::resolve`], including negative steps): negative
 /// indices count from the end, and an out-of-range `ends` entry (ONNX's own
 /// "pass `INT64_MAX` for open-ended" convention -- the `Shape -> Gather ->
 /// Unsqueeze` chain [`lower_shape`]'s own doc names typically supplies a
 /// concrete `sequence_length` here instead, but the clamp covers both)
-/// clamps to the axis's own extent rather than erroring. A non-constant
-/// `steps` entry other than `1`, or a non-constant `starts`/`ends`/`axes`,
+/// clamps to the axis's own extent rather than erroring. A zero step, or a
+/// non-constant `starts`/`ends`/`axes`/`steps`,
 /// is a named [`LowerError::UnsupportedShape`] -- see [`lower_pow`]'s own
 /// doc for why this pass restricts to the lower-time-constant case rather
 /// than inventing a data-dependent slice primitive.
@@ -5369,12 +5457,16 @@ fn lower_slice(
             .collect(),
             None => (0..starts.len() as i64).collect(),
         };
+        let steps = slice_steps(node, fold, starts.len())?;
         if starts.len() != ends.len() || starts.len() != axes.len() {
             return Err(unsupported(
                 "Slice starts/ends/axes must all have the same length".to_string(),
             ));
         }
-        let mut ranges: Vec<(u64, u64)> = shape.iter().map(|&extent| (0u64, extent)).collect();
+        let mut ranges: Vec<SliceWindow> = shape
+            .iter()
+            .map(|&extent| SliceWindow::identity(extent))
+            .collect();
         for index in 0..starts.len() {
             let raw_axis = axes[index];
             let axis = if raw_axis < 0 {
@@ -5382,18 +5474,11 @@ fn lower_slice(
             } else {
                 raw_axis as usize
             };
-            let extent = shape[axis] as i64;
-            let normalize = |value: f32| -> i64 {
-                let value = value as i64;
-                let value = if value < 0 { value + extent } else { value };
-                value.clamp(0, extent)
-            };
-            let start = normalize(starts[index]);
-            let end = normalize(ends[index]);
-            ranges[axis] = (start as u64, (end - start).max(0) as u64);
+            let bounds = (starts[index], ends[index], steps[index]);
+            ranges[axis] = SliceWindow::resolve(shape[axis], bounds).map_err(&unsupported)?;
         }
         let sliced = slice_constant_tensor(&flat, &shape, &ranges);
-        let out_shape: Vec<u64> = ranges.iter().map(|&(_, length)| length).collect();
+        let out_shape: Vec<u64> = ranges.iter().map(|window| window.length).collect();
         let output_name = node
             .output
             .first()
@@ -5453,16 +5538,7 @@ fn lower_slice(
         .collect(),
         None => (0..starts.len() as i64).collect(),
     };
-    let steps: Vec<f32> = match node.input.get(4).copied().filter(|name| !name.is_empty()) {
-        Some(name) => resolve_constant_array(
-            name,
-            &fold.initializer_data,
-            &fold.constant_values,
-            &fold.constant_arrays,
-        )
-        .ok_or_else(|| unsupported("Slice steps must be a lower-time constant".to_string()))?,
-        None => alloc::vec![1.0; starts.len()],
-    };
+    let steps = slice_steps(node, fold, starts.len())?;
     if starts.len() != ends.len() || starts.len() != axes.len() || starts.len() != steps.len() {
         return Err(unsupported(
             "Slice starts/ends/axes/steps must all have the same length".to_string(),
@@ -5471,11 +5547,6 @@ fn lower_slice(
 
     let mut current = data;
     for index in 0..starts.len() {
-        if steps[index] != 1.0 {
-            return Err(unsupported(
-                "Slice lowering supports step=1 only".to_string(),
-            ));
-        }
         let raw_axis = axes[index];
         let axis = if raw_axis < 0 {
             (raw_axis + rank as i64) as usize
@@ -5487,16 +5558,9 @@ fn lower_slice(
                 "Slice axis {raw_axis} is out of range for rank {rank}"
             )));
         }
-        let extent = current.shape[axis] as i64;
-        let normalize = |value: f32| -> i64 {
-            let value = value as i64;
-            let value = if value < 0 { value + extent } else { value };
-            value.clamp(0, extent)
-        };
-        let start = normalize(starts[index]);
-        let end = normalize(ends[index]);
-        let length = (end - start).max(0);
-        current = slice_axis_range(program, &current, axis, start as u64, length as u64);
+        let bounds = (starts[index], ends[index], steps[index]);
+        let window = SliceWindow::resolve(current.shape[axis], bounds).map_err(&unsupported)?;
+        current = slice_axis_strided(program, &current, axis, window);
     }
     if let Some(output_name) = node.output.first() {
         values.insert((*output_name).to_string(), current);
@@ -6376,14 +6440,45 @@ fn slice_axis_range(
     start: u64,
     length: u64,
 ) -> Value {
-    let position = append(
+    let window = SliceWindow {
+        start: start as i64,
+        step: 1,
+        length,
+    };
+    slice_axis_strided(program, value, axis, window)
+}
+
+// source position start + step * i; a step of 1 adds no multiply, so unit windows keep their graph
+fn slice_axis_strided(
+    program: &mut Vec<Op>,
+    value: &Value,
+    axis: usize,
+    window: SliceWindow,
+) -> Value {
+    let SliceWindow {
+        start,
+        step,
+        length,
+    } = window;
+    let mut position = append(
         program,
         Op::Iota {
             dtype: DType::FLOAT32,
             extent: Extent::Static(length as u32),
         },
     );
-    let start_const = constant_scalar(program, start as f32);
+    if step != 1 {
+        let step_const = constant_scalar(program, step as ConstantLiteral);
+        position = build_elementwise(
+            program,
+            ScalarOp::Multiply,
+            alloc::vec![
+                (position, IndexMap::Affine(identity_pattern(1))),
+                (step_const, IndexMap::Affine(scalar_broadcast_pattern(1)))
+            ],
+        );
+    }
+    let start_const = constant_scalar(program, start as ConstantLiteral);
     let shifted = build_elementwise(
         program,
         ScalarOp::Add,

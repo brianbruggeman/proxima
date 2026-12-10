@@ -8,6 +8,7 @@
 
 use proxima_onnx::lower::{Lowered, lower_graph};
 use proxima_onnx::messages::{AttributeProto, GraphProto, NodeProto, TensorProto, ValueInfoProto};
+use proxima_onnx::{decode_numeric_tensor, decode_tensor};
 use proxima_tensor::cpu::evaluate_named;
 use proxima_tensor::op::ConstantLiteral;
 
@@ -708,4 +709,92 @@ fn cast_like_with_an_untracked_like_names_the_operand() {
         .expect_err("an operand with no declared element type must not lower")
         .to_string();
     assert!(message.contains("\"negated\""), "{message}");
+}
+
+macro_rules! node_values {
+    ($name:literal, $file:literal) => {{
+        let bytes: &[u8] =
+            include_bytes!(concat!("fixtures/node_tensors/", $name, ".", $file, ".pb"));
+        let tensor = decode_tensor(bytes).expect("fixture is a TensorProto");
+        let values = decode_numeric_tensor(&tensor).expect("fixture decodes");
+        (tensor.dims.clone(), values)
+    }};
+}
+
+fn integers(values: &[ConstantLiteral]) -> Vec<i64> {
+    values.iter().map(|&value| value as i64).collect()
+}
+
+fn slice_graph(
+    data: TensorProto<'static>,
+    (starts, ends, axes, steps): (&[i64], &[i64], &[i64], &[i64]),
+) -> (Vec<ConstantLiteral>, Vec<u64>) {
+    let names = ["x", "starts", "ends", "axes", "steps"];
+    let nodes = vec![node("Slice", &names, &["y"], Vec::new())];
+    let initializer = vec![
+        data,
+        int_tensor("starts", starts),
+        int_tensor("ends", ends),
+        int_tensor("axes", axes),
+        int_tensor("steps", steps),
+    ];
+    run(nodes, initializer, &["y"]).remove(0)
+}
+
+#[test]
+fn slice_with_negative_steps_matches_the_node_suite_output() {
+    let (dims, data) = node_values!("test_slice_neg_steps", "input_0");
+    let starts = node_values!("test_slice_neg_steps", "input_1").1;
+    let ends = node_values!("test_slice_neg_steps", "input_2").1;
+    let axes = node_values!("test_slice_neg_steps", "input_3").1;
+    let steps = node_values!("test_slice_neg_steps", "input_4").1;
+    let expected = node_values!("test_slice_neg_steps", "output_0");
+    let bounds = (
+        integers(&starts),
+        integers(&ends),
+        integers(&axes),
+        integers(&steps),
+    );
+    let out = slice_graph(
+        float_tensor("x", &dims, &data),
+        (&bounds.0, &bounds.1, &bounds.2, &bounds.3),
+    );
+    let shape: Vec<u64> = expected.0.iter().map(|&dim| dim as u64).collect();
+    assert_close!("slice neg steps", out, expected.1, shape);
+}
+
+#[test]
+fn slice_with_step_two_reads_every_other_lane() {
+    let lanes: Vec<ConstantLiteral> = (0..8).map(|lane| lane as ConstantLiteral).collect();
+    let out = slice_graph(float_tensor("x", &[8], &lanes), (&[1], &[8], &[0], &[2]));
+    assert_close!("slice step 2", out, [1.0, 3.0, 5.0, 7.0], vec![4]);
+}
+
+#[test]
+fn slice_with_negative_step_from_the_last_lane_reverses_every_other_lane() {
+    let lanes: Vec<ConstantLiteral> = (0..8).map(|lane| lane as ConstantLiteral).collect();
+    let out = slice_graph(float_tensor("x", &[8], &lanes), (&[7], &[-9], &[0], &[-2]));
+    assert_close!("slice step -2", out, [7.0, 5.0, 3.0, 1.0], vec![4]);
+}
+
+#[test]
+fn slice_with_a_zero_step_is_a_named_refusal() {
+    let lanes: Vec<ConstantLiteral> = (0..8).map(|lane| lane as ConstantLiteral).collect();
+    let nodes = vec![node(
+        "Slice",
+        &["x", "starts", "ends", "axes", "steps"],
+        &["y"],
+        Vec::new(),
+    )];
+    let initializer = vec![
+        float_tensor("x", &[8], &lanes),
+        int_tensor("starts", &[0]),
+        int_tensor("ends", &[8]),
+        int_tensor("axes", &[0]),
+        int_tensor("steps", &[0]),
+    ];
+    let message = lower_graph(&graph_of(nodes, initializer, &["y"]))
+        .expect_err("a zero step must not lower")
+        .to_string();
+    assert!(message.contains("step must not be 0"), "{message}");
 }

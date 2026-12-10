@@ -18,3 +18,7 @@ and `test_attention_4d_with_past_and_present_qk_matmul_bias_3d_mask_causal` file
 
 The `test_attention_4d_diff_heads_mask4d_padded_kv` files (`input_0` to `input_4`, with
 `input_4` the int64 `nonpad_kv_seqlen`, and `output_0`) feed the same test, which checks `Y`.
+
+The `test_slice_neg_steps` files (`input_0` data, `input_1` to `input_4` starts, ends,
+axes and steps, `output_0`) feed `../../onnx_lower_movement.rs`, which lowers the
+negative-step Slice and compares against `output_0`.
