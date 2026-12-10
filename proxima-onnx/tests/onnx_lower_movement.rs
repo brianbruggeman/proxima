@@ -6,7 +6,8 @@
 // the harness asserts on a successful lowering and evaluation, so a failure there is the test failure
 #![allow(clippy::expect_used)]
 
-use proxima_onnx::lower::{Lowered, lower_graph};
+use proxima_numeric::{Overflow, Rounding, narrow_to_format};
+use proxima_onnx::lower::{Lowered, element_format, lower_graph};
 use proxima_onnx::messages::{AttributeProto, GraphProto, NodeProto, TensorProto, ValueInfoProto};
 use proxima_onnx::{decode_numeric_tensor, decode_tensor};
 use proxima_tensor::cpu::evaluate_named;
@@ -684,31 +685,103 @@ fn cast_like_float_target_keeps_the_values_of_the_input() {
     assert_close!("cast_like", out, CAST_LIKE_DATA, vec![2, 3]);
 }
 
-#[test]
-fn cast_like_target_the_evaluator_cannot_produce_is_a_named_refusal() {
-    let (nodes, initializers) = cast_like_graph(10);
-    let graph = graph_of(nodes, initializers, &["y"]);
-    let message = lower_graph(&graph)
-        .expect_err("a target the evaluator cannot produce must not lower")
-        .to_string();
-    assert!(message.contains("PROXIMAONNX-98"), "{message}");
+fn cast_back_to_word(
+    mut nodes: Vec<NodeProto<'static>>,
+    from: &'static str,
+) -> Vec<NodeProto<'static>> {
+    nodes.push(node("Cast", &[from], &["z"], vec![int_attribute("to", 1)]));
+    nodes
+}
+
+fn rounded_through(data_type: i32, values: &[ConstantLiteral]) -> Vec<ConstantLiteral> {
+    let format = element_format(data_type).expect("the element type maps");
+    values
+        .iter()
+        .map(|&value| {
+            narrow_to_format(value, &format, Rounding::NearestTiesEven, Overflow::Format)
+                .expect("the format narrows")
+        })
+        .collect()
 }
 
 #[test]
-fn cast_like_with_an_untracked_like_names_the_operand() {
-    let nodes = vec![
-        node("Neg", &["x"], &["negated"], Vec::new()),
-        node("CastLike", &["x", "negated"], &["y"], Vec::new()),
-    ];
+fn cast_like_to_a_narrower_float_rounds_each_value_to_that_format() {
+    let (nodes, initializers) = cast_like_graph(10);
+    let out = run(cast_back_to_word(nodes, "y"), initializers, &["z"]).remove(0);
+    let expected = rounded_through(10, &CAST_LIKE_DATA);
+    assert_ne!(
+        out.0,
+        CAST_LIKE_DATA.to_vec(),
+        "rounding must change the values"
+    );
+    assert_close!("cast_like_narrow", out, expected, vec![2, 3]);
+}
+
+#[test]
+fn cast_like_reads_the_element_type_of_a_like_that_is_another_cast_like() {
+    let mut nodes = vec![node("CastLike", &["x", "like"], &["narrow"], Vec::new())];
+    nodes.push(node("CastLike", &["x", "narrow"], &["y"], Vec::new()));
+    let (_, initializers) = cast_like_graph(10);
+    let out = run(cast_back_to_word(nodes, "y"), initializers, &["z"]).remove(0);
+    let expected = rounded_through(10, &CAST_LIKE_DATA);
+    assert_close!("cast_like_chain", out, expected, vec![2, 3]);
+}
+
+#[test]
+fn cast_to_a_narrower_float_rounds_each_value_to_that_format() {
+    let nodes = vec![node("Cast", &["x"], &["y"], vec![int_attribute("to", 10)])];
+    let initializers = vec![float_tensor("x", &[2, 3], &CAST_LIKE_DATA)];
+    let out = run(cast_back_to_word(nodes, "y"), initializers, &["z"]).remove(0);
+    let expected = rounded_through(10, &CAST_LIKE_DATA);
+    assert_ne!(
+        out.0,
+        CAST_LIKE_DATA.to_vec(),
+        "rounding must change the values"
+    );
+    assert_close!("cast_narrow", out, expected, vec![2, 3]);
+}
+
+#[test]
+fn cast_float_to_integer_truncates_toward_zero() {
+    let data = [-1.7, 2.9, 0.5, -0.5, 3.0, -4.2];
+    let nodes = vec![node("Cast", &["x"], &["y"], vec![int_attribute("to", 6)])];
+    let initializers = vec![float_tensor("x", &[2, 3], &data)];
+    let out = run(cast_back_to_word(nodes, "y"), initializers, &["z"]).remove(0);
+    assert_ne!(out.0, vec![-2.0, 3.0, 1.0, -1.0, 3.0, -4.0]);
+    assert_close!(
+        "cast_trunc",
+        out,
+        [-1.0, 2.0, 0.0, 0.0, 3.0, -4.0],
+        vec![2, 3]
+    );
+}
+
+#[test]
+fn cast_to_a_target_without_an_element_row_is_refused_by_name_at_evaluate() {
+    let nodes = vec![node("Cast", &["x"], &["y"], vec![int_attribute("to", 22)])];
+    let initializers = vec![float_tensor("x", &[2, 3], &CAST_LIKE_DATA)];
+    let graph = graph_of(cast_back_to_word(nodes, "y"), initializers, &["z"]);
+    let lowered = lower_graph(&graph).expect("the cast lowers");
+    let named = named_initializers(&lowered.initializers);
+    let ids: Vec<_> = lowered.graph_outputs.iter().map(|out| out.1).collect();
+    let refused = evaluate_named(&lowered.program, &[], &named, &ids)
+        .expect_err("a target with no element row must not evaluate")
+        .to_string();
+    assert!(refused.contains("SIMD kernels"), "{refused}");
+}
+
+#[test]
+fn cast_like_with_an_unknown_like_names_the_operand() {
+    let nodes = vec![node("CastLike", &["x", "missing"], &["y"], Vec::new())];
     let graph = graph_of(
         nodes,
         vec![float_tensor("x", &[2, 3], &CAST_LIKE_DATA)],
         &["y"],
     );
     let message = lower_graph(&graph)
-        .expect_err("an operand with no declared element type must not lower")
+        .expect_err("an operand that exists nowhere must not lower")
         .to_string();
-    assert!(message.contains("\"negated\""), "{message}");
+    assert!(message.contains("missing"), "{message}");
 }
 
 macro_rules! node_values {

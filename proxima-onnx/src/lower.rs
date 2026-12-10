@@ -45,7 +45,7 @@ use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
-use proxima_numeric::{DType, NumericFormat, decode_blocks};
+use proxima_numeric::{DType, NumericFormat, Specials, decode_blocks};
 pub use proxima_tensor::Lowered;
 use proxima_tensor::op::ConstantLiteral;
 use proxima_tensor::{
@@ -557,7 +557,16 @@ fn bind_graph_output(
             retag_graph_output(program, output, value)?,
             value.shape.clone(),
         )),
-        Err(_) => materialize_output(graph, output.name, program, fold),
+        Err(_) => {
+            let (leaf, shape) = materialize_output(graph, output.name, program, fold)?;
+            let folded = Value {
+                node: leaf,
+                shape: shape.clone(),
+                view: None,
+                flatten_source: None,
+            };
+            Ok((retag_graph_output(program, output, &folded)?, shape))
+        }
     }
 }
 
@@ -842,7 +851,7 @@ fn folds_constants(op_type: &str) -> bool {
 }
 
 /// Graph inputs the lowering consumes only through constant slots
-/// ([`CONSTANT_SLOTS`]) and that are not initializers: ONNX node tests feed a
+/// (`CONSTANT_SLOTS`) and that are not initializers: ONNX node tests feed a
 /// `Reshape` shape, a `Slice` bound or a reduction's axes this way. Each must
 /// be pinned by value ([`lower_graph_pinned_with_values`]); an input also
 /// read as data is not listed and stays a live input.
@@ -5327,44 +5336,40 @@ fn pow_by_logarithm(
     extra::pointwise(program, ScalarOp::Exponential, scaled, rank)
 }
 
-/// `Cast(to)`: every backend this crate's evaluator ships carries every
-/// buffer as f32 regardless of logical dtype (see
-/// [`onnx_dtype_to_op_dtype`]'s own doc), so a `Cast` never moves or
-/// reinterprets a single bit -- it is [`ScalarOp::Identity`] tagged with the
-/// target [`DType`], the same shape-inference-time-only distinction
-/// `Op::Input::dtype` already carries for an integer initializer. Only the
-/// two dtypes this crate's shape/index machinery ever asks for are
-/// supported: `Float32` (`to=1`, an int64 attention mask cast back to float
-/// for elementwise mask arithmetic, the case BERT-family exports use this
-/// for) and `Int32`/`Int64` (`to=6`/`to=7`, [`IndexMap::Computed`]'s own
-/// required indices dtype). Any other target is a named
-/// [`LowerError::UnsupportedShape`] rather than a silent wrong-dtype
-/// identity.
+/// `Cast(to)`: the target [`DType`] is `to` read through [`element_format`], and
+/// the node is [`ScalarOp::Identity`] tagged with it, the conversion node the
+/// evaluator's element-row store runs (round a float row, require an integral
+/// in-range word for an integer row). A float input cast to an integer first
+/// takes [`ScalarOp::Trunc`], per the ONNX Cast spec. A target with no element
+/// row is refused by name at evaluate.
 fn lower_cast(
     program: &mut Vec<Op>,
     values: &mut BTreeMap<String, Value>,
     node: &NodeProto<'_>,
 ) -> Result<(), LowerError> {
     let input = lookup(values, node, 0)?.clone();
-    let to = attr_int(node, "to").ok_or_else(|| LowerError::UnsupportedShape {
-        name: node.name.to_string(),
-        op_type: node.op_type.to_string(),
-        reason: "Cast node has no \"to\" attribute".to_string(),
-    })?;
-    let dtype = match to {
-        1 => DType::FLOAT32,
-        6 | 7 => DType::INT32,
-        other => {
-            return Err(LowerError::UnsupportedShape {
-                name: node.name.to_string(),
-                op_type: node.op_type.to_string(),
-                reason: format!(
-                    "Cast to dtype {other} is not supported (only Float32/Int32/Int64 targets are)"
-                ),
-            });
-        }
-    };
+    let to = attr_int(node, "to")
+        .ok_or_else(|| extra::reject(node, "Cast node has no \"to\" attribute".to_string()))?;
+    let id = i32::try_from(to)
+        .map_err(|_| extra::reject(node, format!("Cast to {to} is not an element type id")))?;
+    let dtype = element_format(id)?
+        .to_dtype()
+        .ok_or(LowerError::UnknownElementType { data_type: id })?;
+    refuse_unsaturated(node, dtype)?;
     retag_input(program, values, node, (&input, dtype))
+}
+
+// the store of a saturating layout always clamps, and no node carries an overflow policy yet
+fn refuse_unsaturated(node: &NodeProto<'_>, dtype: DType) -> Result<(), LowerError> {
+    let saturating = matches!(
+        dtype,
+        DType::Layout(layout) if layout.specials == Specials::SaturateOnOverflow
+    );
+    if saturating && attr_int(node, "saturate") == Some(0) {
+        let reason = format!("saturate=0 to {dtype:?} needs a per-node overflow policy");
+        return Err(extra::reject(node, reason));
+    }
+    Ok(())
 }
 
 // zero-copy: the read covers only real axes (a virtual unit axis would be
@@ -5377,52 +5382,64 @@ fn retag_input(
 ) -> Result<(), LowerError> {
     let read = physical_read(node, &[input])?;
     let pattern = IndexMap::Affine(read.patterns[0].clone());
+    let source = dtype_or_error(program, input.node, node)?;
+    let (operand, pattern) = if source.is_float() && dtype.is_integer() {
+        let truncated = build_elementwise_dtype(
+            program,
+            source,
+            ScalarOp::Trunc,
+            alloc::vec![(input.node, pattern)],
+        );
+        let identity = IndexMap::Affine(identity_pattern(read.extents.len()));
+        (truncated, identity)
+    } else {
+        (input.node, pattern)
+    };
     let id = build_elementwise_dtype(
         program,
         dtype,
         ScalarOp::Identity,
-        alloc::vec![(input.node, pattern)],
+        alloc::vec![(operand, pattern)],
     );
     extra::bind_value(values, node, read.output(id));
     Ok(())
 }
 
-// the wire id behind input 1 of a `CastLike`; only the one the evaluator already carries passes
-fn like_element_type(fold: &FoldState, node: &NodeProto<'_>) -> Result<(), LowerError> {
+// the dtype behind input 1 of a `CastLike`: its declared wire id through `element_format`
+fn like_dtype(
+    program: &[Op],
+    values: &BTreeMap<String, Value>,
+    fold: &FoldState,
+    node: &NodeProto<'_>,
+) -> Result<DType, LowerError> {
     let name = optional_input(node, 1)
         .ok_or_else(|| extra::reject(node, "CastLike has no like input".to_string()))?;
-    let id = fold.element_types.get(name).copied().ok_or_else(|| {
-        let reason = format!("CastLike cannot read the element type of {name:?}: only a graph input or initializer declares one");
-        extra::reject(node, reason)
-    })?;
-    let format = element_format(id)?;
-    let carried = element_format(1)?;
-    if format == carried {
-        return Ok(());
+    if let Some(&id) = fold.element_types.get(name) {
+        return element_format(id)?
+            .to_dtype()
+            .ok_or(LowerError::UnknownElementType { data_type: id });
     }
-    let named = format.name().unwrap_or("unnamed");
-    let reason = format!(
-        "CastLike to {named} (element type {id}) waits for typed evaluation (PROXIMAONNX-98)"
-    );
-    Err(extra::reject(node, reason))
+    if let Some(value) = values.get(name) {
+        return dtype_or_error(program, value.node, node);
+    }
+    fold.constant_dtypes.get(name).copied().ok_or_else(|| {
+        let reason = format!("CastLike cannot read the element type of {name:?}: it is neither declared, lowered nor a folded constant");
+        extra::reject(node, reason)
+    })
 }
 
 /// `CastLike(input, like)`: [`lower_cast`]'s retag with the target read from
-/// `like`. The target's wire id comes from [`FoldState::element_types`] and
-/// goes through [`element_format`]; the carried [`DType`] is `like`'s own
-/// ([`dtype_or_error`]), so no dtype is spelled here. Only the target the
-/// evaluator already carries is produced; any other is a named refusal, never
-/// a silent retag.
+/// `like`'s declared element type ([`FoldState::element_types`] through
+/// [`element_format`]); no dtype is spelled here.
 fn lower_castlike(
     program: &mut Vec<Op>,
     values: &mut BTreeMap<String, Value>,
     fold: &FoldState,
     node: &NodeProto<'_>,
 ) -> Result<(), LowerError> {
-    like_element_type(fold, node)?;
+    let dtype = like_dtype(program, values, fold, node)?;
+    refuse_unsaturated(node, dtype)?;
     let input = lookup(values, node, 0)?.clone();
-    let like = lookup(values, node, 1)?.node;
-    let dtype = dtype_or_error(program, like, node)?;
     retag_input(program, values, node, (&input, dtype))
 }
 
@@ -10007,7 +10024,7 @@ fn attribute_dtype(node: &NodeProto<'_>, attribute: &str, id: i64) -> Result<DTy
 /// [`element_format`] names for [`TensorProto::data_type`]. Every element
 /// decodes to its numeric value, never a bit-pattern reinterpretation: the
 /// evaluator carries every buffer as one float width regardless of logical
-/// dtype (see [`onnx_dtype_to_op_dtype`]'s doc), so an integer initializer's
+/// dtype (see `onnx_dtype_to_op_dtype`'s doc), so an integer initializer's
 /// *value* is what a gather's `indices` operand needs to read back.
 ///
 /// # Errors
