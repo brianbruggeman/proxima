@@ -132,3 +132,29 @@ fn max_keeps_a_negative_value_over_a_smaller_one() -> TestResult {
     );
     Ok(())
 }
+
+#[test]
+fn add_folds_a_crop_start_and_its_extent_into_an_end() -> TestResult {
+    let folded = fold_of("Add", [("start", &[1, 2]), ("extent", &[4, 3])])?;
+
+    assert_eq!(folded, [5.0, 5.0]);
+    assert_ne!(
+        folded,
+        [5.0, 6.0],
+        "control: an altered expectation differs"
+    );
+    Ok(())
+}
+
+#[test]
+fn add_folds_across_a_negative_operand() -> TestResult {
+    let folded = fold_of("Add", [("lhs", &[-3, 4]), ("rhs", &[1])])?;
+
+    assert_eq!(folded, [-2.0, 5.0]);
+    assert_ne!(
+        folded,
+        [-4.0, 5.0],
+        "control: the single element broadcasts with its sign"
+    );
+    Ok(())
+}
