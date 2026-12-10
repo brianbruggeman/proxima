@@ -6,12 +6,13 @@
 
 use alloc::collections::BTreeMap;
 use alloc::format;
+use alloc::string::String;
 use alloc::vec::Vec;
 
 use super::extra::{pointwise, pointwise_constant, pointwise_pair, reject};
 use super::{
-    LowerError, Value, attr_float, bind_output, build_elementwise, identity_pattern,
-    lookup_materialized, scalar_broadcast_pattern,
+    LowerError, Value, attr_float, attr_str, bind_output, build_elementwise, constant_scalar,
+    identity_pattern, lookup_materialized, scalar_broadcast_pattern,
 };
 use crate::messages::NodeProto;
 use proxima_tensor::op::ConstantLiteral;
@@ -50,6 +51,24 @@ fn scalar_multiply(program: &mut Vec<Op>, scalar: NodeId, tensor: NodeId, rank: 
         (tensor, IndexMap::Affine(identity_pattern(rank))),
     ];
     build_elementwise(program, ScalarOp::Multiply, operands)
+}
+
+fn beyond_first(program: &mut Vec<Op>, step: NodeId) -> NodeId {
+    pointwise_constant(program, ScalarOp::Greater, step, 0.0, 0)
+}
+
+fn scalar_select(
+    program: &mut Vec<Op>,
+    condition: NodeId,
+    if_true: NodeId,
+    if_false: NodeId,
+) -> NodeId {
+    let operands = alloc::vec![
+        (condition, IndexMap::Affine(identity_pattern(0))),
+        (if_true, IndexMap::Affine(identity_pattern(0))),
+        (if_false, IndexMap::Affine(identity_pattern(0))),
+    ];
+    build_elementwise(program, ScalarOp::Select, operands)
 }
 
 fn regularized_gradient(
@@ -122,4 +141,88 @@ fn adagrad_group(
     let direction = pointwise_pair(program, ScalarOp::Divide, scaled, stabilized, rank);
     let x_new = pointwise_pair(program, ScalarOp::Subtract, x.node, direction, rank);
     (x_new, h_new)
+}
+
+/// `Momentum(R, T, X.., G.., V..; alpha, beta, mode = "standard", norm_coefficient = 0)`:
+/// `G_reg = norm_coefficient * X + G`, `beta` applied only when `T > 0`,
+/// `V_new = alpha * V + beta * G_reg`; standard mode `X_new = X - R * V_new`,
+/// nesterov mode `X_new = X - R * (G_reg + alpha * V_new)`.
+pub(super) fn lower_momentum(
+    program: &mut Vec<Op>,
+    values: &mut BTreeMap<String, Value>,
+    node: &NodeProto<'_>,
+) -> Result<(), LowerError> {
+    let learning_rate = lookup_materialized(program, values, node, 0)?;
+    let step = lookup_materialized(program, values, node, 1)?;
+    let coefficient = constant_attribute(node, "norm_coefficient", 0.0);
+    let alpha = constant_attribute(node, "alpha", 0.9);
+    let beta = constant_attribute(node, "beta", 0.1);
+    let nesterov = match attr_str(node, "mode").unwrap_or(b"standard") {
+        b"standard" => false,
+        b"nesterov" => true,
+        other => {
+            let mode = String::from_utf8_lossy(other);
+            return Err(reject(
+                node,
+                format!("Momentum mode {mode:?} is neither standard nor nesterov"),
+            ));
+        }
+    };
+
+    let condition = beyond_first(program, step.node);
+    let beta_node = constant_scalar(program, beta);
+    let one_node = constant_scalar(program, 1.0);
+    let beta_effective = scalar_select(program, condition, beta_node, one_node);
+    let config = MomentumConfig {
+        rate: learning_rate.node,
+        beta_effective,
+        coefficient,
+        alpha,
+        nesterov,
+    };
+
+    let groups = group_count(node, 3)?;
+    for index in 0..groups {
+        let x = lookup_materialized(program, values, node, 2 + index)?;
+        let g = lookup_materialized(program, values, node, 2 + groups + index)?;
+        let v = lookup_materialized(program, values, node, 2 + 2 * groups + index)?;
+        let (x_new, v_new) = momentum_group(program, &x, &g, &v, config);
+        bind_output(values, node, index, x_new, x.shape);
+        bind_output(values, node, groups + index, v_new, v.shape);
+    }
+    Ok(())
+}
+
+#[derive(Clone, Copy)]
+struct MomentumConfig {
+    rate: NodeId,
+    beta_effective: NodeId,
+    coefficient: ConstantLiteral,
+    alpha: ConstantLiteral,
+    nesterov: bool,
+}
+
+fn momentum_group(
+    program: &mut Vec<Op>,
+    x: &Value,
+    g: &Value,
+    v: &Value,
+    config: MomentumConfig,
+) -> (NodeId, NodeId) {
+    let rank = x.shape.len();
+    let regularized = regularized_gradient(program, x.node, g.node, config.coefficient, rank);
+    let alpha_v = pointwise_constant(program, ScalarOp::Multiply, v.node, config.alpha, rank);
+    let beta_g = scalar_multiply(program, config.beta_effective, regularized, rank);
+    let v_new = pointwise_pair(program, ScalarOp::Add, alpha_v, beta_g, rank);
+    let x_new = if config.nesterov {
+        let alpha_v_new =
+            pointwise_constant(program, ScalarOp::Multiply, v_new, config.alpha, rank);
+        let combined = pointwise_pair(program, ScalarOp::Add, regularized, alpha_v_new, rank);
+        let scaled = scalar_multiply(program, config.rate, combined, rank);
+        pointwise_pair(program, ScalarOp::Subtract, x.node, scaled, rank)
+    } else {
+        let scaled = scalar_multiply(program, config.rate, v_new, rank);
+        pointwise_pair(program, ScalarOp::Subtract, x.node, scaled, rank)
+    };
+    (x_new, v_new)
 }

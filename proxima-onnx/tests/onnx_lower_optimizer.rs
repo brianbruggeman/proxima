@@ -36,6 +36,14 @@ fn float_attribute(name: &str, value: ConstantLiteral) -> AttributeProto<'_> {
     }
 }
 
+fn str_attribute<'a>(name: &'a str, value: &'a [u8]) -> AttributeProto<'a> {
+    AttributeProto {
+        name,
+        s: value,
+        ..AttributeProto::default()
+    }
+}
+
 // every graph output as (name, data, shape), in graph-output order
 fn run(
     op_type: &str,
@@ -174,6 +182,164 @@ fn adagrad_matches_the_node_test_multiple_groups() {
         "adagrad H2_new",
         (data, shape),
         [4.998_001, 9.988_004],
+        vec![2]
+    );
+}
+
+#[test]
+fn momentum_matches_the_node_test_single_group() {
+    let initializer = vec![
+        scalar("R", 0.1),
+        scalar("T", 0.0),
+        group("X", &[1.2, 2.8]),
+        group("G", &[-0.94, -2.5]),
+        group("V", &[1.7, 3.6]),
+    ];
+    let attribute = vec![
+        float_attribute("norm_coefficient", 0.001),
+        float_attribute("alpha", 0.95),
+        float_attribute("beta", 0.1),
+        str_attribute("mode", b"standard"),
+    ];
+    let mut outputs = run(
+        "Momentum",
+        &["R", "T", "X", "G", "V"],
+        &["X_new", "V_new"],
+        attribute,
+        initializer,
+    );
+    assert_eq!(outputs.len(), 2);
+    let (name, data, shape) = outputs.remove(0);
+    assert_eq!(name, "X_new");
+    assert_close!(
+        "momentum X_new",
+        (data, shape),
+        [1.132_38, 2.707_72],
+        vec![2]
+    );
+    let (name, data, shape) = outputs.remove(0);
+    assert_eq!(name, "V_new");
+    assert_close!("momentum V_new", (data, shape), [0.676_2, 0.922_8], vec![2]);
+}
+
+#[test]
+fn momentum_matches_the_node_test_multiple_groups() {
+    let initializer = vec![
+        scalar("R", 0.1),
+        scalar("T", 0.0),
+        group("X1", &[1.0]),
+        group("X2", &[1.0, 2.0]),
+        group("G1", &[-1.0]),
+        group("G2", &[-1.0, -3.0]),
+        group("V1", &[2.0]),
+        group("V2", &[4.0, 1.0]),
+    ];
+    let attribute = vec![
+        float_attribute("norm_coefficient", 0.001),
+        float_attribute("alpha", 0.95),
+        float_attribute("beta", 0.85),
+        str_attribute("mode", b"standard"),
+    ];
+    let mut outputs = run(
+        "Momentum",
+        &["R", "T", "X1", "X2", "G1", "G2", "V1", "V2"],
+        &["X1_new", "X2_new", "V1_new", "V2_new"],
+        attribute,
+        initializer,
+    );
+    assert_eq!(outputs.len(), 4);
+    let (name, data, shape) = outputs.remove(0);
+    assert_eq!(name, "X1_new");
+    assert_close!("momentum X1_new", (data, shape), [0.909_9], vec![1]);
+    let (name, data, shape) = outputs.remove(0);
+    assert_eq!(name, "X2_new");
+    assert_close!(
+        "momentum X2_new",
+        (data, shape),
+        [0.719_9, 2.204_8],
+        vec![2]
+    );
+    let (name, data, shape) = outputs.remove(0);
+    assert_eq!(name, "V1_new");
+    assert_close!("momentum V1_new", (data, shape), [0.901], vec![1]);
+    let (name, data, shape) = outputs.remove(0);
+    assert_eq!(name, "V2_new");
+    assert_close!("momentum V2_new", (data, shape), [2.801, -2.048], vec![2]);
+}
+
+#[test]
+fn nesterov_momentum_matches_the_node_test() {
+    let initializer = vec![
+        scalar("R", 0.1),
+        scalar("T", 0.0),
+        group("X", &[1.2, 2.8]),
+        group("G", &[-0.94, -2.5]),
+        group("V", &[1.7, 3.6]),
+    ];
+    let attribute = vec![
+        float_attribute("norm_coefficient", 0.01),
+        float_attribute("alpha", 0.95),
+        float_attribute("beta", 1.0),
+        str_attribute("mode", b"nesterov"),
+    ];
+    let mut outputs = run(
+        "Momentum",
+        &["R", "T", "X", "G", "V"],
+        &["X_new", "V_new"],
+        attribute,
+        initializer,
+    );
+    assert_eq!(outputs.len(), 2);
+    let (name, data, shape) = outputs.remove(0);
+    assert_eq!(name, "X_new");
+    assert_close!(
+        "nesterov X_new",
+        (data, shape),
+        [1.227_535, 2.957_14],
+        vec![2]
+    );
+    let (name, data, shape) = outputs.remove(0);
+    assert_eq!(name, "V_new");
+    assert_close!("nesterov V_new", (data, shape), [0.687, 0.948], vec![2]);
+}
+
+#[test]
+fn momentum_applies_beta_only_after_the_first_step() {
+    let initializer = vec![
+        scalar("R", 0.1),
+        scalar("T", 1.0),
+        group("X", &[1.2, 2.8]),
+        group("G", &[-0.94, -2.5]),
+        group("V", &[1.7, 3.6]),
+    ];
+    let attribute = vec![
+        float_attribute("norm_coefficient", 0.001),
+        float_attribute("alpha", 0.95),
+        float_attribute("beta", 0.1),
+        str_attribute("mode", b"standard"),
+    ];
+    let mut outputs = run(
+        "Momentum",
+        &["R", "T", "X", "G", "V"],
+        &["X_new", "V_new"],
+        attribute,
+        initializer,
+    );
+    assert_eq!(outputs.len(), 2);
+    let (name, data, shape) = outputs.remove(0);
+    assert_eq!(name, "X_new");
+    assert_close!(
+        "momentum t1 X_new",
+        (data, shape),
+        [1.047_888, 2.482_972],
+        vec![2]
+    );
+    let (name, data, shape) = outputs.remove(0);
+    assert_eq!(name, "V_new");
+    assert_close!(
+        "momentum t1 V_new",
+        (data, shape),
+        [1.521_12, 3.170_28],
         vec![2]
     );
 }

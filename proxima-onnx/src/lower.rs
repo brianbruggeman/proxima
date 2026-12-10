@@ -936,6 +936,7 @@ pub const SUPPORTED_OPS: &[&str] = &[
     "NegativeLogLikelihoodLoss",
     "SoftmaxCrossEntropyLoss",
     "Adagrad",
+    "Momentum",
     "CumProd",
 ];
 
@@ -1089,6 +1090,7 @@ fn lower_node(
         "NegativeLogLikelihoodLoss" => loss::lower_nllloss(program, values, node),
         "SoftmaxCrossEntropyLoss" => loss::lower_sce(program, values, node),
         "Adagrad" => optimizer::lower_adagrad(program, values, node),
+        "Momentum" => optimizer::lower_momentum(program, values, node),
         "CumProd" => generate::lower_cumulative(
             program,
             values,
