@@ -773,6 +773,23 @@ fn differentiate_elementwise(
                 (slope, full),
             ))]
         }
+        ScalarOp::Asinh => {
+            let slope = reciprocal_root_of_square_with_one(
+                program,
+                dtype,
+                operands[0].clone(),
+                &full,
+                broadcast,
+                ScalarOp::Add,
+            );
+            vec![Some(expr::binary(
+                program,
+                dtype,
+                ScalarOp::Multiply,
+                (gradient, full.clone()),
+                (slope, full),
+            ))]
+        }
         ScalarOp::Greater
         | ScalarOp::Equal
         | ScalarOp::Floor
@@ -878,6 +895,39 @@ fn reciprocal_root_of_one_minus_square(
         dtype,
         ScalarOp::SquareRoot,
         (remainder, full.clone()),
+    );
+    expr::unary(program, dtype, ScalarOp::Reciprocal, (root, full.clone()))
+}
+
+fn reciprocal_root_of_square_with_one(
+    program: &mut Vec<Op>,
+    dtype: DType,
+    operand: (NodeId, IndexMap),
+    full: &IndexMap,
+    broadcast: IndexMap,
+    body: ScalarOp,
+) -> NodeId {
+    let (x, map_x) = operand;
+    let squared = expr::binary(
+        program,
+        dtype,
+        ScalarOp::Multiply,
+        (x, map_x.clone()),
+        (x, map_x),
+    );
+    let one = expr::constant(program, dtype, 1.0);
+    let radicand = expr::binary(
+        program,
+        dtype,
+        body,
+        (squared, full.clone()),
+        (one, broadcast),
+    );
+    let root = expr::unary(
+        program,
+        dtype,
+        ScalarOp::SquareRoot,
+        (radicand, full.clone()),
     );
     expr::unary(program, dtype, ScalarOp::Reciprocal, (root, full.clone()))
 }

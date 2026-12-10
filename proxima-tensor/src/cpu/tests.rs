@@ -18558,3 +18558,52 @@ fn cosh_matches_the_node_example_is_even_and_overflows_to_positive_infinity() {
         "an altered expectation must not match"
     );
 }
+
+#[test]
+fn asinh_matches_the_node_example_keeps_precision_for_negatives_and_near_zero() {
+    let infinity = 3.0e38 * 4.0;
+    let values = [
+        -1.0,
+        0.0,
+        1.0,
+        1.0e-6,
+        -1.0e-6,
+        -1.0e4,
+        infinity,
+        -infinity,
+        infinity * 0.0,
+    ];
+    let found = evaluate_unary_body!(ScalarOp::Asinh, values);
+    let expected = [-0.881_373_6, 0.0, 0.881_373_6];
+    assert_eq!(found.len(), 9, "one result per input");
+    for (position, want) in expected.iter().enumerate() {
+        assert!(
+            (found[position] - want).abs() < 1e-6,
+            "asinh at {position}: {} vs {want}",
+            found[position]
+        );
+    }
+    assert!(
+        (found[3] - 1.0e-6).abs() <= 1.0e-6 * 1e-6,
+        "asinh near zero keeps its relative precision: {}",
+        found[3]
+    );
+    assert!(
+        (found[4] + 1.0e-6).abs() <= 1.0e-6 * 1e-6,
+        "asinh is odd near zero: {}",
+        found[4]
+    );
+    assert!(
+        (found[5] + 9.903_488).abs() < 1e-4,
+        "asinh keeps negative inputs finite: {}",
+        found[5]
+    );
+    assert_eq!(found[6], infinity, "asinh of positive infinity");
+    assert_eq!(found[7], -infinity, "asinh of negative infinity");
+    assert!(found[8].is_nan(), "NaN passes through");
+    let altered = expected.map(|value| value + 0.1);
+    assert!(
+        (found[0] - altered[0]).abs() > 1e-3,
+        "an altered expectation must not match"
+    );
+}

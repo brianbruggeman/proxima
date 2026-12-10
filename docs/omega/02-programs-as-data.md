@@ -52,7 +52,7 @@ Every node also accepts an optional `name`. That name is identity: the backend b
 
 - `input` (`:130`) declares a leaf the caller supplies: `dtype` and `shape`. Its `name` is the key the backend binds it under, and it is the only node kind that may be a bind target (`program_spec.rs:262`).
 - `elementwise` (`:137`) computes an n-ary scalar map: `body` is a `ScalarOp` such as `add` or `multiply`, `inputs` lists the operands by id, and `maps` gives one addressing rule per operand.
-- `reduce` (`:146`) is a matmul and every other contraction: multiply, then sum over an axis. `body` is the scalar fold (`add`, `maximum`), `init` is the fold's identity (`ReduceInit`, `op.rs:188`), and `input` is the operand. `in_map` and `out_map` relate the operand's axes to the output's; `keep` says whether the reduced axis survives as a size-1 axis (`Keep`, `op.rs:210`).
+- `reduce` (`:146`) is a matmul and every other contraction: multiply, then sum over an axis. `body` is the scalar fold (`add`, `maximum`), `init` is the fold's identity (`ReduceInit`, `op.rs:190`), and `input` is the operand. `in_map` and `out_map` relate the operand's axes to the output's; `keep` says whether the reduced axis survives as a size-1 axis (`Keep`, `op.rs:212`).
 - `iota` (`program_spec.rs:162`) is a leaf of `0, 1, 2, ...` up to `extent`; **`constant`** (`:171`) is a leaf of one repeated `value`, with `shape = []` meaning a rank-0 scalar that broadcasts into any consumer. These two are why a plan can run with no data at all, as page 00's did.
 
 ## 4. The map grammar

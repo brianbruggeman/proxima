@@ -70,6 +70,7 @@ mlProgram {
       operations { type: "atan" inputs { key: "x" value { arguments { name: "a" } } } outputs { name: "v_atan" type { tensorType { dataType: FLOAT32 rank: 2 dimensions { constant { size: 2 } } dimensions { constant { size: 4 } } } } } }
       operations { type: "sinh" inputs { key: "x" value { arguments { name: "a" } } } outputs { name: "v_sinh" type { tensorType { dataType: FLOAT32 rank: 2 dimensions { constant { size: 2 } } dimensions { constant { size: 4 } } } } } }
       operations { type: "cosh" inputs { key: "x" value { arguments { name: "a" } } } outputs { name: "v_cosh" type { tensorType { dataType: FLOAT32 rank: 2 dimensions { constant { size: 2 } } dimensions { constant { size: 4 } } } } } }
+      operations { type: "asinh" inputs { key: "x" value { arguments { name: "a" } } } outputs { name: "v_asinh" type { tensorType { dataType: FLOAT32 rank: 2 dimensions { constant { size: 2 } } dimensions { constant { size: 4 } } } } } }
     } }
   } }
 }
