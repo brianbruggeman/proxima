@@ -1914,7 +1914,7 @@ fn contract_operand(
 
 /// A merged value copied into a node at its logical shape: each run of real
 /// axes scatters into one axis at its row-major flat position, the write-side
-/// twin of the gather [`materialize_reshape_split`] reads with. An affine read
+/// twin of the gather [`movement::reshape_axis_runs`] reads with. An affine read
 /// cannot merge axes (no div/mod), so the merge writes instead.
 fn materialize_merged(
     program: &mut Vec<Op>,
@@ -1977,7 +1977,11 @@ fn merge_run(
     run: usize,
 ) -> Result<NodeId, LowerError> {
     let dtype = dtype_or_error(program, source, node)?;
-    let out_map = merge_out_map(program, shape, position, run);
+    let extent: u64 = shape[position..position + run].iter().product();
+    let mut merged = shape.to_vec();
+    merged.splice(position..position + run, [extent]);
+    let site = (node, shape, merged.as_slice());
+    let out_map = merge_out_map(program, site, (position, run))?;
     let reduce = scatter_sum(dtype, source, shape.len(), out_map);
     Ok(append(program, Op::Reduce(reduce)))
 }
@@ -1995,9 +1999,14 @@ fn scatter_sum(dtype: DType, source: NodeId, rank: usize, out_map: IndexMap) -> 
     }
 }
 
-fn merge_out_map(program: &mut Vec<Op>, shape: &[u64], position: usize, run: usize) -> IndexMap {
+fn merge_out_map(
+    program: &mut Vec<Op>,
+    site: ReshapeSite<'_>,
+    (position, run): (usize, usize),
+) -> Result<IndexMap, LowerError> {
+    let shape = site.1;
     let extents = &shape[position..position + run];
-    let indices = flat_index_tensor(program, extents);
+    let indices = flat_index_tensor(program, site, extents)?;
     let rank = shape.len() as u16;
     let run_axes = (position..position + run).map(|axis| single_term_axis(axis as u16));
     let index_map = IndexPattern {
@@ -2006,7 +2015,14 @@ fn merge_out_map(program: &mut Vec<Op>, shape: &[u64], position: usize, run: usi
     };
     let kept = merge_kept_axes(shape.len(), position, run);
     let extent = extents.iter().product::<u64>() as u32;
-    IndexMap::scatter(indices, index_map, rank, &kept, position as u16, extent)
+    Ok(IndexMap::scatter(
+        indices,
+        index_map,
+        rank,
+        &kept,
+        position as u16,
+        extent,
+    ))
 }
 
 fn merge_kept_axes(rank: usize, position: usize, run: usize) -> Vec<(u16, AxisIndex)> {
@@ -2586,82 +2602,16 @@ fn owned_axis_indices(iter_axes: &[u16]) -> Vec<AxisIndex> {
         .collect()
 }
 
-/// [`lower_reshape`]'s materializing SPLIT path: `input`'s trailing real
-/// axis, and only its trailing real axis, expands into `out_shape`'s own
-/// trailing run (BERT's own `[batch, seq, hidden] -> [batch, seq, heads,
-/// head_dim]` multi-head split). `unify_iteration_space`
-/// (`proxima-tensor/src/shape.rs`) resolves each NEW axis's extent only
-/// from a *pure* single-term projection somewhere in the expression -- a
-/// single real (narrower) operand genuinely cannot supply that separately
-/// for two or more brand-new axes at once (unlike [`lower_gemm`]'s
-/// flatten-widening, which always has a *second*, unflattened operand to
-/// supply `owned_axis_indices` for exactly this). So this builds the split
-/// exactly [`slice_axis_range`] builds a static slice: a small
-/// [`Op::Iota`] per new axis (a real leaf whose OWN declared shape *is*
-/// that axis's extent, satisfying `unify_iteration_space` on its own),
-/// combined via `position * stride` sums into one flat-index tensor shaped
-/// `tail` (BERT's `head * head_dim + dim`), then one
-/// [`IndexMap::Computed`] gather reads `input.node`'s single real trailing
-/// axis through that computed index -- the same primitive
-/// [`slice_axis_range`] already uses, generalized from a 1-D index to an
-/// N-D one.
-fn materialize_reshape_split(
-    program: &mut Vec<Op>,
-    input: &Value,
-    out_shape: &[u64],
-) -> Option<Value> {
-    let real_rank = input.shape.len();
-    if real_rank == 0 || out_shape.len() <= real_rank {
-        return None;
-    }
-    let prefix = real_rank - 1;
-    if input.shape[..prefix] != out_shape[..prefix] {
-        return None;
-    }
-    let tail = &out_shape[prefix..];
-    if tail.iter().product::<u64>() != input.shape[prefix] {
-        return None;
-    }
-    if tail.len() < 2 {
-        return None;
-    }
-    let combined = flat_index_tensor(program, tail);
-
-    let out_rank = out_shape.len() as u16;
-    let sub_iter_axes: Vec<u16> = (prefix as u16..out_rank).collect();
-    let index_map = IndexPattern {
-        iter_rank: out_rank,
-        axes: sub_iter_axes
-            .iter()
-            .map(|&axis| single_term_axis(axis))
-            .collect(),
-    };
-    let base = concat_base_pattern(out_rank, real_rank, prefix);
-    let gathered_map = IndexMap::Computed {
-        indices: combined,
-        index_map,
-        base,
-        gathered_dim: prefix as u16,
-    };
-    let id = build_elementwise(
-        program,
-        ScalarOp::Identity,
-        alloc::vec![(input.node, gathered_map)],
-    );
-    Some(Value {
-        node: id,
-        shape: out_shape.to_vec(),
-        view: None,
-        flatten_source: None,
-    })
-}
-
 /// The row-major flat position of every cell of a tensor shaped `tail`, as an
 /// `Int32` node a gather reads or a scatter writes through.
-fn flat_index_tensor(program: &mut Vec<Op>, tail: &[u64]) -> NodeId {
-    let positions: Vec<NodeId> = (0..tail.len())
-        .map(|sub_index| scaled_position(program, tail, sub_index))
-        .collect();
+fn flat_index_tensor(
+    program: &mut Vec<Op>,
+    site: ReshapeSite<'_>,
+    tail: &[u64],
+) -> Result<NodeId, LowerError> {
+    let positions = (0..tail.len())
+        .map(|sub_index| scaled_position(program, site, tail, sub_index))
+        .collect::<Result<Vec<NodeId>, LowerError>>()?;
     let combined = positions[1..]
         .iter()
         .enumerate()
@@ -2669,17 +2619,22 @@ fn flat_index_tensor(program: &mut Vec<Op>, tail: &[u64]) -> NodeId {
             widen_sum(program, sum, index as u16 + 1, next)
         });
     let read = IndexMap::Affine(identity_pattern(tail.len()));
-    build_elementwise_dtype(
+    Ok(build_elementwise_dtype(
         program,
         DType::INT32,
         ScalarOp::Identity,
         alloc::vec![(combined, read)],
-    )
+    ))
 }
 
 /// Axis `sub_index` of `tail` as its own rank-1 iota times the row-major
 /// stride to its right.
-fn scaled_position(program: &mut Vec<Op>, tail: &[u64], sub_index: usize) -> NodeId {
+fn scaled_position(
+    program: &mut Vec<Op>,
+    site: ReshapeSite<'_>,
+    tail: &[u64],
+    sub_index: usize,
+) -> Result<NodeId, LowerError> {
     let extent = Extent::Static(tail[sub_index] as u32);
     let position = append(
         program,
@@ -2689,15 +2644,65 @@ fn scaled_position(program: &mut Vec<Op>, tail: &[u64], sub_index: usize) -> Nod
         },
     );
     let stride: u64 = tail[sub_index + 1..].iter().product();
+    require_exact_positions(program, site, position, stride * tail[sub_index])?;
     if stride == 1 {
-        return position;
+        return Ok(position);
     }
     let stride_const = constant_scalar(program, stride as f32);
     let operands = alloc::vec![
         (position, IndexMap::Affine(identity_pattern(1))),
         (stride_const, IndexMap::Affine(scalar_broadcast_pattern(1)))
     ];
-    build_elementwise(program, ScalarOp::Multiply, operands)
+    Ok(build_elementwise(program, ScalarOp::Multiply, operands))
+}
+
+/// The node, input shape and output shape of the reshape whose gather indices are being built.
+type ReshapeSite<'a> = (&'a NodeProto<'a>, &'a [u64], &'a [u64]);
+
+/// Refuses a run of `positions` flat cells when the element type of the iota `position` cannot
+/// hold every integer that large exactly (the significand and its implicit bit): past it,
+/// positions round and a gather would silently read the wrong cell.
+fn require_exact_positions(
+    program: &[Op],
+    (node, input, output): ReshapeSite<'_>,
+    position: NodeId,
+    positions: u64,
+) -> Result<(), LowerError> {
+    let dtype = dtype_or_error(program, position, node)?;
+    let Some(limit) = exact_integer_limit(dtype) else {
+        return Err(extra::reject(
+            node,
+            format!(
+                "reshape from {input:?} to {output:?} needs exact flat positions, but its index element type {dtype:?} has no exact-integer range"
+            ),
+        ));
+    };
+    if positions <= limit {
+        return Ok(());
+    }
+    Err(extra::reject(
+        node,
+        format!(
+            "reshape from {input:?} to {output:?} has a run of {positions} flat positions, above the {limit} its index element type holds exactly"
+        ),
+    ))
+}
+
+/// How many consecutive integers from zero `dtype` holds exactly: a float's significand and its
+/// implicit bit, an integer layout's magnitude bits. `None` for an element type with no scalar
+/// layout (block, level); a width whose count overflows `u64` saturates.
+fn exact_integer_limit(dtype: DType) -> Option<u64> {
+    let Some(NumericFormat::Scalar(layout)) = dtype.format() else {
+        return None;
+    };
+    let bits = if layout.is_float() {
+        u32::from(layout.mantissa_bits) + 1
+    } else if layout.is_integer() {
+        u32::from(layout.mantissa_bits)
+    } else {
+        return None;
+    };
+    Some(2u64.checked_pow(bits).unwrap_or(u64::MAX))
 }
 
 /// `sum` (already `rank` axes wide) plus the rank-1 `next` along a new
@@ -5153,12 +5158,8 @@ fn reshape_split_or_merged(
     input: &Value,
     out_shape: Vec<u64>,
 ) -> Result<Value, LowerError> {
-    if let Some(split) = materialize_reshape_split(program, input, &out_shape) {
-        return Ok(split);
-    }
     let Some(flatten_source) = reshape_merge_boundary(&input.shape, &out_shape) else {
-        let reason = "Reshape lowering supports a trailing real-axis split (materialized) or a single trailing real-axis merge (deferred to MatMul/Gemm) when the input carries no existing view";
-        return Err(extra::reject(node, reason.to_string()));
+        return movement::reshape_axis_runs(program, node, input, &out_shape);
     };
     Ok(Value {
         node: input.node,
@@ -9528,7 +9529,7 @@ mod tests {
     /// `Reshape` splitting `[24]` into `[2, 3, 4]`: the reverse direction of
     /// [`reshape_merges_a_trailing_axis_run_without_appending_an_op`].
     /// Unlike a merge, a split DOES append real `Op`s
-    /// ([`materialize_reshape_split`]'s own doc: `unify_iteration_space`
+    /// ([`movement::reshape_axis_runs`]'s own doc: `unify_iteration_space`
     /// cannot resolve two brand-new axes' extents from one narrower real
     /// operand without them, so this is a real
     /// [`IndexMap::Computed`] gather, not a bare alias) -- the assertion

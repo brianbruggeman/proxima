@@ -8,14 +8,16 @@ use alloc::collections::BTreeMap;
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
+use core::ops::Range;
 
 use super::extra::{normalized_axis, reject};
 use super::{
-    FoldState, LowerError, Value, as_index, attr_int, attr_ints, attr_str, bind_output,
-    build_elementwise, build_elementwise_dtype, computed_read, constant_scalar,
-    constant_scalar_value, dtype_or_error, gather_along, gather_index_operand, identity_pattern,
-    lookup, lookup_materialized, optional_input, pad_axis, resolve_constant_array,
-    scalar_broadcast_pattern, single_term_axis, slice_axis_range, wrap_negative_indices,
+    FoldState, LowerError, ReshapeSite, Value, as_index, attr_int, attr_ints, attr_str,
+    bind_output, build_elementwise, build_elementwise_dtype, computed_read, constant_scalar,
+    constant_scalar_value, dtype_or_error, flat_index_tensor, gather_along, gather_index_operand,
+    identity_pattern, lookup, lookup_materialized, optional_input, pad_axis,
+    resolve_constant_array, scalar_broadcast_pattern, scaled_position, single_term_axis,
+    slice_axis_range, wrap_negative_indices,
 };
 use crate::messages::NodeProto;
 use proxima_numeric::DType;
@@ -826,4 +828,208 @@ pub(super) fn lower_gathernd(
     shape.extend_from_slice(&data.shape[batch + width..]);
     bind_output(values, node, 0, current, shape);
     Ok(())
+}
+
+/// One group of input axes that becomes one group of output axes: a kept axis
+/// (1 to 1), a merge (k to 1) or a split (1 to k). Positions index the shape
+/// as it stands when the run is applied, because earlier runs are already in
+/// output form and later runs still in input form.
+struct AxisRun {
+    input: Range<usize>,
+    output: Range<usize>,
+}
+
+// the run starting at the two cursors ends where the running products of both sides meet
+fn axis_run_end(
+    input: &[u64],
+    output: &[u64],
+    (start_input, start_output): (usize, usize),
+) -> Option<(usize, usize)> {
+    let (mut end_input, mut end_output) = (start_input + 1, start_output + 1);
+    let (mut size_input, mut size_output) = (input[start_input], output[start_output]);
+    while size_input != size_output {
+        if size_input < size_output {
+            size_input *= input.get(end_input)?;
+            end_input += 1;
+        } else {
+            size_output *= output.get(end_output)?;
+            end_output += 1;
+        }
+    }
+    Some((end_input, end_output))
+}
+
+fn partition_axis_runs(input: &[u64], output: &[u64]) -> Option<Vec<AxisRun>> {
+    let (mut runs, mut at_input, mut at_output) = (Vec::new(), 0, 0);
+    while at_input < input.len() && at_output < output.len() {
+        let (end_input, end_output) = axis_run_end(input, output, (at_input, at_output))?;
+        runs.push(AxisRun {
+            input: at_input..end_input,
+            output: at_output..end_output,
+        });
+        (at_input, at_output) = (end_input, end_output);
+    }
+    absorb_unit_tail(&mut runs, (&input[at_input..], &output[at_output..])).then_some(runs)
+}
+
+// axes left after one side ran out must all be extent 1; they join the last run
+fn absorb_unit_tail(runs: &mut [AxisRun], (input, output): (&[u64], &[u64])) -> bool {
+    let units = |dims: &[u64]| dims.iter().all(|&extent| extent == 1);
+    let (left_input, left_output) = (input.len(), output.len());
+    match runs.last_mut() {
+        Some(last) if units(input) && units(output) => {
+            last.input.end += left_input;
+            last.output.end += left_output;
+            true
+        }
+        _ => left_input + left_output == 0,
+    }
+}
+
+fn mixed_runs_refusal(node: &NodeProto<'_>, input: &[u64], output: &[u64]) -> LowerError {
+    reject(
+        node,
+        format!(
+            "Reshape from {input:?} to {output:?} has a run of axes that both merges and splits, or leaves a unit axis unmatched; only runs that merge several input axes into one or split one into several are supported"
+        ),
+    )
+}
+
+/// `Reshape` over any sequence of kept, merged and split axis runs, applied
+/// to the real (view-free) `input`. A merge run is a chain of
+/// [`IndexMap::Computed`] gathers ([`merge_axis_run`]); a split run is one
+/// ([`split_axis_run`]). Both read through [`computed_read`], so every backend
+/// lowers them like any other gather.
+pub(super) fn reshape_axis_runs(
+    program: &mut Vec<Op>,
+    node: &NodeProto<'_>,
+    input: &Value,
+    out_shape: &[u64],
+) -> Result<Value, LowerError> {
+    let refusal = || mixed_runs_refusal(node, &input.shape, out_shape);
+    let runs = partition_axis_runs(&input.shape, out_shape).ok_or_else(refusal)?;
+    let mixed = |run: &AxisRun| run.input.len() > 1 && run.output.len() > 1;
+    if runs.iter().any(mixed) {
+        return Err(refusal());
+    }
+    let start = Value::leaf(input.node, input.shape.clone());
+    let site = (node, input.shape.as_slice(), out_shape);
+    runs.iter().try_fold(start, |value, run| {
+        apply_axis_run(program, site, &value, run)
+    })
+}
+
+fn apply_axis_run(
+    program: &mut Vec<Op>,
+    site: ReshapeSite<'_>,
+    value: &Value,
+    run: &AxisRun,
+) -> Result<Value, LowerError> {
+    let (_, input, output) = site;
+    match (run.input.len(), run.output.len()) {
+        (_, 1) if run.input.len() > 1 => {
+            let extents = &input[run.input.clone()];
+            merge_axis_run(program, site, (value, run.output.start), extents)
+        }
+        (1, _) if run.output.len() > 1 => {
+            let tail = &output[run.output.clone()];
+            split_axis_run(program, site, (value, run.output.start), tail)
+        }
+        _ => Ok(value.clone()),
+    }
+}
+
+// `extents` merge into one axis at `axis`: gather the first extent over the merged position, then
+// drop each later extent by a gather read at the same merged position
+fn merge_axis_run(
+    program: &mut Vec<Op>,
+    site: ReshapeSite<'_>,
+    (value, axis): (&Value, usize),
+    extents: &[u64],
+) -> Result<Value, LowerError> {
+    let total: u64 = extents.iter().product();
+    let first = merge_stage_index(program, site, extents, 0)?;
+    let merged = gather_along(program, value, axis, first, total);
+    (1..extents.len()).try_fold(merged, |current, stage| {
+        let index = merge_stage_index(program, site, extents, stage)?;
+        Ok(gather_dropping_next_axis(program, &current, axis, index))
+    })
+}
+
+fn gather_dropping_next_axis(
+    program: &mut Vec<Op>,
+    value: &Value,
+    axis: usize,
+    index: NodeId,
+) -> Value {
+    let source = (value.shape.len(), axis + 1);
+    let id = computed_read(program, value.node, source, index, (&[axis as u16], 0));
+    let mut shape = value.shape.clone();
+    shape.remove(axis + 1);
+    Value::leaf(id, shape)
+}
+
+// digit `stage` of merged position p over `extents`: floor(p / stride) - extent * floor(p / (stride * extent))
+fn merge_stage_index(
+    program: &mut Vec<Op>,
+    site: ReshapeSite<'_>,
+    extents: &[u64],
+    stage: usize,
+) -> Result<NodeId, LowerError> {
+    let total: u64 = extents.iter().product();
+    let stride: u64 = extents[stage + 1..].iter().product();
+    let position = scaled_position(program, site, &[total], 0)?;
+    let quotient = floor_quotient(program, position, stride);
+    let digit = if stage == 0 {
+        quotient
+    } else {
+        let carry = floor_quotient(program, position, stride * extents[stage]);
+        let scaled = scalar_with_constant(program, ScalarOp::Multiply, carry, extents[stage]);
+        let operands = alloc::vec![
+            (quotient, IndexMap::Affine(identity_pattern(1))),
+            (scaled, IndexMap::Affine(identity_pattern(1)))
+        ];
+        build_elementwise(program, ScalarOp::Subtract, operands)
+    };
+    Ok(as_index(program, digit, 1))
+}
+
+fn floor_quotient(program: &mut Vec<Op>, position: NodeId, divisor: u64) -> NodeId {
+    if divisor == 1 {
+        return position;
+    }
+    let quotient = scalar_with_constant(program, ScalarOp::Divide, position, divisor);
+    let read = IndexMap::Affine(identity_pattern(1));
+    build_elementwise(program, ScalarOp::Floor, alloc::vec![(quotient, read)])
+}
+
+fn scalar_with_constant(
+    program: &mut Vec<Op>,
+    body: ScalarOp,
+    operand: NodeId,
+    constant: u64,
+) -> NodeId {
+    let constant_node = constant_scalar(program, constant as ConstantLiteral);
+    let operands = alloc::vec![
+        (operand, IndexMap::Affine(identity_pattern(1))),
+        (constant_node, IndexMap::Affine(scalar_broadcast_pattern(1)))
+    ];
+    build_elementwise(program, body, operands)
+}
+
+// the axis at `axis` splits into `tail`: one gather reads it through the row-major flat position of
+// every cell of `tail`, widening the axis into `tail.len()` output axes
+fn split_axis_run(
+    program: &mut Vec<Op>,
+    site: ReshapeSite<'_>,
+    (value, axis): (&Value, usize),
+    tail: &[u64],
+) -> Result<Value, LowerError> {
+    let index = flat_index_tensor(program, site, tail)?;
+    let over: Vec<u16> = (axis as u16..(axis + tail.len()) as u16).collect();
+    let source = (value.shape.len(), axis);
+    let id = computed_read(program, value.node, source, index, (&over, tail.len()));
+    let mut shape = value.shape.clone();
+    shape.splice(axis..=axis, tail.iter().copied());
+    Ok(Value::leaf(id, shape))
 }
