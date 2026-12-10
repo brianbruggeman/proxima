@@ -2991,3 +2991,14 @@ fn onnx_lower_extra_cos_node_example() {
         [0.540_302_3, 1.0, 0.540_302_3]
     );
 }
+
+// node test test_tan_example: x = [-1, 0, 1] -> [-1.5574077, 0, 1.5574077]
+#[test]
+fn onnx_lower_extra_tan_node_example() {
+    assert_activation_on!(
+        "Tan",
+        Vec::new(),
+        [-1.0, 0.0, 1.0],
+        [-1.557_407_7, 0.0, 1.557_407_7]
+    );
+}
