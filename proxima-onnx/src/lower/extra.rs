@@ -123,7 +123,11 @@ fn pointwise_constant_over(
     build_elementwise(program, body, operands)
 }
 
-fn normalized_axis(node: &NodeProto<'_>, axis: i64, rank: usize) -> Result<usize, LowerError> {
+pub(super) fn normalized_axis(
+    node: &NodeProto<'_>,
+    axis: i64,
+    rank: usize,
+) -> Result<usize, LowerError> {
     let resolved = if axis < 0 { axis + rank as i64 } else { axis };
     usize::try_from(resolved)
         .ok()

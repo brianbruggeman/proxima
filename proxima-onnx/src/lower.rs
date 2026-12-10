@@ -59,6 +59,7 @@ use crate::messages::{
 };
 
 mod extra;
+mod movement;
 
 /// Everything that can go wrong lowering a parsed ONNX graph into a
 /// [`proxima_tensor::Op`] program. Distinct from
@@ -784,6 +785,7 @@ pub const SUPPORTED_OPS: &[&str] = &[
     "IsNaN",
     "IsInf",
     "Sign",
+    "Split",
 ];
 
 fn lower_node(
@@ -896,6 +898,7 @@ fn lower_node(
         "IsNaN" => extra::lower_isnan(program, values, node),
         "IsInf" => extra::lower_isinf(program, values, node),
         "Sign" => extra::lower_sign(program, values, node),
+        "Split" => movement::lower_split(program, values, fold, node),
         other => Err(LowerError::UnsupportedOp {
             name: node.name.to_string(),
             op_type: other.to_string(),
