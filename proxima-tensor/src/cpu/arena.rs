@@ -278,29 +278,36 @@ pub(super) fn finish(
     shapes: &shape::Shapes,
     effective_outputs: &[NodeId],
     mut buffers: Vec<Option<Cow<'_, [f32]>>>,
+    exact: Vec<Option<TypedBuffer>>,
     root: NodeId,
     peak_live_buffers: usize,
-) -> Evaluated {
-    let results = effective_outputs
-        .iter()
-        .enumerate()
-        .map(|(position, node)| {
-            let shape = shapes.of(*node).to_vec();
-            let repeats_later = effective_outputs[position + 1..].contains(node);
-            let data = match buffers[node.0 as usize].take() {
-                Some(buffer) => {
-                    if repeats_later {
-                        buffers[node.0 as usize] = Some(buffer.clone());
-                    }
-                    buffer.into_owned()
+) -> Result<Evaluated, TensorError> {
+    let mut results = Vec::with_capacity(effective_outputs.len());
+    for (position, node) in effective_outputs.iter().enumerate() {
+        let shape = shapes.of(*node).to_vec();
+        let repeats_later = effective_outputs[position + 1..].contains(node);
+        let data = match (
+            exact[node.0 as usize].clone(),
+            buffers[node.0 as usize].take(),
+        ) {
+            (Some(held), _) => held,
+            (None, Some(buffer)) => {
+                if repeats_later {
+                    buffers[node.0 as usize] = Some(buffer.clone());
                 }
-                None => Vec::new(),
-            };
-            (*node, shape, data)
-        })
-        .collect();
+                Element::wrap(buffer.into_owned())
+            }
+            (None, None) => return Err(TensorError::SlotMissing { node: *node }),
+        };
+        results.push((*node, shape, data));
+    }
 
-    Evaluated::from_parts(root, results, Some(peak_live_buffers))
+    Ok(Evaluated::from_typed_parts(
+        root,
+        results,
+        Some(peak_live_buffers),
+        BTreeSet::new(),
+    ))
 }
 
 pub use crate::gdn::{GdnPrefillScan, GdnPrefillShape, run_gdn_prefill_scan};
@@ -579,6 +586,9 @@ pub struct StaticArena {
     pub(super) root: NodeId,
     pub(super) input_names: Vec<(NodeId, String)>,
     pub(super) buffers: Vec<Option<Vec<f32>>>,
+    /// The exact sibling of `buffers`, indexed by node: a node held here is in
+    /// no word slot.
+    pub(super) exact: Vec<Option<TypedBuffer>>,
     /// Every [`input_names`] node [`build_static_arena_with_constants`]'s own
     /// `constant_inputs` loop already bound with real data before this arena
     /// was handed back — `bind_named_inputs_into_arena`'s own `require_all`
@@ -998,6 +1008,7 @@ pub(super) fn build_static_arena_with_packed(
         effective_outputs,
         root,
         input_names,
+        exact: vec![None; buffers.len()],
         buffers,
         constant_bound,
         dead,
@@ -1181,24 +1192,28 @@ pub fn evaluate_named_with_arena(
     bind_named_inputs_into_arena(arena, named, true)?;
     run_resolved_nodes_in_arena(arena, &BTreeMap::new())?;
 
-    let results = arena
+    let results = arena_results(arena)?;
+
+    Ok(Evaluated::from_typed_parts(
+        arena.root,
+        results,
+        Some(arena.peak_live_buffers),
+        BTreeSet::new(),
+    ))
+}
+
+/// Every requested output as an exact buffer: the exact table first, then the
+/// word table; a node in neither is `SlotMissing`.
+fn arena_results(arena: &StaticArena) -> Result<Vec<(NodeId, Vec<u64>, TypedBuffer)>, TensorError> {
+    arena
         .effective_outputs
         .iter()
         .map(|node| {
             let shape = arena.shapes.of(*node).to_vec();
-            let data = arena.buffers[node.0 as usize]
-                .as_deref()
-                .unwrap_or(&[])
-                .to_vec();
-            (*node, shape, data)
+            let data = slot_typed(&arena.buffers, &arena.exact, *node)?;
+            Ok((*node, shape, data))
         })
-        .collect();
-
-    Ok(Evaluated::from_parts(
-        arena.root,
-        results,
-        Some(arena.peak_live_buffers),
-    ))
+        .collect()
 }
 
 /// Reinterprets `slice` as raw bytes, no copy -- `f32` has no padding and
@@ -1557,14 +1572,18 @@ pub(super) fn run_resolved_nodes_in_arena(
                     continue;
                 };
                 let consumer_node = arena.resolved[consumer_index].node;
+                check_word_operands(
+                    &arena.resolved[consumer_index],
+                    epilogue_read_slots(kind, epilogue_slots),
+                    &arena.buffers,
+                    &arena.exact,
+                )?;
                 let mut output = output_buffer(
                     &mut arena.buffers[consumer_node.0 as usize],
                     &mut arena.free_buffers,
                     arena.resolved[consumer_index].output_len(),
                 );
-                let reduce_values = arena.buffers[reduce_node.0 as usize]
-                    .as_deref()
-                    .unwrap_or(&[]);
+                let reduce_values = slot_words(&arena.buffers, &arena.exact, reduce_node)?;
                 let fuse_started = std::time::Instant::now();
                 apply_epilogue_fused_monomorphic(
                     EpilogueFuseKernel {
@@ -1594,6 +1613,18 @@ pub(super) fn run_resolved_nodes_in_arena(
                     continue;
                 };
                 let tail_node = arena.resolved[cluster.tail_index].node;
+                slot_words(&arena.buffers, &arena.exact, cluster.x_node)?;
+                check_word_operands(
+                    &arena.resolved[cluster.tail_index],
+                    [
+                        cluster.tail_reciprocal_n_slot,
+                        cluster.tail_epsilon_slot,
+                        cluster.tail_gamma_slot,
+                        cluster.tail_beta_slot,
+                    ],
+                    &arena.buffers,
+                    &arena.exact,
+                )?;
                 let mut output = output_buffer(
                     &mut arena.buffers[tail_node.0 as usize],
                     &mut arena.free_buffers,
@@ -1938,20 +1969,13 @@ where
         .and_then(|()| run_resolved_nodes_in_arena(arena, &packed));
     match run {
         Ok(()) => {
-            let results = arena
-                .effective_outputs
-                .iter()
-                .map(|node| {
-                    let shape = arena.shapes.of(*node).to_vec();
-                    let data = arena.buffers[node.0 as usize]
-                        .as_deref()
-                        .unwrap_or(&[])
-                        .to_vec();
-                    (*node, shape, data)
-                })
-                .collect();
-            let evaluated =
-                Evaluated::from_parts(arena.root, results, Some(arena.peak_live_buffers));
+            let results = arena_results(arena)?;
+            let evaluated = Evaluated::from_typed_parts(
+                arena.root,
+                results,
+                Some(arena.peak_live_buffers),
+                BTreeSet::new(),
+            );
             checkin_arena(entry);
             Ok(evaluated)
         }

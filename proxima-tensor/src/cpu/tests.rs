@@ -4354,6 +4354,86 @@ fn dead_node_program() -> (Vec<Op>, NodeId, NodeId) {
     (program, dead, live)
 }
 
+/// An arena over [`dead_node_program`] with the live add's two inputs
+/// evaluated once, so every word slot is populated; returns it with the live
+/// output and the add's two operand nodes (`a`, `b`).
+fn evaluated_slot_arena() -> (StaticArena, NodeId, NodeId, NodeId) {
+    let (program, _dead, live) = dead_node_program();
+    let mut arena = build_static_arena(&program, &[], &[live]).expect("program builds an arena");
+    let a = [1.0, 2.0, 3.0, 4.0];
+    let b = [10.0, 20.0, 30.0, 40.0];
+    evaluate_named_with_arena(&mut arena, &[("a", &a), ("b", &b)]).expect("arena evaluates");
+    (arena, live, NodeId(0), NodeId(1))
+}
+
+#[test]
+fn a_node_in_neither_slot_table_reads_as_slot_missing() {
+    let (mut arena, live, _, _) = evaluated_slot_arena();
+    arena.buffers[live.0 as usize] = None;
+
+    let error = slot_typed(&arena.buffers, &arena.exact, live)
+        .expect_err("a node held by neither table has no slot to read");
+
+    assert_eq!(error, TensorError::SlotMissing { node: live });
+}
+
+#[test]
+fn an_epilogue_read_of_an_exact_slot_is_a_format_mismatch() {
+    let (mut arena, live, operand, _) = evaluated_slot_arena();
+    arena.buffers[operand.0 as usize] = None;
+    arena.exact[operand.0 as usize] = Some(TypedBuffer::Int64(vec![7, 8, 9, 10]));
+    let consumer = arena
+        .resolved
+        .iter()
+        .find(|op| op.node == live)
+        .expect("the live add is bound");
+
+    let error = check_word_operands(
+        consumer,
+        0..consumer.operands().len(),
+        &arena.buffers,
+        &arena.exact,
+    )
+    .expect_err("a word reader cannot take an exact slot");
+
+    assert!(
+        matches!(error, TensorError::FormatMismatch { node, .. } if node == operand),
+        "an exact operand is a format mismatch naming it, got {error:?}"
+    );
+}
+
+#[test]
+fn an_int64_node_keeps_two_to_the_forty_plus_one_in_the_exact_table() {
+    let (mut arena, _, operand, _) = evaluated_slot_arena();
+    arena.buffers[operand.0 as usize] = None;
+    arena.exact[operand.0 as usize] = Some(TypedBuffer::Int64(vec![(1 << 40) + 1]));
+
+    let read = slot_typed(&arena.buffers, &arena.exact, operand).expect("the exact slot reads");
+
+    assert_eq!(read, TypedBuffer::Int64(vec![1_099_511_627_777]));
+}
+
+#[test]
+fn a_fused_kernel_operand_in_neither_table_is_slot_missing_before_the_kernel_runs() {
+    let (mut arena, live, _, other) = evaluated_slot_arena();
+    arena.buffers[other.0 as usize] = None;
+    let consumer = arena
+        .resolved
+        .iter()
+        .find(|op| op.node == live)
+        .expect("the live add is bound");
+
+    let error = check_word_operands(
+        consumer,
+        0..consumer.operands().len(),
+        &arena.buffers,
+        &arena.exact,
+    )
+    .expect_err("an operand in neither table must not reach a kernel as an empty slice");
+
+    assert_eq!(error, TensorError::SlotMissing { node: other });
+}
+
 /// `dead` (zero consumers, not requested) never reaches `resolved` at
 /// all -- [`bind::bind_plain_with_fusion`]'s reachability pass (ROW 541,
 /// `docs/discipline.md`) skips it at bind time, before this arena's own

@@ -3,6 +3,7 @@ use super::*;
 use crate::live;
 use proxima_numeric::float_layout::FloatLayout;
 use proxima_numeric::float_layout_codec;
+use smallvec::SmallVec;
 
 /// The buffers a CPU evaluation reuses across calls: `.0` holds freed f32
 /// node outputs, `.1` the f64 ones of a norm's widened accumulation. A caller
@@ -620,6 +621,9 @@ pub struct StepOptions {
 /// The per-call half of an evaluation: this call's input buffers and its packed weights.
 pub(super) struct StepInputs<'call> {
     buffers: Vec<Option<Cow<'call, [f32]>>>,
+    /// The exact sibling of `buffers`, indexed by node: a node held here is in
+    /// no word slot.
+    exact: Vec<Option<TypedBuffer>>,
     quantized_weights: BTreeMap<NodeId, QuantizedBlock<'call>>,
 }
 
@@ -851,6 +855,7 @@ pub(super) fn bind_step_blocks<'call>(
     }
     Ok(StepInputs {
         buffers,
+        exact: vec![None; program.len()],
         quantized_weights,
     })
 }
@@ -1005,6 +1010,7 @@ pub(super) fn materialize_step_inputs(
     let StepInputs {
         buffers,
         quantized_weights,
+        ..
     } = inputs;
     materialize_quantized_weights_read_by_non_primary_operands(
         #[cfg(feature = "instrument")]
@@ -1043,6 +1049,7 @@ pub(super) fn run_prepared_step(
     let (executes, max_host_tensor_bytes) = mode;
     let StepInputs {
         mut buffers,
+        exact,
         quantized_weights,
     } = inputs;
     let StepPrepared {
@@ -1333,11 +1340,14 @@ pub(super) fn run_prepared_step(
                         | NodeId(109)
                 )
             {
-                let values = buffers[computed.node.0 as usize].as_deref().unwrap_or(&[]);
+                let values = slot_words(&buffers, &exact, computed.node)?;
                 eprintln!(
-                    "cpu_trace_compute node={:?} position={} len={} checksum={} operands={:?}",
+                    "cpu_trace_compute node={:?} position={} dtype={:?} len={} checksum={} operands={:?}",
                     computed.node,
                     position,
+                    exact[computed.node.0 as usize]
+                        .as_ref()
+                        .map(TypedBuffer::dtype),
                     values.len(),
                     values.iter().copied().sum::<f32>(),
                     computed
@@ -1390,7 +1400,13 @@ pub(super) fn run_prepared_step(
                     consumer,
                     &activation_layouts,
                 )?;
-                let reduce_values = buffers[reduce_node.0 as usize].as_deref().unwrap_or(&[]);
+                check_word_operands(
+                    consumer,
+                    epilogue_read_slots(kind, epilogue_slots),
+                    &buffers,
+                    &exact,
+                )?;
+                let reduce_values = slot_words(&buffers, &exact, *reduce_node)?;
                 let mut fused_output = take_or_allocate(free_buffers, consumer.output_len());
                 let fuse_started = std::time::Instant::now();
                 apply_epilogue_fused_monomorphic(
@@ -1430,6 +1446,18 @@ pub(super) fn run_prepared_step(
                 super::run_int8_activation_dot::refuse_quantized_activation_reader(
                     tail,
                     &activation_layouts,
+                )?;
+                slot_words(&buffers, &exact, cluster.x_node)?;
+                check_word_operands(
+                    tail,
+                    [
+                        cluster.tail_reciprocal_n_slot,
+                        cluster.tail_epsilon_slot,
+                        cluster.tail_gamma_slot,
+                        cluster.tail_beta_slot,
+                    ],
+                    &buffers,
+                    &exact,
                 )?;
                 let mut fused_output = take_or_allocate(free_buffers, tail.output_len());
                 let fuse_started = std::time::Instant::now();
@@ -1536,7 +1564,14 @@ pub(super) fn run_prepared_step(
     #[cfg(feature = "instrument")]
     let finish_started = instrument::read_ticks();
 
-    let result = finish(shapes, effective_outputs, buffers, root, peak_live_buffers);
+    let result = finish(
+        shapes,
+        effective_outputs,
+        buffers,
+        exact,
+        root,
+        peak_live_buffers,
+    )?;
     // real signal (peak live bytes, per-phase wall time) committed once per
     // call into the crate's own counter mechanism -- see
     // `instrument::record_evaluate_quantized_phase`'s own doc for why this
@@ -2210,13 +2245,15 @@ pub(super) fn evaluate_pooled(
         }
     }
 
-    Ok(finish(
+    let exact = vec![None; buffers.len()];
+    finish(
         &shapes,
         &effective_outputs,
         buffers,
+        exact,
         root,
         peak_live_buffers,
-    ))
+    )
 }
 
 /// Takes the buffer at `node`'s slot (leaving `None` behind, exactly as
@@ -2504,13 +2541,15 @@ pub fn evaluate_parallel(
 
     #[cfg(feature = "instrument")]
     let finish_start = instrument::read_ticks();
+    let exact = vec![None; buffers.len()];
     let evaluated = finish(
         &shapes,
         &effective_outputs,
         buffers,
+        exact,
         root,
         peak_live_buffers,
-    );
+    )?;
     #[cfg(feature = "instrument")]
     {
         counter!(
@@ -3311,6 +3350,96 @@ pub(super) fn buffer_of<T, B: Deref<Target = [T]>>(
             node,
             reason: "operand buffer missing at evaluation time",
         })
+}
+
+/// A node's words, read from the word table beside the exact table: a node
+/// held exact is `FormatMismatch` (a word reader cannot take it), a node in
+/// neither table is `SlotMissing`. The exact table is the sibling of the word
+/// table, indexed by node; a node lives in exactly one of the two.
+pub(super) fn slot_words<'a, T: Element, B: Deref<Target = [T]>>(
+    words: &'a [Option<B>],
+    exact: &[Option<TypedBuffer>],
+    node: NodeId,
+) -> Result<&'a [T], TensorError> {
+    if let Some(held) = exact.get(node.0 as usize).and_then(Option::as_ref) {
+        return Err(TensorError::FormatMismatch {
+            node,
+            expected: T::DTYPE,
+            found: held.dtype(),
+        });
+    }
+    words
+        .get(node.0 as usize)
+        .and_then(Option::as_deref)
+        .ok_or(TensorError::SlotMissing { node })
+}
+
+/// The fused epilogue kernels read their operands from the word table only;
+/// this is the caller guard that makes an exact operand `FormatMismatch` and an
+/// operand in neither table `SlotMissing`, before a kernel could read either
+/// as an empty slice.
+/// The consumer operand positions [`apply_epilogue_fused_monomorphic`] reads for
+/// `kind`, mirroring that kernel's `read(slot, ..)` calls arm by arm, so an
+/// operand the kernel never reads (a fused interior node) is never checked.
+pub(super) fn epilogue_read_slots(
+    kind: EpilogueKind,
+    slots: EpilogueSlots,
+) -> SmallVec<[usize; 8]> {
+    match (kind, slots) {
+        (EpilogueKind::Clip, EpilogueSlots::Clip { bias, zero }) => {
+            SmallVec::from_slice(&[bias, zero])
+        }
+        (EpilogueKind::Clip, _) => SmallVec::from_slice(&[1, 2]),
+        (EpilogueKind::ClipNorm, _) => (1..=7).collect(),
+        (EpilogueKind::Norm, _) => (1..=6).collect(),
+        (
+            EpilogueKind::LayerNorm,
+            EpilogueSlots::LayerNorm {
+                primary,
+                reciprocal_n,
+                epsilon,
+                gamma,
+                beta,
+            },
+        ) => [
+            Some(primary),
+            reciprocal_n,
+            Some(epsilon),
+            Some(gamma),
+            Some(beta),
+        ]
+        .into_iter()
+        .flatten()
+        .collect(),
+        (EpilogueKind::LayerNorm, _) => SmallVec::from_slice(&[0, 2, 3, 4, 5]),
+    }
+}
+
+/// `slots` names the operand positions the kernel reads: a cluster kernel
+/// never reads the interior nodes its fusion folded away, which have no slot.
+pub(super) fn check_word_operands<T: Element, B: Deref<Target = [T]>>(
+    op: &BoundOp,
+    slots: impl IntoIterator<Item = usize>,
+    words: &[Option<B>],
+    exact: &[Option<TypedBuffer>],
+) -> Result<(), TensorError> {
+    let operands = op.operands();
+    slots
+        .into_iter()
+        .try_for_each(|slot| slot_words(words, exact, operands[slot].0).map(|_| ()))
+}
+
+/// A node's value as an exact buffer: the exact table first, then the word
+/// table wrapped at its own element type; in neither is `SlotMissing`.
+pub(super) fn slot_typed<T: Element, B: Deref<Target = [T]>>(
+    words: &[Option<B>],
+    exact: &[Option<TypedBuffer>],
+    node: NodeId,
+) -> Result<TypedBuffer, TensorError> {
+    match exact.get(node.0 as usize).and_then(Option::as_ref) {
+        Some(held) => Ok(held.clone()),
+        None => slot_words(words, exact, node).map(|data| T::wrap(data.to_vec())),
+    }
 }
 
 pub(super) fn element_count(shape: &[u64]) -> usize {

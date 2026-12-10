@@ -13,7 +13,7 @@ Pinned incumbent: `libonnxruntime.1.20.1.dylib`, sha256 `530cdb5a0de774677d369a8
 | ops supported | the count is line 5 of `proxima-onnx/docs/op_coverage.md:5` and grows as ops land, so this page does not copy it; that list is generated from `lower_node`'s match arms and guarded by `tests/op_coverage_doc_drift.rs` (`op_coverage.md:3`); an op outside the list returns `LowerError::UnsupportedOp` | not checked here |
 | `no_std` | parser core is `no_std + alloc` and never performs IO, `proxima-onnx/src/lib.rs:12-17`; whether `lower` is `no_std` is not checked | not checked here |
 | new op policy | an op that cannot be composed is a recorded gap, never a new `Op` form, `proxima-onnx/src/lib.rs:8-11` | execution providers per backend; upstream docs, not verified here |
-| CPU kernels | NEON tiles, plus an Accelerate GEMM route that is default-off: `ACCELERATE_GEMM_ENABLED` starts `false` (`proxima-tensor/src/cpu/arena.rs:2911-2912`), switched by `set_accelerate_gemm_enabled` (`proxima-tensor/src/cpu/arena.rs:2921`) | MLAS; upstream docs, not verified here |
+| CPU kernels | NEON tiles, plus an Accelerate GEMM route that is default-off: `ACCELERATE_GEMM_ENABLED` starts `false` (`proxima-tensor/src/cpu/arena.rs:2935-2936`), switched by `set_accelerate_gemm_enabled` (`proxima-tensor/src/cpu/arena.rs:2945`) | MLAS; upstream docs, not verified here |
 | who is faster | Measured | Measured |
 
 ## Use it
@@ -90,7 +90,7 @@ Source: `engine` (`omega/examples/omega_hello_tensor.toml:1-2`), loaded by `Runt
 What proxima adds or lacks for this job:
 
 - Adds: moving from CPU to a GPU driver is a config edit (`omega/README.md:10`).
-- Lacks: a thread count for f32 graphs. The example config sets only `engine` and `gpu_driver`. The CPU evaluator's worker count is `matmul_worker_count` (`proxima-tensor/src/cpu/gemm_q8k.rs:126-143`). It reads `PROXIMA_MATMUL_WORKERS` and otherwise uses the performance-core count. An f32 graph evaluated with `evaluate_named_with_arena` never reaches it: that function hands an empty packed-weight map to `run_resolved_nodes_in_arena` (`proxima-tensor/src/cpu/arena.rs:1182`), and no matmul session is entered without packed (quantized) weights (`:1342-1345`). Without a session, the elementwise kernel returns to its one-thread path before it asks for a worker count: `run_elementwise_dispatch_planned` (`proxima-tensor/src/cpu/elementwise_matmul.rs:56-65`).
+- Lacks: a thread count for f32 graphs. The example config sets only `engine` and `gpu_driver`. The CPU evaluator's worker count is `matmul_worker_count` (`proxima-tensor/src/cpu/gemm_q8k.rs:126-143`). It reads `PROXIMA_MATMUL_WORKERS` and otherwise uses the performance-core count. An f32 graph evaluated with `evaluate_named_with_arena` never reaches it: that function hands an empty packed-weight map to `run_resolved_nodes_in_arena` (`proxima-tensor/src/cpu/arena.rs:1193`), and no matmul session is entered without packed (quantized) weights (`:1402-1405`). Without a session, the elementwise kernel returns to its one-thread path before it asks for a worker count: `run_elementwise_dispatch_planned` (`proxima-tensor/src/cpu/elementwise_matmul.rs:56-65`).
 
 Microbench: none in the tree yet. A bench must time one BGE-small sentence embed at a stated thread count through proxima's CPU evaluator and through onnxruntime with `SetIntraOpNumThreads` set to the same count, same sentence, f32. The onnxruntime side takes its count from `BGE_ORT_THREADS` (`tools/ort-arm/src/bin/bge_ort.rs:20`). The proxima side has no f32 thread count (see above), so a 1, 2, 4 and 8 thread sweep varies onnxruntime only, and proxima stays on one thread. Timed values: rerun pending, because the Mac sweep has not run yet.
 
@@ -170,4 +170,4 @@ Only arms, harness flags and installs that do not exist yet:
 |---|---|---|
 | lowering time | `lower_graph_pinned_cached` (`proxima-onnx/src/lower.rs:590`) amortizes the per-call re-decode that `lower_graph_pinned` alone would pay (`bge_eval.rs:12-14`) | graph optimized once at session creation; upstream docs, not verified here |
 | arena | one `StaticArena` per distinct pinned sentence length, with the graph's initializers as constants (`bge_eval.rs:6-8`) | upstream docs, not verified here |
-| Accelerate | default-off route, switched by `set_accelerate_gemm_enabled` (`proxima-tensor/src/cpu/arena.rs:2921`); the `bge_eval` arm runs with it off and on (`bge_eval.rs:52-56,246`) | not used |
+| Accelerate | default-off route, switched by `set_accelerate_gemm_enabled` (`proxima-tensor/src/cpu/arena.rs:2945`); the `bge_eval` arm runs with it off and on (`bge_eval.rs:52-56,246`) | not used |

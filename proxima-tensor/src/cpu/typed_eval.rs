@@ -1347,7 +1347,9 @@ where
                 let needs_widening = buffers_out[source.0 as usize].is_none()
                     && buffers_in[source.0 as usize].is_some();
                 if needs_widening {
-                    let narrow = buffers_in[source.0 as usize].as_deref().unwrap_or_default();
+                    let narrow = buffers_in[source.0 as usize]
+                        .as_deref()
+                        .ok_or(TensorError::SlotMissing { node: *source })?;
                     let mut widened: Vec<TAcc> = Vec::with_capacity(narrow.len());
                     for value in narrow {
                         widened.push(match block_on(converter.call(*value)) {

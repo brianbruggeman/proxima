@@ -1788,6 +1788,20 @@ impl<'buffers, B: Deref<Target = [f32]> + Sync + From<Vec<f32>>> Interpreter<'bu
             .map(<[f32]>::to_vec)
     }
 
+    /// The element count of a node's slot, whichever table holds it: the word
+    /// table here, or `exact` (the sibling table a caller owns beside it).
+    #[must_use]
+    pub fn slot_len(&self, exact: &[Option<TypedBuffer>], node: NodeId) -> Option<usize> {
+        exact[node.0 as usize]
+            .as_ref()
+            .map(TypedBuffer::len)
+            .or_else(|| {
+                self.buffers.borrow()[node.0 as usize]
+                    .as_deref()
+                    .map(|words| words.len())
+            })
+    }
+
     /// The actual fold: written once, against a borrowed `&[BoundOp]` rather
     /// than an owned `Vec`, so a caller driving one node at a time (like
     /// [`evaluate`]) can pass a one-element slice (`core::slice::from_ref`)
