@@ -60,6 +60,7 @@ use crate::messages::{
 use crate::sized::ONNX_ELEMENT_NAMES;
 
 mod extra;
+mod generate;
 mod movement;
 
 /// Everything that can go wrong lowering a parsed ONNX graph into a
@@ -599,6 +600,7 @@ const CONSTANT_SLOTS: &[(&str, &[usize])] = &[
     ("TopK", &[1]),
     ("Pow", &[1]),
     ("Dropout", &[1, 2]),
+    ("CumSum", &[1]),
 ];
 
 /// Whether `node` reads its input at `index` only as a lower-time constant,
@@ -794,6 +796,7 @@ pub const SUPPORTED_OPS: &[&str] = &[
     "GatherElements",
     "Pad",
     "DepthToSpace",
+    "CumSum",
 ];
 
 fn lower_node(
@@ -911,6 +914,13 @@ fn lower_node(
         "GatherElements" => movement::lower_gather_elements(program, values, node),
         "Pad" => movement::lower_pad(program, values, fold, node),
         "DepthToSpace" => movement::lower_depthtospace(program, values, fold, node),
+        "CumSum" => generate::lower_cumulative(
+            program,
+            values,
+            fold,
+            node,
+            (ScalarOp::Add, ReduceInit::Zero),
+        ),
         other => Err(LowerError::UnsupportedOp {
             name: node.name.to_string(),
             op_type: other.to_string(),
