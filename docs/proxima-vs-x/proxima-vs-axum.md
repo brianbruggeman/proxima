@@ -482,7 +482,14 @@ TLS is a decorator on the same chain. axum 0.8.9 has no TLS feature (`grep -n -i
 
 Source: `Listener::builder` (`examples/sugar_composition.rs:89-95`). Run: `cargo run --example sugar_composition --features "http1-native,tls,http3,kafka-listener,dns-listener"`, as the header of `sugar_composition` gives it (`sugar_composition`, `examples/sugar_composition.rs:21-22`). `TlsConfig::self_signed()` is for tests; `TlsConfig::pem(..)` and `TlsConfig::files(..)` load real certificates (`docs/tutorials/07-sugar-composition.md:114`). The `.tls(..)` method exists only with feature `tls` (`tls`, `src/listener/handle.rs:412-414`) and the feature is defined at `./Cargo.toml:630`.
 
-Microbench: none in the tree yet. A bench must time bind plus first accepted connection through `Listener::builder().bind(..).serve()` and through `tokio::net::TcpListener::bind` plus `axum::serve`; the loopback benches above start their servers outside the timed loop.
+Microbench:
+
+| arm (proxima / incumbent) | what both arms time | proxima | incumbent | ratio | date | machine | commit | runs |
+|---|---|---|---|---|---|---|---|---|
+| `axum_jobs/serve`: `proxima` (`tools/rekt/benches/bench_axum_jobs.rs:657`) / `axum` (`:665`) | per iteration, bind a fresh port, connect, and read one full response on a new connection; proxima binds with `App::build_listener(ListenerSpec::http(addr))`, axum with `tokio::net::TcpListener::bind` plus `axum::serve`; the window runs from the bind call to the last response byte, app, router and runtime construction outside it (`:11-16`) | rerun pending | rerun pending | rerun pending (lower is better) | rerun pending | rerun pending | rerun pending | rerun pending |
+| per-phase means printed after the group by `report_phases` (`tools/rekt/benches/bench_axum_jobs.rs:672-673`): bind, bind to connect, bind to response | the same iterations split into the three phases; "first accept" is the client-side connect, which completes in the kernel backlog before either server task runs accept (`:15-16`) | rerun pending | rerun pending | rerun pending (lower is better) | rerun pending | rerun pending | rerun pending | rerun pending |
+
+Run: `cargo bench -p proxima-rekt --bench bench_axum_jobs --features tokio-compare -- axum_jobs/serve`; the bench needs feature `tokio-compare` (`bench_axum_jobs`, `tools/rekt/Cargo.toml:84-86`). The bench binds through `App::build_listener`, the call `examples/crud/main.rs` makes, not through the `Listener::builder()` chain shown above. Before timing, both arms must return the same status and body bytes or the bench exits non-zero (`tools/rekt/benches/bench_axum_jobs.rs:31`). Every cell reads `rerun pending` until the bench runs on the current commit.
 
 ### 7. Graceful shutdown
 
@@ -531,7 +538,13 @@ Source: `RunConfig::http` (`examples/hello/main.rs:53-58`). Run: `cargo run --ex
 
 Source: `listener.shutdown` (`examples/crud/main.rs:240-248`). Run: `cargo run --example crud`.
 
-Microbench: none in the tree yet. A bench must time shutdown with one request in flight, from the signal to the last connection closed, through `server.run_until_signal()` and through axum's `with_graceful_shutdown`.
+Microbench:
+
+| arm (proxima / incumbent) | what both arms time | proxima | incumbent | ratio | date | machine | commit | runs |
+|---|---|---|---|---|---|---|---|---|
+| `axum_jobs/shutdown`: `proxima` (`tools/rekt/benches/bench_axum_jobs.rs:831`) / `axum` (`:832`) | per iteration, one request is held in the handler, then the shutdown signal fires and the handler is released in the same step; the window runs from the signal to the server future completing, and includes closing the request's idle keep-alive connection; proxima drains with `Server::drain`, axum with `with_graceful_shutdown` fed by a oneshot (`:17-24`) | rerun pending | rerun pending | rerun pending (lower is better) | rerun pending | rerun pending | rerun pending | rerun pending |
+
+Run: `cargo bench -p proxima-rekt --bench bench_axum_jobs --features tokio-compare -- axum_jobs/shutdown`; the bench needs feature `tokio-compare` (`bench_axum_jobs`, `tools/rekt/Cargo.toml:84-86`). After the window, each arm asserts that the held request was answered, that the listener refuses new connections (`tools/rekt/benches/bench_axum_jobs.rs:21-22`), and that the idle connection was closed (`:26-27`). A fresh app or listener is built per iteration outside the window (`:22`). Every cell reads `rerun pending` until the bench runs on the current commit.
 
 ### 8. Call it from Rust (axum has no counterpart)
 

@@ -204,7 +204,15 @@ duration = "10s"
 
 Source: `TWO_SCENARIOS` (`tools/rekt/src/scenario.rs:491-522`), the fixture of the unit test `a_file_carries_more_than_one_scenario` (`tools/rekt/src/scenario.rs:525-534`). Run: `cargo test -p proxima-rekt a_file_carries_more_than_one_scenario`. To run it as a load test, put the TOML in a file and pass the path: `cargo run -p proxima-rekt --features scheduler --bin rek -- <file>` (`tools/rekt/src/main.rs:23-27`, feature gate at `tools/rekt/src/main.rs:29`). That command was not run.
 
-Microbench: none in the tree yet. A bench must time loading a `rek.toml` staged plan and starting the run through `LoadPlan` (rekt) and through the incumbent tool's own scenario or script file (oha has flags only), same total requests.
+Microbench: time from the plan reaching the tool to the first request arriving at a loopback server. Each tool is spawned as a process against a fresh `127.0.0.1:0` listener per iteration; the clock starts just before the spawn and stops at the first server-side read that returns request bytes, and the tool is killed then, so stage length is not timed. Plan-file and script writes are outside the timing (`tools/rekt/benches/bench_wrk_oha_jobs.rs:1-14`).
+
+| arm (proxima / incumbent) | what both arms time | proxima | incumbent | ratio | date | machine | commit | runs |
+|---|---|---|---|---|---|---|---|---|
+| `wrk_oha_jobs/staged_run/rekt` (`tools/rekt/benches/bench_wrk_oha_jobs.rs:266`) / `wrk_oha_jobs/staged_run/wrk` (`:269`) | `rek` handed a TOML plan, paced at 1000/s, against `wrk -t1 -c1 -s <script.lua>`, which has no stages and no pacing flag, so its Lua script carries the method and path (`:3`, `:7-8`, `:14`) | rerun pending | rerun pending | rerun pending (lower is better) | rerun pending | rerun pending | rerun pending | rerun pending |
+| `wrk_oha_jobs/staged_run/rekt` (`tools/rekt/benches/bench_wrk_oha_jobs.rs:266`) / `wrk_oha_jobs/staged_run/oha` (`:274`) | the same `rek` run against `oha -c 1 -z <duration> --no-tui -q 1000 <url>`, flags only (`:9-10`, `:18`) | rerun pending | rerun pending | rerun pending (lower is better) | rerun pending | rerun pending | rerun pending | rerun pending |
+| `wrk_oha_jobs/staged_run/rekt_in_process` (`tools/rekt/benches/bench_wrk_oha_jobs.rs:267`) / no incumbent | `LoadPlan::from_toml` then `engine::run` on a thread: the `rek` path without exec and dynamic linking, which splits the process arm into tool cost and spawn cost (`:4-6`) | rerun pending | n/a | n/a | rerun pending | rerun pending | rerun pending | rerun pending |
+
+Run: `cargo bench -p proxima-rekt --bench bench_wrk_oha_jobs --features tokio-compare`; the manifest entry requires `tokio-compare` (`bench_wrk_oha_jobs`, `tools/rekt/Cargo.toml:89-91`). `wrk` and `oha` must be on `PATH`; an absent tool prints one skip line and its arm measures nothing (`tools/rekt/benches/bench_wrk_oha_jobs.rs:267-276`). Before timing, every present arm must deliver the same request line, `GET / HTTP/1.1`, or the bench exits non-zero (`:19`). The rekt stage is paced because a stage with no `rate` on `cores = 1` sent no request until the stage ended (`:15-17`); this bench does not time that case. Every cell reads `rerun pending` until the bench runs on the current commit.
 
 What proxima adds or lacks for this job:
 
